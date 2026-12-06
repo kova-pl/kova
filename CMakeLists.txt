@@ -1049,6 +1049,19 @@ add_test(NAME keelc_stage1_golden_sentinels
             "${_keel_public_exe}")
 set_tests_properties(keelc_stage1_golden_sentinels PROPERTIES TIMEOUT 600)
 
+foreach(_fixture IN ITEMS v1_p0_hir_selfcheck kir_post_emit_verify_test diag_type_name_stdin_test obs_agent_stream_test)
+    add_test(NAME keelc_stage1_${_fixture}
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+                "${_keel_public_exe}" "${_fixture}.keel")
+    set_tests_properties(keelc_stage1_${_fixture} PROPERTIES TIMEOUT 660)
+endforeach()
+foreach(_case IN ITEMS word-width stdin managers)
+    add_test(NAME keelc_stage1_${_case}
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+                "${_keel_public_exe}" "${_case}")
+    set_tests_properties(keelc_stage1_${_case} PROPERTIES TIMEOUT 120)
+endforeach()
+
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
 

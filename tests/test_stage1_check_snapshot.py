@@ -57,6 +57,46 @@ def assert_syntax_clean(compiler, entry):
     assert snapshot["diagnostics"] == [], snapshot["diagnostics"]
 
 
+def assert_const_continuations(compiler, harness, root):
+    cases = [
+        ("1 + 2 * 3 - 4 / 2 % 2", "7"),
+        ("1 << 3 >> 1 | 2 ^ 3 & 1", "7"),
+        ("1 < 2 && 2 <= 2 && 3 > 2 && 3 >= 3", "true"),
+        ("1 == 1 && 2 != 3 || false", "true"),
+        ("false && (1 / 0 == 0)", "false"),
+        ("true || (1 / 0 == 0)", "true"),
+        ('"hello" + " world"', '"hello world"'),
+        ("40 + -2", "38"),
+    ]
+    operators = {"+", "-", "*", "/", "%", "<<", ">>", "|", "^", "&",
+                 "<", "<=", ">", ">=", "==", "!=", "&&", "||"}
+    entry = root / "const_continuations.keel"
+    for multiline in (False, True):
+        declarations, checks = [], []
+        for index, (expression, expected) in enumerate(cases):
+            if multiline:
+                # Comments and blank lines do not change the last effective token.
+                expression = " ".join(
+                    token + " // continued\n\n    " if token in operators else token
+                    for token in expression.split(" ")
+                )
+            declarations.append(f"const VALUE_{index} = {expression}\n")
+            checks.append(f"    if VALUE_{index} != {expected} {{ return {index + 1} }}\n")
+        # Adjacent declarations must still end at ordinary newlines and semicolons.
+        declarations.append("const LAST = 42; const AFTER = 43\n")
+        checks.append("    if LAST != 42 || AFTER != 43 { return 99 }\n")
+        entry.write_text("".join(declarations) + "\nfn main() -> i64 {\n" +
+                         "".join(checks) + "    return 0\n}\n", newline="\n")
+        assert_syntax_clean(compiler, entry)
+        full, _ = snapshots(harness, entry)
+        assert not full["diagnostics"], (multiline, full["diagnostics"])
+        result = subprocess.run(
+            [compiler, "run", entry], capture_output=True, text=True,
+            cwd=ROOT, timeout=60,
+        )
+        assert result.returncode == 0, (multiline, result.stdout, result.stderr)
+
+
 def main():
     compiler = Path(sys.argv[1]).resolve()
     with TemporaryDirectory() as directory:
@@ -77,12 +117,13 @@ def main():
 
         assert_syntax_clean(compiler, ROOT / "std/mem/mem.keel")
         pointer_types = root / "pointer_types.keel"
-        pointer_types.write_text('''fn probe() {
+        pointer_types.write_text('''fn probe() -> void {
     let _ = cast[*T](value)
     let _ = cast[*mut T](value)
 }
 ''', newline="\n")
         assert_syntax_clean(compiler, pointer_types)
+        assert_const_continuations(compiler, harness, root)
 
         entry = root / "example.keel"
         program = '''package example

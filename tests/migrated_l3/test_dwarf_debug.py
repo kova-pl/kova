@@ -17,6 +17,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 
+ENTRY_RECORD = '; @file 1 "entry.keel"'
 FILE_RECORD = '; @file 0 "src/alpha.keel"'
 RELOCATED_RECORD = '; @file 0 "../src/alpha.keel"'
 HELPERS = 18
@@ -78,7 +79,9 @@ def emit_verified_ir(compiler, entry, work, env, llvm_opt, name, opt_level, loca
 
 def test_llvm_metadata(compiler, entry, work, env, llvm_opt):
     ir, kir = emit_verified_ir(compiler, entry, work, env, llvm_opt, "debug", 0, "1")
-    assert re.findall(r"^; @file .+$", kir, re.MULTILINE) == [FILE_RECORD], kir
+    assert re.findall(r"^; @file .+$", kir, re.MULTILINE) == [ENTRY_RECORD, FILE_RECORD], kir
+
+    assert "; @loc 1 1 1" in kir.splitlines(), "KIR lacks the entry source anchor"
 
     unit = re.search(r"(?m)^(!\d+) = distinct !DICompileUnit\([^\n]*\bfile: (!\d+),", ir)
     assert unit, "Debug IR lacks a DICompileUnit with a file"
@@ -180,7 +183,7 @@ def test_sharded_debug(compiler, entry, work, env, cache):
     assert total >= 2 and hits == 0 and misses == total, ("cold CGUs", total, hits, misses)
     check_output(executable, work, env)
     original_kir = kir_path.read_text(encoding="utf-8")
-    assert re.findall(r"^; @file .+$", original_kir, re.MULTILINE) == [FILE_RECORD], original_kir
+    assert re.findall(r"^; @file .+$", original_kir, re.MULTILINE) == [ENTRY_RECORD, FILE_RECORD], original_kir
 
     warm = build(compiler, entry, executable, work, env, f"--emit-kir={kir_path}")
     assert kir_path.read_text(encoding="utf-8") == original_kir, "Warm build changed the KIR"

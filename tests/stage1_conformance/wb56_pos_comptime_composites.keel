@@ -4,6 +4,81 @@ struct Inner { left: i64, right: i64 }
 struct Base { inner: Inner, level: u8, values: [3]i64, shape: Shape }
 struct Wrapper { base: Base, flag: bool }
 enum Shape { Dot, Line(i64), Rect(i64, i64) }
+struct EqualityValue { inner: Inner, shape: Shape, label: String, flag: bool }
+enum EqualityPayload { Empty, Pair(Inner, String), Other(Inner, String) }
+
+// Each operand is constructed independently. Exercise both operators for equal
+// values and differences in the first and last fields, including scalar leaves.
+comptime fn struct_equality(seed: i64) -> bool {
+    let a: Inner = Inner { left: seed, right: 2 }
+    let b: Inner = Inner { left: seed, right: 2 }
+    let first: Inner = Inner { left: seed + 1, right: 2 }
+    let last: Inner = Inner { left: seed, right: 3 }
+    return a == b && !(a != b) && !(a == first) && a != first && !(a == last) && a != last
+}
+
+comptime fn nested_equality(seed: i64) -> bool {
+    let a: EqualityValue = EqualityValue {
+        inner: Inner { left: seed, right: 2 }, shape: Shape.Rect(3, 4), label: "same", flag: true,
+    }
+    let b: EqualityValue = EqualityValue {
+        inner: Inner { left: seed, right: 2 }, shape: Shape.Rect(3, 4), label: "sa" + "me", flag: true,
+    }
+    let inner: EqualityValue = EqualityValue { inner: Inner { left: seed, right: 3 }, ..b }
+    let shape: EqualityValue = EqualityValue { shape: Shape.Rect(3, 5), ..b }
+    let label: EqualityValue = EqualityValue { label: "different", ..b }
+    let flag: EqualityValue = EqualityValue { flag: false, ..b }
+    return a == b && !(a != b) && !(a == inner) && a != inner &&
+        !(a == shape) && a != shape && !(a == label) && a != label && !(a == flag) && a != flag
+}
+
+comptime fn tuple_equality(seed: i64) -> bool {
+    let a: ((i64, i64), String, bool) = ((seed, 2), "same", true)
+    let b: ((i64, i64), String, bool) = ((seed, 2), "sa" + "me", true)
+    let first: ((i64, i64), String, bool) = ((seed + 1, 2), "same", true)
+    let inner: ((i64, i64), String, bool) = ((seed, 3), "same", true)
+    let last: ((i64, i64), String, bool) = ((seed, 2), "same", false)
+    return a == b && !(a != b) && !(a == first) && a != first &&
+        !(a == inner) && a != inner && !(a == last) && a != last
+}
+
+comptime fn enum_equality(seed: i64) -> bool {
+    let a: Shape = Shape.Rect(seed, 2)
+    let b: Shape = Shape.Rect(seed, 2)
+    let first: Shape = Shape.Rect(seed + 1, 2)
+    let last: Shape = Shape.Rect(seed, 3)
+    let tag: Shape = Shape.Line(seed)
+    let empty: Shape = Shape.Dot()
+    let payload: EqualityPayload = EqualityPayload.Pair(Inner { left: seed, right: 2 }, "same")
+    let equal: EqualityPayload = EqualityPayload.Pair(Inner { left: seed, right: 2 }, "sa" + "me")
+    let inner: EqualityPayload = EqualityPayload.Pair(Inner { left: seed, right: 3 }, "same")
+    let text: EqualityPayload = EqualityPayload.Pair(Inner { left: seed, right: 2 }, "different")
+    let other: EqualityPayload = EqualityPayload.Other(Inner { left: seed, right: 2 }, "same")
+    return a == b && !(a != b) && !(a == first) && a != first && !(a == last) && a != last &&
+        !(a == tag) && a != tag && payload == equal && !(payload != equal) &&
+        !(payload == inner) && payload != inner && !(payload == text) && payload != text &&
+        !(payload == other) && payload != other && Shape.Dot == empty && !(Shape.Dot != empty) &&
+        !(EqualityPayload.Empty == payload) && EqualityPayload.Empty != payload
+}
+
+const STRUCT_EQUALITY = comptime struct_equality(7)
+const NESTED_EQUALITY = comptime nested_equality(7)
+const TUPLE_EQUALITY = comptime tuple_equality(7)
+const TUPLE_VALUE = comptime ((7, 2), "same", true)
+const ENUM_EQUALITY = comptime enum_equality(7)
+
+// Native fixed-array operators are not available yet. Check the comptime
+// operators against the native element-wise comparisons in main.
+const ARRAY_EQ = comptime ([1, 2, 3] == [1, 2, 3])
+const ARRAY_NE = comptime ([1, 2, 3] != [1, 2, 3])
+const ARRAY_FIRST_EQ = comptime ([1, 2, 3] == [9, 2, 3])
+const ARRAY_FIRST_NE = comptime ([1, 2, 3] != [9, 2, 3])
+const ARRAY_LAST_EQ = comptime ([1, 2, 3] == [1, 2, 9])
+const ARRAY_LAST_NE = comptime ([1, 2, 3] != [1, 2, 9])
+const ARRAY_NESTED_EQ = comptime ([[1, 2], [3, 4]] == [[1, 2], [3, 4]])
+const ARRAY_NESTED_NE = comptime ([[1, 2], [3, 4]] != [[1, 2], [3, 5]])
+const ARRAY_STRUCT_EQ = comptime ([Inner { left: 1, right: 2 }] == [Inner { left: 1, right: 2 }])
+const ARRAY_STRUCT_NE = comptime ([Inner { left: 1, right: 2 }] != [Inner { left: 1, right: 3 }])
 
 comptime fn build(seed: i64, level: u8) -> Wrapper {
     let base: Base = Base {
@@ -14,7 +89,7 @@ comptime fn build(seed: i64, level: u8) -> Wrapper {
     }
     let mut values: [3]i64 = base.values
     values[1] = seed
-    let mut copy: Base = Base { ..base, level: 9, values: values }
+    let mut copy: Base = Base { level: 9, values: values, ..base }
     copy.level = level
     return Wrapper { base: copy, flag: true }
 }
@@ -99,6 +174,34 @@ const SOME_SIX = comptime maybe(Some(6))
 const MISSING = comptime maybe(None)
 
 fn main() -> i64 {
+    assert_eq(STRUCT_EQUALITY, true)
+    assert_eq(NESTED_EQUALITY, true)
+    assert_eq(TUPLE_EQUALITY, true)
+    assert_eq(ENUM_EQUALITY, true)
+    assert_eq(struct_equality(7), STRUCT_EQUALITY)
+    assert_eq(nested_equality(7), NESTED_EQUALITY)
+    assert_eq(tuple_equality(7), TUPLE_EQUALITY)
+    assert_eq(TUPLE_VALUE == ((7, 2), "same", true), true)
+    assert_eq(enum_equality(7), ENUM_EQUALITY)
+    let a: [3]i64 = [1, 2, 3]
+    let b: [3]i64 = [1, 2, 3]
+    let first: [3]i64 = [9, 2, 3]
+    let last: [3]i64 = [1, 2, 9]
+    assert_eq(ARRAY_EQ, a[0] == b[0] && a[1] == b[1] && a[2] == b[2])
+    assert_eq(ARRAY_NE, a[0] != b[0] || a[1] != b[1] || a[2] != b[2])
+    assert_eq(ARRAY_FIRST_EQ, a[0] == first[0] && a[1] == first[1] && a[2] == first[2])
+    assert_eq(ARRAY_FIRST_NE, a[0] != first[0] || a[1] != first[1] || a[2] != first[2])
+    assert_eq(ARRAY_LAST_EQ, a[0] == last[0] && a[1] == last[1] && a[2] == last[2])
+    assert_eq(ARRAY_LAST_NE, a[0] != last[0] || a[1] != last[1] || a[2] != last[2])
+    let nested: [2][2]i64 = [[1, 2], [3, 4]]
+    let same: [2][2]i64 = [[1, 2], [3, 4]]
+    let different: [2][2]i64 = [[1, 2], [3, 5]]
+    assert_eq(ARRAY_NESTED_EQ, nested[0][0] == same[0][0] && nested[0][1] == same[0][1] &&
+        nested[1][0] == same[1][0] && nested[1][1] == same[1][1])
+    assert_eq(ARRAY_NESTED_NE, nested[0][0] != different[0][0] || nested[0][1] != different[0][1] ||
+        nested[1][0] != different[1][0] || nested[1][1] != different[1][1])
+    assert_eq(ARRAY_STRUCT_EQ, Inner { left: 1, right: 2 } == Inner { left: 1, right: 2 })
+    assert_eq(ARRAY_STRUCT_NE, Inner { left: 1, right: 2 } != Inner { left: 1, right: 3 })
     assert_eq(OUTER.base.inner.left, 1)
     assert_eq(OUTER.base.inner.right, 2)
     assert_eq(builtin.to[i64](OUTER.base.level), 17)

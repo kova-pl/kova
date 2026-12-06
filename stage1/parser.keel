@@ -881,6 +881,11 @@ fn function_reference(st: CompilerState, pos: i64, name: String, id: i64) -> Str
         return "(void)"
     }
     check_function_access(st, pos, id, "reference")
+    // Function types cannot carry this trusted-storage obligation. Require a
+    // closure with an explicit unsafe body rather than erase it in a value.
+    if raw_mem_operation(st, id) {
+        report_error_at(st, pos, "E0223", "raw memory reclamation cannot be used as a safe function value; wrap the call in an unsafe block")
+    }
     let declaration: i64 = ivec_get(st.fn_positions, id)
     let mut ty: i64 = function_value_type(st, id)
     if ty >= 0 && is_lazy_import_call(st, pos, declaration, name, -1) {
@@ -2506,6 +2511,7 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
             function_value_type(st, id))
         let flags: i64 = ivec_get(st.fn_flags, id)
         validate_extern_call(st, pos, flags, name)
+        validate_mem_operation(st, pos, id)
         check_function_access(st, pos, id, "call")
         check_lazy_call_effects(st, pos, ivec_get(st.fn_positions, id), name, declared_effect_mask(flags), -1)
         if is_suspend_primitive(name) {
@@ -3603,6 +3609,9 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
             return parse_dyn_call(st, pos, receiver_ty, receiver, name, explicit)
         }
     }
+    if is_mem_manager_trait(st, bound) && str_eq(name, "reset") && read_state_cell(st.unsafe_depth) == 0 {
+        report_error_at(st, pos, "E0223", "resetting manager storage requires an unsafe block and no live allocations or aliases")
+    }
     let through_bound: bool = bound >= 0
     let mut target: String = name
     let mut id: i64 = -1
@@ -3667,6 +3676,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
     } else {
         let mut flags: i64 = ivec_get(st.fn_flags, id)
         validate_extern_call(st, pos, flags, name)
+        validate_mem_operation(st, pos, id)
         if through_bound {
             flags = trait_method_flags(st, bound, lookup_member(st, bound, name))
         } else {
@@ -3765,6 +3775,9 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
         let _args: String = parse_arguments(st, pos, name, 0, 0, operands)
         set_last_ty(st, -1)
         return "(void)"
+    }
+    if is_mem_manager_trait(st, trait_ty) && str_eq(name, "reset") && read_state_cell(st.unsafe_depth) == 0 {
+        report_error_at(st, pos, "E0223", "resetting manager storage requires an unsafe block and no live allocations or aliases")
     }
     let valid: bool = check_dyn_contract(st, pos, dyn_ty)
     if !valid || explicit != 0 {
@@ -7833,6 +7846,12 @@ fn bootstrap_foreign_signature(st: CompilerState, id: i64) -> bool {
     return false
 }
 
+fn validate_mem_operation(st: CompilerState, pos: i64, id: i64) -> void {
+    if raw_mem_operation(st, id) && read_state_cell(st.unsafe_depth) == 0 {
+        report_error_at(st, pos, "E0223", "reclaiming manager storage requires an unsafe block and no live allocations or aliases")
+    }
+}
+
 fn validate_extern_call(st: CompilerState, pos: i64, flags: i64, name: String) {
     if !is_extern_c(flags) { return }
     if read_state_cell(st.unsafe_depth) == 0 {
@@ -8809,6 +8828,11 @@ fn new_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64, parame
 }
 
 fn register_trait_impl(st: CompilerState, pos: i64, trait_ty: i64, owner: i64, parameters: i64) -> i64 {
+    if is_mem_manager_trait(st, trait_ty) &&
+        (!bundled_mem_declaration(st, pos) || !trusted_mem_provider(st, owner)) {
+        report_error_at(st, pos, "E0223", "MemManager is a trusted storage contract; implement MemPolicy and compose it with PolicyMgr")
+        return -1
+    }
     if !impl_has_local_owner(st, pos, trait_ty, owner) {
         report_error_at(st, pos, "E0720", "trait or nominal receiver must be defined in the current package")
         return 0

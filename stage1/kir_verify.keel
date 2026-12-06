@@ -1,0 +1,822 @@
+package keelc_stage1
+
+import state
+import snapshot_forms
+import hir_kir
+import std.collections.{Vec}
+
+// This is a post-emission contract check, not another lowering pass. Two
+// sequential walks collect signatures and check uses, including forward calls.
+struct KirVerifySignature {
+    result: String,
+    params: i64,
+}
+
+struct KirVerifyLine {
+    form: SnapshotForm,
+    file: String,
+    line: i64,
+    column: i64,
+}
+
+struct KirVerification {
+    valid: bool,
+    file: String,
+    line: i64,
+    column: i64,
+    message: String,
+}
+
+struct KirVerifyType {
+    text: String,
+    next: i64,
+}
+
+struct KirVerifyValue {
+    ty: String = "",
+    stops: bool = false,
+    closed: bool = false,
+}
+
+struct KirVerifyWalk {
+    functions: i64,
+    signatures: Vec[KirVerifySignature],
+    enums: i64,
+    arrays: i64,
+    array_elements: i64,
+    fields: i64,
+    field_types: i64,
+    locals: i64,
+    heads: i64,
+    names: i64,
+    types: i64,
+    previous: i64,
+    count: StateCell,
+    problem: i64,
+    result: String,
+    loop_break: StateCell,
+    deferred: bool,
+}
+
+fn kir_verify_problem(w: KirVerifyWalk, message: String) -> void {
+    if svec_len(w.problem) == 0 { let _problem = svec_push(w.problem, message) }
+}
+
+fn kir_verify_colon(text: String) -> i64 {
+    let mut i = 0
+    while i < str_len(text) && str_at(text, i) != 58 { i += 1 }
+    return i
+}
+
+fn kir_verify_decimal(text: String) -> i64 {
+    let mut value = 0
+    let mut i = 0
+    while i < str_len(text) {
+        let byte = str_at(text, i)
+        if byte < 48 || byte > 57 { return 0 }
+        value = value * 10 + byte - 48
+        i += 1
+    }
+    return value
+}
+
+fn kir_verify_normal_type(text: String) -> String {
+    let out = buf_new()
+    let opens = ivec_new()
+    let mut depth = 0
+    let mut i = 0
+    while i < str_len(text) {
+        let byte = str_at(text, i)
+        if byte == 40 {
+            let callable = (i >= 6 && str_eq(str_slice(text, i - 6, i), "fnptr:")) ||
+                (i >= 8 && str_eq(str_slice(text, i - 8, i), "closure:"))
+            if depth == ivec_len(opens) { let _open = ivec_push(opens, if callable { 1 } else { 0 }) }
+            else { ivec_set(opens, depth, if callable { 1 } else { 0 }) }
+            depth += 1
+            if callable { buf_push_byte(out, byte) }
+        } else if byte == 41 {
+            depth -= 1
+            if depth >= 0 && ivec_get(opens, depth) != 0 { buf_push_byte(out, byte) }
+        } else { buf_push_byte(out, byte) }
+        i += 1
+    }
+    let result = buf_as_str(out)
+    return if str_eq(result, "String") { "str" } else { result }
+}
+
+// SnapshotForm separates parentheses. Rejoin the parentheses inside callable
+// types without mistaking their parameter list for an expression operand.
+fn kir_verify_type(form: SnapshotForm, start: i64) -> KirVerifyType {
+    let out = buf_new()
+    let mut i = start
+    if i >= svec_len(form.tokens) { return KirVerifyType { text: "", next: i } }
+    if str_eq(body_token(form, i), "(") {
+        let end = body_next(form, i)
+        while i < end { buf_push_str(out, body_token(form, i)); i += 1 }
+    } else {
+        buf_push_str(out, body_token(form, i))
+        i += 1
+    }
+    while i < svec_len(form.tokens) && str_eq(body_token(form, i), "(") &&
+        (str_starts_with(body_token(form, i - 1), "fnptr:") ||
+         str_starts_with(body_token(form, i - 1), "closure:") ||
+         str_at(body_token(form, i - 1), str_len(body_token(form, i - 1)) - 1) == 58) {
+        let end = body_next(form, i)
+        while i < end { buf_push_str(out, body_token(form, i)); i += 1 }
+        if i < svec_len(form.tokens) && str_starts_with(body_token(form, i), ":") {
+            buf_push_str(out, body_token(form, i))
+            i += 1
+        }
+    }
+    return KirVerifyType { text: kir_verify_normal_type(buf_as_str(out)), next: i }
+}
+
+fn kir_verify_bind(w: KirVerifyWalk, name: String, ty: String) -> void {
+    if str_eq(name, "_") { return }
+    let mut slot = sym_index_find(w.locals, name)
+    if slot < 0 {
+        slot = ivec_len(w.heads)
+        sym_index_insert(w.locals, name, slot)
+        let _head = ivec_push(w.heads, -1)
+    }
+    let id = read_state_cell(w.count)
+    // Keep an undo log: shadowing and restoring a name each take constant time.
+    if id == svec_len(w.names) {
+        let _name = svec_push(w.names, name)
+        let _ty = svec_push(w.types, kir_verify_normal_type(ty))
+        let _previous = ivec_push(w.previous, ivec_get(w.heads, slot))
+    } else {
+        svec_set(w.names, id, name)
+        svec_set(w.types, id, kir_verify_normal_type(ty))
+        ivec_set(w.previous, id, ivec_get(w.heads, slot))
+    }
+    ivec_set(w.heads, slot, id)
+    write_state_cell(w.count, id + 1)
+}
+
+fn kir_verify_restore(w: KirVerifyWalk, base: i64) -> void {
+    let mut count = read_state_cell(w.count)
+    while count > base {
+        count -= 1
+        let slot = sym_index_find(w.locals, svec_get(w.names, count))
+        ivec_set(w.heads, slot, ivec_get(w.previous, count))
+    }
+    write_state_cell(w.count, base)
+}
+
+fn kir_verify_local(w: KirVerifyWalk, name: String) -> String {
+    let slot = sym_index_find(w.locals, name)
+    let id = if slot < 0 { -1 } else { ivec_get(w.heads, slot) }
+    if id < 0 {
+        kir_verify_problem(w, "undefined local '" + name + "'")
+        return ""
+    }
+    return svec_get(w.types, id)
+}
+
+fn kir_verify_check_type(w: KirVerifyWalk, expected: String, actual: String, detail: String) -> void {
+    // Empty describes an opaque backend intrinsic, whose representation this
+    // structural verifier does not reconstruct. Known types must agree.
+    if !str_eq(expected, "") && !str_eq(actual, "") && !str_eq(expected, actual) {
+        kir_verify_problem(w, detail + ": expected " + expected + ", got " + actual)
+    }
+}
+
+fn kir_verify_signature(w: KirVerifyWalk, name: String, result: String, params: i64) -> void {
+    if sym_index_find(w.functions, name) >= 0 { return }
+    sym_index_insert(w.functions, name, w.signatures.len())
+    w.signatures.push(KirVerifySignature { result: result, params: params })
+}
+
+fn kir_verify_builtin(w: KirVerifyWalk, name: String, result: String, param: String) -> void {
+    let params = svec_new()
+    let _param = svec_push(params, param)
+    kir_verify_signature(w, name, result, params)
+    kir_verify_signature(w, "keel_" + name, result, params)
+}
+
+fn kir_verify_unwrap(ty: String) -> String {
+    if str_starts_with(ty, "ref:") { return str_slice(ty, 4, str_len(ty)) }
+    return ty
+}
+
+fn kir_verify_option(ty: String) -> String {
+    if str_eq(ty, "") { return "" }
+    if str_starts_with(ty, "ref:") { return "OPT_REF:" + str_slice(ty, 4, str_len(ty)) }
+    return "opt:" + ty
+}
+
+fn kir_verify_pattern(w: KirVerifyWalk, pattern: String) -> void {
+    let first = kir_verify_colon(pattern)
+    let kind = str_slice(pattern, 0, first)
+    let mut skip = if str_eq(kind, "variant") { 3 } else if str_eq(kind, "errunion") { 4 } else { 1 }
+    if !str_eq(kind, "variant") && !str_eq(kind, "errunion") &&
+        !str_eq(kind, "some") && !str_eq(kind, "ok") && !str_eq(kind, "err") { return }
+    let mut p = 0
+    while p < str_len(pattern) && skip > 0 {
+        if str_at(pattern, p) == 58 { skip -= 1 }
+        p += 1
+    }
+    while p < str_len(pattern) {
+        let start = p
+        while p < str_len(pattern) && str_at(pattern, p) != 58 { p += 1 }
+        let name = str_slice(pattern, start, p)
+        p += 1
+        let ty = p
+        let mut nesting = 0
+        while p < str_len(pattern) {
+            let byte = str_at(pattern, p)
+            if byte == 40 { nesting += 1 }
+            if byte == 41 { nesting -= 1 }
+            if byte == 44 && nesting == 0 { break }
+            p += 1
+        }
+        kir_verify_bind(w, name, str_slice(pattern, ty, p))
+        p += 1
+    }
+}
+
+fn kir_verify_match_size(w: KirVerifyWalk, ty: String) -> i64 {
+    if str_eq(ty, "bool") || str_starts_with(ty, "opt:") || str_starts_with(ty, "OPT_REF:") || str_starts_with(ty, "res:") { return 2 }
+    return sym_index_find(w.enums, ty)
+}
+
+fn kir_verify_match_tag(pattern: String) -> String {
+    if str_starts_with(pattern, "variant:") {
+        let start = 8 + kir_verify_colon(str_slice(pattern, 8, str_len(pattern))) + 1
+        let end = start + kir_verify_colon(str_slice(pattern, start, str_len(pattern)))
+        return str_slice(pattern, start, end)
+    }
+    if str_eq(pattern, "none") || str_starts_with(pattern, "bool:0") || str_starts_with(pattern, "ok:") { return "0" }
+    if str_starts_with(pattern, "some:") || str_starts_with(pattern, "bool:1") || str_starts_with(pattern, "err:") { return "1" }
+    return ""
+}
+
+fn kir_verify_callable(ty: String) -> KirVerifySignature {
+    let params = svec_new()
+    let first = kir_verify_colon(ty) + 2
+    let mut start = first
+    let mut i = first
+    let mut depth = 0
+    while i < str_len(ty) {
+        let byte = str_at(ty, i)
+        if byte == 41 && depth == 0 { break }
+        if byte == 40 { depth += 1 }
+        if byte == 41 { depth -= 1 }
+        if byte == 44 && depth == 0 {
+            let _param = svec_push(params, str_slice(ty, start, i))
+            start = i + 1
+        }
+        i += 1
+    }
+    if i > start { let _param = svec_push(params, str_slice(ty, start, i)) }
+    return KirVerifySignature { result: str_slice(ty, i + 2, str_len(ty)), params: params }
+}
+
+fn kir_verify_true(form: SnapshotForm, start: i64) -> bool {
+    return str_eq(body_token(form, start), "(") && str_eq(body_token(form, start + 1), "bool") &&
+        str_eq(body_token(form, start + 2), "1")
+}
+
+fn kir_verify_form(w: KirVerifyWalk, form: SnapshotForm, start: i64) -> KirVerifyValue {
+    if !str_eq(body_token(form, start), "(") {
+        kir_verify_problem(w, "expected a parenthesized operand")
+        return KirVerifyValue {}
+    }
+    return kir_verify_operation(w, form, body_token(form, start + 1), start + 2, body_next(form, start) - 1)
+}
+
+fn kir_verify_operation(w: KirVerifyWalk, form: SnapshotForm, head: String, first: i64, end: i64) -> KirVerifyValue {
+    let base = read_state_cell(w.count)
+    if str_eq(head, "block") {
+        let mut value = KirVerifyValue { ty: "void" }
+        let mut i = first
+        let mut stops = false
+        while i < end && svec_len(w.problem) == 0 {
+            if value.closed { kir_verify_problem(w, "instruction after basic block terminator"); break }
+            value = kir_verify_form(w, form, i)
+            stops = stops || value.stops
+            i = body_next(form, i)
+        }
+        kir_verify_restore(w, base)
+        value.stops = stops
+        value.closed = false
+        return value
+    }
+    let calling = str_eq(head, "call")
+    let binding = str_eq(head, "let") || str_eq(head, "LET")
+    let returning = str_eq(head, "ret") || str_eq(head, "RET") || str_eq(head, "MUST_TAIL_CALL") || str_eq(head, "must_tail_call")
+    let loop = str_eq(head, "while") || str_eq(head, "for")
+    let scoped = str_eq(head, "catch") || str_eq(head, "arm") || str_eq(head, "for")
+    let mut walk = w
+    if loop { walk.loop_break = new_state_cell(0) }
+    if str_eq(head, "defer") { walk.deferred = true; walk.loop_break = StateCell { storage: 0 } }
+    let mut operand_start = if calling { first + 1 } else { first }
+    let mut declared = KirVerifyType { text: "", next: first }
+    if binding {
+        declared = kir_verify_type(form, first + 1)
+        operand_start = declared.next
+    }
+    let typed = str_eq(head, "scalar") || str_eq(head, "cast") || str_eq(head, "ifexpr") ||
+        str_eq(head, "with_expr") || str_eq(head, "match_expr") || str_eq(head, "BOX_LOAD") ||
+        str_eq(head, "PTR_LOAD") || str_eq(head, "CHANNEL_UNPACK") || str_eq(head, "SLICE_LITERAL") ||
+        str_eq(head, "FN_ADDR") || str_eq(head, "CLOSURE")
+    if typed || str_eq(head, "widen") || str_eq(head, "sizeof") || str_eq(head, "ALIGNOF") ||
+        str_eq(head, "TYPED_ALLOC") || str_eq(head, "PTR_STORE") || str_eq(head, "CHANNEL_PACK") || str_eq(head, "CHANNEL_DISCARD") {
+        operand_start = kir_verify_type(form, first).next
+    }
+    if str_eq(head, "wrap") || str_eq(head, "ctx_get") { operand_start = kir_verify_type(form, first + 1).next }
+    if str_eq(head, "dyn_call") { operand_start = kir_verify_type(form, first + 2).next }
+    if str_eq(head, "arm") {
+        let pattern = kir_verify_type(form, first)
+        kir_verify_pattern(w, pattern.text)
+        operand_start = pattern.next
+    }
+    if str_eq(head, "for") {
+        kir_verify_bind(w, body_token(form, first), "i64")
+        operand_start += 1
+    }
+    // Catch and match-arm bindings are introduced after the subject/pattern.
+    let mut catch_at = -1
+    if str_eq(head, "catch") { catch_at = body_next(form, first) }
+    let mut values = Vec[KirVerifyValue].new()
+    let positions = ivec_new()
+    let mut i = operand_start
+    while i < end && svec_len(w.problem) == 0 {
+        if i == catch_at {
+            let ty = kir_verify_type(form, i + 1)
+            kir_verify_bind(w, body_token(form, i), ty.text)
+            i = ty.next
+            continue
+        }
+        if str_eq(body_token(form, i), "(") {
+            values.push(kir_verify_form(walk, form, i))
+            let _position = ivec_push(positions, i)
+            i = body_next(form, i)
+        } else {
+            if calling || binding || returning || str_eq(head, "INVOKE") || str_eq(head, "EXPR") || str_eq(head, "expr") {
+                kir_verify_problem(w, "expected a parenthesized operand")
+            }
+            i += 1
+        }
+    }
+    let a = if values.len() > 0 { values.index_get(0) } else { KirVerifyValue {} }
+    let b = if values.len() > 1 { values.index_get(1) } else { KirVerifyValue {} }
+    let mut result = KirVerifyValue {}
+    if binding {
+        if values.len() != 1 { kir_verify_problem(w, "local initializer requires one operand") }
+        kir_verify_check_type(w, declared.text, a.ty, "local initializer")
+        kir_verify_bind(w, body_token(form, first), declared.text)
+        result = KirVerifyValue { ty: "void", stops: a.stops }
+    } else if str_eq(head, "var") {
+        result.ty = kir_verify_local(w, body_token(form, first))
+    } else if str_eq(head, "call") {
+        let target = body_token(form, first)
+        let id = sym_index_find(w.functions, target)
+        if id < 0 { kir_verify_problem(w, "undefined call target '" + target + "'") }
+        else {
+            let sig = w.signatures.index_get(id)
+            if values.len() != svec_len(sig.params) { kir_verify_problem(w, "wrong argument count for '" + target + "'") }
+            let mut arg = 0
+            while arg < values.len() && arg < svec_len(sig.params) {
+                let actual = values.index_get(arg).ty
+                let expected = svec_get(sig.params, arg)
+                let loaded = arg == 0 && str_eq(kir_verify_unwrap(actual), expected) &&
+                    !str_eq(expected, "str") && !str_eq(expected, "mem") && !str_starts_with(expected, "ref:")
+                // The legacy cleanup ABI accepts a typed callback in its i64 slot.
+                let callback = str_eq(target, "keel_cleanup_push") && arg == 2 &&
+                    str_eq(expected, "i64") && str_eq(actual, "fnptr:(i64,i32):void")
+                if !loaded && !callback { kir_verify_check_type(w, expected, actual, "call argument for '" + target + "'") }
+                arg += 1
+            }
+            result.ty = sig.result
+        }
+        result.stops = str_eq(target, "keel_trap")
+    } else if str_eq(head, "INVOKE") {
+        if str_starts_with(a.ty, "fnptr:") || str_starts_with(a.ty, "closure:") {
+            let sig = kir_verify_callable(a.ty)
+            if values.len() - 1 != svec_len(sig.params) { kir_verify_problem(w, "wrong argument count for indirect call") }
+            let mut arg = 1
+            while arg < values.len() && arg - 1 < svec_len(sig.params) {
+                kir_verify_check_type(w, svec_get(sig.params, arg - 1), values.index_get(arg).ty, "indirect call argument")
+                arg += 1
+            }
+            result.ty = sig.result
+        } else if !str_eq(a.ty, "") { kir_verify_problem(w, "indirect call requires a callable local, got " + a.ty) }
+    } else if returning {
+        if w.deferred { kir_verify_problem(w, "return exits a deferred block") }
+        if values.len() > 1 { kir_verify_problem(w, "return requires at most one operand") }
+        kir_verify_check_type(w, w.result, if values.len() == 0 { "void" } else { a.ty }, "return type")
+        result.stops = true
+        result.closed = true
+    } else if str_eq(head, "break") || str_eq(head, "BREAK") || str_eq(head, "continue") || str_eq(head, "CONTINUE") {
+        if w.loop_break.storage == 0 { kir_verify_problem(w, "loop terminator outside a loop") }
+        else if str_eq(head, "break") || str_eq(head, "BREAK") { write_state_cell(w.loop_break, 1) }
+        result.stops = true
+        result.closed = true
+    } else if typed {
+        result.ty = kir_verify_type(form, first).text
+        if str_eq(head, "ifexpr") && values.len() == 3 {
+            let c = values.index_get(2)
+            // Exiting branches produce no value; every other branch must
+            // satisfy the annotation, even if the condition is a literal.
+            if !str_eq(result.ty, "void") {
+                if !b.stops { kir_verify_check_type(w, result.ty, b.ty, "ifexpr branch") }
+                if !c.stops { kir_verify_check_type(w, result.ty, c.ty, "ifexpr branch") }
+            }
+            result.stops = b.stops && c.stops
+            // A literal condition has only one reachable successor.
+            if str_eq(body_token(form, ivec_get(positions, 0) + 1), "bool") {
+                result.stops = if str_eq(body_token(form, ivec_get(positions, 0) + 2), "1") { b.stops } else { c.stops }
+            }
+        }
+        if str_eq(head, "with_expr") && values.len() > 0 { result.stops = values.index_get(values.len() - 1).stops }
+        if str_eq(head, "match_expr") {
+            let seen = sym_index_new()
+            let mut covered = 0
+            let mut complete = false
+            let mut exits = values.len() > 1
+            let mut arm = 1
+            while arm < values.len() {
+                exits = exits && values.index_get(arm).stops
+                let pos = ivec_get(positions, arm)
+                if str_eq(body_token(form, pos + 1), "default") { complete = true }
+                let tag = kir_verify_match_tag(body_token(form, pos + 2))
+                if !str_eq(tag, "") && sym_index_find(seen, tag) < 0 {
+                    sym_index_insert(seen, tag, 0)
+                    covered += 1
+                }
+                arm += 1
+            }
+            result.stops = exits && (complete || covered == kir_verify_match_size(w, a.ty))
+        }
+    } else if str_eq(head, "intop") {
+        result.ty = if str_starts_with(body_token(form, first), "checked_") { kir_verify_option(a.ty) } else { a.ty }
+    } else if str_eq(head, "ARRAY_GET") {
+        let id = sym_index_find(w.arrays, a.ty)
+        if id >= 0 { result.ty = svec_get(w.array_elements, id) }
+    } else if str_eq(head, "orelse") {
+        if values.len() != 2 { kir_verify_problem(w, "orelse requires two operands") }
+        if str_starts_with(a.ty, "opt:") { result.ty = str_slice(a.ty, 4, str_len(a.ty)) }
+        else if str_starts_with(a.ty, "OPT_REF:") { result.ty = "ref:" + str_slice(a.ty, 8, str_len(a.ty)) }
+        else if !str_eq(a.ty, "") { kir_verify_problem(w, "orelse requires an optional operand") }
+        // A terminating fallback has no value to compare with the payload.
+        if !b.stops { kir_verify_check_type(w, result.ty, b.ty, "orelse fallback") }
+    } else if str_eq(head, "arm") || str_eq(head, "default") {
+        result = a
+    } else if str_eq(head, "wrap") {
+        result.ty = kir_verify_type(form, first + 1).text
+    } else if str_eq(head, "struct") || str_eq(head, "struct_spread") || str_eq(head, "ARRAY_LIT") || str_eq(head, "ARRAY_REPEAT") {
+        result.ty = "struct:" + body_token(form, first)
+    } else if str_eq(head, "enum") { result.ty = "enum:" + body_token(form, first)
+    } else if str_eq(head, "field") {
+        let field = if values.len() == 0 { "" } else { body_token(form, body_next(form, first)) }
+        let id = sym_index_find(w.fields, kir_verify_unwrap(a.ty) + "." + field)
+        if id >= 0 { result.ty = svec_get(w.field_types, id) }
+    } else if str_eq(head, "bool") || str_eq(head, "likely") || str_eq(head, "unlikely") { result.ty = "bool"
+    } else if str_eq(head, "int") || str_eq(head, "sizeof") || str_eq(head, "ALIGNOF") ||
+        str_eq(head, "SLICE_LEN") || str_eq(head, "slice_len") || str_eq(head, "BOX_ALLOC") ||
+        str_eq(head, "TYPED_ALLOC") || str_eq(head, "CHANNEL_PACK") || str_eq(head, "CTX_ID") { result.ty = "i64"
+    } else if str_eq(head, "float") { result.ty = "f64"
+    } else if str_eq(head, "str") || str_eq(head, "STRING_SUB") || str_eq(head, "FMT_SPEC") { result.ty = "str"
+    } else if str_eq(head, "void") || str_eq(head, "mem") { result.ty = head
+    } else if str_eq(head, "expr") || str_eq(head, "EXPR") || str_eq(head, "tail") {
+        result = a
+        if str_eq(head, "tail") { result.closed = true }
+    } else if str_eq(head, "bin") {
+        let op = body_token(form, first)
+        let boolean = str_eq(op, "==") || str_eq(op, "!=") || str_eq(op, "<") || str_eq(op, ">") ||
+            str_eq(op, "<=") || str_eq(op, ">=") || str_eq(op, "&&") || str_eq(op, "||")
+        result.ty = if boolean { "bool" } else { a.ty }
+    } else if str_eq(head, "un") {
+        result.ty = if str_eq(body_token(form, first), "!") { "bool" } else { a.ty }
+        if str_eq(body_token(form, first), "*") && str_starts_with(a.ty, "ptr") {
+            result.ty = str_slice(a.ty, kir_verify_colon(a.ty) + 1, str_len(a.ty))
+        }
+    } else if str_eq(head, "new") || str_eq(head, "NEW") { result.ty = "ref:" + a.ty
+    } else if str_eq(head, "new_in") || str_eq(head, "NEW_IN") { result.ty = "ref:" + b.ty
+    } else if str_eq(head, "ctx_get") { result.ty = kir_verify_option(kir_verify_type(form, first + 1).text)
+    } else if str_eq(head, "SLICE_BYTE") || str_eq(head, "slice_byte") {
+        if str_eq(a.ty, "str") { result.ty = "u8" }
+        else if str_starts_with(a.ty, "slice") { result.ty = str_slice(a.ty, kir_verify_colon(a.ty) + 1, str_len(a.ty)) }
+    } else if str_eq(head, "dyn_call") { result.ty = kir_verify_type(form, first + 2).text
+    } else if str_eq(head, "MATCH") { result.ty = a.ty
+    } else if str_eq(head, "SET") || str_eq(head, "set") {
+        kir_verify_check_type(w, a.ty, b.ty, "assignment")
+    } else {
+        let opaque = str_eq(head, "ARRAY_SUB") || str_eq(head, "ARRAY_WITH") ||
+            str_eq(head, "ARRAY_SET") || str_eq(head, "BOX_FREE") || str_eq(head, "CHANNEL_DISCARD") ||
+            str_eq(head, "CMD_SPEC") || str_eq(head, "cmd_spec") || str_eq(head, "SQL_QUERY") || str_eq(head, "sql_query") ||
+            str_eq(head, "fmt_spec") || str_eq(head, "LOG_TEMPLATE") || str_eq(head, "log_template") ||
+            str_eq(head, "PTR_STORE") || str_eq(head, "SPAWN_CLOSURE") || str_eq(head, "SCOPE_SPAWN_CLOSURE") ||
+            str_eq(head, "SELECT_WAIT_FAIR") || str_eq(head, "SLICE_SUB") || str_eq(head, "slice_sub") ||
+            str_eq(head, "SLICE_RANGE") || str_eq(head, "ASSERT") || str_eq(head, "UPDATE") || str_eq(head, "update") ||
+            str_eq(head, "try") || str_eq(head, "catch") || str_eq(head, "widen") ||
+            str_eq(head, "make_dyn") || str_eq(head, "if") || str_eq(head, "while") || str_eq(head, "for") ||
+            str_eq(head, "defer") || str_eq(head, "IF") || str_eq(head, "WHILE") || str_eq(head, "FOR") ||
+            str_eq(head, "DEFER") || str_eq(head, "WITH_MEM") || str_eq(head, "WITH_CTX") || str_eq(head, "ctx")
+        if !opaque { kir_verify_problem(w, "unknown KIR operation '" + head + "'") }
+    }
+    if scoped || str_eq(head, "defer") { kir_verify_restore(w, base) }
+    values.destroy()
+    return result
+}
+
+fn kir_verify_failure(line: KirVerifyLine, message: String) -> KirVerification {
+    return KirVerification { valid: false, file: line.file, line: line.line, column: line.column, message: message }
+}
+
+fn kir_strip_locations(text: String) -> String {
+    let out = buf_new()
+    let mut start = 0
+    let mut end = 0
+    while end <= str_len(text) {
+        if end == str_len(text) || str_at(text, end) == 10 {
+            let line = str_slice(text, start, end)
+            if !str_starts_with(line, "; @file ") && !str_starts_with(line, "; @loc ") {
+                buf_push_str(out, line)
+                if end < str_len(text) { buf_push_byte(out, 10) }
+            }
+            start = end + 1
+        }
+        end += 1
+    }
+    return buf_as_str(out)
+}
+
+fn kir_verify(text: String, fallback: String) -> KirVerification {
+    let lines = Vec[KirVerifyLine].new()
+    let files = sym_index_new()
+    let paths = svec_new()
+    let mut file = fallback
+    let mut source_line = 1
+    let mut column = 1
+    let mut w = KirVerifyWalk {
+        functions: sym_index_new(), signatures: Vec[KirVerifySignature].new(),
+        enums: sym_index_new(), arrays: sym_index_new(), array_elements: svec_new(),
+        fields: sym_index_new(), field_types: svec_new(), locals: sym_index_new(),
+        heads: ivec_new(), names: svec_new(), types: svec_new(), previous: ivec_new(),
+        count: new_state_cell(0), problem: svec_new(), result: "", loop_break: StateCell { storage: 0 }, deferred: false,
+    }
+    let mut start = 0
+    let mut end = 0
+    while end <= str_len(text) {
+        if end == str_len(text) || str_at(text, end) == 10 {
+            let mut first = start
+            while first < end && snapshot_form_space(str_at(text, first)) { first += 1 }
+            let line = str_slice(text, first, end)
+            if !str_eq(line, "") && (!str_starts_with(line, ";") ||
+                str_starts_with(line, "; @loc ") || str_starts_with(line, "; @file ")) {
+                let form = snapshot_form(line)
+                let head = body_token(form, 0)
+                if str_eq(head, ";") {
+                    if str_eq(body_token(form, 1), "@file") {
+                        let path = body_token(form, 3)
+                        if str_len(path) >= 2 {
+                            let decoded = buf_new()
+                            let mut p = 1
+                            while p < str_len(path) - 1 {
+                                if str_at(path, p) == 92 { p += 1 }
+                                buf_push_byte(decoded, str_at(path, p))
+                                p += 1
+                            }
+                            let id = svec_push(paths, buf_as_str(decoded))
+                            sym_index_insert(files, body_token(form, 2), id)
+                        }
+                    } else {
+                        let id = sym_index_find(files, body_token(form, 2))
+                        if id >= 0 { file = svec_get(paths, id) }
+                        source_line = kir_verify_decimal(body_token(form, 3))
+                        column = kir_verify_decimal(body_token(form, 4))
+                    }
+                } else {
+                    let row = KirVerifyLine { form: form, file: file, line: source_line, column: column }
+                    if !form.valid { return kir_verify_failure(row, "unbalanced parentheses or unterminated string") }
+                    lines.push(row)
+                    if str_eq(head, "FN") || str_eq(head, "EXT") {
+                        let ret = kir_verify_type(form, 2)
+                        if str_eq(ret.text, "") { return kir_verify_failure(row, "function has no return type") }
+                        let params = svec_new()
+                        let mut p = ret.next
+                        while p < svec_len(form.tokens) {
+                            if str_eq(body_token(form, p), "[") || str_eq(body_token(form, p), "]") { p += 1; continue }
+                            let ty = kir_verify_type(form, p)
+                            let mut param = ty.text
+                            if str_eq(head, "FN") {
+                                let colon = kir_verify_colon(param)
+                                if colon == str_len(param) { return kir_verify_failure(row, "function parameter has no type") }
+                                param = kir_verify_normal_type(str_slice(param, colon + 1, str_len(param)))
+                            }
+                            let _param = svec_push(params, param)
+                            p = ty.next
+                        }
+                        kir_verify_signature(w, body_token(form, 1), ret.text, params)
+                    } else if str_eq(head, "ATTR") && str_eq(body_token(form, 1), "struct") && str_eq(body_token(form, 3), "c_array") {
+                        let id = svec_push(w.array_elements, kir_verify_type(form, 5).text)
+                        sym_index_insert(w.arrays, "struct:" + body_token(form, 2), id)
+                    } else if str_eq(head, "ENUM") {
+                        let mut variants = 0
+                        let mut p = 2
+                        while p < svec_len(form.tokens) {
+                            let token = body_token(form, p)
+                            if str_eq(token, "(") { p = body_next(form, p) }
+                            else {
+                                if !str_eq(token, "[") && !str_eq(token, "]") { variants += 1 }
+                                p += 1
+                            }
+                        }
+                        sym_index_insert(w.enums, "enum:" + body_token(form, 1), variants)
+                    } else if str_eq(head, "STRUCT") || str_eq(head, "STRUCT_C") {
+                        let mut p = 2
+                        while p < svec_len(form.tokens) {
+                            if str_eq(body_token(form, p), "[") || str_eq(body_token(form, p), "]") { p += 1; continue }
+                            let field = kir_verify_type(form, p)
+                            let colon = kir_verify_colon(field.text)
+                            let id = svec_push(w.field_types, kir_verify_normal_type(str_slice(field.text, colon + 1, str_len(field.text))))
+                            sym_index_insert(w.fields, "struct:" + body_token(form, 1) + "." + str_slice(field.text, 0, colon), id)
+                            p = field.next
+                        }
+                    }
+                }
+            }
+            start = end + 1
+        }
+        end += 1
+    }
+    kir_verify_builtin(w, "println", "void", "str")
+    kir_verify_builtin(w, "print_str", "void", "str")
+    kir_verify_builtin(w, "print_i64", "void", "i64")
+    kir_verify_builtin(w, "print_bool", "void", "bool")
+    kir_verify_builtin(w, "print_f64", "void", "f64")
+    kir_verify_builtin(w, "arena_create", "mem", "i64")
+    kir_verify_builtin(w, "arena_destroy", "void", "mem")
+    kir_verify_builtin(w, "arena_used", "i64", "mem")
+    kir_verify_builtin(w, "arena_live", "i64", "mem")
+    kir_verify_builtin(w, "__keel_likely", "bool", "bool")
+    kir_verify_builtin(w, "__keel_unlikely", "bool", "bool")
+    kir_verify_builtin(w, "keel_trap", "void", "str")
+    let string_param = svec_new()
+    let _string = svec_push(string_param, "str")
+    kir_verify_signature(w, "$kir.string.evacuate", "str", string_param)
+    let strings = svec_new()
+    let _left = svec_push(strings, "str")
+    let _right = svec_push(strings, "str")
+    kir_verify_signature(w, "keel_str_concat", "str", strings)
+    let integers = svec_new()
+    let _lhs = svec_push(integers, "i64")
+    let _rhs = svec_push(integers, "i64")
+    kir_verify_signature(w, "assert_eq", "void", integers)
+    kir_verify_signature(w, "keel_assert_eq", "void", integers)
+    let frames = svec_new()
+    let bases = ivec_new()
+    let exits = ivec_new()
+    let branches = ivec_new()
+    let parents = ivec_new()
+    let loop_breaks = ivec_new()
+    let infinite_loops = ivec_new()
+    let deferred = ivec_new()
+    let match_sizes = ivec_new()
+    let match_seen = ivec_new()
+    let match_counts = ivec_new()
+    let mut depth = 0
+    let mut inside = false
+    let mut stopped = false
+    let mut closed = false
+    let mut row = KirVerifyLine { form: snapshot_form(""), file: file, line: source_line, column: column }
+    let mut n = 0
+    while n < lines.len() {
+        row = lines.index_get(n)
+        let form = row.form
+        let head = body_token(form, 0)
+        n += 1
+        if str_eq(head, "FN") {
+            if inside { return kir_verify_failure(row, "missing ENDFN") }
+            inside = true
+            stopped = false
+            closed = false
+            kir_verify_restore(w, 0)
+            w.result = kir_verify_type(form, 2).text
+            let mut p = kir_verify_type(form, 2).next
+            while p < svec_len(form.tokens) {
+                if str_eq(body_token(form, p), "[") || str_eq(body_token(form, p), "]") { p += 1; continue }
+                let ty = kir_verify_type(form, p)
+                let colon = kir_verify_colon(ty.text)
+                kir_verify_bind(w, str_slice(ty.text, 0, colon), str_slice(ty.text, colon + 1, str_len(ty.text)))
+                p = ty.next
+            }
+        } else if str_eq(head, "ENDFN") {
+            if !inside || depth != 0 { return kir_verify_failure(row, "unbalanced basic block or ENDFN") }
+            if !stopped && !str_eq(w.result, "void") { return kir_verify_failure(row, "non-void function has no return terminator") }
+            inside = false
+        } else if inside {
+            if str_eq(head, "EXT") || str_eq(head, "STRUCT") || str_eq(head, "STRUCT_C") || str_eq(head, "KIR") {
+                return kir_verify_failure(row, "declaration inside unterminated function")
+            }
+            let alternate = str_eq(head, "ELSE") || str_eq(head, "ARM") || str_eq(head, "DEFAULT")
+            let ending = str_starts_with(head, "END")
+            if alternate || ending {
+                closed = false
+                if depth == 0 { return kir_verify_failure(row, "basic block ending without opener") }
+                let opener = svec_get(frames, depth - 1)
+                let correct = (str_eq(opener, "IF") && (str_eq(head, "ELSE") || str_eq(head, "ENDIF"))) ||
+                    (str_eq(opener, "MATCH") && (str_eq(head, "ARM") || str_eq(head, "DEFAULT") || str_eq(head, "ENDMATCH"))) ||
+                    str_eq(head, "END" + opener)
+                if !correct { return kir_verify_failure(row, "mismatched basic block ending " + head) }
+                kir_verify_restore(w, ivec_get(bases, depth - 1))
+                if alternate {
+                    if str_eq(head, "ELSE") && ivec_get(branches, depth - 1) != 0 { return kir_verify_failure(row, "duplicate ELSE") }
+                    if str_eq(opener, "MATCH") {
+                        if ivec_get(branches, depth - 1) > 0 && !stopped { ivec_set(exits, depth - 1, 0) }
+                        let seen = ivec_get(match_seen, depth - 1)
+                        let tag = if str_eq(head, "DEFAULT") { "*" } else { kir_verify_match_tag(body_token(form, 1)) }
+                        if !str_eq(tag, "") && sym_index_find(seen, tag) < 0 {
+                            sym_index_insert(seen, tag, 0)
+                            ivec_set(match_counts, depth - 1, ivec_get(match_counts, depth - 1) + 1)
+                        }
+                    } else { ivec_set(exits, depth - 1, if stopped { 1 } else { 0 }) }
+                    ivec_set(branches, depth - 1, ivec_get(branches, depth - 1) + 1)
+                    stopped = false
+                    if str_eq(head, "ARM") {
+                        kir_verify_pattern(w, kir_verify_type(form, 1).text)
+                    }
+                } else {
+                    depth -= 1
+                    if str_eq(opener, "WHILE") {
+                        stopped = ivec_get(infinite_loops, depth) != 0 && read_state_cell(w.loop_break) == 0
+                    } else if str_eq(opener, "FOR") { stopped = false }
+                    else if str_eq(opener, "DEFER") { w.deferred = false; stopped = false }
+                    else if str_eq(opener, "IF") { stopped = stopped && ivec_get(exits, depth) != 0 && ivec_get(branches, depth) != 0 }
+                    else if str_eq(opener, "MATCH") {
+                        let complete = sym_index_find(ivec_get(match_seen, depth), "*") >= 0 ||
+                            ivec_get(match_counts, depth) == ivec_get(match_sizes, depth)
+                        stopped = stopped && ivec_get(exits, depth) != 0 && complete
+                    }
+                    stopped = stopped || ivec_get(parents, depth) != 0
+                    w.loop_break = StateCell { storage: ivec_get(loop_breaks, depth) }
+                    w.deferred = ivec_get(deferred, depth) != 0
+                }
+            } else {
+                if closed { return kir_verify_failure(row, "instruction after basic block terminator") }
+                let value = kir_verify_operation(w, form, head, 1, svec_len(form.tokens))
+                if svec_len(w.problem) > 0 { return kir_verify_failure(row, svec_get(w.problem, 0)) }
+                closed = value.closed
+                let parent_stopped = stopped
+                stopped = stopped || value.stops
+                if str_eq(head, "IF") || str_eq(head, "WHILE") || str_eq(head, "FOR") || str_eq(head, "MATCH") ||
+                    str_eq(head, "DEFER") || str_eq(head, "WITH_MEM") || str_eq(head, "WITH_CTX") {
+                    let infinite = str_eq(head, "WHILE") && kir_verify_true(form, 1)
+                    if depth == svec_len(frames) {
+                        let _frame = svec_push(frames, head)
+                        let _base = ivec_push(bases, read_state_cell(w.count))
+                        let _exit = ivec_push(exits, 0)
+                        let _branch = ivec_push(branches, 0)
+                        let _parent = ivec_push(parents, if parent_stopped { 1 } else { 0 })
+                        let _loop_break = ivec_push(loop_breaks, w.loop_break.storage)
+                        let _infinite = ivec_push(infinite_loops, if infinite { 1 } else { 0 })
+                        let _deferred = ivec_push(deferred, if w.deferred { 1 } else { 0 })
+                        let _size = ivec_push(match_sizes, -1)
+                        let _seen = ivec_push(match_seen, 0)
+                        let _count = ivec_push(match_counts, 0)
+                    } else {
+                        svec_set(frames, depth, head)
+                        ivec_set(bases, depth, read_state_cell(w.count))
+                        ivec_set(exits, depth, 0)
+                        ivec_set(branches, depth, 0)
+                        ivec_set(parents, depth, if parent_stopped { 1 } else { 0 })
+                        ivec_set(loop_breaks, depth, w.loop_break.storage)
+                        ivec_set(infinite_loops, depth, if infinite { 1 } else { 0 })
+                        ivec_set(deferred, depth, if w.deferred { 1 } else { 0 })
+                    }
+                    if str_eq(head, "MATCH") {
+                        ivec_set(match_sizes, depth, kir_verify_match_size(w, value.ty))
+                        ivec_set(match_seen, depth, sym_index_new())
+                        ivec_set(match_counts, depth, 0)
+                        ivec_set(exits, depth, 1)
+                    }
+                    depth += 1
+                    stopped = false
+                    if str_eq(head, "WHILE") || str_eq(head, "FOR") { w.loop_break = new_state_cell(0) }
+                    if str_eq(head, "FOR") { kir_verify_bind(w, body_token(form, 1), "i64") }
+                    if str_eq(head, "DEFER") { w.deferred = true; w.loop_break = StateCell { storage: 0 } }
+                }
+            }
+        } else if !str_eq(head, "KIR") && !str_eq(head, "EXT") && !str_eq(head, "STRUCT") &&
+            !str_eq(head, "STRUCT_C") && !str_eq(head, "ENUM") && !str_eq(head, "ATTR") &&
+            !str_eq(head, "TRAIT") && !str_eq(head, "VTABLE") && !str_eq(head, "CTX_KEY") && !str_eq(head, "CTX_SLOT") {
+            return kir_verify_failure(row, "instruction outside function")
+        }
+    }
+    if inside { return kir_verify_failure(row, "missing ENDFN") }
+    if lines.len() == 0 || (!str_eq(body_token(lines.index_get(0).form, 0), "KIR") || !str_eq(body_token(lines.index_get(0).form, 1), "2")) {
+        return kir_verify_failure(row, "missing KIR header")
+    }
+    return KirVerification { valid: true, file: file, line: source_line, column: column, message: "" }
+}
+
+fn kir_verify_report(st: CompilerState, kir: String, fallback: String) -> bool {
+    let result = kir_verify(kir, fallback)
+    if !result.valid {
+        report_error(st, "E9901", result.file, result.line, result.column, "ICE[E9901]: invalid emitted KIR: " + result.message)
+    }
+    return result.valid
+}

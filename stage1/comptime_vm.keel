@@ -25,6 +25,8 @@ struct ComptimeVM {
     st: CompilerState,
     remaining: StateCell,
     failed: StateCell,
+    field_default_start: i64,
+    field_default_end: i64,
 }
 
 struct ComptimeFrame {
@@ -143,7 +145,7 @@ fn comptime_composite(kind: i64, ty: i64, tag: i64, node: i64) -> ComptimeValue 
 fn comptime_type_has_ref(st: CompilerState, ty: i64, visited: i64) -> bool {
     let kind: i64 = aggregate_kind(st, ty)
     if kind == 9 { return true }
-    if kind != 1 && kind != 2 && kind != 3 && kind != 4 && kind != 5 && kind != 6 && kind != 20 {
+    if kind != 1 && kind != 2 && kind != 3 && kind != 4 && kind != 5 && kind != 6 && kind != 20 && kind != 22 {
         return false
     }
     if ty < first_aggregate_type() || contains_number(visited, ty) { return false }
@@ -219,7 +221,8 @@ fn comptime_bool(value: bool) -> ComptimeValue {
 }
 
 fn comptime_vm(st: CompilerState) -> ComptimeVM {
-    return ComptimeVM { st: st, remaining: new_state_cell(1000000), failed: new_state_cell(0) }
+    return ComptimeVM { st: st, remaining: new_state_cell(1000000), failed: new_state_cell(0),
+        field_default_start: 0, field_default_end: 0 }
 }
 
 fn comptime_fail(vm: ComptimeVM, pos: i64, code: String, message: String) {
@@ -324,8 +327,8 @@ fn comptime_number(vm: ComptimeVM, pos: i64, negative: bool) -> ComptimeValue {
         base = builtin.bitcast[u64](integer_base(str_at(word, 1)))
         if base != 10 { i = 2 }
     }
-    let mut limit: u64 = 9223372036854775807
-    if negative { limit += 1 }
+    let mut limit: u64 = builtin.bitcast[u64](-1)
+    if negative { limit = 9223372036854775808 }
     let mut amount: u64 = 0
     while i < str_len(word) {
         let digit: i64 = digit_value(str_at(word, i))
@@ -342,6 +345,9 @@ fn comptime_number(vm: ComptimeVM, pos: i64, negative: bool) -> ComptimeValue {
     }
     if negative && amount == 9223372036854775808 {
         return comptime_value(0, -9223372036854775808, "")
+    }
+    if !negative && amount > 9223372036854775807 {
+        return comptime_value(12, builtin.bitcast[i64](amount), "")
     }
     let mut value: i64 = builtin.bitcast[i64](amount)
     if negative { value = -value }
@@ -389,8 +395,107 @@ fn comptime_integer(vm: ComptimeVM, pos: i64, op: i64, a: i64, b: i64) -> Compti
     return comptime_void()
 }
 
-fn comptime_mask_integer(bits: i64, ty: i64) -> i64 {
-    let width: i64 = integer_bit_width(ty)
+fn comptime_integer_magnitude_limit(st: CompilerState, ty: i64, negative: bool) -> u64 {
+    let width: i64 = configured_integer_bit_width(st, ty)
+    if width >= 64 { return integer_magnitude_limit(ty, negative) }
+    if is_unsigned_type(ty) { return (1 << builtin.bitcast[u64](width)) - 1 }
+    let maximum: u64 = (1 << builtin.bitcast[u64](width - 1)) - 1
+    if negative { return maximum + 1 }
+    return maximum
+}
+
+fn comptime_unsigned_arithmetic(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
+    // Storage is i64 even when the value's high bit belongs to u64/usize.
+    let ty: i64 = if is_unsigned_type(left.ty) { left.ty } else { right.ty }
+    let lhs: ComptimeValue = comptime_coerce(vm, pos, ty, left)
+    let rhs: ComptimeValue = comptime_coerce(vm, pos, ty, right)
+    if read_state_cell(vm.failed) != 0 { return comptime_void() }
+    let a: u64 = builtin.bitcast[u64](lhs.bits)
+    let b: u64 = builtin.bitcast[u64](rhs.bits)
+    let maximum: u64 = comptime_integer_magnitude_limit(vm.st, ty, false)
+    if op == 43 {
+        if a <= maximum - b { return comptime_value(ty, builtin.bitcast[i64](a + b), "") }
+    } else if op == 45 {
+        if a >= b { return comptime_value(ty, builtin.bitcast[i64](a - b), "") }
+    } else if op == 42 {
+        if b == 0 { return comptime_value(ty, 0, "") }
+        if a <= maximum / b { return comptime_value(ty, builtin.bitcast[i64](a * b), "") }
+    } else {
+        return comptime_not_allowed(vm, pos, "apply this integer operator")
+    }
+    comptime_fail(vm, pos, "E0813", "comptime unsigned arithmetic overflow")
+    return comptime_void()
+}
+
+fn comptime_integer_compare(left: ComptimeValue, right: ComptimeValue, op: i64) -> bool {
+    let left_unsigned: bool = is_unsigned_type(left.ty)
+    let right_unsigned: bool = is_unsigned_type(right.ty)
+    let mut less: bool = false
+    let mut greater: bool = false
+    if left_unsigned && right_unsigned {
+        let a: u64 = builtin.bitcast[u64](left.bits)
+        let b: u64 = builtin.bitcast[u64](right.bits)
+        less = a < b
+        greater = a > b
+    } else if left_unsigned {
+        if right.bits < 0 { greater = true }
+        else {
+            let a: u64 = builtin.bitcast[u64](left.bits)
+            let b: u64 = builtin.bitcast[u64](right.bits)
+            less = a < b
+            greater = a > b
+        }
+    } else if right_unsigned {
+        if left.bits < 0 { less = true }
+        else {
+            let a: u64 = builtin.bitcast[u64](left.bits)
+            let b: u64 = builtin.bitcast[u64](right.bits)
+            less = a < b
+            greater = a > b
+        }
+    } else {
+        less = left.bits < right.bits
+        greater = left.bits > right.bits
+    }
+    if op == 60 { return less }
+    if op == 62 { return greater }
+    if op == 13 { return !greater }
+    return !less
+}
+
+fn comptime_signed_minimum(st: CompilerState, ty: i64) -> i64 {
+    let width: i64 = configured_integer_bit_width(st, ty)
+    if width >= 64 { return -9223372036854775808 }
+    if width <= 1 { return -1 }
+    return -(1 << (width - 1))
+}
+
+fn comptime_integer_divrem(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
+    let ty: i64 = if left.ty == 0 { right.ty } else { left.ty }
+    let lhs: ComptimeValue = comptime_coerce(vm, pos, ty, left)
+    let rhs: ComptimeValue = comptime_coerce(vm, pos, ty, right)
+    if read_state_cell(vm.failed) != 0 { return comptime_void() }
+    if rhs.bits == 0 {
+        comptime_fail(vm, pos, "E0813", "comptime division by zero")
+        return comptime_void()
+    }
+    if is_unsigned_type(ty) {
+        let a: u64 = builtin.bitcast[u64](lhs.bits)
+        let b: u64 = builtin.bitcast[u64](rhs.bits)
+        if op == 47 { return comptime_value(ty, builtin.bitcast[i64](a / b), "") }
+        return comptime_value(ty, builtin.bitcast[i64](a % b), "")
+    }
+    let minimum: i64 = comptime_signed_minimum(vm.st, ty)
+    if lhs.bits == minimum && rhs.bits == -1 {
+        comptime_fail(vm, pos, "E0813", "comptime signed arithmetic overflow")
+        return comptime_void()
+    }
+    if op == 47 { return comptime_value(ty, lhs.bits / rhs.bits, "") }
+    return comptime_value(ty, lhs.bits % rhs.bits, "")
+}
+
+fn comptime_mask_integer(st: CompilerState, bits: i64, ty: i64) -> i64 {
+    let width: i64 = configured_integer_bit_width(st, ty)
     if width <= 0 || width >= 64 { return bits }
     let modulus: i64 = 1 << width
     let mut value: i64 = bits % modulus
@@ -401,12 +506,12 @@ fn comptime_mask_integer(bits: i64, ty: i64) -> i64 {
 
 fn comptime_bitwise(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
     let ty: i64 = left.ty
-    let width: i64 = integer_bit_width(ty)
+    let width: i64 = configured_integer_bit_width(vm.st, ty)
     if width <= 0 || width > 64 {
         return comptime_not_allowed(vm, pos, "apply this bitwise operator")
     }
-    let a: i64 = comptime_mask_integer(left.bits, ty)
-    let b: i64 = comptime_mask_integer(right.bits, ty)
+    let a: i64 = comptime_mask_integer(vm.st, left.bits, ty)
+    let b: i64 = comptime_mask_integer(vm.st, right.bits, ty)
     let mut bits: i64 = 0
     if op == 38 {
         bits = a & b
@@ -415,12 +520,12 @@ fn comptime_bitwise(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, righ
     } else {
         bits = a ^ b
     }
-    return comptime_value(ty, comptime_mask_integer(bits, ty), "")
+    return comptime_value(ty, comptime_mask_integer(vm.st, bits, ty), "")
 }
 
 fn comptime_shift(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
     let ty: i64 = left.ty
-    let width: i64 = integer_bit_width(ty)
+    let width: i64 = configured_integer_bit_width(vm.st, ty)
     if width <= 0 || width > 64 {
         return comptime_not_allowed(vm, pos, "apply this shift operator")
     }
@@ -429,7 +534,7 @@ fn comptime_shift(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right:
         return comptime_void()
     }
     let count: i64 = right.bits
-    let value: i64 = comptime_mask_integer(left.bits, ty)
+    let value: i64 = comptime_mask_integer(vm.st, left.bits, ty)
     let mut bits: i64 = 0
     if op == 256 {
         bits = builtin.bitcast[i64](builtin.bitcast[u64](value) << builtin.bitcast[u64](count))
@@ -438,17 +543,17 @@ fn comptime_shift(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right:
     } else {
         bits = value >> count
     }
-    return comptime_value(ty, comptime_mask_integer(bits, ty), "")
+    return comptime_value(ty, comptime_mask_integer(vm.st, bits, ty), "")
 }
 
 fn comptime_bitwise_not(vm: ComptimeVM, pos: i64, value: ComptimeValue) -> ComptimeValue {
     let ty: i64 = value.ty
-    let width: i64 = integer_bit_width(ty)
+    let width: i64 = configured_integer_bit_width(vm.st, ty)
     if width <= 0 || width > 64 {
         return comptime_not_allowed(vm, pos, "apply unary `~`")
     }
-    let bits: i64 = ~comptime_mask_integer(value.bits, ty)
-    return comptime_value(ty, comptime_mask_integer(bits, ty), "")
+    let bits: i64 = ~comptime_mask_integer(vm.st, value.bits, ty)
+    return comptime_value(ty, comptime_mask_integer(vm.st, bits, ty), "")
 }
 
 fn comptime_hex_mantissa(value: i64) -> String {
@@ -538,6 +643,49 @@ fn comptime_integer_equal(left: ComptimeValue, right: ComptimeValue) -> bool {
     return left.bits == right.bits
 }
 
+// Arena handles identify allocations, not values. Compare the shape and active
+// payload recursively, using the same scalar rules at every leaf.
+fn comptime_value_equal(vm: ComptimeVM, pos: i64, left: ComptimeValue, right: ComptimeValue, depth: i64) -> bool {
+    if !comptime_step(vm, pos, depth) { return false }
+    if left.result != right.result { return false }
+    if left.result != 0 {
+        if left.ty != right.ty { return false }
+        if left.result == 3 { return true }
+        let mut a: ComptimeValue = comptime_node_value(vm.st, left)
+        let mut b: ComptimeValue = comptime_node_value(vm.st, right)
+        if left.payload >= 0 { a.ty = left.payload }
+        if right.payload >= 0 { b.ty = right.payload }
+        return comptime_value_equal(vm, pos, a, b, depth + 1)
+    }
+    if is_integer_type(left.ty) && is_integer_type(right.ty) {
+        return comptime_integer_equal(left, right)
+    }
+    if is_numeric_type(left.ty) && is_numeric_type(right.ty) &&
+        (is_float_type(left.ty) || is_float_type(right.ty)) {
+        return comptime_float_operand(left) == comptime_float_operand(right)
+    }
+    if left.ty != right.ty || left.bits != right.bits || !str_eq(left.text, right.text) { return false }
+    let st: CompilerState = vm.st
+    if left.node < 0 && right.node < 0 { return true }
+    // A payload-free variant may be represented with or without an empty node.
+    if left.node < 0 || right.node < 0 {
+        if aggregate_kind(st, left.ty) != 3 { return false }
+        return comptime_node_len(st, left.node) == 0 && comptime_node_len(st, right.node) == 0
+    }
+    if comptime_node_kind(st, left.node) != comptime_node_kind(st, right.node) ||
+        comptime_node_ty(st, left.node) != comptime_node_ty(st, right.node) ||
+        comptime_node_tag(st, left.node) != comptime_node_tag(st, right.node) { return false }
+    let count: i64 = comptime_node_len(st, left.node)
+    if count != comptime_node_len(st, right.node) { return false }
+    let mut i: i64 = 0
+    while i < count {
+        if !comptime_value_equal(vm, pos, comptime_elem_get(st, left.node, i),
+            comptime_elem_get(st, right.node, i), depth + 1) { return false }
+        i += 1
+    }
+    return true
+}
+
 fn comptime_binary(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right: ComptimeValue) -> ComptimeValue {
     if left.result == 2 { return left }
     if right.result == 2 { return right }
@@ -549,16 +697,16 @@ fn comptime_binary(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right
         return comptime_float_binary(vm, pos, op, left, right)
     }
     if op == 11 || op == 12 {
-        let mut equal: bool = left.ty == right.ty && left.bits == right.bits && str_eq(left.text, right.text)
-        if is_integer_type(left.ty) && is_integer_type(right.ty) {
-            equal = comptime_integer_equal(left, right)
-        }
+        let equal: bool = comptime_value_equal(vm, pos, left, right, 0)
         return comptime_bool(equal == (op == 11))
     }
     if op == 15 || op == 16 {
         return comptime_bool(comptime_truth(vm, pos, right))
     }
-    if op == 17 && left.ty == 1 && right.ty == 1 {
+    if (op == 43 || op == 17) && left.ty == 1 && right.ty == 1 {
+        if pos >= vm.field_default_start && pos < vm.field_default_end {
+            return comptime_not_allowed(vm, pos, "concatenate strings directly in a struct field default")
+        }
         if str_len(left.text) + str_len(right.text) > 16777216 {
             comptime_fail(vm, pos, "E0813", "comptime string size exceeded")
             return comptime_void()
@@ -566,13 +714,27 @@ fn comptime_binary(vm: ComptimeVM, pos: i64, op: i64, left: ComptimeValue, right
         return comptime_value(1, 0, left.text + right.text)
     }
     if is_integer_type(left.ty) && is_integer_type(right.ty) {
+        if op == 60 || op == 62 || op == 13 || op == 14 {
+            return comptime_bool(comptime_integer_compare(left, right, op))
+        }
         if op == 38 || op == 124 || op == 94 {
             return comptime_bitwise(vm, pos, op, left, right)
         }
         if op == 256 || op == 257 {
             return comptime_shift(vm, pos, op, left, right)
         }
-        return comptime_integer(vm, pos, op, left.bits, right.bits)
+        if op == 47 || op == 37 {
+            return comptime_integer_divrem(vm, pos, op, left, right)
+        }
+        if is_unsigned_type(left.ty) || is_unsigned_type(right.ty) {
+            return comptime_unsigned_arithmetic(vm, pos, op, left, right)
+        }
+        let ty: i64 = if left.ty == 0 { right.ty } else { left.ty }
+        let lhs: ComptimeValue = comptime_coerce(vm, pos, ty, left)
+        let rhs: ComptimeValue = comptime_coerce(vm, pos, ty, right)
+        if read_state_cell(vm.failed) != 0 { return comptime_void() }
+        let value: ComptimeValue = comptime_integer(vm, pos, op, lhs.bits, rhs.bits)
+        return comptime_coerce(vm, pos, ty, value)
     }
     return comptime_not_allowed(vm, pos, "apply this operator to the operands")
 }
@@ -604,7 +766,8 @@ fn comptime_expression_end(st: CompilerState, comma: bool) -> i64 {
         if depth == 0 {
             if kind == 125 || kind == 59 || (comma && kind == 44) { break }
             if cur_pos(st) > start && token_line(st, cur_pos(st)) != token_line(st, cur_pos(st) - 1) && !at_kw(st, "else") {
-                break
+                // A trailing binary operator continues the initializer onto the next line.
+                if binary_precedence(peek_kind_at(st, -1)) == 0 { break }
             }
         }
         if kind == 40 || kind == 91 || kind == 123 || kind == 24 { depth += 1 }
@@ -800,10 +963,14 @@ fn comptime_coerce(vm: ComptimeVM, pos: i64, ty: i64, value: ComptimeValue) -> C
     }
     if is_integer_type(ty) && (is_integer_type(value.ty) || value.ty == 16) {
         let number: i64 = value.bits
-        let negative: bool = number < 0
+        let mut negative: bool = number < 0
         let mut magnitude: u64 = builtin.bitcast[u64](number)
-        if negative { magnitude = builtin.bitcast[u64](-(number + 1)) + 1 }
-        if (negative && is_unsigned_type(ty)) || magnitude > integer_magnitude_limit(ty, negative) {
+        if is_unsigned_type(value.ty) {
+            negative = false
+        } else if negative {
+            magnitude = builtin.bitcast[u64](-(number + 1)) + 1
+        }
+        if (negative && is_unsigned_type(ty)) || magnitude > comptime_integer_magnitude_limit(st, ty, negative) {
             comptime_fail(vm, pos, "E0813", "comptime value exceeds " + type_name(vm.st, ty))
             return comptime_void()
         }
@@ -1735,6 +1902,37 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
     if peek_kind(st) == 91 { return comptime_array_literal(vm, frame, pos, enabled, depth + 1) }
     if consume_kind(st, 40) {
         let value: ComptimeValue = comptime_expression(vm, frame, 1, enabled, depth + 1)
+        if consume_kind(st, 44) {
+            let elements: i64 = ivec_new()
+            let types: i64 = ivec_new()
+            let first: i64 = comptime_slot()
+            comptime_store(first, value)
+            let _first: i64 = ivec_push(elements, first)
+            let _type: i64 = ivec_push(types, value.ty)
+            while peek_kind(st) != 41 && peek_kind(st) != 0 {
+                let start: i64 = cur_pos(st)
+                let element: ComptimeValue = comptime_expression(vm, frame, 1, enabled, depth + 1)
+                if cur_pos(st) == start { break }
+                let slot: i64 = comptime_slot()
+                comptime_store(slot, element)
+                let _slot: i64 = ivec_push(elements, slot)
+                let _ty: i64 = ivec_push(types, element.ty)
+                if !consume_kind(st, 44) { break }
+            }
+            let _close: bool = expect_kind(st, 41, "`)` after comptime tuple")
+            if !enabled || read_state_cell(vm.failed) != 0 { return comptime_void() }
+            let ty: i64 = tuple_type(st, pos, types)
+            if ty < 0 || !comptime_pure_type(vm, pos, ty) { return comptime_void() }
+            let count: i64 = ivec_len(elements)
+            let node: i64 = comptime_alloc(vm, pos, COMPTIME_NODE_STRUCT, ty, 0, count)
+            if node < 0 { return comptime_void() }
+            let mut i: i64 = 0
+            while i < count {
+                comptime_elem_set(st, node, i, comptime_load(ivec_get(elements, i)))
+                i += 1
+            }
+            return comptime_composite(COMPTIME_NODE_STRUCT, ty, 0, node)
+        }
         let _close: bool = expect_kind(st, 41, "`)` in comptime expression")
         return value
     }
@@ -1762,7 +1960,7 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
             return comptime_float(vm, pos, value.ty, -comptime_float_operand(value))
         }
         if !is_integer_type(value.ty) { return comptime_not_allowed(vm, pos, "negate this value") }
-        return comptime_integer(vm, pos, 45, 0, value.bits)
+        return comptime_coerce(vm, pos, value.ty, comptime_integer(vm, pos, 45, 0, value.bits))
     }
     if kind == 2 || kind == 3 || kind == 5 || kind == 4 {
         let text: String = peek_text(st)
@@ -2280,7 +2478,8 @@ fn comptime_kir_value(st: CompilerState, pos: i64, expected: i64, value: Comptim
             let names: i64 = member_names(st, ty)
             let types: i64 = member_types(st, ty)
             let out: i64 = buf_new()
-            buf_push_str(out, "(struct " + aggregate_name(st, ty))
+            let name = if aggregate_kind(st, ty) == AGG_TUPLE { tuple_name(st, ty) } else { aggregate_name(st, ty) }
+            buf_push_str(out, "(struct " + name)
             let mut i: i64 = 0
             while i < svec_len(names) {
                 let field: String = comptime_kir_value(st, pos, ivec_get(types, i),
@@ -2329,7 +2528,7 @@ fn comptime_kir_value(st: CompilerState, pos: i64, expected: i64, value: Comptim
     let mut bits: i64 = value.bits
     if expected >= 0 && is_numeric_type(expected) && is_numeric_type(value.ty) {
         ty = expected
-        if is_integer_type(ty) { bits = comptime_mask_integer(bits, ty) }
+        if is_integer_type(ty) { bits = comptime_mask_integer(st, bits, ty) }
     }
     if ty == 1 { return kir_string(value.text) }
     if ty == 2 { return "(bool " + i64_text(bits) + ")" }

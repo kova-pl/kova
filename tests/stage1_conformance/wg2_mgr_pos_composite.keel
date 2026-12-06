@@ -1,6 +1,6 @@
 package wg2_mgr_pos_composite
 
-import std.mem.{MemManager, QuotaArenaMgr}
+import std.mem.{MemPolicy, PolicyMgr, QuotaArenaMgr}
 import std.task.{LimitMgr, SpawnErr, TaskManager, TaskMgr}
 import std.err.{ErrorManager, ServiceErrMgr, TrapAction}
 
@@ -28,24 +28,15 @@ impl HttpMgr {
         let mem = self.mem
         let tasks = self.tasks
         let errs = self.errs
-        mem.destroy()
+        unsafe { mem.destroy() }
         tasks.destroy()
         errs.destroy()
     }
 }
 
-impl MemManager for HttpMgr {
-    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
-        return self.mem.alloc_bytes(size, align)
-    }
-
-    pub fn reset(self) -> void {
-        self.mem.reset()
-    }
-
-    pub fn used_bytes(self) -> i64 {
-        return self.mem.used_bytes()
-    }
+impl MemPolicy for HttpMgr {
+    pub fn admit(self, size: i64, align: i64) -> bool { return size <= 4096 && align <= 128 }
+    pub fn record(self, size: i64, align: i64, success: bool) -> void {}
 }
 
 impl TaskManager for HttpMgr {
@@ -83,14 +74,15 @@ fn keel_vthread_entry(entry: i64, arg: i64) -> void {
 fn main() -> i64 {
     let manager = HttpMgr.create()
     defer manager.destroy()
-    with (manager) {
+    let storage = PolicyMgr.create(manager.mem, manager)
+    with (mem: storage, task: manager, err: manager) {
         let item = new Item { value: 41 }
         assert_eq(item.value + 1, 42)
         assert_eq(match manager.spawn_entry(1, 0) { Ok(_) => 1, Err(_) => 0 }, 1)
         assert_eq(if manager.join_all(0) { 1 } else { 0 }, 1)
         assert_msg(false, "composite conformance trap")
     }
-    assert_eq(manager.used_bytes() > 0, true)
+    assert_eq(storage.used_bytes() > 0, true)
     assert_eq(manager.trap_count(), 1)
     assert_eq(manager.last_trap() == "composite conformance trap", true)
     return 0

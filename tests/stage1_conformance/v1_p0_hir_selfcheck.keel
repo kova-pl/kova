@@ -401,7 +401,7 @@ fn check_linear(leak: bool) {
     if leak {
         require_only(issues, "E0709", 106)
     } else {
-        require_only(issues, "E0208", 108)
+        require_only(issues, "E0910", 108)
     }
 }
 
@@ -421,10 +421,10 @@ fn check_unwind() {
     let func = fixture_function(f, "unwind", result)
     let resource = fixture_var(hir, func, "resource", token, none, 110, false)
     fixture_let(hir, func.body, resource, fixture_call(hir, token, "create", none, 110), "", 110)
-    let mut errdefer = hir_stmt(HIR_STMT_ERRDEFER, 111)
-    errdefer.body = hir_add_body(hir)
-    fixture_destroy(f, errdefer.body, resource, "destroy", 112)
-    let cleanup = hir_add_stmt(hir, func.body, errdefer)
+    let mut cleanup_stmt = hir_stmt(HIR_STMT_ERRDEFER, 111)
+    cleanup_stmt.body = hir_add_body(hir)
+    fixture_destroy(f, cleanup_stmt.body, resource, "destroy", 112)
+    let cleanup = hir_add_stmt(hir, func.body, cleanup_stmt)
     let mut fallible = hir_expr(HIR_EXPR_CALL, result, 113)
     fallible.may_trap = true
     fallible.may_cancel = true
@@ -464,6 +464,36 @@ fn check_unwind() {
     require_diagnostic(issues, 1, "E0912", 111)
     require_diagnostic(issues, 2, "E0912", 111)
     println("errdefer error trap cancel")
+}
+
+fn check_errdefer_reuse(guarded: bool, reason: i64) -> void {
+    let f = hir_fixture()
+    let hir = f.hir
+    let none = HirIslandId { slot: -1 }
+    let token = hir_add_type(hir.types, hir_type(HIR_TY_UNIQUE, "Token"))
+    let result = fixture_result(f)
+    let func = fixture_function(f, "errdefer_reuse", result)
+    let resource = fixture_var(hir, func, "resource", token, none, 117, false)
+    let hook = if guarded { "destroy" } else { "" }
+    fixture_let(hir, func.body, resource, fixture_call(hir, token, "create", none, 117), hook, 117)
+    let mut cleanup_stmt = hir_stmt(HIR_STMT_ERRDEFER, 118)
+    cleanup_stmt.body = hir_add_body(hir)
+    fixture_destroy(f, cleanup_stmt.body, resource, "destroy", 118)
+    let reused = hir_var(hir, func, fixture_binding(hir, resource), 119)
+    fixture_use(hir, cleanup_stmt.body, HIR_STMT_EXPR, reused, 119)
+    let _cleanup = hir_add_stmt(hir, func.body, cleanup_stmt)
+    let kind = if reason == HIR_EXIT_ERROR { HIR_STMT_RETURN } else if reason == HIR_EXIT_TRAP { HIR_STMT_TRAP } else { HIR_STMT_CANCEL }
+    let mut exit_stmt = hir_stmt(kind, 120)
+    exit_stmt.error_return = reason == HIR_EXIT_ERROR
+    if exit_stmt.error_return {
+        let mut error_value = hir_expr(HIR_EXPR_ENUM, result, 120)
+        error_value.number = 1
+        error_value.args.push(fixture_literal(hir, f.integer, 1, 120))
+        exit_stmt.value = hir_add_expr(hir, error_value)
+    }
+    let _exit = hir_add_stmt(hir, func.body, exit_stmt)
+    let code = if guarded { "E0910" } else { "E0208" }
+    require_only(fixture_validate(hir, func), code, 119)
 }
 
 fn check_discard() {
@@ -640,6 +670,12 @@ fn main() -> i64 {
     check_discard()
     check_dead_and_match()
     check_unwind()
+    check_errdefer_reuse(true, HIR_EXIT_ERROR)
+    check_errdefer_reuse(false, HIR_EXIT_ERROR)
+    check_errdefer_reuse(true, HIR_EXIT_TRAP)
+    check_errdefer_reuse(false, HIR_EXIT_TRAP)
+    check_errdefer_reuse(true, HIR_EXIT_CANCEL)
+    check_errdefer_reuse(false, HIR_EXIT_CANCEL)
     check_kir()
     return 0
 }

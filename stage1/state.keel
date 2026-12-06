@@ -9,6 +9,12 @@ import std.collections.{Vec}
 import rt_pkg_policy.{is_rt_package_name}
 
 
+// Expression parsers use -1 after a diagnostic. Type lookup also still
+// uses this legacy sentinel for failed resolution; migrating those callers
+// requires a separate parser/generic change. -2 is an unresolved open type,
+// and values <= -3 belong to deferred numeric literals.
+const TY_ERROR: i64 = -1
+
 // CompilerState is passed by value. A cell shares its one-element storage
 // across copies so the cursor, flags, and replaceable handles remain mutable.
 struct StateCell {
@@ -49,6 +55,8 @@ struct ContextSlot {
 }
 
 struct CompilerState {
+    // A singleton also records a completed read of an empty stdin stream.
+    stdin_source: i64,
     tok_kinds: i64,
     lazy_import_positions: i64,
     lazy_imports: Vec[LazyImport],
@@ -540,6 +548,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         receiver_loans: new_state_cell(0),
         expression_sensitivity: new_state_cell(0),
         sensitive_tuple: new_state_cell(0),
+        stdin_source: svec_new(),
         tok_texts: svec_new(),
         tok_files: svec_new(),
         tok_lines: ivec_new(),
@@ -1146,6 +1155,10 @@ fn configured_pointer_width(st: CompilerState) -> i64 {
     return 64
 }
 
+fn configured_integer_bit_width(st: CompilerState, ty: i64) -> i64 {
+    return integer_bit_width_for_target(ty, configured_pointer_width(st))
+}
+
 fn integer_bit_width(ty: i64) -> i64 {
     if ty == 13 || ty == 14 { return unsafe { host_pointer_width() } }
     return integer_bit_width_for_target(ty, 64)
@@ -1235,30 +1248,158 @@ fn ty_to_kir(st: CompilerState, ty: i64) -> String {
 }
 
 fn type_name(st: CompilerState, ty: i64) -> String {
-    if ty == 1 {
-        return "String"
+    // parser.keel also uses nominal names as KIR symbol identities. Keep
+    // that contract until those callers use a dedicated symbol operation.
+    let kind = aggregate_kind(st, ty)
+    if kind >= AGG_STRUCT && kind <= AGG_ENUM { return aggregate_name(st, ty) }
+    return diagnostic_type_name(st, ty)
+}
+
+fn diagnostic_type_name(st: CompilerState, ty: i64) -> String {
+    if ty == TY_ERROR { return "<error>" }
+    if ty < 0 { return "<unresolved>" }
+    if ty == 1 { return "String" }
+    if ty == 5 { return "Option[i64]" }
+    if ty < first_aggregate_type() { return primitive_kir_type(ty) }
+    let out = buf_new()
+    append_type_name(st, out, ty)
+    return buf_as_str(out)
+}
+
+fn append_type_names(st: CompilerState, out: i64, types: i64, start: i64, separator: String) -> void {
+    let mut i = start
+    while i < ivec_len(types) {
+        if i > start { buf_push_str(out, separator) }
+        append_type_name(st, out, ivec_get(types, i))
+        i += 1
     }
-    if ty == 5 {
-        return "Option[i64]"
-    }
-    if aggregate_kind(st, ty) == 22 {
-        let types: i64 = member_types(st, ty)
-        let mut out: String = "("
-        let mut i: i64 = 0
-        while i < ivec_len(types) {
-            if i > 0 { out = out + ", " }
-            out = out + type_name(st, ivec_get(types, i))
+}
+
+// Diagnostics describe source types independently of the backend encoding.
+// Recurse into one buffer so nested types do not repeatedly copy prefixes.
+fn append_type_name(st: CompilerState, out: i64, ty: i64) -> void {
+    if ty == TY_ERROR { buf_push_str(out, "<error>"); return }
+    if ty < 0 { buf_push_str(out, "<unresolved>"); return }
+    if ty == 1 { buf_push_str(out, "String"); return }
+    if ty == 5 { buf_push_str(out, "Option[i64]"); return }
+    if ty < first_aggregate_type() { buf_push_str(out, primitive_kir_type(ty)); return }
+    let kind = aggregate_kind(st, ty)
+    if (kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT {
+        let args = if kind == AGG_TRAIT { 0 } else { ivec_get(aggregate_entry(st, ty), 5) }
+        let mut name = aggregate_name(st, ty)
+        if ivec_len(args) > 0 {
+            let base = aggregate_base_name(st, ty)
+            if !str_eq(base, "") { name = base }
+        }
+        buf_push_str(out, name)
+        if ivec_len(args) > 0 {
+            buf_push_str(out, "[")
+            append_type_names(st, out, args, 0, ", ")
+            buf_push_str(out, "]")
+        }
+    } else if kind == AGG_OPTION || kind == AGG_RESULT || kind == AGG_KEY {
+        let prefix = if kind == AGG_OPTION { "Option[" } else if kind == AGG_RESULT { "Result[" } else { "Key[" }
+        buf_push_str(out, prefix)
+        append_type_name(st, out, type_component(st, ty, 0))
+        if kind == AGG_RESULT {
+            buf_push_str(out, ", ")
+            append_type_name(st, out, type_component(st, ty, 1))
+        }
+        buf_push_str(out, "]")
+    } else if kind == AGG_ERROR_UNION {
+        append_type_names(st, out, member_types(st, ty), 0, " | ")
+    } else if kind == AGG_REF || kind == AGG_RAW_POINTER || kind == AGG_SLICE {
+        let mut prefix = managed_ref_prefix(managed_ref_kind(st, ty))
+        if kind == AGG_RAW_POINTER { prefix = if raw_pointer_mutable(st, ty) { "*mut " } else { "*const " } }
+        if kind == AGG_SLICE { prefix = if slice_is_mutable(st, ty) { "[]mut " } else { "[]" } }
+        buf_push_str(out, prefix)
+        append_type_name(st, out, type_component(st, ty, 0))
+    } else if kind == AGG_MEM {
+        buf_push_str(out, "mem")
+    } else if kind == AGG_TUPLE {
+        let parts = member_types(st, ty)
+        buf_push_str(out, "(")
+        append_type_names(st, out, parts, 0, ", ")
+        if ivec_len(parts) == 1 { buf_push_str(out, ",") }
+        buf_push_str(out, ")")
+    } else if kind == AGG_ARRAY {
+        buf_push_str(out, "[")
+        buf_push_i64(out, type_component(st, ty, 1))
+        buf_push_str(out, "]")
+        append_type_name(st, out, type_component(st, ty, 0))
+    } else if kind == AGG_FN {
+        let effects = function_effects(st, ty)
+        if has_decl_flag(effects, 4) { buf_push_str(out, "@pure ") }
+        if has_decl_flag(effects, 2) { buf_push_str(out, "@no_alloc ") }
+        if has_decl_flag(effects, 1) { buf_push_str(out, "@no_suspend ") }
+        if c_function_pointer(st, ty) { buf_push_str(out, "extern \"c\" ") }
+        buf_push_str(out, "fn(")
+        append_type_names(st, out, member_types(st, ty), 2, ", ")
+        buf_push_str(out, ") -> ")
+        append_type_name(st, out, type_component(st, ty, 0))
+    } else if kind == AGG_CLOSURE {
+        append_type_name(st, out, type_component(st, ty, 0))
+    } else if kind == AGG_DYN {
+        let trait_ty = type_component(st, ty, 0)
+        buf_push_str(out, "dyn ")
+        append_type_name(st, out, trait_ty)
+        let names = ivec_get(aggregate_entry(st, trait_ty), 10)
+        let parts = member_types(st, ty)
+        let mut i = 1
+        let mut count = 0
+        while i < ivec_len(parts) {
+            let binding = ivec_get(parts, i)
+            if binding >= 0 {
+                buf_push_str(out, if count == 0 { "[" } else { ", " })
+                buf_push_str(out, svec_get(names, i - 1) + " = ")
+                append_type_name(st, out, binding)
+                count += 1
+            }
             i += 1
         }
-        return out + ")"
+        if count > 0 { buf_push_str(out, "]") }
+    } else if kind == AGG_TRAIT_PROJECTION {
+        let slot = type_component(st, ty, 1)
+        buf_push_str(out, "Self")
+        if slot >= 0 {
+            let trait_ty = type_component(st, ty, 0)
+            buf_push_str(out, "." + svec_get(ivec_get(aggregate_entry(st, trait_ty), 10), slot))
+        }
+    } else if kind == AGG_GENERIC_VAR {
+        let parts = member_types(st, ty)
+        let identity = ivec_get(parts, 1)
+        let pos = ivec_get(aggregate_entry(st, ty), 0)
+        if pos == 0 && identity >= first_aggregate_type() &&
+            identity < first_aggregate_type() + ivec_len(aggregate_table(st)) && aggregate_kind(st, identity) == 16 {
+            append_type_name(st, out, identity)
+        } else {
+            buf_push_str(out, token_text(st, ivec_get(parts, 0)))
+        }
+    } else if kind == AGG_CONST_ARG {
+        let scalar = type_component(st, ty, 0)
+        let bits = type_component(st, ty, 1)
+        if scalar == TY_BOOL { buf_push_str(out, if bits == 0 { "false" } else { "true" }) }
+        else if scalar == TY_CHAR { buf_push_str(out, source_char(bits)) }
+        else if scalar == 9 || scalar == 10 || scalar == 11 || scalar == 12 || scalar == 14 {
+            buf_push_str(out, unsigned_text(bits.bitcast[u64]()))
+        } else { buf_push_i64(out, bits) }
+    } else if kind == 16 {
+        buf_push_str(out, svec_get(st.metadata_type_names, type_component(st, ty, 0)))
+    } else if kind == 15 {
+        let parts = member_types(st, ty)
+        let head = diagnostic_type_name(st, ivec_get(parts, 0))
+        buf_push_str(out, head)
+        if str_eq(head, "ref") || str_eq(head, "ref mut") || str_eq(head, "ref frozen") {
+            buf_push_str(out, " ")
+            append_type_name(st, out, ivec_get(parts, 1))
+        } else {
+            buf_push_str(out, "[")
+            append_type_names(st, out, parts, 1, ", ")
+            buf_push_str(out, "]")
+        }
+    } else {
+        buf_push_str(out, "<unknown type>")
     }
-    if aggregate_kind(st, ty) >= 1 && aggregate_kind(st, ty) <= 3 {
-        return aggregate_name(st, ty)
-    }
-    if aggregate_kind(st, ty) == AGG_REF {
-        return managed_ref_prefix(managed_ref_kind(st, ty)) + type_name(st, pointee_type(st, ty))
-    }
-    return ty_to_kir(st, ty)
 }
 
 fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: String) -> bool {
@@ -1273,7 +1414,7 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
         pointee_type(st, expected) == pointee_type(st, actual) {
         let qualifier = managed_ref_kind(st, actual)
         let code = if qualifier == HIR_REF_TEMP_RO { "E0903" } else { "E0902" }
-        report_error_at(st, pos, code, "cannot use " + type_name(st, actual) + " as " + type_name(st, expected) + " in " + site)
+        report_error_at(st, pos, code, "cannot use " + diagnostic_type_name(st, actual) + " as " + diagnostic_type_name(st, expected) + " in " + site)
         return false
     }
     let qualifier = modal_wrapper_mismatch(st, expected, actual)
@@ -1285,7 +1426,7 @@ fn require_type(st: CompilerState, pos: i64, expected: i64, actual: i64, site: S
         report_error_at(st, pos, "E0729", "function value in " + site + " lacks required effect guarantees")
         return false
     }
-    report_error_at(st, pos, "E0202", "type mismatch in " + site + ": expected " + type_name(st, expected) + ", found " + type_name(st, actual))
+    report_error_at(st, pos, "E0202", "type mismatch in " + site + ": expected " + diagnostic_type_name(st, expected) + ", found " + diagnostic_type_name(st, actual))
     return false
 }
 
@@ -1598,7 +1739,7 @@ fn intern_type(st: CompilerState, pos: i64, kind: i64, types: i64) -> i64 {
 
 fn unary_type(st: CompilerState, pos: i64, kind: i64, inner: i64) -> i64 {
     if inner < 0 {
-        return -1
+        return inner
     }
     let types: i64 = ivec_new()
     let _inner: i64 = ivec_push(types, inner)
@@ -1607,7 +1748,7 @@ fn unary_type(st: CompilerState, pos: i64, kind: i64, inner: i64) -> i64 {
 
 fn slice_type(st: CompilerState, pos: i64, element: i64, writable: bool) -> i64 {
     if !writable { return unary_type(st, pos, 18, element) }
-    if element < 0 { return -1 }
+    if element < 0 { return element }
     let types: i64 = ivec_new()
     let _element: i64 = ivec_push(types, element)
     let _mutable: i64 = ivec_push(types, 1)
@@ -1699,15 +1840,16 @@ fn memory_manager_handle(st: CompilerState, ty: i64, value: String) -> String {
 }
 
 fn function_type(st: CompilerState, pos: i64, params: i64, ret: i64, effects: i64) -> i64 {
-    if ret < 0 || contains_number(params, -1) {
-        return -1
-    }
+    if ret == TY_ERROR || contains_number(params, TY_ERROR) { return TY_ERROR }
+    if ret < 0 { return ret }
     let types: i64 = ivec_new()
     let _ret: i64 = ivec_push(types, ret)
     let _effects: i64 = ivec_push(types, effects)
     let mut i: i64 = 0
     while i < ivec_len(params) {
-        let _param: i64 = ivec_push(types, ivec_get(params, i))
+        let param = ivec_get(params, i)
+        if param < 0 { return param }
+        let _param: i64 = ivec_push(types, param)
         i += 1
     }
     return intern_type(st, pos, 12, types)
@@ -1775,7 +1917,7 @@ fn function_compatible(st: CompilerState, expected: i64, actual: i64) -> bool {
 
 fn key_type(st: CompilerState, pos: i64, payload: i64, id: i64) -> i64 {
     if payload < 0 {
-        return -1
+        return payload
     }
     let components: i64 = ivec_new()
     let _payload: i64 = ivec_push(components, payload)
@@ -2003,8 +2145,48 @@ fn manager_implements(st: CompilerState, ty: i64, trait_name: String) -> bool {
     return implements_trait(st, trait_ty, target)
 }
 
+// Raw storage may only enter the managed runtime through reviewed std.mem
+// providers. Policy implementations never return addresses or reclaim storage.
+fn bundled_mem_declaration(st: CompilerState, pos: i64) -> bool {
+    return str_eq(package_name(st, pos), "std.mem") &&
+        contains_number(st.bundled_layout_modules, token_package(st, pos))
+}
+
+fn is_mem_manager_trait(st: CompilerState, ty: i64) -> bool {
+    return ty >= 0 && str_eq(aggregate_base_name(st, ty), "MemManager") &&
+        bundled_mem_declaration(st, ivec_get(aggregate_entry(st, ty), 0))
+}
+
+fn trusted_mem_provider(st: CompilerState, ty: i64) -> bool {
+    if !is_struct_type(st, ty) { return false }
+    let name = aggregate_base_name(st, ty)
+    return bundled_mem_declaration(st, ivec_get(aggregate_entry(st, ty), 0)) &&
+        (str_eq(name, "QuotaArenaMgr") || str_eq(name, "PoolMgr") || str_eq(name, "PolicyMgr"))
+}
+
+fn raw_mem_operation(st: CompilerState, id: i64) -> bool {
+    if id < 0 { return false }
+    let pos = ivec_get(st.fn_positions, id)
+    if !bundled_mem_declaration(st, pos) { return false }
+    let name = token_text(st, pos)
+    if str_eq(name, "custom_mem_alloc") ||
+        str_eq(name, "custom_mem_destroy") || str_eq(name, "custom_mem_used") { return true }
+    let params = fn_param_types(st, id)
+    if ivec_len(params) == 0 { return false }
+    let owner = ivec_get(params, 0)
+    return trusted_mem_provider(st, owner) &&
+        (str_eq(name, "reset") || str_eq(name, "free_slot") || str_eq(name, "destroy"))
+}
+
 fn is_custom_mem_manager(st: CompilerState, ty: i64) -> bool {
-    return manager_implements(st, ty, "MemManager")
+    let target: i64 = manager_target_type(st, ty)
+    if aggregate_kind(st, target) == 8 {
+        // The erased value carries its own trait identity. A caller's lookup
+        // cannot authenticate a different package's same-named trait.
+        return is_mem_manager_trait(st, type_component(st, target, 0))
+    }
+    return is_mem_manager_trait(st, lookup_trait(st, "MemManager")) &&
+        manager_implements(st, ty, "MemManager")
 }
 
 fn is_task_manager(st: CompilerState, ty: i64) -> bool {
@@ -2029,10 +2211,10 @@ fn option_type(st: CompilerState, pos: i64, payload: i64) -> i64 {
     }
     if payload == 3 {
         report_error_at(st, pos, "E0202", "Option requires a non-void payload")
-        return -1
+        return TY_ERROR
     }
     if payload < 0 {
-        return -1
+        return payload
     }
     let types: i64 = ivec_new()
     let _payload: i64 = ivec_push(types, payload)
@@ -2040,9 +2222,9 @@ fn option_type(st: CompilerState, pos: i64, payload: i64) -> i64 {
 }
 
 fn result_type(st: CompilerState, pos: i64, ok: i64, err: i64) -> i64 {
-    if ok < 0 || err < 0 {
-        return -1
-    }
+    if ok == TY_ERROR || err == TY_ERROR { return TY_ERROR }
+    if ok < 0 { return ok }
+    if err < 0 { return err }
     let types: i64 = ivec_new()
     let _ok: i64 = ivec_push(types, ok)
     let _err: i64 = ivec_push(types, err)
@@ -2073,6 +2255,10 @@ fn error_member_index(st: CompilerState, union_ty: i64, member: i64) -> i64 {
 }
 
 fn assignable(st: CompilerState, expected: i64, actual: i64) -> bool {
+    // Poison is compatible only for recovery. Unresolved placeholders must
+    // not become assignable merely because their sentinel values match.
+    if expected == TY_ERROR || actual == TY_ERROR { return true }
+    if expected < 0 || actual < 0 { return false }
     return expected == actual || key_compatible(st, expected, actual) ||
         function_compatible(st, expected, actual) || pointer_compatible(st, expected, actual) ||
         managed_ref_compatible(st, expected, actual) || error_member_index(st, expected, actual) >= 0
@@ -2104,6 +2290,9 @@ fn can_widen_result(st: CompilerState, expected: i64, actual: i64) -> bool {
 
 fn coerce_value(st: CompilerState, pos: i64, expected: i64, value: String, site: String) -> String {
     let actual: i64 = get_last_ty(st)
+    // Keep poison on the expression instead of turning it into a valid
+    // wrapper or triggering conversion diagnostics in an enclosing node.
+    if actual == TY_ERROR || expected == TY_ERROR { return value }
     if expected != actual && managed_ref_compatible(st, expected, actual) {
         set_last_ty(st, expected)
         return value

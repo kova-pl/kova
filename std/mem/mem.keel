@@ -269,14 +269,65 @@ impl[Root] FrozenIsland[Root] {
     }
 }
 
-// The object-safe allocation contract used by `with (mem: ...)`, placement
-// `new(mgr) T`, and the custom-memory runtime bridge. `alloc_bytes` returns a
-// non-zero byte address or 0 when the manager rejects the request. The runtime
-// turns a 0 result into the usual managed "budget exceeded" trap.
+// Trusted, sealed storage contract used by `with (mem: ...)` and the runtime
+// bridge. Only the reviewed providers in this module may implement it. Safe
+// customization implements MemPolicy and wraps a provider with PolicyMgr.
+//
+// Provider obligations: return 0 on failure; otherwise return writable storage
+// of at least max(size, 1) bytes with the requested alignment. Live allocations
+// must be disjoint, stable and owned by the provider until all users finish.
+// Never fabricate addresses, recycle an active slot, or reset/free/destroy
+// storage while references, callbacks or mounted scopes can still use it.
+// Reclamation calls require unsafe; copies of handles do not prove quiescence.
+// The runtime converts 0 to the managed "budget exceeded" trap.
 pub trait MemManager {
     pub fn alloc_bytes(self, size: i64, align: i64) -> i64
     pub fn reset(self) -> void
     pub fn used_bytes(self) -> i64
+}
+
+// Safe admission and observation only. A policy may reject a request, track
+// quotas or record metrics. It cannot supply an address or reclaim storage.
+// Callbacks receive the normalized request and no allocation references.
+pub trait MemPolicy {
+    pub fn admit(self, size: i64, align: i64) -> bool
+    pub fn record(self, size: i64, align: i64, success: bool) -> void
+}
+
+// Borrows a trusted provider; keep it alive through every mounted scope and
+// allocation. Wrappers can be nested to combine quotas, metrics and policies.
+pub struct PolicyMgr {
+    backing: dyn MemManager,
+    policy: dyn MemPolicy,
+}
+
+impl PolicyMgr {
+    pub fn create(backing: dyn MemManager, policy: dyn MemPolicy) -> PolicyMgr {
+        return PolicyMgr { backing: backing, policy: policy }
+    }
+}
+
+impl MemManager for PolicyMgr {
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
+        let request = if size > 0 { size } else { 1 }
+        let alignment = if align > 0 { align } else { 1 }
+        if !self.policy.admit(request, alignment) {
+            self.policy.record(request, alignment, false)
+            return 0
+        }
+        let address = self.backing.alloc_bytes(request, alignment)
+        self.policy.record(request, alignment, address != 0)
+        return address
+    }
+
+    // Unsafe at external call sites, including through dyn MemManager.
+    pub fn reset(self) -> void {
+        unsafe { self.backing.reset() }
+    }
+
+    pub fn used_bytes(self) -> i64 {
+        return self.backing.used_bytes()
+    }
 }
 
 struct QuotaState {
@@ -311,7 +362,7 @@ fn quota_blocks_free(head: i64) -> void {
 }
 
 // A real quota-enforcing arena: every allocation is admitted by the byte
-// budget before it reaches the backing 64KB chunk manager. Over-quota requests
+// budget before allocating a separately owned, aligned block. Over-quota requests
 // return 0 and increment `quota_exceeded_count()` instead of corrupting state.
 pub struct QuotaArenaMgr {
     state: OpaqueHandle[QuotaState],
@@ -458,7 +509,9 @@ fn pool_rebuild_free_list(address: i64) -> void {
 }
 
 // Fixed-slot pool with O(1) admission and release. The first eight bytes of a
-// free slot store the next free index, so no side bitmap is needed.
+// free slot store the next free index; a side occupancy table rejects double frees.
+// Releasing a slot or resetting/destroying the pool requires caller-proven
+// quiescence in an unsafe block, even when the address passes validation.
 pub struct PoolMgr {
     state: OpaqueHandle[PoolState],
 }

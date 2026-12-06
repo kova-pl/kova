@@ -1,0 +1,109 @@
+package conformance.target_usize_width
+
+// Check and build this file for the host, wasm32 and wasm64. A failed
+// comptime check returns Err so layout/folding regressions fail before running.
+@cfg(pointer_width: 32)
+comptime fn word_bytes() -> i64 { return 4 }
+
+@cfg(pointer_width: 64)
+comptime fn word_bytes() -> i64 { return 8 }
+
+@cfg(pointer_width: 32)
+comptime fn unsigned_max() -> usize { return 4294967295 }
+
+@cfg(pointer_width: 64)
+comptime fn unsigned_max() -> usize { return 18446744073709551615 }
+
+@cfg(pointer_width: 32)
+comptime fn signed_min() -> isize { return -2147483648 }
+
+@cfg(pointer_width: 64)
+comptime fn signed_min() -> isize { return -9223372036854775808 }
+
+@cfg(pointer_width: 32)
+const WORD_SHIFT: usize = 31
+@cfg(pointer_width: 64)
+const WORD_SHIFT: usize = 63
+@cfg(pointer_width: 32)
+const SIGNED_SHIFT: isize = 31
+@cfg(pointer_width: 64)
+const SIGNED_SHIFT: isize = 63
+
+comptime fn folded_max() -> usize {
+    let zero: usize = 0
+    return ~zero
+}
+
+comptime fn folded_min() -> isize {
+    let one: isize = 1
+    return one << SIGNED_SHIFT
+}
+
+const WORD_BYTES = comptime word_bytes()
+const UNSIGNED_MAX = comptime folded_max()
+const SIGNED_MIN = comptime folded_min()
+
+@repr(.c)
+struct WordLayout {
+    marker: u8,
+    count: usize = UNSIGNED_MAX,
+    delta: isize = SIGNED_MIN,
+    address: * const u8,
+}
+
+comptime fn verify_width() -> Result[i64, String] {
+    let bytes: i64 = word_bytes()
+    let maximum: usize = folded_max()
+    let minimum: isize = folded_min()
+    let one: usize = 1
+    let negative: isize = -1
+    if maximum != unsigned_max() || minimum != signed_min() {
+        return Err("target word constant folding")
+    }
+    if maximum >> WORD_SHIFT != one || minimum >> SIGNED_SHIFT != negative {
+        return Err("target logical shift and sign extension")
+    }
+    if (maximum << 1) != maximum - one || ~minimum != -(minimum + 1) {
+        return Err("target word masking")
+    }
+    let quotient: usize = maximum / 10
+    let remainder: usize = maximum % 10
+    if quotient * 10 + remainder != maximum || minimum / 2 >= 0 || minimum % 2 != 0 {
+        return Err("target word division")
+    }
+    if std.meta.size_of[usize]() != bytes || std.meta.align_of[usize]() != bytes ||
+        std.meta.size_of[isize]() != bytes || std.meta.align_of[isize]() != bytes ||
+        std.meta.size_of[* const u8]() != bytes {
+        return Err("target scalar layout")
+    }
+    if std.meta.size_of[WordLayout]() != bytes * 4 || std.meta.align_of[WordLayout]() != bytes {
+        return Err("target aggregate layout")
+    }
+    for field in std.meta.fields[comptime WordLayout]() {
+        if field.index > 0 {
+            if field.offset_bytes != field.index * bytes || field.size_bytes != bytes || field.align_bytes != bytes {
+                return Err("target field layout")
+            }
+        }
+    }
+    return Ok(bytes)
+}
+
+const VERIFIED_BYTES = comptime verify_width()
+
+// Exercise target casts and the emitted ABI alongside the VM's folded values.
+fn roundtrip(value: WordLayout) -> WordLayout { return value }
+
+fn main() -> void {
+    assert_eq(VERIFIED_BYTES, WORD_BYTES)
+    let value = roundtrip(WordLayout { marker: 7, address: unsafe { ptr.from_addr[* const u8](0) } })
+    assert_eq(value.count, UNSIGNED_MAX)
+    assert_eq(value.delta, SIGNED_MIN)
+    assert_eq(builtin.to[i64](value.delta), -1 << (WORD_BYTES * 8 - 1))
+    let all: u64 = 18446744073709551615
+    let shift: u64 = if WORD_BYTES == 4 { 32 } else { 0 }
+    assert_eq(builtin.to[u64](value.count), all >> shift)
+}
+
+@test("target word constants, layout and ABI")
+fn target_word_constants_layout_and_abi() -> void { main() }

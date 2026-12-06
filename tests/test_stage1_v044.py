@@ -1,0 +1,130 @@
+"""Exercise the v0.4.4 compiler changes through the public Stage-1 entry points."""
+
+import difflib
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES = ROOT / "tests/stage1_conformance"
+
+
+def invoke(compiler, args, cwd, *, source=None, env=None, status=0):
+    result = subprocess.run(
+        [compiler, *args], cwd=cwd, env=env, input=source,
+        capture_output=True, timeout=600,
+    )
+    stdout = result.stdout.decode("utf-8", errors="replace")
+    stderr = result.stderr.decode("utf-8", errors="replace")
+    assert result.returncode == status, (args, result.returncode, stdout, stderr)
+    return stdout
+
+
+def backend_libraries(response):
+    lines = iter(response.read_text().splitlines())
+    for line in lines:
+        if line == "-rpath":
+            yield "--link-lib=-Wl,-rpath," + next(lines)
+        elif line:
+            yield "--link-lib=" + (shlex.split(line)[0] if line.startswith('"') else line)
+
+
+def compiler_fixture(compiler, build, work, name):
+    stage1 = work / "stage1"
+    shutil.copytree(ROOT / "stage1", stage1)
+    source = FIXTURES / name
+    entry = stage1 / name
+    shutil.copyfile(source, entry)
+    response = build / "keel_backend_libs.rsp"
+    env = {**os.environ, "KEEL_BACKEND_RSP": str(response)}
+    expectation = source.with_suffix(".stdout")
+    if expectation.is_file():
+        actual = invoke(compiler, ["run", entry], stage1, env=env)
+        expected = expectation.read_text()
+        assert actual == expected, "".join(difflib.unified_diff(
+            expected.splitlines(keepends=True), actual.splitlines(keepends=True),
+            fromfile="expected", tofile="actual",
+        ))
+    else:
+        args = ["test", entry, "--opt=0", *backend_libraries(response)]
+        if name == "diag_type_name_stdin_test.keel":
+            payload = "package stdin\r\nfn main() -> void {}\n// 中文\n".encode()
+            invoke(compiler, args, stage1, source=payload,
+                   env={**env, "KEEL_TEST_PIPED_STDIN": "text"})
+        else:
+            invoke(compiler, args, stage1, env=env)
+
+
+def word_width(compiler, work):
+    fixture = FIXTURES / "target_usize_width_test.keel"
+    invoke(compiler, ["test", fixture], work)
+    for bits in (32, 64):
+        target = f"wasm{bits}-unknown-unknown"
+        output = work / f"word-width-{bits}.wasm"
+        invoke(compiler, ["build", fixture, f"--target={target}", "-o", output], work)
+        assert output.read_bytes().startswith(b"\x00asm"), output
+
+
+def stdin_cli(compiler, work):
+    (work / "dep.keel").write_text("package dep\npub fn value() -> i64 { return 42 }\n")
+    source = b"import dep.{value}\nfn main() -> i64 { let v: String = value(); return 0 }\n"
+    for alias in ("-", "<stdin>", "/dev/stdin", "/dev/fd/0", "/proc/self/fd/0"):
+        output = invoke(compiler, ["check", alias, "--emit-sema-json"], work, source=source, status=1)
+        diagnostic, = json.loads(output)["diagnostics"]
+        assert diagnostic["code"] == "E0202" and diagnostic["file"] == "<stdin>", diagnostic
+        assert "expected String, found i64" in diagnostic["message"], diagnostic
+    invoke(compiler, ["check", "-", "--emit-sema-json"], work, source=b"")
+    large = b"// " + (b"x" * (1 << 20)) + b"\nfn main() -> void {}\n"
+    invoke(compiler, ["check", "-"], work, source=large)
+
+
+def managers(compiler, work):
+    fixture = ROOT / "tests/fixtures/custom_managers_demo.keel"
+    invoke(compiler, ["run", fixture], work)
+    for block in fixture.read_text().split("// BEGIN compile-fail ")[1:]:
+        header, _, tail = block.partition("\n")
+        name, *expected = header.split()
+        directory = work / name
+        directory.mkdir()
+        source = directory / "main.keel"
+        fragments = {}
+        for line in tail.split("// END compile-fail", 1)[0].splitlines():
+            if line.startswith("// FILE "):
+                source = directory / line.removeprefix("// FILE ")
+            elif line.startswith("//| "):
+                fragments.setdefault(source, []).append(line.removeprefix("//| "))
+        for path, lines in fragments.items():
+            path.write_text("\n".join(lines) + "\n")
+        output = invoke(compiler, ["check", directory / "main.keel", "--format=json"], work, status=1)
+        report = json.loads(output)
+        diagnostics = report.get("diagnostics", [])
+        for target in report.get("targets", []):
+            diagnostics.extend(target["diagnostics"])
+        codes = {item["code"] for item in diagnostics}
+        assert set(expected) <= codes, (name, expected, output)
+
+
+def main():
+    compiler = Path(sys.argv[1]).resolve()
+    build = compiler.parent
+    case = sys.argv[2]
+    with TemporaryDirectory(prefix="v044-", dir=build) as directory:
+        work = Path(directory)
+        if case == "word-width":
+            word_width(compiler, work)
+        elif case == "stdin":
+            stdin_cli(compiler, work)
+        elif case == "managers":
+            managers(compiler, work)
+        else:
+            compiler_fixture(compiler, build, work, case)
+
+
+if __name__ == "__main__":
+    main()
