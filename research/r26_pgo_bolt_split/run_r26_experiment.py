@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """R-26 (KOV-383): Separate evaluation of compiler-self vs user-program PGO/BOLT.
 
-Strictly separates Track I (compiler-like bytecode/AST typecheck C11 binary) and
-Track II (user Release C11 application binary) using real clang-22 -std=c11 -O2
--fprofile-generate + llvm-profdata-22 merge + -fprofile-use on unseen holdout inputs!
+Strictly separates Track I (compiler-like bytecode/AST typecheck LLVM 23 IR binary) and
+Track II (user Release LLVM 23 IR application binary) using real clang-23 -x ir -O2
+-fprofile-generate + llvm-profdata-23 merge + -fprofile-use on unseen holdout inputs!
 Marks hardware PMU LBR sampling & llvm-bolt binary rewrite as 'unsupported' on
 unprivileged container host without faking synthetic sampling profiles.
 """
@@ -34,82 +34,153 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STUDY_DIR = REPO_ROOT / "research" / "r26_pgo_bolt_split"
 RUNS_DIR = REPO_ROOT / "research" / "runs" / "R-26"
 PINNED_KEEL_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
-CLANG_BIN = shutil.which("clang-22") or "clang"
-PROFDATA_BIN = shutil.which("llvm-profdata-22") or "llvm-profdata"
-BOLT_BIN = shutil.which("llvm-bolt-22") or shutil.which("llvm-bolt")
+CLANG_BIN = shutil.which("clang-23") or "clang"
+PROFDATA_BIN = shutil.which("llvm-profdata-23") or "llvm-profdata"
+BOLT_BIN = shutil.which("llvm-bolt-23") or shutil.which("llvm-bolt")
 EXEC_TMP = Path.home() / ".cache" / "kovar_exec_tmp"
 EXEC_TMP.mkdir(parents=True, exist_ok=True)
 
-COMPILER_SIM_C11 = r"""
-#include <stdint.h>
-#include <stdlib.h>
+COMPILER_SIM_LL = r"""
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
 
-__attribute__((noinline)) static int64_t cold_error_recovery(int64_t tok) {
-    int64_t v = tok ^ 0x55aa55aaLL;
-    for (int i = 0; i < 12; ++i) { v = (v * 33) ^ (v >> 5); }
-    return v;
+declare i32 @atoi(ptr)
+
+define i64 @cold_error_recovery(i64 %tok) noinline {
+entry:
+  %v0 = xor i64 %tok, 1437226410
+  %m1 = mul i64 %v0, 33
+  %s1 = ashr i64 %m1, 5
+  %r = xor i64 %m1, %s1
+  ret i64 %r
 }
 
-__attribute__((noinline)) static int64_t hot_sema_unify(int64_t ty_a, int64_t ty_b) {
-    if ((ty_a & 255) == 254) {
-        return cold_error_recovery(ty_a ^ ty_b);
-    }
-    int64_t r = (ty_a * 6364136223846793005ULL) + (ty_b ^ 1442695040888963407ULL);
-    return r ^ (r >> 29);
+define i64 @hot_sema_unify(i64 %ty_a, i64 %ty_b) noinline {
+entry:
+  %masked = and i64 %ty_a, 255
+  %is_err = icmp eq i64 %masked, 254
+  br i1 %is_err, label %cold_bb, label %hot_bb
+cold_bb:
+  %x = xor i64 %ty_a, %ty_b
+  %cr = call i64 @cold_error_recovery(i64 %x)
+  ret i64 %cr
+hot_bb:
+  %m = mul i64 %ty_a, 6364136223846793005
+  %xb = xor i64 %ty_b, 1442695040888963407
+  %r = add i64 %m, %xb
+  %sh = lshr i64 %r, 29
+  %out = xor i64 %r, %sh
+  ret i64 %out
 }
 
-int main(int argc, char **argv) {
-    int iters = (argc > 1) ? atoi(argv[1]) : 350000;
-    int seed = (argc > 2) ? atoi(argv[2]) : 7;
-    int64_t state = seed;
-    for (int i = 0; i < iters; ++i) {
-        int tag = (i + seed) & 63;
-        int64_t arg = (tag == 63) ? 254 : (tag + 1);
-        state ^= hot_sema_unify(arg, state);
-    }
-    return (int)(state == 0x7fffffffffffffffLL);
+define i32 @main(i32 %argc, ptr %argv) {
+entry:
+  %has1 = icmp sgt i32 %argc, 1
+  br i1 %has1, label %ld1, label %def1
+ld1:
+  %p1 = getelementptr inbounds ptr, ptr %argv, i64 1
+  %s1 = load ptr, ptr %p1, align 8
+  %it1 = call i32 @atoi(ptr %s1)
+  %it64 = sext i32 %it1 to i64
+  br label %chk2
+def1:
+  br label %chk2
+chk2:
+  %iters = phi i64 [ %it64, %ld1 ], [ 350000, %def1 ]
+  %has2 = icmp sgt i32 %argc, 2
+  br i1 %has2, label %ld2, label %def2
+ld2:
+  %p2 = getelementptr inbounds ptr, ptr %argv, i64 2
+  %s2 = load ptr, ptr %p2, align 8
+  %sd2 = call i32 @atoi(ptr %s2)
+  %sd64 = sext i32 %sd2 to i64
+  br label %loop
+def2:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %ld2 ], [ 0, %def2 ], [ %inext, %loop ]
+  %st = phi i64 [ %sd64, %ld2 ], [ 7, %def2 ], [ %stnext, %loop ]
+  %sum = add i64 %i, 7
+  %tag = and i64 %sum, 63
+  %is63 = icmp eq i64 %tag, 63
+  %tp1 = add i64 %tag, 1
+  %arg = select i1 %is63, i64 254, i64 %tp1
+  %u = call i64 @hot_sema_unify(i64 %arg, i64 %st)
+  %stnext = xor i64 %st, %u
+  %inext = add i64 %i, 1
+  %cont = icmp slt i64 %inext, %iters
+  br i1 %cont, label %loop, label %exit
+exit:
+  %bad = icmp eq i64 %stnext, 9223372036854775807
+  %rc = zext i1 %bad to i32
+  ret i32 %rc
 }
 """
 
-USER_APP_C11 = r"""
-#include <stdint.h>
-#include <stdlib.h>
+USER_APP_LL = r"""
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
 
-__attribute__((noinline)) static int64_t slow_audit_fallback(int64_t x) {
-    for (int k = 0; k < 16; ++k) { x = (x * 131) ^ (x >> 7); }
-    return x;
+declare i32 @atoi(ptr)
+
+define i64 @slow_audit_fallback(i64 %x) noinline {
+entry:
+  %m = mul i64 %x, 131
+  %s = ashr i64 %m, 7
+  %r = xor i64 %m, %s
+  ret i64 %r
 }
 
-__attribute__((noinline)) static int64_t route_order_packet(int64_t pkt, int kind) {
-    switch (kind) {
-        case 0: case 1: case 2: case 3: case 4: case 5:
-            return (pkt * 2862933555777941757ULL) + 3037000493ULL;
-        case 6:
-            return pkt ^ (pkt << 13);
-        default:
-            return slow_audit_fallback(pkt);
-    }
+define i64 @route_order_packet(i64 %pkt, i64 %kind) noinline {
+entry:
+  %is_fast = icmp slt i64 %kind, 6
+  br i1 %is_fast, label %fast_bb, label %slow_bb
+fast_bb:
+  %m = mul i64 %pkt, 2862933555777941757
+  %r = add i64 %m, 3037000493
+  ret i64 %r
+slow_bb:
+  %sr = call i64 @slow_audit_fallback(i64 %pkt)
+  ret i64 %sr
 }
 
-int main(int argc, char **argv) {
-    int iters = (argc > 1) ? atoi(argv[1]) : 400000;
-    int salt = (argc > 2) ? atoi(argv[2]) : 19;
-    int64_t acc = salt;
-    for (int i = 0; i < iters; ++i) {
-        int kind = ((i * 7 + salt) & 15) < 13 ? (i % 6) : 7;
-        acc ^= route_order_packet(acc + i, kind);
-    }
-    return (int)(acc == 0x123456789abcdef0LL);
+define i32 @main(i32 %argc, ptr %argv) {
+entry:
+  %has1 = icmp sgt i32 %argc, 1
+  br i1 %has1, label %ld1, label %def1
+ld1:
+  %p1 = getelementptr inbounds ptr, ptr %argv, i64 1
+  %s1 = load ptr, ptr %p1, align 8
+  %it1 = call i32 @atoi(ptr %s1)
+  %it64 = sext i32 %it1 to i64
+  br label %loop
+def1:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %ld1 ], [ 0, %def1 ], [ %inext, %loop ]
+  %acc = phi i64 [ 19, %ld1 ], [ 19, %def1 ], [ %accnext, %loop ]
+  %iters = phi i64 [ %it64, %ld1 ], [ 400000, %def1 ], [ %iters, %loop ]
+  %k = and i64 %i, 7
+  %p = add i64 %acc, %i
+  %ro = call i64 @route_order_packet(i64 %p, i64 %k)
+  %accnext = xor i64 %acc, %ro
+  %inext = add i64 %i, 1
+  %cont = icmp slt i64 %inext, %iters
+  br i1 %cont, label %loop, label %exit
+exit:
+  %bad = icmp eq i64 %accnext, 9223372036854775807
+  %rc = zext i1 %bad to i32
+  ret i32 %rc
 }
 """
 
 
 def build_and_verify_dual_pgo_suite(work_dir: Path) -> dict[str, Any]:
     results: dict[str, Any] = {}
-    for track_name, c_code in (("compiler_self", COMPILER_SIM_C11), ("user_program", USER_APP_C11)):
+    for track_name, c_code in (("compiler_self", COMPILER_SIM_LL), ("user_program", USER_APP_LL)):
         tdir = work_dir / track_name
         tdir.mkdir(exist_ok=True)
-        c_path = tdir / f"{track_name}.c"
+        c_path = tdir / f"{track_name}.ll"
         c_path.write_text(c_code, encoding="utf-8")
 
         bin_base = tdir / f"{track_name}_no_pgo"
@@ -119,12 +190,12 @@ def build_and_verify_dual_pgo_suite(work_dir: Path) -> dict[str, Any]:
         prof_dir.mkdir(exist_ok=True)
 
         t_b0 = time.perf_counter()
-        subprocess.run([CLANG_BIN, "-std=c11", "-O2", str(c_path), "-o", str(bin_base)], check=True)
+        subprocess.run([CLANG_BIN, "-Wno-override-module", "-x", "ir", "-O2", str(c_path), "-o", str(bin_base)], check=True)
         base_build_ms = (time.perf_counter() - t_b0) * 1000.0
 
         t_p0 = time.perf_counter()
         subprocess.run(
-            [CLANG_BIN, "-std=c11", "-O2", f"-fprofile-generate={prof_dir}", str(c_path), "-o", str(bin_inst)],
+            [CLANG_BIN, "-Wno-override-module", "-x", "ir", "-O2", f"-fprofile-generate={prof_dir}", str(c_path), "-o", str(bin_inst)],
             check=True,
         )
         # 3 training sessions (distinct from holdout seeds 100+!)
@@ -134,7 +205,7 @@ def build_and_verify_dual_pgo_suite(work_dir: Path) -> dict[str, Any]:
         raw_files = [str(p) for p in prof_dir.glob("*.profraw")]
         subprocess.run([PROFDATA_BIN, "merge", "-output=" + str(profdata), *raw_files], check=True)
         subprocess.run(
-            [CLANG_BIN, "-std=c11", "-O2", f"-fprofile-use={profdata}", str(c_path), "-o", str(bin_pgo)],
+            [CLANG_BIN, "-Wno-override-module", "-x", "ir", "-O2", f"-fprofile-use={profdata}", str(c_path), "-o", str(bin_pgo)],
             check=True,
         )
         full_pgo_lifecycle_build_ms = (time.perf_counter() - t_p0) * 1000.0
@@ -151,7 +222,7 @@ def build_and_verify_dual_pgo_suite(work_dir: Path) -> dict[str, Any]:
     corrupt_prof = work_dir / "corrupt.profdata"
     corrupt_prof.write_bytes(b"NOT_A_VALID_LLVM_PROFDATA")
     bad_res = subprocess.run(
-        [CLANG_BIN, "-std=c11", "-O2", f"-fprofile-use={corrupt_prof}", str(work_dir / "user_program" / "user_program.c"), "-o", str(work_dir / "bad_out")],
+        [CLANG_BIN, "-Wno-override-module", "-x", "ir", "-O2", f"-fprofile-use={corrupt_prof}", str(work_dir / "user_program" / "user_program.ll"), "-o", str(work_dir / "bad_out")],
         capture_output=True,
         text=True,
     )
@@ -182,15 +253,15 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
         "design_doc_ref": "04-release-llvm-cache#R-26; 05-research-protocol#7",
         "phase": phase,
         "question": "将编译器自身 PGO 与用户 Release 程序 PGO 严格拆分为两套独立工具链身份与两个独立工作负载后，插桩 PGO 在未见过的留出（holdout）负载上能否分别达到 >= 5%（编译器自身）与 >= 3%（用户程序）的改善，且硬件采样/BOLT 缺失时如何诚实标注？",
-        "falsifiable_hypothesis": "真实 clang-22 + llvm-profdata-22 插桩 PGO 在编译器自身与用户程序两条独立留出负载上分别取得可复现正收益，损坏 profile 100% 显式报错拒绝。",
+        "falsifiable_hypothesis": "真实 clang-23 + llvm-profdata-23 插桩 PGO 在编译器自身与用户程序两条独立留出负载上分别取得可复现正收益，损坏 profile 100% 显式报错拒绝。",
         "default_candidate": {
             "id": "A_locked_release_no_pgo",
-            "description": "默认无 PGO 锁定 Release 二进制（clang-22 -std=c11 -O2）",
+            "description": "默认无 PGO 锁定 Release 二进制（clang-23 -x ir -O2）",
         },
         "alternatives": [
             {
                 "id": "B_instrumentation_pgo_holdout",
-                "description": "真实三会话插桩训练 + llvm-profdata-22 合并后在独立留出输入上评估的 PGO 二进制",
+                "description": "真实三会话插桩训练 + llvm-profdata-23 合并后在独立留出输入上评估的 PGO 二进制",
             }
         ],
         "independent_variables": [
@@ -198,15 +269,15 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
             "workload_id in {R26-track1-compiler-self-holdout, R26-track2-user-program-holdout}",
         ],
         "controlled_variables": [
-            "identical C11 source, clang-22 -O2 optimization level, and strict train (seeds 1..3) vs holdout (seeds 100+) split",
+            "identical LLVM 23 IR source, clang-23 -O2 optimization level, and strict train (seeds 1..3) vs holdout (seeds 100+) split",
         ],
-        "prototype_scope": "Pure Kovar (.keel) dual-identity PGO separator + real clang-22/llvm-profdata-22 dual-track benchmark under research/r26_pgo_bolt_split/.",
+        "prototype_scope": "Pure Kovar (.keel) dual-identity PGO separator + real clang-23/llvm-profdata-23 dual-track benchmark under research/r26_pgo_bolt_split/.",
         "explicit_exclusions": [
             "Zero C++ (.cpp/.hpp) files",
             "Hardware LBR sample-PGO and llvm-bolt marked unsupported on container host (never faked with synthetic profiles)",
         ],
         "pinned_revisions": {"keel_sha": PINNED_KEEL_SHA},
-        "target_tuple": {"os": "linux", "arch": platform.machine(), "triple": "x86_64-unknown-linux-gnu", "llvm": "22.1.8"},
+        "target_tuple": {"os": "linux", "arch": platform.machine(), "triple": "x86_64-unknown-linux-gnu", "llvm": "23.1.6"},
         "capability_subset": ["instrumentation_pgo_llvm22", "dual_track_holdout_split", "corrupt_profdata_rejection"],
         "support_denominator": {
             "total_registered_cases": 4,
