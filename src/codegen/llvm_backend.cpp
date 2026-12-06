@@ -5869,7 +5869,6 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
         "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
     });
-
     std::vector<std::string> arg_storage;
     arg_storage.push_back("ld64.lld");
     arg_storage.push_back("-arch");
@@ -5906,11 +5905,9 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     std::vector<const char*> args;
     args.reserve(arg_storage.size());
     for (const auto& a : arg_storage) args.push_back(a.c_str());
-
     std::string out_buf, err_buf;
     llvm::raw_string_ostream out_os(out_buf);
     llvm::raw_string_ostream err_os(err_buf);
-
     lld::Result res = lld::lldMain(args, out_os, err_os, {{lld::Darwin, &lld::macho::link}});
     if (res.retCode != 0) {
         error_out = "embedded lld (Mach-O) failed (exit " + std::to_string(res.retCode) + "): " + err_buf;
@@ -5984,7 +5981,6 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
 #endif
     });
-
     std::vector<std::string> arg_storage;
     arg_storage.push_back("ld.lld");
     arg_storage.push_back("-pie");
@@ -6009,11 +6005,9 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     std::vector<const char*> args;
     args.reserve(arg_storage.size());
     for (const auto& a : arg_storage) args.push_back(a.c_str());
-
     std::string out_buf, err_buf;
     llvm::raw_string_ostream out_os(out_buf);
     llvm::raw_string_ostream err_os(err_buf);
-
     lld::Result res = lld::lldMain(args, out_os, err_os, {{lld::Gnu, &lld::elf::link}});
     if (res.retCode != 0) {
         error_out = "embedded lld failed (exit " + std::to_string(res.retCode) + "): " + err_buf;
@@ -6049,7 +6043,6 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
         "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk",
         "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
     });
-
     std::vector<std::string> arg_storage;
     arg_storage.push_back("ld64.lld");
     arg_storage.push_back("-dylib");
@@ -6087,11 +6080,9 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     std::vector<const char*> args;
     args.reserve(arg_storage.size());
     for (const auto& a : arg_storage) args.push_back(a.c_str());
-
     std::string out_buf, err_buf;
     llvm::raw_string_ostream out_os(out_buf);
     llvm::raw_string_ostream err_os(err_buf);
-
     lld::Result res = lld::lldMain(args, out_os, err_os, {{lld::Darwin, &lld::macho::link}});
     if (res.retCode != 0) {
         error_out = "embedded lld (Mach-O dylib) failed (exit " + std::to_string(res.retCode) +
@@ -6152,7 +6143,6 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
 #else
     const std::string crti = native_elf_library("crti.o");
     const std::string crtn = native_elf_library("crtn.o");
-
     std::vector<std::string> arg_storage;
     arg_storage.push_back("ld.lld");
     arg_storage.push_back("-shared");
@@ -6174,11 +6164,9 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     std::vector<const char*> args;
     args.reserve(arg_storage.size());
     for (const auto& a : arg_storage) args.push_back(a.c_str());
-
     std::string out_buf, err_buf;
     llvm::raw_string_ostream out_os(out_buf);
     llvm::raw_string_ostream err_os(err_buf);
-
     lld::Result res = lld::lldMain(args, out_os, err_os, {{lld::Gnu, &lld::elf::link}});
     if (res.retCode != 0) {
         error_out = "embedded lld (ELF shared) failed (exit " + std::to_string(res.retCode) +
@@ -6188,7 +6176,6 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     return true;
 #endif
 }
-
 
 namespace {
 

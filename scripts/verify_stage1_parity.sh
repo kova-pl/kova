@@ -851,14 +851,13 @@ verify_wa55_bmeta_closure() (
     local fixture="$fixtures/wa55_bmeta_closure"
     local package_dir=wa55-bmeta
     mkdir -- "$package_dir" || exit 1
-    cp -- "$fixture/upstream.keel" "$package_dir/" || exit 1
-    "$stage1" check "$package_dir/upstream.keel" --emit-bmeta > "$package_dir/upstream.bmeta" || exit 1
+    "$stage1" check "$fixture/upstream.keel" --emit-bmeta > "$package_dir/upstream.bmeta" || exit 1
     "$stage1" check "$fixture/upstream_changed.keel" --emit-bmeta > "$package_dir/changed.bmeta" || exit 1
-    if ! cmp -s "$package_dir/upstream.bmeta" "$package_dir/changed.bmeta"; then
+    if ! cmp -s "$package_dir/upstream.bmeta" "$package_dir/changed.bmeta" ||
+       ! cmp -s "$package_dir/upstream.comptime" "$package_dir/changed.comptime"; then
         printf '  Unreferenced private pure helper changed the metadata bytes\n' >&2
         exit 1
     fi
-    mv -- "$package_dir/upstream.keel" "$package_dir/producer.keel" || exit 1
     cp -- "$fixture/downstream.keel" "$fixture/leak.keel" "$package_dir/" || exit 1
     cd -- "$package_dir" || exit 1
     "$stage1" run downstream.keel >/dev/null 2>&1 || exit 1
