@@ -9,6 +9,7 @@ extern "C" {
 
 const char *keel_rt_host_os(void);
 const char *keel_rt_host_arch(void);
+const char *keel_rt_host_win_crt(void);
 const char *keel_rt_host_build_directory(void);
 int keel_rt_host_errno(void);
 

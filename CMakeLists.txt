@@ -144,6 +144,20 @@ endif()
 # Prefer LLD from the selected LLVM SDK before looking at platform defaults.
 find_package(LLD REQUIRED CONFIG HINTS "${LLVM_CMAKE_DIR}/../lld" ${_keel_lld_hints})
 
+# Static zlib config packages can use a different target name from FindZLIB.
+if(TARGET ZLIB::ZLIBSTATIC AND NOT TARGET ZLIB::ZLIB)
+    add_library(ZLIB::ZLIB ALIAS ZLIB::ZLIBSTATIC)
+endif()
+
+if(WIN32)
+    if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
+    set(_keel_msvc_runtime "${CMAKE_MSVC_RUNTIME_LIBRARY}")
+    set(_keel_win_crt_static "$<IN_LIST:${_keel_msvc_runtime},MultiThreaded;MultiThreadedDebug>")
+    set(_keel_win_crt_suffix "$<$<IN_LIST:${_keel_msvc_runtime},MultiThreadedDebug;MultiThreadedDebugDLL>:d>")
+endif()
+
 # Decide static vs shared LLVM/LLD linkage automatically based on installed LLD targets
 # (static on Ubuntu llvm-23-dev / static Windows builds; shared on Homebrew macOS)
 set(_keel_lld_is_shared FALSE)
@@ -335,6 +349,10 @@ endif()
 target_compile_definitions(keel_rt_compact_objects PRIVATE KEEL_RT_COMPACT=1)
 set_property(SOURCE src/runtime/rt_host_os.c APPEND PROPERTY COMPILE_DEFINITIONS
     "KEEL_RT_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\"")
+if(WIN32)
+    set_property(SOURCE src/runtime/rt_host_os.c APPEND PROPERTY COMPILE_DEFINITIONS
+        "KEEL_WIN_CRT=\"${_keel_msvc_runtime}\"")
+endif()
 add_library(keel_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
 add_library(keel_rt_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)
 add_library(keel_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)
@@ -585,7 +603,7 @@ if(KEEL_PREBUILT_LLVM_BRIDGE)
     if(APPLE)
         set(_keel_bridge_cxx_runtime c++)
     elseif(WIN32)
-        set(_keel_bridge_cxx_runtime msvcprt)
+        set(_keel_bridge_cxx_runtime "$<IF:${_keel_win_crt_static},libcpmt,msvcprt>${_keel_win_crt_suffix}.lib")
     else()
         set(_keel_bridge_cxx_runtime stdc++)
     endif()
@@ -756,6 +774,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         OUTPUT "${_keel_backend_rsp}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
                 "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_C_COMPILER}"
+                "--msvc-runtime=${_keel_msvc_runtime}"
         DEPENDS keelc-seed-boot keel_rt_compact keel_crypto_rt keel_rt_wasm scripts/gen_backend_rsp.py
         VERBATIM
         COMMENT "Extracting linker inputs from keelc-seed-boot"
@@ -778,7 +797,10 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         foreach(_lib_dir IN LISTS _keel_seed_lib_dirs)
             list(APPEND _keel_seed_link_before "/libpath:${_lib_dir}")
         endforeach()
-        list(APPEND _keel_seed_link_after msvcrt.lib vcruntime.lib ucrt.lib
+        list(APPEND _keel_seed_link_after
+            "$<IF:${_keel_win_crt_static},libcmt,msvcrt>${_keel_win_crt_suffix}.lib"
+            "$<${_keel_win_crt_static}:lib>vcruntime${_keel_win_crt_suffix}.lib"
+            "$<${_keel_win_crt_static}:lib>ucrt${_keel_win_crt_suffix}.lib"
             legacy_stdio_definitions.lib kernel32.lib ws2_32.lib)
     else()
         foreach(_crt IN ITEMS Scrt1.o crti.o crtn.o)

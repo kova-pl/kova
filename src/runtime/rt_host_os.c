@@ -58,6 +58,11 @@ const char *keel_rt_host_os(void) {
 #endif
 }
 
+#ifndef KEEL_WIN_CRT
+#define KEEL_WIN_CRT ""
+#endif
+const char *keel_rt_host_win_crt(void) { return KEEL_WIN_CRT; }
+
 const char *keel_rt_host_arch(void) {
 #if defined(__aarch64__) || defined(_M_ARM64)
     return "aarch64";
