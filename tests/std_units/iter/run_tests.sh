@@ -15,9 +15,10 @@ find "$suite_dir" -type f -name '*.keel' -print0 | (
             exit "$status"
         fi
 
+        expected=$(awk '/^@test\(/ { count++ } END { print count + 0 }' "$test_file")
         passed=$(awk '/^\[PASS\] / { ++count } END { print count + 0 }' <<< "$output")
-        if (( passed == 0 )); then
-            printf 'No passing tests reported for %s\n' "$test_file" >&2
+        if (( expected == 0 || passed != expected )); then
+            printf 'Expected %s declared tests to pass, saw %s passes for %s\n' "$expected" "$passed" "$test_file" >&2
             exit 1
         fi
         total=$((total + passed))

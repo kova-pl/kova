@@ -67,6 +67,8 @@ bool keel_str_is_static(keel_str_t s);
 bool keel_str_is_island(keel_str_t s);
 
 /* Compiler entry points use explicit addresses on every target. */
+/* Copy non-overlapping byte spans. Zero length permits null pointers. */
+void keel_copy_bytes(void* dst, const void* src, size_t len);
 void keel_str_value_concat(keel_str_t* out, const keel_str_t* a, const keel_str_t* b);
 void keel_str_value_copy(keel_str_t* out, const uint8_t* data, size_t len, uint32_t require_backing);
 void keel_str_value_evacuate(keel_str_t* out, const keel_str_t* s);

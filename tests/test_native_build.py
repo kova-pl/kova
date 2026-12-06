@@ -1,4 +1,5 @@
 import json
+import re
 import os
 from pathlib import Path
 import shutil
@@ -22,6 +23,63 @@ def run(args, cwd, env, expect=0):
         raise AssertionError(f"{command} exited {result.returncode}, expected {expect}\n"
                              f"{result.stdout}{result.stderr}")
     return result
+
+
+def check_declaration_annotation_layout(source, *expected):
+    """Assert annotations are standalone lines, adjacent to their targets."""
+    lines = source.splitlines()
+    seen = []
+    for index, line in enumerate(lines):
+        match = re.match(r"(\s*)@([A-Za-z_][A-Za-z0-9_.]*)", line)
+        if not match:
+            continue
+        indent, name = match.groups()
+        rest = line[match.end():].lstrip()
+        if rest.startswith("("):
+            depth = 0
+            quote = None
+            escaped = False
+            for offset, char in enumerate(rest):
+                if quote:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == quote:
+                        quote = None
+                elif char in ('"', "'"):
+                    quote = char
+                elif char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+                    if not depth:
+                        assert not rest[offset + 1:].strip(), (index + 1, line)
+                        break
+            else:
+                continue
+        else:
+            assert not rest, (index + 1, line)
+        seen.append(name)
+        cursor = index + 1
+        while cursor < len(lines):
+            target = lines[cursor]
+            assert target.strip(), (index + 1, line, "blank line before target")
+            nested = re.match(r"(\s*)@[A-Za-z_][A-Za-z0-9_.]*", target)
+            if nested and nested.group(1) == indent:
+                cursor += 1
+                continue
+            assert re.match(
+                r"\s*(?:(?:pub\s+)?(?:comptime\s+)?(?:extern\s+\"[^\"]+\"\s+)?"
+                r"(?:fn|struct|enum|impl|trait)\s+[A-Za-z_][A-Za-z0-9_]*"
+                r"|(?:pub\s+)?[A-Za-z_][A-Za-z0-9_]*\s*(?::|,|\())", target
+            ), (index + 1, line, target)
+            assert len(target) - len(target.lstrip()) == len(indent), (index + 1, line, target)
+            break
+        else:
+            raise AssertionError((index + 1, line, "annotation has no declaration"))
+    for name in expected:
+        assert name in seen, (name, seen)
 
 
 def test_native_project(work, env):
@@ -164,12 +222,15 @@ pub fn build(mut b: Build) -> void {
 """)
     write(root / "glue/library.c", "int packaged_value(void) { return 19; }\n")
     write(root / "glue/test.c", "int native_test_value(void) { return 23; }\n")
-    write(root / "checks/custom.keel", """
+    custom_test_source = """
 extern "c" fn native_test_value() -> i32
-test "native source on test artifact" {
+@test("native source on test artifact")
+fn native_source_on_test_artifact() -> void {
     assert_eq(unsafe { native_test_value() } as i64, 23)
 }
-""")
+"""
+    check_declaration_annotation_layout(custom_test_source, "test")
+    write(root / "checks/custom.keel", custom_test_source)
     run([compiler, "build", root], work, env)
     out = root / "keel-out/lib"
     symbols = run(["nm", "-g", out / "libnativepack.a"], work, env).stdout
@@ -289,12 +350,15 @@ pub fn build(mut b: Build) -> void {
 #include <stdio.h>
 int test_value(void) {{ puts("native artifact {name}"); return VALUE - {value}; }}
 """)
-    write(root / "checks/shared.keel", """
+    shared_test_source = """
 extern "c" fn test_value() -> i32
-test "shared test root" {
+@test("shared test root")
+fn shared_test_root() -> void {
     assert_eq(unsafe { test_value() } as i64, 0)
 }
-""")
+"""
+    check_declaration_annotation_layout(shared_test_source, "test")
+    write(root / "checks/shared.keel", shared_test_source)
     result = run([compiler, "test", root], work, env)
     assert result.stdout.count("native artifact first") == 1, result.stdout
     assert result.stdout.count("native artifact second") == 1, result.stdout
@@ -317,12 +381,15 @@ pub fn build(mut b: Build) -> void {
 #endif
 int test_value(void) { return 23; }
 """)
-    write(root / "checks/custom.keel", """
+    explicit_test_source = """
 extern "c" fn test_value() -> i32
-test "explicit native input" {
+@test("explicit native input")
+fn explicit_native_input() -> void {
     assert_eq(unsafe { test_value() } as i64, 23)
 }
-""")
+"""
+    check_declaration_annotation_layout(explicit_test_source, "test")
+    write(root / "checks/custom.keel", explicit_test_source)
     run([compiler, "build", root], work, env)
     run([compiler, "test", root], work, env)
 
@@ -451,12 +518,14 @@ fn main() -> i64 { return first_value() + second_value() }
     packages = {}
     for name in ("first", "second"):
         source = root / f"src/{name}/{name}.keel"
-        write(source, f"""
+        source_text = f"""
 package {name}
 @deprecated(note: "use a constant")
 fn {name}_legacy() -> i64 {{ return 1 }}
 pub fn {name}_value() -> i64 {{ return 1 }}
-""")
+"""
+        check_declaration_annotation_layout(source_text, "deprecated")
+        write(source, source_text)
         packages[name] = source
 
     env = {**env, "KEEL_FRONTEND_CACHE": "1"}

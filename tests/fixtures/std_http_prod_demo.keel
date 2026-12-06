@@ -8,12 +8,12 @@ import std.text.{byte_len}
 import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 import std.tls.{TlsErr, TlsClientConfig, TlsServerConfig, backend_available}
 
-extern "c" fn keel_env_get(name: String) -> String
-extern "c" fn puts(line: String) -> i32
+extern "C" fn keel_env_get(name: String) -> String
+extern "C" fn puts(line: String) -> i32
 
 
 fn require(condition: bool, label: String) -> void {
-    if !condition { unsafe { puts("FAIL " ++ label) } }
+    if !condition { unsafe { puts("FAIL " + label) } }
     assert_eq(if condition { 1 } else { 0 }, 1)
 }
 
@@ -36,17 +36,17 @@ fn check_many_chunks() -> Result[void, HttpErr] {
     defer builder.close()
     let mut count = 0
     while count < 32000 {
-        builder.write_str("1\r\nx\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) }
+        builder.write_str("1\r\nx\r\n") catch { return Err(HttpErr.MessageTooLarge) }
         count += 1
     }
-    builder.write_str("0\r\n\r\n") catch |_| { return Err(HttpErr.MessageTooLarge) }
+    builder.write_str("0\r\n\r\n") catch { return Err(HttpErr.MessageTooLarge) }
     let decoded = try decode_http_chunks(builder.finish(), 0)
     require(byte_len(decoded) == count, "large number of one-byte chunks")
     return Ok(void)
 }
 
 fn demo_identify(mut state: MiddlewareContext) -> MiddlewareStep {
-    state.request_id = header_value(state.request.headers, "x-request-id") orelse "generated-42"
+    state.request_id = header_value(state.request.headers, "x-request-id") ?? "generated-42"
     return MiddlewareStep.Continue(state)
 }
 
@@ -57,12 +57,12 @@ fn demo_validate(state: MiddlewareContext) -> MiddlewareStep {
 
 fn demo_log(state: MiddlewareContext, mut response: HttpResponse) -> HttpResponse {
     require(state.elapsed_ns() >= 0, "structured middleware elapsed time")
-    response.body = response.body ++ "|log"
+    response.body = response.body + "|log"
     return response
 }
 
 fn demo_finish(state: MiddlewareContext, mut response: HttpResponse) -> HttpResponse {
-    response.body = response.body ++ "|" ++ state.request_id
+    response.body = response.body + "|" + state.request_id
     return response
 }
 
@@ -73,8 +73,8 @@ fn demo_recover(state: MiddlewareContext, error: HttpErr) -> HttpResponse {
 
 fn demo_route(route: RouteMatch, state: MiddlewareContext) -> Result[HttpResponse, HttpErr] {
     if route.route_id == 9 { return Err(HttpErr.Malformed) }
-    let order = route.param("id") orelse { return Err(HttpErr.Malformed) }
-    return Ok(HttpResponse.ok(order ++ ":" ++ state.request_id))
+    let Some(order) = route.param("id") else { return Err(HttpErr.Malformed) }
+    return Ok(HttpResponse.ok(order + ":" + state.request_id))
 }
 
 fn test_router() -> Result[void, HttpErr] {
@@ -128,11 +128,11 @@ fn test_router() -> Result[void, HttpErr] {
 fn http_demo_serve_pair(conn: HttpKeepAliveConn) -> Result[void, HttpErr] {
     defer conn.close()
     conn.set_timeouts(HttpTimeouts { read_header_ns: 1000000000, idle_ns: 1000000000 })
-    let request = (try conn.next_request()) orelse { return Err(HttpErr.Incomplete) }
+    let Some(request) = (try conn.next_request()) else { return Err(HttpErr.Incomplete) }
     require(request.path == "/orders/42" && request.body == "first second", "receive chunked request")
     let chunks: []String = ["reply", " chunks"]
     try conn.respond_chunked(200, "text/plain", chunks, true)
-    let next = (try conn.next_request()) orelse { return Err(HttpErr.Incomplete) }
+    let Some(next) = (try conn.next_request()) else { return Err(HttpErr.Incomplete) }
     require(next.method == "HEAD" && next.path == "/orders/43", "reuse connection for HEAD")
     try conn.respond(HttpResponse.ok("head body is omitted"), false)
     return Ok(void)
@@ -157,9 +157,9 @@ fn test_http_exchange() -> Result[void, HttpErr] {
     let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
     defer scope.destroy()
     scope.spawn(move || {
-        let conn = server.accept_conn() catch |_| { require(false, "accept HTTP"); return }
-        http_demo_serve_pair(conn) catch |_| { require(false, "HTTP server exchange") }
-    }) catch |_| { return Err(HttpErr.Incomplete) }
+        let conn = server.accept_conn() catch { require(false, "accept HTTP"); return }
+        http_demo_serve_pair(conn) catch { require(false, "HTTP server exchange") }
+    }) catch { return Err(HttpErr.Incomplete) }
     try http_demo_client_pair(try HttpClientConn.connect_loopback(server.port()))
     assert_eq(scope.join(), 0)
     return Ok(void)
@@ -180,9 +180,9 @@ fn test_https_exchange() -> Result[void, HttpErr] {
     let scope = TaskScope.create(manager, deadline.bitcast[i64]())
     defer scope.destroy()
     scope.spawn(move || {
-        let conn = server.accept_conn() catch |_| { require(false, "accept HTTPS"); return }
-        http_demo_serve_pair(conn) catch |_| { require(false, "HTTPS server exchange") }
-    }) catch |_| { return Err(HttpErr.Incomplete) }
+        let conn = server.accept_conn() catch { require(false, "accept HTTPS"); return }
+        http_demo_serve_pair(conn) catch { require(false, "HTTPS server exchange") }
+    }) catch { return Err(HttpErr.Incomplete) }
     let client = TlsClientConfig { hostname: "localhost", ca_file: ca, deadline_ns: deadline }
     try http_demo_client_pair(try HttpClientConn.connect_tls("127.0.0.1", server.port(), client))
     assert_eq(scope.join(), 0)
@@ -196,9 +196,9 @@ enum DemoListener {
 
 fn demo_drain_reply(request: HttpRequest, token: i64) -> Result[HttpResponse, HttpErr] {
     if request.path == "/warm" { return Ok(HttpResponse.ok("ready")) }
-    let exchange = Channel.from_task_arg(token) orelse { return Err(HttpErr.Incomplete) }
-    exchange.send(1) catch |_| { return Err(HttpErr.Incomplete) }
-    exchange.recv() catch |_| { return Err(HttpErr.Incomplete) }
+    let Some(exchange) = Channel.from_task_arg(token) else { return Err(HttpErr.Incomplete) }
+    exchange.send(1) catch { return Err(HttpErr.Incomplete) }
+    exchange.recv() catch { return Err(HttpErr.Incomplete) }
     return Ok(HttpResponse.ok("request completed during drain"))
 }
 
@@ -230,8 +230,8 @@ fn test_drain(listener: DemoListener, config: Option[TlsClientConfig]) -> Result
         match listener {
             DemoListener.Plain(server) => server.serve_with_shutdown(shutdown, manager, timeouts, demo_drain_reply, token),
             DemoListener.Secure(server) => server.serve_with_shutdown(shutdown, manager, timeouts, demo_drain_reply, token),
-        } catch |_| { require(false, "serve and drain") }
-    }) catch |_| { return Err(HttpErr.Incomplete) }
+        } catch { require(false, "serve and drain") }
+    }) catch { return Err(HttpErr.Incomplete) }
 
     let idle = try demo_connect(port, config)
     defer idle.close()
@@ -239,18 +239,18 @@ fn test_drain(listener: DemoListener, config: Option[TlsClientConfig]) -> Result
     require(warm.body == "ready", "establish an idle keep-alive connection")
 
     scope.spawn(move || {
-        let client = demo_connect(port, config) catch |_| { require(false, "drain client"); return }
+        let client = demo_connect(port, config) catch { require(false, "drain client"); return }
         defer client.close()
-        let response = client.get("/drain") catch |_| { require(false, "draining response"); return }
+        let response = client.get("/drain") catch { require(false, "draining response"); return }
         require(response.body == "request completed during drain", "active exchange finishes after signal")
-    }) catch |_| { return Err(HttpErr.Incomplete) }
+    }) catch { return Err(HttpErr.Incomplete) }
 
-    let started = exchange.recv() catch |_| { return Err(HttpErr.Incomplete) }
+    let started = exchange.recv() catch { return Err(HttpErr.Incomplete) }
     assert_eq(started, 1)
     assert_eq(shutdown.active(), 1)
     shutdown.signal(monotonic_now_ns() + 2000000000)
     assert_eq(shutdown.active(), 1)
-    exchange.send(1) catch |_| { return Err(HttpErr.Incomplete) }
+    exchange.send(1) catch { return Err(HttpErr.Incomplete) }
     assert_eq(scope.join(), 0)
     assert_eq(shutdown.active(), 0)
     require(match idle.get("/late") { Err(_) => true, Ok(_) => false }, "idle keep-alive was closed")
@@ -289,13 +289,13 @@ fn check_read_timeout() -> Result[void, HttpErr] {
 }
 
 fn main() -> i64 {
-    test_router() catch |_| { require(false, "router and middleware") }
-    check_chunks() catch |_| { require(false, "chunk helpers") }
-    check_many_chunks() catch |_| { require(false, "counted chunk scanning") }
-    test_http_exchange() catch |_| { require(false, "HTTP exchange") }
-    test_https_exchange() catch |_| { require(false, "HTTPS exchange") }
-    check_read_timeout() catch |_| { require(false, "read deadline") }
-    check_draining() catch |_| { require(false, "graceful shutdown") }
+    test_router() catch { require(false, "router and middleware") }
+    check_chunks() catch { require(false, "chunk helpers") }
+    check_many_chunks() catch { require(false, "counted chunk scanning") }
+    test_http_exchange() catch { require(false, "HTTP exchange") }
+    test_https_exchange() catch { require(false, "HTTPS exchange") }
+    check_read_timeout() catch { require(false, "read deadline") }
+    check_draining() catch { require(false, "graceful shutdown") }
     unsafe { puts("HTTP production demo passed") }
     return 0
 }

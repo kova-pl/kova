@@ -34,7 +34,7 @@ for test_file in "${test_files[@]}"; do
         exit "$status"
     fi
 
-    expected=$(awk '/^[[:space:]]*test[[:space:]]+"/ { count++ } END { print count+0 }' "$test_file")
+    expected=$(awk '/^[[:space:]]*@test\(/ { count++ } END { print count+0 }' "$test_file")
     passed=$(awk '/^\[PASS\] / { count++ } END { print count+0 }' <<< "$output")
     if ((expected == 0 || passed != expected)); then
         printf '%s: expected %d tests to pass, got %d\n' "${test_file##*/}" "$expected" "$passed" >&2

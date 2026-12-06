@@ -4,8 +4,9 @@ import runtime_abi
 import state
 import hir
 import kinds
+import fmt_rules
 
-extern "c" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
+extern "C" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64
 
 // Hot scanning loops already know the source length; this avoids the O(N)
 // strlen performed by `str_at` on every probe.
@@ -32,10 +33,56 @@ fn is_newline(c: i64) -> bool {
     return c == BYTE_LF || c == BYTE_CR
 }
 
+struct LexPosition {
+    line: i64,
+    col: i64,
+}
+
+// Comments (including those inside template holes) can span physical lines.
+// Count CRLF once, and retain byte columns just like ordinary source tokens.
+fn lex_position_after(src: String, len: i64, start: i64, end: i64, line: i64, col: i64) -> LexPosition {
+    let mut pos = LexPosition { line: line, col: col }
+    let mut i = start
+    while i < end {
+        let byte = scan_at(src, len, i)
+        i += 1
+        if is_newline(byte) {
+            if byte == BYTE_CR && i < end && scan_at(src, len, i) == BYTE_LF { i += 1 }
+            pos.line += 1
+            pos.col = 1
+        } else {
+            pos.col += 1
+        }
+    }
+    return pos
+}
+
+fn lex_block_comment(st: CompilerState, src: String, len: i64, start: i64, file: String, line: i64, col: i64) -> i64 {
+    let mut depth = 1
+    let mut i = start + 2
+    while i < len {
+        let byte = scan_at(src, len, i)
+        let next = scan_at(src, len, i + 1)
+        if byte == BYTE_SLASH && next == BYTE_STAR {
+            depth += 1
+            i += 2
+        } else if byte == BYTE_STAR && next == BYTE_SLASH {
+            depth -= 1
+            i += 2
+            if depth == 0 { return i }
+        } else {
+            i += 1
+        }
+    }
+    report_error(st, "E0001", file, line, col, "unterminated block comment")
+    return i
+}
+
 // Token kinds: 0=EOF, 1=IDENT, 2=INT, 3=STR, 4=FLOAT, 5=CHAR,
-// 10=->, 11===, 12=!=, 13=<=, 14=>=, 15=&&, 16=||, 17=++, 18=+=, 19=-=, 20=.., 21==>, 22=orelse, 23=catch,
+// 10=->, 11===, 12=!=, 13=<=, 14=>=, 15=&&, 16=||, 17=++ (concat), 18=+=, 19=-=, 20=.., 21==>, 22=orelse, 23=catch,
 // 24=template start, 25=literal part, 26=hole start, 27=hole end, 28=template end.
 // 256=<<, 257=>>, 258=*=, 259=/=, 260=%=, 261=&=, 262=|=, 263=^=, 264=<<=, 265=>>=, 266=::.
+// 270=?., 271=??. A lone `?` retains its ASCII token kind.
 // Single-character tokens use their ASCII byte code.
 
 fn push_tok(st: CompilerState, kind: i64, text: String, file: String, line: i64, col: i64, offset: i64) {
@@ -48,6 +95,8 @@ fn push_tok(st: CompilerState, kind: i64, text: String, file: String, line: i64,
 }
 
 fn compound_kind(first: i64, second: i64, third: i64) -> i64 {
+    if first == BYTE_QUESTION && second == BYTE_DOT { return TOK_QUESTION_DOT }
+    if first == BYTE_QUESTION && second == BYTE_QUESTION { return TOK_QUESTION_QUESTION }
     if first == BYTE_LT && second == BYTE_LT {
         if third == BYTE_EQ { return TOK_SHL_EQ }
         return TOK_SHL
@@ -63,7 +112,7 @@ fn compound_kind(first: i64, second: i64, third: i64) -> i64 {
     if first == BYTE_GT && second == BYTE_EQ { return TOK_GE }
     if first == BYTE_AMP && second == BYTE_AMP { return TOK_ANDAND }
     if first == BYTE_PIPE && second == BYTE_PIPE { return TOK_OROR }
-    if first == BYTE_PLUS && second == BYTE_PLUS { return TOK_INC }
+    if first == BYTE_PLUS && second == BYTE_PLUS { return TOK_CONCAT }
     if first == BYTE_PLUS && second == BYTE_EQ { return TOK_PLUS_EQ }
     if first == BYTE_MINUS && second == BYTE_EQ { return TOK_MINUS_EQ }
     if first == BYTE_DOT && second == BYTE_DOT { return TOK_DOTDOT }
@@ -231,12 +280,6 @@ fn lex_char(st: CompilerState, src: String, len: i64, start: i64, file: String, 
     return end
 }
 
-// Template boundaries are distinct tokens so braces in literal text and
-// interpolation delimiters cannot affect declaration or block scanning.
-fn template_tag(word: String) -> bool {
-    return str_eq(word, "f") || str_eq(word, "sql") || str_eq(word, "cmd") || str_eq(word, "log")
-}
-
 fn template_format_spec(spec: String) -> bool {
     if str_eq(spec, "?") || str_eq(spec, "x") || str_eq(spec, "X") {
         return true
@@ -251,7 +294,7 @@ fn template_format_spec(spec: String) -> bool {
         let digit = str_at(spec, i)
         if !is_digit(digit) { return false }
         precision = precision * 10 + digit - BYTE_0
-        if precision > 18 { return false }
+        if precision > FMT_MAX_PRECISION { return false }
         i += 1
     }
     return true
@@ -262,12 +305,14 @@ fn lex_template_hole(st: CompilerState, src: String, len: i64, start: i64, file:
     let mut depth = 0
     let first = ivec_len(st.tok_kinds)
     let mut i = start
+    let mut location = LexPosition { line: line, col: col }
     while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
         let byte = scan_at(src, len, i)
         if depth == 0 && (byte == BYTE_RBRACE ||
             (byte == BYTE_COLON && scan_at(src, len, i + 1) != BYTE_COLON)) {
+            let boundary = i
             if first == ivec_len(st.tok_kinds) {
-                report_error(st, "E0831", file, line, col, "empty interpolation hole")
+                report_error(st, "E0831", file, location.line, location.col, "empty interpolation hole")
             }
             let mut spec = ""
             if byte == TOK_COLON {
@@ -279,11 +324,11 @@ fn lex_template_hole(st: CompilerState, src: String, len: i64, start: i64, file:
                 }
                 spec = str_slice(src, spec_start, i)
                 if scan_at(src, len, i) == BYTE_RBRACE && !template_format_spec(spec) {
-                    report_error(st, "E0832", file, line, col + spec_start - start, "invalid template format specifier")
+                    report_error(st, "E0832", file, location.line, location.col + 1, "invalid template format specifier")
                 }
             }
             if scan_at(src, len, i) == BYTE_RBRACE {
-                push_tok(st, TOK_TEMPLATE_HOLE_END, spec, file, line, col + i - start, i)
+                push_tok(st, TOK_TEMPLATE_HOLE_END, spec, file, location.line, location.col + i - boundary, i)
                 return i + 1
             }
             break
@@ -299,31 +344,37 @@ fn lex_template_hole(st: CompilerState, src: String, len: i64, start: i64, file:
             depth += 1
         } else if byte == TOK_RPAREN || byte == TOK_RBRACKET || byte == BYTE_RBRACE {
             if depth == 0 || ivec_get(delimiters, depth - 1) != byte {
-                report_error(st, "E0831", file, line, col + i - start, "unbalanced delimiter in interpolation hole")
+                report_error(st, "E0831", file, location.line, location.col, "unbalanced delimiter in interpolation hole")
                 return i + 1
             }
             depth -= 1
         } else if byte == BYTE_DQUOTE && quoted_end(src, len, i) < 0 {
             break
         }
-        i = lex_token(st, src, len, i, file, line, col + i - start)
+        let end = lex_token(st, src, len, i, file, location.line, location.col)
+        location = lex_position_after(src, len, i, end, location.line, location.col)
+        i = end
     }
     report_error(st, "E0830", file, line, col - 1, "unclosed interpolation hole")
     return i
 }
 
 fn lex_template(st: CompilerState, src: String, len: i64, quote: i64, tag: String, file: String, line: i64, col: i64) -> i64 {
+    // Existing template diagnostics are anchored at the opening quote.
     push_tok(st, TOK_TEMPLATE_START, tag, file, line, col, quote - str_len(tag))
     let mut i = quote + 1
     let mut part = buf_new()
     let mut part_start = i
+    let mut location = LexPosition { line: line, col: col + 1 }
+    let mut part_location = location
     let errors = error_count(st)
     while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
         let byte = scan_at(src, len, i)
         let next = scan_at(src, len, i + 1)
+        let previous = i
         if byte == BYTE_DQUOTE {
-            push_tok(st, TOK_TEMPLATE_TEXT, buf_as_str(part), file, line, col + part_start - quote, part_start)
-            push_tok(st, TOK_TEMPLATE_END, "", file, line, col + i - quote, i)
+            push_tok(st, TOK_TEMPLATE_TEXT, buf_as_str(part), file, part_location.line, part_location.col, part_start)
+            push_tok(st, TOK_TEMPLATE_END, "", file, location.line, location.col, i)
             return i + 1
         } else if byte == BYTE_BACKSLASH && next >= 0 && !is_newline(next) {
             buf_push_byte(part, byte)
@@ -333,9 +384,9 @@ fn lex_template(st: CompilerState, src: String, len: i64, quote: i64, tag: Strin
             buf_push_byte(part, byte)
             i += 2
         } else if byte == BYTE_LBRACE {
-            push_tok(st, TOK_TEMPLATE_TEXT, buf_as_str(part), file, line, col + part_start - quote, part_start)
-            push_tok(st, TOK_TEMPLATE_HOLE, "", file, line, col + i - quote, i)
-            i = lex_template_hole(st, src, len, i + 1, file, line, col + i - quote + 1)
+            push_tok(st, TOK_TEMPLATE_TEXT, buf_as_str(part), file, part_location.line, part_location.col, part_start)
+            push_tok(st, TOK_TEMPLATE_HOLE, "", file, location.line, location.col, i)
+            i = lex_template_hole(st, src, len, i + 1, file, location.line, location.col + 1)
             if error_count(st) != errors {
                 while scan_at(src, len, i) >= 0 && !is_newline(scan_at(src, len, i)) {
                     i += 1
@@ -344,13 +395,15 @@ fn lex_template(st: CompilerState, src: String, len: i64, quote: i64, tag: Strin
             }
             part = buf_new()
             part_start = i
+            part_location = lex_position_after(src, len, previous, i, location.line, location.col)
         } else if byte == BYTE_RBRACE {
-            report_error(st, "E0830", file, line, col + i - quote, "stray `}` in template")
+            report_error(st, "E0830", file, location.line, location.col, "stray `}` in template")
             i += 1
         } else {
             buf_push_byte(part, byte)
             i += 1
         }
+        location = lex_position_after(src, len, previous, i, location.line, location.col)
     }
     report_error(st, "E0830", file, line, col, "unterminated template string")
     return i
@@ -412,6 +465,9 @@ fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String,
         }
         return i
     }
+    if c == BYTE_SLASH && next == BYTE_STAR {
+        return lex_block_comment(st, src, len, start, file, line, col)
+    }
     if is_alpha(c) {
         while is_alnum(scan_at(src, len, i)) {
             i += 1
@@ -431,10 +487,13 @@ fn lex_token(st: CompilerState, src: String, len: i64, start: i64, file: String,
         if scan_at(src, len, i) == BYTE_DQUOTE && template_tag(word) {
             return lex_template(st, src, len, i, word, file, line, col + i - start)
         }
+        // Keep the parser's historical IDENT contract while sharing keyword
+        // spellings with the formatter. Only these two have legacy tags.
+        let keyword = keyword_kind(word)
         let mut kind = TOK_IDENT
-        if str_eq(word, "orelse") {
+        if keyword == TOK_KW_ORELSE {
             kind = TOK_ORELSE
-        } else if str_eq(word, "catch") {
+        } else if keyword == TOK_KW_CATCH {
             kind = TOK_CATCH
         }
         push_tok(st, kind, word, file, line, col, start)
@@ -492,7 +551,9 @@ fn lex_source(st: CompilerState, src: String, file: String) {
             col = 1
         } else {
             i = lex_token(st, src, n, i, file, line, col)
-            col += i - start
+            let location = lex_position_after(src, n, start, i, line, col)
+            line = location.line
+            col = location.col
         }
     }
     push_tok(st, TOK_EOF, "", file, line, col, n)

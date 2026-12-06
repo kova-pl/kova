@@ -120,8 +120,8 @@ fn main() -> i64 {
         unformatted = "@pure pub fn twice(value:i64)->i64{value*2}\n"
         source = self.write("cli_project/src/fmt_v02.keel", unformatted)
         self.check("fmt", "--check", source, status=1)
-        self.assertIn("@pure pub fn twice(value: i64) -> i64 { value * 2 }",
-                      self.check("fmt", "--stdin", input=unformatted))
+        self.assertEqual(self.check("fmt", "--stdin", input=unformatted),
+                         "@pure\npub fn twice(value: i64) -> i64 { value * 2 }\n")
         self.check("fmt", "--check", "--stdin", input=unformatted, status=1)
         self.check("fmt", source)
         self.check("fmt", "--check", source)

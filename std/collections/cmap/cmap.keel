@@ -8,7 +8,7 @@ import std.task.{is_canceled}
 import gate.{lock_upsert_gate}
 import swap_box
 
-extern "c" fn keel_mem_has_scoped_arena() -> bool
+extern "C" fn keel_mem_has_scoped_arena() -> bool
 
 struct MapRecord[K, V] {
     key: K,
@@ -72,9 +72,9 @@ impl[K: HashKey, V] MapShard[K, V] {
     }
 
     fn copy_bucket_locked(self, hash: i64) -> Option[MapBucket[K, V]] {
-        let mut bucket = self.buckets.get(hash) orelse { return None }
+        let Some(mut bucket) = self.buckets.get(hash) else { return None }
         if let Some(collisions) = bucket.collisions {
-            let copy = collisions.try_clone_owned() orelse {
+            let Some(copy) = collisions.try_clone_owned() else {
                 assert_msg(false, "could not copy map collision bucket")
                 return None
             }
@@ -93,7 +93,7 @@ impl[K: HashKey, V] MapShard[K, V] {
     }
 
     fn observe_bucket(self, copy: Option[MapBucket[K, V]], key: K) -> MapObservation[K, V] {
-        let bucket = copy orelse {
+        let Some(bucket) = copy else {
             return MapObservation[K, V] { record: None, index: -1, bucket_revision: 0 }
         }
         let mut observation = MapObservation[K, V] {
@@ -144,13 +144,13 @@ impl[K: HashKey, V] MapShard[K, V] {
             if index < 0 { return false }
             // A collision can move a live record to another slot. Its shard-wide
             // revision identifies it without calling user equality again.
-            let bucket = current orelse { return false }
+            let Some(bucket) = current else { return false }
             index = bucket.index_of_revision(seen.revision())
             if index < 0 { return false }
         }
 
         if index < 0 && next.is_none() { return true }
-        let stamp = self.sequence.index_get(0).checked_add(1) orelse {
+        let Some(stamp) = self.sequence.index_get(0).checked_add(1) else {
             assert_msg(false, "ConcurrentMap revision overflow")
             return false
         }
@@ -158,7 +158,7 @@ impl[K: HashKey, V] MapShard[K, V] {
         if let Some(value) = next {
             let mut record = MapRecord[K, V] { key: key, value: value, revision: stamp }
             if let Some(old) = seen.record { record.key = old.key }
-            let mut bucket = current orelse {
+            let Some(mut bucket) = current else {
                 let _ = self.buckets.insert(hash, MapBucket[K, V] {
                     first: record, collisions: None, revision: stamp,
                 })
@@ -167,8 +167,8 @@ impl[K: HashKey, V] MapShard[K, V] {
             if index == 0 {
                 bucket.first = record
             } else {
-                let collisions = bucket.collisions orelse {
-                    let owned = Vec[MapRecord[K, V]].try_owned_with_capacity(1) orelse {
+                let Some(collisions) = bucket.collisions else {
+                    let Some(owned) = Vec[MapRecord[K, V]].try_owned_with_capacity(1) else {
                         assert_msg(false, "could not allocate map collision bucket")
                         return false
                     }
@@ -184,13 +184,14 @@ impl[K: HashKey, V] MapShard[K, V] {
             bucket.revision = stamp
             let _ = self.buckets.insert(hash, bucket)
         } else if index >= 0 {
-            let mut bucket = current orelse { return false }
-            let collisions = bucket.collisions orelse {
+            let Some(mut bucket) = current else { return false }
+            let Some(collisions) = bucket.collisions else {
                 let _ = self.buckets.remove(hash)
                 return true
             }
             if index == 0 {
-                bucket.first = collisions.pop() orelse { return false }
+                let Some(record) = collisions.pop() else { return false }
+                bucket.first = record
             } else {
                 let _ = collisions.swap_remove(index - 1)
             }
@@ -207,7 +208,7 @@ impl[K: HashKey, V] MapShard[K, V] {
     fn snapshot(self) -> Vec[MapRecord[K, V]] {
         self.gate.lock()
         defer self.gate.unlock()
-        let result = Vec[MapRecord[K, V]].try_owned_with_capacity(self.buckets.len()) orelse {
+        let Some(result) = Vec[MapRecord[K, V]].try_owned_with_capacity(self.buckets.len()) else {
             assert_msg(false, "could not allocate map snapshot")
             return Vec[MapRecord[K, V]].create()
         }
@@ -259,7 +260,7 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
     pub fn with_shards(count: i64) -> ConcurrentMap[K, V] {
         assert_msg(count > 0, "ConcurrentMap requires at least one shard")
         assert_msg(!unsafe { keel_mem_has_scoped_arena() }, "create ConcurrentMap outside a memory scope")
-        let shards = Vec[MapShard[K, V]].try_owned_with_capacity(count) orelse {
+        let Some(shards) = Vec[MapShard[K, V]].try_owned_with_capacity(count) else {
             assert_msg(false, "could not allocate map shards")
             return ConcurrentMap[K, V] { shards: Vec[MapShard[K, V]].create() }
         }
@@ -282,7 +283,7 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
     // Return a value copy that can outlive its slot in the map.
     pub fn get_cloned(self, key: K) -> Option[V] {
         let hash = self.hash(key)
-        let record = self.shard(hash).observe(hash, key).record orelse { return None }
+        let Some(record) = self.shard(hash).observe(hash, key).record else { return None }
         return Some(record.value)
     }
 

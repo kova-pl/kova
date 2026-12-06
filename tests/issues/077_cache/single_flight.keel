@@ -79,12 +79,12 @@ fn verify_flight(mode: i64) -> void {
     assert_msg(tasks.join(deadline()), "tasks did not join")
     assert_msg(calls.get() == 1, "loader call count was not one")
     assert_msg(cache.waiter_count(41) == 0, "flight retained waiters")
-    assert_msg((cache.get(42) orelse -1) == 99, "other key missing")
+    assert_msg((cache.get(42) ?? -1) == 99, "other key missing")
     if mode == 0 {
-        assert_msg((cache.get(41) orelse -1) == 88, "successful load did not admit value")
+        assert_msg((cache.get(41) ?? -1) == 88, "successful load did not admit value")
         verify_result(cache.get_or_try_init(41, unexpected_loader), 0)
     } else {
-        assert_msg((cache.get(41) orelse -1) == -1, "failed load admitted a value")
+        assert_msg((cache.get(41) ?? -1) == -1, "failed load admitted a value")
         verify_result(cache.get_or_try_init(41, reload), 0)
     }
 
@@ -96,13 +96,17 @@ fn verify_flight(mode: i64) -> void {
     assert_msg(domain.audit(), domain.audit_json())
 }
 
-test "same-key misses coalesce a success" { verify_flight(0) }
+@test("same-key misses coalesce a success")
+fn same_key_misses_coalesce_a_success() -> void { verify_flight(0) }
 
-test "same-key misses share the original error and permit a retry" { verify_flight(1) }
+@test("same-key misses share the original error and permit a retry")
+fn same_key_misses_share_the_original_error_and_permit_a_retry() -> void { verify_flight(1) }
 
-test "leader cancellation wakes all followers and permits a retry" { verify_flight(2) }
+@test("leader cancellation wakes all followers and permits a retry")
+fn leader_cancellation_wakes_all_followers_and_permits_a_retry() -> void { verify_flight(2) }
 
-test "canceling a follower leaves its leader and other keys running" {
+@test("canceling a follower leaves its leader and other keys running")
+fn canceling_a_follower_leaves_its_leader_and_other_keys_running() -> void {
     let cache = S3FifoCache[i64, i64].create(100, 100, weight)
     let tasks = TaskMgr.isolated(4, 8)
     let follower = TaskScope.create(tasks, 0)
@@ -131,7 +135,7 @@ test "canceling a follower leaves its leader and other keys running" {
     verify_result(cache.get_or_try_init(8, reload), 0)
     release.release()
     assert_msg(tasks.join(deadline()), "tasks did not join")
-    assert_msg((cache.get(7) orelse -1) == 88, "follower cancellation prevented admission")
+    assert_msg((cache.get(7) ?? -1) == 88, "follower cancellation prevented admission")
     follower.destroy()
     tasks.destroy()
     release.destroy()
@@ -141,7 +145,8 @@ test "canceling a follower leaves its leader and other keys running" {
 }
 
 
-test "trapped loader completes the flight" {
+@test("trapped loader completes the flight")
+fn trapped_loader_completes_the_flight() -> void {
     let cache = S3FifoCache[i64, i64].create(100, 100, weight)
     let tasks = TaskMgr.isolated(4, 8)
     let started = Completion.create()
@@ -154,7 +159,7 @@ test "trapped loader completes the flight" {
                 release.acquire()
                 assert_msg(false, "expected loader trap")
                 return Ok(88)
-            }) catch |_| { -1 }
+            }) catch { -1 }
         })
         assert_msg(match isolated { Err(_) => true, Ok(_) => false }, "loader trap escaped isolation")
     })
@@ -177,7 +182,8 @@ test "trapped loader completes the flight" {
     cache.destroy()
 }
 
-test "a leader retires its flight after the enclosing shield expires" {
+@test("a leader retires its flight after the enclosing shield expires")
+fn a_leader_retires_its_flight_after_the_enclosing_shield_expires() -> void {
     let cache = S3FifoCache[i64, i64].create(100, 100, weight)
     defer cache.destroy()
     let tasks = TaskMgr.isolated(4, 8)
@@ -194,11 +200,12 @@ test "a leader retires its flight after the enclosing shield expires" {
     })
     assert(match lead { Ok(_) => true, Err(_) => false })
     assert(tasks.join(deadline()))
-    assert_eq(cache.get(71) orelse -1, 88)
+    assert_eq(cache.get(71) ?? -1, 88)
     assert_eq(cache.waiter_count(71), 0)
 }
 
-test "a follower drops its flight reference after the enclosing shield expires" {
+@test("a follower drops its flight reference after the enclosing shield expires")
+fn a_follower_drops_its_flight_reference_after_the_enclosing_shield_expires() -> void {
     let cache = S3FifoCache[i64, i64].create(100, 100, weight)
     defer cache.destroy()
     let tasks = TaskMgr.isolated(4, 8)
@@ -233,10 +240,11 @@ test "a follower drops its flight reference after the enclosing shield expires" 
     assert_eq(cache.waiter_count(72), 0)
     release.release()
     assert(tasks.join(deadline()))
-    assert_eq(cache.get(72) orelse -1, 88)
+    assert_eq(cache.get(72) ?? -1, 88)
 }
 
-test "a nested loader may start a new key but cannot wait on its own flight" {
+@test("a nested loader may start a new key but cannot wait on its own flight")
+fn a_nested_loader_may_start_a_new_key_but_cannot_wait_on_its_own_flight() -> void {
     let cache = S3FifoCache[i64, i64].create(100, 100, weight)
     defer cache.destroy()
     verify_result(cache.get_or_try_init(81, || -> Result[i64, CacheLoadErr] {
@@ -246,8 +254,8 @@ test "a nested loader may start a new key but cannot wait on its own flight" {
         }
         return cache.get_or_try_init(82, reload)
     }), 0)
-    assert_eq(cache.get(81) orelse -1, 88)
-    assert_eq(cache.get(82) orelse -1, 88)
+    assert_eq(cache.get(81) ?? -1, 88)
+    assert_eq(cache.get(82) ?? -1, 88)
 }
 
 fn cycle_loader(cache: S3FifoCache[i64, i64], other: i64, ready: Completion,
@@ -263,7 +271,8 @@ fn cycle_loader(cache: S3FifoCache[i64, i64], other: i64, ready: Completion,
     return Ok(88)
 }
 
-test "two active loaders reject cross-key waits and finish both flights" {
+@test("two active loaders reject cross-key waits and finish both flights")
+fn two_active_loaders_reject_cross_key_waits_and_finish_both_flights() -> void {
     let cache = S3FifoCache[i64, i64].create(100, 100, weight)
     defer cache.destroy()
     let first_ready = Completion.create()
@@ -292,6 +301,6 @@ test "two active loaders reject cross-key waits and finish both flights" {
     assert(tasks.join(deadline()))
     assert_eq(cache.waiter_count(91), 0)
     assert_eq(cache.waiter_count(92), 0)
-    assert_eq(cache.get(91) orelse -1, 88)
-    assert_eq(cache.get(92) orelse -1, 88)
+    assert_eq(cache.get(91) ?? -1, 88)
+    assert_eq(cache.get(92) ?? -1, 88)
 }

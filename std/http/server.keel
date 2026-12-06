@@ -42,12 +42,12 @@ pub struct HttpServer {
 impl HttpServer {
     pub fn bind(host: String, port: i64) -> Result[HttpServer, HttpErr] {
         if port < 0 || port > 65535 { return Err(HttpErr.InvalidPort) }
-        let listener = TcpListener.bind(host, port) catch |error| { return Err(HttpErr.Network(error)) }
+        let listener = TcpListener.bind(host, port) catch error { return Err(HttpErr.Network(error)) }
         return Ok(HttpServer { listener: listener })
     }
 
     pub fn bind_loopback() -> Result[HttpServer, HttpErr] {
-        let mut listener = tcp_listen_loopback() catch |error| { return Err(HttpErr.Network(error)) }
+        let mut listener = tcp_listen_loopback() catch error { return Err(HttpErr.Network(error)) }
         if listener.port <= 0 {
             listener.close()
             return Err(HttpErr.Network(NetErr.BindFailed))
@@ -64,7 +64,7 @@ impl HttpServer {
     }
 
     pub fn accept_stream(self) -> Result[TcpStream, HttpErr] {
-        let stream = self.listener.accept() catch |error| { return Err(HttpErr.Network(error)) }
+        let stream = self.listener.accept() catch error { return Err(HttpErr.Network(error)) }
         return Ok(stream)
     }
 
@@ -90,11 +90,11 @@ impl HttpServer {
 
     pub fn accept_request(self) -> Result[HttpConn, HttpErr] {
         let conn = try self.accept_conn()
-        let next = conn.next_request() catch |error| {
+        let next = conn.next_request() catch error {
             conn.close()
             return Err(error)
         }
-        let request = next orelse {
+        let Some(request) = next else {
             conn.close()
             return Err(HttpErr.Incomplete)
         }
@@ -123,7 +123,7 @@ impl HttpsServer {
 
     pub fn accept_conn(self) -> Result[HttpKeepAliveConn, HttpErr] {
         let mut stream = try self.server.accept_stream()
-        let tls = TlsStream.accept(stream, self.config) catch |error| {
+        let tls = TlsStream.accept(stream, self.config) catch error {
             stream.close()
             return Err(http_tls_error(error))
         }
@@ -198,7 +198,7 @@ pub type HttpServeHandler = fn(HttpRequest, i64) -> Result[HttpResponse, HttpErr
 
 fn http_accept_tls_peer(peer: i64, config: TlsServerConfig) -> Result[HttpKeepAliveConn, HttpErr] {
     let stream = TcpStream { fd: unsafe { keel_http_peer_fd(peer) } }
-    let tls = TlsStream.accept(stream, config) catch |error| {
+    let tls = TlsStream.accept(stream, config) catch error {
         unsafe { keel_http_peer_close(peer) }
         return Err(http_tls_error(error))
     }
@@ -214,7 +214,7 @@ fn http_handshake_config(mut config: TlsServerConfig, timeout_ns: u64) -> TlsSer
 }
 
 fn http_serve_exchange(conn: HttpKeepAliveConn, handler: HttpServeHandler, state: i64) -> bool {
-    let readable = conn.wait_readable() catch |_| { return false }
+    let readable = conn.wait_readable() catch { return false }
     if !readable { return false }
     // The request arena holds the receive frame (the body aliases its tail),
     // the parsed headers, and the response. Reserve three body-sized copies so
@@ -222,12 +222,12 @@ fn http_serve_exchange(conn: HttpKeepAliveConn, handler: HttpServeHandler, state
     let arena = ArenaMgr.create(max_body_bytes() * 3 + 65536)
     defer arena.destroy()
     with (mem: arena) {
-        let next = conn.next_request() catch |_| { return false }
-        let request = next orelse { return false }
-        let response = handler(request, state) catch |_| {
+        let next = conn.next_request() catch { return false }
+        let Some(request) = next else { return false }
+        let response = handler(request, state) catch {
             HttpResponse { status: 500, content_type: "text/plain; charset=utf-8", body: "Internal Server Error" }
         }
-        conn.respond(response, true) catch |_| { return false }
+        conn.respond(response, true) catch { return false }
     }
     return true
 }
@@ -236,7 +236,7 @@ fn http_serve_peer(peer: i64, tls: Option[TlsServerConfig], timeouts: HttpTimeou
     let conn = match tls {
         Some(config) => http_accept_tls_peer(peer, http_handshake_config(config, timeouts.read_header_ns)),
         None => HttpSocket.open_peer(peer, 0),
-    } catch |_| { return }
+    } catch { return }
     defer conn.close()
     conn.set_timeouts(timeouts)
     while http_serve_exchange(conn, handler, state) {}
@@ -247,7 +247,7 @@ fn http_admit_peers(server: HttpServer, tls: Option[TlsServerConfig], shutdown: 
     while true {
         let peer = try shutdown.accept_peer(server.listener.fd)
         if peer == 0 { return Ok(void) }
-        manager.spawn(move || { http_serve_peer(peer, tls, timeouts, handler, state) }) catch |_| {
+        manager.spawn(move || { http_serve_peer(peer, tls, timeouts, handler, state) }) catch {
             unsafe { keel_http_peer_close(peer) }
             return Err(HttpErr.Network(NetErr.IoFailed))
         }
@@ -259,9 +259,9 @@ fn http_serve_listener(mut server: HttpServer, tls: Option[TlsServerConfig], shu
     timeouts: HttpTimeouts, handler: HttpServeHandler, state: i64) -> Result[void, HttpErr] {
     let admission = http_admit_peers(server, tls, shutdown, manager, timeouts, handler, state)
     server.close()
-    admission catch |error| {
+    admission catch error {
         shutdown.signal(monotonic_now_ns())
-        shutdown.wait_drained() catch |_| {}
+        shutdown.wait_drained() catch {}
         return Err(error)
     }
     return shutdown.wait_drained()
@@ -270,7 +270,7 @@ fn http_serve_listener(mut server: HttpServer, tls: Option[TlsServerConfig], shu
 fn http_query_decode(text: String) -> Option[String] {
     if !contains(text, "%") && !contains(text, "+") { return Some(text) }
     let size = byte_len(text)
-    let output = Bytes.with_capacity(size) catch |_| { return None }
+    let output = Bytes.with_capacity(size) catch { return None }
     defer output.destroy()
     let mut pos = 0
     while pos < size {
@@ -286,10 +286,10 @@ fn http_query_decode(text: String) -> Option[String] {
             byte = 32
         }
         if byte == 0 { return None }
-        output.push_byte(builtin.truncate[u8](byte)) catch |_| { return None }
+        output.push_byte(builtin.truncate[u8](byte)) catch { return None }
         pos += 1
     }
-    let decoded = output.to_str() catch |_| { return None }
+    let decoded = output.to_str() catch { return None }
     return Some(decoded)
 }
 
@@ -305,7 +305,7 @@ pub fn parse_query_param(query: String, key: String) -> Option[String] {
     let size = byte_len(query)
     let mut pos = 0
     while pos < size {
-        let end = find_byte_offset(query, "&", pos) orelse size
+        let end = find_byte_offset(query, "&", pos) ?? size
         let equals = http_find_equals(query, pos, end)
         let name = http_query_decode(http_slice(query, pos, equals))
         if name == Some(key) {
@@ -325,8 +325,8 @@ fn find_http_header(headers: String, name: String, start: i64) -> Option[HttpHea
     let size = byte_len(headers)
     let mut offset = start
     while offset < size {
-        let end = find_byte_offset(headers, "\r\n", offset) orelse size
-        let colon = find_byte_offset(headers, ":", offset) orelse { return None }
+        let end = find_byte_offset(headers, "\r\n", offset) ?? size
+        let Some(colon) = find_byte_offset(headers, ":", offset) else { return None }
         if colon < end && same_header_ci(http_slice(headers, offset, colon), name) {
             return Some(HttpHeaderValue { value: trim_ows(http_slice(headers, colon + 1, end)), next: end + 2 })
         }
@@ -337,7 +337,7 @@ fn find_http_header(headers: String, name: String, start: i64) -> Option[HttpHea
 
 // Header names are matched case-insensitively.
 pub fn header_value(headers: String, name: String) -> Option[String] {
-    let field = find_http_header(headers, name, 0) orelse { return None }
+    let Some(field) = find_http_header(headers, name, 0) else { return None }
     return Some(field.value)
 }
 
@@ -345,7 +345,7 @@ fn http_cookie_value(cookies: String, name: String) -> Option[String] {
     let size = byte_len(cookies)
     let mut pos = 0
     while pos < size {
-        let end = find_byte_offset(cookies, ";", pos) orelse size
+        let end = find_byte_offset(cookies, ";", pos) ?? size
         let equals = http_find_equals(cookies, pos, end)
         if equals < end && trim_ows(http_slice(cookies, pos, equals)) == name {
             let value = trim_ows(http_slice(cookies, equals + 1, end))
@@ -364,7 +364,7 @@ fn http_cookie_value(cookies: String, name: String) -> Option[String] {
 pub fn parse_cookie(headers: String, name: String) -> Option[String] {
     let mut pos = 0
     while true {
-        let cookie = find_http_header(headers, "cookie", pos) orelse { return None }
+        let Some(cookie) = find_http_header(headers, "cookie", pos) else { return None }
         match http_cookie_value(cookie.value, name) {
             Some(value) => { return Some(value) },
             None => { pos = cookie.next },

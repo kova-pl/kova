@@ -3394,11 +3394,25 @@ extern "C" int64_t keel_host_run_test(const char* executable, const char* cwd,
     }
 }
 
+namespace {
+
+// Foreign String results borrow their bytes. Keep computed results in the
+// caller's memory scope so another host call cannot overwrite a retained value.
+const char* host_string_result(std::string_view value) {
+    if (value.empty()) return "";
+    auto* result = keel_rt_alloc_cstr(value.size());
+    if (!result) throw std::bad_alloc();
+    std::memcpy(result, value.data(), value.size());
+    result[value.size()] = '\0';
+    return result;
+}
+
+}  // namespace
+
 // The Stage-1 metadata CLI writes its header to stdout. A regular .bmeta
 // destination can also carry an adjacent executable comptime payload.
 extern "C" const char* keel_host_bmeta_companion_path() {
-    thread_local std::string result;
-    result.clear();
+    std::string result;
     std::filesystem::path path;
 #if defined(_WIN32)
     wchar_t buffer[32768];
@@ -3413,7 +3427,7 @@ extern "C" const char* keel_host_bmeta_companion_path() {
     path = std::filesystem::read_symlink("/proc/self/fd/1", error);
 #endif
     if (path.extension() == ".bmeta") result = path.replace_extension(".comptime").string();
-    return result.c_str();
+    return host_string_result(result);
 }
 
 extern "C" void keel_host_bmeta_write_companion(const char* path, const char* header,
@@ -3450,17 +3464,16 @@ extern "C" const char* keel_host_frontend_patch_file() {
 }
 
 extern "C" const char* keel_host_frontend_bmeta(const char* path) {
-    thread_local std::string result;
-    result.clear();
-    if (!frontend_session || frontend_session->mode != 2 || !path) return result.c_str();
+    std::string result;
+    if (!frontend_session || frontend_session->mode != 2 || !path) return "";
     const auto* package = frontend_package_at(*frontend_session, path);
     if (!package || package == frontend_session->patches[frontend_session->next_patch].package)
-        return result.c_str();
+        return "";
     // `main` must stay a definition, so its package is recompiled from source.
-    if (package->has_main || package->files.size() != 1) return result.c_str();
+    if (package->has_main || package->files.size() != 1) return "";
     if (!read_frontend_bmeta(frontend_session->root, package->bmeta_digest, result))
         result.clear();
-    return result.c_str();
+    return host_string_result(result);
 }
 
 extern "C" const char* keel_host_frontend_imports(const char* path) {
@@ -3536,15 +3549,11 @@ extern "C" uint64_t keel_host_semantic_id_64(const char* fingerprint, const char
 }
 
 extern "C" const char* keel_host_frontend_digest(const char* text) {
-    thread_local std::string result;
-    result = build::blake3_hex(text ? std::string_view(text) : std::string_view{});
-    return result.c_str();
+    return host_string_result(build::blake3_hex(text ? std::string_view(text) : std::string_view{}));
 }
 
 extern "C" const char* keel_host_content_sha256(const char* text) {
-    thread_local std::string result;
-    result = common::sha256_hex(text);
-    return result.c_str();
+    return host_string_result(common::sha256_hex(text));
 }
 
 extern "C" int64_t keel_host_write_analysis(const char* path, const char* text) {
@@ -3572,8 +3581,7 @@ extern "C" void keel_host_frontend_disable_patch() {
 }
 
 extern "C" const char* keel_host_frontend_stat(const char* name) {
-    thread_local std::string result = "0";
-    if (!frontend_session || !name) return result.c_str();
+    if (!frontend_session || !name) return "0";
     const std::string_view key(name);
     uint64_t value = 0;
     if (key == "whole_hits") value = frontend_session->whole_hits;
@@ -3582,8 +3590,7 @@ extern "C" const char* keel_host_frontend_stat(const char* name) {
     else if (key == "package_misses") value = frontend_session->package_misses;
     else if (key == "invalidations") value = frontend_session->invalidations;
     else if (key == "mode") value = static_cast<uint64_t>(frontend_session->mode);
-    result = std::to_string(value);
-    return result.c_str();
+    return host_string_result(std::to_string(value));
 }
 
 extern "C" const char* keel_host_executable_suffix() {
@@ -3756,7 +3763,7 @@ extern "C" int64_t keel_host_resolve_project(const char* input, const char* comm
     }
 }
 
-extern "C" const char* keel_host_project_error() { return host_project_error.c_str(); }
+extern "C" const char* keel_host_project_error() { return host_string_result(host_project_error); }
 
 extern "C" void keel_host_close_project(int64_t handle) { delete &host_project(handle); }
 
@@ -4022,9 +4029,7 @@ struct AnalysisWorkerSources {
 }  // namespace
 
 extern "C" const char* keel_host_std_root() {
-    thread_local std::string root;
-    root = standard_source_root().generic_string();
-    return root.c_str();
+    return host_string_result(standard_source_root().generic_string());
 }
 
 extern "C" int64_t keel_host_source_origin(int64_t handle, const char* path) {
@@ -4045,7 +4050,6 @@ extern "C" int64_t keel_host_source_origin(int64_t handle, const char* path) {
 
 extern "C" const char* keel_host_source_path(int64_t handle, const char* candidate) {
     if (!handle) return "";
-    thread_local std::string path;
     std::error_code error;
     auto absolute = fs::weakly_canonical(candidate, error);
     if (error) return "";
@@ -4053,8 +4057,7 @@ extern "C" const char* keel_host_source_path(int64_t handle, const char* candida
     const auto key = absolute.make_preferred().string();
     if (!project.overlay.contains(key) &&
         (!project.analysis_sources || !project.analysis_sources->overlays.contains(key))) return "";
-    path = absolute.generic_string();
-    return path.c_str();
+    return host_string_result(absolute.generic_string());
 }
 
 extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
@@ -4082,7 +4085,7 @@ extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
     if (path && fs::path(path).extension() == ".bmeta") {
         // The loader supplies the resolved absolute path even when its
         // diagnostics use a path relative to the program entry.
-        thread_local std::string metadata;
+        std::string metadata;
         constexpr uint64_t metadata_limit = 64ull * 1024 * 1024;
         const auto asset_path = fs::path(path).replace_extension(".comptime");
         const auto asset = read_binary_file(asset_path, metadata_limit);
@@ -4093,7 +4096,7 @@ extern "C" const char* keel_host_source_text(int64_t handle, const char* path) {
             if (header.ends_with('\r')) header.remove_suffix(1);
             const auto prefix = build::blake3_hex(header) + "\n";
             if (asset.starts_with(prefix)) metadata = asset.substr(prefix.size());
-            return metadata.c_str();
+            return host_string_result(metadata);
         }
     }
     if (!project) return "";

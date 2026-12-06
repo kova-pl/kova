@@ -126,7 +126,7 @@ impl[K: HashKey, V] CacheShard[K, V] {
 
     // Caller holds the shard gate. Hits change only the capped frequency.
     fn hit(self, key: K) -> Option[V] {
-        let mut entry = self.entries.get(key) orelse { return None }
+        let Some(mut entry) = self.entries.get(key) else { return None }
         if entry.hits < 3 {
             entry.hits += 1
             let _ = self.entries.insert(key, entry)
@@ -142,7 +142,7 @@ impl[K: HashKey, V] CacheShard[K, V] {
         defer self.gate.unlock()
         if let Some(existing) = self.hit(key) { return Some(existing) }
         if let Some(flight) = leader {
-            let active = self.current_flight(key, flight) orelse { return Some(value) }
+            let Some(active) = self.current_flight(key, flight) else { return Some(value) }
             if active.superseded { return Some(value) }
         }
         return None
@@ -194,7 +194,7 @@ impl[K] EvictionPolicy[K] {
         if self.history.contains(hash) { return }
         let mut ghost = self.ghost
         if ghost.len() == capacity {
-            let oldest = ghost.pop_front() orelse { return }
+            let Some(oldest) = ghost.pop_front() else { return }
             let _ = self.history.remove(oldest)
         }
         let _ = self.history.insert(hash)
@@ -315,7 +315,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         if let Some(existing) = self.shard(hash).get(key) { return existing }
         let task = unsafe { keel_task_current_exec() }
         let weight = with (CACHE_CALLBACK_TASK: task) { self.weigher(key, value) }
-        return self.admit(key, hash, value, builtin.to[i64](weight), None) orelse value
+        return self.admit(key, hash, value, builtin.to[i64](weight), None) ?? value
     }
 
     fn admit(self, key: K, hash: i64, value: V, weight: i64, leader: Option[CacheFlight[V]]) -> Option[V] {
@@ -343,11 +343,11 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
               counts.total > self.max_bytes - weight {
             if !policy.small.is_empty() &&
                (policy.main.is_empty() || policy.small.len() >= small_entries || counts.small >= small_bytes) {
-                let drained = self.drain_small(cancelable) orelse { return None }
+                let Some(drained) = self.drain_small(cancelable) else { return None }
                 counts.small -= drained.weight
                 if drained.evicted { counts.total -= drained.weight }
             } else {
-                let weight = self.evict_main(cancelable) orelse { return None }
+                let Some(weight) = self.evict_main(cancelable) else { return None }
                 counts.total -= weight
             }
             cancelable = false
@@ -356,7 +356,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
 
         shard.gate.lock()
         defer shard.gate.unlock()
-        let slot = policy.free.peek_front() orelse policy.keys.len()
+        let slot = policy.free.peek_front() ?? policy.keys.len()
         if cancelable && is_canceled() { return None }
         shard.insert_absent_resident(key, hash, Resident[V] { value: value, weight: weight, hits: 0, slot: slot })
         policy.enqueue(slot, ResidentKey[K] { key: key, hash: hash }, to_main)
@@ -373,13 +373,13 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
 
     fn drain_small(self, cancelable: bool) -> Option[EvictionStep] {
         let mut small = self.policy.small
-        let slot = small.peek_front() orelse -1
-        let key = self.policy.keys.index_get(slot) orelse {
+        let slot = small.peek_front() ?? -1
+        let Some(key) = self.policy.keys.index_get(slot) else {
             assert_msg(false, "missing S3-FIFO Small entry")
             return Some(EvictionStep { weight: 0, evicted: false })
         }
         let shard = self.shard(key.hash)
-        let drained = self.drain_resident(shard, key.key, slot, true, false, cancelable) orelse { return None }
+        let Some(drained) = self.drain_resident(shard, key.key, slot, true, false, cancelable) else { return None }
         let _ = small.pop_front()
         if drained.evicted {
             self.policy.clear_slot(slot)
@@ -397,13 +397,13 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let mut pass = 0
         let mut visited = 0
         while true {
-            let slot = main.peek_front() orelse -1
-            let key = self.policy.keys.index_get(slot) orelse {
+            let slot = main.peek_front() ?? -1
+            let Some(key) = self.policy.keys.index_get(slot) else {
                 assert_msg(false, "missing S3-FIFO Main entry")
                 return Some(0)
             }
-            let drained = self.drain_resident(self.shard(key.hash), key.key, slot, false, pass >= 3,
-                                              cancelable) orelse { return None }
+            let Some(drained) = self.drain_resident(self.shard(key.hash), key.key, slot, false, pass >= 3,
+                                              cancelable) else { return None }
             cancelable = false
             let _ = main.pop_front()
             if drained.evicted {
@@ -472,7 +472,7 @@ struct EvictionStep {
     weight: i64,
     evicted: bool,
 }
-extern "c" fn keel_task_current_exec() -> i64
+extern "C" fn keel_task_current_exec() -> i64
 
 const CACHE_CALLBACK_TASK: Key[i64] = Key[i64] {}
 
@@ -487,7 +487,7 @@ impl[K: HashKey, V] CacheShard[K, V] {
     // The caller owns a reference, so its flight's handle cannot be reused.
     // Caller holds the shard gate.
     fn current_flight(self, key: K, flight: CacheFlight[V]) -> Option[ActiveFlight[V]] {
-        let active = self.flights.get(key) orelse { return None }
+        let Some(active) = self.flights.get(key) else { return None }
         return if active.flight.state.handle == flight.state.handle { Some(active) } else { None }
     }
 
@@ -503,7 +503,7 @@ impl[K: HashKey, V] CacheShard[K, V] {
             let _ = flight.state.set(0, state)
             return Some(CacheLookup[V].Follower(flight))
         }
-        let flight = CacheFlight[V].try_create() orelse { return None }
+        let Some(flight) = CacheFlight[V].try_create() else { return None }
         let mut registered = false
         defer {
             if !registered { flight.leave() }
@@ -555,8 +555,8 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let task = unsafe { keel_task_current_exec() }
         // Scoped values may be inherited by spawned tasks. Only reject
         // nested waits on the task executing the callback.
-        let inside_callback = (context.get(CACHE_CALLBACK_TASK) orelse -1) == task
-        let lookup = shard.begin_flight(key, inside_callback) orelse { return Err(CacheLoadErr.Aborted) }
+        let inside_callback = (context.get(CACHE_CALLBACK_TASK) ?? -1) == task
+        let Some(lookup) = shard.begin_flight(key, inside_callback) else { return Err(CacheLoadErr.Aborted) }
         return match lookup {
             CacheLookup.Hit(value) => Ok(value),
             CacheLookup.ReentrantWait => Err(CacheLoadErr.Aborted),
@@ -592,7 +592,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         }
         if is_canceled() { return FlightOutcome[V].Error(CacheLoadErr.Canceled) }
         let weight = builtin.to[i64](self.weigher(key, value))
-        let admitted = self.admit(key, hash, value, weight, Some(flight)) orelse {
+        let Some(admitted) = self.admit(key, hash, value, weight, Some(flight)) else {
             return FlightOutcome[V].Error(CacheLoadErr.Canceled)
         }
         return FlightOutcome[V].Value(admitted)
@@ -603,7 +603,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let shard = self.shard(self.hash(key))
         shard.gate.lock()
         defer shard.gate.unlock()
-        let active = shard.flights.get(key) orelse { return 0 }
+        let Some(active) = shard.flights.get(key) else { return 0 }
         return active.flight.state.index_get(0).users - 1
     }
 }

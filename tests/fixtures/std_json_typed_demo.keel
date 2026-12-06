@@ -29,7 +29,7 @@ fn read_detail(cursor: JsonCursor) -> Result[Detail, JsonDecodeErr] {
     let mut label: Option[String] = None
     let mut enabled: Option[bool] = None
     while true {
-        let key = (try cursor.next_object_field()) orelse { break }
+        let Some(key) = (try cursor.next_object_field()) else { break }
         if key == "label" {
             label = Some(try cursor.read_string())
         } else if key == "enabled" {
@@ -38,9 +38,11 @@ fn read_detail(cursor: JsonCursor) -> Result[Detail, JsonDecodeErr] {
             try cursor.skip_value()
         }
     }
+    let Some(label) = label else { return Err(JsonDecodeErr.MissingField) }
+    let Some(enabled) = enabled else { return Err(JsonDecodeErr.MissingField) }
     return Ok(Detail {
-        label: label orelse { return Err(JsonDecodeErr.MissingField) },
-        enabled: enabled orelse { return Err(JsonDecodeErr.MissingField) },
+        label: label,
+        enabled: enabled,
     })
 }
 
@@ -72,7 +74,7 @@ fn read_record(cursor: JsonCursor) -> Result[Record, JsonDecodeErr] {
     let mut detail: Option[Detail] = None
     let mut alternate: Option[Detail] = None
     while true {
-        let key = (try cursor.next_object_key()) orelse { break }
+        let Some(key) = (try cursor.next_object_key()) else { break }
         if key == "id" {
             id = Some(try cursor.read_i64())
         } else if key == "detail" {
@@ -88,9 +90,11 @@ fn read_record(cursor: JsonCursor) -> Result[Record, JsonDecodeErr] {
             try cursor.skip_value()
         }
     }
+    let Some(id) = id else { return Err(JsonDecodeErr.MissingField) }
+    let Some(detail) = detail else { return Err(JsonDecodeErr.MissingField) }
     return Ok(Record {
-        id: id orelse { return Err(JsonDecodeErr.MissingField) },
-        detail: detail orelse { return Err(JsonDecodeErr.MissingField) },
+        id: id,
+        detail: detail,
         alternate: alternate,
     })
 }
@@ -126,7 +130,7 @@ fn control_string() -> String {
         keel_buf_push_byte(buffer, 12)
         keel_buf_push_byte(buffer, 1)
         keel_buf_push_byte(buffer, 31)
-        return keel_buf_as_str(buffer) ++ ""
+        return keel_buf_as_str(buffer) + ""
     }
 }
 
@@ -138,13 +142,13 @@ fn raw_invalid_utf8() -> String {
         keel_buf_push_byte(buffer, 192)
         keel_buf_push_byte(buffer, 175)
         keel_buf_push_byte(buffer, 34)
-        return keel_buf_as_str(buffer) ++ ""
+        return keel_buf_as_str(buffer) + ""
     }
 }
 
 fn verify_builder() -> Result[void, JsonDecodeErr] {
     let control = control_string()
-    let key = "key\"\\" ++ control
+    let key = "key\"\\" + control
     let mut b = JsonBuilder.create()
     b.begin_array()
     b.elem_str("quote: \" slash: \\ line\r\n\t🚀")
@@ -205,16 +209,16 @@ fn verify_typed() -> Result[void, JsonDecodeErr] {
     require("required and optional fields round trip",
         value.id == record.id && value.detail.label == detail.label && value.detail.enabled && value.alternate == None)
 
-    let input = " \t{ \"i\\u0064\":-9223372036854775808," ++
-        "\"alternate\":{\"label\":\"\\u0041\\uD83D\\uDE80\\/\",\"enabled\":false}," ++
-        "\"discard\":[-3.5E+2,true,null,{\"\\u0000\":\"escaped NUL \\u0000\",\"deep\":[[],{}]}]," ++
+    let input = " \t{ \"i\\u0064\":-9223372036854775808," +
+        "\"alternate\":{\"label\":\"\\u0041\\uD83D\\uDE80\\/\",\"enabled\":false}," +
+        "\"discard\":[-3.5E+2,true,null,{\"\\u0000\":\"escaped NUL \\u0000\",\"deep\":[[],{}]}]," +
         "\"detail\":{\"enabled\":true,\"extra\":{\"x\":[1,2]},\"label\":\"ok\"}}\r\n"
     let decoded = try decode[Record](input, read_record)
-    let alternate = decoded.alternate orelse { return Err(JsonDecodeErr.MissingField) }
+    let Some(alternate) = decoded.alternate else { return Err(JsonDecodeErr.MissingField) }
     require("surrogate pair and escaped slash", alternate.label == "A🚀/" && !alternate.enabled)
     require("unknown fields skipped", decoded.id == -9223372036854775808 && decoded.detail.label == "ok")
     let round_trip = try Record.from_json(json_encode(decoded))
-    let present = round_trip.alternate orelse { return Err(JsonDecodeErr.MissingField) }
+    let Some(present) = round_trip.alternate else { return Err(JsonDecodeErr.MissingField) }
     require("present nested option round trips", present.label == alternate.label && present.enabled == alternate.enabled)
 
     let cursor = JsonCursor.create(" \t\r\nfalse")
@@ -262,15 +266,15 @@ fn verify_rejections() -> Result[void, JsonDecodeErr] {
     let mut nested = "null"
     let mut depth = 0
     while depth < 64 {
-        nested = "[" ++ nested ++ "]"
+        nested = "[" + nested + "]"
         depth += 1
     }
     let at_limit = JsonCursor.create(nested)
     try at_limit.skip_value()
     try at_limit.expect_eof()
-    check_error("depth 65 through skip", JsonCursor.create("[" ++ nested ++ "]").skip_value(), JsonDecodeErr.MaxDepthExceeded)
+    check_error("depth 65 through skip", JsonCursor.create("[" + nested + "]").skip_value(), JsonDecodeErr.MaxDepthExceeded)
     check_error("depth includes containing typed object",
-        Record.from_json("{\"discard\":" ++ nested ++ "}"), JsonDecodeErr.MaxDepthExceeded)
+        Record.from_json("{\"discard\":" + nested + "}"), JsonDecodeErr.MaxDepthExceeded)
     return Ok(void)
 }
 
@@ -305,10 +309,10 @@ fn verify_scoped_arena() -> Result[void, JsonDecodeErr] {
 }
 
 fn main() -> i64 {
-    verify_builder() catch |_| { println("builder check returned an error"); return 1 }
-    verify_typed() catch |_| { println("typed check returned an error"); return 1 }
-    verify_rejections() catch |_| { println("rejection check returned an error"); return 1 }
-    verify_scoped_arena() catch |_| { println("arena check returned an error"); return 1 }
+    verify_builder() catch { println("builder check returned an error"); return 1 }
+    verify_typed() catch { println("typed check returned an error"); return 1 }
+    verify_rejections() catch { println("rejection check returned an error"); return 1 }
+    verify_scoped_arena() catch { println("arena check returned an error"); return 1 }
     println("std JSON typed demo PASS")
     return 0
 }

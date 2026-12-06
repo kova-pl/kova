@@ -23,6 +23,8 @@
 #include "keel/runtime/rt_types.h"
 
 #include <llvm/ADT/APFloat.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringSwitch.h>
 #include <llvm/Analysis/AssumptionCache.h>
@@ -30,8 +32,10 @@
 #include <llvm/Analysis/LazyValueInfo.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/ScalarEvolution.h>
+#include <llvm/Analysis/StackLifetime.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Config/llvm-config.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/ConstantRange.h>
 #include <llvm/IR/DIBuilder.h>
 #include <llvm/Object/Archive.h>
@@ -272,6 +276,189 @@ void declare_select_abi(Type i64, Type void_type, Ptr ptr, Declare declare) {
     declare("keel_abi_select_wait_inline_ex", i64, {ptr, i64, ptr, ptr});
 }
 
+// A full initialization makes each execution of the start independent of
+// previous iterations. Follow local addresses through GEPs, including calls
+// whose argument is explicitly known to capture neither address nor provenance.
+bool mark_aggregate_lifetime(llvm::AllocaInst& slot, llvm::DominatorTree& dominance,
+                             const llvm::DataLayout& layout) {
+    auto* type = slot.getAllocatedType();
+    const auto size = layout.getTypeAllocSize(type);
+    if (size.isZero() || size.isScalable()) return false;
+    llvm::SmallVector<llvm::Value*, 8> addresses{&slot};
+    llvm::SmallVector<llvm::Instruction*, 8> accesses;
+    llvm::Instruction* start = nullptr;
+    llvm::LifetimeIntrinsic* explicit_start = nullptr;
+    llvm::LifetimeIntrinsic* explicit_end = nullptr;
+    while (!addresses.empty()) {
+        auto* address = addresses.pop_back_val();
+        for (auto& use : address->uses()) {
+            auto* instruction = llvm::dyn_cast<llvm::Instruction>(use.getUser());
+            bool initializes = false;
+            if (!instruction || !dominance.isReachableFromEntry(instruction->getParent())) return false;
+            if (auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(instruction)) {
+                addresses.push_back(gep);
+                continue;
+            }
+            if (auto* load = llvm::dyn_cast<llvm::LoadInst>(instruction)) {
+                if (!load->isSimple()) return false;
+            } else if (auto* store = llvm::dyn_cast<llvm::StoreInst>(instruction)) {
+                if (!store->isSimple() || use.getOperandNo() != llvm::StoreInst::getPointerOperandIndex())
+                    return false;
+                initializes = address == &slot && store->getValueOperand()->getType() == type;
+            } else if (auto* mem = llvm::dyn_cast<llvm::MemIntrinsic>(instruction)) {
+                const auto* copy = llvm::dyn_cast<llvm::MemTransferInst>(mem);
+                const auto* bytes = llvm::dyn_cast<llvm::ConstantInt>(mem->getLength());
+                if (mem->isVolatile() || (use.getOperandNo() != 0 && !(copy && use.getOperandNo() == 1)))
+                    return false;
+                initializes = address == &slot && use.getOperandNo() == 0 && bytes &&
+                    bytes->equalsInt(size.getFixedValue()) &&
+                    (llvm::isa<llvm::MemSetInst>(mem) ||
+                     (copy && llvm::isa<llvm::GlobalVariable>(copy->getRawSource())));
+            } else if (auto* marker = llvm::dyn_cast<llvm::LifetimeIntrinsic>(instruction)) {
+                auto*& boundary = marker->getIntrinsicID() == llvm::Intrinsic::lifetime_start
+                    ? explicit_start : explicit_end;
+                if (address != &slot || boundary) return false;
+                boundary = marker;
+                continue;
+            } else if (auto* call = llvm::dyn_cast<llvm::CallInst>(instruction)) {
+                if (!call->isArgOperand(&use) || call->isTailCall() || call->hasOperandBundles() ||
+                    !call->doesNotCapture(call->getArgOperandNo(&use))) return false;
+            } else {
+                return false;
+            }
+            if (initializes && (!start || dominance.dominates(instruction, start))) start = instruction;
+            accesses.push_back(instruction);
+        }
+    }
+    // The lowering emits explicit pairs around array construction and runtime
+    // results. Those pairs delimit complete initialization through the final load.
+    if (explicit_start || explicit_end)
+        return explicit_start && explicit_end && dominance.dominates(explicit_start, explicit_end) &&
+            llvm::all_of(accesses, [&](auto* access) { return dominance.dominates(explicit_start, access); });
+
+    if (!start || !llvm::all_of(accesses, [&](auto* access) {
+            return access == start || dominance.dominates(start, access);
+        }))
+        return false;
+
+    auto* start_block = start->getParent();
+    llvm::DenseMap<llvm::BasicBlock*, llvm::Instruction*> last_access;
+    llvm::SmallVector<llvm::BasicBlock*, 8> live;
+    for (auto* access : accesses) {
+        auto* block = access->getParent();
+        auto [it, inserted] = last_access.try_emplace(block, access);
+        if (inserted) live.push_back(block);
+        else if (it->second != access && it->second->comesBefore(access)) it->second = access;
+    }
+
+    // Propagate need for the slot backwards from its actual accesses, stopping
+    // at the initialization even on a backedge. A cleanup that reads by value
+    // participates here just like any other access.
+    for (size_t i = 0; i < live.size(); ++i) {
+        auto* block = live[i];
+        if (block == start_block) continue;
+        for (auto* pred : llvm::predecessors(block)) {
+            if (!dominance.isReachableFromEntry(pred)) continue;
+            if (last_access.try_emplace(pred, nullptr).second) live.push_back(pred);
+        }
+    }
+    const auto live_on_entry = [&](llvm::BasicBlock* block) {
+        return block != start_block && last_access.contains(block);
+    };
+    llvm::SmallVector<llvm::Instruction*, 8> ends;
+    llvm::SmallVector<std::pair<llvm::BasicBlock*, llvm::BasicBlock*>, 8> exits;
+    for (auto* block : live) {
+        if (llvm::none_of(llvm::successors(block), live_on_entry)) {
+            ends.push_back(last_access.lookup(block)->getNextNode());
+            continue;
+        }
+        llvm::SmallPtrSet<llvm::BasicBlock*, 4> dead_successors;
+        for (auto* succ : llvm::successors(block)) {
+            if (live_on_entry(succ)) continue;
+            // Split only ordinary edges with a single successor operand for
+            // this destination. Other CFG forms can keep their original slot.
+            if (!llvm::isa<llvm::CondBrInst, llvm::SwitchInst>(block->getTerminator()) ||
+                !dead_successors.insert(succ).second) return false;
+            exits.emplace_back(block, succ);
+        }
+    }
+    llvm::IRBuilder<>(start).CreateLifetimeStart(&slot);
+    for (auto* end : ends) llvm::IRBuilder<>(end).CreateLifetimeEnd(&slot);
+    for (auto [from, to] : exits) {
+        if (to->getSinglePredecessor() == from) {
+            llvm::IRBuilder<>(&*to->getFirstInsertionPt()).CreateLifetimeEnd(&slot);
+        } else {
+            auto* edge = llvm::SplitEdge(from, to, &dominance, nullptr, nullptr, "lifetime.exit");
+            llvm::IRBuilder<>(edge->getTerminator()).CreateLifetimeEnd(&slot);
+        }
+    }
+    return true;
+}
+
+void reuse_aggregate_slots(llvm::Function& function, const llvm::DataLayout& layout,
+                           llvm::SmallVectorImpl<llvm::AllocaInst*>& slots) {
+    if (slots.size() < 2) return;
+    const auto size = [&](const llvm::AllocaInst* slot) {
+        return layout.getTypeAllocSize(slot->getAllocatedType()).getFixedValue();
+    };
+    std::stable_sort(slots.begin(), slots.end(), [&](auto* a, auto* b) { return size(a) > size(b); });
+    llvm::SmallVector<const llvm::AllocaInst*, 8> analyzed(slots.begin(), slots.end());
+    llvm::StackLifetime lifetimes(function, analyzed, llvm::StackLifetime::LivenessType::May);
+    lifetimes.run();
+
+    struct Storage {
+        llvm::StackLifetime::LiveRange live;
+        llvm::SmallVector<llvm::AllocaInst*, 2> members;
+        llvm::Align alignment;
+    };
+    llvm::SmallVector<Storage, 8> storage;
+    for (auto* slot : slots) {
+        const auto& live = lifetimes.getLiveRange(slot);
+        auto available = llvm::find_if(storage, [&](const auto& group) {
+            return slot->getAddressSpace() == group.members.front()->getAddressSpace() &&
+                !live.overlaps(group.live);
+        });
+        if (available == storage.end()) {
+            storage.push_back({live, {slot}, slot->getAlign()});
+            continue;
+        }
+        available->live.join(live);
+        available->members.push_back(slot);
+        available->alignment = std::max(available->alignment, slot->getAlign());
+    }
+    auto& entry = function.getEntryBlock();
+    for (const auto& group : storage) {
+        if (group.members.size() < 2) continue;
+        // Opaque pointers preserve each access's original type. LLVM 23 lifetime
+        // intrinsics cover the entire allocation, which is exclusive here.
+        llvm::IRBuilder<> builder(&entry, entry.getFirstInsertionPt());
+        auto* largest = group.members.front();
+        auto* bytes = llvm::ArrayType::get(builder.getInt8Ty(), size(largest));
+        auto* shared = builder.CreateAlloca(bytes, largest->getAddressSpace(), nullptr, "aggregate.storage");
+        shared->setAlignment(group.alignment);
+        for (auto* slot : group.members) {
+            slot->replaceAllUsesWith(shared);
+            slot->eraseFromParent();
+        }
+    }
+}
+
+void mark_aggregate_lifetimes(llvm::Function& function, const llvm::DataLayout& layout, bool reuse) {
+    llvm::SmallVector<llvm::AllocaInst*, 8> slots;
+    for (auto& instruction : function.getEntryBlock()) {
+        auto* slot = llvm::dyn_cast<llvm::AllocaInst>(&instruction);
+        if (slot && slot->isStaticAlloca() && !slot->isArrayAllocation() &&
+            slot->getAllocatedType()->isAggregateType()) slots.push_back(slot);
+    }
+    if (slots.empty()) return;
+    llvm::DominatorTree dominance(function);
+    llvm::SmallVector<llvm::AllocaInst*, 8> bounded;
+    for (auto* slot : slots) {
+        if (mark_aggregate_lifetime(*slot, dominance, layout) && reuse) bounded.push_back(slot);
+    }
+    reuse_aggregate_slots(function, layout, bounded);
+}
+
 class LlvmLowerer {
 public:
     LlvmLowerer(const ir::IrModule& mod, llvm::LLVMContext& ctx, const llvm::TargetMachine& tm, bool release_opt,
@@ -302,7 +489,7 @@ public:
         if (!release_opt_ || line_tables_) init_debug_info(std::move(split_dwarf_file));
     }
 
-    std::unique_ptr<llvm::Module> build(std::string& error_out) {
+    std::unique_ptr<llvm::Module> build(std::string& error_out, bool reuse_stack_slots = false) {
         declare_runtime();
         declare_types();
         declare_functions();
@@ -323,6 +510,9 @@ public:
         promote_read_only_arrays();
         if (dib_) dib_->finalize();
         for (auto* fn : compact_result_candidates_) compact_result_return(*fn);
+        for (auto& function : *llvm_mod_) {
+            if (!function.isDeclaration()) mark_aggregate_lifetimes(function, llvm_mod_->getDataLayout(), reuse_stack_slots);
+        }
 
         if (verify_llvm_) {
             std::string verify_err;
@@ -502,12 +692,21 @@ private:
         return slot;
     }
 
-    llvm::Value* string_result(llvm::StringRef helper, llvm::ArrayRef<llvm::Value*> args) {
+    llvm::Value* string_result(llvm::StringRef helper, llvm::ArrayRef<llvm::Value*> args,
+                               unsigned local_inputs = 0) {
         auto* out = create_entry_alloca(german_text_type(), "str.result");
         llvm::SmallVector<llvm::Value*> operands{out};
         operands.append(args.begin(), args.end());
-        island_runtime(helper, void_ty(), operands);
-        return builder_.CreateLoad(german_text_type(), out);
+        builder_.CreateLifetimeStart(out);
+        auto* call = island_runtime(helper, void_ty(), operands);
+        // These runtime helpers write a complete result and consume the leading
+        // String descriptors in-place. A borrowed C byte pointer may escape in
+        // the result; leave the capture contract for such operands unspecified.
+        const auto captures_none = llvm::Attribute::getWithCaptureInfo(ctx_, llvm::CaptureInfo::none());
+        for (unsigned i = 0; i <= local_inputs; ++i) call->addParamAttr(i, captures_none);
+        auto* result = builder_.CreateLoad(german_text_type(), out);
+        builder_.CreateLifetimeEnd(out);
+        return result;
     }
 
     llvm::Value* string_from_c(llvm::Value* value) {
@@ -530,7 +729,7 @@ private:
     }
 
     llvm::Value* concat_strings(llvm::Value* a, llvm::Value* b) {
-        return string_result("keel_str_value_concat", {string_slot(a), string_slot(b)});
+        return string_result("keel_str_value_concat", {string_slot(a), string_slot(b)}, 2);
     }
 
     llvm::Value* equal_strings(llvm::Value* a, llvm::Value* b) {
@@ -572,14 +771,14 @@ private:
         auto* island = builder_.CreateICmpEQ(tag, builder_.getInt8(KEEL_STR_TAG_ISLAND));
         if (auto* known = llvm::dyn_cast<llvm::ConstantInt>(island)) {
             if (known->isZero()) return value;
-            return string_result("keel_str_value_evacuate", {string_slot(value)});
+            return string_result("keel_str_value_evacuate", {string_slot(value)}, 1);
         }
         auto* direct = builder_.GetInsertBlock();
         auto* copy = llvm::BasicBlock::Create(ctx_, "str.evacuate", cur_llvm_fn_);
         auto* end = llvm::BasicBlock::Create(ctx_, "str.evacuated", cur_llvm_fn_);
         builder_.CreateCondBr(island, copy, end);
         builder_.SetInsertPoint(copy);
-        auto* owned = string_result("keel_str_value_evacuate", {string_slot(value)});
+        auto* owned = string_result("keel_str_value_evacuate", {string_slot(value)}, 1);
         builder_.CreateBr(end);
         builder_.SetInsertPoint(end);
         auto* result = builder_.CreatePHI(german_text_type(), 2);
@@ -1629,7 +1828,7 @@ private:
                                               {string_data(text), string_length(text), index}));
         } else if (fn.name == "keel_str_slice_cstr" && text_param) {
             builder_.CreateRet(string_result("keel_str_value_slice_bytes",
-                {string_slot(adapter->getArg(0)), adapter->getArg(1), adapter->getArg(2)}));
+                {string_slot(adapter->getArg(0)), adapter->getArg(1), adapter->getArg(2)}, 1));
         } else if (fn.name == "keel_str_eq_cstr" && text_param) {
             builder_.CreateRet(builder_.CreateZExt(equal_strings(adapter->getArg(0), adapter->getArg(1)), i64_ty()));
         } else {
@@ -2936,13 +3135,16 @@ private:
             return llvm::ConstantArray::get(llvm::cast<llvm::ArrayType>(array_type), elements);
         }
         auto* slot = create_entry_alloca(array_type, "array.lit");
+        builder_.CreateLifetimeStart(slot);
         const auto alignment = natural_alignment(element_type);
         for (size_t i = 0; i < values.size(); ++i) {
             builder_.CreateAlignedStore(values[i],
                 builder_.CreateInBoundsGEP(array_type, slot, {builder_.getInt64(0), builder_.getInt64(i)}),
                 alignment);
         }
-        return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+        auto* result = builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+        builder_.CreateLifetimeEnd(slot);
+        return result;
     }
 
     llvm::Value* emit_array_repeat(const ir::IrCall& call, sema::SemTypeId type) {
@@ -2966,6 +3168,7 @@ private:
             return llvm::ConstantArray::get(llvm::cast<llvm::ArrayType>(array_type), elements);
         }
         auto* slot = create_entry_alloca(array_type, "array.repeat");
+        builder_.CreateLifetimeStart(slot);
         auto* entry = builder_.GetInsertBlock();
         auto* loop = llvm::BasicBlock::Create(ctx_, "array.repeat.loop", cur_llvm_fn_);
         auto* done = llvm::BasicBlock::Create(ctx_, "array.repeat.done", cur_llvm_fn_);
@@ -2980,7 +3183,9 @@ private:
         index->addIncoming(next, loop);
         builder_.CreateCondBr(builder_.CreateICmpULT(next, builder_.getInt64(array->length)), loop, done);
         builder_.SetInsertPoint(done);
-        return builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+        auto* result = builder_.CreateAlignedLoad(array_type, slot, natural_alignment(array_type));
+        builder_.CreateLifetimeEnd(slot);
+        return result;
     }
 
     llvm::Value* emit_array_get(const ir::IrCall& call, sema::SemTypeId result) {
@@ -4963,10 +5168,16 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     const bool line_tables = use_release_line_tables(opts);
     const auto* contracts = opts.contracts;
     const auto opt_level = opts.opt_level;
+    const bool legacy_stackless = coro_mode_enables_stackless(opts.coro_mode, opt_level, opts.release_opt);
+    const bool has_effect_contracts = contracts && !contracts->may_suspend.empty();
+    // CoroSplit uses the original alloca lifetimes to construct suspension
+    // frames. A native shared slot can have several independent lifetimes.
+    const bool reuse_stack_slots = !optimized && !legacy_stackless && !has_effect_contracts;
     const int64_t lower_start = monotonic_now_ns();
     auto module = LlvmLowerer(mod, ctx, tm, optimized, opts.verify_llvm, internalize,
                              opts.shared_library, contracts, shard_index, shard_count, locations,
-                             std::move(split_dwarf_file), line_tables, opts.path_virtualizer).build(error_out);
+                             std::move(split_dwarf_file), line_tables, opts.path_virtualizer)
+                      .build(error_out, reuse_stack_slots);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
     if (opts.wasm_trace) prepare_wasm_trace(*module, *opts.wasm_trace);
@@ -5008,8 +5219,6 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     pb.registerFunctionAnalyses(fam);
     pb.registerLoopAnalyses(lam);
     pb.crossRegisterProxies(lam, fam, cgam, mam);
-    const bool legacy_stackless = coro_mode_enables_stackless(opts.coro_mode, opt_level, opts.release_opt);
-    const bool has_effect_contracts = contracts && !contracts->may_suspend.empty();
     if (has_effect_contracts && effective_coro_mode(opts.coro_mode) == CoroMode::Stackful &&
         std::ranges::any_of(contracts->may_suspend, [](const auto& entry) { return entry.second; })) {
         error_out = "KIR may_suspend contracts require stackless lowering";
@@ -5311,24 +5520,72 @@ bool measure_wasm_trace_functions(const std::string& path, build::WasmTraceSymbo
     return true;
 }
 
-static std::string native_runtime_archive(const char* built_path, const char* installed_name) {
+namespace detail {
+
+std::string find_native_runtime_archive(const std::filesystem::path& executable_dir,
+                                        const std::filesystem::path& override_path,
+                                        const std::filesystem::path& built_path,
+                                        std::string_view installed_name, bool main_runtime,
+                                        std::string& error_out) {
     namespace fs = std::filesystem;
-    const auto executable = LlvmBackend::executable_directory();
-    if (!executable.empty()) {
-        std::error_code error;
-        const auto installed = fs::path(executable).parent_path() / "lib" / installed_name;
-        if (fs::is_regular_file(installed, error)) return installed.string();
-        const auto adjacent = fs::path(executable) / fs::path(built_path).filename();
-        if (fs::is_regular_file(adjacent, error)) return adjacent.string();
+    const auto built_name = built_path.filename();
+    std::vector<fs::path> candidates;
+    const auto add_candidate = [&](fs::path path) {
+        if (std::ranges::find(candidates, path) == candidates.end()) candidates.push_back(std::move(path));
+    };
+    const auto add_directory = [&](const fs::path& dir) {
+        add_candidate(dir / installed_name);
+        if (built_name != installed_name) add_candidate(dir / built_name);
+    };
+    if (!executable_dir.empty()) add_directory(executable_dir);
+    if (!override_path.empty()) {
+        // KEEL_RT_LIB names the full archive. Companion archives share its directory.
+        if (main_runtime) add_candidate(override_path);
+        const auto dir = override_path.parent_path();
+        add_directory(dir.empty() ? fs::path(".") : dir);
     }
-    return built_path;
+    if (!executable_dir.empty()) add_directory(executable_dir.parent_path() / "lib");
+    add_candidate(built_path);
+
+    std::error_code error;
+    for (const auto& candidate : candidates) {
+        if (fs::is_regular_file(candidate, error)) return candidate.string();
+    }
+    if (!error_out.empty()) error_out += '\n';
+    error_out += "native runtime archive `" + std::string(installed_name) + "` not found\nSearched paths";
+    for (const auto& candidate : candidates) error_out += "\n  " + candidate.string();
+    return {};
 }
 
-static std::vector<std::string> native_runtime_libraries() {
-    // These follow user libraries so LLD can extract crypto members for
-    // references introduced by those libraries as well as by Keel objects.
-    return {native_runtime_archive(KEEL_RT_LIB_PATH, "libkeel_rt.a"),
-            native_runtime_archive(KEEL_CRYPTO_RT_LIB_PATH, "libkeel_crypto_rt.a")};
+}  // namespace detail
+
+struct NativeRuntimeLibraries {
+    std::string full;
+    std::string crypto;
+    std::string compact;
+};
+
+static std::optional<NativeRuntimeLibraries> native_runtime_libraries(bool use_compact,
+                                                                      std::string& error_out) {
+    const auto executable_dir = LlvmBackend::executable_directory();
+    std::filesystem::path configured;
+    if (const char* override_path = std::getenv("KEEL_RT_LIB"); override_path && *override_path) {
+        std::error_code error;
+        configured = std::filesystem::absolute(override_path, error);
+        if (error) configured = override_path;
+    }
+    const auto find = [&](const char* built_path, const char* installed_name, bool main_runtime = false) {
+        return detail::find_native_runtime_archive(executable_dir, configured, built_path,
+                                                   installed_name, main_runtime, error_out);
+    };
+    error_out.clear();
+    NativeRuntimeLibraries runtime{
+        find(KEEL_RT_LIB_PATH, "libkeel_rt.a", true),
+        find(KEEL_CRYPTO_RT_LIB_PATH, "libkeel_crypto_rt.a"),
+        use_compact ? find(KEEL_RT_COMPACT_LIB_PATH, "libkeel_rt_compact.a") : std::string{},
+    };
+    if (!error_out.empty()) return std::nullopt;
+    return runtime;
 }
 
 static std::string find_wasm_archive(std::string_view name) {
@@ -5541,17 +5798,14 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         error_out = "link_executable requires at least one object file";
         return false;
     }
-    const auto runtime = native_runtime_libraries();
     const bool release_sidecar = use_release_line_tables(opts);
     const bool optimized = opts.opt_level < 0 ? opts.release_opt : opts.opt_level > 0;
-    std::string compact_runtime;
-    if (optimized && !release_sidecar) {
-        const char* crash_output = std::getenv("KEEL_CRASH_OUT");
-        const char* collect_counters = std::getenv("KEEL_BENCH_BUILD");
-        if ((!crash_output || !*crash_output) && (!collect_counters || std::string_view(collect_counters) != "1")) {
-            compact_runtime = native_runtime_archive(KEEL_RT_COMPACT_LIB_PATH, "libkeel_rt_compact.a");
-        }
-    }
+    const char* crash_output = std::getenv("KEEL_CRASH_OUT");
+    const char* collect_counters = std::getenv("KEEL_BENCH_BUILD");
+    const bool use_compact = optimized && !release_sidecar && (!crash_output || !*crash_output) &&
+        (!collect_counters || std::string_view(collect_counters) != "1");
+    const auto runtime = native_runtime_libraries(use_compact, error_out);
+    if (!runtime) return false;
 #if defined(__APPLE__)
     const std::string sdk_path = find_first_existing({
 #ifdef KEEL_MACOS_SDK_PATH
@@ -5581,7 +5835,7 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     arg_storage.push_back("-o");
     arg_storage.push_back(exe_path);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
-    if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
+    if (use_compact) arg_storage.push_back(runtime->compact);
     for (const auto& lib : extra_libs) {
         if (lib.rfind("-Wl,-rpath,", 0) == 0) {
             arg_storage.push_back("-rpath");
@@ -5590,7 +5844,8 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
             arg_storage.push_back(lib);
         }
     }
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    // Crypto follows user libraries so LLD can extract members for their references.
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
     arg_storage.push_back("-lSystem");
 
     std::vector<const char*> args;
@@ -5631,9 +5886,9 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
         }
     }
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
-    if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
+    if (use_compact) arg_storage.push_back(runtime->compact);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
 #if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
     arg_storage.push_back("msvcrtd.lib");
     arg_storage.push_back("vcruntimed.lib");
@@ -5707,9 +5962,9 @@ bool LlvmBackend::link_executable(const std::vector<std::string>& obj_paths,
     if (!scrt1.empty()) arg_storage.push_back(scrt1);
     if (!crti.empty()) arg_storage.push_back(crti);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
-    if (!compact_runtime.empty()) arg_storage.push_back(compact_runtime);
+    if (use_compact) arg_storage.push_back(runtime->compact);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
 #if defined(KEEL_LINK_LIBDL)
     arg_storage.push_back("-ldl");
@@ -5749,7 +6004,8 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
         error_out = "link_shared_library requires at least one object file";
         return false;
     }
-    const auto runtime = native_runtime_libraries();
+    const auto runtime = native_runtime_libraries(false, error_out);
+    if (!runtime) return false;
     const std::string basename = std::filesystem::path(lib_path).filename().string();
 #if defined(__APPLE__)
     const std::string sdk_path = find_first_existing({
@@ -5791,7 +6047,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
             arg_storage.push_back(lib);
         }
     }
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
     arg_storage.push_back("-lSystem");
 
     std::vector<const char*> args;
@@ -5830,7 +6086,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     }
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
 #if defined(KEEL_WIN_CRT_DEBUG) && KEEL_WIN_CRT_DEBUG
     arg_storage.push_back("msvcrtd.lib");
     arg_storage.push_back("vcruntimed.lib");
@@ -5892,7 +6148,7 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
     if (!crti.empty()) arg_storage.push_back(crti);
     for (const auto& obj : obj_paths) arg_storage.push_back(obj);
     for (const auto& lib : extra_libs) arg_storage.push_back(lib);
-    arg_storage.insert(arg_storage.end(), runtime.begin(), runtime.end());
+    arg_storage.insert(arg_storage.end(), {runtime->full, runtime->crypto});
     if (!lib_dir.empty()) arg_storage.push_back("-L" + lib_dir);
     arg_storage.push_back("-lpthread");
 #if defined(KEEL_LINK_LIBDL)

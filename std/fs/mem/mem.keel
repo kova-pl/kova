@@ -25,7 +25,7 @@ import std.fs.capability.{
 import std.internal.rt
 import std.path.components.{Component, PathStyle, PathView}
 
-extern "c" fn keel_chunk_mgr_dispose(handle: usize) -> void
+extern "C" fn keel_chunk_mgr_dispose(handle: usize) -> void
 
 // Matches the leading fields of keel_chunk_mgr_t in rt_mem.h.
 @repr(.c)
@@ -120,7 +120,7 @@ fn mem_parent_path(path: String) -> String {
 }
 
 fn mem_child_name(path: String) -> String {
-    return PathView.posix(path).file_name() orelse { "." }
+    return PathView.posix(path).file_name() ?? { "." }
 }
 
 fn mem_name_matches(name: ByteBuffer, text: String) -> bool {
@@ -130,7 +130,7 @@ fn mem_name_matches(name: ByteBuffer, text: String) -> bool {
     }
     let mut index = 0
     while index < size {
-        let byte = name.at(index) orelse { return false }
+        let Some(byte) = name.at(index) else { return false }
         if builtin.to[i64](byte) != mem_text_byte(text, index) {
             return false
         }
@@ -176,7 +176,7 @@ fn mem_normalize_path(path: PathView) -> Result[String, FsError] {
                 if relative == "" {
                     relative = value
                 } else {
-                    relative = relative ++ "/" ++ value
+                    relative = relative + "/" + value
                 }
             },
             None => { break },
@@ -219,7 +219,7 @@ fn mem_owned_name(name: String) -> Result[ByteBuffer, FsError] {
 fn mem_new_node(name: String, kind: FileKind, parent_index: i64) -> Result[MemNode, FsError] {
     let stored_name = try mem_owned_name(name)
     errdefer stored_name.destroy()
-    let data = ByteBuffer.owned_with_capacity(0) catch |_| {
+    let data = ByteBuffer.owned_with_capacity(0) catch {
         return Err(FsError.Io)
     }
     return Ok(MemNode {
@@ -248,15 +248,15 @@ impl MemFs {
         if issuer <= 0 || issuer > MEM_MAX_ISSUER {
             return Err(FsError.InvalidOptions)
         }
-        let nodes = Vec[MemNode].try_owned_with_capacity(1) orelse {
+        let Some(nodes) = Vec[MemNode].try_owned_with_capacity(1) else {
             return Err(FsError.LimitExceeded)
         }
         errdefer nodes.destroy()
-        let file_handles = Vec[MemFileHandle].try_owned_with_capacity(0) orelse {
+        let Some(file_handles) = Vec[MemFileHandle].try_owned_with_capacity(0) else {
             return Err(FsError.LimitExceeded)
         }
         errdefer file_handles.destroy()
-        let dir_handles = Vec[MemDirHandle].try_owned_with_capacity(0) orelse {
+        let Some(dir_handles) = Vec[MemDirHandle].try_owned_with_capacity(0) else {
             return Err(FsError.LimitExceeded)
         }
         errdefer dir_handles.destroy()
@@ -308,7 +308,7 @@ impl MemFs {
     fn find_child(self, parent: i64, name: String) -> Option[i64] {
         let mut index = 0
         while index < self.nodes.len() {
-            let node = self.nodes.get(index) orelse { return None }
+            let Some(node) = self.nodes.get(index) else { return None }
             if !node.removed && node.parent_index == parent && mem_name_matches(node.name, name) {
                 return Some(index)
             }
@@ -336,9 +336,10 @@ impl MemFs {
                     if parent.kind != FileKind.Directory {
                         return Err(FsError.NotADirectory)
                     }
-                    index = self.find_child(index, name) orelse {
+                    let Some(child) = self.find_child(index, name) else {
                         return Err(FsError.NotFound)
                     }
+                    index = child
                 },
                 Some(Component.CurDir) => {},
                 Some(_) => { return Err(FsError.InvalidPath) },
@@ -601,7 +602,7 @@ impl Fs for MemFs {
                 None => { return Err(FsError.InvalidHandle) },
             }
             if !node.removed && node.parent_index == index {
-                let name = node.name.to_str() catch |_| {
+                let name = node.name.to_str() catch {
                     return Err(FsError.Io)
                 }
                 entries.push(DirEntry { name: name, kind: node.kind })
@@ -806,7 +807,7 @@ impl Fs for MemFs {
         let mut node = try self.node(index)
         let old_len = node.data.len()
         if end > old_len {
-            node.data.reserve(end - old_len) catch |_| {
+            node.data.reserve(end - old_len) catch {
                 return Err(FsError.LimitExceeded)
             }
             node.data.set_len(end)
@@ -814,7 +815,7 @@ impl Fs for MemFs {
         if start > old_len {
             let mut hole = old_len
             while hole < start {
-                node.data.set(hole, 0) catch |_| { return Err(FsError.Io) }
+                node.data.set(hole, 0) catch { return Err(FsError.Io) }
                 hole += 1
             }
         }
@@ -824,7 +825,7 @@ impl Fs for MemFs {
                 Some(value) => value,
                 None => { return Err(FsError.InvalidOptions) },
             }
-            node.data.set(start + position, byte) catch |_| {
+            node.data.set(start + position, byte) catch {
                 return Err(FsError.Io)
             }
             position += 1

@@ -28,11 +28,16 @@ function build(compiler, input, output, cwd, extra, env = {}) {
   return cli(compiler, ["build", input, "--release", "-o", output, ...extra], cwd, env).stderr
 }
 
-async function standalone(compiler, work) {
+async function standalone(compiler, work, stage1) {
   const memory64 = target.startsWith("wasm64-")
   const word = memory64 ? BigInt : Number
   const source = join(work, "standalone.keel")
-  await cp(join(fixtures, "standalone.keel"), source)
+  let fixture = await readFile(join(fixtures, "standalone.keel"), "utf8")
+  // The frozen Stage-0 needs legacy FFI, Option fallback and string concatenation.
+  if (!stage1) fixture = fixture.replaceAll('extern "C"', 'extern "c"')
+    .replaceAll(" ?? ", " orelse ")
+    .replace('"shared collection " + ', '"shared collection " ++ ')
+  await writeFile(source, fixture)
   const output = join(work, "standalone.wasm")
   build(compiler, source, output, work, [`--target=${target}`, "--wasm-chunks=single"])
 
@@ -69,12 +74,12 @@ async function standalone(compiler, work) {
   const bufferOutput = join(work, "single-buffer.wasm")
   await writeFile(bufferSource, `import std.bytes.{Bytes}
 fn main() -> i64 {
-    let bytes = Bytes.owned_with_capacity(1) catch |_| { return 0 }
+    let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
     unsafe { *data = 42 as u8 }
     bytes.set_len(1)
-    return (bytes.at(0) orelse 0 as u8) as i64
+    return (bytes.at(0) ${stage1 ? "??" : "orelse"} 0 as u8) as i64
 }
 `)
   build(compiler, bufferSource, bufferOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
@@ -691,13 +696,13 @@ fn main() -> ${type} { ${body} }
   }
 }
 
-async function trappedWaker(compiler, work) {
+async function trappedWaker(compiler, work, stage1) {
   const source = join(work, "waker.keel")
   const output = join(work, "waker-output")
   await writeFile(source, `package waker_app
 lazy import waker_dep
-extern "c" fn keel_async_test_first_run() -> bool
-extern "c" fn keel_async_test_push_frame()
+extern "${stage1 ? "C" : "c"}" fn keel_async_test_first_run() -> bool
+extern "${stage1 ? "C" : "c"}" fn keel_async_test_push_frame()
 
 fn main() -> i64 {
     let first = unsafe { keel_async_test_first_run() }
@@ -748,7 +753,7 @@ fn main() -> i64 {
   assert.equal(rt.keel_wasm_step(), 0, "no ready wakers are stranded after the trap")
 }
 
-async function layeredBuffer(compiler, work) {
+async function layeredBuffer(compiler, work, stage1) {
   const source = join(work, "buffer-app.keel")
   const output = join(work, "buffer-bundle")
   await writeFile(source, `package buffer_app
@@ -760,12 +765,12 @@ fn main() -> i64 { return buffer_route.read() }
 import std.bytes.{Bytes}
 
 pub fn read() -> i64 {
-    let bytes = Bytes.owned_with_capacity(1) catch |_| { return 0 }
+    let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
     unsafe { *data = 42 as u8 }
     bytes.set_len(1)
-    return (bytes.at(0) orelse 0 as u8) as i64
+    return (bytes.at(0) ${stage1 ? "??" : "orelse"} 0 as u8) as i64
 }
 `)
   build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
@@ -794,10 +799,10 @@ for (const compiler of compilers) {
     }
     const work = await mkdtemp(join(process.cwd(), "wasm-cli-"))
     try {
+      const version = spawnSync(compiler, ["--version"], {cwd: work, encoding: "utf8"})
+      assert.ifError(version.error)
+      const stage1 = version.status === 0 && version.stdout.includes("(stage1 self-hosted)")
       if (target === "layered") {
-        const version = spawnSync(compiler, ["--version"], {cwd: work, encoding: "utf8"})
-        assert.ifError(version.error)
-        const stage1 = version.status === 0 && version.stdout.includes("(stage1 self-hosted)")
         await layered(compiler, work, t)
         await t.test("immutable base across live application revisions", async t => externalBase(compiler, work, t, stage1))
         await nestedSuspension(compiler, work)
@@ -806,11 +811,11 @@ for (const compiler of compilers) {
         await selectiveLazyType(compiler, work)
         await genericHomes(compiler, work, stage1)
         await entryResultLayouts(compiler, work)
-        await trappedWaker(compiler, work)
-        await t.test("byte buffer runtime links through a lazy chunk", () => layeredBuffer(compiler, work))
+        await trappedWaker(compiler, work, stage1)
+        await t.test("byte buffer runtime links through a lazy chunk", () => layeredBuffer(compiler, work, stage1))
       } else {
         await standaloneBridge(compiler, work)
-        await standalone(compiler, work)
+        await standalone(compiler, work, stage1)
         if (target === browserTarget) {
           await mutableIsland(compiler, work)
           await t.test("size optimization and standalone bridge", async t => standalonePruning(compiler, work, t))

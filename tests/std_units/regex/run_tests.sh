@@ -11,7 +11,7 @@ trap 'rm -rf -- "$scratch"' EXIT
 TMPDIR="$scratch" KEEL_CACHE_DIR="$scratch/cache" KEEL_GLOBAL_CACHE_DIR="$scratch/cache" \
     "$keelc_bin" test "$suite" | tee "$scratch/results"
 
-expected=$(awk '/^test "/ { count++ } END { print count + 0 }' "$suite")
+expected=$(awk '/^@test\(/ { count++ } END { print count + 0 }' "$suite")
 awk -v expected="$expected" '
     /^\[PASS\] / { passed++ }
     /^\[SKIP(PED)?\]/ { skipped++ }

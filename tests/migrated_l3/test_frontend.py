@@ -249,7 +249,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         # eight declarations.  --dump-ast prints exactly the own-package decls.
         path = FIXTURES / "pass" / "managers_traits.keel"
         result = self.invoke(["check", str(path), "--syntax-only", "--format=json"], cwd=ROOT)
-        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(json.loads(result.stdout)["diagnostics"], [])
         ast = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"], cwd=ROOT)
         self.assertEqual(ast.returncode, 0, ast.stderr)
@@ -307,19 +307,31 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         syntax = self.invoke(
             ["check", str(self.source("v01_syntax.keel", formatted)), "--syntax-only", "--format=json"]
         )
-        # Stage-1 syntax-only rejects the original tuple-let pattern.  Record
-        # the ordered recovery diagnostics so this distinction stays explicit.
+        # Tuple bindings now parse. The original mutable call argument is
+        # still rejected by the Stage-1 syntax checker.
         syntax_doc = json.loads(syntax.stdout)
         self.assertEqual(syntax.returncode, 1)
         self.assertEqual(
             [(item["code"], item["message"]) for item in syntax_doc["diagnostics"]],
             [
-                ("E0101", "expected `)` after pattern"),
-                ("E0101", "expected `=` before initializer"),
-                ("E0101", "expected an expression"),
+                ("E0101", "expected a closing delimiter after expressions"),
                 ("E0101", "expected `}` after block"),
             ],
         )
+        status, valid = self.check_json(formatted.replace("uid: x, mut y", "uid: x, y"), "--syntax-only")
+        self.assertEqual(status, 0, valid)
+        self.assertEqual(valid["diagnostics"], [])
+
+    def test_syntax_only_unified_recovery_and_select(self) -> None:
+        status, document = self.check_json("""
+fn receive(channel: i64) -> i64 {
+    return select {
+        value = recv(channel) => { value catch error { error } },
+    }
+}
+""", "--syntax-only")
+        self.assertEqual(status, 0, document)
+        self.assertEqual(document["diagnostics"], [])
 
     def test_formatter_token_spacing_and_comments(self) -> None:
         # test_formatter_token_spacing_and_comments: normalize colon/comma/

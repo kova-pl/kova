@@ -675,7 +675,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.write('keel.mod', '.{name: "demo"}\n')
         self.write('src/main.keel', 'package demo.main\npub fn main() -> i64 { return 0 }\n')
         self.write('src/lib.keel', 'package demo\npub fn answer() -> i64 { return 42 }\n')
-        extra = self.write('src/extra.keel', 'package demo.extra\npub fn broken() -> i64 {\n    let value: i64 = "nope"\n    return value\n}\n')
+        self.write('src/extra.keel', 'package demo.extra\npub fn broken() -> i64 {\n    let value: i64 = "nope"\n    return value\n}\n')
         self.write('tests/logic_test.keel', 'package demo.logic_test\npub fn check_logic() -> i64 { return 0 }\n')
         self.write('examples/sample.keel', 'package demo.sample\npub fn sample() -> i64 { return 1 }\n')
         normal = self.run_check(self.fixture, cwd=ROOT)
@@ -683,9 +683,14 @@ class LintCheckMigrationTests(unittest.TestCase):
         all_targets = self.run_check(self.fixture, '--all-targets', cwd=ROOT)
         self.assertEqual(all_targets.returncode, 1, '--all-targets must catch the unreferenced src/extra.keel error')
         self.assertIn('checked 5 target(s): 4 passed, 1 failed', all_targets.stdout, '--all-targets must discover bin, lib, tests, examples, and extra src files: ' + all_targets.stdout)
-        for expected in (self.path('src/main.keel'), self.path('src/lib.keel'), self.path('src/extra.keel'), self.path('tests/logic_test.keel'), self.path('examples/sample.keel')):
-            self.assertIn(canonical_path(expected), all_targets.stdout, f'--all-targets output is missing {expected}')
-        self.assertIn(canonical_path(extra), all_targets.stdout, 'the unreferenced failing target must be reported')
+        reported = {
+            canonical_path(ROOT / line.removeprefix('checking '))
+            for line in all_targets.stdout.splitlines()
+            if line.startswith('checking ')
+        }
+        expected = ('src/main.keel', 'src/lib.keel', 'src/extra.keel',
+                    'tests/logic_test.keel', 'examples/sample.keel')
+        self.assertEqual(reported, {canonical_path(self.path(path)) for path in expected})
         checked = self.run_check(self.fixture, '--all-targets', '--format=json', cwd=ROOT)
         self.assertEqual(checked.returncode, 1, '--all-targets JSON must propagate the failure')
         document = json.loads(checked.stdout)

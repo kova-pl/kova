@@ -1559,7 +1559,49 @@ keel_add_migrated_l3_test(tool_dispatch ${_keel_l3_tool_dispatch_args})
 set_tests_properties(keelc_tool_dispatch_tests PROPERTIES TIMEOUT 120)
 keel_add_migrated_l3_test(tooling_ffi ${_keel_l3_tooling_ffi_args})
 
+# A test-only entry point lets the migrated test supply a missing build path
+# without moving archives that parallel compiler tests may be using.
+set(_keel_l3_runtime_search_probe "${CMAKE_CURRENT_BINARY_DIR}/l3_runtime_search_probe.cpp")
+file(GENERATE OUTPUT "${_keel_l3_runtime_search_probe}" CONTENT [=[
+#include <filesystem>
+#include <iostream>
+#include <string>
+#include <string_view>
+
+namespace keel::codegen::detail {
+std::string find_native_runtime_archive(const std::filesystem::path& executable_dir,
+                                        const std::filesystem::path& override_path,
+                                        const std::filesystem::path& built_path,
+                                        std::string_view installed_name, bool main_runtime,
+                                        std::string& error_out);
+}
+
+int main(int argc, char** argv) {
+    if (argc != 6) return 2;
+    std::string error;
+    const auto archive = keel::codegen::detail::find_native_runtime_archive(
+        argv[1], argv[2], argv[3], argv[4], std::string_view(argv[5]) == "1", error);
+    if (archive.empty()) {
+        std::cerr << error << '\n';
+        return 1;
+    }
+    std::cout << archive << '\n';
+    return 0;
+}
+]=])
+add_executable(keel_l3_runtime_search_probe "${_keel_l3_runtime_search_probe}")
+target_link_libraries(keel_l3_runtime_search_probe PRIVATE keel_codegen)
+keel_enable_warnings(keel_l3_runtime_search_probe)
+keel_apply_rpath(keel_l3_runtime_search_probe)
+add_test(NAME keelc_native_runtime_search
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_native_runtime_search.py"
+            "$<TARGET_FILE:keel_l3_runtime_search_probe>")
+
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    keel_add_migrated_l3_test(relocated_crypto
+        "${_keel_public_exe}" "${CMAKE_CURRENT_SOURCE_DIR}/std"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel"
+        "$<TARGET_FILE:keel_rt>" "$<TARGET_FILE:keel_crypto_rt>" "$<TARGET_FILE:keel_rt_compact>")
     add_test(NAME keelc_build_system_native COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_build.py" "${_keel_public_exe}")
 endif()
@@ -1689,14 +1731,15 @@ add_test(NAME keelc_stackless_coro_tests
 set_tests_properties(keelc_stackless_coro_tests PROPERTIES TIMEOUT 180)
 
 if(UNIX)
-    # These tests compile temporary Keel sources. With the preset's build
-    # tree under the checkout, ancestor import lookup finds this checkout's
-    # stdlib before any std tree beside the enclosing job's temporary directory.
+    # Keep generated test sources and their relative imports in the build tree.
     set(_keel_import_test_tmp "${CMAKE_CURRENT_BINARY_DIR}/import-test-tmp")
     file(MAKE_DIRECTORY "${_keel_import_test_tmp}")
-    set(_keel_import_tests keelc_stage1_check_snapshot keelc_stackless_coro_tests)
-    if(TEST keelc_wasm_ai_split_e2e_tests)
-        list(APPEND _keel_import_tests keelc_wasm_ai_split_e2e_tests)
-    endif()
-    set_tests_properties(${_keel_import_tests} PROPERTIES ENVIRONMENT "TMPDIR=${_keel_import_test_tmp}")
+    foreach(source_test IN ITEMS
+            keelc_stage1_check_snapshot keelc_stackless_coro_tests
+            keelc_wasm_ai_split_e2e_tests keelc_lint_check_tests)
+        if(TEST ${source_test})
+            set_property(TEST ${source_test} APPEND PROPERTY
+                ENVIRONMENT "TMPDIR=${_keel_import_test_tmp}")
+        endif()
+    endforeach()
 endif()

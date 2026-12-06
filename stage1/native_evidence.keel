@@ -5,7 +5,7 @@ import runtime_abi
 import state
 
 fn evidence_read(kir: String, key: String, fallback: String) -> String {
-    return "(orelse (ctx_get " ++ key ++ " " ++ kir ++ ") " ++ fallback ++ ")"
+    return "(orelse (ctx_get " + key + " " + kir + ") " + fallback + ")"
 }
 
 fn evidence_method(st: CompilerState, pos: i64, ty: i64, trait_ty: i64, method: String,
@@ -16,99 +16,99 @@ fn evidence_method(st: CompilerState, pos: i64, ty: i64, trait_ty: i64, method: 
         let index = lookup_member(st, trait_ty, method)
         let signature = ivec_get(member_types(st, trait_ty), index)
         let result = normalize_dyn_type(st, pos, owner, ivec_get(signature, 6))
-        return "(dyn_call " ++ dyn_contract_name(st, owner) ++ " " ++ i64_text(dyn_contract_slot(st, owner, index)) ++
-            " " ++ ty_to_kir(st, result) ++ " " ++ receiver ++ args ++ ")"
+        return "(dyn_call " + dyn_contract_name(st, owner) + " " + i64_text(dyn_contract_slot(st, owner, index)) +
+            " " + ty_to_kir(st, result) + " " + receiver + args + ")"
     }
     let id = lookup_trait_method_function(st, pos, owner, method, trait_ty)
-    return "(call " ++ svec_get(st.fn_names, id) ++ " " ++ receiver ++ args ++ ")"
+    return "(call " + svec_get(st.fn_names, id) + " " + receiver + args + ")"
 }
 
 fn wrap_task_evidence(st: CompilerState, pos: i64, ty: i64, manager: String, inner: String, result: String) -> String {
     let owner = manager_target_type(st, ty)
     let field = lookup_member(st, owner, "handle")
     let payload = if is_struct_type(st, owner) && field >= 0 && type_component(st, owner, field) == 0 {
-        "(field " ++ manager ++ " handle " ++ i64_text(field) ++ ")"
+        "(field " + manager + " handle " + i64_text(field) + ")"
     } else {
         stack_slot(st, pos, "task_payload", manager)
     }
     write_state_cell(st.task_evidence, 1)
     let frame = new_temporary(st)
     let node = new_temporary(st)
-    let setup = " (let " ++ frame ++ " i64 " ++ stack_words(st, pos, "task_frame", 2) ++ ")" ++
-        " (let " ++ node ++ " i64 " ++ stack_words(st, pos, "task_node", 4) ++ ")" ++
-        " (expr (call keel_evidence_task_push (var " ++ frame ++ ") (var " ++ node ++ ") " ++ payload ++ "))" ++
-        " (defer (block (expr (call keel_evidence_task_pop (var " ++ frame ++ ") (var " ++ node ++ ")))))"
+    let setup = " (let " + frame + " i64 " + stack_words(st, pos, "task_frame", 2) + ")" +
+        " (let " + node + " i64 " + stack_words(st, pos, "task_node", 4) + ")" +
+        " (expr (call keel_evidence_task_push (var " + frame + ") (var " + node + ") " + payload + "))" +
+        " (defer (block (expr (call keel_evidence_task_pop (var " + frame + ") (var " + node + ")))))"
     return evidence_scope_body(setup, inner, result)
 }
 
 fn task_evidence_value(st: CompilerState) -> String {
     write_state_cell(st.task_evidence, 1)
     let name = new_temporary(st)
-    return "(with_expr opt:i64 none (block (let " ++ name ++ " i64 (call keel_evidence_task_current))" ++
-        " (tail (ifexpr opt:i64 (bin == (var " ++ name ++ ") (int 0)) (wrap none opt:i64)" ++
-        " (wrap some opt:i64 (var " ++ name ++ "))))))"
+    return "(with_expr opt:i64 none (block (let " + name + " i64 (call keel_evidence_task_current))" +
+        " (tail (ifexpr opt:i64 (bin == (var " + name + ") (int 0)) (wrap none opt:i64)" +
+        " (wrap some opt:i64 (var " + name + "))))))"
 }
 
 fn evidence_scope_body(setup: String, inner: String, result: String) -> String {
     let scope = if str_starts_with(inner, "(block ") || str_eq(inner, "(block)") {
-        "(with_expr " ++ result ++ " none " ++ inner ++ ")"
+        "(with_expr " + result + " none " + inner + ")"
     } else {
         inner
     }
-    let body = if str_eq(result, "void") { kir_block(setup ++ " (expr " ++ scope ++ ")", "") } else {
+    let body = if str_eq(result, "void") { kir_block(setup + " (expr " + scope + ")", "") } else {
         kir_block(setup, scope)
     }
-    return "(with_expr " ++ result ++ " none " ++ body ++ ")"
+    return "(with_expr " + result + " none " + body + ")"
 }
 
 fn wrap_custom_mem_scope(st: CompilerState, pos: i64, ty: i64, manager: String, inner: String, result: String) -> String {
     let key = evidence_key(st, pos, "mem")
     let handle = new_temporary(st)
-    let alloc = "$evidence.alloc." ++ new_temporary(st)
-    let destroy = "$evidence.free." ++ new_temporary(st)
-    let used = "$evidence.used." ++ new_temporary(st)
+    let alloc = "$evidence.alloc." + new_temporary(st)
+    let destroy = "$evidence.free." + new_temporary(st)
+    let used = "$evidence.used." + new_temporary(st)
     let kir = ty_to_kir(st, ty)
     let load = evidence_read(kir, key, pattern_unreachable_value(st, ty))
     let trait_ty = lookup_trait(st, "MemManager")
     let alloc_call = evidence_method(st, pos, ty, trait_ty, "alloc_bytes", load, " (var $size) (var $align)")
     let used_call = evidence_method(st, pos, ty, trait_ty, "used_bytes", load, "")
-    let _alloc = svec_push(st.closure_functions, "FN " ++ alloc ++ " i64 $ctx:i64 $size:i64 $align:i64\nRET " ++
-        alloc_call ++ "\nENDFN")
-    let _destroy = svec_push(st.closure_functions, "FN " ++ destroy ++ " void $ctx:i64\nENDFN")
-    let _used = svec_push(st.closure_functions, "FN " ++ used ++ " i64 $ctx:i64\nRET " ++ used_call ++ "\nENDFN")
+    let _alloc = svec_push(st.closure_functions, "FN " + alloc + " i64 $ctx:i64 $size:i64 $align:i64\nRET " +
+        alloc_call + "\nENDFN")
+    let _destroy = svec_push(st.closure_functions, "FN " + destroy + " void $ctx:i64\nENDFN")
+    let _used = svec_push(st.closure_functions, "FN " + used + " i64 $ctx:i64\nRET " + used_call + "\nENDFN")
     write_state_cell(st.cleanup_runtime, 1)
     let mark = new_temporary(st)
     let node = new_temporary(st)
-    let release = "$evidence.mem.release." ++ new_temporary(st)
-    let _release = svec_push(st.closure_functions, "FN " ++ release ++ " void $handle:i64 $reason:i32\n" ++
+    let release = "$evidence.mem.release." + new_temporary(st)
+    let _release = svec_push(st.closure_functions, "FN " + release + " void $handle:i64 $reason:i32\n" +
         "EXPR (call keel_custom_mem_mgr_destroy (var $handle))\nENDFN")
-    let created = " (let " ++ handle ++ " i64 (call keel_custom_mem_mgr_create (int 0)" ++
-        " (FN_ADDR (fnptr:((i64),(i64),(i64)):(i64)) " ++ alloc ++ ")" ++
-        " (FN_ADDR (fnptr:((i64)):(void)) " ++ destroy ++ ")" ++
-        " (FN_ADDR (fnptr:((i64)):(i64)) " ++ used ++ ")))" ++
-        " (if (bin == (var " ++ handle ++ ") (int 0)) (block" ++
-        " (expr (call keel_trap (str \"custom MemManager creation failed\")))))" ++
-        " (let " ++ mark ++ " i64 (call keel_cleanup_top))" ++
-        " (let " ++ node ++ " i64 " ++ stack_words(st, pos, "mem_node", 4) ++ ")" ++
-        " (expr (call keel_cleanup_push (var " ++ node ++ ") (scalar i32 0)" ++
-        " " ++ cleanup_callback(st, pos, release) ++ " (var " ++ handle ++ ")))" ++
-        " (defer (block (expr (call keel_cleanup_unwind_to (var " ++ mark ++ ") (scalar i32 0)))))"
-    let clause = "(mem (field (struct ArenaMgr handle=(var " ++ handle ++ ")) handle 0))"
+    let created = " (let " + handle + " i64 (call keel_custom_mem_mgr_create (int 0)" +
+        " (FN_ADDR (fnptr:((i64),(i64),(i64)):(i64)) " + alloc + ")" +
+        " (FN_ADDR (fnptr:((i64)):(void)) " + destroy + ")" +
+        " (FN_ADDR (fnptr:((i64)):(i64)) " + used + ")))" +
+        " (if (bin == (var " + handle + ") (int 0)) (block" +
+        " (expr (call keel_trap (str \"custom MemManager creation failed\")))))" +
+        " (let " + mark + " i64 (call keel_cleanup_top))" +
+        " (let " + node + " i64 " + stack_words(st, pos, "mem_node", 4) + ")" +
+        " (expr (call keel_cleanup_push (var " + node + ") (scalar i32 0)" +
+        " " + cleanup_callback(st, pos, release) + " (var " + handle + ")))" +
+        " (defer (block (expr (call keel_cleanup_unwind_to (var " + mark + ") (scalar i32 0)))))"
+    let clause = "(mem (field (struct ArenaMgr handle=(var " + handle + ")) handle 0))"
     let scoped = wrap_with_clause(clause, inner, result)
-    let body = if str_eq(result, "void") { kir_block(created ++ " (expr " ++ scoped ++ ")", "") } else {
+    let body = if str_eq(result, "void") { kir_block(created + " (expr " + scoped + ")", "") } else {
         kir_block(created, scoped)
     }
-    return wrap_with_clause("(ctx " ++ key ++ " " ++ manager ++ ")", body, result)
+    return wrap_with_clause("(ctx " + key + " " + manager + ")", body, result)
 }
 
 fn with_err_expression(st: CompilerState, pos: i64, manager_ty: i64, manager: String, body: String,
                        tail: String, captures: i64) -> String {
-    let entry = "$evidence.legacy.body." ++ new_temporary(st)
-    let dispatch = "$evidence.legacy.decide." ++ new_temporary(st)
+    let entry = "$evidence.legacy.body." + new_temporary(st)
+    let dispatch = "$evidence.legacy.decide." + new_temporary(st)
     let manager_key = evidence_key(st, pos, "legacy_err_policy")
     let env_key = evidence_key(st, pos, "legacy_err_body")
-    let env = "$evidence.legacy.env." ++ new_temporary(st)
-    let mut helper = "FN " ++ entry ++ " i64 $arg:i64\n"
+    let env = "$evidence.legacy.env." + new_temporary(st)
+    let mut helper = "FN " + entry + " i64 $arg:i64\n"
     let mut fields = ""
     let mut initializers = ""
     let mut loads = ""
@@ -117,35 +117,35 @@ fn with_err_expression(st: CompilerState, pos: i64, manager_ty: i64, manager: St
         let binding = ivec_get(captures, i)
         let kir = ty_to_kir(st, var_type(st, binding))
         let name = var_kir_name(st, binding)
-        let field = "capture" ++ i64_text(i)
-        fields = fields ++ " " ++ field ++ ":" ++ kir
-        initializers = initializers ++ " " ++ field ++ "=" ++ var_kir_value(st, binding)
-        loads = loads ++ "LET " ++ name ++ " " ++ kir ++ " (field (var $env) " ++ field ++ " " ++ i64_text(i) ++ ")\n"
+        let field = "capture" + i64_text(i)
+        fields = fields + " " + field + ":" + kir
+        initializers = initializers + " " + field + "=" + var_kir_value(st, binding)
+        loads = loads + "LET " + name + " " + kir + " (field (var $env) " + field + " " + i64_text(i) + ")\n"
         i += 1
     }
     if ivec_len(captures) > 0 {
-        let _layout = svec_push(st.closure_structs, "STRUCT " ++ env ++ fields)
-        let env_kir = "struct:" ++ env
-        let missing = "$evidence.legacy.missing." ++ new_temporary(st)
-        let _missing = svec_push(st.closure_functions, "FN " ++ missing ++ " " ++ env_kir ++
+        let _layout = svec_push(st.closure_structs, "STRUCT " + env + fields)
+        let env_kir = "struct:" + env
+        let missing = "$evidence.legacy.missing." + new_temporary(st)
+        let _missing = svec_push(st.closure_functions, "FN " + missing + " " + env_kir +
             "\nEXPR (call keel_trap (str \"missing legacy error scope\"))\nENDFN")
-        helper = helper ++ "LET $env " ++ env_kir ++ " " ++
-            evidence_read(env_kir, env_key, "(call " ++ missing ++ ")") ++ "\n" ++ loads
+        helper = helper + "LET $env " + env_kir + " " +
+            evidence_read(env_kir, env_key, "(call " + missing + ")") + "\n" + loads
     }
-    helper = helper ++ "EXPR (with_expr void none " ++ kir_block(body, tail) ++ ")\nRET (int 0)\nENDFN"
+    helper = helper + "EXPR (with_expr void none " + kir_block(body, tail) + ")\nRET (int 0)\nENDFN"
     let _helper = svec_push(st.closure_functions, helper)
     let manager_use = evidence_read(ty_to_kir(st, manager_ty), manager_key, pattern_unreachable_value(st, manager_ty))
     let on_trap = evidence_method(st, pos, manager_ty, lookup_trait(st, "ErrorManager"), "on_trap",
         manager_use, " (var $message)")
-    let _dispatch = svec_push(st.closure_functions, "FN " ++ dispatch ++
-        " i64 $ctx:i64 $kind:str $message:str $locked:i64\nRET (call trap_action_code " ++ on_trap ++ ")\nENDFN")
-    let callback = "(FN_ADDR (fnptr:((i64),(str),(str),(i64)):(i64)) " ++ dispatch ++ ")"
-    let work = "(block (expr (call keel_err_mgr_push " ++ callback ++ " (int 0)))" ++
-        " (expr (call keel_rt_trap_try_call (FN_ADDR (fnptr:((i64)):(i64)) " ++ entry ++ ") (int 0) " ++
-        callback ++ " (int 0) (int 0))) (expr (call keel_err_mgr_pop)))"
-    let mut result = wrap_with_clause("(ctx " ++ manager_key ++ " " ++ manager ++ ")", work, "void")
+    let _dispatch = svec_push(st.closure_functions, "FN " + dispatch +
+        " i64 $ctx:i64 $kind:str $message:str $locked:i64\nRET (call trap_action_code " + on_trap + ")\nENDFN")
+    let callback = "(FN_ADDR (fnptr:((i64),(str),(str),(i64)):(i64)) " + dispatch + ")"
+    let work = "(block (expr (call keel_err_mgr_push " + callback + " (int 0)))" +
+        " (expr (call keel_rt_trap_try_call (FN_ADDR (fnptr:((i64)):(i64)) " + entry + ") (int 0) " +
+        callback + " (int 0) (int 0))) (expr (call keel_err_mgr_pop)))"
+    let mut result = wrap_with_clause("(ctx " + manager_key + " " + manager + ")", work, "void")
     if ivec_len(captures) > 0 {
-        result = wrap_with_clause("(ctx " ++ env_key ++ " (struct " ++ env ++ initializers ++ "))", result, "void")
+        result = wrap_with_clause("(ctx " + env_key + " (struct " + env + initializers + "))", result, "void")
     }
     return result
 }
@@ -176,8 +176,8 @@ fn typed_evidence_decision(st: CompilerState, ty: i64, decision: String) -> Stri
     let name = aggregate_name(st, ty)
     let isolate = i64_text(lookup_member(st, ty, "IsolateTask"))
     let abort = i64_text(lookup_member(st, ty, "AbortProcess"))
-    return "(ifexpr i32 (bin == " ++ decision ++ " (enum " ++ name ++ " IsolateTask " ++ isolate ++ "))" ++
-        " (scalar i32 0) (ifexpr i32 (bin == " ++ decision ++ " (enum " ++ name ++ " AbortProcess " ++ abort ++ "))" ++
+    return "(ifexpr i32 (bin == " + decision + " (enum " + name + " IsolateTask " + isolate + "))" +
+        " (scalar i32 0) (ifexpr i32 (bin == " + decision + " (enum " + name + " AbortProcess " + abort + "))" +
         " (scalar i32 1) (scalar i32 2)))"
 }
 
@@ -187,25 +187,25 @@ fn wrap_typed_error_scope(st: CompilerState, pos: i64, ty: i64, manager: String,
     let decision_ty = lookup_aggregate(st, "TrapDecision")
     write_state_cell(st.isolate_trap_ty, trap_ty)
     write_state_cell(st.typed_error_evidence, 1)
-    let dispatch = "$evidence.error.decide." ++ new_temporary(st)
+    let dispatch = "$evidence.error.decide." + new_temporary(st)
     let kir = ty_to_kir(st, ty)
     let call = evidence_method(st, pos, ty, typed_error_trait(st, ty), "decide",
-        "(BOX_LOAD " ++ kir ++ " (var $ctx))", " " ++ isolate_trap_info(st, trap_ty, "$trap", false) ++ " (var $locked)")
-    let _dispatch = svec_push(st.closure_functions, "FN " ++ dispatch ++ " i32 $ctx:i64 $raw:i64 $locked:bool\n" ++
-        "LET $trap struct:$isolate.native_trap (BOX_LOAD struct:$isolate.native_trap (var $raw))\n" ++
-        "LET $decision " ++ ty_to_kir(st, decision_ty) ++ " " ++ call ++ "\n" ++
-        "RET " ++ typed_evidence_decision(st, decision_ty, "(var $decision)") ++ "\nENDFN")
+        "(BOX_LOAD " + kir + " (var $ctx))", " " + isolate_trap_info(st, trap_ty, "$trap", false) + " (var $locked)")
+    let _dispatch = svec_push(st.closure_functions, "FN " + dispatch + " i32 $ctx:i64 $raw:i64 $locked:bool\n" +
+        "LET $trap struct:$isolate.native_trap (BOX_LOAD struct:$isolate.native_trap (var $raw))\n" +
+        "LET $decision " + ty_to_kir(st, decision_ty) + " " + call + "\n" +
+        "RET " + typed_evidence_decision(st, decision_ty, "(var $decision)") + "\nENDFN")
     let frame = new_temporary(st)
     let node = new_temporary(st)
     let state = new_temporary(st)
     let policy = new_temporary(st)
-    let decide = "decide=(FN_ADDR (fnptr:((i64),(i64),(bool)):(i32)) " ++ dispatch ++ ")"
-    let descriptor = "(struct $evidence.error.manager " ++ decide ++ " ctx=(var " ++ state ++ "))"
-    let setup = " (let " ++ frame ++ " i64 " ++ stack_words(st, pos, "err_frame", 2) ++ ")" ++
-        " (let " ++ node ++ " i64 " ++ stack_words(st, pos, "err_node", 4) ++ ")" ++
-        " (let " ++ state ++ " i64 " ++ stack_slot(st, pos, "err_state", manager) ++ ")" ++
-        " (let " ++ policy ++ " i64 " ++ stack_slot(st, pos, "err_policy", descriptor) ++ ")" ++
-        " (expr (call keel_evidence_err_push (var " ++ frame ++ ") (var " ++ node ++ ") (var " ++ policy ++ ")))" ++
-        " (defer (block (expr (call keel_evidence_err_pop (var " ++ frame ++ ") (var " ++ node ++ ")))))"
+    let decide = "decide=(FN_ADDR (fnptr:((i64),(i64),(bool)):(i32)) " + dispatch + ")"
+    let descriptor = "(struct $evidence.error.manager " + decide + " ctx=(var " + state + "))"
+    let setup = " (let " + frame + " i64 " + stack_words(st, pos, "err_frame", 2) + ")" +
+        " (let " + node + " i64 " + stack_words(st, pos, "err_node", 4) + ")" +
+        " (let " + state + " i64 " + stack_slot(st, pos, "err_state", manager) + ")" +
+        " (let " + policy + " i64 " + stack_slot(st, pos, "err_policy", descriptor) + ")" +
+        " (expr (call keel_evidence_err_push (var " + frame + ") (var " + node + ") (var " + policy + ")))" +
+        " (defer (block (expr (call keel_evidence_err_pop (var " + frame + ") (var " + node + ")))))"
     return evidence_scope_body(setup, inner, result)
 }

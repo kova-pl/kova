@@ -368,10 +368,17 @@ class CguCodegenTests(unittest.TestCase):
         self.assertRegex(llvm, r"load ptr, [^\n]*!nonnull")
         self.assertNotIn("RefCell", llvm)
         self.assertNotIn("keel_chunk_mgr_validate", llvm)
-        self.assertRegex(llvm, r"%match\.snapshot\d* = alloca %enum\.Choice")
-        self.assertRegex(llvm, r"store %enum\.Choice [^\n]+, ptr %match\.snapshot")
         self.assertRegex(llvm, r"extractvalue %enum\.Choice [^\n]+, 0")
-        self.assertRegex(llvm, r"getelementptr [^\n]+%enum\.Choice, ptr %match\.snapshot\d*, i32 0, i32 1")
+        # Stack slot reuse can give a snapshot a shared byte-array allocation.
+        snapshots = re.findall(
+            r"getelementptr [^\n]+%enum\.Choice, ptr (%(?:match\.snapshot|aggregate\.storage)\d*), i32 0, i32 1\b",
+            llvm,
+        )
+        self.assertTrue(snapshots, "expected a payload read from an enum snapshot")
+        for slot in sorted(set(snapshots)):
+            slot = re.escape(slot)
+            self.assertRegex(llvm, rf"{slot} = alloca (?:%enum\.Choice|\[\d+ x i8\]),")
+            self.assertRegex(llvm, rf"store %enum\.Choice [^\n]+, ptr {slot},")
 
     def test_cleanup_llvm(self):
         path = self.write("cleanup.keel", CLEANUP_SOURCE)

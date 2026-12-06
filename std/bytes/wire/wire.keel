@@ -114,8 +114,8 @@ impl WireSliceView {
 // Validate the same copy that the view serves to callers.
 pub fn verify_slice(input: []u8, schema: SchemaSpec) -> Result[WireSliceView, WireErr] {
     if input.len < HEADER_LEN { return Err(WireErr.TruncatedHeader) }
-    let sealed = seal_frame(input) orelse { return Err(WireErr.OutOfMemory) }
-    verify_frame(sealed, schema) catch |error| {
+    let Some(sealed) = seal_frame(input) else { return Err(WireErr.OutOfMemory) }
+    verify_frame(sealed, schema) catch error {
         sealed.destroy()
         return Err(error)
     }
@@ -155,7 +155,7 @@ fn verify_frame(input: ByteBuffer, schema: SchemaSpec) -> Result[void, WireErr] 
             FieldKind.EnumU8(tags) => {
                 if tags < 1 || tags > 256 { return Err(WireErr.InvalidSchema) }
                 if length != 1 { return Err(WireErr.InvalidLength) }
-                let tag = input.at(start) orelse { return Err(WireErr.OutOfBounds) }
+                let Some(tag) = input.at(start) else { return Err(WireErr.OutOfBounds) }
                 if builtin.to[u16](tag) >= tags { return Err(WireErr.InvalidEnumTag) }
             },
         }
@@ -202,17 +202,18 @@ fn seal_frame(input: []u8) -> Option[ByteBuffer] {
 
 // Callers have already checked the bounds of the header or table entry.
 fn read_u32(input: ByteBuffer, start: i64) -> u32 {
-    let b0 = builtin.to[u32](input.at(start) orelse 0)
-    let b1 = builtin.to[u32](input.at(start + 1) orelse 0)
-    let b2 = builtin.to[u32](input.at(start + 2) orelse 0)
-    let b3 = builtin.to[u32](input.at(start + 3) orelse 0)
+    let b0 = builtin.to[u32](input.at(start) ?? 0)
+    let b1 = builtin.to[u32](input.at(start + 1) ?? 0)
+    let b2 = builtin.to[u32](input.at(start + 2) ?? 0)
+    let b3 = builtin.to[u32](input.at(start + 3) ?? 0)
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
 }
 
 fn valid_utf8(input: ByteBuffer, start: i64, end: i64) -> bool {
     let mut i = start
     while i < end {
-        let first = builtin.to[i64](input.at(i) orelse { return false })
+        let Some(first_byte) = input.at(i) else { return false }
+        let first = builtin.to[i64](first_byte)
         if first < 128 {
             i += 1
             continue
@@ -223,7 +224,8 @@ fn valid_utf8(input: ByteBuffer, start: i64, end: i64) -> bool {
         let mut code = first & (127 >> width)
         let mut j = 1
         while j < width {
-            let byte = builtin.to[i64](input.at(i + j) orelse { return false })
+            let Some(continuation_byte) = input.at(i + j) else { return false }
+            let byte = builtin.to[i64](continuation_byte)
             if byte < 128 || byte > 191 { return false }
             code = code * 64 + byte - 128
             j += 1

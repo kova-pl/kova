@@ -8,7 +8,7 @@ import std.resilience
 import std.text
 
 fn require(label: String, passed: bool) -> void {
-    if !passed { println("FAIL: " ++ label) }
+    if !passed { println("FAIL: " + label) }
     assert_eq(if passed { 1 } else { 0 }, 1)
 }
 
@@ -16,7 +16,7 @@ fn repeated(text: String, doublings: i64) -> String {
     let mut result = text
     let mut i = 0
     while i < doublings {
-        result = result ++ result
+        result = result + result
         i += 1
     }
     return result
@@ -33,28 +33,28 @@ fn test_gzip() -> Result[void, CompressErr] {
         Ok(_) => false,
     })
     require("gzip verifies CRC", match gzip_unwrap_bounded(
-        byte_slice(gzip, 0, byte_len(gzip) - 16) ++ "0039f4cb09000000", 9
+        byte_slice(gzip, 0, byte_len(gzip) - 16) + "0039f4cb09000000", 9
     ) {
         Err(e) => e == CompressErr.ChecksumMismatch,
         Ok(_) => false,
     })
     require("gzip verifies ISIZE", match gzip_unwrap_bounded(
-        byte_slice(gzip, 0, byte_len(gzip) - 8) ++ "08000000", 9
+        byte_slice(gzip, 0, byte_len(gzip) - 8) + "08000000", 9
     ) {
         Err(e) => e == CompressErr.ChecksumMismatch,
         Ok(_) => false,
     })
-    require("gzip rejects bad magic", match gzip_unwrap_bounded("00" ++ byte_slice(gzip, 2, byte_len(gzip)), 9) {
+    require("gzip rejects bad magic", match gzip_unwrap_bounded("00" + byte_slice(gzip, 2, byte_len(gzip)), 9) {
         Err(e) => e == CompressErr.Malformed,
         Ok(_) => false,
     })
-    require("gzip rejects concatenated members", match gzip_unwrap_bounded(gzip ++ gzip, 18) {
+    require("gzip rejects concatenated members", match gzip_unwrap_bounded(gzip + gzip, 18) {
         Err(e) => e == CompressErr.Malformed,
         Ok(_) => false,
     })
-    let multi = repeated("a", 16) ++ "猫"
+    let multi = repeated("a", 16) + "猫"
     require("gzip multiblock", try gzip_unwrap_bounded(gzip_wrap_stored(multi), byte_len(multi)) == multi)
-    let split_utf8 = byte_slice(multi, 0, 65534) ++ "猫"
+    let split_utf8 = byte_slice(multi, 0, 65534) + "猫"
     require("gzip UTF-8 split across blocks",
         try gzip_unwrap_bounded(gzip_wrap_stored(split_utf8), byte_len(split_utf8)) == split_utf8)
     println("std.compress gzip PASS")
@@ -94,13 +94,13 @@ fn unsafe_tar_path(path: String) -> bool {
 fn test_tar() -> Result[void, CompressErr] {
     require("tar confinement", unsafe_tar_path("../escape") && unsafe_tar_path("a/../escape") &&
         unsafe_tar_path("/absolute") && unsafe_tar_path("C:/absolute") && unsafe_tar_path("a\\escape"))
-    let nul = hex_decode("61002f62") catch |_| { return Err(CompressErr.Malformed) }
+    let nul = hex_decode("61002f62") catch { return Err(CompressErr.Malformed) }
     require("tar path rejects embedded NUL", match tar_validate_entry_path_bytes(nul) {
         Err(e) => e == CompressErr.UnsafePath,
         Ok(_) => false,
     })
 
-    let path = repeated("logs", 5) ++ "/today.json"
+    let path = repeated("logs", 5) + "/today.json"
     let tar = try tar_pack_entry(path, "猫", 3)
     let entry = try tar_unpack_bounded(tar, 3)
     require("ustar prefix and text round-trip", entry.path == path && entry.data == "猫")
@@ -114,19 +114,19 @@ fn test_tar() -> Result[void, CompressErr] {
     })
     let safe = try tar_pack_entry("..a/x", "", 0)
     // Permute the name bytes to "../ax" while preserving the tar checksum.
-    let traversal = "2e2e2f6178" ++ byte_slice(safe, 10, byte_len(safe))
+    let traversal = "2e2e2f6178" + byte_slice(safe, 10, byte_len(safe))
     require("ustar validates decoded paths", match tar_unpack_bounded(traversal, 0) {
         Err(e) => e == CompressErr.UnsafePath,
         Ok(_) => false,
     })
     require("ustar rejects corrupt checksum", match tar_unpack_bounded(
-        "61" ++ byte_slice(safe, 2, byte_len(safe)), 0
+        "61" + byte_slice(safe, 2, byte_len(safe)), 0
     ) {
         Err(e) => e == CompressErr.ChecksumMismatch,
         Ok(_) => false,
     })
     require("ustar rejects a second entry", match tar_unpack_bounded(
-        byte_slice(safe, 0, 1024) ++ safe, 0
+        byte_slice(safe, 0, 1024) + safe, 0
     ) {
         Err(e) => e == CompressErr.Malformed,
         Ok(_) => false,
@@ -140,16 +140,16 @@ fn test_cache() -> void {
     defer cache.destroy()
     let arena = ArenaMgr.create(4096)
     with (mem: arena) {
-        cache.put("a", "al" ++ "pha", 0, 50)
+        cache.put("a", "al" + "pha", 0, 50)
         cache.put("b", "beta", 0, 50)
     }
     arena.destroy()
-    require("cache hit and owned storage", (cache.get("a", 10) orelse "") == "alpha")
+    require("cache hit and owned storage", (cache.get("a", 10) ?? "") == "alpha")
     cache.put("c", "gamma", 10, 50)
     require("cache evicts least recently used key", cache.get("b", 10) == None && cache.len() == 2)
-    let snapshot = cache.get("c", 15) orelse ""
+    let snapshot = cache.get("c", 15) ?? ""
     cache.put("c", "updated", 16, 50)
-    require("cache snapshots survive updates", snapshot == "gamma" && (cache.get("c", 20) orelse "") == "updated")
+    require("cache snapshots survive updates", snapshot == "gamma" && (cache.get("c", 20) ?? "") == "updated")
     require("TTL expiry at exact deadline", cache.get("a", 50) == None && cache.len() == 1)
     require("cache stats", cache.hits() == 3 && cache.misses() == 2 && cache.evictions() == 1)
     cache.put("c", "", 51, 0)
@@ -194,9 +194,9 @@ fn test_resilience() -> void {
 }
 
 fn main() -> i64 {
-    test_gzip() catch |_| { require("gzip checks", false) }
-    test_lz() catch |_| { require("LZ checks", false) }
-    test_tar() catch |_| { require("ustar checks", false) }
+    test_gzip() catch { require("gzip checks", false) }
+    test_lz() catch { require("LZ checks", false) }
+    test_tar() catch { require("ustar checks", false) }
     test_cache()
     test_resilience()
     println("std resilience demo PASS")
