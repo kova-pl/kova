@@ -12,11 +12,12 @@ import sys
 
 ENTRY_OBJECTS = {"boot_from_kir.c.o", "boot_from_kir.c.obj", "main.cpp.o", "main.cpp.obj"}
 INPUT_FILE = re.compile(r"\.(?:a|lib|o|obj|dylib|tbd|dll|so(?:\.\d+)*)$", re.IGNORECASE)
+LINK_DEPFILE = re.compile(r"\.d$", re.IGNORECASE)
 LINK_OPTION_ARGS = {"-L", "-l", "-F", "-framework", "-weak_framework", "-rpath", "-Xlinker"}
 EXECUTABLE_OPTION_ARGS = {
     "-o", "--output", "-arch", "-isysroot", "-syslibroot", "-dynamic-linker",
     "--dynamic-linker", "-install_name", "--out-implib", "-Map", "-e", "--entry",
-    "-m", "--emulation", "--subsystem",
+    "-m", "--emulation", "--subsystem", "--dependency-file", "-dependency_info",
 }
 EXECUTABLE_FLAGS = {
     "-pie", "-no-pie", "--no-pie", "-shared", "-dynamiclib", "-static", "-rdynamic",
@@ -104,10 +105,11 @@ def linker_arguments(raw, build_dir):
                 next(arguments)
         elif arg in EXECUTABLE_FLAGS or arg.lower().startswith((
             "/out:", "/pdb:", "/implib:", "/entry:", "/subsystem:", "/machine:",
+            "/dependentloadflag:",
         )) or arg.startswith((
             "--output=", "--dynamic-linker=", "--out-implib=", "-Map=", "--entry=",
-            "--emulation=", "--subsystem=",
-        )):
+            "--emulation=", "--subsystem=", "--dependency-file=", "-dependency_info=",
+        )) or (not arg.startswith("-") and LINK_DEPFILE.search(arg)):
             continue
         elif arg in DIRECTORY_OPTIONS:
             yield arg
