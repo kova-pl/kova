@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Route-level byte/CPU explainable budget report, side-effect-preserving tree-shaking,
+//! and detached on-demand diagnostic/Agent sidecar policy (KOV-719 / Web P5).
+
+package stage1.web
+
+import std.collections.{Vec}
+
+pub enum RouteAssetKind {
+    HtmlMarkup,
+    HydrationStateJson,
+    KviewBinaryWire,
+    CssStylesheet,
+    JsModule,
+    WasmModule,
+    DetachedDiagSidecar,
+}
+
+pub enum SymbolSideEffect {
+    PureRemovable,
+    ModuleInit,
+    CleanupRegistration,
+    HostBridgeRegistration,
+}
+
+pub enum DiagRuntimeSeparationPolicy {
+    ProdZeroDiagOnDemandSidecar,
+    StagingDetachedDebugIdOnly,
+    DevEagerInlineDiag,
+}
+
+pub struct EncodedByteSizes {
+    pub raw_bytes: u64,
+    pub gzip_bytes: u64,
+    pub brotli_bytes: u64,
+    pub transfer_bytes: u64,
+}
+
+pub struct CpuPhaseBreakdown {
+    pub parse_ms: f64,
+    pub compile_ms: f64,
+    pub instantiate_ms: f64,
+    pub init_ms: f64,
+}
+
+pub struct CalibratedRouteTierSpec {
+    pub tier_id: String,
+    pub calibration_schema: String,
+    pub allow_initial_framework_js: bool,
+    pub allow_critical_wasm: bool,
+    pub max_initial_js_gzip_bytes: u64,
+    pub max_initial_html_css_gzip_bytes: u64,
+}
+
+pub struct RouteBudgetGateVerdict {
+    pub passed: bool,
+    pub violation_code: String,
+    pub detail: String,
+}
+
+@pure
+@no_suspend
+pub fn should_retain_symbol_after_shake(
+    reachable_from_route_entry: bool,
+    side_effect: SymbolSideEffect,
+    is_debug_or_agent_symbol: bool,
+    diag_policy: DiagRuntimeSeparationPolicy,
+) -> bool {
+    if is_debug_or_agent_symbol {
+        let keep_eager_diag = match diag_policy {
+            DiagRuntimeSeparationPolicy.DevEagerInlineDiag => true,
+            DiagRuntimeSeparationPolicy.ProdZeroDiagOnDemandSidecar => false,
+            DiagRuntimeSeparationPolicy.StagingDetachedDebugIdOnly => false,
+        }
+        return keep_eager_diag
+    }
+    if reachable_from_route_entry {
+        return true
+    }
+    return match side_effect {
+        SymbolSideEffect.PureRemovable => false,
+        SymbolSideEffect.ModuleInit => true,
+        SymbolSideEffect.CleanupRegistration => true,
+        SymbolSideEffect.HostBridgeRegistration => true,
+    }
+}
+
+@pure
+@no_suspend
+pub fn verify_calibrated_route_budget(
+    tier: CalibratedRouteTierSpec,
+    initial_js_raw_bytes: u64,
+    initial_js_gzip_bytes: u64,
+    initial_html_css_gzip_bytes: u64,
+    critical_wasm_raw_bytes: u64,
+    unaccounted_asset_count: u32,
+) -> RouteBudgetGateVerdict {
+    if unaccounted_asset_count > 0 {
+        return RouteBudgetGateVerdict {
+            passed: false,
+            violation_code: "KW_P5_UNACCOUNTED_ASSET",
+            detail: "route bundle contains assets omitted from size/CPU accounting report",
+        }
+    }
+    if !tier.allow_initial_framework_js && initial_js_raw_bytes > 0 {
+        return RouteBudgetGateVerdict {
+            passed: false,
+            violation_code: "KW_P5_CONTENT_ROUTE_NONZERO_JS",
+            detail: "pure content route must carry zero initial framework JS",
+        }
+    }
+    if !tier.allow_critical_wasm && critical_wasm_raw_bytes > 0 {
+        return RouteBudgetGateVerdict {
+            passed: false,
+            violation_code: "KW_P5_CRITICAL_WASM_FORBIDDEN",
+            detail: "light-interactive route forbids critical first-screen Wasm",
+        }
+    }
+    if initial_js_gzip_bytes > tier.max_initial_js_gzip_bytes {
+        return RouteBudgetGateVerdict {
+            passed: false,
+            violation_code: "KW_P5_INITIAL_JS_OVER_E1_BUDGET",
+            detail: "initial JS gzip bytes exceed calibrated Web E1 tier budget",
+        }
+    }
+    if tier.max_initial_html_css_gzip_bytes > 0 && initial_html_css_gzip_bytes > tier.max_initial_html_css_gzip_bytes {
+        return RouteBudgetGateVerdict {
+            passed: false,
+            violation_code: "KW_P5_HTML_CSS_OVER_E1_BUDGET",
+            detail: "initial HTML and CSS gzip bytes exceed calibrated Web E1 tier budget",
+        }
+    }
+    return RouteBudgetGateVerdict {
+        passed: true,
+        violation_code: "",
+        detail: "ok",
+    }
+}
