@@ -51,7 +51,8 @@ struct LilFunction { symbol: String, ty: String, header: i64, stop: i64, foreign
 struct LilValue { ty: String, ir: String, likelihood: i64 = 0 }
 struct LilPlace { ty: String, ptr: String, alignment: i64 }
 struct LilLoop { next: String, exit: String, cleanups: i64 }
-struct LilCleanup { start: i64, end: i64, locals: i64, instruction: String }
+struct LilCleanup { start: i64, end: i64, locals: i64, instruction: String, slot: String = "" }
+struct LilArraySlot { ptr: String, size: i64, align: i64 }
 struct LilType { node: i64, kind: String, alignment: i64, packed: bool, tag: String, array: i64 }
 struct LilField { name: String, ty: String, path: String }
 struct LilLowerer {
@@ -96,6 +97,8 @@ struct LilBody {
     scope: i64,
     function_end: i64 = -1,
     compact_result: bool = false,
+    array_slots: Option[Vec[LilArraySlot]] = None,
+    text_scratch: Option[Vec[String]] = None,
 }
 struct LilBlock { next: i64, end: String }
 
@@ -535,6 +538,12 @@ fn lil_raw_alloca(b: LilBody, llvm: String, alignment: i64) -> String {
     return slot
 }
 
+fn lil_lifetime(b: LilBody, ptr: String, start: bool) -> Result[String, String] {
+    let name = if start { "llvm.lifetime.start.p0" } else { "llvm.lifetime.end.p0" }
+    try lil_declare(b.module, name, "void", "ptr", "")
+    return Ok("call void @" + name + "(ptr " + ptr + ")")
+}
+
 fn lil_typed(m: LilLowerer, value: LilValue) -> Result[String, String] {
     return Ok((try lil_type(m, value.ty)) + " " + value.ir)
 }
@@ -731,6 +740,24 @@ fn lil_text_ffi(b: LilBody, name: String, at: i64) -> Result[LilValue, String] {
 }
 
 fn lil_text_binary(b: LilBody, op: String, a: LilValue, c: LilValue) -> Result[LilValue, String] {
+    if op == "++" {
+        if let Some(scratch) = b.text_scratch {
+            if scratch.is_empty() {
+                for i in 0..3 { scratch.push((try lil_alloca(b, a.ty)).ptr) }
+            }
+            let lhs = scratch.index_get(0)
+            let rhs = scratch.index_get(1)
+            let out = LilPlace { ty: a.ty, ptr: scratch.index_get(2), alignment: lil_alignment(b.module, a.ty) }
+            for ptr in scratch { lil_instruction(b, try lil_lifetime(b, ptr, true)) }
+            try lil_store(b, LilPlace { ty: a.ty, ptr: lhs, alignment: out.alignment }, a)
+            try lil_store(b, LilPlace { ty: c.ty, ptr: rhs, alignment: out.alignment }, c)
+            try lil_declare(b.module, "keel_str_value_concat", "void", "ptr, ptr, ptr", "")
+            lil_instruction(b, "call void @keel_str_value_concat(ptr " + out.ptr + ", ptr " + lhs + ", ptr " + rhs + ")")
+            let value = try lil_load(b, out)
+            for ptr in scratch { lil_instruction(b, try lil_lifetime(b, ptr, false)) }
+            return Ok(value)
+        }
+    }
     let lhs = try lil_address_of_value(b, a)
     let rhs = try lil_address_of_value(b, c)
     if op == "++" {
@@ -1727,27 +1754,61 @@ fn lil_array_literal(b: LilBody, at: i64, repeat: bool) -> Result[LilValue, Stri
     return Ok(result)
 }
 
-fn lil_pool_array(b: LilBody, at: i64, name: String, ty: String, initializer: i64) -> Result[bool, String] {
-    let m = b.module
-    if !m.options.optimized || b.function_end < 0 || name == "_" ||
-       lil_head(m, initializer) != "ARRAY_LIT" { return Ok(false) }
-    // Pool only locals that are read by value through ARRAY_GET. An update,
-    // alias, escape, or shadowing declaration keeps an independent slot.
-    let mut cursor = lil_next(m, at)
-    while cursor < b.function_end {
+fn lil_array_reads_only(m: LilLowerer, name: String, start: i64, stop: i64) -> bool {
+    let mut cursor = start
+    while cursor < stop {
         if lil_text(m, cursor) == name && !m.nodes.index_get(cursor).quoted {
             if cursor < 4 || lil_head(m, cursor - 2) != "var" ||
                lil_head(m, cursor - 4) != "ARRAY_GET" ||
-               lil_arg(m, cursor - 4, 0) != cursor - 2 { return Ok(false) }
+               lil_arg(m, cursor - 4, 0) != cursor - 2 { return false }
         }
         cursor += 1
     }
+    return true
+}
+
+fn lil_reuse_array_slot(b: LilBody, slots: Vec[LilArraySlot], ty: String) -> Result[LilPlace, String] {
+    let m = b.module
+    let layout = try lil_layout(m, ty, 0)
+    let mut index = 0
+    while index < slots.len() {
+        let slot = slots.index_get(index)
+        let mut live = false
+        for cleanup in b.cleanups { if cleanup.slot == slot.ptr { live = true; break } }
+        if !live {
+            slots.set(index, LilArraySlot { ptr: slot.ptr, size: lil_max(layout.size, slot.size),
+                align: lil_max(layout.align, slot.align) })
+            return Ok(LilPlace { ty: ty, ptr: slot.ptr, alignment: layout.align })
+        }
+        index += 1
+    }
+    let ptr = "%array.slot." + i64_text(lil_fresh(m))
+    slots.push(LilArraySlot { ptr: ptr, size: layout.size, align: layout.align })
+    return Ok(LilPlace { ty: ty, ptr: ptr, alignment: layout.align })
+}
+
+fn lil_pool_array(b: LilBody, at: i64, stop: i64, name: String, ty: String, initializer: i64) -> Result[bool, String] {
+    let m = b.module
+    if b.function_end < 0 || name == "_" || lil_head(m, initializer) != "ARRAY_LIT" { return Ok(false) }
+    // Pool only locals that are read by value through ARRAY_GET. An update,
+    // alias, escape, or shadowing declaration keeps an independent slot.
+    let end = if m.options.optimized { b.function_end } else { stop }
+    if !lil_array_reads_only(m, name, lil_next(m, at), end) { return Ok(false) }
     let info = try lil_array_info(m, ty)
     let element = try lil_type_arg(m, info.align, 4)
     let value = (try lil_array_constant(b, initializer, info, element)) ?? { return Ok(false) }
-    let symbol = lil_constant_array(m, (try lil_type(m, ty)) + " " + value,
-        (try lil_layout(m, element, 0)).align)
-    b.locals.push(LilBinding { name: name, ty: ty, slot: symbol })
+    if m.options.optimized {
+        let symbol = lil_constant_array(m, (try lil_type(m, ty)) + " " + value,
+            (try lil_layout(m, element, 0)).align)
+        b.locals.push(LilBinding { name: name, ty: ty, slot: symbol })
+    } else if let Some(slots) = b.array_slots {
+        let slot = try lil_reuse_array_slot(b, slots, ty)
+        lil_instruction(b, try lil_lifetime(b, slot.ptr, true))
+        try lil_store(b, slot, LilValue { ty: ty, ir: value })
+        b.locals.push(LilBinding { name: name, ty: ty, slot: slot.ptr })
+        b.cleanups.push(LilCleanup { start: 0, end: 0, locals: 0, slot: slot.ptr,
+            instruction: try lil_lifetime(b, slot.ptr, false) })
+    } else { return Ok(false) }
     return Ok(true)
 }
 
@@ -2562,7 +2623,7 @@ fn lil_statement(b: LilBody, at: i64, stop: i64) -> Result[i64, String] {
     if key == "LET" || key == "let" {
         let name = try lil_word(m, at, 0)
         let ty = try lil_type_arg(m, at, 1)
-        if try lil_pool_array(b, at, name, ty, try lil_required(m, at, 2)) { return Ok(next) }
+        if try lil_pool_array(b, at, stop, name, ty, try lil_required(m, at, 2)) { return Ok(next) }
         let value = try lil_operand(b, at, 2)
         if !lil_dead(b) { try lil_bind(b, name, ty, value) }
     } else if key == "UPDATE" || key == "update" || key == "SET" || key == "set" {
@@ -3021,6 +3082,11 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
     defer loops.destroy()
     defer cleanups.destroy()
     defer { unsafe { keel_buf_free(out); keel_buf_free(allocas) } }
+    let arrays = Vec[LilArraySlot].new()
+    defer arrays.destroy()
+    let scratch = Vec[String].new()
+    defer scratch.destroy()
+    let reusable = m.options.target.kind == 1 && !m.options.optimized
     let scope = lil_subprogram(m, name, f.symbol, file, line, false)
     state.push(0)
     let location = if scope >= 0 { lil_location(m, scope, line, column) } else { -1 }
@@ -3031,7 +3097,8 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
     state.push(file)
     let b = LilBody { module: m, out: out, allocas: allocas, locals: locals, loops: loops,
                       cleanups: cleanups, state: state, ty: f.ty, scope: scope, function_end: f.stop,
-                      compact_result: f.compact_result }
+                      compact_result: f.compact_result, array_slots: if reusable { Some(arrays) } else { None },
+                      text_scratch: if reusable { Some(scratch) } else { None } }
     let attach = if scope < 0 { "" } else { " !dbg !" + i64_text(scope) }
     let signature = try lil_signature(m, f, true, false)
     let ret = if f.compact_result { try lil_compact_signature(m, f.ty) } else { try lil_type(m, f.ty) }
@@ -3068,6 +3135,9 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
     lil_line(m.functions, "define " + visibility + ret + " " + lil_symbol(f.symbol) + "(" + signature + ") nounwind" +
              f.attrs + size_attrs + attach + " {")
     lil_line(m.functions, "entry:")
+    for slot in arrays {
+        lil_line(m.functions, "  " + slot.ptr + " = alloca [" + i64_text(slot.size) + " x i8], align " + i64_text(slot.align))
+    }
     buf_push_str(m.functions, buf_as_str(allocas))
     buf_push_str(m.functions, buf_as_str(out))
     lil_line(m.functions, "}\n")

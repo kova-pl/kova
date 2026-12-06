@@ -386,9 +386,12 @@ fn main() -> void {{
         results.add(addresses[0])
     assert len(results) <= 3, results
     check_lifetimes(calls, results)
-    cleanup = re.search(r"^  (%with\.ctx[\w.]*) = alloca \[8 x i64\]", ir, re.M)
-    assert cleanup, "missing aggregate captured by defer"
-    assert not re.search(rf"@llvm.lifetime.\w+\.p0\(ptr {re.escape(cleanup[1])}\)", ir)
+    _, _, loop = function(ir, "keel_fn_verify_loop")
+    arrays = set(re.findall(r"^  (%[\w.]+) = alloca \[8 x i64\]", loop, re.M))
+    captured = arrays.intersection(re.findall(r"call void @keel_ctx_push\(i64 \d+, ptr (%[\w.]+)\)", loop))
+    assert captured, "missing aggregate captured by defer"
+    for slot in captured:
+        assert not re.search(rf"@llvm.lifetime.\w+\.p0\(ptr {re.escape(slot)}\)", loop)
 
     for level in ("-O0", "-O2"):
         output = work / "branches"
