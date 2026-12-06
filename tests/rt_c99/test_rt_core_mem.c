@@ -1033,7 +1033,7 @@ static void test_local_gc_cycles_and_poisoning(void) {
     a->value = 17; b->value = 23; keel_local_gc_set_root(gc, a, &gc_node_trace); keel_mem_set_sanitize(true);
     GcNode* c = alloc_gc_node(gc); GcNode* d = alloc_gc_node(gc); assert(keel_chunk_from_ptr(a) == keel_chunk_from_ptr(d)); const keel_chunk_pool_stats_t warmed = keel_global_chunk_pool_stats();
 #if defined(__APPLE__) || defined(__linux__)
-    const mach_vm_size_t warmed_rss = resident_bytes();
+    const uint64_t warmed_rss = resident_bytes();
 #endif
     for (unsigned i = 0; i < cycles; ++i) {
         c->next = d; d->next = c; keel_local_gc_collect(gc); assert(keel_local_gc_get_root(gc) == a && a->next == b && b->next == a && a->value == 17 && b->value == 23);
