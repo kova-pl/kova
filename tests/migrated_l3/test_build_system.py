@@ -68,6 +68,16 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
+def discard_cached_checkout(path: Path) -> None:
+    if os.name == "nt":
+        # The package cache seals its files, and Windows requires clearing
+        # the read-only attribute before unlinking them.
+        for entry in path.rglob("*"):
+            if entry.is_file():
+                entry.chmod(0o644)
+    shutil.rmtree(path)
+
+
 class Case(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="keel-build-py-")
@@ -341,7 +351,7 @@ class GitFetchTests(Case):
         self.git("-C", str(self.worktree), "add", ".")
         self.git("-C", str(self.worktree), "-c", "commit.gpgsign=false", "commit", "-qm", "second")
         self.git("-C", str(self.worktree), "push", "-q", str(self.remote), "main")
-        shutil.rmtree(checkout)
+        discard_cached_checkout(checkout)
         self.ok(["fetch", self.app])
         self.assertEqual(read(self.app / "keel.lock"), initial)
         self.ok(["fetch", self.app, "--update"])
@@ -390,7 +400,7 @@ class GitFetchTests(Case):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(read(self.app / "keel.lock"), updated)
         checkout = self.work / "global-cache" / "p" / first["hash"][7:9] / first["hash"][7:]
-        shutil.rmtree(checkout)
+        discard_cached_checkout(checkout)
         result = self.invoke(["fetch", self.app, "--offline"])
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(read(self.app / "keel.lock"), updated)
