@@ -710,7 +710,7 @@ set(_keel_kova_exe "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
-    target_link_libraries(keelc-seed-boot PRIVATE keel_codegen)
+    target_link_libraries(keelc-seed-boot PRIVATE keel_codegen keel_llvm_bridge)
     keel_enable_warnings(keelc-seed-boot)
     keel_apply_rpath(keelc-seed-boot)
 
