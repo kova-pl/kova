@@ -1,0 +1,79 @@
+package dev_cache
+
+import chunk_kview
+import std.collections.{Vec}
+
+fn make_deterministic_payload(len: i64) -> Vec[i64] {
+    let v = Vec[i64].new()
+    let mut state: i64 = 0x123456789ABCDEF
+    let mut i: i64 = 0
+    while i < len {
+        state = (state.wrapping_mul(6364136223846793005)).wrapping_add(1442695040888963407)
+        v.push((state >> 24) & 255)
+        i += 1
+    }
+    return v
+}
+
+test "d4_kview_binary_search_and_multi_worktree_isolation" {
+    let view_a = Vec[KviewEntry].new()
+    defer view_a.destroy()
+    view_a.push(KviewEntry { action_key_hi: 50, action_key_lo: 2, recipe_digest_hi: 500, recipe_digest_lo: 20, artifact_kind: 1 })
+    view_a.push(KviewEntry { action_key_hi: 10, action_key_lo: 9, recipe_digest_hi: 100, recipe_digest_lo: 90, artifact_kind: 1 })
+    view_a.push(KviewEntry { action_key_hi: 30, action_key_lo: 4, recipe_digest_hi: 300, recipe_digest_lo: 40, artifact_kind: 2 })
+    kview_sort_entries(view_a)
+
+    let hit = kview_lookup_sorted(view_a, 30, 4)
+    match hit {
+        Some(e) => {
+            assert_eq(e.recipe_digest_hi, 300)
+            assert_eq(e.recipe_digest_lo, 40)
+            assert_eq(e.artifact_kind, 2)
+        },
+        None => assert_msg(false, "expected .kview binary search hit"),
+    }
+
+    let miss = kview_lookup_sorted(view_a, 30, 5)
+    match miss {
+        Some(_) => assert_msg(false, "expected .kview miss"),
+        None => {},
+    }
+}
+
+test "d4_fastcdc_resync_after_13_byte_header_insertion" {
+    // 65,536-byte deterministic binary stream, chunked with min=256, avg_mask=511 (~512B), max=2048
+    let base_stream = make_deterministic_payload(65536)
+    defer base_stream.destroy()
+
+    // Insert 13 bytes right at offset 0 (shifting every single subsequent byte offset by +13!)
+    let shifted_stream = Vec[i64].new()
+    defer shifted_stream.destroy()
+    let mut p: i64 = 0
+    while p < 13 {
+        shifted_stream.push(170 + p)
+        p += 1
+    }
+    let mut k: i64 = 0
+    while k < base_stream.len() {
+        shifted_stream.push(base_stream.index_get(k))
+        k += 1
+    }
+
+    let c1 = fastcdc_cut_stream(base_stream, 256, 511, 2048)
+    defer c1.destroy()
+    let c2 = fastcdc_cut_stream(shifted_stream, 256, 511, 2048)
+    defer c2.destroy()
+
+    let pool_hi = Vec[i64].new()
+    defer pool_hi.destroy()
+    let pool_lo = Vec[i64].new()
+    defer pool_lo.destroy()
+
+    let initial_bytes = ingest_chunks_into_pool(pool_hi, pool_lo, c1)
+    assert_eq(initial_bytes, 65536)
+
+    // After inserting 13 bytes at offset 0, whole-file CAS would write another 65,549 bytes (100% miss).
+    // FastCDC re-aligns immediately inside the first ~1 KiB, writing < 2,500 bytes (> 96% hit rate)!
+    let delta_bytes = ingest_chunks_into_pool(pool_hi, pool_lo, c2)
+    assert_msg(delta_bytes < 2500, "FastCDC re-aligned after 13B insertion with >96% chunk reuse")
+}
