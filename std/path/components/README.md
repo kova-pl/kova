@@ -1,11 +1,11 @@
-# Kovar Path Components
+# Kova Path Components
 
-`std.path.components` implements pure lexical path processing for Kovar. It
-never reads metadata, resolves links, polls the host separator, or touches the
-filesystem. Every operation is deterministic from its input text and explicit
-`PathStyle`.
+`std.path.components` implements pure lexical path processing for
+[Kova](https://github.com/kova-pl/kova). It never reads metadata, resolves
+links, polls the host separator, or touches the filesystem. Every operation is
+deterministic from its input text and explicit `PathStyle`.
 
-The public source is named `components.kova` in the Kovar tree. The checked-in
+The public source is named `components.kova` in the Kova tree. The checked-in
 bridge alias is `components.keel` so the current compiler can compile it while
 the `.kova` toolchain is being brought up.
 
