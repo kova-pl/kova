@@ -6,6 +6,7 @@ import driver_main
 import host_platform_services
 import driver_fmt_lint
 import std.collections.{HashMap, Vec}
+import std.crypto.{random_hex}
 import std.process.{Cmd}
 import std.text.{starts_with, split_vec, to_lower, find_byte_offset}
 
@@ -20,8 +21,7 @@ fn host_init_name(directory: String) -> String {
         buf_push_byte(buffer, if letter || digit || c == 95 { c } else { 95 })
     }
     let package_name = buf_as_str(buffer) + ""
-    let first = str_at(package_name, 0)
-    return if package_name == "" || (first >= 48 && first <= 57) { "keel_app" } else { package_name }
+    return if build_name_valid(package_name) { package_name } else { "keel_app" }
 }
 
 extern "C" fn fwrite(data: i64, width: i64, count: i64, stream: i64) -> i64
@@ -40,6 +40,16 @@ fn host_init_publish(path: String, text: String) -> Result[void, String] {
         return Err("cannot write " + path)
     }
     return Ok(void)
+}
+
+fn host_init_fingerprint(name: String) -> Result[String, String] {
+    let random = random_hex(4) catch { return Err("cannot generate package fingerprint") }
+    let mut identity: u64 = 0
+    for i in 0..str_len(random) {
+        identity = (identity << 4) | builtin.lossy_to[u64](build_hex_digit(str_at(random, i)))
+    }
+    if identity == 0 { identity = 2654435769 }
+    return Ok(hps_fingerprint((identity << 32) | manifest_name_checksum(name)))
 }
 
 fn host_init_project(args: Vec[String]) -> Result[void, String] {
@@ -68,8 +78,9 @@ fn host_init_project(args: Vec[String]) -> Result[void, String] {
     } else {
         "pub fn main() -> i64 {\n    println(\"Hello from " + name + "!\")\n    return 0\n}\n"
     }
+    let fingerprint = try host_init_fingerprint(name)
     let manifest = "{\n    name: " + bmeta_quote(name) + ",\n    version: \"0.1.0\",\n" +
-        "    keel: \"0.2.0\",\n    paths: [\"src\", \"keel.mod\"],\n    capabilities: [],\n}\n"
+        "    fingerprint: " + fingerprint + ",\n    keel: \"0.2.0\",\n    paths: [\"src\", \"keel.mod\"],\n    capabilities: [],\n}\n"
     let files = [source, "tests/main_test.keel", "keel.mod"]
     let contents = ["package " + name + "\n\n" + body,
         "test \"arithmetic\" {\n    assert_eq(2 + 2, 4)\n}\n", manifest]
