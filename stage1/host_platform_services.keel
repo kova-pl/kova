@@ -454,44 +454,9 @@ fn hps_add(values: Vec[String], value: String) {
     if !hps_has(values, value) { values.push(value) }
 }
 
-fn hps_children_posix(path: String) -> Vec[String] {
-    let parent = path_dirname(path)
-    let fs = unsafe { keel_fs_os_open(parent) }
-    if fs == 0 { return Vec[String].new() }
-    defer { unsafe { keel_fs_os_destroy(fs) } }
-    let raw = unsafe { keel_fs_os_read_dir(fs, if parent == path { "." } else { path_basename(path) }) }
-    return split_vec(raw, "\n")
-}
-
-@cfg(target_os: "macos")
-fn hps_children(path: String) -> Vec[String] { return hps_children_posix(path) }
-@cfg(target_os: "linux")
-fn hps_children(path: String) -> Vec[String] { return hps_children_posix(path) }
-@cfg(target_os: "windows")
 fn hps_children(path: String) -> Vec[String] {
     let names = Vec[String].new()
-    // WIN32_FIND_DATAA contains cFileName at byte 44.
-    let data = Bytes.with_capacity(320) catch { return names }
-    defer data.destroy()
-    let search = unsafe { FindFirstFileA(path_join(path, "*"), data.as_mut_ptr()) }
-    if search == -1 { return names }
-    defer { let _closed = unsafe { FindClose(search) } }
-    data.set_len(320)
-    while true {
-        let buffer = buf_new()
-        defer { unsafe { keel_buf_free(buffer) } }
-        let mut i = 44
-        while i < 304 {
-            let byte = data.at(i) ?? { 0 }
-            if byte == 0 { break }
-            buf_push_byte(buffer, builtin.to[i64](byte))
-            i += 1
-        }
-        let name = buf_as_str(buffer) + ""
-        if name != "." && name != ".." { names.push(name) }
-        if unsafe { FindNextFileA(search, data.as_mut_ptr()) } == 0 { break }
-    }
-    names.sort_by(|a: String, b: String| { return build_less(a, b) })
+    hps_list_names(path, names) catch { names.clear() }
     return names
 }
 
@@ -838,12 +803,8 @@ fn hps_tidy_alias(state: HpsTidyLock, alias: String, package: String) {
     state.aliases.push(ManifestEntry { name: alias, value: package })
 }
 
-@cfg(target_os: "macos")
-fn hps_tidy_digest(root: String) -> Result[String, String] { return fetch_tree_digest(root, false) }
-@cfg(target_os: "linux")
-fn hps_tidy_digest(root: String) -> Result[String, String] { return fetch_tree_digest(root, false) }
-@cfg(target_os: "windows")
 fn hps_tidy_digest(root: String) -> Result[String, String] {
+    if host_os() != "windows" { return fetch_tree_digest(root, false) }
     let fs = try BuildCacheFs.open(root)
     defer fs.destroy()
     let paths = Vec[String].new()

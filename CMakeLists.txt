@@ -295,13 +295,20 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_tls_dyn.c
     src/runtime/rt_http_tls.c
     src/runtime/rt_fs.c
+    src/runtime/rt_host_os.c
     src/runtime/rt_os_crypto.c
     src/runtime/rt_debug.c
     src/runtime/rt_sql.c
 )
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
-add_library(keel_rt_compact_objects OBJECT src/runtime/keel_rt.c src/runtime/rt_debug.c)
+add_library(keel_rt_compact_objects OBJECT
+    src/runtime/keel_rt.c src/runtime/rt_debug.c src/runtime/rt_host_os.c)
+if(MSVC)
+    set_source_files_properties(src/runtime/rt_host_os.c PROPERTIES COMPILE_OPTIONS "/W3")
+else()
+    set_source_files_properties(src/runtime/rt_host_os.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
+endif()
 target_compile_definitions(keel_rt_compact_objects PRIVATE KEEL_RT_COMPACT=1)
 add_library(keel_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
 add_library(keel_rt_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)

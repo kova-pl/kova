@@ -1,7 +1,6 @@
 package keelc_stage1
 
 import runtime_abi
-import platform_errno
 import driver_stdio
 import build_cas
 import build_dag
@@ -9,35 +8,19 @@ import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.text.{split_vec, replace_all}
 
-extern "C" fn access(path: String, mode: i32) -> i32
-extern "C" fn _access(path: String, mode: i32) -> i32
 extern "C" fn calloc(count: i64, width: i64) -> i64
 extern "C" fn free(ptr: i64)
 extern "C" fn keel_buf_data_address(buffer: i64) -> i64
 extern "C" fn fopen(path: String, mode: String) -> i64
 extern "C" fn fclose(file: i64) -> i32
 extern "C" fn fputs(text: String, file: i64) -> i32
-extern "C" fn realpath(path: String, resolved: i64) -> i64
-extern "C" fn CreateFileA(name: String, access: u32, share: u32, security: i64,
-    disposition: u32, flags: u32, template_file: i64) -> i64
-extern "C" fn CloseHandle(handle: i64) -> i32
-extern "C" fn GetFinalPathNameByHandleA(handle: i64, buffer: *mut u8, length: u32, flags: u32) -> u32
-extern "C" fn FindFirstFileA(pattern: String, data: *mut u8) -> i64
-extern "C" fn FindNextFileA(search: i64, data: *mut u8) -> i32
-extern "C" fn FindClose(search: i64) -> i32
+extern "C" fn keel_rt_host_environ() -> i64
+extern "C" fn keel_rt_host_spawn(path: String, cwd: String, argv: i64, envp: i64) -> i64
+extern "C" fn keel_rt_host_executable_access(path: String) -> i32
+extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
 
-
-@cfg(target_os: "macos")
-pub fn host_os() -> String { return "macos" }
-@cfg(target_os: "linux")
-pub fn host_os() -> String { return "linux" }
-@cfg(target_os: "windows")
-pub fn host_os() -> String { return "windows" }
-
-@cfg(target_arch: "aarch64")
-pub fn host_arch() -> String { return "aarch64" }
-@cfg(target_arch: "x86_64")
-pub fn host_arch() -> String { return "x86_64" }
+pub fn host_os() -> String { return unsafe { keel_rt_host_os() } }
+pub fn host_arch() -> String { return unsafe { keel_rt_host_arch() } }
 
 pub fn host_executable_suffix() -> String {
     return if host_os() == "windows" { ".exe" } else { "" }
@@ -47,47 +30,7 @@ fn hps_path(path: String) -> String {
     return if host_os() == "windows" { replace_all(path, "\\", "/") } else { path }
 }
 
-fn hps_c_text(address: i64) -> String {
-    if address == 0 { return "" }
-    let out = buf_new()
-    defer { unsafe { keel_buf_free(out) } }
-    let mut i = 0
-    while true {
-        let byte = unsafe { ptr_load[u8](address, i) }
-        if byte == 0 { break }
-        buf_push_byte(out, builtin.to[i64](byte))
-        i += 1
-    }
-    return buf_as_str(out) + ""
-}
-
-fn hps_real_posix(path: String) -> String {
-    let result = unsafe { realpath(path, 0) }
-    if result == 0 { return "" }
-    defer { unsafe { free(result) } }
-    return hps_c_text(result)
-}
-
-@cfg(target_os: "macos")
-fn hps_real(path: String) -> String { return hps_real_posix(path) }
-@cfg(target_os: "linux")
-fn hps_real(path: String) -> String { return hps_real_posix(path) }
-@cfg(target_os: "windows")
-fn hps_real(path: String) -> String {
-    // FILE_FLAG_BACKUP_SEMANTICS allows directory handles as well as files.
-    let handle = unsafe { CreateFileA(path, 0, 7, 0, 3, 33554432, 0) }
-    if handle == -1 { return "" }
-    defer { let _closed = unsafe { CloseHandle(handle) } }
-    let data = Bytes.with_capacity(32768) catch { return "" }
-    defer data.destroy()
-    let length = builtin.to[i64](unsafe { GetFinalPathNameByHandleA(handle, data.as_mut_ptr(), 32768, 0) })
-    if length <= 0 || length >= 32768 { return "" }
-    data.set_len(length)
-    let text = hps_path(data.to_str() catch { return "" })
-    if str_starts_with(text, "//?/UNC/") { return "//" + str_slice(text, 8, text.len) }
-    if str_starts_with(text, "//?/") { return str_slice(text, 4, text.len) }
-    return text
-}
+fn hps_real(path: String) -> String { return unsafe { keel_rt_host_realpath(path) } }
 
 fn hps_absolute_path(path: String) -> bool {
     if host_os() == "windows" { return has_drive_root(path) || str_starts_with(path, "//") }
@@ -178,54 +121,6 @@ pub fn host_valid_test_seed(seed: String) -> i64 {
     return if hps_unsigned(seed).is_some() { 1 } else { 0 }
 }
 
-extern "C" fn fork() -> i32
-extern "C" fn waitpid(pid: i32, status: i64, options: i32) -> i32
-extern "C" fn execve(path: i64, argv: i64, envp: i64) -> i32
-extern "C" fn chdir(path: i64) -> i32
-extern "C" fn _exit(code: i32)
-extern "C" fn _NSGetEnviron() -> i64
-extern "C" fn dlsym(handle: i64, name: String) -> i64
-extern "C" fn _get_environ(result: i64) -> i32
-extern "C" fn _chdir(path: String) -> i32
-extern "C" fn _spawnve(mode: i32, path: String, argv: i64, envp: i64) -> i64
-extern "C" fn pipe(fds: *mut u8) -> i32
-extern "C" fn close(fd: i32) -> i32
-extern "C" fn __fcntl(fd: i32, command: i32, value: i64) -> i32
-extern "C" fn fcntl(fd: i32, command: i32, value: i32) -> i32
-
-@cfg(target_os: "macos")
-fn hps_close_on_exec(fd: i32) -> bool { return unsafe { __fcntl(fd, 2, 1) } == 0 }
-@cfg(target_os: "linux")
-fn hps_close_on_exec(fd: i32) -> bool { return unsafe { fcntl(fd, 2, 1) } == 0 }
-@cfg(target_os: "windows")
-fn hps_close_on_exec(fd: i32) -> bool { return false }
-
-@cfg(target_os: "macos")
-fn hps_environ() -> i64 {
-    let slot = unsafe { _NSGetEnviron() }
-    return if slot == 0 { 0 } else { unsafe { ptr_load[i64](slot, 0) } }
-}
-@cfg(target_os: "linux")
-fn hps_environ() -> i64 {
-    let slot = unsafe { dlsym(0, "environ") }
-    return if slot == 0 { 0 } else { unsafe { ptr_load[i64](slot, 0) } }
-}
-@cfg(target_os: "windows")
-fn hps_environ() -> i64 {
-    let slot = unsafe { calloc(1, 8) }
-    if slot == 0 { return 0 }
-    defer { unsafe { free(slot) } }
-    if unsafe { _get_environ(slot) } != 0 { return 0 }
-    return unsafe { ptr_load[i64](slot, 0) }
-}
-
-@cfg(target_os: "macos")
-fn hps_errno() -> i64 { return builtin.to[i64](unsafe { *__error() }) }
-@cfg(target_os: "linux")
-fn hps_errno() -> i64 { return builtin.to[i64](unsafe { *__errno_location() }) }
-@cfg(target_os: "windows")
-fn hps_errno() -> i64 { return 0 }
-
 struct HpsEnvironment { name: String, value: String, }
 
 fn hps_c_string(text: String, storage: Vec[i64]) -> i64 {
@@ -241,14 +136,16 @@ fn hps_env_key_matches(entry: i64, key: String) -> bool {
         let byte = builtin.to[i64](unsafe { ptr_load[u8](entry, i) })
         let expected = str_at(key, i)
         if byte == 0 { return false }
-        if byte != expected && (host_os() != "windows" || byte - 32 != expected || byte < 97 || byte > 122) { return false }
+        let actual = if host_os() == "windows" && byte >= 65 && byte <= 90 { byte + 32 } else { byte }
+        let wanted = if host_os() == "windows" && expected >= 65 && expected <= 90 { expected + 32 } else { expected }
+        if actual != wanted { return false }
         i += 1
     }
     return unsafe { ptr_load[u8](entry, i) } == 61
 }
 
 fn hps_child_env(changes: Vec[HpsEnvironment], storage: Vec[i64]) -> i64 {
-    let inherited = hps_environ()
+    let inherited = unsafe { keel_rt_host_environ() }
     if inherited == 0 { return 0 }
     let mut size = 0
     while unsafe { ptr_load[i64](inherited, size) } != 0 { size += 1 }
@@ -275,7 +172,7 @@ fn hps_child_env(changes: Vec[HpsEnvironment], storage: Vec[i64]) -> i64 {
     return result
 }
 
-// The Windows CRT joins these slots before starting the child.
+// Windows takes a command line using the CRT argument quoting rules.
 fn hps_windows_argument(text: String) -> String {
     let out = buf_new()
     defer { unsafe { keel_buf_free(out) } }
@@ -299,72 +196,6 @@ fn hps_windows_argument(text: String) -> String {
     }
     buf_push_byte(out, 34)
     return buf_as_str(out) + ""
-}
-
-@cfg(target_os: "macos")
-fn hps_spawn(path: String, cwd: String, argv: i64, envp: i64) -> i64 {
-    return hps_spawn_and_wait(path, cwd, argv, envp)
-}
-@cfg(target_os: "linux")
-fn hps_spawn(path: String, cwd: String, argv: i64, envp: i64) -> i64 {
-    return hps_spawn_and_wait(path, cwd, argv, envp)
-}
-@cfg(target_os: "windows")
-fn hps_spawn(path: String, cwd: String, argv: i64, envp: i64) -> i64 {
-    if cwd == "" { return unsafe { _spawnve(0, path, argv, envp) } }
-    let previous = hps_real(".")
-    if previous == "" || unsafe { _chdir(cwd) } != 0 { return -1 }
-    defer { let _restored = unsafe { _chdir(previous) } }
-    return unsafe { _spawnve(0, path, argv, envp) }
-}
-
-fn hps_spawn_and_wait(path: String, cwd: String, argv: i64, envp: i64) -> i64 {
-    let status = unsafe { calloc(1, 4) }
-    if status == 0 { return -1 }
-    defer { unsafe { free(status) } }
-    let storage = Vec[i64].new()
-    defer {
-        for buffer in storage { unsafe { keel_buf_free(buffer) } }
-        storage.destroy()
-    }
-    let program = hps_c_string(path, storage)
-    let directory = if cwd == "" { 0 } else { hps_c_string(cwd, storage) }
-    let failure = Bytes.with_capacity(8) catch { return -1 }
-    defer failure.destroy()
-    failure.set_len(8)
-    if unsafe { pipe(failure.as_mut_ptr()) } != 0 { return -1 }
-    let address = builtin.lossy_to[i64](builtin.addr(failure.as_mut_ptr()))
-    let read_end = unsafe { ptr_load[i32](address, 0) }
-    let write_end = unsafe { ptr_load[i32](address, 1) }
-    defer { let _closed = unsafe { close(read_end) } }
-    if !hps_close_on_exec(read_end) || !hps_close_on_exec(write_end) {
-        let _closed = unsafe { close(write_end) }
-        return -1
-    }
-    let _flushed = unsafe { fflush(0) }
-    let child = unsafe { fork() }
-    if child == 0 {
-        // Only async-signal-safe native operations run between fork and exec.
-        if directory == 0 || unsafe { chdir(directory) } == 0 {
-            let _replaced = unsafe { execve(program, argv, envp) }
-        }
-        let _reported = unsafe { write(write_end, "!", 1) }
-        unsafe { _exit(126) }
-        return 126
-    }
-    let _closed = unsafe { close(write_end) }
-    if child < 0 { return -1 }
-    while unsafe { waitpid(child, status, 0) } < 0 {
-        if hps_errno() != 4 { return -1 }
-    }
-    while true {
-        let count = unsafe { read(read_end, failure.as_mut_ptr(), 1) }
-        if count == 0 { break }
-        if count != -1 || hps_errno() != 4 { return -1 }
-    }
-    let word = builtin.to[i64](unsafe { ptr_load[i32](status, 0) })
-    let signal = word & 127
-    return if signal == 0 { (word >> 8) & 255 } else { 128 + signal }
 }
 
 fn hps_run(path: String, cwd: String, args: Vec[String], env: Vec[HpsEnvironment]) -> i64 {
@@ -392,7 +223,7 @@ fn hps_run(path: String, cwd: String, args: Vec[String], env: Vec[HpsEnvironment
     let envp = hps_child_env(env, storage)
     if envp == 0 { return -1 }
     defer { unsafe { free(envp) } }
-    return hps_spawn(program, cwd, argv, envp)
+    return unsafe { keel_rt_host_spawn(program, cwd, argv, envp) }
 }
 
 fn hps_argv(start: i64) -> Vec[String] {
@@ -449,16 +280,9 @@ pub fn host_run_test(path: String, cwd: String, sim: i64, seed: String, shrink: 
     return hps_program_status(executable, hps_run(executable, cwd, args, env))
 }
 
-@cfg(target_os: "macos")
-fn hps_executable_access(path: String) -> bool { return unsafe { access(path, 1) } == 0 }
-@cfg(target_os: "linux")
-fn hps_executable_access(path: String) -> bool { return unsafe { access(path, 1) } == 0 }
-@cfg(target_os: "windows")
-fn hps_executable_access(path: String) -> bool { return unsafe { _access(path, 0) } == 0 }
-
 fn hps_executable(path: String) -> String {
     let real = hps_real(path)
-    if real == "" || !hps_executable_access(real) { return "" }
+    if real == "" || unsafe { keel_rt_host_executable_access(real) } != 0 { return "" }
     let fs = unsafe { keel_fs_os_open(path_dirname(real)) }
     if fs == 0 { return "" }
     defer { unsafe { keel_fs_os_destroy(fs) } }
@@ -610,8 +434,6 @@ pub fn host_overlay_read(handle: i64, path: String) -> String {
 extern "C" fn keel_signal_watch_shutdown() -> i64
 extern "C" fn keel_signal_wait_current(watcher: i64, deadline: i64) -> i64
 extern "C" fn keel_signal_close(watcher: i64)
-extern "C" fn stat(path: String, info: *mut u8) -> i32
-extern "C" fn GetFileAttributesExA(path: String, level: i32, info: *mut u8) -> i32
 
 pub fn host_watch_signals() -> i64 { return unsafe { keel_signal_watch_shutdown() } }
 
@@ -624,34 +446,7 @@ pub fn host_watch_close(watcher: i64) {
     if watcher >= 0 { unsafe { keel_signal_close(watcher) } }
 }
 
-fn hps_posix_stamp(path: String, modified_offset: i64) -> i64 {
-    let info = Bytes.owned_with_capacity(256) catch { return 0 }
-    defer info.destroy()
-    if unsafe { stat(path, info.as_mut_ptr()) } != 0 { return 0 }
-    let pos = builtin.lossy_to[i64](builtin.addr(info.as_mut_ptr())) + modified_offset
-    let seconds = unsafe { ptr_load[i64](pos, 0) }
-    let nanos = unsafe { ptr_load[i64](pos, 1) }
-    return seconds.wrapping_mul(1000000000).wrapping_add(nanos)
-}
-
-@cfg(target_os: "macos", target_arch: "aarch64")
-pub fn host_file_stamp(path: String) -> i64 { return hps_posix_stamp(path, 48) }
-@cfg(target_os: "macos", target_arch: "x86_64")
-pub fn host_file_stamp(path: String) -> i64 { return hps_posix_stamp(path, 40) }
-@cfg(target_os: "linux")
-pub fn host_file_stamp(path: String) -> i64 { return hps_posix_stamp(path, 88) }
-@cfg(target_os: "windows")
-pub fn host_file_stamp(path: String) -> i64 {
-    let info = Bytes.owned_with_capacity(36) catch { return 0 }
-    defer info.destroy()
-    if unsafe { GetFileAttributesExA(path, 0, info.as_mut_ptr()) } == 0 { return 0 }
-    // WIN32_FILE_ATTRIBUTE_DATA.ftLastWriteTime is the FILETIME at byte 20.
-    let address = builtin.lossy_to[i64](builtin.addr(info.as_mut_ptr())) + 20
-    let low = builtin.to[u64](unsafe { ptr_load[u32](address, 0) })
-    let high = builtin.to[u64](unsafe { ptr_load[u32](address, 1) })
-    return ((high << 32) | low).bitcast[i64]()
-}
-
+pub fn host_file_stamp(path: String) -> i64 { return unsafe { keel_rt_host_file_stamp(path) } }
 
 fn hps_regular(path: String) -> bool {
     let fs = unsafe { keel_fs_os_open(path_dirname(path)) }
@@ -680,5 +475,24 @@ pub fn driver_tool_write(path: String, text: String) -> Result[void, String] {
     if unsafe { keel_fs_os_write_atomic(fs, path_basename(path), text) } != 0 {
         return Err("cannot replace `" + path + "`")
     }
+    return Ok(void)
+}
+
+// Enumerate plain names without the newline-delimited filesystem ABI.
+fn hps_list_names(path: String, names: Vec[String]) -> Result[void, String] {
+    let directory = unsafe { keel_rt_host_dir_open(path) }
+    if directory == 0 { return Err("cannot enumerate " + path) }
+    defer { unsafe { keel_rt_host_dir_close(directory) } }
+    let result = Bytes.with_capacity(8) catch { return Err("cannot allocate directory cursor") }
+    defer result.destroy()
+    let kind = unsafe { builtin.ptr_cast[*mut i64](result.as_mut_ptr()) }
+    while true {
+        let name = unsafe { keel_rt_host_dir_next(directory, kind) }
+        let status = unsafe { *kind }
+        if status < 0 { return Err("cannot enumerate " + path) }
+        if status == 0 { break }
+        if name != "." && name != ".." { names.push(name) }
+    }
+    names.sort_by(|a: String, b: String| { return build_less(a, b) })
     return Ok(void)
 }

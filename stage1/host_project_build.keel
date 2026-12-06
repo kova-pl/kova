@@ -1,6 +1,7 @@
 package keelc_stage1
 
 import runtime_abi
+import host_platform
 import build_engine
 import build_fetch
 import build_script
@@ -40,16 +41,8 @@ struct HpbDependencyState {
 }
 struct HpbLink { objects: Vec[String], libraries: Vec[String], }
 
-@cfg(target_os: "macos")
-fn hpb_os() -> String { return "macos" }
-@cfg(target_os: "linux")
-fn hpb_os() -> String { return "linux" }
-@cfg(target_os: "windows")
-fn hpb_os() -> String { return "windows" }
-@cfg(target_arch: "aarch64")
-fn hpb_arch() -> String { return "aarch64" }
-@cfg(target_arch: "x86_64")
-fn hpb_arch() -> String { return "x86_64" }
+fn hpb_os() -> String { return unsafe { keel_rt_host_os() } }
+fn hpb_arch() -> String { return unsafe { keel_rt_host_arch() } }
 
 fn hpb_host_target() -> String {
     let os = hpb_os()
@@ -84,7 +77,7 @@ fn hpb_absolute(base: String, path: String) -> String {
 }
 
 fn hpb_real(path: String) -> String {
-    return hpb_slashes(unsafe { keel_path_realpath(path) })
+    return unsafe { keel_rt_host_realpath(path) }
 }
 
 // Canonicalize existing ancestors of virtual paths while preserving missing suffixes.
@@ -100,17 +93,7 @@ fn hpb_weak_path(path: String) -> String {
     return path_join(base, leaf)
 }
 
-@cfg(target_os: "macos")
-fn hpb_is_file(path: String) -> bool { return hpb_posix_file(path) }
-@cfg(target_os: "linux")
-fn hpb_is_file(path: String) -> bool { return hpb_posix_file(path) }
-@cfg(target_os: "windows")
 fn hpb_is_file(path: String) -> bool {
-    let attributes = unsafe { GetFileAttributesA(path) }
-    return attributes != 0xffffffff && (attributes & 16) == 0
-}
-
-fn hpb_posix_file(path: String) -> bool {
     let real = hpb_real(path)
     if real == "" { return false }
     let parent = BuildCacheFs.open(path_dirname(real)) catch { return false }
@@ -118,17 +101,7 @@ fn hpb_posix_file(path: String) -> bool {
     return parent.is_file(path_basename(real))
 }
 
-@cfg(target_os: "macos")
-fn hpb_is_dir(path: String) -> bool { return hpb_posix_dir(path) }
-@cfg(target_os: "linux")
-fn hpb_is_dir(path: String) -> bool { return hpb_posix_dir(path) }
-@cfg(target_os: "windows")
 fn hpb_is_dir(path: String) -> bool {
-    let attributes = unsafe { GetFileAttributesA(path) }
-    return attributes != 0xffffffff && (attributes & 16) != 0
-}
-
-fn hpb_posix_dir(path: String) -> bool {
     let real = hpb_real(path)
     if real == "" { return false }
     let fs = BuildCacheFs.open(real) catch { return false }
@@ -136,15 +109,7 @@ fn hpb_posix_dir(path: String) -> bool {
     return true
 }
 
-@cfg(target_os: "macos")
 fn hpb_is_link(path: String) -> bool { return hpb_real(path) != path }
-@cfg(target_os: "linux")
-fn hpb_is_link(path: String) -> bool { return hpb_real(path) != path }
-@cfg(target_os: "windows")
-fn hpb_is_link(path: String) -> bool {
-    let attributes = unsafe { GetFileAttributesA(path) }
-    return attributes != 0xffffffff && (attributes & 1024) != 0
-}
 
 fn hpb_open_parent(path: String) -> Result[BuildCacheFs, String] {
     let fs = BuildCacheFs.open(path_dirname(path)) catch { return Err("cannot open directory for " + path) }
@@ -220,19 +185,13 @@ fn hpb_list(path: String) -> Result[Vec[String], String] {
     return hpb_list_directory(hpb_real(path))
 }
 
-@cfg(target_os: "macos")
-fn hpb_list_directory(path: String) -> Result[Vec[String], String] { return hpb_list_posix(path) }
-@cfg(target_os: "linux")
-fn hpb_list_directory(path: String) -> Result[Vec[String], String] { return hpb_list_posix(path) }
-@cfg(target_os: "windows")
 fn hpb_list_directory(path: String) -> Result[Vec[String], String] {
-    return hpb_list_windows(path)
-}
-
-fn hpb_list_posix(path: String) -> Result[Vec[String], String] {
-    let fs = try hpb_open_parent(path)
-    defer fs.destroy()
-    return Ok(hpb_lines(unsafe { keel_fs_os_read_dir(fs.handle, path_basename(path)) }))
+    let names = Vec[String].new()
+    let mut success = false
+    defer { if !success { names.destroy() } }
+    try hps_list_names(path, names)
+    success = true
+    return Ok(names)
 }
 
 fn hpb_contains(items: Vec[String], value: String) -> bool {
@@ -934,75 +893,13 @@ fn hpb_run(args: Vec[String], root: String, show_stdout: bool) -> Result[String,
     return Ok(contents)
 }
 
-@cfg(target_os: "macos")
-extern "C" fn access(path: String, mode: i32) -> i32
-@cfg(target_os: "linux")
-extern "C" fn access(path: String, mode: i32) -> i32
-@cfg(target_os: "macos")
-extern "C" fn chmod(path: String, mode: u16) -> i32
-@cfg(target_os: "linux")
-extern "C" fn chmod(path: String, mode: u32) -> i32
+extern "C" fn keel_rt_host_copy_executable(source: String, destination: String) -> i32
 
-@cfg(target_os: "macos")
 fn hpb_copy_mode(source: String, destination: String) -> Result[void, String] {
-    if unsafe { access(source, 1) } == 0 && unsafe { chmod(destination, 493) } != 0 {
+    if unsafe { keel_rt_host_copy_executable(source, destination) } != 0 {
         return Err("cannot set executable mode on " + destination)
     }
     return Ok(void)
-}
-@cfg(target_os: "linux")
-fn hpb_copy_mode(source: String, destination: String) -> Result[void, String] {
-    if unsafe { access(source, 1) } == 0 && unsafe { chmod(destination, 493) } != 0 {
-        return Err("cannot set executable mode on " + destination)
-    }
-    return Ok(void)
-}
-@cfg(target_os: "windows")
-fn hpb_copy_mode(source: String, destination: String) -> Result[void, String] { return Ok(void) }
-
-@cfg(target_os: "windows")
-extern "C" fn FindFirstFileA(pattern: String, data: *mut u8) -> i64
-@cfg(target_os: "windows")
-extern "C" fn FindNextFileA(search: i64, data: *mut u8) -> i32
-@cfg(target_os: "windows")
-extern "C" fn FindClose(search: i64) -> i32
-@cfg(target_os: "windows")
-extern "C" fn GetLastError() -> u32
-
-@cfg(target_os: "windows")
-fn hpb_list_windows(path: String) -> Result[Vec[String], String] {
-    // WIN32_FIND_DATAA contains the filename at byte 44 followed by MAX_PATH bytes.
-    let data = unsafe { malloc(320) }
-    if data == 0 { return Err("cannot allocate directory cursor") }
-    defer { unsafe { free(data) } }
-    let pointer = unsafe { builtin.ptr_cast[*mut u8](data) }
-    let search = unsafe { FindFirstFileA(path_join(path, "*"), pointer) }
-    let names = Vec[String].new()
-    let mut success = false
-    defer { if !success { names.destroy() } }
-    if search == -1 {
-        if unsafe { GetLastError() } != 2 { return Err("cannot enumerate " + path) }
-    } else {
-        defer { let _status = unsafe { FindClose(search) } }
-        let mut more = true
-        while more {
-            let buffer = build_buf_new()
-            let mut i = 44
-            while i < 304 {
-                let c = unsafe { ptr_load[u8](data, i) }
-                if c == 0 { break }
-                build_buf_push_byte(buffer, builtin.to[i64](c))
-                i += 1
-            }
-            let name = build_buf_as_str(buffer)
-            if name != "." && name != ".." { names.push(name) }
-            more = unsafe { FindNextFileA(search, pointer) } != 0
-        }
-        if unsafe { GetLastError() } != 18 { return Err("cannot enumerate " + path) }
-    }
-    hpb_sort(names)
-    success = true
-    return Ok(names)
 }
 
 fn hpb_cache(root: String, explicit: String) -> String {

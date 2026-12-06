@@ -1,0 +1,472 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
+#include "keel/runtime/rt_host_os.h"
+#include "keel/runtime/rt_mem.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+#if defined(_WIN32)
+#include <windows.h>
+#include <io.h>
+#include <wchar.h>
+#else
+#include <dirent.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#include <libproc.h>
+#include <mach-o/dyld.h>
+#else
+extern char **environ;
+#endif
+#endif
+
+const char *keel_rt_host_os(void) {
+#if defined(_WIN32)
+    return "windows";
+#elif defined(__APPLE__)
+    return "macos";
+#else
+    return "linux";
+#endif
+}
+
+const char *keel_rt_host_arch(void) {
+#if defined(__aarch64__) || defined(_M_ARM64)
+    return "aarch64";
+#else
+    return "x86_64";
+#endif
+}
+
+int keel_rt_host_errno(void) { return errno; }
+float keel_rt_host_strtof(const char *text) { return strtof(text, NULL); }
+double keel_rt_host_strtod(const char *text) { return strtod(text, NULL); }
+double keel_rt_host_scalbn(double value, int exponent) { return scalbn(value, exponent); }
+
+#if !defined(_WIN32)
+static const char *host_copy_text(const char *text, size_t length) {
+    char *copy = keel_rt_alloc_cstr(length);
+    if (!copy) return NULL;
+    memcpy(copy, text, length);
+    copy[length] = '\0';
+    return copy;
+}
+
+#else
+static wchar_t *host_wide(const char *text) {
+    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
+    if (!size) {
+        errno = EINVAL;
+        return NULL;
+    }
+    wchar_t *wide = malloc((size_t)size * sizeof(*wide));
+    if (!wide) return NULL;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, size)) {
+        free(wide);
+        errno = EINVAL;
+        return NULL;
+    }
+    return wide;
+}
+
+static char *host_utf8(const wchar_t *wide) {
+    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1,
+                                         NULL, 0, NULL, NULL);
+    if (!size) return NULL;
+    char *text = keel_rt_alloc_cstr((size_t)size - 1);
+    if (!text || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1,
+                                     text, size, NULL, NULL)) return NULL;
+    return text;
+}
+
+static const char *host_windows_path(wchar_t *wide, DWORD length, DWORD capacity) {
+    if (!length || length >= capacity) return "";
+    if (wcsncmp(wide, L"\\\\?\\UNC\\", 8) == 0) {
+        wide += 6;
+        wide[0] = L'\\';
+    } else if (wcsncmp(wide, L"\\\\?\\", 4) == 0) {
+        wide += 4;
+    }
+    for (wchar_t *ch = wide; *ch; ++ch) {
+        if (*ch == L'\\') *ch = L'/';
+    }
+    const char *text = host_utf8(wide);
+    return text ? text : "";
+}
+
+static const char *host_handle_path(HANDLE file) {
+    wchar_t path[32768];
+    const DWORD size = GetFinalPathNameByHandleW(file, path, 32768, FILE_NAME_NORMALIZED);
+    return host_windows_path(path, size, 32768);
+}
+
+static bool host_attributes(const char *path, WIN32_FILE_ATTRIBUTE_DATA *info) {
+    wchar_t *wide = host_wide(path);
+    if (!wide) return false;
+    const BOOL result = GetFileAttributesExW(wide, GetFileExInfoStandard, info);
+    free(wide);
+    return result != 0;
+}
+#endif
+
+#if defined(__linux__)
+static const char *host_readlink(const char *path) {
+    char data[PATH_MAX];
+    const ssize_t size = readlink(path, data, sizeof(data));
+    if (size <= 0 || (size_t)size == sizeof(data)) return "";
+    const char *text = host_copy_text(data, (size_t)size);
+    return text ? text : "";
+}
+#endif
+
+const char *keel_rt_host_executable(void) {
+#if defined(_WIN32)
+    wchar_t path[32768];
+    const DWORD size = GetModuleFileNameW(NULL, path, 32768);
+    return host_windows_path(path, size, 32768);
+#elif defined(__APPLE__)
+    char path[PATH_MAX];
+    uint32_t size = sizeof(path);
+    if (_NSGetExecutablePath(path, &size) != 0) return "";
+    const char *text = host_copy_text(path, strlen(path));
+    return text ? text : "";
+#else
+    return host_readlink("/proc/self/exe");
+#endif
+}
+
+const char *keel_rt_host_stdout_path(void) {
+#if defined(_WIN32)
+    return host_handle_path(GetStdHandle(STD_OUTPUT_HANDLE));
+#elif defined(__APPLE__)
+    struct vnode_fdinfowithpath info;
+    if (proc_pidfdinfo(getpid(), STDOUT_FILENO, PROC_PIDFDVNODEPATHINFO,
+                       &info, (int)sizeof(info)) != (int)sizeof(info)) return "";
+    const char *path = info.pvip.vip_path;
+    const char *text = host_copy_text(path, strnlen(path, sizeof(info.pvip.vip_path)));
+    return text ? text : "";
+#else
+    return host_readlink("/proc/self/fd/1");
+#endif
+}
+
+const char *keel_rt_host_realpath(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return "";
+    const HANDLE file = CreateFileW(wide, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return "";
+    const char *result = host_handle_path(file);
+    CloseHandle(file);
+    return result;
+#else
+    char *resolved = realpath(path, NULL);
+    if (!resolved) return "";
+    const char *result = host_copy_text(resolved, strlen(resolved));
+    free(resolved);
+    return result ? result : "";
+#endif
+}
+
+int64_t keel_rt_host_file_stamp(const char *path) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!host_attributes(path, &info)) return 0;
+    return (int64_t)(((uint64_t)info.ftLastWriteTime.dwHighDateTime << 32) |
+                     info.ftLastWriteTime.dwLowDateTime);
+#else
+    struct stat info;
+    if (stat(path, &info) != 0) return 0;
+#if defined(__APPLE__)
+    const struct timespec stamp = info.st_mtimespec;
+#else
+    const struct timespec stamp = info.st_mtim;
+#endif
+    return (int64_t)((uint64_t)stamp.tv_sec * 1000000000 + (uint64_t)stamp.tv_nsec);
+#endif
+}
+
+int64_t keel_rt_host_file_size(const char *path) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!host_attributes(path, &info) || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    return (int64_t)(((uint64_t)info.nFileSizeHigh << 32) | info.nFileSizeLow);
+#else
+    struct stat info;
+    return stat(path, &info) == 0 && S_ISREG(info.st_mode) ? info.st_size : 0;
+#endif
+}
+
+int keel_rt_host_executable_access(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return -1;
+    const int status = _waccess(wide, 0);
+    free(wide);
+    return status;
+#else
+    return access(path, X_OK);
+#endif
+}
+
+int keel_rt_host_copy_executable(const char *source, const char *destination) {
+#if defined(_WIN32)
+    (void)source;
+    (void)destination;
+    return 0;
+#else
+    return access(source, X_OK) == 0 ? chmod(destination, 0755) : 0;
+#endif
+}
+
+int keel_rt_host_seal_file(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return -1;
+    const DWORD attrs = GetFileAttributesW(wide);
+    const bool ok = attrs != INVALID_FILE_ATTRIBUTES &&
+                    SetFileAttributesW(wide, attrs | FILE_ATTRIBUTE_READONLY);
+    free(wide);
+    return ok ? 0 : -1;
+#else
+    struct stat info;
+    if (stat(path, &info) != 0) return -1;
+    return chmod(path, info.st_mode & ~(S_IWUSR | S_IWGRP | S_IWOTH));
+#endif
+}
+
+#if defined(_WIN32)
+typedef struct {
+    HANDLE search;
+    WIN32_FIND_DATAW entry;
+    bool first;
+} host_dir_t;
+#else
+typedef DIR host_dir_t;
+#endif
+
+int64_t keel_rt_host_dir_open(const char *path) {
+#if defined(_WIN32)
+    WIN32_FILE_ATTRIBUTE_DATA info;
+    if (!host_attributes(path, &info) || !(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return 0;
+    wchar_t *wide = host_wide(path);
+    if (!wide) return 0;
+    const size_t size = wcslen(wide);
+    wchar_t *pattern = realloc(wide, (size + 3) * sizeof(*wide));
+    if (!pattern) {
+        free(wide);
+        return 0;
+    }
+    wcscpy(pattern + size, (size && (pattern[size - 1] == L'/' || pattern[size - 1] == L'\\'))
+                            ? L"*" : L"\\*");
+    host_dir_t *dir = malloc(sizeof(*dir));
+    if (dir) {
+        dir->search = FindFirstFileW(pattern, &dir->entry);
+        dir->first = true;
+        if (dir->search == INVALID_HANDLE_VALUE && GetLastError() != ERROR_FILE_NOT_FOUND) {
+            free(dir);
+            dir = NULL;
+        }
+    }
+    free(pattern);
+#else
+    host_dir_t *dir = opendir(path);
+#endif
+    return (int64_t)(intptr_t)dir;
+}
+
+const char *keel_rt_host_dir_next(int64_t directory, int64_t *kind_out) {
+    host_dir_t *dir = (host_dir_t *)(intptr_t)directory;
+#if defined(_WIN32)
+    if (dir->search == INVALID_HANDLE_VALUE) {
+        *kind_out = 0;
+        return "";
+    }
+    if (!dir->first && !FindNextFileW(dir->search, &dir->entry)) {
+        *kind_out = GetLastError() == ERROR_NO_MORE_FILES ? 0 : -1;
+        return "";
+    }
+    dir->first = false;
+    const DWORD attrs = dir->entry.dwFileAttributes;
+    const int kind = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) ? KEEL_HOST_ENTRY_LINK
+                   : (attrs & FILE_ATTRIBUTE_DIRECTORY) ? KEEL_HOST_ENTRY_DIR
+                   : KEEL_HOST_ENTRY_FILE;
+    const char *name = host_utf8(dir->entry.cFileName);
+#else
+    errno = 0;
+    const struct dirent *entry = readdir(dir);
+    if (!entry) {
+        *kind_out = errno ? -1 : 0;
+        return "";
+    }
+    const int kind = entry->d_type == DT_LNK ? KEEL_HOST_ENTRY_LINK
+                   : entry->d_type == DT_DIR ? KEEL_HOST_ENTRY_DIR
+                   : entry->d_type == DT_REG ? KEEL_HOST_ENTRY_FILE
+                   : entry->d_type == DT_UNKNOWN ? KEEL_HOST_ENTRY_UNKNOWN
+                   : KEEL_HOST_ENTRY_OTHER;
+    const char *name = host_copy_text(entry->d_name, strlen(entry->d_name));
+#endif
+    *kind_out = name ? kind : -1;
+    return name ? name : "";
+}
+
+void keel_rt_host_dir_close(int64_t directory) {
+    host_dir_t *dir = (host_dir_t *)(intptr_t)directory;
+#if defined(_WIN32)
+    if (dir->search != INVALID_HANDLE_VALUE) FindClose(dir->search);
+    free(dir);
+#else
+    closedir(dir);
+#endif
+}
+
+int keel_rt_host_setenv(const char *key, const char *value) {
+#if defined(_WIN32)
+    return _putenv_s(key, value);
+#else
+    return setenv(key, value, 1);
+#endif
+}
+
+int keel_rt_host_unsetenv(const char *key) {
+#if defined(_WIN32)
+    return _putenv_s(key, "");
+#else
+    return unsetenv(key);
+#endif
+}
+
+uintptr_t keel_rt_host_environ(void) {
+#if defined(_WIN32)
+    return (uintptr_t)_environ;
+#elif defined(__APPLE__)
+    return (uintptr_t)*_NSGetEnviron();
+#else
+    return (uintptr_t)environ;
+#endif
+}
+
+#if defined(_WIN32)
+/* Convert the already quoted argv or the environment to the flat Windows
+ * representation. Environment entries end with a double NUL. */
+static wchar_t *host_windows_vector(const char *const entries[], bool environment) {
+    wchar_t *result = NULL;
+    size_t length = 0;
+    for (size_t i = 0; entries[i]; ++i) {
+        const UINT page = environment ? CP_ACP : CP_UTF8;
+        const int size = MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, entries[i], -1, NULL, 0);
+        if (size <= 0) goto fail;
+        wchar_t *grown = realloc(result, (length + (size_t)size + 1) * sizeof(*result));
+        if (!grown) goto fail;
+        result = grown;
+        if (!MultiByteToWideChar(page, MB_ERR_INVALID_CHARS, entries[i], -1, result + length, size))
+            goto fail;
+        length += (size_t)size;
+        if (!environment && entries[i + 1]) result[length - 1] = L' ';
+    }
+    if (!result) return calloc(2, sizeof(*result));
+    result[length] = L'\0';
+    return result;
+fail:
+    free(result);
+    return NULL;
+}
+#endif
+
+int64_t keel_rt_host_spawn(const char *path, const char *cwd, uintptr_t argv,
+                           uintptr_t envp) {
+    if (fflush(NULL) != 0) return -1;
+#if defined(_WIN32)
+    wchar_t *program = host_wide(path);
+    wchar_t *directory = *cwd ? host_wide(cwd) : NULL;
+    wchar_t *line = host_windows_vector((const char *const *)argv, false);
+    wchar_t *env = host_windows_vector((const char *const *)envp, true);
+    STARTUPINFOW startup = {0};
+    PROCESS_INFORMATION child;
+    startup.cb = sizeof(startup);
+    const bool started = program && (!*cwd || directory) && line && env &&
+                         CreateProcessW(program, line, NULL, NULL, TRUE,
+                                        CREATE_UNICODE_ENVIRONMENT, env, directory, &startup, &child);
+    free(program);
+    free(directory);
+    free(line);
+    free(env);
+    if (!started) return -1;
+    CloseHandle(child.hThread);
+    DWORD status;
+    const bool waited = WaitForSingleObject(child.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+                        GetExitCodeProcess(child.hProcess, &status);
+    CloseHandle(child.hProcess);
+    return waited ? (int64_t)status : -1;
+#else
+    posix_spawn_file_actions_t actions;
+    if (posix_spawn_file_actions_init(&actions) != 0) return -1;
+    int error = 0;
+    if (*cwd) {
+#if defined(__APPLE__)
+        // The standardized name requires macOS 26. Keep support for 14+.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#endif
+        error = posix_spawn_file_actions_addchdir_np(&actions, cwd);
+#if defined(__APPLE__)
+#pragma clang diagnostic pop
+#endif
+    }
+    pid_t child;
+    if (!error)
+        error = posix_spawn(&child, path, &actions, NULL, (char *const *)argv, (char *const *)envp);
+    posix_spawn_file_actions_destroy(&actions);
+    if (error) return -1;
+    int status;
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    if (WIFEXITED(status)) return WEXITSTATUS(status);
+    return WIFSIGNALED(status) ? 128 + WTERMSIG(status) : -1;
+#endif
+}
+
+int64_t keel_rt_host_read(int fd, void *bytes, int64_t count) {
+    if (count < 0 || count > INT_MAX) return -1;
+#if defined(_WIN32)
+    return _read(fd, bytes, (unsigned int)count);
+#else
+    ssize_t got;
+    do { got = read(fd, bytes, (size_t)count); } while (got < 0 && errno == EINTR);
+    return got;
+#endif
+}
+
+int64_t keel_rt_host_write(int fd, const char *text, int64_t count) {
+    if (count < 0 || count > INT_MAX) return -1;
+#if defined(_WIN32)
+    return _write(fd, text, (unsigned int)count);
+#else
+    ssize_t wrote;
+    do { wrote = write(fd, text, (size_t)count); } while (wrote < 0 && errno == EINTR);
+    return wrote;
+#endif
+}
+
+void keel_rt_host_binary_stdio(void) {
+#if defined(_WIN32)
+    _setmode(0, _O_BINARY);
+    _setmode(1, _O_BINARY);
+#endif
+}

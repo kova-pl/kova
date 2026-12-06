@@ -1,6 +1,7 @@
 package keelc_stage1
 
 import build_manifest
+import runtime_abi.{keel_rt_host_os}
 import build_options
 import build_dag
 import std.collections.{Vec}
@@ -490,12 +491,7 @@ fn fetch_state_destroy(state: FetchState) {
 fn fetch_state(root: String, options: FetchOptions, prior: FetchLock) -> Result[FetchState, String] {
     return fetch_state_for_os(root, options, prior, fetch_host_os())
 }
-@cfg(target_os: "macos")
-fn fetch_host_os() -> String { return "macos" }
-@cfg(target_os: "linux")
-fn fetch_host_os() -> String { return "linux" }
-@cfg(target_os: "windows")
-fn fetch_host_os() -> String { return "windows" }
+fn fetch_host_os() -> String { return unsafe { keel_rt_host_os() } }
 // Resolve existing ancestors, including platform aliases such as /tmp on macOS,
 // without following a link at the cache entry itself. Missing suffixes stay lexical.
 fn fetch_cache_ancestor(path: String) -> String {
@@ -566,27 +562,9 @@ fn fetch_cache_path(state: FetchState, dep: ManifestDependency, hash: String, re
     return dep.package + "-" + build_text_slice(revision, 0, 12)
 }
 struct FetchCheckout { root: String, revision: String, hash: String, }
-fn fetch_seal_posix_file(path: String) -> bool {
-    // Symbolic chmod removes only write bits, preserving each execute bit and
-    // avoiding platform-specific struct stat layouts. The absolute path is a
-    // separate argv entry, so package names never become shell syntax/options.
-    let cmd = Cmd.new("chmod") catch { return false }
-    let output = cmd.arg("a-w").arg(path).timeout_ms(120000).max_output_bytes(4096).output_checked()
-        catch { return false }; output.destroy(); return true
-}
-@cfg(target_os: "macos")
-fn fetch_seal_file(path: String) -> bool { return fetch_seal_posix_file(path) }
-@cfg(target_os: "linux")
-fn fetch_seal_file(path: String) -> bool { return fetch_seal_posix_file(path) }
-@cfg(target_os: "windows")
-extern "C" fn GetFileAttributesA(path: String) -> u32
-@cfg(target_os: "windows")
-extern "C" fn SetFileAttributesA(path: String, attributes: u32) -> i32
-@cfg(target_os: "windows")
-fn fetch_seal_file(path: String) -> bool {
-    let attributes = unsafe { GetFileAttributesA(path) }
-    return attributes != 0xffffffff && unsafe { SetFileAttributesA(path, attributes | 1) } != 0
-}
+extern "C" fn keel_rt_host_seal_file(path: String) -> i32
+
+fn fetch_seal_file(path: String) -> bool { return unsafe { keel_rt_host_seal_file(path) } == 0 }
 fn fetch_seal_package(root: String) -> Result[void, String] {
     let fs = BuildCacheFs.open(root) catch { return Err("cannot open package to seal") }; defer fs.destroy()
     let mut slash = root.len - 1; while slash > 0 && build_text_at(root, slash) != 47 { slash -= 1 }
