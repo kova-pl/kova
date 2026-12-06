@@ -1,8 +1,11 @@
 #include "keel/codegen/kir_backend.h"
 
+#include <chrono>
+#include <csignal>
 #include <cstdlib>
 #include <filesystem>
 #include <string_view>
+#include <thread>
 #include <iostream>
 #include <vector>
 
@@ -14,6 +17,8 @@ bool check_uses_host_tool_cli(int argc, char** argv);
 }
 
 namespace {
+
+volatile std::sig_atomic_t watch_interrupted = 0;
 
 void enable_semantic_locations() {
 #if defined(_WIN32)
@@ -46,6 +51,23 @@ extern "C" int64_t keel_host_dispatch_current_tool(int64_t argc) {
     for (int64_t i = 0; i < argc; ++i) argv.push_back(const_cast<char*>(keel_argv(i)));
     argv.push_back(nullptr);
     return keel_host_dispatch_tool(static_cast<int>(argc), argv.data());
+}
+
+extern "C" void keel_host_watch_signals() {
+    watch_interrupted = 0;
+    std::signal(SIGINT, [](int) { watch_interrupted = 1; });
+    std::signal(SIGTERM, [](int) { watch_interrupted = 1; });
+}
+
+extern "C" int64_t keel_host_watch_poll() {
+    if (!watch_interrupted) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    return watch_interrupted;
+}
+
+extern "C" int64_t keel_host_file_stamp(const char* path) {
+    std::error_code error;
+    const auto modified = std::filesystem::last_write_time(path, error);
+    return error ? 0 : modified.time_since_epoch().count();
 }
 
 extern "C" int64_t keel_host_run(const char* executable, int64_t args_start, const char* working_directory) {

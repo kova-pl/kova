@@ -1,16 +1,17 @@
 package keelc_stage1
 
-// Independent library/host parity regression. Copy this file, stage1/driver_*.keel
-// and stage1/runtime_abi.keel into a private directory; build this entry with
+// Copy this file and the Stage-1 modules into a private directory. Remove the
+// CLI main from keelc_s1.keel, then build this entry with
 // `keelc build driver_cli_main_parity_test.keel --self-link -o parity` and
 // KEEL_BACKEND_RSP=<build>/keel_backend_libs.rsp. Run `parity [<compiler>]`.
 // With a compiler, delegated commands also execute the same native tools used
 // by the C++ entry, comparing exact status/stdout/stderr for invalid arguments.
 // No network services, shared cache or project initialization are needed.
 import driver_main
+import keelc_s1
 import runtime_abi
 import std.collections.{Vec}
-import std.os.{args, env_get, run_process}
+import std.process.{Cmd, CmdOutput, env_get}
 import std.text.{contains}
 import std.json.{json_get_raw}
 
@@ -18,6 +19,14 @@ struct ParityHarness {
     services: DriverServices,
     output: Vec[String], errors: Vec[String], calls: Vec[String],
     state: Vec[i64], input: Vec[String], environment: Vec[DriverOption],
+}
+
+fn parity_capture(program: String, arguments: Vec[String], max_bytes: i64, timeout_ms: i64) -> Result[CmdOutput, String] {
+    let command = Cmd.new(program) catch { return Err("missing executable") }
+    let output = command.args(arguments).max_output_bytes(max_bytes).timeout_ms(timeout_ms).output() catch {
+        return Err("cannot capture child process")
+    }
+    return Ok(output)
 }
 
 fn parity_ok[T](result: Result[T, String]) -> T {
@@ -49,10 +58,10 @@ fn parity_harness(compiler: String) -> ParityHarness {
             if compiler == "" { return state.index_get(0) }
             let arguments = Vec[String].new(); defer arguments.destroy(); arguments.push(plan.command)
             for argument in plan.program_args { arguments.push(argument) }
-            let result = run_process(compiler, arguments, 4194304, 30000000000) catch { return 2 }
+            let result = parity_capture(compiler, arguments, 4194304, 30000) catch { return 2 }
             defer result.destroy(); if result.timed_out || result.signaled { return 2 }
-            output.push(result.stdout.to_str() catch { return 2 })
-            errors.push(result.stderr.to_str() catch { return 2 }); return result.exit_code
+            output.push(result.stdout_str() catch { return 2 })
+            errors.push(result.stderr_str() catch { return 2 }); return result.exit_code
         },
         out: |text: String| { if state.index_get(1) != 0 { return false }; output.push(text); return true },
         err: |text: String| { if state.index_get(1) != 0 { return false }; errors.push(text); return true },
@@ -302,17 +311,19 @@ fn parity_native(compiler: String) {
     // including both streams so adapter errors cannot masquerade as tool errors.
     for command in ["init", "fetch", "bindgen", "inspect", "tidy", "cache", "wasm", "bench", "debug", "obs", "profile", "missing-parity-plugin"] {
         let arguments = Vec[String].new(); defer arguments.destroy(); arguments.push(command); arguments.push("--unknown-parity-option")
-        let native = run_process(compiler, arguments, 4194304, 30000000000) catch { assert_msg(false, "native tool starts"); return }
+        let native = parity_capture(compiler, arguments, 4194304, 30000) catch { assert_msg(false, "native tool starts"); return }
         defer native.destroy(); assert_msg(!native.timed_out && !native.signaled, "native tool terminates")
         assert_eq(native.exit_code, if command == "missing-parity-plugin" { 127 } else { 2 })
         assert_eq(parity_call(harness, [command, "--unknown-parity-option"]), native.exit_code)
-        assert_msg(parity_text(harness.output) == (native.stdout.to_str() catch { assert_msg(false, "native stdout UTF-8"); return }), "native stdout parity")
-        assert_msg(parity_text(harness.errors) == (native.stderr.to_str() catch { assert_msg(false, "native stderr UTF-8"); return }), "native stderr parity")
+        assert_msg(parity_text(harness.output) == (native.stdout_str() catch { assert_msg(false, "native stdout UTF-8"); return }), "native stdout parity")
+        assert_msg(parity_text(harness.errors) == (native.stderr_str() catch { assert_msg(false, "native stderr UTF-8"); return }), "native stderr parity")
     }
 }
 
 fn main() -> i64 {
-    let argv = args(); defer argv.destroy()
+    let argv = Vec[String].new(); defer argv.destroy()
+    let argc = unsafe { keel_argc() }
+    for index in 0..argc { argv.push(unsafe { keel_argv(index) }) }
     let root = unsafe { keel_make_temp_dir("driver-cli-main-parity-") }
     assert_msg(root != "", "private fixture directory")
     let file = root + "/main.keel"

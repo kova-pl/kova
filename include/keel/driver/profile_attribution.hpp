@@ -2,15 +2,10 @@
 
 #include "keel/build/manifest.hpp"
 #include "keel/build/obs_manifest.hpp"
+#include "keel/driver/source_model.hpp"
 
 #include <functional>
 #include <limits>
-
-// The host driver reaches this adapter through ai_context.hpp. Keep the
-// existing lint CLI as the implementation of argument validation and linting.
-#define run_lint_cli run_lint_cli_without_profile
-#include "../../../src/driver/lint_tool.hpp"
-#undef run_lint_cli
 
 namespace keel::driver::detail {
 
@@ -179,7 +174,7 @@ inline ProfileAttribution load_profile_attribution(const ProfileOptions& options
         if (!source_symbols) {
             source_symbols.emplace();
             for (const auto& file : files) {
-                const auto model = load_source_model(file, {});
+                const auto model = load_source_model(file);
                 const auto package = parse_source_package(model);
                 for (const auto& symbol : model.symbols)
                     if (symbol.kind == "fn") source_symbols->emplace_back(package, symbol.name);
@@ -281,116 +276,4 @@ inline void write_profile_text(std::ostream& out, const ProfileAttribution& attr
     }
 }
 
-class LintOutputCapture {
-public:
-    explicit LintOutputCapture(std::ostream& stream) : stream_(stream), original_(stream.rdbuf(output_.rdbuf())) {}
-    ~LintOutputCapture() { stream_.rdbuf(original_); }
-    LintOutputCapture(const LintOutputCapture&) = delete;
-    LintOutputCapture& operator=(const LintOutputCapture&) = delete;
-    [[nodiscard]] std::string str() const { return output_.str(); }
-private:
-    std::ostringstream output_;
-    std::ostream& stream_;
-    std::streambuf* original_;
-};
-
-inline void write_profiled_lint_text(std::ostream& out, const sema::Json& report) {
-    for (const auto key : {"errors", "warnings"}) {
-        for (const auto& item : report.at(key).items()) {
-            out << display_path(item.at("file").text()) << ':' << item.at("line").source << ':'
-                << item.at("col").source << ": " << item.at("severity").text() << '['
-                << item.at("code").text() << "] " << item.at("message").text();
-            if (const auto status = item.at("ack_status").text(); !status.empty() && status != "unacked")
-                out << " [" << status << "] " << item.at("ack_reason").text();
-            out << '\n';
-            if (const auto hint = item.at("ai_hint").text(); !hint.empty()) out << "  " << hint << '\n';
-        }
-    }
-    out << "lint: checked " << report.at("checked").source << " target(s), "
-        << report.at("error_count").source << " error(s), " << report.at("warning_count").source
-        << " warning(s), " << report.at("acked_count").source << " acknowledged\n";
-}
-
 }  // namespace keel::driver::detail
-
-namespace keel::driver {
-
-static inline int run_lint_cli(int argc, char** argv) {
-    detail::ProfileOptions options;
-    std::vector<char*> forwarded;
-    bool ai_hints = false;
-    bool json = false;
-    bool help = false;
-    if (argc < 2) return run_lint_cli_without_profile(argc, argv);
-    forwarded.insert(forwarded.end(), argv, argv + 2);
-    for (int i = 2; i < argc; ++i) {
-        const std::string_view argument = argv[i] ? argv[i] : "";
-        if (argument == "--") {
-            forwarded.insert(forwarded.end(), argv + i, argv + argc);
-            break;
-        }
-        if (detail::profile_option(argument, "--profile")) {
-            if (!detail::take_profile_option(argument, "--profile", i, argc, argv, options.report)) return 2;
-        } else if (detail::profile_option(argument, "--obs-manifest")) {
-            if (!detail::take_profile_option(argument, "--obs-manifest", i, argc, argv, options.manifest)) return 2;
-        } else {
-            ai_hints |= argument == "--ai-hints" || argument == "--strict-ai";
-            json |= argument == "--format=json" || argument == "--json";
-            help |= argument == "--help" || argument == "-h";
-            forwarded.push_back(argv[i]);
-            if ((argument == "--baseline" || argument == "--ack" || argument == "--reason" ||
-                 argument == "--format") && i + 1 < argc) {
-                if (argument == "--format") json |= std::string_view(argv[i + 1] ? argv[i + 1] : "") == "json";
-                forwarded.push_back(argv[++i]);
-            }
-        }
-    }
-    if (options.report.empty() && options.manifest.empty()) return run_lint_cli_without_profile(argc, argv);
-    if (options.report.empty() || !ai_hints) {
-        std::cerr << "error: profile attribution requires --ai-hints --profile <file>\n";
-        return 2;
-    }
-
-    char json_flag[] = "--json";
-    if (!help) forwarded.insert(forwarded.begin() + 2, json_flag);
-    forwarded.push_back(nullptr);
-    std::string text;
-    int status;
-    {
-        detail::LintOutputCapture capture(std::cout);
-        status = run_lint_cli_without_profile(static_cast<int>(forwarded.size() - 1), forwarded.data());
-        text = capture.str();
-    }
-    if (text.empty() || help || status == 2) {
-        std::cout << text;
-        return status;
-    }
-
-    const auto report = sema::JsonReader(text).read();
-    std::vector<std::string> files;
-    for (const auto& target : report.at("targets").items()) files.push_back(target.at("path").text());
-    auto attribution = detail::load_profile_attribution(options, files);
-
-    std::map<std::string, detail::SourceFileModel> models;
-    for (const auto& warning : report.at("warnings").items()) {
-        if (warning.at("ack_status").text() != "unacked") continue;
-        const auto file = warning.at("file").text();
-        if (std::ranges::none_of(attribution.sites, [&](const auto& site) { return site.file == file; })) continue;
-        auto [model, inserted] = models.try_emplace(file);
-        if (inserted) model->second = detail::load_source_model(file, {});
-        detail::merge_profile_hint(attribution, model->second, warning.at("line").number<int>().value_or(0),
-            warning.at("symbol").text(), {warning.at("finding_id").text(), warning.at("rule").text(),
-                                          warning.at("ai_hint").text()});
-    }
-    if (json) {
-        std::cout << report.source.substr(0, report.source.size() - 1);
-        detail::write_profile_json_fields(std::cout, attribution);
-        std::cout << "}\n";
-    } else {
-        detail::write_profiled_lint_text(std::cout, report);
-        detail::write_profile_text(std::cout, attribution);
-    }
-    return status;
-}
-
-}  // namespace keel::driver

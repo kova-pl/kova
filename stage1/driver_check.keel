@@ -6,6 +6,10 @@ import std.collections.{Vec}
 import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.text.{ends_with, split_vec}
 
+extern "C" fn keel_host_watch_signals()
+extern "C" fn keel_host_watch_poll() -> i64
+extern "C" fn keel_host_file_stamp(path: String) -> i64
+
 // Existing C ABI (rt_keel_abi.h / rt_fs.c). read_dir is a newline-delimited,
 // sorted snapshot in the current memory scope; no ownership shim is needed.
 extern "C" fn keel_fs_os_open(root: String) -> i64
@@ -77,6 +81,14 @@ pub fn driver_find_project_root(start: String) -> String {
         if parent == path { break }; path = parent
     }
     return ""
+}
+
+pub fn driver_check_is_collection(input: String) -> bool {
+    if input == "..." || ends_with(input, "/...") { return true }
+    let absolute = unsafe { keel_path_realpath(input) }
+    if absolute == "" || (unsafe { keel_file_exists(path_join(absolute, ".")) }) == 0 { return false }
+    return canonical_file(path_join(absolute, "keel.mod")) == "" &&
+        canonical_file(path_join(absolute, "mod.kova")) == ""
 }
 
 fn driver_add_source_input(input: String, files: Vec[String]) -> Result[void, String] {
@@ -384,12 +396,21 @@ fn driver_check_analyze(target: String, analyze: fn(String) -> Result[String, St
 // vectors. Failed analysis becomes E0000 and does not skip independent targets.
 pub fn driver_check_paths(inputs: Vec[String], all_targets: bool,
     analyze: fn(String) -> Result[String, String]) -> Result[DriverCheckReport, String] {
-    let sources = if all_targets {
-        try driver_all_project_targets(if inputs.is_empty() { "." } else { inputs.index_get(0) })
-    } else { try driver_discover_sources(inputs) }
+    let sources = try driver_check_sources(inputs, all_targets)
     defer driver_sources_destroy(sources)
+    return Ok(driver_check_files(sources.files, analyze))
+}
+
+pub fn driver_check_sources(inputs: Vec[String], all_targets: bool) -> Result[DriverSources, String] {
+    if all_targets {
+        return driver_all_project_targets(if inputs.is_empty() { "." } else { inputs.index_get(0) })
+    }
+    return driver_discover_sources(inputs)
+}
+
+fn driver_check_files(files: Vec[String], analyze: fn(String) -> Result[String, String]) -> DriverCheckReport {
     let mut report = DriverCheckReport { outcomes: Vec[DriverCheckOutcome].new(), status: 0 }
-    for target in sources.files {
+    for target in files {
         let outcome = driver_check_analyze(target, analyze) catch error {
             let failed = DriverCheckOutcome { target: target, passed: false,
                 diagnostics: Vec[DriverCheckDiagnostic].new(), lints: Vec[String].new() }
@@ -398,7 +419,7 @@ pub fn driver_check_paths(inputs: Vec[String], all_targets: bool,
         }
         if !outcome.passed { report.status = DRIVER_FAILURE }; report.outcomes.push(outcome)
     }
-    return Ok(report)
+    return report
 }
 fn driver_check_passed(report: DriverCheckReport) -> i64 {
     let mut passed = 0; for outcome in report.outcomes { if outcome.passed { passed += 1 } }; return passed
@@ -441,6 +462,149 @@ pub fn driver_check_json(report: DriverCheckReport) -> String {
         for lint in outcome.lints { json.elem_raw(lint) }; json.end_array(); json.end_object()
     }
     json.end_array(); json.end_object(); return json.finish()
+}
+
+struct DriverWatchFile {
+    path: String,
+    stamp: i64,
+}
+
+struct DriverWatchDependency {
+    target: String,
+    path: String,
+}
+
+fn driver_watch_add(files: Vec[DriverWatchFile], path: String) -> bool {
+    for file in files { if file.path == path { return false } }
+    files.push(DriverWatchFile { path: path, stamp: unsafe { keel_host_file_stamp(path) } })
+    return true
+}
+
+fn driver_watch_analyze(path: String, analyze: fn(String) -> Result[String, String],
+    watched: Vec[DriverWatchFile], dependencies: Vec[DriverWatchDependency]) -> Result[String, String] {
+    let snapshot = try analyze(path)
+    let graph = driver_collect_module_graph(snapshot, path_dirname(path)) catch { return Ok(snapshot) }
+    defer driver_graph_destroy(graph)
+    for module in graph.modules {
+        driver_watch_dependency(path, module.path, watched, dependencies)
+        for dependency in module.imports { driver_watch_dependency(path, dependency, watched, dependencies) }
+    }
+    return Ok(snapshot)
+}
+
+fn driver_watch_dependency(target: String, path: String, watched: Vec[DriverWatchFile],
+    dependencies: Vec[DriverWatchDependency]) {
+    if path == target || path == "" { return }
+    for dependency in dependencies {
+        if dependency.target == target && dependency.path == path { return }
+    }
+    let _added = driver_watch_add(watched, path)
+    dependencies.push(DriverWatchDependency { target: target, path: path })
+}
+
+fn driver_watch_directories(plan: DriverCommandPlan, project: String, roots: Vec[String]) {
+    let root = if project == "" { "." } else { project }
+    if plan.inputs.is_empty() || driver_has_option(plan, "--all-targets") {
+        roots.push(root)
+        return
+    }
+    for input in plan.inputs {
+        if input == "." || input == "..." || input == "./..." {
+            driver_unique_push(roots, root)
+        } else if ends_with(input, "/...") {
+            driver_unique_push(roots, str_slice(input, 0, str_len(input) - 4))
+        } else {
+            let absolute = unsafe { keel_path_realpath(input) }
+            driver_unique_push(roots, if canonical_file(absolute) == "" { absolute } else { path_dirname(absolute) })
+        }
+    }
+}
+
+fn driver_check_watch(plan: DriverCommandPlan, sources: DriverSources,
+    analyze: fn(String) -> Result[String, String], out: fn(String) -> bool) -> i64 {
+    let watched = Vec[DriverWatchFile].new(); defer watched.destroy()
+    let dependencies = Vec[DriverWatchDependency].new(); defer dependencies.destroy()
+    let roots = Vec[String].new(); defer roots.destroy()
+    let changed = Vec[String].new(); defer changed.destroy()
+    let selected = Vec[String].new(); defer selected.destroy()
+    let added = Vec[String].new(); defer added.destroy()
+    let failed = Vec[String].new(); defer failed.destroy()
+    let targets = sources.files
+    driver_watch_directories(plan, sources.project_root, roots)
+    for target in targets {
+        let _added = driver_watch_add(watched, target)
+        selected.push(target)
+    }
+    if sources.project_root != "" {
+        let _added = driver_watch_add(watched, path_join(sources.project_root, "keel.mod"))
+    }
+    if let Ok(neighbors) = driver_discover_sources(roots) {
+        for path in neighbors.files { let _added = driver_watch_add(watched, path) }
+        driver_sources_destroy(neighbors)
+    }
+    let requested = driver_option(plan, "--watch-cycles") ?? { "" }
+    let limit = if driver_has_option(plan, "--watch-once") { 1 } else { driver_unsigned(requested) ?? { 0 } }
+    unsafe { keel_host_watch_signals() }
+    let mut cycle = 0
+    while limit == 0 || cycle < limit {
+        let report = driver_check_files(selected, |path: String| {
+            return driver_watch_analyze(path, analyze, watched, dependencies)
+        })
+        for outcome in report.outcomes {
+            let index = driver_string_index(failed, outcome.target)
+            if !outcome.passed && index < 0 { failed.push(outcome.target) }
+            if outcome.passed && index >= 0 { let _removed = failed.remove(index) }
+        }
+        let mut output = if plan.json_diagnostics { driver_check_json(report) + "\n" } else { driver_check_human(report) }
+        if !changed.is_empty() && !plan.json_diagnostics {
+            let now = unsafe { keel_wall_now_ns() } / 1000000000
+            let mut prefix = f"\n[watch] {now} changed:"
+            for path in changed { prefix = prefix + " " + driver_check_display_path(path) }
+            output = prefix + "\n" + output
+        }
+        driver_check_report_destroy(report)
+        if !out(output) { return DRIVER_USAGE }
+        cycle += 1
+        if limit != 0 && cycle >= limit { break }
+        changed.clear()
+        selected.clear()
+        added.clear()
+        while changed.is_empty() {
+            if unsafe { keel_host_watch_poll() } != 0 { return DRIVER_SUCCESS }
+            if let Ok(neighbors) = driver_discover_sources(roots) {
+                for path in neighbors.files {
+                    if driver_watch_add(watched, path) {
+                        driver_unique_push(targets, path)
+                        changed.push(path)
+                        added.push(path)
+                    }
+                }
+                driver_sources_destroy(neighbors)
+            }
+            for i in 0..watched.len() {
+                let file = watched.index_get(i)
+                let stamp = unsafe { keel_host_file_stamp(file.path) }
+                if stamp != file.stamp {
+                    watched.set(i, DriverWatchFile { path: file.path, stamp: stamp })
+                    driver_unique_push(changed, file.path)
+                }
+            }
+        }
+        for path in changed {
+            let mut matched = false
+            for dependency in dependencies {
+                if path == dependency.path { driver_unique_push(selected, dependency.target); matched = true }
+            }
+            if driver_string_index(targets, path) >= 0 && driver_string_index(added, path) < 0 {
+                driver_unique_push(selected, path)
+                matched = true
+            }
+            if !matched { for target in targets { driver_unique_push(selected, target) } }
+        }
+        selected.sort_by(driver_string_less)
+        changed.sort_by(driver_string_less)
+    }
+    return if failed.is_empty() { DRIVER_SUCCESS } else { DRIVER_FAILURE }
 }
 
 // Continue checking/testing independent inputs after a failure, as the native

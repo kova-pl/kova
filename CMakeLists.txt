@@ -391,6 +391,10 @@ add_library(keel_codegen STATIC
     src/codegen/debug_decode.cpp
     src/driver/host_codegen.cpp
 )
+# ccache can make __FILE__ relative to the build directory. The compiler
+# needs the checkout root even when invoked from a different working directory.
+set_source_files_properties(src/codegen/llvm_backend.cpp PROPERTIES
+    COMPILE_DEFINITIONS "KEEL_BUILD_SOURCE_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
 target_link_libraries(keel_codegen PUBLIC keel_ir_analysis)
 target_link_libraries(keel_codegen PRIVATE keel_rt keel_build)
 target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})

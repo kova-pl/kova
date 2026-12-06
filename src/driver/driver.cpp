@@ -4,12 +4,7 @@
 #include "keel/codegen/kir_backend.h"
 #include "keel/driver/ai_context.hpp"
 #include "keel/codegen/debug_decode.hpp"
-#include "check_tool.hpp"
-#include "c_bindgen.hpp"
-#include "doc_tool.hpp"
-#include "fmt_tool.hpp"
-#include "lint_tool.hpp"
-#include "lsp.hpp"
+#include "c_interop.hpp"
 #include "native_build.hpp"
 #include "tool_dispatch.hpp"
 
@@ -82,7 +77,9 @@
 namespace keel::driver {
 using namespace host_detail;
 int run_obs_cli(int argc, char** argv);
-int run_ci_governance_cli(int argc, char** argv, const std::string& compiler);
+std::string evaluate_ci_governance(const std::string& input, const std::string& base,
+                                   const std::string& evidence, const std::string& compiler,
+                                   bool ack_all);
 namespace {
 
 std::string current_executable_path(const char* argv0) {
@@ -137,14 +134,6 @@ bool enable_memory_sanitizer() {
 #else
     return ::setenv("KEEL_SANITIZE_MEM", "1", 1) == 0;
 #endif
-}
-
-bool has_cli_option(int argc, char** argv, std::string_view option) {
-    for (int i = 2; i < argc; ++i) {
-        if (std::string_view(argv[i]) == "--") break;
-        if (std::string_view(argv[i]) == option) return true;
-    }
-    return false;
 }
 
 bool check_uses_host_tool(int argc, char** argv) {
@@ -612,36 +601,6 @@ ProjectEntry resolve_project_entry(const Options& options, const fs::path& root,
 }
 
 std::optional<int> execute_local_tool(const Options& opts) {
-    if (opts.command == Options::Command::Lsp) {
-#if defined(_WIN32)
-        const auto input_mode = _setmode(_fileno(stdin), _O_BINARY);
-        const auto output_mode = _setmode(_fileno(stdout), _O_BINARY);
-#endif
-        const auto result = LanguageServer(std::cin, std::cout).run();
-#if defined(_WIN32)
-        if (input_mode != -1) _setmode(_fileno(stdin), input_mode);
-        if (output_mode != -1) _setmode(_fileno(stdout), output_mode);
-#endif
-        return result;
-    }
-    const bool has_output = opts.output_specified || opts.output_path != "a.out";
-    if (opts.command == Options::Command::Bindgen) {
-        try {
-            std::ifstream input(opts.input_path, std::ios::binary);
-            if (!input) throw std::runtime_error("cannot open C header `" + opts.input_path + "`");
-            std::ostringstream source;
-            source << input.rdbuf();
-            if (input.bad()) throw std::runtime_error("cannot read C header `" + opts.input_path + "`");
-            const SourceFile header(opts.input_path, source.str());
-            const auto bindings = CBindings(header).emit();
-            if (has_output) write_interop_output(opts.output_path, bindings);
-            else std::cout << bindings;
-            return 0;
-        } catch (const std::exception& error) {
-            std::cerr << "error: " << error.what() << '\n';
-            return 1;
-        }
-    }
     if (opts.command == Options::Command::Init) {
         try {
             init_project(opts);
@@ -678,42 +637,24 @@ int run_cli(int argc, char** argv) {
     if (sub == "obs") return run_obs_cli(argc, argv);
     if (sub == "profile") return profile_cli(std::move(opts), argc, argv);
     if (sub == "cache") return build::run_cache_cli(argc, argv);
-    if (sub == "fmt") return run_fmt_cli(argc, argv);
-    if (sub == "doc") return run_doc_cli(argc, argv);
     if (sub == "inspect" && argc >= 3 &&
         std::string_view(argv[2] ? argv[2] : "") == "ai-context") {
         return run_inspect_ai_context_cli(argc, argv);
     }
-    if (sub == "lint") return run_lint_cli(argc, argv);
     if (sub == "test") {
-        bool doc_test = false;
         for (int i = 2; i < argc; ++i) {
             const std::string_view argument = argv[i] ? argv[i] : "";
             if (argument == "--") break;
             if (argument == "--json") return run_test_json(argc, argv);
-            if (argument == "--doc") doc_test = true;
         }
-        if (doc_test)
-            return run_doctest_cli(argc, argv, current_executable_path(argc > 0 ? argv[0] : nullptr));
     }
-    if (sub == "check" && has_cli_option(argc, argv, "--ci-governance"))
-        return run_ci_governance_cli(argc, argv, has_stage1_analyzer() ? dispatch_executable_path(argc, argv) : wasm_stage1_compiler());
-    if (sub == "check") return run_check_cli(argc, argv,
-        has_stage1_analyzer() ? dispatch_executable_path(argc, argv) : std::string{});
-    if (sub == "check") opts.command = Options::Command::Check;
-    else if (sub == "build") opts.command = Options::Command::Build;
+    if (sub == "build") opts.command = Options::Command::Build;
     else if (sub == "run") opts.command = Options::Command::Run;
     else if (sub == "test") opts.command = Options::Command::Test;
     else if (sub == "bench") opts.command = Options::Command::Bench;
     else if (sub == "debug") opts.command = Options::Command::Debug;
-    else if (sub == "fmt") opts.command = Options::Command::Fmt;
     else if (sub == "init") opts.command = Options::Command::Init;
-    else if (sub == "emit-header") opts.command = Options::Command::EmitHeader;
-    else if (sub == "bindgen") opts.command = Options::Command::Bindgen;
-    else if (sub == "doc") opts.command = Options::Command::Doc;
-    else if (sub == "lint") opts.command = Options::Command::Lint;
     else if (sub == "inspect") opts.command = Options::Command::Inspect;
-    else if (sub == "lsp") opts.command = Options::Command::Lsp;
     else {
         if (const auto status =
                 dispatch_external_tool(sub, dispatch_executable_path(argc, argv), argc, argv))
@@ -743,14 +684,8 @@ int run_cli(int argc, char** argv) {
             opts.dump_ir = true;
         } else if (arg == "--emit-llvm") {
             opts.emit_llvm = true;
-        } else if (arg == "--check") {
-            opts.fmt_check = true;
         } else if (opts.input_path.empty() && !arg.empty() && !arg.starts_with('-')) {
             opts.input_path = arg;
-        } else if (arg == "--emit-c-header" && opts.command == Options::Command::Build && i + 1 < argc) {
-            opts.c_header_path = argv[++i];
-        } else if (arg.starts_with("--emit-c-header=") && opts.command == Options::Command::Build) {
-            opts.c_header_path = std::string(arg.substr(16));
         } else if ((arg == "--sanitize=mem" &&
                     (opts.command == Options::Command::Run || opts.command == Options::Command::Test)) ||
                    (arg == "--sanitize=mem,quarantine" && opts.command == Options::Command::Test)) {
@@ -1113,10 +1048,6 @@ void measure_trace_layout(build::WasmTraceSymbols& symbols, const build::WasmChu
 }
 
 }  // namespace host_detail
-
-namespace {
-
-}  // namespace
 
 namespace host_detail {
 
@@ -1580,14 +1511,14 @@ void write_json_strings(std::ostream& out, const auto& values) {
     const char* separator = "";
     out << '[';
     for (const auto& value : values) {
-        out << separator << doc_detail::json_quote(value);
+        out << separator << build::obs_detail::quote(value);
         separator = ",";
     }
     out << ']';
 }
 
 int run_test_json(int argc, char** argv) {
-    using doc_detail::json_quote;
+    using build::obs_detail::quote;
     const auto now_ns = [] {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -1661,21 +1592,21 @@ int run_test_json(int argc, char** argv) {
     if (!error.empty()) missing.emplace_back("test_execution");
     auto& out = std::cout;
     out << "{\"schema_version\":1,\"build_id\":"
-        << (build_ids.size() == 1 ? json_quote(*build_ids.begin()) : "null")
-        << ",\"status\":" << json_quote(missing.empty() ? "ok" : "partial")
+        << (build_ids.size() == 1 ? quote(*build_ids.begin()) : "null")
+        << ",\"status\":" << quote(missing.empty() ? "ok" : "partial")
         << ",\"coverage\":{\"window\":{\"start_mono_ns\":" << start << ",\"end_mono_ns\":" << now_ns()
         << "},\"dropped\":" << (static_cast<int>(output_truncated) + static_cast<int>(evidence_truncated))
         << ",\"missing\":";
     write_json_strings(out, missing);
     out << "},\"data\":{\"exit_code\":" << status << ",\"build_ids\":";
     write_json_strings(out, build_ids);
-    out << ",\"output\":" << json_quote(output);
+    out << ",\"output\":" << quote(output);
     if (!evidence.empty()) {
         out << ",\"evidence\":[";
         for (size_t i = 0; i < evidence.size(); ++i) out << (i ? "," : "") << evidence[i];
         out << ']';
     }
-    if (!error.empty()) out << ",\"reason\":" << json_quote(error);
+    if (!error.empty()) out << ",\"reason\":" << quote(error);
     out << "}}\n";
     return status;
 }
@@ -1729,7 +1660,7 @@ std::string compare_bench_baseline(const Options& opts, BenchResult& result) {
         if (actual->second == expected) continue;
         const bool exceeds = actual->second > expected;
         regressed |= exceeds;
-        differences << separator << doc_detail::json_quote(name) << ":{\"baseline\":";
+        differences << separator << build::obs_detail::quote(name) << ":{\"baseline\":";
         write_bench_counter(differences, expected);
         differences << ",\"actual\":";
         write_bench_counter(differences, actual->second);
@@ -1742,19 +1673,19 @@ std::string compare_bench_baseline(const Options& opts, BenchResult& result) {
 }
 
 void print_bench_json(const Options& opts, const BenchResult& result, uint64_t start, uint64_t end) {
-    using doc_detail::json_quote;
+    using build::obs_detail::quote;
     const char* status = result.latency.empty() ? "unavailable" : result.missing.empty() ? "ok" : "partial";
     auto& out = std::cout;
-    out << "{\"schema_version\":1,\"build_id\":" << (result.build_id.empty() ? "null" : json_quote(result.build_id))
-        << ",\"status\":" << json_quote(status)
+    out << "{\"schema_version\":1,\"build_id\":" << (result.build_id.empty() ? "null" : quote(result.build_id))
+        << ",\"status\":" << quote(status)
         << ",\"coverage\":{\"window\":{\"start_mono_ns\":" << start << ",\"end_mono_ns\":" << end
         << "},\"dropped\":" << (result.latency.size() - result.logical_samples) << ",\"missing\":";
     write_json_strings(out, result.missing);
-    out << "},\"data\":{\"fixture\":" << json_quote(opts.input_path)
-        << ",\"fixture_digest\":" << json_quote(result.fixture_digest)
-        << ",\"target\":" << json_quote(result.target)
-        << ",\"optimization\":" << json_quote(result.optimization)
-        << ",\"coro_mode\":" << json_quote(result.coro_mode)
+    out << "},\"data\":{\"fixture\":" << quote(opts.input_path)
+        << ",\"fixture_digest\":" << quote(result.fixture_digest)
+        << ",\"target\":" << quote(result.target)
+        << ",\"optimization\":" << quote(result.optimization)
+        << ",\"coro_mode\":" << quote(result.coro_mode)
         << ",\"iterations\":" << opts.bench_iterations << ",\"warmup\":" << opts.bench_warmup
         << ",\"counter_coverage\":{\"string_cstr_ptr_boundary\":\"untracked\","
            "\"bytes_handle_boundary\":\"untracked\",\"evacuation\":\"runtime_german_string_and_bytes\","
@@ -1768,7 +1699,7 @@ void print_bench_json(const Options& opts, const BenchResult& result, uint64_t s
         out << "{\"status\":\"not_requested\"}";
     } else if (result.instructions.empty()) {
         out << "{\"status\":\"unavailable\",\"reason\":"
-            << json_quote(result.pmu_reason.empty() ? "no hardware counter samples" : result.pmu_reason) << '}';
+            << quote(result.pmu_reason.empty() ? "no hardware counter samples" : result.pmu_reason) << '}';
     } else {
         out << "{\"status\":\"" << (result.instructions.size() == opts.bench_iterations ? "ok" : "partial")
             << "\",\"scope\":\"main_thread_user_space\",\"window\":\"runtime_initialization_to_exit\","
@@ -1779,7 +1710,7 @@ void print_bench_json(const Options& opts, const BenchResult& result, uint64_t s
             separator = ",";
         }
         out << ']';
-        if (!result.pmu_reason.empty()) out << ",\"reason\":" << json_quote(result.pmu_reason);
+        if (!result.pmu_reason.empty()) out << ",\"reason\":" << quote(result.pmu_reason);
         out << '}';
     }
     out << "},\"logical_counters\":";
@@ -1788,7 +1719,7 @@ void print_bench_json(const Options& opts, const BenchResult& result, uint64_t s
         out << '{';
         const char* separator = "";
         for (const auto& [name, value] : result.counters) {
-            out << separator << json_quote(name) << ':';
+            out << separator << quote(name) << ':';
             write_bench_counter(out, value);
             separator = ",";
         }
@@ -1911,7 +1842,7 @@ BenchResult collect_bench(const Options& opts, const std::string& compiler) {
         try {
             result.baseline_diff = compare_bench_baseline(opts, result);
         } catch (const std::runtime_error& error) {
-            result.baseline_diff = "{\"status\":\"unavailable\",\"reason\":" + doc_detail::json_quote(error.what()) + "}";
+            result.baseline_diff = "{\"status\":\"unavailable\",\"reason\":" + build::obs_detail::quote(error.what()) + "}";
             result.missing.emplace_back("baseline_comparison");
             result.exit_code = 1;
         }
@@ -1960,16 +1891,16 @@ int run_profile(const Options& opts, const std::string& compiler) {
         std::cout << '\n';
         return result.exit_code;
     }
-    using doc_detail::json_quote;
+    using build::obs_detail::quote;
     auto& out = std::cout;
-    out << "{\"schema_version\":1,\"build_id\":" << json_quote(result.build_id)
-        << ",\"status\":\"" << (available ? "partial" : "unavailable") << "\",\"metric\":" << json_quote(metric)
+    out << "{\"schema_version\":1,\"build_id\":" << quote(result.build_id)
+        << ",\"status\":\"" << (available ? "partial" : "unavailable") << "\",\"metric\":" << quote(metric)
         << ",\"coverage\":{\"window\":{\"start_mono_ns\":" << result.start_ns << ",\"end_mono_ns\":" << result.end_ns
-        << "},\"dropped\":0,\"missing\":[" << json_quote(missing) << "]},\"hot_sites\":[],\"data\":{\"value\":";
+        << "},\"dropped\":0,\"missing\":[" << quote(missing) << "]},\"hot_sites\":[],\"data\":{\"value\":";
     if (available) write_bench_counter(out, measurement->second);
     else out << "null";
-    out << ",\"fixture_digest\":" << json_quote(result.fixture_digest) << ",\"target\":" << json_quote(result.target)
-        << ",\"optimization\":" << json_quote(result.optimization) << ",\"coro_mode\":" << json_quote(result.coro_mode) << "}}\n";
+    out << ",\"fixture_digest\":" << quote(result.fixture_digest) << ",\"target\":" << quote(result.target)
+        << ",\"optimization\":" << quote(result.optimization) << ",\"coro_mode\":" << quote(result.coro_mode) << "}}\n";
     return result.exit_code;
 }
 
@@ -3409,6 +3340,46 @@ const char* host_string_result(std::string_view value) {
 
 }  // namespace
 
+extern "C" const char* keel_host_governance_report(const char* input, const char* base,
+    const char* evidence, const char* compiler, int64_t ack_all) {
+    return host_string_result(evaluate_ci_governance(input, base, evidence, compiler, ack_all != 0));
+}
+
+extern "C" const char* keel_host_lint_profile_report(const char* lint_report, const char* profile,
+    const char* manifest, int64_t json) {
+    try {
+        const auto report = sema::JsonReader(lint_report).read();
+        std::vector<std::string> files;
+        for (const auto& target : report.at("targets").items()) files.push_back(target.at("path").text());
+        auto attribution = detail::load_profile_attribution({profile, manifest}, files);
+
+        std::map<std::string, detail::SourceFileModel> models;
+        for (const auto& warning : report.at("warnings").items()) {
+            if (warning.at("ack_status").text() != "unacked") continue;
+            const auto file = warning.at("file").text();
+            if (std::ranges::none_of(attribution.sites, [&](const auto& site) { return site.file == file; }))
+                continue;
+            auto found = models.find(file);
+            if (found == models.end()) found = models.emplace(file, detail::load_source_model(file)).first;
+            detail::merge_profile_hint(attribution, found->second, warning.at("line").number<int>().value_or(0),
+                warning.at("symbol").text(), {warning.at("finding_id").text(), warning.at("rule").text(),
+                                              warning.at("ai_hint").text()});
+        }
+
+        std::ostringstream output;
+        if (json) {
+            output << report.source.substr(0, report.source.size() - 1);
+            detail::write_profile_json_fields(output, attribution);
+            output << "}\n";
+        } else {
+            detail::write_profile_text(output, attribution);
+        }
+        return host_string_result(output.str());
+    } catch (const std::exception& error) {
+        return host_string_result(std::string("error: ") + error.what() + "\n");
+    }
+}
+
 // The Stage-1 metadata CLI writes its header to stdout. A regular .bmeta
 // destination can also carry an adjacent executable comptime payload.
 extern "C" const char* keel_host_bmeta_companion_path() {
@@ -4247,12 +4218,12 @@ public:
         const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started);
         if (document.ends_with('\n')) document.pop_back();
         const auto payload = output.empty() ? "\"analysis\":" + document
-                                            : "\"output\":" + doc_detail::json_quote(output);
+                                            : "\"output\":" + build::obs_detail::quote(output);
         return "\"ok\":true," + payload + ",\"elapsed_ms\":" + std::to_string(elapsed.count());
     }
 
     static std::string failure(std::string_view error, std::string_view diagnostics = "[]") {
-        return "\"ok\":false,\"error\":" + doc_detail::json_quote(error) +
+        return "\"ok\":false,\"error\":" + build::obs_detail::quote(error) +
                ",\"diagnostics\":" + std::string(diagnostics.empty() ? "[]" : diagnostics);
     }
 

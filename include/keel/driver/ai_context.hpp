@@ -1,6 +1,6 @@
 #pragma once
 
-#include "keel/build/lint_tool.hpp"
+#include "keel/driver/profile_attribution.hpp"
 #include "keel/driver/baseline.hpp"
 #include "keel/driver/stage1_bridge.hpp"
 
@@ -405,10 +405,7 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
     }
 
     const auto canonical_file = detail::canonical_string(file);
-    const auto project_root = detail::find_project_root(canonical_file);
-    const auto root_text = project_root.empty() ? std::string{} : project_root.generic_string();
-    const auto relative_file = detail::source_relative_path(canonical_file, root_text);
-    const auto model = detail::load_source_model(canonical_file, relative_file);
+    const auto model = detail::load_source_model(canonical_file);
 
     std::string compiler;
     if (argc > 0 && argv[0]) {
@@ -437,18 +434,10 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
         imports = parse_source_imports(model);
     }
 
-    auto report = detail::lint_targets({canonical_file}, compiler, root_text, true,
-                                      snapshot ? &*snapshot : nullptr);
-    BaselineLedger ledger;
-    if (!project_root.empty()) {
-        const auto baseline_path =
-            baseline_path_for_project(project_root, {canonical_file});
-        std::string baseline_error;
-        if (fs::is_regular_file(baseline_path, error)) {
-            (void)read_baseline(baseline_path, ledger, baseline_error);
-        }
-    }
-    detail::apply_baseline_statuses(report, ledger);
+    const auto lint = detail::run_process(compiler, {"lint", canonical_file, "--ai-hints", "--json"});
+    const auto report = lint.out.empty() ? sema::Json{} : sema::JsonReader(lint.out).read();
+    const auto& warnings = report.at("warnings").items();
+    const auto acked_count = report.at("acked_count").number<std::size_t>().value_or(0);
 
     auto selected = semantic ? semantic_symbols(*snapshot, model) : bootstrap_symbols(model);
     if (!symbol_filter.empty()) {
@@ -469,22 +458,22 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
 
     std::vector<std::string> optimization_opportunities;
     std::vector<std::string> tail_latency_risks;
-    for (const auto& warning : report.warnings) {
-        if (warning.info.stale || warning.info.ack_status != "unacked") continue;
-        if (attribution && warning.lint.file == model.path) {
-            detail::merge_profile_hint(*attribution, model, warning.lint.line, warning.info.symbol,
-                {warning.info.finding_id, warning.lint.rule, warning.info.ai_hint});
+    for (const auto& warning : warnings) {
+        if (warning.at("ack_status").text() != "unacked") continue;
+        if (attribution && warning.at("file").text() == model.path) {
+            detail::merge_profile_hint(*attribution, model, warning.at("line").number<int>().value_or(0), warning.at("symbol").text(),
+                {warning.at("finding_id").text(), warning.at("rule").text(), warning.at("ai_hint").text()});
         }
-        const auto label = warning.info.symbol.empty() ? std::string("<file>")
-                                                       : warning.info.symbol;
-        if (warning.info.category == "ai_optimization") {
+        const auto label = warning.at("symbol").text().empty() ? std::string("<file>")
+                                                       : warning.at("symbol").text();
+        if (warning.at("category").text() == "ai_optimization") {
             optimization_opportunities.push_back(
-                label + ": " + warning.info.suggested_annotation + " (" +
-                warning.lint.rule + ")");
-        } else if (warning.info.category == "tail_latency") {
+                label + ": " + warning.at("suggested_annotation").text() + " (" +
+                warning.at("rule").text() + ")");
+        } else if (warning.at("category").text() == "tail_latency") {
             tail_latency_risks.push_back(
-                label + ": " + warning.lint.rule + " at line " +
-                std::to_string(warning.lint.line));
+                label + ": " + warning.at("rule").text() + " at line " +
+                std::to_string(warning.at("line").number<int>().value_or(0)));
         }
     }
     std::vector<std::string> module_boundaries;
@@ -522,20 +511,20 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
             }
         }
         std::size_t unacked = 0;
-        for (const auto& warning : report.warnings) {
-            if (!warning.info.stale && warning.info.ack_status == "unacked") ++unacked;
+        for (const auto& warning : warnings) {
+            if (warning.at("ack_status").text() == "unacked") ++unacked;
         }
-        std::cout << "findings: " << unacked << " unacked, " << report.acked_count
+        std::cout << "findings: " << unacked << " unacked, " << acked_count
                   << " acked\n";
-        for (const auto& warning : report.warnings) {
-            if (warning.info.stale || warning.info.ack_status != "unacked") continue;
-            std::cout << "  " << warning.lint.rule << " [" << warning.info.category << "] "
-                      << warning.info.symbol << ':' << warning.lint.line << " "
-                      << warning.lint.message << '\n';
-            if (!warning.info.ai_hint.empty())
-                std::cout << "    hint: " << warning.info.ai_hint << '\n';
-            if (!warning.info.ack_command.empty())
-                std::cout << "    ack: " << warning.info.ack_command << '\n';
+        for (const auto& warning : warnings) {
+            if (warning.at("ack_status").text() != "unacked") continue;
+            std::cout << "  " << warning.at("rule").text() << " [" << warning.at("category").text() << "] "
+                      << warning.at("symbol").text() << ':' << warning.at("line").number<int>().value_or(0) << " "
+                      << warning.at("message").text() << '\n';
+            if (!warning.at("ai_hint").text().empty())
+                std::cout << "    hint: " << warning.at("ai_hint").text() << '\n';
+            if (!warning.at("ack_command").text().empty())
+                std::cout << "    ack: " << warning.at("ack_command").text() << '\n';
         }
         std::cout << "summary:\n";
         std::cout << "  optimization_opportunities: " << optimization_opportunities.size()
@@ -585,13 +574,13 @@ inline int run_inspect_ai_context_cli(int argc, char** argv) {
     }
     out << "],\"findings\":[";
     bool first_finding = true;
-    for (const auto& warning : report.warnings) {
-        if (warning.info.stale || warning.info.ack_status != "unacked") continue;
+    for (const auto& warning : warnings) {
+        if (warning.at("ack_status").text() != "unacked") continue;
         if (!first_finding) out << ',';
         first_finding = false;
-        out << detail::lint_json(warning.lint, warning.lint.file, &warning.info);
+        out << warning.source;
     }
-    out << "],\"acked_findings_count\":" << report.acked_count
+    out << "],\"acked_findings_count\":" << acked_count
         << ",\"summary\":{\"optimization_opportunities\":";
     write_string_array(out, optimization_opportunities);
     out << ",\"module_boundaries\":";

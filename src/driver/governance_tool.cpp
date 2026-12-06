@@ -1,11 +1,11 @@
 #include "keel/build/obs_manifest.hpp"
-#include "lint_tool.hpp"
+#include "keel/driver/tool_support.hpp"
 
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
-#include <iostream>
 #include <list>
+#include <sstream>
 
 namespace keel::driver {
 namespace {
@@ -84,31 +84,11 @@ void read_git_evidence(GitEvidence& evidence, const fs::path& from, std::string 
 
 }  // namespace
 
-int run_ci_governance_cli(int argc, char** argv, const std::string& compiler) {
-    std::string base = environment("KEEL_CI_GOVERNANCE_BASE");
-    if (base.empty()) base = environment("GITHUB_BASE_SHA");
-    if (base.empty()) {
-        const auto ref = environment("GITHUB_BASE_REF");
-        if (!ref.empty()) base = "origin/" + ref;
-    }
-    std::string evidence_path = environment("KEEL_CI_GOVERNANCE_EVIDENCE");
-    std::string input;
-    bool json = false, ack_all = false;
+std::string evaluate_ci_governance(const std::string& input, const std::string& base,
+                                   const std::string& evidence_path, const std::string& compiler,
+                                   bool ack_all) {
+    using build::obs_detail::quote;
     try {
-        for (int i = 2; i < argc; ++i) {
-            const std::string_view arg = argv[i];
-            if (arg == "--ci-governance") continue;
-            if (arg == "--json" || arg == "--format=json") json = true;
-            else if (arg == "--ack-all") ack_all = true;
-            else if (arg.starts_with("--governance-base=") && arg.size() > 18) base = arg.substr(18);
-            else if (arg.starts_with("--governance-evidence=") && arg.size() > 22) evidence_path = arg.substr(22);
-            else if (!arg.starts_with('-') && input.empty()) input = arg;
-            else if (arg == "--help") {
-                std::cout << "usage: keelc check [file|project] --ci-governance [--governance-base=<ref>] "
-                             "[--governance-evidence=<path>] [--json]\n";
-                return 0;
-            } else throw std::invalid_argument("invalid governance option " + std::string(arg));
-        }
         const fs::path entry = input.empty() ? fs::current_path() : fs::absolute(input);
         const auto directory = fs::is_directory(entry) ? entry : entry.parent_path();
         GitEvidence git;
@@ -163,23 +143,17 @@ int run_ci_governance_cli(int argc, char** argv, const std::string& compiler) {
             throw std::runtime_error(
                 "governance base is required on a clean checkout; pass --governance-base=<ref> "
                 "or set KEEL_CI_GOVERNANCE_BASE");
-        if (json) {
-            using build::obs_detail::quote;
-            std::cout << "{\"ok\":" << (findings.empty() ? "true" : "false") << ",\"findings\":[";
-            for (size_t i = 0; i < findings.size(); ++i) {
-                const auto& item = findings[i];
-                std::cout << (i ? "," : "") << "{\"code\":" << quote(item.code) << ",\"scope\":" << quote(item.scope)
-                          << ",\"message\":" << quote(item.message) << '}';
-            }
-            std::cout << "]}\n";
-        } else {
-            for (const auto& item : findings)
-                std::cerr << item.code << " " << item.scope << ": " << item.message << '\n';
+        std::ostringstream report;
+        report << "{\"ok\":" << (findings.empty() ? "true" : "false") << ",\"findings\":[";
+        for (size_t i = 0; i < findings.size(); ++i) {
+            const auto& item = findings[i];
+            report << (i ? "," : "") << "{\"code\":" << quote(item.code) << ",\"scope\":" << quote(item.scope)
+                   << ",\"message\":" << quote(item.message) << '}';
         }
-        return findings.empty() ? 0 : 1;
+        report << "]}";
+        return report.str();
     } catch (const std::exception& error) {
-        std::cerr << "error: " << error.what() << '\n';
-        return 2;
+        return "{\"error\":" + quote(error.what()) + "}";
     }
 }
 

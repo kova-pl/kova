@@ -109,7 +109,7 @@ fn driver_flag_option(name: String) -> bool {
         name == "--eject-build" || name == "--sim" || name == "--shrink" || name == "--doc" ||
         name == "--all-targets" || name == "--watch" || name == "--watch-once" ||
         name == "--timings" || name == "--time-report" || name == "--verify-llvm" ||
-        name == "--ci-governance" || name == "--help" || name == "-h"
+        name == "--ci-governance" || name == "--ack-all" || name == "--help" || name == "-h"
 }
 
 fn driver_option_allowed(command: String, name: String) -> bool {
@@ -117,6 +117,7 @@ fn driver_option_allowed(command: String, name: String) -> bool {
     if name == "--release-symbols" || name == "--obs-anchors" || name == "--verify-perf-lock" ||
         name == "--timings-chrome" || name == "--emit-c-header" || name == "--shared" || name == "--eject-build" { return command == "build" }
     if name == "--probe" || name == "--sanitize" { return command == "run" || command == "test" }
+    if name == "--ack-all" { return command == "check" }
     if name == "--all-targets" || name == "--watch" || name == "--watch-once" || name == "--watch-cycles" ||
         name == "--ci-governance" || name == "--governance-base" || name == "--governance-evidence" { return command == "check" }
     return true
@@ -144,7 +145,7 @@ fn driver_validate_plan(plan: DriverCommandPlan) {
     let chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
     let wasm = starts_with(target, "wasm32-") || starts_with(target, "wasm64-")
     if driver_has_option(plan, "--compiler") && !driver_has_option(plan, "--doc") { driver_bad(plan, -1, "--compiler requires --doc") }
-    if (driver_has_option(plan, "--governance-base") || driver_has_option(plan, "--governance-evidence")) && !driver_has_option(plan, "--ci-governance") {
+    if (driver_has_option(plan, "--governance-base") || driver_has_option(plan, "--governance-evidence") || driver_has_option(plan, "--ack-all")) && !driver_has_option(plan, "--ci-governance") {
         driver_bad(plan, -1, "governance options require --ci-governance")
     }
     if driver_has_option(plan, "--analysis-filter") && !driver_has_option(plan, "--emit-analysis") {
@@ -194,7 +195,7 @@ fn driver_parse_tool(mut plan: DriverCommandPlan, argv: Vec[String]) -> DriverCo
         while p < byte_len(arg) { if byte_at(arg, p) == 61 { equal = p; break }; p += 1 }
         if equal >= 0 { name = byte_slice(arg, 0, equal); value = byte_slice(arg, equal + 1, byte_len(arg)) }
         if name == "--output" && plan.command == "doc" { name = "-o" }
-        let lint_value = plan.command == "lint" && (name == "--baseline" || name == "--ack" || name == "--reason")
+        let lint_value = plan.command == "lint" && (name == "--baseline" || name == "--ack" || name == "--reason" || name == "--profile" || name == "--obs-manifest")
         let lint_host = plan.command == "lint" && (lint_value || name == "--fix" || name == "--no-baseline" ||
             name == "--update-baseline" || name == "--show-acked" || name == "--ai-hints" || name == "--strict-ai" || name == "--ack-all")
         let valued = lint_value || name == "--format" || (name == "-o" && plan.command == "doc")
@@ -292,7 +293,12 @@ pub fn driver_parse_cli(argv: Vec[String]) -> DriverCommandPlan {
                 }
             } else if !driver_flag_option(name) || equal >= 0 { driver_bad(plan, at, "unknown option: " + arg); break }
             if !driver_option_allowed(plan.command, name) { driver_bad(plan, at, name + " is invalid for " + plan.command) }
-            if !driver_valid_value(plan.command, name, value) { driver_bad(plan, at, "invalid value for " + name) }
+            if !driver_valid_value(plan.command, name, value) {
+                let message = if name == "--seed" { "invalid test argument `" + arg + "`" }
+                    else if arg == "--obs-anchors=service-boundaries" { "--obs-anchors=service-boundaries is unsupported until Tier 2 probes are emitted" }
+                    else { "invalid value for " + name }
+                driver_bad(plan, at, message)
+            }
         }
         plan.options.push(DriverOption { name: name, value: value })
         if name == "-o" { plan.output = value; plan.output_specified = true }
@@ -303,7 +309,7 @@ pub fn driver_parse_cli(argv: Vec[String]) -> DriverCommandPlan {
         i += 1
     }
     if plan.opt_level < 0 { plan.opt_level = if release { 3 } else { 0 } }
-    if plan.command != "check" && plan.inputs.len() > 1 { driver_bad(plan, -1, "expected one source or project") }
+    if (plan.command != "check" || driver_has_option(plan, "--ci-governance")) && plan.inputs.len() > 1 { driver_bad(plan, -1, "expected one source or project") }
     let mut input_index = 0
     while input_index < plan.inputs.len() { if plan.inputs.index_get(input_index) == "" { driver_bad(plan, -1, "empty target path") }; input_index += 1 }
     driver_validate_plan(plan)
