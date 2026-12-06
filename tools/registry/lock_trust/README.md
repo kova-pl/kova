@@ -1,11 +1,11 @@
-# Kovar Registry Lock, Trust, and Offline Replay
+# Kova Registry Lock, Trust, and Offline Replay
 
 This directory defines two deterministic formats and the tooling around them:
 
-- `kovar.registry.lock/v1` records one resolved package graph with immutable
+- `kova.registry.lock/v1` records one resolved package graph with immutable
   source identities, artifact SHA-256 digests, Ed25519 signatures, and exact
   transitive dependency edges.
-- `kovar.registry.trust/v1` is a canonical key ring with active, revoked, and
+- `kova.registry.trust/v1` is a canonical key ring with active, revoked, and
   expired signer states.
 
 The implementation is dependency-free Python 3.10+ and performs no network
@@ -20,7 +20,7 @@ point and one trailing newline:
 ```json
 {
   "digest": "sha256:...",
-  "format": "kovar.registry.lock/v1",
+  "format": "kova.registry.lock/v1",
   "index_digest": "sha256:...",
   "packages": [
     {
@@ -37,7 +37,7 @@ point and one trailing newline:
         "artifact_digest": "sha256:...",
         "kind": "tarball",
         "signature_key_id": "ed25519:release-2026",
-        "url": "https://pkg.kovar.dev/artifacts/http_client-1.4.3.tar.zst"
+        "url": "https://pkg.kova.dev/artifacts/http_client-1.4.3.tar.zst"
       },
       "version": "1.4.3"
     }
@@ -55,7 +55,7 @@ The lock digest is:
 
 ```text
 sha256:<hex SHA-256 of canonical_json({
-  "format": "kovar.registry.lock/v1",
+  "format": "kova.registry.lock/v1",
   "index_digest": "...",          // omitted when absent
   "packages": [...]
 })>
@@ -74,13 +74,13 @@ JSON payload below, excluding the signature itself:
 ```json
 {
   "dependencies": [{"name": "json_core", "version": "1.2.0"}],
-  "format": "kovar.registry.lock.package/v1",
+  "format": "kova.registry.lock.package/v1",
   "name": "http_client",
   "source": {
     "artifact_digest": "sha256:...",
     "kind": "tarball",
     "signature_key_id": "ed25519:release-2026",
-    "url": "https://pkg.kovar.dev/artifacts/http_client-1.4.3.tar.zst"
+    "url": "https://pkg.kova.dev/artifacts/http_client-1.4.3.tar.zst"
   },
   "version": "1.4.3"
 }
@@ -96,7 +96,7 @@ signature is over:
 
 ```json
 {
-  "format": "kovar.registry.index.package/v1",
+  "format": "kova.registry.index.package/v1",
   "package": { "...": "canonical index package record" }
 }
 ```
@@ -113,13 +113,18 @@ URL-safe base64.
 ## Trust store
 
 ```json
-{"format":"kovar.registry.trust/v1","keys":[{"algorithm":"ed25519","comment":"release signing key","expires_at":"2027-01-01T00:00:00Z","key_id":"ed25519:release-2026","public_key":"base64url-32-byte-key","status":"active"}]}
+{"format":"kova.registry.trust/v1","keys":[{"algorithm":"ed25519","comment":"release signing key","expires_at":"2027-01-01T00:00:00Z","key_id":"ed25519:release-2026","public_key":"base64url-32-byte-key","status":"active"}]}
 ```
 
 Only `format` and `keys` are stored in canonical trust-store files. Key members
 are `algorithm`, `key_id`, `public_key`, `status`, and optionally `expires_at`
 and `comment`. A trust-store digest is available as `TrustStore.digest` and is
 accepted as an optional input member for corruption detection.
+
+New lockfiles, trust stores, and package signing payloads use `kova.*`.
+Readers also accept `kovar.registry.lock/v1` and `kovar.registry.trust/v1`.
+Serializing a parsed legacy document preserves its format and digest. Legacy
+package signatures are checked against the corresponding legacy payload bytes.
 
 Key status is evaluated as follows:
 
@@ -217,13 +222,13 @@ must satisfy at least one matching index requirement. Use the
 python3 -B -m tools.registry.lock_trust lock index.json \
   --require 'http_client=^1.4' \
   --signing-key release.seed --key-id ed25519:release-2026 \
-  -o kovar.lock
+  -o kova.lock
 
-python3 -B -m tools.registry.lock_trust verify kovar.lock \
+python3 -B -m tools.registry.lock_trust verify kova.lock \
   --trust trust.json --index index.json \
   --expected-lock-digest "$TRUSTED_LOCK_DIGEST" --cache .cache
 
-python3 -B -m tools.registry.lock_trust replay kovar.lock \
+python3 -B -m tools.registry.lock_trust replay kova.lock \
   --trust trust.json --cache .cache --output-dir vendor
 
 python3 -B -m tools.registry.lock_trust trust trust.json \

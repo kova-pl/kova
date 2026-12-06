@@ -1,4 +1,4 @@
-"""Stable failures raised by the Kovar registry lock and trust tooling."""
+"""Stable failures raised by the Kova registry lock and trust tooling."""
 
 from __future__ import annotations
 

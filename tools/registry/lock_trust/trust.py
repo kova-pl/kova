@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import hashlib
 from pathlib import Path
@@ -34,18 +34,18 @@ from .model import (
     LockedPackage,
     Lockfile,
     SignatureMetadata,
+    _legacy_package_payload_bytes,
     canonical_index_payload,
     canonical_signing_payload,
-    index_package_payload_bytes,
-    locked_package_payload_bytes,
     validate_key_id,
     validate_lockfile,
     validate_signature_metadata,
 )
 
 
-TRUST_FORMAT = "kovar.registry.trust/v1"
+TRUST_FORMAT = "kova.registry.trust/v1"
 KEY_STATUSES = ("active", "revoked", "expired")
+_LEGACY_TRUST_FORMAT = "kovar.registry.trust/v1"
 _PUBLIC_KEY_BYTES = 32
 _SIGNATURE_BYTES = 64
 
@@ -154,6 +154,7 @@ class TrustedKey:
     status: str = "active"
     expires_at: str | None = None
     comment: str | None = None
+    _legacy_store_format: bool = field(default=False, kw_only=True, repr=False, compare=False)
 
     @property
     def public_key_bytes(self) -> bytes:
@@ -307,6 +308,7 @@ def validate_trusted_key(
         status=status,
         expires_at=expires_at,
         comment=comment,
+        _legacy_store_format=key._legacy_store_format,
     )
 
 
@@ -362,9 +364,14 @@ class TrustStore:
     """A deterministic key ring used to authenticate signed registry data."""
 
     keys: tuple[TrustedKey, ...]
+    _legacy_format: bool = field(default=False, kw_only=True, repr=False)
 
     @property
     def format(self) -> str:
+        if self._legacy_format or (
+            self.keys and all(key._legacy_store_format for key in self.keys)
+        ):
+            return _LEGACY_TRUST_FORMAT
         return TRUST_FORMAT
 
     @property
@@ -374,7 +381,7 @@ class TrustStore:
 
     def body(self) -> dict[str, Any]:
         canonical = validate_trust_store(self)
-        return _trust_store_body(canonical.keys)
+        return _trust_store_body(canonical.keys, canonical.format)
 
     def to_mapping(self) -> dict[str, Any]:
         return validate_trust_store(self).body()
@@ -438,13 +445,13 @@ class TrustStore:
                 break
         else:
             keys.append(checked)
-        return validate_trust_store(TrustStore(tuple(keys)))
+        return validate_trust_store(replace(self, keys=tuple(keys)))
 
     def without_key(self, key_id: str) -> "TrustStore":
         self.key(key_id)
         return validate_trust_store(
-            TrustStore(
-                tuple(key for key in self.keys if key.key_id != key_id)
+            replace(
+                self, keys=tuple(key for key in self.keys if key.key_id != key_id)
             )
         )
 
@@ -519,9 +526,9 @@ KeyRing = TrustStore
 TrustStoreModel = TrustStore
 
 
-def _trust_store_body(keys: tuple[TrustedKey, ...]) -> dict[str, Any]:
+def _trust_store_body(keys: tuple[TrustedKey, ...], trust_format: str) -> dict[str, Any]:
     return {
-        "format": TRUST_FORMAT,
+        "format": trust_format,
         "keys": [key.to_mapping() for key in keys],
     }
 
@@ -543,6 +550,9 @@ def validate_trust_store(
     seen: set[str] = set()
     for index, key in enumerate(values):
         item = validate_trusted_key(key, path=f"{path}.keys[{index}]")
+        if store._legacy_format and not item._legacy_store_format:
+            # Keep the format when callers reassemble a store from its keys.
+            item = replace(item, _legacy_store_format=True)
         if item.key_id in seen:
             raise _fail(
                 f"duplicate trusted key {item.key_id!r}",
@@ -552,7 +562,7 @@ def validate_trust_store(
         seen.add(item.key_id)
         keys.append(item)
     keys.sort(key=lambda item: item.key_id)
-    return TrustStore(keys=tuple(keys))
+    return TrustStore(keys=tuple(keys), _legacy_format=store._legacy_format)
 
 
 def trust_store_from_mapping(
@@ -568,7 +578,7 @@ def trust_store_from_mapping(
         path=path,
     )
     declared_format = _string(obj["format"], path + ".format", "invalid_format")
-    if declared_format != TRUST_FORMAT:
+    if declared_format not in (TRUST_FORMAT, _LEGACY_TRUST_FORMAT):
         raise _fail(
             f"unsupported trust format {declared_format!r}; expected {TRUST_FORMAT!r}",
             path + ".format",
@@ -578,7 +588,10 @@ def trust_store_from_mapping(
         trusted_key_from_mapping(item, path=f"{path}.keys[{index}]")
         for index, item in enumerate(_list(obj["keys"], path + ".keys"))
     )
-    store = validate_trust_store(TrustStore(keys=keys), path=path)
+    store = validate_trust_store(
+        TrustStore(keys=keys, _legacy_format=declared_format == _LEGACY_TRUST_FORMAT),
+        path=path,
+    )
     if "digest" in obj:
         from ..index_format import normalize_sha256
 
@@ -1080,6 +1093,17 @@ def verify_signature(
         data,
         checked_signature.value,
     )
+    # Detached package signatures may predate the rename. Raw bytes and
+    # mappings are always verified exactly as supplied.
+    if not valid and (
+        isinstance(payload, PackageRecord)
+        or (isinstance(payload, LockedPackage) and not payload._uses_legacy_payload())
+    ):
+        valid = ed25519_verify(
+            key.public_key_bytes,
+            _legacy_package_payload_bytes(payload),
+            checked_signature.value,
+        )
     if not valid:
         raise SignatureMismatchError(
             "signature does not match the canonical payload",
@@ -1105,7 +1129,7 @@ def verify_locked_package(
             code="missing_signature",
         )
     key = verify_signature(
-        locked_package_payload_bytes(canonical),
+        canonical,
         canonical.signature,
         trust_store,
         now=now,
@@ -1134,7 +1158,7 @@ def verify_index_package(
             code="signer_mismatch",
         )
     return verify_signature(
-        index_package_payload_bytes(record),
+        record,
         checked,
         trust_store,
         now=now,

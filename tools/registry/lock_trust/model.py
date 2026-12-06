@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 import re
 from typing import Any
 
@@ -39,11 +39,15 @@ from .errors import (
 )
 
 
-FORMAT = "kovar.registry.lock/v1"
+FORMAT = "kova.registry.lock/v1"
 LOCK_FORMAT = FORMAT
-PACKAGE_PAYLOAD_FORMAT = "kovar.registry.lock.package/v1"
-INDEX_PACKAGE_PAYLOAD_FORMAT = "kovar.registry.index.package/v1"
+PACKAGE_PAYLOAD_FORMAT = "kova.registry.lock.package/v1"
+INDEX_PACKAGE_PAYLOAD_FORMAT = "kova.registry.index.package/v1"
 SUPPORTED_SIGNATURE_ALGORITHMS = ("ed25519",)
+
+_LEGACY_FORMAT = "kovar.registry.lock/v1"
+_LEGACY_PACKAGE_PAYLOAD_FORMAT = "kovar.registry.lock.package/v1"
+_LEGACY_INDEX_PACKAGE_PAYLOAD_FORMAT = "kovar.registry.index.package/v1"
 
 _KEY_ID_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._:+/-]{0,255}$",
@@ -127,6 +131,8 @@ class SignatureMetadata:
     algorithm: str
     key_id: str
     value: str
+    # Keep the signing domain with entries copied out of a legacy lockfile.
+    _legacy_lock_payload: bool = field(default=False, kw_only=True, repr=False)
 
     def to_mapping(self) -> dict[str, str]:
         value = (
@@ -199,6 +205,7 @@ def validate_signature_metadata(
         algorithm=algorithm,
         key_id=key_id,
         value=value,
+        _legacy_lock_payload=signature._legacy_lock_payload,
     )
 
 
@@ -314,6 +321,9 @@ class LockedPackage:
     def key(self) -> tuple[str, str]:
         return (self.name, self.version)
 
+    def _uses_legacy_payload(self) -> bool:
+        return self.signature is not None and self.signature._legacy_lock_payload
+
     def payload(self) -> dict[str, Any]:
         """Return the canonical, signature-excluded package identity."""
 
@@ -329,7 +339,11 @@ class LockedPackage:
                 dependency.to_mapping()
                 for dependency in dependencies
             ],
-            "format": PACKAGE_PAYLOAD_FORMAT,
+            "format": (
+                _LEGACY_PACKAGE_PAYLOAD_FORMAT
+                if self._uses_legacy_payload()
+                else PACKAGE_PAYLOAD_FORMAT
+            ),
             "name": self.name,
             "source": source_to_mapping(self.source),
             "version": self.version,
@@ -505,9 +519,16 @@ class Lockfile:
 
     packages: tuple[LockedPackage, ...]
     index_digest: str | None = None
+    _legacy_format: bool = field(default=False, kw_only=True, repr=False)
 
     @property
     def format(self) -> str:
+        # Keep the wire format when callers reassemble legacy signed entries.
+        if self._legacy_format or (
+            self.packages
+            and all(package._uses_legacy_payload() for package in self.packages)
+        ):
+            return _LEGACY_FORMAT
         return FORMAT
 
     @property
@@ -516,7 +537,9 @@ class Lockfile:
 
     def body(self) -> dict[str, Any]:
         canonical = validate_lockfile(self, require_signatures=False)
-        return _lockfile_body(canonical.packages, canonical.index_digest)
+        return _lockfile_body(
+            canonical.packages, canonical.index_digest, canonical.format
+        )
 
     def to_mapping(self) -> dict[str, Any]:
         canonical = validate_lockfile(self, require_signatures=False)
@@ -614,9 +637,10 @@ LockFile = Lockfile
 def _lockfile_body(
     packages: tuple[LockedPackage, ...],
     index_digest: str | None,
+    lock_format: str,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
-        "format": FORMAT,
+        "format": lock_format,
         "packages": [package.to_mapping() for package in packages],
     }
     if index_digest is not None:
@@ -714,6 +738,15 @@ def validate_lockfile(
             path=f"{path}.packages[{index}]",
             require_signature=require_signatures,
         )
+        if (
+            lockfile._legacy_format
+            and item.signature is not None
+            and not item._uses_legacy_payload()
+        ):
+            # The legacy lock format selects the legacy package signing domain.
+            item = replace(
+                item, signature=replace(item.signature, _legacy_lock_payload=True)
+            )
         if item.name in names:
             raise _fail(
                 f"duplicate locked package {item.name!r}",
@@ -731,6 +764,7 @@ def validate_lockfile(
     canonical = Lockfile(
         packages=tuple(packages),
         index_digest=index_digest,
+        _legacy_format=lockfile._legacy_format,
     )
     if validate_graph:
         _check_dependency_graph(canonical.packages, path=path)
@@ -794,7 +828,7 @@ def lockfile_from_mapping(
         path=path,
     )
     declared_format = _string(obj["format"], path + ".format", "invalid_format")
-    if declared_format != FORMAT:
+    if declared_format not in (FORMAT, _LEGACY_FORMAT):
         raise _fail(
             f"unsupported lock format {declared_format!r}; expected {FORMAT!r}",
             path + ".format",
@@ -820,6 +854,7 @@ def lockfile_from_mapping(
         Lockfile(
             packages=packages,
             index_digest=index_digest,
+            _legacy_format=declared_format == _LEGACY_FORMAT,
         ),
         path=path,
         require_signatures=require_signatures,
@@ -937,6 +972,16 @@ def index_package_payload(record: PackageRecord) -> dict[str, Any]:
 
 def index_package_payload_bytes(record: PackageRecord) -> bytes:
     return canonical_json_bytes(index_package_payload(record))
+
+
+def _legacy_package_payload_bytes(package: LockedPackage | PackageRecord) -> bytes:
+    if isinstance(package, LockedPackage):
+        body = validate_locked_package(package, require_signature=False).payload()
+        body["format"] = _LEGACY_PACKAGE_PAYLOAD_FORMAT
+    else:
+        body = index_package_payload(package)
+        body["format"] = _LEGACY_INDEX_PACKAGE_PAYLOAD_FORMAT
+    return canonical_json_bytes(body)
 
 
 def canonical_index_payload(snapshot: Snapshot) -> bytes:
