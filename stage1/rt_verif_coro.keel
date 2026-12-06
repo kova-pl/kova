@@ -1,0 +1,44 @@
+package keelc_stage1
+
+// FV2-04 (KOV-893): Pure-Kovar `rt.coro` 4-phase safe exit state machine & 4-path O(1) trampoline
+// conformance model (zero overlap with in-flight `rt/**` PRs, zero C/C++ additions).
+// Note: avoids reserved keyword `gen` and enum fields inside `@repr(.c)`.
+
+const RT_CORO_PHASE_RUNNING: i64 = 0
+const RT_CORO_PHASE_EXIT_INTENT: i64 = 1
+const RT_CORO_PHASE_UNWINDING: i64 = 2
+const RT_CORO_PHASE_QUIESCENT_CHILDREN: i64 = 3
+const RT_CORO_PHASE_RECLAIMABLE: i64 = 4
+
+const RT_CORO_VERIF_OK: i64 = 0
+const RT_CORO_ERR_PREMATURE_FRAME_DESTROY: i64 = 1
+const RT_CORO_ERR_PREMATURE_PARENT_WRITE: i64 = 2
+const RT_CORO_ERR_HOST_STACK_UNBOUNDED: i64 = 3
+
+struct RtCoroVerifState {
+    phase_tag: i64
+    cleanup_pending: i64
+    active_children: i64
+    frame_destroyed: bool
+    parent_write_restored: bool
+    host_stack_depth: i64
+}
+
+fn rt_coro_can_reclaim_frame(s: RtCoroVerifState) -> bool {
+    return s.phase_tag == RT_CORO_PHASE_RECLAIMABLE &&
+        s.cleanup_pending == 0 &&
+        s.active_children == 0
+}
+
+fn rt_coro_check_safety_invariants(s: RtCoroVerifState) -> i64 {
+    if s.frame_destroyed && !rt_coro_can_reclaim_frame(s) {
+        return RT_CORO_ERR_PREMATURE_FRAME_DESTROY
+    }
+    if s.parent_write_restored && !rt_coro_can_reclaim_frame(s) {
+        return RT_CORO_ERR_PREMATURE_PARENT_WRITE
+    }
+    if s.host_stack_depth > 1 {
+        return RT_CORO_ERR_HOST_STACK_UNBOUNDED
+    }
+    return RT_CORO_VERIF_OK
+}
