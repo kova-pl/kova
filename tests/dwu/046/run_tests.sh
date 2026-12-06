@@ -21,10 +21,6 @@ resolve_compiler() {
         printf '%s\n' "$ROOT/build/keelc"
         return 0
     fi
-    if [ -x /Users/jihuayu/code/keel/build/keelc ]; then
-        printf '%s\n' /Users/jihuayu/code/keel/build/keelc
-        return 0
-    fi
     if command -v keelc >/dev/null 2>&1; then
         command -v keelc
         return 0

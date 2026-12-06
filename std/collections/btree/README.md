@@ -85,8 +85,7 @@ order:
 
 1. executable named by `KEELC`
 2. `$ROOT/build/keelc`
-3. `/Users/jihuayu/code/keel/build/keelc`
-4. `keelc` on `PATH`
+3. `keelc` on `PATH`
 
 Fixtures cover a 6,000-operation differential model, split/merge/rebalance
 invariants, ordered queries and ranges, string keys, set behavior, ownership

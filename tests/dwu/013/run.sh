@@ -9,9 +9,6 @@ elif [ -n "${KEELC:-}" ]; then
 else
     compiler="$root/build/keelc"
     if [ ! -x "$compiler" ]; then
-        compiler="/Users/jihuayu/code/keel/build/keelc"
-    fi
-    if [ ! -x "$compiler" ]; then
         compiler=$(command -v keelc 2>/dev/null || true)
     fi
 fi

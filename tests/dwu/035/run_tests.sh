@@ -25,10 +25,6 @@ resolve_keelc() {
         printf '%s\n' "$ROOT/build/keelc"
         return 0
     fi
-    if [ -x "/Users/jihuayu/code/keel/build/keelc" ]; then
-        printf '%s\n' "/Users/jihuayu/code/keel/build/keelc"
-        return 0
-    fi
     found=$(resolve_named_command keelc)
     if [ -n "$found" ] && [ -x "$found" ]; then
         printf '%s\n' "$found"

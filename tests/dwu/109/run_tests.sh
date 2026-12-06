@@ -14,8 +14,6 @@ elif [[ -x "$root/build/keelc" ]]; then
     compiler="$root/build/keelc"
 elif compiler="$(command -v keelc)"; then
     :
-elif [[ -x /Users/jihuayu/code/keel/build/keelc ]]; then
-    compiler="/Users/jihuayu/code/keel/build/keelc"
 else
     echo 'keelc is required for the Keel fixture checks. Set KEELC to a compiler path.' >&2
     exit 1

@@ -1136,7 +1136,7 @@ def check_descriptor(
         )
         serialized = json.dumps(sdk)
         findings.require(
-            "/Users/" not in serialized and "/private/" not in serialized,
+            re.search(r"/(?:Users|private)/", serialized) is None,
             f"{prefix}: relocatable musl SDK must not contain a host checkout path",
         )
     if target == "wasm32-wasip2":

@@ -31,8 +31,7 @@ The runner resolves the compiler in this order:
 
 1. `KEELC` from the environment
 2. `$ROOT/build/keelc`
-3. `/Users/jihuayu/code/keel/build/keelc`
-4. `keelc` on `PATH`
+3. `keelc` on `PATH`
 
 It forwards extra flags such as `--sanitize=mem`, checks the
 `*_noncopyable.keel` compile-fail fixtures for `E0713`, compiles every

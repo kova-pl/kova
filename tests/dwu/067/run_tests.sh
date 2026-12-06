@@ -8,8 +8,6 @@ if [[ -n "${KEELC:-}" ]]; then
     compiler="$KEELC"
 elif [[ -x "$root/build/keelc" ]]; then
     compiler="$root/build/keelc"
-elif [[ -x "/Users/jihuayu/code/keel/build/keelc" ]]; then
-    compiler="/Users/jihuayu/code/keel/build/keelc"
 else
     compiler="$(command -v keelc || true)"
 fi

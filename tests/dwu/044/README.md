@@ -23,9 +23,9 @@ tests/dwu/044/run_tests.sh
 ```
 
 The runner resolves the compiler in this order: explicit `KEELC`, the
-repository's `build/keelc`, the shared `/Users/jihuayu/code/keel/build/keelc`,
-then `keelc` on `PATH`. It keeps every compiler temporary under one `mktemp`
-directory and removes that directory on exit, including failure paths.
+repository's `build/keelc`, then `keelc` on `PATH`. It keeps every compiler
+temporary under one `mktemp` directory and removes that directory on exit,
+including failure paths.
 
 Expected final line:
 

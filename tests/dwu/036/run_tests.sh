@@ -7,8 +7,6 @@ if [[ -n "${KEELC:-}" && -x "${KEELC}" ]]; then
     COMPILER="${KEELC}"
 elif [[ -x "${ROOT}/build/keelc" ]]; then
     COMPILER="${ROOT}/build/keelc"
-elif [[ -x "/Users/jihuayu/code/keel/build/keelc" ]]; then
-    COMPILER="/Users/jihuayu/code/keel/build/keelc"
 elif command -v keelc >/dev/null 2>&1; then
     COMPILER="$(command -v keelc)"
 else

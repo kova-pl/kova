@@ -2,7 +2,13 @@
 set -euo pipefail
 
 suite_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-keelc="${KEELC_BIN:-${1:-/Users/jihuayu/code/keel/build/keelc}}"
+if [[ -n "${KEELC_BIN:-}" ]]; then
+    keelc="$KEELC_BIN"
+elif [[ -n "${1:-}" ]]; then
+    keelc="$1"
+else
+    keelc="$suite_dir/../../../build/keelc"
+fi
 
 find "$suite_dir" -type f -name '*.keel' -print0 | (
     total=0

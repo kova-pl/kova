@@ -3,7 +3,6 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd -P)"
-FIXED_FALLBACK="/Users/jihuayu/code/keel/build/keelc"
 
 resolve_compiler() {
     local candidate="$1"
@@ -27,8 +26,6 @@ if [[ -n "${KEELC:-}" ]]; then
         exit 1
     fi
 elif KEELC="$(resolve_compiler "$ROOT/build/keelc")"; then
-    :
-elif KEELC="$(resolve_compiler "$FIXED_FALLBACK")"; then
     :
 elif KEELC="$(resolve_compiler keelc)"; then
     :

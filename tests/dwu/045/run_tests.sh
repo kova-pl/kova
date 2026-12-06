@@ -35,8 +35,6 @@ if [ -n "${KEELC:-}" ]; then
     fi
 elif [ -x "$ROOT/build/keelc" ]; then
     KEELC="$ROOT/build/keelc"
-elif [ -x "/Users/jihuayu/code/keel/build/keelc" ]; then
-    KEELC="/Users/jihuayu/code/keel/build/keelc"
 elif KEELC=$(command -v keelc 2>/dev/null); then
     :
 else

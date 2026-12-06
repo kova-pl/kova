@@ -13,8 +13,7 @@ Compiler resolution is:
 
 1. `KEELC`, when set;
 2. `$ROOT/build/keelc`;
-3. `/Users/jihuayu/code/keel/build/keelc`;
-4. `keelc` on `PATH`.
+3. `keelc` on `PATH`.
 
 The runner creates one private scratch directory, exports it as `TMPDIR`, and
 removes it on exit. It also fails if the acceptance run changes the worktree.

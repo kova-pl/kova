@@ -9,12 +9,12 @@ This suite exercises `std.fs.mem.MemFs` through the public
 tests/dwu/067/run_tests.sh
 ```
 
-The runner uses `KEELC`, then `$ROOT/build/keelc`, then
-`/Users/jihuayu/code/keel/build/keelc`, then `keelc` on `PATH`. It checks the
-capability and backend formatting, checks the suite, verifies that `ReadDir`
-and `MemFs` are move-only, runs the suite in a private temporary directory, compares
-stdout, and reports `dirty_files=0` after a successful run. If the compiler
-advertises `--sanitize=mem`, the suite runs a second time with it enabled.
+The runner uses `KEELC`, then `$ROOT/build/keelc`, then `keelc` on `PATH`. It
+checks the capability and backend formatting, checks the suite, verifies that
+`ReadDir` and `MemFs` are move-only, runs the suite in a private temporary
+directory, compares stdout, and reports `dirty_files=0` after a successful run.
+If the compiler advertises `--sanitize=mem`, the suite runs a second time with
+it enabled.
 
 Expected output:
 
