@@ -1,0 +1,82 @@
+//! KOV-335 (C3) Unit Tests: Normal Mode (`compiler_dev_cache` OFF) vs Dual Mode Dedup,
+//! Active Lease Protection (`BudgetExceeded`), Dry-Run Non-Mutation & Low-IO Batching.
+
+package compile_baseline
+
+import s0_perf_baseline
+import s1_bounded_emit_buf
+import c3_cas_quota_audit
+import std.collections.{Vec}
+
+test "c3_dual_mode_no_double_count_active_lease_protection_and_dry_run" {
+    assert_eq(c3_guard_immutable_object_write(true, true), CAS_ERR_IMMUTABLE_MUTATION)
+    assert_eq(c3_guard_immutable_object_write(true, false), CAS_SWEEP_OK)
+
+    let objs = Vec[CasObjectRecord].new()
+    // 1. Pinned active build lease (50 KiB) — MUST NEVER be deleted!
+    objs.push(CasObjectRecord {
+        object_id: 1, dev_id: 1, inode_id: 101,
+        category_bit: CAT_SHARED_PERSISTENT, logical_bytes: 50000, physical_bytes: 51200,
+        pin_reason: PIN_ACTIVE_BUILD_LEASE, coarse_last_access_epoch: 1, recompute_cost_ms: 5,
+        from_dev_cache_view: false, retired: false,
+    })
+    // 2. Shared dev-cache `.kview` alias pointing to SAME `(dev=1, ino=101)` — MUST NOT double-count physical bytes!
+    objs.push(CasObjectRecord {
+        object_id: 2, dev_id: 1, inode_id: 101,
+        category_bit: CAT_SHARED_PERSISTENT, logical_bytes: 50000, physical_bytes: 51200,
+        pin_reason: PIN_ACTIVE_BUILD_LEASE, coarse_last_access_epoch: 1, recompute_cost_ms: 5,
+        from_dev_cache_view: true, retired: false,
+    })
+    // 3. Unpinned scratch file (30 KiB)
+    objs.push(CasObjectRecord {
+        object_id: 3, dev_id: 1, inode_id: 102,
+        category_bit: CAT_SCRATCH, logical_bytes: 30000, physical_bytes: 30720,
+        pin_reason: PIN_NONE, coarse_last_access_epoch: 2, recompute_cost_ms: 1,
+        from_dev_cache_view: false, retired: false,
+    })
+    // 4. Unpinned prefetch unpack (40 KiB)
+    objs.push(CasObjectRecord {
+        object_id: 4, dev_id: 1, inode_id: 103,
+        category_bit: CAT_PREFETCH_UNPACK, logical_bytes: 40000, physical_bytes: 40960,
+        pin_reason: PIN_NONE, coarse_last_access_epoch: 3, recompute_cost_ms: 2,
+        from_dev_cache_view: false, retired: false,
+    })
+
+    // Normal mode (`compiler_dev_cache = false`): ignores dev_cache view, physical = 51200 + 30720 + 40960 = 122880
+    let st_off = c3_audit_cas_inventory(objs, false, 100000, 1024, 999999)
+    assert_eq(st_off.physical_dedup_bytes, 122880)
+    assert_eq(st_off.prefetch_halted, true)
+
+    // Dual mode (`compiler_dev_cache = true`): deduplicates `(1, 101)`, so physical STILL == 122880!
+    let st_on = c3_audit_cas_inventory(objs, true, 100000, 1024, 999999)
+    assert_eq(st_on.physical_dedup_bytes, 122880)
+
+    // Sampled batch access update
+    let touched = Vec[i64].new()
+    touched.push(4)
+    assert_eq(c3_batch_flush_sampled_access(objs, touched, 10), 1)
+    touched.destroy()
+
+    // Dry-run sweep down to 60 KiB: calculates exact reclaimable bytes without retiring objects!
+    let all_cats = CAT_SHARED_PERSISTENT | CAT_SCRATCH | CAT_PREFETCH_UNPACK
+    let dry = c3_sweep_cas_within_budget(objs, false, all_cats, 60000, 10, true)
+    assert_eq(dry.status, CAS_SWEEP_OK)
+    assert_eq(dry.reclaimed_count, 2)
+    assert_eq(objs.index_get(2).retired, false)
+
+    // Real sweep with IO budget = 1 yields cleanly after 1 eviction (`CAS_SWEEP_YIELDED_IO_BUDGET`)
+    let partial = c3_sweep_cas_within_budget(objs, false, all_cats, 60000, 1, false)
+    assert_eq(partial.status, CAS_SWEEP_YIELDED_IO_BUDGET)
+    assert_eq(partial.reclaimed_count, 1)
+
+    // Second sweep finishes down to 51200B (`CAS_SWEEP_OK`)
+    let fin = c3_sweep_cas_within_budget(objs, false, all_cats, 60000, 10, false)
+    assert_eq(fin.status, CAS_SWEEP_OK)
+    assert_eq(fin.remaining_physical_bytes, 51200)
+
+    // Impossible quota (30 KiB < 51.2 KiB pinned lease) MUST return `CAS_SWEEP_BUDGET_EXCEEDED_PINNED` and keep pinned object alive!
+    let impossible = c3_sweep_cas_within_budget(objs, false, all_cats, 30000, 10, false)
+    assert_eq(impossible.status, CAS_SWEEP_BUDGET_EXCEEDED_PINNED)
+    assert_eq(objs.index_get(0).retired, false)
+    objs.destroy()
+}
