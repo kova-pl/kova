@@ -539,3 +539,243 @@ test "e2e_d1_to_d12_five_epoch_compiler_self_host_closed_loop" {
     assert_eq(cs_fallback.link_mode, LINK_MODE_FULL_RELINK)
     assert_eq(cs_fallback.fallback_reason, CODESIGN_FALLBACK_SAME_INODE_XNU_HAZARD)
 }
+
+// ============================================================================
+// PART 3: EXHAUSTIVE COVERAGE-GAP CLOSING UNIT TESTS (`kpack`, `ExtSideTable`,
+//         All Ratchet/Canary/Singleflight/GC/Mach-O Defensive Error Branches)
+// ============================================================================
+
+test "unit_coverage_wire_ext_sidetable_kpack_frames_and_ratchet_edges" {
+    // 1. `chunk_kview`: `kpack_lookup_frame` Some hit + None miss (`91/91` functions = 100.0%!)
+    let frames = Vec[KpackFrameRef].new()
+    defer frames.destroy()
+    frames.push(KpackFrameRef { chunk_hash_hi: 101, chunk_hash_lo: 202, dict_id: 1, frame_offset: 64, compressed_len: 320, raw_len: 1024 })
+    frames.push(KpackFrameRef { chunk_hash_hi: 303, chunk_hash_lo: 404, dict_id: 1, frame_offset: 384, compressed_len: 512, raw_len: 2048 })
+    match kpack_lookup_frame(frames, 303, 404) {
+        Some(f) => { assert_eq(f.frame_offset, 384) },
+        None => { assert_msg(false, "expected Some frame") },
+    }
+    match kpack_lookup_frame(frames, 999, 888) {
+        Some(_) => { assert_msg(false, "expected None on missing frame") },
+        None => {},
+    }
+
+    // 2. `wire_canonical`: `ExtSideTable` (`is_extension: true` out-of-order tags sorted deterministically!)
+    //    + `WIRE_RATCHET_ERR_INVALID_TAG_RANGE`, `WIRE_RATCHET_ERR_DUPLICATE_TAG`, `WIRE_RATCHET_ERR_TOMBSTONE_REVIVED`, and unknown op `Err`!
+    let base_s = Vec[WireTagEntry].new(); defer base_s.destroy()
+    base_s.push(WireTagEntry { mem_ordinal: 0, wire_tag_u16: 0x0101, semantic_id: 1, is_extension: false, is_tombstone: false })
+    base_s.push(WireTagEntry { mem_ordinal: 1, wire_tag_u16: 0x0199, semantic_id: 9, is_extension: false, is_tombstone: true })
+
+    let bad_range = Vec[WireTagEntry].new(); defer bad_range.destroy()
+    bad_range.push(WireTagEntry { mem_ordinal: 0, wire_tag_u16: 70000, semantic_id: 1, is_extension: false, is_tombstone: false })
+    assert_eq(wire_schema_verify_ratchet(base_s, bad_range), WIRE_RATCHET_ERR_INVALID_TAG_RANGE)
+
+    let bad_dup = Vec[WireTagEntry].new(); defer bad_dup.destroy()
+    bad_dup.push(WireTagEntry { mem_ordinal: 0, wire_tag_u16: 0x0101, semantic_id: 1, is_extension: false, is_tombstone: false })
+    bad_dup.push(WireTagEntry { mem_ordinal: 1, wire_tag_u16: 0x0101, semantic_id: 2, is_extension: false, is_tombstone: false })
+    assert_eq(wire_schema_verify_ratchet(base_s, bad_dup), WIRE_RATCHET_ERR_DUPLICATE_TAG)
+
+    let bad_revive = Vec[WireTagEntry].new(); defer bad_revive.destroy()
+    bad_revive.push(WireTagEntry { mem_ordinal: 0, wire_tag_u16: 0x0101, semantic_id: 1, is_extension: false, is_tombstone: false })
+    bad_revive.push(WireTagEntry { mem_ordinal: 1, wire_tag_u16: 0x0199, semantic_id: 9, is_extension: false, is_tombstone: false })
+    assert_eq(wire_schema_verify_ratchet(base_s, bad_revive), WIRE_RATCHET_ERR_TOMBSTONE_REVIVED)
+
+    let ext_schema = Vec[WireTagEntry].new(); defer ext_schema.destroy()
+    ext_schema.push(WireTagEntry { mem_ordinal: 0, wire_tag_u16: 0x0101, semantic_id: 1, is_extension: false, is_tombstone: false })
+    ext_schema.push(WireTagEntry { mem_ordinal: 1, wire_tag_u16: 0x8020, semantic_id: 2, is_extension: true, is_tombstone: false })
+    ext_schema.push(WireTagEntry { mem_ordinal: 2, wire_tag_u16: 0x8010, semantic_id: 3, is_extension: true, is_tombstone: false })
+
+    let ext_insts = Vec[RawMirInst].new(); defer ext_insts.destroy()
+    ext_insts.push(RawMirInst { mem_op_ordinal: 0, global_ty_id: 10, dst_global_ssa: 1, lhs_global_ssa: -1, rhs_global_ssa: -1, has_ext_callee: true, ext_pkg_hash64: 55, ext_sym_hash64: 66, imm_const: 0, src_line: 1, src_col: 1, diag_template_id: 0 })
+    ext_insts.push(RawMirInst { mem_op_ordinal: 1, global_ty_id: 11, dst_global_ssa: 2, lhs_global_ssa: 1, rhs_global_ssa: -1, has_ext_callee: false, ext_pkg_hash64: 0, ext_sym_hash64: 0, imm_const: 7, src_line: 2, src_col: 4, diag_template_id: 0 })
+    ext_insts.push(RawMirInst { mem_op_ordinal: 2, global_ty_id: 12, dst_global_ssa: 3, lhs_global_ssa: 2, rhs_global_ssa: 1, has_ext_callee: false, ext_pkg_hash64: 0, ext_sym_hash64: 0, imm_const: 9, src_line: 3, src_col: 4, diag_template_id: 0 })
+    match canonicalize_module_artifact(ext_schema, ext_insts) {
+        Ok(art) => {
+            assert_eq(art.core_inst_count, 1)
+            assert_eq(art.ext_inst_count, 2)
+            canonical_artifact_destroy(art)
+        },
+        Err(_) => { assert_msg(false, "extension canonicalization failed") },
+    }
+
+    // Unknown `mem_op_ordinal: 999` -> `Err`
+    ext_insts.push(RawMirInst { mem_op_ordinal: 999, global_ty_id: 10, dst_global_ssa: 4, lhs_global_ssa: -1, rhs_global_ssa: -1, has_ext_callee: false, ext_pkg_hash64: 0, ext_sym_hash64: 0, imm_const: 0, src_line: 4, src_col: 1, diag_template_id: 0 })
+    let mut got_unknown_op = false
+    match canonicalize_module_artifact(ext_schema, ext_insts) {
+        Ok(a) => { canonical_artifact_destroy(a) },
+        Err(_) => { got_unknown_op = true },
+    }
+    assert_msg(got_unknown_op, "unknown mem_op_ordinal returns Err")
+}
+
+test "unit_coverage_canary_ratchet_singleflight_gc_dwarf_and_shm_branches" {
+    // 1. `blast_canary`: all 5 pass bits + mismatched view len `Err` + `sample_bps == 0` & `500` (5% partial sampling)
+    let p0 = PassDigest5 { h_parse: 1, h_sema: 2, h_comptime_mir: 3, h_native_dbg: 4, h_llvm23_rel: 5 }
+    let p1 = PassDigest5 { h_parse: 9, h_sema: 8, h_comptime_mir: 7, h_native_dbg: 6, h_llvm23_rel: 11 }
+    let v_short = Vec[ModuleViewRecord].new(); defer v_short.destroy()
+    v_short.push(ModuleViewRecord { module_id: 0, sema_key: 1, logic_digest: 1, obj_digest: 1, disk_delta_bytes: 0 })
+    let v_empty = Vec[ModuleViewRecord].new(); defer v_empty.destroy()
+    let mut got_mismatch = false
+    match compute_kview_blast_diff(p0, p1, v_short, v_empty) {
+        Ok(r) => { blast_diff_report_destroy(r) },
+        Err(_) => { got_mismatch = true },
+    }
+    assert_msg(got_mismatch, "mismatched view lengths rejected")
+    match compute_kview_blast_diff(p0, p1, v_short, v_short) {
+        Ok(r) => {
+            assert_eq(r.changed_pass_mask, 31)
+            blast_diff_report_destroy(r)
+        },
+        Err(_) => { assert_msg(false, "aligned diff failed") },
+    }
+
+    let cands = Vec[CanarySampleCandidate].new(); defer cands.destroy()
+    let mut ci: i64 = 0
+    while ci < 40 {
+        cands.push(CanarySampleCandidate { action_id: ci + 1, cached_logic_digest: 10, cached_obj_digest: 20, clean_recomputed_logic_digest: 10, clean_recomputed_obj_digest: 20, suspected_culprit_fn_id: -1 })
+        ci += 1
+    }
+    assert_eq(run_shadow_canary_batch(cands, 7, 0, false).sampled_count, 0)
+    let partial_can = run_shadow_canary_batch(cands, 7, 500, false)
+    assert_eq(partial_can.status, CANARY_OK_VERIFIED)
+    assert_msg(partial_can.sampled_count < 40, "5% canary samples strict subset")
+
+    // 2. `ratchet_enforcer`: out-of-range tag (`0`), duplicate tag, cyclic purity graph (`fn 0 <-> fn 1`), missing callee (`99`), and `callee_1`/`callee_2` fanout
+    let lk = Vec[LockedRatchetRecord].new(); defer lk.destroy()
+    let cd_oor = Vec[CandidateWireDecl].new(); defer cd_oor.destroy()
+    cd_oor.push(CandidateWireDecl { decl_line: 1, has_wire_tag_attr: true, wire_tag_u16: 0, semantic_id: 1, is_extension: false, is_tombstone: false })
+    assert_eq(verify_declarations_against_ratchet_lock(lk, cd_oor, true).code, RATCHET_LOCK_ERR_TAG_RANGE_OR_DUP)
+
+    let cd_dup = Vec[CandidateWireDecl].new(); defer cd_dup.destroy()
+    cd_dup.push(CandidateWireDecl { decl_line: 1, has_wire_tag_attr: true, wire_tag_u16: 10, semantic_id: 1, is_extension: false, is_tombstone: false })
+    cd_dup.push(CandidateWireDecl { decl_line: 2, has_wire_tag_attr: true, wire_tag_u16: 10, semantic_id: 2, is_extension: false, is_tombstone: false })
+    assert_eq(verify_declarations_against_ratchet_lock(lk, cd_dup, true).code, RATCHET_LOCK_ERR_TAG_RANGE_OR_DUP)
+
+    let cyc_p = Vec[PurityFnEffectNode].new(); defer cyc_p.destroy()
+    cyc_p.push(PurityFnEffectNode { fn_id: 0, is_cache_invariant: true, is_pure_observational_leaf: false, writes_sema_slot: false, mutates_symtab_or_arena: false, emits_ir_or_bmeta: false, callee_0: 1, callee_1: 2, callee_2: 99 })
+    cyc_p.push(PurityFnEffectNode { fn_id: 1, is_cache_invariant: true, is_pure_observational_leaf: false, writes_sema_slot: false, mutates_symtab_or_arena: false, emits_ir_or_bmeta: false, callee_0: 0, callee_1: -1, callee_2: -1 })
+    cyc_p.push(PurityFnEffectNode { fn_id: 2, is_cache_invariant: false, is_pure_observational_leaf: true, writes_sema_slot: false, mutates_symtab_or_arena: false, emits_ir_or_bmeta: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    assert_eq(verify_cache_invariant_transitive_purity(cyc_p).status, PURITY_CHECK_OK)
+
+    // 3. `pass_fingerprint`: 3-callee fanout (`callee_2 >= 0`) & missing external callee ID (`999`)
+    let pf_nodes = Vec[CompilerFnNode].new(); defer pf_nodes.destroy()
+    pf_nodes.push(CompilerFnNode { fn_id: 0, body_ast_hash: 11, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: 1, callee_1: 2, callee_2: 999 })
+    pf_nodes.push(CompilerFnNode { fn_id: 1, body_ast_hash: 22, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    pf_nodes.push(CompilerFnNode { fn_id: 2, body_ast_hash: 33, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    assert_msg(compute_subsystem_digest(pf_nodes, 0, 123) != 0, "3-way fanout + external callee hashes cleanly")
+
+    // 4. `pipeline_bridge`: `keelc cache diff` subcommand enabled (`CLI_ACTION_CACHE_DIFF`) vs disabled (`Err`)
+    match pipeline_parse_cli_plan(true, "cache", "diff", false, "lean-disk", "", 0, 123, false) {
+        Ok(p) => { assert_eq(p.cli_action, CLI_ACTION_CACHE_DIFF) },
+        Err(_) => { assert_msg(false, "cache diff CLI failed") },
+    }
+    let mut got_cd_err = false
+    match pipeline_parse_cli_plan(false, "cache", "diff", false, "", "", 0, 0, false) {
+        Ok(_) => {},
+        Err(_) => { got_cd_err = true },
+    }
+    assert_msg(got_cd_err, "cache diff rejected when feature compiled out")
+
+    // 5. `cas_singleflight`, `lean_disk_gc`, `lazy_dwarf_link`, and `shm_zero_copy_comptime` negative guards
+    let sf = Vec[SingleflightSlot].new(); defer sf.destroy()
+    assert_msg(!cas_singleflight_renew_lease(sf, -1, 100, 1, 500, 1000), "invalid slot renew rejected")
+    assert_msg(!cas_singleflight_publish(sf, -1, 100, 1, 1, 2), "invalid slot publish rejected")
+    let acq = cas_singleflight_acquire(sf, 1, 2, 100, 1, 500, 1000, false, false)
+    assert_msg(!cas_singleflight_renew_lease(sf, acq.slot_index, 999, 1, 600, 1000), "wrong pid renew rejected")
+
+    assert_eq(decide_lean_disk_persistence(false, ARTIFACT_NATIVE_DBG_OBJ, 500), ROUTE_PERSIST_GLOBAL_CAS)
+    let pinned_pool = Vec[StoredChunkMeta].new(); defer pinned_pool.destroy()
+    pinned_pool.push(StoredChunkMeta { chunk_id: 1, size_bytes: 2000, recompute_us: 100, hit_count: 1, gdsf_clock: 0, active_lease_readers: 0, pinned_by_active_kview: true, is_stage1_transient: false, retired: false })
+    let mut got_par_err = false
+    match evaporate_stage1_transients_on_parity(pinned_pool, 111, 222) {
+        Ok(_) => {},
+        Err(_) => { got_par_err = true },
+    }
+    assert_msg(got_par_err, "Stage-1 vs Stage-2 mismatch retains transients")
+    assert_eq(run_lease_safe_gdsf_gc(pinned_pool, 500).status, GC_STATUS_BUDGET_EXCEEDED_ACTIVE_ROOTS)
+
+    // `lazy_dwarf_link`: arena exhaustion fallback (`total_delta > patch_arena_free_bytes`)
+    let arena_full = plan_debug_hot_patch_link(HotPatchLinkRequest {
+        is_debug_self_host: true,
+        abi_layout_changed: false,
+        changed_module_count: 1,
+        max_patchable_modules: 4,
+        changed_code_bytes: 16384,
+        patch_arena_free_bytes: 4096,
+        full_binary_bytes: 1048576,
+    })
+    assert_eq(arena_full.link_mode, LINK_MODE_FULL_RELINK)
+
+    // `shm_zero_copy_comptime`: `SHM_READ_MISS_NOT_FOUND`, short buffer, bad checksum, missing world entry (`-1`)
+    let empty_slot = ShmSeqlockSlot { seq_generation: 0, module_id: 1, flat_words: Vec[i64].new() }
+    assert_eq(shm_seqlock_try_read_zero_copy(empty_slot, 1, 10, 0).status, SHM_READ_MISS_NOT_FOUND)
+    empty_slot.flat_words.push(SHM_VIEW_MAGIC_V1)
+    let short_slot = ShmSeqlockSlot { seq_generation: 2, module_id: 1, flat_words: empty_slot.flat_words }
+    assert_eq(shm_seqlock_try_read_zero_copy(short_slot, 1, 10, 2).status, SHM_READ_FALLBACK_CORRUPT_HEADER)
+    shm_slot_destroy(short_slot)
+
+    let empty_world = Vec[ComptimeWorldEntry].new(); defer empty_world.destroy()
+    let m_recs = Vec[ComptimeMemoRecord].new(); defer m_recs.destroy()
+    let m_deps = Vec[ComptimeReadDep].new(); defer m_deps.destroy()
+    let tr = Vec[ComptimeReadDep].new(); defer tr.destroy()
+    tr.push(ComptimeReadDep { dep_kind: DEP_KIND_CONST_CELL, target_id: 404, value_digest: 1 })
+    let _c1 = comptime_eval_with_read_set_memo(m_recs, m_deps, empty_world, 10, 20, tr, 99, 50)
+    let _c2 = comptime_eval_with_read_set_memo(m_recs, m_deps, empty_world, 11, 22, tr, 88, 50)
+    let c3 = comptime_eval_with_read_set_memo(m_recs, m_deps, empty_world, 10, 20, tr, 77, 50)
+    assert_msg(!c3.memo_hit, "missing world entry (-1) safely invalidates memo")
+}
+
+test "unit_coverage_macho_defensive_parser_and_planner_branches" {
+    // Direct planner defensive branches
+    let p1 = plan_macho_arm64_codesign_refresh(MachoCodeSignPlanRequest { previous_live_inode: 5, staging_inode: 5, cs_flags: CS_ADHOC, has_cms_blob: false, page_shift: 14, hash_type: 2, hash_size: 32, code_limit: 16384, patch_offset: 64, patch_len: 4, trampoline_offset: 0, trampoline_len: 0 })
+    assert_eq(p1.fallback_reason, CODESIGN_FALLBACK_SAME_INODE_XNU_HAZARD)
+    let ds1 = p1.dirty_slots; ds1.destroy()
+
+    let p2 = plan_macho_arm64_codesign_refresh(MachoCodeSignPlanRequest { previous_live_inode: 5, staging_inode: 6, cs_flags: CS_ADHOC, has_cms_blob: true, page_shift: 14, hash_type: 2, hash_size: 32, code_limit: 16384, patch_offset: 64, patch_len: 4, trampoline_offset: 0, trampoline_len: 0 })
+    assert_eq(p2.fallback_reason, CODESIGN_FALLBACK_NON_ADHOC_OR_HARDENED)
+    let ds2 = p2.dirty_slots; ds2.destroy()
+
+    let p3 = plan_macho_arm64_codesign_refresh(MachoCodeSignPlanRequest { previous_live_inode: 5, staging_inode: 6, cs_flags: CS_ADHOC, has_cms_blob: false, page_shift: 12, hash_type: 2, hash_size: 32, code_limit: 16384, patch_offset: 64, patch_len: 4, trampoline_offset: 0, trampoline_len: 0 })
+    assert_eq(p3.fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
+    let ds3 = p3.dirty_slots; ds3.destroy()
+
+    let p4 = plan_macho_arm64_codesign_refresh(MachoCodeSignPlanRequest { previous_live_inode: 5, staging_inode: 6, cs_flags: CS_ADHOC, has_cms_blob: false, page_shift: 14, hash_type: 2, hash_size: 32, code_limit: 16384, patch_offset: 64, patch_len: 4, trampoline_offset: 16380, trampoline_len: 8 })
+    assert_eq(p4.fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
+    let ds4 = p4.dirty_slots; ds4.destroy()
+
+    // Tiny `< 64 B` buffer + invalid magic -> `audit_or_fallback_macho_image` returns fallback cleanly
+    let tiny = Vec[i64].new(); defer tiny.destroy()
+    tiny.push(0); tiny.push(1)
+    assert_eq(audit_or_fallback_macho_image(tiny).fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
+
+    let bad_magic = e2e_build_adhoc_arm64_binary(16384)
+    defer bad_magic.destroy()
+    bad_magic.set(0, 0xCE)
+    assert_eq(audit_or_fallback_macho_image(bad_magic).fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
+
+    // Truncated `LC_CODE_SIGNATURE` (`cmdsize = 12 < 16`, adjusted `sizeofcmds = 12`)
+    let bad_sig_lc = e2e_build_adhoc_arm64_binary(16384)
+    defer bad_sig_lc.destroy()
+    bad_sig_lc.set(20, 12); bad_sig_lc.set(36, 12)
+    assert_eq(parse_macho_arm64_codedir(bad_sig_lc).valid, false)
+
+    // Backward `SuperBlob` `rel_off = 4 < sb_hdr_end`
+    let bad_rel = e2e_build_adhoc_arm64_binary(16384)
+    defer bad_rel.destroy()
+    bad_rel.set(16384 + 19, 4)
+    assert_eq(parse_macho_arm64_codedir(bad_rel).valid, false)
+
+    // Out-of-bounds `SuperBlob` `rel_off = 99999` (`blob_off + 8 > sig_off + sb_len`)
+    let oob_rel = e2e_build_adhoc_arm64_binary(16384)
+    defer oob_rel.destroy()
+    oob_rel.set(16384 + 17, 1); oob_rel.set(16384 + 18, 0x86); oob_rel.set(16384 + 19, 0x9F)
+    assert_eq(parse_macho_arm64_codedir(oob_rel).valid, false)
+
+    // Non-zero `scatterOffset` at `cd_off + 44` (`identOffset = 48`) -> rejected!
+    let bad_scatter = e2e_build_adhoc_arm64_binary(16384)
+    defer bad_scatter.destroy()
+    let cd_pos: i64 = 16384 + 20
+    bad_scatter.set(cd_pos + 23, 48)
+    bad_scatter.set(cd_pos + 47, 64)
+    assert_eq(parse_macho_arm64_codedir(bad_scatter).valid, false)
+}

@@ -86,6 +86,9 @@ class TestComprehensiveUnitAndE2EIntegration(unittest.TestCase):
                 "[PASS] unit_d3_d4_d5_scc_cycles_fastcdc_extremes_and_gc_lease_pinning",
                 "[PASS] unit_d10_d11_nested_lock_rejection_seqlock_races_and_comptime_order",
                 "[PASS] e2e_d1_to_d12_five_epoch_compiler_self_host_closed_loop",
+                "[PASS] unit_coverage_wire_ext_sidetable_kpack_frames_and_ratchet_edges",
+                "[PASS] unit_coverage_canary_ratchet_singleflight_gc_dwarf_and_shm_branches",
+                "[PASS] unit_coverage_macho_defensive_parser_and_planner_branches",
             ):
                 self.assertIn(expected_test, proc.stdout)
 
