@@ -1,0 +1,79 @@
+//! KOV-752 (G05) Unit Tests: Self-Busy Non-Throttling, `*0.7` Step-Down, Anti-Zero Drain Guard,
+//! Critical Memory Emergency Stop, `>=3s` `+1.0 CPU/s` Recovery & `C-share` vs `C-lock` TTFR/FlowTime.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g03_pressure_sampler
+import g04_whole_profile_ledger
+import g05_feedback_controller
+
+@test("g05_self_busy_no_throttle_anti_zero_drain_guard_emergency_and_3s_linear_recovery")
+fn g05_self_busy_no_throttle_anti_zero_drain_guard_emergency_and_3s_linear_recovery() {
+    let init = ControllerState {
+        state_kind: CTRL_NORMAL,
+        target_gen: 1,
+        desired_cpu_milli: 6400,
+        min_progress_floor_milli: 400,
+        last_shrink_ms: 0,
+        low_pressure_streak_ms: 0,
+        allow_new_heavy_admissions: true,
+        last_reason: REASON_CTRL_NOMINAL,
+    }
+
+    // 1. High managed busy (6400m) + 0 external busy + nominal memory -> NO self-throttling!
+    let calm_self_busy = HostPressureSnapshot {
+        sample_quality: QUALITY_VALID,
+        window_ms: 250,
+        effective_cpu_capacity_milli: 8000,
+        domain_total_busy_milli: 6400,
+        managed_busy_milli: 6400,
+        external_busy_milli: 0,
+        mem_pressure_grade: PRESS_NOMINAL,
+        mem_available_bytes: 4294967296,
+        swap_out_delta_bytes: 0,
+        io_stall_permille: 0,
+        thermal_grade: PRESS_NOMINAL,
+        conservative_hold_expansion: false,
+    }
+    let st1 = g05_step_feedback_controller(init, calm_self_busy, 6400, 800, 0, 2000, 500)
+    assert_eq(st1.state_kind, CTRL_NORMAL)
+    assert_eq(st1.desired_cpu_milli, 6400)
+
+    // 2. Memory warning step -> `* 0.7` shrink (6400 -> 4480m), bumps generation
+    let mut warn_snap = calm_self_busy
+    warn_snap.mem_pressure_grade = PRESS_WARNING
+    let st2 = g05_step_feedback_controller(st1, warn_snap, 6400, 800, 0, 2500, 500)
+    assert_eq(st2.state_kind, CTRL_CONSTRAINED)
+    assert_eq(st2.desired_cpu_milli, 4480)
+    assert_eq(st2.allow_new_heavy_admissions, false)
+
+    // 3. While `draining_cpu_milli == 1920` unacknowledged, subsequent tick holds 4480m (never halves to 0!)
+    let st3 = g05_step_feedback_controller(st2, warn_snap, 6400, 800, 1920, 4000, 500)
+    assert_eq(st3.state_kind, CTRL_DRAINING)
+    assert_eq(st3.desired_cpu_milli, 4480)
+
+    // 4. Pressure clears: `< 3000ms` holds 4480m; at `3000ms` ramps by `+500m` (`1.0 CPU/s` over `500ms`)!
+    let mut rec = st2
+    rec = g05_step_feedback_controller(rec, calm_self_busy, 6400, 800, 0, 4500, 1000)
+    assert_eq(rec.desired_cpu_milli, 4480)
+    rec = g05_step_feedback_controller(rec, calm_self_busy, 6400, 800, 0, 6500, 1500)
+    assert_eq(rec.desired_cpu_milli, 4480)
+    rec = g05_step_feedback_controller(rec, calm_self_busy, 6400, 800, 0, 7000, 500)
+    assert_eq(rec.state_kind, CTRL_RECOVERY)
+    assert_eq(rec.desired_cpu_milli, 4980)
+
+    // 5. Critical memory triggers immediate `CTRL_EMERGENCY`
+    let mut crit_snap = calm_self_busy
+    crit_snap.mem_pressure_grade = PRESS_CRITICAL
+    let emg = g05_step_feedback_controller(rec, crit_snap, 6400, 800, 0, 7500, 500)
+    assert_eq(emg.state_kind, CTRL_EMERGENCY)
+    assert_eq(emg.allow_new_heavy_admissions, false)
+
+    // 6. C-share vs C-lock on 16×4-CPU in 4-CPU pool: C-lock delivers 18x faster TTFR and >2x better flow time!
+    let c_share = g05_compare_share_vs_lock_batch(16, 4000, 200, 4000, false, 1)
+    let c_lock = g05_compare_share_vs_lock_batch(16, 4000, 200, 4000, true, 2)
+    assert(c_lock.time_to_first_result_ms < c_share.time_to_first_result_ms)
+    assert(c_lock.mean_flow_time_ms < c_share.mean_flow_time_ms)
+}

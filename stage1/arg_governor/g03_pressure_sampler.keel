@@ -1,0 +1,188 @@
+//! KOV-750 (G03): Tiered Low-Overhead Host Pressure Sampler (`250ms` Fast / `5000ms` Tree Reconcile),
+//! Fractional CPU Capacity (`online ∩ affinity ∩ cpuset ∩ quota/period`), Same-Domain External Busy
+//! & Non-Overlapping Descendant Accounting. 100% Pure Kovar (Zero C/C++), ARG-02 & ARG-03 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import std.collections.{Vec}
+
+pub const QUALITY_VALID: i64 = 0
+pub const QUALITY_BASELINE_RESET_SLEEP_OR_WRAP: i64 = 1
+pub const QUALITY_BASELINE_RESET_DOMAIN_CHANGE: i64 = 2
+pub const QUALITY_CROSS_DOMAIN_SEPARATE: i64 = 3
+pub const QUALITY_SENSOR_UNSUPPORTED: i64 = 4
+
+// Thermal / Memory Pressure Grades (`-1` = unsupported, never faked as `0`!)
+pub const PRESS_UNSUPPORTED: i64 = -1
+pub const PRESS_NOMINAL: i64 = 0
+pub const PRESS_ELEVATED: i64 = 1
+pub const PRESS_WARNING: i64 = 2
+pub const PRESS_CRITICAL: i64 = 3
+
+pub struct CounterWindowInput {
+    pub prev_mono_ms: i64
+    pub cur_mono_ms: i64
+    pub system_slept_between: bool
+    pub prev_domain_generation: i64
+    pub cur_domain_generation: i64
+    pub online_affinity_cpuset_milli: i64
+    pub ancestor_quota_milli: i64
+    pub outer_limit_milli: i64
+    pub prev_domain_busy_ns: i64
+    pub cur_domain_busy_ns: i64
+    pub prev_managed_busy_ns: i64
+    pub cur_managed_busy_ns: i64
+    pub same_cpu_domain: bool
+    pub mem_pressure_grade: i64
+    pub mem_available_bytes: i64
+    pub swap_out_delta_bytes: i64
+    pub io_stall_permille: i64
+    pub thermal_grade: i64
+}
+
+pub struct ManagedProcessNode {
+    pub pid: i64
+    pub self_only_cpu_ns: i64
+    pub cumulative_with_reaped_children_ns: i64
+    pub rss_bytes: i64
+    pub detached_untracked_children: i64
+}
+
+pub struct HostPressureSnapshot {
+    pub sample_quality: i64
+    pub window_ms: i64
+    pub effective_cpu_capacity_milli: i64
+    pub domain_total_busy_milli: i64
+    pub managed_busy_milli: i64
+    pub external_busy_milli: i64
+    pub mem_pressure_grade: i64
+    pub mem_available_bytes: i64
+    pub swap_out_delta_bytes: i64
+    pub io_stall_permille: i64
+    pub thermal_grade: i64
+    pub conservative_hold_expansion: bool
+}
+
+// Compute fractional effective CPU capacity in milli-CPUs (`250` = `0.25 CPU`, `500` = `0.5 CPU`):
+// `min(online ∩ affinity ∩ cpuset, ancestor quota/period, outer limit)`.
+@no_suspend
+pub fn g03_compute_effective_cpu_capacity_milli(
+    online_affinity_cpuset_milli: i64,
+    ancestor_quota_milli: i64,
+    outer_limit_milli: i64
+) -> i64 {
+    let mut cap = online_affinity_cpuset_milli
+    if ancestor_quota_milli > 0 && ancestor_quota_milli < cap {
+        cap = ancestor_quota_milli
+    }
+    if outer_limit_milli > 0 && outer_limit_milli < cap {
+        cap = outer_limit_milli
+    }
+    return if cap > 0 { cap } else { 0 }
+}
+
+// Evaluate a single 250ms fast pressure window:
+// - Resets baseline cleanly on sleep/suspend, counter wraparound, or cpuset/quota generation change
+//   so negative deltas or huge synthetic spikes NEVER pollute the controller!
+// - Computes `external_busy_milli = clamp(total - managed, 0, cap)` ONLY when `same_cpu_domain == true`;
+//   otherwise sets `external_busy_milli = ARG_METRIC_UNSUPPORTED (-1)` and `QUALITY_CROSS_DOMAIN_SEPARATE`.
+pub fn g03_sample_pressure_window(inp: CounterWindowInput) -> HostPressureSnapshot {
+    let cap = g03_compute_effective_cpu_capacity_milli(
+        inp.online_affinity_cpuset_milli,
+        inp.ancestor_quota_milli,
+        inp.outer_limit_milli
+    )
+    let dt_ms = inp.cur_mono_ms - inp.prev_mono_ms
+    let wrapped = inp.cur_domain_busy_ns < inp.prev_domain_busy_ns || inp.cur_managed_busy_ns < inp.prev_managed_busy_ns
+
+    if inp.system_slept_between || dt_ms <= 0 || dt_ms > 10000 || wrapped {
+        return HostPressureSnapshot {
+            sample_quality: QUALITY_BASELINE_RESET_SLEEP_OR_WRAP,
+            window_ms: 0,
+            effective_cpu_capacity_milli: cap,
+            domain_total_busy_milli: ARG_METRIC_STALE,
+            managed_busy_milli: ARG_METRIC_STALE,
+            external_busy_milli: ARG_METRIC_STALE,
+            mem_pressure_grade: inp.mem_pressure_grade,
+            mem_available_bytes: inp.mem_available_bytes,
+            swap_out_delta_bytes: ARG_METRIC_STALE,
+            io_stall_permille: inp.io_stall_permille,
+            thermal_grade: inp.thermal_grade,
+            conservative_hold_expansion: true,
+        }
+    }
+
+    if inp.prev_domain_generation != inp.cur_domain_generation {
+        return HostPressureSnapshot {
+            sample_quality: QUALITY_BASELINE_RESET_DOMAIN_CHANGE,
+            window_ms: dt_ms,
+            effective_cpu_capacity_milli: cap,
+            domain_total_busy_milli: ARG_METRIC_STALE,
+            managed_busy_milli: ARG_METRIC_STALE,
+            external_busy_milli: ARG_METRIC_STALE,
+            mem_pressure_grade: inp.mem_pressure_grade,
+            mem_available_bytes: inp.mem_available_bytes,
+            swap_out_delta_bytes: inp.swap_out_delta_bytes,
+            io_stall_permille: inp.io_stall_permille,
+            thermal_grade: inp.thermal_grade,
+            conservative_hold_expansion: true,
+        }
+    }
+
+    let window_ns = dt_ms * 1000000
+    let dom_delta_ns = inp.cur_domain_busy_ns - inp.prev_domain_busy_ns
+    let mgd_delta_ns = inp.cur_managed_busy_ns - inp.prev_managed_busy_ns
+
+    let mut total_milli = (dom_delta_ns * 1000) / window_ns
+    if total_milli > cap && inp.same_cpu_domain {
+        total_milli = cap
+    }
+    let mut mgd_milli = (mgd_delta_ns * 1000) / window_ns
+    if mgd_milli > cap {
+        mgd_milli = cap
+    }
+
+    let mut ext_milli = ARG_METRIC_UNSUPPORTED
+    let mut qual = QUALITY_VALID
+    if inp.same_cpu_domain {
+        let diff = total_milli - mgd_milli
+        ext_milli = if diff < 0 { 0 } else if diff > cap { cap } else { diff }
+    } else {
+        qual = QUALITY_CROSS_DOMAIN_SEPARATE
+    }
+
+    let missing_critical_sensor = inp.mem_pressure_grade < 0 && inp.mem_available_bytes < 0
+    return HostPressureSnapshot {
+        sample_quality: qual,
+        window_ms: dt_ms,
+        effective_cpu_capacity_milli: cap,
+        domain_total_busy_milli: total_milli,
+        managed_busy_milli: mgd_milli,
+        external_busy_milli: ext_milli,
+        mem_pressure_grade: inp.mem_pressure_grade,
+        mem_available_bytes: inp.mem_available_bytes,
+        swap_out_delta_bytes: inp.swap_out_delta_bytes,
+        io_stall_permille: inp.io_stall_permille,
+        thermal_grade: inp.thermal_grade,
+        conservative_hold_expansion: missing_critical_sensor || !inp.same_cpu_domain,
+    }
+}
+
+// Sum managed process-tree CPU without double-counting live children inside parent's cumulative stats:
+// Uses `self_only_cpu_ns` for every live PID in the snapshot + `reaped_exited_children_ns` at root!
+pub fn g03_sum_non_overlapping_tree_cpu_ns(
+    live_nodes: Vec[ManagedProcessNode],
+    reaped_short_lived_ns: i64
+) -> i64 {
+    let mut total = if reaped_short_lived_ns > 0 { reaped_short_lived_ns } else { 0 }
+    let mut i: i64 = 0
+    while i < live_nodes.len() {
+        let n = live_nodes.index_get(i)
+        if n.self_only_cpu_ns > 0 {
+            total = total + n.self_only_cpu_ns
+        }
+        i = i + 1
+    }
+    return total
+}

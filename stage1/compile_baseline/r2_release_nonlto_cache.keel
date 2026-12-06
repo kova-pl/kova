@@ -1,0 +1,236 @@
+//! KOV-336 (Release R2): Normal-Mode Non-LTO Release Object Cache Wiring,
+//! Exact Multi-Axis Invalidation, Unmodeled-Flag Bypass & Cross-Worktree Canonicalization.
+//! 100% Pure Kovar (Zero C/C++), Document 04 & Document 01 Compliant.
+//! Operates strictly in normal user mode (`compiler_dev_cache == false`) without ThinLTO coupling.
+
+package compile_baseline
+
+import s0_perf_baseline
+import c3_cas_quota_audit
+import r1_llvm_cgu_lifecycle
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+
+pub const R2_ACTION_SCHEMA_V1: i64 = 1
+
+// LTO Modes (R2 handles ONLY `LTO_NONE`; ThinLTO/FullLTO belong to dedicated LTO lanes)
+pub const LTO_NONE: i64 = 0
+pub const LTO_THIN: i64 = 1
+pub const LTO_FULL: i64 = 2
+
+// Lookup / Lookup-Miss & Bypass Verdicts
+pub const R2_VERDICT_HIT_SKIP_LLVM: i64 = 0
+pub const R2_VERDICT_MISS_COLD: i64 = 1
+pub const R2_VERDICT_MISS_OPT_PROFILE: i64 = 2
+pub const R2_VERDICT_MISS_TARGET_ABI: i64 = 3
+pub const R2_VERDICT_MISS_RUNTIME_MODE: i64 = 4
+pub const R2_VERDICT_MISS_DEBUG_MODE: i64 = 5
+pub const R2_VERDICT_MISS_COVERAGE_MODE: i64 = 6
+pub const R2_VERDICT_MISS_PGO_PROFILE: i64 = 7
+pub const R2_VERDICT_MISS_BODY_OR_LAYOUT: i64 = 8
+pub const R2_VERDICT_MISS_NEGATIVE_LOOKUP: i64 = 9
+pub const R2_VERDICT_MISS_SCHEMA_VERSION: i64 = 10
+pub const R2_VERDICT_BYPASS_UNMODELED_OPTS: i64 = 11
+pub const R2_VERDICT_REJECT_LTO_LANE: i64 = 12
+
+pub struct ReleaseNonLtoObjectInput {
+    pub schema_version: i64
+    pub lto_mode: i64
+    pub has_unmodeled_llvm_flag: bool
+    pub opt_level: i64
+    pub size_profile: i64
+    pub target_triple: String
+    pub target_cpu_features: String
+    pub runtime_abi_tag: String
+    pub debug_mode: i64
+    pub coverage_enabled: bool
+    pub pgo_profdata_digest: i64
+    pub canonical_logical_module: String
+    pub fn_body_ir_digest: i64
+    pub type_layout_digest: i64
+    pub negative_lookup_digest: i64
+    pub compiler_toolchain_digest: i64
+}
+
+pub struct CachedNonLtoObjectEntry {
+    pub action_key: i64
+    pub input_snapshot: ReleaseNonLtoObjectInput
+    pub object_blob_digest: i64
+    pub object_size_bytes: i64
+}
+
+pub struct R2LookupOutcome {
+    pub verdict: i64
+    pub action_key: i64
+    pub object_blob_digest: i64
+    pub skipped_llvm_opt_and_codegen: bool
+    pub link_action_still_required: bool
+    pub reason_label: String
+}
+
+pub fn r2_hash_str_mix(seed: i64, text: String) -> i64 {
+    let n = byte_len(text)
+    let mut h = seed & 0x7FFFFFFFFFFFFFFF
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(text, i)
+        h = (((h & 0x3FFFFFFF) * 137) + b + i + 17) & 0x7FFFFFFFFFFFFFFF
+        i = i + 1
+    }
+    return h
+}
+
+pub fn r2_hash_i64_mix(seed: i64, val: i64) -> i64 {
+    let lo = val & 0x3FFFFFFF
+    let hi = (val >> 30) & 0x3FFFFFFF
+    let step1 = (((seed & 0x3FFFFFFF) * 257) + lo + 31) & 0x7FFFFFFFFFFFFFFF
+    return (((step1 & 0x3FFFFFFF) * 263) + hi + 53) & 0x7FFFFFFFFFFFFFFF
+}
+
+// Compute worktree-independent ActionKey for a normal-mode Release non-LTO CGU object.
+// Local `cwd` / `worktree_root` NEVER enters `r2_compute_object_action_key`!
+pub fn r2_compute_object_action_key(inp: ReleaseNonLtoObjectInput) -> i64 {
+    let mut h: i64 = 0x523201
+    h = r2_hash_i64_mix(h, inp.schema_version)
+    h = r2_hash_i64_mix(h, inp.opt_level)
+    h = r2_hash_i64_mix(h, inp.size_profile)
+    h = r2_hash_str_mix(h, inp.target_triple)
+    h = r2_hash_str_mix(h, inp.target_cpu_features)
+    h = r2_hash_str_mix(h, inp.runtime_abi_tag)
+    h = r2_hash_i64_mix(h, inp.debug_mode)
+    h = r2_hash_i64_mix(h, if inp.coverage_enabled { 1 } else { 0 })
+    h = r2_hash_i64_mix(h, inp.pgo_profdata_digest)
+    h = r2_hash_str_mix(h, inp.canonical_logical_module)
+    h = r2_hash_i64_mix(h, inp.fn_body_ir_digest)
+    h = r2_hash_i64_mix(h, inp.type_layout_digest)
+    h = r2_hash_i64_mix(h, inp.negative_lookup_digest)
+    h = r2_hash_i64_mix(h, inp.compiler_toolchain_digest)
+    return h
+}
+
+pub fn r2_verdict_reason_label(verdict: i64) -> String {
+    if verdict == R2_VERDICT_HIT_SKIP_LLVM { return "HIT_SKIP_LLVM_OPT_CODEGEN" }
+    if verdict == R2_VERDICT_MISS_COLD { return "MISS_COLD_ENTRY" }
+    if verdict == R2_VERDICT_MISS_OPT_PROFILE { return "MISS_OPT_OR_PROFILE_CHANGED" }
+    if verdict == R2_VERDICT_MISS_TARGET_ABI { return "MISS_TARGET_OR_FEATURES_CHANGED" }
+    if verdict == R2_VERDICT_MISS_RUNTIME_MODE { return "MISS_RUNTIME_ABI_CHANGED" }
+    if verdict == R2_VERDICT_MISS_DEBUG_MODE { return "MISS_DEBUG_INFO_CHANGED" }
+    if verdict == R2_VERDICT_MISS_COVERAGE_MODE { return "MISS_COVERAGE_INSTR_CHANGED" }
+    if verdict == R2_VERDICT_MISS_PGO_PROFILE { return "MISS_PGO_PROFDATA_CHANGED" }
+    if verdict == R2_VERDICT_MISS_BODY_OR_LAYOUT { return "MISS_BODY_OR_LAYOUT_CHANGED" }
+    if verdict == R2_VERDICT_MISS_NEGATIVE_LOOKUP { return "MISS_NEGATIVE_LOOKUP_INVALIDATED" }
+    if verdict == R2_VERDICT_MISS_SCHEMA_VERSION { return "MISS_SCHEMA_OR_TOOLCHAIN_CHANGED" }
+    if verdict == R2_VERDICT_BYPASS_UNMODELED_OPTS { return "BYPASS_UNMODELED_BACKEND_FLAG" }
+    return "REJECT_LTO_REQUIRES_DEDICATED_LANE"
+}
+
+// Explain exact first-diverging axis against a previous cached snapshot for deterministic diagnostics.
+pub fn r2_explain_invalidation(
+    prev: ReleaseNonLtoObjectInput,
+    cur: ReleaseNonLtoObjectInput
+) -> i64 {
+    if prev.schema_version != cur.schema_version || prev.compiler_toolchain_digest != cur.compiler_toolchain_digest {
+        return R2_VERDICT_MISS_SCHEMA_VERSION
+    }
+    if prev.opt_level != cur.opt_level || prev.size_profile != cur.size_profile {
+        return R2_VERDICT_MISS_OPT_PROFILE
+    }
+    if prev.target_triple != cur.target_triple || prev.target_cpu_features != cur.target_cpu_features {
+        return R2_VERDICT_MISS_TARGET_ABI
+    }
+    if prev.runtime_abi_tag != cur.runtime_abi_tag {
+        return R2_VERDICT_MISS_RUNTIME_MODE
+    }
+    if prev.debug_mode != cur.debug_mode {
+        return R2_VERDICT_MISS_DEBUG_MODE
+    }
+    if prev.coverage_enabled != cur.coverage_enabled {
+        return R2_VERDICT_MISS_COVERAGE_MODE
+    }
+    if prev.pgo_profdata_digest != cur.pgo_profdata_digest {
+        return R2_VERDICT_MISS_PGO_PROFILE
+    }
+    if prev.negative_lookup_digest != cur.negative_lookup_digest {
+        return R2_VERDICT_MISS_NEGATIVE_LOOKUP
+    }
+    if prev.fn_body_ir_digest != cur.fn_body_ir_digest || prev.type_layout_digest != cur.type_layout_digest {
+        return R2_VERDICT_MISS_BODY_OR_LAYOUT
+    }
+    return R2_VERDICT_HIT_SKIP_LLVM
+}
+
+// Lookup non-LTO Release object in normal-mode AC/CAS:
+// - Rejects ThinLTO/FullLTO inputs cleanly (`R2_VERDICT_REJECT_LTO_LANE`).
+// - Bypasses cache read/write when unmodeled flags are present (`R2_VERDICT_BYPASS_UNMODELED_OPTS`).
+// - Note: Object hit ALWAYS sets `link_action_still_required = true` when link inputs aren't separately cached!
+pub fn r2_lookup_nonlto_object(
+    store: Vec[CachedNonLtoObjectEntry],
+    cur: ReleaseNonLtoObjectInput,
+    downstream_link_inputs_changed: bool
+) -> R2LookupOutcome {
+    if cur.lto_mode != LTO_NONE {
+        return R2LookupOutcome {
+            verdict: R2_VERDICT_REJECT_LTO_LANE,
+            action_key: 0,
+            object_blob_digest: 0,
+            skipped_llvm_opt_and_codegen: false,
+            link_action_still_required: true,
+            reason_label: r2_verdict_reason_label(R2_VERDICT_REJECT_LTO_LANE),
+        }
+    }
+    if cur.has_unmodeled_llvm_flag {
+        return R2LookupOutcome {
+            verdict: R2_VERDICT_BYPASS_UNMODELED_OPTS,
+            action_key: 0,
+            object_blob_digest: 0,
+            skipped_llvm_opt_and_codegen: false,
+            link_action_still_required: true,
+            reason_label: r2_verdict_reason_label(R2_VERDICT_BYPASS_UNMODELED_OPTS),
+        }
+    }
+
+    let key = r2_compute_object_action_key(cur)
+    let mut last_same_module_idx: i64 = -1
+    let mut i: i64 = 0
+    while i < store.len() {
+        let entry = store.index_get(i)
+        if entry.action_key == key {
+            let exact_check = r2_explain_invalidation(entry.input_snapshot, cur)
+            if exact_check == R2_VERDICT_HIT_SKIP_LLVM {
+                return R2LookupOutcome {
+                    verdict: R2_VERDICT_HIT_SKIP_LLVM,
+                    action_key: key,
+                    object_blob_digest: entry.object_blob_digest,
+                    skipped_llvm_opt_and_codegen: true,
+                    link_action_still_required: downstream_link_inputs_changed || true,
+                    reason_label: r2_verdict_reason_label(R2_VERDICT_HIT_SKIP_LLVM),
+                }
+            }
+        }
+        if entry.input_snapshot.canonical_logical_module == cur.canonical_logical_module {
+            last_same_module_idx = i
+        }
+        i = i + 1
+    }
+
+    let miss_verdict = if last_same_module_idx >= 0 {
+        r2_explain_invalidation(store.index_get(last_same_module_idx).input_snapshot, cur)
+    } else {
+        R2_VERDICT_MISS_COLD
+    }
+
+    return R2LookupOutcome {
+        verdict: miss_verdict,
+        action_key: key,
+        object_blob_digest: 0,
+        skipped_llvm_opt_and_codegen: false,
+        link_action_still_required: true,
+        reason_label: r2_verdict_reason_label(miss_verdict),
+    }
+}
+
+// Build canonical `clang-23` prefix-map flags so Release `.o` bytes are identical across worktrees
+// while preserving user string literals inside the IR!
+pub fn r2_build_canonical_clang_prefix_arg(local_worktree_root: String) -> String {
+    return f"-ffile-prefix-map={local_worktree_root}=/kova_ws"
+}

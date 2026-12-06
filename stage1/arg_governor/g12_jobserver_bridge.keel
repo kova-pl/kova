@@ -1,0 +1,126 @@
+//! KOV-759 (G12): Outer GNU Make (`fifo:` / `R,W` pipe) & Ninja Jobserver Intersection,
+//! Single Inherited Implicit Slot Rule, Non-Blocking Multi-Slot Batch Acquire + Atomic Rollback,
+//! Zero-Root-Held Blocking Waiter & Uncertain Crash Fail-Closed Guard. 100% Pure Kovar (Zero C/C++).
+
+package arg_governor
+
+import g00_baseline_contract
+import g04_whole_profile_ledger
+
+pub const JS_ADMITTED_INTERSECTION: i64 = 0
+pub const JS_WAIT_ROOT_LEDGER: i64 = 1
+pub const JS_WAIT_ROLLED_BACK_BOTH: i64 = 2
+pub const JS_ERR_FORGED_IMPLICIT_SLOT: i64 = 3
+pub const JS_ERR_UNCERTAIN_OUTER_STATE_FAIL_CLOSED: i64 = 4
+pub const JS_ERR_UNSUPPORTED_OUTER_PROTO: i64 = 5
+
+pub struct JobserverState {
+    pub protocol_supported: bool
+    pub state_uncertain_after_crash: bool
+    pub available_pipe_tokens: i64
+    pub total_returned_tokens: i64
+}
+
+pub struct JobserverIntersectionOutcome {
+    pub verdict: i64
+    pub acquired_extra_pipe_tokens: i64
+    pub remaining_pipe_tokens: i64
+    pub root_cpu_activated_milli: i64
+}
+
+// Deadlock-free whole-profile intersection between Kovar root ledger and outer GNU Make / Ninja jobserver:
+// 1. Verifies outer protocol health; if holder crashed leaving pipe count uncertain, fails closed (`JS_ERR_UNCERTAIN_OUTER_STATE_FAIL_CLOSED`).
+// 2. Counts parent's implicit 1-slot (`parent_transferred_implicit_slot`) AT MOST ONCE when `inherited_fd_verified == true`.
+// 3. Tentatively checks root CPU/memory availability, then performs non-blocking batch acquire of all
+//    `extra_needed = max(0, slots_needed - implicit_slot)` tokens.
+// 4. If `available_pipe_tokens < extra_needed`, returns ALL tokens untouched and activates `0` root CPU!
+pub fn g12_acquire_root_and_jobserver_intersection(
+    ledger: SixFigureLedger,
+    js: JobserverState,
+    req_cpu_milli: i64,
+    req_mem_bytes: i64,
+    parent_transferred_implicit_slot: bool,
+    inherited_fd_verified: bool
+) -> JobserverIntersectionOutcome {
+    if !js.protocol_supported {
+        return JobserverIntersectionOutcome {
+            verdict: JS_ERR_UNSUPPORTED_OUTER_PROTO,
+            acquired_extra_pipe_tokens: 0,
+            remaining_pipe_tokens: js.available_pipe_tokens,
+            root_cpu_activated_milli: 0,
+        }
+    }
+    if js.state_uncertain_after_crash {
+        return JobserverIntersectionOutcome {
+            verdict: JS_ERR_UNCERTAIN_OUTER_STATE_FAIL_CLOSED,
+            acquired_extra_pipe_tokens: 0,
+            remaining_pipe_tokens: js.available_pipe_tokens,
+            root_cpu_activated_milli: 0,
+        }
+    }
+    if parent_transferred_implicit_slot && !inherited_fd_verified {
+        return JobserverIntersectionOutcome {
+            verdict: JS_ERR_FORGED_IMPLICIT_SLOT,
+            acquired_extra_pipe_tokens: 0,
+            remaining_pipe_tokens: js.available_pipe_tokens,
+            root_cpu_activated_milli: 0,
+        }
+    }
+
+    if req_cpu_milli > g04_available_cpu_milli(ledger) || req_mem_bytes > g04_available_mem_bytes(ledger) {
+        return JobserverIntersectionOutcome {
+            verdict: JS_WAIT_ROOT_LEDGER,
+            acquired_extra_pipe_tokens: 0,
+            remaining_pipe_tokens: js.available_pipe_tokens,
+            root_cpu_activated_milli: 0,
+        }
+    }
+
+    let total_slots = (req_cpu_milli + 999) / 1000
+    let eff_slots = if total_slots >= 1 { total_slots } else { 1 }
+    let implicit_cnt = if parent_transferred_implicit_slot { 1 } else { 0 }
+    let extra_needed = if eff_slots > implicit_cnt { eff_slots - implicit_cnt } else { 0 }
+
+    if js.available_pipe_tokens < extra_needed {
+        // Atomic rollback: zero partial pipe tokens kept, zero root CPU activated!
+        return JobserverIntersectionOutcome {
+            verdict: JS_WAIT_ROLLED_BACK_BOTH,
+            acquired_extra_pipe_tokens: 0,
+            remaining_pipe_tokens: js.available_pipe_tokens,
+            root_cpu_activated_milli: 0,
+        }
+    }
+
+    return JobserverIntersectionOutcome {
+        verdict: JS_ADMITTED_INTERSECTION,
+        acquired_extra_pipe_tokens: extra_needed,
+        remaining_pipe_tokens: js.available_pipe_tokens - extra_needed,
+        root_cpu_activated_milli: req_cpu_milli,
+    }
+}
+
+// Blocking pipe waiter adapter: holds ZERO root budget while blocked on 1 external token,
+// then tries non-blocking root admission; if root refuses, returns the external token immediately!
+@no_suspend
+pub fn g12_blocking_adapter_nonblocking_root_try(
+    ledger: SixFigureLedger,
+    req_cpu_milli: i64,
+    req_mem_bytes: i64,
+    pipe_tokens_after_blocking_read: i64
+) -> JobserverIntersectionOutcome {
+    if req_cpu_milli <= g04_available_cpu_milli(ledger) && req_mem_bytes <= g04_available_mem_bytes(ledger) {
+        return JobserverIntersectionOutcome {
+            verdict: JS_ADMITTED_INTERSECTION,
+            acquired_extra_pipe_tokens: 1,
+            remaining_pipe_tokens: pipe_tokens_after_blocking_read,
+            root_cpu_activated_milli: req_cpu_milli,
+        }
+    }
+    // Immediate return of the 1 external token to break cyclic wait!
+    return JobserverIntersectionOutcome {
+        verdict: JS_WAIT_ROLLED_BACK_BOTH,
+        acquired_extra_pipe_tokens: 0,
+        remaining_pipe_tokens: pipe_tokens_after_blocking_read + 1,
+        root_cpu_activated_milli: 0,
+    }
+}

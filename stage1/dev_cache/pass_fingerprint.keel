@@ -1,0 +1,233 @@
+//! D3 (KOV-917): Self-Hosting Compiler 5D Pass Micro-Fingerprints (`PassDigest5`),
+//! `@cache_invariant` Subtree Pruning & Safety Gate, and Early-Cutoff Firewall.
+
+package dev_cache
+
+import std.collections.{Vec}
+
+pub const LLVM23_ABI_VERSION_TAG: i64 = 0x4C4C564D32333136
+
+pub const INVARIANT_CHECK_OK: i64 = 0
+pub const INVARIANT_ERR_MUTATES_CODEGEN: i64 = 1
+
+pub const CUTOFF_RECOMPUTE_ALL: i64 = 0
+pub const CUTOFF_SEMA_CACHE_HIT: i64 = 1
+pub const CUTOFF_SEMA_RERUN_BACKEND_SKIPPED: i64 = 2
+
+pub struct CompilerFnNode {
+    pub fn_id: i64
+    pub body_ast_hash: i64
+    pub is_cache_invariant: bool
+    pub writes_ir_or_codegen: bool
+    pub callee_0: i64
+    pub callee_1: i64
+    pub callee_2: i64
+}
+
+pub struct PassDigest5 {
+    pub h_parse: i64
+    pub h_sema: i64
+    pub h_comptime_mir: i64
+    pub h_native_dbg: i64
+    pub h_llvm23_rel: i64
+}
+
+// Static safety gate: `@cache_invariant` is forbidden on functions that write IR or machine code.
+pub fn validate_cache_invariant_nodes(nodes: Vec[CompilerFnNode]) -> Result[i64, i64] {
+    let mut i = 0
+    while i < nodes.len() {
+        let n = nodes.index_get(i)
+        if n.is_cache_invariant && n.writes_ir_or_codegen {
+            return Err(n.fn_id)
+        }
+        i += 1
+    }
+    return Ok(INVARIANT_CHECK_OK)
+}
+
+fn find_fn_node(nodes: Vec[CompilerFnNode], target_id: i64) -> Option[CompilerFnNode] {
+    let mut i = 0
+    while i < nodes.len() {
+        let n = nodes.index_get(i)
+        if n.fn_id == target_id {
+            return Some(n)
+        }
+        i += 1
+    }
+    return None
+}
+
+fn contains_id(list: Vec[i64], id: i64) -> bool {
+    let mut i = 0
+    while i < list.len() {
+        if list.index_get(i) == id {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+// Compute reachable deterministic closure digest from a subsystem entry root,
+// pruning `@cache_invariant` helper subtrees (diagnostics, ANSI colors, progress timers).
+pub fn compute_subsystem_digest(
+    nodes: Vec[CompilerFnNode],
+    root_fn_id: i64,
+    domain_salt: i64
+) -> i64 {
+    let visited = Vec[i64].new()
+    defer visited.destroy()
+    let queue = Vec[i64].new()
+    defer queue.destroy()
+
+    queue.push(root_fn_id)
+    let mut q_idx = 0
+    while q_idx < queue.len() {
+        let cur_id = queue.index_get(q_idx)
+        q_idx += 1
+        if cur_id >= 0 && !contains_id(visited, cur_id) {
+            let opt = find_fn_node(nodes, cur_id)
+            match opt {
+                Some(node) => {
+                    if !node.is_cache_invariant {
+                        visited.push(cur_id)
+                        if node.callee_0 >= 0 { queue.push(node.callee_0) }
+                        if node.callee_1 >= 0 { queue.push(node.callee_1) }
+                        if node.callee_2 >= 0 { queue.push(node.callee_2) }
+                    }
+                },
+                None => {},
+            }
+        }
+    }
+
+    visited.sort_by(|a: i64, b: i64| { return a < b })
+    let prime: i64 = 1099511628211
+    let mut h = (1469598103934665603 ^ domain_salt).wrapping_mul(prime)
+    let mut k = 0
+    while k < visited.len() {
+        let fid = visited.index_get(k)
+        let opt = find_fn_node(nodes, fid)
+        match opt {
+            Some(n) => {
+                h = (h ^ n.fn_id).wrapping_mul(prime)
+                h = (h ^ n.body_ast_hash).wrapping_mul(prime)
+            },
+            None => {},
+        }
+        k += 1
+    }
+    return h
+}
+
+pub fn compute_compiler_pass_digests(
+    nodes: Vec[CompilerFnNode],
+    root_parse: i64,
+    root_sema: i64,
+    root_comptime_mir: i64,
+    root_native_dbg: i64,
+    root_llvm23_rel: i64,
+    llvm23_pipeline_salt: i64
+) -> Result[PassDigest5, i64] {
+    let _ok = try validate_cache_invariant_nodes(nodes)
+    let hp = compute_subsystem_digest(nodes, root_parse, 0x50415253)
+    let hs = compute_subsystem_digest(nodes, root_sema, 0x53454D41)
+    let hc = compute_subsystem_digest(nodes, root_comptime_mir, 0x434D4952)
+    let hn = compute_subsystem_digest(nodes, root_native_dbg, 0x4E444247)
+    let hl_raw = compute_subsystem_digest(nodes, root_llvm23_rel, LLVM23_ABI_VERSION_TAG)
+    let hl = (hl_raw ^ llvm23_pipeline_salt).wrapping_mul(1099511628211)
+    return Ok(PassDigest5 {
+        h_parse: hp,
+        h_sema: hs,
+        h_comptime_mir: hc,
+        h_native_dbg: hn,
+        h_llvm23_rel: hl,
+    })
+}
+
+@no_suspend
+pub fn compute_toolchain_view_digest(d: PassDigest5) -> i64 {
+    let p: i64 = 1099511628211
+    let mut h: i64 = 1469598103934665603
+    h = (h ^ d.h_parse).wrapping_mul(p)
+    h = (h ^ d.h_sema).wrapping_mul(p)
+    h = (h ^ d.h_comptime_mir).wrapping_mul(p)
+    h = (h ^ d.h_native_dbg).wrapping_mul(p)
+    h = (h ^ d.h_llvm23_rel).wrapping_mul(p)
+    return h
+}
+
+// Stage-1 Frontend/Sema Cache Key: depends ONLY on source, dep contracts, H_parse, and H_sema.
+// Backend compiler changes (`H_native_dbg` / `H_llvm23_rel`) NEVER invalidate Sema!
+@no_suspend
+pub fn plan_sema_action_key(
+    source_digest: i64,
+    dep_contracts_digest: i64,
+    d: PassDigest5
+) -> i64 {
+    let p: i64 = 1099511628211
+    let mut h: i64 = 0x53454D415F4B4559
+    h = (h ^ source_digest).wrapping_mul(p)
+    h = (h ^ dep_contracts_digest).wrapping_mul(p)
+    h = (h ^ d.h_parse).wrapping_mul(p)
+    h = (h ^ d.h_sema).wrapping_mul(p)
+    h = (h ^ d.h_comptime_mir).wrapping_mul(p)
+    return h
+}
+
+// Native x86_64/AArch64 Debug Backend Cache Key:
+// CRITICAL EARLY-CUTOFF FIREWALL: excludes `h_parse` and `h_sema`!
+// Binds strictly to canonical `LogicBlob` digest + debug flags + `h_native_dbg`.
+@no_suspend
+pub fn plan_native_dbg_action_key(
+    logic_digest_hi: i64,
+    logic_digest_lo: i64,
+    dbg_flags: i64,
+    d: PassDigest5
+) -> i64 {
+    let p: i64 = 1099511628211
+    let mut h: i64 = 0x4E41545F44424731
+    h = (h ^ logic_digest_hi).wrapping_mul(p)
+    h = (h ^ logic_digest_lo).wrapping_mul(p)
+    h = (h ^ dbg_flags).wrapping_mul(p)
+    h = (h ^ d.h_native_dbg).wrapping_mul(p)
+    return h
+}
+
+// LLVM 23 Release / ThinLTO Backend Cache Key:
+// CRITICAL EARLY-CUTOFF FIREWALL: excludes `h_parse` and `h_sema`!
+// Binds strictly to canonical `LogicBlob` digest + `StrongPlanDigest` + opt flags + `h_llvm23_rel`.
+@no_suspend
+pub fn plan_llvm23_rel_action_key(
+    logic_digest_hi: i64,
+    logic_digest_lo: i64,
+    strong_plan_digest: i64,
+    opt_flags: i64,
+    d: PassDigest5
+) -> i64 {
+    let p: i64 = 1099511628211
+    let mut h: i64 = 0x4C4C564D32335F52
+    h = (h ^ logic_digest_hi).wrapping_mul(p)
+    h = (h ^ logic_digest_lo).wrapping_mul(p)
+    h = (h ^ strong_plan_digest).wrapping_mul(p)
+    h = (h ^ opt_flags).wrapping_mul(p)
+    h = (h ^ d.h_llvm23_rel).wrapping_mul(p)
+    return h
+}
+
+// Classify incremental transition across two compiler versions for a module.
+@no_suspend
+pub fn evaluate_early_cutoff_transition(
+    old_sema_key: i64,
+    new_sema_key: i64,
+    old_backend_key: i64,
+    new_backend_key: i64
+) -> i64 {
+    if old_sema_key == new_sema_key && old_backend_key == new_backend_key {
+        return CUTOFF_SEMA_CACHE_HIT
+    }
+    if old_sema_key != new_sema_key && old_backend_key == new_backend_key {
+        return CUTOFF_SEMA_RERUN_BACKEND_SKIPPED
+    }
+    return CUTOFF_RECOMPUTE_ALL
+}

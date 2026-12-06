@@ -1,0 +1,149 @@
+//! KOV-747 (G00): Locked Baseline (`ffa00842`), Governed Entrypoint Coverage,
+//! Whole-Profile `ExecutionProfile` / `BudgetRequest` / `GrantEnvelope` Contracts
+//! & Semantic ActionKey Resource-Invariance Proof. 100% Pure Kovar (Zero C/C++).
+
+package arg_governor
+
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+
+pub const ARG_PROTOCOL_SCHEMA_V1: i64 = 1
+pub const ARG_METRIC_UNSUPPORTED: i64 = -1
+pub const ARG_METRIC_STALE: i64 = -2
+
+// Governed CLI Entrypoints (G00 Audit)
+pub const ENTRY_BUILD: i64 = 1
+pub const ENTRY_CHECK: i64 = 2
+pub const ENTRY_TEST: i64 = 3
+pub const ENTRY_RUN: i64 = 4
+pub const ENTRY_LSP: i64 = 5
+pub const ENTRY_RESOURCES_CTL: i64 = 6
+
+// Governed Execution Phases
+pub const PHASE_FRONTEND_SEMA: i64 = 1
+pub const PHASE_COMPTIME_VM: i64 = 2
+pub const PHASE_LOWERING_IR: i64 = 3
+pub const PHASE_LLVM_CGU: i64 = 4
+pub const PHASE_LINK_OR_LTO: i64 = 5
+pub const PHASE_TEST_EXEC: i64 = 6
+pub const PHASE_CAS_MAINT: i64 = 7
+
+// Lease / Phase States (ARG-02 & ARG-03)
+pub const LEASE_RESOURCE_WAIT: i64 = 1
+pub const LEASE_RUNNING: i64 = 2
+pub const LEASE_PARKING: i64 = 3
+pub const LEASE_PARKED: i64 = 4
+pub const LEASE_QUARANTINED: i64 = 5
+pub const LEASE_RELEASED: i64 = 6
+
+// Priority Classes
+pub const PRIO_INTERACTIVE_LSP: i64 = 1
+pub const PRIO_FOREGROUND_CLI: i64 = 2
+pub const PRIO_BACKGROUND_BATCH: i64 = 3
+
+pub struct ExecutionProfile {
+    pub profile_id: i64
+    pub phase_kind: i64
+    pub cpu_milli: i64
+    pub mem_peak_bytes: i64
+    pub mem_delta_bytes: i64
+    pub io_weight: i64
+    pub group_lock_id: i64
+    pub cooperative_safepoint: bool
+    pub estimated_ms: i64
+}
+
+pub struct BudgetRequest {
+    pub request_id: i64
+    pub operation_id: i64
+    pub session_id: i64
+    pub workspace_id: i64
+    pub parent_grant_id: i64
+    pub phase_id: i64
+    pub preferred_profile: ExecutionProfile
+    pub fallback_profile: ExecutionProfile
+    pub has_fallback: bool
+    pub priority_class: i64
+    pub arrival_ms: i64
+}
+
+pub struct GrantEnvelope {
+    pub grant_id: i64
+    pub broker_epoch: i64
+    pub grant_revision: i64
+    pub session_id: i64
+    pub workspace_id: i64
+    pub pid: i64
+    pub proc_birth_id: i64
+    pub phase_id: i64
+    pub profile_id: i64
+    pub cpu_milli: i64
+    pub mem_reserved_bytes: i64
+    pub mem_retained_bytes: i64
+    pub io_weight: i64
+    pub group_lock_id: i64
+    pub authorized_work_units: i64
+    pub lease_state: i64
+    pub wal_seq: i64
+}
+
+pub fn g00_hash_mix(seed: i64, val: i64) -> i64 {
+    let lo = val & 0x3FFFFFFF
+    let hi = (val >> 30) & 0x3FFFFFFF
+    let s1 = (((seed & 0x3FFFFFFF) * 257) + lo + 19) & 0x7FFFFFFFFFFFFFFF
+    return (((s1 & 0x3FFFFFFF) * 263) + hi + 41) & 0x7FFFFFFFFFFFFFFF
+}
+
+pub fn g00_hash_text(seed: i64, s: String) -> i64 {
+    let n = byte_len(s)
+    let mut h = seed & 0x7FFFFFFFFFFFFFFF
+    let mut i: i64 = 0
+    while i < n {
+        let b = byte_at(s, i)
+        h = (((h & 0x3FFFFFFF) * 131) + b + i + 7) & 0x7FFFFFFFFFFFFFFF
+        i = i + 1
+    }
+    return h
+}
+
+// Verify whether an entrypoint requires acquiring a governed root session before heavy execution.
+// Notice `ENTRY_RESOURCES_CTL` (`kovar resources status/config`) NEVER consumes business execution budget!
+@no_suspend
+pub fn g00_entrypoint_requires_business_session(entrypoint_kind: i64) -> bool {
+    if entrypoint_kind == ENTRY_RESOURCES_CTL {
+        return false
+    }
+    return entrypoint_kind >= ENTRY_BUILD && entrypoint_kind <= ENTRY_LSP
+}
+
+// Validate `ExecutionProfile` structural soundness:
+// Whole-profile vectors MUST have positive CPU (`> 0`), non-negative memory/IO, and valid phase.
+@no_suspend
+pub fn g00_validate_execution_profile(p: ExecutionProfile) -> bool {
+    if p.profile_id <= 0 { return false }
+    if p.phase_kind < PHASE_FRONTEND_SEMA || p.phase_kind > PHASE_CAS_MAINT { return false }
+    if p.cpu_milli <= 0 { return false }
+    if p.mem_peak_bytes < 0 || p.mem_delta_bytes < 0 { return false }
+    if p.mem_delta_bytes > p.mem_peak_bytes { return false }
+    if p.io_weight < 0 { return false }
+    return true
+}
+
+// Prove semantic & artifact `ActionKey` invariance with respect to dynamic resource governance:
+// `--jobs`, `policy_generation`, `cpu_milli`, and `broker_epoch` are intentionally EXCLUDED!
+pub fn g00_compute_resource_invariant_action_key(
+    canonical_pkg_path: String,
+    source_digest: i64,
+    target_triple: String,
+    opt_level: i64,
+    _ignored_jobs_limit: i64,
+    _ignored_policy_gen: i64,
+    _ignored_cpu_grant_milli: i64
+) -> i64 {
+    let mut h: i64 = 0x473030
+    h = g00_hash_text(h, canonical_pkg_path)
+    h = g00_hash_mix(h, source_digest)
+    h = g00_hash_text(h, target_triple)
+    h = g00_hash_mix(h, opt_level)
+    return h
+}

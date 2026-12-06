@@ -1,0 +1,133 @@
+//! KOV-751 (G04) Unit Tests: 4-CPU Pool × 16×4-CPU Contention (1 Running + 15 Waiting),
+//! 8CPU+8GiB Memory Contention (No Truncation, No CPU Hold), Safe vs Unsafe Backfill & Park Retained Mem.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g04_whole_profile_ledger
+import std.collections.{Vec}
+
+@test("g04_4cpu_pool_with_16_4cpu_stages_admits_1_and_queues_15_without_slicing")
+fn g04_4cpu_pool_with_16_4cpu_stages_admits_1_and_queues_15_without_slicing() {
+    let mut ledger = SixFigureLedger {
+        capacity_cpu_milli: 4000,
+        desired_cpu_milli: 4000,
+        committed_cpu_milli: 0,
+        measured_cpu_milli: 0,
+        draining_cpu_milli: 0,
+        quarantined_cpu_milli: 0,
+        observed_overrun_debt_cpu_milli: 0,
+        capacity_mem_bytes: 8589934592,
+        desired_mem_bytes: 8589934592,
+        committed_mem_bytes: 0,
+        measured_mem_bytes: 0,
+        draining_mem_bytes: 0,
+        quarantined_mem_bytes: 0,
+    }
+    let groups = Vec[i64].new()
+    let prof_4c = ExecutionProfile {
+        profile_id: 1,
+        phase_kind: PHASE_LLVM_CGU,
+        cpu_milli: 4000,
+        mem_peak_bytes: 536870912,
+        mem_delta_bytes: 536870912,
+        io_weight: 1,
+        group_lock_id: 0,
+        cooperative_safepoint: true,
+        estimated_ms: 200,
+    }
+
+    let mut admitted: i64 = 0
+    let mut waiting: i64 = 0
+    let mut i: i64 = 0
+    while i < 16 {
+        let dec = g04_try_admit_whole_profile(ledger, groups, prof_4c)
+        if dec.outcome == LOCK_GRANTED_WHOLE_PROFILE {
+            admitted = admitted + 1
+            ledger.committed_cpu_milli = ledger.committed_cpu_milli + dec.granted_cpu_milli
+            ledger.committed_mem_bytes = ledger.committed_mem_bytes + dec.granted_mem_bytes
+        } else if dec.outcome == LOCK_WAIT_CPU {
+            waiting = waiting + 1
+        }
+        i = i + 1
+    }
+
+    assert_eq(admitted, 1)
+    assert_eq(waiting, 15)
+    assert_eq(ledger.committed_cpu_milli, 4000)
+    groups.destroy()
+}
+
+@test("g04_8cpu_8gib_blocks_second_5gib_without_holding_cpu_and_protects_big_waiter_from_unknown_test")
+fn g04_8cpu_8gib_blocks_second_5gib_without_holding_cpu_and_protects_big_waiter_from_unknown_test() {
+    let five_gib: i64 = 5368709120
+    let eight_gib: i64 = 8589934592
+    let mut ledger = SixFigureLedger {
+        capacity_cpu_milli: 8000,
+        desired_cpu_milli: 8000,
+        committed_cpu_milli: 4000,
+        measured_cpu_milli: 4000,
+        draining_cpu_milli: 0,
+        quarantined_cpu_milli: 0,
+        observed_overrun_debt_cpu_milli: 0,
+        capacity_mem_bytes: eight_gib,
+        desired_mem_bytes: eight_gib,
+        committed_mem_bytes: five_gib,
+        measured_mem_bytes: five_gib,
+        draining_mem_bytes: 0,
+        quarantined_mem_bytes: 0,
+    }
+    let groups = Vec[i64].new()
+    let second_5gib = ExecutionProfile {
+        profile_id: 2,
+        phase_kind: PHASE_LINK_OR_LTO,
+        cpu_milli: 4000,
+        mem_peak_bytes: five_gib,
+        mem_delta_bytes: five_gib,
+        io_weight: 2,
+        group_lock_id: 0,
+        cooperative_safepoint: false,
+        estimated_ms: 500,
+    }
+
+    let dec = g04_try_admit_whole_profile(ledger, groups, second_5gib)
+    assert_eq(dec.outcome, LOCK_WAIT_MEMORY)
+    assert_eq(dec.granted_cpu_milli, 0)
+
+    // Aged 8-CPU request at head of queue vs unknown-duration 2-CPU test (`trusted_bounded_ms = 0`) vs bounded 100ms sema shard
+    let q = Vec[QueuedStageTicket].new()
+    q.push(QueuedStageTicket {
+        request_id: 10, workspace_id: 1, cpu_milli: 8000, mem_bytes: 1073741824,
+        group_lock_id: 0, wait_ms: 5000, weight: 2, historical_service_cost: 0,
+        cooperative_safepoint: true, trusted_bounded_ms: 400,
+    })
+    q.push(QueuedStageTicket {
+        request_id: 11, workspace_id: 2, cpu_milli: 2000, mem_bytes: 268435456,
+        group_lock_id: 0, wait_ms: 100, weight: 1, historical_service_cost: 0,
+        cooperative_safepoint: false, trusted_bounded_ms: 0,
+    })
+    // Unknown test MUST NOT backfill ahead of aged 8-CPU waiter!
+    assert_eq(g04_select_next_admissible_ticket(ledger, groups, q, 250), -1)
+
+    // Cooperative bounded 100ms sema shard CAN safely backfill without starving head waiter!
+    q.push(QueuedStageTicket {
+        request_id: 12, workspace_id: 2, cpu_milli: 2000, mem_bytes: 268435456,
+        group_lock_id: 0, wait_ms: 50, weight: 1, historical_service_cost: 0,
+        cooperative_safepoint: true, trusted_bounded_ms: 100,
+    })
+    assert_eq(g04_select_next_admissible_ticket(ledger, groups, q, 250), 12)
+
+    // Parent-child overlap deadlock prevention & park retained-memory preservation
+    assert_eq(
+        g04_validate_parent_child_handoff(ledger, 2000, 2147483648, 2000, 4294967296, 2147483648),
+        LOCK_REJECT_OVERLAP_DEADLOCK
+    )
+    ledger.draining_cpu_milli = 2000
+    let after_park = g04_apply_park_ack_keep_retained_mem(ledger, 2000, five_gib)
+    assert_eq(after_park.draining_cpu_milli, 0)
+    assert_eq(after_park.committed_mem_bytes, five_gib)
+
+    q.destroy()
+    groups.destroy()
+}

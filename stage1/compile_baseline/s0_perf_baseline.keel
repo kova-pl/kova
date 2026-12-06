@@ -1,0 +1,304 @@
+//! KOV-320 (S0): Pure-Kovar Compiler Performance Baseline, Simultaneous Process-Tree
+//! RSS/PSS Aggregator, Physical vs Logical Disk / Unique Inode Ledger & BuildEvent Emitter.
+//! Anchored to `origin/main` SHA `ffa00842cd1f8b085ea75c797a48b40ec6a33988` (Zero C/C++).
+
+package compile_baseline
+
+import std.collections.{Vec}
+import std.text.{byte_len}
+
+pub const S0_SCHEMA_VERSION: i64 = 1
+pub const S0_METRIC_UNAVAILABLE: i64 = -1
+
+// Edit Trajectory Classes (Document 01 §11)
+pub const TRAJ_TOOLCHAIN_PREP: i64 = 1
+pub const TRAJ_COLD_CLEAN: i64 = 2
+pub const TRAJ_HOT_NOOP: i64 = 3
+pub const TRAJ_PRIVATE_BODY_EDIT: i64 = 4
+pub const TRAJ_PUBLIC_CONTRACT_EDIT: i64 = 5
+pub const TRAJ_LAYOUT_EDIT: i64 = 6
+pub const TRAJ_GENERIC_BODY_EDIT: i64 = 7
+pub const TRAJ_COMPTIME_INPUT_EDIT: i64 = 8
+pub const TRAJ_PARALLEL_WORKTREE: i64 = 9
+
+// Stable Cache / Queue Reason Codes (Document 01 §11)
+pub const REASON_HIT_VERIFIED: i64 = 0
+pub const REASON_INPUT_CHANGED: i64 = 1
+pub const REASON_NEGATIVE_LOOKUP_CHANGED: i64 = 2
+pub const REASON_SCHEMA_INCOMPATIBLE: i64 = 3
+pub const REASON_TARGET_CHANGED: i64 = 4
+pub const REASON_UNTRACKED_INPUT: i64 = 5
+pub const REASON_BUDGET_WAIT: i64 = 6
+pub const REASON_COLD_EMPTY: i64 = 7
+
+pub struct ProcessSampleAtTick {
+    pub tick_ns: i64
+    pub pid: i64
+    pub rss_bytes: i64
+    pub pss_bytes: i64
+}
+
+pub struct DiskInodeEntry {
+    pub dev_id: i64
+    pub inode_id: i64
+    pub logical_bytes: i64
+    pub allocated_blocks_512: i64
+    pub is_tmpfs: bool
+}
+
+pub struct SimultaneousMemorySummary {
+    pub peak_simultaneous_rss_bytes: i64
+    pub peak_simultaneous_pss_bytes: i64
+    pub naive_sum_per_pid_max_rss_bytes: i64
+    pub distinct_ticks: i64
+}
+
+pub struct DiskFootprintSummary {
+    pub total_logical_bytes: i64
+    pub unique_physical_bytes: i64
+    pub unique_tmpfs_bytes: i64
+    pub unique_inode_count: i64
+    pub total_path_references: i64
+}
+
+pub struct S0PhaseTelemetry {
+    pub trajectory_kind: i64
+    pub reason_code: i64
+    pub queue_ns: i64
+    pub execute_ns: i64
+    pub verify_ns: i64
+    pub materialize_ns: i64
+    pub cpu_ns: i64
+    pub peak_rss_bytes: i64
+    pub peak_pss_bytes: i64
+    pub logical_disk_bytes: i64
+    pub physical_disk_bytes: i64
+    pub unique_inodes: i64
+    pub bytes_read: i64
+    pub bytes_written: i64
+}
+
+pub fn s0_reason_code_name(code: i64) -> String {
+    if code == REASON_HIT_VERIFIED { return "HIT_VERIFIED" }
+    if code == REASON_INPUT_CHANGED { return "INPUT_CHANGED" }
+    if code == REASON_NEGATIVE_LOOKUP_CHANGED { return "NEGATIVE_LOOKUP_CHANGED" }
+    if code == REASON_SCHEMA_INCOMPATIBLE { return "SCHEMA_INCOMPATIBLE" }
+    if code == REASON_TARGET_CHANGED { return "TARGET_CHANGED" }
+    if code == REASON_UNTRACKED_INPUT { return "UNTRACKED_INPUT" }
+    if code == REASON_BUDGET_WAIT { return "BUDGET_WAIT" }
+    return "COLD_EMPTY"
+}
+
+pub fn s0_trajectory_name(kind: i64) -> String {
+    if kind == TRAJ_TOOLCHAIN_PREP { return "toolchain_prep" }
+    if kind == TRAJ_COLD_CLEAN { return "cold_clean" }
+    if kind == TRAJ_HOT_NOOP { return "hot_noop" }
+    if kind == TRAJ_PRIVATE_BODY_EDIT { return "private_body_edit" }
+    if kind == TRAJ_PUBLIC_CONTRACT_EDIT { return "public_contract_edit" }
+    if kind == TRAJ_LAYOUT_EDIT { return "layout_edit" }
+    if kind == TRAJ_GENERIC_BODY_EDIT { return "generic_body_edit" }
+    if kind == TRAJ_COMPTIME_INPUT_EDIT { return "comptime_input_edit" }
+    return "parallel_worktree"
+}
+
+// Compute TRUE simultaneous process-tree peak RSS/PSS across sampling ticks:
+// `peak_rss = max_{tick} sum_{pid alive at tick} rss(pid, tick)`.
+// NEVER sums asynchronous per-process max RSS (`naive_sum_per_pid_max_rss_bytes`),
+// and preserves `S0_METRIC_UNAVAILABLE (-1)` when PSS is unsupported on the host OS.
+pub fn s0_compute_simultaneous_tree_memory(
+    samples: Vec[ProcessSampleAtTick]
+) -> SimultaneousMemorySummary {
+    let n = samples.len()
+    if n == 0 {
+        return SimultaneousMemorySummary {
+            peak_simultaneous_rss_bytes: 0,
+            peak_simultaneous_pss_bytes: S0_METRIC_UNAVAILABLE,
+            naive_sum_per_pid_max_rss_bytes: 0,
+            distinct_ticks: 0,
+        }
+    }
+
+    let seen_ticks = Vec[i64].new()
+    let mut peak_rss: i64 = 0
+    let mut peak_pss: i64 = S0_METRIC_UNAVAILABLE
+    let mut any_pss_supported = false
+
+    let mut i: i64 = 0
+    while i < n {
+        let t = samples.index_get(i).tick_ns
+        let mut already = false
+        let mut k: i64 = 0
+        while k < seen_ticks.len() {
+            if seen_ticks.index_get(k) == t {
+                already = true
+                break
+            }
+            k = k + 1
+        }
+        if !already {
+            seen_ticks.push(t)
+            let mut tick_rss: i64 = 0
+            let mut tick_pss: i64 = 0
+            let mut tick_has_all_pss = true
+            let mut j: i64 = 0
+            while j < n {
+                let s = samples.index_get(j)
+                if s.tick_ns == t {
+                    if s.rss_bytes > 0 {
+                        tick_rss = tick_rss + s.rss_bytes
+                    }
+                    if s.pss_bytes >= 0 {
+                        tick_pss = tick_pss + s.pss_bytes
+                    } else {
+                        tick_has_all_pss = false
+                    }
+                }
+                j = j + 1
+            }
+            if tick_rss > peak_rss {
+                peak_rss = tick_rss
+            }
+            if tick_has_all_pss {
+                any_pss_supported = true
+                if tick_pss > peak_pss {
+                    peak_pss = tick_pss
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    // Also compute naive per-PID peak sum solely to quantify over-counting inflation!
+    let pids = Vec[i64].new()
+    let pid_max = Vec[i64].new()
+    i = 0
+    while i < n {
+        let s = samples.index_get(i)
+        let mut found_idx: i64 = -1
+        let mut p: i64 = 0
+        while p < pids.len() {
+            if pids.index_get(p) == s.pid {
+                found_idx = p
+                break
+            }
+            p = p + 1
+        }
+        if found_idx < 0 {
+            pids.push(s.pid)
+            pid_max.push(s.rss_bytes)
+        } else if s.rss_bytes > pid_max.index_get(found_idx) {
+            pid_max.set(found_idx, s.rss_bytes)
+        }
+        i = i + 1
+    }
+
+    let mut naive_sum: i64 = 0
+    i = 0
+    while i < pid_max.len() {
+        naive_sum = naive_sum + pid_max.index_get(i)
+        i = i + 1
+    }
+
+    let tick_cnt = seen_ticks.len()
+    seen_ticks.destroy()
+    pids.destroy()
+    pid_max.destroy()
+
+    let final_pss = if any_pss_supported { peak_pss } else { S0_METRIC_UNAVAILABLE }
+    return SimultaneousMemorySummary {
+        peak_simultaneous_rss_bytes: peak_rss,
+        peak_simultaneous_pss_bytes: final_pss,
+        naive_sum_per_pid_max_rss_bytes: naive_sum,
+        distinct_ticks: tick_cnt,
+    }
+}
+
+// Deduplicate `(dev_id, inode_id)` hardlinks and separate `tmpfs` bytes (RAM-backed)
+// from persistent physical `st_blocks * 512` disk allocation.
+pub fn s0_summarize_disk_and_inodes(
+    entries: Vec[DiskInodeEntry]
+) -> DiskFootprintSummary {
+    let seen_dev = Vec[i64].new()
+    let seen_ino = Vec[i64].new()
+    let mut logical_sum: i64 = 0
+    let mut phys_sum: i64 = 0
+    let mut tmpfs_sum: i64 = 0
+
+    let n = entries.len()
+    let mut i: i64 = 0
+    while i < n {
+        let e = entries.index_get(i)
+        if e.logical_bytes > 0 {
+            logical_sum = logical_sum + e.logical_bytes
+        }
+        let mut dup = false
+        let mut k: i64 = 0
+        while k < seen_dev.len() {
+            if seen_dev.index_get(k) == e.dev_id && seen_ino.index_get(k) == e.inode_id {
+                dup = true
+                break
+            }
+            k = k + 1
+        }
+        if !dup {
+            seen_dev.push(e.dev_id)
+            seen_ino.push(e.inode_id)
+            let alloc_bytes = e.allocated_blocks_512 * 512
+            if e.is_tmpfs {
+                tmpfs_sum = tmpfs_sum + alloc_bytes
+            } else {
+                phys_sum = phys_sum + alloc_bytes
+            }
+        }
+        i = i + 1
+    }
+
+    let uniq = seen_dev.len()
+    seen_dev.destroy()
+    seen_ino.destroy()
+    return DiskFootprintSummary {
+        total_logical_bytes: logical_sum,
+        unique_physical_bytes: phys_sum,
+        unique_tmpfs_bytes: tmpfs_sum,
+        unique_inode_count: uniq,
+        total_path_references: n,
+    }
+}
+
+// Format machine-readable `s0.baseline.v1` JSON receipt without fabricating `0`
+// for unavailable OS metrics (`"unavailable"` emitted when `< 0`).
+pub fn s0_format_receipt_json(
+    baseline_sha: String,
+    host_triple: String,
+    events: Vec[S0PhaseTelemetry]
+) -> String {
+    if byte_len(baseline_sha) == 0 {
+        return "{\"error\":\"missing_baseline_sha\"}"
+    }
+    let mut rows = "["
+    let mut i: i64 = 0
+    while i < events.len() {
+        let ev = events.index_get(i)
+        let sep = if i > 0 { "," } else { "" }
+        let tname = s0_trajectory_name(ev.trajectory_kind)
+        let rname = s0_reason_code_name(ev.reason_code)
+        let q_ns = ev.queue_ns
+        let x_ns = ev.execute_ns
+        let v_ns = ev.verify_ns
+        let m_ns = ev.materialize_ns
+        let c_ns = ev.cpu_ns
+        let rss = ev.peak_rss_bytes
+        let pss_val = ev.peak_pss_bytes
+        let pss_json = if pss_val < 0 { "\"unavailable\"" } else { f"{pss_val}" }
+        let l_disk = ev.logical_disk_bytes
+        let p_disk = ev.physical_disk_bytes
+        let inodes = ev.unique_inodes
+        let rd = ev.bytes_read
+        let wr = ev.bytes_written
+        rows = f"{rows}{sep}{{\"trajectory\":\"{tname}\",\"reason\":\"{rname}\",\"queue_ns\":{q_ns},\"execute_ns\":{x_ns},\"verify_ns\":{v_ns},\"materialize_ns\":{m_ns},\"cpu_ns\":{c_ns},\"peak_rss_bytes\":{rss},\"peak_pss_bytes\":{pss_json},\"logical_disk_bytes\":{l_disk},\"physical_disk_bytes\":{p_disk},\"unique_inodes\":{inodes},\"bytes_read\":{rd},\"bytes_written\":{wr}}}"
+        i = i + 1
+    }
+    rows = f"{rows}]"
+    let ver = S0_SCHEMA_VERSION
+    return f"{{\"schema\":\"kova.s0.baseline.v{ver}\",\"baseline_sha\":\"{baseline_sha}\",\"host_triple\":\"{host_triple}\",\"remote_cache_status\":\"not_configured_local_only\",\"trajectories\":{rows}}}"
+}

@@ -1,0 +1,162 @@
+//! KOV-753 (G06): Persist-Before-Grant WAL Envelope Journal, Crash Quarantine Recovery,
+//! `(pid, proc_birth_id)` Generational Reconciliation & Stale Epoch/Revision ACK Isolation.
+//! 100% Pure Kovar (Zero C/C++), ARG-03 & ARG-R4 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import g04_whole_profile_ledger
+import std.collections.{Vec}
+
+pub const WAL_COMMIT_OK: i64 = 0
+pub const WAL_COMMIT_IDEMPOTENT_REPLAY: i64 = 1
+pub const WAL_ERR_STORAGE_FAIL_CLOSED: i64 = 2
+pub const WAL_IGNORE_STALE_EPOCH_OR_REV: i64 = 3
+pub const WAL_RECONCILE_ADOPTED_LIVE: i64 = 4
+pub const WAL_RECONCILE_RECLAIMED_DEAD: i64 = 5
+pub const WAL_RECONCILE_KEPT_QUARANTINED: i64 = 6
+
+pub struct RecoveryLedgerTotals {
+    pub new_broker_epoch: i64
+    pub quarantined_count: i64
+    pub quarantined_cpu_milli: i64
+    pub quarantined_mem_bytes: i64
+}
+
+// Persist-before-grant invariant:
+// 1. If `storage_healthy == false` (disk full / fsync error / corrupt journal), fail-closed BEFORE
+//    mutating in-memory grants (`WAL_ERR_STORAGE_FAIL_CLOSED`) — caller MUST NOT transmit `GRANT`!
+// 2. Deduplicates retry with identical `(session_id, operation_id)` idempotently.
+pub fn g06_persist_envelope_before_grant(
+    wal_entries: Vec[GrantEnvelope],
+    storage_healthy: bool,
+    candidate: GrantEnvelope
+) -> i64 {
+    if !storage_healthy {
+        return WAL_ERR_STORAGE_FAIL_CLOSED
+    }
+    let mut i: i64 = 0
+    while i < wal_entries.len() {
+        let existing = wal_entries.index_get(i)
+        if existing.grant_id == candidate.grant_id && existing.grant_revision == candidate.grant_revision {
+            return WAL_COMMIT_IDEMPOTENT_REPLAY
+        }
+        i = i + 1
+    }
+    let next_seq = wal_entries.len() + 1
+    let mut committed = candidate
+    committed.wal_seq = next_seq
+    wal_entries.push(committed)
+    return WAL_COMMIT_OK
+}
+
+// Recover broker ledger after crash at ANY window (post-WAL/pre-send, post-send/pre-START, post-REVOKE/pre-ACK):
+// Every non-released envelope is moved into `LEASE_QUARANTINED` under `prev_epoch + 1`, charging its full
+// worst-case `cpu_milli` and `mem_reserved_bytes` so timeout NEVER double-issues live work!
+pub fn g06_recover_crash_wal_to_quarantine(
+    wal_entries: Vec[GrantEnvelope],
+    prev_broker_epoch: i64
+) -> RecoveryLedgerTotals {
+    let next_epoch = prev_broker_epoch + 1
+    let mut q_cnt: i64 = 0
+    let mut q_cpu: i64 = 0
+    let mut q_mem: i64 = 0
+
+    let mut i: i64 = 0
+    while i < wal_entries.len() {
+        let e = wal_entries.index_get(i)
+        if e.lease_state != LEASE_RELEASED {
+            let mut q = e
+            q.lease_state = LEASE_QUARANTINED
+            wal_entries.set(i, q)
+            q_cnt = q_cnt + 1
+            // Even if `LEASE_PARKED` before crash, retained memory stays charged; running/parking charges CPU too!
+            if e.lease_state != LEASE_PARKED {
+                q_cpu = q_cpu + e.cpu_milli
+            }
+            let mem_charge = if e.mem_reserved_bytes > e.mem_retained_bytes { e.mem_reserved_bytes } else { e.mem_retained_bytes }
+            q_mem = q_mem + mem_charge
+        }
+        i = i + 1
+    }
+
+    return RecoveryLedgerTotals {
+        new_broker_epoch: next_epoch,
+        quarantined_count: q_cnt,
+        quarantined_cpu_milli: q_cpu,
+        quarantined_mem_bytes: q_mem,
+    }
+}
+
+// Reconcile a quarantined envelope using OS `(pid, proc_birth_id)` + live descendant probe:
+// - PID reuse (`os_pid_alive == true && os_live_birth_id != env.proc_birth_id`) is treated as DEAD
+//   (never misattributing an unrelated reused PID!), reclaiming once `has_live_descendants == false`.
+// - Genuine live holder (`os_pid_alive && os_live_birth_id == env.proc_birth_id`) migrates idempotently
+//   to `new_epoch` after persisting the takeover revision!
+pub fn g06_reconcile_quarantined_envelope(
+    wal_entries: Vec[GrantEnvelope],
+    idx: i64,
+    new_epoch: i64,
+    storage_healthy: bool,
+    os_pid_alive: bool,
+    os_live_birth_id: i64,
+    has_live_descendants: bool
+) -> i64 {
+    if !storage_healthy {
+        return WAL_ERR_STORAGE_FAIL_CLOSED
+    }
+    let env = wal_entries.index_get(idx)
+    let same_incarnation = os_pid_alive && (os_live_birth_id == env.proc_birth_id)
+    if same_incarnation {
+        let mut adopted = env
+        adopted.broker_epoch = new_epoch
+        adopted.grant_revision = env.grant_revision + 1
+        adopted.lease_state = LEASE_RUNNING
+        wal_entries.set(idx, adopted)
+        return WAL_RECONCILE_ADOPTED_LIVE
+    }
+    if !has_live_descendants {
+        let mut rel = env
+        rel.broker_epoch = new_epoch
+        rel.grant_revision = env.grant_revision + 1
+        rel.cpu_milli = 0
+        rel.mem_reserved_bytes = 0
+        rel.mem_retained_bytes = 0
+        rel.lease_state = LEASE_RELEASED
+        wal_entries.set(idx, rel)
+        return WAL_RECONCILE_RECLAIMED_DEAD
+    }
+    // Parent exited (`!same_incarnation`), but orphan child descendants still alive -> keep quarantined!
+    return WAL_RECONCILE_KEPT_QUARANTINED
+}
+
+// Apply `PARK_ACK` or `RELEASE` strictly matching `(broker_epoch, grant_revision)`:
+// Late ACKs from an old revision or old epoch NEVER release a newly re-admitted / expanded revision!
+pub fn g06_apply_revision_guarded_ack(
+    wal_entries: Vec[GrantEnvelope],
+    idx: i64,
+    ack_epoch: i64,
+    ack_revision: i64,
+    is_full_release: bool
+) -> i64 {
+    let cur = wal_entries.index_get(idx)
+    if ack_epoch != cur.broker_epoch || ack_revision != cur.grant_revision {
+        return WAL_IGNORE_STALE_EPOCH_OR_REV
+    }
+    let mut next = cur
+    next.grant_revision = cur.grant_revision + 1
+    if is_full_release {
+        next.cpu_milli = 0
+        next.mem_reserved_bytes = 0
+        next.mem_retained_bytes = 0
+        next.lease_state = LEASE_RELEASED
+    } else {
+        // `PARK_ACK`: releases CPU & IO, retains `mem_retained_bytes`!
+        next.cpu_milli = 0
+        next.io_weight = 0
+        next.mem_reserved_bytes = cur.mem_retained_bytes
+        next.lease_state = LEASE_PARKED
+    }
+    wal_entries.set(idx, next)
+    return WAL_COMMIT_OK
+}

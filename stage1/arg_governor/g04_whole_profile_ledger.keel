@@ -1,0 +1,248 @@
+//! KOV-751 (G04): Six-Figure Global Resource Ledger (`capacity/desired/committed/measured/draining/quarantined`),
+//! Whole-Profile Atomic Lock Admission, Weighted Aging + Big-Request Reservation, Safe Backfill,
+//! Parent-Child CPU Handoff & Unreserved Overrun Debt. 100% Pure Kovar (Zero C/C++), ARG-02 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import std.collections.{Vec}
+
+// Admission Outcomes & Explainable Wait Reasons
+pub const LOCK_GRANTED_WHOLE_PROFILE: i64 = 0
+pub const LOCK_WAIT_CPU: i64 = 1
+pub const LOCK_WAIT_MEMORY: i64 = 2
+pub const LOCK_WAIT_GROUP: i64 = 3
+pub const LOCK_WAIT_HEAD_RESERVATION: i64 = 4
+pub const LOCK_REJECT_TOO_LARGE: i64 = 5
+pub const LOCK_REJECT_OVERLAP_DEADLOCK: i64 = 6
+
+pub struct SixFigureLedger {
+    pub capacity_cpu_milli: i64
+    pub desired_cpu_milli: i64
+    pub committed_cpu_milli: i64
+    pub measured_cpu_milli: i64
+    pub draining_cpu_milli: i64
+    pub quarantined_cpu_milli: i64
+    pub observed_overrun_debt_cpu_milli: i64
+
+    pub capacity_mem_bytes: i64
+    pub desired_mem_bytes: i64
+    pub committed_mem_bytes: i64
+    pub measured_mem_bytes: i64
+    pub draining_mem_bytes: i64
+    pub quarantined_mem_bytes: i64
+}
+
+pub struct QueuedStageTicket {
+    pub request_id: i64
+    pub workspace_id: i64
+    pub cpu_milli: i64
+    pub mem_bytes: i64
+    pub group_lock_id: i64
+    pub wait_ms: i64
+    pub weight: i64
+    pub historical_service_cost: i64
+    pub cooperative_safepoint: bool
+    pub trusted_bounded_ms: i64
+}
+
+pub struct AdmissionDecision {
+    pub outcome: i64
+    pub granted_cpu_milli: i64
+    pub granted_mem_bytes: i64
+    pub missing_cpu_milli: i64
+    pub missing_mem_bytes: i64
+}
+
+// Compute effective free CPU/Memory available for NEW whole-profile admissions:
+// Charges `committed + draining + quarantined + observed_overrun_debt` against `desired`!
+// Overrun debt from one runaway grant is NEVER masked by another grant's idle slack.
+@no_suspend
+pub fn g04_available_cpu_milli(ledger: SixFigureLedger) -> i64 {
+    let charged = ledger.committed_cpu_milli + ledger.draining_cpu_milli + ledger.quarantined_cpu_milli + ledger.observed_overrun_debt_cpu_milli
+    let rem = ledger.desired_cpu_milli - charged
+    return if rem > 0 { rem } else { 0 }
+}
+
+@no_suspend
+pub fn g04_available_mem_bytes(ledger: SixFigureLedger) -> i64 {
+    let charged = ledger.committed_mem_bytes + ledger.draining_mem_bytes + ledger.quarantined_mem_bytes
+    let rem = ledger.desired_mem_bytes - charged
+    return if rem > 0 { rem } else { 0 }
+}
+
+fn group_is_held(held_groups: Vec[i64], group_id: i64) -> bool {
+    if group_id <= 0 { return false }
+    let mut i: i64 = 0
+    while i < held_groups.len() {
+        if held_groups.index_get(i) == group_id {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// Attempt atomic whole-profile admission (`grant_policy = "whole-profile"`):
+// NEVER truncates CPU or memory dimensions, and NEVER holds a CPU slot when memory/group is short!
+pub fn g04_try_admit_whole_profile(
+    ledger: SixFigureLedger,
+    held_groups: Vec[i64],
+    prof: ExecutionProfile
+) -> AdmissionDecision {
+    if prof.cpu_milli > ledger.capacity_cpu_milli || prof.mem_peak_bytes > ledger.capacity_mem_bytes {
+        return AdmissionDecision {
+            outcome: LOCK_REJECT_TOO_LARGE,
+            granted_cpu_milli: 0,
+            granted_mem_bytes: 0,
+            missing_cpu_milli: if prof.cpu_milli > ledger.capacity_cpu_milli { prof.cpu_milli - ledger.capacity_cpu_milli } else { 0 },
+            missing_mem_bytes: if prof.mem_peak_bytes > ledger.capacity_mem_bytes { prof.mem_peak_bytes - ledger.capacity_mem_bytes } else { 0 },
+        }
+    }
+
+    let free_cpu = g04_available_cpu_milli(ledger)
+    let free_mem = g04_available_mem_bytes(ledger)
+    let miss_cpu = if prof.cpu_milli > free_cpu { prof.cpu_milli - free_cpu } else { 0 }
+    let miss_mem = if prof.mem_peak_bytes > free_mem { prof.mem_peak_bytes - free_mem } else { 0 }
+
+    if group_is_held(held_groups, prof.group_lock_id) {
+        return AdmissionDecision {
+            outcome: LOCK_WAIT_GROUP,
+            granted_cpu_milli: 0,
+            granted_mem_bytes: 0,
+            missing_cpu_milli: miss_cpu,
+            missing_mem_bytes: miss_mem,
+        }
+    }
+    if miss_cpu > 0 {
+        return AdmissionDecision {
+            outcome: LOCK_WAIT_CPU,
+            granted_cpu_milli: 0,
+            granted_mem_bytes: 0,
+            missing_cpu_milli: miss_cpu,
+            missing_mem_bytes: miss_mem,
+        }
+    }
+    if miss_mem > 0 {
+        return AdmissionDecision {
+            outcome: LOCK_WAIT_MEMORY,
+            granted_cpu_milli: 0,
+            granted_mem_bytes: 0,
+            missing_cpu_milli: 0,
+            missing_mem_bytes: miss_mem,
+        }
+    }
+
+    return AdmissionDecision {
+        outcome: LOCK_GRANTED_WHOLE_PROFILE,
+        granted_cpu_milli: prof.cpu_milli,
+        granted_mem_bytes: prof.mem_peak_bytes,
+        missing_cpu_milli: 0,
+        missing_mem_bytes: 0,
+    }
+}
+
+// Weighted aging + big-request anti-starvation + conservative safe backfill selector:
+// 1. Picks highest `(wait_ms * weight) - historical_service_cost` candidate.
+// 2. If the winning head-of-line candidate is temporarily short of resources, only admits a smaller
+//    backfill candidate if `cooperative_safepoint && trusted_bounded_ms > 0 && trusted_bounded_ms <= max_backfill_window_ms`
+//    (unknown-duration tests with `trusted_bounded_ms <= 0` NEVER jump the head-of-line reservation!).
+pub fn g04_select_next_admissible_ticket(
+    ledger: SixFigureLedger,
+    held_groups: Vec[i64],
+    queue: Vec[QueuedStageTicket],
+    max_backfill_window_ms: i64
+) -> i64 {
+    if queue.len() == 0 {
+        return -1
+    }
+
+    let mut head_idx: i64 = 0
+    let mut best_score: i64 = -0x3FFFFFFFFFFFFFFF
+    let mut i: i64 = 0
+    while i < queue.len() {
+        let q = queue.index_get(i)
+        let score = (q.wait_ms * q.weight) - q.historical_service_cost
+        if score > best_score {
+            best_score = score
+            head_idx = i
+        }
+        i = i + 1
+    }
+
+    let free_cpu = g04_available_cpu_milli(ledger)
+    let free_mem = g04_available_mem_bytes(ledger)
+    let head = queue.index_get(head_idx)
+    if head.cpu_milli <= free_cpu && head.mem_bytes <= free_mem && !group_is_held(held_groups, head.group_lock_id) {
+        return head.request_id
+    }
+
+    // Head-of-line big request is waiting -> check conservative safe backfill rules
+    i = 0
+    while i < queue.len() {
+        if i != head_idx {
+            let cand = queue.index_get(i)
+            let fits_now = cand.cpu_milli <= free_cpu && cand.mem_bytes <= free_mem && !group_is_held(held_groups, cand.group_lock_id)
+            let safe_to_backfill = cand.cooperative_safepoint && cand.trusted_bounded_ms > 0 && cand.trusted_bounded_ms <= max_backfill_window_ms
+            if fits_now && safe_to_backfill {
+                return cand.request_id
+            }
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// Parent -> Child synchronous wait handoff:
+// Parent transfers its active CPU budget to child (`net_extra_cpu = max(0, child_cpu - parent_cpu)`),
+// while parent's `parent_retained_mem_bytes` (AST/IR/heap) REMAINS charged!
+// Rejects un-enveloped child memory expansion when `free_mem < child_mem_bytes` without safe release path.
+@no_suspend
+pub fn g04_validate_parent_child_handoff(
+    ledger: SixFigureLedger,
+    parent_cpu_milli: i64,
+    parent_retained_mem_bytes: i64,
+    child_cpu_milli: i64,
+    child_mem_bytes: i64,
+    parent_reserved_overlap_envelope_bytes: i64
+) -> i64 {
+    let extra_cpu = if child_cpu_milli > parent_cpu_milli { child_cpu_milli - parent_cpu_milli } else { 0 }
+    if extra_cpu > g04_available_cpu_milli(ledger) {
+        return LOCK_WAIT_CPU
+    }
+    let overlap_needed = parent_retained_mem_bytes + child_mem_bytes
+    if overlap_needed <= parent_reserved_overlap_envelope_bytes {
+        return LOCK_GRANTED_WHOLE_PROFILE
+    }
+    let unreserved_delta = overlap_needed - parent_reserved_overlap_envelope_bytes
+    if unreserved_delta > g04_available_mem_bytes(ledger) {
+        return LOCK_REJECT_OVERLAP_DEADLOCK
+    }
+    return LOCK_GRANTED_WHOLE_PROFILE
+}
+
+// Apply `PARK_ACK` to ledger: releases `parked_cpu_milli`, while `retained_mem_bytes` stays in `committed_mem_bytes`!
+@no_suspend
+pub fn g04_apply_park_ack_keep_retained_mem(
+    ledger: SixFigureLedger,
+    parked_cpu_milli: i64,
+    _retained_mem_bytes: i64
+) -> SixFigureLedger {
+    let next_drain = if ledger.draining_cpu_milli > parked_cpu_milli { ledger.draining_cpu_milli - parked_cpu_milli } else { 0 }
+    return SixFigureLedger {
+        capacity_cpu_milli: ledger.capacity_cpu_milli,
+        desired_cpu_milli: ledger.desired_cpu_milli,
+        committed_cpu_milli: ledger.committed_cpu_milli,
+        measured_cpu_milli: ledger.measured_cpu_milli,
+        draining_cpu_milli: next_drain,
+        quarantined_cpu_milli: ledger.quarantined_cpu_milli,
+        observed_overrun_debt_cpu_milli: ledger.observed_overrun_debt_cpu_milli,
+        capacity_mem_bytes: ledger.capacity_mem_bytes,
+        desired_mem_bytes: ledger.desired_mem_bytes,
+        committed_mem_bytes: ledger.committed_mem_bytes,
+        measured_mem_bytes: ledger.measured_mem_bytes,
+        draining_mem_bytes: ledger.draining_mem_bytes,
+        quarantined_mem_bytes: ledger.quarantined_mem_bytes,
+    }
+}

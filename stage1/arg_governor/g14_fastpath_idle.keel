@@ -1,0 +1,106 @@
+//! KOV-761 (G14): Pre-Persisted Bounded Envelope Local Fast-Path (Zero Per-Function IPC/fsync),
+//! Mandatory Stage-Boundary Global Re-Arbitration (`RENEW` Anti-Monopoly)
+//! & Quiescent Idle Auto-Exit Guard. 100% Pure Kovar (Zero C/C++), ARG-02..04 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import g04_whole_profile_ledger
+
+pub const FASTPATH_LOCAL_SUBGRANT_OK: i64 = 0
+pub const FASTPATH_EXHAUSTED_REARBITRATE_GLOBAL: i64 = 1
+pub const FASTPATH_PHASE_CHANGED_REARBITRATE_GLOBAL: i64 = 2
+pub const FASTPATH_REVOKE_PENDING_YIELD: i64 = 3
+pub const FASTPATH_ERR_UNPERSISTED_ENVELOPE: i64 = 4
+
+pub const IDLE_KEEP_RUNNING_ACTIVE_WORK: i64 = 0
+pub const IDLE_QUIESCE_POLLING_SLEEP: i64 = 1
+pub const IDLE_HOLD_QUARANTINED_OR_RETAINED: i64 = 2
+pub const IDLE_AUTO_EXIT_CLEAN: i64 = 3
+
+pub struct LocalBoundedEnvelopeState {
+    pub wal_persisted: bool
+    pub phase_id: i64
+    pub authorized_work_units: i64
+    pub consumed_work_units: i64
+    pub broker_revoke_signaled: bool
+}
+
+pub struct FastpathStepResult {
+    pub verdict: i64
+    pub next_consumed_units: i64
+    pub ipc_syscalls_emitted: i64
+    pub fsync_calls_emitted: i64
+}
+
+// Execute microtask local fast-path within a pre-persisted bounded envelope:
+// - Rejects unpersisted envelopes (`FASTPATH_ERR_UNPERSISTED_ENVELOPE` — never trades crash safety for speed!).
+// - Emits ZERO IPC syscalls and ZERO fsyncs per microtask while `consumed < authorized` inside `phase_id`.
+// - Forces global queue re-arbitration (`FASTPATH_PHASE_CHANGED_REARBITRATE_GLOBAL` / `FASTPATH_EXHAUSTED_REARBITRATE_GLOBAL`)
+//   at stage or batch boundaries so warm persistent builds NEVER monopolize budget over queued peers!
+@no_suspend
+pub fn g14_try_local_envelope_microtask(
+    st: LocalBoundedEnvelopeState,
+    requested_phase_id: i64
+) -> FastpathStepResult {
+    if !st.wal_persisted {
+        return FastpathStepResult {
+            verdict: FASTPATH_ERR_UNPERSISTED_ENVELOPE,
+            next_consumed_units: st.consumed_work_units,
+            ipc_syscalls_emitted: 0,
+            fsync_calls_emitted: 0,
+        }
+    }
+    if st.broker_revoke_signaled {
+        return FastpathStepResult {
+            verdict: FASTPATH_REVOKE_PENDING_YIELD,
+            next_consumed_units: st.consumed_work_units,
+            ipc_syscalls_emitted: 0,
+            fsync_calls_emitted: 0,
+        }
+    }
+    if requested_phase_id != st.phase_id {
+        return FastpathStepResult {
+            verdict: FASTPATH_PHASE_CHANGED_REARBITRATE_GLOBAL,
+            next_consumed_units: st.consumed_work_units,
+            ipc_syscalls_emitted: 0,
+            fsync_calls_emitted: 0,
+        }
+    }
+    if st.consumed_work_units >= st.authorized_work_units {
+        return FastpathStepResult {
+            verdict: FASTPATH_EXHAUSTED_REARBITRATE_GLOBAL,
+            next_consumed_units: st.consumed_work_units,
+            ipc_syscalls_emitted: 0,
+            fsync_calls_emitted: 0,
+        }
+    }
+    return FastpathStepResult {
+        verdict: FASTPATH_LOCAL_SUBGRANT_OK,
+        next_consumed_units: st.consumed_work_units + 1,
+        ipc_syscalls_emitted: 0,
+        fsync_calls_emitted: 0,
+    }
+}
+
+// Broker idle quiescence & auto-exit state machine:
+// - Stops 250ms periodic sampling when `committed_cpu == 0 && draining_cpu == 0`.
+// - NEVER auto-exits while `quarantined_cpu > 0`, `quarantined_mem > 0`, or `committed_mem > 0` (retained caches/parked sessions)!
+@no_suspend
+pub fn g14_evaluate_broker_idle_lifecycle(
+    ledger: SixFigureLedger,
+    connected_clients: i64,
+    idle_elapsed_ms: i64,
+    idle_exit_grace_ms: i64
+) -> i64 {
+    if ledger.committed_cpu_milli > 0 || ledger.draining_cpu_milli > 0 {
+        return IDLE_KEEP_RUNNING_ACTIVE_WORK
+    }
+    if ledger.quarantined_cpu_milli > 0 || ledger.quarantined_mem_bytes > 0 || ledger.committed_mem_bytes > 0 {
+        return IDLE_HOLD_QUARANTINED_OR_RETAINED
+    }
+    if connected_clients == 0 && idle_elapsed_ms >= idle_exit_grace_ms {
+        return IDLE_AUTO_EXIT_CLEAN
+    }
+    return IDLE_QUIESCE_POLLING_SLEEP
+}

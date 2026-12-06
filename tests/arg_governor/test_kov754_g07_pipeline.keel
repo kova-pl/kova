@@ -1,0 +1,56 @@
+//! KOV-754 (G07) Unit Tests: Grant-Bounded Workers, Lock-Safe Safepoints, Non-Preemptible Honest Drain,
+//! `queued_ir_bytes` Frontend Backpressure & Comptime Output Invariance Across CPU Budgets.
+
+package arg_governor
+
+import g00_baseline_contract
+import g07_compiler_pipeline_adapter
+
+@test("g07_safepoint_parking_ir_backpressure_nonpreemptible_drain_and_comptime_invariance")
+fn g07_safepoint_parking_ir_backpressure_nonpreemptible_drain_and_comptime_invariance() {
+    assert_eq(g07_workers_from_grant_cpu_milli(0), 0)
+    assert_eq(g07_workers_from_grant_cpu_milli(400), 1)
+    assert_eq(g07_workers_from_grant_cpu_milli(4000), 4)
+
+    let lnk = g07_plan_external_linker_threads(2000, 1073741824)
+    assert_eq(lnk.parallel_threads, 2)
+    assert_eq(lnk.uses_unregulated_hw_concurrency, false)
+
+    // 1. Holding critical compiler lock -> never parks mid-critical-section!
+    let locked_ctx = StageExecutionContext {
+        phase_kind: PHASE_FRONTEND_SEMA,
+        holds_compiler_lock: true,
+        is_external_nonpreemptible_pass: false,
+        active_workers: 4,
+        granted_cpu_milli: 4000,
+        latest_desired_cpu_milli: 1000,
+        queued_ir_bytes: 999999,
+        max_queued_ir_bytes: 262144,
+        doc_revision_superseded: true,
+    }
+    assert_eq(g07_evaluate_stage_safepoint(locked_ctx), PIPE_ACTION_CONTINUE)
+
+    // 2. IR queue full on lowering -> throttles frontend IR generation!
+    let mut ir_full = locked_ctx
+    ir_full.holds_compiler_lock = false
+    ir_full.doc_revision_superseded = false
+    ir_full.phase_kind = PHASE_LOWERING_IR
+    assert_eq(g07_evaluate_stage_safepoint(ir_full), PIPE_ACTION_THROTTLE_FRONTEND_IR)
+
+    // 3. Cooperative CGU boundary vs non-preemptible external linker under shrink
+    let mut cgu_shrink = ir_full
+    cgu_shrink.phase_kind = PHASE_LLVM_CGU
+    cgu_shrink.queued_ir_bytes = 0
+    assert_eq(g07_evaluate_stage_safepoint(cgu_shrink), PIPE_ACTION_PARK_AT_SAFEPOINT)
+
+    let mut ext_link = cgu_shrink
+    ext_link.phase_kind = PHASE_LINK_OR_LTO
+    ext_link.is_external_nonpreemptible_pass = true
+    assert_eq(g07_evaluate_stage_safepoint(ext_link), PIPE_ACTION_DRAIN_NONPREEMPTIBLE)
+
+    // 4. Comptime deterministic evaluation produces identical digest at 400m vs 8000m!
+    let r_low = g07_eval_comptime_deterministic(42, 100, 500, 400)
+    let r_high = g07_eval_comptime_deterministic(42, 100, 500, 8000)
+    assert_eq(r_low, r_high)
+    assert_eq(g07_eval_comptime_deterministic(42, 600, 500, 8000), -1)
+}

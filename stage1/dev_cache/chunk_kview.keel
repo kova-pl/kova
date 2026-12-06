@@ -1,0 +1,212 @@
+//! D4 (KOV-918): Global Single-Pool CAS Lightweight Version Views (`.kview`),
+//! Section-Level & Branchless Gear-Hash FastCDC Sub-Blob Deduplication,
+//! and Shared Dictionary `.kpack` Frame Index.
+
+package dev_cache
+
+import std.collections.{Vec}
+
+pub const KVIEW_MAGIC_V1: i64 = 0x4B565731
+pub const FASTCDC_MIN_BYTES: i64 = 2048
+pub const FASTCDC_AVG_MASK_8K: i64 = 8191
+pub const FASTCDC_MAX_BYTES: i64 = 32768
+
+pub struct KviewEntry {
+    pub action_key_hi: i64
+    pub action_key_lo: i64
+    pub recipe_digest_hi: i64
+    pub recipe_digest_lo: i64
+    pub artifact_kind: i64
+}
+
+pub struct ChunkSlice {
+    pub start_offset: i64
+    pub length: i64
+    pub chunk_hash_hi: i64
+    pub chunk_hash_lo: i64
+}
+
+pub struct KpackFrameRef {
+    pub chunk_hash_hi: i64
+    pub chunk_hash_lo: i64
+    pub dict_id: i64
+    pub frame_offset: i64
+    pub compressed_len: i64
+    pub raw_len: i64
+}
+
+// Sort `.kview` entries deterministically so read-only `mmap` binary search runs in `O(log N)`.
+pub fn kview_sort_entries(entries: Vec[KviewEntry]) {
+    entries.sort_by(|a: KviewEntry, b: KviewEntry| {
+        if a.action_key_hi != b.action_key_hi {
+            return a.action_key_hi < b.action_key_hi
+        }
+        return a.action_key_lo < b.action_key_lo
+    })
+}
+
+@no_suspend
+pub fn kview_lookup_sorted(
+    entries: Vec[KviewEntry],
+    key_hi: i64,
+    key_lo: i64
+) -> Option[KviewEntry] {
+    let mut lo: i64 = 0
+    let mut hi: i64 = entries.len() - 1
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2
+        let cur = entries.index_get(mid)
+        if cur.action_key_hi == key_hi && cur.action_key_lo == key_lo {
+            return Some(cur)
+        }
+        let less = if cur.action_key_hi != key_hi {
+            cur.action_key_hi < key_hi
+        } else {
+            cur.action_key_lo < key_lo
+        }
+        if less {
+            lo = mid + 1
+        } else {
+            hi = mid - 1
+        }
+    }
+    return None
+}
+
+// Deterministic 64-bit Gear pseudo-random value derived via SplitMix64 mixing of byte `[0..255]`.
+// Avoids carrying a mutable global table while preserving exact 1-byte sliding window entropy.
+@no_suspend
+pub fn fastcdc_gear_word(byte_val: i64) -> i64 {
+    let mut z = (byte_val & 255).wrapping_add(0x5E3779B97F4A7C15)
+    z = (z ^ ((z >> 30) & 0x3FFFFFFFF)).wrapping_mul(0x3F58476D1CE4E5B9)
+    z = (z ^ ((z >> 27) & 0x1FFFFFFFFF)).wrapping_mul(0x54D049BB133111EB)
+    return z ^ ((z >> 31) & 0x1FFFFFFFF)
+}
+
+@no_suspend
+fn chunk_range_hash_hi(data: Vec[i64], start: i64, length: i64) -> i64 {
+    let p: i64 = 1099511628211
+    let mut h: i64 = 1469598103934665603 ^ length
+    let mut i: i64 = 0
+    while i < length {
+        let b = data.index_get(start + i) & 255
+        h = (h ^ b).wrapping_mul(p)
+        i += 1
+    }
+    return h
+}
+
+@no_suspend
+fn chunk_range_hash_lo(data: Vec[i64], start: i64, length: i64) -> i64 {
+    let p: i64 = 3094850098213450687
+    let mut h: i64 = 7809847782465536322 ^ (length.wrapping_mul(2654435761))
+    let mut i: i64 = 0
+    while i < length {
+        let b = (data.index_get(start + i) & 255).wrapping_add(i & 1023)
+        h = (h ^ b).wrapping_mul(p)
+        i += 1
+    }
+    return h
+}
+
+// Branchless Gear-hash FastCDC content-defined chunking over a byte-valued stream (`0..255`).
+// Re-synchronizes chunk boundaries within a single window after arbitrary insertions or deletions!
+pub fn fastcdc_cut_stream(
+    stream_bytes: Vec[i64],
+    min_size: i64,
+    avg_mask: i64,
+    max_size: i64
+) -> Vec[ChunkSlice] {
+    let out = Vec[ChunkSlice].new()
+    let total = stream_bytes.len()
+    let mut offset: i64 = 0
+
+    while offset < total {
+        let rem = total - offset
+        if rem <= min_size {
+            out.push(ChunkSlice {
+                start_offset: offset,
+                length: rem,
+                chunk_hash_hi: chunk_range_hash_hi(stream_bytes, offset, rem),
+                chunk_hash_lo: chunk_range_hash_lo(stream_bytes, offset, rem),
+            })
+            offset = total
+        } else {
+            let limit = if rem < max_size { rem } else { max_size }
+            let mut pos = min_size
+            let mut fp: i64 = 0
+            // Warm rolling Gear state over the last 32 bytes before `min_size` so re-sync depends only on local window!
+            let warm_start = if min_size > 32 { min_size - 32 } else { 0 }
+            let mut w = warm_start
+            while w < min_size {
+                fp = ((fp << 1) & 0x7FFFFFFFFFFFFFFF).wrapping_add(fastcdc_gear_word(stream_bytes.index_get(offset + w)))
+                w += 1
+            }
+
+            let mut cut_len = limit
+            let mut found = false
+            while pos < limit && !found {
+                fp = ((fp << 1) & 0x7FFFFFFFFFFFFFFF).wrapping_add(fastcdc_gear_word(stream_bytes.index_get(offset + pos)))
+                if (fp & avg_mask) == 0 {
+                    cut_len = pos + 1
+                    found = true
+                }
+                pos += 1
+            }
+
+            out.push(ChunkSlice {
+                start_offset: offset,
+                length: cut_len,
+                chunk_hash_hi: chunk_range_hash_hi(stream_bytes, offset, cut_len),
+                chunk_hash_lo: chunk_range_hash_lo(stream_bytes, offset, cut_len),
+            })
+            offset += cut_len
+        }
+    }
+    return out
+}
+
+// Count how many bytes of `new_chunks` are brand-new physical writes vs already present in `cas_pool`.
+pub fn ingest_chunks_into_pool(
+    cas_pool_hi: Vec[i64],
+    cas_pool_lo: Vec[i64],
+    chunks: Vec[ChunkSlice]
+) -> i64 {
+    let mut newly_written_bytes: i64 = 0
+    let mut i = 0
+    while i < chunks.len() {
+        let ch = chunks.index_get(i)
+        let mut exists = false
+        let mut j = 0
+        while j < cas_pool_hi.len() {
+            if cas_pool_hi.index_get(j) == ch.chunk_hash_hi && cas_pool_lo.index_get(j) == ch.chunk_hash_lo {
+                exists = true
+            }
+            j += 1
+        }
+        if !exists {
+            cas_pool_hi.push(ch.chunk_hash_hi)
+            cas_pool_lo.push(ch.chunk_hash_lo)
+            newly_written_bytes += ch.length
+        }
+        i += 1
+    }
+    return newly_written_bytes
+}
+
+@no_suspend
+pub fn kpack_lookup_frame(
+    frames: Vec[KpackFrameRef],
+    chunk_hi: i64,
+    chunk_lo: i64
+) -> Option[KpackFrameRef] {
+    let mut i = 0
+    while i < frames.len() {
+        let f = frames.index_get(i)
+        if f.chunk_hash_hi == chunk_hi && f.chunk_hash_lo == chunk_lo {
+            return Some(f)
+        }
+        i += 1
+    }
+    return None
+}

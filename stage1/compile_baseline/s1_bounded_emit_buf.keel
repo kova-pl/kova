@@ -1,0 +1,269 @@
+//! KOV-321 (S1): Bounded Reusable `EmitByteBuf` for HIR/KIR/bmeta Emission
+//! and Generation-Guarded Short-Lived vs Shared-Snapshot Memory Lifecycle Manager.
+//! 100% Pure Kovar (Zero C/C++), grounded in KOV-320 (`S0`) hotspot evidence.
+
+package compile_baseline
+
+import s0_perf_baseline
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+
+pub const EMIT_OK: i64 = 0
+pub const EMIT_CANCELLED: i64 = 1
+pub const EMIT_SINK_ERROR: i64 = 2
+pub const EMIT_STALE_GENERATION: i64 = 3
+
+pub struct EmitByteBuf {
+    pub soft_cap_bytes: i64
+    pub valid_len: i64
+    pub total_flushed_bytes: i64
+    pub flush_calls: i64
+    pub alloc_count: i64
+    pub reused_reset_count: i64
+    pub peak_buffered_bytes: i64
+    pub cancelled: bool
+    pub storage: Vec[i64]
+    pub flushed_sink: Vec[i64]
+}
+
+pub struct SharedFactEntry {
+    pub slot_id: i64
+    pub generation: i64
+    pub active_snapshot_leases: i64
+    pub byte_size: i64
+    pub alive: bool
+}
+
+pub struct ScopedLifecyclePool {
+    pub transient_batch_bytes: i64
+    pub peak_transient_bytes: i64
+    pub released_batches: i64
+    pub cancelled_batches: i64
+    pub shared_retained_bytes: i64
+    pub next_generation: i64
+    pub facts: Vec[SharedFactEntry]
+}
+
+pub fn s1_emit_buf_new(soft_cap_bytes: i64) -> EmitByteBuf {
+    let mut cap = soft_cap_bytes
+    if cap <= 0 {
+        cap = 4096
+    }
+    return EmitByteBuf {
+        soft_cap_bytes: cap,
+        valid_len: 0,
+        total_flushed_bytes: 0,
+        flush_calls: 0,
+        alloc_count: 1,
+        reused_reset_count: 0,
+        peak_buffered_bytes: 0,
+        cancelled: false,
+        storage: Vec[i64].new(),
+        flushed_sink: Vec[i64].new(),
+    }
+}
+
+pub fn s1_emit_flush(buf: EmitByteBuf, inject_sink_error: bool) -> (EmitByteBuf, i64) {
+    let mut b = buf
+    if b.cancelled {
+        b.valid_len = 0
+        return (b, EMIT_CANCELLED)
+    }
+    if inject_sink_error {
+        b.valid_len = 0
+        return (b, EMIT_SINK_ERROR)
+    }
+    if b.valid_len == 0 {
+        return (b, EMIT_OK)
+    }
+    let mut i: i64 = 0
+    while i < b.valid_len {
+        b.flushed_sink.push(b.storage.index_get(i))
+        i = i + 1
+    }
+    b.total_flushed_bytes = b.total_flushed_bytes + b.valid_len
+    b.flush_calls = b.flush_calls + 1
+    b.valid_len = 0
+    return (b, EMIT_OK)
+}
+
+// Append ASCII/UTF-8 text into bounded `EmitByteBuf`:
+// Reuses existing `storage` slots (`valid_len` cursor) without reallocating a new Vec/String
+// per token; auto-flushes at `soft_cap_bytes`; supports oversized chunks > `soft_cap_bytes`.
+pub fn s1_emit_write_str(buf: EmitByteBuf, text: String) -> (EmitByteBuf, i64) {
+    let mut b = buf
+    if b.cancelled {
+        return (b, EMIT_CANCELLED)
+    }
+    let n = byte_len(text)
+    if b.valid_len > 0 && (b.valid_len + n) > b.soft_cap_bytes {
+        let (flushed, st) = s1_emit_flush(b, false)
+        b = flushed
+        if st != EMIT_OK {
+            return (b, st)
+        }
+    }
+
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(text, i) & 255
+        if b.valid_len < b.storage.len() {
+            b.storage.set(b.valid_len, ch)
+        } else {
+            if b.storage.len() == b.soft_cap_bytes {
+                // Oversized single item temporarily expands buffer (counted honestly!)
+                b.alloc_count = b.alloc_count + 1
+            }
+            b.storage.push(ch)
+        }
+        b.valid_len = b.valid_len + 1
+        i = i + 1
+    }
+    if b.valid_len > b.peak_buffered_bytes {
+        b.peak_buffered_bytes = b.valid_len
+    }
+    if b.valid_len >= b.soft_cap_bytes {
+        return s1_emit_flush(b, false)
+    }
+    return (b, EMIT_OK)
+}
+
+// Reset buffer between functions/modules: trims oversized spike backing storage back to
+// `soft_cap_bytes` so a single huge function never permanently inflates steady-state RSS!
+pub fn s1_emit_reset_for_reuse(buf: EmitByteBuf) -> EmitByteBuf {
+    let mut b = buf
+    b.valid_len = 0
+    b.cancelled = false
+    b.reused_reset_count = b.reused_reset_count + 1
+    if b.storage.len() > b.soft_cap_bytes {
+        let old_st = b.storage
+        old_st.destroy()
+        b.storage = Vec[i64].new()
+        b.alloc_count = b.alloc_count + 1
+    }
+    return b
+}
+
+pub fn s1_emit_cancel(buf: EmitByteBuf) -> EmitByteBuf {
+    let mut b = buf
+    b.cancelled = true
+    b.valid_len = 0
+    let old_sink = b.flushed_sink
+    old_sink.destroy()
+    b.flushed_sink = Vec[i64].new()
+    return b
+}
+
+pub fn s1_emit_destroy(buf: EmitByteBuf) {
+    let st = buf.storage
+    let sk = buf.flushed_sink
+    st.destroy()
+    sk.destroy()
+}
+
+// Lifecycle Pool separating transient lowering/emission batches from shared semantic facts.
+pub fn s1_pool_new() -> ScopedLifecyclePool {
+    return ScopedLifecyclePool {
+        transient_batch_bytes: 0,
+        peak_transient_bytes: 0,
+        released_batches: 0,
+        cancelled_batches: 0,
+        shared_retained_bytes: 0,
+        next_generation: 1,
+        facts: Vec[SharedFactEntry].new(),
+    }
+}
+
+pub fn s1_begin_transient_batch(pool: ScopedLifecyclePool, bytes: i64) -> ScopedLifecyclePool {
+    let mut p = pool
+    if bytes > 0 {
+        p.transient_batch_bytes = p.transient_batch_bytes + bytes
+        if p.transient_batch_bytes > p.peak_transient_bytes {
+            p.peak_transient_bytes = p.transient_batch_bytes
+        }
+    }
+    return p
+}
+
+// Releases ONLY transient batch scratch; shared semantic/diagnostic facts remain intact!
+pub fn s1_finish_transient_batch(pool: ScopedLifecyclePool, was_cancelled: bool) -> ScopedLifecyclePool {
+    let mut p = pool
+    p.transient_batch_bytes = 0
+    if was_cancelled {
+        p.cancelled_batches = p.cancelled_batches + 1
+    } else {
+        p.released_batches = p.released_batches + 1
+    }
+    return p
+}
+
+pub fn s1_register_shared_fact(pool: ScopedLifecyclePool, byte_size: i64) -> (ScopedLifecyclePool, i64, i64) {
+    let mut p = pool
+    let gen_id = p.next_generation
+    p.next_generation = gen_id + 1
+    let slot = p.facts.len()
+    p.facts.push(SharedFactEntry {
+        slot_id: slot,
+        generation: gen_id,
+        active_snapshot_leases: 1,
+        byte_size: byte_size,
+        alive: true,
+    })
+    p.shared_retained_bytes = p.shared_retained_bytes + byte_size
+    return (p, slot, gen_id)
+}
+
+pub fn s1_acquire_fact_lease(pool: ScopedLifecyclePool, slot: i64, expected_gen: i64) -> (ScopedLifecyclePool, i64) {
+    let mut p = pool
+    if slot < 0 || slot >= p.facts.len() {
+        return (p, EMIT_STALE_GENERATION)
+    }
+    let e = p.facts.index_get(slot)
+    if !e.alive || e.generation != expected_gen {
+        return (p, EMIT_STALE_GENERATION)
+    }
+    p.facts.set(slot, SharedFactEntry {
+        slot_id: e.slot_id,
+        generation: e.generation,
+        active_snapshot_leases: e.active_snapshot_leases + 1,
+        byte_size: e.byte_size,
+        alive: true,
+    })
+    return (p, EMIT_OK)
+}
+
+pub fn s1_release_fact_lease(pool: ScopedLifecyclePool, slot: i64, expected_gen: i64) -> (ScopedLifecyclePool, i64) {
+    let mut p = pool
+    if slot < 0 || slot >= p.facts.len() {
+        return (p, EMIT_STALE_GENERATION)
+    }
+    let e = p.facts.index_get(slot)
+    if !e.alive || e.generation != expected_gen {
+        return (p, EMIT_STALE_GENERATION)
+    }
+    let rem = e.active_snapshot_leases - 1
+    if rem <= 0 {
+        p.shared_retained_bytes = p.shared_retained_bytes - e.byte_size
+        p.facts.set(slot, SharedFactEntry {
+            slot_id: e.slot_id,
+            generation: e.generation,
+            active_snapshot_leases: 0,
+            byte_size: 0,
+            alive: false,
+        })
+    } else {
+        p.facts.set(slot, SharedFactEntry {
+            slot_id: e.slot_id,
+            generation: e.generation,
+            active_snapshot_leases: rem,
+            byte_size: e.byte_size,
+            alive: true,
+        })
+    }
+    return (p, EMIT_OK)
+}
+
+pub fn s1_pool_destroy(pool: ScopedLifecyclePool) {
+    let f = pool.facts
+    f.destroy()
+}

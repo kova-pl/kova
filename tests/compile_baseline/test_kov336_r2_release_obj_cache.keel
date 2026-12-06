@@ -1,0 +1,113 @@
+//! KOV-336 (R2) Unit & Invalidation Matrix Tests: All 9 Invalidation Axes,
+//! LTO/Unmodeled Bypass, Object-Hit != Link-Hit & Cross-Worktree Key Equivalence.
+
+package compile_baseline
+
+import s0_perf_baseline
+import c3_cas_quota_audit
+import r1_llvm_cgu_lifecycle
+import r2_release_nonlto_cache
+import std.collections.{Vec}
+
+fn make_base_r2_input() -> ReleaseNonLtoObjectInput {
+    return ReleaseNonLtoObjectInput {
+        schema_version: R2_ACTION_SCHEMA_V1,
+        lto_mode: LTO_NONE,
+        has_unmodeled_llvm_flag: false,
+        opt_level: 2,
+        size_profile: 0,
+        target_triple: "x86_64-unknown-linux-gnu",
+        target_cpu_features: "generic|+sse2",
+        runtime_abi_tag: "kova-rt-v1-native",
+        debug_mode: 1,
+        coverage_enabled: false,
+        pgo_profdata_digest: 0,
+        canonical_logical_module: "pkg:app/math_kernel",
+        fn_body_ir_digest: 111222333,
+        type_layout_digest: 444555666,
+        negative_lookup_digest: 777888999,
+        compiler_toolchain_digest: 20261206,
+    }
+}
+
+@test("r2_hit_skips_llvm_and_invalidates_precisely_across_all_axes_and_bypasses_unsafe_opts")
+fn r2_hit_skips_llvm_and_invalidates_precisely_across_all_axes_and_bypasses_unsafe_opts() {
+    let store = Vec[CachedNonLtoObjectEntry].new()
+    let base = make_base_r2_input()
+
+    // 1. Cold miss initially
+    let cold = r2_lookup_nonlto_object(store, base, false)
+    assert_eq(cold.verdict, R2_VERDICT_MISS_COLD)
+    assert_eq(cold.skipped_llvm_opt_and_codegen, false)
+
+    // Publish committed object into normal-mode CAS store
+    store.push(CachedNonLtoObjectEntry {
+        action_key: cold.action_key,
+        input_snapshot: base,
+        object_blob_digest: 987654321,
+        object_size_bytes: 4096,
+    })
+
+    // 2. Second worktree with identical canonical input hits and skips LLVM opt/codegen,
+    //    while preserving `link_action_still_required == true`!
+    let hit = r2_lookup_nonlto_object(store, base, true)
+    assert_eq(hit.verdict, R2_VERDICT_HIT_SKIP_LLVM)
+    assert_eq(hit.skipped_llvm_opt_and_codegen, true)
+    assert_eq(hit.link_action_still_required, true)
+    assert_eq(hit.object_blob_digest, 987654321)
+
+    // 3. O2 -> O3 invalidation
+    let mut o3 = make_base_r2_input()
+    o3.opt_level = 3
+    assert_eq(r2_lookup_nonlto_object(store, o3, false).verdict, R2_VERDICT_MISS_OPT_PROFILE)
+
+    // 4. Target feature change
+    let mut avx2 = make_base_r2_input()
+    avx2.target_cpu_features = "x86-64-v3|+avx2"
+    assert_eq(r2_lookup_nonlto_object(store, avx2, false).verdict, R2_VERDICT_MISS_TARGET_ABI)
+
+    // 5. Runtime ABI change
+    let mut rt = make_base_r2_input()
+    rt.runtime_abi_tag = "kova-rt-v1-asan"
+    assert_eq(r2_lookup_nonlto_object(store, rt, false).verdict, R2_VERDICT_MISS_RUNTIME_MODE)
+
+    // 6. Debug mode change
+    let mut dbg = make_base_r2_input()
+    dbg.debug_mode = 2
+    assert_eq(r2_lookup_nonlto_object(store, dbg, false).verdict, R2_VERDICT_MISS_DEBUG_MODE)
+
+    // 7. Coverage instrumentation toggle
+    let mut cov = make_base_r2_input()
+    cov.coverage_enabled = true
+    assert_eq(r2_lookup_nonlto_object(store, cov, false).verdict, R2_VERDICT_MISS_COVERAGE_MODE)
+
+    // 8. PGO profdata digest change
+    let mut pgo = make_base_r2_input()
+    pgo.pgo_profdata_digest = 555666
+    assert_eq(r2_lookup_nonlto_object(store, pgo, false).verdict, R2_VERDICT_MISS_PGO_PROFILE)
+
+    // 9. Function body / layout change & negative lookup invalidation
+    let mut body = make_base_r2_input()
+    body.fn_body_ir_digest = 111222334
+    assert_eq(r2_lookup_nonlto_object(store, body, false).verdict, R2_VERDICT_MISS_BODY_OR_LAYOUT)
+
+    let mut neg = make_base_r2_input()
+    neg.negative_lookup_digest = 777888000
+    assert_eq(r2_lookup_nonlto_object(store, neg, false).verdict, R2_VERDICT_MISS_NEGATIVE_LOOKUP)
+
+    // 10. Unmodeled backend flag bypass & ThinLTO lane rejection
+    let mut unmodeled = make_base_r2_input()
+    unmodeled.has_unmodeled_llvm_flag = true
+    assert_eq(r2_lookup_nonlto_object(store, unmodeled, false).verdict, R2_VERDICT_BYPASS_UNMODELED_OPTS)
+
+    let mut thin = make_base_r2_input()
+    thin.lto_mode = LTO_THIN
+    assert_eq(r2_lookup_nonlto_object(store, thin, false).verdict, R2_VERDICT_REJECT_LTO_LANE)
+
+    assert_eq(
+        r2_build_canonical_clang_prefix_arg("/tmp/wt_alpha"),
+        "-ffile-prefix-map=/tmp/wt_alpha=/kova_ws"
+    )
+
+    store.destroy()
+}

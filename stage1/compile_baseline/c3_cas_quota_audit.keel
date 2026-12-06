@@ -1,0 +1,285 @@
+//! KOV-335 (C3): Unified Normal & Self-Hosting CAS 5-Category Quota Accounting,
+//! Active Lease/Pin Root Protection, Sampled Access Batching & Low-IO Dry-Run/Targeted Sweep.
+//! 100% Pure Kovar (Zero C/C++), Document 01 §7.2/§8.3 & RFC-0009 Compliant.
+
+package compile_baseline
+
+import s0_perf_baseline
+import s1_bounded_emit_buf
+import std.collections.{Vec}
+
+// Five Canonical Quota Categories (Document 01 §8.3) + Toolchain Pin Bucket
+pub const CAT_SHARED_PERSISTENT: i64 = 1
+pub const CAT_INDEX_JOURNAL: i64 = 2
+pub const CAT_SCRATCH: i64 = 4
+pub const CAT_PREFETCH_UNPACK: i64 = 8
+pub const CAT_RUNTIME_OLD_CODE: i64 = 16
+pub const CAT_TOOLCHAIN_PIN: i64 = 32
+
+// Lease / Pin Root Reasons
+pub const PIN_NONE: i64 = 0
+pub const PIN_ACTIVE_BUILD_LEASE: i64 = 1
+pub const PIN_DEBUG_EXEC_SESSION: i64 = 2
+pub const PIN_TOOLCHAIN_RELEASE: i64 = 3
+pub const PIN_VISIBLE_AC_ROOT: i64 = 4
+
+// Sweep Status Codes
+pub const CAS_SWEEP_OK: i64 = 0
+pub const CAS_SWEEP_BUDGET_EXCEEDED_PINNED: i64 = 1
+pub const CAS_SWEEP_YIELDED_IO_BUDGET: i64 = 2
+pub const CAS_ERR_IMMUTABLE_MUTATION: i64 = 3
+
+pub struct CasObjectRecord {
+    pub object_id: i64
+    pub dev_id: i64
+    pub inode_id: i64
+    pub category_bit: i64
+    pub logical_bytes: i64
+    pub physical_bytes: i64
+    pub pin_reason: i64
+    pub coarse_last_access_epoch: i64
+    pub recompute_cost_ms: i64
+    pub from_dev_cache_view: bool
+    pub retired: bool
+}
+
+pub struct CasQuotaStats {
+    pub compiler_dev_cache_enabled: bool
+    pub logical_total_bytes: i64
+    pub physical_dedup_bytes: i64
+    pub unreclaimable_pinned_bytes: i64
+    pub scratch_peak_bytes: i64
+    pub toolchain_pinned_bytes: i64
+    pub active_file_count: i64
+    pub prefetch_halted: bool
+}
+
+pub struct CasSweepResult {
+    pub status: i64
+    pub reclaimed_physical_bytes: i64
+    pub reclaimed_count: i64
+    pub io_ops_used: i64
+    pub prefetch_halted: bool
+    pub remaining_physical_bytes: i64
+    pub unreclaimable_pinned_bytes: i64
+}
+
+// Reject any attempt to mutate or chmod-writable an immutable committed CAS object!
+@no_suspend
+pub fn c3_guard_immutable_object_write(is_committed_immutable: bool, requested_in_place_write: bool) -> i64 {
+    if is_committed_immutable && requested_in_place_write {
+        return CAS_ERR_IMMUTABLE_MUTATION
+    }
+    return CAS_SWEEP_OK
+}
+
+// Compute unified CAS statistics across normal mode (`compiler_dev_cache_enabled == false`)
+// and dual normal + bootstrap mode (`true`) WITHOUT double-counting shared `(dev, inode)` blobs!
+pub fn c3_audit_cas_inventory(
+    objects: Vec[CasObjectRecord],
+    compiler_dev_cache_enabled: bool,
+    soft_budget_bytes: i64,
+    min_free_space_bytes: i64,
+    available_disk_bytes: i64
+) -> CasQuotaStats {
+    let seen_dev = Vec[i64].new()
+    let seen_ino = Vec[i64].new()
+
+    let mut logical_sum: i64 = 0
+    let mut phys_sum: i64 = 0
+    let mut pinned_sum: i64 = 0
+    let mut scratch_sum: i64 = 0
+    let mut toolchain_sum: i64 = 0
+    let mut file_cnt: i64 = 0
+
+    let n = objects.len()
+    let mut i: i64 = 0
+    while i < n {
+        let obj = objects.index_get(i)
+        if !obj.retired && (compiler_dev_cache_enabled || !obj.from_dev_cache_view) {
+            logical_sum = logical_sum + obj.logical_bytes
+            file_cnt = file_cnt + 1
+
+            let mut dup = false
+            let mut k: i64 = 0
+            while k < seen_dev.len() {
+                if seen_dev.index_get(k) == obj.dev_id && seen_ino.index_get(k) == obj.inode_id {
+                    dup = true
+                    break
+                }
+                k = k + 1
+            }
+            if !dup {
+                seen_dev.push(obj.dev_id)
+                seen_ino.push(obj.inode_id)
+                phys_sum = phys_sum + obj.physical_bytes
+                if obj.pin_reason != PIN_NONE {
+                    pinned_sum = pinned_sum + obj.physical_bytes
+                }
+                if obj.category_bit == CAT_SCRATCH {
+                    scratch_sum = scratch_sum + obj.physical_bytes
+                }
+                if obj.category_bit == CAT_TOOLCHAIN_PIN {
+                    toolchain_sum = toolchain_sum + obj.physical_bytes
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    seen_dev.destroy()
+    seen_ino.destroy()
+
+    let over_soft = soft_budget_bytes > 0 && phys_sum >= soft_budget_bytes
+    let low_disk = available_disk_bytes < min_free_space_bytes
+    return CasQuotaStats {
+        compiler_dev_cache_enabled: compiler_dev_cache_enabled,
+        logical_total_bytes: logical_sum,
+        physical_dedup_bytes: phys_sum,
+        unreclaimable_pinned_bytes: pinned_sum,
+        scratch_peak_bytes: scratch_sum,
+        toolchain_pinned_bytes: toolchain_sum,
+        active_file_count: file_cnt,
+        prefetch_halted: over_soft || low_disk,
+    }
+}
+
+// Batch-update coarse access epochs in memory so cache hits NEVER trigger per-hit disk transactions.
+pub fn c3_batch_flush_sampled_access(
+    objects: Vec[CasObjectRecord],
+    touched_ids: Vec[i64],
+    coarse_epoch: i64
+) -> i64 {
+    let mut updated: i64 = 0
+    let mut i: i64 = 0
+    while i < objects.len() {
+        let obj = objects.index_get(i)
+        let mut hit = false
+        let mut j: i64 = 0
+        while j < touched_ids.len() {
+            if touched_ids.index_get(j) == obj.object_id {
+                hit = true
+                break
+            }
+            j = j + 1
+        }
+        if hit && coarse_epoch > obj.coarse_last_access_epoch {
+            objects.set(i, CasObjectRecord {
+                object_id: obj.object_id,
+                dev_id: obj.dev_id,
+                inode_id: obj.inode_id,
+                category_bit: obj.category_bit,
+                logical_bytes: obj.logical_bytes,
+                physical_bytes: obj.physical_bytes,
+                pin_reason: obj.pin_reason,
+                coarse_last_access_epoch: coarse_epoch,
+                recompute_cost_ms: obj.recompute_cost_ms,
+                from_dev_cache_view: obj.from_dev_cache_view,
+                retired: obj.retired,
+            })
+            updated = updated + 1
+        }
+        i = i + 1
+    }
+    return updated
+}
+
+// Low-IO Category-Aware & Lease-Safe Sweep (`dry_run` supported!):
+// 1. Halts prefetch/speculative admission immediately when above target.
+// 2. Evicts ONLY unpinned (`pin_reason == PIN_NONE`) matching `category_mask` in lowest
+//    `(coarse_last_access_epoch * 100 + recompute_cost_ms)` order within `max_io_ops`.
+// 3. Returns `CAS_SWEEP_BUDGET_EXCEEDED_PINNED` if pinned roots alone exceed `hard_quota_bytes`.
+pub fn c3_sweep_cas_within_budget(
+    objects: Vec[CasObjectRecord],
+    compiler_dev_cache_enabled: bool,
+    category_mask: i64,
+    hard_quota_bytes: i64,
+    max_io_ops: i64,
+    dry_run: bool
+) -> CasSweepResult {
+    let pre = c3_audit_cas_inventory(objects, compiler_dev_cache_enabled, hard_quota_bytes, 0, 1)
+    let mut cur_phys = pre.physical_dedup_bytes
+    let mut reclaimed_bytes: i64 = 0
+    let mut reclaimed_cnt: i64 = 0
+    let mut io_used: i64 = 0
+    let simulated_retired = Vec[i64].new()
+
+    while cur_phys > hard_quota_bytes && io_used < max_io_ops {
+        let mut best_idx: i64 = -1
+        let mut best_score: i64 = 0x3FFFFFFFFFFFFFFF
+
+        let mut i: i64 = 0
+        while i < objects.len() {
+            let obj = objects.index_get(i)
+            let mut already_sim = false
+            let mut s: i64 = 0
+            while s < simulated_retired.len() {
+                if simulated_retired.index_get(s) == i {
+                    already_sim = true
+                    break
+                }
+                s = s + 1
+            }
+
+            if !obj.retired && !already_sim && (compiler_dev_cache_enabled || !obj.from_dev_cache_view) {
+                if obj.pin_reason == PIN_NONE && ((obj.category_bit & category_mask) != 0) {
+                    let score = obj.coarse_last_access_epoch * 100 + obj.recompute_cost_ms
+                    if score < best_score {
+                        best_score = score
+                        best_idx = i
+                    }
+                }
+            }
+            i = i + 1
+        }
+
+        if best_idx < 0 {
+            break
+        }
+
+        let victim = objects.index_get(best_idx)
+        simulated_retired.push(best_idx)
+        if !dry_run {
+            objects.set(best_idx, CasObjectRecord {
+                object_id: victim.object_id,
+                dev_id: victim.dev_id,
+                inode_id: victim.inode_id,
+                category_bit: victim.category_bit,
+                logical_bytes: victim.logical_bytes,
+                physical_bytes: victim.physical_bytes,
+                pin_reason: victim.pin_reason,
+                coarse_last_access_epoch: victim.coarse_last_access_epoch,
+                recompute_cost_ms: victim.recompute_cost_ms,
+                from_dev_cache_view: victim.from_dev_cache_view,
+                retired: true,
+            })
+        }
+        cur_phys = cur_phys - victim.physical_bytes
+        reclaimed_bytes = reclaimed_bytes + victim.physical_bytes
+        reclaimed_cnt = reclaimed_cnt + 1
+        io_used = io_used + 1
+    }
+
+    simulated_retired.destroy()
+
+    let mut status = CAS_SWEEP_OK
+    if cur_phys > hard_quota_bytes {
+        if pre.unreclaimable_pinned_bytes > hard_quota_bytes {
+            status = CAS_SWEEP_BUDGET_EXCEEDED_PINNED
+        } else if io_used >= max_io_ops {
+            status = CAS_SWEEP_YIELDED_IO_BUDGET
+        } else {
+            status = CAS_SWEEP_BUDGET_EXCEEDED_PINNED
+        }
+    }
+
+    return CasSweepResult {
+        status: status,
+        reclaimed_physical_bytes: reclaimed_bytes,
+        reclaimed_count: reclaimed_cnt,
+        io_ops_used: io_used,
+        prefetch_halted: pre.prefetch_halted || cur_phys > hard_quota_bytes,
+        remaining_physical_bytes: cur_phys,
+        unreclaimable_pinned_bytes: pre.unreclaimable_pinned_bytes,
+    }
+}

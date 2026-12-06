@@ -1,0 +1,57 @@
+package dev_cache
+
+import lean_disk_gc
+import std.collections.{Vec}
+
+@test("d5_asymmetric_persistence_skips_fast_native_dbg_objects_on_ssd")
+fn d5_asymmetric_persistence_skips_fast_native_dbg_objects_on_ssd() {
+    // Fast native x86_64 Debug .o (850 us < 3000 us) stays in 128 MiB RAM hot ring, 0 SSD writes!
+    assert_eq(decide_lean_disk_persistence(true, ARTIFACT_NATIVE_DBG_OBJ, 850), ROUTE_EPHEMERAL_HOT_RING)
+    // Giant pathological Debug .o (4500 us >= 3000 us) is allowed into persistent CAS
+    assert_eq(decide_lean_disk_persistence(true, ARTIFACT_NATIVE_DBG_OBJ, 4500), ROUTE_PERSIST_GLOBAL_CAS)
+    // Compact LogicBlob and expensive LLVM 23 Release .o always persist in deduplicated CAS
+    assert_eq(decide_lean_disk_persistence(true, ARTIFACT_LOGIC_BLOB, 200), ROUTE_PERSIST_GLOBAL_CAS)
+    assert_eq(decide_lean_disk_persistence(true, ARTIFACT_LLVM23_REL_OBJ, 25000), ROUTE_PERSIST_GLOBAL_CAS)
+    // Stage-1 bootstrap temporaries go to transient memfd/scratch
+    assert_eq(decide_lean_disk_persistence(true, ARTIFACT_STAGE1_BOOTSTRAP_TMP, 5000), ROUTE_STAGE1_MEMFD_TRANSIENT)
+
+    assert_eq(select_cow_materialization_mode(true, false), MAT_COW_REFLINK)
+    assert_eq(select_cow_materialization_mode(false, true), MAT_COW_REFLINK)
+    assert_eq(select_cow_materialization_mode(false, false), MAT_READONLY_COPY_FALLBACK)
+}
+
+@test("d5_stage1_evaporation_and_lease_safe_quota_gc")
+fn d5_stage1_evaporation_and_lease_safe_quota_gc() {
+    let chunks = Vec[StoredChunkMeta].new()
+    defer chunks.destroy()
+
+    // Chunk 0: Stage-1 transient (50 MiB) -> must evaporate to 0 B after Stage-2 parity!
+    chunks.push(StoredChunkMeta { chunk_id: 0, size_bytes: 52428800, recompute_us: 8000, hit_count: 1, gdsf_clock: 0, active_lease_readers: 0, pinned_by_active_kview: false, is_stage1_transient: true, retired: false })
+    // Chunk 1: Active reader lease (40 MiB, low GDSF score) -> MUST NOT be evicted!
+    chunks.push(StoredChunkMeta { chunk_id: 1, size_bytes: 41943040, recompute_us: 100, hit_count: 1, gdsf_clock: 0, active_lease_readers: 2, pinned_by_active_kview: false, is_stage1_transient: false, retired: false })
+    // Chunk 2: Pinned by active .kview root (30 MiB) -> MUST NOT be evicted!
+    chunks.push(StoredChunkMeta { chunk_id: 2, size_bytes: 31457280, recompute_us: 200, hit_count: 1, gdsf_clock: 0, active_lease_readers: 0, pinned_by_active_kview: true, is_stage1_transient: false, retired: false })
+    // Chunk 3: Unpinned cold bulky blob (60 MiB, cheap recompute 500 us) -> low GDSF density, evict FIRST!
+    chunks.push(StoredChunkMeta { chunk_id: 3, size_bytes: 62914560, recompute_us: 500, hit_count: 1, gdsf_clock: 0, active_lease_readers: 0, pinned_by_active_kview: false, is_stage1_transient: false, retired: false })
+    // Chunk 4: Unpinned expensive ThinLTO blob (20 MiB, expensive 90000 us, 5 hits) -> high GDSF density, retained!
+    chunks.push(StoredChunkMeta { chunk_id: 4, size_bytes: 20971520, recompute_us: 90000, hit_count: 5, gdsf_clock: 0, active_lease_readers: 0, pinned_by_active_kview: false, is_stage1_transient: false, retired: false })
+
+    let evap = match evaporate_stage1_transients_on_parity(chunks, 777888, 777888) {
+        Ok(b) => b,
+        Err(msg) => { assert_msg(false, msg); 0 },
+    }
+    assert_eq(evap, 52428800)
+    assert_msg(chunks.index_get(0).retired, "Stage-1 transient evaporated")
+
+    // Remaining live bytes = 40 + 30 + 60 + 20 = 150 MiB. Enforce a 100 MiB quota (104857600 B):
+    // Chunk 3 (60 MiB low-density cold blob) is evicted -> remaining = 90 MiB <= 100 MiB!
+    // Chunk 1 (active lease), Chunk 2 (pinned kview), and Chunk 4 (high-density ThinLTO) survive!
+    let res = run_lease_safe_gdsf_gc(chunks, 104857600)
+    assert_eq(res.status, GC_STATUS_OK)
+    assert_eq(res.evicted_chunk_count, 1)
+    assert_eq(res.bytes_after, 94371840)
+    assert_msg(!chunks.index_get(1).retired, "active reader lease protected from GC")
+    assert_msg(!chunks.index_get(2).retired, "pinned .kview root protected from GC")
+    assert_msg(chunks.index_get(3).retired, "low-density unpinned blob evicted")
+    assert_msg(!chunks.index_get(4).retired, "high-cost ThinLTO blob preserved")
+}

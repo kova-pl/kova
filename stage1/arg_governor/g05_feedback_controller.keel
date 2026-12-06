@@ -1,0 +1,239 @@
+//! KOV-752 (G05): Single-Broker 7-State Real-Time Feedback Controller (`WARMUP/NORMAL/CONSTRAINED/`
+//! `DRAINING/RECOVERY/EMERGENCY/DEGRADED`), Fast `*0.7` Shedding, Anti-Zero Drain Guard,
+//! `>=3s` `+1.0 CPU/s` Linear Recovery & `B-share/B-lock/C-share/C-lock` Evaluation.
+//! 100% Pure Kovar (Zero C/C++), ARG-02 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g03_pressure_sampler
+import g04_whole_profile_ledger
+
+// Seven Canonical Controller States (ARG-02)
+pub const CTRL_WARMUP: i64 = 1
+pub const CTRL_NORMAL: i64 = 2
+pub const CTRL_CONSTRAINED: i64 = 3
+pub const CTRL_DRAINING: i64 = 4
+pub const CTRL_RECOVERY: i64 = 5
+pub const CTRL_EMERGENCY: i64 = 6
+pub const CTRL_DEGRADED: i64 = 7
+
+// Control Reason Codes
+pub const REASON_CTRL_NOMINAL: i64 = 0
+pub const REASON_CTRL_EXTERNAL_CPU: i64 = 1
+pub const REASON_CTRL_MEMORY_WARNING: i64 = 2
+pub const REASON_CTRL_MEMORY_CRITICAL: i64 = 3
+pub const REASON_CTRL_SWAP_OR_IO_STALL: i64 = 4
+pub const REASON_CTRL_THERMAL: i64 = 5
+pub const REASON_CTRL_DRAIN_IN_PROGRESS: i64 = 6
+pub const REASON_CTRL_SENSOR_DEGRADED: i64 = 7
+pub const REASON_CTRL_LINEAR_RECOVERY: i64 = 8
+
+pub struct ControllerState {
+    pub state_kind: i64
+    pub target_gen: i64
+    pub desired_cpu_milli: i64
+    pub min_progress_floor_milli: i64
+    pub last_shrink_ms: i64
+    pub low_pressure_streak_ms: i64
+    pub allow_new_heavy_admissions: bool
+    pub last_reason: i64
+}
+
+pub struct PolicyComparisonMetrics {
+    pub mode_tag: i64
+    pub time_to_first_result_ms: i64
+    pub mean_flow_time_ms: i64
+    pub makespan_ms: i64
+    pub fragmentation_waste_milli: i64
+}
+
+// Execute one 500ms broker control tick:
+// - Critical memory -> `CTRL_EMERGENCY`, halts new heavy admissions immediately.
+// - While `draining_cpu_milli > 0` and within shrink cooldown, holds `CTRL_DRAINING` without
+//   repeatedly multiplying `desired_cpu_milli` down to `0` on stale pressure samples!
+// - High `managed_busy_milli` alone (`external_busy_milli` within target headroom & nominal memory/IO)
+//   NEVER self-throttles!
+// - Recovery waits `>= 3000ms` of calm pressure and ramps at most `+1000m / sec` (`+500m` per 500ms).
+pub fn g05_step_feedback_controller(
+    prev: ControllerState,
+    snap: HostPressureSnapshot,
+    root_ceiling_cpu_milli: i64,
+    root_target_util_milli: i64,
+    draining_cpu_milli: i64,
+    now_ms: i64,
+    dt_ms: i64
+) -> ControllerState {
+    if snap.sample_quality != QUALITY_VALID && snap.sample_quality != QUALITY_CROSS_DOMAIN_SEPARATE {
+        return ControllerState {
+            state_kind: CTRL_DEGRADED,
+            target_gen: prev.target_gen,
+            desired_cpu_milli: prev.desired_cpu_milli,
+            min_progress_floor_milli: prev.min_progress_floor_milli,
+            last_shrink_ms: prev.last_shrink_ms,
+            low_pressure_streak_ms: 0,
+            allow_new_heavy_admissions: true,
+            last_reason: REASON_CTRL_SENSOR_DEGRADED,
+        }
+    }
+
+    if snap.mem_pressure_grade >= PRESS_CRITICAL {
+        let emergency_cpu = if prev.min_progress_floor_milli < prev.desired_cpu_milli { prev.min_progress_floor_milli } else { prev.desired_cpu_milli }
+        return ControllerState {
+            state_kind: CTRL_EMERGENCY,
+            target_gen: prev.target_gen + 1,
+            desired_cpu_milli: emergency_cpu,
+            min_progress_floor_milli: prev.min_progress_floor_milli,
+            last_shrink_ms: now_ms,
+            low_pressure_streak_ms: 0,
+            allow_new_heavy_admissions: false,
+            last_reason: REASON_CTRL_MEMORY_CRITICAL,
+        }
+    }
+
+    let total_target_milli = (snap.effective_cpu_capacity_milli * root_target_util_milli) / 1000
+    let ext_busy = if snap.external_busy_milli > 0 { snap.external_busy_milli } else { 0 }
+    let ext_headroom = if total_target_milli > ext_busy { total_target_milli - ext_busy } else { 0 }
+
+    let ext_cpu_overloaded = snap.same_cpu_domain_check_helper(ext_busy, prev.desired_cpu_milli, total_target_milli)
+    let mem_warn = snap.mem_pressure_grade == PRESS_WARNING
+    let swap_io_hot = snap.swap_out_delta_bytes > 0 || snap.io_stall_permille >= 250
+    let thermal_hot = snap.thermal_grade >= PRESS_WARNING
+
+    let under_pressure = ext_cpu_overloaded || mem_warn || swap_io_hot || thermal_hot
+    if under_pressure {
+        let mut reason = REASON_CTRL_EXTERNAL_CPU
+        if mem_warn { reason = REASON_CTRL_MEMORY_WARNING }
+        else if swap_io_hot { reason = REASON_CTRL_SWAP_OR_IO_STALL }
+        else if thermal_hot { reason = REASON_CTRL_THERMAL }
+
+        // Anti-zero drain guard: if already draining an unacknowledged step-down or `< 1000ms` since last shrink, hold!
+        if draining_cpu_milli > 0 || (now_ms - prev.last_shrink_ms) < 1000 {
+            return ControllerState {
+                state_kind: CTRL_DRAINING,
+                target_gen: prev.target_gen,
+                desired_cpu_milli: prev.desired_cpu_milli,
+                min_progress_floor_milli: prev.min_progress_floor_milli,
+                last_shrink_ms: prev.last_shrink_ms,
+                low_pressure_streak_ms: 0,
+                allow_new_heavy_admissions: false,
+                last_reason: REASON_CTRL_DRAIN_IN_PROGRESS,
+            }
+        }
+
+        let mul_step = (prev.desired_cpu_milli * 700) / 1000
+        let bounded_ext = if ext_headroom < mul_step && ext_cpu_overloaded { ext_headroom } else { mul_step }
+        let floored = if bounded_ext > prev.min_progress_floor_milli { bounded_ext } else { prev.min_progress_floor_milli }
+        return ControllerState {
+            state_kind: if draining_cpu_milli > 0 { CTRL_DRAINING } else { CTRL_CONSTRAINED },
+            target_gen: prev.target_gen + 1,
+            desired_cpu_milli: floored,
+            min_progress_floor_milli: prev.min_progress_floor_milli,
+            last_shrink_ms: now_ms,
+            low_pressure_streak_ms: 0,
+            allow_new_heavy_admissions: false,
+            last_reason: reason,
+        }
+    }
+
+    // Calm window! Check if we are below ceiling and eligible for `>= 3000ms` linear recovery (`<= +1000m/s`)
+    let next_streak = prev.low_pressure_streak_ms + dt_ms
+    let eff_cap = if root_ceiling_cpu_milli < ext_headroom && snap.external_busy_milli >= 0 {
+        root_ceiling_cpu_milli
+    } else if snap.external_busy_milli >= 0 && ext_headroom < root_ceiling_cpu_milli {
+        ext_headroom
+    } else {
+        root_ceiling_cpu_milli
+    }
+
+    if prev.desired_cpu_milli < eff_cap {
+        if next_streak >= 3000 && !snap.conservative_hold_expansion {
+            let max_step = dt_ms // 1000 milli-CPU per 1000 ms == 1.0 CPU/s!
+            let grown = prev.desired_cpu_milli + max_step
+            let clamped = if grown < eff_cap { grown } else { eff_cap }
+            return ControllerState {
+                state_kind: if clamped == eff_cap { CTRL_NORMAL } else { CTRL_RECOVERY },
+                target_gen: prev.target_gen + 1,
+                desired_cpu_milli: clamped,
+                min_progress_floor_milli: prev.min_progress_floor_milli,
+                last_shrink_ms: prev.last_shrink_ms,
+                low_pressure_streak_ms: next_streak,
+                allow_new_heavy_admissions: true,
+                last_reason: REASON_CTRL_LINEAR_RECOVERY,
+            }
+        }
+        return ControllerState {
+            state_kind: CTRL_CONSTRAINED,
+            target_gen: prev.target_gen,
+            desired_cpu_milli: prev.desired_cpu_milli,
+            min_progress_floor_milli: prev.min_progress_floor_milli,
+            last_shrink_ms: prev.last_shrink_ms,
+            low_pressure_streak_ms: next_streak,
+            allow_new_heavy_admissions: true,
+            last_reason: REASON_CTRL_NOMINAL,
+        }
+    }
+
+    return ControllerState {
+        state_kind: CTRL_NORMAL,
+        target_gen: prev.target_gen,
+        desired_cpu_milli: eff_cap,
+        min_progress_floor_milli: prev.min_progress_floor_milli,
+        last_shrink_ms: prev.last_shrink_ms,
+        low_pressure_streak_ms: next_streak,
+        allow_new_heavy_admissions: true,
+        last_reason: REASON_CTRL_NOMINAL,
+    }
+}
+
+impl HostPressureSnapshot {
+    @no_suspend
+    pub fn same_cpu_domain_check_helper(self, ext_busy: i64, cur_desired: i64, total_target: i64) -> bool {
+        if self.external_busy_milli < 0 {
+            return false
+        }
+        return (ext_busy + cur_desired) > total_target
+    }
+}
+
+// Deterministic comparison between `SHARE` (all N tasks sliced simultaneously -> high TTFR & mem thrash)
+// and `LOCK` (whole-profile sequential/batched execution -> fast TTFR & lower mean flow time).
+@no_suspend
+pub fn g05_compare_share_vs_lock_batch(
+    num_tasks: i64,
+    task_cpu_milli: i64,
+    task_base_ms: i64,
+    pool_cpu_milli: i64,
+    whole_profile_lock: bool,
+    mode_tag: i64
+) -> PolicyComparisonMetrics {
+    if !whole_profile_lock {
+        // Diluted share: all `num_tasks` run concurrently at `pool / num_tasks` rate + 15% context/cache thrash
+        let slow_factor_num = num_tasks * task_cpu_milli * 115
+        let slow_factor_den = pool_cpu_milli * 100
+        let finish_all_ms = (task_base_ms * slow_factor_num) / slow_factor_den
+        return PolicyComparisonMetrics {
+            mode_tag: mode_tag,
+            time_to_first_result_ms: finish_all_ms,
+            mean_flow_time_ms: finish_all_ms,
+            makespan_ms: finish_all_ms,
+            fragmentation_waste_milli: 0,
+        }
+    }
+
+    let slots = pool_cpu_milli / task_cpu_milli
+    let eff_slots = if slots > 0 { slots } else { 1 }
+    let waves = (num_tasks + eff_slots - 1) / eff_slots
+    let ttfr = task_base_ms
+    let makespan = waves * task_base_ms
+    let mean_flow = ((waves + 1) * task_base_ms) / 2
+    let frag = pool_cpu_milli - (eff_slots * task_cpu_milli)
+    return PolicyComparisonMetrics {
+        mode_tag: mode_tag,
+        time_to_first_result_ms: ttfr,
+        mean_flow_time_ms: mean_flow,
+        makespan_ms: makespan,
+        fragmentation_waste_milli: frag,
+    }
+}

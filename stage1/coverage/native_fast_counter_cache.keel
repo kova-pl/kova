@@ -1,0 +1,396 @@
+//! C3 (KOV-930): Native Debug Sub-Millisecond In-Memory Counter Evaluator,
+//! Multi-Process `%p`/`%m` Shard Saturating Merger, and CAS `ActionKey` Salt Isolation.
+//! 100% Pure Kovar implementation (Zero C / Zero C++), LLVM 23 compatible.
+
+package coverage
+
+import region_contract
+import llvm23_instrprof_covmap
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+
+pub const COV_MERGE_OK: i64 = 0
+pub const COV_ERR_NAME_MISMATCH: i64 = 1
+pub const COV_ERR_HASH_MISMATCH: i64 = 2
+pub const COV_ERR_COUNT_LEN_MISMATCH: i64 = 3
+
+pub const COV_SATURATE_MAX: i64 = 0x3FFFFFFFFFFFFFFF
+pub const COV_SCHEMA_V1: i64 = 1
+
+pub struct EvaluatedLineHit {
+    pub line: i64
+    pub hits: i64
+}
+
+pub struct EvaluatedBranchHit {
+    pub line: i64
+    pub col: i64
+    pub true_hits: i64
+    pub false_hits: i64
+}
+
+pub struct FastFunctionSnapshot {
+    pub fn_symbol: String
+    pub file_id: i64
+    pub fn_start_line: i64
+    pub entry_hits: i64
+    pub line_hits: Vec[EvaluatedLineHit]
+    pub branch_hits: Vec[EvaluatedBranchHit]
+}
+
+pub struct CounterShardRecord {
+    pub name_ref_lo32: i64
+    pub name_ref_hi32: i64
+    pub func_hash: i64
+    pub counts: Vec[i64]
+}
+
+pub struct CovMapCacheEntry {
+    pub module_id: i64
+    pub logic_digest: i64
+    pub schema_version: i64
+    pub payload_bytes: Vec[i64]
+}
+
+pub struct CovMapIncrementalCache {
+    pub hits: i64
+    pub misses: i64
+    pub entries: Vec[CovMapCacheEntry]
+}
+
+@no_suspend
+pub fn cov_saturating_add(a: i64, b: i64) -> i64 {
+    let mut x = a
+    let mut y = b
+    if x < 0 { x = 0 }
+    if y < 0 { y = 0 }
+    if x >= COV_SATURATE_MAX || y >= COV_SATURATE_MAX {
+        return COV_SATURATE_MAX
+    }
+    let rem = COV_SATURATE_MAX - x
+    if y >= rem {
+        return COV_SATURATE_MAX
+    }
+    return x + y
+}
+
+fn cov_ascii_char_from_byte(ch: i64) -> String {
+    let b = ch & 127
+    if b == 45 { return "-" }
+    if b == 46 { return "." }
+    if b == 47 { return "/" }
+    if b == 95 { return "_" }
+    if b >= 48 && b <= 57 {
+        let d = b - 48
+        return f"{d}"
+    }
+    if b == 97 { return "a" }
+    if b == 98 { return "b" }
+    if b == 99 { return "c" }
+    if b == 100 { return "d" }
+    if b == 101 { return "e" }
+    if b == 102 { return "f" }
+    if b == 103 { return "g" }
+    if b == 104 { return "h" }
+    if b == 105 { return "i" }
+    if b == 106 { return "j" }
+    if b == 107 { return "k" }
+    if b == 108 { return "l" }
+    if b == 109 { return "m" }
+    if b == 110 { return "n" }
+    if b == 111 { return "o" }
+    if b == 112 { return "p" }
+    if b == 113 { return "q" }
+    if b == 114 { return "r" }
+    if b == 115 { return "s" }
+    if b == 116 { return "t" }
+    if b == 117 { return "u" }
+    if b == 118 { return "v" }
+    if b == 119 { return "w" }
+    if b == 120 { return "x" }
+    if b == 121 { return "y" }
+    if b == 122 { return "z" }
+    return "_"
+}
+
+// Expand `%p` (worker PID) and `%m` (module signature) in `LLVM_PROFILE_FILE`-style patterns
+// so multi-process concurrent `keelc test --coverage` workers never clobber shard files.
+pub fn cov_expand_shard_pattern(pattern: String, pid: i64, module_sig: i64) -> String {
+    if cov_str_eq(pattern, "") {
+        return f"default-{pid}-{module_sig}.profshard"
+    }
+    let n = byte_len(pattern)
+    let mut out = ""
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(pattern, i)
+        if ch == 37 && i + 1 < n {
+            let spec = byte_at(pattern, i + 1)
+            if spec == 112 {
+                out = f"{out}{pid}"
+                i = i + 2
+                continue
+            }
+            if spec == 109 {
+                out = f"{out}{module_sig}"
+                i = i + 2
+                continue
+            }
+        }
+        let s_ch = cov_ascii_char_from_byte(ch)
+        out = f"{out}{s_ch}"
+        i = i + 1
+    }
+    return out
+}
+
+// Merge two worker process counter shards with strict `(NameRef, FuncHash, NumCounters)`
+// verification and saturating `i64` counter accumulation.
+pub fn cov_merge_counter_shards(
+    base: CounterShardRecord,
+    incoming: CounterShardRecord
+) -> Result[CounterShardRecord, i64] {
+    if base.name_ref_lo32 != incoming.name_ref_lo32 || base.name_ref_hi32 != incoming.name_ref_hi32 {
+        return Err(COV_ERR_NAME_MISMATCH)
+    }
+    if base.func_hash != incoming.func_hash {
+        return Err(COV_ERR_HASH_MISMATCH)
+    }
+    let n = base.counts.len()
+    if n != incoming.counts.len() {
+        return Err(COV_ERR_COUNT_LEN_MISMATCH)
+    }
+
+    let merged = Vec[i64].new()
+    let mut i: i64 = 0
+    while i < n {
+        let sum = cov_saturating_add(base.counts.index_get(i), incoming.counts.index_get(i))
+        merged.push(sum)
+        i = i + 1
+    }
+    return Ok(CounterShardRecord {
+        name_ref_lo32: base.name_ref_lo32,
+        name_ref_hi32: base.name_ref_hi32,
+        func_hash: base.func_hash,
+        counts: merged,
+    })
+}
+
+pub fn cov_destroy_shard_record(rec: CounterShardRecord) {
+    let c = rec.counts
+    c.destroy()
+}
+
+fn cov_region_span_lines(r: SourceRegion) -> i64 {
+    let diff = r.line_end - r.line_start
+    if diff < 0 {
+        return 0
+    }
+    return diff
+}
+
+// Native Debug Fast-Path Evaluator: resolves per-line and per-branch execution counts
+// directly in memory from `FunctionCoveragePlan` + `phys_counts` without external tools.
+// Uses innermost-region specificity (narrowest `line_end - line_start` span wins, with
+// max-count tie-breaking for sibling expressions on the same line), matching `llvm-cov`.
+pub fn cov_evaluate_fast_fn_snapshot(
+    fn_symbol: String,
+    plan: FunctionCoveragePlan,
+    phys_counts: Vec[i64]
+) -> FastFunctionSnapshot {
+    let line_hits = Vec[EvaluatedLineHit].new()
+    let branch_hits = Vec[EvaluatedBranchHit].new()
+
+    let entry_hits = cov_eval_counter(cov_counter_ref(0), phys_counts, plan.exprs)
+    let mut fn_start_line: i64 = 1
+    let mut min_line: i64 = 0
+    let mut max_line: i64 = 0
+    let reg_len = plan.regions.len()
+
+    if reg_len > 0 {
+        let first = plan.regions.index_get(0)
+        fn_start_line = first.line_start
+        min_line = first.line_start
+        max_line = first.line_end
+    }
+
+    let mut ri: i64 = 0
+    while ri < reg_len {
+        let r = plan.regions.index_get(ri)
+        if r.line_start < min_line { min_line = r.line_start }
+        if r.line_end > max_line { max_line = r.line_end }
+        if r.kind == REGION_BRANCH {
+            let th = cov_eval_counter(r.primary_counter, phys_counts, plan.exprs)
+            let fh = cov_eval_counter(r.secondary_counter, phys_counts, plan.exprs)
+            branch_hits.push(EvaluatedBranchHit {
+                line: r.line_start,
+                col: r.col_start,
+                true_hits: th,
+                false_hits: fh,
+            })
+        }
+        ri = ri + 1
+    }
+
+    if reg_len > 0 {
+        let mut ln = min_line
+        while ln <= max_line {
+            let mut has_code = false
+            let mut is_skipped_only = false
+            let mut best_span: i64 = 0x3FFFFFFFFFFFFFFF
+            let mut best_hits: i64 = 0
+
+            let mut j: i64 = 0
+            while j < reg_len {
+                let r = plan.regions.index_get(j)
+                if ln >= r.line_start && ln <= r.line_end {
+                    if r.kind == REGION_SKIPPED {
+                        if !has_code {
+                            is_skipped_only = true
+                        }
+                    } else if r.kind == REGION_CODE {
+                        has_code = true
+                        is_skipped_only = false
+                        let span = cov_region_span_lines(r)
+                        let h = cov_eval_counter(r.primary_counter, phys_counts, plan.exprs)
+                        if span < best_span {
+                            best_span = span
+                            best_hits = h
+                        } else if span == best_span && h > best_hits {
+                            best_hits = h
+                        }
+                    }
+                }
+                j = j + 1
+            }
+
+            if has_code && !is_skipped_only {
+                line_hits.push(EvaluatedLineHit { line: ln, hits: best_hits })
+            }
+            ln = ln + 1
+        }
+    }
+
+    return FastFunctionSnapshot {
+        fn_symbol: fn_symbol,
+        file_id: plan.file_id,
+        fn_start_line: fn_start_line,
+        entry_hits: entry_hits,
+        line_hits: line_hits,
+        branch_hits: branch_hits,
+    }
+}
+
+pub fn cov_destroy_fast_snapshot(snap: FastFunctionSnapshot) {
+    let lh = snap.line_hits
+    let bh = snap.branch_hits
+    lh.destroy()
+    bh.destroy()
+}
+
+// Compute CAS `ActionKey` with coverage domain-separation salt.
+// CRITICAL INVARIANT: When `!cfg.enabled`, returns `base_action_key` verbatim (`0` drift),
+// preventing cache invalidation on normal builds while 100% isolating `--coverage` artifacts.
+@no_suspend
+pub fn cov_compute_isolated_action_key(
+    base_action_key: i64,
+    cfg: CoverageCliConfig,
+    schema_version: i64
+) -> i64 {
+    if !cfg.enabled || cfg.backend_mode == COV_MODE_OFF {
+        return base_action_key
+    }
+    let salt_lo = ((cfg.backend_mode & 255) * 16777619) ^ ((schema_version & 0xFFFF) * 65537)
+    let mixed = ((base_action_key & 0x3FFFFFFFFFFFFFFF) ^ (salt_lo << 13) ^ 0x2C07E2A9E5A17) & 0x7FFFFFFFFFFFFFFF
+    if mixed == base_action_key {
+        return (mixed ^ 0x55AA55AA) & 0x7FFFFFFFFFFFFFFF
+    }
+    return mixed
+}
+
+pub fn cov_cache_new() -> CovMapIncrementalCache {
+    return CovMapIncrementalCache {
+        hits: 0,
+        misses: 0,
+        entries: Vec[CovMapCacheEntry].new(),
+    }
+}
+
+fn cov_clone_bytes(src: Vec[i64]) -> Vec[i64] {
+    let out = Vec[i64].new()
+    let n = src.len()
+    let mut i: i64 = 0
+    while i < n {
+        out.push(src.index_get(i))
+        i = i + 1
+    }
+    return out
+}
+
+pub fn cov_cache_lookup(
+    cache: CovMapIncrementalCache,
+    module_id: i64,
+    logic_digest: i64,
+    schema_version: i64
+) -> (CovMapIncrementalCache, Option[Vec[i64]]) {
+    let mut c = cache
+    let n = c.entries.len()
+    let mut i: i64 = 0
+    while i < n {
+        let e = c.entries.index_get(i)
+        if e.module_id == module_id && e.logic_digest == logic_digest && e.schema_version == schema_version {
+            c.hits = c.hits + 1
+            return (c, Some(cov_clone_bytes(e.payload_bytes)))
+        }
+        i = i + 1
+    }
+    c.misses = c.misses + 1
+    return (c, None)
+}
+
+pub fn cov_cache_put(
+    cache: CovMapIncrementalCache,
+    module_id: i64,
+    logic_digest: i64,
+    schema_version: i64,
+    payload: Vec[i64]
+) -> CovMapIncrementalCache {
+    let mut c = cache
+    let n = c.entries.len()
+    let mut i: i64 = 0
+    while i < n {
+        let existing = c.entries.index_get(i)
+        if existing.module_id == module_id {
+            let old_buf = existing.payload_bytes
+            old_buf.destroy()
+            c.entries.set(i, CovMapCacheEntry {
+                module_id: module_id,
+                logic_digest: logic_digest,
+                schema_version: schema_version,
+                payload_bytes: cov_clone_bytes(payload),
+            })
+            return c
+        }
+        i = i + 1
+    }
+    c.entries.push(CovMapCacheEntry {
+        module_id: module_id,
+        logic_digest: logic_digest,
+        schema_version: schema_version,
+        payload_bytes: cov_clone_bytes(payload),
+    })
+    return c
+}
+
+pub fn cov_cache_destroy(cache: CovMapIncrementalCache) {
+    let entries = cache.entries
+    let n = entries.len()
+    let mut i: i64 = 0
+    while i < n {
+        let e = entries.index_get(i)
+        let b = e.payload_bytes
+        b.destroy()
+        i = i + 1
+    }
+    entries.destroy()
+}

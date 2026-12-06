@@ -1,0 +1,182 @@
+//! KOV-749 (G02): Same-User Host-Singleton Broker Discovery, OS-Lock Election,
+//! Runtime Directory / Symlink / Peer-UID Security & `whole-profile-admission` Handshake.
+//! 100% Pure Kovar (Zero C/C++), ARG-00 & ARG-03 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import std.collections.{Vec}
+
+pub const PROTO_MAJOR_V1: i64 = 1
+pub const PROTO_MINOR_V0: i64 = 0
+
+// Mandatory Protocol Capability Bits
+pub const CAP_WHOLE_PROFILE_ADMISSION: i64 = 1
+pub const CAP_RECOVERABLE_ENVELOPE: i64 = 2
+pub const CAP_CONTROL_CHANNEL_STATUS: i64 = 4
+
+// Scope Discovery
+pub const SCOPE_USER_HOST: i64 = 1
+pub const SCOPE_CONTAINER_ISOLATED: i64 = 2
+
+// Election & Security Verdicts
+pub const BROKER_OK_READY: i64 = 0
+pub const BROKER_ELECTED_LEADER_RECOVERING: i64 = 1
+pub const BROKER_WAIT_EXISTING_LEADER: i64 = 2
+pub const BROKER_ERR_WRONG_PEER_UID: i64 = 3
+pub const BROKER_ERR_INSECURE_DIR_OR_SYMLINK: i64 = 4
+pub const BROKER_ERR_PROTOCOL_MAJOR_MISMATCH: i64 = 5
+pub const BROKER_ERR_MISSING_WHOLE_PROFILE_CAP: i64 = 6
+pub const BROKER_ERR_FORGED_PARENT_TOKEN: i64 = 7
+pub const BROKER_ERR_NOT_RECOVERED_YET: i64 = 8
+
+pub struct RuntimeEndpointSecurity {
+    pub expected_uid: i64
+    pub dir_owner_uid: i64
+    pub peer_uid: i64
+    pub dir_mode_group_other_bits: i64
+    pub is_symlink: bool
+}
+
+pub struct HandshakeHello {
+    pub client_major: i64
+    pub client_minor: i64
+    pub client_caps_mask: i64
+    pub requested_scope: i64
+    pub host_ipc_reachable: bool
+    pub claimed_parent_session_id: i64
+    pub verified_inherited_handle_secret: i64
+    pub expected_handle_secret: i64
+}
+
+pub struct HandshakeReply {
+    pub verdict: i64
+    pub negotiated_caps_mask: i64
+    pub requested_scope: i64
+    pub effective_scope: i64
+    pub broker_epoch: i64
+}
+
+// Deterministic service endpoint key: depends ONLY on `(host_boot_id, uid, proto_namespace)` —
+// NEVER fragmented by workspace path, git worktree, or compiler minor build!
+pub fn g02_derive_singleton_service_key(
+    host_id_hash: i64,
+    uid: i64,
+    proto_namespace_id: i64,
+    _ignored_worktree_hash: i64,
+    _ignored_compiler_patch_ver: i64
+) -> i64 {
+    let mut h: i64 = 0x473032
+    h = g00_hash_mix(h, host_id_hash)
+    h = g00_hash_mix(h, uid)
+    h = g00_hash_mix(h, proto_namespace_id)
+    return h
+}
+
+@no_suspend
+pub fn g02_verify_endpoint_security(sec: RuntimeEndpointSecurity) -> i64 {
+    if sec.is_symlink || sec.dir_mode_group_other_bits != 0 || sec.dir_owner_uid != sec.expected_uid {
+        return BROKER_ERR_INSECURE_DIR_OR_SYMLINK
+    }
+    if sec.peer_uid != sec.expected_uid {
+        return BROKER_ERR_WRONG_PEER_UID
+    }
+    return BROKER_OK_READY
+}
+
+// Simulate N concurrent independent terminals racing to discover/start the user-host broker:
+// OS exclusive lock (`lock_holder_idx`) guarantees at most ONE leader, and the leader CANNOT
+// issue grants until `wal_recovery_complete == true` (stale socket or slow leader never causes dual-master!).
+pub fn g02_elect_single_broker_across_starters(
+    concurrent_starters: i64,
+    existing_lock_held: bool,
+    wal_recovery_complete: bool
+) -> Vec[i64] {
+    let outcomes = Vec[i64].new()
+    let mut leader_assigned = existing_lock_held
+    let mut i: i64 = 0
+    while i < concurrent_starters {
+        if !leader_assigned {
+            leader_assigned = true
+            if wal_recovery_complete {
+                outcomes.push(BROKER_OK_READY)
+            } else {
+                outcomes.push(BROKER_ELECTED_LEADER_RECOVERING)
+            }
+        } else {
+            outcomes.push(BROKER_WAIT_EXISTING_LEADER)
+        }
+        i = i + 1
+    }
+    return outcomes
+}
+
+// Validate `HELLO` / `CAPABILITIES` negotiation:
+// - Rejects major version mismatch (`BROKER_ERR_PROTOCOL_MAJOR_MISMATCH`).
+// - Rejects legacy clients lacking `CAP_WHOLE_PROFILE_ADMISSION` (`BROKER_ERR_MISSING_WHOLE_PROFILE_CAP`).
+// - Rejects unverified environment-string parent claims lacking real handle token (`BROKER_ERR_FORGED_PARENT_TOKEN`).
+// - Downgrades `effective_scope` honestly to `SCOPE_CONTAINER_ISOLATED` when host IPC is unreachable.
+pub fn g02_negotiate_handshake(
+    sec: RuntimeEndpointSecurity,
+    hello: HandshakeHello,
+    broker_recovered: bool,
+    broker_epoch: i64
+) -> HandshakeReply {
+    let sec_rc = g02_verify_endpoint_security(sec)
+    if sec_rc != BROKER_OK_READY {
+        return HandshakeReply {
+            verdict: sec_rc,
+            negotiated_caps_mask: 0,
+            requested_scope: hello.requested_scope,
+            effective_scope: SCOPE_CONTAINER_ISOLATED,
+            broker_epoch: 0,
+        }
+    }
+    if !broker_recovered {
+        return HandshakeReply {
+            verdict: BROKER_ERR_NOT_RECOVERED_YET,
+            negotiated_caps_mask: 0,
+            requested_scope: hello.requested_scope,
+            effective_scope: SCOPE_CONTAINER_ISOLATED,
+            broker_epoch: broker_epoch,
+        }
+    }
+    if hello.client_major != PROTO_MAJOR_V1 {
+        return HandshakeReply {
+            verdict: BROKER_ERR_PROTOCOL_MAJOR_MISMATCH,
+            negotiated_caps_mask: 0,
+            requested_scope: hello.requested_scope,
+            effective_scope: SCOPE_CONTAINER_ISOLATED,
+            broker_epoch: broker_epoch,
+        }
+    }
+    if (hello.client_caps_mask & CAP_WHOLE_PROFILE_ADMISSION) == 0 {
+        return HandshakeReply {
+            verdict: BROKER_ERR_MISSING_WHOLE_PROFILE_CAP,
+            negotiated_caps_mask: 0,
+            requested_scope: hello.requested_scope,
+            effective_scope: SCOPE_CONTAINER_ISOLATED,
+            broker_epoch: broker_epoch,
+        }
+    }
+    if hello.claimed_parent_session_id > 0 && hello.verified_inherited_handle_secret != hello.expected_handle_secret {
+        return HandshakeReply {
+            verdict: BROKER_ERR_FORGED_PARENT_TOKEN,
+            negotiated_caps_mask: 0,
+            requested_scope: hello.requested_scope,
+            effective_scope: SCOPE_CONTAINER_ISOLATED,
+            broker_epoch: broker_epoch,
+        }
+    }
+
+    let eff_scope = if hello.host_ipc_reachable { SCOPE_USER_HOST } else { SCOPE_CONTAINER_ISOLATED }
+    let server_caps = CAP_WHOLE_PROFILE_ADMISSION | CAP_RECOVERABLE_ENVELOPE | CAP_CONTROL_CHANNEL_STATUS
+    return HandshakeReply {
+        verdict: BROKER_OK_READY,
+        negotiated_caps_mask: hello.client_caps_mask & server_caps,
+        requested_scope: hello.requested_scope,
+        effective_scope: eff_scope,
+        broker_epoch: broker_epoch,
+    }
+}

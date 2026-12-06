@@ -1,0 +1,93 @@
+package dev_cache
+
+import pass_fingerprint
+import std.collections.{Vec}
+
+fn build_mock_compiler_graph(
+    diag_color_hash: i64,
+    sema_body_hash: i64,
+    llvm23_emit_hash: i64,
+    misuse_invariant_on_codegen: bool
+) -> Vec[CompilerFnNode] {
+    let g = Vec[CompilerFnNode].new()
+    // 0: diag_ansi_render (@cache_invariant pure formatting helper)
+    g.push(CompilerFnNode { fn_id: 0, body_ast_hash: diag_color_hash, is_cache_invariant: true, writes_ir_or_codegen: false, callee_0: -1, callee_1: -1, callee_2: -1 })
+    // 1: parse_root -> calls diag_ansi_render(0)
+    g.push(CompilerFnNode { fn_id: 1, body_ast_hash: 101, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: 0, callee_1: -1, callee_2: -1 })
+    // 2: sema_root -> calls parse_helper(none) & diag_ansi_render(0)
+    g.push(CompilerFnNode { fn_id: 2, body_ast_hash: sema_body_hash, is_cache_invariant: false, writes_ir_or_codegen: false, callee_0: 0, callee_1: -1, callee_2: -1 })
+    // 3: comptime_mir_root
+    g.push(CompilerFnNode { fn_id: 3, body_ast_hash: 303, is_cache_invariant: false, writes_ir_or_codegen: true, callee_0: -1, callee_1: -1, callee_2: -1 })
+    // 4: native_x64_dbg_root
+    g.push(CompilerFnNode { fn_id: 4, body_ast_hash: 404, is_cache_invariant: false, writes_ir_or_codegen: true, callee_0: 0, callee_1: -1, callee_2: -1 })
+    // 5: llvm23_rel_root
+    g.push(CompilerFnNode { fn_id: 5, body_ast_hash: llvm23_emit_hash, is_cache_invariant: misuse_invariant_on_codegen, writes_ir_or_codegen: true, callee_0: 0, callee_1: -1, callee_2: -1 })
+    return g
+}
+
+fn unwrap_pd(r: Result[PassDigest5, i64]) -> PassDigest5 {
+    return match r {
+        Ok(d) => d,
+        Err(_) => {
+            assert_msg(false, "unexpected @cache_invariant validation failure")
+            PassDigest5 { h_parse: 0, h_sema: 0, h_comptime_mir: 0, h_native_dbg: 0, h_llvm23_rel: 0 }
+        },
+    }
+}
+
+@test("d3_cache_invariant_edit_causes_zero_pass_digest_drift")
+fn d3_cache_invariant_edit_causes_zero_pass_digest_drift() {
+    let g1 = build_mock_compiler_graph(1111, 202, 505, false)
+    defer g1.destroy()
+    let g2 = build_mock_compiler_graph(9999, 202, 505, false)
+    defer g2.destroy()
+
+    let d1 = unwrap_pd(compute_compiler_pass_digests(g1, 1, 2, 3, 4, 5, 77))
+    let d2 = unwrap_pd(compute_compiler_pass_digests(g2, 1, 2, 3, 4, 5, 77))
+
+    assert_eq(d1.h_parse, d2.h_parse)
+    assert_eq(d1.h_sema, d2.h_sema)
+    assert_eq(d1.h_comptime_mir, d2.h_comptime_mir)
+    assert_eq(d1.h_native_dbg, d2.h_native_dbg)
+    assert_eq(d1.h_llvm23_rel, d2.h_llvm23_rel)
+    assert_eq(compute_toolchain_view_digest(d1), compute_toolchain_view_digest(d2))
+}
+
+@test("d3_backend_edit_preserves_sema_and_sema_edit_triggers_early_cutoff")
+fn d3_backend_edit_preserves_sema_and_sema_edit_triggers_early_cutoff() {
+    let g_base = build_mock_compiler_graph(1111, 202, 505, false)
+    defer g_base.destroy()
+    // Scenario A: Edit only LLVM 23 backend lowering (505 -> 599)
+    let g_llvm_edit = build_mock_compiler_graph(1111, 202, 599, false)
+    defer g_llvm_edit.destroy()
+    // Scenario B: Edit Sema typechecker (202 -> 288), while module's LogicBlob stays identical!
+    let g_sema_edit = build_mock_compiler_graph(1111, 288, 505, false)
+    defer g_sema_edit.destroy()
+
+    let d_base = unwrap_pd(compute_compiler_pass_digests(g_base, 1, 2, 3, 4, 5, 77))
+    let d_llvm = unwrap_pd(compute_compiler_pass_digests(g_llvm_edit, 1, 2, 3, 4, 5, 77))
+    let d_sema = unwrap_pd(compute_compiler_pass_digests(g_sema_edit, 1, 2, 3, 4, 5, 77))
+
+    // Scenario A: 100% Sema & Native-Dbg reuse when editing LLVM 23 backend
+    assert_eq(plan_sema_action_key(10, 20, d_base), plan_sema_action_key(10, 20, d_llvm))
+    assert_eq(plan_native_dbg_action_key(88, 99, 1, d_base), plan_native_dbg_action_key(88, 99, 1, d_llvm))
+    assert_msg(plan_llvm23_rel_action_key(88, 99, 33, 2, d_base) != plan_llvm23_rel_action_key(88, 99, 33, 2, d_llvm), "LLVM 23 key updates")
+
+    // Scenario B: Sema re-runs, produces identical LogicBlob(88, 99) -> Early-Cutoff skips LLVM 23 backend!
+    let sk_old = plan_sema_action_key(10, 20, d_base)
+    let sk_new = plan_sema_action_key(10, 20, d_sema)
+    let bk_old = plan_llvm23_rel_action_key(88, 99, 33, 2, d_base)
+    let bk_new = plan_llvm23_rel_action_key(88, 99, 33, 2, d_sema)
+    assert_eq(evaluate_early_cutoff_transition(sk_old, sk_new, bk_old, bk_new), CUTOFF_SEMA_RERUN_BACKEND_SKIPPED)
+}
+
+@test("d3_misused_cache_invariant_on_codegen_emitter_rejected")
+fn d3_misused_cache_invariant_on_codegen_emitter_rejected() {
+    let g_bad = build_mock_compiler_graph(1111, 202, 505, true)
+    defer g_bad.destroy()
+    let res = compute_compiler_pass_digests(g_bad, 1, 2, 3, 4, 5, 77)
+    match res {
+        Ok(_) => assert_msg(false, "must reject @cache_invariant on codegen writer"),
+        Err(offending_id) => assert_eq(offending_id, 5),
+    }
+}

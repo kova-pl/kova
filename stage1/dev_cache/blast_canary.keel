@@ -1,0 +1,177 @@
+//! D6 (KOV-920): Compiler Blast-Radius Radar (`kova cache diff`)
+//! and Budget-Constrained 5% Background Shadow Canary Ghost-Cache Verifier.
+
+package dev_cache
+
+import pass_fingerprint
+import std.collections.{Vec}
+
+pub const PASS_BIT_PARSE: i64 = 1
+pub const PASS_BIT_SEMA: i64 = 2
+pub const PASS_BIT_COMPTIME_MIR: i64 = 4
+pub const PASS_BIT_NATIVE_DBG: i64 = 8
+pub const PASS_BIT_LLVM23_REL: i64 = 16
+
+pub const CANARY_OK_VERIFIED: i64 = 0
+pub const CANARY_YIELDED_TO_FOREGROUND: i64 = 1
+pub const CANARY_GHOST_CACHE_QUARANTINED: i64 = 2
+
+pub struct ModuleViewRecord {
+    pub module_id: i64
+    pub sema_key: i64
+    pub logic_digest: i64
+    pub obj_digest: i64
+    pub disk_delta_bytes: i64
+}
+
+pub struct BlastDiffReport {
+    pub changed_pass_mask: i64
+    pub total_modules: i64
+    pub sema_recomputed_count: i64
+    pub mir_early_cutoff_saved_count: i64
+    pub codegen_changed_count: i64
+    pub net_disk_delta_bytes: i64
+    pub changed_module_ids: Vec[i64]
+}
+
+pub fn blast_diff_report_destroy(rep: BlastDiffReport) {
+    let ids = rep.changed_module_ids
+    ids.destroy()
+}
+
+pub struct CanarySampleCandidate {
+    pub action_id: i64
+    pub cached_logic_digest: i64
+    pub cached_obj_digest: i64
+    pub clean_recomputed_logic_digest: i64
+    pub clean_recomputed_obj_digest: i64
+    pub suspected_culprit_fn_id: i64
+}
+
+pub struct CanaryBatchOutcome {
+    pub status: i64
+    pub sampled_count: i64
+    pub verified_clean_count: i64
+    pub quarantined_action_id: i64
+    pub culprit_fn_id: i64
+}
+
+@no_suspend
+pub fn diff_pass_digest_mask(old_d: PassDigest5, new_d: PassDigest5) -> i64 {
+    let mut mask: i64 = 0
+    if old_d.h_parse != new_d.h_parse { mask = mask | PASS_BIT_PARSE }
+    if old_d.h_sema != new_d.h_sema { mask = mask | PASS_BIT_SEMA }
+    if old_d.h_comptime_mir != new_d.h_comptime_mir { mask = mask | PASS_BIT_COMPTIME_MIR }
+    if old_d.h_native_dbg != new_d.h_native_dbg { mask = mask | PASS_BIT_NATIVE_DBG }
+    if old_d.h_llvm23_rel != new_d.h_llvm23_rel { mask = mask | PASS_BIT_LLVM23_REL }
+    return mask
+}
+
+// Compute full blast-radius diff between two `.kview` module snapshots (`kova cache diff`).
+// Distinguishes "Sema recomputed, intercepted by MIR LogicBlob early-cutoff" from actual machine-code changes!
+pub fn compute_kview_blast_diff(
+    old_pass: PassDigest5,
+    new_pass: PassDigest5,
+    old_view: Vec[ModuleViewRecord],
+    new_view: Vec[ModuleViewRecord]
+) -> Result[BlastDiffReport, String] {
+    if old_view.len() != new_view.len() {
+        return Err("mismatched module count in aligned view diff")
+    }
+
+    let mask = diff_pass_digest_mask(old_pass, new_pass)
+    let changed_ids = Vec[i64].new()
+    let mut sema_recomputed: i64 = 0
+    let mut early_cutoff_saved: i64 = 0
+    let mut codegen_changed: i64 = 0
+    let mut net_disk: i64 = 0
+
+    let mut i: i64 = 0
+    while i < old_view.len() {
+        let a = old_view.index_get(i)
+        let b = new_view.index_get(i)
+        if a.sema_key != b.sema_key {
+            sema_recomputed += 1
+            if a.logic_digest == b.logic_digest && a.obj_digest == b.obj_digest {
+                early_cutoff_saved += 1
+            }
+        }
+        if a.obj_digest != b.obj_digest {
+            codegen_changed += 1
+            changed_ids.push(b.module_id)
+        }
+        net_disk += b.disk_delta_bytes
+        i += 1
+    }
+
+    return Ok(BlastDiffReport {
+        changed_pass_mask: mask,
+        total_modules: old_view.len(),
+        sema_recomputed_count: sema_recomputed,
+        mir_early_cutoff_saved_count: early_cutoff_saved,
+        codegen_changed_count: codegen_changed,
+        net_disk_delta_bytes: net_disk,
+        changed_module_ids: changed_ids,
+    })
+}
+
+// Deterministic sampling predicate (`sample_bps` in `[0..10000]`, default `500` = 5%).
+@no_suspend
+pub fn canary_should_sample_action(action_id: i64, session_seed: i64, sample_bps: i64) -> bool {
+    if sample_bps <= 0 {
+        return false
+    }
+    if sample_bps >= 10000 {
+        return true
+    }
+    let mixed = ((action_id ^ session_seed).wrapping_mul(1099511628211) >> 16) & 0x7FFFFFFF
+    return (mixed % 10000) < sample_bps
+}
+
+// Execute background shadow canary verification under `maintenance` budget class.
+// Immediately yields at safety checkpoint if `foreground_build_active` becomes true!
+pub fn run_shadow_canary_batch(
+    candidates: Vec[CanarySampleCandidate],
+    session_seed: i64,
+    sample_bps: i64,
+    foreground_build_active: bool
+) -> CanaryBatchOutcome {
+    if foreground_build_active {
+        return CanaryBatchOutcome {
+            status: CANARY_YIELDED_TO_FOREGROUND,
+            sampled_count: 0,
+            verified_clean_count: 0,
+            quarantined_action_id: -1,
+            culprit_fn_id: -1,
+        }
+    }
+
+    let mut sampled: i64 = 0
+    let mut verified: i64 = 0
+    let mut i: i64 = 0
+    while i < candidates.len() {
+        let c = candidates.index_get(i)
+        if canary_should_sample_action(c.action_id, session_seed, sample_bps) {
+            sampled += 1
+            if c.cached_logic_digest != c.clean_recomputed_logic_digest || c.cached_obj_digest != c.clean_recomputed_obj_digest {
+                return CanaryBatchOutcome {
+                    status: CANARY_GHOST_CACHE_QUARANTINED,
+                    sampled_count: sampled,
+                    verified_clean_count: verified,
+                    quarantined_action_id: c.action_id,
+                    culprit_fn_id: c.suspected_culprit_fn_id,
+                }
+            }
+            verified += 1
+        }
+        i += 1
+    }
+
+    return CanaryBatchOutcome {
+        status: CANARY_OK_VERIFIED,
+        sampled_count: sampled,
+        verified_clean_count: verified,
+        quarantined_action_id: -1,
+        culprit_fn_id: -1,
+    }
+}

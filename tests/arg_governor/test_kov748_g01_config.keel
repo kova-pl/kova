@@ -1,0 +1,120 @@
+//! KOV-748 (G01) Unit Tests: 0.5 CPU / 2GiB Small Domain, Project Escalation Rejection,
+//! Binary Units, Longest-Prefix Test Matching, Workspace Group Isolation & Atomic Hot-Reload.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import std.collections.{Vec}
+
+@test("g01_small_fractional_domain_monotonic_intersection_and_atomic_hot_reload")
+fn g01_small_fractional_domain_monotonic_intersection_and_atomic_hot_reload() {
+    assert_eq(g01_parse_binary_bytes(2, "GiB"), 2147483648)
+    assert_eq(g01_parse_binary_bytes(2, "GB"), -1)
+
+    let base_user = UserGlobalPolicyInput {
+        schema_version: 1,
+        root_mode: GOV_MODE_ADAPTIVE,
+        profile: PROF_THROUGHPUT,
+        has_custom_target_util: false,
+        custom_target_util_milli: 0,
+        user_max_cpu_milli: 0,
+        user_reserve_bytes: 0,
+        user_soft_ceiling_bytes: 0,
+        cpu_enforcement: ENFORCE_BEST_EFFORT,
+        mem_enforcement: ENFORCE_BEST_EFFORT,
+        prefer_running: true,
+    }
+    let sess = ProjectAndSessionInput {
+        project_max_cpu_milli: 0,
+        project_max_mem_bytes: 0,
+        project_attempted_root_escalation: false,
+        project_attempted_custom_endpoint: false,
+        session_req_mode: REQ_MODE_ADAPTIVE,
+        cli_jobs: 0,
+        outer_jobserver_cpu_milli: 0,
+    }
+
+    // 0.5 CPU (500m) + 2 GiB small container domain: root target = 0.80 -> 400m (0.4 CPU), zero 1-core floor!
+    let two_gib = g01_parse_binary_bytes(2, "GiB")
+    let eff_small = g01_synthesize_effective_policy(500, two_gib, false, false, base_user, sess, 1)
+    assert_eq(eff_small.status, CFG_OK)
+    assert_eq(eff_small.root_target_util_milli, 800)
+    assert_eq(eff_small.effective_root_cpu_milli, 400)
+    assert_eq(
+        g01_classify_profile_feasibility(2000, 1048576, eff_small.effective_root_cpu_milli, eff_small.effective_mem_ceiling_bytes, 400, 104857600),
+        ADMIT_REQUEST_TOO_LARGE
+    )
+    assert_eq(
+        g01_classify_profile_feasibility(400, 1048576, eff_small.effective_root_cpu_milli, eff_small.effective_mem_ceiling_bytes, 100, 104857600),
+        ADMIT_RESOURCE_WAIT
+    )
+
+    // Reject root `fixed` mode and reject `required` CPU cap on macOS (`platform_supports_hard_cpu_cap = false`)
+    let mut bad_fixed = base_user
+    bad_fixed.root_mode = GOV_MODE_INVALID_ROOT_FIXED
+    let rej_fixed = g01_synthesize_effective_policy(8000, two_gib, false, false, bad_fixed, sess, 2)
+    assert_eq(rej_fixed.status, CFG_ERR_ROOT_FIXED_FORBIDDEN)
+
+    let mut req_cap = base_user
+    req_cap.cpu_enforcement = ENFORCE_REQUIRED
+    let rej_cap = g01_synthesize_effective_policy(8000, two_gib, false, false, req_cap, sess, 2)
+    assert_eq(rej_cap.status, CFG_ERR_REQUIRED_ENFORCEMENT_UNSUPPORTED)
+
+    // Reject project escalation attempt; failed hot-reload preserves generation 1 untouched!
+    let mut esc_sess = sess
+    esc_sess.project_attempted_root_escalation = true
+    let rej_esc = g01_synthesize_effective_policy(8000, two_gib, false, false, base_user, esc_sess, 2)
+    assert_eq(rej_esc.status, CFG_ERR_PROJECT_ESCALATION_REJECTED)
+    let after_failed_reload = g01_atomic_hot_reload(eff_small, rej_esc)
+    assert_eq(after_failed_reload.policy_generation, 1)
+    assert_eq(after_failed_reload.effective_root_cpu_milli, 400)
+
+    // Valid hot-reload bumps generation atomically to 2
+    let mut tighter_sess = sess
+    tighter_sess.cli_jobs = 2
+    let valid_cand = g01_synthesize_effective_policy(8000, two_gib * 8, false, false, base_user, tighter_sess, 2)
+    let reloaded = g01_atomic_hot_reload(eff_small, valid_cand)
+    assert_eq(reloaded.policy_generation, 2)
+    assert_eq(reloaded.effective_root_cpu_milli, 6400)
+    assert_eq(reloaded.effective_session_cpu_milli, 2000)
+    assert_eq(reloaded.cpu_winning_source, SRC_SESSION_CLI)
+}
+
+@test("g01_longest_prefix_test_matching_and_workspace_group_isolation")
+fn g01_longest_prefix_test_matching_and_workspace_group_isolation() {
+    let rules = Vec[TestResourceRule].new()
+    rules.push(TestResourceRule {
+        name_prefix: "db::",
+        workspace_id: 1,
+        raw_group_tag: 7,
+        global_external_registered: false,
+        cpu_milli: 1000,
+        mem_bytes: 268435456,
+    })
+    rules.push(TestResourceRule {
+        name_prefix: "db::migration::heavy",
+        workspace_id: 1,
+        raw_group_tag: 7,
+        global_external_registered: false,
+        cpu_milli: 4000,
+        mem_bytes: 1073741824,
+    })
+
+    let idx = g01_match_test_rule_longest_prefix(rules, "db::migration::heavy_v2")
+    assert_eq(idx, 1)
+
+    let ws1_lock = g01_derive_scoped_group_lock_id(rules.index_get(0))
+    let ws2_rule = TestResourceRule {
+        name_prefix: "db::",
+        workspace_id: 2,
+        raw_group_tag: 7,
+        global_external_registered: false,
+        cpu_milli: 1000,
+        mem_bytes: 268435456,
+    }
+    let ws2_lock = g01_derive_scoped_group_lock_id(ws2_rule)
+    assert(ws1_lock != ws2_lock)
+
+    rules.destroy()
+}
