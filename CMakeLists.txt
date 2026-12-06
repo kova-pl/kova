@@ -944,17 +944,71 @@ if(TARGET keel_llvm_bridge)
     keel_apply_rpath(keelc_llvm_bridge_abi_tests)
     set(_keel_llvm_bridge_test_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm bridge ABI outputs")
     file(MAKE_DIRECTORY "${_keel_llvm_bridge_test_dir}")
-    set(_keel_bridge_wasm64_ir "${_keel_llvm_bridge_test_dir}/wasm64 input.ll")
-    set(_keel_bridge_wasm64_bitcode "${_keel_llvm_bridge_test_dir}/wasm64 input.bc")
-    file(GENERATE OUTPUT "${_keel_bridge_wasm64_ir}" CONTENT
-        "target datalayout = \"e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm64-unknown-unknown\"\ndefine i32 @main() { ret i32 0 }\n")
-    add_custom_command(OUTPUT "${_keel_bridge_wasm64_bitcode}"
-        COMMAND "${LLVM_TOOLS_BINARY_DIR}/llvm-as${CMAKE_EXECUTABLE_SUFFIX}"
-            "${_keel_bridge_wasm64_ir}" -o "${_keel_bridge_wasm64_bitcode}"
-        DEPENDS "${_keel_bridge_wasm64_ir}"
-        VERBATIM)
-    add_custom_target(keel_llvm_bridge_test_bitcode DEPENDS "${_keel_bridge_wasm64_bitcode}")
-    add_dependencies(keelc_llvm_bridge_abi_tests keel_llvm_bridge_test_bitcode)
+    if("WebAssembly" IN_LIST LLVM_TARGETS_TO_BUILD)
+        target_compile_definitions(keelc_llvm_bridge_abi_tests PRIVATE KEEL_LLVM_BRIDGE_TEST_WASM)
+        set(_keel_bridge_wasm64_ir "${_keel_llvm_bridge_test_dir}/wasm64 input.ll")
+        set(_keel_bridge_wasm64_bitcode "${_keel_llvm_bridge_test_dir}/wasm64 input.bc")
+        file(GENERATE OUTPUT "${_keel_bridge_wasm64_ir}" CONTENT
+            "target datalayout = \"e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm64-unknown-unknown\"\ndefine i32 @main() { ret i32 0 }\n")
+        # LLVM SDKs can provide the assembler libraries without shipping llvm-as.
+        set(_keel_bridge_fixture_source "${CMAKE_CURRENT_BINARY_DIR}/llvm_bridge_fixture.cpp")
+        file(GENERATE OUTPUT "${_keel_bridge_fixture_source}" CONTENT [=[
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/ToolOutputFile.h>
+
+int main(int argc, char** argv) {
+    if (argc != 3) return 2;
+    llvm::LLVMContext context;
+    llvm::SMDiagnostic diagnostic;
+    auto module = llvm::parseAssemblyFile(argv[1], diagnostic, context);
+    if (!module) {
+        diagnostic.print(argv[0], llvm::errs());
+        return 1;
+    }
+    if (llvm::verifyModule(*module, &llvm::errs())) return 1;
+    std::error_code error;
+    llvm::ToolOutputFile output(argv[2], error, llvm::sys::fs::OF_None);
+    if (error) {
+        llvm::errs() << error.message() << '\n';
+        return 1;
+    }
+    llvm::WriteBitcodeToFile(*module, output.os());
+    output.os().close();
+    if (output.os().has_error()) {
+        llvm::errs() << output.os().error().message() << '\n';
+        output.os().clear_error();
+        return 1;
+    }
+    output.keep();
+    return 0;
+}
+]=])
+        add_executable(keel_llvm_bridge_fixture "${_keel_bridge_fixture_source}")
+        target_include_directories(keel_llvm_bridge_fixture SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+        target_compile_definitions(keel_llvm_bridge_fixture PRIVATE ${LLVM_DEFINITIONS_LIST})
+        if(_keel_lld_is_shared)
+            target_link_libraries(keel_llvm_bridge_fixture PRIVATE ${_keel_llvm_link_libs})
+        elseif(KEEL_LINK_LLVM_DYLIB AND NOT WIN32)
+            target_link_libraries(keel_llvm_bridge_fixture PRIVATE ${keel_llvm_libs})
+        else()
+            llvm_map_components_to_libnames(_keel_bridge_fixture_libs asmparser bitwriter)
+            target_link_libraries(keel_llvm_bridge_fixture PRIVATE ${_keel_bridge_fixture_libs})
+        endif()
+        keel_enable_warnings(keel_llvm_bridge_fixture)
+        keel_apply_rpath(keel_llvm_bridge_fixture)
+        add_custom_command(OUTPUT "${_keel_bridge_wasm64_bitcode}"
+            COMMAND keel_llvm_bridge_fixture "${_keel_bridge_wasm64_ir}" "${_keel_bridge_wasm64_bitcode}"
+            DEPENDS keel_llvm_bridge_fixture "${_keel_bridge_wasm64_ir}"
+            VERBATIM)
+        add_custom_target(keel_llvm_bridge_test_bitcode DEPENDS "${_keel_bridge_wasm64_bitcode}")
+        add_dependencies(keelc_llvm_bridge_abi_tests keel_llvm_bridge_test_bitcode)
+    endif()
     if("X86" IN_LIST LLVM_TARGETS_TO_BUILD)
         target_compile_definitions(keelc_llvm_bridge_abi_tests PRIVATE KEEL_LLVM_BRIDGE_TEST_X86)
     endif()

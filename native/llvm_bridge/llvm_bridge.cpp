@@ -443,10 +443,7 @@ Status emit_object(keel_llvm_bridge_cgu& cgu, const char* path, const char* dwo_
 #ifndef KEEL_LLVM_BRIDGE_WORKER_MAIN
 
 bool one_of(llvm::StringRef arg, std::initializer_list<llvm::StringRef> options) {
-    for (const auto option : options)
-        if (arg == option)
-            return true;
-    return false;
+    return llvm::is_contained(options, arg);
 }
 
 bool overrides_link_selection(llvm::StringRef arg, lld::Flavor flavor,
@@ -487,13 +484,15 @@ bool overrides_link_selection(llvm::StringRef arg, lld::Flavor flavor,
     // GNU-style drivers accept both single- and double-dash long options.
     const auto name = spelling.split('=').first;
     const auto plugin_mode = spelling.consume_front("plugin-opt=") ? spelling.split('=').first : "";
+    // LLD's ELF parser recognizes this long option before trying the joined -o form.
+    const bool joined_output = option.starts_with("-o") &&
+                               !(flavor == lld::Gnu && name == "orphan-handling");
     return one_of(name, {"output", "oformat", "shared", "Bshareable", "r", "relocatable",
                             "m", "EB", "EL", "lto-emit-asm", "lto-emit-llvm", "thinlto-index-only", "V", "v"}) ||
            one_of(plugin_mode, {"emit-asm", "emit-llvm", "thinlto-index-only"}) ||
            (kind != KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE &&
             one_of(name, {"pic-executable", "pie", "no-pie"})) ||
-           (option.starts_with("-m") && !option.starts_with("-mllvm")) ||
-           (option.starts_with("-o") && !option.starts_with("-opt-remarks"));
+           (option.starts_with("-m") && !option.starts_with("-mllvm")) || joined_output;
 }
 
 std::string linker_path(llvm::StringRef path) {

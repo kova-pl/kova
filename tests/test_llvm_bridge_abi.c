@@ -116,6 +116,7 @@ static void test_x86_target(void)
 }
 #endif
 
+#ifdef KEEL_LLVM_BRIDGE_TEST_WASM
 static void test_fatal_emission(const char *directory)
 {
     const char ir[] = "declare void @llvm.x86.sse2.pause()\n"
@@ -133,6 +134,7 @@ static void test_fatal_emission(const char *directory)
     keel_llvm_bridge_cgu_destroy(cgu);
     (void)remove(object);
 }
+#endif
 
 static void test_lifecycle(const char *directory)
 {
@@ -188,6 +190,10 @@ static void test_lifecycle(const char *directory)
     STATUS(keel_llvm_bridge_cgu_create(&options, &out, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
     options.target.triple = "wasm32-unknown-unknown";
     STATUS(keel_llvm_bridge_cgu_create(&options, &out, &error), KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET);
+#ifndef KEEL_LLVM_BRIDGE_TEST_WASM
+    options.target.kind = KEEL_LLVM_BRIDGE_WASM32;
+    STATUS(keel_llvm_bridge_cgu_create(&options, &out, &error), KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET);
+#endif
     options.target.kind = KEEL_LLVM_BRIDGE_NATIVE;
     options.target.triple = "aarch64-apple-darwin";
     options.split_dwarf_name = "unsupported.dwo";
@@ -255,9 +261,7 @@ static void test_lifecycle(const char *directory)
 #endif
 }
 
-static void test_fatal_link(const char *directory, const char *wasm64_bitcode);
-
-static void test_native(const char *directory, const char *sdk, const char *wasm64_bitcode)
+static void test_native(const char *directory, const char *sdk)
 {
     keel_llvm_bridge_cgu_options options = native_options();
     keel_llvm_bridge_cgu *cgu = create(&options);
@@ -307,10 +311,12 @@ static void test_native(const char *directory, const char *sdk, const char *wasm
 #else
     args[1] = "-e";
     args[2] = "main";
-    link.argument_count = 3;
+    args[3] = "-orphan-handling-backup";
+    link.argument_count = 4;
+    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    args[3] = "-orphan-handling=error";
 #endif
     (void)sdk;
-    test_fatal_link(directory, wasm64_bitcode);
     STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_OK);
     CHECK(remove(output) == 0);
 
@@ -417,6 +423,9 @@ static void test_split_dwarf(const char *directory, keel_llvm_bridge_target targ
     keel_llvm_bridge_cgu_destroy(cgu);
 }
 
+#ifdef KEEL_LLVM_BRIDGE_TEST_WASM
+static void test_fatal_link(const char *directory, const char *wasm64_bitcode);
+
 static void test_wasm(const char *directory, keel_llvm_bridge_target_kind target,
                       const char *wasm64_bitcode)
 {
@@ -494,11 +503,12 @@ static void test_fatal_link(const char *directory, const char *wasm64_bitcode)
     CHECK(strstr(error.message, "wasm64") != NULL);
     (void)remove(output);
 }
+#endif
 
 static void test_link_validation(void)
 {
     const char *forbidden[] = {
-        "-o", "-oother.wasm", "--output=other.wasm", "-mwasm64",
+        "-o", "-oother.wasm", "--output=other.wasm", "-orphan-handling=error", "-mwasm64",
         "--shared", "-relocatable", "@override.rsp", "--flavor=gnu", "--version", "-v",
         "--lto-emit-llvm", "--thinlto-index-only"
     };
@@ -547,7 +557,7 @@ static void test_link_validation(void)
 #endif
 }
 
-#ifndef _WIN32
+#if defined(KEEL_LLVM_BRIDGE_TEST_WASM) && !defined(_WIN32)
 static void test_worker_launch_fallback(const char *directory)
 {
     const keel_llvm_bridge_cgu_options options = {
@@ -593,8 +603,10 @@ int main(int argc, char **argv)
         {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-unknown-linux-gnu"},
         {KEEL_LLVM_BRIDGE_NATIVE, "x86_64-pc-windows-msvc"},
 #endif
+#ifdef KEEL_LLVM_BRIDGE_TEST_WASM
         {KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"},
         {KEEL_LLVM_BRIDGE_WASM64, "wasm64-unknown-unknown"},
+#endif
     };
     size_t i;
 
@@ -603,17 +615,22 @@ int main(int argc, char **argv)
     test_x86_target();
 #endif
     test_lifecycle(argv[1]);
+#ifdef KEEL_LLVM_BRIDGE_TEST_WASM
     test_fatal_emission(argv[1]);
-    test_native(argv[1], argc == 4 ? argv[3] : NULL, argv[2]);
+    test_fatal_link(argv[1], argv[2]);
+#endif
+    test_native(argv[1], argc == 4 ? argv[3] : NULL);
     for (i = 0; i < sizeof(split_targets) / sizeof(split_targets[0]); ++i)
         test_split_dwarf(argv[1], split_targets[i]);
+#ifdef KEEL_LLVM_BRIDGE_TEST_WASM
     test_wasm(argv[1], KEEL_LLVM_BRIDGE_WASM32, argv[2]);
     test_wasm(argv[1], KEEL_LLVM_BRIDGE_WASM64, argv[2]);
+#endif
 #ifdef KEEL_LLVM_BRIDGE_TEST_X86
     test_x86_target();
 #endif
     test_link_validation();
-#ifndef _WIN32
+#if defined(KEEL_LLVM_BRIDGE_TEST_WASM) && !defined(_WIN32)
     test_worker_launch_fallback(argv[1]);
 #endif
     return 0;
