@@ -1,0 +1,111 @@
+//! Minimal TypedHIR + ScopeTree + Place + CFG consumer fact contract and
+//! coverage/Unknown gate (KOV-324), consuming stage1/hir.keel & hir_cfg.keel
+//! without duplicating IR or exposing transient arena/slot addresses.
+
+package stage1.hir_facts
+
+import std.collections.{Vec}
+
+pub enum FactCoverageStatus {
+    CoveredExact,
+    UnknownConservative,
+}
+
+pub enum ValueTransferKind {
+    CopyScalarOrClone,
+    MoveLinearOrUnique,
+    BorrowSharedFrozen,
+    BorrowExclusiveMut,
+    StaticDirectCall,
+    UnknownIndirectOrDyn,
+}
+
+pub enum ExitEdgeKind {
+    NormalReturn,
+    ErrorReturn,
+    TrapAbort,
+    CancelledExit,
+}
+
+pub enum FactDiagCode {
+    Kfct0001UnknownConstructConservativeReject,
+    Kfct0002UseAfterFullOrPartialMove,
+    Kfct0003TransientSlotForbiddenInCasKey,
+    Kfct0004SchemaOrNegativeLookupInvalidated,
+    Kfct0005PostEffectPathSwitchForbidden,
+}
+
+pub struct StableItemIdentity {
+    pub package_path: String,
+    pub item_kind: String,
+    pub canonical_name: String,
+    pub signature_digest_hex: String,
+    pub ir_schema_version: u32 = 1,
+}
+
+pub struct StableLocalIdentity {
+    pub owner_item_key: String,
+    pub scope_ordinal: u32,
+    pub decl_ordinal: u32,
+    pub debug_name: String,
+}
+
+pub struct PlaceProjectionFact {
+    pub root_local_key: String,
+    pub field_or_index_path: Vec[String],
+    pub transfer_kind: ValueTransferKind,
+    pub is_partial_subplace: bool,
+}
+
+pub struct CleanupObligationFact {
+    pub scope_ordinal: u32,
+    pub hook_kind: String,
+    pub hook_symbol: String,
+    pub runs_on_normal: bool,
+    pub runs_on_error_or_cancel: bool,
+}
+
+pub struct TypeCapabilitySummary {
+    pub canonical_type_name: String,
+    pub owner_class: String,
+    pub is_view_slice: bool,
+    pub cleanup_policy: String,
+    pub coverage: FactCoverageStatus,
+    pub rule_source: String,
+    pub valid_scope: String,
+    pub schema_version: u32 = 1,
+    pub invalidation_edges: Vec[String],
+}
+
+pub struct FunctionFactSummary {
+    pub item: StableItemIdentity,
+    pub source_revision_sha256: String,
+    pub source_span_map_sha256: String,
+    pub negative_lookup_symbols: Vec[String],
+    pub block_count: u32,
+    pub has_diamond_merge: bool,
+    pub has_early_error_exit: bool,
+    pub has_partial_move: bool,
+    pub closure_captures: Vec[String],
+    pub cleanup_edges: Vec[CleanupObligationFact],
+    pub exit_edges: Vec[ExitEdgeKind],
+    pub coverage: FactCoverageStatus,
+    pub consumer_can_start: bool,
+    pub capability_ready_for_release: bool = false,
+}
+
+@pure
+@no_suspend
+pub fn check_capability_grant(summary: FunctionFactSummary, already_committed_effect: bool, requested_fallback_rerun: bool) -> Result[bool, FactDiagCode] {
+    if already_committed_effect && requested_fallback_rerun {
+        return Err(FactDiagCode.Kfct0005PostEffectPathSwitchForbidden)
+    }
+    let is_unknown = match summary.coverage {
+        .CoveredExact => false,
+        .UnknownConservative => true,
+    }
+    if is_unknown {
+        return Err(FactDiagCode.Kfct0001UnknownConstructConservativeReject)
+    }
+    return Ok(summary.consumer_can_start)
+}

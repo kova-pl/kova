@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Action input fingerprint, three-layer identity separation, negative-lookup
+//! invalidation, edit-race snapshot guard, and cross-worktree path contract (KOV-333).
+//! Reuses stage1 BuildDag, bmeta, and BuildCas without introducing a second CAS.
+
+package stage1.build_fingerprint
+
+import std.collections.{Vec}
+
+pub enum PathAnchorRoot {
+    WorkspaceRoot,
+    Sysroot,
+    DepPackageRoot,
+    GeneratedOutRoot,
+}
+
+pub enum B1DiagCode {
+    Kbc1001ForbiddenRawCwdInActionKey,
+    Kbc1002ForbiddenUnconditionalWorkspaceSnapshot,
+    Kbc1003UnanchoredAbsolutePath,
+    Kbc1004EditRaceTornSnapshot,
+    Kbc1005NegativeLookupShadowInvalidated,
+}
+
+pub struct B1Diagnostic {
+    pub code: B1DiagCode,
+    pub field_name: String,
+    pub message: String,
+}
+
+pub struct AnchoredPath {
+    pub root: PathAnchorRoot,
+    pub root_id: String,
+    pub rel_posix_path: String,
+}
+
+pub struct NegativeLookupProbe {
+    pub probe_anchor: AnchoredPath,
+    pub existed_at_plan: bool = false,
+}
+
+pub struct SnapshotInputDigest {
+    pub path: AnchoredPath,
+    pub content_sha256: String,
+    pub size_bytes: u64,
+    pub racily_clean_rehashed: bool = false,
+}
+
+pub struct QueryIdentity {
+    pub package_id: String,
+    pub target_triple: String,
+    pub build_profile: String,
+    pub query_kind: String,
+}
+
+pub struct ActionInputEnvelope {
+    pub schema_version: u32 = 1,
+    pub compiler_toolchain_digest: String,
+    pub target_abi_cpu_digest: String,
+    pub runtime_profile_digest: String,
+    pub effective_flags_digest: String,
+    pub checks_debug_instrument_digest: String,
+    pub codegen_generators_digest: String,
+    pub source_inputs: Vec[SnapshotInputDigest],
+    pub comptime_embedded_files: Vec[SnapshotInputDigest],
+    pub upstream_public_bmeta_digests: Vec[String],
+    pub instantiated_generics_impl_digests: Vec[String],
+    pub type_layout_alignment_digest: String,
+    pub negative_lookups: Vec[NegativeLookupProbe],
+    pub includes_raw_cwd: bool = false,
+    pub includes_unconditional_workspace_snapshot: bool = false,
+}
+
+pub struct SnapshotRaceAudit {
+    pub pre_sha256: String,
+    pub post_sha256: String,
+    pub mtime_ns: i64,
+    pub snapshot_start_ns: i64,
+    pub granularity_ns: i64 = 1000000000,
+}
+
+@pure
+@no_suspend
+pub fn validate_action_envelope(env: ActionInputEnvelope) -> Result[void, B1Diagnostic] {
+    if env.includes_raw_cwd {
+        return Err(B1Diagnostic {
+            code: B1DiagCode.Kbc1001ForbiddenRawCwdInActionKey,
+            field_name: "includes_raw_cwd",
+            message: "raw host cwd is forbidden in action_key; anchor paths to logical roots",
+        })
+    }
+    if env.includes_unconditional_workspace_snapshot {
+        return Err(B1Diagnostic {
+            code: B1DiagCode.Kbc1002ForbiddenUnconditionalWorkspaceSnapshot,
+            field_name: "includes_unconditional_workspace_snapshot",
+            message: "unconditional full-workspace snapshot ID is forbidden in action_key",
+        })
+    }
+    return Ok(void)
+}
+
+@pure
+@no_suspend
+pub fn audit_snapshot_consistency(audit: SnapshotRaceAudit) -> Result[bool, B1Diagnostic] {
+    if audit.pre_sha256 != audit.post_sha256 {
+        return Err(B1Diagnostic {
+            code: B1DiagCode.Kbc1004EditRaceTornSnapshot,
+            field_name: "post_sha256",
+            message: "concurrent file edit detected during build action; refusing to commit torn artifact to BuildCas",
+        })
+    }
+    let needs_rehash = audit.mtime_ns >= (audit.snapshot_start_ns - audit.granularity_ns)
+    return Ok(needs_rehash)
+}

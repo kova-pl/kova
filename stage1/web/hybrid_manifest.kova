@@ -1,0 +1,88 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Explicit JS/Wasm hybrid partitioning, self-describing kova-web-manifest.v1,
+//! preload tiers, no_suspend chunk guard, and verified fallback rules (KOV-699 / Web C5).
+
+package stage1.web
+
+import std.collections.{Vec}
+
+pub enum PartitionTargetKind {
+    JsCoreBoot,
+    JsInteractiveIsland,
+    WasmLazyCompute,
+}
+
+pub enum PreloadTier {
+    BootRequired,
+    InteractionDeferred,
+    ExplicitLazyCompute,
+}
+
+pub enum C5DiagCode {
+    Kwc5001NoSuspendForbidsUnpreloadedChunk,
+    Kwc5002ProfileOrAbiMismatch,
+    Kwc5003StateSchemaMismatch,
+    Kwc5004ChunkIntegrityMismatch,
+    Kwc5005BootPartitionCannotDependOnLazyWasm,
+    Kwc5006UnverifiedJsFallbackRejected,
+}
+
+pub struct C5Diagnostic {
+    pub code: C5DiagCode,
+    pub partition_id: String,
+    pub message: String,
+}
+
+pub struct HybridChunkSpec {
+    pub partition_id: String,
+    pub kind: PartitionTargetKind,
+    pub preload_tier: PreloadTier,
+    pub asset_rel_path: String,
+    pub sha256_hex: String,
+    pub size_bytes: u64,
+    pub gzip_bytes: u64,
+    pub abi_bridge_version: u32 = 1,
+    pub depends_on: Vec[String],
+    pub fallback_js_partition: String = "",
+    pub fallback_verified_equivalent: bool = false,
+}
+
+@pure
+@no_suspend
+pub fn validate_hybrid_partition_edge(
+    caller: HybridChunkSpec,
+    callee: HybridChunkSpec,
+    caller_is_no_suspend: bool,
+    callee_preloaded: bool,
+) -> Result[void, C5Diagnostic] {
+    let caller_is_boot = match caller.preload_tier {
+        PreloadTier.BootRequired => true,
+        _ => false,
+    }
+    let callee_is_wasm = match callee.kind {
+        PartitionTargetKind.WasmLazyCompute => true,
+        _ => false,
+    }
+    if caller_is_boot && callee_is_wasm {
+        return Err(C5Diagnostic {
+            code: C5DiagCode.Kwc5005BootPartitionCannotDependOnLazyWasm,
+            partition_id: caller.partition_id,
+            message: "first-screen boot JS partition must never depend on optional lazy Wasm compute chunk",
+        })
+    }
+    if caller_is_no_suspend && !callee_preloaded {
+        return Err(C5Diagnostic {
+            code: C5DiagCode.Kwc5001NoSuspendForbidsUnpreloadedChunk,
+            partition_id: callee.partition_id,
+            message: "no_suspend call path cannot trigger first-time async network chunk load; preload partition first",
+        })
+    }
+    if callee.fallback_js_partition != "" && !callee.fallback_verified_equivalent {
+        return Err(C5Diagnostic {
+            code: C5DiagCode.Kwc5006UnverifiedJsFallbackRejected,
+            partition_id: callee.partition_id,
+            message: "JS fallback chunk must pass semantic equivalence verification before manifest registration",
+        })
+    }
+    return Ok(void)
+}

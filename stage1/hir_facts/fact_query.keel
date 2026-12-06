@@ -1,0 +1,58 @@
+package keelc_stage1
+
+import hir
+import hir_cfg
+import std.collections
+
+// Read-only consumer query facade over stage1 HirModule + HirCfg (KOV-324).
+// Never mutates lexer/parser/fmt_rules and never exports raw arena slots as CAS keys.
+
+const FACT_COV_EXACT: i64 = 1
+const FACT_COV_UNKNOWN: i64 = 2
+
+struct HirFactTypeSummary {
+    type_name: String,
+    owner_mode: String,
+    is_view: bool,
+    needs_cleanup: bool,
+    coverage_tag: i64,
+}
+
+fn query_hir_type_capability(table: HirTypeTable, id: HirTypeId) -> HirFactTypeSummary {
+    let ty = hir_get_type(table, id)
+    if ty.kind == HIR_TY_DYN_TRAIT || ty.kind == HIR_TY_UNSAFE_CELL {
+        return HirFactTypeSummary {
+            type_name: ty.name,
+            owner_mode: "unknown_conservative",
+            is_view: ty.is_view,
+            needs_cleanup: true,
+            coverage_tag: FACT_COV_UNKNOWN,
+        }
+    }
+    let linear = hir_is_linear(ty)
+    let mode = if linear { "unique_or_island_owner" } else { "value_mvs_copy_or_move" }
+    return HirFactTypeSummary {
+        type_name: ty.name,
+        owner_mode: mode,
+        is_view: ty.is_view || ty.kind == HIR_TY_SLICE,
+        needs_cleanup: linear || ty.kind == HIR_TY_VEC || ty.kind == HIR_TY_STRING,
+        coverage_tag: FACT_COV_EXACT,
+    }
+}
+
+fn query_cfg_cleanup_op_count(cfg: HirCfg) -> i64 {
+    let mut total = 0
+    let mut b = 0
+    while b < cfg.blocks.len() {
+        let blk = cfg.blocks.index_get(b)
+        let mut k = 0
+        while k < blk.ops.len() {
+            if blk.ops.index_get(k).kind == HIR_CFG_CLEANUP {
+                total += 1
+            }
+            k += 1
+        }
+        b += 1
+    }
+    return total
+}

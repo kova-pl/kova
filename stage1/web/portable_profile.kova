@@ -1,0 +1,287 @@
+//! WebPortableProfile v1 contract, orthogonal RenderMode/ExecTarget matrix,
+//! shared cross-track identities, and fail-closed TypedHIR consumer gate.
+
+package stage1.web
+
+import std.collections.{Vec}
+
+pub enum RenderMode {
+    Ssg,
+    Ssr,
+    Spa,
+}
+
+pub enum ExecTarget {
+    NativeHost,
+    Wasm32Unknown,
+    JsEsm,
+}
+
+pub enum ClientSurface {
+    WebBrowser,
+    NativeDesktopOrMobile,
+}
+
+pub enum SupportTier {
+    SupportedIdentical,
+    AdapterRequired,
+    RejectedCompileTime,
+}
+
+pub enum WebDiagCode {
+    Kweb0001UnknownHirNode,
+    Kweb0002UnsafeRawPointer,
+    Kweb0003ExternCAbiInPortable,
+    Kweb0004HostFsOrProcessImport,
+    Kweb0005Utf16OrRawByteCharIndex,
+    Kweb0006RelaxedJsNumber64Drift,
+    Kweb0007UnboundedBlockingIo,
+    Kweb0008NonWebClientMustUseSpa,
+    Kweb0009RawHostObjectEscape,
+    Kweb0010MissingSharedIdentityField,
+}
+
+pub struct WebDiagnostic {
+    pub code: WebDiagCode,
+    pub symbol: String,
+    pub message: String,
+}
+
+pub struct WebSharedIdentity {
+    pub contract_version: String = "web-portable-profile.v1",
+    pub compiler_baseline_sha: String,
+    pub ui_baseline_sha: String,
+    pub build_id: String,
+    pub abi_version: u32 = 1,
+    pub state_schema_hash: String,
+    pub view_template_id: String,
+    pub route_id: String,
+    pub handler_id: String,
+    pub chunk_id: String,
+}
+
+pub struct PortableModuleFacts {
+    pub module_path: String,
+    pub client_surface: ClientSurface,
+    pub render_mode: RenderMode,
+    pub exec_target: ExecTarget,
+    pub hir_nodes: Vec[String],
+    pub imported_std_modules: Vec[String],
+    pub uses_unsafe_pointer_cast: bool = false,
+    pub uses_extern_c_abi: bool = false,
+    pub uses_relaxed_js_number64: bool = false,
+    pub uses_utf16_code_unit_index: bool = false,
+    pub uses_blocking_sync_io: bool = false,
+    pub leaks_raw_host_object: bool = false,
+    pub shared_identity: WebSharedIdentity,
+}
+
+pub struct WebPortableReceipt {
+    pub module_path: String,
+    pub profile_version: String,
+    pub render_mode: RenderMode,
+    pub exec_target: ExecTarget,
+    pub verified_node_count: i64,
+    pub adapter_module_count: i64,
+}
+
+impl RenderMode {
+@pure
+    @no_alloc
+    @no_suspend
+    pub fn wire_name(self) -> String {
+        return match self {
+            .Ssg => "ssg",
+            .Ssr => "ssr",
+            .Spa => "spa",
+        }
+    }
+}
+
+impl ExecTarget {
+@pure
+    @no_alloc
+    @no_suspend
+    pub fn wire_name(self) -> String {
+        return match self {
+            .NativeHost => "native",
+            .Wasm32Unknown => "wasm32",
+            .JsEsm => "js-esm",
+        }
+    }
+}
+
+@pure
+@no_suspend
+pub fn classify_typed_hir_node(node_kind: String, target: ExecTarget) -> SupportTier {
+    if node_kind == "ConstScalar" || node_kind == "CheckedIntArith" || node_kind == "WrappingInt64BigInt" {
+        return SupportTier.SupportedIdentical
+    }
+    if node_kind == "FloatIeee754" || node_kind == "Utf8StringOp" || node_kind == "StructEnumMvs" {
+        return SupportTier.SupportedIdentical
+    }
+    if node_kind == "ControlFlowCfg" || node_kind == "ResultMatchPropagate" || node_kind == "DeferDeterministicDrop" {
+        return SupportTier.SupportedIdentical
+    }
+    if node_kind == "ClosureValueCapture" || node_kind == "OpaqueHostCapabilityCall" || node_kind == "CancelTokenCheck" {
+        return SupportTier.SupportedIdentical
+    }
+    if node_kind == "AsyncSuspendPoint" {
+        return match target {
+            .NativeHost => SupportTier.SupportedIdentical,
+            .JsEsm => SupportTier.AdapterRequired,
+            .Wasm32Unknown => SupportTier.AdapterRequired,
+        }
+    }
+    if node_kind == "Simd128Intrinsic" {
+        return match target {
+            .NativeHost => SupportTier.SupportedIdentical,
+            .Wasm32Unknown => SupportTier.SupportedIdentical,
+            .JsEsm => SupportTier.RejectedCompileTime,
+        }
+    }
+    return SupportTier.RejectedCompileTime
+}
+
+@pure
+@no_suspend
+pub fn classify_std_import(mod_name: String) -> SupportTier {
+    if mod_name == "std.collections" || mod_name == "std.text" || mod_name == "std.unicode" {
+        return SupportTier.SupportedIdentical
+    }
+    if mod_name == "std.url" || mod_name == "std.validate" || mod_name == "std.uuid" || mod_name == "std.hash" {
+        return SupportTier.SupportedIdentical
+    }
+    if mod_name == "std.time.monotonic" || mod_name == "std.rand.seeded" || mod_name == "std.web.host" {
+        return SupportTier.AdapterRequired
+    }
+    return SupportTier.RejectedCompileTime
+}
+
+pub fn validate_portable_module(facts: PortableModuleFacts) -> Result[WebPortableReceipt, WebDiagnostic] {
+    let non_web = match facts.client_surface {
+        .WebBrowser => false,
+        .NativeDesktopOrMobile => true,
+    }
+    if non_web {
+        let is_spa = match facts.render_mode {
+            .Spa => true,
+            .Ssg => false,
+            .Ssr => false,
+        }
+        if !is_spa {
+            return Err(WebDiagnostic {
+                code: WebDiagCode.Kweb0008NonWebClientMustUseSpa,
+                symbol: facts.module_path,
+                message: "non-Web clients must use RenderMode.Spa; SSG/SSR apply only to Web document delivery",
+            })
+        }
+    }
+
+    if facts.shared_identity.build_id == "" || facts.shared_identity.state_schema_hash == "" || facts.shared_identity.route_id == "" {
+        return Err(WebDiagnostic {
+            code: WebDiagCode.Kweb0010MissingSharedIdentityField,
+            symbol: facts.module_path,
+            message: "WebSharedIdentity requires non-empty build_id, state_schema_hash, and route_id",
+        })
+    }
+
+    if facts.uses_unsafe_pointer_cast {
+        return Err(WebDiagnostic {
+            code: WebDiagCode.Kweb0002UnsafeRawPointer,
+            symbol: facts.module_path,
+            message: "raw pointer casts and native memory layout assumptions are forbidden in WebPortableProfile",
+        })
+    }
+    if facts.uses_extern_c_abi {
+        return Err(WebDiagnostic {
+            code: WebDiagCode.Kweb0003ExternCAbiInPortable,
+            symbol: facts.module_path,
+            message: "extern C ABI symbols are forbidden in portable modules; route host calls through typed capability adapters",
+        })
+    }
+    if facts.uses_utf16_code_unit_index {
+        return Err(WebDiagnostic {
+            code: WebDiagCode.Kweb0005Utf16OrRawByteCharIndex,
+            symbol: facts.module_path,
+            message: "UTF-16 code-unit indexing is rejected; strings preserve UTF-8 byte/scalar semantics across JS and Wasm",
+        })
+    }
+    if facts.uses_relaxed_js_number64 {
+        return Err(WebDiagnostic {
+            code: WebDiagCode.Kweb0006RelaxedJsNumber64Drift,
+            symbol: facts.module_path,
+            message: "RelaxedJsProfile 53-bit integer approximation is retired; i64/u64 must preserve exact 64-bit semantics",
+        })
+    }
+    if facts.uses_blocking_sync_io {
+        return Err(WebDiagnostic {
+            code: WebDiagCode.Kweb0007UnboundedBlockingIo,
+            symbol: facts.module_path,
+            message: "unbounded blocking I/O is forbidden on Web main thread and portable shared views",
+        })
+    }
+    if facts.leaks_raw_host_object {
+        return Err(WebDiagnostic {
+            code: WebDiagCode.Kweb0009RawHostObjectEscape,
+            symbol: facts.module_path,
+            message: "DOM/JS host objects must stay behind opaque HostRef handles with explicit disposal",
+        })
+    }
+
+    let mut idx = 0
+    while idx < facts.hir_nodes.len() {
+        let node = facts.hir_nodes.index_get(idx)
+        let tier = classify_typed_hir_node(node, facts.exec_target)
+        let rejected = match tier {
+            .RejectedCompileTime => true,
+            .SupportedIdentical => false,
+            .AdapterRequired => false,
+        }
+        if rejected {
+            return Err(WebDiagnostic {
+                code: WebDiagCode.Kweb0001UnknownHirNode,
+                symbol: node,
+                message: "TypedHIR node is unsupported or unknown under WebPortableProfile fail-closed gate",
+            })
+        }
+        idx += 1
+    }
+
+    let mut adapter_count = 0
+    let mut m_idx = 0
+    while m_idx < facts.imported_std_modules.len() {
+        let mod_name = facts.imported_std_modules.index_get(m_idx)
+        let mod_tier = classify_std_import(mod_name)
+        let mod_rejected = match mod_tier {
+            .RejectedCompileTime => true,
+            .SupportedIdentical => false,
+            .AdapterRequired => false,
+        }
+        if mod_rejected {
+            return Err(WebDiagnostic {
+                code: WebDiagCode.Kweb0004HostFsOrProcessImport,
+                symbol: mod_name,
+                message: "host OS/filesystem/process std module cannot be imported inside WebPortableProfile",
+            })
+        }
+        let needs_adapter = match mod_tier {
+            .AdapterRequired => true,
+            .SupportedIdentical => false,
+            .RejectedCompileTime => false,
+        }
+        if needs_adapter {
+            adapter_count += 1
+        }
+        m_idx += 1
+    }
+
+    return Ok(WebPortableReceipt {
+        module_path: facts.module_path,
+        profile_version: facts.shared_identity.contract_version,
+        render_mode: facts.render_mode,
+        exec_target: facts.exec_target,
+        verified_node_count: facts.hir_nodes.len(),
+        adapter_module_count: adapter_count,
+    })
+}
