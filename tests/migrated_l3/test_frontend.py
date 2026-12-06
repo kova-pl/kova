@@ -541,7 +541,8 @@ fn receive(channel: i64) -> i64 {
         source = (
             "\npub const ID: Key[i64] = Key[i64] {}\n"
             "let OTHER: Key[i64] = Key[i64] {}\n"
-            "@unique struct Token { id: i64 }\n"
+            "@unique\n"
+            "struct Token { id: i64 }\n"
             "@domain_entry\n"
             "fn entry(mgr: ArenaMgr, f: @pure @no_alloc @no_suspend fn(ref Token) -> i64) -> ref Token {\n"
             "    return new(mgr) Token { id: 1 }\n"
