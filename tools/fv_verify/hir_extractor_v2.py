@@ -1,6 +1,13 @@
 #!/usr/bin/env python3
-"""FV-F5 (KOV-864) expanded real-source extractor covering S0 scalar/branch, S1 structured while+field/index loops,
-and S2 cleanup loops directly from stage1/hir_modal.keel and stage1/hir_cfg.keel.
+"""FV-F5 (KOV-864) & CPA-C9 (KOV-888) real-source extractor from stage1/*.keel.
+
+Supports:
+  - S0_SCALAR_ENUM
+  - S1_SEQ_LOOP
+  - S2_LOCAL_STATE_CLEANUP
+  - S3_RECURSIVE_TYPE_GRAPH (enabled via `enable_s3_type_graph=True` / `extract_stage1_unit_v3`
+    for `hir_modal_type_facts` & `hir_modal_field_facts` with DFS `visiting` cycle guard)
+  - Explicit UNSUPPORTED fallback for unmodeled general heap/multi-pass functions.
 """
 
 from __future__ import annotations
@@ -10,7 +17,6 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
 
 
 @dataclass(frozen=True)
@@ -20,7 +26,7 @@ class ExtractedUnitV2:
     line_start: int
     line_end: int
     source_sha256: str
-    profile: str  # "S0_SCALAR_ENUM" | "S1_SEQ_LOOP" | "S2_LOCAL_STATE_CLEANUP" | "UNSUPPORTED"
+    profile: str
     modeled_constructs: tuple[str, ...]
     external_call_deps: tuple[str, ...]
     unmodeled_constructs: tuple[str, ...]
@@ -64,8 +70,14 @@ def _extract_fn_lines(source_text: str, symbol: str) -> tuple[int, int, list[str
     return start + 1, end + 1, lines[start + 1 : end]
 
 
-def extract_stage1_unit_v2(repo_root: Path, rel_path: str, symbol: str) -> ExtractedUnitV2:
-    """Extract S0/S1/S2 verification IR and explicit coverage ledger from real stage1/*.keel source."""
+def extract_stage1_unit_v2(
+    repo_root: Path,
+    rel_path: str,
+    symbol: str,
+    *,
+    enable_s3_type_graph: bool = False,
+) -> ExtractedUnitV2:
+    """Extract S0/S1/S2 (and optional S3 type-graph) verification IR from real stage1/*.keel source."""
     full = repo_root / rel_path
     raw_bytes = full.read_bytes()
     sha = hashlib.sha256(raw_bytes).hexdigest()
@@ -78,6 +90,7 @@ def extract_stage1_unit_v2(repo_root: Path, rel_path: str, symbol: str) -> Extra
     has_loop = False
     has_field_index = False
     has_cleanup_op = False
+    has_recursive_type_graph = False
 
     for raw in body:
         line = raw.strip()
@@ -86,7 +99,7 @@ def extract_stage1_unit_v2(repo_root: Path, rel_path: str, symbol: str) -> Extra
         if line.startswith("while "):
             has_loop = True
             modeled.append("structured_while")
-            if ".index_get(" in line or ".slot" in line:
+            if ".index_get(" in line or ".slot" in line or ".len(" in line:
                 has_field_index = True
                 modeled.append("field_or_index_guard")
             obligations.extend(["loop_init", "loop_preserve", "loop_exit", "loop_safety", "loop_decreases"])
@@ -95,23 +108,34 @@ def extract_stage1_unit_v2(repo_root: Path, rel_path: str, symbol: str) -> Extra
             if ".index_get(" in line or ".slot" in line or ".parent" in line:
                 has_field_index = True
                 modeled.append("field_or_index_read")
+            if "ivec_get(visiting," in line and enable_s3_type_graph:
+                has_recursive_type_graph = True
+                modeled.append("dfs_visiting_cycle_guard")
             if "HIR_STMT_ERRDEFER" in line or "HIR_STMT_DEFER" in line or "HIR_STMT_USING" in line:
                 has_cleanup_op = True
                 modeled.append("cleanup_kind_dispatch")
-        elif "index_get(" in line and "=" in line:
+        elif "index_get(" in line and "=" in line and "hir_modal_field_facts" not in line and "hir_modal_type_facts" not in line:
             has_field_index = True
             modeled.append("loop_cursor_update_via_index")
-        elif re.match(r"^[a-z_][a-z0-9_.]*\s*=", line):
+        elif re.match(r"^[a-z_][a-z0-9_.]*\s*\+?=", line):
             if "hir_cfg_body(" in line or "hir_cfg_open(" in line:
                 ext_deps.append("hir_cfg_body_summary")
                 has_cleanup_op = True
             elif "hir_modal_type_facts(" in line or "hir_modal_field_facts(" in line:
-                unmodeled.append(f"recursive_graph_walk:{line[:40]}")
+                if enable_s3_type_graph:
+                    has_recursive_type_graph = True
+                    modeled.append("mutual_recursive_type_graph_join")
+                    ext_deps.append("type_graph_dfs_summary")
+                else:
+                    unmodeled.append(f"recursive_graph_walk:{line[:40]}")
             else:
                 modeled.append("local_assign")
         elif line.startswith("hir_cfg_op(") or line.startswith("hir_cfg_goto(") or line.startswith("hir_cfg_term(") or line.startswith("hir_cfg_edge("):
             has_cleanup_op = True
             modeled.append("cfg_cleanup_emit")
+        elif line.startswith("ivec_set(visiting,") and enable_s3_type_graph:
+            has_recursive_type_graph = True
+            modeled.append("dfs_visiting_mark_unmark")
         elif line.startswith("ivec_set("):
             unmodeled.append(f"mutable_host_vec_mutation:{line[:40]}")
         elif line.startswith("kind:") or line.startswith("HirCfg"):
@@ -119,7 +143,6 @@ def extract_stage1_unit_v2(repo_root: Path, rel_path: str, symbol: str) -> Extra
         elif line.startswith("} else"):
             modeled.append("else_branch")
         else:
-            # Multi-line continuation of boolean exprs or struct args
             if any(tok in line for tok in ("actual ==", "expected ==", "HIR_", "||", "&&", "pos:", "stmt:", "binding:")):
                 modeled.append("expr_continuation")
             else:
@@ -129,10 +152,21 @@ def extract_stage1_unit_v2(repo_root: Path, rel_path: str, symbol: str) -> Extra
         obligations.append("fn_postcondition_exact")
     if has_cleanup_op:
         obligations.append("cleanup_trace_lifo_and_errdefer_filter")
+    if has_recursive_type_graph:
+        obligations.extend(
+            [
+                "dfs_unvisited_measure_decreases",
+                "visiting_cycle_returns_opaque",
+                "visiting_restored_on_exit",
+                "bitmask_join_monotone",
+            ]
+        )
 
     complete = len(unmodeled) == 0
     if not complete:
         profile = "UNSUPPORTED"
+    elif has_recursive_type_graph:
+        profile = "S3_RECURSIVE_TYPE_GRAPH"
     elif has_cleanup_op:
         profile = "S2_LOCAL_STATE_CLEANUP"
     elif has_loop or has_field_index:
@@ -153,3 +187,8 @@ def extract_stage1_unit_v2(repo_root: Path, rel_path: str, symbol: str) -> Extra
         coverage_complete=complete,
         vc_obligations=tuple(dict.fromkeys(obligations)),
     )
+
+
+def extract_stage1_unit_v3(repo_root: Path, rel_path: str, symbol: str) -> ExtractedUnitV2:
+    """S3-enabled stage1 real-source extractor covering recursive type-graph modal facts."""
+    return extract_stage1_unit_v2(repo_root, rel_path, symbol, enable_s3_type_graph=True)
