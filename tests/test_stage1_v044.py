@@ -54,6 +54,9 @@ def compiler_fixture(compiler, build, work, name):
     else:
         args = ["test", entry, "--opt=0", *backend_libraries(response)]
         if name == "diag_type_name_stdin_test.keel":
+            (stage1 / "diag_stdin_dep.keel").write_text(
+                "package diag_stdin_dep\npub fn value() -> i64 { return 42 }\n", encoding="utf-8"
+            )
             payload = "package stdin\r\nfn main() -> void {}\n// 中文\n".encode()
             invoke(compiler, args, stage1, source=payload,
                    env={**env, "KEEL_TEST_PIPED_STDIN": "text"})
