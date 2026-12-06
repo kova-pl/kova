@@ -31,3 +31,11 @@
 
 - **两层寿命分离 + `B_scc_code_unit_rc`（按 `CodeUnit`/SCC 引用计数）：`adopted`（采纳）**——在重叠后台任务场景下，任务仅钉住其调用的单个 worker SCC，避免把同一历史代际中已被替换的数十个 UI `@view` 代码块连带滞留（峰值代码驻留降低 `-60.98%`，超过 `-30%` 预注册门槛，且簿记开销亚毫秒级）。
 - **`C_global_quiescent_gc_only`：`rejected`（否决）**——只要存在常驻流式后台任务就无法触发全局静默，导致旧代代码持续堆积。
+
+## 4. r2 零 C++ (`lifetime_scc_kernel.keel`) 与菱形 SCC 传递保活增量夹具验证
+
+在 `r2` 增量夹具中，我们新增纯 Kovar 内核 `research/h04_state_code_lifetime/lifetime_scc_kernel.keel`，并在 `two_layer_lifetime_verifier.py` 中补充 **4 节点菱形 SCC 依赖图（`SCC_0 -> {SCC_1, SCC_2} -> SCC_3`）跨代闭包迁移与异常析构展开证明**（`r2_diamond_scc_closure_chain_proof.proof_passed = true`：当迁移闭包持有 `SCC_1` 时，共享叶节点 `SCC_3` 被传递钉住防止 UAF，而未被引用的根 `SCC_0` 与旁路分支 `SCC_2` 在旧视图归零后立即卸载），并完成 `pilot-20261206-r2`（`n=8` 配对事件/负载）与 `confirm-20261206-r2`（`n=30` 配对事件/负载）：
+
+- **`H04-bg-tasks-plus-120reloads`（`B_scc_code_unit_rc vs A_epoch_bundle_rc`）**：
+  - `simultaneous_tree_peak_rss_kib` 中位相对变化：**`-61.31%`**（95% CI `[-61.9253%, -61.0902%]`）；
+  - `wall_ms` 中位相对变化：**`-1.90%`**（亚毫秒级引用计数簿记）。
