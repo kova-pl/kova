@@ -1,0 +1,68 @@
+//! KOV-755 (G08) Unit Tests: Atomic Group+CPU Co-Admission, Queue Wait Excluded from Exec Timeout,
+//! Unrun Command Deadline Diagnostic & Internal Thread Overrun Debt.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g04_whole_profile_ledger
+import g08_test_runner_adapter
+import std.collections.{Vec}
+
+test "g08_coadmission_never_grabs_group_lock_without_cpu_and_separates_queue_wait_from_timeout" {
+    let ledger_short_cpu = SixFigureLedger {
+        capacity_cpu_milli: 8000,
+        desired_cpu_milli: 4000,
+        committed_cpu_milli: 3000,
+        measured_cpu_milli: 3000,
+        draining_cpu_milli: 0,
+        quarantined_cpu_milli: 0,
+        observed_overrun_debt_cpu_milli: 0,
+        capacity_mem_bytes: 8589934592,
+        desired_mem_bytes: 8589934592,
+        committed_mem_bytes: 0,
+        measured_mem_bytes: 0,
+        draining_mem_bytes: 0,
+        quarantined_mem_bytes: 0,
+    }
+    let held_groups = Vec[i64].new()
+
+    // Test needs 2000m CPU + group 77, only 1000m free -> waits AND leaves `held_groups` empty!
+    let rc_wait = g08_try_coadmit_test_profile(ledger_short_cpu, held_groups, 2000, 268435456, 77)
+    assert_eq(rc_wait, TEST_STATUS_WAITING_CO_ADMISSION)
+    assert_eq(held_groups.len(), 0)
+
+    // Test needing 1000m CPU + group 77 fits -> co-admits and locks group 77!
+    let rc_ok = g08_try_coadmit_test_profile(ledger_short_cpu, held_groups, 1000, 268435456, 77)
+    assert_eq(rc_ok, TEST_STATUS_ADMITTED)
+    assert_eq(held_groups.len(), 1)
+
+    // Long 10s queue wait + fast 200ms execution (< 1000ms per-test timeout) -> PASSED!
+    let clk_queued_ok = TestClockAccounting {
+        queue_wait_ms: 10000,
+        execution_wall_ms: 200,
+        cpu_time_ms: 600,
+        per_test_exec_timeout_ms: 1000,
+        command_total_deadline_ms: 30000,
+    }
+    let aud_pass = g08_evaluate_test_clocks_and_overrun(clk_queued_ok, true, true, 2000, 3500, 67108864, 1)
+    assert_eq(aud_pass.status, TEST_STATUS_PASSED)
+    assert_eq(aud_pass.uses_sigstop_or_kill_retry, false)
+    assert_eq(aud_pass.overrun_debt_cpu_milli, 1500)
+    assert_eq(aud_pass.retained_fixture_mem_bytes, 67108864)
+
+    // Unstarted test hitting overall command deadline -> distinct `TEST_STATUS_DEADLINE_EXPIRED_UNRUN`
+    let clk_unrun = TestClockAccounting {
+        queue_wait_ms: 30000,
+        execution_wall_ms: 0,
+        cpu_time_ms: 0,
+        per_test_exec_timeout_ms: 1000,
+        command_total_deadline_ms: 30000,
+    }
+    assert_eq(
+        g08_evaluate_test_clocks_and_overrun(clk_unrun, false, false, 2000, 0, 0, 0).status,
+        TEST_STATUS_DEADLINE_EXPIRED_UNRUN
+    )
+
+    held_groups.destroy()
+}
