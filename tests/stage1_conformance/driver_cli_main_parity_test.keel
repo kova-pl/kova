@@ -259,8 +259,15 @@ fn parity_failures(harness: ParityHarness, file: String, root: String) {
     assert_msg(contains(parity_text(harness.errors), "E0000"), "project failure propagated")
     assert_eq(parity_call(harness, ["emit-header", root ++ "/missing.keel", "-o", root ++ "/missing.h"]), 1)
     assert_eq(parity_call(harness, ["emit-header", file, "-o", root ++ "/absent/api.h"]), 2)
+    assert_eq(parity_call(harness, ["missing-parity-plugin"]), 127)
+    assert_eq(harness.calls.len(), 0)
+    assert_msg(parity_text(harness.output) == "", "missing tool has no stdout")
+    assert_msg(parity_text(harness.errors) == "keelc: unknown subcommand 'missing-parity-plugin' " ++
+        "(external tool 'keel-missing-parity-plugin' not found beside keelc or in PATH; " ++
+        "install 'keel-missing-parity-plugin' to enable 'keelc missing-parity-plugin')\n", "missing tool diagnostic parity")
+    harness.state.set(1, 1)
     assert_eq(parity_call(harness, ["missing-parity-plugin"]), 2)
-    assert_msg(contains(parity_text(harness.errors), "unknown command"), "unknown tool diagnosed")
+    harness.state.set(1, 0)
 }
 
 extern "c" fn chmod(path: String, mode: u32) -> i32
@@ -291,13 +298,13 @@ fn parity_plugins(compiler: String, root: String) {
 
 fn parity_native(compiler: String) {
     let harness = parity_harness(compiler); defer parity_destroy(harness)
-    // Each malformed call must be rejected by its native grammar. Compare both
-    // streams byte-for-byte so adapter errors cannot masquerade as tool errors.
-    for command in ["init", "fetch", "bindgen", "inspect", "tidy", "cache", "wasm", "bench", "debug", "obs", "profile"] {
+    // Compare malformed calls and missing plugins with the native entry,
+    // including both streams so adapter errors cannot masquerade as tool errors.
+    for command in ["init", "fetch", "bindgen", "inspect", "tidy", "cache", "wasm", "bench", "debug", "obs", "profile", "missing-parity-plugin"] {
         let arguments = Vec[String].new(); defer arguments.destroy(); arguments.push(command); arguments.push("--unknown-parity-option")
         let native = run_process(compiler, arguments, 4194304, 30000000000) catch |_| { assert_msg(false, "native tool starts"); return }
         defer native.destroy(); assert_msg(!native.timed_out && !native.signaled, "native tool terminates")
-        assert_eq(native.exit_code, 2)
+        assert_eq(native.exit_code, if command == "missing-parity-plugin" { 127 } else { 2 })
         assert_eq(parity_call(harness, [command, "--unknown-parity-option"]), native.exit_code)
         assert_msg(parity_text(harness.output) == (native.stdout.to_str() catch |_| { assert_msg(false, "native stdout UTF-8"); return }), "native stdout parity")
         assert_msg(parity_text(harness.errors) == (native.stderr.to_str() catch |_| { assert_msg(false, "native stderr UTF-8"); return }), "native stderr parity")
