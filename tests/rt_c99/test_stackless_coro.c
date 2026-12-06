@@ -4,8 +4,7 @@
  * backtrace_entry, parked_coro_resume and channel_parked_coro_resume stay in
  * those callbacks. The three trivial entry callbacks share coro_entry.
  *
- * - The completed-poll test parses the original KIR, emits LLVM at O0 and
- *   checks the completed branch, early Ready return and slot sentinel.
+ * The completed-poll LLVM assertions run in test_cgu_codegen.py.
  * - The slab tests check bump offsets, chunk growth, LIFO rewind and base
  *   chunk retention. The child process checks trap status 101 on overflow.
  * - The backtrace test pushes root/mid/leaf, marks suspension points, formats
@@ -22,9 +21,8 @@
  *   check stackless stats. Run the four auto-mode fallbacks and inspect the
  *   nested child cleanup IR using the original embedded Keel sources.
  *
- * Compile this file as C99 and link with keel_rt and keel_codegen, using the
- * same transitive link inputs as the original test. Run without arguments for
- * the runtime and completed-poll checks or pass the compiler and fixture for
+ * Compile this file as C99 and link with keel_rt. Run without arguments for
+ * the runtime checks or pass the compiler and fixture for
  * the full suite. The CTest preset uses a TMPDIR under the checkout so
  * temporary Keel sources pick up that checkout's standard library.
  */
@@ -35,7 +33,6 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "keel/codegen/kir_backend.h"
 #include "keel/runtime/rt_stackless.h"
 
 #include <inttypes.h>
@@ -44,21 +41,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
-#include <io.h>
-#define test_fileno _fileno
-#define test_dup _dup
-#define test_dup2 _dup2
-#define test_close _close
-#else
+#if !defined(_WIN32)
 #include <errno.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#define test_fileno fileno
-#define test_dup dup
-#define test_dup2 dup2
-#define test_close close
 #endif
 
 /*
@@ -109,47 +96,6 @@ static char* read_capture(FILE* capture, size_t* size_out) {
     require(fclose(capture) == 0, "cannot close captured output");
     if (size_out != NULL) *size_out = size;
     return text;
-}
-
-static void test_completed_poll_slot_ir(void) {
-    static const char kir[] =
-        "KIR 2\n"
-        "FN once i64\n"
-        "RET (int 42)\n"
-        "ENDFN\n"
-        "ATTR fn once may_suspend\n";
-
-    FILE* capture = tmpfile();
-    require(capture != NULL, "cannot create LLVM IR capture");
-    require(fflush(stdout) == 0, "cannot flush stdout before capturing LLVM IR");
-    const int stdout_fd = test_fileno(stdout);
-    const int saved_stdout = test_dup(stdout_fd);
-    require(saved_stdout >= 0, "cannot save stdout");
-    require(test_dup2(test_fileno(capture), stdout_fd) >= 0, "cannot capture LLVM IR");
-    const int64_t status = keel_backend_inspect_kir(kir, 0, 1, NULL, NULL, 0);
-    const int flush_status = fflush(stdout);
-    const int restore_status = test_dup2(saved_stdout, stdout_fd);
-    const int close_status = test_close(saved_stdout);
-    require(restore_status >= 0 && close_status == 0, "cannot restore stdout");
-    require(flush_status == 0, "cannot flush captured LLVM IR");
-    /* The inspector reports invalid KIR as 2 and emission failure as 1. */
-    require(status != 2, "KIR deserialization failed");
-    require(status == 0, "LLVM IR emission failed");
-
-    char* ir = read_capture(capture, NULL);
-    const char* poll = strstr(ir, "define i32 @keel_sl_fn_once(");
-    require(poll != NULL, "generated poll function is missing");
-    char* end = strstr(poll, "\n}");
-    require(end != NULL, "generated poll function is truncated");
-    *end = '\0';
-    const char* completed = strstr(poll, "completed:");
-    const char* ready = strstr(poll, "ret i32 0");
-    require(strstr(poll, "icmp eq ptr") != NULL &&
-                strstr(poll, "label %completed, label %unfinished") != NULL &&
-                completed != NULL && ready != NULL && completed < ready &&
-                strstr(poll, "store ptr inttoptr (i64 1 to ptr)") != NULL,
-            "Ready preserves the result and repolling returns before creating a new frame");
-    free(ir);
 }
 
 static size_t align16(size_t value) {
@@ -988,7 +934,6 @@ static void test_nested_child_cleanup_ir(char* compiler) {
 #endif
 
 int main(int argc, char** argv) {
-    test_completed_poll_slot_ir();
     test_slab_bump_growth_and_free();
     test_slab_budget_overflow_is_fatal();
     test_async_backtrace_chain();

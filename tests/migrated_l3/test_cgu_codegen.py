@@ -1,8 +1,7 @@
 """Black-box migration of tests/test_cgu_codegen.cpp.
 
 Run with the build's public keelc and, optionally, its linker response file.
-The Keel probe passes fixtures to the existing KIR C ABI so malformed and
-legacy KIR, backend status codes, and per-link timings remain observable.
+The Keel probe passes raw KIR to Stage-1 and reads the backend timings.
 """
 
 import argparse
@@ -16,33 +15,14 @@ import sys
 import tempfile
 import unittest
 
+from backend_probe import PROBE_IMPORTS, build_probe
+
 
 WASM_TARGETS = ("wasm32-unknown-unknown", "wasm64-unknown-unknown")
 
-PROBE = """\
-package keelc_stage1
-import keelc_s1
+PROBE = PROBE_IMPORTS.replace("import llvm_ir_lower", """import llvm_ir_lower
 import host_codegen_cache
-import std.mem.{ArenaMgr}
-
-extern "c" fn keel_argv(index: i64) -> String
-extern "c" fn keel_read_file(path: String) -> String
-extern "c" fn keel_backend_inspect_kir_target(kir: String, opt: i64, llvm: i64, graph: String,
-    header: String, dump: i64, target: String, debug: i64) -> i64
-extern "c" fn keel_backend_link_kir_ex(kir: String, output: String, obj: String, opt: i64,
-    self_link: i64, libraries: String, verify: i64, retain: i64) -> i64
-extern "c" fn keel_backend_link_shared_kir_ex(kir: String, output: String, obj: String, opt: i64,
-    self_link: i64, libraries: String, verify: i64, retain: i64) -> i64
-extern "c" fn keel_backend_link_wasm_kir(kir: String, output: String, obj: String, opt: i64,
-    target: String, chunks: i64, libraries: String) -> i64
-extern "c" fn keel_backend_last_timings_json() -> String
-
-fn main() -> i64 {
-    let arena = ArenaMgr.create(9223372036854775807)
-    defer arena.destroy()
-    return with (mem: arena) { probe_main() }
-}
-
+import host_frontend_cache""") + """
 fn probe_main() -> i64 {
     let mode = unsafe { keel_argv(1) }
     let input = unsafe { keel_argv(2) }
@@ -53,29 +33,31 @@ fn probe_main() -> i64 {
         println(host_frontend_digest(input + "::" + arg))
         return 0
     }
-    hcc_install_cache()
     let kir = unsafe { keel_read_file(input) }
     let extra = unsafe { keel_argv(4) }
+    let backend = host_create_llvm_backend()
+    defer lil_backend_destroy(backend)
     if mode == "inspect" || mode == "inspect-opt" {
-        let opt: i64 = if mode == "inspect-opt" { 2 } else { 0 }
-        return unsafe { keel_backend_inspect_kir_target(kir, opt, 1, "", "", 0, arg, 0) }
+        return probe_inspect(backend, kir, LilBackendOptions {
+            opt_level: if mode == "inspect-opt" { 2 } else { 0 }, target: arg,
+        }, true)
     }
-    let status = unsafe {
-        if mode == "wasm" {
-            keel_backend_link_wasm_kir(kir, arg, "", 0, extra, 0, "")
-        } else if mode == "shared" {
-            keel_backend_link_shared_kir_ex(kir, arg, "", 0, 0, "", 0, 0)
-        } else if mode == "release" {
-            keel_backend_link_kir_ex(kir, arg, extra, 2, 0, "", 1, 0)
-        } else {
-            let retain: i64 = if mode == "debug" { 1 } else { 0 }
-            keel_backend_link_kir_ex(kir, arg, extra, 0, 0, "", 0, retain)
-        }
+    let options = LilBackendOptions {
+        opt_level: if mode == "release" { 2 } else { 0 },
+        target: if mode == "wasm" { extra } else { "" },
+        keep_object: if mode == "wasm" { "" } else { extra },
+        retain_debug_object: mode == "debug",
     }
-    println(unsafe { keel_backend_last_timings_json() })
-    return status
+    let result = with (LIL_CACHE_SERVICES: hcc_cache_services()) {
+        if mode == "wasm" { lil_backend_link_wasm_kir_ex(backend, kir, arg, options, false) }
+        else if mode == "shared" { lil_backend_link_shared_kir_ex(backend, kir, arg, options) }
+        else { lil_backend_link_kir_ex(backend, kir, arg, options) }
+    }
+    println(lil_backend_last_timings_json(backend))
+    return host_kir_status(result)
 }
 """
+
 
 MODAL_SOURCE = """\
 enum Choice { Value(i64), Empty }
@@ -289,22 +271,7 @@ class CguCodegenTests(unittest.TestCase):
             TMP=str(cls.suite),
             TEMP=str(cls.suite),
         )
-        stage1 = Path(__file__).resolve().parents[2] / "stage1"
-        for module in stage1.glob("*.keel"):
-            if module.name == "keelc_s1.keel":
-                driver = module.read_text(encoding="utf-8")
-                driver = driver.replace("\nfn main(", "\nfn compiler_main(", 1)
-                (cls.suite / module.name).write_text(driver, encoding="utf-8")
-            else:
-                shutil.copy2(module, cls.suite)
-        source = cls.suite / "probe.keel"
-        source.write_text(PROBE, encoding="utf-8")
-        cls.probe = cls.suite / ("probe" + cls.compiler.suffix)
-        result = invoke(cls.compiler, "build", source, "--self-link", "--opt=0",
-                        f"--keep-obj={cls.suite / 'probe.o'}", "-o", cls.probe,
-                        cwd=cls.suite, env=cls.env, timeout=480)
-        if result.returncode:
-            raise AssertionError(transcript(result))
+        cls.probe = build_probe(cls.compiler, cls.suite, PROBE, env=cls.env)
 
     def setUp(self):
         self.work = self.suite / self._testMethodName
@@ -617,6 +584,24 @@ CTX_SLOT other "widget-fp" "widget.slot"
             self.assertGreaterEqual(len(objects), 2, debug_map)
             for obj in objects:
                 self.assertTrue((self.work / obj).is_file(), obj)
+
+    def test_completed_poll_slot_ir(self):
+        original = self.env.get("KEEL_CORO_MODE")
+        self.env["KEEL_CORO_MODE"] = "stackless"
+        try:
+            llvm = self.inspect("KIR 2\nFN once i64\nRET (int 42)\nENDFN\nATTR fn once may_suspend\n")
+        finally:
+            if original is None:
+                self.env.pop("KEEL_CORO_MODE")
+            else:
+                self.env["KEEL_CORO_MODE"] = original
+        poll = llvm.split("define i32 @keel_sl_fn_once(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("icmp eq ptr", poll)
+        self.assertIn("label %keel.sl.completed, label %keel.sl.unfinished", poll)
+        completed = poll.split("\nkeel.sl.completed:", 1)[1].split("\nkeel.sl.unfinished:", 1)[0]
+        self.assertIn("ret i32 0", completed)
+        self.assertNotIn("call", completed)
+        self.assertIn("store ptr inttoptr (i64 1 to ptr)", poll)
 
     @unittest.skip("The compiler exposes emitted DWARF, not the raw KIR location table. "
                    "Exact file-table size, stored numeric file ID and raw instruction count are unobservable.")

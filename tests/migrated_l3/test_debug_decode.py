@@ -35,6 +35,8 @@ import sys
 from tempfile import TemporaryDirectory
 import unittest
 
+from backend_probe import PROBE_IMPORTS, build_probe
+
 
 BLOCKERS = (
     "PathVirtualizer has no CLI/C-ABI injection: exact root/app -> /keel-ws/app, "
@@ -93,29 +95,24 @@ RET (call middle (var divisor))
 ENDFN
 '''
 
-PROBE = '''extern "c" fn keel_argv(index: i64) -> String
-extern "c" fn keel_read_file(path: String) -> String
-extern "c" fn keel_backend_link_kir_ex(kir: String, output: String, obj: String, opt: i64, self_link: i64, libraries: String, verify: i64, retain: i64) -> i64
-extern "c" fn keel_backend_link_kir_with_symbols(kir: String, output: String, obj: String, opt: i64, self_link: i64, libraries: String, verify: i64, retain: i64, release_symbols: i64) -> i64
-extern "c" fn keel_backend_inspect_kir_target(kir: String, opt: i64, llvm: i64, graph: String, header: String, dump: i64, target: String, debug: i64) -> i64
-
-fn main() -> i64 {
+PROBE = PROBE_IMPORTS + """
+fn probe_main() -> i64 {
     let mode = unsafe { keel_argv(1) }
+    let kir = unsafe { keel_read_file(keel_argv(2)) }
+    let backend = host_create_llvm_backend()
+    defer lil_backend_destroy(backend)
     if mode == "inspect" {
-        return unsafe { keel_backend_inspect_kir_target(unsafe { keel_read_file(unsafe { keel_argv(2) }) }, 3, 1, "", "", 0, "", 0) }
+        return probe_inspect(backend, kir, LilBackendOptions { opt_level: 3 }, true)
     }
-    if mode == "link-symbols" {
-        return unsafe { keel_backend_link_kir_with_symbols(unsafe { keel_read_file(unsafe { keel_argv(2) }) }, unsafe { keel_argv(3) }, unsafe { keel_argv(4) }, 3, 0, "", 1, 0, 1) }
+    let output = unsafe { keel_argv(3) }
+    let options = LilBackendOptions {
+        opt_level: if mode == "link-symbols-o2" { 2 } else { 3 },
+        keep_object: unsafe { keel_argv(4) },
+        release_symbols: mode != "link-compact",
     }
-    if mode == "link-symbols-o2" {
-        return unsafe { keel_backend_link_kir_with_symbols(unsafe { keel_read_file(unsafe { keel_argv(2) }) }, unsafe { keel_argv(3) }, unsafe { keel_argv(4) }, 2, 0, "", 1, 0, 1) }
-    }
-    if mode == "link-compact" {
-        return unsafe { keel_backend_link_kir_ex(unsafe { keel_read_file(unsafe { keel_argv(2) }) }, unsafe { keel_argv(3) }, unsafe { keel_argv(4) }, 3, 0, "", 1, 0) }
-    }
-    return 2
+    return host_llvm_link(backend, kir, output, options, false, false)
 }
-'''
+"""
 
 def crc(data: bytes, offset: int) -> bytes:
     out = bytearray(data)
@@ -201,22 +198,13 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         cls.backend_rsp = rsp
         cls.dwarfdump = find_dwarfdump()
         cls.suite = TemporaryDirectory(prefix="keel-debug-decode-migration-")
-        cls.probe = Path(cls.suite.name) / "abi-probe"
+        cls.probe = None
         if cls.backend_rsp and Path(cls.backend_rsp).is_file():
-            src = Path(cls.suite.name) / "abi_probe.keel"
-            src.write_text(PROBE, encoding="utf-8")
             env = {k: v for k, v in os.environ.items() if k != "KEEL_CRASH_OUT"}
             env["KEEL_BACKEND_RSP"] = str(cls.backend_rsp)
-            result = subprocess.run(
-                [str(cls.compiler), "build", str(src), "--self-link", "--opt=2",
-                 "-o", str(cls.probe)],
-                capture_output=True, text=True, timeout=300, env=env,
-            )
-            if result.returncode != 0:
-                raise RuntimeError(
-                    "could not build ABI probe; run with --backend-rsp or KEEL_BACKEND_RSP:\n"
-                    + result.stdout + result.stderr
-                )
+            # An optimized probe uses the compact runtime, so setting
+            # KEEL_CRASH_OUT for the link only affects the executable it builds.
+            cls.probe = build_probe(cls.compiler, Path(cls.suite.name), PROBE, env=env, opt=2)
 
     @classmethod
     def tearDownClass(cls):
@@ -265,7 +253,7 @@ class DebugDecodeMigrationTests(unittest.TestCase):
 
     def need_probe(self):
         if self.probe is None or not self.probe.is_file():
-            self.skipTest("C-ABI probe unavailable; set --backend-rsp or KEEL_BACKEND_RSP")
+            self.skipTest("Stage-1 probe unavailable; set --backend-rsp or KEEL_BACKEND_RSP")
 
     def need_dwarf(self):
         if not self.dwarfdump:
@@ -280,9 +268,11 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         kir.write_text(text, encoding="utf-8")
         exe = self.work / label
         obj = self.work / f"{label}.o"
+        environment = dict(os.environ if env is None else env)
+        environment["KEEL_BACKEND_RSP"] = str(self.backend_rsp)
         result = subprocess.run(
             [str(self.probe), probe_mode, str(kir), str(exe), str(obj)],
-            capture_output=True, text=True, timeout=300, env=env or os.environ.copy(),
+            capture_output=True, text=True, timeout=300, env=environment,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return exe, obj
@@ -482,7 +472,8 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         obj = self.work / "from-c.o"
         result = subprocess.run(
             [str(self.probe), "link-symbols-o2", str(path), str(exe), str(obj)],
-            capture_output=True, text=True, timeout=300, env=os.environ.copy(),
+            capture_output=True, text=True, timeout=300,
+            env={**os.environ, "KEEL_BACKEND_RSP": str(self.backend_rsp)},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(self.debug_file(exe).is_file())

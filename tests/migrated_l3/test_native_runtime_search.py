@@ -6,6 +6,21 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from backend_probe import PROBE_IMPORTS, build_probe
+
+
+PROBE = PROBE_IMPORTS + """
+fn probe_main() -> i64 {
+    let archive = lil_native_archive(unsafe { keel_argv(1) }, unsafe { keel_argv(2) },
+        unsafe { keel_argv(3) }, unsafe { keel_argv(4) }, unsafe { keel_argv(5) } == "1") catch message {
+        unsafe { keel_eprintln(message) }
+        return 1
+    }
+    println(archive)
+    return 0
+}
+"""
+
 
 def check_search(root, probe):
     bin_dir, lib, build = (root / name for name in ("bin", "lib", "build"))
@@ -47,4 +62,6 @@ def check_search(root, probe):
 
 if __name__ == "__main__":
     with TemporaryDirectory(prefix="keel-runtime-search-") as directory:
-        check_search(Path(directory).resolve(), Path(sys.argv[1]).resolve())
+        root = Path(directory).resolve()
+        probe = build_probe(Path(sys.argv[1]).resolve(), root, PROBE)
+        check_search(root, probe)

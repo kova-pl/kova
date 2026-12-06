@@ -1564,43 +1564,9 @@ keel_add_migrated_l3_test(tool_dispatch "${_keel_public_exe}")
 set_tests_properties(keelc_tool_dispatch_tests PROPERTIES TIMEOUT 120)
 keel_add_migrated_l3_test(tooling_ffi "${_keel_public_exe}")
 
-# A test-only entry point lets the migrated test supply a missing build path
-# without moving archives that parallel compiler tests may be using.
-set(_keel_l3_runtime_search_probe "${CMAKE_CURRENT_BINARY_DIR}/l3_runtime_search_probe.cpp")
-file(GENERATE OUTPUT "${_keel_l3_runtime_search_probe}" CONTENT [=[
-#include <filesystem>
-#include <iostream>
-#include <string>
-#include <string_view>
-
-namespace keel::codegen::detail {
-std::string find_native_runtime_archive(const std::filesystem::path& executable_dir,
-                                        const std::filesystem::path& override_path,
-                                        const std::filesystem::path& built_path,
-                                        std::string_view installed_name, bool main_runtime,
-                                        std::string& error_out);
-}
-
-int main(int argc, char** argv) {
-    if (argc != 6) return 2;
-    std::string error;
-    const auto archive = keel::codegen::detail::find_native_runtime_archive(
-        argv[1], argv[2], argv[3], argv[4], std::string_view(argv[5]) == "1", error);
-    if (archive.empty()) {
-        std::cerr << error << '\n';
-        return 1;
-    }
-    std::cout << archive << '\n';
-    return 0;
-}
-]=])
-add_executable(keel_l3_runtime_search_probe "${_keel_l3_runtime_search_probe}")
-target_link_libraries(keel_l3_runtime_search_probe PRIVATE keel_codegen)
-keel_enable_warnings(keel_l3_runtime_search_probe)
-keel_apply_rpath(keel_l3_runtime_search_probe)
 add_test(NAME keelc_native_runtime_search
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_native_runtime_search.py"
-            "$<TARGET_FILE:keel_l3_runtime_search_probe>")
+            "${_keel_public_exe}")
 
 if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     keel_add_migrated_l3_test(relocated_crypto
@@ -1724,7 +1690,7 @@ endif()
 
 add_executable(keelc_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
 set_target_properties(keelc_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
-target_link_libraries(keelc_stackless_coro_tests PRIVATE keel_rt keel_codegen)
+target_link_libraries(keelc_stackless_coro_tests PRIVATE keel_rt)
 keel_apply_rpath(keelc_stackless_coro_tests)
 add_dependencies(keelc_stackless_coro_tests keelc)
 keel_enable_warnings(keelc_stackless_coro_tests)
