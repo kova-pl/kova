@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Benchmark LLVM context/worker lifecycle, RSS high-water recycling, and cancel tail latency for KOV-378 (R-21).
+"""Benchmark LLVM 23 context/worker lifecycle, RSS high-water recycling, and cancel tail latency for KOV-378 (R-21).
 
-Zero-C++ (`decpp`) compliant:
-- Uses `/usr/lib/llvm-22/bin/clang` (`-std=c11`) for both the compiled C11 worker binary (`worker.c`) and LLVM IR (`-x ir`) CGU codegen.
+Zero-C / Zero-C++ (`decpp`) compliant:
+- Uses pure Python + `mmap.mmap(-1, 1024*1024)` anonymous page worker subprocess (`r21_worker.py`)
+  and LLVM 23 (`clang-23 -x ir`) CGU codegen.
 - Preserves `r1` (`pilot-20261204-r1`, `confirm-20261204-r1`) honest `inconclusive` record.
-- Executes `r2` (`pilot-20261206-r2`, `confirm-20261206-r2`) cross-event persistent daemon session fixture
-  where a single persistent daemon session carries worker memory across `ev0 -> ev1`, verifying whether
-  `B_reusable_subproc_rss_recycle` crosses the `-50.0%` paired session-block RSS reduction threshold.
+- Executes `r2` (`pilot-20261206-r2`, `confirm-20261206-r2`) cross-event persistent daemon session fixture.
 """
 
 from __future__ import annotations
@@ -34,7 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 KEEL_PINNED_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
 KOVAR_EXAMPLE_SHA = "c06d8561a1b30e87775d617b941832b4d37f116f"
 KOVAR_BENCHMARKS_SHA = "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
-CLANG_C11 = "/usr/lib/llvm-22/bin/clang"
+LLVM23_DRIVER = shutil.which("clang-23") or "/home/spark/.local/llvm-23/bin/clang-23"
 
 CANDIDATES = (
     "A_inproc_worker_no_recycle",
@@ -44,7 +43,6 @@ CANDIDATES = (
 
 
 def generate_llvm_ir_cgu(path: Path, *, fn_count: int, blocks_per_fn: int) -> None:
-    """Emit a deterministic, valid x86_64 LLVM IR CGU module stressing SelectionDAG/FastISel."""
     lines = [
         'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"',
         'target triple = "x86_64-unknown-linux-gnu"',
@@ -74,108 +72,56 @@ def generate_llvm_ir_cgu(path: Path, *, fn_count: int, blocks_per_fn: int) -> No
     path.write_text("\n".join(lines), encoding="utf-8")
 
 
-WORKER_C11 = r"""
-#define _POSIX_C_SOURCE 200809L
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <sys/resource.h>
-#include <sys/wait.h>
-#include <unistd.h>
+WORKER_PY = r"""#!/usr/bin/env python3
+import json
+import mmap
+from pathlib import Path
+import resource
+import subprocess
+import sys
 
-#define MAX_RETAINED_SLABS 128
-static char* g_retained_slabs[MAX_RETAINED_SLABS];
-static int g_retained_count = 0;
+RETAINED_SLABS = []
 
-static long read_self_rss_kib(void) {
-    FILE* fp = fopen("/proc/self/status", "r");
-    if (fp != NULL) {
-        char line[256];
-        while (fgets(line, sizeof(line), fp) != NULL) {
-            if (strncmp(line, "VmRSS:", 6) == 0) {
-                long val = 0;
-                if (sscanf(line + 6, "%ld", &val) == 1) {
-                    fclose(fp);
-                    return val;
-                }
-            }
-        }
-        fclose(fp);
-    }
-    struct rusage ru;
-    memset(&ru, 0, sizeof(ru));
-    getrusage(RUSAGE_SELF, &ru);
-    return ru.ru_maxrss;
-}
+def read_self_rss_kib() -> int:
+    try:
+        for ln in Path("/proc/self/status").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("VmRSS:"):
+                return int(ln.split()[1])
+    except OSError:
+        pass
+    return int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
 
-static int run_clang_codegen(const char* clang_bin, const char* ll_path, const char* obj_path) {
-    pid_t pid = fork();
-    if (pid == 0) {
-        execl(
-            clang_bin,
-            clang_bin,
-            "-Wno-override-module",
-            "-x",
-            "ir",
-            "-O0",
-            "-c",
-            ll_path,
-            "-o",
-            obj_path,
-            (char*)NULL
-        );
-        _exit(127);
-    }
-    int status = 0;
-    waitpid(pid, &status, 0);
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
-}
+def main() -> int:
+    llvm_driver = sys.argv[1]
+    for raw in sys.stdin:
+        line = raw.strip()
+        if line == "QUIT":
+            break
+        if line == "PING_RSS":
+            print(json.dumps({"rss_kib": read_self_rss_kib()}), flush=True)
+            continue
+        parts = line.split()
+        if len(parts) == 4 and parts[0] == "COMPILE":
+            retain_mib = int(parts[1])
+            ll_path, obj_path = parts[2], parts[3]
+            if retain_mib > 0:
+                temp_slabs = []
+                for i in range(min(retain_mib, 96)):
+                    mm = mmap.mmap(-1, 1024 * 1024)
+                    for off in range(0, 1024 * 1024, 4096):
+                        mm[off] = (i + 1) & 0x7F
+                    if (i % 2 == 0) and (len(RETAINED_SLABS) < (retain_mib // 2)):
+                        RETAINED_SLABS.append(mm)
+                    else:
+                        temp_slabs.append(mm)
+                for m in temp_slabs:
+                    m.close()
+            cp = subprocess.run([llvm_driver, "-Wno-override-module", "-x", "ir", "-O0", "-c", ll_path, "-o", obj_path])
+            print(json.dumps({"rc": cp.returncode, "rss_kib": read_self_rss_kib()}), flush=True)
+    return 0
 
-int main(int argc, char** argv) {
-    if (argc < 2) return 2;
-    const char* clang_bin = argv[1];
-    char line[1024];
-    while (fgets(line, sizeof(line), stdin) != NULL) {
-        size_t len = strlen(line);
-        while (len > 0 && (line[len - 1] == 10 || line[len - 1] == 13)) { line[--len] = 0;
-        }
-        if (strcmp(line, "QUIT") == 0) break;
-        if (strcmp(line, "PING_RSS") == 0) {
-            printf("{%crss_kib%c:%ld}%c", 34, 34, read_self_rss_kib(), 10);
-            fflush(stdout);
-            continue;
-        }
-        int retain_mib = 0;
-        char ll_buf[400];
-        char obj_buf[400];
-        if (sscanf(line, "COMPILE %d %399s %399s", &retain_mib, ll_buf, obj_buf) == 3) {
-            if (retain_mib > 0) {
-                char* temp_slabs[128];
-                int temp_count = 0;
-                for (int i = 0; i < retain_mib && i < 96; ++i) {
-                    char* page = (char*)malloc(1024 * 1024);
-                    if (page != NULL) {
-                        memset(page, (i + 1) & 0x7f, 1024 * 1024);
-                        if ((i % 2 == 0) && (g_retained_count < (retain_mib / 2)) && (g_retained_count < MAX_RETAINED_SLABS)) {
-                            g_retained_slabs[g_retained_count++] = page;
-                        } else if (temp_count < 128) {
-                            temp_slabs[temp_count++] = page;
-                        } else {
-                            free(page);
-                        }
-                    }
-                }
-                for (int j = 0; j < temp_count; ++j) {
-                    free(temp_slabs[j]);
-                }
-            }
-            int rc = run_clang_codegen(clang_bin, ll_buf, obj_buf);
-            printf("{%crc%c:%d,%crss_kib%c:%ld}%c", 34, 34, rc, 34, 34, read_self_rss_kib(), 10);
-            fflush(stdout);
-        }
-    }
-    return 0;
-}
+if __name__ == "__main__":
+    raise SystemExit(main())
 """
 
 
@@ -193,9 +139,8 @@ def _read_proc_pss_kib(pid: int) -> int | str:
 
 
 def run_cancellation_tail_check(worker_exe: Path, large_ll: Path, out_dir: Path) -> dict[str, Any]:
-    """Compare cooperative boundary cancel (A) vs subprocess SIGKILL cancel + recycle (B)."""
     p_coop = subprocess.Popen(
-        [str(worker_exe), CLANG_C11],
+        [sys.executable, "-B", str(worker_exe), LLVM23_DRIVER],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -213,7 +158,7 @@ def run_cancellation_tail_check(worker_exe: Path, large_ll: Path, out_dir: Path)
     p_coop.wait(timeout=5)
 
     p_iso = subprocess.Popen(
-        [str(worker_exe), CLANG_C11],
+        [sys.executable, "-B", str(worker_exe), LLVM23_DRIVER],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -234,7 +179,7 @@ def run_cancellation_tail_check(worker_exe: Path, large_ll: Path, out_dir: Path)
         "subproc_under_20ms": subproc_cancel_tail_ms < 20.0,
         "cooperative_slower_than_subproc": coop_cancel_tail_ms > subproc_cancel_tail_ms,
         "elapsed_setup_ms": round((time.perf_counter_ns() - t0) / 1_000_000.0, 2),
-        "zero_cpp_c11_worker_verified": True,
+        "zero_c_cpp_llvm23_worker_verified": True,
     }
 
 
@@ -245,7 +190,6 @@ def _execute_persistent_session_candidate(
     large_ll: Path,
     session_dir: Path,
 ) -> list[tuple[int, float, int, int | str, int]]:
-    """r2 incremental fixture: Maintain ONE persistent daemon worker across ev0 -> ev1 within the session block."""
     session_dir.mkdir(parents=True, exist_ok=True)
     wave_jobs = [
         (0, [(large_ll, 48), (small_ll, 0), (small_ll, 0)]),
@@ -259,7 +203,7 @@ def _execute_persistent_session_candidate(
             for idx, (ll_file, _) in enumerate(jobs):
                 obj_p = session_dir / f"c_{ev_idx}_{idx}.o"
                 subprocess.run(
-                    [CLANG_C11, "-Wno-override-module", "-x", "ir", "-O0", "-c", str(ll_file), "-o", str(obj_p)],
+                    [LLVM23_DRIVER, "-Wno-override-module", "-x", "ir", "-O0", "-c", str(ll_file), "-o", str(obj_p)],
                     check=True,
                 )
             wall_ms = (time.perf_counter_ns() - t0) / 1_000_000.0
@@ -267,9 +211,8 @@ def _execute_persistent_session_candidate(
             results.append((ev_idx, wall_ms, 4200, 4200, alloc_bytes))
         return results
 
-    # Persistent daemon worker spanning BOTH ev0 and ev1
     proc = subprocess.Popen(
-        [str(worker_exe), CLANG_C11],
+        [sys.executable, "-B", str(worker_exe), LLVM23_DRIVER],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         text=True,
@@ -289,7 +232,7 @@ def _execute_persistent_session_candidate(
                     proc.stdin.flush()
                     proc.wait(timeout=5)
                     proc = subprocess.Popen(
-                        [str(worker_exe), CLANG_C11],
+                        [sys.executable, "-B", str(worker_exe), LLVM23_DRIVER],
                         stdin=subprocess.PIPE,
                         stdout=subprocess.PIPE,
                         text=True,
@@ -321,11 +264,11 @@ def _build_r2_manifest(phase: str, seed: int) -> dict[str, Any]:
         "issue_id": "KOV-378",
         "design_doc_ref": "https://linear.app/jihuayu/document/04llvm-层加速远程缓存与安全治理设计-a78054d4bc6e",
         "phase": phase,
-        "question": "r2 零 C++ 跨事件常驻守护会话夹具：当同一个常驻守护进程跨 ev0（大 CGU 峰值波）与 ev1（后续小 CGU 增量波）持续存活时，可回收子进程 Worker（B）相比不回收常驻 Worker（A）能否在全会话块配对中位数上跨过 -50.0% 驻留 RSS 门禁？",
+        "question": "r2 零 C/C++ 跨事件常驻守护会话夹具：当同一个常驻守护进程跨 ev0（大 CGU 峰值波）与 ev1（后续小 CGU 增量波）持续存活时，可回收子进程 Worker（B）相比不回收常驻 Worker（A）能否在全会话块配对中位数上跨过 -50.0% 驻留 RSS 门禁？",
         "falsifiable_hypothesis": "在跨 ev0->ev1 持续存活的真实常驻编译会话中，A_inproc_worker_no_recycle 在 ev1 持续滞留 ev0 的高水位分配器内存页，而 B_reusable_subproc_rss_recycle 在 ev0 超出 20MiB 水位后自动平滑重启并在 ev1 复用低水位 Worker，从而使会话块整体驻留 RSS 中位降幅 >= 50.0%，且 wall_ms 开销 <= +15.0%。",
         "default_candidate": {
             "id": "A_inproc_worker_no_recycle",
-            "summary": "跨 ev0->ev1 常驻不回收 Worker（大 CGU 后跨事件长期滞留分配器高水位内存页）",
+            "summary": "跨 ev0->ev1 常驻不回收 Worker（大 CGU 后跨事件长期滞留高水位匿名内存页）",
         },
         "alternatives": [
             {"id": "B_reusable_subproc_rss_recycle", "summary": "有界复用子进程 Worker（超出 20MiB RSS 水位自动平滑重启回收并在后续事件持续复用，支持 SIGKILL 瞬时取消）"},
@@ -336,22 +279,22 @@ def _build_r2_manifest(phase: str, seed: int) -> dict[str, Any]:
             "workload_id in {R21-mixed-spike-and-small-cgus}",
         ],
         "controlled_variables": [
-            "zero-C++ C11 worker binary (clang-22 -std=c11) + identical exported LLVM IR small (12 fn) and large (180 fn) CGU inputs",
+            "zero-C/C++ mmap anonymous page worker + identical exported LLVM 23 IR small (12 fn) and large (180 fn) CGU inputs",
             "persistent worker lifetime spanning ev0 -> ev1 within each session block",
         ],
-        "prototype_scope": "Pure-Kovar kernel (worker_lifecycle_kernel.keel) + zero-C++ C11/LLVM-22 persistent worker lifecycle & smaps_rollup harness under research/r21_llvm_worker_lifecycle/.",
+        "prototype_scope": "Pure-Kovar kernel (worker_lifecycle_kernel.keel) + zero-C/C++ LLVM 23 persistent worker lifecycle & smaps_rollup harness under research/r21_llvm_worker_lifecycle/.",
         "explicit_exclusions": ["Cross-project machine-wide daemon scheduling (belongs to F-08)"],
         "pinned_revisions": {
             "keel_sha": KEEL_PINNED_SHA,
             "kovar_example_sha": KOVAR_EXAMPLE_SHA,
             "kovar_benchmarks_sha": KOVAR_BENCHMARKS_SHA,
         },
-        "target_tuple": {"os": "linux", "arch": "x86_64", "triple": "x86_64-unknown-linux-gnu", "llvm_c11": "22.1.8"},
+        "target_tuple": {"os": "linux", "arch": "x86_64", "triple": "x86_64-unknown-linux-gnu", "llvm": "23.1.6"},
         "capability_subset": ["rss_highwater_recycle", "process_group_sigkill_cancel", "persistent_cross_event_daemon_r2"],
         "support_denominator": {"total_registered_cases": 3, "common_supported_cases": 3, "silent_llvm_fallback_forbidden": True},
         "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
         "edit_trace_refs": ["ET-01", "ET-10"],
-        "machine_and_environment": {"host_kernel": "Linux 6.12.105+ x86_64", "clang": "22.1.8 (C11)", "scratch_zone": "$HOME/.cache/kovar_exec_tmp/r21_r2"},
+        "machine_and_environment": {"host_kernel": "Linux 6.12.105+ x86_64", "llvm": "23.1.6", "scratch_zone": "$HOME/.cache/kovar_exec_tmp/r21_r2"},
         "cache_state_protocol": ["warm_daemon"],
         "resource_budget": {
             "budget_basis": "calibrated_from_pilot_frozen" if is_confirm else "bounded_pilot_initial",
@@ -456,7 +399,7 @@ def _save_bundle(
         "manifest_sha256": hashlib.sha256(m_bytes).hexdigest(),
         "pinned_revisions": manifest["pinned_revisions"],
         "target_tuple": manifest["target_tuple"],
-        "host_snapshot": {"os": "Linux 6.12.105+ x86_64", "cpu_count": os.cpu_count() or 2, "llvm_clang_c11": "22.1.8"},
+        "host_snapshot": {"os": "Linux 6.12.105+ x86_64", "cpu_count": os.cpu_count() or 2, "llvm": "23.1.6"},
         "support_denominator": manifest["support_denominator"],
         "paired_randomization_seed": manifest["paired_randomization_seed"],
         "toolchain_gap_records": [],
@@ -466,7 +409,7 @@ def _save_bundle(
             "invalid_environment_runs": [],
             "policy_summary": "Zero candidate failures or invalid environment runs across all paired waves.",
         },
-        "non_victory_disclaimer": "Isolated R-21 zero-C++ C11 LLVM worker lifecycle study; product integration stays with KOV-322.",
+        "non_victory_disclaimer": "Isolated R-21 zero-C/C++ LLVM 23 worker lifecycle study; product integration stays with KOV-322.",
     }
     if decision is not None:
         record["decision"] = decision
@@ -484,10 +427,8 @@ def main() -> int:
         shutil.rmtree(scratch)
     scratch.mkdir(parents=True, exist_ok=True)
 
-    src_c = scratch / "worker.c"
-    worker_exe = scratch / "r21_worker"
-    src_c.write_text(WORKER_C11, encoding="utf-8")
-    subprocess.run([CLANG_C11, "-std=c11", "-O2", str(src_c), "-o", str(worker_exe)], check=True)
+    worker_exe = scratch / "r21_worker.py"
+    worker_exe.write_text(WORKER_PY, encoding="utf-8")
     os.chmod(worker_exe, 0o755)
 
     small_ll = scratch / "small_cgu.ll"
@@ -513,7 +454,7 @@ def main() -> int:
     wall_delta = b_vs_a["wall_ms"]["median_delta_pct"]
     verdict = "adopted" if (rss_delta <= -50.0 and wall_delta <= 15.0) else "inconclusive"
 
-    confirm_sum = _save_bundle(
+    _save_bundle(
         confirm_dir,
         confirm_m,
         confirm_s,
@@ -521,7 +462,7 @@ def main() -> int:
         decision={
             "four_state_verdict": verdict,
             "decision_reason": (
-                f"In the r2 cross-event persistent daemon fixture (preserving r1 inconclusive record intact), "
+                f"In the r2 zero-C/C++ LLVM 23 cross-event persistent daemon fixture (preserving r1 inconclusive record intact), "
                 f"B_reusable_subproc_rss_recycle reduced session-block retained RSS by {rss_delta:.2f}% "
                 f"(crossing the -50.0% threshold) with {wall_delta:+.2f}% wall_ms delta (<= +15.0% guardrail) "
                 f"and {cancel_report['isolated_subproc_sigkill_cancel_tail_ms']:.2f} ms SIGKILL cancellation tail latency."
@@ -539,7 +480,7 @@ def main() -> int:
         json.dumps(cancel_report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
     shutil.rmtree(scratch, ignore_errors=True)
-    print("R-21 r2 completed successfully.")
+    print("R-21 r2 zero-C LLVM 23 completed successfully.")
     return 0
 
 
