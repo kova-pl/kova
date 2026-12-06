@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """F-07 (KOV-354): Frontend buffering, scatter/gather writev, and in-memory object handoff study.
 
-Uses real POSIX os.write / os.writev / os.memfd_create + clang-22 -std=c11 -g (pure C11, zero C++)
-+ ld.bfd + llvm-dwarfdump-22 to verify byte/diagnostic/DWARF contracts and three-bucket IO accounting.
+Uses real POSIX os.write / os.writev / os.memfd_create + clang-23 -x ir -g (pure LLVM 23 IR (.ll), zero C++)
++ ld.bfd + llvm-dwarfdump-23 to verify byte/diagnostic/DWARF contracts and three-bucket IO accounting.
 """
 
 from __future__ import annotations
@@ -31,20 +31,35 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STUDY_DIR = REPO_ROOT / "research" / "f07_frontend_batch_inmem"
 RUNS_DIR = REPO_ROOT / "research" / "runs" / "F-07"
 PINNED_KEEL_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
-CLANG_C11 = shutil.which("clang-22") or shutil.which("clang") or "gcc"
-DWARFDUMP = shutil.which("llvm-dwarfdump-22") or shutil.which("llvm-dwarfdump")
+LLVM23_DRIVER = shutil.which("clang-23") or shutil.which("clang") or "gcc"
+DWARFDUMP = shutil.which("llvm-dwarfdump-23") or shutil.which("llvm-dwarfdump")
 
 
-def generate_c11_chunks(mod_idx: int, fn_count: int = 48) -> list[bytes]:
-    """Generate realistic multi-chunk frontend emitted C11/IR records (zero C++)."""
-    chunks: list[bytes] = [b"#include <stdint.h>\n"]
+def generate_ir_chunks(mod_idx: int, fn_count: int = 48) -> list[bytes]:
+    """Generate multi-chunk frontend emitted LLVM 23 IR (.ll) records with DWARF5 metadata (zero C/C++)."""
+    chunks: list[bytes] = [
+        b'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n',
+        b'target triple = "x86_64-unknown-linux-gnu"\n',
+    ]
     for i in range(fn_count):
-        chunks.append(f"int64_t kov_f07_m{mod_idx}_fn_{i}(int64_t x, int64_t y) {{\n".encode())
-        chunks.append(f"    int64_t acc = (x ^ {i + 17}LL) + (y * {mod_idx + 3}LL);\n".encode())
-        chunks.append(b"    return (acc << 1) ^ (acc >> 3);\n}\n")
+        dbg_suffix = " !dbg !5" if (mod_idx == 0 and i == 0) else ""
+        loc_suffix = ", !dbg !6" if (mod_idx == 0 and i == 0) else ""
+        chunks.append(f"define i64 @kov_f07_m{mod_idx}_fn_{i}(i64 %x, i64 %y){dbg_suffix} {{\nentry:\n".encode())
+        chunks.append(f"  %x1 = xor i64 %x, {i + 17}{loc_suffix}\n  %y1 = mul i64 %y, {mod_idx + 3}{loc_suffix}\n".encode())
+        chunks.append(f"  %acc = add i64 %x1, %y1{loc_suffix}\n  %shl = shl i64 %acc, 1{loc_suffix}\n  %shr = ashr i64 %acc, 3{loc_suffix}\n".encode())
+        chunks.append(f"  %res = xor i64 %shl, %shr{loc_suffix}\n  ret i64 %res{loc_suffix}\n}}\n".encode())
     if mod_idx == 0:
         chunks.append(
-            b"int main(void) { return (int)(kov_f07_m0_fn_0(7, 11) & 0); }\n"
+            b"define i32 @main() {\nentry:\n  %v = call i64 @kov_f07_m0_fn_0(i64 7, i64 11)\n  ret i32 0\n}\n"
+            b"!llvm.dbg.cu = !{!0}\n!llvm.module.flags = !{!2, !3, !4}\n"
+            b'!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "keelc-stage1-llvm23", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug)\n'
+            b'!1 = !DIFile(filename: "mod_0.keel", directory: ".")\n'
+            b'!2 = !{i32 7, !"Dwarf Version", i32 5}\n'
+            b'!3 = !{i32 2, !"Debug Info Version", i32 3}\n'
+            b'!4 = !{i32 1, !"wchar_size", i32 4}\n'
+            b'!5 = distinct !DISubprogram(name: "kov_f07_m0_fn_0", scope: !1, file: !1, line: 1, type: !7, scopeLine: 1, spFlags: DISPFlagDefinition, unit: !0)\n'
+            b"!6 = !DILocation(line: 2, column: 3, scope: !5)\n"
+            b"!7 = !DISubroutineType(types: !8)\n!8 = !{null}\n"
         )
     return chunks
 
@@ -113,20 +128,20 @@ def emit_chunks_to_path(chunks: list[bytes], out_path: Path, mode: str, reusable
 
 def run_io_and_debugger_contract_suite(work_dir: Path) -> dict[str, Any]:
     reusable = bytearray(262144)
-    chunks0 = generate_c11_chunks(0, fn_count=24)
-    p_a = work_dir / "mod_a.c"
-    p_b = work_dir / "mod_b.c"
-    p_c = work_dir / "mod_c.c"
+    chunks0 = generate_ir_chunks(0, fn_count=24)
+    p_a = work_dir / "mod_a.ll"
+    p_b = work_dir / "mod_b.ll"
+    p_c = work_dir / "mod_c.ll"
     sc_a = emit_chunks_to_path(chunks0, p_a, "A_unbuffered_small_writes", reusable)
     sc_b = emit_chunks_to_path(chunks0, p_b, "B_reusable_bounded_256k", reusable)
     sc_c = emit_chunks_to_path(chunks0, p_c, "C_scatter_gather_writev", reusable)
     byte_identical = p_a.read_bytes() == p_b.read_bytes() == p_c.read_bytes()
 
-    # Compile with C11 + DWARF (-g) and verify DWARF debug info & memfd linker behavior
+    # Compile with LLVM 23 IR + DWARF (-g) and verify DWARF debug info & memfd linker behavior
     obj_disk = work_dir / "mod_c.o"
     bin_disk = work_dir / "app_disk"
-    subprocess.run([CLANG_C11, "-std=c11", "-O0", "-g", "-c", str(p_c), "-o", str(obj_disk)], check=True)
-    subprocess.run([CLANG_C11, "-std=c11", str(obj_disk), "-o", str(bin_disk)], check=True)
+    subprocess.run([LLVM23_DRIVER, "-Wno-override-module", "-x", "ir", "-O0", "-c", str(p_c), "-o", str(obj_disk)], check=True)
+    subprocess.run([LLVM23_DRIVER, str(obj_disk), "-o", str(bin_disk)], check=True)
 
     dwarf_ok = True
     if DWARFDUMP:
@@ -145,7 +160,7 @@ def run_io_and_debugger_contract_suite(work_dir: Path) -> dict[str, Any]:
             fd_path = f"/proc/{os.getpid()}/fd/{mfd}"
             bin_memfd = work_dir / "app_memfd"
             res = subprocess.run(
-                [CLANG_C11, fd_path, "-o", str(bin_memfd)],
+                [LLVM23_DRIVER, fd_path, "-o", str(bin_memfd)],
                 pass_fds=(mfd,),
                 capture_output=True,
                 text=True,
@@ -232,7 +247,7 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
         "issue_id": "KOV-354",
         "design_doc_ref": "01-shared-foundation#F-07; 05-research-protocol#7",
         "phase": phase,
-        "question": "在前端块发射与 C11/ELF 调试链接消费全链路上，256 KiB 可复用缓冲（B）、POSIX writev 分散聚集写（C）与 memfd 内存交接（D）能否显著减少系统调用与净构建耗时，且不破坏 DWARF 调试契约或在低内存机器造成退化？",
+        "question": "在前端块发射与 LLVM 23 IR/ELF 调试链接消费全链路上，256 KiB 可复用缓冲（B）、POSIX writev 分散聚集写（C）与 memfd 内存交接（D）能否显著减少系统调用与净构建耗时，且不破坏 DWARF 调试契约或在低内存机器造成退化？",
         "falsifiable_hypothesis": "C_scatter_gather_writev 与 B_reusable_bounded_256k 可消除小块频繁系统调用开销，降低前端发射+构建链路 wall_ms >= 10%，且严格保留磁盘调试对象契约。",
         "default_candidate": {
             "id": "A_unbuffered_small_writes",
@@ -256,9 +271,9 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
             "emit_and_handoff_mode in {A_unbuffered_small_writes, B_reusable_bounded_256k, C_scatter_gather_writev, D_memfd_ram_handoff}",
         ],
         "controlled_variables": [
-            "identical C11 emitted source bytes, clang-22 -std=c11 -O0 -g flags, and output binary behavior",
+            "identical LLVM 23 IR emitted source bytes, clang-23 -x ir -O0 -g flags, and output binary behavior",
         ],
-        "prototype_scope": "Pure Kovar (.keel) emit buffer policy + Python/POSIX writev/memfd + clang-22 C11 harness under research/f07_frontend_batch_inmem/.",
+        "prototype_scope": "Pure Kovar (.keel) emit buffer policy + Python/POSIX writev/memfd + clang-23 LLVM 23 IR harness under research/f07_frontend_batch_inmem/.",
         "explicit_exclusions": [
             "Zero C++ (.cpp/.hpp) files",
             "Does not claim zero-IO where DWARF .dwo or macOS N_OSO requires persistent object paths",
@@ -273,7 +288,7 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
         },
         "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
         "edit_trace_refs": ["ET-02-private-body-edit"],
-        "machine_and_environment": {"os_kernel": platform.platform(), "c_compiler": CLANG_C11},
+        "machine_and_environment": {"os_kernel": platform.platform(), "c_compiler": LLVM23_DRIVER},
         "cache_state_protocol": ["cold_artifacts"],
         "resource_budget": {
             "budget_basis": "bounded_pilot_initial" if phase == "pilot" else "calibrated_from_pilot_frozen",
@@ -354,7 +369,7 @@ def execute_phase(phase: str, sessions: int, seed: int) -> tuple[dict[str, Any],
     rng = random.Random(seed)
     reusable = bytearray(262144)
     # 6 modules * 180 records = ~3,240 fine-grained frontend emit chunks per event
-    mods = [generate_c11_chunks(m, fn_count=180) for m in range(6)]
+    mods = [generate_ir_chunks(m, fn_count=180) for m in range(6)]
     candidates = [
         "A_unbuffered_small_writes",
         "B_reusable_bounded_256k",
@@ -425,7 +440,7 @@ def execute_phase(phase: str, sessions: int, seed: int) -> tuple[dict[str, Any],
         "manifest_sha256": manifest_sha,
         "pinned_revisions": manifest["pinned_revisions"],
         "target_tuple": manifest["target_tuple"],
-        "host_snapshot": {"os": platform.platform(), "c_compiler": CLANG_C11},
+        "host_snapshot": {"os": platform.platform(), "c_compiler": LLVM23_DRIVER},
         "support_denominator": manifest["support_denominator"],
         "paired_randomization_seed": seed,
         "toolchain_gap_records": [],
@@ -481,9 +496,9 @@ def main() -> int:
 ## 1. 背景与三本分项账单
 
 - **可被否决的研究问题**：当前热点来自频繁小块系统调用还是磁盘落盘？把对象改为 `memfd` 内存交接是否真的减少总成本，还是仅把磁盘 IO 转嫁为 RAM 占用并破坏调试文件引用？
-- **实测三本账（单模块 C11 + DWARF 验证，零 C++）**：
+- **实测三本账（单模块 LLVM 23 IR + DWARF 验证，零 C++）**：
   - 单模块发射系统调用数：`A_unbuffered_small_writes = {contract_report['syscall_counts_single_module']['A_unbuffered_small_writes']}` -> `B_reusable_bounded_256k = {contract_report['syscall_counts_single_module']['B_reusable_bounded_256k']}` -> `C_scatter_gather_writev = {contract_report['syscall_counts_single_module']['C_scatter_gather_writev']}`。
-  - `llvm-dwarfdump-22` 校验 `DW_TAG_subprogram` 与输出源码字节 100% 一致；5 字节分片短写（short write）续传与 `ENOSPC` 临时文件清理零残留（`enospc_orphan_temp_files = 0`）。
+  - `llvm-dwarfdump-23` 校验 `DW_TAG_subprogram` 与输出源码字节 100% 一致；5 字节分片短写（short write）续传与 `ENOSPC` 临时文件清理零残留（`enospc_orphan_temp_files = 0`）。
 
 ## 2. 阶段 C（Confirm 15 会话 × 2 事件 = 30 配对样本）结果
 
