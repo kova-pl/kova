@@ -316,7 +316,11 @@ fn lil_inner(ty: String) -> String {
 }
 
 fn lil_type_key(raw: String) -> String {
-    let ty = if str_starts_with(raw, "(") { lil_slice(raw, 1, str_len(raw) - 1) } else { raw }
+    // A callable's type wrapper can be nested inside an enum payload wrapper.
+    let mut ty = raw
+    while str_starts_with(ty, "(") {
+        ty = lil_slice(ty, 1, str_len(ty) - 1)
+    }
     if str_starts_with(ty, "errunion:") {
         // KIR 2 also spells Result[Value, ErrorUnion] as errunion:Value:Members.
         let end = lil_type_end(ty, 9) catch { return ty }
@@ -3631,18 +3635,26 @@ fn lil_pattern_bind(b: LilBody, value: LilValue, pattern: String) -> Result[void
         let tag = lil_inner(rest)
         let colon = lil_find(tag, 58, 0)
         if colon < 0 { return Ok(void) }
-        let bindings = split_vec(lil_tail(tag, colon + 1), ",")
-        defer bindings.destroy()
         let snapshot = try lil_alloca_named(b, value.ty, "match.snapshot")
         try lil_store(b, snapshot, value)
         let payload = lil_value(b, "ptr:u8", "getelementptr inbounds " + (try lil_type(m, value.ty)) +
                                 ", ptr " + snapshot.ptr + ", i32 0, i32 1")
         let mut offset = 0
-        for binding in bindings {
-            let split = lil_find(binding, 58, 0)
+        let mut start = colon + 1
+        while start < str_len(tag) {
+            let split = lil_find(tag, 58, start)
             if split < 0 { return Err("expected a typed enum binding") }
-            let name = lil_slice(binding, 0, split)
-            let ty = lil_tail(binding, split + 1)
+            let name = lil_slice(tag, start, split)
+            let mut end = split + 1
+            let mut depth = 0
+            while end < str_len(tag) {
+                let byte = str_at(tag, end)
+                if byte == 44 && depth == 0 { break }
+                if byte == 40 { depth += 1 }
+                if byte == 41 { depth -= 1 }
+                end += 1
+            }
+            let ty = lil_type_key(lil_slice(tag, split + 1, end))
             let metric = try lil_layout(m, ty, 0)
             if name != "_" {
                 let pointer = lil_value(b, "ptr:" + ty, "getelementptr i8, ptr " + payload.ir +
@@ -3650,6 +3662,7 @@ fn lil_pattern_bind(b: LilBody, value: LilValue, pattern: String) -> Result[void
                 try lil_bind(b, name, ty, try lil_load(b, LilPlace { ty: ty, ptr: pointer.ir, alignment: 1 }))
             }
             offset += lil_aligned(lil_max(8, metric.size), 8)
+            start = end + 1
         }
     }
     return Ok(void)
