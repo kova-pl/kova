@@ -1,0 +1,75 @@
+//! KOV-750 (G03) Unit Tests: 0.25/0.5 Fractional Quota, Sleep/Wrap/Cpuset Reset,
+//! Cross-Domain External Busy Separation, Unsupported Sensor `-1` & Non-Overlapping Tree Sum.
+
+package arg_governor
+
+import g00_baseline_contract
+import g03_pressure_sampler
+import std.collections.{Vec}
+
+test "g03_fractional_quota_reset_guards_cross_domain_and_non_overlapping_descendants" {
+    assert_eq(g03_compute_effective_cpu_capacity_milli(8000, 250, 0), 250)
+    assert_eq(g03_compute_effective_cpu_capacity_milli(500, 2000, 0), 500)
+
+    let normal_in = CounterWindowInput {
+        prev_mono_ms: 1000,
+        cur_mono_ms: 1250,
+        system_slept_between: false,
+        prev_domain_generation: 1,
+        cur_domain_generation: 1,
+        online_affinity_cpuset_milli: 8000,
+        ancestor_quota_milli: 4000,
+        outer_limit_milli: 0,
+        prev_domain_busy_ns: 1000000000,
+        cur_domain_busy_ns: 1750000000,
+        prev_managed_busy_ns: 500000000,
+        cur_managed_busy_ns: 1000000000,
+        same_cpu_domain: true,
+        mem_pressure_grade: PRESS_NOMINAL,
+        mem_available_bytes: 4294967296,
+        swap_out_delta_bytes: 0,
+        io_stall_permille: 5,
+        thermal_grade: PRESS_UNSUPPORTED,
+    }
+    let snap = g03_sample_pressure_window(normal_in)
+    assert_eq(snap.sample_quality, QUALITY_VALID)
+    assert_eq(snap.effective_cpu_capacity_milli, 4000)
+    assert_eq(snap.domain_total_busy_milli, 3000)
+    assert_eq(snap.managed_busy_milli, 2000)
+    assert_eq(snap.external_busy_milli, 1000)
+    assert_eq(snap.thermal_grade, PRESS_UNSUPPORTED)
+
+    // Sleep/suspend or counter wraparound -> resets baseline cleanly without negative spike!
+    let mut wrap_in = normal_in
+    wrap_in.cur_domain_busy_ns = 900000000
+    let wrap_snap = g03_sample_pressure_window(wrap_in)
+    assert_eq(wrap_snap.sample_quality, QUALITY_BASELINE_RESET_SLEEP_OR_WRAP)
+    assert_eq(wrap_snap.external_busy_milli, ARG_METRIC_STALE)
+    assert_eq(wrap_snap.conservative_hold_expansion, true)
+
+    // Cross-domain container vs host -> does NOT subtract mismatched busy counters!
+    let mut cross_in = normal_in
+    cross_in.same_cpu_domain = false
+    let cross_snap = g03_sample_pressure_window(cross_in)
+    assert_eq(cross_snap.sample_quality, QUALITY_CROSS_DOMAIN_SEPARATE)
+    assert_eq(cross_snap.external_busy_milli, ARG_METRIC_UNSUPPORTED)
+
+    // Non-overlapping tree CPU sum ignores parent's `cumulative_with_reaped_children_ns` inflation
+    let nodes = Vec[ManagedProcessNode].new()
+    nodes.push(ManagedProcessNode {
+        pid: 100,
+        self_only_cpu_ns: 200000000,
+        cumulative_with_reaped_children_ns: 900000000,
+        rss_bytes: 10485760,
+        detached_untracked_children: 0,
+    })
+    nodes.push(ManagedProcessNode {
+        pid: 101,
+        self_only_cpu_ns: 300000000,
+        cumulative_with_reaped_children_ns: 300000000,
+        rss_bytes: 20971520,
+        detached_untracked_children: 0,
+    })
+    assert_eq(g03_sum_non_overlapping_tree_cpu_ns(nodes, 50000000), 550000000)
+    nodes.destroy()
+}
