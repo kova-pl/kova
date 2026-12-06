@@ -1,7 +1,7 @@
-"""Kovar registry lockfiles, signed identity, and offline replay.
+"""Kova registry lockfiles, signed identity, and offline replay.
 
-This package defines ``kovar.registry.lock/v1`` and
-``kovar.registry.trust/v1``. It builds on :mod:`tools.registry.index_format`
+This package defines ``kova.registry.lock/v1`` and
+``kova.registry.trust/v1``. It builds on :mod:`tools.registry.index_format`
 and consumes :mod:`tools.registry.solver` resolutions without performing any
 network access.
 """
@@ -107,8 +107,8 @@ from .replay import (
     build_lockfile,
     create_lockfile,
     find_lockfile,
-    lock_snapshot,
     lock,
+    lock_snapshot,
     lockfile_from_resolution,
     lockfile_from_snapshot,
     offline_replay,

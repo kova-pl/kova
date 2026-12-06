@@ -354,7 +354,7 @@ def _add_output_arguments(parser: argparse.ArgumentParser) -> None:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="kovar-registry-lock",
+        prog="kova-registry-lock",
         description=(
             "Create canonical signed lockfiles, verify registry trust, and "
             "replay artifacts from an offline cache."
