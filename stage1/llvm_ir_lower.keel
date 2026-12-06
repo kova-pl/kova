@@ -1327,6 +1327,8 @@ fn lil_foreign_type(m: LilLowerer, f: LilFunction, index: i64, ty: String) -> St
     if symbol == "keel_abi_select_wait_fair" && index == 1 { return "ptr:void" }
     if symbol == "keel_vscope_spawn" && index != -1 { return "ptr:void" }
     if symbol == "keel_vthread_spawn_native" && index > 0 { return "ptr:void" }
+    if symbol == "keel_err_mgr_push" && index == 1 { return "ptr:void" }
+    if symbol == "keel_rt_trap_try_call" && (index == 1 || index == 3 || index == 4) { return "ptr:void" }
     if symbol == "keel_arena_create" && index == -1 { return "ptr:void" }
     if (symbol == "keel_arena_destroy" || symbol == "keel_arena_used" ||
         symbol == "keel_arena_live" || symbol == "keel_arena_alloc") && index == 0 { return "ptr:void" }
@@ -1530,6 +1532,10 @@ fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, Stri
     return lil_cast(b, value, f.ty)
 }
 
+fn lil_legacy_trap_parameter(f: LilFunction, index: i64) -> bool {
+    return index < 3 && str_starts_with(f.symbol, "keel_fn_$evidence.legacy.decide.")
+}
+
 fn lil_signature(m: LilLowerer, f: LilFunction, names: bool, attrs: bool) -> Result[String, String] {
     let arguments = Vec[String].new()
     defer arguments.destroy()
@@ -1541,7 +1547,8 @@ fn lil_signature(m: LilLowerer, f: LilFunction, names: bool, attrs: bool) -> Res
         let ty = if f.foreign {
             let abi_ty = lil_foreign_type(m, f, arguments.len(), param.ty)
             if attrs { try lil_c_param(m, abi_ty) } else { try lil_c_type(m, abi_ty) }
-        } else if arguments.is_empty() && f.borrowed { "ptr" } else { try lil_type(m, param.ty) }
+        } else if (arguments.is_empty() && f.borrowed) || lil_legacy_trap_parameter(f, arguments.len()) { "ptr" }
+        else { try lil_type(m, param.ty) }
         let nonnull = if !f.foreign && str_starts_with(param.ty, "ref:") { " nonnull" } else { "" }
         let name = if names { " %" + lil_quote(param.name + "." + i64_text(arguments.len())) } else { "" }
         arguments.push(ty + nonnull + name)
@@ -3033,7 +3040,15 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
         let argument = "%" + lil_quote(param.name + "." + i64_text(n))
         if n == 0 && f.borrowed {
             b.locals.push(LilBinding { name: param.name, ty: param.ty, slot: argument })
-        } else { try lil_bind(b, param.name, param.ty, LilValue { ty: param.ty, ir: argument }) }
+        } else {
+            // The runtime calls the generated legacy error policy with a
+            // context pointer and C strings. Borrow the strings for the call.
+            let value = if lil_legacy_trap_parameter(f, n) {
+                let pointer = LilValue { ty: "ptr:u8", ir: argument }
+                if n == 0 { try lil_cast(b, pointer, param.ty) } else { try lil_from_cstr(b, pointer, param.ty) }
+            } else { LilValue { ty: param.ty, ir: argument } }
+            try lil_bind(b, param.name, param.ty, value)
+        }
         n += 1
         p = param.next
     }
