@@ -714,6 +714,10 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
 endif()
 set(_keel_stage1_bootstrap_env
     "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}")
+if(KEEL_PREBUILT_KEELC AND NOT KEEL_BOOTSTRAP_BACKEND_RSP)
+    # Use this build's compact and crypto archives alongside the new bridge.
+    list(APPEND _keel_stage1_bootstrap_env "KEEL_RT_LIB=$<TARGET_FILE:keel_rt>")
+endif()
 set(_keel_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-seed-bin")
 set(_keel_seed_exe "${_keel_seed_dir}/keelc-seed${CMAKE_EXECUTABLE_SUFFIX}")
 
