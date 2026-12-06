@@ -1,0 +1,629 @@
+//! C1 (KOV-928): CLI `--coverage` Zero-Overhead Contract, Counter Linear Algebra,
+//! and Column-Accurate `SourceRegion` / Short-Circuit Branch Mapping Engine.
+//! 100% Pure Kovar implementation (Zero C / Zero C++), LLVM 23 compatible.
+
+package coverage
+
+import std.collections.{Vec}
+
+// Backend Execution Modes
+pub const COV_MODE_OFF: i64 = 0
+pub const COV_MODE_LLVM23_PROFDATA: i64 = 1
+pub const COV_MODE_NATIVE_FAST: i64 = 2
+
+// Output Report Format Bitmask Flags
+pub const COV_FMT_NONE: i64 = 0
+pub const COV_FMT_SUMMARY: i64 = 1
+pub const COV_FMT_LCOV: i64 = 2
+pub const COV_FMT_JSON: i64 = 4
+pub const COV_FMT_LLVM_PROFDATA: i64 = 8
+
+// Process Exit Codes
+pub const COV_EXIT_OK: i64 = 0
+pub const COV_EXIT_GATE_FAILED: i64 = 3
+
+// LLVM Coverage Mapping 2-Bit Counter Expression Tags
+pub const COUNTER_TAG_ZERO: i64 = 0
+pub const COUNTER_TAG_REF: i64 = 1
+pub const COUNTER_TAG_SUB: i64 = 2
+pub const COUNTER_TAG_ADD: i64 = 3
+
+// LLVM `CounterMappingRegion::RegionKind` Constants
+pub const REGION_CODE: i64 = 0
+pub const REGION_EXPANSION: i64 = 1
+pub const REGION_SKIPPED: i64 = 2
+pub const REGION_BRANCH: i64 = 4
+
+pub struct CoverageCliConfig {
+    pub enabled: bool
+    pub backend_mode: i64
+    pub format_mask: i64
+    pub fail_under_line_bps: i64
+    pub fail_under_branch_bps: i64
+    pub fail_under_fn_bps: i64
+    pub allocated_counter_bytes: i64
+}
+
+pub struct CounterBinaryExpr {
+    pub kind: i64
+    pub lhs_encoded: i64
+    pub rhs_encoded: i64
+}
+
+pub struct SourceRegion {
+    pub kind: i64
+    pub file_id: i64
+    pub line_start: i64
+    pub col_start: i64
+    pub line_end: i64
+    pub col_end: i64
+    pub primary_counter: i64
+    pub secondary_counter: i64
+    pub ssa_once_binding_id: i64
+}
+
+pub struct ArmSpan {
+    pub line_start: i64
+    pub col_start: i64
+    pub line_end: i64
+    pub col_end: i64
+}
+
+pub struct FunctionCoveragePlan {
+    pub file_id: i64
+    pub num_physical_counters: i64
+    pub next_ssa_temp_id: i64
+    pub structural_func_hash: i64
+    pub exprs: Vec[CounterBinaryExpr]
+    pub regions: Vec[SourceRegion]
+}
+
+@no_suspend
+pub fn cov_str_eq(a: String, b: String) -> bool {
+    return a == b
+}
+
+pub fn cov_parse_backend_mode(backend_arg: String) -> Result[i64, String] {
+    if cov_str_eq(backend_arg, "") || cov_str_eq(backend_arg, "llvm23") || cov_str_eq(backend_arg, "llvm-profdata") {
+        return Ok(COV_MODE_LLVM23_PROFDATA)
+    }
+    if cov_str_eq(backend_arg, "native-fast") || cov_str_eq(backend_arg, "fast") {
+        return Ok(COV_MODE_NATIVE_FAST)
+    }
+    return Err("invalid --coverage-backend (expected llvm23|native-fast)")
+}
+
+pub fn cov_parse_format_mask(format_arg: String) -> Result[i64, String] {
+    if cov_str_eq(format_arg, "") || cov_str_eq(format_arg, "summary") {
+        return Ok(COV_FMT_SUMMARY)
+    }
+    if cov_str_eq(format_arg, "lcov") {
+        return Ok(COV_FMT_LCOV)
+    }
+    if cov_str_eq(format_arg, "json") {
+        return Ok(COV_FMT_JSON)
+    }
+    if cov_str_eq(format_arg, "llvm-profdata") {
+        return Ok(COV_FMT_LLVM_PROFDATA)
+    }
+    if cov_str_eq(format_arg, "lcov,json") || cov_str_eq(format_arg, "json,lcov") {
+        return Ok(COV_FMT_LCOV | COV_FMT_JSON)
+    }
+    if cov_str_eq(format_arg, "summary,lcov,json") || cov_str_eq(format_arg, "all") {
+        return Ok(COV_FMT_SUMMARY | COV_FMT_LCOV | COV_FMT_JSON | COV_FMT_LLVM_PROFDATA)
+    }
+    return Err("invalid --coverage-format (expected summary|lcov|json|llvm-profdata|lcov,json|all)")
+}
+
+fn cov_validate_bps(bps: i64) -> bool {
+    return bps >= 0 && bps <= 10000
+}
+
+// Resolve CLI `--coverage` contract.
+// ZERO-OVERHEAD INVARIANT: When `has_coverage_flag` is false, zero counter bytes
+// and zero runtime/compile passes are scheduled (`COV_MODE_OFF`), while orphan
+// coverage subflags fail closed with a clear diagnostic.
+pub fn cov_resolve_cli_config(
+    has_coverage_flag: bool,
+    backend_arg: String,
+    format_arg: String,
+    fail_line_bps: i64,
+    fail_branch_bps: i64,
+    fail_fn_bps: i64,
+    estimated_counter_slots: i64
+) -> Result[CoverageCliConfig, String] {
+    if !cov_validate_bps(fail_line_bps) || !cov_validate_bps(fail_branch_bps) || !cov_validate_bps(fail_fn_bps) {
+        return Err("invalid --coverage-fail-under basis points (must be within 0..10000)")
+    }
+    if !has_coverage_flag {
+        if !cov_str_eq(backend_arg, "") || !cov_str_eq(format_arg, "") || fail_line_bps > 0 || fail_branch_bps > 0 || fail_fn_bps > 0 {
+            return Err("coverage sub-options require passing --coverage explicitly")
+        }
+        return Ok(CoverageCliConfig {
+            enabled: false,
+            backend_mode: COV_MODE_OFF,
+            format_mask: COV_FMT_NONE,
+            fail_under_line_bps: 0,
+            fail_under_branch_bps: 0,
+            fail_under_fn_bps: 0,
+            allocated_counter_bytes: 0,
+        })
+    }
+
+    let backend = try cov_parse_backend_mode(backend_arg)
+    let fmt_mask = try cov_parse_format_mask(format_arg)
+    let mut slots = estimated_counter_slots
+    if slots < 0 {
+        slots = 0
+    }
+    return Ok(CoverageCliConfig {
+        enabled: true,
+        backend_mode: backend,
+        format_mask: fmt_mask,
+        fail_under_line_bps: fail_line_bps,
+        fail_under_branch_bps: fail_branch_bps,
+        fail_under_fn_bps: fail_fn_bps,
+        allocated_counter_bytes: slots * 8,
+    })
+}
+
+@no_suspend
+pub fn cov_counter_zero() -> i64 {
+    return COUNTER_TAG_ZERO
+}
+
+@no_suspend
+pub fn cov_counter_ref(slot: i64) -> i64 {
+    return (slot << 2) | COUNTER_TAG_REF
+}
+
+fn cov_intern_binary_expr(
+    exprs: Vec[CounterBinaryExpr],
+    kind: i64,
+    lhs_encoded: i64,
+    rhs_encoded: i64
+) -> i64 {
+    let mut i: i64 = 0
+    let n = exprs.len()
+    while i < n {
+        let existing = exprs.index_get(i)
+        if existing.kind == kind && existing.lhs_encoded == lhs_encoded && existing.rhs_encoded == rhs_encoded {
+            return (i << 2) | kind
+        }
+        i = i + 1
+    }
+    let idx = exprs.len()
+    exprs.push(CounterBinaryExpr {
+        kind: kind,
+        lhs_encoded: lhs_encoded,
+        rhs_encoded: rhs_encoded,
+    })
+    return (idx << 2) | kind
+}
+
+pub fn cov_expr_sub(exprs: Vec[CounterBinaryExpr], lhs_encoded: i64, rhs_encoded: i64) -> i64 {
+    if rhs_encoded == COUNTER_TAG_ZERO {
+        return lhs_encoded
+    }
+    if lhs_encoded == rhs_encoded {
+        return COUNTER_TAG_ZERO
+    }
+    return cov_intern_binary_expr(exprs, COUNTER_TAG_SUB, lhs_encoded, rhs_encoded)
+}
+
+pub fn cov_expr_add(exprs: Vec[CounterBinaryExpr], lhs_encoded: i64, rhs_encoded: i64) -> i64 {
+    if lhs_encoded == COUNTER_TAG_ZERO {
+        return rhs_encoded
+    }
+    if rhs_encoded == COUNTER_TAG_ZERO {
+        return lhs_encoded
+    }
+    return cov_intern_binary_expr(exprs, COUNTER_TAG_ADD, lhs_encoded, rhs_encoded)
+}
+
+pub fn cov_eval_counter(
+    encoded: i64,
+    phys_counts: Vec[i64],
+    exprs: Vec[CounterBinaryExpr]
+) -> i64 {
+    let tag = encoded & 3
+    let idx = encoded >> 2
+    if tag == COUNTER_TAG_ZERO {
+        return 0
+    }
+    if tag == COUNTER_TAG_REF {
+        if idx < 0 || idx >= phys_counts.len() {
+            return 0
+        }
+        let v = phys_counts.index_get(idx)
+        if v < 0 {
+            return 0
+        }
+        return v
+    }
+    if idx < 0 || idx >= exprs.len() {
+        return 0
+    }
+    let node = exprs.index_get(idx)
+    let lhs_val = cov_eval_counter(node.lhs_encoded, phys_counts, exprs)
+    let rhs_val = cov_eval_counter(node.rhs_encoded, phys_counts, exprs)
+    if tag == COUNTER_TAG_SUB {
+        let diff = lhs_val - rhs_val
+        if diff < 0 {
+            return 0
+        }
+        return diff
+    }
+    return lhs_val + rhs_val
+}
+
+@no_suspend
+fn cov_mix_hash63(h: i64, item: i64) -> i64 {
+    let lo = (h & 0x3FFFFFFF) * 16777619
+    let hi = (h >> 19) ^ ((item & 0x7FFFFFFF) * 2654435761)
+    let mixed = (lo ^ (hi << 7) ^ (item & 0x7FFFFFFF)) & 0x7FFFFFFFFFFFFFFF
+    if mixed == 0 {
+        return 1
+    }
+    return mixed
+}
+
+pub fn cov_fn_begin(
+    file_id: i64,
+    line_start: i64,
+    col_start: i64,
+    line_end: i64,
+    col_end: i64
+) -> FunctionCoveragePlan {
+    let exprs = Vec[CounterBinaryExpr].new()
+    let regions = Vec[SourceRegion].new()
+    let entry_counter = cov_counter_ref(0)
+    regions.push(SourceRegion {
+        kind: REGION_CODE,
+        file_id: file_id,
+        line_start: line_start,
+        col_start: col_start,
+        line_end: line_end,
+        col_end: col_end,
+        primary_counter: entry_counter,
+        secondary_counter: 0,
+        ssa_once_binding_id: 0,
+    })
+    let h = cov_mix_hash63(0x14650FB0739D03, (line_end - line_start) * 257 + REGION_CODE)
+    return FunctionCoveragePlan {
+        file_id: file_id,
+        num_physical_counters: 1,
+        next_ssa_temp_id: 1,
+        structural_func_hash: h,
+        exprs: exprs,
+        regions: regions,
+    }
+}
+
+pub fn cov_alloc_counter(plan: FunctionCoveragePlan) -> (FunctionCoveragePlan, i64) {
+    let slot = plan.num_physical_counters
+    let next_hash = cov_mix_hash63(plan.structural_func_hash, slot + 17)
+    let updated = FunctionCoveragePlan {
+        file_id: plan.file_id,
+        num_physical_counters: slot + 1,
+        next_ssa_temp_id: plan.next_ssa_temp_id,
+        structural_func_hash: next_hash,
+        exprs: plan.exprs,
+        regions: plan.regions,
+    }
+    return (updated, cov_counter_ref(slot))
+}
+
+// Emit `if cond { then } [else { else }]` regions.
+// Allocates ONLY 1 physical counter `C_then`; `false_counter = parent - C_then`
+// covers both explicit `else` blocks AND implicit empty `else` paths!
+pub fn cov_emit_if_else(
+    plan: FunctionCoveragePlan,
+    parent_counter: i64,
+    cond_ls: i64,
+    cond_cs: i64,
+    cond_le: i64,
+    cond_ce: i64,
+    then_ls: i64,
+    then_cs: i64,
+    then_le: i64,
+    then_ce: i64,
+    has_explicit_else: bool,
+    else_ls: i64,
+    else_cs: i64,
+    else_le: i64,
+    else_ce: i64
+) -> (FunctionCoveragePlan, i64, i64) {
+    let (mut p, then_counter) = cov_alloc_counter(plan)
+    let false_counter = cov_expr_sub(p.exprs, parent_counter, then_counter)
+
+    p.regions.push(SourceRegion {
+        kind: REGION_CODE,
+        file_id: p.file_id,
+        line_start: cond_ls,
+        col_start: cond_cs,
+        line_end: cond_le,
+        col_end: cond_ce,
+        primary_counter: parent_counter,
+        secondary_counter: 0,
+        ssa_once_binding_id: 0,
+    })
+    p.regions.push(SourceRegion {
+        kind: REGION_BRANCH,
+        file_id: p.file_id,
+        line_start: cond_ls,
+        col_start: cond_cs,
+        line_end: cond_le,
+        col_end: cond_ce,
+        primary_counter: then_counter,
+        secondary_counter: false_counter,
+        ssa_once_binding_id: 0,
+    })
+    p.regions.push(SourceRegion {
+        kind: REGION_CODE,
+        file_id: p.file_id,
+        line_start: then_ls,
+        col_start: then_cs,
+        line_end: then_le,
+        col_end: then_ce,
+        primary_counter: then_counter,
+        secondary_counter: 0,
+        ssa_once_binding_id: 0,
+    })
+    if has_explicit_else {
+        p.regions.push(SourceRegion {
+            kind: REGION_CODE,
+            file_id: p.file_id,
+            line_start: else_ls,
+            col_start: else_cs,
+            line_end: else_le,
+            col_end: else_ce,
+            primary_counter: false_counter,
+            secondary_counter: 0,
+            ssa_once_binding_id: 0,
+        })
+    }
+    let tag_seed: i64 = if has_explicit_else { 101 } else { 103 }
+    p.structural_func_hash = cov_mix_hash63(p.structural_func_hash, tag_seed)
+    return (p, then_counter, false_counter)
+}
+
+// Emit `while cond { body }` regions:
+// Condition evaluates `parent + body` times (`true = body`, `false = parent`).
+pub fn cov_emit_while_loop(
+    plan: FunctionCoveragePlan,
+    parent_counter: i64,
+    cond_ls: i64,
+    cond_cs: i64,
+    cond_le: i64,
+    cond_ce: i64,
+    body_ls: i64,
+    body_cs: i64,
+    body_le: i64,
+    body_ce: i64
+) -> (FunctionCoveragePlan, i64) {
+    let (mut p, body_counter) = cov_alloc_counter(plan)
+    let cond_total = cov_expr_add(p.exprs, parent_counter, body_counter)
+
+    p.regions.push(SourceRegion {
+        kind: REGION_CODE,
+        file_id: p.file_id,
+        line_start: cond_ls,
+        col_start: cond_cs,
+        line_end: cond_le,
+        col_end: cond_ce,
+        primary_counter: cond_total,
+        secondary_counter: 0,
+        ssa_once_binding_id: 0,
+    })
+    p.regions.push(SourceRegion {
+        kind: REGION_BRANCH,
+        file_id: p.file_id,
+        line_start: cond_ls,
+        col_start: cond_cs,
+        line_end: cond_le,
+        col_end: cond_ce,
+        primary_counter: body_counter,
+        secondary_counter: parent_counter,
+        ssa_once_binding_id: 0,
+    })
+    p.regions.push(SourceRegion {
+        kind: REGION_CODE,
+        file_id: p.file_id,
+        line_start: body_ls,
+        col_start: body_cs,
+        line_end: body_le,
+        col_end: body_ce,
+        primary_counter: body_counter,
+        secondary_counter: 0,
+        ssa_once_binding_id: 0,
+    })
+    p.structural_func_hash = cov_mix_hash63(p.structural_func_hash, 211)
+    return (p, body_counter)
+}
+
+// Emit short-circuit `lhs && rhs` or `lhs || rhs` with SSA once-only temp binding
+// so side-effecting `lhs` expressions are guaranteed to evaluate strictly once.
+pub fn cov_emit_short_circuit_logic(
+    plan: FunctionCoveragePlan,
+    parent_counter: i64,
+    is_logical_or: bool,
+    lhs_ls: i64,
+    lhs_cs: i64,
+    lhs_le: i64,
+    lhs_ce: i64,
+    rhs_ls: i64,
+    rhs_cs: i64,
+    rhs_le: i64,
+    rhs_ce: i64
+) -> (FunctionCoveragePlan, i64, i64) {
+    let (mut p, rhs_counter) = cov_alloc_counter(plan)
+    let ssa_id = p.next_ssa_temp_id
+    p.next_ssa_temp_id = ssa_id + 1
+    let short_circuited = cov_expr_sub(p.exprs, parent_counter, rhs_counter)
+
+    let lhs_true = if is_logical_or { short_circuited } else { rhs_counter }
+    let lhs_false = if is_logical_or { rhs_counter } else { short_circuited }
+
+    p.regions.push(SourceRegion {
+        kind: REGION_CODE,
+        file_id: p.file_id,
+        line_start: lhs_ls,
+        col_start: lhs_cs,
+        line_end: lhs_le,
+        col_end: lhs_ce,
+        primary_counter: parent_counter,
+        secondary_counter: 0,
+        ssa_once_binding_id: ssa_id,
+    })
+    p.regions.push(SourceRegion {
+        kind: REGION_BRANCH,
+        file_id: p.file_id,
+        line_start: lhs_ls,
+        col_start: lhs_cs,
+        line_end: lhs_le,
+        col_end: lhs_ce,
+        primary_counter: lhs_true,
+        secondary_counter: lhs_false,
+        ssa_once_binding_id: ssa_id,
+    })
+    p.regions.push(SourceRegion {
+        kind: REGION_CODE,
+        file_id: p.file_id,
+        line_start: rhs_ls,
+        col_start: rhs_cs,
+        line_end: rhs_le,
+        col_end: rhs_ce,
+        primary_counter: rhs_counter,
+        secondary_counter: 0,
+        ssa_once_binding_id: 0,
+    })
+    let op_seed: i64 = if is_logical_or { 307 } else { 311 }
+    p.structural_func_hash = cov_mix_hash63(p.structural_func_hash, op_seed)
+    return (p, rhs_counter, ssa_id)
+}
+
+// Emit exhaustive `match` arms: allocates physical counters for arms `0..N-2`
+// and derives the final arm algebraically as `parent - sum(arms[0..N-2])`.
+pub fn cov_emit_match_arms(
+    plan: FunctionCoveragePlan,
+    parent_counter: i64,
+    arms: Vec[ArmSpan]
+) -> (FunctionCoveragePlan, Vec[i64]) {
+    let mut p = plan
+    let arm_counters = Vec[i64].new()
+    let total_arms = arms.len()
+    if total_arms == 0 {
+        return (p, arm_counters)
+    }
+
+    let mut sum_prev = cov_counter_zero()
+    let mut i: i64 = 0
+    while i < total_arms {
+        let span = arms.index_get(i)
+        let mut arm_cnt = cov_counter_zero()
+        if i + 1 < total_arms {
+            let (np, c) = cov_alloc_counter(p)
+            p = np
+            arm_cnt = c
+            sum_prev = cov_expr_add(p.exprs, sum_prev, arm_cnt)
+        } else {
+            arm_cnt = cov_expr_sub(p.exprs, parent_counter, sum_prev)
+        }
+        let not_taken = cov_expr_sub(p.exprs, parent_counter, arm_cnt)
+        p.regions.push(SourceRegion {
+            kind: REGION_CODE,
+            file_id: p.file_id,
+            line_start: span.line_start,
+            col_start: span.col_start,
+            line_end: span.line_end,
+            col_end: span.col_end,
+            primary_counter: arm_cnt,
+            secondary_counter: 0,
+            ssa_once_binding_id: 0,
+        })
+        p.regions.push(SourceRegion {
+            kind: REGION_BRANCH,
+            file_id: p.file_id,
+            line_start: span.line_start,
+            col_start: span.col_start,
+            line_end: span.line_end,
+            col_end: span.col_end,
+            primary_counter: arm_cnt,
+            secondary_counter: not_taken,
+            ssa_once_binding_id: 0,
+        })
+        arm_counters.push(arm_cnt)
+        i = i + 1
+    }
+    p.structural_func_hash = cov_mix_hash63(p.structural_func_hash, 401 + total_arms)
+    return (p, arm_counters)
+}
+
+pub fn cov_emit_skipped_region(
+    plan: FunctionCoveragePlan,
+    line_start: i64,
+    col_start: i64,
+    line_end: i64,
+    col_end: i64
+) -> FunctionCoveragePlan {
+    let mut p = plan
+    p.regions.push(SourceRegion {
+        kind: REGION_SKIPPED,
+        file_id: p.file_id,
+        line_start: line_start,
+        col_start: col_start,
+        line_end: line_end,
+        col_end: col_end,
+        primary_counter: COUNTER_TAG_ZERO,
+        secondary_counter: 0,
+        ssa_once_binding_id: 0,
+    })
+    p.structural_func_hash = cov_mix_hash63(p.structural_func_hash, 503)
+    return p
+}
+
+@no_suspend
+fn cov_region_precedes(a: SourceRegion, b: SourceRegion) -> bool {
+    if a.line_start != b.line_start {
+        return a.line_start < b.line_start
+    }
+    if a.col_start != b.col_start {
+        return a.col_start < b.col_start
+    }
+    if a.kind != b.kind {
+        return a.kind < b.kind
+    }
+    if a.line_end != b.line_end {
+        return a.line_end > b.line_end
+    }
+    return a.col_end > b.col_end
+}
+
+// Sort regions monotonically by `(line_start, col_start, kind)` so delta-line
+// encoding in LLVM `__llvm_covfun` is always non-negative (`DeltaLineStart >= 0`).
+pub fn cov_finalize_fn_plan(plan: FunctionCoveragePlan) -> FunctionCoveragePlan {
+    let mut p = plan
+    let n = p.regions.len()
+    let mut i: i64 = 1
+    while i < n {
+        let key = p.regions.index_get(i)
+        let mut j = i - 1
+        while j >= 0 && cov_region_precedes(key, p.regions.index_get(j)) {
+            let prev = p.regions.index_get(j)
+            p.regions.set(j + 1, prev)
+            j = j - 1
+        }
+        p.regions.set(j + 1, key)
+        i = i + 1
+    }
+    p.structural_func_hash = cov_mix_hash63(p.structural_func_hash, n * 31 + p.num_physical_counters)
+    return p
+}
+
+pub fn cov_destroy_fn_plan(plan: FunctionCoveragePlan) {
+    let exprs = plan.exprs
+    let regions = plan.regions
+    exprs.destroy()
+    regions.destroy()
+}

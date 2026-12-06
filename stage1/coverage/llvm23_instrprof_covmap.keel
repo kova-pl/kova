@@ -1,0 +1,523 @@
+//! C2 (KOV-929): Pure-Kovar LLVM 23 `InstrProf` IR Emitter, `CovMapVersion::Version7`
+//! (`__llvm_covfun` / `__llvm_covmap`) Binary Encoder, RFC 1321 MD5, and Zero-C Profile Writer.
+//! 100% Pure Kovar implementation (Zero C / Zero C++, zero `libclang_rt` / `zlib` dependency).
+
+package coverage
+
+import region_contract
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, contains}
+
+pub const COVMAP_VERSION_7_ENUM: i64 = 6
+pub const PSEUDO_HEADER_ZERO_CODE: i64 = 0
+pub const PSEUDO_HEADER_SKIPPED: i64 = 16
+pub const PSEUDO_HEADER_BRANCH: i64 = 32
+
+pub struct Md5Low64 {
+    pub lo32: i64
+    pub hi32: i64
+}
+
+pub struct EncodedCovMapBundle {
+    pub filenames_bytes: Vec[i64]
+    pub unpadded_filenames_len: i64
+    pub filenames_ref: Md5Low64
+}
+
+pub struct EncodedCovFunRecord {
+    pub fn_symbol: String
+    pub name_ref: Md5Low64
+    pub func_hash: i64
+    pub filenames_ref: Md5Low64
+    pub num_counters: i64
+    pub payload_bytes: Vec[i64]
+}
+
+pub fn cov_string_to_bytes(s: String) -> Vec[i64] {
+    let out = Vec[i64].new()
+    let n = byte_len(s)
+    let mut i: i64 = 0
+    while i < n {
+        let ch = byte_at(s, i) & 255
+        out.push(ch)
+        i = i + 1
+    }
+    return out
+}
+
+pub fn cov_push_uleb128(out: Vec[i64], val: i64) {
+    let mut v = val
+    if v < 0 {
+        v = 0
+    }
+    while true {
+        let low7 = v & 127
+        v = v >> 7
+        if v != 0 {
+            out.push(low7 | 128)
+        } else {
+            out.push(low7)
+            break
+        }
+    }
+}
+
+pub fn cov_read_uleb128(buf: Vec[i64], start_off: i64) -> (i64, i64) {
+    let mut val: i64 = 0
+    let mut shift: i64 = 0
+    let mut i = start_off
+    let n = buf.len()
+    while i < n {
+        let b = buf.index_get(i) & 255
+        i = i + 1
+        val = val | ((b & 127) << shift)
+        if (b & 128) == 0 {
+            return (val, i)
+        }
+        shift = shift + 7
+    }
+    return (val, i)
+}
+
+@no_suspend
+fn md5_rotl32(x: i64, s: i64) -> i64 {
+    let u = x & 0xFFFFFFFF
+    return ((u << s) | (u >> (32 - s))) & 0xFFFFFFFF
+}
+
+fn build_md5_k_table() -> Vec[i64] {
+    let k = Vec[i64].new()
+    k.push(0xD76AA478); k.push(0xE8C7B756); k.push(0x242070DB); k.push(0xC1BDCEEE)
+    k.push(0xF57C0FAF); k.push(0x4787C62A); k.push(0xA8304613); k.push(0xFD469501)
+    k.push(0x698098D8); k.push(0x8B44F7AF); k.push(0xFFFF5BB1); k.push(0x895CD7BE)
+    k.push(0x6B901122); k.push(0xFD987193); k.push(0xA679438E); k.push(0x49B40821)
+    k.push(0xF61E2562); k.push(0xC040B340); k.push(0x265E5A51); k.push(0xE9B6C7AA)
+    k.push(0xD62F105D); k.push(0x02441453); k.push(0xD8A1E681); k.push(0xE7D3FBC8)
+    k.push(0x21E1CDE6); k.push(0xC33707D6); k.push(0xF4D50D87); k.push(0x455A14ED)
+    k.push(0xA9E3E905); k.push(0xFCEFA3F8); k.push(0x676F02D9); k.push(0x8D2A4C8A)
+    k.push(0xFFFA3942); k.push(0x8771F681); k.push(0x6D9D6122); k.push(0xFDE5380C)
+    k.push(0xA4BEEA44); k.push(0x4BDECFA9); k.push(0xF6BB4B60); k.push(0xBEBFBC70)
+    k.push(0x289B7EC6); k.push(0xEAA127FA); k.push(0xD4EF3085); k.push(0x04881D05)
+    k.push(0xD9D4D039); k.push(0xE6DB99E5); k.push(0x1FA27CF8); k.push(0xC4AC5665)
+    k.push(0xF4292244); k.push(0x432AFF97); k.push(0xAB9423A7); k.push(0xFC93A039)
+    k.push(0x655B59C3); k.push(0x8F0CCC92); k.push(0xFFEFF47D); k.push(0x85845DD1)
+    k.push(0x6FA87E4F); k.push(0xFE2CE6E0); k.push(0xA3014314); k.push(0x4E0811A1)
+    k.push(0xF7537E82); k.push(0xBD3AF235); k.push(0x2AD7D2BB); k.push(0xEB86D391)
+    return k
+}
+
+fn build_md5_s_table() -> Vec[i64] {
+    let s = Vec[i64].new()
+    let mut r: i64 = 0
+    while r < 4 {
+        s.push(7); s.push(12); s.push(17); s.push(22)
+        r = r + 1
+    }
+    r = 0
+    while r < 4 {
+        s.push(5); s.push(9); s.push(14); s.push(20)
+        r = r + 1
+    }
+    r = 0
+    while r < 4 {
+        s.push(4); s.push(11); s.push(16); s.push(23)
+        r = r + 1
+    }
+    r = 0
+    while r < 4 {
+        s.push(6); s.push(10); s.push(15); s.push(21)
+        r = r + 1
+    }
+    return s
+}
+
+// Pure-Kovar RFC 1321 MD5 returning little-endian lower 64 bits (`lo32`, `hi32`),
+// matching LLVM `IndexedInstrProf::ComputeHash` (`MD5Result::low()`).
+pub fn cov_md5_low64(input: Vec[i64]) -> Md5Low64 {
+    let msg = Vec[i64].new()
+    let orig_len = input.len()
+    let mut i: i64 = 0
+    while i < orig_len {
+        msg.push(input.index_get(i) & 255)
+        i = i + 1
+    }
+    msg.push(0x80)
+    while (msg.len() % 64) != 56 {
+        msg.push(0)
+    }
+    let bit_len = orig_len * 8
+    let mut b: i64 = 0
+    while b < 8 {
+        msg.push((bit_len >> (b * 8)) & 255)
+        b = b + 1
+    }
+
+    let k_tab = build_md5_k_table()
+    let s_tab = build_md5_s_table()
+    let words = Vec[i64].new()
+    let mut w_idx: i64 = 0
+    while w_idx < 16 {
+        words.push(0)
+        w_idx = w_idx + 1
+    }
+
+    let mut a0: i64 = 0x67452301
+    let mut b0: i64 = 0xEFCDAB89
+    let mut c0: i64 = 0x98BADCFE
+    let mut d0: i64 = 0x10325476
+
+    let total = msg.len()
+    let mut chunk_off: i64 = 0
+    while chunk_off < total {
+        let mut j: i64 = 0
+        while j < 16 {
+            let base = chunk_off + j * 4
+            let w0 = msg.index_get(base) & 255
+            let w1 = (msg.index_get(base + 1) & 255) << 8
+            let w2 = (msg.index_get(base + 2) & 255) << 16
+            let w3 = (msg.index_get(base + 3) & 255) << 24
+            let w = w0 | w1 | w2 | w3
+            words.set(j, w & 0xFFFFFFFF)
+            j = j + 1
+        }
+
+        let mut a = a0
+        let mut bb = b0
+        let mut c = c0
+        let mut d = d0
+
+        let mut step: i64 = 0
+        while step < 64 {
+            let mut f: i64 = 0
+            let mut g: i64 = 0
+            if step < 16 {
+                f = (bb & c) | ((bb ^ 0xFFFFFFFF) & d)
+                g = step
+            } else if step < 32 {
+                f = (d & bb) | ((d ^ 0xFFFFFFFF) & c)
+                g = (5 * step + 1) % 16
+            } else if step < 48 {
+                f = bb ^ c ^ d
+                g = (3 * step + 5) % 16
+            } else {
+                f = c ^ (bb | (d ^ 0xFFFFFFFF))
+                g = (7 * step) % 16
+            }
+            let sum = (a + (f & 0xFFFFFFFF) + k_tab.index_get(step) + words.index_get(g)) & 0xFFFFFFFF
+            let rotated = md5_rotl32(sum, s_tab.index_get(step))
+            a = d
+            d = c
+            c = bb
+            bb = (bb + rotated) & 0xFFFFFFFF
+            step = step + 1
+        }
+
+        a0 = (a0 + a) & 0xFFFFFFFF
+        b0 = (b0 + bb) & 0xFFFFFFFF
+        c0 = (c0 + c) & 0xFFFFFFFF
+        d0 = (d0 + d) & 0xFFFFFFFF
+        chunk_off = chunk_off + 64
+    }
+
+    words.destroy()
+    s_tab.destroy()
+    k_tab.destroy()
+    msg.destroy()
+    return Md5Low64 { lo32: a0, hi32: b0 }
+}
+
+pub fn cov_md5_str_low64(s: String) -> Md5Low64 {
+    let bs = cov_string_to_bytes(s)
+    let res = cov_md5_low64(bs)
+    bs.destroy()
+    return res
+}
+
+fn cov_hex_nibble_upper(n: i64) -> String {
+    let v = n & 15
+    if v == 0 { return "0" }
+    if v == 1 { return "1" }
+    if v == 2 { return "2" }
+    if v == 3 { return "3" }
+    if v == 4 { return "4" }
+    if v == 5 { return "5" }
+    if v == 6 { return "6" }
+    if v == 7 { return "7" }
+    if v == 8 { return "8" }
+    if v == 9 { return "9" }
+    if v == 10 { return "A" }
+    if v == 11 { return "B" }
+    if v == 12 { return "C" }
+    if v == 13 { return "D" }
+    if v == 14 { return "E" }
+    return "F"
+}
+
+fn cov_format_hex8_upper(u32_val: i64) -> String {
+    let mut out = ""
+    let mut shift: i64 = 28
+    while shift >= 0 {
+        let nib = cov_hex_nibble_upper((u32_val >> shift) & 15)
+        out = f"{out}{nib}"
+        shift = shift - 4
+    }
+    return out
+}
+
+pub fn cov_md5_format_hex16_upper(h: Md5Low64) -> String {
+    let hi_s = cov_format_hex8_upper(h.hi32)
+    let lo_s = cov_format_hex8_upper(h.lo32)
+    return f"{hi_s}{lo_s}"
+}
+
+// Format unsigned 64-bit `(lo32, hi32)` as exact two's-complement signed `i64` decimal
+// literal for LLVM IR (`i64 <val>`), safely handling bit-63 negative values without overflow.
+pub fn cov_md5_format_signed_i64(h: Md5Low64) -> String {
+    let lo = h.lo32 & 0xFFFFFFFF
+    let hi = h.hi32 & 0xFFFFFFFF
+    if hi < 0x80000000 {
+        let pos: i64 = (hi << 32) | lo
+        return f"{pos}"
+    }
+    if hi == 0x80000000 && lo == 0 {
+        return "-9223372036854775808"
+    }
+    let inv_hi = (hi ^ 0xFFFFFFFF) & 0x7FFFFFFF
+    let inv_lo = lo ^ 0xFFFFFFFF
+    let mag_minus_one: i64 = (inv_hi << 32) | inv_lo
+    let mag: i64 = mag_minus_one + 1
+    return f"-{mag}"
+}
+
+pub fn cov_format_llvm_bytes_literal(buf: Vec[i64]) -> String {
+    let mut s = "c\""
+    let n = buf.len()
+    let mut i: i64 = 0
+    while i < n {
+        let b = buf.index_get(i) & 255
+        let h1 = cov_hex_nibble_upper(b >> 4)
+        let h2 = cov_hex_nibble_upper(b & 15)
+        s = f"{s}\\{h1}{h2}"
+        i = i + 1
+    }
+    return f"{s}\""
+}
+
+// Encode uncompressed `__llvm_covmap` (Version 7 / enum 6) filenames section.
+// Uses `CompressedLen = 0` so zero `zlib` C runtime dependency is ever required.
+pub fn cov_encode_covmap_filenames(filenames: Vec[String]) -> EncodedCovMapBundle {
+    let raw_list = Vec[i64].new()
+    let count = filenames.len()
+    let mut i: i64 = 0
+    while i < count {
+        let fb = cov_string_to_bytes(filenames.index_get(i))
+        cov_push_uleb128(raw_list, fb.len())
+        let mut j: i64 = 0
+        while j < fb.len() {
+            raw_list.push(fb.index_get(j))
+            j = j + 1
+        }
+        fb.destroy()
+        i = i + 1
+    }
+
+    let unpadded = Vec[i64].new()
+    cov_push_uleb128(unpadded, count)
+    cov_push_uleb128(unpadded, raw_list.len())
+    cov_push_uleb128(unpadded, 0)
+    let mut k: i64 = 0
+    while k < raw_list.len() {
+        unpadded.push(raw_list.index_get(k))
+        k = k + 1
+    }
+    raw_list.destroy()
+
+    let unpadded_len = unpadded.len()
+    let fref = cov_md5_low64(unpadded)
+    while (unpadded.len() % 8) != 0 {
+        unpadded.push(0)
+    }
+    return EncodedCovMapBundle {
+        filenames_bytes: unpadded,
+        unpadded_filenames_len: unpadded_len,
+        filenames_ref: fref,
+    }
+}
+
+// Encode per-function `__llvm_covfun` payload (VirtualFileMapping + CounterExprs + Regions).
+pub fn cov_encode_covfun_payload(
+    virtual_file_indices: Vec[i64],
+    plan: FunctionCoveragePlan
+) -> Vec[i64] {
+    let out = Vec[i64].new()
+
+    // 1. Virtual file index mapping
+    cov_push_uleb128(out, virtual_file_indices.len())
+    let mut fi: i64 = 0
+    while fi < virtual_file_indices.len() {
+        cov_push_uleb128(out, virtual_file_indices.index_get(fi))
+        fi = fi + 1
+    }
+
+    // 2. Counter expressions table (`CounterBinaryExpr`)
+    let expr_count = plan.exprs.len()
+    cov_push_uleb128(out, expr_count)
+    let mut ei: i64 = 0
+    while ei < expr_count {
+        let ex = plan.exprs.index_get(ei)
+        cov_push_uleb128(out, ex.lhs_encoded)
+        cov_push_uleb128(out, ex.rhs_encoded)
+        ei = ei + 1
+    }
+
+    // 3. Monotonically sorted `CounterMappingRegion` entries
+    let reg_count = plan.regions.len()
+    cov_push_uleb128(out, reg_count)
+    let mut prev_line: i64 = 0
+    let mut ri: i64 = 0
+    while ri < reg_count {
+        let reg = plan.regions.index_get(ri)
+        if reg.kind == REGION_BRANCH {
+            cov_push_uleb128(out, PSEUDO_HEADER_BRANCH)
+            cov_push_uleb128(out, reg.primary_counter)
+            cov_push_uleb128(out, reg.secondary_counter)
+        } else if reg.kind == REGION_SKIPPED {
+            cov_push_uleb128(out, PSEUDO_HEADER_SKIPPED)
+        } else {
+            if reg.primary_counter == COUNTER_TAG_ZERO {
+                cov_push_uleb128(out, PSEUDO_HEADER_ZERO_CODE)
+            } else {
+                cov_push_uleb128(out, reg.primary_counter)
+            }
+        }
+
+        let mut delta_line = reg.line_start - prev_line
+        if delta_line < 0 {
+            delta_line = 0
+        }
+        prev_line = reg.line_start
+        let mut num_lines = reg.line_end - reg.line_start
+        if num_lines < 0 {
+            num_lines = 0
+        }
+        cov_push_uleb128(out, delta_line)
+        cov_push_uleb128(out, reg.col_start)
+        cov_push_uleb128(out, num_lines)
+        cov_push_uleb128(out, reg.col_end)
+        ri = ri + 1
+    }
+    return out
+}
+
+pub fn cov_build_covfun_record(
+    fn_symbol: String,
+    filenames_ref: Md5Low64,
+    virtual_file_indices: Vec[i64],
+    plan: FunctionCoveragePlan
+) -> EncodedCovFunRecord {
+    let payload = cov_encode_covfun_payload(virtual_file_indices, plan)
+    let name_ref = cov_md5_str_low64(fn_symbol)
+    return EncodedCovFunRecord {
+        fn_symbol: fn_symbol,
+        name_ref: name_ref,
+        func_hash: plan.structural_func_hash,
+        filenames_ref: filenames_ref,
+        num_counters: plan.num_physical_counters,
+        payload_bytes: payload,
+    }
+}
+
+pub fn cov_emit_instrprof_increment_ir(
+    fn_symbol: String,
+    func_hash: i64,
+    num_counters: i64,
+    slot_idx: i64
+) -> String {
+    return f"  call void @llvm.instrprof.increment(ptr @__profn_{fn_symbol}, i64 {func_hash}, i32 {num_counters}, i32 {slot_idx})"
+}
+
+// Emit module-level LLVM 23 globals (`__llvm_profile_runtime`, `@__profn_*`,
+// `@__covrec_*`, `@__llvm_coverage_mapping`, `@llvm.used`, and intrinsic decl).
+pub fn cov_emit_llvm23_coverage_globals_ir(
+    target_triple: String,
+    covmap: EncodedCovMapBundle,
+    records: Vec[EncodedCovFunRecord]
+) -> String {
+    let mut ir = f"target triple = \"{target_triple}\"\n@__llvm_profile_runtime = hidden global i32 0\n"
+
+    let macho = contains(target_triple, "-apple-")
+    let covfun_section = if macho { "__LLVM_COV,__llvm_covfun" } else { "__llvm_covfun" }
+    let covmap_section = if macho { "__LLVM_COV,__llvm_covmap" } else { "__llvm_covmap" }
+    let comdat = if macho { "" } else { ", comdat" }
+    let rec_count = records.len()
+    let mut i: i64 = 0
+    if !macho {
+        while i < rec_count {
+            let rec = records.index_get(i)
+            let hex_id = cov_md5_format_hex16_upper(rec.name_ref)
+            ir = f"{ir}$__covrec_{hex_id}u = comdat any\n"
+            i = i + 1
+        }
+    }
+
+    let mut used_list = ""
+    i = 0
+    while i < rec_count {
+        let rec = records.index_get(i)
+        let sym_bytes = cov_string_to_bytes(rec.fn_symbol)
+        let sym_len = sym_bytes.len()
+        let sym_lit = cov_format_llvm_bytes_literal(sym_bytes)
+        sym_bytes.destroy()
+
+        let hex_id = cov_md5_format_hex16_upper(rec.name_ref)
+        let nref_str = cov_md5_format_signed_i64(rec.name_ref)
+        let fref_str = cov_md5_format_signed_i64(rec.filenames_ref)
+        let dsize = rec.payload_bytes.len()
+        let payload_lit = cov_format_llvm_bytes_literal(rec.payload_bytes)
+        let fn_sym = rec.fn_symbol
+        let fhash = rec.func_hash
+
+        ir = f"{ir}@__profn_{fn_sym} = private constant [{sym_len} x i8] {sym_lit}\n"
+        ir = f"{ir}@__covrec_{hex_id}u = linkonce_odr hidden constant <{{ i64, i32, i64, i64, [{dsize} x i8] }}> <{{ i64 {nref_str}, i32 {dsize}, i64 {fhash}, i64 {fref_str}, [{dsize} x i8] {payload_lit} }}>, section \"{covfun_section}\"{comdat}, align 8\n"
+        used_list = f"{used_list}ptr @__covrec_{hex_id}u, "
+        i = i + 1
+    }
+
+    let padded_len = covmap.filenames_bytes.len()
+    let unpadded_len = covmap.unpadded_filenames_len
+    let covmap_lit = cov_format_llvm_bytes_literal(covmap.filenames_bytes)
+    ir = f"{ir}@__llvm_coverage_mapping = private constant {{ {{ i32, i32, i32, i32 }}, [{padded_len} x i8] }} {{ {{ i32, i32, i32, i32 }} {{ i32 0, i32 {unpadded_len}, i32 0, i32 {COVMAP_VERSION_7_ENUM} }}, [{padded_len} x i8] {covmap_lit} }}, section \"{covmap_section}\", align 8\n"
+
+    let used_total = rec_count + 1
+    ir = f"{ir}@llvm.used = appending global [{used_total} x ptr] [{used_list}ptr @__llvm_coverage_mapping], section \"llvm.metadata\"\n"
+    ir = f"{ir}declare void @llvm.instrprof.increment(ptr, i64, i32, i32)\n"
+    return ir
+}
+
+// Emit standard LLVM `.proftext` profile record directly loadable by `llvm-profdata-23 merge`.
+pub fn cov_emit_proftext_record(
+    fn_symbol: String,
+    func_hash: i64,
+    phys_counts: Vec[i64]
+) -> String {
+    let n = phys_counts.len()
+    let mut out = f"{fn_symbol}\n# Func Hash:\n{func_hash}\n# Num Counters:\n{n}\n# Counter Values:\n"
+    let mut i: i64 = 0
+    while i < n {
+        let v = phys_counts.index_get(i)
+        out = f"{out}{v}\n"
+        i = i + 1
+    }
+    out = f"{out}\n"
+    return out
+}
+
+pub fn cov_destroy_covmap_bundle(bundle: EncodedCovMapBundle) {
+    let b = bundle.filenames_bytes
+    b.destroy()
+}
+
+pub fn cov_destroy_covfun_record(rec: EncodedCovFunRecord) {
+    let b = rec.payload_bytes
+    b.destroy()
+}
