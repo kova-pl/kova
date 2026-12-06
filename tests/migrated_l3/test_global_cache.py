@@ -429,6 +429,8 @@ class GlobalCacheCase(unittest.TestCase):
         _, cold, _ = self.build(worktree, expect_cold=True)
         objects = self.cgu_object_choices()
         object_path = objects[0]
+        if os.name == "nt":
+            object_path.chmod(0o644)
         object_path.unlink()
         binary, missing, _ = self.build(worktree)
         self.assertEqual(

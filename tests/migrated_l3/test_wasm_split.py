@@ -191,7 +191,7 @@ class CompilerTestCase(unittest.TestCase):
             "KEEL_CACHE_DIR": str(self.cache / "local"),
         }
         (self.project / "keel.mod").write_text('{name: "app", version: "0.1.0"}\n', encoding="utf-8")
-        (self.project / "main.keel").write_text(SOURCE, encoding="utf-8")
+        (self.project / "main.keel").write_text(SOURCE, encoding="utf-8", newline="\n")
         for name, text in MODULES.items():
             (self.project / name).write_text(text, encoding="utf-8")
 

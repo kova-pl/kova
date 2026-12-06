@@ -354,7 +354,7 @@ fn migrated_pointer(p: *mut u8) -> *const u32 { return unsafe { p as *const u32 
                    + '\n'.join(checks) + '\n}\n')
         with tempfile.TemporaryDirectory(prefix='keel-bc04-hash-') as directory:
             path = Path(directory) / 'hash_test.keel'
-            path.write_text(harness)
+            path.write_text(harness, encoding="utf-8")
             result = subprocess.run([COMPILER, 'test', path], cwd=ROOT,
                                     capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
