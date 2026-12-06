@@ -5,7 +5,7 @@ import std.collections.{Vec}
 import std.internal.rt
 // Existing runtime value bridge, also used by std.json. Unlike C-string
 // helpers, these operations preserve embedded NUL bytes and explicit lengths.
-pub extern "c" fn keel_buf_take_text_value(h: i64) -> i64
+pub extern "C" fn keel_buf_take_text_value(h: i64) -> i64
 pub fn build_text_len(text: String) -> i64 { return text.len }
 pub fn build_text_at(text: String, index: i64) -> i64 {
     if index < 0 || index >= text.len { return -1 }
@@ -69,7 +69,7 @@ pub fn build_name_valid(name: String) -> bool {
 // Matches detail::lookup_keyword; lazy remains a contextual identifier.
 pub fn build_reserved_name(name: String) -> bool {
     let keywords = "|package|import|pub|struct|enum|trait|impl|fn|type|comptime|let|const|ref|mut|move|new|return|if|else|match|select|for|in|while|break|continue|defer|errdefer|using|with|try|catch|orelse|context|true|false|void|dyn|own|as|test|extern|unsafe|fuzz|bench|"
-    return build_text_contains(keywords, "|" ++ name ++ "|")
+    return build_text_contains(keywords, "|" + name + "|")
 }
 
 pub fn build_version_valid(text: String) -> bool {
@@ -106,7 +106,7 @@ pub fn build_cli_uint(text: String) -> Option[u64] {
 pub fn build_cli_i64(text: String) -> Option[i64] {
     let negative = build_text_starts(text, "-")
     let digits = if negative { build_text_slice(text, 1, build_text_len(text)) } else { text }
-    let magnitude = build_cli_uint(digits) orelse { return None }
+    let Some(magnitude) = build_cli_uint(digits) else { return None }
     let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
     if magnitude > limit { return None }
     if negative && magnitude != 0 { return Some(-builtin.lossy_to[i64](magnitude - 1) - 1) }
@@ -125,7 +125,10 @@ pub fn build_opt_flag(flag: String) -> Option[i64] {
 // The current CLI has debug/release defaults; optimization remains explicit.
 pub fn build_profile(release: bool, optimization: String, symbols: String) -> Result[BuildProfile, String] {
     let mut level: i64 = if release { 3 } else { 0 }
-    if optimization != "" { level = build_opt_flag(optimization) orelse { return Err("invalid optimization flag") } }
+    if optimization != "" {
+        let Some(value) = build_opt_flag(optimization) else { return Err("invalid optimization flag") }
+        level = value
+    }
     if symbols != "none" && symbols != "line-tables" { return Err("invalid release symbols") }
     return Ok(BuildProfile { opt_level: level, release_symbols: symbols })
 }
@@ -170,7 +173,7 @@ fn build_tag_known(tags: Vec[String], tag: String) -> bool {
 fn build_option_check(definition: BuildOptionDef, value: BuildOptionValue) -> Result[void, String] {
     if build_option_type(definition.default_value) != build_option_type(value) { return Err("build option type mismatch") }
     match value {
-        BuildOptionValue.Tag(tag) => { if !build_tag_known(definition.enum_tags, tag) { return Err("unknown enum tag `" ++ tag ++ "`") } },
+        BuildOptionValue.Tag(tag) => { if !build_tag_known(definition.enum_tags, tag) { return Err("unknown enum tag `" + tag + "`") } },
         BuildOptionValue.Text(text) => { if build_text_contains(text, "\0") { return Err("String build options cannot contain NUL") } },
         _ => {},
     }
@@ -179,7 +182,7 @@ fn build_option_check(definition: BuildOptionDef, value: BuildOptionValue) -> Re
 // On success the registry owns enum_tags; on failure the caller retains it.
 pub fn build_option_declare(options: BuildOptions, definition: BuildOptionDef) -> Result[void, String] {
     if !build_name_valid(definition.name) { return Err("invalid build option name") }
-    if build_option_find(options, definition.name) >= 0 { return Err("duplicate build option `" ++ definition.name ++ "`") }
+    if build_option_find(options, definition.name) >= 0 { return Err("duplicate build option `" + definition.name + "`") }
     if build_option_type(definition.default_value) != 3 && !definition.enum_tags.is_empty() { return Err("enum tags require an enum option") }
     let mut i = 0
     while i < definition.enum_tags.len() {
@@ -194,8 +197,8 @@ pub fn build_option_declare(options: BuildOptions, definition: BuildOptionDef) -
     i = 0
     while i < options.definitions.len() {
         let other = options.definitions.index_get(i)
-        if (!other.enum_tags.is_empty() && definition.name == "Option_" ++ other.name) ||
-           (!definition.enum_tags.is_empty() && other.name == "Option_" ++ definition.name) { return Err("build option collides with a generated enum name") }
+        if (!other.enum_tags.is_empty() && definition.name == "Option_" + other.name) ||
+           (!definition.enum_tags.is_empty() && other.name == "Option_" + definition.name) { return Err("build option collides with a generated enum name") }
         i += 1
     }
     let mut stored = definition; stored.current_value = definition.default_value
@@ -204,7 +207,7 @@ pub fn build_option_declare(options: BuildOptions, definition: BuildOptionDef) -
 }
 pub fn build_option_apply(options: BuildOptions, name: String, value: BuildOptionValue) -> Result[void, String] {
     let slot = build_option_find(options, name)
-    if slot < 0 { return Err("unknown build option `-D" ++ name ++ "`") }
+    if slot < 0 { return Err("unknown build option `-D" + name + "`") }
     let mut definition = options.definitions.index_get(slot)
     try build_option_check(definition, value)
     definition.current_value = value; options.definitions.set(slot, definition)
@@ -212,14 +215,14 @@ pub fn build_option_apply(options: BuildOptions, name: String, value: BuildOptio
 }
 pub fn build_option_flag(options: BuildOptions, name: String, raw: String) -> Result[void, String] {
     let slot = build_option_find(options, name)
-    if slot < 0 { return Err("unknown build option `-D" ++ name ++ "`") }
+    if slot < 0 { return Err("unknown build option `-D" + name + "`") }
     let definition = options.definitions.index_get(slot)
     match definition.default_value {
         BuildOptionValue.Bool(_) => {
             if raw == "true" || raw == "1" { return build_option_apply(options, name, BuildOptionValue.Bool(true)) }
             if raw == "false" || raw == "0" { return build_option_apply(options, name, BuildOptionValue.Bool(false)) }
         },
-        BuildOptionValue.Integer(_) => { let value = build_cli_i64(raw) orelse { return Err("expected i64 option") }
+        BuildOptionValue.Integer(_) => { let Some(value) = build_cli_i64(raw) else { return Err("expected i64 option") }
             return build_option_apply(options, name, BuildOptionValue.Integer(value)) },
         BuildOptionValue.Text(_) => { return build_option_apply(options, name, BuildOptionValue.Text(raw)) },
         BuildOptionValue.Tag(_) => { let tag = if build_text_starts(raw, ".") { build_text_slice(raw, 1, build_text_len(raw)) } else { raw }
@@ -244,7 +247,7 @@ pub fn build_options_merge(options: BuildOptions, requests: Vec[BuildOptionReque
     let selected = Vec[BuildOptionRequest].new(); defer selected.destroy(); let mut i = 0
     while i < requests.len() {
         let request = requests.index_get(i); let slot = build_option_find(options, request.name)
-        if slot < 0 { return Err("unknown build option `-D" ++ request.name ++ "`") }
+        if slot < 0 { return Err("unknown build option `-D" + request.name + "`") }
         let definition = options.definitions.index_get(slot); try build_option_check(definition, request.value)
         let mut found = -1; let mut j = 0
         while j < selected.len() { if selected.index_get(j).name == request.name { found = j }; j += 1 }
@@ -255,7 +258,7 @@ pub fn build_options_merge(options: BuildOptions, requests: Vec[BuildOptionReque
                 let left = match previous.value { BuildOptionValue.Bool(value) => value, _ => false }
                 let right = match request.value { BuildOptionValue.Bool(value) => value, _ => false }
                 selected.set(found, BuildOptionRequest { name: request.name, value: BuildOptionValue.Bool(left || right) })
-            } else if !build_option_equal(previous.value, request.value) { return Err("option conflict on `" ++ request.name ++ "`") }
+            } else if !build_option_equal(previous.value, request.value) { return Err("option conflict on `" + request.name + "`") }
         }
         i += 1
     }
@@ -307,13 +310,13 @@ pub fn build_options_emit_build_cfg(options: BuildOptions) -> String {
             BuildOptionValue.Integer(value) => { type_name = "i64"; literal = if value == -9223372036854775808 { "(-9223372036854775807 - 1)" } else { f"{value}" } },
             BuildOptionValue.Text(value) => { type_name = "String"; literal = build_option_quote(value) },
             BuildOptionValue.Tag(value) => {
-                type_name = "Option_" ++ definition.name; literal = type_name ++ "." ++ value
-                source = source ++ "pub enum " ++ type_name ++ " {\n"; let mut j = 0
-                while j < definition.enum_tags.len() { source = source ++ "    " ++ definition.enum_tags.index_get(j) ++ ",\n"; j += 1 }
-                source = source ++ "}\n"
+                type_name = "Option_" + definition.name; literal = type_name + "." + value
+                source = source + "pub enum " + type_name + " {\n"; let mut j = 0
+                while j < definition.enum_tags.len() { source = source + "    " + definition.enum_tags.index_get(j) + ",\n"; j += 1 }
+                source = source + "}\n"
             },
         }
-        source = source ++ "pub fn " ++ definition.name ++ "() -> " ++ type_name ++ " { return " ++ literal ++ " }\n"; i += 1
+        source = source + "pub fn " + definition.name + "() -> " + type_name + " { return " + literal + " }\n"; i += 1
     }
     return source
 }
@@ -330,7 +333,7 @@ pub fn build_feature_declare(options: BuildOptions, name: String, enabled: bool)
     let tags = Vec[String].new()
     build_option_declare(options, BuildOptionDef { name: name, description: "",
         default_value: BuildOptionValue.Bool(enabled), current_value: BuildOptionValue.Bool(enabled),
-        enum_tags: tags, additive: true }) catch |error| { tags.destroy(); return Err(error) }
+        enum_tags: tags, additive: true }) catch error { tags.destroy(); return Err(error) }
     return Ok(void)
 }
 pub fn build_options_destroy(options: BuildOptions) -> void {
