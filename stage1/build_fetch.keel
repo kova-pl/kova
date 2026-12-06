@@ -10,15 +10,15 @@ import std.internal.rt
 
 // Only filesystem and process primitives cross the runtime boundary. Validation, framing,
 // BLAKE3, lock codecs and resolution are implemented in Kovar.
-extern "c" fn keel_fs_os_read_dir(fs: i64, path: String) -> String
-extern "c" fn keel_remove_file(path: String) -> i64
+extern "C" fn keel_fs_os_read_dir(fs: i64, path: String) -> String
+extern "C" fn keel_remove_file(path: String) -> i64
 
 // Extend the existing Stage-1 filesystem binding without importing std.fs's
 // path helper names into the compiler's flat bootstrap namespace.
-extern "c" fn keel_fs_os_exists(fs: i64, path: String) -> i64
-extern "c" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
-extern "c" fn keel_fs_os_remove(fs: i64, path: String) -> i64
-extern "c" fn keel_fs_os_temp_dir(fs: i64) -> String
+extern "C" fn keel_fs_os_exists(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_is_dir(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_temp_dir(fs: i64) -> String
 impl BuildCacheFs {
     fn exists(self, path: String) -> bool { return unsafe { keel_fs_os_exists(self.handle, path) } != 0 }
     fn is_dir(self, path: String) -> bool { return unsafe { keel_fs_os_is_dir(self.handle, path) } != 0 }
@@ -60,20 +60,20 @@ pub fn fetch_normal_path(path: String) -> Result[String, String] {
         }; i += 1
     }
     let mut out = if absolute { "/" } else { "" }; i = 0
-    while i < parts.len() { if out != "" && out != "/" { out = out ++ "/" }; out = out ++ parts.index_get(i); i += 1 }
+    while i < parts.len() { if out != "" && out != "/" { out = out + "/" }; out = out + parts.index_get(i); i += 1 }
     return Ok(if out == "" { "." } else { out })
 }
 pub fn fetch_within(root: String, path: String) -> bool {
-    return path == root || build_text_starts(path, if root == "/" { "/" } else { root ++ "/" })
+    return path == root || build_text_starts(path, if root == "/" { "/" } else { root + "/" })
 }
 fn fetch_join(root: String, path: String) -> Result[String, String] {
-    return fetch_normal_path(if build_text_starts(path, "/") { path } else { root ++ "/" ++ path })
+    return fetch_normal_path(if build_text_starts(path, "/") { path } else { root + "/" + path })
 }
 fn fetch_real_package(root: String) -> Result[String, String] {
     let normalized = try fetch_normal_path(root)
-    if unsafe { keel_path_realpath(normalized) } != normalized { return Err("symbolic link or missing dependency directory: " ++ root) }
-    let fs = BuildCacheFs.open(normalized) catch |_| { return Err("cannot open package: " ++ root) }; defer fs.destroy()
-    if !fs.is_file("keel.mod") { return Err("expected a package directory with a regular keel.mod: " ++ root) }
+    if unsafe { keel_path_realpath(normalized) } != normalized { return Err("symbolic link or missing dependency directory: " + root) }
+    let fs = BuildCacheFs.open(normalized) catch { return Err("cannot open package: " + root) }; defer fs.destroy()
+    if !fs.is_file("keel.mod") { return Err("expected a package directory with a regular keel.mod: " + root) }
     return Ok(normalized)
 }
 pub fn fetch_git_location(source: String, declaring: String) -> Result[String, String] {
@@ -82,14 +82,14 @@ pub fn fetch_git_location(source: String, declaring: String) -> Result[String, S
     if !fetch_clean(url) { return Err("empty or invalid Git source") }
     if build_text_starts(url, "https://") {
         if !manifest_http(url, true) || build_text_contains(url, "?") { return Err("Git source requires credential-free HTTPS") }
-        return Ok("git+" ++ url)
+        return Ok("git+" + url)
     }
     if build_text_starts(url, "file://") {
         url = build_text_slice(url, 7, url.len)
         if !build_text_starts(url, "/") { return Err("file:// Git source requires an absolute path") }
     }
     if build_text_contains(url, "://") || build_text_contains(url, ":") { return Err("unsupported Git source protocol") }
-    return Ok("git+file://" ++ (try fetch_join(declaring, url)))
+    return Ok("git+file://" + (try fetch_join(declaring, url)))
 }
 pub fn fetch_git_ref(selector: String, ref: String) -> Result[String, String] {
     if selector == "" { return Ok("HEAD") }
@@ -109,35 +109,35 @@ pub fn fetch_git_ref(selector: String, ref: String) -> Result[String, String] {
         } else if build_text_contains(" ~^:?*[\\", build_text_slice(ref, i, i + 1)) { return Err("invalid Git ref") }
         i += 1
     }
-    return Ok((if selector == "tag" { "refs/tags/" } else { "refs/remotes/origin/" }) ++ ref)
+    return Ok((if selector == "tag" { "refs/tags/" } else { "refs/remotes/origin/" }) + ref)
 }
 fn fetch_collect(root: String, fs: BuildCacheFs, handle: i64, leaf: String, dir: String, git: bool, files: Vec[String], depth: i64) -> Result[void, String] {
     if depth > 128 { return Err("dependency directory nesting limit") }
     // Opening each directory first makes unreadable directories an error rather
     // than treating the legacy enumerator's empty result as an empty subtree.
-    let directory = BuildCacheFs.open(if dir == "." { root } else { root ++ "/" ++ dir }) catch |_| { return Err("cannot read dependency directory: " ++ dir) }; directory.destroy()
-    let names = unsafe { keel_fs_os_read_dir(handle, if dir == "." { leaf } else { leaf ++ "/" ++ dir }) }; let mut start = 0; let mut i = 0; let mut previous = ""
+    let directory = BuildCacheFs.open(if dir == "." { root } else { root + "/" + dir }) catch { return Err("cannot read dependency directory: " + dir) }; directory.destroy()
+    let names = unsafe { keel_fs_os_read_dir(handle, if dir == "." { leaf } else { leaf + "/" + dir }) }; let mut start = 0; let mut i = 0; let mut previous = ""
     while i < names.len {
         if build_text_at(names, i) == 10 {
             let name = build_text_slice(names, start, i); start = i + 1
             if !fetch_clean(name) || build_text_contains(name, "/") || name == "." || name == ".." ||
                 (previous != "" && !build_less(previous, name)) { return Err("invalid dependency entry") }; previous = name
             if git || (name != ".git" && name != ".keel-cache" && name != "keel-out") {
-                let path = if dir == "." { name } else { dir ++ "/" ++ name }
-                if unsafe { keel_path_realpath(root ++ "/" ++ path) } != root ++ "/" ++ path { return Err("symbolic link in dependency tree: " ++ path) }
+                let path = if dir == "." { name } else { dir + "/" + name }
+                if unsafe { keel_path_realpath(root + "/" + path) } != root + "/" + path { return Err("symbolic link in dependency tree: " + path) }
                 if fs.is_dir(path) { try fetch_collect(root, fs, handle, leaf, path, git, files, depth + 1) }
-                else if !fs.is_file(path) { return Err("non-regular dependency entry: " ++ path) }
+                else if !fs.is_file(path) { return Err("non-regular dependency entry: " + path) }
                 else if git || name == "keel.mod" || build_text_ends(name, ".keel") { files.push(path) }
             } else {
-                let path = if dir == "." { name } else { dir ++ "/" ++ name }
-                if unsafe { keel_path_realpath(root ++ "/" ++ path) } == "" { return Err("invalid excluded dependency entry") }
+                let path = if dir == "." { name } else { dir + "/" + name }
+                if unsafe { keel_path_realpath(root + "/" + path) } == "" { return Err("invalid excluded dependency entry") }
             }
         }; i += 1
     }
     return Ok(void)
 }
 pub fn fetch_tree_digest(root: String, git: bool) -> Result[String, String] {
-    let real = try fetch_real_package(root); let fs = BuildCacheFs.open(real) catch |_| { return Err("cannot open dependency tree") }; defer fs.destroy()
+    let real = try fetch_real_package(root); let fs = BuildCacheFs.open(real) catch { return Err("cannot open dependency tree") }; defer fs.destroy()
     let mut slash = real.len - 1
     while slash > 0 && build_text_at(real, slash) != 47 { slash -= 1 }
     let parent = if slash == 0 { "/" } else { build_text_slice(real, 0, slash) }; let leaf = build_text_slice(real, slash + 1, real.len)
@@ -156,13 +156,13 @@ pub fn fetch_tree_digest(root: String, git: bool) -> Result[String, String] {
     let framed = build_bytes(); defer framed.destroy()
     build_append_text(framed, if git { "keel.package.tree.v1" } else { "keel.fetch.path.v1" }); i = 0
     while i < files.len() { let path = files.index_get(i)
-        let contents = fs.read_bytes(path, 1073741824) catch |_| { return Err("cannot read dependency file: " ++ path) }
+        let contents = fs.read_bytes(path, 1073741824) catch { return Err("cannot read dependency file: " + path) }
         let size = contents.len(); let len = path.len
-        build_append_text(framed, f"{len}:" ++ path ++ f"{size}:")
-        framed.append_bytes(contents) catch |_| { contents.destroy(); return Err("dependency digest exceeds memory") }
+        build_append_text(framed, f"{len}:" + path + f"{size}:")
+        framed.append_bytes(contents) catch { contents.destroy(); return Err("dependency digest exceeds memory") }
         contents.destroy(); i += 1
     }
-    return Ok("blake3-" ++ build_blake3_bytes(framed))
+    return Ok("blake3-" + build_blake3_bytes(framed))
 }
 
 fn fetch_string(r: ManifestReader) -> Result[String, String] {
@@ -185,7 +185,7 @@ fn fetch_value(r: ManifestReader, depth: i64) -> Result[i64, String] {
         if c == 123 {
             try manifest_skip(r); let key = if manifest_at(r, 0) == 34 { try fetch_string(r) } else { try manifest_word(r) }
             let mut i = 0
-            while i < n.keys.len() { if n.keys.index_get(i) == key { return Err("duplicate field `" ++ key ++ "`") }; i += 1 }
+            while i < n.keys.len() { if n.keys.index_get(i) == key { return Err("duplicate field `" + key + "`") }; i += 1 }
             n.keys.push(key)
             if !(try manifest_take(r, 58)) { try manifest_expect(r, 61, ": or =") }
         }
@@ -300,7 +300,7 @@ fn fetch_lock_source(value: FetchLockEntry) -> Result[FetchLockEntry, String] {
                 if entry.git_revision != "" && entry.git_revision != revision { return Err("Git URL and revision disagree") }
                 entry.git_revision = revision; entry.url = build_text_slice(entry.url, 0, i)
             }
-        } else if entry.git_revision != "" { entry.url = "git+" ++ entry.url }
+        } else if entry.git_revision != "" { entry.url = "git+" + entry.url }
         if build_text_starts(entry.url, "git+") {
             let url = build_text_slice(entry.url, 4, entry.url.len)
             if !manifest_http(url, true) || build_text_contains(url, "?") ||
@@ -331,12 +331,18 @@ fn fetch_decode_entry(r: ManifestReader, id: i64) -> Result[FetchLockEntry, Stri
             if version { return Err("duplicate package version") }; version = true; entry.version = try manifest_version(r, child)
         } else if key == "url" || key == "source" || key == "git" {
             if source { return Err("duplicate package source") }; source = true; entry.url = try manifest_text(r, child)
-            if key == "git" { entry.url = "git+" ++ entry.url }
-        } else if key == "hash" { entry.hash = manifest_hash(try manifest_text(r, child)) orelse { return Err("invalid BLAKE3 hash in keel.lock") } }
+            if key == "git" { entry.url = "git+" + entry.url }
+        } else if key == "hash" {
+            let Some(hash) = manifest_hash(try manifest_text(r, child)) else { return Err("invalid BLAKE3 hash in keel.lock") }
+            entry.hash = hash
+        }
         else if key == "rev" { entry.git_revision = try manifest_text(r, child) }
         else if key == "fingerprint" {
             let n = r.nodes.index_get(child)
-            entry.fingerprint = if n.kind == 2 { manifest_magnitude(n.text) orelse { return Err("invalid fingerprint") } } else { try manifest_uint(r, child) }
+            entry.fingerprint = if n.kind == 2 {
+                let Some(fingerprint) = manifest_magnitude(n.text) else { return Err("invalid fingerprint") }
+                fingerprint
+            } else { try manifest_uint(r, child) }
         } else if key == "lazy" { entry.lazy = (try manifest_require(r, child, 4, "boolean")).text == "true" }
         else if key == "links_native" {
             let n = r.nodes.index_get(child)
@@ -346,7 +352,7 @@ fn fetch_decode_entry(r: ManifestReader, id: i64) -> Result[FetchLockEntry, Stri
             let list = try manifest_require(r, child, 1, "capabilities array"); let mut j = 0
             while j < list.children.len() { let child = list.children.index_get(j); let n = r.nodes.index_get(child)
                 let cap = if r.file != "keel.lock" && n.kind == 5 { n.text } else { try manifest_text(r, child) }
-                if !build_text_contains("|net|fs|env|proc|ffi|unsafe|", "|" ++ cap ++ "|") { return Err("invalid capability") }
+                if !build_text_contains("|net|fs|env|proc|ffi|unsafe|", "|" + cap + "|") { return Err("invalid capability") }
                 let mut k = 0
                 while k < entry.capabilities.len() { if entry.capabilities.index_get(k) == cap { return Err("duplicate capability") }; k += 1 }
                 entry.capabilities.push(cap); j += 1
@@ -358,7 +364,7 @@ fn fetch_decode_entry(r: ManifestReader, id: i64) -> Result[FetchLockEntry, Stri
                 if key == "options" { entry.options.push(ManifestOption { name: name, value: try fetch_lock_scalar(r, map.children.index_get(j)) }) }
                 else { entry.dependencies.push(ManifestEntry { name: name, value: try manifest_version(r, map.children.index_get(j)) }) }; j += 1
             }
-        } else { return Err("unknown lock package field `" ++ key ++ "`") }; i += 1
+        } else { return Err("unknown lock package field `" + key + "`") }; i += 1
     }
     if !build_name_valid(entry.name) || !version || entry.hash == "" { return Err("package requires a valid name, version and BLAKE3 hash") }
     if entry.fingerprint != 0 && !manifest_fingerprint_valid(entry.name, entry.fingerprint) { return Err("invalid package fingerprint") }
@@ -387,7 +393,7 @@ pub fn parse_fetch_lock(text: String) -> Result[FetchLock, String] {
                     }; k += 1
                 }; j += 1
             }
-        } else { return Err("unknown lockfile field `" ++ key ++ "`") }; i += 1
+        } else { return Err("unknown lockfile field `" + key + "`") }; i += 1
     }
     if !version || !packages { return Err("expected lock_version 1 and packages array") }; fetch_sort_entries(lock.entries); success = true; return Ok(lock)
 }
@@ -398,12 +404,12 @@ fn fetch_sort_text(items: Vec[String]) {
 }
 fn fetch_option_json(value: BuildOptionValue) -> String {
     return match value { BuildOptionValue.Bool(v) => if v { "true" } else { "false" }, BuildOptionValue.Integer(v) => f"{v}",
-        BuildOptionValue.Text(v) => build_quote(v), BuildOptionValue.Tag(v) => "{\"enum\":" ++ build_quote(v) ++ "}" }
+        BuildOptionValue.Text(v) => build_quote(v), BuildOptionValue.Tag(v) => "{\"enum\":" + build_quote(v) + "}" }
 }
 fn fetch_options_json(options: Vec[ManifestOption]) -> String {
     let fields = Vec[String].new(); defer fields.destroy(); let mut i = 0
-    while i < options.len() { let option = options.index_get(i); fields.push(build_quote(option.name) ++ ":" ++ fetch_option_json(option.value)); i += 1 }
-    fetch_sort_text(fields); let array = build_json_list(fields); return "{" ++ build_text_slice(array, 1, array.len - 1) ++ "}"
+    while i < options.len() { let option = options.index_get(i); fields.push(build_quote(option.name) + ":" + fetch_option_json(option.value)); i += 1 }
+    fetch_sort_text(fields); let array = build_json_list(fields); return "{" + build_text_slice(array, 1, array.len - 1) + "}"
 }
 fn fetch_entry_less(a: FetchLockEntry, b: FetchLockEntry) -> bool {
     if a.name != b.name { return build_less(a.name, b.name) }; if a.fingerprint != b.fingerprint { return a.fingerprint < b.fingerprint }
@@ -418,28 +424,28 @@ pub fn serialize_fetch_lock(lock: FetchLock) -> String {
     let entries = Vec[FetchLockEntry].new(); defer entries.destroy(); let mut i = 0
     while i < lock.entries.len() { let mut entry = lock.entries.index_get(i)
         match manifest_hash(entry.hash) { Some(hash) => { entry.hash = hash }, None => {} }
-        entry = fetch_lock_source(entry) catch |_| { entry }; entries.push(entry); i += 1
+        entry = fetch_lock_source(entry) catch { entry }; entries.push(entry); i += 1
     }; fetch_sort_entries(entries)
     let out = build_buf_new(); build_buf_push_str(out, "{\n  \"lock_version\": 1,\n  \"packages\": ["); i = 0
     while i < entries.len() { let entry = entries.index_get(i)
         if i > 0 { build_buf_push_str(out, ",") }
-        build_buf_push_str(out, "\n    {\"name\":" ++ build_quote(entry.name) ++ ",\"vers\":" ++ build_quote(entry.version) ++
-            ",\"hash\":" ++ build_quote(entry.hash) ++ ",\"url\":" ++ build_quote(entry.url) ++ ",\"lazy\":" ++ (if entry.lazy { "true" } else { "false" }))
+        build_buf_push_str(out, "\n    {\"name\":" + build_quote(entry.name) + ",\"vers\":" + build_quote(entry.version) +
+            ",\"hash\":" + build_quote(entry.hash) + ",\"url\":" + build_quote(entry.url) + ",\"lazy\":" + (if entry.lazy { "true" } else { "false" }))
         if entry.fingerprint != 0 {
             let mut fingerprint = "0x"; let mut shift = 60
             while shift >= 0 { let digit = builtin.lossy_to[i64]((entry.fingerprint >> builtin.lossy_to[u64](shift)) & 15)
-                fingerprint = fingerprint ++ build_text_slice("0123456789abcdef", digit, digit + 1); shift -= 4 }
-            build_buf_push_str(out, ",\"fingerprint\":" ++ build_quote(fingerprint))
+                fingerprint = fingerprint + build_text_slice("0123456789abcdef", digit, digit + 1); shift -= 4 }
+            build_buf_push_str(out, ",\"fingerprint\":" + build_quote(fingerprint))
         }
-        if entry.git_revision != "" { build_buf_push_str(out, ",\"rev\":" ++ build_quote(entry.git_revision)) }
-        if entry.links_native != "" { build_buf_push_str(out, ",\"links_native\":" ++ build_quote(entry.links_native)) }
+        if entry.git_revision != "" { build_buf_push_str(out, ",\"rev\":" + build_quote(entry.git_revision)) }
+        if entry.links_native != "" { build_buf_push_str(out, ",\"links_native\":" + build_quote(entry.links_native)) }
         let caps = Vec[String].new(); let mut j = 0
         while j < entry.capabilities.len() { caps.push(entry.capabilities.index_get(j)); j += 1 }; fetch_sort_text(caps)
         let quoted = Vec[String].new(); j = 0
         while j < caps.len() { if j == 0 || caps.index_get(j) != caps.index_get(j - 1) { quoted.push(build_quote(caps.index_get(j))) }; j += 1 }
-        build_buf_push_str(out, ",\"capabilities\":" ++ build_json_list(quoted) ++ ",\"options\":" ++ fetch_options_json(entry.options) ++ ",\"deps\":{")
+        build_buf_push_str(out, ",\"capabilities\":" + build_json_list(quoted) + ",\"options\":" + fetch_options_json(entry.options) + ",\"deps\":{")
         quoted.destroy(); caps.destroy(); let deps = Vec[String].new(); j = 0
-        while j < entry.dependencies.len() { let dep = entry.dependencies.index_get(j); deps.push(build_quote(dep.name) ++ ":" ++ build_quote(dep.value)); j += 1 }; fetch_sort_text(deps)
+        while j < entry.dependencies.len() { let dep = entry.dependencies.index_get(j); deps.push(build_quote(dep.name) + ":" + build_quote(dep.value)); j += 1 }; fetch_sort_text(deps)
         j = 0; while j < deps.len() { if j > 0 { build_buf_push_str(out, ",") }; build_buf_push_str(out, deps.index_get(j)); j += 1 }; deps.destroy()
         build_buf_push_str(out, "}}"); i += 1
     }
@@ -448,7 +454,7 @@ pub fn serialize_fetch_lock(lock: FetchLock) -> String {
 // The String-returning filesystem ABI is C-string based. Read bytes and take
 // a length-bearing buffer value so a NUL cannot hide malformed trailing data.
 fn fetch_read_text(fs: BuildCacheFs, path: String, limit: i64) -> Result[String, String] {
-    let bytes = fs.read_bytes(path, limit) catch |_| { return Err("cannot read " ++ path) }; defer bytes.destroy()
+    let bytes = fs.read_bytes(path, limit) catch { return Err("cannot read " + path) }; defer bytes.destroy()
     let out = build_buf_new(); let mut i = 0
     while i < bytes.len() { build_buf_push_byte(out, build_byte(bytes, i)); i += 1 }
     return Ok(build_buf_as_str(out))
@@ -456,14 +462,14 @@ fn fetch_read_text(fs: BuildCacheFs, path: String, limit: i64) -> Result[String,
 pub fn read_fetch_lock(path: String) -> Result[FetchLock, String] {
     let mut slash = path.len - 1; while slash >= 0 && build_text_at(path, slash) != 47 { slash -= 1 }
     let parent = if slash < 0 { "." } else if slash == 0 { "/" } else { build_text_slice(path, 0, slash) }
-    let leaf = build_text_slice(path, slash + 1, path.len); let fs = BuildCacheFs.open(parent) catch |_| { return Err("cannot open lock directory") }; defer fs.destroy()
+    let leaf = build_text_slice(path, slash + 1, path.len); let fs = BuildCacheFs.open(parent) catch { return Err("cannot open lock directory") }; defer fs.destroy()
     if !fs.is_file(leaf) { return Err("keel.lock must be a regular file") }
     let text = try fetch_read_text(fs, leaf, 16777216); return parse_fetch_lock(text)
 }
 pub fn write_fetch_lock(root: String, lock: FetchLock) -> Result[void, String] {
     let text = serialize_fetch_lock(lock); let checked = try parse_fetch_lock(text); fetch_lock_destroy(checked)
-    let fs = BuildCacheFs.open(root) catch |_| { return Err("cannot open lock directory") }; defer fs.destroy()
-    fs.write_atomic("keel.lock", text) catch |_| { return Err("cannot atomically write keel.lock") }; return Ok(void)
+    let fs = BuildCacheFs.open(root) catch { return Err("cannot open lock directory") }; defer fs.destroy()
+    fs.write_atomic("keel.lock", text) catch { return Err("cannot atomically write keel.lock") }; return Ok(void)
 }
 
 struct FetchState {
@@ -501,7 +507,7 @@ fn fetch_cache_root(path: String) -> String {
     if path == "/" { return path }
     let mut slash = path.len - 1; while slash > 0 && build_text_at(path, slash) != 47 { slash -= 1 }
     let parent = fetch_cache_ancestor(if slash == 0 { "/" } else { build_text_slice(path, 0, slash) })
-    return (if parent == "/" { "" } else { parent }) ++ "/" ++ build_text_slice(path, slash + 1, path.len)
+    return (if parent == "/" { "" } else { parent }) + "/" + build_text_slice(path, slash + 1, path.len)
 }
 fn fetch_state_for_os(root: String, options: FetchOptions, prior: FetchLock, host_os: String) -> Result[FetchState, String] {
     let local = env_or("KEEL_CACHE_DIR", ""); let explicit = env_or("KEEL_GLOBAL_CACHE_DIR", ""); let opt = env_or("KEEL_GLOBAL_CACHE", "")
@@ -512,13 +518,13 @@ fn fetch_state_for_os(root: String, options: FetchOptions, prior: FetchLock, hos
         result: FetchLock { entries: Vec[FetchLockEntry].new() }, sources: Vec[DependencySource].new(), visiting: Vec[String].new(), selected: Vec[String].new(), links: Vec[ManifestEntry].new() })
 }
 fn fetch_open_directory(path: String) -> Result[BuildCacheFs, String] {
-    let opened = BuildCacheFs.open(path) catch |_| {
+    let opened = BuildCacheFs.open(path) catch {
         let mut slash = path.len - 1; while slash > 0 && build_text_at(path, slash) != 47 { slash -= 1 }
         if slash == 0 && path == "/" { return Err("cannot open Git cache root") }
         let parent = if slash == 0 { "/" } else { build_text_slice(path, 0, slash) }; let leaf = build_text_slice(path, slash + 1, path.len)
         let fs = try fetch_open_directory(parent); defer fs.destroy()
-        fs.mkdir_all(leaf) catch |_| { return Err("cannot create Git cache") }
-        let created = BuildCacheFs.open(path) catch |_| { return Err("cannot open Git cache") }; return Ok(created)
+        fs.mkdir_all(leaf) catch { return Err("cannot create Git cache") }
+        let created = BuildCacheFs.open(path) catch { return Err("cannot open Git cache") }; return Ok(created)
     }; return Ok(opened)
 }
 fn fetch_pin(state: FetchState, dep: ManifestDependency, url: String) -> Result[Option[FetchLockEntry], String] {
@@ -526,61 +532,61 @@ fn fetch_pin(state: FetchState, dep: ManifestDependency, url: String) -> Result[
     while i < state.prior.entries.len() { let entry = state.prior.entries.index_get(i)
         if entry.name == dep.package && entry.url == url && fetch_version_matches(dep.version, entry.version) &&
             (dep.fingerprint == 0 || entry.fingerprint == dep.fingerprint) {
-            if found.is_some() { return Err("ambiguous lockfile pin for " ++ dep.package) }; found = Some(entry)
+            if found.is_some() { return Err("ambiguous lockfile pin for " + dep.package) }; found = Some(entry)
         }; i += 1
     }; return Ok(found)
 }
 // Cmd passes individual, length-bearing argv entries; no shell is involved.
 fn fetch_git(args: Vec[String]) -> Result[String, String] {
-    let cmd = Cmd.new("git") catch |_| { return Err("cannot create Git command") }
+    let cmd = Cmd.new("git") catch { return Err("cannot create Git command") }
     let configured = cmd.arg("-c").arg("protocol.allow=never").arg("-c").arg("protocol.https.allow=always")
         .arg("-c").arg("protocol.file.allow=always").arg("-c").arg("core.autocrlf=false").arg("-c").arg("core.eol=lf")
         .arg("-c").arg("credential.interactive=never").arg("-c").arg("core.hooksPath=/dev/null")
         .args(args).timeout_ms(120000).max_output_bytes(16777216)
-    let output = configured.output_checked() catch |_| { return Err("controlled Git command failed") }; defer output.destroy()
-    let text = output.stdout_str() catch |_| { return Err("invalid Git output") }; return Ok(text)
+    let output = configured.output_checked() catch { return Err("controlled Git command failed") }; defer output.destroy()
+    let text = output.stdout_str() catch { return Err("invalid Git output") }; return Ok(text)
 }
 fn fetch_remove_tree(root: String, fs: BuildCacheFs, handle: i64, path: String, depth: i64) {
     if depth > 128 { return }
     if fs.is_dir(path) { let names = unsafe { keel_fs_os_read_dir(handle, path) }; let mut start = 0; let mut i = 0
         while i < names.len { if build_text_at(names, i) == 10 {
             let name = build_text_slice(names, start, i); start = i + 1
-            if fetch_clean(name) && !build_text_contains(name, "/") && name != "." && name != ".." { fetch_remove_tree(root, fs, handle, path ++ "/" ++ name, depth + 1) }
+            if fetch_clean(name) && !build_text_contains(name, "/") && name != "." && name != ".." { fetch_remove_tree(root, fs, handle, path + "/" + name, depth + 1) }
         }; i += 1 }
     }
     // The capability intentionally refuses unlinking symlinks. Scratch roots
     // are canonical, and each child name was checked above; unlink the entry
     // itself without following it when cleaning a rejected checkout.
-    fs.remove(path) catch |_| { let _removed = unsafe { keel_remove_file(root ++ "/" ++ path) } }
+    fs.remove(path) catch { let _removed = unsafe { keel_remove_file(root + "/" + path) } }
 }
 fn fetch_cache_path(state: FetchState, dep: ManifestDependency, hash: String, revision: String) -> String {
-    if state.global { let hex = build_text_slice(hash, 7, hash.len); return "p/" ++ build_text_slice(hex, 0, 2) ++ "/" ++ hex }
-    return dep.package ++ "-" ++ build_text_slice(revision, 0, 12)
+    if state.global { let hex = build_text_slice(hash, 7, hash.len); return "p/" + build_text_slice(hex, 0, 2) + "/" + hex }
+    return dep.package + "-" + build_text_slice(revision, 0, 12)
 }
 struct FetchCheckout { root: String, revision: String, hash: String, }
 fn fetch_seal_posix_file(path: String) -> bool {
     // Symbolic chmod removes only write bits, preserving each execute bit and
     // avoiding platform-specific struct stat layouts. The absolute path is a
     // separate argv entry, so package names never become shell syntax/options.
-    let cmd = Cmd.new("chmod") catch |_| { return false }
+    let cmd = Cmd.new("chmod") catch { return false }
     let output = cmd.arg("a-w").arg(path).timeout_ms(120000).max_output_bytes(4096).output_checked()
-        catch |_| { return false }; output.destroy(); return true
+        catch { return false }; output.destroy(); return true
 }
 @cfg(target_os: "macos")
 fn fetch_seal_file(path: String) -> bool { return fetch_seal_posix_file(path) }
 @cfg(target_os: "linux")
 fn fetch_seal_file(path: String) -> bool { return fetch_seal_posix_file(path) }
 @cfg(target_os: "windows")
-extern "c" fn GetFileAttributesA(path: String) -> u32
+extern "C" fn GetFileAttributesA(path: String) -> u32
 @cfg(target_os: "windows")
-extern "c" fn SetFileAttributesA(path: String, attributes: u32) -> i32
+extern "C" fn SetFileAttributesA(path: String, attributes: u32) -> i32
 @cfg(target_os: "windows")
 fn fetch_seal_file(path: String) -> bool {
     let attributes = unsafe { GetFileAttributesA(path) }
     return attributes != 0xffffffff && unsafe { SetFileAttributesA(path, attributes | 1) } != 0
 }
 fn fetch_seal_package(root: String) -> Result[void, String] {
-    let fs = BuildCacheFs.open(root) catch |_| { return Err("cannot open package to seal") }; defer fs.destroy()
+    let fs = BuildCacheFs.open(root) catch { return Err("cannot open package to seal") }; defer fs.destroy()
     let mut slash = root.len - 1; while slash > 0 && build_text_at(root, slash) != 47 { slash -= 1 }
     let parent = if slash == 0 { "/" } else { build_text_slice(root, 0, slash) }; let leaf = build_text_slice(root, slash + 1, root.len)
     let handle = unsafe { keel_fs_os_open(parent) }
@@ -588,64 +594,64 @@ fn fetch_seal_package(root: String) -> Result[void, String] {
     let files = Vec[String].new(); defer files.destroy(); try fetch_collect(root, fs, handle, leaf, ".", true, files, 0)
     let mut i = 0
     while i < files.len() {
-        if !fetch_seal_file(root ++ "/" ++ files.index_get(i)) { return Err("cannot seal package file: " ++ files.index_get(i)) }; i += 1
+        if !fetch_seal_file(root + "/" + files.index_get(i)) { return Err("cannot seal package file: " + files.index_get(i)) }; i += 1
     }; return Ok(void)
 }
 fn fetch_checkout(state: FetchState, dep: ManifestDependency, source: FetchGitSource, url: String, pin: Option[FetchLockEntry]) -> Result[FetchCheckout, String] {
     match pin { Some(entry) => {
         if !fetch_commit_id(entry.git_revision) { return Err("invalid Git commit pin") }
-        let cached = state.cache ++ "/" ++ fetch_cache_path(state, dep, entry.hash, entry.git_revision)
+        let cached = state.cache + "/" + fetch_cache_path(state, dep, entry.hash, entry.git_revision)
         let existing = unsafe { keel_path_realpath(cached) }
         // Opening a symlink must fail even if it targets a valid checkout.
         if existing != "" || fetch_path_exists(cached) {
             let real = try fetch_real_package(cached); let hash = try fetch_tree_digest(real, true)
-            if hash != entry.hash { return Err("cached Git digest mismatch for " ++ dep.package) }
+            if hash != entry.hash { return Err("cached Git digest mismatch for " + dep.package) }
             return Ok(FetchCheckout { root: real, revision: entry.git_revision, hash: hash })
         }
     }, None => {} }
-    if state.options.offline { return Err("offline Git dependency is missing from cache: " ++ dep.package) }
+    if state.options.offline { return Err("offline Git dependency is missing from cache: " + dep.package) }
     let fs = try fetch_open_directory(state.cache); defer fs.destroy()
     if unsafe { keel_path_realpath(state.cache) } != state.cache { return Err("Git cache path contains a symbolic link") }
-    let staging = fs.temp_dir() catch |_| { return Err("cannot create fetch staging directory") }
+    let staging = fs.temp_dir() catch { return Err("cannot create fetch staging directory") }
     let handle = unsafe { keel_fs_os_open(state.cache) }; defer { unsafe { keel_fs_os_destroy(handle) } }
     defer fetch_remove_tree(state.cache, fs, handle, staging, 0)
-    let checkout = state.cache ++ "/" ++ staging ++ "/checkout"
+    let checkout = state.cache + "/" + staging + "/checkout"
     let remote = if build_text_starts(url, "git+file://") { build_text_slice(url, 11, url.len) } else { build_text_slice(url, 4, url.len) }
     let args = Vec[String].new(); defer args.destroy()
     args.push("clone"); args.push("--quiet"); args.push("--no-checkout"); args.push("--no-local"); args.push("--template="); args.push("--"); args.push(remote); args.push(checkout)
     let _clone = try fetch_git(args); args.clear()
     let revision = match pin { Some(entry) => entry.git_revision, None => try fetch_git_ref(source.selector, source.ref) }
     args.push("-C"); args.push(checkout); args.push("checkout"); args.push("--quiet"); args.push("--detach"); args.push(revision); args.push("--")
-    fetch_git(args) catch |error| {
+    fetch_git(args) catch error {
         if !pin.is_some() && source.selector != "rev" { return Err(error) }; args.clear()
         args.push("-C"); args.push(checkout); args.push("fetch"); args.push("--quiet"); args.push("--no-tags"); args.push("origin"); args.push(revision)
         let _fetch = try fetch_git(args); args.clear()
         args.push("-C"); args.push(checkout); args.push("checkout"); args.push("--quiet"); args.push("--detach"); args.push("FETCH_HEAD"); args.push("--")
         let _checkout = try fetch_git(args); ""
     }
-    let tree = BuildCacheFs.open(checkout) catch |_| { return Err("cannot open Git checkout") }; defer tree.destroy()
+    let tree = BuildCacheFs.open(checkout) catch { return Err("cannot open Git checkout") }; defer tree.destroy()
     let raw = try fetch_read_text(tree, ".git/HEAD", 128); let mut end = raw.len
     while end > 0 && (build_text_at(raw, end - 1) == 10 || build_text_at(raw, end - 1) == 13) { end -= 1 }
     let head = build_text_slice(raw, 0, end)
     if !fetch_commit_id(head) { return Err("Git did not resolve a commit") }
     match pin { Some(entry) => { if entry.git_revision != head { return Err("Git did not resolve the pinned commit") } },
         None => { if source.selector == "rev" && !build_text_starts(head, source.ref) { return Err("Git did not resolve the requested commit") } } }
-    fetch_remove_tree(state.cache, fs, handle, staging ++ "/checkout/.git", 0)
+    fetch_remove_tree(state.cache, fs, handle, staging + "/checkout/.git", 0)
     if tree.exists(".git") { return Err("cannot remove Git metadata") }
     let real = try fetch_real_package(checkout); let hash = try fetch_tree_digest(real, true)
-    match pin { Some(entry) => { if hash != entry.hash { return Err("Git digest mismatch for " ++ dep.package) } }, None => {} }
+    match pin { Some(entry) => { if hash != entry.hash { return Err("Git digest mismatch for " + dep.package) } }, None => {} }
     let target = fetch_cache_path(state, dep, hash, head)
-    if state.global { let hex = build_text_slice(hash, 7, hash.len); fs.mkdir_all("p/" ++ build_text_slice(hex, 0, 2)) catch |_| { return Err("cannot create package shard") }
+    if state.global { let hex = build_text_slice(hash, 7, hash.len); fs.mkdir_all("p/" + build_text_slice(hex, 0, 2)) catch { return Err("cannot create package shard") }
         try fetch_seal_package(real) }
-    if unsafe { keel_fs_os_rename(handle, staging ++ "/checkout", target) } != 0 {
-        let cached = try fetch_real_package(state.cache ++ "/" ++ target)
-        if try fetch_tree_digest(cached, true) != hash { return Err("Git cache collision for " ++ dep.package) }
-    } else if state.global { try fetch_seal_package(state.cache ++ "/" ++ target) }
-    return Ok(FetchCheckout { root: state.cache ++ "/" ++ target, revision: head, hash: hash })
+    if unsafe { keel_fs_os_rename(handle, staging + "/checkout", target) } != 0 {
+        let cached = try fetch_real_package(state.cache + "/" + target)
+        if try fetch_tree_digest(cached, true) != hash { return Err("Git cache collision for " + dep.package) }
+    } else if state.global { try fetch_seal_package(state.cache + "/" + target) }
+    return Ok(FetchCheckout { root: state.cache + "/" + target, revision: head, hash: hash })
 }
-extern "c" fn keel_fs_os_rename(fs: i64, from: String, to: String) -> i64
+extern "C" fn keel_fs_os_rename(fs: i64, from: String, to: String) -> i64
 fn fetch_read_manifest(root: String) -> Result[FetchManifest, String] {
-    let fs = BuildCacheFs.open(root) catch |_| { return Err("cannot open dependency manifest directory") }; defer fs.destroy()
+    let fs = BuildCacheFs.open(root) catch { return Err("cannot open dependency manifest directory") }; defer fs.destroy()
     let text = try fetch_read_text(fs, "keel.mod", 16777216); return parse_fetch_manifest(text)
 }
 fn fetch_options_copy(options: Vec[ManifestOption]) -> Vec[ManifestOption] {
@@ -658,30 +664,30 @@ fn fetch_resolve_one(state: FetchState, declaring: String, git_root: String, dep
     let mut source = ""; let mut nested_git = git_root; let mut pin: Option[FetchLockEntry] = None
     if dep.path != "" {
         source = try fetch_join(declaring, dep.path)
-        if git_root != "" && !fetch_within(git_root, source) { return Err("path dependency escapes its Git checkout: " ++ dep.path) }
-        source = try fetch_real_package(source); entry.url = "path:" ++ (try fetch_normal_path(dep.path)); pin = try fetch_pin(state, dep, entry.url)
+        if git_root != "" && !fetch_within(git_root, source) { return Err("path dependency escapes its Git checkout: " + dep.path) }
+        source = try fetch_real_package(source); entry.url = "path:" + (try fetch_normal_path(dep.path)); pin = try fetch_pin(state, dep, entry.url)
         entry.hash = try fetch_tree_digest(source, false)
         if state.options.offline {
-            let locked = pin orelse { return Err("offline path dependency has no lockfile pin: " ++ dep.alias) }
-            if locked.hash != entry.hash { return Err("offline path dependency does not match keel.lock: " ++ dep.alias) }
+            let Some(locked) = pin else { return Err("offline path dependency has no lockfile pin: " + dep.alias) }
+            if locked.hash != entry.hash { return Err("offline path dependency does not match keel.lock: " + dep.alias) }
         }
     } else if dep.git != "" {
-        let selection = fetch_source_for(selections, group, dep.alias) orelse { return Err("missing Git source selection") }
+        let Some(selection) = fetch_source_for(selections, group, dep.alias) else { return Err("missing Git source selection") }
         entry.url = try fetch_git_location(selection.url, declaring)
         if git_root != "" && !build_text_starts(entry.url, "git+https://") { return Err("Git checkout cannot declare a local Git repository") }
         if !state.options.update { pin = try fetch_pin(state, dep, entry.url) }
-        if state.options.offline && !pin.is_some() { return Err("offline Git dependency has no lockfile pin: " ++ dep.alias) }
+        if state.options.offline && !pin.is_some() { return Err("offline Git dependency has no lockfile pin: " + dep.alias) }
         match pin { Some(locked) => {
             if selection.selector == "rev" && !build_text_starts(locked.git_revision, selection.ref) { return Err("Git rev differs from the lockfile pin; use --update") }
         }, None => {} }
         let checkout = try fetch_checkout(state, dep, selection, entry.url, pin)
         source = checkout.root; nested_git = source; entry.hash = checkout.hash; entry.git_revision = checkout.revision
-    } else { return Err("fetch supports path and Git dependencies: " ++ dep.alias) }
-    if dep.hash != "" && dep.hash != entry.hash { return Err("manifest digest mismatch for " ++ dep.alias) }
+    } else { return Err("fetch supports path and Git dependencies: " + dep.alias) }
+    if dep.hash != "" && dep.hash != entry.hash { return Err("manifest digest mismatch for " + dep.alias) }
     let parsed = try fetch_read_manifest(source); let package = parsed.manifest; let nested_sources = parsed.git_sources
     defer nested_sources.destroy(); let mut package_owned = true; defer { if package_owned { build_manifest_destroy(package) } }
     if package.name != dep.package || (dep.fingerprint != 0 && package.fingerprint != dep.fingerprint) || !fetch_version_matches(dep.version, package.version) {
-        return Err("package identity or version mismatch for " ++ dep.alias) }
+        return Err("package identity or version mismatch for " + dep.alias) }
     entry.version = package.version; entry.fingerprint = package.fingerprint; entry.links_native = package.links_native
     let mut i = 0
     while i < package.capabilities.len() { entry.capabilities.push(package.capabilities.index_get(i)); i += 1 }
@@ -692,11 +698,11 @@ fn fetch_resolve_one(state: FetchState, declaring: String, git_root: String, dep
     while i < state.result.entries.len() { let prior = state.result.entries.index_get(i)
         if prior.name == entry.name && fetch_family(prior.version) == fetch_family(entry.version) {
             if state.selected.index_get(i) != source || prior.hash != entry.hash || fetch_options_json(prior.options) != fetch_options_json(entry.options) {
-                return Err("conflicting dependency selections for " ++ entry.name) }; selected = i
+                return Err("conflicting dependency selections for " + entry.name) }; selected = i
         }; i += 1
     }
     i = 0
-    while i < state.visiting.len() { if state.visiting.index_get(i) == source { return Err("cyclic dependency at " ++ source) }; i += 1 }
+    while i < state.visiting.len() { if state.visiting.index_get(i) == source { return Err("cyclic dependency at " + source) }; i += 1 }
     state.sources.push(DependencySource { root: source, alias: dep.alias, package: package.name, manifest: package }); package_owned = false
     if selected < 0 {
         let index = state.result.entries.len(); state.result.entries.push(entry); state.selected.push(source); owned = false
@@ -710,9 +716,9 @@ fn fetch_visit(state: FetchState, root: String, manifest: BuildManifest, sources
     let deps = Vec[ManifestEntry].new(); let mut success = false; defer { if !success { deps.destroy() } }
     state.visiting.push(root); defer { let _root = state.visiting.pop() }
     // A native library may have only one package identity in the closure.
-    if manifest.links_native != "" { let fingerprint = manifest.fingerprint; let identity = manifest.name ++ "@" ++ manifest.version ++ f"#{fingerprint}"; let mut i = 0
+    if manifest.links_native != "" { let fingerprint = manifest.fingerprint; let identity = manifest.name + "@" + manifest.version + f"#{fingerprint}"; let mut i = 0
         while i < state.links.len() { let owner = state.links.index_get(i)
-            if owner.name == manifest.links_native && owner.value != identity { return Err("duplicate links_native owner: " ++ manifest.links_native) }; i += 1 }
+            if owner.name == manifest.links_native && owner.value != identity { return Err("duplicate links_native owner: " + manifest.links_native) }; i += 1 }
         state.links.push(ManifestEntry { name: manifest.links_native, value: identity })
     }
     let mut group = 0
@@ -722,7 +728,7 @@ fn fetch_visit(state: FetchState, root: String, manifest: BuildManifest, sources
         while i < items.len() { let dep = items.index_get(i); let version = try fetch_resolve_one(state, root, git_root, dep, sources, label)
             let mut found = false; let mut j = 0
             while j < deps.len() { let prior = deps.index_get(j)
-                if prior.name == dep.alias { if prior.value != version { return Err("conflicting dependency alias " ++ dep.alias) }; found = true }; j += 1 }
+                if prior.name == dep.alias { if prior.value != version { return Err("conflicting dependency alias " + dep.alias) }; found = true }; j += 1 }
             if !found { deps.push(ManifestEntry { name: dep.alias, value: version }) }; i += 1
         }; group += 1
     }
@@ -745,8 +751,8 @@ fn fetch_path_exists(path: String) -> bool {
     return false
 }
 fn fetch_prior(root: String) -> Result[FetchLock, String] {
-    let fs = BuildCacheFs.open(root) catch |_| { return Err("cannot open project directory") }; defer fs.destroy()
-    if fs.exists("keel.lock") || fetch_path_exists(root ++ "/keel.lock") { return read_fetch_lock(root ++ "/keel.lock") }
+    let fs = BuildCacheFs.open(root) catch { return Err("cannot open project directory") }; defer fs.destroy()
+    if fs.exists("keel.lock") || fetch_path_exists(root + "/keel.lock") { return read_fetch_lock(root + "/keel.lock") }
     return Ok(FetchLock { entries: Vec[FetchLockEntry].new() })
 }
 pub fn fetch_dependencies(project: String, options: FetchOptions) -> Result[void, String] {
@@ -756,7 +762,7 @@ pub fn fetch_dependencies(project: String, options: FetchOptions) -> Result[void
     let state = try fetch_state(root, options, prior); defer fetch_state_destroy(state)
     let deps = try fetch_visit(state, root, parsed.manifest, parsed.git_sources, ""); deps.destroy()
     if !options.offline {
-        let next = serialize_fetch_lock(state.result); let fs = BuildCacheFs.open(root) catch |_| { return Err("cannot open project directory") }; defer fs.destroy()
+        let next = serialize_fetch_lock(state.result); let fs = BuildCacheFs.open(root) catch { return Err("cannot open project directory") }; defer fs.destroy()
         let previous = if fs.is_file("keel.lock") { try fetch_read_text(fs, "keel.lock", 16777216) } else { "" }
         if previous != next { try write_fetch_lock(root, state.result) }
     }
@@ -770,7 +776,7 @@ pub fn load_dependency_sources(project: String) -> Result[LoadedDependencySource
     while group < 3 { let deps = if group == 0 { manifest.deps } else if group == 1 { manifest.build_deps } else { manifest.dev_deps }; let mut i = 0
         while i < deps.len() { let dep = deps.index_get(i); if dep.path != "" || dep.git != "" { has_sources = true }; i += 1 }; group += 1 }
     if !has_sources { success = true; return Ok(LoadedDependencySources { manifest: manifest, sources: Vec[DependencySource].new() }) }
-    let prior = try read_fetch_lock(root ++ "/keel.lock"); defer fetch_lock_destroy(prior)
+    let prior = try read_fetch_lock(root + "/keel.lock"); defer fetch_lock_destroy(prior)
     let state = try fetch_state(root, FetchOptions { update: false, offline: true }, prior)
     let mut transfer = false
     defer { let result = state.result; let visiting = state.visiting; let selected = state.selected; let links = state.links
