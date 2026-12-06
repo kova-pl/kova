@@ -2,8 +2,8 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
-if [ -n "${KOVAR_BIN:-}" ]; then
-    compiler=$KOVAR_BIN
+if [ -n "${KEEL_BIN:-}" ]; then
+    compiler=$KEEL_BIN
 elif [ -n "${KEELC:-}" ]; then
     compiler=$KEELC
 else

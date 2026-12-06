@@ -1,7 +1,7 @@
 # DWU w1-013: JSON Schema 2020-12
 
-This gate validates the Kovar `std.schema.json2020` package. Compilable bridge
-sources use `.keel`; package documentation and `.kova` naming use Kovar.
+This gate validates the Keel `std.schema.json2020` package. Sources use the
+`.keel` suffix.
 
 ## Run
 
@@ -11,7 +11,7 @@ tests/dwu/013/run.sh
 
 The runner format-checks the new sources, compiles each test binary in a fresh
 temporary directory, runs it from the repository root, and removes the
-temporary directory on exit. Set `KOVAR_BIN` or `KEELC` to override the default
+temporary directory on exit. Set `KEEL_BIN` or `KEELC` to override the default
 compiler path.
 
 Expected final line:

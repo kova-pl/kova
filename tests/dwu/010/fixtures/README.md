@@ -2,7 +2,7 @@
 
 These files are byte-for-byte snapshots of IANA tzdata
 `2026e-rearguard` as installed on the fixture host. They are test
-inputs for the Kovar `std.time.tzdb` compiler and are intentionally
+inputs for the Keel `std.time.tzdb` compiler and are intentionally
 immutable.
 
 The companion `SHA256SUMS` file pins every input. The DWU test checks
