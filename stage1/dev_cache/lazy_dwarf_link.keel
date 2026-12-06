@@ -1,0 +1,220 @@
+//! D9 (KOV-923): Split DWARF On-Demand Lazy `.dwo` Materializer,
+//! Debug In-Place Hot-Patch Linker, and LLVM 23 (`23.1.6`) ThinLTO Single-Pool Cache Bridge.
+
+package dev_cache
+
+import pass_fingerprint
+import chunk_kview
+import lean_disk_gc
+import std.collections.{Vec}
+
+pub const DWARF_V5_SKELETON_HEADER_BYTES: i64 = 48
+pub const HOT_PATCH_PAGE_ALIGN: i64 = 4096
+
+pub const LINK_MODE_FULL_RELINK: i64 = 0
+pub const LINK_MODE_IN_PLACE_HOT_PATCH: i64 = 1
+
+pub struct SplitDwarfArtifactPlan {
+    pub skeleton_digest: i64
+    pub dwo_id64: i64
+    pub obj_skeleton_bytes: i64
+    pub lazy_dwo_bytes_written: i64
+    pub embedded_baseline_bytes: i64
+    pub dwo_materialized: bool
+}
+
+pub struct HotPatchLinkRequest {
+    pub is_debug_self_host: bool
+    pub abi_layout_changed: bool
+    pub changed_module_count: i64
+    pub max_patchable_modules: i64
+    pub changed_code_bytes: i64
+    pub patch_arena_free_bytes: i64
+    pub full_binary_bytes: i64
+}
+
+pub struct HotPatchLinkOutcome {
+    pub link_mode: i64
+    pub physical_bytes_written: i64
+    pub arena_bytes_consumed: i64
+    pub new_arena_free_bytes: i64
+}
+
+pub struct ThinLtoImportedSymbol {
+    pub callee_pkg_hash64: i64
+    pub callee_sym_hash64: i64
+    pub summary_flags_hash64: i64
+}
+
+// Compute DWARF v5 `dwo_id` and stripped `.o` skeleton digest strictly from `LogicBlob` + codegen digest.
+// Source line-number shifts (`SpanSidecar`) NEVER alter `skeleton_digest`!
+// Normal `--compiler-dev=lean-disk` builds skip writing `.dwo` (`0 B` written) until crash/LLDB demand.
+pub fn plan_split_dwarf_object(
+    lean_disk_enabled: bool,
+    on_demand_materialize: bool,
+    logic_digest_hi: i64,
+    logic_digest_lo: i64,
+    text_section_bytes: i64,
+    span_sidecar_entries: i64,
+    cas_pool_hi: Vec[i64],
+    cas_pool_lo: Vec[i64]
+) -> SplitDwarfArtifactPlan {
+    let p: i64 = 1099511628211
+    let mut dwo_id: i64 = 0x44574F355F4B4F56
+    dwo_id = (dwo_id ^ logic_digest_hi).wrapping_mul(p)
+    dwo_id = (dwo_id ^ logic_digest_lo).wrapping_mul(p)
+    dwo_id = dwo_id & 0x7FFFFFFFFFFFFFFF
+
+    let skel_digest = ((dwo_id ^ text_section_bytes).wrapping_mul(p)) & 0x7FFFFFFFFFFFFFFF
+    let skel_bytes = text_section_bytes + DWARF_V5_SKELETON_HEADER_BYTES
+
+    // Embedded DWARF typically adds ~3.2x of code + line/info entries (~48 bytes per debug entry)
+    let dwo_raw_bytes = (text_section_bytes * 2) + (span_sidecar_entries * 48) + 256
+    let embedded_total = text_section_bytes + dwo_raw_bytes
+
+    if lean_disk_enabled && !on_demand_materialize {
+        return SplitDwarfArtifactPlan {
+            skeleton_digest: skel_digest,
+            dwo_id64: dwo_id,
+            obj_skeleton_bytes: skel_bytes,
+            lazy_dwo_bytes_written: 0,
+            embedded_baseline_bytes: embedded_total,
+            dwo_materialized: false,
+        }
+    }
+
+    // Materialize `.dwo` stream on demand (e.g. stack trace symbolication or `keelc debug-materialize`)
+    // and deduplicate into the global FastCDC CAS pool.
+    let synth_stream = Vec[i64].new()
+    defer synth_stream.destroy()
+    let mut i: i64 = 0
+    while i < dwo_raw_bytes {
+        synth_stream.push(((dwo_id >> (i % 16)) ^ (i * 19)) & 255)
+        i += 1
+    }
+    let chunks = fastcdc_cut_stream(synth_stream, FASTCDC_MIN_BYTES, FASTCDC_AVG_MASK_8K, FASTCDC_MAX_BYTES)
+    let written = ingest_chunks_into_pool(cas_pool_hi, cas_pool_lo, chunks)
+    chunks.destroy()
+
+    return SplitDwarfArtifactPlan {
+        skeleton_digest: skel_digest,
+        dwo_id64: dwo_id,
+        obj_skeleton_bytes: skel_bytes,
+        lazy_dwo_bytes_written: written,
+        embedded_baseline_bytes: embedded_total,
+        dwo_materialized: true,
+    }
+}
+
+@no_suspend
+fn align_up_page(n: i64) -> i64 {
+    if n <= 0 {
+        return HOT_PATCH_PAGE_ALIGN
+    }
+    let rem = n % HOT_PATCH_PAGE_ALIGN
+    if rem == 0 {
+        return n
+    }
+    return n + (HOT_PATCH_PAGE_ALIGN - rem)
+}
+
+// Plan incremental Debug self-hosting binary link:
+// Appends page-aligned code hunks into `.kova.patch` + updates indirect trampoline table
+// on top of a zero-block CoW clone (`FICLONE` / `clonefile`), falling back to full relink when needed.
+@no_suspend
+pub fn plan_debug_hot_patch_link(req: HotPatchLinkRequest) -> HotPatchLinkOutcome {
+    if !req.is_debug_self_host || req.abi_layout_changed || req.changed_module_count <= 0 || req.changed_module_count > req.max_patchable_modules {
+        return HotPatchLinkOutcome {
+            link_mode: LINK_MODE_FULL_RELINK,
+            physical_bytes_written: req.full_binary_bytes,
+            arena_bytes_consumed: 0,
+            new_arena_free_bytes: req.patch_arena_free_bytes,
+        }
+    }
+
+    let aligned_patch = align_up_page(req.changed_code_bytes)
+    // Add 1 page for trampoline jump-slot atomic update
+    let total_delta = aligned_patch + HOT_PATCH_PAGE_ALIGN
+    if total_delta > req.patch_arena_free_bytes {
+        return HotPatchLinkOutcome {
+            link_mode: LINK_MODE_FULL_RELINK,
+            physical_bytes_written: req.full_binary_bytes,
+            arena_bytes_consumed: 0,
+            new_arena_free_bytes: req.patch_arena_free_bytes,
+        }
+    }
+
+    return HotPatchLinkOutcome {
+        link_mode: LINK_MODE_IN_PLACE_HOT_PATCH,
+        physical_bytes_written: total_delta,
+        arena_bytes_consumed: aligned_patch,
+        new_arena_free_bytes: req.patch_arena_free_bytes - aligned_patch,
+    }
+}
+
+// Compute LLVM 23 (`23.1.6`) ThinLTO per-module import-set micro-key.
+// Ignores changes to unimported functions in upstream modules!
+pub fn compute_thinlto_import_micro_key(
+    module_logic_hi: i64,
+    module_logic_lo: i64,
+    opt_level: i64,
+    llvm23_pass_digest: i64,
+    imports: Vec[ThinLtoImportedSymbol]
+) -> i64 {
+    let order = Vec[i64].new()
+    defer order.destroy()
+    let mut i: i64 = 0
+    while i < imports.len() {
+        order.push(i)
+        i += 1
+    }
+    order.sort_by(|a: i64, b: i64| {
+        let ia = imports.index_get(a)
+        let ib = imports.index_get(b)
+        if ia.callee_pkg_hash64 != ib.callee_pkg_hash64 {
+            return ia.callee_pkg_hash64 < ib.callee_pkg_hash64
+        }
+        return ia.callee_sym_hash64 < ib.callee_sym_hash64
+    })
+
+    let p: i64 = 1099511628211
+    let mut h: i64 = LLVM23_ABI_VERSION_TAG
+    h = (h ^ module_logic_hi).wrapping_mul(p)
+    h = (h ^ module_logic_lo).wrapping_mul(p)
+    h = (h ^ opt_level).wrapping_mul(p)
+    h = (h ^ llvm23_pass_digest).wrapping_mul(p)
+
+    i = 0
+    while i < order.len() {
+        let sym = imports.index_get(order.index_get(i))
+        h = (h ^ sym.callee_pkg_hash64).wrapping_mul(p)
+        h = (h ^ sym.callee_sym_hash64).wrapping_mul(p)
+        h = (h ^ sym.summary_flags_hash64).wrapping_mul(p)
+        i += 1
+    }
+    return h & 0x7FFFFFFFFFFFFFFF
+}
+
+// Register a ThinLTO cached backend object directly inside the unified 2 GiB GDSF pool
+// so external `--thinlto-cache-dir` artifacts never escape local disk quota governance.
+pub fn register_thinlto_cached_chunk(
+    chunks: Vec[StoredChunkMeta],
+    chunk_id: i64,
+    compressed_bytes: i64,
+    recompute_us: i64,
+    pinned_active_view: bool,
+    hard_quota_bytes: i64
+) -> GcSweepResult {
+    chunks.push(StoredChunkMeta {
+        chunk_id: chunk_id,
+        size_bytes: compressed_bytes,
+        recompute_us: recompute_us,
+        hit_count: 1,
+        gdsf_clock: 0,
+        active_lease_readers: 0,
+        pinned_by_active_kview: pinned_active_view,
+        is_stage1_transient: false,
+        retired: false,
+    })
+    return run_lease_safe_gdsf_gc(chunks, hard_quota_bytes)
+}
