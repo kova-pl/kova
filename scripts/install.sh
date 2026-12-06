@@ -85,44 +85,65 @@ esac
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/keel-install.XXXXXX")
 transaction=
-attempted=
+lock=
 committed=false
 
 entry_exists() {
     [ -e "$1" ] || [ -L "$1" ]
 }
 
-rollback_install() {
-    rollback_status=0
-    for directory in $attempted; do
-        destination="$prefix/$directory"
-        backup="$transaction/old/$directory"
-        staged="$transaction/new/$directory"
-        # A missing staged entry means its rename to the prefix succeeded.
-        if ! entry_exists "$staged" && ! mv -- "$destination" "$staged"; then
-            rollback_status=1
-            continue
+rollback_entry() (
+    staged=$1 destination=$2 journal=$3
+    if [ -d "$journal/children" ]; then
+        status=0
+        for child in "$journal/children"/* "$journal/children"/.[!.]* "$journal/children"/..?*; do
+            [ -d "$child" ] || continue
+            name=${child##*/}
+            rollback_entry "$staged/$name" "$destination/$name" "$child" || status=1
+        done
+        if [ -f "$journal/created" ]; then
+            # Leave the directory in place if another tool added entries to it.
+            rmdir -- "$destination" 2>/dev/null || :
         fi
-        if entry_exists "$backup" && ! mv -- "$backup" "$destination"; then
-            rollback_status=1
-        fi
-    done
-    return "$rollback_status"
-}
+        exit "$status"
+    fi
+
+    # A missing staged entry means its rename to the prefix succeeded.
+    if ! entry_exists "$staged"; then
+        mv -- "$destination" "${staged%/*}/" || exit 1
+    fi
+    backup="$journal/backup/${destination##*/}"
+    if entry_exists "$backup"; then
+        ! entry_exists "$destination" && mv -- "$backup" "${destination%/*}/" || exit 1
+    fi
+)
 
 cleanup() {
     status=$?
     trap - EXIT
     trap '' HUP INT TERM
-    if [ -n "$transaction" ]; then
-        if [ "$committed" = true ] || rollback_install; then
-            rm -rf -- "$transaction" || status=1
-        else
-            echo "error: installation rollback incomplete; recovery files are in $transaction" >&2
-            status=1
+    recovered=true
+    if [ "$committed" = false ] && [ -n "$transaction" ]; then
+        for journal in "$transaction/journal"/*; do
+            [ -d "$journal" ] || continue
+            directory=${journal##*/}
+            rollback_entry "$transaction/new/$directory" "$prefix/$directory" "$journal" || recovered=false
+        done
+    fi
+    if [ "$recovered" = false ]; then
+        echo "error: installation rollback incomplete; recovery files are in $transaction" >&2
+        status=1
+    else
+        if [ -n "$lock" ] && ! rmdir -- "$lock"; then
+            echo "warning: could not release installation lock $lock" >&2
+        fi
+        if [ -n "$transaction" ] && ! rm -rf -- "$transaction"; then
+            echo "warning: could not remove installation staging or backups at $transaction" >&2
         fi
     fi
-    rm -rf -- "$tmp" || status=1
+    if ! rm -rf -- "$tmp"; then
+        echo "warning: could not remove downloaded assets at $tmp" >&2
+    fi
     exit "$status"
 }
 
@@ -254,55 +275,89 @@ package="$tmp/unpacked/$name"
     fail "archive does not contain lib/libkeel_rt.a"
 [ -d "$package/std" ] || fail "archive does not contain std/"
 
-# Merge shared trees without following symlinks already present in the prefix.
-merge_directory() (
-    for source in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-        entry_exists "$source" || continue
-        destination=$2/${source##*/}
-        if [ -d "$source" ] && [ ! -L "$source" ] &&
-           [ -d "$destination" ] && [ ! -L "$destination" ]; then
-            merge_directory "$source" "$destination" || exit 1
-        else
-            rm -rf -- "$destination" && cp -RP -- "$source" "$destination" || exit 1
+real_directory() {
+    [ -d "$1" ] && [ ! -L "$1" ]
+}
+
+check_shared_entry() {
+    if entry_exists "$2"; then
+        if real_directory "$1"; then
+            real_directory "$2" || fail "expected a directory at $2"
+        elif real_directory "$2"; then
+            fail "expected a file at $2 (found a directory)"
         fi
-    done
+    fi
+}
+
+check_shared_tree() (
+    check_shared_entry "$1" "$2" || exit 1
+    # An absent directory has no existing descendants to check.
+    if real_directory "$1" && real_directory "$2"; then
+        for child in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+            entry_exists "$child" || continue
+            check_shared_tree "$child" "$2/${child##*/}" || exit 1
+        done
+    fi
+)
+
+swap_entry() (
+    staged=$1 destination=$2 journal=$3
+    if entry_exists "$destination"; then
+        mkdir -- "$journal/backup" || exit 1
+        mv -- "$destination" "$journal/backup/" || exit 1
+    fi
+    mv -- "$staged" "${destination%/*}/"
+)
+
+install_shared_tree() (
+    staged=$1 destination=$2 journal=$3
+    check_shared_entry "$staged" "$destination" || exit 1
+    mkdir -- "$journal" || exit 1
+    if real_directory "$staged"; then
+        mkdir -- "$journal/children" || exit 1
+        if ! entry_exists "$destination"; then
+            mkdir -- "$destination" || exit 1
+            touch -- "$journal/created" || exit 1
+        fi
+        for child in "$staged"/* "$staged"/.[!.]* "$staged"/..?*; do
+            entry_exists "$child" || continue
+            name=${child##*/}
+            install_shared_tree "$child" "$destination/$name" "$journal/children/$name" || exit 1
+        done
+    else
+        swap_entry "$staged" "$destination" "$journal"
+    fi
 )
 
 mkdir -p -- "$prefix"
-lock="$prefix/.keel-install.lock"
-mkdir -- "$lock" || fail "cannot start installation; check $lock"
-transaction=$lock
-mkdir -- "$transaction/new" "$transaction/old"
+lock_path="$prefix/.keel-install.lock"
+mkdir -- "$lock_path" || fail "cannot start installation; check $lock_path"
+lock=$lock_path
+transaction=$(mktemp -d "$prefix/.keel-install.XXXXXX")
+mkdir -- "$transaction/new" "$transaction/journal"
 
 for directory in bin lib include std x; do
     source="$package/$directory"
     [ -d "$source" ] || continue
     [ ! -L "$source" ] || fail "archive contains a symlink in place of $directory/"
-    destination="$prefix/$directory"
     staged="$transaction/new/$directory"
+    cp -RP -- "$source" "$staged"
     case "$directory" in
         bin|lib|include)
-            if entry_exists "$destination"; then
-                [ -d "$destination" ] && [ ! -L "$destination" ] ||
-                    fail "expected a directory at $destination"
-                cp -RP -- "$destination" "$staged"
-                merge_directory "$source" "$staged"
-                continue
-            fi
+            check_shared_tree "$staged" "$prefix/$directory"
             ;;
     esac
-    cp -RP -- "$source" "$staged"
 done
 
 for directory in bin lib include std x; do
     staged="$transaction/new/$directory"
     [ -d "$staged" ] || continue
     destination="$prefix/$directory"
-    attempted="$directory $attempted"
-    if entry_exists "$destination"; then
-        mv -- "$destination" "$transaction/old/$directory"
-    fi
-    mv -- "$staged" "$destination"
+    journal="$transaction/journal/$directory"
+    case "$directory" in
+        bin|lib|include) install_shared_tree "$staged" "$destination" "$journal" ;;
+        *) mkdir -- "$journal"; swap_entry "$staged" "$destination" "$journal" ;;
+    esac
 done
 committed=true
 

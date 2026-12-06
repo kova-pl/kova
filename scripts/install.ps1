@@ -95,23 +95,61 @@ function Receive-Asset([string]$Name) {
     }
 }
 
-function Copy-InstallEntries([string]$Source, [string]$Destination) {
-    foreach ($entry in Get-ChildItem -LiteralPath $Source -Force) {
-        $target = Join-Path $Destination $entry.Name
-        $existing = Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
-        if ($entry.PSIsContainer -and -not ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) -and
-            $existing.PSIsContainer -and -not ($existing.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-            Copy-InstallEntries $entry.FullName $target
-        } else {
-            if ($existing) { Remove-Item -LiteralPath $target -Recurse -Force }
-            Copy-Item -LiteralPath $entry.FullName -Destination $target -Recurse -Force
+function Test-RealDirectory($Entry) {
+    return $Entry.PSIsContainer -and -not ($Entry.Attributes -band [IO.FileAttributes]::ReparsePoint)
+}
+
+function Assert-SharedEntry($Staged, [string]$Destination, $Existing) {
+    if ($Existing) {
+        if ((Test-RealDirectory $Staged) -and -not (Test-RealDirectory $Existing)) {
+            throw "Expected a directory at '$Destination'."
         }
+        if (-not (Test-RealDirectory $Staged) -and (Test-RealDirectory $Existing)) {
+            throw "Expected a file at '$Destination' (found a directory)."
+        }
+    }
+}
+
+function Assert-SharedTree($Staged, [string]$Destination) {
+    $existing = Get-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+    Assert-SharedEntry $Staged $Destination $existing
+    if ((Test-RealDirectory $Staged) -and $existing) {
+        foreach ($entry in Get-ChildItem -LiteralPath $Staged.FullName -Force) {
+            Assert-SharedTree $entry (Join-Path $Destination $entry.Name)
+        }
+    }
+}
+
+function Move-InstallEntry([string]$Staged, [string]$Destination, [string]$Backup) {
+    $attempted.Push(@{ Staged = $Staged; Destination = $Destination; Backup = $Backup })
+    if (Get-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue) {
+        $backupParent = Split-Path -LiteralPath $Backup
+        [IO.Directory]::CreateDirectory($backupParent) | Out-Null
+        Move-Item -LiteralPath $Destination -Destination $backupParent
+    }
+    Move-Item -LiteralPath $Staged -Destination (Split-Path -LiteralPath $Destination)
+}
+
+function Install-SharedTree($Staged, [string]$Destination, [string]$Backup) {
+    $existing = Get-Item -LiteralPath $Destination -Force -ErrorAction SilentlyContinue
+    Assert-SharedEntry $Staged $Destination $existing
+    if (Test-RealDirectory $Staged) {
+        if (-not $existing) {
+            New-Item -ItemType Directory -Path $Destination | Out-Null
+            $attempted.Push(@{ Destination = $Destination })
+        }
+        foreach ($entry in Get-ChildItem -LiteralPath $Staged.FullName -Force) {
+            Install-SharedTree $entry (Join-Path $Destination $entry.Name) (Join-Path $Backup $entry.Name)
+        }
+    } else {
+        Move-InstallEntry $Staged.FullName $Destination $Backup
     }
 }
 
 $platform = 'windows-x86_64'
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ("keel-install-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
+$committed = $false
 try {
     if ($rolling) {
         if ($AssetDir) {
@@ -217,14 +255,16 @@ try {
     [IO.Directory]::CreateDirectory($Prefix) | Out-Null
     $lock = Join-Path $Prefix '.keel-install.lock'
     New-Item -ItemType Directory -Path $lock | Out-Null
-    $attempted = [System.Collections.Generic.Stack[string]]::new()
-    $committed = $false
+    $attempted = [System.Collections.Generic.Stack[hashtable]]::new()
+    $transaction = $null
     try {
-        $new = Join-Path $lock 'new'
-        $old = Join-Path $lock 'old'
+        $transaction = Join-Path $Prefix ('.keel-install.' + [guid]::NewGuid().ToString('N'))
+        New-Item -ItemType Directory -Path $transaction | Out-Null
+        $new = Join-Path $transaction 'new'
+        $old = Join-Path $transaction 'old'
         [IO.Directory]::CreateDirectory($new) | Out-Null
-        [IO.Directory]::CreateDirectory($old) | Out-Null
         $directories = @('bin', 'lib', 'include', 'std', 'x')
+        $sharedDirectories = @('bin', 'lib', 'include')
         foreach ($directory in $directories) {
             $source = Get-Item -LiteralPath (Join-Path $package $directory) -Force -ErrorAction SilentlyContinue
             if (-not $source.PSIsContainer) { continue }
@@ -232,44 +272,47 @@ try {
                 throw "Archive contains a link in place of $directory/."
             }
             $staged = Join-Path $new $directory
-            $destination = Get-Item -LiteralPath (Join-Path $Prefix $directory) -Force -ErrorAction SilentlyContinue
-            if ($destination -and $directory -in @('bin', 'lib', 'include')) {
-                if (-not $destination.PSIsContainer -or $destination.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-                    throw "Expected a directory at $($destination.FullName)."
-                }
-                Copy-Item -LiteralPath $destination.FullName -Destination $staged -Recurse -Force
-                Copy-InstallEntries $source.FullName $staged
-            } else {
-                Copy-Item -LiteralPath $source.FullName -Destination $staged -Recurse -Force
+            Copy-Item -LiteralPath $source.FullName -Destination $staged -Recurse -Force
+            if ($directory -in $sharedDirectories) {
+                Assert-SharedTree (Get-Item -LiteralPath $staged -Force) (Join-Path $Prefix $directory)
             }
         }
 
         foreach ($directory in $directories) {
-            $staged = Join-Path $new $directory
-            if (-not (Test-Path -LiteralPath $staged -PathType Container)) { continue }
+            $staged = Get-Item -LiteralPath (Join-Path $new $directory) -Force -ErrorAction SilentlyContinue
+            if (-not $staged) { continue }
             $destination = Join-Path $Prefix $directory
-            $attempted.Push($directory)
-            if (Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue) {
-                Move-Item -LiteralPath $destination -Destination (Join-Path $old $directory)
+            $backup = Join-Path $old $directory
+            if ($directory -in $sharedDirectories) {
+                Install-SharedTree $staged $destination $backup
+            } else {
+                Move-InstallEntry $staged.FullName $destination $backup
             }
-            Move-Item -LiteralPath $staged -Destination $destination
         }
         $committed = $true
     }
     finally {
         $keepRecovery = $false
         if (-not $committed) {
-            foreach ($directory in $attempted) {
-                $destination = Join-Path $Prefix $directory
-                $backup = Join-Path $old $directory
-                $staged = Join-Path $new $directory
+            foreach ($entry in $attempted) {
+                $destination = $entry.Destination
+                if (-not $entry.Staged) {
+                    # A nonempty directory may contain another tool's files.
+                    try { [IO.Directory]::Delete($destination) }
+                    catch [IO.IOException] { }
+                    catch [UnauthorizedAccessException] { }
+                    continue
+                }
                 try {
                     # A missing staged entry means its rename to the prefix succeeded.
-                    if (-not (Test-Path -LiteralPath $staged)) {
-                        Move-Item -LiteralPath $destination -Destination $staged
+                    if (-not (Get-Item -LiteralPath $entry.Staged -Force -ErrorAction SilentlyContinue)) {
+                        Move-Item -LiteralPath $destination -Destination (Split-Path -LiteralPath $entry.Staged)
                     }
-                    if (Get-Item -LiteralPath $backup -Force -ErrorAction SilentlyContinue) {
-                        Move-Item -LiteralPath $backup -Destination $destination
+                    if (Get-Item -LiteralPath $entry.Backup -Force -ErrorAction SilentlyContinue) {
+                        if (Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue) {
+                            throw "Restore path '$destination' is occupied."
+                        }
+                        Move-Item -LiteralPath $entry.Backup -Destination (Split-Path -LiteralPath $destination)
                     }
                 }
                 catch {
@@ -279,9 +322,14 @@ try {
             }
         }
         if ($keepRecovery) {
-            Write-Warning "Installation rollback incomplete; recovery files are in '$lock'."
+            Write-Warning "Installation rollback incomplete. Recovery files are in '$transaction'."
         } else {
-            Remove-Item -LiteralPath $lock -Recurse -Force
+            try { [IO.Directory]::Delete($lock) }
+            catch { Write-Warning "Could not release installation lock '$lock'. $_" }
+            if ($transaction -and (Test-Path -LiteralPath $transaction)) {
+                try { Remove-Item -LiteralPath $transaction -Recurse -Force }
+                catch { Write-Warning "Could not remove installation staging or backups at '$transaction'. $_" }
+            }
         }
     }
 
@@ -293,5 +341,6 @@ try {
     }
 }
 finally {
-    Remove-Item -LiteralPath $work -Recurse -Force
+    try { Remove-Item -LiteralPath $work -Recurse -Force }
+    catch { Write-Warning "Could not remove downloaded assets at '$work'. $_" }
 }

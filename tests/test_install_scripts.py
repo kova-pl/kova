@@ -210,6 +210,38 @@ class InstallerCases:
         self.invoke(error="libkeel_rt.a")
         self.assert_preserved(original)
 
+    def test_upgrade_preserves_files_added_after_staging(self):
+        write_release(self.assets, STABLE, self.target)
+        self.seed_install()
+        self.env["INSTALL_TEST_ADD_SHARED"] = "1"
+        self.invoke()
+        self.assert_installed()
+        for name in ("bin/late-tool", "include/keel/late.h"):
+            self.assertEqual((self.prefix / name).read_text(encoding="utf-8").strip(), "added during install")
+
+    def test_upgrade_rejects_directory_in_place_of_compiler(self):
+        write_release(self.assets, STABLE, self.target)
+        self.seed_install()
+        collision = self.prefix / self.compiler
+        collision.unlink()
+        collision.mkdir()
+        (collision / "keep.txt").write_bytes(b"user file")
+        original = self.snapshot()
+        self.invoke(error="expected a file")
+        self.assert_preserved(original)
+
+    def test_upgrade_rejects_file_in_place_of_nested_directory(self):
+        write_release(self.assets, STABLE, self.target)
+        self.seed_install()
+        collision = self.prefix / "include/keel"
+        shutil.rmtree(collision)
+        collision.write_bytes(b"user file")
+        original = self.snapshot()
+        # The first bin swap would trigger the late-write hook.
+        self.env["INSTALL_TEST_ADD_SHARED"] = "1"
+        self.invoke(error="expected a directory")
+        self.assert_preserved(original)
+
     def test_failed_swap_rolls_back_and_can_retry(self):
         write_release(self.assets, STABLE, self.target)
         original = self.seed_install()
@@ -219,6 +251,29 @@ class InstallerCases:
         del self.env["INSTALL_TEST_FAIL_SWAP"]
         self.invoke()
         self.assert_installed()
+
+    def test_failed_fresh_install_preserves_files_added_to_new_directory(self):
+        write_release(self.assets, STABLE, self.target)
+        self.env.update(INSTALL_TEST_ADD_SHARED="1", INSTALL_TEST_FAIL_SWAP="1")
+        self.invoke(error="simulated swap failure")
+        self.assert_preserved({"bin/late-tool": b"added during install\n"})
+        self.assertFalse((self.prefix / "include").exists())
+        self.assertFalse((self.prefix / "lib").exists())
+
+    def test_backup_cleanup_failure_releases_lock_and_allows_upgrade(self):
+        write_release(self.assets, STABLE, self.target)
+        self.seed_install()
+        self.env["INSTALL_TEST_FAIL_CLEANUP"] = "1"
+        output = self.invoke()
+        self.assertIn("could not remove installation staging or backups", output.lower())
+        self.assertNotIn("lock was held during backup cleanup", output.lower())
+        self.assert_installed()
+        backups = list(self.prefix.glob(".keel-install.*/**/stale.keel"))
+        self.assertTrue(backups)
+        del self.env["INSTALL_TEST_FAIL_CLEANUP"]
+        self.invoke()
+        self.assert_installed()
+        self.assertTrue(all(backup.is_file() for backup in backups))
 
     def test_existing_install_lock_keeps_recovery_files(self):
         write_release(self.assets, STABLE, self.target)
@@ -253,10 +308,31 @@ class ShellInstallerTests(InstallerCases, unittest.TestCase):
         for name in ("curl", "wget"):
             self.stub(name, 'echo "unexpected network request" >&2\nexit 99\n')
         self.stub("mv", f"""
+case "${{INSTALL_TEST_ADD_SHARED:-}}:${{2:-}}" in
+    1:"$KOVA_PREFIX/bin"|1:*/.keel-install.*/new/bin/keelc)
+        echo 'added during install' > "$KOVA_PREFIX/bin/late-tool"
+        if [ -d "$KOVA_PREFIX/include/keel" ]; then
+            echo 'added during install' > "$KOVA_PREFIX/include/keel/late.h"
+        fi
+        ;;
+esac
 case "${{INSTALL_TEST_FAIL_SWAP:-}}:${{2:-}}" in
-    1:*/.keel-install.lock/new/std) echo 'simulated swap failure' >&2; exit 1 ;;
+    1:*/.keel-install.*/new/std) echo 'simulated swap failure' >&2; exit 1 ;;
 esac
 exec "{shutil.which('mv')}" "$@"
+""")
+        self.stub("rm", f"""
+target=${{3:-}}
+case "${{INSTALL_TEST_FAIL_CLEANUP:-}}:${{target%/*}}:${{target##*/}}" in
+    1:"$KOVA_PREFIX":.keel-install.*)
+        if [ -d "$KOVA_PREFIX/.keel-install.lock" ]; then
+            echo 'lock was held during backup cleanup' >&2
+        fi
+        echo 'simulated backup cleanup failure' >&2
+        exit 1
+        ;;
+esac
+exec "{shutil.which('rm')}" "$@"
 """)
 
     def stub(self, name, contents):
@@ -326,13 +402,29 @@ param([string]$Version, [string]$Prefix, [string]$AssetDir)
 $ErrorActionPreference = 'Stop'
 if (Get-Variable PSStyle -ErrorAction SilentlyContinue) { $PSStyle.OutputRendering = 'PlainText' }
 function Invoke-WebRequest { throw 'Unexpected network request.' }
-if ($env:INSTALL_TEST_FAIL_SWAP) {
-    function Move-Item([string]$LiteralPath, [string]$Destination) {
-        if ($LiteralPath -match '[\\/]\.keel-install\.lock[\\/]new[\\/]std$') {
-            throw 'simulated swap failure'
+function Move-Item([string]$LiteralPath, [string]$Destination) {
+    if ($env:INSTALL_TEST_ADD_SHARED -and (
+        $LiteralPath -eq (Join-Path $env:KOVA_PREFIX 'bin') -or
+        $LiteralPath -match '[\\/]\.keel-install\.[^\\/]+[\\/]new[\\/]bin[\\/]keelc\.exe$')) {
+        [IO.File]::WriteAllText((Join-Path $env:KOVA_PREFIX 'bin/late-tool'), "added during install`n")
+        if (Test-Path -LiteralPath (Join-Path $env:KOVA_PREFIX 'include/keel')) {
+            [IO.File]::WriteAllText((Join-Path $env:KOVA_PREFIX 'include/keel/late.h'), "added during install`n")
         }
-        Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination
     }
+    if ($env:INSTALL_TEST_FAIL_SWAP -and $LiteralPath -match '[\\/]\.keel-install\.[^\\/]+[\\/]new[\\/]std$') {
+        throw 'simulated swap failure'
+    }
+    Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination
+}
+function Remove-Item([string]$LiteralPath, [switch]$Recurse, [switch]$Force) {
+    if ($env:INSTALL_TEST_FAIL_CLEANUP -and (Split-Path -LiteralPath $LiteralPath) -eq $env:KOVA_PREFIX -and
+        [IO.Path]::GetFileName($LiteralPath) -like '.keel-install.*') {
+        if (Test-Path -LiteralPath (Join-Path $env:KOVA_PREFIX '.keel-install.lock')) {
+            Write-Host 'lock was held during backup cleanup'
+        }
+        throw 'simulated backup cleanup failure'
+    }
+    Microsoft.PowerShell.Management\Remove-Item @PSBoundParameters
 }
 & $env:INSTALL_TEST_SCRIPT @PSBoundParameters
 """, encoding="utf-8")
