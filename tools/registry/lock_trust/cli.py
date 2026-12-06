@@ -11,7 +11,6 @@ from typing import Any
 from ..index_format import normalize_sha256, parse_auto
 from ..index_format.errors import IndexFormatError
 from ..solver.errors import SolverError
-from . import lock_snapshot
 from .cache import ContentAddressedCache
 from .canonical import canonical_json_bytes, strict_json_loads
 from .errors import (
@@ -27,6 +26,7 @@ from .model import (
     signature_from_mapping,
 )
 from .replay import (
+    lock_snapshot,
     replay_lockfile,
     verify_lock_against_snapshot,
 )

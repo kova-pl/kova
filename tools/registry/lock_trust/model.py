@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import re
 from typing import Any
 
@@ -131,8 +131,6 @@ class SignatureMetadata:
     algorithm: str
     key_id: str
     value: str
-    # Preserve the domain when callers reconstruct a package from its fields.
-    _legacy_lock_payload: bool = field(default=False, kw_only=True, repr=False)
 
     def to_mapping(self) -> dict[str, str]:
         value = (
@@ -205,7 +203,6 @@ def validate_signature_metadata(
         algorithm=algorithm,
         key_id=key_id,
         value=value,
-        _legacy_lock_payload=signature._legacy_lock_payload,
     )
 
 
@@ -308,17 +305,6 @@ class LockedPackage:
     source: Source
     dependencies: tuple[DependencyEdge, ...] = ()
     signature: SignatureMetadata | None = None
-    _legacy_payload: bool | None = field(default=None, kw_only=True, repr=False)
-
-    def __post_init__(self) -> None:
-        if self._legacy_payload is None:
-            signature = self.signature
-            object.__setattr__(
-                self,
-                "_legacy_payload",
-                isinstance(signature, SignatureMetadata)
-                and signature._legacy_lock_payload,
-            )
 
     @property
     def artifact_digest(self) -> str:
@@ -333,7 +319,7 @@ class LockedPackage:
         return (self.name, self.version)
 
     def _uses_legacy_payload(self) -> bool:
-        return self._legacy_payload is True
+        return False
 
     def payload(self) -> dict[str, Any]:
         """Return the canonical, signature-excluded package identity."""
@@ -390,6 +376,15 @@ class LockedPackage:
         return verify_locked_package(self, trust_store, now=now)
 
 
+class _LegacyLockedPackage(LockedPackage):
+    """A package entry carrying the signing domain of a legacy lockfile."""
+
+    __slots__ = ()
+
+    def _uses_legacy_payload(self) -> bool:
+        return True
+
+
 LockEntry = LockedPackage
 
 
@@ -398,6 +393,18 @@ def validate_locked_package(
     *,
     path: str = "package",
     require_signature: bool = True,
+) -> LockedPackage:
+    return _validate_locked_package(
+        package, path=path, require_signature=require_signature
+    )
+
+
+def _validate_locked_package(
+    package: LockedPackage,
+    *,
+    path: str,
+    require_signature: bool,
+    legacy_payload: bool | None = None,
 ) -> LockedPackage:
     if not isinstance(package, LockedPackage):
         raise _fail("expected a LockedPackage value", path, "invalid_type")
@@ -462,13 +469,15 @@ def validate_locked_package(
             SemVer.parse(item.version).sort_key,
         )
     )
-    return LockedPackage(
+    if legacy_payload is None:
+        legacy_payload = package._uses_legacy_payload()
+    package_type = _LegacyLockedPackage if legacy_payload else LockedPackage
+    return package_type(
         name=name,
         version=version,
         source=source,
         dependencies=tuple(dependencies),
         signature=signature,
-        _legacy_payload=package._legacy_payload,
     )
 
 
@@ -547,7 +556,7 @@ class Lockfile:
             return
         object.__setattr__(self, "packages", packages)
         if self._legacy_format is None:
-            # Keep the wire format when callers reassemble legacy signed entries.
+            # Keep the wire format when callers reassemble legacy lock entries.
             object.__setattr__(
                 self,
                 "_legacy_format",
@@ -624,7 +633,7 @@ class Lockfile:
         resolution: object,
         **options: Any,
     ) -> "Lockfile":
-        from . import lockfile_from_resolution
+        from .replay import lockfile_from_resolution
 
         return lockfile_from_resolution(snapshot, resolution, **options)
 
@@ -766,17 +775,12 @@ def validate_lockfile(
     names: set[str] = set()
     legacy_format = lockfile._legacy_format is True
     for index, package in enumerate(values):
-        item = validate_locked_package(
+        item = _validate_locked_package(
             package,
             path=f"{path}.packages[{index}]",
             require_signature=require_signatures,
+            legacy_payload=legacy_format,
         )
-        # Use the same signing domain as a reader of the serialized lock.
-        signature = item.signature
-        if signature is not None and signature._legacy_lock_payload != legacy_format:
-            signature = replace(signature, _legacy_lock_payload=legacy_format)
-        if item._uses_legacy_payload() != legacy_format or signature is not item.signature:
-            item = replace(item, signature=signature, _legacy_payload=legacy_format)
         if item.name in names:
             raise _fail(
                 f"duplicate locked package {item.name!r}",
