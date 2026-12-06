@@ -42,3 +42,12 @@
 
 1. **采纳 `D_cost_aware_hybrid_selector` + 双偏移空间续传协议**：同时跨过两项预注册门禁（大产物 CI 耗时降低 `-98.02% <= -40%`，小 CGU WAN 耗时变化 `-1.11% <= +10%`），彻底消除小粒度增量编译在跨地域高 RTT 网络下盲目查远程导致的近 `5x` 负优化。
 2. **明确范围边界**：本实验不涉及远程执行（RBE）与分布式 ThinLTO；多租户 CI 写权限与隔离推广交由下游 `KOV-385`（`R-28`）验证。
+
+## 5. r2 零 C++ (`remote_cost_selector_kernel.keel`) 与 EWMA 故障熔断增量夹具验证
+
+在 `r2` 增量夹具中，本单新增纯 Kovar 内核 `research/r23_remote_fetch_cost/remote_cost_selector_kernel.keel`，将本地重算调用统一迁移为零 C++ `/usr/lib/llvm-22/bin/clang -x ir`，并新增第 8 项故障注入门禁 **`F8_ewma_rtt_drift_circuit_breaker_fallback`**（当连续远程传输故障 `>= 2` 次或 EWMA RTT 突增越过净成本阈值时，选择器自动熔断切换至本地重算），完成 `pilot-20261206-r2`（`n=8` 配对事件/负载）与 `confirm-20261206-r2`（`n=30` 配对事件/负载）：
+
+- **`R23-small-cgu-wan-25mbps-80ms`（`D_cost_aware_hybrid_selector vs A_local_recompute_only`）**：
+  - `wall_ms` 中位相对变化：**`+4.02%`**（95% CI `[-1.4122%, +8.2657%]`，满足 `<= +10.0%` 护栏，远程传输 `0 B`）。
+- **`R23-large-bundle-ci-200mbps-12ms`（`D_cost_aware_hybrid_selector vs A_local_recompute_only`）**：
+  - `wall_ms` 中位相对变化：**`-98.07%`**（95% CI `[-98.1001%, -98.0526%]`，满足 `<= -40.0%` 门禁）。

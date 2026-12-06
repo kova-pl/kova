@@ -387,7 +387,10 @@ def select_cost_aware_strategy(
     *,
     est_local_compile_ms: float,
     est_compression_ratio: float = 0.28,
+    ewma_consecutive_faults: int = 0,
 ) -> str:
+    if ewma_consecutive_faults >= 2:
+        return "local_recompute"
     """Break-even net-cost selector comparing predicted remote RTT+transfer+inflate vs local compile."""
     if cref.uncompressed_size_bytes < 65536 and link.rtt_ms >= 25.0:
         return "local_recompute"

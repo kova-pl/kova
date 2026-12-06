@@ -1,0 +1,121 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "R-23",
+  "experiment_revision": 2,
+  "issue_id": "KOV-380",
+  "design_doc_ref": "https://linear.app/jihuayu/document/04llvm-层加速远程缓存与安全治理设计-a78054d4bc6e",
+  "phase": "confirm",
+  "question": "在不同网络 RTT/带宽与产物尺寸下，远程取回（含独立偏移空间断点续传与压缩）相比本地重算的净成本边界在哪里，且能否保证任意远程故障 100% 安全退回本地编译？",
+  "falsifiable_hypothesis": "成本感知混合策略（D_cost_aware_hybrid_selector）在高 RTT 小 CGU 场景自动跳过远程取回避免负优化（wall_ms 退化 <= 5%），在 CI 中大产物场景利用 zlib 远程取回将构建耗时较纯本地重算降低 >= 40%，且断流/位翻转/超时故障 0 污染退回本地重算。",
+  "default_candidate": {
+    "id": "A_local_recompute_only",
+    "summary": "纯本地 clang-22 重算并原子写入本地 CAS（零远程网络交互）"
+  },
+  "alternatives": [
+    {
+      "id": "B_always_remote_identity",
+      "summary": "无条件远程未压缩取回（支持 identity_uncompressed HTTP 206 续传，失败退回本地重算）"
+    },
+    {
+      "id": "C_always_remote_zlib",
+      "summary": "无条件远程 zlib 压缩取回（支持 representation_wire + ETag 续传，失败退回本地重算）"
+    },
+    {
+      "id": "D_cost_aware_hybrid_selector",
+      "summary": "净成本边界选择器：高 RTT 小产物直接本地重算，大产物走 zlib 远程取回并校验回退"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_local_recompute_only, B_always_remote_identity, C_always_remote_zlib, D_cost_aware_hybrid_selector}",
+    "workload_id in {R23-small-cgu-wan-25mbps-80ms, R23-large-bundle-ci-200mbps-12ms}"
+  ],
+  "controlled_variables": [
+    "identical LLVM IR inputs and verified SHA-256 ELF64 object artifacts across all 4 candidates",
+    "real loopback HTTP/1.1 socket server with deterministic RTT/bandwidth token-bucket delay"
+  ],
+  "prototype_scope": "Isolated remote cache protocol, Range/offset-space validator, and net-cost benchmark under research/r23_remote_fetch_cost/.",
+  "explicit_exclusions": [
+    "Remote build execution (RBE) and distributed ThinLTO (explicitly excluded by 04/08)",
+    "Multi-tenant CI write ACL and quarantine promotion (covered by KOV-385 / R-28)"
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu",
+    "llvm": "22.1.8"
+  },
+  "capability_subset": [
+    "content_ref_v1",
+    "dual_offset_space_206_resume",
+    "zlib_wire_encoding",
+    "deterministic_local_fallback"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 4,
+    "common_supported_cases": 4,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-08"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "clang": "22.1.8",
+    "transport": "HTTP/1.1 TCP loopback + deterministic link shaper"
+  },
+  "cache_state_protocol": [
+    "remote_warm_local_cold"
+  ],
+  "resource_budget": {
+    "budget_basis": "calibrated_from_pilot_frozen",
+    "max_cpu_hours": 0.3,
+    "max_wall_minutes": 10,
+    "max_process_tree_rss_mib": 512,
+    "max_scratch_mib": 256,
+    "max_variant_count": 4,
+    "max_remote_bytes": 134217728,
+    "max_remote_requests": 600,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "end-to-end artifact materialization latency into verified local CAS (remote fetch+verify or local clang-22 compile+verify)",
+    "os_read_bytes": "remote wire bytes transferred over loopback HTTP socket"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 15,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261206980,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "os_read_bytes",
+    "scratch_allocated_bytes"
+  ],
+  "correctness_gates": [
+    "All 7 protocol & fault injection checks pass with zero corrupt CAS files",
+    "Mixed uncompressed/compressed offset-space resume attempts are rejected and safely degrade to local recompute"
+  ],
+  "preregistered_thresholds": {
+    "large_ci_wall_ms_reduction_pct_min": 40.0,
+    "small_wan_wall_ms_regression_pct_max": 10.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_LOOPBACK_PORT_EXHAUSTED",
+      "description": "Ephemeral socket failure on host VM"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt D_cost_aware_hybrid_selector if large CI bundle wall_ms drops >= 40% vs A while small WAN CGU wall_ms stays within +10% of A and all 7 fault gates pass"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/R-23/"
+}
