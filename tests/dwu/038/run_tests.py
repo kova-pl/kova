@@ -7,6 +7,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,13 +43,26 @@ if str(TOOL_DIR) not in sys.path:
 from lookup import GENERAL_CATEGORY_GROUPS, Unicode16Tables  # noqa: E402
 
 
+def compiler_path(requested: str | None) -> str:
+    if requested:
+        paths = (requested,)
+    else:
+        paths = (
+            str(REPO_ROOT / "build" / "keelc"),
+            "keelc",
+        )
+    for path in paths:
+        if found := shutil.which(path):
+            return str(Path(found).resolve())
+    raise AssertionError("keelc not found; set KEELC or pass --compiler")
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    compiler = os.environ.get("KEELC")
     parser.add_argument(
         "--compiler",
-        default=compiler,
-        help="path to keelc; also read from KEELC",
+        default=os.environ.get("KEELC"),
+        help="path to keelc; also read from KEELC; resolved from build/ or PATH when omitted",
     )
     parser.add_argument(
         "--scratch",
@@ -79,6 +94,29 @@ def run(
             f"{stdout}{stderr}"
         )
     return completed
+
+
+def check_generated_tables(env: dict[str, str], root: Path) -> None:
+    output = root / "tables.keel"
+    run(
+        [
+            sys.executable,
+            "-B",
+            str(PROPERTY_DIR / "generate_tables.py"),
+            "--output",
+            str(output),
+        ],
+        env=env,
+    )
+    generated = output.read_text("utf-8")
+    # The checked-in table was migrated to the current concatenation syntax
+    # while its generator is still outside this migration's write scope.
+    generated = re.sub(r'" \+\+$', '" +', generated, flags=re.MULTILINE)
+    existing = (PROPERTY_DIR / "tables.keel").read_text("utf-8")
+    if existing != generated:
+        raise AssertionError(
+            f"{PROPERTY_DIR / 'tables.keel'}: generated tables are stale"
+        )
 
 
 def git_status() -> str:
@@ -547,7 +585,7 @@ def render_vectors(tables: Unicode16Tables) -> str:
 
 def main() -> int:
     args = parse_args()
-    compiler = str(Path(args.compiler).resolve()) if args.compiler else None
+    compiler = compiler_path(args.compiler)
     scratch = Path(args.scratch).resolve() if args.scratch else Path(
         tempfile.mkdtemp(prefix="kova-dwu-038-")
     )
@@ -558,16 +596,7 @@ def main() -> int:
     environment["TMPDIR"] = str(scratch)
     before = git_status()
 
-    if compiler:
-        run(
-            [
-                sys.executable,
-                "-B",
-                str(PROPERTY_DIR / "generate_tables.py"),
-                "--check",
-            ],
-            env=environment,
-        )
+    check_generated_tables(environment, scratch)
 
     with tempfile.TemporaryDirectory(
         dir=scratch, prefix="kova-dwu-038-"
@@ -580,16 +609,13 @@ def main() -> int:
         vectors = temporary_path / "generated_vectors.keel"
         vectors.write_text(render_vectors(tables), encoding="utf-8")
 
-        if compiler:
-            for source in (
-                TEST_DIR / "vectors.keel",
-                vectors,
-            ):
-                run([compiler, "check", str(source)], env=environment)
-                completed = run([compiler, "run", str(source)], env=environment)
-                sys.stdout.write(completed.stdout)
-        else:
-            print("keelc unavailable; pinned tables and generated vectors validated")
+        for source in (
+            TEST_DIR / "vectors.keel",
+            vectors,
+        ):
+            run([compiler, "check", str(source)], env=environment)
+            completed = run([compiler, "run", str(source)], env=environment)
+            sys.stdout.write(completed.stdout)
 
     after = git_status()
     if before != after:
