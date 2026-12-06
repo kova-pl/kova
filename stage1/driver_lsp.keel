@@ -2,7 +2,9 @@ package keelc_stage1
 
 import std.collections.{Vec}
 import std.json.{JsonCursor, JsonBuilder, json_get_path, json_get_raw, json_get_string, json_get_i64}
-import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, trim_ascii, to_lower}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, trim_ascii, to_lower, byte_address, starts_with, replace_all}
+import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str, keel_path_realpath}
+import std.mem.{free}
 
 pub const LSP_MAX_BODY: i64 = 67108864
 pub const LSP_MAX_HEADER: i64 = 8192
@@ -60,14 +62,184 @@ pub fn lsp_encode_frame(body: String) -> Result[String, String] {
     return Ok(f"Content-Length: {length}\r\n\r\n" ++ body)
 }
 
+pub struct LspPosition { line: i64, character: i64, }
+
+fn lsp_utf8_width(first: i64) -> i64 {
+    return if first < 192 { 1 } else if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+}
+
+// Like LanguageServer::Text, positions use UTF-16 units and clamp to the
+// document/line end. A position inside a surrogate pair advances past it.
+pub fn lsp_offset_at(text: String, point: LspPosition) -> Option[i64] {
+    if point.line < 0 || point.character < 0 { return None }
+    let size = byte_len(text); let mut at = 0; let mut line = 0
+    while at < size && line < point.line {
+        if byte_at(text, at) == 10 { line += 1 }; at += 1
+    }
+    let begin = at
+    while at < size && byte_at(text, at) != 10 { at += 1 }
+    let mut end = at
+    while end > begin && (byte_at(text, end - 1) == 13 || byte_at(text, end - 1) == 10) { end -= 1 }
+    at = begin; let mut units = 0
+    while at < end && units < point.character {
+        let width = lsp_utf8_width(byte_at(text, at))
+        units += if width == 4 { 2 } else { 1 }
+        at += if width < end - at { width } else { end - at }
+    }
+    return Some(at)
+}
+
+pub fn lsp_position(text: String, offset: i64) -> LspPosition {
+    let limit = if offset < 0 { 0 } else if offset > byte_len(text) { byte_len(text) } else { offset }
+    let mut line = 0; let mut begin = 0
+    for i in 0..limit { if byte_at(text, i) == 10 { line += 1; begin = i + 1 } }
+    return LspPosition { line: line, character: lsp_utf16_units(text, begin, limit - begin) }
+}
+
+pub fn lsp_utf16_units(text: String, offset: i64, length: i64) -> i64 {
+    let size = byte_len(text)
+    let mut at = if offset < 0 { 0 } else if offset > size { size } else { offset }
+    let count = if length < 0 { 0 } else if length > size - at { size - at } else { length }
+    let limit = at + count; let mut units = 0
+    while at < limit {
+        let width = lsp_utf8_width(byte_at(text, at)); units += if width == 4 { 2 } else { 1 }
+        at += if width < limit - at { width } else { limit - at }
+    }
+    return units
+}
+
+pub fn lsp_position_json(point: LspPosition) -> String {
+    return f"{{\"line\":{point.line},\"character\":{point.character}}}"
+}
+
+pub fn lsp_range_json(text: String, offset: i64, length: i64) -> String {
+    let start = if offset < 0 { 0 } else if offset > byte_len(text) { byte_len(text) } else { offset }
+    let count = if length < 0 { 0 } else if length > byte_len(text) - start { byte_len(text) - start } else { length }
+    return "{\"start\":" ++ lsp_position_json(lsp_position(text, start)) ++
+        ",\"end\":" ++ lsp_position_json(lsp_position(text, start + count)) ++ "}"
+}
+
+// The formatter adapter returns one full-document edit, including newline-only
+// changes. An unchanged document produces no edits.
+pub fn lsp_format_edits(text: String, formatted: String) -> String {
+    if text == formatted { return "[]" }
+    return "[{\"range\":" ++ lsp_range_json(text, 0, byte_len(text)) ++
+        ",\"newText\":" ++ lsp_quote(formatted) ++ "}]"
+}
+
+fn lsp_hex(ch: i64) -> i64 {
+    if ch >= 48 && ch <= 57 { return ch - 48 }
+    if ch >= 65 && ch <= 70 { return ch - 55 }
+    if ch >= 97 && ch <= 102 { return ch - 87 }
+    return -1
+}
+
+// realpath owns a malloc allocation. Copy it before freeing, including when
+// resolving the existing prefix of an unsaved file (weakly_canonical).
+fn lsp_realpath(path: String) -> String {
+    let resolved = unsafe { keel_path_realpath(path) }
+    if resolved == "" { return "" }
+    let result = resolved ++ ""
+    unsafe { free(byte_address(resolved)) }
+    return result
+}
+
+fn lsp_drive_absolute(path: String) -> bool {
+    if byte_len(path) < 3 { return false }
+    let drive = byte_at(path, 0)
+    return ((drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122)) &&
+        byte_at(path, 1) == 58 && (byte_at(path, 2) == 47 || byte_at(path, 2) == 92)
+}
+
+fn lsp_normalized(input: String) -> String {
+    // Only drive paths treat backslashes as separators; POSIX names may contain them.
+    let path = if lsp_drive_absolute(input) { replace_all(input, "\\", "/") } else { input }
+    if !starts_with(path, "/") && !lsp_drive_absolute(path) { return "" }
+    let root = if lsp_drive_absolute(path) { 3 } else { 1 }
+    let mut end = byte_len(path); let mut prefix = ""
+    while end >= root {
+        prefix = lsp_realpath(byte_slice(path, 0, end))
+        if prefix != "" { break }
+        if end == root { break }
+        end -= 1
+        while end > root && byte_at(path, end) != 47 { end -= 1 }
+    }
+    if prefix == "" { prefix = byte_slice(path, 0, root); end = root }
+    let resolved = prefix ++ byte_slice(path, end, byte_len(path))
+    // Windows _fullpath returns native separators even for slash-separated input.
+    let joined = if lsp_drive_absolute(resolved) { replace_all(resolved, "\\", "/") } else { resolved }
+    let drive = lsp_drive_absolute(joined)
+    let parts = Vec[String].new(); defer parts.destroy()
+    let mut begin = if drive { 3 } else { 0 }
+    for i in begin..byte_len(joined) + 1 {
+        if i == byte_len(joined) || byte_at(joined, i) == 47 {
+            let part = byte_slice(joined, begin, i); begin = i + 1
+            if part == ".." { let _parent = parts.pop() }
+            else if part != "" && part != "." { parts.push(part) }
+        }
+    }
+    let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
+    if parts.is_empty() { return if drive { byte_slice(joined, 0, 3) } else { "/" } }
+    if drive { unsafe { keel_buf_push_str(buffer, byte_slice(joined, 0, 2)) } }
+    for part in parts { unsafe { keel_buf_push_byte(buffer, 47); keel_buf_push_str(buffer, part) } }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
+pub fn lsp_path_for(uri: String) -> String {
+    let mut at = if starts_with(uri, "file://localhost/") { 16 } else if starts_with(uri, "file:///") { 7 } else { return "" }
+    let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
+    while at < byte_len(uri) {
+        let mut ch = byte_at(uri, at)
+        if ch == 37 {
+            if at + 2 >= byte_len(uri) { return "" }
+            let high = lsp_hex(byte_at(uri, at + 1)); let low = lsp_hex(byte_at(uri, at + 2))
+            if high < 0 || low < 0 { return "" }; ch = high * 16 + low; at += 2
+        }
+        if ch == 0 { return "" }
+        unsafe { keel_buf_push_byte(buffer, ch) }; at += 1
+    }
+    let decoded = unsafe { keel_buf_as_str(buffer) } ++ ""
+    if starts_with(decoded, "/") && lsp_drive_absolute(byte_slice(decoded, 1, byte_len(decoded))) {
+        return lsp_normalized(byte_slice(decoded, 1, byte_len(decoded)))
+    }
+    return lsp_normalized(decoded)
+}
+
+pub fn lsp_path_uri(path: String) -> String {
+    let canonical = lsp_normalized(path)
+    if canonical == "" { return "" }
+    let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_str(buffer, "file://") }
+    if !starts_with(canonical, "/") { unsafe { keel_buf_push_byte(buffer, 47) } }
+    for i in 0..byte_len(canonical) {
+        let ch = byte_at(canonical, i)
+        let safe = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) ||
+            find_byte_offset("-._~/!$&'()*+,;=:@", byte_slice(canonical, i, i + 1), 0).is_some()
+        if safe { unsafe { keel_buf_push_byte(buffer, ch) } }
+        else { unsafe {
+            keel_buf_push_byte(buffer, 37); keel_buf_push_byte(buffer, byte_at("0123456789ABCDEF", ch / 16))
+            keel_buf_push_byte(buffer, byte_at("0123456789ABCDEF", ch % 16))
+        } }
+    }
+    return unsafe { keel_buf_as_str(buffer) } ++ ""
+}
+
 pub struct LspDocument { uri: String, version: i64, text: String, }
-pub struct LspServer { flags: Vec[bool], documents: Vec[LspDocument], }
+pub struct LspServer {
+    flags: Vec[bool], documents: Vec[LspDocument],
+    paths: Vec[String], uris: Vec[String], workspace: Vec[String], revision: Vec[i64],
+}
 pub fn lsp_server_new() -> LspServer {
     let flags = Vec[bool].new(); flags.push(false); flags.push(false); flags.push(false)
-    return LspServer { flags: flags, documents: Vec[LspDocument].new() }
+    let workspace = Vec[String].new(); workspace.push("")
+    let revision = Vec[i64].new(); revision.push(0)
+    return LspServer { flags: flags, documents: Vec[LspDocument].new(),
+        paths: Vec[String].new(), uris: Vec[String].new(), workspace: workspace, revision: revision }
 }
 pub fn lsp_server_destroy(server: LspServer) {
     let flags = server.flags; let documents = server.documents; flags.destroy(); documents.destroy()
+    let paths = server.paths; let uris = server.uris; let workspace = server.workspace; let revision = server.revision
+    paths.destroy(); uris.destroy(); workspace.destroy(); revision.destroy()
 }
 pub fn lsp_exited(server: LspServer) -> bool { return server.flags.index_get(2) }
 pub fn lsp_exit_status(server: LspServer) -> i64 { return if server.flags.index_get(1) { 0 } else { 1 } }
@@ -83,6 +255,19 @@ fn lsp_error(id: String, code: i64, message: String) -> String {
 fn lsp_reply(id: String, result: String) -> String {
     return "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"result\":" ++ result ++ "}"
 }
+// Adapters may preserve protocol failures such as an unrenameable symbol or
+// invalid identifier. Plain error strings still become InternalError.
+pub fn lsp_query_error(code: i64, message: String) -> String {
+    return f"{{\"code\":{code},\"message\":" ++ lsp_quote(message) ++ "}"
+}
+fn lsp_adapter_error(id: String, error: String) -> String {
+    let code = lsp_integer(error, "code")
+    let message = lsp_string(error, "message")
+    if code.is_some() && message.is_some() {
+        return lsp_error(id, code orelse { -32603 }, message orelse { "Internal error" })
+    }
+    return lsp_error(id, -32603, error)
+}
 fn lsp_raw(json: String, path: String) -> String {
     return (json_get_raw(json, path) catch |_| { return "" }) orelse { "" }
 }
@@ -92,13 +277,51 @@ fn lsp_string(json: String, path: String) -> Option[String] {
 fn lsp_integer(json: String, path: String) -> Option[i64] {
     return json_get_i64(json, path) catch |_| { return None }
 }
-fn lsp_document_index(server: LspServer, uri: String) -> i64 {
-    for i in 0..server.documents.len() { if server.documents.index_get(i).uri == uri { return i } }
+pub fn lsp_document_index(server: LspServer, uri: String) -> i64 {
+    let path = lsp_path_for(uri)
+    if path == "" { return -1 }
+    for i in 0..server.documents.len() { if lsp_path_for(server.documents.index_get(i).uri) == path { return i } }
     return -1
 }
-fn lsp_publish(uri: String, diagnostics: String) -> String {
+pub fn lsp_uri_for(server: LspServer, path: String) -> String {
+    let canonical = lsp_normalized(path)
+    for i in 0..server.paths.len() { if server.paths.index_get(i) == canonical { return server.uris.index_get(i) } }
+    return lsp_path_uri(path)
+}
+fn lsp_remember_uri(server: LspServer, uri: String) {
+    let path = lsp_path_for(uri)
+    for i in 0..server.paths.len() {
+        if server.paths.index_get(i) == path { server.uris.set(i, uri); return }
+    }
+    server.paths.push(path); server.uris.push(uri)
+}
+fn lsp_publish(document: LspDocument, diagnostics: String) -> String {
     return "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":" ++
-        lsp_quote(uri) ++ ",\"diagnostics\":" ++ diagnostics ++ "}}"
+        lsp_quote(document.uri) ++ f",\"version\":{document.version},\"diagnostics\":" ++ diagnostics ++ "}}"
+}
+pub fn lsp_diagnostic_json(text: String, code: String, severity: i64, message: String,
+    offset: i64, length: i64) -> String {
+    return "{\"range\":" ++ lsp_range_json(text, offset, length) ++ f",\"severity\":{severity},\"code\":" ++
+        lsp_quote(code) ++ ",\"source\":\"keelc\",\"message\":" ++ lsp_quote(message) ++ "}"
+}
+fn lsp_diagnose(server: LspServer, document: LspDocument, method: String, params: String,
+    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> String {
+    let diagnostics = query(method, params, server.documents) catch |error| {
+        return lsp_publish(document, "[" ++ lsp_diagnostic_json(document.text, "E0000", 1, error, 0, 0) ++ "]")
+    }
+    let valid = json_get_path(diagnostics, "$") catch |_| {
+        return lsp_publish(document, "[" ++ lsp_diagnostic_json(document.text, "E0000", 1, "Invalid diagnostics result", 0, 0) ++ "]")
+    }
+    if byte_at(valid.raw(), 0) != 91 {
+        return lsp_publish(document, "[" ++ lsp_diagnostic_json(document.text, "E0000", 1, "Invalid diagnostics result", 0, 0) ++ "]")
+    }
+    return lsp_publish(document, diagnostics)
+}
+fn lsp_empty_result(method: String) -> String {
+    if method == "textDocument/semanticTokens/full" { return "{\"data\":[]}" }
+    if method == "textDocument/hover" || method == "textDocument/definition" ||
+        method == "textDocument/signatureHelp" || method == "textDocument/prepareRename" || method == "textDocument/rename" { return "null" }
+    return "[]"
 }
 fn lsp_query_method(method: String) -> bool {
     return method == "textDocument/hover" || method == "textDocument/definition" ||
@@ -112,10 +335,10 @@ fn lsp_query_method(method: String) -> bool {
 fn lsp_capabilities() -> String {
     return "{\"capabilities\":{\"positionEncoding\":\"utf-16\",\"textDocumentSync\":1," ++
         "\"hoverProvider\":true,\"definitionProvider\":true,\"referencesProvider\":true," ++
-        "\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"]}," ++
+        "\"completionProvider\":{\"triggerCharacters\":[\".\",\":\"],\"resolveProvider\":false}," ++
         "\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]}," ++
         "\"documentSymbolProvider\":true,\"workspaceSymbolProvider\":true," ++
-        "\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":true," ++
+        "\"renameProvider\":{\"prepareProvider\":true},\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]}," ++
         "\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"struct\",\"enum\",\"interface\",\"function\",\"method\",\"parameter\",\"variable\",\"property\",\"keyword\",\"string\",\"number\",\"comment\",\"operator\",\"decorator\"]," ++
         "\"tokenModifiers\":[\"declaration\",\"readonly\",\"defaultLibrary\",\"deprecated\"]},\"full\":true}," ++
         "\"inlayHintProvider\":true,\"documentFormattingProvider\":true},\"serverInfo\":{\"name\":\"keelc\",\"version\":\"0.2.0\"}}"
@@ -125,8 +348,8 @@ fn lsp_capabilities() -> String {
 // overlays (UTF-16 positions remain in params). It returns a JSON result;
 // didOpen/didChange return a diagnostics array. Storage is borrowed for the
 // duration of the call. No compiler subprocess or native LSP service is used.
-pub fn lsp_dispatch(server: LspServer, body: String,
-    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> String {
+fn lsp_dispatch_one(server: LspServer, body: String,
+    query: fn(String, String, Vec[LspDocument]) -> Result[String, String], diagnose: bool) -> String {
     if lsp_exited(server) { return "" }
     let root = json_get_path(body, "$") catch |_| { return lsp_error("null", -32700, "Parse error") }
     let id = lsp_raw(body, "id"); let request = id != ""
@@ -142,6 +365,18 @@ pub fn lsp_dispatch(server: LspServer, body: String,
     if method == "exit" && !request { server.flags.set(2, true); return "" }
     if !server.flags.index_get(0) {
         if method == "initialize" && request {
+            let mut root_uri = lsp_string(params, "rootUri") orelse { "" }
+            if root_uri == "" {
+                let folders = JsonCursor.create(lsp_raw(params, "workspaceFolders"))
+                if folders.expect_array_start().is_ok() {
+                    while folders.next_array_elem() catch |_| { false } {
+                        let folder = folders.read_raw_value() catch |_| { break }
+                        root_uri = lsp_string(folder, "uri") orelse { "" }
+                        if root_uri != "" { break }
+                    }
+                }
+            }
+            server.workspace.set(0, lsp_path_for(root_uri))
             server.flags.set(0, true); return lsp_reply(id, lsp_capabilities())
         }
         return if request { lsp_error(id, -32002, "Server not initialized") } else { "" }
@@ -155,40 +390,93 @@ pub fn lsp_dispatch(server: LspServer, body: String,
         if method != "workspace/symbol" && lsp_string(params, "textDocument.uri").is_none() {
             return lsp_error(id, -32602, "Invalid params")
         }
-        let result = query(method, params, server.documents) catch |error| { return lsp_error(id, -32603, error) }
+        if method != "workspace/symbol" && lsp_path_for(lsp_string(params, "textDocument.uri") orelse { "" }) == "" {
+            return lsp_reply(id, lsp_empty_result(method))
+        }
+        let result = query(method, params, server.documents) catch |error| { return lsp_adapter_error(id, error) }
         let _valid = json_get_path(result, "$") catch |_| { return lsp_error(id, -32603, "Invalid query result") }
         return lsp_reply(id, result)
     }
     if method != "textDocument/didOpen" && method != "textDocument/didChange" && method != "textDocument/didClose" { return "" }
     let uri = lsp_string(params, "textDocument.uri") orelse { return "" }
-    if uri == "" { return "" }
+    if lsp_path_for(uri) == "" { return "" }
     let index = lsp_document_index(server, uri)
     if method == "textDocument/didClose" {
         if index < 0 { return "" }
-        let _removed = server.documents.remove(index); return lsp_publish(uri, "[]")
+        let removed = server.documents.remove(index) orelse { return "" }
+        server.revision.set(0, server.revision.index_get(0) + 1)
+        return lsp_publish(removed, "[]")
     }
-    let version = lsp_integer(params, "textDocument.version") orelse { return "" }
     if method == "textDocument/didOpen" {
-        if index >= 0 { return "" }
+        let version = lsp_integer(params, "textDocument.version") orelse { 0 }
         let text = lsp_string(params, "textDocument.text") orelse { return "" }
-        server.documents.push(LspDocument { uri: uri, version: version, text: text })
+        let document = LspDocument { uri: uri, version: version, text: text }
+        if index >= 0 { server.documents.set(index, document) } else { server.documents.push(document) }
+        lsp_remember_uri(server, uri)
+        if server.workspace.index_get(0) == "" {
+            let path = lsp_path_for(uri); let mut end = byte_len(path) - 1
+            while end > 0 && byte_at(path, end) != 47 { end -= 1 }
+            server.workspace.set(0, if end == 0 { "/" } else { byte_slice(path, 0, end) })
+        }
     } else {
-        if index < 0 || version <= server.documents.index_get(index).version { return "" }
+        if index < 0 { return "" }
+        let previous = server.documents.index_get(index)
+        let version = lsp_integer(params, "textDocument.version") orelse {
+            if previous.version == 9223372036854775807 { return "" }
+            previous.version + 1
+        }
+        if version <= previous.version { return "" }
         let changes = JsonCursor.create(lsp_raw(params, "contentChanges"))
         changes.expect_array_start() catch |_| { return "" }
-        let mut text = server.documents.index_get(index).text; let mut count = 0
+        let mut text = server.documents.index_get(index).text
         while changes.next_array_elem() catch |_| { return "" } {
             let change = changes.read_raw_value() catch |_| { return "" }
-            if lsp_raw(change, "range") != "" { return "" }
-            text = lsp_string(change, "text") orelse { return "" }; count += 1
+            if lsp_raw(change, "range") != "" { continue }
+            text = lsp_string(change, "text") orelse { return "" }
         }
-        if count == 0 { return "" }
-        server.documents.set(index, LspDocument { uri: uri, version: version, text: text })
+        server.documents.set(index, LspDocument { uri: previous.uri, version: version, text: text })
     }
-    let diagnostics = query(method, params, server.documents) catch |_| { return "" }
-    let valid = json_get_path(diagnostics, "$") catch |_| { return "" }
-    if byte_at(valid.raw(), 0) != 91 { return "" }
-    return lsp_publish(uri, diagnostics)
+    server.revision.set(0, server.revision.index_get(0) + 1)
+    if !diagnose { return "" }
+    return lsp_diagnose(server, server.documents.index_get(lsp_document_index(server, uri)), method, params, query)
+}
+
+pub fn lsp_dispatch(server: LspServer, body: String,
+    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> String {
+    return lsp_dispatch_one(server, body, query, true)
+}
+
+fn lsp_path_less(a: LspDocument, b: LspDocument) -> bool {
+    let left = lsp_path_for(a.uri); let right = lsp_path_for(b.uri)
+    let count = if byte_len(left) < byte_len(right) { byte_len(left) } else { byte_len(right) }
+    for i in 0..count { if byte_at(left, i) != byte_at(right, i) { return byte_at(left, i) < byte_at(right, i) } }
+    return byte_len(left) < byte_len(right)
+}
+
+// A source change can alter diagnostics in every open importer. The transport
+// uses this multi-message entry point; lsp_dispatch remains the single reply
+// API for existing embedders. Each returned element is an independent message.
+pub fn lsp_dispatch_messages(server: LspServer, body: String,
+    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> Vec[String] {
+    let messages = Vec[String].new(); let revision = server.revision.index_get(0)
+    let first = lsp_dispatch_one(server, body, query, false)
+    if first != "" { messages.push(first) }
+    if server.revision.index_get(0) == revision { return messages }
+    let method = lsp_string(body, "method") orelse { return messages }
+    let uri = lsp_string(body, "params.textDocument.uri") orelse { return messages }
+    let changed_path = lsp_path_for(uri)
+    let documents = Vec[LspDocument].new(); defer documents.destroy()
+    for document in server.documents { documents.push(document) }
+    documents.sort_by(lsp_path_less)
+    for document in documents {
+        let changed = method != "textDocument/didClose" && lsp_path_for(document.uri) == changed_path
+        let params = if changed { lsp_raw(body, "params") } else {
+            "{\"textDocument\":{\"uri\":" ++ lsp_quote(document.uri) ++
+                f",\"version\":{document.version},\"text\":" ++ lsp_quote(document.text) ++ "}}"
+        }
+        messages.push(lsp_diagnose(server, document, if changed { method } else { "textDocument/didChange" }, params, query))
+    }
+    return messages
 }
 
 // Transport adapters read a nonempty chunk or EOF and write a complete frame.
@@ -205,8 +493,8 @@ pub fn lsp_run(read: fn() -> Result[Option[String], String], write: fn(String) -
         while true {
             let frame = (try lsp_decode_frame(pending)) orelse { break }
             pending = byte_slice(pending, frame.consumed, byte_len(pending))
-            let reply = lsp_dispatch(server, frame.body, query)
-            if reply != "" && !write(try lsp_encode_frame(reply)) { return Err("LSP write failed") }
+            let replies = lsp_dispatch_messages(server, frame.body, query); defer replies.destroy()
+            for reply in replies { if !write(try lsp_encode_frame(reply)) { return Err("LSP write failed") } }
             if lsp_exited(server) { return Ok(lsp_exit_status(server)) }
         }
     }
