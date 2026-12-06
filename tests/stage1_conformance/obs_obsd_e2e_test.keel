@@ -152,6 +152,22 @@ fn e2e_audit(path: String) {
     assert_msg(!obsd_audit(log, ""), "empty append rejected")
     assert_msg(obsd_audit_start(log), "new log initialization")
     assert_eq(unsafe { keel_read_file(log) }, startup)
+    let identity = obsd_identity(log, -1, false) orelse { assert_msg(false, "audit identity"); return }
+    assert_msg(obsd_audit_trusted(identity), "effective UID owns initialized audit file")
+    let foreign = ObsdIdentity { device: identity.device, inode: identity.inode,
+        owner: identity.owner ^ 1, mode: identity.mode }
+    assert_msg(!obsd_audit_trusted(foreign), "reject ownership differing from effective UID")
+    let torn = startup ++ "torn tail"
+    assert_eq(unsafe { keel_write_file(log, torn) }, 0)
+    for mode in [400, 386, 438] { // 0620, 0602, 0666
+        assert_eq(unsafe { chmod(log, builtin.lossy_to[u32](mode)) }, builtin.truncate[i32](0))
+        assert_msg(!obsd_audit_start(log), "startup rejects group/world-writable audit file")
+        assert_msg(!obsd_audit(log, "{}\n"), "every append rechecks audit permissions")
+        assert_eq(unsafe { keel_read_file(log) }, torn)
+    }
+    assert_eq(unsafe { chmod(log, 384) }, builtin.truncate[i32](0)) // 0600
+    assert_msg(obsd_audit(log, "{}\n"), "repair resumes after permissions restored")
+    assert_eq(unsafe { keel_read_file(log) }, startup ++ "{}\n")
     assert_msg(!obsd_audit(log, "{}") && !obsd_audit(log, "{}\n{}\n"), "exactly one complete record required")
     assert_eq(unsafe { keel_write_file(log, startup ++ "torn tail") }, 0)
     assert_msg(obsd_audit(log, "{}\n"), "repair trailing partial record")

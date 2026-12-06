@@ -186,7 +186,45 @@ fn obsd_exchange(directory: ObsdDirectory, name: String, request: ObsFrame, dead
     if !obsd_directory_current(directory) || builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) >= deadline { return None }
     return obs_decode_frame(reply)
 }
-fn obsd_audit(path: String, record: String) -> bool { return obs_server_audit_append(path, record) }
+@cfg(target_os: "macos")
+extern "c" fn __openat(directory: i32, name: String, flags: i32, mode: i32) -> i32
+@cfg(target_os: "macos")
+fn obsd_audit_open(directory: i32, name: String) -> i32 {
+    // Darwin's fixed-argument entry preserves the creation mode on arm64.
+    // O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW.
+    return unsafe { __openat(directory, name, 0x2 | 0x200 | 0x4 | 0x1000000 | 0x100, 384) }
+}
+@cfg(target_os: "linux")
+extern "c" fn openat(directory: i32, name: String, flags: i32, mode: i32) -> i32
+@cfg(target_os: "linux", target_arch: "x86_64")
+fn obsd_audit_nofollow() -> i32 { return 0x20000 }
+@cfg(target_os: "linux", target_arch: "aarch64")
+fn obsd_audit_nofollow() -> i32 { return 0x8000 }
+@cfg(target_os: "linux")
+fn obsd_audit_open(directory: i32, name: String) -> i32 {
+    // O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW.
+    return unsafe { openat(directory, name, 0x2 | 0x40 | 0x800 | 0x80000 | obsd_audit_nofollow(), 384) }
+}
+fn obsd_audit_trusted(info: ObsdIdentity) -> bool {
+    return (info.mode & 0xf000) == 0x8000 && info.owner == unsafe { geteuid() } && (info.mode & 18) == 0
+}
+fn obsd_audit(path: String, record: String) -> bool {
+    if !obs_mtls_c_text(path) || !obs_mtls_c_text(record) || byte_at(record, byte_len(record) - 1) != 10 { return false }
+    for i in 0..byte_len(record) - 1 { if byte_at(record, i) == 10 { return false } }
+    let mut slash = -1
+    for i in 0..byte_len(path) { if byte_at(path, i) == 47 { slash = i } }
+    let name = byte_slice(path, slash + 1, byte_len(path)); if name == "" || name == "." || name == ".." { return false }
+    // The path-only C API reopens the file. Pin a trusted parent so another
+    // OS user cannot replace the checked entry between fstat and that open.
+    let directory = obsd_directory(path_dirname(path)) orelse { return false }; defer { let _closed = unsafe { closedir(directory.handle) } }
+    let parent = unsafe { dirfd(directory.handle) }; let fd = obsd_audit_open(parent, name)
+    if fd < 0 { return false }; defer { let _closed = unsafe { close(fd) } }
+    let info = obsd_identity("", fd, false) orelse { return false }
+    if !obsd_audit_trusted(info) || !obsd_directory_current(directory) { return false }
+    // Reopen through the canonical trusted path: Darwin cannot traverse a
+    // directory via /dev/fd. Keep both checked descriptors alive until sync.
+    return obs_server_audit_append(directory.path ++ "/" ++ name, record)
+}
 fn obsd_audit_start(path: String) -> bool {
     // The C99 append contract requires one nonempty, newline-terminated record.
     return obsd_audit(path, "{\"schema_version\":1,\"event\":\"startup\"}\n")
