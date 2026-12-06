@@ -22,6 +22,10 @@ import std.crypto.{blake3_hex, blake3_hex_bytes_buf}
 import std.json.{JsonBuilder}
 import std.text.{starts_with, ends_with, contains, replace_all, split_vec, find_byte_offset}
 
+extern "C" fn keel_rt_host_seal_cache_file(path: String) -> i32
+extern "C" fn keel_rt_host_lock_file(path: String) -> i64
+extern "C" fn keel_rt_host_unlock_file(lock: i64)
+
 const HAC_INDEX_LIMIT: i64 = 1048576
 const HAC_ARTIFACT_LIMIT: i64 = 268435456
 const HAC_FILE_LIMIT: i64 = 9223372036854775806
@@ -263,7 +267,7 @@ fn hac_publish(fs: BuildCacheFs, root: String, name: String, bytes: Bytes) -> Re
         try seal(path)
         return replace(fs.handle, temporary, name)
     }
-    if !fetch_seal_file(path) { return Err("cannot seal cache file " + name) }
+    if unsafe { keel_rt_host_seal_cache_file(path) } != 0 { return Err("cannot seal cache file " + name) }
     if unsafe { keel_fs_os_rename(fs.handle, temporary, name) } != 0 { return Err("cannot publish " + name) }
     return Ok(void)
 }
@@ -382,6 +386,16 @@ pub struct HacCacheLock {
     pub acquire: fn(String) -> Result[i64, String],
     pub release: fn(i64) -> void,
 }
+
+fn hac_lock_file(path: String) -> Result[i64, String] {
+    let error = "cannot lock " + path
+    if !hps_create_directory(path_dirname(path)) { return Err(error) }
+    let lock = unsafe { keel_rt_host_lock_file(path) }
+    if lock == 0 { return Err(error) }
+    return Ok(lock)
+}
+
+fn hac_unlock_file(lock: i64) { unsafe { keel_rt_host_unlock_file(lock) } }
 
 pub fn hac_cached_wasm_chunk(layout: HacCacheLayout, chunk: HacWasmChunk, lock: HacCacheLock,
     compile: fn(HacWasmChunk) -> Result[Bytes, String]) -> Result[HacWasmCached, String] {

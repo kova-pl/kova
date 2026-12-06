@@ -1,0 +1,65 @@
+package keelc_stage1
+
+import host_artifact_cache
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+
+extern "C" fn keel_backend_set_cache_callback(callback: extern "C" fn(i64) -> i64)
+
+fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: String) -> Result[String, String] {
+    let bytes = try hfc_read_bytes(object, HAC_FILE_LIMIT)
+    defer bytes.destroy()
+    if dwo == "" { return hac_cgu_store(layout, key, bytes, None) }
+    let debug = try hfc_read_bytes(dwo, HAC_FILE_LIMIT)
+    defer debug.destroy()
+    return hac_cgu_store(layout, key, bytes, Some(debug))
+}
+
+fn hcc_cache_request(request: String) -> String {
+    let op = hac_text(request, "op")
+    if op == "root" {
+        return hac_cgu_cache_root(true, hac_text(request, "compiler"), hac_text(request, "override"))
+    }
+    let layout = hac_cache_layout(hac_text(request, "root"))
+    let key = hac_text(request, "key")
+    let dwarf = build_json_raw(request, "dwarf") == "true"
+    if op == "lock" { return hac_lock_path(layout, key) }
+    if op == "object" { return hac_cgu_object_path(layout, key) }
+    if op == "lookup" { return hac_cgu_lookup(layout, key, dwarf) ?? { "" } }
+    if op == "publish" {
+        return hcc_publish(layout, key, hac_text(request, "object"), hac_text(request, "dwo")) catch error { "!" + error }
+    }
+    if op == "manifest" {
+        let count = hac_u32(request, "count") ?? { return "" }
+        let Some(objects) = hac_kir_lookup(layout, key, builtin.to[i64](count), dwarf) else { return "" }
+        defer objects.destroy()
+        let mut writer = JsonBuilder.create()
+        defer writer.close()
+        writer.begin_array()
+        for path in objects { writer.elem_str(path) }
+        writer.end_array()
+        return writer.finish()
+    }
+    if op == "store_manifest" {
+        let rows = hps_gov_array(request, "keys")
+        defer rows.destroy()
+        let keys = Vec[String].new()
+        defer keys.destroy()
+        for row in rows {
+            let Some(text) = hps_json_string(row) else { return "" }
+            keys.push(text)
+        }
+        hac_kir_store(layout, key, keys) catch {}
+    }
+    return ""
+}
+
+pub fn hcc_install_cache() {
+    let callback: extern "C" fn(i64) -> i64 = |request: i64| {
+        let result = hcc_cache_request(buf_as_str(request))
+        let reply = buf_new()
+        buf_push_str(reply, result)
+        return reply
+    }
+    unsafe { keel_backend_set_cache_callback(callback) }
+}

@@ -21,7 +21,9 @@ WASM_TARGETS = ("wasm32-unknown-unknown", "wasm64-unknown-unknown")
 
 PROBE = """\
 package keelc_stage1
-import host_frontend_cache
+import keelc_s1
+import host_codegen_cache
+import std.mem.{ArenaMgr}
 
 extern "c" fn keel_argv(index: i64) -> String
 extern "c" fn keel_read_file(path: String) -> String
@@ -36,6 +38,12 @@ extern "c" fn keel_backend_link_wasm_kir(kir: String, output: String, obj: Strin
 extern "c" fn keel_backend_last_timings_json() -> String
 
 fn main() -> i64 {
+    let arena = ArenaMgr.create(9223372036854775807)
+    defer arena.destroy()
+    return with (mem: arena) { probe_main() }
+}
+
+fn probe_main() -> i64 {
     let mode = unsafe { keel_argv(1) }
     let input = unsafe { keel_argv(2) }
     let arg = unsafe { keel_argv(3) }
@@ -45,6 +53,7 @@ fn main() -> i64 {
         println(host_frontend_digest(input + "::" + arg))
         return 0
     }
+    hcc_install_cache()
     let kir = unsafe { keel_read_file(input) }
     let extra = unsafe { keel_argv(4) }
     if mode == "inspect" || mode == "inspect-opt" {
@@ -281,13 +290,19 @@ class CguCodegenTests(unittest.TestCase):
             TEMP=str(cls.suite),
         )
         stage1 = Path(__file__).resolve().parents[2] / "stage1"
-        for module in ("host_frontend_cache", "build_cas", "build_dag", "runtime_abi"):
-            shutil.copy2(stage1 / f"{module}.keel", cls.suite)
+        for module in stage1.glob("*.keel"):
+            if module.name == "keelc_s1.keel":
+                driver = module.read_text(encoding="utf-8")
+                driver = driver.replace("\nfn main(", "\nfn compiler_main(", 1)
+                (cls.suite / module.name).write_text(driver, encoding="utf-8")
+            else:
+                shutil.copy2(module, cls.suite)
         source = cls.suite / "probe.keel"
         source.write_text(PROBE, encoding="utf-8")
         cls.probe = cls.suite / ("probe" + cls.compiler.suffix)
-        result = invoke(cls.compiler, "build", source, "--self-link", "--opt=2", "-o", cls.probe,
-                        cwd=cls.suite, env=cls.env, timeout=300)
+        result = invoke(cls.compiler, "build", source, "--self-link", "--opt=0",
+                        f"--keep-obj={cls.suite / 'probe.o'}", "-o", cls.probe,
+                        cwd=cls.suite, env=cls.env, timeout=480)
         if result.returncode:
             raise AssertionError(transcript(result))
 

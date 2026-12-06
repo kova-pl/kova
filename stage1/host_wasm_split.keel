@@ -1,6 +1,7 @@
 package keelc_stage1
 
 import runtime_abi
+import host_artifact_cache
 import host_platform
 import host_project_build
 import host_platform_services
@@ -1996,22 +1997,7 @@ fn hws_read_split_source(root: String, file: String) -> Result[String, String] {
     return Ok(text)
 }
 
-// Reserve a populated directory via rename. A second writer cannot replace
-// the nonempty directory. The marker stays in place for the entire transaction.
-fn hws_acquire_lock(path: String) -> Result[void, String] {
-    let parent = path_dirname(path)
-    let failure = "cannot acquire WASM split application lock"
-    if !hps_create_directory(parent) { return Err(failure) }
-    let fs = BuildCacheFs.open(parent) catch { return Err(failure) }
-    defer fs.destroy()
-    let temp = fs.temp_dir() catch { return Err(failure) }
-    let mut held = false
-    defer { if !held { hpb_remove_scratch(path_join(parent, temp)) } }
-    fs.write_atomic(path_join(temp, "held"), "keel\n") catch { return Err(failure) }
-    if unsafe { keel_fs_os_rename(fs.handle, temp, path_basename(path)) } != 0 { return Err(failure) }
-    held = true
-    return Ok(void)
-}
+extern "C" fn keel_rt_host_copy_file_mode(source: String, destination: String) -> i32
 
 fn hws_replace_source(root: String, source: HwsStagedSource, restore: bool) -> Result[void, String] {
     let parent = path_dirname(source.path)
@@ -2027,7 +2013,9 @@ fn hws_replace_source(root: String, source: HwsStagedSource, restore: bool) -> R
     if path != source.path || (try hws_read_split_source(root, source.file)) != before {
         return Err("project source changed during plan application")
     }
-    try hpb_copy_mode(path, path_join(parent, staged))
+    if unsafe { keel_rt_host_copy_file_mode(path, path_join(parent, staged)) } != 0 {
+        return Err("cannot preserve project source permissions")
+    }
     if unsafe { keel_fs_os_rename(fs.handle, staged, path_basename(path)) } != 0 {
         return Err("cannot replace updated project source")
     }
@@ -2075,15 +2063,15 @@ fn hws_stage_rewrites(session: HwsSplitSession, dry_run: bool, candidates: Vec[H
     let mut result = HwsApplyResult { ok: true, dry_run: dry_run, edits: edits, savings: session.validation.savings }
     if session.plan.rewrites.is_empty() { return result }
     let key = blake3_hex("wasm-split-apply\n" + session.root)
-    let lock = path_join(session.root, ".keel-cache/locks/" + build_text_slice(key, 0, 2) + "/" + key + ".lock.dir")
-    if !dry_run {
-        hws_acquire_lock(lock) catch reason {
+    let layout = hac_cache_layout(path_join(session.root, ".keel-cache"))
+    let lock = if dry_run { 0 } else {
+        hac_lock_file(hac_lock_path(layout, key)) catch reason {
             for rewrite in session.plan.rewrites { hws_block(edits, rewrite.file, rewrite.target, reason) }
             result.ok = false
             return result
         }
     }
-    defer { if !dry_run { hpb_remove_scratch(lock) } }
+    defer hac_unlock_file(lock)
     let requests = session.plan.rewrites.clone()
     defer requests.destroy()
     requests.sort_by(|a: HwsRewrite, b: HwsRewrite| {
@@ -3481,81 +3469,15 @@ fn hws_write_bytes(path: String, bytes: Bytes) -> Result[void, String] {
     return fs.write_bytes_atomic(file, bytes)
 }
 
-fn hws_cache_slot(root: String, kind: String, hash: String) -> String {
-    return path_join(root, kind + "/" + build_text_slice(hash, 0, 2) + "/" + hash)
-}
-
-fn hws_cached_chunk(root: String, key: String) -> Option[Bytes] {
-    let path = hws_cache_slot(root, "ac", key)
-    if !hps_regular(path) { return None }
-    let fs = BuildCacheFs.open(path_dirname(path)) catch { return None }
-    defer fs.destroy()
-    let record = fs.read_to_string(path_basename(path), 4096) catch { return None }
-    if !build_text_ends(record, "\n") { return None }
-    let rows = hpb_lines(record)
-    defer rows.destroy()
-    if rows.len() != 3 { return None }
-    let artifact = rows.index_get(2)
-    let digest = build_text_slice(artifact, 0, 64)
-    if !hws_digest(digest) || build_text_at(artifact, 64) != 9 { return None }
-    let meta = rows.index_get(1)
-    let file = build_text_slice(artifact, 65, artifact.len)
-    let mut size: Option[i64] = None
-    if rows.index_get(0) == "keel.action.v2" && meta == "-\t-" && build_text_starts(file, "chunk.wasm\t") {
-        let count = hws_number(build_text_slice(file, 11, file.len), HWS_MAX_BYTES) catch { return None }
-        size = Some(count)
-    } else if rows.index_get(0) != "keel.action.v1" || meta != "-" || file != "chunk.wasm" { return None }
-    let bytes = hws_read_bytes(hws_cache_slot(root, "cas", digest)) catch { return None }
-    if (size ?? { bytes.len() }) != bytes.len() || blake3_hex_bytes_buf(bytes) != digest {
-        bytes.destroy()
-        return None
-    }
-    return Some(bytes)
-}
-
-fn hws_chunk_header(bytes: Bytes) -> bool {
-    let mut i = 0
-    for expected in [0, 97, 115, 109, 1, 0, 0, 0] {
-        let Some(byte) = bytes.at(i) else { return false }
-        if builtin.to[i64](byte) != expected { return false }
-        i += 1
-    }
-    return true
-}
-
 fn hws_link_cached(root: String, request: HwsLinkRequest, linker: fn(HwsLinkRequest) -> Result[Bytes, String]) -> Result[Bytes, String] {
-    let key = request.chunk.key
     let name = request.chunk.package.name
-    let trace = unsafe { keel_env_get("KEEL_DEBUG_WASM_CACHE") } != ""
-    if let Some(hit) = hws_cached_chunk(root, key) {
-        if trace { let _written = stage1_stderr("[wasm-cache] hit " + name + "\n") }
-        return Ok(hit)
+    let cached = try hac_cached_wasm_chunk(hac_cache_layout(root), HacWasmChunk { name: name, key: request.chunk.key },
+        HacCacheLock { acquire: hac_lock_file, release: hac_unlock_file },
+        |_chunk: HacWasmChunk| { return linker(request) })
+    if unsafe { keel_env_get("KEEL_DEBUG_WASM_CACHE") } != "" {
+        let _written = stage1_stderr("[wasm-cache] " + (if cached.hit { "hit " } else { "miss " }) + name + "\n")
     }
-    let lock = hws_cache_slot(root, "locks", key) + ".lock.dir"
-    try hws_acquire_lock(lock)
-    defer hpb_remove_scratch(lock)
-    if let Some(hit) = hws_cached_chunk(root, key) {
-        if trace { let _written = stage1_stderr("[wasm-cache] hit " + name + "\n") }
-        return Ok(hit)
-    }
-    let bytes = linker(request) catch reason {
-        return Err(if reason == "" { "cannot compile WASM chunk " + name } else { reason })
-    }
-    if !hws_chunk_header(bytes) {
-        bytes.destroy()
-        return Err("chunk compiler returned invalid WebAssembly for `" + name + "`")
-    }
-    if trace { let _written = stage1_stderr("[wasm-cache] miss " + name + "\n") }
-    let digest = blake3_hex_bytes_buf(bytes)
-    let cas = hws_cache_slot(root, "cas", digest)
-    let action = hws_cache_slot(root, "ac", key)
-    hws_write_bytes(cas, bytes) catch reason { bytes.destroy(); return Err(reason) }
-    let record = "keel.action.v2\n-\t-\n" + digest + "\tchunk.wasm\t" + i64_text(bytes.len()) + "\n"
-    if !hps_atomic_write(action, record) {
-        bytes.destroy()
-        return Err("cannot publish WASM chunk " + name)
-    }
-    return Ok(bytes)
+    return Ok(cached.bytes)
 }
 
 fn hws_static_row(chunk: HwsChunk, bytes: Bytes) -> Result[String, String] {
@@ -3822,103 +3744,4 @@ pub fn hws_pack_base(target: String, output: String, base_url: String, include: 
     }
     try hws_emit_chunks(request, base, plan, hps_path(output), scratch, true, backend)
     return Ok(0)
-}
-
-struct HwsProject {
-    root: String, inputs: i64, backend: HwsBackend, overlays: Vec[HostProjectOverlay], split: i64,
-}
-
-// A handle owns its overlay vector and prepared plan. Existing C++ codegen
-// handles have a different representation.
-pub fn hws_open_project(root: String, inputs: i64, backend: HwsBackend) -> i64 {
-    if inputs < 0 { return 0 }
-    let handle = unsafe { malloc(sizeof[HwsProject]()) }
-    if handle == 0 { return 0 }
-    let project = HwsProject { root: root, inputs: inputs, backend: backend, overlays: Vec[HostProjectOverlay].new(), split: 0 }
-    unsafe { ptr_store[HwsProject](handle, 0, project) }
-    return handle
-}
-
-pub fn hws_close_project(handle: i64) {
-    if handle == 0 { return }
-    let project = unsafe { ptr_load[HwsProject](handle, 0) }
-    hws_close_split(project.split)
-    project.overlays.destroy()
-    unsafe { free(handle) }
-}
-
-pub fn hws_overlay_add(handle: i64, path: String, text: String) -> i64 {
-    if handle == 0 { return 1 }
-    let project = unsafe { ptr_load[HwsProject](handle, 0) }
-    let real = hps_canonical(path)
-    let overlay = HostProjectOverlay { path: real, text: text }
-    let mut i = 0
-    while i < project.overlays.len() {
-        if project.overlays.index_get(i).path == real {
-            let _updated = project.overlays.set(i, overlay)
-            return 0
-        }
-        i += 1
-    }
-    project.overlays.push(overlay)
-    return 0
-}
-
-fn hws_driver_error(reason: String) -> i64 {
-    let _written = stage1_stderr("error: " + reason + "\n")
-    return 1
-}
-
-pub fn keel_host_wasm_prepare_split(handle: i64, input: String, frontend_project: i64,
-    plan: String, target: String, apply: i64, dry_run: i64) -> i64 {
-    if handle == 0 { return hws_driver_error("WASM split plan requires exactly one application entry") }
-    let mut project = unsafe { ptr_load[HwsProject](handle, 0) }
-    if project.inputs != 1 { return hws_driver_error("WASM split plan requires exactly one application entry") }
-    let root = if project.root == "" { path_dirname(hps_canonical(input)) } else { hps_canonical(project.root) }
-    let request = HwsPrepareRequest { root: root, input: input, project: frontend_project,
-        plan: plan, target: target, apply: apply != 0, dry_run: dry_run != 0 }
-    let prepared = hws_prepare_split(request, project.backend.verify_sources) catch reason { return hws_driver_error(reason) }
-    defer prepared.overlays.destroy()
-    if prepared.handle == 0 { return 1 }
-    if prepared.handle < 0 { return -1 }
-    hws_close_split(project.split)
-    project.split = prepared.handle
-    unsafe { ptr_store[HwsProject](handle, 0, project) }
-    for overlay in prepared.overlays { let _status = hws_overlay_add(handle, overlay.path, overlay.text) }
-    if frontend_project != 0 {
-        for overlay in project.overlays { host_set_analysis_overlay(frontend_project, overlay.path, overlay.text) }
-    }
-    return 0
-}
-
-pub fn keel_host_wasm_chunks(handle: i64, input: String, target: String, opt: i64, output: String, emit: i64,
-    manifest: String, base_url: String, wasm_debug: i64, kir: String, snapshot: String) -> i64 {
-    if target != HWS_TARGET {
-        let _written = stage1_stderr("--wasm-chunks=layered requires wasm32-unknown-unknown and the check or build command\n")
-        return 2
-    }
-    if base_url != "" && manifest == "" {
-        let _written = stage1_stderr("--wasm-base-url requires a manifest\n")
-        return 2
-    }
-    if handle == 0 { return hws_driver_error("missing WASM codegen project") }
-    let project = unsafe { ptr_load[HwsProject](handle, 0) }
-    let request = HwsBuildRequest {
-        root: project.root, input: input, target: target, opt: opt, output: output, emit: emit != 0,
-        manifest: manifest, base_url: base_url, wasm_debug: wasm_debug != 0, kir: kir, snapshot: snapshot,
-        trace: false, keep_object: "", libraries: "", split: project.split, overlays: project.overlays,
-    }
-    return hws_wasm_build(request, project.backend) catch reason { hws_driver_error(reason) }
-}
-
-pub fn keel_host_wasm_trace(handle: i64, input: String, target: String, opt: i64, output: String, keep_object: String,
-    wasm_debug: i64, libraries: String, kir: String, snapshot: String) -> i64 {
-    if handle == 0 { return hws_driver_error("missing WASM codegen project") }
-    let project = unsafe { ptr_load[HwsProject](handle, 0) }
-    let request = HwsBuildRequest {
-        root: project.root, input: input, target: target, opt: opt, output: output, emit: true,
-        manifest: "", base_url: "", wasm_debug: wasm_debug != 0, kir: kir, snapshot: snapshot,
-        trace: true, keep_object: keep_object, libraries: libraries, split: 0, overlays: project.overlays,
-    }
-    return hws_wasm_build(request, project.backend) catch reason { hws_driver_error(reason) }
 }

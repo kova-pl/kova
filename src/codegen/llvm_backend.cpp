@@ -1,17 +1,10 @@
 #include "keel/codegen/llvm_backend.hpp"
 #include "llvm_mvs_alias.inc"
 #include "llvm_stackless.hpp"
-#include "keel/build/options.hpp"
-#include "keel/build/ephemeral_probe.hpp"
-#include "keel/build/wasm_chunks.hpp"
-#include "keel/build/wasm_split.hpp"
-#include "keel/build/global_cache.hpp"
-#include "keel/build/registry.hpp"
 #include "keel/codegen/kir_backend.h"
 #include "keel/codegen/target_abi.hpp"
 #include "keel/common/literals.hpp"
 #include "keel/common/target.hpp"
-#include "../driver/c_interop.hpp"
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -19,6 +12,7 @@
 #include <sstream>
 #include "keel/ir/analysis.hpp"
 #include "keel/ir/templates.hpp"
+#include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 
@@ -43,6 +37,7 @@
 #include <llvm/Object/Wasm.h>
 #include <llvm/Support/BLAKE3.h>
 #include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/JSON.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Intrinsics.h>
@@ -112,7 +107,23 @@ LLD_HAS_DRIVER(elf)
 #endif
 
 namespace {
-std::string g_keel_cgu_cache_override;
+constexpr int kOptSize = 4;
+constexpr int kOptMinSize = 5;
+
+bool valid_backend_opt_level(int64_t level) {
+    return level == 0 || (level >= 2 && level <= kOptMinSize);
+}
+
+std::string backend_blake3_hex(std::string_view bytes) {
+    return llvm::toHex(llvm::BLAKE3::hash(llvm::arrayRefFromStringRef(bytes)), true);
+}
+
+thread_local std::string g_keel_cgu_cache_override;
+thread_local keel_backend_cache_callback g_keel_cache_callback = nullptr;
+}
+
+extern "C" void keel_backend_set_cache_callback(keel_backend_cache_callback callback) {
+    g_keel_cache_callback = callback;
 }
 
 extern "C" void keel_backend_set_global_cache_dir(const char* path) {
@@ -163,7 +174,10 @@ uint64_t target_abi_fingerprint(const TargetDescriptor& target) noexcept {
 
 uint64_t keel_semantic_type_id_64(std::string_view package_fingerprint,
                                  std::string_view canonical_name) {
-    return build::semantic_id_64(package_fingerprint, canonical_name);
+    const auto digest = backend_blake3_hex(std::string(package_fingerprint) + "::" + std::string(canonical_name));
+    uint64_t id = 0;
+    std::from_chars(digest.data(), digest.data() + 16, id, 16);
+    return id;
 }
 
 bool is_abi_compatible(const TargetDescriptor& a, const TargetDescriptor& b) noexcept {
@@ -467,13 +481,12 @@ public:
                 int shard_count = 1,
                 const KirSourceLocationTable* locations = nullptr,
                 std::string split_dwarf_file = {},
-                bool line_tables = false,
-                const build::PathVirtualizer* path_virtualizer = nullptr)
+                bool line_tables = false)
         : mod_(mod), tp_(*mod.types), ctx_(ctx), builder_(ctx), release_opt_(release_opt),
           internalize_(internalize), shared_library_(shared_library), verify_llvm_(verify_llvm),
           shard_index_(shard_index),
           shard_count_(shard_count), locations_(locations), contracts_(contracts),
-          line_tables_(line_tables), path_virtualizer_(path_virtualizer) {
+          line_tables_(line_tables) {
         if (release_opt) {
             const std::unordered_set<std::string> no_private_traits;
             devirt_ = ir::analyze_context_devirt(mod_, shared_library_,
@@ -580,7 +593,6 @@ private:
     const KirSourceLocationTable* locations_ = nullptr;
     const KirModuleContracts* contracts_;
     bool line_tables_;
-    const build::PathVirtualizer* path_virtualizer_;
     std::unique_ptr<llvm::Module> llvm_mod_;
     std::unique_ptr<llvm::DIBuilder> dib_;
     llvm::DICompileUnit* di_cu_ = nullptr;
@@ -851,24 +863,22 @@ private:
 
     std::filesystem::path virtual_debug_path(std::string_view raw) const {
         namespace fs = std::filesystem;
-        build::PathVirtualizer fallback;
-        const auto mapped = path_virtualizer_ ? path_virtualizer_->virtualize(raw)
-                                              : fallback.virtualize(raw);
+        auto portable = std::string(raw);
+        std::ranges::replace(portable, '\\', '/');
+        const auto mapped = fs::path(portable).lexically_normal().generic_string();
         if (mapped.starts_with("/keel-ws/") || mapped.starts_with("/keel-pkg/")) return mapped;
 
         fs::path path(mapped);
         if (path.has_root_path() || mapped == ".." || mapped.starts_with("../")) {
             auto name = path.filename();
             if (name.empty() || name == "." || name == "..") name = "module.keel";
-            return fs::path("/keel-ext") / build::blake3_hex(mapped) / name;
+            return fs::path("/keel-ext") / backend_blake3_hex(mapped) / name;
         }
         if (path.empty() || path == "." || path == "..") path = "module.keel";
         const auto package = fs::path(llvm_mod_->getName().str()).filename().generic_string();
         const auto workspace = package.empty() || package == "." || package == ".."
             ? "keel_module" : package;
-        constexpr std::string_view source_root = "/__keel_source__";
-        fallback.add_mapping(std::string(source_root), build::workspace_virtual_prefix(workspace));
-        return fallback.virtualize((fs::path(source_root) / path).generic_string());
+        return fs::path("/keel-ws") / workspace / path;
     }
 
     llvm::DIFile* debug_file(std::string_view raw) {
@@ -1255,7 +1265,7 @@ private:
             const auto* sem = std::get_if<sema::StructTypeSem>(&tp_.get(tid).kind);
             if (!sem) continue;
             const auto fingerprint = sem->package_fingerprint.empty()
-                ? build::package_fingerprint(sem->defining_pkg.empty() ? mod_.package_name : sem->defining_pkg)
+                ? backend_blake3_hex("keel.package.v1::" + (sem->defining_pkg.empty() ? mod_.package_name : sem->defining_pkg))
                 : sem->package_fingerprint;
             const uint64_t type_id = keel_semantic_type_id_64(fingerprint, tp_.mangle(tid));
             uint64_t sz = st->isSized() ? dl.getTypeAllocSize(st).getFixedValue() : 8;
@@ -4972,8 +4982,8 @@ std::optional<llvm::OptimizationLevel> optimization_level(const CodegenOptions& 
         case 2: return llvm::OptimizationLevel::O2;
         case 3: return llvm::OptimizationLevel::O3;
         // LLVM 23 uses function attributes for the size-optimized O2 pipelines.
-        case build::opt_size:
-        case build::opt_min_size: return llvm::OptimizationLevel::O2;
+        case kOptSize:
+        case kOptMinSize: return llvm::OptimizationLevel::O2;
         default:
             error_out = "unsupported optimization level: " + std::to_string(opts.opt_level);
             return std::nullopt;
@@ -4996,18 +5006,17 @@ void run_coroutine_passes(llvm::Module& module, llvm::ModuleAnalysisManager& mam
     coro.run(module, mam);
 }
 
-void prepare_wasm_trace(llvm::Module& module, build::WasmTraceSymbols& symbols) {
+void prepare_wasm_trace(llvm::Module& module, std::vector<WasmTraceFunction>& symbols) {
     std::unordered_map<const llvm::Function*, uint32_t> ids;
-    for (uint32_t id = 0; id < symbols.functions.size(); ++id) {
-        auto& symbol = symbols.functions[id];
-        symbol.fn_id = id;
+    for (uint32_t id = 0; id < symbols.size(); ++id) {
+        auto& symbol = symbols[id];
         if (auto* fn = module.getFunction("keel_fn_" + symbol.name); fn && !fn->isDeclaration()) {
             ids.emplace(fn, id);
             fn->addFnAttr("keel.trace.id", std::to_string(id));
         }
     }
     for (const auto& [fn, id] : ids) {
-        auto& calls = symbols.functions[id].calls;
+        auto& calls = symbols[id].calls;
         calls.clear();
         std::set<std::pair<uint32_t, uint32_t>> edges;
         for (const auto& block : *fn) {
@@ -5024,7 +5033,7 @@ void prepare_wasm_trace(llvm::Module& module, build::WasmTraceSymbols& symbols) 
                 }
             }
         }
-        for (const auto& [callee, line] : edges) calls.push_back({callee, false, line});
+        for (const auto& [callee, line] : edges) calls.push_back({callee, line});
     }
 }
 
@@ -5112,9 +5121,9 @@ bool instrument_ephemeral_probe(llvm::Module& module, const EphemeralProbeOption
         if (!value->getType()->isIntegerTy() || value->getType()->getIntegerBitWidth() > 64) return nullptr;
         return builder.CreateIntCast(value, i64, projection.is_signed);
     };
-    llvm::SmallVector<llvm::Value*, build::ephemeral_probe_max_ops> values;
-    for (const auto& node : options.spec->predicate()) {
-        using build::ProbeOp;
+    llvm::SmallVector<llvm::Value*, 32> values;
+    for (const auto& node : options.predicate) {
+        using ProbeOp = EphemeralProbeOptions::Op;
         llvm::Value* value = nullptr;
         switch (node.op) {
         case ProbeOp::field: value = field(node.field); break;
@@ -5135,8 +5144,8 @@ bool instrument_ephemeral_probe(llvm::Module& module, const EphemeralProbeOption
         }
         values.push_back(builder.CreateZExtOrTrunc(value, i64));
     }
-    llvm::SmallVector<llvm::Value*, build::ephemeral_probe_max_fields> captures;
-    for (const auto& name : options.spec->capture()) {
+    llvm::SmallVector<llvm::Value*, 16> captures;
+    for (const auto& name : options.capture) {
         if (auto* value = field(name)) captures.push_back(value);
         else {
             error = "ephemeral probe capture is unavailable in LLVM";
@@ -5153,7 +5162,7 @@ bool instrument_ephemeral_probe(llvm::Module& module, const EphemeralProbeOption
     const auto hit = module.getOrInsertFunction("keel_rt_ephemeral_probe_hit", builder.getVoidTy(),
         stored->getType(), builder.getInt32Ty(), builder.getInt32Ty());
     builder.CreateCall(hit, {stored, builder.getInt32(static_cast<unsigned>(captures.size())),
-        builder.getInt32(options.spec->max_hits())})->setDoesNotThrow();
+        builder.getInt32(options.max_hits)})->setDoesNotThrow();
     return true;
 }
 
@@ -5176,7 +5185,7 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
     const int64_t lower_start = monotonic_now_ns();
     auto module = LlvmLowerer(mod, ctx, tm, optimized, opts.verify_llvm, internalize,
                              opts.shared_library, contracts, shard_index, shard_count, locations,
-                             std::move(split_dwarf_file), line_tables, opts.path_virtualizer)
+                             std::move(split_dwarf_file), line_tables)
                       .build(error_out, reuse_stack_slots);
     if (timings) timings->llvm_lower_us = elapsed_us(lower_start);
     if (!module) return nullptr;
@@ -5190,7 +5199,7 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                                                        llvm::OptimizationLevel opt, llvm::ThinOrFullLTOPhase) {
         if (opt == llvm::OptimizationLevel::O3) mpm.addPass(LoopCallInlineBudgetPass());
     });
-    const bool run_scalar_contract_passes = opt_level != build::opt_min_size &&
+    const bool run_scalar_contract_passes = opt_level != kOptMinSize &&
         (level == llvm::OptimizationLevel::O2 || level == llvm::OptimizationLevel::O3);
     pb.registerScalarOptimizerLateEPCallback([run_scalar_contract_passes](llvm::FunctionPassManager& fpm,
                                                                           llvm::OptimizationLevel) {
@@ -5224,12 +5233,12 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
         error_out = "KIR may_suspend contracts require stackless lowering";
         return nullptr;
     }
-    const bool optimize_size = opt_level == build::opt_size || opt_level == build::opt_min_size;
+    const bool optimize_size = opt_level == kOptSize || opt_level == kOptMinSize;
     if (optimize_size) {
         for (auto& fn : *module) {
             if (fn.isDeclaration() || fn.hasFnAttribute(llvm::Attribute::OptimizeNone)) continue;
             fn.addFnAttr(llvm::Attribute::OptimizeForSize);
-            if (opt_level == build::opt_min_size) fn.addFnAttr(llvm::Attribute::MinSize);
+            if (opt_level == kOptMinSize) fn.addFnAttr(llvm::Attribute::MinSize);
         }
     }
     if (legacy_stackless || has_effect_contracts) {
@@ -5251,9 +5260,7 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
             if (fn.isDeclaration()) {
                 if (const auto it = chunk->imports.find(name.str()); it != chunk->imports.end()) {
                     fn.addFnAttr("wasm-import-module", it->second);
-                    auto provider = std::string_view(it->second);
-                    if (provider.starts_with("keel:")) provider.remove_prefix(5);
-                    if (chunk->stage1_abi && build::is_wasm_standard_package(provider.substr(0, provider.find('@'))))
+                    if (chunk->stage1_abi && chunk->standard_imports.contains(name.str()))
                         fn.addFnAttr("wasm-import-name", "keel_s1_" + fn.getName().drop_front(5).str());
                     else
                         fn.addFnAttr("wasm-import-name", fn.getName());
@@ -5264,7 +5271,7 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
                 fn.setLinkage(llvm::GlobalValue::InternalLinkage);
                 fn.setDSOLocal(true);
             } else if (chunk->exports.contains(name.str())) {
-                if (chunk->stage1_abi && build::is_wasm_standard_package(chunk->package))
+                if (chunk->stage1_abi && chunk->standard_package)
                     fn.setName("keel_s1_" + fn.getName().drop_front(5).str());
                 fn.addFnAttr("wasm-export-name", fn.getName());
             }
@@ -5494,7 +5501,7 @@ std::optional<uint64_t> measure_gzip_size(std::string_view bytes) {
     return compressed.size() + 12;
 }
 
-bool measure_wasm_trace_functions(const std::string& path, build::WasmTraceSymbols& symbols,
+bool measure_wasm_trace_functions(const std::string& path, std::vector<WasmTraceFunction>& symbols,
                                   std::string& error) {
     const auto buffer = llvm::MemoryBuffer::getFile(path, /*IsText=*/false, /*RequiresNullTerminator=*/false);
     if (!buffer) {
@@ -5507,8 +5514,8 @@ bool measure_wasm_trace_functions(const std::string& path, build::WasmTraceSymbo
         error = llvm::toString(std::move(failure));
         return false;
     }
-    std::unordered_map<std::string, build::WasmTraceFunction*> names;
-    for (auto& fn : symbols.functions) names.emplace("keel_fn_" + fn.name, &fn);
+    std::unordered_map<std::string, WasmTraceFunction*> names;
+    for (auto& fn : symbols) names.emplace("keel_fn_" + fn.name, &fn);
     for (const auto& symbol : object.symbols()) {
         const auto& wasm = object.getWasmSymbol(symbol);
         if (!wasm.isTypeFunction() || wasm.isUndefined()) continue;
@@ -9201,38 +9208,68 @@ bool cgu_split_dwarf(const CodegenOptions& opts) {
 #endif
 }
 
-std::filesystem::path cgu_cache_root(bool enabled) {
-    if (!enabled || kir_compiler_digest().empty()) return {};
-    if (!g_keel_cgu_cache_override.empty()) return g_keel_cgu_cache_override;
-    if (const char* cache = std::getenv("KEEL_CACHE_DIR"); cache && *cache) return cache;
-    return build::resolve_global_cache_root();
+// Cache callbacks run only on the invoking runtime thread. The worker threads
+// receive resolved paths and perform only LLVM code generation.
+std::string call_cgu_cache(llvm::json::Object fields) {
+    std::string json;
+    llvm::raw_string_ostream output(json);
+    output << llvm::json::Value(std::move(fields));
+    const auto request = keel_buf_new();
+    keel_buf_push_str(request, json.c_str());
+    const auto reply = g_keel_cache_callback(request);
+    std::string result = reply ? keel_buf_as_str(reply) : "";
+    if (reply) keel_buf_free(reply);
+    keel_buf_free(request);
+    return result;
 }
 
 class CguObjectCache {
 public:
     CguObjectCache(const CodegenOptions& opts, bool shardable)
-        : layout_(cgu_cache_root(shardable && opts.enable_cgu_cache)),
+        : root_(shardable && opts.enable_cgu_cache && g_keel_cache_callback && !kir_compiler_digest().empty()
+              ? call_cgu_cache(llvm::json::Object{{"op", "root"}, {"compiler", kir_compiler_digest()},
+                               {"override", g_keel_cgu_cache_override}}) : ""),
           split_dwarf_(enabled() && cgu_split_dwarf(opts)) {}
 
-    [[nodiscard]] bool enabled() const noexcept { return !layout_.root().empty(); }
-    [[nodiscard]] bool split_dwarf() const noexcept { return split_dwarf_; }
-    [[nodiscard]] const build::GlobalCacheLayout& layout() const noexcept { return layout_; }
+    [[nodiscard]] bool enabled() const { return !root_.empty(); }
+    [[nodiscard]] bool split_dwarf() const { return split_dwarf_; }
 
-    [[nodiscard]] std::filesystem::path dwo_path_for(std::string_view key) const {
-        auto path = layout_.cgu_object_path(key);
-        path += ".dwo";
-        return path;
+    [[nodiscard]] std::string lookup(const std::string& key) const {
+        if (!enabled()) return {};
+        return call_cgu_cache(llvm::json::Object{{"op", "lookup"}, {"root", root_}, {"key", key}, {"dwarf", split_dwarf_}});
     }
 
-    [[nodiscard]] std::optional<std::filesystem::path> lookup(const std::string& key) const {
-        if (!enabled()) return std::nullopt;
-        const auto path = layout_.cgu_object_path(key);
-        const auto digests = build::read_cgu_cache_index(digest_path_for(key));
-        if (digests.size() != (split_dwarf_ ? 2u : 1u) || cache_file_digest(path) != digests[0])
-            return std::nullopt;
-        if (split_dwarf_ && cache_file_digest(dwo_path_for(key), /*allow_empty=*/true) != digests[1])
-            return std::nullopt;
-        return path;
+    [[nodiscard]] std::vector<std::string> lookup_manifest(const std::string& key, int count) const {
+        auto result = llvm::json::parse(call_cgu_cache(llvm::json::Object{{"op", "manifest"}, {"root", root_}, {"key", key},
+                                                       {"dwarf", split_dwarf_}, {"count", count}}));
+        if (!result) {
+            llvm::consumeError(result.takeError());
+            return {};
+        }
+        std::vector<std::string> objects;
+        if (const auto* list = result->getAsArray()) {
+            for (const auto& value : *list) {
+                if (auto path = value.getAsString()) objects.push_back(path->str());
+            }
+        }
+        return objects;
+    }
+
+    void store_manifest(const std::string& key, const std::vector<std::string>& keys) const {
+        llvm::json::Array list;
+        for (const auto& item : keys) list.emplace_back(item);
+        call_cgu_cache(llvm::json::Object{{"op", "store_manifest"}, {"root", root_}, {"key", key}, {"keys", std::move(list)}});
+    }
+
+    [[nodiscard]] std::string path(const std::string& key, const char* op) const {
+        if (!enabled()) return {};
+        return call_cgu_cache(llvm::json::Object{{"op", op}, {"root", root_}, {"key", key}});
+    }
+
+    [[nodiscard]] std::string publish(const std::string& key, const std::filesystem::path& object,
+                                      const std::filesystem::path& dwo) const {
+        return call_cgu_cache(llvm::json::Object{{"op", "publish"}, {"root", root_}, {"key", key},
+                               {"object", object.string()}, {"dwo", dwo.string()}});
     }
 
     [[nodiscard]] std::filesystem::path make_temp_path(const std::filesystem::path& final_path,
@@ -9261,64 +9298,33 @@ public:
         return fs::path(std::string(temp));
     }
 
-    [[nodiscard]] bool publish(const std::filesystem::path& object, const std::filesystem::path& dwo,
-                               const std::string& key, std::filesystem::path& final_path,
-                               std::string& error) const {
-        if (!enabled()) {
-            final_path = object;
-            return true;
-        }
-        final_path = layout_.cgu_object_path(key);
-        std::vector<std::string> digests{cache_file_digest(object)};
-        if (split_dwarf_) digests.push_back(cache_file_digest(dwo, /*allow_empty=*/true));
-        if (std::ranges::find(digests, "") != digests.end()) {
-            error = "cannot verify newly compiled CGU artifacts";
+private:
+    std::string root_;
+    bool split_dwarf_;
+};
+
+class CguWriteLock {
+public:
+    ~CguWriteLock() { keel_rt_host_unlock_file(lock_); }
+    CguWriteLock() = default;
+    CguWriteLock(const CguWriteLock&) = delete;
+    CguWriteLock& operator=(const CguWriteLock&) = delete;
+
+    bool lock(const std::string& path, std::string& error) {
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+        if (ec) {
+            error = ec.message();
             return false;
         }
-        if (!publish_file(object, final_path, error) ||
-            (split_dwarf_ && !publish_file(dwo, dwo_path_for(key), error))) {
-            return false;
-        }
-        build::write_cgu_cache_index(digest_path_for(key), digests);
-        return true;
+        lock_ = keel_rt_host_lock_file(path.c_str());
+        if (lock_ != 0) return true;
+        error = "cannot open or lock " + path;
+        return false;
     }
 
 private:
-    [[nodiscard]] std::filesystem::path digest_path_for(std::string_view key) const {
-        auto path = layout_.cgu_object_path(key);
-        path += ".digests";
-        return path;
-    }
-
-    static bool publish_file(const std::filesystem::path& temp, const std::filesystem::path& path,
-                             std::string& error) {
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        fs::permissions(temp, fs::perms::owner_read | fs::perms::group_read | fs::perms::others_read,
-                        fs::perm_options::replace, ec);
-        if (ec) {
-            error = "cannot seal CGU file: " + ec.message();
-            return false;
-        }
-        fs::rename(temp, path, ec);
-#ifdef _WIN32
-        // Windows cannot replace a read-only file. The per-key writer lock
-        // serializes repairs of corrupt entries.
-        if (ec) {
-            std::error_code ignored;
-            fs::permissions(path, fs::perms::owner_write, fs::perm_options::add, ignored);
-            fs::rename(temp, path, ec);
-        }
-#endif
-        if (ec) {
-            error = "cannot publish CGU file: " + ec.message();
-            return false;
-        }
-        return true;
-    }
-
-    build::GlobalCacheLayout layout_;
-    bool split_dwarf_;
+    int64_t lock_ = 0;
 };
 
 struct CguBuildResult {
@@ -9354,13 +9360,62 @@ void build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
                                    (source.locations.functions.empty() ? "\nlocs=0\n" : "\nlocs=1\n") +
                                    shards[index].key_source);
         }
-        if (const auto hit = cache.lookup(key)) {
-            result.objects[index] = *hit;
+        if (const auto hit = cache.lookup(key); !hit.empty()) {
+            result.objects[index] = hit;
             ++result.hits;
         } else {
             misses[index] = true;
             ++result.misses;
         }
+    }
+
+    struct PendingObject {
+        std::filesystem::path object;
+        std::filesystem::path dwo;
+        std::string final_dwo;
+        bool emitted = false;
+    };
+    std::vector<PendingObject> pending_objects(shards.size());
+    std::vector<size_t> order;
+    for (size_t index = 0; index < shards.size(); ++index) {
+        if (misses[index]) order.push_back(index);
+    }
+    // Concurrent links may share several keys. Acquire them in key order.
+    std::ranges::sort(order, {}, [&](size_t index) { return result.keys[index]; });
+    std::vector<CguWriteLock> locks(order.size());
+    for (size_t slot = 0; slot < order.size(); ++slot) {
+        const auto index = order[slot];
+        const auto& key = result.keys[index];
+        if (cache.enabled()) {
+            const auto lock_path = cache.path(key, "lock");
+            if (std::string error; !locks[slot].lock(lock_path, error)) {
+                result.error = "cannot lock CGU " + key + ": " + error;
+                break;
+            }
+            if (const auto hit = cache.lookup(key); !hit.empty()) {
+                result.objects[index] = hit;
+                misses[index] = false;
+                continue;
+            }
+        }
+        auto& paths = pending_objects[index];
+        const auto destination = cache.path(key, "object");
+        paths.object = cache.make_temp_path(destination, result.error);
+        if (paths.object.empty()) break;
+        if (cache.split_dwarf()) {
+            paths.final_dwo = destination + ".dwo";
+            paths.dwo = cache.make_temp_path(paths.final_dwo, result.error);
+            if (paths.dwo.empty()) break;
+        }
+    }
+    const auto remove_scratch = [&](const PendingObject& paths) {
+        std::error_code ignored;
+        if (!paths.object.empty()) std::filesystem::remove(paths.object, ignored);
+        if (!paths.dwo.empty()) std::filesystem::remove(paths.dwo, ignored);
+    };
+    if (!result.error.empty()) {
+        for (const auto& paths : pending_objects) remove_scratch(paths);
+        return;
     }
 
     if (pending) {
@@ -9396,54 +9451,40 @@ void build_sharded_objects(const ir::IrModule& module, const KirModuleSource& so
                 const auto index = next.fetch_add(1);
                 if (index >= shards.size()) return;
                 if (!misses[index]) continue;
-                const auto& key = result.keys[index];
-                std::optional<build::SingleflightLock> lock;
-                if (cache.enabled()) {
-                    try {
-                        lock.emplace(cache.layout().lock_path(key));
-                    } catch (const std::exception& failure) {
-                        std::lock_guard guard(error_mutex);
-                        if (result.error.empty()) result.error = failure.what();
-                        continue;
-                    }
-                    if (const auto hit = cache.lookup(key)) {
-                        result.objects[index] = *hit;
-                        continue;
-                    }
-                }
+                auto& paths = pending_objects[index];
                 std::string error;
-                const auto temp = cache.make_temp_path(cache.layout().cgu_object_path(key), error);
-                std::filesystem::path dwo_temp;
-                std::filesystem::path dwo_path;
-                if (!temp.empty() && cache.split_dwarf()) {
-                    dwo_path = cache.dwo_path_for(key);
-                    dwo_temp = cache.make_temp_path(dwo_path, error);
-                }
                 LlvmBackend backend;
-                std::filesystem::path published;
-                if (temp.empty() || (cache.split_dwarf() && dwo_temp.empty()) ||
-                    !backend.compile_object_shard(shards[index].module, temp.string(), error, opts,
+                if (!backend.compile_object_shard(shards[index].module, paths.object.string(), error, opts,
                                                   shards[index].index, shard_count, &source.locations,
-                                                  dwo_path.string(), dwo_temp.string()) ||
-                    !cache.publish(temp, dwo_temp, key, published, error)) {
-                    std::error_code ec;
-                    if (!temp.empty()) std::filesystem::remove(temp, ec);
-                    if (!dwo_temp.empty()) std::filesystem::remove(dwo_temp, ec);
+                                                  paths.final_dwo, paths.dwo.string())) {
                     std::lock_guard guard(error_mutex);
                     if (result.error.empty())
                         result.error = "CGU shard " + std::to_string(index) + ": " + error;
                     continue;
                 }
+                paths.emitted = true;
                 lower_sum.fetch_add(backend.last_timings().llvm_lower_us);
-                result.objects[index] = published;
-                if (!cache.enabled()) {
-                    std::lock_guard guard(error_mutex);
-                    result.scratch.push_back(temp);
-                }
             }
         });
     }
     for (auto& worker : workers) worker.join();
+    for (const auto index : order) {
+        const auto& paths = pending_objects[index];
+        if (paths.emitted && result.error.empty()) {
+            if (cache.enabled()) {
+                const auto published = cache.publish(result.keys[index], paths.object, paths.dwo);
+                if (published.empty() || published.starts_with("!"))
+                    result.error = "CGU shard " + std::to_string(index) + ": " +
+                        (published.empty() ? "cannot publish object" : published.substr(1));
+                else result.objects[index] = published;
+            } else {
+                result.objects[index] = paths.object;
+                result.scratch.push_back(paths.object);
+                continue;
+            }
+        }
+        remove_scratch(paths);
+    }
     result.codegen_us = elapsed_us(codegen_start);
     result.lower_us = lower_sum.load();
 }
@@ -9607,7 +9648,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                              bool archive = false) {
     g_last_kir_link_timings = {};
     const bool require_materialization = std::exchange(g_require_kir_materialization, false);
-    if (!kir_text || !out_exe_path || !build::valid_opt_level(opt_level)) return 1;
+    if (!kir_text || !out_exe_path || !valid_backend_opt_level(opt_level)) return 1;
     const std::string_view kir(kir_text);
     std::string err;
 
@@ -9671,30 +9712,19 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     const CguObjectCache cache(opts, shardable);
     const auto fingerprint = cache.enabled() ? kir_codegen_fingerprint(opts) : std::string{};
 
-    std::filesystem::path manifest;
+    std::string manifest;
     if (cache.enabled() && !require_materialization) {
         // The raw KIR includes source locations and the entry point. Libraries
         // and other linker inputs are resolved afresh by the caller above.
-        const auto key = kir_cache_digest("keel-kir-module-v1\n" + fingerprint + "\n" +
+        manifest = kir_cache_digest("keel-kir-module-v1\n" + fingerprint + "\n" +
             std::to_string(opts.cgu_count) + "\n" + std::to_string(retain_debug_obj != 0) + "\n" +
             kir_cache_digest(kir));
-        manifest = cache.layout().kir_manifest_path(key);
-        const auto keys = build::read_cgu_cache_index(manifest);
-        const auto max_count = static_cast<size_t>(requested_cgu >= 2 ? requested_cgu : 16);
-        if (keys.size() >= 2 && keys.size() <= max_count) {
-            std::vector<std::string> objects;
-            objects.reserve(keys.size());
-            for (const auto& cgu_key : keys) {
-                const auto object = cache.lookup(cgu_key);
-                if (!object) break;
-                objects.push_back(object->string());
-            }
-            if (objects.size() == keys.size() && link(objects)) {
-                g_last_kir_link_timings.cgu_total = static_cast<int64_t>(objects.size());
-                g_last_kir_link_timings.cgu_hits = g_last_kir_link_timings.cgu_total;
-                g_last_kir_link_timings.kir_materialization_skipped = true;
-                return 0;
-            }
+        const auto objects = cache.lookup_manifest(manifest, requested_cgu >= 2 ? requested_cgu : 16);
+        if (!objects.empty() && link(objects)) {
+            g_last_kir_link_timings.cgu_total = static_cast<int64_t>(objects.size());
+            g_last_kir_link_timings.cgu_hits = g_last_kir_link_timings.cgu_total;
+            g_last_kir_link_timings.kir_materialization_skipped = true;
+            return 0;
         }
     }
 
@@ -9768,7 +9798,7 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
                     err.c_str());
             return 4;
         }
-        if (!manifest.empty()) build::write_cgu_cache_index(manifest, cgu.keys);
+        if (!manifest.empty()) cache.store_manifest(manifest, cgu.keys);
         return 0;
     }
 
@@ -9906,13 +9936,15 @@ extern "C" int64_t keel_backend_inspect_kir_target(const char* kir_text, int64_t
                                                    const char* graph_format, const char* header_path, int64_t dump_ir,
                                                    const char* target_triple, int64_t wasm_debug) {
     sema::TypePool types;
-    std::optional<sema::TypePool> c_types;
-    if (header_path && *header_path) c_types.emplace();
+    if (header_path && *header_path) {
+        std::cerr << "error: C header emission uses keelc emit-header\n";
+        return 1;
+    }
     ir::IrModule module;
     KirModuleSource source;
     std::string error;
     if (!kir_text || !deserialize_kir_module_impl(kir_text, types, module, error,
-                                                   c_types ? &*c_types : nullptr, &source)) {
+                                                   nullptr, &source)) {
         std::cerr << "kir deserialize error: " << error << '\n';
         return 2;
     }
@@ -9925,7 +9957,9 @@ extern "C" int64_t keel_backend_inspect_kir_target(const char* kir_text, int64_t
         else if (format == "dot") std::cout << result.mgr_graph.to_dot();
         else std::cout << result.mgr_graph.to_mermaid();
         if (diagnostics.has_errors()) {
-            diagnostics.emit_human(SourceFile("<kir>", ""), std::cerr);
+            for (const auto& diagnostic : diagnostics.diagnostics()) {
+                std::cerr << "<kir>: error[" << diagnostic.code << "]: " << diagnostic.message << '\n';
+            }
             return 1;
         }
     }
@@ -9941,14 +9975,6 @@ extern "C" int64_t keel_backend_inspect_kir_target(const char* kir_text, int64_t
         }
         std::cout << llvm_ir;
     }
-    if (c_types) {
-        try {
-            driver::write_interop_output(header_path, driver::CHeader(*c_types).emit(module));
-        } catch (const std::exception& exception) {
-            std::cerr << "error: " << exception.what() << '\n';
-            return 1;
-        }
-    }
     return 0;
 }
 
@@ -9962,3 +9988,310 @@ extern "C" int64_t keel_backend_run(const char* executable, const char* const* a
 }
 
 }  // namespace keel::codegen
+
+namespace {
+
+struct AdapterModule {
+    keel::sema::TypePool types;
+    keel::ir::IrModule program;
+    keel::codegen::KirModuleContracts contracts;
+    keel::codegen::KirSourceLocationTable locations;
+
+    bool parse(const char* kir, std::string& error) {
+        return keel::codegen::deserialize_kir_module(kir, types, program, error, &locations, &contracts);
+    }
+};
+
+const char* adapter_result(std::string result) {
+    thread_local std::string value;
+    value = std::move(result);
+    return value.c_str();
+}
+
+const char* adapter_error(std::string error) {
+    return adapter_result("!" + std::move(error));
+}
+
+const char* adapter_json(llvm::json::Value result) {
+    std::string value;
+    llvm::raw_string_ostream stream(value);
+    stream << result;
+    return adapter_result(std::move(value));
+}
+
+std::vector<std::string> adapter_libraries(const char* text, bool self_link = false) {
+    auto result = self_link ? keel::codegen::LlvmBackend::bootstrap_link_libraries() : std::vector<std::string>{};
+    std::istringstream input(text);
+    for (std::string line; std::getline(input, line);) {
+        if (!line.empty()) result.push_back(std::move(line));
+    }
+    return result;
+}
+
+void adapter_read_imports(const llvm::json::Object* object, std::unordered_map<std::string, std::string>& result) {
+    if (!object) return;
+    for (const auto& [key, value] : *object) {
+        if (auto text = value.getAsString()) result.emplace(key.str(), text->str());
+    }
+}
+
+void adapter_set_owners(AdapterModule& module, const llvm::json::Object* owners) {
+    if (!owners) return;
+    for (auto& function : module.program.functions) {
+        if (auto package = owners->getString(function.name)) function.package_name = package->str();
+    }
+}
+
+} // namespace
+
+extern "C" int64_t keel_backend_gzip_size(const uint8_t* data, int64_t length) {
+    if (length < 0 || (!data && length != 0)) return -1;
+    const auto payload = length == 0 ? std::string_view{} :
+        std::string_view(reinterpret_cast<const char*>(data), static_cast<size_t>(length));
+    const auto size = keel::codegen::measure_gzip_size(payload);
+    return size ? static_cast<int64_t>(*size) : -1;
+}
+
+extern "C" const char* keel_backend_wasm_runtime_dir() {
+    return adapter_result(std::filesystem::path(keel::codegen::wasm_runtime_library("wasm32-unknown-unknown"))
+        .parent_path().string());
+}
+
+extern "C" const char* keel_backend_kir_symbols(const char* kir) {
+    AdapterModule module;
+    std::string error;
+    if (!module.parse(kir, error)) return adapter_error(std::move(error));
+    llvm::json::Array result;
+    for (const auto& fn : module.program.functions) {
+        if (fn.is_extern) continue;
+        const auto loc = module.locations.functions.find(fn.name);
+        if (loc == module.locations.functions.end()) continue;
+        const auto effect = module.contracts.may_suspend.find(fn.name);
+        result.push_back(llvm::json::Object{
+            {"name", fn.name}, {"file", loc->second.file}, {"line", loc->second.first.line},
+            {"public", loc->second.is_pub}, {"metadata", fn.from_metadata},
+            {"no_suspend", effect != module.contracts.may_suspend.end() && !effect->second}
+        });
+    }
+    return adapter_json(std::move(result));
+}
+
+extern "C" const char* keel_backend_wasm_effects(const char* kir, const char* target, const char* linkage_json) {
+    using namespace keel::codegen;
+    auto json = llvm::json::parse(linkage_json);
+    if (!json) return adapter_error(llvm::toString(json.takeError()));
+    const auto* request = json->getAsObject();
+    if (!request) return adapter_error("invalid LLVM Wasm linkage request");
+    AdapterModule module;
+    std::string error;
+    if (!module.parse(kir, error)) return adapter_error(std::move(error));
+    std::unordered_map<std::string, std::string> lazy;
+    adapter_read_imports(request->getObject("lazy"), lazy);
+    adapter_set_owners(module, request->getObject("owners"));
+    const WasmChunkLinkage linkage{
+        .package = request->getString("package").value_or("").str(), .lazy_modules = &lazy, .stage1_abi = true
+    };
+    module.contracts.wasm_chunk = &linkage;
+    if (!infer_wasm_chunk_effects(module.program, target, module.contracts, error))
+        return adapter_error(std::move(error));
+    llvm::json::Object result;
+    for (const auto& [name, suspends] : module.contracts.may_suspend) result[name] = suspends;
+    return adapter_json(std::move(result));
+}
+
+extern "C" const char* keel_backend_link_chunk(const char* kir, const char* target, int64_t opt, int64_t debug,
+                                                const char* object, const char* output, const char* linkage_json) {
+    using namespace keel::codegen;
+    auto json = llvm::json::parse(linkage_json);
+    if (!json) return adapter_error(llvm::toString(json.takeError()));
+    const auto* request = json->getAsObject();
+    if (!request) return adapter_error("invalid LLVM Wasm linkage request");
+    AdapterModule module;
+    std::string error;
+    std::unordered_map<std::string, std::string> lazy;
+    adapter_read_imports(request->getObject("lazy"), lazy);
+    WasmChunkLinkage linkage{
+        .package = request->getString("package").value_or("").str(), .lazy_modules = &lazy, .stage1_abi = true
+    };
+    adapter_read_imports(request->getObject("imports"), linkage.imports);
+    linkage.standard_package = request->getBoolean("standard").value_or(false);
+    if (const auto* list = request->getArray("standard_imports")) {
+        for (const auto& value : *list) {
+            if (auto name = value.getAsString()) linkage.standard_imports.emplace(name->str());
+        }
+    }
+    if (const auto* list = request->getArray("exports")) {
+        for (const auto& value : *list) {
+            if (auto name = value.getAsString()) linkage.exports.emplace(name->str());
+        }
+    }
+    if (*kir && !module.parse(kir, error)) return adapter_error(std::move(error));
+    adapter_set_owners(module, request->getObject("owners"));
+    if (const auto* effects = request->getObject("effects")) {
+        for (const auto& [name, effect] : *effects) {
+            if (auto suspends = effect.getAsBoolean()) module.contracts.may_suspend[name.str()] = *suspends;
+        }
+    }
+    module.contracts.wasm_chunk = &linkage;
+    const CodegenOptions options{
+        .opt_level = static_cast<int>(opt), .verify_llvm = true, .coro_mode = CoroMode::Stackless,
+        .shared_library = true, .target_triple = target, .wasm_debug = debug != 0, .contracts = &module.contracts
+    };
+    std::vector<std::string> objects, libraries;
+    if (*kir) {
+        if (!LlvmBackend().compile_object(module.program, object, error, options, &module.locations))
+            return adapter_error(std::move(error));
+        objects.emplace_back(object);
+    }
+    if (const auto* archives = request->getArray("archives")) {
+        const bool whole = request->getBoolean("whole_archive").value_or(false);
+        if (whole) libraries.insert(libraries.end(), {"--export-all", "--whole-archive"});
+        else if (!*kir) libraries.emplace_back("--export-dynamic");
+        for (const auto& value : *archives) {
+            if (auto archive = value.getAsString()) {
+                if (whole) libraries.push_back(archive->str());
+                else if (!append_wasm_archive_exports(archive->str(), libraries, error))
+                    return adapter_error(std::move(error));
+            }
+        }
+    }
+    if (!LlvmBackend::link_wasm(objects, output, error, options, libraries)) return adapter_error(std::move(error));
+    return "";
+}
+
+extern "C" const char* keel_backend_link_trace(const char* kir, const char* target, int64_t opt, int64_t debug,
+                                               const char* object, const char* output, const char* baseline,
+                                               const char* libraries, const char* names_json) {
+    using namespace keel::codegen;
+    auto json = llvm::json::parse(names_json);
+    if (!json) return adapter_error(llvm::toString(json.takeError()));
+    const auto* names = json->getAsArray();
+    if (!names || names->size() > 65536) return adapter_error("invalid LLVM Wasm trace symbols");
+    std::vector<WasmTraceFunction> trace;
+    for (const auto& value : *names) {
+        const auto name = value.getAsString();
+        if (!name) return adapter_error("invalid LLVM Wasm trace symbol");
+        trace.push_back({.name = name->str()});
+    }
+    AdapterModule module;
+    std::string error;
+    if (!module.parse(kir, error)) return adapter_error(std::move(error));
+    auto link = adapter_libraries(libraries);
+    append_wasm_runtime_libraries(target, link);
+    const auto trace_library = wasm_runtime_pack(target, "trace", false);
+    if (trace_library.empty()) return adapter_error("WASM trace runtime archive is unavailable");
+    CodegenOptions options{.opt_level = static_cast<int>(opt), .verify_llvm = true, .target_triple = target,
+        .wasm_debug = debug != 0, .contracts = &module.contracts, .wasm_trace = &trace};
+    LlvmBackend backend;
+    if (!backend.compile_object(module.program, object, error, options, &module.locations) ||
+        !measure_wasm_trace_functions(object, trace, error) ||
+        !backend.link_wasm({object}, baseline, error, options, link)) return adapter_error(std::move(error));
+    options.instrument_wasm_trace = true;
+    link.push_back(trace_library);
+    if (!backend.compile_object(module.program, object, error, options, &module.locations) ||
+        !backend.link_wasm({object}, output, error, options, link)) return adapter_error(std::move(error));
+    llvm::json::Array result;
+    for (auto& fn : trace) {
+        llvm::json::Array calls;
+        for (auto edge : fn.calls) calls.push_back(llvm::json::Object{{"callee", edge.callee}, {"line", edge.line}});
+        result.push_back(llvm::json::Object{{"size", fn.raw_bytes}, {"calls", std::move(calls)}});
+    }
+    return adapter_json(std::move(result));
+}
+
+extern "C" const char* keel_backend_link_observed(const char* kir, const char* output, const char* object,
+                                                  int64_t opt, int64_t self_link, int64_t symbols,
+                                                  const char* libraries) {
+    using namespace keel::codegen;
+    AdapterModule module;
+    std::string error;
+    if (!module.parse(kir, error)) return adapter_error(std::move(error));
+    std::vector<CoroFrameEvidence> frames;
+    const CodegenOptions options{.opt_level = static_cast<int>(opt), .verify_llvm = true,
+        .contracts = &module.contracts,
+        .release_symbols = symbols ? CodegenOptions::ReleaseSymbols::LineTables : CodegenOptions::ReleaseSymbols::None,
+        .coro_frame_evidence = &frames};
+    LlvmBackend backend;
+    if (!backend.compile_object(module.program, object, error, options, &module.locations) ||
+        !backend.link_executable(object, output, error, adapter_libraries(libraries, self_link != 0), options))
+        return adapter_error(std::move(error));
+    llvm::json::Array result;
+    for (const auto& frame : frames) {
+        const auto loc = module.locations.functions.find(frame.symbol);
+        llvm::json::Object record{{"symbol", frame.symbol}, {"generic", frame.generic_specialization},
+                                  {"stackful", frame.stackful_fallback}};
+        if (frame.frame_bytes) record["bytes"] = *frame.frame_bytes;
+        if (loc != module.locations.functions.end()) {
+            record["file"] = loc->second.file;
+            record["line"] = loc->second.first.line;
+        }
+        result.push_back(std::move(record));
+    }
+    return adapter_json(std::move(result));
+}
+
+extern "C" const char* keel_backend_compile_probe(const char* kir, const char* object, const char* probe_json) {
+    using namespace keel::codegen;
+    using Op = EphemeralProbeOptions::Op;
+    auto json = llvm::json::parse(probe_json);
+    if (!json) return adapter_error(llvm::toString(json.takeError()));
+    const auto* request = json->getAsObject();
+    if (!request) return adapter_error("invalid LLVM probe request");
+    EphemeralProbeOptions probe{.symbol = request->getString("symbol").value_or("").str()};
+    const auto max_hits = request->getInteger("max_hits").value_or(0);
+    const auto* fields = request->getObject("fields");
+    const auto* predicate = request->getArray("predicate");
+    const auto* captures = request->getArray("capture");
+    if (max_hits <= 0 || max_hits > 1024 || !fields || !predicate || predicate->size() > 32 ||
+        !captures || captures->size() > 16) return adapter_error("invalid LLVM probe request");
+    probe.max_hits = static_cast<unsigned>(max_hits);
+    for (const auto& [name, value] : *fields) {
+        const auto* field = value.getAsObject();
+        if (!field) return adapter_error("invalid LLVM probe projection");
+        const auto argument = field->getInteger("argument").value_or(-1);
+        const auto index = field->getInteger("index");
+        if (!std::in_range<unsigned>(argument) || (index && !std::in_range<unsigned>(*index)))
+            return adapter_error("invalid LLVM probe projection");
+        probe.arguments.emplace(name.str(), ProbeArgument{static_cast<unsigned>(argument),
+            index ? std::optional(static_cast<unsigned>(*index)) : std::nullopt,
+            field->getBoolean("signed").value_or(false)});
+    }
+    for (const auto& value : *predicate) {
+        const auto* node = value.getAsObject();
+        if (!node) return adapter_error("invalid LLVM probe predicate");
+        const auto op = llvm::StringSwitch<std::optional<Op>>(node->getString("op").value_or(""))
+            .Case("field", Op::field).Case("integer", Op::integer).Case("boolean", Op::boolean)
+            .Case("==", Op::eq).Case("!=", Op::ne).Case("<", Op::lt).Case("<=", Op::le)
+            .Case(">", Op::gt).Case(">=", Op::ge).Case("&&", Op::logical_and).Case("||", Op::logical_or)
+            .Case("!", Op::logical_not).Default(std::nullopt);
+        if (!op) return adapter_error("invalid LLVM probe opcode");
+        const auto left = static_cast<size_t>(node->getInteger("left").value_or(-1));
+        const auto right = static_cast<size_t>(node->getInteger("right").value_or(-1));
+        if ((*op >= Op::eq && left >= probe.predicate.size()) ||
+            (*op >= Op::eq && *op != Op::logical_not && right >= probe.predicate.size()))
+            return adapter_error("invalid LLVM probe operand");
+        probe.predicate.push_back({*op, left, right, node->getInteger("value").value_or(0),
+            node->getString("field").value_or("").str()});
+    }
+    for (const auto& value : *captures) {
+        const auto name = value.getAsString();
+        if (!name) return adapter_error("invalid LLVM probe capture");
+        probe.capture.push_back(name->str());
+    }
+    AdapterModule module;
+    std::string error;
+    if (!module.parse(kir, error)) return adapter_error(std::move(error));
+    const CodegenOptions options{.opt_level = 0, .enable_cgu_cache = false, .verify_llvm = true,
+        .contracts = &module.contracts, .ephemeral_probe = &probe};
+    if (!LlvmBackend().compile_object(module.program, object, error, options, &module.locations))
+        return adapter_error(std::move(error));
+    return "";
+}
+
+extern "C" const char* keel_backend_link_object(const char* object, const char* output, const char* libraries) {
+    using namespace keel::codegen;
+    std::string error;
+    if (!LlvmBackend::link_executable(std::string(object), output, error, adapter_libraries(libraries),
+                                     CodegenOptions{.opt_level = 0})) return adapter_error(std::move(error));
+    return "";
+}

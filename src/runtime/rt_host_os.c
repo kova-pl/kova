@@ -25,6 +25,7 @@
 #include <poll.h>
 #include <stddef.h>
 #include <spawn.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -253,6 +254,62 @@ int keel_rt_host_seal_file(const char *path) {
     struct stat info;
     if (stat(path, &info) != 0) return -1;
     return chmod(path, info.st_mode & ~(S_IWUSR | S_IWGRP | S_IWOTH));
+#endif
+}
+
+int keel_rt_host_seal_cache_file(const char *path) {
+#if defined(_WIN32)
+    return keel_rt_host_seal_file(path);
+#else
+    return chmod(path, 0444);
+#endif
+}
+
+int keel_rt_host_copy_file_mode(const char *source, const char *destination) {
+#if defined(_WIN32)
+    return keel_rt_host_copy_executable(source, destination);
+#else
+    struct stat info;
+    if (stat(source, &info) != 0) return -1;
+    return chmod(destination, info.st_mode & 0777);
+#endif
+}
+
+int64_t keel_rt_host_lock_file(const char *path) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return 0;
+    HANDLE file = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                              NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wide);
+    if (file == INVALID_HANDLE_VALUE) return 0;
+    OVERLAPPED range = {0};
+    if (!LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK, 0, MAXDWORD, MAXDWORD, &range)) {
+        CloseHandle(file);
+        return 0;
+    }
+    return (int64_t)(intptr_t)file;
+#else
+    int file = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
+    if (file < 0) return 0;
+    int result;
+    do {
+        result = flock(file, LOCK_EX);
+    } while (result != 0 && errno == EINTR);
+    if (result != 0) {
+        close(file);
+        return 0;
+    }
+    return (int64_t)file + 1;
+#endif
+}
+
+void keel_rt_host_unlock_file(int64_t lock) {
+    if (!lock) return;
+#if defined(_WIN32)
+    CloseHandle((HANDLE)(intptr_t)lock);
+#else
+    close((int)(lock - 1));
 #endif
 }
 

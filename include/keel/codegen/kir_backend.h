@@ -92,33 +92,29 @@ void keel_backend_layout_close(int64_t handle);
 int64_t keel_backend_is_host_target(const char* triple);
 
 // The JSON result is valid until the next decode call on the same thread.
-const char* keel_debug_decode_packet_json(const char* packet_path, const char* symbols_dir);
 
 int64_t keel_backend_archive_kir(const char* kir, const char* output, const char* keep_object,
                                  int64_t opt_level, const char* native_objects, int64_t verify_llvm);
 
-// Compile or instrument Stage-1 KIR using a backend project view. Its root,
-// working directory and overlays are copied on entry. Stage-1 keeps ownership
-// of the frontend project used by the temporary Wasm split verifier.
-int64_t keel_host_codegen_project_open(const char* root, const char* cwd, int64_t inputs, int64_t has_x);
-void keel_host_codegen_project_close(int64_t handle);
-int64_t keel_host_codegen_overlay_add(int64_t handle, const char* path, const char* text);
-void keel_host_codegen_overlay_copy(int64_t overlay, int64_t target);
-int64_t keel_host_codegen_prepare_wasm_split(int64_t handle, const char* input,
-    int64_t frontend_project, const char* plan, const char* target, int64_t apply, int64_t dry_run);
-int64_t keel_host_codegen_wasm_chunks(int64_t handle, const char* input, const char* target,
-    int64_t opt_level, const char* output, int64_t emit, const char* manifest, const char* base_url,
-    int64_t wasm_debug, const char* kir, const char* snapshot);
-int64_t keel_host_codegen_wasm_trace(int64_t handle, const char* input, const char* target,
-    int64_t opt_level, const char* output, const char* keep_object, int64_t wasm_debug,
-    const char* libraries, const char* kir, const char* snapshot);
-int64_t keel_host_codegen_observed_build(int64_t handle, const char* input, const char* kir,
-    const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
-    const char* anchors, int64_t verify_lock, int64_t release_symbols, const char* snapshot);
-int64_t keel_host_codegen_run_probe(int64_t handle, const char* input, const char* kir,
-    const char* text, const char* libraries, int64_t args_start, int64_t testing, int64_t sim,
-    const char* seed, int64_t shrink, const char* track_alloc, int64_t quarantine, const char* snapshot);
-int64_t keel_host_codegen_tool(int64_t argc);
+// Backend invocations borrow a runtime buffer containing a cache request and
+// consume the reply buffer on the same thread. Passing NULL clears the callback.
+typedef int64_t (*keel_backend_cache_callback)(int64_t request);
+void keel_backend_set_cache_callback(keel_backend_cache_callback callback);
+void keel_backend_set_global_cache_dir(const char* path);
+
+int64_t keel_backend_gzip_size(const uint8_t* data, int64_t length);
+const char* keel_backend_wasm_runtime_dir(void);
+const char* keel_backend_kir_symbols(const char* kir);
+const char* keel_backend_wasm_effects(const char* kir, const char* target, const char* linkage);
+const char* keel_backend_link_chunk(const char* kir, const char* target, int64_t opt, int64_t debug,
+                                    const char* object, const char* output, const char* linkage);
+const char* keel_backend_link_trace(const char* kir, const char* target, int64_t opt, int64_t debug,
+                                    const char* object, const char* output, const char* baseline,
+                                    const char* libraries, const char* names);
+const char* keel_backend_link_observed(const char* kir, const char* output, const char* object,
+                                       int64_t opt, int64_t self_link, int64_t symbols, const char* libraries);
+const char* keel_backend_compile_probe(const char* kir, const char* object, const char* probe);
+const char* keel_backend_link_object(const char* object, const char* output, const char* libraries);
 
 #ifdef __cplusplus
 }

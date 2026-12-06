@@ -388,25 +388,15 @@ if(UNIX)
         -Os -ffunction-sections -fdata-sections -fvisibility=hidden ${_keel_rt_atomic_flags})
 endif()
 
-# 1. common: Source, Span, DiagEngine, Arena
-add_library(keel_common STATIC src/common/diag.cpp)
-target_include_directories(keel_common PUBLIC include)
-keel_enable_warnings(keel_common)
-
 # 4. ir: Typed Mid-level IR analysis
 add_library(keel_ir_analysis STATIC src/ir/analysis.cpp)
-target_link_libraries(keel_ir_analysis PUBLIC keel_common)
+target_include_directories(keel_ir_analysis PUBLIC include)
 keel_enable_warnings(keel_ir_analysis)
 
 # 5. codegen: LLVM 23 + Embedded LLD 23 Backend (ELF / Mach-O / COFF / Wasm)
 add_library(keel_codegen STATIC
     src/codegen/llvm_backend.cpp
     src/codegen/llvm_stackless.cpp
-    src/codegen/debug_decode.cpp
-    src/codegen/artifact_cache.cpp
-    src/driver/host_codegen.cpp
-    src/driver/host_process.cpp
-    src/driver/stage1_bridge.cpp
 )
 # ccache can make __FILE__ relative to the build directory. The compiler
 # needs the checkout root even when invoked from a different working directory.

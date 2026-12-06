@@ -10,8 +10,6 @@
 #include <unordered_set>
 #include <vector>
 
-namespace keel::build { class EphemeralProbeSpec; class PathVirtualizer; struct WasmTraceSymbols; }
-
 namespace keel::codegen {
 
 #if defined(KEEL_VERIFY_LLVM_IR)
@@ -41,6 +39,8 @@ struct WasmChunkLinkage {
     const std::unordered_map<std::string, std::string>* lazy_modules = nullptr;
     // Separate the Stage-1 standard-library ABI from bootstrap symbols in the same pack.
     bool stage1_abi = false;
+    bool standard_package = false;
+    std::unordered_set<std::string> standard_imports;
 };
 
 // Contracts supplied by separately compiled KIR packages.
@@ -70,8 +70,19 @@ struct ProbeArgument {
 
 struct EphemeralProbeOptions {
     std::string symbol;
-    const build::EphemeralProbeSpec* spec;
+    enum class Op { field, integer, boolean, eq, ne, lt, le, gt, ge, logical_and, logical_or, logical_not };
+    struct Node { Op op; std::size_t left; std::size_t right; int64_t value; std::string field; };
+    std::vector<Node> predicate;
+    std::vector<std::string> capture;
+    unsigned max_hits;
     std::unordered_map<std::string, ProbeArgument> arguments;
+};
+
+struct WasmTraceFunction {
+    struct Call { uint32_t callee; uint32_t line; };
+    std::string name;
+    uint64_t raw_bytes = 0;
+    std::vector<Call> calls;
 };
 
 struct CodegenOptions {
@@ -99,10 +110,7 @@ struct CodegenOptions {
     bool wasm_debug = false;
     const KirModuleContracts* contracts = nullptr;
     ReleaseSymbols release_symbols = ReleaseSymbols::None;
-    // Optional workspace and package mappings for line-table source paths.
-    // Unmapped absolute sources are named by their basename.
-    const build::PathVirtualizer* path_virtualizer = nullptr;
-    build::WasmTraceSymbols* wasm_trace = nullptr;
+    std::vector<WasmTraceFunction>* wasm_trace = nullptr;
     bool instrument_wasm_trace = false;
     std::vector<CoroFrameEvidence>* coro_frame_evidence = nullptr;
     const EphemeralProbeOptions* ephemeral_probe = nullptr;
@@ -122,7 +130,7 @@ struct CodegenTimings {
                                                std::string& error);
 void append_wasm_runtime_libraries(std::string_view target_triple, std::vector<std::string>& libraries);
 [[nodiscard]] std::optional<uint64_t> measure_gzip_size(std::string_view bytes);
-[[nodiscard]] bool measure_wasm_trace_functions(const std::string& object, build::WasmTraceSymbols& symbols,
+[[nodiscard]] bool measure_wasm_trace_functions(const std::string& object, std::vector<WasmTraceFunction>& symbols,
                                                  std::string& error);
 [[nodiscard]] bool infer_wasm_chunk_effects(const ir::IrModule& program, std::string_view target,
                                           KirModuleContracts& contracts, std::string& error);

@@ -2,7 +2,6 @@
 
 #include "keel/common/source.hpp"
 
-#include <ostream>
 #include <string>
 #include <vector>
 
@@ -48,9 +47,6 @@ public:
     [[nodiscard]] bool has_errors() const noexcept { return error_count_ > 0; }
     [[nodiscard]] size_t error_count() const noexcept { return error_count_; }
     [[nodiscard]] const std::vector<Diagnostic>& diagnostics() const noexcept { return diags_; }
-
-    void emit_human(const SourceFile& src, std::ostream& out) const;
-    void emit_json(const SourceFile& src, std::ostream& out) const;
 
 private:
     std::vector<Diagnostic> diags_;

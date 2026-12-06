@@ -19,6 +19,11 @@ int64_t keel_rt_host_file_size(const char *path);
 int keel_rt_host_executable_access(const char *path);
 int keel_rt_host_copy_executable(const char *source, const char *destination);
 int keel_rt_host_seal_file(const char *path);
+int keel_rt_host_seal_cache_file(const char *path);
+int keel_rt_host_copy_file_mode(const char *source, const char *destination);
+/* The parent must exist. Zero denotes failure. */
+int64_t keel_rt_host_lock_file(const char *path);
+void keel_rt_host_unlock_file(int64_t lock);
 
 /* Directory cursor and entry kinds (stable across host platforms). */
 enum {

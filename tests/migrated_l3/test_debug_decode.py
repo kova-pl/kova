@@ -6,7 +6,7 @@ Standalone:
 Assertion map (native -> Python):
   parse_report(40-52)                       -> report() used by all decode tests
   test_v1(62-83)                            -> test_v1_legacy_packet
-  test_invalid_packets(85-108)              -> test_invalid_packets_and_null_abi
+  test_invalid_packets(85-108)              -> test_invalid_and_unreadable_packets
   TestDirectory(111-126)                    -> class probe dir + per-case TemporaryDirectory
   nested_kir_for_sources/nested_kir(128-154)-> NESTED_KIR + kir()
   test_external_source_paths(156-181)       -> test_external_source_paths
@@ -95,23 +95,12 @@ ENDFN
 
 PROBE = '''extern "c" fn keel_argv(index: i64) -> String
 extern "c" fn keel_read_file(path: String) -> String
-extern "c" fn keel_debug_decode_packet_json(packet: String, symbols: String) -> String
-extern "c" fn keel_debug_decode_packet_json_null_abi(packet: *u8, symbols: *u8) -> String
 extern "c" fn keel_backend_link_kir_ex(kir: String, output: String, obj: String, opt: i64, self_link: i64, libraries: String, verify: i64, retain: i64) -> i64
 extern "c" fn keel_backend_link_kir_with_symbols(kir: String, output: String, obj: String, opt: i64, self_link: i64, libraries: String, verify: i64, retain: i64, release_symbols: i64) -> i64
 extern "c" fn keel_backend_inspect_kir_target(kir: String, opt: i64, llvm: i64, graph: String, header: String, dump: i64, target: String, debug: i64) -> i64
 
 fn main() -> i64 {
     let mode = unsafe { keel_argv(1) }
-    if mode == "null" {
-        let null_pointer = unsafe { ptr.from_addr[*u8](0) }
-        println(unsafe { keel_debug_decode_packet_json_null_abi(null_pointer, null_pointer) })
-        return 0
-    }
-    if mode == "decode" {
-        println(unsafe { keel_debug_decode_packet_json(unsafe { keel_argv(2) }, unsafe { keel_argv(3) }) })
-        return 0
-    }
     if mode == "inspect" {
         return unsafe { keel_backend_inspect_kir_target(unsafe { keel_read_file(unsafe { keel_argv(2) }) }, 3, 1, "", "", 0, "", 0) }
     }
@@ -127,14 +116,6 @@ fn main() -> i64 {
     return 2
 }
 '''
-
-SHIM = '''#include <stdint.h>
-extern const char* keel_debug_decode_packet_json(const char*, const char*);
-const char* keel_debug_decode_packet_json_null_abi(const uint8_t* packet, const uint8_t* symbols) {
-    return keel_debug_decode_packet_json((const char*)packet, (const char*)symbols);
-}
-'''
-
 
 def crc(data: bytes, offset: int) -> bytes:
     out = bytearray(data)
@@ -226,21 +207,9 @@ class DebugDecodeMigrationTests(unittest.TestCase):
             src.write_text(PROBE, encoding="utf-8")
             env = {k: v for k, v in os.environ.items() if k != "KEEL_CRASH_OUT"}
             env["KEEL_BACKEND_RSP"] = str(cls.backend_rsp)
-            clang = shutil.which("clang")
-            if clang is None:
-                raise RuntimeError("clang is required to build the null-argument C ABI shim")
-            shim = Path(cls.suite.name) / "null_shim.c"
-            shim.write_text(SHIM, encoding="utf-8")
-            shim_obj = Path(cls.suite.name) / "null_shim.o"
-            compiled = subprocess.run(
-                [clang, "-c", str(shim), "-o", str(shim_obj)],
-                capture_output=True, text=True, timeout=120, env=env,
-            )
-            if compiled.returncode != 0:
-                raise RuntimeError("could not build null-argument ABI shim:\n" + compiled.stdout + compiled.stderr)
             result = subprocess.run(
                 [str(cls.compiler), "build", str(src), "--self-link", "--opt=2",
-                 f"--link-lib={shim_obj}", "-o", str(cls.probe)],
+                 "-o", str(cls.probe)],
                 capture_output=True, text=True, timeout=300, env=env,
             )
             if result.returncode != 0:
@@ -331,9 +300,9 @@ class DebugDecodeMigrationTests(unittest.TestCase):
         self.assertEqual(value["frames"][0]["inline_chain"], [])
         self.assertEqual(self.missing(value), ["build_id_missing"])
 
-    def test_invalid_packets_and_null_abi(self):
+    def test_invalid_and_unreadable_packets(self):
         # test_debug_decode.cpp:85-108. Invalid packets are deterministic and
-        # preserve their specific reason/kind; null is a separate C ABI check.
+        # preserve their specific reason and kind.
         valid = v2_packet()
         corrupt = bytearray(valid)
         corrupt[112] ^= 1
@@ -348,22 +317,11 @@ class DebugDecodeMigrationTests(unittest.TestCase):
             text = self.decode(path, self.work)
             value = self.report(text, "unavailable", kind)
             self.assertEqual(value.get("reason"), reason, text)
-            self.need_probe()
-            self.assertEqual(text, self.probe_call("decode", path, self.work).strip())
             self.assertEqual(text, self.decode(path, self.work))
-        self.need_probe()
-        text = self.probe_call("null").strip()
+        text = self.decode(self.work / "missing.kcp", self.work)
         self.report(text, "unavailable", "unknown")
         self.assertEqual(json.loads(text)["reason"], "packet_unreadable")
         self.assertEqual(self.missing(json.loads(text)), ["packet_unreadable"])
-
-    def probe_call(self, mode, *args, env=None, timeout=180):
-        result = subprocess.run(
-            [str(self.probe), mode, *map(str, args)], capture_output=True, text=True,
-            timeout=timeout, env=env or os.environ.copy(),
-        )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        return result.stdout
 
     def test_release_metadata(self):
         # test_debug_decode.cpp:184-217 plus main:409-417 object parity.
