@@ -3,84 +3,53 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-    echo 'Usage: publish_dist.sh [--check|--check-legacy] <owner/repo> <stable|preview> <version> <source-commit> <artifact-dir>'
+    echo 'Usage: publish_dist.sh [--check|--check-legacy] [--legacy-bundle] <owner/repo> <stable|preview> <version> <source-commit> <artifact-dir>'
 }
 
 if [[ ${1-} == -h || ${1-} == --help ]]; then
     usage
     cat <<'EOF'
 
-The artifact directory contains the three package archives for exactly one
-version and a merged SHA256SUMS.txt. The publisher verifies each archive
-with verify_bootstrap_release.sh --check-package before making a release
-public. The merged list has one line per archive, sorted by basename, with
-a lowercase 64-digit SHA-256, two ASCII spaces, the basename and LF.
+The artifact directory contains one Kova archive for each of the four
+supported hosts and a merged SHA256SUMS.txt. The publisher validates the
+archive set, checksum parity, relocatable toolchain layout, and the archive-root
+kova/kova.exe executable required by setup-kova before writing manifest.json.
 
-Stable tags are vX.Y.Z. Preview tags are vX.Y.Z-preview.N, where N is a
-positive decimal build number unique and increasing across previews in the
-distribution repository. Version components and N have no leading zeros.
-The source commit is the 40-character lowercase hexadecimal Git commit ID
-from the source repo. Set KEEL_SOURCE_ROOT to make the local preflight also
-require that checkout's HEAD to equal the supplied source commit.
-The release tag and manifest version use the same exact string, including v.
+SHA256SUMS.txt has one sorted record per archive:
+  <lowercase SHA-256><two ASCII spaces><archive basename><LF>
 
-Public assets live at GitHub Releases for the specified distribution repo.
-For tag <version>, the names are keel-<version>-<platform>.<extension>:
-  linux-x86_64     tar.gz
-  macos-arm64      tar.gz
-  windows-x86_64   zip
-SHA256SUMS.txt and manifest.json are assets on that same tag.
+Stable versions are vX.Y.Z. Preview versions are vX.Y.Z-preview.N. The
+version argument may also use the release/vX.Y.Z tag spelling; it is
+normalized to the semantic vX.Y.Z version and preserves release/vX.Y.Z as
+the manifest tag. Set RELEASE_TAG (or KOVA_RELEASE_TAG/KEEL_RELEASE_TAG) to
+override the exact Git tag explicitly.
 
-manifest.json is a UTF-8 JSON object with these required fields:
-  schema_version  integer 1
-  channel         string "stable" or "preview"
-  version         exact release tag
-  source_commit   full lowercase Git SHA of the packaged source
+The four archive names and canonical Kova target identifiers are:
+  kova-v<version>-linux-aarch64.tar.gz    linux-aarch64
+  kova-v<version>-linux-x86_64.tar.gz     linux-x86_64
+  kova-v<version>-macos-arm64.tar.gz      macos-arm64
+  kova-v<version>-windows-x86_64.zip      windows-x86_64
+
+manifest.json is UTF-8 JSON with schema_version 1 and these required fields:
+  version         semantic release version, including the v prefix
+  release_tag     exact Git tag, either vX.Y.Z or release/vX.Y.Z
+  source_commit   full lowercase Git commit ID
   published_at    UTC timestamp in YYYY-MM-DDTHH:MM:SSZ form
-  artifacts       object keyed by the three platform identifiers above
-Each artifact value has the string fields filename (asset basename) and
-sha256 (digest equal to its SHA256SUMS.txt record). Asset URLs are derived
-from the distribution repo, tag and basename. Consumers of either JSON
-file reject unsupported schema versions and ignore unknown fields in v1.
+  channel         "stable" or "preview"
+  repository      distribution repository in owner/name form
+  artifacts       object keyed by the four canonical target identifiers
 
-Any existing stable tag or release is a conflict, even for identical bytes.
-Preview releases are also immutable once public. An identical preview
-may be retried to repair its index entry, but different assets for the
-same version are a conflict. Upload and verify all assets before exposing
-the release. Mark previews as GitHub prereleases. A failed publication
-must not replace any existing assets.
+Each artifact contains filename, target, sha256, size and url. The format
+follows the setup-kova manifest contract: schema_version 1, a concrete
+version, and archive names of kova-v<version>-<target>.<extension>. Unknown
+top-level fields are ignored by setup-kova.
 
-preview/index.json on the distribution repo's default branch is UTF-8 JSON:
-  {"schema_version":1,"latest":null,"versions":[]}
-Only public, complete previews may appear in versions. Store each exact tag
-once in descending numeric build-number order. Set latest to the first tag,
-or null when empty. After a preview is public, update the index atomically,
-preserving previously indexed tags. A failed index update leaves the previous
-index intact and the exact tag usable. Stable releases never update the index.
-A consumer using the index for discovery must resolve latest to an exact tag
-before fetching assets. A missing, empty or malformed index fails discovery.
-Exact tag requests work independently and never fall back to another version.
-
-The current POSIX installer already accepts an exact tag via --version or
-KEEL_VERSION and the distribution repo via KEEL_REPO. It keeps its existing
-default repo and pinned version. On macOS arm64 and Linux x86_64, it
-downloads the named archive and SHA256SUMS.txt, verifies the selected
-digest before extraction, then installs keelc, lib/ and std/ into the
-selected prefix. Missing assets or a bad digest fail before installation.
-This path does not require manifest.json or the preview index.
-The existing source-repository release workflow remains a legacy path.
-The immutability and index rules apply to the public distribution repo.
-
-Pass --check before the positional arguments for local-only verification.
-It validates the exact asset set, merged checksums and source commit, then
-atomically writes manifest.json beside the assets and exits 0 without network
-access. Pass --check-legacy for the legacy source-repository workflow, which
-also accepts the packager version grammar with -rc.N or build metadata; the
-distribution channels retain their stricter tag forms. A plain publish request
-performs the same local preflight but exits 1 because remote distribution
-publishing is not implemented in this round.
-Invalid arguments exit 2. Invalid artifacts, conflicts and publication or
-index update failures exit 1.
+Pass --check to validate locally and write manifest.json beside the assets.
+--check-legacy additionally accepts the historical packager version grammar
+with -rc.N or build metadata. Add --legacy-bundle to verify the keel-v*
+archives and write metadata for local legacy installers. Plain publication
+exits 1 after the same local preflight; release.yml uploads the Kova assets.
+Invalid arguments exit 2. Invalid artifacts or metadata exit 1.
 EOF
     exit 0
 fi
@@ -91,35 +60,82 @@ case "${1-}" in
     --check) check_only=1; shift ;;
     --check-legacy) check_only=1; legacy_version=1; shift ;;
 esac
+branding=kova
+if [[ ${1-} == --legacy-bundle ]]; then
+    branding=keel
+    shift
+fi
 
 if [[ $# -ne 5 ]]; then
     usage >&2
     exit 2
 fi
 
+repository=$1
+channel=$2
+version=$3
+version_argument=$3
+version=${version#release/}
+version=v${version#v}
+source_commit=$4
+[[ -d "$5" ]] || { echo "error: artifact directory does not exist: $5" >&2; exit 1; }
+artifact_dir=$(cd -- "$5" && pwd -P)
+
 component='(0|[1-9][0-9]*)'
-version_pattern="v$component\\.$component\\.$component"
-case "$2" in
-    stable) ;;
-    preview) version_pattern+='-preview\.[1-9][0-9]*' ;;
+stable_pattern="v$component\\.$component\\.$component"
+preview_pattern="$stable_pattern-preview\\.[1-9][0-9]*"
+legacy_pattern='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
+case "$channel" in
+    stable) version_pattern=$stable_pattern ;;
+    preview) version_pattern=$preview_pattern ;;
     *) usage >&2; exit 2 ;;
 esac
 if (( legacy_version )); then
-    [[ "$2" == stable ]] || { usage >&2; exit 2; }
-    version_pattern='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
-fi
-if [[ ! "$1" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$ ||
-      ! "$3" =~ ^$version_pattern$ || ! "$4" =~ ^[a-f0-9]{40}$ ]]; then
-    echo 'error: invalid distribution repository, channel version or source commit' >&2
+    case "$channel" in
+        stable)
+            if [[ ! "$version" =~ ^$legacy_pattern$ ]]; then
+                echo "error: invalid legacy release version: $version" >&2
+                exit 2
+            fi
+            ;;
+        *)
+            usage >&2
+            exit 2
+            ;;
+    esac
+elif [[ ! "$version" =~ ^$version_pattern$ ]]; then
+    echo "error: invalid release version: $version" >&2
     exit 2
 fi
 
-if [[ ! -d "$5" ]]; then
-    echo "error: artifact directory does not exist: $5" >&2
+if [[ ! "$source_commit" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "error: source commit must be a full lowercase Git SHA" >&2
+    exit 2
+fi
+if [[ ! "$repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+    echo "error: distribution repository must be owner/name" >&2
+    exit 2
+fi
+
+release_tag=${KOVA_RELEASE_TAG:-${KEEL_RELEASE_TAG:-${RELEASE_TAG:-}}}
+if [[ -z "$release_tag" ]]; then
+    if [[ "$version_argument" == release/* ]]; then
+        release_tag=release/$version
+    else
+        release_tag=$version
+    fi
+fi
+tag_version=${release_tag#release/}
+tag_version=v${tag_version#v}
+if [[ "$tag_version" != "$version" ]]; then
+    echo "error: release tag $release_tag does not identify version $version" >&2
+    exit 1
+fi
+if [[ "$release_tag" != "$version" && "$release_tag" != "release/$version" ]]; then
+    echo "error: release tag must be $version or release/$version" >&2
     exit 1
 fi
 
-artifact_dir=$(cd -- "$5" && pwd -P)
 checksums="$artifact_dir/SHA256SUMS.txt"
 [[ -f "$checksums" && ! -L "$checksums" ]] ||
     { echo "error: checksum manifest not found: $checksums" >&2; exit 1; }
@@ -136,38 +152,47 @@ fi
 manifest_tmp=$(mktemp "$artifact_dir/.manifest.XXXXXXXX")
 trap 'rm -f -- "$manifest_tmp"' EXIT
 
-"${python[@]}" - "$2" "$3" "$4" "$artifact_dir" "$checksums" "$manifest_tmp" <<'PY'
+"${python[@]}" - "$channel" "$version" "$release_tag" "$source_commit" "$repository" \
+    "$artifact_dir" "$checksums" "$manifest_tmp" "$branding" <<'PY'
 import hashlib
 from datetime import datetime, timezone
+import gzip
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import sys
+import tarfile
+import zipfile
+import zlib
 
 
 def report_error(kind, error, traceback):
-    if issubclass(kind, (OSError, ValueError, OverflowError)):
+    if issubclass(kind, (OSError, ValueError, OverflowError, EOFError,
+                         tarfile.TarError, zipfile.BadZipFile, zlib.error)):
         sys.exit(f"error: {error}")
     sys.__excepthook__(kind, error, traceback)
 
 
 sys.excepthook = report_error
 
-channel, version, source_commit, artifact_text, checksums_text, manifest_text = sys.argv[1:]
+channel, version, release_tag, source_commit, repository, artifact_text, \
+    checksums_text, manifest_text, branding = sys.argv[1:]
 artifact_dir = Path(artifact_text)
 checksums = Path(checksums_text)
 manifest = Path(manifest_text)
+version_number = version[1:] if version.startswith("v") else version
 
-platforms = {
-    "linux-x86_64": "tar.gz",
-    "macos-arm64": "tar.gz",
-    "windows-x86_64": "zip",
+targets = {
+    "linux-aarch64": ("tar.gz", "aarch64-unknown-linux-gnu"),
+    "linux-x86_64": ("tar.gz", "x86_64-unknown-linux-gnu"),
+    "macos-arm64": ("tar.gz", "aarch64-apple-darwin"),
+    "windows-x86_64": ("zip", "x86_64-pc-windows-msvc"),
 }
 expected = {
-    f"keel-{version}-{platform}.{extension}": platform
-    for platform, extension in platforms.items()
+    f"{branding}-v{version_number}-{target}.{extension}": target
+    for target, (extension, _) in targets.items()
 }
 
 
@@ -199,19 +224,207 @@ if list(records) != sorted(records):
 
 archives = sorted(
     path.name for path in artifact_dir.iterdir()
-    if path.is_file() and re.fullmatch(r"keel-.+\.(?:tar\.gz|zip)", path.name)
+    if path.is_file() and path.name.endswith((".tar.gz", ".zip"))
 )
 if archives != sorted(expected):
     raise ValueError(f"artifact asset set mismatch: expected={sorted(expected)} found={archives}")
 
-for name, platform in expected.items():
+
+def normalized_member(name):
+    while name.startswith("./"):
+        name = name[2:]
+    if name == "":
+        return None
+    if "\\" in name or name.startswith("/"):
+        raise ValueError(f"invalid archive path: {name!r}")
+    parts = PurePosixPath(name.rstrip("/")).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"invalid archive path: {name!r}")
+    return parts
+
+
+def is_apple_double(target, parts):
+    return target == "macos-arm64" and parts[-1].startswith("._")
+
+
+def verify_tar_stream(path, encoding, errors):
+    try:
+        with gzip.open(path, "rb") as stream:
+            zero_blocks = 0
+            while zero_blocks < 2:
+                header = stream.read(512)
+                if len(header) != 512:
+                    raise ValueError("truncated tar header")
+                if header == b"\0" * 512:
+                    zero_blocks += 1
+                    continue
+                if zero_blocks:
+                    raise ValueError("tar member follows end-of-archive marker")
+                try:
+                    member = tarfile.TarInfo.frombuf(header, encoding, errors)
+                except tarfile.TarError as error:
+                    raise ValueError(f"invalid tar header: {error}") from error
+                remaining = (member.size + 511) // 512 * 512
+                while remaining:
+                    chunk = stream.read(min(remaining, 1024 * 1024))
+                    if not chunk:
+                        raise ValueError(
+                            f"truncated tar member data: {member.name!r}"
+                        )
+                    remaining -= len(chunk)
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                if chunk.strip(b"\0"):
+                    raise ValueError(
+                        "non-zero data follows tar end-of-archive marker"
+                    )
+    except (OSError, EOFError, tarfile.TarError, zlib.error) as error:
+        raise ValueError(f"could not validate compressed tar stream: {error}") from error
+
+
+def validate_archive(path, target, extension):
+    root = path.name[: -len(f".{extension}")]
+    suffix = ".exe" if extension == "zip" else ""
+    root_executable = f"kova{suffix}"
+    compilers = [f"{root}/bin/{compiler}{suffix}" for compiler in ("kova", "keelc")]
+    native_libraries = ("libkeel_rt.a", "libkeel_crypto_rt.a")
+
+    files = {}
+    directories = set()
+    duplicate_check = set()
+    if extension == "zip":
+        package = zipfile.ZipFile(path)
+        entries = None
+    else:
+        package = tarfile.open(path, "r:gz")
+        verify_tar_stream(path, package.encoding, package.errors)
+        entries = package.getmembers()
+
+    with package:
+        if entries is None:
+            for item in package.infolist():
+                parts = normalized_member(item.filename)
+                if parts is None:
+                    continue
+                name = "/".join(parts)
+                if name in duplicate_check:
+                    raise ValueError(f"duplicate archive member: {item.filename!r}")
+                duplicate_check.add(name)
+                if is_apple_double(target, parts):
+                    continue
+                mode = item.external_attr >> 16
+                if item.is_dir():
+                    directories.add(name)
+                    continue
+                if mode and (mode & 0o170000) not in (0, 0o100000):
+                    raise ValueError(f"unsupported archive member type: {item.filename!r}")
+                if item.filename.endswith("/"):
+                    raise ValueError(f"archive member path is not a file: {item.filename!r}")
+                files[name] = ("zip", item)
+            try:
+                bad_member = package.testzip()
+            except (OSError, EOFError, RuntimeError, NotImplementedError,
+                    zipfile.BadZipFile, zlib.error) as error:
+                raise ValueError(f"could not read ZIP payload: {error}") from error
+            if bad_member is not None:
+                raise ValueError(f"ZIP member failed data or CRC check: {bad_member!r}")
+        else:
+            for item in entries:
+                parts = normalized_member(item.name)
+                if parts is None:
+                    continue
+                name = "/".join(parts)
+                if name in duplicate_check:
+                    raise ValueError(f"duplicate archive member: {item.name!r}")
+                duplicate_check.add(name)
+                if is_apple_double(target, parts):
+                    continue
+                if item.isdir():
+                    directories.add(name)
+                    continue
+                if not item.isfile():
+                    raise ValueError(f"unsupported archive member type: {item.name!r}")
+                files[name] = ("tar", item)
+
+        for name in directories:
+            if PurePosixPath(name).parts[0] != root:
+                raise ValueError(f"archive directory is outside {root}/: {name!r}")
+
+        root_libraries = set()
+        for name in files:
+            parts = PurePosixPath(name).parts
+            if parts[0] != root:
+                if branding == "kova" and len(parts) == 1:
+                    if name == root_executable:
+                        continue
+                    if name in native_libraries or (
+                        name.endswith((".a", ".dylib")) and f"{root}/lib/{name}" in files
+                    ):
+                        root_libraries.add(name)
+                        continue
+                raise ValueError(f"archive member is outside {root}/ or the archive root: {name!r}")
+            for index in range(1, len(parts) - 1):
+                ancestor = "/".join(parts[: index + 1])
+                if ancestor in files:
+                    raise ValueError(f"archive member {name!r} has a regular file ancestor")
+
+        required = {
+            *compilers,
+            *(f"{root}/lib/{library}" for library in native_libraries),
+            f"{root}/README.md",
+            f"{root}/LICENSE",
+        }
+        missing = sorted(required - files.keys())
+        if missing:
+            raise ValueError(f"archive is missing required files: {missing}")
+        if branding == "kova":
+            if root_executable not in files:
+                raise ValueError(f"archive is missing the root {root_executable} executable")
+            compilers.append(root_executable)
+            missing = sorted(set(native_libraries) - root_libraries)
+            if missing:
+                raise ValueError(f"archive root is missing required libraries: {missing}")
+        if extension != "zip":
+            for compiler in compilers:
+                if not files[compiler][1].mode & 0o111:
+                    raise ValueError(f"archive compiler lacks execute bits: {compiler}")
+        for directory in ("std", "include"):
+            prefix = f"{root}/{directory}/"
+            if not any(name.startswith(prefix) for name in files):
+                raise ValueError(f"archive is missing {root}/{directory}/")
+
+        def digest_member(entry):
+            kind, member = entry
+            if kind == "zip":
+                with package.open(member) as stream:
+                    digest = hashlib.sha256()
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                    return digest.hexdigest()
+            stream = package.extractfile(member)
+            if stream is None:
+                raise ValueError(f"could not read archive member: {member.name!r}")
+            with stream:
+                digest = hashlib.sha256()
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                return digest.hexdigest()
+
+        if len({digest_member(files[compiler]) for compiler in compilers}) != 1:
+            raise ValueError(f"archive compiler copies must contain identical bytes: {compilers}")
+        if branding == "kova":
+            for library in native_libraries:
+                if digest_member(files[library]) != digest_member(files[f"{root}/lib/{library}"]):
+                    raise ValueError(f"archive-root {library} differs from the nested library")
+
+
+for name, target in expected.items():
     path = artifact_dir / name
     if path.is_symlink() or not path.is_file():
         raise ValueError(f"missing regular archive: {name}")
     if sha256(path) != records[name]:
         raise ValueError(f"SHA-256 mismatch for {name}")
-    if not name.endswith(f"-{platform}.{platforms[platform]}"):
-        raise ValueError(f"archive does not match platform {platform}: {name}")
+    extension, _ = targets[target]
+    validate_archive(path, target, extension)
 
 source_root = os.environ.get("KEEL_SOURCE_ROOT")
 if source_root:
@@ -223,9 +436,7 @@ if source_root:
     except (OSError, subprocess.CalledProcessError) as error:
         raise ValueError(f"could not resolve source commit from {source_root}: {error}") from error
     if actual != source_commit:
-        raise ValueError(
-            f"source commit mismatch: manifest={source_commit} checkout={actual}"
-        )
+        raise ValueError(f"source commit mismatch: manifest={source_commit} checkout={actual}")
 
 epoch = os.environ.get("SOURCE_DATE_EPOCH")
 if epoch is None:
@@ -239,43 +450,36 @@ document = {
     "schema_version": 1,
     "channel": channel,
     "version": version,
+    "release_tag": release_tag,
     "source_commit": source_commit,
     "published_at": published_at.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "repository": repository,
     "artifacts": {
-        platform: {"filename": name, "sha256": records[name]}
-        for name, platform in sorted(expected.items(), key=lambda item: item[1])
+        target: {
+            "filename": name,
+            "target": target,
+            "sha256": records[name],
+            "size": (artifact_dir / name).stat().st_size,
+        }
+        for name, target in sorted(expected.items(), key=lambda item: item[1])
     },
 }
+if branding == "kova":
+    for artifact in document["artifacts"].values():
+        artifact["url"] = (
+            f"https://github.com/{repository}/releases/download/{release_tag}/{artifact['filename']}"
+        )
 
 with manifest.open("w", encoding="utf-8", newline="\n") as stream:
     json.dump(document, stream, ensure_ascii=False, indent=2, sort_keys=True)
     stream.write("\n")
 PY
 
-for platform in linux-x86_64 macos-arm64 windows-x86_64; do
-    case "$platform" in
-        linux-x86_64|macos-arm64) extension=tar.gz ;;
-        windows-x86_64) extension=zip ;;
-    esac
-    "$(dirname -- "${BASH_SOURCE[0]}")/verify_bootstrap_release.sh" \
-        --check-package "$artifact_dir/keel-$3-$platform.$extension" "$checksums"
-done
-
 if (( ! check_only )); then
-    echo 'error: public distribution publishing is not implemented' >&2
+    echo 'error: public distribution publishing is not implemented; release.yml uploads the verified bundle' >&2
     exit 1
 fi
 
-"${python[@]}" - "$manifest_tmp" "$artifact_dir/manifest.json" <<'PY'
-import os
-import sys
-
-
-temporary, destination = sys.argv[1:]
-try:
-    os.replace(temporary, destination)
-except OSError as error:
-    sys.exit(f"error: could not install manifest: {error}")
-PY
+mv -- "$manifest_tmp" "$artifact_dir/manifest.json"
 trap - EXIT
 printf 'Verified local release bundle: %s\n' "$artifact_dir/manifest.json"
