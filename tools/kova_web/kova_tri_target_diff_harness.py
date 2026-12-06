@@ -430,21 +430,17 @@ const errVal = esmRt.Err("bad_input");
 
 // Domain 6: KOV-697 cancel LIFO defer cleanup & SingleWriter late-write suppression
 const cleanupLog = [];
-const scope = new asyncRt.AsyncExitScope();
-scope.deferCleanup(() => cleanupLog.push("first"));
-scope.deferCleanup(() => cleanupLog.push("second"));
 const box = new asyncRt.SingleWriterBox({{ count: 1 }});
-let lateWriteBlocked = false;
-try {{
-  await box.withMut(scope, async (draft) => {{
+const structuredOutcome = await asyncRt.runStructuredAsync({{}}, async (scope) => {{
+  scope.defer(() => cleanupLog.push("first"));
+  scope.defer(() => cleanupLog.push("second"));
+  return box.withMut(scope, async (draft) => {{
     draft.count = 999;
-    scope.cancel("user_nav_abort");
+    scope.cancel("CancelledAbort", "user_nav_abort");
     return draft;
   }});
-}} catch (e) {{
-  lateWriteBlocked = e.exitKind === "CancelledAbort";
-}}
-await scope.close();
+}});
+const lateWriteBlocked = structuredOutcome.exitKind === "CancelledAbort" && structuredOutcome.suppressedLateWrites === 1;
 
 // Domain 7: KOV-698 generation handle table use-after-dispose trap
 const hTable = new abiBridge.GenerationHandleTable(7);
