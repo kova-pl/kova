@@ -1167,11 +1167,14 @@ const char* keel_path_join(const char* a, const char* b) {
 const char* keel_path_realpath(const char* path) {
     if (!path || !*path) return "";
 #if defined(_WIN32)
-    return keel_rt_host_realpath(path);
+    const char* resolved = keel_rt_host_realpath(path);
+    if (!*resolved || !keel_mem_has_scoped_arena()) return resolved;
+    // This legacy entry returns caller-owned storage even in a scoped arena.
+    char* result = keel_path_copy(resolved, strlen(resolved));
 #else
     char* result = realpath(path, NULL);
-    return result ? result : "";
 #endif
+    return result ? result : "";
 }
 
 const char* keel_make_temp_dir(const char* prefix) {
