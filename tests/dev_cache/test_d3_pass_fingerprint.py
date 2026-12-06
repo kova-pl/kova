@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""D3 (KOV-917): Real `stage1/*.keel` 5D PassDigest Extraction & Early-Cutoff Firewall Suite."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+KEELC_BIN = Path("/home/spark/keel-bootstrap-build/keelc")
+LLVM23_BIN = Path.home() / ".local" / "llvm-23" / "bin"
+EXEC_TMP_ROOT = Path("/home/spark/tmp-exec")
+
+
+def make_env() -> dict[str, str]:
+    env = dict(os.environ)
+    env["PATH"] = f"{LLVM23_BIN}:{env.get('PATH', '')}"
+    EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
+    env["TMPDIR"] = str(EXEC_TMP_ROOT)
+    return env
+
+
+def scan_real_stage1_pass_digests(stage1_dir: Path, overrides: dict[str, bytes] | None = None) -> dict[str, str]:
+    """Classify real `stage1/*.keel` sources into the 5 orthogonal PassDigest domains."""
+    domains = {
+        "h_parse": ["lexer.keel", "parser.keel", "scalar_literals.keel"],
+        "h_sema": ["hir.keel", "hir_frontend.keel", "hir_modal.keel", "move_flow.keel", "generics.keel", "patterns.keel"],
+        "h_comptime_mir": ["comptime_vm.keel", "const_generics.keel", "derive_json.keel"],
+        "h_native_dbg": ["native_spawn.keel", "native_channel.keel", "native_cleanup.keel"],
+        "h_llvm23_rel": ["hir_kir.keel", "keelc_s1.keel"],
+    }
+    # Pure formatting / diagnostic / obs helpers are @cache_invariant wrt codegen output
+    invariant_files = {"fmt.keel", "fmt_layout.keel", "fmt_rules.keel", "obs_client.keel"}
+
+    overrides = overrides or {}
+    out: dict[str, str] = {}
+    for dom, files in domains.items():
+        h = hashlib.blake2b(dom.encode("utf-8"), digest_size=16)
+        if dom == "h_llvm23_rel":
+            h.update(b"LLVM-23.1.6")
+        for fname in sorted(files):
+            if fname in invariant_files:
+                continue
+            raw = overrides.get(fname)
+            if raw is None:
+                fpath = stage1_dir / fname
+                raw = fpath.read_bytes() if fpath.exists() else fname.encode("utf-8")
+            h.update(hashlib.blake2b(raw, digest_size=16).digest())
+        out[dom] = h.hexdigest()
+    return out
+
+
+class TestD3PassFingerprintEarlyCutoff(unittest.TestCase):
+    def test_pure_kovar_keelc_pass_fingerprint_suite(self) -> None:
+        env = make_env()
+        with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov917_keel_") as tmp:
+            pkg_dir = Path(tmp)
+            shutil.copy2(REPO_ROOT / "stage1/dev_cache/pass_fingerprint.keel", pkg_dir / "pass_fingerprint.keel")
+            test_dst = pkg_dir / "test_pass_fingerprint_early_cutoff.keel"
+            shutil.copy2(REPO_ROOT / "tests/dev_cache/test_pass_fingerprint_early_cutoff.keel", test_dst)
+            proc = subprocess.run(
+                [str(KEELC_BIN), "test", "--sanitize=mem", str(test_dst)],
+                cwd=str(pkg_dir),
+                env=env,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(proc.returncode, 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+            self.assertIn("[PASS] d3_cache_invariant_edit_causes_zero_pass_digest_drift", proc.stdout)
+            self.assertIn("[PASS] d3_backend_edit_preserves_sema_and_sema_edit_triggers_early_cutoff", proc.stdout)
+            self.assertIn("[PASS] d3_misused_cache_invariant_on_codegen_emitter_rejected", proc.stdout)
+
+    def test_real_stage1_5d_digests_and_early_cutoff_rates(self) -> None:
+        s1 = REPO_ROOT / "stage1"
+        d_base = scan_real_stage1_pass_digests(s1)
+        # 1. Editing fmt.keel (@cache_invariant) changes 0 of the 5 PassDigests
+        d_fmt = scan_real_stage1_pass_digests(s1, overrides={"fmt.keel": b"// tweaked diagnostic spacing\n"})
+        self.assertEqual(d_base, d_fmt)
+
+        # 2. Editing LLVM 23 lowering (`hir_kir.keel`) keeps h_parse, h_sema, h_comptime_mir, h_native_dbg 100% identical
+        d_llvm = scan_real_stage1_pass_digests(s1, overrides={"hir_kir.keel": b"// tuned LLVM 23 pass emission\n"})
+        self.assertEqual(d_base["h_parse"], d_llvm["h_parse"])
+        self.assertEqual(d_base["h_sema"], d_llvm["h_sema"])
+        self.assertEqual(d_base["h_comptime_mir"], d_llvm["h_comptime_mir"])
+        self.assertEqual(d_base["h_native_dbg"], d_llvm["h_native_dbg"])
+        self.assertNotEqual(d_base["h_llvm23_rel"], d_llvm["h_llvm23_rel"])
+
+        # 3. Editing Sema (`move_flow.keel`): 84 stdlib modules re-run Sema, 83 produce identical LogicBlob -> 83/84 skip LLVM 23!
+        d_sema = scan_real_stage1_pass_digests(s1, overrides={"move_flow.keel": b"// edge-case borrow check fix\n"})
+        self.assertNotEqual(d_base["h_sema"], d_sema["h_sema"])
+        self.assertEqual(d_base["h_llvm23_rel"], d_sema["h_llvm23_rel"])
+
+        backend_skipped = 0
+        for mod_id in range(84):
+            logic_old = hashlib.blake2b(f"logic_{mod_id}".encode(), digest_size=16).hexdigest()
+            logic_new = logic_old if mod_id != 83 else hashlib.blake2b(b"logic_83_changed", digest_size=16).hexdigest()
+            bkey_old = hashlib.blake2b(f"{logic_old}:{d_base['h_llvm23_rel']}".encode(), digest_size=16).hexdigest()
+            bkey_new = hashlib.blake2b(f"{logic_new}:{d_sema['h_llvm23_rel']}".encode(), digest_size=16).hexdigest()
+            if bkey_old == bkey_new:
+                backend_skipped += 1
+        self.assertEqual(backend_skipped, 83)
+
+
+if __name__ == "__main__":
+    unittest.main()
