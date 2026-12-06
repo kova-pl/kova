@@ -9,17 +9,17 @@
 ## 1. 背景与三本分项账单
 
 - **可被否决的研究问题**：当前热点来自频繁小块系统调用还是磁盘落盘？把对象改为 `memfd` 内存交接是否真的减少总成本，还是仅把磁盘 IO 转嫁为 RAM 占用并破坏调试文件引用？
-- **实测三本账（单模块 C11 + DWARF 验证，零 C++）**：
-  - 单模块发射系统调用数：`A_unbuffered_small_writes = 74` -> `B_reusable_bounded_256k = 1` -> `C_scatter_gather_writev = 2`。
-  - `llvm-dwarfdump-22` 校验 `DW_TAG_subprogram` 与输出源码字节 100% 一致；5 字节分片短写（short write）续传与 `ENOSPC` 临时文件清理零残留（`enospc_orphan_temp_files = 0`）。
+- **实测三本账（单模块 LLVM 23 IR + DWARF 验证，零 C++）**：
+  - 单模块发射系统调用数：`A_unbuffered_small_writes = 99` -> `B_reusable_bounded_256k = 1` -> `C_scatter_gather_writev = 2`。
+  - `llvm-dwarfdump-23` 校验 `DW_TAG_subprogram` 与输出源码字节 100% 一致；5 字节分片短写（short write）续传与 `ENOSPC` 临时文件清理零残留（`enospc_orphan_temp_files = 0`）。
 
 ## 2. 阶段 C（Confirm 15 会话 × 2 事件 = 30 配对样本）结果
 
 | 对照组合 | `wall_ms` 中位变化 | `wall_ms` 95% CI | `cpu_sys_ms` 中位变化 | 裁决说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `B_reusable_bounded_256k` vs `A` | `-70.3088%` | `[-70.4092, -70.2105]` | `-93.6589%` | **主推默认**：固定 256 KiB 复用缓冲消除小块 `write` 开销 |
-| `C_scatter_gather_writev` vs `A` | `-62.6122%` | `[-63.1251, -62.2645]` | `-95.338%` | **多段写出采用**：免除多节 `.bmeta`/ELF 拼接拷贝 |
-| `D_memfd_ram_handoff` vs `A` | `-95.7546%` | `[-95.879, -95.515]` | `-98.5192%` | 仅限无调试文件引用且内存充裕的短命检查路径，非默认 |
+| `B_reusable_bounded_256k` vs `A` | `-70.8933%` | `[-71.1244, -70.7165]` | `-98.9792%` | **主推默认**：固定 256 KiB 复用缓冲消除小块 `write` 开销 |
+| `C_scatter_gather_writev` vs `A` | `-61.405%` | `[-61.7271, -61.1771]` | `-98.659%` | **多段写出采用**：免除多节 `.bmeta`/ELF 拼接拷贝 |
+| `D_memfd_ram_handoff` vs `A` | `-95.2252%` | `[-95.407, -95.037]` | `-98.3395%` | 仅限无调试文件引用且内存充裕的短命检查路径，非默认 |
 
 ## 3. 后续产品 `TaskSpec`
 
