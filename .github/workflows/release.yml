@@ -157,6 +157,27 @@ jobs:
           ref: ${{ needs.plan.outputs.source-commit }}
           persist-credentials: false
 
+      - &setup-kova
+        name: Install prebuilt Kova
+        id: setup-kova
+        uses: kova-pl/setup-kova@main
+        continue-on-error: true
+        with:
+          version: '0.4.3'
+          token: ${{ github.token }}
+
+      - &prepare-native-kova
+        name: Locate the prebuilt SDK
+        id: prebuilt
+        if: steps.setup-kova.outcome == 'success'
+        continue-on-error: true
+        env:
+          SETUP_KOVA_PATH: ${{ steps.setup-kova.outputs.kova-path }}
+          SETUP_KOVA_VERSION: ${{ steps.setup-kova.outputs.version }}
+          SETUP_KOVA_TARGET: ${{ steps.setup-kova.outputs.target }}
+          SETUP_KOVA_DIGEST: ${{ steps.setup-kova.outputs.digest }}
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/prepare_ci_kova.py
+
       - name: Install build tools and LLVM 23
         run: |
           set -o pipefail
@@ -175,8 +196,12 @@ jobs:
           node-version: '24'
 
       - name: Configure and build
+        env: &prebuilt-build-env
+          PREBUILT_KEELC: ${{ steps.prebuilt.outputs.keelc }}
+          KEEL_STD_DIR: ${{ github.workspace }}/std
         run: |
           cmake --preset linux-x64-release -B "$BUILD_DIR" \
+            -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC" \
             -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
             -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
           cmake --build "$BUILD_DIR"
@@ -187,7 +212,7 @@ jobs:
       - name: Verify public compiler bootstrap fixed point
         run: bash scripts/verify_bootstrap.sh "$BUILD_DIR"
 
-      - name: Verify public Stage-1 conformance against the seed
+      - name: Verify public Stage-1 conformance
         run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
 
       - name: Verify Stage-1 core conformance
@@ -238,6 +263,10 @@ jobs:
           ref: ${{ needs.plan.outputs.source-commit }}
           persist-credentials: false
 
+      - *setup-kova
+
+      - *prepare-native-kova
+
       - name: Install build tools and LLVM
         run: |
           test "$(uname -m)" = arm64
@@ -255,8 +284,10 @@ jobs:
           node-version: '24'
 
       - name: Configure and build
+        env: *prebuilt-build-env
         run: |
           cmake --preset macos-arm64-release -B "$BUILD_DIR" \
+            -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC" \
             -DLLVM_DIR="$(brew --prefix llvm)/lib/cmake/llvm" \
             -DLLD_DIR="$(brew --prefix lld)/lib/cmake/lld"
           cmake --build "$BUILD_DIR"
@@ -267,7 +298,7 @@ jobs:
       - name: Verify public compiler bootstrap fixed point
         run: bash scripts/verify_bootstrap.sh "$BUILD_DIR"
 
-      - name: Verify public Stage-1 conformance against the seed
+      - name: Verify public Stage-1 conformance
         run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
 
       - name: Verify Stage-1 core conformance
@@ -310,7 +341,7 @@ jobs:
       RELEASE_TARGET: windows-x86_64
       LLVM_VERSION: '23.1.6'
       LLVM_SOURCE_SHA256: d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da
-      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      CMAKE_BUILD_PARALLEL_LEVEL: '4'
     defaults:
       run:
         shell: pwsh
@@ -323,6 +354,10 @@ jobs:
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+
+      - *setup-kova
+
+      - *prepare-native-kova
 
       - name: Restore the LLVM and LLD SDK
         id: llvm-cache
@@ -397,10 +432,12 @@ jobs:
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
       - name: Configure and build
+        env: *prebuilt-build-env
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           # Use the imported lldCOFF target to keep its transitive LLVM dependencies.
           cmake --preset windows-x64-release -B $env:BUILD_DIR `
+            "-DKEEL_PREBUILT_KEELC=$env:PREBUILT_KEELC" `
             "-DLLVM_DIR=$env:LLVM_ROOT/lib/cmake/llvm" `
             "-DLLD_DIR=$env:LLVM_ROOT/lib/cmake/lld" `
             -DKEEL_LLD_DRIVER_STATIC=OFF
