@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -22,11 +23,13 @@ class RegistrationTests(unittest.TestCase):
         self.source.mkdir()
         self.manifest = self.source / "suites.json"
         self.suites = {}
+        compiler_path = (self.source / "compiler with spaces").as_posix()
         for name in ("101", "102"):
             base = self.source / "tests/dwu" / name
             base.mkdir(parents=True)
             (base / "run.sh").write_text(
-                'set -eu\ntest "$KEELC" = "$KOVAR_BIN"\n'
+                'set -eu\n'
+                f'test "$KEELC" = {shlex.quote(compiler_path)}\n'
                 'test -d "$TMPDIR"\nprintf "%s\\n" "$KEELC" "$PWD"\n'
                 f'echo "DWU {name} checks passed"\n', encoding="utf-8")
             self.suites[name] = {"kind": "shell", "files": ["run.sh"]}
