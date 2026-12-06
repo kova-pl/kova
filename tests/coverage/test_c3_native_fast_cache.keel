@@ -1,0 +1,211 @@
+//! C3 (KOV-930) Unit Tests: Native Debug Fast Snapshot Evaluation, 8-Worker `%p` Shard Merge,
+//! Hash-Mismatch Detection, Saturating Overflow Guard & CAS `ActionKey` Isolation.
+
+package coverage
+
+import region_contract
+import llvm23_instrprof_covmap
+import native_fast_counter_cache
+import std.collections.{Vec}
+
+test "c3_native_fast_snapshot_matches_llvm_cov_line_and_branch_counts" {
+    let p0 = cov_fn_begin(0, 1, 1, 7, 2)
+    let (p1, _tc, _fc) = cov_emit_if_else(
+        p0, cov_counter_ref(0),
+        2, 8, 2, 13,
+        3, 5, 3, 18,
+        true, 5, 5, 5, 18
+    )
+    let p2 = cov_emit_skipped_region(p1, 6, 5, 6, 20)
+    let plan = cov_finalize_fn_plan(p2)
+
+    let phys = Vec[i64].new()
+    phys.push(10)
+    phys.push(7)
+
+    let snap = cov_evaluate_fast_fn_snapshot("keel_fn_classify", plan, phys)
+    assert_eq(snap.entry_hits, 10)
+    assert_eq(snap.branch_hits.len(), 1)
+    let br0 = snap.branch_hits.index_get(0)
+    assert_eq(br0.true_hits, 7)
+    assert_eq(br0.false_hits, 3)
+
+    // Check line specificity: line 1 -> 10, line 2 -> 10, line 3 (then) -> 7, line 5 (else) -> 3!
+    let mut found_l3 = false
+    let mut found_l5 = false
+    let mut i: i64 = 0
+    while i < snap.line_hits.len() {
+        let lh = snap.line_hits.index_get(i)
+        if lh.line == 3 {
+            assert_eq(lh.hits, 7)
+            found_l3 = true
+        }
+        if lh.line == 5 {
+            assert_eq(lh.hits, 3)
+            found_l5 = true
+        }
+        i = i + 1
+    }
+    assert_eq(found_l3, true)
+    assert_eq(found_l5, true)
+
+    cov_destroy_fast_snapshot(snap)
+    phys.destroy()
+    cov_destroy_fn_plan(plan)
+}
+
+test "c3_8_worker_shard_merge_saturation_and_hash_mismatch_rejection" {
+    assert_eq(cov_expand_shard_pattern("cov-%p-%m.raw", 4123, 99), "cov-4123-99.raw")
+    assert_eq(cov_expand_shard_pattern("", 100, 7), "default-100-7.profshard")
+
+    // Merge 8 concurrent worker shards (`worker w` contributes `(w+1)*10` and `(w+1)*3`)
+    // Sum 1..8 = 36 -> C0 = 360, C1 = 108!
+    let c_acc = Vec[i64].new()
+    c_acc.push(0)
+    c_acc.push(0)
+    let mut acc = CounterShardRecord {
+        name_ref_lo32: 0xDB18BDAC,
+        name_ref_hi32: 0x5CF8C24C,
+        func_hash: 7777,
+        counts: c_acc,
+    }
+
+    let mut w: i64 = 0
+    while w < 8 {
+        let wc = Vec[i64].new()
+        wc.push((w + 1) * 10)
+        wc.push((w + 1) * 3)
+        let shard = CounterShardRecord {
+            name_ref_lo32: 0xDB18BDAC,
+            name_ref_hi32: 0x5CF8C24C,
+            func_hash: 7777,
+            counts: wc,
+        }
+        match cov_merge_counter_shards(acc, shard) {
+            Ok(next_acc) => {
+                cov_destroy_shard_record(acc)
+                cov_destroy_shard_record(shard)
+                acc = next_acc
+            }
+            Err(_) => {
+                cov_destroy_shard_record(shard)
+                assert_msg(false, "valid worker shard merge must succeed")
+            }
+        }
+        w = w + 1
+    }
+    assert_eq(acc.counts.index_get(0), 360)
+    assert_eq(acc.counts.index_get(1), 108)
+
+    // Tampered func_hash must fail closed with COV_ERR_HASH_MISMATCH
+    let bad_c = Vec[i64].new()
+    bad_c.push(1)
+    bad_c.push(1)
+    let bad_hash_shard = CounterShardRecord {
+        name_ref_lo32: 0xDB18BDAC,
+        name_ref_hi32: 0x5CF8C24C,
+        func_hash: 9999,
+        counts: bad_c,
+    }
+    match cov_merge_counter_shards(acc, bad_hash_shard) {
+        Ok(unexpected) => {
+            cov_destroy_shard_record(unexpected)
+            assert_msg(false, "mismatched func_hash must be rejected")
+        }
+        Err(code) => {
+            assert_eq(code, COV_ERR_HASH_MISMATCH)
+        }
+    }
+    cov_destroy_shard_record(bad_hash_shard)
+
+    // Saturating addition overflow guard
+    assert_eq(cov_saturating_add(COV_SATURATE_MAX - 5, 100), COV_SATURATE_MAX)
+    cov_destroy_shard_record(acc)
+}
+
+test "c3_cas_action_key_isolation_and_incremental_covmap_reuse" {
+    let base_key: i64 = 0x123456789ABC
+    let off_cfg = CoverageCliConfig {
+        enabled: false,
+        backend_mode: COV_MODE_OFF,
+        format_mask: COV_FMT_NONE,
+        fail_under_line_bps: 0,
+        fail_under_branch_bps: 0,
+        fail_under_fn_bps: 0,
+        allocated_counter_bytes: 0,
+    }
+    let llvm_cfg = CoverageCliConfig {
+        enabled: true,
+        backend_mode: COV_MODE_LLVM23_PROFDATA,
+        format_mask: COV_FMT_LCOV,
+        fail_under_line_bps: 0,
+        fail_under_branch_bps: 0,
+        fail_under_fn_bps: 0,
+        allocated_counter_bytes: 64,
+    }
+    let fast_cfg = CoverageCliConfig {
+        enabled: true,
+        backend_mode: COV_MODE_NATIVE_FAST,
+        format_mask: COV_FMT_LCOV,
+        fail_under_line_bps: 0,
+        fail_under_branch_bps: 0,
+        fail_under_fn_bps: 0,
+        allocated_counter_bytes: 64,
+    }
+
+    let k_off = cov_compute_isolated_action_key(base_key, off_cfg, COV_SCHEMA_V1)
+    let k_llvm = cov_compute_isolated_action_key(base_key, llvm_cfg, COV_SCHEMA_V1)
+    let k_fast = cov_compute_isolated_action_key(base_key, fast_cfg, COV_SCHEMA_V1)
+    let k_llvm_v2 = cov_compute_isolated_action_key(base_key, llvm_cfg, 2)
+
+    assert_eq(k_off, base_key)
+    assert_msg(k_llvm != base_key, "LLVM coverage build must never collide with normal build")
+    assert_msg(k_fast != base_key, "Native fast coverage build must never collide with normal build")
+    assert_msg(k_llvm != k_fast, "LLVM23 and Native-Fast backends must have orthogonal ActionKeys")
+    assert_msg(k_llvm != k_llvm_v2, "Schema bump must invalidate stale coverage artifacts")
+
+    // Incremental CovMap cache hit on unchanged logic_digest and miss on edit
+    let c0 = cov_cache_new()
+    let (c1, miss0) = cov_cache_lookup(c0, 42, 0xABCD01, COV_SCHEMA_V1)
+    match miss0 {
+        Some(b) => {
+            b.destroy()
+            assert_msg(false, "empty cache must miss")
+        }
+        None => {}
+    }
+
+    let sample = Vec[i64].new()
+    sample.push(1)
+    sample.push(32)
+    sample.push(5)
+    let c2 = cov_cache_put(c1, 42, 0xABCD01, COV_SCHEMA_V1, sample)
+    let (c3, hit1) = cov_cache_lookup(c2, 42, 0xABCD01, COV_SCHEMA_V1)
+    match hit1 {
+        Some(cached_bytes) => {
+            assert_eq(cached_bytes.len(), 3)
+            assert_eq(cached_bytes.index_get(1), 32)
+            cached_bytes.destroy()
+        }
+        None => {
+            assert_msg(false, "unchanged module logic_digest must hit incremental cache")
+        }
+    }
+
+    // Edited logic_digest -> cache miss, then update in-place
+    let (c4, miss_after_edit) = cov_cache_lookup(c3, 42, 0xABCD02, COV_SCHEMA_V1)
+    match miss_after_edit {
+        Some(b) => {
+            b.destroy()
+            assert_msg(false, "edited logic_digest must miss stale entry")
+        }
+        None => {}
+    }
+    assert_eq(c4.hits, 1)
+    assert_eq(c4.misses, 2)
+
+    let c5 = cov_cache_put(c4, 42, 0xABCD02, COV_SCHEMA_V1, sample)
+    assert_eq(c5.entries.len(), 1)
+    sample.destroy()
+    cov_cache_destroy(c5)
+}
