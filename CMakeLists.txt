@@ -779,7 +779,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         BYPRODUCTS "${_keel_seed_obj}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
         COMMAND "$<TARGET_FILE:keelc-seed-boot>" "${KEEL_BOOTSTRAP_SEED}" "${_keel_seed_exe}" "${_keel_seed_obj}"
-                "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>" --
+                --opt=0 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_backend_rsp}"
                 "$<TARGET_FILE:keel_crypto_rt>" ${_keel_seed_link_after}
         DEPENDS keelc-seed-boot keel_crypto_rt "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}"
