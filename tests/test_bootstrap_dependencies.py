@@ -14,6 +14,7 @@ import time
 
 
 BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted keelc"
+COLD_BOOTSTRAP_MESSAGE = "Bootstrapping self-hosted keelc from the Stage-1 seed"
 STAGE1_ENTRY = "stage1/keelc_s1.keel"
 
 
@@ -38,7 +39,7 @@ def copy_source_tree(source: Path, clone: Path, *, fast: bool) -> None:
         excluded = {".git", ".cache", "__pycache__"}
         excluded.update(name for name in names if name.startswith("cmake-build-"))
         if Path(directory) == source:
-            excluded.add("build")
+            excluded.update(("build", "build-unified"))
             if fast:
                 excluded.update(set(names) - fast_roots)
         return excluded.intersection(names)
@@ -151,10 +152,11 @@ def main() -> None:
         build_command = [args.cmake, "--build", str(build), "--target", "keelc", "-j", "2"]
         stage1_output = build / "stage1-bin" / ("keelc.exe" if os.name == "nt" else "keelc")
         probe_log = probe.with_suffix(".log")
+        bootstrap_message = BOOTSTRAP_MESSAGE if fast else COLD_BOOTSTRAP_MESSAGE
 
         def check_build(message: str, *, invoked: bool, runs: int) -> None:
             output = run(build_command)
-            if (BOOTSTRAP_MESSAGE in output) != invoked:
+            if (bootstrap_message in output) != invoked:
                 raise AssertionError(f"{message}\n{output}")
             if fast:
                 actual_runs = len(probe_log.read_bytes().splitlines()) if probe_log.exists() else 0
