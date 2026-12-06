@@ -1,4 +1,4 @@
-# Kovar authority contract
+# Kova authority contract
 
 Status: v0.5.0 reference contract. This directory is standalone: it defines the
 authority model and executable fixtures without changing the compiler or
@@ -6,11 +6,11 @@ runtime outside `contracts/authority/`.
 
 The contract unifies `fs`, `net`, `proc`, and `env` authority for:
 
-- static `kovar.mod` requirements;
+- static `kova.mod` requirements;
 - host runtime grants;
 - scoped attenuation and delegation;
 - explicit, structured denials;
-- `kovar test` over MCP, WASI host imports, native UI brokers, and browser VFS.
+- `kova test` over MCP, WASI host imports, native UI brokers, and browser VFS.
 
 The JSON schemas are normative for the interchange representation. The Keel
 literal form is illustrated in
@@ -62,7 +62,7 @@ by a wider allow. At the same port, `*` intersects every CIDR. A single-label
 host wildcard intersects an IPv4 CIDR if an address in that CIDR matches the
 wildcard's suffix, as `203.0.113.7` matches `*.0.113.7`.
 
-## `kovar.mod` declarations
+## `kova.mod` declarations
 
 Each package declares only its direct scoped requirements. The `capabilities`
 array is the package's transitive domain closure and is checked against its
@@ -70,7 +70,7 @@ dependency subtree.
 
 ```keel
 .{
-    schema: "kovar.mod/v1",
+    schema: "kova.mod/v1",
     name: "workspace_app",
     version: "0.5.0",
     capabilities: [.fs, .net, .proc, .env],
@@ -78,7 +78,7 @@ dependency subtree.
         fs: [.{ actions: [.read], paths: ["/workspace/src/**"] },],
         net: [.{
             actions: [.connect],
-            hosts: ["api.kavar.dev"],
+            hosts: ["api.kova.dev"],
             ports: [443],
         },],
     },
@@ -105,9 +105,9 @@ Rules:
    authority.
 
 The machine-readable schema is
-[`kovar.mod.schema.json`](kovar.mod.schema.json).
+[`kova.mod.schema.json`](kova.mod.schema.json).
 
-## Transitive aggregation: `kovar audit` and compile check
+## Transitive aggregation: `kova audit` and compile check
 
 `audit_package_graph()` performs a deterministic post-order traversal:
 
@@ -129,8 +129,8 @@ It returns:
 `compile_check()` then checks the aggregate scoped closure against one host
 grant and one execution boundary. It fails on aggregation mismatch, unsupported
 boundary actions, explicit denies intersecting a required scope, or missing host
-coverage. `keel check`/`kovar check` should expose these as build errors;
-`kovar audit` should emit the same report as structured JSON.
+coverage. `keel check`/`kova check` should expose these as build errors;
+`kova audit` should emit the same report as structured JSON.
 
 The reference graph in
 [`fixtures/dependency_graph.json`](fixtures/dependency_graph.json) has a
@@ -145,7 +145,7 @@ list.
 
 ```json
 {
-  "schema": "kovar.authority.grant/v1",
+  "schema": "kova.authority.grant/v1",
   "id": "reference-host",
   "boundaries": ["mcp_test", "wasi", "native_ui", "browser_vfs"],
   "allow": {
@@ -182,7 +182,7 @@ Stable denial codes:
 
 | Code | Category | Meaning |
 | --- | --- | --- |
-| `static_requirement_missing` | `static` | `kovar.mod` did not declare this operation |
+| `static_requirement_missing` | `static` | `kova.mod` did not declare this operation |
 | `host_grant_missing` | `grant` | no grant for the boundary/domain |
 | `action_not_granted` | `grant` | scope exists but the action does not |
 | `scope_not_granted` | `grant` | action exists but the resource is outside the grant |
@@ -223,7 +223,7 @@ adapter and the boundary support ceiling differ.
 
 | Boundary | Adapter | Supported domains |
 | --- | --- | --- |
-| `mcp_test` | `kovar test` test profile over MCP. The daemon attaches package identity and test grants before dispatch; client-supplied claims are never authoritative. | `fs`, `net`, `proc`, `env` |
+| `mcp_test` | `kova test` test profile over MCP. The daemon attaches package identity and test grants before dispatch; client-supplied claims are never authoritative. | `fs`, `net`, `proc`, `env` |
 | `wasi` | WASI Preview 2 host imports. Preopens and mounted directories are FS scopes; sockets use the `net` scopes; env is a frozen snapshot; process spawn has no portable host import. | `fs`, `net`, `env` |
 | `native_ui` | Native UI broker (MCP/WebMCP/AppIntents bridge). UI-level confirmation policy is additional to authority; the broker still calls the same evaluator before touching the OS. | `fs`, `net`, `proc`, `env` |
 | `browser_vfs` | Browser VFS backend. FS paths are virtual mount paths such as `/workspace/...`; network goes through the fetch/WebSocket broker; env is an injected snapshot; process spawn and listening sockets do not exist. | `fs`, `net` (`connect`/`resolve`), `env` |
@@ -237,7 +237,7 @@ Consequences:
 - A native UI broker cannot widen authority because a human confirmed an
   action. Confirmation can only allow an operation already inside the
   authority ceiling.
-- `kovar test` does not become a privilege escalation path: test fixtures get
+- `kova test` does not become a privilege escalation path: test fixtures get
   the same scoped checks and the same denial reasons as production.
 
 ### Mapping to the current runtime ceiling
@@ -266,7 +266,7 @@ wall clock and trace IDs.
 
 ```json
 {
-  "schema": "kovar.authority.audit/v1",
+  "schema": "kova.authority.audit/v1",
   "sequence": 3,
   "kind": "authorization",
   "decision": "deny",

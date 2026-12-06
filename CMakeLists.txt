@@ -58,6 +58,8 @@ if(NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_LEGACY_STAGE0 AND NOT KEELC_BOOTSTR
     message(FATAL_ERROR "Enable KEEL_BOOTSTRAP_FROM_SEED or set KEELC_BOOTSTRAP when KEEL_LEGACY_STAGE0 is OFF")
 endif()
 
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+
 # A prebuilt backend provides the native inputs for the Stage-1 rules below.
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
 set(CMAKE_CXX_STANDARD 23)
@@ -471,7 +473,7 @@ if(_keel_lld_is_shared)
         find_library(_keel_llvm_dylib NAMES LLVM LLVM-23 PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
         set(_keel_llvm_link_libs ${_keel_llvm_dylib})
     endif()
-    target_link_libraries(keel_codegen PRIVATE
+    set(_keel_llvm_toolchain_libs
         ${_keel_lld_driver_target}
         lldWasm
         lldCommon
@@ -525,14 +527,14 @@ else()
     find_library(KEEL_LLD_COMMON_STATIC NAMES liblldCommon.a lldCommon.lib PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
     find_library(KEEL_LLD_WASM_STATIC NAMES liblldWasm.a lldWasm.lib PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH)
     if(KEEL_LLD_DRIVER_STATIC AND KEEL_LLD_COMMON_STATIC AND KEEL_LLD_WASM_STATIC)
-        target_link_libraries(keel_codegen PRIVATE
+        set(_keel_llvm_toolchain_libs
             ${KEEL_LLD_DRIVER_STATIC}
             ${KEEL_LLD_WASM_STATIC}
             ${KEEL_LLD_COMMON_STATIC}
             ${keel_llvm_libs}
         )
     elseif(TARGET ${_keel_lld_driver_target} AND TARGET lldCommon AND TARGET lldWasm)
-        target_link_libraries(keel_codegen PRIVATE
+        set(_keel_llvm_toolchain_libs
             ${_keel_lld_driver_target}
             lldWasm
             lldCommon
@@ -542,7 +544,7 @@ else()
         find_library(KEEL_LLD_DRIVER_FALLBACK NAMES ${_keel_lld_driver_static} ${_keel_lld_driver_target} PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
         find_library(KEEL_LLD_WASM_FALLBACK NAMES lldWasm PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
         find_library(KEEL_LLD_COMMON_FALLBACK NAMES liblldCommon.a lldCommon PATHS ${LLVM_LIBRARY_DIRS} REQUIRED)
-        target_link_libraries(keel_codegen PRIVATE
+        set(_keel_llvm_toolchain_libs
             ${KEEL_LLD_DRIVER_FALLBACK}
             ${KEEL_LLD_WASM_FALLBACK}
             ${KEEL_LLD_COMMON_FALLBACK}
@@ -550,6 +552,70 @@ else()
         )
     endif()
 endif()
+target_link_libraries(keel_codegen PRIVATE ${_keel_llvm_toolchain_libs})
+
+set(_keel_bridge_libs ${_keel_llvm_toolchain_libs})
+if(NOT _keel_lld_is_shared AND (NOT KEEL_LINK_LLVM_DYLIB OR WIN32))
+    llvm_map_components_to_libnames(_keel_bridge_components
+        asmparser bitreader bitwriter ${LLVM_TARGETS_TO_BUILD})
+    list(REMOVE_ITEM _keel_bridge_components ${_keel_bridge_libs})
+    list(APPEND _keel_bridge_libs ${_keel_bridge_components})
+endif()
+
+# Embed the one-shot executable in the archive so consumers can isolate fatal
+# LLVM/LLD exits with no separately deployed worker.
+set(_keel_bridge_worker_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm-bridge-worker/$<CONFIG>")
+add_executable(keel_llvm_bridge_worker EXCLUDE_FROM_ALL native/llvm_bridge/llvm_bridge.cpp)
+set_target_properties(keel_llvm_bridge_worker PROPERTIES
+    OUTPUT_NAME keel-llvm-bridge-worker RUNTIME_OUTPUT_DIRECTORY "${_keel_bridge_worker_dir}")
+target_include_directories(keel_llvm_bridge_worker SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+target_compile_definitions(keel_llvm_bridge_worker PRIVATE ${LLVM_DEFINITIONS_LIST} KEEL_LLVM_BRIDGE_WORKER_MAIN)
+target_link_libraries(keel_llvm_bridge_worker PRIVATE ${_keel_bridge_libs})
+keel_enable_warnings(keel_llvm_bridge_worker)
+
+set(_keel_bridge_embed_script "${CMAKE_CURRENT_BINARY_DIR}/embed-llvm-bridge-worker.py")
+file(CONFIGURE OUTPUT "${_keel_bridge_embed_script}" CONTENT [=[
+from binascii import hexlify
+from pathlib import Path
+from sys import argv
+
+worker = Path(argv[1])
+size = worker.stat().st_size
+with worker.open("rb") as source, Path(argv[2]).open("wb") as output:
+    # Fixed-width rows keep each string initializer within C compiler limits.
+    output.write(b"#include <stddef.h>\nstatic const char image[][2049] = {\n")
+    for row in iter(lambda: source.read(2048), b""):
+        output.write(b"    (\n")
+        for offset in range(0, len(row), 128):
+            escaped = hexlify(row[offset:offset + 128], b":").replace(b":", b"\\x")
+            output.write(b'        "\\x' + escaped + b'"\n')
+        output.write(b"    ),\n")
+    output.write(f"""\
+}};
+void keel_llvm_bridge_write_worker_image(void *output, void (*write)(void *, const char *, size_t))
+{{
+    size_t remaining = {size};
+    for (size_t row = 0; remaining != 0; ++row) {{
+        const size_t count = remaining < 2048 ? remaining : 2048;
+        write(output, image[row], count);
+        remaining -= count;
+    }}
+}}
+""".encode())
+]=] @ONLY)
+set(_keel_bridge_worker_image "${_keel_bridge_worker_dir}/worker_image.c")
+add_custom_command(OUTPUT "${_keel_bridge_worker_image}"
+    COMMAND "${Python3_EXECUTABLE}" "${_keel_bridge_embed_script}"
+        "$<TARGET_FILE:keel_llvm_bridge_worker>" "${_keel_bridge_worker_image}"
+    DEPENDS keel_llvm_bridge_worker "${_keel_bridge_embed_script}"
+    VERBATIM)
+
+add_library(keel_llvm_bridge STATIC native/llvm_bridge/llvm_bridge.cpp "${_keel_bridge_worker_image}")
+target_include_directories(keel_llvm_bridge PUBLIC native/llvm_bridge)
+target_include_directories(keel_llvm_bridge SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
+target_compile_definitions(keel_llvm_bridge PRIVATE ${LLVM_DEFINITIONS_LIST})
+target_link_libraries(keel_llvm_bridge PRIVATE ${_keel_bridge_libs})
+keel_enable_warnings(keel_llvm_bridge)
 
 if(MSVC)
     target_compile_definitions(keel_codegen PRIVATE KEEL_WIN_CRT_DEBUG=$<CONFIG:Debug>)
@@ -631,10 +697,11 @@ function(keel_apply_rpath target)
     endif()
 endfunction()
 
+keel_apply_rpath(keel_llvm_bridge_worker)
+
 endif()
 
 # Stage-1 compiler bootstrap
-find_package(Python3 REQUIRED COMPONENTS Interpreter)
 file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stage1/*.keel")
 list(FILTER _keel_stage1_sources EXCLUDE REGEX "/stage1/tests/")
 file(GLOB_RECURSE _keel_std_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/std/*.keel")
@@ -869,6 +936,87 @@ endif()
 
 # Tests
 enable_testing()
+if(TARGET keel_llvm_bridge)
+    add_executable(keelc_llvm_bridge_abi_tests tests/test_llvm_bridge_abi.c)
+    set_target_properties(keelc_llvm_bridge_abi_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_link_libraries(keelc_llvm_bridge_abi_tests PRIVATE keel_llvm_bridge)
+    keel_enable_warnings(keelc_llvm_bridge_abi_tests)
+    keel_apply_rpath(keelc_llvm_bridge_abi_tests)
+    set(_keel_llvm_bridge_test_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm bridge ABI outputs")
+    file(MAKE_DIRECTORY "${_keel_llvm_bridge_test_dir}")
+    if("WebAssembly" IN_LIST LLVM_TARGETS_TO_BUILD)
+        target_compile_definitions(keelc_llvm_bridge_abi_tests PRIVATE KEEL_LLVM_BRIDGE_TEST_WASM)
+        set(_keel_bridge_wasm64_ir "${_keel_llvm_bridge_test_dir}/wasm64 input.ll")
+        set(_keel_bridge_wasm64_bitcode "${_keel_llvm_bridge_test_dir}/wasm64 input.bc")
+        file(GENERATE OUTPUT "${_keel_bridge_wasm64_ir}" CONTENT
+            "target datalayout = \"e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm64-unknown-unknown\"\ndefine i32 @main() { ret i32 0 }\n")
+        # LLVM SDKs can provide the assembler libraries without shipping llvm-as.
+        set(_keel_bridge_fixture_source "${CMAKE_CURRENT_BINARY_DIR}/llvm_bridge_fixture.cpp")
+        file(GENERATE OUTPUT "${_keel_bridge_fixture_source}" CONTENT [=[
+#include <llvm/AsmParser/Parser.h>
+#include <llvm/Bitcode/BitcodeWriter.h>
+#include <llvm/IR/LLVMContext.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Verifier.h>
+#include <llvm/Support/FileSystem.h>
+#include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/ToolOutputFile.h>
+
+int main(int argc, char** argv) {
+    if (argc != 3) return 2;
+    llvm::LLVMContext context;
+    llvm::SMDiagnostic diagnostic;
+    auto module = llvm::parseAssemblyFile(argv[1], diagnostic, context);
+    if (!module) {
+        diagnostic.print(argv[0], llvm::errs());
+        return 1;
+    }
+    if (llvm::verifyModule(*module, &llvm::errs())) return 1;
+    std::error_code error;
+    llvm::ToolOutputFile output(argv[2], error, llvm::sys::fs::OF_None);
+    if (error) {
+        llvm::errs() << error.message() << '\n';
+        return 1;
+    }
+    llvm::WriteBitcodeToFile(*module, output.os());
+    output.os().close();
+    if (output.os().has_error()) {
+        llvm::errs() << output.os().error().message() << '\n';
+        output.os().clear_error();
+        return 1;
+    }
+    output.keep();
+    return 0;
+}
+]=])
+        add_executable(keel_llvm_bridge_fixture "${_keel_bridge_fixture_source}")
+        target_include_directories(keel_llvm_bridge_fixture SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
+        target_compile_definitions(keel_llvm_bridge_fixture PRIVATE ${LLVM_DEFINITIONS_LIST})
+        if(_keel_lld_is_shared)
+            target_link_libraries(keel_llvm_bridge_fixture PRIVATE ${_keel_llvm_link_libs})
+        elseif(KEEL_LINK_LLVM_DYLIB AND NOT WIN32)
+            target_link_libraries(keel_llvm_bridge_fixture PRIVATE ${keel_llvm_libs})
+        else()
+            llvm_map_components_to_libnames(_keel_bridge_fixture_libs asmparser bitwriter)
+            target_link_libraries(keel_llvm_bridge_fixture PRIVATE ${_keel_bridge_fixture_libs})
+        endif()
+        keel_enable_warnings(keel_llvm_bridge_fixture)
+        keel_apply_rpath(keel_llvm_bridge_fixture)
+        add_custom_command(OUTPUT "${_keel_bridge_wasm64_bitcode}"
+            COMMAND keel_llvm_bridge_fixture "${_keel_bridge_wasm64_ir}" "${_keel_bridge_wasm64_bitcode}"
+            DEPENDS keel_llvm_bridge_fixture "${_keel_bridge_wasm64_ir}"
+            VERBATIM)
+        add_custom_target(keel_llvm_bridge_test_bitcode DEPENDS "${_keel_bridge_wasm64_bitcode}")
+        add_dependencies(keelc_llvm_bridge_abi_tests keel_llvm_bridge_test_bitcode)
+    endif()
+    if("X86" IN_LIST LLVM_TARGETS_TO_BUILD)
+        target_compile_definitions(keelc_llvm_bridge_abi_tests PRIVATE KEEL_LLVM_BRIDGE_TEST_X86)
+    endif()
+    add_test(NAME keelc_llvm_bridge_abi_tests
+        COMMAND keelc_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}"
+            "${_keel_bridge_wasm64_bitcode}" ${_keel_macos_sdk})
+endif()
+
 set(_keel_bootstrap_dependency_test
     "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_bootstrap_dependencies.py"
     --source-dir "${CMAKE_CURRENT_SOURCE_DIR}"
