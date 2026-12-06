@@ -1062,6 +1062,23 @@ foreach(_case IN ITEMS word-width stdin managers)
     set_tests_properties(keelc_stage1_${_case} PROPERTIES TIMEOUT 120)
 endforeach()
 
+foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites)
+    add_test(NAME keelc_${_fixture} COMMAND "${_keel_public_exe}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/${_fixture}.keel")
+    set_tests_properties(keelc_${_fixture} PROPERTIES TIMEOUT 120)
+endforeach()
+
+foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo)
+    add_test(NAME keelc_${_fixture} COMMAND "${_keel_public_exe}" run
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}.keel")
+    set_tests_properties(keelc_${_fixture} PROPERTIES TIMEOUT 120)
+endforeach()
+foreach(_fixture IN ITEMS cmap frozen)
+    add_test(NAME keelc_std_${_fixture}_publication COMMAND "${_keel_public_exe}" test
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}.keel")
+    set_tests_properties(keelc_std_${_fixture}_publication PROPERTIES TIMEOUT 120)
+endforeach()
+
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
 

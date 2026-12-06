@@ -1,0 +1,264 @@
+package issue_77_cmap
+
+import std.collections.{HashKey}
+import std.collections.cmap.{ComputeError, ConcurrentMap}
+import std.mem.{__alloc_state, __free_state}
+import std.os.{exit}
+import std.task.{TaskMgr, monotonic_now_ns}
+
+@no_suspend
+extern "c" fn keel_atomic_i64_load(address: usize, order: i32) -> i64
+@no_suspend
+extern "c" fn keel_atomic_i64_store(address: usize, value: i64, order: i32) -> void
+@no_suspend
+extern "c" fn keel_atomic_i64_fetch_add(address: usize, value: i64, order: i32) -> i64
+extern "c" fn keel_collection_mix_hash(hash: i64) -> i64
+
+const SEQ_CST: i32 = 4
+const TIMEOUT_NS: i64 = 10000000000
+
+fn join_before(tasks: TaskMgr, deadline: i64) -> void {
+    if !tasks.join(deadline) {
+        // Destruction waits for every worker and would hang on a deadlock.
+        println("concurrent map workers failed to finish before the deadline")
+        exit(1)
+    }
+}
+
+// Test rendezvous for @no_suspend callbacks on separate workers.
+struct Counter {
+    address: usize,
+}
+
+impl Counter {
+    fn create() -> Counter {
+        let address = builtin.lossy_to[usize](__alloc_state(8))
+        assert(address != 0)
+        unsafe { keel_atomic_i64_store(address, 0, SEQ_CST) }
+        return Counter { address: address }
+    }
+
+    @no_suspend
+    fn get(self) -> i64 {
+        return unsafe { keel_atomic_i64_load(self.address, SEQ_CST) }
+    }
+
+    @no_suspend
+    fn bump(self) -> void {
+        let _ = unsafe { keel_atomic_i64_fetch_add(self.address, 1, SEQ_CST) }
+    }
+
+    @no_suspend
+    fn wait_for(self, count: i64, deadline: i64) -> void {
+        while self.get() < count {
+            assert_msg(monotonic_now_ns() < deadline, "timed out waiting for a compute callback")
+        }
+    }
+
+    fn destroy(self) -> void { __free_state(builtin.lossy_to[i64](self.address)) }
+}
+
+struct Payload {
+    number: i64,
+}
+
+/// ```keel,compile_fail,E0220
+/// import std.collections.cmap.{ConcurrentMap}
+/// import std.sync.{Completion}
+/// fn main() {
+///     let map = ConcurrentMap[i64, i64].create()
+///     let gate = Completion.create()
+///     let result = map.compute[i64](1, move |old| {
+///         gate.wait() catch |_| {}
+///         return Ok(old)
+///     })
+///     assert(match result { Ok(_) => true, Err(_) => false })
+/// }
+/// ```
+///
+/// ```keel,compile_fail,E0220
+/// import std.collections.cmap.{ConcurrentMap}
+/// import std.sync.{Completion}
+/// fn wait_for_gate(gate: Completion) -> void {
+///     gate.wait() catch |_| {}
+/// }
+/// fn main() {
+///     let map = ConcurrentMap[i64, i64].create()
+///     let gate = Completion.create()
+///     let result = map.compute[i64](1, move |old| {
+///         wait_for_gate(gate)
+///         return Ok(old)
+///     })
+///     assert(match result { Ok(_) => true, Err(_) => false })
+/// }
+/// ```
+@test("reads and callbacks get copies, and failed callbacks publish nothing")
+fn reads_and_callbacks_get_copies_and_failed_callbacks_publish_nothing() -> void {
+    let map = ConcurrentMap[i64, Payload].with_shards(1)
+    defer map.destroy()
+    let inserted = map.compute[i64](1, |old| {
+        assert(match old { None => true, Some(_) => false })
+        return Ok(Some(Payload { number: 10 }))
+    })
+    assert(match inserted { Ok(Some(value)) => value.number == 10, _ => false })
+
+    let mut copy = map.get_cloned(1) ?? Payload { number: -1 }
+    copy.number = 99
+    assert_eq(copy.number, 99)
+    let failed = map.compute[i64](1, |old| {
+        let mut value = old ?? Payload { number: -1 }
+        assert_eq(value.number, 10)
+        value.number = 42
+        return Err(value.number)
+    })
+    assert(match failed { Err(ComputeError.Callback(code)) => code == 42, _ => false })
+    let live = map.get_cloned(1) ?? Payload { number: -1 }
+    assert_eq(live.number, 10)
+    let removed = map.compute[i64](1, |_| { return Ok(None) })
+    assert(match removed { Ok(None) => true, _ => false })
+    assert(map.get_cloned(1).is_none())
+}
+
+@test("two attempts with the same snapshot commit once and never replay the callback")
+fn two_attempts_with_the_same_snapshot_commit_once_and_never_replay_the_callback() -> void {
+    let map = ConcurrentMap[i64, i64].with_shards(1)
+    defer map.destroy()
+    let calls = Counter.create()
+    defer calls.destroy()
+    let commits = Counter.create()
+    defer commits.destroy()
+    let conflicts = Counter.create()
+    defer conflicts.destroy()
+    let tasks = TaskMgr.isolated(2, 4)
+    defer tasks.destroy()
+    let _ = map.insert(1, 10)
+    let deadline = monotonic_now_ns() + TIMEOUT_NS
+    let mut i = 0
+    while i < 2 {
+        let proposed = 11 + i
+        let spawned = tasks.spawn(move || {
+            let attempt = map.compute[i64](1, move |old| {
+                calls.bump()
+                calls.wait_for(2, deadline)
+                assert_eq(old ?? -1, 10)
+                return Ok(Some(proposed))
+            })
+            match attempt {
+                Ok(Some(value)) => {
+                    assert_eq(value, proposed)
+                    assert_eq(map.get_cloned(1) ?? -1, value)
+                    commits.bump()
+                },
+                Err(ComputeError.Conflict) => { conflicts.bump() },
+                _ => { assert(false) },
+            };
+        })
+        assert(match spawned { Ok(_) => true, Err(_) => false })
+        i += 1
+    }
+    join_before(tasks, deadline)
+    assert_eq(calls.get(), 2)
+    assert_eq(commits.get(), 1)
+    assert_eq(conflicts.get(), 1)
+    let winner = map.get_cloned(1) ?? -1
+    let retry = map.compute[i64](1, move |old| {
+        assert_eq(old ?? -1, winner)
+        return Ok(Some(winner + 1))
+    })
+    assert(match retry { Ok(Some(value)) => value == winner + 1, _ => false })
+}
+
+fn check_interference(shards: i64, interfere: fn(ConcurrentMap[i64, i64]) -> void, expected_conflict: bool) -> void {
+    let map = ConcurrentMap[i64, i64].with_shards(shards)
+    defer map.destroy()
+    let observed = Counter.create()
+    defer observed.destroy()
+    let resume = Counter.create()
+    defer resume.destroy()
+    let tasks = TaskMgr.isolated(2, 4)
+    defer tasks.destroy()
+    let _ = map.insert(0, 10)
+    let deadline = monotonic_now_ns() + TIMEOUT_NS
+    let spawned = tasks.spawn(move || {
+        let attempt = map.compute[i64](0, move |old| {
+            assert_eq(old ?? -1, 10)
+            observed.bump()
+            resume.wait_for(1, deadline)
+            return Ok(Some(20))
+        })
+        assert(match attempt {
+            Err(ComputeError.Conflict) => expected_conflict,
+            Ok(Some(value)) => !expected_conflict && value == 20,
+            _ => false,
+        })
+    })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    observed.wait_for(1, deadline)
+    interfere(map)
+    resume.bump()
+    join_before(tasks, deadline)
+    assert_eq(observed.get(), 1)
+    assert_eq(map.get_cloned(0) ?? -1, if expected_conflict { 10 } else { 20 })
+}
+
+@test("delete and reinsert of an equal value invalidates the snapshot")
+fn delete_and_reinsert_of_an_equal_value_invalidates_the_snapshot() -> void {
+    check_interference(1, |map| {
+        assert_eq(map.remove(0) ?? -1, 10)
+        assert(map.insert(0, 10).is_none())
+    }, true)
+    check_interference(1, |map| { assert_eq(map.insert(0, 10) ?? -1, 10) }, true)
+}
+
+@test("only writes to the observed shard cause a conflict")
+fn only_writes_to_the_observed_shard_cause_a_conflict() -> void {
+    let write_other = |map: ConcurrentMap[i64, i64]| -> void { assert(map.insert(1, 30).is_none()) }
+    // Shard routing uses the low bit of the mixed hash with two shards.
+    assert_eq(unsafe { keel_collection_mix_hash(0) } & 1, 0)
+    assert_eq(unsafe { keel_collection_mix_hash(1) } & 1, 1)
+    check_interference(1, write_other, true)
+    check_interference(2, write_other, false)
+}
+
+pub struct ReentrantKey {
+    on_equal: Option[fn() -> void],
+}
+
+impl HashKey for ReentrantKey {
+    pub fn hash(self) -> i64 { return 0 }
+
+    pub fn equal(self, other: ReentrantKey) -> bool {
+        if let Some(on_equal) = other.on_equal { on_equal() }
+        return true
+    }
+}
+
+@test("same-key reentry during lookup can read and write without locking the callback")
+fn same_key_reentry_during_lookup_can_read_and_write_without_locking_the_callback() -> void {
+    let map = ConcurrentMap[ReentrantKey, i64].with_shards(1)
+    defer map.destroy()
+    let tasks = TaskMgr.isolated(1, 2)
+    defer tasks.destroy()
+    let key = ReentrantKey { on_equal: None }
+    let _ = map.insert(key, 10)
+    let spawned = tasks.spawn(move || {
+        let reading = ReentrantKey { on_equal: Some(move || {
+            assert_eq(map.get_cloned(key) ?? -1, 10)
+        }) }
+        let read = map.compute[i64](reading, |old| { return Ok(old) })
+        assert(match read { Ok(Some(value)) => value == 10, _ => false })
+
+        let writing = ReentrantKey { on_equal: Some(move || {
+            assert_eq(map.insert(key, 20) ?? -1, 10)
+        }) }
+        let stale = map.compute[i64](writing, |old| {
+            assert_eq(old ?? -1, 10)
+            return Ok(Some(30))
+        })
+        assert(match stale { Err(ComputeError.Conflict) => true, _ => false })
+        assert_eq(map.get_cloned(key) ?? -1, 20)
+    })
+    assert(match spawned { Ok(_) => true, Err(_) => false })
+    join_before(tasks, monotonic_now_ns() + TIMEOUT_NS)
+    assert_eq(map.get_cloned(key) ?? -1, 20)
+}

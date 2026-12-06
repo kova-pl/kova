@@ -84,12 +84,17 @@ impl[K: HashKey, V] MapShard[K, V] {
     }
 
     fn observe(self, hash: i64, key: K) -> MapObservation[K, V] {
-        let copy = {
+        let (seen, _) = self.observe_versioned(hash, key)
+        return seen
+    }
+
+    fn observe_versioned(self, hash: i64, key: K) -> (MapObservation[K, V], i64) {
+        let (copy, revision) = {
             self.gate.lock()
             defer self.gate.unlock()
-            self.copy_bucket_locked(hash)
+            (self.copy_bucket_locked(hash), self.sequence.index_get(0))
         }
-        return self.observe_bucket(copy, key)
+        return (self.observe_bucket(copy, key), revision)
     }
 
     fn observe_bucket(self, copy: Option[MapBucket[K, V]], key: K) -> MapObservation[K, V] {
@@ -123,6 +128,13 @@ impl[K: HashKey, V] MapShard[K, V] {
     fn commit(self, hash: i64, key: K, seen: MapObservation[K, V], next: Option[V]) -> bool {
         self.gate.lock()
         defer self.gate.unlock()
+        return self.commit_locked(hash, key, seen, next)
+    }
+
+    fn commit_versioned(self, hash: i64, key: K, seen: MapObservation[K, V], revision: i64, next: Option[V]) -> bool {
+        self.gate.lock()
+        defer self.gate.unlock()
+        if self.sequence.index_get(0) != revision { return false }
         return self.commit_locked(hash, key, seen, next)
     }
 
@@ -167,7 +179,7 @@ impl[K: HashKey, V] MapShard[K, V] {
             if index == 0 {
                 bucket.first = record
             } else {
-                let Some(collisions) = bucket.collisions else {
+                let collisions = bucket.collisions ?? {
                     let Some(owned) = Vec[MapRecord[K, V]].try_owned_with_capacity(1) else {
                         assert_msg(false, "could not allocate map collision bucket")
                         return false
@@ -244,6 +256,11 @@ impl[K: HashKey, V] MapShard[K, V] {
     }
 }
 
+pub enum ComputeError[E] {
+    Conflict,
+    Callback(E),
+}
+
 // Create outside an arena scope. Copies share storage. Destroy once, after
 // all users have joined. Keys and values are shallow copies. Callers keep
 // their referents alive and synchronize any shared mutable referents.
@@ -305,6 +322,28 @@ impl[K: HashKey, V] ConcurrentMap[K, V] {
 
     pub fn remove(self, key: K) -> Option[V] {
         return self.replace(key, None)
+    }
+
+    /// Invoke `update` once with a copy of the observed value, outside all shard locks.
+    /// `Ok(Some(value))` inserts or replaces the entry. `Ok(None)` removes it
+    /// if present. Success returns the committed option and takes effect at
+    /// the validated commit.
+    /// A write between snapshot and commit to any key on the same shard,
+    /// including replacement with an equal value, causes `Conflict`.
+    /// The caller decides whether to try again.
+    /// `Callback(error)` returns the callback's error and skips the commit.
+    pub fn compute[E](
+        self, key: K, update: @no_suspend fn(Option[V]) -> Result[Option[V], E],
+    ) -> Result[Option[V], ComputeError[E]] {
+        let hash = self.hash(key)
+        let shard = self.shard(hash)
+        let (seen, revision) = shard.observe_versioned(hash, key)
+        let old: Option[V] = match seen.record { Some(record) => Some(record.value), None => None }
+        let next = update(old) catch error { return Err(ComputeError.Callback(error)) }
+        if !shard.commit_versioned(hash, key, seen, revision, next) {
+            return Err(ComputeError.Conflict)
+        }
+        return Ok(next)
     }
 
     // The callback may suspend or access this map. If it changes the same

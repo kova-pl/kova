@@ -1,6 +1,7 @@
 //! End-to-end checks for the upgraded sync, collections, and resilience APIs.
 
-package fixtures.std_sync_col_demo
+// Share the sync package for access to the follower's scheduling hook.
+package std.sync
 
 import std.collections
 import std.resilience
@@ -173,7 +174,8 @@ fn test_oneshot_and_watch() -> void {
 fn test_singleflight() -> void {
     let manager = TaskMgr.isolated(2, 8)
     defer manager.destroy()
-    let scope = TaskScope.create(manager, monotonic_now_ns() + 5000000000)
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(manager, deadline)
     defer scope.destroy()
     let flight = SingleFlight[i64].create()
     defer flight.destroy()
@@ -183,14 +185,21 @@ fn test_singleflight() -> void {
     defer errors.destroy()
     let release = Completion.create()
     defer release.destroy()
-    let started = ChannelOf[i64].create(1)
+    let started = Completion.create()
     defer started.destroy()
+    let follower_unlocked = Completion.create()
+    defer follower_unlocked.destroy()
+    let resume_follower = Completion.create()
+    defer resume_follower.destroy()
 
     match scope.spawn(move || {
         let result = flight.do_call("shared-key", || {
             let _ = calls.update(|value| { return value + 1 })
-            match started.send(1) { Ok(_) => {}, Err(_) => {} }
-            match release.wait() { Ok(_) => {}, Err(_) => {} }
+            started.complete()
+            match release.wait_until(deadline) {
+                Ok(_) => {},
+                Err(_) => { require("singleflight leader released", false) },
+            }
             return 41
         })
         if result.value != 41 || result.shared {
@@ -200,16 +209,22 @@ fn test_singleflight() -> void {
         Ok(_) => {},
         Err(_) => { require("singleflight leader spawn", false) },
     }
-    match started.recv() {
+    match started.wait_until(deadline) {
         Ok(_) => {},
-        Err(_) => { let _ = errors.update(|value| { return value + 10 }) },
+        Err(_) => { require("singleflight leader started", false) },
     }
 
     match scope.spawn(move || {
-        let result = flight.do_call("shared-key", || {
+        let result = flight.call_with_follower_hook("shared-key", || {
             let _ = calls.update(|value| { return value + 1 })
             return 99
-        })
+        }, Some(|| {
+            follower_unlocked.complete()
+            match resume_follower.wait_until(deadline) {
+                Ok(_) => {},
+                Err(_) => { require("singleflight follower resumed", false) },
+            }
+        }))
         if result.value != 41 || !result.shared {
             let _ = errors.update(|value| { return value + 100 })
         }
@@ -218,14 +233,27 @@ fn test_singleflight() -> void {
         Err(_) => { require("singleflight follower spawn", false) },
     }
 
-    let deadline = monotonic_now_ns() + 2000000000
     while flight.waiter_count() < 1 && monotonic_now_ns() < deadline {}
     require("singleflight waiter registered", flight.waiter_count() == 1)
     release.complete()
+    match follower_unlocked.wait_until(deadline) {
+        Ok(_) => {},
+        Err(_) => { require("singleflight follower unlocked", false) },
+    }
+
+    // A's last waiter has freed both slots. Complete B before A can return.
+    let entry_words = flight.entries.len()
+    let value_slots = flight.values.len()
+    let other = flight.do_call("other-key", || { return 72 })
+    require("singleflight other key result", other.value == 72 && !other.shared)
+    require("singleflight reuses both slots", value_slots == 1 &&
+        flight.values.len() == value_slots && flight.entries.len() == entry_words)
+    resume_follower.complete()
+
     require("singleflight scope join", scope.join() == 0)
     require("singleflight task results", errors.get() == 0)
     require("singleflight work once", calls.get() == 1)
-    require("singleflight drained", flight.in_flight_count() == 0)
+    require("singleflight drained", flight.in_flight_count() == 0 && flight.waiter_count() == 0)
 }
 
 fn test_deque() -> void {

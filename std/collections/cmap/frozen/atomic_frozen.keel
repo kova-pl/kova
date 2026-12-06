@@ -1,0 +1,65 @@
+//! Atomic publication and owning reads of immutable island snapshots.
+
+package std.mem
+
+import std.mem.{FrozenIsland, __alloc_state, __free_state}
+import std.sync.{CoMutex}
+
+// Copies share a cell. Destroy the cell once after all loads and swaps finish.
+// Each loaded or replaced snapshot owns a reference independent of the cell.
+// Call destroy on each of those snapshots when finished with it.
+pub struct AtomicFrozen[T] {
+    address: i64,
+    gate: CoMutex,
+}
+
+impl[T] AtomicFrozen[T] {
+    pub fn create(move initial: FrozenIsland[T]) -> AtomicFrozen[T] {
+        let FrozenIsland { handle: handle } = move initial
+        let address = __alloc_state(sizeof[*mut void]())
+        let mut installed = false
+        defer {
+            if !installed {
+                unsafe { keel_island_release_frozen(handle) }
+                __free_state(address)
+            }
+        }
+        assert_msg(address != 0, "could not allocate AtomicFrozen")
+        let gate = CoMutex.create()
+        unsafe { ptr_store[*mut void](address, 0, handle) }
+        installed = true
+        return AtomicFrozen[T] { address: address, gate: gate }
+    }
+
+    // Retain while the gate protects the cell's reference. The caller can
+    // read the snapshot after unlocking, across swaps and cell destruction.
+    pub fn load(self) -> FrozenIsland[T] {
+        self.gate.lock()
+        defer self.gate.unlock()
+        let handle = unsafe { ptr_load[*mut void](self.address, 0) }
+        return FrozenIsland[T] { handle: unsafe { keel_island_retain_frozen(handle) } }
+    }
+
+    // Transfer the cell's old reference to the caller. Its island is reclaimed
+    // when the caller and all readers have released their references.
+    pub fn swap(self, move next: FrozenIsland[T]) -> FrozenIsland[T] {
+        let FrozenIsland { handle: handle } = move next
+        let mut installed = false
+        defer {
+            if !installed { unsafe { keel_island_release_frozen(handle) } }
+        }
+        self.gate.lock()
+        defer self.gate.unlock()
+        let previous = unsafe { ptr_load[*mut void](self.address, 0) }
+        unsafe { ptr_store[*mut void](self.address, 0, handle) }
+        installed = true
+        return FrozenIsland[T] { handle: previous }
+    }
+
+    pub fn destroy(self) -> void {
+        let handle = unsafe { ptr_load[*mut void](self.address, 0) }
+        unsafe { keel_island_release_frozen(handle) }
+        __free_state(self.address)
+        self.gate.destroy()
+    }
+}

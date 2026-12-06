@@ -122,6 +122,33 @@ fn check_error[T](label: String, result: Result[T, JsonDecodeErr], expected: Jso
     require(label, same)
 }
 
+fn check_legacy_error[T](label: String, result: Result[T, JsonErr], expected: JsonErr) -> void {
+    let same = match result {
+        Err(error) => error == expected,
+        Ok(_) => false,
+    }
+    require(label, same)
+}
+
+fn verify_legacy_strings() -> void {
+    let decoded = json_parse_string(" \"a\\\"b\\\\c\\nd\\te\\u0041\" ", 0) catch { "" }
+    require("legacy parser decodes JSON escapes", decoded == "a\"b\\c\nd\teA")
+    let trailing_backslash = json_parse_string("\"ends with backslash\\\\\"", 0) catch { "" }
+    require("legacy parser preserves an escaped backslash before the closing quote", trailing_backslash == "ends with backslash\\")
+    check_legacy_error("legacy parser rejects invalid escapes", json_parse_string("\"\\q\"", 0), JsonErr.UnexpectedChar)
+    check_legacy_error("legacy parser reports unterminated strings", json_parse_string("\"unterminated", 0), JsonErr.UnterminatedString)
+    check_legacy_error("legacy parser reports a trailing escape", json_parse_string("\"abc\\", 0), JsonErr.UnterminatedString)
+    check_legacy_error("legacy parser reports a bare unicode escape", json_parse_string("\"\\u", 0), JsonErr.UnterminatedString)
+    check_legacy_error("legacy parser reports one unicode digit", json_parse_string("\"\\u0", 0), JsonErr.UnterminatedString)
+    check_legacy_error("legacy parser reports two unicode digits", json_parse_string("\"\\u00", 0), JsonErr.UnterminatedString)
+    check_legacy_error("legacy parser reports three unicode digits", json_parse_string("\"\\u004", 0), JsonErr.UnterminatedString)
+    check_legacy_error("legacy parser reports a truncated surrogate pair", json_parse_string("\"\\uD83D", 0), JsonErr.UnterminatedString)
+    check_legacy_error("legacy parser rejects non-hex unicode digits", json_parse_string("\"\\u00x1\"", 0), JsonErr.UnexpectedChar)
+    check_legacy_error("legacy parser rejects unicode cut by a quote", json_parse_string("\"\\u12\"", 0), JsonErr.UnexpectedChar)
+    check_legacy_error("legacy parser rejects a high surrogate cut by a quote", json_parse_string("\"\\uD83D\"", 0), JsonErr.UnexpectedChar)
+    check_legacy_error("legacy value reports a truncated escape", json_parse_value("\"abc\\"), JsonErr.UnterminatedString)
+}
+
 fn control_string() -> String {
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
@@ -209,6 +236,11 @@ fn verify_typed() -> Result[void, JsonDecodeErr] {
     require("required and optional fields round trip",
         value.id == record.id && value.detail.label == detail.label && value.detail.enabled && value.alternate == None)
 
+    let escaped = try Record.from_json(
+        "{\"detail\":{\"label\":\"quote:\\\" slash:\\\\ newline:\\n tab:\\t unicode:\\u0041\",\"enabled\":true},\"id\":7}")
+    require("typed escaped values decode exactly",
+        escaped.id == 7 && escaped.detail.enabled && escaped.detail.label == "quote:\" slash:\\ newline:\n tab:\t unicode:A")
+
     let input = " \t{ \"i\\u0064\":-9223372036854775808," +
         "\"alternate\":{\"label\":\"\\u0041\\uD83D\\uDE80\\/\",\"enabled\":false}," +
         "\"discard\":[-3.5E+2,true,null,{\"\\u0000\":\"escaped NUL \\u0000\",\"deep\":[[],{}]}]," +
@@ -239,6 +271,9 @@ fn verify_rejections() -> Result[void, JsonDecodeErr] {
     check_error("malformed UTF-8", JsonCursor.create(raw_invalid_utf8()).skip_value(), JsonDecodeErr.InvalidSyntax)
     check_error("unknown escape", JsonCursor.create("\"\\x41\"").skip_value(), JsonDecodeErr.InvalidEscape)
     check_error("invalid hex escape", JsonCursor.create("\"\\u00x1\"").read_string(), JsonDecodeErr.InvalidEscape)
+    check_error("truncated escape keeps cursor diagnostics", JsonCursor.create("\"abc\\").read_string(), JsonDecodeErr.InvalidEscape)
+    check_error("truncated unicode escape keeps cursor diagnostics", JsonCursor.create("\"\\u12").read_string(), JsonDecodeErr.InvalidEscape)
+    check_error("unicode cut by a quote remains malformed", JsonCursor.create("\"\\u12\"").read_string(), JsonDecodeErr.InvalidEscape)
     check_error("unpaired high surrogate", JsonCursor.create("\"\\uD83D\"").read_string(), JsonDecodeErr.InvalidEscape)
     check_error("unpaired low surrogate", JsonCursor.create("\"\\uDE80\"").skip_value(), JsonDecodeErr.InvalidEscape)
     check_error("high surrogate with non-low code", JsonCursor.create("\"\\uD83D\\u0041\"").skip_value(), JsonDecodeErr.InvalidEscape)
@@ -309,6 +344,7 @@ fn verify_scoped_arena() -> Result[void, JsonDecodeErr] {
 }
 
 fn main() -> i64 {
+    verify_legacy_strings()
     verify_builder() catch { println("builder check returned an error"); return 1 }
     verify_typed() catch { println("typed check returned an error"); return 1 }
     verify_rejections() catch { println("rejection check returned an error"); return 1 }

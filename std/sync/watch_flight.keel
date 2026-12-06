@@ -5,6 +5,12 @@ package std.sync
 import locks
 
 import std.collections.{HashMap, Vec}
+import std.internal.rt.{keel_sync_mutex_lock}
+
+extern "c" fn keel_cancel_shield_enter(timeout_ns: u64) -> u64
+extern "c" fn keel_cancel_shield_leave(previous_deadline_ns: u64) -> void
+extern "c" fn keel_comutex_try_lock(mutex: i64) -> bool
+extern "c" fn keel_coro_yield() -> void
 
 pub struct WatchUpdate[T] {
     pub value: T,
@@ -82,8 +88,7 @@ pub struct FlightResult[V] {
 }
 
 // Entry layout: signal, value index, waiter count, in-flight flag, done, failed.
-// The signal is a zero-permit Semaphore because semaphore acquisition is
-// uncancellable; followers must always observe completion (or failure).
+// The signal is a zero-permit Semaphore, with one permit per waiting follower.
 fn flight_signal_word() -> i64 { return 0 }
 fn flight_value_word() -> i64 { return 1 }
 fn flight_waiters_word() -> i64 { return 2 }
@@ -130,9 +135,13 @@ impl[V] SingleFlight[V] {
     fn alloc_entry(self) -> i64 {
         let Some(slot) = self.free.pop() else {
             let base = self.entries.len() / flight_words_per_entry()
+            // Each slot can retire one entry index and at most one value
+            // index. Reserve for all slots before adding another one.
+            self.free.reserve(base + 1)
+            self.value_free.reserve(base + 1)
+            self.entries.reserve(self.entry_index(base + 1, 0))
             self.entries.push(0)
-            self.entries.push(0)
-            self.entries.push(0)
+            self.entries.push(-1)
             self.entries.push(0)
             self.entries.push(0)
             self.entries.push(0)
@@ -199,67 +208,50 @@ impl[V] SingleFlight[V] {
         self.set_entry_word(slot, flight_value_word(), index)
     }
 
-    fn load_value(self, slot: i64) -> V {
-        return self.values.index_get(self.entry_word(slot, flight_value_word()))
+    fn lock_for_cleanup(self) -> void {
+        let handle = self.gate.handle.raw()
+        let previous = unsafe { keel_cancel_shield_enter(18446744073709551615) }
+        let status = unsafe { keel_sync_mutex_lock(handle) }
+        unsafe { keel_cancel_shield_leave(previous) }
+        if status == 1 { return }
+
+        // An enclosing shield deadline can still expire. Registered callers
+        // must finish updating their entry even if a blocking lock fails.
+        while !unsafe { keel_comutex_try_lock(handle) } {
+            unsafe { keel_coro_yield() }
+        }
     }
 
-    pub fn do_call(self, key: String, work: fn() -> V) -> FlightResult[V] {
-        let mut slot = 0
-        let mut leader = false
-
-        self.gate.lock()
-        if let Some(existing) = self.calls.get(key) {
-            slot = existing
-            let waiters = self.entry_word(slot, flight_waiters_word()) + 1
-            self.set_entry_word(slot, flight_waiters_word(), waiters)
+    fn finish_entry(self, slot: i64, key: String, value: Option[V]) -> void {
+        self.lock_for_cleanup()
+        defer self.gate.unlock()
+        if let Some(result) = value {
+            self.store_value(slot, result)
         } else {
-            slot = self.alloc_entry()
-            let _ = self.start_entry(slot)
-            let _ = self.calls.insert(key, slot)
-            leader = true
+            self.set_entry_word(slot, flight_failed_word(), 1)
         }
-        self.gate.unlock()
-
-        if leader {
-            let mut finished = false
-            defer {
-                if !finished {
-                    self.gate.lock()
-                    self.set_entry_word(slot, flight_failed_word(), 1)
-                    self.set_entry_word(slot, flight_done_word(), 1)
-                    self.set_entry_word(slot, flight_active_word(), 0)
-                    let _ = self.calls.remove(key)
-                    let waiters = self.entry_word(slot, flight_waiters_word())
-                    if waiters == 0 {
-                        self.release_entry(slot)
-                    } else {
-                        self.signal_waiters(slot, waiters)
-                    }
-                    self.gate.unlock()
-                }
-            }
-            let value = work()
-            self.gate.lock()
-            self.store_value(slot, value)
-            self.set_entry_word(slot, flight_done_word(), 1)
-            self.set_entry_word(slot, flight_active_word(), 0)
-            let _ = self.calls.remove(key)
-            let waiters = self.entry_word(slot, flight_waiters_word())
-            if waiters == 0 {
-                self.release_entry(slot)
-            } else {
-                self.signal_waiters(slot, waiters)
-            }
-            self.gate.unlock()
-            finished = true
-            return FlightResult[V] { value: value, shared: false }
+        self.set_entry_word(slot, flight_done_word(), 1)
+        self.set_entry_word(slot, flight_active_word(), 0)
+        let _ = self.calls.remove(key)
+        let waiters = self.entry_word(slot, flight_waiters_word())
+        if waiters == 0 {
+            self.release_entry(slot)
+        } else {
+            self.signal_waiters(slot, waiters)
         }
+    }
 
-        let signal_handle = self.entry_word(slot, flight_signal_word())
-        Semaphore { handle: OpaqueHandle[SemaphoreTag].from_raw(signal_handle), owned: false }.acquire()
-        self.gate.lock()
+    fn take_follower_result(self, slot: i64, status: i64) -> Option[V] {
+        self.lock_for_cleanup()
+        defer self.gate.unlock()
         let failed = self.entry_word(slot, flight_failed_word()) != 0
         let value_index = self.entry_word(slot, flight_value_word())
+        // Copy before the last waiter can recycle the index and before any
+        // other caller can replace or grow the values buffer.
+        let result: Option[V] = if status == 1 && !failed && value_index >= 0 {
+            Some(self.values.index_get(value_index))
+        } else { None }
+
         let waiters = self.entry_word(slot, flight_waiters_word()) - 1
         self.set_entry_word(slot, flight_waiters_word(), waiters)
         let done = self.entry_word(slot, flight_done_word()) != 0
@@ -267,11 +259,61 @@ impl[V] SingleFlight[V] {
         if waiters == 0 && done && !active {
             self.release_entry(slot)
         }
-        self.gate.unlock()
-        if failed || value_index < 0 {
-            return self.do_call(key, work)
+        return result
+    }
+
+    pub fn do_call(self, key: String, work: fn() -> V) -> FlightResult[V] {
+        return self.call_with_follower_hook(key, work, None)
+    }
+
+    // The fixture can force slot reuse after the follower unlocks.
+    fn call_with_follower_hook(self, key: String, work: fn() -> V,
+                               after_follower_unlock: Option[fn() -> void]) -> FlightResult[V] {
+        let mut leader = false
+        let mut signal_handle = 0
+
+        let slot = {
+            self.gate.lock()
+            defer self.gate.unlock()
+            match self.calls.get(key) {
+                Some(existing) => {
+                    let waiters = self.entry_word(existing, flight_waiters_word()) + 1
+                    self.set_entry_word(existing, flight_waiters_word(), waiters)
+                    signal_handle = self.entry_word(existing, flight_signal_word())
+                    existing
+                },
+                None => {
+                    let new_slot = self.alloc_entry()
+                    let _ = self.start_entry(new_slot)
+                    let _ = self.calls.insert(key, new_slot)
+                    leader = true
+                    new_slot
+                },
+            }
         }
-        return FlightResult[V] { value: self.values.index_get(value_index), shared: true }
+
+        if leader {
+            let mut finished = false
+            defer {
+                if !finished {
+                    self.finish_entry(slot, key, None)
+                }
+            }
+            let value = work()
+            self.finish_entry(slot, key, Some(value))
+            finished = true
+            return FlightResult[V] { value: value, shared: false }
+        }
+
+        let status = unsafe { keel_sync_sem_acquire(signal_handle) }
+        let result = self.take_follower_result(slot, status)
+        // Match Semaphore.acquire's failure behavior after dropping our slot reference.
+        assert_eq(status, 1)
+        if let Some(hook) = after_follower_unlock {
+            hook()
+        }
+        let value = result ?? { return self.call_with_follower_hook(key, work, after_follower_unlock) }
+        return FlightResult[V] { value: value, shared: true }
     }
 
     pub fn in_flight_count(self) -> i64 {

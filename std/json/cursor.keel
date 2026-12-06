@@ -62,17 +62,15 @@ pub fn json_parse_string(input: String, start: i64) -> Result[String, JsonErr] {
     if q != 34 {
         return Err(JsonErr.UnexpectedChar)
     }
-    pos += 1
-    let content_start = pos
-    while pos < n {
-        let ch = unsafe { keel_str_byte_at(input, pos) }
-        if ch == 34 {
-            let s = unsafe { keel_str_slice_cstr(input, content_start, pos) }
-            return Ok(s)
-        }
-        pos += 1
+    let decoded = json_decode_string(JsonInput.open(input), input, pos)
+    if decoded.end < 0 {
+        return Err(if decoded.end == JSON_CURSOR_EOF || decoded.end == JSON_CURSOR_TRUNCATED {
+            JsonErr.UnterminatedString
+        } else {
+            JsonErr.UnexpectedChar
+        })
     }
-    return Err(JsonErr.UnterminatedString)
+    return Ok(decoded.value)
 }
 
 pub fn json_parse_value(input: String) -> Result[JsonVal, JsonErr] {
@@ -155,10 +153,11 @@ const JSON_CURSOR_SYNTAX: i64 = -2
 const JSON_CURSOR_ESCAPE: i64 = -3
 const JSON_CURSOR_NUMBER: i64 = -4
 const JSON_CURSOR_TYPE: i64 = -5
+const JSON_CURSOR_TRUNCATED: i64 = -6
 
 fn json_cursor_error(code: i64) -> JsonDecodeErr {
     if code == JSON_CURSOR_EOF { return JsonDecodeErr.UnexpectedEof }
-    if code == JSON_CURSOR_ESCAPE { return JsonDecodeErr.InvalidEscape }
+    if code == JSON_CURSOR_ESCAPE || code == JSON_CURSOR_TRUNCATED { return JsonDecodeErr.InvalidEscape }
     if code == JSON_CURSOR_NUMBER { return JsonDecodeErr.InvalidNumber }
     if code == JSON_CURSOR_TYPE { return JsonDecodeErr.TypeMismatch }
     return JsonDecodeErr.InvalidSyntax
@@ -183,6 +182,37 @@ extern "C" fn keel_json_scan_string_run(address: i64, size: i64, pos: i64) -> i6
 
 fn json_unescaped_end(input: JsonInput, pos: i64) -> i64 {
     return unsafe { keel_json_scan_string_run(input.address, input.size, pos) }
+}
+
+fn json_hex_byte(ch: i64) -> bool {
+    return is_digit(ch) || (ch >= 65 && ch <= 70) || (ch >= 97 && ch <= 102)
+}
+
+fn json_hex_escape_truncated(input: JsonInput, start: i64) -> bool {
+    let mut pos = start
+    while pos < start + 4 {
+        let ch = input.byte(pos)
+        if ch < 0 { return true }
+        if !json_hex_byte(ch) { return false }
+        pos += 1
+    }
+    return false
+}
+
+fn json_escape_truncated(input: JsonInput, pos: i64) -> bool {
+    let escaped = input.byte(pos + 1)
+    if escaped < 0 { return true }
+    if escaped != 117 { return false }
+    if json_hex_escape_truncated(input, pos + 2) { return true }
+    let code = json_hex_quad(input, pos + 2)
+    if code < 55296 || code > 56319 { return false }
+    let slash = input.byte(pos + 6)
+    if slash < 0 { return true }
+    if slash != 92 { return false }
+    let unit = input.byte(pos + 7)
+    if unit < 0 { return true }
+    if unit != 117 { return false }
+    return json_hex_escape_truncated(input, pos + 8)
 }
 
 fn json_skip_string(input: JsonInput, start: i64) -> i64 {
@@ -217,7 +247,10 @@ fn json_decode_escapes(input: JsonInput, source: String, content: i64, first_esc
             return JsonDecodedString { value: value, end: end + 1 }
         }
         let scalar = json_string_char(input, end)
-        if scalar.code < 0 { return JsonDecodedString { value: "", end: JSON_CURSOR_ESCAPE } }
+        if scalar.code < 0 {
+            let status = if json_escape_truncated(input, end) { JSON_CURSOR_TRUNCATED } else { JSON_CURSOR_ESCAPE }
+            return JsonDecodedString { value: "", end: status }
+        }
         json_push_scalar(buffer, scalar.code)
         run = scalar.end
         end = json_unescaped_end(input, run)

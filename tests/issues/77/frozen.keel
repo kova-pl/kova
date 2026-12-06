@@ -1,0 +1,181 @@
+import std.collections.cmap.frozen.atomic_frozen.{AtomicFrozen}
+import std.err.{isolate}
+import std.mem.{FrozenIsland, MutIsland}
+import std.sync.{Completion}
+import std.task.{TaskMgr, cancel_current, monotonic_now_ns}
+import std.testing.{TestDomain}
+import std.text.{contains, find_byte_offset}
+
+struct Snapshot {
+    generation: i64,
+    check: i64,
+}
+
+fn snapshot(generation: i64) -> FrozenIsland[Snapshot] {
+    let value = Snapshot { generation: generation, check: 0 - generation }
+    let island = MutIsland[Snapshot].create(65536, value)
+    return island.freeze()
+}
+
+@test("concurrent loads and swaps observe whole, ordered snapshots")
+fn concurrent_loads_and_swaps_observe_whole_ordered_snapshots() -> void {
+    let cell = AtomicFrozen[Snapshot].create(snapshot(0))
+    defer cell.destroy()
+    let start = Completion.create()
+    defer start.destroy()
+    let tasks = TaskMgr.isolated(4, 8)
+    defer tasks.destroy()
+
+    let mut readers = 0
+    while readers < 3 {
+        let spawned = tasks.spawn(move || {
+            assert(match start.wait() { Ok(_) => true, Err(_) => false })
+            let mut previous = 0
+            let mut reads = 0
+            while reads < 4000 {
+                let held = cell.load()
+                let value = held.root()
+                held.destroy()
+                assert_eq(value.check, 0 - value.generation)
+                assert(value.generation >= previous && value.generation <= 600)
+                previous = value.generation
+                reads += 1
+            }
+        })
+        assert(match spawned { Ok(_) => true, Err(_) => false })
+        readers += 1
+    }
+
+    let writer = tasks.spawn(move || {
+        assert(match start.wait() { Ok(_) => true, Err(_) => false })
+        let mut generation = 1
+        while generation <= 600 {
+            let previous = cell.swap(snapshot(generation))
+            let value = previous.root()
+            previous.destroy()
+            assert_eq(value.generation, generation - 1)
+            assert_eq(value.check, 0 - value.generation)
+            generation += 1
+        }
+    })
+    assert(match writer { Ok(_) => true, Err(_) => false })
+    start.complete()
+    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    let latest = cell.load()
+    defer latest.destroy()
+    assert_eq(latest.root().generation, 600)
+}
+
+@test("a stalled reader can hold an old snapshot while swaps complete")
+fn a_stalled_reader_can_hold_an_old_snapshot_while_swaps_complete() -> void {
+    let cell = AtomicFrozen[Snapshot].create(snapshot(0))
+    defer cell.destroy()
+    let tasks = TaskMgr.isolated(2, 4)
+    defer tasks.destroy()
+    let held = cell.load()
+    defer held.destroy()
+
+    let writer = tasks.spawn(move || {
+        let mut generation = 1
+        while generation <= 32 {
+            let previous = cell.swap(snapshot(generation))
+            previous.destroy()
+            generation += 1
+        }
+    })
+    assert(match writer { Ok(_) => true, Err(_) => false })
+    assert_msg(tasks.join(monotonic_now_ns() + 10000000000), "swaps waited for a retained reader")
+    assert_eq(held.root().generation, 0)
+    let latest = cell.load()
+    defer latest.destroy()
+    assert_eq(latest.root().generation, 32)
+}
+
+struct Settings {
+    label: String,
+}
+
+fn live_islands(report: String) -> i64 {
+    let category = "\"category\":\"island\""
+    let mut start = 0
+    let mut count = 0
+    while true {
+        match find_byte_offset(report, category, start) {
+            None => { return count },
+            Some(offset) => {
+                start = offset + 1
+                count += 1
+            },
+        }
+    }
+    return count
+}
+
+@test("retired islands are reclaimed after their last reference")
+fn retired_islands_are_reclaimed_after_their_last_reference() -> void {
+    let domain = TestDomain.create(77)
+    defer domain.destroy()
+    assert(domain.track_alloc("island"))
+    defer domain.stop_tracking()
+
+    let initial = MutIsland[Settings].create(65536, Settings { label: "initial label with " })
+    initial.with_mut(|root: ref mut Settings| -> void {
+        root.label = root.label + "an island-owned buffer"
+    })
+    let cell = AtomicFrozen[Settings].create(initial.freeze())
+    let held = cell.load()
+    let duplicate = cell.swap(cell.load())
+    duplicate.destroy()
+
+    let mut swaps = 0
+    while swaps < 32 {
+        let next = MutIsland[Settings].create(65536, Settings { label: "replacement" })
+        let previous = cell.swap(next.freeze())
+        previous.destroy()
+        swaps += 1
+    }
+    let running = domain.audit_json()
+    assert_msg(live_islands(running) == 2, running)
+
+    cell.destroy()
+    let before = domain.audit_json()
+    assert_msg(live_islands(before) == 1, before)
+    let label_matches = held.with_ref(|root: ref Settings| -> bool {
+        return root.label == "initial label with an island-owned buffer"
+    })
+    assert(label_matches)
+    held.destroy()
+
+    let after = domain.audit_json()
+    assert_msg(contains(after, "\"clean\":true"), after)
+}
+
+@test("a canceled swap releases its unpublished island")
+fn a_canceled_swap_releases_its_unpublished_island() -> void {
+    let domain = TestDomain.create(78)
+    defer domain.destroy()
+    assert(domain.track_alloc("island"))
+    defer domain.stop_tracking()
+
+    let cell = AtomicFrozen[Snapshot].create(snapshot(1))
+    let tasks = TaskMgr.isolated(2, 4)
+    let writer = tasks.spawn(move || {
+        cancel_current()
+        let result = isolate(|| -> void {
+            let previous = cell.swap(snapshot(2))
+            previous.destroy()
+        })
+        assert(match result { Err(_) => true, Ok(_) => false })
+    })
+    assert(match writer { Ok(_) => true, Err(_) => false })
+    assert(tasks.join(monotonic_now_ns() + 10000000000))
+    tasks.destroy()
+
+    let held = cell.load()
+    let value = held.root()
+    held.destroy()
+    cell.destroy()
+    assert_eq(value.generation, 1)
+    let report = domain.audit_json()
+    assert_msg(contains(report, "\"clean\":true"), report)
+}
