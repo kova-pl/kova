@@ -8,17 +8,17 @@ import std.mem.{ArenaMgr}
 import std.json.{json_get_raw, json_get_i64, json_get_string}
 import std.text.{byte_len, byte_slice}
 
-extern "c" fn keel_rt_audit_live_bytes() -> i64
-extern "c" fn keel_rt_audit_live_handles() -> i64
+extern "C" fn keel_rt_audit_live_bytes() -> i64
+extern "C" fn keel_rt_audit_live_handles() -> i64
 
 fn parity_raw(json: String, path: String) -> String {
-    return (json_get_raw(json, path) catch |_| { assert_msg(false, "valid JSON"); return "" }) orelse { "" }
+    return (json_get_raw(json, path) catch { assert_msg(false, "valid JSON"); return "" }) ?? { "" }
 }
 fn parity_int(json: String, path: String) -> i64 {
-    return (json_get_i64(json, path) catch |_| { return -999 }) orelse { -999 }
+    return (json_get_i64(json, path) catch { return -999 }) ?? { -999 }
 }
 fn parity_string(json: String, path: String) -> String {
-    return (json_get_string(json, path) catch |_| { return "" }) orelse { "" }
+    return (json_get_string(json, path) catch { return "" }) ?? { "" }
 }
 fn parity_point(text: String, offset: i64, line: i64, character: i64) {
     let point = lsp_position(text, offset)
@@ -70,12 +70,12 @@ fn parity_query(method: String, params: String, documents: Vec[LspDocument]) -> 
     return Ok("[]")
 }
 fn parity_request(server: LspServer, method: String, params: String) -> String {
-    return lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":\"probe\",\"method\":\"" ++ method ++
-        "\",\"params\":" ++ params ++ "}", parity_query)
+    return lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":\"probe\",\"method\":\"" + method +
+        "\",\"params\":" + params + "}", parity_query)
 }
 fn parity_notification(server: LspServer, method: String, params: String) -> String {
-    return lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++
-        "\",\"params\":" ++ params ++ "}", parity_query)
+    return lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"" + method +
+        "\",\"params\":" + params + "}", parity_query)
 }
 fn parity_windows_uris() {
     let server = lsp_server_new(); defer lsp_server_destroy(server)
@@ -99,7 +99,7 @@ fn parity_windows_uris() {
     }
     let _initialized = parity_request(server, "initialize", "{}")
     let original = "file://localhost/C:/__keel_lsp_unsaved__/a%20b.keel"
-    let _opened = parity_notification(server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"" ++ original ++ "\",\"text\":\"\",\"version\":1}}")
+    let _opened = parity_notification(server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"" + original + "\",\"text\":\"\",\"version\":1}}")
     assert_eq(lsp_document_index(server, "file:///C:/__keel_lsp_unsaved__/./a%20b.keel"), 0)
     assert_msg(lsp_uri_for(server, "C:\\__keel_lsp_unsaved__\\a b.keel") == original, "drive location retains original document URI")
 }
@@ -126,7 +126,7 @@ fn parity_lifecycle() {
     assert_msg(parity_raw(initialized, "result.capabilities.codeActionProvider.codeActionKinds") == "[\"quickfix\"]", "quickfix capabilities")
     assert_eq(parity_int(parity_request(server, "initialize", "{}"), "error.code"), -32600)
     for id in ["null", "0", "-123", "9007199254740993", "1.5e2", "\"a\\\"é😀\""] {
-        let reply = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":" ++ id ++ ",\"method\":\"workspace/symbol\",\"params\":{}}", parity_query)
+        let reply = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":" + id + ",\"method\":\"workspace/symbol\",\"params\":{}}", parity_query)
         assert_msg(parity_raw(reply, "id") == id, "id spelling is preserved")
     }
     assert_eq(parity_int(parity_request(server, "missing", "{}"), "error.code"), -32601)
@@ -155,7 +155,7 @@ fn parity_documents() {
     assert_msg(server.documents.index_get(0).text == "é😀\r\nnew", "last full change wins")
     assert_msg(parity_string(changed, "params.uri") == "file:///__keel_lsp_unsaved__/a%20b.keel", "preserve open URI")
     for version in [2, 3] {
-        let stale = parity_notification(server, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.keel\",\"version\":" ++ f"{version}" ++ "},\"contentChanges\":[{\"text\":\"stale\"}]}")
+        let stale = parity_notification(server, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.keel\",\"version\":" + f"{version}" + "},\"contentChanges\":[{\"text\":\"stale\"}]}")
         assert_msg(stale == "", "stale and repeated versions ignored")
     }
     let _change = parity_notification(server, "textDocument/didChange", "{\"textDocument\":{\"uri\":\"file:///__keel_lsp_unsaved__/a%20b.keel\"},\"contentChanges\":[{\"range\":{},\"text\":\"ignored incremental change\"},{\"text\":\"full\"}]}")
@@ -174,24 +174,24 @@ fn parity_documents() {
         assert_msg(parity_notification(server, method, "{\"textDocument\":{\"uri\":\"file:///missing.keel\"}}") == "", "unknown overlay ignored")
     }
     for uri in ["untitled:a", "file://remote/a", "file:///bad%00"] {
-        let _ignored = parity_notification(server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"" ++ uri ++ "\",\"text\":\"bad\",\"version\":1}}")
+        let _ignored = parity_notification(server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"" + uri + "\",\"text\":\"bad\",\"version\":1}}")
         assert_msg(server.documents.is_empty(), "invalid URI does not open")
     }
 }
 fn parity_semantic_result(method: String, text: String) -> String {
     if method == "textDocument/hover" { return "{\"contents\":{\"kind\":\"markdown\",\"value\":\"```keel\\nfn add() -> i64\\n```\"}}" }
-    if method == "textDocument/definition" { return "{\"uri\":\"file:///definition.keel\",\"range\":" ++ lsp_range_json(text, 6, 3) ++ "}" }
-    if method == "textDocument/references" { return "[{\"uri\":\"file:///reference.keel\",\"range\":" ++ lsp_range_json(text, 6, 3) ++ "}]" }
+    if method == "textDocument/definition" { return "{\"uri\":\"file:///definition.keel\",\"range\":" + lsp_range_json(text, 6, 3) + "}" }
+    if method == "textDocument/references" { return "[{\"uri\":\"file:///reference.keel\",\"range\":" + lsp_range_json(text, 6, 3) + "}]" }
     if method == "textDocument/completion" { return "[{\"label\":\"add\",\"kind\":3}]" }
     if method == "textDocument/signatureHelp" { return "{\"signatures\":[{\"label\":\"add()\",\"parameters\":[]}],\"activeSignature\":0,\"activeParameter\":0}" }
-    if method == "textDocument/documentSymbol" { return "[{\"name\":\"add\",\"kind\":12,\"range\":" ++ lsp_range_json(text, 6, 3) ++ ",\"selectionRange\":" ++ lsp_range_json(text, 6, 3) ++ "}]" }
-    if method == "workspace/symbol" { return "[{\"name\":\"add\",\"kind\":12,\"location\":{\"uri\":\"file:///definition.keel\",\"range\":" ++ lsp_range_json(text, 6, 3) ++ "}}]" }
-    if method == "textDocument/prepareRename" { return "{\"placeholder\":\"add\",\"range\":" ++ lsp_range_json(text, 6, 3) ++ "}" }
-    if method == "textDocument/rename" { return "{\"changes\":{\"file:///reference.keel\":[{\"range\":" ++ lsp_range_json(text, 6, 3) ++ ",\"newText\":\"sum\"}]}}" }
+    if method == "textDocument/documentSymbol" { return "[{\"name\":\"add\",\"kind\":12,\"range\":" + lsp_range_json(text, 6, 3) + ",\"selectionRange\":" + lsp_range_json(text, 6, 3) + "}]" }
+    if method == "workspace/symbol" { return "[{\"name\":\"add\",\"kind\":12,\"location\":{\"uri\":\"file:///definition.keel\",\"range\":" + lsp_range_json(text, 6, 3) + "}}]" }
+    if method == "textDocument/prepareRename" { return "{\"placeholder\":\"add\",\"range\":" + lsp_range_json(text, 6, 3) + "}" }
+    if method == "textDocument/rename" { return "{\"changes\":{\"file:///reference.keel\":[{\"range\":" + lsp_range_json(text, 6, 3) + ",\"newText\":\"sum\"}]}}" }
     if method == "textDocument/codeAction" { return "[{\"title\":\"Fix\",\"kind\":\"quickfix\"}]" }
     if method == "textDocument/semanticTokens/full" { return "{\"data\":[0,3,3,5,1]}" }
-    if method == "textDocument/inlayHint" { return "[{\"position\":" ++ lsp_position_json(lsp_position(text, 9)) ++ ",\"label\":\": i64\",\"kind\":1}]" }
-    return lsp_format_edits(text, text ++ "\n")
+    if method == "textDocument/inlayHint" { return "[{\"position\":" + lsp_position_json(lsp_position(text, 9)) + ",\"label\":\": i64\",\"kind\":1}]" }
+    return lsp_format_edits(text, text + "\n")
 }
 fn parity_semantics() {
     let server = lsp_server_new(); defer lsp_server_destroy(server)
@@ -201,11 +201,11 @@ fn parity_semantics() {
         "textDocument/signatureHelp", "textDocument/documentSymbol", "workspace/symbol", "textDocument/prepareRename",
         "textDocument/rename", "textDocument/codeAction", "textDocument/semanticTokens/full", "textDocument/inlayHint", "textDocument/formatting"]
     for method in methods {
-        let params = "{\"textDocument\":{\"uri\":\"file:///reference.keel\"},\"position\":{\"line\":0,\"character\":3}," ++
-            "\"newName\":\"sum\",\"query\":\"ad\",\"context\":{\"includeDeclaration\":true,\"diagnostics\":[]}," ++
+        let params = "{\"textDocument\":{\"uri\":\"file:///reference.keel\"},\"position\":{\"line\":0,\"character\":3}," +
+            "\"newName\":\"sum\",\"query\":\"ad\",\"context\":{\"includeDeclaration\":true,\"diagnostics\":[]}," +
             "\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":6}},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}"
         let calls = Vec[String].new(); defer calls.destroy()
-        let reply = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"" ++ method ++ "\",\"params\":" ++ params ++ "}",
+        let reply = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"" + method + "\",\"params\":" + params + "}",
             |actual: String, input: String, documents: Vec[LspDocument]| -> Result[String, String] {
                 assert_msg(actual == method && input == params, "semantic method and params forwarded exactly")
                 assert_eq(documents.len(), 1); assert_eq(documents.index_get(0).version, 7)
@@ -217,7 +217,7 @@ fn parity_semantics() {
         assert_eq(calls.len(), 1)
         assert_msg(parity_raw(reply, "result") == parity_semantic_result(method, "é😀add"), "semantic result preserves ranges and data")
         assert_eq(parity_int(reply, "id"), 9)
-        let empty = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"" ++ method ++ "\",\"params\":{\"textDocument\":{\"uri\":\"untitled:a\"}}}",
+        let empty = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"untitled:a\"}}}",
             |actual: String, input: String, documents: Vec[LspDocument]| -> Result[String, String] {
                 assert_msg(actual == "workspace/symbol", "invalid document URI bypasses analyzer"); return Ok("[]")
             })
@@ -245,7 +245,7 @@ fn parity_semantics() {
     assert_msg(parity_string(failed, "error.message") == "formatter is not linked\n\"", "plain adapter error")
 }
 fn parity_messages(server: LspServer, method: String, params: String) -> Vec[String] {
-    return lsp_dispatch_messages(server, "{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++ "\",\"params\":" ++ params ++ "}", parity_query)
+    return lsp_dispatch_messages(server, "{\"jsonrpc\":\"2.0\",\"method\":\"" + method + "\",\"params\":" + params + "}", parity_query)
 }
 fn parity_diagnostics() {
     let server = lsp_server_new(); defer lsp_server_destroy(server)
@@ -279,13 +279,13 @@ fn parity_diagnostics() {
     assert_msg(parity_string(diagnostic, "source") == "keelc", "diagnostic source")
 }
 fn parity_frame(body: String) -> String {
-    return lsp_encode_frame(body) catch |_| { assert_msg(false, "encode frame"); return "" }
+    return lsp_encode_frame(body) catch { assert_msg(false, "encode frame"); return "" }
 }
 fn parity_transport() {
-    let stream = parity_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}") ++
-        parity_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///b.keel\",\"version\":1,\"text\":\"é😀\"}}}") ++
-        parity_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\",\"version\":1,\"text\":\"\"}}}") ++
-        parity_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") ++
+    let stream = parity_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}") +
+        parity_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///b.keel\",\"version\":1,\"text\":\"é😀\"}}}") +
+        parity_frame("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\",\"version\":1,\"text\":\"\"}}}") +
+        parity_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") +
         parity_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
     let chunks = Vec[String].new(); defer chunks.destroy()
     let replies = Vec[String].new(); defer replies.destroy()
@@ -294,10 +294,10 @@ fn parity_transport() {
     for split in [1, 17, 21, 55, 222, byte_len(stream) - 1] {
         chunks.push(byte_slice(stream, 0, split)); chunks.push(byte_slice(stream, split, byte_len(stream)))
         let status = lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
-            |wire: String| -> bool { replies.push(wire); return true }, parity_query) catch |_| { assert_msg(false, "run stream"); return }
+            |wire: String| -> bool { replies.push(wire); return true }, parity_query) catch { assert_msg(false, "run stream"); return }
         assert_eq(status, 0); assert_eq(replies.len(), 5)
         for reply in replies {
-            let frame = (lsp_decode_frame(reply) catch |_| { assert_msg(false, "valid response frame"); return }) orelse { assert_msg(false, "complete response frame"); return }
+            let Some(frame) = (lsp_decode_frame(reply) catch { assert_msg(false, "valid response frame"); return }) else { assert_msg(false, "complete response frame"); return }
             assert_eq(frame.consumed, byte_len(reply))
             assert_msg(parity_string(frame.body, "jsonrpc") == "2.0", "one JSON-RPC message per frame")
         }
@@ -317,13 +317,13 @@ fn parity_transport() {
     assert_msg(lsp_run(|| -> Result[Option[String], String] { return Err("read failed") },
         |wire: String| -> bool { return true }, parity_query).is_err(), "read error")
     let eof = lsp_run(|| -> Result[Option[String], String] { return Ok(None) },
-        |wire: String| -> bool { return true }, parity_query) catch |_| { return }
+        |wire: String| -> bool { return true }, parity_query) catch { return }
     assert_eq(eof, 1)
-    let shutdown = parity_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}") ++
+    let shutdown = parity_frame("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}") +
         parity_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}")
     chunks.push(shutdown)
     let clean_eof = lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
-        |wire: String| -> bool { return true }, parity_query) catch |_| { return }
+        |wire: String| -> bool { return true }, parity_query) catch { return }
     assert_eq(clean_eof, 0)
 }
 fn parity_heap_cleanup() {
