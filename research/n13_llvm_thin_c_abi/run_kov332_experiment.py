@@ -3,11 +3,11 @@
 
 Delivers:
 1. Complete 5-domain responsibility/ownership/error/target ledger (KIR->LLVM, stackless/alias pass,
-   LLD, symbolizer, DWARF) grounded in real libLLVM-22.so exported C symbols!
+   LLD, symbolizer, DWARF) grounded in real libLLVM-23.so exported C symbols!
 2. Reversible zero-C++ prototype comparing:
-   - A_cli_textual_ir_subprocess (spawning clang-22 -x ir subprocess per CGU)
-   - B_inproc_llvm_c_textual_parse (libLLVM-22.so LLVMParseIRInContext + LLVMRunPasses + EmitToMemoryBuffer)
-   - C_inproc_llvm_c_builder_api (direct libLLVM-22.so LLVMIRBuilder C API construction + LLVMRunPasses + EmitToMemoryBuffer, 0 serialization, 0 C++!)
+   - A_cli_textual_ir_subprocess (spawning clang-23 -x ir subprocess per CGU)
+   - B_inproc_llvm_c_textual_parse (libLLVM-23.so LLVMParseIRInContext + LLVMRunPasses + EmitToMemoryBuffer)
+   - C_inproc_llvm_c_builder_api (direct libLLVM-23.so LLVMIRBuilder C API construction + LLVMRunPasses + EmitToMemoryBuffer, 0 serialization, 0 C++!)
 """
 
 from __future__ import annotations
@@ -36,16 +36,16 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STUDY_DIR = REPO_ROOT / "research" / "n13_llvm_thin_c_abi"
 RUNS_DIR = REPO_ROOT / "research" / "runs" / "E0-LLVM-THIN-ABI"
 PINNED_KEEL_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
-CLANG_BIN = shutil.which("clang-22") or "clang"
+CLANG_BIN = shutil.which("clang-23") or "clang"
 EXEC_TMP = Path.home() / ".cache" / "kovar_exec_tmp"
 EXEC_TMP.mkdir(parents=True, exist_ok=True)
 
 
 class PureLlvmCDriver:
-    """Zero-C++ upstream llvm-c FFI driver bound directly to /usr/lib/llvm-22/lib/libLLVM-22.so."""
+    """Zero-C++ upstream llvm-c FFI driver bound directly to /home/spark/.local/llvm-23/lib/libLLVM-23.so."""
 
     def __init__(self) -> None:
-        self.lib = ctypes.CDLL("/usr/lib/llvm-22/lib/libLLVM-22.so")
+        self.lib = ctypes.CDLL("/home/spark/.local/llvm-23/lib/libLLVM-23.so")
         for fn in ("LLVMInitializeX86TargetInfo", "LLVMInitializeX86Target", "LLVMInitializeX86TargetMC", "LLVMInitializeX86AsmPrinter"):
             getattr(self.lib, fn)()
         L = self.lib
@@ -240,7 +240,7 @@ def build_responsibility_ledger_and_verify() -> dict[str, Any]:
             "slice": "KIR -> LLVM IR Lowering",
             "verdict": "adopted_move_to_pure_kovar_via_llvm_c",
             "cpp_shim_loc_needed": 0,
-            "rationale": "LLVMIRBuilder C API in libLLVM-22.so covers all arithmetic/CFG/call/GEP construction with zero C++ glue and eliminates textual IR serialization.",
+            "rationale": "LLVMIRBuilder C API in libLLVM-23.so covers all arithmetic/CFG/call/GEP construction with zero C++ glue and eliminates textual IR serialization.",
         },
         {
             "slice": "NewPM Optimization Pipeline (default<O2>/ThinLTO)",
@@ -258,7 +258,7 @@ def build_responsibility_ledger_and_verify() -> dict[str, Any]:
             "slice": "DWARF Debug Info Emission",
             "verdict": "adopted_upstream_llvm_c_dibuilder",
             "cpp_shim_loc_needed": 0,
-            "rationale": f"LLVMCreateDIBuilder present in libLLVM-22.so ({sym_probe['LLVMCreateDIBuilder']}); no custom C++ DIBuilder wrapper needed.",
+            "rationale": f"LLVMCreateDIBuilder present in libLLVM-23.so ({sym_probe['LLVMCreateDIBuilder']}); no custom C++ DIBuilder wrapper needed.",
         },
         {
             "slice": "In-process LLD & Crash Symbolizer",
@@ -291,32 +291,32 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
         "issue_id": "KOV-332",
         "design_doc_ref": "11-agent-support-matrix#9; 05-research-protocol#7",
         "phase": phase,
-        "question": "在纯 Kovar 去 C++（decpp）主线架构下，将 KIR->LLVM 构造与 NewPM 调用直接对接上游 libLLVM-22.so 纯 llvm-c C ABI（C_inproc_llvm_c_builder_api，0 行 C++）相比文本 IR 子进程桥接（A）与文本 IR 进程内解析（B）能消除多少序列化与进程开销？",
+        "question": "在纯 Kovar 去 C++（decpp）主线架构下，将 KIR->LLVM 构造与 NewPM 调用直接对接上游 libLLVM-23.so 纯 llvm-c C ABI（C_inproc_llvm_c_builder_api，0 行 C++）相比文本 IR 子进程桥接（A）与文本 IR 进程内解析（B）能消除多少序列化与进程开销？",
         "falsifiable_hypothesis": "C_inproc_llvm_c_builder_api 以 0 行 C++ 胶水直接通过 llvm-c 生成并优化 ELF64 对象，较 A_cli_textual_ir_subprocess 降低编译延迟 >= 80%，且较文本 IR 解析（B）进一步消除序列化/解析损耗。",
         "default_candidate": {
             "id": "A_cli_textual_ir_subprocess",
-            "description": "进程外文本 .ll 序列化 + clang-22 -x ir -O2 调用基线",
+            "description": "进程外文本 .ll 序列化 + clang-23 -x ir -O2 调用基线",
         },
         "alternatives": [
             {
                 "id": "B_inproc_llvm_c_textual_parse",
-                "description": "进程内 libLLVM-22.so 纯 C ABI LLVMParseIRInContext + LLVMRunPasses（保留文本序列化开销）",
+                "description": "进程内 libLLVM-23.so 纯 C ABI LLVMParseIRInContext + LLVMRunPasses（保留文本序列化开销）",
             },
             {
                 "id": "C_inproc_llvm_c_builder_api",
-                "description": "纯 Kovar extern \"c\" 直连 libLLVM-22.so LLVMIRBuilder + LLVMRunPasses（零 C++ 胶水、零文本序列化）",
+                "description": "纯 Kovar extern \"c\" 直连 libLLVM-23.so LLVMIRBuilder + LLVMRunPasses（零 C++ 胶水、零文本序列化）",
             },
         ],
         "independent_variables": [
             "llvm_bridge_mode in {A_cli_textual_ir_subprocess, B_inproc_llvm_c_textual_parse, C_inproc_llvm_c_builder_api}",
         ],
         "controlled_variables": [
-            "identical 12-function arithmetic module, LLVM 22.1.8 default<O2> optimization pipeline, and ELF64 output",
+            "identical 12-function arithmetic module, LLVM 23.1.6 default<O2> optimization pipeline, and ELF64 output",
         ],
-        "prototype_scope": "5-domain responsibility ledger + pure Kovar (.keel) extern 'c' declarations + real libLLVM-22.so ctypes C ABI prototype under research/n13_llvm_thin_c_abi/.",
+        "prototype_scope": "5-domain responsibility ledger + pure Kovar (.keel) extern 'c' declarations + real libLLVM-23.so ctypes C ABI prototype under research/n13_llvm_thin_c_abi/.",
         "explicit_exclusions": ["Zero C++ (.cpp/.hpp) files", "Does not mechanically hoist CoroSplit/AliasAnalysis out of LLVM"],
         "pinned_revisions": {"keel_sha": PINNED_KEEL_SHA},
-        "target_tuple": {"os": "linux", "arch": platform.machine(), "triple": "x86_64-unknown-linux-gnu", "llvm": "22.1.8"},
+        "target_tuple": {"os": "linux", "arch": platform.machine(), "triple": "x86_64-unknown-linux-gnu", "llvm": "23.1.6"},
         "capability_subset": ["llvm_c_ir_builder", "llvm_c_new_pm_run_passes", "llvm_error_ref_cleanup"],
         "support_denominator": {
             "total_registered_cases": 5,
@@ -325,7 +325,7 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
         },
         "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
         "edit_trace_refs": ["ET-02-private-body-edit"],
-        "machine_and_environment": {"os_kernel": platform.platform(), "libllvm": "/usr/lib/llvm-22/lib/libLLVM-22.so"},
+        "machine_and_environment": {"os_kernel": platform.platform(), "libllvm": "/home/spark/.local/llvm-23/lib/libLLVM-23.so"},
         "cache_state_protocol": ["warm_daemon"],
         "resource_budget": {
             "budget_basis": "bounded_pilot_initial" if phase == "pilot" else "calibrated_from_pilot_frozen",
@@ -450,7 +450,7 @@ def execute_phase(phase: str, sessions: int, seed: int) -> tuple[dict[str, Any],
         "manifest_sha256": manifest_sha,
         "pinned_revisions": manifest["pinned_revisions"],
         "target_tuple": manifest["target_tuple"],
-        "host_snapshot": {"os": platform.platform(), "libllvm": "libLLVM-22.so"},
+        "host_snapshot": {"os": platform.platform(), "libllvm": "libLLVM-23.so"},
         "support_denominator": manifest["support_denominator"],
         "paired_randomization_seed": seed,
         "toolchain_gap_records": [],
@@ -499,9 +499,9 @@ def main() -> int:
 - **四态裁决**：`adopted`（按职责分切片采用：`KIR -> LLVM IR`、`NewPM (LLVMRunPasses)` 与 `DWARF DIBuilder` 由纯 Kovar 通过 `extern "c"` 直连上游 `llvm-c` 稳定接口，实现 **0 行自定义 C++ 胶水**；`CoroSplit`/`AliasAnalysis` 仅在纯 Kovar 层发射标准 intrinsic/metadata 而把底层变换留在 LLVM；`LLD` 独立进程或 `~60 LOC` 极薄入口隔离）
 - **证据目录**：`research/runs/E0-LLVM-THIN-ABI/confirm-20261206-r1/`
 
-## 1. `libLLVM-22.so` 纯 `llvm-c` 实测证据（零 C++）
+## 1. `libLLVM-23.so` 纯 `llvm-c` 实测证据（零 C++）
 
-- **符号与错误处理核验**：实测验证 `libLLVM-22.so` 原生导出 `LLVMCreateBuilderInContext`、`LLVMRunPasses`、`LLVMCreateDIBuilder`、`LLVMCreateSymbolizer`、`LLVMTargetMachineEmitToMemoryBuffer`；注入非法 pass 名触发 `LLVMErrorRef` 后通过 `LLVMGetErrorMessage` + `LLVMDisposeErrorMessage` 零泄漏安全回收。
+- **符号与错误处理核验**：实测验证 `libLLVM-23.so` 原生导出 `LLVMCreateBuilderInContext`、`LLVMRunPasses`、`LLVMCreateDIBuilder`、`LLVMCreateSymbolizer`、`LLVMTargetMachineEmitToMemoryBuffer`；注入非法 pass 名触发 `LLVMErrorRef` 后通过 `LLVMGetErrorMessage` + `LLVMDisposeErrorMessage` 零泄漏安全回收。
 - **Confirm 30 配对样本（12 函数 `-O2` 生成 ELF64 对象）**：
   - `C_inproc_llvm_c_builder_api` vs `A_cli_textual_ir_subprocess`：`wall_ms` 中位变化 **`{c_vs_a['wall_ms']['median_delta_pct']}%`**（95% CI `{c_vs_a['wall_ms']['ci95_delta_pct']}`），消除子进程与文本 `.ll` 磁盘落盘。
   - `B_inproc_llvm_c_textual_parse` vs `A_cli_textual_ir_subprocess`：`wall_ms` 中位变化 `{b_vs_a['wall_ms']['median_delta_pct']}%`；对比 `C` 与 `B` 可见直接调 `LLVMIRBuilder` C API 进一步省去了文本 IR 拼接与词法解析开销。
