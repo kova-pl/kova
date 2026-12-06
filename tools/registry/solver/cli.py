@@ -1,4 +1,4 @@
-"""Command-line front end for the Kovar registry dependency solver."""
+"""Command-line front end for the Kova registry dependency solver."""
 
 from __future__ import annotations
 
@@ -51,7 +51,7 @@ def _feature_assignment(value: str) -> tuple[str, tuple[str, ...]]:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="kovar-registry-solver",
+        prog="kova-registry-solver",
         description="Resolve package requirements against a registry snapshot.",
     )
     parser.add_argument("snapshot", help="JSON or NDJSON snapshot, or '-' for stdin")

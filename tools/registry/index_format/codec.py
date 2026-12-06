@@ -1,4 +1,4 @@
-"""Strict JSON and NDJSON codecs for Kovar registry snapshots."""
+"""Strict JSON and NDJSON codecs for Kova registry snapshots."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from .canonical import canonical_json, strict_json_loads
 from .errors import DigestMismatchError, JSONParseError, ValidationError
 from .model import (
     FORMAT,
+    LEGACY_FORMAT,
     Snapshot,
     normalize_sha256,
     package_from_mapping,
@@ -104,7 +105,7 @@ def parse_ndjson(data: str | bytes | bytearray) -> Snapshot:
             code="invalid_ndjson_header",
         )
     declared_format = header["format"]
-    if declared_format != FORMAT:
+    if declared_format not in (FORMAT, LEGACY_FORMAT):
         raise ValidationError(
             f"unsupported index format {declared_format!r}; expected {FORMAT!r}",
             path="line 1.format",
@@ -130,11 +131,21 @@ def parse_ndjson(data: str | bytes | bytearray) -> Snapshot:
             raise _line_error(number, error) from error
         try:
             packages.append(
-                package_from_mapping(value, path=f"line {number}")
+                package_from_mapping(
+                    value,
+                    path=f"line {number}",
+                    source_format=declared_format,
+                )
             )
         except ValidationError as error:
             raise
-    snapshot = validate_snapshot(Snapshot(epoch=epoch, packages=tuple(packages)))
+    snapshot = validate_snapshot(
+        Snapshot(
+            epoch=epoch,
+            packages=tuple(packages),
+            source_format=declared_format,
+        )
+    )
     actual_digest = snapshot_digest(snapshot)
     if declared_digest != actual_digest:
         raise DigestMismatchError(
@@ -153,7 +164,7 @@ def serialize_ndjson(snapshot: Snapshot) -> str:
             {
                 "digest": canonical.digest,
                 "epoch": canonical.epoch,
-                "format": FORMAT,
+                "format": canonical.source_format or FORMAT,
             }
         )
     ]

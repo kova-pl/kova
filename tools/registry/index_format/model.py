@@ -1,9 +1,9 @@
-"""Immutable values and validation rules for Kovar registry index snapshots."""
+"""Immutable values and validation rules for Kova registry index snapshots."""
 
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import re
 from typing import Any
@@ -14,8 +14,9 @@ from .errors import ValidationError
 from .semver import SemVer, VersionRequirement
 
 
-FORMAT = "kovar.registry.index/v1"
-FORMAT_DESCRIPTION = "Kovar sparse registry snapshot"
+FORMAT = "kova.registry.index/v1"
+FORMAT_DESCRIPTION = "Kova sparse registry snapshot"
+LEGACY_FORMAT = "kovar.registry.index/v1"
 SNAPSHOT_DIGEST_ALGORITHM = "sha256"
 MAX_EPOCH = (1 << 63) - 1
 
@@ -28,6 +29,10 @@ _BAD_PERCENT_ESCAPE_RE = re.compile(r"%(?![0-9A-Fa-f]{2})", re.ASCII)
 _PERCENT_CONTROL_RE = re.compile(r"%(?:0[0-9A-Fa-f]|1[0-9A-Fa-f]|7[Ff])", re.ASCII)
 _MAX_URL_LENGTH = 2048
 _MAX_YANK_REASON_LENGTH = 1024
+
+
+def _normalize_format(value: str | None, *, default: str = FORMAT) -> str:
+    return value if value in (FORMAT, LEGACY_FORMAT) else default
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,6 +69,9 @@ class PackageRecord:
     yanked: bool = False
     yanked_reason: str | None = None
 
+    # Wire identity retained for byte-stable round-trips of legacy documents.
+    source_format: str = field(default=FORMAT, kw_only=True, repr=False, compare=False)
+
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:
@@ -76,6 +84,33 @@ class Snapshot:
     epoch: int
     packages: tuple[PackageRecord, ...]
 
+    # Parsed legacy inputs retain their wire format so an unchanged document
+    # re-serializes byte-for-byte. New values use the canonical Kova identity.
+    source_format: str | None = field(
+        default=None,
+        kw_only=True,
+        repr=False,
+        compare=False,
+    )
+
+    def __post_init__(self) -> None:
+        if self.source_format is not None:
+            return
+        packages = self.packages
+        if not isinstance(packages, (tuple, list)):
+            object.__setattr__(self, "source_format", FORMAT)
+            return
+        formats = {
+            record.source_format if isinstance(record, PackageRecord) else None
+            for record in packages
+        }
+        inferred = (
+            LEGACY_FORMAT
+            if packages and formats == {LEGACY_FORMAT}
+            else FORMAT
+        )
+        object.__setattr__(self, "source_format", inferred)
+
     @property
     def format(self) -> str:
         return FORMAT
@@ -87,7 +122,7 @@ class Snapshot:
     def body(self) -> dict[str, Any]:
         return {
             "epoch": self.epoch,
-            "format": FORMAT,
+            "format": _normalize_format(self.source_format),
             "packages": [package_to_mapping(record) for record in self.packages],
         }
 
@@ -443,6 +478,7 @@ def validate_package(record: PackageRecord, *, path: str = "package") -> Package
         dependencies=dependencies,
         yanked=yanked,
         yanked_reason=reason,
+        source_format=_normalize_format(record.source_format),
     )
 
 
@@ -465,7 +501,12 @@ def validate_snapshot(snapshot: Snapshot, *, path: str = "snapshot") -> Snapshot
         versions.add(key)
         packages.append(item)
     packages.sort(key=lambda item: (item.name, SemVer.parse(item.version).sort_key))
-    return Snapshot(epoch=epoch, packages=tuple(packages))
+    source_format = _normalize_format(snapshot.source_format)
+    return Snapshot(
+        epoch=epoch,
+        packages=tuple(packages),
+        source_format=source_format,
+    )
 
 
 def canonicalize_snapshot(snapshot: Snapshot) -> Snapshot:
@@ -592,7 +633,12 @@ def dependencies_from_mapping(value: Any, *, path: str = "dependencies") -> Depe
     return Dependencies(normal=groups["normal"], dev=groups["dev"], build=groups["build"])
 
 
-def package_from_mapping(value: Any, *, path: str = "package") -> PackageRecord:
+def package_from_mapping(
+    value: Any,
+    *,
+    path: str = "package",
+    source_format: str = FORMAT,
+) -> PackageRecord:
     obj = _object(value, path)
     _exact_fields(
         obj,
@@ -617,6 +663,7 @@ def package_from_mapping(value: Any, *, path: str = "package") -> PackageRecord:
         dependencies=dependencies,
         yanked=_boolean(obj["yanked"], path + ".yanked"),
         yanked_reason=reason_value,
+        source_format=_normalize_format(source_format),
     )
     return validate_package(record, path=path)
 
@@ -634,7 +681,7 @@ def snapshot_from_mapping(
         path=path,
     )
     declared_format = _string(obj["format"], path + ".format", "invalid_format")
-    if declared_format != FORMAT:
+    if declared_format not in (FORMAT, LEGACY_FORMAT):
         raise _fail(
             f"unsupported index format {declared_format!r}; expected {FORMAT!r}",
             path + ".format",
@@ -645,9 +692,14 @@ def snapshot_from_mapping(
     snapshot = Snapshot(
         epoch=epoch,
         packages=tuple(
-            package_from_mapping(item, path=f"{path}.packages[{index}]")
+            package_from_mapping(
+                item,
+                path=f"{path}.packages[{index}]",
+                source_format=declared_format,
+            )
             for index, item in enumerate(packages)
         ),
+        source_format=declared_format,
     )
     canonical = validate_snapshot(snapshot, path=path)
     if verify_digest:
