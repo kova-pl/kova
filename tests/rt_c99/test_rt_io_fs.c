@@ -979,9 +979,10 @@ static void test_fs_os_scalars_and_scoped_strings(void) {
     CHECK(keel_fs_os_exists(fs, "nested") == 1 && keel_fs_os_is_dir(fs, "nested") == 1 && keel_fs_os_exists(fs, "a.txt") == 1 &&
           keel_fs_os_is_file(fs, "a.txt") == 1 && keel_fs_os_is_dir(fs, "a.txt") == 0);
     CHECK(keel_fs_os_rename(fs, "a.txt", "nested/b.txt") == KEEL_IO_OK && !keel_fs_os_exists(fs, "a.txt") && keel_fs_os_is_file(fs, "nested/b.txt"));
+    CHECK(keel_fs_os_write_atomic(fs, "nested/a-\xe2\x80\x93.txt", "unicode name") == KEEL_IO_OK);
     keel_chunk_mgr_t* arena = keel_arena_create(KEEL_CHUNK_SIZE); keel_mem_push(arena); const char* text = keel_fs_os_read_string(fs, "nested/b.txt", 64);
     CHECK(text_equals(text, "hello") && keel_chunk_validate((keel_managed_ref_t){(char*)text, arena->generation})); const char* entries = keel_fs_os_read_dir(fs, "nested");
-    CHECK(text_equals(entries, "b.txt\n") && keel_chunk_validate((keel_managed_ref_t){(char*)entries, arena->generation})); keel_managed_ref_t entries_ref = {(char*)entries, arena->generation};
+    CHECK(text_equals(entries, "a-\xe2\x80\x93.txt\nb.txt\n") && keel_chunk_validate((keel_managed_ref_t){(char*)entries, arena->generation})); keel_managed_ref_t entries_ref = {(char*)entries, arena->generation};
     keel_mem_pop(); keel_arena_destroy(arena); CHECK(!keel_chunk_validate(entries_ref)); const char* cwd = keel_os_cwd(); CHECK(cwd && *cwd && strlen(cwd) > 1); free((char*)cwd);
     CHECK(keel_os_pid() > 0 && keel_wall_now_ns() > INT64_C(1700000000000000000)); CHECK(keel_os_args_count() >= 0); keel_fs_os_destroy(fs); fs_fixture_destroy(&fixture);
 }

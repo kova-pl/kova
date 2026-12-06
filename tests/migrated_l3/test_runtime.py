@@ -67,6 +67,7 @@ C_PROBE = r"""#define _POSIX_C_SOURCE 200809L
 int64_t keel_run_cmd(const char* cmd);
 int64_t keel_remove_file(const char* path);
 int64_t keel_remove_dir(const char* path);
+int64_t keel_file_exists(const char* path);
 const char* keel_path_dirname(const char* path);
 const char* keel_path_join(const char* a, const char* b);
 const char* keel_path_realpath(const char* path);
@@ -1019,8 +1020,18 @@ static void test_stage1_cli_helpers(void) {
     const char* file = ".keel_runtime_remove_file_test";
     FILE* stream = fopen(file, "wb");
     CHECK(stream != NULL && fwrite("keel", 1, 4, stream) == 4 && fclose(stream) == 0);
+    CHECK(keel_file_exists(file) == 1);
+    CHECK(keel_file_exists(".keel_runtime_remove_file_test/.") == 0);
+    CHECK(keel_file_exists("./.") == 1);
     CHECK(keel_remove_file(file) == 0 && !path_exists(file));
     CHECK(keel_remove_file(file) == -1);
+#if defined(_WIN32)
+    const wchar_t* unicode_file = L".keel_runtime_\x2013.keel";
+    stream = _wfopen(unicode_file, L"wb");
+    CHECK(stream != NULL && fclose(stream) == 0);
+    CHECK(keel_file_exists(".keel_runtime_\xe2\x80\x93.keel") == 1);
+    CHECK(DeleteFileW(unicode_file) != 0);
+#endif
     const char* name = "KEEL_WAVE1_TEST_ENV";
 #ifdef _WIN32
     CHECK(_putenv_s(name, "stage1-value") == 0);

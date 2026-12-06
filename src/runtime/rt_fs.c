@@ -1268,18 +1268,61 @@ int64_t keel_fs_os_rename(int64_t fs, const char* from, const char* to) {
     return result;
 }
 
-#if !defined(_WIN32)
 static int osfs_name_compare(const void* left, const void* right) {
     return strcmp(*(const char* const*)left, *(const char* const*)right);
+}
+
+typedef struct {
+    char** entries;
+    size_t count, capacity, bytes;
+} osfs_names_t;
+
+static bool osfs_add_name(osfs_names_t* names, const char* name, size_t len) {
+    if (len >= SIZE_MAX - names->bytes) return false;
+    if (names->count == names->capacity) {
+        if (names->capacity > SIZE_MAX / 2 / sizeof(*names->entries)) return false;
+        size_t next = names->capacity ? names->capacity * 2 : 16;
+        char** grown = realloc(names->entries, next * sizeof(*grown));
+        if (!grown) return false;
+        names->entries = grown;
+        names->capacity = next;
+    }
+    char* entry = malloc(len + 1);
+    if (!entry) return false;
+    memcpy(entry, name, len);
+    entry[len] = '\0';
+    names->entries[names->count++] = entry;
+    names->bytes += len + 1;
+    return true;
+}
+
+#if defined(_WIN32)
+static bool osfs_read_win_names(osfs_handle_t dir, osfs_names_t* names) {
+    _Alignas(FILE_ID_BOTH_DIR_INFO) unsigned char buffer[16384];
+    while (GetFileInformationByHandleEx(dir, FileIdBothDirectoryInfo, buffer, sizeof(buffer))) {
+        const unsigned char* cursor = buffer;
+        for (;;) {
+            const FILE_ID_BOTH_DIR_INFO* entry = (const FILE_ID_BOTH_DIR_INFO*)cursor;
+            const int units = (int)(entry->FileNameLength / sizeof(wchar_t));
+            const wchar_t* wide = entry->FileName;
+            const bool dot = units == 1 && wide[0] == L'.';
+            const bool dotdot = units == 2 && wide[0] == L'.' && wide[1] == L'.';
+            if (!dot && !dotdot) {
+                char name[MAX_PATH * 4];
+                const int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, units,
+                                                    name, sizeof(name), NULL, NULL);
+                if (!len || !osfs_add_name(names, name, (size_t)len)) return false;
+            }
+            if (!entry->NextEntryOffset) break;
+            cursor += entry->NextEntryOffset;
+        }
+    }
+    return GetLastError() == ERROR_NO_MORE_FILES;
 }
 #endif
 
 const char* keel_fs_os_read_dir(int64_t fs, const char* path) {
     if (!keel_cap_require(KEEL_CAP_FS_READ) || !fs || !path) return "";
-#if defined(_WIN32)
-    (void)path;
-    return "";
-#else
     keel_path_view_t view = {.ptr = path, .len = strlen(path)};
     osfs_walk_t walk = {0};
     keel_io_err_t result = osfs_walk((keel_osfs_t*)(intptr_t)fs, view, false, &walk);
@@ -1288,51 +1331,56 @@ const char* keel_fs_os_read_dir(int64_t fs, const char* path) {
         return "";
     }
     osfs_handle_t dir;
+#if defined(_WIN32)
+    bool is_dir;
+    result = osfs_nt_child(walk.root, walk.parent, walk.leaf, FILE_LIST_DIRECTORY, FILE_SHARE_READ,
+                           OSFS_NT_OPEN, OSFS_NT_DIRECTORY | OSFS_NT_OPEN_REPARSE, &dir, &is_dir);
+#else
     result = osfs_open_dir(walk.root, walk.parent, walk.leaf, walk.storage, &dir);
+#endif
     osfs_walk_close(&walk);
     if (result != KEEL_IO_OK) return "";
+    osfs_names_t names = {0};
+#if defined(_WIN32)
+    const bool complete = osfs_read_win_names(dir, &names);
+    osfs_close(dir);
+#else
     DIR* stream = fdopendir(dir);
     if (!stream) {
         osfs_close(dir);
         return "";
     }
-    char** names = NULL;
-    size_t count = 0, capacity = 0, total = 0;
+    bool complete = true;
     for (;;) {
+        errno = 0;
         struct dirent* entry = readdir(stream);
-        if (!entry) break;
-        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
-        size_t len = strlen(entry->d_name);
-        if (count == capacity) {
-            size_t next = capacity ? capacity * 2 : 16;
-            char** grown = realloc(names, next * sizeof(*grown));
-            if (!grown) break;
-            names = grown;
-            capacity = next;
+        if (!entry) {
+            complete = errno == 0;
+            break;
         }
-        names[count] = malloc(len + 1);
-        if (!names[count]) break;
-        memcpy(names[count], entry->d_name, len + 1);
-        ++count;
-        total += len + 1;
+        if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
+        if (!osfs_add_name(&names, entry->d_name, strlen(entry->d_name))) {
+            complete = false;
+            break;
+        }
     }
     closedir(stream);
-    if (count) qsort(names, count, sizeof(*names), osfs_name_compare);
-    char* out = keel_rt_alloc_cstr(total);
+#endif
+    char* out = complete ? keel_rt_alloc_cstr(names.bytes) : NULL;
     if (out) {
+        if (names.count) qsort(names.entries, names.count, sizeof(*names.entries), osfs_name_compare);
         char* dest = out;
-        for (size_t i = 0; i < count; ++i) {
-            size_t len = strlen(names[i]);
-            memcpy(dest, names[i], len);
+        for (size_t i = 0; i < names.count; ++i) {
+            size_t len = strlen(names.entries[i]);
+            memcpy(dest, names.entries[i], len);
             dest += len;
             *dest++ = '\n';
         }
         *dest = '\0';
     }
-    for (size_t i = 0; i < count; ++i) free(names[i]);
-    free(names);
+    for (size_t i = 0; i < names.count; ++i) free(names.entries[i]);
+    free(names.entries);
     return out ? out : "";
-#endif
 }
 
 static keel_io_err_t osfs_read_bounded(void* ctx, keel_path_view_t path, uint8_t* data,
