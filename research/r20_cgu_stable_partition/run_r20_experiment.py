@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """R-20 (KOV-377): CGU stable partitioning, 100-edit churn replay, and LLVM -O2 quality study.
 
-Uses real clang-22 -x ir -O2 compilation and native binary execution (zero C++) to compare:
+Uses real clang-23 -x ir -O2 compilation and native binary execution (zero C++) to compare:
 - A_decl_index_round_robin (unstable under function insert/delete/move)
 - B_stable_symbol_bucket (content/declaration-path stable hash bucket)
 - C_hot_call_affinity_bounded (preserves hot caller-callee inlining within bounded stable buckets)
@@ -33,7 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STUDY_DIR = REPO_ROOT / "research" / "r20_cgu_stable_partition"
 RUNS_DIR = REPO_ROOT / "research" / "runs" / "R-20"
 PINNED_KEEL_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
-CLANG_BIN = shutil.which("clang-22") or shutil.which("clang") or "clang"
+CLANG_BIN = shutil.which("clang-23") or shutil.which("clang") or "clang"
 
 
 def partition_functions(
@@ -221,7 +221,7 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
         "issue_id": "KOV-377",
         "design_doc_ref": "04-release-llvm-cache#R-20; 05-research-protocol#7",
         "phase": phase,
-        "question": "在真实 clang-22 -O2 IR 编译与增量缓存命中下，稳定符号哈希分组（B）与热调用关联有界分组（C）能否较声明顺序轮询分组（A）降低增量重编耗时至少 10%，且不牺牲热路径内联质量？",
+        "question": "在真实 clang-23 -O2 IR 编译与增量缓存命中下，稳定符号哈希分组（B）与热调用关联有界分组（C）能否较声明顺序轮询分组（A）降低增量重编耗时至少 10%，且不牺牲热路径内联质量？",
         "falsifiable_hypothesis": "在函数增删与重排增量场景中，C_hot_call_affinity_bounded 将受波及 CGU 从 6-8 个降至 1 个，降低真实 LLVM -O2 增量重编 wall_ms >= 40%。",
         "default_candidate": {
             "id": "A_decl_index_round_robin",
@@ -241,9 +241,9 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
             "partition_strategy in {A_decl_index_round_robin, B_stable_symbol_bucket, C_hot_call_affinity_bounded}",
         ],
         "controlled_variables": [
-            "identical 24-function IR module, 6 CGU buckets, clang-22 -x ir -O2 flags, and CAS object cache",
+            "identical 24-function IR module, 6 CGU buckets, clang-23 -x ir -O2 flags, and CAS object cache",
         ],
-        "prototype_scope": "Pure Kovar (.keel) CGU bucket planner + real clang-22 -O2 IR incremental build harness under research/r20_cgu_stable_partition/.",
+        "prototype_scope": "Pure Kovar (.keel) CGU bucket planner + real clang-23 -O2 IR incremental build harness under research/r20_cgu_stable_partition/.",
         "explicit_exclusions": ["Zero C++ (.cpp/.hpp) files"],
         "pinned_revisions": {"keel_sha": PINNED_KEEL_SHA},
         "target_tuple": {"os": "linux", "arch": platform.machine(), "triple": "x86_64-unknown-linux-gnu"},
@@ -268,7 +268,7 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
             "max_variant_count": 3,
             "max_tuning_rounds": 1,
         },
-        "measurement_methods": {"wall_ms": "Real clang-22 -x ir -O2 incremental CGU rebuild wall_ms on function insertion"},
+        "measurement_methods": {"wall_ms": "Real clang-23 -x ir -O2 incremental CGU rebuild wall_ms on function insertion"},
         "warmup_and_repetition_plan": {
             "warmup_sessions": 1,
             "paired_sessions_per_workload": sessions,
@@ -434,13 +434,13 @@ def main() -> int:
 - **四态裁决**：`adopted`（采用 `C_hot_call_affinity_bounded` 保留热调用关联的有界稳定分组，`partition_version` 强制入键）
 - **证据目录**：`research/runs/R-20/confirm-20261206-r1/`
 
-## 1. 100 次修改重排率与真实 `clang-22 -O2` 增量证据
+## 1. 100 次修改重排率与真实 `clang-23 -O2` 增量证据
 
 - **100 次函数增删/移动/正文修改的桶失效重排率**：
   - `A_decl_index_round_robin`：`{audit['churn_rate_across_100_edits_pct']['A_decl_index_round_robin']}%`（声明插入导致全模块连锁重排）
   - `B_stable_symbol_bucket`：`{audit['churn_rate_across_100_edits_pct']['B_stable_symbol_bucket']}%`
   - `C_hot_call_affinity_bounded`：`{audit['churn_rate_across_100_edits_pct']['C_hot_call_affinity_bounded']}%`
-- **Confirm 30 配对真实 `clang-22 -x ir -O2` 增量编译对比**：
+- **Confirm 30 配对真实 `clang-23 -x ir -O2` 增量编译对比**：
   - `C_hot_call_affinity_bounded` vs `A_decl_index_round_robin`：`wall_ms` 中位变化 **`{c_vs_a['wall_ms']['median_delta_pct']}%`**（95% CI `{c_vs_a['wall_ms']['ci95_delta_pct']}`），对象落盘字节减少 **`{c_vs_a['os_write_bytes']['median_delta_pct']}%`**。
   - `B_stable_symbol_bucket` vs `A_decl_index_round_robin`：`wall_ms` 中位变化 `{b_vs_a['wall_ms']['median_delta_pct']}%`。
 """
