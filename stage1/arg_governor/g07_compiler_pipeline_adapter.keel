@@ -1,0 +1,94 @@
+//! KOV-754 (G07): Compiler Pipeline (Frontend Sema, Comptime VM, Lowering, LLVM CGU, ThinLTO/Linker)
+//! Dynamic Budget Wiring, Safepoint Worker Parking, `queued_ir_bytes` Backpressure
+//! & Comptime Deterministic Fuel Isolation. 100% Pure Kovar (Zero C/C++), ARG-02 & ARG-03 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g04_whole_profile_ledger
+import g05_feedback_controller
+import g06_recoverable_wal
+
+pub const PIPE_ACTION_CONTINUE: i64 = 0
+pub const PIPE_ACTION_PARK_AT_SAFEPOINT: i64 = 1
+pub const PIPE_ACTION_DRAIN_NONPREEMPTIBLE: i64 = 2
+pub const PIPE_ACTION_CANCEL_SUPERSEDED_REV: i64 = 3
+pub const PIPE_ACTION_THROTTLE_FRONTEND_IR: i64 = 4
+
+pub struct StageExecutionContext {
+    pub phase_kind: i64
+    pub holds_compiler_lock: bool
+    pub is_external_nonpreemptible_pass: bool
+    pub active_workers: i64
+    pub granted_cpu_milli: i64
+    pub latest_desired_cpu_milli: i64
+    pub queued_ir_bytes: i64
+    pub max_queued_ir_bytes: i64
+    pub doc_revision_superseded: bool
+}
+
+pub struct ExternalLinkerCommandPlan {
+    pub parallel_threads: i64
+    pub mem_limit_bytes: i64
+    pub uses_unregulated_hw_concurrency: bool
+}
+
+@no_suspend
+pub fn g07_workers_from_grant_cpu_milli(granted_cpu_milli: i64) -> i64 {
+    if granted_cpu_milli <= 0 {
+        return 0
+    }
+    let whole = granted_cpu_milli / 1000
+    return if whole >= 1 { whole } else { 1 }
+}
+
+@no_suspend
+pub fn g07_evaluate_stage_safepoint(ctx: StageExecutionContext) -> i64 {
+    if ctx.holds_compiler_lock {
+        return PIPE_ACTION_CONTINUE
+    }
+    if ctx.doc_revision_superseded {
+        return PIPE_ACTION_CANCEL_SUPERSEDED_REV
+    }
+    let is_front = ctx.phase_kind == PHASE_FRONTEND_SEMA || ctx.phase_kind == PHASE_LOWERING_IR
+    if is_front && ctx.queued_ir_bytes >= ctx.max_queued_ir_bytes {
+        return PIPE_ACTION_THROTTLE_FRONTEND_IR
+    }
+    if ctx.latest_desired_cpu_milli < ctx.granted_cpu_milli {
+        if ctx.is_external_nonpreemptible_pass {
+            return PIPE_ACTION_DRAIN_NONPREEMPTIBLE
+        }
+        return PIPE_ACTION_PARK_AT_SAFEPOINT
+    }
+    return PIPE_ACTION_CONTINUE
+}
+
+@no_suspend
+pub fn g07_plan_external_linker_threads(granted_cpu_milli: i64, granted_mem_bytes: i64) -> ExternalLinkerCommandPlan {
+    let threads = g07_workers_from_grant_cpu_milli(granted_cpu_milli)
+    return ExternalLinkerCommandPlan {
+        parallel_threads: threads,
+        mem_limit_bytes: granted_mem_bytes,
+        uses_unregulated_hw_concurrency: false,
+    }
+}
+
+@no_suspend
+pub fn g07_eval_comptime_deterministic(
+    input_seed: i64,
+    steps: i64,
+    comptime_step_fuel: i64,
+    _dynamic_cpu_grant_milli: i64
+) -> i64 {
+    if steps > comptime_step_fuel {
+        return -1
+    }
+    let mut acc = input_seed & 0x3FFFFFFF
+    let mut i: i64 = 0
+    while i < steps {
+        acc = (((acc & 0x3FFFFFFF) * 33) + i + 5) & 0x7FFFFFFFFFFFFFFF
+        i = i + 1
+    }
+    return acc
+}
