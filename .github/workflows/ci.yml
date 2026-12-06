@@ -10,6 +10,58 @@ permissions:
   contents: read
 
 jobs:
+  prebuilt-suites:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Install prebuilt Kova
+        id: setup-kova
+        uses: kova-pl/setup-kova@main
+        continue-on-error: true
+        with:
+          version: '0.4.3'
+          token: ${{ github.token }}
+
+      - name: Locate the prebuilt SDK
+        id: prebuilt
+        if: steps.setup-kova.outcome == 'success'
+        env:
+          SETUP_KOVA_PATH: ${{ steps.setup-kova.outputs.kova-path }}
+          SETUP_KOVA_VERSION: ${{ steps.setup-kova.outputs.version }}
+          SETUP_KOVA_TARGET: ${{ steps.setup-kova.outputs.target }}
+          SETUP_KOVA_DIGEST: ${{ steps.setup-kova.outputs.digest }}
+        run: python3 scripts/prepare_ci_kova.py
+
+      - name: Report unavailable prebuilt compiler
+        if: steps.setup-kova.outcome == 'failure'
+        run: echo '::notice::Prebuilt Kova installation failed. See the setup-kova step for details.'
+
+      - name: Run prebuilt compiler smoke suites
+        if: steps.prebuilt.outcome == 'success'
+        shell: bash
+        env:
+          KEELC: ${{ steps.prebuilt.outputs.keelc }}
+          KEELC_BIN: ${{ steps.prebuilt.outputs.keelc }}
+        run: |
+          export PATH="$(dirname "$KEELC"):$PATH"
+          kova --version
+          keelc --version
+          keelc test tests/fv_kova_corpus/verified_algorithms.kova
+          python3 -B -m unittest -v \
+            tests/coverage/test_c1_region_contract_e2e.py \
+            tests/dev_cache/test_d8_compile_time_ratchet_purity.py \
+            tests/arg_governor/test_kov748_g01_config.py \
+            tests/test_fv_f4_frame_invariants.py \
+            tests/web_kova/test_web_c1_portable_profile.py
+
   linux-x64:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
