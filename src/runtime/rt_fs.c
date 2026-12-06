@@ -1086,6 +1086,11 @@ keel_io_err_t keel_osfs_read_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t
     return result;
 }
 
+keel_io_err_t keel_osfs_read_at_bytes(keel_osfs_t* fs, const char* path, size_t path_len,
+                                    uint64_t offset, uint8_t* data, size_t len, size_t* out_n) {
+    return keel_osfs_read_at(fs, (keel_path_view_t){path, path_len}, offset, data, len, out_n);
+}
+
 keel_io_err_t keel_osfs_write_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t offset,
                                 const uint8_t* data, size_t len, size_t* out_n) {
     if (out_n) *out_n = 0;
