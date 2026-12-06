@@ -1191,18 +1191,19 @@ def verify_runtime(compiler):
             encoding="utf-8",
         )
         headers = json.dumps(f"-iquote{INCLUDE_DIR}", ensure_ascii=False)
+        c_standard = "-std=c11" if os.name == "nt" else "-std=c99"
         (project / "build.keel").write_text(f"""\
 pub fn build(mut b: Build) -> void {{
     let probe = b.add_exe("runtime_probe", b.path("main.keel"))
     probe.add_c_source_files([b.path("runtime_probe.c")],
-        ["-std=c99", "-pedantic-errors", "-Wall", "-Wextra", "-O2", {headers}])
+        ["{c_standard}", "-pedantic-errors", "-Wall", "-Wextra", "-O2", {headers}])
 }}
 """, encoding="utf-8")
 
         cache = f"--global-cache-dir={project / 'cache'}"
         binary = project / ("probe.exe" if os.name == "nt" else "probe")
         run("Keel frontend", compiler, "check", source, cache, cwd=project, env=env)
-        run("C99 and Keel compilation and native link", compiler, "build", project,
+        run("C and Keel compilation and native link", compiler, "build", project,
             cache, "--release", "-o", binary, cwd=project, env=env)
 
         if os.name == "nt":

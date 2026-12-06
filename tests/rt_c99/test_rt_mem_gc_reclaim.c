@@ -170,6 +170,10 @@ typedef struct {
     unsigned cleanup_step;
 } CancelCase;
 
+static uint64_t island_refs(const keel_island_t* island) {
+    return atomic_load_explicit(&island->island_refs, memory_order_seq_cst);
+}
+
 static void run_shielded_unpin_case(void* arg) {
     const bool queued = *(const bool*)arg;
     keel_local_gc_t* gc = keel_local_gc_create((queued ? 4 : 2) * sizeof(Node));
@@ -200,7 +204,7 @@ static void run_shielded_unpin_case(void* arg) {
 
 static void unpin_on_cancel(void* arg, keel_cleanup_reason_t reason) {
     CancelCase* test = arg;
-    check(reason == KEEL_CLEANUP_CANCEL && test->cleanup_step == 0 && atomic_load(&test->imported->island_refs) == 2,
+    check(reason == KEEL_CLEANUP_CANCEL && test->cleanup_step == 0 && island_refs(test->imported) == 2,
           "unpin cleanup runs before destruction");
     keel_local_gc_unpin_mut_for_destroy(test->gc, 31);
     check(keel_local_gc_stats(test->gc).total_collections == 0, "skip a queued GC during cancel cleanup");
@@ -209,7 +213,7 @@ static void unpin_on_cancel(void* arg, keel_cleanup_reason_t reason) {
 
 static void after_gc_cleanup(void* arg, keel_cleanup_reason_t reason) {
     CancelCase* test = arg;
-    check(reason == KEEL_CLEANUP_CANCEL && test->cleanup_step == 1 && atomic_load(&test->imported->island_refs) == 1,
+    check(reason == KEEL_CLEANUP_CANCEL && test->cleanup_step == 1 && island_refs(test->imported) == 1,
           "scoped GC releases its frozen import between the two cleanups");
     ++test->cleanup_step;
 }
@@ -277,13 +281,13 @@ static void test_cancel_and_cleanup(void) {
     keel_local_gc_t* gc = keel_local_gc_create_scoped(KEEL_CHUNK_SIZE);
     keel_cleanup_node_t* gc_mark = keel_cleanup_top();
     check(gc && gc_mark != &outer && keel_local_gc_import_frozen(gc, island) == ref.ptr &&
-              atomic_load(&island->island_refs) == 2, "save the scoped GC cleanup as an unwind mark");
+              island_refs(island) == 2, "save the scoped GC cleanup as an unwind mark");
     keel_cleanup_push(&destroy, KEEL_CLEANUP_KIND_DEFER, destroy_gc_cleanup, gc);
     keel_cleanup_unwind_to(gc_mark, KEEL_CLEANUP_NORMAL);
-    check(keel_cleanup_top() == gc_mark && !outer_ran && atomic_load(&island->island_refs) == 1,
+    check(keel_cleanup_top() == gc_mark && !outer_ran && island_refs(island) == 1,
           "explicit destruction releases the import and preserves the active unwind mark");
     keel_cleanup_unwind_to(mark, KEEL_CLEANUP_NORMAL);
-    check(keel_cleanup_top() == mark && outer_ran && atomic_load(&island->island_refs) == 1,
+    check(keel_cleanup_top() == mark && outer_ran && island_refs(island) == 1,
           "unwind through the retained mark without destroying the GC twice");
     keel_island_release_frozen(island);
 }

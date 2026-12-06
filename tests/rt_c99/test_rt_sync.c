@@ -42,16 +42,36 @@
 #include <unistd.h>
 #endif
 #define ARRAY_COUNT(array) (sizeof(array) / sizeof((array)[0]))
-/* GCC/Clang scalar atomic intrinsics let test state keep the C++ memory orders
- * in C99 mode, including the release/acquire gate in the close race. */
+/* Keep the same memory orders in MSVC C11 and strict C99 builds. */
+#if defined(_MSC_VER) && !defined(__clang__)
+#define TEST_ATOMIC(type) _Atomic(type)
+#define TEST_ACQUIRE memory_order_acquire
+#define TEST_RELEASE memory_order_release
+#define TEST_RELAXED memory_order_relaxed
+#define TEST_ACQ_REL memory_order_acq_rel
+#define TEST_SEQ_CST memory_order_seq_cst
+#define test_init(ptr, value) atomic_init((ptr), (value))
+#define test_load_explicit(ptr, order) (atomic_load_explicit((ptr), (order)))
+#define test_store_explicit(ptr, value, order) atomic_store_explicit((ptr), (value), (order))
+#define test_fetch_add_explicit(ptr, value, order) (atomic_fetch_add_explicit((ptr), (value), (order)))
+#define test_fetch_sub_explicit(ptr, value, order) (atomic_fetch_sub_explicit((ptr), (value), (order)))
+#else
+#define TEST_ATOMIC(type) type
+#define TEST_ACQUIRE __ATOMIC_ACQUIRE
+#define TEST_RELEASE __ATOMIC_RELEASE
+#define TEST_RELAXED __ATOMIC_RELAXED
+#define TEST_ACQ_REL __ATOMIC_ACQ_REL
+#define TEST_SEQ_CST __ATOMIC_SEQ_CST
+#define test_init(ptr, value) (*(ptr) = (value))
 #define test_load_explicit(ptr, order) __atomic_load_n((ptr), (order))
 #define test_store_explicit(ptr, value, order) __atomic_store_n((ptr), (value), (order))
 #define test_fetch_add_explicit(ptr, value, order) __atomic_fetch_add((ptr), (value), (order))
 #define test_fetch_sub_explicit(ptr, value, order) __atomic_fetch_sub((ptr), (value), (order))
-#define test_load(ptr) test_load_explicit((ptr), __ATOMIC_SEQ_CST)
-#define test_store(ptr, value) test_store_explicit((ptr), (value), __ATOMIC_SEQ_CST)
-#define test_fetch_add(ptr, value) test_fetch_add_explicit((ptr), (value), __ATOMIC_SEQ_CST)
-#define test_fetch_sub(ptr, value) test_fetch_sub_explicit((ptr), (value), __ATOMIC_SEQ_CST)
+#endif
+#define test_load(ptr) test_load_explicit((ptr), TEST_SEQ_CST)
+#define test_store(ptr, value) test_store_explicit((ptr), (value), TEST_SEQ_CST)
+#define test_fetch_add(ptr, value) test_fetch_add_explicit((ptr), (value), TEST_SEQ_CST)
+#define test_fetch_sub(ptr, value) test_fetch_sub_explicit((ptr), (value), TEST_SEQ_CST)
 /* Shared stress cases and callbacks carry the same source line IDs as direct checks. */
 #define CHECK(source_line, condition) do { \
     if (!(condition)) fail(source_line, __LINE__, #condition); \
@@ -127,12 +147,12 @@ static void trigger_cancel(void* arg) { keel_cancel_trigger(arg); }
 static void init_canceled(keel_cancel_state_t* token) { keel_cancel_init(token, NULL, 0);
     keel_cancel_trigger(token); }
 static void signal_completion(void* arg) { keel_completion_signal(arg); }
-static void count_cancel(void* arg) { int* hits = arg;
+static void count_cancel(void* arg) { TEST_ATOMIC(int)* hits = arg;
     test_fetch_add(hits, 1); }
 
 static void test_cancel_subscriptions(void) { keel_cancel_state_t root, branch, shield;
     keel_cancel_init(&root, NULL, 0); keel_cancel_init(&branch, &root, 0); keel_cancel_init_shielded(&shield, 0); keel_cancel_state_t leaves[40];
-    keel_cancel_subscription_t* subscriptions[40]; int hits = 0;
+    keel_cancel_subscription_t* subscriptions[40]; TEST_ATOMIC(int) hits = 0;
     for (size_t i = 0; i < ARRAY_COUNT(leaves); ++i) {
         keel_cancel_init(&leaves[i], &branch, 0); subscriptions[i] = keel_cancel_subscribe(&leaves[i], count_cancel, &hits); CHECK(44, subscriptions[i] != NULL); }
     keel_cancel_unsubscribe(subscriptions[0]); keel_cancel_subscription_t* shield_subscription = keel_cancel_subscribe(&shield, count_cancel, &hits);
@@ -160,7 +180,9 @@ typedef struct { int producers, consumers, items;
     int timeout_seconds, create_line, send_line, receive_line, unique_line, totals_line, seen_line; bool cross_carrier, close_race;
 } TransferCase;
 typedef struct { const TransferCase* scenario;
-    keel_mpmc_chan_t* channel; unsigned* seen; int producers_left, received, accepted; int64_t checksum, deadline; keel_wait_status_t* sent; bool start;
+    keel_mpmc_chan_t* channel; TEST_ATOMIC(unsigned)* seen;
+    TEST_ATOMIC(int) producers_left, received, accepted; TEST_ATOMIC(int64_t) checksum;
+    int64_t deadline; TEST_ATOMIC(keel_wait_status_t)* sent; TEST_ATOMIC(bool) start;
 } TransferStress;
 typedef struct { TransferStress* stress; int index; } TransferProducer;
 static int64_t transfer_deadline(const TransferStress* stress) {
@@ -168,16 +190,16 @@ static int64_t transfer_deadline(const TransferStress* stress) {
 static void transfer_produce(void* arg) { TransferProducer* producer = arg;
     TransferStress* stress = producer->stress; const TransferCase* scenario = stress->scenario; const int count = scenario->items / scenario->producers;
     const int first = scenario->cross_carrier ? producer->index : producer->index * count; const int step = scenario->cross_carrier ? scenario->producers : 1;
-    while (scenario->close_race && !test_load_explicit(&stress->start, __ATOMIC_ACQUIRE)) keel_wait_spin_yield();
+    while (scenario->close_race && !test_load_explicit(&stress->start, TEST_ACQUIRE)) keel_wait_spin_yield();
     for (int i = 0; i < count; ++i) {
         const int value = first + i * step; keel_wait_status_t status = keel_mpmc_chan_send_wait(stress->channel, value, NULL, transfer_deadline(stress));
         if (scenario->close_race) {
-            test_store_explicit(&stress->sent[value], status, __ATOMIC_RELAXED);
-            if (status == KEEL_WAIT_OK) test_fetch_add_explicit(&stress->accepted, 1, __ATOMIC_RELAXED);
+            test_store_explicit(&stress->sent[value], status, TEST_RELAXED);
+            if (status == KEEL_WAIT_OK) test_fetch_add_explicit(&stress->accepted, 1, TEST_RELAXED);
         } else {
             CHECK(scenario->send_line, status == KEEL_WAIT_OK); }
     }
-    if (scenario->close_race) test_fetch_sub_explicit(&stress->producers_left, 1, __ATOMIC_ACQ_REL);
+    if (scenario->close_race) test_fetch_sub_explicit(&stress->producers_left, 1, TEST_ACQ_REL);
     else if (test_fetch_sub(&stress->producers_left, 1) == 1) keel_mpmc_chan_close(stress->channel);
 }
 static void transfer_consume(void* arg) { TransferStress* stress = arg;
@@ -187,7 +209,7 @@ static void transfer_consume(void* arg) { TransferStress* stress = arg;
         if (status == KEEL_SYNC_WAIT_CLOSED) return;
         CHECK(scenario->receive_line, status == KEEL_WAIT_OK && value >= 0 && value < scenario->items);
         CHECK(scenario->unique_line, test_fetch_add(&stress->seen[value], 1) == 0);
-        if (scenario->close_race) test_fetch_add_explicit(&stress->received, 1, __ATOMIC_RELAXED);
+        if (scenario->close_race) test_fetch_add_explicit(&stress->received, 1, TEST_RELAXED);
         else {
             test_fetch_add(&stress->received, 1); test_fetch_add(&stress->checksum, value); }
     }
@@ -196,14 +218,14 @@ static void join_threads(keel_os_thread_t* threads, size_t count) {
     for (size_t i = 0; i < count; ++i) keel_os_thread_join(threads[i]);
 }
 static void close_after_sends(void* arg) { TransferStress* stress = arg;
-    while (!test_load_explicit(&stress->start, __ATOMIC_ACQUIRE)) keel_wait_spin_yield();
-    while (test_load_explicit(&stress->accepted, __ATOMIC_RELAXED) < 256 &&
-          test_load_explicit(&stress->producers_left, __ATOMIC_ACQUIRE) != 0) keel_wait_spin_yield();
+    while (!test_load_explicit(&stress->start, TEST_ACQUIRE)) keel_wait_spin_yield();
+    while (test_load_explicit(&stress->accepted, TEST_RELAXED) < 256 &&
+          test_load_explicit(&stress->producers_left, TEST_ACQUIRE) != 0) keel_wait_spin_yield();
     keel_mpmc_chan_close(stress->channel); }
 static void check_closed_transfer(TransferStress* stress) { CHECK(362, test_load(&stress->producers_left) == 0);
     CHECK(363, test_load(&stress->accepted) > 0); CHECK(364, test_load(&stress->received) == test_load(&stress->accepted)); int accepted = 0;
     for (int i = 0; i < stress->scenario->items; ++i) {
-        const keel_wait_status_t status = test_load_explicit(&stress->sent[i], __ATOMIC_RELAXED);
+        const keel_wait_status_t status = test_load_explicit(&stress->sent[i], TEST_RELAXED);
         if (status == KEEL_WAIT_OK) {
             ++accepted; CHECK(371, test_load(&stress->seen[i]) == 1);
         } else if (status == KEEL_SYNC_WAIT_CLOSED) {
@@ -211,20 +233,29 @@ static void check_closed_transfer(TransferStress* stress) { CHECK(362, test_load
         } else CHECK(375, false); }
     CHECK(378, accepted == test_load(&stress->accepted)); }
 static void run_raw_transfer(TransferStress* stress, TransferProducer* args) { const TransferCase* scenario = stress->scenario;
-    keel_os_thread_t threads[scenario->producers + scenario->consumers]; stress->deadline = after(scenario->timeout_seconds * second);
+    const size_t thread_count = (size_t)(scenario->producers + scenario->consumers);
+    keel_os_thread_t* threads = malloc(thread_count * sizeof(*threads)); CHECK(0, threads);
+    stress->deadline = after(scenario->timeout_seconds * second);
     for (int i = 0; i < scenario->producers; ++i) threads[i] = start_thread(transfer_produce, &args[i]);
     keel_os_thread_t closer = {0};
     if (scenario->close_race) closer = start_thread(close_after_sends, stress);
     for (int i = 0; i < scenario->consumers; ++i) {
         threads[scenario->producers + i] = start_thread(transfer_consume, stress); }
     if (scenario->close_race) {
-        test_store_explicit(&stress->start, true, __ATOMIC_RELEASE); keel_os_thread_join(closer); }
-    join_threads(threads, ARRAY_COUNT(threads)); }
-static void run_transfer(const TransferCase* scenario, size_t capacity) { unsigned seen[scenario->items];
-    keel_wait_status_t sent[scenario->close_race ? scenario->items : 1]; memset(seen, 0, sizeof(seen)); memset(sent, 0, sizeof(sent));
+        test_store_explicit(&stress->start, true, TEST_RELEASE); keel_os_thread_join(closer); }
+    join_threads(threads, thread_count);
+    free(threads); }
+static void run_transfer(const TransferCase* scenario, size_t capacity) {
+    const size_t sent_count = scenario->close_race ? (size_t)scenario->items : 1;
+    TEST_ATOMIC(unsigned)* seen = malloc((size_t)scenario->items * sizeof(*seen));
+    TEST_ATOMIC(keel_wait_status_t)* sent = malloc(sent_count * sizeof(*sent));
+    TransferProducer* producers = malloc((size_t)scenario->producers * sizeof(*producers));
+    CHECK(0, seen && sent && producers);
+    for (int i = 0; i < scenario->items; ++i) test_init(&seen[i], 0);
+    for (size_t i = 0; i < sent_count; ++i) test_init(&sent[i], 0);
     TransferStress stress = { .scenario = scenario, .channel = keel_mpmc_chan_create(capacity), .seen = seen, .sent = sent,
         .producers_left = scenario->producers, };
-    CHECK(scenario->create_line, stress.channel); TransferProducer producers[scenario->producers];
+    CHECK(scenario->create_line, stress.channel);
     for (int i = 0; i < scenario->producers; ++i) producers[i] = (TransferProducer){&stress, i};
     keel_ws_sched_t* ws = NULL; keel_local_sched_t* local = NULL;
     if (scenario->cross_carrier) {
@@ -244,7 +275,8 @@ static void run_transfer(const TransferCase* scenario, size_t capacity) { unsign
     }
     if (local) keel_local_sched_destroy(local);
     if (ws) keel_ws_sched_destroy(ws);
-    keel_mpmc_chan_destroy(stress.channel); }
+    keel_mpmc_chan_destroy(stress.channel);
+    free(producers); free(sent); free(seen); }
 /* Worker counts, total items, timeout in seconds, then source check lines. */
 static const TransferCase cross_carrier = {6, 6, 6000, 0, 111, 90, 102, 103, 130, 132, true, false};
 static const TransferCase vyukov = {4, 4, 120000, 30, 150, 157, 169, 170, 177, 179, false, false};
@@ -252,7 +284,8 @@ static const TransferCase bounded_capacity = {3, 3, 36000, 20, 267, 274, 286, 28
 static const TransferCase close_race = { .producers = 4, .consumers = 4, .items = 200000, .timeout_seconds = 20, .create_line = 317,
     .receive_line = 352, .unique_line = 354, .close_race = true, };
 typedef struct { keel_mpmc_chan_t* channel;
-    keel_completion_t* parked; int64_t value, expected; int assertion; bool receive, returned; keel_wait_status_t status;
+    keel_completion_t* parked; int64_t value, expected; int assertion; bool receive;
+    TEST_ATOMIC(bool) returned; TEST_ATOMIC(keel_wait_status_t) status;
 } BlockingChannelOp;
 static void run_blocking_channel_op(void* arg) { BlockingChannelOp* op = arg;
     if (op->parked) observe_park(op->parked);
@@ -379,7 +412,8 @@ static void test_select_rendezvous(void) { CHANNEL(562, channel, 0);
     keel_mpmc_chan_close(channel); CHECK(616, keel_select_wait(arms, 2, NULL, 0, &winner) == KEEL_SYNC_WAIT_CLOSED && winner < 2); keel_ws_sched_destroy(ws);
     keel_mpmc_chan_destroy(channel); }
 typedef struct { keel_mpmc_chan_t* channels[2];
-    unsigned* seen; int per_worker, items, received; int64_t deadline, checksum; bool inline_abi;
+    TEST_ATOMIC(unsigned)* seen; int per_worker, items; TEST_ATOMIC(int) received;
+    int64_t deadline; TEST_ATOMIC(int64_t) checksum; bool inline_abi;
 } SelectStress;
 typedef struct { SelectStress* stress; int offset; } SelectProducer;
 static void select_stress_send(void* arg) { SelectProducer* producer = arg;
@@ -406,15 +440,19 @@ static void select_stress_receive(void* arg) { SelectStress* run = arg;
                   test_fetch_add(&run->seen[value], 1) == 0); }
     }
 }
-static void test_select_stress(bool inline_abi) { const int peers = inline_abi ? 2 : 4, per_worker = inline_abi ? 50000 : 20000;
-    const int items = peers * per_worker; unsigned seen[items]; memset(seen, 0, sizeof(seen));
+static void test_select_stress(bool inline_abi) {
+    enum { raw_peers = 2, scheduler_peers = 4 };
+    const int peers = inline_abi ? raw_peers : scheduler_peers, per_worker = inline_abi ? 50000 : 20000;
+    const int items = peers * per_worker;
+    TEST_ATOMIC(unsigned)* seen = malloc((size_t)items * sizeof(*seen)); CHECK(0, seen);
+    for (int i = 0; i < items; ++i) test_init(&seen[i], 0);
     SelectStress run = {.seen = seen, .per_worker = per_worker, .items = items, .inline_abi = inline_abi};
     for (size_t i = 0; i < ARRAY_COUNT(run.channels); ++i) run.channels[i] = keel_mpmc_chan_create(64);
-    SelectProducer senders[peers];
+    SelectProducer senders[scheduler_peers];
     for (int i = 0; i < peers; ++i) senders[i] = (SelectProducer){&run, i * per_worker};
     keel_ws_sched_t* ws = NULL;
     if (inline_abi) {
-        CHECK(1939, run.channels[0] && run.channels[1]); keel_os_thread_t threads[2 * peers];
+        CHECK(1939, run.channels[0] && run.channels[1]); keel_os_thread_t threads[2 * raw_peers];
         for (int i = 0; i < peers; ++i) threads[i] = start_thread(select_stress_send, &senders[i]);
         for (int i = 0; i < peers; ++i) threads[peers + i] = start_thread(select_stress_receive, &run);
         join_threads(threads, ARRAY_COUNT(threads)); CHECK(1978, test_load(&run.received) == items && test_load(&run.checksum) == (int64_t)items * (items - 1) / 2);
@@ -426,6 +464,7 @@ static void test_select_stress(bool inline_abi) { const int peers = inline_abi ?
     for (int i = 0; i < items; ++i) CHECK(inline_abi ? 1982 : 665, test_load(&run.seen[i]) == 1);
     if (ws) keel_ws_sched_destroy(ws);
     for (size_t i = 0; i < ARRAY_COUNT(run.channels); ++i) keel_mpmc_chan_destroy(run.channels[i]);
+    free(seen);
 }
 typedef struct { keel_mpmc_chan_t* channels[2];
     keel_cancel_state_t cancel; keel_completion_t started; int64_t output; size_t winner; keel_wait_status_t status; bool sending, cancel_first;
@@ -578,7 +617,7 @@ static void test_abi_select_cancellation(void) { WS(1030, ws, 2);
         keel_vthread_slot_destroy(slot); keel_vthread_chan_destroy(test.channel); }
     keel_ws_sched_destroy(ws); }
 enum { abi_producers = 4 }; enum { abi_items = 2400 };
-typedef struct { int64_t channels[2]; unsigned seen[abi_items]; int producers_left; } AbiSelectStress;
+typedef struct { int64_t channels[2]; TEST_ATOMIC(unsigned) seen[abi_items]; TEST_ATOMIC(int) producers_left; } AbiSelectStress;
 typedef struct { AbiSelectStress* stress; int index; } AbiSelectProducer;
 static void abi_select_produce(void* arg) { AbiSelectProducer* producer = arg;
     AbiSelectStress* stress = producer->stress; int64_t sel = keel_abi_select_create(3); CHECK(1084, sel); keel_abi_select_set_tick(sel, 2, 5 * second);
@@ -698,7 +737,7 @@ static void test_comutex_contention(void) { WS(1363, ws, 4);
     for (int i = 0; i < 4; ++i) SPAWN_WS(1369, ws, increment_under_mutex, &counter);
     keel_os_thread_join(first); keel_os_thread_join(second_thread); CHECK(1373, keel_ws_sched_wait_idle(ws, after(5 * second)) && counter.count == 3000);
     keel_ws_sched_destroy(ws); }
-typedef struct { keel_once_t once; keel_completion_t started, parked; int calls, published; } OnceRetry;
+typedef struct { keel_once_t once; keel_completion_t started, parked; TEST_ATOMIC(int) calls; int published; } OnceRetry;
 static bool initialize_once(void* arg) { OnceRetry* retry = arg;
     if (test_fetch_add(&retry->calls, 1) == 0) {
         keel_completion_signal(&retry->started); WAIT_EVENT(1390, &retry->parked, after(second));
@@ -716,7 +755,7 @@ static void test_once_retry(void) { OnceRetry retry = {0};
     CHECK(1421, keel_once_call(&retry.once, initialize_once, &retry, NULL, 0) == KEEL_WAIT_OK && test_load(&retry.calls) == 2 &&
           retry.published == 42);
     keel_local_sched_destroy(local); }
-typedef struct { keel_singleflight_t flight; keel_once_map_t* map; bool legacy_follower; keel_completion_t started, parked; int calls; } FlightTest;
+typedef struct { keel_singleflight_t flight; keel_once_map_t* map; bool legacy_follower; keel_completion_t started, parked; TEST_ATOMIC(int) calls; } FlightTest;
 static int64_t load_flight(int64_t key, void* arg) { FlightTest* test = arg;
     if (test_fetch_add(&test->calls, 1) == 0) {
         keel_completion_signal(&test->started); WAIT_EVENT(1439, &test->parked, after(second)); }
@@ -753,7 +792,7 @@ static void test_singleflight_and_once_map(void) { WS(1470, ws, 4);
     keel_ws_sched_destroy(ws); }
 typedef struct { keel_ws_sched_t* ws;
     keel_local_sched_t* local; keel_mpmc_chan_t* channel; keel_vsupervisor_t* supervisor; keel_cancel_state_t root; keel_shutdown_t never_triggered;
-    keel_completion_t owner_parked, child_parked, child_canceled, allow_exit; bool child_exited, owner_exited, detached;
+    keel_completion_t owner_parked, child_parked, child_canceled, allow_exit; TEST_ATOMIC(bool) child_exited, owner_exited; bool detached;
 } ScopeTest;
 static keel_vscope_t* make_scope(ScopeTest* test, keel_cancel_state_t* parent, int64_t deadline) {
     return test->local ? keel_vscope_create_local(test->local, parent, deadline)
@@ -777,7 +816,7 @@ static void join_scope_children(void* arg) { ScopeTest* test = arg;
     observe_park(NULL); CHECK(1571, test_load(&test->child_exited)); CHECK(1572, !keel_cancel_is_canceled(&test->root));
     CHECK(1573, keel_vscope_spawn(scope, fail_scope_child, test) == KEEL_SPAWN_SHUTTING_DOWN); keel_vscope_destroy(scope); test_store(&test->owner_exited, true); }
 SCOPED_TASK(increment_scope_child) {
-    UNUSED_SCOPE_METADATA; int* calls = arg; test_fetch_add(calls, 1);
+    UNUSED_SCOPE_METADATA; TEST_ATOMIC(int)* calls = arg; test_fetch_add(calls, 1);
     return 0; }
 typedef struct { keel_local_sched_t* local; keel_completion_t canceled; bool cleaned, joined; } ScopeDeadlineTest;
 static int deadline_scope_child(keel_cancel_state_t* cancel, void* ctx, int64_t* out) {
@@ -791,7 +830,7 @@ static void join_deadline_scope(void* arg) { ScopeDeadlineTest* state = arg;
     state->joined = true; keel_vscope_destroy(scope); }
 
 static void test_scope_deadlines(void) { LOCAL(1622, local, 0);
-    CANCEL_TOKEN(parent, 1); int calls = 0; keel_task_scope_group_t legacy; keel_task_scope_group_init(&legacy, &parent, 0);
+    CANCEL_TOKEN(parent, 1); TEST_ATOMIC(int) calls = 0; keel_task_scope_group_t legacy; keel_task_scope_group_init(&legacy, &parent, 0);
     CHECK(1628, keel_task_scope_spawn(&legacy, increment_scope_child, &calls) == -1 && legacy.task_count == 0);
     keel_vscope_t* expired = keel_vscope_create_local(local, &parent, 0);
     CHECK(1631, expired && keel_vscope_spawn(expired, increment_scope_child, &calls) == KEEL_SPAWN_SHUTTING_DOWN &&
@@ -801,7 +840,7 @@ static void test_scope_deadlines(void) { LOCAL(1622, local, 0);
           keel_local_sched_wait_idle(local, after(5 * second)) && test.joined);
     keel_local_sched_destroy(local); }
 static void test_scope_exit_races(void) { WS(1673, ws, 4);
-    int finished = 0;
+    TEST_ATOMIC(int) finished = 0;
     for (int round = 0; round < 250; ++round) {
         keel_vscope_t* scope = keel_vscope_create_ws(ws, NULL, 0); CHECK(1677, scope && keel_vscope_spawn(scope, increment_scope_child, &finished) == KEEL_SPAWN_OK);
         CHECK(1679, keel_vscope_join(scope) == 0 && test_load(&finished) == round + 1); keel_vscope_destroy(scope); }
@@ -888,7 +927,7 @@ static void test_buffered_direct_handoff_fifo(void) { CHANNEL(1851, channel, 4);
     CHECK(1914, keel_wait_op_park(&third, (uint64_t)after(second)) == KEEL_WAIT_COMPLETED && third_value == 40);
     CHECK(1917, atomic_load_explicit(&third_node.done, memory_order_acquire) == 1); keel_mpmc_chan_wait_op_cancel_recv(channel, &third, &third_node);
     keel_wait_op_destroy(&third); keel_mpmc_chan_destroy(channel); }
-typedef struct { keel_wait_gate_t gate; int owned; bool overlap; } WaitGateTest;
+typedef struct { keel_wait_gate_t gate; TEST_ATOMIC(int) owned; TEST_ATOMIC(bool) overlap; } WaitGateTest;
 static void contend_wait_gate(void* arg) { WaitGateTest* test = arg;
     for (int j = 0; j < 20000; ++j) {
         keel_wait_gate_lock(&test->gate);
@@ -973,7 +1012,7 @@ static void test_reserved_select_group(bool commit) {
         CHECK(2194, !keel_completion_is_done(&test.sender_done)); SPAWN_WS(2196, scheduler, reserved_select_cleanup_receiver, &test);
         CHECK(2198, wait_for_event(&test.cleanup_done, test.deadline) && wait_for_event(&test.sender_done, test.deadline)); }
     WS_IDLE(2211, scheduler, test.deadline); keel_ws_sched_destroy(scheduler); keel_mpmc_chan_destroy(test.channel); }
-typedef struct { keel_mpmc_chan_t* channel; keel_carrier_wait_node_t node; TestSemaphore armed; bool done; } ReservedSender;
+typedef struct { keel_mpmc_chan_t* channel; keel_carrier_wait_node_t node; TestSemaphore armed; TEST_ATOMIC(bool) done; } ReservedSender;
 static void run_reserved_sender(void* arg) { ReservedSender* test = arg;
     keel_wait_op_t send_op; keel_wait_status_t send_status = KEEL_WAIT_PENDING; CHECK(2241, keel_wait_op_init(&send_op));
     CHECK(2242, !keel_mpmc_chan_wait_op_arm_send(test->channel, 7, &send_op, &test->node, &send_status)); test_semaphore_post(&test->armed);
@@ -1030,7 +1069,7 @@ static void test_sticky_cancel_and_shields(void) { keel_ws_sched_t* scheduler = 
         keel_completion_init(&test.parking); SPAWN_WS(2359, scheduler, tasks[i], &test); WAIT_EVENT(2361, &test.parking, after(5 * second));
         keel_task_cancel_exec(test.exec); WS_IDLE(2364, scheduler, after(5 * second)); }
     keel_ws_sched_destroy(scheduler); keel_io_reactor_destroy(test.reactor); keel_mpmc_chan_destroy(test.channel); }
-typedef struct { keel_cancel_state_t token; keel_cancel_subscription_t* subscription; keel_exec_rec_t* exec; int hits; } SubscriptionProbe;
+typedef struct { keel_cancel_state_t token; keel_cancel_subscription_t* subscription; keel_exec_rec_t* exec; TEST_ATOMIC(int) hits; } SubscriptionProbe;
 static void subscribe_from_task(void* arg) { SubscriptionProbe* state = arg;
     state->exec = keel_task_current_exec(); state->subscription = keel_cancel_subscribe(&state->token, count_cancel, &state->hits); }
 static void test_cancel_subscription_outlives_task(void) { SubscriptionProbe probe = {0};
@@ -1040,7 +1079,7 @@ static void test_cancel_subscription_outlives_task(void) { SubscriptionProbe pro
     keel_local_sched_destroy(scheduler); CHECK(2388, probe.exec && probe.subscription); keel_task_cancel_exec(probe.exec); CHECK(2390, test_load(&probe.hits) == 1);
     keel_cancel_unsubscribe(probe.subscription); }
 typedef struct { keel_cancel_source_t sources[3];
-    keel_completion_t parking; keel_exec_rec_t* exec; keel_carrier_waker_t waker; size_t notified;
+    keel_completion_t parking; keel_exec_rec_t* exec; keel_carrier_waker_t waker; TEST_ATOMIC(size_t) notified;
 } TriggerProbe;
 static void notify_trigger_probe(void* arg) { TriggerProbe* state = arg;
     if (test_fetch_add(&state->notified, 1) + 1 == ARRAY_COUNT(state->sources)) keel_waker_wake(state->waker);
@@ -1055,7 +1094,7 @@ static void park_after_triggering_token(void* arg) { TriggerProbe* state = arg;
     observe_park(&state->parking); bool woke = carrier.hooks->park(carrier.carrier, state->waker, after(5 * second)); observe_park(NULL);
     CHECK(2428, woke && keel_task_is_canceled());
     for (size_t i = 0; i < ARRAY_COUNT(subscriptions); ++i) keel_cancel_unsubscribe(subscriptions[i]);
-    carrier.hooks->disarm(carrier.carrier, state->waker); keel_waker_release(state->waker); int late = 0;
+    carrier.hooks->disarm(carrier.carrier, state->waker); keel_waker_release(state->waker); TEST_ATOMIC(int) late = 0;
     CHECK(2433, !keel_cancel_subscribe(keel_cancel_source_token(&state->sources[0]), count_cancel, &late) && test_load(&late) == 1); }
 static void test_task_cancel_after_triggering_current_token(void) { TriggerProbe probe = {0};
     keel_ws_sched_t* scheduler = keel_ws_sched_create(2, 0);
@@ -1063,7 +1102,7 @@ static void test_task_cancel_after_triggering_current_token(void) { TriggerProbe
     keel_task_cancel_exec(probe.exec); CHECK(2443, test_load(&probe.notified) == ARRAY_COUNT(probe.sources)); WS_IDLE(2444, scheduler, after(5 * second));
     keel_ws_sched_destroy(scheduler); }
 typedef struct { keel_local_sched_t* scheduler;
-    keel_cleanup_reason_t reason; keel_completion_t child_parked, parent_parked, cancel_observed, allow_exit; bool child_done, parent_done, outer_defer, outer_errdefer;
+    keel_cleanup_reason_t reason; keel_completion_t child_parked, parent_parked, cancel_observed, allow_exit; TEST_ATOMIC(bool) child_done, parent_done; bool outer_defer, outer_errdefer;
 } ScopeGuardTest;
 SCOPED_TASK(guard_child) {
     UNUSED_SCOPE_METADATA; ScopeGuardTest* test = arg; observe_park(&test->child_parked); keel_wait_status_t status = keel_completion_wait(&test->allow_exit, NULL, 0);
