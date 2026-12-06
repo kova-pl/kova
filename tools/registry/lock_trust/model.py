@@ -531,17 +531,35 @@ class Lockfile:
 
     packages: tuple[LockedPackage, ...]
     index_digest: str | None = None
-    _legacy_format: bool = field(default=False, kw_only=True, repr=False)
+    _legacy_format: bool | None = field(default=None, kw_only=True, repr=False)
+    _invalid_packages: bool = field(default=False, init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.packages, (str, bytes, bytearray)) or not isinstance(
+            self.packages, Iterable
+        ):
+            return
+        try:
+            packages = tuple(self.packages)
+        except TypeError:
+            # Validation must reject the collection even if iteration has exhausted it.
+            object.__setattr__(self, "_invalid_packages", True)
+            return
+        object.__setattr__(self, "packages", packages)
+        if self._legacy_format is None:
+            # Keep the wire format when callers reassemble legacy signed entries.
+            object.__setattr__(
+                self,
+                "_legacy_format",
+                bool(packages) and all(
+                    isinstance(package, LockedPackage) and package._uses_legacy_payload()
+                    for package in packages
+                ),
+            )
 
     @property
     def format(self) -> str:
-        # Keep the wire format when callers reassemble legacy signed entries.
-        if self._legacy_format or (
-            self.packages
-            and all(package._uses_legacy_payload() for package in self.packages)
-        ):
-            return _LEGACY_FORMAT
-        return FORMAT
+        return _LEGACY_FORMAT if self._legacy_format else FORMAT
 
     @property
     def digest(self) -> str:
@@ -606,7 +624,7 @@ class Lockfile:
         resolution: object,
         **options: Any,
     ) -> "Lockfile":
-        from .replay import lockfile_from_resolution
+        from . import lockfile_from_resolution
 
         return lockfile_from_resolution(snapshot, resolution, **options)
 
@@ -735,6 +753,8 @@ def validate_lockfile(
         except IndexFormatError as error:
             raise _wrap_index_error(error) from error
 
+    if lockfile._invalid_packages:
+        raise _fail("expected a collection of locked packages", path + ".packages", "invalid_type")
     values = _collection(lockfile.packages, path + ".packages", "locked packages")
     if require_signatures and not values:
         raise _fail(
@@ -744,19 +764,19 @@ def validate_lockfile(
         )
     packages: list[LockedPackage] = []
     names: set[str] = set()
+    legacy_format = lockfile._legacy_format is True
     for index, package in enumerate(values):
         item = validate_locked_package(
             package,
             path=f"{path}.packages[{index}]",
             require_signature=require_signatures,
         )
-        if lockfile._legacy_format:
-            # The legacy lock format selects the legacy package signing domain.
-            signature = item.signature
-            if signature is not None and not signature._legacy_lock_payload:
-                signature = replace(signature, _legacy_lock_payload=True)
-            if not item._uses_legacy_payload() or signature is not item.signature:
-                item = replace(item, signature=signature, _legacy_payload=True)
+        # Use the same signing domain as a reader of the serialized lock.
+        signature = item.signature
+        if signature is not None and signature._legacy_lock_payload != legacy_format:
+            signature = replace(signature, _legacy_lock_payload=legacy_format)
+        if item._uses_legacy_payload() != legacy_format or signature is not item.signature:
+            item = replace(item, signature=signature, _legacy_payload=legacy_format)
         if item.name in names:
             raise _fail(
                 f"duplicate locked package {item.name!r}",
@@ -774,7 +794,7 @@ def validate_lockfile(
     canonical = Lockfile(
         packages=tuple(packages),
         index_digest=index_digest,
-        _legacy_format=lockfile._legacy_format,
+        _legacy_format=legacy_format,
     )
     if validate_graph:
         _check_dependency_graph(canonical.packages, path=path)

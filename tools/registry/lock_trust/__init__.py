@@ -8,6 +8,11 @@ network access.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import replace
+from functools import wraps
+from typing import ParamSpec
+
 from .cache import (
     ArtifactCache,
     AtomicCacheWriter,
@@ -104,13 +109,9 @@ from .model import (
 from .replay import (
     ReplayArtifact,
     ReplayResult,
-    build_lockfile,
-    create_lockfile,
-    find_lockfile,
-    lock_snapshot,
-    lock,
-    lockfile_from_resolution,
-    lockfile_from_snapshot,
+    build_lockfile as _build_lockfile,
+    lock_snapshot as _lock_snapshot,
+    lockfile_from_resolution as _lockfile_from_resolution,
     offline_replay,
     replay,
     replay_lockfile,
@@ -156,6 +157,28 @@ from .trust import (
     verify_locked_package,
     verify_signature,
     verify_snapshot,
+)
+
+
+_P = ParamSpec("_P")
+
+
+def _create_current_lock(create: Callable[_P, Lockfile]) -> Callable[_P, Lockfile]:
+    @wraps(create)
+    def create_lock(*args: _P.args, **kwargs: _P.kwargs) -> Lockfile:
+        lockfile = create(*args, **kwargs)
+        if lockfile.format == FORMAT:
+            return lockfile
+        # A copied signature can carry the legacy domain of its original lock.
+        return validate_lockfile(replace(lockfile, _legacy_format=False))
+
+    return create_lock
+
+
+build_lockfile = create_lockfile = _create_current_lock(_build_lockfile)
+lock_snapshot = find_lockfile = lock = _create_current_lock(_lock_snapshot)
+lockfile_from_resolution = lockfile_from_snapshot = _create_current_lock(
+    _lockfile_from_resolution
 )
 
 
