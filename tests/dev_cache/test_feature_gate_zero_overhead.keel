@@ -1,0 +1,86 @@
+package dev_cache
+
+import feature_gate
+
+fn unwrap_cfg(res: Result[DevCacheConfig, String]) -> DevCacheConfig {
+    return match res {
+        Ok(cfg) => cfg,
+        Err(msg) => {
+            assert_msg(false, msg)
+            DevCacheConfig {
+                compile_feature_enabled: false,
+                runtime_mode: DEV_MODE_OFF,
+                max_disk_bytes: 0,
+                hot_ring_bytes: 0,
+                canary_sample_bps: 0,
+                active_view_window: 0,
+            }
+        },
+    }
+}
+
+test "d1_release_build_compiled_out_zero_overhead" {
+    // Even if KOVA_COMPILER_DEV=canary is set in the shell, an official release
+    // build with `compiler_dev_cache = false` stays on the zero-overhead fast path.
+    let rel = unwrap_cfg(dev_cache_resolve_config(false, false, "", "canary", 0))
+    assert_msg(dev_cache_is_zero_overhead_bypass(rel), "release build bypasses dev cache")
+    assert_msg(!dev_cache_enables_micro_fingerprints(rel), "no micro-fingerprints in release")
+    assert_msg(!dev_cache_enables_lean_disk(rel), "no lean-disk hooks in release")
+    assert_msg(!dev_cache_enables_shadow_canary(rel), "no canary threads in release")
+    assert_eq(rel.max_disk_bytes, 0)
+
+    // Explicit --compiler-dev on a release binary fails closed instead of silently ignoring.
+    let rejected = dev_cache_resolve_config(false, true, "", "", 0)
+    match rejected {
+        Ok(_) => assert_msg(false, "expected release CLI rejection"),
+        Err(_) => {},
+    }
+}
+
+test "d1_four_runtime_modes_and_precedence" {
+    // Default off when neither CLI nor env requests dev mode
+    let d_off = unwrap_cfg(dev_cache_resolve_config(true, false, "", "", 0))
+    assert_eq(d_off.runtime_mode, DEV_MODE_OFF)
+    assert_msg(dev_cache_is_zero_overhead_bypass(d_off), "kova-dev off mode uses fast path")
+
+    // Bare `--compiler-dev` defaults to recommended `lean-disk` with 2 GiB cap
+    let d_bare = unwrap_cfg(dev_cache_resolve_config(true, true, "", "", 0))
+    assert_eq(d_bare.runtime_mode, DEV_MODE_LEAN_DISK)
+    assert_eq(d_bare.max_disk_bytes, DEV_DEFAULT_MAX_DISK_BYTES)
+    assert_eq(d_bare.hot_ring_bytes, DEV_HOT_RING_DEFAULT_BYTES)
+    assert_eq(d_bare.active_view_window, 2)
+    assert_msg(dev_cache_enables_lean_disk(d_bare), "lean-disk enabled")
+    assert_msg(!dev_cache_enables_shadow_canary(d_bare), "canary disabled in lean-disk")
+
+    // CLI `--compiler-dev=fast` overrides `KOVA_COMPILER_DEV=canary`
+    let d_cli_wins = unwrap_cfg(dev_cache_resolve_config(true, false, "fast", "canary", 1073741824))
+    assert_eq(d_cli_wins.runtime_mode, DEV_MODE_FAST)
+    assert_eq(d_cli_wins.max_disk_bytes, 1073741824)
+    assert_msg(dev_cache_enables_micro_fingerprints(d_cli_wins), "fast enables micro-fingerprints")
+    assert_msg(!dev_cache_enables_lean_disk(d_cli_wins), "fast skips lean-disk asymmetric eviction")
+
+    // `KOVA_COMPILER_DEV=canary` activates 5% (500 bps) shadow canary
+    let d_canary = unwrap_cfg(dev_cache_resolve_config(true, false, "", "canary", 0))
+    assert_eq(d_canary.runtime_mode, DEV_MODE_CANARY)
+    assert_eq(d_canary.canary_sample_bps, 500)
+    assert_msg(dev_cache_enables_lean_disk(d_canary), "canary includes lean-disk")
+    assert_msg(dev_cache_enables_shadow_canary(d_canary), "canary enabled")
+}
+
+test "d1_invalid_mode_and_tiny_quota_fail_closed" {
+    let bad_mode = dev_cache_resolve_config(true, false, "turbo-unknown", "", 0)
+    match bad_mode {
+        Ok(_) => assert_msg(false, "unknown mode must fail closed"),
+        Err(_) => {},
+    }
+
+    let bad_quota = dev_cache_resolve_config(true, true, "", "", 1048576)
+    match bad_quota {
+        Ok(_) => assert_msg(false, "sub-64MiB quota must fail closed"),
+        Err(_) => {},
+    }
+
+    let k1 = dev_cache_mix_fast_action_key(11, 22, 33, 44)
+    let k2 = dev_cache_mix_fast_action_key(11, 22, 33, 45)
+    assert_msg(k1 != k2, "toolchain identity distinguishes fast-path keys")
+}
