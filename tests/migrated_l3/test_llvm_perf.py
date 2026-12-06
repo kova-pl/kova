@@ -327,11 +327,14 @@ CHECK_WASM = r"""
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 (async () => {
-    // Probe Memory64 with a minimal module declaring one 64-bit memory.
-    const memory64 = WebAssembly.validate(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1));
+    const wasm64 = WebAssembly.validate(Uint8Array.of(
+        0, 97, 115, 109, 1, 0, 0, 0,
+        4, 4, 1, 0x70, 0x04, 0, // One 64-bit funcref table.
+        5, 3, 1, 0x04, 1,       // One 64-bit memory.
+    ));
     for (const path of process.argv.slice(2, 4)) {
-        if (path.endsWith("64.wasm") && !memory64) {
-            console.log("SKIP live wasm64 execution (Node lacks Memory64)");
+        if (path.endsWith("64.wasm") && !wasm64) {
+            console.log("SKIP live wasm64 execution (Node lacks memory64 or table64 support)");
             continue;
         }
         const {instance} = await WebAssembly.instantiate(fs.readFileSync(path));

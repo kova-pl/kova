@@ -792,9 +792,13 @@ pub fn read() -> i64 {
 
 for (const compiler of compilers) {
   test(`${basename(compiler)} ${target}`, async t => {
-    const memory64 = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 5, 3, 1, 4, 1)
-    if (target.startsWith("wasm64-") && !WebAssembly.validate(memory64)) {
-      t.skip("Node does not support Memory64")
+    const wasm64Probe = Uint8Array.of(
+      0, 97, 115, 109, 1, 0, 0, 0,
+      4, 4, 1, 0x70, 0x04, 0, // One 64-bit funcref table.
+      5, 3, 1, 0x04, 1,       // One 64-bit memory.
+    )
+    if (target.startsWith("wasm64-") && !WebAssembly.validate(wasm64Probe)) {
+      t.skip("Node lacks memory64 or table64 support")
       return
     }
     const work = await mkdtemp(join(process.cwd(), "wasm-cli-"))
