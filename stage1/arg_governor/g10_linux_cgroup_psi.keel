@@ -1,0 +1,157 @@
+//! KOV-757 (G10): Linux PSI Short-Window `total` Delta (Ignoring CPU `full`),
+//! Hierarchical cgroup v2 (`cpuset`, `cpu.max`, `cpu.weight`, `memory.high` vs `memory.max` OOM)
+//! & Pre-Work Delegated Subtree Join Barrier. 100% Pure Kovar (Zero C/C++), ARG-03 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g03_pressure_sampler
+
+pub const LINUX_MODE_DELEGATED_HARD_CAP: i64 = 0
+pub const LINUX_MODE_COOPERATIVE_FALLBACK: i64 = 1
+pub const LINUX_ERR_REQUIRED_NEEDS_DELEGATION: i64 = 2
+pub const LINUX_ERR_CHILD_ESCAPED_STARTUP_BARRIER: i64 = 3
+pub const LINUX_ERR_OOM_KILLED_ABORT_PUBLISH: i64 = 4
+
+pub struct LinuxCgroupDomainProbe {
+    pub cgroup_v2_mounted: bool
+    pub delegated_subtree_writable: bool
+    pub psi_readable: bool
+    pub effective_cpuset_milli: i64
+    pub ancestor_quota_us: i64
+    pub ancestor_period_us: i64
+    pub ancestor_mem_high_bytes: i64
+    pub ancestor_mem_max_bytes: i64
+}
+
+pub struct LinuxPsiDelta {
+    pub cpu_some_stall_permille: i64
+    pub mem_some_stall_permille: i64
+    pub mem_full_stall_permille: i64
+    pub io_full_stall_permille: i64
+    pub used_cpu_full_invalid_signal: bool
+}
+
+pub struct LinuxCgroupExecutionResult {
+    pub mode_verdict: i64
+    pub effective_cpu_milli: i64
+    pub programmed_cpu_max_quota_us: i64
+    pub programmed_cpu_max_period_us: i64
+    pub programmed_cpu_weight: i64
+    pub allow_artifact_publish: bool
+}
+
+// Convert Linux cgroup v2 `cpu.max` (`quota_us period_us`, `-1` = `"max"`) + `cpuset` into milli-CPU.
+// Supports fractional quotas (`25000 / 100000 -> 250m = 0.25 CPU`, `150000 / 100000 -> 1500m = 1.5 CPU`).
+@no_suspend
+pub fn g10_compute_cgroup_effective_cpu_milli(probe: LinuxCgroupDomainProbe) -> i64 {
+    let mut cap = probe.effective_cpuset_milli
+    if probe.ancestor_quota_us > 0 && probe.ancestor_period_us > 0 {
+        let quota_milli = (probe.ancestor_quota_us * 1000) / probe.ancestor_period_us
+        if quota_milli < cap {
+            cap = quota_milli
+        }
+    }
+    return if cap > 0 { cap } else { 0 }
+}
+
+// Compute short-window Linux PSI `total` microsecond delta permille:
+// Explicitly ignores `cpu full` (`used_cpu_full_invalid_signal = false`) per Linux kernel PSI semantics!
+@no_suspend
+pub fn g10_compute_psi_window_delta(
+    window_us: i64,
+    cpu_some_delta_us: i64,
+    _ignored_cpu_full_delta_us: i64,
+    mem_some_delta_us: i64,
+    mem_full_delta_us: i64,
+    io_full_delta_us: i64,
+    psi_readable: bool
+) -> LinuxPsiDelta {
+    if !psi_readable || window_us <= 0 {
+        return LinuxPsiDelta {
+            cpu_some_stall_permille: ARG_METRIC_UNSUPPORTED,
+            mem_some_stall_permille: ARG_METRIC_UNSUPPORTED,
+            mem_full_stall_permille: ARG_METRIC_UNSUPPORTED,
+            io_full_stall_permille: ARG_METRIC_UNSUPPORTED,
+            used_cpu_full_invalid_signal: false,
+        }
+    }
+    return LinuxPsiDelta {
+        cpu_some_stall_permille: (cpu_some_delta_us * 1000) / window_us,
+        mem_some_stall_permille: (mem_some_delta_us * 1000) / window_us,
+        mem_full_stall_permille: (mem_full_delta_us * 1000) / window_us,
+        io_full_stall_permille: (io_full_delta_us * 1000) / window_us,
+        used_cpu_full_invalid_signal: false,
+    }
+}
+
+// Enforce delegated cgroup v2 execution, startup join barrier, non-delegated fallback & OOM abort guard:
+// - If `memory.events` `oom_kill_delta > 0`, aborts artifact publication (`allow_artifact_publish = false`)!
+// - If `enforcement == ENFORCE_REQUIRED` without writable cgroup v2 delegation, rejects cleanly!
+@no_suspend
+pub fn g10_enforce_linux_cgroup_execution(
+    probe: LinuxCgroupDomainProbe,
+    enforcement: i64,
+    granted_cpu_milli: i64,
+    child_joined_before_exec: bool,
+    oom_kill_delta: i64
+) -> LinuxCgroupExecutionResult {
+    let eff_cap = g10_compute_cgroup_effective_cpu_milli(probe)
+    let clamped_cpu = if granted_cpu_milli < eff_cap { granted_cpu_milli } else { eff_cap }
+
+    if oom_kill_delta > 0 {
+        return LinuxCgroupExecutionResult {
+            mode_verdict: LINUX_ERR_OOM_KILLED_ABORT_PUBLISH,
+            effective_cpu_milli: clamped_cpu,
+            programmed_cpu_max_quota_us: 0,
+            programmed_cpu_max_period_us: 100000,
+            programmed_cpu_weight: 100,
+            allow_artifact_publish: false,
+        }
+    }
+
+    let can_delegate = probe.cgroup_v2_mounted && probe.delegated_subtree_writable
+    if !can_delegate {
+        if enforcement == ENFORCE_REQUIRED {
+            return LinuxCgroupExecutionResult {
+                mode_verdict: LINUX_ERR_REQUIRED_NEEDS_DELEGATION,
+                effective_cpu_milli: clamped_cpu,
+                programmed_cpu_max_quota_us: 0,
+                programmed_cpu_max_period_us: 100000,
+                programmed_cpu_weight: 0,
+                allow_artifact_publish: false,
+            }
+        }
+        return LinuxCgroupExecutionResult {
+            mode_verdict: LINUX_MODE_COOPERATIVE_FALLBACK,
+            effective_cpu_milli: clamped_cpu,
+            programmed_cpu_max_quota_us: -1,
+            programmed_cpu_max_period_us: 100000,
+            programmed_cpu_weight: 100,
+            allow_artifact_publish: true,
+        }
+    }
+
+    if !child_joined_before_exec {
+        return LinuxCgroupExecutionResult {
+            mode_verdict: LINUX_ERR_CHILD_ESCAPED_STARTUP_BARRIER,
+            effective_cpu_milli: clamped_cpu,
+            programmed_cpu_max_quota_us: 0,
+            programmed_cpu_max_period_us: 100000,
+            programmed_cpu_weight: 0,
+            allow_artifact_publish: false,
+        }
+    }
+
+    let period_us: i64 = 100000
+    let quota_us = (clamped_cpu * period_us) / 1000
+    return LinuxCgroupExecutionResult {
+        mode_verdict: LINUX_MODE_DELEGATED_HARD_CAP,
+        effective_cpu_milli: clamped_cpu,
+        programmed_cpu_max_quota_us: quota_us,
+        programmed_cpu_max_period_us: period_us,
+        programmed_cpu_weight: 100,
+        allow_artifact_publish: true,
+    }
+}
