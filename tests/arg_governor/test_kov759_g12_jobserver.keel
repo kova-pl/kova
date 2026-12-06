@@ -1,0 +1,63 @@
+//! KOV-759 (G12) Unit Tests: Single Implicit Slot + Extra Pipe Tokens, Partial Shortage Atomic Rollback,
+//! Blocking Waiter Token Return on Root Contention & Uncertain Crash Fail-Closed.
+
+package arg_governor
+
+import g00_baseline_contract
+import g04_whole_profile_ledger
+import g12_jobserver_bridge
+
+test "g12_multi_slot_jobserver_intersection_partial_rollback_and_deadlock_free_return" {
+    let ledger = SixFigureLedger {
+        capacity_cpu_milli: 8000,
+        desired_cpu_milli: 8000,
+        committed_cpu_milli: 2000,
+        measured_cpu_milli: 2000,
+        draining_cpu_milli: 0,
+        quarantined_cpu_milli: 0,
+        observed_overrun_debt_cpu_milli: 0,
+        capacity_mem_bytes: 8589934592,
+        desired_mem_bytes: 8589934592,
+        committed_mem_bytes: 0,
+        measured_mem_bytes: 0,
+        draining_mem_bytes: 0,
+        quarantined_mem_bytes: 0,
+    }
+    let js_two = JobserverState {
+        protocol_supported: true,
+        state_uncertain_after_crash: false,
+        available_pipe_tokens: 2,
+        total_returned_tokens: 0,
+    }
+
+    // 4-CPU stage with 1 verified inherited implicit slot needs 3 extra tokens, only 2 in pipe -> rolls back ALL!
+    let short = g12_acquire_root_and_jobserver_intersection(ledger, js_two, 4000, 536870912, true, true)
+    assert_eq(short.verdict, JS_WAIT_ROLLED_BACK_BOTH)
+    assert_eq(short.acquired_extra_pipe_tokens, 0)
+    assert_eq(short.remaining_pipe_tokens, 2)
+    assert_eq(short.root_cpu_activated_milli, 0)
+
+    // 3-CPU stage with 1 verified implicit slot needs 2 extra tokens -> succeeds cleanly!
+    let ok = g12_acquire_root_and_jobserver_intersection(ledger, js_two, 3000, 536870912, true, true)
+    assert_eq(ok.verdict, JS_ADMITTED_INTERSECTION)
+    assert_eq(ok.acquired_extra_pipe_tokens, 2)
+    assert_eq(ok.remaining_pipe_tokens, 0)
+    assert_eq(ok.root_cpu_activated_milli, 3000)
+
+    // Nested child without implicit slot transfer needs all 3 tokens -> rolls back cleanly!
+    let child_no_imp = g12_acquire_root_and_jobserver_intersection(ledger, js_two, 3000, 536870912, false, true)
+    assert_eq(child_no_imp.verdict, JS_WAIT_ROLLED_BACK_BOTH)
+
+    // Blocking adapter immediately returns its read token when root ledger lacks capacity (7000m > 6000m free)
+    let ret = g12_blocking_adapter_nonblocking_root_try(ledger, 7000, 536870912, 0)
+    assert_eq(ret.verdict, JS_WAIT_ROLLED_BACK_BOTH)
+    assert_eq(ret.remaining_pipe_tokens, 1)
+
+    // Uncertain state after crash fails closed instead of guessing tokens
+    let mut crashed_js = js_two
+    crashed_js.state_uncertain_after_crash = true
+    assert_eq(
+        g12_acquire_root_and_jobserver_intersection(ledger, crashed_js, 1000, 1024, true, true).verdict,
+        JS_ERR_UNCERTAIN_OUTER_STATE_FAIL_CLOSED
+    )
+}
