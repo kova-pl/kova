@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """R-27 (KOV-384): Full link action caching and minimal delivery materialization study.
 
-Uses real clang-22 -std=c11 -g -c (24 .o files + llvm-ar-22 static .a archive + ld/clang link)
-and llvm-objcopy-22 split debug sidecar (.debug) to:
+Uses real clang-23 -x ir -g -c (24 .o files + llvm-ar-23 static .a archive + ld/clang link)
+and llvm-objcopy-23 split debug sidecar (.debug) to:
 1. Verify 0 missed invalidations across 12 LinkActionInput mutations + path-traversal/symlink
    escape rejection + missing-debug-sidecar rejection.
 2. Benchmark A_cached_objects_normal_link, B_link_cache_eager_materialize, and
@@ -35,9 +35,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STUDY_DIR = REPO_ROOT / "research" / "r27_link_action_lazy_materialize"
 RUNS_DIR = REPO_ROOT / "research" / "runs" / "R-27"
 PINNED_KEEL_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
-CLANG_BIN = shutil.which("clang-22") or "clang"
-AR_BIN = shutil.which("llvm-ar-22") or "ar"
-OBJCOPY_BIN = shutil.which("llvm-objcopy-22") or "objcopy"
+CLANG_BIN = shutil.which("clang-23") or "clang"
+AR_BIN = shutil.which("llvm-ar-23") or "ar"
+OBJCOPY_BIN = shutil.which("llvm-objcopy-23") or "objcopy"
 EXEC_TMP = Path.home() / ".cache" / "kovar_exec_tmp"
 EXEC_TMP.mkdir(parents=True, exist_ok=True)
 
@@ -104,7 +104,7 @@ def run_12_mutation_and_security_suite() -> dict[str, Any]:
         (*base_args[:5], ["--no-gc-sections", "--build-id=none"], *base_args[6:]),  # 8. response file flags
         (*base_args[:6], "LD_RUN_PATH=/custom", *base_args[7:]),  # 9. effective env change
         (*base_args[:7], "aarch64-unknown-linux-gnu", base_args[8]),  # 10. target triple
-        (*base_args[:8], "lld-22.1.8"),  # 11. linker version
+        (*base_args[:8], "lld-23.1.6"),  # 11. linker version
     ]
     mut_keys = {compute_link_action_key(*m) for m in mutations}
     missed_invalidations = 1 if (k0 in mut_keys or len(mut_keys) != len(mutations)) else 0
@@ -137,27 +137,50 @@ def run_12_mutation_and_security_suite() -> dict[str, Any]:
 
 def prepare_24_object_corpus(work_dir: Path) -> tuple[list[Path], Path, bytes, bytes]:
     objs: list[Path] = []
+    dwarf_footer = (
+        "!llvm.dbg.cu = !{!0}\n!llvm.module.flags = !{!2, !3, !4}\n"
+        '!0 = distinct !DICompileUnit(language: DW_LANG_C99, file: !1, producer: "keelc-stage1-llvm23", isOptimized: true, runtimeVersion: 0, emissionKind: FullDebug)\n'
+        '!1 = !DIFile(filename: "cgu.keel", directory: ".")\n'
+        '!2 = !{i32 7, !"Dwarf Version", i32 5}\n'
+        '!3 = !{i32 2, !"Debug Info Version", i32 3}\n'
+        '!4 = !{i32 1, !"wchar_size", i32 4}\n'
+    )
     for i in range(24):
-        cf = work_dir / f"u_{i:02d}.c"
+        llf = work_dir / f"u_{i:02d}.ll"
         of = work_dir / f"u_{i:02d}.o"
-        cf.write_text(
-            "#include <stdint.h>\n"
-            f"int64_t kov_r27_u{i:02d}(int64_t x) {{ return (x * {i * 19 + 7}LL) ^ {i + 3}LL; }}\n",
+        llf.write_text(
+            'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+            'target triple = "x86_64-unknown-linux-gnu"\n'
+            f"define i64 @kov_r27_u{i:02d}(i64 %x) {{\nentry:\n"
+            f"  %m = mul i64 %x, {i * 19 + 7}\n  %r = xor i64 %m, {i + 3}\n  ret i64 %r\n}}\n"
+            + dwarf_footer,
             encoding="utf-8",
         )
-        subprocess.run([CLANG_BIN, "-std=c11", "-O2", "-g", "-c", str(cf), "-o", str(of)], check=True)
+        subprocess.run([CLANG_BIN, "-Wno-override-module", "-x", "ir", "-O2", "-c", str(llf), "-o", str(of)], check=True)
         objs.append(of)
 
-    lib_c = work_dir / "arch_helper.c"
+    lib_ll = work_dir / "arch_helper.ll"
     lib_o = work_dir / "arch_helper.o"
     lib_a = work_dir / "libhelper.a"
-    calls = " + ".join(f"kov_r27_u{i:02d}({i})" for i in range(24))
-    decls = "\n".join(f"int64_t kov_r27_u{i:02d}(int64_t x);" for i in range(24))
-    lib_c.write_text(
-        f"#include <stdint.h>\n{decls}\nint main(void) {{ return (int)(({calls}) == 0x7fffffffLL); }}\n",
+    decls = "\n".join(f"declare i64 @kov_r27_u{i:02d}(i64)" for i in range(24))
+    body_lines = ["  %s0 = add i64 0, 0"]
+    for i in range(24):
+        body_lines.append(f"  %v{i} = call i64 @kov_r27_u{i:02d}(i64 {i})")
+        body_lines.append(f"  %s{i + 1} = add i64 %s{i}, %v{i}")
+    body_lines.append("  %cmp = icmp eq i64 %s24, 2147483647")
+    body_lines.append("  %rc = zext i1 %cmp to i32")
+    body_lines.append("  ret i32 %rc")
+    lib_ll.write_text(
+        'target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"\n'
+        'target triple = "x86_64-unknown-linux-gnu"\n'
+        + decls
+        + "\ndefine i32 @main() {\nentry:\n"
+        + "\n".join(body_lines)
+        + "\n}\n"
+        + dwarf_footer,
         encoding="utf-8",
     )
-    subprocess.run([CLANG_BIN, "-std=c11", "-O2", "-g", "-c", str(lib_c), "-o", str(lib_o)], check=True)
+    subprocess.run([CLANG_BIN, "-Wno-override-module", "-x", "ir", "-O2", "-c", str(lib_ll), "-o", str(lib_o)], check=True)
     subprocess.run([AR_BIN, "rcs", str(lib_a), str(lib_o)], check=True)
 
     full_bin = work_dir / "template_app"
@@ -200,7 +223,7 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
             "link_cache_mode in {A_cached_objects_normal_link, B_link_cache_eager_materialize, C_link_cache_minimal_materialize}",
         ],
         "controlled_variables": [
-            "identical 24 .o files + libhelper.a, clang-22 -Wl,--build-id=none deterministic output, and full LinkActionInput computation",
+            "identical 24 .o files + libhelper.a, clang-23 -Wl,--build-id=none deterministic output, and full LinkActionInput computation",
         ],
         "prototype_scope": "Pure Kovar (.keel) LinkActionInput closure guard + real 24-object clang/ar/objcopy link cache harness under research/r27_link_action_lazy_materialize/.",
         "explicit_exclusions": ["Zero C++ (.cpp/.hpp) files", "Code signing, notarization, and deployment excluded from link CAS"],

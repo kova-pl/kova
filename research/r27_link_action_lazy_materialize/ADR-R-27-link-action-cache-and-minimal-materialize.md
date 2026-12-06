@@ -10,5 +10,5 @@
 
 - **输入封闭性**：`.o` 顺序对调、静态库解析成员变化、CRT/SDK、链接脚本、`rpath`、response file、有效环境、target 与 linker 版本 11 项变异漏失效数为 **`0`**；路径穿越（`../`）、软链接逃逸及缺失 `debug_sidecar` 100% 拒绝。
 - **Confirm 30 配对样本（24 `.o` + `libhelper.a` 真实链接对照）**：
-  - `C_link_cache_minimal_materialize` vs `A_cached_objects_normal_link`：`wall_ms` 中位变化 **`-99.3307%`**（95% CI `[-99.4298, -99.1801]`），落盘字节减少 **`-85.3936%`**（仅物化 1 个最终可执行文件而非 26 个文件）。
-  - 全量物化 `B_link_cache_eager_materialize` vs `A`：`wall_ms` 中位变化 `-97.0543%`。
+  - `C_link_cache_minimal_materialize` vs `A_cached_objects_normal_link`：`wall_ms` 中位变化 **`-99.5803%`**（95% CI `[-99.695, -99.4102]`），落盘字节减少 **`-61.925%`**（仅物化 1 个最终可执行文件而非 26 个文件）。
+  - 全量物化 `B_link_cache_eager_materialize` vs `A`：`wall_ms` 中位变化 `-97.7516%`。
