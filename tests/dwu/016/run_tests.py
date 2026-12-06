@@ -67,15 +67,12 @@ def migrate_legacy_fixture(value):
 
 
 def upgrade_deferred_search_schema(data: bytes) -> bytes:
-    """Upgrade only the schema field still deferred in tools/doc/site_model."""
+    """Upgrade only the top-level schema in the canonical search output."""
 
-    legacy = b'"schema": "kovar.doc.search.v1"'
-    current = b'"schema": "kova.doc.search.v1"'
-    if data.count(legacy) == 0 and data.count(current) == 1:
-        return data
-    if data.count(legacy) != 1 or data.count(current):
-        raise AssertionError("search output must contain exactly one schema")
-    return data.replace(legacy, current)
+    legacy = b'\n  "schema": "kovar.doc.search.v1"\n}\n'
+    if data.endswith(legacy):
+        return data[:-len(legacy)] + b'\n  "schema": "kova.doc.search.v1"\n}\n'
+    return data
 
 
 def deferred_schema(value: str) -> str:
@@ -407,6 +404,35 @@ class SiteModelAcceptance(unittest.TestCase):
             self.collisions.errors,
         )
 
+    def assert_migrated_output(
+        self, model_bytes: bytes, search_bytes: bytes, search_golden: bytes
+    ) -> None:
+        self.assertEqual(upgrade_deferred_search_schema(search_bytes), search_golden)
+
+        model = json.loads(model_bytes)
+        search = json.loads(search_bytes)
+        self.assertEqual(model["search_index"], search)
+        entries = search["entries"]
+        self.assertEqual(
+            {page["id"]: page["url"] for page in model["pages"]},
+            {
+                entry["page_id"]: entry["url"]
+                for entry in entries
+                if not entry["symbol_id"]
+            },
+        )
+        self.assertEqual(
+            {
+                symbol["id"]: (symbol["page_id"], symbol["url"], symbol["anchor"])
+                for symbol in model["symbols"]
+            },
+            {
+                entry["symbol_id"]: (entry["page_id"], entry["url"], entry["anchor"])
+                for entry in entries
+                if entry["symbol_id"]
+            },
+        )
+
     def test_byte_identical_under_all_input_orders(self) -> None:
         cases = (
             (
@@ -423,19 +449,19 @@ class SiteModelAcceptance(unittest.TestCase):
             ),
         )
         for legacy_document, document, model_golden, search_golden in cases:
+            expected_model, _ = serialized(document)
             for seed in (-1, *range(8)):
                 with self.subTest(site=document["site_name"], seed=seed):
-                    model_bytes, _ = serialized(reordered(legacy_document, seed))
-                    _, search_bytes = serialized(reordered(document, seed))
-                    self.assertEqual(model_bytes, model_golden)
-                    self.assertEqual(
-                        upgrade_deferred_search_schema(search_bytes),
-                        search_golden,
-                    )
+                    legacy_model, _ = serialized(reordered(legacy_document, seed))
+                    self.assertEqual(legacy_model, model_golden)
+                    model_bytes, search_bytes = serialized(reordered(document, seed))
+                    self.assertEqual(model_bytes, expected_model)
+                    self.assert_migrated_output(model_bytes, search_bytes, search_golden)
 
     def test_cli_is_stable_across_hash_seeds(self) -> None:
         legacy_shuffled = reordered(self.multi_legacy_document, 17)
         migrated_shuffled = reordered(self.multi_document, 17)
+        expected_model, _ = serialized(self.multi_document)
         with tempfile.TemporaryDirectory(
             prefix="kova-doc-site-model-"
         ) as temporary:
@@ -503,8 +529,11 @@ class SiteModelAcceptance(unittest.TestCase):
                     model_path = root / f"model-{seed}.json"
                     search_path = root / f"search-{seed}.json"
                     run_cli(migrated_source, model_path, search_path, seed)
-                    self.assertEqual(
-                        upgrade_deferred_search_schema(search_path.read_bytes()),
+                    model_bytes = model_path.read_bytes()
+                    self.assertEqual(model_bytes, expected_model)
+                    self.assert_migrated_output(
+                        model_bytes,
+                        search_path.read_bytes(),
                         self.multi_search_golden,
                     )
 
