@@ -1,7 +1,17 @@
 # SemVer kernel
 
-Import `std.semver.kernel` in Kovar. The kernel uses the Stage 1 string and
+Import `std.semver.kernel` in Keel. The kernel uses the Stage 1 string and
 buffer ABI and has no package dependencies outside the kernel.
+
+```keel
+import std.semver.kernel
+
+fn compatible_with_caret_one(text: String) -> bool {
+    let version = parse_version(text) catch { return false }
+    let range = parse_range("^1.2.0") catch { return false }
+    return range.contains(version)
+}
+```
 
 ## Versions
 
