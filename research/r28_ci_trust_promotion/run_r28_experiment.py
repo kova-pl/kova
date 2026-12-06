@@ -7,7 +7,7 @@ Executes:
    (`security_and_fault_report.json`), including proof of why partial-canary quarantine promotion (`B`) and
    shared-writable PR caches (`X`) fail security gates.
 3. Separated `pilot` (4 sessions, n=8 paired events) and `confirm` (15 sessions, n=30 paired events) comparing
-   security-compliant promotion architectures over real `clang++-22` CGU builds across PR-check + merge-publish:
+   security-compliant promotion architectures over real `clang-22` CGU builds across PR-check + merge-publish:
    - `A_post_merge_double_compile` (baseline: PR builds ephemeral local/quarantine; post-merge `main` recompiles changed CGUs)
    - `C_attested_staging_atomic_promote` (attested CI runner stages signed blobs in `staging/<run_id>`; merge atomically promotes)
    - `D_fork_quarantine_plus_trusted_rebuild` (untrusted fork PR read-only `trusted` + isolated quarantine; merge does clean trusted build)
@@ -43,7 +43,7 @@ R28_DIR = Path(__file__).resolve().parent
 KEEL_PINNED_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
 KOVAR_EXAMPLE_SHA = "c06d8561a1b30e87775d617b941832b4d37f116f"
 KOVAR_BENCHMARKS_SHA = "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
-CLANGXX = "/usr/lib/llvm-22/bin/clang++"
+CLANG_BIN = "/usr/lib/llvm-22/bin/clang"
 
 CANDIDATES = (
     "A_post_merge_double_compile",
@@ -101,7 +101,7 @@ def generate_cgu_ir(path: Path, *, seed_tag: int, fn_count: int = 28) -> None:
 
 def compile_cgu(ir_path: Path, out_obj: Path) -> bytes:
     subprocess.run(
-        [CLANGXX, "-Wno-override-module", "-x", "ir", "-O1", "-c", str(ir_path), "-o", str(out_obj)],
+        [CLANG_BIN, "-Wno-override-module", "-x", "ir", "-O1", "-c", str(ir_path), "-o", str(out_obj)],
         check=True,
     )
     return out_obj.read_bytes()
@@ -321,6 +321,28 @@ def run_security_and_fault_suite(scratch: Path) -> dict[str, Any]:
         "counterexample_evaded_detection": evaded,
         "verdict": "vetoed_for_untrusted_inputs",
     }
+
+    # S9 (r2 incremental fixture): Concurrent supervisor CAS generation fencing (If-None-Match / expected_prev_generation)
+    # blocks stale split-brain supervisor from overwriting generation 2 with stale expected_prev_generation=1.
+    s9_code = None
+    try:
+        broker.promote_staged_run(
+            tok_sup_alpha,
+            namespace="tenant_alpha",
+            source_zone_kind="staging",
+            run_id="ci-crash-202",
+            attestation=crash_att,
+            expected_prev_generation=1,
+        )
+    except TrustSecurityError as exc:
+        s9_code = exc.code
+    assert s9_code == "CAS_GENERATION_CONFLICT"
+    results["S9_concurrent_supervisor_cas_generation_fence"] = {
+        "stale_expected_gen": 1,
+        "actual_head_gen": 2,
+        "error_code": s9_code,
+        "passed": True,
+    }
     results["all_security_and_fault_gates_passed"] = True
     results["untrusted_writes_in_trusted_domain"] = 0
     return results
@@ -458,12 +480,12 @@ def _execute_promotion_lifecycle_wave(
     return wall_ms, bytes_written, alloc_b
 
 
-def _build_manifest(phase: str, seed: int) -> dict[str, Any]:
+def _build_manifest(phase: str, seed: int, revision: int = 1) -> dict[str, Any]:
     is_confirm = phase == "confirm"
     return {
         "schema_version": "kovar.research.experiment-manifest.v1",
         "experiment_id": "R-28",
-        "experiment_revision": 1,
+        "experiment_revision": revision,
         "issue_id": "KOV-385",
         "design_doc_ref": "https://linear.app/jihuayu/document/04llvm-层加速远程缓存与安全治理设计-a78054d4bc6e",
         "phase": phase,
@@ -482,7 +504,7 @@ def _build_manifest(phase: str, seed: int) -> dict[str, Any]:
             "workload_id in {R28-ci-check-and-merge-promote-8cgu}",
         ],
         "controlled_variables": [
-            "identical 6 warm trusted CGUs + 2 modified LLVM IR CGUs compiled via clang++-22 -O1",
+            "identical 6 warm trusted CGUs + 2 modified LLVM IR CGUs compiled via clang-22 -O1",
             "identical HMAC-SHA256 provenance verification and atomic head.json generation flip",
         ],
         "prototype_scope": "Multi-tenant CI cache trust broker, 8-scenario adversarial/crash suite, and promotion benchmark under research/r28_ci_trust_promotion/.",
@@ -604,7 +626,7 @@ def _save_bundle(
     record: dict[str, Any] = {
         "schema_version": "kovar.research.experiment-record.v1",
         "experiment_id": "R-28",
-        "experiment_revision": 1,
+        "experiment_revision": manifest["experiment_revision"],
         "run_id": run_dir.name,
         "issue_id": "KOV-385",
         "dataset_phase": manifest["phase"],
@@ -651,7 +673,7 @@ def main() -> int:
     ir1 = scratch / "changed_1.ll"
     generate_cgu_ir(ir0, seed_tag=1)
     generate_cgu_ir(ir1, seed_tag=2)
-    # Warmup clang++-22 binary page cache before pilot/confirm.
+    # Warmup clang-22 binary page cache before pilot/confirm.
     _ = compile_cgu(ir0, scratch / "warmup.o")
 
     seed_blobs = {f"ac:warm_{i}": f"WARM_TRUSTED_ELF64_BLOB_{i}".encode("utf-8") * 64 for i in range(6)}
@@ -696,6 +718,30 @@ def main() -> int:
             "next_product_task_spec_ref": None,
         },
     )
+
+    pilot_m_r2 = _build_manifest("pilot", seed=20261206385, revision=2)
+    pilot_s_r2 = _run_sessions("pilot", 4, 20261206385, [ir0, ir1], seed_blobs, scratch)
+    _save_bundle(REPO_ROOT / "research" / "runs" / "R-28" / "pilot-20261206-r2", pilot_m_r2, pilot_s_r2, "pilot_completed")
+
+    confirm_m_r2 = _build_manifest("confirm", seed=20261206985, revision=2)
+    confirm_s_r2 = _run_sessions("confirm", 15, 20261206985, [ir0, ir1], seed_blobs, scratch)
+    _save_bundle(
+        REPO_ROOT / "research" / "runs" / "R-28" / "confirm-20261206-r2",
+        confirm_m_r2,
+        confirm_s_r2,
+        verdict,
+        decision={
+            "four_state_verdict": verdict,
+            "decision_reason": "r2 zero-C++ clang + S9 CAS generation fencing confirm run passed all 9 adversarial security & crash gates.",
+            "selected_defaults": {
+                "trusted_branch_ci_policy": "C_attested_staging_atomic_promote",
+                "external_fork_pr_policy": "D_fork_quarantine_clean_merge_rebuild",
+                "cas_head_generation_fencing": "required_expected_prev_generation",
+            },
+            "next_product_task_spec_ref": None,
+        },
+    )
+
     shutil.rmtree(scratch, ignore_errors=True)
     print("R-28 completed successfully.")
     print(json.dumps({"verdict": verdict, "comparisons": confirm_sum["paired_session_block_comparisons"]}, indent=2))

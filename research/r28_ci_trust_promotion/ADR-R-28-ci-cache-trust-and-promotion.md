@@ -42,3 +42,12 @@
 
 1. **采纳「受控分支暂存原子提升（`C`）+ 外部 Fork 隔离重编（`D`）」双路径信任协议**：同时满足 `untrusted_writes_in_trusted_domain == 0`、`dangling_actions == 0` 全部安全门禁，并将同仓可信 CI 合流全链路编译成本降低 **`-48.76%`**（跨过 `-35.0%` 预注册门禁）。
 2. **明确排除边界**：遵循 `04` 与 `KOV-385`，本研究显式排除远程构建执行（RBE）与分布式 ThinLTO，且不自动扩大 `v0.5.1` 产品范围。
+
+## 5. r2 零 C++ (`trust_domain_kernel.keel`) 与 CAS 代际防脑裂栅栏（`S9`）增量夹具验证
+
+在 `r2` 增量夹具中，本单新增纯 Kovar 内核 `research/r28_ci_trust_promotion/trust_domain_kernel.keel`，将 CGU 编译统一迁移为零 C++ `/usr/lib/llvm-22/bin/clang -x ir -O1`，并新增第 9 项对抗门禁 **`S9_concurrent_supervisor_cas_generation_fence`**（在 `promote_staged_run` 的两阶段指针切换中引入 `expected_prev_generation` CAS 条件栅栏，当并发或失联的旧监督器持过期代际 `generation=1` 试图覆盖已推进至 `generation=2` 的 `head.json` 时，确定性抛出 `CAS_GENERATION_CONFLICT` 阻断回退污染），完成 `pilot-20261206-r2`（`n=8` 配对事件）与 `confirm-20261206-r2`（`n=30` 配对事件）：
+
+- **`C_attested_staging_atomic_promote vs A_post_merge_double_compile`**：
+  - `wall_ms` 中位相对变化：**`-49.25%`**（95% CI `[-49.5885%, -48.8904%]`，满足 `<= -35.0%` 门禁）；
+- **`D_fork_quarantine_clean_merge_rebuild vs A_post_merge_double_compile`**：
+  - `wall_ms` 中位相对变化：**`+0.85%`**（95% CI `[-0.2628%, +1.4631%]`，满足 `<= +10.0%` 护栏）。
