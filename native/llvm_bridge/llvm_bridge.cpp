@@ -5,6 +5,7 @@
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/AsmParser/Parser.h>
+#include <llvm/BinaryFormat/Magic.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/DebugInfoMetadata.h>
@@ -552,8 +553,25 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
     WorkerFiles files;
     if (const auto ec = files.create())
         return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker directory: " + ec.message());
-    return run_worker(files, flavor == lld::Wasm ? "link-wasm-v1" : "link-native-v1", argv,
-                      KEEL_LLVM_BRIDGE_LINK_FAILED, error);
+    llvm::sys::fs::file_status before;
+    const bool coff = flavor == lld::WinLink;
+    const bool had_output = coff && !llvm::sys::fs::status(options.output_path, before);
+    const auto status = run_worker(files, flavor == lld::Wasm ? "link-wasm-v1" : "link-native-v1", argv,
+                                   KEEL_LLVM_BRIDGE_LINK_FAILED, error);
+    if (status != KEEL_LLVM_BRIDGE_OK || !coff)
+        return status;
+
+    // COFF can succeed with only an import library. A stale PE at the
+    // requested path or a newly written archive cannot satisfy the link.
+    llvm::sys::fs::file_status after;
+    llvm::file_magic magic;
+    if (llvm::sys::fs::status(options.output_path, after) ||
+        (had_output && before.getUniqueID() == after.getUniqueID() &&
+         before.getLastModificationTime() == after.getLastModificationTime() &&
+         before.getSize() == after.getSize()) ||
+        llvm::identify_magic(options.output_path, magic) || magic != llvm::file_magic::pecoff_executable)
+        return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, "COFF linker did not produce the requested PE image");
+    return KEEL_LLVM_BRIDGE_OK;
 }
 
 Status validate_link(const keel_llvm_bridge_link_options* options, bool wasm,

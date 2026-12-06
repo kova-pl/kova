@@ -261,6 +261,45 @@ static void test_lifecycle(const char *directory)
 #endif
 }
 
+#ifdef _WIN32
+static void test_coff_def_only(const char *directory, const char *existing_image)
+{
+    char definition[4096], definition_arg[sizeof(definition) + sizeof("/def:")];
+    char output[4096], import_library[4096];
+    const char *args[] = {definition_arg};
+    keel_llvm_bridge_link_options link = {
+        {KEEL_LLVM_BRIDGE_NATIVE, NULL}, KEEL_LLVM_BRIDGE_NATIVE_SHARED, output, args, 1
+    };
+    FILE *file;
+    int length;
+
+    make_path(definition, sizeof(definition), directory, "import only.def");
+    make_path(output, sizeof(output), directory, "import only.dll");
+    file = fopen(definition, "wb");
+    CHECK(file != NULL);
+    CHECK(fputs("LIBRARY bridge.dll\nEXPORTS\n  main\n", file) >= 0);
+    CHECK(fclose(file) == 0);
+    length = snprintf(definition_arg, sizeof(definition_arg), "/def:%s", definition);
+    CHECK(length > 0 && (size_t)length < sizeof(definition_arg));
+
+    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_LINK_FAILED);
+    CHECK(strstr(error.message, "requested PE image") != NULL);
+    CHECK(fopen(output, "rb") == NULL);
+
+    link.kind = KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE;
+    link.output_path = existing_image;
+    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_LINK_FAILED);
+    CHECK(strstr(error.message, "requested PE image") != NULL);
+    CHECK(file_contains(existing_image, "MZ", 2));
+
+    CHECK(remove(definition) == 0);
+    make_path(import_library, sizeof(import_library), directory, "import only.lib");
+    (void)remove(import_library);
+    make_path(import_library, sizeof(import_library), directory, "native executable.lib");
+    (void)remove(import_library);
+}
+#endif
+
 static void test_native(const char *directory, const char *sdk)
 {
     keel_llvm_bridge_cgu_options options = native_options();
@@ -324,6 +363,9 @@ static void test_native(const char *directory, const char *sdk)
 #endif
     (void)sdk;
     STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_OK);
+#ifdef _WIN32
+    test_coff_def_only(directory, output);
+#endif
     CHECK(remove(output) == 0);
 
     make_path(output, sizeof(output), directory, "native shared library");
