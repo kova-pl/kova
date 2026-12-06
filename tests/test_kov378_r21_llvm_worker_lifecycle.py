@@ -22,7 +22,8 @@ class TestKov378R21LlvmWorkerLifecycle(unittest.TestCase):
         self.assertIn("package keelc_stage1", keel_src)
         runner_src = (R21_DIR / "run_r21_experiment.py").read_text(encoding="utf-8")
         self.assertNotIn("clang++", runner_src)
-        self.assertIn("-std=c11", runner_src)
+        self.assertNotIn("#include", runner_src)
+        self.assertIn("r21_worker.py", runner_src)
 
         audit = json.loads((R21_DIR / "llvm_lifecycle_audit.json").read_text(encoding="utf-8"))
         self.assertEqual(audit["issue_id"], "KOV-378")
@@ -31,7 +32,7 @@ class TestKov378R21LlvmWorkerLifecycle(unittest.TestCase):
         cancel = json.loads((R21_DIR / "cancellation_tail_report.json").read_text(encoding="utf-8"))
         self.assertTrue(cancel["subproc_under_20ms"])
         self.assertTrue(cancel["cooperative_slower_than_subproc"])
-        self.assertTrue(cancel["zero_cpp_c11_worker_verified"])
+        self.assertTrue(cancel["zero_c_cpp_llvm23_worker_verified"])
         self.assertLess(cancel["isolated_subproc_sigkill_cancel_tail_ms"], 20.0)
 
     def test_r1_honest_inconclusive_preserved_and_r2_persistent_daemon_adopted(self) -> None:
