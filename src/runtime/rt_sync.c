@@ -2707,8 +2707,10 @@ static bool shared_exclusive_acquire(_Atomic int32_t* state, int32_t held,
     for (;;) {
         if (shared_lock_poisoned(poisoned, trap_on_poison)) return false;
         int32_t expected = 0;
-        if (atomic_compare_exchange_weak_explicit(state, &expected, held, memory_order_acquire,
-                                                  memory_order_relaxed)) {
+        /* Yield only on real contention. A spurious CAS failure would add
+         * a coroutine yield and change deterministic replay. */
+        if (atomic_compare_exchange_strong_explicit(state, &expected, held, memory_order_acquire,
+                                                    memory_order_relaxed)) {
             if (!atomic_load_explicit(poisoned, memory_order_acquire)) return true;
             atomic_store_explicit(state, 0, memory_order_release);
             (void)shared_lock_poisoned(poisoned, trap_on_poison);

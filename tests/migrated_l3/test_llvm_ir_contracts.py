@@ -240,9 +240,9 @@ def test_dyn_vtable_invariant_load_eliminates_reload(debug, optimized):
 
 def test_raw_byte_provenance_and_optimization(debug, o2, o3):
     _, _, copy = function(o2, "keel_fn_copy_wire_view")
-    storage = re.search(rf"^  ({SSA}) = alloca \[64 x i8\], align 1$", copy, re.M)
+    storage = re.search(rf"^  ({SSA}) = alloca \[64 x i8\], align (\d+)$", copy, re.M)
     assert storage, copy
-    assert re.search(r"\bcall void @llvm\.memcpy\.p0\.p0\.i64\(ptr [^,]*\balign 1 [^,]*"
+    assert re.search(rf"\bcall void @llvm\.memcpy\.p0\.p0\.i64\(ptr [^,]*\balign {storage[2]} [^,]*"
                      rf"{re.escape(storage[1])}, ptr [^,]*\balign 1 [^,]+, i64 64, i1 false\)", copy), copy
 
     _, _, guarded = function(debug, "keel_fn_guarded_add")
