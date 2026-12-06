@@ -239,19 +239,28 @@ pub fn obs_json_redact(raw: String, sensitive: bool, paths: Vec[String]) -> Opti
 fn obs_agent_event_members(safe: String, require_event: bool, paths: Vec[String]) -> bool {
     let c = obs_json_cursor(safe)
     defer c.pos.destroy()
+    obs_json_ws(c)
     if obs_json_at(c) != 123 { return false }
-    obs_json_move(c, 1); let mut found = false
+    obs_json_move(c, 1); obs_json_ws(c); let mut found = false
     while obs_json_at(c) != 125 {
-        let key = obs_json_string(c, true) orelse { return false }; obs_json_move(c, 1)
+        let key = obs_json_string(c, true) orelse { return false }; obs_json_ws(c)
+        if obs_json_at(c) != 58 { return false }
+        obs_json_move(c, 1); obs_json_ws(c)
         if key == "event" {
             if !require_event || found || obs_json_at(c) != 34 { return false }
             found = true
         }
-        let _value = obs_redact_value(c, paths, "", false, 0) orelse { return false }
+        // Validate the original discriminator before redaction can change its
+        // type. Suppress values here so this pass never copies plaintext.
+        let _value = obs_redact_value(c, paths, "", true, 1) orelse { return false }
+        obs_json_ws(c)
         if obs_json_at(c) == 125 { break }
-        obs_json_move(c, 1)
+        if obs_json_at(c) != 44 { return false }
+        obs_json_move(c, 1); obs_json_ws(c)
+        if obs_json_at(c) == 125 { return false }
     }
-    return !require_event || found
+    obs_json_move(c, 1); obs_json_ws(c)
+    return obs_json_at(c) == -1 && (!require_event || found)
 }
 pub fn obs_agent_record(event: String, fields: String, paths: Vec[String]) -> Option[String] {
     if byte_len(event) > 65536 { return None }
@@ -266,13 +275,15 @@ pub fn obs_agent_record(event: String, fields: String, paths: Vec[String]) -> Op
 
 // Exactly one complete NDJSON object, with a string event discriminator.
 pub fn obs_agent_decode(line: String, paths: Vec[String]) -> Option[String] {
-    if byte_len(line) == 0 || byte_at(line, byte_len(line) - 1) != 10 { return None }
+    if byte_len(line) == 0 || byte_len(line) > 65536 || byte_at(line, byte_len(line) - 1) != 10 { return None }
     for i in 0..byte_len(line) - 1 {
         let ch = byte_at(line, i)
         if ch == 10 || (ch == 13 && i != byte_len(line) - 2) { return None }
     }
+    if !obs_agent_event_members(line, true, paths) { return None }
     let safe = obs_json_redact(line, false, paths) orelse { return None }
     if !obs_agent_event_members(safe, true, paths) { return None }
+    if byte_len(safe) >= 65536 { return None }
     return Some(safe ++ "\n")
 }
 struct ObsAgentState { bytes: i64, offset: i64, window_start: i64, admitted: i64, dropped: u64, }
@@ -289,8 +300,10 @@ pub fn obs_agent_stream(max_bytes: i64, max_records: i64, rate: i64, window_ms: 
 }
 pub fn obs_agent_emit(stream: ObsAgentStream, event: String, fields: String, paths: Vec[String], now: i64) -> bool {
     let mut state = stream.state.index_get(0)
-    if now < state.window_start || stream.window_ms <= 0 || stream.rate <= 0 { return false }
-    if now - state.window_start >= stream.window_ms {
+    if stream.max_bytes < 0 || stream.max_records < 0 || now < state.window_start || stream.window_ms <= 0 || stream.rate <= 0 { return false }
+    // A signed elapsed-time subtraction can overflow across the clock's full
+    // range. If the deadline cannot fit, no representable now can reach it.
+    if state.window_start <= 9223372036854775807 - stream.window_ms && now >= state.window_start + stream.window_ms {
         state.window_start = now; state.admitted = 0
     }
     if stream.queue.len() >= stream.max_records || state.admitted >= stream.rate { state.dropped += 1; let _set = stream.state.set(0, state); return false }

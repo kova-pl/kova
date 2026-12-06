@@ -1,0 +1,272 @@
+package keelc_stage1
+
+import obs_agent_stream
+import obs_client
+import runtime_abi
+import std.collections.{Vec}
+import std.internal.rt.{keel_buf_free}
+import std.mem.{ArenaMgr}
+import std.text.{byte_len, byte_slice, contains}
+
+// Run with the stage1 modules beside this fixture, as for obs_client_test.
+
+fn agent_repeat(text: String, count: i64) -> String {
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    for _ in 0..count { buf_push_str(out, text) }
+    return obs_text_finish(out)
+}
+
+fn agent_jsonl() {
+    let paths = Vec[String].new()
+    defer paths.destroy()
+    assert_msg(obs_agent_record("", "{}", paths) == Some("{\"event\":\"\"}\n"), "empty event and fields")
+    let fields = " { \"z\" : [42,true,null,{\"text\":\"é😀\"}], \"a\" : -1.25e+2 } "
+    let expected = "{\"event\":\"build\\n\",\"z\":[42,true,null,{\"text\":\"é😀\"}],\"a\":-1.25e+2}\n"
+    assert_msg(obs_agent_record("build\n", fields, paths) == Some(expected), "event first and insertion order, nested JSON values")
+    assert_msg(obs_agent_decode(expected, paths) == Some(expected), "JSONL round trip")
+    assert_msg(obs_agent_decode(" \t{ \"event\" : \"x\", \"n\": 1 } \r\n", paths) == Some("{\"event\":\"x\",\"n\":1}\n"), "whitespace and CRLF normalization")
+    assert_msg(obs_agent_record("x", "{\"error\":\"quote=\\\" slash=\\\\ line=\\n tab=\\t\\u0000\"}", paths) ==
+        Some("{\"event\":\"x\",\"error\":\"quote=\\\" slash=\\\\ line=\\n tab=\\t\\u0000\"}\n"), "escaped error remains one physical line")
+    let raw = buf_new()
+    defer { unsafe { keel_buf_free(raw) } }
+    for ch in [0, 1, 8, 9, 10, 12, 13, 34, 92, 255, 192, 128, 237, 160, 128, 244, 144, 128, 128] { buf_push_byte(raw, ch) }
+    assert_msg(obs_agent_quote(obs_text_finish(raw)) == "\"\\u0000\\u0001\\b\\t\\n\\f\\r\\\"\\\\����������\"", "C++ control escapes and replacement per invalid UTF-8 byte")
+    for invalid in ["", " ", "[]", "null", "{", "{\"event\":\"override\"}", "{\"\\u0065vent\":0}"] {
+        assert_msg(obs_agent_record("x", invalid, paths).is_none(), "fields must be an object without a reserved discriminator")
+    }
+    for invalid in ["", "\n", "{}\n", "[]\n", "{\"event\":\"x\"}", "{\"event\":\"x\"}\n\n", "{\n\"event\":\"x\"}\n",
+        "{\"event\":\"x\"}\r \n", "{\"event\":\"x\"}\n{}\n", "{\"event\":\"x\",}\n", "{\"event\" \"x\"}\n",
+        "{\"event\":\"x\",\"\\u0065vent\":\"y\"}\n", "{\"event\":\"x\",\"n\":01}\n", "{\"event\":\"x\",\"n\":1e+}\n",
+        "{\"event\":\"x\",\"s\":\"\\ud800\"}\n", "{\"event\":\"x\",\"token\":[1,]}\n"] {
+        assert_msg(obs_agent_decode(invalid, paths).is_none(), "reject invalid JSONL without panicking")
+    }
+    paths.push("/event")
+    for value in ["null", "1", "true", "[]", "{}"] {
+        assert_msg(obs_agent_decode("{\"event\":" ++ value ++ "}\n", paths).is_none(), "redaction cannot legalize a non-string event")
+    }
+    assert_msg(obs_agent_decode("{\"event\":\"private\"}\n", paths) == Some("{\"event\":\"[REDACTED]\"}\n"), "valid sensitive event")
+}
+
+fn agent_limits() {
+    let paths = Vec[String].new()
+    defer paths.destroy()
+    let payload = agent_repeat("a", 65512)
+    let fields = "{\"data\":\"" ++ payload ++ "\"}"
+    let maximum = obs_agent_record("x", fields, paths) orelse { assert_msg(false, "maximum record"); return }
+    assert_eq(byte_len(maximum), 65536)
+    assert_msg(obs_agent_decode(maximum, paths) == Some(maximum), "inclusive JSONL byte limit")
+    let stream = obs_agent_stream(65536, 2, 2, 100, 0)
+    defer obs_agent_destroy(stream)
+    assert_msg(obs_agent_emit(stream, "x", fields, paths, 0), "maximum payload enters queue intact")
+    assert_eq(obs_agent_pending(stream), 65536)
+    assert_msg(!obs_agent_emit(stream, "", "{}", paths, 0), "maximum payload fills byte capacity")
+    assert_msg(obs_agent_drain(stream, agent_chunk), "maximum payload survives 4 KiB writes")
+    assert_eq(obs_agent_pending(stream), 0)
+    assert_msg(obs_agent_record("xx", fields, paths).is_none(), "one byte over encoded limit")
+    assert_msg(obs_agent_decode(byte_slice(maximum, 0, 65535) ++ " \n", paths).is_none(), "one byte over input limit")
+    assert_msg(obs_agent_record(agent_repeat("\n", 32768), "{}", paths).is_none(), "limit applies after escaping")
+    assert_msg(obs_agent_record("x", agent_repeat(" ", 65537), paths).is_none(), "large fields rejected")
+    let expanding = "{\"event\":\"x\",\"data\":\"" ++ agent_repeat("a", 65502) ++ "\",\"token\":0}\n"
+    assert_eq(byte_len(expanding), 65536)
+    assert_msg(obs_agent_decode(expanding, paths).is_none(), "redaction expansion cannot exceed output limit")
+    let mut nested = "0"
+    for _ in 0..63 { nested = "[" ++ nested ++ "]" }
+    assert_msg(obs_agent_record("x", "{\"data\":" ++ nested ++ "}", paths).is_some(), "64 value levels accepted")
+    assert_msg(obs_agent_record("x", "{\"data\":[" ++ nested ++ "]}", paths).is_none(), "65 value levels rejected")
+}
+
+fn agent_scope(test: fn() -> void) {
+    let arena = ArenaMgr.create(67108864)
+    defer arena.destroy()
+    with (mem: arena) { test() }
+}
+
+fn agent_blocked(text: String) -> i64 { return 0 }
+fn agent_failed(text: String) -> i64 { return -1 }
+fn agent_overwrite(text: String) -> i64 { return byte_len(text) + 1 }
+fn agent_short(text: String) -> i64 { return if byte_len(text) > 3 { 3 } else { byte_len(text) } }
+fn agent_chunk(text: String) -> i64 { return if byte_len(text) > 4096 { 4096 } else { byte_len(text) } }
+fn agent_prefix(text: String) -> i64 { return if text == "{\"event\":\"a\"}\n" { 3 } else { 0 } }
+fn agent_suffix(text: String) -> i64 {
+    assert_msg(text == "vent\":\"a\"}\n", "resume exact suffix after partial write")
+    return byte_len(text)
+}
+
+fn agent_stream_bounds() {
+    let paths = Vec[String].new()
+    defer paths.destroy()
+    let stream = obs_agent_stream(28, 2, 2, 100, 0)
+    defer obs_agent_destroy(stream)
+    assert_msg(obs_agent_drain(stream, agent_failed), "empty stream never calls writer")
+    assert_msg(!obs_agent_emit(stream, "a", "[]", paths, 0), "invalid event cannot enter queue")
+    assert_eq(obs_agent_pending(stream), 0)
+    assert_msg(obs_agent_emit(stream, "a", "{}", paths, 0), "invalid event did not consume rate")
+    assert_msg(obs_agent_emit(stream, "b", "{}", paths, 0), "inclusive record and byte caps")
+    assert_eq(obs_agent_pending(stream), 28)
+    assert_msg(!obs_agent_emit(stream, "c", "{}", paths, 0), "full queue drops a complete event")
+    assert_eq(obs_agent_dropped(stream), builtin.lossy_to[u64](1))
+    assert_msg(!obs_agent_drain(stream, agent_blocked), "backpressure")
+    assert_msg(!obs_agent_drain(stream, agent_failed), "failed writer")
+    assert_msg(!obs_agent_drain(stream, agent_overwrite), "invalid writer count")
+    assert_eq(obs_agent_pending(stream), 28)
+    assert_msg(stream.queue.index_get(0) == "{\"event\":\"a\"}\n" && stream.queue.index_get(1) == "{\"event\":\"b\"}\n", "failures preserve FIFO records")
+    assert_msg(obs_agent_drain(stream, agent_short), "short writes drain in order")
+    assert_eq(obs_agent_pending(stream), 0)
+    assert_msg(!obs_agent_emit(stream, "a", "{}", paths, 99), "draining does not reset rate")
+    assert_msg(obs_agent_emit(stream, "a", "{}", paths, 100), "exact window boundary resets rate")
+    assert_msg(!obs_agent_emit(stream, "b", "{}", paths, 99), "clock rollback rejected")
+    assert_eq(obs_agent_dropped(stream), builtin.lossy_to[u64](2))
+
+    let partial = obs_agent_stream(25, 2, 10, 100, 0)
+    defer obs_agent_destroy(partial)
+    assert_msg(obs_agent_emit(partial, "a", "{}", paths, 0), "queue prefix fixture")
+    assert_msg(!obs_agent_drain(partial, agent_prefix), "stop after a short write")
+    assert_eq(obs_agent_pending(partial), 11)
+    assert_msg(!obs_agent_emit(partial, "b", "{}", paths, 0), "retained prefix still occupies memory")
+    assert_msg(!obs_agent_drain(partial, agent_overwrite), "oversized write count preserves suffix")
+    assert_eq(obs_agent_pending(partial), 11)
+    assert_msg(obs_agent_drain(partial, agent_suffix), "retry exact suffix")
+    assert_msg(obs_agent_emit(partial, "b", "{}", paths, 0), "completed prefix releases memory")
+
+    for cap in [-9223372036854775807 - 1, -1, 0, 13] {
+        let limited = obs_agent_stream(cap, 1, 1, 1, 0)
+        assert_msg(!obs_agent_emit(limited, "a", "{}", paths, 0), "invalid or insufficient byte capacity")
+        assert_eq(obs_agent_pending(limited), 0)
+        obs_agent_destroy(limited)
+    }
+    let disabled = obs_agent_stream(100, -1, 1, 1, 0)
+    defer obs_agent_destroy(disabled)
+    assert_msg(!obs_agent_emit(disabled, "a", "{}", paths, 0), "negative record capacity")
+    let no_rate = obs_agent_stream(100, 1, 0, 1, 0)
+    defer obs_agent_destroy(no_rate)
+    assert_msg(!obs_agent_emit(no_rate, "a", "{}", paths, 0), "zero rate")
+    let no_window = obs_agent_stream(100, 1, 1, 0, 0)
+    defer obs_agent_destroy(no_window)
+    assert_msg(!obs_agent_emit(no_window, "a", "{}", paths, 0), "zero rate window")
+
+    let wide_clock = obs_agent_stream(100, 2, 1, 1, -9223372036854775807 - 1)
+    defer obs_agent_destroy(wide_clock)
+    assert_msg(obs_agent_emit(wide_clock, "a", "{}", paths, -9223372036854775807 - 1), "minimum clock")
+    assert_msg(obs_agent_emit(wide_clock, "b", "{}", paths, 9223372036854775807), "elapsed time spanning signed range")
+    let late_clock = obs_agent_stream(100, 2, 1, 2, 9223372036854775806)
+    defer obs_agent_destroy(late_clock)
+    assert_msg(obs_agent_emit(late_clock, "a", "{}", paths, 9223372036854775806), "near-maximum clock")
+    assert_msg(!obs_agent_emit(late_clock, "b", "{}", paths, 9223372036854775807), "unrepresentable deadline does not reset rate")
+}
+
+fn agent_evidence(count: i64, dropped: u64) -> ObsEvidence {
+    let mut evidence = obs_empty_evidence("b")
+    evidence.start = 100; evidence.end = 1000000; evidence.dropped = dropped
+    for i in 0..count {
+        evidence.events.push(ObsEvent { time: builtin.lossy_to[u64](100 + i), entity: builtin.lossy_to[u64](1000 + i),
+            tag: 81, generation: 1, site: 4, worker: 0, kind: 10, flags: 0, peer: 123456789, peer_generation: 0, interval: 0 })
+    }
+    return evidence
+}
+
+fn agent_page_record(response: ObsResponse, budget: i64) {
+    assert_msg(response.json != "", "successful page contains an envelope")
+    assert_eq(response.tokens_used, byte_len(response.json))
+    assert_msg(response.tokens_used <= budget, "self-inclusive byte budget")
+    assert_msg(contains(response.json, f"\"bytes_used\":{response.tokens_used},\"tokens_used\":{response.tokens_used}"), "budget member order and accounting")
+    assert_msg(!contains(response.json, "123456789"), "raw event payload is never serialized")
+    let paths = Vec[String].new()
+    defer paths.destroy()
+    let line = obs_agent_record("page", response.json, paths) orelse { assert_msg(false, "page JSONL"); return }
+    assert_msg(line == "{\"event\":\"page\"," ++ byte_slice(response.json, 1, byte_len(response.json) - 1) ++ "}\n", "envelope order survives JSONL encoding")
+    assert_msg(obs_agent_decode(line, paths) == Some(line), "page JSONL round trip")
+}
+
+fn agent_pages() {
+    let evidence = agent_evidence(70, 0)
+    defer obs_evidence_destroy(evidence)
+    let slice = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
+    defer obs_slice_destroy(slice)
+    let first = obs_slice_page(slice, 37, 81, 20000, "", 0)
+    agent_page_record(first, 20000)
+    assert_msg(first.status == OBS_OK && first.cursor != "", "pagination alone does not imply missing coverage")
+    assert_eq(byte_len(first.cursor), 32)
+    assert_msg(contains(first.json, "\"entity_id\":1031,") && !contains(first.json, "\"entity_id\":1032,"), "first 32 rows")
+    assert_msg(contains(first.json, "\"cursor\":" ++ obs_agent_quote(first.cursor)), "opaque cursor serialized last")
+    let offset = slice.state.index_get(0).offset; let remaining = slice.state.index_get(0).remaining
+    let denied = obs_slice_page(slice, 37, 81, 1, first.cursor, 0)
+    assert_msg(denied.status == OBS_DENIED && denied.json == "", "undersized continuation emits no bytes")
+    assert_eq(obs_slice_page(slice, 38, 81, 20000, first.cursor, 0).status, OBS_DENIED)
+    assert_eq(obs_slice_page(slice, 37, 82, 20000, first.cursor, 0).status, OBS_DENIED)
+    assert_eq(obs_slice_page(slice, 37, 81, 20000, "forged", 0).status, OBS_DENIED)
+    assert_eq(obs_slice_page(slice, 37, 81, 20000, first.cursor, 10000000000).status, OBS_EXPIRED)
+    assert_eq(slice.state.index_get(0).offset, offset)
+    assert_eq(slice.state.index_get(0).remaining, remaining)
+    let second = obs_slice_page(slice, 37, 81, 20000, first.cursor, 0)
+    agent_page_record(second, 20000 - first.tokens_used)
+    assert_msg(second.cursor != "" && second.cursor != first.cursor, "cursor rotation after progress")
+    assert_msg(contains(second.json, "\"entity_id\":1032,") && contains(second.json, "\"entity_id\":1063,") && !contains(second.json, "\"entity_id\":1031,"), "second page has no gaps or duplicates")
+    assert_eq(obs_slice_page(slice, 37, 81, 20000, first.cursor, 0).status, OBS_DENIED)
+    let last = obs_slice_page(slice, 37, 81, 20000, second.cursor, 0)
+    agent_page_record(last, 20000 - first.tokens_used - second.tokens_used)
+    assert_msg(last.status == OBS_OK && last.cursor == "" && contains(last.json, "\"entity_id\":1069,"), "terminal page has null cursor")
+    assert_eq(slice.state.index_get(0).offset, 70)
+    assert_eq(obs_slice_page(slice, 37, 81, 20000, second.cursor, 0).status, OBS_DENIED)
+    assert_eq(obs_slice_page(slice, 37, 81, 20000, "", 0).status, OBS_DENIED)
+
+    let narrow = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
+    defer obs_slice_destroy(narrow)
+    let start = obs_slice_page(narrow, 37, 81, 20000, "", 0)
+    let small = obs_slice_page(narrow, 37, 81, 700, start.cursor, 0)
+    agent_page_record(small, 700)
+    assert_msg(small.cursor != "" && narrow.state.index_get(0).offset > 32 && narrow.state.index_get(0).offset < 64, "smaller continuation preserves undispatched rows")
+
+    let truncated = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
+    defer obs_slice_destroy(truncated)
+    let partial = obs_slice_page(truncated, 37, 81, 900, "", 0)
+    agent_page_record(partial, 900)
+    assert_msg(partial.status == OBS_PARTIAL && partial.cursor == "" && contains(partial.json, "\"status\":\"partial\"") && contains(partial.json, "\"missing\":[\"token_budget\"]"), "terminal truncation explicitly marks partial coverage")
+    let missing = agent_evidence(70, 3)
+    defer obs_evidence_destroy(missing)
+    let gaps = obs_slice(missing, OBS_OK, 37, 81, 10000000000, "")
+    defer obs_slice_destroy(gaps)
+    let gap_page = obs_slice_page(gaps, 37, 81, 20000, "", 0)
+    agent_page_record(gap_page, 20000)
+    assert_msg(gap_page.status == OBS_PARTIAL && gap_page.cursor != "" && contains(gap_page.json, "\"status\":\"partial\"") && contains(gap_page.json, "\"history_gap\":true") && contains(gap_page.json, "\"missing\":[\"ring_history\"]"), "history loss is partial even when pagination can continue")
+}
+
+fn agent_empty_page() {
+    let evidence = obs_empty_evidence("b")
+    defer obs_evidence_destroy(evidence)
+    let slice = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
+    defer obs_slice_destroy(slice)
+    let response = obs_slice_page(slice, 37, 81, 4096, "", 0)
+    agent_page_record(response, 4096)
+    let expected = "{\"schema_version\":1,\"build_id\":\"b\",\"status\":\"ok\",\"coverage\":{\"window\":{\"start_mono_ns\":0,\"end_mono_ns\":0},\"shard_epochs\":[],\"dropped\":0,\"missing\":[]},\"budget\":{\"tokenizer_id\":\"byte_bounded\",\"bytes_used\":" ++
+        f"{response.tokens_used},\"tokens_used\":{response.tokens_used}" ++ "},\"guardrails\":{\"ttl_remaining_ms\":10000,\"breaker_state\":\"unknown\"},\"data\":{\"history_gap\":false,\"causal_edges\":[],\"correlated\":[]},\"cursor\":null}"
+    assert_msg(response.json == expected, "C++ empty envelope field order and values")
+    let exact = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
+    defer obs_slice_destroy(exact)
+    assert_msg(obs_slice_page(exact, 37, 81, response.tokens_used, "", 0).json == expected, "exact envelope budget")
+    let short = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
+    defer obs_slice_destroy(short)
+    assert_eq(obs_slice_page(short, 37, 81, response.tokens_used - 1, "", 0).status, OBS_DENIED)
+    assert_eq(obs_slice_page(short, 37, 81, 0, "", 0).status, OBS_DENIED)
+    assert_eq(obs_slice_page(short, 37, 81, -1, "", 0).status, OBS_DENIED)
+    assert_eq(obs_slice_page(short, 0, 81, 4096, "", 0).status, OBS_BAD_REQUEST)
+    assert_msg(obs_slice_page(short, 37, 81, 4096, "", 0).json == expected, "failed admission leaves initial page retryable")
+    let error = obs_failure("build\"\n\\", OBS_BAD_REQUEST, 4096, "error\"\n\\\t")
+    agent_page_record(error, 4096)
+    assert_msg(contains(error.json, "\"build_id\":\"build\\\"\\n\\\\\"") && contains(error.json, "\"missing\":[\"error\\\"\\n\\\\\\t\"]"), "error envelope strings are escaped")
+}
+
+test "agent JSONL encoding and invalid input" { agent_scope(agent_jsonl) }
+test "agent payload and nesting bounds" { agent_scope(agent_limits) }
+test "agent backpressure and clock bounds" { agent_scope(agent_stream_bounds) }
+test "agent cursor pages and partial coverage" { agent_scope(agent_pages) }
+test "agent empty pages and error envelopes" { agent_scope(agent_empty_page) }
+
+fn main() -> i64 {
+    agent_scope(agent_jsonl)
+    agent_scope(agent_limits)
+    agent_scope(agent_stream_bounds)
+    agent_scope(agent_pages)
+    agent_scope(agent_empty_page)
+    return 0
+}
