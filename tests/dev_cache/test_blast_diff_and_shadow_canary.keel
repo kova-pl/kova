@@ -1,0 +1,69 @@
+package dev_cache
+
+import pass_fingerprint
+import blast_canary
+import std.collections.{Vec}
+
+test "d6_blast_radius_diff_identifies_early_cutoffs_vs_true_codegen_changes" {
+    let p_old = PassDigest5 { h_parse: 10, h_sema: 20, h_comptime_mir: 30, h_native_dbg: 40, h_llvm23_rel: 50 }
+    let p_new = PassDigest5 { h_parse: 10, h_sema: 29, h_comptime_mir: 30, h_native_dbg: 40, h_llvm23_rel: 50 }
+
+    let v_old = Vec[ModuleViewRecord].new()
+    defer v_old.destroy()
+    let v_new = Vec[ModuleViewRecord].new()
+    defer v_new.destroy()
+
+    let mut m: i64 = 0
+    while m < 10 {
+        v_old.push(ModuleViewRecord { module_id: m, sema_key: 100 + m, logic_digest: 500 + m, obj_digest: 900 + m, disk_delta_bytes: 0 })
+        if m < 9 {
+            // 9 modules re-ran Sema (key 200+m), but LogicBlob(500+m) & obj(900+m) were 100% unchanged!
+            v_new.push(ModuleViewRecord { module_id: m, sema_key: 200 + m, logic_digest: 500 + m, obj_digest: 900 + m, disk_delta_bytes: 0 })
+        } else {
+            // Only module #9 actually changed its LogicBlob & emitted machine code (+4096 B)!
+            v_new.push(ModuleViewRecord { module_id: m, sema_key: 209, logic_digest: 599, obj_digest: 999, disk_delta_bytes: 4096 })
+        }
+        m += 1
+    }
+
+    let rep = match compute_kview_blast_diff(p_old, p_new, v_old, v_new) {
+        Ok(r) => r,
+        Err(msg) => {
+            assert_msg(false, msg)
+            BlastDiffReport { changed_pass_mask: 0, total_modules: 0, sema_recomputed_count: 0, mir_early_cutoff_saved_count: 0, codegen_changed_count: 0, net_disk_delta_bytes: 0, changed_module_ids: Vec[i64].new() }
+        },
+    }
+    defer blast_diff_report_destroy(rep)
+
+    assert_eq(rep.changed_pass_mask, PASS_BIT_SEMA)
+    assert_eq(rep.total_modules, 10)
+    assert_eq(rep.sema_recomputed_count, 10)
+    assert_eq(rep.mir_early_cutoff_saved_count, 9)
+    assert_eq(rep.codegen_changed_count, 1)
+    assert_eq(rep.changed_module_ids.index_get(0), 9)
+    assert_eq(rep.net_disk_delta_bytes, 4096)
+}
+
+test "d6_shadow_canary_catches_ghost_cache_and_yields_to_foreground" {
+    let items = Vec[CanarySampleCandidate].new()
+    defer items.destroy()
+    items.push(CanarySampleCandidate {
+        action_id: 42,
+        cached_logic_digest: 111,
+        cached_obj_digest: 222,
+        clean_recomputed_logic_digest: 111,
+        clean_recomputed_obj_digest: 999,
+        suspected_culprit_fn_id: 77,
+    })
+
+    // 1. Foreground build active -> canary yields immediately at safety point without stealing CPU!
+    let yielded = run_shadow_canary_batch(items, 12345, 10000, true)
+    assert_eq(yielded.status, CANARY_YIELDED_TO_FOREGROUND)
+    assert_eq(yielded.sampled_count, 0)
+
+    // 2. Idle background maintenance -> catches 1-bit ghost cache mismatch & quarantines action 42!
+    let caught = run_shadow_canary_batch(items, 12345, 10000, false)
+    assert_eq(caught.status, CANARY_GHOST_CACHE_QUARANTINED)
+    assert_eq(caught.quarantined_action_id, 42)
+    assert_eq(caught.culprit_fn_id, 77)
+}
