@@ -1,7 +1,7 @@
 # RingBuf
 
 `std.collections.ring_buf` provides `RingBuf[T]`, a bounded circular buffer in
-the Kovar standard library. Storage is allocated once by `with_capacity` and
+the Keel standard library. Storage is allocated once by `with_capacity` and
 never grows. Head and tail positions wrap modulo the fixed capacity, so pushes
 and pops across the physical end preserve logical front-to-back order.
 Buffers created in an arena borrow its lifetime. The compiler rejects
@@ -29,7 +29,7 @@ Buffers created in an arena borrow its lifetime. The compiler rejects
   every live element and return the exact release count.
 - `destroy` releases the fixed storage and bookkeeping allocation.
 
-Kovar has no user-defined implicit destructor. Replaced, evicted, or drained
+Keel has no user-defined implicit destructor. Replaced, evicted, or drained
 resources are transferred explicitly: use the `Option[T]` returned by `set` or an overwrite,
 the `Vec[T]` returned by `drain`, or a `*_with` release callback. This keeps the
 release count exact and avoids hidden double-drops.

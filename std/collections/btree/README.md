@@ -50,7 +50,7 @@ mutable copy of the map. Use `len()` for the entry count.
 
 ## Ownership
 
-Stored keys and values are ordinary Kovar value copies. A map copy shares the
+Stored keys and values are ordinary Keel value copies. A map copy shares the
 node and state vectors with every other copy. Mutations through one copy
 are visible through the others, so callers must serialize use.
 
@@ -93,4 +93,4 @@ invariants, ordered queries and ranges, string keys, set behavior, ownership
 callbacks, allocator scope, evacuation, allocation failure, and iterator
 invalidation. The runner removes temporary compiler state on exit.
 
-See `btree_contract.kova` for the reference-only Kovar surface.
+See `btree_contract.kova` for the reference-only Keel surface.
