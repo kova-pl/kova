@@ -1,6 +1,6 @@
 # DWU `w1-002` Acceptance Tests
 
-These tests cover Kovar's pinned Unicode 16.0.0 generator and generated lookup
+These tests cover Kova's pinned Unicode 16.0.0 generator and generated lookup
 tables. Run them from any working directory:
 
 ```bash
@@ -18,8 +18,9 @@ The suite verifies:
 - Git attributes that keep vendored inputs verbatim and golden artifacts LF-only;
 - read-only artifact modes and absence of staging files;
 - interrupted publication that leaves the prior artifact read-only and intact;
-- byte-for-byte equality with `golden/unicode16_tables.h`,
-  `golden/unicode16_tables.json`, and `golden/unicode16_manifest.json`;
+- byte-for-byte equality with `golden/unicode16_tables.json` and
+  `golden/unicode16_manifest.json`, plus the manifest-pinned size and SHA-256
+  of the generated C header;
 - property, value-alias, range, general-category-group, and
   property-of-strings lookups at ASCII, BMP, astral, surrogate, noncharacter,
   unassigned, Hangul, Indic, and emoji edge points;
@@ -35,9 +36,13 @@ All generated outputs are written beneath a `TemporaryDirectory`, which is
 removed when the suite finishes. The Python entry point disables bytecode
 generation so a passing run leaves the worktree clean.
 
-`golden/` is regenerated only when the pinned data or deterministic emitter is
-intentionally changed:
+`golden/` stores the canonical JSON tables and manifest. The 1.3 MB C header is
+generated rather than checked in and is validated against its manifest pin and
+the C11 consumer compile test. Regenerate the JSON and manifest pair only when
+the pinned data or deterministic emitter is intentionally changed:
 
 ```bash
-python3 tools/unicode16/generate.py --output-dir tests/dwu/002/golden
+temporary=$(mktemp -d)
+python3 tools/unicode16/generate.py --output-dir "$temporary"
+cp "$temporary/unicode16_tables.json" "$temporary/unicode16_manifest.json" tests/dwu/002/golden/
 ```

@@ -1,4 +1,4 @@
-"""Load and verify the pinned Unicode inputs used by Kovar's generator."""
+"""Load and verify the pinned Unicode inputs used by Kova's generator."""
 
 from __future__ import annotations
 

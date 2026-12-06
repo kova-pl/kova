@@ -1,4 +1,4 @@
-"""Kovar's pinned Unicode 16.0.0 table-generation library."""
+"""Kova's pinned Unicode 16.0.0 table-generation library."""
 
 from .build import BuildResult, Unicode16BuildError, build_tables
 from .manifest import InputManifest, InputPin, ManifestError, load_input_manifest
