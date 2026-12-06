@@ -1,4 +1,4 @@
-"""Build a deterministic Kovar documentation model from multiple packages."""
+"""Build a deterministic Kova documentation model from multiple packages."""
 
 from __future__ import annotations
 
@@ -870,10 +870,10 @@ def build_site(
         document = packages
         raw_packages = packages_from_mapping(document)
         if site_name is None:
-            site_name = str(document.get("site_name", "Kovar"))
+            site_name = str(document.get("site_name", "Kova"))
     else:
         raw_packages = tuple(packages)
-    resolved_site_name = site_name or "Kovar"
+    resolved_site_name = site_name or "Kova"
     diagnostics: list[Diagnostic] = []
     validated = _deduplicate(
         _validate_packages(raw_packages),
@@ -994,7 +994,7 @@ def build_site_from_mapping(
     strict: bool = False,
 ) -> SiteModel:
     resolved_name = (
-        str(document.get("site_name", "Kovar"))
+        str(document.get("site_name", "Kova"))
         if site_name is None
         else site_name
     )

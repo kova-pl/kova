@@ -38,49 +38,6 @@ from tools.doc.site_model import (  # noqa: E402
 )
 
 
-LEGACY_REPLACEMENTS = (
-    ("kovar-lang", "kova-pl"),
-    ("Kovar", "Kova"),
-    ("kovar", "kova"),
-)
-
-
-def migrate_legacy_text(value: str) -> str:
-    for old, new in LEGACY_REPLACEMENTS:
-        value = value.replace(old, new)
-    return value
-
-
-def migrate_legacy_fixture(value):
-    """Upgrade the unowned legacy fixture inputs to the current spelling."""
-
-    if isinstance(value, str):
-        return migrate_legacy_text(value)
-    if isinstance(value, list):
-        return [migrate_legacy_fixture(item) for item in value]
-    if isinstance(value, dict):
-        return {
-            migrate_legacy_text(key): migrate_legacy_fixture(item)
-            for key, item in value.items()
-        }
-    return value
-
-
-def upgrade_deferred_search_schema(data: bytes) -> bytes:
-    """Upgrade only the top-level schema in the canonical search output."""
-
-    legacy = b'\n  "schema": "kovar.doc.search.v1"\n}\n'
-    if data.endswith(legacy):
-        return data[:-len(legacy)] + b'\n  "schema": "kova.doc.search.v1"\n}\n'
-    return data
-
-
-def deferred_schema(value: str) -> str:
-    if value == "kovar.doc.search.v1":
-        return "kova.doc.search.v1"
-    return value
-
-
 def load_fixture(name: str) -> dict:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
@@ -136,14 +93,9 @@ class SiteModelAcceptance(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.multi_legacy_document = load_fixture("multi_package.json")
-        cls.collision_legacy_document = load_fixture("collisions.json")
-        cls.multi_document = migrate_legacy_fixture(cls.multi_legacy_document)
-        cls.collision_document = migrate_legacy_fixture(
-            cls.collision_legacy_document
-        )
+        cls.multi_document = load_fixture("multi_package.json")
+        cls.collision_document = load_fixture("collisions.json")
         cls.multi = build_site_from_mapping(cls.multi_document)
-        cls.multi_legacy = build_site_from_mapping(cls.multi_legacy_document)
         cls.collisions = build_site_from_mapping(cls.collision_document)
         cls.multi_model_golden = (
             GOLDEN / "multi_package_model.json"
@@ -404,135 +356,75 @@ class SiteModelAcceptance(unittest.TestCase):
             self.collisions.errors,
         )
 
-    def assert_migrated_output(
-        self, model_bytes: bytes, search_bytes: bytes, search_golden: bytes
-    ) -> None:
-        self.assertEqual(upgrade_deferred_search_schema(search_bytes), search_golden)
-
-        model = json.loads(model_bytes)
-        search = json.loads(search_bytes)
-        self.assertEqual(model["search_index"], search)
-        entries = search["entries"]
-        self.assertEqual(
-            {page["id"]: page["url"] for page in model["pages"]},
-            {
-                entry["page_id"]: entry["url"]
-                for entry in entries
-                if not entry["symbol_id"]
-            },
-        )
-        self.assertEqual(
-            {
-                symbol["id"]: (symbol["page_id"], symbol["url"], symbol["anchor"])
-                for symbol in model["symbols"]
-            },
-            {
-                entry["symbol_id"]: (entry["page_id"], entry["url"], entry["anchor"])
-                for entry in entries
-                if entry["symbol_id"]
-            },
-        )
-
     def test_byte_identical_under_all_input_orders(self) -> None:
         cases = (
             (
-                self.multi_legacy_document,
                 self.multi_document,
                 self.multi_model_golden,
                 self.multi_search_golden,
             ),
             (
-                self.collision_legacy_document,
                 self.collision_document,
                 self.collision_model_golden,
                 self.collision_search_golden,
             ),
         )
-        for legacy_document, document, model_golden, search_golden in cases:
-            expected_model, _ = serialized(document)
+        for document, model_golden, search_golden in cases:
             for seed in (-1, *range(8)):
                 with self.subTest(site=document["site_name"], seed=seed):
-                    legacy_model, _ = serialized(reordered(legacy_document, seed))
-                    self.assertEqual(legacy_model, model_golden)
-                    model_bytes, search_bytes = serialized(reordered(document, seed))
-                    self.assertEqual(model_bytes, expected_model)
-                    self.assert_migrated_output(model_bytes, search_bytes, search_golden)
+                    model_bytes, search_bytes = serialized(
+                        reordered(document, seed)
+                    )
+                    self.assertEqual(model_bytes, model_golden)
+                    self.assertEqual(search_bytes, search_golden)
 
     def test_cli_is_stable_across_hash_seeds(self) -> None:
-        legacy_shuffled = reordered(self.multi_legacy_document, 17)
-        migrated_shuffled = reordered(self.multi_document, 17)
-        expected_model, _ = serialized(self.multi_document)
+        shuffled = reordered(self.multi_document, 17)
         with tempfile.TemporaryDirectory(
             prefix="kova-doc-site-model-"
         ) as temporary:
             root = Path(temporary)
-            legacy_source = root / "legacy-site.json"
-            migrated_source = root / "migrated-site.json"
-            legacy_source.write_text(
-                json.dumps(legacy_shuffled, ensure_ascii=False),
+            source = root / "site.json"
+            source.write_text(
+                json.dumps(shuffled, ensure_ascii=False),
                 encoding="utf-8",
             )
-            migrated_source.write_text(
-                json.dumps(migrated_shuffled, ensure_ascii=False),
-                encoding="utf-8",
-            )
-
-            def run_cli(
-                source: Path,
-                model_path: Path,
-                search_path: Path,
-                seed: str,
-            ) -> None:
-                environment = os.environ.copy()
-                environment["PYTHONHASHSEED"] = seed
-                environment["PYTHONDONTWRITEBYTECODE"] = "1"
-                process = subprocess.run(
-                    [
-                        sys.executable,
-                        "-B",
-                        "-m",
-                        "tools.doc.site_model",
-                        "--input",
-                        str(source),
-                        "--model",
-                        str(model_path),
-                        "--search-index",
-                        str(search_path),
-                    ],
-                    cwd=REPO_ROOT,
-                    env=environment,
-                    capture_output=True,
-                    text=True,
-                    timeout=30,
-                )
-                self.assertEqual(
-                    process.returncode,
-                    0,
-                    process.stderr,
-                )
-
             for seed in ("1", "2", "8675309"):
                 with self.subTest(hash_seed=seed):
-                    legacy_model_path = root / f"legacy-model-{seed}.json"
-                    legacy_search_path = root / f"legacy-search-{seed}.json"
-                    run_cli(
-                        legacy_source,
-                        legacy_model_path,
-                        legacy_search_path,
-                        seed,
-                    )
-                    self.assertEqual(
-                        legacy_model_path.read_bytes(),
-                        self.multi_model_golden,
-                    )
-
                     model_path = root / f"model-{seed}.json"
                     search_path = root / f"search-{seed}.json"
-                    run_cli(migrated_source, model_path, search_path, seed)
-                    model_bytes = model_path.read_bytes()
-                    self.assertEqual(model_bytes, expected_model)
-                    self.assert_migrated_output(
-                        model_bytes,
+                    environment = os.environ.copy()
+                    environment["PYTHONHASHSEED"] = seed
+                    environment["PYTHONDONTWRITEBYTECODE"] = "1"
+                    process = subprocess.run(
+                        [
+                            sys.executable,
+                            "-B",
+                            "-m",
+                            "tools.doc.site_model",
+                            "--input",
+                            str(source),
+                            "--model",
+                            str(model_path),
+                            "--search-index",
+                            str(search_path),
+                        ],
+                        cwd=REPO_ROOT,
+                        env=environment,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(
+                        process.returncode,
+                        0,
+                        process.stderr,
+                    )
+                    self.assertEqual(
+                        model_path.read_bytes(),
+                        self.multi_model_golden,
+                    )
+                    self.assertEqual(
                         search_path.read_bytes(),
                         self.multi_search_golden,
                     )
@@ -935,7 +827,7 @@ class SiteModelAcceptance(unittest.TestCase):
                         self.assertEqual(output["site_name"], "Kovár 文档")
                     else:
                         self.assertEqual(
-                            deferred_schema(output["schema"]),
+                            output["schema"],
                             "kova.doc.search.v1",
                         )
 
@@ -947,13 +839,11 @@ class SiteModelAcceptance(unittest.TestCase):
             self.multi.to_dict(),
         )
         self.assertEqual(
-            upgrade_deferred_search_schema(
-                serialize_search_index(self.multi.search_index).encode("utf-8")
-            ),
-            self.multi_search_golden,
+            serialize_search_index(self.multi.search_index),
+            self.multi_search_golden.decode("utf-8"),
         )
         self.assertEqual(
-            self.multi_legacy.to_json().encode("utf-8"),
+            text.encode("utf-8"),
             self.multi_model_golden,
         )
         self.assertEqual(
