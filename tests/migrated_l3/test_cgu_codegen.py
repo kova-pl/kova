@@ -281,7 +281,7 @@ class CguCodegenTests(unittest.TestCase):
             TEMP=str(cls.suite),
         )
         stage1 = Path(__file__).resolve().parents[2] / "stage1"
-        for module in ("host_frontend_cache", "build_cas", "build_dag"):
+        for module in ("host_frontend_cache", "build_cas", "build_dag", "runtime_abi"):
             shutil.copy2(stage1 / f"{module}.keel", cls.suite)
         source = cls.suite / "probe.keel"
         source.write_text(PROBE, encoding="utf-8")
