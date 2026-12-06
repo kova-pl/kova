@@ -10,6 +10,7 @@ import authority
 
 
 HERE = Path(__file__).resolve().parent
+FIXTURES = HERE / "fixtures"
 
 
 class SchemaTests(unittest.TestCase):
@@ -32,6 +33,55 @@ class SchemaTests(unittest.TestCase):
         for path, schema in self.schemas.items():
             with self.subTest(schema=path.name):
                 Draft202012Validator.check_schema(schema)
+
+    def test_input_schemas_accept_aliases_that_evaluators_load(self):
+        manifest = authority.load_json(FIXTURES / "probe_manifest.json")
+        grant = authority.load_json(FIXTURES / "host_grant.json")
+        request = {
+            "schema": authority.REQUEST_SCHEMA,
+            "boundary": "mcp_test",
+            "package": manifest["name"],
+            "domain": "fs",
+            "action": "read",
+            "resource": {"type": "path", "path": "/workspace/src/main.keel"},
+        }
+
+        def evaluate_request(value):
+            return authority.evaluate_request(
+                value,
+                authority.Manifest.from_dict(manifest, "fixture.manifest"),
+                authority.Grant.from_dict(grant, "fixture.grant"),
+            )
+
+        cases = (
+            (
+                "kova.mod.schema.json",
+                manifest,
+                authority.MANIFEST_SCHEMA,
+                lambda value: authority.Manifest.from_dict(value, "fixture.manifest"),
+            ),
+            (
+                "grant.schema.json",
+                grant,
+                authority.GRANT_SCHEMA,
+                lambda value: authority.Grant.from_dict(value, "fixture.grant"),
+            ),
+            ("request.schema.json", request, authority.REQUEST_SCHEMA, evaluate_request),
+        )
+        for schema_name, value, canonical_schema, load in cases:
+            validator = self.validator(schema_name)
+            for schema_value in (
+                canonical_schema,
+                authority.LEGACY_SCHEMA_ALIASES[canonical_schema],
+            ):
+                with self.subTest(schema=schema_name, identifier=schema_value):
+                    input_value = {**value, "schema": schema_value}
+                    validator.validate(input_value)
+                    result = load(input_value)
+                    if schema_name == "request.schema.json":
+                        self.assertEqual(
+                            result.to_dict()["schema"], authority.DECISION_SCHEMA
+                        )
 
     def test_network_request_port_depends_on_action(self):
         validator = self.validator("request.schema.json")

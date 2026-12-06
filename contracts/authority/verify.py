@@ -1195,9 +1195,18 @@ class ValidationTests(unittest.TestCase):
                     "https://json-schema.org/draft/2020-12/schema",
                 )
                 if name in schema_ids:
-                    self.assertEqual(
-                        value["properties"]["schema"]["const"], schema_ids[name]
-                    )
+                    schema_property = value["properties"]["schema"]
+                    if "const" in schema_property:
+                        self.assertEqual(schema_property["const"], schema_ids[name])
+                    else:
+                        self.assertEqual(schema_property["enum"][0], schema_ids[name])
+                        self.assertEqual(
+                            set(schema_property["enum"]),
+                            {
+                                schema_ids[name],
+                                authority.LEGACY_SCHEMA_ALIASES[schema_ids[name]],
+                            },
+                        )
                 refs = []
 
                 def collect_refs(node):
