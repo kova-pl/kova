@@ -66,18 +66,18 @@
 
 /* Preserve the C++ test's memory orders on both compiler paths. */
 #if defined(_MSC_VER) && !defined(__clang__)
-#define TEST_ATOMIC(type) _Atomic type
+#define TEST_ATOMIC(type) _Atomic(type)
 #define TEST_ORDER_ACQUIRE memory_order_acquire
 #define TEST_ORDER_RELEASE memory_order_release
 #define TEST_ORDER_RELAXED memory_order_relaxed
 #define TEST_ORDER_SEQ_CST memory_order_seq_cst
 #define LOAD(value, order) atomic_load_explicit(&(value), TEST_ORDER_##order)
-#define STORE(value, next, order) atomic_store_explicit(&(value), (next), TEST_ORDER_##order)
+#define STORE(ptr, next, order) atomic_store_explicit((ptr), (next), TEST_ORDER_##order)
 #define INCREMENT(ptr, order) atomic_fetch_add_explicit((ptr), 1, TEST_ORDER_##order)
 #else
 #define TEST_ATOMIC(type) type
 #define LOAD(value, order) __atomic_load_n(&(value), __ATOMIC_##order)
-#define STORE(value, next, order) __atomic_store_n(&(value), (next), __ATOMIC_##order)
+#define STORE(ptr, next, order) __atomic_store_n((ptr), (next), __ATOMIC_##order)
 #define INCREMENT(ptr, order) __atomic_fetch_add((ptr), 1, __ATOMIC_##order)
 #endif
 static const uint64_t second_ns = UINT64_C(1000000000);
@@ -326,7 +326,7 @@ static void signal_park(void* arg, keel_switch_stage_t stage) {
 }
 static void deadline_waiter(void* arg) { DeadlineStarvation* test = arg;
     keel_carrier_set_switch_observer(signal_park, &test->parking); keel_carrier_waker_t waker = arm_waker();
-    test->notified = keel_coro_park_with_waker(waker, after_ms(100)); clear_switch_observer(); drop_waker(waker); STORE(test->waiter_done, true, RELEASE);
+    test->notified = keel_coro_park_with_waker(waker, after_ms(100)); clear_switch_observer(); drop_waker(waker); STORE(&test->waiter_done, true, RELEASE);
 }
 static void yielding_worker(void* arg) { DeadlineStarvation* test = arg;
     while (!LOAD(test->stop, ACQUIRE) && !LOAD(test->waiter_done, ACQUIRE)) { keel_coro_yield(); }
@@ -335,7 +335,7 @@ static void yielding_worker(void* arg) { DeadlineStarvation* test = arg;
 static void test_deadline_not_starved_by_yield(void) {
     DeadlineStarvation test = {.notified = true}; semaphore_init(&test.parking); keel_ws_sched_t* ws = keel_ws_sched_create(1, 0);
     CHECK(ws && SPAWNED(ws, ws, deadline_waiter, &test)); CHECK(semaphore_take(&test.parking, 2 * second_ns)); SPAWN(ws, ws, yielding_worker, &test);
-    bool idle = keel_ws_sched_wait_idle(ws, after_ms(750)); STORE(test.stop, true, RELEASE); if (!idle) CHECK(IDLE(ws, ws, 2));
+    bool idle = keel_ws_sched_wait_idle(ws, after_ms(750)); STORE(&test.stop, true, RELEASE); if (!idle) CHECK(IDLE(ws, ws, 2));
     CHECK(idle && LOAD(test.waiter_done, ACQUIRE) && !test.notified); DRAINED_DESTROY(ws, ws, 2); semaphore_destroy(&test.parking);
 }
 static void change_fp_rounding(void* arg) {
@@ -679,7 +679,7 @@ enum { destroy_race_tasks = 4, destroy_race_rounds = 100 };
 typedef struct { test_semaphore_t armed; keel_carrier_waker_t waker; TEST_ATOMIC(bool) resumed; } DestroyRace;
 static void destroy_race_task(void* arg) { DestroyRace* race = arg;
     keel_carrier_waker_t waker = arm_waker(); race->waker = waker; keel_waker_retain(waker); semaphore_release(&race->armed);
-    bool notified = keel_coro_park_with_waker(waker, after_seconds(10)); drop_waker(waker); CHECK(notified); STORE(race->resumed, true, RELEASE);
+    bool notified = keel_coro_park_with_waker(waker, after_seconds(10)); drop_waker(waker); CHECK(notified); STORE(&race->resumed, true, RELEASE);
 }
 typedef struct { test_semaphore_t go; DestroyRace* races; } destroy_wake_t;
 static bool destroy_tasks_parked(const DestroyRace* races) {
@@ -724,8 +724,8 @@ static void fairness_pong(void* arg) { RunNextFairness* test = arg;
         if (SEND(test->pong, value, fairness_deadline()) != KEEL_WAIT_OK) break; }
 }
 static void fairness_deadline_task(void* arg) { RunNextFairness* test = arg;
-    keel_wait_status_t status = keel_completion_wait(&test->never, NULL, (int64_t)after_ms(30)); STORE(test->deadline_timed_out, status == KEEL_WAIT_TIMED_OUT, RELAXED);
-    STORE(test->deadline_done, true, RELEASE);
+    keel_wait_status_t status = keel_completion_wait(&test->never, NULL, (int64_t)after_ms(30)); STORE(&test->deadline_timed_out, status == KEEL_WAIT_TIMED_OUT, RELAXED);
+    STORE(&test->deadline_done, true, RELEASE);
 }
 static void fairness_yielder(void* arg) { RunNextFairness* test = arg;
     while (!LOAD(test->stop, ACQUIRE)) { INCREMENT(&test->yields, RELAXED);
@@ -736,7 +736,7 @@ static void test_run_next_fairness(void) {
     keel_ws_sched_t* ws = create_ws(1, 0); RunNextFairness test = {0}; create_channels(&test.ping, &test.pong, 1); keel_completion_init(&test.never);
     CHECK(SPAWNED(ws, ws, fairness_ping, &test) && SPAWNED(ws, ws, fairness_pong, &test) && SPAWNED(ws, ws, fairness_deadline_task, &test));
     WAIT_UNTIL(LOAD(test.pings, RELAXED) > 100); SPAWN(ws, ws, fairness_yielder, &test);
-    WAIT_UNTIL(LOAD(test.deadline_done, ACQUIRE) && LOAD(test.yields, RELAXED) >= 1000); STORE(test.stop, true, RELEASE); CHECK(IDLE(ws, ws, 10));
+    WAIT_UNTIL(LOAD(test.deadline_done, ACQUIRE) && LOAD(test.yields, RELAXED) >= 1000); STORE(&test.stop, true, RELEASE); CHECK(IDLE(ws, ws, 10));
     CHECK(LOAD(test.deadline_timed_out, RELAXED)); DRAINED_DESTROY(ws, ws, 4); destroy_channels(test.ping, test.pong);
 }
 #if !defined(_WIN32)
@@ -837,7 +837,8 @@ static void test_pin_freeze_promotion(void) {
     CHECK(IDLE(ws, ws, 10) && task.resumed); CHECK(keel_ws_sched_stack_stats(ws).pin_promotions >= 1); DRAINED_DESTROY(ws, ws, 1);
 }
 static void mark_carrier_park(void* arg, keel_switch_stage_t stage) {
-    if (stage == KEEL_SWITCH_BEFORE_PARK) STORE(*(TEST_ATOMIC(bool)*)arg, true, RELEASE);
+    TEST_ATOMIC(bool)* parked = arg;
+    if (stage == KEEL_SWITCH_BEFORE_PARK) STORE(parked, true, RELEASE);
 }
 typedef struct { keel_completion_t gate; TEST_ATOMIC(bool) parked; TEST_ATOMIC(unsigned)* resumed; } PinnedHomeTask;
 static void pinned_home_task(void* arg) { PinnedHomeTask* task = arg;
@@ -917,7 +918,7 @@ typedef struct { keel_offload_pool_t* pool; test_semaphore_t* release; TEST_ATOM
 static void offload_freeze_task(void* arg) { OffloadFreezeTask* task = arg;
     StackOffloadCall call = {.release = task->release, .sentinel = UINT64_C(0x1919000000000000)}; keel_carrier_set_switch_observer(mark_carrier_park, &task->parked);
     int64_t result = -1; keel_io_err_t status = keel_offload_pool_run(task->pool, stack_offload_probe, &call, NULL, &result); clear_switch_observer();
-    CHECK(status == KEEL_IO_OK && result == 42 && call.result == 42 && call.sentinel == UINT64_C(0x1919000000000000)); STORE(task->done, true, RELEASE);
+    CHECK(status == KEEL_IO_OK && result == 42 && call.result == 42 && call.sentinel == UINT64_C(0x1919000000000000)); STORE(&task->done, true, RELEASE);
 }
 
 static void test_offload_pin_in_freeze_mode(void) {
