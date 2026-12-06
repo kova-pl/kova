@@ -19,7 +19,7 @@ if [[ -z "$compiler" || ! -x "$compiler" ]]; then
     exit 1
 fi
 
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/kovar-dwu-037.XXXXXX")"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/kova-dwu-037.XXXXXX")"
 
 cleanup() {
     local code=$?

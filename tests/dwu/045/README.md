@@ -31,7 +31,7 @@ bash tests/dwu/045/run_tests.sh --sanitize=mem
 
 The runner resolves the compiler in this order: explicit `KEELC`, the
 repository's `build/keelc`, the shared `/Users/jihuayu/code/keel/build/keelc`,
-then `keelc` on `PATH`. It formats and checks the new Kovar sources, builds and
+then `keelc` on `PATH`. It formats and checks the new Kova sources, builds and
 runs every positive fixture under one `mktemp` directory, verifies the negative
 copy gate, and removes the temporary directory on every exit path. The
 sanitizer option runs the same fixtures with `keelc run --sanitize=mem`.
