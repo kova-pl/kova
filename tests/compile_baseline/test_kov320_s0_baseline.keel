@@ -1,0 +1,72 @@
+//! KOV-320 (S0) Unit Tests: Simultaneous Process-Tree RSS vs Naive Per-PID Sum,
+//! Hardlink Inode Deduplication, tmpfs Separation & Unavailable Metric Honesty.
+
+package compile_baseline
+
+import s0_perf_baseline
+import std.collections.{Vec}
+import std.text.{byte_len}
+
+test "s0_simultaneous_tree_rss_never_sums_disjoint_process_peaks" {
+    let samples = Vec[ProcessSampleAtTick].new()
+    // Tick 100ns: compiler (100 MiB) + worker A (200 MiB) = 300 MiB simultaneous!
+    samples.push(ProcessSampleAtTick { tick_ns: 100, pid: 10, rss_bytes: 104857600, pss_bytes: 90000000 })
+    samples.push(ProcessSampleAtTick { tick_ns: 100, pid: 11, rss_bytes: 209715200, pss_bytes: 180000000 })
+    // Tick 200ns: worker A exited; compiler (80 MiB) + linker B (250 MiB) = 330 MiB simultaneous!
+    samples.push(ProcessSampleAtTick { tick_ns: 200, pid: 10, rss_bytes: 83886080, pss_bytes: 70000000 })
+    samples.push(ProcessSampleAtTick { tick_ns: 200, pid: 12, rss_bytes: 262144000, pss_bytes: 240000000 })
+
+    let mem = s0_compute_simultaneous_tree_memory(samples)
+    // True simultaneous peak is 330 MiB (346030080), NOT 100+200+250 = 550 MiB (576716800)!
+    assert_eq(mem.peak_simultaneous_rss_bytes, 346030080)
+    assert_eq(mem.peak_simultaneous_pss_bytes, 310000000)
+    assert_eq(mem.naive_sum_per_pid_max_rss_bytes, 576716800)
+    assert_eq(mem.distinct_ticks, 2)
+    samples.destroy()
+
+    // Unavailable PSS (`-1`) must remain S0_METRIC_UNAVAILABLE (`-1`), never `0`
+    let mac_samples = Vec[ProcessSampleAtTick].new()
+    mac_samples.push(ProcessSampleAtTick { tick_ns: 50, pid: 1, rss_bytes: 4096, pss_bytes: S0_METRIC_UNAVAILABLE })
+    let mac_mem = s0_compute_simultaneous_tree_memory(mac_samples)
+    assert_eq(mac_mem.peak_simultaneous_rss_bytes, 4096)
+    assert_eq(mac_mem.peak_simultaneous_pss_bytes, S0_METRIC_UNAVAILABLE)
+    mac_samples.destroy()
+}
+
+test "s0_inode_dedup_tmpfs_separation_and_json_receipt" {
+    let entries = Vec[DiskInodeEntry].new()
+    // Two hardlinks pointing to the SAME `(dev=1, ino=9001)` 64 KiB object (128 * 512B blocks)
+    entries.push(DiskInodeEntry { dev_id: 1, inode_id: 9001, logical_bytes: 65536, allocated_blocks_512: 128, is_tmpfs: false })
+    entries.push(DiskInodeEntry { dev_id: 1, inode_id: 9001, logical_bytes: 65536, allocated_blocks_512: 128, is_tmpfs: false })
+    // One scratch file on tmpfs `(dev=2, ino=77)` (16 * 512B = 8192B)
+    entries.push(DiskInodeEntry { dev_id: 2, inode_id: 77, logical_bytes: 8000, allocated_blocks_512: 16, is_tmpfs: true })
+
+    let disk = s0_summarize_disk_and_inodes(entries)
+    assert_eq(disk.total_logical_bytes, 139072)
+    assert_eq(disk.unique_physical_bytes, 65536)
+    assert_eq(disk.unique_tmpfs_bytes, 8192)
+    assert_eq(disk.unique_inode_count, 2)
+    assert_eq(disk.total_path_references, 3)
+    entries.destroy()
+
+    let evs = Vec[S0PhaseTelemetry].new()
+    evs.push(S0PhaseTelemetry {
+        trajectory_kind: TRAJ_COLD_CLEAN,
+        reason_code: REASON_COLD_EMPTY,
+        queue_ns: 1000,
+        execute_ns: 50000000,
+        verify_ns: 200000,
+        materialize_ns: 100000,
+        cpu_ns: 48000000,
+        peak_rss_bytes: 67108864,
+        peak_pss_bytes: S0_METRIC_UNAVAILABLE,
+        logical_disk_bytes: 65536,
+        physical_disk_bytes: 65536,
+        unique_inodes: 2,
+        bytes_read: 16384,
+        bytes_written: 65536,
+    })
+    let receipt = s0_format_receipt_json("ffa00842cd1f8b085ea75c797a48b40ec6a33988", "x86_64-pc-linux-gnu", evs)
+    assert_msg(byte_len(receipt) > 200, "S0 receipt JSON must encode unavailable PSS and trajectory")
+    evs.destroy()
+}
