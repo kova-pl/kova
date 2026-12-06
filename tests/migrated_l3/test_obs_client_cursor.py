@@ -5,6 +5,7 @@ import argparse
 from contextlib import ExitStack
 import importlib.util
 from pathlib import Path
+import re
 import struct
 import sys
 import time
@@ -199,6 +200,9 @@ class ObsClientCursorTests(unittest.TestCase):
 
         response, error = self.open(code=1)
         self.assertEqual(response["status"], "denied")
+        # Scheduling delays can add the runtime's independent stall diagnostic.
+        error = re.sub(r"^keel: carrier stalled for \d+ ns; consider TaskMgr\.offload_cpu\n",
+                       "", error, flags=re.MULTILINE)
         self.assertEqual(error, "")
         self.assertEqual(self.instance.operations.count(dwu.CLOSE), 2)
         self.assertEqual(self.instance.deadline, 0)
@@ -261,7 +265,40 @@ class ObsClientCursorTests(unittest.TestCase):
         self.assertIn("event_history", page["coverage"]["missing"])
         self.assertTrue(page["data"]["history_gap"])
         self.assertEqual([row["entity_id"] for row in page["data"]["correlated"]], [1000, 1001])
-        self.assertEqual(self.instance.operations.count(dwu.POLL), 2)
+        self.assertEqual(self.instance.operations.count(dwu.POLL), 3)
+
+    def test_windowed_ring_sequences_budget_and_terminal_drops(self):
+        cases = [
+            ([(0, 2, 0, 0, [0]), (1, 2, 0, 1, [1])], False, 0, False, [0, 1]),
+            ([(2, 4, 0, 1, [2, 3])], True, 0, False, [2, 3]),
+            ([(0, 2, 4, 1, [0, 1])], True, 4, False, [0, 1]),
+            ([(0, 3, 0, 2, [0, 1])], False, 0, True, [0, 1]),
+            ([(0, 3, 0, 0, [0, 1]), (2, 5, 2, 2, [2])], True, 2, True, [0, 1, 2]),
+        ]
+        for pages, gap, drops, incomplete, rows in cases:
+            with self.subTest(pages=pages):
+                self.open()
+                self.instance.windowed_poll = True
+                self.instance.slice_status = dwu.UNAVAILABLE
+                self.instance.slice_payload = b""
+                self.instance.overview_payload = struct.pack("<QQII", 0, 0, 0, 1)
+                self.instance.poll_replies = [
+                    (dwu.OK, struct.pack("<QQIII", oldest, head, dropped, state, len(events))
+                     + b"".join(dwu.event(i) for i in events))
+                    for oldest, head, dropped, state, events in pages
+                ]
+                page = self.page()
+                self.assertEqual(page["status"], "partial")
+                self.assertEqual(page["data"]["history_gap"], gap)
+                self.assertEqual(page["coverage"]["dropped"], drops)
+                missing = page["coverage"]["missing"]
+                self.assertIn("scheduler_snapshot", missing)
+                self.assertEqual("ring_history" in missing, gap)
+                self.assertEqual("event_history" in missing, incomplete)
+                self.assertEqual([row["entity_id"] for row in page["data"]["correlated"]],
+                                 [1000 + i for i in rows])
+                self.assertFalse(self.instance.poll_replies)
+                self.close()
 
     def test_causal_edges_keep_only_proved_pairs(self):
         def correlated(row, kind, peer, peer_generation=1, tag=dwu.TAG):

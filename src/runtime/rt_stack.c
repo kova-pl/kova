@@ -9,11 +9,25 @@
 #endif
 
 #if !defined(_WIN32)
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <sys/ucontext.h>
+extern int __sigreturn(void*, int, uintptr_t);
+/* Darwin records alternate-stack use in the kernel instead of deriving it from SP. */
+#define KEEL_UC_RESET_ALT_STACK 0x80000000u
+#else
+#include <ucontext.h>
+#endif
 #if defined(__linux__)
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#if defined(__aarch64__)
+#include <asm/sigcontext.h>
+#endif
 #endif
 #endif
 
@@ -44,6 +58,341 @@ struct keel_stack {
 
 static _Atomic size_t slab_size_override;
 static KEEL_THREAD_LOCAL uintptr_t current_stack_limit;
+
+#if !defined(_WIN32)
+typedef struct stack_guard_carrier {
+    struct stack_guard_carrier* next;
+    _Atomic uintptr_t thread;
+    _Atomic uintptr_t guard;
+    void* altstack;
+} stack_guard_carrier_t;
+
+typedef struct {
+    struct sigaction previous;
+    atomic_flag reset;
+} stack_guard_action_t;
+
+_Static_assert(ATOMIC_POINTER_LOCK_FREE == 2 && ATOMIC_LONG_LOCK_FREE == 2 &&
+               ATOMIC_LLONG_LOCK_FREE == 2, "stack guard signal atomics must be lock-free");
+
+static _Atomic(stack_guard_carrier_t*) guard_carriers;
+static KEEL_THREAD_LOCAL stack_guard_carrier_t* guard_carrier;
+static pthread_once_t guard_once = PTHREAD_ONCE_INIT;
+static pthread_key_t guard_key;
+static size_t guard_page_size;
+static size_t guard_altstack_size;
+static bool guard_ready;
+static stack_guard_action_t guard_segv = {.reset = ATOMIC_FLAG_INIT};
+static stack_guard_action_t guard_bus = {.reset = ATOMIC_FLAG_INIT};
+
+typedef struct {
+    const struct sigaction* action;
+    int sig;
+    siginfo_t* info;
+    ucontext_t* context;
+    uintptr_t altstack_top;
+    sigset_t mask;
+    int saved_errno;
+} stack_guard_forward_t;
+
+static uintptr_t guard_interrupted_sp(const ucontext_t* context) {
+#if defined(__APPLE__) && defined(__x86_64__)
+    return context->uc_mcontext->__ss.__rsp;
+#elif defined(__APPLE__)
+    return __darwin_arm_thread_state64_get_sp(context->uc_mcontext->__ss);
+#elif defined(__x86_64__)
+    return (uintptr_t)context->uc_mcontext.gregs[REG_RSP];
+#else
+    return context->uc_mcontext.sp;
+#endif
+}
+
+/* Start below the interrupted stack's red zone and pass the bottom of the
+ * live alternate stack frames, including the registers saved here. */
+__attribute__((noinline, naked))
+static void call_on_interrupted_stack(uintptr_t sp __attribute__((unused)),
+                                      void (*fn)(void*, uintptr_t) __attribute__((unused)),
+                                      void* arg __attribute__((unused))) {
+#if defined(__x86_64__)
+    __asm__ volatile(
+        "pushq %r12\n\t"
+        "movq %rsp, %r12\n\t"
+        "leaq -128(%rdi), %rsp\n\t"
+        "andq $-16, %rsp\n\t"
+        "movq %rdx, %rdi\n\t"
+        "movq %rsi, %rax\n\t"
+        "movq %r12, %rsi\n\t"
+        "callq *%rax\n\t"
+        "movq %r12, %rsp\n\t"
+        "popq %r12\n\t"
+        "retq\n\t");
+#else
+    __asm__ volatile(
+        "stp x19, x30, [sp, #-16]!\n\t"
+        "mov x19, sp\n\t"
+        "sub x9, x0, #128\n\t"
+        "and x9, x9, #-16\n\t"
+        "mov sp, x9\n\t"
+        "mov x9, x1\n\t"
+        "mov x0, x2\n\t"
+        "mov x1, x19\n\t"
+#if defined(__arm64e__)
+        "blraaz x9\n\t"
+#else
+        "blr x9\n\t"
+#endif
+        "mov sp, x19\n\t"
+        "ldp x19, x30, [sp], #16\n\t"
+        "ret\n\t");
+#endif
+}
+
+static void* relocate_frame_pointer(const void* pointer, uintptr_t from, uintptr_t to, size_t bytes) {
+    uintptr_t offset = (uintptr_t)pointer - from;
+    return offset < bytes ? (void*)(to + offset) : (void*)pointer;
+}
+
+static void relocate_signal_context(ucontext_t* context, uintptr_t from, uintptr_t to, size_t bytes) {
+#if defined(__APPLE__)
+    context->uc_mcontext = relocate_frame_pointer(context->uc_mcontext, from, to, bytes);
+#elif defined(__x86_64__)
+    context->uc_mcontext.fpregs = relocate_frame_pointer(context->uc_mcontext.fpregs, from, to, bytes);
+#elif defined(__linux__) && defined(__aarch64__)
+    /* The kernel may put extended register state after the inline records. */
+    unsigned char* records = context->uc_mcontext.__reserved;
+    size_t remaining = sizeof(context->uc_mcontext.__reserved);
+    while (remaining >= sizeof(struct _aarch64_ctx)) {
+        struct _aarch64_ctx* record = (void*)records;
+        if (record->size < sizeof(*record) || record->size > remaining) break;
+        if (record->magic == EXTRA_MAGIC && record->size >= sizeof(struct extra_context)) {
+            struct extra_context* extra = (void*)record;
+            extra->datap = (uintptr_t)relocate_frame_pointer((void*)(uintptr_t)extra->datap, from, to, bytes);
+            break;
+        }
+        records += record->size;
+        remaining -= record->size;
+    }
+#endif
+}
+
+#if defined(__clang__)
+__attribute__((disable_sanitizer_instrumentation))
+#elif defined(__GNUC__)
+__attribute__((no_sanitize("address", "thread", "undefined")))
+#endif
+static void invoke_prior_on_interrupted_stack(void* arg, uintptr_t frame_bottom) {
+    stack_guard_forward_t forward = *(stack_guard_forward_t*)arg;
+    size_t bytes = forward.altstack_top - frame_bottom;
+    /* Back up the live alternate stack frames before nested signals can reuse
+     * them. Keep the alignment of any extended register state in the copy. */
+    uintptr_t storage = (uintptr_t)__builtin_alloca(bytes + 63);
+    uintptr_t copy = storage + ((frame_bottom - storage) & 63);
+    memcpy((void*)copy, (void*)frame_bottom, bytes);
+    ucontext_t* context = relocate_frame_pointer(forward.context, frame_bottom, copy, bytes);
+    siginfo_t* info = relocate_frame_pointer(forward.info, frame_bottom, copy, bytes);
+    relocate_signal_context(context, frame_bottom, copy, bytes);
+#if defined(__APPLE__)
+    (void)__sigreturn(NULL, (int)KEEL_UC_RESET_ALT_STACK, 0);
+#endif
+
+    (void)pthread_sigmask(SIG_SETMASK, &forward.mask, NULL);
+    errno = forward.saved_errno;
+    const struct sigaction* previous = forward.action;
+    if (previous->sa_flags & SA_SIGINFO) previous->sa_sigaction(forward.sig, info, context);
+    else previous->sa_handler(forward.sig);
+    int saved_errno = errno;
+
+    sigset_t all;
+    sigfillset(&all);
+    (void)pthread_sigmask(SIG_BLOCK, &all, NULL);
+    relocate_signal_context(context, copy, frame_bottom, bytes);
+    memcpy((void*)frame_bottom, (void*)copy, bytes);
+    errno = saved_errno;
+}
+
+/* The handler uses lock-free lookups, including on threads that have never
+ * touched Keel TLS. Entries stay linked and are reused after thread exit. */
+#if defined(__clang__)
+__attribute__((disable_sanitizer_instrumentation))
+#elif defined(__GNUC__)
+__attribute__((no_sanitize("address", "thread", "undefined")))
+#endif
+static void handle_stack_guard(int sig, siginfo_t* info, void* context) {
+    int saved_errno = errno;
+    int code = info->si_code;
+    bool repeatable_fault = sig == SIGSEGV ? code == SEGV_ACCERR || code == SEGV_MAPERR
+                                         : code == BUS_ADRALN || code == BUS_ADRERR;
+    bool memory_fault = repeatable_fault || (sig == SIGBUS && code == BUS_OBJERR);
+    if (memory_fault) {
+        uintptr_t thread = (uintptr_t)pthread_self();
+        stack_guard_carrier_t* carrier = atomic_load_explicit(&guard_carriers, memory_order_acquire);
+        for (; carrier; carrier = carrier->next) {
+            if (atomic_load_explicit(&carrier->thread, memory_order_relaxed) != thread) continue;
+            uintptr_t guard = atomic_load_explicit(&carrier->guard, memory_order_relaxed);
+            if (guard && (uintptr_t)info->si_addr - guard < guard_page_size) {
+                static const char message[] = "keel: E9010: coroutine stack overflow\n";
+                sigset_t pipe_signal;
+                sigemptyset(&pipe_signal);
+                sigaddset(&pipe_signal, SIGPIPE);
+                if (pthread_sigmask(SIG_BLOCK, &pipe_signal, NULL) != 0) _Exit(134);
+                /* A full pipe must not delay termination. Restore the flags
+                 * because stderr may share its open file description. */
+                int flags = fcntl(STDERR_FILENO, F_GETFL);
+                if (flags >= 0 && ((flags & O_NONBLOCK) ||
+                                  fcntl(STDERR_FILENO, F_SETFL, flags | O_NONBLOCK) == 0)) {
+                    (void)write(STDERR_FILENO, message, sizeof(message) - 1);
+                    if (!(flags & O_NONBLOCK)) (void)fcntl(STDERR_FILENO, F_SETFL, flags);
+                }
+                _Exit(134);
+            }
+            break;
+        }
+    }
+
+    stack_guard_action_t* action = sig == SIGSEGV ? &guard_segv : &guard_bus;
+    const struct sigaction* previous = &action->previous;
+    errno = saved_errno;
+    if (previous->sa_handler == SIG_IGN) {
+#if defined(__linux__)
+        /* Linux forces the default action for ignored hardware faults. */
+        if (code <= 0) return;
+#else
+        return;
+#endif
+    } else if (previous->sa_handler != SIG_DFL &&
+               (!(previous->sa_flags & SA_RESETHAND) ||
+                !atomic_flag_test_and_set_explicit(&action->reset, memory_order_relaxed))) {
+        if (!(previous->sa_flags & SA_ONSTACK)) {
+            stack_guard_forward_t forward = {
+                .action = previous, .sig = sig, .info = info, .context = context, .saved_errno = saved_errno,
+            };
+            stack_t delivery;
+            if (sigaltstack(NULL, &delivery) == 0) {
+#if defined(__linux__)
+                /* An SS_AUTODISARM stack is disabled for the duration of delivery. */
+                if (delivery.ss_flags & SS_DISABLE) delivery = forward.context->uc_stack;
+#endif
+                uintptr_t base = (uintptr_t)delivery.ss_sp;
+                uintptr_t sp = guard_interrupted_sp(forward.context);
+                if ((uintptr_t)&forward - base < delivery.ss_size && sp - base >= delivery.ss_size) {
+                    sigset_t all;
+                    sigfillset(&all);
+                    forward.altstack_top = base + delivery.ss_size;
+                    if (pthread_sigmask(SIG_BLOCK, &all, &forward.mask) == 0) {
+                        call_on_interrupted_stack(sp, invoke_prior_on_interrupted_stack, &forward);
+                        return;
+                    }
+                }
+            }
+        }
+        errno = saved_errno;
+        if (previous->sa_flags & SA_SIGINFO) previous->sa_sigaction(sig, info, context);
+        else previous->sa_handler(sig);
+        return;
+    }
+
+    struct sigaction default_action = {.sa_handler = SIG_DFL};
+    sigemptyset(&default_action.sa_mask);
+    if (sigaction(sig, &default_action, NULL) != 0) _Exit(128 + sig);
+#if defined(__linux__)
+    /* Linux distinguishes raised signals from these repeatable hardware faults. */
+    if (repeatable_fault) return;
+#endif
+    if (raise(sig) != 0) _Exit(128 + sig);
+}
+
+static bool install_guard_action(int sig, stack_guard_action_t* action) {
+    if (sigaction(sig, NULL, &action->previous) != 0) return false;
+    struct sigaction handler = {
+        .sa_sigaction = handle_stack_guard,
+        .sa_mask = action->previous.sa_mask,
+        .sa_flags = SA_SIGINFO | SA_ONSTACK | (action->previous.sa_flags & (SA_RESTART | SA_NODEFER)),
+    };
+    return sigaction(sig, &handler, NULL) == 0;
+}
+
+static void release_guard_carrier(void* value) {
+    stack_guard_carrier_t* carrier = value;
+    if (carrier->altstack) {
+        stack_t current;
+        if (sigaltstack(NULL, &current) == 0) {
+            stack_t disabled = {.ss_flags = SS_DISABLE};
+            if ((current.ss_flags & SS_DISABLE) || current.ss_sp != carrier->altstack ||
+                sigaltstack(&disabled, NULL) == 0) {
+                (void)munmap(carrier->altstack, guard_altstack_size);
+            }
+        }
+        carrier->altstack = NULL;
+    }
+    atomic_store_explicit(&carrier->guard, 0, memory_order_relaxed);
+    /* A later pthread key destructor may enter the scheduler again. */
+    guard_carrier = NULL;
+    atomic_store_explicit(&carrier->thread, 0, memory_order_release);
+}
+
+static void install_stack_guard(void) {
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0) return;
+    guard_page_size = (size_t)page_size;
+    long recommended = SIGSTKSZ;
+    guard_altstack_size = recommended > 64 * 1024 ? (size_t)recommended : 64 * 1024;
+    if (pthread_key_create(&guard_key, release_guard_carrier) != 0) return;
+    if (install_guard_action(SIGSEGV, &guard_segv)) {
+        if (install_guard_action(SIGBUS, &guard_bus)) {
+            guard_ready = true;
+            return;
+        }
+        (void)sigaction(SIGSEGV, &guard_segv.previous, NULL);
+    }
+    (void)pthread_key_delete(guard_key);
+}
+
+static stack_guard_carrier_t* acquire_guard_carrier(void) {
+    uintptr_t thread = (uintptr_t)pthread_self();
+    stack_guard_carrier_t* head = atomic_load_explicit(&guard_carriers, memory_order_acquire);
+    for (stack_guard_carrier_t* carrier = head; carrier; carrier = carrier->next) {
+        uintptr_t unused = 0;
+        if (atomic_compare_exchange_strong_explicit(&carrier->thread, &unused, thread,
+                                                    memory_order_acquire, memory_order_relaxed)) {
+            return carrier;
+        }
+    }
+    stack_guard_carrier_t* carrier = calloc(1, sizeof(*carrier));
+    if (!carrier) return NULL;
+    atomic_init(&carrier->thread, thread);
+    atomic_init(&carrier->guard, 0);
+    do {
+        carrier->next = head;
+    } while (!atomic_compare_exchange_weak_explicit(&guard_carriers, &head, carrier,
+                                                    memory_order_acq_rel, memory_order_acquire));
+    return carrier;
+}
+
+static bool prepare_guard_carrier(void) {
+    if (pthread_once(&guard_once, install_stack_guard) != 0 || !guard_ready) return false;
+    if (!guard_carrier) {
+        stack_guard_carrier_t* carrier = acquire_guard_carrier();
+        if (!carrier) return false;
+        if (pthread_setspecific(guard_key, carrier) != 0) {
+            release_guard_carrier(carrier);
+            return false;
+        }
+        guard_carrier = carrier;
+    }
+
+    stack_t current;
+    if (sigaltstack(NULL, &current) != 0) return false;
+    if (!(current.ss_flags & SS_DISABLE)) return true;
+    if (!guard_carrier->altstack) {
+        void* mem = mmap(NULL, guard_altstack_size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) return false;
+        guard_carrier->altstack = mem;
+    }
+    stack_t stack = {.ss_sp = guard_carrier->altstack, .ss_size = guard_altstack_size};
+    return sigaltstack(&stack, NULL) == 0;
+}
+#endif
 
 uintptr_t keel_coro_current_stack_limit(void) { return current_stack_limit; }
 
@@ -713,8 +1062,11 @@ bool keel_stack_enter_thread(keel_machine_ctx_t* ctx, bool* converted) {
         *converted = true;
     }
 #else
+    if (!prepare_guard_carrier()) return false;
     if (!ctx->native_stack) {
         keel_carrier_copy_stack_bounds(ctx);
+        /* A nested drain resumes on its parent coroutine's stack. */
+        ctx->coro.stack_base = (void*)atomic_load_explicit(&guard_carrier->guard, memory_order_relaxed);
     } else {
 #if defined(__APPLE__)
         pthread_t self = pthread_self();
@@ -769,6 +1121,9 @@ void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool ex
 #endif
     save_fp_env(from);
     load_fp_env(to);
+    /* Slab stacks have equal mapping and usable bases, with no guard page. */
+    uintptr_t guard = to->coro.stack_base != to->stack_bottom ? (uintptr_t)to->coro.stack_base : 0;
+    atomic_store_explicit(&guard_carrier->guard, guard, memory_order_relaxed);
     keel_ctx_switch(&from->coro.ctx, &to->coro.ctx);
     keel_stack_first_entry(from);
 #endif

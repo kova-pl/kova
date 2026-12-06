@@ -300,6 +300,24 @@ pub fn obs_agent_stream(max_bytes: i64, max_records: i64, rate: i64, window_ms: 
     }
 }
 pub fn obs_agent_emit(stream: ObsAgentStream, event: String, fields: String, paths: Vec[String], now: i64) -> bool {
+    return obs_agent_enqueue(stream, obs_agent_record(event, fields, paths), now)
+}
+// The response is an already rendered client envelope. Preserve the exact
+// bytes accounted for by its budget, inside one JSONL record.
+pub fn obs_agent_response_record(event: String, response: String) -> Option[String] {
+    let length = byte_len(response)
+    if length < 2 || byte_at(response, 0) != 123 || byte_at(response, length - 1) != 125 { return None }
+    for i in 0..length {
+        let byte = byte_at(response, i)
+        if byte == 10 || byte == 13 { return None }
+    }
+    return Some("{\"event\":" + obs_agent_quote(event) + ",\"response\":" + response + "}\n")
+}
+pub fn obs_agent_emit_response(stream: ObsAgentStream, event: String, response: String, now: i64) -> bool {
+    let Some(line) = obs_agent_response_record(event, response) else { return false }
+    return obs_agent_enqueue(stream, Some(line), now)
+}
+fn obs_agent_enqueue(stream: ObsAgentStream, record: Option[String], now: i64) -> bool {
     let mut state = stream.state.index_get(0)
     if stream.max_bytes < 0 || stream.max_records < 0 || now < state.window_start || stream.window_ms <= 0 || stream.rate <= 0 { return false }
     // A signed elapsed-time subtraction can overflow across the clock's full
@@ -308,7 +326,7 @@ pub fn obs_agent_emit(stream: ObsAgentStream, event: String, fields: String, pat
         state.window_start = now; state.admitted = 0
     }
     if stream.queue.len() >= stream.max_records || state.admitted >= stream.rate { state.dropped += 1; let _set = stream.state.set(0, state); return false }
-    let Some(line) = obs_agent_record(event, fields, paths) else { return false }
+    let Some(line) = record else { return false }
     if byte_len(line) > stream.max_bytes - state.bytes - state.offset { state.dropped += 1; let _set = stream.state.set(0, state); return false }
     stream.queue.push(line); state.bytes += byte_len(line); state.admitted += 1; let _set = stream.state.set(0, state)
     return true

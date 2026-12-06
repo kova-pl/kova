@@ -143,6 +143,27 @@ keel_io_err_t keel_reactor_sleep_ns(keel_reactor_t* reactor, uint64_t ns,
 typedef void (*keel_io_waker_cb_t)(void* ctx, keel_io_err_t status);
 keel_io_err_t keel_reactor_watch_fd_async(keel_reactor_t* reactor, intptr_t fd, unsigned events,
                                          uint64_t deadline_ns, keel_io_waker_cb_t cb, void* ctx);
+typedef struct keel_reactor_timer keel_reactor_timer_t;
+/* A non-null output handle means the callback can run on the reactor driver,
+ * possibly before this call returns. Otherwise the return value is the final
+ * sleep result and there is no callback. Keep the token alive until release.
+ * Release withdraws the timer and synchronizes with its callback, including
+ * after reactor destruction. Callbacks must return without waiting on reactor
+ * work or releasing their own handle. */
+keel_io_err_t keel_reactor_sleep_async(keel_reactor_t* reactor, uint64_t ns,
+                                       keel_cancel_state_t* cancel, keel_io_waker_cb_t cb, void* ctx,
+                                       keel_reactor_timer_t** out);
+/* Returns true and writes the result once the driver has published it.
+ * The caller must still own the handle. */
+bool keel_reactor_timer_poll(keel_reactor_timer_t* timer, keel_io_err_t* result);
+void keel_reactor_timer_release(keel_reactor_timer_t* timer);
+
+/* Native stackless sleep ABI. Arm and poll return KEEL_SL_PENDING or a final
+ * sleep status. The frame owns the pending timer. A ready poll releases and
+ * clears it, and destroying a suspended frame releases it directly. */
+int32_t keel_sl_reactor_sleep_arm(int64_t reactor, int64_t ns, int64_t cancel,
+                                   keel_reactor_timer_t** timer);
+int32_t keel_sl_reactor_sleep_poll(keel_reactor_timer_t** timer);
 /* Retire all watches before releasing the descriptor number to the OS. Use
  * this instead of a raw close on a watched fd, and serialize ownership of the
  * fd against new waits and replacement (including dup2). */

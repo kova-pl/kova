@@ -7,6 +7,8 @@
 #endif
 
 #include "keel/runtime/rt_obs_stub.h"
+#include "keel/runtime/rt_internal.h"
+#include "keel/runtime/rt_sync.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1634,6 +1636,194 @@ static void stop_signals_set_sticky_flag(void) {
 }
 #endif
 
+static void windowed_ring(void) {
+    test_clock_t clock = {.now = 1000};
+    keel_obs_config_t cfg = config_for(&clock);
+    cfg.ring_capacity = 4;
+    cfg.attempts_per_worker = 8;
+    cfg.page_units_per_worker = 5;
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    const keel_obs_lease_t lease = open_lease(stub, &cfg, 21, default_ttl, site);
+    for (uint32_t i = 0; i < 6; ++i)
+        CHECK(keel_obs_emit(stub, 0, task_event(i, 1)) ==
+              (i < 4 ? KEEL_OBS_EMIT_RECORDED : KEEL_OBS_EMIT_DROPPED));
+
+    request_t request = poll_request(&cfg, lease.lease_id, 0, 2);
+    keel_obs_poll_req_t args = request.body.poll;
+    const uint32_t mode = KEEL_OBS_POLL_WINDOW;
+    memcpy(request.body.evidence + request.len, &mode, sizeof(mode));
+    request.len += sizeof(mode);
+    CHECK(call_request(stub, &request) == KEEL_OBS_OK);
+    CHECK(request.len == KEEL_OBS_READ_PAGE_WIRE_PREFIX + 2 * sizeof(keel_obs_event_rec_t));
+    keel_obs_read_page_t page = {0};
+    memcpy(&page, request.body.evidence, KEEL_OBS_READ_PAGE_WIRE_PREFIX);
+    memcpy(page.records, request.body.evidence + KEEL_OBS_READ_PAGE_WIRE_PREFIX,
+           2 * sizeof(page.records[0]));
+    CHECK(page.count == 2 && page.records[0].entity_id == 0 && page.records[1].entity_id == 1);
+    CHECK(page.window.oldest_readable_seq == 0 && page.window.write_high_water_seq == 4);
+    CHECK(page.window.dropped == 2 && page.window.state == KEEL_OBS_READ_MORE);
+
+    CHECK(keel_obs_emit(stub, 0, task_event(6, 1)) == KEEL_OBS_EMIT_RECORDED);
+    CHECK(keel_obs_read_ring(stub, &args, &page) == KEEL_OBS_OK);
+    CHECK(page.count == 1 && page.records[0].entity_id == 2);
+    CHECK(page.window.oldest_readable_seq == 2 && page.window.write_high_water_seq == 5);
+    CHECK(page.window.dropped == 2 && page.window.state == KEEL_OBS_READ_BUDGET_EXHAUSTED);
+    CHECK(keel_obs_read_ring(stub, &args, &page) == KEEL_OBS_OK);
+    CHECK(page.count == 0 && page.window.oldest_readable_seq == 3);
+    CHECK(page.window.state == KEEL_OBS_READ_BUDGET_EXHAUSTED);
+
+    args.worker_id = 1;
+    CHECK(keel_obs_read_ring(stub, &args, &page) == KEEL_OBS_OK);
+    CHECK(page.count == 0 && page.window.oldest_readable_seq == 0);
+    CHECK(page.window.write_high_water_seq == 0 && page.window.state == KEEL_OBS_READ_DONE);
+    ++args.lease_id;
+    CHECK(keel_obs_read_ring(stub, &args, &page) == KEEL_OBS_EXPIRED);
+    CHECK(page.window.state == KEEL_OBS_READ_DONE);
+    keel_obs_destroy(stub);
+}
+
+void keel_sched_obs_set_resource_wait_hook_for_test(void (*fn)(void *), void *arg);
+
+typedef enum { RESOURCE_LOCK, RESOURCE_SEND, RESOURCE_RECEIVE } wait_resource_t;
+typedef struct {
+    wait_resource_t resource;
+    keel_comutex_t mutex;
+    keel_mpmc_chan_t *channel;
+    keel_completion_t started, delivered, resumed, finish;
+    bool cancel_park, switched;
+} resource_wait_t;
+
+static int64_t wait_edge_deadline(void) {
+    return (int64_t)keel_monotonic_now_ns() + INT64_C(5000000000);
+}
+
+static void resource_switch(void *ctx, keel_switch_stage_t stage) {
+    resource_wait_t *test = ctx;
+    if (stage == KEEL_SWITCH_AFTER_RETURN) test->switched = true;
+    if (stage == KEEL_SWITCH_BEFORE_PARK && !test->cancel_park)
+        keel_completion_signal(&test->started);
+}
+
+static void resource_wait_hook(void *ctx) {
+    resource_wait_t *test = ctx;
+    keel_completion_signal(&test->started);
+    const int64_t deadline = wait_edge_deadline();
+    while (!keel_completion_is_done(&test->delivered)) {
+        CHECK((int64_t)keel_monotonic_now_ns() < deadline);
+        yield_thread();
+    }
+}
+
+static void resource_wait_task(void *ctx) {
+    resource_wait_t *test = ctx;
+    keel_carrier_set_switch_observer(resource_switch, test);
+    if (test->cancel_park)
+        keel_sched_obs_set_resource_wait_hook_for_test(resource_wait_hook, test);
+    if (test->resource == RESOURCE_SEND) {
+        CHECK(keel_mpmc_chan_send_wait(test->channel, 42, NULL, 0) == KEEL_WAIT_OK);
+    } else if (test->resource == RESOURCE_RECEIVE) {
+        int64_t value = 0;
+        CHECK(keel_mpmc_chan_recv_wait(test->channel, &value, NULL, 0) == KEEL_WAIT_OK);
+        CHECK(value == 42);
+    } else {
+        CHECK(keel_comutex_lock(&test->mutex, NULL, 0) == KEEL_WAIT_OK);
+        keel_comutex_unlock(&test->mutex);
+    }
+    keel_carrier_set_switch_observer(NULL, NULL);
+    CHECK(test->switched == !test->cancel_park);
+    keel_completion_signal(&test->resumed);
+    CHECK(keel_completion_wait(&test->finish, NULL, 0) == KEEL_WAIT_OK);
+}
+
+static keel_obs_entity_snap_t scan_wait(keel_ws_sched_t *sched, uint32_t epoch) {
+    keel_sched_obs_worker_t *worker = keel_ws_sched_obs_worker(sched, 0);
+    keel_sched_obs_page_t page = {0};
+    keel_obs_entity_snap_t record = {0};
+    const int64_t deadline = wait_edge_deadline();
+    CHECK(keel_ws_sched_obs_query(sched, epoch));
+    while (!keel_sched_obs_poll(worker, &page, &record, 1)) {
+        CHECK((int64_t)keel_monotonic_now_ns() < deadline);
+        yield_thread();
+    }
+    CHECK(page.epoch == epoch && page.count == 1 && page.complete);
+    return record;
+}
+
+static void check_no_wait_target(keel_obs_entity_snap_t record) {
+    CHECK(record.wait_kind == KEEL_OBS_WAIT_PARKED);
+    CHECK(record.wait_target_id == 0 && record.wait_target_gen == 0);
+}
+
+static void exercise_resource_wait(wait_resource_t resource, bool cancel_park, bool key_ready) {
+    resource_wait_t test = {.resource = resource, .cancel_park = cancel_park};
+    keel_completion_init(&test.started);
+    keel_completion_init(&test.delivered);
+    keel_completion_init(&test.resumed);
+    keel_completion_init(&test.finish);
+    if (resource == RESOURCE_LOCK) {
+        keel_comutex_init(&test.mutex);
+        CHECK(keel_comutex_try_lock(&test.mutex));
+    } else {
+        test.channel = keel_mpmc_chan_create(1);
+        CHECK(test.channel);
+        if (resource == RESOURCE_SEND) CHECK(keel_mpmc_chan_try_send(test.channel, 1));
+    }
+    keel_ws_sched_t *sched = keel_ws_sched_create(1, 1);
+    CHECK(sched && keel_ws_sched_spawn(sched, resource_wait_task, &test) == KEEL_SPAWN_OK);
+    CHECK(keel_completion_wait(&test.started, NULL, wait_edge_deadline()) == KEEL_WAIT_OK);
+
+    uint32_t epoch = 0;
+    keel_obs_entity_snap_t first = {0};
+    if (!cancel_park) {
+        first = scan_wait(sched, ++epoch);
+        if (key_ready) {
+            const uint16_t kind = test.channel ? 6 : KEEL_OBS_WAIT_LOCK;
+            const void *target = test.channel ? (void *)test.channel : (void *)&test.mutex;
+            CHECK(first.wait_kind == kind && first.wait_target_id != 0);
+            CHECK(first.wait_target_id != (uintptr_t)target);
+        } else {
+            check_no_wait_target(first);
+        }
+    }
+
+    if (resource == RESOURCE_SEND) {
+        int64_t value = 0;
+        CHECK(keel_mpmc_chan_try_recv(test.channel, &value) && value == 1);
+    } else if (resource == RESOURCE_RECEIVE) {
+        CHECK(keel_mpmc_chan_try_send(test.channel, 42));
+    } else {
+        keel_comutex_unlock(&test.mutex);
+    }
+    if (cancel_park) keel_completion_signal(&test.delivered);
+    CHECK(keel_completion_wait(&test.resumed, NULL, wait_edge_deadline()) == KEEL_WAIT_OK);
+    const keel_obs_entity_snap_t resumed = scan_wait(sched, ++epoch);
+    if (!cancel_park)
+        CHECK(resumed.entity_id == first.entity_id && resumed.generation == first.generation);
+    check_no_wait_target(resumed);
+    keel_completion_signal(&test.finish);
+    CHECK(keel_ws_sched_wait_idle(sched, wait_edge_deadline()));
+    keel_ws_sched_destroy(sched);
+    if (test.channel) keel_mpmc_chan_destroy(test.channel);
+}
+
+static void resource_wait_edges(void) {
+    exercise_resource_wait(RESOURCE_LOCK, false, true);
+    exercise_resource_wait(RESOURCE_SEND, false, true);
+    exercise_resource_wait(RESOURCE_RECEIVE, false, true);
+    exercise_resource_wait(RESOURCE_RECEIVE, true, true);
+#ifdef _WIN32
+    CHECK(_putenv_s("KEEL_CSPRNG_FAIL_TEST", "1") == 0);
+#else
+    CHECK(setenv("KEEL_CSPRNG_FAIL_TEST", "1", 1) == 0);
+#endif
+    exercise_resource_wait(RESOURCE_LOCK, false, false);
+#ifdef _WIN32
+    CHECK(_putenv_s("KEEL_CSPRNG_FAIL_TEST", "") == 0);
+#else
+    CHECK(unsetenv("KEEL_CSPRNG_FAIL_TEST") == 0);
+#endif
+}
+
 int main(void) {
     const struct {
         const char *name;
@@ -1649,6 +1839,8 @@ int main(void) {
         {"immutable TTL, worker reclamation and reservation rate", lease_ttl_and_rate_limit},
         {"bounded idempotency history", finite_idempotency_history},
         {"150,000 concurrent SPSC attempts", concurrent_ring},
+        {"windowed reads report sequences, drops and page budget", windowed_ring},
+        {"scheduler publishes and clears opaque resource wait targets", resource_wait_edges},
         {"plan reuse while a worker is in flight", in_flight_plan_reuse},
 #if defined(__APPLE__) || defined(__linux__)
         {"startup ring reservation and release at lease boundaries", ring_reservation_and_release},

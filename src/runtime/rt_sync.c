@@ -523,6 +523,35 @@ typedef struct {
     bool has_transfer;
 } sync_frame_t;
 
+/* Only these resource predicates carry a wait edge. Determine the kind here
+ * so immediate lock and channel operations need no observation argument. */
+static bool comutex_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome);
+static bool rw_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome);
+static bool channel_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome);
+
+/* Channel waits extend the scheduler snapshot wait kinds with wire value 6. */
+enum { KEEL_OBS_WAIT_CHANNEL = 6 };
+
+bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource);
+void keel_sched_obs_end_resource_wait(void);
+
+static keel_wait_outcome_t sync_park(sync_waiter_t* waiter, const sync_request_t* request) {
+    /* A retired waiter has published a terminal outcome with its done store.
+     * Registration can complete the operation without ever needing to park. */
+    if (atomic_load_explicit(&waiter->node->done, memory_order_acquire)) return request->op->outcome;
+    uint16_t wait_kind = 0;
+    if (waiter->apply == comutex_apply || waiter->apply == rw_apply) wait_kind = KEEL_OBS_WAIT_LOCK;
+    else if (waiter->apply == channel_apply) wait_kind = KEEL_OBS_WAIT_CHANNEL;
+    bool observed = wait_kind && keel_sched_obs_begin_resource_wait(wait_kind, waiter->owner);
+    keel_wait_outcome_t outcome = request->limits.uninterruptible
+        ? keel_wait_op_park_uninterruptible(request->op)
+        : keel_wait_op_park(request->op, request->limits.deadline);
+    /* A wake can complete the operation before the carrier switches out.
+     * In that case the scheduler's READY callback never runs. */
+    if (observed) keel_sched_obs_end_resource_wait();
+    return outcome;
+}
+
 static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_t limits,
                                              void (*register_waiter)(sync_waiter_t*),
                                              bool data_on_stack,
@@ -545,9 +574,7 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
         sync_cancellation_t registration;
         sync_subscribe(&registration, &request, KEEL_WAIT_NO_ARM, limits.cancel);
         register_waiter(waiter);
-        keel_wait_outcome_t outcome = limits.uninterruptible
-            ? keel_wait_op_park_uninterruptible(request.op)
-            : keel_wait_op_park(request.op, limits.deadline);
+        keel_wait_outcome_t outcome = sync_park(waiter, &request);
         sync_unregister(waiter);
         sync_unsubscribe(&registration);
         keel_wait_op_destroy(request.op);
@@ -585,9 +612,7 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
         sync_cancellation_t registration;
         sync_subscribe(&registration, &frame->request, KEEL_WAIT_NO_ARM, limits.cancel);
         register_waiter(&frame->waiter);
-        keel_wait_outcome_t outcome = limits.uninterruptible
-            ? keel_wait_op_park_uninterruptible(frame->request.op)
-            : keel_wait_op_park(frame->request.op, limits.deadline);
+        keel_wait_outcome_t outcome = sync_park(&frame->waiter, &frame->request);
         sync_unregister(&frame->waiter);
         sync_unsubscribe(&registration);
         if (outcome == KEEL_WAIT_COMPLETED && frame->has_transfer &&

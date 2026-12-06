@@ -255,6 +255,36 @@ typedef struct {
     keel_obs_event_rec_t records[KEEL_OBS_PAGE_MAX];
 } keel_obs_page_t;
 
+typedef enum {
+    KEEL_OBS_READ_MORE, /* Unread records remain and another page can make progress. */
+    KEEL_OBS_READ_DONE, /* The page reached the sampled write high-water mark. */
+    KEEL_OBS_READ_BUDGET_EXHAUSTED /* Too few units for the attempt or to continue reading. */
+} keel_obs_read_state_t;
+
+/* Sequences start at zero for each lease and worker. Before consuming the page,
+ * the readable records occupy [oldest_readable_seq, write_high_water_seq).
+ * The exclusive write high-water mark and cumulative ring-full drops come from
+ * the same producer publication. Drops do not consume sequence numbers. */
+typedef struct {
+    uint64_t oldest_readable_seq;
+    uint64_t write_high_water_seq;
+    uint32_t dropped;
+    keel_obs_read_state_t state;
+} keel_obs_read_window_t;
+
+typedef struct {
+    keel_obs_read_window_t window;
+    uint32_t count;
+    keel_obs_event_rec_t records[KEEL_OBS_PAGE_MAX];
+} keel_obs_read_page_t;
+
+/* Opt in to a window reply by appending LE u32 KEEL_OBS_POLL_WINDOW to
+ * keel_obs_poll_req_t. The OK payload is LE oldest/head (u64), dropped,
+ * state and count (u32), then count event records with no prefix padding.
+ * The unextended request retains the legacy reply. */
+#define KEEL_OBS_POLL_WINDOW 1u
+#define KEEL_OBS_READ_PAGE_WIRE_PREFIX 28u
+
 typedef struct {
     uint8_t build_id[KEEL_OBS_BUILD_ID_BYTES];
     keel_obs_tier0_site_t sites[KEEL_OBS_TIER0_COUNT];
@@ -340,9 +370,9 @@ typedef enum {
 /* POSIX reserves the full ring budget at init with untouched anonymous pages,
  * so lease admission performs no malloc/mmap; reclaimed pages are released
  * with madvise. Other platforms allocate rings lazily at admission. Each
- * worker index has one owner. Serialize control calls (request, health, listen,
- * serve_once) on one control thread. Destroy only after all control and worker
- * calls have stopped. */
+ * worker index has one owner. Serialize control calls (request, read_ring,
+ * health, listen, serve_once) on one control thread. Destroy only after all
+ * control and worker calls have stopped. */
 keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config);
 void keel_obs_destroy(keel_obs_stub_t *stub);
 void keel_obs_worker_tick(keel_obs_stub_t *stub, uint32_t worker_id);
@@ -353,13 +383,25 @@ keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker_id,
  * Exhausted worker slices add to the sample. Socket requests cannot supply it. */
 keel_obs_breaker_state_t keel_obs_health(keel_obs_stub_t *stub, uint32_t pressure);
 
+/* Local control-thread read using the authenticated poll arguments. On OK,
+ * consumes count records starting at oldest_readable_seq from the shared worker
+ * ring. The next unread sequence is oldest_readable_seq + count. The snapshot
+ * bounds this page even if more records arrive. Drops are reported independently
+ * of the page state. Each attempt and each record returned costs one page unit.
+ * An empty window is DONE if the attempt could be charged. With no units for an
+ * attempt, returns OK with the window, zero records and BUDGET_EXHAUSTED.
+ * On request errors the output is untouched. */
+keel_obs_status_t keel_obs_read_ring(keel_obs_stub_t *stub, const keel_obs_poll_req_t *req,
+                                     keel_obs_read_page_t *page);
+
 /* Request and response payloads share a buffer. Wire flags and request status
  * are zero except for the opt-in lease admission flags. GET_MANIFEST takes no payload. OVERVIEW takes auth. OPEN_LEASE
  * takes the prefix through count and exactly count instructions. CLOSE_LEASE
- * and POLL_RING take their respective fixed requests. DRILL_DOWN and
- * CAUSAL_SLICE take a lease and identity or request tag. A poll advances the worker ring by a bounded page. Each page
- * attempt and each record returned costs one unit from that worker's page
- * slice. Zero remaining units yields PARTIAL with no payload.
+ * and POLL_RING take their respective requests. DRILL_DOWN and CAUSAL_SLICE
+ * take a lease and identity or request tag. A poll advances the worker ring
+ * by a bounded page. Each page attempt and each record returned costs one unit
+ * from that worker's page slice. A legacy poll with zero remaining units
+ * yields PARTIAL with no payload.
  *
  * One detailed lease at a time. Keys are retained for the instance lifetime
  * (up to KEEL_OBS_MAX_LEASE_KEYS) and never reactivated. A duplicate live key

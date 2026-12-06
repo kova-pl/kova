@@ -1,5 +1,6 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
+#include "keel/runtime/rt_os_crypto.h"
 #include "keel/runtime/rt_stackless.h"
 
 #include <errno.h>
@@ -176,6 +177,8 @@ struct ready_sched {
     keel_sched_obs_worker_t* local_obs;
     _Atomic uint32_t obs_query_epoch;
     _Atomic uint64_t obs_request_tag;
+    uint64_t obs_wait_key[2];
+    bool obs_wait_key_ready;
     size_t num_workers;
     size_t started;
     bool startup_failed;
@@ -265,6 +268,7 @@ static void obs_register(keel_sched_obs_worker_t* worker, ready_task_t* task) {
         .entity_id = slot->id,
         .generation = slot->generation,
         .since_mono_ns = keel_monotonic_now_ns(),
+        .wait_kind = KEEL_OBS_WAIT_PARKED,
         .entity_kind = KEEL_OBS_ENTITY_TASK,
         .worker_id = worker->worker_id,
     };
@@ -354,11 +358,95 @@ keel_sched_obs_summary_t keel_sched_obs_summary(const keel_sched_obs_worker_t* w
     return summary;
 }
 
+static ready_task_t* obs_current_task(void) {
+    ready_task_t* task = obs_task;
+    return task && keel_task_current_exec() == task->rec ? task : NULL;
+}
+
+static uint64_t obs_rotl(uint64_t x, unsigned shift) {
+    return (x << shift) | (x >> (64 - shift));
+}
+
+static void obs_sip_round(uint64_t v[4]) {
+    v[0] += v[1];
+    v[1] = obs_rotl(v[1], 13) ^ v[0];
+    v[0] = obs_rotl(v[0], 32);
+    v[2] += v[3];
+    v[3] = obs_rotl(v[3], 16) ^ v[2];
+    v[0] += v[3];
+    v[3] = obs_rotl(v[3], 21) ^ v[0];
+    v[2] += v[1];
+    v[1] = obs_rotl(v[1], 17) ^ v[2];
+    v[2] = obs_rotl(v[2], 32);
+}
+
+/* SipHash-2-4 specialized for one 64-bit resource address. */
+static uint64_t obs_wait_id(const uint64_t key[2], const void* resource) {
+    const uint64_t blocks[] = {(uint64_t)(uintptr_t)resource, UINT64_C(8) << 56};
+    uint64_t v[] = {
+        key[0] ^ UINT64_C(0x736f6d6570736575), key[1] ^ UINT64_C(0x646f72616e646f6d),
+        key[0] ^ UINT64_C(0x6c7967656e657261), key[1] ^ UINT64_C(0x7465646279746573),
+    };
+    for (size_t i = 0; i < 2; ++i) {
+        v[3] ^= blocks[i];
+        obs_sip_round(v);
+        obs_sip_round(v);
+        v[0] ^= blocks[i];
+    }
+    v[2] ^= 0xff;
+    for (unsigned i = 0; i < 4; ++i) obs_sip_round(v);
+    return v[0] ^ v[1] ^ v[2] ^ v[3];
+}
+
+static void obs_clear_wait_target(ready_task_t* task) {
+    task->progress.wait_kind = KEEL_OBS_WAIT_PARKED;
+    task->progress.wait_target_id = 0;
+    task->progress.wait_target_gen = 0;
+}
+
+static KEEL_THREAD_LOCAL struct {
+    void (*fn)(void*);
+    void* arg;
+} resource_wait_test_hook;
+
+/* One-shot hook installed by a test task immediately before a resource wait. */
+void keel_sched_obs_set_resource_wait_hook_for_test(void (*fn)(void*), void* arg) {
+    resource_wait_test_hook.fn = fn;
+    resource_wait_test_hook.arg = arg;
+}
+
+bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource) {
+    ready_task_t* task = obs_current_task();
+    if (!task || !task->obs_owner || !task->sched->obs_wait_key_ready) return false;
+    const uint64_t id = obs_wait_id(task->sched->obs_wait_key, resource);
+    keel_os_mutex_lock(&task->obs_owner->gate);
+    task->progress.wait_kind = wait_kind;
+    task->progress.wait_target_id = id ? id : 1; /* Zero denotes no target. */
+    task->progress.wait_target_gen = 0;
+    keel_os_mutex_unlock(&task->obs_owner->gate);
+    void (*hook)(void*) = resource_wait_test_hook.fn;
+    if (hook) {
+        void* arg = resource_wait_test_hook.arg;
+        resource_wait_test_hook.fn = NULL;
+        resource_wait_test_hook.arg = NULL;
+        hook(arg);
+    }
+    return true;
+}
+
+void keel_sched_obs_end_resource_wait(void) {
+    ready_task_t* task = obs_current_task();
+    if (!task || !task->obs_owner) return;
+    keel_os_mutex_lock(&task->obs_owner->gate);
+    obs_clear_wait_target(task);
+    keel_os_mutex_unlock(&task->obs_owner->gate);
+}
+
 void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
                               uint32_t wait_target_gen, uint32_t last_site_id,
                               uint64_t request_tag, const keel_async_frame_hdr_t* frame) {
-    ready_task_t* task = obs_task;
-    if (!task || keel_task_current_exec() != task->rec) return;
+    ready_task_t* task = obs_current_task();
+    if (!task) return;
     atomic_store_explicit(&obs_running->last_site_id, last_site_id, memory_order_relaxed);
     keel_sched_obs_worker_t* owner = task->obs_owner;
     if (!owner) return;
@@ -565,6 +653,9 @@ static bool ready_sched_init(ready_sched_t* sched, size_t max_tasks) {
     atomic_init(&sched->deadline_count, 0);
     atomic_init(&sched->obs_query_epoch, 0);
     atomic_init(&sched->obs_request_tag, 0);
+    /* Failed entropy disables resource edges for this scheduler. */
+    sched->obs_wait_key_ready = keel_crypto_random_bytes((uint8_t*)sched->obs_wait_key,
+                                                         sizeof(sched->obs_wait_key)) == 0;
     /* Default stackful fallback uses guarded stacks with no automatic
      * reclaim. A numeric watermark opts in, including 0 (every cached stack). */
     size_t watermark = KEEL_STACK_RECLAIM_DISABLED;
@@ -846,6 +937,9 @@ static void ready_task_woken(void* owner, keel_exec_rec_t* rec) {
         keel_os_mutex_lock(&obs->gate);
         task->obs_slot->phase = KEEL_OBS_WAIT_READY;
         task->progress.since_mono_ns = keel_monotonic_now_ns();
+        obs_clear_wait_target(task);
+        task->progress.async_depth = 0;
+        memset(task->progress.async_sites, 0, sizeof(task->progress.async_sites));
         keel_os_mutex_unlock(&obs->gate);
     }
     if (task->sim_id) keel_sim_chaos_trace(sched->chaos, KEEL_CHAOS_READY, task->sim_id, 0);
@@ -1017,11 +1111,6 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
         slot->phase = KEEL_OBS_WAIT_RUNNING;
         task->progress.since_mono_ns = now;
         task->progress.worker_id = running->worker_id;
-        task->progress.wait_kind = KEEL_OBS_WAIT_PARKED;
-        task->progress.wait_target_id = 0;
-        task->progress.wait_target_gen = 0;
-        task->progress.async_depth = 0;
-        memset(task->progress.async_sites, 0, sizeof(task->progress.async_sites));
         site = task->progress.last_site_id;
         keel_os_mutex_unlock(&owner->gate);
     }

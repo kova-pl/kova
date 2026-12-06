@@ -1030,6 +1030,7 @@ struct reactor_wait {
     keel_carrier_waker_t waker;
     keel_io_waker_cb_t async_cb;
     void* async_ctx;
+    keel_reactor_timer_t* async_timer;
     reactor_shard_t* shard;
     reactor_watch_t* watch;
     reactor_wait_t* watch_next;
@@ -1040,6 +1041,16 @@ struct reactor_wait {
     unsigned events;
     keel_io_err_t result;
     keel_io_err_t timer_result;
+};
+
+struct keel_reactor_timer {
+    reactor_wait_t wait;
+    /* Protects the callback and the shard pointer across driver shutdown.
+     * When both gates are needed, take this one first. */
+    keel_os_mutex_t gate;
+    keel_os_cond_t callback_done;
+    bool callback_in_flight;
+    keel_cancel_subscription_t* subscription;
 };
 
 struct reactor_watch {
@@ -1081,6 +1092,7 @@ struct reactor_shard {
     size_t watch_count;
     reactor_wait_t* timers;
     reactor_wait_t* timers_tail;
+    reactor_wait_t* canceled_timers;
 #if defined(_WIN32)
     keel_os_cond_t close_done;
     reactor_close_wait_t* pending_closes;
@@ -1127,6 +1139,32 @@ static bool reactor_valid_fd(intptr_t fd) {
 #endif
 }
 
+static void reactor_timer_free(keel_reactor_timer_t* timer) {
+    keel_os_cond_destroy(&timer->callback_done);
+    keel_os_mutex_destroy(&timer->gate);
+    free(timer);
+}
+
+static void reactor_timer_notify(keel_reactor_timer_t* timer) {
+    keel_os_mutex_lock(&timer->gate);
+    reactor_wait_t* wait = &timer->wait;
+    wait->shard = NULL;
+    keel_io_waker_cb_t cb = wait->async_cb;
+    timer->callback_in_flight = cb != NULL;
+    keel_os_mutex_unlock(&timer->gate);
+    if (!cb) {
+        reactor_timer_free(timer);
+        return;
+    }
+
+    /* The callback can trigger its own token and reenter reactor_cancel_timer. */
+    cb(wait->async_ctx, wait->result);
+    keel_os_mutex_lock(&timer->gate);
+    timer->callback_in_flight = false;
+    keel_os_cond_broadcast(&timer->callback_done);
+    keel_os_mutex_unlock(&timer->gate);
+}
+
 static void reactor_wake_waiters(reactor_wait_t* list) {
     if (!list) return;
     /* Completion prepends, so the head is the oldest completion. Preserve
@@ -1136,7 +1174,11 @@ static void reactor_wake_waiters(reactor_wait_t* list) {
     while (list) {
         reactor_wait_t* wait = list;
         list = list->wake_next;
-        if (wait->async_cb) {
+        if (wait->async_timer) {
+            keel_sched_wake_batch_end();
+            reactor_timer_notify(wait->async_timer);
+            keel_sched_wake_batch_begin();
+        } else if (wait->async_cb) {
             keel_io_waker_cb_t cb = wait->async_cb;
             void* ctx = wait->async_ctx;
             keel_io_err_t result = wait->result;
@@ -1171,15 +1213,17 @@ static bool reactor_has_timer(const reactor_wait_t* wait) {
     return wait->timer_prev || wait->shard->timers == wait;
 }
 
+static void reactor_remove_timer(reactor_wait_t* wait) {
+    reactor_shard_t* shard = wait->shard;
+    if (wait->timer_prev) wait->timer_prev->timer_next = wait->timer_next;
+    else shard->timers = wait->timer_next;
+    if (wait->timer_next) wait->timer_next->timer_prev = wait->timer_prev;
+    else shard->timers_tail = wait->timer_prev;
+    wait->timer_prev = wait->timer_next = NULL;
+}
+
 static void reactor_complete(reactor_wait_t* wait, keel_io_err_t result, reactor_wait_t** wakes) {
-    if (reactor_has_timer(wait)) {
-        reactor_shard_t* shard = wait->shard;
-        if (wait->timer_prev) wait->timer_prev->timer_next = wait->timer_next;
-        else shard->timers = wait->timer_next;
-        if (wait->timer_next) wait->timer_next->timer_prev = wait->timer_prev;
-        else shard->timers_tail = wait->timer_prev;
-        wait->timer_prev = wait->timer_next = NULL;
-    }
+    if (reactor_has_timer(wait)) reactor_remove_timer(wait);
     if (wait->watch) {
         reactor_wait_t** link = &wait->watch->waiters;
         while (*link != wait) link = &(*link)->watch_next;
@@ -1744,7 +1788,8 @@ static void reactor_driver(void* arg) {
     reactor_shard_t* shard = arg;
     keel_os_mutex_lock(&shard->gate);
     while (!shard->stopping) {
-        reactor_wait_t* wakes = NULL;
+        reactor_wait_t* wakes = shard->canceled_timers;
+        shard->canceled_timers = NULL;
         uint64_t now = keel_monotonic_now_ns();
         reactor_expire(shard, now, &wakes);
         if (!wakes) {
@@ -1755,7 +1800,8 @@ static void reactor_driver(void* arg) {
         reactor_wake_waiters(wakes);
         keel_os_mutex_lock(&shard->gate);
     }
-    reactor_wait_t* wakes = NULL;
+    reactor_wait_t* wakes = shard->canceled_timers;
+    shard->canceled_timers = NULL;
     reactor_fail_all_watches(shard, &wakes);
     while (shard->timers) reactor_complete(shard->timers, KEEL_IO_CLOSED, &wakes);
 #if defined(_WIN32)
@@ -1961,6 +2007,107 @@ keel_io_err_t keel_reactor_sleep_ns(keel_reactor_t* reactor, uint64_t ns,
     uint64_t now = keel_monotonic_now_ns();
     uint64_t deadline = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
     return reactor_wait(&reactor->shards[0], -1, 0, cancel, deadline ? deadline : 1);
+}
+
+static void reactor_cancel_timer(void* arg) {
+    keel_reactor_timer_t* timer = arg;
+    keel_os_mutex_lock(&timer->gate);
+    reactor_wait_t* wait = &timer->wait;
+    reactor_shard_t* shard = wait->shard;
+    if (shard) {
+        keel_os_mutex_lock(&shard->gate);
+        if (!shard->stopping && reactor_has_timer(wait)) {
+            /* Leave notification to the driver. The cancellation callback
+             * must return before its subscription can be released. */
+            reactor_complete(wait, KEEL_IO_CANCELED, &shard->canceled_timers);
+            reactor_signal(shard);
+        }
+        keel_os_mutex_unlock(&shard->gate);
+    }
+    keel_os_mutex_unlock(&timer->gate);
+}
+
+keel_io_err_t keel_reactor_sleep_async(keel_reactor_t* reactor, uint64_t ns,
+                                       keel_cancel_state_t* cancel, keel_io_waker_cb_t cb, void* ctx,
+                                       keel_reactor_timer_t** out) {
+    if (!out) return KEEL_IO_OTHER;
+    *out = NULL;
+    if (!reactor || !cb) return KEEL_IO_OTHER;
+
+    uint64_t now = keel_monotonic_now_ns();
+    uint64_t deadline = ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
+    keel_io_err_t timeout = KEEL_IO_OK;
+    if (cancel && cancel->deadline_ns > 0 && (uint64_t)cancel->deadline_ns < deadline) {
+        deadline = (uint64_t)cancel->deadline_ns;
+        timeout = KEEL_IO_WOULD_BLOCK;
+    }
+    reactor_shard_t* shard = &reactor->shards[0];
+    keel_os_mutex_lock(&shard->gate);
+    keel_io_err_t status;
+    if (shard->stopping) status = KEEL_IO_CLOSED;
+    else if (keel_cancel_is_canceled(cancel)) status = KEEL_IO_CANCELED;
+    else if (timeout == KEEL_IO_WOULD_BLOCK && deadline <= keel_monotonic_now_ns()) {
+        status = KEEL_IO_WOULD_BLOCK;
+    } else if (!ns) {
+        status = KEEL_IO_OK;
+    } else {
+        keel_reactor_timer_t* timer = calloc(1, sizeof(*timer));
+        if (timer && keel_os_mutex_init(&timer->gate)) {
+            if (keel_os_cond_init(&timer->callback_done)) {
+                timer->wait = (reactor_wait_t){
+                    .shard = shard, .deadline = deadline, .timer_result = timeout,
+                    .async_cb = cb, .async_ctx = ctx, .async_timer = timer,
+                };
+                reactor_add_timer(shard, &timer->wait);
+                if (&timer->wait == shard->timers) reactor_signal(shard);
+                keel_os_mutex_unlock(&shard->gate);
+                /* A subscription observes cancellation racing with admission.
+                 * If the driver already completed the timer, it cleared shard. */
+                timer->subscription = keel_cancel_subscribe(cancel, reactor_cancel_timer, timer);
+                *out = timer;
+                return KEEL_IO_OK;
+            }
+            keel_os_mutex_destroy(&timer->gate);
+        }
+        free(timer);
+        status = KEEL_IO_OTHER;
+    }
+    keel_os_mutex_unlock(&shard->gate);
+    return status;
+}
+
+bool keel_reactor_timer_poll(keel_reactor_timer_t* timer, keel_io_err_t* result) {
+    keel_os_mutex_lock(&timer->gate);
+    bool ready = timer->wait.shard == NULL;
+    if (ready) *result = timer->wait.result;
+    keel_os_mutex_unlock(&timer->gate);
+    return ready;
+}
+
+void keel_reactor_timer_release(keel_reactor_timer_t* timer) {
+    if (!timer) return;
+    keel_cancel_unsubscribe(timer->subscription);
+    keel_os_mutex_lock(&timer->gate);
+    while (timer->callback_in_flight) {
+        keel_os_cond_wait(&timer->callback_done, &timer->gate, 0);
+    }
+    reactor_wait_t* wait = &timer->wait;
+    reactor_shard_t* shard = wait->shard;
+    if (shard) {
+        keel_os_mutex_lock(&shard->gate);
+        if (reactor_has_timer(wait)) {
+            reactor_remove_timer(wait);
+            wait->shard = NULL;
+            reactor_signal(shard);
+        }
+        keel_os_mutex_unlock(&shard->gate);
+    }
+    /* If the driver already unlinked the timer, it still owns the wake
+     * record. Suppress its callback and let it free the record. */
+    wait->async_cb = NULL;
+    bool detached = !wait->shard;
+    keel_os_mutex_unlock(&timer->gate);
+    if (detached) reactor_timer_free(timer);
 }
 
 keel_io_err_t keel_reactor_watch_fd_async(keel_reactor_t* reactor, intptr_t fd, unsigned events,

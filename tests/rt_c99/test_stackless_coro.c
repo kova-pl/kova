@@ -37,6 +37,7 @@
 
 #include "keel/codegen/kir_backend.h"
 #include "keel/runtime/rt_stackless.h"
+#include "keel/runtime/rt_io.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
@@ -51,7 +52,10 @@
 #define test_dup2 _dup2
 #define test_close _close
 #else
+#include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
+#include <time.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -61,25 +65,6 @@
 #define test_close close
 #endif
 
-/*
- * These ABI declarations use only opaque channels and scalar values. Their
- * runtime headers (rt_sync, rt_keel_abi, rt_coro, rt_io and rt_internal)
- * also expose C11 atomics. Keep the declarations here compatible with C99.
- */
-typedef struct keel_mpmc_chan keel_mpmc_chan_t;
-typedef int32_t keel_wait_status_t;
-enum {
-    KEEL_SPAWN_OK = 0,
-    KEEL_WAIT_PENDING = 0,
-    KEEL_WAIT_OK = 1,
-    KEEL_SYNC_WAIT_CLOSED = 4,
-    KEEL_IO_OTHER = 10,
-};
-keel_mpmc_chan_t* keel_mpmc_chan_create(size_t capacity);
-void keel_mpmc_chan_close(keel_mpmc_chan_t* channel);
-void keel_mpmc_chan_destroy(keel_mpmc_chan_t* channel);
-bool keel_mpmc_chan_try_send_status(keel_mpmc_chan_t* channel, int64_t value,
-                                   keel_wait_status_t* status);
 int64_t keel_vthread_local_create(int64_t max_tasks);
 int64_t keel_vthread_spawn_native(int64_t manager, void (*fn)(void*), void* arg);
 void keel_vthread_destroy(int64_t manager);
@@ -111,14 +96,7 @@ static char* read_capture(FILE* capture, size_t* size_out) {
     return text;
 }
 
-static void test_completed_poll_slot_ir(void) {
-    static const char kir[] =
-        "KIR 2\n"
-        "FN once i64\n"
-        "RET (int 42)\n"
-        "ENDFN\n"
-        "ATTR fn once may_suspend\n";
-
+static char* inspect_llvm(const char* kir) {
     FILE* capture = tmpfile();
     require(capture != NULL, "cannot create LLVM IR capture");
     require(fflush(stdout) == 0, "cannot flush stdout before capturing LLVM IR");
@@ -136,7 +114,18 @@ static void test_completed_poll_slot_ir(void) {
     require(status != 2, "KIR deserialization failed");
     require(status == 0, "LLVM IR emission failed");
 
-    char* ir = read_capture(capture, NULL);
+    return read_capture(capture, NULL);
+}
+
+static void test_completed_poll_slot_ir(void) {
+    static const char kir[] =
+        "KIR 2\n"
+        "FN once i64\n"
+        "RET (int 42)\n"
+        "ENDFN\n"
+        "ATTR fn once may_suspend\n";
+
+    char* ir = inspect_llvm(kir);
     const char* poll = strstr(ir, "define i32 @keel_sl_fn_once(");
     require(poll != NULL, "generated poll function is missing");
     char* end = strstr(poll, "\n}");
@@ -149,6 +138,39 @@ static void test_completed_poll_slot_ir(void) {
                 completed != NULL && ready != NULL && completed < ready &&
                 strstr(poll, "store ptr inttoptr (i64 1 to ptr)") != NULL,
             "Ready preserves the result and repolling returns before creating a new frame");
+    free(ir);
+}
+
+static const char sleep_kir[] =
+    "KIR 2\n"
+    "EXT keel_io_reactor_create i64\n"
+    "EXT keel_io_reactor_destroy void i64\n"
+    "EXT keel_io_reactor_sleep_ns i64 i64 i64 i64\n"
+    "FN make_reactor i64\n"
+    "RET (call keel_io_reactor_create)\n"
+    "ENDFN\n"
+    "ATTR fn make_reactor export \"test_make_reactor\"\n"
+    "FN drop_reactor void reactor:i64\n"
+    "EXPR (call keel_io_reactor_destroy (var reactor))\n"
+    "RET\n"
+    "ENDFN\n"
+    "ATTR fn drop_reactor export \"test_drop_reactor\"\n"
+    "FN sleep i64 reactor:i64 ns:i64 token:i64\n"
+    "RET (call keel_io_reactor_sleep_ns (var reactor) (var ns) (var token))\n"
+    "ENDFN\n"
+    "ATTR fn sleep may_suspend\n"
+    "FN explicit_token i64\n"
+    "RET (call keel_io_reactor_sleep_ns (scalar i64 123) (scalar i64 456) (scalar i64 789))\n"
+    "ENDFN\n"
+    "ATTR fn explicit_token may_suspend\n";
+
+static void test_explicit_sleep_token_ir(void) {
+    char* ir = inspect_llvm(sleep_kir);
+    require(strstr(ir, "call i32 @keel_sl_reactor_sleep_arm(i64 123, i64 456, i64 789, ptr ") != NULL,
+            "lowering must forward the reactor, duration and explicit token");
+    require(strstr(ir, "call i32 @keel_sl_reactor_sleep_poll") != NULL &&
+                strstr(ir, "call void @keel_reactor_timer_release") != NULL,
+            "lowering must poll and release the frame-owned timer");
     free(ir);
 }
 
@@ -447,34 +469,42 @@ static void test_buffered_close_drains_and_wakes(void) {
 typedef struct {
     keel_sl_resume_fn_t resume;
     keel_sl_destroy_fn_t destroy;
+    keel_reactor_t* reactor;
+    keel_cancel_state_t* token;
+    keel_reactor_timer_t* timer;
     int* destroyed;
 } parked_coro;
 
 static void parked_coro_resume(void* handle) {
-    (void)handle;
-    require(keel_sl_sleep_try(INT64_C(5000000000)) == KEEL_SL_PENDING,
-            "parked task must observe a pending sleep");
-    require(keel_sl_sleep_arm(INT64_C(5000000000)) == 0,
-            "parked task sleep arm failed");
+    parked_coro* task = handle;
+    require(keel_sl_reactor_sleep_arm((intptr_t)task->reactor, INT64_C(5000000000),
+                                     (intptr_t)task->token, &task->timer) == KEEL_SL_PENDING,
+            "parked task must arm a reactor timer");
 }
 
 static void parked_coro_destroy(void* handle) {
     parked_coro* task = handle;
+    keel_reactor_timer_release(task->timer);
     ++*task->destroyed;
     free(task);
 }
 
-static parked_coro* make_parked_coro(int* destroyed) {
+static parked_coro* make_parked_coro(keel_reactor_t* reactor, keel_cancel_state_t* token,
+                                    int* destroyed) {
     parked_coro* task = malloc(sizeof(*task));
     require(task != NULL, "parked coroutine allocation failed");
-    *task = (parked_coro){parked_coro_resume, parked_coro_destroy, destroyed};
+    *task = (parked_coro){parked_coro_resume, parked_coro_destroy, reactor, token, NULL, destroyed};
     return task;
 }
 
 static void test_scheduler_destroy_releases_parked_task(void) {
     const keel_sl_stats_t before = keel_sl_global_stats();
     int destroyed = 0;
-    parked_coro* task = make_parked_coro(&destroyed);
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor creation failed");
+    keel_cancel_state_t token;
+    keel_cancel_init(&token, NULL, 0);
+    parked_coro* task = make_parked_coro(reactor, &token, &destroyed);
     keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
     require(sched != NULL, "local scheduler creation failed");
     require(keel_sl_sched_spawn(sched, coro_entry, task) == KEEL_SPAWN_OK,
@@ -483,6 +513,8 @@ static void test_scheduler_destroy_releases_parked_task(void) {
     require(keel_sl_sched_wait_idle(sched, arm_deadline) == 0,
             "five-second sleep must still be parked");
     keel_sl_sched_destroy(sched);
+    keel_cancel_trigger(&token);
+    keel_reactor_destroy(reactor);
     require(destroyed == 1, "scheduler destroy must destroy the parked coroutine");
     const keel_sl_stats_t after = keel_sl_global_stats();
     require(after.active == before.active,
@@ -506,12 +538,21 @@ static void ready_coro_destroy(void* handle) {
     (void)handle;
 }
 
+#if !defined(_WIN32)
+static void* close_reactor(void* reactor) {
+    keel_reactor_destroy(reactor);
+    return NULL;
+}
+#endif
+
 static void test_scheduler_destroy_drains_ready_and_timer_tasks(void) {
     const keel_sl_stats_t before = keel_sl_global_stats();
     int destroyed = 0;
     int ready_resumed = 0;
     ready_coro ready_task = {ready_coro_resume, ready_coro_destroy, &ready_resumed};
-    parked_coro* timer_task = make_parked_coro(&destroyed);
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor creation failed");
+    parked_coro* timer_task = make_parked_coro(reactor, NULL, &destroyed);
     keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
     require(sched != NULL, "local scheduler creation failed");
     require(keel_sl_sched_spawn(sched, coro_entry, timer_task) == KEEL_SPAWN_OK,
@@ -522,7 +563,15 @@ static void test_scheduler_destroy_drains_ready_and_timer_tasks(void) {
 
     require(keel_sl_sched_spawn(sched, coro_entry, &ready_task) == KEEL_SPAWN_OK,
             "ready task spawn failed");
+#if !defined(_WIN32)
+    pthread_t closer;
+    require(pthread_create(&closer, NULL, close_reactor, reactor) == 0, "start reactor close");
     keel_sl_sched_destroy(sched);
+    require(pthread_join(closer, NULL) == 0, "join reactor close");
+#else
+    keel_sl_sched_destroy(sched);
+    keel_reactor_destroy(reactor);
+#endif
 
     require(ready_resumed == 0, "scheduler destroy must not start a ready task");
     require(destroyed == 1,
@@ -575,7 +624,7 @@ static void test_scheduler_destroy_cancels_channel_wait(void) {
     keel_sl_sched_destroy(sched);
     require(destroyed == 1,
             "scheduler destroy must release the channel-parked coroutine");
-    keel_wait_status_t status = KEEL_WAIT_PENDING;
+    keel_wait_status_t status = 0;
     (void)keel_mpmc_chan_try_send_status(channel, 7, &status);
     keel_mpmc_chan_close(channel);
     keel_mpmc_chan_destroy(channel);
@@ -611,77 +660,274 @@ static void test_manager_destroy_drains_native_tasks(void) {
     require(completed == 1, "manager destroy must drain native tasks first");
 }
 
-// 6. 10,000 concurrent sleeping tasks + switched-resume ABI
-
 typedef struct {
-    // Must stay first: keel_sl_coro_step/destroy read these as the LLVM
-    // switched-resume ABI words {resume, destroy}.
     keel_sl_resume_fn_t resume;
     keel_sl_destroy_fn_t destroy;
+    int64_t ns;
+    int32_t expected;
+    int resumes;
+    bool destroyed;
+} scheduler_sleep;
+
+static void scheduler_sleep_resume(void* handle) {
+    scheduler_sleep* task = handle;
+    ++task->resumes;
+    const int32_t status = keel_sl_sleep_try(task->ns);
+    if (status == KEEL_SL_PENDING) {
+        require(task->resumes == 1, "scheduler sleep resumed before its deadline");
+        require(keel_sl_sleep_arm(task->ns) == KEEL_IO_OK, "scheduler sleep arm failed");
+        return;
+    }
+    require(status == task->expected, "unexpected scheduler sleep result");
+    task->resume = NULL;
+}
+
+static void scheduler_sleep_destroy(void* handle) {
+    scheduler_sleep* task = handle;
+    task->destroyed = true;
+}
+
+static void test_scheduler_sleep_boundaries(void) {
+    for (int local = 0; local < 2; ++local) {
+        keel_sl_sched_t* sched = local ? keel_sl_sched_create_local(0) : keel_sl_sched_create(2, 0);
+        require(sched != NULL, "sleep scheduler creation failed");
+        scheduler_sleep tasks[] = {
+            {scheduler_sleep_resume, scheduler_sleep_destroy, INT64_MAX, KEEL_IO_OK, 0, false},
+            {scheduler_sleep_resume, scheduler_sleep_destroy, INT64_MIN, KEEL_IO_OTHER, 0, false},
+            {scheduler_sleep_resume, scheduler_sleep_destroy, 0, KEEL_IO_OK, 0, false},
+            {scheduler_sleep_resume, scheduler_sleep_destroy, 1, KEEL_IO_OK, 0, false},
+        };
+        for (size_t i = 0; i < sizeof(tasks) / sizeof(tasks[0]); ++i)
+            require(keel_sl_sched_spawn(sched, coro_entry, &tasks[i]) == KEEL_SPAWN_OK, "sleep spawn");
+        const int64_t deadline = (int64_t)keel_monotonic_now_ns() + INT64_C(200000000);
+        require(keel_sl_sched_wait_idle(sched, deadline) == 0, "INT64_MAX sleep completed early");
+        keel_sl_sched_destroy(sched);
+        require(tasks[0].resumes == 1 && tasks[0].resume && tasks[0].destroyed, "long sleep teardown");
+        require(tasks[1].resumes == 1 && !tasks[1].resume, "negative sleep must finish immediately");
+        require(tasks[2].resumes == 1 && !tasks[2].resume, "zero sleep must finish immediately");
+        require(tasks[3].resumes == 2 && !tasks[3].resume, "one-nanosecond sleep must park and wake");
+    }
+}
+
+typedef struct {
+    keel_sl_resume_fn_t resume;
+    keel_sl_destroy_fn_t destroy;
+    keel_reactor_t* reactor;
+    keel_cancel_state_t* cancel;
+    int64_t ns;
+    keel_io_err_t expected;
+    keel_atomic_i64_t* completed;
     void* frame;
-    int stage;
-    int* completed;
+    keel_reactor_timer_t* timer;
 } sleep_task;
 
 static void* sleep_entry(void* arg) {
     sleep_task* task = arg;
-    // Exercise the per-task slab from inside a live stackless task.
     task->frame = keel_async_frame_alloc(64);
     return task;
 }
 
 static void sleep_resume(void* handle) {
     sleep_task* task = handle;
-    if (task->stage == 0) {
-        task->stage = 1;
-        keel_sl_sleep_arm(50000);
-        return;
-    }
+    const int32_t status = task->timer
+        ? keel_sl_reactor_sleep_poll(&task->timer)
+        : keel_sl_reactor_sleep_arm((intptr_t)task->reactor, task->ns,
+                                    (intptr_t)task->cancel, &task->timer);
+    if (status == KEEL_SL_PENDING) return;
+    require(status == (int32_t)task->expected, "unexpected sleep completion (%d, expected %d)",
+            status, task->expected);
     keel_async_frame_free(task->frame, 64);
-    task->frame = NULL;
     task->resume = NULL;
-    ++*task->completed;
+    keel_atomic_i64_fetch_add(task->completed, 1, KEEL_MEM_RELAXED);
 }
 
 static void sleep_destroy(void* handle) {
-    free(handle);
+    sleep_task* task = handle;
+    keel_reactor_timer_release(task->timer);
+    free(task);
+}
+
+static void spawn_sleep(keel_sl_sched_t* sched, keel_reactor_t* reactor, keel_cancel_state_t* token,
+                        int64_t ns, keel_io_err_t expected, keel_atomic_i64_t* completed) {
+    sleep_task* task = malloc(sizeof(*task));
+    require(task != NULL, "sleep coroutine allocation failed");
+    *task = (sleep_task){sleep_resume, sleep_destroy, reactor, token, ns, expected, completed, NULL, NULL};
+    require(keel_sl_sched_spawn(sched, sleep_entry, task) == KEEL_SPAWN_OK, "sleep task spawn failed");
+}
+
+static void test_reactor_sleep_results(void) {
+    const int64_t second = INT64_C(1000000000);
+    keel_reactor_t* reactor = keel_reactor_create();
+    keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
+    require(reactor && sched, "reactor or scheduler creation failed");
+    keel_atomic_i64_t completed = {0};
+    keel_cancel_state_t canceled, expired, active;
+    keel_cancel_init(&canceled, NULL, 0);
+    keel_cancel_trigger(&canceled);
+    keel_cancel_init(&expired, NULL, 1);
+    keel_cancel_init(&active, NULL, 0);
+    spawn_sleep(sched, reactor, &canceled, -1, KEEL_IO_OTHER, &completed);
+    spawn_sleep(sched, NULL, &canceled, 0, KEEL_IO_OTHER, &completed);
+    spawn_sleep(sched, NULL, NULL, second, KEEL_IO_OTHER, &completed);
+    spawn_sleep(sched, reactor, &canceled, 0, KEEL_IO_CANCELED, &completed);
+    spawn_sleep(sched, reactor, &canceled, second, KEEL_IO_CANCELED, &completed);
+    spawn_sleep(sched, reactor, &expired, 0, KEEL_IO_WOULD_BLOCK, &completed);
+    spawn_sleep(sched, reactor, NULL, 0, KEEL_IO_OK, &completed);
+    spawn_sleep(sched, reactor, &active, 10 * second, KEEL_IO_CANCELED, &completed);
+    spawn_sleep(sched, reactor, NULL, 10 * second, KEEL_IO_CLOSED, &completed);
+    const int64_t now = (int64_t)keel_monotonic_now_ns();
+    require(keel_sl_sched_wait_idle(sched, now + 5000000) == 0 && keel_atomic_i64_load(&completed, KEEL_MEM_RELAXED) == 7,
+            "cancelable and closing sleeps must still be pending");
+    keel_cancel_trigger(&active);
+    keel_reactor_destroy(reactor);
+    require(keel_sl_sched_wait_idle(sched, now + 5 * second) == 1 && keel_atomic_i64_load(&completed, KEEL_MEM_RELAXED) == 9,
+            "reactor cancellation and close must wake the sleepers");
+    keel_sl_sched_destroy(sched);
 }
 
 static void test_ten_thousand_sleeping_tasks(void) {
     enum { task_count = 10000 };
     const keel_sl_stats_t before = keel_sl_global_stats();
-    int completed = 0;
-
+    keel_atomic_i64_t completed = {0};
+    keel_reactor_t* reactor = keel_reactor_create();
     keel_sl_sched_t* sched = keel_sl_sched_create_local(0);
-    require(sched != NULL, "local scheduler creation failed");
-    for (int i = 0; i < task_count; ++i) {
-        sleep_task* task = malloc(sizeof(*task));
-        require(task != NULL, "sleep coroutine allocation failed");
-        *task = (sleep_task){sleep_resume, sleep_destroy, NULL, 0, &completed};
-        require(keel_sl_sched_spawn(sched, sleep_entry, task) == KEEL_SPAWN_OK,
-                "sleep task spawn failed");
-    }
+    require(reactor && sched, "reactor or scheduler creation failed");
+    const uint64_t prior_suspends = keel_sl_sched_stats(sched).suspends;
+    for (int i = 0; i < task_count; ++i)
+        spawn_sleep(sched, reactor, NULL, INT64_C(1000000000), KEEL_IO_OK, &completed);
+
     const int64_t deadline = (int64_t)keel_monotonic_now_ns() + INT64_C(10000000000);
     require(keel_sl_sched_wait_idle(sched, deadline) == 1, "sleeping tasks did not drain");
-    require(completed == task_count, "not all stackless tasks woke and completed");
-
+    require(keel_atomic_i64_load(&completed, KEEL_MEM_RELAXED) == task_count, "not all stackless tasks woke and completed");
     const keel_sl_stats_t stats = keel_sl_sched_stats(sched);
-    require(stats.spawned == task_count, "scheduler must count 10,000 spawned tasks");
-    require(stats.completed == task_count, "scheduler must count 10,000 completed tasks");
-    require(stats.active == 0, "scheduler must have no active tasks after draining");
-    require(stats.suspends >= task_count, "each task must have recorded its sleep arm");
+    require(stats.spawned == task_count && stats.completed == task_count && stats.active == 0,
+            "scheduler must account for all 10,000 sleepers");
+    require(stats.suspends - prior_suspends == task_count, "each sleeper must arm exactly one timer");
+    require(stats.stackful_fallbacks == before.stackful_fallbacks, "reactor sleeps must stay stackless");
     keel_sl_sched_destroy(sched);
+    keel_reactor_destroy(reactor);
 
     const keel_sl_stats_t after = keel_sl_global_stats();
-    require(after.frame_bytes_live == before.frame_bytes_live,
-            "per-task slabs must release all live frame bytes");
-    require(after.frame_bytes_peak > before.frame_bytes_peak,
-            "10,000 sleeping tasks must allocate real coroutine frames");
-    require(after.frame_bytes_peak / task_count < 1024,
-            "stackless tasks must stay under 1 KiB of live frame bytes each");
+    require(after.frame_bytes_live == before.frame_bytes_live, "task frame slab leak");
+    require(after.frame_bytes_peak > before.frame_bytes_peak, "sleeping tasks must allocate real frames");
+    require(after.frame_bytes_peak / task_count < 1024, "sleeping frames must stay under 1 KiB per task");
 }
 
 #if !defined(_WIN32)
+static void pause_millisecond(void) {
+    const struct timespec delay = {.tv_nsec = 1000000};
+    nanosleep(&delay, NULL);
+}
+
+static void* trigger_cancel(void* token) {
+    keel_cancel_trigger(token);
+    return NULL;
+}
+
+static void test_reactor_sleep_concurrent_cancel(void) {
+    enum { task_count = 256 };
+    keel_reactor_t* reactor = keel_reactor_create();
+    keel_sl_sched_t* sched = keel_sl_sched_create(2, 0);
+    require(reactor && sched, "reactor or scheduler creation failed");
+    keel_cancel_state_t token;
+    keel_cancel_init(&token, NULL, 0);
+    keel_atomic_i64_t completed = {0};
+    pthread_t canceler;
+    for (int i = 0; i < task_count; ++i) {
+        if (i == task_count / 2)
+            require(pthread_create(&canceler, NULL, trigger_cancel, &token) == 0, "start canceler");
+        spawn_sleep(sched, reactor, &token, INT64_C(5000000000), KEEL_IO_CANCELED, &completed);
+    }
+    require(pthread_join(canceler, NULL) == 0, "join canceler");
+    const int64_t deadline = (int64_t)keel_monotonic_now_ns() + INT64_C(2000000000);
+    require(keel_sl_sched_wait_idle(sched, deadline) == 1 && keel_atomic_i64_load(&completed, KEEL_MEM_RELAXED) == task_count,
+            "cancel racing with admission must wake all sleepers");
+    keel_sl_sched_destroy(sched);
+    keel_reactor_destroy(reactor);
+}
+
+typedef struct {
+    keel_cancel_state_t token;
+    keel_reactor_timer_t* timer;
+    keel_atomic_i64_t registered, triggered, may_return, releasing, released;
+} timer_callback;
+
+static void cancel_from_timer(void* context, keel_io_err_t status) {
+    timer_callback* cb = context;
+    require(status == KEEL_IO_OK, "timer should expire normally");
+    while (!keel_atomic_i64_load(&cb->registered, KEEL_MEM_ACQUIRE)) pause_millisecond();
+    keel_cancel_trigger(&cb->token);
+    keel_atomic_i64_store(&cb->triggered, 1, KEEL_MEM_RELEASE);
+    while (!keel_atomic_i64_load(&cb->may_return, KEEL_MEM_ACQUIRE)) pause_millisecond();
+}
+
+static void* release_timer(void* context) {
+    timer_callback* cb = context;
+    keel_atomic_i64_store(&cb->releasing, 1, KEEL_MEM_RELEASE);
+    keel_reactor_timer_release(cb->timer);
+    keel_atomic_i64_store(&cb->released, 1, KEEL_MEM_RELEASE);
+    return NULL;
+}
+
+static void test_reactor_timer_callback_cancels_token(void) {
+    timer_callback cb = {0};
+    keel_cancel_init(&cb.token, NULL, 0);
+    keel_reactor_t* reactor = keel_reactor_create();
+    require(reactor != NULL, "reactor creation failed");
+    require(keel_reactor_sleep_async(reactor, 1, &cb.token, cancel_from_timer, &cb, &cb.timer) ==
+                KEEL_IO_OK && cb.timer, "callback timer registration failed");
+    keel_atomic_i64_store(&cb.registered, 1, KEEL_MEM_RELEASE);
+    const uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    while (!keel_atomic_i64_load(&cb.triggered, KEEL_MEM_ACQUIRE) && keel_monotonic_now_ns() < deadline) pause_millisecond();
+    require(keel_atomic_i64_load(&cb.triggered, KEEL_MEM_ACQUIRE), "timer callback deadlocked while canceling its token");
+    pthread_t releaser;
+    require(pthread_create(&releaser, NULL, release_timer, &cb) == 0, "start timer release");
+    while (!keel_atomic_i64_load(&cb.releasing, KEEL_MEM_ACQUIRE) && keel_monotonic_now_ns() < deadline) pause_millisecond();
+    require(keel_atomic_i64_load(&cb.releasing, KEEL_MEM_ACQUIRE), "timer release did not start");
+    for (int i = 0; i < 10; ++i) pause_millisecond();
+    require(!keel_atomic_i64_load(&cb.released, KEEL_MEM_ACQUIRE), "timer release must wait for its callback");
+    keel_atomic_i64_store(&cb.may_return, 1, KEEL_MEM_RELEASE);
+    require(pthread_join(releaser, NULL) == 0 && keel_atomic_i64_load(&cb.released, KEEL_MEM_ACQUIRE), "complete timer release");
+    keel_reactor_destroy(reactor);
+}
+
+static void test_native_sleep_poll(void) {
+    const char* path = "./stackless-sleep-poll.so";
+    require(keel_backend_link_shared_kir_ex(sleep_kir, path, NULL, 2, 0, NULL, 1, 0) == 0,
+            "link host-polled sleep");
+    void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+    require(lib != NULL, "load host-polled sleep: %s", dlerror());
+    typedef struct { void* handle; int64_t result; } poll_slot;
+    int64_t (*create)(void) = (int64_t (*)(void))dlsym(lib, "test_make_reactor");
+    void (*destroy)(int64_t) = (void (*)(int64_t))dlsym(lib, "test_drop_reactor");
+    typedef int32_t (*poll_fn)(keel_async_slab_t*, void*, int64_t, int64_t, int64_t, poll_slot*);
+    poll_fn poll = (poll_fn)dlsym(lib, "keel_sl_fn_sleep");
+    require(create && destroy && poll, "resolve host-polled sleep exports");
+    const int64_t reactor = create();
+    require(reactor != 0, "native poll reactor creation failed");
+    const int64_t long_sleep = INT64_C(10000000000);
+    poll_slot closing = {0}, abandoned = {0}, expiring = {0};
+    require(poll(NULL, NULL, reactor, long_sleep, 0, &closing) == KEEL_SL_PENDING &&
+                poll(NULL, NULL, reactor, long_sleep, 0, &closing) == KEEL_SL_PENDING,
+            "host must observe a pending timer");
+    require(poll(NULL, NULL, reactor, long_sleep, 0, &abandoned) == KEEL_SL_PENDING,
+            "abandoned host sleep must arm");
+    keel_sl_coro_destroy(abandoned.handle);
+    require(poll(NULL, NULL, reactor, 1000000, 0, &expiring) == KEEL_SL_PENDING,
+            "first host poll must yield");
+    const uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
+    while (poll(NULL, NULL, reactor, 1000000, 0, &expiring) == KEEL_SL_PENDING) {
+        require(keel_monotonic_now_ns() < deadline, "host-polled timer did not expire");
+        pause_millisecond();
+    }
+    require(expiring.result == KEEL_IO_OK, "host poll must return the timer result");
+    destroy(reactor);
+    require(poll(NULL, NULL, reactor, long_sleep, 0, &closing) == 0 && closing.result == KEEL_IO_CLOSED,
+            "reactor close must complete a pending host poll");
+    dlclose(lib);
+    remove(path);
+}
+
 typedef struct {
     int status;
     char* out;
@@ -989,6 +1235,7 @@ static void test_nested_child_cleanup_ir(char* compiler) {
 
 int main(int argc, char** argv) {
     test_completed_poll_slot_ir();
+    test_explicit_sleep_token_ir();
     test_slab_bump_growth_and_free();
     test_slab_budget_overflow_is_fatal();
     test_async_backtrace_chain();
@@ -999,7 +1246,14 @@ int main(int argc, char** argv) {
     test_scheduler_destroy_cancels_channel_wait();
     test_negative_sleep_status();
     test_manager_destroy_drains_native_tasks();
+    test_scheduler_sleep_boundaries();
+    test_reactor_sleep_results();
     test_ten_thousand_sleeping_tasks();
+#if !defined(_WIN32)
+    test_reactor_sleep_concurrent_cancel();
+    test_reactor_timer_callback_cancels_token();
+    test_native_sleep_poll();
+#endif
 #if !defined(_WIN32)
     if (argc >= 3) {
         test_end_to_end_parity(argv[1], argv[2]);

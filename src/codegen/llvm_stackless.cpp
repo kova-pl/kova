@@ -178,8 +178,9 @@ struct Sink {
     FunctionCallee frame_pop;
     FunctionCallee set_point;
     FunctionCallee yield_arm;
-    FunctionCallee sleep_try;
     FunctionCallee sleep_arm;
+    FunctionCallee sleep_poll;
+    FunctionCallee timer_release;
     FunctionCallee recv_try;
     FunctionCallee recv_arm;
     FunctionCallee send_try;
@@ -219,8 +220,11 @@ struct Sink {
         set_point = module.getOrInsertFunction("keel_async_frame_set_point", Type::getVoidTy(ctx),
                                                ptr_ty, i32_ty);
         yield_arm = module.getOrInsertFunction("keel_sl_yield_arm", i32_ty);
-        sleep_try = module.getOrInsertFunction("keel_sl_sleep_try", i32_ty, i64_ty);
-        sleep_arm = module.getOrInsertFunction("keel_sl_sleep_arm", i32_ty, i64_ty);
+        sleep_arm = module.getOrInsertFunction("keel_sl_reactor_sleep_arm", i32_ty,
+                                              i64_ty, i64_ty, i64_ty, ptr_ty);
+        sleep_poll = module.getOrInsertFunction("keel_sl_reactor_sleep_poll", i32_ty, ptr_ty);
+        timer_release = module.getOrInsertFunction("keel_reactor_timer_release", Type::getVoidTy(ctx),
+                                                   ptr_ty);
         recv_try = module.getOrInsertFunction("keel_sl_chan_recv_try", i32_ty, i64_ty, i64_ty);
         recv_arm = module.getOrInsertFunction("keel_sl_chan_recv_arm", i32_ty, i64_ty, i64_ty);
         send_try = module.getOrInsertFunction("keel_sl_chan_send_try", i32_ty, i64_ty, i64_ty);
@@ -425,23 +429,41 @@ void rewrite_primitive(CallInst* call, CloneContext& ctx) {
     }
 
     if (name == "keel_io_reactor_sleep_ns") {
+        IRBuilder<> slots(ctx.prologue->getParent(), ctx.prologue->getIterator());
+        auto* timer = slots.CreateAlloca(sink.ptr_ty, nullptr, "sl.sleep.timer");
+        Value* reactor = call->getArgOperand(0);
         Value* ns = call->getArgOperand(1);
-        Value* status = builder.CreateCall(sink.sleep_try, {ns});
-        IRBuilder<> slot_builder(ctx.prologue->getParent(), ctx.prologue->getIterator());
-        AllocaInst* status_slot = slot_builder.CreateAlloca(sink.i64_ty, nullptr, "sl.sleep.status");
-        builder.CreateStore(builder.CreateSExt(status, sink.i64_ty), status_slot);
-        Value* pending = builder.CreateICmpEQ(status, builder.getInt32(1));
-        auto* arm_block = BasicBlock::Create(ctx_llvm, prefix + ".arm", ctx.clone);
-        builder.CreateCondBr(pending, arm_block, cont_block);
+        Value* cancel;
+        if (call->arg_size() == 3) {
+            cancel = call->getArgOperand(2);
+        } else {
+            // The two-argument std.io entry uses the ambient token.
+            auto current_cancel = sink.module.getOrInsertFunction("keel_cancel_current", sink.ptr_ty);
+            cancel = builder.CreatePtrToInt(builder.CreateCall(current_cancel), sink.i64_ty);
+        }
+        Value* status = builder.CreateCall(sink.sleep_arm, {reactor, ns, cancel, timer});
+        auto* wait = BasicBlock::Create(ctx_llvm, prefix + ".suspend", ctx.clone);
+        auto* poll = BasicBlock::Create(ctx_llvm, prefix + ".poll", ctx.clone);
+        auto* cancel_wait = BasicBlock::Create(ctx_llvm, prefix + ".cancel", ctx.clone);
+        builder.CreateCondBr(builder.CreateICmpEQ(status, builder.getInt32(1)), wait, cont_block);
 
-        IRBuilder<> arm(arm_block);
-        arm.CreateCall(sink.sleep_arm, {ns});
-        ctx.mark_suspend(arm);
-        emit_suspend_switch(arm, sink.coro_suspend, ctx.suspend, ctx.cleanup, try_block);
+        IRBuilder<> resume(poll);
+        Value* result = resume.CreateCall(sink.sleep_poll, {timer});
+        resume.CreateCondBr(resume.CreateICmpEQ(result, resume.getInt32(1)), wait, cont_block);
+
+        IRBuilder<> destroy(cancel_wait);
+        destroy.CreateCall(sink.timer_release, {destroy.CreateLoad(sink.ptr_ty, timer)});
+        destroy.CreateBr(ctx.cleanup);
+
+        IRBuilder<> suspend(wait);
+        ctx.mark_suspend(suspend);
+        emit_suspend_switch(suspend, sink.coro_suspend, ctx.suspend, cancel_wait, poll);
 
         IRBuilder<> cont(&*cont_block->getFirstInsertionPt());
-        Value* result = cont.CreateLoad(sink.i64_ty, status_slot, "sl.sleep.result");
-        call->replaceAllUsesWith(result);
+        auto* final_status = cont.CreatePHI(sink.i32_ty, 2, "sl.sleep.status");
+        final_status->addIncoming(status, try_block);
+        final_status->addIncoming(result, poll);
+        call->replaceAllUsesWith(cont.CreateZExt(final_status, sink.i64_ty));
         call->eraseFromParent();
         return;
     }

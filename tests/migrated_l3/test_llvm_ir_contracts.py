@@ -269,6 +269,134 @@ def test_backend_vtable_provenance(debug):
     assert "!nonnull" not in opaque and "!noundef" not in opaque, opaque
 
 
+def test_aggregate_stack_lifetimes(work, compiler):
+    branches, elements, call_branches = 40, 2048, 8
+    largest = (branches + elements) * 8
+    source = [
+        """
+import std.task.{TaskMgr}
+
+extern "c" fn keel_coro_current_stack_limit() -> usize
+extern "c" fn keel_coro_stack_check(frame_bytes: usize) -> void
+extern "c" fn keel_coro_yield() -> void
+
+@inline(.never)
+fn stack_branches(arm: i64, read_at: i64) -> i64 {
+    assert(unsafe { keel_coro_current_stack_limit() } != 0)
+    unsafe { keel_coro_stack_check(393216) }
+"""
+    ]
+    for arm in range(branches):
+        byte_array = arm == branches - 1
+        length = largest if byte_array else elements + arm
+        element = "u8" if byte_array else "i64"
+        value = ", ".join([str(arm + 1)] * length)
+        read = "builtin.to[i64](branch_slot[read_at])" if byte_array else "branch_slot[read_at]"
+        source.append(f"""
+    if arm == {arm} {{
+        let branch_slot: [{length}]{element} = [{value}]
+        return {read}
+    }}""")
+    source.append("""
+    return -1
+}
+
+@inline(.never)
+fn return_array(value: i64) -> [4]i64 { return [value; 4] }
+
+@inline(.never)
+fn verify_calls(arm: i64, index: i64, left: String, right: String) -> void {
+""")
+    for arm in range(call_branches):
+        source.append(f"""
+    if arm == {arm} {{
+        let mut first = return_array(arm)
+        let mut second = return_array(arm + 10)
+        first[index] = second[index] + 1
+        second[index] = second[index] + 2
+        let short = left + right
+        let long = short + " across a second call and a yield"
+        unsafe {{ keel_coro_yield() }}
+        assert_eq(first[index], arm + 11)
+        assert_eq(second[index], arm + 12)
+        assert_eq(short, "left:right")
+        assert_eq(long, "left:right across a second call and a yield")
+        return
+    }}""")
+    source.append("""
+    assert(false)
+}
+
+@inline(.never)
+fn verify_loop(index: i64) -> void {
+    for i in 0..6 {
+        let original: [16]i64 = [i; 16]
+        let mut copy = original
+        copy[index] = i + 1
+        assert_eq(original[index], i)
+        let mut cleanup_slot: [8]i64 = [0; 8]
+        defer { assert_eq(cleanup_slot[index], i + 2) }
+        cleanup_slot[index] = i + 2
+        verify_calls(i, index, "left:", "right")
+        if i < 2 { continue }
+        if i == 4 { break }
+        unsafe { keel_coro_yield() }
+        assert_eq(copy[index], i + 1)
+    }
+}
+""")
+    source.append(f"""
+fn main() -> void {{
+    let tasks = TaskMgr.local(2)
+    defer tasks.destroy()
+    tasks.spawn(move || {{
+        for arm in 0..{branches} {{
+            assert_eq(stack_branches(arm, arm + 1), arm + 1)
+            assert_eq(stack_branches(arm, {elements - 1} + arm), arm + 1)
+        }}
+        assert_eq(stack_branches({branches - 1}, {largest - 1}), {branches})
+        for arm in 0..{call_branches} {{ verify_calls(arm, arm % 4, "left:", "right") }}
+        verify_loop(3)
+        println("aggregate stack lifetimes PASS")
+    }}) catch {{ assert(false) }}
+    assert(tasks.join(0))
+}}
+""")
+    (work / "branches.keel").write_text("\n".join(source), encoding="utf-8")
+    ir = run(work, compiler, "check", "branches.keel", "-O0", "--emit-llvm", "--verify-llvm")
+    _, _, body = function(ir, "keel_fn_stack_branches")
+    slots = set(re.findall(r"^  (%[\w.]+) = alloca \[", body, re.M))
+    assert 0 < len(slots) <= 2 and f"alloca [{largest} x i8], align 8" in body
+    assert body.count("@llvm.lifetime.start.") >= branches
+
+    def check_lifetimes(body, slots):
+        for slot in slots:
+            assert f"@llvm.lifetime.start.p0(ptr {slot})" in body, slot
+            assert f"@llvm.lifetime.end.p0(ptr {slot})" in body, slot
+
+    check_lifetimes(body, slots)
+    _, _, calls = function(ir, "keel_fn_verify_calls")
+    assert calls.count("call [4 x i64] @keel_fn_return_array(") == call_branches * 2
+    concats = re.findall(r"call void @keel_str_value_concat\(([^\n]*)\)", calls)
+    assert len(concats) == call_branches * 2
+    results = set()
+    for operands in concats:
+        addresses = re.findall(r"%[\w.]+", operands)
+        assert len(addresses) == len(set(addresses)) == 3, operands
+        results.add(addresses[0])
+    assert len(results) <= 3, results
+    check_lifetimes(calls, results)
+    cleanup = re.search(r"^  (%with\.ctx[\w.]*) = alloca \[8 x i64\]", ir, re.M)
+    assert cleanup, "missing aggregate captured by defer"
+    assert not re.search(rf"@llvm.lifetime.\w+\.p0\(ptr {re.escape(cleanup[1])}\)", ir)
+
+    for level in ("-O0", "-O2"):
+        output = work / "branches"
+        run(work, compiler, "build", "branches.keel", level, "--coro-mode=stackful",
+            "--verify-llvm", "-o", output)
+        assert run(work, output) == "aggregate stack lifetimes PASS\n"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -297,6 +425,8 @@ def main():
         test_dyn_vtable_invariant_load_eliminates_reload(debug, o2)
         test_raw_byte_provenance_and_optimization(debug, o2, o3)
         test_backend_vtable_provenance(debug)
+        if os.name == "posix":
+            test_aggregate_stack_lifetimes(work, compiler)
 
     print("LLVM IR contract checks passed.")
     for gap in COVERAGE_GAPS:

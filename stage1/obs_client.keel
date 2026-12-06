@@ -114,11 +114,12 @@ struct ObsEvent {
 }
 pub struct ObsEvidence {
     build_id: String, start: u64, end: u64, dropped: u64, shards: Vec[ObsShard], entities: Vec[ObsEntity],
-    events: Vec[ObsEvent],
+    events: Vec[ObsEvent], ring_gap: bool, scheduler_snapshot_missing: bool, event_history_missing: bool,
 }
 fn obs_empty_evidence(build_id: String) -> ObsEvidence {
     return ObsEvidence { build_id: build_id, start: 0, end: 0, dropped: 0,
-        shards: Vec[ObsShard].new(), entities: Vec[ObsEntity].new(), events: Vec[ObsEvent].new() }
+        shards: Vec[ObsShard].new(), entities: Vec[ObsEntity].new(), events: Vec[ObsEvent].new(),
+        ring_gap: false, scheduler_snapshot_missing: false, event_history_missing: false }
 }
 fn obs_read_event(bytes: Bytes, at: i64) -> ObsEvent {
     return ObsEvent { time: obs_read_le(bytes, at, 8), entity: obs_read_le(bytes, at + 8, 8),
@@ -212,14 +213,15 @@ fn obs_envelope(e: ObsEvidence, status: i64, missing: String, ttl: u64, lease: u
     let rows = Vec[String].new()
     defer rows.destroy()
     let mut gaps = if missing == "" { "" } else { obs_agent_quote(missing) }; let mut missed = false
+    if e.event_history_missing { gaps = gaps + (if gaps == "" { "" } else { "," }) + "\"event_history\"" }
     for shard in e.shards {
         let stale = (shard.flags & 2) != 0; let in_systemstack = (shard.flags & 1) != 0; let state = if stale { "stale" } else { "ok" }
         rows.push(f"{{\"worker\":{shard.worker},\"epoch\":{shard.epoch},\"status\":\"{state}\",\"running_since\":{shard.running_since},\"last_site\":{shard.site},\"in_systemstack\":{in_systemstack}}}")
         if stale { gaps = gaps + (if gaps == "" { "" } else { "," }) + obs_agent_quote(f"worker:{shard.worker}") }
         missed = missed || (shard.flags & 4) != 0
     }
-    if missed { gaps = gaps + (if gaps == "" { "" } else { "," }) + "\"scheduler_snapshot\"" }
-    if e.dropped != 0 { gaps = gaps + (if gaps == "" { "" } else { "," }) + "\"ring_history\"" }
+    if missed || e.scheduler_snapshot_missing { gaps = gaps + (if gaps == "" { "" } else { "," }) + "\"scheduler_snapshot\"" }
+    if e.dropped != 0 || e.ring_gap { gaps = gaps + (if gaps == "" { "" } else { "," }) + "\"ring_history\"" }
     let coverage = f"{{\"window\":{{\"start_mono_ns\":{e.start},\"end_mono_ns\":{e.end}}},\"shard_epochs\":" +
         obs_array(rows, 0, rows.len()) + f",\"dropped\":{e.dropped},\"missing\":["
     return ObsEnvelope { build_id: e.build_id, status: status, coverage: coverage, missing: gaps, ttl: ttl, lease: lease, breaker: "unknown" }
@@ -303,7 +305,7 @@ fn obs_endpoint(events: Vec[ObsEvent], event: ObsEvent, kind: u64, lock: bool) -
 pub fn obs_slice(e: ObsEvidence, status: i64, lease: u64, tag: u64, deadline: u64, missing: String) -> ObsSlice {
     let state = Vec[ObsPageState].new(); state.push(ObsPageState { offset: 0, remaining: 0, cursor: "", started: false })
     let mut slice = ObsSlice { envelope: obs_envelope(e, status, missing, 0, lease), lease: lease, tag: tag, deadline: deadline,
-        history_gap: e.dropped != 0, edges: Vec[String].new(), entities: Vec[String].new(), correlated: Vec[String].new(), state: state }
+        history_gap: e.dropped != 0 || e.ring_gap, edges: Vec[String].new(), entities: Vec[String].new(), correlated: Vec[String].new(), state: state }
     for entity in e.entities { slice.entities.push(obs_entity_json(entity, true)) }
     // Clone before sorting: callers retain their original capture, while the
     // slice freezes public JSON rows and coverage for every later page.
@@ -440,7 +442,7 @@ pub fn obs_slice_destroy(slice: ObsSlice) {
     state.destroy(); edges.destroy(); entities.destroy(); correlated.destroy()
 }
 struct ObsLease { id: u64, deadline: u64, closed: bool, }
-struct ObsCapture { lease: u64, evidence: ObsEvidence, missing: String, }
+struct ObsCapture { lease: u64, evidence: ObsEvidence, }
 
 // Exchange borrows a complete request and returns an owned complete reply.
 // Clock uses the runtime's monotonic ns epoch. Audit must durably append one
@@ -651,42 +653,112 @@ pub fn obs_client_drill_down(client: ObsClient, lease: u64, entity: u64, generat
 }
 fn obs_client_cached_slice(client: ObsClient, lease: u64, tag: u64) -> Option[ObsSlice] {
     for capture in client.captures {
-        if capture.lease == lease { return Some(obs_slice(capture.evidence, OBS_PARTIAL, lease, tag, 0, capture.missing)) }
+        if capture.lease == lease { return Some(obs_slice(capture.evidence, OBS_PARTIAL, lease, tag, 0, "")) }
     }
     return None
 }
+struct ObsRingPage {
+    prefix: i64, count: i64, dropped: u64, oldest: u64, head: u64, state: u64,
+}
+const OBS_RING_MORE: u64 = 0
+const OBS_RING_DONE: u64 = 1
+const OBS_RING_BUDGET_EXHAUSTED: u64 = 2
+const OBS_RING_LIMIT: i64 = 16
+const OBS_RING_MAX_PAGES: i64 = 64
+fn obs_ring_page(payload: Bytes, windowed: bool, worker: u64, next: u64, high_water: u64, dropped: u64) -> Option[ObsRingPage] {
+    let prefix = if windowed { 28 } else { 8 }
+    if payload.len() < prefix { return None }
+    let count = builtin.lossy_to[i64](obs_read_le(payload, if windowed { 24 } else { 0 }, 4))
+    if count > OBS_RING_LIMIT || payload.len() != prefix + count * 64 { return None }
+    let mut page = ObsRingPage { prefix: prefix, count: count, dropped: obs_read_le(payload, if windowed { 16 } else { 4 }, 4),
+        oldest: 0, head: 0, state: OBS_RING_DONE }
+    if windowed {
+        page.oldest = obs_read_le(payload, 0, 8)
+        page.head = obs_read_le(payload, 8, 8)
+        page.state = obs_read_le(payload, 20, 4)
+        if page.oldest < next || page.head < high_water || page.head < page.oldest ||
+            page.dropped < dropped || page.state > OBS_RING_BUDGET_EXHAUSTED { return None }
+        let available = page.head - page.oldest
+        let returned = builtin.lossy_to[u64](count)
+        if returned > available ||
+            (page.state == OBS_RING_MORE && (returned == 0 || returned == available)) ||
+            (page.state == OBS_RING_DONE && returned != available) ||
+            (page.state == OBS_RING_BUDGET_EXHAUSTED && returned != 0 && returned == available) { return None }
+    }
+    for i in 0..count { if obs_read_event(payload, prefix + i * 64).worker != worker { return None } }
+    return Some(page)
+}
 fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64]) -> Option[ObsSlice] {
-    let Some(args) = obs_client_args(client, 16) else { return None }
+    let Some(args) = obs_client_args(client, 20) else { return None }
     defer args.destroy()
     let Some(overview_args) = obs_client_args(client, 0) else { return None }
     defer overview_args.destroy()
     let Some(overview) = obs_client_call(client, 2, overview_args) else { return None }
     defer overview.payload.destroy()
     if overview.status != OBS_OK || overview.payload.len() != 24 { let _error = error.set(0, obs_invalid_evidence_status(overview.status)); return None }
-    let workers = obs_read_le(overview.payload, 20, 4); let _lease = obs_write_le(args, 64, 8, lease); let _limit = obs_write_le(args, 76, 4, 16); let mut e = obs_empty_evidence(client.build_id)
-    let mut worker: u64 = 0; let mut pages = 0; let mut accepted = false; let mut failed = false
-    while worker < workers && pages < 64 && !failed {
-        let _worker = obs_write_le(args, 72, 4, worker); let mut dropped: u64 = 0
-        while pages < 64 {
-            pages += 1; let Some(reply) = obs_client_call(client, 7, args) else { failed = true; break }; let payload = reply.payload
+    let workers = obs_read_le(overview.payload, 20, 4)
+    let _lease = obs_write_le(args, 64, 8, lease)
+    let _limit = obs_write_le(args, 76, 4, builtin.lossy_to[u64](OBS_RING_LIMIT))
+    let _mode = obs_write_le(args, 80, 4, 1)
+    let mut e = obs_empty_evidence(client.build_id)
+    e.scheduler_snapshot_missing = true
+    let mut worker: u64 = 0
+    let mut pages = 0
+    let mut accepted = false
+    let mut failed = false
+    let mut windowed = true
+    while worker < workers && pages < OBS_RING_MAX_PAGES && !failed {
+        let _worker = obs_write_le(args, 72, 4, worker)
+        let legacy = args.slice(0, 80) catch { failed = true; break }
+        let mut dropped: u64 = 0
+        let mut next: u64 = 0
+        let mut high_water: u64 = 0
+        while pages < OBS_RING_MAX_PAGES {
+            pages += 1
+            let Some(initial) = obs_client_call(client, 7, if windowed { args } else { legacy }) else { failed = true; break }
+            let mut reply = initial
+            if pages == 1 && reply.status == OBS_BAD_REQUEST && reply.payload.len() == 0 {
+                reply.payload.destroy()
+                windowed = false
+                let Some(fallback) = obs_client_call(client, 7, legacy) else { failed = true; break }
+                reply = fallback
+            }
+            let payload = reply.payload
             if reply.status != OBS_OK && reply.status != OBS_PARTIAL {
                 let _error = error.set(0, reply.status); payload.destroy(); failed = true; break
             }
-            if reply.status == OBS_PARTIAL && payload.len() == 0 { payload.destroy(); break }
-            if payload.len() < 8 { payload.destroy(); failed = true; break }
-            let count = builtin.lossy_to[i64](obs_read_le(payload, 0, 4)); let page_dropped = obs_read_le(payload, 4, 4)
-            if count > 16 || payload.len() != 8 + count * 64 { payload.destroy(); failed = true; break }
-            let mut valid = true
-            for i in 0..count { if obs_read_event(payload, 8 + i * 64).worker != worker { valid = false } }
-            if !valid { payload.destroy(); failed = true; break }
-            for i in 0..count { e.events.push(obs_read_event(payload, 8 + i * 64)) }
-            if page_dropped > dropped { dropped = page_dropped }
-            accepted = true; payload.destroy()
-            if reply.status == OBS_OK || count == 0 { break }
+            if !windowed && reply.status == OBS_PARTIAL && payload.len() == 0 {
+                e.event_history_missing = true; payload.destroy(); break
+            }
+            if windowed && reply.status != OBS_OK { payload.destroy(); failed = true; break }
+            let Some(page) = obs_ring_page(payload, windowed, worker, next, high_water, dropped) else {
+                payload.destroy(); failed = true; break
+            }
+            for i in 0..page.count { e.events.push(obs_read_event(payload, page.prefix + i * 64)) }
+            payload.destroy()
+            if page.dropped > dropped { dropped = page.dropped }
+            accepted = true
+            if windowed {
+                e.ring_gap = e.ring_gap || page.oldest > next
+                next = page.oldest + builtin.lossy_to[u64](page.count)
+                high_water = page.head
+                if page.state == OBS_RING_BUDGET_EXHAUSTED || (page.state == OBS_RING_MORE && pages == OBS_RING_MAX_PAGES) {
+                    e.event_history_missing = true
+                }
+                if page.state != OBS_RING_MORE { break }
+            } else if reply.status == OBS_OK || page.count == 0 {
+                if reply.status == OBS_PARTIAL && page.dropped == 0 { e.event_history_missing = true }
+                break
+            } else if pages == OBS_RING_MAX_PAGES {
+                e.event_history_missing = true
+            }
         }
-        e.dropped += dropped; worker += 1
+        legacy.destroy()
+        e.dropped += dropped
+        worker += 1
     }
     if failed && !accepted { obs_evidence_destroy(e); return None }
+    e.event_history_missing = e.event_history_missing || failed || worker < workers
     if !e.events.is_empty() {
         e.start = e.events.index_get(0).time; e.end = e.start
         for event in e.events {
@@ -694,10 +766,9 @@ fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64
             if event.time > e.end { e.end = event.time }
         }
     }
-    let missing = if failed { "event_history" } else { "scheduler_snapshot" }; let slice = obs_slice(e, OBS_PARTIAL, lease, tag, 0, missing)
-    // A validated ring page has advanced the remote tail. Retain the capture
-    // even if admission fails, so retrying never silently discards that page.
-    client.captures.push(ObsCapture { lease: lease, evidence: e, missing: missing })
+    let slice = obs_slice(e, OBS_PARTIAL, lease, tag, 0, "")
+    // Keep validated pages after advancing the remote tail, even if page admission fails.
+    client.captures.push(ObsCapture { lease: lease, evidence: e })
     return Some(slice)
 }
 pub fn obs_client_causal_slice(client: ObsClient, lease: u64, tag: u64, budget: i64, cursor: String) -> ObsResponse {

@@ -153,6 +153,7 @@ class Instance:
         self.detail_payload = evidence(entities=[entity()])
         self.overview_payload = self.detail_payload
         self.poll_replies = []
+        self.windowed_poll = False
 
     def reply(self, request):
         op, body, flags, request_id, status = request
@@ -193,6 +194,11 @@ class Instance:
         if op == SLICE:
             return Frame(op, self.slice_payload, request_id=request_id, status=self.slice_status)
         require(op == POLL, f"unexpected instance opcode {op}")
+        require(len(body) in (80, 84), "poll request shape")
+        if len(body) == 84:
+            require(struct.unpack_from("<I", body, 80)[0] == 1, "poll window mode")
+            if not self.windowed_poll:
+                return Frame(op, request_id=request_id, status=BAD_REQUEST)
         status, payload = self.poll_replies.pop(0) if self.poll_replies else (UNAVAILABLE, b"")
         return Frame(op, payload, request_id=request_id, status=status)
 
