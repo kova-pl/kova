@@ -220,6 +220,12 @@ static void test_socket_reactor(size_t workers) {
     }; CHECK(state.listener >= 0);
 #if !defined(_WIN32)
     CHECK((fcntl((int)state.listener, F_GETFL) & O_NONBLOCK) != 0);
+#else
+    // Winsock sizes the peer's receive window during the handshake. Bound it
+    // before connecting so loopback cannot absorb the whole write.
+    const int receive_buffer = 64 * 1024;
+    CHECK(setsockopt((test_socket_t)state.listener, SOL_SOCKET, SO_RCVBUF,
+                     (const char*)&receive_buffer, sizeof(receive_buffer)) == 0);
 #endif
     int64_t port = keel_tcp_local_port(state.listener); CHECK(port > 0); state.payload = malloc(state.payload_size + 1); CHECK(state.payload);
     for (size_t i = 0; i < state.payload_size; ++i) state.payload[i] = (char)('a' + i % 26);
