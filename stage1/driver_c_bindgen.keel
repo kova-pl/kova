@@ -4,7 +4,7 @@ import std.collections.{Vec}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, trim_ascii, find_byte_offset}
 
 // The frontend adapter supplies only C exports and naturally aligned repr(c)
-// records. Type spellings are Keel scalars, record names, *mut/*const T and
+// records. Type spellings are Keel scalars, record names, *T / *mut T and
 // [N]T. Custom alignment, packed layouts, callbacks and language aggregates
 // require an ABI adapter; they must not be silently approximated here.
 // All input vectors are borrowed and remain owned by the caller.
@@ -61,9 +61,13 @@ fn c_header_declaration(spelling: String, name: String, read_only: bool, indirec
     records: Vec[CHeaderRecord], dependencies: Vec[i64], depth: i64) -> Result[String, String] {
     if depth > 64 { return Err("C type nesting exceeds 64") }
     let ty = trim_ascii(spelling)
-    if starts_with(ty, "*mut ") || starts_with(ty, "*const ") {
-        let constant = starts_with(ty, "*const ")
-        let pointee = trim_ascii(byte_slice(ty, if constant { 7 } else { 5 }, byte_len(ty)))
+    if starts_with(ty, "*") {
+        // *T is the language's read-only pointer spelling. Retain *const T
+        // for callers of the original adapter, including nested pointers.
+        let mutable = starts_with(ty, "*mut ")
+        let constant = !mutable
+        let prefix = if mutable { 5 } else if starts_with(ty, "*const ") { 7 } else { 1 }
+        let pointee = trim_ascii(byte_slice(ty, prefix, byte_len(ty)))
         let mut declarator = (if read_only { "* const " } else { "*" }) ++ name
         if starts_with(pointee, "[") { declarator = "(" ++ declarator ++ ")" }
         return c_header_declaration(pointee, declarator, constant, true, false, records, dependencies, depth + 1)

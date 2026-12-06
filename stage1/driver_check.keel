@@ -3,7 +3,7 @@ package keelc_stage1
 import driver_cli
 import runtime_abi
 import std.collections.{Vec}
-import std.json.{JsonCursor, JsonDecodeErr}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.text.{ends_with, split_vec}
 
 // Existing C ABI (rt_keel_abi.h / rt_fs.c). read_dir is a newline-delimited,
@@ -65,7 +65,11 @@ fn driver_walk_sources(fs: i64, root: String, relative: String, files: Vec[Strin
 
 pub fn driver_find_project_root(start: String) -> String {
     let mut path = unsafe { keel_path_realpath(start) }
-    if path == "" { return "" }
+    if path == "" {
+        let cwd = unsafe { keel_path_realpath(".") }
+        if cwd == "" { return "" }
+        path = driver_graph_path(cwd, start)
+    }
     if canonical_file(path) != "" { path = path_dirname(path) }
     while path != "" {
         if canonical_file(path_join(path, "keel.mod")) != "" { return path }
@@ -80,7 +84,7 @@ fn driver_add_source_input(input: String, files: Vec[String]) -> Result[void, St
     let mut base = input; let mut recursive = false
     if input == "..." || input == "./..." { base = "."; recursive = true }
     else if ends_with(input, "/...") { base = str_slice(input, 0, str_len(input) - 4); recursive = true
-        if base == "" { base = "/" }
+        if base == "" { base = "." }
     }
     let full = unsafe { keel_path_realpath(base) }
     if full != "" {
@@ -97,7 +101,7 @@ fn driver_add_source_input(input: String, files: Vec[String]) -> Result[void, St
         }
     }
     let file = canonical_file(base)
-    if file != "" && !recursive {
+    if file != "" {
         if !ends_with(base, ".keel") { return Err("target is not a .keel file: " ++ input) }
         driver_unique_push(files, file); return Ok(void)
     }
@@ -230,16 +234,213 @@ pub fn driver_collect_module_graph(snapshot: String, root: String) -> Result[Dri
             }
             i += 1
         }
-        if graph.order.len() == before { driver_graph_destroy(graph); return Err("module import cycle") }
+        if graph.order.len() == before {
+            let cycle = driver_module_cycle(graph.modules, done)
+            driver_graph_destroy(graph); return Err("module import cycle: " ++ cycle)
+        }
     }
     return Ok(graph)
+}
+
+// Follow unfinished dependencies until a node repeats. Every unfinished node
+// has an unfinished dependency here; omit any acyclic prefix from the report.
+fn driver_module_cycle(modules: Vec[DriverModule], done: Vec[bool]) -> String {
+    let chain = Vec[i64].new(); defer chain.destroy(); let mut node = 0
+    while done.index_get(node) { node += 1 }
+    while true {
+        let mut repeated = -1; let mut i = 0
+        while i < chain.len() { if chain.index_get(i) == node { repeated = i; break }; i += 1 }
+        if repeated >= 0 {
+            let mut cycle = ""; i = repeated
+            while i < chain.len() { cycle = cycle ++ modules.index_get(chain.index_get(i)).path ++ " -> "; i += 1 }
+            return cycle ++ modules.index_get(node).path
+        }
+        chain.push(node); let imports = modules.index_get(node).imports; i = 0
+        while i < imports.len() {
+            let dependency = driver_module_index(modules, imports.index_get(i))
+            if dependency >= 0 && !done.index_get(dependency) { node = dependency; break }; i += 1
+        }
+    }
 }
 
 fn driver_graph_path(root: String, path: String) -> String {
     if root == "" { return path }
     let joined = if str_starts_with(path, "/") || has_drive_root(path) { path } else { path_join(root, path) }
     let canonical = unsafe { keel_path_realpath(joined) }
-    return if canonical == "" { joined } else { canonical }
+    if canonical != "" { return canonical }
+    // Diagnostics and lazy dependencies may name files that do not exist yet.
+    // Normalize their dot segments too, so aliases do not invent graph nodes.
+    let parts = split_vec(joined, "/"); defer parts.destroy()
+    let normalized = Vec[String].new(); defer normalized.destroy()
+    let absolute = str_starts_with(joined, "/")
+    let drive = has_drive_root(joined)
+    for part in parts {
+        if part == "" || part == "." { continue }
+        if part == ".." {
+            if normalized.len() > (if drive { 1 } else { 0 }) && normalized.index_get(normalized.len() - 1) != ".." {
+                let _removed = normalized.pop(); continue
+            }
+            if absolute || drive { continue }
+        }
+        normalized.push(part)
+    }
+    let mut result = if absolute { "/" } else { "" }; let mut i = 0
+    while i < normalized.len() {
+        if i > 0 { result = result ++ "/" }; result = result ++ normalized.index_get(i); i += 1
+    }
+    return if result == "" { "." } else if drive && normalized.len() == 1 { result ++ "/" } else { result }
+}
+
+pub struct DriverCheckDiagnostic {
+    code: String, severity: String, message: String, hint: String, file: String,
+    offset: i64, length: i64, line: i64, col: i64, end_line: i64, end_col: i64,
+}
+pub struct DriverCheckOutcome {
+    target: String, passed: bool, diagnostics: Vec[DriverCheckDiagnostic], lints: Vec[String],
+}
+pub struct DriverCheckReport { outcomes: Vec[DriverCheckOutcome], status: i64, }
+
+pub fn driver_check_outcome_destroy(outcome: DriverCheckOutcome) {
+    let diagnostics = outcome.diagnostics; let lints = outcome.lints
+    diagnostics.destroy(); lints.destroy()
+}
+pub fn driver_check_report_destroy(report: DriverCheckReport) {
+    let outcomes = report.outcomes
+    for outcome in outcomes { driver_check_outcome_destroy(outcome) }; outcomes.destroy()
+}
+fn driver_check_error(path: String, message: String) -> DriverCheckDiagnostic {
+    return DriverCheckDiagnostic { code: "E0000", severity: "error", message: message, hint: "", file: path,
+        offset: 0, length: 0, line: 1, col: 1, end_line: 1, end_col: 1 }
+}
+fn driver_check_read_diagnostic(cursor: JsonCursor, target: String) -> Result[DriverCheckDiagnostic, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    let mut item = DriverCheckDiagnostic { code: "", severity: "", message: "", hint: "", file: target,
+        offset: 0, length: 0, line: 0, col: 0, end_line: 0, end_col: 0 }
+    while true { let field = (try cursor.next_object_field()) orelse { break }
+        if field == "code" { item.code = try cursor.read_string() }
+        else if field == "severity" { item.severity = try cursor.read_string() }
+        else if field == "message" { item.message = try cursor.read_string() }
+        else if field == "hint" { item.hint = try cursor.read_string() }
+        else if field == "file" { item.file = try cursor.read_string() }
+        else if field == "offset" { item.offset = try cursor.read_i64() }
+        else if field == "length" { item.length = try cursor.read_i64() }
+        else if field == "line" { item.line = try cursor.read_i64() }
+        else if field == "col" { item.col = try cursor.read_i64() }
+        else if field == "end_line" { item.end_line = try cursor.read_i64() }
+        else if field == "end_col" { item.end_col = try cursor.read_i64() }
+        else { try cursor.skip_value() }
+    }
+    item.file = if item.file == "" { target } else { driver_graph_path(path_dirname(target), item.file) }
+    return Ok(item)
+}
+// Lint fix payloads are frontend-owned JSON. Preserve all fields while resolving
+// locations, and retain only the entry target's lints, as check_target does.
+fn driver_check_read_lint(cursor: JsonCursor, target: String) -> Result[String, JsonDecodeErr] {
+    try cursor.expect_object_start(); let mut json = JsonBuilder.create(); defer json.close()
+    json.begin_object(); let mut file = target; let mut has_file = false
+    while true { let field = (try cursor.next_object_field()) orelse { break }
+        if field == "file" {
+            let path = try cursor.read_string(); has_file = true
+            file = if path == "" { target } else { driver_graph_path(path_dirname(target), path) }
+            json.field_str("file", file)
+        } else { json.field_raw(field, try cursor.read_raw_value()) }
+    }
+    if !has_file { json.field_str("file", target) }; json.end_object()
+    return Ok(if file == target { json.finish() } else { "" })
+}
+fn driver_check_read_snapshot(snapshot: String, outcome: DriverCheckOutcome) -> Result[void, JsonDecodeErr] {
+    let cursor = JsonCursor.create(snapshot); try cursor.expect_object_start()
+    let mut found = false; let mut found_lints = false
+    while true { let field = (try cursor.next_object_field()) orelse { break }
+        if field == "diagnostics" {
+            if found { return Err(JsonDecodeErr.InvalidSyntax) }; found = true
+            try cursor.expect_array_start()
+            while try cursor.next_array_elem() { outcome.diagnostics.push(try driver_check_read_diagnostic(cursor, outcome.target)) }
+        } else if field == "lints" {
+            if found_lints { return Err(JsonDecodeErr.InvalidSyntax) }; found_lints = true
+            try cursor.expect_array_start()
+            while try cursor.next_array_elem() { let lint = try driver_check_read_lint(cursor, outcome.target)
+                if lint != "" { outcome.lints.push(lint) }
+            }
+        } else { try cursor.skip_value() }
+    }
+    try cursor.expect_eof()
+    if !found { return Err(JsonDecodeErr.InvalidSyntax) }; return Ok(void)
+}
+pub fn driver_check_snapshot(snapshot: String, target: String) -> Result[DriverCheckOutcome, String] {
+    let mut outcome = DriverCheckOutcome { target: target, passed: true,
+        diagnostics: Vec[DriverCheckDiagnostic].new(), lints: Vec[String].new() }
+    driver_check_read_snapshot(snapshot, outcome) catch |_| {
+        driver_check_outcome_destroy(outcome); return Err("invalid check snapshot")
+    }
+    for item in outcome.diagnostics { if item.severity == "error" { outcome.passed = false } }
+    return Ok(outcome)
+}
+fn driver_check_analyze(target: String, analyze: fn(String) -> Result[String, String]) -> Result[DriverCheckOutcome, String] {
+    return driver_check_snapshot(try analyze(target), target)
+}
+// The analyzer supplies the existing semantic snapshot; discovery and reporting
+// neither reparse imports nor invoke another compiler. Each outcome owns its
+// vectors. Failed analysis becomes E0000 and does not skip independent targets.
+pub fn driver_check_paths(inputs: Vec[String], all_targets: bool,
+    analyze: fn(String) -> Result[String, String]) -> Result[DriverCheckReport, String] {
+    let sources = if all_targets {
+        try driver_all_project_targets(if inputs.is_empty() { "." } else { inputs.index_get(0) })
+    } else { try driver_discover_sources(inputs) }
+    defer driver_sources_destroy(sources)
+    let mut report = DriverCheckReport { outcomes: Vec[DriverCheckOutcome].new(), status: 0 }
+    for target in sources.files {
+        let outcome = driver_check_analyze(target, analyze) catch |error| {
+            let failed = DriverCheckOutcome { target: target, passed: false,
+                diagnostics: Vec[DriverCheckDiagnostic].new(), lints: Vec[String].new() }
+            failed.diagnostics.push(driver_check_error(target, error)); report.outcomes.push(failed)
+            report.status = DRIVER_FAILURE; continue
+        }
+        if !outcome.passed { report.status = DRIVER_FAILURE }; report.outcomes.push(outcome)
+    }
+    return Ok(report)
+}
+fn driver_check_passed(report: DriverCheckReport) -> i64 {
+    let mut passed = 0; for outcome in report.outcomes { if outcome.passed { passed += 1 } }; return passed
+}
+fn driver_check_display_path(path: String) -> String {
+    let cwd = unsafe { keel_path_realpath(".") }
+    let prefix = if cwd == "/" { "/" } else { cwd ++ "/" }
+    return if cwd != "" && str_starts_with(path, prefix) { str_slice(path, str_len(prefix), str_len(path)) } else { path }
+}
+pub fn driver_check_human(report: DriverCheckReport) -> String {
+    let mut output = ""
+    for outcome in report.outcomes {
+        output = output ++ "checking " ++ driver_check_display_path(outcome.target) ++ "\n"
+        for item in outcome.diagnostics {
+            output = output ++ driver_check_display_path(item.file) ++ f":{item.line}:{item.col}: " ++
+                item.severity ++ "[" ++ item.code ++ "]: " ++ item.message ++
+                (if item.hint == "" { "" } else { " (" ++ item.hint ++ ")" }) ++ "\n"
+        }
+        output = output ++ (if outcome.passed { "  ok\n" } else { "  failed\n" })
+    }
+    let count = report.outcomes.len(); let passed = driver_check_passed(report)
+    return output ++ f"checked {count} target(s): {passed} passed, {count - passed} failed\n"
+}
+pub fn driver_check_json(report: DriverCheckReport) -> String {
+    let mut json = JsonBuilder.create(); defer json.close(); let passed = driver_check_passed(report)
+    json.begin_object(); json.field_i64("schema_version", 1); json.field_str("command", "check")
+    json.field_i64("checked", report.outcomes.len()); json.field_i64("passed", passed)
+    json.field_i64("failed", report.outcomes.len() - passed); json.begin_field_array("targets")
+    for outcome in report.outcomes {
+        json.begin_object(); json.field_str("path", outcome.target)
+        json.field_str("status", if outcome.passed { "pass" } else { "fail" }); json.begin_field_array("diagnostics")
+        for item in outcome.diagnostics {
+            json.begin_object(); json.field_str("code", item.code); json.field_str("severity", item.severity)
+            json.field_str("message", item.message); json.field_str("hint", item.hint); json.field_str("file", item.file)
+            json.field_i64("offset", item.offset); json.field_i64("length", item.length)
+            json.field_i64("line", item.line); json.field_i64("col", item.col)
+            json.field_i64("end_line", item.end_line); json.field_i64("end_col", item.end_col); json.end_object()
+        }
+        json.end_array(); json.begin_field_array("lints")
+        for lint in outcome.lints { json.elem_raw(lint) }; json.end_array(); json.end_object()
+    }
+    json.end_array(); json.end_object(); return json.finish()
 }
 
 // Continue checking/testing independent inputs after a failure, as the native
