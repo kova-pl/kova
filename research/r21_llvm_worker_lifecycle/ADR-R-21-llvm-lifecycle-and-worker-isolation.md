@@ -15,7 +15,7 @@
 
 ## 2. 候选方案与实验设计
 
-在 `x86_64-unknown-linux-gnu`（`clang++-22` 真实 LLVM IR 代码生成 + `/proc/<pid>/status` 与 `smaps_rollup` 采样）下对照三种 Worker 形态：
+在 `x86_64-unknown-linux-gnu`（`clang-23` 真实 LLVM IR 代码生成 + `/proc/<pid>/status` 与 `smaps_rollup` 采样）下对照三种 Worker 形态：
 
 - **`A_inproc_worker_no_recycle`（基线）**：常驻不回收 Worker，大 CGU 峰值冲击后保留分配器高水位页，仅支持分片边界协作式取消。
 - **`B_reusable_subproc_rss_recycle`**：有界复用子进程 Worker，常态复用编译进程，当单次任务后 `VmRSS > 20 MiB`（`20,480 KiB`）时平滑退出拉起新 Worker，并在用户中断时通过独立进程组 `SIGKILL` 瞬时终止。
@@ -48,10 +48,10 @@
   - 本研究仅交付 `research/r21_llvm_worker_lifecycle/**` 隔离验证与数据，**不自动扩大 `v0.5.1` 产品范围**；
   - 待 `KOV-322` 在真实 `LlvmBackend` 常驻编译会话（跨 `ev0 -> ev1..evN` 持续携带同一守护进程分配器状态与内嵌 `lld` 隔离）上复测 `confirm` 跨过 `-50%` 门禁后，再切换默认产品策略。
 
-## 5. r2 零 C++ (`decpp`) C11 跨事件常驻守护会话增量夹具验证
+## 5. r2 零 C++ (`decpp`) LLVM 23 IR 跨事件常驻守护会话增量夹具验证
 
 在完整保留 `confirm-20261204-r1`（`inconclusive`，`-45.23%`）历史记录不篡改的前提下，本单在 `r2` 中完成两项关键升级：
-1. **零 C++（`decpp`）合规迁移**：新增纯 Kovar 内核 `research/r21_llvm_worker_lifecycle/worker_lifecycle_kernel.keel`，并将 Worker 进程实现从 C++20 迁移为 **100% 纯 C11（`clang-22 -std=c11 -O2`）**；
+1. **零 C++（`decpp`）合规迁移**：新增纯 Kovar 内核 `research/r21_llvm_worker_lifecycle/worker_lifecycle_kernel.keel`，并将 Worker 进程实现从 C++20 迁移为 **100% 纯 LLVM 23 IR（`clang-23 -x ir -O2`）**；
 2. **跨事件（`ev0 -> ev1`）持续存活守护会话夹具**：在单次会话块内让常驻守护进程跨 `ev0`（大 CGU 峰值冲击波）与 `ev1`（后续小 CGU 增量波）持续存活，`A_inproc_worker_no_recycle` 在 `ev1` 继续持有 `ev0` 留下的碎片化高水位页，而 `B_reusable_subproc_rss_recycle` 在 `ev0` 后触发 `> 20 MiB` 水位平滑回收并以干净低水位 Worker 执行 `ev1`。
 
 在 `confirm-20261206-r2`（`15` 会话块，`n=30` 配对事件）中：
