@@ -4,7 +4,7 @@
 
 Unlike Kova's original source code (dual-licensed under `Apache-2.0 OR MIT`), the **Kova** name, logo, wordmark, and all brand artwork under [`assets/brand/`](./assets/brand/) are separately copyrighted:
 
-> Copyright (c) 2026 Huayu Ji. All rights reserved.
+> Copyright (c) 2026 Kova Project (kova-pl). All rights reserved.
 
 These brand assets are **not** open-source licensed and are excluded from the Apache License, Version 2.0 and the MIT License.
 

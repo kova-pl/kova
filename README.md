@@ -19,8 +19,6 @@
 
 Install Kova from [Kova Releases](https://github.com/kova-pl/kova/releases), which provides prebuilt toolchains.
 
-The repository checkout includes legacy installers for the older Keel `keelc` compiler: [`scripts/install.sh`](./scripts/install.sh) for macOS and Linux, and [`scripts/install.ps1`](./scripts/install.ps1) for Windows. These installers default to Keel `v0.2.0` and do not install Kova.
-
 CI workflows can use the [`kova-pl/setup-kova`](https://github.com/kova-pl/setup-kova) GitHub Action to install, verify, and cache a Kova toolchain.
 
 ## License
@@ -29,4 +27,4 @@ Original Kova code is dual-licensed under the [Apache License, Version 2.0](./LI
 
 ### Brand & Artwork Copyright
 
-The **Kova** name, logo, wordmark, and artwork under [`assets/brand/`](./assets/brand/) are **not open source** — they are separately copyrighted (`Copyright (c) 2026 Huayu Ji. All rights reserved.`) and excluded from the Apache-2.0 / MIT code licenses. See [TRADEMARK.md](./TRADEMARK.md) for permitted referential uses.
+The **Kova** name, logo, wordmark, and artwork under [`assets/brand/`](./assets/brand/) are **not open source** — they are separately copyrighted (`Copyright (c) 2026 Kova Project (kova-pl). All rights reserved.`) and excluded from the Apache-2.0 / MIT code licenses. See [TRADEMARK.md](./TRADEMARK.md) for permitted referential uses.
