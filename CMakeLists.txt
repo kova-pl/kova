@@ -702,6 +702,7 @@ set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
 set(_keel_stage1_exe "${_keel_stage1_dir}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_stage1_alias "${CMAKE_CURRENT_BINARY_DIR}/keelc-stage1${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_kova_exe "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
@@ -800,11 +801,11 @@ add_custom_command(
     COMMENT "${_keel_stage1_bootstrap_message}"
 )
 # Keep the tracked output in a subdirectory so the Ninja phony target can
-# share the public executable's basename. Recreate either public copy on demand.
+# share a public executable's basename. Recreate the public copies on demand.
 if(UNIX)
     add_custom_target(keelc ALL
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/publish_compiler_aliases.py"
-                "${_keel_stage1_exe}" "${_keel_public_exe}" "${_keel_stage1_alias}"
+                "${_keel_stage1_exe}" "${_keel_public_exe}" "${_keel_stage1_alias}" "${_keel_kova_exe}"
         BYPRODUCTS "${_keel_stage1_alias}"
         DEPENDS "${_keel_stage1_exe}"
         VERBATIM
@@ -813,12 +814,16 @@ else()
     add_custom_target(keelc ALL
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_public_exe}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_stage1_alias}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_kova_exe}"
         BYPRODUCTS "${_keel_stage1_alias}"
         DEPENDS "${_keel_stage1_exe}"
         VERBATIM
     )
 endif()
+add_custom_target(kova ALL)
+add_dependencies(kova keelc)
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin RENAME "kova${CMAKE_EXECUTABLE_SUFFIX}")
 
 # The prebuilt compiler and response file provide the inputs for the same
 # Stage-1 rules above without configuring the native toolchain.
@@ -1491,8 +1496,9 @@ add_test(NAME keelc_ed25519_tests
             "$<TARGET_FILE:keel_l3_ed25519_probe>")
 
 if(KEEL_OBSD_EXECUTABLE)
-    keel_add_migrated_l3_test(obs_client_cursor --keelc "${_keel_public_exe}"
-        --obsd "${KEEL_OBSD_EXECUTABLE}")
+    add_test(NAME keelc_obs_client_cursor_tests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_obs_client_cursor.py"
+                --keelc "${_keel_public_exe}" --obsd "${KEEL_OBSD_EXECUTABLE}")
     include("${CMAKE_CURRENT_SOURCE_DIR}/tests/obsd_windows/register.cmake")
     set(_keel_obsd_test_daemon "${KEEL_OBSD_EXECUTABLE}")
     if(APPLE)
