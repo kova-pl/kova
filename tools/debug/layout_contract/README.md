@@ -1,6 +1,6 @@
-# Kovar debug layout descriptors
+# Kova debug layout descriptors
 
-Store one UTF-8 JSON descriptor per artifact under `share/kovar/debug/`.
+Store one UTF-8 JSON descriptor per artifact under `share/kova/debug/`.
 The logical key is `(build_id, layout_id)`. The producer sets `build_id` to
 the artifact's build identifier. Consumers can verify it against the artifact
 with `--build-id` or the Python API. The `target` object gives the canonical ABI
@@ -8,15 +8,15 @@ triple, pointer width in bits, and byte order.
 
 | Target triple | Pointer width | Endianness | Layout ID |
 | --- | ---: | --- | --- |
-| `arm64-apple-darwin` | 64 | little | `kovar.runtime.v1.le64` |
-| `x86_64-unknown-linux-gnu` | 64 | little | `kovar.runtime.v1.le64` |
-| `x86_64-pc-windows-msvc` | 64 | little | `kovar.runtime.v1.le64` |
-| `wasm32-unknown-unknown` | 32 | little | `kovar.runtime.v1.le32` |
+| `arm64-apple-darwin` | 64 | little | `kova.runtime.v1.le64` |
+| `x86_64-unknown-linux-gnu` | 64 | little | `kova.runtime.v1.le64` |
+| `x86_64-pc-windows-msvc` | 64 | little | `kova.runtime.v1.le64` |
+| `wasm32-unknown-unknown` | 32 | little | `kova.runtime.v1.le32` |
 
 [schema.json](schema.json) describes the JSON structure. The validator also checks
 the target profile, field ranges, and the exact ABI associated with the layout ID.
-A change in layout facts requires a new layout ID. The `schema` value versions
-the descriptor format.
+A change in layout facts requires a new layout ID. The `schema` value
+`kova.debug.layout.v1` identifies version 1 of the descriptor format.
 
 ## Reading a descriptor
 
