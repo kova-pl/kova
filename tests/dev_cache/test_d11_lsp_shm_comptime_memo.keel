@@ -1,0 +1,102 @@
+//! D11 (KOV-925): Pure Kovar Test Suite for LSP-to-CLI Zero-Copy Seqlock Shared Memory
+//! and `ComptimeVM` Fine-Grained Read-Set Memoization.
+
+package dev_cache
+
+import shm_zero_copy_comptime
+import std.collections.{Vec}
+
+@test("d11_lsp_to_cli_zero_copy_flat_view_and_seqlock_race_fallback")
+fn d11_lsp_to_cli_zero_copy_flat_view_and_seqlock_race_fallback() {
+    let init_slot = ShmSeqlockSlot {
+        seq_generation: 0,
+        module_id: -1,
+        flat_words: Vec[i64].new(),
+    }
+
+    let syms = Vec[i64].new()
+    defer syms.destroy()
+    syms.push(0x11112222)
+    syms.push(0x33334444)
+
+    let mir = Vec[i64].new()
+    defer mir.destroy()
+    mir.push(0x0101)
+    mir.push(0x0102)
+    mir.push(0x0105)
+
+    // 1. LSP processes `textDocument/didSave` and publishes aligned `ZeroCopyLogicView` (generation -> 2)
+    let pub_slot = shm_seqlock_publish_flat_view(init_slot, 42, 0xABCDEF123, syms, mir)
+    assert_eq(pub_slot.seq_generation, 2)
+
+    // 2. CLI reads slot with matching pre/post generation 2 -> 100% hit, 0 heap allocations!
+    let hit = shm_seqlock_try_read_zero_copy(pub_slot, 42, 0xABCDEF123, 2)
+    assert_eq(hit.status, SHM_READ_ZERO_COPY_HIT)
+    assert_eq(hit.heap_allocations, 0)
+    assert_eq(hit.symbol_count, 2)
+    assert_eq(hit.mir_inst_count, 3)
+    assert_eq(zero_copy_read_symbol_sig(pub_slot, 1), 0x33334444)
+    assert_eq(zero_copy_read_mir_word(pub_slot, 2), 0x0105)
+
+    // 3. Concurrent LSP overwrite simulation:
+    // Case A: post-read generation moved to 4 during read -> safe fallback, zero torn data!
+    let race_moved = shm_seqlock_try_read_zero_copy(pub_slot, 42, 0xABCDEF123, 4)
+    assert_eq(race_moved.status, SHM_READ_FALLBACK_CONCURRENT_WRITE)
+
+    // Case B: LSP is mid-write (`seq_generation` is odd = 3) -> safe fallback!
+    let mid_write = shm_seqlock_begin_write(pub_slot)
+    assert_eq(mid_write.seq_generation, 3)
+    let race_odd = shm_seqlock_try_read_zero_copy(mid_write, 42, 0xABCDEF123, 3)
+    assert_eq(race_odd.status, SHM_READ_FALLBACK_CONCURRENT_WRITE)
+
+    shm_slot_destroy(mid_write)
+}
+
+@test("d11_comptime_vm_fine_grained_read_set_memo_and_targeted_invalidation")
+fn d11_comptime_vm_fine_grained_read_set_memo_and_targeted_invalidation() {
+    let records = Vec[ComptimeMemoRecord].new()
+    defer records.destroy()
+    let dep_pool = Vec[ComptimeReadDep].new()
+    defer dep_pool.destroy()
+
+    // World contains Struct A (id 10, read by `@derive(Json)`) and unrelated Struct B (id 20) + Fn C (id 30)
+    let world = Vec[ComptimeWorldEntry].new()
+    defer world.destroy()
+    world.push(ComptimeWorldEntry { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 10, current_value_digest: 5001 })
+    world.push(ComptimeWorldEntry { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 20, current_value_digest: 6001 })
+    world.push(ComptimeWorldEntry { dep_kind: DEP_KIND_CONST_CELL, target_id: 30, current_value_digest: 7001 })
+    world.push(ComptimeWorldEntry { dep_kind: DEP_KIND_TARGET_ABI, target_id: 1, current_value_digest: 64 })
+
+    // `@derive(Json)` on Struct A reads ONLY Struct A (id 10) and Target ABI (id 1)
+    let trace_a = Vec[ComptimeReadDep].new()
+    defer trace_a.destroy()
+    trace_a.push(ComptimeReadDep { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 10, value_digest: 5001 })
+    trace_a.push(ComptimeReadDep { dep_kind: DEP_KIND_TARGET_ABI, target_id: 1, value_digest: 64 })
+
+    // 1. Cold evaluation runs 480 VM steps and populates read-set memo
+    let r_cold = comptime_eval_with_read_set_memo(records, dep_pool, world, 901, 10, trace_a, 0xDEAD1, 480)
+    assert_msg(!r_cold.memo_hit, "first run is cold")
+    assert_eq(r_cold.vm_steps_executed, 480)
+    assert_eq(r_cold.result_digest, 0xDEAD1)
+
+    // 2. Modify UNRELATED Struct B (id 20: 6001 -> 6999) and Const C (id 30: 7001 -> 7999) in the same module!
+    world.set(1, ComptimeWorldEntry { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 20, current_value_digest: 6999 })
+    world.set(2, ComptimeWorldEntry { dep_kind: DEP_KIND_CONST_CELL, target_id: 30, current_value_digest: 7999 })
+
+    let r_hit = comptime_eval_with_read_set_memo(records, dep_pool, world, 901, 10, trace_a, 0xDEAD1, 480)
+    assert_msg(r_hit.memo_hit, "unrelated edits hit fine-grained comptime memo")
+    assert_eq(r_hit.vm_steps_executed, 0)
+    assert_eq(r_hit.result_digest, 0xDEAD1)
+
+    // 3. Now modify a field of Struct A itself (id 10: 5001 -> 5555) -> 100% auto-invalidated & recomputed!
+    world.set(0, ComptimeWorldEntry { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 10, current_value_digest: 5555 })
+    let trace_a_v2 = Vec[ComptimeReadDep].new()
+    defer trace_a_v2.destroy()
+    trace_a_v2.push(ComptimeReadDep { dep_kind: DEP_KIND_STRUCT_LAYOUT, target_id: 10, value_digest: 5555 })
+    trace_a_v2.push(ComptimeReadDep { dep_kind: DEP_KIND_TARGET_ABI, target_id: 1, value_digest: 64 })
+
+    let r_recomp = comptime_eval_with_read_set_memo(records, dep_pool, world, 901, 10, trace_a_v2, 0xDEAD2, 510)
+    assert_msg(!r_recomp.memo_hit, "mutated read dependency triggers clean recomputation")
+    assert_eq(r_recomp.vm_steps_executed, 510)
+    assert_eq(r_recomp.result_digest, 0xDEAD2)
+}

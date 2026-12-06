@@ -1,0 +1,161 @@
+//! D1 (KOV-916): Compile-Time Optional Feature Gate (`compiler_dev_cache`)
+//! and Zero-Overhead Main-Path Isolation Contract.
+//! 100% Pure Kovar implementation (zero C/C++, LLVM 23 `23.1.6` compatible).
+
+package dev_cache
+
+pub const DEV_MODE_OFF: i64 = 0
+pub const DEV_MODE_FAST: i64 = 1
+pub const DEV_MODE_LEAN_DISK: i64 = 2
+pub const DEV_MODE_CANARY: i64 = 3
+
+pub const DEV_DEFAULT_MAX_DISK_BYTES: i64 = 2147483648
+pub const DEV_MIN_MAX_DISK_BYTES: i64 = 67108864
+pub const DEV_HOT_RING_DEFAULT_BYTES: i64 = 134217728
+pub const DEV_CANARY_DEFAULT_SAMPLE_BPS: i64 = 500
+
+pub struct DevCacheConfig {
+    pub compile_feature_enabled: bool
+    pub runtime_mode: i64
+    pub max_disk_bytes: i64
+    pub hot_ring_bytes: i64
+    pub canary_sample_bps: i64
+    pub active_view_window: i64
+}
+
+pub fn dev_str_eq(a: String, b: String) -> bool {
+    return a == b
+}
+
+pub fn dev_parse_mode_token(token: String) -> Result[i64, String] {
+    if dev_str_eq(token, "") || dev_str_eq(token, "off") || dev_str_eq(token, "0") || dev_str_eq(token, "false") {
+        return Ok(DEV_MODE_OFF)
+    }
+    if dev_str_eq(token, "fast") {
+        return Ok(DEV_MODE_FAST)
+    }
+    if dev_str_eq(token, "lean-disk") || dev_str_eq(token, "1") || dev_str_eq(token, "true") || dev_str_eq(token, "on") {
+        return Ok(DEV_MODE_LEAN_DISK)
+    }
+    if dev_str_eq(token, "canary") {
+        return Ok(DEV_MODE_CANARY)
+    }
+    return Err("invalid --compiler-dev mode (expected off|fast|lean-disk|canary)")
+}
+
+// Resolve effective compiler-dev configuration.
+// CRITICAL ZERO-OVERHEAD CONTRACT:
+// When `compile_feature_enabled` is false (official release distribution),
+// all compiler-self-introspection paths fold statically to `DEV_MODE_OFF`
+// regardless of runtime environment variables, and explicit CLI flags fail
+// closed with a clear diagnostic rather than silently misbehaving.
+pub fn dev_cache_resolve_config(
+    compile_feature_enabled: bool,
+    has_bare_cli_switch: bool,
+    cli_mode_arg: String,
+    env_mode_val: String,
+    configured_max_disk_bytes: i64
+) -> Result[DevCacheConfig, String] {
+    if !compile_feature_enabled {
+        if has_bare_cli_switch || !dev_str_eq(cli_mode_arg, "") {
+            return Err("compiler_dev_cache feature is compiled out in official release builds")
+        }
+        return Ok(DevCacheConfig {
+            compile_feature_enabled: false,
+            runtime_mode: DEV_MODE_OFF,
+            max_disk_bytes: 0,
+            hot_ring_bytes: 0,
+            canary_sample_bps: 0,
+            active_view_window: 0,
+        })
+    }
+
+    let mut mode = DEV_MODE_OFF
+    if !dev_str_eq(cli_mode_arg, "") {
+        mode = try dev_parse_mode_token(cli_mode_arg)
+    } else if has_bare_cli_switch {
+        mode = DEV_MODE_LEAN_DISK
+    } else if !dev_str_eq(env_mode_val, "") {
+        mode = try dev_parse_mode_token(env_mode_val)
+    }
+
+    if mode == DEV_MODE_OFF {
+        return Ok(DevCacheConfig {
+            compile_feature_enabled: true,
+            runtime_mode: DEV_MODE_OFF,
+            max_disk_bytes: 0,
+            hot_ring_bytes: 0,
+            canary_sample_bps: 0,
+            active_view_window: 0,
+        })
+    }
+
+    let mut quota = configured_max_disk_bytes
+    if quota == 0 {
+        quota = DEV_DEFAULT_MAX_DISK_BYTES
+    }
+    if quota < DEV_MIN_MAX_DISK_BYTES {
+        return Err("KOVA_DEV_CACHE_MAX_BYTES below 64 MiB minimum safety bound")
+    }
+
+    let hot_ring = if mode == DEV_MODE_LEAN_DISK || mode == DEV_MODE_CANARY {
+        DEV_HOT_RING_DEFAULT_BYTES
+    } else {
+        0
+    }
+    let sample_bps = if mode == DEV_MODE_CANARY {
+        DEV_CANARY_DEFAULT_SAMPLE_BPS
+    } else {
+        0
+    }
+
+    return Ok(DevCacheConfig {
+        compile_feature_enabled: true,
+        runtime_mode: mode,
+        max_disk_bytes: quota,
+        hot_ring_bytes: hot_ring,
+        canary_sample_bps: sample_bps,
+        active_view_window: 2,
+    })
+}
+
+@no_suspend
+pub fn dev_cache_is_zero_overhead_bypass(cfg: DevCacheConfig) -> bool {
+    if !cfg.compile_feature_enabled {
+        return true
+    }
+    return cfg.runtime_mode == DEV_MODE_OFF
+}
+
+@no_suspend
+pub fn dev_cache_enables_micro_fingerprints(cfg: DevCacheConfig) -> bool {
+    return cfg.compile_feature_enabled && cfg.runtime_mode != DEV_MODE_OFF
+}
+
+@no_suspend
+pub fn dev_cache_enables_lean_disk(cfg: DevCacheConfig) -> bool {
+    return cfg.compile_feature_enabled && (cfg.runtime_mode == DEV_MODE_LEAN_DISK || cfg.runtime_mode == DEV_MODE_CANARY)
+}
+
+@no_suspend
+pub fn dev_cache_enables_shadow_canary(cfg: DevCacheConfig) -> bool {
+    return cfg.compile_feature_enabled && cfg.runtime_mode == DEV_MODE_CANARY && cfg.canary_sample_bps > 0
+}
+
+// Fast-path 64-bit mixer for normal user builds: binds only static ToolchainIdentity
+// without allocating or consulting any PassDigest[5] or .kview structures.
+@no_suspend
+pub fn dev_cache_mix_fast_action_key(
+    source_digest: i64,
+    deps_contract_digest: i64,
+    flags_digest: i64,
+    static_toolchain_digest: i64
+) -> i64 {
+    let p1: i64 = 1099511628211
+    let mut h: i64 = 1469598103934665603
+    h = (h ^ source_digest).wrapping_mul(p1)
+    h = (h ^ deps_contract_digest).wrapping_mul(p1)
+    h = (h ^ flags_digest).wrapping_mul(p1)
+    h = (h ^ static_toolchain_digest).wrapping_mul(p1)
+    return h
+}

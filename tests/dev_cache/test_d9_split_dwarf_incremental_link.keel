@@ -1,0 +1,103 @@
+//! D9 (KOV-923): Pure Kovar Test Suite for Split DWARF Lazy Materialization,
+//! Debug In-Place Hot-Patch Linking, and LLVM 23 ThinLTO Single-Pool Cache Bridge.
+
+package dev_cache
+
+import lean_disk_gc
+import lazy_dwarf_link
+import std.collections.{Vec}
+
+@test("d9_split_dwarf_zero_drift_on_line_shift_and_over_70pct_savings")
+fn d9_split_dwarf_zero_drift_on_line_shift_and_over_70pct_savings() {
+    let cas_hi = Vec[i64].new()
+    defer cas_hi.destroy()
+    let cas_lo = Vec[i64].new()
+    defer cas_lo.destroy()
+
+    // Normal lean-disk debug iteration with 180 span entries
+    let p_v0 = plan_split_dwarf_object(true, false, 0x11223344, 0x55667788, 2048, 180, cas_hi, cas_lo)
+    // Insert blank lines / shift source locations (`span_sidecar_entries` changes 180 -> 210, LogicBlob invariant)
+    let p_v1 = plan_split_dwarf_object(true, false, 0x11223344, 0x55667788, 2048, 210, cas_hi, cas_lo)
+
+    assert_eq(p_v0.skeleton_digest, p_v1.skeleton_digest)
+    assert_eq(p_v0.dwo_id64, p_v1.dwo_id64)
+    assert_eq(p_v0.lazy_dwo_bytes_written, 0)
+    assert_eq(p_v1.lazy_dwo_bytes_written, 0)
+    assert_msg(!p_v0.dwo_materialized, "normal build skips .dwo write")
+
+    // Verify >= 70% disk reduction (`obj_skeleton_bytes <= 30% * embedded_baseline_bytes`)
+    assert_msg(p_v0.obj_skeleton_bytes * 100 <= p_v0.embedded_baseline_bytes * 30, "saves >= 70% debug disk bytes")
+
+    // On-demand crash/LLDB materialization synthesizes `.dwo` into FastCDC single-pool CAS
+    let p_mat = plan_split_dwarf_object(true, true, 0x11223344, 0x55667788, 2048, 210, cas_hi, cas_lo)
+    assert_msg(p_mat.dwo_materialized, "on-demand materializes .dwo")
+    assert_msg(p_mat.lazy_dwo_bytes_written > 0, "chunks ingested into CAS")
+}
+
+@test("d9_debug_hot_patch_link_under_128kib_and_safe_fallback")
+fn d9_debug_hot_patch_link_under_128kib_and_safe_fallback() {
+    // Single-module edit (6 KiB new code) on a 26 MiB keelc debug binary -> 12 KiB delta (< 128 KiB!)
+    let req_ok = HotPatchLinkRequest {
+        is_debug_self_host: true,
+        abi_layout_changed: false,
+        changed_module_count: 1,
+        max_patchable_modules: 4,
+        changed_code_bytes: 6144,
+        patch_arena_free_bytes: 1048576,
+        full_binary_bytes: 27262976,
+    }
+    let out_ok = plan_debug_hot_patch_link(req_ok)
+    assert_eq(out_ok.link_mode, LINK_MODE_IN_PLACE_HOT_PATCH)
+    assert_eq(out_ok.physical_bytes_written, 12288)
+    assert_msg(out_ok.physical_bytes_written < 131072, "hot-patch delta < 128 KiB")
+
+    // Struct ABI layout change or exhausted patch arena falls back safely to deterministic full relink
+    let req_abi = HotPatchLinkRequest {
+        is_debug_self_host: true,
+        abi_layout_changed: true,
+        changed_module_count: 1,
+        max_patchable_modules: 4,
+        changed_code_bytes: 4096,
+        patch_arena_free_bytes: 1048576,
+        full_binary_bytes: 27262976,
+    }
+    let out_abi = plan_debug_hot_patch_link(req_abi)
+    assert_eq(out_abi.link_mode, LINK_MODE_FULL_RELINK)
+    assert_eq(out_abi.physical_bytes_written, 27262976)
+}
+
+@test("d9_llvm23_thinlto_import_key_order_invariance_and_quota_governance")
+fn d9_llvm23_thinlto_import_key_order_invariance_and_quota_governance() {
+    let imp_a = Vec[ThinLtoImportedSymbol].new()
+    defer imp_a.destroy()
+    imp_a.push(ThinLtoImportedSymbol { callee_pkg_hash64: 10, callee_sym_hash64: 200, summary_flags_hash64: 7 })
+    imp_a.push(ThinLtoImportedSymbol { callee_pkg_hash64: 10, callee_sym_hash64: 100, summary_flags_hash64: 5 })
+
+    let imp_b = Vec[ThinLtoImportedSymbol].new()
+    defer imp_b.destroy()
+    imp_b.push(ThinLtoImportedSymbol { callee_pkg_hash64: 10, callee_sym_hash64: 100, summary_flags_hash64: 5 })
+    imp_b.push(ThinLtoImportedSymbol { callee_pkg_hash64: 10, callee_sym_hash64: 200, summary_flags_hash64: 7 })
+
+    let k_a = compute_thinlto_import_micro_key(111, 222, 3, 999, imp_a)
+    let k_b = compute_thinlto_import_micro_key(111, 222, 3, 999, imp_b)
+    assert_eq(k_a, k_b)
+
+    // Registering ThinLTO objects over quota evicts cold unpinned chunks to stay <= hard_quota_bytes
+    let pool = Vec[StoredChunkMeta].new()
+    defer pool.destroy()
+    pool.push(StoredChunkMeta {
+        chunk_id: 1,
+        size_bytes: 800000,
+        recompute_us: 5000,
+        hit_count: 1,
+        gdsf_clock: 0,
+        active_lease_readers: 0,
+        pinned_by_active_kview: false,
+        is_stage1_transient: false,
+        retired: false,
+    })
+    let gc = register_thinlto_cached_chunk(pool, 2, 600000, 40000, true, 1000000)
+    assert_eq(gc.status, GC_STATUS_OK)
+    assert_msg(gc.bytes_after <= 1000000, "ThinLTO cache governed by unified quota")
+    assert_eq(gc.evicted_chunk_count, 1)
+}

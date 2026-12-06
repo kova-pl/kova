@@ -1,0 +1,198 @@
+//! D5 (KOV-919): Extreme Lean-Disk Storage Engine.
+//! - Recompute-cost asymmetric persistence (`< 3 ms` Native Debug `.o` stays in `128 MiB` hot ring)
+//! - Self-hosting `Stage-1` transient `memfd` / scratch evaporation upon `Stage-2` parity
+//! - Copy-on-Write (`clonefile` / `FICLONE`) materialization selection
+//! - Lease-safe `2 GiB` hard-quota sliding-window GDSF garbage collector (`N=2` `.kview` roots).
+
+package dev_cache
+
+import std.collections.{Vec}
+
+pub const ARTIFACT_LOGIC_BLOB: i64 = 1
+pub const ARTIFACT_COMPTIME_CLOSURE: i64 = 2
+pub const ARTIFACT_LLVM23_REL_OBJ: i64 = 3
+pub const ARTIFACT_NATIVE_DBG_OBJ: i64 = 4
+pub const ARTIFACT_STAGE1_BOOTSTRAP_TMP: i64 = 5
+
+pub const ROUTE_PERSIST_GLOBAL_CAS: i64 = 10
+pub const ROUTE_EPHEMERAL_HOT_RING: i64 = 11
+pub const ROUTE_STAGE1_MEMFD_TRANSIENT: i64 = 12
+
+pub const MAT_COW_REFLINK: i64 = 20
+pub const MAT_READONLY_COPY_FALLBACK: i64 = 21
+
+pub const GC_STATUS_OK: i64 = 0
+pub const GC_STATUS_BUDGET_EXCEEDED_ACTIVE_ROOTS: i64 = 1
+
+pub struct StoredChunkMeta {
+    pub chunk_id: i64
+    pub size_bytes: i64
+    pub recompute_us: i64
+    pub hit_count: i64
+    pub gdsf_clock: i64
+    pub active_lease_readers: i64
+    pub pinned_by_active_kview: bool
+    pub is_stage1_transient: bool
+    pub retired: bool
+}
+
+pub struct GcSweepResult {
+    pub status: i64
+    pub bytes_before: i64
+    pub bytes_after: i64
+    pub evicted_chunk_count: i64
+    pub stage1_evaporated_bytes: i64
+}
+
+// Decide whether an artifact belongs on persistent SSD CAS, bounded 128 MiB RAM hot ring,
+// or transient Stage-1 bootstrap memory.
+@no_suspend
+pub fn decide_lean_disk_persistence(
+    lean_disk_enabled: bool,
+    artifact_kind: i64,
+    recompute_us: i64
+) -> i64 {
+    if artifact_kind == ARTIFACT_STAGE1_BOOTSTRAP_TMP {
+        return ROUTE_STAGE1_MEMFD_TRANSIENT
+    }
+    if !lean_disk_enabled {
+        return ROUTE_PERSIST_GLOBAL_CAS
+    }
+    if artifact_kind == ARTIFACT_NATIVE_DBG_OBJ {
+        // Native Kovar x86_64/AArch64 Debug backend regenerates modules in ~0.5..2 ms (< 3000 us).
+        // Keeping historical Debug `.o` off persistent SSD eliminates the #1 disk space consumer!
+        if recompute_us < 3000 {
+            return ROUTE_EPHEMERAL_HOT_RING
+        }
+    }
+    return ROUTE_PERSIST_GLOBAL_CAS
+}
+
+@no_suspend
+pub fn select_cow_materialization_mode(
+    host_supports_apfs_clonefile: bool,
+    host_supports_linux_ficlone: bool
+) -> i64 {
+    if host_supports_apfs_clonefile || host_supports_linux_ficlone {
+        return MAT_COW_REFLINK
+    }
+    return MAT_READONLY_COPY_FALLBACK
+}
+
+// Fixed-point GDSF priority score: `gdsf_clock + (hit_count * recompute_us * 1024) / max(1, size_bytes)`.
+@no_suspend
+pub fn compute_chunk_gdsf_score(c: StoredChunkMeta) -> i64 {
+    let denom = if c.size_bytes > 0 { c.size_bytes } else { 1 }
+    let numer = c.hit_count.wrapping_mul(c.recompute_us).wrapping_mul(1024)
+    return c.gdsf_clock.wrapping_add(numer / denom)
+}
+
+// Evaporate 100% of `Stage-1` transient self-hosting chunks once `Stage-2` determinism check succeeds.
+pub fn evaporate_stage1_transients_on_parity(
+    chunks: Vec[StoredChunkMeta],
+    stage1_seed_digest: i64,
+    stage2_verify_digest: i64
+) -> Result[i64, String] {
+    if stage1_seed_digest != stage2_verify_digest {
+        return Err("self-hosting Stage-1 vs Stage-2 determinism mismatch; retaining transients for forensics")
+    }
+    let mut freed_bytes: i64 = 0
+    let mut i: i64 = 0
+    while i < chunks.len() {
+        let cur = chunks.index_get(i)
+        if !cur.retired && cur.is_stage1_transient && cur.active_lease_readers == 0 {
+            freed_bytes += cur.size_bytes
+            chunks.set(i, StoredChunkMeta {
+                chunk_id: cur.chunk_id,
+                size_bytes: cur.size_bytes,
+                recompute_us: cur.recompute_us,
+                hit_count: cur.hit_count,
+                gdsf_clock: cur.gdsf_clock,
+                active_lease_readers: 0,
+                pinned_by_active_kview: false,
+                is_stage1_transient: true,
+                retired: true,
+            })
+        }
+        i += 1
+    }
+    return Ok(freed_bytes)
+}
+
+// Lease-safe sliding-window GDSF Garbage Collector enforcing `hard_quota_bytes` (default 2 GiB).
+// NEVER retires any chunk with `active_lease_readers > 0` or `pinned_by_active_kview == true`.
+pub fn run_lease_safe_gdsf_gc(
+    chunks: Vec[StoredChunkMeta],
+    hard_quota_bytes: i64
+) -> GcSweepResult {
+    let mut total_before: i64 = 0
+    let candidate_indices = Vec[i64].new()
+    defer candidate_indices.destroy()
+
+    let mut i: i64 = 0
+    while i < chunks.len() {
+        let c = chunks.index_get(i)
+        if !c.retired {
+            total_before += c.size_bytes
+            if c.active_lease_readers == 0 && !c.pinned_by_active_kview {
+                candidate_indices.push(i)
+            }
+        }
+        i += 1
+    }
+
+    if total_before <= hard_quota_bytes {
+        return GcSweepResult {
+            status: GC_STATUS_OK,
+            bytes_before: total_before,
+            bytes_after: total_before,
+            evicted_chunk_count: 0,
+            stage1_evaporated_bytes: 0,
+        }
+    }
+
+    candidate_indices.sort_by(|ia: i64, ib: i64| {
+        let sa = compute_chunk_gdsf_score(chunks.index_get(ia))
+        let sb = compute_chunk_gdsf_score(chunks.index_get(ib))
+        if sa != sb {
+            return sa < sb
+        }
+        return chunks.index_get(ia).chunk_id < chunks.index_get(ib).chunk_id
+    })
+
+    let mut cur_bytes = total_before
+    let mut evicted_count: i64 = 0
+    let mut k: i64 = 0
+    while k < candidate_indices.len() && cur_bytes > hard_quota_bytes {
+        let slot = candidate_indices.index_get(k)
+        let victim = chunks.index_get(slot)
+        cur_bytes -= victim.size_bytes
+        evicted_count += 1
+        chunks.set(slot, StoredChunkMeta {
+            chunk_id: victim.chunk_id,
+            size_bytes: victim.size_bytes,
+            recompute_us: victim.recompute_us,
+            hit_count: victim.hit_count,
+            gdsf_clock: victim.gdsf_clock,
+            active_lease_readers: victim.active_lease_readers,
+            pinned_by_active_kview: victim.pinned_by_active_kview,
+            is_stage1_transient: victim.is_stage1_transient,
+            retired: true,
+        })
+        k += 1
+    }
+
+    let final_status = if cur_bytes <= hard_quota_bytes {
+        GC_STATUS_OK
+    } else {
+        GC_STATUS_BUDGET_EXCEEDED_ACTIVE_ROOTS
+    }
+
+    return GcSweepResult {
+        status: final_status,
+        bytes_before: total_before,
+        bytes_after: cur_bytes,
+        evicted_chunk_count: evicted_count,
+        stage1_evaporated_bytes: 0,
+    }
+}
