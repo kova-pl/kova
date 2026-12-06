@@ -1,7 +1,7 @@
 # DWU `w1-016` Acceptance Tests
 
 These tests cover the deterministic multi-package documentation site model for
-Kovar packages and `*.kova` modules.
+Kova packages and `*.kova` modules.
 
 Run them from any directory:
 

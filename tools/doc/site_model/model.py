@@ -1,4 +1,4 @@
-"""Immutable input and output records for the Kovar documentation site model."""
+"""Immutable input and output records for the Kova documentation site model."""
 
 from __future__ import annotations
 
@@ -6,8 +6,8 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Sequence
 
 
-SITE_SCHEMA = "kovar.doc.site.v1"
-SEARCH_SCHEMA = "kovar.doc.search.v1"
+SITE_SCHEMA = "kova.doc.site.v1"
+SEARCH_SCHEMA = "kova.doc.search.v1"
 
 
 class InvalidSiteInput(ValueError):
@@ -96,7 +96,7 @@ class Link:
 
 @dataclass(frozen=True)
 class Symbol:
-    """A documented Kovar declaration or declaration member."""
+    """A documented Kova declaration or declaration member."""
 
     name: str
     kind: str
@@ -195,7 +195,7 @@ class Module:
 
 @dataclass(frozen=True)
 class Package:
-    """A Kovar package and all modules included in the documentation site."""
+    """A Kova package and all modules included in the documentation site."""
 
     name: str
     title: str = ""
