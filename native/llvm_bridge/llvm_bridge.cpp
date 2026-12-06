@@ -913,6 +913,36 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
     });
 }
 
+Status keel_llvm_bridge_cgu_load_portable_bitcode(keel_llvm_bridge_cgu* cgu, const char* path, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (!cgu || !nonempty(path))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "bitcode load requires a CGU and an input path");
+        if (std::exchange(cgu->state, State::Finished) != State::Created)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "bitcode load requires an unloaded CGU");
+        if (cgu->machine->getTargetTriple().isWasm() ||
+            !cgu->machine->getTargetTriple().isArch64Bit() || !cgu->split_dwarf_name.empty())
+            return fail(error, KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET, "portable bitcode requires a native 64-bit CGU");
+        const auto buffer = llvm::MemoryBuffer::getFile(path);
+        if (!buffer)
+            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, buffer.getError().message());
+        auto parsed = llvm::parseBitcodeFile((*buffer)->getMemBufferRef(), cgu->context);
+        if (!parsed)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, llvm::toString(parsed.takeError()));
+        auto module = std::move(*parsed);
+        if (!module->getTargetTriple().str().empty() || !module->getDataLayoutStr().empty())
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "portable bitcode must omit its triple and data layout");
+        module->setTargetTriple(cgu->machine->getTargetTriple());
+        module->setDataLayout(cgu->machine->createDataLayout());
+        std::string message;
+        llvm::raw_string_ostream diagnostics(message);
+        if (llvm::verifyModule(*module, &diagnostics))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+        cgu->module = std::move(module);
+        cgu->state = State::Loaded;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
 Status keel_llvm_bridge_cgu_optimize(keel_llvm_bridge_cgu* cgu, uint32_t opt_level, Error* error) {
     return call_bridge(error, [&]() -> Status {
         constexpr llvm::OptimizationLevel levels[] = {

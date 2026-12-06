@@ -171,6 +171,10 @@ keel_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(
 keel_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
     keel_llvm_bridge_cgu *cgu, const char *ir, size_t ir_size,
     keel_llvm_bridge_error *error);
+/* Load bitcode with an empty triple and data layout into a native CGU.
+ * The caller must supply IR lowered for a portable 64-bit native ABI. */
+keel_llvm_bridge_status keel_llvm_bridge_cgu_load_portable_bitcode(
+    keel_llvm_bridge_cgu *cgu, const char *path, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_optimize(
     keel_llvm_bridge_cgu *cgu, uint32_t opt_level, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_run_coroutine_passes(
