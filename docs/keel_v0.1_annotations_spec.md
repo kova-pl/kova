@@ -1,6 +1,6 @@
-# Kovar 编译期注解体系与编译器提示生效机制深度规范（v0.1 基准 · v0.4.2 语法统一）
+# Kova 编译期注解体系与编译器提示生效机制深度规范（v0.1 基准 · v0.4.2 语法统一）
 
-本文定义 Kovar 编译期注解的附着、检查和生效规则。垂直堆叠、测试发现和 C ABI 拼写采用 v0.4.2 目标语法。兼容写法与 Stage-1 现状见 [RFC-0012](rfcs/0012-syntax-unification.md)。相关规则见[文法规范](keel_v0.1_grammar.md)、[语言规范](keel_v0.1_language_spec.md)、[标准库规范](keel_v0.1_stdlib_spec.md)和[模态内核规范](design/v1-modal-kernel.md)。
+本文定义 Kova 编译期注解的附着、检查和生效规则。垂直堆叠、测试发现和 C ABI 拼写采用 v0.4.2 目标语法。兼容写法与 Stage-1 现状见 [RFC-0012](rfcs/0012-syntax-unification.md)。相关规则见[文法规范](keel_v0.1_grammar.md)、[语言规范](keel_v0.1_language_spec.md)、[标准库规范](keel_v0.1_stdlib_spec.md)和[模态内核规范](design/v1-modal-kernel.md)。
 
 ## 1. 设计总纲：语法大一统与底层四层特权隔离
 
@@ -23,7 +23,7 @@
 2. 声明、字段、变体、具名函数类型等目标的注解写在对应节点之前。`@borrow` 若用于声明切片返回来源，附着在函数声明头。
 3. 语句注解紧贴目标语句，例如将 `@must_tail` 单独写在 `return` 前。`@likely(expr)` / `@unlikely(expr)` 是包裹布尔值的表达式提示，使用对应表达式语法。
 
-```keel
+```kova
 /// 计算总长。
 @pure
 @no_alloc
@@ -46,12 +46,12 @@ pub fn total(left: usize, right: usize) -> usize {
 
 ## 2. 编译器八阶段生效流水线：从源码到机器码的全链路时序
 
-一个注解之所以可靠，核心在于**它在编译器哪个阶段介入、依赖哪些前置事实、又向后续阶段交付什么已验证不变量**。Kovar 编译器按以下严格的八个阶段依次消费各层注解：
+一个注解之所以可靠，核心在于**它在编译器哪个阶段介入、依赖哪些前置事实、又向后续阶段交付什么已验证不变量**。Kova 编译器按以下严格的八个阶段依次消费各层注解：
 
 1. **阶段一：容错语法解析与目标种类初筛（Parse & Target Mask Check）**
    解析器将 `@name(...)` 构造为 AST 上的 `AttrNode` 列表并挂载至宿主节点。紧接着执行静态附着目标掩码核查：若将仅限函数的 `@inline(.always)` 贴在 `struct` 上，或将仅限类型的 `@repr(.c)` 贴在局部变量 `let` 上，立即产生稳定编号的语法目标错误并丢弃该非法属性，防止污染后续分析。
 2. **阶段二：声明级条件裁剪与预览特性门禁（`@cfg` Pruning & `@preview` Gate）**
-   在建立包级符号表之前，编译器优先求值模块与顶层声明上的 `@cfg(...)`（仅允许引用目标三元组固定集合：`target_os`、`target_arch`、`target_abi`、`target_endian`、`pointer_width`，刻意不允许在此处引用随意环境变量以保障构建确定性）。条件为假的平台专属底层声明在此阶段从当前目标符号图中剥离（关于普通业务开关使用 `if build_cfg.xxx` 做双分支全检的分工见第 3.3 节）。同时核查所有触碰 `@preview("feature_x")` 符号的导入与调用是否在当前包的 `keel.mod` 显式开启该预览门禁。
+   在建立包级符号表之前，编译器优先求值模块与顶层声明上的 `@cfg(...)`（仅允许引用目标三元组固定集合：`target_os`、`target_arch`、`target_abi`、`target_endian`、`pointer_width`，刻意不允许在此处引用随意环境变量以保障构建确定性）。条件为假的平台专属底层声明在此阶段从当前目标符号图中剥离（关于普通业务开关使用 `if build_cfg.xxx` 做双分支全检的分工见第 3.3 节）。同时核查所有触碰 `@preview("feature_x")` 符号的导入与调用是否在当前包的 `mod.kova` 显式开启该预览门禁。
 3. **阶段三：注解实参类型求解与常量实例化（Typed Annotation Evaluation）**
    对所有保留下来的注解，编译器在名称解析表中查找对应的注解声明（Tier 0–2 映射到内置 `std.core.intrinsics` 原型，Tier 3 映射到用户导入的 `@annotation` 纯值 `struct`）。编译器将 `@validate(min: 1, max: 100)` **直接当作一次结构体字面量构造并在编译期 VM 中求值为不可变常量值**。拼错字段名（如 `maximun: 100`）、传入非常量表达式或类型不匹配在此阶段直接按普通结构体构造错误精准报错，IDE 也因此天然具备注解括号内的参数补全与悬浮文档能力。
 4. **阶段四：类型性质不动点求解与物理内存布局冻结（Type Properties & Layout Freezing）**
@@ -88,7 +88,7 @@ pub fn total(left: usize, right: usize) -> usize {
 
 * **`@unique`（方案 A 独占资源/守卫标记）**：配合 [主语言规范 §3.7](keel_v0.1_language_spec.md#37-%E6%96%B9%E6%A1%88-a-%E5%86%85%E5%AD%98%E4%B8%8E%E6%89%80%E6%9C%89%E6%9D%83%E6%94%B6%E6%95%9B%E4%BF%AE%E8%AE%A2v011-%E6%89%B9%E5%87%86%E5%9F%BA%E7%BA%BF)，`@unique` 标记需要显式 `move` 转移所有权的独占资源与作用域守卫（如 `MemManager` 栈守卫、`File`、`TcpStream`、`LockGuard`）；未标 `@unique` 的普通 `struct` 默认按纯值语义流转（末次使用自动降级为零拷贝移动），`@view` / `@borrow` 则收窄至 `@no_alloc` 零拷贝解析路径。
 * **`@mgr_accepts(Order, OrderLine)`**：附着于自定义 `MemManager` 结构体上，阶段五自动为该管理器生成 `comptime fn accepts[T]() -> bool` 特化判定表。当业务代码在 `with (mem: order_pool)` 作用域或通过目标归属推断向 `order_pool` 执行 `new OtherType { ... }` 时，阶段六静态调用 `OrderPool.accepts[OtherType]()`，返回 `false` 则直接拒绝编译，实现零运行期开销的专池专用隔离。
-* **`@mgr_policy(...)`**：附着于 `package` 或 `keel.mod` 架构策略中（例如 `@mgr_policy(lifetime: GlobalCache > ConnSession > ReqArena, isolate_tenant: true)`）。编译器阶段六在 TIR 上为每个受管引用打上静态角色标签集 `RoleSet`，沿字段赋值 `a.f = b`、容器写入与函数返回值求传递闭包。一旦检测到高存活等级角色持有低存活等级角色的 `may-hold` 边（如 `GlobalCache` 持有 `ReqArena` 引用），立即阻断编译，输出完整赋值路径并提示使用 `cache_mgr.copy_from(req_obj)`。
+* **`@mgr_policy(...)`**：附着于 `package` 或 `mod.kova` 架构策略中（例如 `@mgr_policy(lifetime: GlobalCache > ConnSession > ReqArena, isolate_tenant: true)`）。编译器阶段六在 TIR 上为每个受管引用打上静态角色标签集 `RoleSet`，沿字段赋值 `a.f = b`、容器写入与函数返回值求传递闭包。一旦检测到高存活等级角色持有低存活等级角色的 `may-hold` 边（如 `GlobalCache` 持有 `ReqArena` 引用），立即阻断编译，输出完整赋值路径并提示使用 `cache_mgr.copy_from(req_obj)`。
 
 ### 3.2 副作用、挂起极性与实时路径组：`@pure`、`@no_alloc` 与 `@no_suspend`
 
@@ -103,10 +103,10 @@ pub fn total(left: usize, right: usize) -> usize {
 | 读取 `context.clock` / `rng` / `io` / `deadline` / `trace` / `Key[T]` | 允许 | **编译报错**（破坏确定性纯度） | **允许（如读取单调钟或向预分配缓冲写套接字）** | **编译报错** |
 | 调用未标注对应契约的 `dyn Trait` 方法或 `extern "C"` 函数 | 允许 | **编译报错**（除非 Trait 方法自身声明 `@pure`） | **编译报错（除非声明 @no_alloc）** | **编译报错** |
 
-**`@no_suspend`**（禁止挂起效果门禁，关联 [Issue #6](https://github.com/jihuayu/keel/issues/6) 与 [Issue #15](https://github.com/jihuayu/keel/issues/15)）：Kovar 采用**真正无染色的默认可挂起并发**——普通函数、Trait 方法与闭包默认允许挂起，无需满屏标注 `@may_suspend`；而对于持锁临界区、C FFI 回调、`@pure` 函数（`@pure` 自动蕴含 `@no_suspend`）、`ErrorManager.decide` 及实时路径，必须显式标注 **`@no_suspend`**，由编译器静态验证其调用闭包内绝不触碰任何挂起操作。编译器沿调用图推导的 `may_suspend: bool` 写入 `.sema.json` 遥测摘要（供栈检查消除、LSP 提示与 AI 内省使用，不污染跨包 `.bmeta` Early Cutoff）。
+**`@no_suspend`**（禁止挂起效果门禁，关联 [Issue #6](https://github.com/kova-pl/kova/issues/6) 与 [Issue #15](https://github.com/kova-pl/kova/issues/15)）：Kova 采用**真正无染色的默认可挂起并发**——普通函数、Trait 方法与闭包默认允许挂起，无需满屏标注 `@may_suspend`；而对于持锁临界区、C FFI 回调、`@pure` 函数（`@pure` 自动蕴含 `@no_suspend`）、`ErrorManager.decide` 及实时路径，必须显式标注 **`@no_suspend`**，由编译器静态验证其调用闭包内绝不触碰任何挂起操作。编译器沿调用图推导的 `may_suspend: bool` 写入 `.sema.json` 遥测摘要（供栈检查消除、LSP 提示与 AI 内省使用，不污染跨包 `.bmeta` Early Cutoff）。
 
-**`@effects_of(f)`（v1.0 新增：头部高阶效应多态，解决效应多态爆炸）**：高阶组合子（如 `slice.map`、`iter.filter`、`db.in_tx`）自身并不引入额外副作用，其纯度、零分配与非挂起属性完全取决于传入闭包 `f`。Kovar 不引入晦涩的效应行多态（Row Polymorphism）类型变量，而是提供零心智负担的头部内建注解 **`@effects_of(f)`**（或 `@effects_of(f, g)` 表示并集）：
-```keel
+**`@effects_of(f)`（v1.0 新增：头部高阶效应多态，解决效应多态爆炸）**：高阶组合子（如 `slice.map`、`iter.filter`、`db.in_tx`）自身并不引入额外副作用，其纯度、零分配与非挂起属性完全取决于传入闭包 `f`。Kova 不引入晦涩的效应行多态（Row Polymorphism）类型变量，而是提供零心智负担的头部内建注解 **`@effects_of(f)`**（或 `@effects_of(f, g)` 表示并集）：
+```kova
 @effects_of(f)
 pub fn map[T, U](xs: []T, out: []mut U, f: fn(T) -> U) -> void { ... }
 ```
@@ -116,7 +116,7 @@ pub fn map[T, U](xs: []T, out: []mut U, f: fn(T) -> U) -> void { ... }
 ### 3.3 条件编译、门禁与测试发现
 
 * **`@cfg` 与 `if build_cfg.xxx` 的严格职责切分**：
-  在传统 C `#ifdef` 或 Rust `#[cfg(...)]` 中，未激活的特性分支完全跳过类型检查，导致开启某特性标志时经常大面积编译失败。因此 Kovar 规定：**凡跨平台通用的业务开关（如 `enable_metrics`、`max_batch`）一律使用 `if build_cfg.enable_metrics { ... }` 普通条件语句**，两侧代码均接受完整的名称解析与类型检查，在后端常量折叠时零开销裁剪死分支；**`@cfg(...)` 仅限用于绑定不同操作系统/CPU 架构下符号本身不存在的底层声明**（例如 `@cfg(target_os: "linux") fn setup_io_uring(...)` 与 `@cfg(target_os: "macos") fn setup_kqueue(...)`），且各平台同名导出模块由 CI 统一核验公共 `.bmeta` 签名完全一致。
+  在传统 C `#ifdef` 或 Rust `#[cfg(...)]` 中，未激活的特性分支完全跳过类型检查，导致开启某特性标志时经常大面积编译失败。因此 Kova 规定：**凡跨平台通用的业务开关（如 `enable_metrics`、`max_batch`）一律使用 `if build_cfg.enable_metrics { ... }` 普通条件语句**，两侧代码均接受完整的名称解析与类型检查，在后端常量折叠时零开销裁剪死分支；**`@cfg(...)` 仅限用于绑定不同操作系统/CPU 架构下符号本身不存在的底层声明**（例如 `@cfg(target_os: "linux") fn setup_io_uring(...)` 与 `@cfg(target_os: "macos") fn setup_kqueue(...)`），且各平台同名导出模块由 CI 统一核验公共 `.bmeta` 签名完全一致。
 * **`@test`、`@fuzz`、`@bench`**　测试宿主从普通命名 `fn` 上的注解发现用例。签名可显式返回 `Result` 并接受宿主支持的注入参数。迁移保留展示名和发现 ID。测试隔离、超时和仿真由宿主配置，签名示例见[语言规范附录 A.8](keel_v0.1_language_spec.md#a8-测试模糊测试基准与确定性仿真keel-test)。
 * **`@doctest`**　配置文档示例，例如 `@doctest(compile_fail: "E0302")`。生产构建识别这些来源，跳过测试专用的体检查、编译期执行与代码生成。
 
@@ -126,17 +126,17 @@ pub fn map[T, U](xs: []T, out: []mut U, f: fn(T) -> U) -> void { ... }
 
 ### 4.1 物理内存布局与缓存行对齐组：@repr(...) 与 @align(N)
 
-参考 [Rust Reference: Type Layout](https://doc.rust-lang.org/reference/type-layout.html) 经验并适配 Kovar 的受管对象模型，`@repr` 支持五种精确布局模式：
+参考 [Rust Reference: Type Layout](https://doc.rust-lang.org/reference/type-layout.html) 经验并适配 Kova 的受管对象模型，`@repr` 支持五种精确布局模式：
 
-1. **默认布局（`@repr(.keel)`，省略时的默认值）**：
+1. **默认布局（`@repr(.kova)`，省略时的默认值）**：
    * 编译器按字段对齐字节数降序自动重排字段顺序（例如将 `struct { a: u8, b: u64, c: u8 }` 自动重排为 `{ b: u64, a: u8, c: u8 }`，结构体大小从 24 字节压缩至 16 字节！）。
    * 自动挖掘非零位模式（Niche Bits）：受管引用、`Handle[T]`、`bool`（有效值仅 0/1）与枚举判别式自动向外部 `Option[T]` 贡献空位编码，使 `sizeof(Option[Order]) == sizeof(Order) == 8`。
 2. **C ABI 兼容布局（`@repr(.c)`）**：
    * 严格锁定源码声明字段顺序，按目标平台 C ABI 规则插入对齐填充字节（Padding），禁止字段重排。
-   * **安全静态门禁**：若 `@repr(.c)` 结构体内部直接包含了布局未对 C 公开的默认 `.keel` 复合类型或带捕获闭包，编译器直接报错（除非该字段是通过明确宽度的句柄或同为 `@repr(.c)` 的类型表达），从源头杜绝跨语言 FFI 内存错位踩踏。
+   * **安全静态门禁**：若 `@repr(.c)` 结构体内部直接包含了布局未对 C 公开的默认 `.kova` 复合类型或带捕获闭包，编译器直接报错（除非该字段是通过明确宽度的句柄或同为 `@repr(.c)` 的类型表达），从源头杜绝跨语言 FFI 内存错位踩踏。
 3. **紧凑无填充布局（`@repr(.packed)` 或 `@repr(.packed(N))`）**：
    * 用于二进制网络报文头或磁盘页头直接映射，强制将字段最大对齐降至 `1`（或 `N`），消除中间填充字节。
-   * **防硬件未对齐 Trap 与防 LLVM UB 关键机制**：在 x86 SIMD 或严格对齐架构（部分 ARM/RISC-V 指令）下，对未对齐地址解引用指针会触发硬件异常，且在 LLVM IR 中向默认对齐指针传入未对齐地址属于立即引发错误优化的未定义行为（UB）。因此，**Kovar 编译器静态禁止对 `@repr(.packed)` 结构体的非字节对齐字段建立借用引用或可变传递**；直接字段读写（如 `let v = hdr.seq_num`）由后端自动降级发射带 `align 1` 标记的 `load` / `store` 指令，安全且零心智负担。
+   * **防硬件未对齐 Trap 与防 LLVM UB 关键机制**：在 x86 SIMD 或严格对齐架构（部分 ARM/RISC-V 指令）下，对未对齐地址解引用指针会触发硬件异常，且在 LLVM IR 中向默认对齐指针传入未对齐地址属于立即引发错误优化的未定义行为（UB）。因此，**Kova 编译器静态禁止对 `@repr(.packed)` 结构体的非字节对齐字段建立借用引用或可变传递**；直接字段读写（如 `let v = hdr.seq_num`）由后端自动降级发射带 `align 1` 标记的 `load` / `store` 指令，安全且零心智负担。
 4. **单字段透明包装布局（`@repr(.transparent)`）**：
    * 仅允许附着在恰好包含**唯一一个非零大小字段**（允许附带零大小幻影类型标记）的普通 `struct` 上（如 `@repr(.transparent) pub struct TenantId { raw: u64 }`）。
    * 编译器保证 `TenantId` 在内存布局、对齐、空位编码及**函数调用寄存器传参 ABI** 上与底层 `u64` 100% 物理等价，实现强类型领域建模（Newtype Pattern）的绝对零运行期开销。
@@ -180,9 +180,9 @@ struct CoreCounterShard {
 
 ### 4.4 MVS 访问契约到 LLVM IR 别名属性的防 UB 精确发射规则
 
-主规范第 7.3 节特别警示："LLVM 属性的准确含义以官方语义为准，不能由 MVS 标签直接推出"。Kovar 后端严格按以下真值表将参数契约与类型标志组合降级为 [LLVM 参数属性](https://llvm.org/docs/LangRef.html#parameter-attributes)，既充分释放优化潜力，又彻底杜绝误编译（Miscompilation UB）：
+主规范第 7.3 节特别警示："LLVM 属性的准确含义以官方语义为准，不能由 MVS 标签直接推出"。Kova 后端严格按以下真值表将参数契约与类型标志组合降级为 [LLVM 参数属性](https://llvm.org/docs/LangRef.html#parameter-attributes)，既充分释放优化潜力，又彻底杜绝误编译（Miscompilation UB）：
 
-| Kovar 源码参数形式 | 类型性质前提 | 发射的 LLVM IR 指针属性（当 ABI 采用地址传递时） | 安全性证明与边界说明 |
+| Kova 源码参数形式 | 类型性质前提 | 发射的 LLVM IR 指针属性（当 ABI 采用地址传递时） | 安全性证明与边界说明 |
 | :---- | :---- | :---- | :---- |
 | **`x: T`（默认只读借用）** | 经语义与效应分析证明 `T` 不含内部可变原语（`!CONTAINS_INTERIOR_MUT`）且无逃逸写别名 | `readonly nocapture noundef nonnull align(A)` | 仅在后端证明调用期间不存在通过任何别名的写入时方可发射 `readonly`（LLVM 属性按 LLVM 自身语义证明，而非仅凭源码 MVS 标签直接推出） |
 | **`x: T`（默认只读借用）** | `T` 内部含 `Mutex` / `Atomic*` 等内部可变同步原语 | `nocapture noundef nonnull align(A)`（**严禁发射 `readonly`！**） | 即使源码签名为只读借用，底层同步原语仍会通过合法并发协议修改内部锁字或原子计数；若误标 `readonly` 将导致 LLVM 错误删掉锁状态读取 |
@@ -195,7 +195,7 @@ struct CoreCounterShard {
 
 [文法规范 §3.3](keel_v0.1_grammar.md#33-顶层类型trait实现与函数声明)定义 `extern "C" fn` 声明和定义的 ABI 拼写。C 回调类型同样使用 `extern "C" fn(...)`。目标语法接受小写 `"c"` 为短期告警别名。本分支 Stage-1 的 ABI 解析当前使用小写。旧草案的 `@extern(abi: .c)` 及其 `fast_leaf`、`max_stack`、`blocking` 参数属于历史设计。
 
-```keel
+```kova
 extern "C" fn compress_bound(size: usize) -> usize
 
 @export(symbol: "increment")
@@ -204,7 +204,7 @@ pub extern "C" fn increment(value: u32) -> u32 {
 }
 ```
 
-外部 C 函数可能需要原生系统栈，阻塞调用需要受控的线程卸载。包含外部调用的包须声明 `keel.mod` 的 `ffi` 权限。测试依赖未打桩的 C 调用时使用宿主进程隔离，确定性仿真拒绝未建模的外部调用。
+外部 C 函数可能需要原生系统栈，阻塞调用需要受控的线程卸载。包含外部调用的包须声明 `mod.kova` 的 `ffi` 权限。测试依赖未打桩的 C 调用时使用宿主进程隔离，确定性仿真拒绝未建模的外部调用。
 
 `@export` 附着于 C ABI 定义并选择导出符号。普通 `pub` 只控制语言可见性。导出头文件生成器和 C 跳板生成器消费同一份校验后的符号表。见[构建规范 §5.3](keel_v0.1_build_spec.md#53-与-bmeta-公共摘要及极速-debug-原生轨道的增量协同)。
 
@@ -217,13 +217,13 @@ pub extern "C" fn increment(value: u32) -> u32 {
 2. **`@deprecated(since: "0.3.0", note: "...", replace_with: "...")`**：
    * 附着于任意公开符号。当填写了 `replace_with` 候选符号时，`keel fix` 仅在编译器静态验证新旧目标的参数访问契约、错误联合与清理责任**行为等价**时，才将其标记为 `MachineApplicable` 自动生成替换补丁；若签名或语义有变，则仅作为人类/Agent 审阅提示输出。
 3. **`@allow(rule, reason: "...")` 的强制审计机制**：
-   * 仅作用于主规范第 10.2 节定义的可配置工程策略 lint（如 `lint.tail_latency.large_copy`）。**语法层强制要求提供非空字符串常量 `reason`**，缺失 `reason` 直接报编译错误；若项目根 `keel.mod` 或上层包已对某规则声明 `@forbid(lint.security.*)`，子模块内的任何 `@allow` 将被编译器拒绝并指出上游 `@forbid` 策略位置。
+   * 仅作用于主规范第 10.2 节定义的可配置工程策略 lint（如 `lint.tail_latency.large_copy`）。**语法层强制要求提供非空字符串常量 `reason`**，缺失 `reason` 直接报编译错误；若项目根 `mod.kova` 或上层包已对某规则声明 `@forbid(lint.security.*)`，子模块内的任何 `@allow` 将被编译器拒绝并指出上游 `@forbid` 策略位置。
 
 ### 5.2 自定义注解定义协议（`@annotation`）、四道防火墙与 Spring AOP 替代范式
 
 标准库（如 `@json`、`@validate`、`@post`、`@auth`、`@rate_limit`、`@error`）与第三方库定义新注解时，没有任何特殊黑魔法——只需在普通不可变纯值 `struct` 上附加内置元注解 `@annotation(...)`：
 
-```keel
+```kova
 package std.encoding.json
 
 import std.meta.AnnotTarget
@@ -238,10 +238,10 @@ pub struct json {
 }
 ```
 
-为防止自定义注解重蹈过程宏或 Java Spring AOP "拖慢编译、破坏 IDE、报错天书、隐式改写控制流、暗藏后门"的覆辙，Kovar 编译器对所有 Tier 3 注解与 `comptime` 派生器强制执行**四道防火墙**：
+为防止自定义注解重蹈过程宏或 Java Spring AOP "拖慢编译、破坏 IDE、报错天书、隐式改写控制流、暗藏后门"的覆辙，Kova 编译器对所有 Tier 3 注解与 `comptime` 派生器强制执行**四道防火墙**：
 
 1. **禁止篡改词法、宿主签名与函数体（显式拒绝 Spring 式隐式切面织入）**：注解与 `comptime` 只能**读取公开声明元数据（`std.meta.fields` 仅限 `pub` 字段与显式 `comptime T`）**并新增 Trait 实现或**外层路由/包装器函数**，绝对无权原地篡改原结构体的已有字段、改写函数体已有语句，也绝不提供基于包路径/通配符的隐式 Pointcut 切面或运行期 CGLIB/动态代理——人类和 AI 在源码里看到的控制流永远是 100% 真实的物理真相。
-   * **Spring AOP 在 Kovar 中的三层透明替代范式**（详见 [v1.0 最终架构规范 §5](design/v1-modal-kernel.md)）：
+   * **Spring AOP 在 Kova 中的三层透明替代范式**（详见 [v1.0 最终架构规范 §5](design/v1-modal-kernel.md)）：
      1. **环境/追踪/超时/预算**：使用内置模态 `with (trace: ..., deadline: ..., budget: ...)` 作用域注入；
      2. **路由/鉴权/限流元数据**：使用 Tier 3 `@annotation`（如 `@post("/orders")`、`@auth(.admin)`、`@rate_limit(qps: 500)`）标注端点函数，由框架 `comptime` 路由器读取注解并生成**外层包装调用链**（业务函数本身保持 100% 纯净可直调单测）；
      3. **事务/缓存/重试/审计边界**：使用带 `@effects_of` 的**显式高阶组合子**（如 `try db.in_tx(|mut tx| ...)`、`try cache.get_or_load(key, || ...)`），告别 `@Transactional` 自调用失效、异常回滚暗坑与 AI 不可见控制流。
@@ -249,7 +249,7 @@ pub struct json {
 3. **沙箱与配额预算**：阶段三与阶段五的 `comptime` 求值运行在完全无网络、无宿主流文件系统、无真实时钟与随机源的隔离编译期 VM 中，且受单次求值指令步数上限（如默认 `10_000_000` 步）与内存上限保护，死循环派生直接报超时诊断而不会卡死 IDE 语言服务。
 4. **全链路 `Provenance` 溯源**：当派生出的解码代码因某字段未实现 `Json` Trait 而在阶段六报错时，编译器通过 `ProvenanceChain` 自动将主错误位置锚定回用户源码中该结构体字段声明行，并在附注（Note）中展示展开后的派生代码片段。
 
-## 6. Kovar v0.1 标准注解全集速查字典与综合实战剖析
+## 6. Kova v0.1 标准注解全集速查字典与综合实战剖析
 
 ### 6.1 标准注解全集与双轨原生后端/缓存行为总表
 
@@ -265,10 +265,10 @@ pub struct json {
 | **`@effects_of`** | T0 | `fn`（高阶组合子） | v1.0 新增：将本函数的 `@pure`/`@no_alloc`/`@no_suspend` 效果绑定为参数闭包的效果并集，消除行多态语法爆炸 | 静态按调用实参闭包校验 | 零运行期开销 | 写入头部契约摘要 |
 | **`@derive`** | T0 | `struct, enum` | 触发结构化派生（如 `@derive(Json, Eq, Debug)`；v1.0 已移除假 `@derive(copy_from)`，跨孤岛深拷统一走显式 `Evacuable` / `evacuate`） | 编译期展开并执行完整 HIR/TIR 校验 | 单态化内联或特化 CAS 复用 | 派生的公开 Trait 实现进入 `.bmeta` |
 | **`@mgr_accepts`** | T0 | `MemManager struct` | 生成编译期 `accepts[T]()` 类型白名单校验 | 无额外运行期开销 | 编译期静态消除 | 写入管理器准入契约 |
-| **`@mgr_policy`** | T0 | `package, keel.mod` | 在 TIR 对象持有图上拦截违规跨 `MemManager` 引用边 | 无运行期开销 | 编译期静态消除 | 纳入包检查缓存键 |
+| **`@mgr_policy`** | T0 | `package, mod.kova` | 在 TIR 对象持有图上拦截违规跨 `MemManager` 引用边 | 无运行期开销 | 编译期静态消除 | 纳入包检查缓存键 |
 | **`@context_value`**（已移除） | — | — | 类别 B 已移除 `@context_value`，自定义上下文扩展统一使用强类型 `Key[T]`（见 [主语言规范 §5.1](keel_v0.1_language_spec.md)） | — | — | — |
 | **`@cfg`** | T0 | 模块, 顶层声明 | 按目标 `os`/`arch`/`abi` 静态裁剪平台专属底层绑定 | 仅装载已激活目标分支 | 仅编译目标平台激活声明 | 按目标配置隔离缓存 |
-| **`@preview`** | T0 | 任意声明, 模块 | 核查调用方 `keel.mod` 是否显式启用对应实验特性标识 | 无运行期差异 | 无运行期差异 | 写入预览依赖集合 |
+| **`@preview`** | T0 | 任意声明, 模块 | 核查调用方 `mod.kova` 是否显式启用对应实验特性标识 | 无运行期差异 | 无运行期差异 | 写入预览依赖集合 |
 | **`@test` / `@fuzz` / `@bench`** | T0 | 普通 `fn` | 发现与签名检查，支持参数注入和显式 `Result` | 注入测试域及参数 | 按需构建测试产物 | 保存展示名与发现 ID |
 | **`@doctest`** | T0 | 文档示例 | 校验预期状态或诊断 | 按文档测试配置执行 | 按需构建测试产物 | 生产构建跳过测试专用编译 |
 | **`@repr`** | T1A | `struct, enum` | 校验 `.c` / `.packed` / `.transparent` / 整数 Tag 约束；封禁 `packed` 字段取引用 | 严格采用同一字节偏移 | 锁定字段顺序、align 1 访问或透明传参 | 写入精确 ABI 布局 |
@@ -284,13 +284,13 @@ pub struct json {
 | **`@deprecated`** | T2 | 任意公开声明 | 发射弃用警告；验证等价性后驱动 `keel fix` 补丁 | 无运行期开销 | 无运行期开销 | 写入 .bmeta 与 .bdoc |
 | **`@allow` / `@deny` / `@forbid`** | T2 | 模块, 声明, 块 | 强制核查 `@allow` 附带非空 `reason`；禁止突破上游 `@forbid` 或压制语言硬错误 | 无运行期开销 | 无运行期开销 | `@forbid 可作用于包树` |
 | **`@annotation`** | T3 | `struct` | 验证注解结构体自身纯数据字段合法性并注册目标掩码 | 默认零运行期内存占用 | 默认零二进制体积（除非 `retain_runtime: true`） | 写入注解定义元数据 |
-| **`@additive`** | T3 | `build.keel / keel.mod 包选项` | `keel check --publish` 静态验证布尔开关开启前后不删改既有公开签名与类型布局，允许菱形依赖幂等并集合并（[Issue #23](https://github.com/jihuayu/keel/issues/23)） | 构建图决议期合并求值 | 经 `build_cfg` 常量折叠裁剪 | 写入包配置契约摘要 |
+| **`@additive`** | T3 | `build.kova / mod.kova 包选项` | `keel check --publish` 静态验证布尔开关开启前后不删改既有公开签名与类型布局，允许菱形依赖幂等并集合并（[Issue #23](https://github.com/kova-pl/kova/issues/23)） | 构建图决议期合并求值 | 经 `build_cfg` 常量折叠裁剪 | 写入包配置契约摘要 |
 
 ### 6.2 综合实战剖析：多类注解在同一高性能网络解析模块中的协同
 
 以下完整示例展示 Tier 0（`@view`、`@pure`、`@no_alloc`）、Tier 1A（`@repr`、`@align`）、Tier 1B（`@inline`、`@cold`、`@unlikely`、`@must_tail`）与 Tier 2/3（`@must_use`、`@allow`、`@error`）如何在真实系统底层代码中各司其职：
 
-```keel
+```kova
 @mgr_policy(lifetime: ConnPool > FrameScratch)
 package infra.wire
 
