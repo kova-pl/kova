@@ -26,22 +26,28 @@ with TemporaryDirectory(prefix="keel-seed-recovery-") as temp:
         shutil.copy2(Path(source_root) / "scripts" / name, scripts)
 
     seed = bootstrap / "stage1_seed.kir"
+    bitcode = bootstrap / "stage1_seed.bc"
     manifest = bootstrap / "SEED_MANIFEST.txt"
     previous = root / "previous.kir"
     candidate = root / "candidate.kir"
+    previous_bc = root / "previous.bc"
+    previous_bc.write_bytes(b"previous bitcode\n")
+    candidate_bc = root / "candidate.bc"
+    candidate_bc.write_bytes(b"candidate bitcode\n")
     previous.write_bytes(b"previous seed\n")
     candidate.write_bytes(b"candidate seed\n")
     publish = [bash, "-c", 'source "$1"; shift; seed_publication "$@"',
                "publish", str(scripts / "extract_bootstrap_seed.sh"), str(bootstrap)]
-    subprocess.run([*publish, str(previous), "0.0.0", "0" * 40],
+    subprocess.run([*publish, str(previous), str(previous_bc), "0.0.0", "0" * 40],
                    check=True, stdout=subprocess.DEVNULL)
     previous_manifest = root / "previous-manifest.txt"
     shutil.copy2(manifest, previous_manifest)
 
     def check_rollback(extra_paths=()):
-        if seed.read_bytes() != previous.read_bytes() or manifest.read_bytes() != previous_manifest.read_bytes():
+        if (seed.read_bytes() != previous.read_bytes() or bitcode.read_bytes() != previous_bc.read_bytes()
+                or manifest.read_bytes() != previous_manifest.read_bytes()):
             raise SystemExit("expected the previous seed and manifest after rollback")
-        if set(bootstrap.iterdir()) != {seed, manifest, *extra_paths}:
+        if set(bootstrap.iterdir()) != {seed, bitcode, manifest, *extra_paths}:
             raise SystemExit("publication left temporary files behind")
 
     # Inject failures at the checksum and the active file replacements.
@@ -56,14 +62,14 @@ replace = os.replace
 
 def replace_with_fault(source, target):
     source, target = Path(source), Path(target)
-    candidate = (target.name in ("stage1_seed.kir", "SEED_MANIFEST.txt")
+    candidate = (target.name in ("stage1_seed.kir", "stage1_seed.bc", "SEED_MANIFEST.txt")
                  and source.name != ".seed-publication.restore")
     if candidate and source.parent != target.parent:
         raise OSError("candidate is outside the target directory")
     if candidate and target.name == "SEED_MANIFEST.txt" and fault == "rename":
         raise OSError("injected manifest replacement failure")
     replace(source, target)
-    if candidate and target.name == "stage1_seed.kir" and fault in ("SIGTERM", "SIGKILL"):
+    if candidate and target.name == "stage1_seed.bc" and fault in ("SIGTERM", "SIGKILL"):
         os.kill(os.getpid(), getattr(signal, fault))
 
 def fail_checksum(data):
@@ -80,7 +86,7 @@ if fault == "checksum":
     test_path = f"{root}:{os.environ['PATH']}"
     failed_git = subprocess.run(
         [bash, "-c", 'source "$1"; shift; publish_bootstrap_seed "$@"',
-         "publish", str(scripts / "extract_bootstrap_seed.sh"), str(root), str(candidate), "0.1.0"],
+         "publish", str(scripts / "extract_bootstrap_seed.sh"), str(root), str(candidate), str(candidate_bc), "0.1.0"],
         env={**os.environ, "PATH": test_path},
     )
     if failed_git.returncode != 43:
@@ -91,13 +97,13 @@ if fault == "checksum":
         env = os.environ.copy()
         if fault:
             env.update(PYTHONPATH=str(root), KEEL_TEST_PUBLICATION_FAULT=fault)
-        result = subprocess.run([*publish, str(candidate), "0.1.0", "1" * 40],
+        result = subprocess.run([*publish, str(candidate), str(candidate_bc), "0.1.0", "1" * 40],
                                 env=env, capture_output=True, text=True)
         if result.returncode != expected_status:
             raise SystemExit(f"unexpected publication status for {fault}: {result.stderr}")
         return result.stdout.strip()
 
-    legacy_candidates = {bootstrap / f".{active.name}.tmp": active for active in (seed, manifest)}
+    legacy_candidates = {bootstrap / f".{active.name}.tmp": active for active in (seed, bitcode, manifest)}
     for path, active in legacy_candidates.items():
         path.symlink_to(active)
     for fault in ("checksum", "rename"):
@@ -113,7 +119,8 @@ if fault == "checksum":
     check_rollback()
 
     publish_candidate("SIGKILL", 128 + signal.SIGKILL)
-    if seed.read_bytes() != candidate.read_bytes() or manifest.read_bytes() != previous_manifest.read_bytes():
+    if (seed.read_bytes() != candidate.read_bytes() or bitcode.read_bytes() != candidate_bc.read_bytes()
+            or manifest.read_bytes() != previous_manifest.read_bytes()):
         raise SystemExit("expected the candidate seed beside the previous manifest after SIGKILL")
 
     # Stop at CMake after checking the files it would read during the build.
@@ -123,6 +130,7 @@ if fault == "checksum":
 set -eu
 root=$(dirname "$0")
 cmp "$root/previous.kir" "$root/bootstrap/stage1_seed.kir"
+cmp "$root/previous.bc" "$root/bootstrap/stage1_seed.bc"
 cmp "$root/previous-manifest.txt" "$root/bootstrap/SEED_MANIFEST.txt"
 exit 42
 """, encoding="utf-8")
@@ -130,7 +138,7 @@ exit 42
     verification = subprocess.run([bash, str(scripts / "verify_bootstrap.sh"), str(build)],
                                   env={**os.environ, "PATH": test_path})
     if verification.returncode != 42:
-        raise SystemExit("verification did not restore the previous seed pair before CMake")
+        raise SystemExit("verification did not restore the previous seed generation before CMake")
     check_rollback()
 
     digest = hashlib.sha256(candidate.read_bytes()).hexdigest()
@@ -141,7 +149,10 @@ exit 42
         digest, str(candidate.stat().st_size), "1" * 40
     ):
         raise SystemExit("retry published incorrect seed metadata")
-    if set(bootstrap.iterdir()) != {seed, manifest}:
+    if (bitcode.read_bytes() != candidate_bc.read_bytes() or
+            fields["bitcode_sha256"] != hashlib.sha256(candidate_bc.read_bytes()).hexdigest()):
+        raise SystemExit("retry published incorrect bitcode")
+    if set(bootstrap.iterdir()) != {seed, bitcode, manifest}:
         raise SystemExit("successful publication left temporary files behind")
     print("Bootstrap publication verified with stale symlinks, metadata failures, failed rename, SIGTERM, and SIGKILL")
 PY

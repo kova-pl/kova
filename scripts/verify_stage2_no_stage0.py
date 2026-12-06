@@ -15,9 +15,11 @@ import unittest
 
 STAGE0_LIBRARIES = {
     "keel_frontend", "keel_sema", "keel_comptime", "keel_ir", "keel_ir_lower", "keel_driver",
+    "keel_common", "keel_ir_analysis", "keel_codegen",
 }
 PRODUCTION_LIBRARIES = {
-    "keel_common", "keel_ir_analysis", "keel_codegen", "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub",
+    "keel_llvm_bridge",
+    "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub",
 }
 STAGE0_OBJECT = re.compile(
     r"^(?:lexer|parser|formatter|checker|bmeta|eval|lower|loader)\.cpp\.(?:o|obj)$",
@@ -225,9 +227,10 @@ class SelfTests(unittest.TestCase):
         directory = self.build_dir / "nested path"
         directory.mkdir()
         (directory / "more.rsp").write_text(
-            '"libkeel_ir_analysis.a" -l keel_common /DEFAULTLIB:keel_rt.lib libkeel_crypto_rt.a', encoding="utf-8",
+            '"/DEFAULTLIB:keel_rt.lib" libkeel_crypto_rt.a libkeel_llvm_bridge.a',
+            encoding="utf-8",
         )
-        self.audit('"@nested path/more.rsp" -Wl,-rpath,@loader_path -lkeel_codegen -lc++')
+        self.audit('"@nested path/more.rsp" -Wl,-rpath,@loader_path -lkeel_rt_compact -lc++')
         audit_symbols(
             "0000 T main\n0001 W keel::sema::TypePool::get()\n0002 t keel::sema::Json::at()\n"
             "         U keel::sema::Checker::run()\n         w keel::comptime::evaluate()",
@@ -237,7 +240,7 @@ class SelfTests(unittest.TestCase):
     def test_forbidden_archive_with_no_extracted_members(self):
         (self.build_dir / "libkeel_frontend.a").write_bytes(b"!<arch>\n")
         with self.assertRaisesRegex(AuditError, "forbidden Stage-0 library"):
-            self.audit("libkeel_codegen.a -Wl,--start-group,libkeel_frontend.a,--end-group")
+            self.audit("libkeel_llvm_bridge.a -Wl,--start-group,libkeel_frontend.a,--end-group")
 
     def test_bare_coff_library_names(self):
         self.audit("msvcprt.lib /DEFAULTLIB:msvcprt.lib")

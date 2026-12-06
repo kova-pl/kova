@@ -4,8 +4,7 @@
  * backtrace_entry, parked_coro_resume and channel_parked_coro_resume stay in
  * those callbacks. The three trivial entry callbacks share coro_entry.
  *
- * - The completed-poll test parses the original KIR, emits LLVM at O0 and
- *   checks the completed branch, early Ready return and slot sentinel.
+ * The completed-poll LLVM assertions run in test_cgu_codegen.py.
  * - The slab tests check bump offsets, chunk growth, LIFO rewind and base
  *   chunk retention. The child process checks trap status 101 on overflow.
  * - The backtrace test pushes root/mid/leaf, marks suspension points, formats
@@ -22,9 +21,8 @@
  *   check stackless stats. Run the four auto-mode fallbacks and inspect the
  *   nested child cleanup IR using the original embedded Keel sources.
  *
- * Compile this file as C99 and link with keel_rt and keel_codegen, using the
- * same transitive link inputs as the original test. Run without arguments for
- * the runtime and completed-poll checks or pass the compiler and fixture for
+ * Compile this file as C99 and link with keel_rt. Run without arguments for
+ * the runtime checks or pass the compiler and fixture for
  * the full suite. The CTest preset uses a TMPDIR under the checkout so
  * temporary Keel sources pick up that checkout's standard library.
  */
@@ -35,7 +33,6 @@
 #define _DARWIN_C_SOURCE
 #endif
 
-#include "keel/codegen/kir_backend.h"
 #include "keel/runtime/rt_stackless.h"
 #include "keel/runtime/rt_io.h"
 
@@ -45,24 +42,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
-#include <io.h>
-#define test_fileno _fileno
-#define test_dup _dup
-#define test_dup2 _dup2
-#define test_close _close
-#else
-#include <dlfcn.h>
+#if !defined(_WIN32)
 #include <errno.h>
 #include <pthread.h>
 #include <time.h>
 #include <spawn.h>
 #include <sys/wait.h>
 #include <unistd.h>
-#define test_fileno fileno
-#define test_dup dup
-#define test_dup2 dup2
-#define test_close close
 #endif
 
 int64_t keel_vthread_local_create(int64_t max_tasks);
@@ -94,84 +80,6 @@ static char* read_capture(FILE* capture, size_t* size_out) {
     require(fclose(capture) == 0, "cannot close captured output");
     if (size_out != NULL) *size_out = size;
     return text;
-}
-
-static char* inspect_llvm(const char* kir) {
-    FILE* capture = tmpfile();
-    require(capture != NULL, "cannot create LLVM IR capture");
-    require(fflush(stdout) == 0, "cannot flush stdout before capturing LLVM IR");
-    const int stdout_fd = test_fileno(stdout);
-    const int saved_stdout = test_dup(stdout_fd);
-    require(saved_stdout >= 0, "cannot save stdout");
-    require(test_dup2(test_fileno(capture), stdout_fd) >= 0, "cannot capture LLVM IR");
-    const int64_t status = keel_backend_inspect_kir(kir, 0, 1, NULL, NULL, 0);
-    const int flush_status = fflush(stdout);
-    const int restore_status = test_dup2(saved_stdout, stdout_fd);
-    const int close_status = test_close(saved_stdout);
-    require(restore_status >= 0 && close_status == 0, "cannot restore stdout");
-    require(flush_status == 0, "cannot flush captured LLVM IR");
-    /* The inspector reports invalid KIR as 2 and emission failure as 1. */
-    require(status != 2, "KIR deserialization failed");
-    require(status == 0, "LLVM IR emission failed");
-
-    return read_capture(capture, NULL);
-}
-
-static void test_completed_poll_slot_ir(void) {
-    static const char kir[] =
-        "KIR 2\n"
-        "FN once i64\n"
-        "RET (int 42)\n"
-        "ENDFN\n"
-        "ATTR fn once may_suspend\n";
-
-    char* ir = inspect_llvm(kir);
-    const char* poll = strstr(ir, "define i32 @keel_sl_fn_once(");
-    require(poll != NULL, "generated poll function is missing");
-    char* end = strstr(poll, "\n}");
-    require(end != NULL, "generated poll function is truncated");
-    *end = '\0';
-    const char* completed = strstr(poll, "completed:");
-    const char* ready = strstr(poll, "ret i32 0");
-    require(strstr(poll, "icmp eq ptr") != NULL &&
-                strstr(poll, "label %completed, label %unfinished") != NULL &&
-                completed != NULL && ready != NULL && completed < ready &&
-                strstr(poll, "store ptr inttoptr (i64 1 to ptr)") != NULL,
-            "Ready preserves the result and repolling returns before creating a new frame");
-    free(ir);
-}
-
-static const char sleep_kir[] =
-    "KIR 2\n"
-    "EXT keel_io_reactor_create i64\n"
-    "EXT keel_io_reactor_destroy void i64\n"
-    "EXT keel_io_reactor_sleep_ns i64 i64 i64 i64\n"
-    "FN make_reactor i64\n"
-    "RET (call keel_io_reactor_create)\n"
-    "ENDFN\n"
-    "ATTR fn make_reactor export \"test_make_reactor\"\n"
-    "FN drop_reactor void reactor:i64\n"
-    "EXPR (call keel_io_reactor_destroy (var reactor))\n"
-    "RET\n"
-    "ENDFN\n"
-    "ATTR fn drop_reactor export \"test_drop_reactor\"\n"
-    "FN sleep i64 reactor:i64 ns:i64 token:i64\n"
-    "RET (call keel_io_reactor_sleep_ns (var reactor) (var ns) (var token))\n"
-    "ENDFN\n"
-    "ATTR fn sleep may_suspend\n"
-    "FN explicit_token i64\n"
-    "RET (call keel_io_reactor_sleep_ns (scalar i64 123) (scalar i64 456) (scalar i64 789))\n"
-    "ENDFN\n"
-    "ATTR fn explicit_token may_suspend\n";
-
-static void test_explicit_sleep_token_ir(void) {
-    char* ir = inspect_llvm(sleep_kir);
-    require(strstr(ir, "call i32 @keel_sl_reactor_sleep_arm(i64 123, i64 456, i64 789, ptr ") != NULL,
-            "lowering must forward the reactor, duration and explicit token");
-    require(strstr(ir, "call i32 @keel_sl_reactor_sleep_poll") != NULL &&
-                strstr(ir, "call void @keel_reactor_timer_release") != NULL,
-            "lowering must poll and release the frame-owned timer");
-    free(ir);
 }
 
 static size_t align16(size_t value) {
@@ -891,43 +799,6 @@ static void test_reactor_timer_callback_cancels_token(void) {
     keel_reactor_destroy(reactor);
 }
 
-static void test_native_sleep_poll(void) {
-    const char* path = "./stackless-sleep-poll.so";
-    require(keel_backend_link_shared_kir_ex(sleep_kir, path, NULL, 2, 0, NULL, 1, 0) == 0,
-            "link host-polled sleep");
-    void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    require(lib != NULL, "load host-polled sleep: %s", dlerror());
-    typedef struct { void* handle; int64_t result; } poll_slot;
-    int64_t (*create)(void) = (int64_t (*)(void))dlsym(lib, "test_make_reactor");
-    void (*destroy)(int64_t) = (void (*)(int64_t))dlsym(lib, "test_drop_reactor");
-    typedef int32_t (*poll_fn)(keel_async_slab_t*, void*, int64_t, int64_t, int64_t, poll_slot*);
-    poll_fn poll = (poll_fn)dlsym(lib, "keel_sl_fn_sleep");
-    require(create && destroy && poll, "resolve host-polled sleep exports");
-    const int64_t reactor = create();
-    require(reactor != 0, "native poll reactor creation failed");
-    const int64_t long_sleep = INT64_C(10000000000);
-    poll_slot closing = {0}, abandoned = {0}, expiring = {0};
-    require(poll(NULL, NULL, reactor, long_sleep, 0, &closing) == KEEL_SL_PENDING &&
-                poll(NULL, NULL, reactor, long_sleep, 0, &closing) == KEEL_SL_PENDING,
-            "host must observe a pending timer");
-    require(poll(NULL, NULL, reactor, long_sleep, 0, &abandoned) == KEEL_SL_PENDING,
-            "abandoned host sleep must arm");
-    keel_sl_coro_destroy(abandoned.handle);
-    require(poll(NULL, NULL, reactor, 1000000, 0, &expiring) == KEEL_SL_PENDING,
-            "first host poll must yield");
-    const uint64_t deadline = keel_monotonic_now_ns() + UINT64_C(5000000000);
-    while (poll(NULL, NULL, reactor, 1000000, 0, &expiring) == KEEL_SL_PENDING) {
-        require(keel_monotonic_now_ns() < deadline, "host-polled timer did not expire");
-        pause_millisecond();
-    }
-    require(expiring.result == KEEL_IO_OK, "host poll must return the timer result");
-    destroy(reactor);
-    require(poll(NULL, NULL, reactor, long_sleep, 0, &closing) == 0 && closing.result == KEEL_IO_CLOSED,
-            "reactor close must complete a pending host poll");
-    dlclose(lib);
-    remove(path);
-}
-
 typedef struct {
     int status;
     char* out;
@@ -1221,21 +1092,21 @@ static void test_nested_child_cleanup_ir(char* compiler) {
     remove_temp_source(source);
     require(result.status == 0, "nested cleanup IR emission failed:\n%s", result.err);
 
-    const char* cleanup = strstr(result.out, "sl.await.keel_fn_child.cleanup:");
-    require(cleanup != NULL, "nested child cleanup block is missing");
-    char* function_end = strstr(cleanup, "\n}");
+    const char* destroy = strstr(result.out, "define internal void @keel_fn_parent.sl.destroy(");
+    require(destroy != NULL, "parent destruction function is missing");
+    char* function_end = strstr(destroy, "\n}");
     require(function_end != NULL, "nested child cleanup function is truncated");
     *function_end = '\0';
-    require(strstr(cleanup, "sl.child.abort") != NULL &&
-                strstr(cleanup, "keel_sl_coro_destroy") != NULL,
+    const char* cancel = strstr(destroy, ".cancel:");
+    const char* child = cancel ? strstr(cancel, "call void @keel_sl_coro_destroy") : NULL;
+    const char* parent = strstr(destroy, "call void @keel_async_frame_free");
+    require(child != NULL && parent != NULL && child < parent,
             "destroying a suspended parent must destroy its nested child first");
     free_process_result(result);
 }
 #endif
 
 int main(int argc, char** argv) {
-    test_completed_poll_slot_ir();
-    test_explicit_sleep_token_ir();
     test_slab_bump_growth_and_free();
     test_slab_budget_overflow_is_fatal();
     test_async_backtrace_chain();
@@ -1252,7 +1123,6 @@ int main(int argc, char** argv) {
 #if !defined(_WIN32)
     test_reactor_sleep_concurrent_cancel();
     test_reactor_timer_callback_cancels_token();
-    test_native_sleep_poll();
 #endif
 #if !defined(_WIN32)
     if (argc >= 3) {

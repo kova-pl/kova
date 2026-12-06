@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/extract_bootstrap_seed.sh
-# Extracts bootstrap/stage1_seed.kir from a verified Stage-2 == Stage-3 fixed point,
-# and publishes it with its manifest after an isolated seed rebuild.
+# Publishes portable LLVM bitcode, its matching KIR, and the seed manifest
+# after an isolated Stage-2 == Stage-3 fixed-point check.
 
 # Recover any interrupted publication before using the active seed. A command
 # after -- runs with the publication lock held.
@@ -21,8 +21,9 @@ bootstrap = Path(sys.argv[1])
 staging = bootstrap / ".seed-publication.tmp"
 journal = bootstrap / ".seed-publication"
 seed_name = "stage1_seed.kir"
+bitcode_name = "stage1_seed.bc"
 manifest_name = "SEED_MANIFEST.txt"
-names = (seed_name, manifest_name)
+names = (seed_name, bitcode_name, manifest_name)
 restore = bootstrap / ".seed-publication.restore"
 prepared_prefix = "candidates-"
 
@@ -80,7 +81,7 @@ for signum in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
     signal.signal(signum, interrupt)
 
 # Lock the directory inode across recovery and publication. Each file rename
-# is atomic. Readers outside the lock can observe a mixed pair between
+# is atomic. Readers outside the lock can observe a mixed generation between
 # renames. After a process interruption, the next locked invocation uses the
 # journal to roll back an unfinished publication.
 lock = os.open(bootstrap, os.O_RDONLY)
@@ -91,7 +92,7 @@ try:
         os.set_inheritable(lock, True)
         os.execvp(sys.argv[3], sys.argv[3:])
     if len(sys.argv) > 2:
-        source, version, commit = sys.argv[2:]
+        source, bitcode, version, commit = sys.argv[2:]
         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit):
             raise ValueError("expected a full Git commit SHA for the seed manifest")
         if not version or "\r" in version or "\n" in version:
@@ -109,11 +110,17 @@ try:
             candidate = prepared / seed_name
             # Use a fresh mtime so incremental builds notice the new seed.
             shutil.copy(source, candidate)
+            shutil.copy(bitcode, prepared / bitcode_name)
+            bc_data = (prepared / bitcode_name).read_bytes()
             data = candidate.read_bytes()
             digest = hashlib.sha256(data).hexdigest()
             (prepared / manifest_name).write_text(
                 f"seed_file={seed_name}\n"
                 "seed_format=kir-v1\n"
+                f"bitcode_file={bitcode_name}\n"
+                "bitcode_format=llvm-bc-portable-native64\n"
+                f"bitcode_bytes={len(bc_data)}\n"
+                f"bitcode_sha256={hashlib.sha256(bc_data).hexdigest()}\n"
                 f"compiler_version={version}\n"
                 f"base_commit={commit}\n"
                 "stage1_entry=stage1/keelc_s1.keel\n"
@@ -127,7 +134,7 @@ try:
             # and lets recovery identify our files even during interrupted preparation.
             for name in names:
                 os.link(prepared / name, candidate_path(prepared, name))
-            # Both candidates and backups must be complete before the first replacement.
+            # Candidates and backups must be complete before the first replacement.
             os.replace(staging, journal)
             for name in names:
                 os.replace(candidate_path(prepared, name), bootstrap / name)
@@ -153,9 +160,9 @@ PY
 }
 
 publish_bootstrap_seed() {
-    local root="$1" candidate="$2" version="$3" commit
+    local root="$1" candidate="$2" bitcode="$3" version="$4" commit
     commit="$(git -C "$root" rev-parse --verify 'HEAD^{commit}')" || return
-    seed_publication "$root/bootstrap" "$candidate" "$version" "$commit"
+    seed_publication "$root/bootstrap" "$candidate" "$bitcode" "$version" "$commit"
 }
 
 verify_bootstrap_seed_externs() {
@@ -191,6 +198,29 @@ if rejected:
 PYTHON
 }
 
+# Remove the producer's target directives and its native object ABI marker
+# before target-independent SSA promotion. The bridge applies the host ABI.
+neutralize_bootstrap_seed_ir() {
+    python3 - "$1" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
+
+ir = Path(sys.argv[1]).read_text(encoding="utf-8")
+ir = re.sub(r"^target (datalayout|triple) = [^\n]*\n", "", ir, flags=re.M)
+abi_marker = re.search(r'^(!\d+) = !\{i32 \d+, !"keel\.abi\.fingerprint", [^\n]*\n', ir, re.M)
+if abi_marker:
+    marker = abi_marker[1]
+    ir = ir[:abi_marker.start()] + ir[abi_marker.end():]
+    flags = re.search(r"^!llvm\.module\.flags = !\{([^\n]*)\}", ir, re.M)
+    if flags is None or marker not in flags[1].split(", "):
+        sys.exit("error: seed's ABI marker is missing from the LLVM module flags")
+    remaining = ", ".join(flag for flag in flags[1].split(", ") if flag != marker)
+    ir = ir[:flags.start(1)] + remaining + ir[flags.end(1):]
+sys.stdout.write(ir)
+PYTHON
+}
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
     return
 fi
@@ -199,7 +229,6 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 BUILD_DIR="$(cd "${1:-$ROOT_DIR/build}" && pwd -P)"
-SKIP_BLIND_CMAKE="${KEEL_SKIP_BLIND_CMAKE:-0}"
 seed_publication "$ROOT_DIR/bootstrap"
 
 echo "[1/5] Verifying the Stage-1 -> Stage-2 == Stage-3 fixed point..."
@@ -210,87 +239,86 @@ if [[ ! -f "$BUILD_DIR/stage2.kir" || ! -f "$BUILD_DIR/stage2.o" ]]; then
     exit 1
 fi
 
-echo "[2/5] Staging and checking the deterministic KIR bootstrap seed..."
+echo "[2/5] Emitting and auditing the portable seed..."
 WORK_DIR="$(mktemp -d "$BUILD_DIR/seed-blind.XXXXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 STAGED_KIR="$WORK_DIR/stage1_seed.kir"
-cp "$BUILD_DIR/stage2.kir" "$STAGED_KIR"
+STAGED_BC="$WORK_DIR/stage1_seed.bc"
+
+LLVM_DIR_CFG="$(sed -n 's/^LLVM_DIR:[^=]*=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+LLVM_OPT="${LLVM_DIR_CFG:+$LLVM_DIR_CFG/../../../bin/opt}"
+if [[ ! -x "$LLVM_OPT" ]]; then
+    LLVM_OPT="$(command -v opt)"
+fi
+LLVM_DIS="$(dirname "$LLVM_OPT")/llvm-dis"
+(cd "$ROOT_DIR" && "$BUILD_DIR/keelc-stage2" check stage1/keelc_s1.keel --opt=0 \
+    --emit-kir="$STAGED_KIR" --emit-llvm) > "$WORK_DIR/stage1.ll"
+cmp "$BUILD_DIR/stage2.kir" "$STAGED_KIR"
 verify_bootstrap_seed_externs "$STAGED_KIR"
+neutralize_bootstrap_seed_ir "$WORK_DIR/stage1.ll" |
+    "$LLVM_OPT" -passes='function(mem2reg,simplifycfg),strip-dead-prototypes' -strip-debug -o "$STAGED_BC"
+"$LLVM_DIS" -o "$WORK_DIR/portable.ll" < "$STAGED_BC"
+python3 - "$ROOT_DIR" "$STAGED_KIR" "$WORK_DIR/portable.ll" <<'PYTHON'
+from pathlib import Path
+import re
+import sys
 
-# Reclaim large Stage-2 / Stage-3 binaries once stage2.kir is captured.
-rm -f "$BUILD_DIR/keelc-stage2" "$BUILD_DIR/keelc-stage3" "$BUILD_DIR/stage3.kir" "$BUILD_DIR/stage3.o"
+root = sys.argv[1].encode()
+for name in sys.argv[2:]:
+    if root in Path(name).read_bytes():
+        sys.exit(f"error: checkout path leaked into {name}")
+# The native C ABI may pass aggregate arguments differently across the seed
+# hosts. The compiler/runtime boundary of this module uses scalars and pointers.
+with Path(sys.argv[3]).open(encoding="utf-8") as portable:
+    for line in portable:
+        if line.startswith(("target triple ", "target datalayout ")):
+            sys.exit(f"error: seed retains a target directive: {line}")
+        if re.match(r'^!\d+ = !\{i32 \d+, !"keel\.abi\.fingerprint", ', line):
+            sys.exit(f"error: seed retains a native ABI marker: {line}")
+        if line.startswith("declare ") and "@llvm." not in line:
+            signature = line.split(" #", 1)[0]
+            # C bool carries one bit on all seed hosts. Other extensions
+            # and by-value aggregates can depend on the original C ABI.
+            signature = re.sub(r"\b(?:zeroext i1|i1 zeroext)\b", "i1", signature)
+            if re.search(r"\b(byval|sret|inalloca|signext|zeroext)\b|[%{}\[\]]", signature):
+                sys.exit(f"error: target-dependent seed declaration: {line}")
+PYTHON
 
-# Guard against host checkout paths leaking into the committed seed.
-if grep -Fq "$ROOT_DIR" "$STAGED_KIR"; then
-    echo "error: bootstrap/stage1_seed.kir unexpectedly contains host checkout path $ROOT_DIR" >&2
-    exit 1
-else
-    test "$?" -eq 1
-fi
+echo "[3/5] Configuring a clean build with the candidate bitcode seed..."
+BLIND_BUILD="$WORK_DIR/cmake-seed-build"
+CXX_BIN="$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+CC_BIN="$(sed -n 's/^CMAKE_C_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+CXX_BIN="${CXX_BIN:-${CXX:-c++}}"
+CC_BIN="${CC_BIN:-${CC:-cc}}"
+CMAKE_GEN="$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+LLVM_DIR_CFG="$(sed -n 's/^LLVM_DIR:[^=]*=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+LLD_DIR_CFG="$(sed -n 's/^LLD_DIR:[^=]*=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+C_FLAGS_CFG="$(sed -n 's/^CMAKE_C_FLAGS:STRING=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+CXX_FLAGS_CFG="$(sed -n 's/^CMAKE_CXX_FLAGS:STRING=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+EXE_LDFLAGS="$(sed -n 's/^CMAKE_EXE_LINKER_FLAGS:STRING=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+LLVM_TARGETS_CFG="$(sed -n 's/^KEEL_LLVM_TARGETS:STRING=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+LLVM_DYLIB_CFG="$(sed -n 's/^KEEL_LINK_LLVM_DYLIB:BOOL=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
+EXTRA_CMAKE_ARGS=()
+[[ -z "$CMAKE_GEN" ]] || EXTRA_CMAKE_ARGS+=(-G "$CMAKE_GEN")
+[[ -z "$LLVM_DIR_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DLLVM_DIR=$LLVM_DIR_CFG")
+[[ -z "$LLD_DIR_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DLLD_DIR=$LLD_DIR_CFG")
+[[ -z "$C_FLAGS_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DCMAKE_C_FLAGS=$C_FLAGS_CFG")
+[[ -z "$CXX_FLAGS_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DCMAKE_CXX_FLAGS=$CXX_FLAGS_CFG")
+[[ -z "$EXE_LDFLAGS" ]] || EXTRA_CMAKE_ARGS+=("-DCMAKE_EXE_LINKER_FLAGS=$EXE_LDFLAGS")
+[[ -z "$LLVM_TARGETS_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DKEEL_LLVM_TARGETS=$LLVM_TARGETS_CFG")
+[[ -z "$LLVM_DYLIB_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DKEEL_LINK_LLVM_DYLIB=$LLVM_DYLIB_CFG")
 
-echo "[3/5] Materializing the candidate seed via keelc-seed-boot..."
-export TMPDIR="$WORK_DIR"
+CC="$CC_BIN" CXX="$CXX_BIN" cmake -S "$ROOT_DIR" -B "$BLIND_BUILD" \
+    "${EXTRA_CMAKE_ARGS[@]}" \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DKEEL_BOOTSTRAP_FROM_SEED=ON \
+    -DKEEL_BOOTSTRAP_SEED="$STAGED_BC"
 
-seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target keelc-seed-boot
-
-KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp" \
-    "$BUILD_DIR/keelc-seed-boot" "$STAGED_KIR" \
-    "$WORK_DIR/keelc-from-seed" --release
-
-(cd "$ROOT_DIR" && KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp" \
-    "$WORK_DIR/keelc-from-seed" build "stage1/keelc_s1.keel" \
-    -o "$WORK_DIR/keelc-rebuilt" \
-    --emit-kir="$WORK_DIR/rebuilt.kir" \
-    --release \
-    --self-link)
-rm -f "$WORK_DIR/keelc-from-seed"
-
-cmp -s "$STAGED_KIR" "$WORK_DIR/rebuilt.kir" || {
-    echo "error: clean-room rebuild from stage1_seed.kir did not reproduce byte-identical KIR!" >&2
-    exit 1
-}
-test "$("$WORK_DIR/keelc-rebuilt" run "$ROOT_DIR/examples/hello.keel")" = "Hello, World!"
-rm -f "$WORK_DIR/keelc-rebuilt" "$WORK_DIR/rebuilt.kir"
-
-if [[ "$SKIP_BLIND_CMAKE" == "1" ]]; then
-    echo "[4/5] Skipped secondary CMake configure check (KEEL_SKIP_BLIND_CMAKE=1)."
-else
-    echo "[4/5] Verifying a clean CMake build from the candidate seed..."
-    BLIND_BUILD="$WORK_DIR/cmake-seed-build"
-    CXX_BIN="$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
-    CC_BIN="$(sed -n 's/^CMAKE_C_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
-    CXX_BIN="${CXX_BIN:-${CXX:-c++}}"
-    CC_BIN="${CC_BIN:-${CC:-cc}}"
-    CMAKE_GEN="$(sed -n 's/^CMAKE_GENERATOR:INTERNAL=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
-    LLVM_DIR_CFG="$(sed -n 's/^LLVM_DIR:PATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
-    LLD_DIR_CFG="$(sed -n 's/^LLD_DIR:PATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
-    C_FLAGS_CFG="$(sed -n 's/^CMAKE_C_FLAGS:STRING=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
-    CXX_FLAGS_CFG="$(sed -n 's/^CMAKE_CXX_FLAGS:STRING=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
-    EXE_LDFLAGS="$(sed -n 's/^CMAKE_EXE_LINKER_FLAGS:STRING=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
-    LLVM_TARGETS_CFG="$(sed -n 's/^KEEL_LLVM_TARGETS:STRING=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
-    LLVM_DYLIB_CFG="$(sed -n 's/^KEEL_LINK_LLVM_DYLIB:BOOL=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
-    EXTRA_CMAKE_ARGS=()
-    [[ -z "$CMAKE_GEN" ]] || EXTRA_CMAKE_ARGS+=(-G "$CMAKE_GEN")
-    [[ -z "$LLVM_DIR_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DLLVM_DIR=$LLVM_DIR_CFG")
-    [[ -z "$LLD_DIR_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DLLD_DIR=$LLD_DIR_CFG")
-    [[ -z "$C_FLAGS_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DCMAKE_C_FLAGS=$C_FLAGS_CFG")
-    [[ -z "$CXX_FLAGS_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DCMAKE_CXX_FLAGS=$CXX_FLAGS_CFG")
-    [[ -z "$EXE_LDFLAGS" ]] || EXTRA_CMAKE_ARGS+=("-DCMAKE_EXE_LINKER_FLAGS=$EXE_LDFLAGS")
-    [[ -z "$LLVM_TARGETS_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DKEEL_LLVM_TARGETS=$LLVM_TARGETS_CFG")
-    [[ -z "$LLVM_DYLIB_CFG" ]] || EXTRA_CMAKE_ARGS+=("-DKEEL_LINK_LLVM_DYLIB=$LLVM_DYLIB_CFG")
-
-    CC="$CC_BIN" CXX="$CXX_BIN" cmake -S "$ROOT_DIR" -B "$BLIND_BUILD" \
-        "${EXTRA_CMAKE_ARGS[@]}" \
-        -DCMAKE_BUILD_TYPE=Release \
-        -DKEEL_BOOTSTRAP_FROM_SEED=ON \
-        -DKEEL_BOOTSTRAP_SEED="$STAGED_KIR"
-    cmake --build "$BLIND_BUILD" --target keelc
-    cmp "$BLIND_BUILD/keelc" "$BLIND_BUILD/keelc-stage1"
-    "$BLIND_BUILD/keelc" --version | grep -Fq "(stage1 self-hosted)"
-    test "$("$BLIND_BUILD/keelc" run "$ROOT_DIR/examples/hello.keel")" = "Hello, World!"
-fi
+echo "[4/5] Verifying the blind Stage-2 == Stage-3 fixed point..."
+bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BLIND_BUILD"
+cmp "$STAGED_KIR" "$BLIND_BUILD/stage2.kir"
 
 echo "[5/5] Publishing the verified seed and manifest..."
 COMPILER_VER="$("$BUILD_DIR/keelc" --version | awk '{print $2}')"
-KIR_SHA="$(publish_bootstrap_seed "$ROOT_DIR" "$STAGED_KIR" "$COMPILER_VER")"
-echo "Bootstrap seed extracted and blind-verified: $ROOT_DIR/bootstrap/stage1_seed.kir (SHA-256: $KIR_SHA)"
+KIR_SHA="$(publish_bootstrap_seed "$ROOT_DIR" "$STAGED_KIR" "$STAGED_BC" "$COMPILER_VER")"
+echo "Published and blind-verified stage1_seed.bc and stage1_seed.kir (KIR SHA-256 $KIR_SHA)"

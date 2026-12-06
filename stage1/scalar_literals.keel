@@ -47,6 +47,27 @@ fn integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: bool) ->
     return checked_integer_literal_text(st, pos, ty, negative, "E0202")
 }
 
+// Divide by a literal radix using 32-bit limbs. Each partial dividend fits
+// in u64, so the compiler seed has no native 128-bit division dependencies.
+fn literal_divrem(value: u128, radix: u64) -> (u128, u128) {
+    if (value >> 64) == 0 {
+        let low = builtin.truncate[u64](value)
+        return (builtin.to[u128](low / radix), builtin.to[u128](low % radix))
+    }
+    let mut quotient: u128 = 0
+    let mut carry: u64 = 0
+    let mut shift: u128 = 96
+    while true {
+        let limb = builtin.to[u64](builtin.truncate[u32](value >> shift))
+        let partial = (carry << 32) | limb
+        quotient = (quotient << 32) | builtin.to[u128](partial / radix)
+        carry = partial % radix
+        if shift == 0 { break }
+        shift -= 32
+    }
+    return (quotient, builtin.to[u128](carry))
+}
+
 fn checked_integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: bool, code: String) -> String {
     let text: String = token_text(st, pos)
     let len: i64 = str_len(text)
@@ -64,8 +85,7 @@ fn checked_integer_literal_text(st: CompilerState, pos: i64, ty: i64, negative: 
     if !is_unsigned_type(ty) { limit = limit >> 1 }
     limit = limit >> builtin.lossy_to[u128](128 - width)
     if negative && !is_unsigned_type(ty) { limit += 1 }
-    let quotient: u128 = limit / base
-    let remainder: u128 = limit % base
+    let (quotient, remainder) = literal_divrem(limit, builtin.truncate[u64](base))
     let mut value: u128 = 0
     let mut too_large: bool = negative && is_unsigned_type(ty)
     while i < len {
@@ -102,8 +122,9 @@ fn unsigned_literal_text(value: u128) -> String {
     let bytes: i64 = ivec_new()
     let mut more: bool = true
     while more {
-        let _push: i64 = ivec_push(bytes, 48 + builtin.truncate[i64](remaining % 10))
-        remaining = remaining / 10
+        let (quotient, remainder) = literal_divrem(remaining, 10)
+        let _push: i64 = ivec_push(bytes, 48 + builtin.truncate[i64](remainder))
+        remaining = quotient
         more = remaining != 0
     }
     let out: i64 = buf_new()

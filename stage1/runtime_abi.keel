@@ -1,5 +1,7 @@
 package keelc_stage1
 
+import std.text.{replace_all}
+
 // The frozen bootstrap seed requires the lowercase C ABI spelling.
 
 extern "C" fn keel_argc() -> i64
@@ -10,8 +12,10 @@ extern "C" fn keel_read_file(path: String) -> String
 extern "C" fn keel_write_file(path: String, content: String) -> i64
 extern "C" fn keel_remove_file(path: String) -> i64
 extern "C" fn keel_remove_dir(path: String) -> i64
+extern "C" fn keel_rt_host_executable() -> String
 extern "C" fn keel_rt_host_os() -> String
 extern "C" fn keel_rt_host_arch() -> String
+extern "C" fn keel_rt_host_build_directory() -> String
 extern "C" fn keel_rt_host_realpath(path: String) -> String
 extern "C" fn keel_rt_host_dir_open(path: String) -> i64
 extern "C" fn keel_rt_host_dir_next(directory: i64, kind: *mut i64) -> String
@@ -43,25 +47,8 @@ extern "C" fn keel_svec_push(h: i64, s: String) -> i64
 extern "C" fn keel_svec_get(h: i64, idx: i64) -> String
 extern "C" fn keel_svec_set(h: i64, idx: i64, s: String) -> i64
 extern "C" fn keel_svec_len(h: i64) -> i64
-extern "C" fn keel_backend_source_root() -> String
-extern "C" fn keel_backend_installed_root() -> String
-extern "C" fn keel_backend_link_kir(kir: String, out_exe: String, keep_obj: String, opt_level: i64, self_link: i64, libraries: String) -> i64
-extern "C" fn keel_backend_link_kir_ex(kir: String, out_exe: String, keep_obj: String, opt_level: i64, self_link: i64, libraries: String, verify_llvm: i64, retain_debug_obj: i64) -> i64
-extern "C" fn keel_backend_link_shared_kir_ex(kir: String, out_lib: String, keep_obj: String, opt_level: i64, self_link: i64, libraries: String, verify_llvm: i64, retain_debug_obj: i64) -> i64
-extern "C" fn keel_backend_archive_kir(kir: String, output: String, keep_obj: String, opt_level: i64,
-    native_objects: String, verify_llvm: i64) -> i64
-extern "C" fn keel_backend_link_wasm_kir_ex(kir: String, output: String, keep_obj: String, opt_level: i64, target: String, chunks: i64, libraries: String, wasm_debug: i64) -> i64
-extern "C" fn keel_backend_last_timing_us(which: i64) -> i64
-extern "C" fn keel_backend_last_timings_json() -> String
-extern "C" fn keel_backend_require_kir_materialization()
 extern "C" fn keel_monotonic_now_ns() -> i64
 extern "C" fn keel_wall_now_ns() -> i64
-extern "C" fn keel_backend_inspect_kir_target(kir: String, opt_level: i64, emit_llvm: i64, graph: String, header: String, dump_ir: i64, target: String, wasm_debug: i64) -> i64
-extern "C" fn keel_backend_layout_target(triple: String) -> String
-extern "C" fn keel_backend_layout_open(declarations: String, triple: String) -> i64
-extern "C" fn keel_backend_layout_get(handle: i64, ty: String) -> String
-extern "C" fn keel_backend_layout_close(handle: i64)
-extern "C" fn keel_backend_is_host_target(triple: String) -> i64
 
 // ── Safe wrappers over C runtime primitives ───────────────────────────────────
 
@@ -252,4 +239,55 @@ fn canonical_file(path: String) -> String {
         i += 1
     }
     return buf_as_str(normalized)
+}
+
+fn host_root_path(path: String) -> String {
+    if path == "" { return "" }
+    let resolved = unsafe { keel_rt_host_realpath(path) }
+    return if unsafe { keel_rt_host_os() } == "windows" { replace_all(resolved, "\\", "/") } else { resolved }
+}
+
+fn host_root_has_std(root: String) -> bool {
+    if root == "" { return false }
+    let directory = unsafe { keel_rt_host_dir_open(path_join(root, "std")) }
+    if directory == 0 { return false }
+    unsafe { keel_rt_host_dir_close(directory) }
+    return true
+}
+
+fn host_installed_root() -> String {
+    let configured = host_root_path(unsafe { keel_env_get("KEEL_INSTALLED_ROOT") })
+    if host_root_has_std(configured) { return configured }
+    let executable = host_root_path(unsafe { keel_rt_host_executable() })
+    if executable == "" { return "" }
+    let prefix = path_dirname(path_dirname(executable))
+    if host_root_has_std(prefix) { return prefix }
+    let shared = path_join(prefix, "share/kova")
+    return if host_root_has_std(shared) { shared } else { "" }
+}
+
+fn host_source_root() -> String {
+    let installed = host_installed_root()
+    if installed != "" { return installed }
+    let configured = host_root_path(unsafe { keel_env_get("KEEL_SOURCE_ROOT") })
+    if host_root_has_std(configured) { return configured }
+    let executable = host_root_path(unsafe { keel_rt_host_executable() })
+    let response = host_root_path(unsafe { keel_env_get("KEEL_BACKEND_RSP") })
+    let mut result = host_source_ancestor(executable)
+    if result == "" { result = host_source_ancestor(response) }
+    if result == "" { result = host_source_ancestor(path_join(host_root_path("."), "keelc")) }
+    return result
+}
+
+fn host_source_ancestor(path: String) -> String {
+    if path == "" { return "" }
+    let mut dir = path_dirname(path)
+    while true {
+        if host_root_has_std(dir) && unsafe { keel_file_exists(path_join(dir, "include/keel/runtime/rt_types.h")) } != 0 {
+            return dir
+        }
+        let parent = path_dirname(dir)
+        if dir == parent { return "" }
+        dir = parent
+    }
 }

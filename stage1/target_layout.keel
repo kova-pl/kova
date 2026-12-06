@@ -3,6 +3,23 @@ package keelc_stage1
 import runtime_abi
 import state
 import kinds
+import llvm_kir_parse
+import std.bytes.{Bytes}
+
+extern "C" fn keel_llvm_bridge_canonical_layout_target(triple: String, output: *mut u8, capacity: usize) -> i32
+
+fn target_layout_description(triple: String) -> String {
+    let storage = Bytes.with_capacity(256) catch { return "" }
+    defer storage.destroy()
+    if unsafe { keel_llvm_bridge_canonical_layout_target(triple, storage.as_mut_ptr(), 256) } != 0 { return "" }
+    storage.set_len(256)
+    let mut end = 0
+    while end < 256 && storage.at(end) != Some(0) { end += 1 }
+    storage.set_len(end)
+    return storage.to_str() catch { "" }
+}
+
+struct TargetLayout { declarations: String, triple: String }
 
 // Collect semantic type IDs before constructing the type-only KIR input.
 // Non-type components (array lengths, qualifiers and effects) stay out.
@@ -43,7 +60,7 @@ fn collect_layout_members(st: CompilerState, seen: i64, types: i64, members: i64
     }
 }
 
-fn target_layout_open(st: CompilerState, types: i64) -> i64 {
+fn target_layout_open(st: CompilerState, types: i64) -> TargetLayout {
     let out = buf_new()
     buf_push_str(out, "KIR 2\n")
     let mut i = 0
@@ -52,7 +69,7 @@ fn target_layout_open(st: CompilerState, types: i64) -> i64 {
         let kind = aggregate_kind(st, ty)
         if kind >= AGG_STRUCT && kind <= AGG_ENUM {
             let decl = svec_get(ivec_get(aggregate_entry(st, ty), 4), 1)
-            if str_eq(decl, "") { return 0 }
+            if str_eq(decl, "") { return TargetLayout { declarations: "", triple: "" } }
             buf_push_str(out, decl + type_layout_attributes(st, ty, false) + "\n")
         } else if kind == AGG_ARRAY {
             buf_push_str(out, fixed_array_declaration(st, ty) + "\n")
@@ -73,21 +90,20 @@ fn target_layout_open(st: CompilerState, types: i64) -> i64 {
         }
         i += 1
     }
-    return unsafe { keel_backend_layout_open(buf_as_str(out), svec_get(st.target_config, 3)) }
+    return TargetLayout { declarations: buf_as_str(out), triple: svec_get(st.target_config, 3) }
 }
 
-fn target_layout_get(st: CompilerState, handle: i64, ty: i64) -> i64 {
-    let text = unsafe { keel_backend_layout_get(handle, ty_to_kir(st, ty)) }
+fn target_layout_get(st: CompilerState, layout: TargetLayout, ty: i64) -> i64 {
     let result = ivec_new()
-    let mut i = 0
-    while i < str_len(text) {
-        let mut value = 0
-        while i < str_len(text) && str_at(text, i) != 32 {
-            value = value * 10 + str_at(text, i) - 48
-            i += 1
-        }
-        let _metric = ivec_push(result, value)
-        i += 1
+    if layout.declarations == "" { return result }
+    let metrics = lkp_query_type_layout(layout.declarations, layout.triple, "", ty_to_kir(st, ty)) catch { return result }
+    defer lkp_free_type_layout(metrics)
+    let _size = ivec_push(result, builtin.lossy_to[i64](metrics.size))
+    let _align = ivec_push(result, builtin.lossy_to[i64](metrics.alignment))
+    for field in metrics.fields {
+        let _offset = ivec_push(result, builtin.lossy_to[i64](field.offset))
+        let _field_size = ivec_push(result, builtin.lossy_to[i64](field.size))
+        let _field_align = ivec_push(result, builtin.lossy_to[i64](field.alignment))
     }
     return result
 }
@@ -97,7 +113,6 @@ fn meta_layout_metric(st: CompilerState, pos: i64, ty: i64, index: i64) -> i64 {
     collect_layout_types(st, sym_index_new(), types, ty)
     let handle = target_layout_open(st, types)
     let layout = target_layout_get(st, handle, ty)
-    unsafe { keel_backend_layout_close(handle) }
     if ivec_len(layout) <= index {
         report_error_at(st, pos, "E0815", "target layout is unavailable for " + type_name(st, ty))
         return -1

@@ -132,19 +132,19 @@ def linker_arguments(raw, build_dir):
             yield arg
 
 
-def host_libraries(cxx):
+def host_libraries(compiler):
     # Direct LLD calls need the host C++ runtime normally added by the compiler driver.
     if sys.platform == "darwin":
         return ["-lc++"]
     if sys.platform == "win32":
         # Retain the COFF symbol table on self-linked compilers for the Stage-0 audit.
-        return ["/debug:dwarf", "msvcprt.lib"]
+        return ["/debug:dwarf", "/Brepro", "msvcprt.lib"]
     libraries = []
     # Static LLVM can call outlined ARM64 atomic helpers from libgcc.a.
     for library in ("libstdc++.so", "libgcc.a", "libgcc_s.so.1"):
-        path = subprocess.check_output([cxx, f"-print-file-name={library}"], text=True).strip()
+        path = subprocess.check_output([compiler, f"-print-file-name={library}"], text=True).strip()
         if not Path(path).is_file():
-            raise ValueError(f"{cxx} could not locate {library}")
+            raise ValueError(f"{compiler} could not locate {library}")
         libraries.append(str(Path(path).absolute()))
     return libraries + ["-lpthread", "-lm", "-ldl"]
 
@@ -160,7 +160,7 @@ def quote_argument(arg):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("build_dir", type=Path, nargs="?", default=Path("build"))
-    parser.add_argument("cxx", nargs="?", default=os.environ.get("CXX", "c++"))
+    parser.add_argument("compiler", nargs="?", default=os.environ.get("CC", "cc"))
     args = parser.parse_args()
     build_dir = args.build_dir.resolve()
     target = "keelc-seed-boot"
@@ -172,7 +172,7 @@ def main():
         if not entries:
             raise ValueError(f"no native link inputs for {target} in {build_dir}")
         # Link order and repeated archives can be significant for static linking.
-        entries.extend(lib for lib in host_libraries(args.cxx) if lib not in entries)
+        entries.extend(lib for lib in host_libraries(args.compiler) if lib not in entries)
         rsp = build_dir / "keel_backend_libs.rsp"
         rsp.write_text("".join(quote_argument(arg) + "\n" for arg in entries), encoding="utf-8")
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:

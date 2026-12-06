@@ -50,6 +50,9 @@ keel_fs_t keel_osfs_as_fs(keel_osfs_t* fs);
  * writes create a missing file and can extend it. */
 keel_io_err_t keel_osfs_read_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t offset,
                                uint8_t* data, size_t len, size_t* out_n);
+/* Scalar ABI for callers that share LLVM bitcode between native targets. */
+keel_io_err_t keel_osfs_read_at_bytes(keel_osfs_t* fs, const char* path, size_t path_len,
+                                    uint64_t offset, uint8_t* data, size_t len, size_t* out_n);
 keel_io_err_t keel_osfs_write_at(keel_osfs_t* fs, keel_path_view_t path, uint64_t offset,
                                 const uint8_t* data, size_t len, size_t* out_n);
 keel_io_err_t keel_osfs_mkdir_all(keel_osfs_t* fs, keel_path_view_t path);

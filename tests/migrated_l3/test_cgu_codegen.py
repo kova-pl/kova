@@ -1,11 +1,11 @@
 """Black-box migration of tests/test_cgu_codegen.cpp.
 
 Run with the build's public keelc and, optionally, its linker response file.
-The Keel probe passes fixtures to the existing KIR C ABI so malformed and
-legacy KIR, backend status codes, and per-link timings remain observable.
+The Keel probe passes raw KIR to Stage-1 and reads the backend timings.
 """
 
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -14,28 +14,19 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+
+from backend_probe import PROBE_IMPORTS, build_probe
 
 
 WASM_TARGETS = ("wasm32-unknown-unknown", "wasm64-unknown-unknown")
 
-PROBE = """\
-package keelc_stage1
-import host_frontend_cache
-
-extern "c" fn keel_argv(index: i64) -> String
-extern "c" fn keel_read_file(path: String) -> String
-extern "c" fn keel_backend_inspect_kir_target(kir: String, opt: i64, llvm: i64, graph: String,
-    header: String, dump: i64, target: String, debug: i64) -> i64
-extern "c" fn keel_backend_link_kir_ex(kir: String, output: String, obj: String, opt: i64,
-    self_link: i64, libraries: String, verify: i64, retain: i64) -> i64
-extern "c" fn keel_backend_link_shared_kir_ex(kir: String, output: String, obj: String, opt: i64,
-    self_link: i64, libraries: String, verify: i64, retain: i64) -> i64
-extern "c" fn keel_backend_link_wasm_kir(kir: String, output: String, obj: String, opt: i64,
-    target: String, chunks: i64, libraries: String) -> i64
-extern "c" fn keel_backend_last_timings_json() -> String
-
-fn main() -> i64 {
+PROBE = PROBE_IMPORTS.replace("import llvm_ir_lower", """import keelc_s1
+import llvm_ir_lower
+import host_codegen_cache
+import host_frontend_cache""") + """
+fn probe_main() -> i64 {
     let mode = unsafe { keel_argv(1) }
     let input = unsafe { keel_argv(2) }
     let arg = unsafe { keel_argv(3) }
@@ -47,26 +38,54 @@ fn main() -> i64 {
     }
     let kir = unsafe { keel_read_file(input) }
     let extra = unsafe { keel_argv(4) }
+    let backend = host_create_llvm_backend()
+    defer lil_backend_destroy(backend)
     if mode == "inspect" || mode == "inspect-opt" {
-        let opt: i64 = if mode == "inspect-opt" { 2 } else { 0 }
-        return unsafe { keel_backend_inspect_kir_target(kir, opt, 1, "", "", 0, arg, 0) }
+        return probe_inspect(backend, kir, LilBackendOptions {
+            opt_level: if mode == "inspect-opt" { 2 } else { 0 }, target: arg,
+        }, true)
     }
-    let status = unsafe {
-        if mode == "wasm" {
-            keel_backend_link_wasm_kir(kir, arg, "", 0, extra, 0, "")
-        } else if mode == "shared" {
-            keel_backend_link_shared_kir_ex(kir, arg, "", 0, 0, "", 0, 0)
-        } else if mode == "release" {
-            keel_backend_link_kir_ex(kir, arg, extra, 2, 0, "", 1, 0)
-        } else {
-            let retain: i64 = if mode == "debug" { 1 } else { 0 }
-            keel_backend_link_kir_ex(kir, arg, extra, 0, 0, "", 0, retain)
-        }
+    let options = LilBackendOptions {
+        opt_level: if mode == "release" { 2 } else { 0 },
+        target: if mode == "wasm" { extra } else { "" },
+        keep_object: if mode == "wasm" { "" } else { extra },
+        retain_debug_object: mode == "debug",
     }
-    println(unsafe { keel_backend_last_timings_json() })
-    return status
+    let result = with (LIL_CACHE_SERVICES: hcc_cache_services()) {
+        if mode == "wasm" { lil_backend_link_wasm_kir_ex(backend, kir, arg, options, false) }
+        else if mode == "shared" { lil_backend_link_shared_kir_ex(backend, kir, arg, options) }
+        else { lil_backend_link_kir_ex(backend, kir, arg, options) }
+    }
+    println(lil_backend_last_timings_json(backend))
+    return host_kir_status(result)
 }
 """
+
+
+REACTOR_SLEEP_KIR = """\
+KIR 2
+EXT keel_io_reactor_create i64
+EXT keel_io_reactor_destroy void i64
+EXT keel_io_reactor_sleep_ns i64 i64 i64 i64
+FN make_reactor i64
+RET (call keel_io_reactor_create)
+ENDFN
+ATTR fn make_reactor export "test_make_reactor"
+FN drop_reactor void reactor:i64
+EXPR (call keel_io_reactor_destroy (var reactor))
+RET
+ENDFN
+ATTR fn drop_reactor export "test_drop_reactor"
+FN sleep i64 reactor:i64 ns:i64 token:i64
+RET (call keel_io_reactor_sleep_ns (var reactor) (var ns) (var token))
+ENDFN
+ATTR fn sleep may_suspend
+FN explicit_token i64
+RET (call keel_io_reactor_sleep_ns (scalar i64 123) (scalar i64 456) (scalar i64 789))
+ENDFN
+ATTR fn explicit_token may_suspend
+"""
+
 
 MODAL_SOURCE = """\
 enum Choice { Value(i64), Empty }
@@ -280,16 +299,7 @@ class CguCodegenTests(unittest.TestCase):
             TMP=str(cls.suite),
             TEMP=str(cls.suite),
         )
-        stage1 = Path(__file__).resolve().parents[2] / "stage1"
-        for module in ("host_frontend_cache", "build_cas", "build_dag", "runtime_abi"):
-            shutil.copy2(stage1 / f"{module}.keel", cls.suite)
-        source = cls.suite / "probe.keel"
-        source.write_text(PROBE, encoding="utf-8")
-        cls.probe = cls.suite / ("probe" + cls.compiler.suffix)
-        result = invoke(cls.compiler, "build", source, "--self-link", "--opt=2", "-o", cls.probe,
-                        cwd=cls.suite, env=cls.env, timeout=300)
-        if result.returncode:
-            raise AssertionError(transcript(result))
+        cls.probe = build_probe(cls.compiler, cls.suite, PROBE, env=cls.env)
 
     def setUp(self):
         self.work = self.suite / self._testMethodName
@@ -388,8 +398,8 @@ class CguCodegenTests(unittest.TestCase):
         path = self.write("cleanup.keel", CLEANUP_SOURCE)
         self.command(self.compiler, "check", path)
         llvm = self.source_llvm(path)
+        self.assertRegex(llvm, r'alloca (?:\{ ptr, ptr, ptr, i32, i32 \}|%"struct\.\$stack\.words\.5")')
         for marker in (
-            "alloca { ptr, ptr, ptr, i32, i32 }",
             "call void @keel_cleanup_push",
             "call void @keel_cleanup_disarm",
             "call void @keel_cleanup_unwind_to",
@@ -602,6 +612,69 @@ CTX_SLOT other "widget-fp" "widget.slot"
             self.assertGreaterEqual(len(objects), 2, debug_map)
             for obj in objects:
                 self.assertTrue((self.work / obj).is_file(), obj)
+
+    def test_completed_poll_slot_ir(self):
+        original = self.env.get("KEEL_CORO_MODE")
+        self.env["KEEL_CORO_MODE"] = "stackless"
+        try:
+            llvm = self.inspect("KIR 2\nFN once i64\nRET (int 42)\nENDFN\nATTR fn once may_suspend\n")
+        finally:
+            if original is None:
+                self.env.pop("KEEL_CORO_MODE")
+            else:
+                self.env["KEEL_CORO_MODE"] = original
+        poll = llvm.split("define i32 @keel_sl_fn_once(", 1)[1].split("\n}", 1)[0]
+        self.assertIn("icmp eq ptr", poll)
+        self.assertIn("label %keel.sl.completed, label %keel.sl.unfinished", poll)
+        completed = poll.split("\nkeel.sl.completed:", 1)[1].split("\nkeel.sl.unfinished:", 1)[0]
+        self.assertIn("ret i32 0", completed)
+        self.assertNotIn("call", completed)
+        self.assertIn("store ptr inttoptr (i64 1 to ptr)", poll)
+
+    def test_explicit_sleep_token_ir(self):
+        llvm = self.inspect(REACTOR_SLEEP_KIR)
+        self.assertIn("call i32 @keel_sl_reactor_sleep_arm(i64 123, i64 456, i64 789, ptr ", llvm)
+        self.assertIn("call i32 @keel_sl_reactor_sleep_poll", llvm)
+        self.assertIn("call void @keel_reactor_timer_release", llvm)
+
+    @unittest.skipIf(sys.platform == "win32", "The native host poll fixture uses POSIX shared libraries")
+    def test_native_sleep_poll(self):
+        image, _, _ = self.build(REACTOR_SLEEP_KIR, "sleep-poll.so", mode="shared")
+        library = ctypes.CDLL(str(image))
+
+        class Slot(ctypes.Structure):
+            _fields_ = [("handle", ctypes.c_void_p), ("result", ctypes.c_int64)]
+
+        create = library.test_make_reactor
+        create.argtypes, create.restype = [], ctypes.c_int64
+        close = library.test_drop_reactor
+        close.argtypes, close.restype = [ctypes.c_int64], None
+        destroy = library.keel_sl_coro_destroy
+        destroy.argtypes, destroy.restype = [ctypes.c_void_p], None
+        poll = library.keel_sl_fn_sleep
+        poll.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64,
+                         ctypes.c_int64, ctypes.POINTER(Slot)]
+        poll.restype = ctypes.c_int32
+        pending, ready, io_closed = 1, 0, 2
+        reactor = create()
+        self.assertNotEqual(reactor, 0)
+        long_sleep = 10_000_000_000
+        closing, abandoned, expiring = Slot(), Slot(), Slot()
+        try:
+            self.assertEqual(poll(None, None, reactor, long_sleep, 0, closing), pending)
+            self.assertEqual(poll(None, None, reactor, long_sleep, 0, closing), pending)
+            self.assertEqual(poll(None, None, reactor, long_sleep, 0, abandoned), pending)
+            destroy(abandoned.handle)
+            self.assertEqual(poll(None, None, reactor, 1_000_000, 0, expiring), pending)
+            deadline = time.monotonic() + 5
+            while (status := poll(None, None, reactor, 1_000_000, 0, expiring)) == pending:
+                self.assertLess(time.monotonic(), deadline, "host-polled timer did not expire")
+                time.sleep(0.001)
+            self.assertEqual((status, expiring.result), (ready, 0))
+        finally:
+            close(reactor)
+        self.assertEqual(poll(None, None, reactor, long_sleep, 0, closing), ready)
+        self.assertEqual(closing.result, io_closed)
 
     @unittest.skip("The compiler exposes emitted DWARF, not the raw KIR location table. "
                    "Exact file-table size, stored numeric file ID and raw instruction count are unobservable.")

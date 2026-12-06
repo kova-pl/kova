@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from backend_probe import PROBE_IMPORTS, build_probe
+
 WASM32 = "wasm32-unknown-unknown"
 WASM64 = "wasm64-unknown-unknown"
 WASIP2 = "wasm32-wasip2"
@@ -351,41 +353,25 @@ const fs = require("node:fs");
 """
 
 
-# The public CLI accepts Keel source. Use the same C ABI as the original
-# native KIR tests for inputs whose KIR spelling is part of the fixture.
-KIR_PROBE = r"""
-extern "c" fn keel_argv(index: i64) -> String
-extern "c" fn keel_read_file(path: String) -> String
-extern "c" fn keel_str_eq_cstr(a: String, b: String) -> i64
-extern "c" fn keel_backend_link_kir_ex(kir: String, output: String, object: String,
-    level: i64, self_link: i64, libraries: String, verify: i64, retain: i64) -> i64
-extern "c" fn keel_backend_inspect_kir_target(kir: String, level: i64, emit: i64,
-    graph: String, header: String, dump_ir: i64, target: String, wasm_debug: i64) -> i64
-extern "c" fn keel_backend_link_wasm_kir_ex(kir: String, output: String, object: String,
-    level: i64, target: String, chunks: i64, libraries: String, wasm_debug: i64) -> i64
-
-fn main() -> i64 {
-    return unsafe {
-        let mode = keel_argv(1)
-        let kir = keel_read_file(keel_argv(2))
-        let opt = keel_argv(3)
-        let output = keel_argv(4)
-        let target = keel_argv(5)
-        let level = if keel_str_eq_cstr(opt, "3") != 0 { 3 }
-                    else if keel_str_eq_cstr(opt, "2") != 0 { 2 }
-                    else { 0 }
-        if keel_str_eq_cstr(mode, "parse") != 0 {
-            keel_backend_inspect_kir_target(kir, level, 0, "", "", 0, target, 0)
-        } else if keel_str_eq_cstr(mode, "llvm") != 0 {
-            keel_backend_inspect_kir_target(kir, level, 1, "", "", 0, target, 0)
-        } else if keel_str_eq_cstr(mode, "wasm") != 0 {
-            keel_backend_link_wasm_kir_ex(kir, output, "", level, target, 0, "", 0)
-        } else if keel_str_eq_cstr(mode, "chunk") != 0 {
-            keel_backend_link_wasm_kir_ex(kir, output, "", level, target, 1, "", 0)
-        } else {
-            keel_backend_link_kir_ex(kir, output, "", level, 0, "", 0, 0)
-        }
+KIR_PROBE = PROBE_IMPORTS + """
+fn probe_main() -> i64 {
+    let mode = unsafe { keel_argv(1) }
+    let kir = unsafe { keel_read_file(keel_argv(2)) }
+    let opt = unsafe { keel_argv(3) }
+    let output = unsafe { keel_argv(4) }
+    let options = LilBackendOptions {
+        opt_level: if opt == "3" { 3 } else if opt == "2" { 2 } else { 0 },
+        target: unsafe { keel_argv(5) },
     }
+    let backend = host_create_llvm_backend()
+    defer lil_backend_destroy(backend)
+    if mode == "parse" || mode == "llvm" {
+        return probe_inspect(backend, kir, options, mode == "llvm")
+    }
+    if mode == "wasm" || mode == "chunk" {
+        return host_kir_status(lil_backend_link_wasm_kir_ex(backend, kir, output, options, mode == "chunk"))
+    }
+    return host_llvm_link(backend, kir, output, options, false, false)
 }
 """
 
@@ -571,12 +557,19 @@ def check_inline_select(compiler, work):
 def check_invariant_and_context_hoisting(compiler, work):
     source = write(work, "dyn.keel", DYN_CALL)
     ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
-    assert "vfn_ptr" in ir, ir
-    assert "!invariant.load" in ir, ir
+    body = function_body(ir, "@keel_fn_read")
+    slot = re.search(r"(%[\w.]+) = load ptr, [^\n]*!invariant\.load", body)
+    assert slot and re.search(r"call i64 " + re.escape(slot[1]) + r"\(", body), body
 
     source = write(work, "context.keel", CONTEXT)
     ir = checked(compiler, "check", source, "-O3", "--emit-llvm").decode()
-    assert "ctx.cached" in ir, ir
+    body = function_body(ir, "@keel_fn_contextual")
+    lookup = next((block for block in body.split("\n\n") if "@keel_ctx_get" in block), "")
+    assert lookup and "phi " not in lookup, body
+    assert body.count("call ptr @keel_ctx_get") == 1, body
+    executable = work / ("context" + EXE)
+    build_source(compiler, source, executable, 3)
+    assert checked(executable) == b""
 
 
 def check_logical_short_circuit(compiler, work):
@@ -606,9 +599,9 @@ def check_compact_result_returns(compiler, work):
         assert "define { i64, i64 } @keel_fn_result_forward(" in ir, ir
         # Stage-1 takes the address of the closure entry point. Inspect the
         # signature of the function supplied to the indirect call.
-        assert "ptr @keel_fn_result_callback.closure" in ir, ir
+        assert re.search(r"ptr @keel_fn_result_callback(?:\.closure)?\b", ir), ir
         assert re.search(
-            r"^define (?:internal )?\{ i1, i64, %enum\.Fault \} @keel_fn_result_callback\.closure\(",
+            r"^define (?:internal )?\{ i1, i64, %enum\.Fault \} @keel_fn_result_callback(?:\.closure)?\(",
             ir, re.MULTILINE,
         ), ir
     assert checked(executable, combined=True) == b"leave forward\n" * 4
@@ -620,12 +613,12 @@ def main():
     args = parser.parse_args()
     compiler = args.compiler.resolve()
 
+    os.environ.setdefault("KEEL_BACKEND_RSP", str(compiler.with_name("keel_backend_libs.rsp")))
+
     with TemporaryDirectory(prefix="keel-llvm-perf-") as directory:
         work = Path(directory)
         os.environ["KEEL_CACHE_DIR"] = str(work / "cache")
-        source = write(work, "kir-probe.keel", KIR_PROBE)
-        probe = work / ("kir-probe" + EXE)
-        checked(compiler, "build", source, "-O3", "--self-link", "-o", probe)
+        probe = build_probe(compiler, work, KIR_PROBE)
         check_arrays(probe, work)
         check_release_size_and_strip(probe, work)
         check_wasm_libc(probe, work)

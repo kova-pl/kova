@@ -93,7 +93,7 @@ typedef struct keel_llvm_bridge_link_options {
  * a caller-owned handle and retains its own target configuration. On failure
  * it clears out_cgu when supplied. Use a handle from one thread at a time.
  *
- * Use create, load_ir, emit_object and destroy in that order. After create
+ * Use create, load_ir, optional optimization and emissions, then destroy. After create
  * and before load_ir, get_target_info can be called to build target-specific
  * IR. It requires out_target and returns the resolved triple and LLVM data
  * layout of the same target machine used for object emission. Both strings
@@ -102,7 +102,13 @@ typedef struct keel_llvm_bridge_link_options {
  *
  * load_ir parses and verifies once using LLVM assembly bytes with no trailing
  * NUL required. The module must agree with the CGU triple and data layout
- * when they are present in the assembly. emit_object writes a relocatable
+ * when they are present in the assembly. optimize runs the LLVM NewPM pipeline
+ * once at the selected IR optimization level (0 through 3).
+ * run_coroutine_passes runs only the LLVM coroutine pipeline on a loaded CGU.
+ * emit_ir and
+ * emit_bitcode can be called repeatedly on a loaded or optimized CGU. Bitcode
+ * includes a ThinLTO summary and hash when thin_lto is 1, or is regular LLVM
+ * bitcode usable for full LTO when thin_lto is 0. emit_object writes a relocatable
  * object and, when split DWARF is enabled, a sidecar. Supply both a nonempty
  * split_dwarf_name at create and a nonempty split_dwarf_output_path at emit,
  * or pass NULL for both. An empty string or mismatched settings are an
@@ -110,8 +116,9 @@ typedef struct keel_llvm_bridge_link_options {
  * UNSUPPORTED_TARGET when split_dwarf_name is set. The output paths can be
  * temporary. The caller can publish both files after emission succeeds, and
  * the object references the configured name regardless of the sidecar's
- * emission path. After a load failure or an emit attempt the only operation
- * on the handle is destroy. Destroy releases dependent builders and passes,
+ * emission path. After a load failure, an optimization pipeline failure or an
+ * object emission attempt the only operation on the handle is destroy.
+ * Destroy releases dependent builders and passes,
  * the module, the context, and the target machine in that order. Passing
  * NULL to destroy is valid.
  *
@@ -123,7 +130,38 @@ typedef struct keel_llvm_bridge_link_options {
  * may discard partial files after an I/O, emit or link failure.
  */
 
+/* Target queries select the host for a NULL or empty triple. The string
+ * queries require room for a terminating NUL and clear the buffer on failure
+ * when cap is nonzero. canonical_layout_target writes the resolved LLVM
+ * triple, pointer size in bytes and endianness ("little" or "big"), separated
+ * by spaces. is_host_target returns 1 for a compatible native triple, else 0.
+ *
+ * layout_query accepts LLVM type declarations (NULL for none) and a type
+ * expression such as "%Pair", "ptr", or "{ i8, i32 }". A bare identified
+ * struct name is also accepted. It returns allocation size and ABI alignment
+ * in bytes and a NUL-terminated JSON array of immediate struct field offsets
+ * in bytes (empty array for other types). All three outputs are required.
+ * Outputs are cleared on failure. Only fixed-size types and void are
+ * supported. Void has size 0 and alignment 1.
+ *
+ * write_archive requires at least one member. The archive is deterministic,
+ * has a symbol table, and uses the format indicated by its first member.
+ */
 #ifndef KEEL_LLVM_BRIDGE_USE_STUBS
+/* Return the compressed size including gzip framing, or -1 on failure. */
+int64_t keel_llvm_bridge_gzip_size(const uint8_t *data, int64_t size);
+/* Write JSON records (name, flags, kind, size) from a Wasm object or archive.
+ * Flags and kind use the WebAssembly linking convention. */
+keel_llvm_bridge_status keel_llvm_bridge_wasm_symbols(
+    const char *path, const char *output_path, keel_llvm_bridge_error *error);
+keel_llvm_bridge_status keel_llvm_bridge_default_host_triple(char *buf, size_t cap);
+int32_t keel_llvm_bridge_is_host_target(const char *triple);
+keel_llvm_bridge_status keel_llvm_bridge_canonical_layout_target(
+    const char *triple, char *buf, size_t cap);
+keel_llvm_bridge_status keel_llvm_bridge_layout_query(
+    const char *triple, const char *ir_decls, const char *type_name,
+    uint64_t *out_size, uint64_t *out_align, char *out_field_offsets_json,
+    size_t json_cap, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_create(
     const keel_llvm_bridge_cgu_options *options,
     keel_llvm_bridge_cgu **out_cgu, keel_llvm_bridge_error *error);
@@ -133,10 +171,26 @@ keel_llvm_bridge_status keel_llvm_bridge_cgu_get_target_info(
 keel_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
     keel_llvm_bridge_cgu *cgu, const char *ir, size_t ir_size,
     keel_llvm_bridge_error *error);
+/* Load bitcode with an empty triple and data layout into a native CGU.
+ * The caller must supply IR lowered for a portable 64-bit native ABI. */
+keel_llvm_bridge_status keel_llvm_bridge_cgu_load_portable_bitcode(
+    keel_llvm_bridge_cgu *cgu, const char *path, keel_llvm_bridge_error *error);
+keel_llvm_bridge_status keel_llvm_bridge_cgu_optimize(
+    keel_llvm_bridge_cgu *cgu, uint32_t opt_level, keel_llvm_bridge_error *error);
+keel_llvm_bridge_status keel_llvm_bridge_cgu_run_coroutine_passes(
+    keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_error *error);
+keel_llvm_bridge_status keel_llvm_bridge_cgu_emit_ir(
+    keel_llvm_bridge_cgu *cgu, const char *output_path, keel_llvm_bridge_error *error);
+keel_llvm_bridge_status keel_llvm_bridge_cgu_emit_bitcode(
+    keel_llvm_bridge_cgu *cgu, const char *output_path, uint32_t thin_lto,
+    keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_cgu_emit_object(
     keel_llvm_bridge_cgu *cgu, const char *output_path,
     const char *split_dwarf_output_path, keel_llvm_bridge_error *error);
 void keel_llvm_bridge_cgu_destroy(keel_llvm_bridge_cgu *cgu);
+keel_llvm_bridge_status keel_llvm_bridge_write_archive(
+    const char *output_path, const char *const *member_paths, size_t member_count,
+    keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_link_native(
     const keel_llvm_bridge_link_options *options, keel_llvm_bridge_error *error);
 keel_llvm_bridge_status keel_llvm_bridge_link_wasm(
@@ -150,6 +204,62 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_stub_error(keel_llvm_brid
         memcpy(error->message, message, sizeof(message));
     }
     return KEEL_LLVM_BRIDGE_UNAVAILABLE;
+}
+
+static inline int64_t keel_llvm_bridge_gzip_size(const uint8_t *data, int64_t size)
+{
+    (void)data;
+    (void)size;
+    return -1;
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_wasm_symbols(
+    const char *path, const char *output_path, keel_llvm_bridge_error *error)
+{
+    (void)path;
+    (void)output_path;
+    return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_default_host_triple(char *buf, size_t cap)
+{
+    if (buf != NULL && cap != 0) {
+        buf[0] = '\0';
+    }
+    return KEEL_LLVM_BRIDGE_UNAVAILABLE;
+}
+
+static inline int32_t keel_llvm_bridge_is_host_target(const char *triple)
+{
+    (void)triple;
+    return 0;
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_canonical_layout_target(
+    const char *triple, char *buf, size_t cap)
+{
+    (void)triple;
+    return keel_llvm_bridge_default_host_triple(buf, cap);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_layout_query(
+    const char *triple, const char *ir_decls, const char *type_name,
+    uint64_t *out_size, uint64_t *out_align, char *out_field_offsets_json,
+    size_t json_cap, keel_llvm_bridge_error *error)
+{
+    (void)triple;
+    (void)ir_decls;
+    (void)type_name;
+    if (out_size != NULL) {
+        *out_size = 0;
+    }
+    if (out_align != NULL) {
+        *out_align = 0;
+    }
+    if (out_field_offsets_json != NULL && json_cap != 0) {
+        out_field_offsets_json[0] = '\0';
+    }
+    return keel_llvm_bridge_stub_error(error);
 }
 
 static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_create(
@@ -185,6 +295,37 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_load_ir(
     return keel_llvm_bridge_stub_error(error);
 }
 
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_optimize(
+    keel_llvm_bridge_cgu *cgu, uint32_t opt_level, keel_llvm_bridge_error *error)
+{
+    (void)cgu;
+    (void)opt_level;
+    return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_run_coroutine_passes(
+    keel_llvm_bridge_cgu *cgu, keel_llvm_bridge_error *error)
+{
+    (void)cgu;
+    return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_emit_ir(
+    keel_llvm_bridge_cgu *cgu, const char *output_path, keel_llvm_bridge_error *error)
+{
+    (void)cgu;
+    (void)output_path;
+    return keel_llvm_bridge_stub_error(error);
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_emit_bitcode(
+    keel_llvm_bridge_cgu *cgu, const char *output_path, uint32_t thin_lto,
+    keel_llvm_bridge_error *error)
+{
+    (void)thin_lto;
+    return keel_llvm_bridge_cgu_emit_ir(cgu, output_path, error);
+}
+
 static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_emit_object(
     keel_llvm_bridge_cgu *cgu, const char *output_path,
     const char *split_dwarf_output_path, keel_llvm_bridge_error *error)
@@ -198,6 +339,16 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_cgu_emit_object(
 static inline void keel_llvm_bridge_cgu_destroy(keel_llvm_bridge_cgu *cgu)
 {
     (void)cgu;
+}
+
+static inline keel_llvm_bridge_status keel_llvm_bridge_write_archive(
+    const char *output_path, const char *const *member_paths, size_t member_count,
+    keel_llvm_bridge_error *error)
+{
+    (void)output_path;
+    (void)member_paths;
+    (void)member_count;
+    return keel_llvm_bridge_stub_error(error);
 }
 
 static inline keel_llvm_bridge_status keel_llvm_bridge_link_native(
