@@ -17,7 +17,7 @@
 
 #if defined(_WIN32)
 #include <winsock2.h>
-#include <windows.h>
+#include "rt_windows_utf8.h"
 #include <io.h>
 #include <wchar.h>
 #else
@@ -72,22 +72,6 @@ static const char *host_copy_text(const char *text, size_t length) {
 }
 
 #else
-static wchar_t *host_wide(const char *text) {
-    const int size = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
-    if (!size) {
-        errno = EINVAL;
-        return NULL;
-    }
-    wchar_t *wide = malloc((size_t)size * sizeof(*wide));
-    if (!wide) return NULL;
-    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, size)) {
-        free(wide);
-        errno = EINVAL;
-        return NULL;
-    }
-    return wide;
-}
-
 static char *host_utf8(const wchar_t *wide) {
     const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1,
                                          NULL, 0, NULL, NULL);

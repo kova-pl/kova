@@ -23,7 +23,7 @@ void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
 #include <string.h>
 #if defined(_WIN32)
 #include <direct.h>
-#include <windows.h>
+#include "rt_windows_utf8.h"
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -1046,16 +1046,22 @@ static bool keel_path_is_separator(char c) {
 int64_t keel_file_exists(const char* path) {
     if (!path) return 0;
 #if defined(_WIN32)
+    wchar_t* wide = host_wide(path);
+    if (!wide) return 0;
     /* Stage-1 appends "/." to test for a directory. The CRT normalizes
      * that suffix before fopen and opens the resulting path as a file. */
     const size_t len = strlen(path);
     if ((len && keel_path_is_separator(path[len - 1])) ||
         (len >= 2 && path[len - 1] == '.' && keel_path_is_separator(path[len - 2]))) {
-        const DWORD attributes = GetFileAttributesA(path);
+        const DWORD attributes = GetFileAttributesW(wide);
+        free(wide);
         return attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
     }
-#endif
+    FILE* f = _wfopen(wide, L"rb");
+    free(wide);
+#else
     FILE* f = fopen(path, "rb");
+#endif
     if (!f) return 0;
     fclose(f);
     return 1;

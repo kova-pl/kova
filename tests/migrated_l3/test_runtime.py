@@ -1025,6 +1025,13 @@ static void test_stage1_cli_helpers(void) {
     CHECK(keel_file_exists("./.") == 1);
     CHECK(keel_remove_file(file) == 0 && !path_exists(file));
     CHECK(keel_remove_file(file) == -1);
+#if defined(_WIN32)
+    const wchar_t* unicode_file = L".keel_runtime_\x2013.keel";
+    stream = _wfopen(unicode_file, L"wb");
+    CHECK(stream != NULL && fclose(stream) == 0);
+    CHECK(keel_file_exists(".keel_runtime_\xe2\x80\x93.keel") == 1);
+    CHECK(DeleteFileW(unicode_file) != 0);
+#endif
     const char* name = "KEEL_WAVE1_TEST_ENV";
 #ifdef _WIN32
     CHECK(_putenv_s(name, "stage1-value") == 0);
