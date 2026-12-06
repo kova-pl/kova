@@ -802,7 +802,7 @@ if(UNIX OR WIN32)
     add_custom_command(
         OUTPUT "${_keel_obsd_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_obsd_dir}"
-        COMMAND "${_keel_stage1_exe}" build stage1/obsd_main.keel
+        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build stage1/obsd_main.keel
                 "--link-lib=$<TARGET_FILE:keel_rt_obs_stub>" -o "${_keel_obsd_exe}"
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
