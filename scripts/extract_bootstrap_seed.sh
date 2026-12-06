@@ -281,7 +281,7 @@ CC="$CC_BIN" CXX="$CXX_BIN" cmake -S "$ROOT_DIR" -B "$BLIND_BUILD" \
     "${EXTRA_CMAKE_ARGS[@]}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DKEEL_BOOTSTRAP_FROM_SEED=ON \
-    -DKEEL_BOOTSTRAP_SEED="$STAGED_KIR"
+    -DKEEL_BOOTSTRAP_SEED="$STAGED_BC"
 
 echo "[4/5] Verifying the blind Stage-2 == Stage-3 fixed point..."
 bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BLIND_BUILD"
