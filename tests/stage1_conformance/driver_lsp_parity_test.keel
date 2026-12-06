@@ -77,6 +77,32 @@ fn parity_notification(server: LspServer, method: String, params: String) -> Str
     return lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"method\":\"" ++ method ++
         "\",\"params\":" ++ params ++ "}", parity_query)
 }
+fn parity_windows_uris() {
+    let server = lsp_server_new(); defer lsp_server_destroy(server)
+    let path = "C:/__keel_lsp_unsaved__/a é😀#%.keel"
+    let uri = "file:///C:/__keel_lsp_unsaved__/a%20%C3%A9%F0%9F%98%80%23%25.keel"
+    for spelling in [path, "C:\\__keel_lsp_unsaved__\\a é😀#%.keel",
+        "C:/__keel_lsp_unsaved__\\x/.././a é😀#%.keel"] {
+        assert_msg(lsp_path_uri(spelling) == uri, "drive path URI has three slashes")
+        assert_msg(lsp_uri_for(server, spelling) == uri, "semantic locations accept drive paths")
+        assert_msg(lsp_path_for(lsp_path_uri(spelling)) == path, "Windows URI round trip")
+    }
+    assert_msg(lsp_path_for("file://localhost/C:/__keel_lsp_unsaved__/a%20%C3%A9%F0%9F%98%80%23%25.keel") == path, "localhost drive path")
+    assert_msg(lsp_path_for("file:///C:%5C__keel_lsp_unsaved__%5Ca.keel") == "C:/__keel_lsp_unsaved__/a.keel", "decoded native separators")
+    for root in ["C:/", "C:\\", "C:/../../", "C:\\..\\..\\"] {
+        assert_msg(lsp_path_uri(root) == "file:///C:/", "parent cannot escape drive root")
+    }
+    assert_msg(lsp_path_for("file:///C:/") == "C:/", "drive root round trip")
+    assert_msg(lsp_path_uri("z:\\__keel_lsp_unsaved__\\a.keel") == "file:///z:/__keel_lsp_unsaved__/a.keel", "lowercase drive")
+    for relative in ["C:", "C:a.keel", "work/a.keel", "1:/a.keel"] {
+        assert_msg(lsp_path_uri(relative) == "", "only absolute drive paths accepted")
+    }
+    let _initialized = parity_request(server, "initialize", "{}")
+    let original = "file://localhost/C:/__keel_lsp_unsaved__/a%20b.keel"
+    let _opened = parity_notification(server, "textDocument/didOpen", "{\"textDocument\":{\"uri\":\"" ++ original ++ "\",\"text\":\"\",\"version\":1}}")
+    assert_eq(lsp_document_index(server, "file:///C:/__keel_lsp_unsaved__/./a%20b.keel"), 0)
+    assert_msg(lsp_uri_for(server, "C:\\__keel_lsp_unsaved__\\a b.keel") == original, "drive location retains original document URI")
+}
 fn parity_lifecycle() {
     let server = lsp_server_new(); defer lsp_server_destroy(server)
     for invalid in ["null", "[]", "true", "1", "\"request\"", "{}",
@@ -329,6 +355,7 @@ fn parity_heap_cleanup() {
     assert_msg(path == "/__keel_lsp_unsaved__/a é.keel", "URI result survives heap buffer destruction")
     assert_msg(lsp_path_for("file:///bad%GG") == "", "URI error frees scratch buffer")
     assert_msg(lsp_path_uri(path) == "file:///__keel_lsp_unsaved__/a%20%C3%A9.keel", "encoded result survives destruction")
+    parity_windows_uris()
     let edit = lsp_format_edits("é😀", "formatted\n")
     assert_msg(byte_len(edit) > 0, "JSON builder output survives close")
     assert_msg(lsp_run(|| -> Result[Option[String], String] { return Err("read failed") },
@@ -344,7 +371,7 @@ fn main() -> i64 {
     parity_heap_cleanup()
     let arena = ArenaMgr.create(67108864); defer arena.destroy()
     with (mem: arena) {
-        parity_encoding(); parity_uris(); parity_lifecycle(); parity_documents(); parity_semantics(); parity_diagnostics(); parity_transport()
+        parity_encoding(); parity_uris(); parity_windows_uris(); parity_lifecycle(); parity_documents(); parity_semantics(); parity_diagnostics(); parity_transport()
     }
     return 0
 }

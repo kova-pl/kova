@@ -2,7 +2,7 @@ package keelc_stage1
 
 import std.collections.{Vec}
 import std.json.{JsonCursor, JsonBuilder, json_get_path, json_get_raw, json_get_string, json_get_i64}
-import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, trim_ascii, to_lower, byte_address, starts_with}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, trim_ascii, to_lower, byte_address, starts_with, replace_all}
 import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str, keel_path_realpath}
 import std.mem.{free}
 
@@ -144,19 +144,34 @@ fn lsp_realpath(path: String) -> String {
     return result
 }
 
-fn lsp_normalized(path: String) -> String {
-    if !starts_with(path, "/") { return "" }
+fn lsp_drive_absolute(path: String) -> bool {
+    if byte_len(path) < 3 { return false }
+    let drive = byte_at(path, 0)
+    return ((drive >= 65 && drive <= 90) || (drive >= 97 && drive <= 122)) &&
+        byte_at(path, 1) == 58 && (byte_at(path, 2) == 47 || byte_at(path, 2) == 92)
+}
+
+fn lsp_normalized(input: String) -> String {
+    // Only drive paths treat backslashes as separators; POSIX names may contain them.
+    let path = if lsp_drive_absolute(input) { replace_all(input, "\\", "/") } else { input }
+    if !starts_with(path, "/") && !lsp_drive_absolute(path) { return "" }
+    let root = if lsp_drive_absolute(path) { 3 } else { 1 }
     let mut end = byte_len(path); let mut prefix = ""
-    while end > 0 {
+    while end >= root {
         prefix = lsp_realpath(byte_slice(path, 0, end))
         if prefix != "" { break }
+        if end == root { break }
         end -= 1
-        while end > 0 && byte_at(path, end) != 47 { end -= 1 }
+        while end > root && byte_at(path, end) != 47 { end -= 1 }
     }
-    let joined = prefix ++ byte_slice(path, end, byte_len(path))
+    if prefix == "" { prefix = byte_slice(path, 0, root); end = root }
+    let resolved = prefix ++ byte_slice(path, end, byte_len(path))
+    // Windows _fullpath returns native separators even for slash-separated input.
+    let joined = if lsp_drive_absolute(resolved) { replace_all(resolved, "\\", "/") } else { resolved }
+    let drive = lsp_drive_absolute(joined)
     let parts = Vec[String].new(); defer parts.destroy()
-    let mut begin = 0
-    for i in 0..byte_len(joined) + 1 {
+    let mut begin = if drive { 3 } else { 0 }
+    for i in begin..byte_len(joined) + 1 {
         if i == byte_len(joined) || byte_at(joined, i) == 47 {
             let part = byte_slice(joined, begin, i); begin = i + 1
             if part == ".." { let _parent = parts.pop() }
@@ -164,7 +179,8 @@ fn lsp_normalized(path: String) -> String {
         }
     }
     let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
-    if parts.is_empty() { return "/" }
+    if parts.is_empty() { return if drive { byte_slice(joined, 0, 3) } else { "/" } }
+    if drive { unsafe { keel_buf_push_str(buffer, byte_slice(joined, 0, 2)) } }
     for part in parts { unsafe { keel_buf_push_byte(buffer, 47); keel_buf_push_str(buffer, part) } }
     return unsafe { keel_buf_as_str(buffer) } ++ ""
 }
@@ -182,7 +198,11 @@ pub fn lsp_path_for(uri: String) -> String {
         if ch == 0 { return "" }
         unsafe { keel_buf_push_byte(buffer, ch) }; at += 1
     }
-    return lsp_normalized(unsafe { keel_buf_as_str(buffer) } ++ "")
+    let decoded = unsafe { keel_buf_as_str(buffer) } ++ ""
+    if starts_with(decoded, "/") && lsp_drive_absolute(byte_slice(decoded, 1, byte_len(decoded))) {
+        return lsp_normalized(byte_slice(decoded, 1, byte_len(decoded)))
+    }
+    return lsp_normalized(decoded)
 }
 
 pub fn lsp_path_uri(path: String) -> String {
@@ -190,6 +210,7 @@ pub fn lsp_path_uri(path: String) -> String {
     if canonical == "" { return "" }
     let buffer = unsafe { keel_buf_new() }; defer { unsafe { keel_buf_free(buffer) } }
     unsafe { keel_buf_push_str(buffer, "file://") }
+    if !starts_with(canonical, "/") { unsafe { keel_buf_push_byte(buffer, 47) } }
     for i in 0..byte_len(canonical) {
         let ch = byte_at(canonical, i)
         let safe = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || (ch >= 48 && ch <= 57) ||
