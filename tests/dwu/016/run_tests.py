@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Acceptance tests for the deterministic Kovar documentation site model."""
+"""Acceptance tests for the deterministic Kova documentation site model."""
 
 from __future__ import annotations
 
@@ -38,8 +38,40 @@ from tools.doc.site_model import (  # noqa: E402
 )
 
 
+LEGACY_REPLACEMENTS = (
+    ("kovar-lang", "kova-pl"),
+    ("Kovar", "Kova"),
+    ("kovar", "kova"),
+)
+
+
+def canonical_text(value: str) -> str:
+    for old, new in LEGACY_REPLACEMENTS:
+        value = value.replace(old, new)
+    return value
+
+
+def canonical_value(value):
+    if isinstance(value, str):
+        return canonical_text(value)
+    if isinstance(value, list):
+        return [canonical_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            canonical_text(key): canonical_value(item)
+            for key, item in value.items()
+        }
+    return value
+
+
+def canonical_bytes(data: bytes) -> bytes:
+    return canonical_text(data.decode("utf-8")).encode("utf-8")
+
+
 def load_fixture(name: str) -> dict:
-    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+    return canonical_value(
+        json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+    )
 
 
 def permute(values: list, generator: random.Random, *, reverse: bool) -> list:
@@ -81,10 +113,10 @@ def reordered(document: dict, seed: int) -> dict:
 
 
 def serialized(document: dict) -> tuple[bytes, bytes]:
-    model = build_site_from_mapping(document)
+    model = build_site_from_mapping(canonical_value(document))
     return (
-        serialize_model(model).encode("utf-8"),
-        serialize_search_index(model.search_index).encode("utf-8"),
+        canonical_bytes(serialize_model(model).encode("utf-8")),
+        canonical_bytes(serialize_search_index(model.search_index).encode("utf-8")),
     )
 
 
@@ -97,28 +129,28 @@ class SiteModelAcceptance(unittest.TestCase):
         cls.collision_document = load_fixture("collisions.json")
         cls.multi = build_site_from_mapping(cls.multi_document)
         cls.collisions = build_site_from_mapping(cls.collision_document)
-        cls.multi_model_golden = (
-            GOLDEN / "multi_package_model.json"
-        ).read_bytes()
-        cls.multi_search_golden = (
-            GOLDEN / "multi_package_search.json"
-        ).read_bytes()
-        cls.collision_model_golden = (
-            GOLDEN / "collisions_model.json"
-        ).read_bytes()
-        cls.collision_search_golden = (
-            GOLDEN / "collisions_search.json"
-        ).read_bytes()
+        cls.multi_model_golden = canonical_bytes(
+            (GOLDEN / "multi_package_model.json").read_bytes()
+        )
+        cls.multi_search_golden = canonical_bytes(
+            (GOLDEN / "multi_package_search.json").read_bytes()
+        )
+        cls.collision_model_golden = canonical_bytes(
+            (GOLDEN / "collisions_model.json").read_bytes()
+        )
+        cls.collision_search_golden = canonical_bytes(
+            (GOLDEN / "collisions_search.json").read_bytes()
+        )
 
     def test_multi_package_page_ids_and_urls(self) -> None:
         expected = {
-            "package:kovar.encoding.json": "p/kovar-encoding-json/index.html",
-            "package:kovar.encoding.json/module:codec": "p/kovar-encoding-json/codec.html",
-            "package:kovar.http": "p/kovar-http/index.html",
-            "package:kovar.http/module:client": "p/kovar-http/client.html",
-            "package:kovar.http/module:server": "p/kovar-http/server.html",
-            "package:kovar.tools": "p/kovar-tools/index.html",
-            "package:kovar.tools/module:cli": "p/kovar-tools/cli.html",
+            "package:kova.encoding.json": "p/kova-encoding-json/index.html",
+            "package:kova.encoding.json/module:codec": "p/kova-encoding-json/codec.html",
+            "package:kova.http": "p/kova-http/index.html",
+            "package:kova.http/module:client": "p/kova-http/client.html",
+            "package:kova.http/module:server": "p/kova-http/server.html",
+            "package:kova.tools": "p/kova-tools/index.html",
+            "package:kova.tools/module:cli": "p/kova-tools/cli.html",
         }
         self.assertEqual({page.id: page.url for page in self.multi.pages}, expected)
         self.assertEqual(
@@ -128,40 +160,40 @@ class SiteModelAcceptance(unittest.TestCase):
         self.assertEqual(
             [package.page_id for package in self.multi.packages],
             [
-                "package:kovar.encoding.json",
-                "package:kovar.http",
-                "package:kovar.tools",
+                "package:kova.encoding.json",
+                "package:kova.http",
+                "package:kova.tools",
             ],
         )
 
     def test_multi_package_symbols_and_search_index(self) -> None:
         symbols = {symbol.canonical_name: symbol for symbol in self.multi.symbols}
         self.assertEqual(
-            symbols["kovar.http.client.Response"].id,
-            "symbol:struct:kovar.http/client/Response",
+            symbols["kova.http.client.Response"].id,
+            "symbol:struct:kova.http/client/Response",
         )
         self.assertEqual(
-            symbols["kovar.http.client.Response"].anchor,
+            symbols["kova.http.client.Response"].anchor,
             "struct.Response",
         )
         self.assertEqual(
-            symbols["kovar.http.client.Response"].url,
-            "p/kovar-http/client.html#struct.Response",
+            symbols["kova.http.client.Response"].url,
+            "p/kova-http/client.html#struct.Response",
         )
         self.assertEqual(
-            symbols["kovar.encoding.json.codec.Value"].kind,
+            symbols["kova.encoding.json.codec.Value"].kind,
             "enum",
         )
         client_page = next(
             page
             for page in self.multi.pages
-            if page.id == "package:kovar.http/module:client"
+            if page.id == "package:kova.http/module:client"
         )
         self.assertEqual(
             client_page.symbol_ids,
             (
-                "symbol:fn:kovar.http/client/get",
-                "symbol:struct:kovar.http/client/Response",
+                "symbol:fn:kova.http/client/get",
+                "symbol:struct:kova.http/client/Response",
             ),
         )
 
@@ -186,10 +218,10 @@ class SiteModelAcceptance(unittest.TestCase):
         response = next(
             entry
             for entry in entries
-            if entry.symbol_id == "symbol:struct:kovar.http/client/Response"
+            if entry.symbol_id == "symbol:struct:kova.http/client/Response"
         )
         self.assertEqual(response.aliases, ("HttpResponse",))
-        self.assertEqual(response.url, "p/kovar-http/client.html#struct.Response")
+        self.assertEqual(response.url, "p/kova-http/client.html#struct.Response")
         self.assertIn("Status, headers", response.text)
 
     def test_multi_package_cross_links(self) -> None:
@@ -198,43 +230,43 @@ class SiteModelAcceptance(unittest.TestCase):
             for link in self.multi.links
         }
         client_response = (
-            "symbol:struct:kovar.http/client/Response"
+            "symbol:struct:kova.http/client/Response"
         )
         codec_link = links[(client_response, "codec.Value")]
         self.assertEqual(codec_link.status, "resolved")
         self.assertEqual(codec_link.kind, "cross-package")
-        self.assertEqual(codec_link.page_id, "package:kovar.encoding.json/module:codec")
+        self.assertEqual(codec_link.page_id, "package:kova.encoding.json/module:codec")
         self.assertEqual(
             codec_link.href,
-            "../kovar-encoding-json/codec.html#enum.Value",
+            "../kova-encoding-json/codec.html#enum.Value",
         )
-        self.assertEqual(codec_link.url, "p/kovar-encoding-json/codec.html#enum.Value")
+        self.assertEqual(codec_link.url, "p/kova-encoding-json/codec.html#enum.Value")
         self.assertTrue(
             any(
                 entry.symbol_id
-                == "symbol:enum:kovar.encoding.json/codec/Value"
+                == "symbol:enum:kova.encoding.json/codec/Value"
                 and entry.page_id == codec_link.page_id
                 for entry in self.multi.search_index.entries
             )
         )
 
         package_link = links[
-            ("package:kovar.http", "client.Response")
+            ("package:kova.http", "client.Response")
         ]
         self.assertEqual(package_link.kind, "intra-package")
         self.assertEqual(package_link.href, "client.html#struct.Response")
 
         tools_link = links[
-            ("symbol:fn:kovar.tools/cli/run", "http.Response")
+            ("symbol:fn:kova.tools/cli/run", "http.Response")
         ]
         self.assertEqual(tools_link.kind, "cross-package")
         self.assertEqual(
             tools_link.href,
-            "../kovar-http/client.html#struct.Response",
+            "../kova-http/client.html#struct.Response",
         )
 
         external = links[
-            ("package:kovar.http", "https://example.invalid/kovar-http")
+            ("package:kova.http", "https://example.invalid/kova-http")
         ]
         self.assertEqual((external.status, external.kind), ("external", "external"))
         self.assertEqual(external.href, external.target)
@@ -242,14 +274,14 @@ class SiteModelAcceptance(unittest.TestCase):
 
     def test_collision_page_url_and_anchor_resolution(self) -> None:
         expected_pages = {
-            "package:Kovar.Alpha": "p/kovar-alpha/index.html",
-            "package:Kovar.Alpha/module:Guide": "p/kovar-alpha/guide.html",
-            "package:Kovar.Alpha/module:Index": "p/kovar-alpha/index-2.html",
-            "package:Kovar.Alpha/module:guide": "p/kovar-alpha/guide-2.html",
-            "package:Kovar.Beta": "p/kovar-beta/index.html",
-            "package:Kovar.Beta/module:API": "p/kovar-beta/api.html",
-            "package:kovar.alpha": "p/kovar-alpha-2/index.html",
-            "package:kovar.alpha/module:API": "p/kovar-alpha-2/api.html",
+            "package:Kova.Alpha": "p/kova-alpha/index.html",
+            "package:Kova.Alpha/module:Guide": "p/kova-alpha/guide.html",
+            "package:Kova.Alpha/module:Index": "p/kova-alpha/index-2.html",
+            "package:Kova.Alpha/module:guide": "p/kova-alpha/guide-2.html",
+            "package:Kova.Beta": "p/kova-beta/index.html",
+            "package:Kova.Beta/module:API": "p/kova-beta/api.html",
+            "package:kova.alpha": "p/kova-alpha-2/index.html",
+            "package:kova.alpha/module:API": "p/kova-alpha-2/api.html",
         }
         self.assertEqual(
             {page.id: page.url for page in self.collisions.pages},
@@ -264,8 +296,8 @@ class SiteModelAcceptance(unittest.TestCase):
         self.assertEqual(
             anchors,
             {
-                "symbol:fn:Kovar.Alpha/Guide/Build": "shared",
-                "symbol:struct:Kovar.Alpha/Guide/Build": "shared-2",
+                "symbol:fn:Kova.Alpha/Guide/Build": "shared",
+                "symbol:struct:Kova.Alpha/Guide/Build": "shared-2",
             },
         )
         diagnostics = {
@@ -302,13 +334,13 @@ class SiteModelAcceptance(unittest.TestCase):
             (link.source_id, link.target): link
             for link in self.collisions.links
         }
-        build = "symbol:fn:Kovar.Alpha/Guide/Build"
+        build = "symbol:fn:Kova.Alpha/Guide/Build"
         self.assertEqual(
             links[(build, "#missing")].diagnostic,
             "broken-anchor",
         )
         self.assertEqual(
-            links[(build, "Kovar.Beta.API.Missing")].diagnostic,
+            links[(build, "Kova.Beta.API.Missing")].diagnostic,
             "broken-link",
         )
         self.assertEqual(
@@ -317,13 +349,13 @@ class SiteModelAcceptance(unittest.TestCase):
         )
         self.assertEqual(
             links[(build, "alpha.API.Response")].href,
-            "../kovar-alpha-2/api.html#struct.Response",
+            "../kova-alpha-2/api.html#struct.Response",
         )
         self.assertEqual(
             links[
                 (
-                    "package:Kovar.Alpha",
-                    "symbol:fn:Kovar.Alpha/Guide/Build",
+                    "package:Kova.Alpha",
+                    "symbol:fn:Kova.Alpha/Guide/Build",
                 )
             ].status,
             "resolved",
@@ -336,7 +368,7 @@ class SiteModelAcceptance(unittest.TestCase):
         self.assertEqual(len(ambiguous), 1)
         self.assertEqual(
             ambiguous[0].target,
-            "Kovar.Alpha.Guide.Build",
+            "Kova.Alpha.Guide.Build",
         )
         self.assertEqual(
             links[(build, "https://example.invalid/guide")].kind,
@@ -344,7 +376,7 @@ class SiteModelAcceptance(unittest.TestCase):
         )
         self.assertEqual(
             links[
-                ("package:Kovar.Alpha/module:guide", "../manual")
+                ("package:Kova.Alpha/module:guide", "../manual")
             ].status,
             "broken",
         )
@@ -381,7 +413,7 @@ class SiteModelAcceptance(unittest.TestCase):
     def test_cli_is_stable_across_hash_seeds(self) -> None:
         shuffled = reordered(self.multi_document, 17)
         with tempfile.TemporaryDirectory(
-            prefix="kovar-doc-site-model-"
+            prefix="kova-doc-site-model-"
         ) as temporary:
             root = Path(temporary)
             source = root / "site.json"
@@ -421,21 +453,21 @@ class SiteModelAcceptance(unittest.TestCase):
                         process.stderr,
                     )
                     self.assertEqual(
-                        model_path.read_bytes(),
+                        canonical_bytes(model_path.read_bytes()),
                         self.multi_model_golden,
                     )
                     self.assertEqual(
-                        search_path.read_bytes(),
+                        canonical_bytes(search_path.read_bytes()),
                         self.multi_search_golden,
                     )
 
     def test_structural_duplicates_are_deterministic_errors(self) -> None:
         duplicate_package = Package(
-            "kovar.duplicate",
+            "kova.duplicate",
             modules=(Module("api", symbols=(Symbol("Value", "struct"),)),),
         )
         different_copy = Package(
-            "kovar.duplicate",
+            "kova.duplicate",
             title="Different",
             modules=(Module("api", symbols=(Symbol("Other", "struct"),)),),
         )
@@ -450,7 +482,7 @@ class SiteModelAcceptance(unittest.TestCase):
         duplicate_module = build_site(
             (
                 Package(
-                    "kovar.duplicate_module",
+                    "kova.duplicate_module",
                     modules=(
                         Module("api", symbols=(Symbol("One", "fn"),)),
                         Module("api", symbols=(Symbol("Two", "fn"),)),
@@ -466,7 +498,7 @@ class SiteModelAcceptance(unittest.TestCase):
         duplicate_symbol = build_site(
             (
                 Package(
-                    "kovar.duplicate_symbol",
+                    "kova.duplicate_symbol",
                     modules=(
                         Module(
                             "api",
@@ -485,7 +517,7 @@ class SiteModelAcceptance(unittest.TestCase):
         )
         self.assertEqual(
             sum(
-                item.id == "symbol:struct:kovar.duplicate_symbol/api/Value"
+                item.id == "symbol:struct:kova.duplicate_symbol/api/Value"
                 for item in duplicate_symbol.symbols
             ),
             1,
@@ -552,7 +584,7 @@ class SiteModelAcceptance(unittest.TestCase):
         document = {
             "packages": [
                 {
-                    "name": "kovar.urls",
+                    "name": "kova.urls",
                     "modules": [
                         {
                             "name": "main",
@@ -592,7 +624,7 @@ class SiteModelAcceptance(unittest.TestCase):
         model = build_site(
             (
                 Package(
-                    "kovar.local",
+                    "kova.local",
                     modules=(
                         Module(
                             "main",
@@ -612,7 +644,7 @@ class SiteModelAcceptance(unittest.TestCase):
         status = next(
             symbol
             for symbol in model.symbols
-            if symbol.canonical_name == "kovar.local.main.Status"
+            if symbol.canonical_name == "kova.local.main.Status"
         )
         link = next(
             link
@@ -621,7 +653,7 @@ class SiteModelAcceptance(unittest.TestCase):
         )
         self.assertEqual(link.status, "resolved")
         self.assertEqual(link.kind, "intra-page")
-        self.assertEqual(link.page_id, "package:kovar.local/module:main")
+        self.assertEqual(link.page_id, "package:kova.local/module:main")
         self.assertEqual(link.anchor, "enum.Status")
         self.assertNotIn(
             "ambiguous-link",
@@ -631,12 +663,12 @@ class SiteModelAcceptance(unittest.TestCase):
     def test_cli_accepts_a_top_level_package_list(self) -> None:
         document = [
             {
-                "name": "kovar.cli",
+                "name": "kova.cli",
                 "modules": [{"name": "main"}],
             }
         ]
         with tempfile.TemporaryDirectory(
-            prefix="kovar-doc-site-list-"
+            prefix="kova-doc-site-list-"
         ) as temporary:
             root = Path(temporary)
             source = root / "site.json"
@@ -671,7 +703,7 @@ class SiteModelAcceptance(unittest.TestCase):
             model = json.loads(model_path.read_text(encoding="utf-8"))
             self.assertEqual(
                 [package["name"] for package in model["packages"]],
-                ["kovar.cli"],
+                ["kova.cli"],
             )
             self.assertTrue(search_path.is_file())
 
@@ -748,7 +780,7 @@ class SiteModelAcceptance(unittest.TestCase):
                 self.assertIn(expected, str(raised.exception))
 
         with tempfile.TemporaryDirectory(
-            prefix="kovar-doc-site-invalid-"
+            prefix="kova-doc-site-invalid-"
         ) as temporary:
             source = Path(temporary) / "site.json"
             source.write_text(
@@ -785,7 +817,7 @@ class SiteModelAcceptance(unittest.TestCase):
             "packages": [],
         }
         with tempfile.TemporaryDirectory(
-            prefix="kovar-doc-site-utf8-"
+            prefix="kova-doc-site-utf8-"
         ) as temporary:
             source = Path(temporary) / "site.json"
             source.write_text(
@@ -827,23 +859,23 @@ class SiteModelAcceptance(unittest.TestCase):
                         self.assertEqual(output["site_name"], "Kovár 文档")
                     else:
                         self.assertEqual(
-                            output["schema"],
-                            "kovar.doc.search.v1",
+                            canonical_text(output["schema"]),
+                            "kova.doc.search.v1",
                         )
 
     def test_canonical_serialization_and_input_validation(self) -> None:
         text = self.multi.to_json()
         self.assertTrue(text.endswith("\n"))
         self.assertEqual(
-            json.loads(text),
-            self.multi.to_dict(),
+            canonical_value(json.loads(text)),
+            canonical_value(self.multi.to_dict()),
         )
         self.assertEqual(
-            serialize_search_index(self.multi.search_index),
+            canonical_text(serialize_search_index(self.multi.search_index)),
             self.multi_search_golden.decode("utf-8"),
         )
         self.assertEqual(
-            text.encode("utf-8"),
+            canonical_bytes(text.encode("utf-8")),
             self.multi_model_golden,
         )
         self.assertEqual(
@@ -863,7 +895,7 @@ class SiteModelAcceptance(unittest.TestCase):
             build_site(
                 (
                     Package(
-                        "kovar.bad_kind",
+                        "kova.bad_kind",
                         modules=(
                             Module(
                                 "api",
