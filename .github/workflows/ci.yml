@@ -213,10 +213,8 @@ jobs:
 
   windows-x64:
     runs-on: windows-2022
-    timeout-minutes: 300
+    timeout-minutes: 90
     env:
-      LLVM_VERSION: '23.1.6'
-      LLVM_SOURCE_SHA256: d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da
       CMAKE_BUILD_PARALLEL_LEVEL: '4'
     defaults:
       run:
@@ -234,76 +232,25 @@ jobs:
 
       - *prepare-native-kova
 
-      - name: Restore the LLVM and LLD SDK
+      - name: Restore the LLVM SDK and static dependencies
         id: llvm-cache
         uses: actions/cache/restore@v5
         with:
-          path: ${{ runner.temp }}/keel-llvm-sdk
-          key: windows-2022-x64-llvm-${{ env.LLVM_VERSION }}-msvc-md-v1
+          path: |
+            ${{ runner.temp }}/keel-llvm-sdk
+            ${{ runner.temp }}/keel-vcpkg-installed
+          key: windows-2022-x64-llvm-23.1.6-prebuilt-mt-v1
 
-      - name: Set up Ninja and LLVM 23 with embedded LLD libraries
-        id: llvm
-        run: |
-          $PSNativeCommandUseErrorActionPreference = $true
-          cmake --version
-          ninja --version
-          python --version
+      - name: Set up LLVM and LLD 23 with static dependencies
+        run: ./scripts/setup_windows_llvm.ps1
 
-          $sdkDir = Join-Path $env:RUNNER_TEMP 'keel-llvm-sdk'
-          $llvmRoot = $null
-          foreach ($prefix in @($env:LLVM_ROOT, $sdkDir)) {
-            if (-not $prefix) { continue }
-            $config = Join-Path $prefix 'lib/cmake/llvm/LLVMConfig.cmake'
-            if ((Test-Path -LiteralPath $config -PathType Leaf) -and
-                (Test-Path -LiteralPath (Join-Path $prefix 'lib/cmake/lld/LLDConfig.cmake') -PathType Leaf) -and
-                (Test-Path -LiteralPath (Join-Path $prefix 'lib/lldCOFF.lib') -PathType Leaf) -and
-                (Test-Path -LiteralPath (Join-Path $prefix 'lib/lldCommon.lib') -PathType Leaf)) {
-              $settings = Get-Content -LiteralPath $config -Raw
-              if ($settings -match 'set\(LLVM_VERSION_MAJOR 23\)' -and
-                  $settings -match 'set\(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreadedDLL\)') {
-                $llvmRoot = $prefix
-                break
-              }
-            }
-          }
-
-          if (-not $llvmRoot) {
-            # Build static LLVM/LLD with the same dynamic MSVC CRT used by the bootstrap linker.
-            Write-Host '::notice::No compatible LLVM_ROOT or cached SDK found. Building LLVM and LLD from the official source release.'
-            $release = "llvm-project-$env:LLVM_VERSION.src"
-            $archive = Join-Path $env:RUNNER_TEMP "$release.tar.xz"
-            $url = "https://github.com/llvm/llvm-project/releases/download/llvmorg-$env:LLVM_VERSION/$release.tar.xz"
-            curl.exe --fail --silent --show-error --location --retry 3 --output $archive $url
-            if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash -ne $env:LLVM_SOURCE_SHA256) {
-              throw 'LLVM source archive SHA-256 mismatch.'
-            }
-            tar.exe -xf $archive -C $env:RUNNER_TEMP
-            $sourceDir = Join-Path $env:RUNNER_TEMP $release
-            $buildDir = Join-Path $env:RUNNER_TEMP 'keel-llvm-build'
-            cmake -S "$sourceDir/llvm" -B $buildDir -G Ninja `
-              -DCMAKE_BUILD_TYPE=Release "-DCMAKE_INSTALL_PREFIX=$sdkDir" `
-              -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
-              -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL `
-              -DLLVM_ENABLE_PROJECTS=lld -DLLVM_TARGETS_TO_BUILD=X86 `
-              -DLLVM_BUILD_LLVM_C_DYLIB=OFF -DLLVM_BUILD_TOOLS=OFF -DLLVM_BUILD_UTILS=OFF `
-              -DLLD_BUILD_TOOLS=ON -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_BENCHMARKS=OFF `
-              -DLLVM_INCLUDE_EXAMPLES=OFF -DLLVM_INCLUDE_DOCS=OFF `
-              -DLLVM_ENABLE_BINDINGS=OFF -DLLVM_ENABLE_OCAMLDOC=OFF `
-              -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF -DLLVM_ENABLE_LIBXML2=OFF
-            cmake --build $buildDir --target install
-            $llvmRoot = $sdkDir
-            'built=true' >> $env:GITHUB_OUTPUT
-          }
-
-          $llvmRoot = (Resolve-Path -LiteralPath $llvmRoot).ProviderPath -replace '\\', '/'
-          Write-Host "Using LLVM and LLD SDK at $llvmRoot"
-          "LLVM_ROOT=$llvmRoot" >> $env:GITHUB_ENV
-
-      - name: Save the LLVM and LLD SDK
-        if: always() && steps.llvm.outputs.built == 'true' && steps.llvm-cache.outputs.cache-hit != 'true'
+      - name: Save the LLVM SDK and static dependencies
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
-          path: ${{ runner.temp }}/keel-llvm-sdk
+          path: |
+            ${{ runner.temp }}/keel-llvm-sdk
+            ${{ runner.temp }}/keel-vcpkg-installed
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
       - name: Configure and build
@@ -312,9 +259,14 @@ jobs:
           KEEL_STD_DIR: ${{ github.workspace }}/std
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          # Use the imported lldCOFF target to keep its transitive LLVM dependencies.
+          # Prefer the vcpkg zstd config, which exports zstd::libzstd_static.
           cmake --preset windows-x64-release `
             "-DKEEL_PREBUILT_KEELC=$env:PREBUILT_KEELC" `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            "-DCMAKE_TOOLCHAIN_FILE=$env:KEEL_VCPKG_TOOLCHAIN" `
+            "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" `
+            -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_MANIFEST_MODE=OFF `
+            -DCMAKE_FIND_PACKAGE_PREFER_CONFIG=ON `
             "-DLLVM_DIR=$env:LLVM_ROOT/lib/cmake/llvm" `
             "-DLLD_DIR=$env:LLVM_ROOT/lib/cmake/lld" `
             -DKEEL_LLD_DRIVER_STATIC=OFF
