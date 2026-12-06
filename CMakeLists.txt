@@ -333,6 +333,8 @@ else()
     set_source_files_properties(src/runtime/rt_host_os.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
 endif()
 target_compile_definitions(keel_rt_compact_objects PRIVATE KEEL_RT_COMPACT=1)
+set_property(SOURCE src/runtime/rt_host_os.c APPEND PROPERTY COMPILE_DEFINITIONS
+    "KEEL_RT_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 add_library(keel_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
 add_library(keel_rt_core STATIC $<TARGET_OBJECTS:keel_rt_core_objects>)
 add_library(keel_rt_sys STATIC $<TARGET_OBJECTS:keel_rt_sys_objects>)

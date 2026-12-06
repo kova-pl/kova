@@ -40,6 +40,14 @@ extern char **environ;
 #endif
 #endif
 
+const char *keel_rt_host_build_directory(void) {
+#ifdef KEEL_RT_BUILD_DIRECTORY
+    return KEEL_RT_BUILD_DIRECTORY;
+#else
+    return "";
+#endif
+}
+
 const char *keel_rt_host_os(void) {
 #if defined(_WIN32)
     return "windows";
