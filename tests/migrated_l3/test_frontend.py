@@ -808,7 +808,7 @@ class FmtCliTests(FrontendCase):
         pending = write(project / "src/pending.keel", "fn pending()->i64{return 6}")
         check = self.invoke(["fmt", "--check", project])
         self.assertEqual(check.returncode, 1, check.stderr)
-        self.assertIn(str(pending), check.stdout)
+        self.assertIn(pending.as_posix(), check.stdout)
         self.assertEqual(read(pending), "fn pending()->i64{return 6}")
         missing = self.invoke(["fmt", project / "missing.keel"])
         self.assertEqual(missing.returncode, 2)
