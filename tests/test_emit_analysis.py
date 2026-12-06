@@ -42,6 +42,63 @@ def terms(body):
             yield from terms(operand)
 
 
+def check_declaration_annotation_layout(source, *expected):
+    """Assert annotations are standalone lines, adjacent to their targets."""
+    lines = source.splitlines()
+    seen = []
+    for index, line in enumerate(lines):
+        match = re.match(r"(\s*)@([A-Za-z_][A-Za-z0-9_.]*)", line)
+        if not match:
+            continue
+        indent, name = match.groups()
+        rest = line[match.end():].lstrip()
+        if rest.startswith("("):
+            depth = 0
+            quote = None
+            escaped = False
+            for offset, char in enumerate(rest):
+                if quote:
+                    if escaped:
+                        escaped = False
+                    elif char == "\\":
+                        escaped = True
+                    elif char == quote:
+                        quote = None
+                elif char in ('"', "'"):
+                    quote = char
+                elif char == "(":
+                    depth += 1
+                elif char == ")":
+                    depth -= 1
+                    if not depth:
+                        assert not rest[offset + 1:].strip(), (index + 1, line)
+                        break
+            else:
+                continue
+        else:
+            assert not rest, (index + 1, line)
+        seen.append(name)
+        cursor = index + 1
+        while cursor < len(lines):
+            target = lines[cursor]
+            assert target.strip(), (index + 1, line, "blank line before target")
+            nested = re.match(r"(\s*)@[A-Za-z_][A-Za-z0-9_.]*", target)
+            if nested and nested.group(1) == indent:
+                cursor += 1
+                continue
+            assert re.match(
+                r"\s*(?:(?:pub\s+)?(?:comptime\s+)?(?:extern\s+\"[^\"]+\"\s+)?"
+                r"(?:fn|struct|enum|impl|trait)\s+[A-Za-z_][A-Za-z0-9_]*"
+                r"|(?:pub\s+)?[A-Za-z_][A-Za-z0-9_]*\s*(?::|,|\())", target
+            ), (index + 1, line, target)
+            assert len(target) - len(target.lstrip()) == len(indent), (index + 1, line, target)
+            break
+        else:
+            raise AssertionError((index + 1, line, "annotation has no declaration"))
+    for name in expected:
+        assert name in seen, (name, seen)
+
+
 def check_schema(temp):
     source = temp / "sample.keel"
     source.write_text("""package demo.analysis
@@ -89,6 +146,7 @@ fn main() {
     print_i64(walk(record))
 }
 """, encoding="utf-8", newline="\n")
+    check_declaration_annotation_layout(source.read_text(encoding="utf-8"), "annotation", "inspect", "repr", "inspect")
     unfiltered = temp / "full.json"
     filtered = temp / "filtered.json"
     report = export(source, unfiltered)
@@ -180,6 +238,7 @@ struct Record { value: i64 }
 
 fn main() {}
 """, newline="\n")
+    check_declaration_annotation_layout(source.read_text(), "repr")
     report = export(source, temp / "types.json", "--analysis-filter=repr")
     assert not report["functions"] and not report["symbols"]
     record, = report["structs"]
@@ -209,6 +268,7 @@ fn main() {
     print_i64(std.meta.size_of[* const u8]())
 }
 """, newline="\n")
+    check_declaration_annotation_layout(source.read_text(), "repr", "repr", "align", "align")
     native = export(source, temp / "native.json")
     host_flag = f"--target={native['target_triple']}"
     binary = temp / ("layout.exe" if sys.platform == "win32" else "layout")
@@ -330,10 +390,12 @@ def check_builtin_annotation(temp):
 
 
 def check_annotated_layout(temp):
-    (temp / "markers.keel").write_text("""package markers
+    markers_source = """package markers
 @annotation(targets: [.struct])
 pub struct persisted {}
-""", newline="\n")
+"""
+    (temp / "markers.keel").write_text(markers_source, newline="\n")
+    check_declaration_annotation_layout(markers_source, "annotation")
     source = temp / "layouts.keel"
     source.write_text("""package demo.state
 import markers.{persisted}
@@ -367,6 +429,7 @@ struct Settings {
     text: String = "雪\\n",
 }
 """, encoding="utf-8", newline="\n")
+    check_declaration_annotation_layout(source.read_text(encoding="utf-8"), "persisted")
     selected = export(source, temp / "state-qualified.json", "--analysis-filter=markers.persisted")
     assert selected == export(source, temp / "state-bare.json", "--analysis-filter=persisted")
     records = by_name(selected["structs"])
@@ -405,7 +468,7 @@ struct Settings {
 
 
 def check_filtered_call_graph(temp):
-    (temp / "operations.keel").write_text("""package operations
+    operations_source = """package operations
 @annotation(targets: [.fn])
 pub struct entrypoint {}
 
@@ -414,7 +477,9 @@ pub struct Input { pub value: i64 }
 pub fn apply[T](input: Input, transform: fn(i64) -> T) -> T {
     return transform(input.value)
 }
-""", newline="\n")
+"""
+    (temp / "operations.keel").write_text(operations_source, newline="\n")
+    check_declaration_annotation_layout(operations_source, "annotation")
     source = temp / "call_graph.keel"
     source.write_text("""package demo.calls
 import operations
@@ -424,18 +489,28 @@ fn calculate(seed: i64) -> i64 {
     return apply(Input { value: 42 }, |value: i64| value + seed)
 }
 """, newline="\n")
+    check_declaration_annotation_layout(source.read_text(), "operations.entrypoint")
     report = export(source, temp / "calls.json", "--analysis-filter=operations.entrypoint")
     entry, = report["functions"]
     assert entry["qualified_name"] == "demo.calls.calculate"
-    assert [annotation["qualified_name"] for annotation in entry["annotations"]] == ["operations.entrypoint"]
+    annotation, = entry["annotations"]
+    assert annotation["qualified_name"] == "operations.entrypoint"
+    source_bytes = source.read_bytes()
+    annotation_literal = b"@operations.entrypoint"
+    assert source_bytes[annotation["span"]["offset"]:annotation["span"]["end_offset"]] == annotation_literal
+    assert annotation["span"]["line"] + 1 == entry["span"]["line"] == annotation["span"]["end_line"] + 1
+    assert annotation["span"]["col"] == entry["span"]["col"] == 1
+    assert entry["span"]["offset"] == annotation["span"]["end_offset"] + 1
     symbols = {symbol["link_name"]: symbol for symbol in report["symbols"]}
     call, = entry["calls"]
     assert call["callee"] == "operations.apply[i64]"
     assert call["term"] in list(terms(entry["kir_body"]))
     span = call["span"]
-    assert source.read_bytes()[span["offset"]:span["end_offset"]] == (
+    assert source_bytes[span["offset"]:span["end_offset"]] == (
         b"apply(Input { value: 42 }, |value: i64| value + seed)"
     )
+    assert span["line"] == 6 and span["col"] == 12
+    assert source_bytes.splitlines()[span["line"] - 1][span["col"] - 1:].startswith(b"apply(")
     specialization = symbols[call["link_name"]]
     assert specialization["qualified_name"] == call["callee"] and specialization["package"] == "operations"
     (_, _, closure_link, _), = [term for term in terms(call["term"]) if term[:1] == ["CLOSURE"]]
