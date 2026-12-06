@@ -13,10 +13,10 @@ import std.json.{json_get_raw, json_get_i64, json_get_string}
 import std.text.{byte_len, byte_slice, contains}
 
 fn test_raw(json: String, path: String) -> String {
-    return (json_get_raw(json, path) catch |_| { assert_msg(false, "valid JSON"); return "" }) orelse { "" }
+    return (json_get_raw(json, path) catch { assert_msg(false, "valid JSON"); return "" }) ?? { "" }
 }
 fn test_error(json: String, code: i64) {
-    assert_msg((json_get_i64(json, "error.code") catch |_| { assert_msg(false, "invalid error JSON"); return }) == Some(code), "JSON-RPC error code")
+    assert_msg((json_get_i64(json, "error.code") catch { assert_msg(false, "invalid error JSON"); return }) == Some(code), "JSON-RPC error code")
 }
 fn test_query(method: String, params: String, documents: Vec[LspDocument]) -> Result[String, String] {
     if method == "textDocument/didOpen" || method == "textDocument/didChange" {
@@ -33,18 +33,18 @@ fn test_query(method: String, params: String, documents: Vec[LspDocument]) -> Re
     return Ok("[]")
 }
 fn test_frame(body: String) -> String {
-    return lsp_encode_frame(body) catch |_| { assert_msg(false, "encode"); return "" }
+    return lsp_encode_frame(body) catch { assert_msg(false, "encode"); return "" }
 }
 fn test_protocol() {
     let body = "{\"text\":\"é😀\"}"; let wire = test_frame(body)
     assert_msg(contains(wire, f"Content-Length: {byte_len(body)}\r\n\r\n"), "UTF-8 byte length")
     for i in 0..byte_len(wire) {
-        let short = lsp_decode_frame(byte_slice(wire, 0, i)) catch |_| { assert_msg(false, "valid partial frame"); return }
+        let short = lsp_decode_frame(byte_slice(wire, 0, i)) catch { assert_msg(false, "valid partial frame"); return }
         assert_msg(short.is_none(), "partial frame needs more input")
     }
-    let frame = (lsp_decode_frame(wire ++ test_frame("{}")) catch |_| { return }) orelse { assert_msg(false, "decode"); return }
+    let Some(frame) = (lsp_decode_frame(wire + test_frame("{}")) catch { return }) else { assert_msg(false, "decode"); return }
     assert_msg(frame.body == body, "body round trip"); assert_eq(frame.consumed, byte_len(wire))
-    let mixed = (lsp_decode_frame("content-LENGTH:\t2 \r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}") catch |_| { return }) orelse { return }
+    let Some(mixed) = (lsp_decode_frame("content-LENGTH:\t2 \r\nContent-Type: application/vscode-jsonrpc; charset=utf-8\r\n\r\n{}") catch { return }) else { return }
     assert_msg(mixed.body == "{}", "case insensitive headers and optional content type")
     for invalid in ["X: y\r\n\r\n", "Content-Length: -1\r\n\r\n", "Content-Length: 1x\r\n\r\n",
         "Content-Length: 67108865\r\n\r\n", "Content-Length: 999999999999999999999999999999\r\n\r\n",
@@ -52,12 +52,12 @@ fn test_protocol() {
         "bad header\r\n\r\n", "Content-Length : 2\r\n\r\n{}", "Content-Length: 2\nX: y\r\n\r\n{}"] {
         assert_msg(lsp_decode_frame(invalid).is_err(), "malformed frame rejected")
     }
-    let zero = (lsp_decode_frame(test_frame("")) catch |_| { return }) orelse { return }
+    let Some(zero) = (lsp_decode_frame(test_frame("")) catch { return }) else { return }
     assert_msg(zero.body == "", "zero length frame reaches JSON parse error")
     let mut oversized = "header"
-    while byte_len(oversized) <= LSP_MAX_HEADER { oversized = oversized ++ oversized }
+    while byte_len(oversized) <= LSP_MAX_HEADER { oversized = oversized + oversized }
     assert_msg(lsp_decode_frame(oversized).is_err(), "header memory bound")
-    assert_msg(lsp_decode_frame(oversized ++ "\r\n\r\n").is_err(), "complete oversized header")
+    assert_msg(lsp_decode_frame(oversized + "\r\n\r\n").is_err(), "complete oversized header")
 }
 fn test_routes() {
     let server = lsp_server_new(); defer lsp_server_destroy(server)
@@ -86,11 +86,11 @@ fn test_routes() {
     assert_msg(test_raw(hover, "id") == "9007199254740993" && test_raw(hover, "result.contents") == "\"hover\"", "numeric id preserved without floating conversion")
     for method in ["textDocument/references", "textDocument/completion", "textDocument/documentSymbol", "workspace/symbol",
         "textDocument/signatureHelp", "textDocument/prepareRename", "textDocument/rename", "textDocument/codeAction", "textDocument/inlayHint"] {
-        let reply = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"" ++ method ++ "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\"}}}", test_query)
+        let reply = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\"}}}", test_query)
         assert_msg(test_raw(reply, "result") == "[]" && test_raw(reply, "id") == "null", "core route and null id")
     }
     for method in ["textDocument/definition", "textDocument/formatting"] {
-        test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" ++ method ++ "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\"}}}", test_query), -32603)
+        test_error(lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"" + method + "\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\"}}}", test_query), -32603)
     }
     let tokens = lsp_dispatch(server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"textDocument/semanticTokens/full\",\"params\":{\"textDocument\":{\"uri\":\"file:///a.keel\"}}}", test_query)
     assert_msg(test_raw(tokens, "result.data") == "[]", "semantic tokens route")
@@ -107,8 +107,8 @@ fn test_routes() {
     assert_msg(lsp_exited(early) && lsp_exit_status(early) == 1, "exit without shutdown")
 }
 fn test_transport() {
-    let stream = test_frame("{\"jsonrpc\":\"2.0\",\"id\":\"é😀\",\"method\":\"initialize\"}") ++
-        test_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") ++
+    let stream = test_frame("{\"jsonrpc\":\"2.0\",\"id\":\"é😀\",\"method\":\"initialize\"}") +
+        test_frame("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"shutdown\"}") +
         test_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}")
     let chunks = Vec[String].new(); defer chunks.destroy()
     let replies = Vec[String].new(); defer replies.destroy()
@@ -116,10 +116,10 @@ fn test_transport() {
     for split in 1..byte_len(stream) {
         chunks.push(byte_slice(stream, 0, split)); chunks.push(byte_slice(stream, split, byte_len(stream)))
         let status = lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
-            |wire: String| -> bool { replies.push(wire); return true }, test_query) catch |error| { assert_msg(false, error); return }
+            |wire: String| -> bool { replies.push(wire); return true }, test_query) catch error { assert_msg(false, error); return }
         assert_eq(status, 0); assert_eq(replies.len(), 2)
         for reply in replies {
-            let frame = (lsp_decode_frame(reply) catch |_| { assert_msg(false, "response frame"); return }) orelse { assert_msg(false, "complete response"); return }
+            let Some(frame) = (lsp_decode_frame(reply) catch { assert_msg(false, "response frame"); return }) else { assert_msg(false, "complete response"); return }
             assert_msg(test_raw(frame.body, "jsonrpc") == "\"2.0\"", "wire contains only protocol output")
         }
         replies.clear(); chunks.clear()
@@ -136,7 +136,7 @@ fn test_transport() {
     assert_msg(lsp_run(|| -> Result[Option[String], String] { return Ok(chunks.remove(0)) },
         |wire: String| -> bool { return true }, test_query).is_err(), "empty successful read cannot spin")
     let eof = lsp_run(|| -> Result[Option[String], String] { return Ok(None) },
-        |wire: String| -> bool { return true }, test_query) catch |error| { assert_msg(false, error); return }
+        |wire: String| -> bool { return true }, test_query) catch error { assert_msg(false, error); return }
     assert_eq(eof, 1)
 }
 fn test_c_records_destroy(records: Vec[CHeaderRecord]) {
@@ -163,14 +163,14 @@ fn test_c_header() -> String {
     exports.push(CHeaderExport { symbol: "consume", result: "bool", params: params })
     exports.push(CHeaderExport { symbol: "reset", result: "void", params: Vec[CHeaderField].new() })
     exports.push(CHeaderExport { symbol: "table", result: "*mut [4]u8", params: Vec[CHeaderField].new() })
-    let header = driver_emit_c_header(records, exports) catch |error| { assert_msg(false, error); return "" }
+    let header = driver_emit_c_header(records, exports) catch error { assert_msg(false, error); return "" }
     assert_msg(contains(header, "uint16_t items[2][3];"), "nested array declarator")
     assert_msg(contains(header, "const uint8_t (*table)[4];"), "pointer to const array")
     assert_msg(contains(header, "int32_t * const *pointer;"), "nested pointer const layer")
     assert_msg(contains(header, "bool consume(const Outer *value, size_t size);"), "export prototype")
     assert_msg(contains(header, "void reset(void);"), "explicit void parameter list")
     assert_msg(contains(header, "uint8_t (*table(void))[4];"), "function returning pointer to array")
-    assert_msg((driver_emit_c_header(records, exports) catch |_| { return "" }) == header, "deterministic header")
+    assert_msg((driver_emit_c_header(records, exports) catch { return "" }) == header, "deterministic header")
     assert_msg(records.index_get(0).name == "Outer", "input order remains unchanged")
     return header
 }

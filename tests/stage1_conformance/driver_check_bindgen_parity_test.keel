@@ -17,16 +17,16 @@ import std.os.{args, run_process}
 import std.mem.{ArenaMgr}
 import std.text.{contains, ends_with, find_byte_offset}
 
-extern "c" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
-extern "c" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
-extern "c" fn keel_fs_os_remove(fs: i64, path: String) -> i64
-extern "c" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
+extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, content: String) -> i64
+extern "C" fn keel_fs_os_remove(fs: i64, path: String) -> i64
+extern "C" fn keel_fs_os_read_string(fs: i64, path: String, max_bytes: i64) -> String
 
 fn parity_vec[T]() -> Vec[T] {
-    return Vec[T].try_owned_with_capacity(0) orelse { assert_msg(false, "owned fixture vector"); parity_vec[T]() }
+    return Vec[T].try_owned_with_capacity(0) ?? { assert_msg(false, "owned fixture vector"); parity_vec[T]() }
 }
 fn parity_ok[T](result: Result[T, String]) -> T {
-    return result catch |error| { assert_msg(false, error); parity_ok(result) }
+    return result catch error { assert_msg(false, error); parity_ok(result) }
 }
 fn parity_records_destroy(records: Vec[CHeaderRecord]) {
     for record in records { let fields = record.fields; fields.destroy() }; records.destroy()
@@ -55,8 +55,8 @@ fn parity_header() -> String {
     assert_msg(contains(header, "const Node **cursor"), "pointer qualifier belongs to the pointee")
     assert_msg(contains(header, "const char * const *label"), "String pointee constness")
     assert_msg(contains(header, "const Node *visit("), "read-only pointer result")
-    let producer = find_byte_offset(header, "struct Node {", 0) orelse { assert_msg(false, "Node definition"); return "" }
-    let consumer = find_byte_offset(header, "struct Envelope {", 0) orelse { assert_msg(false, "Envelope definition"); return "" }
+    let Some(producer) = find_byte_offset(header, "struct Node {", 0) else { assert_msg(false, "Node definition"); return "" }
+    let Some(consumer) = find_byte_offset(header, "struct Envelope {", 0) else { assert_msg(false, "Envelope definition"); return "" }
     assert_msg(producer < consumer, "complete record before its array consumer")
     assert_msg(parity_ok(driver_emit_c_header(records, exports)) == header, "repeatable generation borrows input")
     assert_eq(records.len(), 2); assert_eq(params.len(), 3)
@@ -83,7 +83,7 @@ fn parity_header_errors() {
         assert_msg(driver_emit_c_header(records, exports).is_ok(), "supported C scalar or declarator")
     }
     let mut nested = "u8"
-    for i in 0..65 { nested = "*" ++ nested }
+    for i in 0..65 { nested = "*" + nested }
     fields.set(0, CHeaderField { name: "data", type_name: nested })
     assert_msg(driver_emit_c_header(records, exports).is_err(), "type recursion is bounded")
     fields.set(0, CHeaderField { name: "data", type_name: "i32" })
@@ -108,9 +108,9 @@ fn parity_header_errors() {
     fields.clear(); assert_msg(driver_emit_c_header(records, exports).is_err(), "empty C99 record")
 }
 fn parity_graph() {
-    let snapshot = "{\"files\":[" ++
-        "{\"path\":\"a\",\"package\":\"app\",\"import_decls\":[{\"resolved_path\":\"b\"},{\"resolved_path\":\"b\"},{\"resolved_path\":\"\"},{\"resolved_path\":\"lazy\"}]}," ++
-        "{\"path\":\"b\",\"import_decls\":[{\"resolved_path\":\"d\"}]}," ++
+    let snapshot = "{\"files\":[" +
+        "{\"path\":\"a\",\"package\":\"app\",\"import_decls\":[{\"resolved_path\":\"b\"},{\"resolved_path\":\"b\"},{\"resolved_path\":\"\"},{\"resolved_path\":\"lazy\"}]}," +
+        "{\"path\":\"b\",\"import_decls\":[{\"resolved_path\":\"d\"}]}," +
         "{\"path\":\"c\",\"import_decls\":[{\"resolved_path\":\"d\"}]},{\"path\":\"d\"}]}"
     let graph = parity_ok(driver_collect_module_graph(snapshot, "")); defer driver_graph_destroy(graph)
     assert_eq(graph.modules.len(), 4); assert_eq(graph.order.len(), 4)
@@ -145,7 +145,7 @@ fn parity_graph() {
 }
 fn parity_diagnostics() {
     let target = "/nonexistent-keel-parity-root/main.keel"
-    let outcome = parity_ok(driver_check_snapshot("{\"diagnostics\":[{\"code\":\"E0202\",\"severity\":\"error\",\"message\":\"bad \\\"value\\\"\\n\",\"hint\":\"use i64\",\"file\":\"dep.keel\",\"offset\":7,\"length\":2,\"line\":3,\"col\":4,\"end_line\":3,\"end_col\":6}]," ++
+    let outcome = parity_ok(driver_check_snapshot("{\"diagnostics\":[{\"code\":\"E0202\",\"severity\":\"error\",\"message\":\"bad \\\"value\\\"\\n\",\"hint\":\"use i64\",\"file\":\"dep.keel\",\"offset\":7,\"length\":2,\"line\":3,\"col\":4,\"end_line\":3,\"end_col\":6}]," +
         "\"lints\":[{\"rule\":\"entry\",\"file\":\"main.keel\",\"fix\":{\"replacement\":\"x\"}},{\"rule\":\"dep\",\"file\":\"dep.keel\"}]}", target))
     let report = DriverCheckReport { outcomes: parity_vec[DriverCheckOutcome](), status: 1 }
     report.outcomes.push(outcome); defer driver_check_report_destroy(report)
@@ -154,9 +154,9 @@ fn parity_diagnostics() {
     assert_msg(contains(text, "dep.keel:3:4: error[E0202]: bad \"value\"\n (use i64)"), "human diagnostic and hint")
     assert_msg(ends_with(text, "checked 1 target(s): 0 passed, 1 failed\n"), "human counts")
     let json = driver_check_json(report)
-    assert_msg((json_get_i64(json, "failed") catch |_| { assert_msg(false, "JSON counts"); return }) == Some(1), "JSON failure count")
-    assert_msg((json_get_i64(json, "targets.0.diagnostics.0.end_col") catch |_| { assert_msg(false, "JSON range"); return }) == Some(6), "full source range")
-    assert_msg((json_get_string(json, "targets.0.lints.0.fix.replacement") catch |_| { assert_msg(false, "lint payload"); return }) == Some("x"), "lint fix payload retained")
+    assert_msg((json_get_i64(json, "failed") catch { assert_msg(false, "JSON counts"); return }) == Some(1), "JSON failure count")
+    assert_msg((json_get_i64(json, "targets.0.diagnostics.0.end_col") catch { assert_msg(false, "JSON range"); return }) == Some(6), "full source range")
+    assert_msg((json_get_string(json, "targets.0.lints.0.fix.replacement") catch { assert_msg(false, "lint payload"); return }) == Some("x"), "lint fix payload retained")
     let warning = parity_ok(driver_check_snapshot("{\"diagnostics\":[{\"severity\":\"warning\",\"message\":\"warning\"}]}", target))
     assert_msg(warning.passed, "warnings pass"); driver_check_outcome_destroy(warning)
     for malformed in ["{}", "{\"diagnostics\":0}", "{\"diagnostics\":[{},false]}", "{\"diagnostics\":[],\"diagnostics\":[]}",
@@ -174,12 +174,12 @@ fn parity_sources(root: String, fs: i64) {
         assert_eq(unsafe { keel_fs_os_write_atomic(fs, file, "package parity\n") }, 0)
     }
     let inputs = parity_vec[String](); defer inputs.destroy()
-    inputs.push(root ++ "/src/..."); inputs.push(root ++ "/src/nested/../z.keel")
+    inputs.push(root + "/src/..."); inputs.push(root + "/src/nested/../z.keel")
     let sources = parity_ok(driver_discover_sources(inputs)); defer driver_sources_destroy(sources)
     assert_eq(sources.files.len(), 2); assert_msg(sources.project_root == root, "project root")
     assert_msg(ends_with(sources.files.index_get(0), "/nested/a.keel"), "sorted canonical discovery")
     let all = parity_ok(driver_all_project_targets(root)); defer driver_sources_destroy(all); assert_eq(all.files.len(), 4)
-    assert_msg(driver_find_project_root(root ++ "/missing/nested.keel") == root, "project lookup walks nonexistent descendants")
+    assert_msg(driver_find_project_root(root + "/missing/nested.keel") == root, "project lookup walks nonexistent descendants")
     let seen = parity_vec[String](); defer seen.destroy()
     let analyze: fn(String) -> Result[String, String] = |target: String| {
         seen.push(target)
@@ -190,11 +190,11 @@ fn parity_sources(root: String, fs: i64) {
     assert_eq(report.status, 1); assert_eq(seen.len(), 2); assert_eq(report.outcomes.len(), 2)
     assert_msg(report.outcomes.index_get(0).diagnostics.index_get(0).code == "E0000", "infrastructure failure diagnostic")
     assert_msg(report.outcomes.index_get(1).passed, "continue after failed analysis")
-    inputs.clear(); inputs.push(root ++ "/src/z.keel/...")
+    inputs.clear(); inputs.push(root + "/src/z.keel/...")
     let file = parity_ok(driver_discover_sources(inputs)); assert_eq(file.files.len(), 1); driver_sources_destroy(file)
-    inputs.clear(); inputs.push(root ++ "/empty"); assert_msg(driver_discover_sources(inputs).is_err(), "empty discovery")
-    inputs.clear(); inputs.push(root ++ "/keel.mod"); assert_msg(driver_discover_sources(inputs).is_err(), "non-source file")
-    inputs.clear(); inputs.push(root ++ "/missing/..."); assert_msg(driver_discover_sources(inputs).is_err(), "missing directory")
+    inputs.clear(); inputs.push(root + "/empty"); assert_msg(driver_discover_sources(inputs).is_err(), "empty discovery")
+    inputs.clear(); inputs.push(root + "/keel.mod"); assert_msg(driver_discover_sources(inputs).is_err(), "non-source file")
+    inputs.clear(); inputs.push(root + "/missing/..."); assert_msg(driver_discover_sources(inputs).is_err(), "missing directory")
     for file in ["src/z.keel", "src/nested/a.keel", "tests/t.keel", "examples/e.keel", "outside.keel", "keel.mod",
         "src/build/skip.keel", "src/.git/skip.keel", "src/keel-out/skip.keel", "src/.keel-cache/skip.keel", "src/node_modules/skip.keel",
         "src/nested", "src/build", "src/.git", "src/keel-out", "src/.keel-cache", "src/node_modules", "src", "tests", "examples", "empty"] {
@@ -206,29 +206,29 @@ fn parity_live(compiler: String, root: String, fs: i64) {
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "helper.keel", "package parity\npub fn answer() -> i64 { return 0 }\n") }, 0)
     defer { let _main = unsafe { keel_fs_os_remove(fs, "main.keel") }; let _helper = unsafe { keel_fs_os_remove(fs, "helper.keel") } }
     let flags = parity_vec[String](); defer flags.destroy()
-    flags.push("check"); flags.push(root ++ "/main.keel"); flags.push("--emit-sema-json")
-    let process = run_process(compiler, flags, 1048576, 30000000000) catch |_| { assert_msg(false, "reference compiler"); return }; defer process.destroy()
+    flags.push("check"); flags.push(root + "/main.keel"); flags.push("--emit-sema-json")
+    let process = run_process(compiler, flags, 1048576, 30000000000) catch { assert_msg(false, "reference compiler"); return }; defer process.destroy()
     assert_eq(process.exit_code, 0)
-    let snapshot = process.stdout.to_str() catch |_| { assert_msg(false, "snapshot UTF-8"); return }
+    let snapshot = process.stdout.to_str() catch { assert_msg(false, "snapshot UTF-8"); return }
     let graph = parity_ok(driver_collect_module_graph(snapshot, root)); defer driver_graph_destroy(graph)
     assert_eq(graph.modules.len(), 2)
     assert_msg(ends_with(graph.modules.index_get(graph.order.index_get(0)).path, "/helper.keel"), "native loader order")
-    let outcome = parity_ok(driver_check_snapshot(snapshot, root ++ "/main.keel")); defer driver_check_outcome_destroy(outcome)
+    let outcome = parity_ok(driver_check_snapshot(snapshot, root + "/main.keel")); defer driver_check_outcome_destroy(outcome)
     assert_msg(outcome.passed, "native diagnostics parsed")
     flags.clear(); flags.push("check"); flags.push(root); flags.push("--format=json")
-    let native = run_process(compiler, flags, 1048576, 30000000000) catch |_| { assert_msg(false, "native check JSON"); return }; defer native.destroy()
+    let native = run_process(compiler, flags, 1048576, 30000000000) catch { assert_msg(false, "native check JSON"); return }; defer native.destroy()
     assert_eq(native.exit_code, 0)
-    let json = native.stdout.to_str() catch |_| { assert_msg(false, "check UTF-8"); return }
-    assert_msg((json_get_i64(json, "checked") catch |_| { assert_msg(false, "native schema"); return }) == Some(2), "native directory check schema")
+    let json = native.stdout.to_str() catch { assert_msg(false, "check UTF-8"); return }
+    assert_msg((json_get_i64(json, "checked") catch { assert_msg(false, "native schema"); return }) == Some(2), "native directory check schema")
     // Exercise the C++ emitter through its public tool boundary, then compare
     // declarators rather than include-guard formatting.
-    let abi = "package abi\n@repr(.c) pub struct Node { next: *Node, value: i32, label: String }\n" ++
-        "@repr(.c) pub struct Envelope { nodes: [2]Node }\n" ++
+    let abi = "package abi\n@repr(.c) pub struct Node { next: *Node, value: i32, label: String }\n" +
+        "@repr(.c) pub struct Envelope { nodes: [2]Node }\n" +
         "@export fn visit(nodes: *[2]Node, cursor: *mut *Node, label: *String) -> *Node { unsafe { return *cursor } }\n"
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "abi.keel", abi) }, 0)
     defer { let _source = unsafe { keel_fs_os_remove(fs, "abi.keel") }; let _header = unsafe { keel_fs_os_remove(fs, "abi.h") } }
-    flags.clear(); flags.push("emit-header"); flags.push(root ++ "/abi.keel"); flags.push("-o"); flags.push(root ++ "/abi.h")
-    let emitted = run_process(compiler, flags, 1048576, 30000000000) catch |_| { assert_msg(false, "native C header"); return }
+    flags.clear(); flags.push("emit-header"); flags.push(root + "/abi.keel"); flags.push("-o"); flags.push(root + "/abi.h")
+    let emitted = run_process(compiler, flags, 1048576, 30000000000) catch { assert_msg(false, "native C header"); return }
     defer emitted.destroy(); assert_eq(emitted.exit_code, 0)
     let declarations = unsafe { keel_fs_os_read_string(fs, "abi.h", 1048576) }
     let generated = parity_header()
