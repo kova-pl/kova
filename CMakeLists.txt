@@ -317,6 +317,40 @@ add_library(keel_rt STATIC
     $<TARGET_OBJECTS:keel_rt_core_objects>
     $<TARGET_OBJECTS:keel_rt_sys_objects>
 )
+if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86_64)$")
+    set(_keel_rt_leaf_flags)
+    if(CMAKE_C_COMPILER_TARGET)
+        list(APPEND _keel_rt_leaf_flags "--target=${CMAKE_C_COMPILER_TARGET}")
+    endif()
+    if(APPLE)
+        foreach(arch IN LISTS CMAKE_OSX_ARCHITECTURES)
+            list(APPEND _keel_rt_leaf_flags -arch "${arch}")
+        endforeach()
+        if(CMAKE_OSX_DEPLOYMENT_TARGET)
+            list(APPEND _keel_rt_leaf_flags "-mmacosx-version-min=${CMAKE_OSX_DEPLOYMENT_TARGET}")
+        else()
+            list(APPEND _keel_rt_leaf_flags -mmacosx-version-min=14.0)
+        endif()
+    elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+        list(APPEND _keel_rt_leaf_flags -mno-outline-atomics)
+    endif()
+    set(_keel_rt_arch_dir "${CMAKE_CURRENT_SOURCE_DIR}/rt/arch")
+    set(_keel_rt_arch_object "${CMAKE_CURRENT_BINARY_DIR}/keel_rt_arch.o")
+    set(_keel_rt_atomic_object "${CMAKE_CURRENT_BINARY_DIR}/keel_rt_atomic.o")
+    add_custom_command(OUTPUT "${_keel_rt_arch_object}"
+        COMMAND "${KEEL_WASM_CLANG}" ${_keel_rt_leaf_flags} -c
+                "${_keel_rt_arch_dir}/native.S" -o "${_keel_rt_arch_object}"
+        DEPENDS "${_keel_rt_arch_dir}/native.S" "${_keel_rt_arch_dir}/aarch64_aapcs.S"
+                "${_keel_rt_arch_dir}/x86_64_sysv.S" "${_keel_rt_arch_dir}/x86_64_windows.S"
+        VERBATIM)
+    add_custom_command(OUTPUT "${_keel_rt_atomic_object}"
+        COMMAND "${KEEL_WASM_CLANG}" ${_keel_rt_leaf_flags} -O2 -Wno-override-module -c
+                "${_keel_rt_arch_dir}/atomic.ll" -o "${_keel_rt_atomic_object}"
+        DEPENDS "${_keel_rt_arch_dir}/atomic.ll"
+        VERBATIM)
+    target_sources(keel_rt PRIVATE "${_keel_rt_arch_object}" "${_keel_rt_atomic_object}")
+    target_sources(keel_rt_sys PRIVATE "${_keel_rt_arch_object}" "${_keel_rt_atomic_object}")
+endif()
 add_library(keel_crypto_rt STATIC src/runtime/rt_ed25519.c)
 keel_enable_warnings(keel_crypto_rt)
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt keel_crypto_rt)
@@ -878,6 +912,7 @@ if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
 endif()
 install(DIRECTORY std/ DESTINATION std)
+install(DIRECTORY rt/ DESTINATION rt FILES_MATCHING PATTERN "*.keel" PATTERN "*.def")
 install(DIRECTORY include/keel/runtime DESTINATION include/keel)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.kir")
     install(DIRECTORY bootstrap/ DESTINATION bootstrap)

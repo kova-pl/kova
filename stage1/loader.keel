@@ -12,6 +12,7 @@ import lexer
 import bmeta
 import annotations
 import kinds
+import rt_pkg_policy.{is_rt_package_name, rt_import_violation_reason}
 
 
 // Token streams are appended as files are discovered. The loader returns
@@ -62,7 +63,8 @@ fn resolve_ancestor_path(st: CompilerState, dir: String, suffix: String) -> Stri
 }
 
 // std uses the host's selected compiler/configured root, shared with source
-// origin classification and cache fingerprints. Ancestor lookup is only for x.
+// origin classification and cache fingerprints. Runtime modules also resolve
+// from the compiler distribution. Ancestor lookup is only for x.
 fn resolve_bundled_path(st: CompilerState, dir: String, suffix: String, project_root: String) -> String {
     if str_starts_with(suffix, "std/") {
         let standard = unsafe { host_std_root() }
@@ -70,6 +72,10 @@ fn resolve_bundled_path(st: CompilerState, dir: String, suffix: String, project_
         return overlay_candidate(st, path_join(standard, str_slice(suffix, 4, str_len(suffix))))
     }
     if str_eq(suffix, "std.keel") || str_eq(suffix, "std.bmeta") { return "" }
+    if str_starts_with(suffix, "rt/") || str_eq(suffix, "rt.keel") || str_eq(suffix, "rt.bmeta") {
+        let runtime_root = unsafe { keel_backend_source_root() }
+        return overlay_candidate(st, path_join(runtime_root, suffix))
+    }
     let installed = unsafe { keel_backend_installed_root() }
     if !str_eq(installed, "") {
         let candidate = overlay_candidate(st, path_join(installed, suffix))
@@ -349,7 +355,13 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
 
         let mut resolved = ""
         let x_package = str_eq(first, "x") && !str_eq(name, first)
-        if str_eq(first, "std") || x_package {
+        let rt_package = is_rt_package_name(name)
+        let violation = rt_import_violation_reason(package_name, name)
+        if !str_eq(violation, "") {
+            report_error_at(st, import_pos, "E0925", violation)
+            return false
+        }
+        if str_eq(first, "std") || rt_package || x_package {
             let mut project_root = ""
             if x_package && project != 0 {
                 project_root = unsafe { host_project_root(project) }
@@ -368,6 +380,10 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
             }
         } else {
             resolved = resolve_relative_import(st, project, dir, root, relative, leaf, ".keel")
+            if str_eq(resolved, "") && str_eq(first, "stage1") && !str_eq(name, first) {
+                let compiler_root = unsafe { keel_backend_source_root() }
+                resolved = overlay_candidate(st, path_join(compiler_root, relative + ".keel"))
+            }
             if str_eq(resolved, "") && str_eq(name, "mem.mem") {
                 resolved = resolve_bundled_import(st, dir, "std/mem", "mem", ".keel", "")
             }

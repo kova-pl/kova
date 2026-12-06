@@ -1,0 +1,622 @@
+//! Layer-0 Windows `x86_64` zero-C-glue runtime bindings, Win64 coroutine context layout,
+//! TIB stack-bound invariants, and `@no_suspend` VEH crash-snapshot primitives (KOV-527).
+//!
+//! Binds exclusively to public ABI-stable Win32 system DLLs via LLVM 23 `dllimport` + `lld-link`:
+//!   - `kernel32.dll`
+//!   - `api-ms-win-core-synch-l1-2-0.dll`
+//!   - `ws2_32.dll`
+//!   - `bcrypt.dll`
+//! Zero `.c` files, zero `ntdll.dll` undocumented internals, zero `ucrtbase.dll` / `vcruntime*.dll`,
+//! and strictly zero reverse imports from `std.*` or `stage1.*`.
+
+package rt.sys.windows
+
+import rt.arch.{align_stack_down_16}
+import rt.sys.mod.{SysResult, sys_err, sys_ok}
+
+@repr(.c)
+pub struct CoroContextWin64 {
+    pub rsp: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub rdi: u64,
+    pub rsi: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub tib_stack_base: u64,
+    pub tib_stack_limit: u64,
+    pub tib_dealloc_stack: u64,
+    pub mxcsr_fcw: u64,
+    pub reserved_pad: u64,
+    pub xmm6_lo: u64,
+    pub xmm6_hi: u64,
+    pub xmm7_lo: u64,
+    pub xmm7_hi: u64,
+    pub xmm8_lo: u64,
+    pub xmm8_hi: u64,
+    pub xmm9_lo: u64,
+    pub xmm9_hi: u64,
+    pub xmm10_lo: u64,
+    pub xmm10_hi: u64,
+    pub xmm11_lo: u64,
+    pub xmm11_hi: u64,
+    pub xmm12_lo: u64,
+    pub xmm12_hi: u64,
+    pub xmm13_lo: u64,
+    pub xmm13_hi: u64,
+    pub xmm14_lo: u64,
+    pub xmm14_hi: u64,
+    pub xmm15_lo: u64,
+    pub xmm15_hi: u64,
+}
+
+@repr(.c)
+pub struct Win64ExceptionRecordHeader {
+    pub exception_code: u32,
+    pub exception_flags: u32,
+    pub exception_record_addr: usize,
+    pub exception_address: usize,
+    pub number_parameters: u32,
+    pub reserved_pad: u32,
+}
+
+@repr(.c)
+pub struct Win64ExceptionPointers {
+    pub exception_record_addr: usize,
+    pub context_record_addr: usize,
+}
+
+// --- Assembly leaf in `rt/arch/x86_64_windows.S` ---
+
+@no_alloc
+@no_suspend
+pub extern "C" fn kovar_coro_switch_win64(from_ctx_addr: usize, to_ctx_addr: usize) -> void
+
+// --- `kernel32.dll` (`dllimport` IAT bindings) ---
+
+@no_alloc
+@no_suspend
+pub extern "C" fn VirtualAlloc(
+    lp_address: usize,
+    dw_size: usize,
+    fl_allocation_type: u32,
+    fl_protect: u32,
+) -> usize
+
+@no_alloc
+@no_suspend
+pub extern "C" fn VirtualFree(lp_address: usize, dw_size: usize, dw_free_type: u32) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn VirtualProtect(
+    lp_address: usize,
+    dw_size: usize,
+    fl_new_protect: u32,
+    lpfl_old_protect_addr: usize,
+) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn QueryPerformanceCounter(lp_performance_count_addr: usize) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn QueryPerformanceFrequency(lp_frequency_addr: usize) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn CreateFileW(
+    lp_file_name_utf16_addr: usize,
+    dw_desired_access: u32,
+    dw_share_mode: u32,
+    lp_security_attributes_addr: usize,
+    dw_creation_disposition: u32,
+    dw_flags_and_attributes: u32,
+    h_template_file: usize,
+) -> isize
+
+@no_alloc
+@no_suspend
+pub extern "C" fn WriteFile(
+    h_file: isize,
+    lp_buffer_addr: usize,
+    n_number_of_bytes_to_write: u32,
+    lp_number_of_bytes_written_addr: usize,
+    lp_overlapped_addr: usize,
+) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn ReadFile(
+    h_file: isize,
+    lp_buffer_addr: usize,
+    n_number_of_bytes_to_read: u32,
+    lp_number_of_bytes_read_addr: usize,
+    lp_overlapped_addr: usize,
+) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn FlushFileBuffers(h_file: isize) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn MoveFileExW(
+    lp_existing_file_name_utf16_addr: usize,
+    lp_new_file_name_utf16_addr: usize,
+    dw_flags: u32,
+) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn CloseHandle(h_object: isize) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn GetLastError() -> u32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn GetCurrentProcessId() -> u32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn AddVectoredExceptionHandler(first: u32, handler_fn_addr: usize) -> usize
+
+@no_alloc
+@no_suspend
+pub extern "C" fn RemoveVectoredExceptionHandler(handle: usize) -> u32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn ExitProcess(u_exit_code: u32) -> void
+
+// --- `api-ms-win-core-synch-l1-2-0.dll` (`WaitOnAddress` futex-equivalent) ---
+
+@no_alloc
+@no_suspend
+pub extern "C" fn WaitOnAddress(
+    address: usize,
+    compare_address: usize,
+    address_size: usize,
+    dw_milliseconds: u32,
+) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn WakeByAddressSingle(address: usize) -> void
+
+@no_alloc
+@no_suspend
+pub extern "C" fn WakeByAddressAll(address: usize) -> void
+
+// --- `ws2_32.dll` (`AF_UNIX` + `SIO_AF_UNIX_GETPEERPID`) ---
+
+@no_alloc
+@no_suspend
+pub extern "C" fn WSASocketW(
+    af: i32,
+    sock_type: i32,
+    protocol: i32,
+    lp_protocol_info_addr: usize,
+    group: u32,
+    dw_flags: u32,
+) -> usize
+
+@no_alloc
+@no_suspend
+pub extern "C" fn WSAIoctl(
+    sock: usize,
+    dw_io_control_code: u32,
+    lpv_in_buffer_addr: usize,
+    cb_in_buffer: u32,
+    lpv_out_buffer_addr: usize,
+    cb_out_buffer: u32,
+    lpcb_bytes_returned_addr: usize,
+    lp_overlapped_addr: usize,
+    lp_completion_routine_addr: usize,
+) -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn WSAGetLastError() -> i32
+
+@no_alloc
+@no_suspend
+pub extern "C" fn closesocket(sock: usize) -> i32
+
+// --- `bcrypt.dll` (`BCryptGenRandom` system-preferred CSPRNG) ---
+
+@no_alloc
+@no_suspend
+pub extern "C" fn BCryptGenRandom(
+    h_algorithm: usize,
+    pb_buffer_addr: usize,
+    cb_buffer: u32,
+    dw_flags: u32,
+) -> i32
+
+// --- Pure Win64 ABI Constants & Invariant Helpers ---
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win64_coro_ctx_size_bytes() -> usize {
+    return 272 as usize
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win_mem_commit_reserve_flags() -> u32 {
+    // MEM_COMMIT (0x1000) | MEM_RESERVE (0x2000)
+    return 0x3000 as u32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win_mem_decommit_flag() -> u32 {
+    return 0x4000 as u32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win_mem_release_flag() -> u32 {
+    return 0x8000 as u32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win_page_readwrite_prot() -> u32 {
+    return 0x04 as u32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win_page_noaccess_guard_prot() -> u32 {
+    return 0x01 as u32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win_atomic_replace_flags() -> u32 {
+    // MOVEFILE_REPLACE_EXISTING (0x1) | MOVEFILE_WRITE_THROUGH (0x8)
+    return 0x09 as u32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win_af_unix_domain() -> i32 {
+    return 1 as i32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win_sio_af_unix_getpeerpid() -> u32 {
+    // _WSAIOR(IOC_VENDOR, 256) = 0x40000000 | 0x18000000 | 0x00000100 = 0x58000100
+    return (0x58000100 as i64) as u32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn win_bcrypt_system_preferred_rng_flag() -> u32 {
+    return 0x00000002 as u32
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn verify_win64_tib_bounds(
+    dealloc_stack: usize,
+    stack_limit: usize,
+    stack_base: usize,
+    rsp: usize,
+) -> bool {
+    if dealloc_stack == (0 as usize) || stack_limit < dealloc_stack {
+        return false
+    }
+    if stack_base <= stack_limit {
+        return false
+    }
+    return rsp >= stack_limit && rsp <= stack_base
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_win64_coro_context(
+    dealloc_stack: usize,
+    stack_limit: usize,
+    stack_top: usize,
+    entry_fn_addr: u64,
+    arg_opaque: u64,
+    exit_fn_addr: u64,
+) -> CoroContextWin64 {
+    // Reserve 32-byte Win64 home shadow space + 8-byte return PC slot on a 16B-aligned top.
+    let aligned_top = align_stack_down_16(stack_top)
+    let initial_rsp = (aligned_top - (40 as usize)) as u64
+    let default_fp: u64 = 0x037f00001f80 as u64
+    return CoroContextWin64 {
+        rsp: initial_rsp,
+        rbx: 0 as u64,
+        rbp: 0 as u64,
+        rdi: 0 as u64,
+        rsi: 0 as u64,
+        r12: entry_fn_addr,
+        r13: arg_opaque,
+        r14: exit_fn_addr,
+        r15: 0 as u64,
+        tib_stack_base: aligned_top as u64,
+        tib_stack_limit: stack_limit as u64,
+        tib_dealloc_stack: dealloc_stack as u64,
+        mxcsr_fcw: default_fp,
+        reserved_pad: 0 as u64,
+        xmm6_lo: 0 as u64,
+        xmm6_hi: 0 as u64,
+        xmm7_lo: 0 as u64,
+        xmm7_hi: 0 as u64,
+        xmm8_lo: 0 as u64,
+        xmm8_hi: 0 as u64,
+        xmm9_lo: 0 as u64,
+        xmm9_hi: 0 as u64,
+        xmm10_lo: 0 as u64,
+        xmm10_hi: 0 as u64,
+        xmm11_lo: 0 as u64,
+        xmm11_hi: 0 as u64,
+        xmm12_lo: 0 as u64,
+        xmm12_hi: 0 as u64,
+        xmm13_lo: 0 as u64,
+        xmm13_hi: 0 as u64,
+        xmm14_lo: 0 as u64,
+        xmm14_hi: 0 as u64,
+        xmm15_lo: 0 as u64,
+        xmm15_hi: 0 as u64,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn qpc_ticks_to_ns(ticks: i64, freq: i64) -> u64 {
+    if ticks <= 0 || freq <= 0 {
+        return 0 as u64
+    }
+    let uticks = ticks as u64
+    let ufreq = freq as u64
+    let ns_per_sec: u64 = 1000000000
+    let max_ns: u64 = 18446744073709551615
+    let seconds = uticks / ufreq
+    if seconds > max_ns / ns_per_sec {
+        return max_ns
+    }
+    let base_ns = seconds * ns_per_sec
+    let remainder = uticks % ufreq
+    let mut fraction: u64 = 0
+    if remainder <= max_ns / ns_per_sec {
+        fraction = remainder * ns_per_sec / ufreq
+    } else {
+        // Find the exact quotient without requiring a 128-bit division helper.
+        let scaled = (remainder as u128) * (ns_per_sec as u128)
+        let mut bound = ns_per_sec
+        while bound - fraction > 1 {
+            let mid = fraction + (bound - fraction) / 2
+            if (mid as u128) * (ufreq as u128) <= scaled {
+                fraction = mid
+            } else {
+                bound = mid
+            }
+        }
+    }
+    if fraction > max_ns - base_ns {
+        return max_ns
+    }
+    return base_ns + fraction
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn verify_win_af_unix_peer_pid(peer_pid: u32, expected_pid: u32, ioctl_rc: i32) -> bool {
+    if ioctl_rc != (0 as i32) || peer_pid == (0 as u32) {
+        return false
+    }
+    return peer_pid == expected_pid
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn classify_veh_fatal_exception(exception_code: u32) -> bool {
+    let av = (0xC0000005 as i64) as u32
+    let in_page = (0xC0000006 as i64) as u32
+    let illegal_insn = (0xC000001D as i64) as u32
+    let array_bounds = (0xC000008C as i64) as u32
+    let int_div_zero = (0xC0000094 as i64) as u32
+    let int_overflow = (0xC0000095 as i64) as u32
+    let priv_insn = (0xC0000096 as i64) as u32
+    let stack_ovf = (0xC00000FD as i64) as u32
+    let heap_corrupt = (0xC0000374 as i64) as u32
+    let stack_buf_overrun = (0xC0000409 as i64) as u32
+    return exception_code == av ||
+    exception_code == in_page ||
+    exception_code == illegal_insn ||
+    exception_code == array_bounds ||
+    exception_code == int_div_zero ||
+    exception_code == int_overflow ||
+    exception_code == priv_insn ||
+    exception_code == stack_ovf ||
+    exception_code == heap_corrupt ||
+    exception_code == stack_buf_overrun
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn eval_veh_crash_disposition(exception_code: u32, snapshot_flushed: bool) -> i32 {
+    // Vectored Exception Handlers always return EXCEPTION_CONTINUE_SEARCH (0) after
+    // persisting bounded incident evidence so standard OS crash termination proceeds cleanly.
+    if classify_veh_fatal_exception(exception_code) && snapshot_flushed {
+        return 0 as i32
+    }
+    return 0 as i32
+}
+
+// --- Thin `@no_alloc @no_suspend` Win32 Capability Wrappers ---
+
+@no_alloc
+@no_suspend
+pub fn win_virtual_alloc_rw(size_bytes: usize) -> SysResult {
+    let addr = unsafe {
+        VirtualAlloc(
+            0 as usize,
+            size_bytes,
+            win_mem_commit_reserve_flags(),
+            win_page_readwrite_prot(),
+        )
+    }
+    if addr == (0 as usize) {
+        return sys_err((unsafe { GetLastError() }) as i32)
+    }
+    return sys_ok(addr as i64)
+}
+
+@no_alloc
+@no_suspend
+pub fn win_virtual_decommit(addr: usize, size_bytes: usize) -> SysResult {
+    let ok = unsafe { VirtualFree(addr, size_bytes, win_mem_decommit_flag()) }
+    if ok == (0 as i32) {
+        return sys_err((unsafe { GetLastError() }) as i32)
+    }
+    return sys_ok(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn win_virtual_release(addr: usize) -> SysResult {
+    // Win32 contract: dwSize MUST be 0 when dwFreeType == MEM_RELEASE (0x8000).
+    let ok = unsafe { VirtualFree(addr, 0 as usize, win_mem_release_flag()) }
+    if ok == (0 as i32) {
+        return sys_err((unsafe { GetLastError() }) as i32)
+    }
+    return sys_ok(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn win_flush_and_atomic_replace(
+    tmp_handle: isize,
+    tmp_path_utf16_addr: usize,
+    dst_path_utf16_addr: usize,
+) -> SysResult {
+    if (unsafe { FlushFileBuffers(tmp_handle) }) == (0 as i32) {
+        let err = (unsafe { GetLastError() }) as i32
+        unsafe { CloseHandle(tmp_handle) }
+        return sys_err(err)
+    }
+    if (unsafe { CloseHandle(tmp_handle) }) == (0 as i32) {
+        return sys_err((unsafe { GetLastError() }) as i32)
+    }
+    let moved = unsafe {
+        MoveFileExW(tmp_path_utf16_addr, dst_path_utf16_addr, win_atomic_replace_flags())
+    }
+    if moved == (0 as i32) {
+        return sys_err((unsafe { GetLastError() }) as i32)
+    }
+    return sys_ok(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn win_wait_on_u32(addr: usize, expected_addr: usize, timeout_ms: u32) -> SysResult {
+    let ok = unsafe { WaitOnAddress(addr, expected_addr, 4 as usize, timeout_ms) }
+    if ok == (0 as i32) {
+        return sys_err((unsafe { GetLastError() }) as i32)
+    }
+    return sys_ok(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn win_wake_one_u32(addr: usize) -> void {
+    unsafe { WakeByAddressSingle(addr) }
+}
+
+@no_alloc
+@no_suspend
+pub fn win_wake_all_u32(addr: usize) -> void {
+    unsafe { WakeByAddressAll(addr) }
+}
+
+@no_alloc
+@no_suspend
+pub fn win_query_af_unix_peer_pid(
+    sock: usize,
+    out_pid_u32_addr: usize,
+    bytes_ret_u32_addr: usize,
+) -> SysResult {
+    let rc = unsafe {
+        WSAIoctl(
+            sock,
+            win_sio_af_unix_getpeerpid(),
+            0 as usize,
+            0 as u32,
+            out_pid_u32_addr,
+            4 as u32,
+            bytes_ret_u32_addr,
+            0 as usize,
+            0 as usize,
+        )
+    }
+    if rc != (0 as i32) {
+        return sys_err(unsafe { WSAGetLastError() })
+    }
+    return sys_ok(0)
+}
+
+@no_alloc
+@no_suspend
+pub fn win_csprng_fill(buf_addr: usize, len_bytes: u32) -> SysResult {
+    let status = unsafe {
+        BCryptGenRandom(
+            0 as usize,
+            buf_addr,
+            len_bytes,
+            win_bcrypt_system_preferred_rng_flag(),
+        )
+    }
+    if status < (0 as i32) {
+        return sys_err(status)
+    }
+    return sys_ok(len_bytes as i64)
+}
+
+@no_alloc
+@no_suspend
+pub fn win_register_crash_veh(callback_fn_addr: usize) -> SysResult {
+    let handle = unsafe { AddVectoredExceptionHandler(1 as u32, callback_fn_addr) }
+    if handle == (0 as usize) {
+        return sys_err((unsafe { GetLastError() }) as i32)
+    }
+    return sys_ok(handle as i64)
+}
+
+@no_alloc
+@no_suspend
+pub fn win_unregister_crash_veh(veh_handle: usize) -> SysResult {
+    let rc = unsafe { RemoveVectoredExceptionHandler(veh_handle) }
+    if rc == (0 as u32) {
+        return sys_err((unsafe { GetLastError() }) as i32)
+    }
+    return sys_ok(0)
+}

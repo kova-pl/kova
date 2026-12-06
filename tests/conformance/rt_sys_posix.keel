@@ -1,0 +1,209 @@
+//! Conformance suite for KOV-526:
+//! 1. `rt.arch` SysV / AAPCS64 coroutine frame alignment and initial stack-pointer invariants.
+//! 2. `rt.sys.mod` `IS_ERR_VALUE` `[-4095, -1]` error normalization vs high unsigned `mmap` addresses.
+//! 3. `rt.sys.posix` 5 syscall groups (`clock_gettime`, `mmap/madvise/munmap`, `AF_UNIX + peercred`,
+//!    `openat/write/fsync/renameat/close`, `futex`/`__ulock_wait`) across Linux `x86_64`/`aarch64` & macOS `aarch64`.
+
+package tests.conformance.rt_sys_posix
+
+import rt.arch.{CoroContextSysV, align_stack_down_16, init_sysv_coro_context}
+import rt.sys.mod.{
+    HostOsKind, PeerCredResult, SysResult, is_page_aligned, round_up_page_size,
+    timespec_to_ns_saturated,
+}
+import rt.sys.posix.{
+    LinuxUcred, PosixSyscallOp, decode_linux_ucred, sys_madvise_dontneed, sys_mmap_anon,
+    sys_munmap, sys_openat_temp, sys_park_wait_u32, sys_unix_bind,
+}
+import rt.sys.{sys_decode_ret, sys_posix_nr, sys_verify_same_uid}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_arch_coro_context_invariants() -> bool {
+    if align_stack_down_16(4109 as usize) != (4096 as usize) {
+        return false
+    }
+    let ctx: CoroContextSysV = init_sysv_coro_context(
+        65536 as usize,
+        4194304 as u64,
+        99 as u64,
+        4194400 as u64,
+    )
+    // SysV ABI: right after `retq` pops the 8-byte return slot, `%rsp % 16` is 0 at trampoline before `callq`,
+    // and our initial saved `%rsp` sits at `aligned_top - 8` (`65528`), storing the trampoline return address.
+    if ctx.rsp != (65528 as u64) {
+        return false
+    }
+    if ctx.r12 != (4194304 as u64) || ctx.r13 != (99 as u64) || ctx.r14 != (4194400 as u64) {
+        return false
+    }
+    return ctx.mxcsr_fcw == (0x037f00001f80 as u64)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn verify_syscall_error_and_page_rules() -> bool {
+    let eperm: SysResult = sys_decode_ret(-1)
+    if eperm.value != -1 || eperm.errno != (1 as i32) {
+        return false
+    }
+    let eagain: SysResult = sys_decode_ret(-11)
+    if eagain.value != -1 || eagain.errno != (11 as i32) {
+        return false
+    }
+    let max_err: SysResult = sys_decode_ret(-4095)
+    if max_err.value != -1 || max_err.errno != (4095 as i32) {
+        return false
+    }
+    // High canonical / negative-signed 64-bit address outside [-4095, -1] must NOT be misclassified as errno.
+    let high_mmap: SysResult = sys_decode_ret(-8192)
+    if high_mmap.errno != (0 as i32) || high_mmap.value != -8192 {
+        return false
+    }
+
+    if !is_page_aligned(
+        8192 as usize,
+        4096 as usize,
+    ) || is_page_aligned(8193 as usize, 4096 as usize) {
+        return false
+    }
+    if round_up_page_size(4097 as usize, 4096 as usize) != (8192 as usize) {
+        return false
+    }
+    if timespec_to_ns_saturated(12, 345) != (12000000345 as u64) {
+        return false
+    }
+    if timespec_to_ns_saturated(-1, 50) != (0 as u64) {
+        return false
+    }
+    // Saturation on massive seconds prevents i64/u64 wraparound (`KEEL-F15` class).
+    if timespec_to_ns_saturated(20000000000, 999) != (((-1 as i64) as u64)) {
+        return false
+    }
+    return true
+}
+
+@no_alloc
+@no_suspend
+fn verify_posix_numbers_and_guardrails() -> bool {
+    // Linux x86_64 vs Linux aarch64 vs macOS aarch64 syscall numbers.
+    if sys_posix_nr(HostOsKind.Linux, false, PosixSyscallOp.ClockGettime) != 228 {
+        return false
+    }
+    if sys_posix_nr(HostOsKind.Linux, true, PosixSyscallOp.ClockGettime) != 113 {
+        return false
+    }
+    if sys_posix_nr(HostOsKind.Linux, false, PosixSyscallOp.Mmap) != 9 {
+        return false
+    }
+    if sys_posix_nr(HostOsKind.Linux, true, PosixSyscallOp.Mmap) != 222 {
+        return false
+    }
+    if sys_posix_nr(HostOsKind.MacOs, true, PosixSyscallOp.Mmap) != (33554432 + 197) {
+        return false
+    }
+    if sys_posix_nr(HostOsKind.Linux, false, PosixSyscallOp.Openat) != 257 ||
+    sys_posix_nr(HostOsKind.Linux, false, PosixSyscallOp.Renameat) != 264 {
+        return false
+    }
+    if sys_posix_nr(HostOsKind.MacOs, true, PosixSyscallOp.ParkWait) != (33554432 + 515) {
+        return false
+    }
+
+    // Argument guardrails reject invalid sizes/unaligned pointers with EINVAL(22) without touching kernel.
+    if sys_mmap_anon(HostOsKind.Linux, false, 0 as usize).errno != (22 as i32) {
+        return false
+    }
+    if sys_munmap(
+        HostOsKind.Linux,
+        false,
+        4097 as usize,
+        4096 as usize,
+        4096 as usize,
+    ).errno != (22 as i32) {
+        return false
+    }
+    if sys_madvise_dontneed(
+        HostOsKind.Linux,
+        false,
+        4097 as usize,
+        4096 as usize,
+        4096 as usize,
+    ).errno != (22 as i32) {
+        return false
+    }
+    if sys_unix_bind(
+        HostOsKind.Linux,
+        false,
+        -1 as i32,
+        0 as usize,
+        0 as u32,
+    ).errno != (22 as i32) {
+        return false
+    }
+    if sys_openat_temp(
+        HostOsKind.Linux,
+        false,
+        -100 as i32,
+        0 as usize,
+        384 as u32,
+    ).errno != (22 as i32) {
+        return false
+    }
+    if sys_park_wait_u32(
+        HostOsKind.Linux,
+        false,
+        0 as usize,
+        0 as u32,
+        0 as usize,
+    ).errno != (22 as i32) {
+        return false
+    }
+
+    // Peer-credential same-UID acceptance & cross-UID rejection.
+    let raw_cred = LinuxUcred { pid: 4321 as i32, uid: 1000 as u32, gid: 1000 as u32 }
+    let ok_peer: PeerCredResult = decode_linux_ucred(
+        raw_cred,
+        SysResult { value: 0, errno: 0 as i32 },
+    )
+    if !sys_verify_same_uid(ok_peer, 1000 as u32) {
+        return false
+    }
+    if sys_verify_same_uid(ok_peer, 1001 as u32) {
+        return false
+    }
+    let failed_peer: PeerCredResult = decode_linux_ucred(
+        raw_cred,
+        SysResult { value: -1, errno: 95 as i32 },
+    )
+    if sys_verify_same_uid(failed_peer, 1000 as u32) {
+        return false
+    }
+    return true
+}
+
+@test("rt_arch_sysv_context_alignment_and_fp_state")
+fn test_rt_arch_sysv_context_alignment_and_fp_state() {
+    assert_msg(verify_arch_coro_context_invariants(), "SysV coro context invariants")
+}
+
+@test("rt_sys_error_decoding_and_saturated_timespec")
+fn test_rt_sys_error_decoding_and_saturated_timespec() {
+    assert_msg(verify_syscall_error_and_page_rules(), "IS_ERR_VALUE & saturated timespec")
+}
+
+@test("rt_sys_posix_5_groups_and_peercred_uid_guard")
+fn test_rt_sys_posix_5_groups_and_peercred_uid_guard() {
+    assert_msg(verify_posix_numbers_and_guardrails(), "POSIX 5 syscall groups & peercred")
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+@test("Darwin arm64 mmap and munmap use the native syscall ABI")
+fn test_darwin_arm64_native_mmap() {
+    let mapped = sys_mmap_anon(HostOsKind.MacOs, true, 16384)
+    assert_eq(mapped.errno, 0)
+    assert_eq(sys_munmap(HostOsKind.MacOs, true, mapped.value as usize, 16384, 4096).errno, 0)
+    assert_eq(sys_mmap_anon(HostOsKind.Linux, true, 16384).errno, 38)
+}
