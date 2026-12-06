@@ -1,16 +1,16 @@
-# Kovar 语言架构与工程设计规范（v0.1 基准 · v0.4.2 语法统一）
+# Kova 语言架构与工程设计规范（v0.1 基准 · v0.4.2 语法统一）
 
-Kovar 面向高并发、多租户服务端应用与云基础设施。语法规则和示例采用 [RFC-0012](rfcs/0012-syntax-unification.md) 的 v0.4.2 目标语法，实施进度与兼容写法见 RFC 第 7 节。语法产生式和附着规则分别见[文法规范](keel_v0.1_grammar.md)与[注解规范](keel_v0.1_annotations_spec.md)。
+Kova 面向高并发、多租户服务端应用与云基础设施。语法规则和示例采用 [RFC-0012](rfcs/0012-syntax-unification.md) 的 v0.4.2 目标语法，实施进度与兼容写法见 RFC 第 7 节。语法产生式和附着规则分别见[文法规范](keel_v0.1_grammar.md)与[注解规范](keel_v0.1_annotations_spec.md)。
 
-> **v1.0 最终架构定稿（2026-11-27 权威收敛）**：本文档中的早期 v0.1 草案现已统一收敛至 **[Kovar v1.0 世界分级模态 `MemManager` 内核最终架构规范 (`docs/design/v1-modal-kernel.md`)](design/v1-modal-kernel.md)**。核心定稿包括：确立 **AI Agent 为默认第一代码作者**、**R1–R7 七条黄金法则**（封装孤岛激活 `with_mut`/`with_ref`、三点引用格 `ref mut`/`ref frozen`/`ref`、0%-RC 24B German `String`/`Bytes` + 冷 Slab `AnyError` + 显式 `evacuate`、移除正常 8B `ref` 运行期代际检查与 `RefCell`、复用池统一 `SlotMap[Tag, T]`、可选静默单岛微 GC `LocalGcMgr`、`using` + `errdefer` + 纤程 `cleanup_top` 用户态恢复、`io_uring` `@unique IoBuf`、`@effects_of`、`ErrorManager.decide` + 崩溃净洁 `std.err.isolate`、粘滞电平取消与 `DomainSlot`/`ScopedSlot`）、**砍除清单**（默认 VWT 共享泛型字典、`gen fn`、`ErrorManager.on_err`、假 `@derive(copy_from)` 等）、**三层透明替代 Spring AOP** 以及 **Stage-1 Typed HIR P0 优先底座**。正文相关章节及 §14.1 已同步对齐。
+> **v1.0 最终架构定稿（2026-11-27 权威收敛）**：本文档中的早期 v0.1 草案现已统一收敛至 **[Kova v1.0 世界分级模态 `MemManager` 内核最终架构规范 (`docs/design/v1-modal-kernel.md`)](design/v1-modal-kernel.md)**。核心定稿包括：确立 **AI Agent 为默认第一代码作者**、**R1–R7 七条黄金法则**（封装孤岛激活 `with_mut`/`with_ref`、三点引用格 `ref mut`/`ref frozen`/`ref`、0%-RC 24B German `String`/`Bytes` + 冷 Slab `AnyError` + 显式 `evacuate`、移除正常 8B `ref` 运行期代际检查与 `RefCell`、复用池统一 `SlotMap[Tag, T]`、可选静默单岛微 GC `LocalGcMgr`、`using` + `errdefer` + 纤程 `cleanup_top` 用户态恢复、`io_uring` `@unique IoBuf`、`@effects_of`、`ErrorManager.decide` + 崩溃净洁 `std.err.isolate`、粘滞电平取消与 `DomainSlot`/`ScopedSlot`）、**砍除清单**（默认 VWT 共享泛型字典、`gen fn`、`ErrorManager.on_err`、假 `@derive(copy_from)` 等）、**三层透明替代 Spring AOP** 以及 **Stage-1 Typed HIR P0 优先底座**。正文相关章节及 §14.1 已同步对齐。
 
 ## 1. 核心定位与跨语言坐标系
 
 ### 1.1 面向后端开发的目标与取舍
 
-Kovar 希望同时改善开发反馈速度、安全约束与资源可控性。下表用于比较设计关注点，不是性能排名；具体表现取决于实现、版本、库与工作负载。Kovar 一栏描述目标，尚未代表已实现或已测量的结果。
+Kova 希望同时改善开发反馈速度、安全约束与资源可控性。下表用于比较设计关注点，不是性能排名；具体表现取决于实现、版本、库与工作负载。Kova 一栏描述目标，尚未代表已实现或已测量的结果。
 
-| 维度 | Go | Rust | 现代 C++ | Zig | Java | Kovar（目标象限） |
+| 维度 | Go | Rust | 现代 C++ | Zig | Java | Kova（目标象限） |
 | :---- | :---- | :---- | :---- | :---- | :---- | :---- |
 | 内存与并发安全 | 运行时内存安全；共享可变状态仍需同步 | 所有权、借用检查与受控不安全边界 | 资源管理惯例、库与动态检查共同约束 | 显式资源管理与运行时安全检查 | 运行时内存安全；并发访问仍需同步 | MVS、对象有效性与资源协议共同检查 |
 | 抽象与元编程 | 接口、泛型与外部代码生成 | Trait、ADT 与过程宏 | 模板、Concepts 与反射演进 | comptime 与显式类型元编程 | 接口、泛型与运行时工具 | Trait、受控 comptime 与可查询契约 |
@@ -20,7 +20,7 @@ Kovar 希望同时改善开发反馈速度、安全约束与资源可控性。�
 
 ### 1.2 明确的设计非目标（Non-Goals）
 
-1. 不以裸机内核与微控制器（MCU）为首要目标：Kovar 默认提供任务调度、I/O、资源清理与对象管理运行时。运行时体积与常驻内存须在原型完成后测量，不预先承诺固定 KB 数值。
+1. 不以裸机内核与微控制器（MCU）为首要目标：Kova 默认提供任务调度、I/O、资源清理与对象管理运行时。运行时体积与常驻内存须在原型完成后测量，不预先承诺固定 KB 数值。
 2. 不追求任意语法扩展：保留统一、可解析的语法，通过类型化注解与受控 comptime 支持派生。编译期执行同样需要输入依赖、资源预算与来源追踪，不能仅因取消外部宏系统就视为零成本。
 3. 不以任意带环可变引用图的零成本静态证明为目标：优先使用受控借用、稳定句柄与标准库容器；不把通用跨结构体生命周期参数作为当前设计方向。嵌入借用、循环共享对象与句柄失效的具体规则仍需明确。
 
@@ -28,7 +28,7 @@ Kovar 希望同时改善开发反馈速度、安全约束与资源可控性。�
 
 ### 1.3 面向 AI coding 的整门语言设计
 
-Kovar 将 AI coding 视为主要开发方式之一。设计应让开发者与 Agent 能查询真实接口、组合标准能力、进行局部修改，并由检查器给出可定位、可修复的反馈。该目标贯穿语法、类型、借用、错误、效果、标准库、模块与执行模式；Manager 只是其中一个实例。
+Kova 将 AI coding 视为主要开发方式之一。设计应让开发者与 Agent 能查询真实接口、组合标准能力、进行局部修改，并由检查器给出可定位、可修复的反馈。该目标贯穿语法、类型、借用、错误、效果、标准库、模块与执行模式；Manager 只是其中一个实例。
 减少隐式语义分支、提供稳定公共契约、保留生成代码来源，并建立“查询—修改—检查—测试”的工具闭环。具体规范与验收指标见第 13 章。
 
 ## 2. 语法与前端词法规范
@@ -37,7 +37,7 @@ Kovar 将 AI coding 视为主要开发方式之一。设计应让开发者与 Ag
 
 * **取自 Zig**：切片修饰符（`[]T` 只读切片、`[]mut T` 可变切片）、显式错误短路关键字 `try`，以及统一的编译期关键字 `comptime`。
 * **取自 Go 与 Mojo**：使用方括号 `[T]` 表达泛型参数与实例化，替代 C++ / Rust 的尖括号。
-* 取自 Rust：顶层具名类型声明（struct / enum / trait）、带载荷的代数数据类型与穷尽 match、Option[T] 的 Some / None 思路、预导入代数类型 Option[T]（Some / None）与 Result[T, E]（Ok / Err，支持 OrderErr \| DbErr 结构化错误联合）、结构体展开更新（..base）及代码块末尾表达式。Kovar 在方案 A 下使所有 struct / enum 默认即为纯值语义，并结合显式 ref T 与 @unique 独占资源。
+* 取自 Rust：顶层具名类型声明（struct / enum / trait）、带载荷的代数数据类型与穷尽 match、Option[T] 的 Some / None 思路、预导入代数类型 Option[T]（Some / None）与 Result[T, E]（Ok / Err，支持 OrderErr \| DbErr 结构化错误联合）、结构体展开更新（..base）及代码块末尾表达式。Kova 在方案 A 下使所有 struct / enum 默认即为纯值语义，并结合显式 ref T 与 @unique 独占资源。
 * **声明修饰与注解**　`pub`、`extern "C"`、`async` 等关键字控制可见性、签名、ABI 或执行方式。效果、优化、布局、诊断与测试发现统一使用 `@name(...)`。先写 `///`，再垂直堆叠注解，一行一个，无空行接声明。修饰顺序为 `pub extern "C" async fn`，能否组合由语义检查决定。同行注解在恢复解析后报错，`keelc fmt` 自动拆行。
 
 ### 2.2 核心文法示例
@@ -97,15 +97,15 @@ Lexer 记录物理换行，解析器在可结束的位置决定 ASI。目标 Pra
 
 ### 3.1 统一 Manager 契约、栈守卫驱动生命周期与上下文继承
 
-Kovar 严格践行**“栈上皆局部值（let），堆上皆归 Manager（mgr）”**的统一内存铁律：语言不存在游离于 Manager 之外的裸堆指针或孤立堆所有权容器，也不再人为割裂“全局魔法 Manager”与“子 Manager”——**所有管理器均为实现标准 Manager Trait 的普通 struct**，且不引入冗余的 group 概念（不同生命周期批次直接由不同 Manager 实例表达）。
+Kova 严格践行**“栈上皆局部值（let），堆上皆归 Manager（mgr）”**的统一内存铁律：语言不存在游离于 Manager 之外的裸堆指针或孤立堆所有权容器，也不再人为割裂“全局魔法 Manager”与“子 Manager”——**所有管理器均为实现标准 Manager Trait 的普通 struct**，且不引入冗余的 group 概念（不同生命周期批次直接由不同 Manager 实例表达）。
 
 1. **正交可组合的 Manager Trait 家族（对齐 v1.0 R1–R7）**：所有管理器均为普通 struct，不引入冗余的 group 概念或孤立的 Supervisor 特例。管理器按需实现一个或多个正交的标准能力 Trait：（1）**MemManager（世界分级模态内存孤岛能力）**：负责 `ArenaMgr`/`MutIsland`、`FrozenIsland` 与可选静默单岛微 GC `LocalGcMgr` 的类型化分配（支持 `@mgr_accepts(...)` 准入约束）、`destroy(mut self)` 与 `stats(self) -> MgrStats`；v1.0 **废除 `MemManager.validate`** 与正常 8B `ref` 上的运行期 64KB 代际检查（安全性由 R1 封装激活 `with_mut`/`with_ref` 与静默关闭数学证明，跨孤岛深拷由显式 `Evacuable` / `scratch.evacuate(dto)` 承担，复用对象池统一使用 `SlotMap[Tag, T]` + 8B `Handle[Tag]`）；（2）**TaskManager（协程托管能力）**：池化有栈协程 spawn、并发配额背压（`Result[void, SpawnErr]`）、并发契约模式（`.local` 单核亲和、`.isolated` 跨核独立子池、`.shared_sync` 同步共享）与优雅关停（Supervisor 统一为实现 `TaskManager` + `ErrorManager` 的标准 struct）；（3）**ErrorManager（受控故障决策能力）**：v1.0 **砍除 `on_err`**（预期业务错误统一由对称 `Result[T, E]` + `try` 显式流转），仅保留 `@no_suspend fn decide(self, info: TrapInfo, holding_shared_lock: bool) -> TrapDecision`，与崩溃净洁单任务隔离原语 `std.err.isolate[T: ModeCrossing]` 配合使用。通过 `with (http_mgr) { ... }` 挂入 `context` 时，编译器静态展开绑定对应独立槽位（`context.mem`、`context.task`、`context.err`），且 `with` 仅压入 16 字节零堆栈上证据帧。上述核心标准 Trait 的 v1.0 精确签名见附录 A.9。
 2. **“本体在堆、守卫在栈”与跨协程 move 移交**：Manager 的内存池与元数据驻留于堆上，创建时在当前协程栈帧返回不可复制的轻量栈守卫（Owner Guard），栈帧退出时自动触发 `destroy()`（`main` 栈帧持有的守卫自然覆盖进程全生命周期，请求函数栈帧持有的守卫自然覆盖单次请求）。若需提前初始化长连接 `conn_mgr` 并交给连接协程长期存活，在挂入 `with` 借用前直接将 8 字节栈守卫显式 `move` 入目标协程栈帧即可安全转移销毁责任（处于 with 活跃借用期内静态禁止 move）。每个协程的 context 必定持有有效的默认内存托管槽位 context.mem（运行域入口经 with (...) 装配域级根默认 mem / task / err 管理器，局部经 with (mem: sub\_mgr) 或 with (sub\_mgr) 派生切换当前默认分配目标，子 Manager 配额记入父级/域级预算账本）。运行域装配前由运行时受信任引导分配器按声明顺序构造根管理器及 io / clock / rng 基础设施，任一组件初始化失败则按逆序销毁已构造组件；进程或运行域正常退出时严格按‘停止接纳新任务 → 取消并排空 TaskManager 协程及在途 I/O → 刷写 trace → 销毁 io / clock / rng → 销毁根 MemManager’的逆序依赖收尾。main 返回未捕获业务错误或发生根级未恢复 trap 时，在完成运行域逆序收尾与诊断输出后映射为非零进程退出码；配合第 12.1 节禁止未受控模块级可变全局变量规则，模块顶层仅允许编译期 const / comptime 常量求值，不提供绕过 context 执行副作用的运行期包级 init() 初始化函数。
 
 ### 3.2 可变值语义与访问契约
 
-3. **std.alloc 底层字节/页分配器与 std.mem 受管对象管理器两层正交架构（关联** [Issue \#29](https://github.com/jihuayu/keel/issues/29)**）**：上层 std.mem（MemManager）面向业务代码与 context.mem 提供安全受管对象生命周期、代际/借用守卫、多租户配额与 O(1) ArenaMgr.destroy()；底层 std.alloc（unsafe 边界，显式返回 Result[..., AllocErr]）专注原始字节分配（Allocator：alloc / try\_resize / realloc / free）与固定对齐页池管理（PageAllocator / 64KB 对齐 ChunkPool：提供 MADV\_FREE / MADV\_DONTNEED 懒回收与收尾超时 freeze\_chunk 页冻结隔离）。v0.1 默认生产字节分配器静态内嵌 mimalloc（利用一等隔离堆 mi\_heap\_t 映射 MemManager 实例，保持单二进制零外部动态库依赖），同时内置 SystemAllocator（兼容 ASan/TSan）、栈上零堆 FixedBufferAllocator（服务 @no_alloc）与确定性故障注入 FaultInjectAllocator（服务 keel test OOM 恢复验证）；std.alloc 不单独进入 ContextFrame，在运行域引导阶段注入根 MemManager 与协程池。
-4. Kovar 保留可变值语义（MVS）方向，当前草案以三种参数访问契约为基础；完整规则须覆盖别名、嵌套调用、回调和协程挂起。
+3. **std.alloc 底层字节/页分配器与 std.mem 受管对象管理器两层正交架构（关联** [Issue \#29](https://github.com/kova-pl/kova/issues/29)**）**：上层 std.mem（MemManager）面向业务代码与 context.mem 提供安全受管对象生命周期、代际/借用守卫、多租户配额与 O(1) ArenaMgr.destroy()；底层 std.alloc（unsafe 边界，显式返回 Result[..., AllocErr]）专注原始字节分配（Allocator：alloc / try\_resize / realloc / free）与固定对齐页池管理（PageAllocator / 64KB 对齐 ChunkPool：提供 MADV\_FREE / MADV\_DONTNEED 懒回收与收尾超时 freeze\_chunk 页冻结隔离）。v0.1 默认生产字节分配器静态内嵌 mimalloc（利用一等隔离堆 mi\_heap\_t 映射 MemManager 实例，保持单二进制零外部动态库依赖），同时内置 SystemAllocator（兼容 ASan/TSan）、栈上零堆 FixedBufferAllocator（服务 @no_alloc）与确定性故障注入 FaultInjectAllocator（服务 keel test OOM 恢复验证）；std.alloc 不单独进入 ContextFrame，在运行域引导阶段注入根 MemManager 与协程池。
+4. Kova 保留可变值语义（MVS）方向，当前草案以三种参数访问契约为基础；完整规则须覆盖别名、嵌套调用、回调和协程挂起。
    * 只读借用（fn read(u: User)）：沿用当前草案的默认参数方向，在借用有效期间限制会破坏该视图的写入或回收。按值还是按地址传递属于 ABI 决策，不以固定的“两机器字”阈值定义语言语义。
    * 独占可变借用（fn update(mut u: User)）：声明端与调用端标记 mut，检查器验证冲突访问不能同时发生。受管对象、容器元素与内部可变类型也须定义一致的访问或同步契约，不能通过全局 Manager 绕过别名约束。
    * 所有权转移（fn consume(move u: User)）：显式转移相应责任并使源绑定不可继续使用；转移值本身不会自动延长其可达存储的有效期。移动后重新初始化、析构与错误路径的规则需一并定义。
@@ -117,7 +117,7 @@ Kovar 严格践行**“栈上皆局部值（let），堆上皆归 Manager（mgr�
 
 ### 3.3 栈构造（`let`）与显式堆创建（`new` / `new(mgr)`）
 
-为确保重构安全与生命周期透明，Kovar 严格区分栈构造与显式堆分配（详见 §3.7 方案 A）：
+为确保重构安全与生命周期透明，Kova 严格区分栈构造与显式堆分配（详见 §3.7 方案 A）：
 
 8. **纯栈局部构造（`let` 字面量）**：`let item = OrderItem { ... }` 永远在当前栈帧或寄存器中构造，随词法作用域进出确定性销毁，零堆分配介入。
 9. **显式 `new` 放置（无隐式自动领养）**：`new T { ... }` **始终**在当前 `context.mem` 中分配并产出 `ref T`（将嵌套 `new T { ... }` 提取为独立 `let x = new T { ... }` 绑定绝不会静默改变归属 `MemManager`）。若需在特定目标管理器中分配，必须显式使用 `with (mem: target_mgr) { ... }` 或 `new(target_mgr) T { ... }`。
@@ -144,7 +144,7 @@ fn on_checkout(mut sess: ref UserSession, stack_prof: Profile, mut conn_mgr: Are
 
 ### 3.4 封装孤岛静默不变量、可变安全护栏与跨 Manager 拓扑分析（v1.0 R1–R5）
 
-Kovar v1.0 彻底放弃早期草案中“靠 8 字节原始指针查 64KB Chunk 页头代际拦截悬垂”的脆弱假设（原始 8B 指针数学上无法检测 Chunk 复用 ABA），改由**编译期封装孤岛不变量 + 容器级轻量护栏 + 可选单岛静默微 GC** 构成严密的内存安全内核（完整形式化规则见 [`docs/design/v1-modal-kernel.md`](design/v1-modal-kernel.md) R1–R5）：
+Kova v1.0 彻底放弃早期草案中“靠 8 字节原始指针查 64KB Chunk 页头代际拦截悬垂”的脆弱假设（原始 8B 指针数学上无法检测 Chunk 复用 ABA），改由**编译期封装孤岛不变量 + 容器级轻量护栏 + 可选单岛静默微 GC** 构成严密的内存安全内核（完整形式化规则见 [`docs/design/v1-modal-kernel.md`](design/v1-modal-kernel.md) R1–R5）：
 
 * **编译期封装激活与单活跃 `LocalMut`（R1–R2）**：每个 `MutIsland` 仅通过 `m.with_mut(|root: ref mut Root| -> R)` 激活（`R: ModeCrossing`）。嵌套进入 `inner.with_mut` 时，外层活跃 `ref mut` / `ref frozen` 自动降级为不可存入堆字段的临时只读 `TempRo`（`ref T`），因此任意同作用域 `fn link(a: ref mut Node, b: ref mut Node)` 天然同属当前唯一活跃孤岛，零 `keeps(a, b)` 注解即可保证无跨岛悬垂边；退出 `}` 静态证明 0 条外部裸 `ref` 存活。
 * **纯 8B `ref` 边界、容器护栏与 `SlotMap` 拆分（R4）**：纯 8B 非空指针 `ref` 仅用于单调增长的 `ArenaMgr` 与静默期单岛微 GC `LocalGcMgr`；复用槽位对象池（连接槽、缓存槽、图节点）必须使用 `SlotMap[Tag, T]` + 8 字节代际索引 `Handle[Tag] = { idx: u32, gen: u32 }`。在 `LocalMut` 内部：`enum` `match` 采用按值拷贝析出（绝不产出内部联合指针）；`Vec` / `Map` 禁止返回裸内部指针，迭代采用 32 位 `version` 校验，词法 `.update` 采用 32 位 `iter_pin` 守卫；需要跨岛或内部可变的标准库底层原语使用 `UnsafeCell[T]` 与 `mut self` 字段投影。调试构建可通过 `--sanitize=mem` 开启额外内存诊断。
@@ -157,20 +157,20 @@ Kovar v1.0 彻底放弃早期草案中“靠 8 字节原始指针查 64KB Chunk 
 
 ### 3.6 配额预算与双轨 OOM 策略（参考 Rust 与 C++ 实践）
 
-常驻根 Manager 与各子 Manager 均维护可观测的内存占用、配额上限与回收积压指标。当请求协程通过直接目标原位分配或 \`target\_mgr.copy\_from(...)\` 向长生命周期共享池（如连接池或全局缓存池）写入数据时，除扣减目标 \`MemManager\` 自身容量外，同步计入当前请求 \`context.budget\` 的累计晋升配额，防止单个异常请求刷爆共享内存池。针对内存分配失败（OOM），Kovar 借鉴 [Rust std::alloc](https://doc.rust-lang.org/beta/std/alloc/fn.handle_alloc_error.html) 与现代 C++ new / nothrow 的分工经验\[21\]，采用**“常规路径无错签名 + 边界输入显式可失败”**的双轨策略：
+常驻根 Manager 与各子 Manager 均维护可观测的内存占用、配额上限与回收积压指标。当请求协程通过直接目标原位分配或 \`target\_mgr.copy\_from(...)\` 向长生命周期共享池（如连接池或全局缓存池）写入数据时，除扣减目标 \`MemManager\` 自身容量外，同步计入当前请求 \`context.budget\` 的累计晋升配额，防止单个异常请求刷爆共享内存池。针对内存分配失败（OOM），Kova 借鉴 [Rust std::alloc](https://doc.rust-lang.org/beta/std/alloc/fn.handle_alloc_error.html) 与现代 C++ new / nothrow 的分工经验\[21\]，采用**“常规路径无错签名 + 边界输入显式可失败”**的双轨策略：
 
 * **常规 new 与隐式复制路径（Infallible Surface）**：new T { ... }、栈→堆自动复制及普通容器 push 不返回 Result[T, AllocErr]，免除 99% 业务逻辑的 try 样板负担。若运行时遭遇宿主机底层不可恢复的分配失败，通过预留零分配缓冲区输出诊断并执行进程级安全中止（Abort）；若仅触发单个请求/租户子 Manager 的软配额上限（BudgetExceeded），则在修改目标容器或共享结构前触发当前任务级受控 trap（保持失败前结构一致性），并按第 5.2 节 ErrorManager.on\_trap 与共享写锁中毒规则隔离回收该超限任务，保护同进程其他租户正常服务。持有跨任务共享可变写锁期间建议锁前预分配或使用 \`try\_\*\` 可失败接口（可由 lint 门禁约束），锁内触发 \`trap\` 即标记锁中毒以阻断脏数据扩散。
 * **显式可失败分配接口（Fallible API）**：在解析不可信外部网络报文长度、大批量预分配缓存等需优雅降级的入口，标准库提供 Manager.try\_new(...)、Bytes.try\_with\_capacity(n) 等返回 Result[T, AllocErr] 的显式接口，供业务返回 413 Payload Too Large 或执行背压限流。可失败分配或预留（如 MemManager.try\_new、Vec.try\_reserve、Bytes.try\_with\_capacity）返回 AllocErr 时保证原容器状态不变且不遗留半构造资源。
 
 ### 3.7 方案 A 内存与所有权收敛修订（v0.1.1 批准基线）
 
-为消除隐式受管引用、`=` 四向分流矩阵以及 `new` 目标自动领养带来的重构歧义，Kovar v0.1 进一步收敛并批准以下三条核心内存与所有权不变量（修订并简化第 3.2–3.3 节早期草案；语法与注解映射见 [文法规范 §3.4 / §3.6](keel_v0.1_grammar.md) 与 [注解规范 §3.1](keel_v0.1_annotations_spec.md#31-内存布局与生命周期安全组)）：
+为消除隐式受管引用、`=` 四向分流矩阵以及 `new` 目标自动领养带来的重构歧义，Kova v0.1 进一步收敛并批准以下三条核心内存与所有权不变量（修订并简化第 3.2–3.3 节早期草案；语法与注解映射见 [文法规范 §3.4 / §3.6](keel_v0.1_grammar.md) 与 [注解规范 §3.1](keel_v0.1_annotations_spec.md#31-内存布局与生命周期安全组)）：
 
 1. **值类型与受管堆引用显式分离（完全移除 `@value` 注解）**：
    * 所有 `struct` / `enum` **默认均为纯值（Pure MVS）**：`let` 为深层不可变值，`let mut` 为无别名独占可变值；**方案 A 彻底移除 `@value` 注解**。
    * 纯数据性质（`Copy`、`Send + Share`、无浮点时的结构 `Eq` / `Hash`）**完全从字段结构自动推导**，无需任何注解标记；包含任意 `@unique` 字段将自动传播不可复制（`@unique`）`move` 语义；包含 `ref T` 则显式标记为持有受管堆引用；`@view` 仅保留用于底层 `@no_alloc` 零拷贝栈视图。
    * 由 `new T { ... }` 分配的堆对象具有显式受管引用类型 **`ref T`**（8 字节受管句柄，附带 `MemManager` 代际守卫；`Option[ref T]` 享全零空位压缩；显式引用身份比较使用 `ref_eq(a, b)`）。
-   * 至此，Kovar 全部内存与所有权模型收敛为**四个正交概念**：`struct`/`enum`（纯值）、`ref T`（经 `new`/`new(mgr)` 创建的受管堆引用）、`@unique`（独占资源/守卫）与 `@view`（不可逃逸栈视图），彻底消除 `@value`、四向隐式 `=` 赋值分流矩阵与栈/堆类型二义性。
+   * 至此，Kova 全部内存与所有权模型收敛为**四个正交概念**：`struct`/`enum`（纯值）、`ref T`（经 `new`/`new(mgr)` 创建的受管堆引用）、`@unique`（独占资源/守卫）与 `@view`（不可逃逸栈视图），彻底消除 `@value`、四向隐式 `=` 赋值分流矩阵与栈/堆类型二义性。
 2. **显式 `new` 放置（取消隐式自动领养）**：
    * `new T { ... }` **始终**在当前 `context.mem` 中分配，保证 100% 重构安全（将嵌套的 `new T { ... }` 提取为独立 `let x = new T { ... }` 绑定绝不会静默改变对象生命周期）。
    * 若需在特定目标管理器中分配，必须显式使用 `with (mem: target_mgr) { ... }` 或 `new(target_mgr) T { ... }`。
@@ -193,17 +193,17 @@ Kovar v1.0 彻底放弃早期草案中“靠 8 字节原始指针查 64KB Chunk 
 
 ### 4.1 选择有栈协程的目标与代价
 
-Kovar 的有栈协程允许普通调用挂起，调用点保持普通调用写法。v0.4.2 将影响执行方式的显式声明修饰 `async` 归入关键字，常规调用的挂起能力仍由效果规则判定。该选择需要结合以下目标验证，不能仅由其他语言的个别实现问题推导其优越性：
+Kova 的有栈协程允许普通调用挂起，调用点保持普通调用写法。v0.4.2 将影响执行方式的显式声明修饰 `async` 归入关键字，常规调用的挂起能力仍由效果规则判定。该选择需要结合以下目标验证，不能仅由其他语言的个别实现问题推导其优越性：
 
 1. 调用一致性：普通函数、Trait 与高阶函数使用一致的调用形状；可能挂起、阻塞、取消或要求能力的事实仍进入公共语义摘要。
 2. 编译与代码体积：减少特定异步状态机展开的成本，同时测量有栈运行时、栈空间和调度开销，不预设固定的编译收益比例。
 3. 可观测性：提供逻辑任务树、业务调用栈、等待原因和取消路径，覆盖 Debug 原生轨道与 Release AOT；是否有原生栈不自动决定调试质量。
 
-### 4.2 Kovar 的并发方案：轻量有栈协程 + 强制结构化作用域
+### 4.2 Kova 的并发方案：轻量有栈协程 + 强制结构化作用域
 
 运行时应将任务生命周期、I/O、取消、资源交接与调度分别定义，再通过共享契约组合：
 
-* 池化有栈协程：在 64 位服务端目标下，统一采用‘预留稳定虚拟地址空间（如默认 512KB 连续虚拟地址窗口 + 底部不可读写 `PROT_NONE` 守护页，栈虚拟地址终生不搬迁）+ 按需物理页提交与水位懒回收（`MADV_FREE` / `MADV_DONTNEED`）’策略，彻底消除连续栈扩容搬迁引发的跨核父栈借用悬垂竞态与分段栈热分裂；初始提交页大小与池水位通过基准确定。若栈会移动，须解决内部引用与 FFI 持有地址；若使用稳定虚拟地址或分段栈，也须说明空间预算及边界。I/O 可挂起当前任务，但“没有 async 关键字”不意味着所有调用均不会阻塞。进一步地，Kovar 确立“凡批量动态创建的运行时实体（堆对象与有栈协程）背后皆有 Manager 池化托管”的统一底座；协程调度与专属内存池深度绑定。同时，TaskManager 接口保持对底层执行形态中立（不暴露协程栈指针，统一通过调度恢复钩子驱动）：v0.1 以池化有栈协程为通用底座以完整支持 dyn 分派、递归与 C FFI 回调，并保留未来在不引入 async/await 语法染色的前提下，由编译器对封闭非递归、无 C 回调的热点路径降级为固定堆槽位无栈状态机（避免向用户暴露 Pin）的扩展空间。
+* 池化有栈协程：在 64 位服务端目标下，统一采用‘预留稳定虚拟地址空间（如默认 512KB 连续虚拟地址窗口 + 底部不可读写 `PROT_NONE` 守护页，栈虚拟地址终生不搬迁）+ 按需物理页提交与水位懒回收（`MADV_FREE` / `MADV_DONTNEED`）’策略，彻底消除连续栈扩容搬迁引发的跨核父栈借用悬垂竞态与分段栈热分裂；初始提交页大小与池水位通过基准确定。若栈会移动，须解决内部引用与 FFI 持有地址；若使用稳定虚拟地址或分段栈，也须说明空间预算及边界。I/O 可挂起当前任务，但“没有 async 关键字”不意味着所有调用均不会阻塞。进一步地，Kova 确立“凡批量动态创建的运行时实体（堆对象与有栈协程）背后皆有 Manager 池化托管”的统一底座；协程调度与专属内存池深度绑定。同时，TaskManager 接口保持对底层执行形态中立（不暴露协程栈指针，统一通过调度恢复钩子驱动）：v0.1 以池化有栈协程为通用底座以完整支持 dyn 分派、递归与 C FFI 回调，并保留未来在不引入 async/await 语法染色的前提下，由编译器对封闭非递归、无 C 回调的热点路径降级为固定堆槽位无栈状态机（避免向用户暴露 Pin）的扩展空间。
 * **强制结构化作用域**：并发分支必须挂载于 task.scope 或应用根 Supervisor。作用域退出前，运行时须确保子任务终止并完成必要的资源交接与清理；未单独 \`join\` 的子任务失败默认采用 **Fail-Fast** 协议：任一子任务返回未处理错误时自动向同组其余子任务发出取消请求，等待全部子任务终止并完成资源清理后，由 \`task.scope\` 向上返回首个非取消业务错误（附带其余并发错误摘要），绝不静默丢弃；允许部分失败的场景须在子任务内显式处理预期错误或显式 \`join\` 收集。这是退出协议，不是编译器证明任意任务都能在有限时间内结束。子任务产生未处理错误时由运行时立即异步向同组其余子任务发出取消请求（无需等待父协程顺序调用到对应 \`.join()\`）；当某次 \`try p.join()\` 提前短路退出时，同组其余尚未调用 \`.join()\` 的 \`TaskHandle\` 由 \`task.scope\` 退出协议自动等待终止并统一接管错误汇总，不触发局部未消费 \`Result\` 硬错误。
 * **Supervisor 接管**：Supervisor 不再作为孤立语言特例，而是标准库中同时实现 TaskManager + ErrorManager 的常规 struct（在 main 栈上创建并经 with 挂入根上下文）。脱离请求作用域的任务可不再使用该请求的 deadline 与预算，但必须由具备接纳权限的 Supervisor 接管，受其自身任务期限/预算、域级总额度、错误上报及关闭协议约束。不能靠 spawn\_detached 获得无额度记账的后台执行，也不能继续借用即将失效的请求数据；跨任务保留与记账责任须显式交接。后台任务剥离请求 TaskFrame 后，其默认 context.mem 绑定至该 Supervisor（TaskManager）自身托管池或域级根 MemManager，绝不意外继承外层即将关闭的局部请求 req\_mgr。\`Supervisor.spawn\_detached(...)\` 返回 **\`Result[void, SpawnErr]\`**（如队列满 \`SpawnErr.Overloaded\` 或优雅停机 \`SpawnErr.ShuttingDown\`），强制调用方显式处理背压与降级；闭包静态禁止捕获请求栈帧局部借用，仅允许捕获 \`@value\` 值或已处于长生命周期 \`mgr\` 的对象。
   * 父数据借用：满足访问与跨任务约束的子任务可借用父作用域数据；父作用域不得在这些借用仍可能使用时结束。只读访问的线程安全性还取决于类型及其内部可变规则。
@@ -212,7 +212,7 @@ Kovar 的有栈协程允许普通调用挂起，调用点保持普通调用写�
 
 **多路选择**　`select` 从接收、发送、定时和取消分支中选择。`v = recv(ch) => { ... }` 只在选中分支绑定 `v: Result[T, SyncErr]`，也可用 `recv(ch) => { ... }` 省略绑定。`tick(ms)` 和 `tick_ns(ns)` 接受整数相对时长，分别以毫秒和纳秒计。已实现的 Stage-1 定时路径把负延迟视为零，超范围时饱和至 `i64` 最大纳秒数。语法与迁移规则见 [RFC-0012 §2](rfcs/0012-syntax-unification.md#2-catch结构体字面量与-select)。
 
-**真实多核内存可见性与同步原语基线（Happens-Before）**：在安全子集中，未同步的跨协程并发冲突读写由 MVS 独占借用、Send/Share 约束及 TaskManager 并发模式静态阻断；运行期跨线程同步由明确的原语建立 Happens-Before 可见性边（包括：spawn 先于子协程启动、子协程终止先于 join 返回、锁释放先于后续加锁、Channel 发送先于对应接收）；底层无锁并发通过标准库 Atomic[T] 显式声明内存序（v0.1 支持 Relaxed、Acquire、Release、AcqRel 与 SeqCst），编译器与 AOT 后端优化严格遵守该可见性边界。Atomic[T] 仅允许实例化于 1/2/4/8 字节无锁标量（bool、i8–i64、u8–u64、isize/usize）、无载荷枚举及裸指针类型，并在 test.sim 确定性仿真模式下自动接入调度器交错探索钩子；在安全子集中编译器自动按字段结构推导 Send（允许跨核/跨脱离任务转移所有权）与 Share（允许跨核共享只读引用），仅限标准库与底层并发容器（如无锁队列、自定义同步原语）可在显式声明 keel.mod capabilities: \[.unsafe\] 的前提下通过 unsafe impl Send for T / unsafe impl Share for T 建立人工验证的并发安全边界，该承诺如实记入 .bmeta 并纳入供应链能力审计。
+**真实多核内存可见性与同步原语基线（Happens-Before）**：在安全子集中，未同步的跨协程并发冲突读写由 MVS 独占借用、Send/Share 约束及 TaskManager 并发模式静态阻断；运行期跨线程同步由明确的原语建立 Happens-Before 可见性边（包括：spawn 先于子协程启动、子协程终止先于 join 返回、锁释放先于后续加锁、Channel 发送先于对应接收）；底层无锁并发通过标准库 Atomic[T] 显式声明内存序（v0.1 支持 Relaxed、Acquire、Release、AcqRel 与 SeqCst），编译器与 AOT 后端优化严格遵守该可见性边界。Atomic[T] 仅允许实例化于 1/2/4/8 字节无锁标量（bool、i8–i64、u8–u64、isize/usize）、无载荷枚举及裸指针类型，并在 test.sim 确定性仿真模式下自动接入调度器交错探索钩子；在安全子集中编译器自动按字段结构推导 Send（允许跨核/跨脱离任务转移所有权）与 Share（允许跨核共享只读引用），仅限标准库与底层并发容器（如无锁队列、自定义同步原语）可在显式声明 mod.kova capabilities: \[.unsafe\] 的前提下通过 unsafe impl Send for T / unsafe impl Share for T 建立人工验证的并发安全边界，该承诺如实记入 .bmeta 并纳入供应链能力审计。
 
 ### 4.3 载体无关的统一挂起底座（CurrentCarrier + Park/Waker）与跨模式切换
 
@@ -223,13 +223,13 @@ Kovar 的有栈协程允许普通调用挂起，调用点保持普通调用写�
 * **标准库（std.task / std.sync）职责**：提供 \`TaskManager\` Trait 的具体实现（如 \`OsThreadTaskMgr\`、\`WorkStealingTaskMgr\`、\`LocalTaskMgr\`）、\`task.scope\` 的 Fail-Fast 与组收集状态机，以及基于载体无关 \`Waker\` 契约构建的各类高级同步原语。
 
 **4.3.2 区分 context.task（Spawner）与 Current Carrier（当前执行载体）**
-在 Kovar 隐式上下文与并发模型中，明确解耦 \`context.task\` 与当前执行载体（Current Carrier）：
+在 Kova 隐式上下文与并发模型中，明确解耦 \`context.task\` 与当前执行载体（Current Carrier）：
 
 * **context.task（任务派生器 Spawner）**：决定在其作用域下调用 \`spawn(...)\` 或 \`task.scope(...)\` 时派生出的子任务归属于何种管理池与调度策略（如默认系统的 \`OsThreadTaskMgr\` 操作系统线程池、派生至 \`WorkStealingTaskMgr\` 跨核工作窃取协程池、\`LocalTaskMgr\` 单核亲和池，或 \`SimTaskMgr\` 确定性仿真节点）。
 * **Current Carrier（当前执行载体）**：记录当前代码段究竟物理运行于 OS 线程栈、有栈协程栈，还是仿真事件循环中。当当前任务调用 \`time.sleep\`、请求锁竞争慢路径、等待 Channel 消息或执行 \`select\` 时，\*\*一律通过 TLS / 任务控制块中绑定的 Current Carrier 钩子（CarrierHooks）执行 \`park()\` / \`sleep\_until()\`\*\*。即使业务代码在 OS 线程栈中局部通过 \`with (task: coro\_mgr)\` 派生了协程派生器，当前 OS 线程自身在执行阻塞操作时依然安全调用线程级 \`park()\`，绝不会误触发协程切栈指令。
 
 **4.3.3 载体无关同步（Waker）与跨 TaskManager 混用**
-借鉴 [Apache Asyncband (Incubating)](https://github.com/apache/asyncband) 运行时无关（runtime-agnostic）的 \`Waker\` 契约思想 \[1\]，Kovar 的所有同步原语均统一采用“无竞争用户态原子 CAS 快速路径 + 竞争时栈上侵入式 \`WaitNode\` 挂起慢路径”架构：
+借鉴 [Apache Asyncband (Incubating)](https://github.com/apache/asyncband) 运行时无关（runtime-agnostic）的 \`Waker\` 契约思想 \[1\]，Kova 的所有同步原语均统一采用“无竞争用户态原子 CAS 快速路径 + 竞争时栈上侵入式 \`WaitNode\` 挂起慢路径”架构：
 
 * 同步原语内部的等待队列 \`WaitQueue\` 仅存储自描述的 2 字 \`Waker\` 指针（底层包含 \`wake\_fn\` 虚表函数指针与句柄地址），不绑定任何特定 \`TaskManager\` 实现。这使得 OS 线程、工作窃取协程与单核协程可以安全地在同一个 \`Channel\` 或同一把 \`Mutex\` 上交错等待与唤醒。
 * 当慢路径触发挂起时：OS 线程载体调用基于底层的 \`futex\`/\`ulock\`/\`WaitOnAddress\`（结合带超时的原子等待，直接由取消或唤醒信号触发，不依赖 POSIX 信号）；有栈协程载体将当前协程加入调度器时间轮并触发切栈；确定性仿真载体将挂起事件推入 \`SimRuntime\` 虚拟时钟堆。
@@ -261,11 +261,11 @@ fn fetch_dashboard(uid: u64) -> Result[Dashboard, RpcErr | CancelErr] {
 
 ### 5.1 隐式上下文（Implicit Context）：结构化依赖注入与分级作用域
 
-`context` 是 Kovar 语言内置的**编译期受控依赖注入（Structured DI）载体**，用于在保持函数签名干净的前提下传递横切基础设施能力，同时保证依赖可查询、测试可隔离且业务边界显式。
+`context` 是 Kova 语言内置的**编译期受控依赖注入（Structured DI）载体**，用于在保持函数签名干净的前提下传递横切基础设施能力，同时保证依赖可查询、测试可隔离且业务边界显式。
 
 * **统一双层帧与公共摘要**：逻辑上 `ContextFrame` 由域级环境指针与任务级派生帧组成（`(domain_ptr, task_ptr)`），具体寄存器或隐藏首参约定属于 ABI 决策。函数实际触碰的 `context` 槽位及可能挂起等效果必须进入 `.bmeta` 公共语义摘要与模块依赖图，绝不因源码签名省略而跳过重检；编译器在 TIR → Release AOT 阶段对所有 `context` 槽位执行统一的去虚化与内联优化 Pass，不针对特定标准库做特判（与第 7.2 节呼应）。
 * **两档注入作用域（严防半途串台）**：
-  * **域级锁定槽位（DomainScope：根默认 mem / task / err、io、fs、net、clock、rng）**：仅允许在运行域根边界（main 启动、test 用例入口、doctest 沙箱实例、sim.spawn\_node 虚拟节点）一次性装配；锁定运行域根基础设施（io、fs、net、clock、rng 及默认根全局 manager）。明确将 context.io 收敛为运行域底层异步调度驱动（IoEngine，承载 io\_uring / epoll / kqueue / 阻塞卸载线程池 / SimIo），业务代码不直接操作 context.io，而高层文件系统能力与网络能力分别通过独立的 context.fs（Fs Trait）与 context.net（Net Trait：生产注入 OsNet、仿真注入 SimNet、TestDomain 默认注入拒绝外连的 DeniedNet）暴露，使 .bmeta 与 keel.mod 的 fs / net 能力白名单精确隔离。域级基础设施内部持久资源固定使用域装配时的根 MemManager。普通业务调用链中途禁止局部替换，以保持域级服务稳定。已有资源的域归属、访问权限与跨域使用须另外按第 3.1 节验证；锁定槽位不等于所有传入句柄都属于当前 Manager。
+  * **域级锁定槽位（DomainScope：根默认 mem / task / err、io、fs、net、clock、rng）**：仅允许在运行域根边界（main 启动、test 用例入口、doctest 沙箱实例、sim.spawn\_node 虚拟节点）一次性装配；锁定运行域根基础设施（io、fs、net、clock、rng 及默认根全局 manager）。明确将 context.io 收敛为运行域底层异步调度驱动（IoEngine，承载 io\_uring / epoll / kqueue / 阻塞卸载线程池 / SimIo），业务代码不直接操作 context.io，而高层文件系统能力与网络能力分别通过独立的 context.fs（Fs Trait）与 context.net（Net Trait：生产注入 OsNet、仿真注入 SimNet、TestDomain 默认注入拒绝外连的 DeniedNet）暴露，使 .bmeta 与 mod.kova 的 fs / net 能力白名单精确隔离。域级基础设施内部持久资源固定使用域装配时的根 MemManager。普通业务调用链中途禁止局部替换，以保持域级服务稳定。已有资源的域归属、访问权限与跨域使用须另外按第 3.1 节验证；锁定槽位不等于所有传入句柄都属于当前 Manager。
   * **任务级派生槽位（`ScopedSlot`：`deadline`、`trace`、`budget`、`fs`、`net.allow_egress`、局部 `mem` / `task` / `err` 及强类型 `Key[T]` 扩展）**：v1.0 将所有上下文槽位统一抽象为 **`DomainSlot`**（域入口一次性装配的只读基础设施）与 **`ScopedSlot`**（词法遮蔽型或单调收紧型），每次 `with (...)` 仅在调用栈压入 16 字节零堆证据帧（`0 malloc`，天然兼容 `@no_alloc`）。单调收紧槽位包括：（a）`deadline` 取 `min(parent, now + d)`；（b）`fs` 仅允许 `with (fs: sub_dir)` 或 `read_only()` 收窄目录/权限；（c）**`net.allow_egress`** 允许按 CIDR / 主机白名单单调收窄外连目标（禁止中途扩大）；（d）**`budget`** 采用原子分层 **`BudgetLedger`**，父子共享总额度并支持子任务配额上限。**逃逸闭包**在跨作用域/后台任务逃逸时自动捕获 8 字节 **`AttenuationCap`** 衰减能力快照，防止逃逸回调绕过创建点施加的 `fs`/`net`/`budget` 收窄限制。
   * **上下文存活期**：逻辑上下文是任务执行状态的一部分，挂起、恢复及跨核迁移时须正确保存和恢复。上下文值及所引用服务必须覆盖闭包、回调、在途 I/O 和清理记录的完整使用期。取消或 deadline 到达不立即使上下文失效。域关闭须按协议停止新工作，并在相关任务、I/O 与清理不再需要服务后销毁服务。
 * **框架强类型可扩展槽位（`Key[T]`）与业务边界最佳实践**：context 除内置基础设施槽位（mem、task、err、io、fs、net、clock、rng、deadline、budget、trace）外，允许框架与用户通过**声明具名强类型 `Key[T]`** 注入自定义只读扩展数据（彻底取代早期 `@context_value` 注解，允许同一载荷类型声明多个不同 `Key[T]`、支持内层帧遮蔽、同帧禁止重复绑定同一 `Key[T]`，下游通过 `context.get(AUTH_KEY)` 默认返回 `Option[T]` 强类型读取，实际体推导的隐式读取写入 `.sema.json` 遥测而不污染 `.bmeta` Early Cutoff）。对于直接影响数据一致性的写状态句柄（如数据库事务 `DbTx`）与核心领域仓库服务，必须通过显式函数参数或显式高阶组合子（如 `try db.in_tx(|mut tx| ...)`）传递，避免隐式可变状态耦合。
@@ -278,12 +278,12 @@ fn fetch_dashboard(uid: u64) -> Result[Dashboard, RpcErr | CancelErr] {
   * **可观测性与锁中毒联动**：同步原语在竞争挂起时，自动在 \`WaitNode\` 中关联当前 \`context.trace\` 的 \`span\_id\` 与剩余 \`deadline\`；\`MutexGuard\` 在当前 \`TaskScope\` / TCB 中维护非原子 \`shared\_write\_lock\_depth\` 计数，当挂起或计算期间触发受控 \`trap\` 时，运行时能精准填充 \`TrapInfo.holding\_shared\_lock \= true\` 并安全路由至 \`context.err.on\_trap\` 执行锁中毒标记。
   * **明确不纳入 context 的边界**：\*\*严禁将具体锁守卫（\`MutexGuard\`）或业务同步对象（\`Channel\`、\`DbTx\`）隐式塞入 \`context\`\*\*，确保锁的加解锁顺序与数据一致性边界在函数参数与词法作用域中保持 100% 显式可见。
 * **退出与清理（R6）**　`using let x = expr` 绑定的资源在离开作用域时关闭，完成 `move x` 后撤销该清理。`defer` 在所有作用域退出上执行。`errdefer` 仅在经 `Result.Err`、取消或受控 `trap` 退出时执行。传播 `Option.None` 执行正常退出清理，返回 `Option` 的函数内静态禁止 `errdefer`。触发的清理按注册逆序运行，接入纤程清理链 `cleanup_top`。清理块不得用 `try` 提前跳出，须显式消费 `Result`。取消态关闭仍受收尾预算约束。
-* **显式关闭与受控栈守卫边界（不开放用户隐式 Drop）**：Kovar 不向普通业务类型开放自定义隐式 RAII Drop Trait——仅编译器与标准库内建栈守卫（如 MemManager 的 OwnerGuard、锁的 LockGuard）具备出栈自动释放语义且静态禁止 new 分配至堆 MemManager；所有业务与外部系统资源统一采用 @must_use + 显式幂等 close(mut self) + 块级 defer，从而保证 ArenaMgr.destroy() 纯批量 O(1) 复位无需遍历调用用户析构函数。with (trace: context.trace.span(...)) 产生的 Span 归为与 OwnerGuard/LockGuard 同级的编译器内建作用域守卫，离开 with 词法块（含正常返回、try 早退或 trap）时由编译器自动插桩调用 span.end(err\_opt) 记录耗时与错误状态，无需向用户开放自定义 Drop。
+* **显式关闭与受控栈守卫边界（不开放用户隐式 Drop）**：Kova 不向普通业务类型开放自定义隐式 RAII Drop Trait——仅编译器与标准库内建栈守卫（如 MemManager 的 OwnerGuard、锁的 LockGuard）具备出栈自动释放语义且静态禁止 new 分配至堆 MemManager；所有业务与外部系统资源统一采用 @must_use + 显式幂等 close(mut self) + 块级 defer，从而保证 ArenaMgr.destroy() 纯批量 O(1) 复位无需遍历调用用户析构函数。with (trace: context.trace.span(...)) 产生的 Span 归为与 OwnerGuard/LockGuard 同级的编译器内建作用域守卫，离开 with 词法块（含正常返回、try 早退或 trap）时由编译器自动插桩调用 span.end(err\_opt) 记录耗时与错误状态，无需向用户开放自定义 Drop。
 * **闭包捕获、调用模式与来源约束（Capture, Invocation & Provenance）**：
   * **整绑定捕获粒度（v0.1 保守基线）**：v0.1 按词法绑定整体追踪闭包捕获（读取 `p.left` 即视为对 `p` 建立只读捕获，与另一活跃绑定修改 `p.right` 冲突；数组下标与解引用同理）。诊断信息须保留具体投影路径（如“shared capture of `p` through `p.left` conflicts with mutation of `p.right`”），以便后续演进与开发者排障。
   * **最小权限推导与调用模式正交**：编译器从闭包体推导每个捕获绑定的访问需求（多次读合并为只读、`mut` 写入要求独占、转移所有权要求显式 `move`）。“将值 `move` 进闭包环境”与“调用时消耗该值”正交：若闭包仅在内部读取所捕获的已 `move` 值，仍可具备共享调用模式 `fn(A) -> B`；仅当闭包体向外移出或消费捕获值时，才要求单次消费模式 `fn move(A) -> B`。嵌套闭包只能从外层环境继承权限，创建内层闭包不得延长输入借用、提升 `@view` 或静默转移所有权。
   * **跨挂起点栈视图禁令与逃逸检查**：在每个可挂起调用点（编译器按调用图推导 `may_suspend: bool`，未标 `@no_suspend` 的普通调用与 `dyn Trait` 调用均视为可能挂起），若源自栈帧的 `@view` 或借用该 `@view` 的闭包在恢复后仍处于存活状态，编译器必须静态拒绝（“view from parameter `buf` is used after this wait”）；挂起前最后一次使用则合法。同时独立禁止闭包返回、存入长命容器或交给跨作用域任务时超出其捕获借用的生命期（`task.scope` 内受控并行仍须遵守上述跨挂起规则，`Supervisor` 脱离任务还须满足第 4.2 节与第 3.5 节跨任务/管理器边界）。
-  * **表示与诊断要求**：普通调用按调用点传递 `ContextFrame`；零捕获直接调用可降级为瘦入口，具象化一等 Kovar 可调用值统一采用 16 字节胖指针并保留空位压缩（详见 [ABI 规范 §2](keel_v0.1_compiler_abi_spec.md#2-keel-%E5%86%85%E9%83%A8%E8%B0%83%E7%94%A8%E7%BA%A6%E5%AE%9A%E9%9A%90%E8%97%8F%E6%93%8D%E4%BD%9C%E6%95%B0%E4%B8%8E%E6%89%80%E6%9C%89%E6%9D%83%E8%BE%B9%E7%95%8C)），C 回调须使用瘦入口或受控跳板并标注 `@no_suspend`。诊断须明确指出绑定名、捕获位置、来源/效果要求（如“calling this closure may suspend inside a `@no_suspend` caller”）及冲突点（参见第 5.2–5.3 节与 [文法规范 §3.4 / §3.6](keel_v0.1_grammar.md)）。
+  * **表示与诊断要求**：普通调用按调用点传递 `ContextFrame`；零捕获直接调用可降级为瘦入口，具象化一等 Kova 可调用值统一采用 16 字节胖指针并保留空位压缩（详见 [ABI 规范 §2](keel_v0.1_compiler_abi_spec.md#2-keel-%E5%86%85%E9%83%A8%E8%B0%83%E7%94%A8%E7%BA%A6%E5%AE%9A%E9%9A%90%E8%97%8F%E6%93%8D%E4%BD%9C%E6%95%B0%E4%B8%8E%E6%89%80%E6%9C%89%E6%9D%83%E8%BE%B9%E7%95%8C)），C 回调须使用瘦入口或受控跳板并标注 `@no_suspend`。诊断须明确指出绑定名、捕获位置、来源/效果要求（如“calling this closure may suspend inside a `@no_suspend` caller”）及冲突点（参见第 5.2–5.3 节与 [文法规范 §3.4 / §3.6](keel_v0.1_grammar.md)）。
 * **带标签字面量求值协议（Tagged Expression Evaluation）**：
   * 编译器前端将带标签插值字面量统一扫描为由有序字面量片段、插值空洞（hole）表达式、可选格式说明及源码跨度组成的类型化插值 IR；**词法扫描与类型检查阶段绝不求值任何空洞表达式**。
   * v0.1 封闭内置标签注册表，由各标签归属模块定义求值策略：`f"..."` 按源码从左到右对每个空洞**严格求值一次**并在首个格式化或写入失败处立即中止（见 [标准库规范 §3.1](keel_v0.1_stdlib_spec.md#31-stdcore-%E6%9C%80%E5%B0%8F%E9%A2%84%E5%AF%BC%E5%85%A5%E9%9B%86%E4%B8%8E-stdmeta-%E7%BC%96%E8%AF%91%E6%9C%9F%E5%8F%8D%E5%B0%84)）；`sql"..."` 将类型化参数表达式交由 `std.sql` 绑定（参数值绝不拼入查询文本）；`log"..."` 将未求值空洞交由 `std.obs`，仅在日志级别启用时求值并执行 `SecretBytes` 脱敏检查；`cmd"..."` 将词边界与整词空洞交由 `std.os.process` 降级为 `argv`（词法规范见 [文法规范 §2.2](keel_v0.1_grammar.md#22-%E8%AF%8D%E6%B3%95%E5%8D%95%E5%85%83%E4%B8%8E%E8%87%AA%E5%8A%A8%E6%8D%A2%E8%A1%8C%E7%BB%88%E6%AD%A2asi)）。
@@ -316,7 +316,7 @@ fn fetch_dashboard(uid: u64) -> Result[Dashboard, RpcErr | CancelErr] {
 
 * @pure（观测纯度）：允许局部可变计算，但须约束对外部状态、I/O、时钟、随机源及未证明纯度的 FFI 的访问。@pure 是运行期效果契约；能否 comptime 执行还取决于输入已知、操作受支持、宿主与目标语义以及求值预算，不能自动等同。 泛型或动态分派调用的纯度须由 Trait 等公共效果契约证明，不能从接收者是 value 类型或某个当前实现纯净直接推导。格式化、字符串拼接及其内部保留/分配同样需要明确契约，@pure 与 @no_alloc 的区分不构成隐式绕过 context 禁读规则的许可。
 * @no_alloc：必须定义其禁止的分配范围，并沿调用链、动态分派和 FFI 摘要检查。不能只禁止 context.alloc 而遗漏 Manager、容器、隐式转换或运行时辅助分配；栈扩容、日志与清理路径是否受约束需在正式规则中明确。
-* 包级能力清单：在 keel.mod 声明并限制 net、fs、env 等能力，通过可信入口及传递调用检查执行。未知 FFI、不安全代码、动态加载模块与原生系统调用是必须声明的信任边界；清单不能单独构成任意第三方原生代码的安全沙箱。
+* 包级能力清单：在 mod.kova 声明并限制 net、fs、env 等能力，通过可信入口及传递调用检查执行。未知 FFI、不安全代码、动态加载模块与原生系统调用是必须声明的信任边界；清单不能单独构成任意第三方原生代码的安全沙箱。
 * 确定性仿真：建立可控的 SimRuntime，将调度顺序、逻辑时间、随机数、I/O 完成与故障注入纳入同一模型。替换 SimIo 与 SimClock 只是其中一部分；重放需绑定输入、种子、事件轨迹和源码版本。真实线程竞态、操作系统及 FFI 行为仍需独立验证。（方法参考\[7\]。）
 * **标准数值与整数溢出语义（遵循 IEEE 754-2008 并参考 Rust）**：固定位宽整数（\`i8\`–\`i128\`、\`u8\`–\`u128\`、\`isize\`/\`usize\`）禁止隐式宽窄或有/无符号转换（统一采用显式无损转换或可失败检查转换）；浮点类型 \`f32\`/\`f64\` 遵循 IEEE 754-2008 \`binary32\`/\`binary64\` 标准（见参考\[22\]）。常规整数算术（\`+\`、\`-\`、\`\*\`、\`/\`）在 Debug 原生轨道与 Release AOT 全模式统一执行溢出检查并在溢出时触发受控 \`trap\`（对齐第 7.4 节跨执行模式一致语义），同时参考 Rust 标准库提供显式 \`.wrapping\_\*\`、\`.saturating\_\*\`、\`.checked\_\*\`（返回 \`Option[T]\`）与 \`.overflowing\_\*\` 方法族供哈希、加密等底层算法显式选用（见参考\[23\]）。整数除零、有符号最小负数除以 -1（如 \`i32.MIN / -1\`）以及移位位数越界（小于 0 或大于等于位宽）在 Debug 原生轨道与 Release AOT 全模式均统一触发受控 \`trap\`，在 \`comptime\` 求值期统一作为编译期错误拒绝；浮点 \`==\` 遵循 IEEE 754 语义（\`NaN \!= NaN\`、\`-0.0 \== +0.0\`），全序比较与排序由标准库 \`.total\_cmp\` 提供。
 
@@ -354,7 +354,7 @@ fn settle_order(mut tx: DbTx, order_id: u64) -> Result[Receipt, OrderErr | DbErr
   * 每个通过形参类型校验的常量实参获得规范身份 **`(declared_scalar_type, canonical_scalar_value)`**：同一声明标量类型下不同合法拼写（如 `0x10`、`16` 或值为 `16` 的具名 `const`）特化为同一身份；不同标量类型保持区分。非常量标识符、越界值、负数数组长度及 `N + 1` 类表达式一律在代码生成前静态拒绝，非法数组尺寸/布局亦在分配或代码生成前报错。
   * 常量实参沿嵌套声明与 `[N]T` 替换；仅当存在精确结构证据（如实参 `[4]T` 匹配形参 `[N]T` 且所有出现位置一致）时才推导省略的常量参数，缺失证据须显式传参，v0.1 不执行代数方程求解。
   * **跨包特化键**：由定义声明的稳定身份与接口修订号、有序规范类型/常量实参及目标 ABI 档案共同构成（参见 [ABI 规范 §1](keel_v0.1_compiler_abi_spec.md#1-%E7%9B%AE%E6%A0%87%E6%8F%8F%E8%BF%B0%E7%AC%A6%E8%A7%84%E8%8C%83%E7%BC%96%E7%A0%81%E4%B8%8E%E5%85%BC%E5%AE%B9%E6%80%A7%E6%8C%87%E7%BA%B9)）；局部符号序号、源码拼写与并发工作线程顺序均不得进入特化键。公开签名所需的常量参数类型、值及其依赖项须写入 `.bmeta`。表达式后缀位置的括号消歧边界见 [文法规范 §5.1](keel_v0.1_grammar.md#51-%E5%85%AD%E5%A4%A7%E9%9B%B6%E6%AD%A7%E4%B9%89%E6%8A%A4%E6%A0%8F)。
-受控运算符 Trait 与三层显式类型转换协议：（1）封闭运算符重载：Kovar 仅允许通过实现 std.ops 预定义标准 Trait 重载固定算术、位运算与下标操作符——包括值运算 Add / Sub / Mul / Div / Rem / Neg、BitAnd / BitOr / BitXor / Not / Shl / Shr（面向 Decimal、Money、向量/矩阵等数值领域类型，强制保持与基础算术一致的绑定优先级，静态禁止用户发明自定义操作符符号；相等与全序比较统一复用第 6.1 节 @pure 的 Eq 与 Ord Trait），以及容器下标访问 Index[Idx]（fn index(self, idx: Idx) Self.Output）与 IndexMut[Idx]（fn index\_mut(mut self, idx: Idx) mut Self.Output，越界在全模式统一触发受控 trap，并在借用返回元素期间冻结容器自身的结构性扩容/删除；明确不引入 Rust 式隐式 Deref 自动解引用强制转换链，确保方法解析对人类与 AI Agent 100% 局部透明）；（2）三层显式转换契约：禁止任何隐式数值宽窄或符号转换；关键字 as 严格收窄为底层标量截断/位扩展/浮点-整数强转（如 x as u32）及 unsafe 块内的裸指针转换；跨业务类型或小位宽向大位宽的编译期保证无损转换统一实现 @pure trait From[T]（自动获得对称 .into[U]() 辅助方法，如 i64.from(qty)）；可能越界或解析失败的窄化/跨格式转换统一实现 trait TryFrom[T]（type Err; fn try\_from(v: T) Result[Self, Self.Err]）。
+受控运算符 Trait 与三层显式类型转换协议：（1）封闭运算符重载：Kova 仅允许通过实现 std.ops 预定义标准 Trait 重载固定算术、位运算与下标操作符——包括值运算 Add / Sub / Mul / Div / Rem / Neg、BitAnd / BitOr / BitXor / Not / Shl / Shr（面向 Decimal、Money、向量/矩阵等数值领域类型，强制保持与基础算术一致的绑定优先级，静态禁止用户发明自定义操作符符号；相等与全序比较统一复用第 6.1 节 @pure 的 Eq 与 Ord Trait），以及容器下标访问 Index[Idx]（fn index(self, idx: Idx) Self.Output）与 IndexMut[Idx]（fn index\_mut(mut self, idx: Idx) mut Self.Output，越界在全模式统一触发受控 trap，并在借用返回元素期间冻结容器自身的结构性扩容/删除；明确不引入 Rust 式隐式 Deref 自动解引用强制转换链，确保方法解析对人类与 AI Agent 100% 局部透明）；（2）三层显式转换契约：禁止任何隐式数值宽窄或符号转换；关键字 as 严格收窄为底层标量截断/位扩展/浮点-整数强转（如 x as u32）及 unsafe 块内的裸指针转换；跨业务类型或小位宽向大位宽的编译期保证无损转换统一实现 @pure trait From[T]（自动获得对称 .into[U]() 辅助方法，如 i64.from(qty)）；可能越界或解析失败的窄化/跨格式转换统一实现 trait TryFrom[T]（type Err; fn try\_from(v: T) Result[Self, Self.Err]）。
 `String + String` 和 `+=` 要求同类型操作数，静态禁止隐式转换，并在 `@no_alloc` 中拒绝。相邻字符串拼接在 HIR 中融合到 `keel_str_concat_n`，保留单次、从左至右求值。异类型值通过 `f"..."` 显式格式化，切片用 `.concat()`。
 
 点后缀统一用于模块、值成员及类型关联项，包括 `T.method()` 和 `T[U].method()`。Sema 按前缀绑定进入对应命名空间；泛型形参只使用定义点约束。多个合法候选须报错并列出来源。静态调用不插入实例接收者。详见 [RFC-0012 §4](rfcs/0012-syntax-unification.md#4-点成员与关联访问)。
@@ -372,11 +372,11 @@ own dyn Trait：表示持有态动态多态及相应清理责任，可用于异�
 ### 6.2 类型化注解、受控 comptime 反射与拒绝 Spring 式隐式 AOP
 
 元编程优先采用类型化注解与结构化反射，生成结果继续进入普通语义检查。**v1.0 明确两项硬边界**：（1）`std.meta.fields[T]()` 严格限定于显式 `comptime T` 且**仅可反射 `pub` 字段**（修改私有字段绝不破坏跨包 `.bmeta` Early Cutoff）；（2）**严格拒绝 Java Spring 式的隐式 AOP 切点织入、运行期动态代理（CGLIB/ByteBuddy）与原地改写函数体装饰器**——横切关注点统一通过 **「`with (...)` 模态上下文 + Tier 3 `@annotation`（如 `@post`/`@auth`/`@rate_limit`）`comptime` 外层路由包装合成 + `@effects_of` 显式高阶组合子（如 `try db.in_tx(|mut tx| ...)`）」** 三层透明范式表达（详规见 [`docs/design/v1-modal-kernel.md`](design/v1-modal-kernel.md) §5）。
-类型化注解：`@json(rename: "user_id")` 中的 `json` 由有类型的普通纯值 `struct` 定义，参数与字段名由编译器验证。Kovar 将编译器内建注解（`@unique`、`@view`、`@pure`、`@no_alloc`、`@no_suspend`、`@effects_of`、`@mgr_policy`、`@cfg`、`@preview`、`@must_use`、`@deprecated`、`@allow`、`@test`、`@fuzz`、`@bench`、`@doctest`）与用户自定义 `comptime` 注解（如 `@json`、`@orm`、`@post`、`@auth`）统一在同一套小写蛇形 `@name(...)` 语法之下，全部面向编译期检查与外层代码合成，无运行期动态代理魔法。已启用声明上的未知注解名或非法注解参数一律作为编译期错误拒绝；编译器内建注解名受保留保护，用户自定义 `comptime` 派生不得绕过编译器验证自行授予 `@pure`、`@no_alloc`、`@no_suspend` 等安全属性保证。
-**统一注解处理管线次序**：同一声明上的多枚注解严格按固定阶段处理：（1）`@cfg(...)` 条件裁剪先行求值，未命中目标配置的声明仅完成基础语法解析以供格式化工具处理，直接跳过后续注解展开与平台符号检查（区别于第 8.2 节两侧均做类型检查的业务 `if build_cfg` 分支）；（2）`@preview(...)` 特性门禁校验，须由当前包 `keel.mod` 与工具链显式开启并记入 `.bmeta` 与构建身份；（3）登记编译器内建属性，随后按声明顺序执行用户 `comptime` 派生展开，并对展开后的代码重新执行完整的类型、模态借用与 `@pure`/`@no_alloc`/`@no_suspend` 语义核验。
+类型化注解：`@json(rename: "user_id")` 中的 `json` 由有类型的普通纯值 `struct` 定义，参数与字段名由编译器验证。Kova 将编译器内建注解（`@unique`、`@view`、`@pure`、`@no_alloc`、`@no_suspend`、`@effects_of`、`@mgr_policy`、`@cfg`、`@preview`、`@must_use`、`@deprecated`、`@allow`、`@test`、`@fuzz`、`@bench`、`@doctest`）与用户自定义 `comptime` 注解（如 `@json`、`@orm`、`@post`、`@auth`）统一在同一套小写蛇形 `@name(...)` 语法之下，全部面向编译期检查与外层代码合成，无运行期动态代理魔法。已启用声明上的未知注解名或非法注解参数一律作为编译期错误拒绝；编译器内建注解名受保留保护，用户自定义 `comptime` 派生不得绕过编译器验证自行授予 `@pure`、`@no_alloc`、`@no_suspend` 等安全属性保证。
+**统一注解处理管线次序**：同一声明上的多枚注解严格按固定阶段处理：（1）`@cfg(...)` 条件裁剪先行求值，未命中目标配置的声明仅完成基础语法解析以供格式化工具处理，直接跳过后续注解展开与平台符号检查（区别于第 8.2 节两侧均做类型检查的业务 `if build_cfg` 分支）；（2）`@preview(...)` 特性门禁校验，须由当前包 `mod.kova` 与工具链显式开启并记入 `.bmeta` 与构建身份；（3）登记编译器内建属性，随后按声明顺序执行用户 `comptime` 派生展开，并对展开后的代码重新执行完整的类型、模态借用与 `@pure`/`@no_alloc`/`@no_suspend` 语义核验。
 反射构造示意（`meta.builder`、`init` 与 `finish` 均为候选 API）：
 
-```keel
+```kova
 @annotation(targets: [.field])
 pub struct orm {
     pub col: Option[String] = None,
@@ -417,9 +417,9 @@ trait TableRow {
 
 ### 7.1 模块、契约元数据与可复现构建
 
-* **包隔离边界、默认私有可见性与名称解析**：每个目录构成独立包（子目录属于独立包，不隐式共享父目录私有声明访问权），包依赖保持有向无环图（DAG），循环业务关系通过明确的接口边界表达。包内顶层声明及 pub struct 的结构体字段**默认均为包内私有（private）**：凡含任意私有字段的 pub struct 在包外静态禁止通过结构体字面量直接构造或执行 ..base 展开更新（外部调用方须通过包公开构造函数创建实例以维护业务不变量；纯数据载体 DTO 显式将字段标为 pub）。静态禁止源码直接引用未在当前包 keel.mod 显式声明的传递性间接依赖；局部绑定遮蔽外层同名符号在语法层允许，但由 keel lint 默认提示。
+* **包隔离边界、默认私有可见性与名称解析**：每个目录构成独立包（子目录属于独立包，不隐式共享父目录私有声明访问权），包依赖保持有向无环图（DAG），循环业务关系通过明确的接口边界表达。包内顶层声明及 pub struct 的结构体字段**默认均为包内私有（private）**：凡含任意私有字段的 pub struct 在包外静态禁止通过结构体字面量直接构造或执行 ..base 展开更新（外部调用方须通过包公开构造函数创建实例以维护业务不变量；纯数据载体 DTO 显式将字段标为 pub）。静态禁止源码直接引用未在当前包 mod.kova 显式声明的传递性间接依赖；局部绑定遮蔽外层同名符号在语法层允许，但由 keel lint 默认提示。
 * **`.bmeta` 公共头部契约 vs `.sema.json` 函数体分析遥测（v1.0 Early Cutoff 物理分离）**：`.bmeta` 仅哈希显式声明的公开签名、规范化类型身份与 `pub` 字段布局、参数访问方式、错误联合、显式效应注解（`@pure`/`@no_alloc`/`@no_suspend`/`@effects_of`）与包级能力清单；函数体推导出的 `may_suspend`、隐式读取的 `context` 槽位、`mgr-graph` 边集与 AI 内省提示全部写入独立伴生文件 **`.sema.json`**，不触发跨包 Level-1 重编，确保修改函数实现体时下游包 100% 命中 Early Cutoff。文档注释与示例存入独立 `.bdoc`。
-* **依赖决议、keel.lock 与多主版本并存**：采用最小版本选择（MinVer），与内存章节的可变值语义分开称呼。keel.mod 声明直接依赖的同主版本最低兼容版本及包级能力白名单（Capability Manifest），工具链配对生成 keel.lock 记录精确解析版本与内容哈希（常规构建与 CI 默认严格按 keel.lock 执行可复现构建，依赖升级须显式运行 keel mod update）。不同主版本（如 v1 与 v2）具备独立包身份与符号命名空间，允许在同一依赖 DAG 中安全并存；同一主版本内由 MinVer 收敛至唯一版本。build.keel 按第 8 章声明构建图；图构造与步骤执行分别约束宿主访问，源码、工具链、目标、选项、派生器及显式输入统一进入可复现构建指纹。
+* **依赖决议、kova.lock 与多主版本并存**：采用最小版本选择（MinVer），与内存章节的可变值语义分开称呼。mod.kova 声明直接依赖的同主版本最低兼容版本及包级能力白名单（Capability Manifest），工具链配对生成 kova.lock 记录精确解析版本与内容哈希（常规构建与 CI 默认严格按 kova.lock 执行可复现构建，依赖升级须显式运行 keel mod update）。不同主版本（如 v1 与 v2）具备独立包身份与符号命名空间，允许在同一依赖 DAG 中安全并存；同一主版本内由 MinVer 收敛至唯一版本。build.kova 按第 8 章声明构建图；图构造与步骤执行分别约束宿主访问，源码、工具链、目标、选项、派生器及显式输入统一进入可复现构建指纹。
 
 ### 7.2 编译流水线与开发 / 生产策略
 
@@ -463,30 +463,30 @@ Debug 原生轨道与 Release AOT 必须对齐类型身份、数值及溢出规�
 模块卸载需要确认活跃帧、闭包、函数指针、对象的析构/见证表和其他代码引用均已释放。v0.1 可暂不支持卸载与在途热替换；不能把重新启动 Worker 当作已经实现这些能力。
 **C ABI 与 `unsafe`**　声明、定义与回调类型使用 `extern "C" fn`。小写 `"c"` 是目标语法中的短期告警别名，当前 Stage-1 仍使用小写。布局使用 `@repr(.c)`，C 符号导出使用 `@export`。切片或字符串跨边界时显式传递指针及长度，并将借用保活至调用结束。可能阻塞的 C 调用使用受控线程卸载。C 侧内存通过配对的外部释放函数归还，trap 和外部异常不得跨 ABI 边界展开。详见[注解规范 §4.5](keel_v0.1_annotations_spec.md#45-c-abi-与符号导出)。
 
-## 8. 声明式构建系统：keel.mod 与 build.keel
+## 8. 声明式构建系统：mod.kova 与 build.kova
 
 ### 8.1 可编程构建图与可验证输入
 
-Kovar 选择用本语言编写构建逻辑，以复用类型系统、IDE 与诊断设施。核心问题是输入和副作用能否被完整追踪。Cargo 的构建脚本通过文件、环境等变化声明控制重新执行\[14\]；遗漏输入可能导致应重建产物被错误复用。Kovar 因此将图描述与步骤执行分开，分别约束输入、权限及缓存行为。
-借鉴 Zig Build System 的步骤图与类型化构建接口\[10\]，build.keel 描述 Step DAG，调度器执行选定目标的依赖。Kovar 拟进一步约束图构造与步骤执行环境；可复现性必须由输入闭包、工具身份及隔离共同保证，不能仅由“使用受限构建求值器”推出。
+Kova 选择用本语言编写构建逻辑，以复用类型系统、IDE 与诊断设施。核心问题是输入和副作用能否被完整追踪。Cargo 的构建脚本通过文件、环境等变化声明控制重新执行\[14\]；遗漏输入可能导致应重建产物被错误复用。Kova 因此将图描述与步骤执行分开，分别约束输入、权限及缓存行为。
+借鉴 Zig Build System 的步骤图与类型化构建接口\[10\]，build.kova 描述 Step DAG，调度器执行选定目标的依赖。Kova 拟进一步约束图构造与步骤执行环境；可复现性必须由输入闭包、工具身份及隔离共同保证，不能仅由“使用受限构建求值器”推出。
 
 ### 8.2 静态清单与受限构建图的职责边界
 
-keel.mod 负责静态包元数据与常规默认构建；build.keel 处理代码生成、资源转换、C/FFI 与自定义目标。两层共享依赖身份，但不同权限与执行阶段分开定义，不预设项目使用比例。
+mod.kova 负责静态包元数据与常规默认构建；build.kova 处理代码生成、资源转换、C/FFI 与自定义目标。两层共享依赖身份，但不同权限与执行阶段分开定义，不预设项目使用比例。
 
 | 层级载体 | 职责边界 | 执行环境与确定性约束 |
 | :---- | :---- | :---- |
-| `keel.mod`（纯声明式清单） | 声明模块名、最小版本选择（MinVer）依赖版本与哈希、包级系统权限白名单（Capability Manifest） | 纯数据解析，无构建代码执行；依赖解析、下载与校验成本独立计量 |
-| `build.keel`（可编程构建图） | 定义二进制/静态库产物、强类型编译选项、协议/SQL 代码生成流水线、C/FFI 编译链接与自定义自动化任务 | 图构造在受限 comptime 构建求值器中运行，只读显式配置及可追踪元数据；原生 Step 由独立执行器约束，不能继承图构造求值器的隔离保证 |
+| `mod.kova`（纯声明式清单） | 声明模块名、最小版本选择（MinVer）依赖版本与哈希、包级系统权限白名单（Capability Manifest） | 纯数据解析，无构建代码执行；依赖解析、下载与校验成本独立计量 |
+| `build.kova`（可编程构建图） | 定义二进制/静态库产物、强类型编译选项、协议/SQL 代码生成流水线、C/FFI 编译链接与自定义自动化任务 | 图构造在受限 comptime 构建求值器中运行，只读显式配置及可追踪元数据；原生 Step 由独立执行器约束，不能继承图构造求值器的隔离保证 |
 
 核心机制设计如下：
 
 1. 按需执行的 Step DAG：脚本注册产物、工具和任务，调度器仅执行目标依赖闭包。未选产物可避免代码生成、链接与步骤执行，但解析、选项校验、图构造和必要依赖分析仍有成本。必须检测环路、缺失输入和冲突输出。工作区内读取、目录枚举和文件存在性查询也属于图构造输入；时间、随机、环境及网络不得隐式影响图。
-2. **强类型构建选项**：b.option[T] 声明选项及说明，add\_options 指定生成模块名，以下示例采用 build\_cfg。选项值、默认值、目标约束与依赖配置参与构建身份。普通业务与特性开关分支（如 if build\_cfg.enable\_metrics）两侧均执行名称解析、类型检查与依赖解析，仅在常量折叠与后端生成阶段裁剪未激活分支。操作系统或硬件架构的底层符号差异，通过 build.keel 按 target.os / target.arch 将平台实现源文件绑定至同一模块接口。
+2. **强类型构建选项**：b.option[T] 声明选项及说明，add\_options 指定生成模块名，以下示例采用 build\_cfg。选项值、默认值、目标约束与依赖配置参与构建身份。普通业务与特性开关分支（如 if build\_cfg.enable\_metrics）两侧均执行名称解析、类型检查与依赖解析，仅在常量折叠与后端生成阶段裁剪未激活分支。操作系统或硬件架构的底层符号差异，通过 build.kova 按 target.os / target.arch 将平台实现源文件绑定至同一模块接口。
 3. **全分支检查的范围**是当前已选模块与当前泛型/comptime 实例化条件，不能证明未选择的平台实现或其他实例化配置有效。各平台实现须满足共同的显式接口契约，包括参数访问方式、错误集合、效果与资源清理责任；布局与 ABI 按目标验证。包声明支持的目标与配置集合，CI 对该集合执行接口一致性检查及必要的编译、测试，未验证的组合不标记为已支持。
 
 **执行与缓存职责**：图构造求值器不约束随后运行的原生生成器或 C 编译器；Step 执行器独立实施文件、网络与环境边界。Action Cache 保存“步骤键→结果摘要”，CAS 保存内容对象，内容可采用 BLAKE3 寻址；可信来源与内容完整性分别校验。首版采用受控 \`comptime\`/构建配置求值与原生隔离步骤的双轨执行模型。
-**受控构建步骤**：纯 Kovar 构建及代码生成工具默认使用 BuildDomain 能力白名单，约束所有宿主调用、导入、动态模块、间接入口及 FFI。文件访问经声明的 LazyPath 视图；时间、随机、环境及外部进程不得成为隐式输入，确需使用时须按执行契约显式提供，否则拒绝。Linux、macOS 与 Windows 的一致性由共同语义和跨平台测试验收，不由机制名称自动保证。
+**受控构建步骤**：纯 Kova 构建及代码生成工具默认使用 BuildDomain 能力白名单，约束所有宿主调用、导入、动态模块、间接入口及 FFI。文件访问经声明的 LazyPath 视图；时间、随机、环境及外部进程不得成为隐式输入，确需使用时须按执行契约显式提供，否则拒绝。Linux、macOS 与 Windows 的一致性由共同语义和跨平台测试验收，不由机制名称自动保证。
 **Linux 原生步骤**：使用明确配置的 Namespace 及文件、网络、环境限制，检查所需机制可用性，并验证工具运行依赖与可见输入。隔离不可用时明确失败，或按声明转为非缓存本地任务，不能静默降低保证。沙箱运行成功不等于输入闭包完整或结果确定；进入共享缓存还须满足完整步骤身份、执行契约和可信来源策略。\[11\]
 **本地缓存同样要求正确输入**：macOS 与 Windows 首版可用临时工作目录和环境白名单运行原生工具，但这些措施本身不封闭宿主输入。无法满足缓存契约的步骤每次重新执行，可保留内容对象与日志，不得复用历史 Action Cache 结果来跳过执行。满足完整输入追踪及执行契约后才允许本地缓存复用，共享远程缓存另需满足隔离与信任要求。\[11\]
 
@@ -514,15 +514,15 @@ pub fn build(mut b: Build) -> void {
     opts.add("max_conns", max_conns)
 
     // 2. host 上运行的生成器；其传递输入、工具依赖与输出均须受执行器追踪。
-    let proto_gen = b.add_exe(name: "proto-gen", root: b.path("tools/proto_gen.keel"), target: b.host)
+    let proto_gen = b.add_exe(name: "proto-gen", root: b.path("tools/proto_gen.kova"), target: b.host)
     let mut gen_step = b.add_run_artifact(proto_gen)
     gen_step.add_file_arg(b.path("api/order_v1.proto"))
-    let generated_rpc: LazyPath = gen_step.add_output_file("order_v1.pb.keel")
+    let generated_rpc: LazyPath = gen_step.add_output_file("order_v1.pb.kova")
 
     // 3. 组装主服务二进制，挂载生成模块与上游 MinVer 依赖
     let mut srv = b.add_exe(
         name: "order-gateway",
-        root: b.path("src/main.keel"),
+        root: b.path("src/main.kova"),
         target: target,
         optimize: optimize,
     )
@@ -544,7 +544,7 @@ pub fn build(mut b: Build) -> void {
 
 ### 9.1 结构化注释与符号内链
 
-Kovar 将文档与声明、符号及公共契约关联，供站点、语言服务和 Agent 复用。需要区分可由编译器核实的结构事实，以及仍需作者维护和测试验证的行为说明。
+Kova 将文档与声明、符号及公共契约关联，供站点、语言服务和 Agent 复用。需要区分可由编译器核实的结构事实，以及仍需作者维护和测试验证的行为说明。
 
 * **双层文档注释**：//\! 描述包职责与并发模型，/// 附着于具体声明。前端保留符号关联，keel doc、LSP 与 Agent 共享解析结果。文档载荷采用独立侧文件 .bdoc，按第 7.1 节绑定对应语义指纹；文档、接口语义、源码映射、调试信息与 doctest 分别记录真实依赖。仅修改未被程序或派生器消费的说明文字时，不使未依赖这些信息的机器码失效，但仍更新相关文档、位置信息及文档测试结果。若源位置、注释或生成数据被编译期逻辑实际消费，须按真实依赖重建；不能以“文档已拆文件”为由忽略该依赖。
 * 符号内链：按所属作用域、目标版本和可见性解析 \[OrderItem\] 等引用；歧义要求显式消解。死链及公开文档指向私有项目产生文档诊断，公开与内部文档采用不同可见性配置。链接可解析不代表自然语言描述与实现一致。
@@ -560,7 +560,7 @@ keel doc 从已检查语义摘要提取事实，明确区分已验证契约、�
 
 ### 9.3 可执行文档测试与人类 / Agent 双模产物
 
-* **文档测试**：明确标注的 Kovar 代码块按真实调用方的名称解析和可见性规则检查。兼容用例可合并构建以复用编译链接，但构建合并与执行隔离分别设计；compile\_fail、不同配置及全局状态用例可能单独编译或运行。Rust 2024 合并 doctest 后仍以独立进程运行用例\[12\]，不能据此推导协程具有同等隔离能力。
+* **文档测试**：明确标注的 Kova 代码块按真实调用方的名称解析和可见性规则检查。兼容用例可合并构建以复用编译链接，但构建合并与执行隔离分别设计；compile\_fail、不同配置及全局状态用例可能单独编译或运行。Rust 2024 合并 doctest 后仍以独立进程运行用例\[12\]，不能据此推导协程具有同等隔离能力。
 * **默认执行方式**：逐用例使用独立 DocDomain。默认禁网、禁宿主写盘，并限制步数和内存；隔离覆盖受控宿主接口，启动延迟及实际隔离范围分别测量、验收。涉及原生 FFI 或标注 @doctest(isolation: .process) 的用例切换至独立 OS 子进程，但不得自动扩大能力权限。无法实施所需策略时，在执行前拒绝并报告原因；原生执行和阻塞宿主调用另需外部监护、实际时间及内存限额。
 * **验证范围**：运行器报告检查、运行、跳过与失败状态，并记录执行后端、目标、配置及资源预算。默认 doctest 验证 Debug 原生轨道；目标布局、FFI、Domain 去虚化与后端降低须由相应 AOT 用例或跨后端差分测试验证。
   * \# 隐藏准备代码仍参与适用检查与执行；隐藏代码不应掩盖缺失 fixture 或未运行的测试入口。
@@ -575,7 +575,7 @@ keel doc 从已检查语义摘要提取事实，明确区分已验证契约、�
 /// 当订单超过有效期时返回 [OrderErr.Expired]；底层账本扣款失败时透传 [DbErr]。
 ///
 /// ### 示例
-/// ```keel,no_run
+/// ```kova,no_run
 /// # import order.settlement.{settle_order, OrderErr}
 /// # fn demo(mut tx: DbTx) -> Result[void, OrderErr | DbErr] {
 /// let receipt = try settle_order(mut tx, order_id: 10086)
@@ -600,7 +600,7 @@ keel check 执行语言规定的必要检查，keel lint 提供可配置的工�
 
 ### 10.2 Lint 严重度与规则分类
 
-* Lint 级别：支持 allow、warn、deny、forbid 管理可配置诊断。类型正确性、确定初始化、借用安全及语言规定的必要资源规则不可通过 lint 降级。仓库可禁止子包放宽策略；对依赖、生成代码、命令行覆盖及发布构建的作用范围须明确。参考诊断属性机制\[13\]，但 Kovar 的强制规则与策略规则分别定义。
+* Lint 级别：支持 allow、warn、deny、forbid 管理可配置诊断。类型正确性、确定初始化、借用安全及语言规定的必要资源规则不可通过 lint 降级。仓库可禁止子包放宽策略；对依赖、生成代码、命令行覆盖及发布构建的作用范围须明确。参考诊断属性机制\[13\]，但 Kova 的强制规则与策略规则分别定义。
 * 豁免记录：允许局部放宽的规则须提供标识与 reason，用于评审和审计。编译器检查理由是否存在及格式，不能把自然语言理由当成安全、次数上限或复杂度证明。例如“最多三个端点”只有落实在类型、常量或动态边界检查中，才可作为分析事实。
 * 规则分类如下。表内等级只适用于可配置 lint；不可降级的语言检查单独编号。每条规则还需声明分析范围、确定性或启发式性质、已知限制与适用版本。
 
@@ -644,7 +644,7 @@ fn sync_inventory(cache: ShardedMap, sku: []u8) -> Result[void, RpcError] {
 测试宿主通过普通命名 `fn` 的 `@test`、`@fuzz` 和 `@bench` 发现用例。签名可显式写 `-> Result[void, E]` 并声明由宿主注入的参数。迁移保留展示名与发现 ID，仿真由测试配置选择。附录中的 `name:` 和 `mode: .sim` 用于说明展示名与宿主配置。旧 `test` / `fuzz` / `bench` 专用声明只在迁移期间兼容。
 
 * 同文件白盒单测在包内声明 `@test` 函数，可访问包内声明。`try` 按函数显式声明的返回类型传播失败。生产构建识别声明和注解，但跳过测试专用的体检查、`comptime` 和代码生成。
-* 黑盒集成与契约测试：tests/\*\_test.keel 作为外部调用包编译，通过公开契约访问目标包，不享有包内私有访问权限，用于验证接口易用性与封装边界。测试辅助导出与生产 API 的关系须明确。
+* 黑盒集成与契约测试：tests/\*\_test.kova 作为外部调用包编译，通过公开契约访问目标包，不享有包内私有访问权限，用于验证接口易用性与封装边界。测试辅助导出与生产 API 的关系须明确。
 
 ### 11.2 分级隔离与可归属的资源检查
 
@@ -664,9 +664,9 @@ fn sync_inventory(cache: ShardedMap, sku: []u8) -> Result[void, RpcError] {
 ### 11.4 有明确模型边界的确定性仿真
 
 仿真用例在受控环境中复用业务逻辑，检查调度、时间、网络及存储故障。ContextFrame 提供替换入口，但全局 Manager 初始状态、调度选择、哈希随机化、外部线程和绕过接口的系统调用也必须受约束。
-借鉴 FoundationDB 与 TigerBeetle 的仿真方法\[7\]\[16\]，Kovar 拟提供可控事件调度与基础设施模型。该能力须逐项实现和验证，不能仅由 context 白名单推出；同一工具链中的真实系统集成测试仍承担模型未覆盖行为的验证。
+借鉴 FoundationDB 与 TigerBeetle 的仿真方法\[7\]\[16\]，Kova 拟提供可控事件调度与基础设施模型。该能力须逐项实现和验证，不能仅由 context 白名单推出；同一工具链中的真实系统集成测试仍承担模型未覆盖行为的验证。
 
-1. **首版（v0.1）三层仿真边界**：（a）确定性建模层包含单线程可控协程调度器、独立节点 DomainContext 与 SimManager、单调/墙上虚拟时钟及节点漂移、确定性 PRNG（标准库 Map / Set 默认哈希种子统一派生自当前运行域 context.rng，单测与仿真自动继承确定性种子）、虚拟 TCP/UDP 接口与声明了持久化语义的虚拟存储；（b）标准接口复用层允许依赖已建模网络、存储及其他能力的纯 Kovar HTTP、RPC、状态机与二进制协议进入仿真；（c）排除层包含真实数据库服务端进程（如 PostgreSQL/Redis）、未建模的原生 C FFI 系统调用与真实多核硬件内存序竞态。SimRuntime 对未建模能力直接拒绝，由真实环境集成测试覆盖。
+1. **首版（v0.1）三层仿真边界**：（a）确定性建模层包含单线程可控协程调度器、独立节点 DomainContext 与 SimManager、单调/墙上虚拟时钟及节点漂移、确定性 PRNG（标准库 Map / Set 默认哈希种子统一派生自当前运行域 context.rng，单测与仿真自动继承确定性种子）、虚拟 TCP/UDP 接口与声明了持久化语义的虚拟存储；（b）标准接口复用层允许依赖已建模网络、存储及其他能力的纯 Kova HTTP、RPC、状态机与二进制协议进入仿真；（c）排除层包含真实数据库服务端进程（如 PostgreSQL/Redis）、未建模的原生 C FFI 系统调用与真实多核硬件内存序竞态。SimRuntime 对未建模能力直接拒绝，由真实环境集成测试覆盖。
 2. **网络故障分层**：TCP 提供有序字节流，UDP 提供保留边界的数据报\[17\]\[18\]。TCP 模型支持分段读取、延迟、背压、半关闭、连接失败及网络分区；包层丢失和乱序须转换为符合 TCP 接口的交付或失败行为，不得直接重排或静默删除应用字节流中的中间字节。UDP 可注入丢失、重复与乱序，RPC 独立消息顺序另行建模。每种故障标明作用层次，socket API 级模型不等于完整 TCP 协议栈。
 3. **存储与掉电边界**：区分可见但未持久化、已确认持久化及崩溃后恢复的状态，声明文件数据、元数据、目录项、写入原子单位和操作完成点。fsync 作用于模型指定对象，不隐含全局事务或目录项持久化；例如 Linux 文件 fsync 不保证所在目录中的文件目录项已持久化\[19\]。失败的同步不视为成功完成，部分写及在途 I/O 在崩溃切点的结果遵守所选模型。模拟掉电与正常关闭分别执行：宿主仍需回收模拟器资源，但不得替已崩溃节点执行额外 flush 或业务 defer。v0.1 SimStorage 采用精简 POSIX 文件子集，以 4KB 页为最小原子写单位，并显式区分文件数据 fsync 与父目录项（文件创建及 rename）fsync：模拟掉电切点按确定性种子随机丢弃或重排未完成 fsync 的脏页与未同步目录项，已完成 fsync 的数据与目录项严格持久化保留。
 4. 虚拟时间：无可运行计算、相关任务均等待未来事件时，推进至下一事件。计算及事件处理仍消耗真实 CPU，实际加速比取决于负载。单调时间、墙上时间和节点偏差分别建模，deadline 不随墙上时钟回拨倒退；不固定承诺纳秒推进或千倍加速。
@@ -739,10 +739,10 @@ fn idempotent_settlement_clock_skew(mut u: sim.Universe) -> Result[void, AnyErro
 | C 语言 FFI 栈切换开销 | 外部库的栈需求、阻塞、回调及保留指针与协程运行模型可能不一致 | 区分短调用、阻塞调用与回调；验证线程/栈切换和地址稳定性，开销按真实路径测量 |
 | 复杂内存图结构的表达摩擦 | 嵌入借用规则尚未完成；循环关系、移除与句柄失效需要清晰表达 | 探索带类型及代际校验的句柄容器，定义失效错误与循环清理；局部性收益须测量 |
 | `Debug 原生` / AOT 与混合执行的一致性 | 布局、数值、调用、清理或动态分派偏差可能造成跨模式行为分歧 | 共享语义与 ABI 规范；用反例、边界场景及差分测试覆盖执行结果和资源行为，保留后端独立验证 |
-| `build.keel` 可编程灵活性与构建确定性冲突 | 若允许构建脚本在图构造期随意探测宿主机路径或执行外部隐式命令，将破坏全局 CAS 缓存与可重现构建 | `图构造求值器与原生 Step 分别约束输入、输出、能力及资源；LazyPath 表达依赖，执行隔离负责阻止未声明访问。无法封闭的任务不进入可共享的产物缓存。` |
+| `build.kova` 可编程灵活性与构建确定性冲突 | 若允许构建脚本在图构造期随意探测宿主机路径或执行外部隐式命令，将破坏全局 CAS 缓存与可重现构建 | `图构造求值器与原生 Step 分别约束输入、输出、能力及资源；LazyPath 表达依赖，执行隔离负责阻止未声明访问。无法封闭的任务不进入可共享的产物缓存。` |
 | FFI 调用与系统调用绕过确定性仿真（DST） | 原生库可绕过 context 读取时间、随机或 I/O 并创建线程；仿真也可能遗漏 Manager 状态、存储持久性或资源预算。 | 仿真模式只允许已建模 I/O 与可信适配器；未支持的 FFI/原生系统调用应拒绝或转入独立真实环境测试。能力清单辅助约束，不能证明任意原生代码均受 SimRuntime 控制。 |
 
-补充风险：若业务或第三方库在进程内绕过 `context.manager` 私自维护模块级原生静态可变状态（如 C FFI 内部全局缓存），仍会击穿同进程 `TestDomain` 隔离。对此，Kovar 在语言层禁止未受控模块级可变全局变量，并将含 FFI 的包通过 `keel.mod` 能力清单显式标记，默认导向子进程隔离测试。
+补充风险：若业务或第三方库在进程内绕过 `context.manager` 私自维护模块级原生静态可变状态（如 C FFI 内部全局缓存），仍会击穿同进程 `TestDomain` 隔离。对此，Kova 在语言层禁止未受控模块级可变全局变量，并将含 FFI 的包通过 `mod.kova` 能力清单显式标记，默认导向子进程隔离测试。
 
 ### 12.2 按验收门槛推进的 MVP 路线
 
@@ -751,16 +751,16 @@ fn idempotent_settlement_clock_skew(mut u: sim.Universe) -> Result[void, AnyErro
 2. 阶段二：全局 Manager、结构化并发与受控测试
    实现对象访问/关闭/回收、任务取消、join 交接与在途 I/O 清理。确定测试资源归属和隔离边界，尽早加入可控调度、时钟、随机与 I/O 仿真原型；上线小规模、事实链明确的 lint。建立定义点受检单态化与模块 ABI，并覆盖请求、长连接及后台任务。
 3. 阶段三：单平台 AOT、构建图与工程工具
-   接入现成后端，验证 Debug 原生↔AOT、模块装载和 ABI；实现 build.keel 的受限图构造、可验证的 Step 执行和完整缓存键。以真实依赖失效为基础引入 CAS、语言服务复用、文档测试、机器文档与保守的增量测试选择。暂不同时承诺双 ISA 自研后端、卸载与在途热替换。
+   接入现成后端，验证 Debug 原生↔AOT、模块装载和 ABI；实现 build.kova 的受限图构造、可验证的 Step 执行和完整缓存键。以真实依赖失效为基础引入 CAS、语言服务复用、文档测试、机器文档与保守的增量测试选择。暂不同时承诺双 ISA 自研后端、卸载与在途热替换。
 4. 阶段四：性能、验证范围与生态验收
-   按渐进式切分路线完成 C++→Kovar 编译器自举验证（关联 [Issue \#33](https://github.com/jihuayu/keel/issues/33)）：以确定性 Kovar IR（.kir / C ABI）为切分边界，Stage-1 率先使用纯 Kovar 重写 Frontend（Lexer/Parser/AST）、Sema（多包符号表、双向类型推导、Trait/效果/借用检查）、Kovar IR Lowering 与 Driver，静态链接复用现有 C++ 后端库（libkeel\_backend.a：TirAnalyzer + LlvmBackend(LLVM 23\) + 内嵌 lldELF）与运行时，完成 Stage-0 → Stage-1 → Stage-2 → Stage-3 固定点验证（确保 Stage-2 与 Stage-3 产出的序列化 Kovar IR 及目标二进制字节级一致）。依据真实瓶颈安排特化、优化后端及增量链接，扩大 fuzz/bench 与仿真适配范围。记录硬件、负载、样本量、冷/热缓存、内存与恢复行为；验收 AI 首次正确率和修复成本。自研双后端、深度 LLVM 优化、热修补与自举由证据驱动，不绑定固定月份或未经测量的 80ms 目标。
+   按渐进式切分路线完成 C++→Kova 编译器自举验证（关联 [Issue \#33](https://github.com/kova-pl/kova/issues/33)）：以确定性 Kova IR（.kir / C ABI）为切分边界，Stage-1 率先使用纯 Kova 重写 Frontend（Lexer/Parser/AST）、Sema（多包符号表、双向类型推导、Trait/效果/借用检查）、Kova IR Lowering 与 Driver，静态链接复用现有 C++ 后端库（libkeel\_backend.a：TirAnalyzer + LlvmBackend(LLVM 23\) + 内嵌 lldELF）与运行时，完成 Stage-0 → Stage-1 → Stage-2 → Stage-3 固定点验证（确保 Stage-2 与 Stage-3 产出的序列化 Kova IR 及目标二进制字节级一致）。依据真实瓶颈安排特化、优化后端及增量链接，扩大 fuzz/bench 与仿真适配范围。记录硬件、负载、样本量、冷/热缓存、内存与恢复行为；验收 AI 首次正确率和修复成本。自研双后端、深度 LLVM 优化、热修补与自举由证据驱动，不绑定固定月份或未经测量的 80ms 目标。
 
 ## 13. 面向 AI coding 的语言语义与检查器
 
 ### 13.1 目标与设计基线
 
-Kovar 将 AI coding 视为主要开发方式之一。语言与工具链应支持“查询真实契约、组合已有能力、局部修改、检查、修复”的流程，使生成代码的正确性依赖可执行规则，而非模型对项目惯例的猜测。源码保持适合人类阅读与审阅的文本形式；机器接口从同一套编译器语义模型产生。第 8–11 章分别规定构建、文档、检查与测试的实现边界，本章规定它们共同服务的语言语义与验收原则。
-Vercel UI SDK 用原语契约约束行为组合，并提供运行结果检查与 Agent 交互接口\[1–4\]。Kovar 借鉴其组织方式：行为组合对应标准库协议，声明带来的约束对应语言检查义务，版本化文档与语义工具对应 Agent 的实际依赖查询。以下是针对 Kovar 的设计提案，不是 UI SDK 已经提供的编程语言能力。
+Kova 将 AI coding 视为主要开发方式之一。语言与工具链应支持“查询真实契约、组合已有能力、局部修改、检查、修复”的流程，使生成代码的正确性依赖可执行规则，而非模型对项目惯例的猜测。源码保持适合人类阅读与审阅的文本形式；机器接口从同一套编译器语义模型产生。第 8–11 章分别规定构建、文档、检查与测试的实现边界，本章规定它们共同服务的语言语义与验收原则。
+Vercel UI SDK 用原语契约约束行为组合，并提供运行结果检查与 Agent 交互接口\[1–4\]。Kova 借鉴其组织方式：行为组合对应标准库协议，声明带来的约束对应语言检查义务，版本化文档与语义工具对应 Agent 的实际依赖查询。以下是针对 Kova 的设计提案，不是 UI SDK 已经提供的编程语言能力。
 
 ### 13.2 契约声明产生检查义务
 
@@ -822,19 +822,19 @@ comptime 与派生代码保留来源映射：原始类型、字段、注解、�
 * **共享泛型见证表与动态装载 ABI 细节**：在已冻结孤儿规则、默认非挂起 Trait 极性与 .bmeta 摘要指纹的基础上，敲定 TypeMetadata、ValueOps 与 meta.builder 的二进制编码细节及跨平台符号重定位格式。
 * **性能基准与验收度量**：以明确硬件平台、工作负载、并发规模和冷/热缓存状态测量 Debug 原生编译延迟、协程栈物理页水位、Chunk 页池复用率及 P99/P99.9 尾延迟，以实测数据驱动特化与优化策略。
 * **已收敛的语言与运行时基线（2026-11-24 ~ 2026-11-25 确认，含类别 B 最终裁决）**：（1）普通 `build_cfg` 分支均做名称、类型与依赖检查，平台底层实现按 target 源文件绑定；（2）未处理 `Result[T, E]` 属不可降级语言错误，每条未观测 `Result` 携带唯一可转移处理义务（v0.1 禁隐式复制），非 `void` 载荷须由 `catch` 提供兼容值或 `match` 消费；（3）文档采用独立 `.bdoc`，doctest 合编并在 Debug 原生轨道执行；（4）根默认管理器（`mem` / `task` / `err`）在运行域入口注入，闭包按调用点传递 `ContextFrame`，自定义扩展统一使用强类型 `Key[T]`（取代 `@context_value`）；（5）采用方案 A 内存与所有权模型（第 3.7 节）：移除 `@value` 注解，所有 `struct`/`enum` 默认为纯值，由 `new T { ... }` 分配显式 `ref T`（默认共享只读，写入须经静态独占路径或同步原语；长 `String`/`Bytes`/`AnyError` 共享内部 RC，公开 `Frozen[T]`/`Arc[T]` 延后），显式 `move` 仅用于 `@unique` 资源/守卫与 `move x: T` 消费参数，`@view`/`@borrow` 收窄至 `@no_alloc` 零拷贝解析；废除 Stage-0 临时全局 `arena_*` 内建函数，统一使用 `std.mem.ArenaMgr`；（6）确立块级 `defer` 契约、结构体禁嵌裸切片、`task.scope` Fail-Fast、IEEE 754-2008 数值与全模式溢出 `trap`（v0.1 `trap` 采集预分配致命包并中止，单任务恢复延后至 v0.2）；（7）确立正交 `MemManager` / `TaskManager` / `ErrorManager` / `CopyFrom` Trait 家族及池化有栈协程底座，**普通代码默认可挂起（无染色并发），临界区/C 回调/`@pure` 使用 `@no_suspend`（`.bmeta` 自动推导记录 `may_suspend: bool`）**，统一使用 `fn f(...) -> T` 返回语法与 `Result[T, E]`，取消独立运行期 VM；（8）支持跨函数 `@borrow`、三档函数类型 `fn(A) -> B <: fn mut(A) -> B <: fn move(A) -> B`（16 字节胖指针，C 回调 `extern "C" fn`）、受限常量泛型 `[T, const N: usize]`、封闭 `std.ops` 运算符与 `as`/`From`/`TryFrom` 转换、字典序错误联合、`Atomic[T]` 与 `Handle[T]`（`SlotMap`）；（9）v0.1 目标平台分级为 Linux `x86_64`/`aarch64`（Tier-1）与 macOS `aarch64`（Tier-2），Windows `x86_64` 保持宿主/COFF 代码生成/CI 验证状态而发布 ABI 延后至 v0.2。
-* **Context 通用内联与文件系统/网络能力分层基线（2026-11-25 确认）**：（19）明确将 `context.io` 收敛为底层异步调度驱动（IoEngine），高层文件能力与网络能力分别通过独立 `context.fs` 与 `context.net` 槽位暴露以实现精确能力隔离；`context.fs` 支持在 `TaskScope` 中单调收窄（Monotonic Attenuation），且文件/目录关闭与清理原语在取消态 `defer` 中走受控收尾预算（等价 `.shielded`）；TIR → Release AOT 引入通用 Context 槽位去虚化与内联优化 Pass（关联 GitHub Issue [\#26](https://github.com/jihuayu/keel/issues/26)、[\#27](https://github.com/jihuayu/keel/issues/27) 与 [\#31](https://github.com/jihuayu/keel/issues/31)）。
-* **闭包逃逸托管、dyn Trait ABI、Iterator 与 v0.1 平台分级基线（2026-11-25 确认）**：（20）(a) 闭包全量静态逃逸分析：不逃逸栈驻留、逃逸自动归对应目标 MemManager 托管并纳入 mgr-graph，无需额外 own fn 语法；(b) dyn Trait / own dyn Trait 冻结 16 字节胖指针与 vtable\_ptr \== 0 空位压缩，无 Drop 下由 Trait 继承 Closer 拦截 @must_use 资源漏关；(c) for 循环基于标准 Iterator Trait 区分只读 iter() / 可变 iter\_mut() / 消费 into\_iter() 与 for try；(d) 明确 v0.1 目标平台分级：Tier-1 生产一等目标 Linux x86\_64/aarch64、Tier-2 开发机一等目标 macOS aarch64、Tier-3 Windows x86\_64 延后至 v0.2（v0.1 仅保持标准库接口跨平台中立）。关联 GitHub Issue [\#8](https://github.com/jihuayu/keel/issues/8)、[\#9](https://github.com/jihuayu/keel/issues/9)、[\#33](https://github.com/jihuayu/keel/issues/33) 与 [\#34](https://github.com/jihuayu/keel/issues/34)。
-* **底层内存分配器、密码学底座、零反射 JSON/SQL 与云原生可观测性基线（2026-11-25 确认）**：（21）(a) 确立 std.alloc 底层字节/页分配器（Allocator 支持 try\_resize 原地扩缩容，64KB 对齐 ChunkPool 支持 MADV\_FREE 水位懒回收与收尾超时 freeze\_chunk 页冻结）与上层 std.mem 正交分层，默认静态内嵌 mimalloc（mi\_heap\_t 隔离堆）并提供 FaultInjectAllocator 支撑 OOM 恢复单测（[Issue \#29](https://github.com/jihuayu/keel/issues/29)）；(b) std.encoding.json 明确摒弃 serde 通用 Visitor 与 Content 堆缓冲树，采用具体 JsonReader/JsonWriter + mark/rewind 零缓冲两遍扫描、强类型 @json(...)、内置三态 Patch[T] 与挂靠请求 ArenaMgr 的 O(1) 销毁 JsonValue（[Issue \#30](https://github.com/jihuayu/keel/issues/30)）；(c) std.net 引入独立 context.net 槽位（OsNet/SimNet/DeniedNet）、TcpStream.split 栈借用双工拆分与纯 Kovar 异步 DNS / TLS 1.3 状态机，底层密码学算子与 X.509 静态内嵌 FIPS 140-3 认证的 AWS-LC 与轻量 BLAKE3，配防泄漏清零护栏 SecretBytes（[Issue \#31](https://github.com/jihuayu/keel/issues/31)、[\#34](https://github.com/jihuayu/keel/issues/34)）；(d) std.sql 采用零堆 @view SqlTemplate 防注入模板、基于 std.meta 的 FromRow 编译期派生、流式游标 query\_stream 及取消/异常协议帧不明时的 Tainted 物理连接销毁逐出（[Issue \#32](https://github.com/jihuayu/keel/issues/32)）；(e) std.obs 统一 context.trace、编译器内建 with (trace: span) 作用域守卫（出块自动插桩 span.end）、零装箱短路 log"..."、每核分片 OpenMetrics 与常驻环形飞行记录仪 jfr（[Issue \#35](https://github.com/jihuayu/keel/issues/35)）。
+* **Context 通用内联与文件系统/网络能力分层基线（2026-11-25 确认）**：（19）明确将 `context.io` 收敛为底层异步调度驱动（IoEngine），高层文件能力与网络能力分别通过独立 `context.fs` 与 `context.net` 槽位暴露以实现精确能力隔离；`context.fs` 支持在 `TaskScope` 中单调收窄（Monotonic Attenuation），且文件/目录关闭与清理原语在取消态 `defer` 中走受控收尾预算（等价 `.shielded`）；TIR → Release AOT 引入通用 Context 槽位去虚化与内联优化 Pass（关联 GitHub Issue [\#26](https://github.com/kova-pl/kova/issues/26)、[\#27](https://github.com/kova-pl/kova/issues/27) 与 [\#31](https://github.com/kova-pl/kova/issues/31)）。
+* **闭包逃逸托管、dyn Trait ABI、Iterator 与 v0.1 平台分级基线（2026-11-25 确认）**：（20）(a) 闭包全量静态逃逸分析：不逃逸栈驻留、逃逸自动归对应目标 MemManager 托管并纳入 mgr-graph，无需额外 own fn 语法；(b) dyn Trait / own dyn Trait 冻结 16 字节胖指针与 vtable\_ptr \== 0 空位压缩，无 Drop 下由 Trait 继承 Closer 拦截 @must_use 资源漏关；(c) for 循环基于标准 Iterator Trait 区分只读 iter() / 可变 iter\_mut() / 消费 into\_iter() 与 for try；(d) 明确 v0.1 目标平台分级：Tier-1 生产一等目标 Linux x86\_64/aarch64、Tier-2 开发机一等目标 macOS aarch64、Tier-3 Windows x86\_64 延后至 v0.2（v0.1 仅保持标准库接口跨平台中立）。关联 GitHub Issue [\#8](https://github.com/kova-pl/kova/issues/8)、[\#9](https://github.com/kova-pl/kova/issues/9)、[\#33](https://github.com/kova-pl/kova/issues/33) 与 [\#34](https://github.com/kova-pl/kova/issues/34)。
+* **底层内存分配器、密码学底座、零反射 JSON/SQL 与云原生可观测性基线（2026-11-25 确认）**：（21）(a) 确立 std.alloc 底层字节/页分配器（Allocator 支持 try\_resize 原地扩缩容，64KB 对齐 ChunkPool 支持 MADV\_FREE 水位懒回收与收尾超时 freeze\_chunk 页冻结）与上层 std.mem 正交分层，默认静态内嵌 mimalloc（mi\_heap\_t 隔离堆）并提供 FaultInjectAllocator 支撑 OOM 恢复单测（[Issue \#29](https://github.com/kova-pl/kova/issues/29)）；(b) std.encoding.json 明确摒弃 serde 通用 Visitor 与 Content 堆缓冲树，采用具体 JsonReader/JsonWriter + mark/rewind 零缓冲两遍扫描、强类型 @json(...)、内置三态 Patch[T] 与挂靠请求 ArenaMgr 的 O(1) 销毁 JsonValue（[Issue \#30](https://github.com/kova-pl/kova/issues/30)）；(c) std.net 引入独立 context.net 槽位（OsNet/SimNet/DeniedNet）、TcpStream.split 栈借用双工拆分与纯 Kova 异步 DNS / TLS 1.3 状态机，底层密码学算子与 X.509 静态内嵌 FIPS 140-3 认证的 AWS-LC 与轻量 BLAKE3，配防泄漏清零护栏 SecretBytes（[Issue \#31](https://github.com/kova-pl/kova/issues/31)、[\#34](https://github.com/kova-pl/kova/issues/34)）；(d) std.sql 采用零堆 @view SqlTemplate 防注入模板、基于 std.meta 的 FromRow 编译期派生、流式游标 query\_stream 及取消/异常协议帧不明时的 Tainted 物理连接销毁逐出（[Issue \#32](https://github.com/kova-pl/kova/issues/32)）；(e) std.obs 统一 context.trace、编译器内建 with (trace: span) 作用域守卫（出块自动插桩 span.end）、零装箱短路 log"..."、每核分片 OpenMetrics 与常驻环形飞行记录仪 jfr（[Issue \#35](https://github.com/kova-pl/kova/issues/35)）。
 * **语言内核类型系统与借用/ABI 闭环补全基线（2026-11-25 确认）**：（23）(a) 确立跨函数返回 `@view` 或包含该类型的值触发 `E0712`，裸切片的 `@borrow` 来源契约单独处理；(b) 确立高阶函数类型三档调用契约 `fn(A) -> B <: fn mut(A) -> B <: fn move(A) -> B` 与统一 16 字节胖指针 ABI（Option 享 code\_ptr \== 0 空位压缩，C 回调专用 8 字节 `extern "C" fn`）；(c) 确立受限常量泛型 \[T, const N: usize\] 与定长数组 \[N\]T（标量常量参数、禁类型级算术依赖表达式、融入共享泛型 TypeMetadata）；(d) 确立封闭标准运算符 Trait（std.ops 算术/位运算与 Index/IndexMut，禁自定义符号与隐式 Deref）及 as / From / TryFrom 三层显式转换分工；(e) 引入 std.core.Frozen[T]（8 字节非空 ARC 盒装，计入创建点 context.budget 且独立于局部 ArenaMgr）完备支持递归不可变 ADT；(f) 冻结错误联合字典序紧凑判别式 ABI、类型/变体双层穷尽 match 以及 AnyError 的 SSO/ARC 跨请求池安全存储；(g) 明确 Atomic[T] 1–8 字节标量约束、unsafe impl Send / Share 绑定 .unsafe 能力审计，以及 Handle[T] 作为库级 8 字节非零代际索引值类型的边界。
-* **编译器渐进式自举切分基线（2026-11-25 确认）**：（22）确立以确定性序列化 Kovar IR（.kir / C ABI）作为首版自举切分边界：Stage-1 用纯 Kovar 重写前端、Sema 与 Kovar IR Lowering，静态链接复用 C++ libkeel\_backend.a（TirAnalyzer + LLVM 23 + 内嵌 lldELF）与 C 运行时，执行 Stage-2 \== Stage-3 双重固定点门禁（[Issue \#33](https://github.com/jihuayu/keel/issues/33)）。
+* **编译器渐进式自举切分基线（2026-11-25 确认）**：（22）确立以确定性序列化 Kova IR（.kir / C ABI）作为首版自举切分边界：Stage-1 用纯 Kova 重写前端、Sema 与 Kova IR Lowering，静态链接复用 C++ libkeel\_backend.a（TirAnalyzer + LLVM 23 + 内嵌 lldELF）与 C 运行时，执行 Stage-2 \== Stage-3 双重固定点门禁（[Issue \#33](https://github.com/kova-pl/kova/issues/33)）。
 * **v1.0 世界分级模态内核最终架构收敛基线（2026-11-27 锁定，完整权威规范见 [`docs/design/v1-modal-kernel.md`](design/v1-modal-kernel.md)）**：（24）确立 **AI Coding Agent 为默认第一代码作者** 并冻结七条黄金法则 **R1–R7** 与砍除清单：(a) **R1–R2 封装孤岛与三点引用格**：原始 `ref` 仅存于词法 `m.with_mut` / `m.with_ref` 内（返回 `R: ModeCrossing`），块内允许协程 I/O 挂起与跨核迁移（`LocalMut: Send + !Sync`）；`ref mut T <: ref T`、`ref frozen T <: ref T`，普通 `ref T` 禁止存入堆字段；嵌套 `inner.with_mut` 将外层降级为 `TempRo`，持久跨岛边走 `m.import(&frozen_cfg)` 无环 DAG 岛级 `Arc[FrozenIsland]`；(b) **R3 0%-RC 字符串与冷 Slab `AnyError`**：`String`/`Bytes` 统一为 24B German 布局（SSO `<= 23B` | `STATIC_LITERAL` | `ISLAND_PTR`，0% RC）；`AnyError` 为分离式不可变移动专用冷 Slab 包（`ModeCrossing`）；跨临时池带出 DTO 显式调用 `scratch.evacuate(dto)`；(c) **R4 纯 8B `ref` 与 `SlotMap` 拆分**：彻底删除正常路径的 64KB Chunk 代际检查与隐式 `RefCell`（调试走 `--sanitize=mem`）；复用池强制走 `SlotMap[Tag, T]` + 8B `Handle[Tag]`；`enum` `match` 拷贝析出、`Vec`/`Map` 禁裸内部指针并配 32 位 `version` + `iter_pin`、标准库底层提供 `UnsafeCell[T]`；(d) **R5 静默期可选单岛微 GC 与 `task.scope` `adopt`**：`LocalGcMgr` 仅在静默点从 `island.root` 精确非移动清扫（0 栈图/0 写屏障/0 安全点）；`task.scope` 父岛为 `TempRo`，子 `ArenaIsland` 通过 `adopt(move child)` O(chunks) 拼接归并；(e) **R6 `using` / `errdefer`、`cleanup_top`、`io_uring` 与 `@effects_of`**：引入移动撤防 `using` 与失败回滚 `errdefer`；以纤程侵入式栈链 `cleanup_top` + 用户态寄存器恢复替代 `siglongjmp`（保留 `NoUnwind` 与 `< 1s` 构建）；`with` 采用 16B 栈上证据帧；`io_uring` 强制 `move` `@unique IoBuf` -> `@unique InFlightIo` + 孤儿 CQE 回收表；高阶效应多态采用头部 `@effects_of(f)`；(f) **R7 崩溃净洁 `isolate`、粘滞取消与统一 `Context` 槽位**：砍除 `ErrorManager.on_err`，收敛为 `@no_suspend fn decide` + 强类型 `TrapKind` + `[8]usize` PC 快照 + 类型透明 `with (err)` + 崩溃净洁 `std.err.isolate[T: ModeCrossing]`；粘滞电平触发取消 + `with_cancel_shield`；统一 `DomainSlot` / `ScopedSlot`（含 `BudgetLedger`、`net.allow_egress` 与逃逸闭包 `AttenuationCap`）；(g) **砍除清单、Spring AOP 替代与 P0 底座**：正式砍除默认 VWT 共享泛型字典（改为定义点受检 `[T: Trait]` + Typed HIR 单态化 + CAS）、`gen fn`/`yield`、假 `@derive(copy_from)`、核心层 `@unroll`/`@simd`/`@prefetch`/`@multiversion`；拆分 `.bmeta`（纯头部契约）与 `.sema.json`（体推导遥测），限定 `std.meta.fields` 仅反射 `pub` 字段；明确拒绝 Spring 式隐式 AOP 与运行期代理，采用「`with` + Tier 3 `@annotation` 外层路由包装 + `@effects_of` 显式组合子」三层替代；**P0 首要工程任务为在 `stage1/` 建立真正 Typed HIR 与语义 CFG**。
 
-下列资料用于说明设计来源与核查具体机制；Kovar 的语义、API 和实现路线仍以本文的明确约束与待决项为准，不能把其他系统的保证直接移植为本语言的保证。
+下列资料用于说明设计来源与核查具体机制；Kova 的语义、API 和实现路线仍以本文的明确约束与待决项为准，不能把其他系统的保证直接移植为本语言的保证。
 \[1\] [Vercel UI SDK：原语定义与契约检查](https://ui-sdk.dev/docs/core/kernel/define-a-primitive)。借鉴声明约束和行为组合的组织方式。
 \[2\] [Vercel UI SDK：测试与模式检查](https://ui-sdk.dev/docs/core/testing)。区分静态约束、运行结果检查和完整正确性保证。
 \[3\] [Vercel UI SDK：连接 Agent](https://ui-sdk.dev/docs/agents/connect-an-agent)。借鉴通过真实语义接口观察和执行，而不是猜测内部结构。
 \[4\] [Vercel UI SDK：与 Agent 构建](https://ui-sdk.dev/docs/agents/build-with-an-agent)。借鉴按项目实际版本获取文档与按需查询。
-\[5\] [Swift ABI：Type Metadata](https://github.com/swiftlang/swift/blob/main/docs/ABI/TypeMetadata.rst)。供类型元数据与值操作设计参考；不表示 Kovar 必须采用相同布局。
+\[5\] [Swift ABI：Type Metadata](https://github.com/swiftlang/swift/blob/main/docs/ABI/TypeMetadata.rst)。供类型元数据与值操作设计参考；不表示 Kova 必须采用相同布局。
 \[6\] [Rust Compiler Development Guide：增量编译](https://rustc-dev-guide.rust-lang.org/queries/incremental-compilation-in-detail.html)。供依赖验证与缓存失效设计参考。
 \[7\] [FoundationDB：Engineering](https://apple.github.io/foundationdb/engineering.html)。供受控调度与确定性仿真方法参考。
 \[8\] [Linux RCU：设计要求](https://cdn.kernel.org/doc/html/latest/RCU/Design/Requirements/Requirements.html)。供读侧保护、静止状态与延迟回收边界参考。
@@ -849,12 +849,12 @@ comptime 与派生代码保留来源映射：原始类型、字段、注解、�
 \[17\] [RFC 9293：TCP](https://www.rfc-editor.org/rfc/rfc9293.html)。用于核查有序字节流、分段与包层故障的边界。
 \[18\] [RFC 768：UDP](https://www.rfc-editor.org/rfc/rfc768.html)。用于核查数据报边界、交付及重复保护的限制。
 \[19\] [Linux man-pages：fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html)。用于核查文件与目录持久化的区别；其他目标按所选模型分别规定。
-\[20\] [Rust std::option：Representation](https://doc.rust-lang.org/std/option/#representation)。借鉴逐类型、带条件的表示保证；不直接推定 Kovar 的 Handle 或 dyn Trait 布局。
+\[20\] [Rust std::option：Representation](https://doc.rust-lang.org/std/option/#representation)。借鉴逐类型、带条件的表示保证；不直接推定 Kova 的 Handle 或 dyn Trait 布局。
 \[21\] [Rust std::alloc::handle\_alloc\_error](https://doc.rust-lang.org/beta/std/alloc/fn.handle_alloc_error.html)。供默认无错分配表面、OOM 进程中止与显式可失败分配 API 的分工边界参考。
 \[22\] [Rust Reference：Numeric types](https://doc.rust-lang.org/reference/types/numeric.html)。供固定位宽整数与 IEEE 754-2008 binary32/binary64 浮点类型规范参考。
-\[23\] [The Rust Programming Language：Data Types（Integer Overflow）](https://doc.rust-lang.org/book/ch03-02-data-types.html)。供显式 wrapping\_\* / checked\_\* / overflowing\_\* / saturating\_\* 算术方法族设计参考（Kovar 在全模式统一溢出 trap 以保持 Debug 原生轨道与 Release AOT 语义一致）。
+\[23\] [The Rust Programming Language：Data Types（Integer Overflow）](https://doc.rust-lang.org/book/ch03-02-data-types.html)。供显式 wrapping\_\* / checked\_\* / overflowing\_\* / saturating\_\* 算术方法族设计参考（Kova 在全模式统一溢出 trap 以保持 Debug 原生轨道与 Release AOT 语义一致）。
 
-## 附录 A：Kovar 核心语法与工程示例
+## 附录 A：Kova 核心语法与工程示例
 
 本附录使用 v0.4.2 目标语法。业务服务、运行器参数和测试数据用于说明机制，示例依赖按各节契约补齐。
 
@@ -976,7 +976,7 @@ struct HeaderView {
 
 ### A.3 结构化错误联合（`Result[T, E]`）、消费硬规则与 `using let` / `defer` / `errdefer`
 
-```keel
+```kova
 enum OrderErr { Expired, InsufficientBalance }
 enum DbErr { Timeout, Deadlock }
 
@@ -1166,10 +1166,10 @@ fn write_borrowed(w: dyn Writer, data: []u8) -> Result[void, IoErr] { ... }     
 fn register_chain(mut chain: List[own dyn Middleware], move m: own dyn Middleware) -> void { ... }
 ```
 
-### A.7 声明式构建图（build.keel）、文档注释与诊断属性
+### A.7 声明式构建图（build.kova）、文档注释与诊断属性
 
 ```
-// --- build.keel：受限构建求值器中构造 Step DAG，LazyPath 显式连接输入输出 ---
+// --- build.kova：受限构建求值器中构造 Step DAG，LazyPath 显式连接输入输出 ---
 package build
 
 import std.build.{Build, LazyPath}
@@ -1182,13 +1182,13 @@ pub fn build(mut b: Build) -> void {
     let mut opts = b.add_options()
     opts.add("enable_metrics", enable_metrics)
 
-    // 纯 Kovar 代码生成器作为 host 目标构建并在受控 BuildDomain 能力白名单下运行，输入输出由 LazyPath 追踪
-    let gen_tool = b.add_exe(name: "proto-gen", root: b.path("tools/proto_gen.keel"), target: b.host)
+    // 纯 Kova 代码生成器作为 host 目标构建并在受控 BuildDomain 能力白名单下运行，输入输出由 LazyPath 追踪
+    let gen_tool = b.add_exe(name: "proto-gen", root: b.path("tools/proto_gen.kova"), target: b.host)
     let mut gen_step = b.add_run_artifact(gen_tool)
     gen_step.add_file_arg(b.path("api/order_v1.proto"))
-    let rpc_src: LazyPath = gen_step.add_output_file("order_v1.pb.keel")
+    let rpc_src: LazyPath = gen_step.add_output_file("order_v1.pb.kova")
 
-    let mut srv = b.add_exe(name: "order-gateway", root: b.path("src/main.keel"), target: target, optimize: optimize)
+    let mut srv = b.add_exe(name: "order-gateway", root: b.path("src/main.kova"), target: target, optimize: optimize)
     srv.add_options("build_cfg", opts)
     srv.add_generated_module("order_pb", rpc_src)
     srv.add_dep("pg", b.dependency("pg_wire"))
@@ -1201,7 +1201,7 @@ pub fn build(mut b: Build) -> void {
 
 /// 锁守卫；调用方应遵守 [LockGuard] 的持有与释放契约。
 ///
-/// ```keel,no_run
+/// ```kova,no_run
 /// # import order.service.LockGuard
 /// // 只检查接口形状：只读借用不转移清理责任，也不验证实际加锁和释放。
 /// fn inspect_guard(guard: LockGuard) -> void {
@@ -1303,7 +1303,7 @@ fn idempotent_settlement(mut u: sim.Universe) -> Result[void, AnyError] {
 
 ### A.9 核心管理与撤离标准 Trait 契约（v1.0 对齐签名）
 
-```keel
+```kova
 // 1. 内存托管核心契约（R1–R5）：v1.0 已移除 MemManager.validate，正常 8B ref 零运行期代际检查
 pub struct Layout { pub size: usize, pub align: usize }
 
