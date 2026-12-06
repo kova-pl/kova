@@ -2,7 +2,8 @@
 
 Bounded, chunk-oriented adapters over the repository's Deflate and gzip
 codecs. Sources use the `*.keel` extension for the active bootstrap toolchain;
-the package contract is written for Kovar `*.kova` sources.
+the package contract is written in [Kova](https://github.com/kova-pl/kova)
+`*.kova` sources.
 
 The adapters are split into two packages:
 
@@ -18,7 +19,7 @@ single compression import while exposing the same `BoundedError` and
 
 ## Deflate
 
-```kovar
+```kova
 import std.compress.bounded_stream.deflate_stream.{
     BoundedError, BoundedLimits, DeflateReader, DeflateWriter,
 }
@@ -43,7 +44,7 @@ The actual expansion is delegated to `std.compress.deflate.decode`.
 
 ## Gzip
 
-```kovar
+```kova
 import std.compress.bounded_stream.gzip_stream.{
     BoundedError, BoundedLimits, GzipMemberPolicy, GzipReader, GzipWriter,
 }
