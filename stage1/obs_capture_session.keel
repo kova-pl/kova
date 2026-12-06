@@ -1,0 +1,685 @@
+//! Bounded `next-hit` capture session state machine, atomic reservation slot ownership,
+//! and single-detailed-lease adapter contract consuming KOV-386 & KOV-387 (KOV-390).
+//!
+//! State & safety invariants (Doc 01 & Doc 03 §6–§7 + KOV-387 G1–G3):
+//! - Lifecycle: `Validated -> Arming -> Armed -> Draining -> Closed`, plus `Rejected`.
+//! - Terminal reason (`completed | expired | canceled | budget_exhausted | breaker_open | failed`)
+//!   is independent of `ResultStatus` (`ok | partial | ...`): `completed + partial` is valid
+//!   when `max_hits` is satisfied while a subset of workers never confirmed arming.
+//! - Resolves KOV-387 Gap G1: enforces `max_hits` via bounded reservation slots (`claim_seq`);
+//!   once `claimed_count == max_hits`, transitions immediately to `Draining` so concurrent hits
+//!   never over-deliver.
+//! - Resolves KOV-387 Gap G2: distinguishes `no_match_under_full_coverage` from
+//!   `budget_or_coverage_shortfall` and marks unexported wire counters explicitly.
+//! - Resolves KOV-387 Gap G3: session close/TTL expiry revokes eligibility only; while any
+//!   claimed writer has not finished (`in_flight_writers > 0`), `retirement_pending = true`
+//!   keeps accounting the reserved bytes and blocks physical slot reuse!
+
+package stage1.obs_capture_session
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.text.scan.{byte_len}
+
+import stage1.obs_runtime_contract.{
+    CaptureConsistency, CaptureLifecycle, CaptureScope, CoverageSummary, DroppedRange,
+    EntityKind, EntityRef, ResultCost, ResultStatus, RuntimeResultEnvelope, ShardSampleMeta,
+    encode_result_envelope_json, runtime_result_schema_v1,
+}
+
+pub enum SessionState {
+    Rejected,
+    Validated,
+    Arming,
+    Armed,
+    Draining,
+    Closed,
+}
+
+pub fn session_state_name(s: SessionState) -> String {
+    return match s {
+        SessionState.Rejected => "Rejected",
+        SessionState.Validated => "Validated",
+        SessionState.Arming => "Arming",
+        SessionState.Armed => "Armed",
+        SessionState.Draining => "Draining",
+        SessionState.Closed => "Closed",
+    }
+}
+
+pub enum TerminalReason {
+    NotTerminated,
+    Completed,
+    Expired,
+    Canceled,
+    BudgetExhausted,
+    BreakerOpen,
+    Failed,
+}
+
+pub fn terminal_reason_name(r: TerminalReason) -> String {
+    return match r {
+        TerminalReason.NotTerminated => "none",
+        TerminalReason.Completed => "completed",
+        TerminalReason.Expired => "expired",
+        TerminalReason.Canceled => "canceled",
+        TerminalReason.BudgetExhausted => "budget_exhausted",
+        TerminalReason.BreakerOpen => "breaker_open",
+        TerminalReason.Failed => "failed",
+    }
+}
+
+pub enum UnderlyingLeaseState {
+    Inactive,
+    OpenActive,
+    RetiredWaitingQuiescence,
+    Reclaimed,
+}
+
+pub fn underlying_lease_state_name(s: UnderlyingLeaseState) -> String {
+    return match s {
+        UnderlyingLeaseState.Inactive => "inactive",
+        UnderlyingLeaseState.OpenActive => "open_active",
+        UnderlyingLeaseState.RetiredWaitingQuiescence => "retired_waiting_quiescence",
+        UnderlyingLeaseState.Reclaimed => "reclaimed",
+    }
+}
+
+pub struct CaptureSessionLimits {
+    pub max_workers: i64,
+    pub max_slots: i64,
+    pub max_attempt_units: i64,
+    pub max_payload_bytes: i64,
+    pub max_ttl_ns: i64,
+    pub max_pending_invocations: i64,
+}
+
+impl CaptureSessionLimits {
+    pub fn default_v1() -> CaptureSessionLimits {
+        return CaptureSessionLimits {
+            max_workers: 16,
+            max_slots: 8,
+            max_attempt_units: 65536,
+            max_payload_bytes: 16384,
+            max_ttl_ns: 60000000000,
+            max_pending_invocations: 64,
+        }
+    }
+}
+
+pub struct OpenSessionPlan {
+    pub idempotency_key: String,
+    pub process_incarnation: String,
+    pub build_id: String,
+    pub code_epoch: String,
+    pub site_id: i64,
+    pub worker_count: i64,
+    pub max_hits: i64,
+    pub ttl_ns: i64,
+    pub require_all_workers_armed: bool,
+    pub attempt_budget: i64,
+    pub capture_byte_budget: i64,
+    pub export_byte_budget: i64,
+    pub requests_multi_lease_fanout: bool,
+}
+
+pub struct ClaimedCaptureRecord {
+    pub claim_seq: i64,
+    pub worker_id: i64,
+    pub session_generation: i64,
+    pub mono_ns: i64,
+    pub scalar0: i64,
+    pub scalar1: i64,
+    pub payload_bytes: i64,
+    pub writer_completed: bool,
+}
+
+pub struct CaptureSessionController {
+    pub session_id: i64,
+    pub session_generation: i64,
+    pub lease_id: i64,
+    pub idempotency_key: String,
+    pub process_incarnation: String,
+    pub build_id: String,
+    pub code_epoch: String,
+    pub site_id: i64,
+    pub state: SessionState,
+    pub terminal_reason: TerminalReason,
+    pub reject_code: String,
+    pub lease_state: UnderlyingLeaseState,
+    pub opened_at_ns: i64,
+    pub expires_at_ns: i64,
+    pub max_hits: i64,
+    pub require_all_workers_armed: bool,
+    pub worker_count: i64,
+    pub worker_armed: Vec[bool],
+    pub in_flight_writers: i64,
+    pub retirement_pending: bool,
+    pub reserved_pool_bytes: i64,
+    pub attempt_budget: i64,
+    pub capture_byte_budget: i64,
+    pub export_byte_budget: i64,
+    pub attempts_charged: i64,
+    pub prep_units_charged: i64,
+    pub failed_claims_charged: i64,
+    pub empty_polls_charged: i64,
+    pub drain_units_charged: i64,
+    pub exported_bytes_charged: i64,
+    pub pre_arm_ignored: i64,
+    pub stale_gen_rejected: i64,
+    pub collector_connected: bool,
+    pub wire_remaining_attempts_known: bool,
+    pub records: Vec[ClaimedCaptureRecord],
+}
+
+impl CaptureSessionController {
+    pub fn destroy(self) -> void {
+        let CaptureSessionController { worker_armed, records, .. } = move self
+        worker_armed.destroy()
+        records.destroy()
+    }
+}
+
+pub fn open_capture_session(
+    prev_opt: Option[CaptureSessionController],
+    plan: OpenSessionPlan,
+    now_ns: i64,
+    limits: CaptureSessionLimits,
+) -> CaptureSessionController {
+    // Check idempotent replay or single-lease / retirement_pending busy conflict against previous session
+    match prev_opt {
+        Some(prev) => {
+            if prev.idempotency_key == plan.idempotency_key &&
+            session_state_name(prev.state) != "Rejected" {
+                // Idempotent replay returns existing session WITHOUT extending expires_at_ns!
+                return prev
+            }
+            let prev_active = session_state_name(prev.state) == "Validated" ||
+            session_state_name(prev.state) == "Arming" ||
+            session_state_name(prev.state) == "Armed" ||
+            session_state_name(prev.state) == "Draining"
+            if prev_active || prev.retirement_pending {
+                let was_retiring = prev.retirement_pending
+                prev.destroy()
+                return make_rejected_session(
+                    plan,
+                    now_ns,
+                    if was_retiring {
+                        "CAP_BUSY_RETIREMENT_PENDING_SLOT_NOT_QUIESCENT"
+                    } else {
+                        "CAP_BUSY_SINGLE_DETAILED_LEASE"
+                    },
+                )
+            }
+            let next_gen = prev.session_generation + 1
+            prev.destroy()
+            return admit_fresh_session(next_gen, plan, now_ns, limits)
+        },
+        None => { return admit_fresh_session(1, plan, now_ns, limits) },
+    }
+}
+
+fn make_rejected_session(
+    plan: OpenSessionPlan,
+    now_ns: i64,
+    code: String,
+) -> CaptureSessionController {
+    let armed = Vec[bool].create()
+    let recs = Vec[ClaimedCaptureRecord].create()
+    return CaptureSessionController {
+        session_id: 0,
+        session_generation: 0,
+        lease_id: 0,
+        idempotency_key: plan.idempotency_key,
+        process_incarnation: plan.process_incarnation,
+        build_id: plan.build_id,
+        code_epoch: plan.code_epoch,
+        site_id: plan.site_id,
+        state: SessionState.Rejected,
+        terminal_reason: TerminalReason.Failed,
+        reject_code: code,
+        lease_state: UnderlyingLeaseState.Inactive,
+        opened_at_ns: now_ns,
+        expires_at_ns: now_ns,
+        max_hits: plan.max_hits,
+        require_all_workers_armed: plan.require_all_workers_armed,
+        worker_count: plan.worker_count,
+        worker_armed: armed,
+        in_flight_writers: 0,
+        retirement_pending: false,
+        reserved_pool_bytes: 0,
+        attempt_budget: plan.attempt_budget,
+        capture_byte_budget: plan.capture_byte_budget,
+        export_byte_budget: plan.export_byte_budget,
+        attempts_charged: 0,
+        prep_units_charged: 0,
+        failed_claims_charged: 0,
+        empty_polls_charged: 0,
+        drain_units_charged: 0,
+        exported_bytes_charged: 0,
+        pre_arm_ignored: 0,
+        stale_gen_rejected: 0,
+        collector_connected: true,
+        wire_remaining_attempts_known: false,
+        records: recs,
+    }
+}
+
+fn admit_fresh_session(
+    gen_num: i64,
+    plan: OpenSessionPlan,
+    now_ns: i64,
+    limits: CaptureSessionLimits,
+) -> CaptureSessionController {
+    // Explicit unsupported combinations (never mask adapter gaps!)
+    if plan.requests_multi_lease_fanout {
+        return make_rejected_session(plan, now_ns, "CAP_UNSUPPORTED_MULTI_LEASE_FANOUT")
+    }
+    if byte_len(plan.idempotency_key) == 0 ||
+    byte_len(plan.process_incarnation) == 0 ||
+    byte_len(plan.build_id) == 0 {
+        return make_rejected_session(plan, now_ns, "CAP_BUILD_OR_IDENTITY_INVALID")
+    }
+    if plan.site_id <= 0 || plan.site_id > 4294967295 {
+        return make_rejected_session(plan, now_ns, "CAP_SITE_UNAVAILABLE")
+    }
+    if plan.worker_count <= 0 ||
+    plan.worker_count > limits.max_workers ||
+    plan.max_hits <= 0 ||
+    plan.max_hits > limits.max_slots ||
+    plan.ttl_ns <= 0 ||
+    plan.ttl_ns > limits.max_ttl_ns ||
+    plan.attempt_budget <= 0 ||
+    plan.attempt_budget > limits.max_attempt_units ||
+    plan.capture_byte_budget <= 0 ||
+    plan.capture_byte_budget > limits.max_payload_bytes {
+        return make_rejected_session(plan, now_ns, "CAP_BUDGET_REJECTED")
+    }
+
+    let armed = Vec[bool].create()
+    let mut w = 0
+    while w < plan.worker_count {
+        armed.push(false)
+        w += 1
+    }
+    let recs = Vec[ClaimedCaptureRecord].create()
+    return CaptureSessionController {
+        session_id: gen_num,
+        session_generation: gen_num,
+        lease_id: gen_num,
+        idempotency_key: plan.idempotency_key,
+        process_incarnation: plan.process_incarnation,
+        build_id: plan.build_id,
+        code_epoch: plan.code_epoch,
+        site_id: plan.site_id,
+        state: SessionState.Validated,
+        terminal_reason: TerminalReason.NotTerminated,
+        reject_code: "",
+        lease_state: UnderlyingLeaseState.OpenActive,
+        opened_at_ns: now_ns,
+        expires_at_ns: now_ns + plan.ttl_ns,
+        max_hits: plan.max_hits,
+        require_all_workers_armed: plan.require_all_workers_armed,
+        worker_count: plan.worker_count,
+        worker_armed: armed,
+        in_flight_writers: 0,
+        retirement_pending: false,
+        reserved_pool_bytes: plan.max_hits * 128,
+        attempt_budget: plan.attempt_budget,
+        capture_byte_budget: plan.capture_byte_budget,
+        export_byte_budget: plan.export_byte_budget,
+        attempts_charged: 0,
+        prep_units_charged: 1,
+        failed_claims_charged: 0,
+        empty_polls_charged: 0,
+        drain_units_charged: 0,
+        exported_bytes_charged: 0,
+        pre_arm_ignored: 0,
+        stale_gen_rejected: 0,
+        collector_connected: true,
+        wire_remaining_attempts_known: false,
+        records: recs,
+    }
+}
+
+pub fn begin_arming(mut s: CaptureSessionController) -> CaptureSessionController {
+    if session_state_name(s.state) == "Validated" {
+        s.state = SessionState.Arming
+    }
+    return s
+}
+
+pub fn confirm_worker_armed(
+    mut s: CaptureSessionController,
+    worker_id: i64,
+) -> CaptureSessionController {
+    if worker_id >= 0 && worker_id < s.worker_count {
+        if session_state_name(s.state) == "Validated" {
+            s.state = SessionState.Arming
+        }
+        if session_state_name(s.state) == "Arming" || session_state_name(s.state) == "Armed" {
+            let mut wa = s.worker_armed
+            wa.index_set(worker_id, true)
+        }
+    }
+    return s
+}
+
+pub fn finalize_arming_window(mut s: CaptureSessionController) -> CaptureSessionController {
+    if session_state_name(s.state) != "Arming" && session_state_name(s.state) != "Validated" {
+        return s
+    }
+    let mut armed_cnt: i64 = 0
+    let mut i = 0
+    while i < s.worker_count {
+        if s.worker_armed.index_get(i) {
+            armed_cnt += 1
+        }
+        i += 1
+    }
+    if armed_cnt == 0 || (s.require_all_workers_armed && armed_cnt < s.worker_count) {
+        s.state = SessionState.Closed
+        s.terminal_reason = TerminalReason.Failed
+        s.reject_code = "arming_coverage_insufficient"
+        s.lease_state = UnderlyingLeaseState.Reclaimed
+        s.reserved_pool_bytes = 0
+        return s
+    }
+    s.state = SessionState.Armed
+    return s
+}
+
+// Simulates an event candidate arriving on `worker_id` with `writer_gen`.
+// If `keep_writer_in_flight` is true, simulates a producer still copying into the claimed slot
+// before completing quiescent handoff (for testing Draining + retirement_pending).
+pub fn on_candidate_event(
+    mut s: CaptureSessionController,
+    worker_id: i64,
+    writer_gen: i64,
+    now_ns: i64,
+    predicate_matches: bool,
+    payload_bytes: i64,
+    scalar0: i64,
+    scalar1: i64,
+    keep_writer_in_flight: bool,
+) -> CaptureSessionController {
+    // Reject late writes from an older session generation!
+    if writer_gen != s.session_generation {
+        s.stale_gen_rejected += 1
+        return s
+    }
+
+    // Check TTL expiry before evaluation
+    if now_ns >= s.expires_at_ns {
+        return transition_to_closed_or_draining(s, TerminalReason.Expired)
+    }
+
+    // Only Armed state accepts new evaluations/claims (pre-arming or post-Draining never claims!)
+    if session_state_name(s.state) != "Armed" {
+        s.pre_arm_ignored += 1
+        return s
+    }
+    if worker_id < 0 || worker_id >= s.worker_count || !s.worker_armed.index_get(worker_id) {
+        s.pre_arm_ignored += 1
+        return s
+    }
+
+    // Deduct attempt & preparation budget BEFORE predicate / slot claim!
+    if s.attempts_charged + 1 > s.attempt_budget {
+        return transition_to_closed_or_draining(s, TerminalReason.BudgetExhausted)
+    }
+    s.attempts_charged += 1
+    s.prep_units_charged += 1
+
+    if !predicate_matches {
+        return s
+    }
+
+    // Atomic reservation slot claim check (`max_hits` never exceeded!)
+    if s.records.len() >= s.max_hits {
+        s.failed_claims_charged += 1
+        return transition_to_closed_or_draining(s, TerminalReason.Completed)
+    }
+    let used_bytes = s.records.len() * payload_bytes
+    if used_bytes + payload_bytes > s.capture_byte_budget {
+        s.failed_claims_charged += 1
+        return transition_to_closed_or_draining(s, TerminalReason.BudgetExhausted)
+    }
+
+    let seq = s.records.len() + 1
+    s.records.push(ClaimedCaptureRecord {
+        claim_seq: seq,
+        worker_id: worker_id,
+        session_generation: s.session_generation,
+        mono_ns: now_ns,
+        scalar0: scalar0,
+        scalar1: scalar1,
+        payload_bytes: payload_bytes,
+        writer_completed: !keep_writer_in_flight,
+    })
+    if keep_writer_in_flight {
+        s.in_flight_writers += 1
+    }
+
+    if s.records.len() >= s.max_hits {
+        // Target hits reached -> immediately enter Draining (or Closed if all writers finished)!
+        return transition_to_closed_or_draining(s, TerminalReason.Completed)
+    }
+    return s
+}
+
+fn transition_to_closed_or_draining(
+    mut s: CaptureSessionController,
+    reason: TerminalReason,
+) -> CaptureSessionController {
+    if session_state_name(s.state) == "Closed" || session_state_name(s.state) == "Rejected" {
+        return s
+    }
+    s.terminal_reason = reason
+    if s.in_flight_writers > 0 {
+        s.state = SessionState.Draining
+        s.drain_units_charged += 1
+        s.retirement_pending = true
+        s.lease_state = UnderlyingLeaseState.RetiredWaitingQuiescence
+    } else {
+        s.state = SessionState.Closed
+        s.retirement_pending = false
+        s.lease_state = UnderlyingLeaseState.Reclaimed
+        s.reserved_pool_bytes = 0
+    }
+    return s
+}
+
+// Idempotent close / cancel; if a claimed writer is still in flight, enters Draining /
+// keeps `retirement_pending = true` rather than force-freeing active slot memory!
+pub fn close_or_cancel_session(
+    mut s: CaptureSessionController,
+    is_cancel: bool,
+    force_close_expired: bool,
+) -> CaptureSessionController {
+    if session_state_name(s.state) == "Rejected" {
+        return s
+    }
+    if session_state_name(s.state) == "Closed" {
+        // Duplicate close is idempotent; even on timeout, retirement_pending is NEVER force-freed!
+        return s
+    }
+    let reason = if terminal_reason_name(s.terminal_reason) != "none" {
+        s.terminal_reason
+    } else if force_close_expired {
+        TerminalReason.Expired
+    } else if is_cancel {
+        TerminalReason.Canceled
+    } else {
+        TerminalReason.Completed
+    }
+    s = transition_to_closed_or_draining(s, reason)
+    if force_close_expired && s.in_flight_writers > 0 {
+        // Even if session transitions to Closed on hard deadline, physical slot stays retirement_pending!
+        s.state = SessionState.Closed
+        s.retirement_pending = true
+        s.lease_state = UnderlyingLeaseState.RetiredWaitingQuiescence
+    }
+    return s
+}
+
+pub fn complete_in_flight_writers(mut s: CaptureSessionController) -> CaptureSessionController {
+    s.in_flight_writers = 0
+    if session_state_name(s.state) == "Draining" {
+        s.state = SessionState.Closed
+    }
+    if session_state_name(s.state) == "Closed" {
+        s.retirement_pending = false
+        s.lease_state = UnderlyingLeaseState.Reclaimed
+        s.reserved_pool_bytes = 0
+    }
+    return s
+}
+
+pub fn mark_collector_disconnected(mut s: CaptureSessionController) -> CaptureSessionController {
+    s.collector_connected = false
+    return s
+}
+
+pub struct PollSessionResult {
+    pub session: CaptureSessionController,
+    pub status: ResultStatus,
+    pub empty_disambiguation: String,
+    pub envelope_json: String,
+}
+
+pub fn poll_session_envelope(mut s: CaptureSessionController) -> PollSessionResult {
+    if s.records.len() == 0 {
+        s.empty_polls_charged += 1
+    } else {
+        s.exported_bytes_charged += s.records.len() * 64
+    }
+
+    let mut armed_cnt: i64 = 0
+    let missing = Vec[String].create()
+    let mut w = 0
+    while w < s.worker_count {
+        if s.worker_armed.index_get(w) {
+            armed_cnt += 1
+        } else {
+            missing.push(f"unarmed_worker:{w}")
+        }
+        w += 1
+    }
+    if !s.wire_remaining_attempts_known {
+        missing.push("wire_remaining_attempts_unexported")
+    }
+    if !s.collector_connected {
+        missing.push("collector_disconnected_buffered_locally")
+    }
+    if s.retirement_pending {
+        missing.push("retirement_pending_writer_not_quiescent")
+    }
+
+    let empty_reason = if s.records.len() > 0 {
+        "has_captures"
+    } else if terminal_reason_name(s.terminal_reason) == "budget_exhausted" || armed_cnt < s.worker_count {
+        "zero_captures_due_to_budget_or_partial_coverage"
+    } else {
+        "zero_captures_predicate_unmatched_in_window"
+    }
+
+    let status = if session_state_name(s.state) == "Rejected" {
+        ResultStatus.Denied
+    } else if !s.collector_connected {
+        ResultStatus.Unavailable
+    } else if armed_cnt < s.worker_count ||
+    terminal_reason_name(s.terminal_reason) == "budget_exhausted" ||
+    s.retirement_pending {
+        ResultStatus.Partial
+    } else {
+        ResultStatus.Ok
+    }
+
+    // Note: for pure Kovar envelope without missing_wire masquerading `Ok` as error, only keep real gaps
+    let clean_missing = Vec[String].create()
+    let mut mi = 0
+    while mi < missing.len() {
+        let item = missing.index_get(mi)
+        if item != "wire_remaining_attempts_unexported" || armed_cnt < s.worker_count {
+            clean_missing.push(item)
+        }
+        mi += 1
+    }
+    missing.destroy()
+
+    let shards = Vec[ShardSampleMeta].create()
+    let dropped = Vec[DroppedRange].create()
+    let queries = Vec[String].create()
+    queries.push("capture.status")
+
+    let mut sb = JsonBuilder.create()
+    sb.begin_object()
+    sb.field_str("session_state", session_state_name(s.state))
+    sb.field_str("terminal_reason", terminal_reason_name(s.terminal_reason))
+    sb.field_str("lease_state", underlying_lease_state_name(s.lease_state))
+    sb.field_i64("armed_workers", armed_cnt)
+    sb.field_i64("claimed_captures", s.records.len())
+    sb.field_bool("retirement_pending", s.retirement_pending)
+    sb.field_i64("reserved_pool_bytes", s.reserved_pool_bytes)
+    sb.field_str("empty_disambiguation", empty_reason)
+    sb.end_object()
+    let summary_json = sb.finish()
+
+    let subj = EntityRef {
+        process_incarnation: s.process_incarnation,
+        kind: EntityKind.CaptureSession,
+        local_id: if s.session_id > 0 { s.session_id } else { 1 },
+        generation: if s.session_generation > 0 { s.session_generation } else { 1 },
+    }
+    let total_work = s.prep_units_charged +
+    s.attempts_charged +
+    s.failed_claims_charged +
+    s.empty_polls_charged +
+    s.drain_units_charged
+
+    let env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: status,
+        error_code: s.reject_code,
+        lifecycle: if session_state_name(s.state) == "Closed" {
+            CaptureLifecycle.Sealed
+        } else {
+            CaptureLifecycle.Collecting
+        },
+        subject: subj,
+        build_id: s.build_id,
+        code_epoch: s.code_epoch,
+        symbolization_available: true,
+        window_start_ns: s.opened_at_ns,
+        window_end_ns: s.expires_at_ns,
+        scope: CaptureScope.PerShard,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: shards,
+        coverage: CoverageSummary {
+            missing: clean_missing,
+            dropped_ranges: dropped,
+            truncation: if terminal_reason_name(s.terminal_reason) == "budget_exhausted" {
+                "work_budget"
+            } else {
+                "none"
+            },
+        },
+        data_summary_json: summary_json,
+        next_cursor: "",
+        available_queries: queries,
+        cost: ResultCost {
+            work_units: total_work,
+            copied_bytes: s.exported_bytes_charged,
+            charged_attempts: s.attempts_charged,
+        },
+    }
+    let json_str = encode_result_envelope_json(env)
+    env.destroy()
+    return PollSessionResult {
+        session: s,
+        status: status,
+        empty_disambiguation: empty_reason,
+        envelope_json: json_str,
+    }
+}

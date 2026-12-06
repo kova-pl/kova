@@ -19,7 +19,9 @@ pub struct ProducerRingHeader {
     pub collector_online: u32,
     pub write_seq: u64,
     pub committed_seq: u64,
-    pub consumer_read_seq: u64,
+    pub producer_slots_written: u64,
+    pub consumer_slots_read: u64,
+    pub readable_seq_floor: u64,
     pub dropped_ring_full: u64,
     pub dropped_privacy_denied: u64,
     pub collector_offline_events: u64,
@@ -83,7 +85,9 @@ pub fn init_producer_ring_header(
         collector_online: 1 as u32,
         write_seq: 0 as u64,
         committed_seq: 0 as u64,
-        consumer_read_seq: 0 as u64,
+        producer_slots_written: 0 as u64,
+        consumer_slots_read: 0 as u64,
+        readable_seq_floor: 0 as u64,
         dropped_ring_full: 0 as u64,
         dropped_privacy_denied: 0 as u64,
         collector_offline_events: 0 as u64,
@@ -140,7 +144,7 @@ pub fn try_publish_ring_slot(
     }
 
     let cap = next.capacity_slots as u64
-    let occupied = next.write_seq - next.consumer_read_seq
+    let occupied = next.producer_slots_written - next.consumer_slots_read
     let seq = next.write_seq + (1 as u64)
     next.write_seq = seq
 
@@ -166,7 +170,11 @@ pub fn try_publish_ring_slot(
     next.in_gap_run = 0 as u32
     next.committed_seq = seq
     let mask = (next.capacity_slots - (1 as u32)) as u64
-    let slot_idx = ((seq - (1 as u64)) & mask) as u32
+    let slot_idx = (next.producer_slots_written & mask) as u32
+    next.producer_slots_written += 1
+    if occupied == 0 {
+        next.readable_seq_floor = seq
+    }
     return RingPublishResult {
         ring: next,
         admitted: true,
@@ -178,10 +186,13 @@ pub fn try_publish_ring_slot(
 @pure
 @no_alloc
 @no_suspend
-pub fn advance_consumer_cursor(ring: ProducerRingHeader, new_read_seq: u64) -> ProducerRingHeader {
+pub fn advance_consumer_cursor(ring: ProducerRingHeader, slots_read: u64) -> ProducerRingHeader {
     let mut next = ring
-    if new_read_seq > next.consumer_read_seq && new_read_seq <= next.committed_seq {
-        next.consumer_read_seq = new_read_seq
+    if slots_read > next.consumer_slots_read && slots_read <= next.producer_slots_written {
+        // The physical cursor counts admitted slots. Dropped sequence numbers never
+        // occupy backing storage. Readers use the stored event sequence across gaps.
+        next.readable_seq_floor += slots_read - next.consumer_slots_read
+        next.consumer_slots_read = slots_read
     }
     return next
 }
@@ -190,26 +201,9 @@ pub fn advance_consumer_cursor(ring: ProducerRingHeader, new_read_seq: u64) -> P
 @no_alloc
 @no_suspend
 pub fn compute_ring_readable_window(ring: ProducerRingHeader) -> RingReadableWindow {
-    let cap = ring.capacity_slots as u64
-    let floor_seq = if ring.committed_seq > cap {
-        ring.committed_seq - cap + (1 as u64)
-    } else if ring.committed_seq > (0 as u64) {
-        1 as u64
-    } else {
-        0 as u64
-    }
-    let start_seq = if ring.consumer_read_seq + (1 as u64) > floor_seq {
-        ring.consumer_read_seq + (1 as u64)
-    } else {
-        floor_seq
-    }
-    let count = if ring.committed_seq >= start_seq && ring.committed_seq > (0 as u64) {
-        ring.committed_seq - start_seq + (1 as u64)
-    } else {
-        0 as u64
-    }
+    let count = ring.producer_slots_written - ring.consumer_slots_read
     return RingReadableWindow {
-        oldest_seq: if count > (0 as u64) { start_seq } else { 0 as u64 },
+        oldest_seq: if count > (0 as u64) { ring.readable_seq_floor } else { 0 as u64 },
         newest_committed_seq: ring.committed_seq,
         readable_count: count,
         dropped_total: ring.dropped_ring_full,

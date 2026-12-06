@@ -1,0 +1,118 @@
+//! Per-worker lock-free scalar capture ring shard natively closing KOV-387 Gap `G2` (KOV-397).
+//!
+//! Exports exact per-worker `remaining_attempt_units` and `oldest_readable_seq` in every poll
+//! receipt so control-plane consumers deterministically distinguish "condition never occurred"
+//! from "attempt budget exhausted" without blocking business workers.
+
+package rt.obs.capture_ring
+
+@repr(.c)
+pub struct WorkerCaptureShard {
+    pub worker_id: u32,
+    pub capacity_slots: u32,
+    pub write_seq: u64,
+    pub oldest_readable_seq: u64,
+    pub remaining_attempt_units: u64,
+    pub dropped_slots: u64,
+    pub active_read_pins: u32,
+    pub pages_reclaimed: u8,
+    pub reserved0: u8,
+    pub reserved1: u16,
+}
+
+@repr(.c)
+pub struct ShardAttemptOutcome {
+    pub shard: WorkerCaptureShard,
+    pub budget_available: bool,
+    pub slot_written: bool,
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn init_worker_capture_shard(
+    worker_id: u32,
+    capacity_slots: u32,
+    attempt_quota: u64,
+) -> WorkerCaptureShard {
+    return WorkerCaptureShard {
+        worker_id: worker_id,
+        capacity_slots: capacity_slots,
+        write_seq: 0 as u64,
+        oldest_readable_seq: 0 as u64,
+        remaining_attempt_units: attempt_quota,
+        dropped_slots: 0 as u64,
+        active_read_pins: 0 as u32,
+        pages_reclaimed: 0 as u8,
+        reserved0: 0 as u8,
+        reserved1: 0 as u16,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn charge_shard_attempt_and_record(
+    shard: WorkerCaptureShard,
+    predicate_matched: bool,
+    hit_claimed: bool,
+) -> ShardAttemptOutcome {
+    let mut next = shard
+    if next.remaining_attempt_units == (0 as u64) {
+        return ShardAttemptOutcome {
+            shard: next,
+            budget_available: false,
+            slot_written: false,
+        }
+    }
+    next.remaining_attempt_units = next.remaining_attempt_units - (1 as u64)
+    if !predicate_matched || !hit_claimed {
+        return ShardAttemptOutcome {
+            shard: next,
+            budget_available: true,
+            slot_written: false,
+        }
+    }
+    let occupied = if next.oldest_readable_seq == (0 as u64) {
+        0 as u64
+    } else {
+        next.write_seq - next.oldest_readable_seq + (1 as u64)
+    }
+    if occupied >= (next.capacity_slots as u64) {
+        next.dropped_slots = next.dropped_slots + (1 as u64)
+        return ShardAttemptOutcome {
+            shard: next,
+            budget_available: true,
+            slot_written: false,
+        }
+    }
+    next.write_seq = next.write_seq + (1 as u64)
+    if next.oldest_readable_seq == (0 as u64) {
+        next.oldest_readable_seq = 1 as u64
+    }
+    return ShardAttemptOutcome {
+        shard: next,
+        budget_available: true,
+        slot_written: true,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn pin_shard_for_reader(shard: WorkerCaptureShard) -> WorkerCaptureShard {
+    let mut next = shard
+    next.active_read_pins = next.active_read_pins + (1 as u32)
+    return next
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn unpin_shard_for_reader(shard: WorkerCaptureShard) -> WorkerCaptureShard {
+    let mut next = shard
+    if next.active_read_pins > (0 as u32) {
+        next.active_read_pins = next.active_read_pins - (1 as u32)
+    }
+    return next
+}

@@ -1,0 +1,315 @@
+//! Conformance and negative test suite for KOV-393 (`stage1.diagnostics.causal_view`).
+
+package tests.conformance.runtime_diag.causal_view
+
+import std.collections.{Vec}
+
+import stage1.diagnostics.causal_view.{
+    CausalEventInput, CausalRelationKind, CausalViewLimits, PhaseIntervalInput, PhysicalFrame,
+    PhysicalStackSnapshot, TaskPhaseKind, build_causal_view_and_phases,
+}
+import stage1.obs_runtime_contract.{EntityKind, EntityRef, result_status_name}
+
+fn task_ref(id: i64, gen_num: i64) -> EntityRef {
+    return EntityRef {
+        process_incarnation: "inc-causal-1",
+        kind: EntityKind.Task,
+        local_id: id,
+        generation: gen_num,
+    }
+}
+
+@test("cross-worker resume, duplicate wakeup dedup, late cancel completion, and parallel critical path")
+fn test_cross_worker_resume_duplicate_wakeup_dedup_late_cancel_completion_and_parallel_critical_path() {
+    let t_parent = task_ref(1, 1)
+    let t_child_a = task_ref(2, 1)
+    let t_child_b = task_ref(3, 1)
+
+    let events = Vec[CausalEventInput].create()
+    events.push(CausalEventInput {
+        event_id: "e-spawn-a",
+        relation: CausalRelationKind.SpawnedBy,
+        from_entity: t_child_a,
+        to_entity: t_parent,
+        suspend_epoch: 0,
+        worker_id: 0,
+        timestamp_ns: 100,
+        clock_domain: "mono_unix",
+        code_epoch: "epoch-2",
+        span_parent_id: "span-root",
+    })
+    events.push(CausalEventInput {
+        event_id: "e-susp-a",
+        relation: CausalRelationKind.SuspendedAt,
+        from_entity: t_child_a,
+        to_entity: t_child_a,
+        suspend_epoch: 7,
+        worker_id: 0,
+        timestamp_ns: 120,
+        clock_domain: "mono_unix",
+        code_epoch: "epoch-2",
+        span_parent_id: "span-root",
+    })
+    // Resumed on worker 3 (cross-worker resume) + duplicate wakeup on suspend_epoch 7
+    events.push(CausalEventInput {
+        event_id: "e-res-a1",
+        relation: CausalRelationKind.ResumedBy,
+        from_entity: t_parent,
+        to_entity: t_child_a,
+        suspend_epoch: 7,
+        worker_id: 3,
+        timestamp_ns: 200,
+        clock_domain: "mono_unix",
+        code_epoch: "epoch-2",
+        span_parent_id: "span-root",
+    })
+    events.push(CausalEventInput {
+        event_id: "e-res-a1-dup",
+        relation: CausalRelationKind.ResumedBy,
+        from_entity: t_parent,
+        to_entity: t_child_a,
+        suspend_epoch: 7,
+        worker_id: 3,
+        timestamp_ns: 201,
+        clock_domain: "mono_unix",
+        code_epoch: "epoch-2",
+        span_parent_id: "span-root",
+    })
+    // Cancelled child B followed by late join/completion
+    events.push(CausalEventInput {
+        event_id: "e-cancel-b",
+        relation: CausalRelationKind.CancelledBy,
+        from_entity: t_parent,
+        to_entity: t_child_b,
+        suspend_epoch: 0,
+        worker_id: 1,
+        timestamp_ns: 210,
+        clock_domain: "mono_unix",
+        code_epoch: "epoch-2",
+        span_parent_id: "span-root",
+    })
+    events.push(CausalEventInput {
+        event_id: "e-late-join-b",
+        relation: CausalRelationKind.JoinedBy,
+        from_entity: t_child_b,
+        to_entity: t_parent,
+        suspend_epoch: 0,
+        worker_id: 2,
+        timestamp_ns: 240,
+        clock_domain: "mono_unix",
+        code_epoch: "epoch-2",
+        span_parent_id: "span-root",
+    })
+
+    // Parallel sibling waits (80ms and 70ms in same parallel_group_id) must NOT sum to 150ms!
+    let intervals = Vec[PhaseIntervalInput].create()
+    intervals.push(PhaseIntervalInput {
+        interval_id: "iv-serial-run",
+        task: t_parent,
+        phase: TaskPhaseKind.Running,
+        start_ns: 0,
+        end_ns: 20,
+        start_clock_domain: "mono_unix",
+        end_clock_domain: "mono_unix",
+        worker_id: 0,
+        code_epoch: "epoch-2",
+        parallel_group_id: "",
+    })
+    intervals.push(PhaseIntervalInput {
+        interval_id: "iv-par-a",
+        task: t_child_a,
+        phase: TaskPhaseKind.ExternalWait,
+        start_ns: 20,
+        end_ns: 100,
+        start_clock_domain: "mono_unix",
+        end_clock_domain: "mono_unix",
+        worker_id: 0,
+        code_epoch: "epoch-2",
+        parallel_group_id: "fanout-1",
+    })
+    intervals.push(PhaseIntervalInput {
+        interval_id: "iv-par-b",
+        task: t_child_b,
+        phase: TaskPhaseKind.ExternalWait,
+        start_ns: 25,
+        end_ns: 95,
+        start_clock_domain: "mono_unix",
+        end_clock_domain: "mono_unix",
+        worker_id: 1,
+        code_epoch: "epoch-2",
+        parallel_group_id: "fanout-1",
+    })
+
+    let frames = Vec[PhysicalFrame].create()
+    frames.push(PhysicalFrame {
+        symbol: "orders.handle",
+        body_revision: "rev-2",
+        code_epoch: "epoch-2",
+        site_id: 11,
+        inline_unrecoverable_reason: "",
+    })
+    let stk = PhysicalStackSnapshot {
+        task: t_parent,
+        worker_id: 3,
+        captured_at_ns: 240,
+        clock_domain: "mono_unix",
+        frames: frames,
+        truncated: false,
+        truncation_reason: "",
+    }
+
+    let rep = build_causal_view_and_phases(
+        t_parent,
+        "build-8bea5cd6",
+        "epoch-2",
+        events,
+        intervals,
+        Some(stk),
+        0,
+        CausalViewLimits.default_v1(),
+    )
+    events.destroy()
+    intervals.destroy()
+    stk.destroy()
+    defer rep.destroy()
+
+    assert_msg(result_status_name(rep.status) == "ok", "complete aligned causal view is ok")
+    assert_eq(rep.deduplicated_wakeups, 1)
+    assert_msg(rep.accepted_edges.index_get(2).cross_worker_resume, "records cross-worker resume")
+    assert_msg(
+        rep.accepted_edges.index_get(4).late_after_cancel,
+        "records late completion after cancel",
+    )
+    assert_eq(rep.phase_summary.raw_parallel_wait_sum_ns, 150)
+    assert_eq(rep.phase_summary.critical_path_wall_ns, 100)
+    assert_msg(
+        rep.phase_summary.unconditional_critical_path_valid,
+        "no gaps -> critical path valid",
+    )
+}
+
+@test("negative cases: homonym epochs, inline gap, cross-clock/negative duration, cycle, and stale gen")
+fn test_negative_cases_homonym_epochs_inline_gap_cross_clock_negative_duration_cycle_and_stale_gen() {
+    let root = task_ref(10, 3)
+    let stale_root = task_ref(10, 2)
+    let peer = task_ref(20, 1)
+
+    let events = Vec[CausalEventInput].create()
+    events.push(CausalEventInput {
+        event_id: "e-stale",
+        relation: CausalRelationKind.SpawnedBy,
+        from_entity: stale_root,
+        to_entity: peer,
+        suspend_epoch: 0,
+        worker_id: 0,
+        timestamp_ns: 300,
+        clock_domain: "mono_unix",
+        code_epoch: "epoch-2",
+        span_parent_id: "",
+    })
+    events.push(CausalEventInput {
+        event_id: "e-forward",
+        relation: CausalRelationKind.SpawnedBy,
+        from_entity: root,
+        to_entity: peer,
+        suspend_epoch: 0,
+        worker_id: 0,
+        timestamp_ns: 250,
+        clock_domain: "mono_unix",
+        code_epoch: "epoch-2",
+        span_parent_id: "",
+    })
+    // Cycle edge peer -> root
+    events.push(CausalEventInput {
+        event_id: "e-cycle",
+        relation: CausalRelationKind.JoinedBy,
+        from_entity: peer,
+        to_entity: root,
+        suspend_epoch: 0,
+        worker_id: 0,
+        timestamp_ns: 260,
+        clock_domain: "mono_unix",
+        code_epoch: "epoch-2",
+        span_parent_id: "",
+    })
+
+    let intervals = Vec[PhaseIntervalInput].create()
+    intervals.push(PhaseIntervalInput {
+        interval_id: "iv-cross-clock",
+        task: root,
+        phase: TaskPhaseKind.Running,
+        start_ns: 100,
+        end_ns: 200,
+        start_clock_domain: "mono_host_a",
+        end_clock_domain: "mono_host_b",
+        worker_id: 0,
+        code_epoch: "epoch-2",
+        parallel_group_id: "",
+    })
+    intervals.push(PhaseIntervalInput {
+        interval_id: "iv-neg",
+        task: root,
+        phase: TaskPhaseKind.Cleanup,
+        start_ns: 500,
+        end_ns: 400,
+        start_clock_domain: "mono_host_a",
+        end_clock_domain: "mono_host_a",
+        worker_id: 0,
+        code_epoch: "epoch-2",
+        parallel_group_id: "",
+    })
+
+    // Homonym frames across epoch-1 and epoch-2 + missing inline frame + truncated stack
+    let frames = Vec[PhysicalFrame].create()
+    frames.push(PhysicalFrame {
+        symbol: "ui.render_card",
+        body_revision: "rev-1",
+        code_epoch: "epoch-1",
+        site_id: 5,
+        inline_unrecoverable_reason: "",
+    })
+    frames.push(PhysicalFrame {
+        symbol: "ui.render_card",
+        body_revision: "rev-2",
+        code_epoch: "epoch-2",
+        site_id: 8,
+        inline_unrecoverable_reason: "tail_call_elided",
+    })
+    let stk = PhysicalStackSnapshot {
+        task: root,
+        worker_id: 0,
+        captured_at_ns: 300,
+        clock_domain: "mono_host_a",
+        frames: frames,
+        truncated: true,
+        truncation_reason: "stack_depth_budget",
+    }
+
+    let rep = build_causal_view_and_phases(
+        root,
+        "build-8bea5cd6",
+        "epoch-2",
+        events,
+        intervals,
+        Some(stk),
+        2,
+        CausalViewLimits.default_v1(),
+    )
+    events.destroy()
+    intervals.destroy()
+    stk.destroy()
+    defer rep.destroy()
+
+    assert_msg(result_status_name(rep.status) == "partial", "gaps + cycle degrade to partial")
+    assert_eq(rep.rejected_stale_generations, 1)
+    assert_msg(rep.cycle_detected, "cycle input quarantined")
+    assert_msg(rep.out_of_order_detected, "out-of-order timestamps flagged")
+    assert_eq(rep.distinct_epoch_homonyms, 1)
+    assert_eq(rep.inline_mapping_gaps, 1)
+    assert_msg(rep.stack_truncated, "stack truncation preserved")
+    assert_eq(rep.phase_summary.unknown_intervals, 2)
+    assert_msg(
+        !rep.phase_summary.unconditional_critical_path_valid,
+        "graph with gaps cannot claim unconditional critical path",
+    )
+}

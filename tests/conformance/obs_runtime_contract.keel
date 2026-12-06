@@ -1,0 +1,482 @@
+//! Standalone conformance and negative test suite for KOV-386 (`stage1.obs_runtime_contract`).
+
+package tests.conformance.obs_runtime_contract
+
+import std.collections.{Vec}
+import std.text.scan.{byte_len, find_byte_offset}
+
+import stage1.obs_runtime_contract.{
+    AdoptionState, AvailabilityState, BoundQueryCursor,
+    CaptureConsistency, CaptureLifecycle, CaptureScope, ContractParseBudget, CoverageSummary,
+    DroppedRange, EntityKind, EntityRef, EvidenceKind, EvidenceRecord, ImplementationStage,
+    ProviderCapability, ResultCost, ResultStatus,
+    RuntimeResultEnvelope, ShardSampleMeta, VerificationStage, advance_bound_cursor,
+    availability_state_name, build_fixed_baseline_receipt_linux_x64,
+    build_stdlib_provider_matrix, capture_consistency_name, capture_scope_name,
+    contract_reject_code_name, decode_and_verify_capability_header,
+    encode_capability_receipt_json, encode_result_envelope_json, identity_check_name,
+    make_missing_history_or_symbol_envelope, map_provider_op_to_wire_opcode,
+    negotiate_client_contract, result_status_name, validate_capability_receipt,
+    validate_evidence_record,
+    baseline_commit_sha,
+    runtime_result_schema_v1,
+    validate_result_envelope,
+    verify_entity_identity,
+    wire_op_causal_slice,
+    wire_op_drill_down,
+    wire_op_get_manifest,
+    wire_op_overview,
+}
+
+fn sample_task_ref(incarnation: String, id: i64, gen_num: i64) -> EntityRef {
+    return EntityRef {
+        process_incarnation: incarnation,
+        kind: EntityKind.Task,
+        local_id: id,
+        generation: gen_num,
+    }
+}
+
+@test("fixed baseline receipt validates and roundtrips deterministically")
+fn test_fixed_baseline_receipt_validates_and_roundtrips_deterministically() {
+    let budget = ContractParseBudget.default_v1()
+    let r1 = build_fixed_baseline_receipt_linux_x64("inc-20261204-a", "build-8bea5cd6", true)
+    let r2 = build_fixed_baseline_receipt_linux_x64("inc-20261204-a", "build-8bea5cd6", true)
+    defer {
+        r1.destroy()
+        r2.destroy()
+    }
+    let check = validate_capability_receipt(r1, budget)
+    match check {
+        Ok(_) => {},
+        Err(_) => { assert_msg(false, "baseline receipt must pass honesty validation") },
+    }
+
+    let json1 = encode_capability_receipt_json(r1)
+    let json2 = encode_capability_receipt_json(r2)
+    assert_msg(json1 == json2, "identical fixed inputs must emit identical JSON")
+    assert_msg(
+        find_byte_offset(json1, baseline_commit_sha(), 0) != None,
+        "must embed fixed baseline SHA",
+    )
+
+    let decoded = decode_and_verify_capability_header(json1, byte_len(json1), budget)
+    match decoded {
+        Ok(pair) => { assert_msg(
+            pair == "inc-20261204-a:build-8bea5cd6",
+            "decoded identity matches",
+        ) },
+        Err(_) => { assert_msg(false, "baseline JSON header must decode") },
+    }
+}
+
+@test("negative identity checks: wrong build, wrong epoch, restart ID reuse, stale generation")
+fn test_negative_identity_checks_wrong_build_wrong_epoch_restart_id_reuse_stale_generation() {
+    let expected = sample_task_ref("inc-01", 42, 7)
+    let exact = sample_task_ref("inc-01", 42, 7)
+    let restart_reused = sample_task_ref("inc-02", 42, 7)
+    let stale_gen = sample_task_ref("inc-01", 42, 6)
+
+    assert_msg(
+        identity_check_name(verify_entity_identity("b1", "b1", "e1", "e1", expected, exact)) ==
+        "matched",
+        "exact match should succeed",
+    )
+    assert_msg(
+        identity_check_name(verify_entity_identity("b1", "b2", "e1", "e1", expected, exact)) ==
+        "build_mismatch",
+        "wrong build_id must be rejected",
+    )
+    assert_msg(
+        identity_check_name(verify_entity_identity("b1", "b1", "e1", "e2", expected, exact)) ==
+        "epoch_mismatch",
+        "wrong code_epoch must be rejected",
+    )
+    assert_msg(
+        identity_check_name(
+            verify_entity_identity("b1", "b1", "e1", "e1", expected, restart_reused),
+        ) == "incarnation_mismatch",
+        "post-restart short ID reuse must be caught via incarnation",
+    )
+    assert_msg(
+        identity_check_name(verify_entity_identity("b1", "b1", "e1", "e1", expected, stale_gen)) ==
+        "stale_generation",
+        "stale generation must be rejected",
+    )
+}
+
+@test("negative honesty checks: fake available without probe and silent missing masquerade")
+fn test_negative_honesty_checks_fake_available_without_probe_and_silent_missing_masquerade() {
+    let budget = ContractParseBudget.default_v1()
+    let bad_receipt = build_fixed_baseline_receipt_linux_x64("inc-01", "build-1", true)
+    let fake_fields = Vec[String].create()
+    bad_receipt.providers.push(ProviderCapability {
+        kind: "unwired_magic_provider",
+        version: 1,
+        stage: ImplementationStage.DesignOnly,
+        availability: AvailabilityState.Available,
+        adoption: AdoptionState.DefaultEnabled,
+        has_registered_provider: false,
+        has_executable_probe: false,
+        probe_entry: "",
+        reason: "schema_field_only",
+        fields: fake_fields,
+    })
+    let res = validate_capability_receipt(bad_receipt, budget)
+    bad_receipt.destroy()
+    match res {
+        Ok(_) => { assert_msg(false, "available without real provider/probe must fail") },
+        Err(code) => {
+            assert_msg(
+                contract_reject_code_name(code) == "available_requires_provider_and_probe",
+                "must report fake available error",
+            )
+        },
+    }
+
+    let shards = Vec[ShardSampleMeta].create()
+    let missing = Vec[String].create()
+    missing.push("external_completion")
+    let dropped = Vec[DroppedRange].create()
+    let queries = Vec[String].create()
+    let bad_env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: ResultStatus.Ok,
+        error_code: "",
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: sample_task_ref("inc-01", 9, 2),
+        build_id: "build-1",
+        code_epoch: "static-epoch-0",
+        symbolization_available: true,
+        window_start_ns: 100,
+        window_end_ns: 200,
+        scope: CaptureScope.PerShard,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: shards,
+        coverage: CoverageSummary {
+            missing: missing,
+            dropped_ranges: dropped,
+            truncation: "result_budget",
+        },
+        data_summary_json: "{}",
+        next_cursor: "",
+        available_queries: queries,
+        cost: ResultCost { work_units: 10, copied_bytes: 0, charged_attempts: 1 },
+    }
+    let env_res = validate_result_envelope(bad_env, budget)
+    bad_env.destroy()
+    match env_res {
+        Ok(_) => { assert_msg(false, "missing coverage cannot report ok") },
+        Err(code) => {
+            assert_msg(
+                contract_reject_code_name(code) == "missing_or_gap_cannot_report_unqualified_ok",
+                "must reject silent missing masquerade",
+            )
+        },
+    }
+}
+
+@test("scope vs consistency separation and disconnected/unrecorded/missing-symbol envelopes")
+fn test_scope_vs_consistency_separation_and_disconnected_unrecorded_missing_symbol_envelopes() {
+    assert_msg(capture_scope_name(CaptureScope.PerShard) == "per_shard", "per_shard scope")
+    assert_msg(
+        capture_consistency_name(CaptureConsistency.BestEffort) !=
+        capture_consistency_name(CaptureConsistency.EntityConsistent),
+        "scope and consistency are distinct axes",
+    )
+
+    let subj = sample_task_ref("inc-01", 7, 1)
+    let disconnected = make_missing_history_or_symbol_envelope(
+        subj,
+        "build-1",
+        "static-epoch-0",
+        false,
+        false,
+        false,
+        4,
+    )
+    assert_msg(
+        result_status_name(disconnected.status) == "unavailable",
+        "disconnected -> unavailable",
+    )
+    assert_msg(!disconnected.symbolization_available, "no symbolization when disconnected")
+    disconnected.destroy()
+
+    let unrecorded = make_missing_history_or_symbol_envelope(
+        subj,
+        "build-1",
+        "static-epoch-0",
+        true,
+        false,
+        true,
+        5,
+    )
+    assert_msg(result_status_name(unrecorded.status) == "unavailable", "unrecorded -> unavailable")
+    unrecorded.destroy()
+
+    let no_sym = make_missing_history_or_symbol_envelope(
+        subj,
+        "build-1",
+        "static-epoch-0",
+        true,
+        true,
+        false,
+        6,
+    )
+    assert_msg(result_status_name(no_sym.status) == "partial", "missing symbols -> partial raw IDs")
+    assert_msg(!no_sym.symbolization_available, "symbolization disabled without sidecar")
+    let encoded = encode_result_envelope_json(no_sym)
+    assert_msg(
+        find_byte_offset(encoded, "symbols_sidecar", 0) != None,
+        "records missing symbols_sidecar",
+    )
+    no_sym.destroy()
+}
+
+@test("cursor binds window/identity and rejects pagination budget refresh")
+fn test_cursor_binds_window_identity_and_rejects_pagination_budget_refresh() {
+    let subj = sample_task_ref("inc-01", 11, 3)
+    let c0 = BoundQueryCursor {
+        cursor_id: "snap-9:p0",
+        schema: runtime_result_schema_v1(),
+        process_incarnation: "inc-01",
+        build_id: "build-1",
+        snapshot_or_session_id: "snap-9",
+        selector_digest: "sel-tasks",
+        window_start_ns: 1000,
+        window_end_ns: 5000,
+        subject: subj,
+        initial_budget_units: 100,
+        cumulative_spent_units: 40,
+        initial_budget_bytes: 4096,
+        cumulative_spent_bytes: 1024,
+        page_index: 0,
+    }
+
+    let step1 = advance_bound_cursor(
+        c0,
+        "inc-01",
+        "build-1",
+        "snap-9",
+        "sel-tasks",
+        1000,
+        5000,
+        subj,
+        100,
+        4096,
+        35,
+        512,
+    )
+    assert_msg(result_status_name(step1.status) == "ok", "valid page advance succeeds")
+    assert_eq(step1.next_cursor.remaining_units(), 25)
+
+    let cross_win = advance_bound_cursor(
+        step1.next_cursor,
+        "inc-01",
+        "build-1",
+        "snap-9",
+        "sel-tasks",
+        2000,
+        6000,
+        subj,
+        100,
+        4096,
+        10,
+        128,
+    )
+    assert_msg(result_status_name(cross_win.status) == "conflict", "cross-window cursor rejected")
+
+    let refresh_attempt = advance_bound_cursor(
+        step1.next_cursor,
+        "inc-01",
+        "build-1",
+        "snap-9",
+        "sel-tasks",
+        1000,
+        5000,
+        subj,
+        200,
+        4096,
+        10,
+        128,
+    )
+    assert_msg(result_status_name(refresh_attempt.status) == "denied", "budget refresh denied")
+    assert_msg(refresh_attempt.reason == "cursor_budget_refresh_forbidden", "exact reason")
+
+    let mutated_subj = sample_task_ref("inc-01", 11, 4)
+    let gen_changed = advance_bound_cursor(
+        step1.next_cursor,
+        "inc-01",
+        "build-1",
+        "snap-9",
+        "sel-tasks",
+        1000,
+        5000,
+        mutated_subj,
+        100,
+        4096,
+        10,
+        128,
+    )
+    assert_msg(result_status_name(gen_changed.status) == "stale", "generation change returns stale")
+
+    let exhausted = advance_bound_cursor(
+        step1.next_cursor,
+        "inc-01",
+        "build-1",
+        "snap-9",
+        "sel-tasks",
+        1000,
+        5000,
+        subj,
+        100,
+        4096,
+        30,
+        128,
+    )
+    assert_msg(
+        result_status_name(exhausted.status) == "partial",
+        "budget overflow degrades to partial",
+    )
+    assert_eq(exhausted.next_cursor.remaining_units(), 0)
+}
+
+@test("unknown optional fields tolerated, unknown required feature/malformed length/deep nesting rejected")
+fn test_unknown_optional_fields_tolerated_unknown_required_feature_malformed_length_deep_nesting_rejected() {
+    let budget = ContractParseBudget {
+        max_input_bytes: 2048,
+        max_nesting_depth: 5,
+        max_list_items: 8,
+        max_work_units: 4096,
+    }
+
+    let forward_compat_json = "{\"schema\":\"kov.runtime-capabilities.v1\",\"required_features\":[\"entity_ref_v1\"],\"instance\":{\"incarnation\":\"inc-7\",\"build\":\"b-7\",\"future_hint\":123},\"future_optional_block\":{\"alpha\":true}}"
+    let ok_res = decode_and_verify_capability_header(
+        forward_compat_json,
+        byte_len(forward_compat_json),
+        budget,
+    )
+    match ok_res {
+        Ok(_) => {},
+        Err(_) => { assert_msg(false, "unknown optional fields must be tolerated") },
+    }
+
+    let unknown_req_json = "{\"schema\":\"kov.runtime-capabilities.v1\",\"required_features\":[\"arbitrary_heap_walk_v99\"],\"instance\":{\"incarnation\":\"inc-7\",\"build\":\"b-7\"}}"
+    let req_res = decode_and_verify_capability_header(
+        unknown_req_json,
+        byte_len(unknown_req_json),
+        budget,
+    )
+    match req_res {
+        Ok(_) => { assert_msg(false, "unknown required feature must fail") },
+        Err(code) => {
+            assert_msg(
+                contract_reject_code_name(code) == "unknown_required_feature",
+                "must report unknown_required_feature",
+            )
+        },
+    }
+
+    let bad_len_res = decode_and_verify_capability_header(forward_compat_json, 9999, budget)
+    match bad_len_res {
+        Ok(_) => { assert_msg(false, "mismatched declared_len must fail") },
+        Err(code) => {
+            assert_msg(
+                contract_reject_code_name(code) == "malformed_length_or_syntax",
+                "must report malformed_length_or_syntax",
+            )
+        },
+    }
+
+    let deep_json = "{\"a\":{\"b\":{\"c\":{\"d\":{\"e\":{\"f\":1}}}}}}"
+    let deep_res = decode_and_verify_capability_header(deep_json, byte_len(deep_json), budget)
+    match deep_res {
+        Ok(_) => { assert_msg(false, "oversized nesting must fail") },
+        Err(code) => {
+            assert_msg(
+                contract_reject_code_name(code) == "nesting_depth_exceeded",
+                "must report nesting_depth_exceeded",
+            )
+        },
+    }
+
+    let legacy_feats = Vec[String].create()
+    legacy_feats.push("entity_ref_v1")
+    let neg = negotiate_client_contract(
+        "kov.runtime-capabilities.v0",
+        "kov.runtime-capabilities.v1",
+        legacy_feats,
+    )
+    legacy_feats.destroy()
+    assert_msg(neg.accepted && neg.degraded_to_subset, "legacy client negotiates supported subset")
+}
+
+@test("typed evidence stages and stdlib provider wire mapping")
+fn test_typed_evidence_stages_and_stdlib_provider_wire_mapping() {
+    let subj = sample_task_ref("inc-01", 3, 1)
+    let empty_facts = Vec[String].create()
+    let empty_gaps = Vec[String].create()
+    let fake_validation = EvidenceRecord {
+        record_id: "ev-bad",
+        subject: subj,
+        claim: "no suspension occurs",
+        evidence_kind: EvidenceKind.Test,
+        verification_stage: VerificationStage.ValidationRecord,
+        rule_id: "",
+        rule_version: 0,
+        fact_ids: empty_facts,
+        unestablished_conclusions: empty_gaps,
+    }
+    let bad_check = validate_evidence_record(fake_validation)
+    match bad_check {
+        Ok(_) => { assert_msg(false, "validation_record without rule_id and fact_ids must fail") },
+        Err(_) => {},
+    }
+    fake_validation.destroy()
+
+    let real_facts = Vec[String].create()
+    real_facts.push("ctest:obs_runtime_contract#1")
+    let real_gaps = Vec[String].create()
+    real_gaps.push("production_live_provider_not_yet_wired")
+    let valid_rec = EvidenceRecord {
+        record_id: "ev-ok",
+        subject: subj,
+        claim: "envelope contract holds on deterministic corpus",
+        evidence_kind: EvidenceKind.Test,
+        verification_stage: VerificationStage.ValidationRecord,
+        rule_id: "kov386.conformance",
+        rule_version: 1,
+        fact_ids: real_facts,
+        unestablished_conclusions: real_gaps,
+    }
+    match validate_evidence_record(valid_rec) {
+        Ok(_) => {},
+        Err(_) => { assert_msg(false, "backed validation_record passes") },
+    }
+    valid_rec.destroy()
+
+    let matrix = build_stdlib_provider_matrix()
+    assert_eq(matrix.len(), 8)
+    assert_msg(
+        availability_state_name(matrix.index_get(2).baseline_availability) == "unsupported",
+        "channel provider honestly marked unsupported at 8bea5cd6",
+    )
+    matrix.destroy()
+
+    assert_msg(
+        map_provider_op_to_wire_opcode("capabilities") == Some(wire_op_get_manifest()),
+        "capabilities -> GET_MANIFEST",
+    )
+    assert_msg(
+        map_provider_op_to_wire_opcode("enumerate") == Some(wire_op_overview()),
+        "enumerate -> OVERVIEW",
+    )
+    assert_msg(
+        map_provider_op_to_wire_opcode("snapshot") == Some(wire_op_drill_down()),
+        "snapshot -> DRILL_DOWN",
+    )
+    assert_msg(
+        map_provider_op_to_wire_opcode("relations") == Some(wire_op_causal_slice()),
+        "relations -> CAUSAL_SLICE",
+    )
+}

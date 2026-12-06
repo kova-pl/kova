@@ -1,0 +1,346 @@
+//! Conformance and negative test suite for KOV-392 (`stage1.diagnostics.live_read_model`).
+
+package tests.conformance.runtime_diag.live_read_model
+
+import std.collections.{Vec}
+
+import stage1.diagnostics.live_read_model.{
+    LiveEntityNode, LiveSnapshotModel, ReadModelLimits, TaskExecState, WaitCategory, WaitFactEdge,
+    explain_why_waiting, paginate_snapshot_entities, wait_category_name,
+}
+import stage1.obs_runtime_contract.{
+    BoundQueryCursor, CaptureConsistency, CaptureScope, EntityKind, EntityRef,
+    result_status_name, runtime_result_schema_v1,
+}
+
+fn ent(inc: String, kind: EntityKind, id: i64, gen_num: i64) -> EntityRef {
+    return EntityRef {
+        process_incarnation: inc,
+        kind: kind,
+        local_id: id,
+        generation: gen_num,
+    }
+}
+
+fn sample_model(dropped_events: i64) -> LiveSnapshotModel {
+    let entities = Vec[LiveEntityNode].create()
+    let t1 = ent("inc-a", EntityKind.Task, 10, 2)
+    let t2 = ent("inc-a", EntityKind.Task, 20, 5)
+    let m1 = ent("inc-a", EntityKind.Mutex, 100, 1)
+    let ffi1 = ent("inc-a", EntityKind.FfiCall, 300, 1)
+
+    entities.push(LiveEntityNode {
+        entity: t1,
+        exec_state: TaskExecState.Suspended,
+        cancel_requested: false,
+        cleanup_pending: false,
+        observed_at_ns: 1500,
+        code_epoch: "epoch-1",
+        known_owner: None,
+        opaque_reason: "",
+    })
+    entities.push(LiveEntityNode {
+        entity: m1,
+        exec_state: TaskExecState.Running,
+        cancel_requested: false,
+        cleanup_pending: false,
+        observed_at_ns: 1500,
+        code_epoch: "epoch-1",
+        known_owner: Some(t2),
+        opaque_reason: "",
+    })
+    entities.push(LiveEntityNode {
+        entity: t2,
+        exec_state: TaskExecState.Running,
+        cancel_requested: false,
+        cleanup_pending: false,
+        observed_at_ns: 1500,
+        code_epoch: "epoch-1",
+        known_owner: None,
+        opaque_reason: "",
+    })
+    entities.push(LiveEntityNode {
+        entity: ffi1,
+        exec_state: TaskExecState.Running,
+        cancel_requested: false,
+        cleanup_pending: false,
+        observed_at_ns: 1500,
+        code_epoch: "epoch-1",
+        known_owner: None,
+        opaque_reason: "c_blocking_dns_lookup",
+    })
+
+    let edges = Vec[WaitFactEdge].create()
+    edges.push(WaitFactEdge {
+        fact_id: "ev-wait-1",
+        waiter: t1,
+        target_resource: m1,
+        wait_category: WaitCategory.MutexLock,
+        since_mono_ns: 1200,
+        recovery_condition: "mutex_unlock_by_holder",
+        provenance: "observation",
+    })
+    // Duplicate edge from t1 must be deduplicated deterministically
+    edges.push(WaitFactEdge {
+        fact_id: "ev-wait-1-dup",
+        waiter: t1,
+        target_resource: m1,
+        wait_category: WaitCategory.MutexLock,
+        since_mono_ns: 1200,
+        recovery_condition: "mutex_unlock_by_holder",
+        provenance: "observation",
+    })
+    edges.push(WaitFactEdge {
+        fact_id: "ev-wait-2",
+        waiter: t2,
+        target_resource: ffi1,
+        wait_category: WaitCategory.OpaqueFfi,
+        since_mono_ns: 1100,
+        recovery_condition: "external_c_call_return",
+        provenance: "observation",
+    })
+
+    let missing = Vec[String].create()
+    return LiveSnapshotModel {
+        snapshot_id: "snap-101",
+        process_incarnation: "inc-a",
+        build_id: "build-8bea5cd6",
+        code_epoch: "epoch-1",
+        window_start_ns: 1000,
+        window_end_ns: 2000,
+        scope: CaptureScope.PerShard,
+        consistency: CaptureConsistency.EntityConsistent,
+        entities: entities,
+        wait_edges: edges,
+        missing_sources: missing,
+        dropped_events: dropped_events,
+    }
+}
+
+@test("why_waiting resolves multi-hop chain across mutex owner and opaque FFI boundary")
+fn test_why_waiting_resolves_multi_hop_chain_across_mutex_owner_and_opaque_ffi_boundary() {
+    let model = sample_model(0)
+    defer model.destroy()
+    let limits = ReadModelLimits.default_v1()
+    let t1 = ent("inc-a", EntityKind.Task, 10, 2)
+
+    let exp = explain_why_waiting(model, "build-8bea5cd6", "epoch-1", t1, limits)
+    defer exp.destroy()
+
+    assert_msg(result_status_name(exp.status) == "partial", "opaque FFI boundary yields partial")
+    assert_msg(
+        wait_category_name(exp.primary_wait_category) == "mutex_lock",
+        "primary wait is mutex",
+    )
+    assert_eq(exp.hops.len(), 2)
+    assert_msg(exp.hops.index_get(0).provenance == "observation", "hop 0 is direct observation")
+    assert_msg(exp.hops.index_get(1).provenance == "derivation", "hop 1 is derived via owner")
+    assert_msg(!exp.never_completes_claimed, "must never claim task will never complete")
+    assert_msg(!exp.is_proven_deadlock, "must not claim proven deadlock")
+}
+
+@test("negative identity checks: stale generation, wrong build, wrong incarnation")
+fn test_negative_identity_checks_stale_generation_wrong_build_wrong_incarnation() {
+    let model = sample_model(0)
+    defer model.destroy()
+    let limits = ReadModelLimits.default_v1()
+
+    let stale_t1 = ent("inc-a", EntityKind.Task, 10, 1)
+    let r_stale = explain_why_waiting(model, "build-8bea5cd6", "epoch-1", stale_t1, limits)
+    assert_msg(result_status_name(r_stale.status) == "stale", "same ID different gen -> stale")
+    r_stale.destroy()
+
+    let valid_t1 = ent("inc-a", EntityKind.Task, 10, 2)
+    let r_build = explain_why_waiting(model, "build-wrong", "epoch-1", valid_t1, limits)
+    assert_msg(result_status_name(r_build.status) == "denied", "wrong build -> denied")
+    r_build.destroy()
+
+    let wrong_inc = ent("inc-restarted", EntityKind.Task, 10, 2)
+    let r_inc = explain_why_waiting(model, "build-8bea5cd6", "epoch-1", wrong_inc, limits)
+    assert_msg(result_status_name(r_inc.status) == "expired", "wrong incarnation -> expired")
+    r_inc.destroy()
+}
+
+@test("wait cycle reports bounded candidate without claiming proven deadlock; missing completion safe")
+fn test_wait_cycle_reports_bounded_candidate_without_claiming_proven_deadlock_missing_completion_safe() {
+    let entities = Vec[LiveEntityNode].create()
+    let t1 = ent("inc-a", EntityKind.Task, 1, 1)
+    let t2 = ent("inc-a", EntityKind.Task, 2, 1)
+    let m1 = ent("inc-a", EntityKind.Mutex, 51, 1)
+    let m2 = ent("inc-a", EntityKind.Mutex, 52, 1)
+
+    entities.push(LiveEntityNode {
+        entity: t1,
+        exec_state: TaskExecState.Suspended,
+        cancel_requested: false,
+        cleanup_pending: false,
+        observed_at_ns: 100,
+        code_epoch: "epoch-1",
+        known_owner: None,
+        opaque_reason: "",
+    })
+    entities.push(LiveEntityNode {
+        entity: t2,
+        exec_state: TaskExecState.Suspended,
+        cancel_requested: false,
+        cleanup_pending: false,
+        observed_at_ns: 100,
+        code_epoch: "epoch-1",
+        known_owner: None,
+        opaque_reason: "",
+    })
+    entities.push(LiveEntityNode {
+        entity: m1,
+        exec_state: TaskExecState.Running,
+        cancel_requested: false,
+        cleanup_pending: false,
+        observed_at_ns: 100,
+        code_epoch: "epoch-1",
+        known_owner: Some(t2),
+        opaque_reason: "",
+    })
+    entities.push(LiveEntityNode {
+        entity: m2,
+        exec_state: TaskExecState.Running,
+        cancel_requested: false,
+        cleanup_pending: false,
+        observed_at_ns: 100,
+        code_epoch: "epoch-1",
+        known_owner: Some(t1),
+        opaque_reason: "",
+    })
+
+    let edges = Vec[WaitFactEdge].create()
+    edges.push(WaitFactEdge {
+        fact_id: "f1",
+        waiter: t1,
+        target_resource: m1,
+        wait_category: WaitCategory.MutexLock,
+        since_mono_ns: 90,
+        recovery_condition: "unlock_m1",
+        provenance: "observation",
+    })
+    edges.push(WaitFactEdge {
+        fact_id: "f2",
+        waiter: t2,
+        target_resource: m2,
+        wait_category: WaitCategory.MutexLock,
+        since_mono_ns: 95,
+        recovery_condition: "unlock_m2",
+        provenance: "observation",
+    })
+
+    let missing = Vec[String].create()
+    let model = LiveSnapshotModel {
+        snapshot_id: "snap-cycle",
+        process_incarnation: "inc-a",
+        build_id: "build-8bea5cd6",
+        code_epoch: "epoch-1",
+        window_start_ns: 50,
+        window_end_ns: 150,
+        scope: CaptureScope.PerShard,
+        consistency: CaptureConsistency.BestEffort,
+        entities: entities,
+        wait_edges: edges,
+        missing_sources: missing,
+        dropped_events: 3,
+    }
+    defer model.destroy()
+
+    let exp = explain_why_waiting(
+        model,
+        "build-8bea5cd6",
+        "epoch-1",
+        t1,
+        ReadModelLimits.default_v1(),
+    )
+    defer exp.destroy()
+
+    assert_msg(exp.cycle_candidate_detected, "must detect bounded wait cycle candidate")
+    assert_msg(!exp.is_proven_deadlock, "per-shard snapshot cycle cannot claim proven deadlock")
+    assert_msg(!exp.never_completes_claimed, "dropped events cannot imply task never completes")
+    assert_msg(result_status_name(exp.status) == "partial", "cycle + gaps yields partial")
+}
+
+@test("snapshot pagination enforces cross-snapshot rejection, generation drift, and budget cap")
+fn test_snapshot_pagination_enforces_cross_snapshot_rejection_generation_drift_and_budget_cap() {
+    let model = sample_model(2)
+    defer model.destroy()
+    let limits = ReadModelLimits.default_v1()
+    let anchor = ent("inc-a", EntityKind.Task, 10, 2)
+
+    let c0 = BoundQueryCursor {
+        cursor_id: "snap-101:p0",
+        schema: runtime_result_schema_v1(),
+        process_incarnation: "inc-a",
+        build_id: "build-8bea5cd6",
+        snapshot_or_session_id: "snap-101",
+        selector_digest: "all_entities",
+        window_start_ns: 1000,
+        window_end_ns: 2000,
+        subject: anchor,
+        initial_budget_units: 20,
+        cumulative_spent_units: 0,
+        initial_budget_bytes: 4096,
+        cumulative_spent_bytes: 0,
+        page_index: 0,
+    }
+
+    let p1 = paginate_snapshot_entities(
+        model,
+        c0,
+        "inc-a",
+        "build-8bea5cd6",
+        "snap-101",
+        "all_entities",
+        anchor,
+        20,
+        4096,
+        0,
+        2,
+        limits,
+    )
+    assert_eq(p1.items.len(), 2)
+    assert_msg(p1.has_more, "more entities remain")
+    assert_msg(!p1.history_complete, "pagination end/progress with drops is not complete history")
+
+    // Cross-snapshot cursor reuse -> conflict with 0 leaked items
+    let p_cross = paginate_snapshot_entities(
+        model,
+        p1.next_cursor,
+        "inc-a",
+        "build-8bea5cd6",
+        "snap-999",
+        "all_entities",
+        anchor,
+        20,
+        4096,
+        2,
+        2,
+        limits,
+    )
+    assert_msg(result_status_name(p_cross.status) == "conflict", "cross-snapshot cursor rejected")
+    assert_eq(p_cross.items.len(), 0)
+
+    // Budget refresh attempt -> denied
+    let p_refresh = paginate_snapshot_entities(
+        model,
+        p1.next_cursor,
+        "inc-a",
+        "build-8bea5cd6",
+        "snap-101",
+        "all_entities",
+        anchor,
+        999,
+        4096,
+        2,
+        2,
+        limits,
+    )
+    assert_msg(result_status_name(p_refresh.status) == "denied", "pagination budget refresh denied")
+    assert_eq(p_refresh.items.len(), 0)
+
+    p1.destroy()
+    p_cross.destroy()
+    p_refresh.destroy()
+}

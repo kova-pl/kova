@@ -1,0 +1,775 @@
+//! Bounded offline live-state read model, fixed-snapshot paginator, and `why_waiting`
+//! explanation engine consuming KOV-386 shared contracts (KOV-392).
+//!
+//! Safety & honesty invariants (Doc 01 & Doc 02 §3–§5):
+//! - Pure offline consumer over caller-supplied immutable snapshots; never connects to live
+//!   runtime sockets or maintains a second owner ledger.
+//! - Distinguishes observed facts (`provenance = "observation"`) from derived chain hops
+//!   (`provenance = "derivation"`, rule `kov392.why_waiting.v1`).
+//! - Missing completion events or ring gaps produce `partial` explanations with explicit
+//!   `unknown_items`, never claiming a task "will never complete".
+//! - Wait cycles report `observed_wait_cycle_candidate` only and never claim `proven_deadlock`
+//!   under non-atomic per-shard snapshots.
+
+package stage1.diagnostics.live_read_model
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder}
+import std.text.scan.{byte_len}
+
+import stage1.obs_runtime_contract.{
+    BoundQueryCursor, CaptureConsistency, CaptureLifecycle, CaptureScope, CoverageSummary,
+    DroppedRange, EntityKind, EntityRef, IdentityCheckOutcome, ResultCost, ResultStatus,
+    RuntimeResultEnvelope, ShardSampleMeta, advance_bound_cursor, encode_result_envelope_json,
+    entity_kind_name, identity_check_name, result_status_name, runtime_result_schema_v1,
+    verify_entity_identity,
+}
+
+pub enum TaskExecState {
+    Created,
+    Runnable,
+    Running,
+    Suspended,
+    Finished,
+}
+
+pub fn task_exec_state_name(state: TaskExecState) -> String {
+    return match state {
+        TaskExecState.Created => "created",
+        TaskExecState.Runnable => "runnable",
+        TaskExecState.Running => "running",
+        TaskExecState.Suspended => "suspended",
+        TaskExecState.Finished => "finished",
+    }
+}
+
+pub enum WaitCategory {
+    NoneWaiting,
+    MutexLock,
+    ChannelRecv,
+    ChannelSend,
+    IoCompletion,
+    ScopeJoin,
+    OpaqueFfi,
+    UnknownWait,
+}
+
+pub fn wait_category_name(cat: WaitCategory) -> String {
+    return match cat {
+        WaitCategory.NoneWaiting => "none",
+        WaitCategory.MutexLock => "mutex_lock",
+        WaitCategory.ChannelRecv => "channel_recv",
+        WaitCategory.ChannelSend => "channel_send",
+        WaitCategory.IoCompletion => "io_completion",
+        WaitCategory.ScopeJoin => "scope_join",
+        WaitCategory.OpaqueFfi => "opaque_ffi",
+        WaitCategory.UnknownWait => "unknown_wait",
+    }
+}
+
+pub struct LiveEntityNode {
+    pub entity: EntityRef,
+    pub exec_state: TaskExecState,
+    pub cancel_requested: bool,
+    pub cleanup_pending: bool,
+    pub observed_at_ns: i64,
+    pub code_epoch: String,
+    pub known_owner: Option[EntityRef],
+    pub opaque_reason: String,
+}
+
+pub struct WaitFactEdge {
+    pub fact_id: String,
+    pub waiter: EntityRef,
+    pub target_resource: EntityRef,
+    pub wait_category: WaitCategory,
+    pub since_mono_ns: i64,
+    pub recovery_condition: String,
+    pub provenance: String,
+}
+
+pub struct ReadModelLimits {
+    pub max_entities: i64,
+    pub max_edges: i64,
+    pub max_chain_depth: i64,
+    pub max_scan_units: i64,
+    pub max_output_bytes: i64,
+}
+
+impl ReadModelLimits {
+    pub fn default_v1() -> ReadModelLimits {
+        return ReadModelLimits {
+            max_entities: 512,
+            max_edges: 1024,
+            max_chain_depth: 16,
+            max_scan_units: 4096,
+            max_output_bytes: 32768,
+        }
+    }
+}
+
+pub struct LiveSnapshotModel {
+    pub snapshot_id: String,
+    pub process_incarnation: String,
+    pub build_id: String,
+    pub code_epoch: String,
+    pub window_start_ns: i64,
+    pub window_end_ns: i64,
+    pub scope: CaptureScope,
+    pub consistency: CaptureConsistency,
+    pub entities: Vec[LiveEntityNode],
+    pub wait_edges: Vec[WaitFactEdge],
+    pub missing_sources: Vec[String],
+    pub dropped_events: i64,
+}
+
+impl LiveSnapshotModel {
+    pub fn destroy(self) -> void {
+        let LiveSnapshotModel { entities, wait_edges, missing_sources, .. } = move self
+        entities.destroy()
+        wait_edges.destroy()
+        missing_sources.destroy()
+    }
+}
+
+pub struct SnapshotTaskPage {
+    pub status: ResultStatus,
+    pub reason: String,
+    pub items: Vec[LiveEntityNode],
+    pub has_more: bool,
+    pub history_complete: bool,
+    pub next_cursor: BoundQueryCursor,
+    pub envelope_json: String,
+}
+
+impl SnapshotTaskPage {
+    pub fn destroy(self) -> void {
+        self.items.destroy()
+    }
+}
+
+fn clone_missing_list(src: Vec[String], extra: String) -> Vec[String] {
+    let out = Vec[String].create()
+    let mut i = 0
+    while i < src.len() {
+        out.push(src.index_get(i))
+        i += 1
+    }
+    if byte_len(extra) > 0 {
+        out.push(extra)
+    }
+    return out
+}
+
+fn build_dropped_vec(dropped_events: i64) -> Vec[DroppedRange] {
+    let out = Vec[DroppedRange].create()
+    if dropped_events > 0 {
+        out.push(DroppedRange {
+            shard_id: 0,
+            start_seq: 0,
+            end_seq: dropped_events,
+            dropped_count: dropped_events,
+            reason: "ring_gap_observed",
+        })
+    }
+    return out
+}
+
+pub fn paginate_snapshot_entities(
+    model: LiveSnapshotModel,
+    cursor: BoundQueryCursor,
+    req_incarnation: String,
+    req_build_id: String,
+    req_snapshot_id: String,
+    req_selector: String,
+    live_anchor: EntityRef,
+    claimed_budget_units: i64,
+    claimed_budget_bytes: i64,
+    start_index: i64,
+    page_limit: i64,
+    limits: ReadModelLimits,
+) -> SnapshotTaskPage {
+    let items = Vec[LiveEntityNode].create()
+    if model.entities.len() > limits.max_entities || model.wait_edges.len() > limits.max_edges {
+        let shards = Vec[ShardSampleMeta].create()
+        let missing = clone_missing_list(
+            model.missing_sources,
+            "input_entity_or_edge_limit_exceeded",
+        )
+        let dropped = build_dropped_vec(model.dropped_events)
+        let queries = Vec[String].create()
+        let env = RuntimeResultEnvelope {
+            schema: runtime_result_schema_v1(),
+            status: ResultStatus.Denied,
+            error_code: "model_input_limit_exceeded",
+            lifecycle: CaptureLifecycle.Sealed,
+            subject: live_anchor,
+            build_id: model.build_id,
+            code_epoch: model.code_epoch,
+            symbolization_available: false,
+            window_start_ns: model.window_start_ns,
+            window_end_ns: model.window_end_ns,
+            scope: model.scope,
+            consistency: model.consistency,
+            shards: shards,
+            coverage: CoverageSummary {
+                missing: missing,
+                dropped_ranges: dropped,
+                truncation: "input_limit",
+            },
+            data_summary_json: "{}",
+            next_cursor: "",
+            available_queries: queries,
+            cost: ResultCost { work_units: 1, copied_bytes: 0, charged_attempts: 1 },
+        }
+        let json_str = encode_result_envelope_json(env)
+        env.destroy()
+        return SnapshotTaskPage {
+            status: ResultStatus.Denied,
+            reason: "model_input_limit_exceeded",
+            items: items,
+            has_more: false,
+            history_complete: false,
+            next_cursor: cursor,
+            envelope_json: json_str,
+        }
+    }
+
+    let safe_limit = if page_limit <= 0 { 1 } else { page_limit }
+    let mut idx = if start_index < 0 { 0 } else { start_index }
+    let mut scanned: i64 = 1
+    while idx < model.entities.len() && items.len() < safe_limit {
+        scanned += 1
+        items.push(model.entities.index_get(idx))
+        idx += 1
+    }
+    let has_more = idx < model.entities.len()
+    let copied_bytes = items.len() * 96
+
+    let step = advance_bound_cursor(
+        cursor,
+        req_incarnation,
+        req_build_id,
+        req_snapshot_id,
+        req_selector,
+        model.window_start_ns,
+        model.window_end_ns,
+        live_anchor,
+        claimed_budget_units,
+        claimed_budget_bytes,
+        scanned,
+        copied_bytes,
+    )
+
+    let history_complete = !has_more &&
+    model.missing_sources.len() == 0 &&
+    model.dropped_events == 0 &&
+    result_status_name(step.status) == "ok"
+
+    let mut final_status = step.status
+    if result_status_name(final_status) == "ok" && !history_complete {
+        final_status = ResultStatus.Partial
+    }
+    if result_status_name(step.status) != "ok" && result_status_name(step.status) != "partial" {
+        // Never masquerade cursor failure as an empty successful page.
+        while items.len() > 0 {
+            let _ = items.pop()
+        }
+    }
+
+    let shards = Vec[ShardSampleMeta].create()
+    let missing = clone_missing_list(model.missing_sources, "")
+    let dropped = build_dropped_vec(model.dropped_events)
+    let queries = Vec[String].create()
+    queries.push("why_waiting")
+    let trunc = if has_more || result_status_name(step.status) == "partial" {
+        "result_budget"
+    } else {
+        "none"
+    }
+    let env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: final_status,
+        error_code: if step.reason == "ok" { "" } else { step.reason },
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: live_anchor,
+        build_id: model.build_id,
+        code_epoch: model.code_epoch,
+        symbolization_available: true,
+        window_start_ns: model.window_start_ns,
+        window_end_ns: model.window_end_ns,
+        scope: model.scope,
+        consistency: model.consistency,
+        shards: shards,
+        coverage: CoverageSummary {
+            missing: missing,
+            dropped_ranges: dropped,
+            truncation: trunc,
+        },
+        data_summary_json: f"{{\"returned_entities\":{items.len()},\"history_complete\":{history_complete}}}",
+        next_cursor: if has_more { step.next_cursor.cursor_id } else { "" },
+        available_queries: queries,
+        cost: ResultCost {
+            work_units: step.next_cursor.cumulative_spent_units,
+            copied_bytes: step.next_cursor.cumulative_spent_bytes,
+            charged_attempts: step.next_cursor.page_index + 1,
+        },
+    }
+    let json_str = encode_result_envelope_json(env)
+    env.destroy()
+
+    return SnapshotTaskPage {
+        status: final_status,
+        reason: step.reason,
+        items: items,
+        has_more: has_more,
+        history_complete: history_complete,
+        next_cursor: step.next_cursor,
+        envelope_json: json_str,
+    }
+}
+
+pub struct WaitHop {
+    pub depth: i64,
+    pub waiter: EntityRef,
+    pub resource: EntityRef,
+    pub known_owner: Option[EntityRef],
+    pub wait_category: WaitCategory,
+    pub recovery_condition: String,
+    pub fact_id: String,
+    pub provenance: String,
+}
+
+pub struct WhyWaitingExplanation {
+    pub status: ResultStatus,
+    pub reject_or_gap_code: String,
+    pub subject: EntityRef,
+    pub primary_wait_category: WaitCategory,
+    pub recovery_condition: String,
+    pub cycle_candidate_detected: bool,
+    pub is_proven_deadlock: bool,
+    pub never_completes_claimed: bool,
+    pub hops: Vec[WaitHop],
+    pub evidence_ids: Vec[String],
+    pub derived_rule_id: String,
+    pub unknown_items: Vec[String],
+    pub work_units_used: i64,
+    pub envelope_json: String,
+}
+
+impl WhyWaitingExplanation {
+    pub fn destroy(self) -> void {
+        let WhyWaitingExplanation { hops, evidence_ids, unknown_items, .. } = move self
+        hops.destroy()
+        evidence_ids.destroy()
+        unknown_items.destroy()
+    }
+}
+
+fn find_entity_slot(entities: Vec[LiveEntityNode], target: EntityRef) -> Option[LiveEntityNode] {
+    let mut i = 0
+    while i < entities.len() {
+        let node = entities.index_get(i)
+        if node.entity.same_slot(target) {
+            return Some(node)
+        }
+        i += 1
+    }
+    return None
+}
+
+fn find_first_dedup_wait_edge(
+    edges: Vec[WaitFactEdge],
+    waiter: EntityRef,
+    work_counter: Vec[i64],
+    max_scan: i64,
+) -> Result[Option[WaitFactEdge], String] {
+    let mut i = 0
+    let mut found: Option[WaitFactEdge] = None
+    while i < edges.len() {
+        let mut w = work_counter.index_get(0) + 1
+        let mut wv = work_counter
+        wv.index_set(0, w)
+        if w > max_scan {
+            return Err("scan_budget_exceeded")
+        }
+        let e = edges.index_get(i)
+        if e.waiter.matches_exact(waiter) {
+            match found {
+                Some(_) => {
+                    // Duplicate edges from same waiter are deduplicated deterministically (keep first).
+                },
+                None => { found = Some(e) },
+            }
+        }
+        i += 1
+    }
+    return Ok(found)
+}
+
+fn visited_contains(visited: Vec[EntityRef], cand: EntityRef) -> bool {
+    let mut i = 0
+    while i < visited.len() {
+        if visited.index_get(i).matches_exact(cand) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+pub fn explain_why_waiting(
+    model: LiveSnapshotModel,
+    req_build_id: String,
+    req_epoch: String,
+    target_subject: EntityRef,
+    limits: ReadModelLimits,
+) -> WhyWaitingExplanation {
+    let hops = Vec[WaitHop].create()
+    let evidence_ids = Vec[String].create()
+    let unknowns = Vec[String].create()
+    let mut work: i64 = 1
+
+    if model.entities.len() > limits.max_entities || model.wait_edges.len() > limits.max_edges {
+        return make_terminal_why_waiting(
+            model,
+            target_subject,
+            ResultStatus.Denied,
+            "model_input_limit_exceeded",
+            WaitCategory.UnknownWait,
+            "reduce_snapshot_scope",
+            false,
+            hops,
+            evidence_ids,
+            unknowns,
+            work,
+        )
+    }
+
+    if req_build_id != model.build_id {
+        return make_terminal_why_waiting(
+            model,
+            target_subject,
+            ResultStatus.Denied,
+            "build_mismatch",
+            WaitCategory.UnknownWait,
+            "rebind_matching_build_manifest",
+            false,
+            hops,
+            evidence_ids,
+            unknowns,
+            work,
+        )
+    }
+    if byte_len(req_epoch) > 0 && req_epoch != model.code_epoch {
+        return make_terminal_why_waiting(
+            model,
+            target_subject,
+            ResultStatus.Conflict,
+            "epoch_mismatch",
+            WaitCategory.UnknownWait,
+            "rebind_matching_code_epoch",
+            false,
+            hops,
+            evidence_ids,
+            unknowns,
+            work,
+        )
+    }
+    if target_subject.process_incarnation != model.process_incarnation {
+        return make_terminal_why_waiting(
+            model,
+            target_subject,
+            ResultStatus.Expired,
+            "incarnation_mismatch",
+            WaitCategory.UnknownWait,
+            "query_active_process_incarnation",
+            false,
+            hops,
+            evidence_ids,
+            unknowns,
+            work,
+        )
+    }
+
+    let slot_opt = find_entity_slot(model.entities, target_subject)
+    let root_node = match slot_opt {
+        Some(n) => n,
+        None => {
+            unknowns.push("subject_entity_not_in_snapshot")
+            return make_terminal_why_waiting(
+                model,
+                target_subject,
+                ResultStatus.Unavailable,
+                "subject_not_found",
+                WaitCategory.UnknownWait,
+                "unknown_missing_entity",
+                false,
+                hops,
+                evidence_ids,
+                unknowns,
+                work,
+            )
+        },
+    }
+
+    let id_check = verify_entity_identity(
+        req_build_id,
+        model.build_id,
+        req_epoch,
+        model.code_epoch,
+        target_subject,
+        root_node.entity,
+    )
+    if identity_check_name(id_check) != "matched" {
+        return make_terminal_why_waiting(
+            model,
+            target_subject,
+            ResultStatus.Stale,
+            identity_check_name(id_check),
+            WaitCategory.UnknownWait,
+            "refresh_entity_generation",
+            false,
+            hops,
+            evidence_ids,
+            unknowns,
+            work,
+        )
+    }
+
+    let work_box = Vec[i64].create()
+    work_box.push(work)
+    let visited = Vec[EntityRef].create()
+    visited.push(target_subject)
+
+    let mut current_waiter = target_subject
+    let mut depth: i64 = 0
+    let mut cycle_candidate = false
+    let mut truncated_depth = false
+    let mut budget_cut = false
+    let mut primary_cat = WaitCategory.NoneWaiting
+    let mut primary_recovery = "task_not_blocked"
+
+    while depth < limits.max_chain_depth {
+        let edge_res = find_first_dedup_wait_edge(
+            model.wait_edges,
+            current_waiter,
+            work_box,
+            limits.max_scan_units,
+        )
+        let edge_opt = match edge_res {
+            Ok(opt) => opt,
+            Err(_) => {
+                budget_cut = true
+                unknowns.push("scan_work_budget_exhausted")
+                break
+            },
+        }
+        let edge = match edge_opt {
+            Some(e) => e,
+            None => { break },
+        }
+
+        if depth == 0 {
+            primary_cat = edge.wait_category
+            primary_recovery = edge.recovery_condition
+        }
+        evidence_ids.push(edge.fact_id)
+
+        // Resolve resource node (and its known owner, if any) in the snapshot.
+        let res_slot = find_entity_slot(model.entities, edge.target_resource)
+        let mut owner_opt: Option[EntityRef] = None
+        match res_slot {
+            Some(res_node) => {
+                if !res_node.entity.matches_exact(edge.target_resource) {
+                    unknowns.push("resource_generation_drift_observed")
+                } else {
+                    owner_opt = res_node.known_owner
+                    if byte_len(res_node.opaque_reason) > 0 {
+                        unknowns.push(f"opaque_boundary:{res_node.opaque_reason}")
+                    }
+                }
+            },
+            None => {
+                unknowns.push(
+                    f"resource_missing_in_snapshot:{entity_kind_name(edge.target_resource.kind)}:{edge.target_resource.local_id}",
+                )
+            },
+        }
+
+        if wait_category_name(edge.wait_category) == "opaque_ffi" {
+            unknowns.push("opaque_ffi_internal_wait_unobservable")
+        }
+
+        hops.push(WaitHop {
+            depth: depth,
+            waiter: current_waiter,
+            resource: edge.target_resource,
+            known_owner: owner_opt,
+            wait_category: edge.wait_category,
+            recovery_condition: edge.recovery_condition,
+            fact_id: edge.fact_id,
+            provenance: if depth == 0 { edge.provenance } else { "derivation" },
+        })
+
+        match owner_opt {
+            Some(owner_ref) => {
+                if visited_contains(visited, owner_ref) {
+                    cycle_candidate = true
+                    unknowns.push("observed_wait_cycle_candidate_non_atomic_snapshot")
+                    break
+                }
+                visited.push(owner_ref)
+                current_waiter = owner_ref
+                depth += 1
+                if depth == limits.max_chain_depth {
+                    truncated_depth = true
+                    unknowns.push("max_chain_depth_reached")
+                }
+            },
+            None => {
+                if wait_category_name(edge.wait_category) != "none" {
+                    unknowns.push("resource_owner_unknown_or_external_producer")
+                }
+                break
+            },
+        }
+    }
+
+    work = work_box.index_get(0)
+    work_box.destroy()
+    visited.destroy()
+
+    if model.dropped_events > 0 {
+        unknowns.push("ring_dropped_events_completion_may_be_unobserved")
+    }
+    let mut mi = 0
+    while mi < model.missing_sources.len() {
+        unknowns.push(f"missing_source:{model.missing_sources.index_get(mi)}")
+        mi += 1
+    }
+
+    if hops.len() == 0 && task_exec_state_name(root_node.exec_state) == "suspended" {
+        primary_cat = WaitCategory.UnknownWait
+        primary_recovery = "awaiting_unrecorded_wakeup_or_owner_fact"
+        unknowns.push("suspended_without_wait_edge_completion_not_assumed_impossible")
+    }
+
+    let has_incomplete = unknowns.len() > 0 ||
+    model.dropped_events > 0 ||
+    model.missing_sources.len() > 0 ||
+    truncated_depth ||
+    budget_cut ||
+    cycle_candidate
+
+    let status = if has_incomplete { ResultStatus.Partial } else { ResultStatus.Ok }
+    let gap_code = if cycle_candidate {
+        "observed_wait_cycle_candidate"
+    } else if budget_cut || truncated_depth {
+        "budget_or_depth_truncated"
+    } else if has_incomplete {
+        "partial_evidence_gaps"
+    } else {
+        ""
+    }
+
+    return make_terminal_why_waiting(
+        model,
+        target_subject,
+        status,
+        gap_code,
+        primary_cat,
+        primary_recovery,
+        cycle_candidate,
+        hops,
+        evidence_ids,
+        unknowns,
+        work,
+    )
+}
+
+fn make_terminal_why_waiting(
+    model: LiveSnapshotModel,
+    subject: EntityRef,
+    status: ResultStatus,
+    code: String,
+    cat: WaitCategory,
+    recovery: String,
+    cycle_candidate: bool,
+    hops: Vec[WaitHop],
+    evidence_ids: Vec[String],
+    unknowns: Vec[String],
+    work_units: i64,
+) -> WhyWaitingExplanation {
+    let shards = Vec[ShardSampleMeta].create()
+    let missing = clone_missing_list(model.missing_sources, "")
+    let mut ui = 0
+    while ui < unknowns.len() {
+        missing.push(unknowns.index_get(ui))
+        ui += 1
+    }
+    let dropped = build_dropped_vec(model.dropped_events)
+    let queries = Vec[String].create()
+    queries.push("causal_view")
+    queries.push("why_not_quiescent")
+
+    let mut summary_b = JsonBuilder.create()
+    summary_b.begin_object()
+    summary_b.field_str("wait_category", wait_category_name(cat))
+    summary_b.field_str("recovery_condition", recovery)
+    summary_b.field_i64("hop_count", hops.len())
+    summary_b.field_bool("cycle_candidate_detected", cycle_candidate)
+    summary_b.field_bool("is_proven_deadlock", false)
+    summary_b.field_bool("never_completes_claimed", false)
+    summary_b.field_str("derived_rule_id", "kov392.why_waiting.v1")
+    summary_b.end_object()
+    let summary_json = summary_b.finish()
+
+    let env = RuntimeResultEnvelope {
+        schema: runtime_result_schema_v1(),
+        status: status,
+        error_code: code,
+        lifecycle: CaptureLifecycle.Sealed,
+        subject: subject,
+        build_id: model.build_id,
+        code_epoch: model.code_epoch,
+        symbolization_available: true,
+        window_start_ns: model.window_start_ns,
+        window_end_ns: model.window_end_ns,
+        scope: model.scope,
+        consistency: model.consistency,
+        shards: shards,
+        coverage: CoverageSummary {
+            missing: missing,
+            dropped_ranges: dropped,
+            truncation: if code == "budget_or_depth_truncated" { "work_budget" } else { "none" },
+        },
+        data_summary_json: summary_json,
+        next_cursor: "",
+        available_queries: queries,
+        cost: ResultCost {
+            work_units: work_units,
+            copied_bytes: hops.len() * 128,
+            charged_attempts: 1,
+        },
+    }
+    let env_json = encode_result_envelope_json(env)
+    env.destroy()
+
+    return WhyWaitingExplanation {
+        status: status,
+        reject_or_gap_code: code,
+        subject: subject,
+        primary_wait_category: cat,
+        recovery_condition: recovery,
+        cycle_candidate_detected: cycle_candidate,
+        is_proven_deadlock: false,
+        never_completes_claimed: false,
+        hops: hops,
+        evidence_ids: evidence_ids,
+        derived_rule_id: "kov392.why_waiting.v1",
+        unknown_items: unknowns,
+        work_units_used: work_units,
+        envelope_json: env_json,
+    }
+}

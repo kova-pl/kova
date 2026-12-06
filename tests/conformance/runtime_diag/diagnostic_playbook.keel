@@ -1,0 +1,270 @@
+//! Conformance suite for KOV-400:
+//! 1. Three deterministic finite Playbook recipes (`SlowWaitTriage`, `PostCancelRetentionTriage`,
+//!    `CleanupNotQuiescentTriage`), step-by-step auditable receipts, and `"unknown"` conclusion when
+//!    observed evidence is absent.
+//! 2. Negative guards: forbidden shell/eval & memory free (`FORBIDDEN_PLAYBOOK_OPERATION`),
+//!    oversized plan depth, cross-instance evidence rejection, unsupported capability step receipt,
+//!    and instance-cumulative quota NOT resetting across new `plan_id`s.
+//! 3. Swarm handoff deduplication by `(incarnation, incident_id, revision)` and runtime final veto
+//!    over missing, expired, stale-generation, insufficient-scope, or repair-escalating grants.
+
+package tests.conformance.runtime_diag.diagnostic_playbook
+
+import std.collections.{Vec}
+import std.text.scan.{contains}
+
+import stage1.diagnostics.diagnostic_playbook.{
+    InstancePlaybookQuota, PlaybookPlan, PlaybookRecipeKind, PlaybookStepOp, PlaybookStepSpec,
+    build_standard_recipe_plan, execute_diagnostic_playbook,
+}
+import stage1.diagnostics.swarm_diagnostic_adapter.{
+    SwarmDiagnosticGrant, SwarmHandoffKey, auth_verdict_name, emit_deduped_swarm_handoff,
+    evaluate_swarm_grant_admission,
+}
+import stage1.obs_runtime_contract.{result_status_name}
+
+fn make_quota(max_units: i64, max_captures: i64) -> InstancePlaybookQuota {
+    return InstancePlaybookQuota {
+        process_incarnation: "inc-v052-01",
+        max_steps_per_plan: 8,
+        max_work_units: max_units,
+        used_work_units: 0,
+        max_bytes: 65536,
+        used_bytes: 0,
+        max_captures: max_captures,
+        used_captures: 0,
+        max_handoff_candidates: 4,
+        used_handoff_candidates: 0,
+        deadline_ns: 9000000,
+    }
+}
+
+fn verify_recipes_and_cumulative_instance_quota() -> bool {
+    let quota0 = make_quota(70, 2)
+
+    // 1. SlowWaitTriage with full capabilities & evidence -> Ok, deterministic conclusion, 5 receipts.
+    let p_slow = build_standard_recipe_plan(
+        "plan-01",
+        PlaybookRecipeKind.SlowWaitTriage,
+        "inc-v052-01",
+        "build-8bea5cd6",
+        "sha256:in-1",
+        true,
+    )
+    let r_slow = execute_diagnostic_playbook(p_slow, quota0, 1000, true, true)
+    p_slow.destroy()
+    if result_status_name(r_slow.status) != "ok" ||
+    r_slow.receipts.len() != 5 ||
+    !contains(r_slow.deterministic_conclusion, "slow_wait_triage:deterministic_triage_ready") {
+        r_slow.destroy()
+        return false
+    }
+    let quota1 = r_slow.quota
+    r_slow.destroy()
+
+    // 2. PostCancelRetentionTriage with NEW `plan_id = "plan-02"` inherits `quota1` (`used_work_units == 42`)
+    //    and hits `INSTANCE_CUMULATIVE_QUOTA_EXHAUSTED` because 42 + 38 > 70!
+    let p_ret = build_standard_recipe_plan(
+        "plan-02",
+        PlaybookRecipeKind.PostCancelRetentionTriage,
+        "inc-v052-01",
+        "build-8bea5cd6",
+        "sha256:in-2",
+        true,
+    )
+    let r_exhaust = execute_diagnostic_playbook(p_ret, quota1, 2000, true, true)
+    p_ret.destroy()
+    let exhausted_ok = result_status_name(r_exhaust.status) == "denied" &&
+    r_exhaust.reject_code == "INSTANCE_CUMULATIVE_QUOTA_EXHAUSTED"
+    r_exhaust.destroy()
+    if !exhausted_ok {
+        return false
+    }
+
+    // 3. CleanupNotQuiescentTriage with missing incident capability & missing evidence -> Partial + `"unknown"`.
+    let p_quiesce = build_standard_recipe_plan(
+        "plan-03",
+        PlaybookRecipeKind.CleanupNotQuiescentTriage,
+        "inc-v052-01",
+        "build-8bea5cd6",
+        "sha256:in-3",
+        false,
+    )
+    let r_quiesce = execute_diagnostic_playbook(
+        p_quiesce,
+        make_quota(500, 4),
+        3000,
+        false,
+        false,
+    )
+    p_quiesce.destroy()
+    let unknown_ok = result_status_name(r_quiesce.status) == "partial" &&
+    r_quiesce.deterministic_conclusion == "unknown"
+    r_quiesce.destroy()
+    return unknown_ok
+}
+
+fn verify_negative_plans_swarm_dedup_and_auth() -> bool {
+    // 1. Forbidden shell/eval or memory free in plan -> Denied (`FORBIDDEN_PLAYBOOK_OPERATION`).
+    let bad_steps = Vec[PlaybookStepSpec].create()
+    bad_steps.push(PlaybookStepSpec {
+        op: PlaybookStepOp.ForbiddenShellOrEval,
+        target_incarnation: "inc-v052-01",
+        estimated_units: 1,
+        estimated_bytes: 0,
+        requires_capture_capability: false,
+        requires_incident_capability: false,
+        fact_id_produced: "",
+        evidence_present: true,
+    })
+    let bad_plan = PlaybookPlan {
+        plan_id: "plan-bad-shell",
+        recipe_kind: PlaybookRecipeKind.SlowWaitTriage,
+        rule_version: 1,
+        process_incarnation: "inc-v052-01",
+        build_id: "build-8bea5cd6",
+        input_digest: "sha256:bad",
+        steps: bad_steps,
+    }
+    let r_bad = execute_diagnostic_playbook(bad_plan, make_quota(100, 2), 1000, true, true)
+    bad_plan.destroy()
+    if result_status_name(r_bad.status) != "denied" ||
+    r_bad.reject_code != "FORBIDDEN_PLAYBOOK_OPERATION" {
+        r_bad.destroy()
+        return false
+    }
+    r_bad.destroy()
+
+    // 2. Cross-instance evidence step -> Denied (`CROSS_INSTANCE_EVIDENCE_FORBIDDEN`).
+    let cross_steps = Vec[PlaybookStepSpec].create()
+    cross_steps.push(PlaybookStepSpec {
+        op: PlaybookStepOp.SnapshotSlice,
+        target_incarnation: "inc-foreign-99",
+        estimated_units: 1,
+        estimated_bytes: 64,
+        requires_capture_capability: false,
+        requires_incident_capability: false,
+        fact_id_produced: "fact.foreign",
+        evidence_present: true,
+    })
+    let cross_plan = PlaybookPlan {
+        plan_id: "plan-cross",
+        recipe_kind: PlaybookRecipeKind.SlowWaitTriage,
+        rule_version: 1,
+        process_incarnation: "inc-v052-01",
+        build_id: "build-8bea5cd6",
+        input_digest: "sha256:cross",
+        steps: cross_steps,
+    }
+    let r_cross = execute_diagnostic_playbook(cross_plan, make_quota(100, 2), 1000, true, true)
+    cross_plan.destroy()
+    if r_cross.reject_code != "CROSS_INSTANCE_EVIDENCE_FORBIDDEN" {
+        r_cross.destroy()
+        return false
+    }
+    r_cross.destroy()
+
+    // 3. Swarm handoff deduplication by `(incarnation, incident_id, revision)`.
+    let p_ok = build_standard_recipe_plan(
+        "plan-swarm",
+        PlaybookRecipeKind.SlowWaitTriage,
+        "inc-v052-01",
+        "build-8bea5cd6",
+        "sha256:ok",
+        true,
+    )
+    let r_ok = execute_diagnostic_playbook(p_ok, make_quota(200, 2), 1000, true, true)
+    p_ok.destroy()
+
+    let seen = Vec[SwarmHandoffKey].create()
+    let h1 = emit_deduped_swarm_handoff(seen, "inc-v052-01", "inc-77", 1, "high", r_ok)
+    let h2 = emit_deduped_swarm_handoff(seen, "inc-v052-01", "inc-77", 1, "high", r_ok)
+    let h3 = emit_deduped_swarm_handoff(seen, "inc-v052-01", "inc-77", 2, "high", r_ok)
+    let dedup_ok = h1.dedup_accepted && !h2.dedup_accepted && h3.dedup_accepted
+    h1.destroy()
+    h2.destroy()
+    h3.destroy()
+    seen.destroy()
+    r_ok.destroy()
+    if !dedup_ok {
+        return false
+    }
+
+    // 4. Swarm grant runtime admission: valid reuse vs missing / expired / stale-gen / bad-scope / repair-forbidden.
+    let valid_grant = SwarmDiagnosticGrant {
+        grant_id: "grant-01",
+        process_incarnation: "inc-v052-01",
+        target_generation: 3,
+        allowed_scope: "diag:capture_scalar",
+        expires_at_ns: 50000,
+        requests_repair_or_patch_deploy: false,
+    }
+    let mut repair_grant = valid_grant
+    repair_grant.requests_repair_or_patch_deploy = true
+
+    let v_ok = evaluate_swarm_grant_admission(
+        Some(valid_grant),
+        "inc-v052-01",
+        3,
+        "diag:capture_scalar",
+        10000,
+    )
+    let v_miss = evaluate_swarm_grant_admission(
+        None,
+        "inc-v052-01",
+        3,
+        "diag:capture_scalar",
+        10000,
+    )
+    let v_exp = evaluate_swarm_grant_admission(
+        Some(valid_grant),
+        "inc-v052-01",
+        3,
+        "diag:capture_scalar",
+        60000,
+    )
+    let v_stale = evaluate_swarm_grant_admission(
+        Some(valid_grant),
+        "inc-v052-01",
+        99,
+        "diag:capture_scalar",
+        10000,
+    )
+    let v_scope = evaluate_swarm_grant_admission(
+        Some(valid_grant),
+        "inc-v052-01",
+        3,
+        "diag:unlisted_scope",
+        10000,
+    )
+    let v_repair = evaluate_swarm_grant_admission(
+        Some(repair_grant),
+        "inc-v052-01",
+        3,
+        "diag:capture_scalar",
+        10000,
+    )
+
+    return auth_verdict_name(v_ok) == "admitted" &&
+    auth_verdict_name(v_miss) == "missing_grant" &&
+    auth_verdict_name(v_exp) == "expired_grant" &&
+    auth_verdict_name(v_stale) == "stale_generation" &&
+    auth_verdict_name(v_scope) == "scope_insufficient" &&
+    auth_verdict_name(v_repair) == "repair_or_release_forbidden"
+}
+
+@test("kov-400 three finite diagnostic recipes, step receipts, and non-resetting instance quota")
+fn test_kov_400_three_finite_diagnostic_recipes_step_receipts_and_non_resetting_instance_quota() {
+    assert_msg(
+        verify_recipes_and_cumulative_instance_quota(),
+        "playbook recipes, step receipts, or cumulative quota failed",
+    )
+}
+
+@test("kov-400 forbidden ops blocker, swarm handoff dedup, and runtime grant admission")
+fn test_kov_400_forbidden_ops_blocker_swarm_handoff_dedup_and_runtime_grant_admission() {
+    assert_msg(
+        verify_negative_plans_swarm_dedup_and_auth(),
+        "negative plan guard, Swarm dedup, or grant admission failed",
+    )
+}
