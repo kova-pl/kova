@@ -1,0 +1,57 @@
+package keelc_stage1
+
+// FV2-06 (KOV-895): Pure-Kovar `rt.io` cancelled orphan DMA/IOCP buffer quiescence protocol,
+// Linux x86_64 12B packed vs aarch64 16B `epoll_event` ABI guard, and `rt.mem` `FrozenVersionSlot` lease safety.
+// Zero overlap with in-flight `KOV-632`/`742`/`743` PRs, zero C/C++ additions.
+
+const RT_IO_PHASE_SUBMITTED: i64 = 0
+const RT_IO_PHASE_ORPHANED_CANCELING: i64 = 1
+const RT_IO_PHASE_ORPHAN_QUIESCED: i64 = 2
+const RT_IO_PHASE_RECLAIMED: i64 = 3
+
+const RT_IOMEM_VERIF_OK: i64 = 0
+const RT_IOMEM_ERR_DMA_BUFFER_UAF: i64 = 1
+const RT_IOMEM_ERR_FROZEN_LEASE_UAF: i64 = 2
+const RT_IOMEM_ERR_EPOLL_LAYOUT_TRUNCATION: i64 = 3
+
+struct RtIoOrphanAudit {
+    phase_tag: i64
+    kernel_dma_in_flight: bool
+    buffer_region_reclaimed: bool
+}
+
+struct RtFrozenSlotAudit {
+    slot_retired: bool
+    active_reader_leases: i64
+    island_freed: bool
+}
+
+fn rt_io_can_reclaim_canceled_region(phase_tag: i64, kernel_dma_in_flight: bool) -> bool {
+    return phase_tag == RT_IO_PHASE_ORPHAN_QUIESCED && !kernel_dma_in_flight
+}
+
+fn rt_io_check_orphan_safety(a: RtIoOrphanAudit) -> i64 {
+    if a.buffer_region_reclaimed && a.kernel_dma_in_flight {
+        return RT_IOMEM_ERR_DMA_BUFFER_UAF
+    }
+    if a.buffer_region_reclaimed && a.phase_tag != RT_IO_PHASE_RECLAIMED {
+        return RT_IOMEM_ERR_DMA_BUFFER_UAF
+    }
+    return RT_IOMEM_VERIF_OK
+}
+
+fn rt_mem_check_frozen_slot_safety(a: RtFrozenSlotAudit) -> i64 {
+    if a.island_freed && (!a.slot_retired || a.active_reader_leases > 0) {
+        return RT_IOMEM_ERR_FROZEN_LEASE_UAF
+    }
+    return RT_IOMEM_VERIF_OK
+}
+
+fn rt_io_epoll_data_byte_offset(is_x86_64_linux: bool) -> i64 {
+    // Linux x86_64 `struct epoll_event` is `__attribute__((__packed__))` (12B: u32 events @ 0, u64 data @ 4);
+    // aarch64 is naturally aligned (16B: u32 events @ 0, u32 pad @ 4, u64 data @ 8).
+    if is_x86_64_linux {
+        return 4
+    }
+    return 8
+}
