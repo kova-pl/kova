@@ -330,7 +330,12 @@ class LlvmContractTests(Case):
         release = self.emit_llvm(source, 3)
         read_debug = self.function_body(debug, 'keel_fn_read_at')
         read_release = self.function_body(release, 'keel_fn_read_at')
-        self.assertIn('alloca [4 x i64]', read_debug)
+        stack = re.search(r'(%[\w.]+) = alloca \[(?:4 x i64|32 x i8)\]', read_debug)
+        self.assertIsNotNone(stack, read_debug)
+        self.assertIn(
+            f'store [4 x i64] [i64 13, i64 22, i64 17, i64 91], ptr {stack[1]}',
+            read_debug,
+        )
         self.assertIn('private unnamed_addr constant [4 x i64] [i64 13, i64 22, i64 17, i64 91]', release)
         self.assertIn('getelementptr', read_release)
         self.assertIn('@.keel.array', read_release)
