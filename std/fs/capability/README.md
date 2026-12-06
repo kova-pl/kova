@@ -1,9 +1,9 @@
-# Kovar FS Capability
+# Kova FS Capability
 
 `std.fs.capability` defines the bounded, object-safe filesystem capability
-contract for Kovar. The intended public source is `capability.kova`; the
-checked-in bridge alias is `capability.keel` while the current compiler
-consumes `.keel` source.
+contract for [Kova](https://github.com/kova-pl/kova). The intended public
+source is `capability.kova`; the checked-in bridge alias is `capability.keel`
+while the current compiler consumes `.keel` source.
 
 The module defines contracts and values only. It performs no host I/O and does
 not duplicate lexical path processing from `std.path.components`.
