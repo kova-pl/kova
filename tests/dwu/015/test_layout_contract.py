@@ -1,4 +1,4 @@
-"""Acceptance tests for the Kovar v1 debug layout descriptors."""
+"""Acceptance tests for the Kova v1 debug layout descriptors."""
 
 import json
 from pathlib import Path
@@ -20,10 +20,10 @@ VALIDATOR = (
     Path(__file__).resolve().parents[3] / "tools/debug/layout_contract/validate.py"
 )
 TARGETS = {
-    "arm64-darwin": ("arm64-apple-darwin", 64, "kovar.runtime.v1.le64"),
-    "x86_64-linux": ("x86_64-unknown-linux-gnu", 64, "kovar.runtime.v1.le64"),
-    "x86_64-windows": ("x86_64-pc-windows-msvc", 64, "kovar.runtime.v1.le64"),
-    "wasm32": ("wasm32-unknown-unknown", 32, "kovar.runtime.v1.le32"),
+    "arm64-darwin": ("arm64-apple-darwin", 64, "kova.runtime.v1.le64"),
+    "x86_64-linux": ("x86_64-unknown-linux-gnu", 64, "kova.runtime.v1.le64"),
+    "x86_64-windows": ("x86_64-pc-windows-msvc", 64, "kova.runtime.v1.le64"),
+    "wasm32": ("wasm32-unknown-unknown", 32, "kova.runtime.v1.le32"),
 }
 
 
@@ -40,7 +40,7 @@ class LayoutContractTests(unittest.TestCase):
                 golden = loads_descriptor(
                     (GOLDEN / f"{name}.json").read_text(encoding="utf-8"), build_id=build_id,
                 )
-                self.assertEqual(golden["schema"], "kovar.debug.layout.v1")
+                self.assertEqual(golden["schema"], "kova.debug.layout.v1")
                 self.assertEqual(golden["layout_id"], layout_id)
                 self.assertEqual(golden["target"], {
                     "triple": triple, "pointer_width": pointer_width, "endianness": "little",
@@ -49,12 +49,12 @@ class LayoutContractTests(unittest.TestCase):
                 self.assertEqual(golden, loads_descriptor(json.dumps(golden, sort_keys=True)))
 
     def test_unsupported_schema_version(self):
-        self.descriptor["schema"] = "kovar.debug.layout.v2"
+        self.descriptor["schema"] = "kova.debug.layout.v2"
         with self.assertRaisesRegex(ValidationError, "unsupported schema"):
             validate_descriptor(self.descriptor)
 
     def test_unknown_and_incompatible_layout_ids(self):
-        for layout_id in ("kovar.runtime.v99.le32", "kovar.runtime.v1.le64", None):
+        for layout_id in ("kova.runtime.v99.le32", "kova.runtime.v1.le64", None):
             with self.subTest(layout_id=layout_id):
                 self.descriptor["layout_id"] = layout_id
                 with self.assertRaisesRegex(ValidationError, "unsupported layout ID"):

@@ -1,4 +1,4 @@
-"""Generate and validate Kovar debug layout descriptors."""
+"""Generate and validate Kova debug layout descriptors."""
 
 import argparse
 import json
@@ -6,12 +6,12 @@ from pathlib import Path
 import re
 
 
-SCHEMA = "kovar.debug.layout.v1"
+SCHEMA = "kova.debug.layout.v1"
 TARGETS = {
-    "arm64-apple-darwin": (64, "kovar.runtime.v1.le64"),
-    "x86_64-unknown-linux-gnu": (64, "kovar.runtime.v1.le64"),
-    "x86_64-pc-windows-msvc": (64, "kovar.runtime.v1.le64"),
-    "wasm32-unknown-unknown": (32, "kovar.runtime.v1.le32"),
+    "arm64-apple-darwin": (64, "kova.runtime.v1.le64"),
+    "x86_64-unknown-linux-gnu": (64, "kova.runtime.v1.le64"),
+    "x86_64-pc-windows-msvc": (64, "kova.runtime.v1.le64"),
+    "wasm32-unknown-unknown": (32, "kova.runtime.v1.le32"),
 }
 BUILD_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]*")
 
