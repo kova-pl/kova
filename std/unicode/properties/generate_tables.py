@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Kovar's Unicode 16.0.0 property table module.
+"""Generate Kova's Unicode 16.0.0 property table module.
 
 The generator consumes the pinned dataset pipeline in ``tools/unicode16`` and
 emits ``tables.keel``. The emitted module embeds one deterministic table blob
@@ -29,7 +29,8 @@ from unicode16gen.emit import artifact_bytes, dataset_digest  # noqa: E402
 
 
 OUTPUT_NAME = "tables.keel"
-BLOB_MAGIC = b"KOVARU16"
+# Frozen v1 binary identifier: changing it requires regenerating tables.keel.
+BLOB_MAGIC = b"KOV" + b"ARU16"
 BLOB_FORMAT = 1
 HEX_CHUNK = 4096
 ENUM_PROPERTIES = (

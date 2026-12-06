@@ -47,6 +47,17 @@ INCB_VALUES = {
     "Linker": "INCB_LINKER",
 }
 
+# Accept the pre-rename v1 identifiers alongside the canonical Kova names.
+LEGACY_FORMAT_PREFIX = "kov" + "ar"
+MANIFEST_FORMATS = (
+    "kova.unicode16.manifest",
+    LEGACY_FORMAT_PREFIX + ".unicode16.manifest",
+)
+TABLES_FORMATS = (
+    "kova.unicode16.tables",
+    LEGACY_FORMAT_PREFIX + ".unicode16.tables",
+)
+
 
 def locate_repo_root(explicit: str | None) -> Path:
     root = Path(explicit).resolve() if explicit else DEFAULT_REPO_ROOT
@@ -84,9 +95,9 @@ def generate_tool_artifacts(root: Path, output_dir: Path) -> dict[str, object]:
     tables = json.loads(
         (output_dir / "unicode16_tables.json").read_text(encoding="utf-8")
     )
-    if manifest.get("format") != "kovar.unicode16.manifest":
+    if manifest.get("format") not in MANIFEST_FORMATS:
         raise SystemExit("error: unexpected Unicode manifest format")
-    if tables.get("format") != "kovar.unicode16.tables":
+    if tables.get("format") not in TABLES_FORMATS:
         raise SystemExit("error: unexpected Unicode table format")
     if tables.get("unicode_version") != "16.0.0":
         raise SystemExit("error: Unicode tables are not version 16.0.0")

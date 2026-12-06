@@ -1,4 +1,4 @@
-# Kovar Unicode Text
+# Kova Unicode Text
 
 `std.unicode.text` implements Unicode 16.0.0 extended grapheme cluster
 segmentation and bounded canonical NFC normalization. Its property, combining
@@ -120,4 +120,4 @@ The gate verifies:
 - RI pairs, ZWJ sequences, Hangul, CRLF, prepend, and Indic conjunct edges;
 - temporary-directory cleanup and `dirty_files=0`.
 
-See `text.kova` for the reference-only Kovar surface.
+See `text.kova` for the reference-only Kova surface.

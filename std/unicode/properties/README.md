@@ -1,11 +1,11 @@
-# Kovar Unicode 16.0.0 Properties
+# Kova Unicode 16.0.0 Properties
 
 `std.unicode.properties` provides dependency-free Unicode 16.0.0 code-point,
 range, alias, and property-of-strings queries. The checked-in
 `tables.keel` is generated from the pinned UCD and Emoji inputs under
 `tools/unicode16/`; no network access or host Unicode database is used.
 
-The current bridge compiler consumes `.keel` source names. The intended Kovar
+The current bridge compiler consumes `.keel` source names. The intended Kova
 language extension remains `.kova`.
 
 ## Import
@@ -31,7 +31,7 @@ The same identity is available as `UNICODE_VERSION` and `DATASET_SHA256`.
 2a6f2d6a242e53bbfb7bc3a9fcf5dfcf7182cbcb798abf9465412565d64f0515
 ```
 
-Downstream consumers such as `kovar-script` can compare this value with the
+Downstream consumers such as `kova-script` can compare this value with the
 digest published by the SDK before accepting a linked table set.
 
 ## Names and aliases
