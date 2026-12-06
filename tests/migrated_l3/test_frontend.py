@@ -90,13 +90,14 @@ class FrontendCase(unittest.TestCase):
     def invoke(self, args, *, input_text=None, cwd=None, timeout=300, env=None):
         result = subprocess.run(
             [str(compiler()), *[str(arg) for arg in args]],
-            input=input_text,
-            encoding="utf-8",
+            input=None if input_text is None else input_text.encode("utf-8"),
             capture_output=True,
             cwd=cwd or self.root,
             env=env or self.env,
             timeout=timeout,
         )
+        result.stdout = result.stdout.decode("utf-8").replace("\r\n", "\n")
+        result.stderr = result.stderr.decode("utf-8").replace("\r\n", "\n")
         return result
 
     def source(self, name: str, text: str) -> Path:
