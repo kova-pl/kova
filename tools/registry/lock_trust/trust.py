@@ -364,15 +364,29 @@ class TrustStore:
     """A deterministic key ring used to authenticate signed registry data."""
 
     keys: tuple[TrustedKey, ...]
-    _legacy_format: bool = field(default=False, kw_only=True, repr=False)
+    _legacy_format: bool | None = field(default=None, kw_only=True, repr=False)
+
+    def __post_init__(self) -> None:
+        if self._legacy_format is not None or isinstance(self.keys, (str, bytes, bytearray)):
+            return
+        try:
+            keys = tuple(self.keys)
+        except TypeError:
+            return  # Report malformed collections during validation.
+        object.__setattr__(self, "keys", keys)
+        # Infer the format once for stores reassembled from legacy keys.
+        object.__setattr__(
+            self,
+            "_legacy_format",
+            bool(keys) and all(
+                isinstance(key, TrustedKey) and key._legacy_store_format
+                for key in keys
+            ),
+        )
 
     @property
     def format(self) -> str:
-        if self._legacy_format or (
-            self.keys and all(key._legacy_store_format for key in self.keys)
-        ):
-            return _LEGACY_TRUST_FORMAT
-        return TRUST_FORMAT
+        return _LEGACY_TRUST_FORMAT if self._legacy_format else TRUST_FORMAT
 
     @property
     def digest(self) -> str:

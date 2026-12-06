@@ -131,7 +131,7 @@ class SignatureMetadata:
     algorithm: str
     key_id: str
     value: str
-    # Keep the signing domain with entries copied out of a legacy lockfile.
+    # Preserve the domain when callers reconstruct a package from its fields.
     _legacy_lock_payload: bool = field(default=False, kw_only=True, repr=False)
 
     def to_mapping(self) -> dict[str, str]:
@@ -308,6 +308,17 @@ class LockedPackage:
     source: Source
     dependencies: tuple[DependencyEdge, ...] = ()
     signature: SignatureMetadata | None = None
+    _legacy_payload: bool | None = field(default=None, kw_only=True, repr=False)
+
+    def __post_init__(self) -> None:
+        if self._legacy_payload is None:
+            signature = self.signature
+            object.__setattr__(
+                self,
+                "_legacy_payload",
+                isinstance(signature, SignatureMetadata)
+                and signature._legacy_lock_payload,
+            )
 
     @property
     def artifact_digest(self) -> str:
@@ -322,7 +333,7 @@ class LockedPackage:
         return (self.name, self.version)
 
     def _uses_legacy_payload(self) -> bool:
-        return self.signature is not None and self.signature._legacy_lock_payload
+        return self._legacy_payload is True
 
     def payload(self) -> dict[str, Any]:
         """Return the canonical, signature-excluded package identity."""
@@ -457,6 +468,7 @@ def validate_locked_package(
         source=source,
         dependencies=tuple(dependencies),
         signature=signature,
+        _legacy_payload=package._legacy_payload,
     )
 
 
@@ -738,15 +750,13 @@ def validate_lockfile(
             path=f"{path}.packages[{index}]",
             require_signature=require_signatures,
         )
-        if (
-            lockfile._legacy_format
-            and item.signature is not None
-            and not item._uses_legacy_payload()
-        ):
+        if lockfile._legacy_format:
             # The legacy lock format selects the legacy package signing domain.
-            item = replace(
-                item, signature=replace(item.signature, _legacy_lock_payload=True)
-            )
+            signature = item.signature
+            if signature is not None and not signature._legacy_lock_payload:
+                signature = replace(signature, _legacy_lock_payload=True)
+            if not item._uses_legacy_payload() or signature is not item.signature:
+                item = replace(item, signature=signature, _legacy_payload=True)
         if item.name in names:
             raise _fail(
                 f"duplicate locked package {item.name!r}",
