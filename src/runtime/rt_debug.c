@@ -124,6 +124,8 @@ static BOOL CALLBACK init_native_key(PINIT_ONCE once, PVOID arg, PVOID* context)
     atomic_store_explicit(&native_key_ready, native_key != TLS_OUT_OF_INDEXES, memory_order_release);
     return TRUE;
 }
+
+static void ensure_images_discovered(void);
 #else
 static pthread_once_t native_once = PTHREAD_ONCE_INIT;
 static pthread_key_t native_key;
@@ -138,6 +140,7 @@ bool keel_debug_prepare_thread(void) {
     keel_current_carrier_t current = keel_current_carrier();
     if (current.hooks->is_coro || keel_exec_legacy_coro(current.carrier)->fn) return false;
 #if defined(_WIN32)
+    ensure_images_discovered();
     if (!InitOnceExecuteOnce(&native_once, init_native_key, NULL, NULL)) return false;
     return atomic_load_explicit(&native_key_ready, memory_order_acquire) &&
            TlsSetValue(native_key, current.carrier);
@@ -385,6 +388,34 @@ static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data
 }
 
 static void discover_images(void) { (void)dl_iterate_phdr(discover_phdr, NULL); }
+#elif defined(_WIN32)
+static INIT_ONCE image_discovery_once = INIT_ONCE_STATIC_INIT;
+
+static BOOL CALLBACK discover_images(PINIT_ONCE once, PVOID arg, PVOID* context) {
+    (void)once;
+    (void)arg;
+    (void)context;
+    const HMODULE module = GetModuleHandleW(NULL);
+    if (!module) return TRUE;
+    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)module;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return TRUE;
+    const IMAGE_NT_HEADERS* pe = (const IMAGE_NT_HEADERS*)((const uint8_t*)dos + dos->e_lfanew);
+    if (pe->Signature != IMAGE_NT_SIGNATURE || !pe->OptionalHeader.SizeOfImage) return TRUE;
+
+    char path[MAX_PATH];
+    const DWORD length = GetModuleFileNameA(module, path, MAX_PATH);
+    const char* name = "<main>";
+    if (length > 0 && length < MAX_PATH) {
+        name = path;
+        if (length >= KEEL_DEBUG_IMAGE_NAME_SIZE) {
+            const char* basename = strrchr(path, '\\');
+            if (basename && basename[1]) name = basename + 1;
+        }
+    }
+    (void)publish_image(name, (uintptr_t)module, pe->OptionalHeader.SizeOfImage, 0, NULL,
+                        KEEL_DEBUG_IMAGE_MAIN);
+    return TRUE;
+}
 #else
 static void discover_images(void) {}
 #endif
@@ -394,7 +425,9 @@ static pthread_once_t image_discovery_once = PTHREAD_ONCE_INIT;
 #endif
 
 static void ensure_images_discovered(void) {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+    (void)InitOnceExecuteOnce(&image_discovery_once, discover_images, NULL, NULL);
+#else
     (void)pthread_once(&image_discovery_once, discover_images);
 #endif
 }
