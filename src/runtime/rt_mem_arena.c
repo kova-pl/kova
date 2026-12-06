@@ -737,8 +737,8 @@ static void drain_arena_cache(void);
 static INIT_ONCE cache_once = INIT_ONCE_STATIC_INIT;
 static DWORD cache_key;
 static void CALLBACK exit_thread_cache(void* arg) {
-    /* A later FLS callback can still dispose the thread's root arena. */
-    FlsSetValue(cache_key, NULL);
+    /* DeleteFiber can invoke this callback on behalf of a different fiber. */
+    if (FlsGetValue(cache_key) == arg) FlsSetValue(cache_key, NULL);
     destroy_thread_cache(arg);
 }
 static BOOL CALLBACK create_cache_key(PINIT_ONCE once, PVOID arg, PVOID* context) {

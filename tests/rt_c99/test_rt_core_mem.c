@@ -262,6 +262,34 @@ static void test_chunk_pool_idle_reclaim(void) {
     keel_chunk_mgr_dispose(arena); keel_chunk_pool_reclaim_idle(); assert(keel_chunk_pool_cached_count() == 0 && checked_out_chunks() == baseline.checked_out);
 }
 
+#if defined(_WIN32)
+static void WINAPI cache_chunk_on_fiber(void* caller) {
+    keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    assert(arena);
+    keel_chunk_mgr_dispose(arena);
+    SwitchToFiber(caller);
+}
+
+static void test_other_fiber_exit_preserves_cache(void) {
+    void* caller = ConvertThreadToFiber(NULL);
+    assert(caller);
+    keel_chunk_pool_reclaim_idle();
+    const size_t baseline = keel_chunk_pool_cached_count();
+    keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    assert(arena);
+    keel_chunk_mgr_dispose(arena);
+
+    void* fiber = CreateFiber(0, cache_chunk_on_fiber, caller);
+    assert(fiber);
+    SwitchToFiber(fiber);
+    DeleteFiber(fiber);
+    assert(keel_chunk_pool_cached_count() == baseline + 1);
+    keel_chunk_pool_reclaim_idle();
+    assert(keel_chunk_pool_cached_count() == baseline);
+    assert(ConvertFiberToThread());
+}
+#endif
+
 #if defined(__APPLE__)
 static mach_vm_size_t resident_bytes(void) {
     mach_task_basic_info_data_t info = {0}; mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT; assert(task_info(mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)(&info), &count) == KERN_SUCCESS);
@@ -1169,7 +1197,9 @@ static void test_json_string_runs(void) {
 
 int main(void) {
     static void (*const tests[])(void) = {
-#if !defined(_WIN32)
+#if defined(_WIN32)
+        test_other_fiber_exit_preserves_cache,
+#else
         test_chunk_quarantine,
 #endif
         test_thread_exit_with_cached_and_live_arenas, test_atomic_budget, test_exhausted_scopes_leave_domain_capacity,
