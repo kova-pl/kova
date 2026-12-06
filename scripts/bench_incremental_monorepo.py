@@ -12,9 +12,9 @@ structs, enums and closures, then measures:
 Each build is invoked with ``--timings --format=json`` so the report includes
 the compiler's own phase breakdown alongside wall time.
 
-``--assert-sub-1s`` also asserts the frontend cache behaved as designed: the
-body edit must be a one-package patch, the interface edit must be rejected and
-rebuilt, and the second worktree must reuse the first one's entries.
+``--max-wall-ms`` checks the leaf edit and second worktree against a wall-time
+budget and verifies frontend and CGU cache reuse. ``--assert-sub-1s`` sets the
+same budget to 1000 ms.
 ``--verify-cache`` additionally runs a small correctness suite that requires
 patched KIR to be byte-identical to a cache-disabled rebuild and checks
 invalidation and shared reuse across changes to code and import paths.
@@ -71,13 +71,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--packages", type=int, default=50, help="package count (default: 50)")
     parser.add_argument("--keep-dir", action="store_true", help="keep the generated workspace")
     parser.add_argument("--repeat", type=int, default=1, help="build repetitions (default: 1)")
-    parser.add_argument(
+    timing_gate = parser.add_mutually_exclusive_group()
+    timing_gate.add_argument(
         "--assert-sub-1s",
-        action="store_true",
-        help=(
-            "fail unless the leaf-body edit and worktree-2 cold build are under 1 second "
-            "and the frontend cache reported the expected hits"
-        ),
+        dest="max_wall_ms",
+        action="store_const",
+        const=1000,
+        help="check cache reuse and require both incremental scenarios to finish under 1 second",
+    )
+    timing_gate.add_argument(
+        "--max-wall-ms",
+        type=int,
+        help="check cache reuse and bound the leaf edit and second worktree wall time in milliseconds",
     )
     parser.add_argument(
         "--verify-cache",
@@ -94,6 +99,8 @@ def parse_args() -> argparse.Namespace:
         parser.error("provide --keelc <path> (or a positional keelc path)")
     if args.packages < 2:
         parser.error("--packages must be >= 2")
+    if args.max_wall_ms is not None and args.max_wall_ms <= 0:
+        parser.error("--max-wall-ms must be positive")
     return args
 
 
@@ -922,7 +929,7 @@ def main() -> int:
         }
         print(json.dumps(summary, indent=2, sort_keys=True))
 
-        if args.assert_sub_1s:
+        if args.max_wall_ms is not None:
             assert_frontend("leaf_body_edit", leaf_result[1], patch=1, invalidations=0)
             if leaf_result[1]["frontend_package_hits"] != args.packages:
                 raise SystemExit(
@@ -932,13 +939,11 @@ def main() -> int:
                 )
             assert_frontend("root_interface_edit", root_result[1], invalidations=1)
             assert_frontend("worktree2_cold", worktree2[1], whole=1)
-            if leaf_result[0] >= 1000.0:
+            leaf_hits = leaf_result[1]["cgu_hits"]
+            leaf_total = leaf_result[1]["cgu_total"]
+            if leaf_hits <= 0 or leaf_hits != leaf_total - 1:
                 raise SystemExit(
-                    f"leaf_body_edit wall {leaf_result[0]:.1f}ms is not under 1000ms"
-                )
-            if worktree2[0] >= 1000.0:
-                raise SystemExit(
-                    f"worktree2_cold wall {worktree2[0]:.1f}ms is not under 1000ms"
+                    f"leaf_body_edit expected one CGU miss, got {leaf_hits}/{leaf_total} hits"
                 )
             if worktree2[1]["cgu_total"] <= 0:
                 raise SystemExit("worktree2_cold did not use the CGU cache")
@@ -947,6 +952,11 @@ def main() -> int:
                     "worktree2_cold did not hit every CGU: "
                     f"{worktree2[1]['cgu_hits']}/{worktree2[1]['cgu_total']}"
                 )
+            for scenario, result in (("leaf_body_edit", leaf_result), ("worktree2_cold", worktree2)):
+                if result[0] >= args.max_wall_ms:
+                    raise SystemExit(
+                        f"{scenario} wall {result[0]:.1f}ms is not under {args.max_wall_ms}ms"
+                    )
 
         if args.verify_cache:
             print()
