@@ -6,6 +6,7 @@
 
 #include "llvm_bridge.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -262,11 +263,11 @@ static void test_lifecycle(const char *directory)
 }
 
 #ifdef _WIN32
-static void test_coff_def_only(const char *directory, const char *existing_image)
+static void test_coff_def_only(const char *directory, const char *existing_image, const char *object)
 {
     char definition[4096], definition_arg[sizeof(definition) + sizeof("/def:")];
     char output[4096], import_library[4096];
-    const char *args[] = {definition_arg};
+    const char *args[] = {definition_arg, object, "/noentry", "/noimplib", "/subsystem:console"};
     keel_llvm_bridge_link_options link = {
         {KEEL_LLVM_BRIDGE_NATIVE, NULL}, KEEL_LLVM_BRIDGE_NATIVE_SHARED, output, args, 1
     };
@@ -282,21 +283,27 @@ static void test_coff_def_only(const char *directory, const char *existing_image
     length = snprintf(definition_arg, sizeof(definition_arg), "/def:%s", definition);
     CHECK(length > 0 && (size_t)length < sizeof(definition_arg));
 
+    make_path(import_library, sizeof(import_library), directory, "import only.lib");
+    CHECK(remove(import_library) == 0 || errno == ENOENT);
     STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_LINK_FAILED);
-    CHECK(strstr(error.message, "requested PE image") != NULL);
-    CHECK(fopen(output, "rb") == NULL);
+    CHECK(fopen(output, "rb") == NULL && errno == ENOENT);
+    CHECK(fopen(import_library, "rb") == NULL && errno == ENOENT);
 
     link.kind = KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE;
     link.output_path = existing_image;
-    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_LINK_FAILED);
-    CHECK(strstr(error.message, "requested PE image") != NULL);
-    CHECK(file_contains(existing_image, "MZ", 2));
-
-    CHECK(remove(definition) == 0);
-    make_path(import_library, sizeof(import_library), directory, "import only.lib");
-    (void)remove(import_library);
     make_path(import_library, sizeof(import_library), directory, "native executable.lib");
-    (void)remove(import_library);
+    CHECK(remove(import_library) == 0 || errno == ENOENT);
+    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_LINK_FAILED);
+    CHECK(file_contains(existing_image, "MZ", 2));
+    CHECK(fopen(import_library, "rb") == NULL && errno == ENOENT);
+
+    link.kind = KEEL_LLVM_BRIDGE_NATIVE_SHARED;
+    link.output_path = output;
+    link.argument_count = sizeof(args) / sizeof(args[0]);
+    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(file_contains(output, "MZ", 2));
+    CHECK(remove(output) == 0);
+    CHECK(remove(definition) == 0);
 }
 #endif
 
@@ -364,7 +371,7 @@ static void test_native(const char *directory, const char *sdk)
     (void)sdk;
     STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_OK);
 #ifdef _WIN32
-    test_coff_def_only(directory, output);
+    test_coff_def_only(directory, output, object);
 #endif
     CHECK(remove(output) == 0);
 

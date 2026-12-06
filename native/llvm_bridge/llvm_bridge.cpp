@@ -16,6 +16,10 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/TargetRegistry.h>
+#if defined(_WIN32) && defined(KEEL_LLVM_BRIDGE_WORKER_MAIN)
+#include <llvm/Option/ArgList.h>
+#include <llvm/Option/OptTable.h>
+#endif
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/InitLLVM.h>
@@ -55,6 +59,13 @@ LLD_HAS_DRIVER(wasm)
 LLD_HAS_DRIVER(macho)
 #elif defined(_WIN32)
 LLD_HAS_DRIVER(coff)
+// lldCOFF provides this table, but SDKs do not install COFF/Driver.h.
+namespace lld::coff {
+class COFFOptTable : public llvm::opt::GenericOptTable {
+public:
+    COFFOptTable();
+};
+}
 #else
 LLD_HAS_DRIVER(elf)
 #endif
@@ -548,22 +559,18 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
         argv.push_back(arg);
     }
 
-    // LLD may terminate or leave non-reusable process globals after a fatal
-    // diagnostic. Give each embedded link its own process.
+    // Isolate LLD exits and process-global state from the caller.
     WorkerFiles files;
     if (const auto ec = files.create())
         return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker directory: " + ec.message());
-    llvm::sys::fs::file_status before;
+    llvm::sys::fs::file_status before, after;
     const bool coff = flavor == lld::WinLink;
     const bool had_output = coff && !llvm::sys::fs::status(options.output_path, before);
     const auto status = run_worker(files, flavor == lld::Wasm ? "link-wasm-v1" : "link-native-v1", argv,
                                    KEEL_LLVM_BRIDGE_LINK_FAILED, error);
     if (status != KEEL_LLVM_BRIDGE_OK || !coff)
         return status;
-
-    // COFF can succeed with only an import library. A stale PE at the
-    // requested path or a newly written archive cannot satisfy the link.
-    llvm::sys::fs::file_status after;
+    // Verify that LLD wrote a fresh PE at the requested path.
     llvm::file_magic magic;
     if (llvm::sys::fs::status(options.output_path, after) ||
         (had_output && before.getUniqueID() == after.getUniqueID() &&
@@ -851,6 +858,19 @@ Status handle_worker_request(const char* path, Error* error) {
     if (operation == "emit-v1")
         return emit_worker_request(args, error);
     if (!args.empty() && (operation == "link-native-v1" || operation == "link-wasm-v1")) {
+#ifdef _WIN32
+        if (operation == "link-native-v1") {
+            const lld::coff::COFFOptTable table;
+            unsigned missing_index, missing_count;
+            const auto parsed = table.ParseArgs(llvm::ArrayRef(args).drop_front(), missing_index, missing_count);
+            // Match LLD's input test before it can take the import-library-only path.
+            if (llvm::none_of(parsed, [](const llvm::opt::Arg* arg) {
+                    const auto& option = arg->getOption();
+                    return option.getKind() == llvm::opt::Option::InputClass || option.getName() == "wholearchive:";
+                }))
+                return fail(error, KEEL_LLVM_BRIDGE_LINK_FAILED, "COFF link requires file inputs to produce the requested PE image");
+        }
+#endif
         const auto driver = operation == "link-wasm-v1" ? &lld::wasm::link : native_link();
         // The process handles one link. Preserve fatal diagnostics on stderr
         // and let LLD exit directly, including when its state cannot be reused.
