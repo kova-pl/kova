@@ -12,10 +12,9 @@ else()
 endif()
 
 option(KEEL_BOOTSTRAP_FROM_SEED
-    "Bootstrap Stage-1 from bootstrap/stage1_seed.kir via C-ABI backend without building the C++ Stage-0 frontend binary"
+    "Bootstrap Stage-1 from bootstrap/stage1_seed.kir via the C-ABI backend"
     ON)
 option(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST "Run the full cold-seed bootstrap dependency test" OFF)
-option(KEEL_LEGACY_STAGE0 "Enable the legacy C++ source bootstrap and its compiler comparisons" OFF)
 option(KEEL_LLVM_RELEASE
     "Require static LLVM and LLD with only the host and WebAssembly target families for Release builds"
     OFF)
@@ -54,8 +53,8 @@ if(KEELC_BOOTSTRAP AND KEEL_BOOTSTRAP_FROM_SEED)
     message(FATAL_ERROR "Specify at most one of KEELC_BOOTSTRAP or KEEL_BOOTSTRAP_FROM_SEED=ON")
 endif()
 
-if(NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_LEGACY_STAGE0 AND NOT KEELC_BOOTSTRAP)
-    message(FATAL_ERROR "Enable KEEL_BOOTSTRAP_FROM_SEED or set KEELC_BOOTSTRAP when KEEL_LEGACY_STAGE0 is OFF")
+if(NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KEELC_BOOTSTRAP)
+    message(FATAL_ERROR "Enable KEEL_BOOTSTRAP_FROM_SEED or set KEELC_BOOTSTRAP")
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -380,32 +379,7 @@ add_library(keel_common STATIC src/common/diag.cpp)
 target_include_directories(keel_common PUBLIC include)
 keel_enable_warnings(keel_common)
 
-if(KEEL_LEGACY_STAGE0)
-    # 2. frontend: Token, Lexer+ASI, AST, LL(1)+Pratt Parser
-    add_library(keel_frontend STATIC
-        src/frontend/lexer.cpp
-        src/frontend/parser.cpp
-        src/frontend/formatter.cpp
-    )
-    target_link_libraries(keel_frontend PUBLIC keel_common)
-    keel_enable_warnings(keel_frontend)
-
-    # 2.5 comptime: 4-stage annotation pipeline & bounded comptime evaluator
-    add_library(keel_comptime STATIC src/comptime/eval.cpp)
-    target_link_libraries(keel_comptime PUBLIC keel_frontend)
-    keel_enable_warnings(keel_comptime)
-
-    # 3. sema: TypePool, SymbolTable, Generics Monomorphization & Type Checker
-    add_library(keel_sema STATIC src/sema/checker.cpp src/sema/bmeta.cpp)
-    target_link_libraries(keel_sema PUBLIC keel_frontend)
-    keel_enable_warnings(keel_sema)
-
-    add_library(keel_ir STATIC src/ir/lower.cpp)
-    target_link_libraries(keel_ir PUBLIC keel_ir_analysis keel_sema)
-    keel_enable_warnings(keel_ir)
-endif()
-
-# 4. ir: Typed Mid-level IR, LIFO defer/context lowering & error union widening
+# 4. ir: Typed Mid-level IR analysis
 add_library(keel_ir_analysis STATIC src/ir/analysis.cpp)
 target_link_libraries(keel_ir_analysis PUBLIC keel_common)
 keel_enable_warnings(keel_ir_analysis)
@@ -636,9 +610,6 @@ add_library(keel_build STATIC src/build/manifest.cpp src/build/step_dag.cpp src/
     src/build/bmeta_bin.cpp)
 target_include_directories(keel_build PUBLIC include)
 target_link_libraries(keel_build PUBLIC keel_common)
-if(KEEL_LEGACY_STAGE0)
-    target_link_libraries(keel_sema PRIVATE keel_build)
-endif()
 keel_enable_warnings(keel_build)
 
 # 6. driver: CLI pipeline orchestration (check / build / run / fmt / init)
@@ -661,7 +632,7 @@ if(UNIX)
     keel_enable_warnings(keel-obsd)
     install(TARGETS keel-obsd RUNTIME DESTINATION bin)
 endif()
-set(_keel_host_driver_sources
+add_library(keel_host_driver STATIC
     src/driver/driver.cpp
     src/driver/stage1_bridge.cpp
     src/driver/host_process.cpp
@@ -669,24 +640,13 @@ set(_keel_host_driver_sources
     src/driver/obs_tool.cpp
     src/driver/governance_tool.cpp
 )
-add_library(keel_host_driver STATIC ${_keel_host_driver_sources})
-target_compile_definitions(keel_host_driver PRIVATE KEEL_HOST_ONLY=1)
 target_link_libraries(keel_host_driver PUBLIC keel_codegen keel_build PRIVATE keel_obs)
 
-if(KEEL_LEGACY_STAGE0)
-    add_library(keel_driver STATIC ${_keel_host_driver_sources} src/driver/loader.cpp)
-    target_link_libraries(keel_driver PUBLIC keel_codegen keel_build keel_ir keel_comptime PRIVATE keel_obs)
+if(APPLE)
+    target_compile_definitions(keel_host_driver PRIVATE
+        KEEL_MACOS_PROGRAM_MIN_VERSION="${_keel_macos_program_min_version}")
 endif()
-
-foreach(target IN ITEMS keel_host_driver keel_driver)
-    if(TARGET ${target})
-        if(APPLE)
-            target_compile_definitions(${target} PRIVATE
-                KEEL_MACOS_PROGRAM_MIN_VERSION="${_keel_macos_program_min_version}")
-        endif()
-        keel_enable_warnings(${target})
-    endif()
-endforeach()
+keel_enable_warnings(keel_host_driver)
 
 function(keel_apply_rpath target)
     if(_keel_rpaths AND UNIX)
@@ -750,7 +710,6 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
         endif()
     endforeach()
 endif()
-set(_keel_bootstrap_exclude_from_all "")
 set(_keel_stage1_bootstrap_env
     "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}")
 set(_keel_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-seed-bin")
@@ -760,37 +719,19 @@ if(KEELC_BOOTSTRAP)
     if(NOT EXISTS "${KEELC_BOOTSTRAP}")
         message(FATAL_ERROR "KEELC_BOOTSTRAP does not point to an existing file: ${KEELC_BOOTSTRAP}")
     endif()
-    set(_keel_bootstrap_exclude_from_all EXCLUDE_FROM_ALL)
     set(_keel_stage1_bootstrap_command "${KEELC_BOOTSTRAP}")
     if(KEELC_BOOTSTRAP MATCHES "\\.py$")
         list(PREPEND _keel_stage1_bootstrap_command "${Python3_EXECUTABLE}")
     endif()
     set(_keel_stage1_bootstrap_dep "${KEELC_BOOTSTRAP}")
-    # The C++ seed adds keel_backend_libs.rsp automatically when it sees the
-    # self-hosted backend entry points. A prebuilt Stage-1 compiler needs the
-    # explicit equivalent so its output links the host driver symbols.
-    set(_keel_stage1_bootstrap_flags --self-link)
     message(STATUS "Bootstrapping Stage-1 with prebuilt keelc: ${KEELC_BOOTSTRAP}")
-elseif(KEEL_BOOTSTRAP_FROM_SEED)
+else()
     if(NOT EXISTS "${KEEL_BOOTSTRAP_SEED}")
         message(FATAL_ERROR "KEEL_BOOTSTRAP_SEED does not point to an existing file: ${KEEL_BOOTSTRAP_SEED}")
     endif()
-    set(_keel_bootstrap_exclude_from_all EXCLUDE_FROM_ALL)
     set(_keel_stage1_bootstrap_command "${_keel_seed_exe}")
     set(_keel_stage1_bootstrap_dep "${_keel_seed_exe}")
-    set(_keel_stage1_bootstrap_flags --self-link)
     message(STATUS "Bootstrapping Stage-1 from KIR seed: ${KEEL_BOOTSTRAP_SEED}")
-else()
-    set(_keel_stage1_bootstrap_command "$<TARGET_FILE:keelc-bootstrap>")
-    set(_keel_stage1_bootstrap_dep keelc-bootstrap)
-    set(_keel_stage1_bootstrap_flags "")
-endif()
-
-if(KEEL_LEGACY_STAGE0 AND NOT KEEL_BOOTSTRAP_BACKEND_RSP)
-    add_executable(keelc-bootstrap ${_keel_bootstrap_exclude_from_all} src/main.cpp)
-    target_link_libraries(keelc-bootstrap PRIVATE keel_driver)
-    keel_enable_warnings(keelc-bootstrap)
-    keel_apply_rpath(keelc-bootstrap)
 endif()
 
 set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
@@ -885,7 +826,7 @@ add_custom_command(
     COMMAND ${_keel_stage1_bootstrap_env} ${_keel_stage1_bootstrap_command}
             build "stage1/keelc_s1.keel"
             -o "${_keel_stage1_exe}"
-            ${_keel_stage1_bootstrap_flags}
+            --self-link
             # Keep Debug bootstrap builds at -O0 and optimize all other configurations.
             "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -1352,29 +1293,21 @@ if(KEEL_NODE_EXECUTABLE)
             set_tests_properties(keelc_wasm_trace_recorder_tests PROPERTIES
                 ENVIRONMENT "CLANG=${KEEL_WASM_CLANG}")
         endif()
-        set(_keel_wasm_test_compilers "${_keel_public_exe}")
-        if(KEEL_LEGACY_STAGE0 AND NOT KEELC_BOOTSTRAP AND NOT KEEL_BOOTSTRAP_FROM_SEED)
-            list(PREPEND _keel_wasm_test_compilers "$<TARGET_FILE:keelc-bootstrap>")
-        endif()
         function(keel_add_wasm_node_test name mode)
             add_test(NAME "${name}" COMMAND "${KEEL_NODE_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_cli.mjs"
-                "${mode}" ${_keel_wasm_test_compilers})
+                "${mode}" "${_keel_public_exe}")
         endfunction()
         if(KEEL_HAS_RUNTIME_wasm32)
             keel_add_wasm_node_test(keelc_wasm32_node_tests wasm32-unknown-unknown)
             keel_add_wasm_node_test(keelc_wasm_layered_node_tests layered)
             add_test(NAME keelc_wasm_ai_split_e2e_tests COMMAND "${KEEL_NODE_EXECUTABLE}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_ai_split_e2e.mjs" ${_keel_wasm_test_compilers})
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_ai_split_e2e.mjs" "${_keel_public_exe}")
             if(KEEL_HAS_RUNTIME_wasip2)
                 keel_add_wasm_node_test(keelc_wasip2_node_tests wasm32-wasip2)
-                set(_keel_wasm_tier2_args "${CMAKE_CURRENT_BINARY_DIR}")
-                if(KEEL_LEGACY_STAGE0)
-                    list(APPEND _keel_wasm_tier2_args "$<TARGET_FILE:keelc-bootstrap>")
-                endif()
                 add_test(NAME keelc_wasm_stdlib_tier2 COMMAND "${KEEL_NODE_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_stdlib_tier2.mjs"
-                    ${_keel_wasm_tier2_args})
+                    "${CMAKE_CURRENT_BINARY_DIR}")
             endif()
         endif()
         if(KEEL_HAS_RUNTIME_wasm64)
@@ -1682,30 +1615,9 @@ exec "$KEEL_OBSD_TEST_BINARY" "$@"
     endif()
 endif()
 
-set(_keel_l3_tool_dispatch_args "${_keel_public_exe}")
-set(_keel_l3_tooling_ffi_args "${_keel_public_exe}")
-if(TARGET keelc-bootstrap)
-    # The optional comparisons also need Stage-0 when Stage-1 uses the seed.
-    set_target_properties(keelc-bootstrap PROPERTIES EXCLUDE_FROM_ALL FALSE)
-    list(APPEND _keel_l3_tool_dispatch_args --stage0-compiler "$<TARGET_FILE:keelc-bootstrap>")
-    list(APPEND _keel_l3_tooling_ffi_args --bootstrap "$<TARGET_FILE:keelc-bootstrap>")
-    add_test(NAME keelc_bmeta_stage0_comparison
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_lint_check.py"
-                "${_keel_public_exe}" "$<TARGET_FILE:keelc-bootstrap>" LintCheckMigrationTests.test_bmeta_body_cutoff)
-    add_test(NAME keelc_cgu_codegen_stage0_tests
-        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_pipeline.py"
-                Stage0CguCodegenTests)
-    set_tests_properties(keelc_cgu_codegen_stage0_tests PROPERTIES ENVIRONMENT
-        "KEELC=$<TARGET_FILE:keelc-bootstrap>;KEEL_STAGE0_LLVM_AS=${KEEL_L3_LLVM_AS}")
-    add_test(NAME keelc_llvm_perf_stage0_tests
-        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_pipeline.py"
-                Stage0LlvmPerfTests)
-    set_tests_properties(keelc_llvm_perf_stage0_tests PROPERTIES ENVIRONMENT
-        "KEELC=$<TARGET_FILE:keelc-bootstrap>;KEEL_STAGE0_LLVM_AS=${KEEL_L3_LLVM_AS};KEEL_STAGE0_PERF_COMPANION=${_keel_public_exe};KEEL_BACKEND_RSP=${_keel_backend_rsp}")
-endif()
-keel_add_migrated_l3_test(tool_dispatch ${_keel_l3_tool_dispatch_args})
+keel_add_migrated_l3_test(tool_dispatch "${_keel_public_exe}")
 set_tests_properties(keelc_tool_dispatch_tests PROPERTIES TIMEOUT 120)
-keel_add_migrated_l3_test(tooling_ffi ${_keel_l3_tooling_ffi_args})
+keel_add_migrated_l3_test(tooling_ffi "${_keel_public_exe}")
 
 # A test-only entry point lets the migrated test supply a missing build path
 # without moving archives that parallel compiler tests may be using.

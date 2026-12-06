@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|golden|v1|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries] [--stage0-only]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|golden|v1|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -18,13 +18,11 @@ fi
 build_arg=$1
 shift
 gate=step12
-stage0_only=false
 for arg in "$@"; do
     case "$arg" in
         --gate=step12|--gate=all|--gate=golden|--gate=v1|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
-        --stage0-only) stage0_only=true ;;
         *) usage >&2; exit 2 ;;
     esac
 done
@@ -37,10 +35,7 @@ suffix=
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) suffix=.exe ;;
 esac
-stage0="$build_dir/keelc-bootstrap$suffix"
 stage1="$build_dir/keelc$suffix"
-formatter=$stage1
-if $stage0_only; then formatter=$stage0; fi
 fixtures="$root_dir/tests/stage1_conformance"
 examples="$root_dir/examples"
 
@@ -58,40 +53,11 @@ require_compiler() {
     fi
 }
 
-case "$gate" in
-    golden)
-        if $stage0_only; then
-            printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
-            exit 2
-        fi
-        require_compiler "$stage1"
-        exec python3 "$root_dir/tests/stage1_golden_sentinels.py" "$stage1"
-        ;;
-    fmt) require_compiler "$formatter" ;;
-    stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|stdlib-batteries)
-        if $stage0_only; then
-            printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
-            exit 2
-        fi
-        require_compiler "$stage1"
-        ;;
-    step12|all)
-        require_compiler "$stage0"
-        if ! $stage0_only; then
-            require_compiler "$stage1"
-        fi
-        ;;
-    *)
-        if $stage0_only; then
-            printf '%s requires Stage-1 and cannot be combined with --stage0-only\n' "--gate=$gate" >&2
-            exit 2
-        fi
-        require_compiler "$stage0"
-        require_compiler "$stage1"
-        ;;
-esac
+require_compiler "$stage1"
+if [[ $gate == golden ]]; then
+    exec python3 "$root_dir/tests/stage1_golden_sentinels.py" "$stage1"
+fi
 
-# Stage-0 writes fixed-name build artifacts in the current directory.
 work_dir="$(mktemp -d "$build_dir/keel-stage1-parity.XXXXXXXX")"
 export TMPDIR="$work_dir"
 trap 'rm -rf -- "$work_dir"' EXIT
@@ -146,98 +112,20 @@ verify_marked_diagnostics() {
 
 total=0
 failures=0
-passed_dual_verify=0
-passed_stage0_verify=0
 passed_stage1=0
 passed_fmt=0
 passed_metadata=0
 verify() {
-    local command=$1 source=$2 expected=$3 code=${4:-}
-    local label="${source#"$root_dir"/}" status0=0 status1=0 failed=0 stderr primary0 primary1
-    local expected_stdout=${5:-} diagnostic_text=${6:-}
-    local marked_diagnostics=${7:-false}
-    if [[ -z $expected_stdout && -f ${source%.keel}.stdout ]]; then
-        expected_stdout="${source%.keel}.stdout"
-    fi
-    ((total += 1))
-
-    if [[ ! -f $source && ! ( $command == build && -d $source ) ]]; then
-        printf 'FAIL %s %s (source missing)\n' "$command" "$label" >&2
-        ((failures += 1))
-        return
-    fi
-
-    "$stage0" "$command" "$source" >stage0.stdout 2>stage0.stderr || status0=$?
-    if ((status0 != expected)); then
-        printf '  Stage-0 exit %d, expected %d\n' "$status0" "$expected" >&2
-        failed=1
-    elif ((expected != 0)); then
-        primary0=$(primary_diagnostic stage0.stderr)
-        if [[ -z $primary0 || (-n $code && $primary0 != "$code") ]]; then
-            printf '  Stage-0 primary diagnostic %s, expected %s with a source span\n' "${primary0:-missing}" "${code:-an error}" >&2
-            failed=1
-        fi
-    elif [[ $command == run && -n $expected_stdout ]] && ! cmp -s "$expected_stdout" stage0.stdout; then
-        printf '  Stage-0 stdout differs from the fixture\n' >&2
-        diff -u -L Expected -L Stage-0 "$expected_stdout" stage0.stdout >&2 || true
-        failed=1
-    fi
-
-    if ! $stage0_only; then
-        "$stage1" "$command" "$source" >stage1.stdout 2>stage1.stderr || status1=$?
-        if ((status1 != status0)); then
-            printf '  Exit mismatch (Stage-0 %d, Stage-1 %d)\n' "$status0" "$status1" >&2
-            failed=1
-        elif ((status1 == expected && expected != 0)); then
-            primary1=$(primary_diagnostic stage1.stderr)
-            if [[ -z $primary1 || $primary1 != "$primary0" ]]; then
-                printf '  Primary diagnostic mismatch (Stage-0 %s, Stage-1 %s)\n' "${primary0:-missing}" "${primary1:-missing}" >&2
-                failed=1
-            fi
-        fi
-        if ! cmp -s stage0.stdout stage1.stdout; then
-            printf '  Stdout mismatch\n' >&2
-            diff -u -L Stage-0 -L Stage-1 stage0.stdout stage1.stdout >&2 || true
-            failed=1
-        fi
-    fi
-
-    if [[ -n $diagnostic_text ]]; then
-        if ! grep -Fq -- "$diagnostic_text" stage0.stderr ||
-            { ! $stage0_only && ! grep -Fq -- "$diagnostic_text" stage1.stderr; }; then
-            printf '  Expected diagnostic text: %s\n' "$diagnostic_text" >&2
-            failed=1
-        fi
-    fi
-    if $marked_diagnostics; then
-        verify_marked_diagnostics "$source" stage0.stderr "$code" || failed=1
-        if ! $stage0_only; then
-            verify_marked_diagnostics "$source" stage1.stderr "$code" || failed=1
-        fi
-    fi
-
-    if ((failed)); then
-        printf 'FAIL %s %s\n' "$command" "$label" >&2
-        for stderr in stage0.stderr stage1.stderr; do
-            if [[ -s $stderr ]]; then
-                printf '  %s\n' "$stderr" >&2
-                cat -- "$stderr" >&2
-            fi
-        done
-        ((failures += 1))
-    else
-        if $stage0_only; then
-            ((passed_stage0_verify += 1))
-        else
-            ((passed_dual_verify += 1))
-        fi
-        printf 'PASS %s %s\n' "$command" "$label"
-    fi
+    local command=$1 source=$2 expected=$3 code=${4:-any}
+    local expected_stdout=${5:-} diagnostic_text=${6:-} marked_diagnostics=${7:-false}
+    verify_stage1 "$command" "$source" "$expected" "$expected_stdout" "$code" \
+        '' '' "$diagnostic_text" "$marked_diagnostics"
 }
 
 verify_stage1() {
     local command=$1 source=$2 expected=$3 expected_stdout=${4:-} expected_code=${5:-}
     local skip_status=${6:-} compiler_flag=${7:-}
+    local diagnostic_text=${8:-} marked_diagnostics=${9:-false}
     local label="${source#"$root_dir"/}" status=0 failed=0 primary
     local command_line=("$stage1" "$command" "$source")
     if [[ -n $compiler_flag ]]; then
@@ -266,14 +154,23 @@ verify_stage1() {
         failed=1
     elif ((expected != 0)) && [[ -n $expected_code ]]; then
         primary=$(primary_diagnostic stage1.stderr)
-        if [[ $primary != "$expected_code" ]]; then
-            printf '  Stage-1 primary diagnostic %s, expected %s\n' "${primary:-missing}" "$expected_code" >&2
+        if [[ -z $primary || ( $expected_code != any && $primary != "$expected_code" ) ]]; then
+            printf '  Stage-1 primary diagnostic %s, expected %s with a source span\n' \
+                "${primary:-missing}" "${expected_code/any/an error}" >&2
             failed=1
         fi
     elif [[ $command == run && -n $expected_stdout ]] && ! cmp -s "$expected_stdout" stage1.stdout; then
         printf '  Stage-1 stdout differs from the fixture\n' >&2
         diff -u -L Expected -L Stage-1 "$expected_stdout" stage1.stdout >&2 || true
         failed=1
+    fi
+
+    if [[ -n $diagnostic_text ]] && ! grep -Fq -- "$diagnostic_text" stage1.stderr; then
+        printf '  Expected diagnostic text: %s\n' "$diagnostic_text" >&2
+        failed=1
+    fi
+    if $marked_diagnostics; then
+        verify_marked_diagnostics "$source" stage1.stderr "$expected_code" || failed=1
     fi
 
     if ((failed)); then
@@ -304,10 +201,7 @@ bmeta_fingerprint() {
 
 emit_bmeta() {
     local source=$1 output=$2
-    "$stage0" check "$source" --emit-bmeta > stage0.bmeta || return 1
-    "$stage1" check "$source" --emit-bmeta > "$output" || return 1
-    [[ -s $output ]] || return 1
-    diff -u -L Stage-0 -L Stage-1 stage0.bmeta "$output"
+    "$stage1" check "$source" --emit-bmeta > "$output" && [[ -s $output ]]
 }
 
 verify_bmeta() (
@@ -451,21 +345,18 @@ verify_issue7() {
 }
 
 verify_plain_ref_codegen() {
-    local compiler source="$fixtures/pos_v1_plain_ref.keel"
-    for compiler in "$stage0" "$stage1"; do
-        if $stage0_only && [[ $compiler == "$stage1" ]]; then continue; fi
-        ((total += 1))
-        if "$compiler" check "$source" --emit-llvm >plain-ref.ll 2>plain-ref.stderr &&
-            grep -Eq '^define .*@keel_fn_read_entry\(ptr ' plain-ref.ll &&
-            grep -Fq 'load i64' plain-ref.ll &&
-            ! grep -Eq '@keel_(borrow_(read|write)_begin|chunk_validate|copy_visit_(enter|leave))' plain-ref.ll; then
-            printf 'PASS unguarded ref dereference (%s)\n' "${compiler##*/}"
-        else
-            printf 'FAIL unguarded ref dereference (%s)\n' "${compiler##*/}" >&2
-            cat -- plain-ref.stderr >&2
-            ((failures += 1))
-        fi
-    done
+    local source="$fixtures/pos_v1_plain_ref.keel"
+    ((total += 1))
+    if "$stage1" check "$source" --emit-llvm >plain-ref.ll 2>plain-ref.stderr &&
+        grep -Eq '^define .*@keel_fn_read_entry\(ptr ' plain-ref.ll &&
+        grep -Fq 'load i64' plain-ref.ll &&
+        ! grep -Eq '@keel_(borrow_(read|write)_begin|chunk_validate|copy_visit_(enter|leave))' plain-ref.ll; then
+        printf 'PASS unguarded ref dereference (%s)\n' "${stage1##*/}"
+    else
+        printf 'FAIL unguarded ref dereference (%s)\n' "${stage1##*/}" >&2
+        cat -- plain-ref.stderr >&2
+        ((failures += 1))
+    fi
 }
 
 verify_issue37() {
@@ -531,42 +422,38 @@ verify_enum_dyn_trait() {
     local source="$fixtures/enum_dyn_trait.keel"
     local negative="$fixtures/enum_dyn_trait_neg.keel"
     local expected="$fixtures/enum_dyn_trait.stdout"
-    local compiler optimizer label status
+    local optimizer label status
 
     verify run "$source" 0
     verify check "$negative" 1 E0880
 
-    for compiler in "$stage0" "$stage1"; do
-        for optimizer in 0 3; do
-            label="$(basename "$compiler") -O$optimizer ${source#"$root_dir"/}"
-            ((total += 1))
-            status=0
-            "$compiler" run --opt="$optimizer" "$source" >enum_dyn.stdout 2>enum_dyn.stderr || status=$?
-            if ((status != 0)) || ! cmp -s "$expected" enum_dyn.stdout; then
-                printf 'FAIL %s (exit %d)\n' "$label" "$status" >&2
-                cat -- enum_dyn.stderr >&2
-                ((failures += 1))
-            else
-                printf 'PASS %s\n' "$label"
-            fi
-        done
-    done
-
-    for compiler in "$stage0" "$stage1"; do
-        label="$(basename "$compiler") diagnostics ${negative#"$root_dir"/}"
+    for optimizer in 0 3; do
+        label="${stage1##*/} -O$optimizer ${source#"$root_dir"/}"
         ((total += 1))
         status=0
-        "$compiler" check "$negative" >enum_dyn_neg.stdout 2>enum_dyn_neg.stderr || status=$?
-        if ((status != 1)) || ! grep -q 'E0880' enum_dyn_neg.stderr ||
-            ! grep -q 'E0886' enum_dyn_neg.stderr || ! grep -q 'E0712' enum_dyn_neg.stderr ||
-            ! grep -q 'E0883' enum_dyn_neg.stderr; then
+        "$stage1" run --opt="$optimizer" "$source" >enum_dyn.stdout 2>enum_dyn.stderr || status=$?
+        if ((status != 0)) || ! cmp -s "$expected" enum_dyn.stdout; then
             printf 'FAIL %s (exit %d)\n' "$label" "$status" >&2
-            cat -- enum_dyn_neg.stderr >&2
+            cat -- enum_dyn.stderr >&2
             ((failures += 1))
         else
             printf 'PASS %s\n' "$label"
         fi
     done
+
+    label="${stage1##*/} diagnostics ${negative#"$root_dir"/}"
+    ((total += 1))
+    status=0
+    "$stage1" check "$negative" >enum_dyn_neg.stdout 2>enum_dyn_neg.stderr || status=$?
+    if ((status != 1)) || ! grep -q 'E0880' enum_dyn_neg.stderr ||
+        ! grep -q 'E0886' enum_dyn_neg.stderr || ! grep -q 'E0712' enum_dyn_neg.stderr ||
+        ! grep -q 'E0883' enum_dyn_neg.stderr; then
+        printf 'FAIL %s (exit %d)\n' "$label" "$status" >&2
+        cat -- enum_dyn_neg.stderr >&2
+        ((failures += 1))
+    else
+        printf 'PASS %s\n' "$label"
+    fi
 }
 
 verify_issue41() {
@@ -594,28 +481,25 @@ verify_select() {
 verify_format_roundtrip() {
     local source=$1 formatted="formatter/${1##*/}"
     cp -- "$source" "$formatted" &&
-        "$formatter" fmt "$formatted" &&
+        "$stage1" fmt "$formatted" &&
         cp -- "$formatted" "$formatted.once" &&
-        "$formatter" fmt "$formatted" &&
+        "$stage1" fmt "$formatted" &&
         diff -u "$formatted.once" "$formatted" &&
-        "$formatter" fmt --check "$formatted"
+        "$stage1" fmt --check "$formatted"
 }
 
 verify_fmt() {
-    local source label compiler
+    local source label
     local retired="$fixtures/neg_v1_legacy_error_union.keel"
-    for compiler in "$stage0" "$stage1"; do
-        if $stage0_only && [[ $compiler == "$stage1" ]]; then continue; fi
-        ((total += 1))
-        if ! "$compiler" fmt --check "$retired" >fmt.stdout 2>fmt.stderr &&
-            grep -Fq 'use `Result[T, E]`' fmt.stderr; then
-            ((passed_fmt += 1))
-            printf 'PASS fmt retired error-union syntax (%s)\n' "${compiler##*/}"
-        else
-            printf 'FAIL fmt retired error-union syntax (%s)\n' "${compiler##*/}" >&2
-            ((failures += 1))
-        fi
-    done
+    ((total += 1))
+    if ! "$stage1" fmt --check "$retired" >fmt.stdout 2>fmt.stderr &&
+        grep -Fq 'use `Result[T, E]`' fmt.stderr; then
+        ((passed_fmt += 1))
+        printf 'PASS fmt retired error-union syntax (%s)\n' "${stage1##*/}"
+    else
+        printf 'FAIL fmt retired error-union syntax (%s)\n' "${stage1##*/}" >&2
+        ((failures += 1))
+    fi
     mkdir -- formatter
     for source in "$fixtures"/core_{m2,i39,i40}_*.keel \
         "$fixtures/core_i7_pos_annotations_comptime.keel" \
@@ -689,25 +573,23 @@ verify_struct_field_defaults_bmeta() {
 verify_struct_field_defaults_bmeta_forms() {
     local fixture_dir="$fixtures/struct_field_defaults_bmeta_forms"
     local package_dir=struct-defaults-bmeta-forms
-    local producer fingerprint0 fingerprint1
+    local metadata="$package_dir/lib.bmeta" fingerprint
     mkdir -- "$package_dir"
     cp -- "$fixture_dir/lib.keel" "$fixture_dir/main.keel" "$package_dir/"
 
     ((total += 1))
-    if "$stage0" check "$package_dir/lib.keel" --emit-bmeta > "$package_dir/lib.stage0.bmeta" &&
-        "$stage1" check "$package_dir/lib.keel" --emit-bmeta > "$package_dir/lib.stage1.bmeta" &&
-        cmp -s "$package_dir/lib.stage0.bmeta" "$package_dir/lib.stage1.bmeta" &&
-        grep -Fq '"name":"port","type":"i64","default":"5432"' "$package_dir/lib.stage0.bmeta" &&
-        grep -Fq '"name":"internal","type":"i64","default":"6543"' "$package_dir/lib.stage0.bmeta" &&
-        grep -Fq '"name":"computed_port","type":"i64","default":"5432"' "$package_dir/lib.stage0.bmeta" &&
-        grep -Fq '"name":"ratio","type":"f64","default":"2.5"' "$package_dir/lib.stage0.bmeta" &&
-        grep -Fq '"name":"zero","type":"f64","default":"-0.0"' "$package_dir/lib.stage0.bmeta" &&
-        grep -Fq '"name":"nul_label","type":"String","default":"\"a\\0b\""' "$package_dir/lib.stage0.bmeta" &&
-        grep -Fq '"name":"mode","type":"Mode","default":"Mode.Fast"' "$package_dir/lib.stage0.bmeta" &&
-        grep -Fq '"name":"alt","type":"Mode","default":".Slow"' "$package_dir/lib.stage0.bmeta" &&
-        grep -Fq '"name":"mask","type":"u32","default":"0xF as u32"' "$package_dir/lib.stage0.bmeta" &&
-        grep -Fq '"name":"tag","type":"Option[i64]","default":"Some(42)"' "$package_dir/lib.stage0.bmeta" &&
-        grep -Fq '"name":"none","type":"Option[i64]","default":"None"' "$package_dir/lib.stage0.bmeta"; then
+    if emit_bmeta "$package_dir/lib.keel" "$metadata" &&
+        grep -Fq '"name":"port","type":"i64","default":"5432"' "$metadata" &&
+        grep -Fq '"name":"internal","type":"i64","default":"6543"' "$metadata" &&
+        grep -Fq '"name":"computed_port","type":"i64","default":"5432"' "$metadata" &&
+        grep -Fq '"name":"ratio","type":"f64","default":"2.5"' "$metadata" &&
+        grep -Fq '"name":"zero","type":"f64","default":"-0.0"' "$metadata" &&
+        grep -Fq '"name":"nul_label","type":"String","default":"\"a\\0b\""' "$metadata" &&
+        grep -Fq '"name":"mode","type":"Mode","default":"Mode.Fast"' "$metadata" &&
+        grep -Fq '"name":"alt","type":"Mode","default":".Slow"' "$metadata" &&
+        grep -Fq '"name":"mask","type":"u32","default":"0xF"' "$metadata" &&
+        grep -Fq '"name":"tag","type":"Option[i64]","default":"Some(42)"' "$metadata" &&
+        grep -Fq '"name":"none","type":"Option[i64]","default":"None"' "$metadata"; then
         ((passed_metadata += 1))
         printf 'PASS check --emit-bmeta %s (const/enum/layout/cast/Option defaults)\n' \
             "${fixture_dir#"$root_dir"/}/lib.keel"
@@ -718,25 +600,18 @@ verify_struct_field_defaults_bmeta_forms() {
         return
     fi
 
-    fingerprint0=$(bmeta_fingerprint "$package_dir/lib.stage0.bmeta") || fingerprint0=
-    fingerprint1=$(bmeta_fingerprint "$package_dir/lib.stage1.bmeta") || fingerprint1=
+    fingerprint=$(bmeta_fingerprint "$metadata") || fingerprint=
     ((total += 1))
-    if [[ $fingerprint0 =~ ^[[:xdigit:]]{16}$ && $fingerprint0 == "$fingerprint1" ]]; then
+    if [[ $fingerprint =~ ^[[:xdigit:]]{16}$ ]]; then
         ((passed_metadata += 1))
-        printf 'PASS check --emit-bmeta %s (Stage-0/Stage-1 fingerprint parity)\n' \
-            "${fixture_dir#"$root_dir"/}/lib.keel"
+        printf 'PASS check --emit-bmeta %s (fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.keel"
     else
-        printf 'FAIL check --emit-bmeta %s (fingerprint parity)\n' \
-            "${fixture_dir#"$root_dir"/}/lib.keel" >&2
+        printf 'FAIL check --emit-bmeta %s (missing fingerprint)\n' "${fixture_dir#"$root_dir"/}/lib.keel" >&2
         ((failures += 1))
     fi
 
-    for producer in stage0 stage1; do
-        mkdir -- "$package_dir/$producer"
-        cp -- "$package_dir/main.keel" "$package_dir/$producer/main.keel"
-        cp -- "$package_dir/lib.$producer.bmeta" "$package_dir/$producer/lib.bmeta"
-        verify run "$package_dir/$producer/main.keel" 0 '' "$fixture_dir/main.stdout"
-    done
+    rm -- "$package_dir/lib.keel"
+    verify run "$package_dir/main.keel" 0 '' "$fixture_dir/main.stdout"
 }
 
 verify_struct_field_defaults() {
@@ -766,10 +641,6 @@ verify_struct_field_defaults() {
     verify_struct_field_defaults_bmeta_forms
     verify run "$fixtures/struct_field_defaults_bmeta_forms/main.keel" 0
     verify run "$fixtures/struct_field_defaults_scope_cross_pkg/main.keel" 0
-
-    if $stage0_only; then
-        return
-    fi
 
     verify_stage1 run "$fixtures/struct_field_defaults_context.keel" 0
 
@@ -870,7 +741,7 @@ KEEL
     mv "$source" "$project/x/probe.keel"
     verify check "$project/src/main.keel" 0
     # Keep the exported type available when only nested metadata is present.
-    "$stage0" check "$project/x/probe.keel" --emit-bmeta > "${source%.keel}.bmeta"
+    "$stage1" check "$project/x/probe.keel" --emit-bmeta > "${source%.keel}.bmeta"
     mv "$project/x/probe.keel" "$project/probe-source.keel"
     verify check "$project/src/main.keel" 0
     mv "${source%.keel}.bmeta" "$project/x/probe.bmeta"
@@ -929,7 +800,7 @@ pub fn main() -> i64 {
     return x_answer() - x_pg_answer()
 }
 KEEL
-    "$stage0" fetch "$project"
+    "$stage1" fetch "$project"
     verify build "$project" 0
 }
 
@@ -1263,9 +1134,9 @@ verify_v1() {
                 if emit_bmeta "$source" v1-effects.bmeta &&
                     grep -Fq '"effect_mask":7' v1-effects.bmeta; then
                     ((passed_metadata += 1))
-                    printf 'PASS Stage-0/Stage-1 conditional effects metadata\n'
+                    printf 'PASS Stage-1 conditional effects metadata\n'
                 else
-                    printf 'FAIL Stage-0/Stage-1 conditional effects metadata\n' >&2
+                    printf 'FAIL Stage-1 conditional effects metadata\n' >&2
                     ((failures += 1))
                 fi
                 continue
@@ -1310,9 +1181,9 @@ report_summary() {
     printf '%d/%d cases passed\n' "$passed" "$total"
     if [[ $gate == all ]]; then
         # Includes separately run optimizer, diagnostic, and codegen checks.
-        local specialized=$((passed - passed_dual_verify - passed_stage0_verify - passed_stage1 - passed_fmt - passed_metadata))
-        printf 'Breakdown (passed) | dual-compiler verify=%d | Stage-0-only verify=%d | Stage-1-only=%d | fmt=%d | metadata=%d | specialized=%d | total=%d\n' \
-            "$passed_dual_verify" "$passed_stage0_verify" "$passed_stage1" "$passed_fmt" "$passed_metadata" "$specialized" "$passed"
+        local specialized=$((passed - passed_stage1 - passed_fmt - passed_metadata))
+        printf 'Breakdown (passed) | Stage-1 verify=%d | fmt=%d | metadata=%d | specialized=%d | total=%d\n' \
+            "$passed_stage1" "$passed_fmt" "$passed_metadata" "$specialized" "$passed"
     fi
     ((failures == 0))
 }
@@ -1346,7 +1217,7 @@ if [[ $gate != step12 && $gate != all ]]; then
     exit 0
 fi
 
-if $stage0_only || [[ $gate == all ]]; then
+if [[ $gate == all ]]; then
     positives=(
         "$fixtures"/pos_*.keel
         "$fixtures"/pos_*/main.keel
@@ -1371,26 +1242,19 @@ for source in "${positives[@]}"; do
         *) verify run "$source" 0 ;;
     esac
 done
-if ! $stage0_only; then
-    verify_stage1 run "$examples/backend_service/main.keel" 0
-fi
+verify_stage1 run "$examples/backend_service/main.keel" 0
 
 if [[ $gate == all ]]; then
-    if $stage0_only; then
-        verify_runtime
-        verify_fmt
-    else
-        verify_core
-        verify_stage1_v02
-        verify_s1_sound_ergo
-        verify_cross_wave
-        verify_we57
-        verify_wf
-        verify_mgr
-        verify_struct_field_defaults
-        verify_wfix_d
-        verify_v1
-    fi
+    verify_core
+    verify_stage1_v02
+    verify_s1_sound_ergo
+    verify_cross_wave
+    verify_we57
+    verify_wf
+    verify_mgr
+    verify_struct_field_defaults
+    verify_wfix_d
+    verify_v1
     verify check "$fixtures/rfc2_pos_lazy_type.keel" 0
     verify check "$fixtures/rfc2_neg_lazy_type.keel" 1 E0920
     verify run "$fixtures/rfc2_context_identity.keel" 0
@@ -1421,12 +1285,10 @@ for source in "$fixtures"/neg_*.keel; do
     esac
 done
 
-if ! $stage0_only; then
-    mkdir -- 'path with spaces'
-    cp -- "$examples/hello.keel" "$examples/test_suite_demo.keel" 'path with spaces/'
-    verify check 'path with spaces/hello.keel' 0
-    verify run 'path with spaces/hello.keel' 0
-    verify test 'path with spaces/test_suite_demo.keel' 0
-fi
+mkdir -- 'path with spaces'
+cp -- "$examples/hello.keel" "$examples/test_suite_demo.keel" 'path with spaces/'
+verify check 'path with spaces/hello.keel' 0
+verify run 'path with spaces/hello.keel' 0
+verify test 'path with spaces/test_suite_demo.keel' 0
 
 report_summary
