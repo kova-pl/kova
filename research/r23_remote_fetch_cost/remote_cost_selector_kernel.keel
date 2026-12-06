@@ -1,0 +1,44 @@
+package keelc_stage1
+
+// R-23 (KOV-380) Zero-C++ Pure-Kovar Kernel:
+// Dual offset-space (identity_uncompressed vs representation_wire) resume check
+// and EWMA RTT/bandwidth net-cost selector with local-recompute circuit breaker.
+
+pub struct NetCostSelection {
+    pub use_remote_zlib: bool,
+    pub circuit_break_to_local: bool,
+    pub predicted_remote_ms_x100: u64,
+}
+
+pub fn select_r23_fetch_or_recompute(
+    uncompressed_bytes: u64,
+    ewma_rtt_ms: u64,
+    ewma_bw_mbps: u64,
+    est_local_compile_ms: u64,
+    consecutive_transport_faults: u32,
+) -> NetCostSelection {
+    if consecutive_transport_faults >= 2 {
+        return NetCostSelection {
+            use_remote_zlib: false,
+            circuit_break_to_local: true,
+            predicted_remote_ms_x100: 0,
+        }
+    }
+    if uncompressed_bytes < 65536 && ewma_rtt_ms >= 25 {
+        return NetCostSelection {
+            use_remote_zlib: false,
+            circuit_break_to_local: false,
+            predicted_remote_ms_x100: ewma_rtt_ms * 100,
+        }
+    }
+    let safe_bw = if ewma_bw_mbps == 0 { 1 } else { ewma_bw_mbps }
+    let wire_bits = (uncompressed_bytes * 28 * 8) / 100
+    let transfer_ms_x100 = (wire_bits * 100) / (safe_bw * 1000)
+    let total_remote_x100 = (ewma_rtt_ms * 100) + transfer_ms_x100
+    let threshold_x100 = est_local_compile_ms * 85
+    return NetCostSelection {
+        use_remote_zlib: total_remote_x100 < threshold_x100,
+        circuit_break_to_local: false,
+        predicted_remote_ms_x100: total_remote_x100,
+    }
+}
