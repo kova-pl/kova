@@ -1,8 +1,8 @@
-"""Reference evaluator for the Kovar authority contract.
+"""Reference evaluator for the Kova authority contract.
 
 The module intentionally has no dependencies outside the Python standard
 library.  It is a normative executable model for the JSON representation of
-``kovar.mod`` requirements, host grants, attenuation/delegation decisions, and
+``kova.mod`` requirements, host grants, attenuation/delegation decisions, and
 structured audit events.
 """
 
@@ -17,13 +17,22 @@ import re
 from typing import Any, Iterable, Mapping
 
 
-MANIFEST_SCHEMA = "kovar.mod/v1"
-GRAPH_SCHEMA = "kovar.authority.graph/v1"
-GRANT_SCHEMA = "kovar.authority.grant/v1"
-REQUEST_SCHEMA = "kovar.authority.request/v1"
-DECISION_SCHEMA = "kovar.authority.decision/v1"
-AUDIT_SCHEMA = "kovar.authority.audit/v1"
-AUDIT_REPORT_SCHEMA = "kovar.authority.audit-report/v1"
+MANIFEST_SCHEMA = "kova.mod/v1"
+GRAPH_SCHEMA = "kova.authority.graph/v1"
+GRANT_SCHEMA = "kova.authority.grant/v1"
+REQUEST_SCHEMA = "kova.authority.request/v1"
+DECISION_SCHEMA = "kova.authority.decision/v1"
+AUDIT_SCHEMA = "kova.authority.audit/v1"
+AUDIT_REPORT_SCHEMA = "kova.authority.audit-report/v1"
+
+# Accept the former product name only while repository fixtures migrate in
+# later tasks.  Serialized decisions always use the canonical ``kova`` names.
+LEGACY_SCHEMA_ALIASES = {
+    MANIFEST_SCHEMA: "kovar.mod/v1",
+    GRAPH_SCHEMA: "kovar.authority.graph/v1",
+    GRANT_SCHEMA: "kovar.authority.grant/v1",
+    REQUEST_SCHEMA: "kovar.authority.request/v1",
+}
 
 DOMAINS = ("fs", "net", "proc", "env")
 ACTIONS = {
@@ -136,7 +145,8 @@ def _package_name(value: Any, where: str) -> str:
 
 
 def _schema(value: Mapping[str, Any], expected: str, where: str) -> None:
-    if value.get("schema") != expected:
+    actual = value.get("schema")
+    if actual != expected and actual != LEGACY_SCHEMA_ALIASES.get(expected):
         _fail(where, f"schema must be {expected!r}")
 
 
@@ -1016,7 +1026,7 @@ def authorize_capability(
             category="static",
             message=(
                 f"package {manifest.name!r} did not declare the requested "
-                f"{capability.domain}.{capability.action} scope in kovar.mod"
+                f"{capability.domain}.{capability.action} scope in kova.mod"
             ),
             details={
                 "declared_domains": _display_domains(manifest.capabilities),
@@ -1358,7 +1368,7 @@ class CompileResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema": "kovar.authority.compile-result/v1",
+            "schema": "kova.authority.compile-result/v1",
             "ok": self.ok,
             "boundary": self.boundary,
             "issues": [issue.to_dict() for issue in self.issues],
@@ -1444,7 +1454,7 @@ class DelegationResult:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "schema": "kovar.authority.delegation/v1",
+            "schema": "kova.authority.delegation/v1",
             "allowed": self.allowed,
             "boundary": self.boundary,
             "effective_grant_id": (

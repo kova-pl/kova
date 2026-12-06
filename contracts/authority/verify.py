@@ -978,6 +978,72 @@ class DelegationTests(unittest.TestCase):
 
 
 class ValidationTests(unittest.TestCase):
+    def test_canonical_schema_identifiers_are_kova(self):
+        self.assertEqual(authority.MANIFEST_SCHEMA, "kova.mod/v1")
+        self.assertEqual(authority.GRAPH_SCHEMA, "kova.authority.graph/v1")
+        self.assertEqual(authority.GRANT_SCHEMA, "kova.authority.grant/v1")
+        self.assertEqual(authority.REQUEST_SCHEMA, "kova.authority.request/v1")
+        self.assertEqual(authority.DECISION_SCHEMA, "kova.authority.decision/v1")
+        self.assertEqual(authority.AUDIT_SCHEMA, "kova.authority.audit/v1")
+        self.assertEqual(
+            authority.AUDIT_REPORT_SCHEMA, "kova.authority.audit-report/v1"
+        )
+
+    def test_legacy_schema_identifiers_remain_accepted_during_migration(self):
+        manifest = authority.Manifest.from_dict(
+            {
+                "schema": "kovar.mod/v1",
+                "name": "legacy_manifest",
+                "version": "1.0.0",
+                "capabilities": [".fs"],
+                "requires": {},
+            }
+        )
+        self.assertEqual(manifest.name, "legacy_manifest")
+        grant = authority.Grant.from_dict(
+            {
+                "schema": "kovar.authority.grant/v1",
+                "id": "legacy-grant",
+                "boundaries": ["mcp_test"],
+                "allow": {},
+            }
+        )
+        self.assertEqual(grant.id, "legacy-grant")
+        manifest_data = {
+            "schema": "kovar.mod/v1",
+            "name": "legacy_manifest",
+            "version": "1.0.0",
+            "capabilities": [".fs"],
+            "requires": {},
+        }
+        graph = authority.PackageGraph.from_dict(
+            {
+                "schema": "kovar.authority.graph/v1",
+                "root": "legacy_manifest",
+                "packages": {"legacy_manifest": manifest_data},
+            }
+        )
+        decision = authority.evaluate_request(
+            {
+                "schema": "kovar.authority.request/v1",
+                "boundary": "mcp_test",
+                "package": "legacy_manifest",
+                "domain": "fs",
+                "action": "read",
+                "resource": {
+                    "type": "path",
+                    "path": "/workspace/src/main.keel",
+                },
+            },
+            graph.packages["legacy_manifest"],
+            grant,
+        )
+        self.assertEqual(decision.to_dict()["schema"], authority.DECISION_SCHEMA)
+        self.assertEqual(
+            authority.audit_package_graph(graph)["schema"],
+            authority.AUDIT_REPORT_SCHEMA,
+        )
+
     def test_rejects_malformed_scopes(self):
         malformed = [
             {
@@ -1057,7 +1123,7 @@ class ValidationTests(unittest.TestCase):
         self.assertIsNotNone(re.search(pattern, "/workspace/src/main.keel"))
 
     def test_connect_and_listen_without_ports_fail_before_authorization(self):
-        for action, host in (("connect", "api.kavar.dev"), ("listen", "127.0.0.1")):
+        for action, host in (("connect", "api.kova.dev"), ("listen", "127.0.0.1")):
             with self.subTest(action=action):
                 request = {
                     "schema": authority.REQUEST_SCHEMA,
@@ -1104,7 +1170,7 @@ class ValidationTests(unittest.TestCase):
     def test_schema_documents_are_valid_json(self):
         expected = {
             "capability-map.schema.json",
-            "kovar.mod.schema.json",
+            "kova.mod.schema.json",
             "grant.schema.json",
             "request.schema.json",
             "audit-event.schema.json",
@@ -1114,6 +1180,13 @@ class ValidationTests(unittest.TestCase):
             path.name for path in HERE.glob("*.schema.json")
         }
         self.assertTrue(expected <= actual)
+        schema_ids = {
+            "kova.mod.schema.json": authority.MANIFEST_SCHEMA,
+            "grant.schema.json": authority.GRANT_SCHEMA,
+            "request.schema.json": authority.REQUEST_SCHEMA,
+            "audit-event.schema.json": authority.AUDIT_SCHEMA,
+            "decision.schema.json": authority.DECISION_SCHEMA,
+        }
         for name in sorted(expected):
             with self.subTest(schema=name):
                 value = json.loads((HERE / name).read_text(encoding="utf-8"))
@@ -1121,6 +1194,19 @@ class ValidationTests(unittest.TestCase):
                     value["$schema"],
                     "https://json-schema.org/draft/2020-12/schema",
                 )
+                if name in schema_ids:
+                    schema_property = value["properties"]["schema"]
+                    if "const" in schema_property:
+                        self.assertEqual(schema_property["const"], schema_ids[name])
+                    else:
+                        self.assertEqual(schema_property["enum"][0], schema_ids[name])
+                        self.assertEqual(
+                            set(schema_property["enum"]),
+                            {
+                                schema_ids[name],
+                                authority.LEGACY_SCHEMA_ALIASES[schema_ids[name]],
+                            },
+                        )
                 refs = []
 
                 def collect_refs(node):
