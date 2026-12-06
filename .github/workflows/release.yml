@@ -602,7 +602,7 @@ jobs:
           name: keel-bundle-${{ needs.plan.outputs.version }}
           path: legacy-release
 
-      - name: Publish the Kova distribution release
+      - name: Publish the Kova and legacy release bundles
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.KOVA_RELEASE_TOKEN || secrets.KEEL_RELEASE_TOKEN || github.token }}
@@ -617,83 +617,72 @@ jobs:
           CHECK_MODE: ${{ needs.plan.outputs.check-mode }}
         run: |
           export LC_ALL=C
-          assets=(release/kova-v*.tar.gz release/kova-v*.zip release/SHA256SUMS.txt release/manifest.json)
           tags=("$CANONICAL_TAG" "release/$CANONICAL_TAG")
+          dist_token=$GH_TOKEN
+          shared_repo=false
+          dist_repo_key=$(tr '[:upper:]' '[:lower:]' <<< "$GH_REPO")
+          source_repo_key=$(tr '[:upper:]' '[:lower:]' <<< "$GITHUB_REPOSITORY")
+          if [[ "$dist_repo_key" == "$source_repo_key" ]]; then
+            shared_repo=true
+            dist_token=$SOURCE_TOKEN
+          fi
           fail() {
             echo "::error::$*"
             exit 1
           }
 
-          # Re-check the artifact downloaded from the build run before any
-          # remote tag or release operation.
-          if ! (cd release && sha256sum --check --strict SHA256SUMS.txt >/dev/null); then
-            fail "Downloaded release bundle failed checksum verification."
-          fi
-          jq -e --arg commit "$SOURCE_COMMIT" '.source_commit == $commit' release/manifest.json >/dev/null ||
-            fail "Downloaded release bundle does not match the source commit."
-          jq -e --arg version "$CANONICAL_TAG" --arg alias "release/$CANONICAL_TAG" '
-            .schema_version == 1
-              and .version == $version
-              and (.release_tag == $version or .release_tag == $alias)
-          ' release/manifest.json >/dev/null ||
-            fail "Downloaded release bundle has an unexpected version or tag."
-
-          expected_archives=$(cd release && sha256sum kova-v*.tar.gz kova-v*.zip |
-            jq -Rn '[inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0])}]')
-          jq -e --argjson expected "$expected_archives" '
-            [.artifacts[] | {name: .filename, digest: ("sha256:" + .sha256)}]
-            | sort_by(.name) == ($expected | sort_by(.name))
-          ' release/manifest.json >/dev/null ||
-            fail "Downloaded manifest digests do not match the release archives."
-
-          work=$(mktemp -d)
-          trap 'rm -rf -- "$work"' EXIT
-          manifest_tags=()
-          manifest_paths=()
-          manifest_index=0
-          for tag in "${tags[@]}"; do
-            manifest_for_tag() {
-              local wanted=$1 index
-              for index in "${!manifest_tags[@]}"; do
-                if [[ "${manifest_tags[$index]}" == "$wanted" ]]; then
-                  printf '%s\n' "${manifest_paths[$index]}"
-                  return 0
-                fi
-              done
-              return 1
-            }
-            manifest_for_tag "$tag" >/dev/null && continue
-            manifest="$work/manifest-$manifest_index.json"
-            RELEASE_TAG="$tag" scripts/publish_dist.sh "$CHECK_MODE" \
-              "$GH_REPO" "$RELEASE_CHANNEL" "$RELEASE_VERSION" "$SOURCE_COMMIT" release >/dev/null
-            mv -- release/manifest.json "$manifest"
-            manifest_tags+=("$tag")
-            manifest_paths+=("$manifest")
-            manifest_index=$((manifest_index + 1))
-          done
-          for tag in "${tags[@]}"; do
-            manifest=$(manifest_for_tag "$tag")
-            jq -e --arg tag "$tag" --arg version "$CANONICAL_TAG" \
-                --arg commit "$SOURCE_COMMIT" '
-              .schema_version == 1
-                and .version == $version
-                and .release_tag == $tag
-                and .source_commit == $commit
-            ' "$manifest" >/dev/null ||
-              fail "Generated manifest for $tag has an unexpected version, tag, or commit."
+          verify_downloaded_bundle() {
+            local directory=$1 branding=$2 tag=$3 alternate=$4 expected_archives
+            if ! (cd "$directory" && sha256sum --check --strict SHA256SUMS.txt >/dev/null); then
+              fail "Downloaded $branding bundle failed checksum verification."
+            fi
+            jq -e --arg commit "$SOURCE_COMMIT" --arg version "$RELEASE_VERSION" \
+                --arg tag "$tag" --arg alternate "$alternate" '
+              .schema_version == 1 and .source_commit == $commit and .version == $version
+                and (.release_tag == $tag or .release_tag == $alternate)
+            ' "$directory/manifest.json" >/dev/null ||
+              fail "Downloaded $branding bundle has an unexpected version, tag, or commit."
+            expected_archives=$(cd "$directory" && sha256sum "$branding"-v*.tar.gz "$branding"-v*.zip |
+              jq -Rn '[inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0])}]')
             jq -e --argjson expected "$expected_archives" '
               [.artifacts[] | {name: .filename, digest: ("sha256:" + .sha256)}]
               | sort_by(.name) == ($expected | sort_by(.name))
-            ' "$manifest" >/dev/null ||
-              fail "Generated manifest for $tag does not match the release archives."
-          done
-
-          expected_for_tag() {
-            local tag=$1
-            cp -- "$(manifest_for_tag "$tag")" release/manifest.json
-            (cd release && sha256sum kova-v*.tar.gz kova-v*.zip SHA256SUMS.txt manifest.json |
-              jq -Rn '[inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0])}]')
+            ' "$directory/manifest.json" >/dev/null ||
+              fail "Downloaded $branding manifest digests do not match the release archives."
           }
+          verify_downloaded_bundle release kova "$CANONICAL_TAG" "release/$CANONICAL_TAG"
+          if [[ "$RELEASE_CHANNEL" == stable ]]; then
+            verify_downloaded_bundle legacy-release keel "$TAG" "$TAG"
+          fi
+
+          # Stage the exact files used for digest comparison and publication.
+          # Keep the staging directory on the workspace filesystem for hard links.
+          work=$(mktemp -d "$PWD/.release-publish.XXXXXXXX")
+          trap 'rm -rf -- "$work"' EXIT
+          for tag in "${tags[@]}"; do
+            stage="$work/dist/$tag/assets"
+            mkdir -p "$stage"
+            RELEASE_TAG="$tag" scripts/publish_dist.sh "$CHECK_MODE" \
+              "$GH_REPO" "$RELEASE_CHANNEL" "$RELEASE_VERSION" "$SOURCE_COMMIT" release >/dev/null
+            jq -e --arg tag "$tag" '.release_tag == $tag' release/manifest.json >/dev/null ||
+              fail "Generated manifest has an unexpected release tag for $tag."
+            ln -- release/kova-v*.tar.gz release/kova-v*.zip "$stage/"
+            mv -- release/manifest.json "$stage/"
+            if [[ "$shared_repo" == true && "$RELEASE_CHANNEL" == stable ]]; then
+              # One checksum file covers both archive sets. Keep the Kova
+              # manifest filename and give the legacy metadata its own name.
+              ln -- legacy-release/keel-v*.tar.gz legacy-release/keel-v*.zip "$stage/"
+              sort -k 2,2 release/SHA256SUMS.txt legacy-release/SHA256SUMS.txt > "$stage/SHA256SUMS.txt"
+              jq -S --arg tag "$tag" '.release_tag = $tag' legacy-release/manifest.json > "$stage/keel-manifest.json"
+            else
+              ln -- release/SHA256SUMS.txt "$stage/"
+            fi
+          done
+          if [[ "$shared_repo" == false && "$RELEASE_CHANNEL" == stable ]]; then
+            mkdir -p "$work/source/assets"
+            ln -- legacy-release/keel-v*.tar.gz legacy-release/keel-v*.zip \
+              legacy-release/SHA256SUMS.txt legacy-release/manifest.json "$work/source/assets/"
+          fi
 
           # An alias in the source repository may be a lightweight or annotated tag.
           for tag in "${tags[@]}"; do
@@ -711,209 +700,95 @@ jobs:
               fail "Source tag $tag does not point to $SOURCE_COMMIT."
           done
 
-          # Only write after both tag spellings pass preflight.
-          releases=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
-            jq -c --arg version "$CANONICAL_TAG" '[.[][] | select(.tag_name == $version or .tag_name == ("release/" + $version))]')
-
-          release_for() {
-            jq -ce --arg tag "$1" '
-              map(select(.tag_name == $tag)) | if length <= 1 then . else error("duplicate releases") end
-            ' <<< "$releases"
+          list_releases() {
+            GH_TOKEN="$2" gh api --paginate --slurp "repos/$1/releases?per_page=100" |
+              jq -c '[.[][]]'
           }
 
-          for tag in "${tags[@]}"; do
-            release=$(release_for "$tag")
-            [[ "$release" != '[]' ]] || continue
+          preflight_release() {
+            local repo=$1 token=$2 tag=$3 stage=$4 releases=$5 source=$6
+            local release target target_commit target_object expected
+            release=$(jq -c --arg tag "$tag" '
+              map(select(.tag_name == $tag))
+              | if length <= 1 then .[0] else error("duplicate releases") end
+            ' <<< "$releases")
+            printf '%s\n' "$release" > "$stage/current.json"
+            [[ "$release" != null ]] || return 0
 
-            target=$(jq -r '.[0].target_commitish // ""' <<< "$release")
-            if [[ "$GH_REPO" == "$GITHUB_REPOSITORY" ]]; then
-              if [[ "$target" =~ ^[0-9a-f]{40}$ ]]; then
-                target_commit=$target
-              else
-                [[ -n "$target" ]] || fail "Existing release $tag has no target commit."
-                target_object=$(GH_TOKEN="$SOURCE_TOKEN" gh api "repos/$GH_REPO/commits/$target") ||
-                  fail "Existing release $tag targets an unresolvable ref $target."
-                target_commit=$(jq -er '.sha // empty' <<< "$target_object") ||
-                  fail "Existing release $tag targets an unresolvable ref $target."
-              fi
+            target=$(jq -r '.target_commitish // ""' <<< "$release")
+            target_commit=$target
+            if [[ "$source" == true && ! "$target" =~ ^[0-9a-f]{40}$ ]]; then
+              [[ -n "$target" ]] || fail "Existing release $repo@$tag has no target commit."
+              target_object=$(GH_TOKEN="$token" gh api "repos/$repo/commits/$target") ||
+                fail "Existing release $repo@$tag targets an unresolvable ref $target."
+              target_commit=$(jq -er '.sha // empty' <<< "$target_object") ||
+                fail "Existing release $repo@$tag targets an unresolvable ref $target."
               [[ "$target_commit" =~ ^[0-9a-f]{40}$ ]] ||
-                fail "Existing release $tag did not resolve to a full commit SHA."
-            else
-              target_commit=$target
+                fail "Existing release $repo@$tag did not resolve to a full commit SHA."
             fi
             if [[ "$target_commit" =~ ^[0-9a-f]{40}$ && "$target_commit" != "$SOURCE_COMMIT" ]]; then
-              fail "Existing release $tag has a different source commit."
+              fail "Existing release $repo@$tag has a different source commit."
             fi
 
-            expected=$(expected_for_tag "$tag")
-            draft=$(jq -r '.[0].draft' <<< "$release")
-            if [[ "$draft" == true ]]; then
-              # A draft may be completed after an interrupted upload, but any
-              # asset that already exists must match this exact bundle.
-              jq -e --argjson expected "$expected" '
-                .[0] as $release
-                | $release.draft == true and
-                  all($release.assets[];
-                    (.state == "uploaded") and
-                    (. as $asset
-                     | any($expected[]; .name == $asset.name and .digest == $asset.digest)))
-              ' <<< "$release" >/dev/null ||
-                fail "Existing draft $tag has conflicting assets."
-            else
-              jq -e --argjson expected "$expected" '
-                .[0] as $release
-                | $release.draft == false
-                  and ($release.assets | sort_by(.name) | map(.name))
-                      == ($expected | sort_by(.name) | map(.name))
-                  and all($expected[];
-                    . as $file
-                    | any($release.assets[];
-                        .name == $file.name and .digest == $file.digest))
-              ' <<< "$release" >/dev/null ||
-                fail "Existing release $tag has conflicting or incomplete assets."
-            fi
+            expected=$(cd "$stage/assets" && sha256sum -- * |
+              jq -Rn '[inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0])}]')
+            jq -e --argjson expected "$expected" '
+              . as $release
+              | (.assets | type == "array")
+                and (.assets | length == (map(.name) | unique | length))
+                and all(.assets[];
+                  . as $asset
+                  | .state == "uploaded"
+                    and any($expected[]; .name == $asset.name and .digest == $asset.digest))
+                and ($release.draft == true
+                     or ($release.draft == false and (.assets | length) == ($expected | length)))
+            ' <<< "$release" >/dev/null ||
+              fail "Existing release $repo@$tag has conflicting assets or an incomplete published bundle."
+          }
+
+          # Check every distribution tag and the legacy source release before any write.
+          releases=$(list_releases "$GH_REPO" "$dist_token")
+          for tag in "${tags[@]}"; do
+            preflight_release "$GH_REPO" "$dist_token" "$tag" "$work/dist/$tag" "$releases" "$shared_repo"
           done
+          if [[ -d "$work/source" ]]; then
+            releases=$(list_releases "$GITHUB_REPOSITORY" "$SOURCE_TOKEN")
+            preflight_release "$GITHUB_REPOSITORY" "$SOURCE_TOKEN" "$TAG" "$work/source" "$releases" true
+          fi
 
           publish_release() {
-            local tag=$1 expected
-            local release missing=() name
-            expected=$(expected_for_tag "$tag")
-            release=$(release_for "$tag")
-            if [[ "$release" != '[]' ]]; then
-              if [[ "$(jq -r '.[0].draft' <<< "$release")" == false ]]; then
-                echo "Release $tag already contains the verified distribution."
-                return
-              fi
-              while IFS= read -r name; do
-                if ! jq -e --arg name "$name" \
-                    '.[0].assets | any(.[]; .name == $name)' <<< "$release" >/dev/null; then
-                  missing+=("release/$name")
-                fi
-              done < <(jq -r '.[].name' <<< "$expected")
-              if (( ${#missing[@]} )); then
-                gh release upload "$tag" "${missing[@]}" --repo "$GH_REPO"
-              fi
-              if [[ "$RELEASE_CHANNEL" == preview ]]; then
-                gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease
-              else
-                gh release edit "$tag" --repo "$GH_REPO" --draft=false
-              fi
-              return
-            fi
-            local prerelease=()
-            local target=()
+            local repo=$1 token=$2 tag=$3 stage=$4
+            shift 4
+            local release path missing=() prerelease=()
+            release=$(cat "$stage/current.json")
             [[ "$RELEASE_CHANNEL" != preview ]] || prerelease=(--prerelease)
-            # SOURCE_COMMIT belongs to the source repository.
-            if [[ "$GH_REPO" == "$GITHUB_REPOSITORY" ]]; then
-              target=(--target "$SOURCE_COMMIT")
-            fi
-            gh release create "$tag" "${assets[@]}" --repo "$GH_REPO" \
-              --generate-notes "${target[@]}" "${prerelease[@]}"
-          }
-          publish_release "$TAG"
-          # setup-kova resolves exact versions through releases/tags/vX.Y.Z.
-          # Keep the requested tag's release and, when it is an alias, publish
-          # the same verified assets under the canonical semantic tag.
-          if [[ "$TAG" != "$CANONICAL_TAG" ]]; then
-            publish_release "$CANONICAL_TAG"
-          fi
-
-      - name: Publish the legacy source-repository release
-        if: needs.plan.outputs.channel == 'stable'
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          TAG: ${{ needs.plan.outputs.release-tag }}
-          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
-          SOURCE_COMMIT: ${{ needs.plan.outputs.source-commit }}
-        run: |
-          export LC_ALL=C
-          assets=(legacy-release/keel-v*.tar.gz legacy-release/keel-v*.zip legacy-release/SHA256SUMS.txt legacy-release/manifest.json)
-          fail() {
-            echo "::error::$*"
-            exit 1
-          }
-
-          if ! (cd legacy-release && sha256sum --check --strict SHA256SUMS.txt >/dev/null); then
-            fail "Downloaded legacy bundle failed checksum verification."
-          fi
-          jq -e --arg commit "$SOURCE_COMMIT" --arg version "$RELEASE_VERSION" --arg tag "$TAG" '
-            .source_commit == $commit and .version == $version and .release_tag == $tag
-          ' legacy-release/manifest.json >/dev/null ||
-            fail "Downloaded legacy bundle has an unexpected version, tag, or commit."
-          expected=$(cd legacy-release && sha256sum keel-v*.tar.gz keel-v*.zip SHA256SUMS.txt manifest.json |
-            jq -Rn '[inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0])}]')
-          expected_archives=$(cd legacy-release && sha256sum keel-v*.tar.gz keel-v*.zip |
-            jq -Rn '[inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0])}]')
-          jq -e --argjson expected "$expected_archives" '
-            [.artifacts[] | {name: .filename, digest: ("sha256:" + .sha256)}]
-            | sort_by(.name) == ($expected | sort_by(.name))
-          ' legacy-release/manifest.json >/dev/null ||
-            fail "Downloaded legacy manifest digests do not match the archives."
-
-          releases=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" |
-            jq -c --arg tag "$TAG" '[.[][] | select(.tag_name == $tag)]')
-          release=$(jq -ce --arg tag "$TAG" '
-            map(select(.tag_name == $tag)) | if length <= 1 then . else error("duplicate releases") end
-          ' <<< "$releases")
-          if [[ "$release" != '[]' ]]; then
-            target=$(jq -r '.[0].target_commitish // ""' <<< "$release")
-            if [[ "$target" =~ ^[0-9a-f]{40}$ ]]; then
-              target_commit=$target
+            if [[ "$release" == null ]]; then
+              GH_TOKEN="$token" gh release create "$tag" "$stage/assets/"* --repo "$repo" \
+                --generate-notes "$@" "${prerelease[@]}"
+            elif [[ $(jq -r '.draft' <<< "$release") == false ]]; then
+              echo "Release $repo@$tag already contains the verified bundle."
             else
-              [[ -n "$target" ]] || fail "Existing source release $TAG has no target commit."
-              target_object=$(gh api "repos/$GH_REPO/commits/$target") ||
-                fail "Existing source release $TAG targets an unresolvable ref $target."
-              target_commit=$(jq -er '.sha // empty' <<< "$target_object") ||
-                fail "Existing source release $TAG targets an unresolvable ref $target."
-            fi
-            [[ "$target_commit" =~ ^[0-9a-f]{40}$ ]] ||
-              fail "Existing source release $TAG did not resolve to a full commit SHA."
-            [[ "$target_commit" == "$SOURCE_COMMIT" ]] ||
-              fail "Existing source release $TAG has a different source commit."
-
-            draft=$(jq -r '.[0].draft' <<< "$release")
-            if [[ "$draft" == true ]]; then
-              jq -e --argjson expected "$expected" '
-                .[0] as $release
-                | $release.draft == true and
-                  all($release.assets[];
-                    (.state == "uploaded") and
-                    (. as $asset
-                     | any($expected[]; .name == $asset.name and .digest == $asset.digest)))
-              ' <<< "$release" >/dev/null ||
-                fail "Existing source draft $TAG has conflicting assets."
-            else
-              jq -e --argjson expected "$expected" '
-                .[0] as $release
-                | $release.draft == false
-                  and ($release.assets | sort_by(.name) | map(.name))
-                      == ($expected | sort_by(.name) | map(.name))
-                  and all($expected[];
-                    . as $file
-                    | any($release.assets[];
-                        .name == $file.name and .digest == $file.digest))
-              ' <<< "$release" >/dev/null ||
-                fail "Existing source release $TAG has conflicting or incomplete assets."
-            fi
-          fi
-
-          if [[ "$release" == '[]' ]]; then
-            gh release create "$TAG" "${assets[@]}" --repo "$GH_REPO" \
-              --verify-tag --generate-notes
-          elif [[ "$(jq -r '.[0].draft' <<< "$release")" == false ]]; then
-            echo "Source release $TAG already contains the verified legacy bundle."
-          else
-            missing=()
-            while IFS= read -r name; do
-              if ! jq -e --arg name "$name" \
-                  '.[0].assets | any(.[]; .name == $name)' <<< "$release" >/dev/null; then
-                missing+=("legacy-release/$name")
+              for path in "$stage/assets/"*; do
+                if ! jq -e --arg name "${path##*/}" '.assets | any(.[]; .name == $name)' \
+                    <<< "$release" >/dev/null; then
+                  missing+=("$path")
+                fi
+              done
+              if (( ${#missing[@]} )); then
+                GH_TOKEN="$token" gh release upload "$tag" "${missing[@]}" --repo "$repo"
               fi
-            done < <(jq -r '.[].name' <<< "$expected")
-            if (( ${#missing[@]} )); then
-              gh release upload "$TAG" "${missing[@]}" --repo "$GH_REPO"
+              GH_TOKEN="$token" gh release edit "$tag" --repo "$repo" --draft=false "${prerelease[@]}"
             fi
-            gh release edit "$TAG" --repo "$GH_REPO" --draft=false
+          }
+
+          target=()
+          [[ "$shared_repo" != true ]] || target=(--target "$SOURCE_COMMIT")
+          publish_release "$GH_REPO" "$dist_token" "$TAG" "$work/dist/$TAG" "${target[@]}"
+          # setup-kova resolves exact versions through releases/tags/vX.Y.Z.
+          if [[ "$TAG" != "$CANONICAL_TAG" ]]; then
+            publish_release "$GH_REPO" "$dist_token" "$CANONICAL_TAG" "$work/dist/$CANONICAL_TAG" "${target[@]}"
+          fi
+          if [[ -d "$work/source" ]]; then
+            publish_release "$GITHUB_REPOSITORY" "$SOURCE_TOKEN" "$TAG" "$work/source" \
+              --verify-tag --target "$SOURCE_COMMIT"
           fi
