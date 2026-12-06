@@ -40,7 +40,7 @@ class SchemaTests(unittest.TestCase):
             "boundary": "mcp_test",
             "package": "authority_probe",
             "domain": "net",
-            "resource": {"type": "host", "host": "api.kavar.dev"},
+            "resource": {"type": "host", "host": "api.kova.dev"},
         }
         validator.validate({**request, "action": "resolve"})
         for action in ("connect", "listen"):
@@ -62,7 +62,7 @@ class SchemaTests(unittest.TestCase):
         }
         selectors = {
             "paths": ["/workspace/**"],
-            "hosts": ["api.kavar.dev"],
+            "hosts": ["api.kova.dev"],
             "cidrs": ["203.0.113.0/24"],
             "ports": [443],
             "programs": ["git"],
