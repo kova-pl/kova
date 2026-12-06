@@ -1,0 +1,97 @@
+//! KOV-756 (G09): macOS Cooperative Safepoint Shedding, Task-Level Apple QoS Mapping,
+//! Dispatch Memory Pressure / Thermal State (`nominal` vs `unsupported`) & Hard-Cap Capability Boundary.
+//! 100% Pure Kovar (Zero C/C++), ARG-03 & ARG-R3 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g03_pressure_sampler
+
+// Apple Task-Level QoS Classes (Never elevates batch compile to `USER_INTERACTIVE`!)
+pub const MACOS_QOS_USER_INITIATED: i64 = 1
+pub const MACOS_QOS_DEFAULT: i64 = 2
+pub const MACOS_QOS_UTILITY: i64 = 3
+pub const MACOS_QOS_BACKGROUND: i64 = 4
+
+// Capability / Enforcement Verdicts
+pub const MACOS_CAP_COOPERATIVE_AND_QOS_OK: i64 = 0
+pub const MACOS_ERR_HARD_CPU_CAP_UNSUPPORTED: i64 = 1
+pub const MACOS_ERR_PRIVATE_SPI_FORBIDDEN: i64 = 2
+
+pub struct MacosExecutionPlan {
+    pub verdict: i64
+    pub assigned_qos: i64
+    pub fractional_duty_permille: i64
+    pub thermal_grade: i64
+    pub claims_arbitrary_tree_hard_cpu_cap: bool
+    pub host_evidence_tag: String
+}
+
+// Plan macOS worker QoS & cooperative duty cycle:
+// - Rejects `ENFORCE_REQUIRED` CPU hard-cap (`MACOS_ERR_HARD_CPU_CAP_UNSUPPORTED`): macOS QoS and
+//   Dispatch memory pressure are advisory/cooperative, NOT kernel hard CPU quotas!
+// - Lock-inversion guard: never demotes a worker holding a shared lock to `MACOS_QOS_BACKGROUND`!
+// - Distinguishes `thermal_sensor_supported == false` (`PRESS_UNSUPPORTED = -1`) from `PRESS_NOMINAL = 0`.
+pub fn g09_plan_macos_cooperative_execution(
+    prio_class: i64,
+    cpu_enforcement: i64,
+    holds_shared_lock: bool,
+    granted_cpu_milli: i64,
+    thermal_sensor_supported: bool,
+    raw_nsprocessinfo_thermal_state: i64,
+    running_on_real_darwin_host: bool
+) -> MacosExecutionPlan {
+    if cpu_enforcement == ENFORCE_REQUIRED {
+        return MacosExecutionPlan {
+            verdict: MACOS_ERR_HARD_CPU_CAP_UNSUPPORTED,
+            assigned_qos: MACOS_QOS_DEFAULT,
+            fractional_duty_permille: 0,
+            thermal_grade: PRESS_UNSUPPORTED,
+            claims_arbitrary_tree_hard_cpu_cap: false,
+            host_evidence_tag: "rejected_required_hard_cap",
+        }
+    }
+
+    let mut qos = MACOS_QOS_UTILITY
+    if prio_class == PRIO_INTERACTIVE_LSP {
+        qos = MACOS_QOS_USER_INITIATED
+    } else if prio_class == PRIO_BACKGROUND_BATCH {
+        qos = if holds_shared_lock { MACOS_QOS_UTILITY } else { MACOS_QOS_BACKGROUND }
+    }
+
+    let duty = if granted_cpu_milli <= 0 {
+        0
+    } else if granted_cpu_milli < 1000 {
+        granted_cpu_milli
+    } else {
+        1000
+    }
+
+    let therm = if !thermal_sensor_supported {
+        PRESS_UNSUPPORTED
+    } else if raw_nsprocessinfo_thermal_state <= 0 {
+        PRESS_NOMINAL
+    } else if raw_nsprocessinfo_thermal_state == 1 {
+        PRESS_ELEVATED
+    } else if raw_nsprocessinfo_thermal_state == 2 {
+        PRESS_WARNING
+    } else {
+        PRESS_CRITICAL
+    }
+
+    let tag = if running_on_real_darwin_host {
+        "verified_darwin_host"
+    } else {
+        "contract_verified_pending_macos_runner"
+    }
+
+    return MacosExecutionPlan {
+        verdict: MACOS_CAP_COOPERATIVE_AND_QOS_OK,
+        assigned_qos: qos,
+        fractional_duty_permille: duty,
+        thermal_grade: therm,
+        claims_arbitrary_tree_hard_cpu_cap: false,
+        host_evidence_tag: tag,
+    }
+}

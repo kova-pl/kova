@@ -1,0 +1,52 @@
+//! KOV-756 (G09) Unit Tests: macOS Hard-Cap `required` Rejection, Lock-Inversion QoS Guard,
+//! Thermal Unsupported (`-1`) vs Nominal (`0`) & Honest Cross-Platform Evidence Tag.
+
+package arg_governor
+
+import g00_baseline_contract
+import g01_config_policy
+import g03_pressure_sampler
+import g09_macos_qos_adapter
+
+test "g09_macos_rejects_required_cpu_hard_cap_prevents_qos_inversion_and_distinguishes_thermal" {
+    let rej = g09_plan_macos_cooperative_execution(
+        PRIO_FOREGROUND_CLI,
+        ENFORCE_REQUIRED,
+        false,
+        4000,
+        true,
+        0,
+        false
+    )
+    assert_eq(rej.verdict, MACOS_ERR_HARD_CPU_CAP_UNSUPPORTED)
+    assert_eq(rej.claims_arbitrary_tree_hard_cpu_cap, false)
+
+    // Background worker holding a shared lock is kept at `MACOS_QOS_UTILITY` to prevent QoS inversion!
+    let bg_locked = g09_plan_macos_cooperative_execution(
+        PRIO_BACKGROUND_BATCH,
+        ENFORCE_BEST_EFFORT,
+        true,
+        400,
+        false,
+        0,
+        false
+    )
+    assert_eq(bg_locked.verdict, MACOS_CAP_COOPERATIVE_AND_QOS_OK)
+    assert_eq(bg_locked.assigned_qos, MACOS_QOS_UTILITY)
+    assert_eq(bg_locked.fractional_duty_permille, 400)
+    assert_eq(bg_locked.thermal_grade, PRESS_UNSUPPORTED)
+    assert_eq(bg_locked.host_evidence_tag, "contract_verified_pending_macos_runner")
+
+    // Supported nominal thermal sensor reports `PRESS_NOMINAL (0)`, distinct from `-1`!
+    let fg_nominal = g09_plan_macos_cooperative_execution(
+        PRIO_INTERACTIVE_LSP,
+        ENFORCE_BEST_EFFORT,
+        false,
+        2000,
+        true,
+        0,
+        true
+    )
+    assert_eq(fg_nominal.assigned_qos, MACOS_QOS_USER_INITIATED)
+    assert_eq(fg_nominal.thermal_grade, PRESS_NOMINAL)
+}
