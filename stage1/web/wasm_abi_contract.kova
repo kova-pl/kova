@@ -1,0 +1,80 @@
+//! Versioned typed JS/Wasm ABI, ownership modes (Copy/Borrow/Transfer/Owned),
+//! generation-checked host handles, and sync vs suspendable ABI rules (KOV-698 / Web C4).
+
+package stage1.web
+
+import std.collections.{Vec}
+
+pub enum AbiOwnershipMode {
+    CopyByValue,
+    BorrowScopedView,
+    TransferDetachSource,
+    OwnedGenerationHandle,
+}
+
+pub enum AbiCallKind {
+    SyncDirect,
+    SuspendableAsync,
+}
+
+pub enum C4DiagCode {
+    Kc40001UnverifiedJsFallbackForbidden,
+    Kc40002SyncAbiCannotBindMaySuspendExport,
+    Kc40003AbiVersionMismatch,
+    Kc40004DomDirectAccessInWasmForbidden,
+}
+
+pub struct C4Diagnostic {
+    pub code: C4DiagCode,
+    pub symbol: String,
+    pub message: String,
+}
+
+pub struct WasmAbiExportSpec {
+    pub export_name: String,
+    pub abi_version: u32 = 1,
+    pub call_kind: AbiCallKind,
+    pub ownership_modes: Vec[AbiOwnershipMode],
+    pub may_suspend: bool = false,
+    pub has_js_fallback: bool = false,
+    pub js_fallback_verified_equivalent: bool = false,
+    pub touches_dom_directly_from_wasm: bool = false,
+}
+
+@pure
+@no_suspend
+pub fn validate_wasm_abi_export(spec: WasmAbiExportSpec) -> Result[void, C4Diagnostic] {
+    if spec.abi_version != 1 {
+        return Err(C4Diagnostic {
+            code: C4DiagCode.Kc40003AbiVersionMismatch,
+            symbol: spec.export_name,
+            message: "JS/Wasm ABI version mismatch; expected abi_version == 1",
+        })
+    }
+    if spec.touches_dom_directly_from_wasm {
+        return Err(C4Diagnostic {
+            code: C4DiagCode.Kc40004DomDirectAccessInWasmForbidden,
+            symbol: spec.export_name,
+            message: "DOM and UI state must remain single-authority in JS; Wasm interacts via typed value/handle ABI",
+        })
+    }
+    let is_sync = match spec.call_kind {
+        .SyncDirect => true,
+        .SuspendableAsync => false,
+    }
+    if is_sync && spec.may_suspend {
+        return Err(C4Diagnostic {
+            code: C4DiagCode.Kc40002SyncAbiCannotBindMaySuspendExport,
+            symbol: spec.export_name,
+            message: "sync ABI export cannot bind a may_suspend function; use SuspendableAsync slot protocol",
+        })
+    }
+    if spec.has_js_fallback && !spec.js_fallback_verified_equivalent {
+        return Err(C4Diagnostic {
+            code: C4DiagCode.Kc40001UnverifiedJsFallbackForbidden,
+            symbol: spec.export_name,
+            message: "JS fallback implementation must pass 3-way semantic equivalence verification before registration",
+        })
+    }
+    return Ok(void)
+}
