@@ -1,11 +1,13 @@
-# Kovar Generic Iterators
+# Kova Generic Iterators
+
+Generic lazy iterators for [Kova](https://github.com/kova-pl/kova).
 
 This directory replaces the legacy integer-only iterator model with a generic
 single-pass sequence contract and lazy adapters.
 
 ## Import
 
-```keel
+```kova
 import std.iter.generic
 ```
 
@@ -15,10 +17,10 @@ terminal consumers (`consumers.keel`).
 
 ## Contract
 
-Kovar expresses `Iterator[T]` through an associated item because the current
+Kova expresses `Iterator[T]` through an associated item because the current
 bootstrap compiler does not accept generic parameters on trait declarations:
 
-```keel
+```kova
 pub trait Iterator {
     type Item
     fn next(mut self) -> Option[Self.Item]
@@ -83,7 +85,7 @@ short-circuit paths.
 
 ## Example
 
-```keel
+```kova
 import std.iter.generic
 
 let mut values = map[i64, i64, SliceIter[i64]](
