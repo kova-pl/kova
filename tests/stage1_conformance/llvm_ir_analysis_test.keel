@@ -1,0 +1,314 @@
+package keelc_stage1
+
+import llvm_ir_analysis
+import std.collections.{HashSet, Vec}
+
+fn analysis_ids(pool: Vec[i64], items: []i64) -> LiaRange {
+    let start = pool.len()
+    for item in items { pool.push(item) }
+    return LiaRange { start: start, count: pool.len() - start }
+}
+
+fn analysis_node(module: LiaModule, node: LiaNode) -> i64 {
+    let id = module.nodes.len()
+    module.nodes.push(node)
+    return id
+}
+
+fn analysis_var(module: LiaModule, name: String) -> i64 {
+    return analysis_node(module, LiaNode { kind: .Var, name: name })
+}
+
+fn analysis_last_uses() {
+    let m = lia_module_new()
+    defer lia_module_destroy(m)
+    m.params.push(LiaParam { name: "borrowed", borrowed: true })
+    m.params.push(LiaParam { name: "eligible" })
+    m.params.push(LiaParam { name: "twice" })
+    m.params.push(LiaParam { name: "looped" })
+    m.params.push(LiaParam { name: "deferred" })
+    m.params.push(LiaParam { name: "shadowed" })
+    let borrowed = analysis_var(m, "borrowed")
+    let earlier = analysis_var(m, "eligible")
+    let final_read = analysis_var(m, "eligible")
+    let first = analysis_var(m, "twice")
+    let second = analysis_var(m, "twice")
+    let loop_read = analysis_var(m, "looped")
+    let deferred = analysis_var(m, "deferred")
+    let deferred_again = analysis_var(m, "deferred")
+    let shadow = analysis_var(m, "shadowed")
+    let both = analysis_node(m, LiaNode { kind: .Other, items: analysis_ids(m.ids, [first, second]) })
+    let loop_site = analysis_node(m, LiaNode { kind: .While, a: loop_read })
+    let disarm = analysis_node(m, LiaNode { kind: .Disarm, name: "capture", a: deferred })
+    let cleanup = analysis_node(m, LiaNode { kind: .CleanupPush, a: disarm })
+    let shadow_decl = analysis_node(m, LiaNode { kind: .Let, name: "shadowed" })
+    let body = analysis_ids(m.ids, [borrowed, earlier, both, cleanup, deferred_again, loop_site, shadow_decl, shadow, final_read])
+    let f = LiaFunction { name: "f", params: LiaRange { count: 6 }, body: body }
+    m.functions.push(f)
+    let reads = lia_analyze_last_uses(m, f)
+    defer reads.destroy()
+    assert_eq(reads.len(), 1)
+    assert_eq(reads.index_get(0), final_read)
+    let captures = lia_analyze_cleanup_captures(m, disarm)
+    defer lia_cleanup_captures_destroy(captures)
+    let locals = captures.locals
+    let nodes = captures.nodes
+    assert_msg(locals.len() == 1 && locals.index_get(0) == "deferred", "cleanup local")
+    assert_msg(nodes.len() == 1 && nodes.index_get(0) == "capture", "cleanup node")
+
+    let policy = Vec[String].new()
+    defer policy.destroy()
+    let legacy = lia_analyze(LiaModule { has_types: false, ..m }, policy)
+    defer lia_tir_analysis_destroy(legacy)
+    let entry = legacy.cfgs.index_get(0).blocks.index_get(0)
+    assert_msg(entry.label == "entry" && entry.id == 0 && entry.succs.is_empty(), "TIR report only has an entry")
+    assert_eq(entry.ops.len(), body.count)
+    assert_eq(entry.ops.index_get(0), 0)
+    assert_msg(legacy.last_use_vars.contains("f::eligible"), "qualified final read")
+}
+
+fn analysis_manager_flow() {
+    let m = lia_module_new()
+    defer lia_module_destroy(m)
+    m.types.push(LiaType { kind: .Manager, display: "ArenaMgr", mangled: "ArenaMgr" })
+    m.types.push(LiaType { kind: .Ref, display: "ref Node", mangled: "ref:Node" })
+    m.types.push(LiaType { kind: .Struct, display: "Node", mangled: "Node" })
+    m.names.push("Global")
+    m.names.push("Request")
+    m.manager_policies.push(LiaPolicy { package_name: "example", lifetime_order: LiaRange { count: 2 } })
+    m.params.push(LiaParam { name: "owner", ty: 0 })
+
+    let param_ref = analysis_var(m, "owner")
+    let alloc = analysis_node(m, LiaNode { kind: .New, ty: 1, a: param_ref })
+    let helper_ret = analysis_node(m, LiaNode { kind: .Return, a: alloc })
+    let helper_body = analysis_ids(m.ids, [helper_ret])
+    m.functions.push(LiaFunction { name: "allocate", package_name: "example", params: LiaRange { count: 1 }, body: helper_body, return_type: 1 })
+
+    let create = analysis_node(m, LiaNode { kind: .Call, name: "std.mem.ArenaMgr__create", ty: 0 })
+    let manager = analysis_node(m, LiaNode { kind: .Let, name: "request", a: create })
+    let manager_ref = analysis_var(m, "request")
+    let call = analysis_node(m, LiaNode { kind: .Call, name: "allocate", ty: 1, items: analysis_ids(m.ids, [manager_ref]) })
+    let local = analysis_node(m, LiaNode { kind: .Let, name: "local", a: call })
+    let container = analysis_node(m, LiaNode { kind: .StructLit, ty: 2 })
+    let outer = analysis_node(m, LiaNode { kind: .Let, name: "outer", a: container })
+    let outer_ref = analysis_var(m, "outer")
+    let field = analysis_node(m, LiaNode { kind: .Field, name: "child", ty: 1, a: outer_ref })
+    let local_ref = analysis_var(m, "local")
+    let assign = analysis_node(m, LiaNode { kind: .Assign, a: field, b: local_ref, span: LiaSpan { offset: 10, length: 10 } })
+    let branch = analysis_node(m, LiaNode { kind: .Block, items: analysis_ids(m.ids, [assign]) })
+    let loop = analysis_node(m, LiaNode { kind: .While, b: branch })
+    let project = analysis_node(m, LiaNode { kind: .Field, name: "child", ty: 1, a: outer_ref })
+    let ret = analysis_node(m, LiaNode { kind: .Return, a: project })
+    let ret_evacuated = analysis_node(m, LiaNode {
+        kind: .Return, a: analysis_node(m, LiaNode { kind: .Evacuate, a: local_ref, ty: 1 }),
+    })
+    let body = analysis_ids(m.ids, [manager, local, outer, loop, ret, ret_evacuated])
+    m.functions.push(LiaFunction { name: "main", package_name: "example", body: body, return_type: 1 })
+
+    let policy = Vec[String].new()
+    defer policy.destroy()
+    let result = lia_analyze_manager_flow(m, policy)
+    defer lia_manager_report_destroy(result)
+    assert_eq(result.edges.len(), 1)
+    let edge = result.edges.index_get(0)
+    assert_msg(edge.holder_role == "Global" && edge.target_role == "Request" && !edge.is_unknown, "policy roles")
+    assert_msg(edge.assignment_chain == "new(request) -> allocate() -> local -> outer.child", "interprocedural assignment chain")
+    assert_eq(result.diagnostics.len(), 2)
+    let violation = result.diagnostics.index_get(0)
+    assert_msg(violation.code == "E0241" && violation.span.offset == 10 && violation.span.length == 10, "store diagnostic span")
+    assert_msg(result.diagnostics.index_get(1).code == "E0240", "local arena return after loop join")
+    assert_msg(lia_mgr_graph_dot(result.edges) == "digraph mgr_graph {\n  \"Global\" -> \"Request\" [label=\"main.child\"];\n}\n", "DOT")
+    assert_msg(lia_mgr_graph_mermaid(result.edges) == "graph TD\n  Global -->|main.child| Request\n", "Mermaid")
+    assert_msg(lia_mgr_graph_json(result.edges) ==
+        "{\"edges\":[{\"from\":\"Global\",\"to\":\"Request\",\"fn\":\"main\",\"field\":\"child\",\"kind\":\"may-hold\",\"chain\":\"new(request) -> allocate() -> local -> outer.child\"}]}\n", "JSON")
+    assert_msg(lia_dump_ir(m) == "module <anon>\nfn allocate(owner: ArenaMgr) -> ref Node { /* 1 stmts */ }\nfn main() -> ref Node { /* 6 stmts */ }\n", "IR dump")
+}
+
+fn analysis_context() {
+    let m = lia_module_new()
+    defer lia_module_destroy(m)
+    m.types.push(LiaType { kind: .Dyn })
+    m.types.push(LiaType { kind: .Key, nominal_key: 99 })
+    let concrete = analysis_node(m, LiaNode { kind: .MakeDyn, name: "Service", concrete: "Fast", ty: 0 })
+    let read_source = analysis_node(m, LiaNode { kind: .ContextGet, ty: 0, slot: 11 })
+    let read_target = analysis_node(m, LiaNode { kind: .ContextGet, ty: 0, slot: 12 })
+    let missing = analysis_node(m, LiaNode { kind: .ContextGet, slot: 13 })
+    let key = analysis_node(m, LiaNode { kind: .Other, ty: 1 })
+    let nominal = analysis_node(m, LiaNode { kind: .ContextGet, a: key })
+    let negative_key = analysis_node(m, LiaNode { kind: .Integer, integer: -1 })
+    let negative = LiaNode { kind: .ContextGet, a: negative_key }
+    assert_msg(lia_context_slot_id(m, negative) == Some(18446744073709551615), "immediate key bit pattern")
+    assert_msg(lia_context_slot_id(m, m.nodes.index_get(nominal)) == Some(99), "nominal key")
+
+    let bound = analysis_node(m, LiaNode { kind: .Let, name: "value", a: read_target })
+    let value = analysis_var(m, "value")
+    let dynamic = analysis_node(m, LiaNode { kind: .DynCall, name: "Service", a: value })
+    let cleanup_pop = analysis_node(m, LiaNode { kind: .ContextPop, slot: 12 })
+    let leaf_body = analysis_ids(m.ids, [bound, dynamic, missing, cleanup_pop, nominal])
+    m.functions.push(LiaFunction { name: "reader", body: leaf_body })
+    let invoke = analysis_node(m, LiaNode { kind: .Call, name: "reader" })
+    let recursive = analysis_node(m, LiaNode { kind: .Call, name: "seed" })
+    let reader_ref = analysis_node(m, LiaNode { kind: .FnAddr, name: "seed" })
+    let push_body = analysis_node(m, LiaNode { kind: .Block, items: analysis_ids(m.ids, [invoke, recursive]) })
+    m.pushes.push(LiaPush { slot: 11, value: concrete })
+    m.pushes.push(LiaPush { slot: 12, value: read_source })
+    let with_pushes = analysis_node(m, LiaNode { kind: .With, items: LiaRange { count: 2 }, c: push_body })
+    let seed_body = analysis_ids(m.ids, [with_pushes])
+    let main_body = analysis_ids(m.ids, [reader_ref])
+    m.functions.push(LiaFunction { name: "seed", body: seed_body })
+    m.functions.push(LiaFunction { name: "main", body: main_body })
+    m.vtables.push(LiaVtable { trait_name: "Service", concrete_struct: "Slow", methods: LiaRange {} })
+
+    let private_traits = HashSet[String].create()
+    defer private_traits.destroy()
+    let summary = lia_analyze_context_devirt(m, false, private_traits)
+    defer lia_context_summary_destroy(summary)
+    assert_msg(summary.closed_world && !summary.open_world, "main closes world")
+    assert_eq(summary.dyn_call_sites, 1)
+    assert_msg(summary.monomorphic_targets.is_empty(), "vtable makes the trait polymorphic")
+    assert_msg(summary.direct_call_targets.get(dynamic) == Some("Fast"), "slot forwarding resolves polymorphic trait")
+    assert_msg(summary.absent_reads.contains(missing) && summary.absent_reads.contains(nominal), "absent keys")
+    assert_msg(!summary.absent_reads.contains(read_target) && !summary.lexical_load_reads.contains(read_target), "cleanup suppresses lexical load")
+    assert_msg(summary.lexical_load_reads.contains(read_source), "lexical read without a cleanup pop")
+    let mask = summary.override_masks.get("main") ?? { assert_msg(false, "missing main mask"); return }
+    assert_msg(mask.contains(11) && mask.contains(12), "propagated address-taken overrides")
+
+    let second = lia_analyze_context_devirt(m, true, private_traits)
+    defer lia_context_summary_destroy(second)
+    assert_msg(second.open_world && !second.closed_world && second.direct_call_targets.is_empty(), "open world leaves public trait dynamic")
+    let _slow = m.vtables.pop()
+    let _private = private_traits.insert("Service")
+    let third = lia_analyze_context_devirt(m, true, private_traits)
+    defer lia_context_summary_destroy(third)
+    assert_msg(third.direct_call_targets.get(dynamic) == Some("Fast"), "private monomorphic trait devirtualizes even in open world")
+
+    let signature_fields = analysis_ids(m.ids, [0])
+    m.types.push(LiaType { kind: .Struct, fields: signature_fields })
+    m.functions.push(LiaFunction { name: "ffi_result", is_extern: true, return_type: 2 })
+    let ffi = lia_analyze_context_devirt(m, false, private_traits)
+    defer lia_context_summary_destroy(ffi)
+    assert_msg(ffi.open_world && !ffi.closed_world, "external aggregate signature containing dyn opens the world")
+}
+
+fn analysis_cfg() {
+    let values = Vec[i64].new()
+    let blocks = Vec[LiaCfgBlock].new()
+    let edges = Vec[LiaCfgEdge].new()
+    let insts = Vec[LiaCfgInstruction].new()
+    defer values.destroy()
+    defer blocks.destroy()
+    defer edges.destroy()
+    defer insts.destroy()
+
+    // Entry -> loop head -> body -> loop head. The phi inputs are edge uses.
+    // Head can also exit. Block four is unreachable.
+    let from_entry = analysis_ids(values, [1])
+    let from_body = analysis_ids(values, [4])
+    let from_call = analysis_ids(values, [2])
+    let final_use = analysis_ids(values, [2, 3])
+    edges.push(LiaCfgEdge { target: 1, phi_uses: from_entry })
+    edges.push(LiaCfgEdge { target: 2 })
+    edges.push(LiaCfgEdge { target: 3 })
+    edges.push(LiaCfgEdge { target: 1, phi_uses: from_body })
+    edges.push(LiaCfgEdge { target: 1 })
+    insts.push(LiaCfgInstruction { defines: 1 })
+    insts.push(LiaCfgInstruction { defines: 2 })
+    insts.push(LiaCfgInstruction { defines: 3, uses: from_call, suspends: true })
+    insts.push(LiaCfgInstruction { defines: 4, uses: final_use })
+    insts.push(LiaCfgInstruction { uses: from_call })
+    blocks.push(LiaCfgBlock { instructions: LiaRange { count: 1 }, successors: LiaRange { count: 1 } })
+    blocks.push(LiaCfgBlock { instructions: LiaRange { start: 1, count: 1 }, successors: LiaRange { start: 1, count: 2 } })
+    blocks.push(LiaCfgBlock { instructions: LiaRange { start: 2, count: 2 }, successors: LiaRange { start: 3, count: 1 } })
+    blocks.push(LiaCfgBlock { instructions: LiaRange { start: 4, count: 1 } })
+    blocks.push(LiaCfgBlock { successors: LiaRange { start: 4, count: 1 } })
+    let cfg = LiaCfg { blocks: blocks, instructions: insts, edges: edges, values: values }
+    let dominators = lia_analyze_dominators(cfg)
+    defer dominators.destroy()
+    assert_eq(dominators.index_get(0), 0)
+    assert_eq(dominators.index_get(1), 0)
+    assert_eq(dominators.index_get(2), 1)
+    assert_eq(dominators.index_get(3), 1)
+    assert_eq(dominators.index_get(4), -1)
+    let loops = lia_natural_loop_blocks(cfg, dominators)
+    defer loops.destroy()
+    assert_msg(loops.len() == 2 && loops.contains(1) && loops.contains(2), "natural loop")
+    let liveness = lia_analyze_liveness(cfg)
+    defer lia_liveness_destroy(liveness)
+    let first_edge = liveness.live_out.index_get(0)
+    assert_msg(first_edge.contains(1) && !first_edge.contains(4), "phi input is per edge")
+    let spill = liveness.across_suspend.get(2) ?? { assert_msg(false, "missing suspend point"); return }
+    assert_msg(spill.len() == 1 && spill.contains(2), "call result is defined after suspension")
+
+    let placements = Vec[LiaFrameValue].new()
+    defer placements.destroy()
+    placements.push(LiaFrameValue { value: 2, layout: LiaLayout { size: 3, align: 4 } })
+    placements.push(LiaFrameValue { value: 5, layout: LiaLayout { size: 8, align: 16 } })
+    let frame = lia_size_stack_frame(LiaLayout { size: 12, align: 4 }, placements) ?? { assert_msg(false, "frame layout"); return }
+    defer lia_frame_layout_destroy(frame)
+    let offsets = frame.offsets
+    assert_msg(frame.size == 32 && frame.align == 16, "aligned frame size")
+    assert_msg(offsets.get(2) == Some(12) && offsets.get(5) == Some(16), "aligned frame offsets")
+    assert_msg(lia_size_stack_frame(LiaLayout { size: 18446744073709551615, align: 8 }, placements).is_none(), "frame overflow")
+}
+
+fn analysis_backend_hints() {
+    let annotations = Vec[LiaSuspendFunction].new()
+    let primitive_calls = Vec[String].new()
+    let explicit_calls = Vec[String].new()
+    let no_calls = Vec[String].new()
+    defer annotations.destroy()
+    defer primitive_calls.destroy()
+    defer explicit_calls.destroy()
+    defer no_calls.destroy()
+    primitive_calls.push("keel_coro_yield")
+    explicit_calls.push("external")
+    annotations.push(LiaSuspendFunction { name: "direct", callees: primitive_calls })
+    annotations.push(LiaSuspendFunction { name: "caller", callees: explicit_calls })
+    annotations.push(LiaSuspendFunction { name: "external", is_declaration: true, annotated: true, callees: no_calls })
+    let effects = lia_analyze_suspend_calls(annotations)
+    defer lia_suspend_effects_destroy(effects)
+    let may = effects.may_suspend
+    let poll = effects.requires_poll
+    assert_msg(may.len() == 3 && poll.len() == 2 && !poll.contains("direct"), "primitive and explicit poll propagation")
+
+    let borrow = LiaMvsParam { is_slice: true, is_slice_mut: true, alignment: 16, packed: true }
+    let good = lia_mvs_param_contract(borrow)
+    let crossing = lia_mvs_param_contract(LiaMvsParam { crosses_suspend: true, ..borrow })
+    assert_msg(good.noalias && good.noundef && !good.nonnull && good.alignment == 1, "nullable packed slice")
+    assert_msg(!crossing.noalias && !crossing.noundef, "suspend-crossing pointer suppresses ownership attributes")
+    let slice_a = LiaSliceScope { identity: 0, is_mutable: true }
+    assert_msg(!lia_mvs_disjoint_slices(slice_a, slice_a) &&
+        lia_mvs_disjoint_slices(slice_a, LiaSliceScope { identity: 1 }), "reborrow shares scope identity")
+    assert_msg(lia_can_reuse_struct_slot(true, true, true, false, false, false, false), "last-use storage reuse")
+    assert_msg(!lia_can_reuse_struct_slot(true, true, true, false, false, false, true), "borrowed storage excluded")
+    assert_msg(lia_cleanup_reason(true, Some(true), true, false) == LiaCleanupReason.Normal, "cleanup result tag")
+    assert_msg(lia_cleanup_reason(false, Some(true), true, true) == LiaCleanupReason.Cancel, "cancellation overrides cleanup")
+    assert_msg(lia_tail_kind(true) == LiaTailKind.MustTail, "mandatory tail marker")
+    let sizes = Vec[u64].new()
+    defer sizes.destroy()
+    sizes.push(72)
+    sizes.push(8)
+    let site = LiaInlineSite { in_loop: true, exact_definition: true }
+    assert_msg(lia_inline_bonus(site, sizes, 400) == 40, "loop inline budget")
+    assert_msg(lia_inline_bonus(LiaInlineSite { constant_loop_bound: true, ..site }, sizes, 400) == 100, "constant-bound inline bonus")
+    assert_msg(lia_inline_bonus(site, sizes, 39) == 0, "per-caller budget exhaustion")
+    let args = Vec[LiaSelectArgument].new()
+    defer args.destroy()
+    args.push(LiaSelectArgument { value: 5, constant_aggregate_condition: 1 })
+    args.push(LiaSelectArgument { value: 1 })
+    let selection = lia_selected_aggregate_args(site, args, false, false, 256, false) ?? {
+        assert_msg(false, "selected aggregate")
+        return
+    }
+    assert_msg(selection.aggregate == 0 && selection.selector == 1, "aggregate and selector indices")
+    assert_msg(lia_selected_aggregate_args(site, args, false, false, 257, false).is_none(), "specialization size cap")
+}
+
+fn main() -> i32 {
+    analysis_last_uses()
+    analysis_manager_flow()
+    analysis_context()
+    analysis_cfg()
+    analysis_backend_hints()
+    return 0
+}

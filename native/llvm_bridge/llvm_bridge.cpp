@@ -32,6 +32,21 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/TargetParser/Host.h>
+#ifndef KEEL_LLVM_BRIDGE_WORKER_MAIN
+#include <llvm/AsmParser/SlotMapping.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/Object/ArchiveWriter.h>
+#include <llvm/Passes/PassBuilder.h>
+#include <llvm/Transforms/Coroutines/CoroCleanup.h>
+#include <llvm/Transforms/Coroutines/CoroEarly.h>
+#include <llvm/Transforms/Coroutines/CoroElide.h>
+#include <llvm/Transforms/Coroutines/CoroSplit.h>
+#include <llvm/Transforms/IPO/ThinLTOBitcodeWriter.h>
+#include <llvm/Transforms/Utils/AssignGUID.h>
+#include <llvm/Transforms/Utils/CanonicalizeAliases.h>
+#include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/NameAnonGlobals.h>
+#endif
 
 #include <cerrno>
 #include <cstdlib>
@@ -75,7 +90,7 @@ extern "C" void keel_llvm_bridge_write_worker_image(void* output,
 #endif
 
 struct keel_llvm_bridge_cgu {
-    enum class State { Created, Loaded, Finished };
+    enum class State { Created, Loaded, Optimized, Finished };
     State state = State::Created;
     std::string triple;
     std::string data_layout;
@@ -134,6 +149,18 @@ bool nonempty(const char* text) {
 }
 
 #ifndef KEEL_LLVM_BRIDGE_WORKER_MAIN
+bool has_loaded_module(State state) {
+    return state == State::Loaded || state == State::Optimized;
+}
+
+Status copy_output(llvm::StringRef value, char* buf, size_t cap, Error* error) {
+    if (!buf || value.size() >= cap)
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "output buffer is missing or too small");
+    std::memcpy(buf, value.data(), value.size());
+    buf[value.size()] = '\0';
+    return KEEL_LLVM_BRIDGE_OK;
+}
+
 bool matches_split_dwarf(const llvm::Module& module, llvm::StringRef published_name) {
     bool has_debug_unit = false;
     for (const auto* unit : module.debug_compile_units()) {
@@ -271,14 +298,14 @@ private:
 };
 
 template <typename Write>
-Status write_worker_file(llvm::StringRef path, Write write, Error* error) {
+Status write_output_file(llvm::StringRef path, Write write, Error* error) {
     int fd;
     if (const auto ec = llvm::sys::fs::openFileForWrite(path, fd))
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot open LLVM worker file: " + ec.message());
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot open " + path.str() + ": " + ec.message());
     ObjectOutput output(fd);
     write(output);
     if (const auto ec = output.finish())
-        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot write LLVM worker file: " + ec.message());
+        return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot write " + path.str() + ": " + ec.message());
     return KEEL_LLVM_BRIDGE_OK;
 }
 
@@ -310,7 +337,7 @@ Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
                   llvm::ArrayRef<const char*> arguments, Status fallback, Error* error) {
     const auto request = files.path("arguments");
     // Preserve literal arguments and avoid imposing OS command-line size limits.
-    const auto status = write_worker_file(request, [&](llvm::raw_ostream& out) {
+    const auto status = write_output_file(request, [&](llvm::raw_ostream& out) {
         out << operation << '\0';
         for (const char* arg : arguments)
             out << arg << '\0';
@@ -347,7 +374,7 @@ Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
 #else
             const auto program = executable.path("worker");
 #endif
-            const auto status = write_worker_file(program, write_worker_image, &disk_error);
+            const auto status = write_output_file(program, write_worker_image, &disk_error);
             if (status != KEEL_LLVM_BRIDGE_OK)
                 return status;
 #ifndef _WIN32
@@ -400,7 +427,7 @@ Status emit_in_worker(keel_llvm_bridge_cgu& cgu, const char* path, const char* d
     if (const auto ec = files.create())
         return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, "cannot create LLVM worker directory: " + ec.message());
     const auto bitcode = files.path("module.bc");
-    const auto status = write_worker_file(bitcode, [&](llvm::raw_ostream& out) {
+    const auto status = write_output_file(bitcode, [&](llvm::raw_ostream& out) {
         llvm::WriteBitcodeToFile(*cgu.module, out);
     }, error);
     if (status != KEEL_LLVM_BRIDGE_OK)
@@ -607,6 +634,64 @@ bool host_compatible(const llvm::Triple& target) {
             target.getEnvironment() == host.getEnvironment());
 }
 
+Status create_layout_cgu(const char* requested, keel_llvm_bridge_cgu** out_cgu, Error* error) {
+    const auto triple = nonempty(requested) ? llvm::Triple::normalize(requested) : host_triple().str();
+    const llvm::Triple target(triple);
+    const keel_llvm_bridge_target_kind kind = target.isWasm()
+        ? (target.isArch64Bit() ? KEEL_LLVM_BRIDGE_WASM64 : KEEL_LLVM_BRIDGE_WASM32)
+        : KEEL_LLVM_BRIDGE_NATIVE;
+    const keel_llvm_bridge_cgu_options options{{kind, triple.c_str()}, 0, 0, nullptr};
+    return keel_llvm_bridge_cgu_create(&options, out_cgu, error);
+}
+
+Status invalid_assembly(const llvm::SMDiagnostic& diagnostic, Error* error) {
+    std::string message;
+    llvm::raw_string_ostream stream(message);
+    diagnostic.print("LLVM bridge", stream, /*ShowColors=*/false);
+    return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+}
+
+void run_pipeline(llvm::Module& module, llvm::PassBuilder& builder, llvm::ModulePassManager& pipeline) {
+    llvm::LoopAnalysisManager lam;
+    llvm::FunctionAnalysisManager fam;
+    llvm::CGSCCAnalysisManager cgam;
+    llvm::ModuleAnalysisManager mam;
+    builder.registerLoopAnalyses(lam);
+    builder.registerFunctionAnalyses(fam);
+    builder.registerCGSCCAnalyses(cgam);
+    builder.registerModuleAnalyses(mam);
+    builder.crossRegisterProxies(lam, fam, cgam, mam);
+    pipeline.run(module, mam);
+}
+
+void optimize_module(keel_llvm_bridge_cgu& cgu, llvm::OptimizationLevel level) {
+    llvm::PassBuilder builder(cgu.machine.get());
+    llvm::ModulePassManager pipeline;
+
+    // LLVM's O1–O3 default pipelines include coroutine elision. The O0
+    // pipeline splits coroutines but omits elision.
+    if (level == llvm::OptimizationLevel::O0 &&
+        llvm::any_of(*cgu.module, [](const llvm::Function& f) {
+            return f.hasFnAttribute(llvm::Attribute::PresplitCoroutine);
+        })) {
+        pipeline.addPass(llvm::CoroEarlyPass());
+        pipeline.addPass(llvm::createModuleToPostOrderCGSCCPassAdaptor(llvm::CoroSplitPass()));
+        pipeline.addPass(llvm::createModuleToFunctionPassAdaptor(llvm::CoroElidePass()));
+        pipeline.addPass(llvm::CoroCleanupPass());
+    }
+    pipeline.addPass(builder.buildPerModuleDefaultPipeline(level));
+    run_pipeline(*cgu.module, builder, pipeline);
+}
+
+template <typename Write>
+Status emit_module(const keel_llvm_bridge_cgu* cgu, const char* path, Write write, Error* error) {
+    if (!cgu || !nonempty(path))
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "emit requires a CGU and an output path");
+    if (!has_loaded_module(cgu->state))
+        return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "emit requires a loaded CGU");
+    return write_output_file(path, [&](llvm::raw_ostream& out) { write(*cgu->module, out); }, error);
+}
+
 #endif
 
 } // namespace
@@ -667,6 +752,100 @@ extern "C" Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options
 
 extern "C" {
 
+Status keel_llvm_bridge_default_host_triple(char* buf, size_t cap) {
+    if (buf && cap)
+        buf[0] = '\0';
+    return call_bridge(nullptr, [&] { return copy_output(host_triple().str(), buf, cap, nullptr); });
+}
+
+int32_t keel_llvm_bridge_is_host_target(const char* triple) {
+    return call_bridge(nullptr, [&]() -> Status {
+        const keel_llvm_bridge_target target{KEEL_LLVM_BRIDGE_NATIVE, triple};
+        llvm::Triple resolved;
+        return resolve_target(target, resolved, nullptr) == KEEL_LLVM_BRIDGE_OK &&
+               host_compatible(resolved) ? KEEL_LLVM_BRIDGE_OK : KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET;
+    }) == KEEL_LLVM_BRIDGE_OK;
+}
+
+Status keel_llvm_bridge_canonical_layout_target(const char* triple, char* buf, size_t cap) {
+    const auto status = call_bridge(nullptr, [&]() -> Status {
+        if (!buf || !cap)
+            return KEEL_LLVM_BRIDGE_INVALID_ARGUMENT;
+        keel_llvm_bridge_cgu* handle = nullptr;
+        if (const auto status = create_layout_cgu(triple, &handle, nullptr); status != KEEL_LLVM_BRIDGE_OK)
+            return status;
+        const std::unique_ptr<keel_llvm_bridge_cgu> cgu(handle);
+        const auto layout = cgu->machine->createDataLayout();
+        const auto description = cgu->triple + " " + std::to_string(layout.getPointerSize()) +
+                                 (layout.isLittleEndian() ? " little" : " big");
+        return copy_output(description, buf, cap, nullptr);
+    });
+    if (status != KEEL_LLVM_BRIDGE_OK && buf && cap)
+        buf[0] = '\0';
+    return status;
+}
+
+Status keel_llvm_bridge_layout_query(const char* triple, const char* ir_decls, const char* type_name,
+                                    uint64_t* out_size, uint64_t* out_align, char* out_field_offsets_json,
+                                    size_t json_cap, Error* error) {
+    if (out_size)
+        *out_size = 0;
+    if (out_align)
+        *out_align = 0;
+    if (out_field_offsets_json && json_cap)
+        out_field_offsets_json[0] = '\0';
+    return call_bridge(error, [&]() -> Status {
+        if (!nonempty(type_name) || !out_size || !out_align || !out_field_offsets_json || !json_cap)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "layout query requires a type and all outputs");
+        keel_llvm_bridge_cgu* handle = nullptr;
+        if (const auto status = create_layout_cgu(triple, &handle, error); status != KEEL_LLVM_BRIDGE_OK)
+            return status;
+        const std::unique_ptr<keel_llvm_bridge_cgu> cgu(handle);
+        const auto layout = cgu->machine->createDataLayout();
+        llvm::SMDiagnostic diagnostic;
+        llvm::SlotMapping slots;
+        const auto buffer = llvm::MemoryBuffer::getMemBuffer(ir_decls ? ir_decls : "", "<layout declarations>");
+        const auto module = llvm::parseAssembly(buffer->getMemBufferRef(), diagnostic, cgu->context, &slots,
+            [&](llvm::StringRef, llvm::StringRef) -> std::optional<std::string> { return cgu->data_layout; });
+        if (!module)
+            return invalid_assembly(diagnostic, error);
+
+        const auto name = llvm::StringRef(type_name).trim();
+        // parseType parses value types, so LLVM's result-only void needs
+        // to be obtained directly from the context.
+        auto* type = name == "void" ? llvm::Type::getVoidTy(cgu->context)
+                                    : llvm::parseType(type_name, diagnostic, *module, &slots);
+        if (!type)
+            type = slots.NamedTypes.lookup(name);
+        if (!type)
+            return invalid_assembly(diagnostic, error);
+        if (!type->isSized() && !type->isVoidTy())
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "layout query requires a sized LLVM type or void");
+        const auto size = type->isVoidTy() ? llvm::TypeSize::getFixed(0) : layout.getTypeAllocSize(type);
+        if (size.isScalable())
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "layout query requires a fixed-size LLVM type");
+
+        std::string offsets;
+        llvm::raw_string_ostream json(offsets);
+        json << '[';
+        if (auto* structure = llvm::dyn_cast<llvm::StructType>(type)) {
+            const auto* fields = layout.getStructLayout(structure);
+            for (unsigned i = 0; i < structure->getNumElements(); ++i) {
+                if (i)
+                    json << ',';
+                json << fields->getElementOffset(i).getFixedValue();
+            }
+        }
+        json << ']';
+        if (const auto status = copy_output(offsets, out_field_offsets_json, json_cap, error);
+            status != KEEL_LLVM_BRIDGE_OK)
+            return status;
+        *out_size = size.getFixedValue();
+        *out_align = type->isVoidTy() ? 1 : layout.getABITypeAlign(type).value();
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
 Status keel_llvm_bridge_cgu_get_target_info(const keel_llvm_bridge_cgu* cgu,
                                             keel_llvm_bridge_target_info* out_target, Error* error) {
     if (out_target)
@@ -702,12 +881,8 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
                                                   return cgu->data_layout;
                                               return std::nullopt;
                                           });
-        std::string message;
-        llvm::raw_string_ostream stream(message);
-        if (!module) {
-            diagnostic.print("LLVM bridge", stream, /*ShowColors=*/false);
-            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
-        }
+        if (!module)
+            return invalid_assembly(diagnostic, error);
         const auto& triple = cgu->machine->getTargetTriple();
         const auto& ir_triple = module->getTargetTriple();
         if (!ir_triple.str().empty() && llvm::Triple(llvm::Triple::normalize(ir_triple.str())) != triple)
@@ -715,6 +890,8 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
         if (module->getDataLayout() != cgu->machine->createDataLayout())
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, "IR data layout differs from the CGU data layout");
         module->setTargetTriple(triple);
+        std::string message;
+        llvm::raw_string_ostream stream(message);
         if (llvm::verifyModule(*module, &stream))
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
         if (!cgu->llvm_error.empty())
@@ -728,12 +905,67 @@ Status keel_llvm_bridge_cgu_load_ir(keel_llvm_bridge_cgu* cgu, const char* ir, s
     });
 }
 
+Status keel_llvm_bridge_cgu_optimize(keel_llvm_bridge_cgu* cgu, uint32_t opt_level, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        constexpr llvm::OptimizationLevel levels[] = {
+            llvm::OptimizationLevel::O0, llvm::OptimizationLevel::O1,
+            llvm::OptimizationLevel::O2, llvm::OptimizationLevel::O3
+        };
+        if (!cgu || opt_level > 3)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "optimize requires a CGU and a level from 0 to 3");
+        if (cgu->state != State::Loaded)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "optimize requires a freshly loaded CGU");
+        cgu->state = State::Finished;
+        optimize_module(*cgu, levels[opt_level]);
+        if (!cgu->llvm_error.empty())
+            return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, cgu->llvm_error);
+        std::string message;
+        llvm::raw_string_ostream diagnostics(message);
+        if (llvm::verifyModule(*cgu->module, &diagnostics))
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_IR, message);
+        cgu->state = State::Optimized;
+        return KEEL_LLVM_BRIDGE_OK;
+    });
+}
+
+Status keel_llvm_bridge_cgu_emit_ir(keel_llvm_bridge_cgu* cgu, const char* output_path, Error* error) {
+    return call_bridge(error, [&] {
+        return emit_module(cgu, output_path, [](const llvm::Module& module, llvm::raw_ostream& out) {
+            module.print(out, nullptr);
+        }, error);
+    });
+}
+
+Status keel_llvm_bridge_cgu_emit_bitcode(keel_llvm_bridge_cgu* cgu, const char* output_path,
+                                         uint32_t thin_lto, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (thin_lto > 1)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "thin_lto must be 0 or 1");
+        return emit_module(cgu, output_path, [&](const llvm::Module& module, llvm::raw_ostream& out) {
+            if (!thin_lto) {
+                llvm::WriteBitcodeToFile(module, out);
+                return;
+            }
+            // LTO preparation can rewrite symbols and metadata. Preserve the
+            // loaded module for subsequent IR and object emission.
+            const auto clone = llvm::CloneModule(module);
+            llvm::PassBuilder builder(cgu->machine.get());
+            llvm::ModulePassManager pipeline;
+            pipeline.addPass(llvm::CanonicalizeAliasesPass());
+            pipeline.addPass(llvm::NameAnonGlobalPass());
+            pipeline.addPass(llvm::AssignGUIDPass());
+            pipeline.addPass(llvm::ThinLTOBitcodeWriterPass(out, /*ThinLinkOS=*/nullptr));
+            run_pipeline(*clone, builder, pipeline);
+        }, error);
+    });
+}
+
 Status keel_llvm_bridge_cgu_emit_object(keel_llvm_bridge_cgu* cgu, const char* output_path,
                                         const char* split_dwarf_output_path, Error* error) {
     return call_bridge(error, [&]() -> Status {
         if (!cgu)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "emit requires a CGU");
-        if (std::exchange(cgu->state, State::Finished) != State::Loaded)
+        if (!has_loaded_module(std::exchange(cgu->state, State::Finished)))
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "emit requires a loaded CGU");
         if (!nonempty(output_path) || (split_dwarf_output_path && !*split_dwarf_output_path) ||
             (cgu->split_dwarf_name.empty() != (split_dwarf_output_path == nullptr)))
@@ -748,6 +980,29 @@ Status keel_llvm_bridge_cgu_emit_object(keel_llvm_bridge_cgu* cgu, const char* o
 
 void keel_llvm_bridge_cgu_destroy(keel_llvm_bridge_cgu* cgu) {
     delete cgu;
+}
+
+Status keel_llvm_bridge_write_archive(const char* output_path, const char* const* member_paths,
+                                     size_t member_count, Error* error) {
+    return call_bridge(error, [&]() -> Status {
+        if (!nonempty(output_path) || !member_paths || !member_count)
+            return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "archive requires an output path and members");
+        std::vector<llvm::NewArchiveMember> members;
+        members.reserve(member_count);
+        for (size_t i = 0; i < member_count; ++i) {
+            if (!nonempty(member_paths[i]))
+                return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "archive member paths must be nonempty");
+            auto member = llvm::NewArchiveMember::getFile(member_paths[i], /*Deterministic=*/true);
+            if (!member)
+                return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, llvm::toString(member.takeError()));
+            members.push_back(std::move(*member));
+        }
+        if (auto failure = llvm::writeArchive(output_path, members, llvm::SymtabWritingMode::NormalSymtab,
+                                              members.front().detectKindFromObject(),
+                                              /*Deterministic=*/true, /*Thin=*/false))
+            return fail(error, KEEL_LLVM_BRIDGE_IO_ERROR, llvm::toString(std::move(failure)));
+        return KEEL_LLVM_BRIDGE_OK;
+    });
 }
 
 Status keel_llvm_bridge_link_native(const keel_llvm_bridge_link_options* options, Error* error) {
