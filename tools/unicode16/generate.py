@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Kovar's deterministic Unicode 16.0.0 lookup tables."""
+"""Generate Kova's deterministic Unicode 16.0.0 lookup tables."""
 
 from __future__ import annotations
 

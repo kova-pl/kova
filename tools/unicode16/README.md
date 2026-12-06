@@ -1,9 +1,9 @@
-# Kovar Unicode 16.0.0 Tables
+# Kova Unicode 16.0.0 Tables
 
-This directory contains Kovar's pinned Unicode 16.0.0 data pipeline. The
+This directory contains Kova's pinned Unicode 16.0.0 data pipeline. The
 generator reads vendored UCD text files, never the network, and produces a
 canonical JSON table set, a C-compatible static header, and a manifest with the
-dataset SHA-256 digest. The generated header is intended for Kovar C ABI
+dataset SHA-256 digest. The generated header is intended for Kova C ABI
 consumers and `*.kova` FFI bindings such as the future `std/unicode.kova`
 runtime.
 
@@ -35,7 +35,7 @@ merged deterministically.
 
 ```bash
 python3 tools/unicode16/generate.py \
-  --output-dir /tmp/kovar-unicode16
+  --output-dir /tmp/kova-unicode16
 ```
 
 The output directory receives three files, each with mode `0444`:
@@ -75,7 +75,7 @@ import sys
 sys.path.insert(0, "tools/unicode16")
 from lookup import Unicode16Tables
 
-tables = Unicode16Tables("/tmp/kovar-unicode16")
+tables = Unicode16Tables("/tmp/kova-unicode16")
 assert tables.matches_code_point(0x41, "gc", "Letter")
 assert tables.matches_code_point(0x30FC, "scx", "Kana")
 assert tables.matches_string("\U0001F1E8\U0001F1F3", "RGI_Emoji")

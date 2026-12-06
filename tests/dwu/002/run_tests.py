@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Acceptance tests for Kovar's pinned Unicode 16.0.0 table pipeline."""
+"""Acceptance tests for Kova's pinned Unicode 16.0.0 table pipeline."""
 
 from __future__ import annotations
 
@@ -25,11 +25,13 @@ INPUT_MANIFEST = TOOL_DIR / "UNICODE16_INPUT_MANIFEST.json"
 DATA_ROOT = TOOL_DIR / "data" / "16.0.0"
 GOLDEN = TEST_DIR / "golden"
 FIXTURE = TEST_DIR / "fixtures" / "edge_cases.json"
+GOLDEN_MANIFEST = GOLDEN / "unicode16_manifest.json"
 OUTPUT_NAMES = {
     "unicode16_tables.h",
     "unicode16_tables.json",
     "unicode16_manifest.json",
 }
+GOLDEN_NAMES = {"unicode16_tables.json", "unicode16_manifest.json"}
 
 if str(TOOL_DIR) not in sys.path:
     sys.path.insert(0, str(TOOL_DIR))
@@ -58,8 +60,9 @@ class Unicode16Acceptance(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        cls.golden_manifest = json.loads(GOLDEN_MANIFEST.read_text(encoding="utf-8"))
         cls.temporary = tempfile.TemporaryDirectory(
-            prefix="kovar-unicode16-dwu002-"
+            prefix="kova-unicode16-dwu002-"
         )
         cls.addClassCleanup(cls.temporary.cleanup)
         cls.temp = Path(cls.temporary.name)
@@ -211,12 +214,21 @@ class Unicode16Acceptance(unittest.TestCase):
 
     def test_golden_artifacts_match(self) -> None:
         primary = self.generated["primary"][1]
-        for name in OUTPUT_NAMES:
+        for name in GOLDEN_NAMES:
             self.assertEqual(
                 primary[name],
                 (GOLDEN / name).read_bytes(),
                 name,
             )
+        manifest = json.loads(primary["unicode16_manifest.json"])
+        header = next(
+            artifact
+            for artifact in manifest["artifacts"]
+            if artifact["path"] == "unicode16_tables.h"
+        )
+        payload = primary["unicode16_tables.h"]
+        self.assertEqual(len(payload), header["bytes"])
+        self.assertEqual(hashlib.sha256(payload).hexdigest(), header["sha256"])
 
     def test_git_attributes_preserve_byte_compared_files(self) -> None:
         git = shutil.which("git")
@@ -232,7 +244,7 @@ class Unicode16Acceptance(unittest.TestCase):
         ]
         golden_paths = [
             (Path("tests/dwu/002/golden") / name).as_posix()
-            for name in sorted(OUTPUT_NAMES)
+            for name in sorted(GOLDEN_NAMES)
         ]
         completed = subprocess.run(
             [
@@ -305,7 +317,7 @@ class Unicode16Acceptance(unittest.TestCase):
         )
 
     def test_dataset_digest_is_stable_and_verifiable(self) -> None:
-        expected = self.fixture["dataset_sha256"]
+        expected = self.golden_manifest["dataset_sha256"]
         manifests = []
         for label, (_, payloads) in self.generated.items():
             manifest = json.loads(payloads["unicode16_manifest.json"])
@@ -348,7 +360,7 @@ class Unicode16Acceptance(unittest.TestCase):
             tables = Unicode16Tables(source)
 
         self.assertEqual(counts, {name: 1 for name in OUTPUT_NAMES})
-        self.assertEqual(tables.dataset_sha256, self.fixture["dataset_sha256"])
+        self.assertEqual(tables.dataset_sha256, self.golden_manifest["dataset_sha256"])
 
     def test_lookup_requires_header_and_json_artifact_entries(self) -> None:
         for missing in ("unicode16_tables.h", "unicode16_tables.json"):
@@ -546,56 +558,56 @@ class Unicode16Acceptance(unittest.TestCase):
 #include <string.h>
 #include "unicode16_tables.h"
 
-static const kovar_unicode16_binary_table *find_binary(const char *name)
+static const kova_unicode16_binary_table *find_binary(const char *name)
 {
     size_t index;
-    for (index = 0; index < kovar_unicode16_binary_property_count; ++index) {
-        if (strcmp(kovar_unicode16_binary_properties[index].name, name) == 0)
-            return &kovar_unicode16_binary_properties[index];
+    for (index = 0; index < kova_unicode16_binary_property_count; ++index) {
+        if (strcmp(kova_unicode16_binary_properties[index].name, name) == 0)
+            return &kova_unicode16_binary_properties[index];
     }
     return 0;
 }
 
-static const kovar_unicode16_string_table *find_string(const char *name)
+static const kova_unicode16_string_table *find_string(const char *name)
 {
     size_t index;
-    for (index = 0; index < kovar_unicode16_string_property_count; ++index) {
-        if (strcmp(kovar_unicode16_string_properties[index].name, name) == 0)
-            return &kovar_unicode16_string_properties[index];
+    for (index = 0; index < kova_unicode16_string_property_count; ++index) {
+        if (strcmp(kova_unicode16_string_properties[index].name, name) == 0)
+            return &kova_unicode16_string_properties[index];
     }
     return 0;
 }
 
 int main(void)
 {
-    const kovar_unicode16_binary_table *extended_pictographic;
-    const kovar_unicode16_string_table *keycap;
-    const kovar_unicode16_set_range *script_extensions;
+    const kova_unicode16_binary_table *extended_pictographic;
+    const kova_unicode16_string_table *keycap;
+    const kova_unicode16_set_range *script_extensions;
     const uint32_t keycap_sequence[] = {0x0023u, 0xFE0Fu, 0x20E3u};
     size_t index;
     int found_alias = 0;
 
-    if (strcmp(kovar_unicode16_general_category(0x41u), "Lu") != 0)
+    if (strcmp(kova_unicode16_general_category(0x41u), "Lu") != 0)
         return 1;
-    if (strcmp(kovar_unicode16_script(0x30FCu), "Common") != 0)
+    if (strcmp(kova_unicode16_script(0x30FCu), "Common") != 0)
         return 2;
-    if (kovar_unicode16_combining_class(0x0301u) != 230u)
+    if (kova_unicode16_combining_class(0x0301u) != 230u)
         return 3;
-    if (strcmp(kovar_unicode16_grapheme_break(0x1F1E6u), "Regional_Indicator") != 0)
+    if (strcmp(kova_unicode16_grapheme_break(0x1F1E6u), "Regional_Indicator") != 0)
         return 4;
 
     extended_pictographic = find_binary("Extended_Pictographic");
     if (extended_pictographic == 0 ||
-        !kovar_unicode16_span_contains(
+        !kova_unicode16_span_contains(
             extended_pictographic->spans,
             extended_pictographic->span_count,
             0x1F600u))
         return 5;
 
-    script_extensions = kovar_unicode16_find_set_range(
-        kovar_unicode16_script_extensions,
-        sizeof(kovar_unicode16_script_extensions) /
-            sizeof(kovar_unicode16_script_extensions[0]),
+    script_extensions = kova_unicode16_find_set_range(
+        kova_unicode16_script_extensions,
+        sizeof(kova_unicode16_script_extensions) /
+            sizeof(kova_unicode16_script_extensions[0]),
         0x30FCu);
     if (script_extensions == 0)
         return 6;
@@ -608,14 +620,14 @@ int main(void)
 
     keycap = find_string("Emoji_Keycap_Sequence");
     if (keycap == 0 ||
-        !kovar_unicode16_string_equals(
+        !kova_unicode16_string_equals(
             keycap, keycap_sequence,
             sizeof(keycap_sequence) / sizeof(keycap_sequence[0])))
         return 8;
 
-    for (index = 0; index < kovar_unicode16_property_alias_count; ++index) {
+    for (index = 0; index < kova_unicode16_property_alias_count; ++index) {
         if (strcmp(
-                kovar_unicode16_property_aliases[index].canonical,
+                kova_unicode16_property_aliases[index].canonical,
                 "General_Category") == 0) {
             found_alias = 1;
             break;
@@ -637,7 +649,7 @@ int main(void)
                 "-Werror",
                 "-Wno-unused-const-variable",
                 "-Wno-unused-function",
-                f"-I{GOLDEN}",
+                f"-I{self.generated['primary'][0]}",
                 str(source),
                 "-o",
                 str(executable),

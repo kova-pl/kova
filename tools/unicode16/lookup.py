@@ -1,4 +1,4 @@
-"""Read and query Kovar's generated Unicode 16.0.0 tables without dependencies."""
+"""Read and query Kova's generated Unicode 16.0.0 tables without dependencies."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ class Unicode16Tables:
             )
             if not isinstance(self.manifest, dict):
                 raise Unicode16LookupError("manifest must contain an object")
-            if self.manifest.get("format") != "kovar.unicode16.manifest":
+            if self.manifest.get("format") != "kova.unicode16.manifest":
                 raise Unicode16LookupError("unexpected manifest format")
 
             records = _artifact_records(self.manifest)
@@ -139,7 +139,7 @@ class Unicode16Tables:
             raise Unicode16LookupError(f"cannot load Unicode 16 tables: {error}") from error
         if not isinstance(self.document, dict):
             raise Unicode16LookupError("tables must contain an object")
-        if self.document.get("format") != "kovar.unicode16.tables":
+        if self.document.get("format") != "kova.unicode16.tables":
             raise Unicode16LookupError("unexpected tables format")
         if self.document.get("unicode_version") != "16.0.0":
             raise Unicode16LookupError("tables are not Unicode 16.0.0")

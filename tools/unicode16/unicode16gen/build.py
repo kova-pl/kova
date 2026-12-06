@@ -1,4 +1,4 @@
-"""Build deterministic Unicode 16.0.0 lookup data for the Kovar runtime."""
+"""Build deterministic Unicode 16.0.0 lookup data for the Kova runtime."""
 
 from __future__ import annotations
 

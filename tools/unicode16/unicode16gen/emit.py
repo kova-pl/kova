@@ -1,4 +1,4 @@
-"""Deterministic JSON, C-header, and manifest emitters for Kovar Unicode 16."""
+"""Deterministic JSON, C-header, and manifest emitters for Kova Unicode 16."""
 
 from __future__ import annotations
 
@@ -106,7 +106,7 @@ def _property_json(result: BuildResult) -> dict[str, object]:
 
 def _tables_document(result: BuildResult) -> dict[str, object]:
     return {
-        "format": "kovar.unicode16.tables",
+        "format": "kova.unicode16.tables",
         "format_version": 1,
         "unicode_version": result.unicode_version,
         "code_point_limit": CODE_POINT_LIMIT,
@@ -163,24 +163,24 @@ class _Writer:
 
 def _emit_alias_arrays(writer: _Writer, result: BuildResult) -> None:
     aliases = result.aliases
-    writer.line("typedef struct kovar_unicode16_alias_entry {")
+    writer.line("typedef struct kova_unicode16_alias_entry {")
     writer.line("    const char *canonical;")
     writer.line("    const char *const *aliases;")
     writer.line("    size_t alias_count;")
-    writer.line("} kovar_unicode16_alias_entry;")
+    writer.line("} kova_unicode16_alias_entry;")
     writer.line()
-    writer.line("typedef struct kovar_unicode16_value_alias_table {")
+    writer.line("typedef struct kova_unicode16_value_alias_table {")
     writer.line("    const char *property;")
-    writer.line("    const kovar_unicode16_alias_entry *values;")
+    writer.line("    const kova_unicode16_alias_entry *values;")
     writer.line("    size_t value_count;")
-    writer.line("} kovar_unicode16_value_alias_table;")
+    writer.line("} kova_unicode16_value_alias_table;")
     writer.line()
 
     property_entries: list[tuple[str, list[str]]] = []
     for index, (canonical, values) in enumerate(
         sorted(aliases.property_aliases.items())
     ):
-        array_name = f"kovar_unicode16_property_alias_{index:03d}"
+        array_name = f"kova_unicode16_property_alias_{index:03d}"
         aliases_sorted = sorted(values)
         writer.line(f"static const char *const {array_name}[] = {{")
         for alias in aliases_sorted:
@@ -189,16 +189,16 @@ def _emit_alias_arrays(writer: _Writer, result: BuildResult) -> None:
         property_entries.append((canonical, [array_name, str(len(aliases_sorted))]))
 
     writer.line()
-    writer.line("static const kovar_unicode16_alias_entry kovar_unicode16_property_aliases[] = {")
+    writer.line("static const kova_unicode16_alias_entry kova_unicode16_property_aliases[] = {")
     for canonical, (array_name, count) in property_entries:
         writer.line(
             f"    {{{_c_string(canonical)}, {array_name}, {count}}},"
         )
     writer.line("};")
     writer.line(
-        "static const size_t kovar_unicode16_property_alias_count = "
-        "sizeof(kovar_unicode16_property_aliases) / "
-        "sizeof(kovar_unicode16_property_aliases[0]);"
+        "static const size_t kova_unicode16_property_alias_count = "
+        "sizeof(kova_unicode16_property_aliases) / "
+        "sizeof(kova_unicode16_property_aliases[0]);"
     )
     writer.line()
 
@@ -207,7 +207,7 @@ def _emit_alias_arrays(writer: _Writer, result: BuildResult) -> None:
     for property_name, values in sorted(aliases.value_aliases.items()):
         entries: list[tuple[str, str, int]] = []
         for canonical, aliases_for_value in sorted(values.items()):
-            array_name = f"kovar_unicode16_value_alias_{value_index:04d}"
+            array_name = f"kova_unicode16_value_alias_{value_index:04d}"
             aliases_sorted = sorted(aliases_for_value)
             writer.line(f"static const char *const {array_name}[] = {{")
             for alias in aliases_sorted:
@@ -215,9 +215,9 @@ def _emit_alias_arrays(writer: _Writer, result: BuildResult) -> None:
             writer.line("};")
             entries.append((canonical, array_name, len(aliases_sorted)))
             value_index += 1
-        table_name = f"kovar_unicode16_value_aliases_{value_index:04d}"
+        table_name = f"kova_unicode16_value_aliases_{value_index:04d}"
         writer.line(
-            f"static const kovar_unicode16_alias_entry {table_name}[] = {{"
+            f"static const kova_unicode16_alias_entry {table_name}[] = {{"
         )
         for canonical, array_name, count in entries:
             writer.line(f"    {{{_c_string(canonical)}, {array_name}, {count}}},")
@@ -225,17 +225,17 @@ def _emit_alias_arrays(writer: _Writer, result: BuildResult) -> None:
         value_entries.append((property_name, table_name, len(entries)))
 
     writer.line()
-    writer.line("static const kovar_unicode16_value_alias_table "
-                "kovar_unicode16_value_aliases[] = {")
+    writer.line("static const kova_unicode16_value_alias_table "
+                "kova_unicode16_value_aliases[] = {")
     for property_name, table_name, count in value_entries:
         writer.line(
             f"    {{{_c_string(property_name)}, {table_name}, {count}}},"
         )
     writer.line("};")
     writer.line(
-        "static const size_t kovar_unicode16_value_alias_count = "
-        "sizeof(kovar_unicode16_value_aliases) / "
-        "sizeof(kovar_unicode16_value_aliases[0]);"
+        "static const size_t kova_unicode16_value_alias_count = "
+        "sizeof(kova_unicode16_value_aliases) / "
+        "sizeof(kova_unicode16_value_aliases[0]);"
     )
 
 
@@ -244,7 +244,7 @@ def _emit_string_ranges(
     identifier: str,
     ranges: Sequence[RangeValue],
 ) -> None:
-    writer.line(f"static const kovar_unicode16_range {identifier}[] = {{")
+    writer.line(f"static const kova_unicode16_range {identifier}[] = {{")
     for first, last, value in ranges:
         assert isinstance(value, str)
         writer.line(
@@ -259,7 +259,7 @@ def _emit_numeric_ranges(
     identifier: str,
     ranges: Sequence[RangeValue],
 ) -> None:
-    writer.line(f"static const kovar_unicode16_numeric_range {identifier}[] = {{")
+    writer.line(f"static const kova_unicode16_numeric_range {identifier}[] = {{")
     for first, last, value in ranges:
         assert isinstance(value, int)
         writer.line(f"    {{{first}u, {last}u, {value}u}},")
@@ -270,16 +270,16 @@ def _emit_numeric_ranges(
 def _emit_script_extensions(writer: _Writer, result: BuildResult) -> None:
     for index, (first, last, values) in enumerate(result.script_extensions):
         assert isinstance(values, tuple)
-        writer.line(f"static const char *const kovar_unicode16_scriptx_values_{index:04d}[] = {{")
+        writer.line(f"static const char *const kova_unicode16_scriptx_values_{index:04d}[] = {{")
         for value in values:
             writer.line(f"    {_c_string(value)},")
         writer.line("};")
     writer.line()
-    writer.line("static const kovar_unicode16_set_range kovar_unicode16_script_extensions[] = {")
+    writer.line("static const kova_unicode16_set_range kova_unicode16_script_extensions[] = {")
     for index, (first, last, values) in enumerate(result.script_extensions):
         assert isinstance(values, tuple)
         writer.line(
-            f"    {{{first}u, {last}u, kovar_unicode16_scriptx_values_{index:04d}, "
+            f"    {{{first}u, {last}u, kova_unicode16_scriptx_values_{index:04d}, "
             f"{len(values)}u}},"
         )
     writer.line("};")
@@ -288,21 +288,21 @@ def _emit_script_extensions(writer: _Writer, result: BuildResult) -> None:
 
 def _emit_binary_properties(writer: _Writer, result: BuildResult) -> None:
     for index, (name, spans) in enumerate(sorted(result.binary_properties.items())):
-        writer.line(f"static const kovar_unicode16_span kovar_unicode16_binary_{index:03d}[] = {{")
+        writer.line(f"static const kova_unicode16_span kova_unicode16_binary_{index:03d}[] = {{")
         for first, last in spans:
             writer.line(f"    {{{first}u, {last}u}},")
         writer.line("};")
     writer.line()
-    writer.line("static const kovar_unicode16_binary_table kovar_unicode16_binary_properties[] = {")
+    writer.line("static const kova_unicode16_binary_table kova_unicode16_binary_properties[] = {")
     for index, (name, spans) in enumerate(sorted(result.binary_properties.items())):
         writer.line(
-            f"    {{{_c_string(name)}, kovar_unicode16_binary_{index:03d}, {len(spans)}}},"
+            f"    {{{_c_string(name)}, kova_unicode16_binary_{index:03d}, {len(spans)}}},"
         )
     writer.line("};")
     writer.line(
-        "static const size_t kovar_unicode16_binary_property_count = "
-        "sizeof(kovar_unicode16_binary_properties) / "
-        "sizeof(kovar_unicode16_binary_properties[0]);"
+        "static const size_t kova_unicode16_binary_property_count = "
+        "sizeof(kova_unicode16_binary_properties) / "
+        "sizeof(kova_unicode16_binary_properties[0]);"
     )
     writer.line()
 
@@ -310,39 +310,39 @@ def _emit_binary_properties(writer: _Writer, result: BuildResult) -> None:
 def _emit_string_properties(writer: _Writer, result: BuildResult) -> None:
     for index, (name, sequences) in enumerate(sorted(result.string_properties.items())):
         flat = [code_point for sequence in sequences for code_point in sequence]
-        writer.line(f"static const uint32_t kovar_unicode16_strings_{index:03d}[] = {{")
+        writer.line(f"static const uint32_t kova_unicode16_strings_{index:03d}[] = {{")
         for code_point in flat:
             writer.line(f"    {code_point}u,")
         writer.line("};")
         writer.line()
-        writer.line(f"static const kovar_unicode16_string_ref kovar_unicode16_string_refs_{index:03d}[] = {{")
+        writer.line(f"static const kova_unicode16_string_ref kova_unicode16_string_refs_{index:03d}[] = {{")
         offset = 0
         for sequence in sequences:
             writer.line(f"    {{{offset}u, {len(sequence)}u}},")
             offset += len(sequence)
         writer.line("};")
         writer.line()
-    writer.line("static const kovar_unicode16_string_table kovar_unicode16_string_properties[] = {")
+    writer.line("static const kova_unicode16_string_table kova_unicode16_string_properties[] = {")
     for index, (name, sequences) in enumerate(sorted(result.string_properties.items())):
         writer.line(
-            f"    {{{_c_string(name)}, kovar_unicode16_strings_{index:03d}, "
-            f"kovar_unicode16_string_refs_{index:03d}, {len(sequences)}}},"
+            f"    {{{_c_string(name)}, kova_unicode16_strings_{index:03d}, "
+            f"kova_unicode16_string_refs_{index:03d}, {len(sequences)}}},"
         )
     writer.line("};")
     writer.line(
-        "static const size_t kovar_unicode16_string_property_count = "
-        "sizeof(kovar_unicode16_string_properties) / "
-        "sizeof(kovar_unicode16_string_properties[0]);"
+        "static const size_t kova_unicode16_string_property_count = "
+        "sizeof(kova_unicode16_string_properties) / "
+        "sizeof(kova_unicode16_string_properties[0]);"
     )
     writer.line()
-    writer.line("static const char *const kovar_unicode16_v_mode_string_properties[] = {")
+    writer.line("static const char *const kova_unicode16_v_mode_string_properties[] = {")
     for name in result.v_mode_string_properties:
         writer.line(f"    {_c_string(name)},")
     writer.line("};")
     writer.line(
-        "static const size_t kovar_unicode16_v_mode_string_property_count = "
-        "sizeof(kovar_unicode16_v_mode_string_properties) / "
-        "sizeof(kovar_unicode16_v_mode_string_properties[0]);"
+        "static const size_t kova_unicode16_v_mode_string_property_count = "
+        "sizeof(kova_unicode16_v_mode_string_properties) / "
+        "sizeof(kova_unicode16_v_mode_string_properties[0]);"
     )
     writer.line()
 
@@ -354,29 +354,29 @@ def _emit_normalization(writer: _Writer, result: BuildResult) -> None:
         offset = len(decomposition_mappings)
         decomposition_mappings.extend(mapping)
         decomposition_entries.append((code_point, offset, len(mapping)))
-    writer.line("static const uint32_t kovar_unicode16_decomposition_mappings[] = {")
+    writer.line("static const uint32_t kova_unicode16_decomposition_mappings[] = {")
     for value in decomposition_mappings:
         writer.line(f"    {value}u,")
     writer.line("};")
     writer.line()
-    writer.line("static const kovar_unicode16_decomposition kovar_unicode16_decompositions[] = {")
+    writer.line("static const kova_unicode16_decomposition kova_unicode16_decompositions[] = {")
     for code_point, offset, length in decomposition_entries:
         writer.line(f"    {{{code_point}u, {offset}u, {length}u}},")
     writer.line("};")
     writer.line(
-        "static const size_t kovar_unicode16_decomposition_count = "
-        "sizeof(kovar_unicode16_decompositions) / "
-        "sizeof(kovar_unicode16_decompositions[0]);"
+        "static const size_t kova_unicode16_decomposition_count = "
+        "sizeof(kova_unicode16_decompositions) / "
+        "sizeof(kova_unicode16_decompositions[0]);"
     )
     writer.line()
-    writer.line("static const kovar_unicode16_composition kovar_unicode16_compositions[] = {")
+    writer.line("static const kova_unicode16_composition kova_unicode16_compositions[] = {")
     for first, second, composite in result.compositions:
         writer.line(f"    {{{first}u, {second}u, {composite}u}},")
     writer.line("};")
     writer.line(
-        "static const size_t kovar_unicode16_composition_count = "
-        "sizeof(kovar_unicode16_compositions) / "
-        "sizeof(kovar_unicode16_compositions[0]);"
+        "static const size_t kova_unicode16_composition_count = "
+        "sizeof(kova_unicode16_compositions) / "
+        "sizeof(kova_unicode16_compositions[0]);"
     )
     writer.line()
 
@@ -385,16 +385,16 @@ def render_c_header(result: BuildResult) -> bytes:
     writer = _Writer()
     counts = result.counts()
     writer.line("/*")
-    writer.line(" * Generated by Kovar's Unicode 16.0.0 table generator.")
+    writer.line(" * Generated by Kova's Unicode 16.0.0 table generator.")
     writer.line(" * Do not edit; regenerate tools/unicode16/generate.py.")
     writer.line(" *")
-    writer.line(" * The arrays are compatible with Kovar C ABI code and *.kova")
+    writer.line(" * The arrays are compatible with Kova C ABI code and *.kova")
     writer.line(" * FFI declarations. The manifest contains the dataset SHA-256.")
     writer.line(f" * Unicode version: {result.unicode_version}")
     writer.line(f" * Code points: {counts['code_points']}")
     writer.line(" */")
-    writer.line("#ifndef KOVAR_UNICODE16_TABLES_H")
-    writer.line("#define KOVAR_UNICODE16_TABLES_H")
+    writer.line("#ifndef KOVA_UNICODE16_TABLES_H")
+    writer.line("#define KOVA_UNICODE16_TABLES_H")
     writer.line()
     writer.line("#include <stddef.h>")
     writer.line("#include <stdint.h>")
@@ -403,74 +403,74 @@ def render_c_header(result: BuildResult) -> bytes:
     writer.line('extern "C" {')
     writer.line("#endif")
     writer.line()
-    writer.line('#define KOVAR_UNICODE16_VERSION "16.0.0"')
-    writer.line("#define KOVAR_UNICODE16_CODE_POINT_LIMIT 0x110000u")
-    writer.line("#define KOVAR_UNICODE16_HANGUL_S_BASE 0xAC00u")
-    writer.line("#define KOVAR_UNICODE16_HANGUL_L_BASE 0x1100u")
-    writer.line("#define KOVAR_UNICODE16_HANGUL_V_BASE 0x1161u")
-    writer.line("#define KOVAR_UNICODE16_HANGUL_T_BASE 0x11A7u")
-    writer.line("#define KOVAR_UNICODE16_HANGUL_L_COUNT 19u")
-    writer.line("#define KOVAR_UNICODE16_HANGUL_V_COUNT 21u")
-    writer.line("#define KOVAR_UNICODE16_HANGUL_T_COUNT 28u")
-    writer.line("#define KOVAR_UNICODE16_HANGUL_N_COUNT 588u")
-    writer.line("#define KOVAR_UNICODE16_HANGUL_S_COUNT 11172u")
+    writer.line('#define KOVA_UNICODE16_VERSION "16.0.0"')
+    writer.line("#define KOVA_UNICODE16_CODE_POINT_LIMIT 0x110000u")
+    writer.line("#define KOVA_UNICODE16_HANGUL_S_BASE 0xAC00u")
+    writer.line("#define KOVA_UNICODE16_HANGUL_L_BASE 0x1100u")
+    writer.line("#define KOVA_UNICODE16_HANGUL_V_BASE 0x1161u")
+    writer.line("#define KOVA_UNICODE16_HANGUL_T_BASE 0x11A7u")
+    writer.line("#define KOVA_UNICODE16_HANGUL_L_COUNT 19u")
+    writer.line("#define KOVA_UNICODE16_HANGUL_V_COUNT 21u")
+    writer.line("#define KOVA_UNICODE16_HANGUL_T_COUNT 28u")
+    writer.line("#define KOVA_UNICODE16_HANGUL_N_COUNT 588u")
+    writer.line("#define KOVA_UNICODE16_HANGUL_S_COUNT 11172u")
     writer.line()
-    writer.line("typedef struct kovar_unicode16_range {")
+    writer.line("typedef struct kova_unicode16_range {")
     writer.line("    uint32_t first;")
     writer.line("    uint32_t last;")
     writer.line("    const char *value;")
-    writer.line("} kovar_unicode16_range;")
+    writer.line("} kova_unicode16_range;")
     writer.line()
-    writer.line("typedef struct kovar_unicode16_numeric_range {")
+    writer.line("typedef struct kova_unicode16_numeric_range {")
     writer.line("    uint32_t first;")
     writer.line("    uint32_t last;")
     writer.line("    uint32_t value;")
-    writer.line("} kovar_unicode16_numeric_range;")
+    writer.line("} kova_unicode16_numeric_range;")
     writer.line()
-    writer.line("typedef struct kovar_unicode16_span {")
+    writer.line("typedef struct kova_unicode16_span {")
     writer.line("    uint32_t first;")
     writer.line("    uint32_t last;")
-    writer.line("} kovar_unicode16_span;")
+    writer.line("} kova_unicode16_span;")
     writer.line()
-    writer.line("typedef struct kovar_unicode16_set_range {")
+    writer.line("typedef struct kova_unicode16_set_range {")
     writer.line("    uint32_t first;")
     writer.line("    uint32_t last;")
     writer.line("    const char *const *values;")
     writer.line("    uint32_t value_count;")
-    writer.line("} kovar_unicode16_set_range;")
+    writer.line("} kova_unicode16_set_range;")
     writer.line()
-    writer.line("typedef struct kovar_unicode16_binary_table {")
+    writer.line("typedef struct kova_unicode16_binary_table {")
     writer.line("    const char *name;")
-    writer.line("    const kovar_unicode16_span *spans;")
+    writer.line("    const kova_unicode16_span *spans;")
     writer.line("    size_t span_count;")
-    writer.line("} kovar_unicode16_binary_table;")
+    writer.line("} kova_unicode16_binary_table;")
     writer.line()
-    writer.line("typedef struct kovar_unicode16_string_ref {")
+    writer.line("typedef struct kova_unicode16_string_ref {")
     writer.line("    uint32_t offset;")
     writer.line("    uint32_t length;")
-    writer.line("} kovar_unicode16_string_ref;")
+    writer.line("} kova_unicode16_string_ref;")
     writer.line()
-    writer.line("typedef struct kovar_unicode16_string_table {")
+    writer.line("typedef struct kova_unicode16_string_table {")
     writer.line("    const char *name;")
     writer.line("    const uint32_t *code_points;")
-    writer.line("    const kovar_unicode16_string_ref *references;")
+    writer.line("    const kova_unicode16_string_ref *references;")
     writer.line("    size_t sequence_count;")
-    writer.line("} kovar_unicode16_string_table;")
+    writer.line("} kova_unicode16_string_table;")
     writer.line()
-    writer.line("typedef struct kovar_unicode16_decomposition {")
+    writer.line("typedef struct kova_unicode16_decomposition {")
     writer.line("    uint32_t code_point;")
     writer.line("    uint32_t mapping_offset;")
     writer.line("    uint32_t mapping_length;")
-    writer.line("} kovar_unicode16_decomposition;")
+    writer.line("} kova_unicode16_decomposition;")
     writer.line()
-    writer.line("typedef struct kovar_unicode16_composition {")
+    writer.line("typedef struct kova_unicode16_composition {")
     writer.line("    uint32_t first;")
     writer.line("    uint32_t second;")
     writer.line("    uint32_t composite;")
-    writer.line("} kovar_unicode16_composition;")
+    writer.line("} kova_unicode16_composition;")
     writer.line()
-    writer.line("static inline const char *kovar_unicode16_lookup_range(")
-    writer.line("    const kovar_unicode16_range *ranges, size_t count,")
+    writer.line("static inline const char *kova_unicode16_lookup_range(")
+    writer.line("    const kova_unicode16_range *ranges, size_t count,")
     writer.line("    uint32_t code_point, const char *fallback)")
     writer.line("{")
     writer.line("    size_t low = 0;")
@@ -487,8 +487,8 @@ def render_c_header(result: BuildResult) -> bytes:
     writer.line("    return fallback;")
     writer.line("}")
     writer.line()
-    writer.line("static inline uint32_t kovar_unicode16_lookup_numeric_range(")
-    writer.line("    const kovar_unicode16_numeric_range *ranges, size_t count,")
+    writer.line("static inline uint32_t kova_unicode16_lookup_numeric_range(")
+    writer.line("    const kova_unicode16_numeric_range *ranges, size_t count,")
     writer.line("    uint32_t code_point, uint32_t fallback)")
     writer.line("{")
     writer.line("    size_t low = 0;")
@@ -505,8 +505,8 @@ def render_c_header(result: BuildResult) -> bytes:
     writer.line("    return fallback;")
     writer.line("}")
     writer.line()
-    writer.line("static inline int kovar_unicode16_span_contains(")
-    writer.line("    const kovar_unicode16_span *spans, size_t count, uint32_t code_point)")
+    writer.line("static inline int kova_unicode16_span_contains(")
+    writer.line("    const kova_unicode16_span *spans, size_t count, uint32_t code_point)")
     writer.line("{")
     writer.line("    size_t low = 0;")
     writer.line("    size_t high = count;")
@@ -520,9 +520,9 @@ def render_c_header(result: BuildResult) -> bytes:
     writer.line("    return low < count && spans[low].first <= code_point;")
     writer.line("}")
     writer.line()
-    writer.line("static inline const kovar_unicode16_set_range *")
-    writer.line("kovar_unicode16_find_set_range(")
-    writer.line("    const kovar_unicode16_set_range *ranges, size_t count,")
+    writer.line("static inline const kova_unicode16_set_range *")
+    writer.line("kova_unicode16_find_set_range(")
+    writer.line("    const kova_unicode16_set_range *ranges, size_t count,")
     writer.line("    uint32_t code_point)")
     writer.line("{")
     writer.line("    size_t low = 0;")
@@ -539,13 +539,13 @@ def render_c_header(result: BuildResult) -> bytes:
     writer.line("    return NULL;")
     writer.line("}")
     writer.line()
-    writer.line("static inline int kovar_unicode16_string_equals(")
-    writer.line("    const kovar_unicode16_string_table *table,")
+    writer.line("static inline int kova_unicode16_string_equals(")
+    writer.line("    const kova_unicode16_string_table *table,")
     writer.line("    const uint32_t *code_points, size_t length)")
     writer.line("{")
     writer.line("    size_t index;")
     writer.line("    for (index = 0; index < table->sequence_count; ++index) {")
-    writer.line("        const kovar_unicode16_string_ref *reference = &table->references[index];")
+    writer.line("        const kova_unicode16_string_ref *reference = &table->references[index];")
     writer.line("        size_t offset;")
     writer.line("        int equal = 1;")
     writer.line("        if (reference->length != length)")
@@ -566,60 +566,60 @@ def render_c_header(result: BuildResult) -> bytes:
     _emit_alias_arrays(writer, result)
     writer.line()
     _emit_string_ranges(
-        writer, "kovar_unicode16_general_category_ranges", result.general_categories
+        writer, "kova_unicode16_general_category_ranges", result.general_categories
     )
-    _emit_string_ranges(writer, "kovar_unicode16_script_ranges", result.scripts)
+    _emit_string_ranges(writer, "kova_unicode16_script_ranges", result.scripts)
     _emit_script_extensions(writer, result)
     _emit_string_ranges(
-        writer, "kovar_unicode16_grapheme_break_ranges", result.grapheme_breaks
+        writer, "kova_unicode16_grapheme_break_ranges", result.grapheme_breaks
     )
     _emit_string_ranges(
-        writer, "kovar_unicode16_indic_conjunct_break_ranges",
+        writer, "kova_unicode16_indic_conjunct_break_ranges",
         result.indic_conjunct_breaks,
     )
     _emit_numeric_ranges(
-        writer, "kovar_unicode16_combining_class_ranges", result.combining_classes
+        writer, "kova_unicode16_combining_class_ranges", result.combining_classes
     )
     for name, ranges in sorted(result.quick_checks.items()):
-        identifier = "kovar_unicode16_" + name.lower() + "_ranges"
+        identifier = "kova_unicode16_" + name.lower() + "_ranges"
         _emit_string_ranges(writer, identifier, ranges)
     _emit_binary_properties(writer, result)
     _emit_string_properties(writer, result)
     _emit_normalization(writer, result)
 
-    writer.line("static inline const char *kovar_unicode16_general_category(uint32_t code_point)")
+    writer.line("static inline const char *kova_unicode16_general_category(uint32_t code_point)")
     writer.line("{")
-    writer.line("    return kovar_unicode16_lookup_range(")
-    writer.line("        kovar_unicode16_general_category_ranges,")
-    writer.line("        sizeof(kovar_unicode16_general_category_ranges) /")
-    writer.line("            sizeof(kovar_unicode16_general_category_ranges[0]),")
+    writer.line("    return kova_unicode16_lookup_range(")
+    writer.line("        kova_unicode16_general_category_ranges,")
+    writer.line("        sizeof(kova_unicode16_general_category_ranges) /")
+    writer.line("            sizeof(kova_unicode16_general_category_ranges[0]),")
     writer.line("        code_point, \"Cn\");")
     writer.line("}")
     writer.line()
-    writer.line("static inline const char *kovar_unicode16_script(uint32_t code_point)")
+    writer.line("static inline const char *kova_unicode16_script(uint32_t code_point)")
     writer.line("{")
-    writer.line("    return kovar_unicode16_lookup_range(")
-    writer.line("        kovar_unicode16_script_ranges,")
-    writer.line("        sizeof(kovar_unicode16_script_ranges) /")
-    writer.line("            sizeof(kovar_unicode16_script_ranges[0]),")
+    writer.line("    return kova_unicode16_lookup_range(")
+    writer.line("        kova_unicode16_script_ranges,")
+    writer.line("        sizeof(kova_unicode16_script_ranges) /")
+    writer.line("            sizeof(kova_unicode16_script_ranges[0]),")
     writer.line("        code_point, \"Unknown\");")
     writer.line("}")
     writer.line()
-    writer.line("static inline const char *kovar_unicode16_grapheme_break(uint32_t code_point)")
+    writer.line("static inline const char *kova_unicode16_grapheme_break(uint32_t code_point)")
     writer.line("{")
-    writer.line("    return kovar_unicode16_lookup_range(")
-    writer.line("        kovar_unicode16_grapheme_break_ranges,")
-    writer.line("        sizeof(kovar_unicode16_grapheme_break_ranges) /")
-    writer.line("            sizeof(kovar_unicode16_grapheme_break_ranges[0]),")
+    writer.line("    return kova_unicode16_lookup_range(")
+    writer.line("        kova_unicode16_grapheme_break_ranges,")
+    writer.line("        sizeof(kova_unicode16_grapheme_break_ranges) /")
+    writer.line("            sizeof(kova_unicode16_grapheme_break_ranges[0]),")
     writer.line("        code_point, \"Other\");")
     writer.line("}")
     writer.line()
-    writer.line("static inline uint32_t kovar_unicode16_combining_class(uint32_t code_point)")
+    writer.line("static inline uint32_t kova_unicode16_combining_class(uint32_t code_point)")
     writer.line("{")
-    writer.line("    return kovar_unicode16_lookup_numeric_range(")
-    writer.line("        kovar_unicode16_combining_class_ranges,")
-    writer.line("        sizeof(kovar_unicode16_combining_class_ranges) /")
-    writer.line("            sizeof(kovar_unicode16_combining_class_ranges[0]),")
+    writer.line("    return kova_unicode16_lookup_numeric_range(")
+    writer.line("        kova_unicode16_combining_class_ranges,")
+    writer.line("        sizeof(kova_unicode16_combining_class_ranges) /")
+    writer.line("            sizeof(kova_unicode16_combining_class_ranges[0]),")
     writer.line("        code_point, 0u);")
     writer.line("}")
     writer.line()
@@ -627,7 +627,7 @@ def render_c_header(result: BuildResult) -> bytes:
     writer.line("}")
     writer.line("#endif")
     writer.line()
-    writer.line("#endif /* KOVAR_UNICODE16_TABLES_H */")
+    writer.line("#endif /* KOVA_UNICODE16_TABLES_H */")
     return writer.render()
 
 
@@ -645,7 +645,7 @@ def render_output_manifest(
         for name, payload in sorted(artifacts.items())
     ]
     document = {
-        "format": "kovar.unicode16.manifest",
+        "format": "kova.unicode16.manifest",
         "format_version": 1,
         "unicode_version": result.unicode_version,
         "generator": "tools/unicode16/generate.py",
