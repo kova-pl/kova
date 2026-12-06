@@ -59,7 +59,7 @@ $obj3 = Join-Path $BuildDir 'stage3.o'
 $compilerSource = Join-Path $rootDir 'stage1/keelc_s1.keel'
 $hello = Join-Path $rootDir 'examples/hello.keel'
 
-Write-Host '[1/5] keelc-bootstrap -> public keelc (Stage-1)'
+Write-Host '[1/5] Build public keelc (Stage-1)'
 Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'keelc')
 Invoke-CheckedNative 'fc.exe' @('/b', $stage1, $alias)
 

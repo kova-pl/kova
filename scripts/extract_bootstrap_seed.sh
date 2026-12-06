@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # scripts/extract_bootstrap_seed.sh
 # Extracts bootstrap/stage1_seed.kir from a verified Stage-2 == Stage-3 fixed point,
-# and publishes it with its manifest after isolated Stage-0-free validation.
+# and publishes it with its manifest after an isolated seed rebuild.
 
 # Recover any interrupted publication before using the active seed. A command
 # after -- runs with the publication lock held.
@@ -194,7 +194,7 @@ else
     test "$?" -eq 1
 fi
 
-echo "[3/5] Direct Stage-0-free blind materialization via keelc-seed-boot..."
+echo "[3/5] Materializing the candidate seed via keelc-seed-boot..."
 export TMPDIR="$WORK_DIR"
 
 seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target keelc-seed-boot
@@ -221,7 +221,7 @@ rm -f "$WORK_DIR/keelc-rebuilt" "$WORK_DIR/rebuilt.kir"
 if [[ "$SKIP_BLIND_CMAKE" == "1" ]]; then
     echo "[4/5] Skipped secondary CMake configure check (KEEL_SKIP_BLIND_CMAKE=1)."
 else
-    echo "[4/5] Verifying CMake -DKEEL_BOOTSTRAP_FROM_SEED=ON builds without keelc-bootstrap..."
+    echo "[4/5] Verifying a clean CMake build from the candidate seed..."
     BLIND_BUILD="$WORK_DIR/cmake-seed-build"
     CXX_BIN="$(sed -n 's/^CMAKE_CXX_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
     CC_BIN="$(sed -n 's/^CMAKE_C_COMPILER:FILEPATH=//p' "$BUILD_DIR/CMakeCache.txt" | head -n 1)"
@@ -249,13 +249,9 @@ else
         "${EXTRA_CMAKE_ARGS[@]}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DKEEL_BOOTSTRAP_FROM_SEED=ON \
-        -DKEEL_LEGACY_STAGE0=OFF \
         -DKEEL_BOOTSTRAP_SEED="$STAGED_KIR"
     cmake --build "$BLIND_BUILD" --target keelc
-    if [[ -e "$BLIND_BUILD/keelc-bootstrap" || -e "$BLIND_BUILD/keelc-bootstrap.exe" ]]; then
-        echo "error: keelc-bootstrap should NOT be built when KEEL_BOOTSTRAP_FROM_SEED=ON!" >&2
-        exit 1
-    fi
+    cmp "$BLIND_BUILD/keelc" "$BLIND_BUILD/keelc-stage1"
     "$BLIND_BUILD/keelc" --version | grep -Fq "(stage1 self-hosted)"
     test "$("$BLIND_BUILD/keelc" run "$ROOT_DIR/examples/hello.keel")" = "Hello, World!"
 fi
