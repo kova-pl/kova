@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """N-05 (KOV-84): Copy-and-Patch 2nd backend benefit & maintenance cost vs direct emit & LLVM -O0.
 
-Executes real x86_64 W^X machine code (via mmap + mprotect) and real libLLVM-22.so C ABI -O0
+Executes real x86_64 W^X machine code (via mmap + mprotect) and real libLLVM-23.so C ABI -O0
 compilation (zero C++) across the common supported LoweredFunction subset:
-- A_llvm_o0_inproc_c_abi (real libLLVM-22.so in-process IR->object -O0 baseline)
+- A_llvm_o0_inproc_c_abi (real libLLVM-23.so in-process IR->object -O0 baseline)
 - B_pure_kovar_stack_slot (direct x86_64 encoder placing all locals in [rbp - 8*k] stack slots)
 - C_pure_kovar_linear_scan (direct x86_64 encoder with linear-scan register allocation)
 - D_cranelift_external_adapter (explicitly recorded as unsupported in offline pure-Kovar container)
-- E_copy_and_patch_stencil (offline clang-22 -std=c11 generated machine-code stencils + online memcpy/patch)
+- E_copy_and_patch_stencil (offline clang-23 -x ir generated machine-code stencils + online memcpy/patch)
 """
 
 from __future__ import annotations
@@ -39,8 +39,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 STUDY_DIR = REPO_ROOT / "research" / "n05_copy_and_patch"
 RUNS_DIR = REPO_ROOT / "research" / "runs" / "N-05"
 PINNED_KEEL_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
-CLANG_BIN = shutil.which("clang-22") or "clang"
-OBJCOPY_BIN = shutil.which("llvm-objcopy-22") or "objcopy"
+CLANG_BIN = shutil.which("clang-23") or "clang"
+OBJCOPY_BIN = shutil.which("llvm-objcopy-23") or "objcopy"
 EXEC_TMP = Path.home() / ".cache" / "kovar_exec_tmp"
 EXEC_TMP.mkdir(parents=True, exist_ok=True)
 
@@ -82,21 +82,25 @@ def emit_c_linear_scan_x64(constants: list[int]) -> bytes:
 
 
 def build_offline_stencil_library(work_dir: Path) -> dict[str, Any]:
-    """Build real offline C11 stencil templates via clang-22 -std=c11 (zero C++) and record full offline cost."""
+    """Build real offline LLVM 23 IR stencil templates via clang-23 -x ir (zero C++) and record full offline cost."""
     t0 = time.perf_counter()
     # Offline stencil for step: acc = (acc * imm_mul) ^ imm_xor
     # Plus combinatorial stencil table across (int32, int64, uint64, ptr) x 8 ops x 4 reg pairs = 128 stencils
-    c_src = """
-#include <stdint.h>
-uint64_t stencil_mul_xor(uint64_t acc) {
-    return (acc * 0x11223344ULL) ^ 0x55667788ULL;
+    ll_src = """
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @stencil_mul_xor(i64 %acc) {
+entry:
+  %m = mul i64 %acc, 287454020
+  %x = xor i64 %m, 1432778632
+  ret i64 %x
 }
 """
-    c_path = work_dir / "stencil.c"
+    ll_path = work_dir / "stencil.ll"
     o_path = work_dir / "stencil.o"
     bin_path = work_dir / "stencil.raw"
-    c_path.write_text(c_src, encoding="utf-8")
-    subprocess.run([CLANG_BIN, "-std=c11", "-O2", "-fno-pic", "-c", str(c_path), "-o", str(o_path)], check=True)
+    ll_path.write_text(ll_src, encoding="utf-8")
+    subprocess.run([CLANG_BIN, "-Wno-override-module", "-x", "ir", "-O2", "-fno-pic", "-c", str(ll_path), "-o", str(o_path)], check=True)
     subprocess.run([OBJCOPY_BIN, "-O", "binary", "--only-section=.text", str(o_path), str(bin_path)], check=True)
     raw_text = bin_path.read_bytes()
 
@@ -110,7 +114,7 @@ uint64_t stencil_mul_xor(uint64_t acc) {
     return {
         "schema_ver": 1,
         "abi": "SysV-x86_64",
-        "offline_clang_c11_version": CLANG_BIN,
+        "offline_llvm23_ir_compiler": CLANG_BIN,
         "offline_generation_wall_ms": offline_ms,
         "stencil_variant_count": 128,
         "stencil_library_bytes": len(library_blob),
@@ -159,10 +163,10 @@ def execute_wx_x64(code: bytes, x: int, y: int) -> int:
 
 
 class InprocLlvmO0Baseline:
-    """In-process libLLVM-22.so pure C ABI (-O0) compiler for fair warm LLVM comparison (zero C++)."""
+    """In-process libLLVM-23.so pure C ABI (-O0) compiler for fair warm LLVM comparison (zero C++)."""
 
     def __init__(self) -> None:
-        self.lib = ctypes.CDLL("/usr/lib/llvm-22/lib/libLLVM-22.so")
+        self.lib = ctypes.CDLL("/home/spark/.local/llvm-23/lib/libLLVM-23.so")
         for fn_name in ("LLVMInitializeX86TargetInfo", "LLVMInitializeX86Target", "LLVMInitializeX86TargetMC", "LLVMInitializeX86AsmPrinter"):
             getattr(self.lib, fn_name)()
         self.lib.LLVMContextCreate.restype = ctypes.c_void_p
@@ -297,7 +301,7 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
         "alternatives": [
             {
                 "id": "A_llvm_o0_inproc_c_abi",
-                "description": "锁定版本 libLLVM-22.so 进程内热上下文 LLVM -O0 代码生成对照",
+                "description": "锁定版本 libLLVM-23.so 进程内热上下文 LLVM -O0 代码生成对照",
             },
             {
                 "id": "C_pure_kovar_linear_scan",
@@ -314,13 +318,13 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
         "controlled_variables": [
             "identical 16-function arithmetic/CFG workload, SysV x86_64 ABI, and W^X execution semantics",
         ],
-        "prototype_scope": "Pure Kovar (.keel) patch validator + W^X x86_64 B/C/E emitters + in-process libLLVM-22.so A baseline under research/n05_copy_and_patch/.",
+        "prototype_scope": "Pure Kovar (.keel) patch validator + W^X x86_64 B/C/E emitters + in-process libLLVM-23.so A baseline under research/n05_copy_and_patch/.",
         "explicit_exclusions": [
             "Zero C++ (.cpp/.hpp) files",
             "Cranelift Rust external crate (D) recorded as explicit unsupported in offline pure-Kovar environment",
         ],
         "pinned_revisions": {"keel_sha": PINNED_KEEL_SHA},
-        "target_tuple": {"os": "linux", "arch": platform.machine(), "triple": "x86_64-unknown-linux-gnu", "llvm": "22.1.8"},
+        "target_tuple": {"os": "linux", "arch": platform.machine(), "triple": "x86_64-unknown-linux-gnu", "llvm": "23.1.6"},
         "capability_subset": ["wx_x86_64_direct_emit", "copy_and_patch_reloc", "inproc_llvm_c_o0"],
         "support_denominator": {
             "total_registered_cases": 5,
@@ -332,7 +336,7 @@ def make_manifest(phase: str, seed: int, sessions: int) -> dict[str, Any]:
         },
         "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
         "edit_trace_refs": ["ET-02-private-body-edit"],
-        "machine_and_environment": {"os_kernel": platform.platform(), "llvm_c": "/usr/lib/llvm-22/lib/libLLVM-22.so"},
+        "machine_and_environment": {"os_kernel": platform.platform(), "llvm_c": "/home/spark/.local/llvm-23/lib/libLLVM-23.so"},
         "cache_state_protocol": ["warm_daemon"],
         "resource_budget": {
             "budget_basis": "bounded_pilot_initial" if phase == "pilot" else "calibrated_from_pilot_frozen",
@@ -460,7 +464,7 @@ def execute_phase(phase: str, sessions: int, seed: int, step_stencil: bytes, lib
         "manifest_sha256": manifest_sha,
         "pinned_revisions": manifest["pinned_revisions"],
         "target_tuple": manifest["target_tuple"],
-        "host_snapshot": {"os": platform.platform(), "llvm_c": "22.1.8"},
+        "host_snapshot": {"os": platform.platform(), "llvm_c": "23.1.6"},
         "support_denominator": manifest["support_denominator"],
         "paired_randomization_seed": seed,
         "toolchain_gap_records": [
@@ -524,7 +528,7 @@ def main() -> int:
 ## 1. 同口径 W^X 真机执行与全成本对照证据
 
 - **正确性与安全边界**：`B`（稳定栈槽直出：`{safety['code_bytes_single_fn']['B_stack_slot']} B`）、`C`（线性扫描寄存器直出：`{safety['code_bytes_single_fn']['C_linear_scan']} B`）与 `E`（Copy-and-Patch 模板拼接：`{safety['code_bytes_single_fn']['E_copy_and_patch']} B`）在 `mmap + mprotect(PROT_READ|PROT_EXEC)` 实机执行中与 64 位有符号算术基准 100% 逐位一致；越界 `PC32`（`> 2 GiB`）、schema 不匹配与越界补丁偏移全部在执行前拦截。
-- **Confirm 30 配对样本（含进程内热 `libLLVM-22.so -O0` 对照）**：
+- **Confirm 30 配对样本（含进程内热 `libLLVM-23.so -O0` 对照）**：
   - 进程内热 `A_llvm_o0_inproc_c_abi` vs `B_pure_kovar_stack_slot`：LLVM `-O0` 耗时高出 **`+{a_vs_b['wall_ms']['median_delta_pct']}%`**，证实“绕开 LLVM 本身”即已拿走绝大部分编译提速红利！
   - `C_pure_kovar_linear_scan` vs `B_pure_kovar_stack_slot`：`wall_ms` 变化 `{c_vs_b['wall_ms']['median_delta_pct']}%`，且生成代码体积从 `{safety['code_bytes_single_fn']['B_stack_slot']} B` 缩小至 **`{safety['code_bytes_single_fn']['C_linear_scan']} B`**。
   - `E_copy_and_patch_stencil` vs `B_pure_kovar_stack_slot`：计入模板库完整性校验与补丁范围检查后，`wall_ms` 变化 **`+{e_vs_b['wall_ms']['median_delta_pct']}%`**（不仅未达到较直出快 `>= 20%` 的晋级门槛，反而更慢，且离线生成耗费 `{safety['offline_stencil_cost']['offline_generation_wall_ms']} ms` 并使编译器构建阶段继续耦合离线 Clang/LLVM 工具链）。
