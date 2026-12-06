@@ -65,8 +65,8 @@ KOVAR_SYM(kovar_coro_entry_aapcs):
     brk     #0x1
 
     .p2align 2
-    .globl KOVAR_SYM(kovar_posix_syscall6)
-KOVAR_SYM(kovar_posix_syscall6):
+    .globl KOVAR_SYM(kovar_posix_syscall7)
+KOVAR_SYM(kovar_posix_syscall7):
 #if defined(__APPLE__)
     cmp     x0, #3
     and     x16, x1, #0xffffff
@@ -82,6 +82,7 @@ KOVAR_SYM(kovar_posix_syscall6):
     mov     x4, x6
     mov     x5, x7
 #if defined(__APPLE__)
+    ldr     x6, [sp]  // Seventh kernel argument follows the two dispatcher tags.
     svc     #0x80
     b.cc    1f
     neg     x0,  x0

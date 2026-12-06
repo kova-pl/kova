@@ -104,8 +104,8 @@ kovar_coro_entry_win64:
     callq   *%r14
     ud2
 
-    .globl kovar_posix_syscall6
-kovar_posix_syscall6:
+    .globl kovar_posix_syscall7
+kovar_posix_syscall7:
     movq    $-38, %rax
     retq
 

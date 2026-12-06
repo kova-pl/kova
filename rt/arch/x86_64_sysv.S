@@ -55,8 +55,8 @@ KOVAR_SYM(kovar_coro_entry_sysv):
     ud2
 
     .p2align 4
-    .globl KOVAR_SYM(kovar_posix_syscall6)
-KOVAR_SYM(kovar_posix_syscall6):
+    .globl KOVAR_SYM(kovar_posix_syscall7)
+KOVAR_SYM(kovar_posix_syscall7):
 #if defined(__linux__)
     cmpq    $1, %rdi
     jne     1f
