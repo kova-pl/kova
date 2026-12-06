@@ -20,6 +20,7 @@ from fnmatch import fnmatchcase
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import stat
 import sys
@@ -59,6 +60,9 @@ STRICT_CPP_ALLOWLIST = (
         "reason": "Roadmap's single thin LLVM/LLD shim.",
     },
 )
+# Match check_cpp_loc_guard.py's C header exception by directory and final suffix.
+C_HEADER_DIRECTORIES = ("include/keel/runtime", "sdk/runtime", "src/runtime")
+C_HEADER_SUFFIXES = (".h", ".inc")
 
 # --strict treats these as primary C++ files. Other recognized C and C++
 # source/header extensions are reported as adjacent variants so the final
@@ -66,11 +70,10 @@ STRICT_CPP_ALLOWLIST = (
 PRIMARY_CPP_SUFFIXES = REPORT_SUFFIXES | {".C"}
 
 BRIDGE_REFERENCE = re.compile(
-    r"(?:#\s*(?:include|import)|import)\s*(?:<([^>\n]+)>|\"([^\"\n]+)\")"
+    r'^\s*(?:#\s*(?:include|import)|(?:export\s+)?import)\s*(?:<([^>]+)>|"([^"]+)")'
 )
-RETIRED_REFERENCE = re.compile(
-    rb"(?:^|/)(?:src|keel)/(?:frontend|sema|ir|comptime|build|driver|obs)/"
-)
+SOURCE_LINE_END = re.compile(r"\\[ \t\v\f]*(?:\r\n?|\n)|\r\n?|\n")
+RETIRED_TREE_NAMES = frozenset(tree.rsplit("/", 1)[1] for tree in RETIRED_SOURCE_TREES)
 
 
 class BudgetInputError(ValueError):
@@ -95,6 +98,10 @@ def _cpp_family_suffix(path: Path) -> str | None:
 
 
 def _is_cpp_family_path(path: Path) -> bool:
+    if _suffix(path) in C_HEADER_SUFFIXES and any(
+        _is_under(path, directory) for directory in C_HEADER_DIRECTORIES
+    ):
+        return False
     return _cpp_family_suffix(path) is not None
 
 
@@ -190,7 +197,8 @@ def _walk_inventory(root: Path, matches: Callable[[Path], bool]) -> list[Path]:
         directories.sort()
         for name in sorted(names):
             path = current_path / name
-            if not matches(path):
+            relative = path.relative_to(root)
+            if not matches(relative):
                 continue
             try:
                 mode = path.lstat().st_mode
@@ -202,7 +210,7 @@ def _walk_inventory(root: Path, matches: Callable[[Path], bool]) -> list[Path]:
                 raise BudgetInputError(
                     f"budget input must be a regular file: {_relative_path(root, path)}"
                 )
-            paths.append(path.relative_to(root))
+            paths.append(relative)
     return sorted(paths)
 
 
@@ -266,6 +274,21 @@ def _report(root: Path) -> dict:
     }
 
 
+def _splice_source_lines(text: str) -> tuple[str, list[int]]:
+    """Join escaped newlines and record each logical line's physical start."""
+    parts = []
+    line_numbers = [1]
+    start = 0
+    for line_number, ending in enumerate(SOURCE_LINE_END.finditer(text), start=1):
+        parts.append(text[start:ending.start()])
+        start = ending.end()
+        if not ending[0].startswith("\\"):
+            parts.append("\n")
+            line_numbers.append(line_number + 1)
+    parts.append(text[start:])
+    return "".join(parts), line_numbers
+
+
 def _code_without_comments(text: str) -> str:
     """Mask C/C++ comments while retaining newlines and string literals."""
     result = []
@@ -280,6 +303,7 @@ def _code_without_comments(text: str) -> str:
             continue
         if text.startswith("/*", index):
             close = text.find("*/", index + 2)
+            result.append(" ")
             if close == -1:
                 result.extend("\n" for _ in range(text.count("\n", index)))
                 break
@@ -309,22 +333,25 @@ def _code_without_comments(text: str) -> str:
 def _bridge_references(root: Path, paths: Iterable[Path]) -> list[dict]:
     references = []
     for relative in sorted(paths):
-        text = _code_without_comments(
+        text, line_numbers = _splice_source_lines(
             _read_bytes(root, relative).decode("utf-8", "replace")
         )
-        for line_number, line in enumerate(text.splitlines(), start=1):
-            stripped = line.lstrip()
-            if not (stripped.startswith("#") or stripped.startswith(("import ", "export import "))):
+        for line_number, line in zip(line_numbers, _code_without_comments(text).split("\n")):
+            match = BRIDGE_REFERENCE.match(line)
+            if match is None:
                 continue
-            for match in BRIDGE_REFERENCE.finditer(line):
-                token = (match.group(1) or match.group(2) or "").replace("\\", "/").strip()
-                if token:
-                    references.append({
-                        "path": relative.as_posix(),
-                        "line": line_number,
-                        "token": token,
-                        "forbidden": RETIRED_REFERENCE.search(token.encode("utf-8")) is not None,
-                    })
+            token = (match[1] or match[2]).replace("\\", "/").strip()
+            if token:
+                parts = posixpath.normpath(token).split("/")
+                references.append({
+                    "path": relative.as_posix(),
+                    "line": line_number,
+                    "token": token,
+                    "forbidden": any(
+                        prefix in {"src", "keel"} and tree in RETIRED_TREE_NAMES
+                        for prefix, tree in zip(parts, parts[1:-1])
+                    ),
+                })
     return references
 
 
@@ -397,6 +424,8 @@ def check_backflow(root: str | os.PathLike[str]) -> dict:
         "tests_cpp_limit": 0,
         "allowed_cpp_directory": STRICT_CPP_DIRECTORY,
         "allowlist": list(STRICT_CPP_ALLOWLIST),
+        "c_header_directories": list(C_HEADER_DIRECTORIES),
+        "c_header_suffixes": list(C_HEADER_SUFFIXES),
         "violations": violations,
         "passed": not violations,
     }

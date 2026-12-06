@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -98,16 +97,14 @@ class ReportTests(BudgetCase):
             budget.check_bridge(self.root)
 
     def test_symlinked_inputs_are_rejected(self) -> None:
-        outside = Path(self._temporary.name).parent / "decpp-outside"
-        outside.mkdir(exist_ok=True)
-        try:
-            (outside / "escape.cpp").write_text("int escape;\n", encoding="utf-8")
-            (self.root / "src" / "linked").mkdir(parents=True)
-            (self.root / "src" / "linked" / "escape.cpp").symlink_to(outside / "escape.cpp")
+        with TemporaryDirectory(prefix="decpp-outside-") as outside:
+            target = Path(outside) / "escape.cpp"
+            target.write_text("int escape;\n", encoding="utf-8")
+            link = self.root / "src" / "linked" / "escape.cpp"
+            link.parent.mkdir(parents=True)
+            link.symlink_to(target)
             with self.assertRaisesRegex(budget.BudgetInputError, "regular file"):
                 budget.build_report(self.root)
-        finally:
-            shutil.rmtree(outside, ignore_errors=True)
 
 
 class BridgeBudgetTests(BudgetCase):
@@ -156,6 +153,61 @@ class BridgeBudgetTests(BudgetCase):
         violations = [reference["token"] for reference in bridge["violations"]]
         self.assertEqual(violations, ["../../src/frontend/ast.hpp"])
         self.assertFalse(bridge["passed"])
+
+    def test_bridge_splices_references_and_preserves_physical_line_numbers(self) -> None:
+        self.write(
+            "native/llvm_bridge/llvm_bridge.cpp",
+            "// ignored reference \\\n"
+            "#include <keel/sema/types.hpp>\n"
+            "#inc\\\r\n"
+            "lude \\\r\n"
+            '    "keel/frontend/ast.hpp"\r\n'
+            "export import \\\n"
+            "    <keel/obs/api.hpp>;\n"
+            '#include "llvm_bridge.h"\n',
+        )
+        result = self.run_cli("--root", str(self.root), "--check-bridge")
+        self.assertEqual(result.returncode, 1, result.stderr)
+        bridge = json.loads(result.stdout)["bridge"]
+        self.assertEqual(bridge["total_lines"], 9)
+        self.assertEqual(
+            [(ref["line"], ref["token"], ref["forbidden"]) for ref in bridge["references"]],
+            [
+                (3, "keel/frontend/ast.hpp", True),
+                (6, "keel/obs/api.hpp", True),
+                (8, "llvm_bridge.h", False),
+            ],
+        )
+
+    def test_bridge_normalizes_reference_paths_for_matching(self) -> None:
+        self.write(
+            "native/llvm_bridge/llvm_bridge.cpp",
+            '#include "../../include/keel/./frontend/ast.hpp"\n'
+            '#import "../../include\\keel//temp/../sema/type.hpp"\n'
+            '#include "../../include/keel/frontend/../runtime/rt_core.h"\n'
+            '#include "../../include/keel/./frontend_extra/ast.hpp"\n',
+        )
+        bridge = budget.check_bridge(self.root)
+        self.assertEqual(
+            [ref["token"] for ref in bridge["violations"]],
+            [
+                "../../include/keel/./frontend/ast.hpp",
+                "../../include/keel//temp/../sema/type.hpp",
+            ],
+        )
+        self.assertEqual([ref["forbidden"] for ref in bridge["references"]],
+                         [True, True, False, False])
+
+    def test_bridge_ignores_import_examples_in_other_directives(self) -> None:
+        self.write(
+            "native/llvm_bridge/llvm_bridge.cpp",
+            '#define EXAMPLE "import <keel/frontend/ast.hpp>;"\n'
+            "#define import <keel/frontend/ast.hpp>\n"
+            '#include/**/"llvm_bridge.h"\n',
+        )
+        bridge = budget.check_bridge(self.root)
+        self.assertEqual([ref["token"] for ref in bridge["references"]], ["llvm_bridge.h"])
+        self.assertTrue(bridge["passed"])
 
     def test_bridge_rejects_all_retired_source_trees(self) -> None:
         for tree in ("frontend", "sema", "ir", "comptime", "build", "driver", "obs"):
@@ -222,6 +274,31 @@ class StrictBackflowTests(BudgetCase):
         self.assertTrue(report["passed"])
         self.assertEqual(report["backflow"]["violations"], [])
 
+    def test_strict_allows_only_c_header_suffixes_in_runtime_directories(self) -> None:
+        directories = ("include/keel/runtime", "sdk/runtime", "src/runtime")
+        for directory in directories:
+            self.write(f"{directory}/rt_core.h", "#pragma once\n")
+            self.write(f"{directory}/detail/runtime.INC", "int c_value;\n")
+        report = budget.build_report(self.root, mode="strict")
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["backflow"]["c_header_directories"], list(directories))
+        self.assertEqual(report["backflow"]["c_header_suffixes"], [".h", ".inc"])
+
+        forbidden = []
+        for directory in directories:
+            forbidden.extend((
+                f"{directory}/accidental.hpp",
+                f"{directory}/rt_core.h.bak",
+                f"{directory}_extra/rt_core.h",
+            ))
+        for path in forbidden:
+            self.write(path, "#pragma once\n")
+        backflow = budget.check_backflow(self.root)
+        self.assertFalse(backflow["passed"])
+        self.assertEqual(
+            [violation["path"] for violation in backflow["violations"]], sorted(forbidden)
+        )
+
     def test_strict_rejects_cpp_and_hpp_in_each_retired_tree(self) -> None:
         for tree in ("frontend", "sema", "ir", "comptime", "build", "driver", "obs"):
             with self.subTest(tree=tree):
@@ -252,7 +329,7 @@ class StrictBackflowTests(BudgetCase):
             ("src/frontend/legacy.hxx", "retired-cpp-adjacent"),
             ("src/frontend/legacy.inc", "retired-cpp-adjacent"),
             ("src/runtime/stray.cxx", "unexpected-cpp-adjacent"),
-            ("src/runtime/stray.h", "unexpected-cpp-adjacent"),
+            ("stray.h", "unexpected-cpp-adjacent"),
             ("src/runtime/stray.C", "unexpected-cpp"),
         )
         for relative, kind in cases:
