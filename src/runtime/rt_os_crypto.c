@@ -11,11 +11,11 @@
 #include "keel/runtime/rt_os_crypto.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_internal.h"
+#include "rt_atomic.h"
 
 #include <inttypes.h>
 #include <limits.h>
 #include <signal.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,9 +43,11 @@ typedef int signal_fd_t;
 
 /* The handler may execute on any thread. Its atomic operations must compile
  * to lock-free instructions, including on the POSIX signal path. */
-_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "lock-free signal references");
+_Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE),
+               "lock-free signal references");
 #if defined(_WIN32)
-_Static_assert(ATOMIC_POINTER_LOCK_FREE == 2, "lock-free signal socket");
+_Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(signal_fd_t, ATOMIC_POINTER_LOCK_FREE),
+               "lock-free signal socket");
 #endif
 static _Atomic(signal_fd_t) signal_writer = SIGNAL_INVALID;
 static atomic_uint signal_writers;

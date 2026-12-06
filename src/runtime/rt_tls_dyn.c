@@ -42,7 +42,7 @@ typedef struct ssl_st SSL;
 typedef struct ssl_ctx_st SSL_CTX;
 typedef struct ssl_method_st SSL_METHOD;
 typedef struct x509_st X509;
-typedef struct X509_name_st X509_NAME;
+typedef struct X509_name_st tls_x509_name_t;
 typedef struct X509_name_entry_st X509_NAME_ENTRY;
 typedef struct asn1_string_st ASN1_STRING;
 typedef struct x509_store_st X509_STORE;
@@ -110,9 +110,9 @@ enum {
     X(void, ERR_clear_error, (void)) \
     X(unsigned long, ERR_peek_last_error, (void)) \
     X(void, CRYPTO_free, (void*, const char*, int)) \
-    X(X509_NAME*, X509_get_subject_name, (const X509*)) \
-    X(int, X509_NAME_get_index_by_NID, (const X509_NAME*, int, int)) \
-    X(X509_NAME_ENTRY*, X509_NAME_get_entry, (const X509_NAME*, int)) \
+    X(tls_x509_name_t*, X509_get_subject_name, (const X509*)) \
+    X(int, X509_NAME_get_index_by_NID, (const tls_x509_name_t*, int, int)) \
+    X(X509_NAME_ENTRY*, X509_NAME_get_entry, (const tls_x509_name_t*, int)) \
     X(ASN1_STRING*, X509_NAME_ENTRY_get_data, (const X509_NAME_ENTRY*)) \
     X(int, ASN1_STRING_to_UTF8, (unsigned char**, const ASN1_STRING*)) \
     X(int, X509_VERIFY_PARAM_set1_host, (X509_VERIFY_PARAM*, const char*, size_t)) \
@@ -592,7 +592,7 @@ int64_t keel_tls_peer_cn(int64_t handle, char* output, int64_t capacity) {
     }
     const X509* cert = tls.SSL_get0_peer_certificate(stream->ssl);
     if (!cert) return KEEL_TLS_VERIFICATION_FAILED;
-    const X509_NAME* subject = tls.X509_get_subject_name(cert);
+    const tls_x509_name_t* subject = tls.X509_get_subject_name(cert);
     if (!subject) return 0;
     int index = tls.X509_NAME_get_index_by_NID(subject, NID_commonName, -1);
     if (index < 0 || tls.X509_NAME_get_index_by_NID(subject, NID_commonName, index) >= 0) return 0;

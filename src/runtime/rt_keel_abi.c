@@ -4,6 +4,7 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_mem.h"
+#include "rt_alloc_alignment.h"
 
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -542,7 +543,7 @@ int64_t keel_sync_chan_reserve(int64_t channel, int64_t deadline_ns, int64_t siz
     /* A channel's boxed slot is released with free(). Stage over-aligned
      * payloads inside the permit, then copy them into that box at commit. */
     size_t extra = 0;
-    if ((uint64_t)alignment > _Alignof(max_align_t)) {
+    if ((uint64_t)alignment > KEEL_MALLOC_ALIGNMENT) {
         if ((size_t)size > SIZE_MAX - sizeof(abi_send_permit_t) - ((size_t)alignment - 1))
             return KEEL_SYNC_WAIT_INIT_FAILED;
         extra = (size_t)size + (size_t)alignment - 1;

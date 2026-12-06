@@ -1,10 +1,10 @@
 #define _GNU_SOURCE
 #include "keel/runtime/rt_debug.h"
 #include "keel/runtime/rt_internal.h"
+#include "rt_atomic.h"
 
 #include <inttypes.h>
 #include <stdarg.h>
-#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -890,7 +890,8 @@ bool keel_debug_fatal_trap_packet_decode(keel_fatal_trap_packet_v1_t* out,
     return true;
 }
 
-_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "signal capture requires lock-free integer atomics");
+_Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(int, ATOMIC_INT_LOCK_FREE),
+               "signal capture requires lock-free integer atomics");
 #if defined(_WIN32)
 static atomic_int crash_fd = -1;
 #endif

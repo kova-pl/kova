@@ -3,7 +3,8 @@
 #include "keel/runtime/rt_sim.h"
 #include "keel/runtime/rt_test.h"
 
-#include <stdatomic.h>
+#include "rt_atomic.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -304,7 +305,8 @@ bool keel_task_budget_release(keel_task_scope_t* scope, int64_t bytes) {
 }
 
 enum { FATAL_EMPTY, FATAL_READY, FATAL_EMITTED };
-_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "fatal packet requires lock-free publication");
+_Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(unsigned int, ATOMIC_INT_LOCK_FREE),
+               "fatal packet requires lock-free publication");
 static _Atomic unsigned int fatal_state;
 static _Atomic(keel_os_thread_id_t) fatal_owner;
 static keel_fatal_packet_t fatal_packet;

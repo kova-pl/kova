@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #endif
+#include "rt_alloc_alignment.h"
 
 /* Short error packets and their small extensions share a process-wide slab.
  * Larger records use dedicated blocks. The packet alone owns the block list. */
@@ -21,7 +22,7 @@ typedef struct cold_err_slab cold_err_slab_t;
 typedef struct cold_err_block {
     struct cold_err_block* next;
     cold_err_slab_t* slab;
-    _Alignas(max_align_t) unsigned char data[];
+    _Alignas(KEEL_MALLOC_ALIGNMENT) unsigned char data[];
 } cold_err_block_t;
 
 struct cold_err_slab {
@@ -29,10 +30,10 @@ struct cold_err_slab {
     cold_err_slab_t** link;
     cold_err_block_t* available;
     size_t used;
-    _Alignas(max_align_t) unsigned char cells[COLD_SLAB_CELLS][COLD_CELL_SIZE];
+    _Alignas(KEEL_MALLOC_ALIGNMENT) unsigned char cells[COLD_SLAB_CELLS][COLD_CELL_SIZE];
 };
 
-_Static_assert(COLD_CELL_SIZE % _Alignof(max_align_t) == 0, "cold slabs must align every cell");
+_Static_assert(COLD_CELL_SIZE % KEEL_MALLOC_ALIGNMENT == 0, "cold slabs must align every cell");
 
 #if defined(__wasm__)
 static keel_wasm_lock_t cold_err_gate;

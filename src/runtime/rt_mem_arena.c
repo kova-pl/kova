@@ -340,6 +340,8 @@ void keel_mem_arena_adopt(keel_chunk_mgr_t* parent, keel_chunk_mgr_t* child) {
 }
 #else
 #if defined(KEEL_NATIVE_ARENA_OBS)
+#include "rt_atomic.h"
+
 #if defined(_MSC_VER)
 #define ARENA_NOINLINE __declspec(noinline)
 #else
@@ -359,7 +361,9 @@ _Static_assert(sizeof(arena_chunk_header_t) <= ARENA_START, "arena birth must fi
 _Static_assert(ARENA_START + ARENA_ALIGNMENT - 1 + KEEL_MEM_MAX_START_OFFSET <= UINT16_MAX,
                "arena payload start must fit its header field");
 _Static_assert((KEEL_MEM_PC_SLOTS & (KEEL_MEM_PC_SLOTS - 1)) == 0, "PC slots must be a power of two");
-_Static_assert(ATOMIC_LONG_LOCK_FREE == 2 && ATOMIC_LLONG_LOCK_FREE == 2, "PC words must be lock-free");
+_Static_assert(KEEL_ATOMIC_ALWAYS_LOCK_FREE(uint64_t, ATOMIC_LONG_LOCK_FREE) &&
+               KEEL_ATOMIC_ALWAYS_LOCK_FREE(uint64_t, ATOMIC_LLONG_LOCK_FREE),
+               "PC words must be lock-free");
 /* Count the certificate, payload start and both cursors per chunk, even when they fit
  * existing padding. The table has no per-entry allocation or overflow list. */
 _Static_assert(sizeof(arena_obs_mode) + sizeof(arena_pc_stacks) +
