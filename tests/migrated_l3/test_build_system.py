@@ -769,8 +769,8 @@ pub fn build(b: Build) {
         # public `keelc test` runs discovered tests.
         root = self.project("layout", '.{name: "layout", version: "0.1.0", paths: ["src"]}',
                             "package layout\nfn main() -> i64 { return 0 }\n")
-        write(root / "tests" / "z_test.keel", 'test "z" { assert_eq(2 + 2, 4) }\n')
-        write(root / "tests" / "a_test.keel", 'test "a" { assert_eq(1 + 1, 2) }\n')
+        write(root / "tests" / "z_test.keel", '@test("z")\nfn z() -> void { assert_eq(2 + 2, 4) }\n')
+        write(root / "tests" / "a_test.keel", '@test("a")\nfn a() -> void { assert_eq(1 + 1, 2) }\n')
         write(root / "tests" / "unrelated.keel", "package unrelated\n")
         (root / "tests" / "directory_test.keel").mkdir()
         result = self.ok(["test", root])

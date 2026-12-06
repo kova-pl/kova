@@ -105,7 +105,9 @@ impl Describe for Point {
 /// Core operations for [`Point`].
 impl Point {
     /// Create the origin.
-    @pure @no_alloc @no_suspend
+    @pure
+    @no_alloc
+    @no_suspend
     pub fn origin() -> Point {
         return Point { x: 0, y: 0 }
     }
@@ -191,7 +193,7 @@ pub fn clamp(value: i64, low: i64, high: i64) -> i64 {
 /// if part != "el" { assert_eq(0, 1) }
 /// ```
 pub fn shout(text: String) -> String {
-    return text ++ "!"
+    return text + "!"
 }
 """
 

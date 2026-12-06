@@ -20,6 +20,9 @@ import unittest
 WASM_TARGETS = ("wasm32-unknown-unknown", "wasm64-unknown-unknown")
 
 PROBE = """\
+package keelc_stage1
+import host_frontend_cache
+
 extern "c" fn keel_argv(index: i64) -> String
 extern "c" fn keel_read_file(path: String) -> String
 extern "c" fn keel_backend_inspect_kir_target(kir: String, opt: i64, llvm: i64, graph: String,
@@ -31,17 +34,15 @@ extern "c" fn keel_backend_link_shared_kir_ex(kir: String, output: String, obj: 
 extern "c" fn keel_backend_link_wasm_kir(kir: String, output: String, obj: String, opt: i64,
     target: String, chunks: i64, libraries: String) -> i64
 extern "c" fn keel_backend_last_timings_json() -> String
-extern "c" fn keel_host_frontend_digest(text: String) -> String
-extern "c" fn keel_host_semantic_id_64(fingerprint: String, name: String) -> u64
 
 fn main() -> i64 {
     let mode = unsafe { keel_argv(1) }
     let input = unsafe { keel_argv(2) }
     let arg = unsafe { keel_argv(3) }
     if mode == "identity" {
-        let id = unsafe { keel_host_semantic_id_64(input, arg) }
+        let id = host_semantic_id_64(input, arg)
         println(f"{id}")
-        println(unsafe { keel_host_frontend_digest(input ++ "::" ++ arg) })
+        println(host_frontend_digest(input + "::" + arg))
         return 0
     }
     let kir = unsafe { keel_read_file(input) }
@@ -279,6 +280,9 @@ class CguCodegenTests(unittest.TestCase):
             TMP=str(cls.suite),
             TEMP=str(cls.suite),
         )
+        stage1 = Path(__file__).resolve().parents[2] / "stage1"
+        for module in ("host_frontend_cache", "build_cas", "build_dag"):
+            shutil.copy2(stage1 / f"{module}.keel", cls.suite)
         source = cls.suite / "probe.keel"
         source.write_text(PROBE, encoding="utf-8")
         cls.probe = cls.suite / ("probe" + cls.compiler.suffix)

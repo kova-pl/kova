@@ -1,14 +1,13 @@
 package keelc_stage1
 
+import driver_cli
 import std.collections.{Vec}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, trim_ascii, find_byte_offset}
 
-// The frontend adapter supplies only C exports and naturally aligned repr(c)
-// records. Type spellings are Keel scalars, record names, *T / *mut T and
-// [N]T. Custom alignment, packed layouts, callbacks and language aggregates
-// require an ABI adapter; they must not be silently approximated here.
+// Types use Keel scalar, record, pointer and array spellings. Field
+// alignment is supplied by the frontend for the selected target.
 // All input vectors are borrowed and remain owned by the caller.
-pub struct CHeaderField { name: String, type_name: String, }
+pub struct CHeaderField { name: String, type_name: String, alignment: i64 = 0, }
 pub struct CHeaderRecord { name: String, fields: Vec[CHeaderField], repr_c: bool, }
 pub struct CHeaderExport { symbol: String, result: String, params: Vec[CHeaderField], }
 
@@ -131,7 +130,7 @@ pub fn driver_emit_c_header(records: Vec[CHeaderRecord], exports: Vec[CHeaderExp
     }
     let done = Vec[bool].new(); defer done.destroy()
     for record in records { done.push(false) }
-    let mut out = "#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
+    let mut out = "#pragma once\n\n#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n"
     // Forward declarations permit recursive pointer graphs; definitions are
     // ordered by complete-type dependencies, including pointer-to-array types.
     for record in records { out = out + "\ntypedef struct " + record.name + " " + record.name + ";" }
@@ -143,7 +142,8 @@ pub fn driver_emit_c_header(records: Vec[CHeaderRecord], exports: Vec[CHeaderExp
             let record = records.index_get(i); let dependencies = Vec[i64].new(); defer dependencies.destroy()
             let mut definition = "\n\nstruct " + record.name + " {\n"
             for field in record.fields {
-                definition = definition + "    " + (try c_header_declaration(field.type_name, field.name, false, false, false, records, dependencies, 0)) + ";\n"
+                let alignment = if field.alignment > 1 { f"_Alignas({field.alignment}) " } else { "" }
+                definition = definition + "    " + alignment + (try c_header_declaration(field.type_name, field.name, false, false, false, records, dependencies, 0)) + ";\n"
             }
             let mut ready = true
             for dependency in dependencies { if !done.index_get(dependency) { ready = false } }
@@ -169,4 +169,374 @@ pub fn driver_emit_c_header(records: Vec[CHeaderRecord], exports: Vec[CHeaderExp
     for i in 0..byte_len(out) { hash = (hash * 131 + byte_at(out, i)) % 2147483647 }
     let guard = f"KEEL_GENERATED_C_HEADER_{hash}"
     return Ok("#ifndef " + guard + "\n#define " + guard + "\n\n" + out + "\n\n#endif\n")
+}
+
+// The input grammar accepts C prototypes and struct declarations. Keep the
+// declarator layers in C binding order so arrays of pointers and pointers to
+// arrays retain their different representations.
+struct CBindgenToken { text: String, offset: i64, }
+struct CBindgenName { token: CBindgenToken, parenthesized: bool, }
+struct CBindgenLayer { pointer: bool, read_only: bool, count: u64, }
+struct CBindgenType {
+    base: CBindgenToken, tagged: bool, read_only: bool, name: CBindgenName,
+    layer_start: i64, layer_end: i64, alignment: u64,
+}
+struct CBindgenDecl { name: CBindgenToken, first: i64, end: i64, }
+struct CBindgenAlias { tag: String, name: CBindgenToken, }
+struct CBindgenParser {
+    file: String, source: String, tokens: Vec[CBindgenToken], cursor: Vec[i64],
+    layers: Vec[CBindgenLayer], fields: Vec[CBindgenType],
+    records: Vec[CBindgenDecl], functions: Vec[CBindgenDecl], aliases: Vec[CBindgenAlias],
+}
+
+fn c_bindgen_error(parser: CBindgenParser, token: CBindgenToken, message: String) -> String {
+    let mut line = 1
+    let mut col = 1
+    for offset in 0..token.offset {
+        if byte_at(parser.source, offset) == 10 { line += 1; col = 1 }
+        else { col += 1 }
+    }
+    return parser.file + f":{line}:{col}: " + message
+}
+
+fn c_bindgen_name_start(byte: i64) -> bool {
+    return byte == 95 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+
+fn c_bindgen_name_byte(byte: i64) -> bool {
+    return c_bindgen_name_start(byte) || (byte >= 48 && byte <= 57)
+}
+
+fn c_bindgen_identifier(text: String) -> bool {
+    if !c_bindgen_name_start(byte_at(text, 0)) { return false }
+    for word in ["_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex", "_Generic", "_Imaginary",
+        "_Noreturn", "_Static_assert", "_Thread_local", "auto", "bool", "break", "case", "char",
+        "const", "continue", "default", "do", "double", "else", "enum", "extern", "false",
+        "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict", "return",
+        "short", "signed", "sizeof", "static", "struct", "switch", "true", "typedef", "union",
+        "unsigned", "void", "volatile", "while"] {
+        if text == word { return false }
+    }
+    return true
+}
+
+fn c_bindgen_keel_name(parser: CBindgenParser, token: CBindgenToken) -> Result[String, String] {
+    for word in ["_", "as", "bench", "break", "catch", "comptime", "const", "context", "continue",
+        "defer", "dyn", "else", "enum", "errdefer", "extern", "false", "fn", "for", "fuzz", "if",
+        "impl", "import", "in", "let", "match", "move", "mut", "new", "orelse", "own", "package",
+        "pub", "ref", "return", "select", "struct", "test", "trait", "true", "try", "type",
+        "unsafe", "using", "void", "while", "with"] {
+        if token.text == word {
+            return Err(c_bindgen_error(parser, token, "name cannot be represented as a Keel identifier: " + token.text))
+        }
+    }
+    return Ok(token.text)
+}
+
+fn c_bindgen_tokenize(parser: CBindgenParser) -> Result[void, String] {
+    let source = parser.source
+    let size = byte_len(source)
+    let mut offset = 0
+    while offset < size {
+        let start = offset
+        let ch = byte_at(source, offset)
+        offset += 1
+        if ch == 32 || ch == 9 || ch == 10 || ch == 13 { continue }
+        let next = byte_at(source, offset)
+        if ch == 35 || (ch == 47 && next == 47) {
+            while offset < size && byte_at(source, offset) != 10 { offset += 1 }
+            continue
+        }
+        if ch == 47 && next == 42 {
+            offset += 1
+            while offset + 1 < size && (byte_at(source, offset) != 42 || byte_at(source, offset + 1) != 47) { offset += 1 }
+            if offset + 1 >= size {
+                return Err(c_bindgen_error(parser, CBindgenToken { text: "", offset: start }, "unclosed C comment"))
+            }
+            offset += 2
+            continue
+        }
+        if c_bindgen_name_byte(ch) {
+            while offset < size && c_bindgen_name_byte(byte_at(source, offset)) { offset += 1 }
+        }
+        parser.tokens.push(CBindgenToken { text: byte_slice(source, start, offset), offset: start })
+    }
+    parser.tokens.push(CBindgenToken { text: "", offset: size })
+    return Ok(void)
+}
+
+fn c_bindgen_peek(parser: CBindgenParser, ahead: i64) -> CBindgenToken {
+    let index = parser.cursor.index_get(0) + ahead
+    return parser.tokens.index_get(if index < parser.tokens.len() { index } else { parser.tokens.len() - 1 })
+}
+
+fn c_bindgen_advance(parser: CBindgenParser) {
+    parser.cursor.set(0, parser.cursor.index_get(0) + 1)
+}
+
+fn c_bindgen_take(parser: CBindgenParser, text: String) -> bool {
+    if c_bindgen_peek(parser, 0).text != text { return false }
+    c_bindgen_advance(parser)
+    return true
+}
+
+fn c_bindgen_expect(parser: CBindgenParser, text: String) -> Result[void, String] {
+    if !c_bindgen_take(parser, text) {
+        return Err(c_bindgen_error(parser, c_bindgen_peek(parser, 0), "expected C token '" + text + "'"))
+    }
+    return Ok(void)
+}
+
+fn c_bindgen_read_name(parser: CBindgenParser) -> Result[CBindgenToken, String] {
+    let token = c_bindgen_peek(parser, 0)
+    if !c_bindgen_identifier(token.text) { return Err(c_bindgen_error(parser, token, "expected a C identifier")) }
+    c_bindgen_advance(parser)
+    return Ok(token)
+}
+
+fn c_bindgen_positive(parser: CBindgenParser) -> Result[u64, String] {
+    let token = c_bindgen_peek(parser, 0)
+    let Some(value) = driver_unsigned(token.text) else {
+        return Err(c_bindgen_error(parser, token, "expected a positive decimal integer"))
+    }
+    if value == 0 { return Err(c_bindgen_error(parser, token, "expected a positive decimal integer")) }
+    c_bindgen_advance(parser)
+    return Ok(value)
+}
+
+fn c_bindgen_declarator(parser: CBindgenParser, optional: bool, depth: i64) -> Result[CBindgenName, String] {
+    if depth >= 128 { return Err(c_bindgen_error(parser, c_bindgen_peek(parser, 0), "C declarator nesting limit exceeded")) }
+    let pointers = Vec[CBindgenLayer].new()
+    defer pointers.destroy()
+    while c_bindgen_take(parser, "*") {
+        pointers.push(CBindgenLayer { pointer: true, read_only: c_bindgen_take(parser, "const"), count: 0 })
+    }
+    let token = c_bindgen_peek(parser, 0)
+    let mut name = CBindgenName { token: CBindgenToken { text: "", offset: token.offset }, parenthesized: false }
+    if c_bindgen_take(parser, "(") {
+        name = try c_bindgen_declarator(parser, optional, depth + 1)
+        name.parenthesized = true
+        try c_bindgen_expect(parser, ")")
+    } else if c_bindgen_identifier(token.text) {
+        name.token = try c_bindgen_read_name(parser)
+    } else if !optional {
+        return Err(c_bindgen_error(parser, token, "expected a C declarator"))
+    }
+    while c_bindgen_take(parser, "[") {
+        let count = try c_bindgen_positive(parser)
+        try c_bindgen_expect(parser, "]")
+        parser.layers.push(CBindgenLayer { pointer: false, read_only: false, count: count })
+    }
+    let mut index = pointers.len()
+    while index > 0 { index -= 1; parser.layers.push(pointers.index_get(index)) }
+    return Ok(name)
+}
+
+fn c_bindgen_base(parser: CBindgenParser) -> Result[CBindgenType, String] {
+    let initial_const = c_bindgen_take(parser, "const")
+    let tagged = c_bindgen_take(parser, "struct")
+    let base = c_bindgen_peek(parser, 0)
+    if !c_bindgen_name_start(byte_at(base.text, 0)) { return Err(c_bindgen_error(parser, base, "expected C type")) }
+    c_bindgen_advance(parser)
+    let trailing_const = c_bindgen_take(parser, "const")
+    return Ok(CBindgenType { base: base, tagged: tagged, read_only: initial_const || trailing_const,
+        name: CBindgenName { token: base, parenthesized: false }, layer_start: 0, layer_end: 0, alignment: 0 })
+}
+
+fn c_bindgen_typed(parser: CBindgenParser, mut typed: CBindgenType, optional: bool) -> Result[CBindgenType, String] {
+    typed.layer_start = parser.layers.len()
+    typed.name = try c_bindgen_declarator(parser, optional, 0)
+    typed.layer_end = parser.layers.len()
+    return Ok(typed)
+}
+
+fn c_bindgen_has_definition(parser: CBindgenParser, name: String) -> bool {
+    for record in parser.records { if record.name.text == name { return true } }
+    return false
+}
+
+fn c_bindgen_record(parser: CBindgenParser, alias: bool) -> Result[void, String] {
+    try c_bindgen_expect(parser, "struct")
+    let tag = if c_bindgen_peek(parser, 0).text == "{" { CBindgenToken { text: "", offset: 0 } }
+        else { try c_bindgen_read_name(parser) }
+    if !c_bindgen_take(parser, "{") {
+        let name = try c_bindgen_read_name(parser)
+        try c_bindgen_expect(parser, ";")
+        parser.aliases.push(CBindgenAlias { tag: tag.text, name: name })
+        return Ok(void)
+    }
+    let first = parser.fields.len()
+    while !c_bindgen_take(parser, "}") {
+        let mut alignment: u64 = 0
+        if c_bindgen_take(parser, "_Alignas") {
+            try c_bindgen_expect(parser, "(")
+            let at = c_bindgen_peek(parser, 0)
+            alignment = try c_bindgen_positive(parser)
+            if alignment > 4096 || (alignment & (alignment - 1)) != 0 {
+                return Err(c_bindgen_error(parser, at, "alignment must be a power of two in 1..4096"))
+            }
+            try c_bindgen_expect(parser, ")")
+        }
+        let mut base = try c_bindgen_base(parser)
+        base.alignment = alignment
+        while true {
+            parser.fields.push(try c_bindgen_typed(parser, base, false))
+            if !c_bindgen_take(parser, ",") { break }
+        }
+        try c_bindgen_expect(parser, ";")
+    }
+    let name = if alias { try c_bindgen_read_name(parser) } else { tag }
+    try c_bindgen_expect(parser, ";")
+    if first == parser.fields.len() { return Err(c_bindgen_error(parser, name, "C11 structs must have at least one field")) }
+    if c_bindgen_has_definition(parser, name.text) { return Err(c_bindgen_error(parser, name, "duplicate C struct definition")) }
+    parser.aliases.push(CBindgenAlias { tag: tag.text, name: name })
+    parser.records.push(CBindgenDecl { name: name, first: first, end: parser.fields.len() })
+    return Ok(void)
+}
+
+fn c_bindgen_function(parser: CBindgenParser) -> Result[void, String] {
+    let _extern = c_bindgen_take(parser, "extern")
+    let base = try c_bindgen_base(parser)
+    let result = try c_bindgen_typed(parser, base, false)
+    let name = result.name.token
+    if result.name.parenthesized { return Err(c_bindgen_error(parser, name, "unsupported C function declarator")) }
+    try c_bindgen_expect(parser, "(")
+    let first = parser.fields.len()
+    parser.fields.push(result)
+    if c_bindgen_peek(parser, 0).text == "void" && c_bindgen_peek(parser, 1).text == ")" { c_bindgen_advance(parser) }
+    if c_bindgen_peek(parser, 0).text != ")" {
+        while true {
+            let parameter_base = try c_bindgen_base(parser)
+            let parameter = try c_bindgen_typed(parser, parameter_base, true)
+            if parameter.layer_start < parameter.layer_end && !parser.layers.index_get(parameter.layer_start).pointer {
+                parser.layers.set(parameter.layer_start, CBindgenLayer { pointer: true, read_only: false, count: 0 })
+            }
+            parser.fields.push(parameter)
+            if !c_bindgen_take(parser, ",") { break }
+        }
+    }
+    try c_bindgen_expect(parser, ")")
+    try c_bindgen_expect(parser, ";")
+    if result.layer_start < result.layer_end && !parser.layers.index_get(result.layer_start).pointer {
+        return Err(c_bindgen_error(parser, name, "C functions cannot return arrays"))
+    }
+    for function in parser.functions {
+        if function.name.text == name.text { return Err(c_bindgen_error(parser, name, "duplicate C function prototype")) }
+    }
+    parser.functions.push(CBindgenDecl { name: name, first: first, end: parser.fields.len() })
+    return Ok(void)
+}
+
+fn c_bindgen_scalar(name: String) -> String {
+    for scalar in ["i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "isize", "usize", "f32", "f64", "bool", "void"] {
+        if c_header_scalar(scalar) == name { return scalar }
+    }
+    if name == "char" { return "u8" }
+    if name == "int" { return "i32" }
+    if name == "_Bool" { return "bool" }
+    return ""
+}
+
+fn c_bindgen_type(parser: CBindgenParser, typed: CBindgenType) -> Result[String, String] {
+    let mut prefix = ""
+    let mut indirect = false
+    for index in typed.layer_start..typed.layer_end {
+        let layer = parser.layers.index_get(index)
+        if !layer.pointer {
+            prefix = prefix + f"[{layer.count}]"
+            indirect = false
+            continue
+        }
+        if index + 1 == typed.layer_end && typed.base.text == "char" && typed.read_only && !typed.tagged {
+            return Ok(prefix + "String")
+        }
+        let mut pointee = index + 1
+        while pointee < typed.layer_end && !parser.layers.index_get(pointee).pointer { pointee += 1 }
+        let constant = if pointee == typed.layer_end { typed.read_only } else { parser.layers.index_get(pointee).read_only }
+        prefix = prefix + (if constant { "*" } else { "*mut " })
+        indirect = true
+    }
+    let mut base = typed.base
+    if typed.tagged {
+        let mut alias_index = parser.aliases.len()
+        let mut found = false
+        while alias_index > 0 {
+            alias_index -= 1
+            let alias = parser.aliases.index_get(alias_index)
+            if alias.tag == base.text { base = alias.name; found = true; break }
+        }
+        if !found {
+            if indirect { return Ok(prefix + "void") }
+            return Err(c_bindgen_error(parser, base, "missing C struct definition"))
+        }
+    } else {
+        let scalar = c_bindgen_scalar(base.text)
+        if scalar != "" {
+            if scalar == "void" && !indirect && typed.layer_start != typed.layer_end {
+                return Err(c_bindgen_error(parser, base, "void is not a C array element"))
+            }
+            return Ok(prefix + scalar)
+        }
+        let mut alias_found = false
+        for alias in parser.aliases { if alias.name.text == base.text { alias_found = true; break } }
+        if !alias_found { return Err(c_bindgen_error(parser, base, "unsupported C type: " + base.text)) }
+    }
+    if c_bindgen_has_definition(parser, base.text) { return Ok(prefix + (try c_bindgen_keel_name(parser, base))) }
+    if indirect { return Ok(prefix + "void") }
+    return Err(c_bindgen_error(parser, base, "missing C struct definition"))
+}
+
+fn c_bindgen_parameter_name(parser: CBindgenParser, function: CBindgenDecl, index: i64) -> Result[String, String] {
+    let token = parser.fields.index_get(index).name.token
+    if token.text != "" { return c_bindgen_keel_name(parser, token) }
+    let mut generated = f"arg{index - function.first - 1}"
+    while true {
+        let mut conflict = false
+        for other in function.first + 1..function.end {
+            if parser.fields.index_get(other).name.token.text == generated { conflict = true; break }
+        }
+        if !conflict { return Ok(generated) }
+        generated = generated + "_"
+    }
+    return Ok(generated)
+}
+
+pub fn driver_bind_c_header(source: String, file: String) -> Result[String, String] {
+    let tokens = Vec[CBindgenToken].new(); defer tokens.destroy()
+    let cursor = Vec[i64].new(); defer cursor.destroy(); cursor.push(0)
+    let layers = Vec[CBindgenLayer].new(); defer layers.destroy()
+    let fields = Vec[CBindgenType].new(); defer fields.destroy()
+    let records = Vec[CBindgenDecl].new(); defer records.destroy()
+    let functions = Vec[CBindgenDecl].new(); defer functions.destroy()
+    let aliases = Vec[CBindgenAlias].new(); defer aliases.destroy()
+    let parser = CBindgenParser { file: file, source: source, tokens: tokens, cursor: cursor,
+        layers: layers, fields: fields, records: records, functions: functions, aliases: aliases }
+    try c_bindgen_tokenize(parser)
+    while c_bindgen_peek(parser, 0).text != "" {
+        if c_bindgen_take(parser, "typedef") { try c_bindgen_record(parser, true) }
+        else if c_bindgen_peek(parser, 0).text == "struct" && c_bindgen_peek(parser, 2).text == "{" {
+            try c_bindgen_record(parser, false)
+        } else { try c_bindgen_function(parser) }
+    }
+    let mut out = ""
+    for record in records {
+        out = out + "@repr(.c)\npub struct " + (try c_bindgen_keel_name(parser, record.name)) + " {\n"
+        for index in record.first..record.end {
+            let field = fields.index_get(index)
+            if field.alignment > 1 { out = out + f"    @align({field.alignment})\n" }
+            out = out + "    pub " + (try c_bindgen_keel_name(parser, field.name.token)) + ": " + (try c_bindgen_type(parser, field)) + "\n"
+        }
+        out = out + "}\n\n"
+    }
+    for function in functions {
+        out = out + "pub extern \"c\" fn " + (try c_bindgen_keel_name(parser, function.name)) + "("
+        let mut separator = ""
+        for index in function.first + 1..function.end {
+            let name = try c_bindgen_parameter_name(parser, function, index)
+            out = out + separator + name + ": " + (try c_bindgen_type(parser, fields.index_get(index)))
+            separator = ", "
+        }
+        out = out + ") -> " + (try c_bindgen_type(parser, fields.index_get(function.first))) + "\n"
+    }
+    return Ok(out)
 }

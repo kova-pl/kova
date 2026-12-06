@@ -389,10 +389,17 @@ add_library(keel_codegen STATIC
     src/codegen/llvm_backend.cpp
     src/codegen/llvm_stackless.cpp
     src/codegen/debug_decode.cpp
+    src/codegen/artifact_cache.cpp
     src/driver/host_codegen.cpp
+    src/driver/host_process.cpp
+    src/driver/stage1_bridge.cpp
 )
+# ccache can make __FILE__ relative to the build directory. The compiler
+# needs the checkout root even when invoked from a different working directory.
+set_source_files_properties(src/codegen/llvm_backend.cpp PROPERTIES
+    COMPILE_DEFINITIONS "KEEL_BUILD_SOURCE_ROOT=\"${CMAKE_CURRENT_SOURCE_DIR}\"")
 target_link_libraries(keel_codegen PUBLIC keel_ir_analysis)
-target_link_libraries(keel_codegen PRIVATE keel_rt keel_build)
+target_link_libraries(keel_codegen PRIVATE keel_rt)
 target_include_directories(keel_codegen SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
 target_compile_definitions(keel_codegen PRIVATE
@@ -605,49 +612,6 @@ add_dependencies(keel_codegen keel_rt keel_rt_compact keel_crypto_rt)
 add_dependencies(keel_codegen keel_rt_wasm)
 keel_enable_warnings(keel_codegen)
 
-# 5.5 build: Manifest (keel.mod / keel.work), fingerprint & Step DAG
-add_library(keel_build STATIC src/build/manifest.cpp src/build/step_dag.cpp src/build/options.cpp
-    src/build/bmeta_bin.cpp)
-target_include_directories(keel_build PUBLIC include)
-target_link_libraries(keel_build PUBLIC keel_common)
-keel_enable_warnings(keel_build)
-
-# 6. driver: CLI pipeline orchestration (check / build / run / fmt / init)
-add_library(keel_obs STATIC
-    src/obs/agent_stream.cpp
-    src/obs/obs_client.cpp
-    src/obs/mtls_transport.cpp
-    src/obs/obsd_server.cpp
-)
-target_include_directories(keel_obs PUBLIC include)
-if(WIN32)
-    target_link_libraries(keel_obs PRIVATE ws2_32)
-else()
-    target_link_libraries(keel_obs PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
-endif()
-keel_enable_warnings(keel_obs)
-if(UNIX)
-    add_executable(keel-obsd src/obs/obsd_main.cpp)
-    target_link_libraries(keel-obsd PRIVATE keel_obs ${CMAKE_DL_LIBS})
-    keel_enable_warnings(keel-obsd)
-    install(TARGETS keel-obsd RUNTIME DESTINATION bin)
-endif()
-add_library(keel_host_driver STATIC
-    src/driver/driver.cpp
-    src/driver/stage1_bridge.cpp
-    src/driver/host_process.cpp
-    src/driver/native_build.cpp
-    src/driver/obs_tool.cpp
-    src/driver/governance_tool.cpp
-)
-target_link_libraries(keel_host_driver PUBLIC keel_codegen keel_build PRIVATE keel_obs)
-
-if(APPLE)
-    target_compile_definitions(keel_host_driver PRIVATE
-        KEEL_MACOS_PROGRAM_MIN_VERSION="${_keel_macos_program_min_version}")
-endif()
-keel_enable_warnings(keel_host_driver)
-
 function(keel_apply_rpath target)
     if(_keel_rpaths AND UNIX)
         set_target_properties(${target} PROPERTIES
@@ -738,10 +702,11 @@ set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
 set(_keel_stage1_exe "${_keel_stage1_dir}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_stage1_alias "${CMAKE_CURRENT_BINARY_DIR}/keelc-stage1${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_kova_exe "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
-    target_link_libraries(keelc-seed-boot PRIVATE keel_host_driver)
+    target_link_libraries(keelc-seed-boot PRIVATE keel_codegen)
     keel_enable_warnings(keelc-seed-boot)
     keel_apply_rpath(keelc-seed-boot)
 
@@ -836,11 +801,11 @@ add_custom_command(
     COMMENT "${_keel_stage1_bootstrap_message}"
 )
 # Keep the tracked output in a subdirectory so the Ninja phony target can
-# share the public executable's basename. Recreate either public copy on demand.
+# share a public executable's basename. Recreate the public copies on demand.
 if(UNIX)
     add_custom_target(keelc ALL
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/publish_compiler_aliases.py"
-                "${_keel_stage1_exe}" "${_keel_public_exe}" "${_keel_stage1_alias}"
+                "${_keel_stage1_exe}" "${_keel_public_exe}" "${_keel_stage1_alias}" "${_keel_kova_exe}"
         BYPRODUCTS "${_keel_stage1_alias}"
         DEPENDS "${_keel_stage1_exe}"
         VERBATIM
@@ -849,17 +814,45 @@ else()
     add_custom_target(keelc ALL
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_public_exe}"
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_stage1_alias}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_kova_exe}"
         BYPRODUCTS "${_keel_stage1_alias}"
         DEPENDS "${_keel_stage1_exe}"
         VERBATIM
     )
 endif()
+add_custom_target(kova ALL)
+add_dependencies(kova keelc)
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin RENAME "kova${CMAKE_EXECUTABLE_SUFFIX}")
 
 # The prebuilt compiler and response file provide the inputs for the same
 # Stage-1 rules above without configuring the native toolchain.
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
     return()
+endif()
+
+# The native daemon uses POSIX listener and signal primitives.
+if(UNIX)
+    set(_keel_obsd_dir "${CMAKE_CURRENT_BINARY_DIR}/obsd-bin")
+    set(_keel_obsd_exe "${_keel_obsd_dir}/keel-obsd${CMAKE_EXECUTABLE_SUFFIX}")
+    set(KEEL_OBSD_EXECUTABLE "${CMAKE_CURRENT_BINARY_DIR}/keel-obsd${CMAKE_EXECUTABLE_SUFFIX}")
+    add_custom_command(
+        OUTPUT "${_keel_obsd_exe}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_obsd_dir}"
+        COMMAND "${_keel_stage1_exe}" build stage1/obsd_main.keel
+                "--link-lib=$<TARGET_FILE:keel_rt_obs_stub>" -o "${_keel_obsd_exe}"
+                "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        DEPENDS "${_keel_stage1_exe}" ${_keel_bootstrap_source_deps} keel_rt_obs_stub
+        VERBATIM
+        COMMENT "Building the pure-Kova keel-obsd"
+    )
+    add_custom_target(keel-obsd ALL
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_obsd_exe}" "${KEEL_OBSD_EXECUTABLE}"
+        DEPENDS "${_keel_obsd_exe}"
+        VERBATIM
+    )
+    install(PROGRAMS "${_keel_obsd_exe}" DESTINATION bin)
 endif()
 
 install(FILES "$<TARGET_FILE:keel_rt>" DESTINATION lib RENAME libkeel_rt.a)
@@ -1132,7 +1125,7 @@ with tempfile.TemporaryDirectory(prefix="keel-scalar-diagnostics-") as directory
     abi.write_text('''fn diagnostic(st: i64, pos: i64, ty: i64, negative: bool,
     code: String, message: String, value: u128) {
     let scaled = value * 10
-    if scaled == 20 { println(code ++ ": " ++ message) }
+    if scaled == 20 { println(code + ": " + message) }
 }
 fn main() {
     diagnostic(0, 0, 9, false, "E0202", "integer literal is out of range for u8", 2)
@@ -1210,11 +1203,17 @@ with tempfile.TemporaryDirectory(prefix="keel-bc04-provenance-") as directory:
         assert result.returncode == 1 and code in output and diagnostic in output, (name, result.returncode, output)
     source = pathlib.Path(directory) / "lowering.keel"
     source.write_text("""
-@export @no_suspend @no_alloc
+@export
+@no_suspend
+@no_alloc
 fn pointer_address(p: *u8) -> usize { return addr(p) }
-@export @no_suspend @no_alloc
+@export
+@no_suspend
+@no_alloc
 fn pointer_from_address(a: usize) -> *mut u8 { return unsafe { ptr.from_addr[*mut u8](a) } }
-@export @no_suspend @no_alloc
+@export
+@no_suspend
+@no_alloc
 fn pointer_retype(p: *mut u8) -> *mut u32 { return unsafe { ptr_cast[*mut u32](p) } }
 """)
     for target, width in [(None, 64), ("wasm32-unknown-unknown", 32), ("wasm64-unknown-unknown", 64)]:
@@ -1466,28 +1465,9 @@ keel_enable_warnings(keel_l3_ed25519_probe)
 set(_keel_l3_native_runner "${CMAKE_CURRENT_BINARY_DIR}/run_l3_native_test.py")
 file(GENERATE OUTPUT "${_keel_l3_native_runner}" CONTENT [=[
 import ctypes
-from pathlib import Path
 import runpy
 import sys
-from tempfile import TemporaryDirectory
 import unittest
-
-
-def write_cursor_probe(source, output):
-    # Match the original platform guards and clock in the C++ cursor suite.
-    clock = "timespec ts{}; require(::clock_gettime(CLOCK_MONOTONIC, &ts) == 0, \"cannot read monotonic clock\");\n" \
-            "return std::uint64_t(ts.tv_sec) * 1'000'000'000 + ts.tv_nsec;"
-    dispatch_start = 'else if (s == "half_open") scenario_half_open();'
-    dispatch_end = 'else { std::cerr << "unknown scenario: "'
-    for anchor in (clock, dispatch_start, dispatch_end):
-        if source.count(anchor) != 1:
-            raise ValueError(f"Cursor probe needs an updated platform guard around {anchor!r}")
-    source = source.replace(clock, "#ifdef _WIN32\n"
-        "return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();\n"
-        "#else\n" + clock + "\n#endif")
-    source = source.replace(dispatch_start, "#ifndef _WIN32\n" + dispatch_start)
-    source = source.replace(dispatch_end, "#endif\n" + dispatch_end)
-    Path(output).write_text(source, encoding="utf-8")
 
 
 def run_ed25519(module, library):
@@ -1512,65 +1492,21 @@ def run_ed25519(module, library):
     return unittest.defaultTestLoader.loadTestsFromTestCase(Ed25519Tests)
 
 
-def run_cursor(module, probe, compiler, wrap_calloc):
-    class ObsClientCursorTests(module["ObsClientCursorTests"]):
-        @classmethod
-        def setUpClass(cls):
-            directory = TemporaryDirectory(prefix="keel-obs-cursor-")
-            cls.addClassCleanup(directory.cleanup)
-            cls.work = Path(directory.name).resolve()
-            cls.probe = Path(probe)
-            cls.compiler = compiler
-
-    if wrap_calloc != "1":
-        ObsClientCursorTests.test_04_missed_observation_slot = unittest.skip(
-            "requires calloc interposition")(ObsClientCursorTests.test_04_missed_observation_slot)
-    if sys.platform == "win32":
-        for name in ("test_12_half_open_lease", "test_13_uds", "test_14_cli"):
-            setattr(ObsClientCursorTests, name, unittest.skip("requires Unix domain sockets")(
-                getattr(ObsClientCursorTests, name)))
-    return unittest.defaultTestLoader.loadTestsFromTestCase(ObsClientCursorTests)
-
-
-mode, script, *args = sys.argv[1:]
-module = runpy.run_path(script)
-if mode == "write_cursor_probe":
-    write_cursor_probe(module["PROBE"], *args)
-else:
-    tests = run_ed25519(module, *args) if mode == "ed25519" else run_cursor(module, *args)
-    sys.exit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())
+script, library = sys.argv[1:]
+tests = run_ed25519(runpy.run_path(script), library)
+sys.exit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())
 ]=])
 add_test(NAME keelc_ed25519_tests
-    COMMAND "${Python3_EXECUTABLE}" "${_keel_l3_native_runner}" ed25519
+    COMMAND "${Python3_EXECUTABLE}" "${_keel_l3_native_runner}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_ed25519.py"
             "$<TARGET_FILE:keel_l3_ed25519_probe>")
 
-set(_keel_l3_cursor_script "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_obs_client_cursor.py")
-set(_keel_l3_cursor_source "${CMAKE_CURRENT_BINARY_DIR}/l3_obs_cursor_probe.cpp")
-add_custom_command(OUTPUT "${_keel_l3_cursor_source}"
-    COMMAND "${Python3_EXECUTABLE}" "${_keel_l3_native_runner}" write_cursor_probe
-            "${_keel_l3_cursor_script}" "${_keel_l3_cursor_source}"
-    DEPENDS "${_keel_l3_native_runner}" "${_keel_l3_cursor_script}"
-    VERBATIM)
-add_executable(keel_l3_obs_cursor_probe "${_keel_l3_cursor_source}")
-target_link_libraries(keel_l3_obs_cursor_probe PRIVATE keel_obs keel_rt keel_rt_obs_stub)
-keel_enable_warnings(keel_l3_obs_cursor_probe)
-set(_keel_l3_cursor_wrap_calloc 0)
-if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    set(_keel_l3_cursor_wrap_calloc 1)
-endif()
-if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    target_compile_definitions(keel_l3_obs_cursor_probe PRIVATE KEEL_TEST_WRAP_CALLOC)
-    target_link_options(keel_l3_obs_cursor_probe PRIVATE "LINKER:--wrap=calloc")
-endif()
-add_dependencies(keel_l3_obs_cursor_probe keelc)
-add_test(NAME keelc_obs_client_cursor_tests
-    COMMAND "${Python3_EXECUTABLE}" "${_keel_l3_native_runner}" obs_client_cursor
-            "${_keel_l3_cursor_script}" "$<TARGET_FILE:keel_l3_obs_cursor_probe>"
-            "${_keel_public_exe}" "${_keel_l3_cursor_wrap_calloc}")
-
-if(TARGET keel-obsd)
-    set(_keel_obsd_test_daemon "$<TARGET_FILE:keel-obsd>")
+if(KEEL_OBSD_EXECUTABLE)
+    add_test(NAME keelc_obs_client_cursor_tests
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_obs_client_cursor.py"
+                --keelc "${_keel_public_exe}" --obsd "${KEEL_OBSD_EXECUTABLE}")
+    include("${CMAKE_CURRENT_SOURCE_DIR}/tests/obsd_windows/register.cmake")
+    set(_keel_obsd_test_daemon "${KEEL_OBSD_EXECUTABLE}")
     if(APPLE)
         # Darwin checks RLIMIT_FSIZE against the descriptor offset before applying O_APPEND.
         # For the audit short-write fixture, place the offset at EOF so the kernel
@@ -1611,7 +1547,7 @@ exec "$KEEL_OBSD_TEST_BINARY" "$@"
         --keelc "${_keel_public_exe}" --stub-library "$<TARGET_FILE:keel_rt_obs_stub>")
     if(APPLE)
         set_tests_properties(keelc_obsd_mtls_tests PROPERTIES ENVIRONMENT
-            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>;KEEL_OBSD_TEST_BINARY=$<TARGET_FILE:keel-obsd>")
+            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>;KEEL_OBSD_TEST_BINARY=${KEEL_OBSD_EXECUTABLE}")
     endif()
 endif()
 

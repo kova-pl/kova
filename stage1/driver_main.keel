@@ -1,5 +1,8 @@
 package keelc_stage1
 
+import host_platform_services
+
+import driver_inspect
 import driver_cli
 import driver_check
 import driver_fmt_lint
@@ -9,8 +12,8 @@ import driver_lsp
 import runtime_abi
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
-import std.os.{env_get}
-import std.text.{split_vec, replace_all}
+import std.process.{env_get}
+import std.text.{split_vec, replace_all, starts_with}
 
 // The runtime setter has no error result or unset operation. Native libc is
 // needed here to report failures and restore an absent variable for embedders.
@@ -104,6 +107,12 @@ pub struct DriverServices {
     err: fn(String) -> bool,
     query: fn(String, String, Vec[LspDocument]) -> Result[String, String],
 }
+pub struct DriverExecutable {
+    compile: fn(DriverCommandPlan) -> i64,
+    analyze_overlay: fn(String, String) -> Result[String, String],
+    fetch: fn(Vec[String], fn(String) -> bool, fn(String) -> bool) -> i64,
+    lsp: fn() -> i64,
+}
 
 pub fn driver_usage() -> String {
     return "Usage: kova <command> [options]\n" +
@@ -119,6 +128,7 @@ pub fn driver_usage() -> String {
         "  fetch [project_dir] [--update] [--offline]\n" +
         "  bindgen <file.h> [-o <out.kova>]\n" +
         "  inspect <file.kova>, inspect ai-context <file.kova> [--symbol <name>] [--format=json]\n" +
+        "  inspect wire-shape <package|file.kova|project> --json\n" +
         "  tidy [project_dir] [--check] [--format=json]\n" +
         "  cache [info|gc|verify|clean] [--global-cache-dir <dir>] [--format=json]\n" +
         "  wasm pack-base --target=<triple> --out <dir>\n" +
@@ -142,7 +152,7 @@ pub fn driver_usage() -> String {
         "Run/test options: --probe <spec> (requires -O0), --sanitize=mem (test also accepts mem,quarantine).\n" +
         "Test options: --sim, --shrink, --track-alloc=<category>, --compiler <kova> (with --doc).\n" +
         "Check options: --all-targets, --watch, --watch-once, --watch-cycles=N, --ci-governance,\n" +
-        "  --governance-base=<ref>, --governance-evidence=<path>.\n" +
+        "  --governance-base=<ref>, --governance-evidence=<path>, --analysis-worker (standalone).\n" +
         "Lint options: --fix, --ai-hints, --strict-ai, --baseline <path>, --no-baseline,\n" +
         "  --ack <id>, --ack-all, --reason <text>, --update-baseline, --show-acked.\n" +
         "Exit status: 0 success, 1 command failure, 2 invalid usage or output failure.\n"
@@ -169,7 +179,7 @@ fn driver_main_error(plan: DriverCommandPlan, services: DriverServices, message:
 
 fn driver_usage_errors(plan: DriverCommandPlan, services: DriverServices) -> i64 {
     let mut i = 0
-    if plan.json_diagnostics {
+    if plan.json_diagnostics && !driver_has_option(plan, "--probe") {
         let mut json = JsonBuilder.create(); defer json.close()
         json.begin_object(); json.begin_field_array("diagnostics")
         while i < plan.diagnostics.len() { let item = plan.diagnostics.index_get(i); i += 1
@@ -210,11 +220,58 @@ fn driver_format_stdin(plan: DriverCommandPlan, services: DriverServices) -> i64
         if chunk == "" { return driver_main_error(plan, services, "empty stdin read", DRIVER_USAGE) }
         source = source + chunk
     }
-    let formatted = driver_format_source(source, services.format) catch error { return driver_main_error(plan, services, error, DRIVER_USAGE) }
-    let changed = source != formatted
-    let output = if driver_has_option(plan, "--diff") { driver_format_diff("<stdin>", source, formatted) }
-        else if driver_has_option(plan, "--check") { "" } else { formatted }
-    return driver_write(output, services.out, if changed && driver_has_option(plan, "--check") { DRIVER_FAILURE } else { DRIVER_SUCCESS })
+    let report = driver_format_stdin_source(source, DriverFmtOptions {
+        check: driver_has_option(plan, "--check"), diff: driver_has_option(plan, "--diff"),
+    }, services.format)
+    defer driver_fmt_report_destroy(report)
+    return driver_fmt_output(services, report)
+}
+
+fn driver_fmt_output(services: DriverServices, report: DriverFmtReport) -> i64 {
+    for diagnostic in report.diagnostics {
+        if !services.err("error: " + diagnostic.message + "\n") { return DRIVER_USAGE }
+    }
+    return driver_write(report.output, services.out, report.status)
+}
+
+fn driver_lint(plan: DriverCommandPlan, services: DriverServices,
+    analyze: fn(String, String) -> Result[String, String]) -> i64 {
+    let options = DriverLintOptions {
+        deny_warnings: driver_has_option(plan, "--deny-warnings"),
+        ai_hints: driver_has_option(plan, "--ai-hints"),
+        strict_ai: driver_has_option(plan, "--strict-ai"),
+        show_acked: driver_has_option(plan, "--show-acked"),
+        no_baseline: driver_has_option(plan, "--no-baseline"),
+        baseline: driver_option(plan, "--baseline") ?? { "" },
+        ack: driver_option(plan, "--ack") ?? { "" },
+        ack_all: driver_has_option(plan, "--ack-all"),
+        reason: driver_option(plan, "--reason") ?? { "" },
+        reason_set: driver_has_option(plan, "--reason"),
+        update_baseline: driver_has_option(plan, "--update-baseline"),
+        fix: driver_has_option(plan, "--fix"),
+    }
+    let profile = driver_option(plan, "--profile") ?? { "" }
+    let manifest = driver_option(plan, "--obs-manifest") ?? { "" }
+    if (profile != "" || manifest != "") && (profile == "" || (!options.ai_hints && !options.strict_ai)) {
+        return driver_write("error: profile attribution requires --ai-hints --profile <file>\n", services.err, DRIVER_USAGE)
+    }
+    let report = driver_lint_run_overlay(plan.inputs, options, analyze)
+    defer driver_lint_run_destroy(report)
+    if report.status == DRIVER_USAGE {
+        for error in report.errors {
+            if !services.err("error: " + error.message + "\n") { return DRIVER_USAGE }
+        }
+        return DRIVER_USAGE
+    }
+    if profile != "" {
+        let attribution = inspect_lint_profile_report(driver_lint_json(report, options), profile,
+            manifest, plan.json_diagnostics)
+        if starts_with(attribution, "error: ") { return driver_write(attribution, services.err, DRIVER_FAILURE) }
+        let output = if plan.json_diagnostics { attribution } else { driver_lint_text_report(report, options) + attribution }
+        return driver_write(output, services.out, report.status)
+    }
+    if plan.json_diagnostics { return driver_write(driver_lint_json(report, options), services.out, report.status) }
+    return driver_write(driver_lint_text_report(report, options), services.out, report.status)
 }
 
 fn driver_header(plan: DriverCommandPlan, services: DriverServices) -> i64 {
@@ -230,12 +287,44 @@ fn driver_header(plan: DriverCommandPlan, services: DriverServices) -> i64 {
     return DRIVER_SUCCESS
 }
 
+fn driver_bindgen(plan: DriverCommandPlan, services: DriverServices) -> i64 {
+    let mut file = ""
+    let mut output = ""
+    let mut index = 0
+    while index < plan.program_args.len() {
+        let argument = plan.program_args.index_get(index)
+        index += 1
+        if argument == "--help" || argument == "-h" {
+            return driver_write("Usage: kova bindgen <file.h> [-o <out.kova>]\n", services.out, DRIVER_SUCCESS)
+        }
+        if argument == "-o" && index < plan.program_args.len() {
+            output = plan.program_args.index_get(index)
+            index += 1
+        } else if argument != "" && !starts_with(argument, "-") && file == "" {
+            file = argument
+        } else {
+            return driver_write("error: invalid bindgen argument: " + argument + "\n", services.err, DRIVER_USAGE)
+        }
+    }
+    let source = driver_tool_read(file) catch {
+        return driver_write("error: cannot open C header `" + file + "`\n", services.err, DRIVER_FAILURE)
+    }
+    let bindings = driver_bind_c_header(source, file) catch error {
+        return driver_write("error: " + error + "\n", services.err, DRIVER_FAILURE)
+    }
+    if output == "" { return driver_write(bindings, services.out, DRIVER_SUCCESS) }
+    driver_tool_write(output, bindings) catch error {
+        return driver_write("error: " + error + "\n", services.err, DRIVER_FAILURE)
+    }
+    return DRIVER_SUCCESS
+}
+
 // The host adapter executes the plugin and enforces executable permissions.
 // Resolve candidates here so embedders retain the missing-tool diagnostic
 // even when their special callback only implements built-in tools.
 fn driver_external_available(command: String, compiler: String) -> bool {
     let name = "keel-" + command
-    let suffix = unsafe { keel_host_executable_suffix() }
+    let suffix = unsafe { host_executable_suffix() }
     let beside = path_join(path_dirname(replace_all(compiler, "\\", "/")), name)
     if compiler != "" && canonical_file(compiler) != "" && (canonical_file(beside + suffix) != "" || canonical_file(beside) != "") { return true }
     for key in ["KOVA_TOOL_PATH", "PATH"] {
@@ -256,6 +345,23 @@ fn driver_external_available(command: String, compiler: String) -> bool {
 // argv includes argv[0]. All callbacks and their backing state are borrowed.
 // This library entry can be embedded without a second process-global main.
 pub fn driver_main(argv: Vec[String], services: DriverServices) -> i64 {
+    return driver_main_with_compiler(argv, services, None)
+}
+
+pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
+    executable: Option[DriverExecutable]) -> i64 {
+    if executable.is_some() {
+        let result = driver_doc_cli(argv, services.compiler, services.analyze,
+            |text: String| -> Result[void, String] {
+                if !services.out(text) { return Err("stdout write failed") }
+                return Ok(void)
+            },
+            |text: String| -> Result[void, String] {
+                if !services.err(text) { return Err("stderr write failed") }
+                return Ok(void)
+            })
+        if let Some(status) = result { return status }
+    }
     let mut plan = driver_parse_cli(argv); defer driver_plan_destroy(plan)
     if driver_plan_status(plan) != DRIVER_SUCCESS { return driver_usage_errors(plan, services) }
     let saved = Vec[DriverSavedEnv].new(); defer driver_env_restore(saved)
@@ -267,7 +373,19 @@ pub fn driver_main(argv: Vec[String], services: DriverServices) -> i64 {
             return driver_main_error(plan, services, error, DRIVER_USAGE)
         }
     }
-    if plan.action == "host" {
+    if executable.is_some() && plan.command == "check" && driver_has_option(plan, "--ci-governance") {
+        return host_run_governance(plan, services.compiler, services.out, services.err)
+    }
+    if plan.command == "bindgen" && plan.action == "host" && executable.is_some() {
+        return driver_bindgen(plan, services)
+    }
+    if plan.command == "fetch" && plan.action == "host" {
+        if let Some(adapter) = executable { return adapter.fetch(plan.program_args, services.out, services.err) }
+    }
+    if plan.action == "host" && (plan.command != "lint" || executable.is_none()) {
+        if executable.is_some() && !driver_command_known(plan.command) {
+            return host_dispatch_external_tool(plan.command, services.compiler, plan.program_args)
+        }
         if driver_command_known(plan.command) || driver_external_available(plan.command, services.compiler) { return services.special(plan) }
         let name = "keel-" + plan.command
         return driver_write("kova: unknown subcommand '" + plan.command + "' " +
@@ -286,9 +404,10 @@ pub fn driver_main(argv: Vec[String], services: DriverServices) -> i64 {
         if driver_has_option(plan, "--stdin") { return driver_format_stdin(plan, services) }
         let report = driver_format_paths(plan.inputs, DriverFmtOptions { check: driver_has_option(plan, "--check"), diff: driver_has_option(plan, "--diff") }, services.format)
         defer driver_fmt_report_destroy(report)
-        return driver_tool_output(plan, services, report.status, report.output, report.diagnostics)
+        return driver_fmt_output(services, report)
     }
     if plan.command == "lint" {
+        if let Some(adapter) = executable { return driver_lint(plan, services, adapter.analyze_overlay) }
         let report = driver_lint_paths(plan.inputs, driver_has_option(plan, "--deny-warnings"), services.analyze)
         defer driver_lint_report_destroy(report)
         return driver_tool_output(plan, services, report.status, "", report.diagnostics)
@@ -301,8 +420,9 @@ pub fn driver_main(argv: Vec[String], services: DriverServices) -> i64 {
         }
         return driver_tool_output(plan, services, report.status, if plan.output_specified { "" } else { report.output }, report.diagnostics)
     }
-    if plan.command == "emit-header" { return driver_header(plan, services) }
+    if plan.command == "emit-header" && executable.is_none() { return driver_header(plan, services) }
     if plan.command == "lsp" {
+        if let Some(adapter) = executable { return adapter.lsp() }
         return lsp_run(services.read, services.out, services.query) catch error {
             return driver_main_error(plan, services, error, if error == "LSP write failed" { DRIVER_USAGE } else { DRIVER_FAILURE })
         }
@@ -312,8 +432,9 @@ pub fn driver_main(argv: Vec[String], services: DriverServices) -> i64 {
         let diagnostics = Vec[DriverToolDiagnostic].new(); defer diagnostics.destroy()
         return driver_tool_output(plan, services, report.status, report.output, diagnostics)
     }
-    // Watch loops and machine-readable test reporting need the frontend's
-    // process-level adapter, rather than a single-target compile callback.
+    if driver_compile_command(plan.command) {
+        if let Some(adapter) = executable { return adapter.compile(plan) }
+    }
     if plan.action == "tool" && driver_compile_command(plan.command) { return services.special(plan) }
     if driver_compile_command(plan.command) {
         return driver_dispatch_compiler(plan, services.compile) catch error { return driver_main_error(plan, services, error, DRIVER_FAILURE) }

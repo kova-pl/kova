@@ -73,7 +73,7 @@ Push-Location -LiteralPath $workDir
 try {
     Write-Host '[2/5] Functional check of public keelc'
     $version = Invoke-CheckedNative $stage1 @('--version')
-    if ($version -cnotmatch '^keelc [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
+    if ($version -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
         throw "Unexpected version from the public compiler: $version"
     }
     Write-Host $version

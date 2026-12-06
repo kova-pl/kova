@@ -9476,8 +9476,7 @@ extern "C" const char* keel_backend_installed_root(void) {
 extern "C" const char* keel_backend_source_root(void) {
     const auto* installed = keel_backend_installed_root();
     if (*installed) return installed;
-    static const auto source = std::filesystem::path(__FILE__).parent_path().parent_path().parent_path().generic_string();
-    return source.c_str();
+    return KEEL_BUILD_SOURCE_ROOT;
 }
 
 extern "C" const char* keel_backend_layout_target(const char* triple) {

@@ -1,10 +1,13 @@
 package keelc_stage1
 
+import driver_lsp_semantic
+import driver_stdio
+
 import std.collections.{Vec}
 import std.json.{JsonCursor, JsonBuilder, json_get_path, json_get_raw, json_get_string, json_get_i64}
 import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, trim_ascii, to_lower, byte_address, starts_with, replace_all}
 import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str, keel_path_realpath}
-import std.mem.{free}
+import std.mem.{ArenaMgr, free}
 
 pub const LSP_MAX_BODY: i64 = 67108864
 pub const LSP_MAX_HEADER: i64 = 8192
@@ -490,14 +493,92 @@ pub fn lsp_run(read: fn() -> Result[Option[String], String], write: fn(String) -
             if pending != "" { return Err("truncated LSP frame") }
             return Ok(lsp_exit_status(server))
         }
-        if chunk == "" { return Err("empty LSP read") }; pending = pending + chunk
-        while true {
-            let Some(frame) = (try lsp_decode_frame(pending)) else { break }
-            pending = byte_slice(pending, frame.consumed, byte_len(pending))
-            let replies = lsp_dispatch_messages(server, frame.body, query); defer replies.destroy()
-            for reply in replies { if !write(try lsp_encode_frame(reply)) { return Err("LSP write failed") } }
-            if lsp_exited(server) { return Ok(lsp_exit_status(server)) }
-        }
+        pending = try lsp_consume_frames(server, pending, chunk, write, query)
+        if lsp_exited(server) { return Ok(lsp_exit_status(server)) }
     }
     return Ok(1)
+}
+
+fn lsp_consume_frames(server: LspServer, tail: String, chunk: String, write: fn(String) -> bool,
+    query: fn(String, String, Vec[LspDocument]) -> Result[String, String]) -> Result[String, String] {
+    if chunk == "" { return Err("empty LSP read") }
+    let mut pending = tail + chunk
+    while true {
+        let Some(frame) = (try lsp_decode_frame(pending)) else { break }
+        pending = byte_slice(pending, frame.consumed, byte_len(pending))
+        let replies = lsp_dispatch_messages(server, frame.body, query); defer replies.destroy()
+        for reply in replies { if !write(try lsp_encode_frame(reply)) { return Err("LSP write failed") } }
+        if lsp_exited(server) { break }
+    }
+    return Ok(pending)
+}
+
+// Production entry points bind the semantic provider. The callback variants
+// above remain available to transport embedders.
+pub fn lsp_dispatch_default(server: LspServer, body: String) -> String {
+    return lsp_dispatch(server, body, lsp_semantic_query)
+}
+
+pub fn lsp_dispatch_messages_default(server: LspServer, body: String) -> Vec[String] {
+    return lsp_dispatch_messages(server, body, lsp_semantic_query)
+}
+
+pub fn lsp_run_default(read: fn() -> Result[Option[String], String], write: fn(String) -> bool) -> Result[i64, String] {
+    return lsp_run(read, write, lsp_semantic_query)
+}
+
+fn lsp_copy_server(server: LspServer) -> LspServer {
+    let copy = lsp_server_new()
+    for i in 0..server.flags.len() { copy.flags.set(i, server.flags.index_get(i)) }
+    copy.workspace.set(0, server.workspace.index_get(0) + "")
+    copy.revision.set(0, server.revision.index_get(0))
+    for document in server.documents {
+        copy.documents.push(LspDocument { uri: document.uri + "", version: document.version, text: document.text + "" })
+    }
+    for i in 0..server.paths.len() {
+        copy.paths.push(server.paths.index_get(i) + "")
+        copy.uris.push(server.uris.index_get(i) + "")
+    }
+    return copy
+}
+
+fn lsp_stdio_read(server: LspServer, pending: String) -> Result[Option[String], String] {
+    let Some(chunk) = (try stage1_read_stdin()) else {
+        if pending != "" { return Err("truncated LSP frame") }
+        return Ok(None)
+    }
+    let rest = try lsp_consume_frames(server, pending, chunk, stage1_stdout, lsp_semantic_query)
+    return Ok(Some(rest))
+}
+
+pub fn driver_lsp_run_stdio() -> i64 {
+    stage1_init_streams()
+    let mut arena = ArenaMgr.create(1073741824)
+    let mut server = with (mem: arena) { lsp_server_new() }
+    let mut pending = ""
+    let mut status = 1
+    while true {
+        let result = with (mem: arena) { lsp_stdio_read(server, pending) }
+        let next = result catch error {
+            unsafe { keel_eprintln(error) }
+            break
+        }
+        let Some(rest) = next else { status = lsp_exit_status(server); break }
+        if lsp_exited(server) { status = lsp_exit_status(server); break }
+        pending = rest
+        // Retain live overlays and an incomplete frame while reclaiming
+        // protocol scratch. Semantic analysis already has its own arena.
+        if arena.used() > 8388608 {
+            let fresh = ArenaMgr.create(1073741824)
+            let (copy, tail) = with (mem: fresh) { (lsp_copy_server(server), pending + "") }
+            lsp_server_destroy(server)
+            arena.destroy()
+            server = copy
+            pending = tail
+            arena = fresh
+        }
+    }
+    lsp_server_destroy(server)
+    arena.destroy()
+    return status
 }

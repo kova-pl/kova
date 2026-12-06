@@ -5,6 +5,7 @@ import obs_agent_stream
 import obs_mtls
 import obs_server
 import runtime_abi
+import platform_errno
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr}
@@ -107,15 +108,11 @@ fn obsd_sockaddr(bytes: Bytes) {
 fn obsd_sockaddr(bytes: Bytes) { let _family = obs_write_le(bytes, 0, 2, 1) }
 
 @cfg(target_os: "macos")
-extern "C" fn __error() -> *mut i32
-@cfg(target_os: "macos")
 fn obsd_errno() -> *mut i32 { return unsafe { __error() } }
 @cfg(target_os: "macos", target_arch: "aarch64")
 fn obsd_dirent_offset() -> i64 { return 21 }
 @cfg(target_os: "macos", target_arch: "x86_64")
 fn obsd_dirent_offset() -> i64 { return 8 }
-@cfg(target_os: "linux")
-extern "C" fn __errno_location() -> *mut i32
 @cfg(target_os: "linux")
 fn obsd_errno() -> *mut i32 { return unsafe { __errno_location() } }
 @cfg(target_os: "linux")
@@ -190,7 +187,7 @@ fn obsd_discover(directory: ObsdDirectory, limit: i64) -> Result[ObsServerDiscov
         let mut i = 0
         while i < 256 {
             let ch = unsafe { ptr_load[u8](entry + obsd_dirent_offset(), i) }
-            if ch == 0 { return Ok(Some(out.to_str() catch { return Err(ObsMtlsErr.Io) })) }
+            if ch == 0 { return Ok(Some(out.to_str() catch { "" })) }
             if i == 255 { return Err(ObsMtlsErr.Io) }
             out.push_byte(ch) catch { return Err(ObsMtlsErr.Memory) }; i += 1
         }
@@ -252,10 +249,6 @@ fn obsd_audit(path: String, record: String) -> bool {
     // directory via /dev/fd. Keep both checked descriptors alive until sync.
     return obs_server_audit_append(directory.path + "/" + name, record)
 }
-fn obsd_audit_start(path: String) -> bool {
-    // The C99 append contract requires one nonempty, newline-terminated record.
-    return obsd_audit(path, "{\"schema_version\":1,\"event\":\"startup\"}\n")
-}
 fn obsd_tls_valid(config: ObsMtlsConfig) -> bool {
     if !obs_mtls_config_valid(config) { return false }
     let pair = Bytes.owned_with_capacity(8) catch { return false }; defer pair.destroy(); pair.set_len(8)
@@ -289,8 +282,7 @@ fn obsd_dispatch(directory: ObsdDirectory, options: ObsdOptions, peer: String, r
     let audit: fn(String) -> bool = move |record: String| -> bool { return obsd_audit(options.audit_log, record) }
     let config = ObsServerConfig { targets: targets, authorize: obsd_authorize, exchange: exchange, audit: audit }
     let finish: fn(i64) -> Option[ObsFrame] = move |status: i64| -> Option[ObsFrame] {
-        let _logged = audit("{\"schema_version\":1,\"peer_cn\":" + obs_agent_quote(peer) +
-            f",\"opcode\":{request.opcode},\"request_id\":{request.request_id},\"status\":" + obs_agent_quote(obs_status_name(status)) + "}\n")
+        let _logged = audit(obs_server_audit_record(peer, "", request, obs_status_name(status)))
         return obs_server_reply(request, status)
     }
     if request.flags == OBS_SERVER_CLUSTER_OVERVIEW {
@@ -330,8 +322,7 @@ pub fn obsd_run(arguments: Vec[String]) -> i64 {
     }
     let options = obsd_parse_args(arguments) catch error { unsafe { keel_eprintln("keel-obsd: " + error) }; return 1 }
     if !obsd_tls_valid(options.tls) { unsafe { keel_eprintln("keel-obsd: invalid TLS credentials or CA") }; return 1 }
-    let Some(directory) = obsd_directory(options.uds_dir) else { unsafe { keel_eprintln("keel-obsd: untrusted UDS directory") }; return 1 }; defer { let _closed = unsafe { closedir(directory.handle) } }
-    if !obsd_audit_start(options.audit_log) { unsafe { keel_eprintln("keel-obsd: invalid audit log") }; return 1 }
+    let Some(directory) = obsd_directory(options.uds_dir) else { unsafe { keel_eprintln("keel-obsd: requires a trusted UDS directory and trusted UDS ancestors") }; return 1 }; defer { let _closed = unsafe { closedir(directory.handle) } }
     if unsafe { keel_obs_install_stop_signals() } != 0 { return 1 }
     let listener = obs_mtls_listen(options.host, options.port, options.tls) catch { unsafe { keel_eprintln("keel-obsd: cannot listen") }; return 1 }; defer obs_mtls_listener_destroy(listener)
     println(f"keel-obsd listening on port {obs_mtls_port(listener)}")

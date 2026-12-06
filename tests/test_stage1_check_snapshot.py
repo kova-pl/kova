@@ -1,4 +1,4 @@
-"""Exercise the Stage-1 snapshot ABI with a local build's keelc and linker inputs."""
+"""Exercise the Stage-1 snapshot API with a local build's keelc and linker inputs."""
 
 import json
 import os
@@ -11,17 +11,16 @@ from tempfile import TemporaryDirectory
 
 ROOT = Path(__file__).resolve().parents[1]
 HARNESS = '''
-extern "c" fn keel_host_analyze_with_stage1_json(entry: String, overlay: i64, flags: i64) -> String
-
 fn main() -> i64 {
-    unsafe { keel_host_register_stage1_analyzer(0) }
     let entry = unsafe { keel_argv(1) }
-    let mut flags = 0
-    while flags < 4 {
-        println(unsafe { keel_host_analyze_with_stage1_json(entry, 0, flags) })
-        flags += 1
+    let arena = ArenaMgr.create(9223372036854775807)
+    defer arena.destroy()
+    return with (mem: arena) {
+        stage1_frontend(|| {
+            for flags in 0..4 { println(stage1_analyze_snapshot(entry, 0, flags)) }
+            return 0
+        })
     }
-    return 0
 }
 '''
 

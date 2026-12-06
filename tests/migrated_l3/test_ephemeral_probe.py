@@ -87,24 +87,28 @@ struct sensitive {}
 struct observable {}
 
 struct Nested {
-    @sensitive pub secret: i64,
+    @sensitive
+    pub secret: i64,
     pub value: i64,
 }
 
 pub enum RecordState {
     Ready,
-    @sensitive Hidden,
+    @sensitive
+    Hidden,
 }
 
 struct Order {
     pub qty: i64,
-    @sensitive pub credential: i64,
+    @sensitive
+    pub credential: i64,
     pub status: i64,
     pub verified: bool,
     pub nested: Nested,
     pub text: String,
     pub type_tag: RecordState,
-    @sensitive pub derived_secret: i64,
+    @sensitive
+    pub derived_secret: i64,
 }
 
 @observable
@@ -520,7 +524,7 @@ class EphemeralProbeMigration(unittest.TestCase):
         test_file.write_text(
             'package probe_fixture\n'
             'fn observe(value: i64) -> i64 { return value }\n'
-            'test "capture function input" { assert_eq(observe(1), 1); assert_eq(observe(15), 15) }\n',
+            '@test("capture function input")\nfn capture_function_input() -> void { assert_eq(observe(1), 1); assert_eq(observe(15), 15) }\n',
             encoding="utf-8", newline="\n",
         )
         tested = probe_result("test", test_file,
@@ -588,7 +592,7 @@ class EphemeralProbeMigration(unittest.TestCase):
                         if s["kind"] == "fn" and
                         s["qualified_name"] == "rfc6_p1_sensitive_anchors.observe")
         self.assertEqual(observed["file"], "live.keel")
-        self.assertEqual(observed["line"], 38)
+        self.assertEqual(observed["line"], 40)
         masks = {t["type_name"]: t for t in doc["sensitive_types"]}
         self.assertEqual(masks[pkg + ".Record"]["sensitive_field_mask"], 2)
         self.assertEqual(masks[pkg + ".PrivateRecord"]["all_fields_sensitive"], True)

@@ -17,8 +17,7 @@ STAGE0_LIBRARIES = {
     "keel_frontend", "keel_sema", "keel_comptime", "keel_ir", "keel_ir_lower", "keel_driver",
 }
 PRODUCTION_LIBRARIES = {
-    "keel_common", "keel_ir_analysis", "keel_build", "keel_codegen", "keel_host_driver",
-    "keel_obs", "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub",
+    "keel_common", "keel_ir_analysis", "keel_codegen", "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub",
 }
 STAGE0_OBJECT = re.compile(
     r"^(?:lexer|parser|formatter|checker|bmeta|eval|lower|loader)\.cpp\.(?:o|obj)$",

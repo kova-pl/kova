@@ -78,7 +78,7 @@ fn escaped_quote() -> String {
 }
 
 fn capture(line: String) -> i64 {
-    print_str("CALL:" ++ line)
+    print_str("CALL:" + line)
     return byte_len(line)
 }
 
@@ -98,10 +98,10 @@ fn main() -> i64 {
         let paths = Vec[String].new()
         defer paths.destroy()
         let quoted = escaped_quote()
-        let fields = "{\"fields\":[42,true,null,{\"text\":" ++ quoted ++ "}]}"
-        let record = obs_agent_record("build\n", fields, paths) orelse { print_str("RECORD-FAILED\n"); return 5 }
-        print_str("QUOTE:" ++ quoted ++ "\n")
-        print_str("RECORD:" ++ record)
+        let fields = "{\"fields\":[42,true,null,{\"text\":" + quoted + "}]}"
+        let Some(record) = obs_agent_record("build\n", fields, paths) else { print_str("RECORD-FAILED\n"); return 5 }
+        print_str("QUOTE:" + quoted + "\n")
+        print_str("RECORD:" + record)
         print_str("ESCAPE-COMPLETE\n")
         return 0
     }
@@ -109,7 +109,7 @@ fn main() -> i64 {
         let paths = Vec[String].new()
         defer paths.destroy()
         let quoted = escaped_quote()
-        let fields = "{\"fields\":[42,true,null,{\"text\":" ++ quoted ++ "}]}"
+        let fields = "{\"fields\":[42,true,null,{\"text\":" + quoted + "}]}"
         let stream = obs_agent_stream(65536, 16, 16, 1000, 0)
         defer obs_agent_destroy(stream)
         assert_msg(obs_agent_emit(stream, "build\n", fields, paths, 0), "callback emit must succeed")

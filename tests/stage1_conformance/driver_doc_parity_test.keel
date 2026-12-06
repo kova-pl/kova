@@ -1,16 +1,17 @@
 package keelc_stage1
 
 // Independent harness: copy this file and stage1/{driver_doc,driver_fmt_lint,
-// driver_check,driver_cli,runtime_abi}.keel to a private directory, then run
+// driver_check,driver_cli,runtime_abi,build_manifest,build_options}.keel to a private directory, then run
 // `keelc check driver_doc_parity_test.keel` and `keelc run driver_doc_parity_test.keel`.
 import driver_doc
 import driver_check
 import driver_fmt_lint
 import runtime_abi
 import std.collections.{Vec}
-import std.os.{args}
-import std.text.{contains, starts_with}
-import std.json.{JsonBuilder, JsonCursor}
+import std.process.{Cmd}
+import std.mem.{ArenaMgr}
+import std.text.{contains, starts_with, ends_with}
+import std.json.{JsonBuilder, JsonCursor, json_get_raw}
 
 fn parity_ok[T](value: Result[T, String]) -> T {
     return value catch error { assert_msg(false, error); parity_ok(value) }
@@ -131,9 +132,9 @@ fn parity_doc_tests() {
     assert_msg(driver_prepare_doc_test(explicit) == explicit, "explicit main with comments preserved")
     let wrapped = driver_prepare_doc_test("// fn main() {}\nlet s = \"fn main() {}\"\n/* fn main() {} */\nassert_eq(1, 1)")
     assert_msg(starts_with(wrapped, "fn main() {\n"), "comments and strings do not suppress main generation")
-    let declarations = driver_prepare_doc_test("import std.io\n@deprecated(\n    \"old { text }\"\n)\nfn helper() -> i64 {\n    /* } */ let s = \"}\"\n    return 1\n}\n@pure fn other() -> i64 { return 2 }\nlet n = helper()\nassert_eq(n, 1)")
+    let declarations = driver_prepare_doc_test("import std.io\n@deprecated(\n    \"old { text }\"\n)\nfn helper() -> i64 {\n    /* } */ let s = \"}\"\n    return 1\n}\n@pure\nfn other() -> i64 { return 2 }\nlet n = helper()\nassert_eq(n, 1)")
     assert_msg(starts_with(declarations, "import std.io\n@deprecated(\n"), "multiline annotation remains with declaration")
-    assert_msg(contains(declarations, "@pure fn other() -> i64 { return 2 }\n\nfn main() {\nlet n"), "nested declarations and statements partitioned")
+    assert_msg(contains(declarations, "@pure\nfn other() -> i64 { return 2 }\n\nfn main() {\n    let n"), "nested declarations and statements partitioned")
     assert_msg(contains(driver_prepare_doc_test(""), "// empty doc-test"), "empty snippet has a main")
     let pass = driver_run_doc_tests(tests, |test: DriverDocTest, snippet: String| {
         assert_msg(test.mode != "ignore", "ignored tests never invoke runner")
@@ -193,31 +194,224 @@ fn parity_paths(root: String) {
     }
 }
 
-// Optional argv[1] exercises the actual compiler, including check-only mode.
+fn parity_site_symbol(mut json: JsonBuilder, file: String, name: String, kind: String, owner: String,
+    type_text: String, signature: String, line: i64, public: bool) {
+    json.begin_object()
+    json.field_str("file", file)
+    json.field_str("name", name)
+    json.field_str("kind", kind)
+    json.field_str("owner", owner)
+    json.field_str("type", type_text)
+    json.field_str("signature", signature)
+    json.field_i64("line", line)
+    json.field_i64("col", if line > 0 { 10 } else { 0 })
+    json.field_bool("is_pub", public)
+    json.end_object()
+}
+
+fn parity_site_snapshot() -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.begin_field_array("files")
+    for path in ["lib.keel", "a/api.keel", "b/api.keel", "index.keel"] {
+        json.begin_object()
+        json.field_str("path", path)
+        json.field_str("package", "site_demo")
+        if path == "lib.keel" {
+            json.begin_field_array("import_decls")
+            json.begin_object()
+            json.field_str("path", "b.api")
+            json.field_str("alias", "remote")
+            json.field_str("resolved_path", "b/api.keel")
+            json.end_object()
+            json.end_array()
+        }
+        json.end_object()
+    }
+    json.end_array()
+    json.begin_field_array("symbols")
+    parity_site_symbol(json, "lib.keel", "make", "function", "", "fn() -> Label", "fn make() -> Label", 10, true)
+    parity_site_symbol(json, "lib.keel", "fresh", "fn", "", "fn() -> Label", "fn fresh() -> Label", 11, true)
+    parity_site_symbol(json, "lib.keel", "State", "enum", "", "State", "enum State", 12, true)
+    parity_site_symbol(json, "lib.keel", "code", "field", "State.Done", "i64", "code: i64", 0, true)
+    parity_site_symbol(json, "lib.keel", "Hidden", "struct", "", "Hidden", "struct Hidden", 0, false)
+    parity_site_symbol(json, "a/api.keel", "Label", "struct", "", "Label", "struct Label", 0, true)
+    parity_site_symbol(json, "b/api.keel", "Label", "struct", "", "Label", "struct Label", 0, true)
+    parity_site_symbol(json, "index.keel", "finish", "fn", "", "fn() -> void", "fn finish() -> void", 0, true)
+    json.end_array()
+    json.end_object()
+    return json.finish()
+}
+
+fn parity_json(text: String, path: String) -> String {
+    let value = json_get_raw(text, path) catch { assert_msg(false, "invalid JSON at " + path); return "" }
+    return value ?? { assert_msg(false, "missing JSON at " + path); "" }
+}
+
+fn parity_site(root: String) {
+    let fs = unsafe { keel_fs_os_open(root) }
+    assert_msg(fs != 0, "site fixture filesystem")
+    defer { unsafe { keel_fs_os_destroy(fs) } }
+    assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "source/a") }, 0)
+    assert_eq(unsafe { keel_fs_os_mkdir_all(fs, "source/b") }, 0)
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/keel.mod",
+        "{name: \"site_demo\", version: \"0.4.2\"}") }, 0)
+    let source = "//! Package docs <safe>\n" +
+        "/// Create a [`remote.Label`]. See [`site_demo.b.api.Label`].\n" +
+        "@deprecated(\n    since: \"1.2.3\",\n    note: \"Say \\\"hello\\\"\",\n    replace_with: \"fresh\"\n)\n" +
+        "@pure\n@no_alloc\n" +
+        "pub fn make() -> Label { return fresh() }\n" +
+        "pub fn fresh() -> Label { return Label {} }\n" +
+        "pub enum State {\n    /// Ready to go.\n    Ready,\n    Done { code: i64 },\n}\n"
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/lib.keel", source) }, 0)
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/a/api.keel", "//! Left API\n") }, 0)
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/b/api.keel", "//! Right API\n") }, 0)
+    assert_eq(unsafe { keel_fs_os_write_atomic(fs, "source/index.keel", "//! Reserved index name\n") }, 0)
+
+    let messages = Vec[String].new()
+    let errors = Vec[String].new()
+    let calls = Vec[String].new()
+    defer messages.destroy(); defer errors.destroy(); defer calls.destroy()
+    let analyze = |file: String| -> Result[String, String] {
+        calls.push(file)
+        return Ok(parity_site_snapshot())
+    }
+    let write = |text: String| -> Result[void, String] { messages.push(text); return Ok(void) }
+    let err = |text: String| -> Result[void, String] { errors.push(text); return Ok(void) }
+    let mut argv = Vec[String].new()
+    defer argv.destroy()
+    for arg in ["keelc", "doc", root + "/source", "--format=json"] { argv.push(arg) }
+    assert_msg(driver_doc_cli(argv, "", analyze, write, err) == Some(0), "bdoc through CLI")
+    assert_eq(calls.len(), 1)
+    assert_msg(ends_with(calls.index_get(0), "/lib.keel"), "one analysis snapshot covers all imported pages")
+    assert_eq(messages.len(), 1)
+    let bdoc = messages.index_get(0)
+    assert_msg(parity_json(bdoc, "schema_major") == "1" && parity_json(bdoc, "schema_minor") == "0", "bdoc schema version")
+    assert_msg(parity_json(bdoc, "kind") == "\"bdoc\"" && parity_json(bdoc, "payload.package") == "\"site_demo\"", "package bdoc envelope")
+    assert_msg(contains(parity_json(bdoc, "payload.package_doc"), "Left API"), "package docs follow sorted modules")
+    assert_msg(parity_json(bdoc, "payload.modules.0.slug") == "\"a-api\"" &&
+        parity_json(bdoc, "payload.modules.1.slug") == "\"b-api\"" &&
+        parity_json(bdoc, "payload.modules.2.slug") == "\"index-2\"", "stable unique module slugs")
+    let prefix = "payload.modules.3.symbols."
+    assert_msg(parity_json(bdoc, prefix + "0.kind") == "\"function\"" &&
+        parity_json(bdoc, prefix + "0.type") == "\"fn() -> Label\"" &&
+        parity_json(bdoc, prefix + "0.line") == "10" && parity_json(bdoc, prefix + "0.col") == "10", "signature metadata")
+    assert_msg(parity_json(bdoc, prefix + "0.effect_mask") == "6" &&
+        contains(parity_json(bdoc, prefix + "0.effects"), "\"pure\""), "effects recovered from standalone annotation lines")
+    assert_msg(parity_json(bdoc, prefix + "0.deprecated.since") == "\"1.2.3\"" &&
+        parity_json(bdoc, prefix + "0.deprecated.replace_with") == "\"fresh\"" &&
+        contains(parity_json(bdoc, prefix + "0.deprecated.note"), "hello") &&
+        parity_json(bdoc, prefix + "1.deprecated") == "null", "deprecation fields belong to one declaration")
+    assert_msg(parity_json(bdoc, prefix + "2.members.0.name") == "\"Ready\"" &&
+        parity_json(bdoc, prefix + "2.members.1.members.0.name") == "\"code\"" &&
+        !contains(bdoc, "Hidden"), "variant and field hierarchy with private top-level filtering")
+    argv.push("--out=" + root + "/json/doc.bdoc")
+    assert_msg(driver_doc_cli(argv, "", analyze, write, err) == Some(0), "bdoc file output")
+    assert_msg(parity_ok(driver_tool_read(root + "/json/doc.bdoc")) == bdoc, "JSON stdout equals file bytes")
+
+    let _removed = argv.pop()
+    argv.index_set(3, "--format=html")
+    argv.push("--out"); argv.push(root + "/html")
+    assert_msg(driver_doc_cli(argv, "", analyze, write, err) == Some(0), "HTML site output")
+    let index = parity_ok(driver_tool_read(root + "/html/index.html"))
+    let lib = parity_ok(driver_tool_read(root + "/html/lib.html"))
+    let right = parity_ok(driver_tool_read(root + "/html/b-api.html"))
+    let search = parity_ok(driver_tool_read(root + "/html/search-index.json"))
+    assert_msg(contains(index, "id=\"search\"") && contains(index, "index-2.html") &&
+        contains(index, "&lt;safe&gt;"), "index navigation and escaped docs")
+    assert_msg(contains(lib, "class=\"effect\">@pure") && contains(lib, "class=\"deprecated\"") &&
+        contains(lib, "Say &quot;hello&quot;"), "HTML effects and deprecation markup")
+    assert_msg(contains(lib, "href=\"b-api.html#struct.Label\">Label</a>") &&
+        contains(lib, "href=\"b-api.html#struct.Label\"><code>remote.Label</code></a>") &&
+        contains(lib, "href=\"b-api.html#struct.Label\"><code>site_demo.b.api.Label</code></a>") &&
+        !contains(lib, "a-api.html#struct.Label"), "import disambiguates signature and qualified doc links")
+    assert_msg(contains(right, "id=\"struct.Label\"") &&
+        contains(search, "\"b-api.html#struct.Label\"") && contains(search, "\"lib.html#field.Done.code\"") &&
+        contains(lib, "id=\"field.Done.code\""), "search URLs point to emitted declaration anchors")
+    assert_msg(contains(parity_ok(driver_tool_read(root + "/html/search.js")), "search-index.json") &&
+        contains(parity_ok(driver_tool_read(root + "/html/style.css")), ".signature"), "site assets shipped")
+
+    argv.index_set(3, "--format=markdown")
+    argv.index_set(5, root + "/markdown")
+    assert_msg(driver_doc_cli(argv, "", analyze, write, err) == Some(0), "Markdown site output")
+    let markdown = parity_ok(driver_tool_read(root + "/markdown/lib.md"))
+    assert_msg(contains(markdown, "**Deprecated since 1.2.3.**") && contains(markdown, "@pure\n") &&
+        contains(markdown, "[`remote.Label`](b-api.md#struct.Label)"), "Markdown effects, metadata and link targets")
+    assert_msg(contains(parity_ok(driver_tool_read(root + "/markdown/INDEX.md")), "[lib](lib.md)"), "Markdown package index")
+    argv.index_set(5, root + "/combined.md")
+    assert_msg(driver_doc_cli(argv, "", analyze, write, err) == Some(0), "Markdown aggregate file")
+    let aggregate = parity_ok(driver_tool_read(root + "/combined.md"))
+    assert_msg(contains(aggregate, "](#module-b-api-struct.Label)") && contains(aggregate, "id=\"module-b-api-struct.Label\""),
+        "aggregate links stay on the page")
+    assert_eq(errors.len(), 0)
+    for path in ["html/index.html", "html/a-api.html", "html/b-api.html", "html/index-2.html", "html/lib.html",
+        "html/search-index.json", "html/style.css", "html/search.js", "html", "markdown/INDEX.md",
+        "markdown/a-api.md", "markdown/b-api.md", "markdown/index-2.md", "markdown/lib.md", "markdown",
+        "json/doc.bdoc", "json", "combined.md", "source/lib.keel", "source/index.keel", "source/a/api.keel",
+        "source/b/api.keel", "source/a", "source/b", "source/keel.mod", "source"] {
+        assert_eq(unsafe { keel_fs_os_remove(fs, path) }, 0)
+    }
+}
+
+// Optional argv[1] exercises the live analyzer and snippet compiler.
 fn parity_live(root: String, compiler: String) {
     let fs = unsafe { keel_fs_os_open(root) }; assert_msg(fs != 0, "live fixture filesystem")
     defer { unsafe { keel_fs_os_destroy(fs) } }
-    let source = "/// ```keel\n/// fn helper() -> i64 {\n/// return 2\n/// }\n/// assert_eq(helper(), 2)\n/// ```\n" +
+    let source = "/// ```keel\n/// import std.os.{cwd}\n/// import std.text.{contains}\n" +
+        "/// fn helper() -> i64 {\n/// return 2\n/// }\n/// assert_eq(helper(), 2)\n" +
+        "/// let dir = cwd() catch { \"\" }\n/// assert_msg(contains(dir, \"keel-doc-\"), dir)\n/// ```\n" +
         "/// ```keel,no_run\n/// fn main() -> i64 { return 9 }\n/// ```\n" +
         "/// ```keel,compile_fail\n/// let n: i64 = \"bad\"\n/// ```\n" +
-        "/// ```ignore\n/// invalid source\n/// ```\npub fn api() {}\n"
+        "/// ```ignore\n/// invalid source\n/// ```\n" +
+        "@deprecated(since: \"2.0\", replace_with: \"fresh\")\n" +
+        "@pure\n@no_alloc\n@no_suspend\npub fn api() -> i64 { return 42 }\npub fn fresh() -> i64 { return 42 }\n"
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "live.keel", source) }, 0)
     defer { let _removed = unsafe { keel_fs_os_remove(fs, "live.keel") } }
-    let inputs = Vec[String].new(); defer inputs.destroy(); inputs.push(root + "/live.keel")
-    let report = driver_test_doc_paths(inputs, compiler)
-    assert_msg(report.status == 0, report.output); assert_eq(report.passed, 3); assert_eq(report.ignored, 1)
+    let output = Vec[String].new(); defer output.destroy()
+    let errors = Vec[String].new(); defer errors.destroy()
+    let argv = Vec[String].new(); defer argv.destroy()
+    let out = |text: String| -> Result[void, String] { output.push(text); return Ok(void) }
+    let err = |text: String| -> Result[void, String] { errors.push(text); return Ok(void) }
+    let analyze = |path: String| -> Result[String, String] {
+        let arguments = Vec[String].new(); defer arguments.destroy()
+        for arg in ["check", path, "--emit-sema-json"] { arguments.push(arg) }
+        let command = Cmd.new(compiler) catch { return Err("cannot start analyzer") }
+        let child = command.args(arguments).timeout_ms(60000).output() catch { return Err("cannot start analyzer") }
+        defer child.destroy()
+        let snapshot = child.stdout_str() catch { return Err("snapshot is not UTF-8") }
+        return Ok(snapshot)
+    }
+    for arg in ["keelc", "test", "--doc", root + "/live.keel"] { argv.push(arg) }
+    assert_msg(driver_doc_cli(argv, compiler, analyze, out, err) == Some(0), "test --doc through CLI")
+    assert_eq(output.len(), 1)
+    assert_msg(contains(output.index_get(0), "3 passed; 0 failed; 1 ignored"), output.index_get(0))
+    output.clear(); argv.clear()
+    for arg in ["keelc", "doc", root + "/live.keel", "--json"] { argv.push(arg) }
+    assert_msg(driver_doc_cli(argv, compiler, analyze, out, err) == Some(0), "doc uses live semantic snapshot")
+    assert_eq(output.len(), 1)
+    let bdoc = output.index_get(0)
+    assert_msg(parity_json(bdoc, "payload.symbols.0.effect_mask") == "7" &&
+        parity_json(bdoc, "payload.symbols.0.deprecated.since") == "\"2.0\"", "live effects and deprecation")
+    assert_eq(errors.len(), 0)
     let parent = unsafe { keel_fs_os_open(path_dirname(root)) }; assert_msg(parent != 0, "parent capability")
     defer { unsafe { keel_fs_os_destroy(parent) } }
     let remaining = unsafe { keel_fs_os_read_dir(parent, path_basename(root)) }
     assert_msg(remaining == "live.keel\n", "temporary snippets and directories released: [" + remaining + "]")
 }
 
-fn main() -> i64 {
+fn parity_suite() -> i64 {
     let root = unsafe { keel_make_temp_dir("keel-doc-parity.") }
     assert_msg(root != "", "private fixture directory")
     defer { let _removed = unsafe { keel_remove_dir(root) } }
     let root = unsafe { keel_path_realpath(root) }
-    parity_modules(root); parity_rendering(root); parity_doc_tests(); parity_paths(root)
-    let argv = args(); defer argv.destroy(); if argv.len() > 1 { parity_live(root, argv.index_get(1)) }
+    parity_modules(root); parity_rendering(root); parity_doc_tests(); parity_paths(root); parity_site(root)
+    if unsafe { keel_argc() } > 1 { parity_live(root, unsafe { keel_argv(1) }) }
     return 0
+}
+
+fn main() -> i64 {
+    let arena = ArenaMgr.create(16777216)
+    defer arena.destroy()
+    with (mem: arena) { return parity_suite() }
 }

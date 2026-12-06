@@ -146,10 +146,10 @@ fn main() -> i64 {
     let b = Channel.create(1)
     defer b.destroy()
 
-    a.send(11) catch |_| { assert_eq(0, 1) }
+    a.send(11) catch { assert_eq(0, 1) }
     let first = select {
-        recv(a) => |v| { v catch |_| { -1 } },
-        recv(b) => |v| { v catch |_| { -2 } },
+        v = recv(a) => { v catch { -1 } },
+        v = recv(b) => { v catch { -2 } },
         send(b, 33) => 3,
         tick(0) => 4,
         canceled => 5,
@@ -161,17 +161,17 @@ fn main() -> i64 {
         tick(0) => 2,
     }
     assert_eq(sent, 1)
-    assert_eq(b.recv() catch |_| { -1 }, 44)
+    assert_eq(b.recv() catch { -1 }, 44)
 
     let ticked = select {
-        recv(a) => |v| { v catch |_| { -1 } },
+        v = recv(a) => { v catch { -1 } },
         tick(0) => 2,
     }
     assert_eq(ticked, 2)
 
     a.close()
     let closed = select {
-        recv(a) => |v| { match v { Err(SyncErr.Closed) => 1, _ => 0 } },
+        v = recv(a) => { match v { Err(SyncErr.Closed) => 1, _ => 0 } },
         tick(0) => 2,
     }
     assert_eq(closed, 1)
@@ -205,7 +205,7 @@ fn step(acc: i64, value: i64, i: i64) -> i64 {
 fn contextual(limit: i64, seed: i64) -> i64 {
     let mut acc = seed
     for i in 0..limit {
-        let value = context.get(KEY) orelse { return -1 }
+        let Some(value) = context.get(KEY) else { return -1 }
         acc = step(acc, value, i)
     }
     return acc
@@ -216,7 +216,7 @@ fn trap_first(limit: i64, shift: i64) -> i64 {
     let mut acc = 1
     for i in 0..limit {
         let next = acc << shift
-        let value = context.get(KEY) orelse { return -1 }
+        let Some(value) = context.get(KEY) else { return -1 }
         acc = next ^ value
     }
     return acc
@@ -311,7 +311,7 @@ fn result_from_callback(code: i64, callback: fn(i64) -> Result[i64, Fault]) -> R
 }
 
 fn main() -> i64 {
-    let value = result_forward(-9223372036854775807) catch |_| { 0 }
+    let value = result_forward(-9223372036854775807) catch { 0 }
     assert_eq(value, -9223372036854775807)
     let missing = result_forward(1)
     assert_eq(match missing { Err(Fault.Missing) => 1, _ => 0 }, 1)

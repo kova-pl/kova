@@ -1,18 +1,27 @@
 package keelc_stage1
 
-// Copy this file and stage1/driver_*.keel + runtime_abi.keel to an isolated
-// directory. Build with the pure Stage-1 compiler and --self-link, with
+// Copy this file and the Stage-1 modules to an isolated directory. Remove the
+// CLI main from keelc_s1.keel. Build with the pure Stage-1 compiler and --self-link, with
 // KEEL_BACKEND_RSP=<build>/keel_backend_libs.rsp. Run the executable with no
 // arguments for the black-box contract, or <compiler> <formatter-worker> for
 // live compile/run/test, semantic lint/doc and doc-tests. The formatter worker
 // uses the same protocol as driver_tools_test.keel. Every assertion observes a
 // child process's status, streams or files; parser internals are not inspected.
 import driver_main
+import keelc_s1
 import runtime_abi
 import std.collections.{Vec}
-import std.os.{args, run_process, ProcessOutput}
+import std.process.{Cmd, CmdOutput}
 import std.json.{JsonBuilder, json_get_raw}
 import std.text.{contains, byte_len, byte_slice, starts_with}
+
+fn main_test_capture_command(program: String, arguments: Vec[String], max_bytes: i64, timeout_ms: i64) -> Result[CmdOutput, String] {
+    let command = Cmd.new(program) catch { return Err("missing executable") }
+    let output = command.args(arguments).max_output_bytes(max_bytes).timeout_ms(timeout_ms).output() catch {
+        return Err("cannot capture child process")
+    }
+    return Ok(output)
+}
 
 fn main_test_ok[T](result: Result[T, String]) -> T {
     return result catch error { assert_msg(false, error); main_test_ok(result) }
@@ -41,14 +50,14 @@ fn main_test_interface(file: String) -> Result[DriverCInterface, String] {
 }
 
 fn main_test_capture(compiler: String, arguments: Vec[String]) -> Result[String, String] {
-    let output = run_process(compiler, arguments, 4194304, 120000000000) catch { return Err("cannot start compiler") }
+    let output = main_test_capture_command(compiler, arguments, 4194304, 120000) catch { return Err("cannot start compiler") }
     defer output.destroy()
     if output.timed_out || output.signaled { return Err("compiler terminated") }
-    let text = output.stdout.to_str() catch { return Err("non-UTF-8 compiler output") }; return Ok(text)
+    let text = output.stdout_str() catch { return Err("non-UTF-8 compiler output") }; return Ok(text)
 }
 
 fn main_test_compile(plan: DriverCommandPlan, project: i64, index: i64, compiler: String) -> i64 {
-    let input = unsafe { keel_host_project_input(project, index) }
+    let input = unsafe { host_project_input(project, index) }
     if compiler == "-" {
         println("compile:" + plan.command)
         for argument in plan.program_args { println("arg:" + argument) }
@@ -66,10 +75,10 @@ fn main_test_compile(plan: DriverCommandPlan, project: i64, index: i64, compiler
         else { arguments.push(option.name + "=" + option.value) }
     }
     if plan.command == "run" { arguments.push("--"); for argument in plan.program_args { arguments.push(argument) } }
-    let output = run_process(compiler, arguments, 4194304, 120000000000) catch { return 2 }
+    let output = main_test_capture_command(compiler, arguments, 4194304, 120000) catch { return 2 }
     defer output.destroy(); if output.timed_out || output.signaled { return 2 }
-    print_str(output.stdout.to_str() catch { return 2 })
-    let errors = output.stderr.to_str() catch { return 2 }
+    print_str(output.stdout_str() catch { return 2 })
+    let errors = output.stderr_str() catch { return 2 }
     if errors != "" { unsafe { keel_eprintln(byte_slice(errors, 0, byte_len(errors) - 1)) } }
     return output.exit_code
 }
@@ -87,9 +96,9 @@ fn main_test_driver(argv: Vec[String]) -> i64 {
             if compiler == "-" { println("special:" + plan.command); return 0 }
             let arguments = Vec[String].new(); defer arguments.destroy(); arguments.push(plan.command)
             for argument in plan.program_args { arguments.push(argument) }
-            let output = run_process(compiler, arguments, 4194304, 120000000000) catch { return 2 }
+            let output = main_test_capture_command(compiler, arguments, 4194304, 120000) catch { return 2 }
             defer output.destroy(); if output.timed_out || output.signaled { return 2 }
-            print_str(output.stdout.to_str() catch { return 2 }); return output.exit_code
+            print_str(output.stdout_str() catch { return 2 }); return output.exit_code
         },
         format: |source: String| {
             if worker == "-" {
@@ -125,11 +134,11 @@ fn main_test_driver(argv: Vec[String]) -> i64 {
 
 struct MainTestDriver { executable: String, compiler: String, worker: String, }
 
-fn main_test_call(driver: MainTestDriver, input: String, operands: []String) -> ProcessOutput {
+fn main_test_call(driver: MainTestDriver, input: String, operands: []String) -> CmdOutput {
     let arguments = Vec[String].new(); defer arguments.destroy()
     arguments.push("--driver"); arguments.push(driver.compiler); arguments.push(driver.worker); arguments.push(input)
     for operand in operands { arguments.push(operand) }
-    let output = run_process(driver.executable, arguments, 4194304, 240000000000) catch {
+    let output = main_test_capture_command(driver.executable, arguments, 4194304, 240000) catch {
         assert_msg(false, "start black-box driver"); return main_test_call(driver, input, operands)
     }
     assert_msg(!output.timed_out && !output.signaled, "driver completed normally")
@@ -138,8 +147,8 @@ fn main_test_call(driver: MainTestDriver, input: String, operands: []String) -> 
 
 fn main_test_expect(driver: MainTestDriver, input: String, operands: []String, status: i64, out: String, err: String) {
     let result = main_test_call(driver, input, operands); defer result.destroy()
-    let stdout = result.stdout.to_str() catch { assert_msg(false, "stdout UTF-8"); return }
-    let stderr = result.stderr.to_str() catch { assert_msg(false, "stderr UTF-8"); return }
+    let stdout = result.stdout_str() catch { assert_msg(false, "stdout UTF-8"); return }
+    let stderr = result.stderr_str() catch { assert_msg(false, "stderr UTF-8"); return }
     assert_msg(result.exit_code == status, f"exit {result.exit_code}, expected {status}: {stdout}{stderr}")
     assert_msg(if out == "" { stdout == "" } else { contains(stdout, out) }, "stdout contract: " + stdout)
     assert_msg(if err == "" { stderr == "" } else { contains(stderr, err) }, "stderr contract: " + stderr)
@@ -147,24 +156,24 @@ fn main_test_expect(driver: MainTestDriver, input: String, operands: []String, s
 
 fn main_test_help_and_errors(driver: MainTestDriver, file: String) {
     main_test_expect(driver, "", [], 2, "", "CLI0001")
-    for command in ["help", "--help", "-h"] { main_test_expect(driver, "", [command], 0, "Usage: keelc", "") }
+    for command in ["help", "--help", "-h"] { main_test_expect(driver, "", [command], 0, "Usage: kova", "") }
     main_test_expect(driver, "", ["--version"], 0, "0.4.2-decpp", "")
-    main_test_expect(driver, "", ["help", "build"], 0, "Usage: keelc", "")
+    main_test_expect(driver, "", ["help", "build"], 0, "Usage: kova", "")
     main_test_expect(driver, "", ["help", "unknown"], 2, "", "unexpected argument")
     main_test_expect(driver, "", ["--version", "extra"], 2, "", "unexpected argument")
     for command in ["check", "build", "run", "test", "fmt", "lint", "doc", "emit-header", "lsp"] {
-        main_test_expect(driver, "", [command, "--help"], 0, "Usage: keelc", "")
+        main_test_expect(driver, "", [command, "--help"], 0, "Usage: kova", "")
         main_test_expect(driver, "", [command, "--unknown"], 2, "", "CLI0001")
         main_test_expect(driver, "", [command, "--help=false"], 2, "", "CLI0001")
     }
-    main_test_expect(driver, "", ["unknown"], 2, "", "unknown command: unknown")
+    main_test_expect(driver, "", ["unknown"], 127, "", "unknown subcommand 'unknown'")
     main_test_expect(driver, "", ["build", "-o"], 2, "", "missing value")
     main_test_expect(driver, "", ["build", "--opt=1"], 2, "", "optimization")
     main_test_expect(driver, "", ["build", "a.keel", "b.keel"], 2, "", "one source")
     main_test_expect(driver, "", ["build", "--analysis-filter=x"], 2, "", "requires --emit-analysis")
     main_test_expect(driver, "", ["run", "--probe=x", "--release"], 2, "", "requires -O0")
-    main_test_expect(driver, "", ["test", "--seed=18446744073709551616"], 2, "", "invalid value")
-    main_test_expect(driver, "", ["test", "--seed=-1"], 2, "", "invalid value")
+    main_test_expect(driver, "", ["test", "--seed=18446744073709551616"], 2, "", "invalid test argument")
+    main_test_expect(driver, "", ["test", "--seed=-1"], 2, "", "invalid test argument")
     main_test_expect(driver, "", ["fmt"], 2, "", "fmt requires")
     main_test_expect(driver, "", ["fmt", file, "--stdin"], 2, "", "cannot be combined")
     main_test_expect(driver, "", ["fmt", "--stdin=true"], 2, "", "unknown option")
@@ -174,7 +183,7 @@ fn main_test_help_and_errors(driver: MainTestDriver, file: String) {
     main_test_expect(driver, "", ["emit-header", file], 2, "", "requires a source")
     main_test_expect(driver, "", ["check", "--json", "--unknown"], 2, "\"code\":\"CLI0001\"", "")
     let json = main_test_call(driver, "", ["check", "--json", "--unknown"]); defer json.destroy()
-    assert_msg((json_get_raw(json.stdout.to_str() catch { assert_msg(false, "JSON stdout"); return }, "diagnostics.0.argument") catch { assert_msg(false, "JSON diagnostic"); return }) == Some("3"), "JSON argument index")
+    assert_msg((json_get_raw(json.stdout_str() catch { assert_msg(false, "JSON stdout"); return }, "diagnostics.0.argument") catch { assert_msg(false, "JSON diagnostic"); return }) == Some("3"), "JSON argument index")
     main_test_expect(driver, "!write-failure", ["--help"], 2, "", "")
 }
 
@@ -188,7 +197,7 @@ fn main_test_tools(driver: MainTestDriver, root: String) {
     main_test_expect(driver, "fn main(){}", ["fmt", "--stdin"], 0, "fn main() {}\n", "")
     main_test_expect(driver, "fn main(){}", ["fmt", "--stdin", "--check"], 1, "", "")
     main_test_expect(driver, "!read-failure", ["fmt", "--stdin"], 2, "", "test read failed")
-    main_test_expect(driver, "", ["fmt", root + "/missing.keel"], 2, "", "does not exist")
+    main_test_expect(driver, "", ["fmt", root + "/missing.keel"], 2, "", "cannot read")
     main_test_expect(driver, "bad", ["fmt", "--stdin"], 2, "", "invalid source")
     main_test_expect(driver, "", ["lint", file], 0, "", "W0102")
     main_test_expect(driver, "", ["lint", file, "--deny-warnings"], 1, "", "W0102")
@@ -206,7 +215,7 @@ fn main_test_tools(driver: MainTestDriver, root: String) {
     assert_msg(contains(main_test_ok(driver_tool_read(header)), "int64_t twice(int64_t value);"), "C99 header generated through module")
     let cc_args = Vec[String].new(); defer cc_args.destroy()
     for argument in ["-std=c99", "-pedantic-errors", "-fsyntax-only", "-x", "c", header] { cc_args.push(argument) }
-    let cc = run_process("cc", cc_args, 1048576, 60000000000) catch { assert_msg(false, "C99 header check starts"); return }
+    let cc = main_test_capture_command("cc", cc_args, 1048576, 60000) catch { assert_msg(false, "C99 header check starts"); return }
     defer cc.destroy(); assert_msg(cc.exit_code == 0 && !cc.timed_out && !cc.signaled, "generated C99 header compiles")
     main_test_expect(driver, "", ["emit-header", file, "-o", root + "/absent/api.h"], 2, "", "E0000")
     main_test_expect(driver, "", ["emit-header", root + "/missing.keel", "-o", header], 1, "", "E0000")
@@ -218,7 +227,7 @@ fn main_test_lsp(driver: MainTestDriver) {
     let exit = main_test_ok(lsp_encode_frame("{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}"))
     main_test_expect(driver, initialize + shutdown + exit, ["lsp"], 0, "Content-Length:", "")
     let reply = main_test_call(driver, initialize + shutdown + exit, ["lsp"]); defer reply.destroy()
-    let wire = reply.stdout.to_str() catch { assert_msg(false, "LSP UTF-8"); return }
+    let wire = reply.stdout_str() catch { assert_msg(false, "LSP UTF-8"); return }
     let Some(frame) = main_test_ok(lsp_decode_frame(wire)) else { assert_msg(false, "LSP framed reply"); return }
     assert_msg(!contains(wire, "Usage:") && starts_with(frame.body, "{\"jsonrpc\":"), "LSP stdout contains only protocol frames")
     main_test_expect(driver, exit, ["lsp"], 1, "", "")
@@ -230,7 +239,7 @@ fn main_test_lsp(driver: MainTestDriver) {
 
 fn main_test_dispatch(driver: MainTestDriver, root: String) {
     let project = root + "/project-help"
-    assert_eq(unsafe { keel_host_create_output_directory(project + "/keel.mod") }, 0)
+    assert_eq(unsafe { host_create_output_directory(project + "/keel.mod") }, 0)
     main_test_ok(driver_tool_write(project + "/keel.mod", "{name: \"help_project\", version: \"0.1.0\"}\n"))
     main_test_ok(driver_tool_write(project + "/build.keel",
         "pub fn build(mut b: Build) -> void { let enabled = b.option[bool](\"native\", \"Build native implementation\", false) }\n"))
@@ -248,7 +257,7 @@ fn main_test_dispatch(driver: MainTestDriver, root: String) {
     main_test_expect(driver, "", ["run", file, "--", "--help", "", "two words"], 0, "arg:--help\narg:\narg:two words\n", "")
     main_test_ok(driver_tool_write(file, "fn main() {} // exit=23\n"))
     main_test_expect(driver, "", ["run", file], 23, "compile:run", "")
-    let dir = root + "/many"; assert_eq(unsafe { keel_host_create_output_directory(dir + "/a.keel") }, 0)
+    let dir = root + "/many"; assert_eq(unsafe { host_create_output_directory(dir + "/a.keel") }, 0)
     main_test_ok(driver_tool_write(dir + "/a.keel", "fn main() {} // fail\n"))
     main_test_ok(driver_tool_write(dir + "/z.keel", "fn main() {}\n"))
     main_test_expect(driver, "", ["check", dir], 1, "compile:check\ncompile:check", "")
@@ -264,9 +273,9 @@ fn main_test_live(driver: MainTestDriver, root: String) {
     main_test_expect(driver, "", ["run", file], 0, "42\n", "")
     main_test_expect(driver, "", ["build", file, "--self-link", "-o", root + "/live"], 0, "", "")
     let no_args = Vec[String].new(); defer no_args.destroy()
-    let executable = run_process(root + "/live", no_args, 1048576, 60000000000) catch { assert_msg(false, "built executable"); return }
+    let executable = main_test_capture_command(root + "/live", no_args, 1048576, 60000) catch { assert_msg(false, "built executable"); return }
     defer executable.destroy(); assert_eq(executable.exit_code, 0)
-    assert_msg((executable.stdout.to_str() catch { assert_msg(false, "binary stdout"); return }) == "42\n", "built binary runs")
+    assert_msg((executable.stdout_str() catch { assert_msg(false, "binary stdout"); return }) == "42\n", "built binary runs")
     main_test_expect(driver, "", ["fmt", file, "--check"], 1, "live.keel", "")
     main_test_expect(driver, "", ["fmt", file], 0, "", "")
     main_test_expect(driver, "", ["fmt", file, "--check"], 0, "", "")
@@ -288,7 +297,9 @@ fn main_test_live(driver: MainTestDriver, root: String) {
 }
 
 fn main() -> i64 {
-    let argv = args(); defer argv.destroy()
+    let argv = Vec[String].new(); defer argv.destroy()
+    let argc = unsafe { keel_argc() }
+    for index in 0..argc { argv.push(unsafe { keel_argv(index) }) }
     if argv.len() >= 5 && argv.index_get(1) == "--driver" { return main_test_driver(argv) }
     let temporary = unsafe { keel_make_temp_dir("keel-driver-main.") }; assert_msg(temporary != "", "private fixtures")
     let root = unsafe { keel_path_realpath(temporary) }

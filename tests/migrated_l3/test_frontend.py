@@ -209,7 +209,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
             "fn run() -> i64 {\n"
             "    let x = foo()\n"
             "      .bar()\n"
-            "      orelse 42\n"
+            "      ?? 42\n"
             "    return x\n"
             "}\n"
         )
@@ -223,7 +223,7 @@ fn member(error: AnyError) -> AnyError { error.context("detail") }
         self.assertEqual(result.stdout.count("\n  ("), 1)
         # The let initializer is one expression and the return is a separate
         # statement: the two ASI boundaries are observable as this nesting.
-        self.assertIn("(let x (bin orelse (call (field .bar (call (ident foo)))) (int 42)))", result.stdout)
+        self.assertIn("(let x (bin ?? (call (field .bar (call (ident foo)))) (int 42)))", result.stdout)
         self.assertIn("(return (ident x))", result.stdout)
 
     def test_pratt_precedence_via_ast(self) -> None:
@@ -342,28 +342,24 @@ fn receive(channel: i64) -> i64 {
         self.assertIn("    let x = a == b // trailing comment", formatted)
         self.assertEqual(self.fmt(formatted), formatted)
 
-    def test_formatter_colon_colon_spacing(self) -> None:
-        # test_formatter_colon_colon_spacing: compact `::` for static and
-        # generic-static calls, idempotent, and both calls stay in two functions.
+    def test_formatter_static_member_spacing(self) -> None:
+        # Static and generic-static calls use a compact member separator.
         source = (
             "fn decode[T](raw:String)->i64{\n"
-            "return T::from_json(raw)\n"
+            "return T . from_json(raw)\n"
             "}\n"
             "fn make()->i64{\n"
-            "return Vec[i64]::new()\n"
+            "return Vec[i64] . new()\n"
             "}\n"
         )
         formatted = self.fmt(source)
-        self.assertIn("return T::from_json(raw)", formatted)
-        self.assertIn("return Vec[i64]::new()", formatted)
+        self.assertIn("return T.from_json(raw)", formatted)
+        self.assertIn("return Vec[i64].new()", formatted)
         self.assertEqual(self.fmt(formatted), formatted)
         path = self.source("qualified.keel", formatted)
         result = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"])
-        # Stage-1's syntax-only AST does not implement `::`; the semantic path
-        # still resolves the typed static call.  Keep both outputs distinct.
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("(fn decode -> i64", result.stdout)
-        self.assertIn("error[E0101]: expected an expression", result.stderr)
         sema = self.invoke(["check", str(path), "--emit-sema-json"])
         sema_document = json.loads(sema.stdout)
         self.assertTrue(
@@ -385,31 +381,22 @@ fn receive(channel: i64) -> i64 {
             "    fn from_json(raw: String) -> Self { return 15 }\n"
             "}\n"
             "fn render[T: FromJson](raw: String) -> String {\n"
-            "    return f\"{User::make():x}|{T::from_json(raw):X}\"\n"
+            "    return f\"{User.make():x}|{T.from_json(raw):X}\"\n"
             "}\n"
             "fn main() {\n"
             "    println(render[i64](\"255\"))\n"
             "}\n"
         )
         formatted = self.fmt(source)
-        self.assertIn('f"{User::make():x}|{T::from_json(raw):X}"', formatted)
+        self.assertIn('f"{User.make():x}|{T.from_json(raw):X}"', formatted)
         self.assertEqual(self.fmt(formatted), formatted)
         path = self.source("template_qualified.keel", formatted)
         syntax_status, syntax_document = self.check_json(formatted, "--syntax-only")
         semantic = self.invoke(["check", str(path), "--format=json"])
-        # The Stage-1 semantic path accepts the whole source and reports no
-        # interpolation error; syntax-only currently recovers on the hole.
         self.assertEqual(semantic.returncode, 0, semantic.stderr)
         self.assertEqual(json.loads(semantic.stdout)["error_count"], 0)
-        self.assertNotEqual(syntax_status, 0)
-        self.assertEqual(
-            [(item["code"], item["message"]) for item in syntax_document["diagnostics"]],
-            [
-                ("E0101", "expected `}` after interpolation"),
-                ("E0101", "expected the end of the template"),
-                ("E0101", "expected `}` after block"),
-            ],
-        )
+        self.assertEqual(syntax_status, 0, syntax_document)
+        self.assertEqual(syntax_document["diagnostics"], [])
         metadata = self.invoke(["check", str(path), "--emit-sema-json"])
         sema_document = json.loads(metadata.stdout)
         render = next(
@@ -486,13 +473,13 @@ fn receive(channel: i64) -> i64 {
         source = (
             "\nstruct Fixed[T,const N: usize]{items:[N] T}\n"
             "fn read(ch:Channel)->i64{\n"
-            "return select{recv(ch)=>| value |{value catch | _ |0},tick(0)=>1,}\n"
+            "return select{value=recv(ch)=>{value catch {0}},tick(0)=>1,}\n"
             "}\n"
         )
         formatted = self.fmt(source)
         self.assertIn("items: [N]T", formatted)
-        self.assertIn("recv(ch) => |value|", formatted)
-        self.assertIn("catch |_| 0", formatted)
+        self.assertIn("value = recv(ch) =>", formatted)
+        self.assertIn("catch { 0 }", formatted)
         self.assertEqual(self.fmt(formatted), formatted)
 
     def test_formatter_multiline_import_sort(self) -> None:
@@ -566,9 +553,9 @@ fn receive(channel: i64) -> i64 {
         # Stage-1 emits only the first retired annotation in a combined file; use
         # isolated declarations to retain each migration code.
         for declaration, code, message in (
-            ("@value struct A {}\n", "E0700", "`@value` is retired; structs and enums are pure values by default"),
-            ("@context_value struct B {}\n", "E0702", "`@context_value` is retired; use `Key[T]`"),
-            ("@may_suspend fn suspend() {}\n", "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension"),
+            ("@value\nstruct A {}\n", "E0700", "`@value` is retired; structs and enums are pure values by default"),
+            ("@context_value\nstruct B {}\n", "E0702", "`@context_value` is retired; use `Key[T]`"),
+            ("@may_suspend\nfn suspend() {}\n", "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension"),
         ):
             status, document = self.check_json(declaration)
             self.assertNotEqual(status, 0)

@@ -494,7 +494,7 @@ pub fn build_batch(items: i64) -> String {
     let mut text = ""
     let mut i = 0
     while i < items {
-        text = text ++ "x"
+        text = text + "x"
         i = i + 1
     }
     return text
@@ -768,15 +768,16 @@ def check_evidence_cli(compiler, work):
 
 extern "c" fn keel_write_file(path: String, content: String) -> i64
 
-test "large evidence" {
+@test("large evidence")
+fn large_evidence() -> void {
     let path = match env_get("KEEL_TEST_EVIDENCE_OUT") { Some(value) => value, None => "" }
     let mut payload = "x"
     let mut power = 0
     while power < 20 {
-        payload = payload ++ payload
+        payload = payload + payload
         power += 1
     }
-    let records = "{\\"kind\\":\\"kept\\"}\\n{\\"kind\\":\\"dropped\\",\\"data\\":\\"" ++ payload ++ "\\"}\\n"
+    let records = "{\\"kind\\":\\"kept\\"}\\n{\\"kind\\":\\"dropped\\",\\"data\\":\\"" + payload + "\\"}\\n"
     assert_eq(unsafe { keel_write_file(path, records) }, 0)
 }
 """)

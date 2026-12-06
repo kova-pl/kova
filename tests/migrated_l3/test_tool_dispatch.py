@@ -433,7 +433,7 @@ class ToolDispatchTests(unittest.TestCase):
             "external tool 'keel-nonexistent'",
             "not found",
             "install 'keel-nonexistent'",
-            "'keelc nonexistent'",
+            "'kova nonexistent'",
         ):
             self.assertIn(fragment, result.stderr, self.transcript(result))
 

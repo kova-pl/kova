@@ -36,7 +36,11 @@ fn script_join(parts: Vec[String], start: i64, end: i64) -> String {
     let middle = start + (end - start) / 2
     return script_join(parts, start, middle) + script_join(parts, middle, end)
 }
-fn script_lex(script: BuildScript, tokens: Vec[ScriptToken]) -> Result[void, String] { let mut i = 0; let closes = Vec[i64].new(); defer closes.destroy()
+fn script_lex_segment(script: BuildScript, tokens: Vec[ScriptToken], offset: i64,
+    hole: bool, depth: i64) -> Result[i64, String] {
+    if depth > script.limits.depth { return Err(script_diagnostic(script, offset, "template nesting limit exceeded")) }
+    let mut i = offset
+    let closes = Vec[i64].new(); defer closes.destroy()
     while i < script.source.len {
         let c = build_text_at(script.source, i); let start = i; let mut kind = "symbol"; let mut text = ""
         if c == 32 || c == 9 || c == 13 { i += 1; continue }
@@ -52,6 +56,25 @@ fn script_lex(script: BuildScript, tokens: Vec[ScriptToken]) -> Result[void, Str
                 else { i += 1 }
                 if nesting > script.limits.depth { return Err(script_diagnostic(script, start, "comment nesting limit exceeded")) }
             }
+            continue
+        }
+        if hole && c == 125 && closes.is_empty() { return Ok(i + 1) }
+        if c == 102 && build_text_at(script.source, i + 1) == 34 {
+            tokens.push(ScriptToken { text: "template", kind: "template-start", offset: start })
+            i += 2
+            while true {
+                let ch = build_text_at(script.source, i)
+                if ch == -1 || ch == 10 { return Err(script_diagnostic(script, start, "unterminated template")) }
+                if ch == 34 { i += 1; break }
+                if ch == 92 { i += 2; continue }
+                if ch == 123 {
+                    if build_text_at(script.source, i + 1) == 123 { i += 2; continue }
+                    tokens.push(ScriptToken { text: "(", kind: "symbol", offset: i })
+                    i = try script_lex_segment(script, tokens, i + 1, true, depth + 1)
+                    tokens.push(ScriptToken { text: ")", kind: "symbol", offset: i - 1 })
+                } else { i += 1 }
+            }
+            tokens.push(ScriptToken { text: "template-end", kind: "template-end", offset: i - 1 })
             continue
         }
         if c == 34 {
@@ -96,8 +119,13 @@ fn script_lex(script: BuildScript, tokens: Vec[ScriptToken]) -> Result[void, Str
         }
         tokens.push(ScriptToken { text: text, kind: kind, offset: start })
     }
-    if !closes.is_empty() { return Err(script_diagnostic(script, script.source.len, "unclosed delimiter")) }
-    tokens.push(ScriptToken { text: "", kind: "eof", offset: script.source.len })
+    if hole || !closes.is_empty() { return Err(script_diagnostic(script, script.source.len, "unclosed delimiter")) }
+    return Ok(i)
+}
+
+fn script_lex(script: BuildScript, tokens: Vec[ScriptToken]) -> Result[void, String] {
+    let end = try script_lex_segment(script, tokens, 0, false, 0)
+    tokens.push(ScriptToken { text: "", kind: "eof", offset: end })
     return Ok(void)
 }
 fn script_peek(r: ScriptReader) -> ScriptToken { return r.tokens.index_get(r.position.index_get(0)) }
@@ -186,6 +214,20 @@ fn script_block(r: ScriptReader, depth: i64) -> Result[i64, String] {
 }
 fn script_primary(r: ScriptReader, depth: i64) -> Result[i64, String] {
     try script_depth(r, depth); script_lines(r); let t = script_peek(r)
+    if t.kind == "template-start" {
+        let _start = script_next(r)
+        let children = Vec[i64].new()
+        let mut transferred = false
+        defer { if !transferred { children.destroy() } }
+        while script_peek(r).kind != "template-end" {
+            try script_expect(r, "(")
+            children.push(try script_expr(r, 0, depth + 1))
+            try script_expect(r, ")")
+        }
+        let _end = script_next(r)
+        transferred = true
+        return script_node(r, "template", "", "", t.offset, children, false)
+    }
     if t.kind == "string" || t.kind == "integer" { let _token = script_next(r); return script_leaf(r, t.kind, t.text, t.offset) }
     if script_take(r, "!") || script_take(r, "-") {
         let value = try script_expr(r, 6, depth + 1); let ids = Vec[i64].new(); ids.push(value)
@@ -344,14 +386,17 @@ pub fn build_script_validate(script: BuildScript) -> Result[void, String] { let 
         i += 1
     }
     if entry == -1 { return Err(script_diagnostic(script, 0, "missing build function")) }
-    i = 0; while i < script.nodes.len() {
+    i = 0; let mut template = -1
+    while i < script.nodes.len() {
         let n = script.nodes.index_get(i)
+        if n.kind == "template" && template < 0 { template = n.offset }
         if n.kind == "call" {
             let callee = script.nodes.index_get(n.children.index_get(0))
             if callee.kind != "field" || !script_method_allowed(callee.text) { return Err(script_diagnostic(script, n.offset, "call is outside the std.build allowlist")) }
         }
         i += 1
     }
+    if template >= 0 { return Err(script_diagnostic(script, template, "expression is outside the build domain")) }
     return Ok(void)
 }
 

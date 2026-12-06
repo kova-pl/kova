@@ -13,11 +13,19 @@ import driver_doc
 import driver_check
 import runtime_abi
 import std.collections.{Vec}
-import std.os.{args, run_process}
+import std.process.{Cmd, CmdOutput}
 import std.text.{contains, starts_with}
 import std.json.{JsonBuilder}
 
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
+
+fn tools_capture(program: String, arguments: Vec[String], max_bytes: i64, timeout_ms: i64) -> Result[CmdOutput, String] {
+    let command = Cmd.new(program) catch { return Err("missing executable") }
+    let output = command.args(arguments).max_output_bytes(max_bytes).timeout_ms(timeout_ms).output() catch {
+        return Err("cannot capture child process")
+    }
+    return Ok(output)
+}
 
 fn tools_ok[T](value: Result[T, String]) -> T {
     return value catch error { assert_msg(false, error); tools_ok(value) }
@@ -142,7 +150,7 @@ fn tools_test_snippets() {
     assert_eq(tests.index_get(0).line, 1); assert_msg(starts_with(tests.index_get(3).code, "assert_eq"), "dedented code")
     let wrapped = driver_prepare_doc_test("import std.io\nstruct Helper { value: i64 }\nlet helper = Helper { value: 1 }\nassert_eq(helper.value, 1)\n")
     assert_msg(starts_with(wrapped, "import std.io\nstruct Helper"), "declarations precede generated main")
-    assert_msg(contains(wrapped, "fn main() {\nlet helper"), "statements inside generated main")
+    assert_msg(contains(wrapped, "fn main() {\n    let helper"), "statements inside generated main")
     let multiline = driver_prepare_doc_test("fn helper() -> i64 {\nif true { return 1 }\nreturn 0\n}\nassert_eq(helper(), 1)\n")
     assert_msg(contains(multiline, "return 0\n}\n\nfn main()"), "multiline declaration stays at top level")
     let explicit = "// fn main() fake\nfn main() {}\n"
@@ -168,10 +176,10 @@ fn tools_test_snippets() {
 fn tools_live(root: String, fs: i64, compiler: String, worker: String) {
     let format = |source: String| {
         let arguments = Vec[String].new(); defer arguments.destroy(); arguments.push(source)
-        let output = run_process(worker, arguments, 1048576, 60000000000) catch { return "KEELFMTE1\nworker failed" }
+        let output = tools_capture(worker, arguments, 1048576, 60000) catch { return "KEELFMTE1\nworker failed" }
         defer output.destroy()
         if output.exit_code != 0 || output.timed_out || output.signaled { return "KEELFMTE1\nworker failed" }
-        let text = output.stdout.to_str() catch { return "KEELFMTE1\nworker output is not UTF-8" }
+        let text = output.stdout_str() catch { return "KEELFMTE1\nworker output is not UTF-8" }
         return str_slice(text, 0, str_len(text) - 1)
     }
     assert_eq(unsafe { keel_fs_os_write_atomic(fs, "live.keel", "pub fn twice(x:i64)->i64{return x*2}\nfn main(){let unused = 1; assert_eq(twice(2),4)}") }, 0)
@@ -185,19 +193,19 @@ fn tools_live(root: String, fs: i64, compiler: String, worker: String) {
     assert_msg(driver_format_source("fn main() {", format).is_err(), "real core rejects unbalanced source")
     let analyze = |file: String| -> Result[String, String] {
         let arguments = Vec[String].new(); defer arguments.destroy(); arguments.push("check"); arguments.push(file); arguments.push("--emit-sema-json")
-        let output = run_process(compiler, arguments, 1048576, 60000000000) catch { return Err("analyzer failed") }
+        let output = tools_capture(compiler, arguments, 1048576, 60000) catch { return Err("analyzer failed") }
         defer output.destroy(); if output.timed_out || output.signaled { return Err("analyzer timed out") }
-        let text = output.stdout.to_str() catch { return Err("invalid snapshot UTF-8") }
+        let text = output.stdout_str() catch { return Err("invalid snapshot UTF-8") }
         return Ok(text)
     }
     let doc = driver_doc_paths(paths, false, analyze)
     assert_eq(doc.status, 0); assert_msg(contains(doc.output, "twice"), "live semantic symbol rendering"); driver_doc_report_destroy(doc)
     let lint_analyze = |file: String| -> Result[String, String] {
         let arguments = Vec[String].new(); defer arguments.destroy(); arguments.push("--lint-snapshot"); arguments.push(file)
-        let output = run_process(worker, arguments, 1048576, 60000000000) catch { return Err("lint worker failed") }
+        let output = tools_capture(worker, arguments, 1048576, 60000) catch { return Err("lint worker failed") }
         defer output.destroy()
         if output.exit_code != 0 || output.timed_out || output.signaled { return Err("lint worker failed") }
-        let text = output.stdout.to_str() catch { return Err("lint snapshot UTF-8") }; return Ok(text)
+        let text = output.stdout_str() catch { return Err("lint snapshot UTF-8") }; return Ok(text)
     }
     let lint = driver_lint_paths(paths, true, lint_analyze)
     assert_eq(lint.status, 1); assert_msg(!lint.diagnostics.is_empty(), "real semantic lint aggregated")
@@ -227,7 +235,9 @@ fn main() -> i64 {
     let root = unsafe { keel_path_realpath(root) }
     let fs = unsafe { keel_fs_os_open(root) }; assert_msg(fs != 0, "fixture filesystem"); defer { unsafe { keel_fs_os_destroy(fs) } }
     tools_test_format(root, fs); tools_test_lint(root, fs); tools_test_docs(root); tools_test_doc_sources(root, fs); tools_test_snippets()
-    let argv = args(); defer argv.destroy()
+    let argv = Vec[String].new(); defer argv.destroy()
+    let argc = unsafe { keel_argc() }
+    for index in 0..argc { argv.push(unsafe { keel_argv(index) }) }
     if argv.len() > 2 { tools_live(root, fs, argv.index_get(1), argv.index_get(2)) }
     println("driver tools conformance passed"); return 0
 }

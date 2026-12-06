@@ -94,40 +94,31 @@ int64_t keel_backend_is_host_target(const char* triple);
 // The JSON result is valid until the next decode call on the same thread.
 const char* keel_debug_decode_packet_json(const char* packet_path, const char* symbols_dir);
 
-int64_t keel_host_dispatch_tool(int argc, char** argv);
-int64_t keel_host_dispatch_current_tool(int64_t argc);
-int64_t keel_host_check_uses_tool(int64_t argc);
-int64_t keel_host_run(const char* executable, int64_t args_start, const char* working_directory);
-const char* keel_host_executable_suffix(void);
-int64_t keel_host_create_output_directory(const char* path);
-const char* keel_host_os(void);
-const char* keel_host_arch(void);
-
-// A process-local project handle owns all returned strings until close.
-// A zero handle indicates discovery failed. A successful plan with zero
-// inputs means the requested build help or build script was already emitted.
-int64_t keel_host_resolve_project(const char* input, const char* command, const char* target,
-                                 int64_t system_libs, int64_t eject, int64_t help,
-                                 const char* definitions);
-void keel_host_close_project(int64_t project);
-const char* keel_host_project_error(void);
-int64_t keel_host_project_input_count(int64_t project);
-const char* keel_host_project_input(int64_t project, int64_t index);
-const char* keel_host_project_output(int64_t project);
-const char* keel_host_project_root(int64_t project);
-int64_t keel_host_project_x_dependency(int64_t project);
-const char* keel_host_project_cwd(int64_t project);
-const char* keel_host_source_path(int64_t project, const char* candidate);
-const char* keel_host_source_text(int64_t project, const char* path);
 int64_t keel_backend_archive_kir(const char* kir, const char* output, const char* keep_object,
                                  int64_t opt_level, const char* native_objects, int64_t verify_llvm);
-int64_t keel_host_project_library_output(int64_t project);
-void keel_host_reset_loaded_sources(int64_t project);
-void keel_host_record_loaded_source(int64_t project, const char* path);
-int64_t keel_host_prepare_native_link(int64_t project, int64_t index, const char* target,
-                                      int64_t testing, const char* libraries, const char* cache, int64_t archive);
-int64_t keel_host_finish_project_build(int64_t project, int64_t index, const char* output);
-const char* keel_host_native_link_args(int64_t project);
+
+// Compile or instrument Stage-1 KIR using a backend project view. Its root,
+// working directory and overlays are copied on entry. Stage-1 keeps ownership
+// of the frontend project used by the temporary Wasm split verifier.
+int64_t keel_host_codegen_project_open(const char* root, const char* cwd, int64_t inputs, int64_t has_x);
+void keel_host_codegen_project_close(int64_t handle);
+int64_t keel_host_codegen_overlay_add(int64_t handle, const char* path, const char* text);
+void keel_host_codegen_overlay_copy(int64_t overlay, int64_t target);
+int64_t keel_host_codegen_prepare_wasm_split(int64_t handle, const char* input,
+    int64_t frontend_project, const char* plan, const char* target, int64_t apply, int64_t dry_run);
+int64_t keel_host_codegen_wasm_chunks(int64_t handle, const char* input, const char* target,
+    int64_t opt_level, const char* output, int64_t emit, const char* manifest, const char* base_url,
+    int64_t wasm_debug, const char* kir, const char* snapshot);
+int64_t keel_host_codegen_wasm_trace(int64_t handle, const char* input, const char* target,
+    int64_t opt_level, const char* output, const char* keep_object, int64_t wasm_debug,
+    const char* libraries, const char* kir, const char* snapshot);
+int64_t keel_host_codegen_observed_build(int64_t handle, const char* input, const char* kir,
+    const char* output, const char* keep_object, int64_t opt, const char* libraries, int64_t self_link,
+    const char* anchors, int64_t verify_lock, int64_t release_symbols, const char* snapshot);
+int64_t keel_host_codegen_run_probe(int64_t handle, const char* input, const char* kir,
+    const char* text, const char* libraries, int64_t args_start, int64_t testing, int64_t sim,
+    const char* seed, int64_t shrink, const char* track_alloc, int64_t quarantine, const char* snapshot);
+int64_t keel_host_codegen_tool(int64_t argc);
 
 #ifdef __cplusplus
 }

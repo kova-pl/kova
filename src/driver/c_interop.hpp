@@ -1,13 +1,13 @@
 #pragma once
 
-#include "c_bindgen.hpp"
-
 #include "keel/ir/ir.hpp"
 #include "keel/sema/type.hpp"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <map>
 #include <set>
@@ -20,6 +20,36 @@
 #include <vector>
 
 namespace keel::driver {
+
+inline bool identifier_start(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+
+inline bool identifier_continue(char c) {
+    return identifier_start(c) || (c >= '0' && c <= '9');
+}
+
+inline bool c_identifier(std::string_view name) {
+    static const std::set<std::string_view> reserved = {
+        "_Alignas", "_Alignof", "_Atomic", "_Bool", "_Complex", "_Generic", "_Imaginary",
+        "_Noreturn", "_Static_assert", "_Thread_local", "auto", "bool", "break", "case", "char",
+        "const", "continue", "default", "do", "double", "else", "enum", "extern", "false",
+        "float", "for", "goto", "if", "inline", "int", "long", "register", "restrict",
+        "return", "short", "signed", "sizeof", "static", "struct", "switch", "true", "typedef",
+        "union", "unsigned", "void", "volatile", "while",
+    };
+    return !name.empty() && identifier_start(name.front()) &&
+        std::ranges::all_of(name, identifier_continue) && !reserved.contains(name);
+}
+
+using CTypeSpelling = std::pair<std::string_view, std::string_view>;
+
+inline constexpr CTypeSpelling c_scalars[] = {
+    {"int8_t", "i8"}, {"int16_t", "i16"}, {"int32_t", "i32"}, {"int64_t", "i64"},
+    {"uint8_t", "u8"}, {"uint16_t", "u16"}, {"uint32_t", "u32"}, {"uint64_t", "u64"},
+    {"intptr_t", "isize"}, {"size_t", "usize"}, {"float", "f32"}, {"double", "f64"},
+    {"bool", "bool"}, {"void", "void"},
+};
 
 class CHeader {
 public:
@@ -166,5 +196,25 @@ private:
         exports_.emplace(name, declaration(result, name + "(" + params + ")") + ";");
     }
 };
+
+inline void write_interop_output(const std::filesystem::path& path, std::string_view content) {
+    namespace fs = std::filesystem;
+    // A sibling directory reserves a unique temporary path on the same filesystem.
+    fs::path temporary;
+    for (unsigned suffix = 0;; ++suffix) {
+        temporary = path.string() + ".tmp." + std::to_string(suffix);
+        if (fs::create_directory(temporary)) break;
+    }
+    struct Cleanup {
+        fs::path path;
+        ~Cleanup() { std::error_code ignored; fs::remove_all(path, ignored); }
+    } cleanup{temporary};
+    const auto staged = temporary / "output";
+    std::ofstream out(staged, std::ios::binary);
+    out << content;
+    out.close();
+    if (!out) throw std::runtime_error("cannot write " + path.string());
+    fs::rename(staged, path);
+}
 
 }  // namespace keel::driver

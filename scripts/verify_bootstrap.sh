@@ -178,7 +178,7 @@ if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
 fi
 
 echo "[2/5] Functional check of public keelc"
-"$BUILD_DIR/keelc" --version | grep -E '^keelc [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+"$BUILD_DIR/keelc" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
 "$BUILD_DIR/keelc" check "$hello" --emit-sema-json | python3 -c '
 import json, sys
 snapshot = json.load(sys.stdin)

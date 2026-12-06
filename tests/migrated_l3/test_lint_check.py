@@ -40,10 +40,10 @@ def find_warning(document, rule):
 
 def string_array_contains(values, needle):
     return any((needle in item for item in values))
-ACK_MAIN = 'package ackdemo.main\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n'
-LINT_MAIN = 'package lintdemo.main\n\nimport std.math\nimport std.io\nimport helper\n\n@deprecated(since: "0.1", note: "use fresh")\npub fn legacy() -> String { return "old" }\n\npub fn main() -> i64 {\n    let mut counter = 0\n    let unused = 7\n    let text = "" ++ "hello"\n    if counter == 0 {\n        return 0\n        println("unreachable")\n    }\n    let shadow_me = 1\n    if shadow_me == 1 {\n        let shadow_me = 2\n        return shadow_me\n    }\n    let old = legacy()\n    println(text ++ old)\n    return counter\n}\n'
-SCOPED_TAIL = 'package scoped.{name}\n\npub fn build_batch(items: i64) -> String {{\n    let mut text = ""\n    let mut i = 0\n    while i < items {{\n        text = text ++ "x"\n        i = i + 1\n    }}\n    return text\n}}\n'
-AI_CONTEXT_MAIN = 'package demo.ai\n\nimport std.math\nimport std.mem\n\nconst REQUEST: Key[i64] = Key[i64] {}\n\nstruct Small {\n    x: i64,\n}\n\nstruct BigPayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn compute(input: BigPayload) -> i64 {\n    let slot = context.get(REQUEST) orelse 0\n    let arena = ArenaMgr.create(4096)\n    defer arena.destroy()\n    with (mem: arena) {\n        let item = new Small { x: slot }\n        assert_eq(item.x, slot)\n    }\n    return helper(input)\n}\n\n@pure\nfn helper(payload: BigPayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
+ACK_MAIN = 'package ackdemo.main\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n'
+LINT_MAIN = 'package lintdemo.main\n\nimport std.math\nimport std.io\nimport helper\n\n@deprecated(since: "0.1", note: "use fresh")\npub fn legacy() -> String { return "old" }\n\npub fn main() -> i64 {\n    let mut counter = 0\n    let unused = 7\n    let text = "" + "hello"\n    if counter == 0 {\n        return 0\n        println("unreachable")\n    }\n    let shadow_me = 1\n    if shadow_me == 1 {\n        let shadow_me = 2\n        return shadow_me\n    }\n    let old = legacy()\n    println(text + old)\n    return counter\n}\n'
+SCOPED_TAIL = 'package scoped.{name}\n\npub fn build_batch(items: i64) -> String {{\n    let mut text = ""\n    let mut i = 0\n    while i < items {{\n        text = text + "x"\n        i = i + 1\n    }}\n    return text\n}}\n'
+AI_CONTEXT_MAIN = 'package demo.ai\n\nimport std.math\nimport std.mem\n\nconst REQUEST: Key[i64] = Key[i64] {}\n\nstruct Small {\n    x: i64,\n}\n\nstruct BigPayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn compute(input: BigPayload) -> i64 {\n    let slot = context.get(REQUEST) ?? 0\n    let arena = ArenaMgr.create(4096)\n    defer arena.destroy()\n    with (mem: arena) {\n        let item = new Small { x: slot }\n        assert_eq(item.x, slot)\n    }\n    return helper(input)\n}\n\n@pure\nfn helper(payload: BigPayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
 LARGE_VALUE_MAIN = 'package demo.large\n\nstruct Huge {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn consume(payload: Huge) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
 
 class LintCheckMigrationTests(unittest.TestCase):
@@ -233,10 +233,10 @@ class LintCheckMigrationTests(unittest.TestCase):
         """C++ 500-505: cross-package generic static call trusts its trait contract."""
         main = ROOT / 'tests/stage1_conformance/wfix_stage1_cross_pkg_generic_static/main.keel'
         result = self.run_check(main)
-        self.assertEqual(result.returncode, 0, 'a cross-package T::combine[U](...) call must trust the trait contract: ' + result.stderr + result.stdout)
+        self.assertEqual(result.returncode, 0, 'a cross-package T.combine[U](...) call must trust the trait contract: ' + result.stderr + result.stdout)
 
     def test_stage1_private_static_type_access(self):
-        """C++ 507-517: reject private struct methods and enum variants through `::`."""
+        """C++ 507-517: reject private struct methods and enum variants through member access."""
         main = ROOT / 'tests/stage1_conformance/wfix_stage1_private_static_types/main.keel'
         result = self.run_check(main)
         diagnostics = result.stderr + result.stdout
@@ -284,7 +284,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertNotIn('import std.math', rewritten, 'unused imports must be removed from disk')
         self.assertIn('import std.io', rewritten, 'virtual std.io import must survive lint --fix')
         self.assertNotIn('let mut counter', rewritten, 'unnecessary mut must be removed from disk')
-        self.assertNotIn('"" ++', rewritten, 'redundant concatenation must be removed from disk')
+        self.assertNotIn('"" +', rewritten, 'redundant concatenation must be removed from disk')
         self.assertIn('_unused', rewritten, 'unused variables must be prefixed with an underscore')
         checked = self.run_check(main)
         self.assertEqual(checked.returncode, 0, 'auto-fixed source must still compile: ' + checked.stderr + checked.stdout)
@@ -311,7 +311,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertEqual(tail['ack_status'], 'unacked', 'new tail finding must be unacked')
         self.assertIn(finding_id, tail['ack_command'], 'ack_command must contain the stable finding id')
         self.assertIn('with (mem: arena)', tail['ai_hint'], 'tail finding must carry the arena hint')
-        self.write('src/main.keel', 'package ackdemo.main\n\n// inserted comment that must not invalidate a confirmation\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        self.write('src/main.keel', 'package ackdemo.main\n\n// inserted comment that must not invalidate a confirmation\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
         shifted = self.run_lint(main, '--format=json')
         self.assertEqual(shifted.returncode, 0, f'shifted lint must still run: {shifted.stderr}')
         shifted_document = json.loads(shifted.stdout)
@@ -319,7 +319,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertIsNotNone(shifted_tail, 'shifted source must still report the tail finding')
         self.assertEqual(shifted_tail['finding_id'], finding_id, 'finding id must survive inserting blank/comment lines above the function')
         self.assertGreater(shifted_tail['line'], tail['line'], 'the shifted finding must report its new line number')
-        self.write('src/main.keel', 'package ackdemo.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "cold path bounded to eight items")\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        self.write('src/main.keel', 'package ackdemo.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "cold path bounded to eight items")\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
         allowed = self.run_lint(main, '--format=json')
         self.assertEqual(allowed.returncode, 0, f'reasoned @allow must suppress the warning cleanly: {allowed.stderr}')
         allowed_document = json.loads(allowed.stdout)
@@ -328,7 +328,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertNotIn('W_TAIL_ALLOC_IN_LOOP', warning_rules(allowed_document), 'reasoned @allow must keep the tail warning out of the default warning list')
         allowed_denied = self.run_lint(main, '--deny-warnings')
         self.assertEqual(allowed_denied.returncode, 0, 'inline-acked warnings must not fail --deny-warnings')
-        self.write('src/main.keel', 'package ackdemo.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP)\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        self.write('src/main.keel', 'package ackdemo.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP)\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
         bare = self.run_lint(main, '--format=json')
         self.assertEqual(bare.returncode, 0, f'bare @allow must remain a warning, not a hard error: {bare.stderr}')
         bare_rules = warning_rules(json.loads(bare.stdout))
@@ -373,7 +373,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertIsNotNone(shown_warning, '--show-acked must include acked warnings')
         self.assertEqual(shown_warning['ack_status'], 'acked_baseline', '--show-acked must report acked_baseline')
         self.assertEqual(shown_warning['ack_reason'], 'reviewed safe', '--show-acked must report the baseline reason')
-        self.write('src/main.keel', 'package ackdemo.main\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n\npub fn second_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "y"\n        i = i + 1\n    }\n    return text\n}\n')
+        self.write('src/main.keel', 'package ackdemo.main\n\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n\npub fn second_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "y"\n        i = i + 1\n    }\n    return text\n}\n')
         regressed = self.run_lint(main, '--deny-warnings', '--format=json')
         self.assertEqual(regressed.returncode, 1, 'a new unacked warning must fail --deny-warnings')
         regressed_document = json.loads(regressed.stdout)
@@ -436,7 +436,7 @@ class LintCheckMigrationTests(unittest.TestCase):
     def test_lint_does_not_mutate_source(self):
         """C++ 897-930: lint preserves content, mtime, and inode."""
         self.write('keel.mod', '.{name: "readonly"}\n')
-        main = self.write('src/main.keel', 'package readonly.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "bounded cold path")\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text ++ "x"\n        i = i + 1\n    }\n    return text\n}\n')
+        main = self.write('src/main.keel', 'package readonly.main\n\n@allow(W_TAIL_ALLOC_IN_LOOP, reason: "bounded cold path")\npub fn build_batch(items: i64) -> String {\n    let mut text = ""\n    let mut i = 0\n    while i < items {\n        text = text + "x"\n        i = i + 1\n    }\n    return text\n}\n')
         before_content = main.read_bytes()
         before_stat = main.stat()
         linted = self.run_lint(main, '--format=json')
@@ -722,7 +722,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def test_memory_sanitizer_cli(self):
         """C++ 1529-1553: --sanitize=mem reaches run args and tests."""
-        main = self.write('main.keel', 'package sanitize_demo\n\nimport std.os\n\nfn main() -> i64 {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") orelse "", "1")\n    let arguments = args()\n    assert_eq(arguments.len(), 2)\n    assert_eq(arguments[1], "--sanitize=mem")\n    return 0\n}\n\ntest "memory sanitizer flag reaches tests" {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") orelse "", "1")\n}\n')
+        main = self.write('main.keel', 'package sanitize_demo\n\nimport std.os\n\nfn main() -> i64 {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")\n    let arguments = args()\n    assert_eq(arguments.len(), 2)\n    assert_eq(arguments[1], "--sanitize=mem")\n    return 0\n}\n\n@test("memory sanitizer flag reaches tests")\nfn memory_sanitizer_flag_reaches_tests() -> void {\n    assert_eq(env_get("KEEL_SANITIZE_MEM") ?? "", "1")\n}\n')
         run = self.run_cli(['run', main, '--sanitize=mem', '--', '--sanitize=mem'], cwd=self.fixture, timeout=240)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         test = self.run_cli(['test', main, '--sanitize=mem'], cwd=self.fixture, timeout=240)

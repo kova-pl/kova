@@ -1,6 +1,6 @@
 #pragma once
 
-#include "keel/build/tidy.hpp"
+#include "keel/build/obs_manifest.hpp"
 #include "keel/build/wasm_chunks.hpp"
 #include "keel/build/wasm_split.hpp"
 #include "keel/common/json.hpp"
@@ -490,7 +490,12 @@ namespace wasm_size_detail {
 namespace fs = std::filesystem;
 using sema::Json;
 using sema::JsonReader;
-using tidy_detail::quote;
+using obs_detail::quote;
+
+inline std::string escaped_text(std::string_view input) {
+    auto result = quote(input);
+    return result.substr(1, result.size() - 2);
+}
 
 inline std::string read_file(const fs::path& path) {
     std::ifstream file(path, std::ios::binary);
@@ -776,7 +781,7 @@ inline std::string WasmSizeReport::to_human() const {
     const auto table = [&](std::string_view title, const auto& rows) {
         output << '\n' << std::left << std::setw(28) << title << std::right << std::setw(12) << "Raw bytes" << '\n';
         for (const auto& [name, count] : rows)
-            output << std::left << std::setw(28) << tidy_detail::json_escape(name)
+            output << std::left << std::setw(28) << wasm_size_detail::escaped_text(name)
                    << std::right << std::setw(12) << count << '\n';
     };
     table("Section", sections);
@@ -785,8 +790,8 @@ inline std::string WasmSizeReport::to_human() const {
     if (!largest_functions.empty()) {
         output << '\n' << std::right << std::setw(12) << "Raw bytes" << "  Largest functions (package / name)\n";
         for (const auto& fn : largest_functions)
-            output << std::setw(12) << fn.raw_bytes << "  " << tidy_detail::json_escape(fn.package)
-                   << " / " << tidy_detail::json_escape(fn.name) << '\n';
+            output << std::setw(12) << fn.raw_bytes << "  " << wasm_size_detail::escaped_text(fn.package)
+                   << " / " << wasm_size_detail::escaped_text(fn.name) << '\n';
     }
     return std::move(output).str();
 }

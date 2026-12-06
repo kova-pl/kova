@@ -89,7 +89,7 @@ class ToolingFFI(unittest.TestCase):
         return self.bootstrap
 
     def test_public_cli_tools(self):
-        self.assertIn("keelc 0.2.0 (stage1 self-hosted)", self.check("--version"))
+        self.assertIn("kova 0.2.0 (stage1 self-hosted)", self.check("--version"))
         project = self.root / "cli_project"
         self.write("cli_project/keel.mod", """{
     name: "cli_project",
@@ -535,7 +535,7 @@ fn main() -> i64 {
         binary = "my_project.exe" if os.name == "nt" else "my_project"
         self.assertTrue((project / "keel-out/bin" / binary).is_file())
         self.write("my-project/src/helper.keel", "package helper\npub fn answer() -> i64 { 42 }\n")
-        self.write("my-project/tests/extra_test.keel", 'import helper\ntest "extra" { assert_eq(answer(), 42) }\n')
+        self.write("my-project/tests/extra_test.keel", 'import helper\n@test("extra")\nfn extra() -> void { assert_eq(answer(), 42) }\n')
         kept_object = self.write("my-project/.keelc_stage0.o", "keep object")
         kept_binary = self.write("my-project/.keelc_run_bin", "keep binary")
         self.check("test", project)
@@ -543,7 +543,7 @@ fn main() -> i64 {
         self.check("test", cwd=project / "src")
         self.assertEqual(kept_object.read_bytes(), b"keep object")
         self.assertEqual(kept_binary.read_bytes(), b"keep binary")
-        self.write("my-project/tests/extra_test.keel", 'test "extra" { missing() }\n')
+        self.write("my-project/tests/extra_test.keel", '@test("extra")\nfn extra() -> void { missing() }\n')
         self.assertIn("extra_test.keel", self.invoke("test", cwd=project / "src", status=None).stderr)
 
     def test_lsp_overlay(self):
@@ -623,7 +623,8 @@ fn main() -> i64 { return square(6) + 6 }
         source = self.write("ffi-errors.keel", """
 trait T { fn get(self) -> i64 }
 enum E { A }
-@repr(.c) struct Bad {
+@repr(.c)
+struct Bad {
     tags: [2]E
     callback: fn() -> void
     object: dyn T
@@ -632,7 +633,7 @@ enum E { A }
 """)
         output = self.check("check", source, "--format=json", status=1)
         diagnostics = json.loads(output)["diagnostics"]
-        self.assertTrue(any(d["code"] == "E0225" and d["line"] == 5 and d["col"] == 5
+        self.assertTrue(any(d["code"] == "E0225" and d["line"] == 6 and d["col"] == 5
                             for d in diagnostics), diagnostics)
         unsafe_source = self.write("ffi-unsafe.keel", """
 extern "c" fn external() -> void
