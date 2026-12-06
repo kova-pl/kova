@@ -5,7 +5,7 @@ Executes:
 1. Source audit of `src/build/manifest.cpp` and `src/build/step_dag.cpp` remote/local CAS surfaces.
 2. Stage A deterministic 7-fault protocol & degradation verification (`fault_and_resume_report.json`).
 3. Separated `pilot` (4 sessions, n=8 paired events/workload) and `confirm` (15 sessions, n=30 paired events/workload)
-   measuring real loopback HTTP/1.1 transfers + `zlib` decompression vs real `clang-22` local compilation
+   measuring real loopback HTTP/1.1 transfers + `zlib` decompression vs real `clang-23` local compilation
    across `R23-small-cgu-wan-25mbps-80ms` and `R23-large-bundle-ci-200mbps-12ms`.
 """
 
@@ -44,7 +44,7 @@ R23_DIR = Path(__file__).resolve().parent
 KEEL_PINNED_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
 KOVAR_EXAMPLE_SHA = "c06d8561a1b30e87775d617b941832b4d37f116f"
 KOVAR_BENCHMARKS_SHA = "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
-CLANG_BIN = "/usr/lib/llvm-22/bin/clang"
+CLANG_BIN = "/home/spark/.local/llvm-23/bin/clang-23"
 
 CANDIDATES = (
     "A_local_recompute_only",
@@ -252,7 +252,7 @@ def _build_manifest(phase: str, seed: int, revision: int = 1) -> dict[str, Any]:
         "falsifiable_hypothesis": "成本感知混合策略（D_cost_aware_hybrid_selector）在高 RTT 小 CGU 场景自动跳过远程取回避免负优化（wall_ms 退化 <= 5%），在 CI 中大产物场景利用 zlib 远程取回将构建耗时较纯本地重算降低 >= 40%，且断流/位翻转/超时故障 0 污染退回本地重算。",
         "default_candidate": {
             "id": "A_local_recompute_only",
-            "summary": "纯本地 clang-22 重算并原子写入本地 CAS（零远程网络交互）",
+            "summary": "纯本地 clang-23 重算并原子写入本地 CAS（零远程网络交互）",
         },
         "alternatives": [
             {"id": "B_always_remote_identity", "summary": "无条件远程未压缩取回（支持 identity_uncompressed HTTP 206 续传，失败退回本地重算）"},
@@ -277,12 +277,12 @@ def _build_manifest(phase: str, seed: int, revision: int = 1) -> dict[str, Any]:
             "kovar_example_sha": KOVAR_EXAMPLE_SHA,
             "kovar_benchmarks_sha": KOVAR_BENCHMARKS_SHA,
         },
-        "target_tuple": {"os": "linux", "arch": "x86_64", "triple": "x86_64-unknown-linux-gnu", "llvm": "22.1.8"},
+        "target_tuple": {"os": "linux", "arch": "x86_64", "triple": "x86_64-unknown-linux-gnu", "llvm": "23.1.6"},
         "capability_subset": ["content_ref_v1", "dual_offset_space_206_resume", "zlib_wire_encoding", "deterministic_local_fallback"],
         "support_denominator": {"total_registered_cases": 4, "common_supported_cases": 4, "silent_llvm_fallback_forbidden": True},
         "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
         "edit_trace_refs": ["ET-01", "ET-08"],
-        "machine_and_environment": {"host_kernel": "Linux 6.12.105+ x86_64", "clang": "22.1.8", "transport": "HTTP/1.1 TCP loopback + deterministic link shaper"},
+        "machine_and_environment": {"host_kernel": "Linux 6.12.105+ x86_64", "clang": "23.1.6", "transport": "HTTP/1.1 TCP loopback + deterministic link shaper"},
         "cache_state_protocol": ["remote_warm_local_cold"],
         "resource_budget": {
             "budget_basis": "calibrated_from_pilot_frozen" if is_confirm else "bounded_pilot_initial",
@@ -296,7 +296,7 @@ def _build_manifest(phase: str, seed: int, revision: int = 1) -> dict[str, Any]:
             "max_tuning_rounds": 1,
         },
         "measurement_methods": {
-            "wall_ms": "end-to-end artifact materialization latency into verified local CAS (remote fetch+verify or local clang-22 compile+verify)",
+            "wall_ms": "end-to-end artifact materialization latency into verified local CAS (remote fetch+verify or local clang-23 compile+verify)",
             "os_read_bytes": "remote wire bytes transferred over loopback HTTP socket",
         },
         "warmup_and_repetition_plan": {"warmup_sessions": 1, "paired_sessions_per_workload": 15 if is_confirm else 4, "events_per_session": 2},
@@ -466,7 +466,7 @@ def _save_bundle(
         "manifest_sha256": hashlib.sha256(m_bytes).hexdigest(),
         "pinned_revisions": manifest["pinned_revisions"],
         "target_tuple": manifest["target_tuple"],
-        "host_snapshot": {"os": "Linux 6.12.105+ x86_64", "cpu_count": os.cpu_count() or 2, "llvm_clang": "22.1.8"},
+        "host_snapshot": {"os": "Linux 6.12.105+ x86_64", "cpu_count": os.cpu_count() or 2, "llvm_clang": "23.1.6"},
         "support_denominator": manifest["support_denominator"],
         "paired_randomization_seed": manifest["paired_randomization_seed"],
         "toolchain_gap_records": [],

@@ -23,7 +23,7 @@
    - `encoding = identity` 必须声明 `X-Kovar-Offset-Space: identity_uncompressed` 与 `If-Range: "id:<uncompressed_sha256>"`；
    - `encoding = zlib` 必须声明 `X-Kovar-Offset-Space: representation_wire` 与 `If-Range: "rep:zlib:<wire_sha256>:<wire_len>"`；
    - 混用偏移空间直接返回 `HTTP 400` 并安全回退本地重算（`F4` 通过）；服务端重编码导致表示层 `ETag` 轮换时，客户端自动丢弃半程缓冲重新拉取完整流（`F3` 通过）。
-3. **零污染发布与确定性本地重算降级**：断流 `206` 续传（`F1`/`F2`）、单比特位翻转损坏（`F5`）、服务端超时挂起（`F6`）及跨 `namespace` 隔离未命中（`F7`）7 项注入全部通过，未通过完整未压缩摘要与长度校验的数据绝不进入本地 CAS（`corrupt_cas_blobs_published = 0`），100% 退回本地 `clang++-22` 重算成功。
+3. **零污染发布与确定性本地重算降级**：断流 `206` 续传（`F1`/`F2`）、单比特位翻转损坏（`F5`）、服务端超时挂起（`F6`）及跨 `namespace` 隔离未命中（`F7`）7 项注入全部通过，未通过完整未压缩摘要与长度校验的数据绝不进入本地 CAS（`corrupt_cas_blobs_published = 0`），100% 退回本地 `clang-23` 重算成功。
 
 ## 3. `confirm-20261204-r1` 净成本边界配对实测（每场景 `15` 会话块，`n=30`）
 
@@ -45,7 +45,7 @@
 
 ## 5. r2 零 C++ (`remote_cost_selector_kernel.keel`) 与 EWMA 故障熔断增量夹具验证
 
-在 `r2` 增量夹具中，本单新增纯 Kovar 内核 `research/r23_remote_fetch_cost/remote_cost_selector_kernel.keel`，将本地重算调用统一迁移为零 C++ `/usr/lib/llvm-22/bin/clang -x ir`，并新增第 8 项故障注入门禁 **`F8_ewma_rtt_drift_circuit_breaker_fallback`**（当连续远程传输故障 `>= 2` 次或 EWMA RTT 突增越过净成本阈值时，选择器自动熔断切换至本地重算），完成 `pilot-20261206-r2`（`n=8` 配对事件/负载）与 `confirm-20261206-r2`（`n=30` 配对事件/负载）：
+在 `r2` 增量夹具中，本单新增纯 Kovar 内核 `research/r23_remote_fetch_cost/remote_cost_selector_kernel.keel`，将本地重算调用统一迁移为零 C++ `/home/spark/.local/llvm-23/bin/clang-23 -x ir`，并新增第 8 项故障注入门禁 **`F8_ewma_rtt_drift_circuit_breaker_fallback`**（当连续远程传输故障 `>= 2` 次或 EWMA RTT 突增越过净成本阈值时，选择器自动熔断切换至本地重算），完成 `pilot-20261206-r2`（`n=8` 配对事件/负载）与 `confirm-20261206-r2`（`n=30` 配对事件/负载）：
 
 - **`R23-small-cgu-wan-25mbps-80ms`（`D_cost_aware_hybrid_selector vs A_local_recompute_only`）**：
   - `wall_ms` 中位相对变化：**`+4.02%`**（95% CI `[-1.4122%, +8.2657%]`，满足 `<= +10.0%` 护栏，远程传输 `0 B`）。
