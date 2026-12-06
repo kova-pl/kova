@@ -24,7 +24,8 @@ class TestKov369H01EventVersionCtx(unittest.TestCase):
         self.assertIn("package keelc_stage1", keel_src)
         bench_py = (H01_DIR / "native_dispatch_bench.py").read_text(encoding="utf-8")
         self.assertNotIn("clang++", bench_py)
-        self.assertIn("-std=c11", bench_py)
+        self.assertNotIn("#include", bench_py)
+        self.assertIn("callee.ll", bench_py)
 
         res = run_barrier_and_reentrancy_suite()
         self.assertEqual(
