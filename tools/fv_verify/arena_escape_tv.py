@@ -41,7 +41,10 @@ def verify_arena_scalarization_rule(*, scenario: str = "valid") -> dict[str, Any
 
     s = z3.Solver(ctx=ctx)
     s.add(opt_fires, z3.Not(safe_sem))
-    if s.check() == z3.sat:
+    check = s.check()
+    if check == z3.unknown:
+        return {"accepted": False, "verdict": "unsupported", "evidence_kind": "unsupported", "reason": s.reason_unknown()}
+    if check == z3.sat:
         m = s.model()
         return {
             "accepted": False,

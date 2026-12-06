@@ -129,7 +129,10 @@ def verify_modular_interproc_call(
     callee_req = z3.And(req_amt >= 0, used0 + req_amt <= quota)
     s_req = z3.Solver(ctx=ctx)
     s_req.add(caller_pre, guard, z3.Not(callee_req))
-    if s_req.check() == z3.sat:
+    check = s_req.check()
+    if check == z3.unknown:
+        return {"accepted": False, "verdict": "unsupported", "evidence_kind": "unsupported", "reason": s_req.reason_unknown()}
+    if check == z3.sat:
         m = s_req.model()
         return {
             "accepted": False,
@@ -151,7 +154,10 @@ def verify_modular_interproc_call(
     caller_post = z3.And(quota_after >= 100, ret_skolem >= 0, used1 + ret_skolem == quota_after)
     s_post = z3.Solver(ctx=ctx)
     s_post.add(caller_pre, guard, callee_req, callee_ens, z3.Not(caller_post))
-    if s_post.check() == z3.sat:
+    check = s_post.check()
+    if check == z3.unknown:
+        return {"accepted": False, "verdict": "unsupported", "evidence_kind": "unsupported", "reason": s_post.reason_unknown()}
+    if check == z3.sat:
         m = s_post.model()
         return {
             "accepted": False,
@@ -191,7 +197,10 @@ def verify_bv64_bitwise_fn(*, shift_amount_expr: str = "32") -> dict[str, Any]:
 
     s_sh = z3.Solver(ctx=ctx)
     s_sh.add(pre, z3.Not(shift_safe))
-    if s_sh.check() == z3.sat:
+    check = s_sh.check()
+    if check == z3.unknown:
+        return {"accepted": False, "verdict": "unsupported", "evidence_kind": "unsupported", "reason": s_sh.reason_unknown()}
+    if check == z3.sat:
         m = s_sh.model()
         return {
             "accepted": False,
@@ -207,7 +216,10 @@ def verify_bv64_bitwise_fn(*, shift_amount_expr: str = "32") -> dict[str, Any]:
 
     s_eq = z3.Solver(ctx=ctx)
     s_eq.add(pre, z3.Not(goal))
-    if s_eq.check() == z3.sat:
+    check = s_eq.check()
+    if check == z3.unknown:
+        return {"accepted": False, "verdict": "unsupported", "evidence_kind": "unsupported", "reason": s_eq.reason_unknown()}
+    if check == z3.sat:
         m = s_eq.model()
         return {
             "accepted": False,

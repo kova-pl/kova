@@ -35,7 +35,10 @@ def verify_epoll_event_x86_64_packed_layout(*, use_wrong_offset_8: bool = False)
 
     s = z3.Solver(ctx=ctx)
     s.add(epoch_u32 != z3.BitVecVal(0, 32, ctx=ctx), decoded_tok64 != expected_tok64)
-    if s.check() == z3.sat:
+    check = s.check()
+    if check == z3.unknown:
+        return {"accepted": False, "verdict": "unsupported", "evidence_kind": "unsupported", "reason": s.reason_unknown()}
+    if check == z3.sat:
         m = s.model()
         return {
             "accepted": False,
@@ -92,7 +95,10 @@ def verify_rt_io_and_mem_protocols(*, scenario: str = "valid") -> dict[str, Any]
     )
     s = z3.Solver(ctx=ctx)
     s.add(step, z3.Not(safety))
-    if s.check() == z3.sat:
+    check = s.check()
+    if check == z3.unknown:
+        return {"accepted": False, "verdict": "unsupported", "evidence_kind": "unsupported", "reason": s.reason_unknown()}
+    if check == z3.sat:
         m = s.model()
         return {
             "accepted": False,

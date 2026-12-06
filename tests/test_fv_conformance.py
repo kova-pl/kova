@@ -18,7 +18,7 @@ class TestVerificationConformance(unittest.TestCase):
         directory = root / "tests" / "stage1_conformance"
         fixtures = sorted(
             fixture
-            for prefix in ("fv_", "cpa_", "abi_verif_", "rt_verif_")
+            for prefix in ("fv_", "fv3_", "cpa_", "abi_verif_", "rt_verif_")
             for fixture in directory.glob(f"{prefix}*_test.keel")
         )
         self.assertTrue(fixtures, "No verification conformance fixtures found")

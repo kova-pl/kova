@@ -99,7 +99,10 @@ def verify_rt_coro_protocol(*, scenario: str = "valid") -> dict[str, Any]:
 
     s = z3.Solver(ctx=ctx)
     s.add(inv(phase, cleanups, children, frame_reclaimed, parent_write, host_stack), step, z3.Not(safety_post))
-    if s.check() == z3.sat:
+    check = s.check()
+    if check == z3.unknown:
+        return {"accepted": False, "verdict": "unsupported", "evidence_kind": "unsupported", "reason": s.reason_unknown()}
+    if check == z3.sat:
         m = s.model()
         return {
             "accepted": False,

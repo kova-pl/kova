@@ -56,7 +56,10 @@ def verify_german_string_24b_bv192(*, scenario: str = "valid") -> dict[str, Any]
 
     s = z3.Solver(ctx=ctx)
     s.add(pre, decoded_len != str_len)
-    if s.check() == z3.sat:
+    check = s.check()
+    if check == z3.unknown:
+        return {"accepted": False, "verdict": "unsupported", "evidence_kind": "unsupported", "reason": s.reason_unknown()}
+    if check == z3.sat:
         m = s.model()
         return {
             "accepted": False,
@@ -89,7 +92,10 @@ def verify_opt_ref_and_result_abi(*, scenario: str = "valid") -> dict[str, Any]:
 
     s_opt = z3.Solver(ctx=ctx)
     s_opt.add(pre_opt, z3.Not(opt_refines))
-    if s_opt.check() == z3.sat:
+    check = s_opt.check()
+    if check == z3.unknown:
+        return {"accepted": False, "verdict": "unsupported", "evidence_kind": "unsupported", "reason": s_opt.reason_unknown()}
+    if check == z3.sat:
         m = s_opt.model()
         return {
             "accepted": False,
@@ -116,7 +122,10 @@ def verify_opt_ref_and_result_abi(*, scenario: str = "valid") -> dict[str, Any]:
 
     s_res = z3.Solver(ctx=ctx)
     s_res.add(ok_v != err_v, lowered_takes_ok != abs_is_ok)
-    if s_res.check() == z3.sat:
+    check = s_res.check()
+    if check == z3.unknown:
+        return {"accepted": False, "verdict": "unsupported", "evidence_kind": "unsupported", "reason": s_res.reason_unknown()}
+    if check == z3.sat:
         m = s_res.model()
         return {
             "accepted": False,

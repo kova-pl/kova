@@ -31,13 +31,13 @@ class TestFvF7Lean4Kernel(unittest.TestCase):
     def test_lean4_auditor_rejects_sorry_and_custom_axiom(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             bad_sorry = Path(tmp) / "BadSorry.lean"
-            bad_sorry.write_text("theorem t : False := by sorry\n#print axioms t\n", encoding="utf-8")
+            bad_sorry.write_text("theorem t : False := by sorry\n", encoding="utf-8")
             r1 = replay_lean4_file(bad_sorry, ["t"])
             self.assertFalse(r1["accepted"])
             self.assertTrue(any("sorryAx" in r for r in r1["reasons"]))
 
             bad_ax = Path(tmp) / "BadAx.lean"
-            bad_ax.write_text("axiom cheat : False\ntheorem t : False := cheat\n#print axioms t\n", encoding="utf-8")
+            bad_ax.write_text("axiom cheat : False\ntheorem t : False := cheat\n", encoding="utf-8")
             r2 = replay_lean4_file(bad_ax, ["t"])
             self.assertFalse(r2["accepted"])
             self.assertTrue(any("unauthorized_axiom:t:cheat" in r for r in r2["reasons"]))
