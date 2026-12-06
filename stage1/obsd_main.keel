@@ -61,8 +61,8 @@ pub fn obsd_parse_args(arguments: Vec[String]) -> Result[ObsdOptions, String] {
         tls: ObsMtlsConfig { cert: get("--cert"), key: get("--key"), client_ca: get("--ca") }, max_instances: instances, max_tokens: tokens })
 }
 
-// POSIX adapter. C TLS and Wire codecs remain the existing runtime interfaces;
-// only directory enumeration, socket credentials and durable audit use libc.
+// Directory enumeration and TLS credential preflight use POSIX. UDS identity,
+// exchange, audit recovery and shutdown signals use rt_obs_stub.h.
 extern "c" fn opendir(path: String) -> i64
 extern "c" fn readdir(directory: i64) -> i64
 extern "c" fn rewinddir(directory: i64) -> void
@@ -75,90 +75,46 @@ extern "c" fn geteuid() -> u32
 extern "c" fn close(fd: i32) -> i32
 extern "c" fn socket(domain: i32, kind: i32, protocol: i32) -> i32
 extern "c" fn socketpair(domain: i32, kind: i32, protocol: i32, pair: *mut u8) -> i32
-extern "c" fn connect(fd: i32, address: *mut u8, length: u32) -> i32
-extern "c" fn getsockopt(fd: i32, level: i32, option: i32, value: *mut u8, length: *mut u8) -> i32
-extern "c" fn send(fd: i32, bytes: *mut u8, length: usize, flags: i32) -> i64
-extern "c" fn recv(fd: i32, bytes: *mut u8, length: usize, flags: i32) -> i64
-extern "c" fn flock(fd: i32, operation: i32) -> i32
-extern "c" fn lseek(fd: i32, offset: i64, whence: i32) -> i64
-extern "c" fn pread(fd: i32, bytes: *mut u8, length: usize, offset: i64) -> i64
-extern "c" fn write(fd: i32, text: String, length: usize) -> i64
-extern "c" fn ftruncate(fd: i32, length: i64) -> i32
-extern "c" fn fsync(fd: i32) -> i32
 extern "c" fn fflush(stream: *mut void) -> i32
+extern "c" fn keel_obs_install_stop_signals() -> i32
+extern "c" fn keel_obs_stop_requested() -> bool
+
+// Compatibility surface for standalone obsd fixtures. The daemon itself uses
+// the C99 obs stop-signal API above.
 extern "c" fn keel_signal_watch_shutdown() -> i64
 extern "c" fn keel_signal_wait_current(watcher: i64, deadline: i64) -> i64
 extern "c" fn keel_signal_close(watcher: i64) -> void
+fn obsd_shutdown_poll(watcher: i64) -> i64 {
+    // An already-expired reactor deadline skips checking readiness.
+    return unsafe { keel_signal_wait_current(watcher, keel_monotonic_now_ns() + 1000000) }
+}
+@cfg(target_os: "macos")
+fn obsd_socket_level() -> i32 { return 65535 }
+@cfg(target_os: "linux")
+fn obsd_socket_level() -> i32 { return 1 }
+@cfg(target_os: "macos")
+fn obsd_sockaddr(bytes: Bytes) {
+    bytes.set(0, builtin.truncate[u8](bytes.len())) catch |_| {}
+    bytes.set(1, builtin.truncate[u8](1)) catch |_| {}
+}
+@cfg(target_os: "linux")
+fn obsd_sockaddr(bytes: Bytes) { let _family = obs_write_le(bytes, 0, 2, 1) }
 
 @cfg(target_os: "macos")
 extern "c" fn __error() -> *mut i32
 @cfg(target_os: "macos")
-extern "c" fn __fcntl(fd: i32, command: i32, value: i32) -> i32
-@cfg(target_os: "macos")
-extern "c" fn __openat(parent: i32, path: String, flags: i32, mode: i32) -> i32
-@cfg(target_os: "macos")
-extern "c" fn getpeereid(fd: i32, uid: *mut u8, gid: *mut u8) -> i32
-@cfg(target_os: "macos")
-extern "c" fn poll(entries: *mut u8, count: u32, timeout: i32) -> i32
-@cfg(target_os: "macos")
 fn obsd_errno() -> *mut i32 { return unsafe { __error() } }
-@cfg(target_os: "macos")
-fn obsd_nonblocking(fd: i32) -> bool { return unsafe { __fcntl(fd, 2, 1) } == 0 && unsafe { __fcntl(fd, 4, 4) } == 0 }
-@cfg(target_os: "macos")
-fn obsd_open_audit(path: String) -> i32 { return unsafe { __openat(-2, path, 0x2 | 0x200 | 0x8 | 0x4 | 0x1000000 | 0x100, 384) } }
 @cfg(target_os: "macos", target_arch: "aarch64")
 fn obsd_dirent_offset() -> i64 { return 21 }
 @cfg(target_os: "macos", target_arch: "x86_64")
 fn obsd_dirent_offset() -> i64 { return 8 }
-@cfg(target_os: "macos")
-fn obsd_socket_level() -> i32 { return 65535 }
-@cfg(target_os: "macos")
-fn obsd_socket_error() -> i32 { return 4103 }
-@cfg(target_os: "macos")
-fn obsd_send_flags() -> i32 { return 0x80080 }
-@cfg(target_os: "macos")
-fn obsd_peer(fd: i32, owner: u32) -> bool {
-    let ids = Bytes.owned_with_capacity(8) catch |_| { return false }; defer ids.destroy(); ids.set_len(8)
-    let group = unsafe { ptr.from_addr[*mut u8](builtin.addr(ids.as_mut_ptr()) + 4) }
-    return unsafe { getpeereid(fd, ids.as_mut_ptr(), group) } == 0 && obs_read_le(ids, 0, 4) == builtin.to[u64](owner)
-}
-@cfg(target_os: "macos")
-fn obsd_sockaddr(bytes: Bytes) { bytes.set(0, builtin.truncate[u8](bytes.len())) catch |_| {}; bytes.set(1, builtin.truncate[u8](1)) catch |_| {} }
-
 @cfg(target_os: "linux")
 extern "c" fn __errno_location() -> *mut i32
 @cfg(target_os: "linux")
-extern "c" fn fcntl(fd: i32, command: i32, value: i32) -> i32
-@cfg(target_os: "linux")
-extern "c" fn openat(parent: i32, path: String, flags: i32, mode: i32) -> i32
-@cfg(target_os: "linux")
-extern "c" fn poll(entries: *mut u8, count: usize, timeout: i32) -> i32
-@cfg(target_os: "linux")
 fn obsd_errno() -> *mut i32 { return unsafe { __errno_location() } }
 @cfg(target_os: "linux")
-fn obsd_nonblocking(fd: i32) -> bool { return unsafe { fcntl(fd, 2, 1) } == 0 && unsafe { fcntl(fd, 4, 2048) } == 0 }
-@cfg(target_os: "linux", target_arch: "x86_64")
-fn obsd_nofollow() -> i32 { return 0x20000 }
-@cfg(target_os: "linux", target_arch: "aarch64")
-fn obsd_nofollow() -> i32 { return 0x8000 }
-@cfg(target_os: "linux")
-fn obsd_open_audit(path: String) -> i32 { return unsafe { openat(-100, path, 0x2 | 0x40 | 0x400 | 0x800 | 0x80000 | obsd_nofollow(), 384) } }
-@cfg(target_os: "linux")
 fn obsd_dirent_offset() -> i64 { return 19 }
-@cfg(target_os: "linux")
-fn obsd_socket_level() -> i32 { return 1 }
-@cfg(target_os: "linux")
-fn obsd_socket_error() -> i32 { return 4 }
-@cfg(target_os: "linux")
-fn obsd_send_flags() -> i32 { return 0x4040 }
-@cfg(target_os: "linux")
-fn obsd_sockaddr(bytes: Bytes) { let _family = obs_write_le(bytes, 0, 2, 1) }
-@cfg(target_os: "linux")
-fn obsd_peer(fd: i32, owner: u32) -> bool {
-    let bytes = Bytes.owned_with_capacity(12) catch |_| { return false }; defer bytes.destroy(); bytes.set_len(12)
-    let size = Bytes.owned_with_capacity(4) catch |_| { return false }; defer size.destroy(); size.set_len(4); let _size = obs_write_le(size, 0, 4, 12)
-    return unsafe { getsockopt(fd, 1, 17, bytes.as_mut_ptr(), size.as_mut_ptr()) } == 0 && obs_read_le(size, 0, 4) == 12 && obs_read_le(bytes, 4, 4) == builtin.to[u64](owner)
-}
+extern "c" fn send(fd: i32, bytes: *mut u8, length: usize, flags: i32) -> i64
 
 struct ObsdIdentity { device: u64, inode: u64, owner: u32, mode: u32, }
 @cfg(target_os: "macos", target_arch: "aarch64")
@@ -193,6 +149,7 @@ fn obsd_trusted(info: ObsdIdentity, leaf: bool) -> bool {
 }
 struct ObsdDirectory { path: String, handle: i64, identity: ObsdIdentity, }
 fn obsd_directory(path: String) -> Option[ObsdDirectory] {
+    if !obs_mtls_c_text(path) { return None }
     let canonical = unsafe { keel_path_realpath(path) }; if canonical == "" { return None }
     let leaf = obsd_identity(path, -1, false) orelse { return None }; if !obsd_trusted(leaf, true) { return None }
     // Check every ancestor, including the root. Sticky system temp directories
@@ -212,10 +169,9 @@ fn obsd_directory(path: String) -> Option[ObsdDirectory] {
 fn obsd_directory_current(directory: ObsdDirectory) -> bool {
     let info = obsd_identity(directory.path, -1, false) orelse { return false }; return obsd_same(info, directory.identity)
 }
-fn obsd_socket_identity(directory: ObsdDirectory, name: String) -> Option[ObsdIdentity] {
+fn obsd_socket_identity(directory: ObsdDirectory, name: String) -> Option[Bytes] {
     if !obs_server_instance(name) || !obsd_directory_current(directory) { return None }
-    let info = obsd_identity(directory.path ++ "/" ++ name, -1, false) orelse { return None }
-    if (info.mode & 0xf000) != 0xc000 || (info.mode & 0xfff) != 384 { return None }; return Some(info)
+    return obs_uds_identify(unsafe { dirfd(directory.handle) }, name)
 }
 fn obsd_discover(directory: ObsdDirectory, limit: i64) -> Result[ObsServerDiscovery, ObsMtlsErr] {
     unsafe { rewinddir(directory.handle) }
@@ -234,64 +190,65 @@ fn obsd_discover(directory: ObsdDirectory, limit: i64) -> Result[ObsServerDiscov
         }
         return Err(ObsMtlsErr.Io)
     }
-    let eligible: fn(String) -> bool = move |name: String| -> bool { return obsd_socket_identity(directory, name).is_some() }
+    let eligible: fn(String) -> bool = move |name: String| -> bool {
+        let identity = obsd_socket_identity(directory, name) orelse { return false }; identity.destroy(); return true
+    }
     return obs_server_discover(next, eligible, limit)
 }
-fn obsd_wait(fd: i32, writing: bool, deadline: u64) -> bool {
-    let now = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }); if now >= deadline { return false }
-    let bytes = Bytes.owned_with_capacity(8) catch |_| { return false }; defer bytes.destroy(); bytes.set_len(8)
-    let _fd = obs_write_le(bytes, 0, 4, builtin.lossy_to[u64](fd)); let _events = obs_write_le(bytes, 4, 2, if writing { 4 } else { 1 })
-    let millis = (deadline - now + 999999) / 1000000
-    let timeout = builtin.lossy_to[i32](if millis > 2147483647 { 2147483647 } else { millis })
-    return unsafe { poll(bytes.as_mut_ptr(), 1, timeout) } > 0 && (obs_read_le(bytes, 6, 2) & 32) == 0
-}
-fn obsd_transfer(fd: i32, bytes: Bytes, start: i64, end: i64, writing: bool, deadline: u64) -> bool {
-    let mut at = start
-    while at < end {
-        if !obsd_wait(fd, writing, deadline) { return false }
-        let data = unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](at)) }
-        let length = builtin.lossy_to[usize](end - at)
-        let count = if writing { unsafe { send(fd, data, length, obsd_send_flags()) } } else { unsafe { recv(fd, data, length, 0) } }
-        if count < 0 { let error = unsafe { *obsd_errno() }; if error == 4 || error == 11 || error == 35 { continue }; return false }
-        if count == 0 || count > end - at { return false }; at += count
-    }
-    return true
-}
 fn obsd_exchange(directory: ObsdDirectory, name: String, request: ObsFrame, deadline: u64) -> Option[ObsFrame] {
-    let identity = obsd_socket_identity(directory, name) orelse { return None }
-    let path = directory.path ++ "/" ++ name; if byte_len(path) > 103 { return None }
-    let address = Bytes.owned_with_capacity(106) catch |_| { return None }; defer address.destroy(); address.set_len(106); obsd_sockaddr(address)
-    for i in 0..byte_len(path) { address.set(2 + i, builtin.truncate[u8](byte_at(path, i))) catch |_| { return None } }
-    let fd = unsafe { socket(1, 1, 0) }; if fd < 0 { return None }; defer { let _closed = unsafe { close(fd) } }
-    if !obsd_nonblocking(fd) { return None }
-    let connected = unsafe { connect(fd, address.as_mut_ptr(), 106) }
-    if connected != 0 && !obsd_wait(fd, true, deadline) { return None }
-    let error = Bytes.owned_with_capacity(4) catch |_| { return None }; defer error.destroy(); error.set_len(4); let size = Bytes.owned_with_capacity(4) catch |_| { return None }; defer size.destroy(); size.set_len(4); let _size = obs_write_le(size, 0, 4, 4)
-    if unsafe { getsockopt(fd, obsd_socket_level(), obsd_socket_error(), error.as_mut_ptr(), size.as_mut_ptr()) } != 0 || obs_read_le(error, 0, 4) != 0 || !obsd_peer(fd, identity.owner) { return None }
-    let current = obsd_socket_identity(directory, name) orelse { return None }; if !obsd_same(identity, current) { return None }
+    let identity = obsd_socket_identity(directory, name) orelse { return None }; defer identity.destroy()
     let wire = obs_encode_frame(request) orelse { return None }; defer wire.destroy()
-    if !obsd_transfer(fd, wire, 0, wire.len(), true, deadline) { return None }
-    let reply = Bytes.owned_with_capacity(32) catch |_| { return None }; defer reply.destroy(); reply.set_len(32)
-    if !obsd_transfer(fd, reply, 0, 32, false, deadline) { return None }
-    let length = obs_read_le(reply, 8, 4); if length > 65536 { return None }
-    reply.reserve(builtin.lossy_to[i64](length)) catch |_| { return None }; reply.set_len(32 + builtin.lossy_to[i64](length))
-    if !obsd_transfer(fd, reply, 32, reply.len(), false, deadline) { return None }
-    let after = obsd_socket_identity(directory, name) orelse { return None }; if !obsd_same(identity, after) { return None }
+    let now = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }); if now >= deadline { return None }
+    // Convert the remaining budget without rounding up. Reject late results
+    // below; a sub-millisecond remainder fails closed.
+    let remaining = (deadline - now) / 1000000; if remaining == 0 { return None }
+    let timeout = builtin.lossy_to[u32](if remaining > 4294967295 { 4294967295 } else { remaining })
+    let reply = obs_uds_exchange(unsafe { dirfd(directory.handle) }, name, identity, wire, timeout) orelse { return None }; defer reply.destroy()
+    if !obsd_directory_current(directory) || builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) >= deadline { return None }
     return obs_decode_frame(reply)
 }
+@cfg(target_os: "macos")
+extern "c" fn __openat(directory: i32, name: String, flags: i32, mode: i32) -> i32
+@cfg(target_os: "macos")
+fn obsd_audit_open(directory: i32, name: String) -> i32 {
+    // Darwin's fixed-argument entry preserves the creation mode on arm64.
+    // O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW.
+    return unsafe { __openat(directory, name, 0x2 | 0x200 | 0x4 | 0x1000000 | 0x100, 384) }
+}
+@cfg(target_os: "linux")
+extern "c" fn openat(directory: i32, name: String, flags: i32, mode: i32) -> i32
+@cfg(target_os: "linux", target_arch: "x86_64")
+fn obsd_audit_nofollow() -> i32 { return 0x20000 }
+@cfg(target_os: "linux", target_arch: "aarch64")
+fn obsd_audit_nofollow() -> i32 { return 0x8000 }
+@cfg(target_os: "linux")
+fn obsd_audit_open(directory: i32, name: String) -> i32 {
+    // O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW.
+    return unsafe { openat(directory, name, 0x2 | 0x40 | 0x800 | 0x80000 | obsd_audit_nofollow(), 384) }
+}
+fn obsd_audit_trusted(info: ObsdIdentity) -> bool {
+    return (info.mode & 0xf000) == 0x8000 && info.owner == unsafe { geteuid() } && (info.mode & 18) == 0
+}
 fn obsd_audit(path: String, record: String) -> bool {
-    let fd = obsd_open_audit(path); if fd < 0 { return false }; defer { let _closed = unsafe { close(fd) } }
+    if !obs_mtls_c_text(path) || !obs_mtls_c_text(record) || byte_at(record, byte_len(record) - 1) != 10 { return false }
+    for i in 0..byte_len(record) - 1 { if byte_at(record, i) == 10 { return false } }
+    let mut slash = -1
+    for i in 0..byte_len(path) { if byte_at(path, i) == 47 { slash = i } }
+    let name = byte_slice(path, slash + 1, byte_len(path)); if name == "" || name == "." || name == ".." { return false }
+    // The path-only C API reopens the file. Pin a trusted parent so another
+    // OS user cannot replace the checked entry between fstat and that open.
+    let directory = obsd_directory(path_dirname(path)) orelse { return false }; defer { let _closed = unsafe { closedir(directory.handle) } }
+    let parent = unsafe { dirfd(directory.handle) }; let fd = obsd_audit_open(parent, name)
+    if fd < 0 { return false }; defer { let _closed = unsafe { close(fd) } }
     let info = obsd_identity("", fd, false) orelse { return false }
-    if (info.mode & 0xf000) != 0x8000 || (info.mode & 18) != 0 || info.owner != unsafe { geteuid() } || unsafe { flock(fd, 6) } != 0 { return false }
-    defer { let _unlocked = unsafe { flock(fd, 8) } }
-    let length = unsafe { lseek(fd, 0, 2) }; if length < 0 { return false }
-    if length > 0 {
-        let tail = Bytes.owned_with_capacity(1) catch |_| { return false }; defer tail.destroy(); tail.set_len(1)
-        if unsafe { pread(fd, tail.as_mut_ptr(), 1, length - 1) } != 1 || tail.at(0) != Some(builtin.truncate[u8](10)) { return false }
-    }
-    let count = unsafe { write(fd, record, builtin.lossy_to[usize](byte_len(record))) }
-    if count == byte_len(record) && unsafe { fsync(fd) } == 0 { return true }
-    let _rollback = unsafe { ftruncate(fd, length) }; let _sync = unsafe { fsync(fd) }; return false
+    if !obsd_audit_trusted(info) || !obsd_directory_current(directory) { return false }
+    // Reopen through the canonical trusted path: Darwin cannot traverse a
+    // directory via /dev/fd. Keep both checked descriptors alive until sync.
+    return obs_server_audit_append(directory.path ++ "/" ++ name, record)
+}
+fn obsd_audit_start(path: String) -> bool {
+    // The C99 append contract requires one nonempty, newline-terminated record.
+    return obsd_audit(path, "{\"schema_version\":1,\"event\":\"startup\"}\n")
 }
 fn obsd_tls_valid(config: ObsMtlsConfig) -> bool {
     if !obs_mtls_config_valid(config) { return false }
@@ -360,10 +317,6 @@ fn obsd_serve(listener: ObsMtlsListener, directory: ObsdDirectory, options: Obsd
     obs_mtls_send(session, reply, builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 1000000000) catch |_| { return true }
     return true
 }
-fn obsd_shutdown_poll(watcher: i64) -> i64 {
-    // An already-expired reactor deadline returns before checking readiness.
-    return unsafe { keel_signal_wait_current(watcher, keel_monotonic_now_ns() + 1000000) }
-}
 pub fn obsd_run(arguments: Vec[String]) -> i64 {
     if arguments.len() == 2 && arguments.index_get(1) == "--help" {
         println("Usage: keel-obsd --listen <host:port> --uds-dir <dir> --cert <pem> --key <pem> --ca <pem> --audit-log <jsonl> [--max-instances 1..64] [--max-tokens 1..65536]")
@@ -372,16 +325,16 @@ pub fn obsd_run(arguments: Vec[String]) -> i64 {
     let options = obsd_parse_args(arguments) catch |error| { unsafe { keel_eprintln("keel-obsd: " ++ error) }; return 1 }
     if !obsd_tls_valid(options.tls) { unsafe { keel_eprintln("keel-obsd: invalid TLS credentials or CA") }; return 1 }
     let directory = obsd_directory(options.uds_dir) orelse { unsafe { keel_eprintln("keel-obsd: untrusted UDS directory") }; return 1 }; defer { let _closed = unsafe { closedir(directory.handle) } }
-    if !obsd_audit(options.audit_log, "") { unsafe { keel_eprintln("keel-obsd: invalid audit log") }; return 1 }
-    let watcher = unsafe { keel_signal_watch_shutdown() }; if watcher <= 0 { return 1 }; defer { unsafe { keel_signal_close(watcher) } }
+    if !obsd_audit_start(options.audit_log) { unsafe { keel_eprintln("keel-obsd: invalid audit log") }; return 1 }
+    if unsafe { keel_obs_install_stop_signals() } != 0 { return 1 }
     let listener = obs_mtls_listen(options.host, options.port, options.tls) catch |_| { unsafe { keel_eprintln("keel-obsd: cannot listen") }; return 1 }; defer obs_mtls_listener_destroy(listener)
     println(f"keel-obsd listening on port {obs_mtls_port(listener)}")
     if unsafe { fflush(ptr.from_addr[*mut void](0)) } != 0 { return 1 }
     while true {
-        let stop = obsd_shutdown_poll(watcher); if stop > 0 { return 0 }; if stop < 0 { return 1 }
+        if unsafe { keel_obs_stop_requested() } { return 0 }
         let arena = ArenaMgr.create(8388608); let mut healthy = true
         with (mem: arena) { healthy = obsd_serve(listener, directory, options) }
-        arena.destroy(); if !healthy { return 1 }
+        arena.destroy(); if !healthy { return if unsafe { keel_obs_stop_requested() } { 0 } else { 1 } }
     }
     return 0
 }
