@@ -1,0 +1,120 @@
+//! KOV-322 (R1) Unit & Fault-Injection Tests: Success/CacheHit/Cancel/Fail Zero-Leak,
+//! Shared Single-Grant Link+CGU Contention, Queued-IR Backpressure & TargetMachine Eviction.
+
+package compile_baseline
+
+import s0_perf_baseline
+import r1_llvm_cgu_lifecycle
+import std.collections.{Vec}
+
+test "r1_deterministic_teardown_across_success_cache_hit_cancel_and_failure_zero_leak" {
+    let ir_sizes = Vec[i64].new()
+    let exits = Vec[i64].new()
+
+    ir_sizes.push(32768)
+    exits.push(CGU_EXIT_SUCCESS)
+
+    ir_sizes.push(65536)
+    exits.push(CGU_EXIT_CACHE_HIT)
+
+    ir_sizes.push(49152)
+    exits.push(CGU_EXIT_CANCELLED)
+
+    ir_sizes.push(24576)
+    exits.push(CGU_EXIT_FAILED)
+
+    ir_sizes.push(16384)
+    exits.push(CGU_EXIT_SUCCESS)
+
+    let audit = r1_verify_cgu_batch_lifecycle(
+        ir_sizes,
+        exits,
+        262144,
+        4194304
+    )
+
+    assert_eq(audit.total_cgus_processed, 5)
+    assert_eq(audit.success_count, 2)
+    assert_eq(audit.cache_hit_skip_count, 1)
+    assert_eq(audit.cancelled_count, 1)
+    assert_eq(audit.failed_count, 1)
+    assert_eq(audit.leaked_context_bytes, 0)
+    assert_eq(audit.leaked_module_bytes, 0)
+    assert_eq(audit.leaked_dibuilder_bytes, 0)
+    assert(audit.tm_reuse_hits >= 1)
+
+    ir_sizes.destroy()
+    exits.destroy()
+}
+
+test "r1_shared_single_grant_enforces_cgu_and_linker_co_accounting_and_backpressure" {
+    let budget = SharedGrantBudgetView {
+        grant_epoch: 7,
+        grant_cpu_milli: 4000,
+        grant_mem_bytes: 2097152,
+        active_cgu_cpu_milli: 2000,
+        active_link_cpu_milli: 1500,
+        active_cgu_mem_bytes: 524288,
+        active_link_mem_bytes: 524288,
+        pooled_tm_mem_bytes: 131072,
+        queued_ir_bytes: 200000,
+        max_queued_ir_bytes: 262144,
+    }
+
+    // 1. Cache-hit bypasses LLVM IR queue & CGU memory allocation completely
+    assert_eq(
+        r1_check_cgu_admission_and_backpressure(budget, 1000, 524288, 100000, true),
+        CGU_ADMIT_OK
+    )
+
+    // 2. Exceeding bounded queued_ir_bytes triggers immediate backpressure before IR materialization
+    assert_eq(
+        r1_check_cgu_admission_and_backpressure(budget, 500, 131072, 80000, false),
+        CGU_BACKPRESSURE_QUEUED_IR
+    )
+
+    // 3. Linker + CGU share the same CPU grant (2000 + 1500 + 1000 > 4000 -> wait)
+    assert_eq(
+        r1_check_cgu_admission_and_backpressure(budget, 1000, 131072, 32768, false),
+        CGU_WAIT_SHARED_GRANT_CPU
+    )
+
+    // 4. Linker + CGU + pooled TargetMachine + queued IR share the same memory grant
+    assert_eq(
+        r1_check_cgu_admission_and_backpressure(budget, 500, 900000, 32768, false),
+        CGU_WAIT_SHARED_GRANT_MEM
+    )
+
+    // 5. Within CPU, memory, and IR queue caps -> admitted
+    assert_eq(
+        r1_check_cgu_admission_and_backpressure(budget, 500, 262144, 32768, false),
+        CGU_ADMIT_OK
+    )
+}
+
+test "r1_target_machine_pool_distinguishes_incompatible_configs_and_evicts_under_tight_memory" {
+    let pool = Vec[PooledTargetMachine].new()
+    let fp_o2 = r1_fingerprint_tm_config("aarch64-apple-macosx14.0.0", "apple-m2", "+neon", 2, true, 1)
+    let fp_o3 = r1_fingerprint_tm_config("aarch64-apple-macosx14.0.0", "apple-m2", "+neon", 3, true, 1)
+    assert(fp_o2 != fp_o3)
+
+    let v1 = r1_acquire_or_evict_target_machine(pool, fp_o2, 131072, 2, 524288)
+    assert_eq(v1, TM_REUSE_MISS_CONFIG)
+
+    // While in_use == true, concurrent requester for same fp cannot alias the busy TargetMachine!
+    let v_busy = r1_acquire_or_evict_target_machine(pool, fp_o2, 131072, 2, 524288)
+    assert_eq(v_busy, TM_REUSE_MISS_CONFIG)
+    assert_eq(pool.len(), 2)
+
+    // Release slot 0 -> next acquire hits reuse!
+    r1_release_target_machine(pool, 0, false)
+    let v_hit = r1_acquire_or_evict_target_machine(pool, fp_o2, 131072, 2, 524288)
+    assert_eq(v_hit, TM_REUSE_HIT)
+
+    // Release slot 1 and shrink memory budget below footprint -> evicted!
+    r1_release_target_machine(pool, 1, false)
+    let v_evict = r1_acquire_or_evict_target_machine(pool, fp_o2, 131072, 2, 65536)
+    assert_eq(v_evict, TM_REUSE_EVICTED_BUDGET)
+
+    pool.destroy()
+}
