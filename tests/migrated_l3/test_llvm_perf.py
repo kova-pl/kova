@@ -196,10 +196,13 @@ fn main() -> i64 {
 # context lookup pass without pulling in the task runtime.
 CONTEXT = r"""
 const KEY: Key[i64] = Key[i64] {}
-@no_suspend fn step(acc: i64, value: i64, i: i64) -> i64 {
+@no_suspend
+fn step(acc: i64, value: i64, i: i64) -> i64 {
     return acc.wrapping_add(value) ^ i
 }
-@inline(never) @no_suspend fn contextual(limit: i64, seed: i64) -> i64 {
+@inline(never)
+@no_suspend
+fn contextual(limit: i64, seed: i64) -> i64 {
     let mut acc = seed
     for i in 0..limit {
         let value = context.get(KEY) orelse { return -1 }
@@ -207,7 +210,9 @@ const KEY: Key[i64] = Key[i64] {}
     }
     return acc
 }
-@inline(never) @no_suspend fn trap_first(limit: i64, shift: i64) -> i64 {
+@inline(never)
+@no_suspend
+fn trap_first(limit: i64, shift: i64) -> i64 {
     let mut acc = 1
     for i in 0..limit {
         let next = acc << shift
