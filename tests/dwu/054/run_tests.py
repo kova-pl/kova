@@ -52,8 +52,11 @@ def command(openssl, *args, cwd):
 
 
 def certificates(root, openssl):
+    # LibreSSL can otherwise encode explicit parameters that TLS verifiers reject.
+    ec_key = ("-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+              "-pkeyopt", "ec_param_enc:named_curve")
     for name in ("ca", "rogue-ca"):
-        command(openssl, "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256",
+        command(openssl, "req", "-x509", *ec_key,
                 "-nodes", "-days", "2", "-subj", f"/CN={name}", "-keyout", f"{name}.key",
                 "-out", f"{name}.pem", "-addext", "basicConstraints=critical,CA:TRUE",
                 "-addext", "keyUsage=critical,keyCertSign,cRLSign", cwd=root)
@@ -73,7 +76,7 @@ def certificates(root, openssl):
              ("wrong-purpose", "keel-agent", "ca", "server"),
              ("rogue", "keel-agent", "rogue-ca", "client")]
     for name, cn, ca, purpose in specs:
-        command(openssl, "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+        command(openssl, "req", "-new", *ec_key, "-nodes",
                 "-subj", f"/CN={cn}", "-keyout", f"{name}.key", "-out", f"{name}.csr", cwd=root)
         dates = ["-startdate", "20010101000000Z", "-enddate", "20010102000000Z"] if "expired" in name else []
         command(openssl, "ca", "-batch", "-notext", "-config", "ca.cnf", "-cert", f"{ca}.pem",

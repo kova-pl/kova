@@ -755,6 +755,20 @@ class ObsdMtlsTests(unittest.TestCase):
         self.assertEqual((reply.opcode, reply.status, reply.flags), (OPEN_LEASE, OK, LEASE_REPLAYED))
         self.assertEqual(struct.unpack("<QQ", reply.payload)[0], lease)
 
+    def test_probe_open_accepts_delayed_uds_reply(self):
+        alpha = self.start_target(self.work, "alpha.sock", 0x11)
+
+        @contextmanager
+        def delay_reply(_reply):
+            time.sleep(0.2)
+            yield
+
+        with target_relay(self.uds / alpha.path.name, alpha) as on_open:
+            port = self.start_daemon(self.work / "slow.jsonl")
+            on_open(delay_reply)
+            lease = self.open_probe(port, alpha, "slow-target")
+            self.close_probe(port, alpha, lease)
+
     def test_retry_after_audit_result_failure(self):
         alpha = self.start_target(self.work, "alpha.sock", 0x11)
         audit = self.work / "retry.jsonl"
