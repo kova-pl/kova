@@ -26,7 +26,7 @@ if [[ ! -x "$compiler" ]]; then
     fi
 fi
 
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/kovar-dwu-038.XXXXXX")"
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/kova-dwu-038.XXXXXX")"
 cleanup() {
     rm -rf "$scratch"
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keel/Kovar semantic rename over JSON-RPC stdio."""
+"""Keel/Kova semantic rename over JSON-RPC stdio."""
 
 import json
 import sys
