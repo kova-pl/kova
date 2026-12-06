@@ -731,8 +731,9 @@ extern "C" Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options
         auto cgu = std::make_unique<keel_llvm_bridge_cgu>();
         llvm::TargetOptions machine_options;
         const bool wasm = triple.isWasm();
-        machine_options.FunctionSections = wasm;
-        machine_options.DataSections = wasm;
+        const bool separate_sections = wasm || triple.isOSBinFormatELF() || triple.isOSBinFormatCOFF();
+        machine_options.FunctionSections = separate_sections;
+        machine_options.DataSections = separate_sections;
         if (options->split_dwarf_name) {
             cgu->split_dwarf_name = options->split_dwarf_name;
             machine_options.MCOptions.SplitDwarfFile = cgu->split_dwarf_name;
