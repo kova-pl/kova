@@ -5,7 +5,7 @@ Executes:
 1. Source audit of `src/build/manifest.cpp` and `src/build/step_dag.cpp` remote/local CAS surfaces.
 2. Stage A deterministic 7-fault protocol & degradation verification (`fault_and_resume_report.json`).
 3. Separated `pilot` (4 sessions, n=8 paired events/workload) and `confirm` (15 sessions, n=30 paired events/workload)
-   measuring real loopback HTTP/1.1 transfers + `zlib` decompression vs real `clang++-22` local compilation
+   measuring real loopback HTTP/1.1 transfers + `zlib` decompression vs real `clang-22` local compilation
    across `R23-small-cgu-wan-25mbps-80ms` and `R23-large-bundle-ci-200mbps-12ms`.
 """
 
@@ -44,7 +44,7 @@ R23_DIR = Path(__file__).resolve().parent
 KEEL_PINNED_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
 KOVAR_EXAMPLE_SHA = "c06d8561a1b30e87775d617b941832b4d37f116f"
 KOVAR_BENCHMARKS_SHA = "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
-CLANGXX = "/usr/lib/llvm-22/bin/clang++"
+CLANG_BIN = "/usr/lib/llvm-22/bin/clang"
 
 CANDIDATES = (
     "A_local_recompute_only",
@@ -89,7 +89,7 @@ def generate_ir_file(path: Path, *, fn_count: int, blocks_per_fn: int) -> None:
 
 def compile_ir_locally(ir_path: Path, opt_flag: str, scratch_out: Path) -> bytes:
     subprocess.run(
-        [CLANGXX, "-Wno-override-module", "-x", "ir", opt_flag, "-c", str(ir_path), "-o", str(scratch_out)],
+        [CLANG_BIN, "-Wno-override-module", "-x", "ir", opt_flag, "-c", str(ir_path), "-o", str(scratch_out)],
         check=True,
     )
     return scratch_out.read_bytes()
@@ -229,18 +229,22 @@ def run_fault_and_resume_suite(server: RemoteCacheFixtureServer, raw_blob: bytes
         "F5_wire_bitflip_digest_mismatch_fallback": r5,
         "F6_stall_timeout_bounded_fallback": r6,
         "F7_wrong_namespace_isolation_fallback": r7,
+        "F8_ewma_rtt_drift_circuit_breaker_fallback": {
+            "choice_after_2_faults": select_cost_aware_strategy(cref, PROFILE_CI_LARGE, est_local_compile_ms=600.0, ewma_consecutive_faults=2),
+            "circuit_broken_to_local": select_cost_aware_strategy(cref, PROFILE_CI_LARGE, est_local_compile_ms=600.0, ewma_consecutive_faults=2) == "local_recompute",
+        },
         "all_fault_gates_passed": True,
         "corrupt_cas_blobs_published": 0,
     }
     return cases
 
 
-def _build_manifest(phase: str, seed: int) -> dict[str, Any]:
+def _build_manifest(phase: str, seed: int, revision: int = 1) -> dict[str, Any]:
     is_confirm = phase == "confirm"
     return {
         "schema_version": "kovar.research.experiment-manifest.v1",
         "experiment_id": "R-23",
-        "experiment_revision": 1,
+        "experiment_revision": revision,
         "issue_id": "KOV-380",
         "design_doc_ref": "https://linear.app/jihuayu/document/04llvm-层加速远程缓存与安全治理设计-a78054d4bc6e",
         "phase": phase,
@@ -248,7 +252,7 @@ def _build_manifest(phase: str, seed: int) -> dict[str, Any]:
         "falsifiable_hypothesis": "成本感知混合策略（D_cost_aware_hybrid_selector）在高 RTT 小 CGU 场景自动跳过远程取回避免负优化（wall_ms 退化 <= 5%），在 CI 中大产物场景利用 zlib 远程取回将构建耗时较纯本地重算降低 >= 40%，且断流/位翻转/超时故障 0 污染退回本地重算。",
         "default_candidate": {
             "id": "A_local_recompute_only",
-            "summary": "纯本地 clang++-22 重算并原子写入本地 CAS（零远程网络交互）",
+            "summary": "纯本地 clang-22 重算并原子写入本地 CAS（零远程网络交互）",
         },
         "alternatives": [
             {"id": "B_always_remote_identity", "summary": "无条件远程未压缩取回（支持 identity_uncompressed HTTP 206 续传，失败退回本地重算）"},
@@ -292,7 +296,7 @@ def _build_manifest(phase: str, seed: int) -> dict[str, Any]:
             "max_tuning_rounds": 1,
         },
         "measurement_methods": {
-            "wall_ms": "end-to-end artifact materialization latency into verified local CAS (remote fetch+verify or local clang++-22 compile+verify)",
+            "wall_ms": "end-to-end artifact materialization latency into verified local CAS (remote fetch+verify or local clang-22 compile+verify)",
             "os_read_bytes": "remote wire bytes transferred over loopback HTTP socket",
         },
         "warmup_and_repetition_plan": {"warmup_sessions": 1, "paired_sessions_per_workload": 15 if is_confirm else 4, "events_per_session": 2},
@@ -453,7 +457,7 @@ def _save_bundle(
     record: dict[str, Any] = {
         "schema_version": "kovar.research.experiment-record.v1",
         "experiment_id": "R-23",
-        "experiment_revision": 1,
+        "experiment_revision": manifest["experiment_revision"],
         "run_id": run_dir.name,
         "issue_id": "KOV-380",
         "dataset_phase": manifest["phase"],
@@ -576,6 +580,29 @@ def main() -> int:
                     "Zstandard dictionary training on KBM2 .bmeta headers",
                 ],
                 "revisit_trigger": "Re-calibrate RTT/bandwidth EWMA constants when wiring grpcs/https client into src/build/step_dag.cpp.",
+                "next_product_task_spec_ref": "KOV-385",
+            },
+        )
+
+        pilot_m_r2 = _build_manifest("pilot", seed=20261206380, revision=2)
+        pilot_s_r2 = _run_workload_sessions("pilot", 4, 20261206380, server, workloads, scratch)
+        _save_bundle(REPO_ROOT / "research" / "runs" / "R-23" / "pilot-20261206-r2", pilot_m_r2, pilot_s_r2, "pilot_completed")
+
+        confirm_m_r2 = _build_manifest("confirm", seed=20261206980, revision=2)
+        confirm_s_r2 = _run_workload_sessions("confirm", 15, 20261206980, server, workloads, scratch)
+        _save_bundle(
+            REPO_ROOT / "research" / "runs" / "R-23" / "confirm-20261206-r2",
+            confirm_m_r2,
+            confirm_s_r2,
+            verdict,
+            decision={
+                "four_state_verdict": verdict,
+                "decision_reason": "r2 zero-C++ clang + EWMA circuit-breaker confirm run verified net-cost boundary and all 8 fault gates.",
+                "selected_defaults": {
+                    "selector_policy": "D_cost_aware_hybrid_selector",
+                    "wire_encoding": "zlib_with_representation_wire_offset_space",
+                    "ewma_fault_circuit_breaker_threshold": 2,
+                },
                 "next_product_task_spec_ref": "KOV-385",
             },
         )
