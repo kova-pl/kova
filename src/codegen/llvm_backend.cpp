@@ -121,13 +121,11 @@ extern "C" void keel_backend_set_global_cache_dir(const char* path) {
 }
 
 namespace keel::codegen {
-
 const std::string* KirSourceLocationTable::file(uint32_t id) const noexcept {
     return id < files.size() ? &files[id] : nullptr;
 }
 
 namespace {
-
 int64_t monotonic_now_ns() {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -172,7 +170,6 @@ bool is_abi_compatible(const TargetDescriptor& a, const TargetDescriptor& b) noe
 }
 
 namespace {
-
 constexpr uint32_t kMaxUnicodeScalar = 0x10FFFF;
 constexpr uint32_t kFirstSurrogate = 0xD800;
 constexpr uint32_t kLastSurrogate = 0xDFFF;
@@ -2015,7 +2012,6 @@ private:
             if (host_text && !external) emit_stage1_host_text_entry(fn, lfn, sym_name);
         }
     }
-
 
     void emit_vtables() {
         const bool sharded = shard_count_ > 1;
@@ -4504,7 +4500,6 @@ private:
 }  // namespace
 
 namespace {
-
 class LoopCallInlineBudgetPass : public llvm::OptionalPassInfoMixin<LoopCallInlineBudgetPass> {
 public:
     llvm::PreservedAnalyses run(llvm::Module& module, llvm::ModuleAnalysisManager& am) {
@@ -5522,7 +5517,6 @@ bool measure_wasm_trace_functions(const std::string& path, build::WasmTraceSymbo
 }
 
 namespace detail {
-
 std::string find_native_runtime_archive(const std::filesystem::path& executable_dir,
                                         const std::filesystem::path& override_path,
                                         const std::filesystem::path& built_path,
@@ -6171,7 +6165,6 @@ bool LlvmBackend::link_shared_library(const std::vector<std::string>& obj_paths,
 }
 
 namespace {
-
 struct KirError {
     std::string message;
 };
@@ -9543,7 +9536,6 @@ extern "C" int64_t keel_backend_compile_kir(const char* kir_text,
 }
 
 namespace {
-
 struct KirLinkTimings {
     int64_t kir_deserialize_us = 0;
     int64_t llvm_lower_us = 0;
