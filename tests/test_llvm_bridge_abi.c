@@ -1,8 +1,19 @@
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#elif !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "llvm_bridge.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#if defined(__linux__)
+#include <sys/statvfs.h>
+#include <unistd.h>
+#endif
 
 #if KEEL_LLVM_BRIDGE_ABI_VERSION != 1
 #error This regression exercises LLVM bridge ABI v1.
@@ -536,6 +547,42 @@ static void test_link_validation(void)
 #endif
 }
 
+#ifndef _WIN32
+static void test_worker_launch_fallback(const char *directory)
+{
+    const keel_llvm_bridge_cgu_options options = {
+        {KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 1, NULL
+    };
+    char object[4096], output[4096];
+    const char *args[] = {"--export=main", object};
+    const keel_llvm_bridge_link_options link = {
+        options.target, KEEL_LLVM_BRIDGE_WASM_STANDALONE, output, args, 2
+    };
+    keel_llvm_bridge_cgu *cgu;
+
+    /* Force the extracted-worker fallback without a noexec mount. */
+    CHECK(setenv("KEEL_LLVM_BRIDGE_EXEC_DIR", "/dev/null", 1) == 0);
+#if defined(__linux__)
+    struct statvfs mount;
+    /* Typical Linux hosts provide writable temporary storage mounted noexec. */
+    if (statvfs("/dev/shm", &mount) == 0 && (mount.f_flag & ST_NOEXEC) &&
+        access("/dev/shm", W_OK | X_OK) == 0) {
+        CHECK(setenv("TMPDIR", "/dev/shm", 1) == 0);
+        CHECK(unsetenv("KEEL_LLVM_BRIDGE_EXEC_DIR") == 0);
+    }
+#endif
+    make_path(object, sizeof(object), directory, "worker fallback.o");
+    make_path(output, sizeof(output), directory, "worker fallback.wasm");
+    cgu = create(&options);
+    load_plain(cgu);
+    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_OK);
+    keel_llvm_bridge_cgu_destroy(cgu);
+    STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(file_contains(output, "\0asm", 4) && file_contains(output, "main", 4));
+    CHECK(remove(object) == 0 && remove(output) == 0);
+}
+#endif
+
 int main(int argc, char **argv)
 {
     const keel_llvm_bridge_target split_targets[] = {
@@ -566,5 +613,8 @@ int main(int argc, char **argv)
     test_x86_target();
 #endif
     test_link_validation();
+#ifndef _WIN32
+    test_worker_launch_fallback(argv[1]);
+#endif
     return 0;
 }
