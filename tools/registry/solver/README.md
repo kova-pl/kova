@@ -1,9 +1,12 @@
-# Kovar Registry Dependency Solver
+# Kova Registry Dependency Solver
 
 `tools/registry/solver/` is a deterministic, dependency-free resolver for
-`kovar.registry.index/v1` snapshots. It consumes the strict
+`kova.registry.index/v1` snapshots. It consumes the strict
 `tools/registry/index_format` model and SemVer implementation and performs no
 network or filesystem access from the library API.
+
+The shared index codec also accepts legacy `kovar.registry.index/v1` documents;
+resolve them through the same entry points.
 
 The resolver prefers the highest compatible published version, skips yanked
 versions unless they are pinned, locked, or explicitly allowed, and emits a

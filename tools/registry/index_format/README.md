@@ -1,7 +1,7 @@
-# Kovar Registry Index Format
+# Kova Registry Index Format
 
-This directory defines `kovar.registry.index/v1`, the immutable snapshot format
-between a Kovar sparse package registry and its clients. It is a dependency-free
+This directory defines `kova.registry.index/v1`, the immutable snapshot format
+between a Kova sparse package registry and its clients. It is a dependency-free
 Python 3.10+ reference implementation used by tools and acceptance tests; it
 does not perform network access.
 
@@ -17,7 +17,7 @@ Canonical JSON is one object with sorted member names:
 {
   "digest": "sha256:...",
   "epoch": 42,
-  "format": "kovar.registry.index/v1",
+  "format": "kova.registry.index/v1",
   "packages": [
     {
       "dependencies": {
@@ -80,7 +80,7 @@ The digest is:
 ```text
 sha256:<hex SHA-256 of canonical_json({
   "epoch": ...,
-  "format": "kovar.registry.index/v1",
+  "format": "kova.registry.index/v1",
   "packages": [...]
 })>
 ```
@@ -94,7 +94,7 @@ Canonical NDJSON starts with a header line and then one canonical package record
 per line:
 
 ```text
-{"digest":"sha256:...","epoch":42,"format":"kovar.registry.index/v1"}
+{"digest":"sha256:...","epoch":42,"format":"kova.registry.index/v1"}
 {"dependencies":{"build":[],"dev":[],"normal":[]},"name":"http_client",...}
 ```
 
@@ -143,8 +143,15 @@ and return a normalized `Snapshot`. `validate_snapshot` validates an in-memory
 value. Every failure derives from `IndexFormatError` and carries a stable
 `.code` plus a JSON-style `.path`.
 
-Downstream Kovar code, including `*.kova` consumers that shell out to tooling,
+Downstream Kova code, including `*.kova` consumers that shell out to tooling,
 should rely on the canonical bytes rather than preserving caller member order.
+
+Documents that use the legacy `kovar.registry.index/v1` identifier are also
+accepted. A parsed legacy document retains its wire identity and digest
+preimage, so it verifies and re-serializes byte-for-byte, including through the
+CLI. Newly constructed `PackageRecord` and `Snapshot` values default to
+`kova.registry.index/v1`; `Snapshot.format` always reports that canonical
+identity.
 
 ## CLI
 

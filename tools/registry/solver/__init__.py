@@ -1,4 +1,4 @@
-"""Deterministic dependency resolution for Kovar registry snapshots.
+"""Deterministic dependency resolution for Kova registry snapshots.
 
 The solver consumes ``tools.registry.index_format.Snapshot`` values and
 returns a stable package-to-version selection. Unsatisfiable requests raise

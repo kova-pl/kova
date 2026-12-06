@@ -18,8 +18,8 @@ def _read(path: str) -> bytes:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="kovar-registry-index",
-        description="Validate and canonicalize Kovar registry snapshots.",
+        prog="kova-registry-index",
+        description="Validate and canonicalize Kova registry snapshots.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

@@ -1,4 +1,4 @@
-"""Errors raised by the Kovar registry index format tooling."""
+"""Errors raised by the Kova registry index format tooling."""
 
 from __future__ import annotations
 

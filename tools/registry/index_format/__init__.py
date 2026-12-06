@@ -1,7 +1,9 @@
-"""Kovar package registry index format.
+"""Kova package registry index format.
 
 The package exposes strict parsing, deterministic serialization, validation,
-and a small command-line front end for ``kovar.registry.index/v1`` snapshots.
+and a small command-line front end for ``kova.registry.index/v1`` snapshots.
+Legacy ``kovar.registry.index/v1`` documents are accepted and retain their
+wire identity when round-tripped.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ from .errors import (
 )
 from .model import (
     FORMAT,
+    LEGACY_FORMAT,
     SNAPSHOT_DIGEST_ALGORITHM,
     Dependencies,
     Dependency,
@@ -55,6 +58,7 @@ from .semver import SemVer, VersionRequirement, version_sort_key
 
 __all__ = [
     "FORMAT",
+    "LEGACY_FORMAT",
     "SNAPSHOT_DIGEST_ALGORITHM",
     "Dependencies",
     "Dependency",
