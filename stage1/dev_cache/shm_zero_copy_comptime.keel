@@ -1,0 +1,341 @@
+//! D11 (KOV-925): LSP-to-CLI Lock-Free Seqlock Shared Memory Hot Ring (`ZeroCopyLogicView`)
+//! and `ComptimeVM` Fine-Grained Read-Set Memoization (`ReadDepDigest`).
+
+package dev_cache
+
+import std.collections.{Vec}
+
+pub const SHM_VIEW_MAGIC_V1: i64 = 0x4B5A435631
+pub const SHM_HEADER_WORDS: i64 = 6
+
+pub const SHM_READ_ZERO_COPY_HIT: i64 = 0
+pub const SHM_READ_MISS_NOT_FOUND: i64 = 1
+pub const SHM_READ_FALLBACK_CONCURRENT_WRITE: i64 = 2
+pub const SHM_READ_FALLBACK_CORRUPT_HEADER: i64 = 3
+
+pub const DEP_KIND_STRUCT_LAYOUT: i64 = 1
+pub const DEP_KIND_CONST_CELL: i64 = 2
+pub const DEP_KIND_TARGET_ABI: i64 = 3
+
+// Flat 8-byte-aligned shared-memory ring slot modeled over contiguous 64-bit words.
+// Word layout inside `flat_words` (zero heap allocation needed by reader!):
+//   [0]: SHM_VIEW_MAGIC_V1
+//   [1]: module_source_key
+//   [2]: symbol_count (S)
+//   [3]: mir_inst_count (M)
+//   [4]: payload_checksum
+//   [5]: reserved_align8 (0)
+//   [6 .. 6 + S - 1]: exported symbol signature hashes
+//   [6 + S .. 6 + S + M - 1]: canonical MIR instruction words
+pub struct ShmSeqlockSlot {
+    pub seq_generation: i64
+    pub module_id: i64
+    pub flat_words: Vec[i64]
+}
+
+pub fn shm_slot_destroy(slot: ShmSeqlockSlot) {
+    let fw = slot.flat_words
+    fw.destroy()
+}
+
+pub struct ShmZeroCopyReadResult {
+    pub status: i64
+    pub observed_generation: i64
+    pub symbol_count: i64
+    pub mir_inst_count: i64
+    pub heap_allocations: i64
+}
+
+pub struct ComptimeReadDep {
+    pub dep_kind: i64
+    pub target_id: i64
+    pub value_digest: i64
+}
+
+pub struct ComptimeWorldEntry {
+    pub dep_kind: i64
+    pub target_id: i64
+    pub current_value_digest: i64
+}
+
+pub struct ComptimeMemoRecord {
+    pub fn_logic_digest: i64
+    pub canonical_args_digest: i64
+    pub read_set_digest: i64
+    pub deps_start: i64
+    pub deps_len: i64
+    pub cached_result_digest: i64
+    pub saved_vm_steps: i64
+}
+
+pub struct ComptimeEvalOutcome {
+    pub memo_hit: bool
+    pub result_digest: i64
+    pub vm_steps_executed: i64
+}
+
+@no_suspend
+pub fn shm_compute_flat_checksum(module_key: i64, symbols: Vec[i64], mir_words: Vec[i64]) -> i64 {
+    let p: i64 = 1099511628211
+    let mut h: i64 = (1469598103934665603 ^ module_key).wrapping_mul(p)
+    h = (h ^ symbols.len()).wrapping_mul(p)
+    h = (h ^ mir_words.len()).wrapping_mul(p)
+    let mut i: i64 = 0
+    while i < symbols.len() {
+        h = (h ^ symbols.index_get(i)).wrapping_mul(p)
+        i += 1
+    }
+    i = 0
+    while i < mir_words.len() {
+        h = (h ^ mir_words.index_get(i)).wrapping_mul(p)
+        i += 1
+    }
+    return h & 0x7FFFFFFFFFFFFFFF
+}
+
+@no_suspend
+fn verify_flat_words_checksum(words: Vec[i64]) -> bool {
+    if words.len() < SHM_HEADER_WORDS {
+        return false
+    }
+    if words.index_get(0) != SHM_VIEW_MAGIC_V1 {
+        return false
+    }
+    let module_key = words.index_get(1)
+    let sym_cnt = words.index_get(2)
+    let mir_cnt = words.index_get(3)
+    let expected = words.index_get(4)
+    if sym_cnt < 0 || mir_cnt < 0 || words.len() != (SHM_HEADER_WORDS + sym_cnt + mir_cnt) {
+        return false
+    }
+    let p: i64 = 1099511628211
+    let mut h: i64 = (1469598103934665603 ^ module_key).wrapping_mul(p)
+    h = (h ^ sym_cnt).wrapping_mul(p)
+    h = (h ^ mir_cnt).wrapping_mul(p)
+    let mut i: i64 = 0
+    while i < sym_cnt {
+        h = (h ^ words.index_get(SHM_HEADER_WORDS + i)).wrapping_mul(p)
+        i += 1
+    }
+    i = 0
+    while i < mir_cnt {
+        h = (h ^ words.index_get(SHM_HEADER_WORDS + sym_cnt + i)).wrapping_mul(p)
+        i += 1
+    }
+    return (h & 0x7FFFFFFFFFFFFFFF) == expected
+}
+
+// LSP writer step 1: enter write section by advancing `seq_generation` to an ODD number.
+pub fn shm_seqlock_begin_write(slot: ShmSeqlockSlot) -> ShmSeqlockSlot {
+    let next_odd = if (slot.seq_generation & 1) == 0 {
+        slot.seq_generation + 1
+    } else {
+        slot.seq_generation
+    }
+    return ShmSeqlockSlot {
+        seq_generation: next_odd,
+        module_id: slot.module_id,
+        flat_words: slot.flat_words,
+    }
+}
+
+// LSP writer step 2: write 8-byte aligned `ZeroCopyLogicView` words and publish EVEN generation.
+pub fn shm_seqlock_publish_flat_view(
+    prev_slot: ShmSeqlockSlot,
+    module_id: i64,
+    module_source_key: i64,
+    symbols: Vec[i64],
+    mir_words: Vec[i64]
+) -> ShmSeqlockSlot {
+    let begin = shm_seqlock_begin_write(prev_slot)
+    let words = begin.flat_words
+    words.clear()
+
+    let csum = shm_compute_flat_checksum(module_source_key, symbols, mir_words)
+    words.push(SHM_VIEW_MAGIC_V1)
+    words.push(module_source_key)
+    words.push(symbols.len())
+    words.push(mir_words.len())
+    words.push(csum)
+    words.push(0)
+
+    let mut i: i64 = 0
+    while i < symbols.len() {
+        words.push(symbols.index_get(i))
+        i += 1
+    }
+    i = 0
+    while i < mir_words.len() {
+        words.push(mir_words.index_get(i))
+        i += 1
+    }
+
+    let published_even = begin.seq_generation + 1
+    return ShmSeqlockSlot {
+        seq_generation: published_even,
+        module_id: module_id,
+        flat_words: words,
+    }
+}
+
+// CLI reader: lock-free zero-copy validation over shared memory slot (`0` heap allocations!).
+// `gen_after_read` models the post-read atomic load of `seq_generation` to catch concurrent LSP writes.
+@no_suspend
+pub fn shm_seqlock_try_read_zero_copy(
+    slot: ShmSeqlockSlot,
+    expected_module_id: i64,
+    expected_module_source_key: i64,
+    gen_after_read: i64
+) -> ShmZeroCopyReadResult {
+    let gen_before = slot.seq_generation
+    if gen_before <= 0 || slot.module_id != expected_module_id {
+        return ShmZeroCopyReadResult {
+            status: SHM_READ_MISS_NOT_FOUND,
+            observed_generation: gen_before,
+            symbol_count: 0,
+            mir_inst_count: 0,
+            heap_allocations: 0,
+        }
+    }
+
+    // Odd generation or pre/post generation mismatch => writer active! Fallback cleanly to disk `.kview`.
+    if (gen_before & 1) != 0 || gen_before != gen_after_read {
+        return ShmZeroCopyReadResult {
+            status: SHM_READ_FALLBACK_CONCURRENT_WRITE,
+            observed_generation: gen_before,
+            symbol_count: 0,
+            mir_inst_count: 0,
+            heap_allocations: 0,
+        }
+    }
+
+    if !verify_flat_words_checksum(slot.flat_words) {
+        return ShmZeroCopyReadResult {
+            status: SHM_READ_FALLBACK_CORRUPT_HEADER,
+            observed_generation: gen_before,
+            symbol_count: 0,
+            mir_inst_count: 0,
+            heap_allocations: 0,
+        }
+    }
+
+    if slot.flat_words.index_get(1) != expected_module_source_key {
+        return ShmZeroCopyReadResult {
+            status: SHM_READ_MISS_NOT_FOUND,
+            observed_generation: gen_before,
+            symbol_count: 0,
+            mir_inst_count: 0,
+            heap_allocations: 0,
+        }
+    }
+
+    return ShmZeroCopyReadResult {
+        status: SHM_READ_ZERO_COPY_HIT,
+        observed_generation: gen_before,
+        symbol_count: slot.flat_words.index_get(2),
+        mir_inst_count: slot.flat_words.index_get(3),
+        heap_allocations: 0,
+    }
+}
+
+// O(1) direct in-place indexed reads on `ZeroCopyLogicView` without decoding into new `Vec`s!
+@no_suspend
+pub fn zero_copy_read_symbol_sig(slot: ShmSeqlockSlot, sym_index: i64) -> i64 {
+    return slot.flat_words.index_get(SHM_HEADER_WORDS + sym_index)
+}
+
+@no_suspend
+pub fn zero_copy_read_mir_word(slot: ShmSeqlockSlot, mir_index: i64) -> i64 {
+    let sym_cnt = slot.flat_words.index_get(2)
+    return slot.flat_words.index_get(SHM_HEADER_WORDS + sym_cnt + mir_index)
+}
+
+fn lookup_world_dep_digest(world: Vec[ComptimeWorldEntry], dep_kind: i64, target_id: i64) -> i64 {
+    let mut i: i64 = 0
+    while i < world.len() {
+        let w = world.index_get(i)
+        if w.dep_kind == dep_kind && w.target_id == target_id {
+            return w.current_value_digest
+        }
+        i += 1
+    }
+    return -1
+}
+
+@no_suspend
+pub fn compute_read_set_digest(deps: Vec[ComptimeReadDep]) -> i64 {
+    let p: i64 = 1099511628211
+    let mut h: i64 = 0x43545F5244534554
+    let mut i: i64 = 0
+    while i < deps.len() {
+        let d = deps.index_get(i)
+        h = (h ^ d.dep_kind).wrapping_mul(p)
+        h = (h ^ d.target_id).wrapping_mul(p)
+        h = (h ^ d.value_digest).wrapping_mul(p)
+        i += 1
+    }
+    return h & 0x7FFFFFFFFFFFFFFF
+}
+
+// Fine-grained `ComptimeVM` Read-Set Memoizer:
+// Reuses cached `@derive` / `comptime fn` output in 0 VM steps if and only if every recorded
+// `ComptimeReadDep` in its fine-grained read trace matches `world`!
+pub fn comptime_eval_with_read_set_memo(
+    memo_records: Vec[ComptimeMemoRecord],
+    memo_dep_pool: Vec[ComptimeReadDep],
+    world: Vec[ComptimeWorldEntry],
+    fn_logic_digest: i64,
+    canonical_args_digest: i64,
+    fresh_read_trace: Vec[ComptimeReadDep],
+    fresh_result_digest: i64,
+    fresh_vm_steps: i64
+) -> ComptimeEvalOutcome {
+    let mut i: i64 = memo_records.len()
+    while i > 0 {
+        i -= 1
+        let rec = memo_records.index_get(i)
+        if rec.fn_logic_digest == fn_logic_digest && rec.canonical_args_digest == canonical_args_digest {
+            let mut all_deps_valid = true
+            let mut k: i64 = 0
+            while k < rec.deps_len && all_deps_valid {
+                let dep = memo_dep_pool.index_get(rec.deps_start + k)
+                let cur_val = lookup_world_dep_digest(world, dep.dep_kind, dep.target_id)
+                if cur_val != dep.value_digest {
+                    all_deps_valid = false
+                }
+                k += 1
+            }
+            if all_deps_valid {
+                return ComptimeEvalOutcome {
+                    memo_hit: true,
+                    result_digest: rec.cached_result_digest,
+                    vm_steps_executed: 0,
+                }
+            }
+        }
+    }
+
+    // Cache miss or fine-grained read dependency invalidated -> record new read-set trace
+    let start_idx = memo_dep_pool.len()
+    let mut d: i64 = 0
+    while d < fresh_read_trace.len() {
+        memo_dep_pool.push(fresh_read_trace.index_get(d))
+        d += 1
+    }
+    let r_digest = compute_read_set_digest(fresh_read_trace)
+    memo_records.push(ComptimeMemoRecord {
+        fn_logic_digest: fn_logic_digest,
+        canonical_args_digest: canonical_args_digest,
+        read_set_digest: r_digest,
+        deps_start: start_idx,
+        deps_len: fresh_read_trace.len(),
+        cached_result_digest: fresh_result_digest,
+        saved_vm_steps: fresh_vm_steps,
+    })
+
+    return ComptimeEvalOutcome {
+        memo_hit: false,
+        result_digest: fresh_result_digest,
+        vm_steps_executed: fresh_vm_steps,
+    }
+}
