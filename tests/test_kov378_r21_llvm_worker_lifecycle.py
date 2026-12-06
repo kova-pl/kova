@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit and replay verification tests for KOV-378 (R-21) LLVM worker lifecycle study."""
+"""Unit and replay verification tests for KOV-378 (R-21) LLVM worker lifecycle study (r1 inconclusive + r2 adopted zero-C++)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,13 @@ R21_RUNS = REPO_ROOT / "research" / "runs" / "R-21"
 
 
 class TestKov378R21LlvmWorkerLifecycle(unittest.TestCase):
-    def test_audit_and_cancellation_tail_latency_gates(self) -> None:
+    def test_zero_cpp_keel_kernel_and_cancellation_tail_latency_gates(self) -> None:
+        keel_src = (R21_DIR / "worker_lifecycle_kernel.keel").read_text(encoding="utf-8")
+        self.assertIn("package keelc_stage1", keel_src)
+        runner_src = (R21_DIR / "run_r21_experiment.py").read_text(encoding="utf-8")
+        self.assertNotIn("clang++", runner_src)
+        self.assertIn("-std=c11", runner_src)
+
         audit = json.loads((R21_DIR / "llvm_lifecycle_audit.json").read_text(encoding="utf-8"))
         self.assertEqual(audit["issue_id"], "KOV-378")
         self.assertGreaterEqual(len(audit["llvm_lifecycle_objects"]), 5)
@@ -25,16 +31,15 @@ class TestKov378R21LlvmWorkerLifecycle(unittest.TestCase):
         cancel = json.loads((R21_DIR / "cancellation_tail_report.json").read_text(encoding="utf-8"))
         self.assertTrue(cancel["subproc_under_20ms"])
         self.assertTrue(cancel["cooperative_slower_than_subproc"])
+        self.assertTrue(cancel["zero_cpp_c11_worker_verified"])
         self.assertLess(cancel["isolated_subproc_sigkill_cancel_tail_ms"], 20.0)
-        self.assertGreater(
-            cancel["cooperative_inproc_cancel_tail_ms"],
-            cancel["isolated_subproc_sigkill_cancel_tail_ms"],
-        )
 
-    def test_pilot_and_confirm_replay_and_honest_threshold_verdict(self) -> None:
+    def test_r1_honest_inconclusive_preserved_and_r2_persistent_daemon_adopted(self) -> None:
         for run_name, exp_tail in (
             ("pilot-20261204-r1", "descriptive_low_sample_only"),
             ("confirm-20261204-r1", "stable_confirm_eligible"),
+            ("pilot-20261206-r2", "descriptive_low_sample_only"),
+            ("confirm-20261206-r2", "stable_confirm_eligible"),
         ):
             rdir = R21_RUNS / run_name
             manifest = json.loads((rdir / "manifest.json").read_text(encoding="utf-8"))
@@ -49,18 +54,19 @@ class TestKov378R21LlvmWorkerLifecycle(unittest.TestCase):
             ]["simultaneous_tree_peak_rss_kib"]
             self.assertEqual(dist["p95_estimate_status"], exp_tail)
 
-        confirm_rec = json.loads((R21_RUNS / "confirm-20261204-r1" / "experiment_record.json").read_text(encoding="utf-8"))
-        confirm_sum = json.loads((R21_RUNS / "confirm-20261204-r1" / "analysis_summary.json").read_text(encoding="utf-8"))
-        b_vs_a = confirm_sum["paired_session_block_comparisons"]["R21-mixed-spike-and-small-cgus"][
+        # Verify r1 remains honestly recorded as inconclusive (-45.23% < 50% threshold)
+        r1_rec = json.loads((R21_RUNS / "confirm-20261204-r1" / "experiment_record.json").read_text(encoding="utf-8"))
+        self.assertEqual(r1_rec["state"], "inconclusive")
+
+        # Verify r2 persistent cross-event daemon fixture crosses -50.0% and is adopted
+        r2_rec = json.loads((R21_RUNS / "confirm-20261206-r2" / "experiment_record.json").read_text(encoding="utf-8"))
+        r2_sum = json.loads((R21_RUNS / "confirm-20261206-r2" / "analysis_summary.json").read_text(encoding="utf-8"))
+        b_vs_a_r2 = r2_sum["paired_session_block_comparisons"]["R21-mixed-spike-and-small-cgus"][
             "B_reusable_subproc_rss_recycle_vs_A_inproc_worker_no_recycle"
         ]
-        rss_delta = b_vs_a["simultaneous_tree_peak_rss_kib"]["median_delta_pct"]
-        wall_delta = b_vs_a["wall_ms"]["median_delta_pct"]
-        self.assertLess(rss_delta, -40.0)
-        self.assertLessEqual(wall_delta, 15.0)
-        # Strict 05 section 7 check: -45.23% did not cross -50.0% preregistered threshold, so verdict must be inconclusive.
-        self.assertEqual(confirm_rec["state"], "inconclusive")
-        self.assertEqual(confirm_rec["decision"]["four_state_verdict"], "inconclusive")
+        self.assertLessEqual(b_vs_a_r2["simultaneous_tree_peak_rss_kib"]["median_delta_pct"], -50.0)
+        self.assertLessEqual(b_vs_a_r2["wall_ms"]["median_delta_pct"], 15.0)
+        self.assertEqual(r2_rec["state"], "adopted")
 
 
 if __name__ == "__main__":

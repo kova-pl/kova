@@ -1,0 +1,116 @@
+{
+  "schema_version": "kovar.research.experiment-manifest.v1",
+  "experiment_id": "R-28",
+  "experiment_revision": 2,
+  "issue_id": "KOV-385",
+  "design_doc_ref": "https://linear.app/jihuayu/document/04llvm-层加速远程缓存与安全治理设计-a78054d4bc6e",
+  "phase": "pilot",
+  "question": "如何在多租户 + 公共依赖缓存架构中严格阻断不可信 PR 对可信域的投毒与跨租户探测，同时用两阶段原子推广消除可信分支合流后的重复编译？",
+  "falsifiable_hypothesis": "三角色隔离 + HMAC 来源证明 + 两阶段原子指针切换协议（C_attested_staging_atomic_promote 配合外部 Fork 强制 D_fork_quarantine_clean_merge_rebuild）可保证不可信 PR 向可信域写入数为 0、推广中途崩溃 0 半成品暴露，并将可信分支 CI 校验+合流总构建耗时较合流二次重编（A）降低 >= 35%。",
+  "default_candidate": {
+    "id": "A_post_merge_double_compile",
+    "summary": "保守基线：PR 阶段使用临时隔离缓存编译，合入主干后丢弃前序产物并在可信 Runner 上从头二次重编发布"
+  },
+  "alternatives": [
+    {
+      "id": "C_attested_staging_atomic_promote",
+      "summary": "受控可信 Runner 隔离暂存（staging/<run_id>）+ HMAC ProvenanceAttestation + 合流两阶段原子指针提升"
+    },
+    {
+      "id": "D_fork_quarantine_clean_merge_rebuild",
+      "summary": "外部不可信 Fork PR 强制只读 trusted + 独立 quarantine/<run_id>，绝不直推 trusted，合流后由可信 Runner 干净重编提升"
+    }
+  ],
+  "independent_variables": [
+    "candidate_id in {A_post_merge_double_compile, C_attested_staging_atomic_promote, D_fork_quarantine_clean_merge_rebuild}",
+    "workload_id in {R28-ci-check-and-merge-promote-8cgu}"
+  ],
+  "controlled_variables": [
+    "identical 6 warm trusted CGUs + 2 modified LLVM IR CGUs compiled via clang-22 -O1",
+    "identical HMAC-SHA256 provenance verification and atomic head.json generation flip"
+  ],
+  "prototype_scope": "Multi-tenant CI cache trust broker, 8-scenario adversarial/crash suite, and promotion benchmark under research/r28_ci_trust_promotion/.",
+  "explicit_exclusions": [
+    "Remote build execution (RBE) and distributed ThinLTO (explicitly excluded by 04/KOV-385)"
+  ],
+  "pinned_revisions": {
+    "keel_sha": "8bea5cd6179acd7510cce291e7e3dad055606f1b",
+    "kovar_example_sha": "c06d8561a1b30e87775d617b941832b4d37f116f",
+    "kovar_benchmarks_sha": "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
+  },
+  "target_tuple": {
+    "os": "linux",
+    "arch": "x86_64",
+    "triple": "x86_64-unknown-linux-gnu",
+    "llvm": "22.1.8"
+  },
+  "capability_subset": [
+    "multi_tenant_namespace_acl",
+    "hmac_provenance_attestation",
+    "two_phase_atomic_head_flip",
+    "signing_key_revocation"
+  ],
+  "support_denominator": {
+    "total_registered_cases": 3,
+    "common_supported_cases": 3,
+    "silent_llvm_fallback_forbidden": true
+  },
+  "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
+  "edit_trace_refs": [
+    "ET-01",
+    "ET-04"
+  ],
+  "machine_and_environment": {
+    "host_kernel": "Linux 6.12.105+ x86_64",
+    "clang": "22.1.8",
+    "scratch_zone": "$HOME/.cache/kovar_e0_scratch/r28"
+  },
+  "cache_state_protocol": [
+    "remote_warm_local_cold"
+  ],
+  "resource_budget": {
+    "budget_basis": "bounded_pilot_initial",
+    "max_cpu_hours": 0.25,
+    "max_wall_minutes": 10,
+    "max_process_tree_rss_mib": 512,
+    "max_scratch_mib": 256,
+    "max_variant_count": 3,
+    "max_remote_bytes": 0,
+    "max_remote_requests": 0,
+    "max_tuning_rounds": 1
+  },
+  "measurement_methods": {
+    "wall_ms": "combined PR/branch CI verification + post-merge trusted cache promotion latency",
+    "scratch_allocated_bytes": "st_blocks * 512 across multi-zone broker storage"
+  },
+  "warmup_and_repetition_plan": {
+    "warmup_sessions": 1,
+    "paired_sessions_per_workload": 4,
+    "events_per_session": 2
+  },
+  "paired_randomization_seed": 20261206385,
+  "primary_metric": "wall_ms",
+  "guardrail_metrics": [
+    "os_write_bytes",
+    "scratch_allocated_bytes"
+  ],
+  "correctness_gates": [
+    "Untrusted PR writes into trusted namespace == 0 across all 8 adversarial scenarios",
+    "Mid-promotion crash before head.json flip leaves 0 dangling or unverified actions in trusted domain"
+  ],
+  "preregistered_thresholds": {
+    "attested_promote_wall_ms_reduction_pct_min": 35.0,
+    "fork_quarantine_overhead_pct_max": 10.0
+  },
+  "invalid_run_criteria": [
+    {
+      "code": "ENV_FS_FULL",
+      "description": "Scratch filesystem exhausted"
+    }
+  ],
+  "stopping_rules": [
+    "Adopt dual-path protocol (C for attested trusted runners + D for external untrusted fork PRs) if all 8 security/fault gates pass and C cuts wall_ms by >= 35% vs A"
+  ],
+  "analysis_script_ref": "research/harness/analyze_runs.py",
+  "artifact_retention_and_access": "Committed JSON summaries under research/runs/R-28/"
+}
