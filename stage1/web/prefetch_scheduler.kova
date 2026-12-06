@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: Apache-2.0 OR MIT
+//! Dependency-aware JS/Wasm loader scheduling, budgeted visible/intent prefetch,
+//! weak-network/Save-Data conservation, route cancellation, and 5-way failure policy (KOV-716 / Web P2).
+
+package stage1.web
+
+import std.collections.{Vec}
+
+pub enum ActivationHint {
+    EagerCriticalHandler,
+    VisibleViewport,
+    UserIntent,
+    ExplicitDemand,
+}
+
+pub enum NetworkConservationMode {
+    NormalBroadband,
+    SlowCellular,
+    SaveDataEnabled,
+}
+
+pub enum LoadErrorClass {
+    MimeMismatch,
+    CapabilityUnsupported,
+    CorruptedBytes,
+    AuthForbidden403,
+    NotFound404,
+    RouteCancelled,
+    NoSuspendUnpreloaded,
+}
+
+pub struct PrefetchBudgetPolicy {
+    pub max_total_concurrency: u32 = 4,
+    pub max_prefetch_concurrency: u32 = 2,
+    pub max_prefetch_gzip_bytes: u64 = 32768,
+    pub require_lcp_settled_for_visible: bool = true,
+    pub max_transient_retries: u32 = 1,
+}
+
+pub struct PartitionPhaseTiming {
+    pub partition_id: String,
+    pub fetch_ms: f64,
+    pub compile_ms: f64,
+    pub instantiate_ms: f64,
+    pub used_verified_fallback: bool,
+}
+
+pub struct PrefetchAdmissionReceipt {
+    pub admitted: bool,
+    pub reason: String,
+    pub projected_gzip_bytes: u64,
+}
+
+pub struct LoadFailureDecision {
+    pub error_class: LoadErrorClass,
+    pub max_retries: u32,
+    pub allow_verified_fallback: bool,
+}
+
+@pure @no_suspend
+pub fn evaluate_prefetch_admission(
+    hint: ActivationHint,
+    net_mode: NetworkConservationMode,
+    policy: PrefetchBudgetPolicy,
+    lcp_settled: bool,
+    inflight_prefetch_count: u32,
+    used_prefetch_gzip_bytes: u64,
+    closure_delta_gzip_bytes: u64,
+) -> PrefetchAdmissionReceipt {
+    let is_speculative = match hint {
+        ActivationHint.VisibleViewport => true,
+        ActivationHint.UserIntent => true,
+        ActivationHint.EagerCriticalHandler => false,
+        ActivationHint.ExplicitDemand => false,
+    }
+    if !is_speculative {
+        return PrefetchAdmissionReceipt {
+            admitted: true,
+            reason: "foreground_required_or_demand",
+            projected_gzip_bytes: used_prefetch_gzip_bytes,
+        }
+    }
+
+    let constrained = match net_mode {
+        NetworkConservationMode.NormalBroadband => false,
+        NetworkConservationMode.SlowCellular => true,
+        NetworkConservationMode.SaveDataEnabled => true,
+    }
+    if constrained {
+        return PrefetchAdmissionReceipt {
+            admitted: false,
+            reason: "suppressed_by_weak_network_or_save_data",
+            projected_gzip_bytes: used_prefetch_gzip_bytes,
+        }
+    }
+
+    let is_visible = match hint {
+        ActivationHint.VisibleViewport => true,
+        _ => false,
+    }
+    if is_visible && policy.require_lcp_settled_for_visible && !lcp_settled {
+        return PrefetchAdmissionReceipt {
+            admitted: false,
+            reason: "deferred_until_lcp_settled",
+            projected_gzip_bytes: used_prefetch_gzip_bytes,
+        }
+    }
+
+    if inflight_prefetch_count >= policy.max_prefetch_concurrency {
+        return PrefetchAdmissionReceipt {
+            admitted: false,
+            reason: "prefetch_concurrency_cap_reached",
+            projected_gzip_bytes: used_prefetch_gzip_bytes,
+        }
+    }
+
+    let projected = used_prefetch_gzip_bytes + closure_delta_gzip_bytes
+    if projected > policy.max_prefetch_gzip_bytes {
+        return PrefetchAdmissionReceipt {
+            admitted: false,
+            reason: "prefetch_byte_budget_exceeded",
+            projected_gzip_bytes: projected,
+        }
+    }
+
+    return PrefetchAdmissionReceipt {
+        admitted: true,
+        reason: "admitted_within_budget",
+        projected_gzip_bytes: projected,
+    }
+}
+
+@pure @no_suspend
+pub fn classify_load_failure_policy(
+    http_status: u32,
+    mime_ok: bool,
+    capability_ok: bool,
+    integrity_ok: bool,
+    fallback_verified_equivalent: bool,
+    max_transient_retries: u32,
+) -> LoadFailureDecision {
+    if http_status == 403 {
+        return LoadFailureDecision {
+            error_class: LoadErrorClass.AuthForbidden403,
+            max_retries: 0,
+            allow_verified_fallback: false,
+        }
+    }
+    if http_status == 404 {
+        return LoadFailureDecision {
+            error_class: LoadErrorClass.NotFound404,
+            max_retries: max_transient_retries,
+            allow_verified_fallback: false,
+        }
+    }
+    if !capability_ok {
+        return LoadFailureDecision {
+            error_class: LoadErrorClass.CapabilityUnsupported,
+            max_retries: 0,
+            allow_verified_fallback: fallback_verified_equivalent,
+        }
+    }
+    if !mime_ok {
+        return LoadFailureDecision {
+            error_class: LoadErrorClass.MimeMismatch,
+            max_retries: 0,
+            allow_verified_fallback: fallback_verified_equivalent,
+        }
+    }
+    if !integrity_ok {
+        return LoadFailureDecision {
+            error_class: LoadErrorClass.CorruptedBytes,
+            max_retries: max_transient_retries,
+            allow_verified_fallback: fallback_verified_equivalent,
+        }
+    }
+    return LoadFailureDecision {
+        error_class: LoadErrorClass.CorruptedBytes,
+        max_retries: max_transient_retries,
+        allow_verified_fallback: fallback_verified_equivalent,
+    }
+}
