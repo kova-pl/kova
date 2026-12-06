@@ -1,4 +1,10 @@
-# Kova
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/brand/kova-wordmark-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="./assets/brand/kova-wordmark-light.svg" />
+    <img alt="Kova" src="./assets/brand/kova-wordmark-light.svg" height="72" />
+  </picture>
+</p>
 
 [Kova](https://github.com/kova-pl/kova) is a systems programming language focused on ownership and memory safety, structured concurrency, and a self-hosted native/Wasm compiler toolchain.
 
@@ -15,3 +21,7 @@ CI workflows can use the [`kova-pl/setup-kova`](https://github.com/kova-pl/setup
 ## License
 
 Original Kova code is dual-licensed under the [Apache License, Version 2.0](./LICENSE-APACHE) or the [MIT License](./LICENSE-MIT), at your option (`Apache-2.0 OR MIT`). See [LICENSE](./LICENSE) for details.
+
+### Brand & Artwork Copyright
+
+The **Kova** name, logo, wordmark, and artwork under [`assets/brand/`](./assets/brand/) are **not open source** — they are separately copyrighted (`Copyright (c) 2026 Huayu Ji. All rights reserved.`) and excluded from the Apache-2.0 / MIT code licenses. See [TRADEMARK.md](./TRADEMARK.md) for permitted referential uses.
