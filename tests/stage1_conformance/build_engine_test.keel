@@ -9,21 +9,21 @@ import build_options
 import std.collections.{Vec}
 import std.bytes.{Bytes}
 import std.mem.{ArenaMgr}
-extern "c" fn keel_make_temp_dir(prefix: String) -> String
-extern "c" fn keel_remove_dir(path: String) -> i64
+extern "C" fn keel_make_temp_dir(prefix: String) -> String
+extern "C" fn keel_remove_dir(path: String) -> i64
 fn engine_test_ok[T](result: Result[T, String]) -> T {
     return match result { Ok(value) => value, Err(error) => { assert_msg(false, error); engine_test_ok(result) } }
 }
-fn engine_test_void(result: Result[void, String]) { result catch |error| { assert_msg(false, error) } }
+fn engine_test_void(result: Result[void, String]) { result catch error { assert_msg(false, error) } }
 fn engine_test_bytes(text: String) -> Bytes {
-    let bytes = Bytes.create() catch |_| { assert_msg(false, "allocation failed"); return engine_test_bytes(text) }
-    bytes.append_str(text) catch |_| { assert_msg(false, "allocation failed") }
+    let bytes = Bytes.create() catch { assert_msg(false, "allocation failed"); return engine_test_bytes(text) }
+    bytes.append_str(text) catch { assert_msg(false, "allocation failed") }
     return bytes
 }
 fn engine_test_error[T](result: Result[T, String], expected: String) {
     match result {
-        Ok(_) => { assert_msg(false, "expected error: " ++ expected) },
-        Err(message) => { assert_msg(build_text_contains(message, expected), "diagnostic: " ++ message) },
+        Ok(_) => { assert_msg(false, "expected error: " + expected) },
+        Err(message) => { assert_msg(build_text_contains(message, expected), "diagnostic: " + message) },
     }
 }
 fn engine_test_manifest(source: String) -> BuildManifest { return engine_test_ok(build_check_manifest(source, "keel.mod", None)) }
@@ -32,7 +32,7 @@ fn test_engine_manifests() {
     engine_test_error(build_check_manifest("", "unknown", None), "unsupported manifest")
     engine_test_error(build_check_manifest("Workspace {members: []}", "mod.kova", None), "missing Mod")
     engine_test_error(build_check_manifest("Mod {name: \"app\", deps: {lib: .workspace}}", "mod.kova", None), "requires a workspace")
-    let combined = engine_test_ok(build_check_manifest("Workspace {members: [], deps: {shared: {package: \"lib\", path: \"lib\", options: {enabled: false}}}}; " ++
+    let combined = engine_test_ok(build_check_manifest("Workspace {members: [], deps: {shared: {package: \"lib\", path: \"lib\", options: {enabled: false}}}}; " +
         "Mod {name: \"app\", deps: {local: .workspace(\"shared\")}, build_deps: {generator: .workspace(\"shared\")}, dev_deps: {dev: .workspace(\"shared\")}}", "mod.kova", None))
     defer build_manifest_destroy(combined)
     assert_msg(combined.deps.index_get(0).package == "lib", "workspace alias resolved")
@@ -40,7 +40,7 @@ fn test_engine_manifests() {
     engine_test_error(build_check_manifest("Workspace {members: [], deps: {}}; Mod {name: \"app\", deps: {lib: .workspace}}", "mod.kova", None), "missing workspace dependency")
 }
 fn test_engine_planning() {
-    let app = engine_test_manifest("{name: \"app\", dependencies: [\"generator\"], deps: {renamed: {package: \"lib\", path: \"lib\", options: {enabled: true}}, " ++
+    let app = engine_test_manifest("{name: \"app\", dependencies: [\"generator\"], deps: {renamed: {package: \"lib\", path: \"lib\", options: {enabled: true}}, " +
         "optional: {path: \"absent\", lazy: true}}, build_deps: {generator: {path: \"generator\"}}, dev_deps: {dev: {path: \"dev\"}}}")
     let lib = engine_test_manifest("{name: \"lib\"}"); let generator = engine_test_manifest("{name: \"generator\"}"); let dev = engine_test_manifest("{name: \"dev\"}")
     defer build_manifest_destroy(app); defer build_manifest_destroy(lib); defer build_manifest_destroy(generator); defer build_manifest_destroy(dev)
@@ -71,7 +71,7 @@ fn test_engine_planning() {
     engine_test_error(build_engine_new("c", "wasm32-wasi", false, "-O1", "none", false), "optimization")
 }
 fn test_engine_lazy_requirements(cache: BuildCas) {
-    let consumer = engine_test_manifest("{name: \"lazy_consumer\", deps: {local: {package: \"app\", path: \"app\", lazy: true, " ++
+    let consumer = engine_test_manifest("{name: \"lazy_consumer\", deps: {local: {package: \"app\", path: \"app\", lazy: true, " +
         "fingerprint: 0x123456781f6a832c, options: {enabled: true}}}}")
     let producer = engine_test_manifest("{name: \"app\"}")
     defer build_manifest_destroy(consumer); defer build_manifest_destroy(producer)
@@ -133,7 +133,7 @@ fn test_engine_cache_query(cache: BuildCas) {
         return Ok(BuildActionOutput { bytes: engine_test_bytes("query output"), used: Vec[BuildUsedSymbols].new() })
     }
     let first = engine_test_ok(build_cached_action(cache, "query", upstreams, execute)); first.bytes.destroy()
-    let hit = engine_test_ok(build_cache_lookup(cache, "query", upstreams)) orelse { assert_msg(false, "warm query"); return }
+    let Some(hit) = engine_test_ok(build_cache_lookup(cache, "query", upstreams)) else { assert_msg(false, "warm query"); return }
     assert_msg(hit.hit && hit.cutoff == 0, "exact query"); hit.bytes.destroy(); assert_eq(calls.index_get(0), 1)
     let changed = engine_test_ok(build_cache_lookup(cache, "changed", upstreams)); assert_msg(!changed.is_some(), "input invalidation")
     let symbols = Vec[BuildSymbol].new(); defer symbols.destroy()
@@ -149,7 +149,7 @@ fn test_engine_cache_query(cache: BuildCas) {
     upstreams.set(0, engine_test_ok(build_bmeta("lib", symbols, build_blake3_hex("lib-v2"))))
     let exact_path = build_cache_path("ac", build_action_key("cutoff-query", upstreams))
     assert_msg(!cache.fs.is_file(exact_path), "no promoted record")
-    let early = engine_test_ok(build_cache_lookup(cache, "cutoff-query", upstreams)) orelse { assert_msg(false, "semantic query"); return }
+    let Some(early) = engine_test_ok(build_cache_lookup(cache, "cutoff-query", upstreams)) else { assert_msg(false, "semantic query"); return }
     assert_eq(early.cutoff, 1); early.bytes.destroy()
     assert_msg(!cache.fs.is_file(exact_path), "query must not publish")
     engine_test_void(cache.fs.write_all(build_cas_path(consumer_digest), "corrupt"))
@@ -165,7 +165,7 @@ fn engine_test_summary(pkg: String, signature: String, unused_body: String, futu
     if future { symbols.push(build_symbol(0, "future", "fn future()", false, false, "")) }
     let metadata = engine_test_ok(build_bmeta(pkg, symbols, "")); defer metadata.symbols.destroy()
     // JSON with whitespace enters through the same normalization as KBM2.
-    return engine_test_bytes("\n  " ++ build_bmeta_json(metadata) ++ "\n")
+    return engine_test_bytes("\n  " + build_bmeta_json(metadata) + "\n")
 }
 fn engine_test_counts(calls: Vec[i64], lib: i64, app: i64, binary: i64) {
     assert_eq(calls.index_get(0), lib); assert_eq(calls.index_get(1), app); assert_eq(calls.index_get(2), binary); assert_eq(calls.index_get(3), 0)
@@ -201,7 +201,7 @@ fn test_engine_execution(cache: BuildCas, root: String) {
             metadata.destroy(); metadata = normalized
         }
         if state.index_get(4) == name { metadata.destroy(); return Ok(BuildEngineArtifact { bytes: engine_test_bytes("bad metadata"), bmeta: engine_test_bytes("{}"), used: used }) }
-        let mut text = name ++ ":" ++ build_i64_text(calls.index_get(slot))
+        let mut text = name + ":" + build_i64_text(calls.index_get(slot))
         if name == "library" { text = state.index_get(2) }
         let mut d = 0
         while d < deps.len() { let dependency = deps.index_get(d)
@@ -222,7 +222,7 @@ fn test_engine_execution(cache: BuildCas, root: String) {
     assert_eq(cold.len(), 3); assert_eq(cold.index_get(0).step, lib_id); assert_eq(cold.index_get(1).step, app_id); assert_eq(cold.index_get(2).step, binary_id)
     assert_msg(!cold.index_get(0).hit && !cold.index_get(1).hit && !cold.index_get(2).hit, "cold dependency execution")
     let direct = Vec[BuildEngineResult].new(); defer direct.destroy(); direct.push(cold.index_get(0))
-    let queried = engine_test_ok(build_engine_cache_lookup(engine, cache, app_id, direct)) orelse { assert_msg(false, "engine cache query"); return }
+    let Some(queried) = engine_test_ok(build_engine_cache_lookup(engine, cache, app_id, direct)) else { assert_msg(false, "engine cache query"); return }
     let queried_results = Vec[BuildEngineResult].new(); queried_results.push(queried); build_engine_results_destroy(queried_results)
     direct.clear(); build_engine_results_destroy(cold); engine_test_counts(calls, 1, 1, 1)
     let other = engine_test_ok(build_cas_open(root)); defer build_cas_close(other)
