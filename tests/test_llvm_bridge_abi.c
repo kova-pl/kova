@@ -315,6 +315,12 @@ static void test_native(const char *directory, const char *sdk)
     link.argument_count = 4;
     STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
     args[3] = "-orphan-handling=error";
+    /* ELF LLD requires two dashes for remarks options. One dash selects -o. */
+    args[4] = "-opt-remarks-format";
+    args[5] = "yaml";
+    link.argument_count = 6;
+    STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_INVALID_ARGUMENT);
+    args[4] = "--opt-remarks-format";
 #endif
     (void)sdk;
     STATUS(keel_llvm_bridge_link_native(&link, &error), KEEL_LLVM_BRIDGE_OK);
