@@ -644,8 +644,7 @@ ENDFN
 
 #if KEEL_TEST_LEGACY_STAGE0
 void test_inline_select(const std::filesystem::path& work) {
-    // Keep the legacy select fixture intact for Stage-0, which requires
-    // `recv(channel) => |value|` to bind a receive result.
+    // Stage-0 requires `recv(channel) => |value|` to bind a select receive result.
     const auto source = work / "select.keel";
     {
         std::ofstream output(source);
@@ -657,10 +656,10 @@ fn main() -> i64 {
     let b = Channel.create(1)
     defer b.destroy()
 
-    a.send(11) catch |_| { assert_eq(0, 1) }
+    a.send(11) catch { assert_eq(0, 1) }
     let first = select {
-        recv(a) => |v| { v catch |_| { -1 } },
-        recv(b) => |v| { v catch |_| { -2 } },
+        recv(a) => |v| { v catch { -1 } },
+        recv(b) => |v| { v catch { -2 } },
         send(b, 33) => 3,
         tick(0) => 4,
         canceled => 5,
@@ -672,10 +671,10 @@ fn main() -> i64 {
         tick(0) => 2,
     }
     assert_eq(sent, 1)
-    assert_eq(b.recv() catch |_| { -1 }, 44)
+    assert_eq(b.recv() catch { -1 }, 44)
 
     let ticked = select {
-        recv(a) => |v| { v catch |_| { -1 } },
+        recv(a) => |v| { v catch { -1 } },
         tick(0) => 2,
     }
     assert_eq(ticked, 2)
@@ -728,28 +727,39 @@ fn main() -> i64 {
               dyn.ir.find("!invariant.load") != std::string::npos,
           "dyn_call vtable slot loads carry !invariant.load");
 
-    // Stage-0 uses `orelse` for the early-return paths in this hoisting fixture.
+    // Match the Option explicitly because Stage-0 lacks `let ... else` guards.
     const auto context_source = work / "context.keel";
     {
         std::ofstream output(context_source);
         output << R"KEL(import std.task.{TaskMgr}
 const KEY: Key[i64] = Key[i64] {}
-@no_suspend fn step(acc: i64, value: i64, i: i64) -> i64 {
+@no_suspend
+fn step(acc: i64, value: i64, i: i64) -> i64 {
     return acc.wrapping_add(value) ^ i
 }
-@inline(never) @no_suspend fn contextual(limit: i64, seed: i64) -> i64 {
+@inline(.never)
+@no_suspend
+fn contextual(limit: i64, seed: i64) -> i64 {
     let mut acc = seed
     for i in 0..limit {
-        let value = context.get(KEY) orelse { return -1 }
+        let value = match context.get(KEY) {
+            Some(value) => value,
+            None => { return -1 },
+        }
         acc = step(acc, value, i)
     }
     return acc
 }
-@inline(never) @no_suspend fn trap_first(limit: i64, shift: i64) -> i64 {
+@inline(.never)
+@no_suspend
+fn trap_first(limit: i64, shift: i64) -> i64 {
     let mut acc = 1
     for i in 0..limit {
         let next = acc << shift
-        let value = context.get(KEY) orelse { return -1 }
+        let value = match context.get(KEY) {
+            Some(value) => value,
+            None => { return -1 },
+        }
         acc = next ^ value
     }
     return acc
