@@ -668,17 +668,21 @@ int keel_rt_host_audit_write(const char *path, const char *record, int64_t lengt
     if (length > 65536) return -1;
     wchar_t *wide = host_wide(path);
     if (!wide) return -1;
-    const HANDLE file = CreateFileW(wide, FILE_APPEND_DATA | FILE_READ_ATTRIBUTES,
+    const HANDLE file = CreateFileW(wide, GENERIC_WRITE | FILE_READ_ATTRIBUTES,
                                     FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
                                     FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     free(wide);
     if (file == INVALID_HANDLE_VALUE) return -1;
     BY_HANDLE_FILE_INFORMATION info;
+    // Use the append offset while retaining the write access needed to flush.
+    OVERLAPPED append = {0};
+    append.Offset = MAXDWORD;
+    append.OffsetHigh = MAXDWORD;
     DWORD count = 0;
     const bool written = GetFileType(file) == FILE_TYPE_DISK &&
                          GetFileInformationByHandle(file, &info) &&
                          !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) &&
-                         WriteFile(file, record, (DWORD)length, &count, NULL) &&
+                         WriteFile(file, record, (DWORD)length, &count, &append) &&
                          count == (DWORD)length && FlushFileBuffers(file);
     const bool closed = CloseHandle(file) != 0;
 #else
