@@ -45,19 +45,12 @@ def replay_lean4_file(lean_file: Path, expected_theorems: list[str]) -> dict[str
         return {"accepted": False, "evidence_kind": "unsupported", "lean_version": lean_version, "reason": "lean4_kernel_rejected_file", "output": combined}
 
     axioms_by_thm: dict[str, list[str]] = {}
-    pat_deps = re.compile(r"^'([^']+)' depends on axioms: \[([^\]]*)\]$")
-    pat_none = re.compile(r"^'([^']+)' does not depend on any axioms$")
-    for line in combined.splitlines():
-        line = line.strip()
-        m1 = pat_deps.match(line)
-        if m1:
-            axioms_by_thm.setdefault(m1.group(1), []).extend(
-                ax.strip() for ax in m1.group(2).split(",") if ax.strip()
-            )
-        else:
-            m2 = pat_none.match(line)
-            if m2:
-                axioms_by_thm.setdefault(m2.group(1), [])
+    pat_deps = re.compile(r"^'([^']+)' depends on axioms: \[([^\]]*)\]$", re.MULTILINE)
+    pat_none = re.compile(r"^'([^']+)' does not depend on any axioms$", re.MULTILINE)
+    for theorem, deps in pat_deps.findall(combined):
+        axioms_by_thm.setdefault(theorem, []).extend(ax.strip() for ax in deps.split(",") if ax.strip())
+    for theorem in pat_none.findall(combined):
+        axioms_by_thm.setdefault(theorem, [])
 
     reasons: list[str] = []
     for thm in expected_theorems:

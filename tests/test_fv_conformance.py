@@ -1,6 +1,7 @@
 """Run verification fixtures beside their package-private Stage-1 dependencies."""
 
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,8 +16,13 @@ class TestVerificationConformance(unittest.TestCase):
         root = Path(__file__).resolve().parents[1]
         compiler = find_keelc(root)
         directory = root / "tests" / "stage1_conformance"
-        fixtures = sorted([*directory.glob("fv_*_test.keel"), *directory.glob("cpa_*_test.keel")])
+        fixtures = sorted(
+            fixture
+            for prefix in ("fv_", "cpa_", "abi_verif_", "rt_verif_")
+            for fixture in directory.glob(f"{prefix}*_test.keel")
+        )
         self.assertTrue(fixtures, "No verification conformance fixtures found")
+        fixtures.append(root / "tests" / "fv_kova_corpus" / "verified_algorithms.kova")
         with tempfile.TemporaryDirectory(prefix="keel-fv-") as scratch:
             source_dir = Path(scratch)
             for module in (root / "stage1").glob("*.keel"):
@@ -32,6 +38,13 @@ class TestVerificationConformance(unittest.TestCase):
                             env={**os.environ, "KEEL_STD_DIR": str(root / "std")},
                             capture_output=True, text=True, timeout=120,
                         )
-                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        transcript = result.stdout + result.stderr
+                        self.assertEqual(result.returncode, 0, transcript)
+                        expected = re.findall(
+                            r'^@test\("([^"]+)"\)', source.read_text(encoding="utf-8"), re.MULTILINE,
+                        )
+                        self.assertTrue(expected, f"{fixture.name} has no tests")
+                        passed = re.findall(r"^\[PASS\] (.+)$", transcript, re.MULTILINE)
+                        self.assertCountEqual(passed, expected, transcript)
                     finally:
                         source.unlink()
