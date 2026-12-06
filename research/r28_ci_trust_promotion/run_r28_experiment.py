@@ -7,7 +7,7 @@ Executes:
    (`security_and_fault_report.json`), including proof of why partial-canary quarantine promotion (`B`) and
    shared-writable PR caches (`X`) fail security gates.
 3. Separated `pilot` (4 sessions, n=8 paired events) and `confirm` (15 sessions, n=30 paired events) comparing
-   security-compliant promotion architectures over real `clang-22` CGU builds across PR-check + merge-publish:
+   security-compliant promotion architectures over real `clang-23` CGU builds across PR-check + merge-publish:
    - `A_post_merge_double_compile` (baseline: PR builds ephemeral local/quarantine; post-merge `main` recompiles changed CGUs)
    - `C_attested_staging_atomic_promote` (attested CI runner stages signed blobs in `staging/<run_id>`; merge atomically promotes)
    - `D_fork_quarantine_plus_trusted_rebuild` (untrusted fork PR read-only `trusted` + isolated quarantine; merge does clean trusted build)
@@ -43,7 +43,7 @@ R28_DIR = Path(__file__).resolve().parent
 KEEL_PINNED_SHA = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
 KOVAR_EXAMPLE_SHA = "c06d8561a1b30e87775d617b941832b4d37f116f"
 KOVAR_BENCHMARKS_SHA = "2277df8d6811fe5481ecbaa08ba149b5092ecb17"
-CLANG_BIN = "/usr/lib/llvm-22/bin/clang"
+CLANG_BIN = "/home/spark/.local/llvm-23/bin/clang-23"
 
 CANDIDATES = (
     "A_post_merge_double_compile",
@@ -504,7 +504,7 @@ def _build_manifest(phase: str, seed: int, revision: int = 1) -> dict[str, Any]:
             "workload_id in {R28-ci-check-and-merge-promote-8cgu}",
         ],
         "controlled_variables": [
-            "identical 6 warm trusted CGUs + 2 modified LLVM IR CGUs compiled via clang-22 -O1",
+            "identical 6 warm trusted CGUs + 2 modified LLVM IR CGUs compiled via clang-23 -O1",
             "identical HMAC-SHA256 provenance verification and atomic head.json generation flip",
         ],
         "prototype_scope": "Multi-tenant CI cache trust broker, 8-scenario adversarial/crash suite, and promotion benchmark under research/r28_ci_trust_promotion/.",
@@ -516,12 +516,12 @@ def _build_manifest(phase: str, seed: int, revision: int = 1) -> dict[str, Any]:
             "kovar_example_sha": KOVAR_EXAMPLE_SHA,
             "kovar_benchmarks_sha": KOVAR_BENCHMARKS_SHA,
         },
-        "target_tuple": {"os": "linux", "arch": "x86_64", "triple": "x86_64-unknown-linux-gnu", "llvm": "22.1.8"},
+        "target_tuple": {"os": "linux", "arch": "x86_64", "triple": "x86_64-unknown-linux-gnu", "llvm": "23.1.6"},
         "capability_subset": ["multi_tenant_namespace_acl", "hmac_provenance_attestation", "two_phase_atomic_head_flip", "signing_key_revocation"],
         "support_denominator": {"total_registered_cases": 3, "common_supported_cases": 3, "silent_llvm_fallback_forbidden": True},
         "workload_manifest_ref": "research/registry/corpus_c0_c7.json",
         "edit_trace_refs": ["ET-01", "ET-04"],
-        "machine_and_environment": {"host_kernel": "Linux 6.12.105+ x86_64", "clang": "22.1.8", "scratch_zone": "$HOME/.cache/kovar_e0_scratch/r28"},
+        "machine_and_environment": {"host_kernel": "Linux 6.12.105+ x86_64", "clang": "23.1.6", "scratch_zone": "$HOME/.cache/kovar_e0_scratch/r28"},
         "cache_state_protocol": ["remote_warm_local_cold"],
         "resource_budget": {
             "budget_basis": "calibrated_from_pilot_frozen" if is_confirm else "bounded_pilot_initial",
@@ -635,7 +635,7 @@ def _save_bundle(
         "manifest_sha256": hashlib.sha256(m_bytes).hexdigest(),
         "pinned_revisions": manifest["pinned_revisions"],
         "target_tuple": manifest["target_tuple"],
-        "host_snapshot": {"os": "Linux 6.12.105+ x86_64", "cpu_count": os.cpu_count() or 2, "llvm_clang": "22.1.8"},
+        "host_snapshot": {"os": "Linux 6.12.105+ x86_64", "cpu_count": os.cpu_count() or 2, "llvm_clang": "23.1.6"},
         "support_denominator": manifest["support_denominator"],
         "paired_randomization_seed": manifest["paired_randomization_seed"],
         "toolchain_gap_records": [],
@@ -673,7 +673,7 @@ def main() -> int:
     ir1 = scratch / "changed_1.ll"
     generate_cgu_ir(ir0, seed_tag=1)
     generate_cgu_ir(ir1, seed_tag=2)
-    # Warmup clang-22 binary page cache before pilot/confirm.
+    # Warmup clang-23 binary page cache before pilot/confirm.
     _ = compile_cgu(ir0, scratch / "warmup.o")
 
     seed_blobs = {f"ac:warm_{i}": f"WARM_TRUSTED_ELF64_BLOB_{i}".encode("utf-8") * 64 for i in range(6)}
