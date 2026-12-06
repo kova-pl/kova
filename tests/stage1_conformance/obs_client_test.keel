@@ -8,47 +8,47 @@ import std.mem.{ArenaMgr}
 import std.internal.rt.{keel_buf_new, keel_buf_push_byte, keel_buf_as_str, keel_buf_free}
 import std.text.{byte_len, byte_slice, contains}
 fn obs_test_bytes(size: i64) -> Bytes {
-    let bytes = Bytes.with_capacity(size) catch |_| { assert_msg(false, "test allocation failed"); return obs_test_bytes(0) }; bytes.set_len(size)
+    let bytes = Bytes.with_capacity(size) catch { assert_msg(false, "test allocation failed"); return obs_test_bytes(0) }; bytes.set_len(size)
     return bytes
 }
 fn obs_test_put(bytes: Bytes, at: i64, width: i64, value: u64) {
     assert_msg(obs_write_le(bytes, at, width, value), "fixture write")
 }
 fn obs_test_wire() {
-    let payload = Bytes.from_str("abc") catch |_| { assert_msg(false, "payload"); return }
+    let payload = Bytes.from_str("abc") catch { assert_msg(false, "payload"); return }
     defer payload.destroy()
     let frame = ObsFrame { opcode: 5, flags: 0, request_id: 18446744073709551615, status: OBS_PARTIAL, payload: payload }
-    let bytes = obs_encode_frame(frame) orelse { assert_msg(false, "encode"); return }
+    let Some(bytes) = obs_encode_frame(frame) else { assert_msg(false, "encode"); return }
     defer bytes.destroy()
     assert_eq(bytes.len(), 35)
     assert_msg(obs_hex(bytes, bytes.len()) == "4b4f4253010005000300000000000000ffffffffffffffff01000000988ce0a8616263", "wire golden bytes")
-    let decoded = obs_decode_frame(bytes) orelse { assert_msg(false, "decode"); return }
+    let Some(decoded) = obs_decode_frame(bytes) else { assert_msg(false, "decode"); return }
     defer decoded.payload.destroy()
     assert_eq(decoded.request_id, frame.request_id); assert_msg(decoded.payload.eq(payload), "payload round trip")
     for size in 0..32 {
-        let truncated = bytes.slice(0, size) catch |_| { assert_msg(false, "slice"); return }; assert_msg(obs_decode_frame(truncated).is_none(), "short header"); truncated.destroy()
+        let truncated = bytes.slice(0, size) catch { assert_msg(false, "slice"); return }; assert_msg(obs_decode_frame(truncated).is_none(), "short header"); truncated.destroy()
     }
-    let extra = bytes.slice(0, bytes.len()) catch |_| { assert_msg(false, "copy"); return }
+    let extra = bytes.slice(0, bytes.len()) catch { assert_msg(false, "copy"); return }
     defer extra.destroy()
-    extra.push_byte(0) catch |_| { assert_msg(false, "append"); return }; assert_msg(obs_decode_frame(extra).is_none(), "trailing wire byte")
+    extra.push_byte(0) catch { assert_msg(false, "append"); return }; assert_msg(obs_decode_frame(extra).is_none(), "trailing wire byte")
     for at in [0, 4, 6, 8, 24, 32] {
-        let bad = bytes.slice(0, bytes.len()) catch |_| { assert_msg(false, "copy"); return }; obs_test_put(bad, at, 1, 255)
+        let bad = bytes.slice(0, bytes.len()) catch { assert_msg(false, "copy"); return }; obs_test_put(bad, at, 1, 255)
         if at != 32 { obs_test_put(bad, 28, 4, builtin.to[u64](obs_frame_crc(bad))) }
         assert_msg(obs_decode_frame(bad).is_none(), "invalid code/version/length/CRC"); bad.destroy()
     }
     let maximum = obs_test_bytes(65536)
     defer maximum.destroy()
-    let encoded = obs_encode_frame(ObsFrame { opcode: 7, flags: 0, request_id: 1, status: 6, payload: maximum }) orelse { assert_msg(false, "max frame"); return }
+    let Some(encoded) = obs_encode_frame(ObsFrame { opcode: 7, flags: 0, request_id: 1, status: 6, payload: maximum }) else { assert_msg(false, "max frame"); return }
     defer encoded.destroy()
-    let maximum_frame = obs_decode_frame(encoded) orelse { assert_msg(false, "max decode"); return }; maximum_frame.payload.destroy()
-    maximum.push_byte(0) catch |_| { assert_msg(false, "oversize fixture"); return }
+    let Some(maximum_frame) = obs_decode_frame(encoded) else { assert_msg(false, "max decode"); return }; maximum_frame.payload.destroy()
+    maximum.push_byte(0) catch { assert_msg(false, "oversize fixture"); return }
     assert_msg(obs_encode_frame(ObsFrame { opcode: 7, flags: 0, request_id: 1, status: 6, payload: maximum }).is_none(), "payload maximum")
 }
 fn obs_test_agent() {
     let paths = Vec[String].new()
     defer paths.destroy()
     paths.push("/nested/a~1b~0c/0"); let raw = "{\"password\":\"p\\u0061ss\",\"nested\":{\"a/b~c\":[\"private-value\",42]},\"API-Key\":{\"secret\":\"key-value\"},\"tokens_used\":17}"
-    let safe = obs_json_redact(raw, false, paths) orelse { assert_msg(false, "redact"); return }
+    let Some(safe) = obs_json_redact(raw, false, paths) else { assert_msg(false, "redact"); return }
     assert_msg(safe == "{\"password\":\"[REDACTED]\",\"nested\":{\"a/b~c\":[\"[REDACTED]\",42]},\"API-Key\":\"[REDACTED]\",\"tokens_used\":17}", "nested and path redaction")
     assert_msg(obs_json_redact("not JSON: private", true, paths) == Some("\"[REDACTED]\""), "sensitive adapter before parsing")
     assert_msg(obs_json_redact("{\"\\u0074oken\":\"escaped-secret\"}", false, paths) == Some("{\"token\":\"[REDACTED]\"}"), "escaped sensitive key")
@@ -64,24 +64,24 @@ fn obs_test_agent() {
     unsafe { keel_buf_push_byte(buffer, 255) }
     assert_msg(obs_agent_quote(unsafe { keel_buf_as_str(buffer) }) == "\"�\"", "replace invalid UTF-8")
     unsafe { keel_buf_free(buffer) }
-    let record = obs_agent_record("build\n", raw, paths) orelse { assert_msg(false, "record"); return }
+    let Some(record) = obs_agent_record("build\n", raw, paths) else { assert_msg(false, "record"); return }
     assert_msg(!contains(record, "private-value") && !contains(record, "key-value"), "no plaintext in NDJSON"); assert_msg(obs_agent_decode(record, paths) == Some(record), "NDJSON stable redaction")
-    let payload = Bytes.from_str(record) catch |_| { assert_msg(false, "record bytes"); return }
+    let payload = Bytes.from_str(record) catch { assert_msg(false, "record bytes"); return }
     defer payload.destroy()
-    let wire = obs_encode_frame(ObsFrame { opcode: 5, flags: 0, request_id: 9, status: OBS_OK, payload: payload }) orelse { assert_msg(false, "record frame"); return }
+    let Some(wire) = obs_encode_frame(ObsFrame { opcode: 5, flags: 0, request_id: 9, status: OBS_OK, payload: payload }) else { assert_msg(false, "record frame"); return }
     defer wire.destroy()
-    let decoded = obs_decode_frame(wire) orelse { assert_msg(false, "record decode"); return }
+    let Some(decoded) = obs_decode_frame(wire) else { assert_msg(false, "record decode"); return }
     defer decoded.payload.destroy()
-    assert_msg((decoded.payload.to_str() catch |_| { return }) == record, "Wire and NDJSON share identical redaction")
+    assert_msg((decoded.payload.to_str() catch { return }) == record, "Wire and NDJSON share identical redaction")
     for invalid in ["{}\n", "{\"event\":1}\n", "{\"event\":\"x\",\"event\":\"y\"}\n", "{\"event\":\"x\"}", "{\"event\":\"x\"}\n{}\n"] {
         assert_msg(obs_agent_decode(invalid, paths).is_none(), "NDJSON boundary")
     }
     assert_msg(obs_agent_record("x", "{\"event\":\"override\"}", paths).is_none(), "reserved event key")
     assert_msg(obs_agent_decode("{\n\"event\":\"x\"}\n", paths).is_none(), "one physical NDJSON line")
     assert_msg(obs_agent_decode("{\"event\":\"x\"}\r\n", paths) == Some("{\"event\":\"x\"}\n"), "CRLF input"); let mut nested = "0"
-    for _ in 0..65 { nested = "[" ++ nested ++ "]" }
+    for _ in 0..65 { nested = "[" + nested + "]" }
     assert_msg(obs_json_redact(nested, false, paths).is_none(), "bounded JSON nesting"); paths.push("/event")
-    let hidden = obs_agent_record("private-event", "{}", paths) orelse { assert_msg(false, "sensitive event"); return }
+    let Some(hidden) = obs_agent_record("private-event", "{}", paths) else { assert_msg(false, "sensitive event"); return }
     assert_msg(hidden == "{\"event\":\"[REDACTED]\"}\n" && obs_agent_decode(hidden, paths) == Some(hidden), "event redaction parity")
 }
 fn obs_test_evidence(count: i64, dropped: u64) -> Bytes {
@@ -105,7 +105,7 @@ fn obs_test_response(response: ObsResponse, budget: i64) {
 fn obs_test_pages() {
     let bytes = obs_test_evidence(70, 3)
     defer bytes.destroy()
-    assert_msg(obs_decode_evidence(bytes, "other-build").is_none(), "build binding"); let evidence = obs_decode_evidence(bytes, "b") orelse { assert_msg(false, "evidence"); return }
+    assert_msg(obs_decode_evidence(bytes, "other-build").is_none(), "build binding"); let Some(evidence) = obs_decode_evidence(bytes, "b") else { assert_msg(false, "evidence"); return }
     defer obs_evidence_destroy(evidence)
     let slice = obs_slice(evidence, OBS_OK, 37, 81, 10000000000, "")
     defer obs_slice_destroy(slice)

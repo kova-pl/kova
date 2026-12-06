@@ -46,7 +46,7 @@ pub fn obs_agent_quote(text: String) -> String {
             else if ch == 13 { buf_push_str(out, "\\r") }
             else if ch == 9 { buf_push_str(out, "\\t") }
             else if ch < 32 {
-                buf_push_str(out, "\\u00" ++ byte_slice(hex, ch / 16, ch / 16 + 1) ++ byte_slice(hex, ch % 16, ch % 16 + 1))
+                buf_push_str(out, "\\u00" + byte_slice(hex, ch / 16, ch / 16 + 1) + byte_slice(hex, ch % 16, ch % 16 + 1))
             } else { buf_push_str(out, "�") }
             i += 1; run = i
         } else { i += width }
@@ -196,15 +196,16 @@ fn obs_redact_value(c: ObsJsonCursor, paths: Vec[String], path: String, suppress
         while obs_json_at(c) != end {
             let mut key = ""
             if kind == 123 {
-                key = obs_json_string(c, !sensitive) orelse { return None }; obs_json_ws(c)
+                let Some(decoded_key) = obs_json_string(c, !sensitive) else { return None }
+                key = decoded_key; obs_json_ws(c)
                 if obs_json_at(c) != 58 { return None }
                 obs_json_move(c, 1)
             }
-            let child = if kind == 123 { path ++ "/" ++ obs_pointer_key(key) } else { path ++ f"/{index}" }
-            let value = obs_redact_value(c, paths, child, sensitive || (kind == 123 && obs_secret_key(key)), depth + 1) orelse { return None }
+            let child = if kind == 123 { path + "/" + obs_pointer_key(key) } else { path + f"/{index}" }
+            let Some(value) = obs_redact_value(c, paths, child, sensitive || (kind == 123 && obs_secret_key(key)), depth + 1) else { return None }
             if !sensitive {
                 if index != 0 { buf_push_str(out, ",") }
-                if kind == 123 { buf_push_str(out, obs_agent_quote(key) ++ ":") }
+                if kind == 123 { buf_push_str(out, obs_agent_quote(key) + ":") }
                 buf_push_str(out, value)
             }
             index += 1; obs_json_ws(c)
@@ -219,7 +220,7 @@ fn obs_redact_value(c: ObsJsonCursor, paths: Vec[String], path: String, suppress
         return Some(obs_text_finish(out))
     }
     let start = c.pos.index_get(0)
-    if kind == 34 { let _string = obs_json_string(c, false) orelse { return None } }
+    if kind == 34 { let Some(_string) = obs_json_string(c, false) else { return None } }
     else if !obs_json_atom(c) { return None }
     if sensitive { return Some("\"[REDACTED]\"") }
     return Some(byte_slice(c.text, start, c.pos.index_get(0)))
@@ -232,7 +233,7 @@ pub fn obs_json_redact(raw: String, sensitive: bool, paths: Vec[String]) -> Opti
     if byte_len(raw) > 65536 { return None }
     let cursor = obs_json_cursor(raw)
     defer cursor.pos.destroy()
-    let result = obs_redact_value(cursor, paths, "", false, 0) orelse { return None }; obs_json_ws(cursor)
+    let Some(result) = obs_redact_value(cursor, paths, "", false, 0) else { return None }; obs_json_ws(cursor)
     if obs_json_at(cursor) != -1 { return None }
     return Some(result)
 }
@@ -243,7 +244,7 @@ fn obs_agent_event_members(safe: String, require_event: bool, paths: Vec[String]
     if obs_json_at(c) != 123 { return false }
     obs_json_move(c, 1); obs_json_ws(c); let mut found = false
     while obs_json_at(c) != 125 {
-        let key = obs_json_string(c, true) orelse { return false }; obs_json_ws(c)
+        let Some(key) = obs_json_string(c, true) else { return false }; obs_json_ws(c)
         if obs_json_at(c) != 58 { return false }
         obs_json_move(c, 1); obs_json_ws(c)
         if key == "event" {
@@ -252,7 +253,7 @@ fn obs_agent_event_members(safe: String, require_event: bool, paths: Vec[String]
         }
         // Validate the original discriminator before redaction can change its
         // type. Suppress values here so this pass never copies plaintext.
-        let _value = obs_redact_value(c, paths, "", true, 1) orelse { return false }
+        let Some(_value) = obs_redact_value(c, paths, "", true, 1) else { return false }
         obs_json_ws(c)
         if obs_json_at(c) == 125 { break }
         if obs_json_at(c) != 44 { return false }
@@ -264,11 +265,11 @@ fn obs_agent_event_members(safe: String, require_event: bool, paths: Vec[String]
 }
 pub fn obs_agent_record(event: String, fields: String, paths: Vec[String]) -> Option[String] {
     if byte_len(event) > 65536 { return None }
-    let safe = obs_json_redact(fields, false, paths) orelse { return None }
+    let Some(safe) = obs_json_redact(fields, false, paths) else { return None }
     if !obs_agent_event_members(safe, false, paths) { return None }
     let members = byte_slice(safe, 1, byte_len(safe) - 1)
-    let line = "{\"event\":" ++ obs_agent_quote(if obs_redacted_path(paths, "/event") { "[REDACTED]" } else { event }) ++
-        (if members == "" { "" } else { "," ++ members }) ++ "}\n"
+    let line = "{\"event\":" + obs_agent_quote(if obs_redacted_path(paths, "/event") { "[REDACTED]" } else { event }) +
+        (if members == "" { "" } else { "," + members }) + "}\n"
     if byte_len(line) > 65536 { return None }
     return Some(line)
 }
@@ -281,10 +282,10 @@ pub fn obs_agent_decode(line: String, paths: Vec[String]) -> Option[String] {
         if ch == 10 || (ch == 13 && i != byte_len(line) - 2) { return None }
     }
     if !obs_agent_event_members(line, true, paths) { return None }
-    let safe = obs_json_redact(line, false, paths) orelse { return None }
+    let Some(safe) = obs_json_redact(line, false, paths) else { return None }
     if !obs_agent_event_members(safe, true, paths) { return None }
     if byte_len(safe) >= 65536 { return None }
-    return Some(safe ++ "\n")
+    return Some(safe + "\n")
 }
 struct ObsAgentState { bytes: i64, offset: i64, window_start: i64, admitted: i64, dropped: u64, }
 pub struct ObsAgentStream {
@@ -307,7 +308,7 @@ pub fn obs_agent_emit(stream: ObsAgentStream, event: String, fields: String, pat
         state.window_start = now; state.admitted = 0
     }
     if stream.queue.len() >= stream.max_records || state.admitted >= stream.rate { state.dropped += 1; let _set = stream.state.set(0, state); return false }
-    let line = obs_agent_record(event, fields, paths) orelse { return false }
+    let Some(line) = obs_agent_record(event, fields, paths) else { return false }
     if byte_len(line) > stream.max_bytes - state.bytes - state.offset { state.dropped += 1; let _set = stream.state.set(0, state); return false }
     stream.queue.push(line); state.bytes += byte_len(line); state.admitted += 1; let _set = stream.state.set(0, state)
     return true
