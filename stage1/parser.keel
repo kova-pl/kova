@@ -33,6 +33,7 @@ import std.collections.{Vec}
 fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
     let saved = cur_pos(st)
     let scopes = ivec_new()
+    let arrowless_returns = ivec_new()
     let mut depth = 0
     let mut pending_scope = 0
     let mut annotation_end = first
@@ -40,15 +41,17 @@ fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
     while pos < ivec_len(st.tok_kinds) && ivec_get(st.tok_kinds, pos) != TOK_EOF {
         let kind = ivec_get(st.tok_kinds, pos)
         let word = token_text(st, pos)
+        let in_enum = depth > 0 && ivec_get(scopes, depth - 1) == 1
         if kind == TOK_AT && pos >= annotation_end {
-            let in_enum = depth > 0 && ivec_get(scopes, depth - 1) == 1
             let next = migration_annotation_prefix(st, pos, source, in_enum)
             // Visit arguments too: retired operators inside annotation values
             // still need diagnostics. Only prefix attachment runs once.
             if next > pos { annotation_end = next }
         }
         let mut message = ""
-        if kind == TOK_CONCAT {
+        if kind == TOK_BANG && migration_error_union(st, pos, first, arrowless_returns, in_enum) {
+            report_error_at(st, pos, "E0121", "legacy error-union syntax `T ! E` was removed; use `Result[T, E]`")
+        } else if kind == TOK_CONCAT {
             // The pinned recipe producers still generate concatenation with
             // `++`. Canonicalize those internal tokens while source files
             // receive the migration error. String literal contents stay intact.
@@ -66,7 +69,10 @@ fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
             depth > 0 && ivec_get(scopes, depth - 1) == 2 && migration_receive_arm(st, pos, first) {
             message = "select receive pipe bindings are retired; use `value = recv(channel) => { ... }`"
         } else if kind == TOK_IDENT {
-            if word == "fn" { migration_function_return(st, pos) }
+            if word == "fn" {
+                let start = migration_function_return(st, pos)
+                if start >= 0 { let _return = ivec_push(arrowless_returns, start) }
+            }
             if ivec_get(st.tok_kinds, pos + 1) == TOK_STR &&
                 ivec_get(st.tok_kinds, pos + 2) == TOK_LBRACE {
                 message = retired_discovery_declaration(word)
@@ -89,12 +95,135 @@ fn check_migration_syntax(st: CompilerState, first: i64, source: String) {
     set_pos(st, saved)
 }
 
+// Recognize type prefixes without resolving names or running semantic passes.
+// A prefix may end inside a tuple/generic/function type at the bang being
+// checked. Array lengths and annotation values are expressions and are skipped.
+fn migration_type_end(st: CompilerState, start: i64, limit: i64) -> i64 {
+    let mut pos = start
+    while pos < limit && ivec_get(st.tok_kinds, pos) == TOK_AT {
+        pos = migration_annotation_end(st, pos)
+        if pos < 0 || pos > limit { return -1 }
+    }
+    let kind = ivec_get(st.tok_kinds, pos)
+    let word = token_text(st, pos)
+    if pos >= limit { return -1 }
+    if kind == TOK_STAR || word == "ref" {
+        pos += 1
+        let qualifier = token_text(st, pos)
+        if qualifier == "mut" || qualifier == "const" || qualifier == "frozen" { pos += 1 }
+        return migration_type_end(st, pos, limit)
+    }
+    if kind == TOK_LBRACKET {
+        pos = migration_after_pair(st, pos, TOK_LBRACKET, TOK_RBRACKET)
+        if pos < 0 || pos > limit { return -1 }
+        if token_text(st, pos) == "mut" { pos += 1 }
+        return migration_type_end(st, pos, limit)
+    }
+    if word == "extern" && ivec_get(st.tok_kinds, pos + 1) == TOK_STR { pos += 2 }
+    let function = token_text(st, pos) == "fn"
+    if function { pos += 1 }
+    if ivec_get(st.tok_kinds, pos) == TOK_LPAREN {
+        pos = migration_type_items(st, pos + 1, limit, TOK_RPAREN)
+        if pos < 0 || pos == limit { return pos }
+        if function && ivec_get(st.tok_kinds, pos) == TOK_ARROW {
+            pos = migration_type_end(st, pos + 1, limit)
+        }
+    } else {
+        if function { return -1 }
+        if token_text(st, pos) == "dyn" { pos += 1 }
+        if ivec_get(st.tok_kinds, pos) != TOK_IDENT { return -1 }
+        pos += 1
+        while pos < limit && ivec_get(st.tok_kinds, pos) == TOK_DOT &&
+            ivec_get(st.tok_kinds, pos + 1) == TOK_IDENT { pos += 2 }
+        if pos < limit && ivec_get(st.tok_kinds, pos) == TOK_LBRACKET {
+            pos = migration_type_items(st, pos + 1, limit, TOK_RBRACKET)
+        }
+    }
+    if pos >= 0 && pos < limit && (ivec_get(st.tok_kinds, pos) == TOK_PIPE ||
+        ivec_get(st.tok_kinds, pos) == TOK_BANG) {
+        return migration_type_end(st, pos + 1, limit)
+    }
+    return pos
+}
+
+fn migration_type_items(st: CompilerState, start: i64, limit: i64, close: i64) -> i64 {
+    let mut pos = start
+    while pos < limit && ivec_get(st.tok_kinds, pos) != close {
+        let kind = ivec_get(st.tok_kinds, pos)
+        let mut next = migration_type_end(st, pos, limit)
+        if kind == TOK_INT || kind == TOK_STR || kind == TOK_FLOAT || kind == TOK_CHAR { next = pos + 1 }
+        if kind == TOK_MINUS && ivec_get(st.tok_kinds, pos + 1) == TOK_INT { next = pos + 2 }
+        if next < 0 || next == limit { return next }
+        if next < limit && ivec_get(st.tok_kinds, next) == TOK_EQ {
+            next = migration_type_end(st, next + 1, limit)
+            if next < 0 || next == limit { return next }
+        }
+        pos = next
+        if ivec_get(st.tok_kinds, pos) != TOK_COMMA { break }
+        pos += 1
+    }
+    return if pos < limit && ivec_get(st.tok_kinds, pos) == close { pos + 1 } else { -1 }
+}
+
+fn migration_after_pair(st: CompilerState, start: i64, open: i64, close: i64) -> i64 {
+    let mut pos = start + 1
+    let mut depth = 1
+    while ivec_get(st.tok_kinds, pos) != TOK_EOF {
+        let kind = ivec_get(st.tok_kinds, pos)
+        if kind == open { depth += 1 }
+        if kind == close { depth -= 1 }
+        pos += 1
+        if depth == 0 { return pos }
+    }
+    return -1
+}
+
+fn migration_error_union(st: CompilerState, bang: i64, first: i64, returns: i64, in_enum: bool) -> bool {
+    let mut i = 0
+    while i < ivec_len(returns) {
+        if migration_type_end(st, ivec_get(returns, i), bang) == bang { return true }
+        i += 1
+    }
+    let mut pos = bang - 1
+    while pos >= first {
+        let kind = ivec_get(st.tok_kinds, pos)
+        if kind == TOK_LBRACE || kind == TOK_RBRACE || kind == TOK_SEMI { return false }
+        if kind == TOK_COLON || kind == TOK_ARROW {
+            if pos + 1 < bang && migration_type_end(st, pos + 1, bang) == bang { return true }
+        }
+        if kind == TOK_LBRACKET && pos > first && ivec_get(st.tok_kinds, pos - 1) == TOK_IDENT {
+            if migration_type_items(st, pos + 1, bang, TOK_RBRACKET) == bang { return true }
+        }
+        if in_enum && (kind == TOK_LPAREN || kind == TOK_COMMA) && pos + 1 < bang {
+            if migration_type_end(st, pos + 1, bang) == bang { return true }
+        }
+        if kind == TOK_EQ {
+            // Only a type alias owns a type after `=`; skip its generic
+            // parameters before checking the declaration name.
+            let mut owner = pos - 1
+            if ivec_get(st.tok_kinds, owner) == TOK_RBRACKET {
+                let mut depth = 1
+                owner -= 1
+                while owner >= first && depth > 0 {
+                    if ivec_get(st.tok_kinds, owner) == TOK_RBRACKET { depth += 1 }
+                    if ivec_get(st.tok_kinds, owner) == TOK_LBRACKET { depth -= 1 }
+                    owner -= 1
+                }
+            }
+            if owner > first && ivec_get(st.tok_kinds, owner) == TOK_IDENT &&
+                token_text(st, owner - 1) == "type" && migration_type_end(st, pos + 1, bang) == bang { return true }
+        }
+        pos -= 1
+    }
+    return false
+}
+
 fn migration_recipe_source(file: String) -> bool {
     return file == "<JSON derive support>" ||
         (str_at(file, str_len(file) - 1) == TOK_RPAREN && suspend_contains(file, " (derived "))
 }
 
-fn migration_function_return(st: CompilerState, function: i64) {
+fn migration_function_return(st: CompilerState, function: i64) -> i64 {
     let mut pos = function + 1
     if ivec_get(st.tok_kinds, pos) == TOK_IDENT { pos += 1 }
     if ivec_get(st.tok_kinds, pos) == TOK_LBRACKET {
@@ -106,7 +235,7 @@ fn migration_function_return(st: CompilerState, function: i64) {
             pos += 1
         }
     }
-    if ivec_get(st.tok_kinds, pos) != TOK_LPAREN { return }
+    if ivec_get(st.tok_kinds, pos) != TOK_LPAREN { return -1 }
     let mut depth = 1
     pos += 1
     while ivec_get(st.tok_kinds, pos) != TOK_EOF && depth > 0 {
@@ -114,11 +243,13 @@ fn migration_function_return(st: CompilerState, function: i64) {
         if ivec_get(st.tok_kinds, pos) == TOK_RPAREN { depth -= 1 }
         pos += 1
     }
-    if depth != 0 { return }
+    if depth != 0 { return -1 }
     set_pos(st, pos)
     if starts_arrowless_return(st, pos - 1, true) {
         report_error_at(st, pos, "E0701", "insert `->` before the explicit return type")
+        return pos
     }
+    return -1
 }
 
 // Within a select body, only a recv(...) header owns a receive binding.
