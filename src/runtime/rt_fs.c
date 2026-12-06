@@ -349,9 +349,13 @@ enum {
     OSFS_NT_OBJ_IGNORE_CASE = 0x00000040,
     OSFS_NT_OBJ_DONT_REPARSE = 0x00001000,
     OSFS_NT_RENAME = 10,
+    OSFS_NT_DISPOSITION_EX = 64,
     OSFS_NT_RENAME_EX = 65,
     OSFS_NT_RENAME_REPLACE = 1,
     OSFS_NT_RENAME_POSIX = 2,
+    OSFS_NT_DELETE = 1,
+    OSFS_NT_DELETE_POSIX = 2,
+    OSFS_NT_DELETE_READ_ONLY = 16,
 };
 
 static keel_io_err_t osfs_error(DWORD error) {
@@ -368,6 +372,11 @@ static keel_io_err_t osfs_error(DWORD error) {
         case ERROR_FILE_EXISTS: return KEEL_IO_WOULD_BLOCK;
         default: return KEEL_IO_OTHER;
     }
+}
+
+static bool osfs_unsupported_info(DWORD error) {
+    return error == ERROR_INVALID_PARAMETER || error == ERROR_INVALID_FUNCTION ||
+           error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_LEVEL;
 }
 
 static void osfs_close(osfs_handle_t handle) {
@@ -532,15 +541,26 @@ static keel_io_err_t osfs_target(keel_osfs_root_t* root, osfs_handle_t parent, c
     (void)relative;
     osfs_handle_t handle;
     bool is_dir;
-    keel_io_err_t result = osfs_nt_child(root, parent, name, remove ? DELETE : 0,
+    ACCESS_MASK access = remove ? DELETE | FILE_WRITE_ATTRIBUTES : 0;
+    keel_io_err_t result = osfs_nt_child(root, parent, name, access,
                                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                        OSFS_NT_OPEN, OSFS_NT_OPEN_REPARSE, &handle, &is_dir);
     if (result != KEEL_IO_OK) return result;
     if (is_dir && !allow_dir) result = KEEL_IO_INVALID_PATH;
     else if (remove) {
-        FILE_DISPOSITION_INFO info = {TRUE};
-        if (!SetFileInformationByHandle(handle, FileDispositionInfo, &info, sizeof(info)))
-            result = osfs_error(GetLastError());
+        ULONG flags = OSFS_NT_DELETE | OSFS_NT_DELETE_POSIX | OSFS_NT_DELETE_READ_ONLY;
+        IO_STATUS_BLOCK io;
+        NTSTATUS status = root->set_info(handle, &io, &flags, sizeof(flags), OSFS_NT_DISPOSITION_EX);
+        if (status < 0) {
+            const DWORD error = root->error(status);
+            if (osfs_unsupported_info(error)) {
+                FILE_DISPOSITION_INFO info = {TRUE};
+                if (!SetFileInformationByHandle(handle, FileDispositionInfo, &info, sizeof(info)))
+                    result = osfs_error(GetLastError());
+            } else {
+                result = osfs_error(error);
+            }
+        }
     }
     osfs_close(handle);
     return result;
@@ -598,7 +618,6 @@ static keel_io_err_t osfs_discard_temp(keel_osfs_root_t* root, osfs_handle_t fil
 
 static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, osfs_handle_t parent,
                                   const char* temp_name, char* relative, const char* name) {
-    (void)temp_name;
     (void)relative;
     struct {
         union { BOOLEAN replace; ULONG flags; } mode;
@@ -608,15 +627,16 @@ static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, os
     } rename_info = {0};
     int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, name, -1, rename_info.name, 256);
     if (!length) return KEEL_IO_INVALID_PATH;
-    rename_info.parent = parent;
+    // A temporary file is already in the target directory. The native
+    // basename-only form avoids a second target-directory open during rename.
+    rename_info.parent = temp_name ? NULL : parent;
     rename_info.name_bytes = (ULONG)((length - 1) * sizeof(wchar_t));
     rename_info.mode.flags = OSFS_NT_RENAME_REPLACE | OSFS_NT_RENAME_POSIX;
     IO_STATUS_BLOCK io;
     NTSTATUS status = root->set_info(file, &io, &rename_info, sizeof(rename_info), OSFS_NT_RENAME_EX);
     if (status >= 0) return KEEL_IO_OK;
     DWORD error = root->error(status);
-    if (error == ERROR_INVALID_PARAMETER || error == ERROR_INVALID_FUNCTION ||
-        error == ERROR_NOT_SUPPORTED || error == ERROR_INVALID_LEVEL) {
+    if (osfs_unsupported_info(error)) {
         rename_info.mode.flags = 0;
         rename_info.mode.replace = TRUE;
         status = root->set_info(file, &io, &rename_info, sizeof(rename_info), OSFS_NT_RENAME);
