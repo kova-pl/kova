@@ -1,0 +1,62 @@
+package keelc_stage1
+
+// Pure Kovar (decpp) semantic memo eviction & pin-guard policy kernel for F-06 (KOV-353).
+// Uses fixed-point i64 arithmetic (scaled by 1024) to avoid floating-point non-determinism.
+
+struct MemoEntryMeta {
+    query_id: i64,
+    byte_size: i64,
+    recompute_cost_us: i64,
+    hit_count: i64,
+    pin_count: i64,
+    last_clock: i64,
+    priority_key: i64,
+    is_cold_compressed: bool,
+    digest_lo: i64,
+}
+
+fn memo_entry_is_evictable(entry: MemoEntryMeta) -> bool {
+    return entry.pin_count == 0 && entry.byte_size > 0
+}
+
+fn memo_gdsf_priority_scaled(
+    clock_base: i64,
+    hit_count: i64,
+    recompute_cost_us: i64,
+    byte_size: i64
+) -> i64 {
+    let denom = if byte_size > 64 { byte_size } else { 64 }
+    let freq = hit_count + 1
+    let weight = (freq * recompute_cost_us * 1024) / denom
+    return clock_base + weight
+}
+
+fn memo_touch_lru(entry: MemoEntryMeta, next_tick: i64) -> MemoEntryMeta {
+    return MemoEntryMeta {
+        query_id: entry.query_id,
+        byte_size: entry.byte_size,
+        recompute_cost_us: entry.recompute_cost_us,
+        hit_count: entry.hit_count + 1,
+        pin_count: entry.pin_count,
+        last_clock: next_tick,
+        priority_key: next_tick,
+        is_cold_compressed: entry.is_cold_compressed,
+        digest_lo: entry.digest_lo,
+    }
+}
+
+fn memo_touch_gdsf(entry: MemoEntryMeta, clock_base: i64) -> MemoEntryMeta {
+    let next_hits = entry.hit_count + 1
+    let prio = memo_gdsf_priority_scaled(clock_base, next_hits, entry.recompute_cost_us, entry.byte_size)
+    return MemoEntryMeta {
+        query_id: entry.query_id,
+        byte_size: entry.byte_size,
+        recompute_cost_us: entry.recompute_cost_us,
+        hit_count: next_hits,
+        pin_count: entry.pin_count,
+        last_clock: clock_base,
+        priority_key: prio,
+        is_cold_compressed: entry.is_cold_compressed,
+        digest_lo: entry.digest_lo,
+    }
+}
