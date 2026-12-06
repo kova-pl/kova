@@ -1,8 +1,7 @@
 # DWU w1-010: versioned IANA tzdb
 
-This gate exercises the Kovar `std.time.tzdb` model against pinned IANA
-tzdata `2026e-rearguard` TZif files. Compilable sources use the current
-bridge suffix `.keel`; Kovar documentation names use `.kova`.
+This gate exercises the Keel `std.time.tzdb` model against pinned IANA
+tzdata `2026e-rearguard` TZif files. Sources use the `.keel` suffix.
 
 ## Run
 
@@ -12,7 +11,7 @@ tests/dwu/010/run.sh
 
 The runner formats-checks the new sources, builds the test binary in a
 fresh temporary directory, runs it from the repository root, and removes
-the temporary directory on exit. Set `KEELC` or `KOVAR_BIN` to override
+the temporary directory on exit. Set `KEEL_BIN` or `KEELC` to override
 the compiler path. Otherwise the runner uses `build/keelc` when present,
 then falls back to `keelc` on `PATH`.
 

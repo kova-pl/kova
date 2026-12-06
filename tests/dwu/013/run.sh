@@ -2,7 +2,16 @@
 set -eu
 
 root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
-compiler=${KOVAR_BIN:-${KEELC:-/Users/jihuayu/code/keel/build/keelc}}
+if [ -n "${KEEL_BIN:-}" ]; then
+    compiler=$KEEL_BIN
+elif [ -n "${KEELC:-}" ]; then
+    compiler=$KEELC
+else
+    compiler="$root/build/keelc"
+    if [ ! -x "$compiler" ]; then
+        compiler=$(command -v keelc 2>/dev/null || true)
+    fi
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/dwu-013.XXXXXX")
 
 cleanup() {
