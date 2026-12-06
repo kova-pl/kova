@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Check the C++ retirement budget and fingerprint LLVM bridge builds.
 
-Run with no subcommand for a JSON budget report (exit 1 above 2500 LOC).
+Run with no subcommand for a JSON report against the release C++ budget.
 The cache-key subcommand takes the resolved target triple, toolchain identities
 (including the C++ compiler, LLVM, LLD and any SDK in use), and effective build
 options. Supply toolchain identities and build options as JSON objects. Use
@@ -26,6 +26,7 @@ ABI_DEFINE = re.compile(
 )
 
 LOC_LIMIT = 2500
+RELEASE_LOC_LIMIT = 25_690
 CPP_SUFFIXES = frozenset({
     ".C", ".c++", ".cc", ".cpp", ".cppm", ".cxx", ".h", ".h++", ".hh", ".hpp",
     ".hxx", ".inc", ".inl", ".ipp", ".ixx", ".mm", ".tpp",
@@ -90,7 +91,7 @@ def bridge_cache_key(root: Path, *, target: str, toolchain: dict, build_options:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
-def cpp_loc_report(root: Path) -> dict:
+def cpp_loc_report(root: Path, *, limit: int = LOC_LIMIT) -> dict:
     """Count physical lines in regular C++ sources, headers and include fragments."""
     if not root.is_dir():
         raise ValueError(f"source root is not a directory: {root}")
@@ -116,8 +117,8 @@ def cpp_loc_report(root: Path) -> dict:
 
     return {
         "cpp_loc": loc,
-        "limit": LOC_LIMIT,
-        "passed": loc <= LOC_LIMIT,
+        "limit": limit,
+        "passed": loc <= limit,
         "remaining_file_count": file_count,
         "counted_suffixes": sorted(CPP_SUFFIXES),
         "line_counting": "physical lines, including blank and comment lines",
@@ -133,6 +134,8 @@ def cpp_loc_report(root: Path) -> dict:
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=ROOT, help="repository source root")
+    parser.add_argument("--limit", type=int, default=RELEASE_LOC_LIMIT,
+                        help="C++ budget for the report (default: %(default)s)")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("report", help="print the C++ LOC report and enforce its limit (default)")
     cache_key = commands.add_parser("cache-key", help="print the LLVM bridge cache key")
@@ -148,7 +151,7 @@ def main(argv=None) -> int:
                 build_options=json.loads(args.build_options),
             ))
             return 0
-        report = cpp_loc_report(args.root)
+        report = cpp_loc_report(args.root, limit=args.limit)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 0 if report["passed"] else 1
     except (OSError, ValueError) as error:

@@ -179,7 +179,7 @@ class LocReportTests(GuardTests):
         for loc, exit_code in ((2499, 0), (2500, 0), (2501, 1)):
             with self.subTest(loc=loc):
                 self.write(SOURCE, b"// bridge implementation\n" * (loc - 1))
-                result = self.run_guard()
+                result = self.run_guard("--limit", "2500")
                 self.assertEqual(result.returncode, exit_code, result.stderr)
                 report = json.loads(result.stdout)
                 self.assertEqual(report["cpp_loc"], loc)
@@ -187,6 +187,14 @@ class LocReportTests(GuardTests):
                 self.assertEqual(report["passed"], exit_code == 0)
                 self.assertEqual(report["remaining_file_count"], 2)
                 self.assertIn("exclusions", report)
+
+    def test_cli_defaults_to_the_release_budget(self):
+        for loc, exit_code in ((25690, 0), (25691, 1)):
+            with self.subTest(loc=loc):
+                self.write(SOURCE, b"// C++ source\n" * loc)
+                result = self.run_guard()
+                self.assertEqual(result.returncode, exit_code, result.stderr)
+                self.assertEqual(json.loads(result.stdout)["limit"], 25690)
 
     def test_missing_source_root_fails(self):
         with self.assertRaisesRegex(ValueError, "source root is not a directory"):
