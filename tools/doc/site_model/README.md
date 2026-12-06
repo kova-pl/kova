@@ -1,6 +1,6 @@
-# Kovar Documentation Site Model
+# Kova Documentation Site Model
 
-`tools/doc/site_model` turns a collection of Kovar packages and `*.kova`
+`tools/doc/site_model` turns a collection of Kova packages and `*.kova`
 documentation records into one deterministic site model. It owns logical page
 identity, URL allocation, anchors, cross-package symbol resolution, and the
 search index. It does not render HTML or Markdown.
@@ -19,15 +19,15 @@ The package root exports:
 from tools.doc.site_model import Module, Package, Symbol, build_site
 
 model = build_site([
-    Package("kovar.http", modules=(
+    Package("kova.http", modules=(
         Module("client", symbols=(
             Symbol("Response", "struct", signature="struct Response"),
         )),
     )),
 ])
 
-assert model.pages[0].id == "package:kovar.http"
-assert model.symbols[0].id == "symbol:struct:kovar.http/client/Response"
+assert model.pages[0].id == "package:kova.http"
+assert model.symbols[0].id == "symbol:struct:kova.http/client/Response"
 print(model.to_json())
 ```
 
@@ -83,8 +83,8 @@ Module imports are explicit aliases:
 ```json
 {
   "imports": {
-    "api": "kovar.http.api",
-    "wire": "kovar.http.api.Wire"
+    "api": "kova.http.api",
+    "wire": "kova.http.api.Wire"
   }
 }
 ```
@@ -132,10 +132,10 @@ The input document is either a package list or an object with `site_name` and
 
 ```json
 {
-  "site_name": "Kovar API",
+  "site_name": "Kova API",
   "packages": [
     {
-      "name": "kovar.http",
+      "name": "kova.http",
       "modules": [
         {
           "name": "client",

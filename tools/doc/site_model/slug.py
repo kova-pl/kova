@@ -1,4 +1,4 @@
-"""Canonical IDs and deterministic URL/anchor allocation for Kovar docs."""
+"""Canonical IDs and deterministic URL/anchor allocation for Kova docs."""
 
 from __future__ import annotations
 

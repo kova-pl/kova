@@ -1,4 +1,4 @@
-"""Deterministic multi-package documentation model for Kovar."""
+"""Deterministic multi-package documentation model for Kova."""
 
 from .builder import build_site, build_site_from_mapping
 from .model import (

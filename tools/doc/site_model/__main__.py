@@ -1,4 +1,4 @@
-"""Command line entry point for deterministic Kovar documentation models."""
+"""Command line entry point for deterministic Kova documentation models."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from .serialize import serialize_model, serialize_search_index, write_text
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Build a deterministic multi-package Kovar documentation model."
+        description="Build a deterministic multi-package Kova documentation model."
     )
     parser.add_argument(
         "--input",
