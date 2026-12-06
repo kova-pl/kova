@@ -327,9 +327,15 @@ process.stdout.write(JSON.stringify({
                         break
                 self.assertIsNotNone(cdp_port)
                 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-                with opener.open(f"http://127.0.0.1:{cdp_port}/json/list", timeout=5) as r:
-                    targets = json.loads(r.read().decode("utf-8"))
-                page_ws = next(t["webSocketDebuggerUrl"] for t in targets if t.get("type") == "page")
+                page_ws = None
+                for _ in range(50):
+                    with opener.open(f"http://127.0.0.1:{cdp_port}/json/list", timeout=5) as r:
+                        targets = json.loads(r.read().decode("utf-8"))
+                    page_ws = next((t["webSocketDebuggerUrl"] for t in targets if t.get("type") == "page"), None)
+                    if page_ws:
+                        break
+                    time.sleep(0.05)
+                self.assertIsNotNone(page_ws)
                 b_val = _cdp_eval_html(page_ws, html_doc, eval_js)
                 self.assertEqual(
                     b_val,
@@ -348,6 +354,11 @@ process.stdout.write(JSON.stringify({
                     os.killpg(browser.pid, 15)
                 except ProcessLookupError:
                     pass
+                try:
+                    browser.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    browser.kill()
+                    browser.wait()
 
         # 3) Verify Unknown / unsupported constructs fail closed with stable KC2_0001 diagnostic
         bad_dyn_kova = """

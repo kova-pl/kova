@@ -280,7 +280,9 @@ class _FnCodegen:
                 pre_t: list[str] = []
                 mc = self.emit_expr(st["value"], pre_t, indent)
                 out.extend(pre_t)
-                out.append(f'{indent}__outcome = "err"; __kv.trap("explicit_trap", {mc});')
+                if self.has_cleanups:
+                    out.append(f'{indent}__outcome = "err";')
+                out.append(f'{indent}__kv.trap("explicit_trap", {mc});')
             elif sk == "if":
                 pre_c: list[str] = []
                 cc = self.emit_expr(st["cond"], pre_c, indent)
