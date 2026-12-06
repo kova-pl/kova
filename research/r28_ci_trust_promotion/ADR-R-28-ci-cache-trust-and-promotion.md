@@ -31,7 +31,7 @@
 
 ## 3. `confirm-20261204-r1` 配对性能实测（`15` 会话块，`n=30` 配对事件）
 
-在 6 个预热可信 CGU + 2 个变更 CGU（真实 `clang++-22 -O1` 编译 + HMAC 签名验签 + 两阶段 `head.json` 原子提升）的「PR 校验 + 合入主干缓存发布」全生命周期下对比三种合规策略：
+在 6 个预热可信 CGU + 2 个变更 CGU（真实 `clang-23 -O1` 编译 + HMAC 签名验签 + 两阶段 `head.json` 原子提升）的「PR 校验 + 合入主干缓存发布」全生命周期下对比三种合规策略：
 
 | 对照对（相对基线 `A_post_merge_double_compile`） | `wall_ms` 中位相对变化 (`95% CI`) | `wall_ms` 绝对变化 | `os_write_bytes` 相对变化 | 适用流量 |
 | :--- | :---: | :---: | :---: | :--- |
@@ -45,7 +45,7 @@
 
 ## 5. r2 零 C++ (`trust_domain_kernel.keel`) 与 CAS 代际防脑裂栅栏（`S9`）增量夹具验证
 
-在 `r2` 增量夹具中，本单新增纯 Kovar 内核 `research/r28_ci_trust_promotion/trust_domain_kernel.keel`，将 CGU 编译统一迁移为零 C++ `/usr/lib/llvm-22/bin/clang -x ir -O1`，并新增第 9 项对抗门禁 **`S9_concurrent_supervisor_cas_generation_fence`**（在 `promote_staged_run` 的两阶段指针切换中引入 `expected_prev_generation` CAS 条件栅栏，当并发或失联的旧监督器持过期代际 `generation=1` 试图覆盖已推进至 `generation=2` 的 `head.json` 时，确定性抛出 `CAS_GENERATION_CONFLICT` 阻断回退污染），完成 `pilot-20261206-r2`（`n=8` 配对事件）与 `confirm-20261206-r2`（`n=30` 配对事件）：
+在 `r2` 增量夹具中，本单新增纯 Kovar 内核 `research/r28_ci_trust_promotion/trust_domain_kernel.keel`，将 CGU 编译统一迁移为零 C++ `/home/spark/.local/llvm-23/bin/clang-23 -x ir -O1`，并新增第 9 项对抗门禁 **`S9_concurrent_supervisor_cas_generation_fence`**（在 `promote_staged_run` 的两阶段指针切换中引入 `expected_prev_generation` CAS 条件栅栏，当并发或失联的旧监督器持过期代际 `generation=1` 试图覆盖已推进至 `generation=2` 的 `head.json` 时，确定性抛出 `CAS_GENERATION_CONFLICT` 阻断回退污染），完成 `pilot-20261206-r2`（`n=8` 配对事件）与 `confirm-20261206-r2`（`n=30` 配对事件）：
 
 - **`C_attested_staging_atomic_promote vs A_post_merge_double_compile`**：
   - `wall_ms` 中位相对变化：**`-49.25%`**（95% CI `[-49.5885%, -48.8904%]`，满足 `<= -35.0%` 门禁）；
