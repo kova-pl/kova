@@ -1,0 +1,191 @@
+//! D8 (KOV-922): Pure Kovar Test Suite for Compile-Time `wire_ratchet.lock` Enforcement
+//! and Transitive `@cache_invariant` Static Purity Verification.
+
+package dev_cache
+
+import ratchet_enforcer
+import std.collections.{Vec}
+
+fn make_baseline_lock() -> Vec[LockedRatchetRecord] {
+    let lock = Vec[LockedRatchetRecord].new()
+    lock.push(LockedRatchetRecord { lock_line: 8, wire_tag_u16: 0x0101, semantic_id: 1001, is_extension: false, is_tombstone: false })
+    lock.push(LockedRatchetRecord { lock_line: 9, wire_tag_u16: 0x0102, semantic_id: 1002, is_extension: false, is_tombstone: false })
+    lock.push(LockedRatchetRecord { lock_line: 13, wire_tag_u16: 0x0106, semantic_id: 1006, is_extension: false, is_tombstone: true })
+    lock.push(LockedRatchetRecord { lock_line: 14, wire_tag_u16: 0x0201, semantic_id: 2001, is_extension: true, is_tombstone: false })
+    return lock
+}
+
+fn make_matching_candidates() -> Vec[CandidateWireDecl] {
+    let c = Vec[CandidateWireDecl].new()
+    c.push(CandidateWireDecl { decl_line: 42, has_wire_tag_attr: true, wire_tag_u16: 0x0101, semantic_id: 1001, is_extension: false, is_tombstone: false })
+    c.push(CandidateWireDecl { decl_line: 45, has_wire_tag_attr: true, wire_tag_u16: 0x0102, semantic_id: 1002, is_extension: false, is_tombstone: false })
+    c.push(CandidateWireDecl { decl_line: 48, has_wire_tag_attr: true, wire_tag_u16: 0x0106, semantic_id: 1006, is_extension: false, is_tombstone: true })
+    c.push(CandidateWireDecl { decl_line: 52, has_wire_tag_attr: true, wire_tag_u16: 0x0201, semantic_id: 2001, is_extension: true, is_tombstone: false })
+    return c
+}
+
+test "d8_ratchet_lock_rejects_missing_mutated_deleted_and_revived_tags" {
+    let lock = make_baseline_lock()
+    defer lock.destroy()
+
+    // 1. Clean baseline passes with zero appended tags
+    let clean = make_matching_candidates()
+    defer clean.destroy()
+    let ok_diag = verify_declarations_against_ratchet_lock(lock, clean, false)
+    assert_eq(ok_diag.code, RATCHET_LOCK_OK)
+    assert_eq(ok_diag.appended_count, 0)
+
+    // 2. Negative Test 1a: Newly added persistent variant missing `@wire_tag(u16)` -> hard error with decl line
+    let missing_attr = make_matching_candidates()
+    defer missing_attr.destroy()
+    missing_attr.push(CandidateWireDecl { decl_line: 77, has_wire_tag_attr: false, wire_tag_u16: 0, semantic_id: 1099, is_extension: false, is_tombstone: false })
+    let d_missing = verify_declarations_against_ratchet_lock(lock, missing_attr, true)
+    assert_eq(d_missing.code, RATCHET_LOCK_ERR_MISSING_WIRE_TAG)
+    assert_eq(d_missing.decl_line, 77)
+
+    // 3. Negative Test 1b: Historical tag 0x0102 reassigned to semantic_id 9999 -> reports exact lock_line 9!
+    let mutated = make_matching_candidates()
+    defer mutated.destroy()
+    mutated.set(1, CandidateWireDecl { decl_line: 45, has_wire_tag_attr: true, wire_tag_u16: 0x0102, semantic_id: 9999, is_extension: false, is_tombstone: false })
+    let d_mut = verify_declarations_against_ratchet_lock(lock, mutated, false)
+    assert_eq(d_mut.code, RATCHET_LOCK_ERR_HISTORICAL_MUTATED)
+    assert_eq(d_mut.offending_tag_u16, 0x0102)
+    assert_eq(d_mut.lock_line, 9)
+
+    // 4. Negative Test 1c: Historical tag deleted without `@wire_tombstone` -> reports exact lock_line 14!
+    let deleted = Vec[CandidateWireDecl].new()
+    defer deleted.destroy()
+    deleted.push(clean.index_get(0))
+    deleted.push(clean.index_get(1))
+    deleted.push(clean.index_get(2))
+    let d_del = verify_declarations_against_ratchet_lock(lock, deleted, false)
+    assert_eq(d_del.code, RATCHET_LOCK_ERR_HISTORICAL_DELETED)
+    assert_eq(d_del.offending_tag_u16, 0x0201)
+    assert_eq(d_del.lock_line, 14)
+
+    // 5. Negative Test 1d: Reviving tombstone tag 0x0106 -> hard error on lock_line 13!
+    let revived = make_matching_candidates()
+    defer revived.destroy()
+    revived.set(2, CandidateWireDecl { decl_line: 48, has_wire_tag_attr: true, wire_tag_u16: 0x0106, semantic_id: 1006, is_extension: false, is_tombstone: false })
+    let d_rev = verify_declarations_against_ratchet_lock(lock, revived, false)
+    assert_eq(d_rev.code, RATCHET_LOCK_ERR_TOMBSTONE_REVIVED)
+    assert_eq(d_rev.lock_line, 13)
+
+    // 6. Appending valid new tag 0x0209 requires `--update-wire-ratchet`
+    let appended = make_matching_candidates()
+    defer appended.destroy()
+    appended.push(CandidateWireDecl { decl_line: 88, has_wire_tag_attr: true, wire_tag_u16: 0x0209, semantic_id: 2009, is_extension: true, is_tombstone: false })
+    let d_unack = verify_declarations_against_ratchet_lock(lock, appended, false)
+    assert_eq(d_unack.code, RATCHET_LOCK_ERR_UNACKNOWLEDGED_ADDITION)
+    assert_eq(d_unack.offending_tag_u16, 0x0209)
+
+    let d_ack = verify_declarations_against_ratchet_lock(lock, appended, true)
+    assert_eq(d_ack.code, RATCHET_LOCK_OK)
+    assert_eq(d_ack.appended_count, 1)
+
+    let snap = export_sorted_ratchet_lock_snapshot(appended)
+    defer snap.destroy()
+    assert_eq(snap.len(), 5)
+    assert_eq(snap.index_get(4).wire_tag_u16, 0x0209)
+}
+
+test "d8_cache_invariant_static_purity_catches_direct_and_second_hop_mutations" {
+    // 1. Valid observational closure: root 100 (`@cache_invariant`) -> leaf 101 (`is_pure_observational_leaf`)
+    let clean_graph = Vec[PurityFnEffectNode].new()
+    defer clean_graph.destroy()
+    clean_graph.push(PurityFnEffectNode {
+        fn_id: 100,
+        is_cache_invariant: true,
+        is_pure_observational_leaf: false,
+        writes_sema_slot: false,
+        mutates_symtab_or_arena: false,
+        emits_ir_or_bmeta: false,
+        callee_0: 101,
+        callee_1: -1,
+        callee_2: -1,
+    })
+    clean_graph.push(PurityFnEffectNode {
+        fn_id: 101,
+        is_cache_invariant: false,
+        is_pure_observational_leaf: true,
+        writes_sema_slot: false,
+        mutates_symtab_or_arena: false,
+        emits_ir_or_bmeta: false,
+        callee_0: -1,
+        callee_1: -1,
+        callee_2: -1,
+    })
+    let ok_rep = verify_cache_invariant_transitive_purity(clean_graph)
+    assert_eq(ok_rep.status, PURITY_CHECK_OK)
+
+    // 2. Negative Test 2a: 2nd-hop callee (100 -> 101 -> 102) writes a CompilerState Sema counter!
+    let sneaky_graph = Vec[PurityFnEffectNode].new()
+    defer sneaky_graph.destroy()
+    sneaky_graph.push(PurityFnEffectNode {
+        fn_id: 100,
+        is_cache_invariant: true,
+        is_pure_observational_leaf: false,
+        writes_sema_slot: false,
+        mutates_symtab_or_arena: false,
+        emits_ir_or_bmeta: false,
+        callee_0: 101,
+        callee_1: -1,
+        callee_2: -1,
+    })
+    sneaky_graph.push(PurityFnEffectNode {
+        fn_id: 101,
+        is_cache_invariant: true,
+        is_pure_observational_leaf: false,
+        writes_sema_slot: false,
+        mutates_symtab_or_arena: false,
+        emits_ir_or_bmeta: false,
+        callee_0: 102,
+        callee_1: -1,
+        callee_2: -1,
+    })
+    sneaky_graph.push(PurityFnEffectNode {
+        fn_id: 102,
+        is_cache_invariant: true,
+        is_pure_observational_leaf: false,
+        writes_sema_slot: true,
+        mutates_symtab_or_arena: false,
+        emits_ir_or_bmeta: false,
+        callee_0: -1,
+        callee_1: -1,
+        callee_2: -1,
+    })
+    let v_trans = verify_cache_invariant_transitive_purity(sneaky_graph)
+    assert_eq(v_trans.status, PURITY_ERR_TRANSITIVE_STATE_WRITE)
+    assert_eq(v_trans.root_invariant_fn_id, 100)
+    assert_eq(v_trans.offending_fn_id, 102)
+    assert_eq(v_trans.hop_depth, 2)
+
+    // 3. Negative Test 2b: `@cache_invariant` calls an unmarked mutable helper (fn 205)
+    let unchecked_graph = Vec[PurityFnEffectNode].new()
+    defer unchecked_graph.destroy()
+    unchecked_graph.push(PurityFnEffectNode {
+        fn_id: 200,
+        is_cache_invariant: true,
+        is_pure_observational_leaf: false,
+        writes_sema_slot: false,
+        mutates_symtab_or_arena: false,
+        emits_ir_or_bmeta: false,
+        callee_0: 205,
+        callee_1: -1,
+        callee_2: -1,
+    })
+    unchecked_graph.push(PurityFnEffectNode {
+        fn_id: 205,
+        is_cache_invariant: false,
+        is_pure_observational_leaf: false,
+        writes_sema_slot: false,
+        mutates_symtab_or_arena: false,
+        emits_ir_or_bmeta: false,
+        callee_0: -1,
+        callee_1: -1,
+        callee_2: -1,
+    })
+    let v_unmarked = verify_cache_invariant_transitive_purity(unchecked_graph)
+    assert_eq(v_unmarked.status, PURITY_ERR_CALLS_UNCHECKED_MUTABLE)
+    assert_eq(v_unmarked.offending_fn_id, 205)
+}
