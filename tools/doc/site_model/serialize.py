@@ -1,4 +1,4 @@
-"""Canonical JSON serialization for Kovar documentation site models."""
+"""Canonical JSON serialization for Kova documentation site models."""
 
 from __future__ import annotations
 
