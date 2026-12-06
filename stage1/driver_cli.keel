@@ -68,12 +68,24 @@ pub fn driver_unsigned(value: String) -> Option[u64] {
     return Some(result)
 }
 
-fn driver_compile_command(command: String) -> bool {
+pub fn driver_compile_command(command: String) -> bool {
     return command == "check" || command == "build" || command == "run" || command == "test" || command == "emit-header"
 }
 
+pub fn driver_external_name(command: String) -> bool {
+    if command == "" || byte_at(command, 0) < 97 || byte_at(command, 0) > 122 { return false }
+    let mut i = 0
+    while i < byte_len(command) { let c = byte_at(command, i); i += 1
+        if !((c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45) { return false }
+    }
+    return true
+}
+
 pub fn driver_command_known(command: String) -> bool {
-    return driver_compile_command(command) || command == "fmt" || command == "lint" || command == "doc" || command == "lsp"
+    return driver_compile_command(command) || command == "fmt" || command == "lint" || command == "doc" || command == "lsp" ||
+        command == "init" || command == "fetch" || command == "bindgen" || command == "inspect" ||
+        command == "tidy" || command == "cache" || command == "wasm" || command == "bench" ||
+        command == "debug" || command == "obs" || command == "profile"
 }
 
 fn driver_value_option(name: String) -> bool {
@@ -84,7 +96,8 @@ fn driver_value_option(name: String) -> bool {
         name == "--release-symbols" || name == "--obs-anchors" || name == "--probe" ||
         name == "--wasm-chunks" || name == "--wasm-split-plan" || name == "--wasm-static-manifest" ||
         name == "--wasm-base-url" || name == "--coro-mode" || name == "--sanitize" ||
-        name == "--timings-chrome" || name == "--watch-cycles"
+        name == "--timings-chrome" || name == "--watch-cycles" || name == "--compiler" ||
+        name == "--governance-base" || name == "--governance-evidence"
 }
 
 fn driver_flag_option(name: String) -> bool {
@@ -96,21 +109,22 @@ fn driver_flag_option(name: String) -> bool {
         name == "--eject-build" || name == "--sim" || name == "--shrink" || name == "--doc" ||
         name == "--all-targets" || name == "--watch" || name == "--watch-once" ||
         name == "--timings" || name == "--time-report" || name == "--verify-llvm" ||
-        name == "--help" || name == "-h"
+        name == "--ci-governance" || name == "--help" || name == "-h"
 }
 
 fn driver_option_allowed(command: String, name: String) -> bool {
-    if name == "--seed" || name == "--track-alloc" || name == "--sim" || name == "--shrink" || name == "--doc" { return command == "test" }
+    if name == "--seed" || name == "--track-alloc" || name == "--sim" || name == "--shrink" || name == "--doc" || name == "--compiler" { return command == "test" }
     if name == "--release-symbols" || name == "--obs-anchors" || name == "--verify-perf-lock" ||
         name == "--timings-chrome" || name == "--emit-c-header" || name == "--shared" || name == "--eject-build" { return command == "build" }
     if name == "--probe" || name == "--sanitize" { return command == "run" || command == "test" }
-    if name == "--all-targets" || name == "--watch" || name == "--watch-once" || name == "--watch-cycles" { return command == "check" }
+    if name == "--all-targets" || name == "--watch" || name == "--watch-once" || name == "--watch-cycles" ||
+        name == "--ci-governance" || name == "--governance-base" || name == "--governance-evidence" { return command == "check" }
     return true
 }
 
 fn driver_valid_value(command: String, name: String, value: String) -> bool {
     if value == "" || contains(value, "\n") || contains(value, "\r") || contains(value, "\0") { return false }
-    if name == "--format" { return value == "json" }
+    if name == "--format" { return value == "json" || (command == "doc" && (value == "markdown" || value == "md")) }
     if name == "--seed" { return driver_unsigned(value).is_some() }
     if name == "--watch-cycles" {
         let cycles = driver_unsigned(value) orelse { return false }; return cycles > 0 && cycles <= 2147483647
@@ -129,6 +143,10 @@ fn driver_validate_plan(plan: DriverCommandPlan) {
     let target = driver_option(plan, "--target") orelse { "" }
     let chunks = driver_option(plan, "--wasm-chunks") orelse { "single" }
     let wasm = starts_with(target, "wasm32-") || starts_with(target, "wasm64-")
+    if driver_has_option(plan, "--compiler") && !driver_has_option(plan, "--doc") { driver_bad(plan, -1, "--compiler requires --doc") }
+    if (driver_has_option(plan, "--governance-base") || driver_has_option(plan, "--governance-evidence")) && !driver_has_option(plan, "--ci-governance") {
+        driver_bad(plan, -1, "governance options require --ci-governance")
+    }
     if driver_has_option(plan, "--analysis-filter") && !driver_has_option(plan, "--emit-analysis") {
         driver_bad(plan, -1, "--analysis-filter requires --emit-analysis")
     }
@@ -175,8 +193,12 @@ fn driver_parse_tool(mut plan: DriverCommandPlan, argv: Vec[String]) -> DriverCo
         let mut name = arg; let mut value = "true"; let mut equal = -1; let mut p = 0
         while p < byte_len(arg) { if byte_at(arg, p) == 61 { equal = p; break }; p += 1 }
         if equal >= 0 { name = byte_slice(arg, 0, equal); value = byte_slice(arg, equal + 1, byte_len(arg)) }
-        let valued = name == "--format" || (name == "-o" && plan.command == "doc")
-        let allowed = name == "--help" || name == "-h" ||
+        if name == "--output" && plan.command == "doc" { name = "-o" }
+        let lint_value = plan.command == "lint" && (name == "--baseline" || name == "--ack" || name == "--reason")
+        let lint_host = plan.command == "lint" && (lint_value || name == "--fix" || name == "--no-baseline" ||
+            name == "--update-baseline" || name == "--show-acked" || name == "--ai-hints" || name == "--strict-ai" || name == "--ack-all")
+        let valued = lint_value || name == "--format" || (name == "-o" && plan.command == "doc")
+        let allowed = lint_host || name == "--help" || name == "-h" ||
             (plan.command == "fmt" && (name == "--check" || name == "--diff" || name == "--stdin")) ||
             (plan.command == "lint" && (name == "--deny-warnings" || name == "--format" || name == "--json")) ||
             (plan.command == "doc" && (name == "--html" || name == "-o" || name == "--format" || name == "--json"))
@@ -188,10 +210,16 @@ fn driver_parse_tool(mut plan: DriverCommandPlan, argv: Vec[String]) -> DriverCo
         if !driver_valid_value(plan.command, name, value) { driver_bad(plan, at, "invalid value for " ++ name) }
         plan.options.push(DriverOption { name: name, value: value })
         if name == "-o" { plan.output = value; plan.output_specified = true }
-        if name == "--json" || name == "--format" { plan.json_diagnostics = true }
+        if lint_host { plan.action = "host" }
+        if name == "--json" || name == "--format" { plan.json_diagnostics = value != "markdown" && value != "md" }
         if name == "--help" || name == "-h" { plan.action = "help" }
     }
     if plan.action == "help" { return plan }
+    if plan.command == "doc" {
+        if plan.inputs.len() > 1 { driver_bad(plan, -1, "doc expects one file or directory") }
+        if driver_has_option(plan, "--html") && plan.json_diagnostics { driver_bad(plan, -1, "--html and --json cannot be combined") }
+        if driver_has_option(plan, "--html") && !plan.output_specified { driver_bad(plan, -1, "--html requires -o <output>") }
+    }
     if plan.command == "lsp" && !plan.inputs.is_empty() { driver_bad(plan, -1, "lsp takes no operands") }
     if plan.command == "fmt" {
         if plan.inputs.is_empty() && !driver_has_option(plan, "--stdin") { driver_bad(plan, -1, "fmt requires a file, directory or --stdin") }
@@ -214,11 +242,18 @@ pub fn driver_parse_cli(argv: Vec[String]) -> DriverCommandPlan {
     plan.command = first
     if ends_with(first, ".keel") || starts_with(first, "--emit-analysis=") || starts_with(first, "--analysis-filter=") { plan.command = "build"; i = 1 }
     if !driver_compile_command(plan.command) {
-        // Host tools have their own grammars. Preserve argv without interpreting
-        // their operands as compiler flags (including options following `--`).
+        // Host tools and external plugins own their grammars, help, diagnostics
+        // and exit statuses. Preserve argv, including delimiters and empty slots.
         plan.action = "tool"
         if first == "fmt" || first == "lint" || first == "doc" || first == "lsp" { return driver_parse_tool(plan, argv) }
-        while i < argv.len() { plan.program_args.push(argv.index_get(i)); i += 1 }
+        plan.action = "host"
+        while i < argv.len() { let arg = argv.index_get(i)
+            if contains(arg, "\0") { driver_bad(plan, i, "NUL byte in argument"); break }
+            plan.program_args.push(arg); i += 1
+        }
+        if !driver_command_known(first) && !driver_external_name(first) {
+            driver_bad(plan, 1, "unknown command: " ++ first)
+        }
         return plan
     }
     let mut release = false
@@ -272,7 +307,7 @@ pub fn driver_parse_cli(argv: Vec[String]) -> DriverCommandPlan {
     let mut input_index = 0
     while input_index < plan.inputs.len() { if plan.inputs.index_get(input_index) == "" { driver_bad(plan, -1, "empty target path") }; input_index += 1 }
     driver_validate_plan(plan)
-    if plan.action == "compile" && ((plan.command == "check" && (driver_has_option(plan, "--watch") ||
+    if plan.action == "compile" && ((plan.command == "check" && (driver_has_option(plan, "--ci-governance") || driver_has_option(plan, "--watch") ||
         driver_has_option(plan, "--watch-once") || driver_has_option(plan, "--watch-cycles"))) ||
         (plan.command == "test" && (driver_has_option(plan, "--doc") || driver_has_option(plan, "--json")))) {
         plan.action = "tool"
