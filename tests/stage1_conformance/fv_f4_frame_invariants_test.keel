@@ -1,0 +1,60 @@
+package fv_f4_frame_invariants_test
+
+import fv_frame_invariants
+import fv_semantics
+
+test "fv_f4_old_snapshot_frame_and_invariant_lifecycle" {
+    let valid_old = FvOldExpr {
+        kind: FV_OLD_HEAP_FIELD_AT_ENTRY,
+        in_postcondition: true,
+        base_allocated_at_entry: true,
+        ref_reassigned_in_body: true,
+    }
+    assert_msg(fv_check_old_expr(valid_old) == FV_FRAME_OK, "valid entry heap snapshot allowed")
+    assert_msg(fv_old_field_selects_entry_target(valid_old), "old(p.field) preserves entry target across reassignment")
+
+    let bad_old = FvOldExpr {
+        kind: FV_OLD_HEAP_FIELD_AT_ENTRY,
+        in_postcondition: true,
+        base_allocated_at_entry: false,
+        ref_reassigned_in_body: false,
+    }
+    assert_msg(fv_check_old_expr(bad_old) == FV_FRAME_INVALID_OLD_DEREF, "unallocated entry deref rejected")
+
+    let ok_frame = FvFrameContract {
+        reads_mask: 7,
+        writes_mask: 3,
+        mutated_on_return_mask: 1,
+        mutated_on_error_mask: 2,
+        has_may_alias_conflict: false,
+        touches_shared_heap: false,
+    }
+    assert_msg(fv_check_frame_contract(ok_frame) == FV_FRAME_OK, "in-bounds Exclusive local frame passes")
+
+    let leak_err_frame = FvFrameContract {
+        reads_mask: 7,
+        writes_mask: 1,
+        mutated_on_return_mask: 1,
+        mutated_on_error_mask: 4,
+        has_may_alias_conflict: false,
+        touches_shared_heap: false,
+    }
+    assert_msg(fv_check_frame_contract(leak_err_frame) == FV_FRAME_ERROR_EXIT_LEAK, "error exit violating frame rejected")
+
+    let ctor_unproved = fv_obj_construct(10, false)
+    assert_msg(!fv_obj_ready_for_external_boundary(ctor_unproved), "annotation alone without establishing invariant rejected")
+
+    let ctor_ok = fv_obj_construct(11, true)
+    let validated = fv_obj_record_runtime_validate(ctor_ok, true)
+    assert_msg(validated.runtime_validated_fact_alive, "validate() establishes transient fact")
+    let mutated = fv_obj_open_for_mutation(validated)
+    assert_msg(!mutated.runtime_validated_fact_alive, "mutation invalidates runtime validate() fact")
+    assert_msg(!fv_obj_ready_for_external_boundary(mutated), "open object cannot cross external boundary")
+    let restored = fv_obj_close_after_mutation(mutated, true)
+    assert_msg(fv_obj_ready_for_external_boundary(restored), "reproved closed object ready")
+
+    assert_msg(
+        fv_check_invariant_annotation_migration(FV_INV_STRUCT_VALIDATE, true) == FV_INV_MIGRATE_VALIDATE_NOT_STATIC,
+        "runtime @invariant validate() never silently promoted to static object invariant"
+    )
+}
