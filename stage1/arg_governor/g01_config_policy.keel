@@ -1,0 +1,323 @@
+//! KOV-748 (G01): User Global Config, Multi-Layer Monotonic Intersection,
+//! Binary Byte-Unit Validation, Longest-Prefix Test Resource Rules & Atomic `policy_generation` Reload.
+//! 100% Pure Kovar (Zero C/C++), ARG-01 Compliant.
+
+package arg_governor
+
+import g00_baseline_contract
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len}
+
+// Policy Profiles (all 3 default root `target_total_utilization_milli = 800` unless user global overrides!)
+pub const PROF_BALANCED: i64 = 1
+pub const PROF_BACKGROUND: i64 = 2
+pub const PROF_THROUGHPUT: i64 = 3
+
+// Governor / Session Modes
+pub const GOV_MODE_ADAPTIVE: i64 = 1
+pub const GOV_MODE_INVALID_ROOT_FIXED: i64 = 2
+pub const REQ_MODE_ADAPTIVE: i64 = 1
+pub const REQ_MODE_SESSION_FIXED: i64 = 2
+
+// Enforcement Guarantees
+pub const ENFORCE_BEST_EFFORT: i64 = 1
+pub const ENFORCE_REQUIRED: i64 = 2
+
+// Winning Constraint Source Attribution (`--effective`)
+pub const SRC_HOST_DOMAIN: i64 = 1
+pub const SRC_OUTER_JOBSERVER: i64 = 2
+pub const SRC_USER_GLOBAL: i64 = 3
+pub const SRC_PROJECT_TIGHTEN: i64 = 4
+pub const SRC_SESSION_CLI: i64 = 5
+
+// Config Validation & Feasibility Status Codes
+pub const CFG_OK: i64 = 0
+pub const CFG_ERR_SCHEMA_VERSION: i64 = 1
+pub const CFG_ERR_ROOT_FIXED_FORBIDDEN: i64 = 2
+pub const CFG_ERR_DECIMAL_BYTE_UNIT: i64 = 3
+pub const CFG_ERR_NAN_OR_RANGE: i64 = 4
+pub const CFG_ERR_PROJECT_ESCALATION_REJECTED: i64 = 5
+pub const CFG_ERR_REQUIRED_ENFORCEMENT_UNSUPPORTED: i64 = 6
+pub const CFG_ERR_FIXED_SESSION_NEEDS_POS_JOBS: i64 = 7
+pub const CFG_ERR_DUPLICATE_TEST_PREFIX: i64 = 8
+
+pub const ADMIT_FEASIBLE_NOW: i64 = 0
+pub const ADMIT_RESOURCE_WAIT: i64 = 1
+pub const ADMIT_REQUEST_TOO_LARGE: i64 = 2
+
+pub const ONE_KIB: i64 = 1024
+pub const ONE_MIB: i64 = 1048576
+pub const ONE_GIB: i64 = 1073741824
+
+pub struct UserGlobalPolicyInput {
+    pub schema_version: i64
+    pub root_mode: i64
+    pub profile: i64
+    pub has_custom_target_util: bool
+    pub custom_target_util_milli: i64
+    pub user_max_cpu_milli: i64
+    pub user_reserve_bytes: i64
+    pub user_soft_ceiling_bytes: i64
+    pub cpu_enforcement: i64
+    pub mem_enforcement: i64
+    pub prefer_running: bool
+}
+
+pub struct ProjectAndSessionInput {
+    pub project_max_cpu_milli: i64
+    pub project_max_mem_bytes: i64
+    pub project_attempted_root_escalation: bool
+    pub project_attempted_custom_endpoint: bool
+    pub session_req_mode: i64
+    pub cli_jobs: i64
+    pub outer_jobserver_cpu_milli: i64
+}
+
+pub struct EffectivePolicySnapshot {
+    pub status: i64
+    pub policy_generation: i64
+    pub root_target_util_milli: i64
+    pub effective_root_cpu_milli: i64
+    pub effective_session_cpu_milli: i64
+    pub cpu_winning_source: i64
+    pub host_reserve_bytes: i64
+    pub effective_mem_ceiling_bytes: i64
+    pub mem_winning_source: i64
+    pub whole_profile_lock: bool
+    pub prefer_running: bool
+}
+
+pub struct TestResourceRule {
+    pub name_prefix: String
+    pub workspace_id: i64
+    pub raw_group_tag: i64
+    pub global_external_registered: bool
+    pub cpu_milli: i64
+    pub mem_bytes: i64
+}
+
+// Parse binary byte units (`B`, `KiB`, `MiB`, `GiB`) strictly; reject decimal `KB`/`MB`/`GB` (`-1`).
+pub fn g01_parse_binary_bytes(amount: i64, unit: String) -> i64 {
+    if amount < 0 {
+        return -1
+    }
+    if unit == "B" { return amount }
+    if unit == "KiB" { return amount * ONE_KIB }
+    if unit == "MiB" { return amount * ONE_MIB }
+    if unit == "GiB" { return amount * ONE_GIB }
+    return -1
+}
+
+// Default ARG-01 host memory reserve & soft ceiling formulas:
+// `reserve = max(15% * C, min(1 GiB, 25% * C))`
+// `managed_soft_ceiling = min(60% * C, max(0, C - reserve))`
+@no_suspend
+pub fn g01_default_memory_reserve_bytes(host_total_bytes: i64) -> i64 {
+    let fifteen_pct = (host_total_bytes / 100) * 15
+    let twenty_five_pct = (host_total_bytes / 100) * 25
+    let capped_quarter = if ONE_GIB < twenty_five_pct { ONE_GIB } else { twenty_five_pct }
+    return if fifteen_pct > capped_quarter { fifteen_pct } else { capped_quarter }
+}
+
+@no_suspend
+pub fn g01_default_managed_soft_ceiling_bytes(host_total_bytes: i64, reserve_bytes: i64) -> i64 {
+    let sixty_pct = (host_total_bytes / 100) * 60
+    let after_reserve = if host_total_bytes > reserve_bytes { host_total_bytes - reserve_bytes } else { 0 }
+    return if sixty_pct < after_reserve { sixty_pct } else { after_reserve }
+}
+
+// Synthesize effective policy by monotonic layer intersection (`OS ∩ Outer ∩ UserGlobal ∩ Project ∩ SessionCLI`).
+// Project config can NEVER widen user/host limits, alter broker endpoint, or raise root `0.80` utilization!
+pub fn g01_synthesize_effective_policy(
+    host_cpu_capacity_milli: i64,
+    host_mem_total_bytes: i64,
+    platform_supports_hard_cpu_cap: bool,
+    platform_supports_hard_mem_cap: bool,
+    user_cfg: UserGlobalPolicyInput,
+    proj_sess: ProjectAndSessionInput,
+    next_policy_gen: i64
+) -> EffectivePolicySnapshot {
+    let mut err_code = CFG_OK
+    if user_cfg.schema_version != 1 {
+        err_code = CFG_ERR_SCHEMA_VERSION
+    } else if user_cfg.root_mode != GOV_MODE_ADAPTIVE {
+        err_code = CFG_ERR_ROOT_FIXED_FORBIDDEN
+    } else if proj_sess.project_attempted_root_escalation || proj_sess.project_attempted_custom_endpoint {
+        err_code = CFG_ERR_PROJECT_ESCALATION_REJECTED
+    } else if proj_sess.session_req_mode == REQ_MODE_SESSION_FIXED && proj_sess.cli_jobs <= 0 {
+        err_code = CFG_ERR_FIXED_SESSION_NEEDS_POS_JOBS
+    } else if user_cfg.cpu_enforcement == ENFORCE_REQUIRED && !platform_supports_hard_cpu_cap {
+        err_code = CFG_ERR_REQUIRED_ENFORCEMENT_UNSUPPORTED
+    } else if user_cfg.mem_enforcement == ENFORCE_REQUIRED && !platform_supports_hard_mem_cap {
+        err_code = CFG_ERR_REQUIRED_ENFORCEMENT_UNSUPPORTED
+    }
+
+    // All three profiles (`balanced`, `background`, `throughput`) default root utilization to 0.80 (800m)!
+    let util_milli = if user_cfg.has_custom_target_util { user_cfg.custom_target_util_milli } else { 800 }
+    if err_code == CFG_OK && (util_milli <= 0 || util_milli > 1000 || host_cpu_capacity_milli <= 0) {
+        err_code = CFG_ERR_NAN_OR_RANGE
+    }
+
+    if err_code != CFG_OK {
+        return EffectivePolicySnapshot {
+            status: err_code,
+            policy_generation: 0,
+            root_target_util_milli: 0,
+            effective_root_cpu_milli: 0,
+            effective_session_cpu_milli: 0,
+            cpu_winning_source: SRC_HOST_DOMAIN,
+            host_reserve_bytes: 0,
+            effective_mem_ceiling_bytes: 0,
+            mem_winning_source: SRC_HOST_DOMAIN,
+            whole_profile_lock: true,
+            prefer_running: true,
+        }
+    }
+
+    let mut root_cpu = (host_cpu_capacity_milli * util_milli) / 1000
+    let mut cpu_src = SRC_HOST_DOMAIN
+
+    if user_cfg.user_max_cpu_milli > 0 && user_cfg.user_max_cpu_milli < root_cpu {
+        root_cpu = user_cfg.user_max_cpu_milli
+        cpu_src = SRC_USER_GLOBAL
+    }
+
+    let mut sess_cpu = root_cpu
+    if proj_sess.outer_jobserver_cpu_milli > 0 && proj_sess.outer_jobserver_cpu_milli < sess_cpu {
+        sess_cpu = proj_sess.outer_jobserver_cpu_milli
+        cpu_src = SRC_OUTER_JOBSERVER
+    }
+    if proj_sess.project_max_cpu_milli > 0 && proj_sess.project_max_cpu_milli < sess_cpu {
+        sess_cpu = proj_sess.project_max_cpu_milli
+        cpu_src = SRC_PROJECT_TIGHTEN
+    }
+    if proj_sess.cli_jobs > 0 {
+        let cli_milli = proj_sess.cli_jobs * 1000
+        if cli_milli < sess_cpu {
+            sess_cpu = cli_milli
+            cpu_src = SRC_SESSION_CLI
+        }
+    }
+
+    let def_reserve = g01_default_memory_reserve_bytes(host_mem_total_bytes)
+    let reserve = if user_cfg.user_reserve_bytes > def_reserve { user_cfg.user_reserve_bytes } else { def_reserve }
+    let mut mem_ceil = g01_default_managed_soft_ceiling_bytes(host_mem_total_bytes, reserve)
+    let mut mem_src = SRC_HOST_DOMAIN
+
+    let hard_avail = if host_mem_total_bytes > reserve { host_mem_total_bytes - reserve } else { 0 }
+    if user_cfg.user_soft_ceiling_bytes > 0 {
+        let capped_user = if user_cfg.user_soft_ceiling_bytes < hard_avail { user_cfg.user_soft_ceiling_bytes } else { hard_avail }
+        mem_ceil = capped_user
+        mem_src = SRC_USER_GLOBAL
+    }
+    if proj_sess.project_max_mem_bytes > 0 && proj_sess.project_max_mem_bytes < mem_ceil {
+        mem_ceil = proj_sess.project_max_mem_bytes
+        mem_src = SRC_PROJECT_TIGHTEN
+    }
+
+    return EffectivePolicySnapshot {
+        status: CFG_OK,
+        policy_generation: next_policy_gen,
+        root_target_util_milli: util_milli,
+        effective_root_cpu_milli: root_cpu,
+        effective_session_cpu_milli: sess_cpu,
+        cpu_winning_source: cpu_src,
+        host_reserve_bytes: reserve,
+        effective_mem_ceiling_bytes: mem_ceil,
+        mem_winning_source: mem_src,
+        whole_profile_lock: true,
+        prefer_running: user_cfg.prefer_running,
+    }
+}
+
+// Atomic hot-reload: validates candidate completely BEFORE bumping `policy_generation`;
+// if candidate fails validation, preserves `active` snapshot untouched without transient relaxation!
+pub fn g01_atomic_hot_reload(
+    active: EffectivePolicySnapshot,
+    candidate: EffectivePolicySnapshot
+) -> EffectivePolicySnapshot {
+    if candidate.status != CFG_OK {
+        return active
+    }
+    let bumped_gen = active.policy_generation + 1
+    return EffectivePolicySnapshot {
+        status: CFG_OK,
+        policy_generation: bumped_gen,
+        root_target_util_milli: candidate.root_target_util_milli,
+        effective_root_cpu_milli: candidate.effective_root_cpu_milli,
+        effective_session_cpu_milli: candidate.effective_session_cpu_milli,
+        cpu_winning_source: candidate.cpu_winning_source,
+        host_reserve_bytes: candidate.host_reserve_bytes,
+        effective_mem_ceiling_bytes: candidate.effective_mem_ceiling_bytes,
+        mem_winning_source: candidate.mem_winning_source,
+        whole_profile_lock: candidate.whole_profile_lock,
+        prefer_running: candidate.prefer_running,
+    }
+}
+
+// Classify whole-profile feasibility against reachable root capacity vs transient current free budget.
+@no_suspend
+pub fn g01_classify_profile_feasibility(
+    req_cpu_milli: i64,
+    req_mem_bytes: i64,
+    reachable_cpu_milli: i64,
+    reachable_mem_bytes: i64,
+    current_free_cpu_milli: i64,
+    current_free_mem_bytes: i64
+) -> i64 {
+    if req_cpu_milli > reachable_cpu_milli || req_mem_bytes > reachable_mem_bytes {
+        return ADMIT_REQUEST_TOO_LARGE
+    }
+    if req_cpu_milli > current_free_cpu_milli || req_mem_bytes > current_free_mem_bytes {
+        return ADMIT_RESOURCE_WAIT
+    }
+    return ADMIT_FEASIBLE_NOW
+}
+
+fn str_starts_with(full: String, pref: String) -> bool {
+    let fl = byte_len(full)
+    let pl = byte_len(pref)
+    if pl > fl { return false }
+    let mut i: i64 = 0
+    while i < pl {
+        if byte_at(full, i) != byte_at(pref, i) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// Longest-prefix test rule matching + workspace-scoped group namespace isolation
+// (project groups cannot collide across workspaces unless registered as global external resources).
+pub fn g01_match_test_rule_longest_prefix(
+    rules: Vec[TestResourceRule],
+    test_name: String
+) -> i64 {
+    let mut best_idx: i64 = -1
+    let mut best_len: i64 = -1
+    let mut i: i64 = 0
+    while i < rules.len() {
+        let r = rules.index_get(i)
+        if str_starts_with(test_name, r.name_prefix) {
+            let l = byte_len(r.name_prefix)
+            if l > best_len {
+                best_len = l
+                best_idx = i
+            }
+        }
+        i = i + 1
+    }
+    return best_idx
+}
+
+@no_suspend
+pub fn g01_derive_scoped_group_lock_id(rule: TestResourceRule) -> i64 {
+    if rule.raw_group_tag <= 0 {
+        return 0
+    }
+    if rule.global_external_registered {
+        return 0x40000000 + rule.raw_group_tag
+    }
+    return ((rule.workspace_id & 0xFFFF) * 100000) + rule.raw_group_tag
+}
