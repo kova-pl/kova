@@ -11,12 +11,12 @@ from tools.fv_verify.compiler import find_keelc
 
 
 class TestVerificationConformance(unittest.TestCase):
-    def test_stage1_fv_fixtures(self) -> None:
+    def test_stage1_verification_fixtures(self) -> None:
         root = Path(__file__).resolve().parents[1]
         compiler = find_keelc(root)
         directory = root / "tests" / "stage1_conformance"
-        fixtures = sorted(directory.glob("fv_*_test.keel"))
-        self.assertTrue(fixtures, "No FV conformance fixtures found")
+        fixtures = sorted([*directory.glob("fv_*_test.keel"), *directory.glob("cpa_*_test.keel")])
+        self.assertTrue(fixtures, "No verification conformance fixtures found")
         with tempfile.TemporaryDirectory(prefix="keel-fv-") as scratch:
             source_dir = Path(scratch)
             for module in (root / "stage1").glob("*.keel"):
