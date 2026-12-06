@@ -136,7 +136,7 @@ def host_libraries(compiler):
         return ["-lc++"]
     if sys.platform == "win32":
         # Retain the COFF symbol table on self-linked compilers for the Stage-0 audit.
-        return ["/debug:dwarf", "msvcprt.lib"]
+        return ["/debug:dwarf", "/Brepro", "msvcprt.lib"]
     libraries = []
     # Static LLVM can call outlined ARM64 atomic helpers from libgcc.a.
     for library in ("libstdc++.so", "libgcc.a", "libgcc_s.so.1"):

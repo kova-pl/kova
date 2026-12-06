@@ -65,6 +65,12 @@ Invoke-CheckedNative 'fc.exe' @('/b', $stage1, $alias)
 
 $workDir = Join-Path $BuildDir ('bootstrap-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $workDir | Out-Null
+$linkOutput = Join-Path $workDir 'keelc.exe'
+$linkObject = Join-Path $workDir 'keelc.o'
+$optFlag = '--release'
+if (Select-String -LiteralPath (Join-Path $BuildDir 'CMakeCache.txt') -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$') {
+    $optFlag = '--opt=0'
+}
 $priorTmp = $env:TMP
 $priorTemp = $env:TEMP
 $env:TMP = $workDir
@@ -85,17 +91,22 @@ try {
     Assert-Hello $stage1 $hello
 
     Write-Host '[3/5] public keelc (Stage-1) -> keelc-stage2'
-    Invoke-CheckedNative $stage1 @('build', $compilerSource, '-o', $stage2,
-        "--emit-kir=$kir2", "--keep-obj=$obj2", '--self-link')
+    Invoke-CheckedNative $stage1 @('build', $compilerSource, '-o', $linkOutput,
+        "--emit-kir=$kir2", "--keep-obj=$linkObject", $optFlag, '--self-link')
+    Move-Item -LiteralPath $linkOutput -Destination $stage2 -Force
+    Move-Item -LiteralPath $linkObject -Destination $obj2 -Force
 
     Write-Host '[4/5] keelc-stage2 -> keelc-stage3'
-    Invoke-CheckedNative $stage2 @('build', $compilerSource, '-o', $stage3,
-        "--emit-kir=$kir3", "--keep-obj=$obj3", '--self-link')
+    Invoke-CheckedNative $stage2 @('build', $compilerSource, '-o', $linkOutput,
+        "--emit-kir=$kir3", "--keep-obj=$linkObject", $optFlag, '--self-link')
+    Move-Item -LiteralPath $linkOutput -Destination $stage3 -Force
+    Move-Item -LiteralPath $linkObject -Destination $obj3 -Force
     Assert-Hello $stage3 $hello
 
     Write-Host '[5/5] Fixed-point SHA-256 and byte comparison'
     Assert-FixedPoint $kir2 $kir3
     Assert-FixedPoint $obj2 $obj3
+    Assert-FixedPoint $stage2 $stage3
 }
 finally {
     Pop-Location
@@ -104,4 +115,4 @@ finally {
     Remove-Item -LiteralPath $workDir -Recurse -Force
 }
 
-Write-Host 'Bootstrap fixed point verified: stage2.kir == stage3.kir and stage2.o == stage3.o'
+Write-Host 'Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, objects, and executables are byte-identical'
