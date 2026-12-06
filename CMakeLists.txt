@@ -322,6 +322,15 @@ add_library(keel_rt STATIC
     $<TARGET_OBJECTS:keel_rt_core_objects>
     $<TARGET_OBJECTS:keel_rt_sys_objects>
 )
+if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    # Embedded LLD bypasses the compiler driver that supplies 128-bit helpers.
+    # Merge the COFF builtins into the runtime shipped with the compiler.
+    find_file(KEEL_COFF_BUILTINS NAMES clang_rt.builtins-x86_64.lib
+        HINTS ${LLVM_LIBRARY_DIRS} PATH_SUFFIXES "clang/${LLVM_VERSION_MAJOR}/lib/windows"
+        NO_DEFAULT_PATH REQUIRED)
+    set_property(TARGET keel_rt APPEND PROPERTY STATIC_LIBRARY_OPTIONS "${KEEL_COFF_BUILTINS}")
+    set_property(SOURCE src/runtime/rt_core.c APPEND PROPERTY OBJECT_DEPENDS "${KEEL_COFF_BUILTINS}")
+endif()
 add_library(keel_crypto_rt STATIC src/runtime/rt_ed25519.c)
 keel_enable_warnings(keel_crypto_rt)
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt keel_crypto_rt)
