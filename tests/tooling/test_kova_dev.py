@@ -418,6 +418,7 @@ class EnsureStage0Tests(Fixture):
         build = self.root / "build" / kova_dev.host_preset()
         self.assertTrue((build / "stage1-bin/keelc").is_file())
         self.assertTrue((build / "bootstrap-receipt.json").is_file())
+        self.assertTrue((self.cache / "cas-stats.json").is_file())
         receipt = json.loads((build / "bootstrap-receipt.json").read_text())
         self.assertEqual(
             receipt["compiler_cache_key"],

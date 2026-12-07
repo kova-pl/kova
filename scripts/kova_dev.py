@@ -34,6 +34,7 @@ KEEP_SLOTS = 3
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "kova" / "dev-cache"
 DEFAULT_GLOBAL_CAS = Path.home() / ".cache" / "kova" / "cas"
 METADATA = "dev-cache.json"
+CAS_STATS = "cas-stats.json"
 HOST_PRESETS = {
     ("Darwin", "arm64"): "macos-arm64-release",
     ("Linux", "x86_64"): "linux-x64-release",
@@ -1305,7 +1306,7 @@ def build_step(
     summary["populated"] = populated
     summary["stage0"] = str(stage0) if stage0 is not None else None
     summary["wall_ms"] = round((time.monotonic() - started) * 1000, 1)
-    return attach_cas(summary, cache_dir)
+    return attach_cas(summary, cache_dir, refresh=True)
 
 
 def render_build_summary(summary: dict) -> str:
@@ -1322,9 +1323,27 @@ def render_build_summary(summary: dict) -> str:
     return " ".join(parts)
 
 
-def attach_cas(summary: dict, cache_dir: Path) -> dict:
+def attach_cas(summary: dict, cache_dir: Path, *, refresh: bool = False) -> dict:
     cas = global_cas_dir(cache_dir)
-    size, files = directory_size(cas)
+    stats_path = cache_dir / CAS_STATS
+    size = files = None
+    if not refresh:
+        try:
+            document = json.loads(stats_path.read_text(encoding="utf-8"))
+            if document.get("path") == str(cas):
+                size = int(document["bytes"])
+                files = int(document["files"])
+        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            size = files = None
+    if size is None or files is None:
+        size, files = directory_size(cas)
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            stats_path.write_bytes(canonical_json({
+                "path": str(cas), "bytes": size, "files": files,
+            }))
+        except OSError:
+            pass
     summary["cas"] = {"path": str(cas), "bytes": size, "files": files}
     return summary
 
