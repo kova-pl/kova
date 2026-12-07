@@ -5446,15 +5446,20 @@ fn lil_lower_options(options: LilBackendOptions, target: LilTarget, entry: bool)
         split_dwarf_name: options.split_dwarf_name }
 }
 
-fn lil_emit_object(backend: LilBackend, cgu: LilCgu, ll: String, options: LilBackendOptions,
-                   object: String, storage: Vec[Bytes]) -> Result[void, String] {
+fn lil_emit_loaded_object(cgu: LilCgu, options: LilBackendOptions,
+                          object: String, storage: Vec[Bytes]) -> Result[void, String] {
     let obj_path = try lil_cstring(object, storage, false)
     let dwo_path = try lil_cstring(options.split_dwarf_output, storage, true)
+    let status = unsafe { keel_llvm_bridge_cgu_emit_object(cgu.handle, obj_path, dwo_path, cgu.error.as_mut_ptr()) }
+    return lil_bridge_check(status, cgu.error, "emit LLVM object")
+}
+
+fn lil_emit_object(backend: LilBackend, cgu: LilCgu, ll: String, options: LilBackendOptions,
+                   object: String, storage: Vec[Bytes]) -> Result[void, String] {
     let start = lil_now()
     defer lil_tick(backend, 2, start)
     try lil_cgu_load(cgu, ll, options.opt_level)
-    let status = unsafe { keel_llvm_bridge_cgu_emit_object(cgu.handle, obj_path, dwo_path, cgu.error.as_mut_ptr()) }
-    return lil_bridge_check(status, cgu.error, "emit LLVM object")
+    return lil_emit_loaded_object(cgu, options, object, storage)
 }
 
 fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
@@ -5484,13 +5489,9 @@ fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String) -> i6
     return if requested <= 1 { -1 } else { requested }
 }
 
-fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
-                   parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
-                   object: String) -> Result[void, String] {
-    let storage = Vec[Bytes].new()
-    defer lil_free_storage(storage)
-    let cgu = try lil_cgu_open(options, kind <= 2, storage)
-    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+fn lil_load_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
+                  parsed: LkpModule, options: LilBackendOptions, kind: u32,
+                  target: LilTarget, cgu: LilCgu) -> Result[void, String] {
     let start = lil_now()
     let lowering = lil_lower_options(options, target, selection.defines_vtables && (kind == 1 || kind == 3))
     let ll = lil_run_lower(nodes, lowering, Some(parsed), Some(selection), kind == 2) catch message {
@@ -5498,7 +5499,38 @@ fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec
         return Err(message)
     }
     lil_tick(backend, 1, start)
-    return lil_emit_object(backend, cgu, ll, options, object, storage)
+    let load_start = lil_now()
+    defer lil_tick(backend, 2, load_start)
+    return lil_cgu_load(cgu, ll, options.opt_level)
+}
+
+fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
+                   parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
+                   object: String) -> Result[void, String] {
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(options, kind <= 2, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    // Once LLVM owns the parsed module, release the lowering tables and IR
+    // text before the object-emission worker loads its own copy of the module.
+    let scratch = ArenaMgr.create(9223372036854775807)
+    let no_error: Option[Result[Bytes, BytesErr]] = None
+    let loaded = with (mem: scratch) {
+        match lil_load_shard(backend, selection, nodes, parsed, options, kind, target, cgu) {
+            Ok(_) => no_error,
+            Err(message) => Some(Bytes.owned_from_str(message)),
+        }
+    }
+    scratch.destroy()
+    if let Some(error) = loaded {
+        let copy = error catch { return Err("cannot retain CGU codegen error") }
+        defer copy.destroy()
+        let message = copy.to_str() catch { return Err("cannot read CGU codegen error") }
+        return Err(message)
+    }
+    let start = lil_now()
+    defer lil_tick(backend, 2, start)
+    return lil_emit_loaded_object(cgu, options, object, storage)
 }
 
 struct LilShardObject { path: String, hit: bool }
@@ -5532,24 +5564,8 @@ fn lil_resolve_shard(backend: LilBackend, nodes: Vec[LilKirNode], parsed: LkpMod
             definitions.insert(parsed.functions.index_get(symbol.function_id).signature.name, true)
         }
     }
-    // The parsed KIR and link inputs live across shards, but the lowering
-    // tables and textual LLVM IR only need to survive one object emission.
-    let scratch = ArenaMgr.create(9223372036854775807)
-    let no_error: Option[Result[Bytes, BytesErr]] = None
-    let emitted = with (mem: scratch) {
-        match lil_build_shard(backend, LilShardSelection { definitions: definitions, defines_vtables: shard.defines_vtables },
-                              nodes, parsed, options, kind, target, object) {
-            Ok(_) => no_error,
-            Err(message) => Some(Bytes.owned_from_str(message)),
-        }
-    }
-    scratch.destroy()
-    if let Some(error) = emitted {
-        let copy = error catch { return Err("cannot retain CGU codegen error") }
-        defer copy.destroy()
-        let message = copy.to_str() catch { return Err("cannot read CGU codegen error") }
-        return Err(message)
-    }
+    try lil_build_shard(backend, LilShardSelection { definitions: definitions, defines_vtables: shard.defines_vtables },
+        nodes, parsed, options, kind, target, object)
     let path = if let Some(access) = ops { try access.publish(cache.root, key, object, options.split_dwarf_output) } else { object }
     return Ok(LilShardObject { path: path, hit: false })
 }
