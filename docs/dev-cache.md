@@ -94,6 +94,48 @@ checked-in bitcode seed.
 - `--force` runs CMake even when both caches hit, without changing the cache.
 - `--dry-run` prints the planned CMake command without running it.
 
+## Compiler cache modes
+
+Set `KOVA_COMPILER_DEV` or pass `--compiler-dev=fast`, `--compiler-dev=lean-disk`,
+or `--compiler-dev=canary`. The explicit option takes precedence. The three
+modes add pass-specific versions to frontend and native backend cache keys.
+Lean-disk and canary store post-comptime KIR in immutable framed cache files.
+The frontend reads the header from a mapped view on hosts that support it,
+then materializes the verified KIR for the compiler. An invalid frame falls
+back to compilation.
+
+Canary mode independently rebuilds 5% of layered Wasm cache hits and compares
+their bytes. It replaces a mismatched action entry with the clean result.
+`KOVA_DEV_CANARY_SAMPLE_BPS` overrides the sampling rate from 0 to 10,000.
+Concurrent builds sharing a cache use a per-chunk lock and recheck the action
+before compiling it.
+
+`kova build --timings --json` includes baseline timing metadata and reports
+verified whole-build hits as `hot_noop`. `kova cache gc --json` reports the
+remaining inventory, including bytes retained by visible action roots. The
+inode totals deduplicate aliases where file identities are available.
+
+Use `kova cache verify --wire-ratchet-lock <file> --wire-ratchet-candidate <file>`
+to verify an append-only wire schema. `--update-wire-ratchet` allows additions
+during verification. Supply files in the `contracts/wire_ratchet.lock` format.
+
+### Read-only native artifact mirrors
+
+Set `KOVA_CAS_MIRROR` to a mounted mirror root and `KOVA_CAS_MIRROR_DOMAIN` to
+the selected domain. Kova consults the mirror when a verified local link
+action refers to a missing executable. The configured latency and throughput
+estimates, `KOVA_CAS_MIRROR_RTT_MS` and `KOVA_CAS_MIRROR_MBPS`, default to 1 ms
+and 1,000 Mbps. Kova compares the estimated range read with the previously
+recorded local link time.
+
+Inside `domains/<domain>/ranges/<digest-prefix>/<digest>`, store one
+tab-separated row with the bundle ID, total bundle length, member offset,
+and member length in bytes. Store the bundle in
+`domains/<domain>/bundles/<bundle-id>.pack`. Kova reads the selected member,
+checks its size and BLAKE3 digest against the local action, and uses the normal
+executable delivery path. A missing, malformed, or expensive entry falls back
+to linking locally.
+
 ## Native executable hotpatching
 
 ```sh
