@@ -1,0 +1,92 @@
+package keelc_stage1
+
+import build_cas
+import build_dag
+import host_cache_accel
+import host_frontend_cache
+import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
+import runtime_abi
+import std.collections.{Vec}
+import std.crypto.{sha256_hex_bytes_buf}
+import std.fmt.{Buf}
+import std.text.{contains, split_vec, starts_with}
+
+const HNO_MANIFEST_LIMIT: i64 = 4194304
+
+struct HnoFile {
+    path: String,
+    stamp: InputFileStamp,
+    sha256: String,
+}
+
+fn hno_path_valid(path: String) -> bool {
+    return path != "" && !contains(path, "\t") && !contains(path, "\n") && !contains(path, "\r") && !contains(path, "\0")
+}
+
+fn hno_file(path: String, stamp: InputFileStamp) -> Result[HnoFile, String] {
+    let bytes = try hfc_read_bytes(path, 268435456)
+    defer bytes.destroy()
+    let digest = sha256_hex_bytes_buf(bytes)
+    if bytes.len() != stamp.size || !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+        return Err("file changed while hashing " + path)
+    }
+    return Ok(HnoFile { path: path, stamp: stamp, sha256: digest })
+}
+
+fn hno_encode_path(root: String, path: String) -> String {
+    let prefix = path_join(root, "")
+    if starts_with(path, prefix) { return "r" + str_slice(path, prefix.len, path.len) }
+    return "a" + path
+}
+
+fn hno_decode_path(root: String, path: String) -> Result[String, String] {
+    if path.len < 2 || !hno_path_valid(path) { return Err("invalid no-op manifest path") }
+    let value = str_slice(path, 1, path.len)
+    if starts_with(path, "a") && (starts_with(value, "/") || has_drive_root(value)) { return Ok(value) }
+    if starts_with(path, "r") && !starts_with(value, "/") && !has_drive_root(value) &&
+        !contains("/" + value + "/", "/../") {
+        return Ok(path_join(root, value))
+    }
+    return Err("invalid no-op manifest path")
+}
+
+fn hno_write_file(mut out: Buf, kind: String, path: String, file: HnoFile) {
+    let stamp = file.stamp
+    out.append(f"{kind}\t{path}\t{stamp.device}\t{stamp.inode}\t{stamp.size}\t{stamp.mtime_ns}\t{stamp.ctime_ns}\t{file.sha256}\n")
+}
+
+fn hno_read_file(row: Vec[String], path: String) -> Result[HnoFile, String] {
+    if row.len() != 8 { return Err("invalid no-op file row") }
+    let device = build_cli_uint(row.index_get(2)) ?? { return Err("invalid no-op device") }
+    let inode = build_cli_uint(row.index_get(3)) ?? { return Err("invalid no-op inode") }
+    let size = parse_i64(row.index_get(4)) ?? { return Err("invalid no-op file size") }
+    let mtime = parse_i64(row.index_get(5)) ?? { return Err("invalid no-op file mtime") }
+    let ctime = parse_i64(row.index_get(6)) ?? { return Err("invalid no-op file ctime") }
+    let sha256 = row.index_get(7)
+    if size < 0 || mtime <= 0 || ctime < 0 || !build_digest_valid(sha256) {
+        return Err("invalid no-op file metadata")
+    }
+    return Ok(HnoFile { path: path, sha256: sha256, stamp: InputFileStamp {
+        target: path, device: device, inode: inode, size: size, mtime_ns: mtime, ctime_ns: ctime,
+    } })
+}
+
+fn hno_unchanged_file(file: HnoFile, allow_touch: bool) -> bool {
+    let current = hca_file_stamp(file.path) catch { return false }
+    if current.size != file.stamp.size { return false }
+    if input_stamp_equal(file.stamp, current) { return true }
+    if !allow_touch { return false }
+    let checked = hno_file(file.path, current) catch { return false }
+    return checked.sha256 == file.sha256
+}
+
+// The checksum covers the invocation fingerprint, all rows and the CAS
+// reference. A partial or damaged manifest is a miss before following paths.
+fn hno_seal(body: String) -> String { return host_frontend_digest(body) + "\n" + body }
+
+fn hno_open_manifest(text: String) -> Result[String, String] {
+    if text.len <= 65 || str_at(text, 64) != 10 { return Err("invalid no-op manifest header") }
+    let body = str_slice(text, 65, text.len)
+    if host_frontend_digest(body) != str_slice(text, 0, 64) { return Err("invalid no-op manifest checksum") }
+    return Ok(body)
+}
