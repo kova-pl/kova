@@ -345,7 +345,8 @@ static bool elf_note_aligned_end(size_t start, uint32_t length, size_t alignment
 __attribute__((visibility("hidden")))
 void keel_debug_elf_note_build_id(const uint8_t* note, size_t remaining, uint64_t segment_align,
                                   char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE]) {
-    if (segment_align > 4 && segment_align != 8) return;
+    if (segment_align != 0 && segment_align != 1 && segment_align != 4 && segment_align != 8)
+        return;
     const size_t alignment = segment_align == 8 ? 8 : 4;
     const uint32_t gnu_build_id = 3; /* NT_GNU_BUILD_ID */
 

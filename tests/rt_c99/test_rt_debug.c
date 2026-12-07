@@ -242,11 +242,16 @@ static void test_elf_note_alignment(void) {
     keel_debug_elf_note_build_id(notes, sizeof(notes), 8, build_id);
     require(strcmp(build_id, expected) == 0, "8-byte-aligned GNU build ID was missed");
 
-    build_id[0] = '\0';
-    keel_debug_elf_note_build_id(notes + 24, 36, 0, build_id);
-    require(strcmp(build_id, expected) == 0, "default ELF note alignment did not parse a build ID");
+    const uint64_t alignments[] = {0, 1, 4};
+    for (size_t index = 0; index < sizeof(alignments) / sizeof(alignments[0]); ++index) {
+        build_id[0] = '\0';
+        keel_debug_elf_note_build_id(notes + 24, 36, alignments[index], build_id);
+        require(strcmp(build_id, expected) == 0, "4-byte ELF note layout did not parse a build ID");
+    }
 
     build_id[0] = '\0';
+    keel_debug_elf_note_build_id(notes + 24, 36, 3, build_id);
+    require(!build_id[0], "ELF note with 3-byte alignment was accepted");
     keel_debug_elf_note_build_id(notes, sizeof(notes), 16, build_id);
     require(!build_id[0], "unsupported ELF note alignment was accepted");
     keel_debug_elf_note_build_id(notes, 59, 8, build_id);
