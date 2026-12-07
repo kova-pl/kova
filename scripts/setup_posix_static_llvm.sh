@@ -384,6 +384,7 @@ cmake -S "$WORK/llvm-src/llvm" -B "$WORK/llvm-build" -G Ninja \
     -DCMAKE_RANLIB="$HOST_RANLIB" \
     -DCMAKE_INSTALL_PREFIX="$SDK_DIR" \
     -DCMAKE_PREFIX_PATH="$SDK_DIR" \
+    -DCMAKE_SKIP_RPATH=ON \
     "${LLVM_PLATFORM_ARGS[@]}" \
     -DLLVM_ENABLE_PROJECTS="lld" \
     -DLLVM_TARGETS_TO_BUILD="$LLVM_TARGETS" \
