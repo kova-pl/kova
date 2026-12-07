@@ -198,7 +198,7 @@ def verify_static_invariants() -> None:
 
         fns = extract_functions(path, masked)
         all_fns.extend(fns)
-        if "tests/" not in str(path):
+        if not path.is_relative_to(FIXTURES):
             for fn in fns:
                 if fn["top_level"]:
                     prev = top_level_fn_owners.get(fn["name"])
@@ -227,7 +227,7 @@ def verify_static_invariants() -> None:
     known_top_fns = {fn["name"] for fn in all_fns if fn["top_level"]} | std_fn_names
 
     for fn in all_fns:
-        if "tests/" in str(fn["file"]):
+        if fn["file"].is_relative_to(FIXTURES):
             continue
         body = fn["body"]
         # Strip signature header up to first `{`
