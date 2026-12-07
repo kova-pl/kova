@@ -25,7 +25,18 @@ BUILD_DIR_TOKEN = "@KOVA_BUILD_DIR@"
 MANIFEST_NAME = "cache-manifest.json"
 MANIFEST_SCHEMA = "kova-ci-cache-v1"
 CACHE_KEY_SCHEMA = "kova-ci-cache-key-v1"
-LAYERS = ("compiler", "runtime", "bridge")
+STAGE1_OBJECTS = {
+    "stage1-objects": ("stage1-bin/kova.o", "scalar-diagnostics/keelc-stage2.a"),
+    "stage1-harness": ("stage1-test-harness/stage1-tests.a",),
+}
+LAYERS = ("compiler", "runtime", "bridge", *STAGE1_OBJECTS)
+HARNESS_INPUTS = (
+    "tests/stage_stage1_test_harness.py",
+    "tests/stage1_conformance/stage1_test_harness.keel",
+    "tests/stage1_conformance/kir_post_emit_verify_test.keel",
+    "tests/stage1_conformance/diag_type_name_stdin_test.keel",
+    "tests/migrated_l3/cgu_codegen_probe.keel",
+)
 OS_VALUES = ("linux", "macos", "windows")
 ARCH_VALUES = ("x86_64", "aarch64")
 
@@ -87,7 +98,10 @@ def atomic_json(path: Path, document: object) -> None:
         temporary.unlink(missing_ok=True)
 
 
-def tree_hash(root: Path, directories: Iterable[Path], extra_files: Iterable[Path]) -> str:
+def tree_hash(
+    root: Path, directories: Iterable[str], extra_files: Iterable[str],
+    *, suffixes: tuple[str, ...] = (),
+) -> str:
     files = []
     for directory in directories:
         walk_root = root / directory
@@ -103,6 +117,8 @@ def tree_hash(root: Path, directories: Iterable[Path], extra_files: Iterable[Pat
                         f"{Path(directory_path, name)}"
                     )
             for name in names:
+                if suffixes and not name.endswith(suffixes):
+                    continue
                 path = Path(directory_path) / name
                 relative = path.relative_to(root).as_posix()
                 if path.is_symlink() or not path.is_file():
@@ -233,6 +249,34 @@ def compute_keys(root: Path, os_name: str, arch: str, build_type: str) -> dict:
     }
 
 
+def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
+    lock = bootstrap_lock.load_lock(root / "bootstrap.lock")
+    target = f'{keys["os"]}-{keys["arch"]}'
+    if target == "macos-aarch64":
+        target = "macos-arm64"
+    artifact = lock["artifacts"].get(target)
+    if artifact is None:
+        raise CacheError(f"bootstrap.lock has no Stage-0 SDK for {target}")
+    digest = artifact["sha256"]
+    platform = f'{keys["os"]}-{keys["arch"]}-{keys["build_type"]}'
+    host = hashlib.sha256(f"{digest}\n{toolchain}\n".encode()).hexdigest()[:24]
+    # The compiler links some bundled Kova modules into its own image.
+    # Track those language trees, independently of the C runtime archives.
+    bundled = tree_hash(root, ("std", "rt", "x"), (),
+                        suffixes=(".keel", ".kova", ".bmeta", ".comptime", "keel.mod", "mod.kova"))
+    compiler = hashlib.sha256(f'{keys["compiler_cache_key"]}\n{bundled}\n'.encode()).hexdigest()[:24]
+    harness = tree_hash(root, (), HARNESS_INPUTS)[:24]
+    cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
+    return {
+        "stage0_version": lock["stage0_version"].removeprefix("v"),
+        "stage0_digest": digest,
+        "stage1_objects_action_key": f"kova-stage1-objects-v1-{platform}-{host}-{compiler}",
+        "stage1_harness_action_key": f"kova-stage1-harness-v1-{platform}-{host}-{compiler}-{harness}",
+        "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
+        "stage1_cas_restore_prefix": cas_prefix,
+    }
+
+
 def emit_outputs(result: dict, github_output: bool) -> None:
     text = "".join(f"{key}={value}\n" for key, value in result.items())
     destination = os.environ.get("GITHUB_OUTPUT") if github_output else None
@@ -286,6 +330,12 @@ def executable_artifact(relative: str, source: Path) -> bool:
 
 
 def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str, Path]]:
+    if layer in STAGE1_OBJECTS:
+        return [
+            (Path(relative).name, exact_artifact(build_dir, relative, "Stage-1 object", required=True))
+            for relative in STAGE1_OBJECTS[layer]
+        ]
+
     if layer == "compiler":
         suffix = ".exe" if os_name == "windows" else ""
         located = [
@@ -570,7 +620,11 @@ def expected_files(layer: str, files: dict[str, dict]) -> None:
         if relative not in files:
             raise CacheError(f"cache manifest is missing required file {relative}")
 
-    if layer == "bridge":
+    if layer in STAGE1_OBJECTS:
+        expected = {Path(relative).name for relative in STAGE1_OBJECTS[layer]}
+        for relative in expected:
+            require(relative)
+    elif layer == "bridge":
         library = (
             "keel_llvm_bridge.lib"
             if "keel_llvm_bridge.lib" in files
@@ -697,6 +751,8 @@ def restore_layer(
             expand_backend(destination, build_dir, windows=windows)
 
     destination_root = dest_dir.absolute()
+    if layer in STAGE1_OBJECTS:
+        return {"stage1_objects_dir": destination_root.as_posix()}
     if layer == "bridge":
         library = next(
             relative for relative in manifest["files"] if Path(relative).name != BACKEND_FILE
@@ -765,6 +821,8 @@ def prune_cas(cas_dir: Path, max_mb: int) -> dict:
 def command_keys(args: argparse.Namespace) -> int:
     try:
         result = compute_keys(args.root, args.os_name, args.arch, args.build_type)
+        if args.stage1_toolchain is not None:
+            result.update(stage1_keys(args.root, result, args.stage1_toolchain))
         outputs = result
         if args.github_output:
             emit_outputs(outputs, True)
@@ -775,7 +833,7 @@ def command_keys(args: argparse.Namespace) -> int:
         for key, value in outputs.items():
             print(f"{key}={value}")
         return 0
-    except (OSError, CacheError) as error:
+    except (OSError, CacheError, bootstrap_lock.BootstrapError) as error:
         print(f"ci_cache_helper: {error}", file=sys.stderr)
         return 1
 
@@ -830,6 +888,7 @@ def build_parser() -> argparse.ArgumentParser:
     keys.add_argument("--os", dest="os_name", choices=OS_VALUES, required=True)
     keys.add_argument("--arch", choices=ARCH_VALUES, required=True)
     keys.add_argument("--build-type", default="Release")
+    keys.add_argument("--stage1-toolchain", help="native toolchain fingerprint for Stage-1 object caches")
     keys.add_argument("--github-output", action="store_true")
     keys.add_argument("--json", action="store_true")
 

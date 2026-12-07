@@ -6056,6 +6056,12 @@ fn lil_emit_object(backend: LilBackend, cgu: LilCgu, options: LilBackendOptions,
     return lil_emit_loaded_object(cgu, options, object, storage)
 }
 
+// CMake retains the O0 self-link inputs as a native archive for relinking.
+fn lil_retain_cgu_archive(options: LilBackendOptions) -> bool {
+    return options.self_link && options.opt_level == 0 && options.keep_object != "" &&
+        unsafe { keel_env_get("KEEL_KEEP_SELF_LINK_ARCHIVE") } == "1"
+}
+
 fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
                     objects: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
     let args = Vec[String].new()
@@ -6092,11 +6098,16 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
             }
         }
     }
-    return lil_bridge_link(cgu, kind, output, args, storage)
+    try lil_bridge_link(cgu, kind, output, args, storage)
+    if kind == 1 && lil_retain_cgu_archive(options) {
+        try lil_archive(cgu, options.keep_object, objects, storage)
+    }
+    return Ok(void)
 }
 
 fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, target: LilTarget) -> i64 {
-    if options.macho_hotpatch || options.keep_object != "" || options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
+    if options.macho_hotpatch || (options.keep_object != "" && !lil_retain_cgu_archive(options)) ||
+       options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
        (target.kind != 1 && (options.opt_level != 0 || coro == "stackless")) { return -1 }
     let configured = unsafe { keel_env_get("KEEL_CGU_COUNT") }
     let requested = parse_i64(configured) ?? { return 0 }
@@ -6462,10 +6473,13 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     let mut lowering = lil_lower_options(options, cgu.target, kind == 1 || kind == 3)
     // A single COFF executable object can discard unused private definitions.
     lowering.coff_executable = coff_executable
-    let scratch = if options.keep_object != "" || (options.retain_debug_object && options.opt_level == 0) { "" }
+    let retain_archive = lil_retain_cgu_archive(options)
+    let keep_single = options.keep_object != "" && !retain_archive
+    let keep_debug = options.retain_debug_object && options.opt_level == 0 && !retain_archive
+    let scratch = if keep_single || keep_debug { "" }
                   else { unsafe { keel_make_temp_dir("keel-lil-") } }
-    let object = if options.keep_object != "" { options.keep_object }
-                 else if options.retain_debug_object && options.opt_level == 0 { output + ".o" }
+    let object = if keep_single { options.keep_object }
+                 else if keep_debug { output + ".o" }
                  else if scratch != "" { path_join(lil_normal_path(scratch), "module.o") } else { "" }
     if object == "" { return lil_backend_status(3, "cannot create LLVM object scratch directory") }
     defer {

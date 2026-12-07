@@ -89,14 +89,23 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(restore["uses"], "actions/cache/restore@v5")
                 self.assertEqual(restore["with"]["path"], path)
                 key = restore["with"]["key"]
-                self.assertIn(f"steps.cache-keys.outputs.{layer}_action_key", key)
-                self.assertIn("steps.cache-keys.outputs.native_inputs", key)
+                self.assertIn(f"steps.cache-keys.outputs.{layer.replace('-', '_')}_action_key", key)
+                if is_ci:
+                    self.assertIn('--stage1-toolchain "$native_inputs"', keys["run"])
+                    self.assertNotIn("runtime_action_key", key)
+                else:
+                    self.assertIn("steps.cache-keys.outputs.native_inputs", key)
                 self.assertIn(f"ci_cache_helper.py restore --layer {layer}", verify["run"])
                 self.assertIn("--github-output", verify["run"])
                 self.assertEqual(verify["env"]["CACHE_KEY"], key)
                 self.assertIn(f"ci_cache_helper.py stage --layer {layer}", stage["run"])
                 self.assertEqual(stage["env"]["CACHE_KEY"], key)
-                self.assertEqual(stage["if"], f"steps.restore-{layer}.outputs.hit != 'true'")
+                condition = f"steps.restore-{layer}.outputs.hit != 'true'"
+                if is_ci:
+                    self.assertTrue(stage["if"].startswith(condition + " && "))
+                    self.assertIn("steps.prebuilt.outcome == 'success'", stage["if"])
+                else:
+                    self.assertEqual(stage["if"], condition)
                 self.assertLess(steps.index(keys), steps.index(restore))
                 self.assertLess(steps.index(restore), steps.index(verify))
                 self.assertLess(steps.index(verify), steps.index(build))
@@ -106,29 +115,35 @@ class WorkflowCacheTests(unittest.TestCase):
 
         cas = by_id["cache-cas"]
         self.assertEqual(cas["uses"], "actions/cache/restore@v5")
+        prefix = "stage1_" if is_ci else ""
         self.assertEqual(cas["with"], {
             "path": CAS_DIR,
-            "key": "${{ steps.cache-keys.outputs.cas_action_key }}",
-            "restore-keys": "${{ steps.cache-keys.outputs.cas_restore_prefix }}",
+            "key": "${{ steps.cache-keys.outputs." + prefix + "cas_action_key }}",
+            "restore-keys": "${{ steps.cache-keys.outputs." + prefix + "cas_restore_prefix }}",
         })
         self.assertLess(steps.index(cas), steps.index(build))
         prune = by_id["prune-cas"]
-        budget = '"${CAS_MAX_MB:-480}"' if is_ci else "480"
+        budget = '"${CAS_MAX_MB:-768}"' if is_ci else "480"
         self.assertIn('ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" '
                       f'--max-mb {budget}', prune["run"])
         self.assertEqual(prune["if"], "steps.cache-cas.outputs.cache-hit != 'true'")
-        save = self.assert_cache_save(steps, CAS_DIR, cas["with"]["key"], prune)
+        save = self.assert_cache_save(steps, CAS_DIR, cas["with"]["key"], prune,
+                                      bootstrap_provenance=is_ci)
         self.assertLess(steps.index(build), steps.index(prune))
         if is_ci:
             self.assertLess(steps.index(save), steps.index(handoff))
         else:
             self.assertLess(steps.index(handoff), steps.index(prune))
 
-    def assert_cache_save(self, steps, path, key, preparer):
+    def assert_cache_save(self, steps, path, key, preparer, *, bootstrap_provenance=False):
         save = next(step for step in steps if step.get("uses") == "actions/cache/save@v5"
                     and step["with"]["path"] == path)
         self.assertEqual(save["with"]["key"], key)
-        self.assertEqual(save["if"], f"steps.{preparer['id']}.outcome == 'success'")
+        condition = f"steps.{preparer['id']}.outcome == 'success'"
+        if bootstrap_provenance:
+            condition += (" && (steps.prebuilt.outcome == 'success' || "
+                          "steps.restore-stage1-objects.outputs.hit == 'true')")
+        self.assertEqual(save["if"], condition)
         self.assertIs(save["continue-on-error"], True)
         self.assertLess(steps.index(preparer), steps.index(save))
         return save
@@ -181,21 +196,16 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual((job["env"]["CACHE_OS"], job["env"]["CACHE_ARCH"]),
                                  (os_name, arch))
                 steps = job["steps"]
-                self.assert_cache_layers(steps, ("compiler",))
+                self.assert_cache_layers(steps, ("stage1-objects", "stage1-harness"))
                 build = next(step for step in steps if step.get("name") == "Configure and build")
                 self.assertNotIn("-DKEEL_PREBUILT_LLVM_BRIDGE=", build["run"])
                 self.assertNotIn("-DKEEL_PREBUILT_RUNTIME_DIR=", build["run"])
-                self.assertIn("-DKEEL_PREBUILT_STAGE1_COMPILER=", build["run"])
+                self.assertIn("-DKEEL_CACHE_STAGE1_OBJECTS=ON", build["run"])
+                self.assertIn("-DKEEL_PREBUILT_STAGE1_OBJECTS=", build["run"])
+                self.assertEqual(build["env"]["KEEL_CACHE_DIR"], "")
                 if os_name == "linux":
                     self.assertIn("-DKEEL_NATIVE_SANITIZER_TESTS=ON", build["run"])
-                    cold_job = jobs["linux-x64-cold-seed"]
-                    self.assertNotIn("needs", cold_job)
-                    cold = next(step for step in cold_job["steps"] if
-                                step.get("name") == "Verify cold-seed bootstrap fixed point")
-                    self.assertRegex(cold["run"], r"-DKEEL_PREBUILT_STAGE1_COMPILER=\s")
-                    self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", cold["run"])
-                    self.assertIn("verify_bootstrap.sh", cold["run"])
-                    self.assertEqual(cold["env"]["KEEL_CGU_CACHE"], "0")
+                    self.assertIn("-DKEEL_LINUX_CI_TEST_SHARDS=ON", build["run"])
                 if os_name != "windows":
                     extra_steps = jobs[f"{name}-extras"]["steps"]
                     discovery = next(step for step in extra_steps if
@@ -203,8 +213,36 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertIn('python3 scripts/discover_kova_tests.py '
                                   '--compiler "$BUILD_DIR/kova" --parallel 4',
                                   discovery["run"])
-                    self.assertTrue(any("verify_stage1_parity.sh" in step.get("run", "")
-                                        and "--gate=all" in step["run"] for step in extra_steps))
+                    self.assertFalse(any("verify_stage1_parity.sh" in step.get("run", "")
+                                         for step in extra_steps))
+
+    def test_cold_seed_runs_only_in_daily_or_manual_nightly(self):
+        name = "linux-x64-cold-seed"
+        ci = load_workflow(WORKFLOWS / "ci.yml")
+        nightly = load_workflow(WORKFLOWS / "nightly.yml")
+        self.assertNotIn(name, ci["jobs"])
+        self.assertNotIn(name, ci["jobs"]["linux-x64"]["needs"])
+        # No changed-path list, including bootstrap/**, can trigger this job from a push or PR.
+        self.assertEqual(set(nightly["on"]), {"schedule", "workflow_dispatch"})
+        self.assertIn("0 18 * * *", {entry["cron"] for entry in nightly["on"]["schedule"]})
+        cold = next(step for step in nightly["jobs"][name]["steps"]
+                    if step.get("name") == "Verify cold-seed bootstrap fixed point")
+        self.assertRegex(cold["run"], r"-DKEEL_PREBUILT_STAGE1_COMPILER=\s")
+        self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", cold["run"])
+        self.assertIn("verify_bootstrap.sh", cold["run"])
+        self.assertEqual(cold["env"], {
+            "KEEL_NO_CACHE": "1",
+            "KEEL_CACHE_ACCEL": "0",
+            "KEEL_FRONTEND_CACHE": "0",
+            "KEEL_CGU_CACHE": "0",
+        })
+
+    def test_nightly_retains_full_stage1_parity(self):
+        jobs = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]
+        for platform in ("linux", "macos-arm64"):
+            with self.subTest(platform=platform):
+                self.assertTrue(any("verify_stage1_parity.sh" in step.get("run", "")
+                                    and "--gate=all" in step["run"] for step in jobs[platform]["steps"]))
 
     def test_platform_shards_consume_one_build_and_save_separate_cas_snapshots(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
@@ -213,8 +251,9 @@ class WorkflowCacheTests(unittest.TestCase):
                 build_id = f"{platform}-build"
                 build = jobs[build_id]
                 shards = jobs[f"{platform}-tests"]
+                count = 6 if platform == "linux-x64" else 3
                 self.assertEqual(shards["strategy"], {
-                    "fail-fast": False, "matrix": {"shard": [1, 2, 3]},
+                    "fail-fast": False, "matrix": {"shard": list(range(1, count + 1))},
                 })
                 consumers = [shards]
                 if platform != "windows-x64":
@@ -262,17 +301,33 @@ class WorkflowCacheTests(unittest.TestCase):
         job = workflow["jobs"]["linux-x64-tests"]
         step = next(step for step in job["steps"]
                     if step.get("name") == "Test the public Stage-1 compiler and native libraries")
-        names = [f"test_{index}" for index in range(8)]
-        names.insert(2, "keelc_cgu_codegen_tests")
+        names = [f"test_{index}" for index in range(12)]
+        golden = ["keelc_stage1_golden_sentinels_1", "keelc_stage1_golden_sentinels_2"]
+        names.extend([*golden, "keelc_cgu_codegen_tests"])
+        count = len(job["strategy"]["matrix"]["shard"])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             build = root / "build" / "linux-x64-release"
             build.mkdir(parents=True)
             ctest = Path(shutil.which("ctest")).as_posix()
             (build / "CTestTestfile.cmake").write_text(
-                "".join(f'add_test({name} "{ctest}" --version)\n' for name in names),
+                "".join(f'add_test({name} "{ctest}" --version)\n' for name in names)
+                + "".join(f"set_tests_properties({name} PROPERTIES COST 240 PROCESSORS 4)\n"
+                          for name in golden),
                 encoding="utf-8",
             )
+            # Run CTest's real inventory and selection, without launching test processes.
+            wrapper = root / "ctest"
+            wrapper.write_text(
+                '#!/bin/bash\n'
+                f'if [[ "$*" == *--show-only=json-v1* ]]; then exec "{ctest}" "$@"; fi\n'
+                f'exec "{ctest}" "$@" --show-only=json-v1\n',
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+            (root / "scripts").mkdir()
+            shutil.copyfile(WORKFLOWS.parents[1] / "scripts/run_ctest_shard.py",
+                            root / "scripts/run_ctest_shard.py")
             (root / "CMakePresets.json").write_text(json.dumps({
                 "version": 4,
                 "configurePresets": [{
@@ -287,16 +342,16 @@ class WorkflowCacheTests(unittest.TestCase):
             for shard in job["strategy"]["matrix"]["shard"]:
                 with self.subTest(shard=shard):
                     result = subprocess.run(
-                        ["bash", "-e", "-c", 'ctest() { command ctest "$@" --show-only=json-v1; }\n'
-                         + step["run"]],
+                        ["bash", "-e", "-c", step["run"]],
                         cwd=root, env={**os.environ, "BUILD_DIR": "build/linux-x64-release",
-                                       "SHARD": str(shard)},
+                                       "SHARD": str(shard), "SHARD_COUNT": str(count),
+                                       "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"},
                         text=True, capture_output=True, check=True,
                     )
                     selected = [test["name"] for test in json.loads(result.stdout)["tests"]]
                     self.assertTrue(selected)
-                    if shard == 1:
-                        self.assertEqual(selected, ["keelc_cgu_codegen_tests"])
+                    if shard <= len(golden):
+                        self.assertEqual(selected, [golden[shard - 1]])
                     executed.extend(selected)
             self.assertCountEqual(executed, names)
 
