@@ -30,7 +30,7 @@ TARGETS = (
     ("dev_cache/wire_canonical", "wire_append_text_frame", "dev_cache/link_action_input", "link_action_key"),
     ("compile_baseline/c3_cas_quota_audit", "c3_audit_cas_inventory", "host_driver_tools", "host_cache_gc_audit"),
     ("compile_baseline/cgu_partition", "r20_assign_hash_bucket", "llvm_kir_types", "lkp_partition_cgus"),
-    ("compile_baseline/s0_perf_baseline", "s0_compile_timing_json", "host_platform_services", "host_finish_build_timings"),
+    ("compile_baseline/s0_perf_baseline", "s0_compile_timing_json", "host_platform_timings", "host_finish_build_timings"),
 )
 
 IMPORT = re.compile(r"^import[ \t]+([\w.]*\w)", re.MULTILINE)
