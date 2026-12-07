@@ -33,6 +33,8 @@ set(KEEL_PREBUILT_LLVM_BRIDGE "" CACHE FILEPATH
 include(cmake/kova_cache.cmake)
 option(KEEL_CACHE_STAGE1_OBJECTS "Separate native Stage-1 compilation and linking" OFF)
 set(KEEL_PREBUILT_STAGE1_OBJECTS "" CACHE PATH "Directory of verified Stage-1 link objects")
+set(KEEL_PREBUILT_RUNTIME_CORE_DIR "" CACHE PATH "Directory of the verified Kova runtime archive")
+set(KEEL_RUNTIME_CORE_PRODUCER_KEY "" CACHE STRING "Cache key of the compiler producing the Kova runtime")
 
 if(KOVA_PREBUILT_COMPILER AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     if(KOVA_BOOTSTRAP AND NOT KOVA_BOOTSTRAP STREQUAL KOVA_PREBUILT_COMPILER)
@@ -1128,11 +1130,8 @@ endif()
 # Stage-1 compilation uses the bootstrap response file and skips kova_rt_core
 # even on incremental builds. Stage-2/3 and user programs find it beside keel_rt.
 # A cached Stage-1/runtime supplies only the upstream inputs to the same DAG.
-file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel")
-# Removing an imported file must invalidate objects even after its dependency disappears.
-set(_kova_rt_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/kova_rt_sources.txt")
-list(JOIN _kova_rt_sources "\n" _kova_rt_source_list)
-file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_source_list@\n" @ONLY)
+file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
+    "rt/*.keel" "rt/*.kova" "rt/*.bmeta" "rt/*.comptime")
 file(GLOB _kova_rt_subsystem_roots CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rt/*/c_abi_exports.keel")
 set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/rt")
 set(_kova_rt_target_args)
@@ -1145,27 +1144,63 @@ elseif(APPLE)
     endif()
     list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${_kova_rt_macos_min}")
 endif()
-set(_kova_rt_objects)
-foreach(piece IN ITEMS "${_kova_rt_root}/c_abi_exports.keel" ${_kova_rt_subsystem_roots})
-    file(RELATIVE_PATH piece_name "${_kova_rt_root}" "${piece}")
-    string(REPLACE "/" "_" piece_name "${piece_name}")
-    string(REGEX REPLACE "\\.keel$" "" piece_name "${piece_name}")
-    set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
-    add_custom_command(OUTPUT "${object}"
-        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
-        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
-                --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}"
-        DEPENDS "${_keel_stage1_exe}" ${_kova_rt_sources} "${_kova_rt_source_manifest}"
-        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        COMMENT "Compiling Kova runtime object ${piece_name}"
-        VERBATIM)
-    list(APPEND _kova_rt_objects "${object}")
+# Use relative paths and content digests so this stamp survives a checkout
+# move and detects file additions, edits, and removals before using an archive.
+set(_kova_rt_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/kova_rt_core.inputs")
+set(_kova_rt_inputs
+    "${CMAKE_SYSTEM_NAME}/${CMAKE_SYSTEM_PROCESSOR}/${CMAKE_BUILD_TYPE}/${_kova_rt_target_args}\n${KEEL_RUNTIME_CORE_PRODUCER_KEY}\n")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${_kova_rt_sources})
+foreach(source IN LISTS _kova_rt_sources)
+    file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${source}")
+    file(SHA256 "${source}" digest)
+    string(APPEND _kova_rt_inputs "${digest} ${relative}\n")
 endforeach()
-set_source_files_properties(${_kova_rt_objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
-add_library(kova_rt_core STATIC ${_kova_rt_objects})
-set_target_properties(kova_rt_core PROPERTIES LINKER_LANGUAGE C PREFIX "lib" SUFFIX ".a")
+file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_inputs@" @ONLY NEWLINE_STYLE UNIX)
+set(_kova_rt_cached FALSE)
+if(KEEL_PREBUILT_RUNTIME_CORE_DIR AND NOT CMAKE_CONFIGURATION_TYPES)
+    set(_kova_rt_cached_archive "${KEEL_PREBUILT_RUNTIME_CORE_DIR}/libkova_rt_core.a")
+    set(_kova_rt_cached_inputs "${KEEL_PREBUILT_RUNTIME_CORE_DIR}/kova_rt_core.inputs")
+    if(EXISTS "${_kova_rt_cached_archive}" AND EXISTS "${_kova_rt_cached_inputs}")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_kova_rt_cached_inputs}")
+        file(SHA256 "${_kova_rt_cached_inputs}" _kova_rt_expected_inputs)
+        file(SHA256 "${_kova_rt_source_manifest}" _kova_rt_current_inputs)
+        if(_kova_rt_current_inputs STREQUAL _kova_rt_expected_inputs)
+            set(_kova_rt_cached TRUE)
+        endif()
+    endif()
+endif()
+if(_kova_rt_cached)
+    message(STATUS "Using cached Kova runtime archive")
+    set(_kova_rt_archive "${CMAKE_CURRENT_BINARY_DIR}/libkova_rt_core.a")
+    keel_stage_cached_file("${_kova_rt_cached_archive}" "${_kova_rt_archive}")
+    add_custom_target(keel_restore_kova_rt_core DEPENDS "${_kova_rt_archive}")
+    add_library(kova_rt_core STATIC IMPORTED GLOBAL)
+    set_target_properties(kova_rt_core PROPERTIES IMPORTED_LOCATION "${_kova_rt_archive}")
+    add_dependencies(kova_rt_core keel_restore_kova_rt_core)
+    install(FILES "${_kova_rt_archive}" DESTINATION lib)
+else()
+    set(_kova_rt_objects)
+    foreach(piece IN ITEMS "${_kova_rt_root}/c_abi_exports.keel" ${_kova_rt_subsystem_roots})
+        file(RELATIVE_PATH piece_name "${_kova_rt_root}" "${piece}")
+        string(REPLACE "/" "_" piece_name "${piece_name}")
+        string(REGEX REPLACE "\\.keel$" "" piece_name "${piece_name}")
+        set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
+        add_custom_command(OUTPUT "${object}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
+            COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
+                    --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}"
+            DEPENDS "${_keel_stage1_exe}" ${_kova_rt_sources} "${_kova_rt_source_manifest}"
+            WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+            COMMENT "Compiling Kova runtime object ${piece_name}"
+            VERBATIM)
+        list(APPEND _kova_rt_objects "${object}")
+    endforeach()
+    set_source_files_properties(${_kova_rt_objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+    add_library(kova_rt_core STATIC ${_kova_rt_objects})
+    set_target_properties(kova_rt_core PROPERTIES LINKER_LANGUAGE C PREFIX "lib" SUFFIX ".a")
+    install(TARGETS kova_rt_core ARCHIVE DESTINATION lib)
+endif()
 add_dependencies(kova kova_rt_core)
-install(TARGETS kova_rt_core ARCHIVE DESTINATION lib)
 
 # Build the native daemon on all supported compiler hosts. Its trusted UDS
 # deployment mode is available where the POSIX obs transport is present.

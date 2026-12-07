@@ -278,6 +278,67 @@ int main(int argc, char **argv) {
         self.assertTrue((build / "libkova_rt_core.a").read_bytes().startswith(b"!<arch>\n"))
         self.assertNotIn("$<", (build / "keel_backend_libs.rsp").read_text(encoding="utf-8"))
 
+    def test_runtime_core_cache_reuses_archive_until_source_inputs_change(self):
+        source = self.work / "checkout"
+        shutil.copytree(ROOT, source, ignore=shutil.ignore_patterns(".git", "build", "__pycache__"))
+        compiler = self.fake_compiler(self.work)
+        runtime = self.work / "runtime"
+        runtime.mkdir()
+        for archive in RUNTIME_ARCHIVES:
+            (runtime / f"lib{archive}.a").write_bytes(b"!<arch>\n")
+        bridge = runtime / "libkeel_llvm_bridge.a"
+        bridge.write_bytes(b"!<arch>\n")
+        probe = source / "rt/cache_probe.keel"
+        probe.write_text("package rt.cache_probe\n", encoding="utf-8")
+
+        def configure(build, producer="producer", *options):
+            subprocess.run(
+                ["cmake", "--preset", self.release_preset, "-B", build,
+                 f"-DKEEL_PREBUILT_STAGE1_COMPILER={compiler}",
+                 f"-DKEEL_PREBUILT_RUNTIME_DIR={runtime}",
+                 f"-DKEEL_PREBUILT_LLVM_BRIDGE={bridge}",
+                 f"-DKEEL_RUNTIME_CORE_PRODUCER_KEY={producer}", *options],
+                cwd=source, check=True, capture_output=True, text=True, timeout=120,
+            )
+
+        cold = self.work / "cold"
+        archive = "libkova_rt_core.a"
+        configure(cold)
+        self.command("cmake", "--build", cold, "--target", "kova_rt_core")
+        cache = self.work / "cached runtime core"
+        cache.mkdir()
+        for name in (archive, "kova_rt_core.inputs"):
+            shutil.copy2(cold / name, cache / name)
+
+        build = self.work / "warm"
+        option = f"-DKEEL_PREBUILT_RUNTIME_CORE_DIR={cache}"
+        configure(build, "producer", option)
+        warm = self.command("cmake", "--build", build, "--target", "kova")
+        self.assertNotIn("Compiling Kova runtime object", warm.stdout)
+        self.assertEqual((build / archive).read_bytes(), (cache / archive).read_bytes())
+
+        def assert_recompiled():
+            result = self.command("cmake", "--build", build, "--target", "kova")
+            self.assertIn("Compiling Kova runtime object", result.stdout)
+
+        configure(build, "new-producer", option)
+        assert_recompiled()
+        configure(build, "producer", option)
+        self.command("cmake", "--build", build, "--target", "kova")
+
+        added = source / "rt/cache_added.keel"
+        added.write_text("package rt.cache_added\n", encoding="utf-8")
+        assert_recompiled()
+        added.unlink()
+        self.command("cmake", "--build", build, "--target", "kova")
+
+        probe.write_text("package rt.cache_probe\n// edited\n", encoding="utf-8")
+        assert_recompiled()
+        probe.write_text("package rt.cache_probe\n", encoding="utf-8")
+        self.command("cmake", "--build", build, "--target", "kova")
+        probe.unlink()
+        assert_recompiled()
+
 
 if __name__ == "__main__":
     unittest.main()

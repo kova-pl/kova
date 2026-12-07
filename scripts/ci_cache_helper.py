@@ -29,7 +29,9 @@ STAGE1_OBJECTS = {
     "stage1-objects": ("stage1-bin/kova.o", "scalar-diagnostics/keelc-stage2.a"),
     "stage1-harness": ("stage1-test-harness/stage1-tests.a",),
 }
-LAYERS = ("compiler", "runtime", "bridge", *STAGE1_OBJECTS)
+RUNTIME_CORE_FILES = ("libkova_rt_core.a", "kova_rt_core.inputs")
+EXACT_ARTIFACTS = {**STAGE1_OBJECTS, "runtime-core": RUNTIME_CORE_FILES}
+LAYERS = ("compiler", "runtime", "bridge", *EXACT_ARTIFACTS)
 HARNESS_INPUTS = (
     "tests/stage_stage1_test_harness.py",
     "tests/stage1_conformance/stage1_test_harness.keel",
@@ -385,12 +387,14 @@ def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
     harness = hashlib.sha256(
         f"{tree_hash(root, (), (staging,))}\n{harness_sources}\n".encode()
     ).hexdigest()[:24]
+    runtime_core = tree_hash(root, ("rt",), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
     return {
         "stage0_version": lock["stage0_version"].removeprefix("v"),
         "stage0_digest": digest,
         "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{compiler}",
         "stage1_harness_action_key": f"kova-stage1-harness-v2-{platform}-{host}-{compiler}-{harness}",
+        "runtime_core_action_key": f"kova-runtime-core-v1-{platform}-{host}-{compiler}-{runtime_core[:24]}",
         "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
         "stage1_cas_restore_prefix": cas_prefix,
     }
@@ -449,10 +453,10 @@ def executable_artifact(relative: str, source: Path) -> bool:
 
 
 def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str, Path]]:
-    if layer in STAGE1_OBJECTS:
+    if layer in EXACT_ARTIFACTS:
         return [
-            (Path(relative).name, exact_artifact(build_dir, relative, "Stage-1 object", required=True))
-            for relative in STAGE1_OBJECTS[layer]
+            (Path(relative).name, exact_artifact(build_dir, relative, f"{layer} artifact", required=True))
+            for relative in EXACT_ARTIFACTS[layer]
         ]
 
     if layer == "compiler":
@@ -739,8 +743,8 @@ def expected_files(layer: str, files: dict[str, dict]) -> None:
         if relative not in files:
             raise CacheError(f"cache manifest is missing required file {relative}")
 
-    if layer in STAGE1_OBJECTS:
-        expected = {Path(relative).name for relative in STAGE1_OBJECTS[layer]}
+    if layer in EXACT_ARTIFACTS:
+        expected = {Path(relative).name for relative in EXACT_ARTIFACTS[layer]}
         for relative in expected:
             require(relative)
     elif layer == "bridge":
@@ -872,6 +876,8 @@ def restore_layer(
     destination_root = dest_dir.absolute()
     if layer in STAGE1_OBJECTS:
         return {"stage1_objects_dir": destination_root.as_posix()}
+    if layer == "runtime-core":
+        return {"runtime_core_dir": destination_root.as_posix()}
     if layer == "bridge":
         library = next(
             relative for relative in manifest["files"] if Path(relative).name != BACKEND_FILE

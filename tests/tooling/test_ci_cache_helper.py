@@ -189,6 +189,27 @@ lazy import std . bytes . { Bytes as Buffer }
         self.assertEqual(baseline["stage1_objects_action_key"], changed["stage1_objects_action_key"])
         self.assertNotEqual(baseline["stage1_harness_action_key"], changed["stage1_harness_action_key"])
 
+    def test_runtime_core_key_tracks_sources_producer_and_target(self):
+        options = ("--stage1-toolchain", "llvm-23")
+        self.write("rt/c_abi_exports.keel", "package rt\n")
+        baseline = self.keys(*options)
+        self.write("src/runtime/runtime.c", "int runtime = 2;\n")
+        self.assertEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
+
+        added = self.write("rt/new/source.keel", "package rt.new\n")
+        with_source = self.keys(*options)
+        self.assertNotEqual(baseline["runtime_core_action_key"], with_source["runtime_core_action_key"])
+        self.assertEqual(baseline["stage1_objects_action_key"], with_source["stage1_objects_action_key"])
+        self.write("rt/new/source.keel", "package rt.new\n// edit\n")
+        self.assertNotEqual(with_source["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
+        added.unlink()
+        self.assertEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
+        for arguments in (("--stage1-toolchain", "llvm-24"), (*options, "--build-type", "Debug"),
+                          (*options, "--os", "linux", "--arch", "x86_64")):
+            self.assertNotEqual(baseline["runtime_core_action_key"], self.keys(*arguments)["runtime_core_action_key"])
+        self.write("stage1/compiler.keel", "package compiler\n// producer edit\n")
+        self.assertNotEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
+
     def test_json_keys_are_deterministic_and_scope_isolated(self):
         baseline = self.keys()
         self.assertEqual(baseline, self.keys())
@@ -355,6 +376,21 @@ class ArtifactFixture(RepositoryFixture):
 
 
 class RoundTripTests(ArtifactFixture):
+    def test_runtime_core_archive_and_inputs_round_trip(self):
+        # CMake uses the .a name on Windows as well as on POSIX.
+        archive, inputs = helper.RUNTIME_CORE_FILES
+        self.artifact(archive, b"!<arch>\n")
+        self.artifact(inputs, b"target/build\nproducer\n")
+        outputs = self.stage_restore("runtime-core", "windows")
+        self.assertEqual(outputs, {"runtime_core_dir": self.destination.as_posix()})
+        for name in helper.RUNTIME_CORE_FILES:
+            self.assertEqual((self.destination / name).read_bytes(), (self.build / name).read_bytes())
+        with self.assertRaisesRegex(helper.CacheError, "key does not match"):
+            helper.verify_cache(self.cache, "new-producer", "runtime-core")
+        (self.cache / inputs).unlink()
+        with self.assertRaisesRegex(helper.CacheError, "missing or not regular"):
+            helper.verify_cache(self.cache, self.key, "runtime-core")
+
     def test_stage1_object_layers_restore_into_one_directory(self):
         for layer, paths in helper.STAGE1_OBJECTS.items():
             with self.subTest(layer=layer):
