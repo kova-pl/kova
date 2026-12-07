@@ -25,12 +25,12 @@
 /*
  * Assertion mapping from tests/test_rt_http_tls.cpp at 8f4419a4.
  *
- * - test_chunk_codec and the pipeline tests retain the codec checks and
- *   compare exact frames with coalesced and split reads.
+ * - test_chunk_codec is now covered by tests/fixtures/std_http_wire_demo.keel.
+ *   The pipeline tests compare exact frames with coalesced and split reads.
  * - test_rejection -> reject_frame, with all ten inputs in source order.
- * - test_response_writer_bytes -> check_response, with all nine expected
- *   byte sequences and parse modes. test_response_writer_rejects and
- *   test_response_writer_large_body retain the status and count checks.
+ * - test_response_writer_bytes and its rejection cases are now covered by
+ *   tests/fixtures/std_http_wire_demo.keel. This C suite retains the transport
+ *   round-trip and large-body delivery checks.
  * - test_wire_tail_aliases, test_idle_wire_borrows_no_buffer and
  *   test_oversized_body_grows_and_releases retain the alias and pool checks.
  * - test_timeout, test_keep_alive_idle_timeout and the trusted TLS server
@@ -58,11 +58,9 @@ int64_t keel_tcp_send_str(int64_t fd, const char* text);
 int64_t keel_tcp_send_bytes(int64_t fd, const char* data, int64_t len);
 void keel_tcp_close(int64_t fd);
 uint64_t keel_monotonic_now_ns(void);
-int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char* reason,
-                                    const char* content_type, const char* body,
-                                    int32_t keep_alive, int32_t head_only,
-                                    const char* extra_headers, const char* allow);
 const char* keel_http_wire_tail(const char* text, int64_t start);
+int64_t keel_http_wire_send_parts(int64_t handle, const char* head, int64_t head_size,
+                                  const char* body, int64_t body_size);
 
 #define REQUEST_HEAD "POST / HTTP/1.1\r\nHost: localhost\r\n"
 #define CHUNKED_REQUEST REQUEST_HEAD "Transfer-Encoding: Chunked\r\n\r\n" \
@@ -252,18 +250,6 @@ static void close_peers(const peers_t* peers) {
     keel_tcp_close(peers->listener);
 }
 
-static void test_chunk_codec(void) {
-    char output[64];
-    const char* input = strstr(chunked, "\r\n\r\n") + 4;
-    require(keel_http_chunk_decode(input, (int64_t)strlen(input), output, sizeof(output)) == 6,
-            "decode multiple chunks with extensions and trailers");
-    require(memcmp(output, "onetwo", 6) == 0, "decoded chunk bytes");
-    require(keel_http_chunk_encode("hello", 5, output, sizeof(output)) == 15 &&
-                memcmp(output, "5\r\nhello\r\n0\r\n\r\n", 15) == 0, "encode a chunked body");
-    require(keel_http_chunk_encode("", 0, output, sizeof(output)) == 5 &&
-                memcmp(output, "0\r\n\r\n", 5) == 0, "encode an empty chunked body");
-}
-
 static void test_pipelined(const char* first) {
     const size_t first_size = strlen(first);
     const size_t size = first_size + sizeof(fixed) - 1;
@@ -329,51 +315,32 @@ static void test_rejection(void) {
 #undef TE
 }
 
-static void check_response(const char* expected, int32_t parse_as, int64_t status, const char* reason,
-                           const char* content_type, const char* body, int32_t keep_alive, int32_t head_only,
-                           const char* extra, const char* allow) {
+static void check_send_parts(const char* head, const char* body, int32_t parse_as) {
     peers_t peers = open_peers();
     const int64_t server = open_wire(&peers.server, 0);
     const int64_t client = open_wire(&peers.client, 0);
-    const int64_t sent = keel_http_wire_send_response(server, status, reason, content_type, body,
-                                                     keep_alive, head_only, extra, allow);
-    require(sent == (int64_t)strlen(expected), "response writer byte count");
+    const int64_t body_size = parse_as == 2 ? 0 : (int64_t)strlen(body);
+    const int64_t sent = keel_http_wire_send_parts(server, head, (int64_t)strlen(head),
+                                                   body, body_size);
+    require(sent == (int64_t)strlen(head) + body_size, "send-parts byte count");
+    const size_t expected_size = strlen(head) + (size_t)body_size;
+    char* expected = malloc(expected_size + 1);
+    require(expected != NULL, "allocate expected response");
+    memcpy(expected, head, strlen(head));
+    if (body_size) memcpy(expected + strlen(head), body, (size_t)body_size);
+    expected[expected_size] = '\0';
     expect_frame(client, expected, parse_as);
+    free(expected);
     keel_http_wire_destroy(client);
     keel_http_wire_destroy(server);
     close_peers(&peers);
 }
 
-static void test_response_writer_bytes(void) {
-    check_response("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n"
-                   "Connection: keep-alive\r\n\r\nhello",
-                   1, 200, "OK", "text/plain", "hello", 1, 0, "", "");
-    check_response("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n"
-                   "Connection: close\r\n\r\nhello",
-                   1, 200, "OK", "text/plain", "hello", 0, 0, "", "");
-    /* HEAD advertises the same length and sends no body. */
-    check_response("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n"
-                   "Connection: keep-alive\r\n\r\n",
-                   2, 200, "OK", "text/plain", "hello", 1, 1, "", "");
-    check_response("HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
-                   1, 201, "Created", "", "", 1, 0, "", "");
-    check_response("HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n",
-                   1, 204, "No Content", "", "", 1, 0, "", "");
-    check_response("HTTP/1.1 304 Not Modified\r\nConnection: keep-alive\r\n\r\n",
-                   1, 304, "Not Modified", "", "", 1, 0, "", "");
-    /* 205 frames an explicit zero length. */
-    check_response("HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
-                   1, 205, "Reset Content", "", "", 1, 0, "", "");
-    check_response("HTTP/1.1 405 Method Not Allowed\r\nContent-Type: text/plain\r\nContent-Length: 0\r\n"
-                   "X-Trace: abc\r\nAllow: GET, POST\r\nConnection: keep-alive\r\n\r\n",
-                   1, 405, "Method Not Allowed", "text/plain", "", 1, 0, "X-Trace: abc\r\n", "GET, POST");
-    check_response("HTTP/1.1 200 \r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
-                   1, 200, NULL, NULL, NULL, 1, 0, NULL, NULL);
-}
-
-static int64_t send_response(int64_t wire, int64_t status, const char* reason, const char* content_type,
-                             const char* body, const char* extra, const char* allow) {
-    return keel_http_wire_send_response(wire, status, reason, content_type, body, 1, 0, extra, allow);
+static void test_send_parts(void) {
+    check_send_parts("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n"
+                     "Connection: keep-alive\r\n\r\n", "hello", 1);
+    check_send_parts("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n"
+                     "Connection: keep-alive\r\n\r\n", "hello", 2);
 }
 
 static char* make_body(const char* head, size_t body_size, int fill) {
@@ -386,43 +353,6 @@ static char* make_body(const char* head, size_t body_size, int fill) {
     return bytes;
 }
 
-static void test_response_writer_rejects(void) {
-    peers_t peers = open_peers();
-    const int64_t server = open_wire(&peers.server, 0);
-    require(send_response(server, 200, "OK", "text/plain\r\nX-Evil: 1", "", "", "") == KEEL_HTTP_MALFORMED,
-            "reject CRLF in content type");
-    require(send_response(server, 200, "OK", "text/plain", "", "", "GET\r\nX-Evil: 1") == KEEL_HTTP_MALFORMED,
-            "reject CRLF in Allow");
-    require(send_response(server, 200, "OK", "text/plain", "", "X-Trace: 1\n", "") == KEEL_HTTP_MALFORMED,
-            "reject bare LF in extra headers");
-    require(send_response(server, 200, "OK", "text/plain", "", "X-Trace: 1", "") == KEEL_HTTP_MALFORMED,
-            "reject unterminated extra headers");
-    require(send_response(server, 200, "OK", "text/plain", "", "X-Trace: 1\rX-Evil: 2\r\n", "") == KEEL_HTTP_MALFORMED,
-            "reject a bare CR inside extra headers");
-    require(send_response(server, 200, "OK", "text/plain", "", "X-Trace: 1\r\n\r\n", "") == KEEL_HTTP_MALFORMED,
-            "reject an empty extra-header line");
-    require(send_response(server, 200, "OK", "text/plain", "", "\r\nX-Trace: 1\r\n", "") == KEEL_HTTP_MALFORMED,
-            "reject a leading empty extra-header line");
-    require(send_response(server, 200, "OK", "text/plain", "", "MissingColon\r\n", "") == KEEL_HTTP_MALFORMED,
-            "reject an extra-header line without a colon");
-    require(send_response(server, 200, "OK", "text/plain", "", ": value\r\n", "") == KEEL_HTTP_MALFORMED,
-            "reject an empty extra-header name");
-    require(send_response(server, 200, "OK", "text/plain", "", "Bad Name: value\r\n", "") == KEEL_HTTP_MALFORMED,
-            "reject whitespace in an extra-header name");
-    require(send_response(server, 200, "OK", "text/plain", "", "X-Trace: 1\r\nX-Other: 2\r\n", "") > 0,
-            "accept well-formed extra headers");
-    require(send_response(server, 99, "OK", "", "", "", "") == KEEL_HTTP_MALFORMED, "reject low status");
-    require(send_response(server, 600, "OK", "", "", "", "") == KEEL_HTTP_MALFORMED, "reject high status");
-    require(send_response(server, 204, "No Content", "", "body", "", "") == KEEL_HTTP_MALFORMED,
-            "reject body on no-content status");
-    char* oversized = make_body("", 1048576 + 1, 'x');
-    require(send_response(server, 200, "OK", "", oversized, "", "") == KEEL_HTTP_TOO_LARGE,
-            "reject body larger than the wire budget");
-    free(oversized);
-    keel_http_wire_destroy(server);
-    close_peers(&peers);
-}
-
 typedef struct {
     int64_t server;
     const char* body;
@@ -431,7 +361,11 @@ typedef struct {
 
 static void send_large_response(void* arg) {
     const large_response_t* response = arg;
-    require(send_response(response->server, 200, "OK", "application/octet-stream", response->body, "", "") ==
+    const char head[] =
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 614400\r\n"
+        "Connection: keep-alive\r\n\r\n";
+    require(keel_http_wire_send_parts(response->server, head, (int64_t)strlen(head),
+                                      response->body, (int64_t)strlen(response->body)) ==
                 response->expected_size, "send 600 KiB response");
 }
 
@@ -886,12 +820,10 @@ static void test_idle_https_shutdown(const certs_t* certs) {
 }
 
 int main(void) {
-    test_chunk_codec();
     test_pipelined(chunked);
     test_fragmented_pipeline();
     test_rejection();
-    test_response_writer_bytes();
-    test_response_writer_rejects();
+    test_send_parts();
     test_response_writer_large_body();
     test_wire_tail_aliases();
     test_idle_wire_borrows_no_buffer();

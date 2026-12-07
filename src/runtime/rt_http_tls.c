@@ -792,17 +792,6 @@ static int scan_chunks(http_chunk_t* chunk, const char* data, size_t used,
     return 0;
 }
 
-int64_t keel_http_chunk_decode(const char* wire, int64_t bytes, char* out, int64_t capacity) {
-    if (!wire || bytes < 0 || capacity < 0 || (!out && capacity)) return KEEL_HTTP_MALFORMED;
-    if (bytes > HTTP_WIRE_LIMIT) return KEEL_HTTP_TOO_LARGE;
-    if (capacity > HTTP_BODY_LIMIT) capacity = HTTP_BODY_LIMIT;
-    http_chunk_t chunk = {0};
-    int result = scan_chunks(&chunk, wire, (size_t)bytes, HTTP_WIRE_LIMIT, (size_t)capacity, out);
-    if (result < 0) return result;
-    if (!result) return KEEL_HTTP_INCOMPLETE;
-    return chunk.pos == (size_t)bytes ? (int64_t)chunk.decoded : KEEL_HTTP_MALFORMED;
-}
-
 typedef struct {
     size_t line;
     size_t scan;
@@ -1096,100 +1085,6 @@ int64_t keel_http_wire_send(int64_t handle, const char* data, int64_t bytes) {
     return wire_send_span(wire, data, bytes);
 }
 
-/* A response head is a handful of short fields. Building it in one reused
- * connection buffer avoids the per-request string concatenations (and the
- * full body copy that a head ++ body join performed). */
-typedef struct {
-    char* data;
-    size_t len;
-    size_t capacity;
-    bool ok;
-} http_head_buf_t;
-
-static void head_append(http_head_buf_t* out, const char* text, size_t size) {
-    if (!out->ok) return;
-    if (size > out->capacity - out->len) {
-        out->ok = false;
-        return;
-    }
-    if (size) memcpy(out->data + out->len, text, size);
-    out->len += size;
-}
-
-static void head_append_str(http_head_buf_t* out, const char* text) {
-    head_append(out, text, strlen(text));
-}
-
-static void head_append_uint(http_head_buf_t* out, uint64_t value) {
-    char digits[24];
-    int size = snprintf(digits, sizeof(digits), "%llu", (unsigned long long)value);
-    if (size > 0) head_append(out, digits, (size_t)size);
-}
-
-/* Field values may contain tab and visible bytes only, matching the language
- * side's is_field_value gate. This rejects any smuggled CR/LF. */
-static bool head_field_text(const char* text) {
-    return text && keel_http_field_value(text, strlen(text));
-}
-
-/* Extra headers are non-empty `name: value\r\n` lines. Every CR must belong
- * to a CRLF pair, empty lines are rejected (they terminate the head and
- * enable response splitting), and every line must start with a non-empty
- * RFC 7230 token immediately followed by ':'. */
-static bool head_extra_text(const char* extra) {
-    if (!extra || !*extra) return true;
-    size_t size = strlen(extra);
-    if (size < 2 || size > KEEL_HTTP_HEAD_LIMIT || extra[size - 2] != '\r' || extra[size - 1] != '\n') {
-        return false;
-    }
-    const char* end = extra + size;
-    while (extra < end) {
-        const char* cr = memchr(extra, '\r', (size_t)(end - extra));
-        if (!cr || cr[1] != '\n' || !field_colon(extra, cr)) return false;
-        extra = cr + 2;
-    }
-    return true;
-}
-
-static void wire_head_trim(http_wire_t* wire) {
-    if (wire->head_capacity > sizeof(wire->head_inline)) {
-        keel_rt_audit_free(wire->head_data, wire->head_capacity);
-        wire->head_data = NULL;
-        wire->head_capacity = 0;
-    }
-}
-
-size_t keel_http_build_response_head(char* data, size_t capacity, int64_t status,
-                                     const char* reason, const char* content_type,
-                                     size_t body_length, bool include_length,
-                                     const char* extra_headers, const char* allow, bool keep_alive) {
-    http_head_buf_t head = {data, 0, capacity, true};
-    head_append_str(&head, "HTTP/1.1 ");
-    head_append_uint(&head, (uint64_t)status);
-    head_append(&head, " ", 1);
-    head_append_str(&head, reason);
-    head_append(&head, "\r\n", 2);
-    if (content_type && *content_type) {
-        head_append_str(&head, "Content-Type: ");
-        head_append_str(&head, content_type);
-        head_append(&head, "\r\n", 2);
-    }
-    if (include_length) {
-        head_append_str(&head, "Content-Length: ");
-        head_append_uint(&head, body_length);
-        head_append(&head, "\r\n", 2);
-    }
-    if (extra_headers && *extra_headers) head_append_str(&head, extra_headers);
-    if (allow && *allow) {
-        head_append_str(&head, "Allow: ");
-        head_append_str(&head, allow);
-        head_append(&head, "\r\n", 2);
-    }
-    head_append_str(&head, keep_alive ? "Connection: keep-alive\r\n" : "Connection: close\r\n");
-    head_append(&head, "\r\n", 2);
-    return head.ok ? head.len : SIZE_MAX;
-}
-
 /* Head and body go out together in one scatter/gather syscall on the hot
  * cleartext path, so splitting the join never costs an extra packet. */
 static int64_t wire_send_parts(http_wire_t* wire, const char* head, size_t head_size,
@@ -1249,48 +1144,17 @@ static int64_t wire_send_parts(http_wire_t* wire, const char* head, size_t head_
 #endif
 }
 
-/* Serialize and send one buffered response. `reason` is the language-side
- * phrase, `extra_headers` is a validated CRLF-terminated block, and `allow`
- * is the pre-validated Allow value. Returns the bytes written or an error. */
-int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char* reason,
-                                     const char* content_type, const char* body,
-                                     int32_t keep_alive, int32_t head_only,
-                                     const char* extra_headers, const char* allow) {
+int64_t keel_http_wire_send_parts(int64_t handle, const char* head, int64_t head_size,
+                                  const char* body, int64_t body_size) {
     http_wire_t* wire = wire_handle(handle);
     if (!wire || wire->fd < 0) return KEEL_HTTP_IO_FAILED;
-    if (status < 100 || status > 599) return KEEL_HTTP_MALFORMED;
-    if (!body) body = "";
-    if (!reason) reason = "";
-    if (!content_type) content_type = "";
-    if (!allow) allow = "";
-    if (!extra_headers) extra_headers = "";
-    if (!head_field_text(reason) || !head_field_text(content_type) || !head_field_text(allow) ||
-        !head_extra_text(extra_headers)) return KEEL_HTTP_MALFORMED;
-    size_t body_size = strlen(body);
-    if (body_size > HTTP_BODY_LIMIT) return KEEL_HTTP_TOO_LARGE;
-    bool no_content = keel_http_status_without_body(status);
-    if (no_content && body_size) return KEEL_HTTP_MALFORMED;
-    bool include_length = !(no_content && status != 205);
-
-    char* data = wire->head_inline;
-    size_t capacity = sizeof(wire->head_inline);
-    int64_t sent = KEEL_HTTP_TOO_LARGE;
-    for (;;) {
-        size_t head_size = keel_http_build_response_head(data, capacity, status, reason, content_type,
-            body_size, include_length, extra_headers, allow, keep_alive != 0);
-        if (head_size <= KEEL_HTTP_HEAD_LIMIT) {
-            sent = wire_send_parts(wire, data, head_size, body, head_only ? 0 : body_size);
-            break;
-        }
-        if (wire->head_capacity > KEEL_HTTP_HEAD_LIMIT) break;
-        capacity = KEEL_HTTP_HEAD_LIMIT + 1;
-        data = keel_rt_audit_realloc(wire->head_data, wire->head_capacity, capacity);
-        if (!data) return KEEL_HTTP_OUT_OF_MEMORY;
-        wire->head_data = data;
-        wire->head_capacity = capacity;
+    if (!head || head_size < 0 || head_size > KEEL_HTTP_HEAD_LIMIT ||
+        (!body && body_size) || body_size < 0 || body_size > HTTP_BODY_LIMIT ||
+        memchr(head, '\0', (size_t)head_size) ||
+        (body_size && memchr(body, '\0', (size_t)body_size))) {
+        return KEEL_HTTP_MALFORMED;
     }
-    wire_head_trim(wire);
-    return sent;
+    return wire_send_parts(wire, head, (size_t)head_size, body, (size_t)body_size);
 }
 
 /* The frame produced by keel_http_wire_recv already carries a terminator, so
@@ -1301,46 +1165,4 @@ const char* keel_http_wire_tail(const char* text, int64_t start) {
     size_t size = strlen(text);
     if ((uint64_t)start > size) return "";
     return text + start;
-}
-
-static const char* http_wire_slice(const char* text, int64_t start, int64_t end) {
-    size_t size = (size_t)(end - start);
-    if (size == SIZE_MAX || (!keel_mem_has_scoped_arena() && !keel_rt_audit_allow_alloc())) return NULL;
-    char* result = keel_rt_alloc_cstr(size);
-    if (!result) return NULL;
-    memcpy(result, text + start, size);
-    result[size] = '\0';
-    return result;
-}
-
-int32_t keel_http_wire_copy_chunk(int64_t buffer, int64_t at, const char* text, int64_t start, int64_t size) {
-    if (at < 0 || size < 0 || size > keel_bytes_capacity(buffer) - at) return 0;
-    const char* payload = text + start;
-    if (memchr(payload, '\0', (size_t)size)) return 0;
-    memcpy(keel_bytes_data(buffer) + at, payload, (size_t)size);
-    return 1;
-}
-
-const char* keel_http_wire_chunk_text(int64_t buffer, int64_t bytes) {
-    if (bytes == 0) return "";
-    if (bytes < 0 || bytes > keel_bytes_capacity(buffer)) return NULL;
-    return http_wire_slice(keel_bytes_data(buffer), 0, bytes);
-}
-
-int64_t keel_http_chunk_encode(const char* data, int64_t bytes, char* out, int64_t capacity) {
-    if (bytes < 0 || capacity < 0 || (!data && bytes) || !out) return KEEL_HTTP_MALFORMED;
-    if (bytes > HTTP_BODY_LIMIT) return KEEL_HTTP_TOO_LARGE;
-    if (bytes && memchr(data, '\0', (size_t)bytes)) return KEEL_HTTP_MALFORMED;
-    char prefix[16];
-    int head = snprintf(prefix, sizeof(prefix), "%llx\r\n", (unsigned long long)bytes);
-    int64_t total = head + bytes + (bytes ? 7 : 2);
-    if (capacity < total) return KEEL_HTTP_TOO_LARGE;
-    memcpy(out, prefix, (size_t)head);
-    if (bytes) {
-        memcpy(out + head, data, (size_t)bytes);
-        memcpy(out + head + bytes, "\r\n0\r\n\r\n", 7);
-    } else {
-        memcpy(out + head, "\r\n", 2);
-    }
-    return total;
 }

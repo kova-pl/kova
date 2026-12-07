@@ -1,0 +1,67 @@
+//! Pure Kova HTTP framing coverage retained from the retired C chunk codec tests.
+
+package fixtures.std_http_wire_demo
+
+import std.http.{HttpErr, HttpResponse, decode_http_chunks, encode_http_chunks,
+    format_http_response, parse_http_response}
+import std.text.{byte_len}
+
+extern "C" fn puts(line: String) -> i32
+
+fn require(condition: bool, label: String) -> void {
+    if !condition { unsafe { puts("FAIL " + label) } }
+    assert_msg(condition, label)
+}
+
+fn chunk_codec() -> Result[void, HttpErr] {
+    require((try encode_http_chunks(["hello"])) == "5\r\nhello\r\n0\r\n\r\n", "encode a chunked body")
+    require((try encode_http_chunks([])) == "0\r\n\r\n", "encode an empty chunked body")
+    require((try decode_http_chunks(
+        "3;tag=\"a\\\"b\"\r\none\r\n03\r\ntwo\r\n0\r\nX-Trace: done\r\n\r\n", 0)) == "onetwo",
+        "decode chunks with extensions and trailers")
+    require(match decode_http_chunks("1\r\na\n0\r\n\r\n", 0) {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "reject a bare LF inside chunk metadata")
+    require(match decode_http_chunks("2\r\na\0\r\n0\r\n\r\n", 0) {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "reject NUL inside chunk payload")
+    return Ok(void)
+}
+
+fn response_codec() -> Result[void, HttpErr] {
+    let response = HttpResponse { status: 200, content_type: "text/plain", body: "hello" }
+    let wire = try format_http_response(response)
+    require(wire == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n" +
+        "Connection: keep-alive\r\n\r\nhello", "response head and body bytes")
+    let parsed = try parse_http_response(wire)
+    require(parsed.status == 200 && parsed.content_type == "text/plain" &&
+        parsed.body == "hello" && byte_len(parsed.body) == 5, "round-trip response")
+    require(match format_http_response(HttpResponse { status: 204, content_type: "", body: "body" }) {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "reject body on a no-content response")
+    require(match format_http_response(HttpResponse {
+        status: 200, content_type: "text/plain\r\nX-Evil: 1", body: "",
+    }) {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "reject CRLF in content type")
+    require(match format_http_response(HttpResponse { status: 99, content_type: "", body: "" }) {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "reject low status")
+    require(match format_http_response(HttpResponse { status: 600, content_type: "", body: "" }) {
+        Err(HttpErr.Malformed) => true,
+        _ => false,
+    }, "reject high status")
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    chunk_codec() catch { require(false, "chunk codec") }
+    response_codec() catch { require(false, "response codec") }
+    unsafe { puts("HTTP wire codec PASS") }
+    return 0
+}

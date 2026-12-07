@@ -350,7 +350,6 @@ static void reject_legacy_http(int64_t listener, const char* message, bool respo
     CHECK(!wire); keel_http_conn_destroy(pair.conn); keel_tcp_close(pair.client);
 }
 static void test_http_header_syntax(void) {
-    const char header[] = "X_Request_Id: 1"; CHECK(keel_http_header_kind(header, 0, (size_t)(strchr(header, ':') - header), sizeof(header) - 1) == 0);
     const int64_t listener = keel_tcp_listen_loopback(0); CHECK(listener >= 0); const http_pair_t pair = open_http_pair(listener); const int64_t client = keel_http_conn_create(pair.client);
     CHECK(client != 0); const int64_t server_fd = keel_http_conn_fd(pair.conn); const char request[] = "GET / HTTP/1.1\r\nHost: localhost\r\nX_Request_Id: 1\r\n\r\n";
     const char response[] = "HTTP/1.1 200 OK\r\nX_Request_Id: 1\r\nContent-Length: 2\r\n\r\nok"; send_http(pair.client, request);
@@ -415,9 +414,19 @@ static void test_buffered_http_rejections(void) {
     const http_pair_t pair = open_http_pair(listener); send_http(pair.client, http_get); CHECK(!keel_http_conn_recv_http(pair.conn, (int64_t)sizeof(http_get) - 2));
     keel_http_conn_destroy(pair.conn); keel_tcp_close(pair.client); keel_tcp_close(listener); free(oversized_head);
 }
-typedef struct { int64_t writer; const char* body; size_t expected_size; } http_response_send_t;
+typedef struct {
+    int64_t writer;
+    int64_t fd;
+    const char* body;
+    size_t expected_size;
+} http_response_send_t;
 static void send_large_http_response(void* arg) {
-    const http_response_send_t* sender = arg; CHECK(keel_http_conn_send_response(sender->writer, 200, "OK", "text/plain", sender->body, 0) == (int64_t)sender->expected_size);
+    const http_response_send_t* sender = arg;
+    const char head[] =
+        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 73728\r\nConnection: close\r\n\r\n";
+    CHECK(keel_tcp_send_bytes(sender->fd, head, (int64_t)sizeof(head) - 1) == (int64_t)sizeof(head) - 1);
+    CHECK(keel_tcp_send_bytes(sender->fd, sender->body, (int64_t)sender->expected_size - (int64_t)sizeof(head) + 1) ==
+          (int64_t)sender->expected_size - (int64_t)sizeof(head) + 1);
     keel_http_conn_destroy(sender->writer);
 }
 static void test_buffered_http_responses(void) {
@@ -439,19 +448,21 @@ static void test_buffered_http_responses(void) {
         size_t len = strlen(chunk); CHECK(len <= 5); CHECK(len < sizeof(close_body) - used); memcpy(close_body + used, chunk, len); used += len; free((char*)chunk);
     }
     CHECK(text_equals(close_body, "close-delimited")); keel_http_conn_destroy(pair.conn); const http_pair_t response_pair = open_http_pair(listener); const int64_t writer = response_pair.conn;
-    const int64_t reader = keel_http_conn_create(response_pair.client); CHECK(reader != 0); char* oversized_type = repeated_text("", 'x', 32 * 1024, "");
-    CHECK(keel_http_conn_send_response(writer, 200, "OK", oversized_type, "ok", 1) == -2); free(oversized_type);
+    const int64_t reader = keel_http_conn_create(response_pair.client); CHECK(reader != 0);
     const char head[] =
         "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\n";
-    char* small = join_text((const char*[]){head, "ok"}, 2); CHECK(keel_http_conn_send_response(writer, 200, "OK", "text/plain", "ok", 1) == (int64_t)strlen(small));
-    expect_http(keel_http_conn_recv_http_response(reader, http_limit, 0), small); free(small); keel_http_conn_set_request_flags(writer, 3);
-    CHECK(keel_http_conn_send_response(writer, 200, "OK", "text/plain", "ok", 1) == (int64_t)sizeof(head) - 1); expect_http(keel_http_conn_recv_http_response(reader, http_limit, 1), head);
+    char* small = join_text((const char*[]){head, "ok"}, 2);
+    CHECK(keel_tcp_send_bytes(keel_http_conn_fd(writer), small, (int64_t)strlen(small)) == (int64_t)strlen(small));
+    expect_http(keel_http_conn_recv_http_response(reader, http_limit, 0), small); free(small);
     keel_http_conn_set_request_flags(writer, 1); char header[128];
     int len = snprintf(header, sizeof(header),
                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
                        large_http_body_size);
     CHECK(len > 0 && (size_t)len < sizeof(header)); char* body = repeated_text("", 'z', large_http_body_size, ""); char* large = join_text((const char*[]){header, body}, 2);
-    http_response_send_t response_send = {writer, body, strlen(large)}; keel_os_thread_t sender = start_thread(send_large_http_response, &response_send);
+    http_response_send_t response_send = {
+        writer, keel_http_conn_fd(writer), body, strlen(large)
+    };
+    keel_os_thread_t sender = start_thread(send_large_http_response, &response_send);
     expect_http(keel_http_conn_recv_http_response(reader, http_limit, 0), large); const char* eof = keel_http_conn_recv_http_response(reader, http_limit, 0); CHECK(eof && !*eof);
     keel_os_thread_join(sender); keel_http_conn_destroy(reader); keel_tcp_close(listener); free(large); free(body);
 }
@@ -460,7 +471,14 @@ typedef struct { int64_t conn; keel_completion_t* start; } http_peer_t;
 static void sharded_http_server(void* arg) {
     const int64_t conn = *(const int64_t*)arg;
     for (int j = 0; j < sharded_exchanges; ++j) {
-        expect_http(keel_http_conn_recv_http(conn, http_limit), http_get); CHECK(keel_http_conn_send_response(conn, 200, "OK", "text/plain", "ok", j + 1 < sharded_exchanges) > 0);
+        expect_http(keel_http_conn_recv_http(conn, http_limit), http_get);
+        const char keep[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n"
+            "Connection: keep-alive\r\n\r\nok";
+        const char close[] = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n"
+            "Connection: close\r\n\r\nok";
+        const char* reply = j + 1 < sharded_exchanges ? keep : close;
+        const int64_t reply_size = (int64_t)strlen(reply);
+        CHECK(keel_tcp_send_bytes(keel_http_conn_fd(conn), reply, reply_size) == reply_size);
     }
     keel_http_conn_destroy(conn);
 }

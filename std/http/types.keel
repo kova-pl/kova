@@ -7,9 +7,6 @@ import std.tls
 import std.text
 import std.internal.rt
 
-extern "C" fn strspn(s: String, accept: String) -> i64
-extern "C" fn keel_http_header_kind(headers: String, start: i64, colon: i64, end: i64) -> i32
-extern "C" fn keel_http_conn_send_response(handle: i64, status: i64, status_text: String, content_type: String, body: String, keep_alive: i32) -> i64
 extern "C" fn keel_http_wire_open(fd: i64, tls: i64, host: String) -> i64
 extern "C" fn keel_http_wire_try_open(fd: i64, tls: i64, host: String) -> i64
 extern "C" fn keel_http_wire_tcp_writer(handle: i64) -> i64
@@ -18,9 +15,6 @@ extern "C" fn keel_http_wire_recv(handle: i64, max_bytes: i64, response: i32) ->
 extern "C" fn keel_http_wire_recv_tail(handle: i64, max_bytes: i64) -> String
 extern "C" fn keel_http_wire_wait_readable(handle: i64) -> i32
 extern "C" fn keel_http_wire_send(handle: i64, wire: String, bytes: i64) -> i64
-extern "C" fn keel_http_wire_send_response(handle: i64, status: i64, reason: String,
-    content_type: String, body: String, keep_alive: i32, head_only: i32,
-    extra_headers: String, allow: String) -> i64
 extern "C" fn keel_http_wire_tail(text: String, start: i64) -> String
 extern "C" fn keel_http_wire_flags(handle: i64) -> i64
 extern "C" fn keel_http_wire_set_flags(handle: i64, flags: i64) -> void
@@ -29,9 +23,6 @@ extern "C" fn keel_http_wire_error(handle: i64) -> i32
 extern "C" fn keel_http_wire_timeouts(handle: i64, header_ns: u64, idle_ns: u64) -> void
 extern "C" fn keel_http_wire_disconnect(handle: i64) -> void
 extern "C" fn keel_http_wire_destroy(handle: i64) -> void
-
-extern "C" fn keel_http_wire_copy_chunk(buffer: i64, at: i64, text: String, start: i64, size: i64) -> i32
-extern "C" fn keel_http_wire_chunk_text(buffer: i64, bytes: i64) -> String
 
 extern "C" fn keel_http_shutdown_open() -> i64
 extern "C" fn keel_http_shutdown_close(handle: i64) -> void
@@ -70,6 +61,31 @@ fn http_wire_find_octet(text: String, start: i64, end: i64, octet: i32) -> i64 {
 
 fn http_wire_empty(frame: String) -> bool {
     return byte_len(frame) == 0
+}
+
+fn http_strspn(text: String, accept: String) -> i64 {
+    let size = byte_len(text)
+    let mut match_size = 0
+    while match_size < size {
+        let ch = http_byte(text, match_size)
+        if !http_octet_in(ch, accept) {
+            break
+        }
+        match_size += 1
+    }
+    return match_size
+}
+
+fn http_octet_in(ch: i64, accept: String) -> bool {
+    let size = byte_len(accept)
+    let mut index = 0
+    while index < size {
+        if http_byte(accept, index) == ch {
+            return true
+        }
+        index += 1
+    }
+    return false
 }
 
 pub enum HttpErr {
@@ -232,7 +248,14 @@ fn tcp_chunk_bytes() -> i64 { return 4096 }
 fn max_message_bytes() -> i64 { return max_head_bytes() + max_body_bytes() }
 
 fn http_slice(s: String, start: i64, end: i64) -> String {
-    return byte_slice(s, start, end)
+    let size = byte_len(s)
+    if start < 0 || end < start || end > size {
+        return ""
+    }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_text_slice(buffer, s, start, end) }
+    return unsafe { keel_buf_as_str(buffer) } + ""
 }
 
 fn http_byte(s: String, index: i64) -> i64 {
@@ -241,9 +264,8 @@ fn http_byte(s: String, index: i64) -> i64 {
 
 fn is_token(s: String) -> bool {
     let size = byte_len(s)
-    return size > 0 && unsafe {
-        strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~")
-    } == size
+    return size > 0 &&
+        http_strspn(s, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~") == size
 }
 
 fn is_field_value(s: String) -> bool {
@@ -291,6 +313,23 @@ fn same_header(name: String, lower: String) -> bool {
     return true
 }
 
+fn header_kind(headers: String, start: i64, colon: i64, end: i64) -> i32 {
+    if start < 0 || colon <= start || end <= colon || end > byte_len(headers) ||
+        http_wire_octet(headers, colon) != 58 {
+        return -1
+    }
+    let name = http_slice(headers, start, colon)
+    if !is_token(name) || !is_field_value(http_slice(headers, colon + 1, end)) {
+        return -1
+    }
+    if same_header(name, "content-length") { return 1 }
+    if same_header(name, "transfer-encoding") { return 2 }
+    if same_header(name, "host") { return 3 }
+    if same_header(name, "content-type") { return 4 }
+    if same_header(name, "connection") { return 5 }
+    return 0
+}
+
 fn same_header_ci(left: String, right: String) -> bool {
     let size = byte_len(left)
     if size != byte_len(right) {
@@ -330,7 +369,7 @@ fn valid_percent_encoding(s: String) -> bool {
 fn is_target_component(s: String, query: bool) -> bool {
     let path_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+,;=:@/%"
     let chars = if query { path_chars + "?" } else { path_chars }
-    return unsafe { strspn(s, chars) } == byte_len(s) && valid_percent_encoding(s)
+    return http_strspn(s, chars) == byte_len(s) && valid_percent_encoding(s)
 }
 
 fn valid_target(method: String, path: String, query: String) -> bool {
@@ -387,18 +426,17 @@ fn valid_host(s: String) -> bool {
         let Some(bracket) = find_byte_offset(s, "]", 1) else { return false }
         let literal = http_slice(s, 1, bracket)
         // A bracketed IP literal may contain IPv6 punctuation.
-        if literal == "" || unsafe {
-            strspn(literal, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:.-_~!$&'()*+,;=")
-        } != byte_len(literal) {
+        if literal == "" ||
+            http_strspn(literal, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:.-_~!$&'()*+,;=") != byte_len(literal) {
             return false
         }
         end = bracket + 1
     } else {
         end = find_byte_offset(s, ":", 0) ?? size
         let name = http_slice(s, 0, end)
-        if name == "" || unsafe {
-            strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+;=%")
-        } != byte_len(name) || !valid_percent_encoding(name) {
+        if name == "" ||
+            http_strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~!$&'()*+;=%") != byte_len(name) ||
+            !valid_percent_encoding(name) {
             return false
         }
     }
@@ -409,7 +447,7 @@ fn valid_host(s: String) -> bool {
         return false
     }
     let port = http_slice(s, end + 1, size)
-    return port != "" && unsafe { strspn(port, "0123456789") } == byte_len(port)
+    return port != "" && http_strspn(port, "0123456789") == byte_len(port)
 }
 
 struct HeaderFields {
@@ -457,8 +495,7 @@ fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
         }
         let colon = http_wire_find_octet(headers, offset, end, 58)
         if colon <= offset { return Err(HttpErr.Malformed) }
-        // The runtime validates the line and classifies fields without copying it.
-        let kind = unsafe { keel_http_header_kind(headers, offset, colon, end) }
+        let kind = header_kind(headers, offset, colon, end)
         offset = end + 2
         if kind < 0 { return Err(HttpErr.Malformed) }
         if kind == 0 { continue }

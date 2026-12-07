@@ -69,6 +69,8 @@ void keel_http_wire_timeouts(int64_t handle, uint64_t header_ns, uint64_t idle_n
 const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t response);
 const char* keel_http_wire_recv_tail(int64_t handle, int64_t max_bytes);
 int64_t keel_http_wire_send(int64_t handle, const char* wire, int64_t bytes);
+int64_t keel_http_wire_send_parts(int64_t handle, const char* head, int64_t head_size,
+                                  const char* body, int64_t body_size);
 
 /* One owner of the controller; concurrent signal and queries are allowed.
  * Close the controller after accept/wait callers have returned. Outstanding
@@ -92,18 +94,6 @@ int64_t keel_http_wire_open_peer(int64_t peer, int64_t tls);
 int32_t keel_http_wire_claim(int64_t wire);
 int32_t keel_http_wire_can_keep_alive(int64_t wire);
 int32_t keel_http_wire_complete(int64_t wire);
-
-/* Counted primitives for the Keel chunk parser. The caller validates the
- * offsets against the original String length before making these calls. */
-int32_t keel_http_wire_copy_chunk(int64_t buffer, int64_t at, const char* text, int64_t start, int64_t size);
-const char* keel_http_wire_chunk_text(int64_t buffer, int64_t bytes);
-
-/* Decode exactly one complete counted chunked body. Input and output must
- * be disjoint. An empty decoded body returns zero. */
-int64_t keel_http_chunk_decode(const char* wire, int64_t bytes, char* out, int64_t capacity);
-
-/* Encode one payload chunk and its terminating empty chunk. */
-int64_t keel_http_chunk_encode(const char* data, int64_t bytes, char* out, int64_t capacity);
 
 #ifdef __cplusplus
 }

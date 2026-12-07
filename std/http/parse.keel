@@ -5,7 +5,7 @@ package std.http
 import std.text
 import std.fmt
 import std.bytes.{Bytes}
-import std.internal.rt
+import std.internal.rt.{bytes_append_span, bytes_text}
 import types
 
 struct WireHead {
@@ -275,6 +275,26 @@ pub fn format_http_response_with_headers(response: HttpResponseWithHeaders) -> R
     return format_response_wire_headers(response.response, response.extra_headers, true, false, "")
 }
 
+pub fn format_http_response_for_writer(response: HttpResponse, reason: String, extra_headers: String,
+    keep_alive: bool, head_only: bool, allow: String) -> Result[String, HttpErr] {
+    if response.status < 100 || response.status > 599 || !is_field_value(reason) ||
+        !is_field_value(response.content_type) {
+        return Err(HttpErr.Malformed)
+    }
+    let size = byte_len(response.body)
+    try check_body_length(size, -1)
+    if no_content(response.status) && size != 0 { return Err(HttpErr.Malformed) }
+    try validate_response_extra_headers(extra_headers)
+    let content_type = if response.content_type == "" { "" } else { "Content-Type: " + response.content_type + "\r\n" }
+    let length = if no_content(response.status) && response.status != 205 { "" } else { "Content-Length: " + fmt_i64(size) + "\r\n" }
+    if !is_field_value(allow) { return Err(HttpErr.Malformed) }
+    let allow_line = if allow == "" { "" } else { "Allow: " + allow + "\r\n" }
+    let head = "HTTP/1.1 " + fmt_i64(response.status) + " " + reason + "\r\n" +
+        content_type + length + extra_headers + allow_line + connection_line(keep_alive) + "\r\n"
+    if byte_len(head) > max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
+    return Ok(if size == 0 || head_only { head } else { head + response.body })
+}
+
 // The String HTTP API is text-only. The transport rejects NUL before any
 // counted wire bytes can cross the v0.1 C-string boundary.
 fn http_hex_value(ch: i64) -> i64 {
@@ -292,6 +312,15 @@ fn http_token_byte(ch: i64) -> bool {
 
 fn chunk_octet(raw: String, index: i64) -> i64 {
     return http_wire_octet(raw, index)
+}
+
+fn chunk_has_nul(raw: String, start: i64, end: i64) -> bool {
+    let mut pos = start
+    while pos < end {
+        if chunk_octet(raw, pos) == 0 { return true }
+        pos += 1
+    }
+    return false
 }
 
 fn chunk_ows(raw: String, start: i64, end: i64) -> i64 {
@@ -380,7 +409,7 @@ fn http_check_trailers(raw: String, start: i64, size: i64) -> Result[void, HttpE
         if colon <= pos { return Err(HttpErr.Malformed) }
         let line = http_slice(raw, pos, end)
         if http_wire_empty(line) { return Err(HttpErr.MessageTooLarge) }
-        let kind = unsafe { keel_http_header_kind(line, 0, colon - pos, end - pos) }
+        let kind = header_kind(line, 0, colon - pos, end - pos)
         if kind < 0 || kind == 1 || kind == 2 || kind == 3 || kind == 5 { return Err(HttpErr.Malformed) }
         let name = http_slice(line, 0, colon - pos)
         if same_header(name, "trailer") || same_header(name, "upgrade") { return Err(HttpErr.Malformed) }
@@ -408,7 +437,7 @@ pub fn decode_http_chunks(raw: String, offset: i64) -> Result[String, HttpErr] {
         if count == 0 {
             try http_check_trailers(raw, pos, size)
             if total == 0 { return Ok("") }
-            let text = unsafe { keel_http_wire_chunk_text(buffer, total) }
+            let text = bytes_text(buffer, total)
             if http_wire_empty(text) { return Err(HttpErr.MessageTooLarge) }
             return Ok(text)
         }
@@ -416,7 +445,8 @@ pub fn decode_http_chunks(raw: String, offset: i64) -> Result[String, HttpErr] {
         if chunk_octet(raw, pos + count) != 13 || chunk_octet(raw, pos + count + 1) != 10 {
             return Err(HttpErr.Malformed)
         }
-        if unsafe { keel_http_wire_copy_chunk(buffer, total, raw, pos, count) } == 0 {
+        if chunk_has_nul(raw, pos, pos + count) { return Err(HttpErr.Malformed) }
+        if !bytes_append_span(buffer, raw, pos, pos + count) {
             return Err(HttpErr.Malformed)
         }
         total += count

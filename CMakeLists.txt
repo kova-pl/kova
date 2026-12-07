@@ -1158,6 +1158,10 @@ foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo)
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}.keel")
     set_tests_properties(keelc_${_fixture} PROPERTIES TIMEOUT 120)
 endforeach()
+add_test(NAME keelc_std_http_wire_demo COMMAND "${_keel_public_exe}" run
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_http_wire_demo.keel")
+set_tests_properties(keelc_std_http_wire_demo PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
 foreach(_fixture IN ITEMS cmap frozen)
     add_test(NAME keelc_std_${_fixture}_publication COMMAND "${_keel_public_exe}" test
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}.keel")

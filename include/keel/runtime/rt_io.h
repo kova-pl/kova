@@ -158,8 +158,6 @@ const char* keel_tcp_recv_str(int64_t fd, int64_t max_bytes);
 const char* keel_tcp_recv_http(int64_t fd, int64_t max_bytes);
 /* The response to HEAD has no wire body even when it advertises a length. */
 const char* keel_tcp_recv_http_response(int64_t fd, int64_t max_bytes, int32_t head_request);
-/* std.http header classification. Returns -1 for invalid fields and 0 for extension fields. */
-int32_t keel_http_header_kind(const char* headers, int64_t start, int64_t colon, int64_t end);
 /* One owner per HTTP connection. The handle owns the socket. */
 int64_t keel_http_conn_create(int64_t fd);
 int64_t keel_http_conn_fd(int64_t handle);
@@ -172,9 +170,6 @@ const char* keel_http_conn_recv_http(int64_t handle, int64_t max_bytes);
 const char* keel_http_conn_recv_http_response(int64_t handle, int64_t max_bytes, int32_t head_request);
 /* Read buffered or new bytes for a close-delimited response body. */
 const char* keel_http_conn_recv_chunk(int64_t handle, int64_t max_bytes);
-/* Return wire bytes sent, -2 for an oversized head, or -1 on other errors. */
-int64_t keel_http_conn_send_response(int64_t handle, int64_t status, const char* status_text,
-                                     const char* content_type, const char* body, int32_t keep_alive);
 void keel_tcp_close(int64_t fd);
 
 int64_t keel_udp_bind_loopback(int64_t port_hint);

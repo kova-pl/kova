@@ -28,8 +28,3 @@ static inline bool keel_http_field_value(const char* value, size_t size) {
     }
     return true;
 }
-
-size_t keel_http_build_response_head(char* data, size_t capacity, int64_t status,
-                                     const char* reason, const char* content_type,
-                                     size_t body_length, bool include_length,
-                                     const char* extra_headers, const char* allow, bool keep_alive);

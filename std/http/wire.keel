@@ -5,7 +5,7 @@ package std.http
 import std.net
 import std.tls
 import std.text
-import std.internal.rt
+import std.internal.rt.{string_base}
 import types
 import parse
 
@@ -131,6 +131,12 @@ impl HttpSocket {
         return Ok(void)
     }
 
+    fn send_raw_writer(self, raw: String) -> Result[void, HttpErr] {
+        let sent = unsafe { keel_tcp_send_bytes(self.tcp_writer, string_base(raw), byte_len(raw)) }
+        if sent != byte_len(raw) { return Err(HttpErr.Network(NetErr.IoFailed)) }
+        return Ok(void)
+    }
+
     fn receive_to_close(self) -> Result[String, HttpErr] {
         let mut writer = StringWriter.create()
         defer writer.close()
@@ -208,21 +214,12 @@ impl HttpKeepAliveConn {
         let flags = self.socket.request_flags()
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
-        let writer = self.socket.tcp_writer
-        if writer != 0 {
-            try validate_response(resp, byte_len(resp.body))
-            let sent = unsafe { keel_http_conn_send_response(writer, resp.status,
-                reason_phrase(resp.status), resp.content_type, resp.body, if keep { 1 } else { 0 }) }
-            if sent == -2 { return Err(HttpErr.MessageTooLarge) }
-            if sent < 0 {
-                self.socket.disconnect()
-                return Err(HttpErr.Network(NetErr.IoFailed))
-            }
+        let wire = try format_http_response_for_writer(resp, reason_phrase(resp.status), "",
+            keep, (flags & 2) != 0, "")
+        if self.socket.tcp_writer != 0 {
+            try self.socket.send_raw_writer(wire)
         } else {
-            try validate_response(resp, byte_len(resp.body))
-            let sent = unsafe { keel_http_wire_send_response(self.socket.handle.raw(), resp.status,
-                reason_phrase(resp.status), resp.content_type, resp.body,
-                if keep { 1 } else { 0 }, if (flags & 2) != 0 { 1 } else { 0 }, "", "") }
+            let sent = unsafe { keel_http_wire_send(self.socket.handle.raw(), wire, byte_len(wire)) }
             if sent < 0 {
                 self.socket.disconnect()
                 return Err(http_wire_error(sent))
@@ -236,12 +233,10 @@ impl HttpKeepAliveConn {
         let flags = self.socket.request_flags()
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
-        try validate_response(resp.response, byte_len(resp.response.body))
-        try validate_response_extra_headers(resp.extra_headers)
-        let sent = unsafe { keel_http_wire_send_response(self.socket.handle.raw(), resp.response.status,
-            reason_phrase(resp.response.status), resp.response.content_type, resp.response.body,
-            if keep { 1 } else { 0 }, if (flags & 2) != 0 { 1 } else { 0 }, resp.extra_headers, "") }
-        if sent < 0 {
+        let wire = try format_http_response_for_writer(resp.response, reason_phrase(resp.response.status),
+            resp.extra_headers, keep, (flags & 2) != 0, "")
+        let sent = unsafe { keel_http_wire_send(self.socket.handle.raw(), wire, byte_len(wire)) }
+        if sent != byte_len(wire) {
             self.socket.disconnect()
             return Err(http_wire_error(sent))
         }
@@ -254,11 +249,10 @@ impl HttpKeepAliveConn {
         let flags = self.socket.request_flags()
         if flags < 0 { return Err(HttpErr.Network(NetErr.IoFailed)) }
         let keep = keep_alive && (flags & 1) != 0 && self.socket.can_keep_alive()
-        try validate_response(result.response, byte_len(result.response.body))
-        let sent = unsafe { keel_http_wire_send_response(self.socket.handle.raw(), result.response.status,
-            reason_phrase(result.response.status), result.response.content_type, result.response.body,
-            if keep { 1 } else { 0 }, if (flags & 2) != 0 { 1 } else { 0 }, "", result.allow) }
-        if sent < 0 {
+        let wire = try format_http_response_for_writer(result.response, reason_phrase(result.response.status),
+            "", keep, (flags & 2) != 0, result.allow)
+        let sent = unsafe { keel_http_wire_send(self.socket.handle.raw(), wire, byte_len(wire)) }
+        if sent != byte_len(wire) {
             self.socket.disconnect()
             return Err(http_wire_error(sent))
         }
