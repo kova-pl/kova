@@ -1,0 +1,157 @@
+//! KOV-374 explicit process-local caching for UI derived values.
+
+package keelc_stage1
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+pub struct CacheableViewport {
+    pub width_px: u32,
+    pub height_px: u32,
+}
+
+pub struct CacheableEnvKey {
+    pub function_body_hash: u64,
+    pub data_revision: u64,
+    pub font_revision: u64,
+    pub dpi_milli: u32,
+    pub locale_id: u64,
+    pub theme_id: u64,
+    pub viewport: CacheableViewport,
+    pub resource_version: u64,
+}
+
+pub fn cacheable_env_matches(a: CacheableEnvKey, b: CacheableEnvKey) -> bool {
+    return a.function_body_hash == b.function_body_hash && a.data_revision == b.data_revision &&
+        a.font_revision == b.font_revision && a.dpi_milli == b.dpi_milli &&
+        a.locale_id == b.locale_id && a.theme_id == b.theme_id &&
+        a.viewport.width_px == b.viewport.width_px && a.viewport.height_px == b.viewport.height_px &&
+        a.resource_version == b.resource_version
+}
+
+pub enum CacheableError {
+    InvalidLimit,
+    InvalidFootprint,
+    UserQuotaExceeded,
+    OutOfMemory,
+    DerivationFailed,
+}
+
+pub struct CacheableQuota {
+    remaining: Vec[i64],
+}
+
+impl CacheableQuota {
+    pub fn create(bytes: i64) -> Result[CacheableQuota, CacheableError] {
+        if bytes < 0 { return Err(CacheableError.InvalidLimit) }
+        let Some(remaining) = Vec[i64].try_owned_with_capacity(1) else { return Err(CacheableError.OutOfMemory) }
+        remaining.push(bytes)
+        return Ok(CacheableQuota { remaining: remaining })
+    }
+
+    pub fn destroy(self) { self.remaining.destroy() }
+    pub fn remaining_bytes(self) -> i64 { return self.remaining.index_get(0) }
+
+    fn deliver(self, value: ByteBuffer, bytes: i64) -> Result[ByteBuffer, CacheableError] {
+        let remaining = self.remaining_bytes()
+        if bytes > remaining {
+            value.destroy()
+            return Err(CacheableError.UserQuotaExceeded)
+        }
+        self.remaining.set(0, remaining - bytes)
+        return Ok(value)
+    }
+}
+
+struct CacheableEntry {
+    env: CacheableEnvKey,
+    allocation_bytes: i64,
+    value: ByteBuffer,
+}
+
+// A serialized UI owner keeps cached encodings within both limits. FIFO
+// bounds cache work and keeps storage independent of each user's quota.
+pub struct CacheableMemo {
+    entries: Vec[CacheableEntry],
+    max_entries: i64,
+    max_bytes: i64,
+    live_bytes: i64,
+}
+
+impl CacheableMemo {
+    pub fn create(max_entries: i64, max_bytes: i64) -> Result[CacheableMemo, CacheableError] {
+        if max_entries < 0 || max_bytes < 0 { return Err(CacheableError.InvalidLimit) }
+        let Some(entries) = Vec[CacheableEntry].try_owned_with_capacity(max_entries) else {
+            return Err(CacheableError.OutOfMemory)
+        }
+        return Ok(CacheableMemo { entries: entries, max_entries: max_entries, max_bytes: max_bytes, live_bytes: 0 })
+    }
+
+    pub fn len(self) -> i64 { return self.entries.len() }
+
+    pub fn clear(mut self) {
+        for entry in self.entries { entry.value.destroy() }
+        self.entries.clear()
+        self.live_bytes = 0
+    }
+
+    pub fn destroy(self) {
+        for entry in self.entries { entry.value.destroy() }
+        self.entries.destroy()
+    }
+
+    fn find(self, env: CacheableEnvKey) -> i64 {
+        let mut i = 0
+        while i < self.entries.len() {
+            if cacheable_env_matches(self.entries.index_get(i).env, env) { return i }
+            i += 1
+        }
+        return -1
+    }
+
+    fn forget(mut self, index: i64) {
+        if let Some(entry) = self.entries.remove(index) {
+            self.live_bytes -= entry.value.len()
+            entry.value.destroy()
+        }
+    }
+
+    fn remember(mut self, env: CacheableEnvKey, index: i64, allocation_bytes: i64, value: ByteBuffer) {
+        if self.max_entries == 0 || self.max_bytes == 0 || value.len() > self.max_bytes { return }
+        let owned = value.slice_owned(0, value.len()) catch { return }
+        if index >= 0 { self.forget(index) }
+        while self.entries.len() == self.max_entries || value.len() > self.max_bytes - self.live_bytes {
+            self.forget(0)
+        }
+        self.entries.push(CacheableEntry { env: env, allocation_bytes: allocation_bytes, value: owned })
+        self.live_bytes += value.len()
+    }
+
+    // The revision binds the complete input and the code hash binds the
+    // derivation. The callback returns an owned encoding. The declared cost is
+    // the allocation footprint of recomputation, including transient work.
+    // Cache storage uses its own budget and never changes the caller charge.
+    pub fn evaluate(mut self, env: CacheableEnvKey, input: ByteBuffer, allocation_bytes: i64,
+            quota: CacheableQuota, derive: fn(CacheableEnvKey, ByteBuffer) -> Result[ByteBuffer, CacheableError])
+            -> Result[ByteBuffer, CacheableError] {
+        if allocation_bytes < 0 { return Err(CacheableError.InvalidFootprint) }
+        if allocation_bytes > quota.remaining_bytes() { return Err(CacheableError.UserQuotaExceeded) }
+        let index = self.find(env)
+        if let Some(entry) = self.entries.get(index) {
+            if entry.allocation_bytes == allocation_bytes {
+                let value = entry.value.slice_owned(0, entry.value.len()) catch {
+                    return Err(CacheableError.OutOfMemory)
+                }
+                return quota.deliver(value, allocation_bytes)
+            }
+        }
+        let derived = derive(env, input)?
+        if derived.len() > allocation_bytes {
+            derived.destroy()
+            return Err(CacheableError.InvalidFootprint)
+        }
+        let value = quota.deliver(derived, allocation_bytes)?
+        self.remember(env, index, allocation_bytes, value)
+        return Ok(value)
+    }
+}
