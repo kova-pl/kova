@@ -174,6 +174,14 @@ jobs:
           path: ${{ runner.temp }}/kova-ci-cache/stage1-harness
           key: ${{ steps.cache-keys.outputs.stage1_harness_action_key }}
 
+      - &cache-runtime-core
+        name: Restore cached Kova runtime archive
+        id: cache-runtime-core
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/runtime-core
+          key: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
+
       - &cache-cas
         name: Restore cached compiler CAS
         id: cache-cas
@@ -231,16 +239,33 @@ jobs:
           test "$SETUP_KOVA_DIGEST" = "$EXPECTED_DIGEST"
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/prepare_ci_kova.py
 
+      - &restore-runtime-core
+        name: Verify cached Kova runtime archive
+        id: restore-runtime-core
+        if: steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true'
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer runtime-core \
+            --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime-core" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/runtime-core" \
+            --key "$CACHE_KEY" --github-output
+
       - name: Configure and build
         env: &cached-build-env
           PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
           STAGE1_OBJECTS: ${{ runner.temp }}/kova-ci-inputs/stage1
+          RUNTIME_CORE_DIR: ${{ steps.restore-runtime-core.outputs.runtime_core_dir }}
+          RUNTIME_CORE_PRODUCER: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
           KEEL_CACHE_DIR: ''
+          KOVA_CACHE_STATS: '1'
         run: |
           # The tests exercise source-built bridge and runtime targets on every run.
           cmake --preset linux-x64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$STAGE1_OBJECTS" \
+            "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$RUNTIME_CORE_DIR" \
+            "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$RUNTIME_CORE_PRODUCER" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
             -DKEEL_NATIVE_SANITIZER_TESTS=ON \
@@ -298,6 +323,28 @@ jobs:
         with:
           path: ${{ runner.temp }}/kova-ci-cache/stage1-harness
           key: ${{ steps.cache-keys.outputs.stage1_harness_action_key }}
+
+      - &stage-runtime-core
+        name: Stage the Kova runtime archive
+        id: stage-runtime-core
+        if: steps.restore-runtime-core.outputs.hit != 'true' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
+        continue-on-error: true
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer runtime-core \
+            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime-core" \
+            --key "$CACHE_KEY" --os "$CACHE_OS"
+
+      - &save-runtime-core
+        name: Save the Kova runtime archive cache
+        if: steps.stage-runtime-core.outcome == 'success'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/runtime-core
+          key: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
 
       - &prune-cas
         name: Prune the compiler CAS
@@ -385,11 +432,13 @@ jobs:
       - *configure-ccache
       - *cache-stage1-objects
       - *cache-stage1-harness
+      - *cache-runtime-core
       - *cache-cas
       - *restore-stage1-objects
       - *restore-stage1-harness
       - *setup-build-bootstrap
       - *prepare-native-kova
+      - *restore-runtime-core
 
       - name: Configure and build
         env: *cached-build-env
@@ -397,6 +446,8 @@ jobs:
           # The tests exercise source-built bridge and runtime targets on every run.
           cmake --preset macos-arm64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$STAGE1_OBJECTS" -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
+            "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$RUNTIME_CORE_DIR" \
+            "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$RUNTIME_CORE_PRODUCER" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset macos-arm64-release
 
@@ -405,6 +456,8 @@ jobs:
       - *save-stage1-objects
       - *stage-stage1-harness
       - *save-stage1-harness
+      - *stage-runtime-core
+      - *save-runtime-core
       - *prune-cas
       - *save-cas
 
@@ -474,11 +527,13 @@ jobs:
           "SCCACHE_CACHE_SIZE=512M" >> $env:GITHUB_ENV
       - *cache-stage1-objects
       - *cache-stage1-harness
+      - *cache-runtime-core
       - *cache-cas
       - *restore-stage1-objects
       - *restore-stage1-harness
       - *setup-build-bootstrap
       - *prepare-native-kova
+      - *restore-runtime-core
       - name: Configure and build
         env: *cached-build-env
         run: |
@@ -487,6 +542,8 @@ jobs:
           # Prefer the vcpkg zstd config, which exports zstd::libzstd_static.
           cmake --preset windows-x64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON `
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$env:STAGE1_OBJECTS" `
+            "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$env:RUNTIME_CORE_DIR" `
+            "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$env:RUNTIME_CORE_PRODUCER" `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
             "-DKOVA_PREBUILT_COMPILER=$env:PREBUILT_KOVA" `
@@ -507,6 +564,8 @@ jobs:
       - *save-stage1-objects
       - *stage-stage1-harness
       - *save-stage1-harness
+      - *stage-runtime-core
+      - *save-runtime-core
       - *prune-cas
       - *save-cas
 

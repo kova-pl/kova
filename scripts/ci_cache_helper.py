@@ -12,7 +12,9 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
+import time
 from typing import Iterable
 
 
@@ -29,7 +31,9 @@ STAGE1_OBJECTS = {
     "stage1-objects": ("stage1-bin/kova.o", "scalar-diagnostics/keelc-stage2.a"),
     "stage1-harness": ("stage1-test-harness/stage1-tests.a",),
 }
-LAYERS = ("compiler", "runtime", "bridge", *STAGE1_OBJECTS)
+RUNTIME_CORE_FILES = ("libkova_rt_core.a", "kova_rt_core.inputs")
+EXACT_ARTIFACTS = {**STAGE1_OBJECTS, "runtime-core": RUNTIME_CORE_FILES}
+LAYERS = ("compiler", "runtime", "bridge", *EXACT_ARTIFACTS)
 HARNESS_INPUTS = (
     "tests/stage_stage1_test_harness.py",
     "tests/stage1_conformance/stage1_test_harness.keel",
@@ -37,6 +41,11 @@ HARNESS_INPUTS = (
     "tests/stage1_conformance/diag_type_name_stdin_test.keel",
     "tests/migrated_l3/cgu_codegen_probe.keel",
 )
+STAGE1_ENTRY = "stage1/keelc_s1.keel"
+SOURCE_EXTENSIONS = (".keel", ".bmeta", ".kova")
+IMPORT_PATH = re.compile(r"\bimport\s+([a-zA-Z_]\w*(?:\s*\.\s*[a-zA-Z_]\w*)*)")
+SOURCE_TRIVIA = re.compile(r"""//[^\r\n]*|/\*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'""")
+COMMENT_DELIMITER = re.compile(r"/\*|\*/")
 OS_VALUES = ("linux", "macos", "windows")
 ARCH_VALUES = ("x86_64", "aarch64")
 
@@ -216,6 +225,124 @@ def native_bridge_key(root: Path) -> str:
     return digest.hexdigest()
 
 
+def import_candidates(
+    directory: Path, entry_dir: Path, name: str, *, legacy: bool, staged: bool,
+) -> Iterable[Path]:
+    """List checkout paths in Stage-1 loader order for a standalone build."""
+    parts = name.split(".")
+    namespace, leaf = parts[0], parts[-1]
+    relative = Path(*parts)
+    if name == "std":
+        return
+    for extension in SOURCE_EXTENSIONS:
+        flat = relative.with_suffix(extension)
+        nested = relative / (leaf + extension)
+        if namespace == "std" or (namespace == "rt" and not legacy):
+            yield nested
+            yield flat
+        elif namespace == "x" and len(parts) > 1:
+            for suffix in (nested, flat):
+                # A staged harness uses the distribution first. For the in-tree
+                # compiler these paths are searched from the importer upwards.
+                if staged:
+                    yield suffix
+                yield from (parent / suffix for parent in (directory, *directory.parents))
+        else:
+            if not legacy and namespace == "stage1" and len(parts) > 1 and extension == ".keel":
+                yield flat
+            yield directory / flat
+            yield entry_dir / flat
+            yield entry_dir / (leaf + extension)
+            yield directory / nested
+            yield entry_dir / nested
+            if name == "mem.mem" and extension == ".keel":
+                yield Path("std/mem/mem.keel")
+                yield Path("std/mem.keel")
+
+
+def without_source_trivia(source: str) -> str:
+    pieces = []
+    end = 0
+    while match := SOURCE_TRIVIA.search(source, end):
+        pieces.append(source[end:match.start()])
+        end = match.end()
+        if match.group() == "/*":
+            depth = 1
+            for delimiter in COMMENT_DELIMITER.finditer(source, end):
+                depth += 1 if delimiter.group() == "/*" else -1
+                if depth == 0:
+                    end = delimiter.end()
+                    break
+            else:
+                end = len(source)
+        pieces.append(" ")
+    pieces.append(source[end:])
+    return "".join(pieces)
+
+
+def stage1_import_hash(
+    root: Path, entry: Path, fixtures: Iterable[str] = (), *, legacy: bool = False,
+) -> str:
+    # The harness copies fixtures over stage1/ before invoking the loader.
+    overlay = {entry.parent / Path(name).name: Path(name) for name in fixtures}
+    candidate_files = {}
+    loaded = {}
+    implicit = set()
+
+    def resolve(directory: Path, name: str) -> Path | None:
+        for candidate in import_candidates(directory, entry.parent, name, legacy=legacy, staged=bool(overlay)):
+            source = overlay.get(candidate, candidate)
+            if candidate not in candidate_files:
+                candidate_files[candidate] = (root / source).is_file()
+            if candidate_files[candidate]:
+                return candidate
+        return None
+
+    def load(module: Path, *, prelude: bool = False) -> None:
+        if module in loaded:
+            return
+        source = overlay.get(module, module)
+        path = regular_file(root / source, "Stage-1 import")
+        data = path.read_bytes()
+        loaded[module] = hashlib.sha256(data).hexdigest()
+        if module.suffix == ".bmeta":
+            companion = path.with_suffix(".comptime")
+            if companion.is_file():
+                loaded[module.with_suffix(".comptime")] = sha256_file(companion)
+            return
+        if prelude:
+            return
+        code = without_source_trivia(data.decode("utf-8"))
+        for match in IMPORT_PATH.finditer(code):
+            name = re.sub(r"\s+", "", match[1])
+            dependency = resolve(module.parent, name)
+            if dependency is not None:
+                load(dependency)
+        if re.search(r"(?<![\w.])eprintln\s*\(", code) and not re.search(r"\bfn\s+eprintln\s*\(", code):
+            implicit.add("std.io")
+        for derive in re.findall(r"@derive\s*\(([^()]*)\)", code):
+            recipes = {recipe.strip() for recipe in derive.split(",")}
+            if "Json" in recipes:
+                implicit.add("std.json")
+            if recipes & {"Debug", "Display"}:
+                implicit.add("std.fmt")
+
+    load(entry)
+    for name in ("std.io", "std.json", "std.fmt"):
+        if name in implicit:
+            module = resolve(entry.parent, name)
+            if module is not None:
+                load(module, prelude=name == "std.io")
+
+    # Only names the resolver could select need a presence check. A new
+    # higher-priority file changes this list even when its bytes are identical.
+    fingerprint = [
+        sorted((path.as_posix(), present) for path, present in candidate_files.items()),
+        sorted((path.as_posix(), digest) for path, digest in loaded.items()),
+    ]
+    return hashlib.sha256(json.dumps(fingerprint, separators=(",", ":")).encode()).hexdigest()
+
+
 def compute_keys(root: Path, os_name: str, arch: str, build_type: str) -> dict:
     if os_name not in OS_VALUES:
         raise CacheError(f"unsupported --os value: {os_name}")
@@ -260,18 +387,30 @@ def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
     digest = artifact["sha256"]
     platform = f'{keys["os"]}-{keys["arch"]}-{keys["build_type"]}'
     host = hashlib.sha256(f"{digest}\n{toolchain}\n".encode()).hexdigest()[:24]
-    # The compiler links some bundled Kova modules into its own image.
-    # Track those language trees, independently of the C runtime archives.
-    bundled = tree_hash(root, ("std", "rt", "x"), (),
-                        suffixes=(".keel", ".kova", ".bmeta", ".comptime", "keel.mod", "mod.kova"))
-    compiler = hashlib.sha256(f'{keys["compiler_cache_key"]}\n{bundled}\n'.encode()).hexdigest()[:24]
-    harness = tree_hash(root, (), HARNESS_INPUTS)[:24]
+    entry = Path(STAGE1_ENTRY)
+    sources = stage1_import_hash(root, entry)
+    # kova.o is produced by the pinned SDK and keelc-stage2.a by the compiler
+    # from this checkout. v0.4.3 treated rt.* and stage1.* as relative imports.
+    stage0_version = lock["stage0_version"].removeprefix("v")
+    bootstrap_sources = stage1_import_hash(root, entry, legacy=True) if stage0_version == "0.4.3" else sources
+    compiler = hashlib.sha256(
+        f'{keys["native_bridge_key"]}\n{sources}\n{bootstrap_sources}\n'.encode()
+    ).hexdigest()[:24]
+    staging, harness_entry, *fixtures = HARNESS_INPUTS
+    harness_sources = stage1_import_hash(
+        root, Path("stage1") / Path(harness_entry).name, (harness_entry, *fixtures),
+    )
+    harness = hashlib.sha256(
+        f"{tree_hash(root, (), (staging,))}\n{harness_sources}\n".encode()
+    ).hexdigest()[:24]
+    runtime_core = tree_hash(root, ("rt",), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
     return {
-        "stage0_version": lock["stage0_version"].removeprefix("v"),
+        "stage0_version": stage0_version,
         "stage0_digest": digest,
-        "stage1_objects_action_key": f"kova-stage1-objects-v1-{platform}-{host}-{compiler}",
-        "stage1_harness_action_key": f"kova-stage1-harness-v1-{platform}-{host}-{compiler}-{harness}",
+        "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{compiler}",
+        "stage1_harness_action_key": f"kova-stage1-harness-v2-{platform}-{host}-{compiler}-{harness}",
+        "runtime_core_action_key": f"kova-runtime-core-v1-{platform}-{host}-{compiler}-{runtime_core[:24]}",
         "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
         "stage1_cas_restore_prefix": cas_prefix,
     }
@@ -330,10 +469,10 @@ def executable_artifact(relative: str, source: Path) -> bool:
 
 
 def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str, Path]]:
-    if layer in STAGE1_OBJECTS:
+    if layer in EXACT_ARTIFACTS:
         return [
-            (Path(relative).name, exact_artifact(build_dir, relative, "Stage-1 object", required=True))
-            for relative in STAGE1_OBJECTS[layer]
+            (Path(relative).name, exact_artifact(build_dir, relative, f"{layer} artifact", required=True))
+            for relative in EXACT_ARTIFACTS[layer]
         ]
 
     if layer == "compiler":
@@ -620,8 +759,8 @@ def expected_files(layer: str, files: dict[str, dict]) -> None:
         if relative not in files:
             raise CacheError(f"cache manifest is missing required file {relative}")
 
-    if layer in STAGE1_OBJECTS:
-        expected = {Path(relative).name for relative in STAGE1_OBJECTS[layer]}
+    if layer in EXACT_ARTIFACTS:
+        expected = {Path(relative).name for relative in EXACT_ARTIFACTS[layer]}
         for relative in expected:
             require(relative)
     elif layer == "bridge":
@@ -753,6 +892,8 @@ def restore_layer(
     destination_root = dest_dir.absolute()
     if layer in STAGE1_OBJECTS:
         return {"stage1_objects_dir": destination_root.as_posix()}
+    if layer == "runtime-core":
+        return {"runtime_core_dir": destination_root.as_posix()}
     if layer == "bridge":
         library = next(
             relative for relative in manifest["files"] if Path(relative).name != BACKEND_FILE
@@ -869,6 +1010,89 @@ def command_restore(args: argparse.Namespace) -> int:
     return 0
 
 
+def cache_stats_root(command: list[str]) -> str:
+    for index, argument in enumerate(command[:-1]):
+        if argument == "--global-cache-dir":
+            return command[index + 1]
+    for argument in command:
+        if argument.startswith("--global-cache-dir="):
+            return argument.partition("=")[2]
+    root = os.environ.get("KEEL_CACHE_DIR") or os.environ.get("KEEL_GLOBAL_CACHE_DIR")
+    if root:
+        return root
+    if os.name == "nt":
+        if local := os.environ.get("LOCALAPPDATA"):
+            return str(Path(local) / "keel" / "cache")
+    else:
+        if sys.platform.startswith("linux") and (xdg := os.environ.get("XDG_CACHE_HOME")):
+            return str(Path(xdg) / "keel")
+        if home := os.environ.get("HOME"):
+            return str(Path(home) / ".cache" / "keel")
+    return str(Path(os.environ.get("TMPDIR") or "/tmp") / "keel-cache")
+
+
+def command_cache_stats(args: argparse.Namespace) -> int:
+    command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+    if not command:
+        raise CacheError("cache-stats requires a build command")
+    if os.environ.get("KOVA_CACHE_STATS") != "1":
+        return subprocess.run(command).returncode
+
+    producer = command[0]
+    if Path(producer).stem.startswith("python") and len(command) > 1 and command[1].endswith(".py"):
+        producer = command[1]
+    stats = {
+        "action": args.action,
+        "artifact": args.artifact,
+        "producer": producer,
+        "cache_root": cache_stats_root(command),
+        "frontend_hits": 0,
+        "frontend_misses": 0,
+        "cgu_reused": 0,
+        "cgu_emitted": 0,
+        "link_ms": 0,
+    }
+    start = time.perf_counter_ns()
+    if args.action == "compile":
+        result = subprocess.run([*command, "--timings", "--format=json"], stdout=subprocess.PIPE)
+        timings = None
+        for line in result.stdout.splitlines(keepends=True):
+            if line.startswith(b'{"project_resolve_us":'):
+                timings = json.loads(line)
+            elif result.returncode == 0 and line.startswith(b'{"file":') and (
+                json.loads(line).get("diagnostics") == []
+            ):
+                continue
+            else:
+                sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+        if timings is not None:
+            whole = timings["frontend_whole_hits"]
+            patch = timings["frontend_patch_hits"]
+            enabled = os.environ.get("KEEL_FRONTEND_CACHE", "1") not in ("0", "false", "off")
+            enabled = enabled and os.environ.get("KEEL_NO_CACHE") != "1"
+            # Fall back to one frontend miss when no saved program or patch
+            # supplied KIR. Package counters describe work within a patch.
+            stats.update(
+                frontend_hits=whole + patch + timings["frontend_package_hits"],
+                frontend_misses=timings["frontend_package_misses"] + int(enabled and whole + patch == 0),
+                cgu_reused=timings["cgu_hits"],
+                cgu_emitted=timings["cgu_misses"],
+                link_ms=timings["lld_link_us"] / 1000,
+            )
+        else:
+            # Older bootstrap compilers may not emit a timings record.
+            stats.update(frontend_hits=None, frontend_misses=None, cgu_reused=None,
+                         cgu_emitted=None, link_ms=None)
+    else:
+        result = subprocess.run(command)
+        stats["link_ms"] = round((time.perf_counter_ns() - start) / 1_000_000, 3)
+        stats["prelink_hit"] = args.prelink_hit
+    if result.returncode == 0:
+        print("KOVA_CACHE_STATS " + json.dumps(stats, separators=(",", ":")))
+    return result.returncode
+
+
 def parse_max_mb(value: str) -> int:
     try:
         number = int(value)
@@ -907,6 +1131,12 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument("--build-dir", type=Path)
     restore.add_argument("--github-output", action="store_true")
 
+    stats = subparsers.add_parser("cache-stats", help="run a Stage-1 build action with optional metrics")
+    stats.add_argument("--action", choices=("compile", "link"), required=True)
+    stats.add_argument("--artifact", required=True)
+    stats.add_argument("--prelink-hit", action="store_true")
+    stats.add_argument("argv", nargs=argparse.REMAINDER)
+
     prune = subparsers.add_parser("prune-cas", help="evict least-recently-used CAS files")
     prune.add_argument("--cas-dir", type=Path, required=True)
     prune.add_argument("--max-mb", type=parse_max_mb, default=512)
@@ -919,6 +1149,7 @@ def main(argv: list[str] | None = None) -> int:
         "keys": command_keys,
         "stage": command_stage,
         "restore": command_restore,
+        "cache-stats": command_cache_stats,
         "prune-cas": command_prune,
     }
     return handlers[args.command](args)

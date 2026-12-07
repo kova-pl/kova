@@ -196,13 +196,16 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual((job["env"]["CACHE_OS"], job["env"]["CACHE_ARCH"]),
                                  (os_name, arch))
                 steps = job["steps"]
-                self.assert_cache_layers(steps, ("stage1-objects", "stage1-harness"))
+                self.assert_cache_layers(steps, ("stage1-objects", "stage1-harness", "runtime-core"))
                 build = next(step for step in steps if step.get("name") == "Configure and build")
                 self.assertNotIn("-DKEEL_PREBUILT_LLVM_BRIDGE=", build["run"])
                 self.assertNotIn("-DKEEL_PREBUILT_RUNTIME_DIR=", build["run"])
                 self.assertIn("-DKEEL_CACHE_STAGE1_OBJECTS=ON", build["run"])
                 self.assertIn("-DKEEL_PREBUILT_STAGE1_OBJECTS=", build["run"])
+                self.assertIn("-DKEEL_PREBUILT_RUNTIME_CORE_DIR=", build["run"])
+                self.assertIn("-DKEEL_RUNTIME_CORE_PRODUCER_KEY=", build["run"])
                 self.assertEqual(build["env"]["KEEL_CACHE_DIR"], "")
+                self.assertEqual(build["env"]["KOVA_CACHE_STATS"], "1")
                 if os_name == "linux":
                     self.assertIn("-DKEEL_NATIVE_SANITIZER_TESTS=ON", build["run"])
                     self.assertIn("-DKEEL_LINUX_CI_TEST_SHARDS=ON", build["run"])
