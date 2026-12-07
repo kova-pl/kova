@@ -1347,7 +1347,7 @@ def check_diagnostic(executable, source):
 
 with tempfile.TemporaryDirectory(prefix="keel-scalar-diagnostics-") as directory:
     work = pathlib.Path(directory)
-    environment["KEEL_CACHE_DIR"] = str(work / "cache")
+    environment["TMPDIR"] = directory
     # The String metadata straddles the register/stack boundary. The checked
     # u128 multiplication forces LLVM's O0 GlobalISel to fall back on Darwin.
     abi = work / "string_abi.keel"
@@ -1375,7 +1375,8 @@ fn main() {
 add_test(NAME keelc_scalar_diagnostics COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" "${_keel_public_exe}" "${_keel_scalar_stage2}"
     "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_backend_rsp}")
-set_tests_properties(keelc_scalar_diagnostics PROPERTIES TIMEOUT 90)
+set_tests_properties(keelc_scalar_diagnostics PROPERTIES TIMEOUT 90
+    ENVIRONMENT "${_keel_library_conformance_env}")
 
 add_test(NAME keelc_bc04_provenance COMMAND "${_keel_public_exe}" test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc04_provenance_test.keel")
