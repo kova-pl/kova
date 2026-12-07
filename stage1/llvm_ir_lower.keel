@@ -1445,7 +1445,7 @@ fn lil_c_type(m: LilLowerer, ty: String) -> Result[String, String] {
         if info.kind != "STRUCT_C" { return Err("foreign record lacks repr(c): " + ty) }
         return lil_type(m, ty)
     }
-    if ty == "$lil.path_view" && lil_indirect_path_view(m) { return Ok("ptr") }
+    if ty == "$lil.path_view" && lil_win64_c_abi(m) { return Ok("ptr") }
     if str_starts_with(ty, "enum:") || str_starts_with(ty, "res:") || str_starts_with(ty, "opt:") ||
        str_starts_with(ty, "slice:") || str_starts_with(ty, "closure:") {
         return Err("foreign aggregate ABI requires an adapter for " + ty)
@@ -1453,9 +1453,25 @@ fn lil_c_type(m: LilLowerer, ty: String) -> Result[String, String] {
     return lil_type(m, ty)
 }
 
-fn lil_indirect_path_view(m: LilLowerer) -> bool {
+fn lil_win64_c_abi(m: LilLowerer) -> bool {
     let triple = m.options.target.triple
     return str_starts_with(triple, "x86_64-") && contains(triple, "-windows-")
+}
+
+fn lil_win64_indirect_size(size: i64) -> bool {
+    return size > 8 || (size & (size - 1)) != 0
+}
+
+fn lil_foreign_indirect_record(m: LilLowerer, ty: String) -> Result[bool, String] {
+    if !str_starts_with(ty, "struct:") || !lil_win64_c_abi(m) { return Ok(false) }
+    let _llvm = try lil_c_type(m, ty)
+    return Ok(lil_win64_indirect_size((try lil_layout(m, ty, 0)).size))
+}
+
+fn lil_foreign_sret(m: LilLowerer, ty: String) -> Result[String, String] {
+    if !(try lil_foreign_indirect_record(m, ty)) { return Ok("") }
+    let layout = try lil_layout(m, ty, 0)
+    return Ok("ptr sret(" + (try lil_type(m, ty)) + ") align " + i64_text(layout.align))
 }
 
 fn lil_c_attr(m: LilLowerer, ty: String) -> String {
@@ -1472,6 +1488,7 @@ fn lil_c_attr(m: LilLowerer, ty: String) -> String {
 }
 
 fn lil_c_ret(m: LilLowerer, ty: String) -> Result[String, String] {
+    if try lil_foreign_indirect_record(m, ty) { return Ok("void") }
     let attr = lil_c_attr(m, ty)
     return Ok((if attr == "" { "" } else { attr + " " }) + (try lil_c_type(m, ty)))
 }
@@ -1532,13 +1549,20 @@ fn lil_foreign_argument(b: LilBody, f: LilFunction, index: i64, value: LilValue)
         let length = try lil_extract(b, value, "usize", "1")
         let partial = try lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" }, address, "0")
         let span = try lil_insert(b, partial, length, "1")
-        if lil_indirect_path_view(b.module) {
+        if lil_win64_c_abi(b.module) {
             // Win64 passes the C path span through a caller-owned, aligned slot.
             let slot = lil_raw_alloca(b, try lil_type(b.module, ty), 16)
             try lil_store(b, LilPlace { ty: ty, ptr: slot, alignment: 16 }, span)
             return Ok(LilValue { ty: "ptr:void", ir: slot })
         }
         return Ok(span)
+    }
+    if try lil_foreign_indirect_record(b.module, ty) {
+        // Win64 passes a pointer to a caller-owned, 16-byte-aligned copy.
+        let alignment = lil_max(16, lil_alignment(b.module, ty))
+        let slot = lil_raw_alloca(b, try lil_type(b.module, ty), alignment)
+        try lil_store(b, LilPlace { ty: ty, ptr: slot, alignment: alignment }, value)
+        return Ok(LilValue { ty: "ptr:void", ir: slot })
     }
     return lil_cast(b, value, ty)
 }
@@ -1624,6 +1648,9 @@ fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, Stri
     }
     let arguments = Vec[String].new()
     defer arguments.destroy()
+    let sret = if f.foreign { try lil_foreign_sret(m, f.ty) } else { "" }
+    let result: Option[LilPlace] = if sret != "" { Some(try lil_alloca(b, f.ty)) } else { None }
+    if let Some(slot) = result { arguments.push(sret + " " + slot.ptr) }
     let mut p = lil_arg(m, f.header, 2)
     let mut a = lil_arg(m, at, 1)
     let end = lil_next(m, at)
@@ -1698,6 +1725,10 @@ fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, Stri
     }
     let call = (if musttail { "musttail " } else { "" }) + "call " + ty + prototype + " " + lil_symbol(symbol) +
                "(" + lil_join(arguments, ", ") + ")"
+    if let Some(slot) = result {
+        lil_instruction(b, call)
+        return lil_load(b, slot)
+    }
     if f.ty == "void" {
         lil_instruction(b, call)
         return Ok(lil_void())
@@ -1722,7 +1753,8 @@ fn lil_signature(m: LilLowerer, f: LilFunction, names: bool, attrs: bool) -> Res
         let param = try lil_parameter(m, at, f.foreign || f.imported)
         let ty = if f.foreign {
             let abi_ty = lil_foreign_type(m, f, arguments.len(), param.ty)
-            if attrs { try lil_c_param(m, abi_ty) } else { try lil_c_type(m, abi_ty) }
+            if try lil_foreign_indirect_record(m, abi_ty) { "ptr" }
+            else if attrs { try lil_c_param(m, abi_ty) } else { try lil_c_type(m, abi_ty) }
         } else if (arguments.is_empty() && f.borrowed) || lil_legacy_trap_parameter(f, arguments.len()) { "ptr" }
         else {
             let byval = try lil_wasm_byval(m, param.ty)
@@ -1733,7 +1765,11 @@ fn lil_signature(m: LilLowerer, f: LilFunction, names: bool, attrs: bool) -> Res
         arguments.push(ty + nonnull + name)
         at = param.next
     }
-    return Ok(lil_join(arguments, ", "))
+    let sret = if f.foreign { try lil_foreign_sret(m, f.ty) } else { "" }
+    let prefix = if sret == "" { "" } else {
+        (if attrs { sret } else { "ptr" }) + (if arguments.is_empty() { "" } else { ", " })
+    }
+    return Ok(prefix + lil_join(arguments, ", "))
 }
 
 fn lil_operand(b: LilBody, at: i64, index: i64) -> Result[LilValue, String] {
@@ -4452,7 +4488,7 @@ fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: Vec[i64], pieces: Ve
     }
     if layout.size == 0 { return Ok(abi) }
     if windows && !arm {
-        if layout.size > 8 || (layout.size & (layout.size - 1)) != 0 {
+        if lil_win64_indirect_size(layout.size) {
             return Ok(lil_c_abi_indirect(layout, pieces, regs, result, sysv, wasm))
         }
         pieces.push(LilAbiPiece { llvm: "i" + i64_text(layout.size * 8), offset: 0, size: layout.size })

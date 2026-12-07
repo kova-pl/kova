@@ -1,0 +1,33 @@
+package keelc_stage1
+
+import llvm_ir_lower
+import std.mem.{ArenaMgr}
+import std.text.{contains}
+
+@test("managed reference allocation and validation use the Win64 C ABI")
+fn managed_ref_abi() {
+    let arena = ArenaMgr.create(67108864)
+    defer arena.destroy()
+    with (mem: arena) {
+        let kir = "KIR 2\n" +
+            "STRUCT_C ManagedRef address:usize generation:u64\n" +
+            "EXT keel_chunk_mgr_alloc struct:ManagedRef usize usize\n" +
+            "EXT keel_chunk_validate bool struct:ManagedRef\n" +
+            "FN check_ref bool manager:usize\n" +
+            "LET ref struct:ManagedRef (call keel_chunk_mgr_alloc (var manager) (scalar usize 32))\n" +
+            "RET (call keel_chunk_validate (var ref))\n" +
+            "ENDFN\n"
+        let lowered = lil_lower_module_to_ll(kir, LilLowerOptions { target: LilTarget {
+            kind: 1, triple: "x86_64-pc-windows-msvc",
+            data_layout: "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+        }, entry: false, line_tables: false, optimized: false, split_dwarf_name: "" })
+        assert_msg(lowered.diagnostic == "", lowered.diagnostic)
+        let sret = "void @\"keel_chunk_mgr_alloc\"(ptr sret(%\"struct.ManagedRef\") align 8"
+        for expected in ["declare " + sret + ", i64, i64)", "call " + sret + " %",
+            "alloca %\"struct.ManagedRef\", align 16",
+            "declare zeroext i1 @\"keel_chunk_validate\"(ptr)",
+            "call zeroext i1 @\"keel_chunk_validate\"(ptr %"] {
+            assert_msg(contains(lowered.ll, expected), "missing " + expected + "\n" + lowered.ll)
+        }
+    }
+}
