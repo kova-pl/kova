@@ -5,6 +5,28 @@ set(KOVA_BOOTSTRAP "" CACHE FILEPATH
 set(KEEL_BOOTSTRAP_BACKEND_RSP "" CACHE FILEPATH
     "Prebuilt backend linker response file for a compiler-only build with KOVA_BOOTSTRAP")
 
+option(KOVA_STATIC_TOOLCHAIN
+    "Build static/self-contained host compiler binaries (Linux musl -static, macOS 13.0 static archives, Windows /MT)"
+    OFF)
+option(KOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC "Use an explicitly selected static bootstrap compiler" OFF)
+set(KOVA_MUSL_SYSROOT "" CACHE PATH
+    "Path to the musl sysroot prefix used when KOVA_STATIC_TOOLCHAIN=ON on Linux")
+if(KOVA_STATIC_TOOLCHAIN)
+    if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
+        set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS deployment target" FORCE)
+    endif()
+    if(CMAKE_HOST_WIN32 AND NOT CMAKE_MSVC_RUNTIME_LIBRARY)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded" CACHE STRING "MSVC runtime library" FORCE)
+    endif()
+    if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT KOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC)
+        set(KOVA_BOOTSTRAP "")
+        set(KOVA_PREBUILT_COMPILER "")
+        set(KEEL_PREBUILT_STAGE1_COMPILER "")
+        set(KEEL_BOOTSTRAP_FROM_SEED ON CACHE BOOL
+            "Bootstrap Stage-1 from bootstrap/stage1_seed.bc via the LLVM bridge" FORCE)
+    endif()
+endif()
+
 set(KOVA_PREBUILT_COMPILER "" CACHE FILEPATH "Optional prebuilt Stage-1 Kova compiler")
 set(KEEL_PREBUILT_LLVM_BRIDGE "" CACHE FILEPATH
     "Optional host bridge archive with multicall worker support")
@@ -42,6 +64,33 @@ option(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST "Run the full cold-seed bootstrap depende
 option(KEEL_LLVM_RELEASE
     "Require static LLVM and LLD with only the host and WebAssembly target families for Release builds"
     OFF)
+if(KOVA_STATIC_TOOLCHAIN)
+    set(KEEL_LINK_LLVM_DYLIB OFF CACHE BOOL "" FORCE)
+    if(WIN32 AND NOT CMAKE_MSVC_RUNTIME_LIBRARY MATCHES "^MultiThreaded(Debug)?$")
+        message(FATAL_ERROR "KOVA_STATIC_TOOLCHAIN requires CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded (/MT)")
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+            set(_keel_musl_triple "aarch64-unknown-linux-musl")
+        else()
+            set(_keel_musl_triple "x86_64-unknown-linux-musl")
+        endif()
+        if(KOVA_MUSL_SYSROOT)
+            if(NOT EXISTS "${KOVA_MUSL_SYSROOT}/lib/libc.a" OR NOT EXISTS "${KOVA_MUSL_SYSROOT}/lib/crt1.o")
+                message(FATAL_ERROR "KOVA_MUSL_SYSROOT=${KOVA_MUSL_SYSROOT} is missing lib/libc.a or lib/crt1.o")
+            endif()
+            add_compile_options("--target=${_keel_musl_triple}" "--sysroot=${KOVA_MUSL_SYSROOT}")
+            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>
+                $<$<COMPILE_LANGUAGE:CXX>:-isystem>
+                $<$<COMPILE_LANGUAGE:CXX>:${KOVA_MUSL_SYSROOT}/include/c++/v1>
+                $<$<COMPILE_LANGUAGE:CXX>:-D_LIBCPP_HAS_MUSL_LIBC=1>)
+            add_link_options("--target=${_keel_musl_triple}" "--sysroot=${KOVA_MUSL_SYSROOT}")
+        else()
+            message(FATAL_ERROR "KOVA_STATIC_TOOLCHAIN requires KOVA_MUSL_SYSROOT on Linux")
+        endif()
+        add_link_options(-fuse-ld=lld --rtlib=compiler-rt -static -Wl,-z,stack-size=8388608)
+    endif()
+endif()
 
 get_property(_keel_llvm_targets_help CACHE KEEL_LLVM_TARGETS PROPERTY HELPSTRING)
 if(_keel_llvm_targets_help STREQUAL "Release LLVM target families")
@@ -147,6 +196,10 @@ else()
     )
 endif()
 
+if(KOVA_STATIC_TOOLCHAIN AND UNIX)
+    set(ZLIB_USE_STATIC_LIBS ON)
+    list(PREPEND CMAKE_PREFIX_PATH "$ENV{LLVM_ROOT}")
+endif()
 find_package(LLVM REQUIRED CONFIG HINTS ${_keel_llvm_hints})
 if(LLVM_VERSION_MAJOR LESS 23)
     message(FATAL_ERROR "LLVM 23+ is required, found ${LLVM_PACKAGE_VERSION}")
@@ -179,6 +232,16 @@ if(TARGET lldCommon)
     endif()
 endif()
 
+if(KOVA_STATIC_TOOLCHAIN AND APPLE)
+    list(GET LLVM_LIBRARY_DIRS 0 _keel_static_llvm_libdir)
+    get_filename_component(_keel_static_llvm_prefix "${_keel_static_llvm_libdir}" DIRECTORY)
+    add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>
+        $<$<COMPILE_LANGUAGE:CXX>:-isystem>
+        $<$<COMPILE_LANGUAGE:CXX>:${_keel_static_llvm_prefix}/include/c++/v1>)
+endif()
+if(KOVA_STATIC_TOOLCHAIN AND _keel_lld_is_shared)
+    message(FATAL_ERROR "KOVA_STATIC_TOOLCHAIN forbids shared LLD libraries (${LLD_DIR})")
+endif()
 if(_keel_lld_is_shared)
     message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} (shared) + LLD (${LLD_DIR})")
 else()
@@ -393,7 +456,9 @@ if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
 endif()
 if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86_64)$")
     set(_keel_rt_leaf_flags)
-    if(CMAKE_C_COMPILER_TARGET)
+    if(KOVA_STATIC_TOOLCHAIN AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _keel_musl_triple)
+        list(APPEND _keel_rt_leaf_flags "--target=${_keel_musl_triple}")
+    elseif(CMAKE_C_COMPILER_TARGET)
         list(APPEND _keel_rt_leaf_flags "--target=${CMAKE_C_COMPILER_TARGET}")
     endif()
     if(APPLE)
@@ -670,6 +735,28 @@ function(keel_apply_rpath target)
     endif()
 endfunction()
 
+function(keel_apply_host_link_options target)
+    if(NOT KOVA_STATIC_TOOLCHAIN)
+        keel_apply_rpath(${target})
+    elseif(UNIX)
+        list(GET LLVM_LIBRARY_DIRS 0 libdir)
+        set(archives "${libdir}/libc++.a" "${libdir}/libc++abi.a")
+        if(APPLE)
+            target_link_options(${target} PRIVATE -Wl,-dead_strip -Wl,-stack_size,0x800000)
+        else()
+            list(APPEND archives "${libdir}/libunwind.a")
+            target_link_options(${target} PRIVATE -Wl,--gc-sections)
+        endif()
+        foreach(archive IN LISTS archives)
+            if(NOT EXISTS "${archive}")
+                message(FATAL_ERROR "Static LLVM SDK is missing ${archive}")
+            endif()
+        endforeach()
+        target_link_options(${target} PRIVATE -nostdlib++)
+        target_link_libraries(${target} PRIVATE ${archives})
+    endif()
+endfunction()
+
 endif()
 
 # Stage-1 compiler bootstrap
@@ -735,6 +822,9 @@ if(KEEL_PREBUILT_STAGE1_COMPILER OR (KOVA_PREBUILT_COMPILER AND NOT KEEL_BOOTSTR
     # Use this build's compact and crypto archives alongside the new bridge.
     list(APPEND _keel_stage1_bootstrap_env "KEEL_RT_LIB=$<TARGET_FILE:keel_rt>")
 endif()
+if(KOVA_STATIC_TOOLCHAIN AND KOVA_MUSL_SYSROOT)
+    list(APPEND _keel_stage1_bootstrap_env "KOVA_STATIC_TOOLCHAIN_SYSROOT=${KOVA_MUSL_SYSROOT}/lib")
+endif()
 set(_keel_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-seed-bin")
 set(_keel_seed_exe "${_keel_seed_dir}/keelc-seed${CMAKE_EXECUTABLE_SUFFIX}")
 
@@ -774,7 +864,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         target_link_libraries(keelc-seed-boot PRIVATE keel_rt_obs_stub)
     endif()
     keel_enable_warnings(keelc-seed-boot)
-    keel_apply_rpath(keelc-seed-boot)
+    keel_apply_host_link_options(keelc-seed-boot)
 
     if(KEEL_PREBUILT_STAGE1_COMPILER)
         # gen_backend_rsp.py reads the generated link line. It only needs the
@@ -785,11 +875,20 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     else()
         set(_keel_backend_link_deps keelc-seed-boot)
     endif()
+
+    set(_keel_gen_rsp_static_args "")
+    if(KOVA_STATIC_TOOLCHAIN)
+        list(APPEND _keel_gen_rsp_static_args
+            --static-toolchain
+            "--llvm-lib-dir=${LLVM_LIBRARY_DIRS}"
+            "--musl-sysroot=${KOVA_MUSL_SYSROOT}")
+    endif()
     add_custom_command(
         OUTPUT "${_keel_backend_rsp}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
                 "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_C_COMPILER}"
                 "--msvc-runtime=${_keel_msvc_runtime}"
+                ${_keel_gen_rsp_static_args}
         DEPENDS ${_keel_backend_link_deps} keel_rt_compact keel_crypto_rt keel_rt_wasm scripts/gen_backend_rsp.py
         VERBATIM
         COMMENT "Extracting linker inputs from keelc-seed-boot"
@@ -807,7 +906,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         if(_keel_macos_sdk)
             list(APPEND _keel_seed_link_before -syslibroot "${_keel_macos_sdk}")
         endif()
-        list(APPEND _keel_seed_link_before -dead_strip)
+        list(APPEND _keel_seed_link_before -dead_strip -stack_size 0x800000)
         list(APPEND _keel_seed_link_after -lSystem)
     elseif(WIN32)
         list(APPEND _keel_seed_link_before /subsystem:console /OPT:REF /STACK:33554432)
@@ -821,23 +920,33 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
             "$<${_keel_win_crt_static}:lib>ucrt${_keel_win_crt_suffix}.lib"
             legacy_stdio_definitions.lib kernel32.lib ws2_32.lib)
     else()
-        foreach(_crt IN ITEMS Scrt1.o crti.o crtn.o)
-            execute_process(COMMAND "${CMAKE_C_COMPILER}" "-print-file-name=${_crt}"
-                OUTPUT_VARIABLE "_keel_${_crt}" OUTPUT_STRIP_TRAILING_WHITESPACE
-                COMMAND_ERROR_IS_FATAL ANY)
-            if(NOT EXISTS "${_keel_${_crt}}")
-                message(FATAL_ERROR "Cannot locate ${_crt} for the native seed linker")
-            endif()
-        endforeach()
-        get_filename_component(_keel_seed_crt_dir "${_keel_Scrt1.o}" DIRECTORY)
-        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
-            set(_keel_seed_loader /lib/ld-linux-aarch64.so.1)
+        if(KOVA_STATIC_TOOLCHAIN)
+            set(_keel_seed_crt_dir "${KOVA_MUSL_SYSROOT}/lib")
+            set(_keel_crt1.o "${_keel_seed_crt_dir}/crt1.o")
+            set(_keel_crti.o "${_keel_seed_crt_dir}/crti.o")
+            set(_keel_crtn.o "${_keel_seed_crt_dir}/crtn.o")
+            list(APPEND _keel_seed_link_before -Bstatic --no-dynamic-linker --eh-frame-hdr --gc-sections
+                -z stack-size=8388608 "${_keel_crt1.o}" "${_keel_crti.o}")
+            list(APPEND _keel_seed_link_after "-L${_keel_seed_crt_dir}" -lc "${_keel_crtn.o}")
         else()
-            set(_keel_seed_loader /lib64/ld-linux-x86-64.so.2)
+            foreach(_crt IN ITEMS Scrt1.o crti.o crtn.o)
+                execute_process(COMMAND "${CMAKE_C_COMPILER}" "-print-file-name=${_crt}"
+                    OUTPUT_VARIABLE "_keel_${_crt}" OUTPUT_STRIP_TRAILING_WHITESPACE
+                    COMMAND_ERROR_IS_FATAL ANY)
+                if(NOT EXISTS "${_keel_${_crt}}")
+                    message(FATAL_ERROR "Cannot locate ${_crt} for the native seed linker")
+                endif()
+            endforeach()
+            get_filename_component(_keel_seed_crt_dir "${_keel_Scrt1.o}" DIRECTORY)
+            if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
+                set(_keel_seed_loader /lib/ld-linux-aarch64.so.1)
+            else()
+                set(_keel_seed_loader /lib64/ld-linux-x86-64.so.2)
+            endif()
+            list(APPEND _keel_seed_link_before -pie --eh-frame-hdr --gc-sections
+                -dynamic-linker "${_keel_seed_loader}" "${_keel_Scrt1.o}" "${_keel_crti.o}")
+            list(APPEND _keel_seed_link_after "-L${_keel_seed_crt_dir}" -ldl -lc "${_keel_crtn.o}")
         endif()
-        list(APPEND _keel_seed_link_before -pie --eh-frame-hdr --gc-sections
-            -dynamic-linker "${_keel_seed_loader}" "${_keel_Scrt1.o}" "${_keel_crti.o}")
-        list(APPEND _keel_seed_link_after "-L${_keel_seed_crt_dir}" -ldl -lc "${_keel_crtn.o}")
     endif()
     add_custom_command(
         OUTPUT "${_keel_seed_exe}"
@@ -946,7 +1055,8 @@ if(TARGET keel_llvm_bridge)
     set_target_properties(keelc_llvm_bridge_abi_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
     target_link_libraries(keelc_llvm_bridge_abi_tests PRIVATE keel_llvm_bridge)
     keel_enable_warnings(keelc_llvm_bridge_abi_tests)
-    keel_apply_rpath(keelc_llvm_bridge_abi_tests)
+    keel_apply_host_link_options(keelc_llvm_bridge_abi_tests)
+
     set(_keel_llvm_bridge_test_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm bridge ABI outputs")
     file(MAKE_DIRECTORY "${_keel_llvm_bridge_test_dir}")
     if("WebAssembly" IN_LIST LLVM_TARGETS_TO_BUILD)
@@ -1006,7 +1116,7 @@ int main(int argc, char** argv) {
             target_link_libraries(keel_llvm_bridge_fixture PRIVATE ${_keel_bridge_fixture_libs})
         endif()
         keel_enable_warnings(keel_llvm_bridge_fixture)
-        keel_apply_rpath(keel_llvm_bridge_fixture)
+        keel_apply_host_link_options(keel_llvm_bridge_fixture)
         add_custom_command(OUTPUT "${_keel_bridge_wasm64_bitcode}"
             COMMAND keel_llvm_bridge_fixture "${_keel_bridge_wasm64_ir}" "${_keel_bridge_wasm64_bitcode}"
             DEPENDS keel_llvm_bridge_fixture "${_keel_bridge_wasm64_ir}"
@@ -1640,7 +1750,7 @@ int main(int argc, char** argv) {
         llvm_map_components_to_libnames(_keel_l3_llvm_libs irreader passes)
         target_link_libraries(keel_l3_llvm_probe PRIVATE ${_keel_l3_llvm_libs})
     endif()
-    keel_apply_rpath(keel_l3_llvm_probe)
+    keel_apply_host_link_options(keel_l3_llvm_probe)
     foreach(tool IN ITEMS KEEL_L3_LLVM_OPT KEEL_L3_LLVM_AS)
         if(NOT ${tool})
             set(${tool} "$<TARGET_FILE:keel_l3_llvm_probe>")

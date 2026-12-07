@@ -186,6 +186,11 @@ if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     if [[ "$build_type" == "Debug" ]]; then
         OPT_FLAG="--opt=0"
     fi
+    static_tc="$(sed -n 's/^KOVA_STATIC_TOOLCHAIN:BOOL=//p' "$BUILD_DIR/CMakeCache.txt")"
+    musl_root="$(sed -n 's/^KOVA_MUSL_SYSROOT:PATH=//p' "$BUILD_DIR/CMakeCache.txt")"
+    if [[ "$static_tc" == "ON" && -n "$musl_root" && -d "$musl_root/lib" ]]; then
+        export KOVA_STATIC_TOOLCHAIN_SYSROOT="$musl_root/lib"
+    fi
 fi
 
 echo "[2/5] Functional check of public kova"

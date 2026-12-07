@@ -11,6 +11,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 #if defined(__linux__)
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -632,6 +635,69 @@ static void test_link_validation(void)
 #endif
 }
 
+#ifndef _WIN32
+struct small_stack_job {
+    const char *directory;
+    int ok;
+};
+
+static void *small_stack_o3_worker(void *arg)
+{
+    struct small_stack_job *job = (struct small_stack_job *)arg;
+    keel_llvm_bridge_cgu_options opts = native_options();
+    keel_llvm_bridge_error local_err;
+    keel_llvm_bridge_cgu *cgu = NULL;
+    char object[4096];
+    size_t cap = 65536, pos = 0;
+    char *ir = (char *)malloc(cap);
+    int i, n;
+    CHECK(ir != NULL);
+    for (i = 0; i < 160; ++i) {
+        if (i == 0)
+            n = snprintf(ir + pos, cap - pos, "define internal i64 @chain_%d(i64 %%x) { ret i64 %%x }\n", i);
+        else
+            n = snprintf(ir + pos, cap - pos,
+                         "define internal i64 @chain_%d(i64 %%x) { %%a = add i64 %%x, %d\n"
+                         "  %%r = call i64 @chain_%d(i64 %%a)\n  ret i64 %%r }\n",
+                         i, i, i - 1);
+        CHECK(n > 0 && pos + (size_t)n < cap);
+        pos += (size_t)n;
+    }
+    n = snprintf(ir + pos, cap - pos,
+                 "define i32 @main() { %%v = call i64 @chain_159(i64 1)\n"
+                 "  %%t = trunc i64 %%v to i32\n  ret i32 %%t }\n");
+    CHECK(n > 0 && pos + (size_t)n < cap);
+    pos += (size_t)n;
+
+    opts.codegen_opt_level = 3;
+    CHECK(keel_llvm_bridge_cgu_create(&opts, &cgu, &local_err) == KEEL_LLVM_BRIDGE_OK);
+    CHECK(keel_llvm_bridge_cgu_load_ir(cgu, ir, pos, &local_err) == KEEL_LLVM_BRIDGE_OK);
+    CHECK(keel_llvm_bridge_cgu_optimize(cgu, 3, &local_err) == KEEL_LLVM_BRIDGE_OK);
+    make_path(object, sizeof(object), job->directory, "small stack o3.o");
+    CHECK(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &local_err) == KEEL_LLVM_BRIDGE_OK);
+    keel_llvm_bridge_cgu_destroy(cgu);
+    CHECK(remove(object) == 0);
+    free(ir);
+    job->ok = 1;
+    return NULL;
+}
+
+static void test_small_caller_stack_o3_stress(const char *directory)
+{
+    struct small_stack_job job;
+    pthread_attr_t attr;
+    pthread_t th;
+    job.directory = directory;
+    job.ok = 0;
+    CHECK(pthread_attr_init(&attr) == 0);
+    /* Simulate musl's 128 KiB default thread stack on the caller thread. */
+    (void)pthread_attr_setstacksize(&attr, 128u * 1024u);
+    CHECK(pthread_create(&th, &attr, small_stack_o3_worker, &job) == 0);
+    CHECK(pthread_attr_destroy(&attr) == 0);
+    CHECK(pthread_join(th, NULL) == 0 && job.ok == 1);
+}
+#endif
+
 static void test_foreign_targets_and_layout_queries(void)
 {
     const char *foreign_triples[] = {
@@ -763,6 +829,9 @@ int main(int argc, char **argv)
 #ifdef KEEL_LLVM_BRIDGE_TEST_WASM
     test_wasm(argv[1], KEEL_LLVM_BRIDGE_WASM32, argv[2]);
     test_wasm(argv[1], KEEL_LLVM_BRIDGE_WASM64, argv[2]);
+#endif
+#ifndef _WIN32
+    test_small_caller_stack_o3_stress(argv[1]);
 #endif
     test_foreign_targets_and_layout_queries();
     test_link_validation();
