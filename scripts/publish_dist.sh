@@ -3,7 +3,7 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-    echo 'Usage: publish_dist.sh [--check|--check-legacy] [--legacy-bundle] <owner/repo> <stable|preview> <version> <source-commit> <artifact-dir>'
+    echo 'Usage: publish_dist.sh [--check|--check-legacy] [--legacy-bundle] <owner/repo> <stable|preview|nightly> <version> <source-commit> <artifact-dir>'
 }
 
 if [[ ${1-} == -h || ${1-} == --help ]]; then
@@ -18,10 +18,12 @@ kova/kova.exe executable required by setup-kova before writing manifest.json.
 SHA256SUMS.txt has one sorted record per archive:
   <lowercase SHA-256><two ASCII spaces><archive basename><LF>
 
-Stable versions are vX.Y.Z. Preview versions are vX.Y.Z-preview.N. The
-version argument may also use the release/vX.Y.Z tag spelling; it is
-normalized to the semantic vX.Y.Z version and preserves release/vX.Y.Z as
-the manifest tag. Set RELEASE_TAG (or KOVA_RELEASE_TAG/KEEL_RELEASE_TAG) to
+Stable versions are vX.Y.Z. Preview versions are vX.Y.Z-preview.N. Nightly
+versions are vX.Y.Z-nightly.YYYYMMDD. The version argument may also use the
+release/vX.Y.Z tag spelling; it is normalized to the semantic vX.Y.Z version
+and preserves release/vX.Y.Z as the manifest tag. Nightly manifests accept
+the semantic version tag, the dated nightly-YYYYMMDD tag, or the rolling
+nightly tag. Set RELEASE_TAG (or KOVA_RELEASE_TAG/KEEL_RELEASE_TAG) to
 override the exact Git tag explicitly.
 
 The four archive names and canonical Kova target identifiers are:
@@ -35,7 +37,7 @@ manifest.json is UTF-8 JSON with schema_version 1 and these required fields:
   release_tag     exact Git tag, either vX.Y.Z or release/vX.Y.Z
   source_commit   full lowercase Git commit ID
   published_at    UTC timestamp in YYYY-MM-DDTHH:MM:SSZ form
-  channel         "stable" or "preview"
+  channel         "stable", "preview", or "nightly"
   repository      distribution repository in owner/name form
   artifacts       object keyed by the four canonical target identifiers
 
@@ -49,16 +51,21 @@ Pass --check to validate locally and write manifest.json beside the assets.
 with -rc.N or build metadata. Add --legacy-bundle to verify the keel-v*
 archives and write metadata for local legacy installers. Plain publication
 exits 1 after the same local preflight; release.yml uploads the Kova assets.
-Invalid arguments exit 2. Invalid artifacts or metadata exit 1.
+Set MANIFEST_DIST_DIR to write the verified manifest outside the artifact
+directory. --nightly-manifests writes one manifest for the semantic, dated,
+and rolling nightly tags under NIGHTLY_MANIFEST_DIR. Invalid arguments exit 2.
+Invalid artifacts or metadata exit 1.
 EOF
     exit 0
 fi
 
 check_only=0
 legacy_version=0
+nightly_manifests=0
 case "${1-}" in
     --check) check_only=1; shift ;;
     --check-legacy) check_only=1; legacy_version=1; shift ;;
+    --nightly-manifests) check_only=1; nightly_manifests=1; shift ;;
 esac
 branding=kova
 if [[ ${1-} == --legacy-bundle ]]; then
@@ -84,10 +91,13 @@ artifact_dir=$(cd -- "$5" && pwd -P)
 component='(0|[1-9][0-9]*)'
 stable_pattern="v$component\\.$component\\.$component"
 preview_pattern="$stable_pattern-preview\\.[1-9][0-9]*"
+nightly_date='(19|20)[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])'
+nightly_pattern="$stable_pattern-nightly\\.$nightly_date"
 legacy_pattern='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
 case "$channel" in
     stable) version_pattern=$stable_pattern ;;
     preview) version_pattern=$preview_pattern ;;
+    nightly) version_pattern=$nightly_pattern ;;
     *) usage >&2; exit 2 ;;
 esac
 if (( legacy_version )); then
@@ -105,6 +115,10 @@ if (( legacy_version )); then
     esac
 elif [[ ! "$version" =~ ^$version_pattern$ ]]; then
     echo "error: invalid release version: $version" >&2
+    exit 2
+fi
+if (( nightly_manifests )) && [[ "$channel" != nightly ]]; then
+    usage >&2
     exit 2
 fi
 
@@ -125,15 +139,38 @@ if [[ -z "$release_tag" ]]; then
         release_tag=$version
     fi
 fi
-tag_version=${release_tag#release/}
-tag_version=v${tag_version#v}
-if [[ "$tag_version" != "$version" ]]; then
-    echo "error: release tag $release_tag does not identify version $version" >&2
-    exit 1
-fi
-if [[ "$release_tag" != "$version" && "$release_tag" != "release/$version" ]]; then
-    echo "error: release tag must be $version or release/$version" >&2
-    exit 1
+if [[ "$channel" == nightly ]]; then
+    nightly_date=${version##*-nightly.}
+    case "$release_tag" in
+        nightly) ;;
+        nightly-[0-9]*)
+            if [[ ! "$release_tag" =~ ^nightly-([0-9]{8})$ ||
+                  "${BASH_REMATCH[1]}" != "$nightly_date" ]]; then
+                echo "error: dated nightly tag $release_tag does not match version $version" >&2
+                exit 1
+            fi
+            ;;
+        *)
+            tag_version=${release_tag#release/}
+            tag_version=v${tag_version#v}
+            if [[ "$tag_version" != "$version" ||
+                  ( "$release_tag" != "$version" && "$release_tag" != "release/$version" ) ]]; then
+                echo "error: release tag $release_tag does not identify version $version" >&2
+                exit 1
+            fi
+            ;;
+    esac
+else
+    tag_version=${release_tag#release/}
+    tag_version=v${tag_version#v}
+    if [[ "$tag_version" != "$version" ]]; then
+        echo "error: release tag $release_tag does not identify version $version" >&2
+        exit 1
+    fi
+    if [[ "$release_tag" != "$version" && "$release_tag" != "release/$version" ]]; then
+        echo "error: release tag must be $version or release/$version" >&2
+        exit 1
+    fi
 fi
 
 checksums="$artifact_dir/SHA256SUMS.txt"
@@ -475,11 +512,43 @@ with manifest.open("w", encoding="utf-8", newline="\n") as stream:
     stream.write("\n")
 PY
 
+if (( nightly_manifests )); then
+    date_stamp=${NIGHTLY_DATE_STAMP:-${version##*-nightly.}}
+    [[ "$date_stamp" =~ ^[0-9]{8}$ ]] ||
+        { echo "error: NIGHTLY_DATE_STAMP must be YYYYMMDD" >&2; exit 2; }
+    [[ "$version" == *"-nightly.$date_stamp" ]] ||
+        { echo "error: nightly version and date stamp disagree" >&2; exit 2; }
+    nightly_dir=${NIGHTLY_MANIFEST_DIR:-}
+    [[ -d "$nightly_dir" ]] ||
+        { echo "error: nightly manifest destination does not exist: $nightly_dir" >&2; exit 1; }
+    for tag in "$version" "nightly-$date_stamp" nightly; do
+        destination="$nightly_dir/$tag"
+        mkdir -p -- "$destination"
+        ln -- "$artifact_dir/SHA256SUMS.txt" \
+            "$artifact_dir/kova-v${version#v}-"*.tar.gz \
+            "$artifact_dir/kova-v${version#v}-"*.zip "$destination/"
+        RELEASE_TAG="$tag" NIGHTLY_MANIFEST_DIR= MANIFEST_DIST_DIR="$destination" \
+            "${BASH_SOURCE[0]}" --check "$repository" nightly "$version" \
+            "$source_commit" "$destination"
+        rm -f -- "$destination/SHA256SUMS.txt" \
+            "$destination/kova-v${version#v}-"*.tar.gz \
+            "$destination/kova-v${version#v}-"*.zip
+    done
+    exit 0
+fi
+
 if (( ! check_only )); then
     echo 'error: public distribution publishing is not implemented; release.yml uploads the verified bundle' >&2
     exit 1
 fi
 
-mv -- "$manifest_tmp" "$artifact_dir/manifest.json"
+if [[ -n "${MANIFEST_DIST_DIR:-}" ]]; then
+    [[ -d "$MANIFEST_DIST_DIR" ]] ||
+        { echo "error: manifest destination does not exist: $MANIFEST_DIST_DIR" >&2; exit 1; }
+    mv -- "$manifest_tmp" "$MANIFEST_DIST_DIR/manifest.json"
+else
+    mv -- "$manifest_tmp" "$artifact_dir/manifest.json"
+fi
 trap - EXIT
-printf 'Verified local release bundle: %s\n' "$artifact_dir/manifest.json"
+printf 'Verified local release bundle: %s\n' \
+    "${MANIFEST_DIST_DIR:-$artifact_dir}/manifest.json"
