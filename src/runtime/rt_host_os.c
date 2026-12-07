@@ -332,8 +332,11 @@ int64_t keel_rt_host_dir_open(const char *path) {
         free(wide);
         return 0;
     }
-    wcscpy(pattern + size, (size && (pattern[size - 1] == L'/' || pattern[size - 1] == L'\\'))
-                            ? L"*" : L"\\*");
+    if (size && (pattern[size - 1] == L'/' || pattern[size - 1] == L'\\')) {
+        memcpy(pattern + size, L"*", sizeof(L"*"));
+    } else {
+        memcpy(pattern + size, L"\\*", sizeof(L"\\*"));
+    }
     host_dir_t *dir = malloc(sizeof(*dir));
     if (dir) {
         dir->search = FindFirstFileW(pattern, &dir->entry);
