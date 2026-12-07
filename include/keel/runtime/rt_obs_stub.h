@@ -370,7 +370,7 @@ typedef enum {
 /* POSIX reserves the full ring budget at init with untouched anonymous pages,
  * so lease admission performs no malloc/mmap; reclaimed pages are released
  * with madvise. Other platforms allocate rings lazily at admission. Each
- * worker index has one owner. Serialize control calls (request, read_ring,
+ * worker index has one owner. Serialize control calls (request,
  * health, listen, serve_once) on one control thread. Destroy only after all
  * control and worker calls have stopped. */
 keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config);
@@ -382,17 +382,6 @@ keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker_id,
 /* Supply an independent deployment pressure sample each health window.
  * Exhausted worker slices add to the sample. Socket requests cannot supply it. */
 keel_obs_breaker_state_t keel_obs_health(keel_obs_stub_t *stub, uint32_t pressure);
-
-/* Local control-thread read using the authenticated poll arguments. On OK,
- * consumes count records starting at oldest_readable_seq from the shared worker
- * ring. The next unread sequence is oldest_readable_seq + count. The snapshot
- * bounds this page even if more records arrive. Drops are reported independently
- * of the page state. Each attempt and each record returned costs one page unit.
- * An empty window is DONE if the attempt could be charged. With no units for an
- * attempt, returns OK with the window, zero records and BUDGET_EXHAUSTED.
- * On request errors the output is untouched. */
-keel_obs_status_t keel_obs_read_ring(keel_obs_stub_t *stub, const keel_obs_poll_req_t *req,
-                                     keel_obs_read_page_t *page);
 
 /* Request and response payloads share a buffer. Wire flags and request status
  * are zero except for the opt-in lease admission flags. GET_MANIFEST takes no payload. OVERVIEW takes auth. OPEN_LEASE

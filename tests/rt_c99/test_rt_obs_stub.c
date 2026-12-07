@@ -1636,6 +1636,25 @@ static void stop_signals_set_sticky_flag(void) {
 }
 #endif
 
+static keel_obs_status_t request_ring_window(keel_obs_stub_t *stub, keel_obs_poll_req_t args,
+                                              keel_obs_read_page_t *page) {
+    request_t request = {.len = sizeof(args), .op = KEEL_OBS_OP_POLL_RING};
+    request.body.poll = args;
+    const uint32_t mode = KEEL_OBS_POLL_WINDOW;
+    memcpy(request.body.evidence + request.len, &mode, sizeof(mode));
+    request.len += sizeof(mode);
+    keel_obs_status_t status = call_request(stub, &request);
+    if (status == KEEL_OBS_OK) {
+        CHECK(request.len >= KEEL_OBS_READ_PAGE_WIRE_PREFIX);
+        memcpy(page, request.body.evidence, KEEL_OBS_READ_PAGE_WIRE_PREFIX);
+        CHECK(page->count <= KEEL_OBS_PAGE_MAX);
+        const size_t records = page->count * sizeof(page->records[0]);
+        CHECK(request.len == KEEL_OBS_READ_PAGE_WIRE_PREFIX + records);
+        memcpy(page->records, request.body.evidence + KEEL_OBS_READ_PAGE_WIRE_PREFIX, records);
+    }
+    return status;
+}
+
 static void windowed_ring(void) {
     test_clock_t clock = {.now = 1000};
     keel_obs_config_t cfg = config_for(&clock);
@@ -1648,36 +1667,28 @@ static void windowed_ring(void) {
         CHECK(keel_obs_emit(stub, 0, task_event(i, 1)) ==
               (i < 4 ? KEEL_OBS_EMIT_RECORDED : KEEL_OBS_EMIT_DROPPED));
 
-    request_t request = poll_request(&cfg, lease.lease_id, 0, 2);
-    keel_obs_poll_req_t args = request.body.poll;
-    const uint32_t mode = KEEL_OBS_POLL_WINDOW;
-    memcpy(request.body.evidence + request.len, &mode, sizeof(mode));
-    request.len += sizeof(mode);
-    CHECK(call_request(stub, &request) == KEEL_OBS_OK);
-    CHECK(request.len == KEEL_OBS_READ_PAGE_WIRE_PREFIX + 2 * sizeof(keel_obs_event_rec_t));
+    keel_obs_poll_req_t args = {cfg.auth, lease.lease_id, 0, 2};
     keel_obs_read_page_t page = {0};
-    memcpy(&page, request.body.evidence, KEEL_OBS_READ_PAGE_WIRE_PREFIX);
-    memcpy(page.records, request.body.evidence + KEEL_OBS_READ_PAGE_WIRE_PREFIX,
-           2 * sizeof(page.records[0]));
+    CHECK(request_ring_window(stub, args, &page) == KEEL_OBS_OK);
     CHECK(page.count == 2 && page.records[0].entity_id == 0 && page.records[1].entity_id == 1);
     CHECK(page.window.oldest_readable_seq == 0 && page.window.write_high_water_seq == 4);
     CHECK(page.window.dropped == 2 && page.window.state == KEEL_OBS_READ_MORE);
 
     CHECK(keel_obs_emit(stub, 0, task_event(6, 1)) == KEEL_OBS_EMIT_RECORDED);
-    CHECK(keel_obs_read_ring(stub, &args, &page) == KEEL_OBS_OK);
+    CHECK(request_ring_window(stub, args, &page) == KEEL_OBS_OK);
     CHECK(page.count == 1 && page.records[0].entity_id == 2);
     CHECK(page.window.oldest_readable_seq == 2 && page.window.write_high_water_seq == 5);
     CHECK(page.window.dropped == 2 && page.window.state == KEEL_OBS_READ_BUDGET_EXHAUSTED);
-    CHECK(keel_obs_read_ring(stub, &args, &page) == KEEL_OBS_OK);
+    CHECK(request_ring_window(stub, args, &page) == KEEL_OBS_OK);
     CHECK(page.count == 0 && page.window.oldest_readable_seq == 3);
     CHECK(page.window.state == KEEL_OBS_READ_BUDGET_EXHAUSTED);
 
     args.worker_id = 1;
-    CHECK(keel_obs_read_ring(stub, &args, &page) == KEEL_OBS_OK);
+    CHECK(request_ring_window(stub, args, &page) == KEEL_OBS_OK);
     CHECK(page.count == 0 && page.window.oldest_readable_seq == 0);
     CHECK(page.window.write_high_water_seq == 0 && page.window.state == KEEL_OBS_READ_DONE);
     ++args.lease_id;
-    CHECK(keel_obs_read_ring(stub, &args, &page) == KEEL_OBS_EXPIRED);
+    CHECK(request_ring_window(stub, args, &page) == KEEL_OBS_EXPIRED);
     CHECK(page.window.state == KEEL_OBS_READ_DONE);
     keel_obs_destroy(stub);
 }

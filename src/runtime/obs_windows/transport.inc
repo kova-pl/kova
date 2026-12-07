@@ -329,20 +329,15 @@ static int obs_windows_serve_peer(keel_obs_stub_t *stub, struct obs_windows_tran
         if (!obs_tls_wait(ssl, fd, status, end)) goto done;
     }
     if (!obs_tls_peer(ssl, transport->peer_cn)) goto done;
-    struct { keel_obs_wire_hdr_t header; keel_obs_payload_t body; } frame;
-    keel_obs_wire_hdr_t *hdr = &frame.header;
+    obs_frame_t frame;
+    keel_obs_wire_hdr_t *hdr = &frame.hdr;
     if (!obs_tls_transfer(ssl, fd, hdr, sizeof(*hdr), false, end) ||
-        hdr->magic != KEEL_OBS_WIRE_MAGIC || hdr->version != KEEL_OBS_WIRE_VERSION ||
-        hdr->payload_len > sizeof(frame.body) || hdr->payload_len > KEEL_OBS_WIRE_MAX_PAYLOAD ||
-        hdr->status || (hdr->flags && !(hdr->opcode == KEEL_OBS_OP_OPEN_LEASE &&
-                                      hdr->flags == KEEL_OBS_WIRE_LEASE_ADMISSION)) ||
+        !obs_wire_version_valid(hdr) || !obs_request_fields_valid(hdr) ||
+        hdr->payload_len > sizeof(frame.body) ||
         !obs_tls_transfer(ssl, fd, &frame.body, hdr->payload_len, false, end) ||
         hdr->crc32 != keel_obs_wire_crc32(hdr, &frame.body)) goto done;
-    uint32_t admission = 0;
-    hdr->status = request(stub, hdr->opcode, &frame.body, &hdr->payload_len, &admission);
-    hdr->flags = hdr->flags ? admission : 0;
-    hdr->crc32 = keel_obs_wire_crc32(hdr, &frame.body);
-    if (!obs_tls_transfer(ssl, fd, &frame, sizeof(*hdr) + hdr->payload_len, true, end)) goto done;
+    const size_t reply_size = obs_reply(stub, &frame, true);
+    if (!obs_tls_transfer(ssl, fd, &frame, reply_size, true, end)) goto done;
     /* Complete both close_notify phases within the same connection budget.
      * Closing immediately after the first phase races the peer's TLS shutdown. */
     while (obs_transport_now() < end) {
