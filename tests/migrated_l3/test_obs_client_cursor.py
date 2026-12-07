@@ -278,6 +278,9 @@ class ObsClientCursorTests(unittest.TestCase):
             ([(0, 2, 4, 1, [0, 1])], True, 4, False, [0, 1]),
             ([(0, 3, 0, 2, [0, 1])], False, 0, True, [0, 1]),
             ([(0, 3, 0, 0, [0, 1]), (2, 5, 2, 2, [2])], True, 2, True, [0, 1, 2]),
+            ([(0, 3, 0, 0, [0, 1]), (2, 2, 0, 1, [])], False, 0, True, [0, 1]),
+            ([(0, 3, 2, 0, [0, 1]), (2, 3, 1, 1, [2])], True, 2, True, [0, 1]),
+            ([(0, 1, 0, 2, [])], False, 0, True, []),
         ]
         for pages, gap, drops, incomplete, rows in cases:
             with self.subTest(pages=pages):

@@ -1,6 +1,7 @@
 package keelc_stage1
 
 import obs_agent_stream
+import rt.obs.event_ring.{RingReadCursor, RingReadState, advance_ring_read_cursor}
 import rt.obs.wire.{OBS_WIRE_HEADER_SIZE, OBS_WIRE_MAX_PAYLOAD, ObsStubFrameHeader,
     decode_obs_stub_header, encode_obs_stub_header, obs_stub_frame_crc}
 import std.bytes.{Bytes}
@@ -646,32 +647,29 @@ fn obs_client_cached_slice(client: ObsClient, lease: u64, tag: u64) -> Option[Ob
     return None
 }
 struct ObsRingPage {
-    prefix: i64, count: i64, dropped: u64, oldest: u64, head: u64, state: u64,
+    prefix: i64, count: i64, dropped: u64, state: RingReadState, cursor: RingReadCursor,
 }
-const OBS_RING_MORE: u64 = 0
-const OBS_RING_DONE: u64 = 1
-const OBS_RING_BUDGET_EXHAUSTED: u64 = 2
 const OBS_RING_LIMIT: i64 = 16
 const OBS_RING_MAX_PAGES: i64 = 64
-fn obs_ring_page(payload: Bytes, windowed: bool, worker: u64, next: u64, high_water: u64, dropped: u64) -> Option[ObsRingPage] {
+fn obs_ring_page(payload: Bytes, windowed: bool, worker: u64, cursor: RingReadCursor) -> Option[ObsRingPage] {
     let prefix = if windowed { 28 } else { 8 }
     if payload.len() < prefix { return None }
     let count = builtin.lossy_to[i64](obs_read_le(payload, if windowed { 24 } else { 0 }, 4))
     if count > OBS_RING_LIMIT || payload.len() != prefix + count * 64 { return None }
-    let mut page = ObsRingPage { prefix: prefix, count: count, dropped: obs_read_le(payload, if windowed { 16 } else { 4 }, 4),
-        oldest: 0, head: 0, state: OBS_RING_DONE }
+    let dropped = obs_read_le(payload, if windowed { 16 } else { 4 }, 4)
+    let mut page = ObsRingPage { prefix: prefix, count: count, dropped: dropped, state: RingReadState.Done, cursor: cursor }
     if windowed {
-        page.oldest = obs_read_le(payload, 0, 8)
-        page.head = obs_read_le(payload, 8, 8)
-        page.state = obs_read_le(payload, 20, 4)
-        if page.oldest < next || page.head < high_water || page.head < page.oldest ||
-            page.dropped < dropped || page.state > OBS_RING_BUDGET_EXHAUSTED { return None }
-        let available = page.head - page.oldest
-        let returned = builtin.lossy_to[u64](count)
-        if returned > available ||
-            (page.state == OBS_RING_MORE && (returned == 0 || returned == available)) ||
-            (page.state == OBS_RING_DONE && returned != available) ||
-            (page.state == OBS_RING_BUDGET_EXHAUSTED && returned != 0 && returned == available) { return None }
+        page.state = match obs_read_le(payload, 20, 4) {
+            0 => RingReadState.More,
+            1 => RingReadState.Done,
+            2 => RingReadState.BudgetExhausted,
+            _ => { return None },
+        }
+        let Some(updated) = advance_ring_read_cursor(cursor, obs_read_le(payload, 0, 8), obs_read_le(payload, 8, 8),
+            dropped, builtin.lossy_to[u64](count), page.state) else { return None }
+        page.cursor = updated
+    } else if dropped > cursor.dropped {
+        page.cursor.dropped = dropped
     }
     for i in 0..count { if obs_read_event(payload, prefix + i * 64).worker != worker { return None } }
     return Some(page)
@@ -698,9 +696,7 @@ fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64
     while worker < workers && pages < OBS_RING_MAX_PAGES && !failed {
         let _worker = obs_write_le(args, 72, 4, worker)
         let legacy = args.slice(0, 80) catch { failed = true; break }
-        let mut dropped: u64 = 0
-        let mut next: u64 = 0
-        let mut high_water: u64 = 0
+        let mut cursor = RingReadCursor { next_seq: 0, head: 0, dropped: 0, has_gap: false }
         while pages < OBS_RING_MAX_PAGES {
             pages += 1
             let Some(initial) = obs_client_call(client, 7, if windowed { args } else { legacy }) else { failed = true; break }
@@ -719,21 +715,18 @@ fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64
                 e.event_history_missing = true; payload.destroy(); break
             }
             if windowed && reply.status != OBS_OK { payload.destroy(); failed = true; break }
-            let Some(page) = obs_ring_page(payload, windowed, worker, next, high_water, dropped) else {
+            let Some(page) = obs_ring_page(payload, windowed, worker, cursor) else {
                 payload.destroy(); failed = true; break
             }
             for i in 0..page.count { e.events.push(obs_read_event(payload, page.prefix + i * 64)) }
             payload.destroy()
-            if page.dropped > dropped { dropped = page.dropped }
+            cursor = page.cursor
             accepted = true
             if windowed {
-                e.ring_gap = e.ring_gap || page.oldest > next
-                next = page.oldest + builtin.lossy_to[u64](page.count)
-                high_water = page.head
-                if page.state == OBS_RING_BUDGET_EXHAUSTED || (page.state == OBS_RING_MORE && pages == OBS_RING_MAX_PAGES) {
+                if page.state == RingReadState.BudgetExhausted || (page.state == RingReadState.More && pages == OBS_RING_MAX_PAGES) {
                     e.event_history_missing = true
                 }
-                if page.state != OBS_RING_MORE { break }
+                if page.state != RingReadState.More { break }
             } else if reply.status == OBS_OK || page.count == 0 {
                 if reply.status == OBS_PARTIAL && page.dropped == 0 { e.event_history_missing = true }
                 break
@@ -742,7 +735,8 @@ fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64
             }
         }
         legacy.destroy()
-        e.dropped += dropped
+        e.dropped += cursor.dropped
+        e.ring_gap = e.ring_gap || cursor.has_gap
         worker += 1
     }
     if failed && !accepted { obs_evidence_destroy(e); return None }
