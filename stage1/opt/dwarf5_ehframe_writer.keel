@@ -1,9 +1,10 @@
-//! DWARF32 version 5 line tables, subprograms and stack locals, plus x86-64 ELF CFI.
+//! DWARF32 version 5 line tables, subprograms and stack locals, plus x86-64 and AArch64 ELF CFI.
 
 package stage1.opt.dwarf5_ehframe_writer
 
-import stage1.opt.elf64_direct_writer.{
+import elf64_direct_writer.{
     ElfError, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbol, ELF_ALLOC,
+    R_AARCH64_ABS32, R_AARCH64_ABS64, R_AARCH64_PREL32,
     R_X86_64_32, R_X86_64_64, R_X86_64_PC32, binary_buffer, binary_cstring,
     binary_le, binary_name_valid, binary_patch_le, binary_zeroes, build_elf64_relocatable,
 }
@@ -91,21 +92,24 @@ impl DwarfSections {
     }
 }
 
-fn validate_dwarf(directory: String, file: String, text_size: i64, functions: Vec[DwarfFunction]) -> Result[void, DwarfError] {
+fn validate_dwarf(machine: ElfMachine, directory: String, file: String, text_size: i64, functions: Vec[DwarfFunction]) -> Result[void, DwarfError] {
     if !binary_name_valid(directory) || !binary_name_valid(file) { return Err(DwarfError.InvalidSource) }
     if text_size < 0 { return Err(DwarfError.InvalidFunction) }
+    let arm = machine == ElfMachine.AArch64
+    let prologue_size = if arm { 8 } else { 4 }
+    let minimum_size = if arm { 16 } else { 5 }
     let mut end = 0
     for i in 0..functions.len() {
         let function = functions.index_get(i)
-        // The shared CFI describes push rbp; mov rbp,rsp (4 bytes) followed by a body.
-        if function.offset < end || function.offset > text_size || function.size < 5 ||
+        if function.offset < end || function.offset > text_size || function.size < minimum_size ||
+            (arm && (function.offset % 4 != 0 || function.size % 4 != 0)) ||
             function.size > 2147483647 || function.size > text_size - function.offset ||
             !binary_name_valid(function.name) {
             return Err(DwarfError.InvalidFunction)
         }
         end = function.offset + function.size
         if let Some(restored) = function.frame_restored_at {
-            if restored <= function.offset + 4 || restored >= end { return Err(DwarfError.InvalidFunction) }
+            if restored <= function.offset + prologue_size || restored >= end || (arm && restored % 4 != 0) { return Err(DwarfError.InvalidFunction) }
         }
         let mut previous_pc = function.offset - 1
         for j in 0..function.lines.len() {
@@ -124,9 +128,14 @@ fn validate_dwarf(directory: String, file: String, text_size: i64, functions: Ve
 
 pub fn build_dwarf5_ehframe_sections(directory: String, file: String, text_size: i64,
     functions: Vec[DwarfFunction]) -> Result[DwarfSections, DwarfError] {
-    try validate_dwarf(directory, file, text_size, functions)
+    return build_elf_dwarf5_sections(ElfMachine.X86_64, directory, file, text_size, functions)
+}
+
+pub fn build_elf_dwarf5_sections(machine: ElfMachine, directory: String, file: String, text_size: i64,
+    functions: Vec[DwarfFunction]) -> Result[DwarfSections, DwarfError] {
+    try validate_dwarf(machine, directory, file, text_size, functions)
     let dwarf = DwarfSections { sections: Vec[ElfExtraSection].new() }
-    encode_dwarf(dwarf, directory, file, text_size, functions) catch error {
+    encode_dwarf(dwarf, machine, directory, file, text_size, functions) catch error {
         dwarf.destroy()
         return Err(DwarfError.Object(error))
     }
@@ -197,20 +206,23 @@ fn encode_abbrev(out: ByteBuffer) -> Result[void, ElfError] {
     return Ok(void)
 }
 
-fn encode_info(info: ElfExtraSection, directory: String, file: String, text_size: i64,
+fn encode_info(info: ElfExtraSection, machine: ElfMachine, directory: String, file: String, text_size: i64,
     functions: Vec[DwarfFunction]) -> Result[void, ElfError] {
     let out = info.data
+    let arm = machine == ElfMachine.AArch64
+    let abs32 = if arm { R_AARCH64_ABS32 } else { R_X86_64_32 }
+    let abs64 = if arm { R_AARCH64_ABS64 } else { R_X86_64_64 }
     try binary_zeroes(out, 4)
     try binary_le(out, 5, 2)
     try binary_le(out, 1, 1) // DW_UT_compile.
     try binary_le(out, 8, 1) // Address size.
-    try relocated_field(info, 4, ".debug_abbrev", R_X86_64_32, 0)
+    try relocated_field(info, 4, ".debug_abbrev", abs32, 0)
 
     try binary_le(out, 1, 1)
     try binary_cstring(out, file)
     try binary_cstring(out, directory)
-    try relocated_field(info, 4, ".debug_line", R_X86_64_32, 0)
-    try relocated_field(info, 8, ".text", R_X86_64_64, 0)
+    try relocated_field(info, 4, ".debug_line", abs32, 0)
+    try relocated_field(info, 8, ".text", abs64, 0)
     try binary_le(out, builtin.lossy_to[u64](text_size), 8)
 
     let i64_ref = out.len()
@@ -226,9 +238,9 @@ fn encode_info(info: ElfExtraSection, directory: String, file: String, text_size
         let has_locals = function.locals.len() != 0
         try binary_le(out, if has_locals { 2 } else { 5 }, 1)
         try binary_cstring(out, function.name)
-        try relocated_field(info, 8, ".text", R_X86_64_64, function.offset)
+        try relocated_field(info, 8, ".text", abs64, function.offset)
         try binary_le(out, builtin.lossy_to[u64](function.size), 8)
-        try binary_le(out, 0x5601, 2) // One-byte frame base expression DW_OP_reg6 (rbp).
+        try binary_le(out, if arm { 0x6d01 } else { 0x5601 }, 2) // DW_OP_reg29 (x29) or DW_OP_reg6 (rbp).
         for j in 0..function.locals.len() {
             let local = function.locals.index_get(j)
             try binary_le(out, 3, 1)
@@ -247,9 +259,10 @@ fn encode_info(info: ElfExtraSection, directory: String, file: String, text_size
     return length32(out, 0)
 }
 
-fn encode_lines(line: ElfExtraSection, directory: String, file: String,
+fn encode_lines(line: ElfExtraSection, machine: ElfMachine, directory: String, file: String,
     functions: Vec[DwarfFunction]) -> Result[void, ElfError] {
     let out = line.data
+    let abs64 = if machine == ElfMachine.AArch64 { R_AARCH64_ABS64 } else { R_X86_64_64 }
     try binary_zeroes(out, 4)
     try binary_le(out, 5, 2)
     try binary_le(out, 8, 1) // Address size.
@@ -275,7 +288,7 @@ fn encode_lines(line: ElfExtraSection, directory: String, file: String,
         let mut pc = function.lines.index_get(0).pc
         let mut line_number = 1
         try binary_le(out, 0x020900, 3) // DW_LNE_set_address.
-        try relocated_field(line, 8, ".text", R_X86_64_64, pc)
+        try relocated_field(line, 8, ".text", abs64, pc)
         try binary_le(out, 0x0004, 2) // DW_LNS_set_file 0 (DWARF5 file table).
         for j in 0..function.lines.len() {
             let row = function.lines.index_get(j)
@@ -305,16 +318,21 @@ fn cfi_advance(out: ByteBuffer, delta: i64) -> Result[void, ElfError] {
     return binary_le(out, distance, 4)
 }
 
-fn encode_eh_frame(frame: ElfExtraSection, functions: Vec[DwarfFunction]) -> Result[void, ElfError] {
+fn encode_eh_frame(frame: ElfExtraSection, machine: ElfMachine, functions: Vec[DwarfFunction]) -> Result[void, ElfError] {
     let out = frame.data
+    let arm = machine == ElfMachine.AArch64
+    let prel32 = if arm { R_AARCH64_PREL32 } else { R_X86_64_PC32 }
     try binary_zeroes(out, 8) // Length and .eh_frame CIE ID (zero).
     try binary_le(out, 1, 1)
     try binary_cstring(out, "zR")
     try append_uleb(out, 1) // Code alignment.
     try append_sleb(out, -8) // Data alignment.
-    for byte in [16, 1, 0x1b, 0x0c, 0x07, 0x08, 0x90, 0x01] {
+    if arm {
+        // x30, augmentation length, pcrel|sdata4, def_cfa sp+0.
+        for byte in [30, 1, 0x1b, 0x0c, 31, 0] { try binary_le(out, builtin.lossy_to[u64](byte), 1) }
+    } else {
         // rip, augmentation length, pcrel|sdata4, def_cfa rsp+8, rip at CFA-8.
-        try binary_le(out, builtin.lossy_to[u64](byte), 1)
+        for byte in [16, 1, 0x1b, 0x0c, 7, 8, 0x90, 1] { try binary_le(out, builtin.lossy_to[u64](byte), 1) }
     }
     try binary_zeroes(out, (8 - out.len() % 8) % 8)
     try length32(out, 0)
@@ -324,15 +342,26 @@ fn encode_eh_frame(frame: ElfExtraSection, functions: Vec[DwarfFunction]) -> Res
         if start > 0xffffffff - 4 { return Err(ElfError.TooLarge) }
         try binary_zeroes(out, 4)
         try binary_le(out, builtin.lossy_to[u64](start + 4), 4) // Backwards distance to CIE.
-        try relocated_field(frame, 4, ".text", R_X86_64_PC32, function.offset)
+        try relocated_field(frame, 4, ".text", prel32, function.offset)
         try binary_le(out, builtin.lossy_to[u64](function.size), 4)
-        for byte in [0, 0x41, 0x0e, 0x10, 0x86, 2, 0x43, 0x0d, 6] {
-            // Empty augmentation, push (rsp+16 and rbp at CFA-16), then switch CFA register to rbp.
-            try binary_le(out, builtin.lossy_to[u64](byte), 1)
-        }
-        if let Some(restored) = function.frame_restored_at {
-            try cfi_advance(out, restored - function.offset - 4)
-            try binary_le(out, 0xc608070c, 4) // DW_CFA_def_cfa rsp+8, DW_CFA_restore rbp.
+        if arm {
+            // Empty augmentation; stp x29,x30 saves them at CFA-16/-8, then mov x29,sp.
+            for byte in [0, 0x44, 0x0e, 16, 0x9d, 2, 0x9e, 1, 0x44, 0x0d, 29] {
+                try binary_le(out, builtin.lossy_to[u64](byte), 1)
+            }
+            if let Some(restored) = function.frame_restored_at {
+                try cfi_advance(out, restored - function.offset - 8)
+                try binary_le(out, 0xdedd001f0c, 5) // def_cfa sp+0, restore x29 and x30.
+            }
+        } else {
+            // Empty augmentation; push rbp sets rsp+16 and rbp at CFA-16, then mov rbp,rsp.
+            for byte in [0, 0x41, 0x0e, 16, 0x86, 2, 0x43, 0x0d, 6] {
+                try binary_le(out, builtin.lossy_to[u64](byte), 1)
+            }
+            if let Some(restored) = function.frame_restored_at {
+                try cfi_advance(out, restored - function.offset - 4)
+                try binary_le(out, 0xc608070c, 4) // def_cfa rsp+8, restore rbp.
+            }
         }
         try binary_zeroes(out, (8 - out.len() % 8) % 8)
         try length32(out, start)
@@ -340,14 +369,14 @@ fn encode_eh_frame(frame: ElfExtraSection, functions: Vec[DwarfFunction]) -> Res
     return binary_zeroes(out, 4) // Unwind table terminator.
 }
 
-fn encode_dwarf(dwarf: DwarfSections, directory: String, file: String, text_size: i64,
+fn encode_dwarf(dwarf: DwarfSections, machine: ElfMachine, directory: String, file: String, text_size: i64,
     functions: Vec[DwarfFunction]) -> Result[void, ElfError] {
     let frame = try dwarf.add(".eh_frame", ELF_ALLOC, 8)
-    try encode_eh_frame(frame, functions)
+    try encode_eh_frame(frame, machine, functions)
     let abbrev = try dwarf.add(".debug_abbrev", 0, 1)
     try encode_abbrev(abbrev.data)
     let line = try dwarf.add(".debug_line", 0, 1)
-    try encode_lines(line, directory, file, functions)
+    try encode_lines(line, machine, directory, file, functions)
     let info = try dwarf.add(".debug_info", 0, 1)
-    return encode_info(info, directory, file, text_size, functions)
+    return encode_info(info, machine, directory, file, text_size, functions)
 }

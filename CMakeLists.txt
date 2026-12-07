@@ -1530,6 +1530,9 @@ if(KEEL_NODE_EXECUTABLE)
         endfunction()
         if(KEEL_HAS_RUNTIME_wasm32)
             keel_add_wasm_node_test(keelc_wasm32_node_tests wasm32-unknown-unknown)
+            add_test(NAME keelc_direct_backend_tests COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_direct_backend.py"
+                "${_keel_kova_exe}" "${KEEL_NODE_EXECUTABLE}")
             keel_add_wasm_node_test(keelc_wasm_layered_node_tests layered)
             add_test(NAME keelc_wasm_ai_split_e2e_tests COMMAND "${KEEL_NODE_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_ai_split_e2e.mjs" "${_keel_public_exe}")
