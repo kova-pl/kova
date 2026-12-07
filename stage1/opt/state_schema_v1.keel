@@ -35,6 +35,63 @@ pub enum StateSchemaError {
     OutOfMemory,
 }
 
+pub const STATE_SCHEMA_HEADER_BYTES: i64 = 16
+pub enum StateSnapshotKind { FrontendKir, CheckReport }
+
+fn state_snapshot_magic(kind: StateSnapshotKind) -> String {
+    return if kind == StateSnapshotKind.FrontendKir { "KBIR" } else { "KCHK" }
+}
+
+fn state_snapshot_version(kind: StateSnapshotKind) -> u8 {
+    return if kind == StateSnapshotKind.FrontendKir { 2 } else { 1 }
+}
+
+// Flat cache header: four magic bytes, a format version, a codec version,
+// two reserved bytes, then little-endian decoded and encoded lengths.
+pub fn state_schema_write_header(out: ByteBuffer, kind: StateSnapshotKind,
+                                 decoded: i64, encoded: i64) -> Result[void, StateSchemaError] {
+    if decoded <= 0 || decoded > 0xffffffff || encoded <= 0 || encoded > 0xffffffff ||
+        out.len() < STATE_SCHEMA_HEADER_BYTES {
+        return Err(StateSchemaError.InvalidValueSize)
+    }
+    let magic = state_snapshot_magic(kind)
+    for i in 0..4 {
+        out.set(i, magic[i]) catch { return Err(StateSchemaError.InvalidValueSize) }
+    }
+    let version = state_snapshot_version(kind)
+    let flags = [version, builtin.truncate[u8](1), builtin.truncate[u8](0), builtin.truncate[u8](0)]
+    for i in 0..4 {
+        out.set(4 + i, flags[i]) catch { return Err(StateSchemaError.InvalidValueSize) }
+    }
+    for i in 0..4 {
+        out.set(8 + i, builtin.truncate[u8](decoded >> (i * 8))) catch { return Err(StateSchemaError.InvalidValueSize) }
+        out.set(12 + i, builtin.truncate[u8](encoded >> (i * 8))) catch { return Err(StateSchemaError.InvalidValueSize) }
+    }
+    return Ok(void)
+}
+
+fn state_schema_header_size(data: ByteBuffer, start: i64) -> i64 {
+    let mut size = 0
+    for i in 0..4 { size |= builtin.to[i64](data.at(start + i) ?? 0) << (8 * i) }
+    return size
+}
+
+pub fn state_schema_open_header(data: ByteBuffer, kind: StateSnapshotKind, limit: i64) -> Result[i64, StateSchemaError] {
+    if data.len() < STATE_SCHEMA_HEADER_BYTES { return Err(StateSchemaError.InvalidSchema) }
+    let magic = ByteBuffer.from_str(state_snapshot_magic(kind)) catch { return Err(StateSchemaError.OutOfMemory) }
+    defer magic.destroy()
+    if !data.starts_with(magic) || data.at(4) != Some(state_snapshot_version(kind)) ||
+       data.at(5) != Some(1) || data.at(6) != Some(0) || data.at(7) != Some(0) {
+        return Err(StateSchemaError.InvalidSchema)
+    }
+    let decoded = state_schema_header_size(data, 8)
+    let encoded = state_schema_header_size(data, 12)
+    if decoded <= 0 || decoded > limit || encoded <= 0 || encoded != data.len() - STATE_SCHEMA_HEADER_BYTES {
+        return Err(StateSchemaError.InvalidValueSize)
+    }
+    return Ok(decoded)
+}
+
 pub enum StateSchemaTransition {
     // Keep the caller's existing value and its owner.
     Retained,

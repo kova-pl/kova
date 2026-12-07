@@ -443,6 +443,7 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     write(leaf, leaf.read_text().replace("return 2", "return 4", 1))
     timings, trace = build(root, 14)
     assert timings["frontend_patch_hits"] == 1, (timings, trace)
+    assert "projection CAS hit for middle" in trace, trace
     assert timings["frontend_package_hits"] == 4, (timings, trace)
     assert timings["frontend_package_misses"] == 1, (timings, trace)
     patched = kir.read_bytes()
@@ -472,6 +473,31 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     assert timings["frontend_whole_hits"] == 1, (timings, trace)
     assert timings["cgu_hits"] == timings["cgu_total"] == 4, (timings, trace)
     assert timings["kir_deserialize_us"] == 0, (timings, trace)
+
+    entries = list((Path(env["KEEL_CACHE_DIR"]) / "frontend-v1/entries").glob("*/*.json"))
+    entry = json.loads(max(entries, key=lambda path: path.stat().st_mtime_ns).read_text())
+    assert entry["format"] == "keel.frontend.v2", entry
+    assert any(pkg["name"] == "incremental" for pkg in entry["packages"]), entry
+    digest = entry["kir"]
+    snapshot = Path(env["KEEL_CACHE_DIR"]) / f"frontend-v1/kir/{digest[:2]}/{digest}.kbir"
+    original = snapshot.read_bytes()
+    assert original.startswith(b"KBIR\x02\x01\0\0"), original[:16]
+    snapshot.write_bytes(original[:11])
+    timings, trace = build(mirror, 16)
+    assert timings["frontend_whole_hits"] == 0, (timings, trace)
+    assert "invalid frontend snapshot or manifest; rebuilding" in trace, trace
+    assert snapshot.read_bytes() == original
+
+    metadata = next(pkg["bmeta"] for pkg in entry["packages"] if pkg["name"] == "middle")
+    projection = Path(env["KEEL_CACHE_DIR"]) / f"cas/{metadata[:2]}/{metadata}"
+    original = projection.read_bytes()
+    projection.write_bytes(original[:-1])
+    mirror_leaf = mirror / leaf.relative_to(root)
+    write(mirror_leaf, mirror_leaf.read_text().replace("return 5", "return 6", 1))
+    timings, trace = build(mirror, 17)
+    assert timings["frontend_patch_hits"] == 0 and timings["frontend_invalidations"] == 1, (timings, trace)
+    assert "projection CAS miss for middle" in trace, trace
+    assert projection.read_bytes() == original
 
 
 def test_package_patch_builtin_shadowing(work, env):
@@ -567,6 +593,84 @@ pub fn {name}_value() -> i64 {{ return 1 }}
     assert retried == reference, (retried, reference)
 
 
+def test_check_snapshot_cache(work, env):
+    root = work / "check-snapshot"
+    source = root / "main.keel"
+    write(source, "package check_snapshot\nfn main() -> i64 { return 0 }\n")
+    cache = work / "check-cache"
+    env = {**env, "KEEL_CACHE_DIR": str(cache)}
+    command = [compiler, "check", source]
+    cold = run(command, work, env)
+    warm = run(command, work, env)
+    assert warm.stdout == cold.stdout
+    assert "frontend check snapshot hit" in warm.stderr, warm.stderr
+
+    report, = (cache / "frontend-v1/check-reports").glob("*/*.kchk")
+    original = report.read_bytes()
+    assert original.startswith(b"KCHK\x01\x01\0\0"), original[:16]
+    report.write_bytes(original[:-1])
+    recovered = run(command, work, env)
+    assert "invalid frontend check snapshot; rechecking" in recovered.stderr, recovered.stderr
+    assert recovered.stdout == cold.stdout
+    assert report.read_bytes() == original
+
+    write(source, source.read_text().replace("return 0", 'return "invalid"'))
+    broken = run(command, work, env, expect=1)
+    reference = run(command, work, {**env, "KEEL_FRONTEND_CACHE": "0"}, expect=1)
+    assert "frontend check snapshot hit" not in broken.stderr
+    assert broken.stdout == reference.stdout
+
+    write(source, """
+package check_snapshot
+@deprecated(note: "use a constant")
+fn legacy() -> i64 { return 1 }
+fn main() -> i64 { return legacy() }
+""")
+    for _ in range(2):
+        warned = run(command, work, env)
+        assert "warning[deprecated]" in warned.stderr, warned.stderr
+        assert "frontend check snapshot hit" not in warned.stderr, warned.stderr
+
+
+def test_scc_package_planning(work, env):
+    root = work / "scc-planning"
+    write(root / "keel.mod", '.{ name: "scc_planning", }\n')
+    write(root / "src/main.keel", "package scc_planning\nimport user\nfn main() -> i64 { return value() }\n")
+    user = root / "src/user/user.keel"
+    dependency = root / "src/zdep/zdep.keel"
+    write(user, "package user\nimport zdep\npub fn value() -> i64 { return number() + 1 }\n")
+    write(dependency, "package zdep\npub fn number() -> i64 { return 3 }\n")
+    command = [compiler, "build", root, "--timings", "--format=json"]
+    run(command, work, env)
+    write(user, user.read_text().replace("+ 1", "+ 2"))
+    write(dependency, dependency.read_text().replace("return 3", "return 4"))
+    patched = run(command, work, env)
+    assert "scheduled frontend SCC patches: 2" in patched.stderr, patched.stderr
+    assert patched.stderr.index("package patch candidate: zdep") < patched.stderr.index("package patch candidate: user")
+    timings, = [row for line in patched.stdout.splitlines() if "frontend_patch_hits" in (row := json.loads(line))]
+    assert timings["frontend_patch_hits"] == 2, (timings, patched.stderr)
+
+    # Separate modules in a package can close a package SCC while the file
+    # import graph stays acyclic.
+    helper = root / "src/user/helper.keel"
+    write(helper, "package user\npub fn bias() -> i64 { return 5 }\n")
+    write(dependency, "package zdep\nimport user.helper\npub fn number() -> i64 { return bias() }\n")
+    run(command, work, env)
+    write(dependency, dependency.read_text().replace("return bias()", "return bias() + 1"))
+    rebuilt = run(command, work, env)
+    assert "edited dependency SCC requires a joint frontend pass" in rebuilt.stderr, rebuilt.stderr
+
+
+def test_live_json_field_table(work, env):
+    fixture = Path(__file__).parent / "stage1_conformance/s1_pos_derive_json_wide.keel"
+    checked = run([compiler, "check", fixture], work, env)
+    assert "JSON derive field table: Wide" in checked.stderr, checked.stderr
+    program = work / "derive-field-table"
+    built = run([compiler, "build", fixture, "-o", program], work, env)
+    assert "JSON derive field table: Wide" in built.stderr, built.stderr
+    assert run([program], work, env).stdout == fixture.with_suffix(".stdout").read_text()
+
+
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
@@ -581,3 +685,6 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_incremental_package_cache(work, env)
     test_package_patch_builtin_shadowing(work, env)
     test_package_patch_json_diagnostics(work, env)
+    test_check_snapshot_cache(work, env)
+    test_scc_package_planning(work, env)
+    test_live_json_field_table(work, env)
