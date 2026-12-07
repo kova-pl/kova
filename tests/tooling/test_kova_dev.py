@@ -690,6 +690,15 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
         summary = json.loads(result.stdout)
         self.assertFalse(summary.get("fast", False))
 
+    def test_force_forces_cmake_on_full_hit(self):
+        self.stage0_archive()
+        self.assertEqual(self.cli("build").returncode, 0)
+        self.clear_log()
+        result = self.cli("build", "--force", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.commands()), 2, self.commands())
+        self.assertFalse(json.loads(result.stdout).get("fast", False))
+
     def test_ensure_ctest_configured_when_missing(self):
         self.stage0_archive()
         self.assertEqual(self.cli("build").returncode, 0)

@@ -1142,6 +1142,7 @@ def build_step(
     cold_seed: bool = False,
     no_ccache: bool = False,
     configure: bool = False,
+    force: bool = False,
     ensure_ctest: bool = False,
     dry_run: bool = False,
     json_output: bool = False,
@@ -1184,7 +1185,7 @@ def build_step(
         cache_dir, "native_sdk", bridge_key, target, preset
     )
 
-    if compiler_slot is not None and runtime_slot is not None and not configure:
+    if compiler_slot is not None and runtime_slot is not None and not configure and not force:
         issues = {"compiler": slot_integrity(compiler_slot),
                   "runtime": slot_integrity(runtime_slot)}
         if issues["compiler"] is not None or issues["runtime"] is not None:
@@ -1512,6 +1513,8 @@ def parser() -> argparse.ArgumentParser:
     build.add_argument("--offline", action="store_true")
     build.add_argument("--no-ccache", action="store_true")
     build.add_argument("--configure", action="store_true")
+    build.add_argument("--force", action="store_true",
+                       help="run CMake even when both caches hit")
     build.add_argument("--ensure-ctest", action="store_true")
     build.add_argument("--dry-run", action="store_true")
     build.add_argument("--json", action="store_true")
@@ -1568,6 +1571,7 @@ def main(argv: list[str] | None = None) -> int:
                 cold_seed=arguments.cold_seed,
                 no_ccache=arguments.no_ccache,
                 configure=arguments.configure,
+                force=arguments.force,
                 ensure_ctest=arguments.ensure_ctest,
                 dry_run=arguments.dry_run,
                 json_output=arguments.json,

@@ -91,6 +91,7 @@ recompile the remaining C sources.
 checked-in bitcode seed.
 - `--no-cache` neither restores nor publishes layer slots.
 - `--configure` forces a configure even when both caches hit.
+- `--force` runs CMake even when both caches hit, without changing the cache.
 - `--dry-run` prints the planned CMake command without running it.
 
 ## Maintenance
