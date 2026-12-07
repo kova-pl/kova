@@ -958,7 +958,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
                 "--msvc-runtime=${_keel_msvc_runtime}"
                 ${_keel_gen_rsp_static_args}
         DEPENDS ${_keel_backend_link_deps} ${_keel_static_tls_inputs}
-            keel_rt_compact keel_crypto_rt keel_rt_wasm scripts/gen_backend_rsp.py
+            keel_rt_compact keel_crypto_rt scripts/gen_backend_rsp.py
         VERBATIM
         COMMENT "Extracting linker inputs from keelc-seed-boot"
     )
