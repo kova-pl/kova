@@ -248,6 +248,33 @@ def exact_artifact(
     return regular_file(path, description)
 
 
+def host_os() -> str:
+    if sys.platform.startswith("linux"):
+        return "linux"
+    if sys.platform == "win32":
+        return "windows"
+    return "macos"
+
+
+def infer_stage_os(build_dir: Path) -> str:
+    if (
+        (build_dir / "stage1-bin/keelc.exe").is_file()
+        or (build_dir / "keel_llvm_bridge.lib").is_file()
+        or (build_dir / "keel_rt.lib").is_file()
+    ):
+        return "windows"
+    return host_os()
+
+
+def executable_artifact(relative: str, source: Path) -> bool:
+    return (
+        bool(source.lstat().st_mode & 0o111)
+        or relative.endswith(".exe")
+        or relative == "keel-obsd"
+        or relative.startswith("stage1-bin/keelc")
+    )
+
+
 def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str, Path]]:
     if layer == "compiler":
         suffix = ".exe" if os_name == "windows" else ""
@@ -397,6 +424,10 @@ def quote_rsp_argument(argument: str, *, windows: bool = os.path.sep == "\\") ->
 
 def stage_layer(layer: str, build_dir: Path, cache_dir: Path, key: str, os_name: str) -> dict:
     build_dir = ensure_dir(build_dir, "build directory")
+    if os_name is None:
+        os_name = infer_stage_os(build_dir)
+    if os_name not in OS_VALUES:
+        raise CacheError(f"unsupported --os value: {os_name}")
     if cache_dir.exists() and (cache_dir.is_symlink() or not cache_dir.is_dir()):
         raise CacheError(f"cache directory must be a directory: {cache_dir}")
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -408,7 +439,7 @@ def stage_layer(layer: str, build_dir: Path, cache_dir: Path, key: str, os_name:
         destination.parent.mkdir(parents=True, exist_ok=True)
         if destination.is_symlink() or (destination.exists() and not destination.is_file()):
             raise CacheError(f"cache destination must be a regular file: {destination}")
-        executable = bool(source.lstat().st_mode & 0o111)
+        executable = executable_artifact(relative, source)
         if relative == BACKEND_FILE:
             payload = tokenize_backend(source, build_dir)
             destination.write_bytes(payload)
@@ -592,7 +623,9 @@ def expand_backend(
     except (OSError, UnicodeDecodeError) as error:
         raise CacheError(f"cannot read restored backend response file {path}: {error}") from error
     if windows is None:
-        windows = os.path.sep == "\\"
+        windows = os.path.sep == "\\" or (
+            build_dir is not None and "\\" in str(build_dir)
+        )
     source = str(build_dir).replace("\\", "/") if windows else str(build_dir)
     lines = []
     for line in text.splitlines(keepends=True):
@@ -798,10 +831,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if hasattr(args, "os_name") and args.os_name is None:
-        args.os_name = "linux" if sys.platform.startswith("linux") else (
-            "windows" if sys.platform == "win32" else "macos"
-        )
     handlers = {
         "keys": command_keys,
         "stage": command_stage,

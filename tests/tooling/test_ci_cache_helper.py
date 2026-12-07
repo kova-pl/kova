@@ -307,10 +307,27 @@ class RoundTripTests(ArtifactFixture):
                 elif layer == "compiler":
                     self.assertTrue(Path(outputs["stage1_compiler"]).name.endswith(".exe"))
                     self.assertTrue(Path(outputs["obsd_bin"]).name.endswith(".exe"))
+                    manifest = json.loads(
+                        (self.cache / "cache-manifest.json").read_text()
+                    )
+                    self.assertTrue(
+                        all(item["executable"] for item in manifest["files"] if item["path"] != "keel_backend_libs.rsp")
+                    )
                 if layer == "runtime":
                     self.assertTrue(
                         (self.destination / "keel_rt_sys.lib").is_file()
                     )
+
+    def test_stage_infers_windows_layout_without_os(self):
+        (self.build / "stage1-bin").mkdir(parents=True)
+        self.make_layer("compiler", "windows")
+        manifest = helper.stage_layer(
+            "compiler", self.build, self.cache, self.key, None
+        )
+        self.assertEqual(
+            {item["path"] for item in manifest["files"]},
+            {"stage1-bin/keelc.exe", "keel-obsd.exe", "keel_backend_libs.rsp"},
+        )
 
     def test_backend_rsp_is_relocatable_across_build_dirs(self):
         (self.build / "stage1-bin").mkdir(parents=True)
