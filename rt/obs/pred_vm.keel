@@ -272,3 +272,72 @@ pub fn eval_scalar_pred_program4(
         steps_executed: prog.len,
     }
 }
+
+// Opcode numbers and instruction layout match rt_obs_stub.h.
+const NATIVE_NOP: u8 = 0
+const NATIVE_LOAD_FIELD: u8 = 1
+const NATIVE_EQ: u8 = 3
+const NATIVE_NOT: u8 = 11
+const NATIVE_BITAND: u8 = 12
+const NATIVE_RET: u8 = 13
+
+@repr(.c)
+pub struct NativePredInsn {
+    op: u8,
+    dst: u8,
+    src0: u8,
+    src1: u8,
+    field_idx: u32,
+    imm: i64,
+}
+
+pub fn verify_native_plan(address: i64, count: u32, allowed_fields: u64, sensitive_fields: u64) -> bool {
+    if address == 0 || count == 0 || count > 32 { return false }
+    let readable = allowed_fields & ~sensitive_fields
+    let mut initialized: u32 = 0
+    let length = builtin.to[i64](count)
+    for i in 0..length {
+        let insn = unsafe { ptr_load[NativePredInsn](address, i) }
+        if (insn.dst | insn.src0 | insn.src1) >= 16 || insn.op > NATIVE_RET { return false }
+        if insn.op == NATIVE_NOP { continue }
+        if insn.op == NATIVE_LOAD_FIELD && (insn.field_idx >= 3 || ((readable >> builtin.to[u64](insn.field_idx & 63)) & 1) == 0) {
+            return false
+        }
+        if insn.op >= NATIVE_EQ && ((initialized >> builtin.to[u32](insn.src0 & 15)) & 1) == 0 { return false }
+        if insn.op >= NATIVE_EQ && insn.op <= NATIVE_BITAND && insn.op != NATIVE_NOT && ((initialized >> builtin.to[u32](insn.src1 & 15)) & 1) == 0 {
+            return false
+        }
+        if insn.op == NATIVE_RET { return i + 1 == length }
+        initialized |= (1 as u32) << builtin.to[u32](insn.dst & 15)
+    }
+    return false
+}
+
+// Workers evaluate only plans accepted by verify_native_plan.
+pub fn eval_native_plan(address: i64, count: u32, fields: [3]i64) -> bool {
+    let mut registers: [16]i64 = [0; 16]
+    for i in 0..builtin.to[i64](count) {
+        let insn = unsafe { ptr_load[NativePredInsn](address, i) }
+        let a = registers[builtin.to[i64](insn.src0 & 15)]
+        let b = registers[builtin.to[i64](insn.src1 & 15)]
+        let value: i64 = match insn.op {
+            0 => { continue }
+            1 => fields[builtin.to[i64](insn.field_idx)]
+            2 => insn.imm
+            3 => if a == b { 1 } else { 0 }
+            4 => if a != b { 1 } else { 0 }
+            5 => if a < b { 1 } else { 0 }
+            6 => if a <= b { 1 } else { 0 }
+            7 => if a > b { 1 } else { 0 }
+            8 => if a >= b { 1 } else { 0 }
+            9 => if a != 0 && b != 0 { 1 } else { 0 }
+            10 => if a != 0 || b != 0 { 1 } else { 0 }
+            11 => if a == 0 { 1 } else { 0 }
+            12 => a & b
+            13 => { return a != 0 }
+            _ => { return false }
+        }
+        registers[builtin.to[i64](insn.dst & 15)] = value
+    }
+    return false
+}

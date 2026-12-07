@@ -2112,9 +2112,19 @@ exec "$KEEL_OBSD_TEST_BINARY" "$@"
     endif()
     keel_add_migrated_l3_test(obsd_mtls "${_keel_obsd_test_daemon}"
         --keelc "${_keel_public_exe}" --stub-library "$<TARGET_FILE:keel_rt_obs_stub>")
+    # The mTLS fixture compiles a C client against the two observation archives.
+    # Append the host runtime after those archives for Kova atomics and traps.
+    set(_keel_obsd_test_cc "${CMAKE_CURRENT_BINARY_DIR}/obsd-mtls/cc-with-runtime")
+    file(GENERATE OUTPUT "${_keel_obsd_test_cc}" CONTENT [=[#!/bin/sh
+exec "$KEEL_OBSD_TEST_CC" "$@" "$KEEL_OBSD_TEST_RT"
+]=] FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+    set_property(TEST keelc_obsd_mtls_tests APPEND PROPERTY ENVIRONMENT
+        "CC=\"${_keel_obsd_test_cc}\"" "KEEL_OBSD_TEST_CC=${CMAKE_C_COMPILER}"
+        "KEEL_OBSD_TEST_RT=$<TARGET_FILE:keel_rt>")
     if(APPLE)
-        set_tests_properties(keelc_obsd_mtls_tests PROPERTIES ENVIRONMENT
-            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>;KEEL_OBSD_TEST_BINARY=${KEEL_OBSD_EXECUTABLE}")
+        set_property(TEST keelc_obsd_mtls_tests APPEND PROPERTY ENVIRONMENT
+            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>"
+            "KEEL_OBSD_TEST_BINARY=${KEEL_OBSD_EXECUTABLE}")
     endif()
 endif()
 
@@ -2152,7 +2162,7 @@ function(keel_add_runtime_test module)
     set(target keelc_rt_${module}_tests)
     add_executable(${target} tests/rt_c99/test_rt_${module}.c)
     set_target_properties(${target} PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
-    target_link_libraries(${target} PRIVATE keel_rt)
+    target_link_libraries(${target} PRIVATE ${ARGN} keel_rt)
     keel_enable_warnings(${target})
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
@@ -2256,8 +2266,8 @@ keel_add_runtime_test(mem_arena_obs)
 keel_add_runtime_test(mem_gc_reclaim)
 keel_add_runtime_test(debug)
 keel_add_runtime_test(collections)
-keel_add_runtime_test(obs_stub)
-target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub kova_rt_core)
+# Resolve the Kova object's atomic intrinsics from keel_rt on one-pass linkers.
+keel_add_runtime_test(obs_stub keel_rt_obs_stub kova_rt_core)
 
 if(UNIX)
     add_executable(keelc_rt_stack_guard_tests tests/test_rt_stack_guard.c)
