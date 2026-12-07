@@ -94,6 +94,56 @@ checked-in bitcode seed.
 - `--force` runs CMake even when both caches hit, without changing the cache.
 - `--dry-run` prints the planned CMake command without running it.
 
+## Native executable hotpatching
+
+```sh
+kova build src/main.keel -o ./program --hotpatch
+kova build src/main.keel -o ./program --hotpatch-sock=./dev.sock
+```
+
+On macOS ARM64, `--hotpatch` keeps a baseline for the selected output in the
+global cache. The first build links normally. Later builds can reuse the link
+layout for same-size ARM64 move-immediate edits in a single compiler object.
+The linker dependencies, object layout, and linked instruction bytes must
+match the baseline. Changes to relocations, symbols, sections, or unsupported
+instructions trigger a full link. Self-links, custom retained object paths,
+and release symbol sidecars use the ordinary link path.
+
+Kova updates instruction bytes and dirty SHA-256 slots on a private staging
+inode, then runs strict code-signature verification and atomically replaces the
+executable. The slot size comes from the CodeDirectory and supports 4 KiB and
+16 KiB. A failed guard triggers a fresh native link with the linker's ad-hoc
+signature. The four guard numbers in the build diagnostics are inode reuse
+(1), non-ad-hoc or hardened signatures (2), unsupported geometry or layout
+(3), and verification or publication failure (4).
+
+`--hotpatch-sock` also enables local hotpatching where supported. On Unix it
+offers the completed executable to the listener in a two-phase KLHP exchange.
+The listener owns deployment of its copy. The local executable is ready even
+if the listener is absent, staging fails, or the final acknowledgment is lost.
+
+### KLHP executable image exchange
+
+The client uses one Unix stream connection and a 500 ms deadline for the
+exchange. Each request has a 12-byte header with the ASCII magic `KLHP`,
+a little-endian 16-bit opcode, a zero 16-bit reserved field, and a
+little-endian 32-bit payload length.
+
+| Phase | Opcode | Payload |
+| --- | --- | --- |
+| Stage | 5 | Complete executable image, up to 64 MiB |
+| Commit | 6 | The 64-bit transaction ID returned by the listener |
+
+Each reply is a little-endian status (`u32`), a zero reserved field (`u32`),
+and a transaction ID (`u64`). The listener returns status zero and a nonzero
+ID after staging the image. Upon commit it publishes the staged image and
+replies with status zero and the same ID. An incomplete session before commit
+discards that connection's stage. A lost commit reply leaves the peer's outcome
+unconfirmed.
+
+Run the native integration checks and the optional latency comparison on
+macOS ARM64 with `python3 tests/tooling/test_hotpatch_codesign.py <kova> --bench 9`.
+
 ## Maintenance
 
 ```sh

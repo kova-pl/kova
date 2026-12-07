@@ -1202,6 +1202,13 @@ foreach(_kernel IN ITEMS
         ENVIRONMENT "KEEL_NO_CACHE=1;${_keel_library_conformance_env}")
 endforeach()
 
+if(UNIX)
+    add_test(NAME keelc_hotpatch_e2e
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_hotpatch_codesign.py"
+                "${_keel_public_exe}")
+    set_tests_properties(keelc_hotpatch_e2e PROPERTIES TIMEOUT 180)
+endif()
+
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
 
