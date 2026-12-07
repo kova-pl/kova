@@ -36,7 +36,8 @@ class LiveReleaseCguCache(unittest.TestCase):
                                                "gamma_total() + delta_total()\n}\n")
                 output = work / "program"
                 env = {**os.environ, "KEEL_NOOP_FASTPATH": "0", "KEEL_CGU_CACHE": "1",
-                       "KEEL_CGU_COUNT": "4", "KEEL_CACHE_DIR": str(work / "local-cache")}
+                       "KEEL_CGU_COUNT": "4" if opt == "--opt=2" else "auto",
+                       "KEEL_CGU_JOBS": "2", "KEEL_CACHE_DIR": str(work / "local-cache")}
 
                 def build(**override):
                     result = subprocess.run(

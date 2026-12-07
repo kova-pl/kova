@@ -114,7 +114,6 @@ jobs:
         shell: bash
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
-          KEEL_BRIDGE_WORKER_CACHE_DIR: ${{ runner.temp }}/kova-ci-bridge-workers
           NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'cmake/**', 'scripts/gen_backend_rsp.py') }}
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --github-output
@@ -137,8 +136,8 @@ jobs:
           printf 'native_inputs=%s\n' "$native_inputs" >> "$GITHUB_OUTPUT"
           printf 'object_restore_prefix=kova-objects-v1-%s-%s-%s-\n' \
             "$CACHE_OS" "$CACHE_ARCH" "$native_inputs" >> "$GITHUB_OUTPUT"
-          printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\nKEEL_BRIDGE_WORKER_CACHE_DIR=%s\n' \
-            "$KEEL_GLOBAL_CACHE_DIR" "$KEEL_BRIDGE_WORKER_CACHE_DIR" >> "$GITHUB_ENV"
+          printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
+            "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
 
       - &restore-objects
         name: Restore the C/C++ object cache
@@ -269,12 +268,19 @@ jobs:
         name: Pack the CTest inputs
         shell: bash
         run: |
+          workspace=$GITHUB_WORKSPACE
+          runner_temp=$RUNNER_TEMP
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            workspace=$(cygpath -au "$workspace")
+            runner_temp=$(cygpath -au "$runner_temp")
+          fi
+          cd "$workspace"
           # Retain execute permissions, hard links, generated fixtures and CTest metadata.
-          printf '%s\n' "$GITHUB_WORKSPACE" "$RUNNER_TEMP" > "$BUILD_DIR/.ctest-roots"
-          tar -C "$GITHUB_WORKSPACE" --exclude=CMakeFiles --exclude=stage1-seed-bin \
+          printf '%s\n' "$workspace" "$runner_temp" > "$BUILD_DIR/.ctest-roots"
+          tar --exclude=CMakeFiles --exclude=stage1-seed-bin \
             --exclude=worker_image.c --exclude='*.o' --exclude='*.obj' \
             --exclude='*.pdb' --exclude='*.dSYM' --exclude=compile_commands.json -cf - "$BUILD_DIR" | \
-            zstd -q -f -T2 -3 -o "$RUNNER_TEMP/ctest-inputs.tar.zst"
+            zstd -q -T2 -3 > "$runner_temp/ctest-inputs.tar.zst"
 
       - &upload-tests
         name: Upload the CTest inputs
@@ -525,19 +531,26 @@ jobs:
 
       - &unpack-tests
         name: Unpack the CTest inputs
+        shell: bash
         run: |
-          zstd -q -dc "$RUNNER_TEMP/ctest-inputs.tar.zst" | tar -xf - -C "$GITHUB_WORKSPACE"
+          workspace=$GITHUB_WORKSPACE
+          runner_temp=$RUNNER_TEMP
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            workspace=$(cygpath -au "$workspace")
+            runner_temp=$(cygpath -au "$runner_temp")
+          fi
+          cd "$workspace"
+          zstd -q -dc < "$runner_temp/ctest-inputs.tar.zst" | tar -xf -
           # CTest metadata and linker response files carry absolute paths.
-          diff "$BUILD_DIR/.ctest-roots" <(printf '%s\n' "$GITHUB_WORKSPACE" "$RUNNER_TEMP")
+          diff --strip-trailing-cr "$BUILD_DIR/.ctest-roots" <(printf '%s\n' "$workspace" "$runner_temp")
 
       - &configure-test-cas
-        name: Configure the compiler and bridge worker caches
+        name: Configure the compiler cache
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
-          KEEL_BRIDGE_WORKER_CACHE_DIR: ${{ runner.temp }}/kova-ci-bridge-workers
         run: |
-          printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\nKEEL_BRIDGE_WORKER_CACHE_DIR=%s\n' \
-            "$KEEL_GLOBAL_CACHE_DIR" "$KEEL_BRIDGE_WORKER_CACHE_DIR" >> "$GITHUB_ENV"
+          printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
+            "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
 
       - &restore-test-cas
         name: Restore the test shard CAS

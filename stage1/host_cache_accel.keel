@@ -6,8 +6,10 @@ import runtime_abi
 import opt.input_discovery_index.{InputFileStamp, input_native_file_stamp}
 import opt.sema_used_symbols_cutoff.{sema_exports_agree}
 import opt.std_kbm3_bundle.{StdKbm3Export, encode_std_kbm3}
+import std.bytes.{ByteString, Bytes}
 import std.collections.{HashMap, HashSet, Vec}
-import std.crypto.{blake3_hex_bytes_buf}
+import std.crypto.{blake3_hex_bytes_buf, sha256_hex_bytes_buf}
+import std.encoding.{hex_encode_bytes}
 import std.fmt.{Buf}
 
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
@@ -18,6 +20,34 @@ const HCA_STD_TARGET: String = "keel.frontend.std-inputs"
 const HCA_STD_LIMIT: i64 = 16777216
 
 pub fn hca_enabled(setting: String) -> bool { return setting != "0" }
+
+@cfg(target_os: "windows")
+extern "C" fn BCryptHash(algorithm: i64, secret: i64, secret_size: u32,
+    input: *mut u8, input_size: u32, output: *mut u8, output_size: u32) -> i32
+
+@cfg(target_os: "windows")
+fn hca_native_sha256(bytes: Bytes) -> Option[String] {
+    if bytes.len() > 4294967295 { return None }
+    let digest = Bytes.with_capacity(32) catch { return None }
+    defer digest.destroy()
+    // BCRYPT_SHA256_ALG_HANDLE is a predefined Windows algorithm handle.
+    let status = unsafe { BCryptHash(0x41, 0, 0, bytes.as_mut_ptr(),
+        builtin.lossy_to[u32](bytes.len()), digest.as_mut_ptr(), 32) }
+    if status != 0 { return None }
+    digest.set_len(32)
+    return Some(hex_encode_bytes(ByteString.from_bytes(digest)))
+}
+
+@cfg(target_os: "windows")
+fn hca_sha256(bytes: Bytes) -> String {
+    return hca_native_sha256(bytes) ?? { sha256_hex_bytes_buf(bytes) }
+}
+
+@cfg(target_os: "macos")
+fn hca_sha256(bytes: Bytes) -> String { return sha256_hex_bytes_buf(bytes) }
+
+@cfg(target_os: "linux")
+fn hca_sha256(bytes: Bytes) -> String { return sha256_hex_bytes_buf(bytes) }
 
 struct HcaInputSnapshot {
     enabled: bool,
@@ -77,7 +107,56 @@ fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] { return hca_p
 fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] { return hca_portable_file_stamp(path) }
 
 @cfg(target_os: "windows")
-fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] { return hca_portable_file_stamp(path) }
+extern "C" fn MultiByteToWideChar(page: u32, flags: u32, input: String,
+    input_size: i32, wide: i64, wide_size: i32) -> i32
+@cfg(target_os: "windows")
+extern "C" fn CreateFileW(name: i64, access: u32, share: u32, security: i64,
+    creation: u32, flags: u32, template_file: i64) -> i64
+@cfg(target_os: "windows")
+extern "C" fn CloseHandle(handle: i64) -> i32
+@cfg(target_os: "windows")
+extern "C" fn GetFileInformationByHandleEx(handle: i64, kind: i32, info: i64, size: u32) -> i32
+
+@cfg(target_os: "windows")
+fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
+    if path == "" || path.len >= 32767 { return Err("cannot stamp input " + path) }
+    // UTF-16 uses at most one code unit per byte of UTF-8, plus the terminator.
+    let capacity = path.len + 1
+    let wide = Bytes.with_capacity(capacity * 2) catch { return Err("cannot allocate input path") }
+    defer wide.destroy()
+    let name = builtin.lossy_to[i64](builtin.addr(wide.as_mut_ptr()))
+    if unsafe { MultiByteToWideChar(65001, 8, path, -1, name, builtin.lossy_to[i32](capacity)) } == 0 {
+        return Err("cannot decode input path " + path)
+    }
+    // FILE_READ_ATTRIBUTES, share read/write/delete, OPEN_EXISTING.
+    let file = unsafe { CreateFileW(name, 0x80, 7, 0, 3, 0, 0) }
+    if file == -1 { return Err("cannot open input metadata " + path) }
+    defer { let _closed = unsafe { CloseHandle(file) } }
+
+    let info = Bytes.with_capacity(40) catch { return Err("cannot allocate input metadata") }
+    defer info.destroy()
+    let address = builtin.lossy_to[i64](builtin.addr(info.as_mut_ptr()))
+    // FILE_BASIC_INFO includes change time, which detects a restored mtime.
+    if unsafe { GetFileInformationByHandleEx(file, 0, address, 40) } == 0 {
+        return Err("cannot read input timestamps " + path)
+    }
+    let modified = unsafe { ptr_load[i64](address, 2) }
+    let changed = unsafe { ptr_load[i64](address, 3) }
+    if modified <= 0 || changed <= 0 { return Err("input lacks change tracking " + path) }
+    // FILE_STANDARD_INFO gives the logical end of file after allocation size.
+    if unsafe { GetFileInformationByHandleEx(file, 1, address, 24) } == 0 {
+        return Err("cannot read input size " + path)
+    }
+    let size = unsafe { ptr_load[i64](address, 1) }
+    // FILE_ID_INFO gives the volume and file ID. Fall back to uncached
+    // processing on volumes whose IDs cannot fit the cache stamp.
+    if unsafe { GetFileInformationByHandleEx(file, 18, address, 24) } == 0 ||
+        unsafe { ptr_load[u64](address, 2) } != 0 {
+        return Err("cannot represent input identity " + path)
+    }
+    return Ok(InputFileStamp { target: path, device: unsafe { ptr_load[u64](address, 0) },
+        inode: unsafe { ptr_load[u64](address, 1) }, size: size, mtime_ns: modified, ctime_ns: changed })
+}
 
 fn hca_directory_stamp(path: String) -> i64 { return unsafe { keel_rt_host_file_stamp(path) } }
 

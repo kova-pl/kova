@@ -3302,6 +3302,7 @@ pub struct LkpCguOptions {
     pub stackless: bool = false,
     pub fingerprint: String = "",
     pub release_nonlto: bool = false,
+    pub balance_bodies: bool = false,
 }
 
 fn lkp_source_file_key(file: String) -> String {
@@ -3450,22 +3451,22 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     defer signatures.destroy()
     let mut i = 0
     let mut defined = 0
+    let mut total_weight = 0
+    let mut main_weight = 0
     while i < module.functions.len() {
         let f = module.functions.index_get(i)
         let name = f.signature.name
         if !f.is_extern {
             defined += 1
-            let source = lkp_cgu_source(f, options.release_nonlto)
-            if name != "main" && source != "" { let _added = files.insert(source) }
-        }
-        if options.release_nonlto {
-            // Preserve KIR order and declaration details that can affect
-            // lowering or optimization even in a shard without this body.
-            if f.source != "" {
-                let end = find_byte_offset(f.source, "\n", 0) ?? byte_len(f.source)
-                signatures.push(byte_slice(f.source, 0, end))
+            if options.balance_bodies {
+                let weight = byte_len(f.source)
+                total_weight += weight
+                if name == "main" { main_weight = weight }
+            } else {
+                let source = lkp_cgu_source(f, options.release_nonlto)
+                if name != "main" && source != "" { let _added = files.insert(source) }
             }
-        } else if name != "main" { signatures.push(lkp_signature_text(module, f)) }
+        }
         i += 1
     }
     let mut count = 1
@@ -3474,13 +3475,38 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         let requested = if max_cgus >= 2 { max_cgus } else if defined >= 128 { 16 } else if defined >= 16 { defined / 8 } else { 1 }
         if defined > 1 { count = if requested < defined { requested } else { defined } }
     }
+    let result = Vec[LkpShard].new()
     let affinity = files.len() >= 2
+    let bucket_weight = total_weight / count
+    let mut bucket = 0
+    let mut weight = main_weight
+    let mut occupied = main_weight != 0
+    let mut remaining = defined - (if occupied { 1 } else { 0 })
     i = 0
     while i < module.functions.len() {
         let f = module.functions.index_get(i)
         let name = f.signature.name
+        if options.release_nonlto {
+            // Keep ordered declarations that affect lowering in every shard's key.
+            if f.source != "" {
+                let end = find_byte_offset(f.source, "\n", 0) ?? byte_len(f.source)
+                signatures.push(byte_slice(f.source, 0, end))
+            }
+        } else if name != "main" || count > 1 { signatures.push(lkp_signature_text(module, f)) }
         if name == "main" { assigned.push(0) }
         else if f.is_extern { assigned.push(-1) }
+        else if options.balance_bodies {
+            // KIR emits related definitions together. Keep that order so LLVM
+            // can inline hot helpers while source bytes balance codegen work.
+            let later = count - 1 - bucket
+            if occupied && later > 0 && (weight >= bucket_weight * (bucket + 1) || remaining == later) {
+                bucket += 1
+            }
+            assigned.push(bucket)
+            weight += byte_len(f.source)
+            remaining -= 1
+            occupied = true
+        }
         else {
             let mut seed = name
             let source = lkp_cgu_source(f, options.release_nonlto)
@@ -3507,7 +3533,6 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     }
     let declaration_text = lkp_buffer_text(buffer)
     let declarations = if options.release_nonlto { blake3_hex(declaration_text) + "\n" } else { declaration_text }
-    let result = Vec[LkpShard].new()
     i = 0
     while i < count {
         let key_source = lkp_cgu_key_source(module, assigned, i, count, declarations, options.release_nonlto)

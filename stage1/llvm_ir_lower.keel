@@ -8,7 +8,7 @@ import llvm_kir_parse
 import llvm_ir_analysis
 import llvm_ir_stackless
 import std.fmt.{fmt_u64}
-import std.mem.{ArenaMgr}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
 import std.bytes.{Bytes, BytesErr}
 import std.crypto.{blake3_hex}
 import std.path.components.{PathView}
@@ -3458,6 +3458,10 @@ fn lil_vtable_method_symbol(table: String, f: LilFunction) -> String {
 
 fn lil_private_method(m: LilLowerer, trait_name: String, index: i64) -> Result[String, String] {
     if !m.options.optimized || m.private_traits.get(trait_name).is_none() { return Ok("") }
+    // The vtable owner emits the private thunk. Other CGUs call through the table.
+    if let Some(shard) = m.shard {
+        if !shard.defines_vtables { return Ok("") }
+    }
     let table = m.trait_tables.get(trait_name) ?? { return Ok("") }
     if table < 0 { return Ok("") }
     let mut at = lil_arg(m, table, 3)
@@ -5006,9 +5010,15 @@ fn lil_cached_timings(mut backend: LilBackend, count: i64) {
     backend.timings.index_set(7, 1)
 }
 
-fn lil_has_suspension_contracts(parsed: LkpModule) -> bool {
+fn lil_needs_coro_module(parsed: LkpModule, legacy_spawn: bool, optimized: bool) -> bool {
     for function in parsed.functions {
-        if function.suspension == "may_suspend" { return true }
+        if function.suspension == "may_suspend" || (optimized && function.suspension == "no_suspend") ||
+           (legacy_spawn && function.signature.name == "keel_vthread_spawn_native") { return true }
+    }
+    if legacy_spawn {
+        for instruction in parsed.instructions {
+            if instruction.opcode == "SPAWN_CLOSURE" { return true }
+        }
     }
     return false
 }
@@ -5146,17 +5156,23 @@ fn lil_cgu_open(options: LilBackendOptions, pic: bool, storage: Vec[Bytes]) -> R
     return Ok(LilCgu { handle: handle, error: error, target: LilTarget { kind: target.kind, triple: triple, data_layout: layout } })
 }
 
-fn lil_cgu_load(cgu: LilCgu, ll: String, opt: i64) -> Result[void, String] {
+fn lil_cgu_parse(cgu: LilCgu, ll: String) -> Result[void, String] {
     let ir = Bytes.from_str(ll) catch { return Err("cannot allocate LLVM assembly input") }
     defer ir.destroy()
     let status = unsafe { keel_llvm_bridge_cgu_load_ir(cgu.handle, ir.as_mut_ptr(),
                                                       builtin.lossy_to[usize](ir.len()), cgu.error.as_mut_ptr()) }
-    try lil_bridge_check(status, cgu.error, "load LLVM IR")
-    if opt > 0 || contains(ll, " presplitcoroutine") {
-        let level = if opt >= 4 { 2 } else { opt }
-        let optimized = unsafe { keel_llvm_bridge_cgu_optimize(cgu.handle, builtin.lossy_to[u32](level), cgu.error.as_mut_ptr()) }
-        try lil_bridge_check(optimized, cgu.error, "optimize LLVM IR")
-    }
+    return lil_bridge_check(status, cgu.error, "load LLVM IR")
+}
+
+fn lil_cgu_optimize(cgu: LilCgu, opt: i64) -> Result[void, String] {
+    let level = if opt >= 4 { 2 } else { opt }
+    let status = unsafe { keel_llvm_bridge_cgu_optimize(cgu.handle, builtin.lossy_to[u32](level), cgu.error.as_mut_ptr()) }
+    return lil_bridge_check(status, cgu.error, "optimize LLVM IR")
+}
+
+fn lil_cgu_load(cgu: LilCgu, ll: String, opt: i64) -> Result[void, String] {
+    try lil_cgu_parse(cgu, ll)
+    if opt > 0 || contains(ll, " presplitcoroutine") { try lil_cgu_optimize(cgu, opt) }
     return Ok(void)
 }
 
@@ -5504,11 +5520,34 @@ fn lil_emit_loaded_object(cgu: LilCgu, options: LilBackendOptions,
     return lil_bridge_check(status, cgu.error, "emit LLVM object")
 }
 
-fn lil_emit_object(backend: LilBackend, cgu: LilCgu, ll: String, options: LilBackendOptions,
-                   object: String, storage: Vec[Bytes]) -> Result[void, String] {
+fn lil_parse_object_ir(backend: LilBackend, cgu: LilCgu, opt: i64, lower: fn() -> Result[String, String]) -> Result[bool, String] {
+    let ll = try lower()
     let start = lil_now()
     defer lil_tick(backend, 2, start)
-    try lil_cgu_load(cgu, ll, options.opt_level)
+    try lil_cgu_parse(cgu, ll)
+    return Ok(opt > 0 || contains(ll, " presplitcoroutine"))
+}
+
+fn lil_emit_object(backend: LilBackend, cgu: LilCgu, options: LilBackendOptions,
+                   object: String, storage: Vec[Bytes], lower: fn() -> Result[String, String]) -> Result[void, String] {
+    // LLVM owns its parsed module before optimization or object emission begins.
+    let scratch = ArenaMgr.create(9223372036854775807)
+    let loaded: Result[bool, Result[Bytes, BytesErr]] = with (mem: scratch) {
+        match lil_parse_object_ir(backend, cgu, options.opt_level, lower) {
+            Ok(optimize) => Ok(optimize),
+            Err(message) => Err(Bytes.owned_from_str(message)),
+        }
+    }
+    scratch.destroy()
+    let optimize = loaded catch error {
+        let copy = error catch { return Err("cannot retain CGU codegen error") }
+        defer copy.destroy()
+        let message = copy.to_str() catch { return Err("cannot read CGU codegen error") }
+        return Err(message)
+    }
+    let start = lil_now()
+    defer lil_tick(backend, 2, start)
+    if optimize { try lil_cgu_optimize(cgu, options.opt_level) }
     return lil_emit_loaded_object(cgu, options, object, storage)
 }
 
@@ -5550,11 +5589,11 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
     return lil_bridge_link(cgu, kind, output, args, storage)
 }
 
-fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, release: bool) -> i64 {
-    if !release && (options.opt_level != 0 || options.keep_object != "" || options.split_dwarf_name != "" || kind == 4 ||
-       lis_coro_mode_enables_stackless(coro, options.opt_level, false)) { return -1 }
+fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, target: LilTarget) -> i64 {
+    if options.keep_object != "" || options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
+       (target.kind != 1 && options.opt_level != 0) || coro == "stackless" { return -1 }
     let configured = unsafe { keel_env_get("KEEL_CGU_COUNT") }
-    let requested = parse_i64(configured) ?? { return if release { 4 } else { 0 } }
+    let requested = parse_i64(configured) ?? { return 0 }
     return if requested <= 1 { -1 } else { requested }
 }
 
@@ -5565,19 +5604,23 @@ fn lil_can_shard_release(options: LilBackendOptions, kind: u32, target: LilTarge
         !contains(kir, "keel_vthread_spawn_native") && !contains(kir, "may_suspend") && !contains(kir, "no_suspend")
 }
 
-fn lil_load_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
-                  parsed: LkpModule, options: LilBackendOptions, kind: u32,
-                  target: LilTarget, cgu: LilCgu) -> Result[void, String] {
-    let start = lil_now()
-    let lowering = lil_lower_options(options, target, selection.defines_vtables && (kind == 1 || kind == 3))
-    let ll = lil_run_lower(nodes, lowering, Some(parsed), Some(selection), kind == 2) catch message {
-        lil_tick(backend, 1, start)
-        return Err(message)
+fn lil_auto_cgus(parsed: LkpModule, release: bool) -> i64 {
+    let mut definitions = 0
+    for function in parsed.functions {
+        if !function.is_extern { definitions += 1 }
     }
-    lil_tick(backend, 1, start)
-    let load_start = lil_now()
-    defer lil_tick(backend, 2, load_start)
-    return lil_cgu_load(cgu, ll, options.opt_level)
+    if definitions >= 256 { return 8 }
+    // Keep the release cache useful for smaller builds with file-level affinity.
+    if definitions >= 64 || (release && definitions >= 16) { return 4 }
+    return 1
+}
+
+fn lil_lower_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
+                   parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget) -> Result[String, String] {
+    let start = lil_now()
+    defer lil_tick(backend, 1, start)
+    let lowering = lil_lower_options(options, target, selection.defines_vtables && (kind == 1 || kind == 3))
+    return lil_run_lower(nodes, lowering, Some(parsed), Some(selection), kind == 2)
 }
 
 fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
@@ -5589,59 +5632,42 @@ fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec
         || { return lil_cgu_open(options, kind <= 2, storage) },
         |cgu: LilCgu| { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } },
         |cgu: LilCgu| {
-            return lil_emit_shard(backend, selection, nodes, parsed, options, kind, target, cgu, object, storage)
+            return lil_emit_object(backend, cgu, options, object, storage, || {
+                return lil_lower_shard(backend, selection, nodes, parsed, options, kind, target)
+            })
         })
 }
 
-fn lil_emit_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
-                  parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
-                  cgu: LilCgu, object: String, storage: Vec[Bytes]) -> Result[void, String] {
-    // Once LLVM owns the parsed module, release the lowering tables and IR
-    // text before the object-emission worker loads its own copy of the module.
-    let scratch = ArenaMgr.create(9223372036854775807)
-    let no_error: Option[Result[Bytes, BytesErr]] = None
-    let loaded = with (mem: scratch) {
-        match lil_load_shard(backend, selection, nodes, parsed, options, kind, target, cgu) {
-            Ok(_) => no_error,
-            Err(message) => Some(Bytes.owned_from_str(message)),
-        }
-    }
-    scratch.destroy()
-    if let Some(error) = loaded {
-        let copy = error catch { return Err("cannot retain CGU codegen error") }
-        defer copy.destroy()
-        let message = copy.to_str() catch { return Err("cannot read CGU codegen error") }
-        return Err(message)
-    }
-    let start = lil_now()
-    defer lil_tick(backend, 2, start)
-    return lil_emit_loaded_object(cgu, options, object, storage)
+struct LilShardWork {
+    shard: LkpShard,
+    options: LilBackendOptions,
+    object: String,
+    cached: String = "",
+    lock: i64 = 0,
 }
 
-struct LilShardObject { path: String, hit: bool }
+fn lil_claim_shard(work: LilShardWork, cache: LilCacheConfig, ops: Option[LilCacheServices],
+                   dwarf: bool) -> Result[LilShardWork, String] {
+    let mut claimed = work
+    if let Some(access) = ops {
+        let key = work.shard.key
+        if let Some(path) = access.lookup(cache.root, key, dwarf) {
+            claimed.cached = path
+            return Ok(claimed)
+        }
+        claimed.lock = try access.lock(cache.root, key)
+        if let Some(path) = access.lookup(cache.root, key, dwarf) { claimed.cached = path }
+        else if dwarf {
+            claimed.options.split_dwarf_name = access.object_path(cache.root, key) + ".dwo"
+            claimed.options.split_dwarf_output = work.object + ".dwo"
+        }
+    }
+    return Ok(claimed)
+}
 
-fn lil_resolve_shard(backend: LilBackend, nodes: Vec[LilKirNode], parsed: LkpModule, shard: LkpShard,
-                     mut options: LilBackendOptions, kind: u32, target: LilTarget, object: String,
-                     cache: LilCacheConfig, services: Option[LilCacheServices], dwarf: bool) -> Result[LilShardObject, String] {
-    let key = shard.key
-    let ops: Option[LilCacheServices] = if cache.root != "" { services } else { None }
-    let mut lock: i64 = 0
-    if let Some(access) = ops {
-        if let Some(path) = access.lookup(cache.root, key, dwarf) { return Ok(LilShardObject { path: path, hit: true }) }
-        lock = try access.lock(cache.root, key)
-    }
-    defer {
-        if let Some(access) = ops {
-            if lock != 0 { access.unlock(lock) }
-        }
-    }
-    if let Some(access) = ops {
-        if let Some(path) = access.lookup(cache.root, key, dwarf) { return Ok(LilShardObject { path: path, hit: true }) }
-        if dwarf {
-            options.split_dwarf_name = access.object_path(cache.root, key) + ".dwo"
-            options.split_dwarf_output = object + ".dwo"
-        }
-    }
+fn lil_compile_shard(backend: LilBackend, nodes: Vec[LilKirNode], parsed: LkpModule, work: LilShardWork,
+                     kind: u32, target: LilTarget) -> Result[void, String] {
+    let shard = work.shard
     let definitions = HashMap[String, bool].new()
     defer definitions.destroy()
     for symbol in shard.symbols {
@@ -5649,12 +5675,139 @@ fn lil_resolve_shard(backend: LilBackend, nodes: Vec[LilKirNode], parsed: LkpMod
             definitions.insert(parsed.functions.index_get(symbol.function_id).signature.name, true)
         }
     }
-    try lil_build_shard(backend, LilShardSelection { definitions: definitions, defines_vtables: shard.defines_vtables },
-        nodes, parsed, options, kind, target, object)
-    let path = if let Some(access) = ops {
-        try access.publish(cache.root, key, object, options.split_dwarf_output, options.opt_level != 0)
-    } else { object }
-    return Ok(LilShardObject { path: path, hit: false })
+    return lil_build_shard(backend, LilShardSelection { definitions: definitions, defines_vtables: shard.defines_vtables },
+        nodes, parsed, work.options, kind, target, work.object)
+}
+
+// HANDLE on Windows and pthread_t on supported Unix hosts are native words.
+extern "C" fn keel_os_worker_start(thread: *mut usize, entry: extern "C" fn(*mut void) -> void, arg: *mut void) -> bool
+extern "C" fn keel_os_thread_join(thread: usize) -> void
+
+struct LilShardJob {
+    work: LilShardWork,
+    nodes: Vec[LilKirNode],
+    parsed: LkpModule,
+    kind: u32,
+    target: LilTarget,
+    lower_us: i64 = 0,
+    codegen_us: i64 = 0,
+    error: Option[Result[Bytes, BytesErr]] = None,
+}
+
+fn lil_run_shard_job(address: i64) {
+    let mut job = unsafe { ptr_load[LilShardJob](address, 0) }
+    let arena = ArenaMgr.create(9223372036854775807)
+    with (mem: arena) {
+        let backend = lil_backend_create(LilRoots {}, LilHooks {})
+        defer lil_backend_destroy(backend)
+        lil_compile_shard(backend, job.nodes, job.parsed, job.work, job.kind, job.target) catch message {
+            job.error = Some(Bytes.owned_from_str(message))
+        }
+        job.lower_us = lil_backend_last_timing_us(backend, 1)
+        job.codegen_us = lil_backend_last_timing_us(backend, 2)
+    }
+    arena.destroy()
+    unsafe { ptr_store[LilShardJob](address, 0, job) }
+}
+
+struct LilShardWorker { address: i64, thread: usize }
+
+fn lil_start_shard(job: LilShardJob) -> Option[LilShardWorker] {
+    let handle_offset = sizeof[LilShardJob]()
+    let address = __alloc_state(handle_offset + sizeof[usize]())
+    if address == 0 { return None }
+    let entry: extern "C" fn(*mut void) -> void = |arg: *mut void| {
+        lil_run_shard_job(builtin.lossy_to[i64](builtin.addr(arg)))
+    }
+    unsafe { ptr_store[LilShardJob](address, 0, job) }
+    let started = unsafe {
+        keel_os_worker_start(ptr.from_addr[*mut usize](builtin.lossy_to[usize](address + handle_offset)),
+            entry, ptr.from_addr[*mut void](builtin.lossy_to[usize](address)))
+    }
+    // Exhausted thread resources still allow this shard to run on the caller.
+    if !started { lil_run_shard_job(address) }
+    let thread = if started { unsafe { ptr_load[usize](address + handle_offset, 0) } } else { 0 }
+    return Some(LilShardWorker { address: address, thread: thread })
+}
+
+fn lil_shard_jobs() -> i64 {
+    let requested = parse_i64(unsafe { keel_env_get("KEEL_CGU_JOBS") }) ?? 2
+    return if requested < 1 { 1 } else if requested > 8 { 8 } else { requested }
+}
+
+fn lil_compile_batch(mut backend: LilBackend, nodes: Vec[LilKirNode], parsed: LkpModule,
+                     batch: Vec[LilShardWork], kind: u32, target: LilTarget) -> Result[void, String] {
+    let workers = Vec[LilShardWorker].new()
+    defer workers.destroy()
+    let mut serial_error = ""
+    for work in batch {
+        if work.cached != "" { continue }
+        if batch.len() > 1 {
+            if let Some(worker) = lil_start_shard(LilShardJob {
+                work: work, nodes: nodes, parsed: parsed, kind: kind, target: target,
+            }) {
+                workers.push(worker)
+                continue
+            }
+        }
+        lil_compile_shard(backend, nodes, parsed, work, kind, target) catch message {
+            serial_error = message
+            break
+        }
+    }
+    let mut diagnostic = ""
+    // Join every worker before freeing inputs or returning any diagnostic.
+    // Phase timings sum work across independent CGUs, including overlap.
+    for worker in workers {
+        if worker.thread != 0 { unsafe { keel_os_thread_join(worker.thread) } }
+        let job = unsafe { ptr_load[LilShardJob](worker.address, 0) }
+        __free_state(worker.address)
+        backend.timings.index_set(1, backend.timings.index_get(1) + job.lower_us)
+        backend.timings.index_set(2, backend.timings.index_get(2) + job.codegen_us)
+        if let Some(error) = job.error {
+            match error {
+                Ok(copy) => {
+                    if diagnostic == "" { diagnostic = copy.to_str() catch { "cannot read CGU codegen error" } }
+                    copy.destroy()
+                },
+                Err(_) => { if diagnostic == "" { diagnostic = "cannot retain CGU codegen error" } },
+            }
+        }
+    }
+    if diagnostic != "" { return Err(diagnostic) }
+    if serial_error != "" { return Err(serial_error) }
+    return Ok(void)
+}
+
+fn lil_link_shard_batch(mut backend: LilBackend, nodes: Vec[LilKirNode], parsed: LkpModule, shards: Vec[LkpShard],
+                        first: i64, end: i64, options: LilBackendOptions, kind: u32, target: LilTarget,
+                        scratch: String, cache: LilCacheConfig, ops: Option[LilCacheServices], dwarf: bool,
+                        objects: Vec[String], keys: Vec[String]) -> Result[void, String] {
+    let batch = Vec[LilShardWork].new()
+    defer batch.destroy()
+    defer {
+        if let Some(access) = ops {
+            for work in batch { if work.lock != 0 { access.unlock(work.lock) } }
+        }
+    }
+    // The shard key includes its index. Claim in index order across builds
+    // so concurrent writers cannot deadlock, and publish on the caller.
+    for i in first..end {
+        let shard = shards.index_get(i)
+        let object = path_join(scratch, "module-" + i64_text(shard.index) + ".o")
+        batch.push(try lil_claim_shard(LilShardWork { shard: shard, options: options, object: object }, cache, ops, dwarf))
+    }
+    try lil_compile_batch(backend, nodes, parsed, batch, kind, target)
+    for work in batch {
+        let path = if work.cached != "" { work.cached } else if let Some(access) = ops {
+            try access.publish(cache.root, work.shard.key, work.object, work.options.split_dwarf_output, work.options.opt_level != 0)
+        } else { work.object }
+        let timing = if work.cached != "" { 5 } else { 6 }
+        backend.timings.index_set(timing, backend.timings.index_get(timing) + 1)
+        objects.push(path)
+        keys.push(work.shard.key)
+    }
+    return Ok(void)
 }
 
 fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
@@ -5682,16 +5835,16 @@ fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: Stri
         }
     }
     backend.timings.index_set(4, shards.len())
-    for shard in shards {
-        let scratch_object = path_join(scratch, "module-" + i64_text(shard.index) + ".o")
-        let object = lil_resolve_shard(backend, nodes, parsed, shard, options, kind, cgu.target,
-            scratch_object, cache, services, dwarf) catch message {
+    let ops: Option[LilCacheServices] = if cache.root != "" { services } else { None }
+    let jobs = lil_shard_jobs()
+    let mut first = 0
+    while first < shards.len() {
+        let end = if shards.len() - first < jobs { shards.len() } else { first + jobs }
+        lil_link_shard_batch(backend, nodes, parsed, shards, first, end, options, kind, cgu.target,
+            scratch, cache, ops, dwarf, objects, keys) catch message {
             return lil_backend_status(3, "kir CGU codegen error: " + message)
         }
-        let timing = if object.hit { 5 } else { 6 }
-        backend.timings.index_set(timing, backend.timings.index_get(timing) + 1)
-        objects.push(object.path)
-        keys.push(shard.key)
+        first = end
     }
     lil_link_objects(backend, cgu, kind, output, options, objects, storage) catch message {
         return lil_backend_status(4, message)
@@ -5700,7 +5853,7 @@ fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: Stri
         if manifest != "" { access.manifest_store(cache.root, manifest, keys) catch {} }
     }
     // Mach-O debug maps reference each input object after linking.
-    retain = options.opt_level == 0 && cache.root == "" && unsafe { keel_rt_host_os() } == "macos" && kind != 0
+    retain = cache.root == "" && options.opt_level == 0 && unsafe { keel_rt_host_os() } == "macos" && kind != 0
     return lil_backend_status(0, "")
 }
 
@@ -5739,17 +5892,20 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
 
     let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
     let release = lil_can_shard_release(options, kind, cgu.target, kir)
-    let requested = lil_requested_cgus(options, kind, coro, release)
-    let shardable = requested >= 0 && (kind != 2 || requested >= 2) && backend.hooks.transform.is_none()
-    let services: Option[LilCacheServices] = if shardable { context.get(LIL_CACHE_SERVICES) } else { None }
-    let cache = if let Some(access) = services { access.configure(options, cgu.target, kind) } else { LilCacheConfig {} }
+    let requested = lil_requested_cgus(options, kind, coro, cgu.target)
+    let shardable = requested >= 0 && backend.hooks.transform.is_none()
+    let services: Option[LilCacheServices] = if shardable && (options.opt_level == 0 || release) {
+        context.get(LIL_CACHE_SERVICES)
+    } else { None }
+    let mut cache = if let Some(access) = services { access.configure(options, cgu.target, kind) } else { LilCacheConfig {} }
+    if cache.fingerprint != "" && options.self_link { cache.fingerprint = cache.fingerprint + "\nself-link" }
     let dwarf = !release && cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux" &&
         lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
     let mut manifest = ""
     if cache.root != "" && !options.require_materialization {
         if let Some(access) = services {
             manifest = access.manifest_key(cache.fingerprint, requested, options.retain_debug_object, kir)
-            let limit = if requested >= 2 { requested } else { 16 }
+            let limit = if requested >= 2 { requested } else if target_kind == 1 { 8 } else { 16 }
             if let Some(objects) = access.manifest_lookup(cache.root, manifest, limit, dwarf) {
                 defer objects.destroy()
                 if let Ok(_) = lil_link_objects(backend, cgu, kind, output, options, objects, storage) {
@@ -5767,23 +5923,31 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     }
     defer lkp_free_module(parsed)
     lil_tick(backend, 0, parse_start)
-    if shardable && !lil_has_suspension_contracts(parsed) {
-        let shards = lkp_partition_cgus(parsed, requested, LkpCguOptions {
-            shared_library: kind == 2, fingerprint: cache.fingerprint, release_nonlto: release,
+    let count = if requested == 0 && target_kind == 1 { lil_auto_cgus(parsed, release) } else { requested }
+    let coff_executable = kind == 1 && options.opt_level == 0 && contains(cgu.target.triple, "-windows-")
+    let legacy_spawn = lis_coro_mode_enables_stackless(coro, options.opt_level, false)
+    if shardable && count != 1 && !lil_needs_coro_module(parsed, legacy_spawn, options.opt_level != 0) {
+        // Self-links can afford repartitioning after a body edit in exchange
+        // for balanced large functions. Other builds retain cache affinity.
+        let shards = lkp_partition_cgus(parsed, count, LkpCguOptions {
+            shared_library: kind == 2, fingerprint: cache.fingerprint,
+            balance_bodies: options.self_link, release_nonlto: release,
         })
         defer lkp_free_shards(shards)
         if shards.len() > 1 {
-            return lil_link_shards(backend, cgu, kind, output, options, parsed, kir, shards, storage,
+            let result = lil_link_shards(backend, cgu, kind, output, options, parsed, kir, shards, storage,
                 services, cache, manifest, dwarf)
+            // COFF resolves references before discarding dead sections. A
+            // single O0 module can eliminate dead private functions earlier.
+            if !coff_executable || requested != 0 || result.status != 4 ||
+               !contains(result.diagnostic, "undefined symbol") { return result }
+            for i in 4..7 { backend.timings.set(i, 0) }
         }
     }
 
     let mut lowering = lil_lower_options(options, cgu.target, kind == 1 || kind == 3)
     // A single COFF executable object can discard unused private definitions.
-    lowering.coff_executable = kind == 1 && options.opt_level == 0 && contains(cgu.target.triple, "-windows-")
-    let ll = lil_prepare(backend, parsed, kir, lowering, kind == 2) catch message {
-        return lil_backend_status(3, message)
-    }
+    lowering.coff_executable = coff_executable
     let scratch = if options.keep_object != "" || (options.retain_debug_object && options.opt_level == 0) { "" }
                   else { unsafe { keel_make_temp_dir("keel-lil-") } }
     let object = if options.keep_object != "" { options.keep_object }
@@ -5798,7 +5962,9 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     }
     if object == options.split_dwarf_output { return lil_backend_status(1, "object and split DWARF outputs must be distinct") }
 
-    lil_emit_object(backend, cgu, ll, options, object, storage) catch message {
+    lil_emit_object(backend, cgu, options, object, storage, || {
+        return lil_prepare(backend, parsed, kir, lowering, kind == 2)
+    }) catch message {
         return lil_backend_status(3, message)
     }
 

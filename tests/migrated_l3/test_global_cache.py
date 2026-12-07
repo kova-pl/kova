@@ -116,7 +116,7 @@ WHITE_BOX_GAPS = (
     "the CLI performs source-to-KIR compilation.",
     "test_module_manifest:113-117 — LLVM verification invalidation/reuse and "
     "-O2 total == 0. Partial CLI evidence: --verify-llvm produces 0 hits then "
-    "all hits; --opt=2 reports cgu_total == 0. Exact CodegenOptions.verify_llvm "
+    "all hits; --opt=2 does not reuse O0 objects. Exact CodegenOptions.verify_llvm "
     "fingerprint and materialized()/full_hit() predicates are internal.",
     "test_module_manifest:119-125 — missing object disables the skip and "
     "repair restores full hits. Partial CLI evidence: deleting a cgu-*.o "
@@ -418,15 +418,11 @@ class GlobalCacheCase(unittest.TestCase):
         worktree = self.make_worktree("worktree-opt")
         self.build(worktree, expect_cold=True)
         binary, optimized, _ = self.build(worktree, "program-opt", "--opt=2")
+        self.assertEqual((optimized["cgu_total"], optimized["cgu_hits"], optimized["cgu_misses"]),
+                         (4, 0, 4), optimized)
         self.assertEqual(self.run_binary(binary), (41, ""))
-        self.assertEqual(optimized["cgu_hits"], 0, optimized)
-        if os.name == "nt":
-            self.assertEqual(optimized["cgu_total"], 0, optimized)
-        else:
-            self.assertGreaterEqual(optimized["cgu_total"], 2, optimized)
-            self.assertEqual(optimized["cgu_misses"], optimized["cgu_total"], optimized)
-            _, warm, _ = self.build(worktree, "program-opt", "--opt=2", expect_cold=False)
-            self.assertEqual(warm["cgu_hits"], optimized["cgu_total"], warm)
+        if os.name != "nt":
+            self.build(worktree, "program-opt", "--opt=2", expect_cold=False)
 
     def test_missing_cgu_object_rebuilds_one_and_then_repairs(self) -> None:
         # source:119-125: removing an object yields one miss; the next build

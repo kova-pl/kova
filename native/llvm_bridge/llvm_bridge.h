@@ -148,6 +148,12 @@ typedef struct keel_llvm_bridge_link_options {
  * has a symbol table, and uses the format indicated by its first member.
  */
 #ifndef KEEL_LLVM_BRIDGE_USE_STUBS
+/* Executables using object emission or linking must dispatch
+ * "__internal_llvm_worker <request>" to this function and return its exit code.
+ * This entry point runs once in a dedicated child process.
+ */
+int32_t keel_llvm_bridge_worker_entry(const char *request_path);
+
 /* Return the compressed size including gzip framing, or -1 on failure. */
 int64_t keel_llvm_bridge_gzip_size(const uint8_t *data, int64_t size);
 /* Write JSON records (name, flags, kind, size) from a Wasm object or archive.

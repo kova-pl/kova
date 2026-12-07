@@ -43,12 +43,28 @@ class Fixture(unittest.TestCase):
             path.chmod(path.stat().st_mode | stat.S_IXUSR)
         return path
 
-    def fake_compiler(self, *, fail: set[str] | None = None, delay: float = 0.0) -> Path:
+    def fake_compiler(
+        self, *, fail: set[str] | None = None, delay: float = 0.0,
+        jobs: int | None = None, active: Path | None = None,
+    ) -> Path:
         compiler = self.write("build/kova", f"""#!{sys.executable}
-import os, pathlib, sys, time
-time.sleep({delay!r})
+import json, os, pathlib, sys, time
+if sys.argv[1:] == ["resources", "status", "--json"]:
+    if {jobs!r} is None:
+        sys.exit(127)
+    print(json.dumps({{"schema": "kova.arg.status.v1", "test_jobs": {jobs!r}}}))
+    sys.exit(0)
 if os.environ.get("KEELC") != sys.argv[0]:
     sys.exit("nested tests must use the selected compiler")
+marker = {str(active) if active is not None else None!r}
+if marker is None:
+    time.sleep({delay!r})
+else:
+    with open(marker, "x"):
+        try:
+            time.sleep({delay!r})
+        finally:
+            os.unlink(marker)
 suite = sys.argv[2]
 failed = {sorted(fail or [])!r}
 if suite in failed:
@@ -149,6 +165,48 @@ class DiscoveryTests(Fixture):
 
 
 class RunnerTests(Fixture):
+    def test_budget_uses_governor_and_intersects_both_caps(self):
+        compiler = self.fake_compiler(jobs=6)
+        with patch.dict(os.environ, KOVA_MAX_JOBS="3"):
+            budget = discover.select_job_budget(self.root, compiler, 2, 8)
+        self.assertEqual(budget, discover.JobBudget(2, 3, "kova-resources"))
+        with patch.dict(os.environ, KOVA_MAX_JOBS=""):
+            budget = discover.select_job_budget(self.root, compiler, None, 8)
+        self.assertEqual(budget, discover.JobBudget(6, 6, "kova-resources"))
+
+    def test_legacy_compiler_keeps_one_shared_slot(self):
+        with patch.dict(os.environ, KOVA_MAX_JOBS="20"):
+            budget = discover.select_job_budget(self.root, self.fake_compiler(), 8, 8)
+        self.assertEqual(budget, discover.JobBudget(1, 1, "conservative-fallback"))
+
+    @unittest.skipIf(os.name == "nt", "fixture requires executable shebangs")
+    def test_independent_runners_share_slots_even_with_different_temp_roots(self):
+        compiler = self.fake_compiler(jobs=1, delay=0.25, active=self.root / "active")
+        self.write("other/tests/conformance/other.keel", "@test\nfn other() {}\n")
+        runners = []
+        for root in (self.root, self.root / "other"):
+            temporary = root / "tmp"
+            temporary.mkdir()
+            runners.append(subprocess.Popen(
+                [
+                    sys.executable, "-B", str(SCRIPT), "--root", str(root),
+                    "--compiler", str(compiler), "--suite", "tests/conformance",
+                    "--parallel", "4", "--json",
+                ],
+                env=dict(os.environ, KOVA_MAX_JOBS="", TMPDIR=str(temporary)),
+                text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ))
+        try:
+            outputs = [runner.communicate(timeout=20) for runner in runners]
+        finally:
+            for runner in runners:
+                if runner.poll() is None:
+                    runner.kill()
+                    runner.communicate()
+        for runner, (stdout, stderr) in zip(runners, outputs):
+            self.assertEqual(runner.returncode, 0, stdout + stderr)
+            self.assertEqual(json.loads(stdout)["summary"]["job_budget"]["shared_slots"], 1)
+
     def test_passing_runner_text_and_json(self):
         compiler = self.fake_compiler()
         with redirect_stdout(io.StringIO()) as output:

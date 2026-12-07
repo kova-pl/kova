@@ -44,10 +44,7 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertIn("--build-type Release --github-output", keys["run"])
         self.assertIn("runner.os == 'Windows' && 'python' || 'python3'", keys["run"])
         self.assertEqual(keys["env"]["KEEL_GLOBAL_CACHE_DIR"], CAS_DIR)
-        self.assertEqual(keys["env"]["KEEL_BRIDGE_WORKER_CACHE_DIR"],
-                         "${{ runner.temp }}/kova-ci-bridge-workers")
         self.assertIn("KEEL_GLOBAL_CACHE_DIR=%s", keys["run"])
-        self.assertIn("KEEL_BRIDGE_WORKER_CACHE_DIR=%s", keys["run"])
         self.assertIn("KEEL_CGU_CACHE=1", keys["run"])
         self.assertIn("$GITHUB_ENV", keys["run"])
 
@@ -214,6 +211,18 @@ class WorkflowCacheTests(unittest.TestCase):
                                      "${{ env.CAS_SHARD_PREFIX }}${{ github.sha }}")
                     prune = next(step for step in steps if step.get("id") == "prune-cas")
                     self.assert_cache_save(steps, CAS_DIR, restore["with"]["key"], prune)
+
+    def test_windows_ctest_archive_uses_workspace_as_current_directory(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        for action, job in (("Pack", "build"), ("Unpack", "tests")):
+            with self.subTest(action=action):
+                step = next(step for step in jobs[f"windows-x64-{job}"]["steps"]
+                            if step.get("name") == f"{action} the CTest inputs")
+                self.assertEqual(step["shell"], "bash")
+                self.assertNotRegex(step["run"].replace("\\\n", " "), r"\btar\s+[^\n]*\s-C\s")
+                self.assertIn('workspace=$(cygpath -au "$workspace")', step["run"])
+                self.assertIn('runner_temp=$(cygpath -au "$runner_temp")', step["run"])
+                self.assertIn('cd "$workspace"', step["run"])
 
     @unittest.skipUnless(shutil.which("ctest") and shutil.which("bash"), "requires CTest and Bash")
     def test_shards_cover_the_ctest_inventory_once(self):

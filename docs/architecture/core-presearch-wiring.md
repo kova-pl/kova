@@ -24,12 +24,14 @@ The macOS ARM64 signer remains a standalone module. The live LLD image has
 trampoline table. The current refresh routine requires 16 KiB slots and a
 verified patch layout. Changed images continue through the full native link.
 
-The release shard path is limited to ordinary executables. Self-link, retained
-objects, explicit split DWARF, release line tables, COFF, LLVM inspection, and
-programs with suspension contracts or native vthread spawning use the existing
-whole-module path. The self-host fixed-point check exercises that path. The
-release-cache regression exercises `-O2` and `-O3` with fresh caches, warm object
-hits, a private-body edit, and an output comparison with the CGU cache disabled.
+The persistent release CGU cache serves ordinary ELF and Mach-O executables.
+Eligible builds default to four shards starting at 16 definitions and eight
+starting at 256. Other native builds can still use the adaptive backend and
+its bounded parallel CGU batches. Retaining an object, emitting split DWARF
+or release line tables, or requiring module-wide coroutine lowering keeps a
+single CGU. The self-host fixed-point check retains an object. The release-cache
+regression exercises `-O2` and `-O3` with fresh caches, warm object hits, a
+private-body edit, and an output comparison with the CGU cache disabled.
 Release function origins travel inside their KIR function segments. This keeps
 the frontend package patch path available when an edit changes only a body.
 
@@ -52,7 +54,7 @@ The baseline reaches `link_action_input`, `input_discovery_index`,
 the eight call sites above, the new closure reaches `c3_cas_quota_audit`,
 `s0_perf_baseline`, `chunk_kview`, `lean_disk_gc`, and `pass_fingerprint`.
 
-## macOS arm64 benchmark
+## macOS arm64 benchmark before the merge
 
 Measured on an Apple M2 Max running macOS 27.0.1 and LLVM 23.1.6. Both `kova`
 executables were built in Release configuration using the pinned v0.4.3 Stage-0.
@@ -90,7 +92,7 @@ python3 scripts/bench_core_presearch.py "$baseline_build/kova" "$wired_build/kov
   --baseline-root "$baseline_checkout" --repeat 3 --output "$benchmark_json"
 ```
 
-## Verification
+## Verification before the merge
 
 The macOS arm64 v0.4.3 release archive matched `bootstrap.lock` with SHA-256
 `eee6113469b60ce594d9714ef3e5f199aa9faa1c58f45413dd9bbb435e376212`.
