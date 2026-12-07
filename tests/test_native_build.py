@@ -621,6 +621,35 @@ def test_check_snapshot_cache(work, env):
     assert broken.stdout == reference.stdout
 
 
+def test_scc_package_planning(work, env):
+    root = work / "scc-planning"
+    write(root / "keel.mod", '.{ name: "scc_planning", }\n')
+    write(root / "src/main.keel", "package scc_planning\nimport user\nfn main() -> i64 { return value() }\n")
+    user = root / "src/user/user.keel"
+    dependency = root / "src/zdep/zdep.keel"
+    write(user, "package user\nimport zdep\npub fn value() -> i64 { return number() + 1 }\n")
+    write(dependency, "package zdep\npub fn number() -> i64 { return 3 }\n")
+    command = [compiler, "build", root, "--timings", "--format=json"]
+    run(command, work, env)
+    write(user, user.read_text().replace("+ 1", "+ 2"))
+    write(dependency, dependency.read_text().replace("return 3", "return 4"))
+    patched = run(command, work, env)
+    assert "scheduled frontend SCC patches: 2" in patched.stderr, patched.stderr
+    assert patched.stderr.index("package patch candidate: zdep") < patched.stderr.index("package patch candidate: user")
+    timings, = [row for line in patched.stdout.splitlines() if "frontend_patch_hits" in (row := json.loads(line))]
+    assert timings["frontend_patch_hits"] == 2, (timings, patched.stderr)
+
+    # Separate modules in a package can close a package SCC while the file
+    # import graph stays acyclic.
+    helper = root / "src/user/helper.keel"
+    write(helper, "package user\npub fn bias() -> i64 { return 5 }\n")
+    write(dependency, "package zdep\nimport user.helper\npub fn number() -> i64 { return bias() }\n")
+    run(command, work, env)
+    write(dependency, dependency.read_text().replace("return bias()", "return bias() + 1"))
+    rebuilt = run(command, work, env)
+    assert "edited dependency SCC requires a joint frontend pass" in rebuilt.stderr, rebuilt.stderr
+
+
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
@@ -636,3 +665,4 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_package_patch_builtin_shadowing(work, env)
     test_package_patch_json_diagnostics(work, env)
     test_check_snapshot_cache(work, env)
+    test_scc_package_planning(work, env)

@@ -7,6 +7,7 @@ import host_project_build
 import opt.cacheable_env_key.{cacheable_environment_fingerprint}
 import opt.kbir_flat_snapshot.{encode_compiler_snapshot, open_compiler_snapshot}
 import opt.projection_cas.{ProjectionCas, ProjectionCasKey}
+import opt.scc_batch_switch.{scc_dependency_batches}
 import opt.state_schema_v1.{StateSnapshotKind}
 import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import opt.std_kbm3_bundle.{StdKbm3Export}
@@ -568,6 +569,7 @@ fn hfc_hash_files(material: i64, files: Vec[HfcFile]) {
 struct HfcPackage {
     name: String,
     files: Vec[String],
+    dependencies: Vec[String],
     functions: Vec[String],
     imports: String,
     surface: String,
@@ -599,6 +601,7 @@ struct HfcSession {
     loaded: Vec[String],
     patches: Vec[HfcPatch],
     imports: HashMap[String, String],
+    import_graph: HashMap[String, Vec[String]],
     surfaces: HashMap[String, String],
     projections: HashMap[String, String],
     displays: HashMap[String, String],
@@ -618,8 +621,10 @@ fn hfc_destroy_packages(packages: Vec[HfcPackage]) {
     for pkg in packages {
         let files = pkg.files
         let functions = pkg.functions
+        let dependencies = pkg.dependencies
         files.destroy()
         functions.destroy()
+        dependencies.destroy()
     }
     packages.destroy()
 }
@@ -647,6 +652,7 @@ fn hfc_destroy_session(session: HfcSession) {
     let loaded = session.loaded
     let patches = session.patches
     let imports = session.imports
+    let import_graph = session.import_graph
     let surfaces = session.surfaces
     let projections = session.projections
     let displays = session.displays
@@ -662,6 +668,8 @@ fn hfc_destroy_session(session: HfcSession) {
     loaded.destroy()
     patches.destroy()
     imports.destroy()
+    for i in 0..import_graph.len() { import_graph.iter_get(i).value.destroy() }
+    import_graph.destroy()
     surfaces.destroy()
     projections.destroy()
     displays.destroy()
@@ -708,8 +716,13 @@ fn hfc_parse_package(json: String) -> Result[HfcPackage, String] {
         files.destroy()
         return Err(error)
     }
+    let dependencies = hfc_json_strings(build_json_raw(json, "dependencies")) catch error {
+        files.destroy()
+        functions.destroy()
+        return Err(error)
+    }
     return Ok(HfcPackage {
-        name: name, files: files, functions: functions, imports: build_json_text(json, "imports"),
+        name: name, files: files, functions: functions, dependencies: dependencies, imports: build_json_text(json, "imports"),
         surface: surface, projection: build_json_text(json, "projection"), bmeta: bmeta, semantic: semantic, has_main: build_json_raw(json, "main") == "1",
     })
 }
@@ -737,6 +750,7 @@ fn hfc_render_entry(key: String, digest: String, entry: HfcEntry) -> String {
         writer.begin_object()
         writer.field_str("name", pkg.name)
         hfc_json_write_strings(writer, "files", pkg.files)
+        hfc_json_write_strings(writer, "dependencies", pkg.dependencies)
         writer.field_str("imports", pkg.imports)
         writer.field_str("surface", pkg.surface)
         if pkg.projection != "" { writer.field_str("projection", pkg.projection) }
@@ -907,7 +921,49 @@ fn hfc_prepare_patches(session: HfcSession, base: HfcEntry) -> Result[bool, Stri
         if pkg.surface == "" || pkg.files.len() != 1 { return Err(file.id) }
         session.patches.push(HfcPatch { file: file, package_index: index })
     }
-    return Ok(session.patches.len() != 0)
+    if session.patches.len() == 0 { return Ok(false) }
+    try hfc_schedule_patches(session, base)
+    return Ok(true)
+}
+
+fn hfc_schedule_patches(session: HfcSession, base: HfcEntry) -> Result[void, String] {
+    let owners = HashMap[String, i64].new()
+    let pending = HashMap[i64, HfcPatch].new()
+    let roots = Vec[i64].new()
+    let graph = Vec[Vec[i64]].new()
+    defer { owners.destroy(); pending.destroy(); roots.destroy(); graph.destroy() }
+    defer { for edges in graph { edges.destroy() } }
+    for i in 0..base.packages.len() {
+        for file in base.packages.index_get(i).files {
+            if owners.contains(file) { return Err("ambiguous frontend package ownership") }
+            let _owner = owners.insert(file, i)
+        }
+    }
+    for pkg in base.packages {
+        let edges = Vec[i64].new()
+        for path in pkg.dependencies {
+            if let Some(owner) = owners.get(path) { edges.push(owner) }
+        }
+        graph.push(edges)
+    }
+    for patch in session.patches {
+        roots.push(patch.package_index)
+        let _pending = pending.insert(patch.package_index, patch)
+    }
+    let batches = scc_dependency_batches(graph, roots) catch { return Err("invalid frontend dependency graph") }
+    defer { for batch in batches { batch.destroy() }; batches.destroy() }
+    session.patches.clear()
+    for batch in batches {
+        for node in batch {
+            let Some(patch) = pending.get(node) else { continue }
+            // A package SCC must observe all edited declarations together.
+            // The regular frontend provides that batch when splicing is unsafe.
+            if batch.len() != 1 { return Err("edited dependency SCC requires a joint frontend pass") }
+            session.patches.push(patch)
+        }
+    }
+    hfc_debug("scheduled frontend SCC patches: " + build_i64_text(session.patches.len()))
+    return Ok(void)
 }
 
 fn hfc_restore_loaded(session: HfcSession, entry: HfcEntry) {
@@ -932,6 +988,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
         state_key: "", key: "", inputs: inputs,
         base: None, pending: Vec[HfcPackage].new(), loaded: Vec[String].new(), patches: Vec[HfcPatch].new(),
         imports: HashMap[String, String].new(), surfaces: HashMap[String, String].new(),
+        import_graph: HashMap[String, Vec[String]].new(),
         projections: HashMap[String, String].new(),
         displays: HashMap[String, String].new(), mode: 0, next_patch: 0,
         cacheable: true, shadowed_use: false, projection_failed: false, whole_hits: 0, patch_hits: 0, package_hits: 0,
@@ -1123,6 +1180,20 @@ pub fn host_frontend_record_imports(path: String, display: String, imports: Stri
     }
 }
 
+pub fn host_frontend_record_dependency(path: String, dependency: String) {
+    let Some(session) = hfc_session() else { return }
+    if session.mode != 0 { return }
+    let id = session.inputs.ids.get(path) ?? { return }
+    let target = session.inputs.ids.get(dependency) ?? { return }
+    if let Some(edges) = session.import_graph.get(id) {
+        edges.push(target)
+    } else {
+        let edges = Vec[String].new()
+        edges.push(target)
+        let _edges = session.import_graph.insert(id, edges)
+    }
+}
+
 pub fn host_frontend_project_signatures() -> bool {
     let Some(session) = hfc_session() else { return false }
     return session.inputs.snapshot.enabled
@@ -1236,8 +1307,15 @@ fn hfc_store_package(session: HfcSession, name: String, files_json: String, func
     }
     let imports = if files.len() == 1 { session.imports.get(files.index_get(0)) ?? "" } else { "" }
     let projection = if files.len() == 1 { session.projections.get(files.index_get(0)) ?? "" } else { "" }
+    let dependencies = Vec[String].new()
+    for file in files {
+        if let Some(edges) = session.import_graph.get(file) {
+            for edge in edges { if !hfc_strings_have(files, edge) { dependencies.push(edge) } }
+        }
+    }
     session.pending.push(HfcPackage {
-        name: name, files: files, functions: functions, imports: imports, surface: surface, projection: projection,
+        name: name, files: files, functions: functions, dependencies: dependencies,
+        imports: imports, surface: surface, projection: projection,
         bmeta: digest, semantic: metadata.semantic, has_main: has_main,
     })
     return Ok(void)
