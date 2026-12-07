@@ -623,7 +623,8 @@ _Static_assert(offsetof(keel_coro_ctx_t, r15) == 48, "SysV context layout");
 
 __attribute__((noinline, naked))
 static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
-                            keel_coro_ctx_t* to __attribute__((unused))) {
+                            keel_coro_ctx_t* to __attribute__((unused)),
+                            void (*entry)(void) __attribute__((unused))) {
     __asm__ volatile(
         "movq %rsp, 0(%rdi)\n\t"
         "movq %rbx, 8(%rdi)\n\t"
@@ -639,6 +640,13 @@ static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
         "movq 32(%rsi), %r13\n\t"
         "movq 40(%rsi), %r14\n\t"
         "movq 48(%rsi), %r15\n\t"
+        /* A saved RSP points at the switch call's return address (8 mod
+         * 16). A new stack starts at its aligned, untouched top. */
+        "testb $8, %spl\n\t"
+        "jnz 1f\n\t"
+        "pushq $0\n\t"
+        "jmpq *%rdx\n\t"
+        "1:\n\t"
         "ret\n\t");
 }
 
@@ -687,8 +695,9 @@ static keel_stack_t* stack_create(void) {
     if (!stack) return NULL;
 #if defined(_WIN32)
     stack->bytes = KEEL_CORO_STACK_SIZE;
-    /* The OS owns the guard and grows the committed portion on demand. */
-    stack->base = CreateFiberEx(0, stack->bytes, FIBER_FLAG_FLOAT_SWITCH, fiber_entry, NULL);
+    /* Start with a page of commit. The OS owns the growth guard and
+     * rounds the commit up to the system page size. */
+    stack->base = CreateFiberEx(4096, stack->bytes, FIBER_FLAG_FLOAT_SWITCH, fiber_entry, NULL);
     if (!stack->base) goto fail;
 #else
     long page_size = sysconf(_SC_PAGESIZE);
@@ -1003,10 +1012,6 @@ void keel_stack_prepare(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
 #else
     uintptr_t top = ((uintptr_t)stack->base + stack->bytes) & ~(uintptr_t)15;
 #if defined(__x86_64__)
-    /* ret pops the entry address, leaving rsp % 16 == 8 at C entry. */
-    top -= 2 * sizeof(uintptr_t);
-    ((void (**)(void))top)[0] = stack_entry;
-    ((uintptr_t*)top)[1] = 0;
     ctx->coro.ctx.rsp = (void*)top;
 #else
     ctx->coro.ctx.sp = (void*)top;
@@ -1106,7 +1111,11 @@ void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool ex
     /* Slab stacks have equal mapping and usable bases, with no guard page. */
     uintptr_t guard = to->coro.stack_base != to->stack_bottom ? (uintptr_t)to->coro.stack_base : 0;
     atomic_store_explicit(&guard_carrier->guard, guard, memory_order_relaxed);
+#if defined(__x86_64__)
+    keel_ctx_switch(&from->coro.ctx, &to->coro.ctx, stack_entry);
+#else
     keel_ctx_switch(&from->coro.ctx, &to->coro.ctx);
+#endif
     keel_stack_first_entry(from);
 #endif
 }

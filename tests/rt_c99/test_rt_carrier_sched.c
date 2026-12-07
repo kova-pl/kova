@@ -22,6 +22,9 @@
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
@@ -56,6 +59,7 @@
 #if !defined(_WIN32)
 #include <errno.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -216,7 +220,16 @@ static void test_stack_pool(void) {
     keel_stack_pool_t pool; CHECK(keel_stack_pool_init(&pool, 2, 1)); keel_stack_t* stack = keel_stack_acquire(&pool); CHECK(stack != NULL);
     keel_machine_ctx_t machine = {0}; keel_stack_prepare(stack, &machine);
 #if !defined(_WIN32)
-    long page = sysconf(_SC_PAGESIZE); CHECK(page > 0); CHECK(machine.stack_bottom == (char*)machine.coro.stack_base + page); pid_t guard = fork();
+    long page = sysconf(_SC_PAGESIZE);
+    CHECK(page > 0 && machine.stack_bottom == (char*)machine.coro.stack_base + page);
+    char* top_page = (char*)keel_stack_usable_top(stack) - page;
+#if defined(__APPLE__)
+    char residency = 0;
+#else
+    unsigned char residency = 0;
+#endif
+    CHECK(mincore(top_page, (size_t)page, &residency) == 0 && !(residency & 1));
+    pid_t guard = fork();
     CHECK(guard >= 0); if (guard == 0) { struct rlimit no_core = {0, 0};
         setrlimit(RLIMIT_CORE, &no_core); signal(SIGSEGV, SIG_DFL); signal(SIGBUS, SIG_DFL); *(volatile char*)machine.coro.stack_base = 1;
         _exit(0); }
