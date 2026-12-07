@@ -37,9 +37,14 @@ class WorkflowCacheTests(unittest.TestCase):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
         for name, job in jobs.items():
             with self.subTest(job=name):
-                expected = f"always() && ({DRAFT_PR_GUARD})" if name in (
-                    "linux-x64", "macos-arm64", "windows-x64",
-                ) else DRAFT_PR_GUARD
+                if name == "linux-x64-cold-seed":
+                    # Skipping the classifier also skips its dependent cold-seed job.
+                    self.assertEqual(job["needs"], "ci-escalation")
+                    expected = "${{ needs.ci-escalation.outputs.cold_seed == 'true' }}"
+                elif name in ("linux-x64", "macos-arm64", "windows-x64"):
+                    expected = f"always() && ({DRAFT_PR_GUARD})"
+                else:
+                    expected = DRAFT_PR_GUARD
                 self.assertEqual(job.get("if"), expected)
 
     def test_release_smoke_runs_for_ready_main_pull_requests_and_manual_dispatch(self):
@@ -219,13 +224,17 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertFalse(any("verify_stage1_parity.sh" in step.get("run", "")
                                          for step in extra_steps))
 
-    def test_cold_seed_runs_only_in_daily_or_manual_nightly(self):
+    def test_cold_seed_gates_ci_and_remains_scheduled_nightly(self):
         name = "linux-x64-cold-seed"
         ci = load_workflow(WORKFLOWS / "ci.yml")
         nightly = load_workflow(WORKFLOWS / "nightly.yml")
-        self.assertNotIn(name, ci["jobs"])
-        self.assertNotIn(name, ci["jobs"]["linux-x64"]["needs"])
-        # No changed-path list, including bootstrap/**, can trigger this job from a push or PR.
+        gate = ci["jobs"]["linux-x64"]
+        self.assertIn("ci-escalation", gate["needs"])
+        self.assertIn(name, gate["needs"])
+        step = gate["steps"][0]
+        self.assertEqual(step["env"]["COLD_SEED_RESULT"], "${{ needs.linux-x64-cold-seed.result }}")
+        self.assertIn("false:skipped|true:success", step["run"])
+
         self.assertEqual(set(nightly["on"]), {"schedule", "workflow_dispatch"})
         self.assertIn("0 18 * * *", {entry["cron"] for entry in nightly["on"]["schedule"]})
         cold = next(step for step in nightly["jobs"][name]["steps"]
