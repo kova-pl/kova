@@ -37,6 +37,7 @@ pub struct LilLowerOptions {
     pub size_level: i64 = 0,
     pub split_dwarf_name: String,
     pub coff_executable: bool = false,
+    pub export_only: bool = false,
 }
 
 pub struct LilLowerResult {
@@ -3549,7 +3550,8 @@ fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, co
     }
     let size_attrs = if m.options.size_level == 5 { " optsize minsize" }
         else if m.options.size_level == 4 { " optsize" } else { "" }
-    let visibility = if f.host_entry != "" || name == "keel_vthread_entry" || name == "stage1_analyzer_available" ||
+    let visibility = if m.options.export_only { "internal " }
+        else if f.host_entry != "" || name == "keel_vthread_entry" || name == "stage1_analyzer_available" ||
         name == "stage1_format_available" { "" }
         else if m.options.coff_executable && name != "main" && f.export_name == "" { "internal " }
         else if m.shared || m.shard.is_some() { "hidden " } else { "" }
@@ -4696,7 +4698,7 @@ fn lil_export(m: LilLowerer, f: LilFunction) -> Result[void, String] {
     let value = if f.ty == "void" { lil_instruction(b, call); lil_void() } else { lil_value(b, f.ty, call) }
     try lil_export_ret(b, value, ret, abi_ret, ret_parts)
     let attrs = if m.options.target.kind != 1 { " \"wasm-export-name\"=" + lil_quote(f.export_name) } else { "" }
-    let dll = if contains(m.options.target.triple, "windows") { "dllexport " } else { "" }
+    let dll = if !m.options.export_only && contains(m.options.target.triple, "windows") { "dllexport " } else { "" }
     let extend = if abi_ret.extend == "" { "" } else { abi_ret.extend + " " }
     lil_line(m.functions, "define " + dll + extend + ret + " " + lil_symbol(f.export_name) +
              "(" + lil_join(signature, ", ") + ") nounwind" + attrs + " {")
@@ -5135,6 +5137,7 @@ pub struct LilRoots {
 
 pub struct LilNativeRuntimeLibs {
     pub full: String,
+    pub kova_core: String,
     pub crypto: String,
     pub compact: String,
 }
@@ -5225,7 +5228,10 @@ pub fn lil_find_native_runtime_libs(roots: LilRoots, compact: bool) -> Result[Li
     let full = try lil_native_archive(exe, override, roots.runtime, "libkeel_rt.a", true)
     let crypto = try lil_native_archive(exe, override, roots.crypto, "libkeel_crypto_rt.a", false)
     let small = if compact { try lil_native_archive(exe, override, roots.compact, "libkeel_rt_compact.a", false) } else { "" }
-    return Ok(LilNativeRuntimeLibs { full: full, crypto: crypto, compact: small })
+    let core = path_join(path_dirname(full), "libkova_rt_core.a")
+    let use_core = unsafe { keel_env_get("KOVA_BOOTSTRAP_WITHOUT_RT_CORE") } != "1" && lil_file_exists(core)
+    return Ok(LilNativeRuntimeLibs { full: full, kova_core: if use_core { core } else { "" },
+                                     crypto: crypto, compact: small })
 }
 
 pub fn lil_find_wasm_archive(roots: LilRoots, name: String) -> String {
@@ -5348,6 +5354,7 @@ pub struct LilBackendOptions {
     pub target: String = "",
     pub opt_level: i64 = 0,
     pub keep_object: String = "",
+    pub export_only: bool = false,
     pub retain_debug_object: bool = false,
     pub split_dwarf_name: String = "",
     pub split_dwarf_output: String = "",
@@ -5927,6 +5934,7 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
         args.push("@" + rsp)
     }
     args.push(libs.full)
+    if libs.kova_core != "" { args.push(libs.kova_core) }
     args.push(libs.crypto)
     if format == "macos" || format == "darwin" { args.push("-lSystem") }
     else if format == "windows" {
@@ -6001,6 +6009,7 @@ fn lil_native_sidecar_requested(options: LilBackendOptions, kind: u32) -> bool {
 
 fn lil_lower_options(options: LilBackendOptions, target: LilTarget, entry: bool) -> LilLowerOptions {
     return LilLowerOptions { target: target, entry: entry, optimized: options.opt_level > 0,
+        export_only: options.export_only,
         size_level: options.opt_level,
         line_tables: options.split_dwarf_name != "" ||
                      (target.kind == 1 && (options.opt_level == 0 || options.release_symbols)) ||

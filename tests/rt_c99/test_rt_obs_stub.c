@@ -304,6 +304,9 @@ static void wire_abi_and_crc(void) {
         9, 0, UINT64_C(0x0102030405060708), 0, 0xdeadbeefu,
     };
     CHECK(keel_obs_wire_crc32(&header, "123456789") == 0x8c463d9du);
+    keel_obs_wire_hdr_t empty = header;
+    empty.payload_len = 0;
+    CHECK(keel_obs_wire_crc32(&empty, NULL) == 0x7e66a9b3u);
     const uint8_t prefix[] = {0x4b, 0x4f, 0x42, 0x53, 1, 0, 7, 0};
     CHECK(memcmp(&header, prefix, sizeof(prefix)) == 0);
     for (uint32_t i = 0; i < KEEL_OBS_TIER0_COUNT; ++i) {
@@ -312,6 +315,29 @@ static void wire_abi_and_crc(void) {
         CHECK((anchor->allowed_field_mask & ~anchor->sensitive_mask) != 0);
         CHECK((anchor->sensitive_mask & 4) != 0);
     }
+}
+
+static void register_predicate(void) {
+    test_clock_t clock = {.now = 1000};
+    const keel_obs_config_t cfg = config_for(&clock);
+    keel_obs_stub_t *stub = init_stub(&cfg);
+    const keel_obs_pred_insn_t plan[] = {
+        {KEEL_OBS_PRED_LOAD_FIELD, 15, 0, 0, 0, 0},
+        {KEEL_OBS_PRED_CONST_I64, 1, 0, 0, 0, -1},
+        {KEEL_OBS_PRED_LT, 2, 15, 1, 0, 0},
+        {KEEL_OBS_PRED_RET, 0, 2, 0, 0, 0},
+    };
+    request_t req = open_request(&cfg, 1, default_ttl, site);
+    req.len = open_prefix + sizeof(plan);
+    req.body.open.count = ARRAY_COUNT(plan);
+    memcpy(req.body.open.plan, plan, sizeof(plan));
+    request_t invalid = req;
+    invalid.body.open.plan[2].src1 = 3;
+    CHECK(call_request(stub, &invalid) == KEEL_OBS_BAD_REQUEST);
+    CHECK(call_request(stub, &req) == KEEL_OBS_OK);
+    CHECK(keel_obs_emit(stub, 0, task_event(1, INT64_MIN)) == KEEL_OBS_EMIT_RECORDED);
+    CHECK(keel_obs_emit(stub, 0, task_event(2, -1)) == KEEL_OBS_EMIT_FILTERED);
+    keel_obs_destroy(stub);
 }
 
 static bool contains_bytes(const void *buffer, size_t len, const void *token, size_t token_len) {
@@ -1469,6 +1495,7 @@ int main(void) {
         void (*run)(void);
     } cases[] = {
         {"wire ABI, golden CRC and 28 Tier-0 sites", wire_abi_and_crc},
+        {"predicate register initialization and signed comparison", register_predicate},
         {"double-blind sensitive fields and ring bytes", sensitive_fields_are_double_blind},
         {"200,000 miss attempts and pool cap", miss_storm_and_pool},
         {"DROP_NEWEST and empty/partial page accounting", drop_newest_and_page_budget},
