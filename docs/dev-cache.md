@@ -106,9 +106,9 @@ python3 scripts/kova_dev.py clean --keep 2
 python3 scripts/kova_dev.py clean --all
 ```
 
-`clean --all` leaves a shared CAS outside the dev-cache directory intact. Use
-`KEEL_GLOBAL_CACHE_DIR` pointing inside `--cache-dir` (or remove that path
-yourself) when the CAS should be cleared too.
+With the default `~/.cache/kova/dev-cache`, `clean --all` leaves the shared
+CAS at `~/.cache/kova/cas` intact. With an explicit `--cache-dir`, the CAS
+lives inside that directory and is removed with it.
 
 Stage-0 downloads are verified against the SHA-256 in `bootstrap.lock` before
 extraction and are unpacked through a temporary directory plus an atomic
