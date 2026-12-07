@@ -1,0 +1,245 @@
+package compiler_opt
+
+import stage1.opt.wasm32_direct_emitter.{
+    WasmEnvironment, WasmFuncType, WasmFunction, WasmInstruction, WasmLocalGroup, WasmValueType,
+    emit_wasm32_module, emit_wasm32_patch, write_sleb128, write_uleb128, write_wasm_instruction,
+}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+fn write_ops(out: ByteBuffer, ops: Vec[WasmInstruction]) -> Result[void, String] {
+    for op in ops { write_wasm_instruction(out, op) catch { return Err("cannot write opcode") } }
+    return Ok(void)
+}
+
+// Export a dispatcher and install a function that adds its argument to the
+// counter at memory address zero. The patch doubles the increment.
+fn wasm_fixture() -> Result[(ByteBuffer, ByteBuffer), String] {
+    let i32_type = Vec[WasmValueType].new()
+    defer i32_type.destroy()
+    i32_type.push(.I32)
+    let signature = WasmFuncType { params: i32_type, results: i32_type }
+    let types = Vec[WasmFuncType].new()
+    defer types.destroy()
+    types.push(signature)
+    types.push(signature)
+
+    let locals = Vec[WasmLocalGroup].new()
+    defer locals.destroy()
+    locals.push(WasmLocalGroup { count: 1, value_type: .I32 })
+    let no_locals = Vec[WasmLocalGroup].new()
+    defer no_locals.destroy()
+    let state_ops = ByteBuffer.create() catch { return Err("cannot create body") }
+    defer state_ops.destroy()
+    let dispatch_ops = ByteBuffer.create() catch { return Err("cannot create dispatch body") }
+    defer dispatch_ops.destroy()
+
+    let ops = Vec[WasmInstruction].new()
+    defer ops.destroy()
+    ops.push(.Block)
+    ops.push(.Branch(0))
+    ops.push(.End)
+    ops.push(.I32Const(0))
+    ops.push(.I32Const(0))
+    ops.push(.I32Load(2, 0))
+    ops.push(.LocalGet(0))
+    ops.push(.I32Add)
+    ops.push(.LocalTee(1))
+    ops.push(.I32Store(2, 0))
+    ops.push(.LocalGet(1))
+    try write_ops(state_ops, ops)
+    ops.clear()
+    ops.push(.LocalGet(0))
+    ops.push(.I32Const(64)) // Signed LEB needs two bytes here.
+    ops.push(.CallIndirect(0))
+    try write_ops(dispatch_ops, ops)
+    let functions = Vec[WasmFunction].new()
+    defer functions.destroy()
+    let update = WasmFunction {
+        export_name: "", signature: signature, locals: locals, instructions: state_ops, table_slot: Some(64),
+    }
+    functions.push(update)
+    functions.push(WasmFunction {
+        export_name: "dispatch_雪", signature: signature, locals: no_locals, instructions: dispatch_ops,
+        table_slot: None,
+    })
+    let environment = WasmEnvironment { import_shared: false, memory_pages: 1, table_slots: 65 }
+    let host = emit_wasm32_module(functions, types, environment) catch { return Err("cannot emit host") }
+
+    // Reuse the instruction buffer after host emission to test copying.
+    state_ops.clear()
+    ops.clear()
+    ops.push(.I32Const(0))
+    ops.push(.I32Const(0))
+    ops.push(.I32Load(2, 0))
+    ops.push(.LocalGet(0))
+    ops.push(.I32Const(2))
+    ops.push(.I32Mul)
+    ops.push(.I32Add)
+    ops.push(.LocalTee(1))
+    ops.push(.I32Store(2, 0))
+    ops.push(.LocalGet(1))
+    write_ops(state_ops, ops) catch error { host.destroy(); return Err(error) }
+    let patch = emit_wasm32_patch(update, 64, environment) catch {
+        host.destroy()
+        return Err("cannot emit patch")
+    }
+    return Ok((host, patch))
+}
+
+fn read_size(bytes: ByteBuffer, start: i64) -> (i64, i64) {
+    let mut offset = start
+    let mut size = 0
+    let mut shift = 0
+    while offset < bytes.len() && shift < 35 {
+        let byte = builtin.to[i64](bytes.at(offset) ?? { 0 })
+        offset += 1
+        size = size | ((byte & 127) << shift)
+        if byte < 128 { return (size, offset) }
+        shift += 7
+    }
+    return (-1, offset)
+}
+
+fn assert_header(bytes: ByteBuffer) {
+    let header = [0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0]
+    for i in 0..8 { assert_eq(bytes.at(i) ?? { 255 }, builtin.truncate[u8](header[i])) }
+}
+
+@test("wasm_leb128_encodes_unsigned_and_signed_boundaries")
+fn wasm_leb128_encodes_unsigned_and_signed_boundaries() -> Result[void, String] {
+    let bytes = ByteBuffer.create() catch { return Err("cannot create buffer") }
+    defer bytes.destroy()
+    for value in [0, 127, 128, 4294967295] {
+        write_uleb128(bytes, builtin.truncate[u32](value)) catch { return Err("unsigned LEB failed") }
+    }
+    for value in [-65, -64, -1, 0, 63, 64, -9223372036854775807 - 1] {
+        write_sleb128(bytes, value) catch { return Err("signed LEB failed") }
+    }
+    let expected = [0, 127, 128, 1, 255, 255, 255, 255, 15,
+                    191, 127, 64, 127, 0, 63, 192, 0, 128, 128, 128, 128, 128, 128, 128, 128, 128, 127]
+    assert_eq(bytes.len(), 27)
+    for i in 0..bytes.len() { assert_eq(bytes.at(i) ?? { 0 }, builtin.truncate[u8](expected[i])) }
+    return Ok(void)
+}
+
+@test("wasm_host_and_patch_have_ordered_sections_and_one_interned_signature")
+fn wasm_host_and_patch_have_ordered_sections_and_one_interned_signature() -> Result[void, String] {
+    let (host, patch) = try wasm_fixture()
+    defer host.destroy()
+    defer patch.destroy()
+    assert_header(host)
+    assert_header(patch)
+    let mut offset = 8
+    for section in [1, 3, 4, 5, 7, 9, 10] {
+        assert_eq(host.at(offset) ?? { 0 }, builtin.truncate[u8](section))
+        let (size, body) = read_size(host, offset + 1)
+        assert(size > 0)
+        if section == 1 {
+            assert_eq(host.at(body) ?? { 0 }, 1)
+            assert_eq(size, 6)
+        }
+        if section == 9 {
+            let expected = [1, 0, 0x41, 0xc0, 0, 0x0b, 1, 0]
+            assert_eq(size, 8)
+            for i in 0..size { assert_eq(host.at(body + i) ?? { 255 }, builtin.truncate[u8](expected[i])) }
+        }
+        offset = body + size
+    }
+    assert_eq(offset, host.len())
+
+    offset = 8
+    for section in [1, 2, 3, 9, 10] {
+        assert_eq(patch.at(offset) ?? { 0 }, builtin.truncate[u8](section))
+        let (size, body) = read_size(patch, offset + 1)
+        assert(size > 0)
+        if section == 9 { assert_eq(patch.at(body + 3) ?? { 0 }, 0xc0) }
+        offset = body + size
+    }
+    assert_eq(offset, patch.len())
+    return Ok(void)
+}
+
+@test("wasm_code_lengths_include_multibyte_sizes_local_groups_and_outer_end")
+fn wasm_code_lengths_include_multibyte_sizes_local_groups_and_outer_end() -> Result[void, String] {
+    let functions = Vec[WasmFunction].new()
+    defer functions.destroy()
+    let types = Vec[WasmFuncType].new()
+    defer types.destroy()
+    let empty = Vec[WasmValueType].new()
+    defer empty.destroy()
+    let locals = Vec[WasmLocalGroup].new()
+    defer locals.destroy()
+    locals.push(WasmLocalGroup { count: 128, value_type: .I32 })
+    let code = ByteBuffer.create() catch { return Err("cannot create buffer") }
+    defer code.destroy()
+    for _i in 0..128 { code.push_byte(0x01) catch { return Err("cannot write nop") } }
+    functions.push(WasmFunction {
+        export_name: "", signature: WasmFuncType { params: empty, results: empty },
+        locals: locals, instructions: code, table_slot: None,
+    })
+    let output = emit_wasm32_module(functions, types, WasmEnvironment {
+        import_shared: false, memory_pages: 0, table_slots: 0,
+    }) catch { return Err("cannot emit large body") }
+    defer output.destroy()
+    let mut offset = 8
+    while (output.at(offset) ?? { 0 }) != 10 && offset < output.len() {
+        let (size, body) = read_size(output, offset + 1)
+        assert(size > 0)
+        offset = body + size
+    }
+    let (section_size, section_body) = read_size(output, offset + 1)
+    assert_eq(section_size, 136)
+    assert_eq(output.at(section_body) ?? { 0 }, 1)
+    let (size, body) = read_size(output, section_body + 1)
+    assert_eq(size, 133)
+    assert_eq(output.at(body) ?? { 0 }, 1)
+    assert_eq(output.at(body + 1) ?? { 0 }, 0x80)
+    assert_eq(output.at(body + 2) ?? { 0 }, 1)
+    assert_eq(output.at(body + 3) ?? { 0 }, 0x7f)
+    assert_eq(output.at(body + size - 1) ?? { 0 }, 0x0b)
+    assert_eq(body + size, output.len())
+    return Ok(void)
+}
+
+@test("wasm_emitter_rejects_invalid_environment_exports_and_slots")
+fn wasm_emitter_rejects_invalid_environment_exports_and_slots() -> Result[void, String] {
+    let functions = Vec[WasmFunction].new()
+    defer functions.destroy()
+    let types = Vec[WasmFuncType].new()
+    defer types.destroy()
+    let empty = Vec[WasmValueType].new()
+    defer empty.destroy()
+    let locals = Vec[WasmLocalGroup].new()
+    defer locals.destroy()
+    let code = ByteBuffer.create() catch { return Err("cannot create buffer") }
+    defer code.destroy()
+    let mut env = WasmEnvironment { import_shared: false, memory_pages: 65537, table_slots: 1 }
+    match emit_wasm32_module(functions, types, env) {
+        Err(.InvalidLimits) => {},
+        _ => { return Err("invalid memory limit accepted") },
+    }
+    env.memory_pages = 1
+    let mut function = WasmFunction {
+        export_name: "memory", signature: WasmFuncType { params: empty, results: empty },
+        locals: locals, instructions: code, table_slot: Some(0),
+    }
+    functions.push(function)
+    match emit_wasm32_module(functions, types, env) {
+        Err(.DuplicateExport) => {},
+        _ => { return Err("colliding memory export accepted") },
+    }
+    functions.clear()
+    function.export_name = ""
+    functions.push(function)
+    functions.push(function)
+    match emit_wasm32_module(functions, types, env) {
+        Err(.DuplicateSlot) => {},
+        _ => { return Err("duplicate element slot accepted") },
+    }
+    match emit_wasm32_patch(function, 1, env) {
+        Err(.SlotOutOfBounds) => {},
+        _ => { return Err("out-of-bounds patch accepted") },
+    }
+    return Ok(void)
+}
