@@ -277,46 +277,6 @@ keel_fs_t keel_mountfs_as_fs(keel_mountfs_t* m) {
     return (keel_fs_t){m, false, mountfs_read, mountfs_write, mountfs_remove};
 }
 
-/* Keel FFI-callable std.fs runtime wrappers */
-int64_t keel_fs_check_path(const char* path) {
-    if (!path) return (int64_t)KEEL_IO_INVALID_PATH;
-    keel_path_view_t pv = {path, strlen(path)};
-    return (int64_t)keel_path_validate(pv);
-}
-
-int64_t keel_fs_mem_new(void) {
-    keel_memfs_t* mfs = (keel_memfs_t*)calloc(1, sizeof(keel_memfs_t));
-    if (mfs) keel_memfs_init(mfs);
-    return (int64_t)(intptr_t)mfs;
-}
-
-int64_t keel_fs_mem_write_str(int64_t handle, const char* path, const char* content, int64_t read_only) {
-    keel_memfs_t* mfs = (keel_memfs_t*)(intptr_t)handle;
-    if (!mfs || !path || !content) return (int64_t)KEEL_IO_INVALID_PATH;
-    keel_fs_t fs = keel_memfs_as_fs(mfs);
-    if (read_only != 0) fs = keel_fs_read_only(fs);
-    keel_path_view_t pv = {path, strlen(path)};
-    return (int64_t)fs.write_atomic(fs.ctx, fs.read_only, pv, (const uint8_t*)content, strlen(content));
-}
-
-int64_t keel_fs_mem_read_len(int64_t handle, const char* path) {
-    keel_memfs_t* mfs = (keel_memfs_t*)(intptr_t)handle;
-    if (!mfs || !path) return -1;
-    keel_fs_t fs = keel_memfs_as_fs(mfs);
-    keel_path_view_t pv = {path, strlen(path)};
-    uint8_t buf[256];
-    size_t out_len = 0;
-    keel_io_err_t err = fs.read_bounded(fs.ctx, pv, buf, sizeof(buf), &out_len);
-    return err == KEEL_IO_OK ? (int64_t)out_len : -(int64_t)err;
-}
-
-void keel_fs_mem_free(int64_t handle) {
-    keel_memfs_t* mfs = (keel_memfs_t*)(intptr_t)handle;
-    if (!mfs) return;
-    keel_memfs_destroy(mfs);
-    free(mfs);
-}
-
 /* OsFs resolves by directory capability. Each backend rejects links before
  * opening data or descending, and mutations are relative to the held parent. */
 #if defined(_WIN32)

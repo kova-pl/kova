@@ -6,14 +6,11 @@
 
 package examples.comprehensive_feature_test
 
+import std.bytes.{ByteBuffer}
+import std.fs.capability.{FsError, OpenOptions}
+import std.fs.mem.{MemFs}
 import std.mem
-
-// --- 1. std.fs C-runtime bindings ---
-extern "C" fn keel_fs_check_path(path: String) -> i64
-extern "C" fn keel_fs_mem_new() -> i64
-extern "C" fn keel_fs_mem_write_str(handle: i64, path: String, content: String, read_only: i64) -> i64
-extern "C" fn keel_fs_mem_read_len(handle: i64, path: String) -> i64
-extern "C" fn keel_fs_mem_free(handle: i64) -> void
+import std.path.components.{PathView}
 
 // --- 2. Context value & Arena heap struct ---
 struct RequestCtx {
@@ -96,6 +93,39 @@ fn read_req_id() -> i64 {
     }
 }
 
+fn check_memfs() -> Result[void, FsError] {
+    let fs = try MemFs.create(1)
+    defer fs.destroy()
+    try fs.create_dir(PathView.posix("data"))
+    let path = PathView.posix("data/config.toml")
+    let file = try fs.open(path, OpenOptions.create_new())
+    let bytes = ByteBuffer.from_str("keel-vfs-ok") catch { return Err(FsError.Io) }
+    defer bytes.destroy()
+    assert_eq(try fs.write_at(file, 0, bytes), 11)
+    try fs.close_file(file)
+
+    let reader = try fs.open(path, OpenOptions.read_only())
+    let result = try fs.read_at(reader, 0, 256)
+    defer result.destroy()
+    assert_eq(result.len(), 11)
+    try fs.close_file(reader)
+
+    for escaped in ["../etc/passwd", "/etc/shadow"] {
+        match fs.open(PathView.posix(escaped), OpenOptions.read_only()) {
+            Err(FsError.PathEscape) => {},
+            _ => { assert_msg(false, "path escaped the filesystem root") },
+        }
+    }
+
+    let read_only = try MemFs.read_only(2)
+    defer read_only.destroy()
+    match read_only.open(PathView.posix("denied.txt"), OpenOptions.create_new()) {
+        Err(FsError.ReadOnly) => {},
+        _ => { assert_msg(false, "read-only filesystem accepted a write") },
+    }
+    return Ok(void)
+}
+
 fn main() -> i64 {
     // [A] Core syntax: generics, match guard, loops, Result try/catch, wrapping math
     assert_eq(identity(77), 77)
@@ -117,20 +147,8 @@ fn main() -> i64 {
     assert_eq(guard_res, 1)
     assert_eq(100.wrapping_add(23), 123)
 
-    // [B] std.fs: PathView traversal guard + MemFs write/read + read_only narrowing
-    unsafe {
-        // KEEL_IO_OK = 0, KEEL_IO_PERMISSION_DENIED = 5, KEEL_IO_READ_ONLY = 7
-        assert_eq(keel_fs_check_path("data/config.toml"), 0)
-        assert_eq(keel_fs_check_path("../etc/passwd"), 5)
-        assert_eq(keel_fs_check_path("/etc/shadow"), 5)
-
-        let mfs = keel_fs_mem_new()
-        assert_eq(keel_fs_mem_write_str(mfs, "hello.txt", "keel-vfs-ok", 0), 0)
-        assert_eq(keel_fs_mem_read_len(mfs, "hello.txt"), 11)
-        // Monotonic read_only narrowing rejects writes with KEEL_IO_READ_ONLY (7)
-        assert_eq(keel_fs_mem_write_str(mfs, "denied.txt", "nope", 1), 7)
-        keel_fs_mem_free(mfs)
-    }
+    // [B] std.fs: rooted paths, MemFs write/read, and read-only access
+    check_memfs() catch { return 1 }
 
     // [C] Context: nested Key[T] shadow & restore + with(mem: arena) + new
     assert_eq(read_req_id(), -1)
