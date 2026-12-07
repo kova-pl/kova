@@ -22,28 +22,6 @@ static void keel_aligned_free(void* ptr) {
 #endif
 }
 
-void keel_chunk_pool_init(keel_chunk_pool_t* pool) { memset(pool, 0, sizeof(*pool)); }
-
-void* keel_chunk_pool_acquire_64k(keel_chunk_pool_t* pool) {
-    if (!pool) return NULL;
-    keel_mem_lock_chunks();
-    chunk_record_t* entry = keel_mem_acquire_chunk(pool);
-    void* base = entry ? entry->base : NULL;
-    keel_mem_unlock_chunks();
-    return base;
-}
-
-void keel_chunk_pool_release_64k(keel_chunk_pool_t* pool, void* chunk, bool madv_free) {
-    if (!pool || !chunk) return;
-    keel_mem_lock_chunks();
-    chunk_record_t* entry = keel_mem_find_chunk(chunk);
-    if (entry && entry->pool == pool &&
-        (entry->state == CHUNK_LEASED || entry->state == CHUNK_FROZEN)) {
-        keel_mem_release_chunk(entry, madv_free);
-    }
-    keel_mem_unlock_chunks();
-}
-
 void keel_chunk_pool_freeze_64k(keel_chunk_pool_t* pool, void* chunk) {
     if (!pool || !chunk) return;
     keel_mem_lock_chunks();
@@ -58,162 +36,44 @@ void keel_chunk_pool_freeze_64k(keel_chunk_pool_t* pool, void* chunk) {
     keel_mem_unlock_chunks();
 }
 
-bool keel_chunk_pool_is_frozen(const keel_chunk_pool_t* pool, const void* chunk) {
-    if (!pool || !chunk) return false;
-    keel_mem_lock_chunks();
-    chunk_record_t* entry = keel_mem_find_chunk(chunk);
-    bool frozen = entry && entry->pool == pool &&
-                  (entry->state == CHUNK_FROZEN || entry->state == CHUNK_FROZEN_RETURNED);
-    keel_mem_unlock_chunks();
-    return frozen;
+keel_chunk_pool_t* keel_mem_pool_global(void) { return &keel_mem_global_chunks; }
+chunk_chain_t* keel_mem_pool_cached_chain(void) { return &keel_mem_cached_arena_chunks; }
+arena_cache_t* keel_mem_pool_cache_list(void) { return keel_mem_arena_caches; }
+
+unsigned keel_mem_pool_cache_count(const arena_cache_t* cache) {
+    return keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
 }
 
-keel_chunk_pool_stats_t keel_chunk_pool_stats(const keel_chunk_pool_t* pool) {
-    keel_chunk_pool_stats_t stats = {0};
-    if (!pool) return stats;
-    keel_mem_lock_chunks();
-    stats = (keel_chunk_pool_stats_t){
-        pool->checked_out, pool->free_count, pool->closed ? 0 : pool->total_frozen,
-        pool->total_allocated, pool->total_reused, pool->lazy_reclaims,
-    };
-    if (pool == &keel_mem_global_chunks) {
-        stats.cached_chunks += keel_mem_cached_arena_chunks.count;
-        /* Chunks held by a TLS cache remain indexed and reserved from the pool. */
-        for (arena_cache_t* cache = keel_mem_arena_caches; cache; cache = cache->next) {
-            unsigned cached = keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
-            stats.checked_out -= cached;
-            stats.cached_chunks += cached;
-            stats.total_reused += keel_rt_atomic_load(&cache->reused, memory_order_relaxed);
-        }
-    }
-    keel_mem_unlock_chunks();
-    return stats;
+uint64_t keel_mem_pool_cache_reused(const arena_cache_t* cache) {
+    return keel_rt_atomic_load(&cache->reused, memory_order_relaxed);
 }
 
-keel_chunk_pool_stats_t keel_global_chunk_pool_stats(void) {
-    return keel_chunk_pool_stats(&keel_mem_global_chunks);
+unsigned keel_mem_pool_take_cached_count(arena_cache_t* cache) {
+    return keel_rt_atomic_exchange(&cache->chunk_count, 0, memory_order_acq_rel);
 }
 
-size_t keel_global_chunk_pool_large_count(void) {
-    size_t count = 0;
-    keel_mem_lock_chunks();
-    for (chunk_record_t* entry = keel_mem_global_chunks.owned_chunks; entry; entry = entry->pool_next) {
-        if (entry->kind == CHUNK_ARENA_LARGE) ++count;
-    }
-    keel_mem_unlock_chunks();
-    return count;
-}
+/* ABI offsets for the native Kova pool and borrow entry points. */
+_Static_assert(sizeof(keel_chunk_pool_t) == 1096 && sizeof(void*) == 8, "native chunk pool ABI");
+_Static_assert(offsetof(chunk_record_t, pool) == 16 && offsetof(chunk_record_t, state) == 24 &&
+               offsetof(chunk_record_t, kind) == 28 && offsetof(chunk_record_t, pool_next) == 48 &&
+               offsetof(chunk_record_t, arena) == 88 && offsetof(chunk_record_t, legacy_borrows) == 104,
+               "native chunk record ABI");
+_Static_assert(offsetof(keel_chunk_pool_t, free_count) == 512 && offsetof(keel_chunk_pool_t, checked_out) == 1072 &&
+               offsetof(arena_cache_t, chunks) == 8 && offsetof(chunk_chain_t, count) == 16,
+               "native chunk cache ABI");
+_Static_assert(offsetof(keel_chunk_hdr_t, active_borrows) == 32 &&
+               offsetof(keel_chunk_hdr_t, island_flags) == 40, "native chunk header ABI");
 
-void keel_chunk_pool_reclaim_idle(void) {
-    arena_cache_t* cache = keel_mem_current_cache();
-    if (cache) {
-        unsigned count = keel_rt_atomic_exchange(&cache->chunk_count, 0, memory_order_acq_rel);
-        if (count) {
-            keel_mem_lock_chunks();
-            keel_mem_global_chunks.checked_out -= count;
-            for (unsigned i = 0; i < count; ++i) keel_mem_delete_chunk(cache->chunks[i]);
-            keel_mem_unlock_chunks();
-        }
-    }
-    keel_mem_lock_chunks();
-    while (keel_mem_cached_arena_chunks.first) keel_mem_delete_first_chunk(&keel_mem_cached_arena_chunks);
-    keel_mem_unlock_chunks();
-}
-
-size_t keel_chunk_pool_cached_count(void) {
-    return keel_global_chunk_pool_stats().cached_chunks;
-}
-
-void keel_chunk_pool_destroy(keel_chunk_pool_t* pool) {
-    if (!pool) return;
-    keel_mem_lock_chunks();
-    pool->closed = true;
-    chunk_record_t* entry = pool->owned_chunks;
-    while (entry) {
-        chunk_record_t* next = entry->pool_next;
-        if (entry->state == CHUNK_CACHED || entry->state == CHUNK_FROZEN_RETURNED) {
-            keel_mem_delete_chunk(entry);
-        } else if (entry->state == CHUNK_FROZEN) {
-            /* A native I/O owner may still access this address indefinitely. */
-            --pool->checked_out;
-            keel_mem_detach_chunk(entry);
-        }
-        entry = next;
-    }
-    memset(pool->free_chunks, 0, sizeof(pool->free_chunks));
-    memset(pool->frozen_chunks, 0, sizeof(pool->frozen_chunks));
-    pool->free_count = pool->frozen_count = 0;
-    keel_mem_unlock_chunks();
-}
-
-bool keel_chunk_validate(keel_managed_ref_t ref) {
-    if (!ref.ptr) return false;
-    keel_mem_lock_chunks();
-    chunk_record_t* entry = keel_mem_find_chunk(keel_chunk_from_ptr(ref.ptr));
+/* Native Kova reads only the chunk fields protected by the chunk gate and,
+ * for borrow metadata, the arena binding admitted by this function. */
+int keel_mem_admit_legacy_ref(chunk_record_t* entry, const void* ptr, uint64_t generation,
+                              bool check_generation, bool ending) {
     enum arena_state state;
-    bool valid = entry && keel_mem_is_arena_chunk(entry) &&
-                 keel_mem_admit_arena_ref(entry, ref.ptr, &ref.generation, false, &state);
-    if (valid) keel_mem_leave_arena(entry->arena, state);
-    keel_mem_unlock_chunks();
-    return valid;
-}
-
-static int8_t* borrow_slot(chunk_record_t* entry, const void* ptr, const uint64_t* generation,
-                            bool ending, enum arena_state* state) {
-    const keel_chunk_hdr_t* hdr = entry->base;
-    if (keel_mem_is_arena_chunk(entry) &&
-        keel_mem_admit_arena_ref(entry, ptr, generation, ending, state)) {
-        if (hdr->island_flags) {
-            keel_mem_leave_arena(entry->arena, *state);
-            return NULL;
-        }
-        if (!entry->legacy_borrows && !ending) {
-            entry->legacy_borrows = calloc(KEEL_CHUNK_SIZE / ARENA_ALIGNMENT, sizeof(int8_t));
-        }
-        if (entry->legacy_borrows) {
-            size_t index = ((uintptr_t)ptr - (uintptr_t)hdr) / ARENA_ALIGNMENT;
-            return &entry->legacy_borrows[index];
-        }
-        keel_mem_leave_arena(entry->arena, *state);
+    if (!entry || !keel_mem_is_arena_chunk(entry) ||
+        !keel_mem_admit_arena_ref(entry, ptr, check_generation ? &generation : NULL, ending, &state)) {
+        return -1;
     }
-    return NULL;
-}
-
-static bool adjust_borrow(const void* ptr, const uint64_t* generation, bool write, bool ending) {
-    if (!ptr) return false;
-    keel_mem_lock_chunks();
-    chunk_record_t* entry = keel_mem_find_chunk(keel_chunk_from_ptr(ptr));
-    bool changed = false;
-    enum arena_state state = ARENA_RETIRED_SHARED;
-    int8_t* slot = entry ? borrow_slot(entry, ptr, generation, ending, &state) : NULL;
-    if (slot) {
-        keel_chunk_hdr_t* hdr = entry->base;
-        int8_t count = *slot;
-        changed = write ? count == (ending ? -1 : 0)
-                        : (ending ? count > 0 : count >= 0 && count < INT8_MAX);
-        if (changed) {
-            int delta = ending ? -1 : 1;
-            *slot = write ? (ending ? 0 : -1) : count + delta;
-            hdr->active_borrows += delta;
-            keel_mem_adjust_arena_borrows(entry, delta, state);
-        }
-        if (state == ARENA_SHARED_BUSY) keel_mem_leave_arena(entry->arena, state);
-    }
-    keel_mem_unlock_chunks();
-    return changed;
-}
-
-bool keel_borrow_read_begin(const void* ptr) { return adjust_borrow(ptr, NULL, false, false); }
-void keel_borrow_read_end(const void* ptr) { adjust_borrow(ptr, NULL, false, true); }
-bool keel_borrow_write_begin(const void* ptr) { return adjust_borrow(ptr, NULL, true, false); }
-void keel_borrow_write_end(const void* ptr) { adjust_borrow(ptr, NULL, true, true); }
-
-bool keel_borrow_read_begin_ref(keel_managed_ref_t ref) {
-    return adjust_borrow(ref.ptr, &ref.generation, false, false);
-}
-
-bool keel_borrow_write_begin_ref(keel_managed_ref_t ref) {
-    return adjust_borrow(ref.ptr, &ref.generation, true, false);
+    return state;
 }
 
 static bool is_pow2(size_t x) { return x > 0 && (x & (x - 1)) == 0; }

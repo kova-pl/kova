@@ -1,0 +1,199 @@
+// Bounded MPMC ring. Each slot has two sequence numbers per cycle so that
+// publication and reuse remain distinct even at capacity one.
+package rt.sync.mpmc
+
+import rt.atomic.{atomic_load_u32, atomic_load_u64, atomic_store_u32, atomic_store_u64}
+
+const ENQUEUE: usize = 64
+const DEQUEUE: usize = 128
+const CLOSED: usize = 192
+const CAPACITY_LIMIT: u64 = 9223372036854775807
+
+@repr(.c)
+pub struct Ring {
+    pub capacity: u64,
+    pub size: u64,
+    pub mask: u64,
+    pub slots: usize,
+    pub permits: bool,
+}
+
+extern "C" fn keel_sync_channel_allocate(ring_size: u64) -> usize
+extern "C" fn keel_sync_channel_lock(ch: usize)
+extern "C" fn keel_sync_channel_pump_unlock(ch: usize)
+extern "C" fn keel_sync_ring_cas(cursor: usize, old: u64, next: u64, mode: i32) -> bool
+
+pub fn mpmc_ring(ch: usize) -> Ring {
+    return unsafe { *ptr.from_addr[*const Ring](ch) }
+}
+
+fn slot_for(r: Ring, position: u64) -> usize {
+    return r.slots + builtin.lossy_to[usize]((position & r.mask) << 6)
+}
+
+fn store_value(slot: usize, value: i64) {
+    unsafe { ptr_store[i64](builtin.lossy_to[i64](slot), 1, value) }
+}
+
+pub fn mpmc_closed(ch: usize, capacity: u64) -> bool {
+    if capacity == 0 { return atomic_load_u32(ch + CLOSED, .Acquire) != 0 }
+    return (atomic_load_u64(ch + ENQUEUE, .Acquire) & 1) != 0
+}
+
+pub fn mpmc_create(capacity: u64, permits: bool) -> usize {
+    if capacity > CAPACITY_LIMIT { return 0 }
+    let mut size: u64 = 0
+    if capacity != 0 || permits {
+        size = 1
+        while size < capacity { size <<= 1 }
+    }
+    let ch = unsafe { keel_sync_channel_allocate(size) }
+    if ch == 0 { return 0 }
+    unsafe {
+        let state = ptr.from_addr[*mut Ring](ch)
+        let slots = (*state).slots
+        *state = Ring { capacity: capacity, size: size, mask: if size == 0 { 0 } else { size - 1 },
+                        slots: slots, permits: permits }
+        let mut i: u64 = 0
+        while i < size {
+            atomic_store_u64(slots + builtin.lossy_to[usize](i << 6), i << 1, .Relaxed)
+            i += 1
+        }
+    }
+    return ch
+}
+
+// The low bit freezes producer admission. Already admitted slots remain
+// readable after close, including slots whose producers have yet to publish.
+pub fn mpmc_close(ch: usize) {
+    let r = mpmc_ring(ch)
+    if r.permits { unsafe { keel_sync_channel_lock(ch) } }
+    atomic_store_u32(ch + CLOSED, 1, .Release)
+    if r.capacity != 0 {
+        let cursor = ch + ENQUEUE
+        let mut head = atomic_load_u64(cursor, .Acquire)
+        while (head & 1) == 0 {
+            if unsafe { keel_sync_ring_cas(cursor, head, head | 1, 0) } { break }
+            head = atomic_load_u64(cursor, .Acquire)
+        }
+    }
+    if !r.permits { unsafe { keel_sync_channel_lock(ch) } }
+    unsafe { keel_sync_channel_pump_unlock(ch) }
+}
+
+pub fn mpmc_ring_count(ch: usize) -> u64 {
+    let head = atomic_load_u64(ch + ENQUEUE, .Relaxed) >> 1
+    return head.wrapping_sub(atomic_load_u64(ch + DEQUEUE, .Relaxed))
+}
+
+pub fn mpmc_publish(ch: usize, value: i64, permitted: bool) -> bool {
+    let r = mpmc_ring(ch)
+    let cursor = ch + ENQUEUE
+    let limit: u64 = if r.capacity == 0 { 1 } else { r.capacity }
+    let mut head = atomic_load_u64(cursor, .Acquire)
+    while true {
+        if (head & 1) != 0 && !permitted { return false }
+        let position = head >> 1
+        let tail = atomic_load_u64(ch + DEQUEUE, .Acquire)
+        if position.wrapping_sub(tail) >= limit { return false }
+        let slot = slot_for(r, position)
+        let sequence = atomic_load_u64(slot, .SeqCst)
+        let difference = builtin.bitcast[i64](sequence.wrapping_sub(position << 1))
+        if difference == 0 {
+            if unsafe { keel_sync_ring_cas(cursor, head, head.wrapping_add(2), 0) } {
+                store_value(slot, value)
+                atomic_store_u64(slot, (position << 1) | 1, .SeqCst)
+                return true
+            }
+        } else if difference < 0 { return false }
+        head = atomic_load_u64(cursor, .Acquire)
+    }
+    return false
+}
+
+struct Pop { taken: bool, position: u64 }
+
+fn pop(ch: usize, r: Ring, out: usize) -> Pop {
+    let cursor = ch + DEQUEUE
+    let mut position = atomic_load_u64(cursor, .SeqCst)
+    while true {
+        let slot = slot_for(r, position)
+        let sequence = atomic_load_u64(slot, .SeqCst)
+        let difference = builtin.bitcast[i64](sequence.wrapping_sub((position << 1) | 1))
+        if difference == 0 {
+            if unsafe { keel_sync_ring_cas(cursor, position, position.wrapping_add(1), 1) } {
+                if out != 0 {
+                    unsafe {
+                        let value = ptr_load[i64](builtin.lossy_to[i64](slot), 1)
+                        ptr_store[i64](builtin.lossy_to[i64](out), 0, value)
+                    }
+                }
+                atomic_store_u64(slot, position.wrapping_add(r.size) << 1, .SeqCst)
+                return Pop { taken: true, position: position }
+            }
+        } else if difference < 0 {
+            return Pop { taken: false, position: position }
+        }
+        position = atomic_load_u64(cursor, .SeqCst)
+    }
+    return Pop { taken: false, position: position }
+}
+
+pub fn mpmc_pop(ch: usize, out: usize) -> bool { return pop(ch, mpmc_ring(ch), out).taken }
+
+// Returns the carrier's pending, completed or closed outcome.
+pub fn mpmc_apply(ch: usize, send: bool, reserve: bool, value: i64, out: usize, receiver: usize) -> i32 {
+    let r = mpmc_ring(ch)
+    if r.permits {
+        let reserved = unsafe { ptr_load[u64](builtin.lossy_to[i64](ch), 5) }
+        if send && !mpmc_closed(ch, r.capacity) {
+            let used = mpmc_ring_count(ch) + reserved
+            if reserve {
+                let limit: u64 = if r.capacity == 0 && receiver != 0 { 1 } else { r.capacity }
+                if used >= limit { return 0 }
+                unsafe {
+                    ptr_store[u64](builtin.lossy_to[i64](ch), 5, reserved + 1)
+                    if r.capacity == 0 { ptr_store[usize](builtin.lossy_to[i64](ch), 6, receiver) }
+                }
+                return 1
+            }
+            return if used < r.capacity && mpmc_publish(ch, value, false) { 1 } else { 0 }
+        }
+        if !send {
+            if pop(ch, r, out).taken { return 1 }
+            if !mpmc_closed(ch, r.capacity) || reserved != 0 { return 0 }
+        }
+    } else if r.capacity != 0 {
+        if send {
+            if mpmc_publish(ch, value, false) { return 1 }
+            if !mpmc_closed(ch, r.capacity) { return 0 }
+        } else {
+            let result = pop(ch, r, out)
+            if result.taken { return 1 }
+            let head = atomic_load_u64(ch + ENQUEUE, .Acquire)
+            if (head & 1) == 0 || result.position < (head >> 1) { return 0 }
+        }
+    } else if !mpmc_closed(ch, r.capacity) { return 0 }
+    return 4
+}
+
+// Claim both positions before the carrier hands a value to a parked receiver.
+// A racing pop falls back to publication through the admitted ring slot.
+pub fn mpmc_claim_direct(ch: usize, value: i64) -> i32 {
+    let r = mpmc_ring(ch)
+    let enqueue = ch + ENQUEUE
+    let dequeue = ch + DEQUEUE
+    let head = atomic_load_u64(enqueue, .Acquire)
+    let position = head >> 1
+    if (head & 1) != 0 || position != atomic_load_u64(dequeue, .Acquire) { return 0 }
+    let slot = slot_for(r, position)
+    if atomic_load_u64(slot, .SeqCst) != (position << 1) { return 0 }
+    if !unsafe { keel_sync_ring_cas(enqueue, head, head.wrapping_add(2), 0) } { return 0 }
+    if !unsafe { keel_sync_ring_cas(dequeue, position, position.wrapping_add(1), 2) } {
+        store_value(slot, value)
+        atomic_store_u64(slot, (position << 1) | 1, .SeqCst)
+        return 1
+    }
+    atomic_store_u64(slot, position.wrapping_add(r.size) << 1, .SeqCst)
+    return 2
+}

@@ -1,0 +1,200 @@
+// State transitions for once initialization and single-flight lookup.
+// Native callers invoke user callbacks between these transitions.
+package rt.sync.once
+
+extern "C" fn keel_sync_resource_lock(owner: usize) -> usize
+extern "C" fn keel_sync_resource_unlock(source: usize)
+extern "C" fn keel_sync_resource_publish(source: usize, owner: usize, waiters: usize)
+extern "C" fn keel_os_mutex_lock(gate: usize)
+extern "C" fn keel_os_mutex_unlock(gate: usize)
+extern "C" fn keel_sync_once_map_release(map: usize)
+extern "C" fn calloc(count: usize, width: usize) -> usize
+extern "C" fn free(address: usize)
+extern "C" fn memset(address: usize, byte: i32, length: usize) -> usize
+
+const ONCE_IDLE: u8 = 0
+const ONCE_RUNNING: u8 = 1
+const ONCE_DONE: u8 = 2
+const ONCE_LEADER: i32 = 7
+
+pub fn once_elect(owner: usize) -> i32 {
+    unsafe {
+        let once = ptr.from_addr[*mut u8](owner)
+        if *once == ONCE_RUNNING { return 0 }
+        if *once == ONCE_IDLE {
+            *once = ONCE_RUNNING
+            return ONCE_LEADER
+        }
+        return 1
+    }
+}
+
+pub fn once_publish(owner: usize, initialized: bool) {
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    unsafe {
+        let once = ptr.from_addr[*mut u8](owner)
+        *once = if initialized { ONCE_DONE } else { ONCE_IDLE }
+        keel_sync_resource_publish(source, owner, 0)
+    }
+}
+
+@repr(.c)
+struct CacheEntry { key: i64, value: i64, ready: bool, calls: u32 }
+
+const CACHE_COUNT_OFFSET: i64 = 768
+
+pub fn flight_init(flight: usize) {
+    let _cleared = unsafe { memset(flight, 0, 776) }
+}
+
+@repr(.c)
+struct FlightEntry { next: usize, flight: usize, key: i64, value: i64, cache: bool, ready: bool }
+
+@repr(.c)
+struct FlightCall { entry: FlightEntry, shared: bool }
+
+fn cache_flight(flight: usize, key: i64, value: i64) {
+    let address = builtin.lossy_to[i64](flight)
+    let count_address = address + CACHE_COUNT_OFFSET
+    unsafe {
+        let count = ptr_load[usize](count_address, 0)
+        if count < 32 {
+            ptr_store[CacheEntry](address, builtin.lossy_to[i64](count),
+                CacheEntry { key: key, value: value, ready: true, calls: 1 })
+            ptr_store[usize](count_address, 0, count + 1)
+        }
+    }
+}
+
+pub fn flight_apply(call_address: usize, head: *mut usize) -> bool {
+    unsafe {
+        let call = ptr.from_addr[*mut FlightCall](call_address)
+        let mut state = *call
+        let own = state.entry
+        let table = builtin.lossy_to[i64](own.flight)
+        if own.cache {
+            let count = builtin.lossy_to[i64](ptr_load[usize](table + CACHE_COUNT_OFFSET, 0))
+            for i in 0..count {
+                let mut entry = ptr_load[CacheEntry](table, i)
+                if entry.key != own.key || !entry.ready { continue }
+                entry.calls = entry.calls.wrapping_add(1)
+                ptr_store[CacheEntry](table, i, entry)
+                state.entry.value = entry.value
+                state.shared = true
+                *call = state
+                return true
+            }
+        }
+        let mut cursor = *head
+        while cursor != 0 {
+            let entry = *ptr.from_addr[*const FlightEntry](cursor)
+            if entry.flight == own.flight && entry.key == own.key {
+                if !entry.ready { return false }
+                state.entry.value = entry.value
+                state.shared = true
+                if own.cache { cache_flight(own.flight, own.key, entry.value) }
+                *call = state
+                return true
+            }
+            cursor = entry.next
+        }
+        state.entry.next = *head
+        *call = state
+        *head = call_address
+        return true
+    }
+}
+
+pub fn flight_publish(call_address: usize, head: *mut usize, value: i64) {
+    unsafe {
+        let call = ptr.from_addr[*mut FlightCall](call_address)
+        let owner = (*call).entry.flight
+        let source = keel_sync_resource_lock(owner)
+        let mut state = *call
+        state.entry.value = value
+        state.entry.ready = true
+        *call = state
+        if state.entry.cache { cache_flight(owner, state.entry.key, value) }
+        keel_sync_resource_publish(source, owner, 0)
+
+        let locked = keel_sync_resource_lock(owner)
+        let mut link = head
+        while *link != call_address { link = ptr.from_addr[*mut usize](*link) }
+        *link = (*call).entry.next
+        keel_sync_resource_unlock(locked)
+    }
+}
+
+@repr(.c)
+struct MapEntry { next: usize, once: u8, key: i64, value: i64, users: usize, cached: bool }
+
+const MAP_GATE: usize = 512
+
+fn map_bucket(map: usize, key: i64) -> *mut usize {
+    let hash = builtin.bitcast[u64](key)
+    return unsafe { ptr.from_addr[*mut usize](map + builtin.lossy_to[usize](((hash ^ (hash >> 32)) & 63) << 3)) }
+}
+
+pub fn once_map_enter(map: usize, key: i64) -> usize {
+    unsafe {
+        let bucket = map_bucket(map, key)
+        keel_os_mutex_lock(map + MAP_GATE)
+        let mut entry = ptr.from_addr[*mut MapEntry](*bucket)
+        while builtin.addr(entry) != 0 {
+            let address = builtin.lossy_to[i64](builtin.addr(entry))
+            if ptr_load[i64](address, 2) == key { break }
+            entry = ptr.from_addr[*mut MapEntry](ptr_load[usize](address, 0))
+        }
+        if builtin.addr(entry) == 0 {
+            let address = calloc(1, builtin.lossy_to[usize](sizeof[MapEntry]()))
+            entry = ptr.from_addr[*mut MapEntry](address)
+            if address != 0 {
+                *entry = MapEntry { next: *bucket, once: ONCE_IDLE, key: key, value: 0, users: 0, cached: false }
+                *bucket = address
+            }
+        }
+        if builtin.addr(entry) != 0 {
+            // A loader on another thread may be writing value or once state.
+            let users = ptr.from_addr[*mut usize](builtin.addr(entry) + 32)
+            *users = *users + 1
+        }
+        keel_os_mutex_unlock(map + MAP_GATE)
+        return builtin.addr(entry)
+    }
+}
+
+pub fn once_map_leave(map: usize, address: usize, success: bool, out: *mut i64) {
+    unsafe {
+        let fields = builtin.lossy_to[i64](address)
+        keel_os_mutex_lock(map + MAP_GATE)
+        let cached = ptr.from_addr[*mut bool](address + 40)
+        if success {
+            if builtin.addr(out) != 0 { *out = ptr_load[i64](fields, 3) }
+            *cached = true
+        }
+        let users = ptr.from_addr[*mut usize](address + 32)
+        *users = *users - 1
+        if *users == 0 && !*cached {
+            let mut link = map_bucket(map, ptr_load[i64](fields, 2))
+            while *link != address { link = ptr.from_addr[*mut usize](*link) }
+            *link = ptr_load[usize](fields, 0)
+            free(address)
+        }
+        keel_os_mutex_unlock(map + MAP_GATE)
+    }
+}
+
+pub fn once_map_destroy(map: usize) {
+    if map == 0 { return }
+    unsafe {
+        for i in 0..64 {
+            let mut entry = ptr_load[usize](builtin.lossy_to[i64](map), i)
+            while entry != 0 {
+                let next = ptr_load[usize](builtin.lossy_to[i64](entry), 0)
+                free(entry)
+                entry = next
+            }
+        }
+        keel_sync_once_map_release(map)
+    }
+}

@@ -280,7 +280,7 @@ set(_keel_wasm_micro_sources
     src/runtime/rt_types_core.c
     src/runtime/rt_stackless.c
 )
-set(_keel_wasm_gc_sources src/runtime/rt_mem_gc.c)
+set(_keel_wasm_gc_sources rt/mem/gc_pal.c)
 set(_keel_wasm_collections_sources src/runtime/rt_collections.c)
 set(_keel_wasm_bytes_sources src/runtime/rt_bytes.c)
 set(_keel_wasm_err_sources src/runtime/rt_err_cold.c)
@@ -359,11 +359,17 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         foreach(pack IN ITEMS micro gc collections bytes err json debug)
             set(sources ${_keel_wasm_${pack}_sources})
             keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${sources})
+            if(pack STREQUAL "gc")
+                list(APPEND objects "${directory}/standalone/gc_exports.o")
+            endif()
             keel_add_wasm_archive("${pack}_${arch}" ${objects})
             if(pack STREQUAL "micro")
                 list(APPEND sources "${_keel_wasm_loader_source}")
             endif()
             keel_compile_wasm_objects(objects "${triple}" "${directory}/pic" SOURCES ${sources} FLAGS ${pic_flags})
+            if(pack STREQUAL "gc")
+                list(APPEND objects "${directory}/pic/gc_exports.o")
+            endif()
             keel_add_wasm_archive("${pack}_${arch}_pic" ${objects})
             if(NOT pack STREQUAL "debug")
                 list(APPEND compat_objects ${objects})
@@ -954,7 +960,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
                 "--msvc-runtime=${_keel_msvc_runtime}"
                 ${_keel_gen_rsp_static_args}
         DEPENDS ${_keel_backend_link_deps} ${_keel_static_tls_inputs}
-            keel_rt_compact keel_crypto_rt keel_rt_wasm scripts/gen_backend_rsp.py
+            keel_rt_compact keel_crypto_rt scripts/gen_backend_rsp.py
         VERBATIM
         COMMENT "Extracting linker inputs from keelc-seed-boot"
     )
@@ -1111,7 +1117,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED
         ENV
             "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-            ${_keel_seed_worker_env}
+            "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build stage1/keelc_s1.keel
             --self-link "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}")
@@ -1187,6 +1193,44 @@ foreach(source IN LISTS _kova_rt_sources)
     string(APPEND _kova_rt_inputs "${digest} ${relative}\n")
 endforeach()
 file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_inputs@" @ONLY NEWLINE_STYLE UNIX)
+
+# The seed and Stage-1 link native archives. Compile the freestanding GC
+# pack after Stage-1 exists so the runtime packs do not feed back into bootstrap.
+if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+    foreach(arch IN ITEMS wasm32 wasm64)
+        if(NOT KEEL_HAS_RUNTIME_${arch})
+            continue()
+        endif()
+        set(triple "${arch}-unknown-unknown")
+        foreach(variant IN ITEMS standalone pic)
+            set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}/${variant}")
+            set(layered OFF)
+            set(flags)
+            if(variant STREQUAL "pic")
+                set(layered ON)
+                set(flags -fPIC)
+            endif()
+            add_custom_command(OUTPUT "${directory}/gc_exports.o"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+                COMMAND ${_keel_stage1_bootstrap_env} "${CMAKE_COMMAND}"
+                    "-Dcompiler=${_keel_stage1_exe}"
+                    "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/rt/mem/gc_exports.keel"
+                    "-Dtriple=${triple}" "-Dlayered=${layered}"
+                    "-Doutput=${directory}/gc_exports.ll"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/rt/mem/emit_gc_wasm_ir.cmake"
+                COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Oz -ffreestanding
+                    -mbulk-memory -msign-ext -mnontrapping-fptoint ${flags}
+                    -c "${directory}/gc_exports.ll" -o "${directory}/gc_exports.o"
+                DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_kova_rt_sources}
+                    "${_kova_rt_source_manifest}" rt/mem/emit_gc_wasm_ir.cmake
+                BYPRODUCTS "${directory}/gc_exports.ll"
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                VERBATIM)
+        endforeach()
+    endforeach()
+endif()
+add_dependencies(kova keel_rt_wasm)
+
 set(_kova_rt_cached FALSE)
 if(KEEL_PREBUILT_RUNTIME_CORE_DIR AND NOT CMAKE_CONFIGURATION_TYPES)
     set(_kova_rt_cached_archive "${KEEL_PREBUILT_RUNTIME_CORE_DIR}/libkova_rt_core.a")
@@ -1913,7 +1957,8 @@ Path(sys.argv[2]).write_text(
         DEPENDS "${_keel_runtime_probe_generator}" "${_keel_runtime_probe_script}"
         VERBATIM)
     add_executable(keelc_runtime_native_sanitizers "${_keel_runtime_probe_source}")
-    target_link_libraries(keelc_runtime_native_sanitizers PRIVATE keel_rt_native_sanitizers)
+    target_link_libraries(keelc_runtime_native_sanitizers PRIVATE
+        keel_rt_native_sanitizers kova_rt_core keel_rt_native_sanitizers)
     add_test(NAME keelc_runtime_native_sanitizers COMMAND keelc_runtime_native_sanitizers)
     set_tests_properties(keelc_runtime_native_sanitizers PROPERTIES ENVIRONMENT
         "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1;LSAN_OPTIONS=exitcode=23")
@@ -2155,9 +2200,19 @@ exec "$KEEL_OBSD_TEST_BINARY" "$@"
     endif()
     keel_add_migrated_l3_test(obsd_mtls "${_keel_obsd_test_daemon}"
         --keelc "${_keel_public_exe}" --stub-library "$<TARGET_FILE:keel_rt_obs_stub>")
+    # The mTLS fixture compiles a C client against the two observation archives.
+    # Append the host runtime after those archives for Kova atomics and traps.
+    set(_keel_obsd_test_cc "${CMAKE_CURRENT_BINARY_DIR}/obsd-mtls/cc-with-runtime")
+    file(GENERATE OUTPUT "${_keel_obsd_test_cc}" CONTENT [=[#!/bin/sh
+exec "$KEEL_OBSD_TEST_CC" "$@" "$KEEL_OBSD_TEST_RT"
+]=] FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+    set_property(TEST keelc_obsd_mtls_tests APPEND PROPERTY ENVIRONMENT
+        "CC=\"${_keel_obsd_test_cc}\"" "KEEL_OBSD_TEST_CC=${CMAKE_C_COMPILER}"
+        "KEEL_OBSD_TEST_RT=$<TARGET_FILE:keel_rt>")
     if(APPLE)
-        set_tests_properties(keelc_obsd_mtls_tests PROPERTIES ENVIRONMENT
-            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>;KEEL_OBSD_TEST_BINARY=${KEEL_OBSD_EXECUTABLE}")
+        set_property(TEST keelc_obsd_mtls_tests APPEND PROPERTY ENVIRONMENT
+            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>"
+            "KEEL_OBSD_TEST_BINARY=${KEEL_OBSD_EXECUTABLE}")
     endif()
 endif()
 
@@ -2195,7 +2250,9 @@ function(keel_add_runtime_test module)
     set(target keelc_rt_${module}_tests)
     add_executable(${target} tests/rt_c99/test_rt_${module}.c)
     set_target_properties(${target} PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
-    target_link_libraries(${target} PRIVATE ${ARGN} keel_rt)
+    # Optional adapters reference both runtimes. The C and Kova archives also
+    # reference each other, so scan keel_rt again on one-pass linkers.
+    target_link_libraries(${target} PRIVATE ${ARGN} keel_rt kova_rt_core keel_rt)
     keel_enable_warnings(${target})
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
@@ -2312,13 +2369,12 @@ keel_add_runtime_test(mem_arena_obs)
 keel_add_runtime_test(mem_gc_reclaim)
 keel_add_runtime_test(debug)
 keel_add_runtime_test(collections)
-keel_add_runtime_test(obs_stub)
-target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub kova_rt_core)
+keel_add_runtime_test(obs_stub keel_rt_obs_stub)
 
 if(UNIX)
     add_executable(keelc_rt_stack_guard_tests tests/test_rt_stack_guard.c)
     set_target_properties(keelc_rt_stack_guard_tests PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
-    target_link_libraries(keelc_rt_stack_guard_tests PRIVATE keel_rt)
+    target_link_libraries(keelc_rt_stack_guard_tests PRIVATE keel_rt kova_rt_core keel_rt)
     keel_enable_warnings(keelc_rt_stack_guard_tests)
     add_test(NAME keelc_rt_stack_guard_tests COMMAND keelc_rt_stack_guard_tests)
     set_tests_properties(keelc_rt_stack_guard_tests PROPERTIES TIMEOUT 15)
@@ -2326,7 +2382,7 @@ endif()
 
 add_executable(keelc_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
 set_target_properties(keelc_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
-target_link_libraries(keelc_stackless_coro_tests PRIVATE keel_rt)
+target_link_libraries(keelc_stackless_coro_tests PRIVATE keel_rt kova_rt_core keel_rt)
 keel_apply_rpath(keelc_stackless_coro_tests)
 add_dependencies(keelc_stackless_coro_tests kova)
 keel_enable_warnings(keelc_stackless_coro_tests)

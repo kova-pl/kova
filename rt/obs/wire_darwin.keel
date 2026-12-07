@@ -1,0 +1,118 @@
+// Darwin resolves the UDS basename on a detached thread with a private cwd.
+// The caller owns the result reader; the worker owns both duplicated FDs and
+// the result writer from successful launch onward.
+package rt.obs.wire_darwin
+
+import rt.obs.native_event_ring.{native_copy}
+import rt.obs.native_wire.{UdsOps, native_socket_wait}
+
+extern "C" fn keel_obs_pal_now(stub: i64) -> u64
+extern "C" fn malloc(size: usize) -> *mut u8
+extern "C" fn free(memory: *mut u8) -> void
+
+@repr(.c)
+pub struct DarwinConnectorOps {
+    pipe: extern "C" fn(*mut i32) -> bool,
+    spawn: extern "C" fn(*mut u8) -> bool,
+    enter: extern "C" fn(i32, u64) -> bool,
+    dup: extern "C" fn(i32) -> i32,
+    connect: extern "C" fn(i32, *const u8, u32) -> i32,
+    setcancelstate: extern "C" fn(i32, *mut i32) -> i32,
+    close: extern "C" fn(i32) -> i32,
+    read: extern "C" fn(i32, *mut u8, usize) -> i64,
+    write: extern "C" fn(i32, *const u8, usize) -> i64,
+    error: extern "C" fn() -> *mut i32,
+}
+
+const FAILED: i32 = 0
+const EINTR: i32 = 4
+const JOB_ADDRESS: i64 = 32
+
+@repr(.c)
+struct ConnectJob {
+    socket: i32,
+    directory: i32,
+    writer: i32,
+    address_size: u32,
+    expires: u64,
+    operations: i64,
+}
+
+fn bytes(address: i64) -> *mut u8 {
+    return unsafe { ptr.from_addr[*mut u8](builtin.lossy_to[usize](address)) }
+}
+
+fn const_bytes(address: i64) -> *const u8 {
+    return unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](address)) }
+}
+
+fn close_owned(ops: DarwinConnectorOps, fd: i32) -> void {
+    let close = ops.close
+    if fd >= 0 { unsafe { close(fd) } }
+}
+
+pub fn run_darwin_connector(memory: *mut u8) -> *mut void {
+    let job_address = builtin.lossy_to[i64](builtin.addr(memory))
+    let job = unsafe { ptr_load[ConnectJob](job_address, 0) }
+    let ops = unsafe { ptr_load[DarwinConnectorOps](job.operations, 0) }
+    let enter = ops.enter
+    let connect = ops.connect
+    let write = ops.write
+    let error = ops.error
+    let mut result = FAILED
+    if unsafe { enter(job.directory, job.expires) && keel_obs_pal_now(0) < job.expires } {
+        result = unsafe { connect(job.socket, const_bytes(job_address + JOB_ADDRESS), job.address_size) }
+    }
+    close_owned(ops, job.directory)
+    close_owned(ops, job.socket)
+    unsafe { ptr_store[u8](job_address, 0, builtin.lossy_to[u8](result)) }
+    while unsafe { write(job.writer, const_bytes(job_address), 1) < 0 && *error() == EINTR } {}
+    close_owned(ops, job.writer)
+    unsafe { free(memory) }
+    return unsafe { ptr.from_addr[*mut void](0) }
+}
+
+// The caller disables cancellation and installs cleanup for the reader before
+// entering. The writer can be handed to the detached thread only after spawn.
+pub fn connect_darwin(socket: i32, directory: i32, address: i64, size: u32, expires: u64,
+    fds: *mut i32, cancel_state: i32, transport: UdsOps, operations: i64) -> i32 {
+    let ops = unsafe { ptr_load[DarwinConnectorOps](operations, 0) }
+    let pipe = ops.pipe
+    let spawn = ops.spawn
+    let dup = ops.dup
+    let setcancelstate = ops.setcancelstate
+    let read = ops.read
+    let error = ops.error
+    if !unsafe { pipe(fds) } { return FAILED }
+    let workspace = builtin.lossy_to[i64](builtin.addr(fds))
+    let reader = unsafe { ptr_load[i32](workspace, 0) }
+    let writer = unsafe { ptr_load[i32](workspace, 1) }
+    let memory = unsafe { malloc(builtin.lossy_to[usize](JOB_ADDRESS) + builtin.to[usize](size)) }
+    let allocation = builtin.addr(memory)
+    if allocation == 0 {
+        close_owned(ops, writer)
+        return FAILED
+    }
+    let job = ConnectJob { socket: unsafe { dup(socket) },
+        directory: unsafe { dup(directory) }, writer: writer, address_size: size, expires: expires, operations: operations }
+    let job_address = builtin.lossy_to[i64](allocation)
+    unsafe { ptr_store[ConnectJob](job_address, 0, job) }
+    native_copy(job_address + JOB_ADDRESS, address, builtin.to[usize](size))
+    if job.socket < 0 || job.directory < 0 || !unsafe { spawn(memory) } {
+        close_owned(ops, job.socket)
+        close_owned(ops, job.directory)
+        close_owned(ops, writer)
+        unsafe { free(memory) }
+        return FAILED
+    }
+
+    unsafe { setcancelstate(cancel_state, ptr.from_addr[*mut i32](0)) }
+    let result_byte = workspace + 8
+    let mut result = FAILED
+    while native_socket_wait(reader, false, expires, transport.poll) {
+        let count = unsafe { read(reader, bytes(result_byte), 1) }
+        if count == 1 { result = builtin.to[i32](unsafe { ptr_load[u8](result_byte, 0) }) }
+        if count >= 0 || unsafe { *error() != EINTR } { break }
+    }
+    return result
+}
