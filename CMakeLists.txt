@@ -150,6 +150,7 @@ if(TARGET ZLIB::ZLIBSTATIC AND NOT TARGET ZLIB::ZLIB)
 endif()
 
 if(WIN32)
+    add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
     if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
         set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
     endif()
@@ -180,12 +181,11 @@ function(keel_enable_warnings target)
             $<$<COMPILE_LANGUAGE:CXX>:/W4 /utf-8>
             $<$<COMPILE_LANGUAGE:C>:/W3 /utf-8 /experimental:c11atomics>
         )
-        target_compile_definitions(${target} PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN NOMINMAX)
     else()
         target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
-        if(WIN32)
-            target_compile_definitions(${target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
-        endif()
+    endif()
+    if(WIN32)
+        target_compile_definitions(${target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
     endif()
 endfunction()
 
@@ -364,7 +364,8 @@ if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     # Embedded LLD bypasses the compiler driver that supplies 128-bit helpers.
     # Merge the COFF builtins into the runtime shipped with the compiler.
     find_file(KEEL_COFF_BUILTINS NAMES clang_rt.builtins-x86_64.lib
-        HINTS ${LLVM_LIBRARY_DIRS} PATH_SUFFIXES "clang/${LLVM_VERSION_MAJOR}/lib/windows"
+        HINTS ${LLVM_LIBRARY_DIRS} "${LLVM_DIR}/../.."
+        PATH_SUFFIXES "clang/${LLVM_VERSION_MAJOR}/lib/windows"
         NO_DEFAULT_PATH REQUIRED)
     set_property(TARGET keel_rt APPEND PROPERTY STATIC_LIBRARY_OPTIONS "${KEEL_COFF_BUILTINS}")
     set_property(SOURCE src/runtime/rt_core.c APPEND PROPERTY OBJECT_DEPENDS "${KEEL_COFF_BUILTINS}")
@@ -439,7 +440,6 @@ foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_r
         target_compile_definitions(${runtime_objects} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
         if(MSVC)
             target_compile_options(${runtime_objects} PRIVATE /utf-8 /experimental:c11atomics)
-            target_compile_definitions(${runtime_objects} PRIVATE _CRT_SECURE_NO_WARNINGS)
         endif()
     endif()
 endforeach()
