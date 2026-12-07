@@ -1211,7 +1211,7 @@ def build_step(
                     if not dry_run:
                         summary["wall_ms"] = round((time.monotonic() - started) * 1000, 1)
                         summary["fast"] = True
-                        return attach_cas(summary, cache_dir)
+                        return attach_cas(summary, cache_dir, write_stats=False)
                     summary["fast"] = True
                 else:
                     summary["deferred_ctest"] = True
@@ -1236,7 +1236,7 @@ def build_step(
         )
         summary["command"] = planned
         summary["wall_ms"] = round((time.monotonic() - started) * 1000, 1)
-        return attach_cas(summary, cache_dir)
+        return attach_cas(summary, cache_dir, write_stats=False)
 
     stage0 = None
     if not cold_seed and compiler_slot is None:
@@ -1317,7 +1317,10 @@ def render_build_summary(summary: dict) -> str:
     return " ".join(parts)
 
 
-def attach_cas(summary: dict, cache_dir: Path, *, refresh: bool = False) -> dict:
+def attach_cas(
+    summary: dict, cache_dir: Path, *, refresh: bool = False,
+    write_stats: bool = True,
+) -> dict:
     cas = global_cas_dir(cache_dir)
     stats_path = cache_dir / CAS_STATS
     size = files = None
@@ -1331,7 +1334,7 @@ def attach_cas(summary: dict, cache_dir: Path, *, refresh: bool = False) -> dict
             size = files = None
     if size is None or files is None:
         size, files = directory_size(cas)
-        if cache_dir.is_dir():
+        if write_stats and cache_dir.is_dir():
             try:
                 stats_path.write_bytes(canonical_json({
                     "path": str(cas), "bytes": size, "files": files,
