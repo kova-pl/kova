@@ -1,6 +1,6 @@
 package keelc_stage1
 
-import std.workspace.{ManifestDependency, BuildManifest, ManifestEntry, WorkspaceManifest,
+import std.workspace.{ManifestDependency, BuildManifest, ManifestEntry, WorkspaceManifest, ModKovaManifest,
     manifest_path_valid, manifest_dependency_destroy, manifest_new, build_manifest_destroy,
     workspace_manifest_destroy, parse_keel_work, mod_kova_manifest_destroy, parse_mod_kova,
     inherit_workspace_dependency, BuildOptionValue}
@@ -34,6 +34,7 @@ struct HpbScript {
 }
 struct HpbProject {
     root: String, cwd: String, output: String, library_output: i64, x_dependency: bool,
+    cache_dir: String, cache_owner: String, modern: bool,
     manifest: BuildManifest, dependencies: Vec[DependencySource], flags: Vec[ManifestEntry],
     inputs: Vec[HpbEntry], loaded: Vec[String], overlays: Vec[HpbOverlay],
     modules: Vec[HpbOverlay], analysis: Vec[HpbOverlay], link_args: Vec[String],
@@ -135,6 +136,12 @@ fn hpb_read(path: String, limit: i64) -> Result[String, String] {
     defer fs.destroy()
     let text = fs.read_to_string(path_basename(real), limit) catch { return Err("cannot read " + path) }
     return Ok(text)
+}
+
+fn hpb_read_mod_kova(root: String) -> Result[ModKovaManifest, String] {
+    let fs = BuildCacheFs.open(root) catch { return Err("cannot open manifest directory " + root) }
+    defer fs.destroy()
+    return parse_mod_kova(try fetch_read_text(fs, "mod.kova", HPB_FILE_LIMIT))
 }
 
 fn hpb_mkdir(path: String) -> Result[void, String] {
@@ -242,7 +249,7 @@ fn hpb_discover(path: String) -> Result[HpbLocation, String] {
 fn hpb_workspace_at(root: String) -> Result[Option[HpbWorkspace], String] {
     let modern = path_join(root, "mod.kova")
     if hpb_is_file(modern) {
-        let parsed = try parse_mod_kova(try hpb_read(modern, HPB_FILE_LIMIT))
+        let parsed = try hpb_read_mod_kova(root)
         if let Some(m) = parsed.package { build_manifest_destroy(m) }
         if let Some(w) = parsed.workspace { return Ok(Some(HpbWorkspace { root: root, manifest: w, modern: true })) }
     }
@@ -333,13 +340,16 @@ fn hpb_dependency_group(manifest: BuildManifest, group: i64) -> Vec[ManifestDepe
 }
 
 fn hpb_manifest(root: String, file: String, workspace: Option[HpbWorkspace]) -> Result[FetchManifest, String] {
-    let text = try hpb_read(path_join(root, file), HPB_FILE_LIMIT)
     let parsed = if file == "keel.mod" {
+        let text = try hpb_read(path_join(root, file), HPB_FILE_LIMIT)
         parse_fetch_manifest(text) catch error { return Err(file + ": " + error) }
     } else {
-        let document = try parse_mod_kova(text)
+        let document = try hpb_read_mod_kova(root)
         defer { if let Some(w) = document.workspace { workspace_manifest_destroy(w) } }
-        let Some(manifest) = document.package else { return Err("mod.kova: missing Mod declaration") }
+        let Some(manifest) = document.package else {
+            if hpb_is_file(path_join(root, "keel.mod")) { return hpb_manifest(root, "keel.mod", workspace) }
+            return Err("mod.kova: missing Mod declaration")
+        }
         FetchManifest { manifest: manifest, git_sources: Vec[FetchGitSource].new() }
     }
     let mut success = false
@@ -390,16 +400,16 @@ fn hpb_manifest(root: String, file: String, workspace: Option[HpbWorkspace]) -> 
     return Ok(parsed)
 }
 
-fn hpb_fetch_state(root: String, lock: FetchLock) -> Result[FetchState, String] {
+fn hpb_fetch_state(root: String, lock: FetchLock, modern: bool, options: FetchOptions) -> Result[FetchState, String] {
     let local = hpb_env("CACHE_DIR")
     let global_root = hpb_env("GLOBAL_CACHE_DIR")
     let opt_in = hpb_env("GLOBAL_CACHE")
     let use_global = global_root != "" || (local == "" && opt_in != "" && opt_in != "0" && opt_in != "false")
     let cache = if use_global { build_cas_global_root(global_root, hpb_os()) }
-        else if local != "" { local } else { ".keel-cache" }
+        else if local != "" { local } else { if modern { ".kova-cache" } else { ".keel-cache" } }
     return Ok(FetchState {
         root: root, cache: hpb_weak_path(hpb_absolute(root, cache)), global: use_global,
-        options: FetchOptions { update: false, offline: true }, prior: lock,
+        options: options, prior: lock, modern: modern,
         result: FetchLock { entries: Vec[FetchLockEntry].new() }, sources: Vec[DependencySource].new(),
         visiting: Vec[String].new(), selected: Vec[String].new(), links: Vec[ManifestEntry].new(),
     })
@@ -408,7 +418,7 @@ fn hpb_fetch_state(root: String, lock: FetchLock) -> Result[FetchState, String] 
 fn hpb_legacy_sources(root: String, parsed: FetchManifest, sources: Vec[DependencySource]) -> Result[void, String] {
     let lock = read_fetch_lock(path_join(root, "keel.lock")) catch error { return Err(error + "; run keelc fetch") }
     defer fetch_lock_destroy(lock)
-    let state = try hpb_fetch_state(root, lock)
+    let state = try hpb_fetch_state(root, lock, false, FetchOptions { update: false, offline: true })
     let count = Vec[i64].new()
     defer count.destroy()
     count.push(0)
@@ -476,7 +486,7 @@ fn hpb_dependency_files(root: String, dir: String, git: bool, files: Vec[String]
     while i < names.len() {
         let name = names.index_get(i)
         i += 1
-        if !git && (name == ".git" || name == ".keel-cache" || name == "keel-out") { continue }
+        if !git && (name == ".git" || name == ".keel-cache" || name == ".kova-cache" || name == "keel-out") { continue }
         let relative = if dir == "" { name } else { path_join(dir, name) }
         let path = path_join(root, relative)
         if !manifest_path_valid(name, false, false) || hpb_is_link(path) {
@@ -609,11 +619,11 @@ fn hpb_load_dependencies(root: String, file: String, parsed: FetchManifest,
     workspace: Option[HpbWorkspace], sources: Vec[DependencySource]) -> Result[void, String] {
     if !hpb_needs_sources(parsed.manifest) { return Ok(void) }
     if file == "keel.mod" && !workspace.is_some() { return hpb_legacy_sources(root, parsed, sources) }
-    let lock_root = if hpb_is_file(path_join(root, "keel.lock")) { root }
-        else { match workspace { Some(w) => w.root, None => root } }
-    let lock = try fetch_prior(lock_root)
+    let modern = file == "mod.kova" || match workspace { Some(w) => w.modern, None => false }
+    let lock_root = match workspace { Some(w) => w.root, None => root }
+    let lock = try hpb_workspace_prior(lock_root, modern)
     defer fetch_lock_destroy(lock)
-    let fetch = try hpb_fetch_state(lock_root, lock)
+    let fetch = try hpb_fetch_state(lock_root, lock, modern, FetchOptions { update: false, offline: true })
     defer fetch_state_destroy(fetch)
     let visiting = Vec[String].new()
     defer visiting.destroy()
@@ -621,6 +631,51 @@ fn hpb_load_dependencies(root: String, file: String, parsed: FetchManifest,
     defer options.destroy()
     let state = HpbDependencyState { sources: sources, visiting: visiting, options: options, workspace: workspace }
     return hpb_walk_dependencies(state, root, parsed, "", fetch)
+}
+
+fn hpb_workspace_prior(root: String, modern: bool) -> Result[FetchLock, String] {
+    if modern && fetch_path_exists(path_join(root, "kova.lock")) { return fetch_named_prior(root, "kova.lock") }
+    return fetch_prior(root)
+}
+
+pub fn host_fetch_project(input: String, options: FetchOptions) -> Result[void, String] {
+    if options.update && options.offline { return Err("--update and --offline cannot be combined") }
+    let dir = hpb_real(input)
+    if dir == "" { return Err("cannot find project directory") }
+    let location = try hpb_discover(dir)
+    if location.root == "" { return Err("no keel.mod found (also checked mod.kova)") }
+    let workspace = try hpb_find_workspace(location.root)
+    defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
+    let modern = location.file == "mod.kova" || match workspace { Some(w) => w.modern, None => false }
+    if !modern { return fetch_dependencies(input, options) }
+
+    let roots = Vec[String].new()
+    defer roots.destroy()
+    let owner = match workspace { Some(w) => w.root, None => location.root }
+    if let Some(w) = workspace { try hpb_workspace_scope(w, HpbWorkspaceScope { all: true }, roots) }
+    else { roots.push(owner) }
+    let lock = try hpb_workspace_prior(owner, true)
+    defer fetch_lock_destroy(lock)
+    let mut state = try hpb_fetch_state(owner, lock, true, options)
+    defer fetch_state_destroy(state)
+    state.load_manifest = Some(|root: String| {
+        let member_workspace: Option[HpbWorkspace] = if hpb_contains(roots, root) { workspace } else { None }
+        return hpb_manifest(root, hpb_manifest_file(root), member_workspace)
+    })
+    for i in 0..roots.len() {
+        let root = roots.index_get(i)
+        let parsed = try hpb_manifest(root, hpb_manifest_file(root), workspace)
+        defer fetch_manifest_destroy(parsed)
+        let dependencies = try fetch_visit(state, root, parsed.manifest, parsed.git_sources, "")
+        dependencies.destroy()
+    }
+    if !options.offline {
+        let path = path_join(owner, "kova.lock")
+        let next = serialize_fetch_lock(state.result)
+        let previous = if hpb_is_file(path) { try hpb_read(path, HPB_FILE_LIMIT) } else { "" }
+        if previous != next { try fetch_write_named_lock(owner, "kova.lock", state.result) }
+    }
+    return Ok(void)
 }
 
 fn hpb_overlay_index(overlays: Vec[HpbOverlay], path: String) -> i64 {
@@ -703,6 +758,7 @@ fn hpb_new_project(root: String, manifest: BuildManifest,
     active.push(0)
     return HpbProject {
         root: root, cwd: "", output: "", library_output: 0, x_dependency: false,
+        cache_dir: "", cache_owner: root, modern: false,
         manifest: manifest, dependencies: Vec[DependencySource].new(), flags: Vec[ManifestEntry].new(),
         inputs: Vec[HpbEntry].new(), loaded: Vec[String].new(), overlays: Vec[HpbOverlay].new(),
         modules: Vec[HpbOverlay].new(), analysis: Vec[HpbOverlay].new(), link_args: Vec[String].new(),
@@ -952,12 +1008,28 @@ fn hpb_copy_mode(source: String, destination: String) -> Result[void, String] {
     return Ok(void)
 }
 
-fn hpb_cache(root: String, explicit: String) -> String {
-    let cwd = hpb_real(".")
-    if root != "" {
-        let local = hpb_env("LOCAL_CACHE_DIR")
-        return hpb_weak_path(path_join(hpb_absolute(root, if local == "" { ".keel-cache" } else { local }), "native"))
+fn hpb_project_cache(mut project: HpbProject, workspace: Option[HpbWorkspace]) -> HpbProject {
+    if project.root == "" { return project }
+    let modern = hpb_is_file(path_join(project.root, "mod.kova")) || match workspace { Some(w) => w.modern, None => false }
+    project.modern = modern
+    if modern {
+        if let Some(w) = workspace { project.cache_owner = w.root }
     }
+    let local = hpb_env("LOCAL_CACHE_DIR")
+    let leaf = if local != "" { local } else { if modern { ".kova-cache" } else { ".keel-cache" } }
+    project.cache_dir = hpb_weak_path(hpb_absolute(project.cache_owner, leaf))
+    return project
+}
+
+fn hpb_package_cache_dir(project: HpbProject) -> String {
+    if !project.modern { return path_join(project.root, ".keel-cache") }
+    let relative = workspace_relative_path(project.cache_owner, project.root) ?? { "." }
+    return if relative == "." { project.cache_dir } else { path_join(project.cache_dir, "members/" + relative) }
+}
+
+fn hpb_cache(project: HpbProject, explicit: String) -> String {
+    let cwd = hpb_real(".")
+    if project.cache_dir != "" { return path_join(project.cache_dir, "native") }
     let frontend = hpb_env("CACHE_DIR")
     let cache = if explicit != "" { explicit } else if frontend != "" { frontend }
         else { build_cas_global_root(hpb_env("GLOBAL_CACHE_DIR"), hpb_os()) }
@@ -998,7 +1070,7 @@ fn hpb_remove_scratch_tree(path: String, depth: i64) {
 fn hpb_build_source(root: String) -> Result[Option[ManifestEntry], String] {
     let modern = path_join(root, "mod.kova")
     if hpb_is_file(modern) {
-        let document = try parse_mod_kova(try hpb_read(modern, HPB_FILE_LIMIT))
+        let document = try hpb_read_mod_kova(root)
         defer mod_kova_manifest_destroy(document)
         if document.build_fn_source != "" {
             return Ok(Some(ManifestEntry { name: modern, value: document.build_fn_source }))
@@ -1094,7 +1166,7 @@ fn hpb_graph_key(project: HpbProject, script: HpbScript) -> String {
 }
 
 fn hpb_script_generated(project: HpbProject, script: HpbScript) -> Result[String, String] {
-    if script.scratch.is_empty() { script.scratch.push(try hpb_scratch(hpb_cache(project.root, ""))) }
+    if script.scratch.is_empty() { script.scratch.push(try hpb_scratch(hpb_cache(project, ""))) }
     return Ok(path_join(script.scratch.index_get(0), "generated"))
 }
 
@@ -1495,7 +1567,7 @@ fn hpb_prepare_script(project: HpbProject, script: HpbScript, id: i64, link: Hpb
     try hpb_execute(project, script, id, id)
     if step.native_sources.is_empty() { return Ok(void) }
     if !hpb_native_target(step.target) { return Err("native sources require the host target, got " + step.target) }
-    let cache = hpb_cache(project.root, "")
+    let cache = hpb_cache(project, "")
     let staging = try hpb_script_generated(project, script)
     let generated = try hpb_cache_generated(staging, cache)
     let scratch = script.scratch.index_get(0)
@@ -1649,7 +1721,9 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
         let file = hpb_manifest_file(root)
         let manifest = try hpb_native_manifest(project, root, file)
         let library = manifest.links_native
-        packages.push(hpb_new_project(root, manifest, project.compile))
+        let workspace = try hpb_find_workspace(root)
+        defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
+        packages.push(hpb_project_cache(hpb_new_project(root, manifest, project.compile), workspace))
         if library != "" {
             if hpb_contains(owners, library) { return Err("duplicate links_native owner: " + library) }
             owners.push(library)
@@ -1679,7 +1753,7 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
         let id = plan.order.index_get(i)
         if id != all {
             let child = packages.index_get(id)
-            try hpb_prepare_package(child, loaded, target, hpb_cache(child.root, cache), false, true, link)
+            try hpb_prepare_package(child, loaded, target, hpb_cache(child, cache), false, true, link)
         }
         i += 1
     }
@@ -1771,7 +1845,7 @@ fn hpb_compile_prerequisite(project: HpbProject, script: HpbScript, id: i64) -> 
     defer hpb_link_destroy(link)
     try hpb_prepare_script(view, script, id, link)
     if project.manifest.links_native != "" { try hpb_library(link, project.manifest.links_native) }
-    try hpb_native_dependencies(view, step.target, hpb_cache(project.root, ""), link)
+    try hpb_native_dependencies(view, step.target, hpb_cache(project, ""), link)
     let archive = step.kind == "lib" && !step.shared
     let args = try hpb_link_text(link, "", archive)
     let opt = if step.optimize == "release_small" { 4 }
@@ -1856,7 +1930,7 @@ fn hpb_package(root: String, file: String, workspace: Option[HpbWorkspace], defi
     let parsed = if file == "" { FetchManifest { manifest: manifest_new(), git_sources: Vec[FetchGitSource].new() } }
         else { try hpb_manifest(root, file, workspace) }
     defer parsed.git_sources.destroy()
-    let mut project = hpb_new_project(root, parsed.manifest, compile)
+    let mut project = hpb_project_cache(hpb_new_project(root, parsed.manifest, compile), workspace)
     let mut success = false
     defer { if !success { hpb_destroy(project) } }
     project.x_dependency = hpb_x_dependency(parsed.manifest)
@@ -1908,8 +1982,9 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
                 hpb_help(script.graph.options)
                 return Ok(void)
             }
-            try hpb_write(path_join(root, ".keel-cache/build_cfg.keel"), build_options_emit_build_cfg(script.graph.options))
-            try hpb_write(path_join(root, ".keel-cache/graph.key"), hpb_graph_key(project, script) + "\n")
+            let cache = hpb_package_cache_dir(project)
+            try hpb_write(path_join(cache, "build_cfg.keel"), build_options_emit_build_cfg(script.graph.options))
+            try hpb_write(path_join(cache, "graph.key"), hpb_graph_key(project, script) + "\n")
             let id = script.graph.entry_step
             if id >= 0 {
                 let step = script.graph.steps.index_get(id)
@@ -1988,7 +2063,7 @@ fn hpb_order_workspace(workspace: HpbWorkspace, roots: Vec[String], projects: Ve
 fn hpb_workspace_package_name(root: String) -> Result[String, String] {
     let file = hpb_manifest_file(root)
     if file == "mod.kova" {
-        let doc = try parse_mod_kova(try hpb_read(path_join(root, file), HPB_FILE_LIMIT))
+        let doc = try hpb_read_mod_kova(root)
         defer mod_kova_manifest_destroy(doc)
         if let Some(package) = doc.package { return Ok(package.name) }
     }
@@ -2111,7 +2186,7 @@ fn hpb_resolve(input: String, command: String, target: String, eject: bool, help
     }
     let mut file = location.file
     if file == "mod.kova" {
-        let doc = try parse_mod_kova(try hpb_read(path_join(location.root, file), HPB_FILE_LIMIT))
+        let doc = try hpb_read_mod_kova(location.root)
         if !doc.package.is_some() {
             file = if hpb_is_file(path_join(location.root, "keel.mod")) { "keel.mod" } else { "" }
         }
@@ -2227,6 +2302,12 @@ pub fn host_project_root(project: i64) -> String {
     let handle = hpb_active(project)
     if handle == 0 { return "" }
     return hpb_get(handle).root
+}
+
+pub fn host_project_cache_dir(project: i64) -> String {
+    let handle = hpb_active(project)
+    if handle == 0 { return "" }
+    return hpb_package_cache_dir(hpb_get(handle))
 }
 
 pub fn host_project_cwd(project: i64) -> String {
@@ -2417,7 +2498,7 @@ fn hpb_set_link(project: HpbProject, entry: HpbEntry, target: String, testing: b
     project.link_args.clear()
     let link = hpb_new_link()
     defer hpb_link_destroy(link)
-    try hpb_prepare(project, entry, target, testing, hpb_cache(project.root, cache), link)
+    try hpb_prepare(project, entry, target, testing, hpb_cache(project, cache), link)
     project.link_args.push(try hpb_link_text(link, libraries, archive))
     return Ok(void)
 }
