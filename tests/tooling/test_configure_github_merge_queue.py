@@ -186,7 +186,7 @@ class WorkflowContractTests(unittest.TestCase):
             required = []
             for platform, extra in {
                 "linux-x64": {"linux-x64-extras", "ci-escalation", "linux-x64-cold-seed"},
-                "macos-arm64": {"macos-arm64-extras"},
+                "macos-arm64": set(),
                 "windows-x64": set(),
             }.items():
                 gate = jobs[platform]
