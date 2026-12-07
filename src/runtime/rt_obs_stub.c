@@ -37,6 +37,7 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include "rt_socket_internal.h"
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -140,7 +141,7 @@ static uint64_t obs_monotonic_now(void) {
 #endif
 
 uint64_t keel_obs_pal_now(const keel_obs_stub_t *stub) {
-    if (stub->config.clock)
+    if (stub && stub->config.clock)
         return stub->config.clock(stub->config.clock_ctx);
 #if !defined(_WIN32)
     return obs_monotonic_now();
@@ -159,10 +160,6 @@ uint64_t keel_obs_pal_now(const keel_obs_stub_t *stub) {
     }
     return UINT64_MAX;
 #endif
-}
-
-static uint64_t deadline(uint64_t now, uint64_t duration) {
-    return duration > UINT64_MAX - now ? UINT64_MAX : now + duration;
 }
 
 size_t keel_obs_pal_size(void) {
@@ -223,39 +220,21 @@ void keel_obs_pal_reclaim(keel_obs_stub_t *stub) {
 #endif
 }
 
-uint32_t keel_obs_request_admission(keel_obs_stub_t *stub, uint16_t opcode,
-                                    keel_obs_payload_t *body, uint32_t *len, uint32_t *admission);
-
 typedef struct {
     keel_obs_wire_hdr_t hdr;
     keel_obs_payload_t body;
 } obs_frame_t;
 
-_Static_assert(offsetof(obs_frame_t, body) == sizeof(keel_obs_wire_hdr_t),
-               "contiguous frame");
+_Static_assert(offsetof(obs_frame_t, body) == sizeof(keel_obs_wire_hdr_t), "contiguous frame");
 
 bool keel_obs_wire_version_valid(const keel_obs_wire_hdr_t *hdr);
 bool keel_obs_wire_request_fields_valid(const keel_obs_wire_hdr_t *hdr);
-bool keel_obs_wire_client_request_valid(const keel_obs_wire_hdr_t *hdr, const void *payload, size_t size);
-bool keel_obs_wire_client_reply_valid(const keel_obs_wire_hdr_t *request, const keel_obs_wire_hdr_t *reply,
-                                      size_t capacity);
-size_t keel_obs_wire_finish_reply(keel_obs_wire_hdr_t *hdr, const void *payload, uint32_t admission);
+size_t keel_obs_wire_reply(keel_obs_stub_t *stub, obs_frame_t *frame, bool valid);
 
-/* The Windows PAL includes the same framing checks as the UDS listener. */
+/* Shared with the Windows TLS PAL. */
 #define obs_wire_version_valid keel_obs_wire_version_valid
 #define obs_request_fields_valid keel_obs_wire_request_fields_valid
-
-static size_t obs_reply(keel_obs_stub_t *stub, obs_frame_t *frame, bool valid) {
-    keel_obs_wire_hdr_t *hdr = &frame->hdr;
-    uint32_t admission = 0;
-    if (valid) {
-        hdr->status = keel_obs_request_admission(stub, hdr->opcode, &frame->body, &hdr->payload_len, &admission);
-    } else {
-        hdr->status = KEEL_OBS_BAD_REQUEST;
-        hdr->payload_len = 0;
-    }
-    return keel_obs_wire_finish_reply(hdr, &frame->body, admission);
-}
+#define obs_reply keel_obs_wire_reply
 
 #if !defined(_WIN32)
 static bool peer_matches(int fd, uid_t expected) {
@@ -309,28 +288,27 @@ bool keel_obs_uds_identify(int directory_fd, const char *name,
     return true;
 }
 
-static bool uds_identity_matches(int directory_fd, const char *name,
-                                 const keel_obs_uds_identity_t *expected) {
-    keel_obs_uds_identity_t current;
-    return keel_obs_uds_identify(directory_fd, name, &current) &&
-           current.device == expected->device && current.inode == expected->inode &&
-           current.owner_uid == expected->owner_uid;
-}
+typedef int (*obs_poll_fn)(int fd, bool writing, int timeout);
+typedef int64_t (*obs_transfer_fn)(int fd, intptr_t buffer, size_t size, bool writing, bool server);
 
-static bool uds_wait(int fd, short events, uint64_t expires) {
+typedef struct {
+    bool (*identify)(int, const char *, keel_obs_uds_identity_t *);
+    bool (*connect)(int, const char *, uint64_t, uint64_t, int *);
+    obs_poll_fn poll;
+    obs_transfer_fn transfer;
+} obs_uds_ops_t;
+
+static const obs_uds_ops_t uds_ops;
+
+bool keel_obs_wire_wait(int fd, bool writing, uint64_t expires, const obs_uds_ops_t *ops);
+int keel_obs_wire_serve(keel_obs_stub_t *stub, int fd, obs_frame_t *frame, const obs_uds_ops_t *ops);
+
+static int uds_poll(int fd, bool writing, int timeout) {
+    const short events = writing ? POLLOUT : POLLIN;
     struct pollfd pfd = {fd, events, 0};
-    for (;;) {
-        const uint64_t now = obs_monotonic_now();
-        if (now >= expires)
-            return false;
-        const uint64_t remaining = expires - now;
-        const uint64_t ms = remaining / 1000000 + (remaining % 1000000 != 0);
-        const int ready = poll(&pfd, 1, ms > INT_MAX ? INT_MAX : (int)ms);
-        if (ready > 0)
-            return (pfd.revents & (events | POLLHUP)) != 0 && obs_monotonic_now() < expires;
-        if (ready < 0 && errno != EINTR)
-            return false;
-    }
+    const int ready = poll(&pfd, 1, timeout);
+    if (ready > 0) return (pfd.revents & (events | POLLHUP)) ? 1 : -1;
+    return ready < 0 && errno != EINTR ? -1 : 0;
 }
 
 static void uds_close_fd(void *context) {
@@ -416,7 +394,7 @@ static int uds_connect_relative(int fd, int directory_fd, const struct sockaddr_
         job = NULL;
         done[1] = -1;
         pthread_setcancelstate(cancel_state, NULL);
-        while (uds_wait(done[0], POLLIN, expires)) {
+        while (keel_obs_wire_wait(done[0], false, expires, &uds_ops)) {
             unsigned char reported;
             const ssize_t count = read(done[0], &reported, sizeof(reported));
             if (count == sizeof(reported))
@@ -465,7 +443,7 @@ static int uds_connect_relative(int fd, int directory_fd, const struct sockaddr 
         _exit(errno == EINPROGRESS ? 1 : 2);
     }
     close(done[1]);
-    const bool ready = child > 0 && uds_wait(done[0], POLLIN, expires);
+    const bool ready = child > 0 && keel_obs_wire_wait(done[0], false, expires, &uds_ops);
     close(done[0]);
     if (child > 0) {
         int status;
@@ -525,33 +503,18 @@ static bool uds_connect(int fd, int directory_fd, const char *name, uint64_t exp
     if (connected < 0) {
         int error;
         socklen_t error_size = sizeof(error);
-        if (errno != EINPROGRESS || !uds_wait(fd, POLLOUT, expires) ||
+        if (errno != EINPROGRESS || !keel_obs_wire_wait(fd, true, expires, &uds_ops) ||
             getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &error_size) < 0 || error)
             return false;
     }
     return true;
 }
 
-static bool uds_transfer(int fd, const void *request, void *reply, size_t len,
-                         uint64_t expires) {
-    size_t offset = 0;
-#ifdef MSG_NOSIGNAL
-    const int send_flags = MSG_NOSIGNAL;
-#else
-    const int send_flags = 0;
-#endif
-    while (offset < len) {
-        if (!uds_wait(fd, request ? POLLOUT : POLLIN, expires))
-            return false;
-        const ssize_t count = request
-            ? send(fd, (const unsigned char *)request + offset, len - offset, send_flags)
-            : recv(fd, (unsigned char *)reply + offset, len - offset, 0);
-        if (count > 0)
-            offset += (size_t)count;
-        else if (count == 0 || (errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK))
-            return false;
-    }
-    return true;
+static int64_t uds_transfer(int fd, intptr_t buffer, size_t size, bool writing, bool server) {
+    const ssize_t count = writing ? send(fd, (void *)buffer, size, KEEL_SEND_FLAGS)
+                                  : recv(fd, (void *)buffer, size, server ? MSG_WAITALL : 0);
+    if (count < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) return -2;
+    return count;
 }
 
 static int uds_open_socket(void) {
@@ -562,41 +525,35 @@ static int uds_open_socket(void) {
 #endif
 }
 
-size_t keel_obs_uds_exchange(int directory_fd, const char *name,
-                             const keel_obs_uds_identity_t *identity, uint32_t timeout_ms,
-                             const void *request, size_t request_size,
-                             void *reply, size_t reply_capacity) {
+typedef struct {
+    int fd;
     keel_obs_wire_hdr_t tx, rx;
-    if (!timeout_ms || !identity || !request || request_size < sizeof(tx) ||
-        !reply || reply_capacity < sizeof(rx))
-        return 0;
-    const uint64_t now = obs_monotonic_now();
-    if (now == UINT64_MAX)
-        return 0;
-    const uint64_t expires = deadline(now, (uint64_t)timeout_ms * 1000000);
-    memcpy(&tx, request, sizeof(tx));
-    if (!keel_obs_wire_client_request_valid(&tx, (const unsigned char *)request + sizeof(tx),
-                                            request_size - sizeof(tx)) ||
-        !uds_identity_matches(directory_fd, name, identity) || obs_monotonic_now() >= expires)
-        return 0;
-    int fd = uds_open_socket();
-    if (fd < 0)
-        return 0;
-    size_t size = 0;
-    unsigned char *body = (unsigned char *)reply + sizeof(rx);
-    pthread_cleanup_push(uds_close_fd, &fd);
-    if (uds_connect(fd, directory_fd, name, expires) &&
-        peer_matches(fd, (uid_t)identity->owner_uid) &&
-        uds_identity_matches(directory_fd, name, identity) &&
-        uds_transfer(fd, request, NULL, request_size, expires) &&
-        uds_transfer(fd, NULL, &rx, sizeof(rx), expires) &&
-        keel_obs_wire_client_reply_valid(&tx, &rx, reply_capacity - sizeof(rx)) &&
-        uds_transfer(fd, NULL, body, rx.payload_len, expires) &&
-        rx.crc32 == keel_obs_wire_crc32(&rx, body) &&
-        uds_identity_matches(directory_fd, name, identity) && obs_monotonic_now() < expires) {
-        memcpy(reply, &rx, sizeof(rx));
-        size = sizeof(rx) + rx.payload_len;
-    }
+    keel_obs_uds_identity_t identity;
+} obs_exchange_t;
+
+_Static_assert(offsetof(obs_exchange_t, tx) == 8 && offsetof(obs_exchange_t, identity) == 72,
+               "exchange workspace layout");
+
+size_t keel_obs_wire_exchange(const obs_uds_ops_t *ops, obs_exchange_t *work, int dir,
+                             const char *name, const keel_obs_uds_identity_t *identity,
+                             uint32_t timeout_ms, const void *request, size_t request_size,
+                             void *reply, size_t reply_capacity);
+
+static bool uds_exchange_connect(int dir, const char *name, uint64_t owner, uint64_t expires, int *fd) {
+    *fd = uds_open_socket();
+    return *fd >= 0 && uds_connect(*fd, dir, name, expires) && peer_matches(*fd, (uid_t)owner);
+}
+
+static const obs_uds_ops_t uds_ops = {keel_obs_uds_identify, uds_exchange_connect, uds_poll, uds_transfer};
+
+size_t keel_obs_uds_exchange(int dir, const char *name, const keel_obs_uds_identity_t *identity,
+                             uint32_t timeout_ms, const void *request, size_t request_size,
+                             void *reply, size_t reply_capacity) {
+    obs_exchange_t work = {.fd = -1};
+    size_t size;
+    pthread_cleanup_push(uds_close_fd, &work.fd);
+    size = keel_obs_wire_exchange(&uds_ops, &work, dir, name, identity, timeout_ms, request, request_size,
+                                  reply, reply_capacity);
     pthread_cleanup_pop(1);
     return size;
 }
@@ -642,23 +599,8 @@ static int serve_peer(keel_obs_stub_t *stub, int fd) {
         return -1;
 #endif
 
-    obs_frame_t msg;
-    keel_obs_wire_hdr_t *hdr = &msg.hdr;
-    if (recv(fd, hdr, sizeof(*hdr), MSG_WAITALL) != (ssize_t)sizeof(*hdr) ||
-        !obs_wire_version_valid(hdr))
-        return -1;
-
-    const uint32_t len = hdr->payload_len;
-    const bool valid = obs_request_fields_valid(hdr) && len <= sizeof(msg.body) &&
-        (!len || recv(fd, &msg.body, len, MSG_WAITALL) == (ssize_t)len) &&
-        hdr->crc32 == keel_obs_wire_crc32(hdr, &msg.body);
-    const size_t reply_len = obs_reply(stub, &msg, valid);
-#if defined(MSG_NOSIGNAL)
-    const int send_flags = MSG_NOSIGNAL;
-#else
-    const int send_flags = 0;
-#endif
-    return send(fd, &msg, reply_len, send_flags) == (ssize_t)reply_len ? 0 : -1;
+    obs_frame_t frame;
+    return keel_obs_wire_serve(stub, fd, &frame, &uds_ops);
 }
 
 int keel_obs_serve_once(keel_obs_stub_t *stub) {

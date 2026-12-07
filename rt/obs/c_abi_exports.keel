@@ -2,8 +2,8 @@
 package rt.obs.c_abi_exports
 
 
-import rt.obs.wire.{NativeWireHeader, NATIVE_HEADER_BYTES, LEASE_FRESH, LEASE_REPLAYED,
-    native_wire_version_valid, native_lease_admission_requested, native_request_fields_valid, native_client_header_valid}
+import rt.obs.wire.{NativeWireHeader, native_wire_version_valid, native_request_fields_valid}
+import rt.obs.native_wire.{UdsOps, native_reply, native_serve, native_socket_wait, native_uds_exchange}
 
 import rt.obs.native_event_ring.{NativeEvent, tick_native_worker, emit_native_event}
 import rt.obs.native_ledger.{native_init, native_destroy, native_health, native_request}
@@ -20,8 +20,6 @@ fn obs_pred_eval(plan: *const NativePredInsn, count: u32, scalars: *const i64) -
     return eval_native_plan(builtin.lossy_to[i64](builtin.addr(plan)), count, fields)
 }
 
-extern "C" fn keel_obs_wire_crc32(header: *const NativeWireHeader, payload: *const u8) -> u32
-
 @export("keel_obs_wire_version_valid")
 fn wire_version_valid(header: *const NativeWireHeader) -> bool {
     return native_wire_version_valid(unsafe { *header })
@@ -32,39 +30,32 @@ fn wire_request_fields_valid(header: *const NativeWireHeader) -> bool {
     return native_request_fields_valid(unsafe { *header })
 }
 
-@export("keel_obs_wire_client_request_valid")
-fn wire_client_request_valid(header: *const NativeWireHeader, payload: *const u8, size: usize) -> bool {
-    let tx = unsafe { *header }
-    return native_client_header_valid(tx) && native_request_fields_valid(tx) &&
-        builtin.to[usize](tx.payload_len) == size && tx.crc32 == unsafe { keel_obs_wire_crc32(header, payload) }
+@export("keel_obs_wire_reply")
+fn wire_reply(stub: *mut u8, frame: *mut u8, valid: bool) -> usize {
+    return native_reply(builtin.lossy_to[i64](builtin.addr(stub)), builtin.lossy_to[i64](builtin.addr(frame)), valid)
 }
 
-@export("keel_obs_wire_client_reply_valid")
-fn wire_client_reply_valid(request: *const NativeWireHeader, reply: *const NativeWireHeader, capacity: usize) -> bool {
-    let tx = unsafe { *request }
-    let rx = unsafe { *reply }
-    if !native_client_header_valid(rx) || rx.opcode != tx.opcode || rx.request_id != tx.request_id ||
-        builtin.to[usize](rx.payload_len) > capacity {
-        return false
-    }
-    if native_lease_admission_requested(tx) && rx.status == 0 {
-        return rx.flags == LEASE_FRESH || rx.flags == LEASE_REPLAYED
-    }
-    return rx.flags == 0
+@export("keel_obs_wire_serve")
+fn wire_serve(stub: *mut u8, fd: i32, frame: *mut u8, ops: *const u8) -> i32 {
+    let transport = unsafe { ptr_load[UdsOps](builtin.lossy_to[i64](builtin.addr(ops)), 0) }
+    return native_serve(builtin.lossy_to[i64](builtin.addr(stub)), fd, builtin.lossy_to[i64](builtin.addr(frame)), transport.transfer)
 }
 
-@export("keel_obs_wire_finish_reply")
-fn wire_finish_reply(header: *mut NativeWireHeader, payload: *const u8, admission: u32) -> usize {
-    let mut reply = unsafe { *header }
-    reply.flags = if native_lease_admission_requested(reply) { admission } else { 0 }
-    unsafe {
-        *header = reply
-        reply.crc32 = keel_obs_wire_crc32(builtin.ptr_cast[*const NativeWireHeader](header), payload)
-        *header = reply
-    }
-    return NATIVE_HEADER_BYTES + builtin.to[usize](reply.payload_len)
+@export("keel_obs_wire_wait")
+fn wire_wait(fd: i32, writing: bool, expires: u64, ops: *const u8) -> bool {
+    let transport = unsafe { ptr_load[UdsOps](builtin.lossy_to[i64](builtin.addr(ops)), 0) }
+    return native_socket_wait(fd, writing, expires, transport.poll)
 }
 
+@export("keel_obs_wire_exchange")
+fn wire_exchange(ops: *const u8, workspace: *mut u8, directory: i32, name: *const u8, identity: *const u8,
+    timeout_ms: u32, request: *const u8, request_size: usize, reply: *mut u8, reply_capacity: usize) -> usize {
+    let transport = unsafe { ptr_load[UdsOps](builtin.lossy_to[i64](builtin.addr(ops)), 0) }
+    return native_uds_exchange(transport, builtin.lossy_to[i64](builtin.addr(workspace)), directory,
+        builtin.lossy_to[i64](builtin.addr(name)), builtin.lossy_to[i64](builtin.addr(identity)),
+        timeout_ms, builtin.lossy_to[i64](builtin.addr(request)), request_size,
+        builtin.lossy_to[i64](builtin.addr(reply)), reply_capacity)
+}
 
 @export("keel_obs_init")
 fn obs_init(config: *const u8) -> *mut u8 {
@@ -95,12 +86,4 @@ fn obs_health(stub: *mut u8, pressure: u32) -> u32 {
 fn obs_request(stub: *mut u8, opcode: u16, body: *mut u8, length: *mut u32) -> u32 {
     return native_request(builtin.lossy_to[i64](builtin.addr(stub)), opcode,
         builtin.lossy_to[i64](builtin.addr(body)), builtin.lossy_to[i64](builtin.addr(length))).status
-}
-
-@export("keel_obs_request_admission")
-fn obs_request_admission(stub: *mut u8, opcode: u16, body: *mut u8, length: *mut u32, admission: *mut u32) -> u32 {
-    let response = native_request(builtin.lossy_to[i64](builtin.addr(stub)), opcode,
-        builtin.lossy_to[i64](builtin.addr(body)), builtin.lossy_to[i64](builtin.addr(length)))
-    unsafe { *admission = response.admission }
-    return response.status
 }

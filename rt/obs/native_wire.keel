@@ -1,0 +1,164 @@
+// UDS frame exchange and deadline handling shared by native socket callers.
+package rt.obs.native_wire
+
+import rt.obs.native_ledger.{native_deadline, native_request, NATIVE_PAYLOAD_BYTES}
+import rt.obs.native_event_ring.{native_copy}
+import rt.obs.wire.{NativeWireHeader, NATIVE_HEADER_BYTES, LEASE_FRESH, LEASE_REPLAYED,
+    native_wire_version_valid, native_lease_admission_requested, native_request_fields_valid, native_client_header_valid}
+
+extern "C" fn keel_obs_wire_crc32(header: *const NativeWireHeader, payload: *const u8) -> u32
+extern "C" fn keel_obs_pal_now(stub: i64) -> u64
+
+type SocketPoll = extern "C" fn(i32, bool, i32) -> i32
+type SocketTransfer = extern "C" fn(i32, i64, usize, bool, bool) -> i64
+
+@repr(.c)
+pub struct UdsOps {
+    identify: extern "C" fn(i32, *const u8, *mut u8) -> bool,
+    connect: extern "C" fn(i32, *const u8, u64, u64, *mut i32) -> bool,
+    pub poll: SocketPoll,
+    pub transfer: SocketTransfer,
+}
+
+const HEADER_BYTES: i64 = 32
+
+fn header_at(address: i64) -> NativeWireHeader {
+    return unsafe { ptr_load[NativeWireHeader](address, 0) }
+}
+
+fn crc_valid(header: i64, body: i64, expected: u32) -> bool {
+    return expected == unsafe { keel_obs_wire_crc32(
+        ptr.from_addr[*const NativeWireHeader](builtin.lossy_to[usize](header)),
+        ptr.from_addr[*const u8](builtin.lossy_to[usize](body))) }
+}
+
+pub fn native_reply(stub: i64, frame: i64, valid: bool) -> usize {
+    let mut reply = header_at(frame)
+    let body = frame + HEADER_BYTES
+    let mut admission: u32 = 0
+    if valid {
+        let result = native_request(stub, reply.opcode, body, frame + 8)
+        reply.status = result.status
+        admission = result.admission
+        reply.payload_len = unsafe { ptr_load[u32](frame + 8, 0) }
+    } else {
+        reply.status = 5
+        reply.payload_len = 0
+    }
+    reply.flags = if native_lease_admission_requested(reply) { admission } else { 0 as u32 }
+    unsafe {
+        ptr_store[NativeWireHeader](frame, 0, reply)
+        reply.crc32 = keel_obs_wire_crc32(ptr.from_addr[*const NativeWireHeader](builtin.lossy_to[usize](frame)),
+            ptr.from_addr[*const u8](builtin.lossy_to[usize](body)))
+        ptr_store[NativeWireHeader](frame, 0, reply)
+    }
+    return NATIVE_HEADER_BYTES + builtin.to[usize](reply.payload_len)
+}
+
+pub fn native_serve(stub: i64, fd: i32, frame: i64, transfer: SocketTransfer) -> i32 {
+    if unsafe { transfer(fd, frame, NATIVE_HEADER_BYTES, false, true) } != HEADER_BYTES { return -1 }
+    let request = header_at(frame)
+    if !native_wire_version_valid(request) { return -1 }
+    let length = builtin.to[usize](request.payload_len)
+    let body = frame + HEADER_BYTES
+    let valid = native_request_fields_valid(request) && request.payload_len <= NATIVE_PAYLOAD_BYTES &&
+        (length == 0 || unsafe { transfer(fd, body, length, false, true) } == builtin.to[i64](request.payload_len)) &&
+        crc_valid(frame, body, request.crc32)
+    let size = native_reply(stub, frame, valid)
+    return if unsafe { transfer(fd, frame, size, true, true) } == builtin.lossy_to[i64](size) { 0 } else { -1 }
+}
+
+fn now() -> u64 { return unsafe { keel_obs_pal_now(0) } }
+
+pub fn native_socket_wait(fd: i32, writing: bool, expires: u64, poll: SocketPoll) -> bool {
+    while true {
+        let time = now()
+        if time >= expires { return false }
+        let remaining = expires - time
+        let ms = remaining / 1000000 + (if remaining % 1000000 != 0 { 1 as u64 } else { 0 as u64 })
+        let timeout = if ms > 0x7fffffff { 0x7fffffff as i32 } else { builtin.lossy_to[i32](ms) }
+        let ready = unsafe { poll(fd, writing, timeout) }
+        if ready != 0 { return ready > 0 && now() < expires }
+    }
+    return false
+}
+
+fn pump(fd: i32, data: i64, size: usize, writing: bool, expires: u64, ops: UdsOps) -> bool {
+    let mut offset: usize = 0
+    let transfer = ops.transfer
+    while offset < size {
+        if !native_socket_wait(fd, writing, expires, ops.poll) { return false }
+        let count = unsafe { transfer(fd, data + builtin.lossy_to[i64](offset), size - offset, writing, false) }
+        if count > 0 { offset += builtin.lossy_to[usize](count) }
+        else if count != -2 { return false }
+    }
+    return true
+}
+
+fn matches_identity(ops: UdsOps, directory: i32, name: i64, expected: i64, actual: i64) -> bool {
+    let identify = ops.identify
+    if !unsafe { identify(directory, ptr.from_addr[*const u8](builtin.lossy_to[usize](name)),
+        ptr.from_addr[*mut u8](builtin.lossy_to[usize](actual))) } { return false }
+    for i in 0..3 {
+        if unsafe { ptr_load[u64](expected, i) } != unsafe { ptr_load[u64](actual, i) } { return false }
+    }
+    return true
+}
+
+fn client_reply_valid(tx: NativeWireHeader, rx: NativeWireHeader, capacity: usize) -> bool {
+    if !native_client_header_valid(rx) || rx.opcode != tx.opcode || rx.request_id != tx.request_id ||
+        builtin.to[usize](rx.payload_len) > capacity {
+        return false
+    }
+    if native_lease_admission_requested(tx) && rx.status == 0 {
+        return rx.flags == LEASE_FRESH || rx.flags == LEASE_REPLAYED
+    }
+    return rx.flags == 0
+}
+
+// Workspace is aligned C storage. The caller owns socket cleanup even when
+// a blocking platform call cancels the thread.
+pub fn native_uds_exchange(ops: UdsOps, workspace: i64, directory: i32, name: i64, identity: i64,
+    timeout_ms: u32, request: i64, request_size: usize, reply: i64, reply_capacity: usize) -> usize {
+    if timeout_ms == 0 || identity == 0 || request == 0 || request_size < NATIVE_HEADER_BYTES ||
+        reply == 0 || reply_capacity < NATIVE_HEADER_BYTES {
+        return 0
+    }
+    let time = now()
+    if time == 0xffffffffffffffff { return 0 }
+    let expires = native_deadline(time, builtin.to[u64](timeout_ms) * 1000000)
+    let tx_address = workspace + 8
+    let rx_address = tx_address + HEADER_BYTES
+    let actual = rx_address + HEADER_BYTES
+    native_copy(tx_address, request, NATIVE_HEADER_BYTES)
+    let tx = header_at(tx_address)
+    if !native_client_header_valid(tx) || !native_request_fields_valid(tx) ||
+        builtin.to[usize](tx.payload_len) != request_size - NATIVE_HEADER_BYTES ||
+        !crc_valid(tx_address, request + HEADER_BYTES, tx.crc32) ||
+        !matches_identity(ops, directory, name, identity, actual) || now() >= expires {
+        return 0
+    }
+
+    let connect = ops.connect
+    let owner = unsafe { ptr_load[u64](identity, 2) }
+    if !unsafe { connect(directory, ptr.from_addr[*const u8](builtin.lossy_to[usize](name)), owner, expires,
+        ptr.from_addr[*mut i32](builtin.lossy_to[usize](workspace))) } ||
+        !matches_identity(ops, directory, name, identity, actual) {
+        return 0
+    }
+    let fd = unsafe { ptr_load[i32](workspace, 0) }
+    if !pump(fd, request, request_size, true, expires, ops) ||
+        !pump(fd, rx_address, NATIVE_HEADER_BYTES, false, expires, ops) {
+        return 0
+    }
+    let rx = header_at(rx_address)
+    let body = reply + HEADER_BYTES
+    let length = builtin.to[usize](rx.payload_len)
+    if !client_reply_valid(tx, rx, reply_capacity - NATIVE_HEADER_BYTES) ||
+        !pump(fd, body, length, false, expires, ops) || !crc_valid(rx_address, body, rx.crc32) ||
+        !matches_identity(ops, directory, name, identity, actual) || now() >= expires {
+        return 0
+    }
+    native_copy(reply, rx_address, NATIVE_HEADER_BYTES)
+    return NATIVE_HEADER_BYTES + length
+}
