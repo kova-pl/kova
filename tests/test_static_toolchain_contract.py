@@ -54,8 +54,11 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"!<arch>\n")
             (musl / "lib").mkdir(parents=True, exist_ok=True)
-            for crt in ("crt1.o", "crti.o", "crtn.o", "libc.a", "libcompiler_rt.a"):
+            for crt in ("crt1.o", "crti.o", "crtn.o", "libc.a", "libcompiler_rt.a", "libz.a"):
                 (musl / "lib" / crt).write_bytes(b"stub")
+            (musl / "include").mkdir()
+            for header in ("zlib.h", "zconf.h"):
+                (musl / "include" / header).touch()
 
             ok = self.run_setup(
                 "--target", "linux-x86_64", "--sdk-dir", str(sdk),

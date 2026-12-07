@@ -891,9 +891,31 @@ set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
 set(_keel_stage1_exe "${_keel_stage1_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 
+if(NOT _keel_compiler_only AND _keel_musl_triple)
+    # Static musl executables cannot load OpenSSL with dlopen. Select the
+    # statically bound TLS object before the general runtime archive.
+    find_file(_keel_static_ssl libssl.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+    find_file(_keel_static_crypto libcrypto.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+    get_filename_component(_keel_static_ssl_dir "${_keel_static_ssl}" DIRECTORY)
+    configure_file("${_keel_static_ssl_dir}/../share/licenses/OpenSSL.txt" OpenSSL-LICENSE.txt COPYONLY)
+    install(FILES "${CMAKE_CURRENT_BINARY_DIR}/OpenSSL-LICENSE.txt" DESTINATION share/licenses)
+    add_library(keel_rt_tls_static STATIC src/runtime/rt_tls_dyn.c)
+    target_include_directories(keel_rt_tls_static PRIVATE include)
+    target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE KEEL_TLS_STATIC_OPENSSL)
+    target_compile_options(keel_rt_tls_static PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
+        ${_keel_rt_atomic_flags})
+    keel_enable_warnings(keel_rt_tls_static)
+    target_link_libraries(keel_rt_tls_static PUBLIC "${_keel_static_ssl}" "${_keel_static_crypto}")
+    set(_keel_static_tls_target keel_rt_tls_static)
+    set(_keel_static_tls_inputs "$<TARGET_FILE:keel_rt_tls_static>" "${_keel_static_ssl}" "${_keel_static_crypto}")
+    foreach(_lib IN LISTS _keel_static_tls_inputs)
+        list(APPEND _keel_obsd_tls_args "--link-lib=${_lib}")
+    endforeach()
+endif()
+
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
-    target_link_libraries(keelc-seed-boot PRIVATE keel_llvm_bridge keel_rt)
+    target_link_libraries(keelc-seed-boot PRIVATE ${_keel_static_tls_target} keel_llvm_bridge keel_rt)
     if(WIN32)
         # COFF bootstrap extracts only the two UDS compatibility functions.
         # The observation VM lives in a separate member used after Stage-1.
@@ -929,7 +951,8 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
                 "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_C_COMPILER}"
                 "--msvc-runtime=${_keel_msvc_runtime}"
                 ${_keel_gen_rsp_static_args}
-        DEPENDS ${_keel_backend_link_deps} keel_rt_compact keel_crypto_rt keel_rt_wasm scripts/gen_backend_rsp.py
+        DEPENDS ${_keel_backend_link_deps} ${_keel_static_tls_inputs}
+            keel_rt_compact keel_crypto_rt keel_rt_wasm scripts/gen_backend_rsp.py
         VERBATIM
         COMMENT "Extracting linker inputs from keelc-seed-boot"
     )
@@ -1177,11 +1200,11 @@ if(UNIX OR WIN32)
         OUTPUT "${_keel_obsd_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_obsd_dir}"
         COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build stage1/obsd_main.keel
-                "--link-lib=$<TARGET_FILE:keel_rt_obs_stub>" -o "${_keel_obsd_exe}"
+                "--link-lib=$<TARGET_FILE:keel_rt_obs_stub>" ${_keel_obsd_tls_args} -o "${_keel_obsd_exe}"
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
-            keel_rt keel_rt_compact keel_crypto_rt keel_rt_obs_stub kova_rt_core
+            keel_rt keel_rt_compact keel_crypto_rt keel_rt_obs_stub kova_rt_core ${_keel_static_tls_inputs}
         VERBATIM
         COMMENT "Building the pure-Kova kova-obsd"
     )

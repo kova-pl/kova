@@ -109,6 +109,10 @@ cp -R "$root/std" "$root/x" "$root/include" "$package/"
 for asset in README.md LICENSE LICENSE-APACHE LICENSE-MIT; do
     [[ -f "$root/$asset" ]] && cp "$root/$asset" "$package/"
 done
+if [[ -f "$build/OpenSSL-LICENSE.txt" ]]; then
+    install -d "$package/share/licenses"
+    install -m 644 "$build/OpenSSL-LICENSE.txt" "$package/share/licenses/"
+fi
 
 # Split Debuginfo sidecar + binary stripping + strict SDK archive whitelist [KOV-1032]
 debug_name="${name}-debug"

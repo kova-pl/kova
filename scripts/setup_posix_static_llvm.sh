@@ -8,6 +8,8 @@ LLVM_VERSION="${KOVA_LLVM_VERSION:-23.1.6}"
 MUSL_VERSION="${KOVA_MUSL_VERSION:-1.2.5}"
 ZLIB_VERSION="${KOVA_ZLIB_VERSION:-1.3.1}"
 ZSTD_VERSION="${KOVA_ZSTD_VERSION:-1.5.6}"
+OPENSSL_VERSION=3.5.10
+OPENSSL_SHA256=809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
 TARGET="${RELEASE_TARGET:-}"
 SDK_DIR="${KOVA_LLVM_STATIC_SDK:-${RUNNER_TEMP:-/tmp}/keel-llvm-static-sdk}"
 MUSL_DIR="${KOVA_MUSL_SYSROOT:-${RUNNER_TEMP:-/tmp}/keel-musl-sysroot}"
@@ -91,7 +93,7 @@ REQUIRED_ARCHIVES=(
     "lib/libzstd.a"
 )
 if [[ "$OS_KIND" == "linux" ]]; then
-    REQUIRED_ARCHIVES+=("lib/libunwind.a")
+    REQUIRED_ARCHIVES+=("lib/libunwind.a" "lib/libssl.a" "lib/libcrypto.a" "share/licenses/OpenSSL.txt")
 fi
 
 if [[ "$PRINT_PLAN" -eq 1 ]]; then
@@ -135,9 +137,10 @@ verify_sdk() {
     fi
     if [[ "$OS_KIND" == "linux" ]]; then
         local crt
-        for crt in crt1.o crti.o crtn.o libc.a libcompiler_rt.a; do
-            if [[ ! -f "$MUSL_DIR/lib/$crt" ]]; then
-                echo "error: musl sysroot at $MUSL_DIR is missing lib/$crt" >&2
+        for artifact in lib/crt1.o lib/crti.o lib/crtn.o lib/libc.a lib/libcompiler_rt.a \
+            lib/libz.a include/zlib.h include/zconf.h; do
+            if [[ ! -f "$MUSL_DIR/$artifact" ]]; then
+                echo "error: musl sysroot at $MUSL_DIR is missing $artifact" >&2
                 return 1
             fi
         done
@@ -234,6 +237,24 @@ if [[ "$OS_KIND" == "linux" ]]; then
     DEP_LINK_FLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=none -static"
     DEP_CFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
     DEP_CXXFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
+
+    echo "Building static OpenSSL ${OPENSSL_VERSION} for ${MUSL_TRIPLE}..."
+    fetch_tarball "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" "$WORK/openssl.tar.gz"
+    printf '%s  %s\n' "$OPENSSL_SHA256" "$WORK/openssl.tar.gz" | sha256sum --check
+    mkdir -p "$WORK/openssl-src" "$SDK_DIR/share/licenses"
+    tar -xzf "$WORK/openssl.tar.gz" -C "$WORK/openssl-src" --strip-components=1
+    openssl_target=linux-x86_64
+    if [[ "$ARCH" == "aarch64" ]]; then openssl_target=linux-aarch64; fi
+    (
+        cd "$WORK/openssl-src"
+        CC="$HOST_CC" AR="$HOST_AR" RANLIB="$HOST_RANLIB" \
+            CFLAGS="$DEP_CFLAGS" LDFLAGS="$DEP_LINK_FLAGS" \
+            perl ./Configure "$openssl_target" --prefix="$SDK_DIR" --openssldir=/etc/ssl \
+                no-shared no-module no-dso no-tests no-apps
+        make -j"$JOBS" build_libs
+        cp libssl.a libcrypto.a "$SDK_DIR/lib/"
+        cp LICENSE.txt "$SDK_DIR/share/licenses/OpenSSL.txt"
+    )
 else
     export MACOSX_DEPLOYMENT_TARGET=13.0
     MACOS_SYSROOT="$(xcrun --show-sdk-path)"
@@ -253,6 +274,10 @@ tar -xzf "$WORK/zlib.tar.gz" -C "$WORK/zlib-src" --strip-components=1
     make -j"$JOBS" libz.a
     make install
 )
+if [[ "$OS_KIND" == "linux" ]]; then
+    cp "$SDK_DIR/lib/libz.a" "$MUSL_DIR/lib/"
+    cp "$SDK_DIR/include/zlib.h" "$SDK_DIR/include/zconf.h" "$MUSL_DIR/include/"
+fi
 
 fetch_tarball "https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-${ZSTD_VERSION}.tar.gz" "$WORK/zstd.tar.gz"
 mkdir -p "$WORK/zstd-src"

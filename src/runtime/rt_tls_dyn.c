@@ -24,15 +24,17 @@ typedef FARPROC tls_symbol_t;
 #define TLS_INET_PTON InetPtonA
 #else
 #include <arpa/inet.h>
+#if !defined(KEEL_TLS_STATIC_OPENSSL)
 #include <dlfcn.h>
 typedef void* tls_module_t;
 typedef void* tls_symbol_t;
 #define TLS_PATH_SEPARATOR "/"
+#endif
 #define TLS_INET_PTON inet_pton
 #endif
 
-/* Explicit OpenSSL 3 ABI. Keep the opaque declarations and macro values here
- * so builds require neither OpenSSL headers nor link libraries. */
+/* Explicit OpenSSL 3 ABI shared by the dynamic and static bindings. */
+typedef struct ossl_init_settings_st OPENSSL_INIT_SETTINGS;
 typedef struct ssl_st SSL;
 typedef struct ssl_ctx_st SSL_CTX;
 typedef struct ssl_method_st SSL_METHOD;
@@ -72,7 +74,7 @@ enum {
 };
 
 #define TLS_SSL_SYMBOLS(X) \
-    X(int, OPENSSL_init_ssl, (uint64_t, const void*)) \
+    X(int, OPENSSL_init_ssl, (uint64_t, const OPENSSL_INIT_SETTINGS*)) \
     X(const SSL_METHOD*, TLS_client_method, (void)) \
     X(const SSL_METHOD*, TLS_server_method, (void)) \
     X(SSL_CTX*, SSL_CTX_new, (const SSL_METHOD*)) \
@@ -147,6 +149,7 @@ typedef struct {
     bool failed;
 } tls_stream_t;
 
+#if !defined(KEEL_TLS_STATIC_OPENSSL)
 static tls_module_t tls_open_in(const char* directory, const char* name) {
     char path[1024];
     int length = snprintf(path, sizeof(path), "%s" TLS_PATH_SEPARATOR "%s", directory, name);
@@ -173,6 +176,7 @@ static void tls_unload(tls_module_t module) {
     dlclose(module);
 #endif
 }
+#endif
 
 /* A custom BIO keeps Winsock SOCKET width and suppresses SIGPIPE on POSIX. */
 static int tls_bio_transfer(BIO* bio, char* output, const char* input, int length) {
@@ -206,6 +210,34 @@ static long tls_bio_ctrl(BIO* bio, int command, long arg, void* ptr) {
     return command == BIO_CTRL_FLUSH;
 }
 
+static bool tls_initialize_socket_method(void) {
+    if (tls.OPENSSL_version_major() != 3 || tls.OPENSSL_init_ssl(0, NULL) != 1) return false;
+    int bio_index = tls.BIO_get_new_index();
+    if (bio_index < 0) return false;
+    tls.socket_method = tls.BIO_meth_new(bio_index | BIO_TYPE_SOURCE_SINK, "Keel TCP socket");
+    if (tls.socket_method &&
+        tls.BIO_meth_set_read(tls.socket_method, tls_bio_read) &&
+        tls.BIO_meth_set_write(tls.socket_method, tls_bio_write) &&
+        tls.BIO_meth_set_ctrl(tls.socket_method, tls_bio_ctrl)) return true;
+    if (tls.socket_method) tls.BIO_meth_free(tls.socket_method);
+    tls.socket_method = NULL;
+    return false;
+}
+
+#if defined(KEEL_TLS_STATIC_OPENSSL)
+#define DECLARE(result, name, args) extern result name args;
+TLS_SSL_SYMBOLS(DECLARE)
+TLS_CRYPTO_SYMBOLS(DECLARE)
+#undef DECLARE
+
+static void tls_initialize(void) {
+#define BIND(result, name, args) tls.name = name;
+    TLS_SSL_SYMBOLS(BIND)
+    TLS_CRYPTO_SYMBOLS(BIND)
+#undef BIND
+    (void)tls_initialize_socket_method();
+}
+#else
 static bool tls_load_pair(const char* directory, const char* crypto_name, const char* ssl_name) {
     tls_module_t crypto = tls_open_in(directory, crypto_name);
     if (!crypto) return false;
@@ -226,15 +258,7 @@ static bool tls_load_pair(const char* directory, const char* crypto_name, const 
 #undef LOAD_SSL
 #undef LOAD_FROM
 
-    if (tls.OPENSSL_version_major() != 3 || tls.OPENSSL_init_ssl(0, NULL) != 1) goto fail;
-    int bio_index = tls.BIO_get_new_index();
-    if (bio_index < 0) goto fail;
-    tls.socket_method = tls.BIO_meth_new(bio_index | BIO_TYPE_SOURCE_SINK, "Keel TCP socket");
-    if (tls.socket_method &&
-        tls.BIO_meth_set_read(tls.socket_method, tls_bio_read) &&
-        tls.BIO_meth_set_write(tls.socket_method, tls_bio_write) &&
-        tls.BIO_meth_set_ctrl(tls.socket_method, tls_bio_ctrl)) return true;
-    if (tls.socket_method) tls.BIO_meth_free(tls.socket_method);
+    if (tls_initialize_socket_method()) return true;
 fail:
     memset(&tls, 0, sizeof(tls));
     if (ssl) tls_unload(ssl);
@@ -299,6 +323,7 @@ static void tls_initialize(void) {
 #endif
 #endif
 }
+#endif
 
 #if defined(_WIN32)
 static INIT_ONCE tls_once = INIT_ONCE_STATIC_INIT;
