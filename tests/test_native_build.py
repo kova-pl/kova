@@ -620,6 +620,17 @@ def test_check_snapshot_cache(work, env):
     assert "frontend check snapshot hit" not in broken.stderr
     assert broken.stdout == reference.stdout
 
+    write(source, """
+package check_snapshot
+@deprecated(note: "use a constant")
+fn legacy() -> i64 { return 1 }
+fn main() -> i64 { return legacy() }
+""")
+    for _ in range(2):
+        warned = run(command, work, env)
+        assert "warning[deprecated]" in warned.stderr, warned.stderr
+        assert "frontend check snapshot hit" not in warned.stderr, warned.stderr
+
 
 def test_scc_package_planning(work, env):
     root = work / "scc-planning"
@@ -654,9 +665,10 @@ def test_live_json_field_table(work, env):
     fixture = Path(__file__).parent / "stage1_conformance/s1_pos_derive_json_wide.keel"
     checked = run([compiler, "check", fixture], work, env)
     assert "JSON derive field table: Wide" in checked.stderr, checked.stderr
-    built = run([compiler, "run", fixture], work, env)
+    program = work / "derive-field-table"
+    built = run([compiler, "build", fixture, "-o", program], work, env)
     assert "JSON derive field table: Wide" in built.stderr, built.stderr
-    assert built.stdout == fixture.with_suffix(".stdout").read_text()
+    assert run([program], work, env).stdout == fixture.with_suffix(".stdout").read_text()
 
 
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
