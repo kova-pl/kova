@@ -108,6 +108,7 @@ fn main() { assert_eq(fast(middle(slow(42))), 42) }
     def test_modal_temporary_keeps_observable_manager_allocations(self):
         self.source.write_text("""
 import std.mem.{MemManager, QuotaArenaMgr}
+@align(32)
 struct Point { x: i64 }
 @inline(.never)
 fn field_read(x: i64) -> i64 { return (new Point { x: x }).x }
