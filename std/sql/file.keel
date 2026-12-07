@@ -243,7 +243,8 @@ extern "C" fn MultiByteToWideChar(page: u32, flags: u32, input: String, length: 
 extern "C" fn CreateFileW(path: i64, access: u32, share: u32, security: i64, creation: u32,
                           flags: u32, template: i64) -> i64
 extern "C" fn GetFileType(handle: i64) -> u32
-extern "C" fn LockFileEx(handle: i64, flags: u32, reserved: u32, low: u32, high: u32, position: i64) -> i32
+extern "C" fn LockFile(handle: i64, offset_low: u32, offset_high: u32, length_low: u32, length_high: u32) -> i32
+extern "C" fn UnlockFile(handle: i64, offset_low: u32, offset_high: u32, length_low: u32, length_high: u32) -> i32
 extern "C" fn CloseHandle(handle: i64) -> i32
 extern "C" fn SetFilePointerEx(handle: i64, distance: i64, position: i64, origin: u32) -> i32
 extern "C" fn ReadFile(handle: i64, data: i64, count: u32, transferred: i64, overlapped: i64) -> i32
@@ -256,7 +257,11 @@ fn sql_thread_id() -> u64 { return builtin.to[u64](unsafe { GetCurrentThreadId()
 
 fn sql_no_errno() -> i32 { return 0 }
 
-fn sql_windows_close(descriptor: SqlDescriptor) -> void { let _ = unsafe { CloseHandle(descriptor.handle) } }
+fn sql_windows_close(descriptor: SqlDescriptor) -> void {
+    // Release the range before closing so an immediate reopen can lock it.
+    let _ = unsafe { UnlockFile(descriptor.handle, 0, 0, 0xffffffff, 0xffffffff) }
+    let _ = unsafe { CloseHandle(descriptor.handle) }
+}
 
 fn sql_windows_seek(descriptor: SqlDescriptor, offset: i64, origin: i32) -> i64 {
     let position = __alloc_state(8)
@@ -294,22 +299,13 @@ fn sql_file_open(path: String) -> Result[SqlOpenFile, SqlRuntimeErr] {
     }
     let handle = unsafe { CreateFileW(buffer, 0xc0000000, 3, 0, 4, 0x80, 0) }
     if handle == -1 { return Err(sql_error("cannot open WAL file")) }
+    if unsafe { GetFileType(handle) } != 1 || unsafe { LockFile(handle, 0, 0, 0xffffffff, 0xffffffff) } == 0 {
+        let _ = unsafe { CloseHandle(handle) }
+        return Err(sql_error("cannot lock WAL file"))
+    }
     let descriptor = SqlDescriptor { handle: handle, errno: sql_no_errno }
     let mut keep = false
     defer { if !keep { sql_windows_close(descriptor) } }
-    let position = __alloc_state(32)
-    if position == 0 { return Err(sql_error("out of memory")) }
-    defer __free_state(position)
-    unsafe {
-        ptr_store[i64](position, 0, 0)
-        ptr_store[i64](position, 1, 0)
-        ptr_store[i64](position, 2, 0)
-        ptr_store[i64](position, 3, 0)
-    }
-    if unsafe { GetFileType(handle) } != 1 ||
-       unsafe { LockFileEx(handle, 3, 0, 0xffffffff, 0xffffffff, position) } == 0 {
-        return Err(sql_error("cannot lock WAL file"))
-    }
     let size = sql_windows_seek(descriptor, 0, 2)
     if size < 0 || (size == 0 && !sql_windows_sync(descriptor)) {
         return Err(sql_error("cannot prepare WAL file"))
