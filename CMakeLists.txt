@@ -1,21 +1,21 @@
 cmake_minimum_required(VERSION 3.20)
 
-set(KEELC_BOOTSTRAP "" CACHE FILEPATH
-    "Optional path to an existing keelc executable or Python wrapper to bootstrap Stage-1")
+set(KOVA_BOOTSTRAP "" CACHE FILEPATH
+    "Optional path to an existing kova executable or Python wrapper to bootstrap Stage-1")
 set(KEEL_BOOTSTRAP_BACKEND_RSP "" CACHE FILEPATH
-    "Prebuilt backend linker response file for a compiler-only build with KEELC_BOOTSTRAP")
+    "Prebuilt backend linker response file for a compiler-only build with KOVA_BOOTSTRAP")
 
-set(KEEL_PREBUILT_KEELC "" CACHE FILEPATH "Optional prebuilt Stage-1 compiler")
+set(KOVA_PREBUILT_COMPILER "" CACHE FILEPATH "Optional prebuilt Stage-1 Kova compiler")
 set(KEEL_PREBUILT_LLVM_BRIDGE "" CACHE FILEPATH
-    "Optional host bridge archive with embedded worker for a C-only bootstrap build")
-if(KEEL_PREBUILT_KEELC)
-    if(KEELC_BOOTSTRAP AND NOT KEELC_BOOTSTRAP STREQUAL KEEL_PREBUILT_KEELC)
-        message(FATAL_ERROR "KEEL_PREBUILT_KEELC and KEELC_BOOTSTRAP select different compilers")
+    "Optional host bridge archive for a C-only bootstrap build")
+if(KOVA_PREBUILT_COMPILER)
+    if(KOVA_BOOTSTRAP AND NOT KOVA_BOOTSTRAP STREQUAL KOVA_PREBUILT_COMPILER)
+        message(FATAL_ERROR "KOVA_PREBUILT_COMPILER and KOVA_BOOTSTRAP select different compilers")
     endif()
-    set(KEELC_BOOTSTRAP "${KEEL_PREBUILT_KEELC}")
+    set(KOVA_BOOTSTRAP "${KOVA_PREBUILT_COMPILER}")
     set(KEEL_BOOTSTRAP_FROM_SEED OFF)
     if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
-        get_filename_component(_keel_prebuilt_dir "${KEEL_PREBUILT_KEELC}" DIRECTORY)
+        get_filename_component(_keel_prebuilt_dir "${KOVA_PREBUILT_COMPILER}" DIRECTORY)
         if(EXISTS "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
             set(KEEL_BOOTSTRAP_BACKEND_RSP "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
         endif()
@@ -72,12 +72,12 @@ endif()
 set(KEEL_BOOTSTRAP_SEED "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.bc" CACHE FILEPATH
     "Path to the Stage-1 LLVM bitcode bootstrap seed used when KEEL_BOOTSTRAP_FROM_SEED is ON")
 
-if(KEELC_BOOTSTRAP AND KEEL_BOOTSTRAP_FROM_SEED)
-    message(FATAL_ERROR "Specify at most one of KEELC_BOOTSTRAP or KEEL_BOOTSTRAP_FROM_SEED=ON")
+if(KOVA_BOOTSTRAP AND KEEL_BOOTSTRAP_FROM_SEED)
+    message(FATAL_ERROR "Specify at most one of KOVA_BOOTSTRAP or KEEL_BOOTSTRAP_FROM_SEED=ON")
 endif()
 
-if(NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KEELC_BOOTSTRAP)
-    message(FATAL_ERROR "Enable KEEL_BOOTSTRAP_FROM_SEED or set KEELC_BOOTSTRAP")
+if(NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KOVA_BOOTSTRAP)
+    message(FATAL_ERROR "Enable KEEL_BOOTSTRAP_FROM_SEED or set KOVA_BOOTSTRAP")
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
@@ -702,9 +702,9 @@ set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources} "${
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 set(_keel_prebuilt_backend_inputs "")
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
-    if(NOT KEELC_BOOTSTRAP OR NOT EXISTS "${KEEL_BOOTSTRAP_BACKEND_RSP}"
+    if(NOT KOVA_BOOTSTRAP OR NOT EXISTS "${KEEL_BOOTSTRAP_BACKEND_RSP}"
        OR IS_DIRECTORY "${KEEL_BOOTSTRAP_BACKEND_RSP}")
-        message(FATAL_ERROR "KEEL_BOOTSTRAP_BACKEND_RSP requires KEELC_BOOTSTRAP and an existing response file")
+        message(FATAL_ERROR "KEEL_BOOTSTRAP_BACKEND_RSP requires KOVA_BOOTSTRAP and an existing response file")
     endif()
     set(_keel_backend_rsp "${KEEL_BOOTSTRAP_BACKEND_RSP}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_backend_rsp}")
@@ -741,23 +741,23 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
 endif()
 set(_keel_stage1_bootstrap_env
     "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}")
-if(KEEL_PREBUILT_KEELC AND NOT KEEL_BOOTSTRAP_BACKEND_RSP)
+if(KOVA_PREBUILT_COMPILER AND NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     # Use this build's compact and crypto archives alongside the new bridge.
     list(APPEND _keel_stage1_bootstrap_env "KEEL_RT_LIB=$<TARGET_FILE:keel_rt>")
 endif()
 set(_keel_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-seed-bin")
 set(_keel_seed_exe "${_keel_seed_dir}/keelc-seed${CMAKE_EXECUTABLE_SUFFIX}")
 
-if(KEELC_BOOTSTRAP)
-    if(NOT EXISTS "${KEELC_BOOTSTRAP}")
-        message(FATAL_ERROR "KEELC_BOOTSTRAP does not point to an existing file: ${KEELC_BOOTSTRAP}")
+if(KOVA_BOOTSTRAP)
+    if(NOT EXISTS "${KOVA_BOOTSTRAP}")
+        message(FATAL_ERROR "KOVA_BOOTSTRAP does not point to an existing file: ${KOVA_BOOTSTRAP}")
     endif()
-    set(_keel_stage1_bootstrap_command "${KEELC_BOOTSTRAP}")
-    if(KEELC_BOOTSTRAP MATCHES "\\.py$")
+    set(_keel_stage1_bootstrap_command "${KOVA_BOOTSTRAP}")
+    if(KOVA_BOOTSTRAP MATCHES "\\.py$")
         list(PREPEND _keel_stage1_bootstrap_command "${Python3_EXECUTABLE}")
     endif()
-    set(_keel_stage1_bootstrap_dep "${KEELC_BOOTSTRAP}")
-    message(STATUS "Bootstrapping Stage-1 with prebuilt keelc: ${KEELC_BOOTSTRAP}")
+    set(_keel_stage1_bootstrap_dep "${KOVA_BOOTSTRAP}")
+    message(STATUS "Bootstrapping Stage-1 with prebuilt kova: ${KOVA_BOOTSTRAP}")
 else()
     if(NOT EXISTS "${KEEL_BOOTSTRAP_SEED}")
         message(FATAL_ERROR "KEEL_BOOTSTRAP_SEED does not point to an existing file: ${KEEL_BOOTSTRAP_SEED}")
@@ -768,10 +768,8 @@ else()
 endif()
 
 set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
-set(_keel_stage1_exe "${_keel_stage1_dir}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
-set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/keelc${CMAKE_EXECUTABLE_SUFFIX}")
-set(_keel_stage1_alias "${CMAKE_CURRENT_BINARY_DIR}/keelc-stage1${CMAKE_EXECUTABLE_SUFFIX}")
-set(_keel_kova_exe "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_stage1_exe "${_keel_stage1_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
@@ -846,9 +844,9 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         VERBATIM
         COMMENT "Materializing Stage-1 from portable LLVM bitcode"
     )
-    set(_keel_stage1_bootstrap_message "Bootstrapping self-hosted keelc from the Stage-1 seed")
+    set(_keel_stage1_bootstrap_message "Bootstrapping self-hosted kova from the Stage-1 seed")
 else()
-    set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted keelc")
+    set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted kova")
 endif()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
@@ -866,29 +864,13 @@ add_custom_command(
     COMMENT "${_keel_stage1_bootstrap_message}"
 )
 # Keep the tracked output in a subdirectory so the Ninja phony target can
-# share a public executable's basename. Recreate the public copies on demand.
-if(UNIX)
-    add_custom_target(keelc ALL
-        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/publish_compiler_aliases.py"
-                "${_keel_stage1_exe}" "${_keel_public_exe}" "${_keel_stage1_alias}" "${_keel_kova_exe}"
-        BYPRODUCTS "${_keel_stage1_alias}"
-        DEPENDS "${_keel_stage1_exe}"
-        VERBATIM
-    )
-else()
-    add_custom_target(keelc ALL
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_public_exe}"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_stage1_alias}"
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_kova_exe}"
-        BYPRODUCTS "${_keel_stage1_alias}"
-        DEPENDS "${_keel_stage1_exe}"
-        VERBATIM
-    )
-endif()
-add_custom_target(kova ALL)
-add_dependencies(kova keelc)
+# share the public executable's basename without generating legacy aliases.
+add_custom_target(kova ALL
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_public_exe}"
+    DEPENDS "${_keel_stage1_exe}"
+    VERBATIM
+)
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
-install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin RENAME "kova${CMAKE_EXECUTABLE_SUFFIX}")
 
 # The prebuilt compiler and response file provide the inputs for the same
 # Stage-1 rules above without configuring the native toolchain.
@@ -900,8 +882,8 @@ endif()
 # deployment mode is available where the POSIX obs transport is present.
 if(UNIX OR WIN32)
     set(_keel_obsd_dir "${CMAKE_CURRENT_BINARY_DIR}/obsd-bin")
-    set(_keel_obsd_exe "${_keel_obsd_dir}/keel-obsd${CMAKE_EXECUTABLE_SUFFIX}")
-    set(KEEL_OBSD_EXECUTABLE "${CMAKE_CURRENT_BINARY_DIR}/keel-obsd${CMAKE_EXECUTABLE_SUFFIX}")
+    set(_keel_obsd_exe "${_keel_obsd_dir}/kova-obsd${CMAKE_EXECUTABLE_SUFFIX}")
+    set(KEEL_OBSD_EXECUTABLE "${CMAKE_CURRENT_BINARY_DIR}/kova-obsd${CMAKE_EXECUTABLE_SUFFIX}")
     add_custom_command(
         OUTPUT "${_keel_obsd_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_obsd_dir}"
@@ -911,9 +893,9 @@ if(UNIX OR WIN32)
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_stage1_exe}" ${_keel_bootstrap_source_deps} keel_rt_obs_stub
         VERBATIM
-        COMMENT "Building the pure-Kova keel-obsd"
+        COMMENT "Building the pure-Kova kova-obsd"
     )
-    add_custom_target(keel-obsd ALL
+    add_custom_target(kova-obsd ALL
         COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_obsd_exe}" "${KEEL_OBSD_EXECUTABLE}"
         DEPENDS "${_keel_obsd_exe}"
         VERBATIM
@@ -1847,7 +1829,7 @@ add_executable(keelc_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
 set_target_properties(keelc_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
 target_link_libraries(keelc_stackless_coro_tests PRIVATE keel_rt)
 keel_apply_rpath(keelc_stackless_coro_tests)
-add_dependencies(keelc_stackless_coro_tests keelc)
+add_dependencies(keelc_stackless_coro_tests kova)
 keel_enable_warnings(keelc_stackless_coro_tests)
 file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stackless-coro-tests")
 add_test(NAME keelc_stackless_coro_tests

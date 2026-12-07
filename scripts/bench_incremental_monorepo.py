@@ -576,7 +576,7 @@ def bundled_invalidation_test(keelc: str, packages: int = 4) -> list[str]:
             (prefix / namespace).mkdir()
             (prefix / namespace / "dummy.keel").write_text("// bundled placeholder\n", encoding="utf-8")
         probe = subprocess.run([str(binary), "--version"], capture_output=True, text=True)
-        if probe.returncode != 0 or not probe.stdout.startswith("keelc "):
+        if probe.returncode != 0 or not probe.stdout.startswith(("kova ", "keelc ")):
             return ["bundled edit: skipped (relocated compiler copy cannot run here)"]
 
         write_workspace(workspace, packages)
@@ -824,7 +824,7 @@ def mutate_compiler(keelc: str) -> str | None:
         shutil.rmtree(directory, ignore_errors=True)
         return None
     probe = subprocess.run([str(target), "--version"], capture_output=True, text=True)
-    if probe.returncode != 0 or not probe.stdout.startswith("keelc "):
+    if probe.returncode != 0 or not probe.stdout.startswith(("kova ", "keelc ")):
         shutil.rmtree(directory, ignore_errors=True)
         return None
     return str(target)
