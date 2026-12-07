@@ -1,0 +1,119 @@
+//! Native observation stub framing and ring page validation for the compiler and daemon.
+
+package keelc_stage1
+
+pub const OBS_WIRE_HEADER_SIZE: i64 = 32
+pub const OBS_WIRE_MAX_PAYLOAD: i64 = 65536
+
+// The native stub header starts with the little-endian bytes "KOBS" and
+// carries status and CRC in its last eight bytes.
+const OBS_STUB_WIRE_MAGIC: u64 = 0x53424f4b
+const OBS_STUB_WIRE_VERSION: u64 = 1
+const OBS_STUB_CRC_OFFSET: i64 = 28
+
+pub struct ObsStubFrameHeader {
+    pub opcode: i64,
+    pub flags: u32,
+    pub request_id: u64,
+    pub status: i64,
+}
+
+pub fn obs_stub_codes_valid(opcode: i64, status: i64) -> bool {
+    return opcode >= 1 && opcode <= 7 && status >= 0 && status <= 6
+}
+
+fn obs_stub_read_le(frame: i64, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | builtin.to[u64](unsafe { ptr_load[u8](frame, offset + i) })
+    }
+    return value
+}
+
+fn obs_stub_write_le(frame: i64, offset: i64, width: i64, mut value: u64) -> void {
+    for i in 0..width {
+        unsafe { ptr_store[u8](frame, offset + i, builtin.truncate[u8](value)) }
+        value >>= 8
+    }
+}
+
+// Frame helpers borrow size initialized bytes at frame for the call. The
+// encoder takes a writable buffer with the payload already at offset 32.
+pub fn obs_stub_frame_crc(frame: i64, size: i64) -> u32 {
+    let mut crc: u32 = 0xffffffff
+    for i in 0..size {
+        if i < OBS_STUB_CRC_OFFSET || i >= OBS_WIRE_HEADER_SIZE {
+            crc ^= builtin.to[u32](unsafe { ptr_load[u8](frame, i) })
+        }
+        // Feed a zero byte for each byte occupied by the checksum itself.
+        for _ in 0..8 {
+            crc = if (crc & 1) == 0 { crc >> 1 } else { (crc >> 1) ^ 0xedb88320 }
+        }
+    }
+    return crc ^ 0xffffffff
+}
+
+pub fn encode_obs_stub_header(frame: i64, size: i64, header: ObsStubFrameHeader) -> bool {
+    if size < OBS_WIRE_HEADER_SIZE || size > OBS_WIRE_HEADER_SIZE + OBS_WIRE_MAX_PAYLOAD ||
+        !obs_stub_codes_valid(header.opcode, header.status) { return false }
+    obs_stub_write_le(frame, 0, 4, OBS_STUB_WIRE_MAGIC)
+    obs_stub_write_le(frame, 4, 2, OBS_STUB_WIRE_VERSION)
+    obs_stub_write_le(frame, 6, 2, builtin.lossy_to[u64](header.opcode))
+    obs_stub_write_le(frame, 8, 4, builtin.lossy_to[u64](size - OBS_WIRE_HEADER_SIZE))
+    obs_stub_write_le(frame, 12, 4, builtin.to[u64](header.flags))
+    obs_stub_write_le(frame, 16, 8, header.request_id)
+    obs_stub_write_le(frame, 24, 4, builtin.lossy_to[u64](header.status))
+    obs_stub_write_le(frame, OBS_STUB_CRC_OFFSET, 4, builtin.to[u64](obs_stub_frame_crc(frame, size)))
+    return true
+}
+
+pub fn decode_obs_stub_header(frame: i64, size: i64) -> Option[ObsStubFrameHeader] {
+    if size < OBS_WIRE_HEADER_SIZE || size > OBS_WIRE_HEADER_SIZE + OBS_WIRE_MAX_PAYLOAD ||
+        obs_stub_read_le(frame, 0, 4) != OBS_STUB_WIRE_MAGIC ||
+        obs_stub_read_le(frame, 4, 2) != OBS_STUB_WIRE_VERSION { return None }
+    let opcode = builtin.lossy_to[i64](obs_stub_read_le(frame, 6, 2))
+    let status = builtin.lossy_to[i64](obs_stub_read_le(frame, 24, 4))
+    if !obs_stub_codes_valid(opcode, status) ||
+        obs_stub_read_le(frame, 8, 4) != builtin.lossy_to[u64](size - OBS_WIRE_HEADER_SIZE) ||
+        obs_stub_read_le(frame, OBS_STUB_CRC_OFFSET, 4) != builtin.to[u64](obs_stub_frame_crc(frame, size)) { return None }
+    return Some(ObsStubFrameHeader { opcode: opcode, status: status,
+        flags: builtin.truncate[u32](obs_stub_read_le(frame, 12, 4)), request_id: obs_stub_read_le(frame, 16, 8) })
+}
+
+pub enum RingReadState {
+    More,
+    Done,
+    BudgetExhausted,
+}
+
+// A reader of contiguous ring pages tracks a separate cursor per worker.
+pub struct RingReadCursor {
+    pub next_seq: u64,
+    pub head: u64,
+    pub dropped: u64,
+    pub has_gap: bool,
+}
+
+// The page covers [oldest, oldest + count) within the sampled [oldest, head)
+// window. Reject backward progress before using either sequence in arithmetic.
+@pure
+@no_alloc
+@no_suspend
+pub fn advance_ring_read_cursor(cursor: RingReadCursor, oldest: u64, head: u64,
+    dropped: u64, count: u64, state: RingReadState) -> Option[RingReadCursor] {
+    if oldest < cursor.next_seq || head < cursor.head || head < oldest || dropped < cursor.dropped {
+        return None
+    }
+    let available = head - oldest
+    if count > available { return None }
+    let valid = match state {
+        RingReadState.More => count > 0 && count < available,
+        RingReadState.Done => count == available,
+        RingReadState.BudgetExhausted => count == 0 || count < available,
+    }
+    if !valid { return None }
+    return Some(RingReadCursor { next_seq: oldest + count, head: head, dropped: dropped,
+        has_gap: cursor.has_gap || oldest > cursor.next_seq })
+}
