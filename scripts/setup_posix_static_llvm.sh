@@ -178,18 +178,25 @@ if [[ -f "$SDK_DIR/lib/cmake/llvm/LLVMConfig.cmake" ]] && verify_sdk 2>/dev/null
     exit 0
 fi
 
+resolve_compiler() {
+    local compiler
+    compiler="$(command -v "$1" || command -v "$2")" || {
+        echo "error: neither $1 nor $2 was found" >&2
+        return 1
+    }
+    # Preserve the driver name (clang++ may be a symlink to clang).
+    printf '%s/%s\n' "$(cd -- "$(dirname -- "$compiler")" && pwd)" "$(basename -- "$compiler")"
+}
+
+HOST_CC="$(resolve_compiler "${CC:-clang-23}" clang)"
+HOST_CXX="$(resolve_compiler "${CXX:-clang++-23}" clang++)"
+
 rm -rf -- "$SDK_DIR"
 mkdir -p "$SDK_DIR/lib" "$SDK_DIR/include"
 WORK="$(mktemp -d "${RUNNER_TEMP:-/tmp}/kova-static-llvm-build.XXXXXXXX")"
 trap 'rm -rf -- "$WORK"' EXIT
 
 JOBS="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
-HOST_CC="${CC:-clang-23}"
-HOST_CXX="${CXX:-clang++-23}"
-if ! command -v "$HOST_CC" >/dev/null 2>&1; then
-    HOST_CC="clang"
-    HOST_CXX="clang++"
-fi
 HOST_AR="$(command -v llvm-ar-23 || command -v llvm-ar || command -v ar)"
 HOST_RANLIB="$(command -v llvm-ranlib-23 || command -v llvm-ranlib || command -v ranlib)"
 
