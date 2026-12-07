@@ -704,11 +704,7 @@ fail_admission:
 static bool ready_sched_wait_wakes(ready_sched_t* sched, uint64_t deadline_ns) {
     while (atomic_load_explicit(&sched->in_flight_wakes, memory_order_acquire) != 0) {
         if (deadline_ns && keel_monotonic_now_ns() >= deadline_ns) return false;
-#if defined(_WIN32)
-        SwitchToThread();
-#else
-        sched_yield();
-#endif
+        keel_wait_spin_yield();
     }
     return true;
 }
@@ -1247,6 +1243,20 @@ static ready_task_t* worker_take(ws_worker_t* worker, bool* stolen) {
     return NULL;
 }
 
+/* Retry a contended observation registry without committing to an
+ * indefinite sleep after a page was drained. */
+static uint64_t obs_wait_deadline(keel_sched_obs_worker_t* obs, uint64_t deadline) {
+    if (!obs_needs_tick(obs)) return deadline;
+    uint64_t retry = keel_monotonic_now_ns() + 1000000;
+    return !deadline || retry < deadline ? retry : deadline;
+}
+
+static void worker_count_dispatch(ws_worker_t* worker, bool stolen) {
+    atomic_fetch_add_explicit(&worker->dispatch_count, 1, memory_order_relaxed);
+    if (stolen) atomic_fetch_add_explicit(&worker->sched->admission.steal_count, 1,
+                                          memory_order_relaxed);
+}
+
 static ready_task_t* worker_wait_for_work(ws_worker_t* worker, keel_wake_target_t** expired) {
     ready_sched_t* sched = worker->sched;
     bool stolen = false;
@@ -1259,9 +1269,7 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker, keel_wake_target_
     }
     ready_task_t* task = worker_take(worker, &stolen);
     if (task) {
-        atomic_fetch_add_explicit(&worker->dispatch_count, 1, memory_order_relaxed);
-        if (stolen) atomic_fetch_add_explicit(&sched->admission.steal_count, 1,
-                                              memory_order_relaxed);
+        worker_count_dispatch(worker, stolen);
         return task;
     }
     if (*expired) return NULL;
@@ -1281,19 +1289,9 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker, keel_wake_target_
          * announcement, including the queue's nonempty flag. A concurrent
          * publication changes the epoch or signals this sleeper. */
         task = worker_take(worker, &stolen);
-        if (task) {
-            atomic_fetch_sub_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
-            worker->stats.sleeping = false;
-            break;
-        }
-        bool changed = epoch != atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst);
-        if (obs_needs_tick(&worker->obs)) {
-            /* Retry a contended registry without spinning or committing to
-             * an indefinite sleep after a page was drained. */
-            uint64_t retry = keel_monotonic_now_ns() + 1000000;
-            if (!deadline || retry < deadline) deadline = retry;
-        }
-        if (!changed && !sched->stopped) {
+        if (!task && !sched->stopped &&
+            epoch == atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst)) {
+            deadline = obs_wait_deadline(&worker->obs, deadline);
             do {
                 ++worker->stats.idle_wait_count;
             } while (keel_os_cond_wait(&sched->work_changed, &sched->admission.gate, deadline) &&
@@ -1301,13 +1299,9 @@ static ready_task_t* worker_wait_for_work(ws_worker_t* worker, keel_wake_target_
         }
         atomic_fetch_sub_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
         worker->stats.sleeping = false;
-        if (!task && changed) continue;
+        if (task) break;
     }
-    if (task) {
-        atomic_fetch_add_explicit(&worker->dispatch_count, 1, memory_order_relaxed);
-        if (stolen) atomic_fetch_add_explicit(&sched->admission.steal_count, 1,
-                                              memory_order_relaxed);
-    }
+    if (task) worker_count_dispatch(worker, stolen);
     keel_os_mutex_unlock(&sched->admission.gate);
     return task;
 }
@@ -1360,6 +1354,40 @@ static size_t default_workers(void) {
     return count <= 32 ? (size_t)count : 32;
 }
 
+static bool worker_init(ws_worker_t* worker, ready_sched_t* sched, size_t index) {
+    worker->sched = sched;
+    worker->index = index;
+    atomic_init(&worker->run_next, NULL);
+    if (!keel_exec_cache_init(&worker->fibers)) return false;
+    if (!ready_queue_init(&worker->deque)) goto fail_cache;
+    if (!ready_queue_init(&worker->frozen_ready)) goto fail_deque;
+    if (!ready_queue_init(&worker->waiting)) goto fail_frozen;
+    if (obs_init(&worker->obs, sched, (uint32_t)index)) return true;
+
+    keel_os_mutex_destroy(&worker->waiting.gate);
+fail_frozen:
+    keel_os_mutex_destroy(&worker->frozen_ready.gate);
+fail_deque:
+    keel_os_mutex_destroy(&worker->deque.gate);
+fail_cache:
+    keel_exec_cache_destroy(&worker->fibers);
+    return false;
+}
+
+static void workers_destroy(ready_sched_t* sched, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        ws_worker_t* worker = &sched->workers[i];
+        keel_exec_cache_clear(&worker->fibers);
+        obs_destroy(&worker->obs);
+        keel_exec_cache_destroy(&worker->fibers);
+        if (worker->shared_stack) keel_stack_release(&sched->stacks, worker->shared_stack);
+        keel_os_mutex_destroy(&worker->deque.gate);
+        keel_os_mutex_destroy(&worker->frozen_ready.gate);
+        keel_os_mutex_destroy(&worker->waiting.gate);
+    }
+    free_workers(sched->workers);
+}
+
 keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
     keel_ws_sched_t* manager = calloc(1, sizeof(*manager));
     if (!manager) return NULL;
@@ -1378,33 +1406,7 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
     size_t initialized = 0, started = 0;
     if (!sched->workers) goto fail;
     for (; initialized < sched->num_workers; ++initialized) {
-        ws_worker_t* worker = &sched->workers[initialized];
-        worker->sched = sched;
-        worker->index = initialized;
-        atomic_init(&worker->run_next, NULL);
-        if (!keel_exec_cache_init(&worker->fibers)) goto fail;
-        if (!ready_queue_init(&worker->deque)) {
-            keel_exec_cache_destroy(&worker->fibers);
-            goto fail;
-        }
-        if (!ready_queue_init(&worker->frozen_ready)) {
-            keel_os_mutex_destroy(&worker->deque.gate);
-            keel_exec_cache_destroy(&worker->fibers);
-            goto fail;
-        }
-        if (!ready_queue_init(&worker->waiting)) {
-            keel_os_mutex_destroy(&worker->frozen_ready.gate);
-            keel_os_mutex_destroy(&worker->deque.gate);
-            keel_exec_cache_destroy(&worker->fibers);
-            goto fail;
-        }
-        if (!obs_init(&worker->obs, sched, (uint32_t)initialized)) {
-            keel_os_mutex_destroy(&worker->waiting.gate);
-            keel_os_mutex_destroy(&worker->frozen_ready.gate);
-            keel_os_mutex_destroy(&worker->deque.gate);
-            keel_exec_cache_destroy(&worker->fibers);
-            goto fail;
-        }
+        if (!worker_init(&sched->workers[initialized], sched, initialized)) goto fail;
     }
     for (; started < sched->num_workers; ++started) {
         ws_worker_t* worker = &sched->workers[started];
@@ -1420,15 +1422,7 @@ keel_ws_sched_t* keel_ws_sched_create(size_t num_workers, size_t max_tasks) {
 
 fail:
     if (started) workers_stop(sched, started);
-    for (size_t i = 0; i < initialized; ++i) {
-        keel_exec_cache_clear(&sched->workers[i].fibers);
-        obs_destroy(&sched->workers[i].obs);
-        keel_exec_cache_destroy(&sched->workers[i].fibers);
-        keel_os_mutex_destroy(&sched->workers[i].deque.gate);
-        keel_os_mutex_destroy(&sched->workers[i].frozen_ready.gate);
-        keel_os_mutex_destroy(&sched->workers[i].waiting.gate);
-    }
-    free_workers(sched->workers);
+    workers_destroy(sched, initialized);
     ready_sched_destroy(sched);
     free(manager);
     return NULL;
@@ -1452,19 +1446,7 @@ void keel_ws_sched_destroy(keel_ws_sched_t* sched) {
     admission_close(&sched->ready.admission);
     if (!keel_ws_sched_wait_idle(sched, 0)) abort();
     workers_stop(&sched->ready, sched->ready.num_workers);
-    for (size_t i = 0; i < sched->ready.num_workers; ++i) {
-        keel_exec_cache_clear(&sched->ready.workers[i].fibers);
-        obs_destroy(&sched->ready.workers[i].obs);
-        keel_exec_cache_destroy(&sched->ready.workers[i].fibers);
-        if (sched->ready.workers[i].shared_stack) {
-            keel_stack_release(&sched->ready.stacks, sched->ready.workers[i].shared_stack);
-            sched->ready.workers[i].shared_stack = NULL;
-        }
-        keel_os_mutex_destroy(&sched->ready.workers[i].deque.gate);
-        keel_os_mutex_destroy(&sched->ready.workers[i].frozen_ready.gate);
-        keel_os_mutex_destroy(&sched->ready.workers[i].waiting.gate);
-    }
-    free_workers(sched->ready.workers);
+    workers_destroy(&sched->ready, sched->ready.num_workers);
     ready_sched_destroy(&sched->ready);
     free(sched);
 }
@@ -1583,11 +1565,7 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_n
             continue;
         }
         ready_task_t* task = local_take(sched);
-        if (task) {
-            keel_os_mutex_unlock(&sched->admission.gate);
-            dispatch_task(sched, NULL, task, &machine);
-            keel_os_mutex_lock(&sched->admission.gate);
-        } else {
+        if (!task) {
             uint64_t next = keel_deadline_next(&sched->deadlines);
             if (deadline_ns && (!next || deadline_ns < next)) next = deadline_ns;
             uint64_t epoch = atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst);
@@ -1595,24 +1573,16 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_n
             /* A publisher may have observed zero sleepers and skipped the
              * gate, so recheck after announcing this sleeper. */
             task = local_take(sched);
-            if (task) {
-                atomic_fetch_sub_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
-                keel_os_mutex_unlock(&sched->admission.gate);
-                dispatch_task(sched, NULL, task, &machine);
-                keel_os_mutex_lock(&sched->admission.gate);
-                continue;
-            }
-            bool changed = epoch != atomic_load_explicit(&sched->work_epoch,
-                                                         memory_order_seq_cst);
-            if (obs_needs_tick(&manager->obs)) {
-                uint64_t retry = keel_monotonic_now_ns() + 1000000;
-                if (!next || retry < next) next = retry;
-            }
-            if (!changed) {
+            if (!task && epoch == atomic_load_explicit(&sched->work_epoch, memory_order_seq_cst)) {
+                next = obs_wait_deadline(&manager->obs, next);
                 keel_os_cond_wait(&sched->work_changed, &sched->admission.gate, next);
             }
             atomic_fetch_sub_explicit(&sched->sleeping_workers, 1, memory_order_seq_cst);
-            if (changed) continue;
+        }
+        if (task) {
+            keel_os_mutex_unlock(&sched->admission.gate);
+            dispatch_task(sched, NULL, task, &machine);
+            keel_os_mutex_lock(&sched->admission.gate);
         }
     }
     bool idle = sched->admission.stats.active_tasks == 0;
