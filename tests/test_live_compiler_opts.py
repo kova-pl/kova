@@ -93,6 +93,36 @@ fn main() { assert_eq(fast(middle(slow(42))), 42) }
                      for name in ("fast", "middle", "slow")]
         self.assertEqual(positions, sorted(positions))
 
+    def test_modal_temporary_keeps_observable_manager_allocations(self):
+        self.source.write_text("""
+import std.mem.{MemManager, QuotaArenaMgr}
+struct Point { x: i64 }
+@inline(.never)
+fn field_read(x: i64) -> i64 { return (new Point { x: x }).x }
+@inline(.never)
+fn reference_return(x: i64) -> ref Point { return new Point { x: x } }
+fn main() {
+    assert_eq(field_read(42), 42)
+    assert_eq(reference_return(17).x, 17)
+    let quota = QuotaArenaMgr.create(512)
+    defer { unsafe { quota.destroy() } }
+    with (mem: quota) { assert_eq(field_read(19), 19) }
+    assert(quota.used_bytes() > 0)
+}
+""")
+        ir = self.kova("check", self.source, "--emit-llvm", "--opt=2")
+        temporary = next(part for part in ir.split("\ndefine ") if
+                         "@keel_fn_field_read(" in part.splitlines()[0])
+        escaping = next(part for part in ir.split("\ndefine ") if
+                        "@keel_fn_reference_return(" in part.splitlines()[0])
+        self.assertIn("@keel_mem_has_scoped_arena()", temporary)
+        self.assertIn("@keel_arena_alloc(", temporary)
+        self.assertIn("@keel_arena_alloc(", escaping)
+        self.assertNotIn("@keel_mem_has_scoped_arena()", escaping)
+        output = self.root / ("app.exe" if platform.system() == "Windows" else "app")
+        self.kova("build", self.source, "--release", "-o", output)
+        subprocess.run([output], check=True, timeout=30)
+
     @unittest.skipUnless(platform.system() in ("Darwin", "Linux"), "native release CGU cache")
     def test_stackless_spawn_uses_reusable_cgus(self):
         fixture = Path(__file__).resolve().parent / "fixtures" / "coro_stackless_demo.keel"

@@ -21,6 +21,7 @@ import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
 import opt.scratch_arena.{ScratchArena}
 import opt.target_layout.{llvm_scalar_layout}
 import opt.compiler_pgo_layout.{compiler_layout_rank}
+import opt.modal_escape.{ModalInst, ModalLowering, ModalOp, analyze_modal_escape}
 
 pub struct LilTarget {
     pub kind: u32,
@@ -1979,6 +1980,50 @@ fn lil_allocation(b: LilBody, value: LilValue, manager: LilValue) -> Result[LilV
     return Ok(pointer)
 }
 
+// A freshly allocated reference consumed by a field read has no aliases.
+// Preserve allocation through the active manager when it can observe the
+// allocation. The default arena does not need to retain the temporary.
+fn lil_modal_field(b: LilBody, at: i64, allocation: i64) -> Result[LilValue, String] {
+    let m = b.module
+    let value = try lil_operand(b, allocation, 0)
+    if lil_dead(b) { return Ok(lil_void()) }
+    let layout = try lil_layout(m, value.ty, 0)
+    let field = try lil_field(b, value.ty, try lil_word(m, at, 1), try lil_nat(try lil_word(m, at, 2)))
+    let uses = Vec[ModalInst].new()
+    defer uses.destroy()
+    uses.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 0, byte_size: layout.size })
+    uses.push(ModalInst { op: ModalOp.FieldLoad, src: 0 })
+    let report = analyze_modal_escape(uses)
+    defer report.destroy()
+    let plan = report.allocations.index_get(0).lowering
+    if plan == ModalLowering.KeepHeapArena {
+        let pointer = try lil_allocation(b, value, lil_void())
+        return lil_load(b, try lil_gep_field(b, pointer.ir, value.ty, field))
+    }
+    let ret = try lil_c_ret(m, "bool")
+    try lil_declare(m, "keel_mem_has_scoped_arena", ret, "", "")
+    let scoped = lil_label(b)
+    let local = lil_label(b)
+    let done = lil_label(b)
+    let ambient = lil_value(b, "bool", "call " + ret + " @keel_mem_has_scoped_arena()")
+    try lil_branch(b, ambient, scoped, local)
+    lil_block(b, scoped)
+    let pointer = try lil_allocation(b, value, lil_void())
+    let from_arena = try lil_load(b, try lil_gep_field(b, pointer.ir, value.ty, field))
+    lil_jump(b, done)
+    lil_block(b, local)
+    let from_local = if plan == ModalLowering.ScalarizeToSsa { try lil_extract(b, value, field.ty, field.path) }
+        else {
+            let slot = try lil_alloca(b, value.ty)
+            try lil_store(b, slot, value)
+            try lil_load(b, try lil_gep_field(b, slot.ptr, value.ty, field))
+        }
+    lil_jump(b, done)
+    lil_block(b, done)
+    return Ok(lil_value(b, field.ty, "phi " + (try lil_type(m, field.ty)) +
+        " [ " + from_arena.ir + ", %" + scoped + " ], [ " + from_local.ir + ", %" + local + " ]"))
+}
+
 fn lil_arena_alloc(b: LilBody, ty: String, manager: LilValue, size: LilValue, alignment: i64) -> Result[LilValue, String] {
     try lil_declare(b.module, "keel_arena_alloc", "ptr", "ptr, i64", "")
     let mask = alignment - 1
@@ -2164,7 +2209,12 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
     if head == "struct" || head == "struct_spread" { return lil_struct_literal(b, at, head == "struct_spread") }
     if head == "enum" { return lil_enum_literal(b, at) }
     if head == "field" {
-        let base = try lil_operand(b, at, 0)
+        let operand = try lil_required(m, at, 0)
+        let source = lil_head(m, operand)
+        if m.options.optimized && m.options.target.kind == 1 && (source == "new" || source == "NEW") {
+            return lil_modal_field(b, at, operand)
+        }
+        let base = try lil_expr(b, operand)
         let ref = str_starts_with(base.ty, "ref:")
         let ty = if ref { lil_inner(base.ty) } else { base.ty }
         let field = try lil_field(b, ty, try lil_word(m, at, 1), try lil_nat(try lil_word(m, at, 2)))
