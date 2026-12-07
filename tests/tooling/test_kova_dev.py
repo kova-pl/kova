@@ -825,7 +825,10 @@ class CacheGcTests(Fixture):
             self.assertGreaterEqual(quota["physical_dedup_bytes"], 5 * 1024 * 1024)
             self.assertEqual(
                 {row["category"] for row in quota["categories"]},
-                {"index_journal", "shared_persistent"},
+                {
+                    "shared_persistent", "index_journal", "scratch",
+                    "prefetch_unpack", "runtime_old_code", "toolchain_pin",
+                },
             )
         finally:
             self.release_lock(handle)
@@ -848,10 +851,25 @@ class CacheGcTests(Fixture):
         quota = json.loads(result.stdout)["global_cas"]["quota"]
         categories = {row["category"] for row in quota["categories"]}
         self.assertTrue({
-            "shared_persistent", "index_journal", "runtime_old_code"
+            "shared_persistent", "index_journal", "scratch",
+            "prefetch_unpack", "runtime_old_code", "toolchain_pin",
         }.issubset(categories))
         self.assertEqual(quota["active_lease_count"], 0)
 
+    def test_status_reports_all_five_categories_on_empty_cache(self):
+        result = self.cli("status", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        quota = json.loads(result.stdout)["global_cas"]["quota"]
+        self.assertEqual(
+            {row["category"] for row in quota["categories"]},
+            {
+                "shared_persistent", "index_journal", "scratch",
+                "prefetch_unpack", "runtime_old_code", "toolchain_pin",
+            },
+        )
+        self.assertFalse(quota["prefetch_halted"])
+
+    @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
     def test_shared_blob_referenced_by_two_actions_is_not_evicted(self):
         cas = self.cache / "cas"
         blob_key = "1" * 64
@@ -859,17 +877,110 @@ class CacheGcTests(Fixture):
         blob.parent.mkdir(parents=True, exist_ok=True)
         blob.write_bytes(b"x" * (1024 * 1024))
         os.utime(blob, (1, 1))
-        for key in ("2" * 64, "3" * 64):
+        actions = []
+        for index, key in enumerate(("2" * 64, "3" * 64)):
+            access = 1_000_000 + index
             action = cas / "ac" / key[:2] / key
             action.parent.mkdir(parents=True, exist_ok=True)
             action.write_text(
                 f"keel.action.v2\n-\t-\n{blob_key}\tartifact\t1048576\n", encoding="utf-8"
             )
-        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+            os.utime(action, (access, access))
+            actions.append(action)
+        held = actions[1]
+        lock = cas / "locks" / held.parent.name / f"{held.name}.lock"
+        handle = self.hold_lock(lock)
+        try:
+            result = self.cli("cache-gc", "--max-mib", "1", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            document = json.loads(result.stdout)
+            self.assertTrue(blob.exists(), "a shared leaf survives while its root is retained")
+            self.assertTrue(held.exists(), "the leased root is retained")
+            self.assertEqual(document["status"], "budget_exceeded_pinned")
+        finally:
+            self.release_lock(handle)
+
+    def test_shared_blob_lives_until_its_last_root_is_evicted(self):
+        cas = self.cache / "cas"
+        blob_key = "1" * 64
+        blob = cas / "cas" / blob_key[:2] / blob_key
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"x" * (1024 * 1024))
+        os.utime(blob, (1, 1))
+        for index, key in enumerate(("2" * 64, "3" * 64)):
+            access = 1_000_000 + index
+            action = cas / "ac" / key[:2] / key
+            action.parent.mkdir(parents=True, exist_ok=True)
+            action.write_text(
+                f"keel.action.v2\n-\t-\n{blob_key}\tartifact\t1048576\n", encoding="utf-8"
+            )
+            os.utime(action, (access, access))
+        unique_key = "4" * 64
+        unique_blob = cas / "cas" / unique_key[:2] / unique_key
+        unique_blob.parent.mkdir(parents=True, exist_ok=True)
+        unique_blob.write_bytes(b"y" * (2 * 1024 * 1024))
+        os.utime(unique_blob, (1, 1))
+        unique_action = cas / "ac" / unique_key[:2] / unique_key
+        unique_action.parent.mkdir(parents=True, exist_ok=True)
+        unique_action.write_text(
+            f"keel.action.v2\n-\t-\n{unique_key}\tartifact\t2097152\n", encoding="utf-8"
+        )
+        os.utime(unique_action, (1, 1))
+
+        result = self.cli("cache-gc", "--max-mib", "2", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         document = json.loads(result.stdout)
-        self.assertTrue(blob.exists(), "a shared leaf is never reclaimed under another root")
-        self.assertEqual(document["status"], "budget_exceeded_pinned")
+        self.assertLessEqual(document["bytes_after"], document["budget_bytes"])
+        self.assertTrue(blob.exists(), "shared payload survives while a root is retained")
+
+        # Full sweep to zero must leave no action root pointing at a missing payload.
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(blob.exists(), "shared payload is reclaimed after its last root")
+        for action in (cas / "ac").glob("*/*"):
+            for digest in kova_dev._read_action_references(action):
+                self.assertTrue((cas / "cas" / digest[:2] / digest).exists())
+
+    def test_live_gc_removes_old_actions_without_dangling_references(self):
+        entries = self.seed_cas()
+        cas = self.cache / "cas"
+        result = self.cli("cache-gc", "--max-mib", "3", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertLessEqual(document["bytes_after"], document["budget_bytes"])
+
+        actions = sorted((cas / "ac").glob("*/*"))
+        self.assertLess(len(actions), len(entries), "old action roots are reclaimed, not just blobs")
+        for action in actions:
+            references = kova_dev._read_action_references(action)
+            for digest in references:
+                if digest in entries.keys() or (cas / "cas" / digest[:2] / digest).exists():
+                    self.assertTrue(
+                        (cas / "cas" / digest[:2] / digest).exists(),
+                        f"retained action {action.name} references evicted blob {digest}",
+                    )
+
+    @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
+    def test_live_gc_removes_old_actions_without_dangling_lease_references(self):
+        entries = self.seed_cas()
+        cas = self.cache / "cas"
+        held_key = list(entries)[0]
+        lock = cas / "locks" / held_key[:2] / f"{held_key}.lock"
+        handle = self.hold_lock(lock)
+        try:
+            result = self.cli("cache-gc", "--max-mib", "3", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            action = cas / "ac" / held_key[:2] / held_key
+            self.assertTrue(action.exists(), "leased action roots stay with their blob")
+            self.assertTrue(entries[held_key].exists())
+            references = kova_dev._read_action_references(action)
+            for digest in references:
+                self.assertTrue(
+                    (cas / "cas" / digest[:2] / digest).exists(),
+                    f"leased action references evicted blob {digest}",
+                )
+        finally:
+            self.release_lock(handle)
 
     def test_cache_gc_recovers_stale_lock_and_crashed_leader_temp(self):
         cas = self.cache / "cas"
@@ -901,6 +1012,34 @@ class CacheGcTests(Fixture):
         document = json.loads(result.stdout)
         self.assertGreater(document["removed_bytes"], 0)
         self.assertLessEqual(document["bytes_after"], document["budget_bytes"])
+        remaining_blobs = {
+            path.name for path in (self.cache / "cas" / "cas").glob("*/*")
+            if path.is_file()
+        }
+        self.assertTrue(remaining_blobs, "newest roots survive")
+        for action in (self.cache / "cas" / "ac").glob("*/*"):
+            for digest in kova_dev._read_action_references(action):
+                self.assertIn(digest, remaining_blobs)
+
+    def test_frontend_entry_root_evicts_with_its_kir_payload(self):
+        cas = self.cache / "cas"
+        kir_key = "a" * 64
+        entry_key = "b" * 64
+        kir = cas / "frontend-v1" / "kir" / kir_key[:2] / f"{kir_key}.kir"
+        kir.parent.mkdir(parents=True, exist_ok=True)
+        kir.write_bytes(b"k" * (1024 * 1024))
+        os.utime(kir, (1, 1))
+        entry = cas / "frontend-v1" / "entries" / entry_key[:2] / f"{entry_key}.json"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(
+            json.dumps({"format": "keel.frontend.v1", "key": entry_key, "kir": kir_key}),
+            encoding="utf-8",
+        )
+        os.utime(entry, (1, 1))
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(entry.exists(), "frontend entry is an evictable action root")
+        self.assertFalse(kir.exists(), "frontend KIR leaves with its entry root")
 
     @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
     def test_cache_gc_preserves_active_lease_even_below_budget(self):

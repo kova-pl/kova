@@ -62,6 +62,8 @@ HOST_TARGETS = {
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 SAFE_SLOT_RE = re.compile(r"[0-9a-f]{64}(?:-[A-Za-z0-9_.-]+)?")
 DEFAULT_CAS_QUOTA_MIB = 2048
+DEFAULT_CAS_MIN_FREE_MIB = 512
+DEFAULT_STALE_FILE_SECONDS = 1.0
 
 
 class DevCacheError(Exception):
@@ -604,6 +606,7 @@ class CasEntry:
     dedup_key: tuple[int, int] | None
     last_access: float
     action_key: str | None
+    payload_digests: set[str] = field(default_factory=set)
     pinned: bool = False
     pin_reason: str = ""
 
@@ -624,6 +627,8 @@ def _cas_category(relative: PurePosixPath) -> str:
         return "shared_persistent"
     if top == "rt":
         return "runtime_old_code"
+    if top in {"toolchain", "toolchains", "toolchain-pin", "toolchain_pin"}:
+        return "toolchain_pin"
     if top in {"scratch", "tmp"}:
         return "scratch"
     if top == "bridge-workers" or relative.name.endswith(".lock"):
@@ -644,23 +649,35 @@ def _cas_is_lock(relative: PurePosixPath) -> bool:
     if not relative.name.endswith(".lock"):
         return False
     parts = relative.parts
-    if len(parts) != 3:
-        return False
-    key = parts[2].removesuffix(".lock")
-    return key[:2] == parts[1] and bool(re.fullmatch(r"[0-9a-f]{64}", key))
+    if len(parts) == 3:
+        key = parts[2].removesuffix(".lock")
+        return key[:2] == parts[1] and bool(SHA256_RE.fullmatch(key))
+    return len(parts) == 2 and parts[0] == "bridge-workers" and parts[1].endswith(".lock")
 
 
 def _cas_action_key(relative: PurePosixPath) -> str | None:
     parts = relative.parts
-    if len(parts) == 3 and parts[0] in {"ac", "early"}:
+    if len(parts) == 3 and parts[0] == "ac":
         key = parts[2]
         if SHA256_RE.fullmatch(key):
             return key
-    if len(parts) >= 3 and parts[:2] in {("frontend-v1", "entries"), ("frontend-v1", "kir")}:
-        name = parts[2]
-        stem = name.removesuffix(".json").removesuffix(".kir")
+    if len(parts) == 4 and parts[:2] == ("frontend-v1", "entries"):
+        name = parts[3]
+        stem = name.removesuffix(".json")
         return stem if SHA256_RE.fullmatch(stem) else None
     return None
+
+
+def _cas_payload_digests(relative: PurePosixPath) -> set[str]:
+    parts = relative.parts
+    if len(parts) == 3 and parts[0] in {"cas", "p", "rt"} and SHA256_RE.fullmatch(parts[2]):
+        return {relative.name}
+    if len(parts) == 4 and parts[:2] == ("frontend-v1", "kir"):
+        name = parts[3]
+        digest = name.removesuffix(".kir")
+        if SHA256_RE.fullmatch(digest):
+            return {digest}
+    return set()
 
 
 def _cas_lock_is_held(path: Path) -> bool:
@@ -740,7 +757,7 @@ def scan_cas(cas: Path) -> CasInventory:
                 if _cas_lock_is_held(path):
                     inventory.active_leases.append(path)
                     continue
-                if now - _cas_lock_age(path) > 1.0:
+                if now - _cas_lock_age(path) > DEFAULT_STALE_FILE_SECONDS:
                     inventory.stale_locks.append(path)
                 continue
             if path.is_symlink() or not path.is_file():
@@ -758,6 +775,7 @@ def scan_cas(cas: Path) -> CasInventory:
                     dedup_key=(info.st_dev, info.st_ino),
                     last_access=max(info.st_mtime, info.st_atime),
                     action_key=_cas_action_key(relative),
+                    payload_digests=_cas_payload_digests(relative),
                 )
             )
     return inventory
@@ -788,48 +806,117 @@ def _cas_leaf_owners(inventory: CasInventory) -> dict[str, set[str]]:
     return owners
 
 
-def _cas_protected_blobs(inventory: CasInventory) -> set[str]:
-    """Return digests held by a live lease or shared between action roots."""
+def _cas_pin_entries(inventory: CasInventory) -> None:
     roots = _cas_references(inventory)[0]
     owners = _cas_leaf_owners(inventory)
-    protected = {digest for digest, actions in owners.items() if len(actions) > 1}
-    for action_key in _cas_lease_owners(inventory):
-        protected.update(roots.get(action_key, set()))
-    return protected
-
-
-def _cas_pin_entries(inventory: CasInventory) -> None:
-    roots, _ = _cas_references(inventory)
-    protected_blobs = _cas_protected_blobs(inventory)
-    owners = _cas_leaf_owners(inventory)
     lease_owners = _cas_lease_owners(inventory)
+    leased = set()
+    for action_key in lease_owners:
+        leased.update(roots.get(action_key, set()))
     for entry in inventory.entries:
         entry.pinned = False
         entry.pin_reason = ""
-        name = entry.path.name
-        if entry.category == "index_journal":
+        if entry.action_key is not None:
+            if entry.action_key in lease_owners:
+                entry.pinned = True
+                entry.pin_reason = "active_worktree_lease"
+            continue
+        if entry.category == "toolchain_pin":
             entry.pinned = True
-            entry.pin_reason = "visible_ac_root"
+            entry.pin_reason = "toolchain_release"
         elif entry.category == "prefetch_unpack":
             entry.pinned = True
             entry.pin_reason = "active_worktree_lease"
         elif entry.category == "scratch":
             continue
-        elif SHA256_RE.fullmatch(name):
-            actions = owners.get(name, set())
-            if len(actions) > 1:
-                entry.pinned = True
-                entry.pin_reason = "visible_ac_root"
-            elif name in protected_blobs or any(action in lease_owners for action in actions):
-                entry.pinned = True
-                entry.pin_reason = "active_worktree_lease"
+        if entry.payload_digests & leased:
+            entry.pinned = True
+            entry.pin_reason = "active_worktree_lease"
+
+
+def _cas_action_reference_targets(
+    roots: dict[str, set[str]], owners: dict[str, set[str]],
+) -> dict[str, set[str]]:
+    """Resolve each action's file references to owned blob digests."""
+    return {
+        action_key: {digest for digest in digests if digest in owners}
+        for action_key, digests in roots.items()
+    }
+
+
+def _cas_action_candidates(
+    inventory: CasInventory, owners: dict[str, set[str]],
+) -> list[tuple[float, str, list[CasEntry]]]:
+    lease_owners = _cas_lease_owners(inventory)
+    roots = _cas_references(inventory)[0]
+    references = _cas_action_reference_targets(roots, owners)
+    by_action: dict[str, list[CasEntry]] = {}
+    payloads_by_digest: dict[str, list[CasEntry]] = {}
+    for entry in inventory.entries:
+        if entry.action_key is not None:
+            by_action.setdefault(entry.action_key, []).append(entry)
+        for digest in entry.payload_digests:
+            payloads_by_digest.setdefault(digest, []).append(entry)
+
+    candidates = []
+    for action_key, entries in by_action.items():
+        if action_key in lease_owners:
+            continue
+        unit = list(entries)
+        for digest in references.get(action_key, set()):
+            owners_for_blob = owners.get(digest, set())
+            if owners_for_blob == {action_key}:
+                for payload in payloads_by_digest.get(digest, []):
+                    if payload not in unit:
+                        unit.append(payload)
+        candidates.append((
+            min(item.last_access for item in unit),
+            action_key,
+            unit,
+        ))
+    return sorted(candidates)
+
+
+def _cas_entry_reachable(
+    entry: CasEntry, owners: dict[str, set[str]], retained_actions: set[str],
+) -> bool:
+    return any(owners.get(digest, set()) & retained_actions for digest in entry.payload_digests)
+
+
+def _cas_unreachable_payload(
+    entry: CasEntry, owners: dict[str, set[str]], selected_actions: set[str],
+) -> bool:
+    if entry.action_key is not None or not entry.payload_digests:
+        return False
+    for digest in entry.payload_digests:
+        actions = owners.get(digest, set())
+        if actions - selected_actions:
+            return False
+    return True
+
+
+def _cas_low_disk(path: Path) -> bool:
+    try:
+        free = shutil.disk_usage(path).free
+    except OSError:
+        return False
+    return free < DEFAULT_CAS_MIN_FREE_MIB * 1024 * 1024
 
 
 def cas_quota_report(inventory: CasInventory) -> dict:
     roots = _cas_references(inventory)[0]
     _cas_pin_entries(inventory)
-    categories: dict[str, dict[str, int]] = {}
-    seen: set[tuple[int, int]] = set()
+    categories: dict[str, dict[str, int]] = {
+        name: {
+            "category": name, "logical_bytes": 0, "physical_bytes": 0, "files": 0,
+        }
+        for name in (
+            "shared_persistent", "index_journal", "scratch", "prefetch_unpack",
+            "runtime_old_code", "toolchain_pin",
+        )
+    }
+    charged_groups: set[tuple[int, int]] = set()
+    charged_categories: set[tuple[str, tuple[int, int]]] = set()
     logical_total = 0
     physical_total = 0
     pinned_total = 0
@@ -844,12 +931,16 @@ def cas_quota_report(inventory: CasInventory) -> dict:
         )
         row["logical_bytes"] += entry.logical_bytes
         row["files"] += 1
-        if entry.dedup_key is not None and entry.dedup_key in seen:
+        if entry.dedup_key is not None and entry.dedup_key in charged_groups:
             continue
         if entry.dedup_key is not None:
-            seen.add(entry.dedup_key)
+            charged_groups.add(entry.dedup_key)
         physical_total += entry.physical_bytes
-        row["physical_bytes"] += entry.physical_bytes
+        category_key = (entry.category, entry.dedup_key) if entry.dedup_key is not None else None
+        if category_key not in charged_categories:
+            row["physical_bytes"] += entry.physical_bytes
+            if category_key is not None:
+                charged_categories.add(category_key)
         if entry.pinned:
             pinned_total += entry.physical_bytes
         if entry.category == "scratch":
@@ -868,7 +959,10 @@ def cas_quota_report(inventory: CasInventory) -> dict:
         "active_lease_count": len(inventory.active_leases),
         "stale_lock_count": len(inventory.stale_locks),
         "stale_temp_bytes": sum(_safe_stat(path) for path in inventory.stale_temps),
-        "prefetch_halted": physical_total >= 0,
+        "prefetch_halted": (
+            physical_total >= DEFAULT_CAS_QUOTA_MIB * 1024 * 1024
+            or _cas_low_disk(inventory.path)
+        ),
         "categories": [categories[name] for name in sorted(categories)],
         "references": len(roots),
     }
@@ -877,32 +971,34 @@ def cas_quota_report(inventory: CasInventory) -> dict:
 def cas_gc_plan(inventory: CasInventory, max_mib: int) -> dict:
     report = cas_quota_report(inventory)
     budget = max_mib * 1024 * 1024
-    roots = _cas_references(inventory)[0]
     owners = _cas_leaf_owners(inventory)
-    protected = _cas_protected_blobs(inventory)
     selected: list[CasEntry] = []
-    evicted_actions: set[str] = set()
     remaining = report["physical_dedup_bytes"]
     seen: set[tuple[int, int]] = set()
 
-    candidates = sorted(
-        (entry for entry in inventory.entries if not entry.pinned),
-        key=lambda entry: (entry.last_access, entry.category, entry.path.as_posix()),
-    )
-    for entry in candidates:
+    selected_actions: set[str] = set()
+    for _, action_key, unit in _cas_action_candidates(inventory, owners):
         if remaining <= budget:
             break
-        name = entry.path.name
-        if entry.action_key is not None:
-            if entry.action_key in evicted_actions:
+        selected_actions.add(action_key)
+        for entry in unit:
+            if entry.dedup_key is not None and entry.dedup_key in seen:
                 continue
-            evicted_actions.add(entry.action_key)
-        if SHA256_RE.fullmatch(name):
-            if owners.get(name) and all(action in evicted_actions for action in owners[name]):
-                if name in protected:
-                    continue
-            elif name in protected:
-                continue
+            if entry.dedup_key is not None:
+                seen.add(entry.dedup_key)
+            selected.append(entry)
+            remaining -= entry.physical_bytes
+
+    retained_actions = set(_cas_references(inventory)[0]) - selected_actions
+    for entry in inventory.entries:
+        if entry.pinned or entry.action_key is not None:
+            continue
+        if entry.category in {"prefetch_unpack", "scratch", "toolchain_pin"}:
+            continue
+        if _cas_entry_reachable(entry, owners, retained_actions):
+            continue
+        if not _cas_unreachable_payload(entry, owners, selected_actions):
+            continue
         if entry.dedup_key is not None and entry.dedup_key in seen:
             continue
         if entry.dedup_key is not None:
