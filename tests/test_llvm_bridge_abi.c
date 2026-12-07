@@ -633,7 +633,7 @@ static void test_link_validation(void)
 }
 
 #if defined(KEEL_LLVM_BRIDGE_TEST_WASM) && !defined(_WIN32)
-static void test_worker_launch_fallback(const char *directory)
+static void test_worker_self_exec(const char *directory)
 {
     const keel_llvm_bridge_cgu_options options = {
         {KEEL_LLVM_BRIDGE_WASM32, "wasm32-unknown-unknown"}, 0, 1, NULL
@@ -645,20 +645,25 @@ static void test_worker_launch_fallback(const char *directory)
     };
     keel_llvm_bridge_cgu *cgu;
 
-    /* Force the extracted-worker fallback without a noexec mount. */
-    CHECK(setenv("KEEL_BRIDGE_WORKER_NO_CACHE", "1", 1) == 0);
-    CHECK(setenv("KEEL_LLVM_BRIDGE_EXEC_DIR", "/dev/null", 1) == 0);
+    make_path(object, sizeof(object), directory, "worker self-exec.o");
+    make_path(output, sizeof(output), directory, "worker self-exec.wasm");
+    CHECK(setenv("KOVA_LLVM_BRIDGE_WORKER_EXE", "/dev/null", 1) == 0);
+    cgu = create(&options);
+    load_plain(cgu);
+    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error),
+           KEEL_LLVM_BRIDGE_INTERNAL_ERROR);
+    CHECK(strstr(error.message, "cannot start LLVM bridge worker") != NULL);
+    keel_llvm_bridge_cgu_destroy(cgu);
+    CHECK(unsetenv("KOVA_LLVM_BRIDGE_WORKER_EXE") == 0);
+
 #if defined(__linux__)
     struct statvfs mount;
     /* Typical Linux hosts provide writable temporary storage mounted noexec. */
     if (statvfs("/dev/shm", &mount) == 0 && (mount.f_flag & ST_NOEXEC) &&
         access("/dev/shm", W_OK | X_OK) == 0) {
         CHECK(setenv("TMPDIR", "/dev/shm", 1) == 0);
-        CHECK(unsetenv("KEEL_LLVM_BRIDGE_EXEC_DIR") == 0);
     }
 #endif
-    make_path(object, sizeof(object), directory, "worker fallback.o");
-    make_path(output, sizeof(output), directory, "worker fallback.wasm");
     cgu = create(&options);
     load_plain(cgu);
     STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_OK);
@@ -685,6 +690,9 @@ int main(int argc, char **argv)
 #endif
     };
     size_t i;
+
+    if (argc == 3 && strcmp(argv[1], "__internal_llvm_worker") == 0)
+        return (int)keel_llvm_bridge_worker_entry(argv[2]);
 
     if (argc == 3 && strcmp(argv[1], "--emit-worker-object") == 0) {
         const keel_llvm_bridge_cgu_options options = native_options();
@@ -717,7 +725,7 @@ int main(int argc, char **argv)
 #endif
     test_link_validation();
 #if defined(KEEL_LLVM_BRIDGE_TEST_WASM) && !defined(_WIN32)
-    test_worker_launch_fallback(argv[1]);
+    test_worker_self_exec(argv[1]);
 #endif
     return 0;
 }

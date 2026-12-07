@@ -16,7 +16,7 @@
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/MC/TargetRegistry.h>
-#if defined(_WIN32) && defined(KEEL_LLVM_BRIDGE_WORKER_MAIN)
+#ifdef _WIN32
 #include <llvm/Option/ArgList.h>
 #include <llvm/Option/OptTable.h>
 #endif
@@ -32,8 +32,6 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/TargetParser/Host.h>
-#ifndef KEEL_LLVM_BRIDGE_WORKER_MAIN
-#include <llvm/ADT/ScopeExit.h>
 #include <llvm/AsmParser/SlotMapping.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/Object/Archive.h>
@@ -52,7 +50,6 @@
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
 #include <llvm/Transforms/Utils/Cloning.h>
 #include <llvm/Transforms/Utils/NameAnonGlobals.h>
-#endif
 
 #include <cerrno>
 #include <cstdlib>
@@ -67,18 +64,13 @@
 #include <utility>
 #include <vector>
 
-#if defined(_WIN32) && !defined(KEEL_LLVM_BRIDGE_WORKER_MAIN)
+#ifdef _WIN32
 #include <llvm/Support/ConvertUTF.h>
 #include <windows.h>
-#elif !defined(KEEL_LLVM_BRIDGE_WORKER_MAIN)
+#else
 #include <unistd.h>
-#if defined(__linux__)
-#include <fcntl.h>
-#include <sys/mman.h>
-#endif
 #endif
 
-#if defined(KEEL_LLVM_BRIDGE_WORKER_MAIN)
 LLD_HAS_DRIVER(wasm)
 #if defined(__APPLE__)
 LLD_HAS_DRIVER(macho)
@@ -93,12 +85,6 @@ public:
 }
 #else
 LLD_HAS_DRIVER(elf)
-#endif
-#else
-extern "C" void keel_llvm_bridge_write_worker_image(void* output,
-                                                     void (*write)(void*, const char*, size_t));
-extern "C" const char* keel_llvm_bridge_worker_digest(void);
-extern "C" size_t keel_llvm_bridge_worker_size(void);
 #endif
 
 struct keel_llvm_bridge_cgu {
@@ -122,7 +108,7 @@ using Error = keel_llvm_bridge_error;
 using State = keel_llvm_bridge_cgu::State;
 
 constexpr int worker_status_base = 64;
-#ifndef KEEL_LLVM_BRIDGE_WORKER_MAIN
+constexpr char worker_command[] = "__internal_llvm_worker";
 constexpr lld::Flavor native_flavor =
 #if defined(__APPLE__)
     lld::Darwin;
@@ -130,7 +116,6 @@ constexpr lld::Flavor native_flavor =
     lld::WinLink;
 #else
     lld::Gnu;
-#endif
 #endif
 
 Status fail(Error* error, Status status, llvm::StringRef message) noexcept {
@@ -160,7 +145,6 @@ bool nonempty(const char* text) {
     return text && *text;
 }
 
-#ifndef KEEL_LLVM_BRIDGE_WORKER_MAIN
 bool has_loaded_module(State state) {
     return state == State::Loaded || state == State::Optimized;
 }
@@ -184,7 +168,6 @@ bool matches_split_dwarf(const llvm::Module& module, llvm::StringRef published_n
     }
     return has_debug_unit;
 }
-#endif
 
 void initialize_targets() {
     static const bool initialized = [] {
@@ -265,23 +248,18 @@ private:
     int fd_;
 };
 
-#ifndef KEEL_LLVM_BRIDGE_WORKER_MAIN
-
 // Each invocation owns its files in private directories. The child inherits
 // the caller's working directory for relative linker inputs and output paths.
 class WorkerFiles {
 public:
-    std::error_code create([[maybe_unused]] llvm::StringRef root = {}) {
+    std::error_code create() {
         llvm::SmallString<128> path;
 #ifdef _WIN32
         if (const auto ec = llvm::sys::fs::createUniqueDirectory("keel-llvm-bridge", path))
             return ec;
         directory_ = path.str();
 #else
-        if (root.empty())
-            llvm::sys::path::system_temp_directory(/*erasedOnReboot=*/true, path);
-        else
-            path = root;
+        llvm::sys::path::system_temp_directory(/*erasedOnReboot=*/true, path);
         llvm::sys::path::append(path, "keel-llvm-bridge-XXXXXX");
         directory_ = path.str();
         // mkdtemp creates the directory with owner-only permissions atomically.
@@ -321,109 +299,28 @@ Status write_output_file(llvm::StringRef path, Write write, Error* error) {
     return KEEL_LLVM_BRIDGE_OK;
 }
 
-void write_worker_image(llvm::raw_ostream& out) {
-    keel_llvm_bridge_write_worker_image(&out, [](void* output, const char* bytes, size_t size) {
-        static_cast<llvm::raw_ostream*>(output)->write(bytes, size);
-    });
-}
-
-std::string cached_worker() {
-    namespace fs = llvm::sys::fs;
-    namespace path = llvm::sys::path;
-    llvm::SmallString<128> directory;
-    if (auto root = llvm::sys::Process::GetEnv("KEEL_BRIDGE_WORKER_CACHE_DIR"); root && !root->empty()) {
-        directory = *root;
-    } else {
-        path::system_temp_directory(/*erasedOnReboot=*/true, directory);
-        path::append(directory, "keel-llvm-bridge-workers");
+std::string worker_executable() {
+    if (const auto path = llvm::sys::Process::GetEnv("KOVA_LLVM_BRIDGE_WORKER_EXE"); path && !path->empty())
+        return *path;
+#ifdef _WIN32
+    // LLVM's getMainExecutable uses a fixed MAX_PATH buffer on Windows.
+    llvm::SmallVector<wchar_t, MAX_PATH> wide(MAX_PATH);
+    for (;;) {
+        const DWORD size = ::GetModuleFileNameW(nullptr, wide.data(), static_cast<DWORD>(wide.size()));
+        if (!size)
+            return {};
+        if (size < wide.size()) {
+            llvm::SmallString<MAX_PATH> utf8;
+            if (llvm::sys::windows::UTF16ToUTF8(wide.data(), size, utf8))
+                return {};
+            return utf8.str().str();
+        }
+        wide.resize(wide.size() * 2);
     }
-    fs::file_status dir_status;
-    if (fs::status(directory, dir_status, false) &&
-        (fs::create_directories(directory, true, fs::owner_all) || fs::status(directory, dir_status, false)))
-        return {};
-    if (!fs::is_directory(dir_status))
-        return {};
-#ifndef _WIN32
-    // The default cache can be under a system-wide temporary directory.
-    if (dir_status.getUser() != ::geteuid() || (dir_status.permissions() & (fs::group_write | fs::others_write)))
-        return {};
-#endif
-    llvm::SmallString<128> stem(directory);
-    path::append(stem, ("worker-" + llvm::StringRef(keel_llvm_bridge_worker_digest(), 16)).str());
-    auto program = stem.str().str();
-#ifdef _WIN32
-    program += ".exe";
-#endif
-    const auto ready = [&] {
-        fs::file_status status;
-        return !fs::status(program, status, false) && fs::is_regular_file(status) &&
-#ifndef _WIN32
-               status.getUser() == ::geteuid() && (status.permissions() & fs::owner_exe) &&
-               !(status.permissions() & (fs::group_write | fs::others_write)) &&
-#endif
-               status.getSize() == keel_llvm_bridge_worker_size();
-    };
-    if (ready())
-        return program;
-
-    // Advisory file locks can be process-wide. Keep the lock file for future
-    // writers so everyone locks the same inode, and serialize local callers.
-    static std::mutex cache_mutex;
-    const std::lock_guard guard(cache_mutex);
-    if (ready())
-        return program;
-    int lock_fd;
-    if (fs::openFileForWrite(program + ".lock", lock_fd, fs::CD_OpenAlways, fs::OF_None, 0600))
-        return ready() ? program : std::string();
-    const llvm::scope_exit unlock([&] { (void)llvm::sys::Process::SafelyCloseFileDescriptor(lock_fd); });
-    const auto lock_error = fs::tryLockFile(lock_fd, std::chrono::seconds(30));
-    if (ready())
-        return program;
-    if (lock_error)
-        return {};
-
-    llvm::SmallString<16> nonce;
-    fs::createUniquePath("%%%%%%%%%%%%%%%%", nonce, /*MakeAbsolute=*/false);
-    const auto temp = (stem + "." + llvm::Twine(llvm::sys::Process::getProcessId()) + "." + nonce + ".tmp").str();
-    int fd;
-    if (fs::openFileForWrite(temp, fd, fs::CD_CreateNew, fs::OF_None, 0600))
-        return {};
-    const llvm::scope_exit cleanup([&] { (void)fs::remove(temp); });
-    ObjectOutput image(fd);
-    write_worker_image(image);
-#ifndef _WIN32
-    if (fs::setPermissions(fd, fs::owner_write | fs::all_read | fs::all_exe))
-        return {};
-#endif
-    if (image.finish())
-        return {};
-#ifdef _WIN32
-    std::wstring source, target;
-    if (llvm::ConvertUTF8toWide(temp, source) && llvm::ConvertUTF8toWide(program, target))
-        (void)::MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
 #else
-    (void)fs::rename(temp, program);
+    return llvm::sys::fs::getMainExecutable("", reinterpret_cast<void*>(&worker_executable));
 #endif
-    return ready() ? program : std::string();
 }
-
-#ifdef __linux__
-int open_worker_image() {
-    unsigned flags = MFD_CLOEXEC;
-#ifdef MFD_EXEC
-    flags |= MFD_EXEC;
-#endif
-    int fd = ::memfd_create("keel_llvm_bridge_worker", flags);
-    if (fd < 0 && flags != MFD_CLOEXEC && errno == EINVAL)
-        fd = ::memfd_create("keel_llvm_bridge_worker", MFD_CLOEXEC);
-    if (fd < 0 || fd > STDERR_FILENO)
-        return fd;
-    // Spawn redirects standard descriptors before resolving /proc/self/fd.
-    const int moved = ::fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
-    (void)llvm::sys::Process::SafelyCloseFileDescriptor(fd);
-    return moved;
-}
-#endif
 
 Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
                   llvm::ArrayRef<const char*> arguments, Status fallback, Error* error) {
@@ -440,73 +337,14 @@ Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
     const auto diagnostic = files.path("diagnostic");
     const std::optional<llvm::StringRef> redirects[] = {std::nullopt, "", diagnostic};
     std::string launch_error;
-    int result = -1;
-    const auto launch = [&](llvm::StringRef program) {
-        bool launch_failed = false;
-        launch_error.clear();
-        result = llvm::sys::ExecuteAndWait(program, {program, request}, std::nullopt, redirects,
-                                           0, 0, &launch_error, &launch_failed);
-        return !launch_failed;
-    };
-    bool launched = false;
-    const bool no_cache = llvm::sys::Process::GetEnv("KEEL_BRIDGE_WORKER_NO_CACHE") == "1";
-    if (!no_cache) {
-        const auto program = cached_worker();
-        launched = !program.empty() && launch(program);
-    }
-#ifdef __linux__
-    if (const int fd = !launched && !no_cache ? open_worker_image() : -1; fd >= 0) {
-        ObjectOutput image(fd);
-        write_worker_image(image);
-        image.flush();
-        if (!image.has_error())
-            launched = launch("/proc/self/fd/" + std::to_string(fd));
-    }
-#endif
-    if (!launched) {
-        Error disk_error;
-        const auto launch_extracted = [&](const WorkerFiles& executable) -> Status {
-#ifdef _WIN32
-            const auto program = executable.path("worker.exe");
-#else
-            const auto program = executable.path("worker");
-#endif
-            const auto status = write_output_file(program, write_worker_image, &disk_error);
-            if (status != KEEL_LLVM_BRIDGE_OK)
-                return status;
-#ifndef _WIN32
-            if (const auto ec = llvm::sys::fs::setPermissions(program, llvm::sys::fs::owner_read |
-                                                                       llvm::sys::fs::owner_exe))
-                return fail(&disk_error, KEEL_LLVM_BRIDGE_IO_ERROR,
-                            "cannot make LLVM worker executable: " + ec.message());
-#endif
-            return launch(program) ? KEEL_LLVM_BRIDGE_OK :
-                fail(&disk_error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR,
-                     "cannot start LLVM bridge worker: " + launch_error);
-        };
-        Status launch_status;
-#ifndef _WIN32
-        const auto launch_from = [&](llvm::StringRef root) -> Status {
-            WorkerFiles executable;
-            if (const auto ec = executable.create(root))
-                return fail(&disk_error, KEEL_LLVM_BRIDGE_IO_ERROR,
-                            "cannot create LLVM worker executable directory: " + ec.message());
-            return launch_extracted(executable);
-        };
-        // Keep the transport files in TMPDIR. A separate executable directory
-        // allows a fresh exec even when TMPDIR is mounted noexec.
-        if (const char* root = std::getenv("KEEL_LLVM_BRIDGE_EXEC_DIR"); nonempty(root))
-            launch_status = launch_from(root);
-        else
-#endif
-            launch_status = launch_extracted(files);
-#ifndef _WIN32
-        if (launch_status != KEEL_LLVM_BRIDGE_OK)
-            launch_status = launch_from("/tmp");
-#endif
-        if (launch_status != KEEL_LLVM_BRIDGE_OK)
-            return fail(error, launch_status, disk_error.message);
-    }
+    bool launch_failed = false;
+    const auto program = worker_executable();
+    if (program.empty())
+        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "cannot resolve LLVM bridge worker executable");
+    const int result = llvm::sys::ExecuteAndWait(program, {program, worker_command, request},
+                                               std::nullopt, redirects, 0, 0, &launch_error, &launch_failed);
+    if (launch_failed)
+        return fail(error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "cannot start LLVM bridge worker: " + launch_error);
     if (result == 0)
         return KEEL_LLVM_BRIDGE_OK;
 
@@ -536,9 +374,7 @@ Status emit_in_worker(keel_llvm_bridge_cgu& cgu, const char* path, const char* d
                       KEEL_LLVM_BRIDGE_EMIT_FAILED, error);
 }
 
-#else
-
-Status emit_object(keel_llvm_bridge_cgu& cgu, const char* path, const char* dwo_path, Error* error) {
+Status emit_object_direct(keel_llvm_bridge_cgu& cgu, const char* path, const char* dwo_path, Error* error) {
     int fd;
     const auto open_error = llvm::sys::fs::openFileForWrite(path, fd);
     if (open_error)
@@ -573,10 +409,6 @@ Status emit_object(keel_llvm_bridge_cgu& cgu, const char* path, const char* dwo_
         return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, cgu.llvm_error);
     return KEEL_LLVM_BRIDGE_OK;
 }
-
-#endif
-
-#ifndef KEEL_LLVM_BRIDGE_WORKER_MAIN
 
 bool one_of(llvm::StringRef arg, std::initializer_list<llvm::StringRef> options) {
     return llvm::is_contained(options, arg);
@@ -793,11 +625,11 @@ Status emit_module(const keel_llvm_bridge_cgu* cgu, const char* path, Write writ
     return write_output_file(path, [&](llvm::raw_ostream& out) { write(*cgu->module, out); }, error);
 }
 
-#endif
-
 } // namespace
 
-extern "C" Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
+extern "C" {
+
+Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options* options,
                                    keel_llvm_bridge_cgu** out_cgu, Error* error) {
     if (out_cgu)
         *out_cgu = nullptr;
@@ -849,10 +681,6 @@ extern "C" Status keel_llvm_bridge_cgu_create(const keel_llvm_bridge_cgu_options
         return KEEL_LLVM_BRIDGE_OK;
     });
 }
-
-#ifndef KEEL_LLVM_BRIDGE_WORKER_MAIN
-
-extern "C" {
 
 Status keel_llvm_bridge_default_host_triple(char* buf, size_t cap) {
     if (buf && cap)
@@ -1278,8 +1106,6 @@ Status keel_llvm_bridge_link_wasm(const keel_llvm_bridge_link_options* options, 
 
 } // extern "C"
 
-#else
-
 namespace {
 
 auto native_link() {
@@ -1315,7 +1141,7 @@ Status emit_worker_request(llvm::ArrayRef<const char*> args, Error* error) {
     if (!module)
         return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, llvm::toString(module.takeError()));
     cgu->module = std::move(*module);
-    return emit_object(*cgu, args[5], *args[6] ? args[6] : nullptr, error);
+    return emit_object_direct(*cgu, args[5], *args[6] ? args[6] : nullptr, error);
 }
 
 Status handle_worker_request(const char* path, Error* error) {
@@ -1358,19 +1184,24 @@ Status handle_worker_request(const char* path, Error* error) {
 
 } // namespace
 
-int main(int argc, char** argv) {
-    const llvm::InitLLVM init(argc, argv);
+extern "C" int32_t keel_llvm_bridge_worker_entry(const char* request_path) {
     Error error;
     const auto status = call_bridge(&error, [&] {
-        return argc == 2 ? handle_worker_request(argv[1], &error)
-                         : fail(&error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "expected an LLVM worker request path");
+        const char* argv_storage[] = {"kova LLVM bridge worker", request_path, nullptr};
+        const char** argv = argv_storage;
+        int argc = request_path ? 2 : 1;
+        const llvm::InitLLVM init(argc, argv);
+#ifdef _WIN32
+        // InitLLVM recovers the UTF-8 arguments from the Windows command line.
+        if (argc == 3 && llvm::StringRef(argv[1]) == worker_command)
+            request_path = argv[2];
+#endif
+        const auto result = nonempty(request_path) ? handle_worker_request(request_path, &error)
+            : fail(&error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "expected an LLVM worker request path");
+        if (error.message[0])
+            llvm::errs() << error.message;
+        return result;
     });
-    if (status == KEEL_LLVM_BRIDGE_OK)
-        return 0;
-    if (error.message[0])
-        llvm::errs() << error.message;
     // Reserve low exit codes for LLVM/LLD's own fatal failures.
-    return worker_status_base + status;
+    return status == KEEL_LLVM_BRIDGE_OK ? 0 : worker_status_base + status;
 }
-
-#endif // KEEL_LLVM_BRIDGE_WORKER_MAIN
