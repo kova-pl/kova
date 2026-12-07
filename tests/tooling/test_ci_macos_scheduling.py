@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
+import re
+import shlex
 import subprocess
 import sys
+import tempfile
 import unittest
 
 try:
@@ -243,10 +247,163 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertLess(names.index(smoke["name"]), names.index("Configure and build"))
         self.assertEqual(names.count("Run prebuilt compiler smoke suites"), 1)
 
+    def test_macos_runner_allocation_is_one_build_plus_two_shards(self):
+        macos_jobs = {
+            name: job
+            for name, job in self.jobs.items()
+            if job.get("runs-on") == "macos-15"
+        }
+        self.assertEqual(
+            set(macos_jobs), {"macos-arm64-build", "macos-arm64-tests"}
+        )
+        self.assertNotIn("macos-arm64-extras", self.jobs)
+        self.assertNotIn("macos-arm64-extras", self.text)
+
+        build = macos_jobs["macos-arm64-build"]
+        tests = macos_jobs["macos-arm64-tests"]
+        self.assertNotIn("strategy", build)
+        self.assertFalse(tests["strategy"]["fail-fast"])
+        self.assertEqual(tests["strategy"]["matrix"]["shard"], [1, 2])
+
+        allocations = 1 + len(tests["strategy"]["matrix"]["shard"])
+        self.assertEqual(allocations, 3)
+
+    def test_macos_shards_cover_every_ctest_test_exactly_once(self):
+        steps = self.jobs["macos-arm64-tests"]["steps"]
+        test_step = next(
+            step for step in steps
+            if step.get("name") == "Test the public Stage-1 compiler and native libraries"
+        )
+        self.assertNotIn("continue-on-error", test_step)
+        self.assertIn("set -euo pipefail", test_step["run"])
+
+        calls = {
+            shard: self.run_macos_ctest_step(test_step, shard)
+            for shard in (1, 2)
+        }
+        cgu = "^keelc_cgu_codegen_tests$"
+        self.assertEqual(calls[1], [
+            ["--preset", "macos-arm64-release", "-R", cgu],
+            ["--preset", "macos-arm64-release", "-E", cgu, "-I", "1,,2"],
+        ])
+        self.assertEqual(calls[2], [
+            ["--preset", "macos-arm64-release", "-E", cgu, "-I", "2,,2"],
+        ])
+
+        non_cgu = ["alpha", "beta", "gamma", "delta", "epsilon"]
+        for cgu_index in range(len(non_cgu) + 1):
+            tests = (
+                non_cgu[:cgu_index]
+                + ["keelc_cgu_codegen_tests"]
+                + non_cgu[cgu_index:]
+            )
+            selected = []
+            for shard in (1, 2):
+                for command in calls[shard]:
+                    names = self.select_ctest_tests(tests, command)
+                    self.assertTrue(names)
+                    selected.extend(names)
+            self.assertCountEqual(selected, tests)
+
+    def test_macos_extras_are_required_steps_on_second_shard(self):
+        steps = self.jobs["macos-arm64-tests"]["steps"]
+        names = [step.get("name") for step in steps]
+        expected = {
+            "Run discovered pure-Kova test suites":
+                'python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" '
+                "--parallel 4 --timeout 300",
+            "Verify the VS Code LSP stdio client":
+                'node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"',
+        }
+        for name, command in expected.items():
+            with self.subTest(step=name):
+                self.assertEqual(names.count(name), 1)
+                step = steps[names.index(name)]
+                self.assertEqual(step["if"], "matrix.shard == 2")
+                self.assertFalse(step.get("continue-on-error", False))
+                self.assertEqual(step["run"], command)
+
+        self.assertLess(
+            names.index("Test the public Stage-1 compiler and native libraries"),
+            names.index("Run discovered pure-Kova test suites"),
+        )
+        self.assertLess(
+            names.index("Run discovered pure-Kova test suites"),
+            names.index("Verify the VS Code LSP stdio client"),
+        )
+
+    def test_windows_tests_keep_three_shards_and_cgu_isolation(self):
+        job = self.jobs["windows-x64-tests"]
+        self.assertFalse(job["strategy"]["fail-fast"])
+        self.assertEqual(job["strategy"]["matrix"]["shard"], [1, 2, 3])
+        step = next(
+            step for step in job["steps"]
+            if step.get("name") == "Test the public Stage-1 compiler and native libraries"
+        )
+        self.assertEqual(step["env"]["SHARD"], "${{ matrix.shard }}")
+        self.assertNotIn("continue-on-error", step)
+        self.assertIn(
+            'if [[ "$SHARD" == 1 ]]; then\n'
+            '  ctest --preset "$preset" -R "$cgu"\n'
+            'else\n'
+            '  ctest --preset "$preset" -E "$cgu" -I "$((SHARD - 1)),,2"\n'
+            'fi',
+            step["run"],
+        )
+
     def test_macos_required_gate_waits_for_build_job(self):
         gate = self.jobs["macos-arm64"]
-        self.assertIn("macos-arm64-build", gate["needs"])
+        self.assertEqual(gate["needs"], ["macos-arm64-build", "macos-arm64-tests"])
         self.assertEqual(gate.get("name", "macos-arm64"), "macos-arm64")
+
+    @staticmethod
+    def run_macos_ctest_step(step, shard: int):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            log = root / "ctest-calls"
+            ctest = root / "ctest"
+            ctest.write_text(
+                '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$CTEST_LOG"\n',
+                encoding="utf-8",
+            )
+            ctest.chmod(0o755)
+            subprocess.run(
+                ["bash", "-euc", step["run"]],
+                cwd=ROOT,
+                env={
+                    **os.environ,
+                    "BUILD_DIR": "build/macos-arm64-release",
+                    "CTEST_LOG": str(log),
+                    "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                    "SHARD": str(shard),
+                },
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            return [
+                shlex.split(line)
+                for line in log.read_text(encoding="utf-8").splitlines()
+            ]
+
+    @staticmethod
+    def select_ctest_tests(tests, command):
+        include = exclude = None
+        indexes = range(len(tests))
+        if "-R" in command:
+            include = re.compile(command[command.index("-R") + 1])
+        if "-E" in command:
+            exclude = re.compile(command[command.index("-E") + 1])
+        if "-I" in command:
+            start, end, stride = command[command.index("-I") + 1].split(",")
+            stop = len(tests) if not end else int(end)
+            indexes = range(int(start) - 1, stop, int(stride))
+        return {
+            tests[index]
+            for index in indexes
+            if (include is None or include.search(tests[index]))
+            and (exclude is None or not exclude.search(tests[index]))
+        }
 
 
 @unittest.skipIf(yaml is None, "PyYAML is required to validate workflow jobs")
