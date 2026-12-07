@@ -5136,17 +5136,23 @@ fn lil_cgu_open(options: LilBackendOptions, pic: bool, storage: Vec[Bytes]) -> R
     return Ok(LilCgu { handle: handle, error: error, target: LilTarget { kind: target.kind, triple: triple, data_layout: layout } })
 }
 
-fn lil_cgu_load(cgu: LilCgu, ll: String, opt: i64) -> Result[void, String] {
+fn lil_cgu_parse(cgu: LilCgu, ll: String) -> Result[void, String] {
     let ir = Bytes.from_str(ll) catch { return Err("cannot allocate LLVM assembly input") }
     defer ir.destroy()
     let status = unsafe { keel_llvm_bridge_cgu_load_ir(cgu.handle, ir.as_mut_ptr(),
                                                       builtin.lossy_to[usize](ir.len()), cgu.error.as_mut_ptr()) }
-    try lil_bridge_check(status, cgu.error, "load LLVM IR")
-    if opt > 0 || contains(ll, " presplitcoroutine") {
-        let level = if opt >= 4 { 2 } else { opt }
-        let optimized = unsafe { keel_llvm_bridge_cgu_optimize(cgu.handle, builtin.lossy_to[u32](level), cgu.error.as_mut_ptr()) }
-        try lil_bridge_check(optimized, cgu.error, "optimize LLVM IR")
-    }
+    return lil_bridge_check(status, cgu.error, "load LLVM IR")
+}
+
+fn lil_cgu_optimize(cgu: LilCgu, opt: i64) -> Result[void, String] {
+    let level = if opt >= 4 { 2 } else { opt }
+    let status = unsafe { keel_llvm_bridge_cgu_optimize(cgu.handle, builtin.lossy_to[u32](level), cgu.error.as_mut_ptr()) }
+    return lil_bridge_check(status, cgu.error, "optimize LLVM IR")
+}
+
+fn lil_cgu_load(cgu: LilCgu, ll: String, opt: i64) -> Result[void, String] {
+    try lil_cgu_parse(cgu, ll)
+    if opt > 0 || contains(ll, " presplitcoroutine") { try lil_cgu_optimize(cgu, opt) }
     return Ok(void)
 }
 
@@ -5477,11 +5483,34 @@ fn lil_emit_loaded_object(cgu: LilCgu, options: LilBackendOptions,
     return lil_bridge_check(status, cgu.error, "emit LLVM object")
 }
 
-fn lil_emit_object(backend: LilBackend, cgu: LilCgu, ll: String, options: LilBackendOptions,
-                   object: String, storage: Vec[Bytes]) -> Result[void, String] {
+fn lil_parse_object_ir(backend: LilBackend, cgu: LilCgu, opt: i64, lower: fn() -> Result[String, String]) -> Result[bool, String] {
+    let ll = try lower()
     let start = lil_now()
     defer lil_tick(backend, 2, start)
-    try lil_cgu_load(cgu, ll, options.opt_level)
+    try lil_cgu_parse(cgu, ll)
+    return Ok(opt > 0 || contains(ll, " presplitcoroutine"))
+}
+
+fn lil_emit_object(backend: LilBackend, cgu: LilCgu, options: LilBackendOptions,
+                   object: String, storage: Vec[Bytes], lower: fn() -> Result[String, String]) -> Result[void, String] {
+    // LLVM owns its parsed module before optimization or object emission begins.
+    let scratch = ArenaMgr.create(9223372036854775807)
+    let loaded: Result[bool, Result[Bytes, BytesErr]] = with (mem: scratch) {
+        match lil_parse_object_ir(backend, cgu, options.opt_level, lower) {
+            Ok(optimize) => Ok(optimize),
+            Err(message) => Err(Bytes.owned_from_str(message)),
+        }
+    }
+    scratch.destroy()
+    let optimize = loaded catch error {
+        let copy = error catch { return Err("cannot retain CGU codegen error") }
+        defer copy.destroy()
+        let message = copy.to_str() catch { return Err("cannot read CGU codegen error") }
+        return Err(message)
+    }
+    let start = lil_now()
+    defer lil_tick(backend, 2, start)
+    if optimize { try lil_cgu_optimize(cgu, options.opt_level) }
     return lil_emit_loaded_object(cgu, options, object, storage)
 }
 
@@ -5546,19 +5575,12 @@ fn lil_auto_cgus(parsed: LkpModule) -> i64 {
     return 1
 }
 
-fn lil_load_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
-                  parsed: LkpModule, options: LilBackendOptions, kind: u32,
-                  target: LilTarget, cgu: LilCgu) -> Result[void, String] {
+fn lil_lower_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
+                   parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget) -> Result[String, String] {
     let start = lil_now()
+    defer lil_tick(backend, 1, start)
     let lowering = lil_lower_options(options, target, selection.defines_vtables && (kind == 1 || kind == 3))
-    let ll = lil_run_lower(nodes, lowering, Some(parsed), Some(selection), kind == 2) catch message {
-        lil_tick(backend, 1, start)
-        return Err(message)
-    }
-    lil_tick(backend, 1, start)
-    let load_start = lil_now()
-    defer lil_tick(backend, 2, load_start)
-    return lil_cgu_load(cgu, ll, options.opt_level)
+    return lil_run_lower(nodes, lowering, Some(parsed), Some(selection), kind == 2)
 }
 
 fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
@@ -5568,26 +5590,9 @@ fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, kind <= 2, storage)
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
-    // Once LLVM owns the parsed module, release the lowering tables and IR
-    // text before the object-emission worker loads its own copy of the module.
-    let scratch = ArenaMgr.create(9223372036854775807)
-    let no_error: Option[Result[Bytes, BytesErr]] = None
-    let loaded = with (mem: scratch) {
-        match lil_load_shard(backend, selection, nodes, parsed, options, kind, target, cgu) {
-            Ok(_) => no_error,
-            Err(message) => Some(Bytes.owned_from_str(message)),
-        }
-    }
-    scratch.destroy()
-    if let Some(error) = loaded {
-        let copy = error catch { return Err("cannot retain CGU codegen error") }
-        defer copy.destroy()
-        let message = copy.to_str() catch { return Err("cannot read CGU codegen error") }
-        return Err(message)
-    }
-    let start = lil_now()
-    defer lil_tick(backend, 2, start)
-    return lil_emit_loaded_object(cgu, options, object, storage)
+    return lil_emit_object(backend, cgu, options, object, storage, || {
+        return lil_lower_shard(backend, selection, nodes, parsed, options, kind, target)
+    })
 }
 
 struct LilShardObject { path: String, hit: bool }
@@ -5756,9 +5761,6 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     let mut lowering = lil_lower_options(options, cgu.target, kind == 1 || kind == 3)
     // A single COFF executable object can discard unused private definitions.
     lowering.coff_executable = kind == 1 && options.opt_level == 0 && contains(cgu.target.triple, "-windows-")
-    let ll = lil_prepare(backend, parsed, kir, lowering, kind == 2) catch message {
-        return lil_backend_status(3, message)
-    }
     let scratch = if options.keep_object != "" || (options.retain_debug_object && options.opt_level == 0) { "" }
                   else { unsafe { keel_make_temp_dir("keel-lil-") } }
     let object = if options.keep_object != "" { options.keep_object }
@@ -5773,7 +5775,9 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     }
     if object == options.split_dwarf_output { return lil_backend_status(1, "object and split DWARF outputs must be distinct") }
 
-    lil_emit_object(backend, cgu, ll, options, object, storage) catch message {
+    lil_emit_object(backend, cgu, options, object, storage, || {
+        return lil_prepare(backend, parsed, kir, lowering, kind == 2)
+    }) catch message {
         return lil_backend_status(3, message)
     }
 
