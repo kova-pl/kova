@@ -9614,7 +9614,6 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
             if (!library.empty()) extra_libs.push_back(std::move(library));
         }
     }
-
     const bool keep_object = keep_obj_path && *keep_obj_path;
     CodegenOptions opts;
     opts.opt_level = static_cast<int>(opt_level);
@@ -9625,6 +9624,8 @@ static int64_t link_kir_impl(const char* kir_text, const char* out_exe_path,
     opts.release_symbols = release_symbols;
     const bool wasm = normalized_target(target_triple).isWasm();
     if (wasm && !shared_library) append_wasm_runtime_libraries(target_triple, extra_libs);
+    if (link_self_backend && !shared_library && !archive && normalized_target(target_triple).isOSWindows())
+        extra_libs.emplace_back("/stack:16777216"); // Reserve room for the O0 frontend's nested parser frames.
     const auto link = [&](const std::vector<std::string>& objects) {
         const int64_t start = monotonic_now_ns();
         auto members = archive ? objects : std::vector<std::string>{};

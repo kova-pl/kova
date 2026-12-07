@@ -1142,7 +1142,8 @@ def run(*args, timeout=60):
 def check_diagnostic(executable, source):
     for mode in ("--format=json", "--emit-sema-json"):
         result = run(executable, "check", source, mode)
-        assert result.returncode == 1, (executable, mode, result.stdout, result.stderr)
+        assert result.returncode == 1, (
+            executable, mode, f"{result.returncode:#x}", result.stdout, result.stderr)
         diagnostics = json.loads(result.stdout)["diagnostics"]
         assert diagnostics and all(d["code"] and d["message"] for d in diagnostics), (executable, diagnostics)
         diagnostic, = diagnostics
