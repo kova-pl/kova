@@ -785,7 +785,7 @@ def _cas_references(inventory: CasInventory) -> tuple[dict[str, set[str]], dict[
 
 def _cas_reclaimable_set(inventory: CasInventory) -> set[str]:
     """Return action roots that are pinned by a live lease or shared leaf."""
-    roots, blobs = _cas_references(inventory)
+    roots = _cas_references(inventory)[0]
     owners = _cas_lease_owners(inventory)
     protected_blobs: set[str] = set()
     protected_actions: set[str] = set(owners)
@@ -796,38 +796,31 @@ def _cas_reclaimable_set(inventory: CasInventory) -> set[str]:
             continue
         if any(digest in protected_blobs for digest in digests):
             protected_actions.add(action_key)
-    _ = blobs
     return protected_actions
 
 
 def _cas_pin_entries(inventory: CasInventory) -> None:
-    roots, blobs = _cas_references(inventory)
+    roots = _cas_references(inventory)[0]
     protected_actions = _cas_reclaimable_set(inventory)
     protected_blobs: set[str] = set()
     for action_key in protected_actions:
         protected_blobs.update(roots.get(action_key, set()))
+    owners = _cas_leaf_owners(inventory)
     for entry in inventory.entries:
         entry.pinned = False
         entry.pin_reason = ""
-        if entry.category == "index_journal":
+        if entry.category == "index_journal" or entry.category == "prefetch_unpack":
             entry.pinned = True
-            entry.pin_reason = "visible_ac_root"
-            continue
-        if entry.category == "prefetch_unpack":
-            entry.pinned = True
-            entry.pin_reason = "active_worktree_lease"
-            continue
-        if entry.action_key in protected_actions:
-            entry.pinned = True
-            entry.pin_reason = "visible_ac_root"
+            entry.pin_reason = "visible_ac_root" if entry.category == "index_journal" else "active_worktree_lease"
             continue
         name = entry.path.name
+        if SHA256_RE.fullmatch(name) and len(owners.get(name, ())) > 1:
+            entry.pinned = True
+            entry.pin_reason = "visible_ac_root"
+            continue
         if SHA256_RE.fullmatch(name) and name in protected_blobs:
             entry.pinned = True
             entry.pin_reason = "active_worktree_lease"
-        if name in blobs and blobs[name].pinned:
-            entry.pinned = True
-            entry.pin_reason = blobs[name].pin_reason
 
 
 def _cas_lease_owners(inventory: CasInventory) -> dict[str, str]:
@@ -837,37 +830,14 @@ def _cas_lease_owners(inventory: CasInventory) -> dict[str, str]:
     return owners
 
 
-def _cas_pin_roots(inventory: CasInventory) -> dict[str, set[str]]:
-    roots, blobs = _cas_references(inventory)
-    owners = _cas_lease_owners(inventory)
-    protected_actions: set[str] = set(owners)
-    protected_blobs: set[str] = set()
-    lease_roots: dict[str, set[str]] = {}
-    for action_key in protected_actions:
-        digests = roots.get(action_key, set())
-        lease_roots[action_key] = digests
+def _cas_leaf_owners(inventory: CasInventory) -> dict[str, set[str]]:
+    """Return all action roots that reference each CAS leaf digest."""
+    roots = _cas_references(inventory)[0]
+    owners: dict[str, set[str]] = {}
+    for action_key, digests in roots.items():
         for digest in digests:
-            protected_blobs.add(digest)
-            if digest in blobs:
-                blobs[digest].pinned = True
-                blobs[digest].pin_reason = "active_worktree_lease"
-    for action_key in roots:
-        if action_key in protected_actions:
-            continue
-        if any(digest in protected_blobs for digest in roots[action_key]):
-            lease_roots[action_key] = roots[action_key]
-    for entry in inventory.entries:
-        digests = roots.get(entry.action_key or "", set())
-        if entry.action_key in lease_roots or any(digest in protected_blobs for digest in digests):
-            entry.pinned = True
-            entry.pin_reason = "active_worktree_lease"
-        if entry.category == "index_journal":
-            entry.pinned = True
-            entry.pin_reason = "visible_ac_root"
-        if entry.category == "prefetch_unpack":
-            entry.pinned = True
-            entry.pin_reason = "active_worktree_lease"
-    return roots
+            owners.setdefault(digest, set()).add(action_key)
+    return owners
 
 
 def cas_quota_report(inventory: CasInventory) -> dict:
@@ -923,10 +893,11 @@ def cas_gc_plan(inventory: CasInventory, max_mib: int) -> dict:
     report = cas_quota_report(inventory)
     budget = max_mib * 1024 * 1024
     roots = _cas_references(inventory)[0]
-    pinned_actions = _cas_reclaimable_set(inventory)
     selected: list[CasEntry] = []
     remaining = report["physical_dedup_bytes"]
     seen: set[tuple[int, int]] = set()
+    owners = _cas_leaf_owners(inventory)
+    protected_actions = _cas_reclaimable_set(inventory)
     candidates = sorted(
         (entry for entry in inventory.entries if not entry.pinned),
         key=lambda entry: (entry.last_access, entry.category, entry.path.as_posix()),
@@ -934,6 +905,11 @@ def cas_gc_plan(inventory: CasInventory, max_mib: int) -> dict:
     for entry in candidates:
         if remaining <= budget:
             break
+        if any(
+            entry.path.name in roots.get(action_key, set()) and action_key not in protected_actions
+            for action_key in roots
+        ) and len(owners.get(entry.path.name, ())) > 1:
+            continue
         if entry.dedup_key is not None and entry.dedup_key in seen:
             continue
         if entry.dedup_key is not None:

@@ -852,6 +852,25 @@ class CacheGcTests(Fixture):
         }.issubset(categories))
         self.assertEqual(quota["active_lease_count"], 0)
 
+    def test_shared_blob_referenced_by_two_actions_is_not_evicted(self):
+        cas = self.cache / "cas"
+        blob_key = "1" * 64
+        blob = cas / "cas" / blob_key[:2] / blob_key
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"x" * (1024 * 1024))
+        os.utime(blob, (1, 1))
+        for key in ("2" * 64, "3" * 64):
+            action = cas / "ac" / key[:2] / key
+            action.parent.mkdir(parents=True, exist_ok=True)
+            action.write_text(
+                f"keel.action.v2\n-\t-\n{blob_key}\tartifact\t1048576\n", encoding="utf-8"
+            )
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertTrue(blob.exists(), "a shared leaf is never reclaimed under another root")
+        self.assertEqual(document["status"], "budget_exceeded_pinned")
+
     def test_cache_gc_recovers_stale_lock_and_crashed_leader_temp(self):
         cas = self.cache / "cas"
         lock = cas / "locks" / ("e" * 2) / ("e" * 64 + ".lock")
