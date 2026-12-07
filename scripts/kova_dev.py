@@ -288,7 +288,7 @@ def slot_has_artifacts(path: Path) -> bool:
 
 
 def slot_usable(path: Path, layer: str, target: str) -> bool:
-    if slot_metadata(path) is None or not slot_has_artifacts(path):
+    if not slot_has_artifacts(path):
         return False
     if layer == "compiler":
         names = compiler_names(target)
@@ -296,7 +296,11 @@ def slot_usable(path: Path, layer: str, target: str) -> bool:
     if layer == "runtime":
         return any((path / name).is_file() for name in runtime_archive_names(target))
     if layer == "native_sdk":
-        return any(path.rglob(bridge_library_name(target)))
+        return (
+            any(path.rglob(bridge_library_name(target)))
+            and (path / "keel_backend_libs.rsp").is_file()
+            and (path / "manifest.json").is_file()
+        )
     raise DevCacheError(f"unknown cache layer: {layer}")
 
 
@@ -314,9 +318,12 @@ def find_slot(
 ) -> Path | None:
     key = slot_key(key, preset)
     path = slot_path(cache_dir, layer, key)
-    if slot_matches(path, layer, key) and slot_usable(path, layer, target):
-        return path
-    return None
+    if not slot_usable(path, layer, target):
+        return None
+    metadata = slot_metadata(path)
+    if metadata is not None and not slot_matches(path, layer, key):
+        return None
+    return path
 
 
 def slot_records(path: Path) -> list[dict]:
@@ -855,7 +862,9 @@ def compiler_version(compiler: Path) -> tuple[bool, str]:
 
 
 def compiler_slot_binary(slot: Path, target: str) -> Path:
-    return slot / compiler_names(target)["keelc"]
+    names = compiler_names(target)
+    cached = slot / names["keelc"]
+    return cached if cached.is_file() else slot / names["stage1"]
 
 
 def native_slot_bridge(slot: Path, target: str) -> Path | None:

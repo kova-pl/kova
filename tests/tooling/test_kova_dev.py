@@ -286,6 +286,68 @@ class Stage0Tests(Fixture):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["stage0"]["state"], "MISS")
 
+    def test_manually_seeded_slot_without_metadata_is_a_hit(self):
+        keys = {
+            layer: json.loads(self.cli("status", "--json").stdout)["keys"][key]
+            for layer, key in (
+                ("compiler", "compiler_cache_key"),
+                ("runtime", "runtime_cache_key"),
+                ("native_sdk", "native_bridge_key"),
+            )
+        }
+        suffix = ".exe" if os.name == "nt" else ""
+        prefix = "" if os.name == "nt" else "lib"
+        library = ".lib" if os.name == "nt" else ".a"
+        compiler = self.cache / "compiler" / keys["compiler"]
+        (compiler / "stage1-bin").mkdir(parents=True)
+        (compiler / f"stage1-bin/keelc{suffix}").write_text(
+            "#!" + sys.executable + "\nprint('seed')\n"
+        )
+        (compiler / f"stage1-bin/keelc{suffix}").chmod(0o755)
+        shutil.copyfile(
+            compiler / f"stage1-bin/keelc{suffix}", compiler / f"keelc{suffix}"
+        )
+        (compiler / f"keelc{suffix}").chmod(0o755)
+        runtime = self.cache / "runtime" / keys["runtime"]
+        runtime.mkdir(parents=True)
+        (runtime / f"{prefix}keel_rt{library}").write_bytes(b"!<arch>\n")
+        native = self.cache / "native_sdk" / keys["native_sdk"]
+        (native / "lib").mkdir(parents=True)
+        (native / "lib" / f"{prefix}keel_llvm_bridge{library}").write_bytes(b"!<arch>\n")
+        (native / "keel_backend_libs.rsp").write_text("-lm\n")
+        (native / "manifest.json").write_text('{"files": []}\n')
+        document = json.loads(self.cli("status", "--json").stdout)
+        self.assertEqual(document["compiler"]["state"], "HIT")
+        self.assertEqual(document["runtime"]["state"], "HIT")
+        self.assertEqual(document["native_sdk"]["state"], "HIT")
+
+    def test_manually_seeded_pair_restores_without_cmake(self):
+        status = json.loads(self.cli("status", "--json").stdout)
+        suffix = ".exe" if os.name == "nt" else ""
+        prefix = "" if os.name == "nt" else "lib"
+        library = ".lib" if os.name == "nt" else ".a"
+        compiler = self.cache / "compiler" / status["keys"]["compiler_cache_key"]
+        (compiler / "stage1-bin").mkdir(parents=True)
+        script = "#!" + sys.executable + "\nprint('Kova seeded')\n"
+        for relative in (f"stage1-bin/keelc{suffix}", f"keelc{suffix}",
+                         f"kova{suffix}", f"keelc-stage1{suffix}"):
+            path = compiler / relative
+            path.write_text(script)
+            path.chmod(0o755)
+        (compiler / "keel_backend_libs.rsp").write_text("-lm\n")
+        runtime = self.cache / "runtime" / status["keys"]["runtime_cache_key"]
+        runtime.mkdir(parents=True)
+        for unit in ("keel_rt", "keel_rt_sys", "keel_rt_compact",
+                     "keel_crypto_rt", "keel_rt_obs_stub"):
+            (runtime / f"{prefix}{unit}{library}").write_bytes(b"!<arch>\n")
+        self.clear_log()
+        result = self.cli("build", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), [], "seeded slots must not invoke cmake")
+        summary = json.loads(result.stdout)
+        self.assertTrue(summary["fast"])
+        self.assertLess(summary["wall_ms"], 1000)
+
 
 class StatusTests(Fixture):
     def test_status_json_reports_misses_then_hits(self):

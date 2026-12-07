@@ -102,9 +102,13 @@ python3 scripts/kova_dev.py clean
 # Keep two.
 python3 scripts/kova_dev.py clean --keep 2
 
-# Remove the entire local dev cache, including Stage-0 and the CAS.
+# Remove the local dev-cache (Stage-0 plus layer slots).
 python3 scripts/kova_dev.py clean --all
 ```
+
+`clean --all` leaves a shared CAS outside the dev-cache directory intact. Use
+`KEEL_GLOBAL_CACHE_DIR` pointing inside `--cache-dir` (or remove that path
+yourself) when the CAS should be cleared too.
 
 Stage-0 downloads are verified against the SHA-256 in `bootstrap.lock` before
 extraction and are unpacked through a temporary directory plus an atomic
