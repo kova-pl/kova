@@ -1,0 +1,185 @@
+// Native compatibility APIs for chunk pools and checked arena borrows.
+package rt.mem.legacy
+
+const LEASED: u32 = 0
+const CACHED: u32 = 1
+const FROZEN: u32 = 2
+const FROZEN_RETURNED: u32 = 3
+const SHARED_BUSY: i32 = 3
+const CHUNK_ALIGNMENT: usize = 65536
+const ARENA_ALIGNMENT: usize = 64
+
+// Layouts match rt_alloc.h, rt_mem.h and the native records in rt_mem_internal.h.
+@repr(.c)
+pub struct ManagedRef {
+    pub payload: usize,
+    pub generation: u64,
+}
+
+@repr(.c)
+pub struct ChunkPool {
+    free_chunks: [64]usize,
+    free_count: usize,
+    frozen_chunks: [64]usize,
+    frozen_count: usize,
+    total_allocated: u64,
+    total_reused: u64,
+    total_frozen: u64,
+    owned_chunks: usize,
+    checked_out: usize,
+    lazy_reclaims: u64,
+    closed: bool,
+}
+
+// Read only fields covered by the chunk gate and the admitted arena binding.
+const CHUNK_POOL_OFFSET: usize = 16
+const CHUNK_STATE_OFFSET: usize = 24
+const POOL_NEXT_OFFSET: usize = 48
+const LEASE_OFFSET: usize = 88
+const BORROW_SLOTS_OFFSET: usize = 104
+const ACTIVE_BORROWS_OFFSET: usize = 32
+const ISLAND_FLAGS_OFFSET: usize = 40
+
+extern "C" fn memset(address: usize, fill: i32, size: usize) -> usize
+extern "C" fn calloc(count: usize, size: usize) -> usize
+extern "C" fn keel_mem_lock_chunks()
+extern "C" fn keel_mem_unlock_chunks()
+extern "C" fn keel_mem_find_chunk(base: usize) -> usize
+extern "C" fn keel_mem_acquire_chunk(pool: *mut ChunkPool) -> usize
+extern "C" fn keel_mem_release_chunk(entry: usize, reclaim: bool)
+extern "C" fn keel_mem_delete_chunk(entry: usize)
+extern "C" fn keel_mem_detach_chunk(entry: usize)
+extern "C" fn keel_mem_admit_legacy_ref(entry: usize, payload: usize, generation: u64,
+                                       check_generation: bool, ending: bool) -> i32
+extern "C" fn keel_mem_leave_arena(lease: usize, state: i32)
+extern "C" fn keel_mem_adjust_arena_borrows(entry: usize, delta: i32, state: i32)
+
+fn load_word(address: usize) -> usize {
+    return unsafe { ptr_load[usize](builtin.lossy_to[i64](address), 0) }
+}
+
+fn chunk_state(entry: usize) -> u32 {
+    return unsafe { ptr_load[u32](builtin.lossy_to[i64](entry + CHUNK_STATE_OFFSET), 0) }
+}
+
+pub fn chunk_pool_init(pool: *mut ChunkPool) {
+    let _ = unsafe { memset(builtin.addr(pool), 0, sizeof[ChunkPool]() as usize) }
+}
+
+pub fn chunk_pool_acquire(pool: *mut ChunkPool) -> usize {
+    if builtin.addr(pool) == 0 { return 0 }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let entry = unsafe { keel_mem_acquire_chunk(pool) }
+    return if entry == 0 { 0 } else { load_word(entry) }
+}
+
+pub fn chunk_pool_release(pool: *mut ChunkPool, base: usize, reclaim: bool) {
+    if builtin.addr(pool) == 0 || base == 0 { return }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let entry = unsafe { keel_mem_find_chunk(base) }
+    if entry != 0 {
+        let state = chunk_state(entry)
+        if load_word(entry + CHUNK_POOL_OFFSET) == builtin.addr(pool) && (state == LEASED || state == FROZEN) {
+            unsafe { keel_mem_release_chunk(entry, reclaim) }
+        }
+    }
+}
+
+pub fn chunk_pool_is_frozen(pool: *const ChunkPool, base: usize) -> bool {
+    if builtin.addr(pool) == 0 || base == 0 { return false }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let entry = unsafe { keel_mem_find_chunk(base) }
+    if entry == 0 { return false }
+    let state = chunk_state(entry)
+    return load_word(entry + CHUNK_POOL_OFFSET) == builtin.addr(pool) &&
+        (state == FROZEN || state == FROZEN_RETURNED)
+}
+
+pub fn chunk_pool_destroy(pool: *mut ChunkPool) {
+    if builtin.addr(pool) == 0 { return }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let mut snapshot = unsafe { *pool }
+    snapshot.closed = true
+    unsafe { *pool = snapshot }
+    let mut entry = snapshot.owned_chunks
+    while entry != 0 {
+        let next = load_word(entry + POOL_NEXT_OFFSET)
+        let state = chunk_state(entry)
+        if state == CACHED || state == FROZEN_RETURNED {
+            unsafe { keel_mem_delete_chunk(entry) }
+        } else if state == FROZEN {
+            // A native I/O owner may still access this address indefinitely.
+            snapshot = unsafe { *pool }
+            snapshot.checked_out -= 1
+            unsafe {
+                *pool = snapshot
+                keel_mem_detach_chunk(entry)
+            }
+        }
+        entry = next
+    }
+    snapshot = unsafe { *pool }
+    snapshot.free_chunks = [0; 64]
+    snapshot.frozen_chunks = [0; 64]
+    snapshot.free_count = 0
+    snapshot.frozen_count = 0
+    unsafe { *pool = snapshot }
+}
+
+pub fn chunk_validate(value: ManagedRef) -> bool {
+    if value.payload == 0 { return false }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let entry = unsafe { keel_mem_find_chunk(value.payload & ~(CHUNK_ALIGNMENT - 1)) }
+    let state = unsafe { keel_mem_admit_legacy_ref(entry, value.payload, value.generation, true, false) }
+    if state < 0 { return false }
+    unsafe { keel_mem_leave_arena(load_word(entry + LEASE_OFFSET), state) }
+    return true
+}
+
+pub fn adjust_borrow(value: ManagedRef, check_generation: bool, write: bool, ending: bool) -> bool {
+    if value.payload == 0 { return false }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let base = value.payload & ~(CHUNK_ALIGNMENT - 1)
+    let entry = unsafe { keel_mem_find_chunk(base) }
+    let state = unsafe { keel_mem_admit_legacy_ref(entry, value.payload, value.generation, check_generation, ending) }
+    if state < 0 { return false }
+    let lease = load_word(entry + LEASE_OFFSET)
+    defer { if state == SHARED_BUSY { unsafe { keel_mem_leave_arena(lease, state) } } }
+
+    if load_word(base + ISLAND_FLAGS_OFFSET) != 0 { return false }
+    let slots_field = entry + BORROW_SLOTS_OFFSET
+    let mut slots = load_word(slots_field)
+    if slots == 0 {
+        if ending { return false }
+        slots = unsafe { calloc(CHUNK_ALIGNMENT / ARENA_ALIGNMENT, 1) }
+        if slots == 0 { return false }
+        unsafe { ptr_store[usize](builtin.lossy_to[i64](slots_field), 0, slots) }
+    }
+
+    let index = ((value.payload - base) / ARENA_ALIGNMENT) as i64
+    let address = builtin.lossy_to[i64](slots)
+    let count = unsafe { ptr_load[i8](address, index) }
+    let delta: i8 = if ending { -1 } else { 1 }
+    let mut updated: i8 = 0
+    if write {
+        if count != (if ending { -1 as i8 } else { 0 as i8 }) { return false }
+        updated = if ending { 0 } else { -1 }
+    } else {
+        if count < 0 || (ending && count == 0) || (!ending && count == 127) { return false }
+        updated = count + delta
+    }
+    unsafe {
+        ptr_store[i8](address, index, updated)
+        let active_field = builtin.lossy_to[i64](base + ACTIVE_BORROWS_OFFSET)
+        let active = ptr_load[i32](active_field, 0)
+        ptr_store[i32](active_field, 0, active + delta as i32)
+        keel_mem_adjust_arena_borrows(entry, delta as i32, state)
+    }
+    return true
+}
