@@ -413,7 +413,7 @@ keel_wait_outcome_t keel_sync_interrupted(const sync_limits_t* limits, size_t* a
     return outcome;
 }
 
-keel_wait_outcome_t keel_sync_try_apply(sync_waiter_t* waiter, size_t* arm) {
+static keel_wait_outcome_t sync_try_apply(sync_waiter_t* waiter, size_t* arm) {
     keel_wait_outcome_t outcome = KEEL_WAIT_COMPLETED;
     if (!waiter->apply(waiter, &outcome)) return KEEL_WAIT_PENDING;
     *arm = waiter->arm;
@@ -424,7 +424,7 @@ keel_wait_outcome_t keel_sync_try_apply(sync_waiter_t* waiter, size_t* arm) {
 keel_wait_outcome_t keel_sync_try_commit(sync_waiter_t* waiter,
                                           const sync_limits_t* limits, size_t* arm) {
     keel_wait_outcome_t outcome = keel_sync_interrupted(limits, arm);
-    return outcome == KEEL_WAIT_PENDING ? keel_sync_try_apply(waiter, arm) : outcome;
+    return outcome == KEEL_WAIT_PENDING ? sync_try_apply(waiter, arm) : outcome;
 }
 
 static keel_wait_outcome_t sync_probe(sync_waiter_t* waiter,
@@ -468,7 +468,7 @@ static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool* retire
     keel_wait_outcome_t outcome = keel_sync_interrupted(sync_op_limits(op), &arm);
     keel_wait_gate_lock(&op->gate);
     if (op->outcome == KEEL_WAIT_PENDING) {
-        if (outcome == KEEL_WAIT_PENDING) outcome = keel_sync_try_apply(waiter, &arm);
+        if (outcome == KEEL_WAIT_PENDING) outcome = sync_try_apply(waiter, &arm);
         if (outcome != KEEL_WAIT_PENDING) {
             notification = keel_wait_op_claim_locked(op, outcome, arm, 0);
         }

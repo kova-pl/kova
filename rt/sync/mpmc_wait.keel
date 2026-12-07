@@ -2,7 +2,7 @@
 package rt.sync.mpmc_wait
 
 import rt.atomic.{atomic_load_u64}
-import rt.sync.mpmc.{mpmc_ring, mpmc_closed, mpmc_ring_count, mpmc_publish}
+import rt.sync.mpmc.{mpmc_ring, mpmc_closed, mpmc_ring_count, mpmc_publish, mpmc_apply}
 
 const PENDING: i32 = 0
 const READY: i32 = 1
@@ -31,7 +31,6 @@ extern "C" fn keel_sync_channel_pair(waiter: usize, peer: usize, limits: usize,
                                      wakes: usize, out: usize, value: i64) -> bool
 extern "C" fn keel_sync_channel_direct_commit(ch: usize, waiter: usize, value: i64, wake: usize) -> i32
 extern "C" fn keel_sync_interrupted(limits: usize, winner: usize) -> i32
-extern "C" fn keel_sync_try_apply(waiter: usize, winner: usize) -> i32
 extern "C" fn keel_sync_try_commit(waiter: usize, limits: usize, winner: usize) -> i32
 extern "C" fn keel_carrier_wait_queue_push(queue: usize, node: usize)
 
@@ -165,12 +164,9 @@ pub fn mpmc_probe(waiter: usize, limits: usize, winner: usize, probe_op: usize, 
         if ring.capacity != 0 && !ring.permits {
             let interruption = keel_sync_interrupted(limits, winner)
             if interruption != PENDING { return interruption }
-            let mut outcome = READY
-            if actor.send && try_direct(ch, actor.value, wakes) {
-                set_channel_winner(winner, waiter)
-            } else {
-                outcome = keel_sync_try_apply(waiter, winner)
-            }
+            let outcome = if actor.send && try_direct(ch, actor.value, wakes) { READY }
+                else { mpmc_apply(ch, actor.send, actor.reserve, actor.value, actor.out, 0) }
+            if outcome != PENDING { set_channel_winner(winner, waiter) }
             if outcome == READY { mpmc_notify(ch, actor.send) }
             return outcome
         }
