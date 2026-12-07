@@ -11,6 +11,50 @@
 #include <malloc.h>
 #endif
 
+#if defined(_MSC_VER)
+/* LLD/COFF resolves externals in extracted archive members before /OPT:REF.
+ * The cold seed never calls these leaf APIs. Normal links resolve their
+ * strong definitions from kova_rt_core, as with the vthread entry fallback. */
+_Noreturn void keel_sync_kova_archive_required(void) {
+    keel_rt_fatal_trap("native sync operation requires libkova_rt_core.a");
+}
+#define KEEL_SYNC_COFF_FALLBACK(name) \
+    __pragma(comment(linker, "/alternatename:" #name "=keel_sync_kova_archive_required"))
+KEEL_SYNC_COFF_FALLBACK(keel_comutex_init)
+KEEL_SYNC_COFF_FALLBACK(keel_comutex_lock)
+KEEL_SYNC_COFF_FALLBACK(keel_comutex_unlock)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_close)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_create)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_create_with_permits)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_finish_permit)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_recv_wait)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_reserve_wait)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_send_wait)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_try_recv)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_try_recv_status)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_try_send_status)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_wait_op_arm_recv)
+KEEL_SYNC_COFF_FALLBACK(keel_mpmc_chan_wait_op_arm_send)
+KEEL_SYNC_COFF_FALLBACK(keel_select_wait)
+KEEL_SYNC_COFF_FALLBACK(keel_semaphore_acquire_wait)
+KEEL_SYNC_COFF_FALLBACK(keel_semaphore_init)
+KEEL_SYNC_COFF_FALLBACK(keel_semaphore_release)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_channel_apply)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_channel_probe)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_channel_pump)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_channel_register)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_flight_apply)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_flight_publish)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_once_elect)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_once_map_enter)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_once_map_leave)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_once_publish)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_ring_claim_direct)
+KEEL_SYNC_COFF_FALLBACK(keel_sync_shared_acquire)
+KEEL_SYNC_COFF_FALLBACK(keel_wait_queue_push)
+#undef KEEL_SYNC_COFF_FALLBACK
+#endif
+
 void keel_sync_queue_unlink(keel_wait_queue_t* q, keel_wait_node_t* node,
                               keel_wait_node_t* prev) {
     if (prev) prev->next = node->next;
