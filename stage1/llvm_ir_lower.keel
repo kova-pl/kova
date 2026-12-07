@@ -1312,12 +1312,17 @@ fn lil_c_type(m: LilLowerer, ty: String) -> Result[String, String] {
         if info.kind != "STRUCT_C" { return Err("foreign record lacks repr(c): " + ty) }
         return lil_type(m, ty)
     }
-    if ty == "$lil.path_view" { return Ok("{ ptr, " + lil_word_type(m) + " }") }
+    if ty == "$lil.path_view" && lil_indirect_path_view(m) { return Ok("ptr") }
     if str_starts_with(ty, "enum:") || str_starts_with(ty, "res:") || str_starts_with(ty, "opt:") ||
        str_starts_with(ty, "slice:") || str_starts_with(ty, "closure:") {
         return Err("foreign aggregate ABI requires an adapter for " + ty)
     }
     return lil_type(m, ty)
+}
+
+fn lil_indirect_path_view(m: LilLowerer) -> bool {
+    let triple = m.options.target.triple
+    return str_starts_with(triple, "x86_64-") && contains(triple, "-windows-")
 }
 
 fn lil_c_attr(m: LilLowerer, ty: String) -> String {
@@ -1393,7 +1398,14 @@ fn lil_foreign_argument(b: LilBody, f: LilFunction, index: i64, value: LilValue)
         let address = try lil_string_view(b, text)
         let length = try lil_extract(b, value, "usize", "1")
         let partial = try lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" }, address, "0")
-        return lil_insert(b, partial, length, "1")
+        let span = try lil_insert(b, partial, length, "1")
+        if lil_indirect_path_view(b.module) {
+            // Win64 passes the C path span through a caller-owned, aligned slot.
+            let slot = lil_raw_alloca(b, try lil_type(b.module, ty), 16)
+            try lil_store(b, LilPlace { ty: ty, ptr: slot, alignment: 16 }, span)
+            return Ok(LilValue { ty: "ptr:void", ir: slot })
+        }
+        return Ok(span)
     }
     return lil_cast(b, value, ty)
 }

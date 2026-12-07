@@ -213,6 +213,21 @@ fn main() -> i64 { return sum_bytes("abc") }
         for fragment in ("@keel_str_byte_len", "memory(argmem: read)", "nounwind", "willreturn"):
             self.assertIn(fragment, ir)
 
+    def test_win64_scoped_read_passes_the_path_view_indirectly(self):
+        source = self.write("scoped_read.keel", """struct FsPathView { text: String, len: usize }
+extern "C" fn keel_osfs_read_at(fs: i64, path: FsPathView, offset: u64,
+    data: *mut u8, len: usize, count: *mut usize) -> i32
+
+fn read(fs: i64, data: *mut u8, count: *mut usize) -> i32 {
+    let path = FsPathView { text: "fixture", len: 7 }
+    return unsafe { keel_osfs_read_at(fs, path, 0, data, 8, count) }
+}
+""")
+        ir = self.check("check", source, "--emit-llvm", "-O0", "--target=x86_64-pc-windows-msvc")
+        self.assertIn("declare i32 @keel_osfs_read_at(i64, ptr, i64, ptr, i64, ptr)", ir)
+        self.assertIn("alloca { ptr, i64 }, align 16", ir)
+        self.assertRegex(ir, r"call i32 @keel_osfs_read_at\(i64 [^,]+, ptr %[^,]+,")
+
     def exports(self, library):
         if os.name == "nt":
             command = ["dumpbin", "/exports", library]
