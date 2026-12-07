@@ -80,8 +80,12 @@ fn intern_name(pool: Bytes, names: HashMap[String, InternedName], text: String) 
 // The trailing UTF-8 name pool stores each distinct name once, terminated by
 // NUL. Offsets are relative to the start of the pool. The caller owns the blob.
 pub fn emit_json_table(fields: []JsonField) -> Result[Bytes, JsonTableError] {
-    if fields.len > 4294967295 { return Err(JsonTableError.TableTooLarge) }
-    let rows = Bytes.owned_with_capacity(HEADER_BYTES + fields.len * JSON_FIELD_DESCRIPTOR_BYTES) catch error {
+    return emit_json_table_from(fields.len, |index: i64| { return fields[index] })
+}
+
+pub fn emit_json_table_from(count: i64, field_at: fn(i64) -> JsonField) -> Result[Bytes, JsonTableError] {
+    if count < 0 || count > 4294967295 { return Err(JsonTableError.TableTooLarge) }
+    let rows = Bytes.owned_with_capacity(HEADER_BYTES + count * JSON_FIELD_DESCRIPTOR_BYTES) catch error {
         return Err(JsonTableError.Storage(error))
     }
     let mut complete = false
@@ -90,8 +94,9 @@ pub fn emit_json_table(fields: []JsonField) -> Result[Bytes, JsonTableError] {
     let names = HashMap[String, InternedName].new()
     defer { names.destroy(); pool.destroy() }
 
-    try append_le(rows, builtin.bitcast[u64](fields.len), HEADER_BYTES)
-    for field in fields {
+    try append_le(rows, builtin.bitcast[u64](count), HEADER_BYTES)
+    for index in 0..count {
+        let field = field_at(index)
         if field.offset < 0 || field.offset > 65535 {
             return Err(JsonTableError.FieldOffsetOutOfRange(field.offset))
         }

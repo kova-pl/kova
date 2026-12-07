@@ -650,6 +650,15 @@ def test_scc_package_planning(work, env):
     assert "edited dependency SCC requires a joint frontend pass" in rebuilt.stderr, rebuilt.stderr
 
 
+def test_live_json_field_table(work, env):
+    fixture = Path(__file__).parent / "stage1_conformance/s1_pos_derive_json_wide.keel"
+    checked = run([compiler, "check", fixture], work, env)
+    assert "JSON derive field table: Wide" in checked.stderr, checked.stderr
+    built = run([compiler, "run", fixture], work, env)
+    assert "JSON derive field table: Wide" in built.stderr, built.stderr
+    assert built.stdout == fixture.with_suffix(".stdout").read_text()
+
+
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
@@ -666,3 +675,4 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_package_patch_json_diagnostics(work, env)
     test_check_snapshot_cache(work, env)
     test_scc_package_planning(work, env)
+    test_live_json_field_table(work, env)
