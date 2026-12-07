@@ -229,6 +229,7 @@ KEEL_WASM_ABI bool keel_str_eq(keel_str_t a, keel_str_t b) {
 }
 
 KEEL_WASM_ABI bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b) {
+#if !defined(__wasm__)
     if (a == b) return true;
     bool a_inline = text_is_inline(a), b_inline = text_is_inline(b);
     size_t len = a_inline ? a->u.sso.meta : a->u.view.len;
@@ -237,7 +238,6 @@ KEEL_WASM_ABI bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b) {
     const uint8_t* left = a_inline ? a->u.sso.buf : a->u.view.ptr;
     const uint8_t* right = b_inline ? b->u.sso.buf : b->u.view.ptr;
     if (left == right) return true;
-#if !defined(__wasm__)
     // Constant-width comparisons inline on native. Compare the head and tail
     // so short views never read beyond their length, even when unaligned.
     if (len <= 16) {
@@ -252,8 +252,11 @@ KEEL_WASM_ABI bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b) {
         }
         return *left == *right;
     }
-#endif
     return memcmp(left, right, len) == 0;
+#else
+    size_t len = text_length(a);
+    return len == text_length(b) && (!len || memcmp(keel_str_data(a), keel_str_data(b), len) == 0);
+#endif
 }
 
 KEEL_WASM_ABI void keel_copy_bytes(void* dst, const void* src, size_t len) {
@@ -300,10 +303,12 @@ KEEL_WASM_ABI void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t*
     if ((uint64_t)end > len) end = (int64_t)len;
     const uint8_t* data = keel_str_data(s) + (size_t)start;
     size_t slice_len = (size_t)(end - start);
+#if !defined(__wasm__)
     if (slice_len <= KEEL_STR_INLINE_CAP) {
         *out = inline_text(data, slice_len);
         return;
     }
+#endif
     keel_str_value_copy(out, data, slice_len, false);
 }
 
