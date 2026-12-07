@@ -724,7 +724,8 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
     endforeach()
 endif()
 set(_keel_stage1_bootstrap_env
-    "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}")
+    "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}"
+    "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
 # Preserve the configure-time KEEL_GLOBAL_CACHE_DIR for builds run from another
 # environment. When unset at configure time, cmake -E env inherits it at build time.
 if(DEFINED ENV{KEEL_GLOBAL_CACHE_DIR})
@@ -860,7 +861,10 @@ endif()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_stage1_dir}"
-    COMMAND ${_keel_stage1_bootstrap_env} ${_keel_seed_worker_env} ${_keel_stage1_bootstrap_command}
+    # Installed Stage-0 compilers default to their packaged std and prefer KOVA_STD_DIR.
+    COMMAND ${_keel_stage1_bootstrap_env}
+            "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            ${_keel_seed_worker_env} ${_keel_stage1_bootstrap_command}
             build "stage1/keelc_s1.keel"
             -o "${_keel_stage1_exe}"
             --self-link

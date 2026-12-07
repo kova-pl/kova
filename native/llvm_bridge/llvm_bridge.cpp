@@ -261,12 +261,25 @@ class WorkerFiles {
 public:
     std::error_code create() {
         llvm::SmallString<128> path;
-#ifdef _WIN32
-        if (const auto ec = llvm::sys::fs::createUniqueDirectory("keel-llvm-bridge", path))
-            return ec;
-        directory_ = path.str();
-#else
         llvm::sys::path::system_temp_directory(/*erasedOnReboot=*/true, path);
+#ifdef _WIN32
+        // Expand the random suffix before joining the literal temp path.
+        for (int attempt = 0; attempt < 128; ++attempt) {
+            llvm::SmallString<128> name;
+            llvm::sys::fs::createUniquePath("keel-llvm-bridge-%%%%%%%%%%%%", name, false);
+            auto full_path = path;
+            llvm::sys::path::append(full_path, name);
+            auto candidate = full_path.str().str();
+            const auto ec = llvm::sys::fs::create_directory(candidate, /*IgnoreExisting=*/false);
+            if (!ec) {
+                directory_ = std::move(candidate);
+                return {};
+            }
+            if (ec != std::errc::file_exists)
+                return ec;
+        }
+        return std::make_error_code(std::errc::file_exists);
+#else
         llvm::sys::path::append(path, "keel-llvm-bridge-XXXXXX");
         directory_ = path.str();
         // mkdtemp creates the directory with owner-only permissions atomically.
@@ -275,8 +288,8 @@ public:
             directory_.clear();
             return ec;
         }
-#endif
         return {};
+#endif
     }
 
     ~WorkerFiles() {
