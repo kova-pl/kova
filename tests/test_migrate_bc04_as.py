@@ -286,17 +286,17 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), expected)
 
     def test_owned_state_has_no_legacy_casts(self):
-        source = (ROOT / 'stage1/state.keel').read_text()
+        source = (ROOT / 'stage1/state.keel').read_text(encoding='utf-8')
         self.assertEqual(MIGRATION.migrate(source), (source, []))
 
     def test_compiled_state_hashes_and_high_address_bits(self):
         if not COMPILER:
             self.skipTest('pass --compiler to run native Keel hash regression')
-        source = (ROOT / 'stage1/state.keel').read_text()
+        source = (ROOT / 'stage1/state.keel').read_text(encoding='utf-8')
         functions = []
         for name in ('sym_index_hash', 'pair_index_hash'):
             functions.append(re.search(r'fn ' + name + r'\([^\n]*\n.*?\n}', source, re.S).group())
-        abi = (ROOT / 'stage1/runtime_abi.keel').read_text()
+        abi = (ROOT / 'stage1/runtime_abi.keel').read_text(encoding='utf-8')
         functions.append(re.search(r'fn str_len\([^\n]*\n.*?\n}', abi, re.S).group())
         mask = (1 << 64) - 1
 
