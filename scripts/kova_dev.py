@@ -661,6 +661,12 @@ def _cas_action_key(relative: PurePosixPath) -> str | None:
         key = parts[2]
         if SHA256_RE.fullmatch(key):
             return key
+    if len(parts) == 3 and parts[0] == "cas":
+        name = parts[2]
+        if name.startswith("kir-") and name.endswith(".cgu"):
+            key = name[4:-4]
+            if SHA256_RE.fullmatch(key):
+                return key
     if len(parts) == 4 and parts[:2] == ("frontend-v1", "entries"):
         name = parts[3]
         stem = name.removesuffix(".json")
@@ -670,8 +676,19 @@ def _cas_action_key(relative: PurePosixPath) -> str | None:
 
 def _cas_payload_digests(relative: PurePosixPath) -> set[str]:
     parts = relative.parts
-    if len(parts) == 3 and parts[0] in {"cas", "p", "rt"} and SHA256_RE.fullmatch(parts[2]):
+    if len(parts) == 3 and parts[0] == "cas" and SHA256_RE.fullmatch(parts[2]):
         return {relative.name}
+    if len(parts) == 3 and parts[0] == "cas":
+        name = parts[2]
+        key = ""
+        if name.startswith("cgu-") and name.endswith(".o"):
+            key = name[4:-2]
+        elif name.endswith(".dwo"):
+            base = name[:-4]
+            if base.startswith("cgu-"):
+                key = base[4:]
+        if SHA256_RE.fullmatch(key):
+            return {key}
     if len(parts) == 4 and parts[:2] == ("frontend-v1", "kir"):
         name = parts[3]
         digest = name.removesuffix(".kir")
@@ -714,11 +731,16 @@ def _cas_lock_age(path: Path) -> float:
         return 0.0
 
 
-def _read_action_references(path: Path) -> set[str]:
+def _read_action_references(path: Path, action_key: str | None = None) -> set[str]:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return set()
+    if action_key is not None and path.name.startswith("kir-") and path.name.endswith(".cgu"):
+        lines = text.splitlines()
+        if len(lines) < 2 or len(lines[0]) != 64:
+            return set()
+        return {row for row in lines[1:] if SHA256_RE.fullmatch(row)}
     return {match.group(0) for match in SHA256_RE.finditer(text)}
 
 
@@ -787,7 +809,7 @@ def _cas_references(inventory: CasInventory) -> tuple[dict[str, set[str]], dict[
     blobs: dict[str, CasEntry] = {}
     for entry in inventory.entries:
         if entry.category == "index_journal" and entry.action_key is not None:
-            roots[entry.action_key] = _read_action_references(entry.path)
+            roots[entry.action_key] = _read_action_references(entry.path, entry.action_key)
         if SHA256_RE.fullmatch(entry.path.name):
             blobs[entry.path.name] = entry
     return roots, blobs

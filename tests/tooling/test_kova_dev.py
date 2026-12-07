@@ -1041,6 +1041,23 @@ class CacheGcTests(Fixture):
         self.assertFalse(entry.exists(), "frontend entry is an evictable action root")
         self.assertFalse(kir.exists(), "frontend KIR leaves with its entry root")
 
+    def test_runtime_kir_manifest_evicts_with_its_cgu_payload(self):
+        cas = self.cache / "cas"
+        cgu_key = "c" * 64
+        cgu = cas / "cas" / cgu_key[:2] / f"cgu-{cgu_key}.o"
+        cgu.parent.mkdir(parents=True, exist_ok=True)
+        cgu.write_bytes(b"o" * (1024 * 1024))
+        os.utime(cgu, (1, 1))
+        kir_key = "d" * 64
+        manifest = cas / "cas" / kir_key[:2] / f"kir-{kir_key}.cgu"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(f"{'0' * 64}\n{cgu_key}\n", encoding="utf-8")
+        os.utime(manifest, (1, 1))
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(manifest.exists(), "KIR manifest is an evictable runtime root")
+        self.assertFalse(cgu.exists(), "CGU payload leaves with its KIR manifest")
+
     @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
     def test_cache_gc_preserves_active_lease_even_below_budget(self):
         entries = self.seed_cas()
