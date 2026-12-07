@@ -11,6 +11,7 @@ import unittest
 
 
 KOVA = Path(sys.argv.pop(1)).resolve()
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class CompilerOpts(unittest.TestCase):
@@ -21,8 +22,12 @@ class CompilerOpts(unittest.TestCase):
         self.source = self.root / "main.keel"
 
     def kova(self, *args, env=None):
+        standard_library = str(ROOT / "std")
+        compile_env = {**os.environ, "KEEL_STD_DIR": standard_library, "KOVA_STD_DIR": standard_library}
+        if env is not None:
+            compile_env.update(env)
         result = subprocess.run([KOVA, *args], cwd=self.root, capture_output=True,
-                                text=True, timeout=120, env=env)
+                                text=True, timeout=120, env=compile_env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
@@ -63,6 +68,7 @@ fn main() {
         prelude.write_text("""
 package std.io
 import std.unused_dependency
+@no_suspend
 extern "C" fn keel_eprintln(message: String)
 fn unrelated() { let braces = "{eprintln}" }
 @inline(.never)
@@ -70,7 +76,7 @@ fn unrelated() { let braces = "{eprintln}" }
 pub fn eprintln(message: String) { unsafe { keel_eprintln(message) } }
 """)
         self.source.write_text('fn main() { eprintln("outline prelude") }\n')
-        env = {**os.environ, "KEEL_STD_DIR": str(std), "KOVA_STD_DIR": str(std)}
+        env = {"KEEL_STD_DIR": str(std), "KOVA_STD_DIR": str(std)}
         ir = self.kova("check", self.source, "--emit-llvm", "--opt=0", env=env)
         declaration = next(line for line in ir.splitlines()
                            if line.startswith("define ") and "@keel_fn_eprintln(" in line)
@@ -125,10 +131,10 @@ fn main() {
 
     @unittest.skipUnless(platform.system() in ("Darwin", "Linux"), "native release CGU cache")
     def test_stackless_spawn_uses_reusable_cgus(self):
-        fixture = Path(__file__).resolve().parent / "fixtures" / "coro_stackless_demo.keel"
+        fixture = ROOT / "tests" / "fixtures" / "coro_stackless_demo.keel"
         self.source.write_text(fixture.read_text())
         output = self.root / "app"
-        env = {**os.environ, "KEEL_CGU_COUNT": "4", "KEEL_CGU_CACHE": "1"}
+        env = {"KEEL_CGU_COUNT": "4", "KEEL_CGU_CACHE": "1"}
         args = ["build", self.source, "--release", "--coro-mode=stackless", "--timings",
                 "--json", "--global-cache-dir", self.root / "cache", "-o", output]
         cold = json.loads(self.kova(*args, env=env))
