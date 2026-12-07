@@ -99,6 +99,53 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.assertEqual(self.registered_tests(cached), tests)
 
+    @unittest.skipUnless(os.name == "nt", "Requires the Windows CMake preset")
+    def test_windows_stage1_link_commands_expand_crt(self):
+        runtime = "MultiThreaded$<$<IN_LIST:$<CONFIG>,Debug;RelWithDebInfo>:DebugDLL>"
+        for config, expected_runtime, libraries in (
+            ("Release", "MultiThreaded", ("libcmt.lib", "libvcruntime.lib", "libucrt.lib")),
+            ("Debug", "MultiThreadedDebugDLL", ("msvcrtd.lib", "vcruntimed.lib", "ucrtd.lib")),
+        ):
+            with self.subTest(config=config):
+                build = self.work / config
+                self.configure(
+                    build, "-DKEEL_CACHE_STAGE1_OBJECTS=ON",
+                    f"-DCMAKE_BUILD_TYPE={config}", f"-DCMAKE_MSVC_RUNTIME_LIBRARY={runtime}",
+                )
+                commands = self.command("ninja", "-C", build, "-t", "commands", "stage1-bin/kova.exe").stdout
+                for marker, arguments in (
+                    ("gen_backend_rsp.py", (f"--msvc-runtime={expected_runtime}",)),
+                    ("--link-object", libraries),
+                    ("--opt=0 --", libraries),
+                ):
+                    with self.subTest(command=marker):
+                        lines = [line for line in commands.splitlines() if marker in line]
+                        self.assertEqual(len(lines), 1, lines)
+                        self.assertNotIn("$<", lines[0])
+                        for argument in arguments:
+                            self.assertIn(argument, lines[0])
+
+    def test_backend_response_rejects_unexpanded_generator_expressions(self):
+        script = ROOT / "scripts/gen_backend_rsp.py"
+        rsp = self.work / "keel_backend_libs.rsp"
+        ninja = self.work / "build.ninja"
+        for library, runtime in (
+            ("$$<IF:1,libcpmt,msvcprt>.lib", "MultiThreaded"),
+            ("libcpmt.lib", "$<IF:1,MultiThreaded,MultiThreadedDLL>"),
+        ):
+            with self.subTest(library=library, runtime=runtime):
+                ninja.write_text(f"build keelc-seed-boot.exe: LINK\n  LINK_LIBRARIES = {library}\n", encoding="utf-8")
+                result = self.command(sys.executable, script, self.work, f"--msvc-runtime={runtime}", succeeds=False)
+                self.assertIn("unexpanded CMake generator expression", result.stderr)
+                self.assertFalse(rsp.exists())
+
+        rsp.write_text("$<IF:1,libcpmt,msvcprt>.lib\n", encoding="utf-8")
+        result = self.configure(
+            self.work / "prebuilt", f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}",
+            f"-DKEEL_PREBUILT_STAGE1_COMPILER={sys.executable}", succeeds=False,
+        )
+        self.assertIn("Unexpanded generator expression in", result.stderr)
+
     def test_publish_with_cached_runtime_compiler_and_bridge(self):
         cache = self.work / "cache"
         cache.mkdir()
@@ -151,7 +198,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
             candidates = (build / f"lib{archive}.a", build / f"{archive}.lib")
             self.assertTrue(any(path.is_file() for path in candidates), f"{archive} was not copied")
         self.assertEqual((build / "libkeel_rt_wasip2.a").read_bytes(), b"!<arch>\n")
-        self.assertTrue((build / "keel_backend_libs.rsp").is_file())
+        self.assertNotIn("$<", (build / "keel_backend_libs.rsp").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

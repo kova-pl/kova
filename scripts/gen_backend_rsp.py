@@ -294,6 +294,9 @@ def main():
         raw = target_link_inputs(build_dir, target)
         if raw is None:
             raise ValueError(f"cannot find a native link line for {target} in {build_dir}")
+        for argument in (*raw, args.msvc_runtime):
+            if "$<" in argument:
+                raise ValueError(f"unexpanded CMake generator expression in {argument!r}")
         entries = list(linker_arguments(raw, build_dir))
         if not entries:
             raise ValueError(f"no native link inputs for {target} in {build_dir}")

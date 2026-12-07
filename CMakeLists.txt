@@ -727,7 +727,7 @@ if(KEEL_PREBUILT_LLVM_BRIDGE)
     else()
         set(_keel_bridge_cxx_runtime stdc++)
     endif()
-    target_link_libraries(keel_llvm_bridge INTERFACE ${_keel_bridge_libs} ${_keel_bridge_cxx_runtime})
+    target_link_libraries(keel_llvm_bridge INTERFACE ${_keel_bridge_libs} "${_keel_bridge_cxx_runtime}")
 else()
     add_library(keel_llvm_bridge STATIC native/llvm_bridge/llvm_bridge.cpp)
     target_include_directories(keel_llvm_bridge PUBLIC native/llvm_bridge)
@@ -805,6 +805,10 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
     endif()
     set(_keel_backend_rsp "${KEEL_BOOTSTRAP_BACKEND_RSP}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_backend_rsp}")
+    file(STRINGS "${_keel_backend_rsp}" _keel_unexpanded_link_entries REGEX "\\$<" LIMIT_COUNT 1)
+    if(NOT "${_keel_unexpanded_link_entries}" STREQUAL "")
+        message(FATAL_ERROR "Unexpanded generator expression in ${_keel_backend_rsp}")
+    endif()
     # The backend reads one optionally quoted linker argument per line.
     file(STRINGS "${_keel_backend_rsp}" _keel_backend_entries ENCODING UTF-8)
     set(_keel_skip_backend_entry OFF)
@@ -946,6 +950,8 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR (KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_
         foreach(_lib_dir IN LISTS _keel_seed_lib_dirs)
             list(APPEND _keel_seed_link_before "/libpath:${_lib_dir}")
         endforeach()
+        # Keep this list quoted in commands so CMake evaluates the expressions
+        # before COMMAND_EXPAND_LISTS splits the resulting linker arguments.
         list(APPEND _keel_seed_link_after
             "$<IF:${_keel_win_crt_static},libcmt,msvcrt>${_keel_win_crt_suffix}.lib"
             "$<${_keel_win_crt_static}:lib>vcruntime${_keel_win_crt_suffix}.lib"
@@ -1040,7 +1046,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         add_custom_command(OUTPUT "${output}"
             COMMAND "$<TARGET_FILE:keelc-seed-boot>" --link-object "${output}"
                 ${_keel_seed_link_before} ${link_objects} ${compact} "@${_keel_backend_rsp}"
-                "$<TARGET_FILE:keel_crypto_rt>" ${_keel_seed_link_after}
+                "$<TARGET_FILE:keel_crypto_rt>" "${_keel_seed_link_after}"
             DEPENDS "${object}" keelc-seed-boot "${_keel_backend_rsp}" keel_rt_compact keel_crypto_rt
             COMMAND_EXPAND_LISTS
             VERBATIM
@@ -1059,8 +1065,9 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
         COMMAND "$<TARGET_FILE:keelc-seed-boot>" "${KEEL_BOOTSTRAP_SEED}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
-                ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_backend_rsp}" ${_keel_seed_link_after}
+                ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_backend_rsp}" "${_keel_seed_link_after}"
         DEPENDS keelc-seed-boot "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}"
+        COMMAND_EXPAND_LISTS
         VERBATIM
         COMMENT "Materializing Stage-1 from portable LLVM bitcode"
     )
