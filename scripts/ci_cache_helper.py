@@ -37,7 +37,7 @@ RUNTIME_BASES = (
     "keel_rt_obs_stub",
 )
 BACKEND_FILE = "keel_backend_libs.rsp"
-WASM_ARCHIVE = re.compile(r"^libkeel_rt_(?:.*wasm.*|wasip2)\.a$")
+WASM_ARCHIVE = re.compile(r"^libkeel_rt_.*(?:wasm|wasip2).*\.a$")
 
 
 class CacheError(ValueError):
@@ -85,14 +85,6 @@ def atomic_json(path: Path, document: object) -> None:
         temporary.replace(path)
     finally:
         temporary.unlink(missing_ok=True)
-
-
-def no_symlink_parent(path: Path, description: str) -> Path:
-    absolute = path.absolute()
-    for parent in reversed(absolute.parents):
-        if parent.exists() and parent.is_symlink():
-            raise CacheError(f"{description} must not be under a symlinked directory: {parent}")
-    return absolute
 
 
 def tree_hash(root: Path, directories: Iterable[Path], extra_files: Iterable[Path]) -> str:
@@ -285,8 +277,10 @@ def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str
 
     if layer == "runtime":
         located = []
+        native_names = set()
         for base in RUNTIME_BASES:
             name = f"{base}.lib" if os_name == "windows" else f"lib{base}.a"
+            native_names.add(name)
             path = exact_artifact(
                 build_dir, name, base, required=True
             )
@@ -294,7 +288,8 @@ def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str
         archives = []
         for path in build_dir.iterdir():
             if (
-                WASM_ARCHIVE.fullmatch(path.name)
+                path.name not in native_names
+                and WASM_ARCHIVE.fullmatch(path.name)
                 and path.is_file()
                 and not path.is_symlink()
             ):
@@ -317,6 +312,7 @@ def tokenize_backend(path: Path, build_dir: Path) -> bytes:
         variants.add(os.path.realpath(os.path.abspath(build_dir)))
     except OSError:
         pass
+    windows = os.path.sep == "\\"
     lines = []
     for line in text.splitlines(keepends=True):
         newline = line[len(line.rstrip("\r\n")) :]
@@ -324,10 +320,10 @@ def tokenize_backend(path: Path, build_dir: Path) -> bytes:
         if not any(variant in body for variant in variants if variant):
             lines.append(line)
             continue
-        tokens = _rsp_tokens(body)
+        tokens = _rsp_tokens(body, windows=windows)
         if tokens is not None and len(tokens) == 1:
             argument = replace_build_prefix(tokens[0], variants, BUILD_DIR_TOKEN)
-            lines.append(quote_rsp_argument(argument) + newline)
+            lines.append(quote_rsp_argument(argument, windows=windows) + newline)
         else:
             lines.append(replace_build_prefix(body, variants, BUILD_DIR_TOKEN) + newline)
     return "".join(lines).encode("utf-8")
@@ -352,20 +348,49 @@ def replace_build_prefix(text: str, variants: set[str], replacement: str) -> str
     return text
 
 
-def _rsp_tokens(line: str) -> list[str] | None:
+def _rsp_tokens(line: str, *, windows: bool = False) -> list[str] | None:
+    if windows:
+        return _windows_tokens(line)
     try:
         return shlex.split(line, comments=False, posix=True)
     except ValueError:
         return None
 
 
-def quote_rsp_argument(argument: str) -> str:
+def _windows_tokens(line: str) -> list[str] | None:
+    tokens = []
+    index = 0
+    while index < len(line):
+        while index < len(line) and line[index].isspace():
+            index += 1
+        if index == len(line):
+            break
+        quoted = line[index] == '"'
+        if quoted:
+            index += 1
+            end = line.find('"', index)
+            if end < 0:
+                return None
+            tokens.append(line[index:end])
+            index = end + 1
+        else:
+            end = index
+            while end < len(line) and not line[end].isspace():
+                end += 1
+            tokens.append(line[index:end])
+            index = end
+    return tokens
+
+
+def quote_rsp_argument(argument: str, *, windows: bool = os.path.sep == "\\") -> str:
     if any(character in argument for character in "\r\n"):
         raise CacheError("response-file arguments cannot contain newlines")
     if any(
         character.isspace() or character in "\"'\\"
         for character in argument
     ):
+        if windows:
+            return '"' + argument + '"'
         return '"' + argument.replace("\\", "\\\\").replace('"', '\\"') + '"'
     return argument
 
@@ -374,8 +399,6 @@ def stage_layer(layer: str, build_dir: Path, cache_dir: Path, key: str, os_name:
     build_dir = ensure_dir(build_dir, "build directory")
     if cache_dir.exists() and (cache_dir.is_symlink() or not cache_dir.is_dir()):
         raise CacheError(f"cache directory must be a directory: {cache_dir}")
-    if not cache_dir.exists():
-        no_symlink_parent(cache_dir, "cache directory")
     cache_dir.mkdir(parents=True, exist_ok=True)
     artifacts = layer_artifacts(layer, build_dir, os_name)
     remove_stale_cache_files(cache_dir, {relative for relative, _ in artifacts})
@@ -517,8 +540,12 @@ def expected_files(layer: str, files: dict[str, dict]) -> None:
         for relative in expected:
             require(relative)
         for relative in files:
-            if relative not in expected and not WASM_ARCHIVE.fullmatch(relative):
+            if relative not in expected and not (
+                WASM_ARCHIVE.fullmatch(relative)
+                and not relative.endswith(".lib")
+            ):
                 raise CacheError(f"cache manifest has an unexpected runtime file {relative}")
+        return
     elif layer == "compiler":
         compiler = (
             "stage1-bin/keelc.exe" if "stage1-bin/keelc.exe" in files else "stage1-bin/keelc"
@@ -552,13 +579,21 @@ def verify_cache(cache_dir: Path, key: str, layer: str) -> dict:
     return manifest
 
 
-def expand_backend(path: Path, build_dir: Path | None) -> None:
+def expand_backend(
+    path: Path,
+    build_dir: Path | None,
+    *,
+    windows: bool | None = None,
+) -> None:
     if build_dir is None:
         return
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
         raise CacheError(f"cannot read restored backend response file {path}: {error}") from error
+    if windows is None:
+        windows = os.path.sep == "\\"
+    source = str(build_dir).replace("\\", "/") if windows else str(build_dir)
     lines = []
     for line in text.splitlines(keepends=True):
         newline = line[len(line.rstrip("\r\n")) :]
@@ -566,10 +601,10 @@ def expand_backend(path: Path, build_dir: Path | None) -> None:
         if BUILD_DIR_TOKEN not in body:
             lines.append(line)
             continue
-        tokens = _rsp_tokens(body)
+        tokens = _rsp_tokens(body, windows=windows)
         if tokens is not None and len(tokens) == 1:
-            argument = tokens[0].replace(BUILD_DIR_TOKEN, str(build_dir))
-            lines.append(quote_rsp_argument(argument) + newline)
+            argument = tokens[0].replace(BUILD_DIR_TOKEN, source)
+            lines.append(quote_rsp_argument(argument, windows=windows) + newline)
         else:
             lines.append(body.replace(BUILD_DIR_TOKEN, str(build_dir)) + newline)
     path.write_text("".join(lines), encoding="utf-8")
@@ -581,12 +616,12 @@ def restore_layer(
     dest_dir: Path,
     key: str,
     build_dir: Path | None,
+    *,
+    windows: bool | None = None,
 ) -> dict:
     manifest = verify_cache(cache_dir, key, layer)
     if dest_dir.exists() and (dest_dir.is_symlink() or not dest_dir.is_dir()):
         raise CacheError(f"destination must be a directory: {dest_dir}")
-    if not dest_dir.exists():
-        no_symlink_parent(dest_dir, "destination")
     dest_dir.mkdir(parents=True, exist_ok=True)
     for relative, record in manifest["files"].items():
         source = cache_dir / relative
@@ -601,23 +636,24 @@ def restore_layer(
         else:
             destination.chmod(mode & ~0o111)
         if relative == BACKEND_FILE:
-            expand_backend(destination, build_dir)
+            expand_backend(destination, build_dir, windows=windows)
 
+    destination_root = dest_dir.absolute()
     if layer == "bridge":
         library = next(
             relative for relative in manifest["files"] if Path(relative).name != BACKEND_FILE
         )
-        return {"bridge_lib": str(dest_dir / library)}
+        return {"bridge_lib": str(destination_root / library)}
     if layer == "runtime":
-        return {"runtime_dir": str(dest_dir)}
+        return {"runtime_dir": str(destination_root)}
     compiler_name = (
         "keelc.exe" if "stage1-bin/keelc.exe" in manifest["files"] else "keelc"
     )
-    compiler = dest_dir / "stage1-bin" / compiler_name
+    compiler = destination_root / "stage1-bin" / compiler_name
     result = {"stage1_compiler": str(compiler)}
     obsd_name = "keel-obsd.exe" if "keel-obsd.exe" in manifest["files"] else "keel-obsd"
     if obsd_name in manifest["files"]:
-        result["obsd_bin"] = str(dest_dir / obsd_name)
+        result["obsd_bin"] = str(destination_root / obsd_name)
     return result
 
 
@@ -637,7 +673,6 @@ def prune_cas(cas_dir: Path, max_mb: int) -> dict:
     budget = max_mb * 1024 * 1024
     if not cas_dir.exists():
         return {"removed_files": 0, "removed_bytes": 0, "remaining_bytes": 0}
-    no_symlink_parent(cas_dir, "CAS directory")
     cas_dir = ensure_dir(cas_dir, "CAS directory")
     files = []
     for directory, dirs, names in os.walk(cas_dir, onerror=_raise_walk_error):
@@ -707,8 +742,7 @@ def command_restore(args: argparse.Namespace) -> int:
         result = restore_layer(args.layer, args.cache_dir, args.dest_dir, args.key, args.build_dir)
     except (OSError, CacheError) as error:
         print(f"::notice::CI cache miss ({args.layer}): {error}")
-        if args.github_output:
-            emit_outputs({"hit": "false"}, True)
+        emit_outputs({"hit": "false"}, args.github_output)
         return 0
     outputs = {"hit": "true", **result}
     if args.github_output:

@@ -1,0 +1,494 @@
+"""Unit coverage for scripts/ci_cache_helper.py."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import ci_cache_helper as helper
+
+
+def git(root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(root), *arguments],
+        text=True, capture_output=True, check=True,
+    )
+
+
+class RepositoryFixture(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        git(self.root, "init", "-q")
+        git(self.root, "config", "user.name", "Cache Test")
+        git(self.root, "config", "user.email", "cache@example.invalid")
+        self.write("stage1/compiler.keel", "package compiler\n")
+        self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 1;\n")
+        self.write("src/runtime/runtime.c", "int runtime = 1;\n")
+        self.write("include/keel/runtime/rt.h", "#define RT 1\n")
+        self.write("bootstrap.lock", json.dumps(self.lock_document()))
+        self.write("CMakeLists.txt", self.cmake_document())
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "fixture")
+
+    def write(self, relative: str, contents: str | bytes) -> Path:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(contents, str):
+            contents = contents.encode()
+        path.write_bytes(contents)
+        return path
+
+    @staticmethod
+    def lock_document(**changes) -> dict:
+        document = {
+            "schema_version": 1,
+            "stage0_version": "v0.4.3",
+            "channel": "stable",
+            "native_abi_version": 1,
+            "artifacts": {
+                target: {
+                    "url": f"https://example.invalid/kova-{target}.tar.gz",
+                    "sha256": str(index) * 64,
+                }
+                for index, target in enumerate(helper.bootstrap_lock.TARGETS)
+            },
+        }
+        document.update(changes)
+        return document
+
+    @staticmethod
+    def cmake_document() -> str:
+        return """\
+cmake_minimum_required(VERSION 3.20)
+set(_keel_bridge_libs bridge)
+if(KEEL_PREBUILT_LLVM_BRIDGE)
+    add_library(keel_llvm_bridge STATIC IMPORTED)
+else()
+    add_executable(keel_llvm_bridge_worker native/llvm_bridge/llvm_bridge.cpp)
+endif()
+set(_keel_bridge_libs ${_keel_bridge_libs})
+"""
+
+    def keys(self, *arguments: str) -> dict:
+        with redirect_stdout(io.StringIO()) as output, \
+                redirect_stderr(io.StringIO()) as error:
+            code = helper.main([
+                "--root", str(self.root),
+                "keys", "--os", "macos", "--arch", "aarch64",
+                "--json", *arguments,
+            ])
+        self.assertEqual(code, 0, error.getvalue())
+        return json.loads(output.getvalue())
+
+
+class KeysTests(RepositoryFixture):
+    def test_json_keys_are_deterministic_and_scope_isolated(self):
+        baseline = self.keys()
+        self.assertEqual(baseline, self.keys())
+        for key in (
+            "compiler_cache_key",
+            "runtime_cache_key",
+            "native_bridge_key",
+        ):
+            self.assertRegex(baseline[key], r"^[0-9a-f]{64}$")
+
+        self.write("src/runtime/runtime.c", "int runtime = 2;\n")
+        changed = self.keys()
+        self.assertNotEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
+        self.assertEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
+        self.assertEqual(baseline["native_bridge_key"], changed["native_bridge_key"])
+
+        self.write("src/runtime/runtime.c", "int runtime = 1;\n")
+        self.write("stage1/compiler.keel", "package compiler\n// changed\n")
+        changed = self.keys()
+        self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
+        self.assertEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
+        self.assertEqual(baseline["native_bridge_key"], changed["native_bridge_key"])
+
+        self.write("stage1/compiler.keel", "package compiler\n")
+        self.write("bootstrap.lock", json.dumps(self.lock_document(native_abi_version=2)))
+        changed = self.keys()
+        self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
+        self.assertNotEqual(baseline["native_bridge_key"], changed["native_bridge_key"])
+        self.assertEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
+
+        self.write("bootstrap.lock", json.dumps(self.lock_document()))
+        self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 2;\n")
+        changed = self.keys()
+        self.assertNotEqual(baseline["native_bridge_key"], changed["native_bridge_key"])
+        self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
+        self.assertEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
+
+    def test_cmake_bridge_section_is_the_lock_fallback(self):
+        (self.root / "bootstrap.lock").unlink()
+        baseline = self.keys()
+        self.write(
+            "CMakeLists.txt",
+            self.cmake_document().replace(
+                "add_executable(keel_llvm_bridge_worker",
+                "add_executable(keel_llvm_bridge_worker_v2",
+            ),
+        )
+        changed = self.keys()
+        self.assertNotEqual(baseline["native_bridge_key"], changed["native_bridge_key"])
+        self.assertEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
+        self.assertEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
+
+    def test_action_key_shapes_and_platform_suffix(self):
+        keys = self.keys()
+        self.assertEqual(
+            keys["compiler_action_key"],
+            "kova-compiler-v1-macos-aarch64-Release-"
+            + keys["compiler_cache_key"][:24],
+        )
+        self.assertEqual(
+            keys["runtime_action_key"],
+            "kova-runtime-v1-macos-aarch64-Release-"
+            + keys["runtime_cache_key"][:24],
+        )
+        self.assertEqual(
+            keys["bridge_action_key"],
+            "kova-bridge-v1-macos-aarch64-Release-"
+            + keys["native_bridge_key"][:24],
+        )
+        self.assertEqual(
+            keys["cas_action_key"],
+            "kova-cas-v1-macos-aarch64-"
+            + keys["compiler_cache_key"][:16]
+            + "-"
+            + keys["runtime_cache_key"][:16],
+        )
+        self.assertEqual(keys["cas_restore_prefix"], "kova-cas-v1-macos-aarch64-")
+
+        linux = self.keys("--os", "linux", "--arch", "x86_64", "--build-type", "Debug")
+        self.assertIn("kova-compiler-v1-linux-x86_64-Debug-", linux["compiler_action_key"])
+        self.assertEqual(linux["cas_restore_prefix"], "kova-cas-v1-linux-x86_64-")
+
+    def test_github_output_appends_when_environment_is_set(self):
+        destination = self.root / "github-output"
+        destination.write_text("prior=value\n")
+        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(destination)}), \
+                redirect_stdout(io.StringIO()) as output:
+            code = helper.main([
+                "--root", str(self.root),
+                "keys", "--os", "macos", "--arch", "aarch64", "--github-output",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(output.getvalue(), "")
+        lines = destination.read_text().splitlines()
+        self.assertEqual(lines[0], "prior=value")
+        self.assertIn("compiler_action_key=" + self.keys()["compiler_action_key"], lines)
+
+    def test_github_output_falls_back_to_stdout(self):
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GITHUB_OUTPUT", None)
+            with redirect_stdout(io.StringIO()) as output:
+                code = helper.main([
+                    "--root", str(self.root),
+                    "keys", "--os", "windows", "--arch", "x86_64", "--github-output",
+                ])
+        self.assertEqual(code, 0)
+        self.assertIn("compiler_action_key=", output.getvalue())
+
+
+class ArtifactFixture(RepositoryFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.build = self.root / "build"
+        self.cache = self.root / "cache"
+        self.destination = self.root / "restored"
+        self.key = "kova-test-key"
+
+    def artifact(self, relative: str, contents: bytes, *, executable: bool = False) -> Path:
+        path = self.build / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(contents)
+        os.chmod(path, 0o755 if executable else 0o644)
+        return path
+
+    def backend(self, *, windows: bool = False) -> Path:
+        quote = '"' if windows else ""
+        separator = "\\" if windows else "/"
+        lines = [
+            f"{quote}{self.build}{separator}libkeel_rt.a{quote}",
+            "-lm",
+            f"{quote}{self.build}{separator}libkeel_crypto_rt.a{quote}",
+        ]
+        return self.artifact("keel_backend_libs.rsp", "\n".join(lines).encode())
+
+    def make_layer(self, layer: str, os_name: str) -> None:
+        suffix = ".exe" if os_name == "windows" else ""
+        windows = os_name == "windows"
+        if layer == "compiler":
+            self.artifact(f"stage1-bin/keelc{suffix}", b"compiler", executable=True)
+            self.artifact(f"keel-obsd{suffix}", b"obsd", executable=True)
+            self.backend()
+        elif layer == "bridge":
+            library = "keel_llvm_bridge.lib" if windows else "libkeel_llvm_bridge.a"
+            self.artifact(library, b"bridge")
+            self.backend()
+        elif layer == "runtime":
+            for base in helper.RUNTIME_BASES:
+                name = f"{base}.lib" if windows else f"lib{base}.a"
+                self.artifact(name, base.encode())
+            self.artifact("libkeel_rt_core_wasm32.a", b"wasm32")
+            self.artifact("libkeel_rt_wasip2.a", b"wasip2")
+        else:
+            self.fail(f"unknown layer {layer}")
+
+    def stage_restore(self, layer: str, os_name: str) -> dict:
+        manifest = helper.stage_layer(layer, self.build, self.cache, self.key, os_name)
+        self.assertEqual(manifest["key"], self.key)
+        return helper.restore_layer(
+            layer, self.cache, self.destination, self.key, self.root / "new-build",
+            windows=os_name == "windows",
+        )
+
+
+class RoundTripTests(ArtifactFixture):
+    def test_posix_layers_round_trip(self):
+        for layer in ("bridge", "runtime", "compiler"):
+            with self.subTest(layer=layer):
+                shutil.rmtree(self.build, ignore_errors=True)
+                shutil.rmtree(self.cache, ignore_errors=True)
+                shutil.rmtree(self.destination, ignore_errors=True)
+                (self.build / "stage1-bin").mkdir(parents=True)
+                self.make_layer(layer, "linux")
+                outputs = self.stage_restore(layer, "linux")
+                if layer == "bridge":
+                    self.assertEqual(
+                        Path(outputs["bridge_lib"]), self.destination / "libkeel_llvm_bridge.a"
+                    )
+                elif layer == "runtime":
+                    self.assertEqual(Path(outputs["runtime_dir"]), self.destination)
+                    self.assertEqual(os.stat(self.destination / "libkeel_rt.a").st_mode & 0o111, 0)
+                else:
+                    self.assertEqual(
+                        Path(outputs["stage1_compiler"]),
+                        self.destination / "stage1-bin/keelc",
+                    )
+                    self.assertEqual(
+                        Path(outputs["obsd_bin"]), self.destination / "keel-obsd"
+                    )
+                    self.assertEqual(
+                        os.stat(self.destination / "stage1-bin/keelc").st_mode & 0o111,
+                        0o111,
+                    )
+
+    def test_windows_layers_round_trip(self):
+        for layer in ("bridge", "runtime", "compiler"):
+            with self.subTest(layer=layer):
+                shutil.rmtree(self.build, ignore_errors=True)
+                shutil.rmtree(self.cache, ignore_errors=True)
+                shutil.rmtree(self.destination, ignore_errors=True)
+                (self.build / "stage1-bin").mkdir(parents=True)
+                self.make_layer(layer, "windows")
+                outputs = self.stage_restore(layer, "windows")
+                if layer == "bridge":
+                    self.assertEqual(
+                        Path(outputs["bridge_lib"]),
+                        self.destination / "keel_llvm_bridge.lib",
+                    )
+                elif layer == "compiler":
+                    self.assertTrue(Path(outputs["stage1_compiler"]).name.endswith(".exe"))
+                    self.assertTrue(Path(outputs["obsd_bin"]).name.endswith(".exe"))
+                if layer == "runtime":
+                    self.assertTrue(
+                        (self.destination / "keel_rt_sys.lib").is_file()
+                    )
+
+    def test_backend_rsp_is_relocatable_across_build_dirs(self):
+        (self.build / "stage1-bin").mkdir(parents=True)
+        self.make_layer("bridge", "linux")
+        helper.stage_layer("bridge", self.build, self.cache, self.key, "linux")
+        cached = (self.cache / "keel_backend_libs.rsp").read_text()
+        self.assertNotIn(str(self.build), cached)
+        self.assertIn(helper.BUILD_DIR_TOKEN, cached)
+
+        helper.restore_layer(
+            "bridge", self.cache, self.destination, self.key, self.root / "other build"
+        )
+        restored = (self.destination / "keel_backend_libs.rsp").read_text()
+        self.assertIn(f"{self.root / 'other build'}/libkeel_rt.a", restored)
+        self.assertNotIn(helper.BUILD_DIR_TOKEN, restored)
+
+    def test_windows_rsp_tokenization_preserves_quoting(self):
+        self.make_layer("bridge", "windows")
+        helper.stage_layer("bridge", self.build, self.cache, self.key, "windows")
+        cached = (self.cache / "keel_backend_libs.rsp").read_text()
+        self.assertNotIn(str(self.build), cached)
+        self.assertIn(helper.BUILD_DIR_TOKEN, cached)
+        helper.restore_layer(
+            "bridge", self.cache, self.destination, self.key, Path(r"C:\work\build"),
+            windows=True,
+        )
+        restored = (self.destination / "keel_backend_libs.rsp").read_text()
+        self.assertIn(r"C:/work/build/libkeel_rt.a", restored)
+
+    def test_windows_unquoted_backslash_paths_are_preserved(self):
+        rsp = self.build / "keel_backend_libs.rsp"
+        rsp.parent.mkdir(parents=True, exist_ok=True)
+        rsp.write_text(
+            f"C:\\build\\libkeel_rt.a\n"
+            f'"{self.build}\\libkeel_crypto_rt.a"\n',
+            encoding="utf-8",
+        )
+        self.artifact("keel_llvm_bridge.lib", b"bridge")
+        helper.stage_layer("bridge", self.build, self.cache, self.key, "windows")
+        self.assertIn(
+            helper.BUILD_DIR_TOKEN,
+            (self.cache / "keel_backend_libs.rsp").read_text(),
+        )
+
+
+class VerificationTests(ArtifactFixture):
+    def test_tampered_file_is_a_clean_miss(self):
+        self.make_layer("bridge", "linux")
+        helper.stage_layer("bridge", self.build, self.cache, self.key, "linux")
+        (self.cache / "libkeel_llvm_bridge.a").write_bytes(b"tampered")
+        with redirect_stdout(io.StringIO()) as output, \
+                redirect_stderr(io.StringIO()):
+            code = helper.main([
+                "--root", str(self.root),
+                "restore", "--layer", "bridge",
+                "--cache-dir", str(self.cache),
+                "--dest-dir", str(self.destination),
+                "--key", self.key,
+                "--build-dir", str(self.build),
+            ])
+        self.assertEqual(code, 0)
+        self.assertIn("hit=false", output.getvalue())
+        self.assertFalse((self.destination / "libkeel_llvm_bridge.a").exists())
+
+    def test_missing_file_and_missing_manifest_are_clean_misses(self):
+        self.make_layer("runtime", "linux")
+        helper.stage_layer("runtime", self.build, self.cache, self.key, "linux")
+        for action in ("missing-file", "missing-manifest"):
+            with self.subTest(action=action):
+                shutil.rmtree(self.destination, ignore_errors=True)
+                if action == "missing-file":
+                    (self.cache / "libkeel_rt_compact.a").unlink()
+                else:
+                    (self.cache / "cache-manifest.json").unlink()
+                result = subprocess.run(
+                    [
+                        sys.executable, "-B", str(ROOT / "scripts/ci_cache_helper.py"),
+                        "--root", str(self.root),
+                        "restore", "--layer", "runtime",
+                        "--cache-dir", str(self.cache),
+                        "--dest-dir", str(self.destination),
+                        "--key", self.key,
+                    ],
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("hit=false", result.stdout)
+                self.assertIn("::notice::CI cache miss", result.stdout)
+
+    def test_key_mismatch_and_layer_mismatch_are_clean_misses(self):
+        self.make_layer("compiler", "linux")
+        helper.stage_layer("compiler", self.build, self.cache, self.key, "linux")
+        with self.assertRaisesRegex(helper.CacheError, "key does not match"):
+            helper.restore_layer(
+                "compiler", self.cache, self.destination, "other-key", self.build
+            )
+        with self.assertRaisesRegex(helper.CacheError, "layer"):
+            helper.restore_layer(
+                "bridge", self.cache, self.destination, self.key, self.build
+            )
+
+    def test_manifest_rejects_path_traversal(self):
+        manifest = {
+            "schema": helper.MANIFEST_SCHEMA,
+            "layer": "bridge",
+            "key": self.key,
+            "files": [{
+                "path": "../escape",
+                "size": 1,
+                "executable": False,
+                "sha256": hashlib.sha256(b"x").hexdigest(),
+            }],
+        }
+        self.cache.mkdir()
+        (self.cache / "cache-manifest.json").write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(helper.CacheError, "unsafe cache manifest path"):
+            helper.restore_layer("bridge", self.cache, self.destination, self.key, None)
+
+
+class PruneTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.cas = self.root / "cas"
+        self.cas.mkdir()
+
+    def add(self, name: str, size: int, mtime: int) -> Path:
+        path = self.cas / name
+        path.write_bytes(b"x" * size)
+        os.utime(path, ns=(mtime, mtime))
+        return path
+
+    def test_lru_eviction_down_to_budget(self):
+        oldest = self.add("oldest", 1024 * 1024, 1)
+        middle = self.add("middle", 2 * 1024 * 1024, 2)
+        newest = self.add("newest", 1024 * 1024, 3)
+        result = helper.prune_cas(self.cas, 2)
+        self.assertEqual(result["removed_files"], 2)
+        self.assertEqual(result["removed_bytes"], 3 * 1024 * 1024)
+        self.assertEqual(result["remaining_bytes"], 1024 * 1024)
+        self.assertFalse(oldest.exists())
+        self.assertFalse(middle.exists())
+        self.assertTrue(newest.exists())
+
+        result = helper.prune_cas(self.cas, 1)
+        self.assertEqual(result["removed_files"], 0)
+        self.assertFalse(middle.exists())
+        self.assertTrue(newest.exists())
+        self.assertLessEqual(result["remaining_bytes"], 1024 * 1024)
+
+    def test_under_budget_and_missing_directory_are_noops(self):
+        path = self.add("small", 100, 1)
+        self.assertEqual(helper.prune_cas(self.cas, 1)["removed_files"], 0)
+        self.assertTrue(path.exists())
+        missing = self.root / "missing"
+        result = helper.prune_cas(missing, 1)
+        self.assertEqual(result, {"removed_files": 0, "removed_bytes": 0, "remaining_bytes": 0})
+
+    def test_access_time_wins_when_it_is_newer(self):
+        read = self.add("read", 1024 * 1024, 1)
+        untouched = self.add("untouched", 1024 * 1024, 2)
+        os.utime(read, ns=(10_000_000_000, 1))
+        helper.prune_cas(self.cas, 1)
+        self.assertTrue(read.exists())
+        self.assertFalse(untouched.exists())
+
+    def test_cli_prune_with_max_mb(self):
+        self.add("one", 1024 * 1024, 1)
+        self.add("two", 1024 * 1024, 2)
+        with redirect_stdout(io.StringIO()) as output:
+            code = helper.main([
+                "prune-cas", "--cas-dir", str(self.cas), "--max-mb", "1",
+            ])
+        self.assertEqual(code, 0)
+        self.assertIn("removed_files", output.getvalue())
+        self.assertEqual(sum(path.stat().st_size for path in self.cas.iterdir()), 1024 * 1024)
+
+
+if __name__ == "__main__":
+    unittest.main()
