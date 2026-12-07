@@ -987,11 +987,25 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         "${CMAKE_CURRENT_LIST_FILE}")
 
     function(keel_link_stage1 output name)
-        cmake_parse_arguments(STAGE1 "OPTIMIZED" "" "COMPILE;PREPARE;DEPENDS" ${ARGN})
+        cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE" "" "COMPILE;PREPARE;DEPENDS" ${ARGN})
         get_filename_component(directory "${output}" DIRECTORY)
-        set(object "${directory}/${name}.o")
-        if(KEEL_PREBUILT_STAGE1_OBJECTS AND EXISTS "${KEEL_PREBUILT_STAGE1_OBJECTS}/${name}.o")
-            set(input "${KEEL_PREBUILT_STAGE1_OBJECTS}/${name}.o")
+        if(STAGE1_CGU_ARCHIVE)
+            set(filename "${name}.a")
+            set(object "${directory}/${filename}")
+            if(APPLE)
+                set(link_objects -force_load "${object}")
+            elseif(WIN32)
+                set(link_objects "/WHOLEARCHIVE:${object}")
+            else()
+                set(link_objects --whole-archive "${object}" --no-whole-archive)
+            endif()
+        else()
+            set(filename "${name}.o")
+            set(object "${directory}/${filename}")
+            set(link_objects "${object}")
+        endif()
+        if(KEEL_PREBUILT_STAGE1_OBJECTS AND EXISTS "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
+            set(input "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
             add_custom_command(OUTPUT "${object}"
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
                 COMMAND "${CMAKE_COMMAND}" -E copy "${input}" "${object}"
@@ -1021,7 +1035,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         endif()
         add_custom_command(OUTPUT "${output}"
             COMMAND "$<TARGET_FILE:keelc-seed-boot>" --link-object "${output}"
-                ${_keel_seed_link_before} "${object}" ${compact} "@${_keel_backend_rsp}"
+                ${_keel_seed_link_before} ${link_objects} ${compact} "@${_keel_backend_rsp}"
                 "$<TARGET_FILE:keel_crypto_rt>" ${_keel_seed_link_after}
             DEPENDS "${object}" keelc-seed-boot "${_keel_backend_rsp}" keel_rt_compact keel_crypto_rt
             COMMAND_EXPAND_LISTS
@@ -1294,10 +1308,11 @@ set(_keel_stage1_test_fixtures
 file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
 if(KEEL_CACHE_STAGE1_OBJECTS)
-    keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests
+    keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests CGU_ARCHIVE
         PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
             "${_keel_stage1_test_dir}/sources" ${_keel_stage1_test_fixtures}
         COMPILE ${_keel_stage1_bootstrap_env}
+            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
             "KEEL_INSTALLED_ROOT=${_keel_stage1_test_dir}/sources"
             "KEEL_STD_DIR=${_keel_stage1_test_dir}/sources/std"
             "KOVA_STD_DIR=${_keel_stage1_test_dir}/sources/std"
@@ -1553,8 +1568,10 @@ set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120
 set(_keel_scalar_stage2_dir "${CMAKE_CURRENT_BINARY_DIR}/scalar-diagnostics")
 set(_keel_scalar_stage2 "${_keel_scalar_stage2_dir}/keelc-stage2${CMAKE_EXECUTABLE_SUFFIX}")
 if(KEEL_CACHE_STAGE1_OBJECTS)
-    keel_link_stage1("${_keel_scalar_stage2}" keelc-stage2
-        COMPILE ${_keel_stage1_bootstrap_env} "${_keel_public_exe}" build stage1/keelc_s1.keel
+    keel_link_stage1("${_keel_scalar_stage2}" keelc-stage2 CGU_ARCHIVE
+        COMPILE ${_keel_stage1_bootstrap_env}
+            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
+            "${_keel_public_exe}" build stage1/keelc_s1.keel
             --self-link --opt=0
         DEPENDS kova "${_keel_stage1_exe}")
 else()

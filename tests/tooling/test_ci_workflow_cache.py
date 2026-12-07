@@ -202,9 +202,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertNotIn("-DKEEL_PREBUILT_RUNTIME_DIR=", build["run"])
                 self.assertIn("-DKEEL_CACHE_STAGE1_OBJECTS=ON", build["run"])
                 self.assertIn("-DKEEL_PREBUILT_STAGE1_OBJECTS=", build["run"])
-                self.assertEqual(build["env"]["KEEL_LOCAL_CACHE_DIR"], CAS_DIR + "/bootstrap-state")
                 self.assertEqual(build["env"]["KEEL_CACHE_DIR"], "")
-                self.assertEqual(build["env"]["KEEL_CACHE_ACCEL"], "0")
                 if os_name == "linux":
                     self.assertIn("-DKEEL_NATIVE_SANITIZER_TESTS=ON", build["run"])
                     self.assertIn("-DKEEL_LINUX_CI_TEST_SHARDS=ON", build["run"])

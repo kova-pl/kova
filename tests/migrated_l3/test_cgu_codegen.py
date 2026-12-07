@@ -601,6 +601,26 @@ CTX_SLOT other "widget-fp" "widget.slot"
             for obj in objects:
                 self.assertTrue((self.work / obj).is_file(), obj)
 
+    def test_retained_self_link_archive_uses_the_cgu_cache(self):
+        self.env.update(KEEL_KEEP_SELF_LINK_ARCHIVE="1", KEEL_CACHE_DIR="")
+        helpers = "".join(f"fn helper{i}() -> i64 {{ return {i} }}\n" for i in range(8))
+        source = self.write("retained.keel", helpers + "fn main() -> i64 { print_i64(helper7()); return 0 }\n")
+        output = self.work / ("retained.exe" if sys.platform == "win32" else "retained")
+        archive = self.work / "retained.a"
+        hashes = []
+        for expected_hits in (0, 2):
+            result = self.command(self.compiler, "build", source, "--opt=0", "--self-link",
+                                  f"--keep-obj={archive}", "-o", output, "--timings", "--json",
+                                  cgu_count=2)
+            stats = json.loads(result.stdout)
+            self.assertEqual((stats["cgu_total"], stats["cgu_hits"]), (2, expected_hits), stats)
+            with archive.open("rb") as stream:
+                self.assertEqual(stream.read(8), b"!<arch>\n")
+            hashes.append(hashlib.sha256(archive.read_bytes()).hexdigest())
+            self.assertEqual(self.run_binary(output), (0, b"7\n"))
+            archive.unlink()
+        self.assertEqual(*hashes)
+
     @unittest.skipUnless(sys.platform == "win32", "COFF resolves undefined symbols before dead stripping")
     def test_coff_auto_cgu_recovers_dead_optional_reference(self):
         kir = synthetic_kir(helpers=64, steps=2) + """\

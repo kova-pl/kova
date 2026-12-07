@@ -320,7 +320,7 @@ class RoundTripTests(ArtifactFixture):
                 for relative in paths:
                     self.assertEqual((self.destination / Path(relative).name).read_bytes(), relative.encode())
         self.assertCountEqual((path.name for path in self.destination.iterdir()),
-                              ("kova.o", "keelc-stage2.o", "stage1-tests.o"))
+                              ("kova.o", "keelc-stage2.a", "stage1-tests.a"))
 
     def test_posix_layers_round_trip(self):
         for layer in ("bridge", "runtime", "compiler"):

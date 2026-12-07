@@ -26,8 +26,8 @@ MANIFEST_NAME = "cache-manifest.json"
 MANIFEST_SCHEMA = "kova-ci-cache-v1"
 CACHE_KEY_SCHEMA = "kova-ci-cache-key-v1"
 STAGE1_OBJECTS = {
-    "stage1-objects": ("stage1-bin/kova.o", "scalar-diagnostics/keelc-stage2.o"),
-    "stage1-harness": ("stage1-test-harness/stage1-tests.o",),
+    "stage1-objects": ("stage1-bin/kova.o", "scalar-diagnostics/keelc-stage2.a"),
+    "stage1-harness": ("stage1-test-harness/stage1-tests.a",),
 }
 LAYERS = ("compiler", "runtime", "bridge", *STAGE1_OBJECTS)
 HARNESS_INPUTS = (
