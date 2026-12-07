@@ -15,10 +15,10 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
     # Keep both relative and stage1-qualified imports on one source tree.
     source_root = work / "source"
     stage1 = source_root / "stage1"
-    shutil.copytree(ROOT / "stage1", stage1)
-    (source_root / "std").mkdir()
+    for tree in ("stage1", "std", "rt", "x"):
+        shutil.copytree(ROOT / tree, source_root / tree)
     environment["KEEL_INSTALLED_ROOT"] = str(source_root)
-    environment.setdefault("KEEL_STD_DIR", str(ROOT / "std"))
+    environment.setdefault("KEEL_STD_DIR", str(source_root / "std"))
     if "import keelc_s1\n" in source:
         driver = stage1 / "keelc_s1.keel"
         driver.write_text(driver.read_text(encoding="utf-8").replace(
