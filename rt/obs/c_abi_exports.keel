@@ -1,82 +1,23 @@
-// Register predicate VM for the native observation lease plan.
+// C ABI entry points for the native observation runtime.
 package rt.obs.c_abi_exports
 
 
 import rt.obs.wire.{NativeWireHeader, NATIVE_HEADER_BYTES, LEASE_FRESH, LEASE_REPLAYED,
     native_wire_version_valid, native_lease_admission_requested, native_request_fields_valid, native_client_header_valid}
 
-// Opcode numbers and instruction layout match rt_obs_stub.h.
-const NOP: u8 = 0
-const LOAD_FIELD: u8 = 1
-const EQ: u8 = 3
-const NOT: u8 = 11
-const BITAND: u8 = 12
-const RET: u8 = 13
-
-@repr(.c)
-struct NativePredInsn {
-    op: u8,
-    dst: u8,
-    src0: u8,
-    src1: u8,
-    field_idx: u32,
-    imm: i64,
-}
+import rt.obs.native_event_ring.{NativeEvent, tick_native_worker, emit_native_event}
+import rt.obs.native_ledger.{native_health, native_request}
+import rt.obs.pred_vm.{NativePredInsn, verify_native_plan, eval_native_plan}
 
 @export("keel_obs_pred_verify")
 fn obs_pred_verify(plan: *const NativePredInsn, count: u32, allowed_fields: u64, sensitive_fields: u64) -> bool {
-    let address = builtin.lossy_to[i64](builtin.addr(plan))
-    if address == 0 || count == 0 || count > 32 { return false }
-    let readable = allowed_fields & ~sensitive_fields
-    let mut initialized: u32 = 0
-    let length = builtin.to[i64](count)
-    for i in 0..length {
-        let insn = unsafe { ptr_load[NativePredInsn](address, i) }
-        if (insn.dst | insn.src0 | insn.src1) >= 16 || insn.op > RET { return false }
-        if insn.op == NOP { continue }
-        if insn.op == LOAD_FIELD && (insn.field_idx >= 3 || ((readable >> builtin.to[u64](insn.field_idx & 63)) & 1) == 0) {
-            return false
-        }
-        if insn.op >= EQ && ((initialized >> builtin.to[u32](insn.src0 & 15)) & 1) == 0 { return false }
-        if insn.op >= EQ && insn.op <= BITAND && insn.op != NOT && ((initialized >> builtin.to[u32](insn.src1 & 15)) & 1) == 0 {
-            return false
-        }
-        if insn.op == RET { return i + 1 == length }
-        initialized |= (1 as u32) << builtin.to[u32](insn.dst & 15)
-    }
-    return false
+    return verify_native_plan(builtin.lossy_to[i64](builtin.addr(plan)), count, allowed_fields, sensitive_fields)
 }
 
-// The stub publishes only plans accepted by obs_pred_verify.
 @export("keel_obs_pred_eval")
 fn obs_pred_eval(plan: *const NativePredInsn, count: u32, scalars: *const i64) -> bool {
-    let address = builtin.lossy_to[i64](builtin.addr(plan))
-    let fields = builtin.lossy_to[i64](builtin.addr(scalars))
-    let mut registers: [16]i64 = [0; 16]
-    for i in 0..builtin.to[i64](count) {
-        let insn = unsafe { ptr_load[NativePredInsn](address, i) }
-        let a = registers[builtin.to[i64](insn.src0 & 15)]
-        let b = registers[builtin.to[i64](insn.src1 & 15)]
-        let value: i64 = match insn.op {
-            0 => { continue }
-            1 => unsafe { ptr_load[i64](fields, builtin.to[i64](insn.field_idx)) }
-            2 => insn.imm
-            3 => if a == b { 1 } else { 0 }
-            4 => if a != b { 1 } else { 0 }
-            5 => if a < b { 1 } else { 0 }
-            6 => if a <= b { 1 } else { 0 }
-            7 => if a > b { 1 } else { 0 }
-            8 => if a >= b { 1 } else { 0 }
-            9 => if a != 0 && b != 0 { 1 } else { 0 }
-            10 => if a != 0 || b != 0 { 1 } else { 0 }
-            11 => if a == 0 { 1 } else { 0 }
-            12 => a & b
-            13 => { return a != 0 }
-            _ => { return false }
-        }
-        registers[builtin.to[i64](insn.dst & 15)] = value
-    }
-    return false
+    let fields = unsafe { ptr_load[[3]i64](builtin.lossy_to[i64](builtin.addr(scalars)), 0) }
+    return eval_native_plan(builtin.lossy_to[i64](builtin.addr(plan)), count, fields)
 }
 
 extern "C" fn keel_obs_wire_crc32(header: *const NativeWireHeader, payload: *const u8) -> u32
@@ -122,4 +63,34 @@ fn wire_finish_reply(header: *mut NativeWireHeader, payload: *const u8, admissio
         *header = reply
     }
     return NATIVE_HEADER_BYTES + builtin.to[usize](reply.payload_len)
+}
+
+
+@export("keel_obs_worker_tick")
+fn obs_worker_tick(stub: *mut u8, worker: u32) -> void {
+    tick_native_worker(builtin.lossy_to[i64](builtin.addr(stub)), worker)
+}
+
+@export("keel_obs_emit")
+fn obs_emit(stub: *mut u8, worker: u32, event: NativeEvent) -> u32 {
+    return emit_native_event(builtin.lossy_to[i64](builtin.addr(stub)), worker, event)
+}
+
+@export("keel_obs_health")
+fn obs_health(stub: *mut u8, pressure: u32) -> u32 {
+    return native_health(builtin.lossy_to[i64](builtin.addr(stub)), pressure)
+}
+
+@export("keel_obs_request")
+fn obs_request(stub: *mut u8, opcode: u16, body: *mut u8, length: *mut u32) -> u32 {
+    return native_request(builtin.lossy_to[i64](builtin.addr(stub)), opcode,
+        builtin.lossy_to[i64](builtin.addr(body)), builtin.lossy_to[i64](builtin.addr(length))).status
+}
+
+@export("keel_obs_request_admission")
+fn obs_request_admission(stub: *mut u8, opcode: u16, body: *mut u8, length: *mut u32, admission: *mut u32) -> u32 {
+    let response = native_request(builtin.lossy_to[i64](builtin.addr(stub)), opcode,
+        builtin.lossy_to[i64](builtin.addr(body)), builtin.lossy_to[i64](builtin.addr(length)))
+    unsafe { *admission = response.admission }
+    return response.status
 }

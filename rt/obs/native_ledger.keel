@@ -1,0 +1,331 @@
+// Single active native lease, lifetime idempotency ledger, and control budgets.
+package rt.obs.native_ledger
+
+import rt.atomic.{atomic_load_u64, atomic_store_u64}
+import rt.obs.native_event_ring.{EXPIRES, PLAN_COUNT, PROJECTION, PLAN, READ_DONE,
+    native_copy, native_now, active_site, publish_site, worker_count, worker_address, workers_quiescent,
+    worker_exhausted, worker_page_units, set_worker_page_units, reset_worker, ring_drops, read_native_ring}
+import rt.obs.pred_vm.{verify_native_plan}
+import rt.obs.wire.{LEASE_FRESH, LEASE_REPLAYED}
+
+// Native state offsets are asserted beside the PAL allocation in rt_obs_stub.c.
+const ATTEMPTS_PER_WORKER: i64 = 80
+const PAGES_PER_WORKER: i64 = 84
+const PROBE_UNITS: i64 = 88
+const SOFT_PRESSURE: i64 = 92
+const HARD_PRESSURE: i64 = 96
+const MAX_TTL: i64 = 104
+const BUDGET_WINDOW: i64 = 112
+const COOLDOWN: i64 = 120
+const PROBE_WINDOW: i64 = 128
+const SNAPSHOT_CALLBACK: i64 = 160
+const NEXT_SNAPSHOT: i64 = 176
+const DISABLED_GEN: i64 = 192
+const NEXT_ADMIT: i64 = 208
+const COOLDOWN_UNTIL: i64 = 216
+const PROBE_UNTIL: i64 = 224
+const BREAKER: i64 = 232
+const USED_KEYS: i64 = 236
+const KEYS: i64 = 760
+const RINGS_LIVE: i64 = 25344
+
+pub const OBS_OK: u32 = 0
+const PARTIAL: u32 = 1
+const UNAVAILABLE: u32 = 2
+const DENIED: u32 = 3
+const EXPIRED: u32 = 4
+const BAD_REQUEST: u32 = 5
+const BREAKER_OPEN: u32 = 6
+const CLOSED: u32 = 0
+const DEGRADED: u32 = 1
+const OPEN: u32 = 2
+const HALF_OPEN: u32 = 3
+
+const MANIFEST: u16 = 1
+const OVERVIEW: u16 = 2
+const OPEN_LEASE: u16 = 3
+const DRILL_DOWN: u16 = 4
+const CAUSAL_SLICE: u16 = 5
+const CLOSE_LEASE: u16 = 6
+const POLL_RING: u16 = 7
+
+const MAX_U64: u64 = 0xffffffffffffffff
+const MAX_KEYS: u32 = 1024
+const SITE_COUNT: u32 = 28
+pub const NATIVE_PAYLOAD_BYTES: u32 = 1568
+const AUTH_BYTES: u32 = 64
+const OPEN_PREFIX: u32 = 96
+const POLL_BYTES: u32 = 80
+const CLOSE_BYTES: u32 = 72
+const WINDOW_PREFIX: u32 = 28
+
+extern "C" fn keel_obs_pal_sites() -> i64
+extern "C" fn keel_obs_pal_warm(stub: i64) -> bool
+extern "C" fn keel_obs_pal_reclaim(stub: i64) -> void
+extern "C" fn keel_obs_pal_snapshot(stub: i64, opcode: u16, id: u64, generation: u32,
+    body: i64, length: i64) -> u32
+
+fn read_u32(address: i64) -> u32 { return unsafe { ptr_load[u32](address, 0) } }
+fn read_u64(address: i64) -> u64 { return unsafe { ptr_load[u64](address, 0) } }
+fn write_u32(address: i64, value: u32) -> void { unsafe { ptr_store[u32](address, 0, value) } }
+fn write_u64(address: i64, value: u64) -> void { unsafe { ptr_store[u64](address, 0, value) } }
+
+pub fn native_deadline(now: u64, duration: u64) -> u64 {
+    return if duration > MAX_U64 - now { MAX_U64 } else { now + duration }
+}
+
+fn reclaim_retired_rings(stub: i64) -> void {
+    if read_u32(stub + RINGS_LIVE) != 0 && active_site(stub) == 0 && workers_quiescent(stub) {
+        unsafe { keel_obs_pal_reclaim(stub) }
+        write_u32(stub + RINGS_LIVE, 0)
+    }
+}
+
+fn trip(stub: i64, now: u64) -> void {
+    publish_site(stub, 0)
+    let generation = builtin.lossy_to[usize](stub + DISABLED_GEN)
+    atomic_store_u64(generation, atomic_load_u64(generation, .Relaxed) + 1, .Relaxed)
+    write_u32(stub + BREAKER, OPEN)
+    write_u64(stub + COOLDOWN_UNTIL, native_deadline(now, read_u64(stub + COOLDOWN)))
+    write_u64(stub + PROBE_UNTIL, 0)
+}
+
+pub fn native_health(stub: i64, mut pressure: u32) -> u32 {
+    let now = native_now(stub)
+    if active_site(stub) != 0 && now >= read_u64(stub + EXPIRES) { publish_site(stub, 0) }
+    let soft = read_u32(stub + SOFT_PRESSURE)
+    let hard = read_u32(stub + HARD_PRESSURE)
+    let probe_until = read_u64(stub + PROBE_UNTIL)
+    let probe_exhausted = probe_until != 0 && worker_exhausted(worker_address(stub, 0))
+    if probe_until == 0 && active_site(stub) != 0 {
+        for i in 0..builtin.to[i64](worker_count(stub)) {
+            if pressure >= hard { break }
+            if worker_exhausted(worker_address(stub, builtin.lossy_to[u32](i))) { pressure += 1 }
+        }
+    }
+    if now == MAX_U64 { pressure = 0xffffffff }
+    let state = read_u32(stub + BREAKER)
+    if state == OPEN {
+        if now >= read_u64(stub + COOLDOWN_UNTIL) && pressure < soft {
+            write_u32(stub + BREAKER, HALF_OPEN)
+        }
+    } else if probe_exhausted || pressure >= hard || (pressure >= soft && state != CLOSED) {
+        trip(stub, now)
+    } else if pressure >= soft {
+        publish_site(stub, 0)
+        write_u32(stub + BREAKER, DEGRADED)
+    } else if state == DEGRADED || (probe_until != 0 && now >= probe_until) {
+        publish_site(stub, 0)
+        write_u64(stub + PROBE_UNTIL, 0)
+        write_u32(stub + BREAKER, CLOSED)
+    }
+    reclaim_retired_rings(stub)
+    return read_u32(stub + BREAKER)
+}
+
+pub struct NativeResponse {
+    pub status: u32,
+    pub admission: u32,
+}
+
+fn status(value: u32) -> NativeResponse {
+    return NativeResponse { status: value, admission: 0 }
+}
+
+fn lease_response(body: i64, out: i64, lease: u32, expires: u64) -> void {
+    write_u64(body, builtin.to[u64](lease))
+    write_u64(body + 8, expires)
+    write_u32(out, 16)
+}
+
+fn open_lease(stub: i64, body: i64, input: u32, out: i64, now: u64) -> NativeResponse {
+    let state = read_u32(stub + BREAKER)
+    if state == OPEN { return status(BREAKER_OPEN) }
+    if now == MAX_U64 { return status(UNAVAILABLE) }
+    if input < OPEN_PREFIX { return status(BAD_REQUEST) }
+    let count = read_u32(body + 92)
+    if count > 32 || input != OPEN_PREFIX + count * 16 { return status(BAD_REQUEST) }
+
+    let active = active_site(stub)
+    let used = read_u32(stub + USED_KEYS)
+    let key_lo = read_u64(body + 64)
+    let key_hi = read_u64(body + 72)
+    for i in 0..builtin.to[i64](used) {
+        let key = stub + KEYS + i * 24
+        if read_u64(key) == key_lo && read_u64(key + 8) == key_hi {
+            let lease = builtin.lossy_to[u32](i + 1)
+            lease_response(body, out, lease, read_u64(key + 16))
+            if active == 0 || lease != used { return status(EXPIRED) }
+            return NativeResponse { status: OBS_OK, admission: LEASE_REPLAYED }
+        }
+    }
+
+    let probe = state == HALF_OPEN
+    if active != 0 || state == DEGRADED || read_u64(stub + PROBE_UNTIL) != 0 ||
+        (!probe && now < read_u64(stub + NEXT_ADMIT)) || used == MAX_KEYS {
+        return status(DENIED)
+    }
+    let site = read_u32(body + 88)
+    let ttl = read_u64(body + 80)
+    let probe_window = read_u64(stub + PROBE_WINDOW)
+    if site == 0 || site > SITE_COUNT || ttl == 0 || ttl > read_u64(stub + MAX_TTL) || (probe && ttl < probe_window) {
+        return status(BAD_REQUEST)
+    }
+    let sites = unsafe { keel_obs_pal_sites() }
+    let anchor = sites + builtin.to[i64](site - 1) * 8
+    let allowed = builtin.to[u64](unsafe { ptr_load[u8](anchor, 6) })
+    let sensitive = builtin.to[u64](unsafe { ptr_load[u8](anchor, 7) })
+    let source_plan = body + builtin.to[i64](OPEN_PREFIX)
+    if !verify_native_plan(source_plan, count, allowed, sensitive) { return status(BAD_REQUEST) }
+    if !workers_quiescent(stub) { return status(UNAVAILABLE) }
+    if read_u32(stub + RINGS_LIVE) == 0 {
+        if !unsafe { keel_obs_pal_warm(stub) } { return status(UNAVAILABLE) }
+        write_u32(stub + RINGS_LIVE, 1)
+    }
+
+    let attempt_budget = read_u32(stub + ATTEMPTS_PER_WORKER)
+    let page_budget = read_u32(stub + PAGES_PER_WORKER)
+    let probe_budget = read_u32(stub + PROBE_UNITS)
+    for i in 0..builtin.to[i64](worker_count(stub)) {
+        let attempts = if !probe { attempt_budget } else if i == 0 { probe_budget / 2 } else { 0 as u32 }
+        let pages = if !probe { page_budget } else if i == 0 { probe_budget - attempts } else { 0 as u32 }
+        reset_worker(worker_address(stub, builtin.lossy_to[u32](i)), attempts, pages)
+    }
+
+    write_u32(stub + PROJECTION, builtin.truncate[u32](allowed & ~sensitive))
+    write_u32(stub + PLAN_COUNT, count)
+    native_copy(stub + PLAN, source_plan, builtin.to[usize](count) * 16)
+    let expires = native_deadline(now, if probe { probe_window } else { ttl })
+    write_u64(stub + EXPIRES, expires)
+    write_u64(stub + NEXT_ADMIT, native_deadline(now, read_u64(stub + BUDGET_WINDOW)))
+    write_u64(stub + PROBE_UNTIL, if probe { expires } else { 0 })
+    let entry = stub + KEYS + builtin.to[i64](used) * 24
+    write_u64(entry, key_lo)
+    write_u64(entry + 8, key_hi)
+    write_u64(entry + 16, expires)
+    let lease = used + 1
+    write_u32(stub + USED_KEYS, lease)
+    publish_site(stub, site)
+    lease_response(body, out, lease, expires)
+    return NativeResponse { status: OBS_OK, admission: LEASE_FRESH }
+}
+
+fn poll_ring(stub: i64, body: i64, input: u32, out: i64) -> u32 {
+    let id = read_u32(body + 72)
+    let limit = read_u32(body + 76)
+    if id >= worker_count(stub) || limit == 0 || limit > 16 { return BAD_REQUEST }
+    if input != POLL_BYTES {
+        if read_u32(body + builtin.to[i64](POLL_BYTES)) != 1 { return BAD_REQUEST }
+        let window = read_native_ring(stub, id, limit, body + builtin.to[i64](WINDOW_PREFIX))
+        write_u64(body, builtin.to[u64](window.tail))
+        write_u64(body + 8, builtin.to[u64](window.head))
+        write_u32(body + 16, window.dropped)
+        write_u32(body + 20, window.state)
+        write_u32(body + 24, window.count)
+        write_u32(out, WINDOW_PREFIX + window.count * 64)
+        return OBS_OK
+    }
+    let worker = worker_address(stub, id)
+    if worker_page_units(worker) == 0 { return PARTIAL }
+    let window = read_native_ring(stub, id, limit, body + 8)
+    // Legacy replies sample the cumulative drops after consuming the page.
+    let dropped = ring_drops(worker)
+    write_u32(body, window.count)
+    write_u32(body + 4, dropped)
+    write_u32(out, 8 + window.count * 64)
+    return if dropped != 0 || window.state != READ_DONE { PARTIAL } else { OBS_OK }
+}
+
+fn auth_matches(body: i64, stub: i64) -> bool {
+    let mut difference: u64 = 0
+    for i in 0..4 {
+        difference |= read_u64(body + 32 + i * 8) ^ read_u64(stub + 32 + i * 8)
+    }
+    if difference != 0 { return false }
+    for i in 0..4 {
+        if read_u64(body + i * 8) != read_u64(stub + i * 8) { return false }
+    }
+    return true
+}
+
+fn matches_active_lease(stub: i64, body: i64) -> bool {
+    return active_site(stub) != 0 && read_u64(body + 64) == builtin.to[u64](read_u32(stub + USED_KEYS))
+}
+
+fn snapshot(stub: i64, opcode: u16, body: i64, input: u32, out: i64) -> u32 {
+    if read_u64(stub + SNAPSHOT_CALLBACK) == 0 { return UNAVAILABLE }
+    let drill = opcode == DRILL_DOWN
+    if input != (if drill { 84 as u32 } else { 80 as u32 }) { return BAD_REQUEST }
+    let id = read_u64(body + 72)
+    let generation = if drill { read_u32(body + 80) } else { 0 as u32 }
+    if id == 0 || (drill && generation == 0) { return BAD_REQUEST }
+    if !matches_active_lease(stub, body) { return EXPIRED }
+    let state = read_u32(stub + BREAKER)
+    if state == DEGRADED || state == OPEN { return BREAKER_OPEN }
+
+    let workers = worker_count(stub)
+    let bounded = if workers < 16 { workers } else { 16 as u32 }
+    let charge: u32 = 4 + 16
+    for i in 0..builtin.to[i64](bounded) {
+        if worker_page_units(worker_address(stub, builtin.lossy_to[u32](i))) < charge { return PARTIAL }
+    }
+    for i in 0..builtin.to[i64](bounded) {
+        let worker = worker_address(stub, builtin.lossy_to[u32](i))
+        set_worker_page_units(worker, worker_page_units(worker) - charge)
+    }
+    let result = unsafe { keel_obs_pal_snapshot(stub, opcode, id, generation, body, out) }
+    if native_now(stub) < read_u64(stub + EXPIRES) { return result }
+    write_u32(out, 0)
+    publish_site(stub, 0)
+    return EXPIRED
+}
+
+pub fn native_request(stub: i64, opcode: u16, body: i64, out: i64) -> NativeResponse {
+    let input = read_u32(out)
+    write_u32(out, 0)
+    if opcode == MANIFEST {
+        if input != 0 { return status(BAD_REQUEST) }
+        native_copy(body, stub, 32)
+        native_copy(body + 32, unsafe { keel_obs_pal_sites() }, builtin.to[usize](SITE_COUNT) * 8)
+        write_u32(out, 32 + SITE_COUNT * 8)
+        return status(OBS_OK)
+    }
+    if opcode < OVERVIEW || opcode > POLL_RING || input < AUTH_BYTES || input > NATIVE_PAYLOAD_BYTES {
+        return status(BAD_REQUEST)
+    }
+    if !auth_matches(body, stub) { return status(DENIED) }
+
+    let now = native_now(stub)
+    if now >= read_u64(stub + EXPIRES) && active_site(stub) != 0 { publish_site(stub, 0) }
+    reclaim_retired_rings(stub)
+    if opcode == OVERVIEW {
+        if input != AUTH_BYTES { return status(BAD_REQUEST) }
+        let state = read_u32(stub + BREAKER)
+        if read_u64(stub + SNAPSHOT_CALLBACK) != 0 && state == CLOSED && now >= read_u64(stub + NEXT_SNAPSHOT) {
+            write_u64(stub + NEXT_SNAPSHOT, native_deadline(now, read_u64(stub + BUDGET_WINDOW)))
+            return status(unsafe { keel_obs_pal_snapshot(stub, opcode, 0, 0, body, out) })
+        }
+        write_u64(body, read_u64(stub + COOLDOWN_UNTIL))
+        write_u64(body + 8, atomic_load_u64(builtin.lossy_to[usize](stub + DISABLED_GEN), .Relaxed))
+        write_u32(body + 16, state)
+        write_u32(body + 20, worker_count(stub))
+        write_u32(out, 24)
+        return status(OBS_OK)
+    }
+    if opcode == OPEN_LEASE { return open_lease(stub, body, input, out, now) }
+
+    if opcode == DRILL_DOWN || opcode == CAUSAL_SLICE {
+        return status(snapshot(stub, opcode, body, input, out))
+    }
+    if opcode == CLOSE_LEASE {
+        if input != CLOSE_BYTES { return status(BAD_REQUEST) }
+    } else if input != POLL_BYTES && input != POLL_BYTES + 4 {
+        return status(BAD_REQUEST)
+    }
+    if !matches_active_lease(stub, body) { return status(EXPIRED) }
+    if opcode == POLL_RING { return status(poll_ring(stub, body, input, out)) }
+    if read_u32(stub + BREAKER) == HALF_OPEN { trip(stub, now) }
+    else { publish_site(stub, 0) }
+    reclaim_retired_rings(stub)
+    return status(OBS_OK)
+}

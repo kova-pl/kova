@@ -1,0 +1,217 @@
+// Native SPSC rings and worker-side lease publication.
+package rt.obs.native_event_ring
+
+import rt.atomic.{atomic_load_u32, atomic_store_u32, atomic_load_u64, atomic_store_u64, atomic_fence_acq_rel}
+import rt.obs.pred_vm.{eval_native_plan}
+
+@repr(.c)
+pub struct NativeEvent {
+    pub mono_ns: u64,
+    pub entity_id: u64,
+    pub request_tag: u64,
+    pub generation: u32,
+    pub site_id: u32,
+    pub worker_id: u32,
+    pub event_kind: u16,
+    pub flags: u16,
+    pub fields: [3]i64,
+}
+
+// Offsets shared with the native PAL allocation in rt_obs_stub.c. Each worker
+// owns its attempts and publication; the control thread owns tail and pages.
+pub const WORKER_COUNT: i64 = 72
+pub const RING_CAPACITY: i64 = 76
+pub const ACTIVE_SITE: i64 = 184
+pub const EXPIRES: i64 = 200
+pub const PLAN_COUNT: i64 = 240
+pub const PROJECTION: i64 = 244
+pub const PLAN: i64 = 248
+pub const RINGS: i64 = 25352
+pub const WORKERS: i64 = 25360
+pub const WORKER_BYTES: i64 = 64
+const READING_PLAN: i64 = 0
+const EXHAUSTED: i64 = 4
+const PUBLISHED: i64 = 8
+const TAIL: i64 = 16
+const ATTEMPTS: i64 = 20
+const PAGE_UNITS: i64 = 24
+
+const INACTIVE: u32 = 0
+const FILTERED: u32 = 1
+const RECORDED: u32 = 2
+const DROPPED: u32 = 3
+const THROTTLED: u32 = 4
+pub const READ_MORE: u32 = 0
+pub const READ_DONE: u32 = 1
+pub const READ_BUDGET_EXHAUSTED: u32 = 2
+
+extern "C" fn keel_obs_pal_now(stub: i64) -> u64
+extern "C" fn memcpy(dst: *mut u8, src: *const u8, size: usize) -> *mut u8
+
+pub fn native_copy(dst: i64, src: i64, size: usize) -> void {
+    unsafe { memcpy(ptr.from_addr[*mut u8](builtin.lossy_to[usize](dst)),
+        ptr.from_addr[*const u8](builtin.lossy_to[usize](src)), size) }
+}
+
+pub fn native_now(stub: i64) -> u64 {
+    return unsafe { keel_obs_pal_now(stub) }
+}
+
+pub fn active_site(stub: i64) -> u32 {
+    return atomic_load_u32(builtin.lossy_to[usize](stub + ACTIVE_SITE), .SeqCst)
+}
+
+pub fn publish_site(stub: i64, site: u32) -> void {
+    atomic_store_u32(builtin.lossy_to[usize](stub + ACTIVE_SITE), site, .SeqCst)
+}
+
+pub fn worker_count(stub: i64) -> u32 {
+    return unsafe { ptr_load[u32](stub + WORKER_COUNT, 0) }
+}
+
+pub fn worker_address(stub: i64, worker: u32) -> i64 {
+    return unsafe { ptr_load[i64](stub + WORKERS, 0) } + builtin.to[i64](worker) * WORKER_BYTES
+}
+
+// The controller clears the gate before checking all readers. Workers announce
+// before rechecking the gate. Both sides use sequential consistency.
+pub fn workers_quiescent(stub: i64) -> bool {
+    for i in 0..builtin.to[i64](worker_count(stub)) {
+        let worker = worker_address(stub, builtin.lossy_to[u32](i))
+        if atomic_load_u32(builtin.lossy_to[usize](worker + READING_PLAN), .SeqCst) != 0 { return false }
+    }
+    return true
+}
+
+pub fn worker_exhausted(worker: i64) -> bool {
+    return atomic_load_u32(builtin.lossy_to[usize](worker + EXHAUSTED), .Relaxed) != 0
+}
+
+pub fn worker_page_units(worker: i64) -> u32 {
+    return unsafe { ptr_load[u32](worker + PAGE_UNITS, 0) }
+}
+
+pub fn set_worker_page_units(worker: i64, units: u32) -> void {
+    unsafe { ptr_store[u32](worker + PAGE_UNITS, 0, units) }
+}
+
+pub fn reset_worker(worker: i64, attempts: u32, pages: u32) -> void {
+    unsafe { ptr_store[u32](worker + ATTEMPTS, 0, attempts) }
+    set_worker_page_units(worker, pages)
+    atomic_store_u64(builtin.lossy_to[usize](worker + PUBLISHED), 0, .Relaxed)
+    atomic_store_u32(builtin.lossy_to[usize](worker + TAIL), 0, .Relaxed)
+    atomic_store_u32(builtin.lossy_to[usize](worker + EXHAUSTED), 0, .Relaxed)
+}
+
+fn enter_plan(stub: i64, worker: i64) -> u32 {
+    atomic_store_u32(builtin.lossy_to[usize](worker + READING_PLAN), 1, .SeqCst)
+    return active_site(stub)
+}
+
+fn leave_plan(worker: i64) -> void {
+    atomic_store_u32(builtin.lossy_to[usize](worker + READING_PLAN), 0, .SeqCst)
+}
+
+pub fn tick_native_worker(stub: i64, id: u32) -> void {
+    if atomic_load_u32(builtin.lossy_to[usize](stub + ACTIVE_SITE), .Relaxed) == 0 || id >= worker_count(stub) {
+        return
+    }
+    let worker = worker_address(stub, id)
+    if enter_plan(stub, worker) != 0 && native_now(stub) >= unsafe { ptr_load[u64](stub + EXPIRES, 0) } {
+        publish_site(stub, 0)
+    }
+    leave_plan(worker)
+}
+
+fn ring_slot(stub: i64, capacity: u32, worker: u32, sequence: u32) -> i64 {
+    let index = worker * capacity + (sequence & (capacity - 1))
+    return unsafe { ptr_load[i64](stub + RINGS, 0) } + builtin.to[i64](index) * 64
+}
+
+fn emit_to_ring(stub: i64, worker: i64, id: u32, mut event: NativeEvent) -> u32 {
+    let attempts = unsafe { ptr_load[u32](worker + ATTEMPTS, 0) }
+    if attempts == 0 { return INACTIVE }
+    event.mono_ns = native_now(stub)
+    if event.mono_ns >= unsafe { ptr_load[u64](stub + EXPIRES, 0) } {
+        publish_site(stub, 0)
+        return INACTIVE
+    }
+    unsafe { ptr_store[u32](worker + ATTEMPTS, 0, attempts - 1) }
+    if attempts == 1 {
+        atomic_store_u32(builtin.lossy_to[usize](worker + EXHAUSTED), 1, .Relaxed)
+    }
+    let projection = unsafe { ptr_load[u32](stub + PROJECTION, 0) }
+    for i in 0..3 {
+        if (projection & ((1 as u32) << builtin.lossy_to[u32](i))) == 0 { event.fields[i] = 0 }
+    }
+    if !eval_native_plan(stub + PLAN, unsafe { ptr_load[u32](stub + PLAN_COUNT, 0) }, event.fields) {
+        return FILTERED
+    }
+
+    // A single release publishes both the exclusive head and cumulative drops.
+    let publication = builtin.lossy_to[usize](worker + PUBLISHED)
+    let published = atomic_load_u64(publication, .Relaxed)
+    let head = builtin.truncate[u32](published)
+    let tail = atomic_load_u32(builtin.lossy_to[usize](worker + TAIL), .Acquire)
+    let capacity = unsafe { ptr_load[u32](stub + RING_CAPACITY, 0) }
+    if head - tail == capacity {
+        atomic_store_u64(publication, published + ((1 as u64) << 32), .Release)
+        return DROPPED
+    }
+    event.worker_id = id
+    event.event_kind = builtin.truncate[u16](event.site_id)
+    unsafe { ptr_store[NativeEvent](ring_slot(stub, capacity, id, head), 0, event) }
+    atomic_store_u64(publication, published + 1, .Release)
+    return RECORDED
+}
+
+pub fn emit_native_event(stub: i64, id: u32, event: NativeEvent) -> u32 {
+    let site = atomic_load_u32(builtin.lossy_to[usize](stub + ACTIVE_SITE), .Relaxed)
+    if site == 0 || site != event.site_id || id >= worker_count(stub) { return INACTIVE }
+    // Pair with lease publication before checking the reset worker budget.
+    atomic_fence_acq_rel()
+    let worker = worker_address(stub, id)
+    if worker_exhausted(worker) { return THROTTLED }
+    let result = if enter_plan(stub, worker) == event.site_id { emit_to_ring(stub, worker, id, event) } else { INACTIVE }
+    leave_plan(worker)
+    return result
+}
+
+pub struct NativeReadWindow {
+    pub tail: u32,
+    pub head: u32,
+    pub dropped: u32,
+    pub state: u32,
+    pub count: u32,
+}
+
+pub fn ring_drops(worker: i64) -> u32 {
+    return builtin.truncate[u32](atomic_load_u64(builtin.lossy_to[usize](worker + PUBLISHED), .Relaxed) >> 32)
+}
+
+pub fn read_native_ring(stub: i64, id: u32, limit: u32, records: i64) -> NativeReadWindow {
+    let worker = worker_address(stub, id)
+    let tail = atomic_load_u32(builtin.lossy_to[usize](worker + TAIL), .Relaxed)
+    // One acquire fixes the producer boundary before copying or releasing slots.
+    let published = atomic_load_u64(builtin.lossy_to[usize](worker + PUBLISHED), .Acquire)
+    let head = builtin.truncate[u32](published)
+    let mut window = NativeReadWindow { tail: tail, head: head, dropped: builtin.truncate[u32](published >> 32),
+        state: READ_BUDGET_EXHAUSTED, count: 0 }
+    let units = worker_page_units(worker)
+    if units == 0 { return window }
+    let available = head - tail
+    let requested = if available < limit { available } else { limit }
+    let count = if requested < units - 1 { requested } else { units - 1 }
+    let remaining = units - 1 - count
+    set_worker_page_units(worker, remaining)
+    let capacity = unsafe { ptr_load[u32](stub + RING_CAPACITY, 0) }
+    for i in 0..builtin.to[i64](count) {
+        // The extended wire prefix is 28 bytes, so the destination may be unaligned.
+        native_copy(records + i * 64, ring_slot(stub, capacity, id, tail + builtin.lossy_to[u32](i)), 64)
+    }
+    atomic_store_u32(builtin.lossy_to[usize](worker + TAIL), tail + count, .Release)
+    if tail + count == head { window.state = READ_DONE }
+    else if remaining >= 2 { window.state = READ_MORE }
+    window.count = count
+    return window
+}
