@@ -578,6 +578,19 @@ class TestCommandTests(Fixture):
         self.assertIn("--parallel 3", kova[0])
         self.assertIn(str(self.cache / "cas"), kova[0])
 
+    def test_filter_reaches_kova_discovery(self):
+        self.stage0_archive()
+        result = self.cli(
+            "test", "--suite", "kova", "--parallel", "2",
+            "--filter", "tests/std_*/*.keel",
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        kova = [
+            line for line in self.commands() if line.startswith("discover ")
+        ]
+        self.assertEqual(len(kova), 1)
+        self.assertIn("--filter tests/std_*/*.keel", kova[0])
+
     def test_no_build_skips_cache_restore(self):
         result = self.cli("test", "--no-build", "--suite", "ctest")
         self.assertEqual(result.returncode, 0, result.stderr)
