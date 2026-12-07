@@ -101,12 +101,22 @@ try {
     if ($env:KOVA_SPLIT_DEBUGINFO -ne '0') {
         $debugBin = Join-Path $work "$debugName/bin"
         New-Item -ItemType Directory -Path $debugBin -Force | Out-Null
-        foreach ($pdb in @('kova.pdb', 'kova-obsd.pdb')) {
-            $pdbPath = Join-Path $build $pdb
+        $objcopy = Get-Command llvm-objcopy -ErrorAction Stop
+        foreach ($nameRoot in @('kova', 'kova-obsd')) {
+            $payload = Join-Path $bin "$nameRoot.exe"
+            if (-not (Test-Path -LiteralPath $payload -PathType Leaf)) { continue }
+            $pdbPath = Join-Path $build "$nameRoot.pdb"
             if (Test-Path -LiteralPath $pdbPath -PathType Leaf) {
-                Copy-Item -LiteralPath $pdbPath -Destination (Join-Path $debugBin $pdb)
-                $hasDebugSidecar = $true
+                Copy-Item -LiteralPath $pdbPath -Destination $debugBin
             }
+            else {
+                # Self-links carry COFF/DWARF symbols without a PDB.
+                & $objcopy.Source --only-keep-debug $payload (Join-Path $debugBin "$nameRoot.debug")
+                if ($LASTEXITCODE -ne 0) { throw "Could not extract debug symbols from $payload." }
+            }
+            & $objcopy.Source --strip-debug $payload
+            if ($LASTEXITCODE -ne 0) { throw "Could not strip debug symbols from $payload." }
+            $hasDebugSidecar = $true
         }
         if ($hasDebugSidecar) {
             Compress-Archive -LiteralPath (Join-Path $work $debugName) -DestinationPath $debugArchive -CompressionLevel Optimal
