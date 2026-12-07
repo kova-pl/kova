@@ -7,6 +7,7 @@ import std.fmt.{fmt_i64, fmt_u64}
 import std.crypto.{blake3_hex}
 import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str}
 import compile_baseline.r2_release_nonlto_cache.{r2_persistent_object_key}
+import opt.target_layout.{layout_target, llvm_scalar_layout}
 
 extern "C" fn keel_buf_take_text_value(h: i64) -> i64
 extern "C" fn keel_rt_host_strtod(text: String) -> f64
@@ -3646,6 +3647,14 @@ fn lkp_offsets(text: String) -> Result[Vec[u64], String] {
 }
 
 fn lkp_raw_query(triple: String, decls: String, llvm: String, capacity: i64) -> Result[LkpRawLayout, String] {
+    // The native scalar ABI is independent of the surrounding declarations.
+    // Other triples and aggregate shapes still require LLVM DataLayout.
+    if decls == "" && layout_target(triple).is_some() {
+        if let Some(layout) = llvm_scalar_layout(llvm) {
+            return Ok(LkpRawLayout { size: builtin.lossy_to[u64](layout.size()),
+                alignment: builtin.lossy_to[u64](layout.align()), offsets: Vec[u64].new() })
+        }
+    }
     let scalar = try lkp_layout_bytes(16)
     defer scalar.destroy()
     let error = try lkp_layout_bytes(512)
@@ -3745,7 +3754,8 @@ fn lkp_raw_type(plan: LkpLayoutPlan, llvm: String) -> Result[LkpRawLayout, Strin
         Some(value) => { return Ok(value) },
         None => {},
     }
-    let value = try lkp_raw_query(plan.triple, lkp_probe_text(plan), llvm, plan.offset_capacity)
+    let decls = if llvm_scalar_layout(llvm).is_some() { "" } else { lkp_probe_text(plan) }
+    let value = try lkp_raw_query(plan.triple, decls, llvm, plan.offset_capacity)
     let _insert = plan.metrics.insert(llvm, value)
     return Ok(value)
 }
