@@ -1370,6 +1370,7 @@ def status_report(root: Path, cache_dir: Path, preset: str | None) -> dict:
         "stage0": {
             "layer": "stage0",
             "target": target,
+            "version": lock["stage0_version"],
             "state": "HIT" if stage0 is not None else "MISS",
             "status": "HIT" if stage0 is not None else "MISS",
             "path": str(stage0) if stage0 is not None else None,

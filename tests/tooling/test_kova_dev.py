@@ -369,6 +369,7 @@ class StatusTests(Fixture):
         self.assertRegex(document["compiler_cache_key"], r"^[0-9a-f]{64}$")
         self.assertRegex(document["runtime_cache_key"], r"^[0-9a-f]{64}$")
         self.assertRegex(document["native_bridge_key"], r"^[0-9a-f]{64}$")
+        self.assertEqual(document["stage0"]["version"], "v0.4.3")
         for name in ("stage0", "native_sdk", "compiler", "runtime"):
             self.assertEqual(document[name]["state"], "MISS")
         self.assertIn("compiler_cache_key", document["keys"])
