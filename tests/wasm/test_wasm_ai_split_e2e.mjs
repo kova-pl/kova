@@ -10,7 +10,7 @@ import {gzipSync} from "node:zlib"
 import {createTraceRecorder} from "../../std/wasm/loader/keel-trace-recorder.mjs"
 
 const inputs = process.argv.slice(2)
-const compilers = inputs.length ? inputs : ["build/wave-int-rfc6-rfc7/keelc"]
+const compilers = inputs.length ? inputs : [`build/wave-int-rfc6-rfc7/kova${process.platform === "win32" ? ".exe" : ""}`]
 const target = "--target=wasm32-unknown-unknown"
 const loaderFiles = ["keel-loader.mjs", "keel-wasm-host.mjs"]
 

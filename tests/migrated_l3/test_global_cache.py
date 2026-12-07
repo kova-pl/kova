@@ -151,10 +151,10 @@ def compiler_candidates():
     if configured:
         yield Path(configured)
     for preset in BUILD_PRESETS:
-        yield ROOT / "build" / preset / f"keelc{SUFFIX}"
-        yield ROOT / "build" / preset / "stage1-bin" / f"keelc{SUFFIX}"
-    yield BUILD / f"keelc{SUFFIX}"
-    yield BUILD / "stage1-bin" / f"keelc{SUFFIX}"
+        yield ROOT / "build" / preset / f"kova{SUFFIX}"
+        yield ROOT / "build" / preset / "stage1-bin" / f"kova{SUFFIX}"
+    yield BUILD / f"kova{SUFFIX}"
+    yield BUILD / "stage1-bin" / f"kova{SUFFIX}"
 
 
 def compiler() -> Path:

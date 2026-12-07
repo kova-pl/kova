@@ -29,7 +29,7 @@ import tempfile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/keelc")).resolve()
+KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 SEED_BOOT_BIN = KEELC_BIN.with_name("keelc-seed-boot")
 BUILD_LIB_DIR = KEELC_BIN.parent
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))

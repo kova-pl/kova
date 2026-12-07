@@ -44,10 +44,10 @@ def compiler() -> Path:
             if candidate.is_file() and os.access(candidate, os.X_OK):
                 COMPILER = candidate.resolve()
                 return COMPILER
-    candidates = [BUILD / "keelc", BUILD / "stage1-bin" / "keelc", BUILD / "keelc-seed-boot"]
+    candidates = [BUILD / "kova", BUILD / "stage1-bin" / "kova", BUILD / "keelc-seed-boot"]
     for preset in BUILD_PRESETS:
-        candidates.extend((ROOT / "build" / preset / "keelc",
-                           ROOT / "build" / preset / "stage1-bin" / "keelc"))
+        candidates.extend((ROOT / "build" / preset / "kova",
+                           ROOT / "build" / preset / "stage1-bin" / "kova"))
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             COMPILER = candidate

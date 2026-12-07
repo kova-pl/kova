@@ -5,12 +5,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 
 if [[ -n "${KEELC:-}" && -x "${KEELC}" ]]; then
     COMPILER="${KEELC}"
-elif [[ -x "${ROOT}/build/keelc" ]]; then
-    COMPILER="${ROOT}/build/keelc"
-elif command -v keelc >/dev/null 2>&1; then
-    COMPILER="$(command -v keelc)"
+elif [[ -x "${ROOT}/build/kova" ]]; then
+    COMPILER="${ROOT}/build/kova"
+elif command -v kova >/dev/null 2>&1; then
+    COMPILER="$(command -v kova)"
 else
-    echo "error: keelc not found (set KEELC or build ${ROOT}/build/keelc)" >&2
+    echo "error: kova not found (set KEELC or build ${ROOT}/build/kova)" >&2
     exit 127
 fi
 

@@ -32,7 +32,7 @@ def compiler() -> Path:
         return COMPILER
     configured = os.environ.get('KEELC')
     candidates = [Path(configured)] if configured else []
-    candidates.extend([BUILD / f'keelc{SUFFIX}', BUILD / 'stage1-bin' / f'keelc{SUFFIX}'])
+    candidates.extend([BUILD / f'kova{SUFFIX}', BUILD / 'stage1-bin' / f'kova{SUFFIX}'])
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             COMPILER = candidate.resolve()

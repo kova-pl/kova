@@ -1653,6 +1653,8 @@ if(KEEL_NODE_EXECUTABLE)
                 add_test(NAME keelc_wasm_stdlib_tier2 COMMAND "${KEEL_NODE_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_stdlib_tier2.mjs"
                     "${CMAKE_CURRENT_BINARY_DIR}")
+                set_tests_properties(keelc_wasm_stdlib_tier2 PROPERTIES
+                    ENVIRONMENT "KEELC=${_keel_public_exe}")
             endif()
         endif()
         if(KEEL_HAS_RUNTIME_wasm64)

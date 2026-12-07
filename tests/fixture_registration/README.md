@@ -18,7 +18,7 @@ The directory is also a standalone CTest project:
 
 ```sh
 cmake -S tests/fixture_registration -B /tmp/keel-fixture-registration \
-    -DKEELC_BIN=/path/to/keelc
+    -DKEELC_BIN=/path/to/kova
 ctest --test-dir /tmp/keel-fixture-registration --output-on-failure
 ```
 

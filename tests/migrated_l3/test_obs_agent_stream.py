@@ -24,16 +24,16 @@ import unittest
 ROOT = Path(__file__).resolve().parents[2]
 STAGE1 = ROOT / "stage1"
 STD = ROOT / "std"
-# The acceptance preset writes build/macos-arm64-release/keelc beside the
+# The acceptance preset writes build/macos-arm64-release/kova beside the
 # runtime archives.  Honor KEELC and other preset directories when present.
 DEFAULT_COMPILER = next(
     (path for path in (
         Path(os.environ["KEELC"]) if os.environ.get("KEELC") else None,
-        ROOT / "build" / "macos-arm64-release" / "keelc",
-        ROOT / "build" / "macos-arm64-debug" / "keelc",
-        ROOT / "build" / "keelc",
+        ROOT / "build" / "macos-arm64-release" / "kova",
+        ROOT / "build" / "macos-arm64-debug" / "kova",
+        ROOT / "build" / "kova",
     ) if path is not None and path.is_file()),
-    ROOT / "build" / "macos-arm64-release" / "keelc",
+    ROOT / "build" / "macos-arm64-release" / "kova",
 )
 
 # Exact bytes for "quote=\" slash=\\ newline=\n control=\x01 \xc3\xa9\xff".

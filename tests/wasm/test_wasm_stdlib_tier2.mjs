@@ -554,7 +554,7 @@ test("Tier 2 WebAssembly stdlib", async t => {
   })
 
   const stage0 = process.argv[3] ? resolve(process.argv[3]) : undefined
-  const stage1 = join(buildDir, "keelc" + suffix)
+  const stage1 = resolve(process.env.KEELC ?? join(buildDir, "kova" + suffix))
   const compilers = [[stage1, "Stage-1"]]
   if (stage0) compilers.unshift([stage0, "Stage-0"])
   for (const [compiler, label] of compilers) {

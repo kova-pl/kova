@@ -20,5 +20,5 @@ Run the suite with a temporary build directory:
 ```
 
 The runner honors `KEELC`, forwards extra flags such as `--sanitize=mem` to
-`keelc test`, defaults to `build/keelc` (falling back to `keelc` on `PATH`),
+`kova test`, defaults to `build/kova` (falling back to `kova` on `PATH`),
 and removes its temporary directory on exit.

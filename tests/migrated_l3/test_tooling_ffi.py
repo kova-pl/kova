@@ -1,6 +1,6 @@
 """Port tests/test_tooling_ffi.cpp to the public compiler and generated C ABI.
 
-Run with python3 test_tooling_ffi.py /path/to/keelc [--bootstrap /path/to/keelc-bootstrap].
+Run with python3 test_tooling_ffi.py /path/to/kova [--bootstrap /path/to/keelc-bootstrap].
 A sibling keelc-bootstrap is used by default when available.
 """
 

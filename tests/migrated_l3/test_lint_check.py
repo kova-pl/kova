@@ -86,7 +86,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def run_cli(self, arguments, compiler=None, cwd=None, env=None, timeout=120):
         executable = compiler or COMPILER
-        self.assertTrue(executable, 'a keelc executable is required')
+        self.assertTrue(executable, 'a kova executable is required')
         return subprocess.run([str(executable), *(str(argument) for argument in arguments)], capture_output=True, text=True, cwd=None if cwd is None else str(cwd), env=self.base_env if env is None else env, timeout=timeout)
 
     def run_lint(self, *arguments, compiler=None, cwd=None, env=None, timeout=120):
@@ -901,7 +901,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         """Blocked runtime OOM rollback mapping (C++ 1917-1961)."""
 
 def default_compiler():
-    candidate = ROOT / 'build/macos-arm64-release/keelc'
+    candidate = ROOT / 'build/macos-arm64-release/kova'
     return str(candidate) if candidate.is_file() else ''
 
 def main():
@@ -912,7 +912,7 @@ def main():
     global COMPILER, BOOTSTRAP
     compiler = arguments.compiler or default_compiler()
     if not compiler:
-        parser.error('provide the path to keelc')
+        parser.error('provide the path to kova')
     if not Path(compiler).is_file():
         parser.error(f'compiler does not exist: {compiler}')
     COMPILER = canonical_path(compiler)

@@ -17,17 +17,17 @@ resolve_compiler() {
         return 1
     fi
 
-    if [ -x "$ROOT/build/keelc" ]; then
-        printf '%s\n' "$ROOT/build/keelc"
+    if [ -x "$ROOT/build/kova" ]; then
+        printf '%s\n' "$ROOT/build/kova"
         return 0
     fi
-    if command -v keelc >/dev/null 2>&1; then
-        command -v keelc
+    if command -v kova >/dev/null 2>&1; then
+        command -v kova
         return 0
     fi
 
-    printf 'error: keelc not found; set KEELC, build %s, or add keelc to PATH\n' \
-        "$ROOT/build/keelc" >&2
+    printf 'error: kova not found; set KEELC, build %s, or add kova to PATH\n' \
+        "$ROOT/build/kova" >&2
     return 1
 }
 

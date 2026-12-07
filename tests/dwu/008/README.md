@@ -30,14 +30,14 @@ for encoding. The dynamic table copies inserted fields into its own storage.
 ## Run
 
 The compilable test sources use the `.keel` suffix because the current bootstrap
-`keelc` consumes `.keel`; documentation for the Kova project uses `.kova`.
+`kova` consumes `.keel`; documentation for the Kova project uses `.kova`.
 
 ```sh
 tests/dwu/008/run.sh
 ```
 
 The runner builds both test binaries in a fresh temporary directory, executes
-them, and removes that directory on exit. It looks for `build/keelc`, then an
-executable `build/*/keelc` in the repository, then `keelc` on `PATH`. Set `KEELC`
+them, and removes that directory on exit. It looks for `build/kova`, then an
+executable `build/*/kova` in the repository, then `kova` on `PATH`. Set `KEELC`
 to override compiler discovery with a command name or a compiler path. Relative
 compiler paths are resolved from the repository root.
