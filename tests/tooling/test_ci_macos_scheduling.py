@@ -29,6 +29,21 @@ def load_workflow(name: str):
     return text, yaml.safe_load(text)
 
 
+def shell_continued_command(run: str, command: str) -> str:
+    lines = run.splitlines()
+    for index, line in enumerate(lines):
+        if not line.strip().startswith(command):
+            continue
+        block = [line]
+        while block[-1].rstrip().endswith("\\"):
+            index += 1
+            if index == len(lines):
+                raise AssertionError(f"unterminated shell command: {command}")
+            block.append(lines[index])
+        return "\n".join(block)
+    raise AssertionError(f"shell command not found: {command}")
+
+
 def run_record(identifier: int, status: str) -> dict[str, object]:
     return {
         "id": identifier,
@@ -443,10 +458,23 @@ class NightlyWorkflowSchedulingTests(unittest.TestCase):
 
     def test_macos_prebuilt_stage0_contract(self):
         macos = self.jobs["macos-arm64"]
-        configure = next(
-            step for step in macos["steps"]
+        steps = macos["steps"]
+        configure_indexes = [
+            index for index, step in enumerate(steps)
             if step.get("name") == "Configure and build"
-        )
+        ]
+        self.assertEqual(len(configure_indexes), 1)
+        configure_index = configure_indexes[0]
+        configure = steps[configure_index]
+
+        step_ids = [step.get("id") for step in steps]
+        self.assertEqual(step_ids.count("setup-kova"), 1)
+        self.assertEqual(step_ids.count("prebuilt"), 1)
+        setup_kova_index = step_ids.index("setup-kova")
+        prebuilt_index = step_ids.index("prebuilt")
+        self.assertLess(setup_kova_index, prebuilt_index)
+        self.assertLess(prebuilt_index, configure_index)
+
         self.assertEqual(
             configure["env"]["PREBUILT_KOVA"],
             "${{ steps.prebuilt.outputs.kova }}",
@@ -462,9 +490,13 @@ class NightlyWorkflowSchedulingTests(unittest.TestCase):
             configure["run"].index("cmake --preset macos-arm64-release"),
         )
         self.assertEqual(configure["run"].count("-DKOVA_PREBUILT_COMPILER="), 1)
+        configure_command = shell_continued_command(
+            configure["run"], "cmake --preset macos-arm64-release "
+        )
+        self.assertIn('"${cache_args[@]}"', configure_command)
 
         verification_steps = [
-            step for step in macos["steps"]
+            step for step in steps
             if step.get("name") == "Verify public compiler bootstrap fixed point"
         ]
         self.assertEqual(len(verification_steps), 1)
