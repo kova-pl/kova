@@ -215,6 +215,18 @@ class WorkflowCacheTests(unittest.TestCase):
                     prune = next(step for step in steps if step.get("id") == "prune-cas")
                     self.assert_cache_save(steps, CAS_DIR, restore["with"]["key"], prune)
 
+    def test_windows_ctest_archive_uses_workspace_as_current_directory(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        for action, job in (("Pack", "build"), ("Unpack", "tests")):
+            with self.subTest(action=action):
+                step = next(step for step in jobs[f"windows-x64-{job}"]["steps"]
+                            if step.get("name") == f"{action} the CTest inputs")
+                self.assertEqual(step["shell"], "bash")
+                self.assertNotRegex(step["run"].replace("\\\n", " "), r"\btar\s+[^\n]*\s-C\s")
+                self.assertIn('workspace=$(cygpath -au "$workspace")', step["run"])
+                self.assertIn('runner_temp=$(cygpath -au "$runner_temp")', step["run"])
+                self.assertIn('cd "$workspace"', step["run"])
+
     @unittest.skipUnless(shutil.which("ctest") and shutil.which("bash"), "requires CTest and Bash")
     def test_shards_cover_the_ctest_inventory_once(self):
         workflow = load_workflow(WORKFLOWS / "ci.yml")
