@@ -31,6 +31,8 @@ typedef struct ready_task {
     keel_obs_entity_snap_t progress;
 } ready_task_t;
 
+enum { READY_TASK_CACHE_CAPACITY = 64 };
+
 struct obs_slot {
     ready_task_t* task;
     obs_slot_t* next_free;
@@ -156,6 +158,9 @@ static void free_workers(ws_worker_t* workers) {
 
 struct ready_sched {
     admission_t admission;
+    /* Idle queue descriptors are linked and counted under admission.gate. */
+    ready_task_t* free_tasks;
+    size_t cached_tasks;
     keel_os_cond_t work_changed;
     _Atomic uint64_t work_epoch;
     atomic_int sleeping_workers;
@@ -550,10 +555,14 @@ static void admission_accept(admission_t* admission) {
     ++admission->stats.active_tasks;
 }
 
-static void admission_complete(admission_t* admission) {
-    keel_os_mutex_lock(&admission->gate);
+static void admission_complete_locked(admission_t* admission) {
     ++admission->stats.completed_total;
     if (--admission->stats.active_tasks == 0) keel_os_cond_broadcast(&admission->drained);
+}
+
+static void admission_complete(admission_t* admission) {
+    keel_os_mutex_lock(&admission->gate);
+    admission_complete_locked(admission);
     keel_os_mutex_unlock(&admission->gate);
 }
 
@@ -711,6 +720,11 @@ static bool ready_sched_wait_wakes(ready_sched_t* sched, uint64_t deadline_ns) {
 
 static void ready_sched_destroy(ready_sched_t* sched) {
     (void)ready_sched_wait_wakes(sched, 0);
+    while (sched->free_tasks) {
+        ready_task_t* task = sched->free_tasks;
+        sched->free_tasks = task->next;
+        free(task);
+    }
     if (sched->local_shared_stack) {
         keel_stack_release(&sched->stacks, sched->local_shared_stack);
         sched->local_shared_stack = NULL;
@@ -1004,15 +1018,26 @@ static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t f
     keel_os_mutex_lock(&admission->gate);
     keel_spawn_err_t status = admission_status(admission);
     if (status == KEEL_SPAWN_OK) {
-        ready_task_t* task = calloc(1, sizeof(*task));
+        ready_task_t* task = sched->free_tasks;
+        if (task) {
+            sched->free_tasks = task->next;
+            --sched->cached_tasks;
+            *task = (ready_task_t){0};
+        } else {
+            task = calloc(1, sizeof(*task));
+        }
+        keel_sched_obs_worker_t* obs = sched->local_obs;
+        if (!obs) {
+            ws_worker_t* worker = &sched->workers[admission->stats.spawned_total % sched->num_workers];
+            obs = &worker->obs;
+            if (!cache) cache = &worker->fibers;
+        }
         if (task) {
             task->rec = sched->freeze_enabled
                 ? keel_exec_create_deferred(fn, arg, &sched->stacks)
                 : keel_exec_create(fn, arg, &sched->stacks, cache);
         }
         if (task && task->rec) {
-            keel_sched_obs_worker_t* obs = sched->local_obs;
-            if (!obs) obs = &sched->workers[admission->stats.spawned_total % sched->num_workers].obs;
             obs_register(obs, task);
             task->sched = sched;
             keel_exec_attach(task->rec, task, &ready_ops);
@@ -1030,6 +1055,19 @@ static keel_spawn_err_t ready_sched_spawn(ready_sched_t* sched, keel_coro_fn_t f
     }
     keel_os_mutex_unlock(&admission->gate);
     return status;
+}
+
+static void ready_task_complete(ready_sched_t* sched, ready_task_t* task) {
+    keel_os_mutex_lock(&sched->admission.gate);
+    if (sched->cached_tasks < READY_TASK_CACHE_CAPACITY) {
+        task->next = sched->free_tasks;
+        sched->free_tasks = task;
+        ++sched->cached_tasks;
+        task = NULL;
+    }
+    admission_complete_locked(&sched->admission);
+    keel_os_mutex_unlock(&sched->admission.gate);
+    free(task);
 }
 
 static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_t* task,
@@ -1153,8 +1191,7 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     if (finished) {
         if (was_on_shared) *busy = NULL;
         keel_exec_recycle(rec, worker ? &worker->fibers : &sched->local_fibers);
-        free(task);
-        admission_complete(&sched->admission);
+        ready_task_complete(sched, task);
         if (was_on_shared) {
             while ((task = ready_pop(waiting, true))) ready_task_woken(task, task->rec);
         }
