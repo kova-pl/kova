@@ -328,6 +328,41 @@ bool keel_debug_elf_phdr_load_bias(uintptr_t phdr_addr, uint64_t phoff, size_t p
     return true;
 }
 
+static bool elf_note_aligned_end(size_t start, uint32_t length, size_t alignment,
+                                 size_t remaining, size_t* end) {
+    if (length > remaining - start) return false;
+    const size_t unaligned_end = start + length;
+    const size_t padding = (alignment - unaligned_end % alignment) % alignment;
+    if (padding > remaining - unaligned_end) return false;
+    *end = unaligned_end + padding;
+    return true;
+}
+
+__attribute__((visibility("hidden")))
+void keel_debug_elf_note_build_id(const uint8_t* note, size_t remaining, uint64_t segment_align,
+                                  char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE]) {
+    if (segment_align > 4 && segment_align != 8) return;
+    const size_t alignment = segment_align == 8 ? 8 : 4;
+    const uint32_t gnu_build_id = 3; /* NT_GNU_BUILD_ID */
+
+    /* ELF note headers contain three native-endian words in both ELF classes. */
+    uint32_t header[3];
+    while (remaining >= sizeof(header)) {
+        memcpy(header, note, sizeof(header));
+        const uint32_t namesz = header[0], descsz = header[1], type = header[2];
+        size_t desc, next;
+        /* Both offsets are aligned relative to the start of this note. */
+        if (!elf_note_aligned_end(sizeof(header), namesz, alignment, remaining, &desc) ||
+            !elf_note_aligned_end(desc, descsz, alignment, remaining, &next))
+            break;
+        if (type == gnu_build_id && namesz == 4 && memcmp(note + sizeof(header), "GNU", 4) == 0 &&
+            descsz <= (KEEL_DEBUG_IMAGE_BUILD_ID_SIZE - 1) / 2)
+            hex_bytes(build_id, KEEL_DEBUG_IMAGE_BUILD_ID_SIZE, note + desc, descsz);
+        note += next;
+        remaining -= next;
+    }
+}
+
 #endif
 
 #if defined(__APPLE__)
@@ -407,24 +442,7 @@ static bool publish_elf_image(const ElfW(Phdr)* phdr, size_t phnum, uintptr_t sl
                                                 (segment->p_flags & PF_R) != 0);
                 if (note) break;
             }
-            if (!note) continue;
-            size_t remaining = header->p_filesz;
-            while (remaining >= sizeof(ElfW(Nhdr))) {
-                ElfW(Nhdr) header_note;
-                memcpy(&header_note, note, sizeof(header_note));
-                note += sizeof(header_note);
-                remaining -= sizeof(header_note);
-                const uint64_t name_size = ((uint64_t)header_note.n_namesz + 3) & ~UINT64_C(3);
-                const uint64_t desc_size = ((uint64_t)header_note.n_descsz + 3) & ~UINT64_C(3);
-                if (name_size > remaining || desc_size > remaining - name_size) break;
-                if (header_note.n_type == NT_GNU_BUILD_ID && header_note.n_namesz == 4 &&
-                    memcmp(note, "GNU", 4) == 0 &&
-                    header_note.n_descsz <= (sizeof(build_id) - 1) / 2) {
-                    hex_bytes(build_id, sizeof(build_id), note + name_size, header_note.n_descsz);
-                }
-                note += name_size + desc_size;
-                remaining -= name_size + desc_size;
-            }
+            if (note) keel_debug_elf_note_build_id(note, header->p_filesz, header->p_align, build_id);
         }
     }
     if (low == UINT64_MAX || high <= low) return false;

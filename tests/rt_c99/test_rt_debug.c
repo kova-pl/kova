@@ -162,6 +162,9 @@ extern const uint8_t* keel_debug_elf_note_data(uintptr_t slide, const elf_file_m
 extern bool keel_debug_elf_phdr_load_bias(uintptr_t phdr_addr, uint64_t phoff, size_t phnum,
                                          size_t phent, const elf_file_mapping_t* load,
                                          uintptr_t* slide);
+extern void keel_debug_elf_note_build_id(const uint8_t* note, size_t remaining,
+                                        uint64_t segment_align,
+                                        char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE]);
 
 static void test_elf_note_mapping(void) {
     uint8_t mapped[64] = {0};
@@ -210,6 +213,42 @@ static void test_elf_phdr_load_bias(void) {
     table_load.filesz = 0x80;
     require(!keel_debug_elf_phdr_load_bias(phdr_addr, phoff, phnum, phent, &table_load, &slide),
             "ELF program-header table extended beyond the file-backed portion of the load");
+}
+
+static void test_elf_note_alignment(void) {
+    const uint32_t first_header[] = {4, 4, 1};
+    const uint32_t build_id_header[] = {4, 20, 3}; /* NT_GNU_BUILD_ID */
+    const uint8_t digest[] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+        0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13,
+    };
+    const char* expected = "000102030405060708090a0b0c0d0e0f10111213";
+    uint8_t notes[64] = {0};
+    memcpy(notes, first_header, sizeof(first_header));
+    memcpy(notes + 12, "GNU", 4);
+    memcpy(notes + 16, "data", 4);
+    memcpy(notes + 24, build_id_header, sizeof(build_id_header));
+    memcpy(notes + 36, "GNU", 4);
+    memcpy(notes + 40, digest, sizeof(digest));
+
+    char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE] = {0};
+    keel_debug_elf_note_build_id(notes, sizeof(notes), 8, build_id);
+    require(strcmp(build_id, expected) == 0, "8-byte-aligned GNU build ID was missed");
+
+    build_id[0] = '\0';
+    keel_debug_elf_note_build_id(notes + 24, 36, 0, build_id);
+    require(strcmp(build_id, expected) == 0, "default ELF note alignment did not parse a build ID");
+
+    build_id[0] = '\0';
+    keel_debug_elf_note_build_id(notes, sizeof(notes), 16, build_id);
+    require(!build_id[0], "unsupported ELF note alignment was accepted");
+    keel_debug_elf_note_build_id(notes, 59, 8, build_id);
+    require(!build_id[0], "truncated GNU build ID was accepted");
+
+    const uint32_t oversized = UINT32_MAX;
+    memcpy(notes + 24, &oversized, sizeof(oversized));
+    keel_debug_elf_note_build_id(notes, sizeof(notes), 8, build_id);
+    require(!build_id[0], "oversized ELF note name was accepted");
 }
 #endif
 
@@ -929,6 +968,7 @@ int main(int argc, char** argv) {
 #if defined(__APPLE__) || defined(__linux__)
     test_elf_note_mapping();
     test_elf_phdr_load_bias();
+    test_elf_note_alignment();
 #endif
 #if defined(__APPLE__) || defined(__GLIBC__)
     verify_allocation_watch();
