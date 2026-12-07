@@ -602,23 +602,37 @@ CTX_SLOT other "widget-fp" "widget.slot"
                 self.assertTrue((self.work / obj).is_file(), obj)
 
     def test_retained_self_link_archive_uses_the_cgu_cache(self):
-        self.env.update(KEEL_KEEP_SELF_LINK_ARCHIVE="1", KEEL_CACHE_DIR="")
-        helpers = "".join(f"fn helper{i}() -> i64 {{ return {i} }}\n" for i in range(8))
-        program = helpers + "fn main() -> i64 { print_i64(helper7()); return 0 }\n"
+        self.env.update(KEEL_KEEP_SELF_LINK_ARCHIVE="1", KEEL_CACHE_DIR="",
+                        KEEL_FRONTEND_CACHE="1", KOVA_CACHE_STATS="1", KEEL_CGU_COUNT="2")
+        helper = Path(__file__).resolve().parents[2] / "scripts/ci_cache_helper.py"
+        helpers = "".join(f"pub fn helper{i}() -> i64 {{ return {i} }}\n" for i in range(8))
+        program = "import helpers\nfn main() -> i64 { print_i64(helper7()); return 0 }\n"
         exe = "retained.exe" if sys.platform == "win32" else "retained"
         hashes = []
         for checkout, expected_hits, answer in (("cold", 0, 7), ("relocated", 2, 7), ("edited", 1, 17)):
             directory = self.work / checkout
-            directory.mkdir()
-            source = directory / "retained.keel"
-            source.write_text(program.replace("return 7 }", f"return {answer} }}"), encoding="utf-8")
-            output = directory / exe
-            archive = directory / "retained.a"
-            result = self.command(self.compiler, "build", source, "--opt=0", "--self-link",
-                                  f"--keep-obj={archive}", "-o", output, "--timings", "--json",
-                                  cgu_count=2)
-            stats = json.loads(result.stdout)
-            self.assertEqual((stats["cgu_total"], stats["cgu_hits"]), (2, expected_hits), stats)
+            sources = directory / "stage1"
+            sources.mkdir(parents=True)
+            source = sources / "retained.keel"
+            source.write_text(program, encoding="utf-8")
+            (sources / "helpers.keel").write_text(
+                helpers.replace("return 7 }", f"return {answer} }}"), encoding="utf-8",
+            )
+            build_dir = directory / "build"
+            build_dir.mkdir()
+            output = build_dir / exe
+            archive = build_dir / "retained.a"
+            result = invoke(sys.executable, helper, "cache-stats", "--action", "compile",
+                            "--artifact", "retained", "--", self.compiler, "build", source,
+                            "--opt=0", "--self-link", f"--keep-obj={archive}", "-o", output,
+                            cwd=directory, env=self.env)
+            self.assertEqual(result.returncode, 0, transcript(result))
+            line, = result.stdout.decode().splitlines()
+            self.assertTrue(line.startswith("KOVA_CACHE_STATS "), line)
+            stats = json.loads(line.partition(" ")[2])
+            self.assertEqual(stats["cache_root"], self.env["KEEL_GLOBAL_CACHE_DIR"])
+            self.assertEqual((stats["cgu_reused"], stats["cgu_emitted"]), (expected_hits, 2 - expected_hits), stats)
+            self.assertGreater(stats["link_ms"], 0, stats)
             with archive.open("rb") as stream:
                 self.assertEqual(stream.read(8), b"!<arch>\n")
             hashes.append(hashlib.sha256(archive.read_bytes()).hexdigest())

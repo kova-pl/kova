@@ -176,9 +176,9 @@ class WorkflowContractTests(unittest.TestCase):
         ci_workflow = load_yaml_text(ci)
         if ci_workflow is not None:
             jobs = ci_workflow["jobs"]
-            required = set()
+            required = []
             for platform, extra in {
-                "linux-x64": {"linux-x64-extras"},
+                "linux-x64": {"linux-x64-extras", "ci-escalation", "linux-x64-cold-seed"},
                 "macos-arm64": {"macos-arm64-extras"},
                 "windows-x64": set(),
             }.items():
@@ -187,13 +187,16 @@ class WorkflowContractTests(unittest.TestCase):
                                  "(github.event_name != 'pull_request' || !github.event.pull_request.draft)")
                 self.assertEqual(set(gate["needs"]), {f"{platform}-build", f"{platform}-tests"} | extra)
                 self.assertNotIn("strategy", gate)
-                required.add(gate.get("name", platform))
+                required.append(gate.get("name", platform))
+            cold_seed = jobs["linux-x64-cold-seed"]
+            self.assertEqual(cold_seed["needs"], "ci-escalation")
+            self.assertEqual(cold_seed["if"], "${{ needs.ci-escalation.outputs.cold_seed == 'true' }}")
             prebuilt = jobs["prebuilt-suites"]
             for runner in prebuilt["strategy"]["matrix"]["runner"]:
-                required.add(f"{prebuilt.get('name', 'prebuilt-suites')} ({runner})")
+                required.append(f"{prebuilt.get('name', 'prebuilt-suites')} ({runner})")
             guard = load_yaml_text(loc)["jobs"]["cpp-loc-guard"]
-            required.add(guard.get("name", "cpp-loc-guard"))
-            self.assertEqual(required, set(merge_queue.REQUIRED_CHECKS))
+            required.append(guard.get("name", "cpp-loc-guard"))
+            self.assertCountEqual(required, merge_queue.REQUIRED_CHECKS)
             return
 
         self.assertIn("  linux-x64:", ci)

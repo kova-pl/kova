@@ -37,6 +37,8 @@ class RepositoryFixture(unittest.TestCase):
         git(self.root, "config", "user.name", "Cache Test")
         git(self.root, "config", "user.email", "cache@example.invalid")
         self.write("stage1/compiler.keel", "package compiler\n")
+        self.write(helper.STAGE1_ENTRY, "package compiler\nimport compiler\nimport std.bytes\n")
+        self.write(helper.HARNESS_INPUTS[1], "package harness\nimport keelc_s1\n")
         self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 1;\n")
         self.write("src/runtime/runtime.c", "int runtime = 1;\n")
         self.write("include/keel/runtime/rt.h", "#define RT 1\n")
@@ -147,6 +149,78 @@ class KeysTests(RepositoryFixture):
         changed = self.keys(*options)
         self.assertNotEqual(harness["stage0_digest"], changed["stage0_digest"])
         self.assertNotEqual(harness["stage1_objects_action_key"], changed["stage1_objects_action_key"])
+
+    def test_stage1_keys_follow_transitive_imports_and_shadowing(self):
+        options = ("--stage1-toolchain", "llvm-23")
+        self.write("stage1/compiler.keel", """\
+package compiler
+/* An outer comment /* import std.http.wire */ import std.sql.engine */
+lazy import std . bytes . { Bytes as Buffer }
+""")
+        self.write("std/bytes.keel", "package std.bytes\nimport std.buffer\n")
+        self.write("std/buffer.kova", "package std.buffer\n")
+        self.write("std/sql/engine.keel", "package std.sql.engine\n")
+        self.write("std/http/wire.keel", "package std.http.wire\n")
+        baseline = self.keys(*options)
+        for source in ("std/sql/engine.keel", "std/http/wire.keel", "stage1/unused.keel"):
+            self.write(source, "package changed\n")
+            changed = self.keys(*options)
+            for key in ("stage1_objects_action_key", "stage1_harness_action_key", "stage1_cas_action_key"):
+                self.assertEqual(baseline[key], changed[key], source)
+
+        self.write("std/buffer.kova", "package std.buffer\n// transitive edit\n")
+        changed = self.keys(*options)
+        self.assertNotEqual(baseline["stage1_objects_action_key"], changed["stage1_objects_action_key"])
+        self.write("std/bytes/bytes.keel", (self.root / "std/bytes.keel").read_bytes())
+        shadowed = self.keys(*options)
+        self.assertNotEqual(changed["stage1_objects_action_key"], shadowed["stage1_objects_action_key"])
+        self.assertNotEqual(changed["stage1_harness_action_key"], shadowed["stage1_harness_action_key"])
+        (self.root / "std/bytes/bytes.keel").unlink()
+        self.assertEqual(changed, self.keys(*options))
+
+    def test_harness_keys_follow_fixture_overlay_and_its_imports(self):
+        options = ("--stage1-toolchain", "llvm-23")
+        self.write(helper.HARNESS_INPUTS[1], "package harness\nimport cgu_codegen_probe\n")
+        self.write(helper.HARNESS_INPUTS[-1], "package probe\nimport std.harness_only\n")
+        self.write("std/harness_only.keel", "package std.harness_only\n")
+        baseline = self.keys(*options)
+        self.write("std/harness_only.keel", "package std.harness_only\n// harness edit\n")
+        changed = self.keys(*options)
+        self.assertEqual(baseline["stage1_objects_action_key"], changed["stage1_objects_action_key"])
+        self.assertNotEqual(baseline["stage1_harness_action_key"], changed["stage1_harness_action_key"])
+
+    def test_pinned_bootstrap_and_current_compiler_both_guard_relative_imports(self):
+        options = ("--stage1-toolchain", "llvm-23")
+        self.write(helper.STAGE1_ENTRY, "package compiler\nimport stage1.compiler\n")
+        baseline = self.keys(*options)
+        # The current loader resolves the qualified module from the source
+        # root first. The pinned loader searches relative to the importer.
+        shadow = self.write("stage1/stage1/compiler.keel", (self.root / "stage1/compiler.keel").read_bytes())
+        shadowed = self.keys(*options)
+        self.assertNotEqual(baseline["stage1_objects_action_key"], shadowed["stage1_objects_action_key"])
+        shadow.unlink()
+        self.assertEqual(baseline, self.keys(*options))
+
+    def test_runtime_core_key_tracks_sources_producer_and_target(self):
+        options = ("--stage1-toolchain", "llvm-23")
+        self.write("rt/c_abi_exports.keel", "package rt\n")
+        baseline = self.keys(*options)
+        self.write("src/runtime/runtime.c", "int runtime = 2;\n")
+        self.assertEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
+
+        added = self.write("rt/new/source.keel", "package rt.new\n")
+        with_source = self.keys(*options)
+        self.assertNotEqual(baseline["runtime_core_action_key"], with_source["runtime_core_action_key"])
+        self.assertEqual(baseline["stage1_objects_action_key"], with_source["stage1_objects_action_key"])
+        self.write("rt/new/source.keel", "package rt.new\n// edit\n")
+        self.assertNotEqual(with_source["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
+        added.unlink()
+        self.assertEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
+        for arguments in (("--stage1-toolchain", "llvm-24"), (*options, "--build-type", "Debug"),
+                          (*options, "--os", "linux", "--arch", "x86_64")):
+            self.assertNotEqual(baseline["runtime_core_action_key"], self.keys(*arguments)["runtime_core_action_key"])
+        self.write("stage1/compiler.keel", "package compiler\n// producer edit\n")
+        self.assertNotEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
 
     def test_json_keys_are_deterministic_and_scope_isolated(self):
         baseline = self.keys()
@@ -259,6 +333,30 @@ class KeysTests(RepositoryFixture):
         self.assertIn("compiler_action_key=", output.getvalue())
 
 
+class CacheStatsTests(unittest.TestCase):
+    def test_prelink_hit_reports_link_time_and_leaves_the_command_unchanged(self):
+        command = [
+            sys.executable, str(ROOT / "scripts/ci_cache_helper.py"), "cache-stats",
+            "--action", "link", "--artifact", "kova", "--prelink-hit", "--",
+            sys.executable, "-c", "print('linked')",
+        ]
+        env = {**os.environ, "KOVA_CACHE_STATS": "1", "KEEL_CACHE_DIR": "",
+               "KEEL_GLOBAL_CACHE_DIR": "isolated cache"}
+        result = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+        output, summary = result.stdout.splitlines()
+        self.assertEqual(output, "linked")
+        self.assertTrue(summary.startswith("KOVA_CACHE_STATS "))
+        stats = json.loads(summary.partition(" ")[2])
+        self.assertEqual(stats["cache_root"], "isolated cache")
+        self.assertEqual(stats["producer"], sys.executable)
+        self.assertTrue(stats["prelink_hit"])
+        self.assertEqual(stats["cgu_reused"], 0)
+        self.assertGreater(stats["link_ms"], 0)
+        result = subprocess.run(command, env={**env, "KOVA_CACHE_STATS": "0"},
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout, "linked\n")
+
+
 class ArtifactFixture(RepositoryFixture):
     def setUp(self) -> None:
         super().setUp()
@@ -314,6 +412,21 @@ class ArtifactFixture(RepositoryFixture):
 
 
 class RoundTripTests(ArtifactFixture):
+    def test_runtime_core_archive_and_inputs_round_trip(self):
+        # CMake uses the .a name on Windows as well as on POSIX.
+        archive, inputs = helper.RUNTIME_CORE_FILES
+        self.artifact(archive, b"!<arch>\n")
+        self.artifact(inputs, b"target/build\nproducer\n")
+        outputs = self.stage_restore("runtime-core", "windows")
+        self.assertEqual(outputs, {"runtime_core_dir": self.destination.as_posix()})
+        for name in helper.RUNTIME_CORE_FILES:
+            self.assertEqual((self.destination / name).read_bytes(), (self.build / name).read_bytes())
+        with self.assertRaisesRegex(helper.CacheError, "key does not match"):
+            helper.verify_cache(self.cache, "new-producer", "runtime-core")
+        (self.cache / inputs).unlink()
+        with self.assertRaisesRegex(helper.CacheError, "missing or not regular"):
+            helper.verify_cache(self.cache, self.key, "runtime-core")
+
     def test_stage1_object_layers_restore_into_one_directory(self):
         for layer, paths in helper.STAGE1_OBJECTS.items():
             with self.subTest(layer=layer):

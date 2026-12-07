@@ -1,0 +1,561 @@
+//! Function registration, signatures, bodies, and module entry points.
+package keelc_stage1
+
+import runtime_abi
+import llvm_kir_parse
+import target_abi
+import std.crypto.{blake3_hex}
+import std.collections.{Vec, HashMap}
+import std.text.{contains}
+import compile_baseline.s1_bounded_emit_buf.{s1_emit_append_native, s1_emit_reuse_native}
+import opt.compiler_pgo_layout.{compiler_layout_rank}
+
+fn lil_legacy_trap_parameter(f: LilFunction, index: i64) -> bool {
+    return index < 3 && str_starts_with(f.symbol, "keel_fn_$evidence.legacy.decide.")
+}
+
+fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, String] {
+    let arguments = Vec[String].new()
+    defer arguments.destroy()
+    let mut at = lil_arg(m, f.header, 2)
+    while at >= 0 && at < lil_next(m, f.header) {
+        if lil_text(m, at) == "[" || lil_text(m, at) == "]" { at += 1; continue }
+        let param = try lil_parameter(m, at, f.imported)
+        let ty = if (arguments.is_empty() && f.borrowed) || lil_legacy_trap_parameter(f, arguments.len()) { "ptr" }
+        else {
+            let byval = try lil_wasm_byval(m, param.ty)
+            if byval != "" { byval } else { try lil_type(m, param.ty) }
+        }
+        let nonnull = if str_starts_with(param.ty, "ref:") { " nonnull" } else { "" }
+        let name = if names { " %" + lil_quote(param.name + "." + i64_text(arguments.len())) } else { "" }
+        arguments.push(ty + nonnull + name)
+        at = param.next
+    }
+    return Ok(lil_join(arguments, ", "))
+}
+
+fn lil_compact_signature(m: LilLowerer, ty: String) -> Result[String, String] {
+    let parts = try lil_result_parts(ty)
+    defer parts.destroy()
+    return Ok("{ " + (try lil_type(m, parts.index_get(0))) + ", i64 }")
+}
+
+fn lil_compact_result_candidate(m: LilLowerer, f: LilFunction, uses: i64) -> Result[bool, String] {
+    if uses <= 0 || f.foreign || f.imported || f.export_name != "" || f.host_entry != "" ||
+       !str_starts_with(f.ty, "res:") || contains(f.attrs, "keel.may_suspend") { return Ok(false) }
+    let parts = try lil_result_parts(f.ty)
+    defer parts.destroy()
+    let bits = lil_integer_bits(m, parts.index_get(0))
+    if bits < 2 || bits > 64 { return Ok(false) }
+    let info = m.types.get(parts.index_get(1)) ?? { return Ok(false) }
+    if info.kind != "ENUM" || lil_enum_tag(info) == "u64" { return Ok(false) }
+    let mut cursor = info.node + 3
+    while cursor < lil_next(m, info.node) {
+        if m.nodes.index_get(cursor).form { return Ok(false) }
+        cursor = lil_next(m, cursor)
+    }
+    return Ok(true)
+}
+
+fn lil_return_compact(b: LilBody, value: LilValue) -> Result[void, String] {
+    let m = b.module
+    let parts = try lil_result_parts(value.ty)
+    defer parts.destroy()
+    let error = m.types.get(parts.index_get(1)) ?? { return Err("missing compact result enum") }
+    let status = try lil_cast(b, try lil_extract(b, value, "bool", "0"), "u64")
+    let code = try lil_cast(b, try lil_extract(b, value, lil_enum_tag(error), "2, 0"), "u64")
+    let payload = try lil_extract(b, value, parts.index_get(0), "1")
+    let shifted = lil_value(b, "u64", "shl i64 " + code.ir + ", 1")
+    let tags = lil_value(b, "u64", "or i64 " + status.ir + ", " + shifted.ir)
+    let ty = try lil_compact_signature(m, value.ty)
+    let first = lil_value(b, "", "insertvalue " + ty + " poison, " + (try lil_typed(m, payload)) + ", 0")
+    let result = lil_value(b, "", "insertvalue " + ty + " " + first.ir + ", i64 " + tags.ir + ", 1")
+    lil_terminate(b, "ret " + ty + " " + result.ir)
+    return Ok(void)
+}
+
+fn lil_expand_result(b: LilBody, value: LilValue, ty: String) -> Result[LilValue, String] {
+    let parts = try lil_result_parts(value.ty)
+    defer parts.destroy()
+    let error = b.module.types.get(parts.index_get(1)) ?? { return Err("missing compact result enum") }
+    let payload = lil_value(b, parts.index_get(0), "extractvalue " + ty + " " + value.ir + ", 0")
+    let tags = lil_value(b, "u64", "extractvalue " + ty + " " + value.ir + ", 1")
+    let status = lil_value(b, "bool", "trunc i64 " + tags.ir + " to i1")
+    let code = lil_value(b, "u64", "lshr i64 " + tags.ir + ", 1")
+    let result = LilValue { ty: value.ty, ir: "zeroinitializer" }
+    let tagged = try lil_insert(b, result, status, "0")
+    let filled = try lil_insert(b, tagged, payload, "1")
+    return lil_insert(b, filled, try lil_cast(b, code, lil_enum_tag(error)), "2, 0")
+}
+
+fn lil_register_attribute(m: LilLowerer, at: i64) -> Result[void, String] {
+    let subject = try lil_word(m, at, 0)
+    let name = try lil_word(m, at, 1)
+    let attr = try lil_word(m, at, 2)
+    if subject == "fn" {
+        let mut info = m.symbols.get(name) ?? { return Err("attribute references unknown function " + name) }
+        if attr == "export" { info.export_name = try lil_word(m, at, 3) }
+        else if attr == "wasm_math_intrinsic" { info.wasm_math = true }
+        else if attr == "borrow_mut_self" { info.borrowed = true }
+        else if attr == "inlinehint" || attr == "alwaysinline" || attr == "noinline" || attr == "cold" || attr == "hot" {
+            info.attrs = info.attrs + " " + attr
+            if attr == "cold" || attr == "hot" { info.temperature = attr }
+        } else if attr == "no_suspend" {
+            info.attrs = info.attrs + " \"keel.no_suspend\""
+        } else if attr == "may_suspend" {
+            info.attrs = info.attrs + " \"keel.may_suspend\"=" + lil_quote(name)
+        }
+        m.symbols.insert(name, info)
+    } else if subject == "trait" && attr == "private" {
+        m.private_traits.insert(name, true)
+    } else if subject == "struct" || subject == "enum" {
+        let ty = subject + ":" + name
+        let mut info = m.types.get(ty) ?? { return Err("attribute references unknown type " + ty) }
+        if attr == "align" { info.alignment = try lil_check_alignment(try lil_nat(try lil_word(m, at, 3))) }
+        if attr == "repr" {
+            let repr = try lil_word(m, at, 3)
+            if subject == "struct" {
+                info.packed = repr == "packed"
+                if repr == "c" { info.kind = "STRUCT_C" }
+            }
+            else { info.tag = repr }
+        }
+        if attr == "c_array" { info.array = at }
+        m.types.insert(ty, info)
+    } else if subject == "field" {
+        if (try lil_word(m, at, 3)) != "align" { return Err("unsupported field attribute") }
+        let alignment = try lil_check_alignment(try lil_nat(try lil_word(m, at, 4)))
+        m.field_alignments.insert("struct:" + name + "." + attr, alignment)
+    }
+    return Ok(void)
+}
+
+fn lil_host_text_entry(m: LilLowerer, at: i64, name: String, ty: String) -> Result[String, String] {
+    if (!m.options.entry && m.shard.is_none()) || m.shared || m.options.target.kind != 1 || ty != "str" ||
+       (name != "stage1_analyze_snapshot" && name != "stage1_format_source") { return Ok("") }
+    let params = Vec[String].new()
+    defer params.destroy()
+    let mut i = lil_arg(m, at, 2)
+    while i >= 0 && i < lil_next(m, at) {
+        if lil_text(m, i) == "[" || lil_text(m, i) == "]" { i += 1; continue }
+        let p = try lil_parameter(m, i, false)
+        params.push(p.ty)
+        i = p.next
+    }
+    let sig = lil_join(params, ", ")
+    if (name == "stage1_analyze_snapshot" && sig == "str, i64, i64") ||
+       (name == "stage1_format_source" && sig == "str, str") { return Ok("keel_fn_" + name) }
+    return Ok("")
+}
+
+fn lil_register(m: LilLowerer) -> Result[void, String] {
+    let mut header = 0
+    while header < m.nodes.len() && str_starts_with(lil_head(m, header), "@") { header = lil_next(m, header) }
+    if header >= m.nodes.len() || lil_head(m, header) != "KIR" || (try lil_word(m, header, 0)) != "2" {
+        return Err("expected a KIR 2 header")
+    }
+    let attributes = Vec[i64].new()
+    defer attributes.destroy()
+    let mut at = 0
+    let mut function_open = false
+    while at < m.nodes.len() {
+        let key = lil_head(m, at)
+        if key == "ATTR" { attributes.push(at) }
+        if key == "@file" && m.options.line_tables {
+            let file = try lil_word(m, at, 0)
+            m.files.insert(file, lil_metadata_file(m, try lil_word(m, at, 1)))
+        }
+        if key == "FN" || key == "EXT" || key == "IMPORT" {
+            if function_open { return Err("missing ENDFN before " + key) }
+            let name = try lil_word(m, at, 0)
+            if m.symbols.get(name).is_some() {
+                if key != "EXT" || name != "keel_cleanup_push" || !m.cleanup_push_compat {
+                    return Err("duplicate KIR function " + name)
+                }
+                let mut param = try lil_required(m, at, 2)
+                if lil_text(m, param) == "[" { param += 1 }
+                let callback = lil_next(m, lil_next(m, param))
+                if lil_type_token(m, callback) != "i64" {
+                    at = lil_next(m, at)
+                    continue
+                }
+            }
+            let ty = try lil_type_arg(m, at, 1)
+            let end = if key == "FN" { try lil_seek(m, lil_next(m, at), m.nodes.len(), "ENDFN", false) } else { -1 }
+            let host_entry = if key == "FN" { try lil_host_text_entry(m, at, name, ty) } else { "" }
+            let symbol = if key == "EXT" { name } else { "keel_fn_" + name + if host_entry == "" { "" } else { ".value" } }
+            m.symbols.insert(name, LilFunction { symbol: symbol,
+                ty: ty, header: at, stop: end, foreign: key == "EXT", imported: key == "IMPORT",
+                export_name: "", host_entry: host_entry, borrowed: false, attrs: "" })
+            function_open = key == "FN"
+        } else if key == "ENDFN" {
+            if !function_open { return Err("unexpected ENDFN") }
+            function_open = false
+        } else if !function_open {
+            if key == "STRUCT" || key == "STRUCT_C" || key == "ENUM" {
+                let name = try lil_word(m, at, 0)
+                let ty = (if key == "ENUM" { "enum:" } else { "struct:" }) + name
+                if m.types.get(ty).is_some() { return Err("duplicate KIR type " + ty) }
+                m.types.insert(ty, LilType { node: at, kind: key, alignment: 0, packed: false, tag: "", array: -1 })
+            } else if key == "VTABLE" {
+                let symbol = try lil_word(m, at, 0)
+                let trait_name = try lil_word(m, at, 1)
+                let concrete = try lil_word(m, at, 2)
+                m.vtables.insert(trait_name + "::" + concrete, symbol)
+                let table = if m.trait_tables.get(trait_name).is_some() { -1 } else { at }
+                m.trait_tables.insert(trait_name, table)
+            } else if key == "CTX_SLOT" {
+                let alias = try lil_word(m, at, 0)
+                if m.context_ids.get(alias).is_none() {
+                    if !str_starts_with(alias, "$ctx.") { return Err("context slot alias requires B1 resolution: " + alias) }
+                    m.context_ids.insert(alias, try lil_integer(lil_tail(alias, 5)))
+                }
+            } else if at != header && key != "ATTR" && key != "PACKAGE" && key != "TRAIT" && key != "CTX_KEY" &&
+                      !str_starts_with(key, "@") {
+                return Err("unsupported KIR directive " + key)
+            }
+        }
+        at = lil_next(m, at)
+    }
+    for attr in attributes { try lil_register_attribute(m, attr) }
+    try lil_register_compact_results(m)
+    return Ok(void)
+}
+
+fn lil_register_compact_results(m: LilLowerer) -> Result[void, String] {
+    let target = m.options.target
+    if !m.options.optimized || m.shard.is_some() || m.shared || target.kind != 1 ||
+       contains(target.triple, "windows") { return Ok(void) }
+    let calls = HashMap[String, i64].new()
+    let blocked = HashMap[String, bool].new()
+    defer calls.destroy()
+    defer blocked.destroy()
+    for i in 0..m.nodes.len() {
+        if m.nodes.index_get(i).form || m.nodes.index_get(i).quoted { continue }
+        let name = lil_text(m, i)
+        if name == "MUST_TAIL_CALL" || name == "must_tail_call" { return Ok(void) }
+        let symbol = m.symbols.get(name) ?? { continue }
+        if symbol.header + 2 == i { continue }
+        if i >= 3 && lil_head(m, i - 3) == "ATTR" && lil_arg(m, i - 3, 1) == i { continue }
+        if i >= 2 && lil_head(m, i - 2) == "call" && lil_arg(m, i - 2, 0) == i {
+            calls.insert(name, (calls.get(name) ?? 0) + 1)
+        } else { blocked.insert(name, true) }
+    }
+    for pair in calls {
+        if blocked.contains(pair.key) { continue }
+        let mut symbol = m.symbols.get(pair.key) ?? { continue }
+        if try lil_compact_result_candidate(m, symbol, pair.value) {
+            symbol.compact_result = true
+            m.symbols.insert(pair.key, symbol)
+        }
+    }
+    return Ok(void)
+}
+
+fn lil_vtable(m: LilLowerer, at: i64) -> Result[void, String] {
+    let name = try lil_word(m, at, 0)
+    let symbols = Vec[String].new()
+    defer symbols.destroy()
+    let mut i = lil_arg(m, at, 3)
+    while i >= 0 && i < lil_next(m, at) {
+        let key = lil_text(m, i)
+        if key != "[" && key != "]" {
+            let f = m.symbols.get(key) ?? { return Err("unknown vtable method " + key) }
+            symbols.push("ptr " + (try lil_vtable_thunk(m, name, f)))
+        }
+        i = lil_next(m, i)
+    }
+    let linkage = if m.shard.is_some() { "hidden" } else { "internal unnamed_addr" }
+    lil_line(m.globals, lil_symbol(name) + " = " + linkage + " constant [" + i64_text(symbols.len()) + " x ptr] [" +
+              lil_join(symbols, ", ") + "]")
+    return Ok(void)
+}
+
+fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, column: i64) -> Result[void, String] {
+    let name = try lil_word(m, f.header, 0)
+    if f.foreign { return lil_foreign_declare(m, f, name) }
+    let outside_shard = if let Some(shard) = m.shard { shard.definitions.get(name).is_none() } else { false }
+    if f.imported || outside_shard {
+        return lil_declare(m, f.symbol, try lil_type(m, f.ty), try lil_signature(m, f, false), f.attrs)
+    }
+    let state = Vec[i64].new()
+    let locals = Vec[LilBinding].new()
+    let loops = Vec[LilLoop].new()
+    let cleanups = Vec[LilCleanup].new()
+    let out = s1_emit_reuse_native(m.emit_scratch.index_get(0), 65536)
+    let allocas = s1_emit_reuse_native(m.emit_scratch.index_get(1), 65536)
+    m.emit_scratch.index_set(0, out)
+    m.emit_scratch.index_set(1, allocas)
+    defer state.destroy()
+    defer locals.destroy()
+    defer loops.destroy()
+    defer cleanups.destroy()
+    let arrays = Vec[LilArraySlot].new()
+    defer arrays.destroy()
+    let scratch = Vec[String].new()
+    defer scratch.destroy()
+    let reusable = m.options.target.kind == 1 && !m.options.optimized
+    let scope = lil_subprogram(m, name, f.symbol, file, line, false)
+    state.push(0)
+    let location = if scope >= 0 { lil_location(m, scope, line, column) } else { -1 }
+    state.push(location)
+    state.push(file)
+    state.push(line)
+    state.push(column)
+    state.push(file)
+    let b = LilBody { module: m, out: out, allocas: allocas, locals: locals, loops: loops,
+                      cleanups: cleanups, state: state, ty: f.ty, scope: scope, function_start: lil_next(m, f.header), function_end: f.stop,
+                      compact_result: f.compact_result, array_slots: if reusable { Some(arrays) } else { None },
+                      text_scratch: if reusable { Some(scratch) } else { None } }
+    let attach = if scope < 0 { "" } else { " !dbg !" + i64_text(scope) }
+    let signature = try lil_signature(m, f, true)
+    let ret = if f.compact_result { try lil_compact_signature(m, f.ty) } else { try lil_type(m, f.ty) }
+    let mut p = lil_arg(m, f.header, 2)
+    let mut n = 0
+    while p >= 0 && p < lil_next(m, f.header) {
+        if lil_text(m, p) == "[" || lil_text(m, p) == "]" { p += 1; continue }
+        let param = try lil_parameter(m, p, false)
+        let argument = "%" + lil_quote(param.name + "." + i64_text(n))
+        if n == 0 && f.borrowed {
+            b.locals.push(LilBinding { name: param.name, ty: param.ty, slot: argument })
+        } else {
+            // The runtime calls the generated legacy error policy with a
+            // context pointer and C strings. Borrow the strings for the call.
+            let value = if lil_legacy_trap_parameter(f, n) {
+                let pointer = LilValue { ty: "ptr:u8", ir: argument }
+                if n == 0 { try lil_cast(b, pointer, param.ty) } else { try lil_from_cstr(b, pointer, param.ty) }
+            } else if (try lil_wasm_byval(m, param.ty)) != "" {
+                try lil_load(b, LilPlace { ty: param.ty, ptr: argument, alignment: lil_alignment(m, param.ty) })
+            } else { LilValue { ty: param.ty, ir: argument } }
+            try lil_bind(b, param.name, param.ty, value)
+        }
+        n += 1
+        p = param.next
+    }
+    let _end = try lil_statements(b, lil_next(m, f.header), f.stop)
+    if !lil_dead(b) {
+        let fallback = if f.ty == "void" { lil_void() } else { LilValue { ty: f.ty, ir: "zeroinitializer" } }
+        try lil_return(b, fallback)
+    }
+    let size_attrs = if m.options.size_level == 5 { " optsize minsize" }
+        else if m.options.size_level == 4 { " optsize" } else { "" }
+    let visibility = if m.options.export_only { "internal " }
+        else if f.host_entry != "" || name == "keel_vthread_entry" || name == "stage1_analyzer_available" ||
+        name == "stage1_format_available" { "" }
+        else if m.options.coff_executable && name != "main" && f.export_name == "" { "internal " }
+        else if m.shared || m.shard.is_some() { "hidden " } else { "" }
+    lil_line(m.functions, "define " + visibility + ret + " " + lil_symbol(f.symbol) + "(" + signature + ") nounwind" +
+             f.attrs + size_attrs + attach + " {")
+    lil_line(m.functions, "entry:")
+    for slot in arrays {
+        lil_line(m.functions, "  " + slot.ptr + " = alloca [" + i64_text(slot.size) + " x i8], align " + i64_text(slot.align))
+    }
+    s1_emit_append_native(m.functions, allocas)
+    s1_emit_append_native(m.functions, out)
+    lil_line(m.functions, "}\n")
+    if f.export_name != "" { try lil_export(m, f) }
+    if f.host_entry != "" {
+        let mut wrapper = f
+        wrapper.export_name = f.host_entry
+        try lil_export(m, wrapper)
+    }
+    return Ok(void)
+}
+
+fn lil_entry(m: LilLowerer, file: i64, line: i64) -> Result[void, String] {
+    let f = m.symbols.get("main") ?? { return Ok(void) }
+    let arg = lil_arg(m, f.header, 2)
+    let has_args = arg >= 0 && (lil_text(m, arg) != "[" || lil_text(m, arg + 1) != "]")
+    if f.foreign || f.imported || has_args { return Err("main requires a local definition without parameters") }
+    if m.options.target.kind != 1 {
+        // Standalone Wasm has no C runtime entry. Stackless entry generation is
+        // performed by the coroutine adapter when that execution mode is used.
+        return Ok(void)
+    }
+    try lil_declare(m, "keel_rt_set_args", "void", "i32, ptr", "")
+    try lil_declare(m, "keel_rt_domain_boot", "void", "", "")
+    try lil_declare(m, "keel_rt_domain_shutdown", "void", "", "")
+    // LLVM may inline the Keel entry into this trampoline. A debug scope
+    // here keeps the inlined frames reachable from the final Mach-O or ELF.
+    let scope = if m.options.optimized { lil_subprogram(m, "main", "main", file, line, true) } else { -1 }
+    let function_debug = if scope < 0 { "" } else { " !dbg !" + i64_text(scope) }
+    let location = if scope < 0 { "" } else { ", !dbg !" + i64_text(lil_location(m, scope, line, 1)) }
+    lil_line(m.functions, "define i32 @main(i32 %argc, ptr %argv) nounwind" + function_debug + " {")
+    lil_line(m.functions, "entry:")
+    lil_line(m.functions, "  call void @keel_rt_set_args(i32 %argc, ptr %argv)" + location)
+    lil_line(m.functions, "  call void @keel_rt_domain_boot()" + location)
+    let ret = try lil_type(m, f.ty)
+    lil_line(m.functions, (if f.ty == "void" { "  " } else { "  %status = " }) + "call " + ret + " " + lil_symbol(f.symbol) + "()" + location)
+    lil_line(m.functions, "  call void @keel_rt_domain_shutdown()" + location)
+    if f.ty == "i64" {
+        lil_line(m.functions, "  %exit = trunc i64 %status to i32" + location)
+        lil_line(m.functions, "  ret i32 %exit" + location)
+    } else { lil_line(m.functions, "  ret i32 0" + location) }
+    lil_line(m.functions, "}\n")
+    return Ok(void)
+}
+
+struct LilFunctionLocation { name: String, file: i64, line: i64, column: i64 }
+
+fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
+    let target = m.options.target
+    let text = if target.kind == 2 { "{ ptr, i32, ptr, i32, i32, [4 x i8], [0 x i64] }" }
+               else { "{ ptr, ptr, i32, [4 x i8], [0 x i64] }" }
+    lil_line(m.globals, "target datalayout = " + lil_quote(target.data_layout))
+    lil_line(m.globals, "target triple = " + lil_quote(target.triple))
+    lil_line(m.globals, "\n%keel.text = type " + text)
+    lil_line(m.globals, "%keel.dyn_trait = type { ptr, ptr }\n")
+    if m.options.line_tables { try lil_debug_module(m) }
+    else { let _reserved = lil_fresh(m) }
+    lil_abi_metadata(m)
+    lil_memory_metadata(m)
+    try lil_register(m)
+    let order_by_temperature = target.kind == 1 && m.options.optimized
+    let layout = Vec[Vec[LilFunctionLocation]].new()
+    for _rank in 0..3 { layout.push(Vec[LilFunctionLocation].new()) }
+    defer {
+        for band in layout { band.destroy() }
+        layout.destroy()
+    }
+    let mut at = 0
+    let mut file = 0
+    let mut line = 1
+    let mut column = 1
+    let mut main_file = 0
+    let mut main_line = 1
+    while at < m.nodes.len() {
+        let key = lil_head(m, at)
+        let mut next = lil_next(m, at)
+        if key == "STRUCT" || key == "STRUCT_C" || key == "ENUM" {
+            let ty = (if key == "ENUM" { "enum:" } else { "struct:" }) + (try lil_word(m, at, 0))
+            let info = m.types.get(ty) ?? { return Err("missing type " + ty) }
+            try lil_define_type(m, ty, info)
+        } else if key == "VTABLE" {
+            if let Some(shard) = m.shard {
+                if shard.defines_vtables { try lil_vtable(m, at) }
+                else {
+                    let name = try lil_word(m, at, 0)
+                    let mut entries = 0
+                    let mut slot = lil_arg(m, at, 3)
+                    while slot >= 0 && slot < lil_next(m, at) {
+                        let text = lil_text(m, slot)
+                        if text != "[" && text != "]" { entries += 1 }
+                        slot = lil_next(m, slot)
+                    }
+                    lil_line(m.globals, lil_symbol(name) + " = external hidden constant [" + i64_text(entries) + " x ptr]")
+                }
+            } else { try lil_vtable(m, at) }
+        } else if key == "@loc" && m.options.line_tables {
+            file = m.files.get(try lil_word(m, at, 0)) ?? { 0 }
+            line = try lil_nat(try lil_word(m, at, 1))
+            column = try lil_nat(try lil_word(m, at, 2))
+        } else if key == "FN" || key == "EXT" || key == "IMPORT" {
+            let name = try lil_word(m, at, 0)
+            let f = m.symbols.get(name) ?? { return Err("missing function " + name) }
+            if name == "main" {
+                main_file = file
+                main_line = line
+            }
+            if order_by_temperature && key == "FN" {
+                layout.index_get(compiler_layout_rank(f.temperature)).push(
+                    LilFunctionLocation { name: name, file: file, line: line, column: column })
+            } else {
+                lil_emit_function(m, f, file, line, column) catch message { return Err("in " + name + ": " + message) }
+            }
+            if f.stop >= 0 { next = lil_next(m, f.stop) }
+        }
+        at = next
+    }
+    for band in layout {
+        for item in band {
+            let f = m.symbols.get(item.name) ?? { return Err("missing function " + item.name) }
+            lil_emit_function(m, f, item.file, item.line, item.column) catch message {
+                return Err("in " + item.name + ": " + message)
+            }
+        }
+    }
+    if m.options.entry { try lil_entry(m, main_file, main_line) }
+    return Ok(void)
+}
+
+fn lil_type_metadata(m: LilLowerer, module: LkpModule) -> Result[void, String] {
+    if m.options.optimized { return Ok(void) }
+    if let Some(shard) = m.shard {
+        if !shard.defines_vtables { return Ok(void) }
+    }
+    for ty in module.types {
+        if ty.kind != "struct" || m.types.get("struct:" + ty.name).is_none() { continue }
+        let layout = try lil_layout(m, "struct:" + ty.name, 0)
+        let fingerprint = if ty.package_fingerprint == "" { blake3_hex("keel.package.v1::" + module.package_name) }
+                          else { ty.package_fingerprint }
+        let digest = blake3_hex(fingerprint + "::" + ty.name)
+        let stable = try lil_integer("0x" + lil_slice(digest, 0, 16))
+        lil_line(m.globals, lil_symbol("keel_type_meta_" + ty.name) + " = internal constant { i64, i64, i64, ptr } " +
+            "{ i64 " + i64_text(layout.size) + ", i64 " + i64_text(layout.align) + ", i64 " + stable + ", ptr null }")
+    }
+    return Ok(void)
+}
+
+fn lil_vtable_thunk(m: LilLowerer, table: String, f: LilFunction) -> Result[String, String] {
+    if f.foreign || f.imported { return Err("vtable requires a local implementation") }
+    let first = try lil_required(m, f.header, 2)
+    let receiver = try lil_parameter(m, if lil_text(m, first) == "[" { first + 1 } else { first }, false)
+    let receiver_llvm = try lil_type(m, receiver.ty)
+    let thunk = lil_vtable_method_symbol(table, f)
+    let params = Vec[String].new()
+    let args = Vec[String].new()
+    defer params.destroy()
+    defer args.destroy()
+    params.push("ptr %self")
+    let receiver_byval = if f.borrowed { "" } else { try lil_wasm_byval(m, receiver.ty) }
+    let load = !f.borrowed && receiver_llvm != "ptr" && receiver_byval == ""
+    args.push(if load { receiver_llvm + " %receiver" }
+        else if receiver_byval != "" { receiver_byval + " %self" } else { "ptr %self" })
+    let mut at = receiver.next
+    while at < lil_next(m, f.header) {
+        if lil_text(m, at) == "]" { break }
+        let p = try lil_parameter(m, at, false)
+        let byval = try lil_wasm_byval(m, p.ty)
+        let arg = (if byval != "" { byval } else { try lil_type(m, p.ty) }) + " %arg" + i64_text(args.len())
+        params.push(arg)
+        args.push(arg)
+        at = p.next
+    }
+    let ret = try lil_type(m, f.ty)
+    lil_line(m.functions, "define internal " + ret + " " + thunk + "(" + lil_join(params, ", ") + ") nounwind {")
+    lil_line(m.functions, "entry:")
+    if load { lil_line(m.functions, "  %receiver = load " + receiver_llvm + ", ptr %self, align 1") }
+    let prefix = if f.ty == "void" { "  " } else { "  %result = " }
+    lil_line(m.functions, prefix + "call " + ret + " " + lil_symbol(f.symbol) + "(" + lil_join(args, ", ") + ")")
+    lil_line(m.functions, if f.ty == "void" { "  ret void" } else { "  ret " + ret + " %result" })
+    lil_line(m.functions, "}\n")
+    return Ok(thunk)
+}
+
+fn lil_vtable_method_symbol(table: String, f: LilFunction) -> String {
+    return lil_symbol("keel_vthunk_" + table + "_" + f.symbol)
+}
+
+fn lil_private_method(m: LilLowerer, trait_name: String, index: i64) -> Result[String, String] {
+    if !m.options.optimized || m.private_traits.get(trait_name).is_none() { return Ok("") }
+    // The vtable owner emits the private thunk. Other CGUs call through the table.
+    if let Some(shard) = m.shard {
+        if !shard.defines_vtables { return Ok("") }
+    }
+    let table = m.trait_tables.get(trait_name) ?? { return Ok("") }
+    if table < 0 { return Ok("") }
+    let mut at = lil_arg(m, table, 3)
+    let mut slot = 0
+    while at >= 0 && at < lil_next(m, table) {
+        let name = lil_text(m, at)
+        if name != "[" && name != "]" {
+            if slot == index {
+                let function = m.symbols.get(name) ?? { return Err("missing vtable method " + name) }
+                return Ok(lil_vtable_method_symbol(try lil_word(m, table, 0), function))
+            }
+            slot += 1
+        }
+        at = lil_next(m, at)
+    }
+    return Ok("")
+}

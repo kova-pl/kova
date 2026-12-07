@@ -19,6 +19,34 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  ci-escalation:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      cold_seed: ${{ steps.classify.outputs.cold_seed }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          sparse-checkout: /scripts/ci_escalation.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: classify
+        shell: bash
+        env:
+          DIFF_BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          # GITHUB_SHA is the same tested snapshot used by the build jobs.
+          set --
+          case "$GITHUB_EVENT_NAME" in
+            pull_request|merge_group) set -- --git-diff "$DIFF_BASE..$GITHUB_SHA" --fallback-escalate ;;
+            push) set -- --git-diff "$DIFF_BASE..$GITHUB_SHA" ;;
+          esac
+          python3 scripts/ci_escalation.py --github-output "$GITHUB_OUTPUT" "$@"
+
   prebuilt-suites:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     strategy:
@@ -91,6 +119,44 @@ jobs:
         shell: bash
     steps:
       - *checkout
+
+      - &linux-swap
+        name: Configure swap space on Linux runner
+        run: |
+          free -h
+          df -h /
+          swapfile=/kova-swapfile
+          swap_total=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
+          disk_free_kib=$(df -k --output=avail / | awk 'NR == 2 {print $1}')
+          if [[ "$swap_total" -lt 12582912 ]] && ! grep -q "^${swapfile}[[:space:]]" /proc/swaps; then
+            sudo rm -f "$swapfile"
+            swap_size=16G
+            swap_mib=16384
+            if [[ "$disk_free_kib" -lt 20971520 ]]; then
+              # Keep 4 GiB free for the rest of the job.
+              swap_mib=$((disk_free_kib / 1024 - 4096))
+              swap_size="${swap_mib}M"
+              echo "::warning::Less than 20 GiB free on /. Reducing or skipping supplemental swap to leave 4 GiB free."
+            fi
+            if [[ "$swap_mib" -gt 0 ]]; then
+              sudo fallocate -l "$swap_size" "$swapfile" || sudo dd if=/dev/zero of="$swapfile" bs=1M count="$swap_mib"
+              sudo chmod 600 "$swapfile"
+              sudo mkswap "$swapfile"
+              sudo swapon "$swapfile"
+            fi
+          fi
+
+          swap_total_after=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
+          free -h
+          swapon --show
+          if [[ "$swap_total_after" -lt 12582912 ]]; then
+            if [[ "$disk_free_kib" -lt 20971520 ]]; then
+              echo "::warning::Active swap is ${swap_total_after} KiB, below the 12582912 KiB floor. / had less than 20 GiB free."
+            else
+              echo "::error::Active swap is ${swap_total_after} KiB, below the required 12582912 KiB floor."
+              exit 1
+            fi
+          fi
 
       - &linux-tools
         name: Install build tools and LLVM 23
@@ -174,6 +240,14 @@ jobs:
           path: ${{ runner.temp }}/kova-ci-cache/stage1-harness
           key: ${{ steps.cache-keys.outputs.stage1_harness_action_key }}
 
+      - &cache-runtime-core
+        name: Restore cached Kova runtime archive
+        id: cache-runtime-core
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/runtime-core
+          key: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
+
       - &cache-cas
         name: Restore cached compiler CAS
         id: cache-cas
@@ -231,16 +305,34 @@ jobs:
           test "$SETUP_KOVA_DIGEST" = "$EXPECTED_DIGEST"
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/prepare_ci_kova.py
 
+      - &restore-runtime-core
+        name: Verify cached Kova runtime archive
+        id: restore-runtime-core
+        if: steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true'
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer runtime-core \
+            --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime-core" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/runtime-core" \
+            --key "$CACHE_KEY" --github-output
+
       - name: Configure and build
-        env: &cached-build-env
+        env:
           PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
           STAGE1_OBJECTS: ${{ runner.temp }}/kova-ci-inputs/stage1
+          RUNTIME_CORE_DIR: ${{ steps.restore-runtime-core.outputs.runtime_core_dir }}
+          RUNTIME_CORE_PRODUCER: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
           KEEL_CACHE_DIR: ''
+          KEEL_CGU_JOBS: "1"
+          KOVA_CACHE_STATS: '1'
         run: |
           # The tests exercise source-built bridge and runtime targets on every run.
           cmake --preset linux-x64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$STAGE1_OBJECTS" \
+            "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$RUNTIME_CORE_DIR" \
+            "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$RUNTIME_CORE_PRODUCER" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
             -DKEEL_NATIVE_SANITIZER_TESTS=ON \
@@ -299,6 +391,28 @@ jobs:
           path: ${{ runner.temp }}/kova-ci-cache/stage1-harness
           key: ${{ steps.cache-keys.outputs.stage1_harness_action_key }}
 
+      - &stage-runtime-core
+        name: Stage the Kova runtime archive
+        id: stage-runtime-core
+        if: steps.restore-runtime-core.outputs.hit != 'true' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
+        continue-on-error: true
+        shell: bash
+        env:
+          CACHE_KEY: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer runtime-core \
+            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime-core" \
+            --key "$CACHE_KEY" --os "$CACHE_OS"
+
+      - &save-runtime-core
+        name: Save the Kova runtime archive cache
+        if: steps.stage-runtime-core.outcome == 'success'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/runtime-core
+          key: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
+
       - &prune-cas
         name: Prune the compiler CAS
         id: prune-cas
@@ -348,6 +462,16 @@ jobs:
           overwrite: true
           retention-days: 3
 
+      - &linux-oom-diagnostics
+        name: Report Linux memory and OOM diagnostics
+        if: failure()
+        run: |
+          free -h
+          df -h /
+          swapon --show || true
+          cat /sys/fs/cgroup/memory.events 2>/dev/null || true
+          sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 30 || true
+
   macos-arm64-build:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-15
@@ -385,18 +509,29 @@ jobs:
       - *configure-ccache
       - *cache-stage1-objects
       - *cache-stage1-harness
+      - *cache-runtime-core
       - *cache-cas
       - *restore-stage1-objects
       - *restore-stage1-harness
       - *setup-build-bootstrap
       - *prepare-native-kova
+      - *restore-runtime-core
 
       - name: Configure and build
-        env: *cached-build-env
+        env: &cached-build-env
+          PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
+          KEEL_STD_DIR: ${{ github.workspace }}/std
+          STAGE1_OBJECTS: ${{ runner.temp }}/kova-ci-inputs/stage1
+          RUNTIME_CORE_DIR: ${{ steps.restore-runtime-core.outputs.runtime_core_dir }}
+          RUNTIME_CORE_PRODUCER: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
+          KEEL_CACHE_DIR: ''
+          KOVA_CACHE_STATS: '1'
         run: |
           # The tests exercise source-built bridge and runtime targets on every run.
           cmake --preset macos-arm64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$STAGE1_OBJECTS" -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
+            "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$RUNTIME_CORE_DIR" \
+            "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$RUNTIME_CORE_PRODUCER" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset macos-arm64-release
 
@@ -405,6 +540,8 @@ jobs:
       - *save-stage1-objects
       - *stage-stage1-harness
       - *save-stage1-harness
+      - *stage-runtime-core
+      - *save-runtime-core
       - *prune-cas
       - *save-cas
 
@@ -474,11 +611,13 @@ jobs:
           "SCCACHE_CACHE_SIZE=512M" >> $env:GITHUB_ENV
       - *cache-stage1-objects
       - *cache-stage1-harness
+      - *cache-runtime-core
       - *cache-cas
       - *restore-stage1-objects
       - *restore-stage1-harness
       - *setup-build-bootstrap
       - *prepare-native-kova
+      - *restore-runtime-core
       - name: Configure and build
         env: *cached-build-env
         run: |
@@ -487,6 +626,8 @@ jobs:
           # Prefer the vcpkg zstd config, which exports zstd::libzstd_static.
           cmake --preset windows-x64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON `
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$env:STAGE1_OBJECTS" `
+            "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$env:RUNTIME_CORE_DIR" `
+            "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$env:RUNTIME_CORE_PRODUCER" `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
             "-DKOVA_PREBUILT_COMPILER=$env:PREBUILT_KOVA" `
@@ -507,6 +648,8 @@ jobs:
       - *save-stage1-objects
       - *stage-stage1-harness
       - *save-stage1-harness
+      - *stage-runtime-core
+      - *save-runtime-core
       - *prune-cas
       - *save-cas
 
@@ -652,26 +795,81 @@ jobs:
       - *prune-cas
       - *save-test-cas
 
+  linux-x64-cold-seed:
+    needs: ci-escalation
+    if: ${{ needs.ci-escalation.outputs.cold_seed == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CC: /usr/lib/llvm-23/bin/clang-23
+      CXX: /usr/bin/clang++-23
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - *linux-swap
+      - *linux-tools
+
+      - name: Cache the cold-seed C and C++ objects
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/kova-cold-seed-objects
+          key: kova-cold-seed-objects-v1-linux-x64-${{ github.sha }}
+          restore-keys: kova-cold-seed-objects-v1-linux-x64-
+
+      - name: Verify cold-seed bootstrap fixed point
+        env:
+          KEEL_NO_CACHE: '1'
+          KEEL_CACHE_ACCEL: '0'
+          KEEL_FRONTEND_CACHE: '0'
+          KEEL_CGU_CACHE: '0'
+          KEEL_CGU_JOBS: "1"
+        run: |
+          export CCACHE_DIR="$RUNNER_TEMP/kova-cold-seed-objects"
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE" CCACHE_MAXSIZE=512M CCACHE_COMPILERCHECK=content
+          cold_build=build/linux-x64-cold-seed
+          cmake --preset linux-x64-release -B "$cold_build" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DKOVA_PREBUILT_COMPILER= -DKEEL_PREBUILT_STAGE1_COMPILER= \
+            -DKEEL_PREBUILT_LLVM_BRIDGE= -DKEEL_BOOTSTRAP_FROM_SEED=ON \
+            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
+            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
+          bash scripts/verify_bootstrap.sh "$cold_build"
+
+      - *linux-oom-diagnostics
+
   linux-x64:
-    needs: [linux-x64-build, linux-x64-tests, linux-x64-extras]
+    needs: [linux-x64-build, linux-x64-tests, linux-x64-extras, ci-escalation, linux-x64-cold-seed]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - &platform-gate
-        name: Require every platform job to pass
+      - name: Require Linux build, tests and any requested cold-seed verification
         shell: bash
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          REQUIRED_RESULTS: >-
+            build=${{ needs.linux-x64-build.result }}
+            tests=${{ needs.linux-x64-tests.result }}
+            extras=${{ needs.linux-x64-extras.result }}
+            escalation=${{ needs.ci-escalation.result }}
+          COLD_SEED_REQUIRED: ${{ needs.ci-escalation.outputs.cold_seed }}
+          COLD_SEED_RESULT: ${{ needs.linux-x64-cold-seed.result }}
         run: |
-          read -r -a results <<< "$RESULTS"
-          (( ${#results[@]} > 0 ))
+          read -r -a results <<< "$REQUIRED_RESULTS"
           for result in "${results[@]}"; do
-            if [[ "$result" != success ]]; then
-              echo "::error::A required platform job reported $result"
+            if [[ "$result" != *=success ]]; then
+              echo "::error::A required Linux job reported $result"
               exit 1
             fi
           done
+          case "$COLD_SEED_REQUIRED:$COLD_SEED_RESULT" in
+            false:skipped|true:success) ;;
+            *)
+              echo "::error::Cold-seed required=$COLD_SEED_REQUIRED, result=$COLD_SEED_RESULT"
+              exit 1
+              ;;
+          esac
 
   # Keep the same sharding on macOS and Windows, where the golden suite fits.
   macos-arm64-tests:
@@ -753,7 +951,20 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - *platform-gate
+      - &platform-gate
+        name: Require every platform job to pass
+        shell: bash
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          read -r -a results <<< "$RESULTS"
+          (( ${#results[@]} > 0 ))
+          for result in "${results[@]}"; do
+            if [[ "$result" != success ]]; then
+              echo "::error::A required platform job reported $result"
+              exit 1
+            fi
+          done
 
   windows-x64-tests:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
