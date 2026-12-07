@@ -9,6 +9,7 @@ from pathlib import Path
 
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
+ENTRYPOINT_FACADES = frozenset({"keelc_s1"})
 ENTRYPOINT_ROLE_SUFFIXES = ("s1", "vm")
 TEMPLATE_TAGS = frozenset({"f", "sql", "cmd", "log"})
 DECLARATION_KEYWORDS = frozenset(
@@ -402,6 +403,9 @@ def shortest_path(graph, start, target):
 
 def facade_children(module, graph, facts):
     dependencies = graph[module]
+    if module in ENTRYPOINT_FACADES:
+        return set(dependencies)
+
     thin = not facts[module].has_declarations and len(dependencies) >= 2
     children = set(dependencies) if thin else set()
 

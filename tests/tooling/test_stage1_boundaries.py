@@ -35,6 +35,7 @@ REQUIRED_FACADES = {
     "comptime_vm",
     "diagnostics/incident_bundle",
     "diagnostics/incident_trigger_model",
+    "keelc_s1",
 }
 
 
@@ -274,6 +275,61 @@ class Stage1BoundaryTests(unittest.TestCase):
         self.assertIn(("foo", "foo_sub", ("foo_sub", "foo")), inversions)
         self.assertIn(("foo", "foo_a", ("foo_a", "helper", "foo")), inversions)
 
+    def test_keelc_s1_entrypoint_direct_and_transitive_inversions(self):
+        root = self.temporary_repo()
+        self.write_module(
+            root,
+            "stage1/keelc_s1.keel",
+            "import driver_main\n"
+            "import keelc_s1_check\n"
+            "\n"
+            "fn main() -> i64 { return 0 }\n",
+        )
+        self.write_module(root, "stage1/driver_main.keel", "import keelc_s1\n")
+        self.write_module(root, "stage1/keelc_s1_check.keel", "import helper\n")
+        self.write_module(root, "stage1/helper.keel", "import keelc_s1\n")
+
+        result, report = self.audit_json(root)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(report["facades"], ["keelc_s1"])
+        self.assertEqual(
+            report["facade_inversions"],
+            [
+                {
+                    "facade": "keelc_s1",
+                    "child": "driver_main",
+                    "path": ["driver_main", "keelc_s1"],
+                },
+                {
+                    "facade": "keelc_s1",
+                    "child": "keelc_s1_check",
+                    "path": ["keelc_s1_check", "helper", "keelc_s1"],
+                },
+            ],
+        )
+
+    def test_thin_non_prefix_facade_inversion(self):
+        root = self.temporary_repo()
+        self.write_module(root, "stage1/facade.keel", "import alpha\nimport beta\n")
+        self.write_module(root, "stage1/alpha.keel", "import facade\n")
+        self.write_module(root, "stage1/beta.keel", "fn beta() -> i64 { return 0 }\n")
+
+        result, report = self.audit_json(root)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(report["facades"], ["facade"])
+        self.assertEqual(
+            report["facade_inversions"],
+            [
+                {
+                    "facade": "facade",
+                    "child": "alpha",
+                    "path": ["alpha", "facade"],
+                },
+            ],
+        )
+
     def test_peeled_facade_rejects_child_back_import(self):
         parser_source = (
             "import parser_core\n"
@@ -326,6 +382,36 @@ class Stage1BoundaryTests(unittest.TestCase):
                 },
                 report["facade_inversions"],
             )
+
+    def test_peeled_facade_rejects_transitive_child_back_import(self):
+        root = self.temporary_repo()
+        self.write_module(
+            root,
+            "stage1/parser.keel",
+            "import parser_core\n"
+            "import parser_sub\n"
+            "\n"
+            "fn parse() -> i64 { return 0 }\n",
+        )
+        self.write_module(
+            root,
+            "stage1/parser_core.keel",
+            "fn parse_core() -> i64 { return 0 }\n",
+        )
+        self.write_module(root, "stage1/parser_sub.keel", "import helper\n")
+        self.write_module(root, "stage1/helper.keel", "import parser\n")
+
+        result, report = self.audit_json(root)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            {
+                "facade": "parser",
+                "child": "parser_sub",
+                "path": ["parser_sub", "helper", "parser"],
+            },
+            report["facade_inversions"],
+        )
 
     def test_repository_layering_violations(self):
         root = self.temporary_repo()
