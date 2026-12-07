@@ -1,0 +1,650 @@
+package keelc_stage1
+
+import llvm_kir_parse.{LkpModule, LkpOperand, LkpInst, lkp_display_type}
+import std.collections.{HashKey, HashMap, HashSet, Vec}
+import std.fmt.{Buf, fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, ends_with, starts_with}
+
+import llvm_ir_analysis_types
+
+
+fn lia_context_facts_destroy(facts: LiaContextFacts) {
+    let initializers = facts.initializers
+    let callees = facts.callees
+    let pushes = facts.pushes
+    let cleanup = facts.cleanup_pops
+    let reads = facts.reads
+    let calls = facts.dyn_calls
+    initializers.destroy()
+    callees.destroy()
+    pushes.destroy()
+    cleanup.destroy()
+    reads.destroy()
+    calls.destroy()
+}
+
+fn lia_context_bind(inits: HashMap[String, i64], name: String, init: i64) {
+    let _old = inits.insert(name, if inits.contains(name) { -1 } else { init })
+}
+
+fn lia_context_bind_pattern(module: LiaModule, inits: HashMap[String, i64], id: i64, source: i64) {
+    if id < 0 { return }
+    let pattern = module.patterns.index_get(id)
+    if pattern.kind == LiaPatternKind.Bind { lia_context_bind(inits, pattern.binding, source) }
+    let nested = if pattern.kind == LiaPatternKind.Variant && lia_type_kind(module, pattern.ty) == LiaTypeKind.Option {
+        source
+    } else { -1 }
+    for i in pattern.children.start..lia_end(pattern.children) {
+        lia_context_bind_pattern(module, inits, module.ids.index_get(i), nested)
+    }
+}
+
+fn lia_trait_type(traits: HashMap[String, HashSet[String]], trait_name: String, concrete: String) {
+    let known = traits.get(trait_name)
+    let set = known ?? { HashSet[String].create() }
+    if known.is_none() { let _old = traits.insert(trait_name, set) }
+    let _added = set.insert(concrete)
+}
+
+fn lia_context_facts(module: LiaModule, function: LiaFunction,
+                     traits: HashMap[String, HashSet[String]]) -> LiaContextFacts {
+    let mut facts = LiaContextFacts {
+        initializers: HashMap[String, i64].new(), callees: HashSet[String].create(),
+        pushes: Vec[LiaPush].new(), cleanup_pops: HashSet[u64].create(),
+        reads: Vec[LiaRead].new(), dyn_calls: Vec[i64].new(),
+    }
+    let writes = HashSet[String].create()
+    defer writes.destroy()
+    let invoked = HashSet[String].create()
+    defer invoked.destroy()
+    let path = Vec[i64].new()
+    defer path.destroy()
+    let visits = Vec[LiaVisit].new()
+    defer visits.destroy()
+    for i in function.params.start..lia_end(function.params) {
+        lia_context_bind(facts.initializers, module.params.index_get(i).name, -1)
+    }
+    for i in function.body.start..lia_end(function.body) {
+        lia_walk(module, module.ids.index_get(i), false, false, path, visits)
+    }
+    for visit in visits {
+        let node = module.nodes.index_get(visit.id)
+        match node.kind {
+            .Let => { lia_context_bind(facts.initializers, node.name, node.a) },
+            .LetPattern => {
+                for i in node.bindings.start..lia_end(node.bindings) {
+                    lia_context_bind(facts.initializers, module.names.index_get(i), -1)
+                }
+            },
+            .ForRange | .Catch => { lia_context_bind(facts.initializers, node.name, -1) },
+            .Assign => {
+                let target = module.nodes.index_get(node.a)
+                if target.kind == LiaKind.Var { let _added = writes.insert(target.name) }
+            },
+            .ContextPop => { let _added = facts.cleanup_pops.insert(node.slot) },
+            .ContextGet => {
+                if let Some(slot) = lia_context_slot_id(module, node) { facts.reads.push(LiaRead { site: visit.id, slot: slot }) }
+            },
+            .With => {
+                facts.mem_override = facts.mem_override || node.b >= 0
+                for i in node.items.start..lia_end(node.items) {
+                    let push = module.pushes.index_get(i)
+                    if push.context { facts.pushes.push(push) }
+                    if push.decision != "" { let _added = facts.callees.insert(push.decision) }
+                    if push.trap_observer != "" { let _added = facts.callees.insert(push.trap_observer) }
+                }
+            },
+            .Call | .FnAddr | .Isolate => { let _added = facts.callees.insert(node.name) },
+            .DynCall => {
+                let _added = invoked.insert(node.name)
+                facts.dyn_calls.push(visit.id)
+            },
+            .MakeDyn => { lia_trait_type(traits, node.name, node.concrete) },
+            .Match | .Select => {
+                for i in node.items.start..lia_end(node.items) {
+                    let arm = module.arms.index_get(i)
+                    if node.kind == LiaKind.Select {
+                        lia_context_bind(facts.initializers, arm.binder, -1)
+                    } else {
+                        for j in arm.bindings.start..lia_end(arm.bindings) {
+                            lia_context_bind(facts.initializers, module.names.index_get(j), if arm.some { node.a } else { -1 })
+                        }
+                        lia_context_bind_pattern(module, facts.initializers, arm.pattern, node.a)
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    for name in writes { let _old = facts.initializers.remove(name) }
+    for vtable in module.vtables {
+        if invoked.contains(vtable.trait_name) {
+            for i in vtable.methods.start..lia_end(vtable.methods) {
+                let _added = facts.callees.insert(module.names.index_get(i))
+            }
+        }
+    }
+    return facts
+}
+
+fn lia_dyn_sources() -> LiaDynSources {
+    return LiaDynSources { types: HashSet[String].create(), slots: HashSet[u64].create() }
+}
+
+fn lia_external_dyn_signature(module: LiaModule, function: LiaFunction) -> bool {
+    let visited = HashSet[i64].create()
+    defer visited.destroy()
+    if lia_signature_type(module, function.return_type, visited) { return true }
+    for i in function.params.start..lia_end(function.params) {
+        if lia_signature_type(module, module.params.index_get(i).ty, visited) { return true }
+    }
+    return false
+}
+
+fn lia_name_managers(flow: LiaManagerFlow, head: i64, name: String) -> i64 {
+    if head < 0 { return head }
+    let link = flow.origins.index_get(head)
+    let tail = lia_name_managers(flow, link.next, name)
+    let origin = link.origin
+    if origin.chain != "" {
+        return if tail == link.next { head } else { lia_origin_link(flow, origin, tail) }
+    }
+    let role = lia_named_role(flow.policy, name)
+    return lia_origin_link(flow, LiaOrigin {
+        role: if role == "" { origin.role } else { role }, chain: name, ..origin
+    }, tail)
+}
+
+fn lia_find_local(run: LiaManagerRun, name: String, start: i64) -> i64 {
+    let mut i = run.locals.len()
+    while i > start {
+        i -= 1
+        if run.locals.index_get(i).name == name { return i }
+    }
+    return -1
+}
+
+fn lia_manager_bind(flow: LiaManagerFlow, run: LiaManagerRun, name: String, value: LiaManagerValue) {
+    let updated = lia_append_place(flow, LiaManagerValue { homes: run.ambient, ..value }, name)
+    let local = LiaLocal { name: name, value: LiaManagerValue { managers: lia_name_managers(flow, updated.managers, name), ..updated } }
+    let i = lia_find_local(run, name, run.scope_start)
+    if i < 0 { run.locals.push(local) } else { let _old = run.locals.set(i, local) }
+}
+
+fn lia_unknown(flow: LiaManagerFlow, id: i64, name: String) -> LiaManagerValue {
+    if !lia_may_contain_ref(flow.module, flow.module.nodes.index_get(id).ty) { return LiaManagerValue {} }
+    return LiaManagerValue { refs: lia_origin_link(flow, LiaOrigin { site: id, chain: name }, -1) }
+}
+
+fn lia_store_edge(flow: LiaManagerFlow, run: LiaManagerRun, holder: LiaOrigin, target: LiaOrigin,
+                  place: String, field: String, span: LiaSpan) {
+    let unknown = holder.role == "" || target.role == ""
+    if !unknown && holder.role == target.role { return }
+    let from = if holder.role == "" { "Unknown" } else { holder.role }
+    let to = if target.role == "" { "Unknown" } else { target.role }
+    let chain = target.chain + " -> " + place
+    let function = flow.module.functions.index_get(run.function).name
+    if !flow.reported.insert(function + "|" + from + "|" + to + "|" + chain) { return }
+    flow.report.edges.push(LiaMgrHoldEdge {
+        holder_role: from, target_role: to, fn_name: function,
+        field_name: field, is_unknown: unknown, assignment_chain: chain,
+    })
+    let hr = lia_role_rank(flow.policy, holder.role)
+    let tr = lia_role_rank(flow.policy, target.role)
+    if hr >= 0 && tr > hr {
+        flow.report.diagnostics.push(LiaDiagnostic {
+            code: "E0241", span: span,
+            message: "@mgr_policy violation: longer-lived `" + from + "` cannot hold reference to shorter-lived `" +
+                     to + "` in `" + function + "` via " + chain,
+            hint: "copy the value explicitly into the destination MemManager",
+        })
+    }
+}
+
+fn lia_store_targets(flow: LiaManagerFlow, run: LiaManagerRun, holder: LiaOrigin, targets: i64,
+                     place: String, field: String, span: LiaSpan) {
+    if targets < 0 { return }
+    let target = flow.origins.index_get(targets)
+    lia_store_targets(flow, run, holder, target.next, place, field, span)
+    lia_store_edge(flow, run, holder, target.origin, place, field, span)
+}
+
+fn lia_store_holders(flow: LiaManagerFlow, run: LiaManagerRun, holders: i64, targets: i64,
+                     place: String, field: String, span: LiaSpan) {
+    if holders < 0 { return }
+    let holder = flow.origins.index_get(holders)
+    lia_store_holders(flow, run, holder.next, targets, place, field, span)
+    lia_store_targets(flow, run, holder.origin, targets, place, field, span)
+}
+
+fn lia_store(flow: LiaManagerFlow, run: LiaManagerRun, holders: i64, value: LiaManagerValue, place: String,
+             span: LiaSpan) {
+    let refs = lia_collect_refs(flow, value, -1)
+    if holders < 0 || refs < 0 { return }
+    let mut first = byte_len(place)
+    while first > 0 && byte_at(place, first - 1) != 46 { first -= 1 }
+    lia_store_holders(flow, run, holders, refs, place, byte_slice(place, first, byte_len(place)), span)
+}
+
+// Inserting an empty field changes the stored value but does not count as
+// progress in ManagerValue::merge. Preserve that distinction at loop heads.
+fn lia_merge_added_origins(flow: LiaManagerFlow, before: LiaManagerValue, after: LiaManagerValue) -> bool {
+    if before.refs != after.refs || before.managers != after.managers || before.homes != after.homes { return true }
+    if before.fields == after.fields { return false }
+    let mut i = after.fields
+    while i >= 0 {
+        let field = flow.fields.index_get(i)
+        let prior = lia_field_find(flow, before.fields, field.name) ?? { LiaManagerValue {} }
+        if lia_merge_added_origins(flow, prior, field.value) { return true }
+        i = field.next
+    }
+    return false
+}
+
+fn lia_join_locals(flow: LiaManagerFlow, into: Vec[LiaLocal], from: Vec[LiaLocal]) -> bool {
+    let mut changed = false
+    for i in 0..into.len() {
+        let slot = into.index_get(i)
+        let value = lia_merge_value(flow, slot.value, from.index_get(i).value)
+        if !lia_same_manager_value(slot.value, value) {
+            let _set = into.set(i, LiaLocal { value: value, ..slot })
+            if !changed && lia_merge_added_origins(flow, slot.value, value) { changed = true }
+        }
+    }
+    return changed
+}
+
+fn lia_restore_locals(locals: Vec[LiaLocal], snapshot: Vec[LiaLocal]) {
+    locals.clear()
+    locals.extend(snapshot)
+}
+
+fn lia_manager_stmts(flow: LiaManagerFlow, run: LiaManagerRun, body: LiaRange) {
+    for i in body.start..lia_end(body) { lia_manager_stmt(flow, run, flow.module.ids.index_get(i)) }
+}
+
+fn lia_manager_block(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) -> LiaManagerValue {
+    if id < 0 { return LiaManagerValue {} }
+    let block = flow.module.nodes.index_get(id)
+    let start = run.locals.len()
+    defer lia_truncate(run.locals, start)
+    let nested = LiaManagerRun { scope_start: start, ..run }
+    lia_manager_stmts(flow, nested, block.items)
+    return lia_manager_eval(flow, nested, block.a)
+}
+
+fn lia_manager_branches(flow: LiaManagerFlow, run: LiaManagerRun, a: i64, b: i64) -> LiaManagerValue {
+    let initial = run.locals.clone()
+    defer initial.destroy()
+    let lhs = lia_manager_block(flow, run, a)
+    let first = run.locals.clone()
+    defer first.destroy()
+    lia_restore_locals(run.locals, initial)
+    let rhs = lia_manager_block(flow, run, b)
+    let _joined = lia_join_locals(flow, run.locals, first)
+    return lia_merge_value(flow, lhs, rhs)
+}
+
+fn lia_manager_run(flow: LiaManagerFlow, function: i64, arguments: Vec[LiaManagerValue], ambient: i64) -> LiaManagerValue {
+    let locals = Vec[LiaLocal].new()
+    defer locals.destroy()
+    let returned = Vec[LiaManagerValue].new()
+    defer returned.destroy()
+    returned.push(LiaManagerValue {})
+    flow.calls.push(function)
+    defer { let _last = flow.calls.pop() }
+    let run = LiaManagerRun { function: function, locals: locals, returned: returned, ambient: ambient }
+    let fn_view = flow.module.functions.index_get(function)
+    for i in fn_view.params.start..lia_end(fn_view.params) {
+        let param = flow.module.params.index_get(i)
+        let supplied = arguments.get(i - fn_view.params.start)
+        let mut value = supplied ?? { LiaManagerValue {} }
+        if lia_is_manager(flow.module, param.ty) && value.managers < 0 {
+            let manager = lia_origin_link(flow, LiaOrigin { role: lia_named_role(flow.policy, param.name), chain: param.name }, -1)
+            value = LiaManagerValue { managers: manager, ..value }
+        }
+        if lia_may_contain_ref(flow.module, param.ty) && supplied.is_none() {
+            value = LiaManagerValue { refs: lia_origin_link(flow, LiaOrigin {}, -1), ..value }
+        }
+        lia_manager_bind(flow, run, param.name, value)
+    }
+    lia_manager_stmts(flow, run, fn_view.body)
+    return returned.index_get(0)
+}
+
+fn lia_has_local_origin(flow: LiaManagerFlow, head: i64) -> bool {
+    let mut cursor = head
+    while cursor >= 0 {
+        let link = flow.origins.index_get(cursor)
+        if link.origin.arena_owner >= 0 { return true }
+        cursor = link.next
+    }
+    return false
+}
+
+fn lia_manager_call(flow: LiaManagerFlow, run: LiaManagerRun, id: i64, node: LiaNode) -> LiaManagerValue {
+    let args = Vec[LiaManagerValue].new()
+    defer args.destroy()
+    let mut local_context = lia_has_local_origin(flow, run.ambient)
+    let mut ref_argument = false
+    for i in node.items.start..lia_end(node.items) {
+        let value = lia_manager_eval(flow, run, flow.module.ids.index_get(i))
+        args.push(value)
+        local_context = local_context || lia_has_local_origin(flow, value.refs) || lia_has_local_origin(flow, value.managers)
+        ref_argument = ref_argument || value.refs >= 0
+    }
+    let manager = lia_is_manager(flow.module, node.ty)
+    if manager && (node.name == "arena_create" || node.name == "ArenaMgr__create" || ends_with(node.name, ".ArenaMgr__create")) {
+        let role = flow.policy.last() ?? { "Request" }
+        return LiaManagerValue {
+            managers: lia_origin_link(flow, LiaOrigin { role: role, site: id, arena_owner: run.function }, -1),
+        }
+    }
+    if (local_context || !flow.policy.is_empty()) && (lia_may_contain_ref(flow.module, node.ty) || manager || ref_argument) {
+        if let Some(callee) = flow.functions.get(node.name) {
+            if !flow.module.functions.index_get(callee).is_extern && !lia_contains(flow.calls, callee) {
+                return lia_append_place(flow, lia_manager_run(flow, callee, args, run.ambient), node.name + "()")
+            }
+        }
+    }
+    return lia_unknown(flow, id, node.name + "()")
+}
+
+fn lia_manager_pattern(flow: LiaManagerFlow, run: LiaManagerRun, id: i64, value: LiaManagerValue) {
+    if id < 0 { return }
+    let pattern = flow.module.patterns.index_get(id)
+    if pattern.kind == LiaPatternKind.Bind {
+        let carry = lia_may_contain_ref(flow.module, pattern.ty) || lia_is_manager(flow.module, pattern.ty) ||
+                    lia_type_kind(flow.module, pattern.ty) == LiaTypeKind.Struct
+        lia_manager_bind(flow, run, pattern.binding, if carry { value } else { LiaManagerValue {} })
+        return
+    }
+    for i in pattern.children.start..lia_end(pattern.children) {
+        let child = flow.module.ids.index_get(i)
+        let input = if pattern.kind == LiaPatternKind.Struct {
+            lia_field_find(flow, value.fields, flow.module.patterns.index_get(child).field) ?? { LiaManagerValue {} }
+        } else { value }
+        lia_manager_pattern(flow, run, child, input)
+    }
+}
+
+fn lia_manager_match(flow: LiaManagerFlow, run: LiaManagerRun, node: LiaNode) -> LiaManagerValue {
+    let scrutinee = lia_manager_eval(flow, run, node.a)
+    let initial = run.locals.clone()
+    defer initial.destroy()
+    let merged = run.locals.clone()
+    defer merged.destroy()
+    let mut result = LiaManagerValue {}
+    for i in node.items.start..lia_end(node.items) {
+        lia_restore_locals(run.locals, initial)
+        let arm = flow.module.arms.index_get(i)
+        let nested = LiaManagerRun { scope_start: run.locals.len(), ..run }
+        for j in arm.bindings.start..lia_end(arm.bindings) {
+            lia_manager_bind(flow, nested, flow.module.names.index_get(j), scrutinee)
+        }
+        lia_manager_pattern(flow, nested, arm.pattern, scrutinee)
+        let _guard = lia_manager_eval(flow, nested, arm.guard)
+        result = lia_merge_value(flow, result, lia_manager_block(flow, nested, arm.body))
+        lia_truncate(run.locals, nested.scope_start)
+        let _joined = lia_join_locals(flow, merged, run.locals)
+    }
+    lia_restore_locals(run.locals, merged)
+    return result
+}
+
+fn lia_manager_with(flow: LiaManagerFlow, run: LiaManagerRun, node: LiaNode) -> LiaManagerValue {
+    let mut nested = run
+    let start = run.locals.len()
+    defer lia_truncate(run.locals, start)
+    if node.a >= 0 {
+        let manager = lia_manager_eval(flow, run, node.a)
+        nested = LiaManagerRun {
+            scope_start: start, ambient: if node.push_manager { manager.managers } else { run.ambient }, ..nested
+        }
+        lia_manager_bind(flow, nested, node.name, manager)
+    }
+    for i in 0..node.items.count + 1 {
+        if node.b >= 0 && node.mem_position == i {
+            let placed = lia_manager_eval(flow, nested, node.b)
+            let ambient = if placed.managers >= 0 { placed.managers } else {
+                lia_origin_link(flow, LiaOrigin { chain: "context.mem" }, -1)
+            }
+            nested = LiaManagerRun { ambient: ambient, ..nested }
+        }
+        if i < node.items.count {
+            let _evaluated = lia_manager_eval(flow, nested, flow.module.pushes.index_get(node.items.start + i).value)
+        }
+    }
+    return lia_manager_block(flow, nested, node.c)
+}
+
+fn lia_new_origins(flow: LiaManagerFlow, site: i64, owners: i64) -> i64 {
+    if owners < 0 { return -1 }
+    let link = flow.origins.index_get(owners)
+    let owner = link.origin
+    let name = if owner.chain == "" { owner.role } else { owner.chain }
+    let older = lia_new_origins(flow, site, link.next)
+    return lia_add_origin(flow, older, LiaOrigin {
+        role: owner.role, site: site, arena_owner: owner.arena_owner, manager_site: owner.site, chain: "new(" + name + ")",
+    })
+}
+
+fn lia_store_fields(flow: LiaManagerFlow, run: LiaManagerRun, holders: i64, fields: i64, prefix: String) {
+    let mut i = fields
+    while i >= 0 {
+        let field = flow.fields.index_get(i)
+        lia_store(flow, run, holders, field.value, prefix + "." + field.name, LiaSpan {})
+        i = field.next
+    }
+}
+
+fn lia_read_heap_fields(flow: LiaManagerFlow, id: i64, name: String, refs: i64,
+                        base: LiaManagerValue) -> LiaManagerValue {
+    if refs < 0 { return base }
+    let link = flow.origins.index_get(refs)
+    let older = lia_read_heap_fields(flow, id, name, link.next, base)
+    if let Some(object) = flow.heap.get(link.origin.site) {
+        if let Some(field) = lia_field_find(flow, object.fields, name) { return lia_merge_value(flow, older, field) }
+        return older
+    }
+    return lia_merge_value(flow, older, lia_unknown(flow, id, lia_place_name(flow.module, id)))
+}
+
+fn lia_manager_eval(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) -> LiaManagerValue {
+    if id < 0 { return LiaManagerValue {} }
+    let module = flow.module
+    let node = module.nodes.index_get(id)
+    match node.kind {
+        .Var => {
+            let i = lia_find_local(run, node.name, 0)
+            return if i >= 0 { run.locals.index_get(i).value } else { lia_unknown(flow, id, node.name) }
+        },
+        .Call => { return lia_manager_call(flow, run, id, node) },
+        .New => {
+            let placed = lia_manager_eval(flow, run, node.a)
+            let owners = if node.a >= 0 { placed.managers } else { run.ambient }
+            let payload = lia_manager_eval(flow, run, node.b)
+            let refs = lia_new_origins(flow, id, owners)
+            let result = if refs >= 0 { LiaManagerValue { refs: refs } } else { lia_unknown(flow, id, "new(<unknown manager>)") }
+            lia_store_fields(flow, run, result.refs, payload.fields, "new")
+            let prior = flow.heap.get(id) ?? { LiaManagerValue {} }
+            let _set = flow.heap.insert(id, lia_merge_value(flow, prior, payload))
+            return result
+        },
+        .StructLit => {
+            let spread = lia_manager_eval(flow, run, node.a)
+            let mut fields = spread.fields
+            for i in node.items.start..lia_end(node.items) {
+                let field = module.fields.index_get(i)
+                fields = lia_field_set(flow, fields, field.name, lia_manager_eval(flow, run, field.value))
+            }
+            return LiaManagerValue { fields: fields, homes: run.ambient, ..spread }
+        },
+        .Elements => {
+            let mut refs = -1
+            for i in node.items.start..lia_end(node.items) {
+                refs = lia_collect_refs(flow, lia_manager_eval(flow, run, module.ids.index_get(i)), refs)
+            }
+            return LiaManagerValue { refs: refs }
+        },
+        .Index => {
+            let slice = lia_manager_eval(flow, run, node.a)
+            let _index = lia_manager_eval(flow, run, node.b)
+            return if lia_may_contain_ref(module, node.ty) { slice } else { LiaManagerValue {} }
+        },
+        .Field => {
+            let base = lia_manager_eval(flow, run, node.a)
+            let local = lia_field_find(flow, base.fields, node.name) ?? { LiaManagerValue {} }
+            let value = lia_read_heap_fields(flow, id, node.name, base.refs, local)
+            return LiaManagerValue { homes: if base.refs < 0 { base.homes } else { base.refs }, ..value }
+        },
+        .Forward | .MakeDyn | .WidenError => { return lia_manager_eval(flow, run, node.a) },
+        .Evacuate => {
+            let _source = lia_manager_eval(flow, run, node.a)
+            return LiaManagerValue {}
+        },
+        .NoneValue => { return LiaManagerValue {} },
+        .Try | .OrElse | .Catch => {
+            let input = lia_manager_eval(flow, run, node.a)
+            let initial = run.locals.clone()
+            defer initial.destroy()
+            let branch = if node.kind == LiaKind.Catch {
+                let start = run.locals.len()
+                let nested = LiaManagerRun { scope_start: start, ..run }
+                lia_manager_bind(flow, nested, node.name, LiaManagerValue {})
+                let result = lia_manager_block(flow, nested, node.b)
+                lia_truncate(run.locals, start)
+                result
+            } else {
+                lia_manager_block(flow, run, node.b)
+            }
+            if node.kind == LiaKind.Try {
+                lia_restore_locals(run.locals, initial)
+                return input
+            }
+            let _joined = lia_join_locals(flow, run.locals, initial)
+            return lia_merge_value(flow, input, branch)
+        },
+        .If => {
+            let _condition = lia_manager_eval(flow, run, node.a)
+            return lia_manager_branches(flow, run, node.b, node.c)
+        },
+        .Match => { return lia_manager_match(flow, run, node) },
+        .With => { return lia_manager_with(flow, run, node) },
+        _ => {
+            let children = Vec[i64].new()
+            defer children.destroy()
+            lia_children(module, node, children)
+            for child in children { let _value = lia_manager_eval(flow, run, child) }
+            return lia_unknown(flow, id, "<expression>")
+        },
+    }
+}
+
+fn lia_update_heap_fields(flow: LiaManagerFlow, refs: i64, name: String, input: LiaManagerValue) {
+    if refs < 0 { return }
+    let link = flow.origins.index_get(refs)
+    lia_update_heap_fields(flow, link.next, name, input)
+    if link.origin.site < 0 { return }
+    let object = flow.heap.get(link.origin.site) ?? { LiaManagerValue {} }
+    let prior = lia_field_find(flow, object.fields, name) ?? { LiaManagerValue {} }
+    let value = lia_merge_value(flow, prior, input)
+    let _old = flow.heap.insert(link.origin.site, LiaManagerValue {
+        fields: lia_field_set(flow, object.fields, name, value), ..object
+    })
+}
+
+fn lia_update_field(flow: LiaManagerFlow, run: LiaManagerRun, place: i64, value: LiaManagerValue) {
+    let node = flow.module.nodes.index_get(place)
+    if node.kind != LiaKind.Field { return }
+    let base = lia_manager_eval(flow, run, node.a)
+    let input = lia_append_place(flow, value, lia_place_name(flow.module, place))
+    lia_update_heap_fields(flow, base.refs, node.name, input)
+    let base_node = flow.module.nodes.index_get(node.a)
+    if base_node.kind == LiaKind.Var {
+        let i = lia_find_local(run, base_node.name, 0)
+        if i >= 0 {
+            let slot = run.locals.index_get(i)
+            let v = LiaManagerValue { fields: lia_field_set(flow, slot.value.fields, node.name, input), ..slot.value }
+            let _set = run.locals.set(i, LiaLocal { value: v, ..slot })
+        }
+    } else if base.refs < 0 {
+        lia_update_field(flow, run, node.a, LiaManagerValue {
+            fields: lia_field_set(flow, base.fields, node.name, input), ..base
+        })
+    }
+}
+
+fn lia_return_escape(flow: LiaManagerFlow, run: LiaManagerRun, refs: i64) {
+    if refs < 0 { return }
+    let link = flow.origins.index_get(refs)
+    lia_return_escape(flow, run, link.next)
+    let origin = link.origin
+    if origin.arena_owner != run.function { return }
+    let function = flow.module.functions.index_get(run.function).name
+    if flow.reported.insert(function + "|return|" + origin.chain) {
+        flow.report.diagnostics.push(LiaDiagnostic {
+            code: "E0240",
+            message: "cannot return managed reference allocated in local arena from `" + function + "` via " + origin.chain,
+            hint: "copy the value explicitly into the caller's MemManager",
+        })
+    }
+}
+
+fn lia_manager_stmt(flow: LiaManagerFlow, run: LiaManagerRun, id: i64) {
+    let node = flow.module.nodes.index_get(id)
+    match node.kind {
+        .Let => {
+            let init = lia_manager_eval(flow, run, node.a)
+            if node.a >= 0 && flow.module.nodes.index_get(node.a).kind == LiaKind.StructLit {
+                lia_store_fields(flow, run, run.ambient, init.fields, node.name)
+            }
+            lia_manager_bind(flow, run, node.name, init)
+        },
+        .LetPattern => { lia_manager_pattern(flow, run, node.pattern, lia_manager_eval(flow, run, node.a)) },
+        .Assign => {
+            let input = lia_manager_eval(flow, run, node.b)
+            let target = flow.module.nodes.index_get(node.a)
+            match target.kind {
+                .Var => {
+                    let i = lia_find_local(run, target.name, 0)
+                    if i >= 0 {
+                        let slot = run.locals.index_get(i)
+                        let value = lia_append_place(flow, LiaManagerValue { homes: slot.value.homes, ..input }, target.name)
+                        let _set = run.locals.set(i, LiaLocal { value: value, ..slot })
+                    }
+                },
+                .Field => {
+                    let holder = lia_manager_eval(flow, run, target.a)
+                    let homes = if holder.refs < 0 { holder.homes } else { holder.refs }
+                    lia_store(flow, run, homes, input, lia_place_name(flow.module, node.a), node.span)
+                    lia_update_field(flow, run, node.a, input)
+                },
+                _ => { let _target = lia_manager_eval(flow, run, node.a) },
+            }
+        },
+        .Return => {
+            let result = lia_manager_eval(flow, run, node.a)
+            lia_return_escape(flow, run, lia_collect_refs(flow, result, -1))
+            let _set = run.returned.set(0, lia_merge_value(flow, run.returned.index_get(0), result))
+        },
+        .Block => { let _body = lia_manager_block(flow, run, id) },
+        .While | .ForRange => {
+            let is_while = node.kind == LiaKind.While
+            if !is_while {
+                let _start = lia_manager_eval(flow, run, node.a)
+                let _end = lia_manager_eval(flow, run, node.b)
+            }
+            let mut changed = true
+            while changed {
+                let head = run.locals.clone()
+                if is_while { let _condition = lia_manager_eval(flow, run, node.a) }
+                let _body = lia_manager_block(flow, run, if is_while { node.b } else { node.c })
+                changed = lia_join_locals(flow, head, run.locals)
+                lia_restore_locals(run.locals, head)
+                head.destroy()
+            }
+        },
+        _ => { let _value = lia_manager_eval(flow, run, id) },
+    }
+}

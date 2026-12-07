@@ -1,0 +1,906 @@
+package keelc_stage1
+
+import llvm_kir_parse.{LkpModule, LkpOperand, LkpInst, lkp_display_type}
+import std.collections.{HashKey, HashMap, HashSet, Vec}
+import std.fmt.{Buf, fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, ends_with, starts_with}
+
+
+// The adapter owns these tables. IDs are zero-based indices, and -1 means
+// no node, type, or pattern. A range indexes the table named on its field.
+// Keep node IDs stable across analysis and lowering, even for identical text.
+// Expression and statement trees must be acyclic. Empty blocks can use -1.
+// Input strings and all input vectors are borrowed by the analyses. Results
+// own their vectors/maps/sets and share input strings; keep the input string
+// storage alive through lowering. Destroy each result container once.
+pub struct LiaRange { pub start: i64 = 0, pub count: i64 = 0, }
+pub struct LiaSpan { pub offset: i64 = 0, pub length: i64 = 0, }
+
+pub enum LiaKind {
+    Other, Integer, Var, Disarm, Call, FnAddr, Isolate, DynCall, MakeDyn, ContextGet, ContextPop,
+    New, StructLit, Elements, Index, Field, Forward, WidenError, NoneValue, Evacuate, Try, OrElse, Catch, If,
+    Match, Select, With, Block, Let, LetPattern, Assign, Return, CleanupPush, While, ForRange,
+}
+
+// Operands a/b/c by kind:
+//   Disarm, MakeDyn, ContextGet, Field, Forward, WidenError, Evacuate, Let, LetPattern,
+//     Return, CleanupPush: a is the operand (or initializer/cleanup body).
+//   DynCall: a is the receiver; items holds argument IDs.
+//   New: manager/init. StructLit: a is the spread; items holds field entries.
+//   Index and Assign: base/index and target/value respectively.
+//   Try/OrElse/Catch: input and cleanup/fallback/handler block.
+//   If: condition/then block/else block. Match: a is the scrutinee.
+//   With: island handle/mem override/body block; items holds push entries.
+//   Block: items holds statement IDs; a is the optional tail.
+//   While: condition/body. ForRange: start/end/body.
+//   Other, Call, Elements, Isolate: items holds operands in evaluation order.
+//   Match and Select: items holds arm entries.
+// Encode nonempty wrappers as Forward, and empty wrappers as
+// NoneValue. Encode remaining traversable operations as Other with operands
+// in evaluation order (including indirect callee and spawn environment).
+pub struct LiaNode {
+    pub kind: LiaKind,
+    pub ty: i64 = -1,
+    // Variable, binding, cleanup, field, callee, target, or trait name.
+    pub name: String = "",
+    pub concrete: String = "", // MakeDyn
+    pub a: i64 = -1,
+    pub b: i64 = -1,
+    pub c: i64 = -1,
+    pub items: LiaRange = LiaRange {},
+    pub bindings: LiaRange = LiaRange {}, // LetPattern's checked binding names
+    pub pattern: i64 = -1,
+    pub integer: i64 = 0,
+    pub slot: u64 = 0, // immediate ContextGet key or ContextPop slot
+    pub mem_position: i64 = 0,
+    pub push_manager: bool = false, // With an island handle
+    pub span: LiaSpan = LiaSpan {}, // assignment diagnostic
+}
+
+pub struct LiaField { pub name: String, pub value: i64, }
+pub struct LiaArm {
+    pub bindings: LiaRange = LiaRange {}, // Match's explicit binder names
+    pub plan_bindings: LiaRange = LiaRange {}, // Match's checked binder names
+    pub pattern: i64 = -1,
+    pub some: bool = false, // Match's legacy Some arm
+    pub guard: i64 = -1,
+    pub binder: String = "", // Select
+    pub operand: i64 = -1, // Select
+    pub payload: i64 = -1, // Select
+    pub body: i64 = -1, // Match block or Select expression
+}
+pub struct LiaPush {
+    pub value: i64,
+    pub slot: u64 = 0,
+    pub context: bool = true,
+    pub decision: String = "",
+    pub trap_observer: String = "",
+}
+
+pub enum LiaPatternKind { Other, Bind, Struct, Variant, }
+pub struct LiaPattern {
+    pub kind: LiaPatternKind,
+    pub ty: i64 = -1,
+    pub binding: String = "",
+    pub field: String = "", // projection name, for a child of a Struct pattern
+    pub children: LiaRange = LiaRange {}, // ids in the pattern table
+}
+pub enum LiaTypeKind { Other, Manager, Ref, Dyn, Option, Result, Struct, Key, }
+pub struct LiaType {
+    pub kind: LiaTypeKind,
+    pub display: String = "", // TypePool::to_string
+    pub mangled: String = "", // TypePool::mangle
+    pub inner: i64 = -1, // Ref, Option, or Result's success type
+    pub error_type: i64 = -1,
+    pub fields: LiaRange = LiaRange {}, // ids in the type table
+    pub nominal_key: u64 = 0,
+    // A type can be both a Struct and a memory manager.
+    pub mem_manager: bool = false,
+}
+pub struct LiaParam {
+    pub name: String,
+    pub ty: i64 = -1,
+    pub borrowed: bool = false,
+}
+pub struct LiaFunction {
+    pub name: String,
+    pub package_name: String = "",
+    pub params: LiaRange = LiaRange {}, // params table
+    pub body: LiaRange = LiaRange {}, // statement IDs in ids
+    pub return_type: i64 = -1,
+    pub is_extern: bool = false,
+    pub from_metadata: bool = false,
+    pub export_symbol: String = "",
+    pub borrow_mut_self: bool = false,
+}
+pub struct LiaVtable {
+    pub trait_name: String,
+    pub concrete_struct: String,
+    pub methods: LiaRange, // names table
+}
+pub struct LiaPolicy {
+    pub package_name: String,
+    pub lifetime_order: LiaRange, // names table, longest-lived first
+}
+pub struct LiaModule {
+    pub package_name: String = "",
+    pub has_types: bool = true,
+    pub nodes: Vec[LiaNode],
+    pub ids: Vec[i64],
+    pub names: Vec[String],
+    pub types: Vec[LiaType],
+    pub params: Vec[LiaParam],
+    pub functions: Vec[LiaFunction],
+    pub fields: Vec[LiaField],
+    pub arms: Vec[LiaArm],
+    pub pushes: Vec[LiaPush],
+    pub patterns: Vec[LiaPattern],
+    pub vtables: Vec[LiaVtable],
+    pub manager_policies: Vec[LiaPolicy],
+}
+
+fn lia_end(range: LiaRange) -> i64 { return range.start + range.count }
+
+fn lia_truncate[T](items: Vec[T], count: i64) {
+    while items.len() > count { let _removed = items.pop() }
+}
+
+fn lia_contains[T](items: Vec[T], value: T) -> bool {
+    for item in items { if item == value { return true } }
+    return false
+}
+
+fn lia_add[T](items: Vec[T], value: T) -> bool {
+    if lia_contains(items, value) { return false }
+    items.push(value)
+    return true
+}
+
+fn lia_append_ids(module: LiaModule, range: LiaRange, out: Vec[i64]) {
+    for i in range.start..lia_end(range) { out.push(module.ids.index_get(i)) }
+}
+
+fn lia_children(module: LiaModule, node: LiaNode, out: Vec[i64]) {
+    match node.kind {
+        .Assign | .New | .Index | .Try | .OrElse | .Catch | .While => {
+            out.push(node.a)
+            out.push(node.b)
+        },
+        .If | .ForRange => {
+            out.push(node.a)
+            out.push(node.b)
+            out.push(node.c)
+        },
+        .Block => {
+            lia_append_ids(module, node.items, out)
+            out.push(node.a)
+        },
+        .DynCall => {
+            out.push(node.a)
+            lia_append_ids(module, node.items, out)
+        },
+        .Other | .Call | .Elements | .Isolate => { lia_append_ids(module, node.items, out) },
+        .StructLit => {
+            out.push(node.a)
+            for i in node.items.start..lia_end(node.items) { out.push(module.fields.index_get(i).value) }
+        },
+        .Match => {
+            out.push(node.a)
+            for i in node.items.start..lia_end(node.items) {
+                let arm = module.arms.index_get(i)
+                out.push(arm.guard)
+                out.push(arm.body)
+            }
+        },
+        .Select => {
+            for i in node.items.start..lia_end(node.items) {
+                let arm = module.arms.index_get(i)
+                out.push(arm.operand)
+                out.push(arm.payload)
+            }
+            for i in node.items.start..lia_end(node.items) { out.push(module.arms.index_get(i).body) }
+        },
+        .With => {
+            out.push(node.a)
+            for i in 0..node.items.count + 1 {
+                if i == node.mem_position { out.push(node.b) }
+                if i < node.items.count { out.push(module.pushes.index_get(node.items.start + i).value) }
+            }
+            out.push(node.c)
+        },
+        .Disarm | .MakeDyn | .ContextGet | .Field | .Forward | .Evacuate | .Let | .LetPattern |
+        .Return | .CleanupPush | .WidenError => { out.push(node.a) },
+        _ => {},
+    }
+}
+
+struct LiaVisit { id: i64, looped: bool, deferred: bool, }
+
+fn lia_walk(module: LiaModule, id: i64, looped: bool, deferred: bool, path: Vec[i64], out: Vec[LiaVisit]) {
+    if id < 0 { return }
+    let node = module.nodes.index_get(id)
+    let in_loop = looped || node.kind == LiaKind.While || node.kind == LiaKind.ForRange
+    let in_defer = deferred || node.kind == LiaKind.CleanupPush
+    out.push(LiaVisit { id: id, looped: in_loop, deferred: in_defer })
+    let first = path.len()
+    lia_children(module, node, path)
+    for i in first..path.len() { lia_walk(module, path.index_get(i), in_loop, in_defer, path, out) }
+    lia_truncate(path, first)
+}
+
+pub struct LiaCleanupCaptures { pub locals: Vec[String], pub nodes: Vec[String], }
+
+struct LiaBinding {
+    count: i64 = 0,
+    deferred: bool = false,
+    last_site: i64 = -1,
+    statement: i64 = -1,
+}
+
+fn lia_bind_site(bindings: HashMap[String, LiaBinding], name: String, deferred: bool) {
+    let prior = bindings.get(name) ?? { LiaBinding {} }
+    let _set = bindings.insert(name, LiaBinding {
+        count: prior.count + 1, deferred: prior.deferred || deferred, ..prior
+    })
+}
+
+fn lia_bind_names(module: LiaModule, bindings: HashMap[String, LiaBinding], names: LiaRange) {
+    for i in names.start..lia_end(names) { lia_bind_site(bindings, module.names.index_get(i), false) }
+}
+
+fn lia_type_kind(module: LiaModule, ty: i64) -> LiaTypeKind {
+    return if ty >= 0 && ty < module.types.len() { module.types.index_get(ty).kind } else { LiaTypeKind.Other }
+}
+
+pub fn lia_context_slot_id(module: LiaModule, get: LiaNode) -> Option[u64] {
+    if get.a < 0 { return Some(get.slot) }
+    let key = module.nodes.index_get(get.a)
+    if key.kind == LiaKind.Integer { return Some(builtin.bitcast[u64](key.integer)) }
+    if lia_type_kind(module, key.ty) == LiaTypeKind.Key {
+        let nominal = module.types.index_get(key.ty).nominal_key
+        if nominal != 0 { return Some(nominal) }
+    }
+    return None
+}
+
+pub struct LiaContextSummary {
+    pub trait_bound_types: HashMap[String, HashSet[String]],
+    pub monomorphic_targets: HashMap[String, String],
+    pub has_local_mem_override: bool = false,
+    pub dyn_call_sites: i64 = 0,
+    pub closed_world: bool = false,
+    pub open_world: bool = false,
+    pub slot_bound_types: HashMap[u64, HashSet[String]],
+    pub override_masks: HashMap[String, HashSet[u64]],
+    pub read_slots: HashSet[u64],
+    pub absent_reads: HashSet[i64],
+    pub lexical_load_reads: HashSet[i64],
+    pub direct_call_targets: HashMap[i64, String],
+}
+
+fn lia_set_union[T: HashKey](into: HashSet[T], from: HashSet[T]) -> bool {
+    let mut changed = false
+    for value in from { if into.insert(value) { changed = true } }
+    return changed
+}
+
+struct LiaRead { site: i64, slot: u64, }
+struct LiaContextFacts {
+    initializers: HashMap[String, i64],
+    callees: HashSet[String],
+    pushes: Vec[LiaPush],
+    cleanup_pops: HashSet[u64],
+    reads: Vec[LiaRead],
+    dyn_calls: Vec[i64],
+    mem_override: bool = false,
+}
+
+struct LiaDynSources { types: HashSet[String], slots: HashSet[u64], unknown: bool = false, }
+
+fn lia_tail(module: LiaModule, block: i64) -> i64 {
+    return if block >= 0 { module.nodes.index_get(block).a } else { -1 }
+}
+
+fn lia_signature_type(module: LiaModule, id: i64, visited: HashSet[i64]) -> bool {
+    if id < 0 || id >= module.types.len() || !visited.insert(id) { return false }
+    let ty = module.types.index_get(id)
+    match ty.kind {
+        .Dyn => { return true },
+        .Ref | .Option => { return lia_signature_type(module, ty.inner, visited) },
+        .Result => {
+            return lia_signature_type(module, ty.inner, visited) || lia_signature_type(module, ty.error_type, visited)
+        },
+        .Struct => {
+            for i in ty.fields.start..lia_end(ty.fields) {
+                if lia_signature_type(module, module.ids.index_get(i), visited) { return true }
+            }
+        },
+        _ => {},
+    }
+    return false
+}
+
+pub struct LiaMgrHoldEdge {
+    pub holder_role: String,
+    pub target_role: String,
+    pub fn_name: String,
+    pub field_name: String,
+    pub is_unknown: bool,
+    pub assignment_chain: String,
+}
+pub struct LiaDiagnostic {
+    pub code: String,
+    pub span: LiaSpan = LiaSpan {},
+    pub message: String,
+    pub hint: String,
+}
+pub struct LiaManagerReport {
+    pub edges: Vec[LiaMgrHoldEdge],
+    pub diagnostics: Vec[LiaDiagnostic],
+}
+pub struct LiaTirBlock {
+    pub id: i64,
+    pub label: String,
+    pub ops: Vec[i64],
+    pub succs: Vec[i64],
+}
+pub struct LiaTirFunction { pub name: String, pub blocks: Vec[LiaTirBlock], }
+pub struct LiaTirAnalysis {
+    pub cfgs: Vec[LiaTirFunction],
+    pub last_use_vars: HashSet[String],
+    pub managers: LiaManagerReport,
+}
+
+struct LiaOrigin {
+    role: String = "",
+    site: i64 = -1,
+    arena_owner: i64 = -1,
+    chain: String = "",
+    manager_site: i64 = -1,
+}
+struct LiaOriginLink { origin: LiaOrigin, next: i64 = -1, }
+struct LiaManagerValue { refs: i64 = -1, managers: i64 = -1, homes: i64 = -1, fields: i64 = -1, }
+struct LiaFieldLink { name: String, value: LiaManagerValue, next: i64 = -1, }
+struct LiaLocal { name: String, value: LiaManagerValue, }
+
+// Persistent lists let branches and loops snapshot values without aliasing
+// each other's writes. Origins are stored newest first, fields in name order.
+struct LiaManagerFlow {
+    module: LiaModule,
+    policy: Vec[String],
+    report: LiaManagerReport,
+    origins: Vec[LiaOriginLink],
+    fields: Vec[LiaFieldLink],
+    calls: Vec[i64],
+    functions: HashMap[String, i64],
+    heap: HashMap[i64, LiaManagerValue],
+    reported: HashSet[String],
+}
+struct LiaManagerRun {
+    function: i64,
+    locals: Vec[LiaLocal],
+    returned: Vec[LiaManagerValue],
+    scope_start: i64 = 0,
+    ambient: i64,
+}
+
+fn lia_origin_link(flow: LiaManagerFlow, origin: LiaOrigin, next: i64) -> i64 {
+    flow.origins.push(LiaOriginLink { origin: origin, next: next })
+    return flow.origins.len() - 1
+}
+
+fn lia_add_origin(flow: LiaManagerFlow, head: i64, origin: LiaOrigin) -> i64 {
+    let mut cursor = head
+    while cursor >= 0 {
+        let link = flow.origins.index_get(cursor)
+        let prior = link.origin
+        if prior.role == origin.role && prior.site == origin.site && prior.arena_owner == origin.arena_owner &&
+           prior.manager_site == origin.manager_site { return head }
+        cursor = link.next
+    }
+    return lia_origin_link(flow, origin, head)
+}
+
+fn lia_merge_origins(flow: LiaManagerFlow, into: i64, from: i64) -> i64 {
+    if from < 0 || into == from { return into }
+    if into < 0 { return from }
+    let link = flow.origins.index_get(from)
+    return lia_add_origin(flow, lia_merge_origins(flow, into, link.next), link.origin)
+}
+
+fn lia_lex_less(a: String, b: String) -> bool {
+    let len_a = byte_len(a)
+    let len_b = byte_len(b)
+    for i in 0..(if len_a < len_b { len_a } else { len_b }) {
+        let x = byte_at(a, i)
+        let y = byte_at(b, i)
+        if x != y { return x < y }
+    }
+    return len_a < len_b
+}
+
+fn lia_field_find(flow: LiaManagerFlow, head: i64, name: String) -> Option[LiaManagerValue] {
+    let mut cursor = head
+    while cursor >= 0 {
+        let link = flow.fields.index_get(cursor)
+        if link.name == name { return Some(link.value) }
+        cursor = link.next
+    }
+    return None
+}
+
+fn lia_same_manager_value(a: LiaManagerValue, b: LiaManagerValue) -> bool {
+    return a.refs == b.refs && a.managers == b.managers && a.homes == b.homes && a.fields == b.fields
+}
+
+fn lia_field_set(flow: LiaManagerFlow, head: i64, name: String, value: LiaManagerValue) -> i64 {
+    let mut next = head
+    if head >= 0 {
+        let link = flow.fields.index_get(head)
+        if name == link.name {
+            if lia_same_manager_value(link.value, value) { return head }
+            next = link.next
+        } else if lia_lex_less(link.name, name) {
+            let rest = lia_field_set(flow, link.next, name, value)
+            if rest == link.next { return head }
+            return lia_field_link(flow, link.name, link.value, rest)
+        }
+    }
+    return lia_field_link(flow, name, value, next)
+}
+
+fn lia_field_link(flow: LiaManagerFlow, name: String, value: LiaManagerValue, next: i64) -> i64 {
+    flow.fields.push(LiaFieldLink { name: name, value: value, next: next })
+    return flow.fields.len() - 1
+}
+
+fn lia_merge_value(flow: LiaManagerFlow, into: LiaManagerValue, from: LiaManagerValue) -> LiaManagerValue {
+    let mut fields = into.fields
+    if fields < 0 {
+        fields = from.fields
+    } else if fields != from.fields {
+        let mut i = from.fields
+        while i >= 0 {
+            let link = flow.fields.index_get(i)
+            // C++ creates a map entry even if merging an empty value.
+            let prior = lia_field_find(flow, fields, link.name) ?? { LiaManagerValue {} }
+            fields = lia_field_set(flow, fields, link.name, lia_merge_value(flow, prior, link.value))
+            i = link.next
+        }
+    }
+    return LiaManagerValue {
+        refs: lia_merge_origins(flow, into.refs, from.refs),
+        managers: lia_merge_origins(flow, into.managers, from.managers),
+        homes: lia_merge_origins(flow, into.homes, from.homes), fields: fields,
+    }
+}
+
+fn lia_append_origins(flow: LiaManagerFlow, head: i64, name: String) -> i64 {
+    if head < 0 { return head }
+    let link = flow.origins.index_get(head)
+    let origin = link.origin
+    let chain = if origin.chain == "" { name } else { origin.chain + " -> " + name }
+    return lia_origin_link(flow, LiaOrigin { chain: chain, ..origin }, lia_append_origins(flow, link.next, name))
+}
+
+fn lia_append_fields(flow: LiaManagerFlow, head: i64, name: String) -> i64 {
+    if head < 0 { return head }
+    let link = flow.fields.index_get(head)
+    let value = lia_append_place(flow, link.value, name + "." + link.name)
+    return lia_field_link(flow, link.name, value, lia_append_fields(flow, link.next, name))
+}
+
+fn lia_append_place(flow: LiaManagerFlow, value: LiaManagerValue, name: String) -> LiaManagerValue {
+    return LiaManagerValue {
+        refs: lia_append_origins(flow, value.refs, name), fields: lia_append_fields(flow, value.fields, name), ..value
+    }
+}
+
+fn lia_collect_refs(flow: LiaManagerFlow, value: LiaManagerValue, out: i64) -> i64 {
+    let mut refs = lia_merge_origins(flow, out, value.refs)
+    let mut i = value.fields
+    while i >= 0 {
+        let field = flow.fields.index_get(i)
+        refs = lia_collect_refs(flow, field.value, refs)
+        i = field.next
+    }
+    return refs
+}
+
+fn lia_is_manager(module: LiaModule, ty: i64) -> bool {
+    if ty < 0 || ty >= module.types.len() { return false }
+    let entry = module.types.index_get(ty)
+    return entry.mem_manager || entry.kind == LiaTypeKind.Manager
+}
+
+fn lia_may_contain_ref(module: LiaModule, ty: i64) -> bool {
+    match lia_type_kind(module, ty) {
+        .Ref | .Dyn => { return true },
+        .Option => { return lia_may_contain_ref(module, module.types.index_get(ty).inner) },
+        .Result => {
+            let entry = module.types.index_get(ty)
+            return lia_may_contain_ref(module, entry.inner) || lia_may_contain_ref(module, entry.error_type)
+        },
+        _ => { return false },
+    }
+}
+
+fn lia_place_name(module: LiaModule, id: i64) -> String {
+    let node = module.nodes.index_get(id)
+    if node.kind == LiaKind.Var { return node.name }
+    if node.kind == LiaKind.Field { return lia_place_name(module, node.a) + "." + node.name }
+    return "<expression>"
+}
+
+fn lia_ascii_lower(byte: i64) -> i64 { return if byte >= 65 && byte <= 90 { byte + 32 } else { byte } }
+
+fn lia_role_equal(a: String, b: String) -> bool {
+    let len = byte_len(a)
+    if len != byte_len(b) { return false }
+    for i in 0..len {
+        if lia_ascii_lower(byte_at(a, i)) != lia_ascii_lower(byte_at(b, i)) { return false }
+    }
+    return true
+}
+
+fn lia_named_role(policy: Vec[String], name: String) -> String {
+    for role in policy { if lia_role_equal(role, name) { return role } }
+    return ""
+}
+
+fn lia_role_rank(policy: Vec[String], name: String) -> i64 {
+    for i in 0..policy.len() { if policy.index_get(i) == name { return i } }
+    return -1
+}
+
+// CFG input for B3/B4 after control flow is known. Block and instruction IDs
+// are their table indices. Values can be sparse. Put phi results in instructions
+// and their incoming operands on the specific edges. Include retry and cleanup
+// successors so their uses contribute to liveness across a suspend point.
+pub struct LiaCfgInstruction {
+    pub defines: i64 = -1,
+    pub uses: LiaRange = LiaRange {}, // value IDs in values
+    pub suspends: bool = false,
+}
+pub struct LiaCfgEdge {
+    pub target: i64,
+    pub phi_uses: LiaRange = LiaRange {}, // value IDs in values
+}
+pub struct LiaCfgBlock {
+    pub instructions: LiaRange = LiaRange {}, // instructions table
+    pub successors: LiaRange = LiaRange {}, // edges table
+}
+pub struct LiaCfg {
+    pub entry: i64 = 0,
+    pub blocks: Vec[LiaCfgBlock],
+    pub instructions: Vec[LiaCfgInstruction],
+    pub edges: Vec[LiaCfgEdge],
+    pub values: Vec[i64],
+}
+
+fn lia_cfg_predecessors(cfg: LiaCfg) -> Vec[Vec[i64]] {
+    let preds = Vec[Vec[i64]].new()
+    for _ in 0..cfg.blocks.len() { preds.push(Vec[i64].new()) }
+    for b in 0..cfg.blocks.len() {
+        let edges = cfg.blocks.index_get(b).successors
+        for i in edges.start..lia_end(edges) { preds.index_get(cfg.edges.index_get(i).target).push(b) }
+    }
+    return preds
+}
+
+fn lia_destroy_preds(preds: Vec[Vec[i64]]) {
+    for incoming in preds { incoming.destroy() }
+    preds.destroy()
+}
+
+fn lia_cfg_rpo(cfg: LiaCfg) -> Vec[i64] {
+    let visited = HashSet[i64].create()
+    defer visited.destroy()
+    let stack = Vec[i64].new()
+    defer stack.destroy()
+    let order = Vec[i64].new()
+    if cfg.entry < 0 || cfg.entry >= cfg.blocks.len() { return order }
+    stack.push(cfg.entry)
+    while !stack.is_empty() {
+        let item = stack.pop() ?? { break }
+        if item < 0 {
+            order.push(-item - 1)
+            continue
+        }
+        if !visited.insert(item) { continue }
+        stack.push(-item - 1)
+        let edges = cfg.blocks.index_get(item).successors
+        let mut i = lia_end(edges)
+        while i > edges.start {
+            i -= 1
+            stack.push(cfg.edges.index_get(i).target)
+        }
+    }
+    order.reverse()
+    return order
+}
+
+fn lia_dom_intersect(idom: Vec[i64], rank: Vec[i64], a: i64, b: i64) -> i64 {
+    let mut lhs = a
+    let mut rhs = b
+    while lhs != rhs {
+        while rank.index_get(lhs) > rank.index_get(rhs) { lhs = idom.index_get(lhs) }
+        while rank.index_get(rhs) > rank.index_get(lhs) { rhs = idom.index_get(rhs) }
+    }
+    return lhs
+}
+
+pub struct LiaLiveness {
+    pub live_in: Vec[HashSet[i64]],
+    pub live_out: Vec[HashSet[i64]],
+    pub across_suspend: HashMap[i64, HashSet[i64]], // keyed by instruction ID
+}
+
+fn lia_add_values(cfg: LiaCfg, set: HashSet[i64], range: LiaRange) {
+    for i in range.start..lia_end(range) { let _added = set.insert(cfg.values.index_get(i)) }
+}
+
+fn lia_live_transfer(cfg: LiaCfg, block: LiaCfgBlock, live: HashSet[i64], out: LiaLiveness, capture: bool) {
+    let mut i = lia_end(block.instructions)
+    while i > block.instructions.start {
+        i -= 1
+        let inst = cfg.instructions.index_get(i)
+        if inst.defines >= 0 { let _killed = live.remove(inst.defines) }
+        if capture && inst.suspends {
+            let across = HashSet[i64].create()
+            let _copied = lia_set_union(across, live)
+            let _stored = out.across_suspend.insert(i, across)
+        }
+        lia_add_values(cfg, live, inst.uses)
+    }
+}
+
+pub struct LiaLayout { pub size: u64, pub align: u64, }
+pub struct LiaFrameValue { pub value: i64, pub layout: LiaLayout, }
+pub struct LiaFrameLayout {
+    pub size: u64,
+    pub align: u64,
+    pub offsets: HashMap[i64, u64],
+}
+
+fn lia_is_power_of_two(value: u64) -> bool { return value > 0 && (value & (value - 1)) == 0 }
+
+fn lia_aligned(size: u64, align: u64) -> Option[u64] {
+    let mask = align - 1
+    if size > 18446744073709551615 - mask { return None }
+    return Some((size + mask) & ~mask)
+}
+
+// Coroutine call-graph facts. Indirect calls and stackful eligibility are
+// handled by the stackless planner. Explicit may_suspend is the poll seed;
+// calls to primitives propagate suspension but do not seed requires_poll.
+pub struct LiaSuspendFunction {
+    pub name: String,
+    pub is_declaration: bool = false,
+    pub annotated: bool = false,
+    pub callees: Vec[String], // direct names after resolving pointer casts
+}
+pub struct LiaSuspendEffects { pub may_suspend: HashSet[String], pub requires_poll: HashSet[String], }
+
+pub enum LiaParamOwnership { NoneKnown, Exclusive, SharedReadOnly, SliceExclusive, SliceSharedReadOnly, }
+pub struct LiaMvsParam {
+    pub borrowed: bool = false,
+    pub borrowed_readonly: bool = false,
+    pub is_slice: bool = false,
+    pub is_slice_mut: bool = false,
+    pub dereferenceable_bytes: u64 = 0,
+    pub alignment: u64 = 0,
+    pub packed: bool = false,
+    pub escapes: bool = false,
+    pub crosses_suspend: bool = false,
+    pub contains_unsafe_cell: bool = false,
+    pub is_extern_c: bool = false,
+}
+pub struct LiaMvsContract {
+    pub ownership: LiaParamOwnership,
+    pub alignment: u64,
+    pub dereferenceable_bytes: u64,
+    pub nonnull: bool,
+    pub noundef: bool,
+    pub noalias: bool,
+    pub readonly: bool,
+    pub captures_none: bool,
+}
+
+pub struct LiaSliceScope { pub identity: i64 = -1, pub is_mutable: bool = false, }
+
+pub enum LiaCleanupReason { Normal, Error, Cancel, }
+
+pub enum LiaTailKind { Ordinary, MustTail, }
+
+pub struct LiaInlineSite {
+    pub in_loop: bool = false,
+    pub constant_loop_bound: bool = false,
+    pub caller_opt_size: bool = false,
+    pub callee_opt_size: bool = false,
+    pub exact_definition: bool = false,
+    pub interposable: bool = false,
+    pub recursive: bool = false,
+    pub no_inline: bool = false,
+    pub must_tail: bool = false,
+    pub cold: bool = false,
+}
+
+pub struct LiaSelectArgument {
+    pub value: i64,
+    // Condition value ID when this operand selects between two constant
+    // aggregate values. Use -1 when no such select has been proven.
+    pub constant_aggregate_condition: i64 = -1,
+}
+pub struct LiaSelectedAggregate { pub aggregate: i64, pub selector: i64, }
+
+// Keep instruction IDs stable when adapting the parser's pools. Block IDs
+// follow the instruction range, and synthesized nodes follow both ranges.
+fn lia_kir_range(start: i64, end: i64) -> LiaRange {
+    return LiaRange { start: start, count: end - start }
+}
+
+fn lia_kir_type(module: LiaModule, kir: LkpModule, id: i64) -> LiaType {
+    let ty = kir.types.index_get(id)
+    let kind = if ty.kind == "mem" { LiaTypeKind.Manager }
+        else if ty.kind == "ref" { LiaTypeKind.Ref }
+        else if ty.kind == "dyn" { LiaTypeKind.Dyn }
+        else if ty.kind == "opt" { LiaTypeKind.Option }
+        else if ty.kind == "res" { LiaTypeKind.Result }
+        else if ty.kind == "struct" { LiaTypeKind.Struct }
+        else if ty.kind == "key" { LiaTypeKind.Key }
+        else { LiaTypeKind.Other }
+    let start = module.ids.len()
+    for field in ty.fields { module.ids.push(field.type_id) }
+    return LiaType {
+        kind: kind, display: lkp_display_type(kir, id, true), inner: ty.first, error_type: ty.second,
+        fields: lia_kir_range(start, module.ids.len()),
+    }
+}
+
+fn lia_kir_operand(module: LiaModule, kir: LkpModule, op: LkpOperand) -> i64 {
+    if op.kind == "expr" { return op.index }
+    if op.kind == "block" { return kir.instructions.len() + op.index }
+    if op.kind == "binding" {
+        let id = module.nodes.len()
+        module.nodes.push(LiaNode { kind: LiaKind.Var, ty: op.index, name: op.text })
+        return id
+    }
+    return -1
+}
+
+fn lia_kir_arg(module: LiaModule, kir: LkpModule, inst: LkpInst, index: i64) -> i64 {
+    let Some(op) = inst.operands.get(index) else { return -1 }
+    return lia_kir_operand(module, kir, op)
+}
+
+fn lia_kir_text(inst: LkpInst, index: i64) -> String {
+    let Some(op) = inst.operands.get(index) else { return "" }
+    return op.text
+}
+
+fn lia_kir_branch(module: LiaModule, kir: LkpModule, inst: LkpInst, index: i64) -> i64 {
+    let Some(op) = inst.operands.get(index) else { return -1 }
+    let target = lia_kir_operand(module, kir, op)
+    if op.kind != "expr" { return target }
+    let id = module.nodes.len()
+    module.nodes.push(LiaNode { kind: LiaKind.Block, a: target })
+    return id
+}
+
+fn lia_kir_children(module: LiaModule, kir: LkpModule, inst: LkpInst) -> LiaRange {
+    let start = module.ids.len()
+    for op in inst.operands {
+        if op.kind == "expr" || op.kind == "block" { module.ids.push(lia_kir_operand(module, kir, op)) }
+    }
+    return lia_kir_range(start, module.ids.len())
+}
+
+fn lia_kir_with(module: LiaModule, kir: LkpModule, inst: LkpInst) -> LiaNode {
+    let start = module.pushes.len()
+    let mut node = LiaNode { kind: LiaKind.With, ty: inst.type_id }
+    for op in inst.operands {
+        if op.kind == "block" { node.c = lia_kir_operand(module, kir, op) }
+        if op.kind != "expr" { continue }
+        let push = kir.instructions.index_get(op.index)
+        if push.opcode == "mem" {
+            node.b = lia_kir_arg(module, kir, push, 0)
+            node.mem_position = module.pushes.len() - start
+        } else if push.opcode == "ctx" {
+            module.pushes.push(LiaPush { value: lia_kir_arg(module, kir, push, 1) })
+        }
+    }
+    node.items = lia_kir_range(start, module.pushes.len())
+    return node
+}
+
+fn lia_kir_match(module: LiaModule, kir: LkpModule, inst: LkpInst) -> LiaNode {
+    let offset = if inst.opcode == "match_expr" { 1 } else { 0 }
+    let start = module.arms.len()
+    for i in offset + 1..inst.operands.len() {
+        let arm = kir.instructions.index_get(inst.operands.index_get(i).index)
+        let bindings = module.names.len()
+        for op in arm.operands {
+            if op.kind == "binding" { module.names.push(op.text) }
+        }
+        module.arms.push(LiaArm {
+            bindings: lia_kir_range(bindings, module.names.len()),
+            body: lia_kir_branch(module, kir, arm, arm.operands.len() - 1),
+        })
+    }
+    return LiaNode { kind: LiaKind.Match, ty: inst.type_id, a: lia_kir_arg(module, kir, inst, offset),
+        items: lia_kir_range(start, module.arms.len()) }
+}
+
+fn lia_kir_struct(module: LiaModule, kir: LkpModule, inst: LkpInst) -> LiaNode {
+    let spread = inst.opcode == "struct_spread"
+    let start = module.fields.len()
+    let mut i = if spread { 2 } else { 1 }
+    while i + 1 < inst.operands.len() {
+        module.fields.push(LiaField { name: lia_kir_text(inst, i), value: lia_kir_arg(module, kir, inst, i + 1) })
+        i += 2
+    }
+    return LiaNode {
+        kind: LiaKind.StructLit, ty: inst.type_id,
+        a: if spread { lia_kir_arg(module, kir, inst, 1) } else { -1 },
+        items: lia_kir_range(start, module.fields.len()),
+    }
+}
+
+fn lia_kir_node(module: LiaModule, kir: LkpModule, inst: LkpInst) -> LiaNode {
+    let op = inst.opcode
+    let ty = inst.type_id
+    if op == "var" { return LiaNode { kind: LiaKind.Var, ty: ty, name: lia_kir_text(inst, 0) } }
+    if op == "call" {
+        return LiaNode { kind: LiaKind.Call, ty: ty, name: lia_kir_text(inst, 0),
+            items: lia_kir_children(module, kir, inst) }
+    }
+    if op == "new" || op == "NEW" || op == "new_in" || op == "NEW_IN" {
+        let explicit = op == "new_in" || op == "NEW_IN"
+        return LiaNode { kind: LiaKind.New, ty: ty,
+            a: if explicit { lia_kir_arg(module, kir, inst, 0) } else { -1 },
+            b: lia_kir_arg(module, kir, inst, if explicit { 1 } else { 0 }) }
+    }
+    if op == "struct" || op == "struct_spread" { return lia_kir_struct(module, kir, inst) }
+    if op == "field" {
+        return LiaNode { kind: LiaKind.Field, ty: ty, a: lia_kir_arg(module, kir, inst, 0), name: lia_kir_text(inst, 1) }
+    }
+    if op == "wrap" || op == "widen" || op == "cast" || op == "make_dyn" || op == "un" || op == "EXPR" || op == "expr" {
+        let value = lia_kir_arg(module, kir, inst, inst.operands.len() - 1)
+        return LiaNode { kind: if value < 0 { LiaKind.NoneValue } else { LiaKind.Forward }, ty: ty, a: value }
+    }
+    if op == "LET" || op == "let" {
+        return LiaNode { kind: LiaKind.Let, name: lia_kir_text(inst, 2), a: lia_kir_arg(module, kir, inst, 1) }
+    }
+    if op == "SET" || op == "set" || op == "UPDATE" || op == "update" {
+        let place = lia_kir_arg(module, kir, inst, inst.operands.len() - 2)
+        let value = lia_kir_arg(module, kir, inst, inst.operands.len() - 1)
+        return LiaNode { kind: LiaKind.Assign, a: place, b: value }
+    }
+    if op == "RET" || op == "ret" { return LiaNode { kind: LiaKind.Return, a: lia_kir_arg(module, kir, inst, 0) } }
+    if op == "IF" || op == "if" || op == "ifexpr" {
+        let first = if op == "ifexpr" { 1 } else { 0 }
+        return LiaNode { kind: LiaKind.If, ty: ty, a: lia_kir_arg(module, kir, inst, first),
+            b: lia_kir_branch(module, kir, inst, first + 1), c: lia_kir_branch(module, kir, inst, first + 2) }
+    }
+    if op == "WHILE" || op == "while" {
+        return LiaNode { kind: LiaKind.While, a: lia_kir_arg(module, kir, inst, 0), b: lia_kir_arg(module, kir, inst, 1) }
+    }
+    if op == "FOR" || op == "for" {
+        let end = inst.operands.len()
+        return LiaNode { kind: LiaKind.ForRange, a: lia_kir_arg(module, kir, inst, 0),
+            b: lia_kir_arg(module, kir, inst, 1), c: lia_kir_arg(module, kir, inst, end - 1) }
+    }
+    if op == "WITH_MEM" || op == "WITH_CTX" || op == "with_expr" { return lia_kir_with(module, kir, inst) }
+    if op == "MATCH" || op == "match" || op == "match_expr" { return lia_kir_match(module, kir, inst) }
+    if op == "try" || op == "orelse" || op == "catch" {
+        let kind = if op == "try" { LiaKind.Try } else if op == "catch" { LiaKind.Catch } else { LiaKind.OrElse }
+        return LiaNode { kind: kind, ty: ty, name: if op == "catch" { lia_kir_text(inst, 2) } else { "" },
+            a: lia_kir_arg(module, kir, inst, 0),
+            b: if op == "try" { -1 } else { lia_kir_branch(module, kir, inst, inst.operands.len() - 1) } }
+    }
+    if op == "DEFER" || op == "defer" {
+        return LiaNode { kind: LiaKind.CleanupPush, a: lia_kir_arg(module, kir, inst, 0) }
+    }
+    return LiaNode { kind: LiaKind.Other, ty: ty, items: lia_kir_children(module, kir, inst) }
+}
