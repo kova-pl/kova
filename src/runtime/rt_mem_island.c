@@ -274,32 +274,6 @@ KEEL_WASM_ABI void keel_island_destroy(keel_island_t* island) {
     else keel_mem_island_reclaim(island);
 }
 
-#if defined(KEEL_NATIVE_ARENA_OBS)
-keel_obs_status_t keel_obs_mem_reclaim(keel_obs_mem_reclaim_level_t level, keel_local_gc_t* gc) {
-    switch (level) {
-        case KEEL_OBS_MEM_RECLAIM_L0:
-            keel_chunk_pool_reclaim_idle();
-            /* Local GC returns empty chunks to the raw global freelist. */
-            keel_mem_lock_chunks();
-            while (keel_mem_global_chunks.free_count) {
-                size_t index = --keel_mem_global_chunks.free_count;
-                chunk_record_t* entry = keel_mem_find_chunk(keel_mem_global_chunks.free_chunks[index]);
-                keel_mem_global_chunks.free_chunks[index] = NULL;
-                keel_mem_delete_chunk(entry);
-            }
-            keel_mem_unlock_chunks();
-            return KEEL_OBS_OK;
-        case KEEL_OBS_MEM_RECLAIM_L1:
-            return keel_local_gc_request_collect(gc) ? KEEL_OBS_OK : KEEL_OBS_BAD_REQUEST;
-        case KEEL_OBS_MEM_RECLAIM_L2:
-            if (!keel_task_current_exec()) return KEEL_OBS_UNAVAILABLE;
-            keel_task_cancel_current();
-            return KEEL_OBS_OK;
-    }
-    return KEEL_OBS_BAD_REQUEST;
-}
-#endif
-
 /* Pointer ABI used by the typed std.mem building blocks. */
 KEEL_WASM_ABI keel_island_t* keel_island_create_root(int64_t budget, int64_t size, int64_t align) {
     keel_island_t* island = keel_island_create(budget);
