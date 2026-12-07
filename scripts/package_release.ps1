@@ -90,7 +90,36 @@ try {
         }
     }
 
+    $forbidden = Get-ChildItem -LiteralPath $package -Recurse -File | Where-Object {
+        $_.Extension -in @('.dll', '.pdb', '.so', '.dylib', '.bc') -or $_.Name -like '*llvm_bridge*'
+    }
+    if ($forbidden) { throw "Forbidden non-whitelist artifact in Windows SDK package: $($forbidden[0].FullName)" }
+    $debugName = "$name-debug"
+    $debugArchiveName = "$debugName.zip"
+    $debugArchive = Join-Path $work $debugArchiveName
+    $hasDebugSidecar = $false
+    if ($env:KOVA_SPLIT_DEBUGINFO -ne '0') {
+        $debugBin = Join-Path $work "$debugName/bin"
+        New-Item -ItemType Directory -Path $debugBin -Force | Out-Null
+        foreach ($pdb in @('kova.pdb', 'kova-obsd.pdb')) {
+            $pdbPath = Join-Path $build $pdb
+            if (Test-Path -LiteralPath $pdbPath -PathType Leaf) {
+                Copy-Item -LiteralPath $pdbPath -Destination (Join-Path $debugBin $pdb)
+                $hasDebugSidecar = $true
+            }
+        }
+        if ($hasDebugSidecar) {
+            Compress-Archive -LiteralPath (Join-Path $work $debugName) -DestinationPath $debugArchive -CompressionLevel Optimal
+        }
+    }
     Compress-Archive -LiteralPath $package -DestinationPath $archive -CompressionLevel Optimal
+    $maxMib = if ($env:KOVA_MAX_ARCHIVE_MIB) { [double]$env:KOVA_MAX_ARCHIVE_MIB } else { 65.0 }
+    if ([double]::IsNaN($maxMib) -or $maxMib -le 0 -or $maxMib -gt 65) {
+        throw "KOVA_MAX_ARCHIVE_MIB must be within (0, 65]."
+    }
+    $archiveMib = (Get-Item -LiteralPath $archive).Length / 1MB
+    Write-Host ("[SDK Size Report] {0}: {1:N2} MiB (ceiling {2:N1} MiB)" -f $archiveName, $archiveMib, $maxMib)
+    if ($archiveMib -gt $maxMib) { throw "Windows release archive $archiveName ($archiveMib MiB) exceeds hard budget $maxMib MiB" }
     $unpacked = Join-Path $work 'unpacked'
     $clean = Join-Path $work 'clean'
     Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
@@ -194,6 +223,9 @@ pub fn main() -> i64 {
             }
         }
         $archives[$archiveName] = $archive
+        if ($hasDebugSidecar -and (Test-Path -LiteralPath $debugArchive -PathType Leaf)) {
+            $archives[$debugArchiveName] = $debugArchive
+        }
         $lines = foreach ($item in $archives.GetEnumerator()) {
             $digest = (Get-FileHash -LiteralPath $item.Value -Algorithm SHA256).Hash.ToLowerInvariant()
             "$digest  $($item.Key)"
@@ -201,6 +233,9 @@ pub fn main() -> i64 {
         $checksum = Join-Path $work 'SHA256SUMS.txt'
         [IO.File]::WriteAllText($checksum, ($lines -join [char]10) + [char]10)
         Move-Item -LiteralPath $archive -Destination $dist -Force
+        if ($hasDebugSidecar -and (Test-Path -LiteralPath $debugArchive -PathType Leaf)) {
+            Move-Item -LiteralPath $debugArchive -Destination $dist -Force
+        }
         $checksumPath = Join-Path $dist 'SHA256SUMS.txt'
         Move-Item -LiteralPath $checksum -Destination $checksumPath -Force
         foreach ($line in [IO.File]::ReadAllLines($checksumPath)) {
