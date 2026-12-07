@@ -1,0 +1,472 @@
+//! W3: Production-shaped CAS five-category quota audit and lease-safe sliding
+//! GC planning.
+//!
+//! `lean_disk_gc` owns the GDSF chunk policy and `c3_cas_quota_audit` owns the
+//! standalone C3 model. This module is the bridge between those policy models
+//! and the shared cache inventory emitted by `kova_dev.py`:
+//!
+//! * five canonical categories (+ the toolchain pin bucket),
+//! * physical dedup accounting,
+//! * active worktree lease roots,
+//! * stale crashed-lease recovery decisions,
+//! * oldest-first sliding eviction with an active-lease floor.
+
+package dev_cache
+
+import cas_singleflight
+import std.collections.{Vec}
+
+pub const CAS_CAT_SHARED_PERSISTENT: i64 = 1
+pub const CAS_CAT_INDEX_JOURNAL: i64 = 2
+pub const CAS_CAT_SCRATCH: i64 = 4
+pub const CAS_CAT_PREFETCH_UNPACK: i64 = 8
+pub const CAS_CAT_RUNTIME_OLD_CODE: i64 = 16
+pub const CAS_CAT_TOOLCHAIN_PIN: i64 = 32
+
+pub const CAS_PIN_NONE: i64 = 0
+pub const CAS_PIN_ACTIVE_WORKTREE_LEASE: i64 = 1
+pub const CAS_PIN_VISIBLE_AC_ROOT: i64 = 2
+pub const CAS_PIN_TOOLCHAIN_RELEASE: i64 = 3
+
+pub const CAS_GC_OK: i64 = 0
+pub const CAS_GC_BUDGET_EXCEEDED_ACTIVE_LEASES: i64 = 1
+pub const CAS_GC_IO_YIELDED: i64 = 2
+pub const CAS_GC_DRY_RUN: i64 = 3
+
+pub const CAS_LEASE_KEEP: i64 = 0
+pub const CAS_LEASE_RECOVER: i64 = 1
+pub const CAS_LEASE_ACTIVE: i64 = 2
+
+pub const CAS_GC_DEFAULT_QUOTA_BYTES: i64 = 2147483648
+
+// A physical CAS entry. `dedup_group` identifies files that share one inode;
+// a non-zero group is charged once to physical bytes and once per link to
+// logical bytes.
+pub struct CasQuotaEntry {
+    pub object_id: i64
+    // Logical key used by the immutable action record and active lease roots.
+    pub action_key_hi: i64
+    pub action_key_lo: i64
+    pub category_bit: i64
+    pub logical_bytes: i64
+    pub physical_bytes: i64
+    pub dedup_group: i64
+    pub last_access_epoch: i64
+    pub recompute_cost_ms: i64
+    pub active_lease_readers: i64
+    pub pin_reason: i64
+    pub retired: bool
+}
+
+// Published action record as it appears in the shared cache snapshot. The
+// digest pair is stable, while `last_access_epoch` is the batch generation.
+pub struct CasPublishedAction {
+    pub action_key_hi: i64
+    pub action_key_lo: i64
+    pub digest_hi: i64
+    pub digest_lo: i64
+    pub category_bit: i64
+    pub logical_bytes: i64
+    pub physical_bytes: i64
+    pub dedup_group: i64
+    pub last_access_epoch: i64
+    pub recompute_cost_ms: i64
+}
+
+// One live worktree/root lease. The action key identifies the action record
+// and its referenced blobs; `deadline_epoch_ms <= 0` is a non-expiring lease.
+pub struct CasWorktreeLease {
+    pub lease_id: i64
+    pub action_key_hi: i64
+    pub action_key_lo: i64
+    pub deadline_epoch_ms: i64
+}
+
+pub struct CasCategoryBytes {
+    pub category_bit: i64
+    pub logical_bytes: i64
+    pub physical_bytes: i64
+    pub files: i64
+}
+
+pub struct CasQuotaAudit {
+    pub logical_total_bytes: i64
+    pub physical_dedup_bytes: i64
+    pub unreclaimable_pinned_bytes: i64
+    pub scratch_peak_bytes: i64
+    pub toolchain_pinned_bytes: i64
+    pub active_file_count: i64
+    pub active_lease_count: i64
+    pub prefetch_halted: bool
+    pub categories: Vec[CasCategoryBytes]
+}
+
+pub struct CasSlidingGcResult {
+    pub status: i64
+    pub bytes_before: i64
+    pub bytes_after: i64
+    pub evicted_count: i64
+    pub evicted_bytes: i64
+    pub protected_entries: i64
+    pub protected_bytes: i64
+    pub active_lease_count: i64
+}
+
+pub fn cas_quota_audit_destroy(audit: CasQuotaAudit) {
+    let categories = audit.categories
+    categories.destroy()
+}
+
+@no_suspend
+fn cas_lease_covers(
+    object: CasQuotaEntry,
+    lease: CasWorktreeLease,
+    now_epoch_ms: i64
+) -> bool {
+    if lease.deadline_epoch_ms > 0 && now_epoch_ms >= lease.deadline_epoch_ms {
+        return false
+    }
+    return object.action_key_hi == lease.action_key_hi &&
+        object.action_key_lo == lease.action_key_lo
+}
+
+@no_suspend
+pub fn cas_quota_has_pin(active_readers: i64, pin_reason: i64) -> bool {
+    return active_readers > 0 || pin_reason != CAS_PIN_NONE
+}
+
+@no_suspend
+pub fn cas_entry_is_protected(
+    object: CasQuotaEntry,
+    leases: Vec[CasWorktreeLease],
+    now_epoch_ms: i64
+) -> bool {
+    if object.retired { return false }
+    if cas_quota_has_pin(object.active_lease_readers, object.pin_reason) {
+        return true
+    }
+    let mut i: i64 = 0
+    while i < leases.len() {
+        if cas_lease_covers(object, leases.index_get(i), now_epoch_ms) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+@no_suspend
+pub fn cas_active_lease_count(leases: Vec[CasWorktreeLease], now_epoch_ms: i64) -> i64 {
+    let mut count: i64 = 0
+    let mut i: i64 = 0
+    while i < leases.len() {
+        let lease = leases.index_get(i)
+        if lease.deadline_epoch_ms <= 0 || now_epoch_ms < lease.deadline_epoch_ms {
+            count += 1
+        }
+        i += 1
+    }
+    return count
+}
+
+// Materialize published records into the quota/GC entry form. A record whose
+// digest pair is already active in `leases` is pinned to that worktree root;
+// all other records remain eligible for the sliding sweep.
+pub fn cas_entries_from_published(
+    published: Vec[CasPublishedAction],
+    leases: Vec[CasWorktreeLease],
+    now_epoch_ms: i64
+) -> Vec[CasQuotaEntry] {
+    let entries = Vec[CasQuotaEntry].new()
+    let mut i: i64 = 0
+    while i < published.len() {
+        let record = published.index_get(i)
+        let mut pin = CAS_PIN_NONE
+        let mut active_readers: i64 = 0
+        let mut k: i64 = 0
+        while k < leases.len() {
+            let lease = leases.index_get(k)
+            if lease.action_key_hi == record.digest_hi && lease.action_key_lo == record.digest_lo &&
+                (lease.deadline_epoch_ms <= 0 || now_epoch_ms < lease.deadline_epoch_ms) {
+                pin = CAS_PIN_ACTIVE_WORKTREE_LEASE
+                active_readers += 1
+            }
+            k += 1
+        }
+        entries.push(CasQuotaEntry {
+            object_id: record.action_key_hi,
+            action_key_hi: record.digest_hi,
+            action_key_lo: record.digest_lo,
+            category_bit: record.category_bit,
+            logical_bytes: record.logical_bytes,
+            physical_bytes: record.physical_bytes,
+            dedup_group: record.dedup_group,
+            last_access_epoch: record.last_access_epoch,
+            recompute_cost_ms: record.recompute_cost_ms,
+            active_lease_readers: active_readers,
+            pin_reason: pin,
+            retired: false,
+        })
+        i += 1
+    }
+    return entries
+}
+
+fn cas_category_row(categories: Vec[CasCategoryBytes], category_bit: i64) -> i64 {
+    let mut i: i64 = 0
+    while i < categories.len() {
+        if categories.index_get(i).category_bit == category_bit {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn cas_category_charge(
+    categories: Vec[CasCategoryBytes],
+    category_bit: i64,
+    logical_bytes: i64,
+    physical_bytes: i64,
+    logical_count: i64
+) {
+    let row = cas_category_row(categories, category_bit)
+    if row < 0 {
+        categories.push(CasCategoryBytes {
+            category_bit: category_bit,
+            logical_bytes: logical_bytes,
+            physical_bytes: physical_bytes,
+            files: logical_count,
+        })
+        return
+    }
+    let old = categories.index_get(row)
+    categories.set(row, CasCategoryBytes {
+        category_bit: category_bit,
+        logical_bytes: old.logical_bytes + logical_bytes,
+        physical_bytes: old.physical_bytes + physical_bytes,
+        files: old.files + logical_count,
+    })
+}
+
+// Compute the canonical five-category quota audit. Physical bytes are
+// deduplicated by `dedup_group`; logical links are counted per entry.
+pub fn cas_audit_quota(
+    entries: Vec[CasQuotaEntry],
+    leases: Vec[CasWorktreeLease],
+    now_epoch_ms: i64,
+    soft_budget_bytes: i64,
+    available_disk_bytes: i64,
+    min_free_space_bytes: i64
+) -> CasQuotaAudit {
+    let categories = Vec[CasCategoryBytes].new()
+    let seen_groups = Vec[i64].new()
+    defer seen_groups.destroy()
+    let mut logical: i64 = 0
+    let mut physical: i64 = 0
+    let mut pinned: i64 = 0
+    let mut scratch: i64 = 0
+    let mut toolchain: i64 = 0
+    let mut files: i64 = 0
+
+    let mut i: i64 = 0
+    while i < entries.len() {
+        let entry = entries.index_get(i)
+        if !entry.retired {
+            logical += entry.logical_bytes
+            files += 1
+            let protected = cas_entry_is_protected(entry, leases, now_epoch_ms)
+            let mut duplicate = false
+            if entry.dedup_group != 0 {
+                let mut k: i64 = 0
+                while k < seen_groups.len() {
+                    if seen_groups.index_get(k) == entry.dedup_group {
+                        duplicate = true
+                        break
+                    }
+                    k += 1
+                }
+                if !duplicate { seen_groups.push(entry.dedup_group) }
+            }
+            let physical_charge = if duplicate { 0 } else { entry.physical_bytes }
+            if !duplicate {
+                physical += physical_charge
+                if protected { pinned += physical_charge }
+                if entry.category_bit == CAS_CAT_SCRATCH { scratch += physical_charge }
+                if entry.category_bit == CAS_CAT_TOOLCHAIN_PIN { toolchain += physical_charge }
+            }
+            cas_category_charge(
+                categories, entry.category_bit, entry.logical_bytes, physical_charge, 1
+            )
+        }
+        i += 1
+    }
+    let over_soft = soft_budget_bytes > 0 && physical >= soft_budget_bytes
+    let low_disk = available_disk_bytes > 0 && available_disk_bytes < min_free_space_bytes
+    return CasQuotaAudit {
+        logical_total_bytes: logical,
+        physical_dedup_bytes: physical,
+        unreclaimable_pinned_bytes: pinned,
+        scratch_peak_bytes: scratch,
+        toolchain_pinned_bytes: toolchain,
+        active_file_count: files,
+        active_lease_count: cas_active_lease_count(leases, now_epoch_ms),
+        prefetch_halted: over_soft || low_disk,
+        categories: categories,
+    }
+}
+
+fn cas_category_eviction_rank(category_bit: i64) -> i64 {
+    if category_bit == CAS_CAT_SCRATCH { return 0 }
+    if category_bit == CAS_CAT_PREFETCH_UNPACK { return 1 }
+    if category_bit == CAS_CAT_RUNTIME_OLD_CODE { return 2 }
+    if category_bit == CAS_CAT_SHARED_PERSISTENT { return 3 }
+    if category_bit == CAS_CAT_INDEX_JOURNAL { return 4 }
+    return 5
+}
+
+fn cas_gc_rank_less(a: CasQuotaEntry, b: CasQuotaEntry) -> bool {
+    if a.last_access_epoch != b.last_access_epoch {
+        return a.last_access_epoch < b.last_access_epoch
+    }
+    let ra = cas_category_eviction_rank(a.category_bit)
+    let rb = cas_category_eviction_rank(b.category_bit)
+    if ra != rb { return ra < rb }
+    if a.recompute_cost_ms != b.recompute_cost_ms {
+        return a.recompute_cost_ms < b.recompute_cost_ms
+    }
+    if a.physical_bytes != b.physical_bytes { return a.physical_bytes < b.physical_bytes }
+    return a.object_id < b.object_id
+}
+
+// Evict the oldest unpinned entries until the hard quota is met. Entries
+// matched by an active lease root, carrying reader leases, or pinned by a
+// visible root are never candidates. `dry_run` returns the exact plan without
+// mutating `retired` flags.
+pub fn cas_sliding_gc(
+    entries: Vec[CasQuotaEntry],
+    leases: Vec[CasWorktreeLease],
+    hard_quota_bytes: i64,
+    now_epoch_ms: i64,
+    dry_run: bool
+) -> CasSlidingGcResult {
+    let quota = if hard_quota_bytes > 0 { hard_quota_bytes } else { CAS_GC_DEFAULT_QUOTA_BYTES }
+    let candidates = Vec[i64].new()
+    defer candidates.destroy()
+    let mut total: i64 = 0
+    let mut protected_entries: i64 = 0
+    let mut protected_bytes: i64 = 0
+    let mut i: i64 = 0
+    while i < entries.len() {
+        let entry = entries.index_get(i)
+        if !entry.retired {
+            total += entry.physical_bytes
+            if cas_entry_is_protected(entry, leases, now_epoch_ms) {
+                protected_entries += 1
+                protected_bytes += entry.physical_bytes
+            } else {
+                candidates.push(i)
+            }
+        }
+        i += 1
+    }
+
+    candidates.sort_by(|ia: i64, ib: i64| {
+        return cas_gc_rank_less(entries.index_get(ia), entries.index_get(ib))
+    })
+
+    let mut remaining = total
+    let mut evicted_count: i64 = 0
+    let mut evicted_bytes: i64 = 0
+    let mut k: i64 = 0
+    while k < candidates.len() && remaining > quota {
+        let slot = candidates.index_get(k)
+        let victim = entries.index_get(slot)
+        if !dry_run {
+            entries.set(slot, CasQuotaEntry {
+                object_id: victim.object_id,
+                action_key_hi: victim.action_key_hi,
+                action_key_lo: victim.action_key_lo,
+                category_bit: victim.category_bit,
+                logical_bytes: victim.logical_bytes,
+                physical_bytes: victim.physical_bytes,
+                dedup_group: victim.dedup_group,
+                last_access_epoch: victim.last_access_epoch,
+                recompute_cost_ms: victim.recompute_cost_ms,
+                active_lease_readers: 0,
+                pin_reason: CAS_PIN_NONE,
+                retired: true,
+            })
+        }
+        remaining -= victim.physical_bytes
+        evicted_bytes += victim.physical_bytes
+        evicted_count += 1
+        k += 1
+    }
+
+    let status = if remaining <= quota {
+        if dry_run { CAS_GC_DRY_RUN } else { CAS_GC_OK }
+    } else if protected_entries > 0 {
+        CAS_GC_BUDGET_EXCEEDED_ACTIVE_LEASES
+    } else {
+        CAS_GC_IO_YIELDED
+    }
+    return CasSlidingGcResult {
+        status: status,
+        bytes_before: total,
+        bytes_after: remaining,
+        evicted_count: evicted_count,
+        evicted_bytes: evicted_bytes,
+        protected_entries: protected_entries,
+        protected_bytes: protected_bytes,
+        active_lease_count: cas_active_lease_count(leases, now_epoch_ms),
+    }
+}
+
+// Crash recovery contract for PID/deadline lock directories. A lease from a
+// previous boot is stale even if its PID was reused. An expired same-boot
+// lease is recoverable; a live, non-expired lease is active.
+@no_suspend
+pub fn cas_lease_recovery_action(
+    owner_pid_alive: bool,
+    owner_boot_epoch: i64,
+    current_boot_epoch: i64,
+    deadline_epoch_ms: i64,
+    now_epoch_ms: i64
+) -> i64 {
+    if owner_boot_epoch != current_boot_epoch {
+        return CAS_LEASE_RECOVER
+    }
+    if !owner_pid_alive {
+        return CAS_LEASE_RECOVER
+    }
+    if deadline_epoch_ms > 0 && now_epoch_ms >= deadline_epoch_ms {
+        return CAS_LEASE_RECOVER
+    }
+    return CAS_LEASE_ACTIVE
+}
+
+// Convert in-flight singleflight leaders into active GC lease roots. Expired
+// slots are intentionally excluded so a follower's takeover can make the old
+// root reclaimable.
+pub fn cas_lease_roots_from_singleflight(
+    table: Vec[SingleflightSlot],
+    now_epoch_ms: i64
+) -> Vec[CasWorktreeLease] {
+    let roots = Vec[CasWorktreeLease].new()
+    let mut i: i64 = 0
+    while i < table.len() {
+        let slot = table.index_get(i)
+        if slot.state == SF_STATE_INFLIGHT && slot.gc_lease_pinned &&
+            slot.lease_deadline_ms > now_epoch_ms {
+            roots.push(CasWorktreeLease {
+                lease_id: slot.owner_pid,
+                action_key_hi: slot.action_key_hi,
+                action_key_lo: slot.action_key_lo,
+                deadline_epoch_ms: slot.lease_deadline_ms,
+            })
+        }
+        i += 1
+    }
+    return roots
+}

@@ -10,7 +10,10 @@ import driver_fmt_lint
 import driver_doc
 import driver_c_bindgen
 import driver_lsp
+import dev_cache.feature_gate.{dev_cache_mode_name}
+import dev_cache.pipeline_bridge.{pipeline_parse_cli_plan}
 import runtime_abi
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
 import std.process.{env_get}
@@ -18,6 +21,16 @@ import std.text.{split_vec, replace_all, starts_with}
 
 extern "C" fn keel_rt_host_setenv(name: String, value: String) -> i32
 extern "C" fn keel_rt_host_unsetenv(name: String) -> i32
+extern "C" fn keel_rt_host_getenv(name: String, found: *mut i64) -> String
+
+fn driver_env_get(name: String) -> Option[String] {
+    if host_os() != "windows" { return env_get(name) }
+    let slot = Bytes.with_capacity(8) catch { return None }
+    defer slot.destroy()
+    let found = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
+    let value = unsafe { keel_rt_host_getenv(name, found) }
+    return if unsafe { *found } != 0 { Some(value) } else { None }
+}
 
 fn driver_env_write(name: String, value: Option[String]) -> bool {
     return match value {
@@ -29,7 +42,7 @@ fn driver_env_write(name: String, value: Option[String]) -> bool {
 struct DriverSavedEnv { name: String, value: Option[String], }
 
 fn driver_env_set(saved: Vec[DriverSavedEnv], name: String, value: String) -> Result[void, String] {
-    saved.push(DriverSavedEnv { name: name, value: env_get(name) })
+    saved.push(DriverSavedEnv { name: name, value: driver_env_get(name) })
     if !driver_env_write(name, Some(value)) { return Err("cannot set " + name) }
     return Ok(void)
 }
@@ -50,17 +63,23 @@ fn driver_env_restore(saved: Vec[DriverSavedEnv]) {
 
 fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: Vec[DriverSavedEnv]) -> Result[DriverCommandPlan, String] {
     for suffix in ["KIR_LOCS", "SANITIZE_MEM", "SIM_ENABLED", "SIM_SHRINK", "SANITIZE_QUARANTINE", "SIM_SEED", "TRACK_ALLOC"] {
-        let value = match env_get("KOVA_" + suffix) { Some(text) => Some(text), None => env_get("KEEL_" + suffix) }
+        let value = match driver_env_get("KOVA_" + suffix) { Some(text) => Some(text), None => driver_env_get("KEEL_" + suffix) }
         if value.is_some() { try driver_env_set_compat(saved, suffix, value ?? { "" }) }
     }
-    let mut mode = driver_option(plan, "--coro-mode") ?? { env_get("KOVA_CORO_MODE") ?? { env_get("KEEL_CORO_MODE") ?? { "auto" } } }
+    let mut mode = driver_option(plan, "--coro-mode") ?? { driver_env_get("KOVA_CORO_MODE") ?? { driver_env_get("KEEL_CORO_MODE") ?? { "auto" } } }
     if mode != "stackful" && mode != "stackless" { mode = "auto" }
     if !driver_has_option(plan, "--coro-mode") { plan.options.push(DriverOption { name: "--coro-mode", value: mode }) }
     try driver_env_set_compat(saved, "CORO_MODE", mode)
     let target = driver_option(plan, "--target") ?? { "" }
     let chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
+    if target == "wasm32-unknown-unknown" || target == "wasm64-unknown-unknown" ||
+       target == "wasm32-wasip2" || target == "wasm32-unknown-wasip2" {
+        let bridge = driver_option(plan, "--wasm-bridge") ?? { "full" }
+        try driver_env_set_compat(saved, "WASM_BRIDGE", if bridge == "none" { "cli:none" } else { "cli:full" })
+    }
     if ((target == "wasm32-unknown-unknown" || target == "wasm64-unknown-unknown" ||
         target == "wasm32-wasip2" || target == "wasm32-unknown-wasip2") && (driver_has_option(plan, "--emit-kir") || chunks == "layered")) ||
+        (driver_option(plan, "--backend") == Some("direct") && plan.command == "build" && !starts_with(target, "wasm")) ||
         driver_has_option(plan, "--wasm-trace") || driver_option(plan, "--release-symbols") == Some("line-tables") ||
         driver_has_option(plan, "--verify-perf-lock") || driver_has_option(plan, "--obs-anchors") || driver_has_option(plan, "--probe") {
         try driver_env_set_compat(saved, "KIR_LOCS", "1")
@@ -68,9 +87,22 @@ fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: Vec[DriverSave
     let sanitize = driver_option(plan, "--sanitize") ?? { "" }
     if sanitize != "" { try driver_env_set_compat(saved, "SANITIZE_MEM", "1") }
     let dev_mode = driver_option(plan, "--compiler-dev") ?? { "" }
-    if dev_mode != "" { try driver_env_set(saved, "KOVA_COMPILER_DEV", dev_mode) }
+    let env_dev_mode = driver_env_get("KOVA_COMPILER_DEV") ?? { "" }
     let dev_quota = driver_option(plan, "--dev-cache-max-bytes") ?? { "" }
-    if dev_quota != "" { try driver_env_set(saved, "KOVA_DEV_CACHE_MAX_BYTES", dev_quota) }
+    if dev_mode != "" || env_dev_mode != "" || dev_quota != "" {
+        let quota_text = if dev_quota != "" { dev_quota } else { driver_env_get("KOVA_DEV_CACHE_MAX_BYTES") ?? { "" } }
+        let quota = if quota_text == "" { 0 } else {
+            let Some(size) = driver_unsigned(quota_text) else { return Err("invalid dev cache byte quota") }
+            if size > 9223372036854775807 { return Err("invalid dev cache byte quota") }
+            builtin.bitcast[i64](size)
+        }
+        let cache_plan = try pipeline_parse_cli_plan(true, plan.command, "", false, dev_mode, env_dev_mode, quota, 0, false)
+        let effective_mode = dev_cache_mode_name(cache_plan.config.runtime_mode)
+        if effective_mode != env_dev_mode && (dev_mode != "" || env_dev_mode != "") {
+            try driver_env_set(saved, "KOVA_COMPILER_DEV", effective_mode)
+        }
+        if dev_quota != "" { try driver_env_set(saved, "KOVA_DEV_CACHE_MAX_BYTES", dev_quota) }
+    }
     if driver_has_option(plan, "--update-wire-ratchet") { try driver_env_set(saved, "KOVA_UPDATE_WIRE_RATCHET", "1") }
     if plan.command == "test" {
         if driver_has_option(plan, "--sim") { try driver_env_set_compat(saved, "SIM_ENABLED", "1") }
@@ -139,17 +171,18 @@ pub fn driver_usage() -> String {
         "  help, --help, -h, --version\n" +
         "Sources: .kova (.keel compatibility); projects: mod.kova (keel.mod fallback).\n" +
         "Optimization: -O0 (default), -O2, -O3, -Os, -Oz, --opt=0/2/3/s/z; --release defaults to -O3.\n" +
-        "Compiler options: --target=<triple>, --coro-mode=auto|stackful|stackless (KOVA_CORO_MODE, then KEEL_CORO_MODE fallback),\n" +
+        "Compiler options: --target=<triple>, --backend=llvm|direct (default llvm), --coro-mode=auto|stackful|stackless (KOVA_CORO_MODE, then KEEL_CORO_MODE fallback),\n" +
         "  --global-cache-dir <dir>, -Dname[=value], --link-lib=<lib>, --system-libs, --eject-build,\n" +
         "  --dump-ast, --dump-ir, --emit-llvm, --emit-bmeta, --emit-sema-json, --emit-mgr-graph[=format],\n" +
         "  --emit-kir <path>, --keep-obj <path>, --emit-analysis <path>, --analysis-filter <filter>,\n" +
         "  --timings, --time-report, --verify-llvm, --json, --format=json.\n" +
-        "Build options: --shared, --emit-c-header <path>, --release-symbols=none|line-tables, --timings-chrome <path>,\n" +
-        "  --obs-anchors=explicit, --verify-perf-lock, --wasm-chunks=single|layered, --wasm-debug, --wasm-trace,\n" +
+        "Build options: --emit-obj, --shared, --emit-c-header <path>, --release-symbols=none|line-tables, --timings-chrome <path>,\n" +
+        "  --hotpatch, --hotpatch-sock=<path>, --obs-anchors=explicit, --verify-perf-lock,\n" +
+        "  --wasm-chunks=single|layered, --wasm-bridge=full|none, --wasm-debug, --wasm-trace,\n" +
         "  --wasm-split-plan=<path>, --apply-plan, --dry-run, --wasm-static-manifest=<path>, --wasm-base-url=<url>.\n" +
         "Run/test options: --probe <spec> (requires -O0), --sanitize=mem (test also accepts mem,quarantine).\n" +
         "Workspace options for build, run and test: --workspace or -p <package|glob> (--package).\n" +
-        "Test options: --sim, --shrink, --track-alloc=<category>, --compiler <kova> (with --doc).\n" +
+        "Test options: --batch, --sim, --shrink, --track-alloc=<category>, --compiler <kova> (with --doc).\n" +
         "Check options: --all-targets, --watch, --watch-once, --watch-cycles=N, --ci-governance,\n" +
         "  --governance-base=<ref>, --governance-evidence=<path>, --analysis-worker (standalone).\n" +
         "Lint options: --fix, --ai-hints, --strict-ai, --baseline <path>, --no-baseline,\n" +
@@ -327,8 +360,8 @@ fn driver_external_available(command: String, compiler: String) -> bool {
     let beside = path_join(path_dirname(replace_all(compiler, "\\", "/")), name)
     if compiler != "" && canonical_file(compiler) != "" && (canonical_file(beside + suffix) != "" || canonical_file(beside) != "") { return true }
     for key in ["KOVA_TOOL_PATH", "PATH"] {
-        let value = if key == "KOVA_TOOL_PATH" { env_get(key) ?? { env_get("KEEL_TOOL_PATH") ?? { "" } } }
-            else { env_get(key) ?? { "" } }
+        let value = if key == "KOVA_TOOL_PATH" { driver_env_get(key) ?? { driver_env_get("KEEL_TOOL_PATH") ?? { "" } } }
+            else { driver_env_get(key) ?? { "" } }
         if value == "" { continue }
         let separator = if suffix == ".exe" { ";" } else { ":" }
         let paths = split_vec(if key == "KOVA_TOOL_PATH" { replace_all(value, ";", separator) } else { value }, separator)
@@ -369,7 +402,7 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
     let saved = Vec[DriverSavedEnv].new(); defer driver_env_restore(saved)
     // Host tool dispatch still reads the legacy variable. Mirror the preferred
     // path for the duration of this call, including built-in host commands.
-    let tool_path = env_get("KOVA_TOOL_PATH")
+    let tool_path = driver_env_get("KOVA_TOOL_PATH")
     if plan.action != "help" && plan.action != "version" && tool_path.is_some() {
         driver_env_set(saved, "KEEL_TOOL_PATH", tool_path ?? { "" }) catch error {
             return driver_main_error(plan, services, error, DRIVER_USAGE)

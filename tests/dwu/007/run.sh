@@ -6,12 +6,12 @@ cd "$root"
 
 if [[ -n "${KEELC:-}" ]]; then
   compiler="$KEELC"
-elif [[ -x "$root/build/keelc" ]]; then
-  compiler="$root/build/keelc"
-elif command -v keelc >/dev/null 2>&1; then
-  compiler="$(command -v keelc)"
+elif [[ -x "$root/build/kova" ]]; then
+  compiler="$root/build/kova"
+elif command -v kova >/dev/null 2>&1; then
+  compiler="$(command -v kova)"
 else
-  echo "error: keelc not found; set KEELC or build $root/build/keelc" >&2
+  echo "error: kova not found; set KEELC or build $root/build/kova" >&2
   exit 1
 fi
 

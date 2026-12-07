@@ -2,18 +2,22 @@ package keelc_stage1
 
 import host_artifact_cache
 import host_frontend_cache
+import host_platform
+import host_macho_hotpatch
 import llvm_ir_lower
 import runtime_abi
+import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
+import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_backend_pass_stamp}
 import std.collections.{Vec}
 import std.process.{env_get}
 
-pub fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: String) -> Result[String, String] {
+pub fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: String, release: bool) -> Result[String, String] {
     let bytes = try hfc_read_bytes(object, HAC_FILE_LIMIT)
     defer bytes.destroy()
-    if dwo == "" { return hac_cgu_store(layout, key, bytes, None) }
+    if dwo == "" { return hac_cgu_store(layout, key, bytes, None, release) }
     let debug = try hfc_read_bytes(dwo, HAC_FILE_LIMIT)
     defer debug.destroy()
-    return hac_cgu_store(layout, key, bytes, Some(debug))
+    return hac_cgu_store(layout, key, bytes, Some(debug), false)
 }
 
 fn hcc_configure(options: LilBackendOptions, target: LilTarget, kind: u32) -> LilCacheConfig {
@@ -22,9 +26,16 @@ fn hcc_configure(options: LilBackendOptions, target: LilTarget, kind: u32) -> Li
     let compiler = hfc_cached_compiler_digest() catch { return LilCacheConfig {} }
     let override = if options.global_cache_dir != "" { options.global_cache_dir } else { context.get(LIL_CACHE_OVERRIDE) ?? "" }
     let root = hac_cgu_cache_root(true, compiler, override)
+    let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
+    let debug = if options.opt_level == 0 && target.kind == 1 && unsafe { keel_rt_host_os() } == "linux" {
+        lazy_dwarf_cgu_mode(dev_mode)
+    } else { "" }
+    let llvm = if pipeline_dev_pass_keys(dev_mode) {
+        f"bridge-23/pass={pipeline_backend_pass_stamp(options.opt_level != 0, options.opt_level)}"
+    } else { "bridge-23" }
     let fingerprint = hac_codegen_fingerprint(HacCodegenKey {
-        compiler_digest: compiler, llvm_version: "bridge-23",
-        target: target.triple + "\n" + target.data_layout + "\nlink-kind=" + i64_text(builtin.to[i64](kind)),
+        compiler_digest: compiler, llvm_version: llvm,
+        target: target.triple + "\n" + target.data_layout + "\nlink-kind=" + i64_text(builtin.to[i64](kind)) + "\n" + debug,
         opt_level: options.opt_level, release: options.opt_level != 0, verify: options.verify_llvm,
         coro_mode: unsafe { keel_env_get("KEEL_CORO_MODE") }, shared: kind == 2,
         symbols: if options.release_symbols { 1 } else { 0 }, wasm_debug: options.wasm_debug,
@@ -39,8 +50,8 @@ pub fn hcc_cache_services() -> LilCacheServices {
         lookup: |root: String, key: String, dwarf: bool| { return hac_cgu_lookup(hac_cache_layout(root), key, dwarf) },
         lock: |root: String, key: String| { return hac_lock_file(hac_lock_path(hac_cache_layout(root), key)) },
         unlock: hac_unlock_file,
-        publish: |root: String, key: String, object: String, dwo: String| {
-            return hcc_publish(hac_cache_layout(root), key, object, dwo)
+        publish: |root: String, key: String, object: String, dwo: String, release: bool| {
+            return hcc_publish(hac_cache_layout(root), key, object, dwo, release)
         },
         link_action: Some(hac_cached_link),
         manifest_key: hac_kir_key,
@@ -51,4 +62,23 @@ pub fn hcc_cache_services() -> LilCacheServices {
             return hac_kir_store(hac_cache_layout(root), key, keys)
         },
     }
+}
+
+pub fn hcc_link_native(backend: LilBackend, kir: String, output: String, options: LilBackendOptions,
+    shared: bool, archive: bool) -> i64 {
+    let mut opts = options
+    if opts.macho_hotpatch {
+        let absolute = hps_absolute(output)
+        let parent = hfc_canonical(path_dirname(absolute))
+        let root = hac_global_cache_root(opts.global_cache_dir)
+        if parent != "" && root != "" && unsafe { keel_env_get("KEEL_NO_CACHE") } != "1" {
+            let key = mhp_output_key(path_join(parent, path_basename(absolute)))
+            if let Ok(lock) = hac_lock_file(hac_lock_path(hac_cache_layout(root), key)) {
+                defer hac_unlock_file(lock)
+                return host_llvm_link(backend, kir, output, opts, shared, archive)
+            }
+        }
+        opts.macho_hotpatch = false
+    }
+    return host_llvm_link(backend, kir, output, opts, shared, archive)
 }

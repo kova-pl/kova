@@ -1,5 +1,6 @@
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_debug.h"
+#include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
 
@@ -23,8 +24,8 @@ void keel_debug_dump_fatal_trap(const keel_fatal_packet_t* fatal,
 #include <string.h>
 #if defined(_WIN32)
 #include <direct.h>
+#include <wchar.h>
 #include "rt_windows_utf8.h"
-#include "keel/runtime/rt_host_os.h"
 #if defined(_MSC_VER)
 #include <intrin.h>
 #endif
@@ -1109,13 +1110,23 @@ int64_t keel_run_cmd(const char* cmd) {
 }
 
 int64_t keel_remove_file(const char* path) {
+#if defined(_WIN32)
+    return path ? keel_rt_host_unlink(path) : -1;
+#else
     return path && remove(path) == 0 ? 0 : -1;
+#endif
 }
 
 int64_t keel_remove_dir(const char* path) {
     if (!path) return -1;
 #if defined(_WIN32)
-    return _rmdir(path);
+    wchar_t* wide = host_wide(path);
+    if (!wide) return -1;
+    const int status = _wrmdir(wide);
+    const int error = errno;
+    free(wide);
+    errno = error;
+    return status;
 #else
     return rmdir(path);
 #endif
@@ -1181,28 +1192,36 @@ const char* keel_make_temp_dir(const char* prefix) {
     if (!prefix) prefix = "";
     if (strpbrk(prefix, "/\\")) return "";
 #if defined(_WIN32)
-    char root[MAX_PATH + 1];
-    DWORD len = GetTempPathA((DWORD)sizeof(root), root);
-    if (!len || len >= sizeof(root)) return "";
+    const DWORD capacity = MAX_PATH + 1;
+    wchar_t root[MAX_PATH + 1];
+    const DWORD len = GetTempPathW(capacity, root);
+    if (!len || len >= capacity) return "";
+    wchar_t* wide_prefix = host_wide(prefix);
+    if (!wide_prefix) return "";
 
     static volatile LONG counter = 0;
     const unsigned long pid = GetCurrentProcessId();
-    char path[MAX_PATH + 1];
+    wchar_t path[MAX_PATH + 1];
+    bool created = false;
     for (;;) {
         const unsigned long id = (unsigned long)InterlockedIncrement(&counter);
-        const int n = snprintf(path, sizeof(path), "%s%s%lu-%lu", root, prefix, pid, id);
-        if (n < 0 || (size_t)n >= sizeof(path)) return "";
-        if (CreateDirectoryA(path, NULL)) {
-            char* result = keel_path_copy(path, (size_t)n);
-            if (result) {
-                for (char* c = result; *c; ++c) if (*c == '\\') *c = '/';
-                return result;
-            }
-            keel_remove_dir(path);
-            return "";
-        }
-        if (GetLastError() != ERROR_ALREADY_EXISTS) return "";
+        const int n = swprintf(path, capacity, L"%ls%ls%lu-%lu", root, wide_prefix, pid, id);
+        if (n < 0 || (DWORD)n >= capacity) break;
+        created = CreateDirectoryW(path, NULL) != 0;
+        if (created || GetLastError() != ERROR_ALREADY_EXISTS) break;
     }
+    free(wide_prefix);
+    if (!created) return "";
+
+    const int size = host_utf8_size(path);
+    char* result = size ? malloc((size_t)size) : NULL;
+    if (!result || !host_utf8_write(path, result, size)) {
+        free(result);
+        RemoveDirectoryW(path);
+        return "";
+    }
+    for (char* c = result; *c; ++c) if (*c == '\\') *c = '/';
+    return result;
 #else
     const char* root = getenv("TMPDIR");
     if (!root || !*root) root = "/tmp";
@@ -1221,7 +1240,58 @@ const char* keel_make_temp_dir(const char* prefix) {
 #endif
 }
 
+#if defined(_WIN32)
+typedef struct keel_env_value {
+    struct keel_env_value* next;
+    char text[];
+} keel_env_value_t;
+
+static const char* keel_windows_env_get(const char* name) {
+    wchar_t* wide = host_wide_env(name);
+    if (!wide) return NULL;
+    const int size = host_utf8_size(wide);
+    keel_env_value_t* value = size > 1 ? malloc(sizeof(*value) + (size_t)size) : NULL;
+    const bool converted = value && host_utf8_write(wide, value->text, size);
+    free(wide);
+    if (!converted) {
+        free(value);
+        return size == 1 ? "" : NULL;
+    }
+
+    /* Foreign Strings borrow these bytes. Keep one immutable copy per value
+     * for the life of the process so later lookups cannot invalidate them. */
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static keel_env_value_t* values;
+    AcquireSRWLockExclusive(&lock);
+    for (const keel_env_value_t* existing = values; existing; existing = existing->next) {
+        if (strcmp(existing->text, value->text) == 0) {
+            ReleaseSRWLockExclusive(&lock);
+            free(value);
+            return existing->text;
+        }
+    }
+    value->next = values;
+    values = value;
+    ReleaseSRWLockExclusive(&lock);
+    return value->text;
+}
+#endif
+
+const char* keel_rt_host_getenv(const char* name, int64_t* found) {
+#if defined(_WIN32)
+    const char* value = keel_windows_env_get(name);
+#else
+    const char* value = name ? getenv(name) : NULL;
+#endif
+    if (found) *found = value != NULL;
+    return value ? value : "";
+}
+
 const char* keel_env_get(const char* name) {
+#if defined(_WIN32)
+    return keel_rt_host_getenv(name, NULL);
+#else
     const char* value = name ? getenv(name) : NULL;
     return value ? value : "";
+#endif
 }

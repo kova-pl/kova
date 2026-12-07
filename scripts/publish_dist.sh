@@ -3,17 +3,18 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-    echo 'Usage: publish_dist.sh [--check|--check-legacy] [--legacy-bundle] <owner/repo> <stable|preview|nightly> <version> <source-commit> <artifact-dir>'
+    echo 'Usage: publish_dist.sh [--check|--check-legacy|--nightly-manifests] <owner/repo> <stable|preview|nightly> <version> <source-commit> <artifact-dir>'
 }
 
 if [[ ${1-} == -h || ${1-} == --help ]]; then
     usage
     cat <<'EOF'
 
-The artifact directory contains one Kova archive for each of the four
+The artifact directory contains one Kova SDK archive for each of the four
 supported hosts and a merged SHA256SUMS.txt. The publisher validates the
-archive set, checksum parity, relocatable toolchain layout, and the archive-root
-kova/kova.exe executable required by setup-kova before writing manifest.json.
+archive set, checksum parity, and single-track relocatable SDK layout
+(bin/kova, optional bin/kova-obsd, lib/*, std/*, include/*) before writing
+manifest.json.
 
 SHA256SUMS.txt has one sorted record per archive:
   <lowercase SHA-256><two ASCII spaces><archive basename><LF>
@@ -48,8 +49,7 @@ top-level fields are ignored by setup-kova.
 
 Pass --check to validate locally and write manifest.json beside the assets.
 --check-legacy additionally accepts the historical packager version grammar
-with -rc.N or build metadata. Add --legacy-bundle to verify the keel-v*
-archives and write metadata for local legacy installers. Plain publication
+with -rc.N or build metadata. Plain publication
 exits 1 after the same local preflight; release.yml uploads the Kova assets.
 Set MANIFEST_DIST_DIR to write the verified manifest outside the artifact
 directory. --nightly-manifests writes one manifest for the semantic, dated,
@@ -67,11 +67,6 @@ case "${1-}" in
     --check-legacy) check_only=1; legacy_version=1; shift ;;
     --nightly-manifests) check_only=1; nightly_manifests=1; shift ;;
 esac
-branding=kova
-if [[ ${1-} == --legacy-bundle ]]; then
-    branding=keel
-    shift
-fi
 
 if [[ $# -ne 5 ]]; then
     usage >&2
@@ -131,7 +126,7 @@ if [[ ! "$repository" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
     exit 2
 fi
 
-release_tag=${KOVA_RELEASE_TAG:-${KEEL_RELEASE_TAG:-${RELEASE_TAG:-}}}
+release_tag=${KOVA_RELEASE_TAG:-${RELEASE_TAG:-}}
 if [[ -z "$release_tag" ]]; then
     if [[ "$version_argument" == release/* ]]; then
         release_tag=release/$version
@@ -190,7 +185,7 @@ manifest_tmp=$(mktemp "$artifact_dir/.manifest.XXXXXXXX")
 trap 'rm -f -- "$manifest_tmp"' EXIT
 
 "${python[@]}" - "$channel" "$version" "$release_tag" "$source_commit" "$repository" \
-    "$artifact_dir" "$checksums" "$manifest_tmp" "$branding" <<'PY'
+    "$artifact_dir" "$checksums" "$manifest_tmp" <<'PY'
 import hashlib
 from datetime import datetime, timezone
 import gzip
@@ -215,20 +210,24 @@ def report_error(kind, error, traceback):
 sys.excepthook = report_error
 
 channel, version, release_tag, source_commit, repository, artifact_text, \
-    checksums_text, manifest_text, branding = sys.argv[1:]
+    checksums_text, manifest_text = sys.argv[1:]
 artifact_dir = Path(artifact_text)
 checksums = Path(checksums_text)
 manifest = Path(manifest_text)
 version_number = version[1:] if version.startswith("v") else version
 
 targets = {
-    "linux-aarch64": ("tar.gz", "aarch64-unknown-linux-gnu"),
-    "linux-x86_64": ("tar.gz", "x86_64-unknown-linux-gnu"),
+    "linux-aarch64": ("tar.gz", "aarch64-unknown-linux-musl"),
+    "linux-x86_64": ("tar.gz", "x86_64-unknown-linux-musl"),
     "macos-arm64": ("tar.gz", "aarch64-apple-darwin"),
     "windows-x86_64": ("zip", "x86_64-pc-windows-msvc"),
 }
 expected = {
-    f"{branding}-v{version_number}-{target}.{extension}": target
+    f"kova-v{version_number}-{target}.{extension}": target
+    for target, (extension, _) in targets.items()
+}
+optional_debug = {
+    f"kova-v{version_number}-{target}-debug.{extension}": target
     for target, (extension, _) in targets.items()
 }
 
@@ -252,9 +251,10 @@ with checksums.open(encoding="ascii", newline="") as stream:
             raise ValueError(f"duplicate checksum for {name}")
         records[name] = digest
 
-if set(records) != set(expected):
-    missing = sorted(set(expected) - set(records))
-    extra = sorted(set(records) - set(expected))
+allowed_records = set(expected) | set(optional_debug)
+missing = sorted(set(expected) - set(records))
+extra = sorted(set(records) - allowed_records)
+if missing or extra:
     raise ValueError(f"checksum asset set mismatch: missing={missing} extra={extra}")
 if list(records) != sorted(records):
     raise ValueError("checksum records must be sorted by archive basename")
@@ -263,8 +263,8 @@ archives = sorted(
     path.name for path in artifact_dir.iterdir()
     if path.is_file() and path.name.endswith((".tar.gz", ".zip"))
 )
-if archives != sorted(expected):
-    raise ValueError(f"artifact asset set mismatch: expected={sorted(expected)} found={archives}")
+if archives != sorted(records):
+    raise ValueError(f"artifact asset set mismatch: expected={sorted(records)} found={archives}")
 
 
 def normalized_member(name):
@@ -321,8 +321,8 @@ def verify_tar_stream(path, encoding, errors):
 def validate_archive(path, target, extension):
     root = path.name[: -len(f".{extension}")]
     suffix = ".exe" if extension == "zip" else ""
-    root_executable = f"kova{suffix}"
-    compilers = [f"{root}/bin/{compiler}{suffix}" for compiler in ("kova", "keelc")]
+    compiler = f"{root}/bin/kova{suffix}"
+    companion = f"{root}/bin/kova-obsd{suffix}"
     native_libraries = ("libkeel_rt.a", "libkeel_crypto_rt.a")
 
     files = {}
@@ -386,26 +386,38 @@ def validate_archive(path, target, extension):
             if PurePosixPath(name).parts[0] != root:
                 raise ValueError(f"archive directory is outside {root}/: {name!r}")
 
-        root_libraries = set()
         for name in files:
             parts = PurePosixPath(name).parts
             if parts[0] != root:
-                if branding == "kova" and len(parts) == 1:
-                    if name == root_executable:
-                        continue
-                    if name in native_libraries or (
-                        name.endswith((".a", ".dylib")) and f"{root}/lib/{name}" in files
-                    ):
-                        root_libraries.add(name)
-                        continue
-                raise ValueError(f"archive member is outside {root}/ or the archive root: {name!r}")
+                raise ValueError(f"archive member is outside {root}/: {name!r}")
+            leaf_lower = parts[-1].lower()
+            if ("llvm_bridge" in leaf_lower or "bootstrap" in parts[1:]
+                    or leaf_lower.endswith((".dylib", ".so", ".dll", ".pdb", ".bc"))
+                    or ".so." in leaf_lower):
+                raise ValueError(f"archive contains forbidden non-whitelist member: {name!r}")
+            if len(parts) >= 2 and parts[1] == "bin":
+                if len(parts) != 3 or parts[2] not in (f"kova{suffix}", f"kova-obsd{suffix}"):
+                    raise ValueError(f"archive contains legacy or disallowed binary in bin/: {name!r}")
+            elif len(parts) == 2 and parts[1] in {"README.md", "LICENSE", "LICENSE-APACHE", "LICENSE-MIT"}:
+                pass
+            elif len(parts) >= 3 and parts[1] in {"std", "include", "x"}:
+                pass
+            elif len(parts) == 3 and parts[1] == "lib" and (
+                parts[2] in {"libkeel_rt.a", "libkeel_crypto_rt.a", "libkeel_rt_compact.a", "libkeel_rt_obs_stub.a"}
+                or re.fullmatch(r"lib(?:keel|kova)_rt_(?:[a-z0-9_]+_wasm[a-z0-9_]*|wasip2)\.a", parts[2])
+            ):
+                pass
+            elif len(parts) >= 5 and parts[1:3] == ("lib", "sysroot") and parts[-1].endswith((".a", ".o", ".lib", ".tbd")):
+                pass
+            else:
+                raise ValueError(f"archive contains forbidden non-whitelist member: {name!r}")
             for index in range(1, len(parts) - 1):
                 ancestor = "/".join(parts[: index + 1])
                 if ancestor in files:
                     raise ValueError(f"archive member {name!r} has a regular file ancestor")
 
         required = {
-            *compilers,
+            compiler,
             *(f"{root}/lib/{library}" for library in native_libraries),
             f"{root}/README.md",
             f"{root}/LICENSE",
@@ -413,45 +425,49 @@ def validate_archive(path, target, extension):
         missing = sorted(required - files.keys())
         if missing:
             raise ValueError(f"archive is missing required files: {missing}")
-        if branding == "kova":
-            if root_executable not in files:
-                raise ValueError(f"archive is missing the root {root_executable} executable")
-            compilers.append(root_executable)
-            missing = sorted(set(native_libraries) - root_libraries)
-            if missing:
-                raise ValueError(f"archive root is missing required libraries: {missing}")
         if extension != "zip":
-            for compiler in compilers:
-                if not files[compiler][1].mode & 0o111:
-                    raise ValueError(f"archive compiler lacks execute bits: {compiler}")
+            if not files[compiler][1].mode & 0o111:
+                raise ValueError(f"archive compiler lacks execute bits: {compiler}")
+            if companion in files and not files[companion][1].mode & 0o111:
+                raise ValueError(f"archive companion binary lacks execute bits: {companion}")
         for directory in ("std", "include"):
             prefix = f"{root}/{directory}/"
             if not any(name.startswith(prefix) for name in files):
                 raise ValueError(f"archive is missing {root}/{directory}/")
 
-        def digest_member(entry):
-            kind, member = entry
-            if kind == "zip":
-                with package.open(member) as stream:
-                    digest = hashlib.sha256()
-                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                        digest.update(chunk)
-                    return digest.hexdigest()
-            stream = package.extractfile(member)
-            if stream is None:
-                raise ValueError(f"could not read archive member: {member.name!r}")
-            with stream:
-                digest = hashlib.sha256()
-                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                    digest.update(chunk)
-                return digest.hexdigest()
 
-        if len({digest_member(files[compiler]) for compiler in compilers}) != 1:
-            raise ValueError(f"archive compiler copies must contain identical bytes: {compilers}")
-        if branding == "kova":
-            for library in native_libraries:
-                if digest_member(files[library]) != digest_member(files[f"{root}/lib/{library}"]):
-                    raise ValueError(f"archive-root {library} differs from the nested library")
+def validate_debug_archive(path, target, extension):
+    root = path.name[: -len(f".{extension}")]
+    files = set()
+    if extension == "zip":
+        with zipfile.ZipFile(path) as package:
+            for item in package.infolist():
+                parts = normalized_member(item.filename)
+                if parts is None or is_apple_double(target, parts):
+                    continue
+                if parts[0] != root:
+                    raise ValueError(f"debug archive member is outside {root}/: {item.filename!r}")
+                if not item.is_dir():
+                    files.add("/".join(parts))
+            bad_member = package.testzip()
+            if bad_member is not None:
+                raise ValueError(f"ZIP member failed data or CRC check: {bad_member!r}")
+    else:
+        with tarfile.open(path, "r:gz") as package:
+            verify_tar_stream(path, package.encoding, package.errors)
+            for item in package.getmembers():
+                parts = normalized_member(item.name)
+                if parts is None or is_apple_double(target, parts):
+                    continue
+                if parts[0] != root:
+                    raise ValueError(f"debug archive member is outside {root}/: {item.name!r}")
+                if item.isdir():
+                    continue
+                if not item.isfile():
+                    raise ValueError(f"unsupported debug archive member type: {item.name!r}")
+                files.add("/".join(parts))
+    if not any(name.startswith(f"{root}/bin/") for name in files):
+        raise ValueError(f"debug archive is missing {root}/bin/ debug payload")
 
 
 for name, target in expected.items():
@@ -460,10 +476,23 @@ for name, target in expected.items():
         raise ValueError(f"missing regular archive: {name}")
     if sha256(path) != records[name]:
         raise ValueError(f"SHA-256 mismatch for {name}")
+    if path.stat().st_size > 65 * 1024 * 1024:
+        raise ValueError(f"archive exceeds 65 MiB: {name}")
     extension, _ = targets[target]
     validate_archive(path, target, extension)
 
-source_root = os.environ.get("KEEL_SOURCE_ROOT")
+for name, target in optional_debug.items():
+    if name not in records:
+        continue
+    path = artifact_dir / name
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing regular debug archive: {name}")
+    if sha256(path) != records[name]:
+        raise ValueError(f"SHA-256 mismatch for {name}")
+    extension, _ = targets[target]
+    validate_debug_archive(path, target, extension)
+
+source_root = os.environ.get("KOVA_SOURCE_ROOT")
 if source_root:
     try:
         actual = subprocess.run(
@@ -497,15 +526,11 @@ document = {
             "target": target,
             "sha256": records[name],
             "size": (artifact_dir / name).stat().st_size,
+            "url": f"https://github.com/{repository}/releases/download/{release_tag}/{name}",
         }
         for name, target in sorted(expected.items(), key=lambda item: item[1])
     },
 }
-if branding == "kova":
-    for artifact in document["artifacts"].values():
-        artifact["url"] = (
-            f"https://github.com/{repository}/releases/download/{release_tag}/{artifact['filename']}"
-        )
 
 with manifest.open("w", encoding="utf-8", newline="\n") as stream:
     json.dump(document, stream, ensure_ascii=False, indent=2, sort_keys=True)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract the native inputs for Keel's embedded linker from a CMake target."""
+"""Extract the native inputs for Kova's embedded linker from a CMake target."""
 
 import argparse
 import os
@@ -12,17 +12,19 @@ import sys
 
 ENTRY_OBJECTS = {"boot_from_kir.c.o", "boot_from_kir.c.obj", "main.cpp.o", "main.cpp.obj"}
 INPUT_FILE = re.compile(r"\.(?:a|lib|o|obj|dylib|tbd|dll|so(?:\.\d+)*)$", re.IGNORECASE)
+SHARED_LIB_FILE = re.compile(r"\.(?:dylib|dll|so(?:\.\d+)*)$", re.IGNORECASE)
 LINK_DEPFILE = re.compile(r"\.d$", re.IGNORECASE)
 LINK_OPTION_ARGS = {"-L", "-l", "-F", "-framework", "-weak_framework", "-rpath", "-Xlinker"}
 EXECUTABLE_OPTION_ARGS = {
     "-o", "--output", "-arch", "-isysroot", "-syslibroot", "-dynamic-linker",
     "--dynamic-linker", "-install_name", "--out-implib", "-Map", "-e", "--entry",
-    "-m", "--emulation", "--subsystem", "--dependency-file", "-dependency_info",
+    "-m", "--emulation", "--subsystem", "--dependency-file", "-dependency_info", "-z",
 }
 EXECUTABLE_FLAGS = {
-    "-pie", "-no-pie", "--no-pie", "-shared", "-dynamiclib", "-static", "-rdynamic",
-    "-headerpad_max_install_names", "-search_paths_first", "-s", "--strip-all", "--strip-debug",
-    "--export-dynamic", "-dead_strip", "-execute",
+    "-pie", "-no-pie", "--no-pie", "-shared", "-dynamiclib", "-static", "-Bstatic",
+    "--no-dynamic-linker", "-nostdlib++", "-rdynamic", "-headerpad_max_install_names",
+    "-search_paths_first", "-s", "--strip-all", "--strip-debug", "--export-dynamic",
+    "-dead_strip", "-execute",
 }
 DIRECTORY_OPTIONS = {"-L", "-F", "--library-path"}
 
@@ -105,7 +107,7 @@ def linker_arguments(raw, build_dir):
                 next(arguments)
         elif arg in EXECUTABLE_FLAGS or arg.lower().startswith((
             "/out:", "/pdb:", "/implib:", "/entry:", "/subsystem:", "/machine:",
-            "/dependentloadflag:",
+            "/dependentloadflag:", "/opt:",
         )) or arg.startswith((
             "--output=", "--dynamic-linker=", "--out-implib=", "-Map=", "--entry=",
             "--emulation=", "--subsystem=", "--dependency-file=", "-dependency_info=",
@@ -132,11 +134,85 @@ def linker_arguments(raw, build_dir):
             yield arg
 
 
-def host_libraries(compiler, msvc_runtime):
+def find_static_archive(name, search_dirs, compiler=None):
+    for directory in search_dirs:
+        if not directory:
+            continue
+        candidate = Path(directory) / name
+        if candidate.is_file():
+            return str(candidate.resolve())
+        for sub in Path(directory).glob(f"*/{name}"):
+            if sub.is_file():
+                return str(sub.resolve())
+    if compiler:
+        try:
+            probed = subprocess.check_output(
+                [compiler, f"-print-file-name={name}"], text=True, stderr=subprocess.DEVNULL
+            ).strip()
+            if probed and Path(probed).is_file():
+                return str(Path(probed).resolve())
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    return None
+
+
+def enforce_static_entries(entries, search_dirs):
+    filtered = []
+    skip_next = False
+    for index, entry in enumerate(entries):
+        if skip_next:
+            skip_next = False
+            continue
+        if entry == "-rpath":
+            skip_next = True
+            continue
+        if entry.startswith(("-Wl,-rpath,", "--rpath=")):
+            continue
+        if SHARED_LIB_FILE.search(entry) and not entry.startswith("-"):
+            stem = Path(entry).name
+            stem = re.sub(r"\.(?:dylib|dll|so(?:\.\d+)*)$", "", stem, flags=re.IGNORECASE)
+            replacement = find_static_archive(f"{stem}.a", search_dirs)
+            if replacement is None:
+                raise ValueError(
+                    f"static toolchain mode forbids shared dependency {entry!r} and no {stem}.a was found"
+                )
+            filtered.append(replacement)
+            continue
+        if sys.platform != "darwin" and entry in {"-lz", "-lzstd", "-lc++", "-lc++abi", "-lstdc++", "-lgcc_s"}:
+            archive_name = f"lib{entry[2:]}.a"
+            replacement = find_static_archive(archive_name, search_dirs)
+            if replacement is None:
+                raise ValueError(f"static toolchain mode requires {archive_name} instead of {entry}")
+            filtered.append(replacement)
+            continue
+        if sys.platform == "darwin" and entry in {"-lz", "-lzstd", "-lc++", "-lc++abi"}:
+            archive_name = f"lib{entry[2:]}.a"
+            replacement = find_static_archive(archive_name, search_dirs)
+            if replacement is None:
+                raise ValueError(f"macOS static toolchain mode requires {archive_name} instead of {entry}")
+            filtered.append(replacement)
+            continue
+        filtered.append(entry)
+    return filtered
+
+
+def host_libraries(compiler, msvc_runtime, *, static_toolchain=False, search_dirs=()):
     # Direct LLD calls need the host C++ runtime normally added by the compiler driver.
     if sys.platform == "darwin":
+        if static_toolchain:
+            libs = []
+            for archive in ("libc++.a", "libc++abi.a"):
+                found = find_static_archive(archive, search_dirs, compiler)
+                if found is None:
+                    raise ValueError(f"macOS static toolchain could not locate {archive}")
+                libs.append(found)
+            return libs
         return ["-lc++"]
     if sys.platform == "win32":
+        if static_toolchain and msvc_runtime not in {"MultiThreaded", "MultiThreadedDebug"}:
+            raise ValueError(
+                f"Windows static toolchain requires MultiThreaded (/MT), got {msvc_runtime or 'MD'!r}"
+            )
         crt = {
             "MultiThreaded": "libcpmt.lib",
             "MultiThreadedDebug": "libcpmtd.lib",
@@ -145,6 +221,36 @@ def host_libraries(compiler, msvc_runtime):
         # Retain the COFF symbol table on self-linked compilers for the Stage-0 audit.
         # Older bootstrap compilers also need the stack reserve for Stage-1.
         return ["/debug:dwarf", "/Brepro", "/STACK:33554432", crt]
+    if static_toolchain:
+        libs = []
+        libcxx = find_static_archive("libc++.a", search_dirs, compiler)
+        if libcxx:
+            libs.append(libcxx)
+            for companion in ("libc++abi.a", "libunwind.a"):
+                found = find_static_archive(companion, search_dirs, compiler)
+                if found:
+                    libs.append(found)
+        else:
+            libstdcxx = find_static_archive("libstdc++.a", search_dirs, compiler)
+            if not libstdcxx:
+                raise ValueError("Linux static toolchain requires libc++.a or libstdc++.a")
+            libs.append(libstdcxx)
+            libgcc_eh = find_static_archive("libgcc_eh.a", search_dirs, compiler)
+            if libgcc_eh:
+                libs.append(libgcc_eh)
+        builtins = None
+        for arch in ("x86_64", "aarch64"):
+            builtins = find_static_archive(f"libclang_rt.builtins-{arch}.a", search_dirs, compiler)
+            if builtins:
+                break
+        if not builtins:
+            builtins = find_static_archive("libclang_rt.builtins.a", search_dirs, compiler)
+        if not builtins:
+            builtins = find_static_archive("libgcc.a", search_dirs, compiler)
+        if builtins:
+            libs.append(builtins)
+        return libs + ["-lm", "-lc"]
+
     libraries = []
     # Static LLVM can call outlined ARM64 atomic helpers from libgcc.a.
     for library in ("libstdc++.so", "libgcc.a", "libgcc_s.so.1"):
@@ -168,9 +274,22 @@ def main():
     parser.add_argument("build_dir", type=Path, nargs="?", default=Path("build"))
     parser.add_argument("compiler", nargs="?", default=os.environ.get("CC", "cc"))
     parser.add_argument("--msvc-runtime", default="")
+    parser.add_argument("--static-toolchain", action="store_true",
+                        help="Emit purely static archive inputs without shared runtime dependencies")
+    parser.add_argument("--llvm-lib-dir", action="append", default=[],
+                        help="Additional library directories for static LLVM/C++/compression archives")
+    parser.add_argument("--musl-sysroot", default="",
+                        help="Optional musl sysroot prefix on Linux")
     args = parser.parse_args()
     build_dir = args.build_dir.resolve()
     target = "keelc-seed-boot"
+    search_dirs = []
+    for raw_dir in args.llvm_lib_dir:
+        for part in raw_dir.split(";"):
+            if part:
+                search_dirs.append(part)
+    if args.musl_sysroot:
+        search_dirs.append(str(Path(args.musl_sysroot) / "lib"))
     try:
         raw = target_link_inputs(build_dir, target)
         if raw is None:
@@ -178,8 +297,14 @@ def main():
         entries = list(linker_arguments(raw, build_dir))
         if not entries:
             raise ValueError(f"no native link inputs for {target} in {build_dir}")
+        if args.static_toolchain and sys.platform != "win32":
+            entries = enforce_static_entries(entries, search_dirs)
         # Link order and repeated archives can be significant for static linking.
-        entries.extend(lib for lib in host_libraries(args.compiler, args.msvc_runtime) if lib not in entries)
+        extra_libs = host_libraries(
+            args.compiler, args.msvc_runtime,
+            static_toolchain=args.static_toolchain, search_dirs=search_dirs,
+        )
+        entries.extend(lib for lib in extra_libs if lib not in entries)
         rsp = build_dir / "keel_backend_libs.rsp"
         rsp.write_text("".join(quote_argument(arg) + "\n" for arg in entries), encoding="utf-8")
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:

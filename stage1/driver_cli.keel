@@ -2,6 +2,7 @@ package keelc_stage1
 
 import std.collections.{Vec}
 import std.text.{byte_at, byte_len, byte_slice, starts_with, ends_with, contains}
+import dev_cache.feature_gate.{DEV_MIN_MAX_DISK_BYTES, dev_parse_mode_token}
 
 pub const DRIVER_SUCCESS: i64 = 0
 pub const DRIVER_FAILURE: i64 = 1
@@ -90,36 +91,40 @@ pub fn driver_command_known(command: String) -> bool {
 
 fn driver_value_option(name: String) -> bool {
     return name == "-o" || name == "-p" || name == "--package" || name == "--format" || name == "--emit-c-header" ||
-        name == "--global-cache-dir" || name == "--target" || name == "--emit-kir" ||
-        name == "--keep-obj" || name == "--emit-analysis" || name == "--analysis-filter" ||
+        name == "--global-cache-dir" || name == "--backend" || name == "--target" || name == "--emit-kir" ||
+        name == "--keep-obj" || name == "--hotpatch-sock" || name == "--emit-analysis" || name == "--analysis-filter" ||
         name == "--link-lib" || name == "--seed" || name == "--track-alloc" ||
         name == "--release-symbols" || name == "--obs-anchors" || name == "--probe" ||
-        name == "--wasm-chunks" || name == "--wasm-split-plan" || name == "--wasm-static-manifest" ||
+        name == "--wasm-chunks" || name == "--wasm-bridge" || name == "--wasm-split-plan" || name == "--wasm-static-manifest" ||
         name == "--wasm-base-url" || name == "--coro-mode" || name == "--sanitize" ||
         name == "--timings-chrome" || name == "--watch-cycles" || name == "--compiler" ||
         name == "--governance-base" || name == "--governance-evidence" ||
-        name == "--compiler-dev" || name == "--dev-cache-max-bytes" || name == "--emit-ir-diff"
+        name == "--compiler-dev" || name == "--dev-cache-max-bytes" || name == "--emit-ir-diff" || name == "--libc"
 }
 
 fn driver_flag_option(name: String) -> bool {
     return name == "--syntax-only" || name == "--json" || name == "--dump-ast" || name == "--dump-ir" ||
         name == "--emit-llvm" || name == "--emit-bmeta" || name == "--emit-sema-json" ||
-        name == "--release" || name == "--wasm-debug" || name == "--wasm-trace" ||
+        name == "--release" || name == "--emit-obj" || name == "--wasm-debug" || name == "--wasm-trace" ||
         name == "--apply-plan" || name == "--dry-run" || name == "--verify-perf-lock" ||
         name == "--self-link" || name == "--system-libs" || name == "--shared" ||
         name == "--eject-build" || name == "--sim" || name == "--shrink" || name == "--doc" ||
         name == "--workspace" || name == "--all-targets" || name == "--watch" || name == "--watch-once" ||
-        name == "--timings" || name == "--time-report" || name == "--verify-llvm" ||
+        name == "--batch" ||
+        name == "--timings" || name == "--time-report" || name == "--verify-llvm" || name == "--hotpatch" ||
         name == "--ci-governance" || name == "--ack-all" || name == "--update-wire-ratchet" || name == "--help" || name == "-h"
 }
 
 fn driver_option_allowed(command: String, name: String) -> bool {
+    if name == "--backend" { return driver_compile_command(command) }
+    if name == "--emit-obj" { return command == "build" }
     if name == "--workspace" || name == "-p" || name == "--package" {
         return command == "build" || command == "run" || command == "test"
     }
-    if name == "--seed" || name == "--track-alloc" || name == "--sim" || name == "--shrink" || name == "--doc" || name == "--compiler" { return command == "test" }
+    if name == "--seed" || name == "--track-alloc" || name == "--sim" || name == "--shrink" || name == "--doc" ||
+        name == "--compiler" || name == "--batch" { return command == "test" }
     if name == "--release-symbols" || name == "--obs-anchors" || name == "--verify-perf-lock" ||
-        name == "--timings-chrome" || name == "--emit-c-header" || name == "--shared" || name == "--eject-build" { return command == "build" }
+        name == "--timings-chrome" || name == "--emit-c-header" || name == "--shared" || name == "--eject-build" || name == "--hotpatch" || name == "--hotpatch-sock" { return command == "build" }
     if name == "--probe" || name == "--sanitize" { return command == "run" || command == "test" }
     if name == "--ack-all" { return command == "check" }
     if name == "--all-targets" || name == "--watch" || name == "--watch-once" || name == "--watch-cycles" ||
@@ -134,19 +139,22 @@ fn driver_valid_value(command: String, name: String, value: String) -> bool {
     if name == "--watch-cycles" {
         let Some(cycles) = driver_unsigned(value) else { return false }; return cycles > 0 && cycles <= 2147483647
     }
+    if name == "--backend" { return value == "llvm" || value == "direct" }
     if name == "--release-symbols" { return value == "none" || value == "line-tables" }
     if name == "--obs-anchors" { return value == "explicit" }
     if name == "--wasm-chunks" { return value == "single" || value == "layered" }
+    if name == "--wasm-bridge" { return value == "full" || value == "none" }
     if name == "--coro-mode" { return value == "auto" || value == "stackful" || value == "stackless" }
+    if name == "--libc" { return value == "musl" || value == "gnu" || value == "system" }
     if name == "--sanitize" { return value == "mem" || (command == "test" && value == "mem,quarantine") }
     if name == "--emit-mgr-graph" { return value == "json" || value == "dot" || value == "mermaid" }
     if name == "--compiler-dev" {
-        return value == "off" || value == "fast" || value == "lean-disk" || value == "canary" ||
-            value == "0" || value == "1" || value == "true" || value == "false" || value == "on"
+        let _mode = dev_parse_mode_token(value) catch { return false }
+        return true
     }
     if name == "--dev-cache-max-bytes" {
         let Some(quota) = driver_unsigned(value) else { return false }
-        return quota == 0 || quota >= 67108864
+        return quota == 0 || (quota >= builtin.bitcast[u64](DEV_MIN_MAX_DISK_BYTES) && quota <= 9223372036854775807)
     }
     return true
 }
@@ -187,6 +195,10 @@ fn driver_validate_plan(plan: DriverCommandPlan) {
     if driver_has_option(plan, "--wasm-base-url") && !driver_has_option(plan, "--wasm-static-manifest") { driver_bad(plan, -1, "WASM base URL requires a manifest") }
     if (driver_has_option(plan, "--obs-anchors") || driver_has_option(plan, "--verify-perf-lock")) && (wasm || driver_has_option(plan, "--shared")) {
         driver_bad(plan, -1, "observed builds require a native executable")
+    }
+    if driver_has_option(plan, "--hotpatch-sock") && (wasm || driver_has_option(plan, "--shared") ||
+        driver_has_option(plan, "--emit-c-header") || driver_has_option(plan, "--eject-build")) {
+        driver_bad(plan, -1, "--hotpatch-sock requires a native executable build")
     }
     if plan.command == "emit-header" && (!plan.output_specified || plan.inputs.is_empty()) { driver_bad(plan, -1, "emit-header requires a source and -o <header>") }
     if driver_has_option(plan, "--workspace") && (driver_has_option(plan, "-p") || driver_has_option(plan, "--package")) {

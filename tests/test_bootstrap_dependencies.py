@@ -13,8 +13,8 @@ import tempfile
 import time
 
 
-BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted keelc"
-COLD_BOOTSTRAP_MESSAGE = "Bootstrapping self-hosted keelc from the Stage-1 seed"
+BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted kova"
+COLD_BOOTSTRAP_MESSAGE = "Bootstrapping self-hosted kova from the Stage-1 seed"
 STAGE1_ENTRY = "stage1/keelc_s1.keel"
 
 
@@ -139,7 +139,7 @@ def main() -> None:
         probe = workspace / "bootstrap_probe.py"
         if fast:
             write_bootstrap_probe(probe, compiler)
-            cache_values["KEELC_BOOTSTRAP"] = str(probe)
+            cache_values["KOVA_BOOTSTRAP"] = str(probe)
             cache_values["KEEL_BOOTSTRAP_BACKEND_RSP"] = str(backend_rsp)
         else:
             cache_values.update(
@@ -152,8 +152,8 @@ def main() -> None:
         configure.extend(f"-D{key}={value}" for key, value in cache_values.items() if value)
         run(configure)
 
-        build_command = [args.cmake, "--build", str(build), "--target", "keelc", "-j", "2"]
-        stage1_output = build / "stage1-bin" / ("keelc.exe" if os.name == "nt" else "keelc")
+        build_command = [args.cmake, "--build", str(build), "--target", "kova", "-j", "2"]
+        stage1_output = build / "stage1-bin" / ("kova.exe" if os.name == "nt" else "kova")
         probe_log = probe.with_suffix(".log")
         bootstrap_message = BOOTSTRAP_MESSAGE if fast else COLD_BOOTSTRAP_MESSAGE
 

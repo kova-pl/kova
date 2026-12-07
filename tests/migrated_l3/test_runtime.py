@@ -1,6 +1,6 @@
 """Run the migrated runtime cases through a keelc-built C99 ABI probe.
 
-Run with python3 tests/migrated_l3/test_runtime.py /path/to/keelc.
+Run with python3 tests/migrated_l3/test_runtime.py /path/to/kova.
 The cases exercise the C runtime ABI and assert the string and byte layouts.
 The original also compiled their C++ declarations and had an optional CMake
 target that ran the cold-packet lifetime checks under native sanitizers.
@@ -54,6 +54,7 @@ C_PROBE = r"""#define _POSIX_C_SOURCE 200809L
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_coro.h"
 #include "keel/runtime/rt_fs.h"
+#include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_sim.h"
@@ -870,11 +871,11 @@ static void test_stage1_cli_helpers(void) {
     CHECK(keel_remove_file(file) == 0 && !path_exists(file));
     CHECK(keel_remove_file(file) == -1);
 #if defined(_WIN32)
-    const wchar_t* unicode_file = L".keel_runtime_\x2013.keel";
-    stream = _wfopen(unicode_file, L"wb");
+    const char* unicode_file = ".keel_runtime_\xe2\x80\x93.keel";
+    stream = _wfopen(L".keel_runtime_\x2013.keel", L"wb");
     CHECK(stream != NULL && fclose(stream) == 0);
-    CHECK(keel_file_exists(".keel_runtime_\xe2\x80\x93.keel") == 1);
-    CHECK(DeleteFileW(unicode_file) != 0);
+    CHECK(keel_file_exists(unicode_file) == 1);
+    CHECK(keel_remove_file(unicode_file) == 0 && keel_file_exists(unicode_file) == 0);
 #endif
     const char* name = "KEEL_WAVE1_TEST_ENV";
 #ifdef _WIN32
@@ -890,6 +891,33 @@ static void test_stage1_cli_helpers(void) {
 #endif
     CHECK(strcmp(keel_env_get(name), "") == 0);
     CHECK(strcmp(keel_env_get(NULL), "") == 0);
+#if defined(_WIN32)
+    const char* unicode_name = "KEEL_WAVE1_TEST_\xe9\x9b\xaa";
+    const char* unicode_value = "value with caf\xc3\xa9 and \xe9\x9b\xaa";
+    CHECK(keel_rt_host_setenv(unicode_name, unicode_value) == 0);
+    const char* saved = keel_env_get(unicode_name);
+    CHECK(strcmp(saved, unicode_value) == 0);
+    CHECK(keel_rt_host_setenv(name, "legacy-consumer") == 0);
+    CHECK(strcmp(keel_env_get(name), "legacy-consumer") == 0);
+    const char* legacy = getenv(name);
+    CHECK(legacy && strcmp(legacy, "legacy-consumer") == 0);
+    CHECK(strcmp(saved, unicode_value) == 0);
+    CHECK(keel_rt_host_unsetenv(name) == 0 && getenv(name) == NULL);
+
+    int64_t found;
+    CHECK(keel_rt_host_setenv(unicode_name, "") == 0);
+    CHECK(strcmp(keel_rt_host_getenv(unicode_name, &found), "") == 0 && found);
+    CHECK(keel_rt_host_unsetenv(unicode_name) == 0);
+    CHECK(strcmp(keel_rt_host_getenv(unicode_name, &found), "") == 0 && !found);
+
+    const char* path = keel_make_temp_dir("keel-\xe9\x9b\xaa-");
+    CHECK(strstr(path, "/keel-\xe9\x9b\xaa-") || strstr(path, "\\keel-\xe9\x9b\xaa-"));
+    const char* directory = keel_path_join(path, ".");
+    CHECK(directory && keel_file_exists(directory) == 1);
+    CHECK(keel_remove_dir(path) == 0 && keel_file_exists(directory) == 0);
+    free((void*)directory);
+    free((void*)path);
+#endif
 }
 #ifdef _WIN32
 typedef BY_HANDLE_FILE_INFORMATION DirectoryInfo;

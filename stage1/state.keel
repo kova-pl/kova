@@ -1,5 +1,7 @@
 package keelc_stage1
 
+import opt.generic_gec.{GenericExactEntry}
+
 import host_frontend_cache
 
 import runtime_abi
@@ -111,6 +113,7 @@ struct CompilerState {
     analysis_site_index: StateCell,
     analysis_sites: Vec[AnalysisSite],
     emit_kir_locs: StateCell,
+    emit_cgu_sources: bool,
     kir_stmt_pos: StateCell,
     snapshot_file_records: i64,
     snapshot_impls: i64,
@@ -273,6 +276,7 @@ struct CompilerState {
     next_closure: StateCell,
     aggregate_specialization_depth: StateCell,
     fn_specialization_depth: StateCell,
+    generic_exact_instances: Vec[GenericExactEntry],
     alias_request: StateCell,
     running_tests: bool,
 }
@@ -519,8 +523,8 @@ fn pair_index_find(index: i64, first: i64, second: i64) -> i64 {
 }
 
 fn st_new(running_tests: bool) -> CompilerState {
-    let mut kir_locs: i64 = 0
-    if str_eq(unsafe { keel_env_get("KEEL_KIR_LOCS") }, "1") { kir_locs = 1 }
+    let mode = unsafe { keel_env_get("KEEL_KIR_LOCS") }
+    let kir_locs = if mode == "1" { 1 } else { 0 }
     return CompilerState {
         tok_kinds: ivec_new(),
         lazy_import_positions: ivec_new(),
@@ -576,6 +580,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         analysis_site_index: new_state_cell(0),
         analysis_sites: Vec[AnalysisSite].new(),
         emit_kir_locs: new_state_cell(kir_locs),
+        emit_cgu_sources: mode == "2",
         kir_stmt_pos: new_state_cell(-1),
         snapshot_file_records: ivec_new(),
         snapshot_impls: ivec_new(),
@@ -733,6 +738,7 @@ fn st_new(running_tests: bool) -> CompilerState {
         next_closure: new_state_cell(0),
         aggregate_specialization_depth: new_state_cell(0),
         fn_specialization_depth: new_state_cell(0),
+        generic_exact_instances: Vec[GenericExactEntry].new(),
         alias_request: new_state_cell(-1),
         running_tests: running_tests,
     }
@@ -802,7 +808,7 @@ fn emit_kir_location(st: CompilerState, pos: i64) {
 }
 
 fn emit_kir_source_location(st: CompilerState, pos: i64, is_pub: bool) {
-    if read_state_cell(st.emit_kir_locs) == 0 || pos < 0 || inline_statements(st) { return }
+    if read_state_cell(st.emit_kir_locs) != 1 || pos < 0 || inline_statements(st) { return }
     let file: String = svec_get(st.tok_files, pos)
     let known: i64 = svec_len(st.source_files)
     let id: i64 = kir_source_file_id(st, file)
@@ -1046,6 +1052,7 @@ fn save_error(st: CompilerState, code: String, file: String, line: i64, col: i64
 
 fn save_diagnostic(st: CompilerState, severity: String, code: String, file: String,
                    line: i64, col: i64, length: i64, msg: String) {
+    if let Some(diagnosed) = context.get(HFC_CHECK_DIAGNOSTIC) { diagnosed.set(0, true) }
     if read_state_cell(st.json_diagnostics) == 0 {
         unsafe { keel_eprintln(file + ":" + i64_text(line) + ":" + i64_text(col) + ": " + severity + "[" + code + "]: " + msg) }
     } else {
@@ -1336,7 +1343,7 @@ fn append_type_name(st: CompilerState, out: i64, ty: i64) -> void {
         buf_push_str(out, ")")
     } else if kind == AGG_ARRAY {
         buf_push_str(out, "[")
-        buf_push_i64(out, type_component(st, ty, 1))
+        buf_push_decimal_i64(out, type_component(st, ty, 1))
         buf_push_str(out, "]")
         append_type_name(st, out, type_component(st, ty, 0))
     } else if kind == AGG_FN {
@@ -1394,7 +1401,7 @@ fn append_type_name(st: CompilerState, out: i64, ty: i64) -> void {
         else if scalar == TY_CHAR { buf_push_str(out, source_char(bits)) }
         else if scalar == 9 || scalar == 10 || scalar == 11 || scalar == 12 || scalar == 14 {
             buf_push_str(out, unsigned_text(bits.bitcast[u64]()))
-        } else { buf_push_i64(out, bits) }
+        } else { buf_push_decimal_i64(out, bits) }
     } else if kind == 16 {
         buf_push_str(out, svec_get(st.metadata_type_names, type_component(st, ty, 0)))
     } else if kind == 15 {

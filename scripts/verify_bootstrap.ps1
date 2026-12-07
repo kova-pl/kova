@@ -42,16 +42,16 @@ function Assert-FixedPoint {
 $rootDir = Split-Path -Parent $PSScriptRoot
 if (-not $BuildDir) {
     $BuildDir = Join-Path $rootDir 'build/windows-x64-release'
-    if (-not (Test-Path -LiteralPath (Join-Path $BuildDir 'keelc.exe') -PathType Leaf)) {
+    if (-not (Test-Path -LiteralPath (Join-Path $BuildDir 'kova.exe') -PathType Leaf)) {
         $BuildDir = Join-Path $rootDir 'build'
     }
 }
 $BuildDir = (Resolve-Path -LiteralPath $BuildDir).ProviderPath
 
-$stage1 = Join-Path $BuildDir 'keelc.exe'
-$alias = Join-Path $BuildDir 'keelc-stage1.exe'
-$stage2 = Join-Path $BuildDir 'keelc-stage2.exe'
-$stage3 = Join-Path $BuildDir 'keelc-stage3.exe'
+$stage1 = Join-Path $BuildDir 'kova.exe'
+$alias = Join-Path $BuildDir 'stage1-bin/kova.exe'
+$stage2 = Join-Path $BuildDir 'kova-stage2.exe'
+$stage3 = Join-Path $BuildDir 'kova-stage3.exe'
 $kir2 = Join-Path $BuildDir 'stage2.kir'
 $kir3 = Join-Path $BuildDir 'stage3.kir'
 $obj2 = Join-Path $BuildDir 'stage2.o'
@@ -59,14 +59,14 @@ $obj3 = Join-Path $BuildDir 'stage3.o'
 $compilerSource = Join-Path $rootDir 'stage1/keelc_s1.keel'
 $hello = Join-Path $rootDir 'examples/hello.keel'
 
-Write-Host '[1/5] Build public keelc (Stage-1)'
-Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'keelc')
+Write-Host '[1/5] Build public kova (Stage-1)'
+Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'kova')
 Invoke-CheckedNative 'fc.exe' @('/b', $stage1, $alias)
 
 $workDir = Join-Path $BuildDir ('bootstrap-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $workDir | Out-Null
-$linkOutput = Join-Path $workDir 'keelc.exe'
-$linkObject = Join-Path $workDir 'keelc.o'
+$linkOutput = Join-Path $workDir 'kova.exe'
+$linkObject = Join-Path $workDir 'kova.o'
 $optFlag = '--release'
 if (Select-String -LiteralPath (Join-Path $BuildDir 'CMakeCache.txt') -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$') {
     $optFlag = '--opt=0'
@@ -77,7 +77,7 @@ $env:TMP = $workDir
 $env:TEMP = $workDir
 Push-Location -LiteralPath $workDir
 try {
-    Write-Host '[2/5] Functional check of public keelc'
+    Write-Host '[2/5] Functional check of public kova'
     $version = Invoke-CheckedNative $stage1 @('--version')
     if ($version -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
         throw "Unexpected version from the public compiler: $version"
@@ -90,13 +90,13 @@ try {
     }
     Assert-Hello $stage1 $hello
 
-    Write-Host '[3/5] public keelc (Stage-1) -> keelc-stage2'
+    Write-Host '[3/5] public kova (Stage-1) -> kova-stage2'
     Invoke-CheckedNative $stage1 @('build', $compilerSource, '-o', $linkOutput,
         "--emit-kir=$kir2", "--keep-obj=$linkObject", $optFlag, '--self-link')
     Move-Item -LiteralPath $linkOutput -Destination $stage2 -Force
     Move-Item -LiteralPath $linkObject -Destination $obj2 -Force
 
-    Write-Host '[4/5] keelc-stage2 -> keelc-stage3'
+    Write-Host '[4/5] kova-stage2 -> kova-stage3'
     Invoke-CheckedNative $stage2 @('build', $compilerSource, '-o', $linkOutput,
         "--emit-kir=$kir3", "--keep-obj=$linkObject", $optFlag, '--self-link')
     Move-Item -LiteralPath $linkOutput -Destination $stage3 -Force

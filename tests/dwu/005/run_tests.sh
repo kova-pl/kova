@@ -3,10 +3,10 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 if [ -z "${KEELC:-}" ]; then
-    if [ -x "$ROOT/build/keelc" ]; then
-        KEELC="$ROOT/build/keelc"
+    if [ -x "$ROOT/build/kova" ]; then
+        KEELC="$ROOT/build/kova"
     else
-        KEELC=keelc
+        KEELC=kova
     fi
 fi
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/dwu-005.XXXXXX")

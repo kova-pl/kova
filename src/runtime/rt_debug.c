@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "keel/runtime/rt_debug.h"
 #include "rt_crc32.h"
 #include "keel/runtime/rt_internal.h"

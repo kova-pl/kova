@@ -9,11 +9,12 @@ import std.workspace.governance.{workspace_relative_path, workspace_path_exclude
 import std.text.{split_vec}
 import runtime_abi
 import host_platform
-import llvm_ir_lower.{LilBackendOptions, host_link_kir}
+import llvm_ir_lower.{LilBackendOptions, host_link_kir, host_prelink_elf}
+import opt.package_prelink_plan.{PrelinkConfig, PrelinkObject, PrelinkPackage, plan_package_prelink}
 import build_engine
 import build_fetch
 import build_script
-import std.collections.{Vec}
+import std.collections.{Vec, HashSet}
 import std.bytes.{Bytes}
 import std.mem.{malloc, free}
 import std.internal.rt.{keel_buf_free}
@@ -52,7 +53,7 @@ struct HpbDependencyState {
     sources: Vec[DependencySource], visiting: Vec[String],
     options: Vec[String], workspace: Option[HpbWorkspace],
 }
-struct HpbLink { objects: Vec[String], libraries: Vec[String], }
+struct HpbLink { objects: Vec[String], libraries: Vec[String], prelink: bool = false, }
 
 fn hpb_os() -> String { return unsafe { keel_rt_host_os() } }
 fn hpb_arch() -> String { return unsafe { keel_rt_host_arch() } }
@@ -1650,6 +1651,57 @@ fn hpb_native_step(root: String, script: HpbScript, loaded: Vec[ManifestEntry], 
     return -1
 }
 
+fn hpb_prelink_digest(path: String) -> Result[String, String] {
+    let fs = try hpb_open_parent(path)
+    defer fs.destroy()
+    let bytes = fs.read_bytes(path_basename(path), HPB_ARTIFACT_LIMIT) catch { return Err("cannot read prelink object") }
+    defer bytes.destroy()
+    if bytes.is_empty() { return Err("empty prelink object") }
+    return Ok(build_blake3_bytes(bytes))
+}
+
+fn hpb_prelink_c_objects(name: String, target: String, cache: String, scratch: String,
+                        mut objects: Vec[String], first: i64) -> Result[void, String] {
+    if objects.len() - first < 2 { return Ok(void) }
+    let inputs = Vec[PrelinkObject].new()
+    let packages = Vec[PrelinkPackage].new()
+    let first_inputs = Vec[String].new()
+    let cached = HashSet[String].create()
+    defer { inputs.destroy(); packages.destroy(); first_inputs.destroy(); cached.destroy() }
+    for i in first..objects.len() {
+        let path = objects.index_get(i)
+        inputs.push(PrelinkObject { path: path, digest: try hpb_prelink_digest(path) })
+    }
+    packages.push(PrelinkPackage { name: name, objects: inputs, active: false })
+    let compiler = try hpb_prelink_digest(unsafe { keel_rt_host_executable() })
+    let config = PrelinkConfig {
+        target: if target == "" { hpb_host_target() } else { target }, linker: "ld.lld",
+        linker_fingerprint: compiler, cache_dir: cache,
+    }
+    let plan = plan_package_prelink(config, first_inputs, packages, cached) catch { return Err("cannot plan ELF prelink") }
+    defer plan.destroy()
+    let job = plan.jobs.get(0) ?? { return Ok(void) }
+    let expected = hpb_read(job.artifact_path + ".digest", 64) catch { "" }
+    let present = hpb_prelink_digest(job.artifact_path) catch { "" }
+    if expected == "" || expected != present {
+        let temporary = path_join(scratch, "package.ro")
+        let arguments = job.partial_link_args(temporary) catch { return Err("cannot prepare ELF prelink arguments") }
+        defer arguments.destroy()
+        try host_prelink_elf(config.target, temporary, arguments)
+        let digest = try hpb_prelink_digest(temporary)
+        let fs = try hpb_open_parent(job.artifact_path)
+        defer fs.destroy()
+        let relative = path_join(path_basename(scratch), "package.ro")
+        if unsafe { keel_fs_os_rename(fs.handle, relative, path_basename(job.artifact_path)) } != 0 {
+            return Err("cannot publish ELF prelink object")
+        }
+        try hpb_write(job.artifact_path + ".digest", digest)
+    }
+    while objects.len() > first { let _loose = objects.pop() }
+    objects.push(job.artifact_path)
+    return Ok(void)
+}
+
 fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: String, cache: String,
     testing: bool, dependency: bool, link: HpbLink) -> Result[void, String] {
     let root = project.root
@@ -1671,10 +1723,14 @@ fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: 
             defer includes.destroy()
             let runtime = hpb_runtime_include()
             if runtime != "" { includes.push(runtime) }
+            let first = link.objects.len()
             let mut i = 0
             while i < sources.len() {
                 try hpb_compile_c(sources.index_get(i), flags, includes, root, cache, scratch, link)
                 i += 1
+            }
+            if dependency && link.prelink {
+                hpb_prelink_c_objects(project.manifest.name, target, cache, scratch, link.objects, first) catch {}
             }
         }
     }
@@ -2494,9 +2550,10 @@ fn hpb_status(result: Result[void, String]) -> i64 {
 }
 
 fn hpb_set_link(project: HpbProject, entry: HpbEntry, target: String, testing: bool,
-    libraries: String, cache: String, archive: bool) -> Result[void, String] {
+    libraries: String, cache: String, archive: bool, prelink: bool) -> Result[void, String] {
     project.link_args.clear()
-    let link = hpb_new_link()
+    let mut link = hpb_new_link()
+    link.prelink = prelink && hpb_os() == "linux" && unsafe { keel_env_get("KOVA_COMPILER_DEV") } == "fast"
     defer hpb_link_destroy(link)
     try hpb_prepare(project, entry, target, testing, hpb_cache(project, cache), link)
     project.link_args.push(try hpb_link_text(link, libraries, archive))
@@ -2504,12 +2561,13 @@ fn hpb_set_link(project: HpbProject, entry: HpbEntry, target: String, testing: b
 }
 
 pub fn host_prepare_native_link(project: i64, index: i64, target: String, testing: i64,
-    libraries: String, cache: String, archive: i64) -> i64 {
+    libraries: String, cache: String, archive: i64, prelink: bool) -> i64 {
     let selected = hpb_target(project, index)
     if selected.project == 0 { return hpb_status(Err("invalid project input")) }
     let p = hpb_get(selected.project)
     hpb_get(project).active.set(0, if selected.project == project { 0 } else { selected.project })
-    return hpb_status(hpb_set_link(p, p.inputs.index_get(selected.index), target, testing != 0, libraries, cache, archive != 0))
+    return hpb_status(hpb_set_link(p, p.inputs.index_get(selected.index), target, testing != 0,
+        libraries, cache, archive != 0, prelink))
 }
 
 pub fn host_native_link_args(project: i64) -> String {

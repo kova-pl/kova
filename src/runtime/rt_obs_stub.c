@@ -36,9 +36,7 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
-#include <sys/file.h>
 #include <sys/mman.h>
-#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -90,8 +88,8 @@ uint32_t keel_obs_wire_crc32(const keel_obs_wire_hdr_t *header, const void *payl
     return ~keel_crc32_update(crc, payload, header->payload_len);
 }
 
-bool keel_obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
-                          uint64_t allowed_field_mask, uint64_t sensitive_mask) {
+static bool obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
+                            uint64_t allowed_field_mask, uint64_t sensitive_mask) {
     if (!plan || !count || count > KEEL_OBS_PRED_MAX)
         return false;
 
@@ -118,8 +116,8 @@ bool keel_obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
     return false;
 }
 
-bool keel_obs_pred_eval(const keel_obs_pred_insn_t *plan, uint32_t count,
-                        keel_obs_scalars_t scalars) {
+static bool obs_pred_eval(const keel_obs_pred_insn_t *plan, uint32_t count,
+                          const int64_t scalars[KEEL_OBS_FIELD_COUNT]) {
     int64_t regs[16] = {0};
     for (uint32_t i = 0; i < count; ++i) {
         const keel_obs_pred_insn_t p = plan[i];
@@ -127,7 +125,7 @@ bool keel_obs_pred_eval(const keel_obs_pred_insn_t *plan, uint32_t count,
         int64_t value;
         switch (p.op) {
         case KEEL_OBS_PRED_NOP: continue;
-        case KEEL_OBS_PRED_LOAD_FIELD: value = scalars.values[p.field_idx]; break;
+        case KEEL_OBS_PRED_LOAD_FIELD: value = scalars[p.field_idx]; break;
         case KEEL_OBS_PRED_CONST_I64: value = p.imm; break;
         case KEEL_OBS_PRED_EQ: value = a == b; break;
         case KEEL_OBS_PRED_NE: value = a != b; break;
@@ -405,12 +403,10 @@ keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker_id,
         } else {
             if (--worker->attempts == 0)
                 atomic_store_explicit(&worker->exhausted, true, memory_order_relaxed);
-            keel_obs_scalars_t scalars;
             for (uint32_t i = 0; i < KEEL_OBS_FIELD_COUNT; ++i)
-                scalars.values[i] = event.fields[i] =
-                    (stub->projection & (1u << i)) ? event.fields[i] : 0;
+                event.fields[i] = (stub->projection & (1u << i)) ? event.fields[i] : 0;
             result = KEEL_OBS_EMIT_FILTERED;
-            if (keel_obs_pred_eval(stub->plan, stub->count, scalars)) {
+            if (obs_pred_eval(stub->plan, stub->count, event.fields)) {
                 uint64_t published = atomic_load_explicit(&worker->published, memory_order_relaxed);
                 uint32_t head = (uint32_t)published;
                 uint32_t tail = atomic_load_explicit(&worker->tail, memory_order_acquire);
@@ -508,8 +504,8 @@ static keel_obs_status_t open_lease(keel_obs_stub_t *stub, keel_obs_payload_t *b
         (probe && ttl < stub->config.probe_window_ns))
         return KEEL_OBS_BAD_REQUEST;
     const keel_obs_tier0_site_t *anchor = &keel_obs_tier0_sites[site - 1];
-    if (!keel_obs_pred_verify(req->plan, req->count, anchor->allowed_field_mask,
-                              anchor->sensitive_mask))
+    if (!obs_pred_verify(req->plan, req->count, anchor->allowed_field_mask,
+                         anchor->sensitive_mask))
         return KEEL_OBS_BAD_REQUEST;
 
     if (!workers_quiescent(stub))
@@ -1118,192 +1114,6 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
     return size;
 }
 
-static bool audit_complete_length(int fd, off_t length, off_t *boundary) {
-    char block[4096];
-    while (length > 0) {
-        const size_t count = length > (off_t)sizeof(block) ? sizeof(block) : (size_t)length;
-        const off_t offset = length - (off_t)count;
-        ssize_t got;
-        do {
-            got = pread(fd, block, count, offset);
-        } while (got < 0 && errno == EINTR);
-        if (got != (ssize_t)count)
-            return false;
-        for (size_t i = count; i > 0; --i) {
-            if (block[i - 1] == '\n') {
-                *boundary = offset + (off_t)i;
-                return true;
-            }
-        }
-        length = offset;
-    }
-    *boundary = 0;
-    return true;
-}
-
-static bool audit_file_size_allowed(uintmax_t size) {
-    struct rlimit limit;
-    return getrlimit(RLIMIT_FSIZE, &limit) == 0 &&
-           (limit.rlim_cur == RLIM_INFINITY || size <= limit.rlim_cur);
-}
-
-#if defined(__APPLE__)
-/* Darwin's libSystem exports the fork syscall wrapper used by libc fork().
- * It skips pthread_atfork handlers, which can try to take the audit lock. */
-extern pid_t __fork(void);
-#endif
-
-static bool audit_change_size(int fd, const char *record, size_t length, off_t boundary) {
-#if defined(__linux__)
-    sigset_t file_size_signal, previous_mask, pending;
-    if (sigemptyset(&file_size_signal) < 0 || sigaddset(&file_size_signal, SIGXFSZ) < 0 ||
-        pthread_sigmask(SIG_BLOCK, &file_size_signal, &previous_mask) != 0)
-        return false;
-    if (sigpending(&pending) < 0) {
-        pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
-        return false;
-    }
-
-    const ssize_t result = record ? write(fd, record, length) : ftruncate(fd, boundary);
-    /* A limit failure can queue SIGXFSZ on this thread. Preserve a signal
-     * that was already pending and only drain a newly generated one. */
-    if (result < 0 && errno == EFBIG && sigismember(&pending, SIGXFSZ) == 0) {
-        const struct timespec immediate = {0};
-        while (sigtimedwait(&file_size_signal, NULL, &immediate) < 0 && errno == EINTR) {}
-    }
-    pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
-    return result == (ssize_t)length;
-#else
-    /* Darwin sends SIGXFSZ to the process. Give the child the locked file
-     * description, the limit and a blocked signal mask. Shared memory
-     * reports success even if the host reaps the child. */
-    atomic_bool *completed = mmap(NULL, sizeof(*completed), PROT_READ | PROT_WRITE,
-                                  MAP_SHARED | OBS_MAP_ANON, -1, 0);
-    if (completed == MAP_FAILED)
-        return false;
-    atomic_init(completed, false);
-    sigset_t signals, previous_mask;
-    if (sigfillset(&signals) < 0 || pthread_sigmask(SIG_BLOCK, &signals, &previous_mask) != 0) {
-        munmap(completed, sizeof(*completed));
-        return false;
-    }
-#if defined(__APPLE__)
-    const pid_t child = __fork();
-#elif _POSIX_VERSION >= 202405L
-    const pid_t child = _Fork();
-#else
-    const pid_t child = -1;
-#endif
-    if (child == 0) {
-        const ssize_t result = record ? write(fd, record, length) : ftruncate(fd, boundary);
-        atomic_store_explicit(completed, result == (ssize_t)length, memory_order_release);
-        _exit(0);
-    }
-    pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
-    bool success = false;
-    if (child > 0) {
-        int status;
-        pid_t reaped;
-        do {
-            reaped = waitpid(child, &status, 0);
-        } while ((reaped < 0 && errno == EINTR) || (reaped == child && WIFSTOPPED(status)));
-        if (reaped == child || (reaped < 0 && errno == ECHILD))
-            success = atomic_load_explicit(completed, memory_order_acquire);
-    }
-    munmap(completed, sizeof(*completed));
-    return success;
-#endif
-}
-
-static bool audit_truncate(int fd, off_t boundary) {
-#if !defined(__linux__)
-    if (!audit_file_size_allowed((uintmax_t)boundary))
-        return false;
-#endif
-    /* Linux allows shrinking to a boundary above RLIMIT_FSIZE. */
-    return audit_change_size(fd, NULL, 0, boundary);
-}
-
-static bool audit_append_locked(int fd, int directory_fd, const char *record, size_t length) {
-    struct stat info;
-    off_t boundary;
-    if (fstat(fd, &info) < 0 || !S_ISREG(info.st_mode) || flock(fd, LOCK_EX) < 0 ||
-        fstat(fd, &info) < 0 || !audit_complete_length(fd, info.st_size, &boundary) ||
-        (boundary != info.st_size && !audit_truncate(fd, boundary)))
-        return false;
-
-    /* Darwin checks RLIMIT_FSIZE at the current offset before applying
-     * O_APPEND. Position at the repaired end so that check sees the same end.
-     * With room for at least one byte, a limit-clipped write can be rolled back. */
-    /* Any appender can acquire the lock before the file's creator does. */
-    if (lseek(fd, boundary, SEEK_SET) >= 0 &&
-        audit_file_size_allowed((uintmax_t)boundary + 1) &&
-        audit_change_size(fd, record, length, boundary) &&
-        fsync(fd) == 0 && fsync(directory_fd) == 0)
-        return true;
-    if (audit_truncate(fd, boundary))
-        fsync(fd);
-    return false;
-}
-
-bool keel_obs_audit_append(const char *path, const char *record, size_t length) {
-    if (!path || !path[0] || !record || !length || length > (size_t)SSIZE_MAX ||
-        record[length - 1] != '\n' || memchr(record, '\n', length - 1))
-        return false;
-    const char *slash = strrchr(path, '/');
-    const char *name = slash ? slash + 1 : path;
-    if (!*name)
-        return false;
-
-    /* Finish the append or rollback and close both descriptors before cancellation. */
-    int cancel_state;
-    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) != 0)
-        return false;
-    char *parent = slash ? strndup(path, (size_t)(name - path)) : NULL;
-    const int directory_fd = (parent || !slash)
-        ? open(parent ? parent : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC) : -1;
-    free(parent);
-    bool written = false;
-    if (directory_fd >= 0) {
-        const int fd = openat(directory_fd, name,
-                              O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK,
-                              0600);
-        if (fd >= 0) {
-            written = audit_append_locked(fd, directory_fd, record, length);
-            written = close(fd) == 0 && written;
-        }
-        written = close(directory_fd) == 0 && written;
-    }
-    pthread_setcancelstate(cancel_state, NULL);
-    return written;
-}
-
-/* The lock-free bool requirement also covers stores from the signal handler. */
-static atomic_bool obs_stop_requested;
-
-static void obs_request_stop(int signo) {
-    (void)signo;
-    atomic_store_explicit(&obs_stop_requested, true, memory_order_relaxed);
-}
-
-int keel_obs_install_stop_signals(void) {
-    struct sigaction action = {0};
-    struct sigaction previous;
-    action.sa_handler = obs_request_stop;
-    if (sigemptyset(&action.sa_mask) < 0 || sigaction(SIGINT, &action, &previous) < 0)
-        return -1;
-    if (sigaction(SIGTERM, &action, NULL) == 0)
-        return 0;
-    const int error = errno;
-    sigaction(SIGINT, &previous, NULL);
-    errno = error;
-    return -1;
-}
-
-bool keel_obs_stop_requested(void) {
-    return atomic_load_explicit(&obs_stop_requested, memory_order_relaxed);
-}
-
 int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
     struct sockaddr_un addr = {0};
     size_t len = strlen(path);
@@ -1397,19 +1207,6 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
     (void)directory_fd; (void)name; (void)identity; (void)timeout_ms;
     (void)request; (void)request_size; (void)reply; (void)reply_capacity;
     return 0;
-}
-
-bool keel_obs_audit_append(const char *path, const char *record, size_t length) {
-    (void)path; (void)record; (void)length;
-    return false;
-}
-
-int keel_obs_install_stop_signals(void) {
-    return -1;
-}
-
-bool keel_obs_stop_requested(void) {
-    return false;
 }
 
 int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {

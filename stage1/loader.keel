@@ -14,6 +14,8 @@ import bmeta
 import annotations
 import kinds
 import rt_pkg_policy.{is_rt_package_name, rt_import_violation_reason}
+import opt.outline_tape_dag.{OutlineDeclKind, outline_source}
+import std.text.scan.{byte_slice}
 
 
 // Token streams are appended as files are discovered. The loader returns
@@ -434,6 +436,9 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
                 return false
             }
         } else {
+            if read_state_cell(st.frontend_caching) != 0 {
+                host_frontend_record_dependency(file, resolved)
+            }
             let previous = find_indexed_loaded_path(path_index, paths, resolved)
             if previous < 0 {
                 if !load_module(st, loader, root, resolved, name) {
@@ -562,6 +567,38 @@ fn load_implicit_path(st: CompilerState, loader: i64, root: String, path: String
 // Read their real declarations from std.io, retaining annotations and bodies,
 // without importing the stream types, helpers, or their dependency closure.
 fn eprintln_prelude_source(st: CompilerState, source: String, file: String, metadata: bool) -> String {
+    let projection = eprintln_outline_projection(source, metadata)
+    if projection != "" { return projection }
+    return eprintln_token_projection(st, source, file, metadata)
+}
+
+fn eprintln_outline_projection(source: String, metadata: bool) -> String {
+    let outline = outline_source(source) catch { return "" }
+    defer outline.destroy()
+    let mut wrapper = ""
+    let mut native = ""
+    for declaration in outline.declarations {
+        if declaration.kind != OutlineDeclKind.Function && declaration.kind != OutlineDeclKind.ExternFunction { continue }
+        let name = declaration.name ?? { continue }
+        let symbol = byte_slice(source, name.start, name.end)
+        if symbol != "eprintln" && symbol != "keel_eprintln" { continue }
+        let end = if let Some(body) = declaration.body { body.span.end } else { declaration.header.end }
+        let text = byte_slice(source, declaration.header.start, end)
+        if symbol == "eprintln" {
+            if wrapper != "" { return "" }
+            wrapper = text
+        } else {
+            if native != "" { return "" }
+            native = text
+        }
+    }
+    if wrapper == "" || (native == "" && !metadata) { return "" }
+    return "package std.io\n" + native + "\n" + wrapper + "\n"
+}
+
+// The lexer owns diagnostics for inputs that the structural scan cannot
+// project, including legacy and deserialized declarations.
+fn eprintln_token_projection(st: CompilerState, source: String, file: String, metadata: bool) -> String {
     let mut tokens = st
     tokens.tok_kinds = ivec_new()
     tokens.tok_texts = svec_new()

@@ -94,6 +94,98 @@ checked-in bitcode seed.
 - `--force` runs CMake even when both caches hit, without changing the cache.
 - `--dry-run` prints the planned CMake command without running it.
 
+## Compiler cache modes
+
+Set `KOVA_COMPILER_DEV` or pass `--compiler-dev=fast`, `--compiler-dev=lean-disk`,
+or `--compiler-dev=canary`. The explicit option takes precedence. The three
+modes add pass-specific versions to frontend and native backend cache keys.
+Lean-disk and canary store post-comptime KIR in immutable framed cache files.
+The frontend reads the header from a mapped view on hosts that support it,
+then materializes the verified KIR for the compiler. An invalid frame falls
+back to compilation.
+
+Canary mode independently rebuilds 5% of layered Wasm cache hits and compares
+their bytes. It replaces a mismatched action entry with the clean result.
+`KOVA_DEV_CANARY_SAMPLE_BPS` overrides the sampling rate from 0 to 10,000.
+Concurrent builds sharing a cache use a per-chunk lock and recheck the action
+before compiling it.
+
+`kova build --timings --json` includes baseline timing metadata and reports
+verified whole-build hits as `hot_noop`. `kova cache gc --json` reports the
+remaining inventory, including bytes retained by visible action roots. The
+inode totals deduplicate aliases where file identities are available.
+
+Use `kova cache verify --wire-ratchet-lock <file> --wire-ratchet-candidate <file>`
+to verify an append-only wire schema. `--update-wire-ratchet` allows additions
+during verification. Supply files in the `contracts/wire_ratchet.lock` format.
+
+### Read-only native artifact mirrors
+
+Set `KOVA_CAS_MIRROR` to a mounted mirror root and `KOVA_CAS_MIRROR_DOMAIN` to
+the selected domain. Kova consults the mirror when a verified local link
+action refers to a missing executable. The configured latency and throughput
+estimates, `KOVA_CAS_MIRROR_RTT_MS` and `KOVA_CAS_MIRROR_MBPS`, default to 1 ms
+and 1,000 Mbps. Kova compares the estimated range read with the previously
+recorded local link time.
+
+Inside `domains/<domain>/ranges/<digest-prefix>/<digest>`, store one
+tab-separated row with the bundle ID, total bundle length, member offset,
+and member length in bytes. Store the bundle in
+`domains/<domain>/bundles/<bundle-id>.pack`. Kova reads the selected member,
+checks its size and BLAKE3 digest against the local action, and uses the normal
+executable delivery path. A missing, malformed, or expensive entry falls back
+to linking locally.
+
+## Native executable hotpatching
+
+```sh
+kova build src/main.keel -o ./program --hotpatch
+kova build src/main.keel -o ./program --hotpatch-sock=./dev.sock
+```
+
+On macOS ARM64, `--hotpatch` keeps a baseline for the selected output in the
+global cache. The first build links normally. Later builds can reuse the link
+layout for same-size ARM64 move-immediate edits in a single compiler object.
+The linker dependencies, object layout, and linked instruction bytes must
+match the baseline. Changes to relocations, symbols, sections, or unsupported
+instructions trigger a full link. Self-links, custom retained object paths,
+and release symbol sidecars use the ordinary link path.
+
+Kova updates instruction bytes and dirty SHA-256 slots on a private staging
+inode, then runs strict code-signature verification and atomically replaces the
+executable. The slot size comes from the CodeDirectory and supports 4 KiB and
+16 KiB. A failed guard triggers a fresh native link with the linker's ad-hoc
+signature. The four guard numbers in the build diagnostics are inode reuse
+(1), non-ad-hoc or hardened signatures (2), unsupported geometry or layout
+(3), and verification or publication failure (4).
+
+`--hotpatch-sock` also enables local hotpatching where supported. On Unix it
+offers the completed executable to the listener in a two-phase KLHP exchange.
+The listener owns deployment of its copy. The local executable is ready even
+if the listener is absent, staging fails, or the final acknowledgment is lost.
+
+### KLHP executable image exchange
+
+The client uses one Unix stream connection and a 500 ms deadline for the
+exchange. Each request has a 12-byte header with the ASCII magic `KLHP`,
+a little-endian 16-bit opcode, a zero 16-bit reserved field, and a
+little-endian 32-bit payload length.
+
+| Phase | Opcode | Payload |
+| --- | --- | --- |
+| Stage | 5 | Complete executable image, up to 64 MiB |
+| Commit | 6 | The 64-bit transaction ID returned by the listener |
+
+Each reply is a little-endian status (`u32`), a zero reserved field (`u32`),
+and a transaction ID (`u64`). The listener returns status zero and a nonzero
+ID after staging the image. Upon commit it publishes the staged image and
+replies with status zero and the same ID. An incomplete session before commit
+discards that connection's stage. A lost commit reply leaves the peer's outcome
+unconfirmed.
+
+Run the native integration checks and the optional latency comparison on
+macOS ARM64 with `python3 tests/tooling/test_hotpatch_codesign.py <kova> --bench 9`.
+
 ## Maintenance
 
 ```sh
@@ -106,6 +198,39 @@ python3 scripts/kova_dev.py clean --keep 2
 # Remove the local dev-cache (Stage-0 plus layer slots).
 python3 scripts/kova_dev.py clean --all
 ```
+
+## Shared CAS quota and leases
+
+The shared CAS is bounded by a sliding quota (2 GiB by default):
+
+```sh
+# Preview the oldest-first eviction without changing any file.
+python3 scripts/kova_dev.py cache-gc --dry-run
+
+# Evict down to 2 GiB, recovering stale locks and temp files as it goes.
+python3 scripts/kova_dev.py cache-gc --max-mib 2048
+```
+
+`cache-gc` treats an actively held advisory lock under `locks/` (or a live
+`bridge-workers/*.lock`) as an active worktree lease. It never evicts action
+records, referenced blobs, or pinned roots covered by that lease. Crashed
+leaders leave an unlocked `.lock` plus `.tmp` artifacts; a later sweep removes
+them once the lock age is older than one second.
+
+Eviction units are action roots, not individual files. Reclaiming an old
+`ac/`, `frontend-v1/entries/`, `cas/kir-*.cgu`, or `macho-hotpatch-v1/` root removes every payload
+referenced only by that root, while shared blobs stay until their last root is
+gone. Retained action records therefore never point at a missing blob.
+
+`status --json` reports the five quota categories under
+`global_cas.quota.categories` and exposes `global_cas.active_lease_count`.
+Physical bytes are deduplicated by `(device, inode)`, while logical bytes count
+each action link. The categories are `shared_persistent`, `index_journal`,
+`scratch`, `prefetch_unpack`, `runtime_old_code`, plus `toolchain_pin`.
+All six rows are emitted even when their byte count is zero. A path under a
+`toolchain*` root is reported as `toolchain_pin` and is always pinned.
+`prefetch_halted` reflects the 2 GiB soft target or low available disk space,
+not merely the presence of a cache entry.
 
 With the default `~/.cache/kova/dev-cache`, `clean --all` leaves the shared
 CAS at `~/.cache/kova/cas` intact. With an explicit `--cache-dir`, the CAS

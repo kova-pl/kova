@@ -15,7 +15,7 @@
 #endif
 
 /* Keep the host bridge and trap diagnostics visible in standalone modules. */
-#if defined(__wasm__)
+#if defined(__wasm__) && (!defined(KEEL_WASM_BRIDGE_EXPORTS) || KEEL_WASM_BRIDGE_EXPORTS)
 #define KEEL_WASM_HOST_EXPORT(name) __attribute__((export_name(#name)))
 #else
 #define KEEL_WASM_HOST_EXPORT(name)

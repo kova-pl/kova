@@ -6,14 +6,14 @@ root="$(cd "$here/../../.." && pwd)"
 
 if [[ -n "${KEELC:-}" ]]; then
     compiler="$KEELC"
-elif [[ -x "$root/build/keelc" ]]; then
-    compiler="$root/build/keelc"
+elif [[ -x "$root/build/kova" ]]; then
+    compiler="$root/build/kova"
 else
-    compiler="$(command -v keelc || true)"
+    compiler="$(command -v kova || true)"
 fi
 
 if [[ -z "$compiler" || ! -x "$compiler" ]]; then
-    printf 'compiler not executable: %s\n' "${compiler:-keelc}" >&2
+    printf 'compiler not executable: %s\n' "${compiler:-kova}" >&2
     exit 1
 fi
 

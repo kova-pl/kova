@@ -2,6 +2,9 @@ package keelc_stage1
 
 import hir_modal
 import runtime_abi
+import std.internal.rt.{string_base}
+
+extern "C" fn keel_buf_push_span(buffer: i64, data: i64, length: usize)
 
 // Optional source tables keep the standalone HIR emitter independent of the
 // parser's CompilerState. Positions index tokens; files contains source IDs.
@@ -780,33 +783,35 @@ fn hir_kir_island_transfer(kind: i64, destination: String, source: String) -> St
 
 // The source frontend retains dead statements for lint. Materialized KIR drops
 // lexical successors of explicit exits before the post-emission contract check.
-fn kir_live_inline(text: String) -> String {
-    let out = buf_new()
-    let blocks = ivec_new()
-    let closed = ivec_new()
-    let exits = ivec_new()
+fn kir_live_inline(text: String, address: i64, start: i64, end: i64, out: i64,
+                   blocks: i64, closed: i64, exits: i64) {
     let mut depth = 0
     let mut skipping = -1
     let mut quoted = false
-    let mut i = 0
-    while i < str_len(text) {
-        let byte = str_at(text, i)
+    let mut live_start = start
+    let mut i = start
+    while i < end {
+        let byte = unsafe { ptr_load[u8](address, i) }
         if quoted {
-            if skipping < 0 { buf_push_byte(out, byte) }
-            if byte == 92 && i + 1 < str_len(text) {
+            if byte == 92 && i + 1 < end {
                 i += 1
-                if skipping < 0 { buf_push_byte(out, str_at(text, i)) }
             } else if byte == 34 { quoted = false }
         } else if byte == 34 {
             quoted = true
-            if skipping < 0 { buf_push_byte(out, byte) }
         } else if byte == 40 {
-            if skipping < 0 && depth > 0 && ivec_get(blocks, depth - 1) != 0 && ivec_get(closed, depth - 1) != 0 { skipping = depth }
+            if skipping < 0 && depth > 0 && ivec_get(blocks, depth - 1) != 0 && ivec_get(closed, depth - 1) != 0 {
+                unsafe { keel_buf_push_span(out, address + live_start, builtin.lossy_to[usize](i - live_start)) }
+                skipping = depth
+            }
             let mut first = i + 1
-            while first < str_len(text) && str_at(text, first) == 32 { first += 1 }
-            let mut end = first
-            while end < str_len(text) && str_at(text, end) != 32 && str_at(text, end) != 41 && str_at(text, end) != 40 { end += 1 }
-            let head = str_slice(text, first, end)
+            while first < end && unsafe { ptr_load[u8](address, first) } == 32 { first += 1 }
+            let mut last = first
+            while last < end {
+                let separator = unsafe { ptr_load[u8](address, last) }
+                if separator == 32 || separator == 41 || separator == 40 { break }
+                last += 1
+            }
+            let head = str_slice(text, first, last)
             let block = if str_eq(head, "block") { 1 } else { 0 }
             let exit = if str_eq(head, "ret") || str_eq(head, "break") || str_eq(head, "continue") || str_eq(head, "tail") { 1 } else { 0 }
             if depth == ivec_len(blocks) {
@@ -819,40 +824,48 @@ fn kir_live_inline(text: String) -> String {
                 ivec_set(exits, depth, exit)
             }
             depth += 1
-            if skipping < 0 { buf_push_byte(out, byte) }
         } else if byte == 41 {
-            if skipping < 0 { buf_push_byte(out, byte) }
             if depth > 0 {
                 depth -= 1
-                if skipping == depth { skipping = -1 }
+                if skipping == depth { skipping = -1; live_start = i + 1 }
                 else if depth > 0 && ivec_get(exits, depth) != 0 && ivec_get(blocks, depth - 1) != 0 { ivec_set(closed, depth - 1, 1) }
             }
-        } else if skipping < 0 { buf_push_byte(out, byte) }
+        }
         i += 1
     }
-    return buf_as_str(out)
+    if skipping < 0 {
+        unsafe { keel_buf_push_span(out, address + live_start, builtin.lossy_to[usize](end - live_start)) }
+    }
 }
 
 fn kir_remove_unreachable(text: String) -> String {
     let out = buf_new()
+    let blocks = ivec_new()
+    let closed = ivec_new()
+    let exits = ivec_new()
+    let address = string_base(text)
+    let length = str_len(text)
     let mut depth = 0
     let mut dead = -1
     let mut start = 0
     let mut end = 0
-    while end <= str_len(text) {
-        if end == str_len(text) || str_at(text, end) == 10 {
-            let line = str_slice(text, start, end)
-            let mut word = 0
-            while word < str_len(line) && str_at(line, word) != 32 { word += 1 }
-            let head = str_slice(line, 0, word)
+    while end <= length {
+        if end == length || unsafe { ptr_load[u8](address, end) } == 10 {
+            let mut word = start
+            while word < end && unsafe { ptr_load[u8](address, word) } != 32 { word += 1 }
+            let head = str_slice(text, start, word)
             let ending = str_starts_with(head, "END")
             let alternate = str_eq(head, "ELSE") || str_eq(head, "ARM") || str_eq(head, "DEFAULT")
             if (ending || alternate) && depth == dead { dead = -1 }
-            let comment = str_starts_with(line, ";")
+            let comment = start < end && unsafe { ptr_load[u8](address, start) } == 59
             let live = dead < 0 || comment || str_eq(head, "FN")
             if live {
-                buf_push_str(out, if comment { line } else { kir_live_inline(line) })
-                if end < str_len(text) { buf_push_byte(out, 10) }
+                if comment {
+                    unsafe { keel_buf_push_span(out, address + start, builtin.lossy_to[usize](end - start)) }
+                } else {
+                    kir_live_inline(text, address, start, end, out, blocks, closed, exits)
+                }
+                if end < length { buf_push_byte(out, 10) }
             }
             if str_eq(head, "FN") { depth = 0; dead = -1 }
             if str_eq(head, "IF") || str_eq(head, "WHILE") || str_eq(head, "FOR") || str_eq(head, "MATCH") ||

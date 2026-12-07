@@ -2,7 +2,7 @@
 
 package stage1.opt.aarch64_direct_emitter
 
-import stage1.opt.elf64_direct_writer.{
+import elf64_direct_writer.{
     ElfError, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbol, ELF_FUNC, R_AARCH64_CALL26,
     binary_buffer, binary_cstring, binary_le, binary_name_valid, binary_patch_le, binary_zeroes,
     build_elf64_relocatable,
@@ -12,6 +12,12 @@ import std.collections.{Vec}
 
 pub enum Aarch64Format { Elf64, MachO }
 pub enum Aarch64Error { InvalidImmediate, InvalidSymbol, Object(ElfError) }
+
+const AARCH64_SAVE_FRAME: u64 = 0xa9bf7bfd // stp x29, x30, [sp, #-16]!
+const AARCH64_SET_FP: u64 = 0x910003fd // mov x29, sp
+const AARCH64_RESTORE_FRAME: u64 = 0xa8c17bfd // ldp x29, x30, [sp], #16
+const AARCH64_RET: u64 = 0xd65f03c0
+const AARCH64_BL: u64 = 0x94000000
 
 const TEXT_SIZE: i64 = 24
 const CALL_OFFSET: i64 = 12
@@ -42,13 +48,73 @@ pub fn encode_aapcs64_call(add_imm12: i64) -> Result[ByteBuffer, Aarch64Error] {
         text.destroy()
         return Err(Aarch64Error.Object(error))
     }
-    binary_patch_le(text, 0, 0xa9bf7bfd, 4) // stp x29, x30, [sp, #-16]!
-    binary_patch_le(text, 4, 0x910003fd, 4) // mov x29, sp
+    binary_patch_le(text, 0, AARCH64_SAVE_FRAME, 4)
+    binary_patch_le(text, 4, AARCH64_SET_FP, 4)
     binary_patch_le(text, 8, 0x91000000 | (builtin.lossy_to[u64](add_imm12) << 10), 4) // add x0, x0, #imm
-    binary_patch_le(text, CALL_OFFSET, 0x94000000, 4) // bl, patched by the linker
-    binary_patch_le(text, 16, 0xa8c17bfd, 4) // ldp x29, x30, [sp], #16
-    binary_patch_le(text, 20, 0xd65f03c0, 4) // ret
+    binary_patch_le(text, CALL_OFFSET, AARCH64_BL, 4) // Patched by the linker.
+    binary_patch_le(text, 16, AARCH64_RESTORE_FRAME, 4)
+    binary_patch_le(text, 20, AARCH64_RET, 4)
     return Ok(text)
+}
+
+pub enum Aarch64IntegerOp { Add, Sub, Mul, And, Or, Xor }
+
+// General AAPCS64 integer frames store local and temporary words below x29.
+pub fn aarch64_frame_begin(text: ByteBuffer) -> Result[void, ElfError] {
+    try binary_le(text, AARCH64_SAVE_FRAME, 4)
+    try binary_le(text, AARCH64_SET_FP, 4)
+    return binary_zeroes(text, 4) // Patched once the required frame size is known.
+}
+
+pub fn aarch64_frame_end(text: ByteBuffer, start: i64, slots: i64) -> Result[void, ElfError] {
+    if slots < 0 || slots > 510 { return Err(ElfError.TooLarge) }
+    let bytes = builtin.lossy_to[u64]((slots + 1) / 2 * 16)
+    binary_patch_le(text, start + 8, 0xd10003ff | (bytes << 10), 4) // sub sp, sp, #bytes
+    try binary_le(text, 0x910003bf, 4) // mov sp, x29
+    try binary_le(text, AARCH64_RESTORE_FRAME, 4)
+    return binary_le(text, AARCH64_RET, 4)
+}
+
+pub fn aarch64_stack_word(text: ByteBuffer, load: bool, reg: i64, slot: i64) -> Result[void, ElfError] {
+    if slot < 0 || slot >= 510 { return Err(ElfError.TooLarge) }
+    let instruction: u64 = if load { 0xf94003e0 } else { 0xf90003e0 }
+    return binary_le(text, instruction | (builtin.lossy_to[u64](slot) << 10) | builtin.lossy_to[u64](reg), 4)
+}
+
+pub fn aarch64_constant(text: ByteBuffer, value: i64, wide: bool) -> Result[void, ElfError] {
+    let bits = builtin.bitcast[u64](value)
+    let sf: u64 = if wide { 0x80000000 } else { 0 }
+    let count = if wide { 4 } else { 2 }
+    try binary_le(text, sf | 0x52800009 | ((bits & 0xffff) << 5), 4) // movz w9/x9
+    for i in 1..count {
+        let part = builtin.lossy_to[u64](i)
+        let chunk = (bits >> (part * 16)) & 0xffff
+        if chunk != 0 {
+            try binary_le(text, sf | 0x72800009 | (part << 21) | (chunk << 5), 4) // movk w9/x9
+        }
+    }
+    return Ok(void)
+}
+
+// Inputs are w9/x9 and w10/x10, with the result in w9/x9.
+pub fn aarch64_integer_op(text: ByteBuffer, op: Aarch64IntegerOp, wide: bool) -> Result[void, ElfError] {
+    let instruction: u64 = match op {
+        .Add => 0x0b0a0129,
+        .Sub => 0x4b0a0129,
+        .Mul => 0x1b0a7d29,
+        .And => 0x0a0a0129,
+        .Or => 0x2a0a0129,
+        .Xor => 0x4a0a0129,
+    }
+    let sf: u64 = if wide { 0x80000000 } else { 0 }
+    return binary_le(text, sf | instruction, 4)
+}
+
+pub fn aarch64_call(text: ByteBuffer, calls: Vec[ElfRelocation], callee: String) -> Result[void, ElfError] {
+    let offset = text.len()
+    try binary_le(text, AARCH64_BL, 4)
+    calls.push(ElfRelocation { offset: offset, target: callee, kind: R_AARCH64_CALL26, addend: 0 })
+    return Ok(void)
 }
 
 // Emit a function that calls callee(x + add_imm12) and returns its result.

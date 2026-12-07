@@ -15,6 +15,13 @@ import std.path.components.{PathView}
 import std.collections.{Vec, HashMap}
 import std.text.{split_vec, replace_all, contains, parse_i64}
 import std.internal.rt.{keel_buf_free}
+import compile_baseline.r1_llvm_cgu_lifecycle.{r1_with_llvm_cgu}
+import compile_baseline.s1_bounded_emit_buf.{s1_emit_append_native, s1_emit_reuse_native}
+import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
+import opt.scratch_arena.{ScratchArena}
+import opt.target_layout.{llvm_scalar_layout}
+import opt.compiler_pgo_layout.{compiler_layout_rank}
+import opt.modal_escape.{ModalInst, ModalLowering, ModalOp, analyze_modal_escape}
 
 pub struct LilTarget {
     pub kind: u32,
@@ -49,7 +56,7 @@ pub struct LilKirNode {
 }
 
 struct LilBinding { name: String, ty: String, slot: String }
-struct LilFunction { symbol: String, ty: String, header: i64, stop: i64, foreign: bool, imported: bool, export_name: String, host_entry: String, borrowed: bool, attrs: String, wasm_math: bool = false, compact_result: bool = false }
+struct LilFunction { symbol: String, ty: String, header: i64, stop: i64, foreign: bool, imported: bool, export_name: String, host_entry: String, borrowed: bool, attrs: String, wasm_math: bool = false, compact_result: bool = false, temperature: String = "" }
 struct LilValue { ty: String, ir: String, likelihood: i64 = 0 }
 struct LilPlace { ty: String, ptr: String, alignment: i64 }
 struct LilLoop { next: String, exit: String, cleanups: i64 }
@@ -67,6 +74,7 @@ struct LilLowerer {
     globals: i64,
     functions: i64,
     metadata: i64,
+    emit_scratch: Vec[i64],
     sequence: Vec[i64],
     files: HashMap[String, i64],
     vtables: HashMap[String, String],
@@ -87,6 +95,16 @@ struct LilShardSelection {
     definitions: HashMap[String, bool],
     defines_vtables: bool,
 }
+struct LilLoopBounds {
+    counter: LilPlace,
+    index: LilValue,
+    slice_slot: String,
+    array_limit: i64,
+    first: i64,
+    end: i64,
+    bump: i64 = -1,
+}
+
 struct LilBody {
     module: LilLowerer,
     out: i64,
@@ -97,7 +115,9 @@ struct LilBody {
     state: Vec[i64],
     ty: String,
     scope: i64,
+    function_start: i64 = -1,
     function_end: i64 = -1,
+    bounds: Option[LilLoopBounds] = None,
     compact_result: bool = false,
     array_slots: Option[Vec[LilArraySlot]] = None,
     text_scratch: Option[Vec[String]] = None,
@@ -971,6 +991,7 @@ fn lil_signed_max(bits: i64) -> String {
 }
 
 fn lil_intop(b: LilBody, name: String, a: LilValue, c: LilValue) -> Result[LilValue, String] {
+    if name == "rotl" || name == "rotr" { return lil_rotate(b, name == "rotl", a, c) }
     let m = b.module
     let sep = lil_find(name, 95, 0)
     if sep < 0 || a.ty != c.ty || lil_integer_bits(m, a.ty) == 0 { return Err("invalid integer operation " + name) }
@@ -1004,6 +1025,102 @@ fn lil_intop(b: LilBody, name: String, a: LilValue, c: LilValue) -> Result[LilVa
                               LilValue { ty: a.ty, ir: lil_signed_max(bits) })
     }
     return lil_select(b, overflow, limit, value)
+}
+
+fn lil_rotate(b: LilBody, left: bool, value: LilValue, count: LilValue) -> Result[LilValue, String] {
+    if (value.ty != "u32" && value.ty != "u64") || count.ty != value.ty {
+        return Err("rotate requires matching u32 or u64 operands")
+    }
+    let ty = try lil_type(b.module, value.ty)
+    let intrinsic = (if left { "llvm.fshl." } else { "llvm.fshr." }) + ty
+    try lil_declare(b.module, intrinsic, ty, ty + ", " + ty + ", " + ty, "")
+    return Ok(lil_value(b, value.ty, "call " + ty + " @" + intrinsic + "(" +
+        ty + " " + value.ir + ", " + ty + " " + value.ir + ", " + ty + " " + count.ir + ")"))
+}
+
+fn lil_rotate_atom_type(b: LilBody, node: i64) -> String {
+    let m = b.module
+    let head = lil_head(m, node)
+    if head == "var" {
+        let name = lil_word(m, node, 0) catch { return "" }
+        let place = lil_local(b, name) catch { return "" }
+        return place.ty
+    }
+    if head == "scalar" { return lil_type_arg(m, node, 0) catch { "" } }
+    if head == "int" { return "i64" }
+    return ""
+}
+
+fn lil_rotate_same_atom(m: LilLowerer, a: i64, b: i64) -> bool {
+    let head = lil_head(m, a)
+    if head != lil_head(m, b) { return false }
+    if head != "var" && head != "scalar" && head != "int" { return false }
+    let first = lil_word(m, a, 0) catch { return false }
+    let second = lil_word(m, b, 0) catch { return false }
+    if first != second { return false }
+    if head != "scalar" { return true }
+    let lhs = lil_word(m, a, 1) catch { return false }
+    return lhs == (lil_word(m, b, 1) catch { "" })
+}
+
+fn lil_literal_i64(m: LilLowerer, node: i64) -> Option[i64] {
+    let head = lil_head(m, node)
+    if head != "scalar" && head != "int" { return None }
+    let word = lil_word(m, node, if head == "scalar" { 1 } else { 0 }) catch { return None }
+    let digits = lil_integer(word) catch { return None }
+    return parse_i64(digits)
+}
+
+fn lil_rotate_idiom(b: LilBody, at: i64) -> Result[Option[LilValue], String] {
+    let m = b.module
+    let first = try lil_required(m, at, 1)
+    let second = try lil_required(m, at, 2)
+    if lil_head(m, first) != "bin" || lil_head(m, second) != "bin" { return Ok(None) }
+    let shift = try lil_word(m, first, 0)
+    if shift != "<<" && shift != ">>" { return Ok(None) }
+    if (try lil_word(m, second, 0)) != (if shift == "<<" { ">>" } else { "<<" }) { return Ok(None) }
+    let source = try lil_required(m, first, 1)
+    if !lil_rotate_same_atom(m, source, try lil_required(m, second, 1)) { return Ok(None) }
+    let ty = lil_rotate_atom_type(b, source)
+    if ty != "u32" && ty != "u64" { return Ok(None) }
+    let width = lil_integer_bits(m, ty)
+    let count = try lil_required(m, first, 2)
+    let complement = try lil_required(m, second, 2)
+    let mut amount = count
+    let mut difference = complement
+    if lil_head(m, count) == "cast" && lil_head(m, complement) == "cast" {
+        if (try lil_type_arg(m, count, 0)) != ty || (try lil_type_arg(m, complement, 0)) != ty { return Ok(None) }
+        amount = try lil_required(m, count, 1)
+        difference = try lil_required(m, complement, 1)
+    }
+    let amount_ty = lil_rotate_atom_type(b, amount)
+    let amount_bits = lil_integer_bits(m, amount_ty)
+    if amount_bits == 0 { return Ok(None) }
+    let literal = lil_literal_i64(m, amount)
+    let fixed = if let Some(n) = literal { n > 0 && n < width } else { false }
+    if lil_head(m, difference) == "bin" {
+        if (try lil_word(m, difference, 0)) != "-" ||
+           lil_literal_i64(m, try lil_required(m, difference, 1)) != Some(width) ||
+           !lil_rotate_same_atom(m, amount, try lil_required(m, difference, 2)) { return Ok(None) }
+    } else {
+        if !fixed || lil_literal_i64(m, difference) != Some(width - (literal ?? 0)) { return Ok(None) }
+    }
+    let value = try lil_expr(b, source)
+    let k = try lil_expr(b, count)
+    if amount_bits > width {
+        // The truncated count can be in range while the original checked
+        // subtraction overflows. Keep both checks in source evaluation order.
+        let bound = LilValue { ty: ty, ir: i64_text(width) }
+        try lil_trap_if(b, try lil_compare(b, "uge", k, bound), 0, "shift count out of bounds")
+        let opposite = try lil_expr(b, complement)
+        try lil_trap_if(b, try lil_compare(b, "uge", opposite, bound), 0, "shift count out of bounds")
+    } else if !fixed {
+        // Unsigned (k - 1) tests 1 <= k < W with one comparison.
+        let one_less = lil_value(b, ty, "sub " + (try lil_typed(m, k)) + ", 1")
+        let outside = try lil_compare(b, "uge", one_less, LilValue { ty: ty, ir: i64_text(width - 1) })
+        try lil_trap_if(b, outside, 0, "shift count out of bounds")
+    }
+    return Ok(Some(try lil_rotate(b, shift == "<<", value, k)))
 }
 
 struct LilLayout { size: i64, align: i64 }
@@ -1096,15 +1213,14 @@ fn lil_layout(m: LilLowerer, raw: String, depth: i64) -> Result[LilLayout, Strin
     let bits = lil_integer_bits(m, ty)
     if bits > 0 {
         let size = (bits + 7) / 8
-        let default = if bits == 64 && m.options.target.kind == 1 &&
-            !str_starts_with(m.options.target.triple, "aarch64") &&
-            !str_starts_with(m.options.target.triple, "arm64") { 8 } else { size }
+        let default = if let Some(layout) = llvm_scalar_layout(llvm) { layout.align() } else { size }
         let align = try lil_scalar_alignment(m, "i", bits, default)
         return Ok(LilLayout { size: lil_aligned(size, align), align: align })
     }
     if lil_float(ty) {
-        let n = if ty == "f32" { 4 } else { 8 }
-        let align = try lil_scalar_alignment(m, "f", n * 8, n)
+        let layout = llvm_scalar_layout(llvm) ?? { return Err("unknown floating-point layout " + llvm) }
+        let n = layout.size()
+        let align = try lil_scalar_alignment(m, "f", n * 8, layout.align())
         return Ok(LilLayout { size: lil_aligned(n, align), align: align })
     }
     let mut layout = LilLayout { size: 0, align: 1 }
@@ -1713,9 +1829,7 @@ fn lil_place(b: LilBody, at: i64) -> Result[LilPlace, String] {
         return lil_gep_field(b, base.ptr, base.ty, field)
     }
     if head == "SLICE_INDEX" || head == "slice_index" || head == "SLICE_BYTE" || head == "slice_byte" {
-        let slice = try lil_operand(b, at, 0)
-        let index = try lil_operand(b, at, 1)
-        return lil_slice_place(b, slice, index)
+        return lil_slice_access(b, at)
     }
     return Err("expression is not addressable: " + head)
 }
@@ -1728,12 +1842,16 @@ fn lil_array_base(b: LilBody, at: i64) -> Result[LilPlace, String] {
     return Ok(LilPlace { ty: value.ty, ptr: pointer, alignment: 1 })
 }
 
-fn lil_array_place(b: LilBody, base: LilPlace, index: LilValue) -> Result[LilPlace, String] {
+fn lil_array_place(b: LilBody, base: LilPlace, source: i64, offset_node: i64) -> Result[LilPlace, String] {
     let m = b.module
     let info = try lil_array_info(m, base.ty)
+    let proof = lil_loop_index(b, source, offset_node, info.size)
+    let index = proof ?? { try lil_expr(b, offset_node) }
     if index.ty != "i64" { return Err("array index must be i64") }
-    let outside = try lil_compare(b, "uge", index, LilValue { ty: "i64", ir: i64_text(info.size) })
-    try lil_trap_if(b, outside, 2, "fixed array index is out of bounds")
+    if proof.is_none() {
+        let outside = try lil_compare(b, "uge", index, LilValue { ty: "i64", ir: i64_text(info.size) })
+        try lil_trap_if(b, outside, 2, "fixed array index is out of bounds")
+    }
     let ty = lil_type_key(try lil_type_arg(m, info.align, 4))
     let offset = try lil_cast(b, index, "usize")
     let ptr = lil_value(b, "ptr_mut:" + ty, "getelementptr inbounds " + (try lil_type(m, base.ty)) +
@@ -1906,10 +2024,18 @@ fn lil_slice_length(b: LilBody, value: LilValue) -> Result[LilValue, String] {
     return lil_cast(b, try lil_select(b, inline, short, long), "i64")
 }
 
-fn lil_slice_place(b: LilBody, slice: LilValue, index: LilValue) -> Result[LilPlace, String] {
-    let count = try lil_slice_length(b, slice)
+fn lil_slice_access(b: LilBody, at: i64) -> Result[LilPlace, String] {
+    let m = b.module
+    let source = try lil_required(m, at, 0)
+    let offset_node = try lil_required(m, at, 1)
+    let slice = try lil_expr(b, source)
+    let proof = lil_loop_index(b, source, offset_node, -1)
+    let index = proof ?? { try lil_expr(b, offset_node) }
     if index.ty != "i64" { return Err("slice index must be i64") }
-    try lil_trap_if(b, try lil_compare(b, "uge", index, count), 2, "slice index out of bounds")
+    if proof.is_none() {
+        let count = try lil_slice_length(b, slice)
+        try lil_trap_if(b, try lil_compare(b, "uge", index, count), 2, "slice index out of bounds")
+    }
     let base = if lil_is_text(slice.ty) {
         let view = try lil_string_view(b, slice)
         LilPlace { ty: "u8", ptr: view.ir, alignment: 1 }
@@ -1971,6 +2097,52 @@ fn lil_allocation(b: LilBody, value: LilValue, manager: LilValue) -> Result[LilV
     let pointer = try lil_arena_alloc(b, ty, addr, LilValue { ty: "i64", ir: i64_text(lil_max(1, layout.size)) }, layout.align)
     try lil_store(b, LilPlace { ty: value.ty, ptr: pointer.ir, alignment: layout.align }, value)
     return Ok(pointer)
+}
+
+// A freshly allocated reference consumed by a field read has no aliases.
+// Preserve allocation through the active manager when it can observe the
+// allocation. The default arena does not need to retain the temporary.
+fn lil_modal_field(b: LilBody, at: i64, allocation: i64) -> Result[LilValue, String] {
+    let m = b.module
+    let value = try lil_operand(b, allocation, 0)
+    if lil_dead(b) { return Ok(lil_void()) }
+    let layout = try lil_layout(m, value.ty, 0)
+    let field = try lil_field(b, value.ty, try lil_word(m, at, 1), try lil_nat(try lil_word(m, at, 2)))
+    let uses = Vec[ModalInst].new()
+    defer uses.destroy()
+    uses.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 0, byte_size: layout.size })
+    uses.push(ModalInst { op: ModalOp.FieldLoad, src: 0 })
+    let report = analyze_modal_escape(uses)
+    defer report.destroy()
+    let plan = report.allocations.index_get(0).lowering
+    if plan == ModalLowering.KeepHeapArena {
+        let pointer = try lil_allocation(b, value, lil_void())
+        return lil_load(b, try lil_gep_field(b, pointer.ir, value.ty, field))
+    }
+    let ret = try lil_c_ret(m, "bool")
+    try lil_declare(m, "keel_mem_has_scoped_arena", ret, "", "")
+    let scoped = lil_label(b)
+    let local = lil_label(b)
+    let done = lil_label(b)
+    let result = try lil_alloca(b, field.ty)
+    let ambient = lil_value(b, "bool", "call " + ret + " @keel_mem_has_scoped_arena()")
+    try lil_branch(b, ambient, scoped, local)
+    lil_block(b, scoped)
+    let pointer = try lil_allocation(b, value, lil_void())
+    let from_arena = try lil_load(b, try lil_gep_field(b, pointer.ir, value.ty, field))
+    try lil_store(b, result, from_arena)
+    lil_jump(b, done)
+    lil_block(b, local)
+    let from_local = if plan == ModalLowering.ScalarizeToSsa { try lil_extract(b, value, field.ty, field.path) }
+        else {
+            let slot = try lil_alloca(b, value.ty)
+            try lil_store(b, slot, value)
+            try lil_load(b, try lil_gep_field(b, slot.ptr, value.ty, field))
+        }
+    try lil_store(b, result, from_local)
+    lil_jump(b, done)
+    lil_block(b, done)
+    return lil_load(b, result)
 }
 
 fn lil_arena_alloc(b: LilBody, ty: String, manager: LilValue, size: LilValue, alignment: i64) -> Result[LilValue, String] {
@@ -2140,6 +2312,9 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
     if head == "un" { return lil_unary(b, at) }
     if head == "bin" || head == "intop" {
         let op = try lil_word(m, at, 0)
+        if head == "bin" && op == "|" {
+            if let Some(rotated) = try lil_rotate_idiom(b, at) { return Ok(rotated) }
+        }
         let a = try lil_operand(b, at, 1)
         if lil_dead(b) { return Ok(lil_void()) }
         if op == "&&" || op == "||" { return lil_logic(b, at, op, a) }
@@ -2158,7 +2333,12 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
     if head == "struct" || head == "struct_spread" { return lil_struct_literal(b, at, head == "struct_spread") }
     if head == "enum" { return lil_enum_literal(b, at) }
     if head == "field" {
-        let base = try lil_operand(b, at, 0)
+        let operand = try lil_required(m, at, 0)
+        let source = lil_head(m, operand)
+        if m.options.optimized && m.options.target.kind == 1 && (source == "new" || source == "NEW") {
+            return lil_modal_field(b, at, operand)
+        }
+        let base = try lil_expr(b, operand)
         let ref = str_starts_with(base.ty, "ref:")
         let ty = if ref { lil_inner(base.ty) } else { base.ty }
         let field = try lil_field(b, ty, try lil_word(m, at, 1), try lil_nat(try lil_word(m, at, 2)))
@@ -2204,15 +2384,14 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
             try lil_store(b, copy, base)
             copy
         }
-        let index = try lil_operand(b, at, 1)
-        let place = try lil_array_place(b, slot, index)
+        let place = try lil_array_place(b, slot, source, try lil_required(m, at, 1))
         if head == "ARRAY_GET" { return lil_load(b, place) }
         try lil_store(b, place, try lil_operand(b, at, 2))
         return lil_load(b, slot)
     }
     if head == "SLICE_LEN" || head == "slice_len" { return lil_slice_length(b, try lil_operand(b, at, 0)) }
     if head == "SLICE_BYTE" || head == "slice_byte" || head == "SLICE_INDEX" || head == "slice_index" {
-        return lil_load(b, try lil_slice_place(b, try lil_operand(b, at, 0), try lil_operand(b, at, 1)))
+        return lil_load(b, try lil_slice_access(b, at))
     }
     if head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_STORE" {
         return lil_raw_memory(b, at, head)
@@ -2592,30 +2771,168 @@ fn lil_if_statement(b: LilBody, at: i64, stop: i64, inline: bool) -> Result[i64,
     return Ok(next)
 }
 
-fn lil_while(b: LilBody, at: i64, stop: i64, inline: bool) -> Result[i64, String] {
+fn lil_var_name(m: LilLowerer, at: i64) -> String {
+    if at < 0 || !m.nodes.index_get(at).form || lil_head(m, at) != "var" { return "" }
+    return lil_word(m, at, 0) catch { "" }
+}
+
+fn lil_loop_index(b: LilBody, source: i64, index: i64, array_size: i64) -> Option[LilValue] {
+    let bounds = b.bounds ?? { return None }
+    if index < bounds.first || index >= bounds.end || (bounds.bump >= 0 && index >= bounds.bump) { return None }
+    let counter = lil_local(b, lil_var_name(b.module, index)) catch { return None }
+    if counter.ptr != bounds.counter.ptr { return None }
+    if array_size >= 0 {
+        if bounds.array_limit >= 0 && bounds.array_limit <= array_size { return Some(bounds.index) }
+    } else if bounds.slice_slot != "" {
+        let slice = lil_local(b, lil_var_name(b.module, source)) catch { return None }
+        if slice.ptr == bounds.slice_slot { return Some(bounds.index) }
+    }
+    return None
+}
+
+fn lil_loop_address_taken(b: LilBody, name: String) -> bool {
+    let m = b.module
+    for at in b.function_start..b.function_end {
+        if !m.nodes.index_get(at).form { continue }
+        let head = lil_head(m, at)
+        if head != "un" && head != "call" { continue }
+        let op = lil_word(m, at, 0) catch { continue }
+        if lil_var_name(m, lil_arg(m, at, 1)) != name { continue }
+        if head == "un" {
+            if op == "&" || op == "&mut" { return true }
+        } else if let Some(f) = m.symbols.get(op) {
+            if f.borrowed { return true }
+        }
+    }
+    return false
+}
+
+fn lil_loop_writes(m: LilLowerer, first: i64, end: i64, name: String, allowed: i64) -> bool {
+    if name == "" { return false }
+    for at in first..end {
+        if at == allowed || !m.nodes.index_get(at).form { continue }
+        let head = lil_head(m, at)
+        if (head == "LET" || head == "let") && (lil_word(m, at, 0) catch { "" }) == name { return true }
+        let target = if head == "SET" || head == "set" { lil_arg(m, at, 0) }
+            else if head == "UPDATE" || head == "update" { lil_arg(m, at, 1) }
+            else { -1 }
+        if lil_var_name(m, target) == name { return true }
+        // Deferred bodies can run after the induction update.
+        if allowed >= 0 && (head == "DEFER" || head == "defer") { return true }
+    }
+    return false
+}
+
+fn lil_loop_let(m: LilLowerer, first: i64, end: i64, name: String) -> i64 {
+    let mut found = -1
+    let mut at = first
+    while at < end {
+        let head = lil_head(m, at)
+        if head == "LET" || head == "let" {
+            if (lil_word(m, at, 0) catch { "" }) == name { found = lil_arg(m, at, 2) }
+        }
+        at = lil_next(m, at)
+    }
+    return found
+}
+
+fn lil_loop_bounds(b: LilBody, at: i64, lets: i64, limit: i64, name: String,
+                   mut bounds: LilLoopBounds) -> Option[LilLoopBounds] {
+    let m = b.module
+    if name == "_" || b.function_start < 0 || limit < 0 { return None }
+    let mut length = limit
+    let length_name = lil_var_name(m, limit)
+    if length_name != "" {
+        length = lil_loop_let(m, lets, at, length_name)
+        if length < 0 || lil_loop_address_taken(b, length_name) ||
+           lil_loop_writes(m, length, at, length_name, -1) ||
+           (bounds.bump >= 0 && lil_loop_writes(m, bounds.first, bounds.end, length_name, -1)) { return None }
+    }
+    let head = lil_head(m, length)
+    if head == "SLICE_LEN" || head == "slice_len" {
+        let name = lil_var_name(m, lil_arg(m, length, 0))
+        if name == "" { return None }
+        let slice = lil_local(b, name) catch { return None }
+        if !str_starts_with(slice.ty, "slice:") && !str_starts_with(slice.ty, "slice_mut:") { return None }
+        if lil_loop_address_taken(b, name) || lil_loop_writes(m, bounds.first, bounds.end, name, -1) { return None }
+        if length_name != "" && lil_loop_writes(m, length, at, name, -1) { return None }
+        bounds.slice_slot = slice.ptr
+    } else {
+        bounds.array_limit = lil_literal_i64(m, length) ?? { return None }
+        if bounds.array_limit < 0 { return None }
+    }
+    if lil_loop_address_taken(b, name) ||
+       lil_loop_writes(m, bounds.first, bounds.end, name, bounds.bump) { return None }
+    return Some(bounds)
+}
+
+fn lil_while_bounds(b: LilBody, at: i64, lets: i64, first: i64, end: i64) -> Option[LilLoopBounds] {
+    let m = b.module
+    let guard = lil_arg(m, at, 0)
+    if guard < 0 || lil_head(m, guard) != "bin" || (lil_word(m, guard, 0) catch { "" }) != "<" { return None }
+    let name = lil_var_name(m, lil_arg(m, guard, 1))
+    if name == "" { return None }
+    let counter = lil_local(b, name) catch { return None }
+    if counter.ty != "i64" { return None }
+    let init = lil_loop_let(m, lets, at, name)
+    if init < 0 || lil_literal_i64(m, init) != Some(0) || lil_loop_writes(m, init, at, name, -1) { return None }
+    let mut tail = -1
+    let mut cursor = first
+    while cursor < end {
+        if !str_starts_with(lil_head(m, cursor), "@") { tail = cursor }
+        cursor = lil_next(m, cursor)
+    }
+    if tail < 0 { return None }
+    let key = lil_head(m, tail)
+    if key == "UPDATE" || key == "update" {
+        let rhs = lil_arg(m, tail, 2)
+        if (lil_word(m, tail, 0) catch { "" }) != "+=" || lil_var_name(m, lil_arg(m, tail, 1)) != name ||
+           rhs < 0 || lil_literal_i64(m, rhs) != Some(1) { return None }
+    } else if key == "SET" || key == "set" {
+        let rhs = lil_arg(m, tail, 1)
+        if lil_var_name(m, lil_arg(m, tail, 0)) != name || rhs < 0 ||
+           lil_head(m, rhs) != "bin" || (lil_word(m, rhs, 0) catch { "" }) != "+" ||
+           lil_var_name(m, lil_arg(m, rhs, 1)) != name { return None }
+        let step = lil_arg(m, rhs, 2)
+        if step < 0 || lil_literal_i64(m, step) != Some(1) { return None }
+    } else { return None }
+    return lil_loop_bounds(b, at, lets, lil_arg(m, guard, 2), name,
+        LilLoopBounds { counter: counter, index: lil_void(), first: first, end: end,
+            slice_slot: "", array_limit: -1, bump: tail })
+}
+
+fn lil_while(b: LilBody, at: i64, stop: i64, inline: bool, lets: i64) -> Result[i64, String] {
     let m = b.module
     let after = lil_next(m, at)
     let block = if inline { try lil_required(m, at, 1) } else { after }
     let end = if inline { lil_next(m, block) } else { try lil_seek(m, block, stop, "ENDWHILE", false) }
     let next = if inline { after } else { lil_next(m, end) }
+    let first = if inline { block + 2 } else { block }
+    let proof = lil_while_bounds(b, at, lets, first, end)
     let head = lil_label(b)
     let body = lil_label(b)
     let exit = lil_label(b)
     lil_jump(b, head)
     lil_block(b, head)
-    let cond = try lil_operand(b, at, 0)
+    let mut body_lowering = b
+    let cond = if let Some(bounds) = proof {
+        let mut proven = bounds
+        proven.index = try lil_load(b, bounds.counter)
+        body_lowering.bounds = Some(proven)
+        try lil_compare(b, "slt", proven.index, try lil_operand(b, try lil_required(m, at, 0), 2))
+    } else { try lil_operand(b, at, 0) }
     if lil_dead(b) { return Ok(next) }
     try lil_branch(b, cond, body, exit)
     lil_block(b, body)
     b.loops.push(LilLoop { next: head, exit: exit, cleanups: b.cleanups.len() })
     defer { let _loop = b.loops.pop() }
-    try lil_scoped(b, if inline { block + 2 } else { block }, end)
+    try lil_scoped(body_lowering, first, end)
     lil_jump(b, head)
     lil_block(b, exit)
     return Ok(next)
 }
 
-fn lil_for(b: LilBody, at: i64, stop: i64, inline: bool) -> Result[i64, String] {
+fn lil_for(b: LilBody, at: i64, stop: i64, inline: bool, lets: i64) -> Result[i64, String] {
     let m = b.module
     let name = try lil_word(m, at, 0)
     let initial = try lil_operand(b, at, 1)
@@ -2638,28 +2955,44 @@ fn lil_for(b: LilBody, at: i64, stop: i64, inline: bool) -> Result[i64, String] 
     lil_jump(b, head)
     lil_block(b, head)
     let i = try lil_load(b, counter)
+    let first = if inline { block + 2 } else { block }
+    let proof: Option[LilLoopBounds] = if !inclusive && initial.ir == "0" {
+        lil_loop_bounds(b, at, lets, try lil_required(m, at, 2), name,
+            LilLoopBounds { counter: counter, index: i, first: first, end: end, slice_slot: "", array_limit: -1 })
+    } else { None }
     try lil_branch(b, try lil_compare(b, if inclusive { "sle" } else { "slt" }, i, limit), body, exit)
     lil_block(b, body)
     b.loops.push(LilLoop { next: bump, exit: exit, cleanups: b.cleanups.len() })
     defer { let _loop = b.loops.pop() }
-    try lil_scoped(b, if inline { block + 2 } else { block }, end)
+    let mut body_lowering = b
+    if proof.is_some() { body_lowering.bounds = proof }
+    try lil_scoped(body_lowering, first, end)
     lil_jump(b, bump)
     lil_block(b, bump)
     // Avoid overflowing at the inclusive upper endpoint.
-    let current = try lil_load(b, counter)
-    let increment = lil_label(b)
-    try lil_branch(b, try lil_compare(b, "slt", current, limit), increment, exit)
-    lil_block(b, increment)
+    let current = if proof.is_some() { i } else {
+        let current = try lil_load(b, counter)
+        let increment = lil_label(b)
+        try lil_branch(b, try lil_compare(b, "slt", current, limit), increment, exit)
+        lil_block(b, increment)
+        current
+    }
     try lil_store(b, counter, lil_value(b, "i64", "add nsw i64 " + current.ir + ", 1"))
     lil_jump(b, head)
     lil_block(b, exit)
     return Ok(next)
 }
 
-fn lil_statement(b: LilBody, at: i64, stop: i64) -> Result[i64, String] {
+fn lil_statement(b: LilBody, at: i64, stop: i64, lets: i64) -> Result[i64, String] {
     let m = b.module
     let key = lil_head(m, at)
     let next = lil_next(m, at)
+    if let Some(bounds) = b.bounds {
+        if bounds.bump == at {
+            try lil_store(b, bounds.counter, lil_value(b, "i64", "add nsw i64 " + bounds.index.ir + ", 1"))
+            return Ok(next)
+        }
+    }
     if key == "LET" || key == "let" {
         let name = try lil_word(m, at, 0)
         let ty = try lil_type_arg(m, at, 1)
@@ -2680,8 +3013,9 @@ fn lil_statement(b: LilBody, at: i64, stop: i64) -> Result[i64, String] {
             try lil_store(b, place, value)
         }
     } else if key == "ARRAY_SET" {
-        let base = try lil_place(b, try lil_required(m, at, 0))
-        let slot = try lil_array_place(b, base, try lil_operand(b, at, 1))
+        let source = try lil_required(m, at, 0)
+        let base = try lil_place(b, source)
+        let slot = try lil_array_place(b, base, source, try lil_required(m, at, 1))
         try lil_store(b, slot, try lil_operand(b, at, 2))
     } else if key == "RET" || key == "ret" {
         let result = if lil_arg(m, at, 0) < 0 { lil_void() } else { try lil_operand(b, at, 0) }
@@ -2697,8 +3031,8 @@ fn lil_statement(b: LilBody, at: i64, stop: i64) -> Result[i64, String] {
     } else if key == "EXPR" || key == "expr" {
         let _value = try lil_operand(b, at, 0)
     } else if key == "IF" || key == "if" { return lil_if_statement(b, at, stop, key == "if") }
-    else if key == "WHILE" || key == "while" { return lil_while(b, at, stop, key == "while") }
-    else if key == "FOR" || key == "for" { return lil_for(b, at, stop, key == "for") }
+    else if key == "WHILE" || key == "while" { return lil_while(b, at, stop, key == "while", lets) }
+    else if key == "FOR" || key == "for" { return lil_for(b, at, stop, key == "for", lets) }
     else if key == "MATCH" { return lil_match_statement(b, at, stop) }
     else if key == "match" { let _value = try lil_match_expr(b, at) }
     else if key == "BREAK" || key == "break" || key == "CONTINUE" || key == "continue" {
@@ -2734,10 +3068,13 @@ fn lil_statement(b: LilBody, at: i64, stop: i64) -> Result[i64, String] {
 fn lil_statements(b: LilBody, start: i64, stop: i64) -> Result[LilBlock, String] {
     let m = b.module
     let mut at = start
+    let mut lets = start
     while at < stop && !lil_dead(b) {
-        if lil_head(m, at) == "tail" { return Ok(LilBlock { next: at, end: "tail" }) }
+        let head = lil_head(m, at)
+        if head == "tail" { return Ok(LilBlock { next: at, end: "tail" }) }
         let line = m.nodes.index_get(at).line
-        at = lil_statement(b, at, stop) catch message { return Err("KIR line " + i64_text(line) + ": " + message) }
+        at = lil_statement(b, at, stop, lets) catch message { return Err("KIR line " + i64_text(line) + ": " + message) }
+        if head != "LET" && head != "let" && !str_starts_with(head, "@") { lets = at }
     }
     return Ok(LilBlock { next: at, end: "" })
 }
@@ -2916,6 +3253,7 @@ fn lil_register_attribute(m: LilLowerer, at: i64) -> Result[void, String] {
         else if attr == "borrow_mut_self" { info.borrowed = true }
         else if attr == "inlinehint" || attr == "alwaysinline" || attr == "noinline" || attr == "cold" || attr == "hot" {
             info.attrs = info.attrs + " " + attr
+            if attr == "cold" || attr == "hot" { info.temperature = attr }
         } else if attr == "no_suspend" {
             info.attrs = info.attrs + " \"keel.no_suspend\""
         } else if attr == "may_suspend" {
@@ -3087,7 +3425,7 @@ fn lil_vtable(m: LilLowerer, at: i64) -> Result[void, String] {
     return Ok(void)
 }
 
-fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column: i64) -> Result[void, String] {
+fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, column: i64) -> Result[void, String] {
     let name = try lil_word(m, f.header, 0)
     if f.foreign {
         if name == "keel_str_byte_len" {
@@ -3118,13 +3456,14 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
     let locals = Vec[LilBinding].new()
     let loops = Vec[LilLoop].new()
     let cleanups = Vec[LilCleanup].new()
-    let out = buf_new()
-    let allocas = buf_new()
+    let out = s1_emit_reuse_native(m.emit_scratch.index_get(0), 65536)
+    let allocas = s1_emit_reuse_native(m.emit_scratch.index_get(1), 65536)
+    m.emit_scratch.index_set(0, out)
+    m.emit_scratch.index_set(1, allocas)
     defer state.destroy()
     defer locals.destroy()
     defer loops.destroy()
     defer cleanups.destroy()
-    defer { unsafe { keel_buf_free(out); keel_buf_free(allocas) } }
     let arrays = Vec[LilArraySlot].new()
     defer arrays.destroy()
     let scratch = Vec[String].new()
@@ -3139,7 +3478,7 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
     state.push(column)
     state.push(file)
     let b = LilBody { module: m, out: out, allocas: allocas, locals: locals, loops: loops,
-                      cleanups: cleanups, state: state, ty: f.ty, scope: scope, function_end: f.stop,
+                      cleanups: cleanups, state: state, ty: f.ty, scope: scope, function_start: lil_next(m, f.header), function_end: f.stop,
                       compact_result: f.compact_result, array_slots: if reusable { Some(arrays) } else { None },
                       text_scratch: if reusable { Some(scratch) } else { None } }
     let attach = if scope < 0 { "" } else { " !dbg !" + i64_text(scope) }
@@ -3184,8 +3523,8 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
     for slot in arrays {
         lil_line(m.functions, "  " + slot.ptr + " = alloca [" + i64_text(slot.size) + " x i8], align " + i64_text(slot.align))
     }
-    buf_push_str(m.functions, buf_as_str(allocas))
-    buf_push_str(m.functions, buf_as_str(out))
+    s1_emit_append_native(m.functions, allocas)
+    s1_emit_append_native(m.functions, out)
     lil_line(m.functions, "}\n")
     if f.export_name != "" { try lil_export(m, f) }
     if f.host_entry != "" {
@@ -3229,6 +3568,8 @@ fn lil_entry(m: LilLowerer, file: i64, line: i64) -> Result[void, String] {
     return Ok(void)
 }
 
+struct LilFunctionLocation { name: String, file: i64, line: i64, column: i64 }
+
 fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
     let target = m.options.target
     let text = if target.kind == 2 { "{ ptr, i32, ptr, i32, i32, [4 x i8], [0 x i64] }" }
@@ -3242,6 +3583,13 @@ fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
     lil_abi_metadata(m)
     lil_memory_metadata(m)
     try lil_register(m)
+    let order_by_temperature = target.kind == 1 && m.options.optimized
+    let layout = Vec[Vec[LilFunctionLocation]].new()
+    for _rank in 0..3 { layout.push(Vec[LilFunctionLocation].new()) }
+    defer {
+        for band in layout { band.destroy() }
+        layout.destroy()
+    }
     let mut at = 0
     let mut file = 0
     let mut line = 1
@@ -3281,10 +3629,23 @@ fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
                 main_file = file
                 main_line = line
             }
-            lil_emit_function(m, f, file, line, column) catch message { return Err("in " + name + ": " + message) }
+            if order_by_temperature && key == "FN" {
+                layout.index_get(compiler_layout_rank(f.temperature)).push(
+                    LilFunctionLocation { name: name, file: file, line: line, column: column })
+            } else {
+                lil_emit_function(m, f, file, line, column) catch message { return Err("in " + name + ": " + message) }
+            }
             if f.stop >= 0 { next = lil_next(m, f.stop) }
         }
         at = next
+    }
+    for band in layout {
+        for item in band {
+            let f = m.symbols.get(item.name) ?? { return Err("missing function " + item.name) }
+            lil_emit_function(m, f, item.file, item.line, item.column) catch message {
+                return Err("in " + item.name + ": " + message)
+            }
+        }
     }
     if m.options.entry { try lil_entry(m, main_file, main_line) }
     return Ok(void)
@@ -3331,6 +3692,13 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     let globals = buf_new()
     let functions = buf_new()
     let metadata = buf_new()
+    let emit_scratch = Vec[i64].new()
+    emit_scratch.push(buf_new())
+    emit_scratch.push(buf_new())
+    defer {
+        for buffer in emit_scratch { unsafe { keel_buf_free(buffer) } }
+        emit_scratch.destroy()
+    }
     defer symbols.destroy()
     defer types.destroy()
     defer declarations.destroy()
@@ -3348,6 +3716,7 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     defer { unsafe { keel_buf_free(globals); keel_buf_free(functions); keel_buf_free(metadata) } }
     let m = LilLowerer { options: options, nodes: nodes, symbols: symbols, types: types,
         declarations: declarations, literals: literals, globals: globals, functions: functions, metadata: metadata,
+        emit_scratch: emit_scratch,
         sequence: sequence, files: files, field_alignments: field_alignments, source_files: source_files,
         vtables: vtables, context_ids: context_ids, stack_slots: stack_slots, memory_metadata: memory_metadata,
         shard: shard, shared: shared,
@@ -3365,7 +3734,12 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     }
     try lil_emit_module(m)
     if let Some(module) = parsed { try lil_type_metadata(m, module) }
-    return Ok(buf_as_str(m.globals) + "\n" + buf_as_str(m.functions) + "\n" + buf_as_str(m.metadata))
+    buf_push_byte(globals, 10)
+    s1_emit_append_native(globals, functions)
+    buf_push_byte(globals, 10)
+    s1_emit_append_native(globals, metadata)
+    let address = unsafe { keel_buf_take_text_value(globals) }
+    return Ok(unsafe { ptr_load[String](address, 0) })
 }
 
 // The adapter owns nodes and may reuse them across targets.
@@ -4833,14 +5207,62 @@ pub fn lil_find_wasm_archive(roots: LilRoots, name: String) -> String {
     return ""
 }
 
+pub fn lil_bundled_sysroot(roots: LilRoots, subdir: String) -> String {
+    let env_root = unsafe { keel_env_get("KOVA_SYSROOT_DIR") }
+    if env_root != "" {
+        let direct = path_join(env_root, subdir)
+        if lil_dir_exists(direct) { return direct }
+        if lil_dir_exists(env_root) { return env_root }
+    }
+    let exe = lil_executable_dir(roots)
+    if exe != "" {
+        let sdk_sysroot = path_join(path_join(path_dirname(exe), "lib"), path_join("sysroot", subdir))
+        if lil_dir_exists(sdk_sysroot) { return sdk_sysroot }
+        let sibling_sysroot = path_join(path_join(exe, "sysroot"), subdir)
+        if lil_dir_exists(sibling_sysroot) { return sibling_sysroot }
+    }
+    if roots.runtime != "" {
+        let build_sysroot = path_join(path_join(path_dirname(lil_normal_path(roots.runtime)), "sysroot"), subdir)
+        if lil_dir_exists(build_sysroot) { return build_sysroot }
+    }
+    return ""
+}
+
+fn lil_has_dynamic_ffi_inputs(libraries: String) -> bool {
+    let lines = split_vec(libraries, "\n")
+    defer lines.destroy()
+    for line in lines {
+        if contains(line, ".so") || str_starts_with(line, "-l") || contains(line, "--dynamic-linker") {
+            return true
+        }
+    }
+    return false
+}
+
+fn lil_resolve_linux_static_sysroot(options: LilBackendOptions, target: LilTarget, roots: LilRoots, shared: bool) -> String {
+    let mode = (context.get(LIL_LIBC_MODE) ?? "")
+    if shared || mode == "gnu" || mode == "system" { return "" }
+    let explicit_env = unsafe { keel_env_get("KOVA_STATIC_TOOLCHAIN_SYSROOT") }
+    if explicit_env != "" && lil_file_exists(path_join(explicit_env, "libc.a")) { return explicit_env }
+    if mode != "musl" && lil_has_dynamic_ffi_inputs(options.libraries) { return "" }
+    let subdir = "linux-" + lil_linux_arch(target) + "-musl"
+    let bundled = lil_bundled_sysroot(roots, subdir)
+    if bundled != "" && lil_file_exists(path_join(bundled, "libc.a")) { return bundled }
+    return ""
+}
+
 fn lil_sdk_root(roots: LilRoots) -> String {
-    if lil_dir_exists(roots.sdk) { return roots.sdk }
-    let env = unsafe { keel_env_get("SDKROOT") }
-    if lil_dir_exists(env) { return env }
-    let clt = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
-    if lil_dir_exists(clt) { return clt }
-    let xcode = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
-    if lil_dir_exists(xcode) { return xcode }
+    if unsafe { keel_env_get("KOVA_FORCE_BUNDLED_SYSROOT") } != "1" {
+        if lil_dir_exists(roots.sdk) { return roots.sdk }
+        let env = unsafe { keel_env_get("SDKROOT") }
+        if lil_dir_exists(env) { return env }
+        let clt = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+        if lil_dir_exists(clt) { return clt }
+        let xcode = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+        if lil_dir_exists(xcode) { return xcode }
+    }
+    let bundled = lil_bundled_sysroot(roots, "macos-aarch64")
+    if bundled != "" { return bundled }
     return ""
 }
 
@@ -4884,6 +5306,8 @@ pub struct LilHooks {
     pub release_sidecar: Option[fn(String) -> Result[void, String]] = None,
 }
 
+pub const LIL_LIBC_MODE: Key[String] = Key[String] {}
+
 pub struct LilBackendOptions {
     pub target: String = "",
     pub opt_level: i64 = 0,
@@ -4898,6 +5322,8 @@ pub struct LilBackendOptions {
     pub libraries: String = "",
     pub global_cache_dir: String = "",
     pub require_materialization: bool = false,
+    pub release_cgus: bool = false,
+    pub macho_hotpatch: bool = false,
 }
 
 pub struct LilCacheConfig {
@@ -4915,6 +5341,7 @@ pub struct LilLinkAction {
     pub objects: Vec[String],
     pub args: Vec[String],
     pub discard_object_paths: bool,
+    pub macho_hotpatch: bool = false,
 }
 
 pub struct LilCacheServices {
@@ -4923,7 +5350,7 @@ pub struct LilCacheServices {
     pub lookup: fn(String, String, bool) -> Option[String],
     pub lock: fn(String, String) -> Result[i64, String],
     pub unlock: fn(i64),
-    pub publish: fn(String, String, String, String) -> Result[String, String],
+    pub publish: fn(String, String, String, String, bool) -> Result[String, String],
     pub manifest_key: fn(String, i64, bool, String) -> String,
     pub manifest_lookup: fn(String, String, i64, bool) -> Option[Vec[String]],
     pub manifest_store: fn(String, String, Vec[String]) -> Result[void, String],
@@ -5167,6 +5594,10 @@ fn lil_prepare(backend: LilBackend, parsed: LkpModule, kir: String, options: Lil
     defer lil_tick(backend, 1, start)
     let ll = try lil_lower_source(parsed, kir, options, shared)
     if let Some(transform) = backend.hooks.transform { return transform(parsed, options, ll) }
+    return lil_transform_coroutines(parsed, options, ll)
+}
+
+fn lil_transform_coroutines(parsed: LkpModule, options: LilLowerOptions, ll: String) -> Result[String, String] {
     let mode = unsafe { keel_env_get("KEEL_CORO_MODE") }
     let legacy_spawn = lis_coro_mode_enables_stackless(mode, if options.optimized { 2 } else { 0 }, false)
     let mut has_contract = false
@@ -5185,14 +5616,19 @@ fn lil_prepare(backend: LilBackend, parsed: LkpModule, kir: String, options: Lil
     }, None)
 }
 
-fn lil_arguments(args: Vec[String], storage: Vec[Bytes]) -> Result[Bytes, String] {
+fn lil_arguments(args: Vec[String], storage: Vec[Bytes], mut scratch: ScratchArena) -> Result[Bytes, String] {
     let table = try lil_bytes(args.len() * sizeof[usize]())
     storage.push(table)
     let address = lil_bytes_addr(table)
     let mut i = 0
     for arg in args {
         if arg == "" { return Err("empty linker argument") }
-        let pointer = try lil_cstring(arg, storage, false)
+        let length = str_len(arg)
+        for offset in 0..length {
+            if str_at(arg, offset) == 0 { return Err("embedded NUL in LLVM bridge argument") }
+        }
+        let staged = scratch.append_c_string(arg) catch { return Err("cannot write LLVM bridge argument") }
+        let pointer = if let Some(address) = staged { address } else { try lil_cstring(arg, storage, false) }
         unsafe { ptr_store[usize](address, i, builtin.addr(pointer)) }
         i += 1
     }
@@ -5201,7 +5637,9 @@ fn lil_arguments(args: Vec[String], storage: Vec[Bytes]) -> Result[Bytes, String
 
 fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
     let out = try lil_cstring(output, storage, false)
-    let table = try lil_arguments(args, storage)
+    let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate linker argument storage") }
+    defer scratch.destroy()
+    let table = try lil_arguments(args, storage, scratch)
     let target = LilBridgeTarget { kind: cgu.target.kind, triple: try lil_cstring(cgu.target.triple, storage, false) }
     let options = LilBridgeLinkOptions { target: target, kind: kind, output: out,
         arguments: unsafe { ptr.from_addr[*mut usize](builtin.addr(table.as_mut_ptr())) },
@@ -5219,12 +5657,22 @@ fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: Vec[String], st
 
 fn lil_archive(cgu: LilCgu, output: String, args: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
     let out = try lil_cstring(output, storage, false)
-    let table = try lil_arguments(args, storage)
+    let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate archive argument storage") }
+    defer scratch.destroy()
+    let table = try lil_arguments(args, storage, scratch)
     let status = unsafe {
         keel_llvm_bridge_write_archive(out, ptr.from_addr[*mut usize](builtin.addr(table.as_mut_ptr())),
                                       builtin.lossy_to[usize](args.len()), cgu.error.as_mut_ptr())
     }
     return lil_bridge_check(status, cgu.error, "write LLVM archive")
+}
+
+pub fn host_prelink_elf(target: String, output: String, args: Vec[String]) -> Result[void, String] {
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(LilBackendOptions { target: target }, true, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    return lil_bridge_link(cgu, 1, output, args, storage)
 }
 
 fn lil_append_inputs(args: Vec[String], libraries: String, format: String) {
@@ -5240,7 +5688,7 @@ fn lil_append_inputs(args: Vec[String], libraries: String, format: String) {
     }
 }
 
-fn lil_linux_arch(target: LilTarget) -> String {
+pub fn lil_linux_arch(target: LilTarget) -> String {
     return if str_starts_with(target.triple, "aarch64") { "aarch64" } else { "x86_64" }
 }
 
@@ -5363,41 +5811,74 @@ fn lil_append_windows_libraries(args: Vec[String]) {
 fn lil_append_windows_link_flags(args: Vec[String]) {
     args.push("/OPT:REF")
     args.push("/Brepro")
-    let search = split_vec(unsafe { keel_env_get("LIB") }, ";")
-    defer search.destroy()
-    for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
+    if unsafe { keel_env_get("KOVA_FORCE_BUNDLED_SYSROOT") } != "1" {
+        let search = split_vec(unsafe { keel_env_get("LIB") }, ";")
+        defer search.destroy()
+        for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
+    }
 }
 
-fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
+pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
                      roots: LilRoots, shared: bool, output: String) -> Result[void, String] {
     let format = unsafe { keel_rt_host_os() }
     let compact = !shared && options.opt_level > 0 && !options.release_symbols &&
                   unsafe { keel_env_get("KEEL_CRASH_OUT") } == "" &&
                   unsafe { keel_env_get("KEEL_BENCH_BUILD") } != "1"
     let libs = try lil_find_native_runtime_libs(roots, compact)
+    let static_sysroot = if format == "linux" && !shared {
+        lil_resolve_linux_static_sysroot(options, target, roots, shared)
+    } else { "" }
+    if format == "linux" && !shared && (context.get(LIL_LIBC_MODE) ?? "") == "musl" && static_sysroot == "" {
+        return Err("musl link requested but no musl sysroot was found")
+    }
     if format == "macos" || format == "darwin" {
         let sdk = lil_sdk_root(roots)
         if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
         args.push("-dead_strip")
+        if options.macho_hotpatch { args.push("-no_deduplicate") }
+        if options.self_link && !shared { args.push("-stack_size"); args.push("0x800000") }
         if shared { args.push("-install_name"); args.push("@rpath/" + path_basename(output)) }
     } else if format == "windows" {
         if !shared { args.push("/subsystem:console") }
         // Leave room for the nested parser frames in unoptimized self-links.
         if options.self_link && !shared { args.push("/STACK:16777216") }
         lil_append_windows_link_flags(args)
+        if options.opt_level > 0 { args.push("/OPT:ICF") }
+        let bundled_win = lil_bundled_sysroot(roots, "windows-x86_64")
+        if bundled_win != "" { args.push("/libpath:" + bundled_win) }
     } else if format == "linux" {
-        if !shared {
-            args.push("-pie")
+        if static_sysroot != "" {
+            let rcrt = path_join(static_sysroot, "rcrt1.o")
+            let static_pie = !options.self_link && lil_file_exists(rcrt)
+            if static_pie {
+                args.push("-static")
+                args.push("-pie")
+            } else {
+                args.push("-Bstatic")
+            }
+            args.push("--no-dynamic-linker")
             args.push("--eh-frame-hdr")
-            args.push("-dynamic-linker")
-            args.push(lil_linux_loader(target))
-            let crt = lil_linux_library(target, roots, "Scrt1.o")
-            if crt != "" { args.push(crt) }
+            args.push("--gc-sections")
+            args.push("-z")
+            args.push("stack-size=8388608")
+            if options.release_symbols { args.push("--build-id=sha1") }
+            let start_crt = if static_pie { rcrt } else { path_join(static_sysroot, "crt1.o") }
+            args.push(start_crt)
+            args.push(path_join(static_sysroot, "crti.o"))
+        } else {
+            if !shared {
+                args.push("-pie")
+                args.push("--eh-frame-hdr")
+                args.push("-dynamic-linker")
+                args.push(lil_linux_loader(target))
+                let crt = lil_linux_library(target, roots, "Scrt1.o")
+                if crt != "" { args.push(crt) }
+            }
+            args.push("--gc-sections")
+            if options.release_symbols { args.push("--build-id=sha1") }
+            let crti = lil_linux_library(target, roots, "crti.o")
+            if crti != "" { args.push(crti) }
         }
-        args.push("--gc-sections")
-        if options.release_symbols { args.push("--build-id=sha1") }
-        let crti = lil_linux_library(target, roots, "crti.o")
-        if crti != "" { args.push(crti) }
     } else { return Err("unsupported native linker host " + format) }
     for object in objects { args.push(object) }
     if compact { args.push(libs.compact) }
@@ -5413,8 +5894,18 @@ fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBacken
     else if format == "windows" {
         lil_append_windows_libraries(args)
     } else {
-        if shared { args.push("-lpthread") }
-        lil_append_linux_libraries(args, target, roots)
+        if static_sysroot != "" {
+            args.push("-L" + static_sysroot)
+            let unwind = path_join(static_sysroot, "libunwind.a")
+            if lil_file_exists(unwind) { args.push(unwind) }
+            args.push("-lc")
+            let builtins = path_join(static_sysroot, "libcompiler_rt.a")
+            if lil_file_exists(builtins) { args.push(builtins) }
+            args.push(path_join(static_sysroot, "crtn.o"))
+        } else {
+            if shared { args.push("-lpthread") }
+            lil_append_linux_libraries(args, target, roots)
+        }
     }
     return Ok(void)
 }
@@ -5448,13 +5939,17 @@ fn lil_wasm_inputs(args: Vec[String], objects: Vec[String], options: LilBackendO
     }
     let math = lil_find_wasm_archive(roots, "libkeel_rt_math" + suffix)
     if math != "" { args.push(math) }
-    let exports = ["keel_wasm_wake", "keel_wasm_step", "keel_wasm_alloc_bytes", "keel_wasm_free_bytes"]
-    for i in 0..exports.len() {
-        args.push("--undefined=" + exports[i])
-        args.push("--export=" + exports[i])
+    let bridge_exports = unsafe { keel_env_get("KEEL_WASM_BRIDGE") } != "cli:none"
+    if bridge_exports {
+        let exports = ["keel_wasm_wake", "keel_wasm_step", "keel_wasm_alloc_bytes", "keel_wasm_free_bytes"]
+        for i in 0..exports.len() {
+            args.push("--undefined=" + exports[i])
+            args.push("--export=" + exports[i])
+        }
+        args.push("--export-if-defined=keel_wasm_register_waker")
+        args.push("--export-if-defined=keel_wasm_last_trap_kind")
+        args.push("--export-if-defined=keel_wasm_last_trap_message")
     }
-    args.push("--export-if-defined=keel_wasm_last_trap_kind")
-    args.push("--export-if-defined=keel_wasm_last_trap_message")
     return Ok(void)
 }
 
@@ -5537,6 +6032,7 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
                 let request = LilLinkAction {
                     target: cgu.target.triple, opt_level: options.opt_level, output: output,
                     global_cache_dir: options.global_cache_dir, objects: objects, args: args,
+                    macho_hotpatch: options.macho_hotpatch,
                     // Run/test delete the single temporary object before
                     // executing. Durable CGU and retained .o paths still
                     // belong to the Mach-O debug map's identity.
@@ -5553,41 +6049,54 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
 }
 
 fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, target: LilTarget) -> i64 {
-    if options.keep_object != "" || options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
-       (target.kind != 1 && options.opt_level != 0) || coro == "stackless" { return -1 }
+    if options.macho_hotpatch || options.keep_object != "" || options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
+       (target.kind != 1 && (options.opt_level != 0 || coro == "stackless")) { return -1 }
     let configured = unsafe { keel_env_get("KEEL_CGU_COUNT") }
     let requested = parse_i64(configured) ?? { return 0 }
     return if requested <= 1 { -1 } else { requested }
 }
 
-fn lil_auto_cgus(parsed: LkpModule) -> i64 {
+fn lil_can_shard_release(options: LilBackendOptions, kind: u32, target: LilTarget) -> bool {
+    return options.release_cgus && kind == 1 && (options.opt_level == 2 || options.opt_level == 3) &&
+        !options.self_link && !options.release_symbols && !options.require_materialization &&
+        options.keep_object == "" && options.split_dwarf_name == "" && !contains(target.triple, "-windows-")
+}
+
+fn lil_auto_cgus(parsed: LkpModule, release: bool) -> i64 {
     let mut definitions = 0
     for function in parsed.functions {
         if !function.is_extern { definitions += 1 }
     }
     if definitions >= 256 { return 8 }
-    if definitions >= 64 { return 4 }
+    // Keep the release cache useful for smaller builds with file-level affinity.
+    if definitions >= 64 || (release && definitions >= 16) { return 4 }
     return 1
 }
 
 fn lil_lower_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
-                   parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget) -> Result[String, String] {
+                   parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
+                   lower_coroutines: bool) -> Result[String, String] {
     let start = lil_now()
     defer lil_tick(backend, 1, start)
     let lowering = lil_lower_options(options, target, selection.defines_vtables && (kind == 1 || kind == 3))
-    return lil_run_lower(nodes, lowering, Some(parsed), Some(selection), kind == 2)
+    let ll = try lil_run_lower(nodes, lowering, Some(parsed), Some(selection), kind == 2)
+    if lower_coroutines { return lil_transform_coroutines(parsed, lowering, ll) }
+    return Ok(ll)
 }
 
 fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
                    parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
-                   object: String) -> Result[void, String] {
+                   object: String, lower_coroutines: bool) -> Result[void, String] {
     let storage = Vec[Bytes].new()
     defer lil_free_storage(storage)
-    let cgu = try lil_cgu_open(options, kind <= 2, storage)
-    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
-    return lil_emit_object(backend, cgu, options, object, storage, || {
-        return lil_lower_shard(backend, selection, nodes, parsed, options, kind, target)
-    })
+    return r1_with_llvm_cgu(
+        || { return lil_cgu_open(options, kind <= 2, storage) },
+        |cgu: LilCgu| { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } },
+        |cgu: LilCgu| {
+            return lil_emit_object(backend, cgu, options, object, storage, || {
+                return lil_lower_shard(backend, selection, nodes, parsed, options, kind, target, lower_coroutines)
+            })
+        })
 }
 
 struct LilShardWork {
@@ -5628,7 +6137,7 @@ fn lil_compile_shard(backend: LilBackend, nodes: Vec[LilKirNode], parsed: LkpMod
         }
     }
     return lil_build_shard(backend, LilShardSelection { definitions: definitions, defines_vtables: shard.defines_vtables },
-        nodes, parsed, work.options, kind, target, work.object)
+        nodes, parsed, work.options, kind, target, work.object, shard.lower_coroutines)
 }
 
 // HANDLE on Windows and pthread_t on supported Unix hosts are native words.
@@ -5752,7 +6261,7 @@ fn lil_link_shard_batch(mut backend: LilBackend, nodes: Vec[LilKirNode], parsed:
     try lil_compile_batch(backend, nodes, parsed, batch, kind, target)
     for work in batch {
         let path = if work.cached != "" { work.cached } else if let Some(access) = ops {
-            try access.publish(cache.root, work.shard.key, work.object, work.options.split_dwarf_output)
+            try access.publish(cache.root, work.shard.key, work.object, work.options.split_dwarf_output, work.options.opt_level != 0)
         } else { work.object }
         let timing = if work.cached != "" { 5 } else { 6 }
         backend.timings.index_set(timing, backend.timings.index_get(timing) + 1)
@@ -5843,14 +6352,16 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
 
     let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
+    let release = lil_can_shard_release(options, kind, cgu.target)
     let requested = lil_requested_cgus(options, kind, coro, cgu.target)
     let shardable = requested >= 0 && backend.hooks.transform.is_none()
-    let services: Option[LilCacheServices] = if shardable && options.opt_level == 0 {
+    let services: Option[LilCacheServices] = if shardable && (options.opt_level == 0 || release) {
         context.get(LIL_CACHE_SERVICES)
     } else { None }
     let mut cache = if let Some(access) = services { access.configure(options, cgu.target, kind) } else { LilCacheConfig {} }
     if cache.fingerprint != "" && options.self_link { cache.fingerprint = cache.fingerprint + "\nself-link" }
-    let dwarf = cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux"
+    let dwarf = !release && cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux" &&
+        lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
     let mut manifest = ""
     if cache.root != "" && !options.require_materialization {
         if let Some(access) = services {
@@ -5873,14 +6384,21 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     }
     defer lkp_free_module(parsed)
     lil_tick(backend, 0, parse_start)
-    let count = if requested == 0 && target_kind == 1 { lil_auto_cgus(parsed) } else { requested }
+    let count = if requested == 0 && target_kind == 1 { lil_auto_cgus(parsed, release) } else { requested }
     let coff_executable = kind == 1 && options.opt_level == 0 && contains(cgu.target.triple, "-windows-")
     let legacy_spawn = lis_coro_mode_enables_stackless(coro, options.opt_level, false)
-    if shardable && count != 1 && !lil_needs_coro_module(parsed, legacy_spawn, options.opt_level != 0) {
+    let needs_coroutines = lil_needs_coro_module(parsed, legacy_spawn, options.opt_level != 0)
+    let groups: Option[Vec[i64]] = if shardable && count != 1 && kind == 1 && target_kind == 1 &&
+        needs_coroutines && !contains(cgu.target.triple, "-windows-") {
+        lkp_coro_groups(parsed, legacy_spawn)
+    } else { None }
+    defer { if let Some(affinity) = groups { affinity.destroy() } }
+    if shardable && count != 1 && (!needs_coroutines || groups.is_some()) {
         // Self-links can afford repartitioning after a body edit in exchange
         // for balanced large functions. Other builds retain cache affinity.
         let shards = lkp_partition_cgus(parsed, count, LkpCguOptions {
-            shared_library: kind == 2, fingerprint: cache.fingerprint, balance_bodies: options.self_link,
+            shared_library: kind == 2, fingerprint: cache.fingerprint,
+            balance_bodies: options.self_link, release_nonlto: release, coro_groups: groups,
         })
         defer lkp_free_shards(shards)
         if shards.len() > 1 {
@@ -5905,7 +6423,12 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     if object == "" { return lil_backend_status(3, "cannot create LLVM object scratch directory") }
     defer {
         if scratch != "" {
-            let _file = unsafe { keel_remove_file(object) }
+            let names = Vec[String].new()
+            hps_list_names(scratch, names) catch {}
+            for name in names {
+                let _file = unsafe { keel_remove_file(scratch + "/" + name) }
+            }
+            names.destroy()
             let _dir = unsafe { keel_remove_dir(scratch) }
         }
     }
@@ -5927,6 +6450,30 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
         let write = backend.hooks.release_sidecar ?? { return lil_backend_status(4, "release sidecar adapter unavailable") }
         write(output) catch message { return lil_backend_status(4, message) }
     }
+    return lil_backend_status(0, "")
+}
+
+pub fn lil_backend_emit_native_object(backend: LilBackend, kir: String, output: String,
+    options: LilBackendOptions) -> LilBackendResult {
+    lil_reset(backend)
+    if output == "" || lil_target_kind(options.target) != 1 {
+        return lil_backend_status(1, "native object emission requires a native target and output path")
+    }
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = lil_cgu_open(options, true, storage) catch message { return lil_backend_status(3, message) }
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    let parse_start = lil_now()
+    let parsed = lkp_parse_kir(kir) catch message {
+        lil_tick(backend, 0, parse_start)
+        return lil_backend_status(2, "kir deserialize error: " + message)
+    }
+    defer lkp_free_module(parsed)
+    lil_tick(backend, 0, parse_start)
+    lil_one_cgu(backend)
+    lil_emit_object(backend, cgu, options, output, storage, || {
+        return lil_prepare(backend, parsed, kir, lil_lower_options(options, cgu.target, false), false)
+    }) catch message { return lil_backend_status(3, message) }
     return lil_backend_status(0, "")
 }
 

@@ -5,14 +5,14 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
 if [[ -n "${KEELC:-}" ]]; then
     compiler="$(command -v "$KEELC")"
-elif [[ -x "$root/build/keelc" ]]; then
-    compiler="$root/build/keelc"
-elif command -v keelc >/dev/null 2>&1; then
-    compiler="$(command -v keelc)"
-elif [[ -x "$HOME/code/keel/build/keelc" ]]; then
-    compiler="$HOME/code/keel/build/keelc"
+elif [[ -x "$root/build/kova" ]]; then
+    compiler="$root/build/kova"
+elif command -v kova >/dev/null 2>&1; then
+    compiler="$(command -v kova)"
+elif [[ -x "$HOME/code/keel/build/kova" ]]; then
+    compiler="$HOME/code/keel/build/kova"
 else
-    echo 'keelc not found; build it or set KEELC' >&2
+    echo 'kova not found; build it or set KEELC' >&2
     exit 1
 fi
 compiler="$(cd "$(dirname "$compiler")" && pwd)/$(basename "$compiler")"

@@ -5,12 +5,12 @@ ROOT=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
 
 # Resolution order: explicit KEELC override, repository build, then PATH.
 if [ -z "${KEELC:-}" ]; then
-    if [ -x "$ROOT/build/keelc" ]; then
-        KEELC="$ROOT/build/keelc"
-    elif command -v keelc >/dev/null 2>&1; then
-        KEELC=$(command -v keelc)
+    if [ -x "$ROOT/build/kova" ]; then
+        KEELC="$ROOT/build/kova"
+    elif command -v kova >/dev/null 2>&1; then
+        KEELC=$(command -v kova)
     else
-        printf 'error: keelc not found; build ./build/keelc, add it to PATH, or set KEELC\n' >&2
+        printf 'error: kova not found; build ./build/kova, add it to PATH, or set KEELC\n' >&2
         exit 1
     fi
 elif [ ! -x "$KEELC" ]; then

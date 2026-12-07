@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, field
 import hashlib
 import json
 import os
@@ -21,6 +22,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows uses msvcrt below.
+    fcntl = None
+try:
+    import msvcrt
+except ImportError:  # pragma: no cover - POSIX uses fcntl above.
+    msvcrt = None
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,6 +61,9 @@ HOST_TARGETS = {
 }
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 SAFE_SLOT_RE = re.compile(r"[0-9a-f]{64}(?:-[A-Za-z0-9_.-]+)?")
+DEFAULT_CAS_QUOTA_MIB = 2048
+DEFAULT_CAS_MIN_FREE_MIB = 512
+DEFAULT_STALE_FILE_SECONDS = 1.0
 
 
 class DevCacheError(Exception):
@@ -232,12 +245,10 @@ def slot_key(key: str, preset: str | None) -> str:
 def compiler_names(target: str | None = None) -> dict[str, str]:
     suffix = ".exe" if (target == "windows-x86_64" or (target is None and os.name == "nt")) else ""
     return {
-        "stage1": f"stage1-bin/keelc{suffix}",
-        "keelc": f"keelc{suffix}",
+        "stage1": f"stage1-bin/kova{suffix}",
         "kova": f"kova{suffix}",
-        "alias": f"keelc-stage1{suffix}",
         "rsp": "keel_backend_libs.rsp",
-        "obsd": f"keel-obsd{suffix}",
+        "obsd": f"kova-obsd{suffix}",
     }
 
 
@@ -297,7 +308,7 @@ def slot_usable(path: Path, layer: str, target: str) -> bool:
         return False
     if layer == "compiler":
         names = compiler_names(target)
-        return (path / names["keelc"]).is_file() or (path / names["stage1"]).is_file()
+        return (path / names["kova"]).is_file() or (path / names["stage1"]).is_file()
     if layer == "runtime":
         return any((path / name).is_file() for name in runtime_archive_names(target))
     if layer == "native_sdk":
@@ -366,7 +377,7 @@ def slot_records(path: Path) -> list[dict]:
 def is_executable_artifact(relative: str) -> bool:
     return PurePosixPath(relative).name in {
         "keelc", "keelc.exe", "kova", "kova.exe", "keelc-stage1",
-        "keelc-stage1.exe", "keel-obsd", "keel-obsd.exe",
+        "keelc-stage1.exe", "kova-obsd", "kova-obsd.exe",
     }
 
 
@@ -574,6 +585,543 @@ def directory_size(directory: Path) -> tuple[int, int]:
                     files += 1
     return size, files
 
+@dataclass
+class CasInventory:
+    path: Path
+    entries: list["CasEntry"] = field(default_factory=list)
+    stale_temps: list[Path] = field(default_factory=list)
+    stale_locks: list[Path] = field(default_factory=list)
+    active_leases: list[Path] = field(default_factory=list)
+    skipped: list[str] = field(default_factory=list)
+
+
+@dataclass
+class CasEntry:
+    path: Path
+    category: str
+    logical_bytes: int
+    physical_bytes: int
+    dedup_key: tuple[int, int] | None
+    last_access: float
+    action_key: str | None
+    payload_digests: set[str] = field(default_factory=set)
+    pinned: bool = False
+    pin_reason: str = ""
+
+
+def _cas_category(relative: PurePosixPath) -> str:
+    parts = relative.parts
+    top = parts[0] if parts else ""
+    stem = relative.stem
+    if top == "cas" and stem.startswith("cgu-"):
+        return "runtime_old_code"
+    if top == "cas" and stem.startswith("kir-"):
+        return "index_journal"
+    if top == "cas" and (relative.name.endswith(".dwo") or relative.name.endswith(".digests")):
+        return "prefetch_unpack"
+    if top in {"ac", "early", "link-actions-v2", "macho-hotpatch-v1"} or parts[:2] in {
+        ("frontend-v1", "entries"), ("frontend-v1", "kir"), ("frontend-v1", "bmeta"),
+    }:
+        return "index_journal"
+    if top == "p":
+        return "shared_persistent"
+    if top == "rt":
+        return "runtime_old_code"
+    if top in {"toolchain", "toolchains", "toolchain-pin", "toolchain_pin"}:
+        return "toolchain_pin"
+    if top in {"scratch", "tmp"}:
+        return "scratch"
+    if top == "bridge-workers" or relative.name.endswith(".lock"):
+        return "prefetch_unpack"
+    return "shared_persistent"
+
+
+def _cas_is_temp(relative: PurePosixPath) -> bool:
+    name = relative.name
+    if name.startswith(".keel-") or name.startswith(".tmp"):
+        return True
+    if name.endswith(".tmp") or name.endswith(".lock.tmp"):
+        return True
+    return False
+
+
+def _cas_is_lock(relative: PurePosixPath) -> bool:
+    if not relative.name.endswith(".lock"):
+        return False
+    parts = relative.parts
+    if len(parts) == 3:
+        key = parts[2].removesuffix(".lock")
+        return key[:2] == parts[1] and bool(SHA256_RE.fullmatch(key))
+    return len(parts) == 2 and parts[0] == "bridge-workers" and parts[1].endswith(".lock")
+
+
+def _cas_action_key(relative: PurePosixPath) -> str | None:
+    parts = relative.parts
+    if len(parts) == 3 and parts[0] in {"ac", "link-actions-v2", "macho-hotpatch-v1"}:
+        key = parts[2]
+        if SHA256_RE.fullmatch(key):
+            return key
+    if len(parts) == 3 and parts[0] == "cas":
+        name = parts[2]
+        if name.startswith("kir-") and name.endswith(".cgu"):
+            key = name[4:-4]
+            if SHA256_RE.fullmatch(key):
+                return key
+    if len(parts) == 4 and parts[:2] == ("frontend-v1", "entries"):
+        name = parts[3]
+        stem = name.removesuffix(".json")
+        return stem if SHA256_RE.fullmatch(stem) else None
+    return None
+
+
+def _cas_payload_digests(relative: PurePosixPath) -> set[str]:
+    parts = relative.parts
+    if len(parts) == 3 and parts[0] == "cas" and SHA256_RE.fullmatch(parts[2]):
+        return {relative.name}
+    if len(parts) == 3 and parts[0] == "cas":
+        name = parts[2]
+        key = ""
+        if name.startswith("cgu-") and name.endswith(".o"):
+            key = name[4:-2]
+        elif name.endswith(".dwo"):
+            base = name[:-4]
+            if base.startswith("cgu-"):
+                key = base[4:]
+        if SHA256_RE.fullmatch(key):
+            return {key}
+    if len(parts) == 4 and parts[:2] == ("frontend-v1", "kir"):
+        name = parts[3]
+        digest = name.removesuffix(".kir")
+        if SHA256_RE.fullmatch(digest):
+            return {digest}
+    if len(parts) == 4 and parts[:2] == ("frontend-v1", "bmeta"):
+        digest = parts[3].removesuffix(".bmeta")
+        if SHA256_RE.fullmatch(digest):
+            return {digest}
+    return set()
+
+
+def _cas_lock_is_held(path: Path) -> bool:
+    """Probe an advisory lock without changing its contents or ownership."""
+    if not path.exists():
+        return False
+    try:
+        with path.open("r+b") as stream:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                except OSError:
+                    return True
+                fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+                return False
+            if msvcrt is not None:
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return True
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+                return False
+    except OSError:
+        return True
+    return False
+
+
+def _cas_lock_age(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _read_action_references(path: Path, action_key: str | None = None) -> set[str]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return set()
+    if path.parent.parent.name == "macho-hotpatch-v1":
+        try:
+            record = json.loads(text)
+        except ValueError:
+            return set()
+        digest = record.get("object") if isinstance(record, dict) else None
+        return {digest} if isinstance(digest, str) and SHA256_RE.fullmatch(digest) else set()
+    if action_key is not None and path.name.startswith("kir-") and path.name.endswith(".cgu"):
+        lines = text.splitlines()
+        if len(lines) < 2 or len(lines[0]) != 64:
+            return set()
+        return {row for row in lines[1:] if SHA256_RE.fullmatch(row)}
+    return {match.group(0) for match in SHA256_RE.finditer(text)}
+
+
+def _safe_stat(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def scan_cas(cas: Path) -> CasInventory:
+    inventory = CasInventory(path=cas)
+    if not cas.exists():
+        return inventory
+    if not cas.is_dir() or cas.is_symlink():
+        inventory.skipped.append(f"not-a-directory:{cas}")
+        return inventory
+
+    now = time.time()
+    for directory, dirs, names in os.walk(
+        cas, onerror=lambda error: inventory.skipped.append(str(error))
+    ):
+        dirs[:] = sorted(
+            name for name in dirs if not Path(directory, name).is_symlink()
+        )
+        for name in sorted(names):
+            path = Path(directory) / name
+            try:
+                relative = PurePosixPath(path.relative_to(cas).as_posix())
+            except ValueError:
+                continue
+            if _cas_is_temp(relative):
+                inventory.stale_temps.append(path)
+                continue
+            if _cas_is_lock(relative):
+                if _cas_lock_is_held(path):
+                    inventory.active_leases.append(path)
+                    continue
+                if now - _cas_lock_age(path) > DEFAULT_STALE_FILE_SECONDS:
+                    inventory.stale_locks.append(path)
+                continue
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            inventory.entries.append(
+                CasEntry(
+                    path=path,
+                    category=_cas_category(relative),
+                    logical_bytes=info.st_size,
+                    physical_bytes=info.st_size,
+                    dedup_key=(info.st_dev, info.st_ino),
+                    last_access=max(info.st_mtime, info.st_atime),
+                    action_key=_cas_action_key(relative),
+                    payload_digests=_cas_payload_digests(relative),
+                )
+            )
+    return inventory
+
+
+def _cas_references(inventory: CasInventory) -> tuple[dict[str, set[str]], dict[str, CasEntry]]:
+    """Map action roots to blobs and blob digests to entries."""
+    roots: dict[str, set[str]] = {}
+    blobs: dict[str, CasEntry] = {}
+    for entry in inventory.entries:
+        if entry.action_key is not None:
+            roots[entry.action_key] = _read_action_references(entry.path, entry.action_key)
+        for digest in entry.payload_digests:
+            blobs[digest] = entry
+    return roots, blobs
+
+
+def _cas_lease_owners(inventory: CasInventory) -> dict[str, str]:
+    return {lock.stem: lock.as_posix() for lock in inventory.active_leases}
+
+
+def _cas_leaf_owners(inventory: CasInventory) -> dict[str, set[str]]:
+    roots = _cas_references(inventory)[0]
+    owners: dict[str, set[str]] = {}
+    for action_key, digests in roots.items():
+        for digest in digests:
+            owners.setdefault(digest, set()).add(action_key)
+    return owners
+
+
+def _cas_pin_entries(inventory: CasInventory) -> None:
+    roots = _cas_references(inventory)[0]
+    owners = _cas_leaf_owners(inventory)
+    lease_owners = _cas_lease_owners(inventory)
+    leased = set()
+    for action_key in lease_owners:
+        leased.update(roots.get(action_key, set()))
+    for entry in inventory.entries:
+        entry.pinned = False
+        entry.pin_reason = ""
+        if entry.action_key is not None:
+            if entry.action_key in lease_owners:
+                entry.pinned = True
+                entry.pin_reason = "active_worktree_lease"
+            continue
+        if entry.category == "toolchain_pin":
+            entry.pinned = True
+            entry.pin_reason = "toolchain_release"
+        elif entry.category == "prefetch_unpack":
+            entry.pinned = True
+            entry.pin_reason = "active_worktree_lease"
+        elif entry.category == "scratch":
+            continue
+        if entry.payload_digests & leased:
+            entry.pinned = True
+            entry.pin_reason = "active_worktree_lease"
+
+
+def _cas_action_reference_targets(
+    roots: dict[str, set[str]], owners: dict[str, set[str]],
+) -> dict[str, set[str]]:
+    """Resolve each action's file references to owned blob digests."""
+    return {
+        action_key: {digest for digest in digests if digest in owners}
+        for action_key, digests in roots.items()
+    }
+
+
+def _cas_action_candidates(
+    inventory: CasInventory, owners: dict[str, set[str]],
+) -> list[tuple[float, str, list[CasEntry]]]:
+    lease_owners = _cas_lease_owners(inventory)
+    roots = _cas_references(inventory)[0]
+    references = _cas_action_reference_targets(roots, owners)
+    by_action: dict[str, list[CasEntry]] = {}
+    payloads_by_digest: dict[str, list[CasEntry]] = {}
+    for entry in inventory.entries:
+        if entry.action_key is not None:
+            by_action.setdefault(entry.action_key, []).append(entry)
+        for digest in entry.payload_digests:
+            payloads_by_digest.setdefault(digest, []).append(entry)
+
+    candidates = []
+    for action_key, entries in by_action.items():
+        if action_key in lease_owners:
+            continue
+        unit = list(entries)
+        for digest in references.get(action_key, set()):
+            owners_for_blob = owners.get(digest, set())
+            if owners_for_blob == {action_key}:
+                for payload in payloads_by_digest.get(digest, []):
+                    if payload not in unit:
+                        unit.append(payload)
+        candidates.append((
+            min(item.last_access for item in unit),
+            action_key,
+            unit,
+        ))
+    return sorted(candidates)
+
+
+def _cas_entry_reachable(
+    entry: CasEntry, owners: dict[str, set[str]], retained_actions: set[str],
+) -> bool:
+    return any(owners.get(digest, set()) & retained_actions for digest in entry.payload_digests)
+
+
+def _cas_unreachable_payload(
+    entry: CasEntry, owners: dict[str, set[str]], selected_actions: set[str],
+) -> bool:
+    if entry.action_key is not None or not entry.payload_digests:
+        return False
+    for digest in entry.payload_digests:
+        actions = owners.get(digest, set())
+        if actions - selected_actions:
+            return False
+    return True
+
+
+def _cas_low_disk(path: Path) -> bool:
+    try:
+        free = shutil.disk_usage(path).free
+    except OSError:
+        return False
+    return free < DEFAULT_CAS_MIN_FREE_MIB * 1024 * 1024
+
+
+def cas_quota_report(inventory: CasInventory) -> dict:
+    roots = _cas_references(inventory)[0]
+    _cas_pin_entries(inventory)
+    categories: dict[str, dict[str, int]] = {
+        name: {
+            "category": name, "logical_bytes": 0, "physical_bytes": 0, "files": 0,
+        }
+        for name in (
+            "shared_persistent", "index_journal", "scratch", "prefetch_unpack",
+            "runtime_old_code", "toolchain_pin",
+        )
+    }
+    charged_groups: set[tuple[int, int]] = set()
+    charged_categories: set[tuple[str, tuple[int, int]]] = set()
+    logical_total = 0
+    physical_total = 0
+    pinned_total = 0
+    scratch_total = 0
+    toolchain_total = 0
+
+    for entry in inventory.entries:
+        logical_total += entry.logical_bytes
+        row = categories.setdefault(
+            entry.category,
+            {"category": entry.category, "logical_bytes": 0, "physical_bytes": 0, "files": 0},
+        )
+        row["logical_bytes"] += entry.logical_bytes
+        row["files"] += 1
+        if entry.dedup_key is not None and entry.dedup_key in charged_groups:
+            continue
+        if entry.dedup_key is not None:
+            charged_groups.add(entry.dedup_key)
+        physical_total += entry.physical_bytes
+        category_key = (entry.category, entry.dedup_key) if entry.dedup_key is not None else None
+        if category_key not in charged_categories:
+            row["physical_bytes"] += entry.physical_bytes
+            if category_key is not None:
+                charged_categories.add(category_key)
+        if entry.pinned:
+            pinned_total += entry.physical_bytes
+        if entry.category == "scratch":
+            scratch_total += entry.physical_bytes
+        if entry.category == "toolchain_pin":
+            toolchain_total += entry.physical_bytes
+
+    return {
+        "compiler_dev_cache_enabled": True,
+        "logical_total_bytes": logical_total,
+        "physical_dedup_bytes": physical_total,
+        "unreclaimable_pinned_bytes": pinned_total,
+        "scratch_peak_bytes": scratch_total,
+        "toolchain_pinned_bytes": toolchain_total,
+        "active_file_count": len(inventory.entries),
+        "active_lease_count": len(inventory.active_leases),
+        "stale_lock_count": len(inventory.stale_locks),
+        "stale_temp_bytes": sum(_safe_stat(path) for path in inventory.stale_temps),
+        "prefetch_halted": (
+            physical_total >= DEFAULT_CAS_QUOTA_MIB * 1024 * 1024
+            or _cas_low_disk(inventory.path)
+        ),
+        "categories": [categories[name] for name in sorted(categories)],
+        "references": len(roots),
+    }
+
+
+def cas_gc_plan(inventory: CasInventory, max_mib: int) -> dict:
+    report = cas_quota_report(inventory)
+    budget = max_mib * 1024 * 1024
+    owners = _cas_leaf_owners(inventory)
+    selected: list[CasEntry] = []
+    remaining = report["physical_dedup_bytes"]
+    seen: set[tuple[int, int]] = set()
+
+    selected_actions: set[str] = set()
+    for _, action_key, unit in _cas_action_candidates(inventory, owners):
+        if remaining <= budget:
+            break
+        selected_actions.add(action_key)
+        for entry in unit:
+            if entry.dedup_key is not None and entry.dedup_key in seen:
+                continue
+            if entry.dedup_key is not None:
+                seen.add(entry.dedup_key)
+            selected.append(entry)
+            remaining -= entry.physical_bytes
+
+    retained_actions = set(_cas_references(inventory)[0]) - selected_actions
+    for entry in inventory.entries:
+        if entry.pinned or entry.action_key is not None:
+            continue
+        if entry.category in {"prefetch_unpack", "scratch", "toolchain_pin"}:
+            continue
+        if _cas_entry_reachable(entry, owners, retained_actions):
+            continue
+        if not _cas_unreachable_payload(entry, owners, selected_actions):
+            continue
+        if entry.dedup_key is not None and entry.dedup_key in seen:
+            continue
+        if entry.dedup_key is not None:
+            seen.add(entry.dedup_key)
+        selected.append(entry)
+        remaining -= entry.physical_bytes
+
+    status = "ok"
+    if remaining > budget:
+        status = "budget_exceeded_pinned"
+    return {
+        "status": status,
+        "budget_bytes": budget,
+        "bytes_before": report["physical_dedup_bytes"],
+        "bytes_after": remaining,
+        "would_evict": len(selected),
+        "would_evict_bytes": sum(entry.physical_bytes for entry in selected),
+        "selected": selected,
+        "stale_locks": list(inventory.stale_locks),
+        "stale_temps": list(inventory.stale_temps),
+        "recovered_lock_bytes": sum(_safe_stat(path) for path in inventory.stale_locks),
+        "recovered_temp_bytes": sum(_safe_stat(path) for path in inventory.stale_temps),
+        "active_lease_count": report["active_lease_count"],
+        "quota": report,
+        "reference_count": report["references"],
+    }
+
+
+def cas_gc_apply(plan: dict, *, dry_run: bool) -> dict:
+    if dry_run:
+        return {
+            "status": "dry_run" if plan["status"] == "ok" else plan["status"],
+            "budget_bytes": plan["budget_bytes"],
+            "bytes_before": plan["bytes_before"],
+            "bytes_after": plan["bytes_after"],
+            "removed_files": 0,
+            "removed_bytes": 0,
+            "would_evict": plan["would_evict"],
+            "would_evict_bytes": plan["would_evict_bytes"],
+            "recovered_lock_bytes": 0,
+            "recovered_temp_bytes": 0,
+            "active_lease_count": plan["active_lease_count"],
+            "quota": plan["quota"],
+        }
+
+    removed_files = 0
+    removed_bytes = 0
+    recovered_lock_bytes = 0
+    recovered_temp_bytes = 0
+    errors: list[str] = []
+    for entry in plan["selected"]:
+        try:
+            entry.path.unlink()
+            removed_files += 1
+            removed_bytes += entry.physical_bytes
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            errors.append(f"{entry.path}: {error}")
+    for path in plan["stale_temps"]:
+        try:
+            recovered_temp_bytes += _safe_stat(path)
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            errors.append(f"{path}: {error}")
+    for path in plan["stale_locks"]:
+        try:
+            recovered_lock_bytes += _safe_stat(path)
+            path.unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            errors.append(f"{path}: {error}")
+    return {
+        "status": plan["status"],
+        "budget_bytes": plan["budget_bytes"],
+        "bytes_before": plan["bytes_before"],
+        "bytes_after": plan["bytes_before"] - removed_bytes,
+        "removed_files": removed_files,
+        "removed_bytes": removed_bytes,
+        "would_evict": plan["would_evict"],
+        "would_evict_bytes": plan["would_evict_bytes"],
+        "recovered_lock_bytes": recovered_lock_bytes,
+        "recovered_temp_bytes": recovered_temp_bytes,
+        "active_lease_count": plan["active_lease_count"],
+        "quota": plan["quota"],
+        "errors": errors,
+    }
 
 def stage0_directory(cache_dir: Path, lock: dict, target: str) -> Path:
     return cache_dir / "stage0" / lock["stage0_version"] / target
@@ -866,7 +1414,7 @@ def compiler_version(compiler: Path) -> tuple[bool, str]:
 
 def compiler_slot_binary(slot: Path, target: str) -> Path:
     names = compiler_names(target)
-    cached = slot / names["keelc"]
+    cached = slot / names["kova"]
     return cached if cached.is_file() else slot / names["stage1"]
 
 
@@ -918,7 +1466,7 @@ def compiler_cache_entries(build_dir: Path) -> list[tuple[Path, str]]:
 
 def has_compiler_outputs(build_dir: Path) -> bool:
     names = compiler_names()
-    return all((build_dir / names[key]).is_file() for key in ("keelc", "stage1", "rsp"))
+    return all((build_dir / names[key]).is_file() for key in ("kova", "stage1", "rsp"))
 
 
 def runtime_cache_entries(build_dir: Path, target: str) -> list[tuple[Path, str]]:
@@ -1033,9 +1581,9 @@ def build_plan(
     options: list[str] = []
     if cold_seed:
         options.extend([
-            "-DKEELC_BOOTSTRAP=",
+            "-DKOVA_BOOTSTRAP=",
             "-DKEEL_BOOTSTRAP_FROM_SEED=ON",
-            "-DKEEL_PREBUILT_KEELC=",
+            "-DKOVA_PREBUILT_COMPILER=",
             "-DKEEL_PREBUILT_LLVM_BRIDGE=",
         ])
         if cmake_option_supported(root, "KEEL_PREBUILT_STAGE1_COMPILER"):
@@ -1051,16 +1599,16 @@ def build_plan(
             if supports_stage1 and (cached.is_file() or staged.is_file()):
                 options.extend([
                     f"-DKEEL_PREBUILT_STAGE1_COMPILER={cached if cached.is_file() else staged}",
-                    "-DKEEL_PREBUILT_KEELC=",
+                    "-DKOVA_PREBUILT_COMPILER=",
                 ])
             elif cached.is_file() or staged.is_file():
                 options.append(
-                    f"-DKEEL_PREBUILT_KEELC={cached if cached.is_file() else staged}"
+                    f"-DKOVA_PREBUILT_COMPILER={cached if cached.is_file() else staged}"
                 )
             elif stage0 is not None:
-                options.append(f"-DKEEL_PREBUILT_KEELC={stage0}")
+                options.append(f"-DKOVA_PREBUILT_COMPILER={stage0}")
         elif stage0 is not None:
-            options.append(f"-DKEEL_PREBUILT_KEELC={stage0}")
+            options.append(f"-DKOVA_PREBUILT_COMPILER={stage0}")
             if supports_stage1:
                 options.append("-DKEEL_PREBUILT_STAGE1_COMPILER=")
         if native_slot is not None:
@@ -1358,6 +1906,7 @@ def status_report(root: Path, cache_dir: Path, preset: str | None) -> dict:
     runtime = find_slot(cache_dir, "runtime", keys["runtime_cache_key"], target, selected)
     cas = global_cas_dir(cache_dir)
     cas_size, cas_files = directory_size(cas)
+    quota = cas_quota_report(scan_cas(cas))
 
     def layer(identifier: str, key: str, path: Path | None) -> dict:
         state = "HIT" if path is not None else "MISS"
@@ -1402,6 +1951,8 @@ def status_report(root: Path, cache_dir: Path, preset: str | None) -> dict:
             "status": "HIT" if cas_files else "MISS",
             "bytes": cas_size,
             "files": cas_files,
+            "quota": quota,
+            "active_lease_count": quota["active_lease_count"],
         },
         "receipt": {
             "path": str(build_dir / "bootstrap-receipt.json"),
@@ -1423,6 +1974,16 @@ def render_status(document: dict) -> str:
     lines.append(
         f"CAS  {cas['bytes']} bytes in {cas['files']} files ({cas['path']})"
     )
+    quota = cas.get("quota", {})
+    if quota:
+        lines.append(
+            f"leases {quota.get('active_lease_count', 0)} active; "
+            f"pinned {quota.get('unreclaimable_pinned_bytes', 0)} bytes"
+        )
+        for row in quota.get("categories", []):
+            lines.append(
+                f"  {row['category']:20} {row['physical_bytes']} bytes / {row['files']} files"
+            )
     return "\n".join(lines)
 
 
@@ -1449,8 +2010,6 @@ def run_kova_suites(
 ) -> subprocess.CompletedProcess:
     suffix = executable_suffix()
     compiler = build_dir / f"kova{suffix}"
-    if not compiler.is_file():
-        compiler = build_dir / f"keelc{suffix}"
     command = [
         sys.executable, str(root / "scripts/discover_kova_tests.py"),
         "--compiler", str(compiler), "--parallel", str(parallel),
@@ -1504,6 +2063,16 @@ def positive_int(value: str) -> int:
     return number
 
 
+def positive_mib(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be an integer") from error
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be at least 1 MiB")
+    return number
+
+
 def parser() -> argparse.ArgumentParser:
     root = argparse.ArgumentParser(description=__doc__)
     root.add_argument(
@@ -1516,6 +2085,12 @@ def parser() -> argparse.ArgumentParser:
     status.add_argument("--preset")
     status.add_argument("--cache-dir", type=Path)
     status.add_argument("--json", action="store_true")
+
+    cache_gc = commands.add_parser("cache-gc", help="evict old CAS entries down to a sliding budget")
+    cache_gc.add_argument("--cache-dir", type=Path)
+    cache_gc.add_argument("--max-mib", type=positive_mib, default=DEFAULT_CAS_QUOTA_MIB)
+    cache_gc.add_argument("--dry-run", action="store_true")
+    cache_gc.add_argument("--json", action="store_true")
 
     stage0 = commands.add_parser("ensure-stage0", help="verify or download Stage-0")
     stage0.add_argument("--cache-dir", type=Path)
@@ -1566,6 +2141,22 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(render_status(document))
             return 0
+        if arguments.command == "cache-gc":
+            cas = global_cas_dir(cache_dir)
+            inventory = scan_cas(cas)
+            plan = cas_gc_plan(inventory, arguments.max_mib)
+            result = cas_gc_apply(plan, dry_run=arguments.dry_run)
+            if arguments.json:
+                print(json.dumps(result, sort_keys=True, indent=2))
+            else:
+                print(
+                    f"CAS {result['status']}: "
+                    f"{result['bytes_before']} -> {result['bytes_after']} bytes "
+                    f"(budget {result['budget_bytes']}, "
+                    f"removed {result['removed_files']} files, "
+                    f"active leases {result['active_lease_count']})"
+                )
+            return 0 if not result.get("errors") else 1
         if arguments.command == "ensure-stage0":
             lock = load_lock(root)
             compiler = ensure_stage0(

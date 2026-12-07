@@ -145,11 +145,20 @@ pub fn read_probe(probe: ExtensionProbe) -> i64 { return probe.value }
         write_fixture(project / "probe-source.keel", probe)
 
 
+def stage_bundled_compiler(compiler, destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as staging:
+        staged = Path(staging) / destination.name
+        with compiler.open("rb") as source, staged.open("wb") as output:
+            shutil.copyfileobj(source, output)
+            output.flush()
+            os.fsync(output.fileno())
+        shutil.copymode(compiler, staged)
+        os.replace(staged, destination)
+
+
 def prepare_bundled_extension(compiler, work, project):
     bundle = work / "extension-bundle"
-    bundled_compiler = bundle / "bin" / compiler.name
-    copy_fixture(compiler, bundled_compiler)
-    shutil.copymode(compiler, bundled_compiler)
     if os.name == "nt":
         shutil.copytree(ROOT / "std", bundle / "std")
     else:
@@ -166,7 +175,7 @@ pub fn main() -> i64 {
     return bundled_answer() - 42
 }
 """)
-    return bundled_compiler
+    return bundle / "bin" / compiler.name
 
 
 def prepare_x_dependency(compiler, work, project, env):
@@ -343,11 +352,24 @@ def main():
         env = {**os.environ, "KEEL_LOG": "0", "KEEL_PREVIEWS": "",
                "KEEL_CACHE_DIR": "", "KEEL_GLOBAL_CACHE_DIR": str(cache)}
 
+        # Forked children can inherit a writer until exec, even after the parent
+        # closes it. Publish every bundled compiler before any worker can fork.
+        staging_errors = {}
+        for index, case in enumerate(cases, 1):
+            if case["source"].removeprefix(WORK_PREFIX).split("/", 1)[0] != "bundled-extension":
+                continue
+            try:
+                stage_bundled_compiler(compiler, temporary / str(index) / "extension-bundle" / "bin" / compiler.name)
+            except OSError as error:
+                staging_errors[index] = str(error)
+
         def run_item(item):
             index, case = item
             work = temporary / str(index)
+            if index in staging_errors:
+                return [staging_errors[index]]
             try:
-                work.mkdir()
+                work.mkdir(exist_ok=True)
                 return run_case(compiler, case, work, env, frozen_metadata)
             except (OSError, ValueError, subprocess.TimeoutExpired) as error:
                 return [str(error)]

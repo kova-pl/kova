@@ -1,0 +1,176 @@
+package keelc_stage1
+
+import direct_kir
+import llvm_kir_parse.{LkpFunc, LkpModule, lkp_free_module, lkp_parse_kir}
+import opt.aarch64_direct_emitter
+import opt.dwarf5_ehframe_writer.{DwarfFunction, DwarfLine, DwarfLocal, build_elf_dwarf5_sections}
+import opt.elf64_direct_writer
+import runtime_abi
+import std.bytes.{ByteBuffer}
+import std.collections.{HashMap, Vec}
+
+pub const DIRECT_AARCH64_LINUX: String = "aarch64-unknown-linux-gnu"
+
+pub fn direct_aarch64_linux_target(target: String) -> bool {
+    return target == DIRECT_AARCH64_LINUX || target == "aarch64" || target == "linux-aarch64" ||
+        target == "aarch64-linux" || target == "aarch64-linux-gnu"
+}
+
+struct DirectAarch64Body {
+    module: LkpModule,
+    text: ByteBuffer,
+    calls: Vec[ElfRelocation],
+    externals: Vec[String],
+    locals: i64,
+    stack: Vec[i64], // Current operand depth, then peak operand depth.
+}
+
+fn direct_aarch64_symbol(function: LkpFunc) -> String {
+    if function.is_extern { return function.signature.name }
+    return "keel_fn_" + function.signature.name
+}
+
+fn direct_aarch64_push(body: DirectAarch64Body, reg: i64) -> Result[void, ElfError] {
+    let depth = body.stack.index_get(0)
+    try aarch64_stack_word(body.text, false, reg, body.locals + depth)
+    let _current = body.stack.set(0, depth + 1)
+    if depth >= body.stack.index_get(1) { let _peak = body.stack.set(1, depth + 1) }
+    return Ok(void)
+}
+
+fn direct_aarch64_pop(body: DirectAarch64Body, reg: i64) -> Result[void, ElfError] {
+    let depth = body.stack.index_get(0) - 1
+    if depth < 0 { return Err(ElfError.InvalidSymbol) }
+    let _current = body.stack.set(0, depth)
+    return aarch64_stack_word(body.text, true, reg, body.locals + depth)
+}
+
+fn direct_aarch64_binary(body: DirectAarch64Body, op: Aarch64IntegerOp, wide: bool) -> Result[void, ElfError] {
+    try direct_aarch64_pop(body, 10)
+    try direct_aarch64_pop(body, 9)
+    try aarch64_integer_op(body.text, op, wide)
+    return direct_aarch64_push(body, 9)
+}
+
+fn direct_aarch64_instruction(body: DirectAarch64Body, op: DirectOp) -> Result[void, ElfError] {
+    match op {
+        .Constant(value, wide) => {
+            try aarch64_constant(body.text, value, wide)
+            return direct_aarch64_push(body, 9)
+        },
+        .GetLocal(slot) => {
+            try aarch64_stack_word(body.text, true, 9, slot)
+            return direct_aarch64_push(body, 9)
+        },
+        .SetLocal(slot, _) => {
+            try direct_aarch64_pop(body, 9)
+            return aarch64_stack_word(body.text, false, 9, slot)
+        },
+        .Add(wide) => { return direct_aarch64_binary(body, Aarch64IntegerOp.Add, wide) },
+        .Sub(wide) => { return direct_aarch64_binary(body, Aarch64IntegerOp.Sub, wide) },
+        .Mul(wide) => { return direct_aarch64_binary(body, Aarch64IntegerOp.Mul, wide) },
+        .And(wide) => { return direct_aarch64_binary(body, Aarch64IntegerOp.And, wide) },
+        .Or(wide) => { return direct_aarch64_binary(body, Aarch64IntegerOp.Or, wide) },
+        .Xor(wide) => { return direct_aarch64_binary(body, Aarch64IntegerOp.Xor, wide) },
+        .Call(index) => {
+            let callee = body.module.functions.index_get(index)
+            let mut count = callee.signature.params.len()
+            if count > 8 { return Err(ElfError.TooLarge) }
+            while count > 0 {
+                count -= 1
+                try direct_aarch64_pop(body, count)
+            }
+            let name = direct_aarch64_symbol(callee)
+            if callee.is_extern { body.externals.push(name) }
+            try aarch64_call(body.text, body.calls, name)
+            return direct_aarch64_push(body, 0)
+        },
+    }
+}
+
+fn direct_aarch64_function(body: DirectAarch64Body, f: LkpFunc, functions: HashMap[String, i64]) -> Result[void, String] {
+    let count = f.signature.params.len()
+    if count > 8 || !direct_signature_supported(body.module, f) {
+        return Err("unsupported AAPCS64 KIR signature for " + f.signature.name)
+    }
+    let start = body.text.len()
+    aarch64_frame_begin(body.text) catch { return Err("cannot encode AArch64 frame") }
+    for i in 0..count {
+        aarch64_stack_word(body.text, false, i, i) catch { return Err("cannot encode AArch64 argument") }
+    }
+    try direct_lower_body(body.module, f, functions, |op: DirectOp| {
+        direct_aarch64_instruction(body, op) catch { return Err("unsupported AArch64 frame or call") }
+        return Ok(void)
+    })
+    direct_aarch64_pop(body, 0) catch { return Err("cannot encode AArch64 return value") }
+    aarch64_frame_end(body.text, start, body.locals + body.stack.index_get(1))
+        catch { return Err("cannot encode AArch64 frame") }
+    return Ok(void)
+}
+
+pub fn direct_aarch64_object(kir: String, input: String) -> Result[ByteBuffer, String] {
+    let module = lkp_parse_kir(kir) catch { return Err("cannot deserialize KIR for direct AArch64") }
+    defer lkp_free_module(module)
+    if module.version != 2 || !module.globals.is_empty() { return Err("unsupported KIR module globals or version") }
+    let names = HashMap[String, i64].new()
+    defer names.destroy()
+    let definitions = Vec[ElfSymbol].new()
+    defer definitions.destroy()
+    let externals = Vec[String].new()
+    defer externals.destroy()
+    let calls = Vec[ElfRelocation].new()
+    defer calls.destroy()
+    let functions = Vec[DwarfFunction].new()
+    defer {
+        for function in functions {
+            let DwarfFunction { lines: lines, locals: locals, .. } = function
+            lines.destroy()
+            locals.destroy()
+        }
+        functions.destroy()
+    }
+    let text = binary_buffer(0) catch { return Err("cannot allocate AArch64 text") }
+    defer text.destroy()
+    let stack = Vec[i64].new()
+    defer stack.destroy()
+    stack.push(0)
+    stack.push(0)
+    let mut source = ""
+    for i in 0..module.functions.len() {
+        let f = module.functions.index_get(i)
+        names.insert(f.signature.name, i)
+    }
+    for f in module.functions {
+        if f.body < 0 { continue }
+        if f.source_file != "" {
+            if source != "" && source != f.source_file { return Err("direct DWARF requires one KIR source file") }
+            source = f.source_file
+        }
+        let start = text.len()
+        let block = module.blocks.index_get(f.body)
+        let locals = f.signature.params.len() + block.instructions.len()
+        let _peak = stack.set(1, 0)
+        try direct_aarch64_function(DirectAarch64Body { module: module, text: text, calls: calls,
+            externals: externals, locals: locals, stack: stack }, f, names)
+        let size = text.len() - start
+        let symbol = direct_aarch64_symbol(f)
+        definitions.push(ElfSymbol { name: symbol, section: ".text", offset: start, size: size, kind: ELF_FUNC })
+        if f.export_symbol != "" {
+            definitions.push(ElfSymbol { name: f.export_symbol, section: ".text", offset: start, size: size, kind: ELF_FUNC })
+        }
+        let lines = Vec[DwarfLine].new()
+        if f.location.line > 0 { lines.push(DwarfLine { pc: start, line: f.location.line }) }
+        functions.push(DwarfFunction { name: symbol, offset: start, size: size, lines: lines,
+            locals: Vec[DwarfLocal].new(), frame_restored_at: Some(text.len() - 4) })
+    }
+    if functions.is_empty() { return Err("no KIR function definitions") }
+    if source == "" { source = input }
+    let file = path_basename(source)
+    let directory = path_dirname(source)
+    let dwarf = build_elf_dwarf5_sections(ElfMachine.AArch64, directory, file, text.len(), functions)
+        catch { return Err("cannot encode AArch64 DWARF") }
+    defer dwarf.destroy()
+    let object = build_elf64_relocatable(ElfMachine.AArch64, file, text, definitions, externals, calls, dwarf.sections)
+        catch { return Err("cannot encode AArch64 ELF object") }
+    return Ok(object)
+}

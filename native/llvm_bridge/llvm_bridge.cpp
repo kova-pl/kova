@@ -69,6 +69,7 @@
 #include <llvm/Support/ConvertUTF.h>
 #include <windows.h>
 #else
+#include <pthread.h>
 #include <unistd.h>
 #endif
 
@@ -142,6 +143,57 @@ Status call_bridge(Error* error, Call call) noexcept {
     }
 }
 
+template <typename Fn>
+Status run_with_worker_stack(Fn fn) {
+#ifndef _WIN32
+    constexpr size_t minimum_stack = 8 * 1024 * 1024;
+#ifdef __APPLE__
+    if (::pthread_get_stacksize_np(::pthread_self()) >= minimum_stack)
+        return fn();
+#elif defined(__linux__)
+    pthread_attr_t current;
+    if (::pthread_getattr_np(::pthread_self(), &current) == 0) {
+        size_t size = 0;
+        ::pthread_attr_getstacksize(&current, &size);
+        ::pthread_attr_destroy(&current);
+        if (size >= minimum_stack)
+            return fn();
+    }
+#endif
+    struct Task {
+        Fn& fn;
+        Status status = KEEL_LLVM_BRIDGE_INTERNAL_ERROR;
+        std::exception_ptr error;
+    } task{fn, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, {}};
+    pthread_attr_t attr;
+    int rc = ::pthread_attr_init(&attr);
+    if (rc != 0)
+        throw std::system_error(rc, std::generic_category(), "pthread_attr_init");
+    rc = ::pthread_attr_setstacksize(&attr, minimum_stack);
+    pthread_t thread;
+    if (rc == 0) {
+        rc = ::pthread_create(&thread, &attr, [](void* ptr) -> void* {
+            auto& work = *static_cast<Task*>(ptr);
+            try {
+                work.status = work.fn();
+            } catch (...) {
+                work.error = std::current_exception();
+            }
+            return nullptr;
+        }, &task);
+    }
+    ::pthread_attr_destroy(&attr);
+    if (rc != 0)
+        throw std::system_error(rc, std::generic_category(), "create LLVM thread with an 8 MiB stack");
+    ::pthread_join(thread, nullptr);
+    if (task.error)
+        std::rethrow_exception(task.error);
+    return task.status;
+#else
+    return fn();
+#endif
+}
+
 bool nonempty(const char* text) {
     return text && *text;
 }
@@ -188,7 +240,11 @@ void initialize_targets() {
 }
 
 llvm::Triple host_triple() {
-    return llvm::Triple(llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple()));
+    llvm::Triple triple(llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple()));
+#ifdef KOVA_MACOS_DEPLOYMENT_TARGET
+    triple.setOSName("macosx" KOVA_MACOS_DEPLOYMENT_TARGET);
+#endif
+    return triple;
 }
 
 Status resolve_target(const keel_llvm_bridge_target& target, llvm::Triple& triple, Error* error) {
@@ -261,12 +317,25 @@ class WorkerFiles {
 public:
     std::error_code create() {
         llvm::SmallString<128> path;
-#ifdef _WIN32
-        if (const auto ec = llvm::sys::fs::createUniqueDirectory("keel-llvm-bridge", path))
-            return ec;
-        directory_ = path.str();
-#else
         llvm::sys::path::system_temp_directory(/*erasedOnReboot=*/true, path);
+#ifdef _WIN32
+        // Expand the random suffix before joining the literal temp path.
+        for (int attempt = 0; attempt < 128; ++attempt) {
+            llvm::SmallString<128> name;
+            llvm::sys::fs::createUniquePath("keel-llvm-bridge-%%%%%%%%%%%%", name, false);
+            auto full_path = path;
+            llvm::sys::path::append(full_path, name);
+            auto candidate = full_path.str().str();
+            const auto ec = llvm::sys::fs::create_directory(candidate, /*IgnoreExisting=*/false);
+            if (!ec) {
+                directory_ = std::move(candidate);
+                return {};
+            }
+            if (ec != std::errc::file_exists)
+                return ec;
+        }
+        return std::make_error_code(std::errc::file_exists);
+#else
         llvm::sys::path::append(path, "keel-llvm-bridge-XXXXXX");
         directory_ = path.str();
         // mkdtemp creates the directory with owner-only permissions atomically.
@@ -275,8 +344,8 @@ public:
             directory_.clear();
             return ec;
         }
-#endif
         return {};
+#endif
     }
 
     ~WorkerFiles() {
@@ -510,6 +579,7 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
     if (inputs.empty())
         return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "link requires linker inputs");
 
+    std::vector<std::string> owned_static_args;
     llvm::SmallVector<const char*, 32> argv;
     for (const auto& arg : selection)
         argv.push_back(arg.c_str());
@@ -520,6 +590,31 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT,
                         "link argument overrides bridge selections: " + std::string(arg));
         argv.push_back(arg);
+    }
+    // Translate the glibc link plan emitted by the checked-in bootstrap seed.
+    if (const char* static_sysroot = std::getenv("KOVA_BOOTSTRAP_LEGACY_SYSROOT");
+        flavor == lld::Gnu && options.kind == KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE && nonempty(static_sysroot) &&
+        !llvm::is_contained(inputs, llvm::StringRef("-Bstatic")) &&
+        !llvm::is_contained(inputs, llvm::StringRef("-static"))) {
+        const std::string sysroot(static_sysroot);
+        owned_static_args = {sysroot + "/crt1.o", sysroot + "/crti.o", "-L" + sysroot, sysroot + "/crtn.o"};
+        llvm::SmallVector<const char*, 32> rewritten;
+        for (const auto& arg : selection) rewritten.push_back(arg.c_str());
+        rewritten.append({"-Bstatic", "--no-dynamic-linker", "-z", "stack-size=8388608",
+                          owned_static_args[0].c_str(), owned_static_args[1].c_str(),
+                          owned_static_args[2].c_str()});
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const llvm::StringRef a(inputs[i]);
+            if (a == "-pie" || a == "-lgcc" || a == "-ldl") continue;
+            if (a == "-dynamic-linker" || a == "--dynamic-linker") { ++i; continue; }
+            if (a.starts_with("-L/usr/lib") || a.starts_with("-L/lib")) continue;
+            const auto base = llvm::sys::path::filename(a);
+            if (base == "Scrt1.o" || base == "crt1.o" || base == "crti.o" || base == "crtn.o")
+                continue;
+            rewritten.push_back(inputs[i]);
+        }
+        rewritten.append({"-lc", owned_static_args[3].c_str()});
+        argv = std::move(rewritten);
     }
 
     // Isolate LLD exits and process-global state from the caller.
@@ -564,10 +659,15 @@ Status validate_link(const keel_llvm_bridge_link_options* options, bool wasm,
 bool host_compatible(const llvm::Triple& target) {
     const auto host = host_triple();
     const bool same_os = target.getOS() == host.getOS() || (target.isMacOSX() && host.isMacOSX());
+    const auto linux_libc = [](llvm::Triple::EnvironmentType e) {
+        return e == llvm::Triple::GNU || e == llvm::Triple::Musl;
+    };
+    const bool same_env = !target.hasEnvironment() || !host.hasEnvironment() ||
+                          target.getEnvironment() == host.getEnvironment() ||
+                          (host.isOSLinux() && target.isOSLinux() &&
+                           linux_libc(host.getEnvironment()) && linux_libc(target.getEnvironment()));
     return target.getArch() == host.getArch() && target.getSubArch() == host.getSubArch() &&
-           target.getObjectFormat() == host.getObjectFormat() && same_os &&
-           (!target.hasEnvironment() || !host.hasEnvironment() ||
-            target.getEnvironment() == host.getEnvironment());
+           target.getObjectFormat() == host.getObjectFormat() && same_os && same_env;
 }
 
 Status resolve_layout(const char* requested, std::string& triple, std::string& layout, Error* error) {
@@ -904,7 +1004,10 @@ Status keel_llvm_bridge_cgu_optimize(keel_llvm_bridge_cgu* cgu, uint32_t opt_lev
         if (cgu->state != State::Loaded)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_STATE, "optimize requires a freshly loaded CGU");
         cgu->state = State::Finished;
-        optimize_module(*cgu, levels[opt_level]);
+        run_with_worker_stack([&] {
+            optimize_module(*cgu, levels[opt_level]);
+            return KEEL_LLVM_BRIDGE_OK;
+        });
         if (!cgu->llvm_error.empty())
             return fail(error, KEEL_LLVM_BRIDGE_EMIT_FAILED, cgu->llvm_error);
         std::string message;
@@ -1224,7 +1327,8 @@ extern "C" int32_t keel_llvm_bridge_worker_entry(const char* request_path) {
         if (argc == 3 && llvm::StringRef(argv[1]) == worker_command)
             request_path = argv[2];
 #endif
-        const auto result = nonempty(request_path) ? handle_worker_request(request_path, &error)
+        const auto result = nonempty(request_path)
+            ? run_with_worker_stack([&] { return handle_worker_request(request_path, &error); })
             : fail(&error, KEEL_LLVM_BRIDGE_INTERNAL_ERROR, "expected an LLVM worker request path");
         if (error.message[0])
             llvm::errs() << error.message;

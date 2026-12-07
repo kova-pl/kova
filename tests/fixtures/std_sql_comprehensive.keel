@@ -1,0 +1,624 @@
+//! Embedded SQL dialect, statement lifecycle, journal recovery, and native concurrency.
+
+package std.sql
+
+import std.bytes.{Bytes}
+import std.encoding.{hex_decode}
+import std.fs.{OsFs}
+import std.mem.{ArenaMgr, __alloc_state, __free_state}
+import std.sql
+import std.sync.{Completion, Semaphore}
+import std.text.{contains}
+
+const MAX_I64: i64 = 9223372036854775807
+const MIN_I64: i64 = ~MAX_I64
+const MAX_WAL: i64 = 2097152
+const WORKERS: i64 = 6
+const ITERATIONS: i64 = 40
+
+fn require(condition: bool) -> void { assert_eq(if condition { 1 } else { 0 }, 1) }
+
+fn error_message[T](move result: Result[T, SqlRuntimeErr]) -> String {
+    match result {
+        Err(error) => { require(error.message != ""); return error.message },
+        Ok(_) => { require(false); return "" },
+    }
+}
+
+fn assert_rows(move rows: SqlStmt, expected: []i64) -> Result[void, SqlRuntimeErr] {
+    defer rows.finalize()
+    let mut index = 0
+    while try rows.step() {
+        require(index < expected.len)
+        assert_eq(try rows.col_i64(0), expected[index])
+        index += 1
+    }
+    assert_eq(index, expected.len)
+    return Ok(void)
+}
+
+fn read_int(move statement: SqlStmt) -> Result[i64, SqlRuntimeErr] {
+    defer statement.finalize()
+    require(try statement.step())
+    let value = try statement.col_i64(0)
+    require(!(try statement.step()))
+    return Ok(value)
+}
+
+fn crud_and_binding() -> Result[void, SqlRuntimeErr] {
+    let db = try SqlDb.open_memory()
+    defer db.close()
+    assert_eq(try db.exec("  CrEaTe TABLE Users (Id INT, Name TEXT, Active BOOL); \n"), 0)
+    assert_eq(try db.exec("CREATE TABLE IF NOT EXISTS users (irrelevant INT)"), 0)
+    error_message(db.exec("CREATE TABLE users (id INT)"))
+
+    let hostile = "' OR '1'='1'; DROP TABLE users;--"
+    let insert = try db.prepare("INSERT INTO USERS (name, active, id) VALUES ($2, ?, $1)")
+    defer insert.finalize()
+    try insert.bind_i64(1, 2)
+    try insert.bind_bool(3, true)
+    require(error_message(insert.exec()) == "unbound SQL parameter")
+    // A bound string must remain valid after the caller's scratch arena dies.
+    let scratch = ArenaMgr.create(65536)
+    let bound = with (mem: scratch) { insert.bind_text(2, hostile + "") }
+    scratch.destroy()
+    try bound
+    assert_eq(try insert.exec(), 1)
+    assert_eq(try db.exec("INSERT INTO users (id, name, active) VALUES (1, 'it''s ready', FALSE)"), 1)
+    assert_eq(try db.exec("INSERT INTO users VALUES (3, 'zero', TRUE)"), 1)
+    assert_eq(try db.exec("INSERT INTO users (id) VALUES (-9223372036854775808)"), 1)
+    assert_eq(try db.exec("INSERT INTO users VALUES (+9223372036854775807, '', FALSE)"), 1)
+
+    let find = try db.prepare("SELECT name, id, active FROM users WHERE name = ?")
+    defer find.finalize()
+    try find.bind_text(1, hostile)
+    assert_eq(try find.exec(), 0)
+    error_message(find.col_i64(1))
+    require(try find.step())
+    require((try find.col_text(0)) == hostile)
+    assert_eq(try find.col_i64(1), 2)
+    assert_eq(try find.col_i64(2), 1)
+    require(error_message(find.col_i64(0)) == "column is not an INT or BOOL value")
+    require(!(try find.step()))
+    require(!(try find.step()))
+    assert_eq(try find.exec(), 0)
+    require(try find.step())
+
+    // Rebind from a result after removing its last table and binding references.
+    try insert.bind_text(2, "unused")
+    assert_eq(try db.exec("UPDATE users SET name = 'replacement' WHERE id = 2"), 1)
+    try find.bind_text(1, try find.col_text(0))
+    require(!(try find.step()))
+    try find.bind_text(1, "it's ready")
+    require(try find.step())
+    require((try find.col_text(0)) == "it's ready")
+
+    let ordered = try db.prepare("SELECT * FROM users WHERE id >= $1 AND id <= $2 AND active != FALSE ORDER BY id DESC LIMIT 2")
+    defer ordered.finalize()
+    try ordered.bind_i64(1, 1)
+    try ordered.bind_i64(2, 10)
+    require(try ordered.step())
+    assert_eq(try ordered.col_i64(0), 3)
+    require((try ordered.col_text(1)) == "zero")
+    require(try ordered.step())
+    assert_eq(try ordered.col_i64(0), 2)
+    require((try ordered.col_text(1)) == "replacement")
+    require(!(try ordered.step()))
+
+    try assert_rows(try db.prepare("SELECT id FROM users WHERE id > 0 AND id < 4 ORDER BY name ASC"), [1, 2, 3])
+    try assert_rows(try db.prepare("SELECT id FROM users WHERE id > 0 ORDER BY id DESC LIMIT 2"), [MAX_I64, 3])
+    try assert_rows(try db.prepare("SELECT id FROM users ORDER BY id LIMIT 1"), [MIN_I64])
+    try assert_rows(try db.prepare("SELECT id FROM users LIMIT 0"), [])
+
+    let update = try db.prepare("UPDATE users SET name = $1, active = $2 WHERE id = $3 AND name >= 'zero'")
+    defer update.finalize()
+    try update.bind_text(1, hostile)
+    try update.bind_i64(2, 0)
+    try update.bind_i64(3, 3)
+    assert_eq(try update.exec(), 1)
+    try find.bind_text(1, hostile)
+    require(try find.step())
+    assert_eq(try find.col_i64(1), 3)
+    assert_eq(try find.col_i64(2), 0)
+    require(!(try find.step()))
+
+    let erase = try db.prepare("DELETE FROM users WHERE id = $6 AND id <> $1 AND id = $6")
+    defer erase.finalize()
+    try erase.bind_i64(6, 3)
+    try erase.bind_i64(1, 2)
+    assert_eq(try erase.exec(), 1)
+    assert_eq(try erase.exec(), 0)
+    assert_eq(try db.exec("DELETE FROM users WHERE id <= 0"), 1)
+    assert_eq(try db.exec("DELETE FROM users"), 3)
+    try assert_rows(try db.prepare("SELECT id FROM users"), [])
+    return Ok(void)
+}
+
+fn rejected_queries() -> Result[void, SqlRuntimeErr] {
+    let db = try SqlDb.open_memory()
+    defer db.close()
+    assert_eq(try db.exec("CREATE TABLE t (n INT, s TEXT, b BOOL)"), 0)
+    let invalid_syntax = [
+        "", "SELECT n FROM t; DELETE FROM t", "CREATE TABLE t (a INT, A TEXT)",
+        "CREATE TABLE t ()", "SELECT n FROM t WHERE n = $0", "SELECT n FROM t LIMIT -1",
+        "SELECT n FROM t WHERE n = 9223372036854775808",
+        "SELECT n FROM t WHERE n = -9223372036854775809", "SELECT n FROM t WHERE s = 'open",
+        "INSERT INTO t (n, s) VALUES (1)", "INSERT INTO t (n) VALUES (1, 'too many')",
+        "DELETE FROM t WHERE n == 5", "INSERT INTO t (n) VALUES (5x)",
+    ]
+    for sql in invalid_syntax { error_message(db.prepare(sql)) }
+    assert_eq(try db.exec("INSERT INTO t VALUES (1, '', TRUE)"), 1)
+    let invalid_exec = [
+        "INSERT INTO t VALUES (1)", "INSERT INTO t (n, n) VALUES (1, 2)", "INSERT INTO t (n) VALUES ('one')",
+        "UPDATE t SET n = 0, b = 'wrong type'", "UPDATE t SET n = 2, n = 3",
+        "DELETE FROM t WHERE nonexistent = 0", "SELECT n FROM t ORDER BY nonexistent LIMIT 0",
+        "SELECT nonexistent FROM t", "SELECT n FROM nonexistent",
+    ]
+    for sql in invalid_exec { error_message(db.exec(sql)) }
+    assert_eq(try read_int(try db.prepare("SELECT n FROM t")), 1)
+
+    let wrong = try db.prepare("UPDATE t SET s = $1")
+    defer wrong.finalize()
+    require(error_message(wrong.bind_text(0, "wrong parameter")) == "unknown SQL parameter index")
+    require(error_message(wrong.exec()) == "unknown SQL parameter index")
+    try wrong.bind_i64(1, 2)
+    require(error_message(wrong.exec()) == "value does not match SQL column type")
+    try wrong.bind_text(1, "")
+    require(error_message(wrong.step()) == "step requires a SELECT statement")
+    assert_eq(try wrong.exec(), 1)
+    error_message(wrong.bind_text(2, "missing index"))
+    error_message(wrong.exec())
+    try wrong.bind_text(1, "good")
+    assert_eq(try wrong.exec(), 1)
+    return Ok(void)
+}
+
+fn transactions() -> Result[void, SqlRuntimeErr] {
+    let db = try SqlDb.open_memory()
+    defer db.close()
+    error_message(db.commit())
+    error_message(db.rollback())
+    assert_eq(try db.exec("CREATE TABLE ledger (id INT, label TEXT, active BOOL)"), 0)
+    assert_eq(try db.exec("INSERT INTO ledger VALUES (1, 'one', TRUE)"), 1)
+    assert_eq(try db.exec("INSERT INTO ledger VALUES (2, 'two', FALSE)"), 1)
+
+    assert_eq(try db.exec("BEGIN TRANSACTION;"), 0)
+    error_message(db.begin())
+    assert_eq(try db.exec("UPDATE ledger SET label = 'changed', active = FALSE WHERE id = 1"), 1)
+    assert_eq(try db.exec("DELETE FROM ledger WHERE id = 2"), 1)
+    assert_eq(try db.exec("INSERT INTO ledger VALUES (3, 'three', TRUE)"), 1)
+    assert_eq(try db.exec("CREATE TABLE byproduct (id INT)"), 0)
+    assert_eq(try db.exec("INSERT INTO byproduct VALUES (4)"), 1)
+    try assert_rows(try db.prepare("SELECT id FROM ledger ORDER BY id"), [1, 3])
+    let rolled_back = try db.prepare("SELECT label FROM ledger WHERE id = 1")
+    defer rolled_back.finalize()
+    require(try rolled_back.step())
+    require((try rolled_back.col_text(0)) == "changed")
+    assert_eq(try db.exec("ROLLBACK TRANSACTION"), 0)
+    require(error_message(rolled_back.step()) == "SELECT cursor's transaction has ended")
+    assert_eq(try rolled_back.exec(), 0)
+    require(try rolled_back.step())
+    require((try rolled_back.col_text(0)) == "one")
+    error_message(db.exec("SELECT id FROM byproduct"))
+
+    let restored = try db.prepare("SELECT * FROM ledger ORDER BY id")
+    defer restored.finalize()
+    require(try restored.step())
+    assert_eq(try restored.col_i64(0), 1)
+    require((try restored.col_text(1)) == "one")
+    assert_eq(try restored.col_i64(2), 1)
+    require(try restored.step())
+    assert_eq(try restored.col_i64(0), 2)
+    require((try restored.col_text(1)) == "two")
+    assert_eq(try restored.col_i64(2), 0)
+    require(!(try restored.step()))
+
+    try db.begin()
+    assert_eq(try db.exec("UPDATE ledger SET id = 11 WHERE id = 1"), 1)
+    error_message(db.exec("UPDATE ledger SET id = 'bad'"))
+    assert_eq(try db.exec("COMMIT"), 0)
+    try assert_rows(try db.prepare("SELECT id FROM ledger ORDER BY id"), [2, 11])
+
+    let guard = try db.transaction()
+    defer guard.rollback_if_uncommitted()
+    error_message(guard.exec("  ROLLBACK TRANSACTION"))
+    assert_eq(try guard.exec("UPDATE ledger SET id = 99"), 2)
+    try guard.rollback()
+    try guard.rollback()
+    error_message(guard.commit())
+    try assert_rows(try db.prepare("SELECT id FROM ledger ORDER BY id"), [2, 11])
+    return Ok(void)
+}
+
+fn wal_io_error() -> SqlRuntimeErr { return SqlRuntimeErr { message: "cannot read test WAL" } }
+
+fn read_wal(fs: OsFs, path: String) -> Result[Bytes, SqlRuntimeErr] {
+    let bytes = fs.read_bytes(path, MAX_WAL) catch { return Err(wal_io_error()) }
+    return Ok(bytes)
+}
+
+@cfg(target_os: "windows")
+extern "C" fn GetFileAttributesExA(path: String, level: i32, info: i64) -> i32
+
+@cfg(target_os: "windows")
+fn file_size(fs: OsFs, path: String) -> Result[i64, SqlRuntimeErr] {
+    // Query metadata without reading through the mandatory journal lock.
+    let info = __alloc_state(36)
+    require(info != 0)
+    defer __free_state(info)
+    require(unsafe { GetFileAttributesExA(path, 0, info) } != 0)
+    return Ok(builtin.to[i64](unsafe { ptr_load[u32](info + 32, 0) }))
+}
+
+fn posix_file_size(fs: OsFs, path: String) -> Result[i64, SqlRuntimeErr] {
+    let bytes = try read_wal(fs, path)
+    defer bytes.destroy()
+    return Ok(bytes.len())
+}
+
+@cfg(target_os: "macos")
+fn file_size(fs: OsFs, path: String) -> Result[i64, SqlRuntimeErr] { return posix_file_size(fs, path) }
+
+@cfg(target_os: "linux")
+fn file_size(fs: OsFs, path: String) -> Result[i64, SqlRuntimeErr] { return posix_file_size(fs, path) }
+
+fn write_wal(fs: OsFs, path: String, bytes: Bytes) -> void {
+    fs.write_bytes_atomic(path, bytes) catch { require(false) }
+}
+
+fn same_wal(fs: OsFs, path: String, expected: Bytes) -> Result[void, SqlRuntimeErr] {
+    let actual = try read_wal(fs, path)
+    defer actual.destroy()
+    require(actual.eq(expected))
+    return Ok(void)
+}
+
+fn wal_recovery(fs: OsFs, directory: String) -> Result[void, SqlRuntimeErr] {
+    let path = directory + "/database.wal"
+    let torn = directory + "/torn.wal"
+    let corrupt = directory + "/corrupt.wal"
+    defer {
+        fs.remove(path) catch {}
+        fs.remove(torn) catch {}
+        fs.remove(corrupt) catch {}
+    }
+    let mut previous_size = 0
+    let mut committed_size = 0
+    let mut guard: Option[TxGuard] = None
+    let outstanding = {
+        let db = try SqlDb.open(path)
+        defer db.close()
+        error_message(SqlDb.open(path))
+        try db.begin()
+        assert_eq(try db.exec("CREATE TABLE t (id INT, name TEXT, flag BOOL)"), 0)
+        assert_eq(try db.exec("INSERT INTO t VALUES (-9223372036854775808, '猫', TRUE)"), 1)
+        assert_eq(try file_size(fs, path), 0)
+        try db.commit()
+        previous_size = try file_size(fs, path)
+        require(previous_size > 0)
+        assert_eq(try db.exec("CREATE TABLE IF NOT EXISTS t (id INT)"), 0)
+        assert_eq(try file_size(fs, path), previous_size)
+
+        try db.begin()
+        assert_eq(try db.exec("UPDATE t SET name = 'durable', flag = FALSE"), 1)
+        assert_eq(try db.exec("INSERT INTO t (id) VALUES (2)"), 1)
+        assert_eq(try file_size(fs, path), previous_size)
+        try db.commit()
+        committed_size = try file_size(fs, path)
+        require(committed_size > previous_size)
+
+        guard = Some(try db.transaction())
+        assert_eq(try db.exec("DELETE FROM t"), 2)
+        assert_eq(try file_size(fs, path), committed_size)
+        try db.prepare("SELECT id FROM t")
+    }
+    defer outstanding.finalize()
+    require(error_message(outstanding.step()) == "database is closed")
+    let Some(closed_guard) = guard else { return Err(wal_io_error()) }
+    require(error_message(closed_guard.commit()) == "database is closed")
+    assert_eq(try file_size(fs, path), committed_size)
+
+    {
+        let rebuilt = try SqlDb.open(path)
+        defer rebuilt.close()
+        let rows = try rebuilt.prepare("SELECT * FROM t ORDER BY id")
+        defer rows.finalize()
+        require(try rows.step())
+        assert_eq(try rows.col_i64(0), MIN_I64)
+        require((try rows.col_text(1)) == "durable")
+        assert_eq(try rows.col_i64(2), 0)
+        require(try rows.step())
+        assert_eq(try rows.col_i64(0), 2)
+        error_message(rows.col_i64(2))
+        require(!(try rows.step()))
+    }
+
+    let complete = try read_wal(fs, path)
+    defer complete.destroy()
+    let frame_size = committed_size - previous_size
+    assert_eq(complete.len(), committed_size)
+    for n in [1, 15, 16, frame_size / 2, frame_size - 1] {
+        let prefix = complete.slice(0, previous_size + n) catch { return Err(wal_io_error()) }
+        write_wal(fs, torn, prefix)
+        prefix.destroy()
+        {
+            let recovered = try SqlDb.open(torn)
+            defer recovered.close()
+            let old = try recovered.prepare("SELECT name, flag FROM t")
+            defer old.finalize()
+            require(try old.step())
+            require((try old.col_text(0)) == "猫")
+            assert_eq(try old.col_i64(1), 1)
+            require(!(try old.step()))
+            assert_eq(try file_size(fs, torn), previous_size)
+            assert_eq(try recovered.exec("UPDATE t SET id = 7"), 1)
+        }
+        let reopened = try SqlDb.open(torn)
+        defer reopened.close()
+        assert_eq(try read_int(try reopened.prepare("SELECT id FROM t")), 7)
+    }
+
+    // Damage the header and then the footer independently. Neither should
+    // be recovered as a torn write or cause changes to the file.
+    for offset in [previous_size + 12, committed_size - 8] {
+        let Some(original) = complete.at(offset) else { require(false); return Ok(void) }
+        complete.set(offset, original ^ 1) catch { require(false) }
+        write_wal(fs, corrupt, complete)
+        require(contains(error_message(SqlDb.open(corrupt)), "checksum"))
+        try same_wal(fs, corrupt, complete)
+        complete.set(offset, original) catch { require(false) }
+    }
+    return Ok(void)
+}
+
+extern "C" fn getrlimit(resource: i32, limits: i64) -> i32
+extern "C" fn setrlimit(resource: i32, limits: i64) -> i32
+extern "C" fn signal(number: i32, handler: i64) -> i64
+
+fn posix_wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlRuntimeErr] {
+    defer { fs.remove(path) catch {} }
+    {
+        let db = try SqlDb.open(path)
+        defer db.close()
+        try db.exec("CREATE TABLE t (id INT)")
+        try db.exec("INSERT INTO t VALUES (1)")
+        let committed = try read_wal(fs, path)
+        defer committed.destroy()
+        let limits = __alloc_state(32)
+        require(limits != 0)
+        defer __free_state(limits)
+        assert_eq(builtin.to[i64](unsafe { getrlimit(1, limits) }), 0) // RLIMIT_FSIZE
+        let restricted = limits + 16
+        unsafe {
+            ptr_store[u64](restricted, 0, builtin.lossy_to[u64](committed.len() + 17))
+            ptr_store[u64](restricted, 1, ptr_load[u64](limits, 1))
+        }
+        let previous_handler = unsafe { signal(25, 1) } // SIGXFSZ, SIG_IGN
+        require(previous_handler != -1)
+        assert_eq(builtin.to[i64](unsafe { setrlimit(1, restricted) }), 0)
+        error_message(db.exec("INSERT INTO t VALUES (2)"))
+        try same_wal(fs, path, committed)
+        assert_eq(try read_int(try db.prepare("SELECT id FROM t")), 1)
+        try db.begin()
+        assert_eq(try db.exec("UPDATE t SET id = 3"), 1)
+        error_message(db.commit())
+        try db.rollback()
+        try same_wal(fs, path, committed)
+        assert_eq(try read_int(try db.prepare("SELECT id FROM t")), 1)
+
+        assert_eq(builtin.to[i64](unsafe { setrlimit(1, limits) }), 0)
+        require(unsafe { signal(25, previous_handler) } != -1)
+        assert_eq(try db.exec("UPDATE t SET id = 4"), 1)
+    }
+    let reopened = try SqlDb.open(path)
+    defer reopened.close()
+    assert_eq(try read_int(try reopened.prepare("SELECT id FROM t")), 4)
+    return Ok(void)
+}
+
+@cfg(target_os: "macos")
+fn wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlRuntimeErr] { return posix_wal_write_failure(fs, path) }
+
+@cfg(target_os: "linux")
+fn wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlRuntimeErr] { return posix_wal_write_failure(fs, path) }
+
+@cfg(target_os: "windows")
+fn wal_write_failure(fs: OsFs, path: String) -> Result[void, SqlRuntimeErr] { return Ok(void) }
+
+extern "C" fn keel_os_thread_start(out: i64, entry: extern "C" fn(i64) -> void, data: i64) -> bool
+extern "C" fn keel_os_thread_join(thread: i64) -> void
+extern "C" fn keel_monotonic_now_ns() -> u64
+
+fn deadline(milliseconds: u64) -> i64 {
+    return builtin.lossy_to[i64](unsafe { keel_monotonic_now_ns() } + milliseconds * 1000000)
+}
+
+struct ConcurrentSql {
+    ticket: SqlTicket,
+    started: Completion,
+    finished: Completion,
+    ready: Semaphore,
+    start: Semaphore,
+    observed: i64,
+}
+
+fn observe_transaction(shared: ConcurrentSql) -> Result[void, SqlRuntimeErr] {
+    require(error_message(sql_transaction(shared.ticket, SqlCommand.Commit)) == "no transaction owned by this thread")
+    require(error_message(sql_transaction(shared.ticket, SqlCommand.Rollback)) == "no transaction owned by this thread")
+    shared.started.complete()
+    let value = try read_int(try sql_prepare(shared.ticket, "SELECT n FROM counter"))
+    unsafe { ptr_store[i64](shared.observed, 0, value) }
+    shared.finished.complete()
+    return Ok(void)
+}
+
+fn increment_counter(shared: ConcurrentSql) -> Result[void, SqlRuntimeErr] {
+    let read = try sql_prepare(shared.ticket, "SELECT n FROM counter")
+    defer read.finalize()
+    let update = try sql_prepare(shared.ticket, "UPDATE counter SET n = $1")
+    defer update.finalize()
+    shared.ready.release()
+    shared.start.acquire()
+    for _ in 0..ITERATIONS {
+        try sql_transaction(shared.ticket, SqlCommand.Begin)
+        assert_eq(try read.exec(), 0)
+        require(try read.step())
+        let number = try read.col_i64(0)
+        try update.bind_i64(1, number + 1)
+        assert_eq(try update.exec(), 1)
+        try sql_transaction(shared.ticket, SqlCommand.Commit)
+    }
+    return Ok(void)
+}
+
+fn concurrent_transactions() -> Result[void, SqlRuntimeErr] {
+    // Native callbacks borrow the ticket underneath the unique public
+    // owner. The main thread closes it after joining every worker.
+    let db = try SqlDb.open_memory()
+    defer db.close()
+    assert_eq(try db.exec("CREATE TABLE counter (n INT)"), 0)
+    assert_eq(try db.exec("INSERT INTO counter VALUES (0)"), 1)
+    try db.begin()
+    assert_eq(try db.exec("UPDATE counter SET n = 99"), 1)
+
+    let observed = __alloc_state(8)
+    let shared_slot = __alloc_state(sizeof[ConcurrentSql]())
+    let threads = __alloc_state(WORKERS * 8)
+    require(observed != 0 && shared_slot != 0 && threads != 0)
+    defer {
+        __free_state(threads)
+        __free_state(observed)
+        __free_state(shared_slot)
+    }
+    let started = Completion.create()
+    defer started.destroy()
+    let finished = Completion.create()
+    defer finished.destroy()
+    let ready = Semaphore.create(0)
+    defer ready.destroy()
+    let start = Semaphore.create(0)
+    defer start.destroy()
+    let shared = ConcurrentSql {
+        ticket: db.ticket, started: started, finished: finished, ready: ready, start: start, observed: observed,
+    }
+    unsafe { ptr_store[ConcurrentSql](shared_slot, 0, shared) }
+    let observer: extern "C" fn(i64) -> void = |data: i64| {
+        observe_transaction(unsafe { ptr_load[ConcurrentSql](data, 0) }) catch error {
+            println(error.message)
+            require(false)
+        }
+    }
+    require(unsafe { keel_os_thread_start(threads, observer, shared_slot) })
+    started.wait_until(deadline(5000)) catch { require(false) }
+    let mut blocked = false
+    finished.wait_until(deadline(30)) catch { blocked = true }
+    require(blocked)
+    try db.rollback()
+    finished.wait_until(deadline(5000)) catch { require(false) }
+    unsafe { keel_os_thread_join(ptr_load[i64](threads, 0)) }
+    assert_eq(unsafe { ptr_load[i64](observed, 0) }, 0)
+
+    let writer: extern "C" fn(i64) -> void = |data: i64| {
+        increment_counter(unsafe { ptr_load[ConcurrentSql](data, 0) }) catch error {
+            println(error.message)
+            require(false)
+        }
+    }
+    for i in 0..WORKERS {
+        require(unsafe { keel_os_thread_start(threads + i * 8, writer, shared_slot) })
+    }
+    for _ in 0..WORKERS { ready.acquire() }
+    for _ in 0..WORKERS { start.release() }
+    for i in 0..WORKERS { unsafe { keel_os_thread_join(ptr_load[i64](threads, i)) } }
+    assert_eq(try read_int(try db.prepare("SELECT n FROM counter")), WORKERS * ITERATIONS)
+    return Ok(void)
+}
+
+fn legacy_wal(fs: OsFs, directory: String) -> Result[void, SqlRuntimeErr] {
+    let old = directory + "/legacy.wal"
+    let current = directory + "/current.wal"
+    defer {
+        fs.remove(old) catch {}
+        fs.remove(current) catch {}
+    }
+    // One committed frame emitted by the former C engine for the SQL below.
+    let hex = "4b534c315f0000000000000061bcb2ea0100000000000000030000000000" +
+        "00006f6c6403000000000000000100000000000000020000000000000069" +
+        "6402040000000000000074657874030400000000000000666c61670401f9" +
+        "ffffffffffffff010300000000000000e78cab01015fcd8a15444f4e45"
+    let data = hex_decode(hex) catch { return Err(wal_io_error()) }
+    let bytes = Bytes.with_capacity(data.len()) catch { return Err(wal_io_error()) }
+    defer bytes.destroy()
+    for i in 0..data.len() {
+        bytes.push_byte(data.at(i) ?? 0) catch { return Err(wal_io_error()) }
+    }
+    write_wal(fs, old, bytes)
+    {
+        let db = try SqlDb.open(old)
+        defer db.close()
+        let row = try db.prepare("SELECT * FROM old")
+        defer row.finalize()
+        require(try row.step())
+        assert_eq(try row.col_i64(0), -7)
+        require((try row.col_text(1)) == "猫")
+        assert_eq(try row.col_i64(2), 1)
+        require(!(try row.step()))
+    }
+    {
+        let db = try SqlDb.open(current)
+        defer db.close()
+        try db.begin()
+        try db.exec("CREATE TABLE old (id INT, text TEXT, flag BOOL)")
+        try db.exec("INSERT INTO old VALUES (-7, '猫', TRUE)")
+        try db.commit()
+    }
+    try same_wal(fs, current, bytes)
+    return Ok(void)
+}
+
+fn run_suite(fs: OsFs, directory: String) -> Result[void, SqlRuntimeErr] {
+    try crud_and_binding()
+    try rejected_queries()
+    try transactions()
+    try wal_recovery(fs, directory)
+    try legacy_wal(fs, directory)
+    try wal_write_failure(fs, directory + "/write-failure.wal")
+    try concurrent_transactions()
+    return Ok(void)
+}
+
+fn main() -> i64 {
+    let fs = OsFs.open(".") catch { return 1 }
+    defer fs.destroy()
+    let directory = fs.temp_dir() catch { return 1 }
+    defer { fs.remove(directory) catch {} }
+    run_suite(fs, directory) catch error { println(error.message); return 1 }
+    println("embedded SQL comprehensive suite PASS")
+    return 0
+}
+
+// BEGIN compile-fail missing-text E0202
+//| import std.sql
+//| fn reject(move stmt: SqlStmt) -> void {
+//|     defer stmt.finalize()
+//|     stmt.bind_text(1, None) catch {}
+//| }
+// END compile-fail
+
+// BEGIN compile-fail finalized-statement E0208
+//| import std.sql
+//| fn reject(move stmt: SqlStmt) -> void {
+//|     stmt.finalize()
+//|     stmt.finalize()
+//|     stmt.step() catch {}
+//|     stmt.col_text(0) catch {}
+//| }
+// END compile-fail
+
+// BEGIN compile-fail closed-database E0208
+//| import std.sql
+//| fn reject(move db: SqlDb) -> void {
+//|     db.close()
+//|     db.begin() catch {}
+//| }
+// END compile-fail

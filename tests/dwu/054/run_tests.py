@@ -259,7 +259,7 @@ def daemon(executable, root, certs, uds, identity="server"):
                     line = ready.get(timeout=10)
                 except Empty:
                     line = b""
-                match = re.fullmatch(rb"keel-obsd listening on port ([0-9]+)\r?\n", line)
+                match = re.fullmatch(rb"(?:kova|keel)-obsd listening on port ([0-9]+)\r?\n", line)
                 if not match:
                     stderr.seek(0)
                     raise AssertionError(f"daemon startup failed: {line!r} {stderr.read()!r}")

@@ -13,9 +13,9 @@ if [[ -z "${KOVA_BIN:-}" && -z "${KEELC:-}" ]]; then
         KOVA_BIN="${!legacy_bin}"
     fi
 fi
-compiler="${KOVA_BIN:-${KEELC:-$root/build/keelc}}"
+compiler="${KOVA_BIN:-${KEELC:-$root/build/kova}}"
 if [[ ! -x "$compiler" && -z "${KOVA_BIN:-}" && -z "${KEELC:-}" ]]; then
-    compiler="$(command -v keelc || true)"
+    compiler="$(command -v kova || true)"
 fi
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/kova-dwu-003.XXXXXX")"
 
@@ -25,7 +25,7 @@ cleanup() {
 trap cleanup EXIT
 
 if [[ -z "$compiler" || ! -x "$compiler" ]]; then
-    printf 'compiler not executable: %s\n' "${compiler:-keelc}" >&2
+    printf 'compiler not executable: %s\n' "${compiler:-kova}" >&2
     exit 1
 fi
 

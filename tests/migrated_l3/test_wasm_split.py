@@ -1,7 +1,7 @@
 """Black-box migration of tests/test_wasm_split.cpp.
 
 Run with the build's public Stage-1 keelc:
-    python3 tests/migrated_l3/test_wasm_split.py /path/to/keelc
+    python3 tests/migrated_l3/test_wasm_split.py /path/to/kova
 
 Each case owns a fresh temporary project, cache, trace, symbol table and plan
 directory. The analyzer and layered build are the existing public artifacts;
@@ -923,15 +923,15 @@ def compiler_from_environment():
             return value
     root = Path(__file__).resolve().parents[2]
     candidates = [
-        root / "build/macos-arm64-release/keelc",
-        root / "build/macos-arm64-debug/keelc",
-        root / "build/linux-x64-release/keelc",
-        root / "build/linux-x64-debug/keelc",
+        root / "build/macos-arm64-release/kova",
+        root / "build/macos-arm64-debug/kova",
+        root / "build/linux-x64-release/kova",
+        root / "build/linux-x64-debug/kova",
     ]
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return str(candidate)
-    found = shutil.which("keelc")
+    found = shutil.which("kova")
     return found
 
 
@@ -941,10 +941,10 @@ def load_compiler(argv):
     args = parser.parse_args(argv)
     compiler = args.compiler or compiler_from_environment()
     if compiler is None:
-        parser.error("pass the build's public keelc path or set KEELC")
+        parser.error("pass the build's public kova path or set KEELC")
     compiler = Path(compiler).resolve()
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
-        parser.error(f"keelc is not executable: {compiler}")
+        parser.error(f"kova is not executable: {compiler}")
     return compiler
 
 

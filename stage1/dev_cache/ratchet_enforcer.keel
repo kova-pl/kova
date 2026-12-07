@@ -5,7 +5,9 @@
 package dev_cache
 
 import wire_canonical
-import std.collections.{Vec}
+import std.collections.{Vec, HashSet}
+import std.encoding.{hex_decode}
+import std.text.{trim, split_vec, starts_with, replace_all, byte_slice, parse_i64}
 
 pub const RATCHET_LOCK_OK: i64 = 0
 pub const RATCHET_LOCK_ERR_MISSING_WIRE_TAG: i64 = 101
@@ -62,6 +64,43 @@ pub struct PurityViolationReport {
     pub root_invariant_fn_id: i64
     pub offending_fn_id: i64
     pub hop_depth: i64
+}
+
+pub fn parse_wire_ratchet_records(text: String) -> Result[Vec[LockedRatchetRecord], String] {
+    let lines = split_vec(text, "\n")
+    defer lines.destroy()
+    let records = Vec[LockedRatchetRecord].new()
+    let seen = HashSet[i64].create()
+    defer seen.destroy()
+    let mut complete = false
+    defer { if !complete { records.destroy() } }
+    for i in 0..lines.len() {
+        let line = trim(lines.index_get(i))
+        if line == "" || starts_with(line, "#") { continue }
+        let fields = split_vec(replace_all(line, "\t", " "), " ")
+        defer fields.destroy()
+        let words = Vec[String].new()
+        defer words.destroy()
+        for field in fields { if field != "" { words.push(field) } }
+        let error = f"invalid wire ratchet record at line {i + 1}"
+        if words.len() != 6 { return Err(error) }
+        let tag = words.index_get(0)
+        if tag.len != 6 || !starts_with(tag, "0x") { return Err(error) }
+        let digits = hex_decode(byte_slice(tag, 2, 6)) catch { return Err(error) }
+        let number = builtin.to[i64](digits.at(0) ?? 0) * 256 + builtin.to[i64](digits.at(1) ?? 0)
+        let semantic = parse_i64(words.index_get(3)) ?? { return Err(error) }
+        let kind = words.index_get(4)
+        let status = words.index_get(5)
+        if number == 0 || !seen.insert(number) || semantic <= 0 ||
+            (kind != "core" && kind != "ext") || (status != "active" && status != "tombstone") {
+            return Err(error)
+        }
+        records.push(LockedRatchetRecord { lock_line: i + 1, wire_tag_u16: number,
+            semantic_id: semantic, is_extension: kind == "ext", is_tombstone: status == "tombstone" })
+    }
+    if records.is_empty() { return Err("empty wire ratchet") }
+    complete = true
+    return Ok(records)
 }
 
 // Verify candidate persistent AST/HIR/MIR/Type declarations against `contracts/wire_ratchet.lock`.

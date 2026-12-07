@@ -1,4 +1,4 @@
-"""Run with python3 test_snapshot_lock.py /path/to/keelc [--sanitize=mem] on POSIX."""
+"""Run with python3 test_snapshot_lock.py /path/to/kova [--sanitize=mem] on POSIX."""
 
 import argparse
 from contextlib import contextmanager, suppress

@@ -268,7 +268,7 @@ def host_os() -> str:
 
 def infer_stage_os(build_dir: Path) -> str:
     if (
-        (build_dir / "stage1-bin/keelc.exe").is_file()
+        (build_dir / "stage1-bin/kova.exe").is_file()
         or (build_dir / "keel_llvm_bridge.lib").is_file()
         or (build_dir / "keel_rt.lib").is_file()
     ):
@@ -280,8 +280,8 @@ def executable_artifact(relative: str, source: Path) -> bool:
     return (
         bool(source.lstat().st_mode & 0o111)
         or relative.endswith(".exe")
-        or relative == "keel-obsd"
-        or relative.startswith("stage1-bin/keelc")
+        or relative == "kova-obsd"
+        or relative.startswith("stage1-bin/kova")
     )
 
 
@@ -290,17 +290,17 @@ def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str
         suffix = ".exe" if os_name == "windows" else ""
         located = [
             (
-                f"stage1-bin/keelc{suffix}",
+                f"stage1-bin/kova{suffix}",
                 exact_artifact(
-                    build_dir, f"stage1-bin/keelc{suffix}", "stage1 compiler", required=True
+                    build_dir, f"stage1-bin/kova{suffix}", "stage1 compiler", required=True
                 ),
             )
         ]
         obsd = exact_artifact(
-            build_dir, f"keel-obsd{suffix}", "keel-obsd", required=False
+            build_dir, f"kova-obsd{suffix}", "kova-obsd", required=False
         )
         if obsd is not None:
-            located.append((f"keel-obsd{suffix}", obsd))
+            located.append((f"kova-obsd{suffix}", obsd))
         backend = exact_artifact(build_dir, BACKEND_FILE, BACKEND_FILE, required=True)
         located.append((BACKEND_FILE, backend))
         return located
@@ -596,11 +596,11 @@ def expected_files(layer: str, files: dict[str, dict]) -> None:
         return
     elif layer == "compiler":
         compiler = (
-            "stage1-bin/keelc.exe" if "stage1-bin/keelc.exe" in files else "stage1-bin/keelc"
+            "stage1-bin/kova.exe" if "stage1-bin/kova.exe" in files else "stage1-bin/kova"
         )
         require(compiler)
         require(BACKEND_FILE)
-        expected = {compiler, BACKEND_FILE, "keel-obsd.exe", "keel-obsd"}
+        expected = {compiler, BACKEND_FILE, "kova-obsd.exe", "kova-obsd"}
     else:
         raise CacheError(f"cache manifest has an unexpected layer: {layer}")
     for relative in files:
@@ -705,11 +705,11 @@ def restore_layer(
     if layer == "runtime":
         return {"runtime_dir": str(destination_root)}
     compiler_name = (
-        "keelc.exe" if "stage1-bin/keelc.exe" in manifest["files"] else "keelc"
+        "kova.exe" if "stage1-bin/kova.exe" in manifest["files"] else "kova"
     )
     compiler = destination_root / "stage1-bin" / compiler_name
     result = {"stage1_compiler": str(compiler)}
-    obsd_name = "keel-obsd.exe" if "keel-obsd.exe" in manifest["files"] else "keel-obsd"
+    obsd_name = "kova-obsd.exe" if "kova-obsd.exe" in manifest["files"] else "kova-obsd"
     if obsd_name in manifest["files"]:
         result["obsd_bin"] = str(destination_root / obsd_name)
     return result

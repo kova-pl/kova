@@ -2,6 +2,8 @@ package keelc_stage1
 
 import runtime_abi
 import state
+import opt.table_derive_json.{JsonField, TableDeriveJson, emit_json_table_from}
+import std.collections.{Vec}
 
 // Adapters used by the generated codecs in addition to the public JSON cursor.
 fn json_recipe_support(st: CompilerState) {
@@ -240,6 +242,33 @@ fn json_write_field(st: CompilerState, out: i64, member: WireMember, key: String
     if member.omit_none { buf_push_str(out, "}\n") }
 }
 
+fn json_write_field_table(st: CompilerState, ty: i64, out: i64) -> bool {
+    let count = svec_len(member_names(st, ty))
+    if count > 65536 { return false }
+    let members = Vec[WireMember].with_capacity(count)
+    defer members.destroy()
+    for i in 0..count { members.push(wire_member(st, ty, i, WIRE_WRITE)) }
+    let data = emit_json_table_from(count, |i: i64| {
+        let member = members.index_get(i)
+        // Code generation addresses declaration slots. Native layout is
+        // resolved later and remains independent of JSON field order.
+        return JsonField { name: member.wire_name, offset: i, type_tag: 0, flags: if member.skipped { 1 } else { 0 } }
+    }) catch { return false }
+    defer data.destroy()
+    let table = TableDeriveJson.open(data) catch { return false }
+    let generated = buf_new()
+    defer { unsafe { keel_buf_free(generated) } }
+    for i in 0..table.len() {
+        let row = table.field(i) catch { return false }
+        if row.field.flags == 0 {
+            json_write_field(st, generated, members.index_get(row.field.offset), row.field.name)
+        }
+    }
+    buf_push_str(out, buf_as_str(generated))
+    hfc_debug("JSON derive field table: " + aggregate_name(st, ty))
+    return true
+}
+
 fn json_recipe_write(st: CompilerState, ty: i64, out: i64) {
     let fields = member_names(st, ty)
     let types = member_types(st, ty)
@@ -282,11 +311,13 @@ fn json_recipe_write(st: CompilerState, ty: i64, out: i64) {
         json_write_field(st, out, wire_member(st, ty, 0, WIRE_WRITE), "")
     } else {
         buf_push_str(out, "builder.begin_object()\n")
-        let mut i = 0
-        while i < svec_len(fields) {
-            let field = wire_member(st, ty, i, WIRE_WRITE)
-            json_write_field(st, out, field, field.wire_name)
-            i += 1
+        if !json_write_field_table(st, ty, out) {
+            let mut i = 0
+            while i < svec_len(fields) {
+                let field = wire_member(st, ty, i, WIRE_WRITE)
+                json_write_field(st, out, field, field.wire_name)
+                i += 1
+            }
         }
         buf_push_str(out, "builder.end_object()\n")
     }

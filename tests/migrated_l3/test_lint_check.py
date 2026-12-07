@@ -7,7 +7,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 import unittest
 ROOT = Path(__file__).resolve().parents[2]
@@ -86,7 +85,7 @@ class LintCheckMigrationTests(unittest.TestCase):
 
     def run_cli(self, arguments, compiler=None, cwd=None, env=None, timeout=120):
         executable = compiler or COMPILER
-        self.assertTrue(executable, 'a keelc executable is required')
+        self.assertTrue(executable, 'a kova executable is required')
         return subprocess.run([str(executable), *(str(argument) for argument in arguments)], capture_output=True, text=True, cwd=None if cwd is None else str(cwd), env=self.base_env if env is None else env, timeout=timeout)
 
     def run_lint(self, *arguments, compiler=None, cwd=None, env=None, timeout=120):
@@ -835,37 +834,54 @@ class LintCheckMigrationTests(unittest.TestCase):
         ignored.parent.mkdir(parents=True, exist_ok=True)
         source = self.write('sub/main.keel', 'package watch.main\npub fn main() -> i64 {\n    let value: i64 = "broken"\n    return value\n}\n')
 
-        def writer():
-            time.sleep(0.7)
-            ignored.write_text('package watch.ignored\npub fn broken() -> i64 { return "text" }\n')
-            added.write_text('package watch.added\npub fn added() -> i64 { return 1 }\n')
-            time.sleep(1.3)
-            source.write_text('package watch.main\npub fn main() -> i64 {\n    let value: i64 = 42\n    return value\n}\n')
-        thread = threading.Thread(target=writer, daemon=True)
-        thread.start()
-        try:
-            watched = self.run_check(source, '--watch', '--watch-cycles=3', cwd=self.fixture, timeout=60)
-        finally:
-            thread.join(timeout=10)
-        self.assertEqual(watched.returncode, 0, 'watch must exit 0 after the edited target becomes clean: ' + watched.stderr + watched.stdout)
-        self.assertIn('[watch]', watched.stdout)
-        self.assertIn('changed:', watched.stdout, 'watch must delimit changed-file re-checks with a timestamp')
-        self.assertIn('0 passed, 1 failed', watched.stdout, f'watch must report the initial failing check: {watched.stdout}')
+        log = self.tmp / 'watch.log'
+        deadline = time.monotonic() + 60
+        with log.open('wb') as output, subprocess.Popen(
+            [COMPILER, 'check', str(source), '--watch', '--watch-cycles=3'],
+            cwd=self.fixture, env=self.base_env, stdout=output, stderr=subprocess.STDOUT,
+        ) as watched:
+            def wait_for_report(summary):
+                while True:
+                    report = log.read_text(encoding='utf-8', errors='replace')
+                    if summary in report:
+                        return
+                    if watched.poll() is not None or time.monotonic() >= deadline:
+                        self.fail(f'watch did not report {summary!r}:\n{report}')
+                    time.sleep(0.05)
+
+            def edit(path, contents):
+                staged = self.tmp / path.name
+                staged.write_text(contents, encoding='utf-8')
+                staged.replace(path)
+
+            try:
+                wait_for_report('checked 1 target(s): 0 passed, 1 failed')
+                edit(ignored, 'package watch.ignored\npub fn broken() -> i64 { return "text" }\n')
+                edit(added, 'package watch.added\npub fn added() -> i64 { return 1 }\n')
+                wait_for_report('checked 2 target(s): 1 passed, 1 failed')
+                edit(source, 'package watch.main\npub fn main() -> i64 {\n    let value: i64 = 42\n    return value\n}\n')
+                watched.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                if watched.poll() is None:
+                    watched.kill()
+        report = log.read_text(encoding='utf-8', errors='replace')
+        self.assertEqual(watched.returncode, 0, 'watch must exit 0 after the edited target becomes clean: ' + report)
+        self.assertIn('[watch]', report)
+        self.assertIn('changed:', report, 'watch must delimit changed-file re-checks with a timestamp')
 
         def displayed_path(text):
             path = Path(text)
             return canonical_path(path if path.is_absolute() else self.fixture / path)
         observed = set()
-        for line in watched.stdout.splitlines():
+        for line in report.splitlines():
             if line.startswith('[watch]') and 'changed: ' in line:
                 observed.add(displayed_path(line.split('changed: ', 1)[1]))
             elif line.startswith('checking '):
                 observed.add(displayed_path(line.removeprefix('checking ')))
-        self.assertIn(canonical_path(added), observed, f'watch must discover a newly created .keel file: {watched.stdout}')
+        self.assertIn(canonical_path(added), observed, f'watch must discover a newly created .keel file: {report}')
         self.assertNotIn(canonical_path(untargeted), observed)
-        self.assertNotIn(canonical_path(ignored), observed, 'watch must skip existing neighbors and files created in sibling directories: ' + watched.stdout)
-        self.assertIn('checked 2 target(s): 1 passed, 1 failed', watched.stdout)
-        self.assertIn('1 passed, 0 failed', watched.stdout, 'watch must re-check the discovered target and its repaired sibling')
+        self.assertNotIn(canonical_path(ignored), observed, 'watch must skip existing neighbors and files created in sibling directories: ' + report)
+        self.assertIn('checked 1 target(s): 1 passed, 0 failed', report, 'watch must re-check the repaired target')
 
     def test_lint_symlink_dispatch(self):
         """C++ 2018-2031: a symlinked keel binary still dispatches lint."""
@@ -901,7 +917,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         """Blocked runtime OOM rollback mapping (C++ 1917-1961)."""
 
 def default_compiler():
-    candidate = ROOT / 'build/macos-arm64-release/keelc'
+    candidate = ROOT / 'build/macos-arm64-release/kova'
     return str(candidate) if candidate.is_file() else ''
 
 def main():
@@ -912,7 +928,7 @@ def main():
     global COMPILER, BOOTSTRAP
     compiler = arguments.compiler or default_compiler()
     if not compiler:
-        parser.error('provide the path to keelc')
+        parser.error('provide the path to kova')
     if not Path(compiler).is_file():
         parser.error(f'compiler does not exist: {compiler}')
     COMPILER = canonical_path(compiler)

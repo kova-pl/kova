@@ -1,0 +1,145 @@
+package keelc_stage1
+
+import llvm_kir_parse.{LkpFunc, LkpModule}
+import std.collections.{HashMap}
+
+pub enum DirectOp {
+    Constant(i64, bool),
+    GetLocal(i64),
+    SetLocal(i64, bool),
+    Add(bool), Sub(bool), Mul(bool), And(bool), Or(bool), Xor(bool),
+    Call(i64),
+}
+
+pub fn direct_integer_width(module: LkpModule, type_id: i64) -> i64 {
+    if type_id < 0 { return 0 }
+    let kind = module.types.index_get(type_id).kind
+    if kind == "i32" || kind == "u32" { return 32 }
+    if kind == "i64" || kind == "u64" { return 64 }
+    return 0
+}
+
+pub fn direct_signature_supported(module: LkpModule, function: LkpFunc) -> bool {
+    if function.borrow_mut_self || function.suspension == "may_suspend" ||
+        direct_integer_width(module, function.signature.result) == 0 { return false }
+    for param in function.signature.params {
+        if direct_integer_width(module, param.type_id) == 0 { return false }
+    }
+    return true
+}
+
+struct DirectBody {
+    module: LkpModule,
+    functions: HashMap[String, i64],
+    locals: HashMap[String, i64],
+    emit: fn(DirectOp) -> Result[void, String],
+}
+
+fn direct_literal(module: LkpModule, index: i64) -> Option[u64] {
+    let expr = module.instructions.index_get(index)
+    if expr.opcode != "scalar" && expr.opcode != "int" { return None }
+    return expr.operands.index_get(expr.operands.len() - 1).integer_bits
+}
+
+// Ordinary integer arithmetic traps on overflow. Fold it only when both
+// operands are literals and the result fits the KIR type.
+fn direct_checked_literal(module: LkpModule, type_id: i64, op: String, left: u64, right: u64) -> Option[i64] {
+    let kind = module.types.index_get(type_id).kind
+    if kind == "u32" || kind == "u64" {
+        let result = if op == "+" { left.checked_add(right) }
+            else if op == "-" { left.checked_sub(right) } else { left.checked_mul(right) }
+        let bits = result ?? { return None }
+        if kind == "u32" && bits > 4294967295 { return None }
+        return Some(builtin.bitcast[i64](bits))
+    }
+    let a = builtin.bitcast[i64](left)
+    let b = builtin.bitcast[i64](right)
+    let result = if op == "+" { a.checked_add(b) }
+        else if op == "-" { a.checked_sub(b) } else { a.checked_mul(b) }
+    let value = result ?? { return None }
+    if kind == "i32" && (value < -2147483648 || value > 2147483647) { return None }
+    return Some(value)
+}
+
+fn direct_expr(body: DirectBody, index: i64, width: i64, depth: i64) -> Result[void, String] {
+    let expr = body.module.instructions.index_get(index)
+    if depth > 128 { return Err("expression nesting exceeds direct backend limit") }
+    if width == 0 || direct_integer_width(body.module, expr.type_id) != width {
+        return Err("unsupported KIR type in " + expr.opcode)
+    }
+    let args = expr.operands
+    let wide = width == 64
+    if expr.opcode == "scalar" || expr.opcode == "int" {
+        let value = args.index_get(args.len() - 1).integer_bits ?? { return Err("unsupported integer literal") }
+        return body.emit(DirectOp.Constant(builtin.bitcast[i64](value), wide))
+    }
+    if expr.opcode == "var" {
+        let local = body.locals.get(args.index_get(0).text) ?? { return Err("unsupported KIR binding") }
+        return body.emit(DirectOp.GetLocal(local))
+    }
+    if expr.opcode == "bin" || expr.opcode == "intop" {
+        let op = args.index_get(0).text
+        if op == "+" || op == "-" || op == "*" {
+            let reason = "checked KIR arithmetic requires LLVM: " + op
+            let left = direct_literal(body.module, args.index_get(1).index) ?? { return Err(reason) }
+            let right = direct_literal(body.module, args.index_get(2).index) ?? { return Err(reason) }
+            let value = direct_checked_literal(body.module, expr.type_id, op, left, right) ?? { return Err(reason) }
+            return body.emit(DirectOp.Constant(value, wide))
+        }
+        let instruction = if op == "wrapping_add" { DirectOp.Add(wide) }
+            else if op == "wrapping_sub" { DirectOp.Sub(wide) }
+            else if op == "wrapping_mul" { DirectOp.Mul(wide) }
+            else if op == "&" { DirectOp.And(wide) }
+            else if op == "|" { DirectOp.Or(wide) }
+            else if op == "^" { DirectOp.Xor(wide) }
+            else { return Err("unsupported KIR binary operator " + op) }
+        try direct_expr(body, args.index_get(1).index, width, depth + 1)
+        try direct_expr(body, args.index_get(2).index, width, depth + 1)
+        return body.emit(instruction)
+    }
+    if expr.opcode == "call" {
+        let name = args.index_get(0).text
+        let target = body.functions.get(name) ?? { return Err("unsupported KIR call to " + name) }
+        let function = body.module.functions.index_get(target)
+        if !direct_signature_supported(body.module, function) || function.signature.params.len() != args.len() - 1 {
+            return Err("unsupported KIR call signature for " + name)
+        }
+        for i in 0..function.signature.params.len() {
+            let param = function.signature.params.index_get(i)
+            try direct_expr(body, args.index_get(i + 1).index, direct_integer_width(body.module, param.type_id), depth + 1)
+        }
+        return body.emit(DirectOp.Call(target))
+    }
+    return Err("unsupported KIR expression " + expr.opcode)
+}
+
+pub fn direct_lower_body(module: LkpModule, function: LkpFunc, functions: HashMap[String, i64],
+    emit: fn(DirectOp) -> Result[void, String]) -> Result[void, String] {
+    let locals = HashMap[String, i64].new()
+    defer locals.destroy()
+    let body = DirectBody { module: module, functions: functions, locals: locals, emit: emit }
+    let block = module.blocks.index_get(function.body)
+    if !block.cleanups.is_empty() { return Err("unsupported KIR block cleanups") }
+    let mut next_local = 0
+    for param in function.signature.params {
+        locals.insert(param.name, next_local)
+        next_local += 1
+    }
+    let result_width = direct_integer_width(module, function.signature.result)
+    for i in 0..block.instructions.len() {
+        let stmt = module.instructions.index_get(block.instructions.index_get(i))
+        let args = stmt.operands
+        if stmt.opcode == "RET" && stmt.cleanups.is_empty() && args.len() == 1 &&
+            i == block.instructions.len() - 1 && block.tail < 0 {
+            return direct_expr(body, args.index_get(0).index, result_width, 0)
+        }
+        if stmt.opcode != "LET" { return Err("unsupported KIR statement " + stmt.opcode) }
+        let width = direct_integer_width(module, args.index_get(0).index)
+        try direct_expr(body, args.index_get(1).index, width, 0)
+        try emit(DirectOp.SetLocal(next_local, width == 64))
+        locals.insert(args.index_get(2).text, next_local)
+        next_local += 1
+    }
+    if block.tail >= 0 { return direct_expr(body, block.tail, result_width, 0) }
+    return Err("unsupported KIR fallthrough")
+}

@@ -38,11 +38,11 @@ else
     esac
 
     compiler=""
-    candidates=("$root/build/keelc")
+    candidates=("$root/build/kova")
     if [[ -n "$preset" ]]; then
         candidates+=(
-            "$root/build/$preset-release/keelc$suffix"
-            "$root/build/$preset-debug/keelc$suffix"
+            "$root/build/$preset-release/kova$suffix"
+            "$root/build/$preset-debug/kova$suffix"
         )
     fi
     for candidate in "${candidates[@]}"; do
@@ -52,7 +52,7 @@ else
         fi
     done
     if [[ -z "$compiler" ]]; then
-        echo "error: no checkout keelc found under $root/build" >&2
+        echo "error: no checkout kova found under $root/build" >&2
         echo "build the compiler or set KEELC to an executable compiler" >&2
         exit 1
     fi

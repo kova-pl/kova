@@ -1,6 +1,7 @@
 //! KLHP v1 framing and target-side slab lifecycle from KOV-370.
 //! Calls are serialized by the owner. Addresses and page permissions are data
-//! here. The host supplies the reservation base and performs socket I/O,
+//! here. Executable-image delivery uses the same frame with separate opcodes.
+//! The host supplies the reservation base and performs socket I/O,
 //! memory protection, instruction-cache flush, and unwind registration.
 
 package keelc_stage1
@@ -37,6 +38,10 @@ const KLHP_EXPORT: i64 = 72
 const KLHP_MAX_EXPORTS: i64 = 32
 const KLHP_MAX_SLOTS: i64 = 64
 const KLHP_MAX_SLABS: i64 = 256
+pub const KLHP_MAX_IMAGE: i64 = 67108864
+const KLHP_STAGE_IMAGE: u64 = 5
+const KLHP_COMMIT_IMAGE: u64 = 6
+const KLHP_IMAGE_REPLY: i64 = 16
 
 fn hotpatch_read(input: ByteBuffer, offset: i64, width: i64) -> u64 {
     let mut value: u64 = 0
@@ -62,6 +67,51 @@ fn hotpatch_reply(size: i64) -> Result[ByteBuffer, HotpatchError] {
     let output = Bytes.owned_with_capacity(size) catch { return Err(HotpatchError.OutOfMemory) }
     output.set_len(size)
     return Ok(output)
+}
+
+pub enum HotpatchImageResult {
+    Committed,
+    Unavailable,
+    CommitUnconfirmed,
+}
+
+fn hotpatch_image_header(frame: ByteBuffer, op: u64, size: i64) {
+    hotpatch_write(frame, 0, 4, KLHP_MAGIC)
+    hotpatch_write(frame, 4, 2, op)
+    hotpatch_write(frame, 6, 2, 0)
+    hotpatch_write(frame, 8, 4, builtin.lossy_to[u64](size))
+}
+
+fn hotpatch_image_ack(reply: ByteBuffer) -> u64 {
+    if hotpatch_read(reply, 0, 8) != 0 { return 0 }
+    return hotpatch_read(reply, 8, 8)
+}
+
+// The transport transfers the whole buffer or reports failure. Both phases
+// use one connection and deadline. Closing before commit discards the stage
+// on the listener. A missing commit reply leaves the peer's outcome unknown.
+pub fn hotpatch_publish_image(image: ByteBuffer, transfer: fn(ByteBuffer, bool) -> bool) -> HotpatchImageResult {
+    if image.is_empty() || image.len() > KLHP_MAX_IMAGE { return HotpatchImageResult.Unavailable }
+    let frame = hotpatch_reply(KLHP_HEADER + 8) catch { return HotpatchImageResult.Unavailable }
+    defer frame.destroy()
+    let reply = hotpatch_reply(KLHP_IMAGE_REPLY) catch { return HotpatchImageResult.Unavailable }
+    defer reply.destroy()
+
+    frame.set_len(KLHP_HEADER)
+    hotpatch_image_header(frame, KLHP_STAGE_IMAGE, image.len())
+    if !transfer(frame, true) || !transfer(image, true) || !transfer(reply, false) {
+        return HotpatchImageResult.Unavailable
+    }
+    let transaction = hotpatch_image_ack(reply)
+    if transaction == 0 { return HotpatchImageResult.Unavailable }
+
+    frame.set_len(KLHP_HEADER + 8)
+    hotpatch_image_header(frame, KLHP_COMMIT_IMAGE, 8)
+    hotpatch_write(frame, KLHP_HEADER, 8, transaction)
+    if !transfer(frame, true) || !transfer(reply, false) || hotpatch_image_ack(reply) != transaction {
+        return HotpatchImageResult.CommitUnconfirmed
+    }
+    return HotpatchImageResult.Committed
 }
 
 pub struct HotpatchRuntime {

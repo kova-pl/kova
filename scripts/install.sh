@@ -1,18 +1,16 @@
 #!/bin/sh
-# Install the published compiler for macOS arm64 or Linux x86_64/arm64.
+# Install the published Kova SDK for macOS arm64 or Linux x86_64/aarch64.
 set -eu
 
-default_repo=kova-pl/kova
-repo=${KOVA_REPO:-${KEEL_REPO:-$default_repo}}
-version=${KOVA_VERSION:-${KEEL_VERSION:-v0.2.0}}
-prefix=${KOVA_PREFIX:-${KEEL_PREFIX:-"$HOME/.local"}}
-asset_dir=${KOVA_ASSET_DIR:-${KEEL_ASSET_DIR:-}}
+repo=${KOVA_REPO:-kova-pl/kova}
+version=${KOVA_VERSION:-v0.4.3}
+prefix=${KOVA_PREFIX:-"$HOME/.local"}
+asset_dir=${KOVA_ASSET_DIR:-}
 
 usage() {
     cat <<EOF
 Usage: $0 [--version <vX.Y.Z|vX.Y.Z-preview.N|rolling>] [--prefix <dir>] [--asset-dir <dir>]
 KOVA_VERSION, KOVA_REPO, KOVA_PREFIX and KOVA_ASSET_DIR set defaults.
-The corresponding KEEL_* variables are fallbacks.
 Set KOVA_REPO to the public distribution repository (owner/repo).
 For local rolling installs, supply preview/index.json and a directory per release tag.
 For an exact tag, the asset directory may also contain the release files directly.
@@ -80,17 +78,25 @@ arch=$(uname -m)
 case "$os:$arch" in
     Darwin:arm64|Darwin:aarch64) platform=macos-arm64 ;;
     Linux:x86_64|Linux:amd64) platform=linux-x86_64 ;;
-    Linux:arm64|Linux:aarch64) platform=linux-arm64 ;;
+    Linux:arm64|Linux:aarch64) platform=linux-aarch64 ;;
     *) fail "unsupported platform '$os $arch' (use install.ps1 on Windows x64)" ;;
 esac
 
-tmp=$(mktemp -d "${TMPDIR:-/tmp}/keel-install.XXXXXX")
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/kova-install.XXXXXX")
 transaction=
 lock=
 committed=false
 
 entry_exists() {
     [ -e "$1" ] || [ -L "$1" ]
+}
+
+has_exec_mode() {
+    [ -x "$1" ] && return 0
+    if command -v find >/dev/null 2>&1; then
+        [ -n "$(find "$1" -prune -perm -100 2>/dev/null)" ] && return 0
+    fi
+    return 1
 }
 
 rollback_entry() (
@@ -216,7 +222,7 @@ if [ "$version" = rolling ]; then
     version=$(read_release_json "$index")
 fi
 
-name="keel-$version-$platform"
+name="kova-$version-$platform"
 archive="$name.tar.gz"
 base="https://github.com/$repo/releases/download/$version"
 if [ -n "$asset_dir" ] && { [ "$rolling" = true ] || [ -d "$asset_dir/$version" ]; }; then
@@ -231,20 +237,8 @@ get_asset() {
     fi
 }
 
-manifest_digest=
-# Local assets and current remote releases must provide a manifest. Only the
-# source repository's pre-manifest stable tags may use checksum-only installs.
-repo_key=$(printf '%s' "$repo" | LC_ALL=C tr '[:upper:]' '[:lower:]')
-manifest_required=true
-if [ -z "$asset_dir" ] && [ "$rolling" = false ] && [ "$repo_key" = "$default_repo" ]; then
-    case "$version" in
-        v0.1.0|v0.2.0) manifest_required=false ;;
-    esac
-fi
-if [ "$manifest_required" = true ]; then
-    get_asset manifest.json
-    manifest_digest=$(read_release_json "$tmp/manifest.json")
-fi
+get_asset manifest.json
+manifest_digest=$(read_release_json "$tmp/manifest.json")
 
 get_asset SHA256SUMS.txt
 expected=$(LC_ALL=C awk -v name="$archive" '
@@ -254,7 +248,7 @@ expected=$(LC_ALL=C awk -v name="$archive" '
     $2 == name { digest = $1 }
     END { if (digest == "") exit 1; print digest }
 ' "$tmp/SHA256SUMS.txt") || fail "invalid SHA256SUMS.txt or missing checksum for $archive"
-[ -z "$manifest_digest" ] || [ "$expected" = "$manifest_digest" ] ||
+[ "$expected" = "$manifest_digest" ] ||
     fail "manifest.json and SHA256SUMS.txt disagree for $archive"
 
 echo "Reading $archive for $version"
@@ -270,8 +264,17 @@ actual=${actual%% *}
 mkdir "$tmp/unpacked"
 tar -xzf "$tmp/$archive" -C "$tmp/unpacked"
 package="$tmp/unpacked/$name"
-[ -f "$package/bin/keelc" ] && [ ! -L "$package/bin/keelc" ] && [ -x "$package/bin/keelc" ] ||
-    fail "archive does not contain executable bin/keelc"
+[ -f "$package/bin/kova" ] && [ ! -L "$package/bin/kova" ] && has_exec_mode "$package/bin/kova" ||
+    fail "archive does not contain executable bin/kova"
+for legacy in "$package"/bin/keelc* "$package"/bin/keel-obsd*; do
+    if entry_exists "$legacy"; then
+        fail "archive contains legacy compatibility binary ${legacy##*/}"
+    fi
+done
+if entry_exists "$package/bin/kova-obsd"; then
+    [ -f "$package/bin/kova-obsd" ] && [ ! -L "$package/bin/kova-obsd" ] && has_exec_mode "$package/bin/kova-obsd" ||
+        fail "archive contains invalid bin/kova-obsd"
+fi
 [ -f "$package/lib/libkeel_rt.a" ] && [ ! -L "$package/lib/libkeel_rt.a" ] ||
     fail "archive does not contain lib/libkeel_rt.a"
 [ -d "$package/std" ] || fail "archive does not contain std/"
@@ -331,7 +334,7 @@ install_shared_tree() (
 )
 
 mkdir -p -- "$prefix"
-lock_path="$prefix/.keel-install.lock"
+lock_path="$prefix/.kova-install.lock"
 # Let mkdir report its result even if the whole process group is signaled.
 lock_interrupted=false
 trap 'lock_interrupted=true' HUP INT TERM
@@ -340,7 +343,7 @@ trap 'lock_interrupted=true' HUP INT TERM
 lock=$lock_path
 trap 'exit 1' HUP INT TERM
 [ "$lock_interrupted" = false ] || exit 1
-transaction=$(mktemp -d "$prefix/.keel-install.XXXXXX")
+transaction=$(mktemp -d "$prefix/.kova-install.XXXXXX")
 mkdir -- "$transaction/new" "$transaction/journal"
 
 for directory in bin lib include std x; do
@@ -368,7 +371,7 @@ for directory in bin lib include std x; do
 done
 committed=true
 
-echo "Installed keelc ${version#v} into $prefix/bin/keelc"
+echo "Installed kova ${version#v} into $prefix/bin/kova"
 echo "Installed lib/ into $prefix"
 case ":$PATH:" in
     *":$prefix/bin:"*) ;;

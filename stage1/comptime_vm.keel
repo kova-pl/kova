@@ -996,6 +996,19 @@ fn comptime_result(vm: ComptimeVM, pos: i64, value: ComptimeValue) -> ComptimeVa
     return value
 }
 
+fn comptime_rotate(vm: ComptimeVM, pos: i64, left: bool, value: ComptimeValue, count: ComptimeValue) -> ComptimeValue {
+    let ty = if value.ty == 11 || value.ty == 12 { value.ty } else { count.ty }
+    if ty != 11 && ty != 12 { return comptime_not_allowed(vm, pos, "rotate operands other than u32 or u64") }
+    let width: u64 = if ty == 11 { 32 } else { 64 }
+    let bits = builtin.bitcast[u64](comptime_coerce(vm, pos, ty, value).bits)
+    let shift = builtin.bitcast[u64](comptime_coerce(vm, pos, ty, count).bits) & (width - 1)
+    if shift == 0 { return comptime_value(ty, builtin.bitcast[i64](bits), "") }
+    let rotated = if left { (bits << shift) | (bits >> (width - shift)) }
+                  else { (bits >> shift) | (bits << (width - shift)) }
+    let mask = comptime_integer_magnitude_limit(vm.st, ty, false)
+    return comptime_value(ty, builtin.bitcast[i64](rotated & mask), "")
+}
+
 fn comptime_call(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: String, enabled: bool, depth: i64) -> ComptimeValue {
     let st: CompilerState = vm.st
     let wrap: bool = str_eq(name, "Ok") || str_eq(name, "Err") || str_eq(name, "Some")
@@ -1020,6 +1033,11 @@ fn comptime_call(vm: ComptimeVM, frame: ComptimeFrame, pos: i64, name: String, e
         return ComptimeValue { ty: value.ty, bits: value.bits, text: value.text, result: tag, node: value.node, payload: -1 }
     }
     let id: i64 = lookup_fn(st, name)
+    if name == "builtin.rotl" || name == "builtin.rotr" || (id < 0 && is_rotate_operation(name)) {
+        if count != 2 { return comptime_not_allowed(vm, pos, "rotate without two operands") }
+        return comptime_rotate(vm, pos, name == "rotl" || name == "builtin.rotl",
+            comptime_load(ivec_get(arguments.values, 0)), comptime_load(ivec_get(arguments.values, 1)))
+    }
     if id < 0 || !has_decl_flag(ivec_get(st.fn_flags, id), 1024) {
         return comptime_not_allowed(vm, pos, "call `" + name + "`")
     }
@@ -2015,6 +2033,9 @@ fn comptime_primary(vm: ComptimeVM, frame: ComptimeFrame, enabled: bool, depth: 
                 if consume_kind(st, 46) {
                     let member: String = peek_text(st)
                     let _member: bool = expect_kind(st, 1, "a static comptime member")
+                    if first == "builtin" && is_rotate_operation(member) && consume_kind(st, 40) {
+                        return comptime_call(vm, frame, pos, first + "." + member, enabled, depth)
+                    }
                     let owner: i64 = lookup_aggregate(st, first)
                     if aggregate_kind(st, owner) == 3 && lookup_member(st, owner, member) >= 0 {
                         return comptime_enum_literal(vm, frame, pos, owner, lookup_member(st, owner, member), enabled, depth + 1)
@@ -2065,6 +2086,12 @@ fn comptime_expression(vm: ComptimeVM, frame: ComptimeFrame, precedence: i64, en
         if consume_kind(st, 46) {
             let field: String = peek_text(st)
             let _field: bool = expect_kind(st, 1, "a field name after `.` in comptime")
+            if is_rotate_operation(field) && consume_kind(st, 40) {
+                let count = comptime_expression(vm, frame, 1, enabled, depth + 1)
+                let _close = expect_kind(st, 41, "`)` after rotate count")
+                if enabled { left = comptime_rotate(vm, pos, field == "rotl", left, count) }
+                continue
+            }
             if enabled {
                 if peek_kind(st) == 91 {
                     let types: i64 = parse_meta_type_arguments(st)

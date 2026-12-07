@@ -28,20 +28,20 @@ STAGE0_BMETA = None
 def resolve_compiler(value=None):
     value = value or os.environ.get("KEELC")
     candidates = (Path(value),) if value else (
-        ROOT / "build/macos-arm64-release/keelc",
-        ROOT / "build/macos-arm64-debug/keelc",
-        ROOT / "build/linux-x64-release/keelc",
-        ROOT / "build/linux-x64-debug/keelc",
-        ROOT / "build/windows-x64-release/keelc.exe",
-        ROOT / "build/windows-x64-debug/keelc.exe",
-        ROOT / "build/keelc",
+        ROOT / "build/macos-arm64-release/kova",
+        ROOT / "build/macos-arm64-debug/kova",
+        ROOT / "build/linux-x64-release/kova",
+        ROOT / "build/linux-x64-debug/kova",
+        ROOT / "build/windows-x64-release/kova.exe",
+        ROOT / "build/windows-x64-debug/kova.exe",
+        ROOT / "build/kova",
     )
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
     if value:
         raise ValueError(f"compiler path is missing or non-executable: {value}")
-    raise ValueError("keelc not found; pass a compiler path, set KEELC, or build the preset")
+    raise ValueError("kova not found; pass a compiler path, set KEELC, or build the preset")
 
 
 def run(command, cwd, env, timeout=180):
@@ -662,7 +662,7 @@ def main():
     global COMPILER, STAGE0_BMETA
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", nargs="?", type=Path,
-                        help="self-hosted keelc (default: KEELC or build/macos-arm64-release/keelc)")
+                        help="self-hosted kova (default: KEELC or build/macos-arm64-release/kova)")
     parser.add_argument("--stage0-bmeta", type=Path, help="Stage-0 bmeta emitted for the fixture")
     args, remaining = parser.parse_known_args()
     try:

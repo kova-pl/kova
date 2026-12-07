@@ -5,6 +5,7 @@
 package dev_cache
 
 import lazy_dwarf_link
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 // Mach-O 64 (`arm64`) Little-Endian Header & Load Command Constants
@@ -28,6 +29,7 @@ pub const CS_LINKER_SIGNED: i64 = 0x00020000
 
 pub const CS_HASHTYPE_SHA256: i64 = 2
 pub const CS_SHA256_LEN: i64 = 32
+pub const ARM64_CS_LLD_PAGE_SHIFT: i64 = 12
 pub const ARM64_CS_PAGE_SHIFT: i64 = 14
 pub const ARM64_CS_PAGE_BYTES: i64 = 16384
 
@@ -88,22 +90,19 @@ pub struct MachoCodeSignRefreshResult {
     pub cdhash_lo64: i64
 }
 
-@no_suspend
-fn read_u32_le(buf: Vec[i64], off: i64) -> i64 {
-    let b0 = buf.index_get(off) & 255
-    let b1 = buf.index_get(off + 1) & 255
-    let b2 = buf.index_get(off + 2) & 255
-    let b3 = buf.index_get(off + 3) & 255
-    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+struct MachoCodeView {
+    size: i64,
+    byte: fn(i64) -> i64,
 }
 
-@no_suspend
-fn read_u32_be(buf: Vec[i64], off: i64) -> i64 {
-    let b0 = buf.index_get(off) & 255
-    let b1 = buf.index_get(off + 1) & 255
-    let b2 = buf.index_get(off + 2) & 255
-    let b3 = buf.index_get(off + 3) & 255
-    return (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+fn read_u32_le(buf: MachoCodeView, off: i64) -> i64 {
+    let get = buf.byte
+    return get(off) | (get(off + 1) << 8) | (get(off + 2) << 16) | (get(off + 3) << 24)
+}
+
+fn read_u32_be(buf: MachoCodeView, off: i64) -> i64 {
+    let get = buf.byte
+    return (get(off) << 24) | (get(off + 1) << 16) | (get(off + 2) << 8) | get(off + 3)
 }
 
 @no_suspend
@@ -273,12 +272,16 @@ fn push_unique_slot(slots: Vec[i64], slot: i64) {
     slots.push(slot)
 }
 
-fn collect_range_dirty_slots(slots: Vec[i64], off: i64, length: i64) {
+fn supported_page_shift(shift: i64) -> bool {
+    return shift == ARM64_CS_LLD_PAGE_SHIFT || shift == ARM64_CS_PAGE_SHIFT
+}
+
+fn collect_range_dirty_slots(slots: Vec[i64], off: i64, length: i64, page_bytes: i64) {
     if length <= 0 {
         return
     }
-    let first_slot = off / ARM64_CS_PAGE_BYTES
-    let last_slot = (off + length - 1) / ARM64_CS_PAGE_BYTES
+    let first_slot = off / page_bytes
+    let last_slot = (off + length - 1) / page_bytes
     let mut s = first_slot
     while s <= last_slot {
         push_unique_slot(slots, s)
@@ -286,7 +289,7 @@ fn collect_range_dirty_slots(slots: Vec[i64], off: i64, length: i64) {
     }
 }
 
-// Plan dirty 16 KiB Apple Silicon CodeDirectory slots & enforce four safety guards before patching.
+// Plan dirty Apple Silicon CodeDirectory slots & enforce four safety guards before patching.
 pub fn plan_macho_arm64_codesign_refresh(req: MachoCodeSignPlanRequest) -> MachoCodeSignPlan {
     let dirty = Vec[i64].new()
 
@@ -316,8 +319,8 @@ pub fn plan_macho_arm64_codesign_refresh(req: MachoCodeSignPlanRequest) -> Macho
         }
     }
 
-    // Guard 3: Enforce 16 KiB (`2^14`) Apple Silicon page geometry, SHA-256 slots, and `codeLimit` bounds
-    if req.page_shift != ARM64_CS_PAGE_SHIFT || req.hash_type != CS_HASHTYPE_SHA256 || req.hash_size != CS_SHA256_LEN || req.code_limit <= 0 {
+    // Guard 3: Enforce supported Apple Silicon page geometry, SHA-256 slots, and codeLimit bounds
+    if !supported_page_shift(req.page_shift) || req.hash_type != CS_HASHTYPE_SHA256 || req.hash_size != CS_SHA256_LEN || req.code_limit <= 0 {
         return MachoCodeSignPlan {
             link_mode: LINK_MODE_FULL_RELINK,
             fallback_reason: CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS,
@@ -327,7 +330,7 @@ pub fn plan_macho_arm64_codesign_refresh(req: MachoCodeSignPlanRequest) -> Macho
             dirty_slots: dirty,
         }
     }
-    if req.patch_offset < 0 || req.patch_len < 0 || (req.patch_offset + req.patch_len) > req.code_limit {
+    if req.patch_offset < 0 || req.patch_len < 0 || req.patch_len > req.code_limit - req.patch_offset {
         return MachoCodeSignPlan {
             link_mode: LINK_MODE_FULL_RELINK,
             fallback_reason: CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS,
@@ -337,7 +340,7 @@ pub fn plan_macho_arm64_codesign_refresh(req: MachoCodeSignPlanRequest) -> Macho
             dirty_slots: dirty,
         }
     }
-    if req.trampoline_offset < 0 || req.trampoline_len < 0 || (req.trampoline_offset + req.trampoline_len) > req.code_limit {
+    if req.trampoline_offset < 0 || req.trampoline_len < 0 || req.trampoline_len > req.code_limit - req.trampoline_offset {
         return MachoCodeSignPlan {
             link_mode: LINK_MODE_FULL_RELINK,
             fallback_reason: CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS,
@@ -348,9 +351,10 @@ pub fn plan_macho_arm64_codesign_refresh(req: MachoCodeSignPlanRequest) -> Macho
         }
     }
 
-    let total_slots = (req.code_limit + ARM64_CS_PAGE_BYTES - 1) / ARM64_CS_PAGE_BYTES
-    collect_range_dirty_slots(dirty, req.patch_offset, req.patch_len)
-    collect_range_dirty_slots(dirty, req.trampoline_offset, req.trampoline_len)
+    let page_bytes = 1 << req.page_shift
+    let total_slots = 1 + (req.code_limit - 1) / page_bytes
+    collect_range_dirty_slots(dirty, req.patch_offset, req.patch_len, page_bytes)
+    collect_range_dirty_slots(dirty, req.trampoline_offset, req.trampoline_len, page_bytes)
     dirty.sort_by(|a: i64, b: i64| { return a < b })
 
     let dcount = dirty.len()
@@ -366,7 +370,7 @@ pub fn plan_macho_arm64_codesign_refresh(req: MachoCodeSignPlanRequest) -> Macho
 }
 
 // Parse Mach-O 64 `arm64` header -> `LC_CODE_SIGNATURE` -> Big-Endian `CS_SuperBlob` & `CS_CodeDirectory`.
-pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
+fn parse_macho_codedir(image: MachoCodeView) -> ParsedMachoCodeDir {
     let bad_geom = ParsedMachoCodeDir {
         valid: false,
         fallback_reason: CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS,
@@ -382,7 +386,7 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
         code_limit: 0,
         page_shift: 0,
     }
-    if image.len() < 64 {
+    if image.size < 64 {
         return bad_geom
     }
     let magic = read_u32_le(image, 0)
@@ -390,7 +394,7 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
     let ncmds = read_u32_le(image, 16)
     let sizeofcmds = read_u32_le(image, 20)
     let min_code_off = 32 + sizeofcmds
-    if magic != MH_MAGIC_64 || cputype != CPU_TYPE_ARM64 || ncmds <= 0 || min_code_off > image.len() {
+    if magic != MH_MAGIC_64 || cputype != CPU_TYPE_ARM64 || read_u32_le(image, 12) != MH_EXECUTE || ncmds <= 0 || min_code_off > image.size {
         return bad_geom
     }
 
@@ -408,7 +412,7 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
             return bad_geom
         }
         if cmd == LC_CODE_SIGNATURE {
-            if cmdsize < 16 {
+            if cmdsize != 16 || sig_off >= 0 {
                 return bad_geom
             }
             sig_off = read_u32_le(image, lc_off + 8)
@@ -418,14 +422,14 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
         i += 1
     }
 
-    if sig_off < min_code_off || sig_len < 12 || sig_off + sig_len > image.len() {
+    if lc_off != min_code_off || sig_off < min_code_off || sig_len < 12 || sig_off + sig_len > image.size {
         return bad_geom
     }
     let sb_magic = read_u32_be(image, sig_off)
     let sb_len = read_u32_be(image, sig_off + 4)
     let sb_count = read_u32_be(image, sig_off + 8)
     let sb_hdr_end = 12 + sb_count * 8
-    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE || sb_count <= 0 || sb_len < sb_hdr_end || sig_off + sb_len > image.len() {
+    if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE || sb_count <= 0 || sb_len < sb_hdr_end || sb_len > sig_len {
         return bad_geom
     }
 
@@ -444,15 +448,18 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
         if blob_off + 8 > sig_off + sb_len {
             return bad_geom
         }
+        let blob_len = read_u32_be(image, blob_off + 4)
+        if blob_len < 8 || blob_off + blob_len > sig_off + sb_len { return bad_geom }
         if slot_type == CSSLOT_CODEDIRECTORY {
+            if cd_off >= 0 { return bad_geom }
             cd_off = blob_off
         } else if slot_type >= CSSLOT_ALTERNATE_CD_START && slot_type <= CSSLOT_ALTERNATE_CD_END {
             has_alternate_cd = true
         } else if slot_type == CSSLOT_CMS_SIGNATURE {
             // Note: Apple `ld64` / `lld` ad-hoc signatures may include an empty 8-byte CMS wrapper (`0xFADE0B01, len=8`);
             // any CMS blob > 8 bytes indicates a real cryptographic certificate signature -> never overwrite!
-            let cms_len = read_u32_be(image, blob_off + 4)
-            if cms_len > 8 {
+            if read_u32_be(image, blob_off) != 0xFADE0B01 { return bad_geom }
+            if blob_len > 8 {
                 has_non_empty_cms = true
             }
         }
@@ -471,15 +478,16 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
     let n_special = read_u32_be(image, cd_off + 24)
     let n_code = read_u32_be(image, cd_off + 28)
     let code_limit = read_u32_be(image, cd_off + 32)
-    let hash_size = image.index_get(cd_off + 36) & 255
-    let hash_type = image.index_get(cd_off + 37) & 255
-    let page_shift = image.index_get(cd_off + 39) & 255
+    let byte = image.byte
+    let hash_size = byte(cd_off + 36)
+    let hash_type = byte(cd_off + 37)
+    let page_shift = byte(cd_off + 39)
 
-    if cd_magic != CSMAGIC_CODEDIRECTORY || cd_off + cd_len > sig_off + sb_len {
+    if cd_magic != CSMAGIC_CODEDIRECTORY || cd_len < 44 || cd_off + cd_len > sig_off + sb_len {
         return bad_geom
     }
     // Reject non-linear scatter lists (`version >= 0x20100` with `scatterOffset != 0`)
-    if cd_version >= 0x00020100 && ident_offset >= 48 && cd_off + 48 <= sig_off + sb_len {
+    if cd_version >= 0x00020100 && ident_offset >= 48 && cd_len >= 48 {
         let scatter_off = read_u32_be(image, cd_off + 44)
         if scatter_off != 0 {
             return bad_geom
@@ -502,11 +510,13 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
             page_shift: page_shift,
         }
     }
-    let expected_slots = (code_limit + ARM64_CS_PAGE_BYTES - 1) / ARM64_CS_PAGE_BYTES
-    if page_shift != ARM64_CS_PAGE_SHIFT || hash_type != CS_HASHTYPE_SHA256 || hash_size != CS_SHA256_LEN || code_limit < min_code_off || code_limit > sig_off || n_code != expected_slots {
+    if !supported_page_shift(page_shift) || hash_type != CS_HASHTYPE_SHA256 || hash_size != CS_SHA256_LEN ||
+        code_limit < min_code_off || code_limit != sig_off {
         return bad_geom
     }
-    if hash_offset < 44 + n_special * CS_SHA256_LEN || hash_offset + n_code * CS_SHA256_LEN > cd_len {
+    let expected_slots = 1 + (code_limit - 1) / (1 << page_shift)
+    if n_code != expected_slots || hash_offset < 44 + n_special * CS_SHA256_LEN ||
+        hash_offset + n_code * CS_SHA256_LEN > cd_len {
         return bad_geom
     }
 
@@ -527,9 +537,22 @@ pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
     }
 }
 
+pub fn parse_macho_arm64_codedir(image: Vec[i64]) -> ParsedMachoCodeDir {
+    return parse_macho_codedir(MachoCodeView {
+        size: image.len(), byte: |offset: i64| { return image.index_get(offset) & 255 },
+    })
+}
+
+pub fn parse_macho_arm64_codedir_bytes(image: Bytes) -> ParsedMachoCodeDir {
+    return parse_macho_codedir(MachoCodeView {
+        size: image.len(), byte: |offset: i64| { return builtin.to[i64](image.at(offset) ?? 0) },
+    })
+}
+
 fn verify_single_code_slot(image: Vec[i64], cd: ParsedMachoCodeDir, slot_idx: i64) -> bool {
-    let page_start = slot_idx * ARM64_CS_PAGE_BYTES
-    let mut page_end = page_start + ARM64_CS_PAGE_BYTES
+    let page_bytes = 1 << cd.page_shift
+    let page_start = slot_idx * page_bytes
+    let mut page_end = page_start + page_bytes
     if page_end > cd.code_limit {
         page_end = cd.code_limit
     }
@@ -575,7 +598,7 @@ fn pack_be63(digest32: Vec[i64], off: i64) -> i64 {
 }
 
 // Apply hot-patch & trampoline bytes onto a fresh staging Mach-O `arm64` image, incrementally refresh ONLY
-// the dirty 16 KiB `CS_CodeDirectory` SHA-256 slots (preserving negative `nSpecialSlots`), recompute `CDHash`,
+// the dirty `CS_CodeDirectory` SHA-256 slots (preserving negative `nSpecialSlots`), recompute `CDHash`,
 // and verify every refreshed slot; automatically falls back to `LINK_MODE_FULL_RELINK` on any hazard.
 pub fn refresh_macho_arm64_adhoc_image(
     image: Vec[i64],
@@ -665,12 +688,13 @@ pub fn refresh_macho_arm64_adhoc_image(
         i += 1
     }
 
-    // Incrementally recompute ONLY the dirty 16 KiB SHA-256 code slots (leaving `-nSpecialSlots..-1` intact)
+    // Incrementally recompute ONLY the dirty SHA-256 code slots (leaving `-nSpecialSlots..-1` intact)
     i = 0
     while i < dirty_slots.len() {
         let slot_idx = dirty_slots.index_get(i)
-        let page_start = slot_idx * ARM64_CS_PAGE_BYTES
-        let mut page_end = page_start + ARM64_CS_PAGE_BYTES
+        let page_bytes = 1 << cd.page_shift
+        let page_start = slot_idx * page_bytes
+        let mut page_end = page_start + page_bytes
         if page_end > cd.code_limit {
             page_end = cd.code_limit
         }
@@ -752,4 +776,58 @@ pub fn audit_or_fallback_macho_image(image: Vec[i64]) -> MachoCodeSignRefreshRes
         cdhash_hi64: pack_be63(cdhash, 0),
         cdhash_lo64: pack_be63(cdhash, 8),
     }
+}
+
+
+// Each edit is one already-mapped ARM64 instruction in the signed image.
+pub struct MachoCodeEdit {
+    pub offset: i64,
+    pub instruction: u32,
+}
+
+@cfg(target_os: "macos")
+extern "C" fn CC_SHA256(data: *mut u8, length: u32, output: *mut u8) -> *mut u8
+
+@cfg(target_os: "macos")
+fn codesign_ptr(image: Bytes, offset: i64) -> *mut u8 {
+    return unsafe { ptr.from_addr[*mut u8](builtin.addr(image.as_mut_ptr()) + builtin.lossy_to[usize](offset)) }
+}
+
+// The caller owns a fresh staging inode and writes the indicated ranges from
+// image back to it. A failure leaves the staging inode disposable.
+@cfg(target_os: "macos")
+pub fn refresh_macho_arm64_staging(image: Bytes, cd: ParsedMachoCodeDir, live_inode: i64,
+    staging_inode: i64, edits: Vec[MachoCodeEdit], write_range: fn(i64, i64) -> bool) -> Result[i64, i64] {
+    if staging_inode <= 0 || staging_inode == live_inode {
+        return Err(CODESIGN_FALLBACK_SAME_INODE_XNU_HAZARD)
+    }
+    if !cd.valid { return Err(cd.fallback_reason) }
+
+    let page_bytes = 1 << cd.page_shift
+    let slots = Vec[i64].new()
+    defer slots.destroy()
+    for edit in edits {
+        if edit.offset % 4 != 0 || edit.offset < cd.min_writable_code_off || edit.offset > cd.code_limit - 4 {
+            return Err(CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
+        }
+        collect_range_dirty_slots(slots, edit.offset, 4, page_bytes)
+    }
+    for edit in edits {
+        for i in 0..4 {
+            image.set(edit.offset + i, builtin.truncate[u8](builtin.to[i64](edit.instruction) >> (i * 8))) catch {
+                return Err(CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
+            }
+        }
+        if !write_range(edit.offset, 4) { return Err(CODESIGN_FALLBACK_POST_VERIFY_MISMATCH) }
+    }
+    for slot in slots {
+        let start = slot * page_bytes
+        let end = if start + page_bytes > cd.code_limit { cd.code_limit } else { start + page_bytes }
+        let hash = cd.codedir_off + cd.hash_offset + slot * CS_SHA256_LEN
+        let digest = unsafe { CC_SHA256(codesign_ptr(image, start), builtin.lossy_to[u32](end - start), codesign_ptr(image, hash)) }
+        if builtin.addr(digest) == 0 || !write_range(hash, CS_SHA256_LEN) {
+            return Err(CODESIGN_FALLBACK_POST_VERIFY_MISMATCH)
+        }
+    }
+    return Ok(slots.len())
 }

@@ -88,12 +88,10 @@ static const char *host_copy_text(const char *text, size_t length) {
 
 #else
 static char *host_utf8(const wchar_t *wide) {
-    const int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1,
-                                         NULL, 0, NULL, NULL);
+    const int size = host_utf8_size(wide);
     if (!size) return NULL;
     char *text = keel_rt_alloc_cstr((size_t)size - 1);
-    if (!text || !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1,
-                                     text, size, NULL, NULL)) return NULL;
+    if (!text || !host_utf8_write(wide, text, size)) return NULL;
     return text;
 }
 
@@ -471,9 +469,33 @@ void keel_rt_host_dir_close(int64_t directory) {
 #endif
 }
 
+#if defined(_WIN32)
+static int host_windows_setenv(const char *key, const char *value) {
+    if (!key || !*key || strchr(key, '=')) return EINVAL;
+    wchar_t *wide_key = host_wide(key);
+    wchar_t *wide_value = value ? host_wide(value) : NULL;
+    int result = EINVAL;
+    if (wide_key && (!value || wide_value)) {
+        static SRWLOCK lock = SRWLOCK_INIT;
+        AcquireSRWLockExclusive(&lock);
+        const wchar_t *ch = wide_key;
+        while (*ch && *ch <= 0x7f) ++ch;
+        /* Keep legacy CRT consumers in sync for ASCII keys. Write the Win32
+         * environment last so it preserves the full value, including empty. */
+        if (!*ch) (void)_wputenv_s(wide_key, wide_value ? wide_value : L"");
+        if (SetEnvironmentVariableW(wide_key, wide_value) ||
+            (!value && GetLastError() == ERROR_ENVVAR_NOT_FOUND)) result = 0;
+        ReleaseSRWLockExclusive(&lock);
+    }
+    free(wide_value);
+    free(wide_key);
+    return result;
+}
+#endif
+
 int keel_rt_host_setenv(const char *key, const char *value) {
 #if defined(_WIN32)
-    return _putenv_s(key, value);
+    return value ? host_windows_setenv(key, value) : EINVAL;
 #else
     return setenv(key, value, 1);
 #endif
@@ -481,7 +503,7 @@ int keel_rt_host_setenv(const char *key, const char *value) {
 
 int keel_rt_host_unsetenv(const char *key) {
 #if defined(_WIN32)
-    return _putenv_s(key, "");
+    return host_windows_setenv(key, NULL);
 #else
     return unsetenv(key);
 #endif
@@ -788,7 +810,8 @@ int keel_rt_host_audit_open(int directory, const char *name) {
     (void)name;
     return -1;
 #else
-    return openat(directory, name, O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0600);
+    return openat(directory, name,
+                  O_RDWR | O_CREAT | O_APPEND | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0600);
 #endif
 }
 

@@ -11,10 +11,27 @@ import pass_fingerprint
 import chunk_kview
 import lean_disk_gc
 import blast_canary
+import cas_gc_quota
 import std.collections.{Vec}
 
 pub const CLI_ACTION_COMPILE: i64 = 0
 pub const CLI_ACTION_CACHE_DIFF: i64 = 1
+
+pub fn pipeline_dev_pass_keys(mode: String) -> bool {
+    if mode == "" { return false }
+    let cfg = dev_cache_resolve_config(true, false, mode, "", 0) catch { return false }
+    return dev_cache_enables_micro_fingerprints(cfg)
+}
+
+pub fn pipeline_frontend_pass_stamp(options_digest: i64, deps_digest: i64) -> i64 {
+    return plan_sema_action_key(options_digest, deps_digest, compiler_cache_pass_versions())
+}
+
+pub fn pipeline_backend_pass_stamp(release: bool, opt_level: i64) -> i64 {
+    let versions = compiler_cache_pass_versions()
+    if release { return plan_llvm23_rel_action_key(0, 0, 0, opt_level, versions) }
+    return plan_native_dbg_action_key(0, 0, opt_level, versions)
+}
 
 pub struct PipelineCliPlan {
     pub config: DevCacheConfig
@@ -55,13 +72,18 @@ pub struct PipelineBuildBatchResult {
     pub total_ssd_bytes_written: i64
     pub view_records: Vec[ModuleViewRecord]
     pub kview_entries: Vec[KviewEntry]
+    pub quota_audit: CasQuotaAudit
+    pub gc_result: CasSlidingGcResult
+    pub active_lease_count: i64
 }
 
 pub fn pipeline_batch_result_destroy(res: PipelineBuildBatchResult) {
     let vr = res.view_records
     let kv = res.kview_entries
+    let audit = res.quota_audit
     vr.destroy()
     kv.destroy()
+    cas_quota_audit_destroy(audit)
 }
 
 pub fn pipeline_parse_cli_plan(
@@ -128,6 +150,101 @@ fn find_prev_module_record(records: Vec[ModuleViewRecord], module_id: i64) -> Op
         i += 1
     }
     return None
+}
+
+// Project the sorted `.kview` snapshot into physical CAS records. Each entry
+// owns one action record plus one artifact blob; older view-tail records share
+// the same action key and are charged to the same dedup group.
+pub fn pipeline_quota_entries_from_kview(
+    entries: Vec[KviewEntry],
+    generation_epoch: i64,
+    recompute_cost_ms: i64
+) -> Vec[CasQuotaEntry] {
+    let published = Vec[CasPublishedAction].new()
+    defer published.destroy()
+    let mut i: i64 = 0
+    while i < entries.len() {
+        let entry = entries.index_get(i)
+        let category = if entry.artifact_kind == ARTIFACT_LLVM23_REL_OBJ {
+            CAS_CAT_RUNTIME_OLD_CODE
+        } else {
+            CAS_CAT_SHARED_PERSISTENT
+        }
+        let bytes = (entry.recipe_digest_lo & 255) + 1
+        published.push(CasPublishedAction {
+            action_key_hi: entry.action_key_hi,
+            action_key_lo: entry.action_key_lo,
+            digest_hi: entry.recipe_digest_hi,
+            digest_lo: entry.recipe_digest_lo,
+            category_bit: category,
+            logical_bytes: bytes,
+            physical_bytes: bytes,
+            dedup_group: entry.recipe_digest_hi ^ entry.recipe_digest_lo,
+            last_access_epoch: generation_epoch,
+            recompute_cost_ms: recompute_cost_ms,
+        })
+        i += 1
+    }
+    let no_inflight = Vec[SingleflightSlot].new()
+    let roots = pipeline_active_lease_roots(entries, no_inflight, generation_epoch)
+    no_inflight.destroy()
+    defer roots.destroy()
+    return cas_entries_from_published(published, roots, generation_epoch)
+}
+
+// Build the lease roots for the current build snapshot. Active in-flight
+// singleflight slots win over the published `.kview` heads; the returned
+// entries carry the action key that GC must not retire.
+pub fn pipeline_active_lease_roots(
+    kview_entries: Vec[KviewEntry],
+    singleflight: Vec[SingleflightSlot],
+    generation_epoch: i64
+) -> Vec[CasWorktreeLease] {
+    let roots = cas_lease_roots_from_singleflight(singleflight, generation_epoch)
+    let mut i: i64 = 0
+    while i < kview_entries.len() {
+        let entry = kview_entries.index_get(i)
+        let mut known = false
+        let mut k: i64 = 0
+        while k < roots.len() {
+            let root = roots.index_get(k)
+            if root.action_key_hi == entry.action_key_hi && root.action_key_lo == entry.action_key_lo {
+                known = true
+                break
+            }
+            k += 1
+        }
+        if !known {
+            roots.push(CasWorktreeLease {
+                lease_id: entry.action_key_hi,
+                action_key_hi: entry.action_key_hi,
+                action_key_lo: entry.action_key_lo,
+                deadline_epoch_ms: 0,
+            })
+        }
+        i += 1
+    }
+    return roots
+}
+
+// Audit and optionally sweep the global CAS after a batch. The batch result
+// retains the audit and sweep outcome so callers can report quota health even
+// when GC is disabled or deferred.
+pub fn pipeline_enforce_cas_quota(
+    cfg: DevCacheConfig,
+    entries: Vec[CasQuotaEntry],
+    leases: Vec[CasWorktreeLease],
+    now_epoch_ms: i64,
+    dry_run: bool
+) -> (CasQuotaAudit, CasSlidingGcResult) {
+    let quota = cfg.max_disk_bytes
+    let audit = cas_audit_quota(entries, leases, now_epoch_ms, quota, 0, 0)
+    let gc = if dev_cache_enables_lean_disk(cfg) && !dry_run {
+        cas_sliding_gc(entries, leases, quota, now_epoch_ms, dry_run)
+    } else {
+        cas_sliding_gc(entries, leases, quota, now_epoch_ms, true)
+    }
+    return (audit, gc)
 }
 
 // Execute a single BuildEngine module step bridged across D1..D6.
@@ -390,6 +507,20 @@ pub fn pipeline_run_build_batch(
     }
 
     kview_sort_entries(kview_entries)
+    let quota_entries = pipeline_quota_entries_from_kview(kview_entries, i, 0)
+    let no_inflight = Vec[SingleflightSlot].new()
+    let lease_roots = pipeline_active_lease_roots(kview_entries, no_inflight, 0)
+    no_inflight.destroy()
+    let (quota_audit, gc_result) = pipeline_enforce_cas_quota(
+        cfg,
+        quota_entries,
+        lease_roots,
+        0,
+        false
+    )
+    let active_lease_count = gc_result.active_lease_count
+    lease_roots.destroy()
+    quota_entries.destroy()
 
     return Ok(PipelineBuildBatchResult {
         total_modules: modules.len(),
@@ -399,5 +530,8 @@ pub fn pipeline_run_build_batch(
         total_ssd_bytes_written: ssd_bytes,
         view_records: view_records,
         kview_entries: kview_entries,
+        quota_audit: quota_audit,
+        gc_result: gc_result,
+        active_lease_count: active_lease_count,
     })
 }

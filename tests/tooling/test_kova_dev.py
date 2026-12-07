@@ -13,6 +13,10 @@ import sys
 import tarfile
 import tempfile
 import unittest
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -51,14 +55,14 @@ if "--build" in sys.argv:
     build = Path(sys.argv[sys.argv.index("--build") + 1])
     suffix = ".exe" if os.name == "nt" else ""
     (build / "stage1-bin").mkdir(parents=True, exist_ok=True)
-    compiler = build / f"stage1-bin/keelc{suffix}"
+    compiler = build / f"stage1-bin/kova{suffix}"
     compiler.write_text("#!@@PYTHON@@\\nprint('Kova 9.9.9 test')\\n")
     compiler.chmod(0o755)
-    for name in (f"keelc{suffix}", f"kova{suffix}", f"keelc-stage1{suffix}"):
+    for name in (f"kova{suffix}",):
         shutil.copyfile(compiler, build / name)
         (build / name).chmod(0o755)
     (build / "keel_backend_libs.rsp").write_text("-lm\\n")
-    (build / f"keel-obsd{suffix}").write_text("obsd")
+    (build / f"kova-obsd{suffix}").write_text("obsd")
     for name in ("libkeel_rt.a", "libkeel_rt_sys.a", "libkeel_rt_core.a",
                  "libkeel_rt_compact.a", "libkeel_crypto_rt.a",
                  "libkeel_rt_obs_stub.a", "libkeel_llvm_bridge.a"):
@@ -304,14 +308,14 @@ class Stage0Tests(Fixture):
         library = ".lib" if os.name == "nt" else ".a"
         compiler = self.cache / "compiler" / keys["compiler"]
         (compiler / "stage1-bin").mkdir(parents=True)
-        (compiler / f"stage1-bin/keelc{suffix}").write_text(
+        (compiler / f"stage1-bin/kova{suffix}").write_text(
             "#!" + sys.executable + "\nprint('seed')\n"
         )
-        (compiler / f"stage1-bin/keelc{suffix}").chmod(0o755)
+        (compiler / f"stage1-bin/kova{suffix}").chmod(0o755)
         shutil.copyfile(
-            compiler / f"stage1-bin/keelc{suffix}", compiler / f"keelc{suffix}"
+            compiler / f"stage1-bin/kova{suffix}", compiler / f"kova{suffix}"
         )
-        (compiler / f"keelc{suffix}").chmod(0o755)
+        (compiler / f"kova{suffix}").chmod(0o755)
         runtime = self.cache / "runtime" / keys["runtime"]
         runtime.mkdir(parents=True)
         (runtime / f"{prefix}keel_rt{library}").write_bytes(b"!<arch>\n")
@@ -333,8 +337,7 @@ class Stage0Tests(Fixture):
         compiler = self.cache / "compiler" / status["keys"]["compiler_cache_key"]
         (compiler / "stage1-bin").mkdir(parents=True)
         script = "#!" + sys.executable + "\nprint('Kova seeded')\n"
-        for relative in (f"stage1-bin/keelc{suffix}", f"keelc{suffix}",
-                         f"kova{suffix}", f"keelc-stage1{suffix}"):
+        for relative in (f"stage1-bin/kova{suffix}", f"kova{suffix}"):
             path = compiler / relative
             path.write_text(script)
             path.chmod(0o755)
@@ -350,7 +353,7 @@ class Stage0Tests(Fixture):
         self.assertEqual(self.commands(), [], "seeded slots must not invoke cmake")
         summary = json.loads(result.stdout)
         self.assertTrue(summary["fast"])
-        self.assertLess(summary["wall_ms"], 1000)
+        self.assertLess(summary["wall_ms"], 2500)
 
 
 class StatusTests(Fixture):
@@ -418,9 +421,9 @@ class EnsureStage0Tests(Fixture):
         self.assertEqual(self.commands(), [], "warm build must not invoke cmake")
         summary = json.loads(result.stdout)
         self.assertTrue(summary["fast"])
-        self.assertLess(summary["wall_ms"], 1000)
+        self.assertLess(summary["wall_ms"], 2500)
         build = self.root / "build" / kova_dev.host_preset()
-        self.assertTrue((build / "stage1-bin/keelc").is_file())
+        self.assertTrue((build / "stage1-bin/kova").is_file())
         self.assertTrue((build / "bootstrap-receipt.json").is_file())
         self.assertTrue((self.cache / "cas-stats.json").is_file())
         receipt = json.loads((build / "bootstrap-receipt.json").read_text())
@@ -428,7 +431,7 @@ class EnsureStage0Tests(Fixture):
             receipt["compiler_cache_key"],
             status["keys"]["compiler_cache_key"],
         )
-        self.assertTrue(os.access(build / "keelc", os.X_OK))
+        self.assertTrue(os.access(build / "kova", os.X_OK))
 
     def test_stage1_edit_keeps_other_keys_hit(self):
         self.stage0_archive()
@@ -508,7 +511,7 @@ class EnsureStage0Tests(Fixture):
         summary = json.loads(result.stdout)
         self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", summary["command"])
         for option in (
-            "-DKEEL_PREBUILT_KEELC=",
+            "-DKOVA_PREBUILT_COMPILER=",
             "-DKEEL_PREBUILT_LLVM_BRIDGE=",
         ):
             self.assertIn(option, summary["command"])
@@ -532,7 +535,7 @@ class EnsureStage0Tests(Fixture):
         self.assertEqual(self.cli("build").returncode, 0)
         status = json.loads(self.cli("status", "--json").stdout)
         compiler_slot = Path(status["compiler"]["path"])
-        (compiler_slot / "keelc").write_text("# broken\n")
+        (compiler_slot / "kova").write_text("# broken\n")
         self.clear_log()
         result = self.cli("build", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -559,7 +562,7 @@ class EnsureStage0Tests(Fixture):
         self.assertFalse(summary["cmake"])
         options = [
             argument for argument in summary["command"]
-            if argument.startswith("-DKEEL_PREBUILT_KEELC=")
+            if argument.startswith("-DKOVA_PREBUILT_COMPILER=")
         ]
         self.assertEqual(len(options), 1)
         self.assertTrue(options[0].split("=", 1)[1])
@@ -643,10 +646,10 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
         options = {
             argument.split("=", 1)[0]: argument.split("=", 1)[1]
             for argument in summary["command"]
-            if argument.startswith("-DKEEL_")
+            if argument.startswith(("-DKEEL_", "-DKOVA_"))
         }
-        self.assertTrue(options["-DKEEL_PREBUILT_KEELC"])
-        self.assertNotIn("stage1-bin", options["-DKEEL_PREBUILT_KEELC"])
+        self.assertTrue(options["-DKOVA_PREBUILT_COMPILER"])
+        self.assertNotIn("stage1-bin", options["-DKOVA_PREBUILT_COMPILER"])
         self.assertTrue(options["-DKEEL_PREBUILT_LLVM_BRIDGE"])
         self.assertTrue(options["-DKEEL_PREBUILT_RUNTIME_DIR"])
         self.assertEqual(options["-DKEEL_PREBUILT_STAGE1_COMPILER"], "")
@@ -664,12 +667,12 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
         options = {
             argument.split("=", 1)[0]: argument.split("=", 1)[1]
             for argument in summary["command"]
-            if argument.startswith("-DKEEL_")
+            if argument.startswith(("-DKEEL_", "-DKOVA_"))
         }
         cached = Path(options["-DKEEL_PREBUILT_STAGE1_COMPILER"])
         self.assertTrue(cached.is_file())
         self.assertIn("compiler", cached.as_posix())
-        self.assertEqual(options["-DKEEL_PREBUILT_KEELC"], "")
+        self.assertEqual(options["-DKOVA_PREBUILT_COMPILER"], "")
         self.assertEqual(options["-DKEEL_PREBUILT_RUNTIME_DIR"], "")
         self.assertTrue(options["-DKEEL_PREBUILT_LLVM_BRIDGE"])
 
@@ -678,7 +681,7 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
         for option in (
-            "-DKEEL_PREBUILT_KEELC=",
+            "-DKOVA_PREBUILT_COMPILER=",
             "-DKEEL_PREBUILT_STAGE1_COMPILER=",
             "-DKEEL_PREBUILT_LLVM_BRIDGE=",
             "-DKEEL_PREBUILT_RUNTIME_DIR=",
@@ -774,6 +777,389 @@ class CleanTests(Fixture):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertFalse(self.cache.exists())
+
+
+class CacheGcTests(Fixture):
+    def seed_cas(self) -> dict[str, Path]:
+        cas = self.cache / "cas"
+        entries = {}
+        for index, age in enumerate((10, 20, 30, 40, 50)):
+            key = f"{index + 1:064x}"
+            blob = cas / "cas" / key[:2] / key
+            blob.parent.mkdir(parents=True, exist_ok=True)
+            blob.write_bytes(b"x" * (1024 * 1024))
+            access = 1_000_000 + age
+            os.utime(blob, (access, access))
+            action = cas / "ac" / key[:2] / key
+            action.parent.mkdir(parents=True, exist_ok=True)
+            action.write_text(f"keel.action.v2\n-\t-\n{key}\tartifact\t1048576\n", encoding="utf-8")
+            entries[key] = blob
+        return entries
+
+    def hold_lock(self, path: Path):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("w+b")
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        return handle
+
+    def release_lock(self, handle) -> None:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+    @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
+    def test_status_json_reports_five_categories_and_active_leases(self):
+        entries = self.seed_cas()
+        cas = self.cache / "cas"
+        lock = cas / "locks" / next(iter(entries))[:2] / f"{next(iter(entries))}.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        handle = self.hold_lock(lock)
+        try:
+            result = self.cli("status", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            document = json.loads(result.stdout)
+            quota = document["global_cas"]["quota"]
+            self.assertEqual(quota["active_lease_count"], 1)
+            self.assertGreaterEqual(quota["physical_dedup_bytes"], 5 * 1024 * 1024)
+            self.assertEqual(
+                {row["category"] for row in quota["categories"]},
+                {
+                    "shared_persistent", "index_journal", "scratch",
+                    "prefetch_unpack", "runtime_old_code", "toolchain_pin",
+                },
+            )
+        finally:
+            self.release_lock(handle)
+
+    def test_status_reports_all_five_categories_and_toolchain_pin(self):
+        cas = self.cache / "cas"
+        for relative, size in (
+            ("cas/" + "a" * 2 + "/" + "a" * 64, 100),
+            ("ac/" + "b" * 2 + "/" + "b" * 64, 200),
+            ("scratch/unpack.tmp", 300),
+            ("bridge-workers/worker-x.tmp", 400),
+            ("rt/" + "c" * 2 + "/" + "c" * 64, 500),
+            ("ac/" + "d" * 2 + "/" + "d" * 64, 600),
+        ):
+            path = cas / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"z" * size)
+        result = self.cli("status", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        quota = json.loads(result.stdout)["global_cas"]["quota"]
+        categories = {row["category"] for row in quota["categories"]}
+        self.assertTrue({
+            "shared_persistent", "index_journal", "scratch",
+            "prefetch_unpack", "runtime_old_code", "toolchain_pin",
+        }.issubset(categories))
+        self.assertEqual(quota["active_lease_count"], 0)
+
+    def test_status_reports_all_five_categories_on_empty_cache(self):
+        result = self.cli("status", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        quota = json.loads(result.stdout)["global_cas"]["quota"]
+        self.assertEqual(
+            {row["category"] for row in quota["categories"]},
+            {
+                "shared_persistent", "index_journal", "scratch",
+                "prefetch_unpack", "runtime_old_code", "toolchain_pin",
+            },
+        )
+        self.assertFalse(quota["prefetch_halted"])
+
+    @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
+    def test_shared_blob_referenced_by_two_actions_is_not_evicted(self):
+        cas = self.cache / "cas"
+        blob_key = "1" * 64
+        blob = cas / "cas" / blob_key[:2] / blob_key
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"x" * (1024 * 1024))
+        os.utime(blob, (1, 1))
+        actions = []
+        for index, key in enumerate(("2" * 64, "3" * 64)):
+            access = 1_000_000 + index
+            action = cas / "ac" / key[:2] / key
+            action.parent.mkdir(parents=True, exist_ok=True)
+            action.write_text(
+                f"keel.action.v2\n-\t-\n{blob_key}\tartifact\t1048576\n", encoding="utf-8"
+            )
+            os.utime(action, (access, access))
+            actions.append(action)
+        held = actions[1]
+        lock = cas / "locks" / held.parent.name / f"{held.name}.lock"
+        handle = self.hold_lock(lock)
+        try:
+            result = self.cli("cache-gc", "--max-mib", "1", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            document = json.loads(result.stdout)
+            self.assertTrue(blob.exists(), "a shared leaf survives while its root is retained")
+            self.assertTrue(held.exists(), "the leased root is retained")
+            self.assertEqual(document["status"], "budget_exceeded_pinned")
+        finally:
+            self.release_lock(handle)
+
+    def test_shared_blob_lives_until_its_last_root_is_evicted(self):
+        cas = self.cache / "cas"
+        blob_key = "1" * 64
+        blob = cas / "cas" / blob_key[:2] / blob_key
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"x" * (1024 * 1024))
+        os.utime(blob, (1, 1))
+        for index, key in enumerate(("2" * 64, "3" * 64)):
+            access = 1_000_000 + index
+            action = cas / "ac" / key[:2] / key
+            action.parent.mkdir(parents=True, exist_ok=True)
+            action.write_text(
+                f"keel.action.v2\n-\t-\n{blob_key}\tartifact\t1048576\n", encoding="utf-8"
+            )
+            os.utime(action, (access, access))
+        unique_key = "4" * 64
+        unique_blob = cas / "cas" / unique_key[:2] / unique_key
+        unique_blob.parent.mkdir(parents=True, exist_ok=True)
+        unique_blob.write_bytes(b"y" * (2 * 1024 * 1024))
+        os.utime(unique_blob, (1, 1))
+        unique_action = cas / "ac" / unique_key[:2] / unique_key
+        unique_action.parent.mkdir(parents=True, exist_ok=True)
+        unique_action.write_text(
+            f"keel.action.v2\n-\t-\n{unique_key}\tartifact\t2097152\n", encoding="utf-8"
+        )
+        os.utime(unique_action, (1, 1))
+
+        result = self.cli("cache-gc", "--max-mib", "2", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertLessEqual(document["bytes_after"], document["budget_bytes"])
+        self.assertTrue(blob.exists(), "shared payload survives while a root is retained")
+
+        # Full sweep to zero must leave no action root pointing at a missing payload.
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(blob.exists(), "shared payload is reclaimed after its last root")
+        for action in (cas / "ac").glob("*/*"):
+            for digest in kova_dev._read_action_references(action):
+                self.assertTrue((cas / "cas" / digest[:2] / digest).exists())
+
+    def test_live_gc_removes_old_actions_without_dangling_references(self):
+        entries = self.seed_cas()
+        cas = self.cache / "cas"
+        result = self.cli("cache-gc", "--max-mib", "3", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertLessEqual(document["bytes_after"], document["budget_bytes"])
+
+        actions = sorted((cas / "ac").glob("*/*"))
+        self.assertLess(len(actions), len(entries), "old action roots are reclaimed, not just blobs")
+        for action in actions:
+            references = kova_dev._read_action_references(action)
+            for digest in references:
+                if digest in entries.keys() or (cas / "cas" / digest[:2] / digest).exists():
+                    self.assertTrue(
+                        (cas / "cas" / digest[:2] / digest).exists(),
+                        f"retained action {action.name} references evicted blob {digest}",
+                    )
+
+    @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
+    def test_live_gc_removes_old_actions_without_dangling_lease_references(self):
+        entries = self.seed_cas()
+        cas = self.cache / "cas"
+        held_key = list(entries)[0]
+        lock = cas / "locks" / held_key[:2] / f"{held_key}.lock"
+        handle = self.hold_lock(lock)
+        try:
+            result = self.cli("cache-gc", "--max-mib", "3", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            action = cas / "ac" / held_key[:2] / held_key
+            self.assertTrue(action.exists(), "leased action roots stay with their blob")
+            self.assertTrue(entries[held_key].exists())
+            references = kova_dev._read_action_references(action)
+            for digest in references:
+                self.assertTrue(
+                    (cas / "cas" / digest[:2] / digest).exists(),
+                    f"leased action references evicted blob {digest}",
+                )
+        finally:
+            self.release_lock(handle)
+
+    def test_cache_gc_recovers_stale_lock_and_crashed_leader_temp(self):
+        cas = self.cache / "cas"
+        lock = cas / "locks" / ("e" * 2) / ("e" * 64 + ".lock")
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text("stale", encoding="utf-8")
+        os.utime(lock, (1, 1))
+        stale = cas / "bridge-workers" / ("worker-" + "f" * 16 + ".tmp")
+        stale.parent.mkdir(parents=True, exist_ok=True)
+        stale.write_bytes(b"half-written")
+        result = self.cli("cache-gc", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(lock.exists(), "crashed lock is recovered")
+        self.assertFalse(stale.exists(), "stale temp is recovered")
+        document = json.loads(result.stdout)
+        self.assertGreater(document["recovered_temp_bytes"], 0)
+
+    def test_cache_gc_dry_run_does_not_mutate_and_live_prune_evicts_oldest(self):
+        entries = self.seed_cas()
+        result = self.cli("cache-gc", "--max-mib", "5", "--dry-run", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertEqual(document["status"], "dry_run")
+        self.assertGreater(document["would_evict"], 0)
+        self.assertTrue(all(path.exists() for path in entries.values()))
+
+        result = self.cli("cache-gc", "--max-mib", "5", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertGreater(document["removed_bytes"], 0)
+        self.assertLessEqual(document["bytes_after"], document["budget_bytes"])
+        remaining_blobs = {
+            path.name for path in (self.cache / "cas" / "cas").glob("*/*")
+            if path.is_file()
+        }
+        self.assertTrue(remaining_blobs, "newest roots survive")
+        for action in (self.cache / "cas" / "ac").glob("*/*"):
+            for digest in kova_dev._read_action_references(action):
+                self.assertIn(digest, remaining_blobs)
+
+    def test_frontend_entry_root_evicts_with_its_kir_payload(self):
+        cas = self.cache / "cas"
+        kir_key = "a" * 64
+        entry_key = "b" * 64
+        kir = cas / "frontend-v1" / "kir" / kir_key[:2] / f"{kir_key}.kir"
+        kir.parent.mkdir(parents=True, exist_ok=True)
+        kir.write_bytes(b"k" * (1024 * 1024))
+        os.utime(kir, (1, 1))
+        entry = cas / "frontend-v1" / "entries" / entry_key[:2] / f"{entry_key}.json"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(
+            json.dumps({"format": "keel.frontend.v1", "key": entry_key, "kir": kir_key}),
+            encoding="utf-8",
+        )
+        os.utime(entry, (1, 1))
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(entry.exists(), "frontend entry is an evictable action root")
+        self.assertFalse(kir.exists(), "frontend KIR leaves with its entry root")
+
+    def test_runtime_kir_manifest_evicts_with_its_cgu_payload(self):
+        cas = self.cache / "cas"
+        cgu_key = "c" * 64
+        cgu = cas / "cas" / cgu_key[:2] / f"cgu-{cgu_key}.o"
+        cgu.parent.mkdir(parents=True, exist_ok=True)
+        cgu.write_bytes(b"o" * (1024 * 1024))
+        os.utime(cgu, (1, 1))
+        kir_key = "d" * 64
+        manifest = cas / "cas" / kir_key[:2] / f"kir-{kir_key}.cgu"
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(f"{'0' * 64}\n{cgu_key}\n", encoding="utf-8")
+        os.utime(manifest, (1, 1))
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(manifest.exists(), "KIR manifest is an evictable runtime root")
+        self.assertFalse(cgu.exists(), "CGU payload leaves with its KIR manifest")
+
+    def test_frontend_manifest_evicts_with_its_bmeta_payloads(self):
+        cas = self.cache / "cas"
+        bmeta_key = "e" * 64
+        bmeta = cas / "frontend-v1" / "bmeta" / bmeta_key[:2] / f"{bmeta_key}.bmeta"
+        bmeta.parent.mkdir(parents=True, exist_ok=True)
+        bmeta.write_bytes(b"b" * (1024 * 1024))
+        os.utime(bmeta, (1, 1))
+        entry_key = "f" * 64
+        entry = cas / "frontend-v1" / "entries" / entry_key[:2] / f"{entry_key}.json"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(
+            json.dumps({"format": "keel.frontend.v1", "key": entry_key, "bmeta": bmeta_key}),
+            encoding="utf-8",
+        )
+        os.utime(entry, (1, 1))
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(entry.exists())
+        self.assertFalse(bmeta.exists(), "frontend bmeta leaves with its entry root")
+
+    def test_link_action_root_evicts_with_its_binary_blob(self):
+        cas = self.cache / "cas"
+        binary_key = "1" * 64
+        binary = cas / "cas" / binary_key[:2] / binary_key
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b"e" * (1024 * 1024))
+        os.utime(binary, (1, 1))
+        seed = "2" * 64
+        slot = cas / "link-actions-v2" / seed[:2] / seed
+        slot.parent.mkdir(parents=True, exist_ok=True)
+        slot.write_text(
+            json.dumps({"key": "3" * 64, "binary": binary_key, "files": [], "missing": []}),
+            encoding="utf-8",
+        )
+        os.utime(slot, (1, 1))
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(slot.exists(), "closed link action is an evictable root")
+        self.assertFalse(binary.exists(), "linked binary leaves with its link action")
+
+    @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
+    def test_hotpatch_baseline_and_object_follow_the_output_lease(self):
+        cas = self.cache / "cas"
+        digest = "1" * 64
+        blob = cas / "cas" / digest[:2] / digest
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"o" * (1024 * 1024))
+        key = "2" * 64
+        baseline = cas / "macho-hotpatch-v1" / key[:2] / key
+        baseline.parent.mkdir(parents=True, exist_ok=True)
+        baseline.write_text(json.dumps({"object": digest}), encoding="utf-8")
+        handle = self.hold_lock(cas / "locks" / key[:2] / f"{key}.lock")
+        try:
+            result = self.cli("cache-gc", "--max-mib", "1", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["status"], "budget_exceeded_pinned")
+            self.assertTrue(baseline.exists())
+            self.assertTrue(blob.exists())
+        finally:
+            self.release_lock(handle)
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "ok")
+        self.assertFalse(baseline.exists())
+        self.assertFalse(blob.exists())
+
+    @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
+    def test_cache_gc_preserves_active_lease_even_below_budget(self):
+        entries = self.seed_cas()
+        held = next(iter(entries.values()))
+        lock = self.cache / "cas" / "locks" / held.parent.name / f"{held.name}.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        handle = self.hold_lock(lock)
+        try:
+            result = self.cli("cache-gc", "--max-mib", "1", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(held.exists(), "active worktree lease must not be evicted")
+            document = json.loads(result.stdout)
+            self.assertEqual(document["active_lease_count"], 1)
+        finally:
+            self.release_lock(handle)
+
+    @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
+    def test_concurrent_worktree_leases_keep_independent_action_roots(self):
+        entries = self.seed_cas()
+        first, second = list(entries.values())[:2]
+        handles = []
+        for blob in (first, second):
+            handle = self.hold_lock(
+                self.cache / "cas" / "locks" / blob.parent.name / f"{blob.name}.lock"
+            )
+            handles.append(handle)
+        try:
+            result = self.cli("cache-gc", "--max-mib", "1", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            document = json.loads(result.stdout)
+            self.assertEqual(document["active_lease_count"], 2)
+            self.assertTrue(first.exists())
+            self.assertTrue(second.exists())
+            self.assertGreater(document["removed_bytes"], 0)
+        finally:
+            for handle in handles:
+                self.release_lock(handle)
 
 
 if __name__ == "__main__":

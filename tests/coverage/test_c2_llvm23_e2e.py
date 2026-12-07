@@ -18,7 +18,7 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/keelc")).resolve()
+KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 TARGET_TRIPLE = subprocess.check_output([str(LLVM23_BIN / "clang-23"), "-dumpmachine"], text=True).strip()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
