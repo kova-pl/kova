@@ -31,7 +31,15 @@ def scan_real_stage1_pass_digests(stage1_dir: Path, overrides: dict[str, bytes] 
     domains = {
         "h_parse": ["lexer.keel", "parser.keel", "scalar_literals.keel"],
         "h_sema": ["hir.keel", "hir_frontend.keel", "hir_modal.keel", "move_flow.keel", "generics.keel", "patterns.keel"],
-        "h_comptime_mir": ["comptime_vm.keel", "const_generics.keel", "derive_json.keel"],
+        "h_comptime_mir": [
+            "comptime_vm.keel",
+            "comptime_value.keel",
+            "comptime_expr.keel",
+            "comptime_eval.keel",
+            "comptime_meta.keel",
+            "const_generics.keel",
+            "derive_json.keel",
+        ],
         "h_native_dbg": ["native_spawn.keel", "native_channel.keel", "native_cleanup.keel"],
         "h_llvm23_rel": ["hir_kir.keel", "keelc_s1.keel"],
     }
