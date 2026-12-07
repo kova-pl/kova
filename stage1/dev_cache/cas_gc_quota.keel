@@ -44,6 +44,7 @@ pub const CAS_GC_DEFAULT_QUOTA_BYTES: i64 = 2147483648
 // logical bytes.
 pub struct CasQuotaEntry {
     pub object_id: i64
+    // Logical key used by the immutable action record and active lease roots.
     pub action_key_hi: i64
     pub action_key_lo: i64
     pub category_bit: i64
@@ -55,6 +56,21 @@ pub struct CasQuotaEntry {
     pub active_lease_readers: i64
     pub pin_reason: i64
     pub retired: bool
+}
+
+// Published action record as it appears in the shared cache snapshot. The
+// digest pair is stable, while `last_access_epoch` is the batch generation.
+pub struct CasPublishedAction {
+    pub action_key_hi: i64
+    pub action_key_lo: i64
+    pub digest_hi: i64
+    pub digest_lo: i64
+    pub category_bit: i64
+    pub logical_bytes: i64
+    pub physical_bytes: i64
+    pub dedup_group: i64
+    pub last_access_epoch: i64
+    pub recompute_cost_ms: i64
 }
 
 // One live worktree/root lease. The action key identifies the action record
@@ -146,6 +162,49 @@ pub fn cas_active_lease_count(leases: Vec[CasWorktreeLease], now_epoch_ms: i64) 
         i += 1
     }
     return count
+}
+
+// Materialize published records into the quota/GC entry form. A record whose
+// digest pair is already active in `leases` is pinned to that worktree root;
+// all other records remain eligible for the sliding sweep.
+pub fn cas_entries_from_published(
+    published: Vec[CasPublishedAction],
+    leases: Vec[CasWorktreeLease],
+    now_epoch_ms: i64
+) -> Vec[CasQuotaEntry] {
+    let entries = Vec[CasQuotaEntry].new()
+    let mut i: i64 = 0
+    while i < published.len() {
+        let record = published.index_get(i)
+        let mut pin = CAS_PIN_NONE
+        let mut active_readers: i64 = 0
+        let mut k: i64 = 0
+        while k < leases.len() {
+            let lease = leases.index_get(k)
+            if lease.action_key_hi == record.digest_hi && lease.action_key_lo == record.digest_lo &&
+                (lease.deadline_epoch_ms <= 0 || now_epoch_ms < lease.deadline_epoch_ms) {
+                pin = CAS_PIN_ACTIVE_WORKTREE_LEASE
+                active_readers += 1
+            }
+            k += 1
+        }
+        entries.push(CasQuotaEntry {
+            object_id: record.action_key_hi,
+            action_key_hi: record.digest_hi,
+            action_key_lo: record.digest_lo,
+            category_bit: record.category_bit,
+            logical_bytes: record.logical_bytes,
+            physical_bytes: record.physical_bytes,
+            dedup_group: record.dedup_group,
+            last_access_epoch: record.last_access_epoch,
+            recompute_cost_ms: record.recompute_cost_ms,
+            active_lease_readers: active_readers,
+            pin_reason: pin,
+            retired: false,
+        })
+        i += 1
+    }
+    return entries
 }
 
 fn cas_category_row(categories: Vec[CasCategoryBytes], category_bit: i64) -> i64 {
