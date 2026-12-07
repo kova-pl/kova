@@ -6,6 +6,7 @@ import host_cache_accel
 import host_project_build
 import opt.cacheable_env_key.{cacheable_environment_fingerprint}
 import opt.kbir_flat_snapshot.{encode_compiler_snapshot, open_compiler_snapshot}
+import opt.projection_cas.{ProjectionCas, ProjectionCasKey}
 import opt.state_schema_v1.{StateSnapshotKind}
 import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import opt.std_kbm3_bundle.{StdKbm3Export}
@@ -588,6 +589,7 @@ struct HfcSession {
     project: i64,
     services: HostFrontendServices,
     fs: BuildCacheFs,
+    interface_cas: Option[ProjectionCas],
     local: String,
     state_key: String,
     key: String,
@@ -604,6 +606,7 @@ struct HfcSession {
     next_patch: i64,
     cacheable: bool,
     shadowed_use: bool,
+    projection_failed: bool,
     whole_hits: i64,
     patch_hits: i64,
     package_hits: i64,
@@ -648,6 +651,7 @@ fn hfc_destroy_session(session: HfcSession) {
     let projections = session.projections
     let displays = session.displays
     fs.destroy()
+    if let Some(cache) = session.interface_cas { cache.close() }
     files.destroy()
     dependencies.destroy()
     ids.destroy()
@@ -924,13 +928,13 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
         snapshot: HcaInputSnapshot.create(hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") })),
     }
     let mut session = HfcSession {
-        project: project, services: services, fs: fs, local: services.project_cache_dir(project),
+        project: project, services: services, fs: fs, interface_cas: None, local: services.project_cache_dir(project),
         state_key: "", key: "", inputs: inputs,
         base: None, pending: Vec[HfcPackage].new(), loaded: Vec[String].new(), patches: Vec[HfcPatch].new(),
         imports: HashMap[String, String].new(), surfaces: HashMap[String, String].new(),
         projections: HashMap[String, String].new(),
         displays: HashMap[String, String].new(), mode: 0, next_patch: 0,
-        cacheable: true, shadowed_use: false, whole_hits: 0, patch_hits: 0, package_hits: 0,
+        cacheable: true, shadowed_use: false, projection_failed: false, whole_hits: 0, patch_hits: 0, package_hits: 0,
         package_misses: 0, invalidations: 0,
     }
     let mut success = false
@@ -978,6 +982,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
             }
         }
     }
+    if session.mode != 1 { session.interface_cas = Some(try ProjectionCas.open(normalized_cache, 0, 0)) }
     success = true
     return Ok(session)
 }
@@ -1083,19 +1088,21 @@ fn hfc_package_at(session: HfcSession, entry: HfcEntry, path: String) -> i64 {
 }
 
 pub fn host_frontend_bmeta(path: String) -> String {
-    let Some(session) = hfc_session() else { return "" }
+    let Some(mut session) = hfc_session() else { return "" }
     if session.mode != 2 { return "" }
     let Some(entry) = session.base else { return "" }
     let index = hfc_package_at(session, entry, path)
     if index < 0 || index == session.patches.index_get(session.next_patch).package_index { return "" }
     let pkg = entry.packages.index_get(index)
     if pkg.has_main || pkg.files.len() != 1 { return "" }
-    let bytes = session.fs.read_bytes(hfc_blob("bmeta", pkg.bmeta, ".bmeta"), HFC_BMETA_LIMIT) catch { return "" }
-    defer bytes.destroy()
-    if hfc_binary_digest(bytes) != pkg.bmeta { return "" }
-    let metadata = build_bmeta_decode(bytes) catch { return "" }
+    let metadata = hfc_read_bmeta(session, pkg) catch error {
+        hfc_debug("projection CAS miss for " + pkg.name + ": " + error)
+        session.projection_failed = true
+        hfc_set_session(session)
+        return ""
+    }
     defer metadata.symbols.destroy()
-    if metadata.pkg != pkg.name || metadata.semantic != pkg.semantic { return "" }
+    hfc_debug("projection CAS hit for " + pkg.name)
     return if metadata.payload != "" { metadata.payload } else { build_bmeta_json(metadata) }
 }
 
@@ -1170,19 +1177,39 @@ fn hfc_package_file(session: HfcSession, display: String) -> String {
     return if found != "" { found } else { normalized }
 }
 
+fn hfc_interface_key(environment: String, name: String, semantic: String) -> ProjectionCasKey {
+    // The semantic digest covers the exported symbols, including signatures,
+    // layouts and generic bodies. Private implementation bodies are absent.
+    let scope = environment + name
+    return ProjectionCasKey {
+        hi: host_semantic_id_64(scope, semantic),
+        lo: host_semantic_id_64("frontend-interface:" + scope, semantic),
+    }
+}
+
+fn hfc_read_bmeta(session: HfcSession, pkg: HfcPackage) -> Result[BuildBmeta, String] {
+    let cache = session.interface_cas ?? { return Err("projection cache unavailable") }
+    let key = hfc_interface_key(session.state_key, pkg.name, pkg.semantic)
+    let artifact = (try cache.lookup(key)) ?? { return Err("missing or invalid projection blob") }
+    let data = artifact.bytes
+    defer data.destroy()
+    if artifact.digest != pkg.bmeta || data.len() > HFC_BMETA_LIMIT {
+        return Err("projected interface differs from frontend manifest")
+    }
+    let metadata = try build_bmeta_decode(data)
+    if metadata.pkg != pkg.name || metadata.semantic != pkg.semantic {
+        metadata.symbols.destroy()
+        return Err("projected interface identity mismatch")
+    }
+    return Ok(metadata)
+}
+
 fn hfc_store_bmeta(session: HfcSession, metadata: BuildBmeta) -> Result[String, String] {
+    let cache = session.interface_cas ?? { return Err("projection cache unavailable") }
     let bytes = try build_bmeta_encode(metadata)
     defer bytes.destroy()
     if bytes.len() > HFC_BMETA_LIMIT { return Err("frontend metadata exceeds read limit") }
-    let digest = hfc_binary_digest(bytes)
-    let path = hfc_blob("bmeta", digest, ".bmeta")
-    try session.fs.mkdir_all(hfc_dirname(path))
-    // The digest identifies immutable data. Publishing again also repairs an
-    // interrupted or externally corrupted write at this address.
-    let previous = session.fs.read_bytes(path, bytes.len()) catch { build_bytes() }
-    defer previous.destroy()
-    if !previous.eq(bytes) { try session.fs.write_bytes_atomic(path, bytes) }
-    return Ok(digest)
+    return cache.store(hfc_interface_key(session.state_key, metadata.pkg, metadata.semantic), bytes)
 }
 
 fn hfc_store_package(session: HfcSession, name: String, files_json: String, functions_json: String,
@@ -1590,7 +1617,7 @@ pub fn host_frontend_store(kir: String, patchable: i64, shadowed_builtins: Strin
 }
 
 fn hfc_patch_allowed(session: HfcSession, entry: HfcEntry) -> bool {
-    if !session.cacheable || session.shadowed_use { return false }
+    if !session.cacheable || session.shadowed_use || session.projection_failed { return false }
     let services = session.services
     for id in entry.loaded {
         if services.native_source(session.project, session.inputs.paths.index_get(id)) { return false }
@@ -1663,10 +1690,7 @@ pub fn host_frontend_patch(kir: String, bmeta: String) -> i64 {
     defer updated.symbols.destroy()
     if updated.pkg != pkg.name { return 0 }
     if projected {
-        let bytes = session.fs.read_bytes(hfc_blob("bmeta", pkg.bmeta, ".bmeta"), HFC_BMETA_LIMIT) catch { return 0 }
-        defer bytes.destroy()
-        if hfc_binary_digest(bytes) != pkg.bmeta { return 0 }
-        let previous = build_bmeta_decode(bytes) catch { return 0 }
+        let previous = hfc_read_bmeta(session, pkg) catch { return 0 }
         defer previous.symbols.destroy()
         if !hca_exports_agree(previous, updated, unused) { return 0 }
     } else if updated.semantic != pkg.semantic {
@@ -1733,6 +1757,7 @@ pub fn host_frontend_disable_patch() {
     session.patches.clear()
     session.next_patch = 0
     session.shadowed_use = false
+    session.projection_failed = false
     if let Some(entry) = session.base { hfc_destroy_entry(entry) }
     session.base = None
     hfc_set_session(session)

@@ -443,6 +443,7 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     write(leaf, leaf.read_text().replace("return 2", "return 4", 1))
     timings, trace = build(root, 14)
     assert timings["frontend_patch_hits"] == 1, (timings, trace)
+    assert "projection CAS hit for middle" in trace, trace
     assert timings["frontend_package_hits"] == 4, (timings, trace)
     assert timings["frontend_package_misses"] == 1, (timings, trace)
     patched = kir.read_bytes()
@@ -486,6 +487,17 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     assert timings["frontend_whole_hits"] == 0, (timings, trace)
     assert "invalid frontend snapshot or manifest; rebuilding" in trace, trace
     assert snapshot.read_bytes() == original
+
+    metadata = next(pkg["bmeta"] for pkg in entry["packages"] if pkg["name"] == "middle")
+    projection = Path(env["KEEL_CACHE_DIR"]) / f"cas/{metadata[:2]}/{metadata}"
+    original = projection.read_bytes()
+    projection.write_bytes(original[:-1])
+    mirror_leaf = mirror / leaf.relative_to(root)
+    write(mirror_leaf, mirror_leaf.read_text().replace("return 5", "return 6", 1))
+    timings, trace = build(mirror, 17)
+    assert timings["frontend_patch_hits"] == 0 and timings["frontend_invalidations"] == 1, (timings, trace)
+    assert "projection CAS miss for middle" in trace, trace
+    assert projection.read_bytes() == original
 
 
 def test_package_patch_builtin_shadowing(work, env):
