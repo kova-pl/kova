@@ -69,6 +69,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
+      BUILD_DIR: build/linux-x64-release
+      CACHE_OS: linux
+      CACHE_ARCH: x86_64
       CC: clang-23
       CXX: clang++-23
     defaults:
@@ -106,20 +109,187 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Configure and build
+      - &cache-keys
+        name: Compute layered cache keys
+        id: cache-keys
+        shell: bash
         env:
+          KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
+          NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'cmake/**', 'scripts/gen_backend_rsp.py') }}
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --github-output
+          # The native artifacts depend on the installed compiler and LLVM/LLD.
+          case "$CACHE_OS" in
+            linux) toolchain=$(dpkg-query -W clang-23 llvm-23-dev liblld-23-dev g++-12) ;;
+            macos)
+              llvm_prefix=$(brew --prefix llvm)
+              lld_prefix=$(brew --prefix lld)
+              toolchain=$(
+                "$llvm_prefix/bin/llvm-config" --version &&
+                "$lld_prefix/bin/ld64.lld" --version &&
+                xcrun --show-sdk-version &&
+                cc --version
+              )
+              ;;
+            windows) toolchain="llvm-23.1.6-prebuilt-mt-v1/${VCToolsVersion:-}/${WindowsSDKVersion:-}" ;;
+          esac
+          native_inputs=$(printf '%s\n' "$toolchain" "$NATIVE_CONFIG_HASH" | git hash-object --stdin)
+          printf 'native_inputs=%s\n' "$native_inputs" >> "$GITHUB_OUTPUT"
+          printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
+
+      - &cache-bridge
+        name: Restore cached LLVM bridge
+        id: cache-bridge
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/bridge
+          key: &bridge-action-key ${{ steps.cache-keys.outputs.bridge_action_key }}-${{ steps.cache-keys.outputs.native_inputs }}
+
+      - &cache-runtime
+        name: Restore cached runtime archives
+        id: cache-runtime
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/runtime
+          key: &runtime-action-key ${{ steps.cache-keys.outputs.runtime_action_key }}-${{ steps.cache-keys.outputs.native_inputs }}
+
+      - &cache-compiler
+        name: Restore cached Stage-1 compiler
+        id: cache-compiler
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/compiler
+          # Stage-1 includes the native libraries and compiles against these source trees.
+          key: &compiler-action-key ${{ steps.cache-keys.outputs.compiler_action_key }}-${{ steps.cache-keys.outputs.runtime_action_key }}-${{ steps.cache-keys.outputs.bridge_action_key }}-${{ steps.cache-keys.outputs.native_inputs }}-${{ hashFiles('std/**', 'rt/**', 'x/**', 'bootstrap/stage1_seed.bc') }}
+
+      - &cache-cas
+        name: Restore cached compiler CAS
+        id: cache-cas
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-cas
+          key: ${{ steps.cache-keys.outputs.cas_action_key }}
+          restore-keys: ${{ steps.cache-keys.outputs.cas_restore_prefix }}
+
+      - &restore-bridge
+        name: Verify cached LLVM bridge
+        id: restore-bridge
+        shell: bash
+        env:
+          CACHE_KEY: *bridge-action-key
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer bridge \
+            --cache-dir "$RUNNER_TEMP/kova-ci-cache/bridge" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/bridge" \
+            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --key "$CACHE_KEY" --github-output
+
+      - &restore-runtime
+        name: Verify cached runtime archives
+        id: restore-runtime
+        shell: bash
+        env:
+          CACHE_KEY: *runtime-action-key
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer runtime \
+            --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/runtime" \
+            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --key "$CACHE_KEY" --github-output
+
+      - &restore-compiler
+        name: Verify cached Stage-1 compiler
+        id: restore-compiler
+        shell: bash
+        env:
+          CACHE_KEY: *compiler-action-key
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer compiler \
+            --cache-dir "$RUNNER_TEMP/kova-ci-cache/compiler" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/compiler" \
+            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --key "$CACHE_KEY" --github-output
+
+      - &cache-summary
+        name: Report cache hits
+        shell: bash
+        env:
+          BRIDGE: ${{ steps.restore-bridge.outputs.hit == 'true' && 'HIT' || 'MISS' }}
+          RUNTIME: ${{ steps.restore-runtime.outputs.hit == 'true' && 'HIT' || 'MISS' }}
+          COMPILER: ${{ steps.restore-compiler.outputs.hit == 'true' && 'HIT' || 'MISS' }}
+          CAS: ${{ steps.cache-cas.outputs.cache-hit == 'true' && 'HIT' || (steps.cache-cas.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
+        run: |
+          note=""
+          if [[ "$CACHE_OS" == linux ]]; then note=" (Linux runtime builds from source for sanitizer probes)"; fi
+          echo "CI cache bridge=$BRIDGE runtime=$RUNTIME compiler=$COMPILER cas=$CAS$note"
+
+      - name: Configure and build
+        env: &cached-build-env
           PREBUILT_KEELC: ${{ steps.prebuilt.outputs.keelc }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
+          BRIDGE_LIB: ${{ steps.restore-bridge.outputs.bridge_lib }}
+          RUNTIME_DIR: ${{ steps.restore-runtime.outputs.runtime_dir }}
+          STAGE1_COMPILER: ${{ steps.restore-compiler.outputs.stage1_compiler }}
         run: |
-          cmake --preset linux-x64-release \
+          cache_args=()
+          if [[ -n "$BRIDGE_LIB" ]]; then
+            cache_args+=("-DKEEL_PREBUILT_LLVM_BRIDGE=$BRIDGE_LIB"
+              "-DCMAKE_PROJECT_keelc_INCLUDE=$GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake")
+          fi
+          # The native sanitizer probes require runtime source targets.
+          if [[ -n "$STAGE1_COMPILER" ]]; then
+            cache_args+=("-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER")
+          fi
+          cmake --preset linux-x64-release "${cache_args[@]}" \
             -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC" \
             -DKEEL_NATIVE_SANITIZER_TESTS=ON \
             -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
             -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
           cmake --build --preset linux-x64-release
 
+      - &stage-bridge
+        name: Stage LLVM bridge for caching
+        id: stage-bridge
+        if: steps.restore-bridge.outputs.hit != 'true'
+        shell: bash
+        continue-on-error: true
+        env:
+          CACHE_KEY: *bridge-action-key
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer bridge \
+            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/bridge" \
+            --key "$CACHE_KEY" --os "$CACHE_OS"
+
+      - &save-bridge
+        name: Save the LLVM bridge cache
+        if: steps.stage-bridge.outcome == 'success'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/bridge
+          key: *bridge-action-key
+
+      - &stage-runtime
+        name: Stage runtime archives for caching
+        id: stage-runtime
+        if: steps.restore-runtime.outputs.hit != 'true'
+        shell: bash
+        continue-on-error: true
+        env:
+          CACHE_KEY: *runtime-action-key
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer runtime \
+            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime" \
+            --key "$CACHE_KEY" --os "$CACHE_OS"
+
+      - &save-runtime
+        name: Save the runtime archives cache
+        if: steps.stage-runtime.outcome == 'success'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/runtime
+          key: *runtime-action-key
+
       - name: Test the public Stage-1 compiler and native libraries
         run: ctest --preset linux-x64-release --output-on-failure
+
+      - name: Run discovered pure-Kova test suites
+        run: python3 scripts/discover_kova_tests.py --compiler build/linux-x64-release/kova --parallel 4 --timeout 300
 
       - name: Verify the VS Code LSP stdio client
         run: node editors/vscode/test_lsp_stdio.mjs build/linux-x64-release/keelc
@@ -154,14 +324,67 @@ jobs:
       - name: Verify Stage-1 core conformance
         run: bash scripts/verify_stage1_parity.sh build/linux-x64-release --gate=stage1-core
 
-      - name: Verify cold-seed bootstrap fixed point
+      - &stage-compiler
+        name: Stage the Stage-1 compiler for caching
+        id: stage-compiler
+        if: steps.restore-compiler.outputs.hit != 'true'
+        shell: bash
+        continue-on-error: true
+        env:
+          CACHE_KEY: *compiler-action-key
         run: |
-          cmake --preset linux-x64-release -DKEEL_PREBUILT_KEELC= -DKEEL_BOOTSTRAP_FROM_SEED=ON
-          bash scripts/verify_bootstrap.sh build/linux-x64-release
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer compiler \
+            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/compiler" \
+            --key "$CACHE_KEY" --os "$CACHE_OS"
+
+      - &save-compiler
+        name: Save the Stage-1 compiler cache
+        if: steps.stage-compiler.outcome == 'success'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/compiler
+          key: *compiler-action-key
+
+      - &prune-cas
+        name: Prune the compiler CAS
+        id: prune-cas
+        if: steps.cache-cas.outputs.cache-hit != 'true'
+        shell: bash
+        continue-on-error: true
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" --max-mb 512
+
+      - &save-cas
+        name: Save the compiler CAS
+        if: steps.prune-cas.outcome == 'success'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/kova-ci-cas
+          key: ${{ steps.cache-keys.outputs.cas_action_key }}
+
+      - name: Verify cold-seed bootstrap fixed point
+        env:
+          KEEL_NO_CACHE: '1'
+          KEEL_CACHE_ACCEL: '0'
+          KEEL_FRONTEND_CACHE: '0'
+          KEEL_CGU_CACHE: '0'
+        run: |
+          cold_build=build/linux-x64-cold-seed
+          cmake --preset linux-x64-release -B "$cold_build" \
+            -DKEEL_PREBUILT_KEELC= -DKEEL_PREBUILT_STAGE1_COMPILER= \
+            -DKEEL_PREBUILT_LLVM_BRIDGE= -DKEEL_BOOTSTRAP_FROM_SEED=ON \
+            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
+            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
+          bash scripts/verify_bootstrap.sh "$cold_build"
 
   macos-arm64:
     runs-on: macos-15
     timeout-minutes: 120
+    env:
+      BUILD_DIR: build/macos-arm64-release
+      CACHE_OS: macos
+      CACHE_ARCH: aarch64
     defaults:
       run:
         shell: bash
@@ -190,16 +413,43 @@ jobs:
         with:
           node-version: '24'
 
+      - *cache-keys
+      - *cache-bridge
+      - *cache-runtime
+      - *cache-compiler
+      - *cache-cas
+      - *restore-bridge
+      - *restore-runtime
+      - *restore-compiler
+      - *cache-summary
+
       - name: Configure and build
-        env:
-          PREBUILT_KEELC: ${{ steps.prebuilt.outputs.keelc }}
-          KEEL_STD_DIR: ${{ github.workspace }}/std
+        env: *cached-build-env
         run: |
-          cmake --preset macos-arm64-release -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC"
+          cache_args=()
+          if [[ -n "$BRIDGE_LIB" ]]; then
+            cache_args+=("-DKEEL_PREBUILT_LLVM_BRIDGE=$BRIDGE_LIB"
+              "-DCMAKE_PROJECT_keelc_INCLUDE=$GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake")
+          fi
+          if [[ -n "$RUNTIME_DIR" ]]; then
+            cache_args+=("-DKEEL_PREBUILT_RUNTIME_DIR=$RUNTIME_DIR")
+          fi
+          if [[ -n "$STAGE1_COMPILER" ]]; then
+            cache_args+=("-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER")
+          fi
+          cmake --preset macos-arm64-release "${cache_args[@]}" -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC"
           cmake --build --preset macos-arm64-release
+
+      - *stage-bridge
+      - *save-bridge
+      - *stage-runtime
+      - *save-runtime
 
       - name: Test the public Stage-1 compiler and native libraries
         run: ctest --preset macos-arm64-release --output-on-failure
+
+      - name: Run discovered pure-Kova test suites
+        run: python3 scripts/discover_kova_tests.py --compiler build/macos-arm64-release/kova --parallel 4 --timeout 300
 
       - name: Verify the VS Code LSP stdio client
         run: node editors/vscode/test_lsp_stdio.mjs build/macos-arm64-release/keelc
@@ -210,9 +460,18 @@ jobs:
       - name: Verify Stage-1 core conformance
         run: bash scripts/verify_stage1_parity.sh build/macos-arm64-release --gate=stage1-core
 
+      - *stage-compiler
+      - *save-compiler
+      - *prune-cas
+      - *save-cas
+
   windows-x64:
     runs-on: windows-2022
     timeout-minutes: 120
+    env:
+      BUILD_DIR: build/windows-x64-release
+      CACHE_OS: windows
+      CACHE_ARCH: x86_64
     defaults:
       run:
         shell: pwsh
@@ -243,6 +502,7 @@ jobs:
 
       - name: Save the LLVM SDK and static dependencies
         if: steps.llvm-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: actions/cache/save@v5
         with:
           path: |
@@ -250,14 +510,33 @@ jobs:
             ${{ runner.temp }}/keel-vcpkg-installed
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
+      - *cache-keys
+      - *cache-bridge
+      - *cache-runtime
+      - *cache-compiler
+      - *cache-cas
+      - *restore-bridge
+      - *restore-runtime
+      - *restore-compiler
+      - *cache-summary
+
       - name: Configure and build
-        env:
-          PREBUILT_KEELC: ${{ steps.prebuilt.outputs.keelc }}
-          KEEL_STD_DIR: ${{ github.workspace }}/std
+        env: *cached-build-env
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          $cacheArgs = @()
+          if ($env:BRIDGE_LIB) {
+            $cacheArgs += "-DKEEL_PREBUILT_LLVM_BRIDGE=$env:BRIDGE_LIB"
+            $cacheArgs += "-DCMAKE_PROJECT_keelc_INCLUDE=$env:GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake"
+          }
+          if ($env:RUNTIME_DIR) {
+            $cacheArgs += "-DKEEL_PREBUILT_RUNTIME_DIR=$env:RUNTIME_DIR"
+          }
+          if ($env:STAGE1_COMPILER) {
+            $cacheArgs += "-DKEEL_PREBUILT_STAGE1_COMPILER=$env:STAGE1_COMPILER"
+          }
           # Prefer the vcpkg zstd config, which exports zstd::libzstd_static.
-          cmake --preset windows-x64-release `
+          cmake --preset windows-x64-release @cacheArgs `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
             "-DKEEL_PREBUILT_KEELC=$env:PREBUILT_KEELC" `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
@@ -270,5 +549,15 @@ jobs:
             -DKEEL_LLD_DRIVER_STATIC=OFF
           cmake --build --preset windows-x64-release
 
+      - *stage-bridge
+      - *save-bridge
+      - *stage-runtime
+      - *save-runtime
+
       - name: Test the public Stage-1 compiler and native libraries
         run: ctest --preset windows-x64-release --output-on-failure
+
+      - *stage-compiler
+      - *save-compiler
+      - *prune-cas
+      - *save-cas

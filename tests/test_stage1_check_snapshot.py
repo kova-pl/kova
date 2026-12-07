@@ -102,7 +102,8 @@ def main():
     with TemporaryDirectory() as directory:
         root = Path(directory)
         sources = root / "stage1"
-        shutil.copytree(ROOT / "stage1", sources)
+        for tree in ("stage1", "std", "rt", "x"):
+            shutil.copytree(ROOT / tree, root / tree)
         entry = sources / "keelc_s1.keel"
         compiler_source, main_marker, _ = entry.read_text(encoding="utf-8").partition("\nfn main() -> i64 {")
         assert main_marker, entry
@@ -111,7 +112,8 @@ def main():
         subprocess.run(
             [compiler, "build", entry, "-o", harness, "--self-link", "--opt=0"],
             check=True, cwd=ROOT,
-            env={**os.environ, "KEEL_BACKEND_RSP": str(compiler.parent / "keel_backend_libs.rsp")},
+            env={**os.environ, "KEEL_INSTALLED_ROOT": str(root), "KEEL_STD_DIR": str(root / "std"),
+                 "KEEL_BACKEND_RSP": str(compiler.parent / "keel_backend_libs.rsp")},
             timeout=300,
         )
 
