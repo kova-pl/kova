@@ -30,7 +30,10 @@ function Get-InstallDefault([string]$Name, [string]$Default) {
 
 if (-not $Version) { $Version = Get-InstallDefault 'VERSION' 'v0.4.3' }
 if (-not $Prefix) { $Prefix = Get-InstallDefault 'PREFIX' (Join-Path $HOME '.local') }
-if (-not $AssetDir) { $AssetDir = Get-InstallDefault 'ASSET_DIR' }
+if (-not $AssetDir) {
+    $defaultAssetDir = Get-InstallDefault 'ASSET_DIR'
+    if ($defaultAssetDir) { $AssetDir = $defaultAssetDir }
+}
 $repo = Get-InstallDefault 'REPO' 'kova-pl/kova'
 $component = '(0|[1-9][0-9]*)'
 $tagPattern = "v$component\.$component\.$component"
