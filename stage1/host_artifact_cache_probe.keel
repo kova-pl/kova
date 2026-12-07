@@ -1,0 +1,1143 @@
+package keelc_stage1
+
+import host_codegen_driver
+import host_debug_decode
+import build_options
+import build_dag
+import driver_stdio
+import host_platform
+import host_frontend_cache
+import host_project_build
+import host_driver_tools
+import host_platform_services
+import std.mem.{malloc, free}
+import std.bytes.{Bytes}
+import std.collections.{Vec, HashSet, HashMap}
+import std.crypto.{blake3_hex}
+import std.json.{JsonBuilder}
+import std.text.{starts_with, ends_with, contains, replace_all, split_vec, find_byte_offset}
+
+import host_artifact_cache_store
+import host_artifact_cache_link
+
+pub fn hac_cache_cli(args: Vec[String]) -> Result[i64, String] { return host_cache_cli(args) }
+pub struct HacObsSite {
+    pub site_id: u32, pub tier: u32, pub symbol: String, pub virtual_file: String, pub line: u32,
+    pub generic_specialization: String, pub coro_resume_point: Option[u32],
+    pub inlined_into: String, pub elided_reason: String, pub allowed_fields: Vec[String],
+    pub sensitive_mask: u64, pub coro_frame_bytes: Option[u64],
+    pub coro_frame_includes_header_align: Option[bool], pub stackful_fallback: bool,
+}
+pub fn hac_obs_site(id: u32, tier: u32, symbol: String, file: String, line: u32) -> HacObsSite {
+    return HacObsSite { site_id: id, tier: tier, symbol: symbol, virtual_file: file, line: line,
+        generic_specialization: "", coro_resume_point: None, inlined_into: "", elided_reason: "",
+        allowed_fields: Vec[String].new(), sensitive_mask: 0, coro_frame_bytes: None,
+        coro_frame_includes_header_align: None, stackful_fallback: false }
+}
+pub struct HacObsManifest {
+    pub build_id: String, pub target: String, pub anchor_mode: String, pub sites: Vec[HacObsSite],
+}
+pub fn hac_obs_destroy(manifest: HacObsManifest) {
+    for site in manifest.sites { site.allowed_fields.destroy() }
+    manifest.sites.destroy()
+}
+pub fn hac_obs_virtual_path(path: String) -> bool {
+    if (!starts_with(path, "/keel-ws/") && !starts_with(path, "/keel-pkg/")) ||
+        contains(path, "\\") || hps_has_nul(path) || ends_with(path, "/") { return false }
+    let parts = split_vec(str_slice(path, 1, path.len), "/")
+    defer parts.destroy()
+    for part in parts { if part == "" || part == "." || part == ".." { return false } }
+    return true
+}
+fn hac_obs_validate(manifest: HacObsManifest) -> Result[void, String] {
+    if manifest.build_id == "" || manifest.target == "" { return Err("invalid or missing manifest build_id or target") }
+    if manifest.anchor_mode != "explicit" && manifest.anchor_mode != "service-boundaries" {
+        return Err("invalid or missing anchor_mode")
+    }
+    let ids = HashSet[i64].create()
+    defer ids.destroy()
+    for site in manifest.sites {
+        if ids.contains(builtin.to[i64](site.site_id)) { return Err("invalid or missing duplicate site_id") }
+        ids.insert(builtin.to[i64](site.site_id))
+        if site.symbol == "" || site.tier > 2 { return Err("invalid or missing site symbol or tier") }
+        if !hac_obs_virtual_path(site.virtual_file) { return Err("invalid or missing virtual_file") }
+    }
+    return Ok(void)
+}
+pub fn hac_obs_json(manifest: HacObsManifest) -> Result[String, String] {
+    try hac_obs_validate(manifest)
+    let ordered = Vec[HacObsSite].new()
+    defer ordered.destroy()
+    let mut fallbacks = 0
+    for site in manifest.sites { ordered.push(site); fallbacks += hac_bit(site.stackful_fallback) }
+    ordered.sort_by(|a: HacObsSite, b: HacObsSite| { return a.site_id < b.site_id })
+    let mut writer = JsonBuilder.create()
+    defer writer.close()
+    writer.begin_object()
+    writer.field_str("schema", "keel.obs-manifest.v1")
+    writer.field_str("build_id", manifest.build_id)
+    writer.field_str("target", manifest.target)
+    writer.field_str("anchor_mode", manifest.anchor_mode)
+    writer.field_i64("stackful_fallbacks", fallbacks)
+    writer.begin_field_array("sites")
+    for site in ordered {
+        writer.begin_object()
+        writer.field_i64("site_id", builtin.to[i64](site.site_id))
+        writer.field_i64("tier", builtin.to[i64](site.tier))
+        writer.field_str("symbol", site.symbol)
+        writer.field_str("virtual_file", site.virtual_file)
+        writer.field_i64("line", builtin.to[i64](site.line))
+        writer.field_str("generic_specialization", site.generic_specialization)
+        if let Some(point) = site.coro_resume_point { writer.field_i64("coro_resume_point", builtin.to[i64](point)) }
+        else { writer.field_null("coro_resume_point") }
+        writer.field_str("inlined_into", site.inlined_into)
+        writer.field_str("elided_reason", site.elided_reason)
+        writer.begin_field_array("allowed_fields")
+        for field in site.allowed_fields { writer.elem_str(field) }
+        writer.end_array()
+        writer.field_raw("sensitive_mask", unsigned_text(site.sensitive_mask))
+        if let Some(bytes) = site.coro_frame_bytes { writer.field_raw("coro_frame_bytes", unsigned_text(bytes)) }
+        else { writer.field_null("coro_frame_bytes") }
+        if let Some(align) = site.coro_frame_includes_header_align { writer.field_bool("coro_frame_includes_header_align", align) }
+        else { writer.field_null("coro_frame_includes_header_align") }
+        writer.field_bool("stackful_fallback", site.stackful_fallback)
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.end_object()
+    return Ok(writer.finish())
+}
+fn hac_obs_parse_site(raw: String) -> Result[HacObsSite, String] {
+    let id = try hac_required_u32(raw, "site_id")
+    let tier = try hac_required_u32(raw, "tier")
+    let symbol = try hac_string(raw, "symbol")
+    let file = try hac_string(raw, "virtual_file")
+    let line = try hac_required_u32(raw, "line")
+    let specialization = try hac_string(raw, "generic_specialization")
+    let point: Option[u32] = if hac_optional(raw, "coro_resume_point") { Some(try hac_required_u32(raw, "coro_resume_point")) } else { None }
+    let inlined = try hac_string(raw, "inlined_into")
+    let elided = try hac_string(raw, "elided_reason")
+    let mask = try hac_required_u64(raw, "sensitive_mask")
+    let frame: Option[u64] = if hac_optional(raw, "coro_frame_bytes") { Some(try hac_required_u64(raw, "coro_frame_bytes")) } else { None }
+    let align: Option[bool] = if hac_optional(raw, "coro_frame_includes_header_align") {
+        Some(try hac_required_bool(raw, "coro_frame_includes_header_align"))
+    } else { None }
+    let fallback = try hac_required_bool(raw, "stackful_fallback")
+    return Ok(HacObsSite { site_id: id, tier: tier, symbol: symbol, virtual_file: file, line: line,
+        generic_specialization: specialization, coro_resume_point: point, inlined_into: inlined,
+        elided_reason: elided, allowed_fields: try hac_strings(raw, "allowed_fields"), sensitive_mask: mask,
+        coro_frame_bytes: frame, coro_frame_includes_header_align: align, stackful_fallback: fallback })
+}
+pub fn hac_obs_parse(text: String) -> Result[HacObsManifest, String] {
+    if !hac_valid_json(text) || hac_text(text, "schema") != "keel.obs-manifest.v1" { return Err("invalid or missing manifest schema") }
+    let build_id = try hac_string(text, "build_id")
+    let target = try hac_string(text, "target")
+    let mode = try hac_string(text, "anchor_mode")
+    let rows = try hps_required_items(text, "sites")
+    defer rows.destroy()
+    let sites = Vec[HacObsSite].new()
+    let manifest = HacObsManifest { build_id: build_id, target: target, anchor_mode: mode, sites: sites }
+    for row in rows {
+        let site = hac_obs_parse_site(row) catch error { hac_obs_destroy(manifest); return Err(error) }
+        sites.push(site)
+    }
+    hac_obs_validate(manifest) catch error { hac_obs_destroy(manifest); return Err(error) }
+    return Ok(manifest)
+}
+pub struct HacCoroFrame {
+    pub symbol: String, pub generic_specialization: String, pub file: String, pub line: u32,
+    pub frame_bytes: Option[u64], pub stackful_fallback: bool,
+}
+fn hac_virtual_file(path: String, input: String, root: String, prefix: String) -> String {
+    if hac_obs_virtual_path(path) { return path }
+    let absolute = hps_canonical(hpb_absolute(path_dirname(input), path))
+    if starts_with(absolute, path_join(root, "")) && absolute.len > path_join(root, "").len {
+        let virtual = path_join(prefix, str_slice(absolute, path_join(root, "").len, absolute.len))
+        if hac_obs_virtual_path(virtual) { return virtual }
+    }
+    return path_join(prefix, path_basename(path))
+}
+pub fn hac_obs_extract(snapshot: String, root: String, input: String, build_id: String,
+    target: String, frames: Vec[HacCoroFrame]) -> Result[HacObsManifest, String] {
+    if !hac_valid_json(snapshot) { return Err("invalid semantic snapshot") }
+    let diagnostics = hps_gov_array(snapshot, "diagnostics")
+    let files = hps_gov_array(snapshot, "files")
+    let symbols = hps_gov_array(snapshot, "symbols")
+    let anchors = hps_gov_array(snapshot, "obs_anchors")
+    let ids = HashSet[i64].create()
+    defer { diagnostics.destroy(); files.destroy(); symbols.destroy(); anchors.destroy(); ids.destroy() }
+    for diagnostic in diagnostics {
+        if hac_text(diagnostic, "severity") == "error" { return Err(diagnostic) }
+    }
+    let file = files.get(0) ?? { "" }
+    let package_name = hps_json_string(build_json_raw(file, "package")) ?? { path_basename(root) }
+    let prefix = hac_workspace_virtual_prefix(if package_name == "" { "program" } else { package_name })
+    let sites = Vec[HacObsSite].new()
+    let manifest = HacObsManifest { build_id: build_id, target: target, anchor_mode: "explicit", sites: sites }
+    for anchor in anchors {
+        let tier = hac_u32(anchor, "tier") ?? { 1 }
+        if tier == 2 { continue }
+        let Some(id) = hac_u32(anchor, "site_id") else { continue }
+        if ids.contains(builtin.to[i64](id)) { continue }
+        ids.insert(builtin.to[i64](id))
+        let file = hps_json_string(build_json_raw(anchor, "file")) ?? { input }
+        sites.push(hac_obs_site(id, tier, hac_text(anchor, "qualified_name"), hac_virtual_file(file, input, root, prefix),
+            hac_u32(anchor, "line") ?? { 0 }))
+    }
+    for frame in frames {
+        let mut file = hac_virtual_file(if frame.file == "" { input } else { frame.file }, input, root, prefix)
+        let mut line = frame.line
+        let mut symbol = frame.symbol
+        let specialization = frame.generic_specialization
+        let base_end = find_byte_offset(specialization, "[", 0) ?? { specialization.len }
+        let base = if specialization == "" { symbol } else { str_slice(specialization, 0, base_end) }
+        for row in symbols {
+            if hac_text(row, "kind") != "fn" { continue }
+            let qualified = hac_text(row, "qualified_name")
+            if qualified != frame.symbol && hac_text(row, "name") != base { continue }
+            let row_file = hac_virtual_file(hac_text(row, "file"), input, root, prefix)
+            let row_line = hac_u32(row, "line")
+            let matches = if line == 0 { specialization == "" }
+                else { file == row_file && (specialization == "" || (row_line ?? { 0 }) == line) }
+            if qualified != frame.symbol && !matches { continue }
+            symbol = qualified
+            file = row_file
+            line = row_line ?? { line }
+            break
+        }
+        let hash = blake3_hex("coro-frame\n" + file + "\n" + frame.symbol)
+        let mut id = builtin.lossy_to[u32](hac_hex_prefix(hash, 8))
+        while id == 0 || ids.contains(builtin.to[i64](id)) { id = id.wrapping_add(1) }
+        ids.insert(builtin.to[i64](id))
+        let mut site = hac_obs_site(id, 0, symbol, file, line)
+        site.generic_specialization = specialization
+        site.coro_frame_bytes = frame.frame_bytes
+        site.stackful_fallback = frame.stackful_fallback
+        if frame.frame_bytes.is_some() { site.coro_frame_includes_header_align = Some(true) }
+        sites.push(site)
+    }
+    hac_obs_validate(manifest) catch error { hac_obs_destroy(manifest); return Err(error) }
+    return Ok(manifest)
+}
+pub struct HacPerfEffectCheck { pub symbol: String, pub effect: String, pub observed: Option[bool], }
+pub struct HacPerfFrameCheck {
+    pub symbol: String, pub status: String, pub site_id: Option[u32], pub frame_bytes: Option[u64],
+    pub frame_includes_header_align: Option[bool], pub passed: bool,
+}
+fn hac_effect_field(effect: String) -> String {
+    if effect == "alloc" { return "may_allocate" }
+    if effect == "suspend" { return "may_suspend" }
+    if effect == "evacuate" { return "may_evacuate" }
+    return "may_cold_err"
+}
+fn hac_normal_perf_target(value: String, target: String) -> String {
+    let parsed = build_target_parse(value) catch { return value }
+    if parsed.abi != "gnu" { return value }
+    let arch = if parsed.arch == "arm64" { "aarch64" } else { parsed.arch }
+    let os = if starts_with(parsed.os, "darwin") || starts_with(parsed.os, "macosx") { "macos" } else { parsed.os }
+    let host = if host_arch() == "arm64" { "aarch64" } else { host_arch() }
+    return if arch == host && os == host_os() { target } else { value }
+}
+pub fn hac_perf_checks(lock: String, snapshot: String, manifest: HacObsManifest, target: String, opt: String,
+    normalize_native: bool, effects: Vec[HacPerfEffectCheck], frames: Vec[HacPerfFrameCheck]) -> Result[void, String] {
+    if !hac_valid_json(lock) || hac_text(lock, "schema") != "keel.perf-lock.v1" { return Err("invalid or missing perf-lock schema") }
+    if !hac_valid_json(snapshot) { return Err("invalid semantic snapshot") }
+    // Validate the entire lock before reporting any failures.
+    let keys = Vec[String].new()
+    let rules = Vec[HpsGovFrame].new()
+    defer { keys.destroy(); rules.destroy() }
+    try hps_gov_perf(lock, keys, rules)
+    let effect_rules = try hps_required_items(lock, "forbid_effects")
+    let frame_rules = try hps_required_items(lock, "frame_budgets")
+    let facts = hps_gov_array(snapshot, "inferred_effects")
+    defer { effect_rules.destroy(); frame_rules.destroy(); facts.destroy() }
+    for rule in effect_rules {
+        let symbol = hac_text(rule, "symbol")
+        let prohibited = try hac_strings(rule, "forbid")
+        defer prohibited.destroy()
+        for effect in prohibited {
+            let field = hac_effect_field(effect)
+            let mut present = false
+            let mut missing = false
+            let mut observed = false
+            for row in facts {
+                if hac_text(row, "function") != symbol { continue }
+                present = true
+                if let Some(flag) = hac_bool(row, field) { observed = observed || flag }
+                else { missing = true }
+            }
+            effects.push(HacPerfEffectCheck { symbol: symbol, effect: effect,
+                observed: if observed || (present && !missing) { Some(observed) } else { None } })
+        }
+    }
+    for rule in frame_rules {
+        let rule_target = hac_text(rule, "target")
+        let mapped_target = if normalize_native { hac_normal_perf_target(rule_target, target) } else { rule_target }
+        if mapped_target != target || hac_text(rule, "opt_mode") != opt { continue }
+        let symbol = hac_text(rule, "symbol")
+        let specialization = hac_text(rule, "generic_specialization")
+        let alignment = hac_bool(rule, "coro_frame_includes_header_align") ?? { true }
+        let limit = try hac_required_u64(rule, "max_coro_frame_bytes")
+        let fallback_free = try hac_required_bool(rule, "require_zero_stackful_fallbacks")
+        let start = frames.len()
+        if manifest.target == target {
+            for site in manifest.sites {
+                if site.symbol != symbol || (specialization != "" && specialization != site.generic_specialization) { continue }
+                let size = site.coro_frame_bytes
+                if !size.is_some() && !site.coro_resume_point.is_some() && !site.stackful_fallback && site.elided_reason == "" { continue }
+                let mut result = HacPerfFrameCheck { symbol: symbol, status: "missing_mapping", site_id: Some(site.site_id),
+                    frame_bytes: size, frame_includes_header_align: site.coro_frame_includes_header_align, passed: false }
+                if site.stackful_fallback {
+                    result.status = "fallback"
+                    result.passed = !fallback_free && !size.is_some()
+                } else if site.elided_reason != "" && !size.is_some() {
+                    result.status = "elided"
+                    result.passed = true
+                } else if let Some(bytes) = size {
+                    if (site.coro_frame_includes_header_align ?? { !alignment }) == alignment {
+                        result.passed = bytes <= limit
+                        result.status = if result.passed { "ok" } else { "exceeded" }
+                    }
+                }
+                frames.push(result)
+            }
+        }
+        if frames.len() == start {
+            frames.push(HacPerfFrameCheck { symbol: symbol, status: "missing_mapping", site_id: None,
+                frame_bytes: None, frame_includes_header_align: None, passed: false })
+        }
+    }
+    return Ok(void)
+}
+pub struct HacObsProfileSite {
+    pub site_id: u32, pub symbol: String, pub cost: String, pub call_path: Vec[String],
+    pub candidate_fix: String, pub verify_cmd: String,
+}
+pub struct HacObsProfile { pub build_id: String, pub metric: String, pub hot_sites: Vec[HacObsProfileSite], }
+pub fn hac_obs_profile_destroy(report: HacObsProfile) {
+    for site in report.hot_sites { site.call_path.destroy() }
+    report.hot_sites.destroy()
+}
+fn hac_obs_profile_site(row: String) -> Result[HacObsProfileSite, String] {
+    let id = try hac_required_u32(row, "site_id")
+    let cost = build_json_raw(row, "cost")
+    let value = hps_gov_number(cost) ?? { return Err("invalid or missing cost") }
+    if value < 0.0 || !((value - value) == 0.0) { return Err("invalid or missing cost") }
+    let symbol = try hps_required_string(row, "symbol")
+    let fix = try hac_string(row, "candidate_fix")
+    let verify = try hac_string(row, "verify_cmd")
+    return Ok(HacObsProfileSite { site_id: id, symbol: symbol, cost: cost,
+        call_path: try hac_strings(row, "call_path"), candidate_fix: fix, verify_cmd: verify })
+}
+pub fn hac_obs_profile_parse(text: String) -> Result[HacObsProfile, String] {
+    if !hac_valid_json(text) { return Err("invalid profile report") }
+    let id = try hps_required_string(text, "build_id")
+    let metric = try hps_required_string(text, "metric")
+    let rows = try hps_required_items(text, "hot_sites")
+    defer rows.destroy()
+    let ids = HashSet[i64].create()
+    defer ids.destroy()
+    let sites = Vec[HacObsProfileSite].new()
+    let report = HacObsProfile { build_id: id, metric: metric, hot_sites: sites }
+    for row in rows {
+        let site = hac_obs_profile_site(row) catch error { hac_obs_profile_destroy(report); return Err(error) }
+        if ids.contains(builtin.to[i64](site.site_id)) {
+            site.call_path.destroy()
+            hac_obs_profile_destroy(report)
+            return Err("invalid or missing duplicate hot site_id")
+        }
+        ids.insert(builtin.to[i64](site.site_id))
+        sites.push(site)
+    }
+    return Ok(report)
+}
+const HAC_PROBE_HITS: i64 = 1024
+const HAC_PROBE_FIELDS: i64 = 16
+const HAC_PROBE_OPS: i64 = 32
+pub struct HacProbeNode {
+    // A field, integer, boolean, or literal operator token. Operands index
+    // preceding nodes in the postorder predicate.
+    pub op: String, pub left: i64, pub right: i64, pub value: i64, pub field: String,
+}
+pub struct HacProbeSpec {
+    pub target: String, pub predicate: Vec[HacProbeNode], pub capture: Vec[String], pub max_hits: i64,
+}
+pub fn hac_probe_spec_destroy(spec: HacProbeSpec) {
+    let predicate = spec.predicate
+    let capture = spec.capture
+    predicate.destroy()
+    capture.destroy()
+}
+struct HacProbeParser { text: String, position: Vec[i64], nodes: Vec[HacProbeNode], }
+fn hac_probe_digit(byte: i64) -> bool { return byte >= 48 && byte <= 57 }
+fn hac_probe_ident_start(byte: i64) -> bool {
+    return byte == 95 || (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122)
+}
+fn hac_probe_ident_byte(byte: i64) -> bool { return hac_probe_ident_start(byte) || hac_probe_digit(byte) }
+fn hac_probe_skip(parser: HacProbeParser) -> i64 {
+    let mut offset = parser.position.index_get(0)
+    while offset < parser.text.len {
+        let byte = build_text_at(parser.text, offset)
+        if byte != 32 && byte != 9 && byte != 10 && byte != 13 { break }
+        offset += 1
+    }
+    parser.position.set(0, offset)
+    return offset
+}
+fn hac_probe_take(parser: HacProbeParser, token: String, word: bool) -> bool {
+    let start = hac_probe_skip(parser)
+    let end = start + token.len
+    if end > parser.text.len || str_slice(parser.text, start, end) != token { return false }
+    if word && hac_probe_ident_byte(build_text_at(parser.text, end)) { return false }
+    parser.position.set(0, end)
+    return true
+}
+fn hac_probe_identifier(parser: HacProbeParser) -> String {
+    let start = hac_probe_skip(parser)
+    if !hac_probe_ident_start(build_text_at(parser.text, start)) { return "" }
+    let mut end = start + 1
+    while hac_probe_ident_byte(build_text_at(parser.text, end)) { end += 1 }
+    parser.position.set(0, end)
+    return str_slice(parser.text, start, end)
+}
+fn hac_probe_append(parser: HacProbeParser, op: String, left: i64, right: i64, value: i64, field: String) -> i64 {
+    if parser.nodes.len() >= HAC_PROBE_OPS { return -1 }
+    let id = parser.nodes.len()
+    parser.nodes.push(HacProbeNode { op: op, left: left, right: right, value: value, field: field })
+    return id
+}
+fn hac_probe_operand(parser: HacProbeParser, depth: i64) -> i64 {
+    if depth >= HAC_PROBE_OPS { return -1 }
+    if hac_probe_take(parser, "!", false) {
+        let value = hac_probe_operand(parser, depth + 1)
+        if value < 0 { return -1 }
+        return hac_probe_append(parser, "!", value, 0, 0, "")
+    }
+    if hac_probe_take(parser, "(", false) {
+        let value = hac_probe_expr(parser, depth + 1, 0)
+        if !hac_probe_take(parser, ")", false) { return -1 }
+        return value
+    }
+    let name = hac_probe_identifier(parser)
+    if name == "true" || name == "false" { return hac_probe_append(parser, "boolean", 0, 0, hac_bit(name == "true"), "") }
+    if name != "" { return hac_probe_append(parser, "field", 0, 0, 0, name) }
+    let start = parser.position.index_get(0)
+    let mut end = if build_text_at(parser.text, start) == 45 { start + 1 } else { start }
+    while hac_probe_digit(build_text_at(parser.text, end)) { end += 1 }
+    if hac_probe_ident_byte(build_text_at(parser.text, end)) { return -1 }
+    let Some(value) = build_cli_i64(str_slice(parser.text, start, end)) else { return -1 }
+    parser.position.set(0, end)
+    return hac_probe_append(parser, "integer", 0, 0, value, "")
+}
+fn hac_probe_expr(parser: HacProbeParser, depth: i64, precedence: i64) -> i64 {
+    if precedence == 2 {
+        let left = hac_probe_operand(parser, depth)
+        if left < 0 { return -1 }
+        for op in ["==", "!=", "<=", ">=", "<", ">"] {
+            if !hac_probe_take(parser, op, false) { continue }
+            let right = hac_probe_operand(parser, depth)
+            if right < 0 { return -1 }
+            return hac_probe_append(parser, op, left, right, 0, "")
+        }
+        return left
+    }
+    let op = if precedence == 0 { "||" } else { "&&" }
+    let mut left = hac_probe_expr(parser, depth, precedence + 1)
+    while left >= 0 && hac_probe_take(parser, op, false) {
+        let right = hac_probe_expr(parser, depth, precedence + 1)
+        if right < 0 { return -1 }
+        left = hac_probe_append(parser, op, left, right, 0, "")
+    }
+    return left
+}
+fn hac_probe_read(parser: HacProbeParser, capture: Vec[String]) -> Option[HacProbeSpec] {
+    if !hac_probe_take(parser, "at", true) { return None }
+    let mut target = hac_probe_identifier(parser)
+    if target == "" { return None }
+    let mut qualified = false
+    while hac_probe_take(parser, "::", false) || hac_probe_take(parser, ".", false) {
+        let part = hac_probe_identifier(parser)
+        if part == "" { return None }
+        target = target + "." + part
+        qualified = true
+    }
+    if !qualified { return None }
+    if hac_probe_take(parser, "when", true) && hac_probe_expr(parser, 0, 0) < 0 { return None }
+    if !hac_probe_take(parser, "capture", true) || !hac_probe_take(parser, "{", false) { return None }
+    if !hac_probe_take(parser, "}", false) {
+        while true {
+            let field = hac_probe_identifier(parser)
+            if field == "" || capture.len() == HAC_PROBE_FIELDS { return None }
+            for name in capture { if name == field { return None } }
+            capture.push(field)
+            if !hac_probe_take(parser, ",", false) { break }
+        }
+        if !hac_probe_take(parser, "}", false) { return None }
+    }
+    let mut hits = 16
+    if hac_probe_take(parser, "max_hits", true) {
+        if !hac_probe_take(parser, "=", false) { return None }
+        hits = 0
+        let mut pos = parser.position.index_get(0)
+        while hac_probe_digit(build_text_at(parser.text, pos)) {
+            let next = hits * 10 + build_text_at(parser.text, pos) - 48
+            hits = if next > HAC_PROBE_HITS { HAC_PROBE_HITS } else { next }
+            pos += 1
+        }
+        if hits == 0 { return None }
+        parser.position.set(0, pos)
+    }
+    if hac_probe_skip(parser) != parser.text.len { return None }
+    return Some(HacProbeSpec { target: target, predicate: parser.nodes, capture: capture, max_hits: hits })
+}
+pub fn hac_probe_parse(text: String) -> Option[HacProbeSpec] {
+    if text.len > 4096 { return None }
+    let position = Vec[i64].new()
+    defer position.destroy()
+    position.push(0)
+    let nodes = Vec[HacProbeNode].new()
+    let capture = Vec[String].new()
+    let parser = HacProbeParser { text: text, position: position, nodes: nodes }
+    let result = hac_probe_read(parser, capture)
+    if !result.is_some() { nodes.destroy(); capture.destroy() }
+    return result
+}
+pub fn hac_probe_canonical(spec: HacProbeSpec) -> String {
+    let mut result = "at " + replace_all(spec.target, ".", "::")
+    let expressions = Vec[String].new()
+    defer expressions.destroy()
+    for node in spec.predicate {
+        let expr = if node.op == "field" { node.field }
+            else if node.op == "integer" { i64_text(node.value) }
+            else if node.op == "boolean" { if node.value != 0 { "true" } else { "false" } }
+            else if node.op == "!" { "!" + expressions.index_get(node.left) }
+            else { "(" + expressions.index_get(node.left) + node.op + expressions.index_get(node.right) + ")" }
+        expressions.push(expr)
+    }
+    if !expressions.is_empty() { result = result + " when " + expressions.index_get(expressions.len() - 1) }
+    result = result + " capture {"
+    let mut first = true
+    for name in spec.capture {
+        if !first { result = result + "," }
+        result = result + name
+        first = false
+    }
+    return result + "} max_hits=" + i64_text(spec.max_hits)
+}
+pub enum HacProbeScalar { Unsupported, Integer, Boolean, }
+pub struct HacProbeOrigin { pub type_name: String, pub field_index: Option[u32], }
+pub struct HacProbeField {
+    pub name: String, pub scalar: HacProbeScalar, pub sensitive: bool, pub origins: Vec[HacProbeOrigin],
+    pub argument: i64, pub field_index: Option[u32], pub signed: bool,
+}
+pub struct HacProbeSymbol {
+    pub qualified_name: String, pub symbol: String, pub cgu_key: String, pub site_id: u32,
+    pub fields: Vec[HacProbeField],
+}
+pub struct HacProbeSite { pub symbol: String, pub cgu_key: String, pub site_id: u32, }
+pub struct HacProbeResolution {
+    pub status: String, pub candidates: Vec[HacProbeSite], pub canonical_spec: String,
+}
+struct HacSensitiveType { mask: u64, whole: bool, }
+fn hac_probe_permitted(name: String, fields: Vec[HacProbeField], types: HashMap[String, HacSensitiveType]) -> HacProbeScalar {
+    let mut matches = 0
+    let mut scalar = HacProbeScalar.Unsupported
+    for field in fields {
+        if field.name != name { continue }
+        matches += 1
+        if matches > 1 || field.sensitive { return HacProbeScalar.Unsupported }
+        for origin in field.origins {
+            if origin.type_name == "" { return HacProbeScalar.Unsupported }
+            if let Some(kind) = types.get(origin.type_name) {
+                let index = origin.field_index ?? { 64 }
+                if kind.whole || index >= 64 || ((kind.mask >> builtin.to[u64](index)) & 1) != 0 { return HacProbeScalar.Unsupported }
+            }
+        }
+        scalar = field.scalar
+    }
+    return scalar
+}
+fn hac_probe_projection(spec: HacProbeSpec, fields: Vec[HacProbeField], types: HashMap[String, HacSensitiveType]) -> bool {
+    for name in spec.capture {
+        if hac_probe_permitted(name, fields, types) == HacProbeScalar.Unsupported { return false }
+    }
+    let kinds = Vec[HacProbeScalar].new()
+    defer kinds.destroy()
+    for node in spec.predicate {
+        let mut kind = HacProbeScalar.Boolean
+        if node.op == "field" { kind = hac_probe_permitted(node.field, fields, types) }
+        else if node.op == "integer" { kind = HacProbeScalar.Integer }
+        else if node.op != "boolean" {
+            let left = kinds.get(node.left) ?? { return false }
+            if node.op == "!" {
+                if left != HacProbeScalar.Boolean { return false }
+            } else {
+                let right = kinds.get(node.right) ?? { return false }
+                if node.op == "==" || node.op == "!=" {
+                    if left != right { return false }
+                } else if node.op == "&&" || node.op == "||" {
+                    if left != HacProbeScalar.Boolean || right != HacProbeScalar.Boolean { return false }
+                } else if left != HacProbeScalar.Integer || right != HacProbeScalar.Integer { return false }
+            }
+        }
+        if kind == HacProbeScalar.Unsupported { return false }
+        kinds.push(kind)
+    }
+    return kinds.is_empty() || kinds.index_get(kinds.len() - 1) == HacProbeScalar.Boolean
+}
+pub fn hac_probe_resolve(spec: HacProbeSpec, snapshot: String, symbols: Vec[HacProbeSymbol]) -> HacProbeResolution {
+    let sites = Vec[HacProbeSite].new()
+    let mut result = HacProbeResolution { status: "site_unavailable", candidates: sites, canonical_spec: "" }
+    if !hac_valid_json(snapshot) { return result }
+    let masks = hps_required_items(snapshot, "sensitive_types") catch { return result }
+    let diagnostics = hps_gov_array(snapshot, "diagnostics")
+    let anchors = hps_gov_array(snapshot, "obs_anchors")
+    let declarations = hps_gov_array(snapshot, "symbols")
+    let ids = HashSet[i64].create()
+    let types = HashMap[String, HacSensitiveType].new()
+    defer { masks.destroy(); diagnostics.destroy(); anchors.destroy(); declarations.destroy(); ids.destroy(); types.destroy() }
+    for diag in diagnostics { if hac_text(diag, "severity") == "error" { return result } }
+    for row in masks {
+        let name = hac_text(row, "type_name")
+        let mask = hac_uint(row, "sensitive_field_mask") ?? { return result }
+        let whole = if build_json_raw(row, "all_fields_sensitive") == "" { false }
+            else { hac_bool(row, "all_fields_sensitive") ?? { return result } }
+        if name == "" || types.contains(name) { return result }
+        types.insert(name, HacSensitiveType { mask: mask, whole: whole })
+    }
+    for row in anchors {
+        if hac_text(row, "qualified_name") != spec.target { continue }
+        if let Some(id) = hac_u32(row, "site_id") { if id != 0 { ids.insert(builtin.to[i64](id)) } }
+    }
+    let mut declared = false
+    for row in declarations {
+        if hac_text(row, "kind") == "fn" && hac_text(row, "qualified_name") == spec.target { declared = true; break }
+    }
+    let mut selected: Option[HacProbeSymbol] = None
+    for row in symbols {
+        if row.qualified_name != spec.target { continue }
+        if row.symbol == "" || row.cgu_key == "" || (row.site_id == 0 && !declared) ||
+            (row.site_id != 0 && !ids.contains(builtin.to[i64](row.site_id))) {
+            sites.clear()
+            return result
+        }
+        sites.push(HacProbeSite { symbol: row.symbol, cgu_key: row.cgu_key, site_id: row.site_id })
+        selected = Some(row)
+    }
+    let Some(symbol) = selected else { return result }
+    if sites.len() > 1 {
+        sites.sort_by(|a: HacProbeSite, b: HacProbeSite| {
+            if a.symbol != b.symbol { return build_less(a.symbol, b.symbol) }
+            if a.cgu_key != b.cgu_key { return build_less(a.cgu_key, b.cgu_key) }
+            return a.site_id < b.site_id
+        })
+        result.status = "ambiguous"
+        return result
+    }
+    if !hac_probe_projection(spec, symbol.fields, types) {
+        sites.clear()
+        result.status = "denied"
+        return result
+    }
+    result.status = "ok"
+    result.canonical_spec = hac_probe_canonical(spec)
+    return result
+}
+pub fn hac_probe_resolution_json(resolution: HacProbeResolution) -> String {
+    let mut writer = JsonBuilder.create()
+    defer writer.close()
+    writer.begin_object()
+    writer.field_str("status", resolution.status)
+    writer.begin_field_array("candidates")
+    for site in resolution.candidates {
+        writer.begin_object()
+        writer.field_raw("symbol", hdd_json_string(site.symbol))
+        writer.field_raw("cgu_key", hdd_json_string(site.cgu_key))
+        writer.field_i64("site_id", builtin.to[i64](site.site_id))
+        writer.end_object()
+    }
+    writer.end_array()
+    writer.end_object()
+    return writer.finish()
+}
+fn hac_probe_pack(text: String) -> String { return f"{text.len}:{text}" }
+pub fn hac_probe_key(cgu: String, canonical: String, abi: i64, toolchain: String) -> String {
+    return blake3_hex(hac_probe_pack("keel.ephemeral-probe-cgu.v1") + hac_probe_pack(cgu) +
+        hac_probe_pack(canonical) + hac_probe_pack(i64_text(abi)) + hac_probe_pack(toolchain))
+}
+pub struct HacProbeShadow { pub site: HacProbeSite, pub key: String, pub directory: String, }
+pub fn hac_probe_shadow(root: String, resolution: HacProbeResolution, abi: i64, toolchain: String) -> Option[HacProbeShadow] {
+    if resolution.status != "ok" || resolution.candidates.len() != 1 || resolution.canonical_spec == "" { return None }
+    let site = resolution.candidates.index_get(0)
+    let key = hac_probe_key(site.cgu_key, resolution.canonical_spec + "\n" + unsigned_text(builtin.to[u64](site.site_id)) +
+        "\n" + site.symbol, abi, toolchain)
+    return Some(HacProbeShadow { site: site, key: key, directory: path_join(root, ".keel-cache/ephemeral-probes/" + key) })
+}
+struct HacKirProbeTypes {
+    declarations: HashMap[String, String], fingerprints: HashMap[String, String],
+    excluded: HashSet[String], borrowed: HashSet[String],
+}
+fn hac_kir_probe_types(lines: Vec[String], types: HacKirProbeTypes) {
+    for line in lines {
+        if !starts_with(line, "STRUCT ") && !starts_with(line, "STRUCT_C ") &&
+            !starts_with(line, "ATTR struct ") && !starts_with(line, "ATTR fn ") { continue }
+        let parts = split_vec(line, " ")
+        defer parts.destroy()
+        let kind = parts.index_get(0)
+        if kind == "STRUCT" || kind == "STRUCT_C" {
+            let name = parts.get(1) ?? { continue }
+            types.declarations.insert(name, line)
+        } else {
+            let subject = parts.get(1) ?? { continue }
+            let name = parts.get(2) ?? { continue }
+            let attribute = parts.get(3) ?? { continue }
+            if subject == "fn" && attribute == "borrow_mut_self" { types.borrowed.insert(name) }
+            if subject != "struct" { continue }
+            if attribute == "package_fingerprint" {
+                let raw = parts.get(4) ?? { "" }
+                types.fingerprints.insert(name, hps_json_string(raw) ?? { "" })
+            }
+            if attribute == "unique" || attribute == "view" ||
+                (attribute == "repr" && (parts.get(4) ?? { "" }) == "transparent") { types.excluded.insert(name) }
+        }
+    }
+}
+fn hac_probe_add_field(fields: Vec[HacProbeField], name: String, ty: String, arg: i64, index: Option[u32], owners: Vec[String]) {
+    let signed = ty == "i8" || ty == "i16" || ty == "i32" || ty == "i64" || ty == "isize"
+    let scalar = if ty == "bool" { HacProbeScalar.Boolean }
+        else if signed || ty == "u8" || ty == "u16" || ty == "u32" { HacProbeScalar.Integer }
+        else { return }
+    let origins = Vec[HacProbeOrigin].new()
+    for owner in owners { origins.push(HacProbeOrigin { type_name: owner, field_index: index }) }
+    fields.push(HacProbeField { name: name, scalar: scalar, sensitive: false, origins: origins,
+        argument: arg, field_index: index, signed: signed })
+}
+fn hac_probe_struct_fields(fields: Vec[HacProbeField], ty: String, arg: i64, types: HacKirProbeTypes, declarations: Vec[String]) {
+    if !starts_with(ty, "struct:") { return }
+    let name = str_slice(ty, 7, ty.len)
+    if types.excluded.contains(name) { return }
+    let Some(line) = types.declarations.get(name) else { return }
+    let fingerprint = types.fingerprints.get(name) ?? { "" }
+    let base = str_slice(name, 0, find_byte_offset(name, "$", 0) ?? { name.len })
+    let owners = Vec[String].new()
+    defer owners.destroy()
+    for row in declarations {
+        if hac_text(row, "kind") != "struct" { continue }
+        let qualified = hac_text(row, "qualified_name")
+        if hac_text(row, "name") != base && qualified != base { continue }
+        let mut end = qualified.len - 1
+        while end >= 0 && build_text_at(qualified, end) != 46 { end -= 1 }
+        let package_name = if end < 0 { "" } else { str_slice(qualified, 0, end) }
+        if fingerprint == "" || hac_package_fingerprint(package_name) == fingerprint { owners.push(qualified) }
+    }
+    if owners.is_empty() { return }
+    let parts = split_vec(line, " ")
+    defer parts.destroy()
+    let mut i = 2
+    while i < parts.len() {
+        let field = parts.index_get(i)
+        if let Some(colon) = find_byte_offset(field, ":", 0) {
+            hac_probe_add_field(fields, str_slice(field, 0, colon), str_slice(field, colon + 1, field.len),
+                arg, Some(builtin.lossy_to[u32](i - 2)), owners)
+        }
+        i += 1
+    }
+}
+fn hac_probe_bind_fields(signature: Vec[String], symbol: String, types: HacKirProbeTypes,
+    declarations: Vec[String]) -> Vec[HacProbeField] {
+    let result = Vec[HacProbeField].new()
+    let direct = Vec[String].new()
+    defer direct.destroy()
+    let mut i = 3
+    while i < signature.len() {
+        let raw = signature.index_get(i)
+        let argument = i - 3
+        i += 1
+        if argument == 0 && types.borrowed.contains(symbol) { continue }
+        let Some(colon) = find_byte_offset(raw, ":", 0) else { continue }
+        let name = str_slice(raw, 0, colon)
+        let ty = str_slice(raw, colon + 1, raw.len)
+        let mut dot = name.len - 1
+        while dot >= 0 && build_text_at(name, dot) != 46 { dot -= 1 }
+        let flat = if dot >= 0 && build_cli_uint(str_slice(name, dot + 1, name.len)).is_some() {
+            str_slice(name, 0, dot)
+        } else { name }
+        hac_probe_add_field(result, flat, ty, argument, None, direct)
+        hac_probe_struct_fields(result, ty, argument, types, declarations)
+    }
+    return result
+}
+pub fn hac_probe_symbols_destroy(symbols: Vec[HacProbeSymbol]) {
+    for symbol in symbols {
+        for field in symbol.fields { field.origins.destroy() }
+        symbol.fields.destroy()
+    }
+    symbols.destroy()
+}
+fn hac_probe_file(input: String, file: String) -> String {
+    return hps_canonical(hpb_absolute(path_dirname(input), file))
+}
+pub fn hac_probe_bind(kir: String, input: String, snapshot: String, target: String) -> Vec[HacProbeSymbol] {
+    let bound = Vec[HacProbeSymbol].new()
+    let declarations = hps_gov_array(snapshot, "symbols")
+    defer declarations.destroy()
+    let mut declaration = ""
+    for row in declarations {
+        if hac_text(row, "kind") == "fn" && hac_text(row, "qualified_name") == target { declaration = row; break }
+    }
+    if declaration == "" { return bound }
+    let name = hac_text(declaration, "name")
+    let file = hac_probe_file(input, hac_text(declaration, "file"))
+    let line = hac_u32(declaration, "line") ?? { 0 }
+    let key = blake3_hex(kir)
+    let lines = hpb_lines(kir)
+    let types = HacKirProbeTypes { declarations: HashMap[String, String].new(), fingerprints: HashMap[String, String].new(),
+        excluded: HashSet[String].create(), borrowed: HashSet[String].create() }
+    let paths = HashMap[String, String].new()
+    let structures = types.declarations
+    let fingerprints = types.fingerprints
+    let excluded = types.excluded
+    let borrowed = types.borrowed
+    defer { lines.destroy(); structures.destroy(); fingerprints.destroy(); excluded.destroy(); borrowed.destroy(); paths.destroy() }
+    hac_kir_probe_types(lines, types)
+    let mut file_id = ""
+    let mut location: u32 = 0
+    let mut signature = ""
+    for text in lines {
+        if starts_with(text, "; @file ") {
+            let id_end = find_byte_offset(text, " ", 8) ?? { continue }
+            let path = hps_json_string(str_slice(text, id_end + 1, text.len)) ?? { continue }
+            paths.insert(str_slice(text, 8, id_end), path)
+        } else if starts_with(text, "; @loc ") && (signature == "" || file_id == "") {
+            let parts = split_vec(text, " ")
+            defer parts.destroy()
+            file_id = parts.get(2) ?? { "" }
+            location = builtin.lossy_to[u32](build_cli_uint(parts.get(3) ?? { "" }) ?? { 0 })
+        } else if starts_with(text, "FN ") {
+            signature = text
+        } else if text == "ENDFN" {
+            if signature != "" {
+                let parts = split_vec(signature, " ")
+                defer parts.destroy()
+                let symbol = parts.get(1) ?? { "" }
+                let path = paths.get(file_id) ?? { "" }
+                if path != "" && hac_probe_file(input, path) == file &&
+                    (symbol == name || symbol == target || location == line) {
+                    bound.push(HacProbeSymbol { qualified_name: target, symbol: symbol, cgu_key: key, site_id: 0,
+                        fields: hac_probe_bind_fields(parts, symbol, types, declarations) })
+                }
+            }
+            file_id = ""
+            location = 0
+            signature = ""
+        }
+    }
+    return bound
+}
+pub struct HacProbeHit { pub mono_ns: u64, pub values: Vec[i64], }
+pub struct HacProbeRecorder {
+    pub hits: Vec[HacProbeHit], pub capacity: i64, pub max_hits: i64,
+    pub total: i64, pub head: i64, pub size: i64, pub dropped: u64,
+}
+pub fn hac_probe_recorder(capacity: i64, max_hits: i64) -> HacProbeRecorder {
+    return HacProbeRecorder { hits: Vec[HacProbeHit].new(), capacity: if capacity > 0 { capacity } else { 1 },
+        max_hits: if max_hits > HAC_PROBE_HITS { HAC_PROBE_HITS } else { max_hits }, total: 0, head: 0, size: 0, dropped: 0 }
+}
+pub fn hac_probe_recorder_destroy(recorder: HacProbeRecorder) {
+    let mut i = 0
+    while i < recorder.size {
+        recorder.hits.index_get((recorder.head + i) % recorder.capacity).values.destroy()
+        i += 1
+    }
+    recorder.hits.destroy()
+}
+pub fn hac_probe_record(recorder: *mut HacProbeRecorder, mono_ns: u64, values: Vec[i64]) -> bool {
+    let mut ring = unsafe { *recorder }
+    if ring.total >= ring.max_hits || values.len() > HAC_PROBE_FIELDS { return false }
+    if ring.size == ring.capacity {
+        if ring.dropped < 18446744073709551615 { ring.dropped += 1 }
+        unsafe { *recorder = ring }
+        return false
+    }
+    let copied = Vec[i64].new()
+    for value in values { copied.push(value) }
+    let hit = HacProbeHit { mono_ns: mono_ns, values: copied }
+    let tail = (ring.head + ring.size) % ring.capacity
+    if tail == ring.hits.len() { ring.hits.push(hit) }
+    else { ring.hits.set(tail, hit) }
+    ring.size += 1
+    ring.total += 1
+    unsafe { *recorder = ring }
+    return true
+}
+pub fn hac_probe_pop(recorder: *mut HacProbeRecorder) -> Option[HacProbeHit] {
+    let mut ring = unsafe { *recorder }
+    if ring.size == 0 { return None }
+    let hit = ring.hits.index_get(ring.head)
+    ring.head = (ring.head + 1) % ring.capacity
+    ring.size -= 1
+    unsafe { *recorder = ring }
+    return Some(hit)
+}
+pub struct HacProbeProcess { pub exit_code: i64, pub output: String, }
+pub fn hac_probe_report(recorder: HacProbeRecorder, build_id: String, start: u64, end: u64,
+    process: Option[HacProbeProcess]) -> String {
+    let mut writer = JsonBuilder.create()
+    defer writer.close()
+    writer.begin_object()
+    writer.field_i64("schema_version", 1)
+    writer.field_raw("build_id", hdd_json_string(build_id))
+    writer.field_str("status", if recorder.dropped == 0 { "ok" } else { "partial" })
+    writer.begin_field_object("coverage")
+    writer.begin_field_object("window")
+    writer.field_raw("start_mono_ns", unsigned_text(start))
+    writer.field_raw("end_mono_ns", unsigned_text(end))
+    writer.end_object()
+    writer.field_raw("shard_epochs", "[]")
+    writer.field_raw("dropped", unsigned_text(recorder.dropped))
+    writer.field_raw("missing", if recorder.dropped == 0 { "[]" } else { "[\"history_gap\"]" })
+    writer.end_object()
+    writer.field_raw("budget", "{}")
+    writer.field_raw("guardrails", "{}")
+    writer.begin_field_object("data")
+    writer.begin_field_array("hits")
+    let mut i = 0
+    while i < recorder.size {
+        let hit = recorder.hits.index_get((recorder.head + i) % recorder.capacity)
+        writer.begin_object()
+        writer.field_raw("mono_ns", unsigned_text(hit.mono_ns))
+        writer.begin_field_array("values")
+        for value in hit.values { writer.elem_i64(value) }
+        writer.end_array()
+        writer.end_object()
+        i += 1
+    }
+    writer.end_array()
+    writer.field_raw("causal_edges", "[]")
+    writer.field_raw("correlated", "[]")
+    writer.end_object()
+    writer.field_null("cursor")
+    if let Some(child) = process {
+        writer.begin_field_object("process")
+        writer.field_i64("exit_code", child.exit_code)
+        writer.field_raw("output", hdd_json_string(child.output))
+        writer.end_object()
+    }
+    writer.end_object()
+    return writer.finish()
+}
+// The driver installs synchronous LLVM operations for the duration of one
+// command. The callbacks borrow all request data and fill caller-owned output.
+pub struct HacObservedLink {
+    pub kir: String, pub output: String, pub object: String, pub opt_level: i64,
+    pub libraries: String, pub self_link: bool, pub release_symbols: bool,
+}
+pub struct HacProbeCompile {
+    pub kir: String, pub object: String, pub site: HacProbeSite,
+    pub spec: HacProbeSpec, pub fields: Vec[HacProbeField],
+}
+pub struct HacBackend {
+    // Verify LLVM, compile the object, link the output, then return frame
+    // evidence with source locations. This path requests materialized KIR.
+    pub observed_link: fn(HacObservedLink, Vec[HacCoroFrame]) -> Result[void, String],
+    // Instrument only the selected function, at -O0 with CGU caching disabled.
+    pub probe_compile: fn(HacProbeCompile) -> Result[void, String],
+    pub probe_link: fn(String, String, String) -> Result[void, String],
+    // Optional build ID decoder for executable formats outside ELF and Mach-O.
+    pub build_id: Option[fn(String) -> String],
+}
+const HAC_BACKEND: Key[HacBackend] = Key[HacBackend] {}
+pub fn hac_with_backend[T](backend: HacBackend, body: fn() -> T) -> T {
+    with (HAC_BACKEND: backend) { return body() }
+}
+fn hac_native_libraries(libraries: String) -> String {
+    if host_os() != "linux" { return libraries }
+    if libraries == "" || ends_with(libraries, "\n") { return libraries + "--build-id" }
+    return libraries + "\n--build-id"
+}
+fn hac_executable_id(path: String, backend: HacBackend, prefix: bool) -> Result[String, String] {
+    let id = hdd_executable_build_id(path)
+    if id != "" { return Ok(id) }
+    if let Some(identify) = backend.build_id {
+        let native = identify(path)
+        if native != "" { return Ok(native) }
+    }
+    let hash = hac_file_digest(hps_canonical(path), true)
+    if hash == "" { return Err("cannot read `" + path + "`") }
+    return Ok(if prefix { "blake3:" + hash } else { hash })
+}
+fn hac_opt_name(level: i64) -> String {
+    if level == 4 { return "-Os" }
+    if level == 5 { return "-Oz" }
+    return "-O" + i64_text(if level < 0 { 0 } else { level })
+}
+pub fn hac_observed_finish(request: HcdObservedRequest, build_id: String, frames: Vec[HacCoroFrame]) -> Result[i64, String] {
+    let arch = if host_arch() == "arm64" { "aarch64" } else { host_arch() }
+    let target = arch + "-" + host_os()
+    let manifest = try hac_obs_extract(request.snapshot, request.root, request.input, build_id, target, frames)
+    defer hac_obs_destroy(manifest)
+    let path = request.output + ".obs-manifest.json"
+    let json = try hac_obs_json(manifest)
+    hpb_write(path, json) catch { return Err("cannot write " + path) }
+    if !request.verify_lock { return Ok(0) }
+    let lock_path = path_join(request.root, "keel.perf-lock.json")
+    let lock = hpb_read(lock_path, HAC_FILE_LIMIT) catch { return Err("cannot read `" + lock_path + "`") }
+    let effects = Vec[HacPerfEffectCheck].new()
+    let checks = Vec[HacPerfFrameCheck].new()
+    defer { effects.destroy(); checks.destroy() }
+    try hac_perf_checks(lock, request.snapshot, manifest, target, hac_opt_name(request.opt_level), true, effects, checks)
+    let mut result = 0
+    for effect in effects {
+        let observed = effect.observed
+        if (observed ?? { true }) == false { continue }
+        let reason = if observed.is_some() { "forbidden effect" } else { "missing semantic evidence" }
+        let _written = stage1_stderr("perf-lock: " + effect.symbol + " " + effect.effect + ": " + reason + "\n")
+        result = 1
+    }
+    for frame in checks {
+        if frame.passed { continue }
+        let bytes = if let Some(size) = frame.frame_bytes { " (" + unsigned_text(size) + " B)" } else { "" }
+        let _written = stage1_stderr("perf-lock: " + frame.symbol + ": " + frame.status + bytes + "\n")
+        result = 1
+    }
+    return Ok(result)
+}
+// HcdHooks.observed_build. The public driver validates --obs-anchors.
+pub fn hac_observed_build(request: HcdObservedRequest) -> Result[i64, String] {
+    let backend = context.get(HAC_BACKEND) ?? { return Err("observed linking requires a frame-evidence adapter") }
+    let link = backend.observed_link
+    let scratch = if request.keep_object == "" { hcd_scratch_dir("keel-observed-") } else { "" }
+    if scratch == "" && request.keep_object == "" { return Err("cannot create observed build scratch directory") }
+    let scratch = if scratch == "" { "" } else { hps_canonical(scratch) }
+    defer hpb_remove_scratch(scratch)
+    let frames = Vec[HacCoroFrame].new()
+    defer frames.destroy()
+    let object = if request.keep_object == "" { path_join(scratch, "program.o") } else { request.keep_object }
+    try link(HacObservedLink { kir: request.kir, output: request.output, object: object,
+        opt_level: request.opt_level, self_link: request.self_link, libraries: hac_native_libraries(request.libraries),
+        release_symbols: request.release_symbols }, frames)
+    let id = try hac_executable_id(request.output, backend, true)
+    return hac_observed_finish(request, id, frames)
+}
+fn hac_probe_status(status: String, data: String) {
+    let _written = stage1_stdout("{\"schema_version\":1,\"build_id\":null,\"status\":" + hdd_json_string(status) +
+        ",\"coverage\":{\"window\":null,\"dropped\":0,\"missing\":[\"probe_capture\"]},\"data\":" + data + "}\n")
+}
+fn hac_probe_read_hits(path: String, capture: i64, recorder: *mut HacProbeRecorder) -> Result[void, String] {
+    // Native keel_ephemeral_probe_hit_t, including the reserved u32 at +12.
+    let row_size = 144
+    let bytes = hfc_read_bytes(path, HAC_PROBE_HITS * row_size + row_size - 1) catch {
+        if hfc_is_file(path) { return Err("invalid ephemeral probe record") }
+        return Ok(void)
+    }
+    defer bytes.destroy()
+    let base = hfc_bytes_address(bytes)
+    let values = Vec[i64].new()
+    defer values.destroy()
+    let mut offset = 0
+    while offset + row_size <= bytes.len() {
+        let count = builtin.to[i64](unsafe { ptr_load[u32](base + offset + 8, 0) })
+        if count != capture || count > HAC_PROBE_FIELDS { return Err("invalid ephemeral probe record") }
+        let mono = unsafe { ptr_load[u64](base + offset, 0) }
+        values.clear()
+        let mut i = 0
+        while i < count {
+            values.push(unsafe { ptr_load[i64](base + offset + 16, i) })
+            i += 1
+        }
+        if !hac_probe_record(recorder, mono, values) { break }
+        offset += row_size
+    }
+    return Ok(void)
+}
+pub fn hac_probe_object_path(shadow: HacProbeShadow) -> String { return path_join(shadow.directory, "shadow.o") }
+fn hac_probe_shadow_relative(shadow: HacProbeShadow) -> String {
+    return ".keel-cache/ephemeral-probes/" + shadow.key + "/shadow.o"
+}
+pub fn hac_probe_store(root: String, shadow: HacProbeShadow, bytes: Bytes) -> Result[void, String] {
+    let error = "cannot publish the local shadow CGU"
+    if !build_digest_valid(shadow.key) || bytes.is_empty() { return Err(error) }
+    let fs = BuildCacheFs.open(root) catch { return Err(error) }
+    defer fs.destroy()
+    let relative = hac_probe_shadow_relative(shadow)
+    fs.mkdir_all(path_dirname(relative)) catch { return Err(error) }
+    fs.write_bytes_atomic(relative, bytes) catch { return Err(error) }
+    return Ok(void)
+}
+fn hac_probe_prepare(request: HcdProbeRequest, backend: HacBackend, spec: HacProbeSpec, shadow: HacProbeShadow,
+    symbol: HacProbeSymbol, object: String) -> Result[void, String] {
+    let fs = BuildCacheFs.open(request.root) catch { return Err("cannot publish the local shadow CGU") }
+    defer fs.destroy()
+    if fs.is_file(hac_probe_shadow_relative(shadow)) { return Ok(void) }
+    let compile = backend.probe_compile
+    let selected = Vec[HacProbeField].new()
+    defer selected.destroy()
+    for field in symbol.fields {
+        let mut used = false
+        for capture in spec.capture { if capture == field.name { used = true; break } }
+        if !used {
+            for node in spec.predicate {
+                if node.op == "field" && node.field == field.name { used = true; break }
+            }
+        }
+        if used { selected.push(field) }
+    }
+    try compile(HacProbeCompile { kir: request.kir, object: object, site: shadow.site, spec: spec, fields: selected })
+    let bytes = try hfc_read_bytes(object, HAC_FILE_LIMIT)
+    defer bytes.destroy()
+    return hac_probe_store(request.root, shadow, bytes)
+}
+fn hac_probe_execute(request: HcdProbeRequest, spec: HacProbeSpec, backend: HacBackend) -> Result[i64, String] {
+    let bound = hac_probe_bind(request.kir, request.input, request.snapshot, spec.target)
+    defer hac_probe_symbols_destroy(bound)
+    let resolution = hac_probe_resolve(spec, request.snapshot, bound)
+    defer resolution.candidates.destroy()
+    if resolution.status != "ok" {
+        let status = if resolution.status == "denied" { "denied" } else { "unavailable" }
+        hac_probe_status(status, hac_probe_resolution_json(resolution))
+        return Ok(1)
+    }
+    let toolchain = try hac_executable_id(request.compiler, backend, false)
+    let Some(shadow) = hac_probe_shadow(request.root, resolution, 1, toolchain + request.coro_mode) else {
+        return Err("cannot plan the local shadow CGU")
+    }
+    let scratch = hcd_scratch_dir("keel-probe-")
+    if scratch == "" { return Err("cannot create probe scratch directory") }
+    let scratch = hps_canonical(scratch)
+    defer hpb_remove_scratch(scratch)
+    let object = path_join(scratch, "probe.o")
+    let program = path_join(scratch, "program" + host_executable_suffix())
+    let hits = path_join(scratch, "hits")
+    try hac_probe_prepare(request, backend, spec, shadow, bound.index_get(0), object)
+    let link = backend.probe_link
+    try link(hac_probe_object_path(shadow), program, hac_native_libraries(request.libraries))
+    let child = try hcd_probe_execute(request, program, hits)
+    let start = builtin.lossy_to[u64](child.start_ns)
+    let end = builtin.lossy_to[u64](child.end_ns)
+    let process = HacProbeProcess { exit_code: child.exit_code, output: child.stdout }
+    let build_id = try hac_executable_id(program, backend, true)
+    let storage = unsafe { malloc(sizeof[HacProbeRecorder]()) }
+    if storage == 0 { return Err("cannot allocate probe recorder") }
+    let recorder = unsafe { ptr.from_addr[*mut HacProbeRecorder](builtin.lossy_to[usize](storage)) }
+    unsafe { *recorder = hac_probe_recorder(HAC_PROBE_HITS, spec.max_hits) }
+    defer { hac_probe_recorder_destroy(unsafe { *recorder }); unsafe { free(storage) } }
+    try hac_probe_read_hits(hits, spec.capture.len(), recorder)
+    let _written = stage1_stdout(hac_probe_report(unsafe { *recorder }, build_id, start, end, Some(process)) + "\n")
+    return Ok(process.exit_code)
+}
+// HcdHooks.run_probe. The public driver validates -O0 and input count.
+pub fn hac_run_probe(request: HcdProbeRequest) -> i64 {
+    let Some(spec) = hac_probe_parse(request.probe) else {
+        hac_probe_status("denied", "{\"reason\":\"invalid probe specification\"}")
+        return 2
+    }
+    defer hac_probe_spec_destroy(spec)
+    let backend = context.get(HAC_BACKEND) ?? {
+        hac_probe_status("unavailable", "{\"reason\":\"ephemeral probe instrumentation is unavailable\"}")
+        return 1
+    }
+    return hac_probe_execute(request, spec, backend) catch error {
+        hac_probe_status("unavailable", "{\"reason\":" + hdd_json_string(error) + "}")
+        1
+    }
+}
