@@ -4,6 +4,7 @@ from contextlib import redirect_stdout
 import io
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -105,6 +106,9 @@ class ReachabilityTests(AuditFixture):
         ])
         self.assertTrue(report["symbols"]["keel_sched_new"]["kova_exported"])
         self.assertEqual(report["seed_evidence"], [{"method": "symbol_list", "path": "seed.txt"}])
+        which = shutil.which
+        with patch.object(audit.shutil, "which", side_effect=lambda name: None if name == "rg" else which(name)):
+            self.assertEqual(self.run_json("--seed-symbols-file", seed), (0, report))
 
     def test_pinned_bitcode_falls_back_to_kir_and_lowered_symbol_strings(self):
         self.write("src/runtime/rt_sched.c", """
@@ -156,7 +160,7 @@ class ReachabilityTests(AuditFixture):
         }
 
         def fake_nm(command, **kwargs):
-            self.assertEqual(command[:3], ["test-nm", "-P", "-g"])
+            self.assertEqual(command[:-1], ["test-nm", "-P", "-g", "-u"])
             return subprocess.CompletedProcess(command, 0, responses[Path(command[-1])], "")
 
         with patch.object(audit.subprocess, "run", side_effect=fake_nm):

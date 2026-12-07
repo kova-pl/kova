@@ -14,6 +14,7 @@ from check_rt_abi_parity import ROOT, nm_definitions, normalize, object_format
 
 
 BUCKETS = ("seed_only", "shared", "production_only", "unreferenced_or_internal")
+PRODUCTION_TREES = ("stage1", "std", "rt", "tests")
 IDENT = r"[A-Za-z_]\w*"
 COMMENTS = r"//[^\n]*|/\*[\s\S]*?\*/"
 QUOTED = r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`[^`]*`'''
@@ -155,6 +156,28 @@ def kova_exports(root):
     return exports
 
 
+def production_paths(root, candidates):
+    paths = sorted(path.relative_to(root) for directory in PRODUCTION_TREES
+                   for path in (root / directory).rglob("*.keel"))
+    rg = shutil.which("rg")
+    if rg and paths and candidates:
+        # Fixed-string prefilter only. Parse the same source tokens with or
+        # without rg. Explicit filenames avoid local ignore rules.
+        try:
+            result = subprocess.run(
+                [rg, "--no-config", "--text", "--no-unicode", "-lwF0", "-f", "-", "--",
+                 *(path.as_posix() for path in paths)],
+                cwd=root, input="\n".join(sorted(candidates)) + "\n",
+                capture_output=True, text=True, encoding="utf-8",
+            )
+        except OSError:
+            pass  # An argument list too large for the host can use the Python scan.
+        else:
+            if result.returncode in (0, 1):
+                paths = sorted(Path(path) for path in result.stdout.split("\0") if path)
+    return paths
+
+
 def production_source_references(root, candidates):
     prefixes = "|".join(re.escape(prefix) for prefix in sorted({name[:4] for name in candidates}))
     tokens = re.compile(
@@ -162,18 +185,16 @@ def production_source_references(root, candidates):
         rf"|\b(?P<symbol>(?:{prefixes})\w*)\b", re.ASCII,
     )
     found = set()
-    for directory in ("stage1", "std", "rt", "tests"):
-        for path in sorted((root / directory).rglob("*.keel")):
-            source = read_text(path)
-            for literal, symbol in tokens.findall(source):
-                if symbol in candidates:
-                    found.add(symbol)
-                elif literal and directory == "stage1":
-                    # Stage-1 also emits runtime references as LLVM IR strings.
-                    # Keep exact symbol literals such as the llvm_ir_stackless constants.
-                    if literal[1:-1] in candidates:
-                        found.add(literal[1:-1])
-                    found.update((a or b) for a, b in IR_GLOBAL.findall(literal) if (a or b) in candidates)
+    for path in production_paths(root, candidates):
+        for literal, symbol in tokens.findall(read_text(root / path)):
+            if symbol in candidates:
+                found.add(symbol)
+            elif literal and path.parts[0] == "stage1":
+                # Stage-1 also emits runtime references as LLVM IR strings.
+                # Keep exact symbol literals such as the llvm_ir_stackless constants.
+                if literal[1:-1] in candidates:
+                    found.add(literal[1:-1])
+                found.update((a or b) for a, b in IR_GLOBAL.findall(literal) if (a or b) in candidates)
     return found
 
 
@@ -198,12 +219,13 @@ def nm_undefined(output):
             yield match[1]
 
 
-def read_nm(path, commands):
+def read_nm(path, commands, *, undefined=False):
     fmt = object_format(path)
     failures = []
+    options = ["-P", "-g", "-u"] if undefined else ["-P", "-g"]
     for command in commands:
         try:
-            result = subprocess.run([command, "-P", "-g", str(path.resolve())],
+            result = subprocess.run([command, *options, str(path.resolve())],
                                     capture_output=True, text=True, errors="replace",
                                     env={**os.environ, "LC_ALL": "C"})
         except OSError as error:
@@ -218,7 +240,7 @@ def read_nm(path, commands):
 
 
 def nm_symbols(path, commands, *, undefined=False):
-    output, fmt = read_nm(path, commands)
+    output, fmt = read_nm(path, commands, undefined=undefined)
     parse = nm_undefined if undefined else nm_definitions
     return {normalize(name, fmt) for name in parse(output)}
 
@@ -323,7 +345,7 @@ def audit_reachability(args, root):
         production_evidence = {"method": "nm_undefined", "path": relative(args.prod_obj, root)}
     else:
         production = production_source_references(root, candidates)
-        production_evidence = {"method": "keel_source", "paths": ["stage1", "std", "rt", "tests"]}
+        production_evidence = {"method": "keel_source", "paths": list(PRODUCTION_TREES)}
 
     subsystems = defaultdict(lambda: dict.fromkeys(BUCKETS, 0))
     totals = dict.fromkeys(BUCKETS, 0)
