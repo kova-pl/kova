@@ -2,6 +2,7 @@ package keelc_stage1
 
 import host_codegen_driver
 import host_codegen_backend
+import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
 import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
 import host_project_build
@@ -378,6 +379,8 @@ struct CliOptions {
     global_cache_dir: String,
     graph: String,
     target: String,
+    backend: String,
+    wasm_bridge_full: bool,
     wasm_chunks: String,
     wasm_debug: bool,
     wasm_trace: bool,
@@ -430,7 +433,7 @@ fn default_cli_options(argc: i64) -> CliOptions {
         input: "", output: "", kir_path: "", object_path: "", header_path: "",
         analysis_path: "", analysis_filter: "",
         global_cache_dir: "",
-        graph: "", target: "", wasm_chunks: "single", wasm_debug: false, wasm_trace: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
+        graph: "", target: "", backend: "llvm", wasm_bridge_full: false, wasm_chunks: "single", wasm_debug: false, wasm_trace: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
         wasm_split_plan: "", apply_plan: false, dry_run: false, workspace: HpbWorkspaceScope {},
         obs_anchors: "", verify_perf_lock: false, probe: "",
         opt_level: -1, coro_mode: "", release_symbols: "", sanitize_mem: false, sanitize_quarantine: false,
@@ -456,6 +459,8 @@ fn stage1_compiler_options(plan: DriverCommandPlan) -> CliOptions {
     opts.global_cache_dir = driver_option(plan, "--global-cache-dir") ?? { "" }
     opts.graph = driver_option(plan, "--emit-mgr-graph") ?? { "" }
     opts.target = driver_option(plan, "--target") ?? { "" }
+    opts.backend = driver_option(plan, "--backend") ?? { "llvm" }
+    opts.wasm_bridge_full = driver_option(plan, "--wasm-bridge") == Some("full")
     opts.workspace = HpbWorkspaceScope { all: driver_has_option(plan, "--workspace"),
         packages: driver_option_lines(plan, "-p") + driver_option_lines(plan, "--package") }
     opts.wasm_chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
@@ -797,6 +802,12 @@ fn stage1_codegen_project(project: i64) -> i64 {
     return handle
 }
 
+fn direct_backend_note(opts: CliOptions, message: String) {
+    if opts.backend == "direct" && opts.timings {
+        let _written = stage1_stderr("backend: " + message + "\n")
+    }
+}
+
 fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64) -> i64 {
     let backend = host_create_llvm_backend()
     defer lil_backend_destroy(backend)
@@ -863,6 +874,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     } else { "" }
     if str_eq(opts.wasm_chunks, "layered") && !(opts.emit_bmeta && str_eq(command, "check")) {
         let started: i64 = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
+        direct_backend_note(opts, "direct -> llvm (layered Wasm)")
         let status: i64 = unsafe { hcd_wasm_chunks(codegen_project, input, opts.target, opts.opt_level,
             opts.output, flag(str_eq(command, "build")), opts.wasm_static_manifest, opts.wasm_base_url, flag(opts.wasm_debug), kir, snapshot) }
         if timings != 0 { backend_timing_span(timings, started) }
@@ -920,6 +932,24 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         }
         let object_path = opts.object_path
         let started = if timings != 0 { unsafe { keel_monotonic_now_ns() } } else { 0 }
+        if opts.backend == "direct" {
+            if opts.target == "wasm32-unknown-unknown" && !opts.wasm_debug && !opts.wasm_trace &&
+                !opts.wasm_bridge_full && !opts.verify_llvm && !inspect_ir && object_path == "" &&
+                libraries == "" && opts.coro_mode != "stackless" {
+                match direct_wasm32_object(kir) {
+                    Ok(contents) => {
+                        defer contents.destroy()
+                        if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
+                        direct_backend_note(opts, "direct (wasm32)")
+                        if timings != 0 { backend_timing_span(timings, started) }
+                        return unsafe { host_finish_project_build(project, index, output) }
+                    },
+                    Err(reason) => { direct_backend_note(opts, "direct -> llvm (" + reason + ")") },
+                }
+            } else {
+                direct_backend_note(opts, "direct -> llvm (target or build options require LLVM)")
+            }
+        }
         let options = LilBackendOptions {
             opt_level: opts.opt_level, target: opts.target, keep_object: object_path,
             self_link: opts.self_link, libraries: libraries, verify_llvm: opts.verify_llvm,
@@ -947,6 +977,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         if rc == 0 { return unsafe { host_finish_project_build(project, index, output) } }
         return rc
     }
+    direct_backend_note(opts, "direct -> llvm (run and test require a native executable)")
     let directory: String = scratch_directory()
     if str_eq(directory, "") { return 1 }
     let executable: String = directory + "/program" + unsafe { host_executable_suffix() }
