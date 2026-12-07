@@ -91,7 +91,8 @@ artifact_dir=$(cd -- "$5" && pwd -P)
 component='(0|[1-9][0-9]*)'
 stable_pattern="v$component\\.$component\\.$component"
 preview_pattern="$stable_pattern-preview\\.[1-9][0-9]*"
-nightly_pattern="$stable_pattern-nightly\\.[0-9]{8}"
+nightly_date='(19|20)[0-9]{2}(0[1-9]|1[0-2])(0[1-9]|[12][0-9]|3[01])'
+nightly_pattern="$stable_pattern-nightly\\.$nightly_date"
 legacy_pattern='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
 case "$channel" in
     stable) version_pattern=$stable_pattern ;;

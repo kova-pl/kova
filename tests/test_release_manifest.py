@@ -176,6 +176,10 @@ class ManifestTests(unittest.TestCase):
                               channel="nightly")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not match version", result.stderr)
+        result = self.publish(version="v0.4.4-nightly.20261340",
+                              release_tag="nightly-20261340", channel="nightly")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("invalid release version", result.stderr)
     def test_nightly_manifests_share_assets_across_three_tags(self):
         nightly = "v0.4.4-nightly.20261205"
         self.reset(nightly)
