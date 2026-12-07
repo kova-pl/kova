@@ -176,6 +176,19 @@ class CMakeCacheHooksTests(unittest.TestCase):
                             self.assertIn("KEEL_BACKEND_RSP=", link)
                             self.assertNotIn("KOVA_BOOTSTRAP_WITHOUT_RT_CORE", link)
 
+    @unittest.skipUnless(platform.system() in ("Linux", "Darwin"), "Requires a Unix Clang toolchain")
+    def test_native_sanitizer_runtime_includes_native_leaf_objects(self):
+        clang = shutil.which("clang-23") or shutil.which("clang")
+        if clang is None:
+            self.skipTest("Clang is unavailable")
+        build = self.work / "sanitizers"
+        self.configure(build, "-DKEEL_NATIVE_SANITIZER_TESTS=ON", f"-DCMAKE_C_COMPILER={clang}")
+        for archive in ("libkeel_rt.a", "libkeel_rt_sys.a", "libkeel_rt_native_sanitizers.a"):
+            with self.subTest(archive=archive):
+                query = self.command("ninja", "-C", build, "-t", "query", archive).stdout
+                for leaf in ("keel_rt_arch.o", "keel_rt_atomic.o"):
+                    self.assertIn(f"\n    {leaf}\n", query)
+
     @unittest.skipUnless(os.name == "nt", "Requires the Windows CMake preset")
     def test_windows_stage1_link_commands_expand_crt(self):
         runtime = "MultiThreaded$<$<IN_LIST:$<CONFIG>,Debug;RelWithDebInfo>:DebugDLL>"

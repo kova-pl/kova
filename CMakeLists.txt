@@ -501,8 +501,9 @@ if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86
                 "${_keel_rt_arch_dir}/atomic.ll" -o "${_keel_rt_atomic_object}"
         DEPENDS "${_keel_rt_arch_dir}/atomic.ll"
         VERBATIM)
-    target_sources(keel_rt PRIVATE "${_keel_rt_arch_object}" "${_keel_rt_atomic_object}")
-    target_sources(keel_rt_sys PRIVATE "${_keel_rt_arch_object}" "${_keel_rt_atomic_object}")
+    set(_keel_rt_native_leaf_objects "${_keel_rt_arch_object}" "${_keel_rt_atomic_object}")
+    target_sources(keel_rt PRIVATE ${_keel_rt_native_leaf_objects})
+    target_sources(keel_rt_sys PRIVATE ${_keel_rt_native_leaf_objects})
 endif()
 # Release packages, cached runtimes, and older compiler drivers carry this
 # archive name. Keep a symbol-free object so native librarians can produce it.
@@ -1943,6 +1944,9 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
         get_target_property(sources ${objects} SOURCES)
         target_sources(keel_rt_native_sanitizers PRIVATE ${sources})
     endforeach()
+    if(_keel_rt_native_leaf_objects)
+        target_sources(keel_rt_native_sanitizers PRIVATE ${_keel_rt_native_leaf_objects})
+    endif()
     target_include_directories(keel_rt_native_sanitizers PUBLIC include)
     target_compile_options(keel_rt_native_sanitizers PUBLIC
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
@@ -1975,7 +1979,9 @@ Path(sys.argv[2]).write_text(
         "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1;LSAN_OPTIONS=exitcode=23")
     add_test(NAME keelc_issue071_err_guard_fault_native_sanitizers
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_err_guard_native_sanitizers.py"
-            "${_keel_public_exe}" "${KEEL_SANITIZER_CLANG}" "$<TARGET_FILE:keel_rt_native_sanitizers>")
+            "${_keel_public_exe}" "${KEEL_SANITIZER_CLANG}" "$<TARGET_FILE:keel_rt_native_sanitizers>"
+            "$<TARGET_FILE:kova_rt_core>"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
