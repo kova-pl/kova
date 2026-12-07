@@ -48,7 +48,9 @@
 #include <unistd.h>
 #endif
 #if defined(__APPLE__) || defined(__linux__)
+#if !defined(KEEL_TEST_STATIC_MUSL)
 #include <dlfcn.h>
+#endif
 #include <netdb.h>
 #endif
 
@@ -69,11 +71,18 @@ static void fail(int source_line, int line, const char* condition) {
     do { if (!(condition)) fail(source_line, __LINE__, #condition); } while (0)
 
 #if defined(__APPLE__) || defined(__linux__)
+static pthread_mutex_t lookup_mutex = PTHREAD_MUTEX_INITIALIZER;
+static unsigned hostname_lookups;
+
+#if defined(KEEL_TEST_STATIC_MUSL)
+int __real_getaddrinfo(const char*, const char*, const struct addrinfo*, struct addrinfo**);
+#define system_lookup __real_getaddrinfo
+#define TEST_GETADDRINFO __wrap_getaddrinfo
+#else
+#define TEST_GETADDRINFO getaddrinfo
 typedef int (*resolver_fn)(const char*, const char*, const struct addrinfo*, struct addrinfo**);
 static resolver_fn system_lookup;
 static pthread_once_t resolver_once = PTHREAD_ONCE_INIT;
-static pthread_mutex_t lookup_mutex = PTHREAD_MUTEX_INITIALIZER;
-static unsigned hostname_lookups;
 
 static void load_resolver(void) {
     void* symbol = dlsym(RTLD_NEXT, "getaddrinfo");
@@ -82,11 +91,14 @@ static void load_resolver(void) {
     CHECK(0, sizeof(system_lookup) == sizeof(symbol));
     memcpy(&system_lookup, &symbol, sizeof(system_lookup));
 }
+#endif
 
 /* The runtime is linked statically, so this also observes its DNS workers. */
-int getaddrinfo(const char* host, const char* service, const struct addrinfo* hints,
-                struct addrinfo** addresses) {
+int TEST_GETADDRINFO(const char* host, const char* service, const struct addrinfo* hints,
+                     struct addrinfo** addresses) {
+#if !defined(KEEL_TEST_STATIC_MUSL)
     CHECK(0, pthread_once(&resolver_once, load_resolver) == 0);
+#endif
     if (!hints || !(hints->ai_flags & AI_NUMERICHOST)) {
         CHECK(0, pthread_mutex_lock(&lookup_mutex) == 0);
         ++hostname_lookups;
@@ -948,10 +960,14 @@ static void test_tls_timeout(void) {
 }
 
 static void test_tls(void) {
+#if defined(KEEL_TEST_STATIC_MUSL)
+    CHECK(0, keel_tls_backend_status() == KEEL_TLS_OK);
+#else
     if (keel_tls_backend_status() != KEEL_TLS_OK) {
         puts("TLS exchange skipped: OpenSSL 3 backend unavailable");
         return;
     }
+#endif
     create_scratch();
     const char* openssl = openssl_cli();
     if (!openssl) {
