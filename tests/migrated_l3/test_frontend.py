@@ -1007,9 +1007,15 @@ class LazyImportTests(FrontendCase):
         self.assertNotEqual(widget_attr.group(1), item_fingerprint)
         llvm = self.invoke(["check", str(identity), "--emit-llvm"], cwd=ROOT)
         self.assertEqual(llvm.returncode, 0, llvm.stderr)
+        type_ids = []
         for name in ("Item", "Widget"):
             meta = re.search(rf"@keel_type_meta_{name} = internal constant .* i64 (-?\d+)", llvm.stdout)
             self.assertIsNotNone(meta, llvm.stdout)
+            type_ids.append(int(meta.group(1)))
+        self.assertNotEqual(*type_ids)
+        request_id = keys[0]["id"]
+        signed_id = request_id if request_id < 2**63 else request_id - 2**64
+        self.assertIn(f"call ptr @keel_ctx_get(i64 {signed_id})", llvm.stdout)
 
         width = fixtures / "rfc2_width.keel"
         for target, present, absent, value in (

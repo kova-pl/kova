@@ -5265,8 +5265,8 @@ std::unique_ptr<llvm::Module> build_llvm_module(const ir::IrModule& mod, llvm::L
         }
     }
     auto pipeline = optimized ? pb.buildPerModuleDefaultPipeline(level) : pb.buildO0DefaultPipeline(level);
-    // COFF resolves undefined references even in sections that /OPT:REF later discards.
-    if (!optimized && module->getTargetTriple().isOSBinFormatCOFF()) pipeline.addPass(llvm::GlobalDCEPass());
+    // COFF links resolve undefined references before /OPT:REF can discard sections.
+    if (internalize && !optimized && module->getTargetTriple().isOSBinFormatCOFF()) pipeline.addPass(llvm::GlobalDCEPass());
     const int64_t codegen_start = monotonic_now_ns();
     const auto mark_nounwind = [&] {
         for (auto& function : *module) function.addFnAttr(llvm::Attribute::NoUnwind);
