@@ -19,6 +19,7 @@ import std.fmt.{Buf}
 import llvm_ir_lower.{LilLinkAction, LIL_CACHE_OVERRIDE}
 import opt.input_discovery_index.{input_stamp_equal}
 import opt.thinlto_icf_cas.{materialize_thinlto_blob}
+import dev_cache.cas_singleflight.{cas_singleflight_resolve}
 import dev_cache.link_action_input.{
     LinkActionInput, link_action_key, CachedLinkOutputManifest, DELIVERY_BINARY_ONLY, r27_can_satisfy_delivery,
 }
@@ -1112,17 +1113,16 @@ fn hac_unlock_file(lock: i64) { unsafe { keel_rt_host_unlock_file(lock) } }
 pub fn hac_cached_wasm_chunk(layout: HacCacheLayout, chunk: HacWasmChunk, lock: HacCacheLock,
     compile: fn(HacWasmChunk) -> Result[Bytes, String]) -> Result[HacWasmCached, String] {
     if !build_digest_valid(chunk.key) { return Err("invalid WASM chunk key for `" + chunk.name + "`") }
-    if let Some(bytes) = hac_wasm_lookup(layout, chunk.key) { return Ok(HacWasmCached { bytes: bytes, hit: true }) }
     let acquire = lock.acquire
-    let release = lock.release
-    let held = try acquire(hac_lock_path(layout, chunk.key))
-    defer release(held)
-    if let Some(bytes) = hac_wasm_lookup(layout, chunk.key) { return Ok(HacWasmCached { bytes: bytes, hit: true }) }
-    let bytes = compile(chunk) catch error {
-        return Err(if error == "" { "cannot compile WASM chunk " + chunk.name } else { error })
-    }
-    hac_wasm_store(layout, chunk, bytes) catch error { bytes.destroy(); return Err(error) }
-    return Ok(HacWasmCached { bytes: bytes, hit: false })
+    let (bytes, hit) = try cas_singleflight_resolve(|| { return hac_wasm_lookup(layout, chunk.key) },
+        || { return acquire(hac_lock_path(layout, chunk.key)) }, lock.release, || {
+            let bytes = compile(chunk) catch error {
+                return Err(if error == "" { "cannot compile WASM chunk " + chunk.name } else { error })
+            }
+            hac_wasm_store(layout, chunk, bytes) catch error { bytes.destroy(); return Err(error) }
+            return Ok(bytes)
+        })
+    return Ok(HacWasmCached { bytes: bytes, hit: hit })
 }
 
 fn hac_valid_json(text: String) -> bool {

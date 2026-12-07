@@ -3,9 +3,11 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,6 +48,21 @@ class LiveDevCache(unittest.TestCase):
             "wall_ns": timing["total_wall_us"] * 1000,
         })
         self.assertTrue(timing["spans"])
+
+    def test_concurrent_wasm_builds_publish_each_chunk_once(self):
+        app = self.work / "app"
+        shutil.copytree(ROOT / "tests/wasm/fixtures/layered", app)
+
+        def build(output):
+            return self.invoke("build", str(app), "--release", "--target=wasm32-unknown-unknown",
+                               "--wasm-chunks=layered", "-o", output, KEEL_DEBUG_WASM_CACHE="1",
+                               KEEL_NOOP_FASTPATH="0").stderr.splitlines()
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            logs = list(executor.map(build, ("out-a", "out-b")))
+        for package in ("std.json", "scores"):
+            self.assertEqual(sum(log.count(f"[wasm-cache] miss {package}") for log in logs), 1, logs)
+            self.assertEqual(sum(log.count(f"[wasm-cache] hit {package}") for log in logs), 1, logs)
 
 
 if __name__ == "__main__":
