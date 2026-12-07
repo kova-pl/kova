@@ -522,7 +522,7 @@ static void test_scoped_byte_alignment(void) {
 static void test_scoped_string_buffers(void) {
     const uint64_t baseline = checked_out_chunks(); char payload[2049]; memset(payload, 'x', sizeof(payload) - 1); payload[sizeof(payload) - 1] = '\0';
     int64_t heap = keel_buf_new(); assert(heap && strcmp(keel_buf_as_str(heap), "") == 0); keel_buf_push_i64(heap, 0); keel_buf_push_byte(heap, ':');
-    keel_buf_push_i64(heap, INT64_MAX); assert(strcmp(keel_buf_as_str(heap), "0:9223372036854775807") == 0 && keel_buf_clear(heap) == 0); keel_buf_push_str(heap, "heap");
+    keel_buf_push_i64(heap, INT64_MAX); assert(strcmp(keel_buf_as_str(heap), "0:9223372036854775807") == 0); keel_buf_reset(heap); keel_buf_push_str(heap, "heap");
     keel_chunk_mgr_t* outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); keel_chunk_mgr_t* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); keel_mem_push(outer); int64_t scoped = keel_buf_new();
     const char* initial = keel_buf_as_str(scoped); assert(scoped && initial[0] == '\0' && keel_chunk_from_ptr(initial) == outer->chunk && keel_chunk_from_ptr((void*)(uintptr_t)scoped) == outer->chunk);
     keel_buf_push_str(scoped, "prefix"); keel_buf_push_byte(scoped, ':'); keel_buf_push_i64(scoped, INT64_MIN); keel_mem_push(inner);
@@ -533,7 +533,7 @@ static void test_scoped_string_buffers(void) {
     (void)snprintf(expected_heap, sizeof(expected_heap), "heap%sheap%s", payload, payload); assert(expanded != initial && strcmp(expanded, expected_scoped) == 0 && strcmp(heap_text, expected_heap) == 0);
     assert(keel_chunk_mgr_stats(inner).used_bytes == inner_before.used_bytes && keel_chunk_mgr_stats(outer).used_bytes > outer_before.used_bytes &&
            keel_chunk_validate((keel_managed_ref_t){(char*)expanded, outer->generation}) && !keel_chunk_validate((keel_managed_ref_t){(char*)heap_text, inner->generation}));
-    keel_buf_free(heap); keel_mem_pop(); keel_chunk_mgr_dispose(inner); assert(keel_buf_clear(scoped) == 0 && expanded[0] == '\0');
+    keel_buf_free(heap); keel_mem_pop(); keel_chunk_mgr_dispose(inner); keel_buf_reset(scoped); assert(expanded[0] == '\0');
     keel_buf_push_str(scoped, "reused"); keel_chunk_mgr_stats_t before_free = keel_chunk_mgr_stats(outer); keel_buf_free(scoped);
     assert(strcmp(expanded, "reused") == 0 && keel_chunk_mgr_stats(outer).used_bytes == before_free.used_bytes); uint64_t generation = outer->generation;
     keel_mem_pop(); keel_chunk_mgr_dispose(outer); assert(!keel_chunk_validate((keel_managed_ref_t){(char*)expanded, generation}) && checked_out_chunks() == baseline);

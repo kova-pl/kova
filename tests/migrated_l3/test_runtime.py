@@ -77,10 +77,6 @@ const char* keel_env_get(const char* name);
 /* These typedefs fail compilation on an ABI change, including release builds. */
 typedef char keel_str_must_be_24_bytes[sizeof(keel_str_t) == 24 ? 1 : -1];
 typedef char keel_gbytes_must_be_24_bytes[sizeof(keel_german_bytes_t) == 24 ? 1 : -1];
-typedef char vec_version_and_pin_must_be_32_bits[
-    sizeof(((keel_vec_i64_t*)0)->version) == 4 && sizeof(((keel_vec_i64_t*)0)->iter_pin) == 4 ? 1 : -1];
-typedef char map_version_and_pin_must_be_32_bits[
-    sizeof(((keel_map_i64_t*)0)->version) == 4 && sizeof(((keel_map_i64_t*)0)->iter_pin) == 4 ? 1 : -1];
 typedef struct { char prefix; int64_t value; } I64Alignment;
 /* Fail before dereferencing an invalid result or making a dependent runtime call. */
 static void check(bool condition, const char* message, int line) {
@@ -238,60 +234,15 @@ static void check_collection_trap(keel_isolated_fn action, void* arg, const char
         call; \
         return 0; \
     }
-TRAP_ACTION(vec_push, keel_vec_i64_push(arg, 30))
-TRAP_ACTION(vec_free, keel_vec_i64_free(arg))
-TRAP_ACTION(vec_check_version, keel_vec_i64_check_version(arg, 2))
-TRAP_ACTION(vec_iter_begin, keel_vec_i64_iter_begin(arg))
-TRAP_ACTION(map_remove, keel_map_i64_remove(arg, 1))
-TRAP_ACTION(map_put, keel_map_i64_put(arg, 1, 100))
-TRAP_ACTION(map_free, keel_map_i64_free(arg))
-TRAP_ACTION(map_check_version, keel_map_i64_check_version(arg, 1))
-TRAP_ACTION(map_iter_begin, keel_map_i64_iter_begin(arg))
 TRAP_ACTION(buffer_reserve, keel_typed_buf_reserve(*(const int64_t*)arg, 16))
 TRAP_ACTION(buffer_clear, keel_typed_buf_clear(*(const int64_t*)arg))
 TRAP_ACTION(buffer_destroy, keel_typed_buf_destroy(*(const int64_t*)arg))
+TRAP_ACTION(buffer_iter_end, keel_typed_buf_iter_end(*(const int64_t*)arg))
+TRAP_ACTION(buffer_check_version, keel_typed_buf_check_version(*(const int64_t*)arg, 0))
 #undef TRAP_ACTION
 
 static void test_collection_versions_and_pins(void) {
     const char* reentry = "collection mutation while iterator is pinned";
-    const char* overflow = "collection iterator pin overflow";
-    const char* changed = "collection changed during iteration";
-    keel_vec_i64_t vec;
-    keel_map_i64_t map;
-    keel_vec_i64_init(&vec);
-    CHECK(keel_vec_i64_push(&vec, 10) && keel_vec_i64_push(&vec, 20) && vec.version == 2);
-    keel_vec_i64_iter_begin(&vec);
-    keel_vec_i64_iter_begin(&vec);
-    keel_vec_i64_iter_end(&vec);
-    check_collection_trap(vec_push, &vec, reentry);
-    check_collection_trap(vec_free, &vec, reentry);
-    CHECK(vec.len == 2 && vec.version == 2 && vec.iter_pin == 1);
-    keel_vec_i64_iter_end(&vec);
-    CHECK(keel_vec_i64_try_reserve(&vec, 64) && vec.version == 3 && keel_vec_i64_try_reserve(&vec, 1) && vec.version == 3);
-    check_collection_trap(vec_check_version, &vec, changed);
-    vec.iter_pin = UINT32_MAX;
-    check_collection_trap(vec_iter_begin, &vec, overflow);
-    CHECK(vec.iter_pin == UINT32_MAX);
-    vec.iter_pin = 0;
-    keel_vec_i64_free(&vec);
-    keel_map_i64_init(&map, 123);
-    CHECK(keel_map_i64_put(&map, 1, 41) && map.version == 1 && keel_map_i64_put(&map, 1, 42) && map.version == 1);
-    keel_map_i64_iter_begin(&map);
-    check_collection_trap(map_remove, &map, reentry);
-    check_collection_trap(map_put, &map, reentry);
-    check_collection_trap(map_free, &map, reentry);
-    int64_t value = 0;
-    CHECK(keel_map_i64_get(&map, 1, &value) && value == 42 && map.version == 1);
-    keel_map_i64_iter_end(&map);
-    for (int i = 2; i <= 512; ++i) {
-        CHECK(keel_map_i64_put(&map, i, i) && keel_map_i64_remove(&map, i));
-    }
-    CHECK(keel_map_i64_remove(&map, 1) && !keel_map_i64_remove(&map, 1) && map.version == 1024);
-    check_collection_trap(map_check_version, &map, changed);
-    map.iter_pin = UINT32_MAX;
-    check_collection_trap(map_iter_begin, &map, overflow);
-    map.iter_pin = 0;
-    keel_map_i64_free(&map);
     int64_t buffer = keel_typed_buf_create(sizeof(int64_t), offsetof(I64Alignment, value), 0);
     CHECK(buffer && keel_typed_buf_version(buffer) == 0 && keel_typed_buf_reserve(buffer, 4));
     const uint32_t original = keel_typed_buf_version(buffer);
@@ -299,14 +250,19 @@ static void test_collection_versions_and_pins(void) {
     keel_typed_buf_set_len(buffer, 1);
     CHECK(keel_typed_buf_version(buffer) == original + 1);
     keel_typed_buf_iter_begin(buffer);
+    keel_typed_buf_iter_begin(buffer);
+    keel_typed_buf_iter_end(buffer);
     check_collection_trap(buffer_reserve, &buffer, reentry);
     check_collection_trap(buffer_clear, &buffer, reentry);
     check_collection_trap(buffer_destroy, &buffer, reentry);
     CHECK(keel_typed_buf_len(buffer) == 1 && keel_typed_buf_cap(buffer) == 4 &&
               keel_typed_buf_version(buffer) == original + 1);
     keel_typed_buf_iter_end(buffer);
+    check_collection_trap(buffer_iter_end, &buffer, "collection iterator is not pinned");
+    keel_typed_buf_check_version(buffer, original + 1);
     keel_typed_buf_clear(buffer);
     CHECK(keel_typed_buf_version(buffer) == original + 2);
+    check_collection_trap(buffer_check_version, &buffer, "collection changed during iteration");
     keel_typed_buf_destroy(buffer);
 }
 
@@ -584,26 +540,6 @@ static void test_issue12_runtime_core(void) {
     keel_rt_exit_shared_write_lock();
     keel_domain_shutdown(&dom);
     CHECK(!dom.accepting_tasks && dom.shutdown_count == 5 && dom.shutdown_phases[0] == 1 && dom.shutdown_phases[4] == 5);
-}
-
-static void test_rt_map_set_fixed_vec(void) {
-    keel_map_i64_t m;
-    keel_map_i64_init(&m, 0x123456789abcdef0ULL);
-    for (int64_t i = 0; i < 40; ++i) CHECK(keel_map_i64_put(&m, i, i * 10));
-    int64_t out = 0;
-    CHECK(keel_map_i64_get(&m, 25, &out) && out == 250);
-    CHECK(keel_map_i64_remove(&m, 25) && !keel_map_i64_get(&m, 25, &out));
-    keel_map_i64_free(&m);
-    keel_set_i64_t s;
-    keel_set_i64_init(&s, 42);
-    CHECK(keel_set_i64_insert(&s, 7) && keel_set_i64_contains(&s, 7) && !keel_set_i64_contains(&s, 8));
-    keel_set_i64_free(&s);
-    keel_fixed_vec_i64_t fv;
-    keel_fixed_vec_i64_init(&fv, 2);
-    CHECK(keel_fixed_vec_i64_try_push(&fv, 10) && keel_fixed_vec_i64_try_push(&fv, 20));
-    CHECK(!keel_fixed_vec_i64_try_push(&fv, 30));
-    int64_t popped = 0;
-    CHECK(keel_fixed_vec_i64_pop(&fv, &popped) && popped == 20);
 }
 
 static void test_rt_atomic_mutex_rwlock(void) {
@@ -1141,7 +1077,6 @@ int64_t keel_test_runtime_cases(void) {
     test_cold_error_task_group_allocation_failure();
     test_cold_error_guard_allocation_failure();
     test_issue15_stackful_coro_and_task_mgr();
-    test_rt_map_set_fixed_vec();
     test_rt_atomic_mutex_rwlock();
     test_rt_manual_clock_test_domain_fuzz_bench();
     test_rt_sim_universe_net_and_storage();

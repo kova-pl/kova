@@ -22,13 +22,13 @@ typedef KEEL_RT_ATOMIC(int64_t) collection_word_t;
 typedef keel_atomic_i64_t collection_word_t;
 #endif
 
-KEEL_WASM_ABI bool keel_collection_check_unpinned(uint32_t pin) {
+static bool collection_check_unpinned(uint32_t pin) {
     if (!pin) return true;
     keel_trap(KEEL_RT_TRAP_TEXT("collection mutation while iterator is pinned"));
     return false;
 }
 
-KEEL_WASM_ABI void keel_collection_begin_pin(uint32_t* pin) {
+static void collection_begin_pin(uint32_t* pin) {
     if (*pin == UINT32_MAX) {
         keel_trap(KEEL_RT_TRAP_TEXT("collection iterator pin overflow"));
         return;
@@ -36,16 +36,12 @@ KEEL_WASM_ABI void keel_collection_begin_pin(uint32_t* pin) {
     ++*pin;
 }
 
-KEEL_WASM_ABI void keel_collection_end_pin(uint32_t* pin) {
+static void collection_end_pin(uint32_t* pin) {
     if (!*pin) {
         keel_trap(KEEL_RT_TRAP_TEXT("collection iterator is not pinned"));
         return;
     }
     --*pin;
-}
-
-KEEL_WASM_ABI void keel_collection_check_version(uint32_t version, uint32_t expected) {
-    if (version != expected) keel_trap(KEEL_RT_TRAP_TEXT("collection changed during iteration"));
 }
 
 static size_t byte_limit(void) {
@@ -176,7 +172,7 @@ KEEL_WASM_ABI int64_t keel_typed_buf_cap(int64_t handle) {
 
 KEEL_WASM_ABI int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap) {
     typed_buf_t* buffer = typed_buf(handle);
-    if (!buffer || needed_cap < 0 || !keel_collection_check_unpinned(buffer->iter_pin)) return 0;
+    if (!buffer || needed_cap < 0 || !collection_check_unpinned(buffer->iter_pin)) return 0;
     if ((uint64_t)needed_cap <= buffer->cap) return 1;
 
     void* arena = buffer->owner_arena;
@@ -207,7 +203,7 @@ KEEL_WASM_ABI int64_t keel_typed_buf_reserve(int64_t handle, int64_t needed_cap)
 KEEL_WASM_ABI void keel_typed_buf_set_len(int64_t handle, int64_t new_len) {
     typed_buf_t* buffer = typed_buf(handle);
     if (!buffer || new_len < 0 || (uint64_t)new_len > buffer->cap ||
-        new_len == buffer->len || !keel_collection_check_unpinned(buffer->iter_pin)) return;
+        new_len == buffer->len || !collection_check_unpinned(buffer->iter_pin)) return;
     buffer->len = new_len;
     ++buffer->version;
 }
@@ -216,7 +212,7 @@ KEEL_WASM_ABI void keel_typed_buf_clear(int64_t handle) { keel_typed_buf_set_len
 
 KEEL_WASM_ABI void keel_typed_buf_destroy(int64_t handle) {
     typed_buf_t* buffer = typed_buf(handle);
-    if (!buffer || !keel_collection_check_unpinned(buffer->iter_pin)) return;
+    if (!buffer || !collection_check_unpinned(buffer->iter_pin)) return;
     if (buffer->owner_arena) return;
     typed_buf_free_data(buffer);
     keel_rt_audit_free(buffer, sizeof(*buffer) + buffer->embedded_bytes);
@@ -228,15 +224,16 @@ KEEL_WASM_ABI uint32_t keel_typed_buf_version(int64_t handle) {
 }
 
 KEEL_WASM_ABI void keel_typed_buf_check_version(int64_t handle, uint32_t expected) {
-    keel_collection_check_version(keel_typed_buf_version(handle), expected);
+    if (keel_typed_buf_version(handle) != expected)
+        keel_trap(KEEL_RT_TRAP_TEXT("collection changed during iteration"));
 }
 
 KEEL_WASM_ABI void keel_typed_buf_iter_begin(int64_t handle) {
-    if (handle) keel_collection_begin_pin(&typed_buf(handle)->iter_pin);
+    if (handle) collection_begin_pin(&typed_buf(handle)->iter_pin);
 }
 
 KEEL_WASM_ABI void keel_typed_buf_iter_end(int64_t handle) {
-    if (handle) keel_collection_end_pin(&typed_buf(handle)->iter_pin);
+    if (handle) collection_end_pin(&typed_buf(handle)->iter_pin);
 }
 
 KEEL_WASM_ABI int32_t keel_typed_buf_is_arena_backed(int64_t handle) {
@@ -292,24 +289,6 @@ KEEL_WASM_ABI void keel_collection_word_store(int64_t address, int64_t index, in
     keel_atomic_i64_store(word, value, KEEL_MEM_RELAXED);
 #endif
 }
-
-#if !defined(KEEL_WASM_MINIMAL)
-int64_t keel_map_control_create(int64_t capacity) {
-    return capacity <= 0 ? 0 : raw_collection_create((uint64_t)capacity, sizeof(uint8_t));
-}
-
-void keel_map_control_destroy(int64_t control) {
-    raw_collection_destroy(control);
-}
-
-int64_t keel_map_control_get(int64_t control, int64_t index) {
-    return ((const uint8_t*)(intptr_t)control)[index];
-}
-
-void keel_map_control_set(int64_t control, int64_t index, int64_t state) {
-    ((uint8_t*)(intptr_t)control)[index] = (uint8_t)state;
-}
-#endif
 
 static int64_t signed_hash(uint64_t bits) {
     int64_t value;

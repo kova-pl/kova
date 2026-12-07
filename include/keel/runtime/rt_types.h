@@ -174,27 +174,9 @@ const char* keel_buf_as_str(int64_t h);
  * string. Outside a scoped arena the caller owns the returned bytes. */
 const char* keel_buf_take_str(int64_t h);
 void keel_buf_free(int64_t h);
-int64_t keel_buf_clear(int64_t h);
 
 /* O(1) bounds-checked byte load without an implicit strlen. */
 int64_t keel_str_byte_at_known(const char* s, int64_t len, int64_t idx);
-
-// Managed Vec[i64] with structural version and callback pin
-typedef struct {
-    int64_t* data;
-    size_t len;
-    size_t cap;
-    uint32_t version;
-    uint32_t iter_pin;
-} keel_vec_i64_t;
-
-void keel_vec_i64_init(keel_vec_i64_t* v);
-void keel_vec_i64_free(keel_vec_i64_t* v);
-bool keel_vec_i64_try_reserve(keel_vec_i64_t* v, size_t extra);
-bool keel_vec_i64_push(keel_vec_i64_t* v, int64_t val);
-void keel_vec_i64_iter_begin(keel_vec_i64_t* v);
-void keel_vec_i64_iter_end(keel_vec_i64_t* v);
-void keel_vec_i64_check_version(const keel_vec_i64_t* v, uint32_t expected);
 
 /* Typed-buffer clients snapshot a version for read iteration and pin storage
  * around callbacks with a mutable element view. Raw writes through the legacy
@@ -203,55 +185,6 @@ uint32_t keel_typed_buf_version(int64_t handle);
 void keel_typed_buf_check_version(int64_t handle, uint32_t expected);
 void keel_typed_buf_iter_begin(int64_t handle);
 void keel_typed_buf_iter_end(int64_t handle);
-
-// Open-addressing Map[i64, i64] with per-domain RNG hash seed (anti-HashDoS & deterministic replay)
-typedef struct {
-    int64_t* keys;
-    int64_t* vals;
-    uint8_t* states;  // 0 = empty, 1 = occupied, 2 = tombstone
-    size_t cap;
-    size_t len;
-    uint64_t seed;
-    uint32_t version;
-    uint32_t iter_pin;
-} keel_map_i64_t;
-
-void keel_map_i64_init(keel_map_i64_t* m, uint64_t rng_seed);
-void keel_map_i64_free(keel_map_i64_t* m);
-bool keel_map_i64_put(keel_map_i64_t* m, int64_t key, int64_t val);
-bool keel_map_i64_get(const keel_map_i64_t* m, int64_t key, int64_t* out);
-bool keel_map_i64_remove(keel_map_i64_t* m, int64_t key);
-void keel_map_i64_iter_begin(keel_map_i64_t* m);
-void keel_map_i64_iter_end(keel_map_i64_t* m);
-void keel_map_i64_check_version(const keel_map_i64_t* m, uint32_t expected);
-
-/* Runtime helpers for container-backed storage. */
-bool keel_collection_check_unpinned(uint32_t pin);
-void keel_collection_begin_pin(uint32_t* pin);
-void keel_collection_end_pin(uint32_t* pin);
-void keel_collection_check_version(uint32_t version, uint32_t expected);
-
-// Open-addressing Set[i64]
-typedef struct {
-    keel_map_i64_t inner;
-} keel_set_i64_t;
-
-void keel_set_i64_init(keel_set_i64_t* s, uint64_t rng_seed);
-void keel_set_i64_free(keel_set_i64_t* s);
-bool keel_set_i64_insert(keel_set_i64_t* s, int64_t key);
-bool keel_set_i64_contains(const keel_set_i64_t* s, int64_t key);
-
-// Zero-heap stack FixedVec[i64, 64] for @no_alloc paths
-#define KEEL_FIXED_VEC_MAX 64
-typedef struct {
-    int64_t data[KEEL_FIXED_VEC_MAX];
-    size_t len;
-    size_t cap;
-} keel_fixed_vec_i64_t;
-
-void keel_fixed_vec_i64_init(keel_fixed_vec_i64_t* v, size_t cap);
-bool keel_fixed_vec_i64_try_push(keel_fixed_vec_i64_t* v, int64_t val);
-bool keel_fixed_vec_i64_pop(keel_fixed_vec_i64_t* v, int64_t* out);
 
 #ifdef __cplusplus
 }

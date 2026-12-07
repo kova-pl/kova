@@ -153,15 +153,6 @@ static void test_audit_live_heap(void) {
     keel_bytes_destroy(bytes);
     check_live(baseline, "destroying Bytes and Vec restores both counters");
 
-    keel_map_i64_t map;
-    keel_map_i64_init(&map, 0);
-    for (int64_t i = 0; i < 40; ++i) check(keel_map_i64_put(&map, i, i), "grow heap hash map");
-    check(keel_rt_audit_live_handles() == baseline.handles + 1 &&
-              keel_rt_audit_live_bytes() - baseline.bytes == (int64_t)map.cap * 17,
-          "a live hash map owns one handle, two word arrays, and one state array");
-    keel_map_i64_free(&map);
-    check_live(baseline, "destroying the hash map restores both counters");
-
     const int64_t buf = keel_buf_new();
     check(buf && keel_rt_audit_live_handles() == baseline.handles + 1 &&
               keel_rt_audit_live_bytes() > baseline.bytes, "string buffer owns header and text storage");
@@ -194,17 +185,6 @@ static void test_audit_oom(void) {
                   keel_rt_audit_alloc_total() == before.attempts + 2, "the second attempt fails payload allocation");
         check_live(before, "payload allocation failure rolls back the header");
     }
-
-    keel_map_i64_t map;
-    keel_map_i64_init(&map, 0);
-    const audit_baseline_t before_map = audit_baseline();
-    keel_rt_audit_oom_arm(2);
-    check(!keel_map_i64_put(&map, 1, 2) && keel_rt_audit_oom_hits() == 1 &&
-              keel_rt_audit_alloc_total() == before_map.attempts + 3, "arm(2) fails the third map allocation");
-    check(!map.cap && !map.len, "the failed map stays empty");
-    check_live(before_map, "map allocation failure rolls back both word arrays");
-    check(keel_map_i64_put(&map, 1, 2) && keel_rt_audit_oom_hits() == 1, "the injected failure is one-shot");
-    keel_map_i64_free(&map);
 
     const int64_t bytes = keel_bytes_from_str("k");
     const int64_t buf = keel_buf_new();
