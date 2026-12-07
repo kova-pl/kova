@@ -64,6 +64,22 @@ class LiveDevCache(unittest.TestCase):
             self.assertEqual(sum(log.count(f"[wasm-cache] miss {package}") for log in logs), 1, logs)
             self.assertEqual(sum(log.count(f"[wasm-cache] hit {package}") for log in logs), 1, logs)
 
+    def test_cache_verify_enforces_wire_ratchet(self):
+        lock = ROOT / "contracts/wire_ratchet.lock"
+        candidate = self.work / "wire-candidate.lock"
+        original = lock.read_text()
+        verify = ("cache", "verify", "--wire-ratchet-lock", str(lock),
+                  "--wire-ratchet-candidate", str(candidate))
+        candidate.write_text(original)
+        self.invoke(*verify)
+        candidate.write_text(original + "0x0107 mir_op NewOpcode 1007 core active\n")
+        rejected = self.invoke(*verify, status=2)
+        self.assertIn("wire ratchet violation 106", rejected.stderr)
+        self.invoke(*verify, "--update-wire-ratchet")
+        candidate.write_text(original.replace("ConstInt 1001", "ConstInt 1010"))
+        rejected = self.invoke(*verify, "--update-wire-ratchet", status=2)
+        self.assertIn("wire ratchet violation 103", rejected.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
