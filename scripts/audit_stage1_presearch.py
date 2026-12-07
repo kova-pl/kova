@@ -125,6 +125,14 @@ def audit():
     bodies = function_bodies(graph)
     traces = traces_from_main(graph, bodies)
     failures = []
+    abi = source("target_abi")
+    lower = source("llvm_ir_lower")
+    abi_reached = (
+        abi in graph.get(lower, set())
+        and (abi, "lil_foreign_declare") in traces
+        and (abi, "lil_export") in traces
+    )
+    print(f"{'PASS' if abi_reached else 'FAIL'} target_abi: C import and export lowering")
     for module, entrypoint, caller_module, caller_name in TARGETS:
         callee = source(module), entrypoint
         caller = source(caller_module), caller_name
@@ -148,7 +156,7 @@ def audit():
     other = set(STAGE1.rglob("*.keel")) - graph.keys() - census
     for path in sorted(other):
         print(f"Unreached source outside census: {path.relative_to(ROOT)}")
-    return bool(failures)
+    return bool(failures) or not abi_reached
 
 
 if __name__ == "__main__":
