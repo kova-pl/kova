@@ -1,0 +1,775 @@
+package keelc_stage1
+
+import llvm_kir_parse.{LkpModule, LkpOperand, LkpInst, lkp_display_type}
+import std.collections.{HashKey, HashMap, HashSet, Vec}
+import std.fmt.{Buf, fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, ends_with, starts_with}
+
+import llvm_ir_analysis_types
+import llvm_ir_analysis_manager
+
+
+pub fn lia_module_new() -> LiaModule {
+    return LiaModule {
+        nodes: Vec[LiaNode].new(), ids: Vec[i64].new(), names: Vec[String].new(),
+        types: Vec[LiaType].new(), params: Vec[LiaParam].new(), functions: Vec[LiaFunction].new(),
+        fields: Vec[LiaField].new(), arms: Vec[LiaArm].new(), pushes: Vec[LiaPush].new(),
+        patterns: Vec[LiaPattern].new(), vtables: Vec[LiaVtable].new(), manager_policies: Vec[LiaPolicy].new(),
+    }
+}
+
+pub fn lia_module_destroy(module: LiaModule) {
+    let nodes = module.nodes
+    let ids = module.ids
+    let names = module.names
+    let types = module.types
+    let params = module.params
+    let functions = module.functions
+    let fields = module.fields
+    let arms = module.arms
+    let pushes = module.pushes
+    let patterns = module.patterns
+    let vtables = module.vtables
+    let manager_policies = module.manager_policies
+    nodes.destroy()
+    ids.destroy()
+    names.destroy()
+    types.destroy()
+    params.destroy()
+    functions.destroy()
+    fields.destroy()
+    arms.destroy()
+    pushes.destroy()
+    patterns.destroy()
+    vtables.destroy()
+    manager_policies.destroy()
+}
+
+pub fn lia_cleanup_captures_destroy(captures: LiaCleanupCaptures) {
+    let locals = captures.locals
+    let nodes = captures.nodes
+    locals.destroy()
+    nodes.destroy()
+}
+
+pub fn lia_analyze_cleanup_captures(module: LiaModule, body: i64) -> LiaCleanupCaptures {
+    let result = LiaCleanupCaptures { locals: Vec[String].new(), nodes: Vec[String].new() }
+    let path = Vec[i64].new()
+    defer path.destroy()
+    let visits = Vec[LiaVisit].new()
+    defer visits.destroy()
+    lia_walk(module, body, false, false, path, visits)
+    for visit in visits {
+        let node = module.nodes.index_get(visit.id)
+        if node.kind == LiaKind.Var { let _added = lia_add(result.locals, node.name) }
+        if node.kind == LiaKind.Disarm { let _added = lia_add(result.nodes, node.name) }
+    }
+    return result
+}
+
+// One final read in the final reading top-level statement, with exactly one
+// binding and no borrowed-parameter or deferred use.
+pub fn lia_analyze_last_uses(module: LiaModule, function: LiaFunction) -> Vec[i64] {
+    let bindings = HashMap[String, LiaBinding].new()
+    defer bindings.destroy()
+    for i in function.params.start..lia_end(function.params) {
+        let p = module.params.index_get(i)
+        lia_bind_site(bindings, p.name, p.borrowed || (i == function.params.start && function.borrow_mut_self))
+    }
+    let path = Vec[i64].new()
+    defer path.destroy()
+    let visits = Vec[LiaVisit].new()
+    defer visits.destroy()
+    for i in function.body.start..lia_end(function.body) {
+        visits.clear()
+        lia_walk(module, module.ids.index_get(i), false, false, path, visits)
+        for visit in visits {
+            let node = module.nodes.index_get(visit.id)
+            match node.kind {
+                .Var => {
+                    let entry = bindings.get(node.name) ?? { LiaBinding {} }
+                    let _set = bindings.insert(node.name, LiaBinding {
+                        statement: i, deferred: entry.deferred || visit.deferred,
+                        last_site: if entry.statement != i && !visit.looped && !visit.deferred { visit.id } else { -1 },
+                        ..entry
+                    })
+                },
+                .Let | .Catch | .ForRange => { lia_bind_site(bindings, node.name, false) },
+                .LetPattern => { lia_bind_names(module, bindings, node.bindings) },
+                .With => { if node.a >= 0 { lia_bind_site(bindings, node.name, false) } },
+                .Match | .Select => {
+                    for j in node.items.start..lia_end(node.items) {
+                        let arm = module.arms.index_get(j)
+                        if node.kind == LiaKind.Match {
+                            lia_bind_names(module, bindings, arm.bindings)
+                            lia_bind_names(module, bindings, arm.plan_bindings)
+                        } else {
+                            lia_bind_site(bindings, arm.binder, false)
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+    let uses = Vec[i64].new()
+    for binding in bindings {
+        let entry = binding.value
+        if entry.count == 1 && !entry.deferred && entry.last_site >= 0 { uses.push(entry.last_site) }
+    }
+    return uses
+}
+
+pub fn lia_context_summary_destroy(summary: LiaContextSummary) {
+    let traits = summary.trait_bound_types
+    let targets = summary.monomorphic_targets
+    let slots = summary.slot_bound_types
+    let masks = summary.override_masks
+    let reads = summary.read_slots
+    let absent = summary.absent_reads
+    let lexical = summary.lexical_load_reads
+    let direct = summary.direct_call_targets
+    for entry in traits { let set = entry.value; set.destroy() }
+    for entry in slots { let set = entry.value; set.destroy() }
+    for entry in masks { let set = entry.value; set.destroy() }
+    traits.destroy()
+    targets.destroy()
+    slots.destroy()
+    masks.destroy()
+    reads.destroy()
+    absent.destroy()
+    lexical.destroy()
+    direct.destroy()
+}
+
+fn lia_trace_dyn(module: LiaModule, id: i64, facts: LiaContextFacts, active: HashSet[i64],
+                 sources: LiaDynSources) -> bool {
+    if id < 0 || !active.insert(id) { return true }
+    defer { let _removed = active.remove(id) }
+    let node = module.nodes.index_get(id)
+    match node.kind {
+        .MakeDyn => { let _added = sources.types.insert(node.concrete); return false },
+        .Var => { return lia_trace_dyn(module, facts.initializers.get(node.name) ?? { -1 }, facts, active, sources) },
+        .ContextGet => {
+            if let Some(slot) = lia_context_slot_id(module, node) { let _added = sources.slots.insert(slot); return false }
+            return true
+        },
+        .NoneValue => { return false },
+        .Forward => { return lia_trace_dyn(module, node.a, facts, active, sources) },
+        .OrElse | .If => {
+            let lhs = if node.kind == LiaKind.If { lia_tail(module, node.b) } else { node.a }
+            let rhs = lia_tail(module, if node.kind == LiaKind.If { node.c } else { node.b })
+            let left_unknown = lia_trace_dyn(module, lhs, facts, active, sources)
+            let right_unknown = lia_trace_dyn(module, rhs, facts, active, sources)
+            return left_unknown || right_unknown
+        },
+        .With => { return lia_trace_dyn(module, lia_tail(module, node.c), facts, active, sources) },
+        .Match => {
+            let mut unknown = false
+            for i in node.items.start..lia_end(node.items) {
+                if lia_trace_dyn(module, lia_tail(module, module.arms.index_get(i).body), facts, active, sources) {
+                    unknown = true
+                }
+            }
+            return unknown
+        },
+        _ => { return true },
+    }
+}
+
+pub fn lia_analyze_context_devirt(module: LiaModule, open_world: bool,
+                                  private_traits: HashSet[String]) -> LiaContextSummary {
+    let mut out = LiaContextSummary {
+        trait_bound_types: HashMap[String, HashSet[String]].new(),
+        monomorphic_targets: HashMap[String, String].new(),
+        slot_bound_types: HashMap[u64, HashSet[String]].new(), override_masks: HashMap[String, HashSet[u64]].new(),
+        read_slots: HashSet[u64].create(), absent_reads: HashSet[i64].create(),
+        lexical_load_reads: HashSet[i64].create(), direct_call_targets: HashMap[i64, String].new(),
+    }
+    if !module.has_types { return out }
+    let functions = HashMap[String, LiaContextFacts].new()
+    defer {
+        for entry in functions { lia_context_facts_destroy(entry.value) }
+        functions.destroy()
+    }
+    let slots = HashMap[u64, LiaDynSources].new()
+    defer {
+        // Type sets were transferred to out.slot_bound_types.
+        for entry in slots { let dependencies = entry.value.slots; dependencies.destroy() }
+        slots.destroy()
+    }
+    let active = HashSet[i64].create()
+    defer active.destroy()
+    let mut has_main = false
+    out.open_world = open_world
+    for function in module.functions {
+        out.open_world = out.open_world || function.from_metadata || function.export_symbol != "" ||
+                         (function.is_extern && lia_external_dyn_signature(module, function))
+        if function.is_extern || functions.contains(function.name) { continue }
+        has_main = has_main || function.name == "main"
+        let facts = lia_context_facts(module, function, out.trait_bound_types)
+        let _old = functions.insert(function.name, facts)
+        let mask = HashSet[u64].create()
+        let _old_mask = out.override_masks.insert(function.name, mask)
+        out.has_local_mem_override = out.has_local_mem_override || facts.mem_override
+        out.dyn_call_sites += facts.dyn_calls.len()
+        out.open_world = out.open_world || facts.callees.contains("keel_ctx_push") || facts.callees.contains("keel_ctx_pop")
+        for read in facts.reads { let _added = out.read_slots.insert(read.slot) }
+        for push in facts.pushes {
+            let _added = mask.insert(push.slot)
+            let mut sources = slots.get(push.slot) ?? { lia_dyn_sources() }
+            let value = module.nodes.index_get(push.value)
+            if lia_type_kind(module, value.ty) == LiaTypeKind.Dyn {
+                let unknown = lia_trace_dyn(module, push.value, facts, active, sources)
+                sources.unknown = sources.unknown || unknown
+            } else {
+                let _added_type = sources.types.insert(module.types.index_get(value.ty).mangled)
+            }
+            let _old_sources = slots.insert(push.slot, sources)
+        }
+    }
+    for vtable in module.vtables { lia_trait_type(out.trait_bound_types, vtable.trait_name, vtable.concrete_struct) }
+
+    let mut changed = true
+    while changed {
+        changed = false
+        for entry in functions {
+            let mask = out.override_masks.get(entry.key) ?? { continue }
+            for callee in entry.value.callees {
+                if callee == entry.key { continue }
+                if let Some(other) = out.override_masks.get(callee) {
+                    if lia_set_union(mask, other) { changed = true }
+                }
+            }
+        }
+    }
+
+    changed = true
+    while changed {
+        changed = false
+        for entry in slots {
+            let mut sources = entry.value
+            for dependency in sources.slots {
+                if dependency == entry.key { continue }
+                if let Some(input) = slots.get(dependency) {
+                    if lia_set_union(sources.types, input.types) { changed = true }
+                    if input.unknown && !sources.unknown {
+                        sources.unknown = true
+                        let _old = slots.insert(entry.key, sources)
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    for entry in slots { let _old = out.slot_bound_types.insert(entry.key, entry.value.types) }
+
+    out.closed_world = has_main && !out.open_world
+    for entry in out.trait_bound_types {
+        if entry.value.len() == 1 && (out.closed_world || private_traits.contains(entry.key)) {
+            let _old = out.monomorphic_targets.insert(entry.key, entry.value.iter_get(0))
+        }
+    }
+    if !out.closed_world && out.monomorphic_targets.is_empty() { return out }
+
+    let reachable = HashSet[String].create()
+    defer reachable.destroy()
+    let pending = Vec[String].new()
+    defer pending.destroy()
+    if out.closed_world { pending.push("main") }
+    while !pending.is_empty() {
+        let name = pending.pop() ?? { break }
+        if !reachable.insert(name) { continue }
+        if let Some(facts) = functions.get(name) {
+            for callee in facts.callees { pending.push(callee) }
+        }
+    }
+
+    let probe = lia_dyn_sources()
+    let probe_types = probe.types
+    let probe_slots = probe.slots
+    defer probe_types.destroy()
+    defer probe_slots.destroy()
+    for entry in functions {
+        let facts = entry.value
+        if out.closed_world {
+            let overrides = out.override_masks.get("main") ?? { continue }
+            for read in facts.reads {
+                if !slots.contains(read.slot) || (reachable.contains(entry.key) && !overrides.contains(read.slot)) {
+                    let _added = out.absent_reads.insert(read.site)
+                }
+                if !facts.cleanup_pops.contains(read.slot) { let _added = out.lexical_load_reads.insert(read.site) }
+            }
+        }
+        for site in facts.dyn_calls {
+            let call = module.nodes.index_get(site)
+            if !out.closed_world && !private_traits.contains(call.name) { continue }
+            probe.types.clear()
+            probe.slots.clear()
+            let mut unknown = lia_trace_dyn(module, call.a, facts, active, probe)
+            if probe.slots.is_empty() || !out.closed_world {
+                if let Some(target) = out.monomorphic_targets.get(call.name) { let _old = out.direct_call_targets.insert(site, target) }
+                continue
+            }
+            for slot in probe.slots {
+                if let Some(input) = slots.get(slot) {
+                    let _changed = lia_set_union(probe.types, input.types)
+                    unknown = unknown || input.unknown
+                }
+            }
+            if !unknown && probe.types.len() == 1 { let _old = out.direct_call_targets.insert(site, probe.types.iter_get(0)) }
+        }
+    }
+    return out
+}
+
+pub fn lia_manager_report_destroy(report: LiaManagerReport) {
+    let edges = report.edges
+    let diagnostics = report.diagnostics
+    edges.destroy()
+    diagnostics.destroy()
+}
+
+pub fn lia_tir_analysis_destroy(result: LiaTirAnalysis) {
+    let cfgs = result.cfgs
+    let last_use_vars = result.last_use_vars
+    let managers = result.managers
+    for cfg in cfgs {
+        let blocks = cfg.blocks
+        for block in blocks {
+            let ops = block.ops
+            let succs = block.succs
+            ops.destroy()
+            succs.destroy()
+        }
+        blocks.destroy()
+    }
+    cfgs.destroy()
+    last_use_vars.destroy()
+    lia_manager_report_destroy(managers)
+}
+
+// An empty explicit policy uses the policy for each root function's package.
+pub fn lia_analyze_manager_flow(module: LiaModule, policy: Vec[String]) -> LiaManagerReport {
+    let result = LiaManagerReport { edges: Vec[LiaMgrHoldEdge].new(), diagnostics: Vec[LiaDiagnostic].new() }
+    if !module.has_types { return result }
+    let active_policy = Vec[String].new()
+    defer active_policy.destroy()
+    let origins = Vec[LiaOriginLink].new()
+    defer origins.destroy()
+    let fields = Vec[LiaFieldLink].new()
+    defer fields.destroy()
+    let calls = Vec[i64].new()
+    defer calls.destroy()
+    let functions = HashMap[String, i64].new()
+    defer functions.destroy()
+    let heap = HashMap[i64, LiaManagerValue].new()
+    defer heap.destroy()
+    let reported = HashSet[String].create()
+    defer reported.destroy()
+    let no_arguments = Vec[LiaManagerValue].new()
+    defer no_arguments.destroy()
+    let flow = LiaManagerFlow { module: module, policy: active_policy, report: result, origins: origins, fields: fields, calls: calls, functions: functions, heap: heap, reported: reported }
+    for i in 0..module.functions.len() {
+        let name = module.functions.index_get(i).name
+        if !functions.contains(name) { let _added = functions.insert(name, i) }
+    }
+    for i in 0..module.functions.len() {
+        let function = module.functions.index_get(i)
+        if function.is_extern { continue }
+        origins.clear()
+        fields.clear()
+        heap.clear()
+        active_policy.clear()
+        if policy.is_empty() {
+            for entry in module.manager_policies {
+                if entry.package_name != function.package_name { continue }
+                for j in entry.lifetime_order.start..lia_end(entry.lifetime_order) {
+                    active_policy.push(module.names.index_get(j))
+                }
+                break
+            }
+        } else {
+            active_policy.extend(policy)
+        }
+        let role = active_policy.first() ?? { "Global" }
+        let ambient = lia_origin_link(flow, LiaOrigin { role: role, chain: role }, -1)
+        let _returned = lia_manager_run(flow, i, no_arguments, ambient)
+    }
+    return result
+}
+
+pub fn lia_analyze(module: LiaModule, policy: Vec[String]) -> LiaTirAnalysis {
+    let cfgs = Vec[LiaTirFunction].new()
+    let last_use_vars = HashSet[String].create()
+    for function in module.functions {
+        let ops = Vec[i64].new()
+        for i in 0..function.body.count { ops.push(i) }
+        let blocks = Vec[LiaTirBlock].new()
+        blocks.push(LiaTirBlock { id: 0, label: "entry", ops: ops, succs: Vec[i64].new() })
+        cfgs.push(LiaTirFunction { name: function.name, blocks: blocks })
+        let reads = lia_analyze_last_uses(module, function)
+        for id in reads {
+            let _added = last_use_vars.insert(function.name + "::" + module.nodes.index_get(id).name)
+        }
+        reads.destroy()
+    }
+    return LiaTirAnalysis { cfgs: cfgs, last_use_vars: last_use_vars, managers: lia_analyze_manager_flow(module, policy) }
+}
+
+pub fn lia_dump_ir(module: LiaModule) -> String {
+    let mut out = Buf.new()
+    defer out.close()
+    let pkg = if module.package_name == "" { "<anon>" } else { module.package_name }
+    out.append("module " + pkg + "\n")
+    for function in module.functions {
+        out.append("fn " + function.name + "(")
+        for i in function.params.start..lia_end(function.params) {
+            if i > function.params.start { out.append(", ") }
+            let param = module.params.index_get(i)
+            out.append(param.name + ": " + module.types.index_get(param.ty).display)
+        }
+        out.append(") -> " + module.types.index_get(function.return_type).display +
+                   " { /* " + fmt_i64(function.body.count) + " stmts */ }\n")
+    }
+    return out.finish()
+}
+
+pub fn lia_mgr_graph_json(edges: Vec[LiaMgrHoldEdge]) -> String {
+    let mut out = Buf.new()
+    defer out.close()
+    out.append("{\"edges\":[")
+    for i in 0..edges.len() {
+        if i != 0 { out.append(",") }
+        let e = edges.index_get(i)
+        let kind = if e.is_unknown { "unknown" } else { "may-hold" }
+        out.append("{\"from\":\"" + e.holder_role + "\",\"to\":\"" + e.target_role +
+                   "\",\"fn\":\"" + e.fn_name + "\",\"field\":\"" + e.field_name +
+                   "\",\"kind\":\"" + kind + "\",\"chain\":\"" + e.assignment_chain + "\"}")
+    }
+    out.append("]}\n")
+    return out.finish()
+}
+
+pub fn lia_mgr_graph_dot(edges: Vec[LiaMgrHoldEdge]) -> String {
+    let mut out = Buf.new()
+    defer out.close()
+    out.append("digraph mgr_graph {\n")
+    for edge in edges {
+        out.append("  \"" + edge.holder_role + "\" -> \"" + edge.target_role + "\" [label=\"" +
+                   edge.fn_name + "." + edge.field_name + "\"];\n")
+    }
+    out.append("}\n")
+    return out.finish()
+}
+
+pub fn lia_mgr_graph_mermaid(edges: Vec[LiaMgrHoldEdge]) -> String {
+    let mut out = Buf.new()
+    defer out.close()
+    out.append("graph TD\n")
+    for edge in edges {
+        out.append("  " + edge.holder_role + " -->|" + edge.fn_name + "." + edge.field_name + "| " + edge.target_role + "\n")
+    }
+    return out.finish()
+}
+
+// Return one immediate dominator per block. Entry dominates itself;
+// unreachable blocks have -1 and do not contribute to a reachable join.
+pub fn lia_analyze_dominators(cfg: LiaCfg) -> Vec[i64] {
+    let preds = lia_cfg_predecessors(cfg)
+    defer lia_destroy_preds(preds)
+    let order = lia_cfg_rpo(cfg)
+    defer order.destroy()
+    let rank = Vec[i64].new()
+    defer rank.destroy()
+    let idom = Vec[i64].new()
+    for _ in 0..cfg.blocks.len() { idom.push(-1); rank.push(-1) }
+    if order.is_empty() { return idom }
+    for i in 0..order.len() { let _rank = rank.set(order.index_get(i), i) }
+    let _entry = idom.set(cfg.entry, cfg.entry)
+    let mut changed = true
+    while changed {
+        changed = false
+        for i in 1..order.len() {
+            let block_id = order.index_get(i)
+            let mut parent = -1
+            for pred in preds.index_get(block_id) {
+                if idom.index_get(pred) < 0 { continue }
+                parent = if parent < 0 { pred } else { lia_dom_intersect(idom, rank, parent, pred) }
+            }
+            if parent != idom.index_get(block_id) {
+                let _updated = idom.set(block_id, parent)
+                changed = true
+            }
+        }
+    }
+    return idom
+}
+
+pub fn lia_dominates(idom: Vec[i64], dominator: i64, block_id: i64) -> bool {
+    if block_id < 0 || block_id >= idom.len() || dominator < 0 { return false }
+    let mut cursor = block_id
+    while cursor >= 0 {
+        let parent = idom.index_get(cursor)
+        if parent < 0 { return false }
+        if cursor == dominator { return true }
+        if cursor == parent { return false }
+        cursor = parent
+    }
+    return false
+}
+
+// Natural loops, as used for the inline budget. An irreducible SCC alone
+// does not make a loop without a dominating backedge header.
+pub fn lia_natural_loop_blocks(cfg: LiaCfg, idom: Vec[i64]) -> HashSet[i64] {
+    let preds = lia_cfg_predecessors(cfg)
+    defer lia_destroy_preds(preds)
+    let pending = Vec[i64].new()
+    defer pending.destroy()
+    let seen = HashSet[i64].create()
+    defer seen.destroy()
+    let loops = HashSet[i64].create()
+    for b in 0..cfg.blocks.len() {
+        let edges = cfg.blocks.index_get(b).successors
+        for i in edges.start..lia_end(edges) {
+            let head = cfg.edges.index_get(i).target
+            if !lia_dominates(idom, head, b) { continue }
+            seen.clear()
+            let _header = seen.insert(head)
+            let _present = loops.insert(head)
+            pending.push(b)
+            while !pending.is_empty() {
+                let member = pending.pop() ?? { break }
+                if !lia_dominates(idom, head, member) || !seen.insert(member) { continue }
+                let _added = loops.insert(member)
+                for pred in preds.index_get(member) { pending.push(pred) }
+            }
+        }
+    }
+    return loops
+}
+
+pub fn lia_liveness_destroy(result: LiaLiveness) {
+    let inputs = result.live_in
+    let outputs = result.live_out
+    let suspends = result.across_suspend
+    for set in inputs { set.destroy() }
+    for set in outputs { set.destroy() }
+    for entry in suspends { let set = entry.value; set.destroy() }
+    inputs.destroy()
+    outputs.destroy()
+    suspends.destroy()
+}
+
+pub fn lia_analyze_liveness(cfg: LiaCfg) -> LiaLiveness {
+    let out = LiaLiveness {
+        live_in: Vec[HashSet[i64]].new(), live_out: Vec[HashSet[i64]].new(),
+        across_suspend: HashMap[i64, HashSet[i64]].new(),
+    }
+    for _ in 0..cfg.blocks.len() {
+        out.live_in.push(HashSet[i64].create())
+        out.live_out.push(HashSet[i64].create())
+    }
+    let live = HashSet[i64].create()
+    defer live.destroy()
+    let mut changed = true
+    while changed {
+        changed = false
+        let mut b = cfg.blocks.len()
+        while b > 0 {
+            b -= 1
+            let block = cfg.blocks.index_get(b)
+            let exit = out.live_out.index_get(b)
+            for i in block.successors.start..lia_end(block.successors) {
+                let e = cfg.edges.index_get(i)
+                let _joined = lia_set_union(exit, out.live_in.index_get(e.target))
+                lia_add_values(cfg, exit, e.phi_uses)
+            }
+            live.clear()
+            let _copied = lia_set_union(live, exit)
+            lia_live_transfer(cfg, block, live, out, false)
+            if lia_set_union(out.live_in.index_get(b), live) { changed = true }
+        }
+    }
+    for b in 0..cfg.blocks.len() {
+        live.clear()
+        let _copied = lia_set_union(live, out.live_out.index_get(b))
+        lia_live_transfer(cfg, cfg.blocks.index_get(b), live, out, true)
+    }
+    return out
+}
+
+pub fn lia_frame_layout_destroy(frame: LiaFrameLayout) {
+    let offsets = frame.offsets
+    offsets.destroy()
+}
+
+// Lay out the supplied storage in order after an already-laid-out header.
+// The caller selects live-across values plus any mandatory spill storage.
+// LLVM CoroSplit can coalesce/reorder its own slots; its emitted allocation
+// constant is the source of frame evidence when LLVM owns the frame.
+pub fn lia_size_stack_frame(header: LiaLayout, values: Vec[LiaFrameValue]) -> Option[LiaFrameLayout] {
+    if !lia_is_power_of_two(header.align) { return None }
+    let offsets = HashMap[i64, u64].new()
+    let mut size = header.size
+    let mut align = header.align
+    for value in values {
+        let layout = value.layout
+        if !lia_is_power_of_two(layout.align) || offsets.contains(value.value) { offsets.destroy(); return None }
+        if layout.align > align { align = layout.align }
+        let offset = lia_aligned(size, layout.align) ?? { offsets.destroy(); return None }
+        if layout.size > 18446744073709551615 - offset { offsets.destroy(); return None }
+        let _added = offsets.insert(value.value, offset)
+        size = offset + layout.size
+    }
+    let total = lia_aligned(size, align) ?? { offsets.destroy(); return None }
+    return Some(LiaFrameLayout { size: total, align: align, offsets: offsets })
+}
+
+pub fn lia_suspend_effects_destroy(effects: LiaSuspendEffects) {
+    let may = effects.may_suspend
+    let poll = effects.requires_poll
+    may.destroy()
+    poll.destroy()
+}
+
+pub fn lia_is_suspend_primitive(name: String) -> bool {
+    return name == "keel_coro_yield" || name == "keel_io_reactor_sleep_ns" ||
+           name == "keel_sync_chan_recv" || name == "keel_sync_chan_send" || name == "keel_wasm_require_chunk"
+}
+
+pub fn lia_analyze_suspend_calls(functions: Vec[LiaSuspendFunction]) -> LiaSuspendEffects {
+    let out = LiaSuspendEffects { may_suspend: HashSet[String].create(), requires_poll: HashSet[String].create() }
+    for function in functions {
+        if function.annotated {
+            let _may = out.may_suspend.insert(function.name)
+            let _poll = out.requires_poll.insert(function.name)
+        }
+    }
+    let mut changed = true
+    while changed {
+        changed = false
+        for function in functions {
+            if function.is_declaration { continue }
+            for callee in function.callees {
+                if (lia_is_suspend_primitive(callee) || out.may_suspend.contains(callee)) && out.may_suspend.insert(function.name) {
+                    changed = true
+                }
+                if out.requires_poll.contains(callee) && out.requires_poll.insert(function.name) { changed = true }
+            }
+        }
+    }
+    return out
+}
+
+// Applies to a pointer operand. Split a slice's pointer from its length
+// before attaching these facts. Scope identities are shared by reborrows.
+pub fn lia_mvs_param_contract(param: LiaMvsParam) -> LiaMvsContract {
+    let mut ownership = LiaParamOwnership.NoneKnown
+    if !param.is_extern_c && !param.contains_unsafe_cell && !param.crosses_suspend {
+        if param.is_slice {
+            ownership = if param.is_slice_mut { LiaParamOwnership.SliceExclusive } else { LiaParamOwnership.SliceSharedReadOnly }
+        } else if param.borrowed_readonly {
+            ownership = LiaParamOwnership.SharedReadOnly
+        } else if param.borrowed {
+            ownership = LiaParamOwnership.Exclusive
+        }
+    }
+    let known = ownership != LiaParamOwnership.NoneKnown
+    let readonly = ownership == LiaParamOwnership.SharedReadOnly || ownership == LiaParamOwnership.SliceSharedReadOnly
+    return LiaMvsContract {
+        ownership: ownership, alignment: if param.packed || param.alignment == 0 { 1 } else { param.alignment },
+        dereferenceable_bytes: param.dereferenceable_bytes,
+        nonnull: known && (!param.is_slice || param.dereferenceable_bytes > 0),
+        noundef: known, noalias: ownership == LiaParamOwnership.Exclusive || ownership == LiaParamOwnership.SliceExclusive,
+        readonly: readonly, captures_none: readonly && !param.escapes,
+    }
+}
+
+pub fn lia_mvs_disjoint_slices(a: LiaSliceScope, b: LiaSliceScope) -> bool {
+    return a.identity >= 0 && b.identity >= 0 && a.identity != b.identity && (a.is_mutable || b.is_mutable)
+}
+
+pub fn lia_can_reuse_struct_slot(last_use: bool, same_type: bool, is_struct: bool, is_unique: bool,
+                                 is_view: bool, is_manager: bool, borrowed_storage: bool) -> bool {
+    return last_use && same_type && is_struct && !is_unique && !is_view && !is_manager && !borrowed_storage
+}
+
+// Cleanup comes from explicit KIR pushes/runs/disarms. The result tag
+// overrides the static error flag; cancellation wins for errdefer.
+pub fn lia_cleanup_reason(error: bool, result_ok: Option[bool], error_only: bool, canceled: bool) -> LiaCleanupReason {
+    if error_only && canceled { return LiaCleanupReason.Cancel }
+    if !(result_ok ?? { !error }) { return LiaCleanupReason.Error }
+    return LiaCleanupReason.Normal
+}
+pub fn lia_tail_kind(must_tail: bool) -> LiaTailKind {
+    return if must_tail { LiaTailKind.MustTail } else { LiaTailKind.Ordinary }
+}
+
+// Apply in caller block/instruction order with an initial budget of 400.
+// The result is the O3 threshold bonus, and zero leaves LLVM's budget intact.
+pub fn lia_inline_bonus(site: LiaInlineSite, aggregates: Vec[u64], remaining: u64) -> u64 {
+    if site.caller_opt_size || site.callee_opt_size || !site.exact_definition || site.interposable ||
+       site.recursive || site.no_inline || site.must_tail || site.cold { return 0 }
+    let mut bonus: u64 = 0
+    if site.in_loop {
+        let mut bytes: u64 = 0
+        for size in aggregates {
+            bytes += if size < 160 { size } else { 160 }
+            if bytes >= 144 { break }
+        }
+        if bytes >= 144 { bonus = 200 }
+        else if bytes > 64 { bonus = (bytes - 64) / 8 * 20 }
+    }
+    if site.constant_loop_bound && bonus < 100 { bonus = 100 }
+    return if bonus <= remaining { bonus } else { 0 }
+}
+
+// First eligible argument pair in call-operand order. A lowerer schedules
+// at most one call edge per callee and must preserve the selector correlation
+// (including undef/poison) when specializing it.
+pub fn lia_selected_aggregate_args(site: LiaInlineSite, args: Vec[LiaSelectArgument], variadic: bool,
+                                  operand_bundles: bool, callee_insts: i64,
+                                  already_scheduled: bool) -> Option[LiaSelectedAggregate] {
+    if !site.in_loop || site.caller_opt_size || site.callee_opt_size || !site.exact_definition ||
+       site.interposable || site.recursive || site.no_inline || site.must_tail || operand_bundles ||
+       variadic || callee_insts > 256 || already_scheduled { return None }
+    for i in 0..args.len() {
+        let condition = args.index_get(i).constant_aggregate_condition
+        if condition < 0 { continue }
+        for j in 0..args.len() {
+            if args.index_get(j).value == condition { return Some(LiaSelectedAggregate { aggregate: i, selector: j }) }
+        }
+    }
+    return None
+}
+
+pub fn lia_module_from_kir(kir: LkpModule) -> LiaModule {
+    let mut module = lia_module_new()
+    module.package_name = kir.package_name
+    for i in 0..kir.types.len() { module.types.push(lia_kir_type(module, kir, i)) }
+    for i in 0..kir.instructions.len() + kir.blocks.len() { module.nodes.push(LiaNode { kind: LiaKind.Other }) }
+    for i in 0..kir.instructions.len() {
+        let _set = module.nodes.set(i, lia_kir_node(module, kir, kir.instructions.index_get(i)))
+    }
+    for i in 0..kir.blocks.len() {
+        let block = kir.blocks.index_get(i)
+        let start = module.ids.len()
+        for id in block.instructions { module.ids.push(id) }
+        let _set = module.nodes.set(kir.instructions.len() + i,
+            LiaNode { kind: LiaKind.Block, items: lia_kir_range(start, module.ids.len()), a: block.tail })
+    }
+    for f in kir.functions {
+        let start = module.params.len()
+        for param in f.signature.params {
+            module.params.push(LiaParam { name: param.name, ty: param.type_id })
+        }
+        let body = if f.body < 0 { LiaRange {} } else { module.nodes.index_get(kir.instructions.len() + f.body).items }
+        module.functions.push(LiaFunction {
+            name: f.signature.name, package_name: kir.package_name, params: lia_kir_range(start, module.params.len()),
+            body: body, return_type: f.signature.result, is_extern: f.is_extern,
+            export_symbol: f.export_symbol, borrow_mut_self: f.borrow_mut_self,
+        })
+    }
+    return module
+}

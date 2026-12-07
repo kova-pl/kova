@@ -12,6 +12,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
+STATE_SOURCES = tuple(sorted((ROOT / 'stage1').glob('state*.keel')))
 SCRIPT = ROOT / 'scripts/migrate_bc04_as.py'
 SPEC = importlib.util.spec_from_file_location('migrate_bc04_as', SCRIPT)
 MIGRATION = importlib.util.module_from_spec(SPEC)
@@ -286,13 +287,15 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), expected)
 
     def test_owned_state_has_no_legacy_casts(self):
-        source = (ROOT / 'stage1/state.keel').read_text(encoding='utf-8')
-        self.assertEqual(MIGRATION.migrate(source), (source, []))
+        for path in STATE_SOURCES:
+            with self.subTest(path=path.name):
+                source = path.read_text(encoding='utf-8')
+                self.assertEqual(MIGRATION.migrate(source), (source, []))
 
     def test_compiled_state_hashes_and_high_address_bits(self):
         if not COMPILER:
             self.skipTest('pass --compiler to run native Keel hash regression')
-        source = (ROOT / 'stage1/state.keel').read_text(encoding='utf-8')
+        source = '\n'.join(path.read_text(encoding='utf-8') for path in STATE_SOURCES)
         functions = []
         for name in ('sym_index_hash', 'pair_index_hash'):
             functions.append(re.search(r'fn ' + name + r'\([^\n]*\n.*?\n}', source, re.S).group())

@@ -1,0 +1,726 @@
+package keelc_stage1
+
+import host_codegen_driver
+import host_debug_decode
+import runtime_abi
+import scalar_literals
+import std.mem.{malloc, free}
+import std.internal.rt.{keel_buf_free}
+import build_options
+import build_cas
+import build_fetch
+import build_dag
+import driver_stdio
+import host_platform
+import host_frontend_cache
+import host_cache_accel
+import host_macho_hotpatch
+import std.fmt.{Buf}
+import llvm_ir_lower.{LilLinkAction, LIL_CACHE_OVERRIDE}
+import opt.input_discovery_index.{input_stamp_equal}
+import opt.thinlto_icf_cas.{materialize_thinlto_blob}
+import dev_cache.cas_singleflight.{cas_singleflight_resolve}
+import dev_cache.bundle_range_index.{BundleMemberSlice, r24_validate_member_slice, r24_within_amplification_cap_4x}
+import dev_cache.remote_cost_selector_kernel.{r23_read_range_or_recompute}
+import dev_cache.trust_domain_kernel.{r28_mirror_namespace}
+import dev_cache.blast_canary.{canary_should_sample_action}
+import dev_cache.feature_gate.{DEV_CANARY_DEFAULT_SAMPLE_BPS}
+import dev_cache.link_action_input.{
+    LinkActionInput, link_action_key, CachedLinkOutputManifest, DELIVERY_BINARY_ONLY, r27_can_satisfy_delivery,
+}
+import host_project_build
+import host_driver_tools
+import host_platform_services
+import std.bytes.{Bytes}
+import std.collections.{Vec, HashSet, HashMap}
+import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex_bytes_buf}
+import std.workspace.{ManifestEntry}
+import std.json.{JsonBuilder}
+import std.text.{starts_with, ends_with, contains, replace_all, split_vec, find_byte_offset, to_lower}
+
+import host_artifact_cache_store
+
+// LLD reports selected linker inputs, including libraries pulled in by the
+// SDK and linker scripts. Mach-O also reports failed lookup candidates.
+struct HacLinkDependencies { files: Vec[String], missing: Vec[String], }
+// Accept ordinary Windows response arguments, including quoted paths. Leave
+// nested files and escapes that require LLD's full tokenizer to the linker.
+fn hac_windows_response(text: String, args: Vec[String]) -> Result[void, String] {
+    let mut token = ""
+    let mut quoted = false
+    let mut start = 0
+    let mut i = 0
+    while i <= text.len {
+        let byte = if i == text.len { 10 } else { build_text_at(text, i) }
+        if byte == 34 {
+            if (i > 0 && build_text_at(text, i - 1) == 92) ||
+                (i + 1 < text.len && build_text_at(text, i + 1) == 34) {
+                return Err("escaped COFF response argument")
+            }
+            quoted = !quoted
+            token = token + str_slice(text, start, i)
+            start = i + 1
+        } else if !quoted && (byte == 32 || byte == 9 || byte == 10 || byte == 13) {
+            let arg = token + str_slice(text, start, i)
+            if starts_with(arg, "@") { return Err("nested COFF response file") }
+            if arg != "" { args.push(arg) }
+            token = ""
+            start = i + 1
+        } else if byte < 32 && byte != 9 && byte != 10 && byte != 13 {
+            return Err("invalid COFF response byte")
+        }
+        i += 1
+    }
+    if quoted { return Err("unterminated COFF response argument") }
+    return Ok(void)
+}
+fn hac_windows_link_path(path: String) -> String {
+    return to_lower(hac_normalize_cache_path(path))
+}
+fn hac_windows_link_file(arg: String) -> bool {
+    return (has_drive_root(arg) || path_basename(arg) == arg) &&
+        !starts_with(arg, "-") && !starts_with(arg, "@") &&
+        (ends_with(arg, ".lib") || ends_with(arg, ".a") || ends_with(arg, ".obj") || ends_with(arg, ".o"))
+}
+fn hac_windows_link_roots(args: Vec[String], lib: String, roots: Vec[String]) -> Result[void, String] {
+    let cwd = hac_normalize_cache_path(hfc_canonical("."))
+    if !has_drive_root(cwd) { return Err("cannot fingerprint COFF working directory") }
+    roots.push(cwd)
+    for arg in args {
+        if starts_with(to_lower(arg), "/libpath:") {
+            let dir = str_slice(arg, 9, arg.len)
+            if !has_drive_root(dir) { return Err("relative COFF library search path") }
+            roots.push(hac_normalize_cache_path(dir))
+        }
+    }
+    let search = split_vec(lib, ";")
+    defer search.destroy()
+    for dir in search {
+        if dir == "" { continue }
+        if !has_drive_root(dir) { return Err("relative LIB search path") }
+        let path = hac_normalize_cache_path(dir)
+        if !hfc_strings_have(roots, path) { roots.push(path) }
+    }
+    return Ok(void)
+}
+fn hac_windows_link_candidates(path: String, args: Vec[String], roots: Vec[String],
+                               missing: Vec[String]) -> Result[void, String] {
+    let selected = hac_windows_link_path(path)
+    for arg in args {
+        if has_drive_root(arg) && hac_windows_link_path(arg) == selected { return Ok(void) }
+    }
+    let mut found = false
+    let mut i = 0
+    while i < roots.len() {
+        let root = path_join(roots.index_get(i), "")
+        if starts_with(selected, to_lower(root)) {
+            found = true
+            // The report contains a full path. Track every earlier candidate
+            // for the spelling that could have resolved through this root.
+            let relative = str_slice(path, root.len, path.len)
+            let mut j = 0
+            while j < i {
+                let candidate = path_join(roots.index_get(j), relative)
+                if hac_windows_link_path(candidate) != selected && !hfc_strings_have(missing, candidate) {
+                    if hfc_canonical(candidate) != "" { return Err("ambiguous COFF library search") }
+                    missing.push(candidate)
+                }
+                j += 1
+            }
+        }
+        i += 1
+    }
+    if !found { return Err("COFF dependency has an implicit search path") }
+    return Ok(void)
+}
+fn hac_link_report(path: String, os: String, deps: HacLinkDependencies) -> Result[void, String] {
+    if os == "windows" {
+        let lines = split_vec(try hfc_read_text(path, HAC_INDEX_LIMIT), "\n")
+        defer lines.destroy()
+        for line in lines {
+            let end = if ends_with(line, "\r") { line.len - 1 } else { line.len }
+            if end == 0 { continue }
+            if end < 3 || build_text_at(line, 0) != 34 || build_text_at(line, end - 1) != 34 {
+                return Err("invalid COFF dependency report line")
+            }
+            let start = if starts_with(line, "\"/defaultlib:") { 13 } else { 1 }
+            let file = str_slice(line, start, end - 1)
+            if !has_drive_root(file) || !hac_windows_link_file(to_lower(file)) || contains(file, "\"") {
+                return Err("invalid COFF dependency path")
+            }
+            deps.files.push(hac_normalize_cache_path(file))
+        }
+    } else if os == "linux" {
+        // The first make rule carries the dependencies. Later rules are
+        // empty targets for those same paths.
+        let text = replace_all(try hfc_read_text(path, HAC_INDEX_LIMIT), "\\\n", "")
+        let line = find_byte_offset(text, "\n", 0) ?? text.len
+        let separator = find_byte_offset(text, ":", 0) ?? { return Err("missing ELF dependency target") }
+        if separator >= line { return Err("missing ELF dependency target") }
+        let body = str_slice(text, separator + 1, line)
+        let words = split_vec(replace_all(body, "\t", " "), " ")
+        defer words.destroy()
+        for word in words {
+            if word == "" { continue }
+            if contains(word, "\\") || contains(word, "$") || contains(word, "#") || contains(word, ":") {
+                return Err("escaped ELF linker dependency")
+            }
+            deps.files.push(word)
+        }
+    } else {
+        let bytes = try hfc_read_bytes(path, HAC_INDEX_LIMIT)
+        defer bytes.destroy()
+        let mut offset = 0
+        while offset < bytes.len() {
+            let opcode = bytes.at(offset) ?? 0xff
+            let start = offset + 1
+            offset = bytes.index_of_byte(0, start) ?? { return Err("truncated Mach-O dependency report") }
+            if opcode == 0x10 || opcode == 0x11 {
+                let name = bytes.slice(start, offset) catch { return Err("invalid Mach-O dependency path") }
+                defer name.destroy()
+                let text = name.to_str() catch { return Err("invalid Mach-O dependency path") }
+                if opcode == 0x10 { deps.files.push(text) } else { deps.missing.push(text) }
+            } else if opcode != 0 && opcode != 0x40 { return Err("unknown Mach-O dependency opcode") }
+            offset += 1
+        }
+    }
+    return Ok(void)
+}
+fn hac_link_seed(action: LilLinkAction, os: String, compiler: String, objects: Vec[String],
+                 flags: Vec[String], content_key: bool) -> Result[String, String] {
+    flags.push(path_basename(action.output))
+    flags.push(os)
+    flags.push(hfc_canonical("."))
+    if os == "windows" {
+        for name in ["LINK", "_LINK_", "LLD_REPRODUCE"] {
+            if unsafe { keel_env_get(name) } != "" { return Err("opaque COFF linker environment") }
+        }
+        flags.push(unsafe { keel_env_get("LIB") })
+    }
+    if content_key {
+        for object in action.objects {
+            let file = if os == "windows" { replace_all(object, "\\", "/") } else { object }
+            let digest = hac_file_digest(file, false)
+            if digest == "" { return Err("cannot fingerprint link object") }
+            objects.push(digest)
+        }
+    }
+    let mut sdk = ""
+    let mut reproducible = false
+    let mut i = 0
+    while i < action.args.len() {
+        let arg = action.args.index_get(i)
+        if hfc_strings_have(action.objects, arg) {
+            // Mach-O line tables may embed the absolute paths of input
+            // objects. Keep their spelling in the key for debug links.
+            flags.push(if os == "macos" && action.opt_level == 0 && !action.discard_object_paths {
+                hfc_canonical(arg)
+            } else { "<object>" })
+        } else if os == "windows" {
+            let option = to_lower(arg)
+            if option == "/brepro" { reproducible = true }
+            if option != "/brepro" && option != "/opt:ref" && option != "/opt:icf" && option != "/subsystem:console" &&
+                !starts_with(option, "/libpath:") && !hac_windows_link_file(option) {
+                return Err("COFF linker argument has opaque inputs or outputs")
+            }
+            flags.push(arg)
+        } else if arg == "-syslibroot" || arg == "-rpath" || arg == "-dynamic-linker" || arg == "-z" {
+            i += 1
+            let value = action.args.get(i) ?? { return Err("missing linker flag value") }
+            if starts_with(value, "@") { return Err("open linker response input") }
+            flags.push(arg)
+            flags.push(value)
+            if arg == "-syslibroot" { sdk = value }
+            if arg == "-dynamic-linker" {
+                let digest = hac_file_digest(hfc_canonical(value), false)
+                if digest == "" { return Err("cannot fingerprint dynamic loader") }
+                flags.push(digest)
+                hno_discover_path(value)
+            }
+        } else if os == "linux" && starts_with(arg, "-L") {
+            let directory = str_slice(arg, 2, arg.len)
+            let stamp = unsafe { keel_rt_host_file_stamp(directory) }
+            if stamp <= 0 { return Err("cannot fingerprint library search directory") }
+            flags.push(arg)
+            flags.push(f"{stamp}")
+            hno_discover_search(directory)
+        } else if arg == "-lSystem" || arg == "-dead_strip" || arg == "-no_deduplicate" || arg == "-pie" || arg == "--eh-frame-hdr" ||
+                    arg == "-static" || arg == "-Bstatic" || arg == "--no-dynamic-linker" ||
+                    arg == "--gc-sections" || arg == "--build-id" || arg == "-lgcc" || arg == "-ldl" ||
+                    arg == "-lm" || arg == "-lc" || starts_with(arg, "--rpath=") {
+            flags.push(arg)
+        } else if !starts_with(arg, "-") && !starts_with(arg, "@") &&
+                    (ends_with(arg, ".o") || ends_with(arg, ".a")) && hfc_is_file(arg) {
+            flags.push(arg)
+        } else {
+            return Err("linker argument has opaque inputs or outputs")
+        }
+        i += 1
+    }
+    if os == "windows" && !reproducible { return Err("COFF link requires /Brepro") }
+    if os == "macos" {
+        if sdk == "" { return Err("native link has no SDK root") }
+        // Include alternative libSystem candidates even if a successful
+        // search stopped before reporting all of them.
+        for dir in [sdk + "/usr/local/lib", sdk + "/usr/lib", "/usr/local/lib", "/usr/lib"] {
+            for ext in [".tbd", ".dylib", ".a", ".so"] {
+                let path = dir + "/libSystem" + ext
+                hno_discover_path(path)
+                let resolved = hfc_canonical(path)
+                if resolved == "" { flags.push("") }
+                else if content_key { flags.push(hac_file_digest(resolved, false)) }
+                else { flags.push(mhp_stamp(try hca_file_stamp(resolved))) }
+            }
+        }
+    }
+    let libraries = Vec[String].new()
+    defer libraries.destroy()
+    return Ok(link_action_key(LinkActionInput { target: action.target, opt_level: action.opt_level,
+        toolchain: compiler, objects: objects, libraries: libraries, flags: flags }))
+}
+fn hac_link_dependency_digest(path: String, size: i64, os: String) -> Result[String, String] {
+    let bytes = try hfc_read_stamped_bytes(path, size, HAC_ARTIFACT_LIMIT)
+    defer bytes.destroy()
+    if bytes.len() >= 8 {
+        let prefix = bytes.slice(0, 8) catch { return Err("cannot identify linker dependency") }
+        defer prefix.destroy()
+        let magic = prefix.to_str() catch { "" }
+        // A dependency report can list a thin archive without its members.
+        if magic == "!<thin>\n" { return Err("thin archive has unreported link inputs") }
+    }
+    if os == "linux" && ends_with(path, ".so") && bytes.at(0) != Some(0x7f) {
+        let script = bytes.to_str() catch { return Err("unrecognized ELF link dependency") }
+        if contains(script, "SEARCH_DIR") { return Err("linker script adds untracked search directories") }
+    }
+    return Ok(if os == "windows" { "sha256:" + hca_sha256(bytes) } else { blake3_hex_bytes_buf(bytes) })
+}
+fn hac_closed_link_key(action: LilLinkAction, compiler: String, objects: Vec[String], flags: Vec[String],
+                       deps: HacLinkDependencies, started: i64) -> Result[String, String] {
+    if deps.files.len() == 0 { return Err("empty linker dependency report") }
+    let libraries = Vec[String].new()
+    defer libraries.destroy()
+    let os = host_os()
+    for path in deps.missing {
+        if hfc_canonical(path) != "" { return Err("linker search has a new candidate") }
+    }
+    for path in deps.files {
+        let resolved = hfc_canonical(path)
+        let before = try hca_file_stamp(resolved)
+        if started > 0 && (before.mtime_ns >= started || before.ctime_ns >= started) {
+            return Err("link input changed while linking")
+        }
+        let digest = try hac_link_dependency_digest(resolved, before.size, os)
+        if digest == "" || !input_stamp_equal(before, try hca_file_stamp(resolved)) {
+            return Err("cannot verify link dependency " + path)
+        }
+        libraries.push(f"{path.len}:{path}{digest}")
+    }
+    return Ok(link_action_key(LinkActionInput { target: action.target, opt_level: action.opt_level,
+        toolchain: compiler, objects: objects, libraries: libraries, flags: flags }))
+}
+fn hac_read_mirror_link(digest: String, record: String) -> Option[Bytes] {
+    let root = unsafe { keel_env_get("KOVA_CAS_MIRROR") }
+    if root == "" { return None }
+    let size = hac_uint(record, "binary_size") ?? 0
+    let recompute_ms = hac_uint(record, "link_wall_ms") ?? 0
+    if size == 0 || size > builtin.bitcast[u64](HAC_ARTIFACT_LIMIT) || recompute_ms == 0 { return None }
+    let namespace = r28_mirror_namespace(unsafe { keel_env_get("KOVA_CAS_MIRROR_DOMAIN") }) ?? { return None }
+    let rtt = build_cli_uint(unsafe { keel_env_get("KOVA_CAS_MIRROR_RTT_MS") }) ?? 1
+    let bandwidth = build_cli_uint(unsafe { keel_env_get("KOVA_CAS_MIRROR_MBPS") }) ?? 1000
+    if !r23_read_range_or_recompute(size, rtt, bandwidth, recompute_ms) { return None }
+    let fs = BuildCacheFs.open(root) catch { return None }
+    defer fs.destroy()
+    let index = fs.read_to_string(namespace + "/" + build_cache_path("ranges", digest), 256) catch { return None }
+    let fields = split_vec(trim(index), "\t")
+    defer fields.destroy()
+    if fields.len() != 4 { return None }
+    let bundle = fields.index_get(0)
+    let total = build_cli_uint(fields.index_get(1)) ?? { return None }
+    let offset = build_cli_uint(fields.index_get(2)) ?? { return None }
+    let length = build_cli_uint(fields.index_get(3)) ?? { return None }
+    if !build_digest_valid(bundle) || length != size || total > 9223372036854775807 || offset > total { return None }
+    let slice = BundleMemberSlice { bundle_total_bytes: builtin.bitcast[i64](total),
+        offset_bytes: builtin.bitcast[i64](offset), length_bytes: builtin.bitcast[i64](length),
+        block_wire_bytes: index.len + builtin.bitcast[i64](length) }
+    if !r24_validate_member_slice(slice) || !r24_within_amplification_cap_4x(slice.length_bytes, slice.block_wire_bytes) { return None }
+    let bytes = fs.read_range(namespace + "/bundles/" + bundle + ".pack", offset, slice.length_bytes) catch { return None }
+    if build_blake3_bytes(bytes) != digest { bytes.destroy(); return None }
+    hfc_debug("range mirror link artifact hit")
+    return Some(bytes)
+}
+fn hac_restore_link(cache: BuildCas, digest: String, output: String, record: String) -> Result[void, String] {
+    let local = try build_cas_get(cache, digest)
+    let bytes = local ?? { hac_read_mirror_link(digest, record) ?? { return Err("missing linked executable") } }
+    defer bytes.destroy()
+    let manifest = CachedLinkOutputManifest { has_unsigned_binary: !bytes.is_empty(),
+        has_debug_sidecar: false, contains_traversal_or_symlink_escape: false }
+    if !r27_can_satisfy_delivery(manifest, DELIVERY_BINARY_ONLY) { return Err("incomplete cached link output") }
+    if hac_file_digest(output, false) == digest && unsafe { keel_rt_host_executable_access(output) } == 0 {
+        return Ok(void)
+    }
+
+    return hac_deliver_link(output, bytes, false)
+}
+fn hac_deliver_link(output: String, bytes: Bytes, missing: bool) -> Result[void, String] {
+    let parent = path_dirname(output)
+    let fs = try BuildCacheFs.open(parent)
+    defer fs.destroy()
+    let stage = try fs.temp_dir()
+    let file = path_join(stage, if host_os() == "windows" { "program.exe" } else { "program" })
+    defer {
+        fs.remove(file) catch {}
+        let _removed = unsafe { keel_remove_dir(path_join(parent, stage)) }
+    }
+    try fs.write_bytes_atomic(file, bytes)
+    try hpb_copy_mode(unsafe { keel_rt_host_executable() }, path_join(parent, file))
+    if missing { return hac_restore_missing(fs, file, output) }
+    if unsafe { keel_fs_os_rename(fs.handle, file, path_basename(output)) } != 0 {
+        return Err("cannot deliver cached executable")
+    }
+    return Ok(void)
+}
+@cfg(target_os: "macos")
+fn hac_restore_missing(fs: BuildCacheFs, file: String, output: String) -> Result[void, String] {
+    if unsafe { link(path_join(path_dirname(output), file), output) } != 0 {
+        return Err("cannot restore missing executable")
+    }
+    return Ok(void)
+}
+@cfg(target_os: "linux")
+fn hac_restore_missing(fs: BuildCacheFs, file: String, output: String) -> Result[void, String] {
+    if unsafe { link(path_join(path_dirname(output), file), output) } != 0 {
+        return Err("cannot restore missing executable")
+    }
+    return Ok(void)
+}
+@cfg(target_os: "windows")
+fn hac_restore_missing(fs: BuildCacheFs, file: String, output: String) -> Result[void, String] {
+    if hfc_canonical(output) != "" { return Err("output appeared during restore") }
+    if unsafe { keel_fs_os_rename(fs.handle, file, path_basename(output)) } != 0 {
+        return Err("cannot restore missing executable")
+    }
+    return Ok(void)
+}
+fn hno_record_link(action: LilLinkAction, deps: HacLinkDependencies, blob: String) -> Result[void, String] {
+    let Some(capture) = context.get(HNO_CAPTURE) else { return Ok(void) }
+    let project = capture.project.get(0) ?? { return Ok(void) }
+    if project == 0 || !capture.link.is_empty() || capture.dirs.is_empty() {
+        return Err("build did not produce one closed action")
+    }
+    let p = hpb_get(project)
+    let roots = Vec[String].new()
+    let loaded = Vec[ManifestEntry].new()
+    defer roots.destroy()
+    defer loaded.destroy()
+    hpb_loaded_roots(p, roots, loaded)
+    for root in roots {
+        try hno_plain_package(capture, root)
+        for name in ["mod.kova", "keel.mod", "keel.lock"] { try hno_track_path(capture, path_join(root, name)) }
+    }
+    for file in p.loaded {
+        if !capture.files.contains(file) { return Err("source outside discovered inputs " + file) }
+    }
+    for path in deps.files { try hno_track_path(capture, path) }
+    for path in deps.missing {
+        try hno_track_alias(capture, hpb_absolute(capture.cwd, path), "")
+    }
+    let path = capture.output.index_get(0)
+    if hfc_canonical(action.output) != path || unsafe { keel_rt_host_executable_access(path) } != 0 {
+        return Err("linked output is not the selected executable")
+    }
+    // A single unoptimized native link can keep an object beside the
+    // executable. Its debug map must still point to the same bytes on a hit.
+    let debug_object = path + ".o"
+    for object in action.objects {
+        if hpb_weak_path(hpb_absolute(capture.cwd, object)) == debug_object {
+            let _ = capture.files.insert(debug_object, try hca_file_stamp(debug_object))
+        }
+    }
+    let stamp = try hca_file_stamp(path)
+    let bytes = try hfc_read_bytes(path, HAC_ARTIFACT_LIMIT)
+    defer bytes.destroy()
+    if bytes.len() != stamp.size || build_blake3_bytes(bytes) != blob ||
+        !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+        return Err("output changed after linking")
+    }
+    capture.link.push(HnoLink {
+        output: HnoFile { path: path, stamp: stamp, sha256: sha256_hex_bytes_buf(bytes) }, blob: blob,
+    })
+    return Ok(void)
+}
+fn hac_try_link_hit(cache: BuildCas, record: String, action: LilLinkAction, compiler: String,
+                    objects: Vec[String], flags: Vec[String]) -> Result[void, String] {
+    let files = try hfc_json_strings(build_json_raw(record, "files"))
+    defer files.destroy()
+    let missing = try hfc_json_strings(build_json_raw(record, "missing"))
+    defer missing.destroy()
+    let deps = HacLinkDependencies { files: files, missing: missing }
+    let key = try hac_closed_link_key(action, compiler, objects, flags, deps, 0)
+    if key != build_json_text(record, "key") { return Err("link input cache miss") }
+    let blob = build_json_text(record, "binary")
+    try hac_restore_link(cache, blob, action.output, record)
+    hno_record_link(action, deps, blob) catch error { hfc_debug("no-op cache skipped: " + error) }
+    return Ok(void)
+}
+fn hac_store_link(cache: BuildCas, slot: String, key: String, action: LilLinkAction, elapsed_ms: i64,
+                  deps: HacLinkDependencies) -> Result[void, String] {
+    let bytes = try hfc_read_bytes(action.output, HAC_ARTIFACT_LIMIT)
+    defer bytes.destroy()
+    if bytes.is_empty() { return Err("empty link output") }
+    let digest = try build_cas_put(cache, bytes)
+    let mut writer = JsonBuilder.create()
+    defer writer.close()
+    writer.begin_object()
+    writer.field_str("key", key)
+    writer.field_str("binary", digest)
+    writer.field_i64("binary_size", bytes.len())
+    writer.field_i64("link_wall_ms", elapsed_ms)
+    hfc_json_write_strings(writer, "files", deps.files)
+    hfc_json_write_strings(writer, "missing", deps.missing)
+    writer.end_object()
+    try cache.fs.mkdir_all(path_dirname(slot))
+    try cache.fs.write_atomic(slot, writer.finish())
+    hno_record_link(action, deps, digest) catch error { hfc_debug("no-op cache skipped: " + error) }
+    return Ok(void)
+}
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn hac_hotpatch_dependencies(deps: HacLinkDependencies, started: i64) -> Result[String, String] {
+    if deps.files.is_empty() { return Err("empty hotpatch link dependencies") }
+    let mut key = Buf.new()
+    defer key.close()
+    for path in deps.missing {
+        if hfc_canonical(path) != "" { return Err("new Mach-O linker input") }
+    }
+    for path in deps.files {
+        let stamp = try hca_file_stamp(hfc_canonical(path))
+        if stamp.ctime_ns <= 0 || (started != 0 && (stamp.ctime_ns >= started || stamp.mtime_ns >= started)) {
+            return Err("Mach-O link dependency changed")
+        }
+        hca_std_stamp(key, path, stamp)
+    }
+    return Ok(blake3_hex(key.finish()))
+}
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn hac_hotpatch_store(cache: BuildCas, slot: String, plan: String, output: String, current: Bytes,
+    deps: HacLinkDependencies, dependency_key: String) -> Result[void, String] {
+    let stamp = try hca_file_stamp(output)
+    let object = try build_cas_put(cache, current)
+    let mut writer = JsonBuilder.create()
+    defer writer.close()
+    writer.begin_object()
+    writer.field_str("plan", plan)
+    writer.field_str("output", mhp_stamp(stamp))
+    writer.field_str("object", object)
+    writer.field_str("dependencies", dependency_key)
+    hfc_json_write_strings(writer, "files", deps.files)
+    hfc_json_write_strings(writer, "missing", deps.missing)
+    writer.end_object()
+    try cache.fs.mkdir_all(path_dirname(slot))
+    return cache.fs.write_atomic(slot, writer.finish())
+}
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn hac_hotpatch_try(cache: BuildCas, slot: String, plan: String, output: String,
+    current: Bytes) -> Result[MhpResult, i64] {
+    let previous = cache.fs.read_to_string(slot, HAC_INDEX_LIMIT) catch { return Err(MHP_GEOMETRY) }
+    if build_json_text(previous, "plan") != plan { return Err(MHP_GEOMETRY) }
+    let files = hfc_json_strings(build_json_raw(previous, "files")) catch { return Err(MHP_GEOMETRY) }
+    defer files.destroy()
+    let missing = hfc_json_strings(build_json_raw(previous, "missing")) catch { return Err(MHP_GEOMETRY) }
+    defer missing.destroy()
+    let deps = HacLinkDependencies { files: files, missing: missing }
+    let key = hac_hotpatch_dependencies(deps, 0) catch { return Err(MHP_GEOMETRY) }
+    if key != build_json_text(previous, "dependencies") { return Err(MHP_GEOMETRY) }
+    let saved = build_cas_get(cache, build_json_text(previous, "object")) catch { return Err(MHP_GEOMETRY) }
+    let Some(old) = saved else { return Err(MHP_GEOMETRY) }
+    defer old.destroy()
+    let result = try mhp_update(output, build_json_text(previous, "output"), old, current)
+    if result.pages != 0 { hac_hotpatch_store(cache, slot, plan, output, current, deps, key) catch {} }
+    return Ok(result)
+}
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String]) -> Result[void, String] {
+    let started = unsafe { keel_monotonic_now_ns() }
+    let absolute = hps_absolute(action.output)
+    let parent = hfc_canonical(path_dirname(absolute))
+    if parent == "" || action.objects.len() != 1 { return link(action.args) }
+    let output = path_join(parent, path_basename(absolute))
+    let compiler = hca_file_stamp(hfc_canonical(unsafe { keel_rt_host_executable() })) catch { return link(action.args) }
+    let objects = Vec[String].new()
+    let flags = Vec[String].new()
+    defer objects.destroy()
+    defer flags.destroy()
+    let plan = hac_link_seed(action, "macos", mhp_stamp(compiler), objects, flags, false) catch {
+        return link(action.args)
+    }
+    let cache = build_cas_open(hac_global_cache_root(action.global_cache_dir)) catch { return link(action.args) }
+    defer build_cas_close(cache)
+    let slot = build_cache_path("macho-hotpatch-v1", mhp_output_key(output))
+    let object = action.objects.index_get(0)
+    let stamp = hca_file_stamp(object) catch { return link(action.args) }
+    let current = hfc_read_stamped_bytes(object, stamp.size, HAC_ARTIFACT_LIMIT) catch { return link(action.args) }
+    defer current.destroy()
+    let result = hac_hotpatch_try(cache, slot, plan, output, current) catch reason {
+        let start_link = unsafe { keel_monotonic_now_ns() }
+        try hac_hotpatch_relink(cache, slot, plan, output, action, link, current)
+        let ended = unsafe { keel_monotonic_now_ns() }
+        let _ = stage1_stderr(f"[hotpatch] full-relink reason={reason} elapsed_us={(ended - started) / 1000} link_us={(ended - start_link) / 1000}\n")
+        return Ok(void)
+    }
+    let elapsed = (unsafe { keel_monotonic_now_ns() } - started) / 1000
+    let _ = stage1_stderr(f"[hotpatch] incremental pages={result.pages}/{result.slots} page_size={1 << result.page_shift} elapsed_us={elapsed}\n")
+    return Ok(void)
+}
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn hac_hotpatch_relink(cache: BuildCas, slot: String, plan: String, output: String, action: LilLinkAction,
+    link: fn(Vec[String]) -> Result[void, String], current: Bytes) -> Result[void, String] {
+    let scratch = unsafe { keel_make_temp_dir("keel-hotpatch-") }
+    if scratch == "" { return link(action.args) }
+    let report = path_join(scratch, "deps")
+    defer {
+        let _ = unsafe { keel_remove_file(report) }
+        let _ = unsafe { keel_remove_dir(scratch) }
+    }
+    let Some(args) = action.args.try_clone_owned() else { return link(action.args) }
+    defer args.destroy()
+    args.push("-dependency_info")
+    args.push(report)
+    let started = unsafe { keel_wall_now_ns() }
+    try link(args)
+
+    let reported = Vec[String].new()
+    let files = Vec[String].new()
+    let missing = Vec[String].new()
+    defer reported.destroy()
+    defer files.destroy()
+    defer missing.destroy()
+    hac_link_report(report, "macos", HacLinkDependencies { files: reported, missing: missing }) catch { return Ok(void) }
+    let object = hfc_canonical(action.objects.index_get(0))
+    for path in reported {
+        let resolved = hfc_canonical(path)
+        if resolved == object { continue }
+        // ld64 reports the parent archive and its object member label.
+        if resolved == "" && ends_with(path, ".o") && path_basename(path) == path &&
+            !hfc_strings_have(action.args, path) { continue }
+        files.push(path)
+    }
+    let deps = HacLinkDependencies { files: files, missing: missing }
+    let key = hac_hotpatch_dependencies(deps, started) catch { return Ok(void) }
+    hac_hotpatch_store(cache, slot, plan, output, current, deps, key) catch {}
+    return Ok(void)
+}
+@cfg(target_os: "macos", target_arch: "x86_64")
+fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String]) -> Result[void, String] {
+    return link(action.args)
+}
+@cfg(target_os: "linux")
+fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String]) -> Result[void, String] {
+    return link(action.args)
+}
+@cfg(target_os: "windows")
+fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String]) -> Result[void, String] {
+    return link(action.args)
+}
+pub fn hac_cached_link(request: LilLinkAction, link: fn(Vec[String]) -> Result[void, String]) -> Result[void, String] {
+    if request.macho_hotpatch { return hac_macho_hotpatch(request, link) }
+    if context.get(HFC_SCOPE).is_none() { return link(request.args) }
+    let os = host_os()
+    let cgu_mode = unsafe { keel_env_get("KEEL_CGU_CACHE") }
+    if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) ||
+        (os != "macos" && os != "linux" && os != "windows") ||
+        cgu_mode == "0" || cgu_mode == "false" || cgu_mode == "off" || unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" {
+        return link(request.args)
+    }
+    let windows_args = Vec[String].new()
+    let roots = Vec[String].new()
+    defer windows_args.destroy()
+    defer roots.destroy()
+    let mut action = request
+    if os == "windows" {
+        for arg in request.args {
+            if starts_with(arg, "@") {
+                let path = replace_all(str_slice(arg, 1, arg.len), "\\", "/")
+                let text = hfc_read_text(path, HAC_INDEX_LIMIT) catch { return link(request.args) }
+                hac_windows_response(text, windows_args) catch { return link(request.args) }
+            } else { windows_args.push(arg) }
+        }
+        hac_windows_link_roots(windows_args, unsafe { keel_env_get("LIB") }, roots) catch { return link(request.args) }
+        action.args = windows_args
+        action.output = replace_all(request.output, "\\", "/")
+    }
+    let compiler = hfc_cached_compiler_digest() catch { return link(action.args) }
+    let objects = Vec[String].new()
+    let flags = Vec[String].new()
+    defer objects.destroy()
+    defer flags.destroy()
+    let seed = hac_link_seed(action, os, compiler, objects, flags, true) catch { return link(request.args) }
+    let override = if action.global_cache_dir != "" { action.global_cache_dir } else { context.get(LIL_CACHE_OVERRIDE) ?? "" }
+    let cache = build_cas_open(hac_global_cache_root(override)) catch { return link(action.args) }
+    defer build_cas_close(cache)
+    let slot = build_cache_path("link-actions-v2", seed)
+    let old = cache.fs.read_to_string(slot, HAC_INDEX_LIMIT) catch { "" }
+    if old != "" {
+        if let Ok(_) = hac_try_link_hit(cache, old, action, compiler, objects, flags) {
+            if unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") } == "1" {
+                unsafe { keel_eprintln("[link-cache] closed link action hit") }
+            }
+            return Ok(void)
+        }
+    }
+
+    let scratch = unsafe { keel_make_temp_dir("keel-link-deps-") }
+    if scratch == "" { return link(action.args) }
+    let report = path_join(scratch, "deps")
+    defer {
+        let _file = unsafe { keel_remove_file(report) }
+        let _dir = unsafe { keel_remove_dir(scratch) }
+    }
+    let Some(args) = action.args.try_clone_owned() else { return link(action.args) }
+    defer args.destroy()
+    if os == "macos" { args.push("-dependency_info"); args.push(report) }
+    else if os == "windows" { args.push("/linkreprofullpathrsp:" + report) }
+    else { args.push("--dependency-file=" + report) }
+    let now = unsafe { keel_wall_now_ns() }
+    // Windows file stamps are FILETIME ticks since 1601.
+    let started = if os == "windows" && now > 0 { now / 100 + 116444736000000000 } else { now }
+    let linked_at = unsafe { keel_monotonic_now_ns() }
+    link(args) catch { return link(action.args) }
+    let link_wall_ms = ((unsafe { keel_monotonic_now_ns() }) - linked_at) / 1000000 + 1
+
+    let reported = Vec[String].new()
+    let files = Vec[String].new()
+    let missing = Vec[String].new()
+    defer reported.destroy()
+    defer files.destroy()
+    defer missing.destroy()
+    hac_link_report(report, os, HacLinkDependencies { files: reported, missing: missing }) catch { return Ok(void) }
+    if reported.len() == 0 { return Ok(void) }
+    let windows_objects = HashSet[String].create()
+    defer windows_objects.destroy()
+    if os == "windows" {
+        for object in action.objects {
+            let resolved = hfc_canonical(object)
+            if resolved == "" { return Ok(void) }
+            let _ = windows_objects.insert(hac_windows_link_path(resolved))
+        }
+    }
+    for path in reported {
+        if hfc_strings_have(action.objects, path) { continue }
+        if os == "windows" {
+            if windows_objects.contains(hac_windows_link_path(hfc_canonical(path))) { continue }
+            hac_windows_link_candidates(path, action.args, roots, missing) catch { return Ok(void) }
+        }
+        // Mach-O lists bare member labels for regular archives as well
+        // as the archive itself. A directly supplied object is an argument.
+        if os == "macos" && ends_with(path, ".o") && path_basename(path) == path &&
+            !hfc_strings_have(action.args, path) && hfc_canonical(path) == "" { continue }
+        files.push(path)
+    }
+    let deps = HacLinkDependencies { files: files, missing: missing }
+    objects.clear()
+    flags.clear()
+    let current = hac_link_seed(action, os, compiler, objects, flags, true) catch { return Ok(void) }
+    if current != seed { return Ok(void) }
+    let key = hac_closed_link_key(action, compiler, objects, flags, deps, started) catch { return Ok(void) }
+    hac_store_link(cache, slot, key, action, link_wall_ms, deps) catch {}
+    return Ok(void)
+}

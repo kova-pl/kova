@@ -1,0 +1,963 @@
+package keelc_stage1
+
+import opt.generic_gec.{GenericExactEntry, gec_exact_instance}
+import llvm_kir_parse.{lkp_hash_shard}
+
+import host_frontend_cache
+
+import runtime_abi
+import fmt_rules
+import state
+import annotations
+import annotation_effects
+import aggregates
+import generics
+import scalar_literals
+import value_equality
+import move_flow
+import hir_frontend
+import hir_kir
+import evacuation
+import patterns
+import templates
+import comptime_vm
+import target_layout
+import annotation_recipes
+import native_cleanup
+import native_evidence
+import native_isolate
+import native_select
+import native_spawn
+import native_channel
+import const_generics
+import dyn_traits
+import std.collections.{HashMap, HashSet, Vec}
+
+import parser_migration
+import parser_modal_context
+import parser_imports
+import parser_meta_ct
+import parser_types_sigs
+
+import parser_runtime_support
+import parser_decl_helpers
+
+// Expression, operator, try/error and control-flow lowering helpers.
+
+fn coerce_operand(st: CompilerState, list: i64, index: i64, pos: i64, expected: i64, name: String) {
+    let values: i64 = ivec_get(list, 0)
+    let types: i64 = ivec_get(list, 2)
+    set_last_ty(st, ivec_get(types, index))
+    let site: String = "argument " + i64_text(index + 1) + " of `" + name + "`"
+    let original: String = svec_get(values, index)
+    let resolved: String = resolve_numeric(st, original, expected)
+    let value: String = coerce_value(st, pos, expected, resolved, site)
+    if !str_eq(value, original) {
+        svec_set(values, index, value)
+        ivec_set(types, index, get_last_ty(st))
+    }
+}
+
+fn emit_operand_preludes(st: CompilerState, list: i64, first: i64) {
+    let exprs: i64 = ivec_get(list, 0)
+    let preludes: i64 = ivec_get(list, 1)
+    let types: i64 = ivec_get(list, 2)
+    let mut last: i64 = svec_len(preludes) - 1
+    while last >= 0 && str_eq(svec_get(preludes, operand_index(last, first)), "") {
+        last -= 1
+    }
+    let mut i: i64 = 0
+    while i <= last {
+        let index: i64 = operand_index(i, first)
+        emit_statements(st, svec_get(preludes, index))
+        if i < last && ivec_get(types, index) >= 0 && ivec_get(ivec_get(list, 3), index) == 0 {
+            svec_set(exprs, index, temporary_value(st, ivec_get(types, index), svec_get(exprs, index)))
+        }
+        i += 1
+    }
+}
+
+fn finish_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, places: i64) -> String {
+    coerce_operand(st, operands, 1, pos, 0, "slice range")
+    coerce_operand(st, operands, 2, pos, 0, "slice range")
+    if places != 0 {
+        report_error_at(st, pos, "E0203", "cannot assign to a slice range")
+    }
+    let kind: i64 = aggregate_kind(st, base_ty)
+    if kind == 20 {
+        // Keep the original array place even when the bounds need preludes.
+        let values: i64 = ivec_get(operands, 0)
+        let preludes: i64 = ivec_get(operands, 1)
+        let mut i: i64 = 1
+        while i < 3 {
+            let prelude: String = svec_get(preludes, i)
+            if !str_eq(prelude, "") {
+                svec_set(values, i, "(with_expr i64 (mem none) " + kir_block(prelude, svec_get(values, i)) + ")")
+            }
+            i += 1
+        }
+        let ty: i64 = slice_type(st, pos, type_component(st, base_ty, 0), false)
+        let value: String = temporary_value(st, ty, "(ARRAY_SUB " + svec_get(values, 0) + " " +
+            svec_get(values, 1) + " " + svec_get(values, 2) + ")")
+        remember_placement(st, value, read_state_cell(st.scope_depth))
+        set_last_ty(st, ty)
+        return value
+    }
+    let args: String = emit_arguments(st, operands)
+    if base_ty == 1 {
+        check_no_alloc(st, pos, "slice a String")
+        set_last_ty(st, 1)
+        return track_scoped_allocation(st, "(STRING_SUB" + args + ")")
+    }
+    if kind == 18 {
+        set_last_ty(st, base_ty)
+        return "(SLICE_RANGE" + args + ")"
+    }
+    report_error_at(st, pos, "E0202", "slicing requires an array, slice, or String")
+    set_last_ty(st, -1)
+    return "(void)"
+}
+
+fn parse_cast(st: CompilerState, value: String) -> String {
+    let pos: i64 = cur_pos(st)
+    let source: i64 = get_last_ty(st)
+    let target: i64 = parse_primary_type(st)
+    set_last_ty(st, target)
+    if source < 0 || target < 0 {
+        return value
+    }
+    if source != target && aggregate_kind(st, source) == 12 && has_decl_flag(function_effects(st, source), 8) {
+        report_error_at(st, pos, "E0224", "cannot remove the unsafe requirement from an extern C function value")
+        return value
+    }
+    if aggregate_kind(st, source) == 21 || aggregate_kind(st, target) == 21 {
+        if aggregate_kind(st, source) != 21 || aggregate_kind(st, target) != 21 {
+            report_error_at(st, pos, "E0202", "raw pointer casts require two raw pointer types")
+        } else if read_state_cell(st.unsafe_depth) == 0 {
+            report_error_at(st, pos, "E0223", "raw pointer cast requires an unsafe block")
+        }
+        return "(cast " + ty_to_kir(st, target) + " " + value + ")"
+    }
+    if source != target && (can_widen_result(st, target, source) || (aggregate_kind(st, target) == 6 && can_widen_error(st, target, source))) {
+        return "(with_expr " + ty_to_kir(st, target) + " none " + kir_block("", value) + ")"
+    }
+    let integral: bool = is_integer_type(source) || source == 16 || source == 2
+    if source != target && !(is_numeric_type(target) && (integral || is_float_type(source))) && !(target == 16 && integral) {
+        report_error_at(st, pos, "E0202", "unsupported cast from " + type_name(st, source) + " to " + type_name(st, target))
+        set_last_ty(st, -1)
+        return value
+    }
+    return "(cast " + ty_to_kir(st, target) + " " + value + ")"
+}
+
+fn numeric_range_condition(st: CompilerState, source: i64, target: i64, value: String) -> String {
+    let sw: i64 = integer_bit_width_for_target(source, configured_pointer_width(st))
+    let tw: i64 = integer_bit_width_for_target(target, configured_pointer_width(st))
+    if is_integer_type(source) && is_integer_type(target) {
+        let su: bool = is_unsigned_type(source)
+        let tu: bool = is_unsigned_type(target)
+        let mut lower: String = "(bool 1)"
+        let mut upper: String = "(bool 1)"
+        if !su && (tu || tw < sw) {
+            lower = "(bin >= " + value + " " + numeric_cast(st, source, integer_bound(st, target, true)) + ")"
+        }
+        if (su && !tu && tw <= sw) || (su == tu && tw < sw) || (!su && tu && tw < sw) {
+            upper = "(bin <= " + value + " " + numeric_cast(st, source, integer_bound(st, target, false)) + ")"
+        }
+        return "(bin && " + lower + " " + upper + ")"
+    }
+    if is_float_type(source) && is_integer_type(target) {
+        // Check in f64 so f32 bounds never round outwards. Match the existing
+        // KIR float cast's truncation toward zero, without evaluating it on failure.
+        let operand: String = numeric_cast(st, 4, value)
+        let exponent: i64 = tw - (if is_unsigned_type(target) { 0 } else { 1 })
+        let mut power: String = numeric_cast(st, 4, "(bin << (scalar u128 1) (scalar u128 " +
+            i64_text(if exponent == 128 { 127 } else { exponent }) + "))")
+        if exponent == 128 { power = "(bin * " + power + " (scalar f64 2.0))" }
+        let mut lower: String = "(bin > " + operand + " (scalar f64 -1.0))"
+        if !is_unsigned_type(target) {
+            if tw <= 53 {
+                lower = "(bin > " + operand + " (bin - (un - " + power + ") (scalar f64 1.0)))"
+            } else {
+                lower = "(bin >= " + operand + " (un - " + power + "))"
+            }
+        }
+        return "(bin && " + lower + " (bin < " + operand + " " + power + "))"
+    }
+    if source == 4 && target == 15 {
+        let max: String = "(scalar f64 3.4028234663852886e38)"
+        return "(bin && (bin >= " + value + " (un - " + max + ")) (bin <= " + value + " " + max + "))"
+    }
+    if source == 18 && target == 15 {
+        // f32::MAX = (2^24 - 1) * 2^104, exactly representable in u128.
+        return "(bin <= " + value + " (bin << (scalar u128 16777215) (scalar u128 104)))"
+    }
+    return "(bool 1)"
+}
+
+// Match a lazy package qualifier or an explicitly aliased imported item.
+// Ordinary unqualified names still follow the existing local lookup rules.
+fn lazy_call_binding(st: CompilerState, module: i64, root: String) -> String {
+    if st.lazy_imports.len() == 0 || lookup_var(st, root) >= 0 { return "" }
+    let mut i = 0
+    while i < st.lazy_imports.len() {
+        let record = st.lazy_imports.index_get(i)
+        i += 1
+        if record.module != module { continue }
+        if !str_eq(record.item, "") {
+            if str_eq(record.binding, root) && !str_eq(root, record.item) {
+                let local = lookup_fn(st, root)
+                if local < 0 || token_package(st, ivec_get(st.fn_positions, local)) != module {
+                    return lazy_import_call_name(record.path, record.item)
+                }
+            }
+            if str_eq(record.binding, root) && str_eq(root, record.item) {
+                let imported = lazy_import_call_name(record.path, record.item)
+                if !str_eq(imported, root) {
+                    let local = lookup_fn(st, root)
+                    if local < 0 || token_package(st, ivec_get(st.fn_positions, local)) != module {
+                        return imported
+                    }
+                }
+            }
+            continue
+        }
+        let mut path = root
+        let mut end = cur_pos(st)
+        while ivec_get(st.tok_kinds, end) == 46 && ivec_get(st.tok_kinds, end + 1) == 1 {
+            let name = token_text(st, end + 1)
+            let suffix = ivec_get(st.tok_kinds, end + 2)
+            if suffix == 40 || suffix == 91 {
+                if str_eq(path, record.path) || str_eq(path, record.binding) {
+                    set_pos(st, end + 2)
+                    return lazy_import_call_name(record.path, name)
+                }
+                break
+            }
+            path = path + "." + name
+            end += 2
+        }
+    }
+    return ""
+}
+
+fn check_lazy_call_effects(st: CompilerState, pos: i64, declaration: i64, name: String, effects: i64, receiver: i64) {
+    if !is_lazy_import_call(st, pos, declaration, name, receiver) {
+        check_call_effects(st, pos, name, effects)
+        return
+    }
+    mark_suspend_root(st)
+    let caller = read_state_cell(st.current_fn_flags)
+    if has_decl_flag(caller, 128) || err_boundary_active(st) {
+        report_error_at(st, pos, "E0920", "cannot call lazy-imported module inside @no_suspend function")
+        return
+    }
+    check_call_effects(st, pos, name, effects - effects % 2)
+}
+
+// Only the scalar survives lowering. Package and source coordinates are
+// independent of the absolute checkout path.
+fn cold_error_site(st: CompilerState, pos: i64) -> String {
+    let file = path_basename(svec_get(st.tok_files, pos))
+    let key = package_name(st, pos) + ":" + file + ":" + i64_text(token_line(st, pos)) +
+        ":" + i64_text(ivec_get(st.tok_cols, pos))
+    let hash = sym_index_hash(key) & 4294967295
+    return " (scalar u32 " + i64_text(if hash == 0 { 1 } else { hash }) + ")"
+}
+
+fn cold_error_site_method(st: CompilerState, owner: i64, name: String) -> i64 {
+    if !declaration_in_package(st, owner, "std.err", "AnyError") { return -1 }
+    if str_eq(name, "coded") || str_eq(name, "msg") || str_eq(name, "context") ||
+        str_eq(name, "context_coded") || str_eq(name, "from_report") || str_eq(name, "aggregate") {
+        return lookup_fn(st, method_name(st, owner, "__" + name + "_at"))
+    }
+    return -1
+}
+
+fn has_mutable_arguments(operands: i64) -> bool {
+    let borrows = ivec_get(operands, 3)
+    let mut i = 0
+    while i < ivec_len(borrows) {
+        if ivec_get(borrows, i) != 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, args: String, operands: i64) -> String {
+    check_arena_collection(st, pos, get_last_ty(st))
+    let call = "(call " + target + args + ")"
+    let record = read_state_cell(st.analysis_site_index) != 0 && id >= 0
+    if !has_mutable_arguments(operands) || id < 0 {
+        if record { record_analysis_site(st, ANALYSIS_CALL, pos, cur_pos(st) - 1, id, 0, call) }
+        return call
+    }
+    let flags = ivec_get(st.fn_flags, id)
+    let values = ivec_get(operands, 0)
+    let types = fn_param_types(st, id)
+    let borrowed = ivec_get(operands, 3)
+    let mut index = 0
+    let start_errors = error_count(st)
+    while index < ivec_len(borrowed) {
+        if ivec_get(borrowed, index) != 0 {
+            if is_extern_c(flags) || ivec_get(st.fn_positions, id) < 0 ||
+                !mutable_value_parameter(st, id, index) {
+                report_error_at(st, pos, "E0203", "`mut` argument requires a direct mutable Keel parameter")
+            } else if ivec_get(ivec_get(operands, 2), index) != ivec_get(types, index) {
+                report_error_at(st, pos, "E0902", "a mutable borrow requires the exact parameter type")
+            }
+        }
+        index += 1
+    }
+    if error_count(st) != start_errors || svec_len(values) != ivec_len(types) { return call }
+    let mut init = ""
+    let mut argument_values = ""
+    let mut output_slots = ""
+    let mut writeback = ""
+    index = 0
+    while index < ivec_len(types) {
+        let value = svec_get(values, index)
+        let kir = ty_to_kir(st, ivec_get(types, index))
+        let slot = new_temporary(st)
+        let is_receiver_place = index == 0 && source_has_extension(target, ".$place")
+        if is_receiver_place {
+            argument_values = argument_values + " " + value
+        } else {
+            init = init + " (let " + slot + " " + kir + " " + value + ")"
+            argument_values = argument_values + " (var " + slot + ")"
+        }
+        if mutable_value_parameter(st, id, index) {
+            let out = new_temporary(st)
+            init = init + " (let " + out + " i64 " +
+                stack_slot(st, pos, mutable_parameter_output(index), "(var " + slot + ")") + ")"
+            output_slots = output_slots + " (var " + out + ")"
+            if ivec_get(borrowed, index) != 0 {
+                writeback = writeback + " (set " + value + " (PTR_LOAD " + kir + " (var " + out + ") (int 0)))"
+            }
+        }
+        index += 1
+    }
+    let result = fn_ret(st, id)
+    let kir = ty_to_kir(st, result)
+    let invoke = "(call " + kir_function_name(st, svec_get(st.fn_names, id)) + ".$mut" +
+        argument_values + output_slots + ")"
+    if record { record_analysis_site(st, ANALYSIS_CALL, pos, cur_pos(st) - 1, id, 0, invoke) }
+    let returned = new_temporary(st)
+    if result == TY_VOID {
+        return "(with_expr void none (block" + init + " (expr " + invoke + ")" + writeback + "))"
+    }
+    return "(with_expr " + kir + " none (block" + init + " (let " + returned + " " + kir +
+        " " + invoke + ")" + writeback + " (tail (var " + returned + "))))"
+}
+
+fn emit_arguments(st: CompilerState, operands: i64) -> String {
+    emit_operand_preludes(st, operands, -1)
+    let exprs: i64 = ivec_get(operands, 0)
+    let b: i64 = buf_new()
+    let mut i: i64 = 0
+    while i < svec_len(exprs) {
+        buf_push_str(b, " " + svec_get(exprs, i))
+        i += 1
+    }
+    return buf_as_str(b)
+}
+
+fn cold_error_display(st: CompilerState, pos: i64, trait_ty: i64, source: i64, name: String,
+                      binding: String) -> String {
+    let mut id = lookup_fn(st, method_name(st, source, name))
+    if id < 0 && trait_ty >= 0 {
+        id = lookup_trait_method_function(st, pos, source, name, trait_ty)
+    }
+    let flags = ivec_get(st.fn_flags, id)
+    let params = fn_param_types(st, id)
+    if id < 0 || !has_receiver(st, id) || !has_decl_flag(flags, 16) ||
+        ivec_len(params) != 1 || ivec_get(params, 0) != source || fn_ret(st, id) != TY_STRING ||
+        receiver_moves(ivec_get(st.fn_moves, id), name) || container_mut_receiver(st, id) {
+        return ""
+    }
+    check_call_effects(st, pos, name, declared_effect_mask(flags))
+    check_err_boundary_callee(st, pos, name, id)
+    return "(call " + svec_get(st.fn_names, id) + " " + binding + ")"
+}
+
+fn cold_error_default_message(st: CompilerState, source: i64, binding: String, fallback: String) -> String {
+    if aggregate_kind(st, source) != AGG_ENUM { return fallback }
+    let entry = aggregate_entry(st, source)
+    let redacted = "(str \"[REDACTED]\")"
+    if sensitive_annotation(st, ivec_get(entry, 0) - 1) { return redacted }
+    let names = member_names(st, source)
+    let variants = ivec_get(entry, 12)
+    let out = buf_new()
+    buf_push_str(out, "(match_expr str " + binding)
+    let mut i = 0
+    while i < svec_len(names) {
+        let message = if sensitive_annotation(st, ivec_get(ivec_get(variants, i), 0)) { redacted }
+            else { "(str " + kir_quote(svec_get(names, i)) + ")" }
+        buf_push_str(out, " (arm variant:" + aggregate_name(st, source) + ":" + i64_text(i) +
+            " " + message + ")")
+        i += 1
+    }
+    buf_push_str(out, " (default " + fallback + "))")
+    return buf_as_str(out)
+}
+
+fn cold_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, binding: String) -> String {
+    if !declaration_in_package(st, target, "std.err", "AnyError") { return "" }
+    let kind = aggregate_kind(st, source)
+    if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
+    if declaration_in_package(st, source, "std.err", "ErrReport") {
+        let id = cold_error_site_method(st, target, "from_report")
+        if id < 0 { return "" }
+        check_call_effects(st, pos, "from_report", declared_effect_mask(ivec_get(st.fn_flags, id)))
+        return "(call " + svec_get(st.fn_names, id) + " " + binding + cold_error_site(st, pos) + ")"
+    }
+    let id = cold_error_site_method(st, target, "coded")
+    if id < 0 { return "" }
+    check_call_effects(st, pos, "coded", declared_effect_mask(ivec_get(st.fn_flags, id)))
+    let fallback = "(str " + kir_quote(aggregate_base_name(st, source)) + ")"
+    let trait_ty = trait_in_package(st, "ErrorDisplay", token_package(st, ivec_get(aggregate_entry(st, target), 0)))
+    let code = cold_error_display(st, pos, trait_ty, source, "error_code", binding)
+    let message = cold_error_display(st, pos, trait_ty, source, "error_message", binding)
+    return "(call " + svec_get(st.fn_names, id) + " " + (if code == "" { fallback } else { code }) +
+        " " + (if message == "" { cold_error_default_message(st, source, binding, fallback) } else { message }) +
+        cold_error_site(st, pos) + ")"
+}
+
+fn try_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, binding: String) -> String {
+    let kind: i64 = aggregate_kind(st, target)
+    if kind < 1 || kind > 3 { return "" }
+    let from: String = method_name(st, target, "from")
+    let id: i64 = lookup_fn(st, from)
+    let params: i64 = fn_param_types(st, id)
+    let flags: i64 = ivec_get(st.fn_flags, id)
+    if id >= 0 && !has_receiver(st, id) && has_decl_flag(flags, 16) && fn_ret(st, id) == target &&
+        ivec_len(params) == 1 && ivec_get(params, 0) == source {
+        check_call_effects(st, pos, "from", declared_effect_mask(flags))
+        return "(call " + from + " " + binding + ")"
+    }
+    let cold = cold_error_conversion(st, pos, target, source, binding)
+    if cold != "" { return cold }
+    if kind != 3 { return "" }
+    let variants: i64 = member_types(st, target)
+    let mut selected: i64 = -1
+    let mut i: i64 = 0
+    while i < ivec_len(variants) {
+        let types: i64 = ivec_get(variants, i)
+        if ivec_len(types) == 1 && ivec_get(types, 0) == source {
+            if selected >= 0 {
+                report_error_at(st, pos, "E0202", "ambiguous `try` conversion to `" + aggregate_name(st, target) + "`")
+                return ""
+            }
+            selected = i
+        }
+        i += 1
+    }
+    if selected < 0 { return "" }
+    let variant: String = svec_get(member_names(st, target), selected)
+    return "(enum " + aggregate_name(st, target) + " " + variant + " " + i64_text(selected) + " " + binding + ")"
+}
+
+fn map_result_error(st: CompilerState, ty: i64, target: i64, operand: String,
+                    err_name: String, conversion: String, prelude: String) -> String {
+    let ok = type_component(st, ty, 0)
+    let err = type_component(st, ty, 1)
+    let converted = result_type(st, cur_pos(st), ok, target)
+    let shape = ty_to_kir(st, converted)
+    let ok_name = if ok == TY_VOID { "_" } else { new_temporary(st) }
+    let ok_value = if ok == TY_VOID { "(void)" } else { "(var " + ok_name + ")" }
+    let error = kir_branch(prelude, "(wrap err " + shape + " " + conversion + ")")
+    set_last_ty(st, converted)
+    return "(match_expr " + shape + " " + operand +
+        " (arm ok:" + ok_name + ":" + ty_to_kir(st, ok) + " (wrap ok " + shape + " " + ok_value + "))" +
+        " (arm err:" + err_name + ":" + ty_to_kir(st, err) + " " + error + "))"
+}
+
+fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand: String) -> String {
+    let err = type_component(st, ty, 1)
+    let err_name = new_temporary(st)
+    let conversion = try_error_conversion(st, pos, target, err, "(var " + err_name + ")")
+    if conversion == "" {
+        let _ok = require_type(st, pos, target, err, "`try` propagation")
+        set_last_ty(st, ty)
+        return operand
+    }
+    return map_result_error(st, ty, target, operand, err_name, conversion, "")
+}
+
+fn record_bare_anyerror_erasure(st: CompilerState, pos: i64, source: i64) {
+    if read_state_cell(st.emit_lints) == 0 ||
+        (ivec_get(st.tok_kinds, pos) != BYTE_QUESTION && !str_eq(token_text(st, pos), "try")) ||
+        read_state_cell(st.closure_captures) != 0 { return }
+    let id = read_state_cell(st.current_fn_id)
+    if id < 0 || !has_decl_flag(ivec_get(st.fn_flags, id), 16) { return }
+    let declaration = ivec_get(st.fn_positions, id)
+    let origin = ivec_get(aggregate_entry(st, source), 0)
+    if declaration < 0 || origin < 0 ||
+        same_package(st, token_package(st, declaration), token_package(st, origin)) { return }
+    let _site = ivec_push(st.bare_anyerror_sites, pos)
+}
+
+fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: String, label: String) -> String {
+    let activation = read_state_cell(st.island_return)
+    if activation != 0 && read_state_cell(st.return_ty) != -2 &&
+        !has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
+        return lower_activation_try(st, activation, pos, operand_pos, operand, true)
+    }
+    let ty: i64 = get_last_ty(st)
+    let ret: i64 = read_state_cell(st.return_ty)
+    let mut result: String = "(try " + operand + ")"
+    if aggregate_kind(st, ty) != 5 || aggregate_kind(st, ret) != 5 {
+        report_error_at(st, pos, "E0205", label + " requires a Result operand and a Result return type")
+        set_last_ty(st, -1)
+    } else {
+        let target: i64 = type_component(st, ret, 1)
+        let err: i64 = type_component(st, ty, 1)
+        let direct = !can_widen_error(st, target, err) && declaration_in_package(st, target, "std.err", "AnyError")
+        let error_name = if direct { new_temporary(st) } else { "" }
+        let conversion = if !direct { "" } else {
+            cold_error_conversion(st, pos, target, err, "(var " + error_name + ")")
+        }
+        if conversion != "" {
+            record_bare_anyerror_erasure(st, pos, err)
+            // Return from the failure arm directly, keeping the success value
+            // in its original layout and materializing the packet before cleanup.
+            let cold = new_temporary(st)
+            result = "(catch " + operand + " " + error_name + " " + ty_to_kir(st, err) +
+                " (block (let " + cold + " " +
+                ty_to_kir(st, target) + " " + conversion + ")" + errdefer_statements(st, 0, "(bool 1)") +
+                " (ret (wrap err " + ty_to_kir(st, ret) + " (var " + cold + ")))))"
+        } else {
+            let input = if can_widen_error(st, target, err) { operand } else {
+                convert_try_result(st, pos, ty, target, operand)
+            }
+            let input_ty = get_last_ty(st)
+            result = "(try " + cleanup_exit_value(st, 0, input_ty,
+                preserve_returning_cold_error(st, input_ty, input)) + ")"
+        }
+        set_last_ty(st, type_component(st, ty, 0))
+        flow_value_use(st, operand_pos, operand, ty, 9)
+        let success: i64 = flow_split(st, "")
+        flow_run_defers_for(st, 0, HIR_EXIT_ERROR)
+        flow_exit_bindings(st, 0, pos)
+        flow_select(st, success)
+    }
+    return result
+}
+
+fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
+    let activation = read_state_cell(st.island_return)
+    if activation != 0 && read_state_cell(st.return_ty) != -2 &&
+        !has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
+        return lower_activation_try(st, activation, pos, pos, operand, false)
+    }
+    let ty: i64 = get_last_ty(st)
+    let ret: i64 = read_state_cell(st.return_ty)
+    if ret != 5 && aggregate_kind(st, ret) != 4 {
+        report_error_at(st, pos, "E0205", "Option propagation requires the enclosing function to return an Option")
+        set_last_ty(st, -1)
+        return operand
+    }
+    let payload: i64 = option_payload_type(st, ty)
+    let subject: String = temporary_value(st, ty, operand)
+    let present: String = "(match_expr bool " + subject + " (arm " + option_pattern(st, "_", payload) +
+        " (bool 1)) (default (bool 0)))"
+    let failure: i64 = flow_split(st, present)
+    let success: i64 = flow_current(st)
+    flow_select(st, failure)
+    emit_control(st, "IF (un ! " + present + ")", " (if (un ! " + present + ") (block")
+    flow_run_defers_for(st, 0, HIR_EXIT_NORMAL)
+    flow_exit_bindings(st, 0, pos)
+    emit_stmt(st, "RET", "ret", " (wrap none " + ty_to_kir(st, ret) + ")")
+    emit_control(st, "ENDIF", "))")
+    flow_select(st, success)
+    set_last_ty(st, payload)
+    let name: String = new_temporary(st)
+    let fallback: String = pattern_unreachable_value(st, payload)
+    return "(match_expr " + ty_to_kir(st, payload) + " " + subject + " (arm " +
+        option_pattern(st, name, payload) + " (var " + name + ")) (default " + fallback + "))"
+}
+
+fn lower_try_operator(st: CompilerState, pos: i64, operand: String) -> String {
+    if aggregate_kind(st, get_last_ty(st)) == 5 {
+        return lower_try_result(st, pos, pos, operand, "`?`")
+    }
+    if get_last_ty(st) == 5 || aggregate_kind(st, get_last_ty(st)) == 4 {
+        return lower_try_option(st, pos, operand)
+    }
+    report_error_at(st, pos, "E0205", "`?` requires a Result or Option operand")
+    set_last_ty(st, -1)
+    return operand
+}
+
+fn tuple_equality_supported(st: CompilerState, ty: i64) -> bool {
+    let types: i64 = member_types(st, ty)
+    let mut i: i64 = 0
+    while i < ivec_len(types) {
+        let member: i64 = ivec_get(types, i)
+        if aggregate_kind(st, member) == 22 {
+            if !tuple_equality_supported(st, member) { return false }
+        } else if !supports_value_equality(st, member, ivec_new()) {
+            return false
+        }
+        i += 1
+    }
+    return true
+}
+
+// Tuple equality is structural and element-wise. Nested tuples expand here
+// rather than registering a KIR helper so tuple layout stays a pure struct.
+fn tuple_equality_expr(st: CompilerState, ty: i64, left: String, right: String) -> String {
+    let types: i64 = member_types(st, ty)
+    let mut equal: String = "(bool 1)"
+    let mut i: i64 = 0
+    while i < ivec_len(types) {
+        let member: i64 = ivec_get(types, i)
+        let index: String = i64_text(i)
+        let left_field: String = "(field " + left + " _" + index + " " + index + ")"
+        let right_field: String = "(field " + right + " _" + index + " " + index + ")"
+        let mut comparison: String = ""
+        if aggregate_kind(st, member) == 22 {
+            let nested_left: String = temporary_value(st, member, left_field)
+            let nested_right: String = temporary_value(st, member, right_field)
+            comparison = tuple_equality_expr(st, member, nested_left, nested_right)
+        } else {
+            comparison = value_equality_expr(st, member, left_field, right_field)
+        }
+        equal = equality_conjunction(equal, comparison)
+        i += 1
+    }
+    return equal
+}
+
+fn binary_result_type(st: CompilerState, pos: i64, kind: i64, left: i64, right: i64) -> i64 {
+    if left < 0 || right < 0 {
+        return -1
+    }
+    let op: String = token_text(st, pos)
+    if !require_type(st, pos, left, right, "operator `" + op + "`") {
+        return -1
+    }
+    if kind == 11 || kind == 12 {
+        if is_numeric_type(left) || left == 16 || left == 2 || left == 1 {
+            return 2
+        }
+        if structural_equality_type(st, left) || aggregate_kind(st, left) == 9 || aggregate_kind(st, left) == 22 {
+            let supported: bool = if aggregate_kind(st, left) == 22 {
+                tuple_equality_supported(st, left)
+            } else {
+                supports_value_equality(st, left, ivec_new())
+            }
+            if !supported {
+                report_error_at(st, pos, "E0715", "structural equality is unavailable for `" + type_name(st, left) + "`")
+                return -1
+            }
+            return 2
+        }
+    } else if is_ordering(kind) {
+        if is_numeric_type(left) || left == 16 {
+            return 2
+        }
+    } else if kind == 17 || (kind == 43 && left == 1) {
+        if left == 1 {
+            check_no_alloc(st, pos, "concatenate strings with `" + op + "`")
+            return 1
+        }
+    } else if kind == 15 || kind == 16 {
+        if left == 2 { return 2 }
+    } else if is_integer_type(left) || (is_float_type(left) && !integer_only_operator(kind)) {
+        return left
+    }
+    report_error_at(st, pos, "E0202", "operator `" + op + "` does not support " + type_name(st, left) + " operands")
+    return -1
+}
+
+fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: i64, rhs: String, prelude: String) -> String {
+    let right_ty: i64 = get_last_ty(st)
+    if deferred_numeric(left_ty) && deferred_numeric(right_ty) {
+        let fallback: i64 = numeric_fallback(st, left_ty)
+        if fallback == numeric_fallback(st, right_ty) &&
+            (kind == 43 || kind == 45 || kind == 42 || kind == 47 || (integer_only_operator(kind) && fallback == 0)) {
+            return defer_numeric(st, fallback, kind, pos, left_ty, right_ty)
+        }
+    }
+    let mut right: String = resolve_numeric(st, rhs, left_ty)
+    let right_type: i64 = get_last_ty(st)
+    set_last_ty(st, left_ty)
+    let mut left: String = resolve_numeric(st, lhs, right_type)
+    let mut left_type: i64 = get_last_ty(st)
+    if (kind == 11 || kind == 12) && left_type == 5 && aggregate_kind(st, right_type) == 4 &&
+        str_eq(left, "(wrap none opt:i64)") {
+        left = "(wrap none " + ty_to_kir(st, right_type) + ")"
+        left_type = right_type
+    }
+    if !str_eq(prelude, "") {
+        if kind == 15 || kind == 16 {
+            // `&&` and `||` short-circuit the right operand. Keep any
+            // temporaries needed to evaluate it inside a block on the RHS
+            // edge instead of hoisting them ahead of the logical operator.
+            right = "(with_expr bool none (block " + prelude + " (tail " + right + ")))"
+        } else {
+            left = temporary_value(st, left_type, left)
+            emit_statements(st, prelude)
+        }
+    }
+    let result: i64 = binary_result_type(st, pos, kind, left_type, right_type)
+    set_last_ty(st, result)
+    if result == 2 && (kind == 11 || kind == 12) && aggregate_kind(st, left_type) == 22 {
+        let left_temp: String = temporary_value(st, left_type, left)
+        let right_temp: String = temporary_value(st, left_type, right)
+        let equal: String = tuple_equality_expr(st, left_type, left_temp, right_temp)
+        if kind == 12 {
+            return "(un ! " + equal + ")"
+        }
+        return equal
+    }
+    if result == 2 && (kind == 11 || kind == 12) && (structural_equality_type(st, left_type) || left_type == 1) {
+        let equal: String = value_equality_expr(st, left_type, left, right)
+        if kind == 12 {
+            return "(un ! " + equal + ")"
+        }
+        return equal
+    }
+    let expression: String = "(bin " + token_text(st, pos) + " " + left + " " + right + ")"
+    if kind == 17 {
+        return track_scoped_allocation(st, expression)
+    }
+    return expression
+}
+
+// Only delimiters and keywords decide whether this catch is in an outer
+// control-flow head. A parenthesized expression starts a fresh binding context.
+fn catch_in_control_head(st: CompilerState, pos: i64) -> bool {
+    let mut i = pos - 1
+    let mut depth = 0
+    let mut completed_matches = 0
+    let mut arm_body = false
+    while i >= 0 {
+        let kind = ivec_get(st.tok_kinds, i)
+        if depth == 1 && kind == 21 { arm_body = true }
+        if depth == 0 {
+            if kind == 59 || kind == 21 { return false }
+            if kind == 125 {
+                let next = ivec_get(st.tok_kinds, i + 1)
+                if token_line(st, i) != token_line(st, i + 1) ||
+                    (i + 1 < pos && binary_precedence(next) == 0 && next != 46 &&
+                     next != TOK_QUESTION_DOT && next != 40 && next != 91 && token_text(st, i + 1) != "as") {
+                    return false
+                }
+            }
+            if kind == 1 {
+                let word = token_text(st, i)
+                // An arm list already passed by the scan belongs to a
+                // completed match/select operand, not an active outer head.
+                if (word == "match" || word == "select") && completed_matches > 0 {
+                    completed_matches -= 1
+                    i -= 1
+                    continue
+                }
+                if word == "if" || word == "while" || word == "for" || word == "match" { return true }
+                if word == "return" || (word == "let" && token_text(st, i - 1) != "if" &&
+                    token_text(st, i - 1) != "while") { return false }
+            }
+        }
+        if kind == 41 || kind == 93 || kind == 125 {
+            if depth == 0 { arm_body = false }
+            depth += 1
+        }
+        if kind == 40 || kind == 91 || kind == 123 {
+            if depth == 0 { return false }
+            depth -= 1
+            if depth == 0 && kind == 123 && arm_body { completed_matches += 1 }
+        }
+        i -= 1
+    }
+    return false
+}
+
+fn kir_branch(body: String, tail: String) -> String {
+    if str_eq(body, "") && !str_eq(tail, "") {
+        return tail
+    }
+    return kir_block(body, tail)
+}
+
+fn branch_at(parts: i64, index: i64) -> String {
+    return kir_branch(svec_get(ivec_get(parts, 1), index), svec_get(ivec_get(parts, 0), index))
+}
+
+fn wrap_with_clause(clause: String, inner: String, result: String) -> String {
+    let mut prefix: String = ""
+    if str_starts_with(clause, "(ctx ") {
+        prefix = "none "
+    }
+    if str_starts_with(inner, "(block ") {
+        return "(with_expr " + result + " " + prefix + clause + " " + inner + ")"
+    }
+    if str_eq(result, "void") {
+        return "(with_expr void " + prefix + clause + " " + kir_block(" (expr " + inner + ")", "") + ")"
+    }
+    return "(with_expr " + result + " " + prefix + clause + " " + kir_block("", inner) + ")"
+}
+
+// Sentinel bit carried in `current_fn_flags` while parsing the body of a
+// `with (err: ...)` scope. The body is lowered into a separate helper, so
+// control flow may not escape it. Closures replace the flag set entirely,
+// which lets a `return` inside a nested closure still target that closure.
+const WITH_ERR_BOUNDARY_FLAG: i64 = 1073741824
+
+// The legacy on_trap scope retains its no-suspend contract. The typed
+// decide policy and isolate callbacks use the Wave 2 recovery ABI.
+const WITH_ERR_NO_SUSPEND_FLAG: i64 = 4096
+
+// `may_suspend` means "can switch the active Keel coroutine while the trap
+// frame is live". Blocking waits that park the native carrier in place
+// (`keel_sync_mutex_lock`, `keel_sync_sem_acquire`,
+// `keel_sync_completion_wait`) are not coroutine yields on that carrier and
+// are deliberately not listed here; the runtime still fatal-traps if a
+// coroutine suspends inside an active trap isolation boundary.
+fn is_suspend_primitive(name: String) -> bool {
+    return str_eq(name, "keel_coro_yield") || str_eq(name, "keel_io_reactor_sleep_ns") ||
+        str_eq(name, "keel_io_reactor_wait_fd") || str_eq(name, "keel_sync_chan_recv") ||
+        str_eq(name, "keel_sync_chan_send") || str_eq(name, "keel_sync_chan_reserve") ||
+        str_eq(name, "keel_vthread_chan_recv") ||
+        str_eq(name, "keel_vthread_chan_send") || str_eq(name, "keel_ffi_offload_blocking") ||
+        str_eq(name, "keel_vthread_offload_cpu") ||
+        str_eq(name, "keel_vthread_select") || str_eq(name, "keel_select_wait") ||
+        str_starts_with(name, "keel_abi_select_wait") ||
+        (str_starts_with(name, "keel_mpmc_chan_") && suspend_ends_with(name, "_wait")) ||
+        (str_starts_with(name, "keel_reactor_") && suspend_contains(name, "_wait"))
+}
+
+fn suspend_ends_with(s: String, suffix: String) -> bool {
+    if str_len(suffix) > str_len(s) { return false }
+    return str_eq(str_slice(s, str_len(s) - str_len(suffix), str_len(s)), suffix)
+}
+
+fn current_suspend_scope(st: CompilerState) -> i64 {
+    return read_state_cell(st.suspend_scope)
+}
+
+// Direct suspension points attribute to the function or closure currently
+// being parsed. Closures use distinct negative scope ids so a spawned task
+// may suspend without making the enclosing trap boundary look suspending.
+fn mark_suspend_root(st: CompilerState) {
+    let scope: i64 = current_suspend_scope(st)
+    if scope == -1 || contains_number(st.suspend_roots, scope) { return }
+    let _root: i64 = ivec_push(st.suspend_roots, scope)
+}
+
+fn record_suspend_edge(st: CompilerState, callee: i64) {
+    let scope: i64 = current_suspend_scope(st)
+    if scope == -1 || callee < 0 { return }
+    st.suspend_edges.push(SuspendEdge { caller: scope, callee: callee })
+}
+
+fn err_boundary_active(st: CompilerState) -> bool {
+    return has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_NO_SUSPEND_FLAG)
+}
+
+fn check_err_boundary_suspend(st: CompilerState, pos: i64, name: String) {
+    if !is_suspend_primitive(name) {
+        return
+    }
+    mark_suspend_root(st)
+    if err_boundary_active(st) {
+        report_error_at(st, pos, "E0220",
+            "`with (err: ...)` body cannot call suspendable operation `" + name +
+            "` because trap dispatch cannot cross a suspension point")
+    }
+}
+
+// Direct Keel calls are checked after every body has been parsed, so a helper
+// that reaches a suspension point transitively is still rejected.
+fn check_err_boundary_callee(st: CompilerState, pos: i64, name: String, callee: i64) {
+    record_suspend_edge(st, callee)
+    if callee < 0 || !err_boundary_active(st) { return }
+    st.suspend_sites.push(LegacySuspendSite { pos: pos, callee: callee, name: name })
+}
+
+fn activation_result_assignment(result: IslandReturn, value: String) -> String {
+    if result.ty == TY_VOID { return " (var " + result.slot + ") (bool 1)" }
+    return " (var " + result.slot + ") (wrap some " + result.storage + " " + value + ")"
+}
+
+fn flow_activation_exit(st: CompilerState, state: i64, result: IslandReturn, pos: i64, reason: i64) {
+    flow_run_defers_for(st, result.defers, reason)
+    flow_exit_bindings(st, ivec_get(result.frame, 2), pos)
+    flow_link(st, flow_current(st), result.join)
+    flow_select(st, -1)
+    ivec_set(state, 6, 1)
+}
+
+fn emit_activation_loop_exit(st: CompilerState) {
+    let state = read_state_cell(st.island_return)
+    if state == 0 || ivec_get(state, 6) == 0 { return }
+    let result = island_return_state(state)
+    let slot = "(var " + result.slot + ")"
+    let condition = if result.ty == TY_VOID { slot } else {
+        "(match_expr bool " + slot + " (arm " + option_pattern(st, "_", result.ty) +
+            " (bool 1)) (default (bool 0)))"
+    }
+    emit_stmt(st, "IF", "if", " " + condition + " (block (break))")
+}
+
+fn lower_activation_try(st: CompilerState, state: i64, pos: i64, operand_pos: i64, operand: String,
+                        is_result: bool) -> String {
+    let ty = get_last_ty(st)
+    let activation = island_return_state(state)
+    let ret = activation.ty
+    let kind = if is_result { AGG_RESULT } else { AGG_OPTION }
+    if aggregate_kind(st, ty) != kind || aggregate_kind(st, ret) != kind {
+        report_error_at(st, pos, "E0205", "the operand and activation result must use the same Result or Option wrapper")
+        set_last_ty(st, -1)
+        return operand
+    }
+    let wrapped = ty_to_kir(st, ret)
+    let mut input = operand
+    let mut failure = "none"
+    let mut returned = "(wrap none " + wrapped + ")"
+    if is_result {
+        let err_ty = type_component(st, ty, 1)
+        let expected = type_component(st, ret, 1)
+        let facts = frontend_hir_type_facts(st, err_ty)
+        if !hir_modal_type_can_cross(facts) || (facts & HIR_MODAL_BUFFER) != 0 {
+            report_error_at(st, pos, "E0905", "the propagated error cannot cross the activation")
+        }
+        if !assignable(st, expected, err_ty) {
+            input = convert_try_result(st, pos, ty, expected, operand)
+        }
+        input = preserve_returning_cold_error(st, get_last_ty(st), input)
+        let err = type_component(st, get_last_ty(st), 1)
+        let name = if err == TY_VOID { "_" } else { new_temporary(st) }
+        let value = if err == TY_VOID { "(void)" } else { "(var " + name + ")" }
+        failure = "err:" + name + ":" + ty_to_kir(st, err)
+        returned = "(wrap err " + wrapped + " " + value + ")"
+        flow_value_use(st, operand_pos, operand, ty, 9)
+    }
+    let ok = type_component(st, ty, 0)
+    let ok_name = if ok == TY_VOID { "_" } else { new_temporary(st) }
+    let ok_value = if ok == TY_VOID { "(void)" } else { "(var " + ok_name + ")" }
+    let tag = if is_result { "ok" } else { "some" }
+    let success = flow_split(st, "")
+    let reason = if is_result { HIR_EXIT_ERROR } else { HIR_EXIT_NORMAL }
+    flow_activation_exit(st, state, activation, pos, reason)
+    flow_select(st, success)
+    set_last_ty(st, ok)
+    return "(match_expr " + ty_to_kir(st, ok) + " " + input +
+        " (arm " + tag + ":" + ok_name + ":" + ty_to_kir(st, ok) + " " + ok_value + ")" +
+        " (arm " + failure + " (block" + (if is_result { errdefer_statements(st, activation.defers, "(bool 1)") } else { "" }) +
+        " (set" + activation_result_assignment(activation, returned) + ") (break))))"
+}
+
+fn activation_buffer_crosses(st: CompilerState, facts: i64) -> bool {
+    return (facts & HIR_MODAL_BUFFER) == 0 ||
+        (read_state_cell(st.evacuated_from) != 0 && read_state_cell(st.evacuated_from) == read_state_cell(st.island_frame))
+}
+
+fn check_activation_result(st: CompilerState, pos: i64, ty: i64) {
+    if ty < 0 { return }
+    let facts = frontend_hir_type_facts(st, ty)
+    if !hir_modal_type_can_cross(facts) || !activation_buffer_crosses(st, facts) {
+        report_error_at(st, pos, "E0905", "activation result must be ModeCrossing; evacuate island-owned buffers")
+    }
+}

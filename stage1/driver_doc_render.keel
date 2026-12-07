@@ -1,0 +1,921 @@
+package keelc_stage1
+
+import driver_doc_model
+import std.workspace.{build_manifest_destroy, parse_manifest}
+import driver_fmt_lint
+import driver_check
+import runtime_abi
+import std.collections.{Vec}
+import std.json.{JsonCursor, JsonDecodeErr, JsonBuilder}
+import std.text.{starts_with, ends_with, contains, split_vec, trim, to_lower, find_byte_offset, replace_all}
+import std.text.{lines as text_lines}
+import std.process.{Cmd, env_get}
+import std.internal.rt.{keel_buf_free}
+
+// Escape before applying the small, deliberately non-HTML Markdown subset.
+fn driver_doc_inline(text: String, doc_render: Option[DriverDocRender]) -> String {
+    let output = buf_new()
+    defer { unsafe { keel_buf_free(output) } }
+    let mut code = false
+    let mut i = 0
+    while i < str_len(text) {
+        if !code && str_slice(text, i, i + 2) == "[`" {
+            if let Some(render) = doc_render {
+                let end = find_byte_offset(text, "`]", i + 2) ?? { -1 }
+                if end >= 0 && str_at(text, end + 2) != 40 {
+                    let name = str_slice(text, i + 2, end)
+                    let href = driver_doc_link(render, name, false)
+                    if href != "" {
+                        buf_push_str(output, "<a href=\"" + driver_doc_escape(href) + "\"><code>" +
+                            driver_doc_escape(name) + "</code></a>")
+                        i = end + 2
+                        continue
+                    }
+                }
+            }
+        }
+        let ch = str_at(text, i)
+        if ch == 96 { buf_push_str(output, if code { "</code>" } else { "<code>" }); code = !code }
+        else if ch == 38 { buf_push_str(output, "&amp;") }
+        else if ch == 60 { buf_push_str(output, "&lt;") }
+        else if ch == 62 { buf_push_str(output, "&gt;") }
+        else if ch == 34 { buf_push_str(output, "&quot;") }
+        else if ch == 39 { buf_push_str(output, "&#39;") }
+        else { buf_push_byte(output, ch) }
+        i += 1
+    }
+    if code { buf_push_str(output, "</code>") }
+    return buf_as_str(output) + ""
+}
+
+fn driver_doc_paragraph(lines: Vec[String], doc_render: Option[DriverDocRender]) -> String {
+    if lines.is_empty() { return "" }
+    let mut text = ""; let mut list = true; let mut i = 0
+    while i < lines.len() { let line = lines.index_get(i); i += 1
+        if i > 1 { text = text + "\n" }; text = text + line
+        if !starts_with(trim(line), "- ") { list = false }
+    }
+    let heading = trim(text)
+    let ticks = if starts_with(heading, "### ") { 3 } else if starts_with(heading, "## ") { 2 }
+        else if starts_with(heading, "# ") { 1 } else { 0 }
+    if ticks > 0 {
+        let tag = if ticks == 3 { "h4" } else { "h3" }
+        return "<" + tag + ">" + driver_doc_inline(str_slice(heading, ticks + 1, str_len(heading)), doc_render) + "</" + tag + ">\n"
+    }
+    let mut output = if list { "<ul>\n" } else { "<p>" }; i = 0
+    while i < lines.len() { let line = lines.index_get(i); i += 1
+        if list { let item = trim(line); output = output + "<li>" + driver_doc_inline(str_slice(item, 2, str_len(item)), doc_render) + "</li>\n" }
+        else { if i > 1 { output = output + "<br>\n" }; output = output + driver_doc_inline(line, doc_render) }
+    }
+    return output + (if list { "</ul>\n" } else { "</p>\n" })
+}
+
+fn driver_doc_html(doc: String, doc_render: Option[DriverDocRender]) -> String {
+    let lines = split_vec(doc, "\n"); defer lines.destroy()
+    let paragraph = Vec[String].new(); defer paragraph.destroy()
+    let mut output = ""; let mut ticks = 0; let mut first = true; let mut i = 0
+    while i < lines.len() { let line = lines.index_get(i); i += 1
+        let text = trim(line); let count = driver_doc_ticks(text)
+        if ticks > 0 {
+            if count == ticks && trim(str_slice(text, count, str_len(text))) == "" {
+                output = output + "</code></pre>\n"; ticks = 0
+            } else { if !first { output = output + "\n" }; first = false; output = output + driver_doc_escape(line) }
+        } else if count >= 3 {
+            output = output + driver_doc_paragraph(paragraph, doc_render) + "<pre class=\"doc-code\"><code>"
+            paragraph.clear(); ticks = count; first = true
+        } else if text == "" { output = output + driver_doc_paragraph(paragraph, doc_render); paragraph.clear() }
+        else { paragraph.push(line) }
+    }
+    if ticks > 0 { return output + "</code></pre>\n" }
+    return output + driver_doc_paragraph(paragraph, doc_render)
+}
+
+// The existing API returns one aggregate HTML document, so index URLs target
+// anchors in that document rather than separate module pages.
+pub fn driver_doc_search_index(modules: Vec[DriverDocModule]) -> String {
+    let entries = Vec[DriverDocItem].new(); defer entries.destroy(); let mut i = 0
+    while i < modules.len() { let module = modules.index_get(i); i += 1; let mut j = 0
+        while j < module.items.len() { let mut item = module.items.index_get(j); j += 1
+            if driver_doc_visible(item, module.items) { item.file = module.file; entries.push(item) }
+        }
+    }
+    entries.sort_by(|a: DriverDocItem, b: DriverDocItem| {
+        if a.name != b.name { return driver_string_less(a.name, b.name) }
+        let left = driver_doc_module_anchor(a.file) + "-" + driver_doc_anchor(a)
+        let right = driver_doc_module_anchor(b.file) + "-" + driver_doc_anchor(b)
+        if left != right { return driver_string_less(left, right) }
+        return driver_doc_item_less(a, b)
+    })
+    let mut json = JsonBuilder.create(); defer json.close(); json.begin_array(); i = 0
+    while i < entries.len() { let item = entries.index_get(i); i += 1
+        json.begin_object(); json.field_str("name", item.name); json.field_str("kind", item.kind)
+        json.field_str("module", path_stem(item.file))
+        json.field_str("url", "#" + driver_doc_module_anchor(item.file) + "-" + driver_doc_anchor(item))
+        json.field_str("signature", item.signature); json.field_str("doc", item.doc); json.end_object()
+    }
+    json.end_array(); return json.finish() + "\n"
+}
+
+fn driver_doc_search_script(modules: Vec[DriverDocModule]) -> String {
+    let json = driver_doc_search_index(modules); let output = buf_new(); defer { unsafe { keel_buf_free(output) } }
+    buf_push_str(output, "<script type=\"application/json\" id=\"search-index\">"); let mut i = 0
+    while i < str_len(json) { let ch = str_at(json, i); i += 1
+        if ch == 60 { buf_push_str(output, "\\u003c") } else { buf_push_byte(output, ch) }
+    }
+    buf_push_str(output, "</script>\n"); return buf_as_str(output) + ""
+}
+
+fn driver_render_doc_fragment(module: DriverDocModule, html: bool) -> String {
+    let mut output = if html { "<section id=\"" + driver_doc_module_anchor(module.file) + "\"><h1>" + driver_doc_escape(module.file) + "</h1>\n" + driver_doc_html(module.doc, None) }
+        else { "# " + module.file + "\n\n" + module.doc + "\n" }
+    let mut i = 0
+    while i < module.items.len() { let item = module.items.index_get(i); i += 1
+        if !driver_doc_visible(item, module.items) { continue }
+        let name = if item.owner == "" { item.name } else { item.owner + "." + item.name }
+        let signature = driver_doc_annotated_signature(item)
+        if html { output = output + "<h2 id=\"" + driver_doc_module_anchor(module.file) + "-" + driver_doc_anchor(item) + "\">" + driver_doc_escape(name) + "</h2>\n<pre><code>" + driver_doc_escape(signature) + "</code></pre>\n" + driver_doc_deprecation(item, true) + driver_doc_html(item.doc, None) }
+        else { let fence = driver_doc_signature_fence(signature)
+            output = output + "## " + name + "\n\n" + fence + "keel\n" + signature + "\n" + fence + "\n\n" + driver_doc_deprecation(item, false) + item.doc + "\n\n" }
+    }
+    return output + (if html { "</section>\n" } else { "" })
+}
+
+pub fn driver_render_doc(module: DriverDocModule, html: bool) -> String {
+    let modules = Vec[DriverDocModule].new(); defer modules.destroy(); modules.push(module)
+    return (if html { "<!doctype html><meta charset=\"utf-8\"><title>Keel documentation</title>\n" } else { "" }) +
+        driver_render_doc_fragment(module, html) + (if html { driver_doc_search_script(modules) } else { "" })
+}
+
+fn driver_doc_deprecation(item: DriverDocItem, html: bool) -> String {
+    if item.deprecated == "" { return "" }
+    if html { return "<aside class=\"deprecated\"><strong>Deprecated.</strong> " + driver_doc_inline(item.deprecated, None) + "</aside>\n" }
+    if starts_with(item.deprecated, "since ") {
+        let end = if item.since != "" { 6 + str_len(item.since) }
+            else { find_byte_offset(item.deprecated, ". ", 6) ?? { str_len(item.deprecated) } }
+        let note = if end == str_len(item.deprecated) { "" } else { " " + str_slice(item.deprecated, end + 2, str_len(item.deprecated)) }
+        return "> **Deprecated " + str_slice(item.deprecated, 0, end) + ".**" + note + "\n\n"
+    }
+    return "> **Deprecated.** " + item.deprecated + "\n\n"
+}
+
+fn driver_doc_json_deprecated(mut json: JsonBuilder, item: DriverDocItem) {
+    if item.deprecated == "" { json.field_null("deprecated"); return }
+    json.begin_field_object("deprecated")
+    if item.since != "" || item.note != "" || item.replacement != "" {
+        if item.since != "" { json.field_str("since", item.since) }
+        if item.note != "" { json.field_str("note", item.note) }
+        if item.replacement != "" { json.field_str("replace_with", item.replacement) }
+    } else if starts_with(trim(item.deprecated), "since ") {
+        let text = trim(item.deprecated)
+        let end = find_byte_offset(text, ". ", 6) ?? { str_len(text) }
+        json.field_str("since", str_slice(text, 6, end))
+        if end < str_len(text) { json.field_str("note", str_slice(text, end + 2, str_len(text))) }
+    } else { json.field_str("note", trim(item.deprecated)) }
+    json.end_object()
+}
+
+fn driver_doc_json_item(mut json: JsonBuilder, page: DriverDocPage, index: i64) {
+    let node = page.nodes.index_get(index)
+    let item = node.item
+    let effects = split_vec(item.effects, ",")
+    defer effects.destroy()
+    let mut mask = 0
+    for effect in effects {
+        if effect == "no_suspend" { mask += 1 }
+        else if effect == "no_alloc" { mask += 2 }
+        else if effect == "pure" { mask += 4 }
+    }
+    json.begin_object()
+    json.field_str("kind", if item.kind == "fn" { "function" } else { item.kind })
+    json.field_str("name", item.name)
+    json.field_bool("public", item.public)
+    json.field_str("type", item.type_text)
+    json.field_str("signature", item.signature)
+    json.field_str("doc", item.doc)
+    json.field_str("file", item.file)
+    json.field_i64("line", item.line)
+    json.field_i64("col", item.col)
+    json.field_i64("effect_mask", mask)
+    json.begin_field_array("effects")
+    for effect in effects { if effect != "" { json.elem_str(effect) } }
+    json.end_array()
+    driver_doc_json_deprecated(json, item)
+    json.begin_field_array("members")
+    let mut child = node.first_child
+    while child >= 0 {
+        driver_doc_json_item(json, page, child)
+        child = page.nodes.index_get(child).next_sibling
+    }
+    json.end_array()
+    json.end_object()
+}
+
+fn driver_doc_json_symbols(mut json: JsonBuilder, page: DriverDocPage) {
+    let mut i = 0
+    while i < page.nodes.len() {
+        if driver_doc_public_top(page.nodes.index_get(i).item) { driver_doc_json_item(json, page, i) }
+        i += 1
+    }
+}
+
+fn driver_doc_bdoc(site: DriverDocSite) -> String {
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_i64("schema_major", 1)
+    json.field_i64("schema_minor", 0)
+    json.field_str("kind", "bdoc")
+    json.begin_field_object("payload")
+    json.field_str("package", site.name)
+    json.field_str("package_doc", site.doc)
+    json.begin_field_array("symbols")
+    for page in site.pages { driver_doc_json_symbols(json, page) }
+    json.end_array()
+    json.begin_field_array("modules")
+    for page in site.pages {
+        json.begin_object()
+        json.field_str("name", page.name)
+        json.field_str("slug", page.slug)
+        json.field_str("path", page.file)
+        json.field_str("package", page.package_name)
+        json.field_str("doc", page.doc)
+        json.begin_field_array("symbols")
+        driver_doc_json_symbols(json, page)
+        json.end_array()
+        json.end_object()
+    }
+    json.end_array()
+    json.end_object()
+    json.end_object()
+    return json.finish() + "\n"
+}
+
+struct DriverDocSearchEntry { item: DriverDocItem, module_name: String, url: String, }
+
+fn driver_doc_site_search(site: DriverDocSite) -> String {
+    let entries = Vec[DriverDocSearchEntry].new()
+    defer entries.destroy()
+    for page in site.pages {
+        for node in page.nodes {
+            if node.item.public || node.item.kind == "impl" {
+                entries.push(DriverDocSearchEntry { item: node.item, module_name: page.name,
+                    url: page.slug + ".html#" + node.anchor })
+            }
+        }
+    }
+    entries.sort_by(|a: DriverDocSearchEntry, b: DriverDocSearchEntry| {
+        return if a.item.name == b.item.name { driver_string_less(a.url, b.url) } else { driver_string_less(a.item.name, b.item.name) }
+    })
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_array()
+    for entry in entries {
+        json.begin_object()
+        json.field_str("name", entry.item.name)
+        json.field_str("kind", entry.item.kind)
+        json.field_str("module", entry.module_name)
+        json.field_str("url", entry.url)
+        json.field_str("signature", entry.item.signature)
+        json.field_str("doc", entry.item.doc)
+        json.end_object()
+    }
+    json.end_array()
+    return json.finish() + "\n"
+}
+
+struct DriverDocRender { site: DriverDocSite, page: DriverDocPage, html: bool, aggregate: bool, index_page: bool = false, }
+
+fn driver_doc_page_symbol(page: DriverDocPage, name: String, type_only: bool) -> String {
+    let mut anchor = ""
+    for node in page.nodes {
+        if driver_doc_public_top(node.item) && node.item.name == name &&
+            (!type_only || (node.item.kind != "fn" && node.item.kind != "const")) {
+            if anchor != "" { return "" }
+            anchor = node.anchor
+        }
+    }
+    if anchor != "" || type_only { return anchor }
+    for node in page.nodes {
+        if node.parent >= 0 && node.item.public {
+            let parent = page.nodes.index_get(node.parent)
+            if node.item.name == name || parent.item.name + "." + node.item.name == name {
+                if anchor != "" { return "" }
+                anchor = node.anchor
+            }
+        }
+    }
+    return anchor
+}
+
+fn driver_doc_href(render: DriverDocRender, page: DriverDocPage, anchor: String) -> String {
+    if render.aggregate && render.site.pages.len() > 1 { return "#module-" + page.slug + "-" + anchor }
+    if page.slug == render.page.slug && !render.index_page { return "#" + anchor }
+    return page.slug + (if render.html { ".html#" } else { ".md#" }) + anchor
+}
+
+fn driver_doc_import_matches(dependency: DriverDocImport, page: DriverDocPage) -> bool {
+    if dependency.resolved != "" { return dependency.resolved == page.file }
+    let path = replace_all(dependency.path, "::", ".")
+    return path == page.qualifier || path == page.name ||
+        (page.package_name != "" && (path == page.package_name + "." + page.qualifier || path == page.package_name + "." + page.name))
+}
+
+fn driver_doc_imported_name(selectors: String, name: String) -> String {
+    if selectors == "" { return name }
+    let names = split_vec(selectors, ",")
+    defer names.destroy()
+    for selector in names {
+        let text = trim(selector)
+        if text == "*" || text == name { return name }
+        if let Some(at) = find_byte_offset(text, " as ", 0) {
+            if name == trim(str_slice(text, at + 4, str_len(text))) { return trim(str_slice(text, 0, at)) }
+        }
+    }
+    return ""
+}
+
+fn driver_doc_after_qualifier(name: String, prefix: String) -> String {
+    if prefix == "" || !starts_with(name, prefix + ".") { return "" }
+    return str_slice(name, str_len(prefix) + 1, str_len(name))
+}
+
+fn driver_doc_link(render: DriverDocRender, token: String, type_only: bool) -> String {
+    let name = replace_all(token, "::", ".")
+    let local = driver_doc_page_symbol(render.page, name, type_only)
+    if local != "" { return driver_doc_href(render, render.page, local) }
+    let mut result = ""
+    let mut ambiguous = false
+    for dependency in render.page.imports {
+        for page in render.site.pages {
+            if page.slug == render.page.slug || !driver_doc_import_matches(dependency, page) { continue }
+            let mut selected = driver_doc_after_qualifier(name, replace_all(dependency.path, "::", "."))
+            if selected == "" { selected = driver_doc_after_qualifier(name, dependency.alias) }
+            if selected == "" && dependency.alias == "" { selected = driver_doc_after_qualifier(name, page.name) }
+            if selected == "" { selected = driver_doc_imported_name(dependency.selectors, name) }
+            let anchor = driver_doc_page_symbol(page, selected, type_only)
+            if anchor == "" { continue }
+            let href = driver_doc_href(render, page, anchor)
+            if result != "" && result != href { ambiguous = true }
+            result = href
+        }
+    }
+    if ambiguous { return "" }
+    if result != "" { return result }
+    // A qualified name can name a module or package directly. A bare name
+    // can fall back to another page only when the package has a unique match.
+    let qualified = contains(name, ".")
+    for page in render.site.pages {
+        if page.slug == render.page.slug { continue }
+        let mut selected = name
+        if qualified {
+            selected = driver_doc_after_qualifier(name, page.package_name + "." + page.qualifier)
+            if selected == "" { selected = driver_doc_after_qualifier(name, page.qualifier) }
+            if selected == "" { selected = driver_doc_after_qualifier(name, page.package_name + "." + page.name) }
+            if selected == "" { selected = driver_doc_after_qualifier(name, page.name) }
+            if selected == "" { selected = driver_doc_after_qualifier(name, page.package_name) }
+            if selected == "" { continue }
+        }
+        let anchor = driver_doc_page_symbol(page, selected, type_only)
+        if anchor == "" { continue }
+        if result != "" { return "" }
+        result = driver_doc_href(render, page, anchor)
+    }
+    return result
+}
+
+fn driver_doc_syntax_class(token: String) -> String {
+    let word = "|" + token + "|"
+    if contains("|fn|pub|struct|enum|trait|impl|type|const|let|mut|move|self|Self|extern|comptime|gen|for|where|dyn|ref|own|return|if|else|match|while|test|", word) {
+        return "kw"
+    }
+    if contains("|i8|i16|i32|i64|u8|u16|u32|u64|usize|isize|f32|f64|bool|void|String|Bytes|", word) { return "ty" }
+    return ""
+}
+
+fn driver_doc_identifier_start(ch: i64) -> bool { return driver_doc_ident(ch) && (ch < 48 || ch > 57) }
+
+fn driver_doc_html_signature(render: DriverDocRender, signature: String) -> String {
+    let output = buf_new()
+    defer { unsafe { keel_buf_free(output) } }
+    let mut at = 0
+    while at < str_len(signature) {
+        let begin = at
+        let ch = str_at(signature, at)
+        let mut style = ""
+        let mut href = ""
+        at += 1
+        if driver_doc_identifier_start(ch) {
+            while driver_doc_ident(str_at(signature, at)) { at += 1 }
+            let head = at
+            style = driver_doc_syntax_class(str_slice(signature, begin, head))
+            if style == "" {
+                while true {
+                    let separator = if str_at(signature, at) == 46 { 1 }
+                        else if str_slice(signature, at, at + 2) == "::" { 2 } else { 0 }
+                    if separator == 0 || !driver_doc_identifier_start(str_at(signature, at + separator)) { break }
+                    at += separator + 1
+                    while driver_doc_ident(str_at(signature, at)) { at += 1 }
+                }
+                href = driver_doc_link(render, str_slice(signature, begin, at), true)
+            }
+        } else if ch == 64 {
+            while driver_doc_ident(str_at(signature, at)) { at += 1 }
+            style = "effect"
+        } else if ch == 34 || ch == 39 {
+            while at < str_len(signature) {
+                let next = str_at(signature, at)
+                at += 1
+                if next == ch { break }
+                if next == 92 && at < str_len(signature) { at += 1 }
+            }
+            style = "str"
+        } else if ch >= 48 && ch <= 57 {
+            while driver_doc_ident(str_at(signature, at)) || str_at(signature, at) == 46 { at += 1 }
+            style = "num"
+        }
+        let token = driver_doc_escape(str_slice(signature, begin, at))
+        if href != "" { buf_push_str(output, "<a class=\"type-link\" href=\"" + driver_doc_escape(href) + "\">" + token + "</a>") }
+        else if style != "" { buf_push_str(output, "<span class=\"" + style + "\">" + token + "</span>") }
+        else { buf_push_str(output, token) }
+    }
+    return buf_as_str(output) + ""
+}
+
+fn driver_doc_markdown_text(render: DriverDocRender, doc: String) -> String {
+    let lines = split_vec(doc, "\n")
+    defer lines.destroy()
+    let mut output = ""
+    let mut fence = 0
+    let mut first = true
+    for line in lines {
+        if !first { output = output + "\n" }
+        first = false
+        let ticks = driver_doc_ticks(trim(line))
+        if ticks >= 3 || fence > 0 {
+            if fence == 0 { fence = ticks }
+            else if ticks == fence && trim(str_slice(trim(line), ticks, str_len(trim(line)))) == "" { fence = 0 }
+            output = output + line
+            continue
+        }
+        let mut begin = 0
+        let mut at = 0
+        while at < str_len(line) {
+            let start = find_byte_offset(line, "[`", at) ?? { -1 }
+            if start < 0 { break }
+            let end = find_byte_offset(line, "`]", start + 2) ?? { -1 }
+            if end < 0 { break }
+            at = end + 2
+            if str_at(line, at) == 40 { continue }
+            let name = str_slice(line, start + 2, end)
+            let href = driver_doc_link(render, name, false)
+            if href == "" { continue }
+            output = output + str_slice(line, begin, at) + "(" + href + ")"
+            begin = at
+        }
+        output = output + str_slice(line, begin, str_len(line))
+    }
+    return output
+}
+
+fn driver_doc_body(render: DriverDocRender, doc: String) -> String {
+    if doc == "" { return "" }
+    if render.html { return "<div class=\"doc\">" + driver_doc_html(doc, Some(render)) + "</div>\n" }
+    return driver_doc_markdown_text(render, doc) + "\n\n"
+}
+
+fn driver_doc_type(render: DriverDocRender, name: String) -> String {
+    let href = driver_doc_link(render, name, true)
+    if render.html {
+        if href == "" { return "<code>" + driver_doc_html_signature(render, name) + "</code>" }
+        return "<a class=\"type-link\" href=\"" + driver_doc_escape(href) + "\">" + driver_doc_escape(name) + "</a>"
+    }
+    if href == "" { return "`" + name + "`" }
+    return "[" + name + "](" + href + ")"
+}
+
+fn driver_doc_markdown_anchor(render: DriverDocRender, anchor: String) -> String {
+    return "<a id=\"" + (if render.aggregate && render.site.pages.len() > 1 { "module-" + render.page.slug + "-" } else { "" }) + anchor + "\"></a>"
+}
+
+fn driver_doc_child_render(render: DriverDocRender, index: i64, kind: String, heading: String) -> String {
+    let mut output = ""
+    let nodes = render.page.nodes
+    let mut at = nodes.index_get(index).first_child
+    while at >= 0 {
+        let child = nodes.index_get(at)
+        let child_index = at
+        at = child.next_sibling
+        if child.item.kind != kind { continue }
+        let item = child.item
+        let doc = driver_doc_body(render, item.doc)
+        if kind == "fn" || kind == "impl" {
+            output = output + driver_doc_render_node(render, child_index, heading + "#")
+        } else if render.html {
+            let id = "id=\"" + driver_doc_escape(child.anchor) + "\""
+            if kind == "field" {
+                output = output + "<tr " + id + "><td><code>" + driver_doc_escape(item.name) +
+                    "</code></td><td>" + driver_doc_type(render, item.type_text) + "</td><td>" +
+                    driver_doc_deprecation(item, true) + doc + "</td></tr>\n"
+            } else if kind == "variant" {
+                output = output + "<div class=\"variant\" " + id + "><code class=\"variant-name\">" +
+                    driver_doc_html_signature(render, item.signature) + "</code>" + driver_doc_deprecation(item, true) +
+                    doc + driver_doc_children(render, child_index, heading) + "</div>\n"
+            } else {
+                output = output + "<li " + id + "><code>" + driver_doc_html_signature(render, item.signature) +
+                    "</code>" + driver_doc_deprecation(item, true) + doc + "</li>\n"
+            }
+        } else {
+            let anchor = driver_doc_markdown_anchor(render, child.anchor)
+            let text = replace_all(trim(driver_doc_markdown_text(render, item.doc)), "\n", " ")
+            if kind == "field" {
+                let deprecated = if item.deprecated == "" { "" } else { "**Deprecated.** " +
+                    replace_all(trim(item.deprecated), "\n", " ") + (if text == "" { "" } else { " " }) }
+                let cell = replace_all(deprecated + text, "|", "\\|")
+                output = output + "| " + anchor + "`" + item.name + "` | " +
+                    replace_all(driver_doc_type(render, item.type_text), "|", "\\|") + " | " + cell + " |\n"
+            } else {
+                output = output + "- " + anchor + "`" + item.signature + "`" +
+                    (if text == "" { "" } else { " — " + text }) + "\n"
+                if kind == "variant" {
+                    let payload = driver_doc_child_render(render, child_index, "field", heading)
+                    if payload != "" { output = output + "\n" + driver_doc_markdown_fields(payload) }
+                }
+            }
+            if item.deprecated != "" && kind != "field" { output = output + driver_doc_deprecation(item, false) }
+        }
+    }
+    return output
+}
+
+fn driver_doc_markdown_fields(fields: String) -> String {
+    return "| Field | Type | Documentation |\n| --- | --- | --- |\n" + fields + "\n"
+}
+
+fn driver_doc_children(render: DriverDocRender, index: i64, heading: String) -> String {
+    let node = render.page.nodes.index_get(index)
+    if node.first_child < 0 { return "" }
+    let mut output = ""
+    let mut group = 0
+    while group < 5 {
+        let (kind, title, css) = match group {
+            0 => ("field", "Fields", ""),
+            1 => ("variant", "Variants", "variants"),
+            2 => ("type", "Associated types", "associated"),
+            3 => ("fn", "Methods", "methods"),
+            _ => ("impl", "Implementations", "impls"),
+        }
+        group += 1
+        let body = driver_doc_child_render(render, index, kind, heading)
+        if body == "" { continue }
+        if render.html {
+            if kind == "field" {
+                output = output + "<h4>Fields</h4>\n<table><thead><tr><th>Field</th><th>Type</th><th>Documentation</th></tr></thead><tbody>\n" + body + "</tbody></table>\n"
+            } else if kind == "type" { output = output + "<h4>" + title + "</h4>\n<ul class=\"associated\">\n" + body + "</ul>\n" }
+            else { output = output + "<h4>" + title + "</h4>\n<div class=\"" + css + "\">\n" + body + "</div>\n" }
+        } else if kind == "field" { output = output + driver_doc_markdown_fields(body) }
+        else { output = output + "**" + title + "**\n\n" + body + "\n" }
+    }
+    return output
+}
+
+fn driver_doc_render_node(render: DriverDocRender, index: i64, heading: String) -> String {
+    let node = render.page.nodes.index_get(index)
+    let item = node.item
+    let signature = driver_doc_annotated_signature(item)
+    let mut output = ""
+    if render.html {
+        let tag = if heading == "##" { "h2" } else { "h3" }
+        output = "<article class=\"item " + item.kind + "\" id=\"" + driver_doc_escape(node.anchor) + "\">\n" +
+            "<" + tag + ">" + driver_doc_escape(item.name) + " <span class=\"kind\">" + item.kind + "</span></" + tag + ">\n"
+        if item.signature != item.name {
+            output = output + "<pre class=\"signature\"><code>" + driver_doc_html_signature(render, signature) + "</code></pre>\n"
+        }
+    } else {
+        output = driver_doc_markdown_anchor(render, node.anchor) + "\n"
+        if item.kind != "impl" { output = output + heading + " " + item.name + "\n\n" }
+        if item.signature != item.name {
+            let fence = driver_doc_signature_fence(signature)
+            output = output + fence + "keel\n" + signature + "\n" + fence + "\n\n"
+        }
+    }
+    output = output + driver_doc_deprecation(item, render.html) + driver_doc_body(render, item.doc) +
+        driver_doc_children(render, index, heading)
+    return output + (if render.html { "</article>\n" } else { "" })
+}
+
+struct DriverDocTop { index: i64, name: String, }
+fn driver_doc_render_items(render: DriverDocRender, heading: String) -> String {
+    let indices = Vec[DriverDocTop].new()
+    defer indices.destroy()
+    let contents = buf_new()
+    let output = buf_new()
+    defer { unsafe { keel_buf_free(contents); keel_buf_free(output) } }
+    let mut group = 0
+    while group < 7 {
+        let (kind, title) = match group {
+            0 => ("struct", "Structs"),
+            1 => ("enum", "Enums"),
+            2 => ("trait", "Traits"),
+            3 => ("type", "Type aliases"),
+            4 => ("const", "Constants"),
+            5 => ("fn", "Functions"),
+            _ => ("impl", "Implementations"),
+        }
+        group += 1
+        indices.clear()
+        let mut i = 0
+        for node in render.page.nodes {
+            if node.parent == -1 && node.item.kind == kind {
+                indices.push(DriverDocTop { index: i, name: node.item.name })
+            }
+            i += 1
+        }
+        if indices.is_empty() { continue }
+        indices.sort_by(|a: DriverDocTop, b: DriverDocTop| { return driver_string_less(a.name, b.name) })
+        if render.html { buf_push_str(output, "<section class=\"group\"><h2 class=\"group-title\">" + title + "</h2>\n") }
+        else {
+            buf_push_str(contents, "- **" + title + "**\n")
+            buf_push_str(output, "**" + title + "**\n\n")
+        }
+        for top in indices {
+            if !render.html {
+                let href = driver_doc_href(render, render.page, render.page.nodes.index_get(top.index).anchor)
+                buf_push_str(contents, "  - [" + top.name + "](" + href + ")\n")
+            }
+            buf_push_str(output, driver_doc_render_node(render, top.index, heading))
+        }
+        if render.html { buf_push_str(output, "</section>\n") }
+    }
+    let list = buf_as_str(contents)
+    return (if list == "" { "" } else { "## Contents\n\n" + list + "\n" }) + buf_as_str(output)
+}
+
+fn driver_doc_module_list(site: DriverDocSite, aggregate: bool) -> String {
+    let mut output = "## Modules\n\n"
+    for page in site.pages {
+        let href = if aggregate { "#module-" + page.slug } else { page.slug + ".md" }
+        let end = find_byte_offset(page.doc, "\n", 0) ?? { str_len(page.doc) }
+        output = output + "- [" + page.name + "](" + href + ")" +
+            (if end == 0 { "" } else { " — " + str_slice(page.doc, 0, end) }) + "\n"
+    }
+    return output + "\n"
+}
+
+fn driver_doc_markdown(site: DriverDocSite, index_only: bool) -> String {
+    let multiple = site.pages.len() > 1
+    let first = site.pages.index_get(site.intro)
+    let first_render = DriverDocRender { site: site, page: first, html: false, aggregate: !index_only, index_page: index_only }
+    let mut output = "# " + site.name + "\n\n" + driver_doc_body(first_render, site.doc)
+    if index_only || multiple { output = output + driver_doc_module_list(site, !index_only) }
+    if index_only { return output }
+    for page in site.pages {
+        let render = DriverDocRender { site: site, page: page, html: false, aggregate: true }
+        if multiple {
+            output = output + "<a id=\"module-" + page.slug + "\"></a>\n## Module " + page.name + "\n\n" +
+                driver_doc_body(render, page.doc)
+        }
+        output = output + driver_doc_render_items(render, if multiple { "###" } else { "##" })
+    }
+    return output
+}
+
+fn driver_doc_import_list(render: DriverDocRender) -> String {
+    let mut output = ""
+    for dependency in render.page.imports {
+        if render.html { output = output + "<code>" + driver_doc_escape(dependency.path) + "</code>" }
+        else { output = output + (if output == "" { "" } else { ", " }) + "`" + dependency.path + "`" }
+    }
+    if output == "" { return "" }
+    if render.html { return "<div class=\"imports\"><span>Imports</span>" + output + "</div>\n" }
+    return "**Imports:** " + output + "\n\n"
+}
+
+fn driver_doc_html_shell(site: DriverDocSite, title: String, current: String, body: String) -> String {
+    let mut nav = ""
+    for page in site.pages {
+        nav = nav + "<a href=\"" + page.slug + ".html\"" +
+            (if page.slug == current { " class=\"current\"" } else { "" }) + ">" + driver_doc_escape(page.name) + "</a>\n"
+    }
+    return "<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n" +
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<title>" +
+        driver_doc_escape(title) + "</title>\n<link rel=\"stylesheet\" href=\"style.css\">\n</head>\n<body>\n" +
+        "<div class=\"layout\"><aside class=\"sidebar\"><a class=\"brand\" href=\"index.html\">" +
+        driver_doc_escape(site.name) + "</a>\n<div class=\"search\"><input id=\"search\" type=\"search\" " +
+        "placeholder=\"Search symbols…\" autocomplete=\"off\" aria-label=\"Search symbols\"></div>\n" +
+        "<div id=\"search-results\" class=\"search-results\" hidden></div>\n" +
+        "<nav class=\"modules\" aria-label=\"Modules\"><div class=\"nav-title\">Modules</div>\n" + nav +
+        "</nav></aside>\n<main>\n" + body + "</main>\n</div>\n<script src=\"search.js\"></script>\n</body>\n</html>\n"
+}
+
+fn driver_doc_index_html(site: DriverDocSite) -> String {
+    let mut body = "<header class=\"hero\"><h1>" + driver_doc_escape(site.name) + "</h1>\n"
+    let render = DriverDocRender { site: site, page: site.pages.index_get(site.intro), html: true, aggregate: false, index_page: true }
+    body = body + driver_doc_body(render, site.doc) + "</header>\n<section class=\"module-grid\">\n"
+    for page in site.pages {
+        body = body + "<a class=\"module-card\" href=\"" + page.slug +
+            ".html\"><div class=\"module-card-head\"><span class=\"module-name\">" + driver_doc_escape(page.name) +
+            "</span><span class=\"module-package\">" + driver_doc_escape(page.package_name) + "</span></div>\n" +
+            driver_doc_html(page.doc, None) + "</a>\n"
+    }
+    return driver_doc_html_shell(site, site.name + " documentation", "", body + "</section>\n")
+}
+
+fn driver_doc_render_page(render: DriverDocRender) -> String {
+    let page = render.page
+    let site = render.site
+    if !render.html {
+        let suffix = if site.pages.len() == 1 { "" } else { " / " + page.name }
+        return "# " + site.name + suffix + "\n\n" + driver_doc_body(render, page.doc) +
+            driver_doc_import_list(render) + driver_doc_render_items(render, "##")
+    }
+    let body = "<div class=\"breadcrumb\"><a href=\"index.html\">" + driver_doc_escape(site.name) +
+        "</a><span>/</span><span>" + driver_doc_escape(page.name) + "</span></div>\n<header class=\"module-header\"><h1>" +
+        driver_doc_escape(page.name) + "</h1>\n" +
+        (if page.package_name == "" { "" } else { "<div class=\"package\">" + driver_doc_escape(page.package_name) + "</div>\n" }) +
+        driver_doc_body(render, page.doc) + driver_doc_import_list(render) + "</header>\n" +
+        driver_doc_render_items(render, "##")
+    return driver_doc_html_shell(site, site.name + " · " + page.name, page.slug, body)
+}
+
+fn driver_doc_site_style() -> String {
+    return ":root {\n" +
+        "  --bg: #f7f5ef;\n" +
+        "  --surface: #fffdf8;\n" +
+        "  --surface-2: #efebe1;\n" +
+        "  --ink: #1d2528;\n" +
+        "  --muted: #657176;\n" +
+        "  --line: #d9d2c6;\n" +
+        "  --accent: #0f766e;\n" +
+        "  --accent-soft: #d7efe9;\n" +
+        "  --warn: #9a3412;\n" +
+        "  --warn-soft: #ffedd5;\n" +
+        "  --code: #102a2f;\n" +
+        "  --code-ink: #d9f3ec;\n" +
+        "  --radius: 12px;\n" +
+        "  --shadow: 0 8px 30px rgba(30, 35, 36, .08);\n" +
+        "}\n" +
+        "* { box-sizing: border-box; }\n" +
+        "html { scroll-behavior: smooth; }\n" +
+        "body {\n" +
+        "  margin: 0; background: var(--bg); color: var(--ink);\n" +
+        "  font: 15px/1.65 ui-serif, Georgia, \"Times New Roman\", serif;\n" +
+        "}\n" +
+        "code, pre, input, .kind, .package, .module-name, .module-package, .eyebrow, .nav-title {\n" +
+        "  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;\n" +
+        "}\n" +
+        ".layout { display: grid; grid-template-columns: 250px minmax(0, 1fr); min-height: 100vh; }\n" +
+        ".sidebar {\n" +
+        "  position: sticky; top: 0; align-self: start; height: 100vh; overflow: auto;\n" +
+        "  padding: 24px 18px; border-right: 1px solid var(--line); background: var(--surface-2);\n" +
+        "}\n" +
+        ".brand { display: block; color: var(--ink); text-decoration: none; font-weight: 700; font-size: 20px; margin-bottom: 20px; }\n" +
+        ".search input {\n" +
+        "  width: 100%; padding: 9px 11px; border: 1px solid var(--line); border-radius: 9px;\n" +
+        "  background: var(--surface); color: var(--ink); outline: none;\n" +
+        "}\n" +
+        ".search input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }\n" +
+        ".search-results {\n" +
+        "  margin-top: 10px; border: 1px solid var(--line); border-radius: 10px;\n" +
+        "  background: var(--surface); box-shadow: var(--shadow); overflow: hidden;\n" +
+        "}\n" +
+        ".search-results a {\n" +
+        "  display: block; padding: 9px 11px; color: inherit; text-decoration: none; border-bottom: 1px solid var(--line);\n" +
+        "}\n" +
+        ".search-results a:last-child { border-bottom: 0; }\n" +
+        ".search-results a:hover, .search-results a:focus { background: var(--accent-soft); }\n" +
+        ".search-hit-kind { color: var(--muted); font-size: 11px; margin-left: 6px; }\n" +
+        ".search-hit-doc { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }\n" +
+        ".modules { margin-top: 26px; }\n" +
+        ".nav-title { color: var(--muted); text-transform: uppercase; letter-spacing: .09em; font-size: 11px; margin-bottom: 8px; }\n" +
+        ".modules a { display: block; padding: 6px 9px; border-radius: 7px; color: var(--muted); text-decoration: none; }\n" +
+        ".modules a:hover { color: var(--ink); background: var(--surface); }\n" +
+        ".modules a.current { color: var(--accent); background: var(--surface); font-weight: 700; }\n" +
+        "main { padding: 42px clamp(22px, 5vw, 74px) 90px; max-width: 1080px; width: 100%; }\n" +
+        "h1, h2, h3, h4 { line-height: 1.2; font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, \"Segoe UI\", sans-serif; }\n" +
+        "h1 { font-size: clamp(34px, 5vw, 54px); margin: 0 0 10px; letter-spacing: -.03em; }\n" +
+        "h2 { font-size: 28px; margin: 0 0 14px; }\n" +
+        "h3 { font-size: 20px; margin: 0 0 12px; }\n" +
+        "h4 { font-size: 13px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 26px 0 10px; }\n" +
+        ".eyebrow { color: var(--accent); text-transform: uppercase; letter-spacing: .14em; font-size: 11px; }\n" +
+        ".package { color: var(--muted); margin-top: -2px; }\n" +
+        ".breadcrumb { display: flex; gap: 8px; color: var(--muted); font-size: 13px; margin-bottom: 28px; }\n" +
+        ".breadcrumb a { color: var(--accent); text-decoration: none; }\n" +
+        ".module-header { padding-bottom: 26px; border-bottom: 1px solid var(--line); margin-bottom: 16px; }\n" +
+        ".lead { font-size: 17px; max-width: 74ch; }\n" +
+        ".imports { margin-top: 16px; display: flex; flex-wrap: wrap; gap: 7px; align-items: center; color: var(--muted); font-size: 12px; }\n" +
+        ".imports code { background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; }\n" +
+        ".group { margin-top: 40px; }\n" +
+        ".group-title { border-bottom: 1px solid var(--line); padding-bottom: 8px; }\n" +
+        ".item { padding: 24px 0 30px; border-bottom: 1px solid var(--line); scroll-margin-top: 24px; }\n" +
+        ".item:last-child { border-bottom: 0; }\n" +
+        ".item h2, .item h3 { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }\n" +
+        ".item h3 { font-size: 18px; }\n" +
+        ".kind { font-size: 10px; text-transform: uppercase; letter-spacing: .1em; color: var(--accent); background: var(--accent-soft); border-radius: 999px; padding: 2px 7px; vertical-align: middle; }\n" +
+        ".signature {\n" +
+        "  margin: 0 0 16px; padding: 15px 17px; border-radius: var(--radius); overflow: auto;\n" +
+        "  background: var(--code); color: var(--code-ink); box-shadow: var(--shadow);\n" +
+        "}\n" +
+        ".signature code { white-space: pre; }\n" +
+        ".signature .kw { color: #7dd3fc; }\n" +
+        ".signature .ty { color: #fbbf24; }\n" +
+        ".signature .str { color: #86efac; }\n" +
+        ".signature .num { color: #fca5a5; }\n" +
+        ".signature .effect { color: #c4b5fd; }\n" +
+        ".type-link { color: var(--accent); text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 2px; }\n" +
+        ".signature .type-link { color: #5eead4; }\n" +
+        ".deprecated { background: var(--warn-soft); color: var(--warn); border-left: 4px solid var(--warn); padding: 10px 13px; border-radius: 6px; margin: 0 0 16px; font-size: 14px; }\n" +
+        ".doc p { margin: 0 0 12px; }\n" +
+        ".doc ul { margin: 0 0 12px; padding-left: 22px; }\n" +
+        ".doc-code { background: var(--code); color: var(--code-ink); border-radius: 8px; padding: 12px 14px; overflow: auto; }\n" +
+        "table { width: 100%; border-collapse: collapse; font-size: 14px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }\n" +
+        "th, td { text-align: left; padding: 9px 11px; border-bottom: 1px solid var(--line); vertical-align: top; }\n" +
+        "th { background: var(--surface-2); font-size: 12px; color: var(--muted); }\n" +
+        "tr:last-child td { border-bottom: 0; }\n" +
+        ".variants, .methods, .impls { display: grid; gap: 14px; }\n" +
+        ".variant, .method, .impl { padding-left: 14px; border-left: 3px solid var(--accent-soft); scroll-margin-top: 20px; }\n" +
+        ".variant-name { font-weight: 700; }\n" +
+        ".payload { margin: 8px 0 0; }\n" +
+        ".method .signature, .impl .signature { margin-bottom: 10px; }\n" +
+        ".module-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-top: 26px; }\n" +
+        ".module-card { display: block; padding: 18px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); color: inherit; text-decoration: none; box-shadow: var(--shadow); }\n" +
+        ".module-card:hover { border-color: var(--accent); }\n" +
+        ".module-card-head { display: flex; justify-content: space-between; gap: 10px; margin-bottom: 8px; }\n" +
+        ".module-name { font-weight: 700; }\n" +
+        ".module-package { color: var(--muted); font-size: 11px; }\n" +
+        "@media (max-width: 780px) {\n" +
+        "  .layout { display: block; }\n" +
+        "  .sidebar { position: static; height: auto; border-right: 0; border-bottom: 1px solid var(--line); }\n" +
+        "  .modules { display: flex; flex-wrap: wrap; gap: 4px; }\n" +
+        "  main { padding: 28px 18px 60px; }\n" +
+        "}\n"
+}
+
+fn driver_doc_site_script() -> String {
+    return "() => {\n" +
+        "  const input = document.getElementById('search');\n" +
+        "  const results = document.getElementById('search-results');\n" +
+        "  if (!input || !results) return;\n" +
+        "  let entries = [];\n" +
+        "  let loading = fetch('search-index.json')\n" +
+        "    .then(response => response.ok ? response.json() : [])\n" +
+        "    .then(data => { entries = Array.isArray(data) ? data : []; })\n" +
+        "    .catch(() => { entries = []; });\n" +
+        "  const clear = () => { results.replaceChildren(); results.hidden = true; };\n" +
+        "  const score = (entry, query) => {\n" +
+        "    const name = entry.name.toLowerCase();\n" +
+        "    const signature = (entry.signature || '').toLowerCase();\n" +
+        "    const doc = (entry.doc || '').toLowerCase();\n" +
+        "    if (name === query) return 100;\n" +
+        "    if (name.startsWith(query)) return 80;\n" +
+        "    if (name.includes(query)) return 60;\n" +
+        "    if (signature.includes(query)) return 30;\n" +
+        "    if (doc.includes(query)) return 10;\n" +
+        "    return 0;\n" +
+        "  };\n" +
+        "  const render = async () => {\n" +
+        "    await loading;\n" +
+        "    const query = input.value.trim().toLowerCase();\n" +
+        "    if (!query) return clear();\n" +
+        "    const matches = entries.map(entry => ({ entry, score: score(entry, query) }))\n" +
+        "      .filter(hit => hit.score > 0)\n" +
+        "      .sort((a, b) => b.score - a.score || a.entry.name.localeCompare(b.entry.name))\n" +
+        "      .slice(0, 12);\n" +
+        "    results.replaceChildren();\n" +
+        "    if (!matches.length) {\n" +
+        "      const empty = document.createElement('div');\n" +
+        "      empty.className = 'search-hit-doc';\n" +
+        "      empty.textContent = 'No matching symbols';\n" +
+        "      results.append(empty);\n" +
+        "      results.hidden = false;\n" +
+        "      return;\n" +
+        "    }\n" +
+        "    for (const { entry } of matches) {\n" +
+        "      const link = document.createElement('a');\n" +
+        "      link.href = entry.url;\n" +
+        "      const name = document.createElement('span');\n" +
+        "      name.textContent = entry.name;\n" +
+        "      const kind = document.createElement('span');\n" +
+        "      kind.className = 'search-hit-kind';\n" +
+        "      kind.textContent = entry.kind + ' · ' + entry.module;\n" +
+        "      link.append(name, kind);\n" +
+        "      if (entry.doc) {\n" +
+        "        const doc = document.createElement('div');\n" +
+        "        doc.className = 'search-hit-doc';\n" +
+        "        doc.textContent = entry.doc.replace(/\\s+/g, ' ');\n" +
+        "        link.append(doc);\n" +
+        "      }\n" +
+        "      results.append(link);\n" +
+        "    }\n" +
+        "    results.hidden = false;\n" +
+        "  };\n" +
+        "  input.addEventListener('input', render);\n" +
+        "  input.addEventListener('focus', render);\n" +
+        "  document.addEventListener('keydown', event => {\n" +
+        "    if (event.key === '/' && document.activeElement !== input) {\n" +
+        "      event.preventDefault();\n" +
+        "      input.focus();\n" +
+        "    }\n" +
+        "    if (event.key === 'Escape') { input.value = ''; clear(); input.blur(); }\n" +
+        "  });\n" +
+        "})();\n"
+}
