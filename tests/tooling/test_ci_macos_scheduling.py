@@ -276,8 +276,16 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         for name in step_names:
             self.assertEqual(names.count(name), 1)
         test_steps = [steps[names.index(name)] for name in step_names]
+        self.assertEqual(
+            test_steps[0]["if"],
+            "github.event_name != 'push' && steps.test-cas.outcome == 'success'",
+        )
+        self.assertEqual(
+            test_steps[1]["if"],
+            "${{ !cancelled() && github.event_name != 'push' && "
+            "steps.test-cas.outcome == 'success' }}",
+        )
         for test_step in test_steps:
-            self.assertEqual(test_step["if"], "github.event_name != 'push'")
             self.assertNotIn("continue-on-error", test_step)
             self.assertIn("set -euo pipefail", test_step["run"])
 
@@ -308,6 +316,38 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
                     selected.extend(names)
             self.assertCountEqual(selected, tests)
 
+    def test_macos_later_tests_survive_shard_one_failure(self):
+        steps = self.jobs["macos-arm64-build"]["steps"]
+        names = [step.get("name") for step in steps]
+        configure_name = "Configure isolated test compiler cache"
+        self.assertEqual(names.count(configure_name), 1)
+        configure = steps[names.index(configure_name)]
+        self.assertEqual(configure["id"], "test-cas")
+        self.assertEqual(configure["if"], "github.event_name != 'push'")
+        self.assertNotIn("continue-on-error", configure)
+
+        test_names = [
+            "Test the public Stage-1 compiler and native libraries "
+            "(shard 1: CGU and odd)",
+            "Test the public Stage-1 compiler and native libraries "
+            "(shard 2: even)",
+            "Run discovered pure-Kova test suites",
+            "Verify the VS Code LSP stdio client",
+        ]
+        for name in test_names:
+            self.assertEqual(names.count(name), 1)
+            self.assertLess(names.index(configure_name), names.index(name))
+
+        later_test_if = (
+            "${{ !cancelled() && github.event_name != 'push' && "
+            "steps.test-cas.outcome == 'success' }}"
+        )
+        for name in test_names[1:]:
+            with self.subTest(step=name):
+                step = steps[names.index(name)]
+                self.assertEqual(step["if"], later_test_if)
+                self.assertNotIn("continue-on-error", step)
+
     def test_macos_extras_are_required_steps_on_second_shard(self):
         steps = self.jobs["macos-arm64-build"]["steps"]
         names = [step.get("name") for step in steps]
@@ -322,7 +362,11 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
             with self.subTest(step=name):
                 self.assertEqual(names.count(name), 1)
                 step = steps[names.index(name)]
-                self.assertEqual(step["if"], "github.event_name != 'push'")
+                self.assertEqual(
+                    step["if"],
+                    "${{ !cancelled() && github.event_name != 'push' && "
+                    "steps.test-cas.outcome == 'success' }}",
+                )
                 self.assertFalse(step.get("continue-on-error", False))
                 self.assertEqual(step["run"], command)
 
