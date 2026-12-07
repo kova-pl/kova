@@ -1,0 +1,210 @@
+// Native ABI for stack-allocated synchronization primitives.
+package rt.sync.c_abi_exports
+
+const PENDING: i32 = 0
+const READY: i32 = 1
+const CLOSED: i32 = 4
+const LAGGED: i32 = 5
+// C layout offsets checked by rt_sync.c.
+const ONESHOT_SENT: i64 = 8
+const ONESHOT_CLOSED: i64 = 9
+const VALUE_QUEUE_OFFSET: usize = 16
+const BROADCAST_QUEUE_OFFSET: usize = 136
+const MAX_VERSION: u64 = 18446744073709551615
+
+extern "C" fn abort()
+extern "C" fn keel_sync_resource_lock(owner: usize) -> usize
+extern "C" fn keel_sync_resource_unlock(source: usize)
+extern "C" fn keel_sync_resource_publish(source: usize, owner: usize, waiters: usize)
+extern "C" fn keel_sync_wait_resource(
+    owner: usize, predicate: extern "C" fn(usize, usize, usize, usize) -> i32,
+    first: usize, second: usize, third: usize, cancel: *mut void, deadline: i64,
+) -> i32
+
+@repr(.c)
+struct WaitQueue { head: usize, tail: usize, count: usize }
+
+@repr(.c)
+struct Oneshot { value: i64, sent: bool, closed: bool, waiters: WaitQueue }
+
+@repr(.c)
+struct Watch { value: i64, version: u64, waiters: WaitQueue }
+
+@repr(.c)
+struct Broadcast { ring: [16]i64, head_seq: u64, waiters: WaitQueue }
+
+fn empty_queue() -> WaitQueue { return WaitQueue { head: 0, tail: 0, count: 0 } }
+
+@export("keel_oneshot_i64_init")
+fn oneshot_init(ch: *mut Oneshot) {
+    unsafe { *ch = Oneshot { value: 0, sent: false, closed: false, waiters: empty_queue() } }
+}
+
+@export("keel_oneshot_i64_send")
+fn oneshot_send(ch: *mut Oneshot, value: i64) -> bool {
+    let owner = builtin.addr(ch)
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    if unsafe { (*ch).sent || (*ch).closed } {
+        unsafe { keel_sync_resource_unlock(source) }
+        return false
+    }
+    unsafe {
+        ptr_store[i64](builtin.lossy_to[i64](owner), 0, value)
+        ptr_store[bool](builtin.lossy_to[i64](owner), ONESHOT_SENT, true)
+        keel_sync_resource_publish(source, owner, owner + VALUE_QUEUE_OFFSET)
+    }
+    return true
+}
+
+fn oneshot_take(ch: *mut Oneshot, out: usize) -> i32 {
+    unsafe {
+        if (*ch).closed { return CLOSED }
+        if !(*ch).sent { return PENDING }
+        if out != 0 { ptr_store[i64](builtin.lossy_to[i64](out), 0, (*ch).value) }
+        ptr_store[bool](builtin.lossy_to[i64](builtin.addr(ch)), ONESHOT_CLOSED, true)
+        return READY
+    }
+}
+
+@export("keel_oneshot_i64_try_recv")
+fn oneshot_try_recv(ch: *mut Oneshot, out: *mut i64) -> bool {
+    let source = unsafe { keel_sync_resource_lock(builtin.addr(ch)) }
+    let status = oneshot_take(ch, builtin.addr(out))
+    unsafe { keel_sync_resource_unlock(source) }
+    return status == READY
+}
+
+@export("keel_oneshot_i64_close")
+fn oneshot_close(ch: *mut Oneshot) {
+    let owner = builtin.addr(ch)
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    unsafe {
+        if !(*ch).sent { ptr_store[bool](builtin.lossy_to[i64](builtin.addr(ch)), ONESHOT_CLOSED, true) }
+        keel_sync_resource_publish(source, owner, owner + VALUE_QUEUE_OFFSET)
+    }
+}
+
+@export("keel_oneshot_i64_recv_wait")
+fn oneshot_recv_wait(ch: *mut Oneshot, out: *mut i64, cancel: *mut void, deadline: i64) -> i32 {
+    let apply: extern "C" fn(usize, usize, usize, usize) -> i32 = |owner: usize, slot: usize, _b: usize, _c: usize| {
+        return oneshot_take(unsafe { ptr.from_addr[*mut Oneshot](owner) }, slot)
+    }
+    return unsafe { keel_sync_wait_resource(builtin.addr(ch), apply, builtin.addr(out), 0, 0, cancel, deadline) }
+}
+
+@export("keel_watch_i64_init")
+fn watch_init(ch: *mut Watch, initial: i64) {
+    unsafe { *ch = Watch { value: initial, version: 1, waiters: empty_queue() } }
+}
+
+@export("keel_watch_i64_send")
+fn watch_send(ch: *mut Watch, value: i64) {
+    let owner = builtin.addr(ch)
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    unsafe {
+        if (*ch).version == MAX_VERSION { abort() }
+        ptr_store[i64](builtin.lossy_to[i64](owner), 0, value)
+        ptr_store[u64](builtin.lossy_to[i64](owner), 1, (*ch).version + 1)
+        keel_sync_resource_publish(source, owner, owner + VALUE_QUEUE_OFFSET)
+    }
+}
+
+fn watch_take(ch: *const Watch, cursor: *mut u64, out: usize) -> bool {
+    unsafe {
+        if (*ch).version == *cursor { return false }
+        *cursor = (*ch).version
+        if out != 0 { ptr_store[i64](builtin.lossy_to[i64](out), 0, (*ch).value) }
+        return true
+    }
+}
+
+@export("keel_watch_i64_changed")
+fn watch_changed(ch: *const Watch, cursor: *mut u64, out: *mut i64) -> bool {
+    if builtin.addr(cursor) == 0 { return false }
+    let source = unsafe { keel_sync_resource_lock(builtin.addr(ch)) }
+    let changed = watch_take(ch, cursor, builtin.addr(out))
+    unsafe { keel_sync_resource_unlock(source) }
+    return changed
+}
+
+@export("keel_watch_i64_changed_wait")
+fn watch_changed_wait(ch: *const Watch, cursor: *mut u64, out: *mut i64,
+                     cancel: *mut void, deadline: i64) -> i32 {
+    let seen = builtin.addr(cursor)
+    if seen == 0 { return CLOSED }
+    let apply: extern "C" fn(usize, usize, usize, usize) -> i32 = |owner: usize, version: usize, slot: usize, _c: usize| {
+        return if unsafe { watch_take(ptr.from_addr[*const Watch](owner), ptr.from_addr[*mut u64](version), slot) } {
+            READY
+        } else { PENDING }
+    }
+    return unsafe { keel_sync_wait_resource(builtin.addr(ch), apply, seen, builtin.addr(out), 0, cancel, deadline) }
+}
+
+@export("keel_broadcast_i64_init")
+fn broadcast_init(ch: *mut Broadcast) {
+    unsafe { *ch = Broadcast { ring: [0; 16], head_seq: 0, waiters: empty_queue() } }
+}
+
+@export("keel_broadcast_i64_send")
+fn broadcast_send(ch: *mut Broadcast, value: i64) {
+    let owner = builtin.addr(ch)
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    unsafe {
+        let head = (*ch).head_seq
+        if head == MAX_VERSION { abort() }
+        ptr_store[i64](builtin.lossy_to[i64](owner), builtin.lossy_to[i64](head % 16), value)
+        ptr_store[u64](builtin.lossy_to[i64](owner), 16, head + 1)
+        keel_sync_resource_publish(source, owner, owner + BROADCAST_QUEUE_OFFSET)
+    }
+}
+
+@export("keel_broadcast_i64_subscribe")
+fn broadcast_subscribe(ch: *const Broadcast) -> u64 {
+    let source = unsafe { keel_sync_resource_lock(builtin.addr(ch)) }
+    let cursor = unsafe { (*ch).head_seq }
+    unsafe { keel_sync_resource_unlock(source) }
+    return cursor
+}
+
+fn broadcast_take(ch: *const Broadcast, cursor: *mut u64, out: usize, skipped: usize) -> i32 {
+    unsafe {
+        let sequence = *cursor
+        let head = (*ch).head_seq
+        if sequence >= head { return PENDING }
+        let oldest = if head > 16 { head - 16 } else { 0 }
+        if sequence < oldest {
+            if skipped != 0 { ptr_store[u64](builtin.lossy_to[i64](skipped), 0, oldest - sequence) }
+            *cursor = oldest
+            return LAGGED
+        }
+        if out != 0 {
+            let value = ptr_load[i64](builtin.lossy_to[i64](builtin.addr(ch)), builtin.lossy_to[i64](sequence % 16))
+            ptr_store[i64](builtin.lossy_to[i64](out), 0, value)
+        }
+        *cursor = sequence + 1
+        return READY
+    }
+}
+
+@export("keel_broadcast_i64_try_recv")
+fn broadcast_try_recv(ch: *const Broadcast, cursor: *mut u64, out: *mut i64, skipped: *mut u64) -> i32 {
+    if builtin.addr(cursor) == 0 { return 1 }
+    let source = unsafe { keel_sync_resource_lock(builtin.addr(ch)) }
+    let status = broadcast_take(ch, cursor, builtin.addr(out), builtin.addr(skipped))
+    unsafe { keel_sync_resource_unlock(source) }
+    if status == READY { return 0 }
+    return if status == LAGGED { 2 } else { 1 }
+}
+
+@export("keel_broadcast_i64_recv_wait")
+fn broadcast_recv_wait(ch: *const Broadcast, cursor: *mut u64, out: *mut i64, skipped: *mut u64,
+                      cancel: *mut void, deadline: i64) -> i32 {
+    let seen = builtin.addr(cursor)
+    if seen == 0 { return CLOSED }
+    let apply: extern "C" fn(usize, usize, usize, usize) -> i32 = |owner: usize, version: usize, slot: usize, lost: usize| {
+        return unsafe { broadcast_take(ptr.from_addr[*const Broadcast](owner), ptr.from_addr[*mut u64](version), slot, lost) }
+    }
+    return unsafe {
+        keel_sync_wait_resource(builtin.addr(ch), apply, seen, builtin.addr(out), builtin.addr(skipped), cancel, deadline)
+    }
+}

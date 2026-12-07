@@ -302,6 +302,7 @@ typedef struct sync_waiter sync_waiter_t;
 /* Test readiness and commit under the resource lock and the operation gate.
  * A false return must leave the predicate and caller outputs untouched. */
 typedef bool (*sync_apply_fn)(sync_waiter_t*, keel_wait_outcome_t*);
+typedef int32_t (*sync_native_predicate_fn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 struct sync_waiter {
     keel_carrier_wait_node_t* node;
     keel_carrier_wait_node_t embedded;
@@ -315,6 +316,8 @@ struct sync_waiter {
      * receivers consult before taking the gate. The waiter that registers
      * owns the matching decrement. */
     atomic_size_t* parked_counter;
+    sync_native_predicate_fn native_predicate;
+    uintptr_t native_args[3];
 };
 
 static void sync_cancel(void* arg) {
@@ -594,6 +597,8 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
     sync_waiter_init(&frame->waiter, waiter->source, waiter->owner, waiter->apply,
                      waiter->data, waiter->arm);
     frame->waiter.retire = waiter->retire;
+    frame->waiter.native_predicate = waiter->native_predicate;
+    memcpy(frame->waiter.native_args, waiter->native_args, sizeof(waiter->native_args));
     if (transfer) {
         frame->transfer = *transfer;
         if (transfer->out) {
@@ -1328,172 +1333,50 @@ static void sync_publish_unlock(sync_source_t* source, const void* owner,
     keel_wait_queue_wake_all(&legacy);
 }
 
-void keel_oneshot_i64_init(keel_oneshot_i64_t* ch) { memset(ch, 0, sizeof(*ch)); }
-
-bool keel_oneshot_i64_send(keel_oneshot_i64_t* ch, int64_t val) {
-    sync_source_t* source = source_for(ch);
-    keel_os_mutex_lock(&source->gate);
-    if (ch->sent || ch->closed) {
-        keel_os_mutex_unlock(&source->gate);
-        return false;
-    }
-    ch->value = val;
-    ch->sent = true;
-    sync_publish_unlock(source, ch, &ch->waiters);
-    return true;
+/* Kova supplies predicates. The carrier owns their registration, stack pin,
+ * and retirement, and calls them with the resource and operation gates held. */
+static bool sync_native_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
+    *outcome = (keel_wait_outcome_t)waiter->native_predicate((uintptr_t)waiter->owner,
+        waiter->native_args[0], waiter->native_args[1], waiter->native_args[2]);
+    return *outcome != KEEL_WAIT_PENDING;
 }
 
-static bool oneshot_take(keel_oneshot_i64_t* ch, int64_t* out) {
-    if (!ch->sent || ch->closed) return false;
-    if (out) *out = ch->value;
-    ch->closed = true;
-    return true;
+int32_t keel_sync_wait_resource(const void* resource, sync_native_predicate_fn predicate,
+                                uintptr_t first, uintptr_t second, uintptr_t third,
+                                keel_cancel_state_t* cancel, int64_t deadline) {
+    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
+    sync_waiter_t waiter;
+    sync_waiter_init(&waiter, source_for(resource), resource, sync_native_apply, NULL, KEEL_WAIT_NO_ARM);
+    waiter.native_predicate = predicate;
+    waiter.native_args[0] = first;
+    waiter.native_args[1] = second;
+    waiter.native_args[2] = third;
+    return sync_wait_blocking(&waiter, sync_limits(cancel, deadline), sync_register,
+                              first || second || third, NULL);
 }
 
-bool keel_oneshot_i64_try_recv(keel_oneshot_i64_t* ch, int64_t* out) {
-    sync_source_t* source = source_for(ch);
+sync_source_t* keel_sync_resource_lock(const void* owner) {
+    sync_source_t* source = source_for(owner);
     keel_os_mutex_lock(&source->gate);
-    bool received = oneshot_take(ch, out);
+    return source;
+}
+
+void keel_sync_resource_unlock(sync_source_t* source) {
     keel_os_mutex_unlock(&source->gate);
-    return received;
 }
 
-static bool oneshot_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
-    keel_oneshot_i64_t* ch = (keel_oneshot_i64_t*)waiter->owner;
-    if (oneshot_take(ch, waiter->data)) return true;
-    if (!ch->closed) return false;
-    *outcome = KEEL_WAIT_CLOSED;
-    return true;
+void keel_sync_resource_publish(sync_source_t* source, const void* owner,
+                                 keel_wait_queue_t* waiters) {
+    if (waiters) sync_publish_unlock(source, owner, waiters);
+    else sync_pump_unlock(source, owner);
 }
 
-void keel_oneshot_i64_close(keel_oneshot_i64_t* ch) {
-    sync_source_t* source = source_for(ch);
-    keel_os_mutex_lock(&source->gate);
-    if (!ch->sent) ch->closed = true;
-    sync_publish_unlock(source, ch, &ch->waiters);
-}
-
-keel_wait_status_t keel_oneshot_i64_recv_wait(keel_oneshot_i64_t* ch, int64_t* out,
-                                            keel_cancel_state_t* cancel, int64_t deadline_ns) {
-    return sync_wait(source_for(ch), ch, oneshot_apply, out, cancel, deadline_ns);
-}
-
-void keel_watch_i64_init(keel_watch_i64_t* ch, int64_t initial) {
-    memset(ch, 0, sizeof(*ch));
-    ch->value = initial;
-    ch->version = 1;
-}
-
-void keel_watch_i64_send(keel_watch_i64_t* ch, int64_t val) {
-    sync_source_t* source = source_for(ch);
-    keel_os_mutex_lock(&source->gate);
-    if (ch->version == UINT64_MAX) abort();
-    ch->value = val;
-    ++ch->version;
-    sync_publish_unlock(source, ch, &ch->waiters);
-}
-
-static bool watch_changed(const keel_watch_i64_t* ch, uint64_t* last_seen_ver, int64_t* out) {
-    if (ch->version == *last_seen_ver) return false;
-    *last_seen_ver = ch->version;
-    if (out) *out = ch->value;
-    return true;
-}
-
-bool keel_watch_i64_changed(const keel_watch_i64_t* ch, uint64_t* last_seen_ver, int64_t* out) {
-    if (!last_seen_ver) return false;
-    sync_source_t* source = source_for(ch);
-    keel_os_mutex_lock(&source->gate);
-    bool changed = watch_changed(ch, last_seen_ver, out);
-    keel_os_mutex_unlock(&source->gate);
-    return changed;
-}
-
-typedef struct {
-    uint64_t* cursor;
-    int64_t* out;
-} watch_receive_t;
-
-static bool watch_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
-    (void)outcome;
-    watch_receive_t* receive = waiter->data;
-    return watch_changed(waiter->owner, receive->cursor, receive->out);
-}
-
-keel_wait_status_t keel_watch_i64_changed_wait(const keel_watch_i64_t* ch, uint64_t* last_seen_ver,
-                                              int64_t* out, keel_cancel_state_t* cancel,
-                                              int64_t deadline_ns) {
-    if (!last_seen_ver) return KEEL_SYNC_WAIT_CLOSED;
-    watch_receive_t receive = {last_seen_ver, out};
-    return sync_wait(source_for(ch), ch, watch_apply, &receive, cancel, deadline_ns);
-}
-
-void keel_broadcast_i64_init(keel_broadcast_i64_t* ch) { memset(ch, 0, sizeof(*ch)); }
-
-void keel_broadcast_i64_send(keel_broadcast_i64_t* ch, int64_t val) {
-    sync_source_t* source = source_for(ch);
-    keel_os_mutex_lock(&source->gate);
-    if (ch->head_seq == UINT64_MAX) abort();
-    ch->ring[ch->head_seq % KEEL_BROADCAST_CAP] = val;
-    ++ch->head_seq;
-    sync_publish_unlock(source, ch, &ch->waiters);
-}
-
-uint64_t keel_broadcast_i64_subscribe(const keel_broadcast_i64_t* ch) {
-    sync_source_t* source = source_for(ch);
-    keel_os_mutex_lock(&source->gate);
-    uint64_t cursor = ch->head_seq;
-    keel_os_mutex_unlock(&source->gate);
-    return cursor;
-}
-
-static keel_bcast_status_t broadcast_take(const keel_broadcast_i64_t* ch, uint64_t* cursor,
-                                          int64_t* out, uint64_t* skipped) {
-    if (*cursor >= ch->head_seq) return KEEL_BCAST_EMPTY;
-    uint64_t oldest = ch->head_seq > KEEL_BROADCAST_CAP ? ch->head_seq - KEEL_BROADCAST_CAP : 0;
-    if (*cursor < oldest) {
-        if (skipped) *skipped = oldest - *cursor;
-        *cursor = oldest;
-        return KEEL_BCAST_LAGGED;
-    }
-    if (out) *out = ch->ring[*cursor % KEEL_BROADCAST_CAP];
-    ++*cursor;
-    return KEEL_BCAST_OK;
-}
-
-keel_bcast_status_t keel_broadcast_i64_try_recv(const keel_broadcast_i64_t* ch, uint64_t* cursor,
-                                              int64_t* out, uint64_t* skipped) {
-    if (!cursor) return KEEL_BCAST_EMPTY;
-    sync_source_t* source = source_for(ch);
-    keel_os_mutex_lock(&source->gate);
-    keel_bcast_status_t status = broadcast_take(ch, cursor, out, skipped);
-    keel_os_mutex_unlock(&source->gate);
-    return status;
-}
-
-typedef struct {
-    uint64_t* cursor;
-    int64_t* out;
-    uint64_t* skipped;
-    keel_bcast_status_t status;
-} broadcast_receive_t;
-
-static bool broadcast_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
-    (void)outcome;
-    broadcast_receive_t* receive = waiter->data;
-    receive->status = broadcast_take(waiter->owner, receive->cursor, receive->out, receive->skipped);
-    return receive->status != KEEL_BCAST_EMPTY;
-}
-
-keel_wait_status_t keel_broadcast_i64_recv_wait(const keel_broadcast_i64_t* ch, uint64_t* cursor,
-                                               int64_t* out, uint64_t* skipped,
-                                               keel_cancel_state_t* cancel, int64_t deadline_ns) {
-    if (!cursor) return KEEL_SYNC_WAIT_CLOSED;
-    broadcast_receive_t receive = {.cursor = cursor, .out = out, .skipped = skipped};
-    keel_wait_status_t status = sync_wait(source_for(ch), ch, broadcast_apply, &receive, cancel, deadline_ns);
-    if (status == KEEL_WAIT_OK && receive.status == KEEL_BCAST_LAGGED) return KEEL_SYNC_WAIT_LAGGED;
-    return status;
-}
+/* Layout of the legacy channel records consumed by the Kova ABI. */
+_Static_assert(offsetof(keel_oneshot_i64_t, sent) == 8, "oneshot sent offset");
+_Static_assert(offsetof(keel_oneshot_i64_t, closed) == 9, "oneshot closed offset");
+_Static_assert(offsetof(keel_oneshot_i64_t, waiters) == 16, "oneshot queue offset");
+_Static_assert(offsetof(keel_watch_i64_t, waiters) == 16, "watch queue offset");
+_Static_assert(offsetof(keel_broadcast_i64_t, waiters) == 136, "broadcast queue offset");
 
 void keel_completion_init(keel_completion_t* c) { memset(c, 0, sizeof(*c)); }
 

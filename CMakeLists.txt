@@ -1836,7 +1836,8 @@ Path(sys.argv[2]).write_text(
         DEPENDS "${_keel_runtime_probe_generator}" "${_keel_runtime_probe_script}"
         VERBATIM)
     add_executable(keelc_runtime_native_sanitizers "${_keel_runtime_probe_source}")
-    target_link_libraries(keelc_runtime_native_sanitizers PRIVATE keel_rt_native_sanitizers)
+    target_link_libraries(keelc_runtime_native_sanitizers PRIVATE
+        keel_rt_native_sanitizers kova_rt_core keel_rt_native_sanitizers)
     add_test(NAME keelc_runtime_native_sanitizers COMMAND keelc_runtime_native_sanitizers)
     set_tests_properties(keelc_runtime_native_sanitizers PROPERTIES ENVIRONMENT
         "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1;LSAN_OPTIONS=exitcode=23")
@@ -2118,7 +2119,8 @@ function(keel_add_runtime_test module)
     set(target keelc_rt_${module}_tests)
     add_executable(${target} tests/rt_c99/test_rt_${module}.c)
     set_target_properties(${target} PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
-    target_link_libraries(${target} PRIVATE keel_rt)
+    # The Kova sync exports call back into the native carrier and OS adapters.
+    target_link_libraries(${target} PRIVATE keel_rt kova_rt_core keel_rt)
     keel_enable_warnings(${target})
     add_test(NAME ${target} COMMAND ${target})
 endfunction()
@@ -2228,7 +2230,7 @@ target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub kova_rt_c
 if(UNIX)
     add_executable(keelc_rt_stack_guard_tests tests/test_rt_stack_guard.c)
     set_target_properties(keelc_rt_stack_guard_tests PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF)
-    target_link_libraries(keelc_rt_stack_guard_tests PRIVATE keel_rt)
+    target_link_libraries(keelc_rt_stack_guard_tests PRIVATE keel_rt kova_rt_core keel_rt)
     keel_enable_warnings(keelc_rt_stack_guard_tests)
     add_test(NAME keelc_rt_stack_guard_tests COMMAND keelc_rt_stack_guard_tests)
     set_tests_properties(keelc_rt_stack_guard_tests PROPERTIES TIMEOUT 15)
@@ -2236,7 +2238,7 @@ endif()
 
 add_executable(keelc_stackless_coro_tests tests/rt_c99/test_stackless_coro.c)
 set_target_properties(keelc_stackless_coro_tests PROPERTIES C_STANDARD ${_keel_runtime_test_c_standard} C_EXTENSIONS OFF)
-target_link_libraries(keelc_stackless_coro_tests PRIVATE keel_rt)
+target_link_libraries(keelc_stackless_coro_tests PRIVATE keel_rt kova_rt_core keel_rt)
 keel_apply_rpath(keelc_stackless_coro_tests)
 add_dependencies(keelc_stackless_coro_tests kova)
 keel_enable_warnings(keelc_stackless_coro_tests)
