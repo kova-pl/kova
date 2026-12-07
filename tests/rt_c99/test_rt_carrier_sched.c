@@ -216,6 +216,45 @@ static void test_carrier_scope_reuse(void) {
     keel_local_sched_destroy(local);
 }
 
+#if !defined(_WIN32)
+static void check_stack_guard(void* address) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        struct rlimit no_core = {0, 0};
+        setrlimit(RLIMIT_CORE, &no_core);
+        signal(SIGSEGV, SIG_DFL);
+        signal(SIGBUS, SIG_DFL);
+        *(volatile char*)address = 1;
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
+          (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS));
+}
+
+static void test_guarded_stack_batch(void) {
+    enum { capacity = 8 };
+    keel_stack_pool_t pool;
+    CHECK(keel_stack_pool_init(&pool, capacity, KEEL_STACK_RECLAIM_DISABLED));
+    keel_stack_t* stacks[capacity + 2];
+    for (size_t i = 0; i < ARRAY_COUNT(stacks); ++i) {
+        stacks[i] = keel_stack_acquire(&pool);
+        CHECK(stacks[i]);
+    }
+    keel_stack_stats_t stats = keel_stack_pool_stats(&pool);
+    CHECK(stats.total_allocated > ARRAY_COUNT(stacks) && stats.cached_stacks > 0);
+    CHECK(stats.live_stacks == ARRAY_COUNT(stacks) && stats.pool_reused == 0);
+    for (size_t i = capacity; i < ARRAY_COUNT(stacks); ++i) {
+        check_stack_guard((char*)keel_stack_usable_low(stacks[i]) - 1);
+    }
+    for (size_t i = 0; i < ARRAY_COUNT(stacks); ++i) keel_stack_release(&pool, stacks[i]);
+    stats = keel_stack_pool_stats(&pool);
+    CHECK(stats.live_stacks == 0 && stats.cached_stacks == capacity);
+    keel_stack_pool_destroy(&pool);
+}
+#endif
+
 static void test_stack_pool(void) {
     keel_stack_pool_t pool; CHECK(keel_stack_pool_init(&pool, 2, 1)); keel_stack_t* stack = keel_stack_acquire(&pool); CHECK(stack != NULL);
     keel_machine_ctx_t machine = {0}; keel_stack_prepare(stack, &machine);
@@ -229,11 +268,7 @@ static void test_stack_pool(void) {
     unsigned char residency = 0;
 #endif
     CHECK(mincore(top_page, (size_t)page, &residency) == 0 && !(residency & 1));
-    pid_t guard = fork();
-    CHECK(guard >= 0); if (guard == 0) { struct rlimit no_core = {0, 0};
-        setrlimit(RLIMIT_CORE, &no_core); signal(SIGSEGV, SIG_DFL); signal(SIGBUS, SIG_DFL); *(volatile char*)machine.coro.stack_base = 1;
-        _exit(0); }
-    int status; CHECK(waitpid(guard, &status, 0) == guard && WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS));
+    check_stack_guard(machine.coro.stack_base);
 #endif
     keel_stack_release(&pool, stack); keel_stack_t* reused = keel_stack_acquire(&pool); CHECK(reused == stack); keel_stack_release(&pool, reused);
     keel_stack_stats_t stats = keel_stack_pool_stats(&pool); CHECK(stats.total_allocated == 1 && stats.pool_reused == 1 &&
@@ -1253,7 +1288,7 @@ int main(void) {
         test_concurrent_idle_stack_reclaim, test_park_stress, test_work_stealing_and_stack_churn, test_isolate_migrates_after_park, test_local_affinity, test_os_manager,
         test_worker_idle_sleep, test_ws_pingpong_wake_stress, test_wake_vs_destroy, test_run_next_fairness,
 #if !defined(_WIN32)
-        test_below_sp_redzone_boundary, test_below_sp_reclaim, test_runtime_stack_profiles,
+        test_guarded_stack_batch, test_below_sp_redzone_boundary, test_below_sp_reclaim, test_runtime_stack_profiles,
 #endif
     };
 

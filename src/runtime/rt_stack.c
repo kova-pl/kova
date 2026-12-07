@@ -690,34 +690,63 @@ static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
 #endif
 #endif
 
+#if !defined(_WIN32)
+enum { GUARDED_STACK_BATCH = 8 };
+
+static keel_stack_t* stack_create_guarded(size_t count) {
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || (uint64_t)page_size > (SIZE_MAX - KEEL_CORO_STACK_SIZE) / 2) return NULL;
+    size_t guard = (size_t)page_size;
+    size_t usable = ((KEEL_CORO_STACK_SIZE + guard - 1) / guard) * guard;
+    size_t stride = usable + guard;
+    if (stride > SIZE_MAX / count) return NULL;
+    size_t bytes = stride * count;
+    char* base = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return NULL;
+
+    /* Every slot starts inaccessible. Enable each usable range separately
+     * so even neighboring stacks have an OS-enforced guard between them. */
+    keel_stack_t* head = NULL;
+    for (size_t i = 0; i < count; ++i) {
+        char* slot = base + i * stride;
+        if (mprotect(slot + guard, usable, PROT_READ | PROT_WRITE)) goto fail;
+        keel_stack_t* stack = calloc(1, sizeof(*stack));
+        if (!stack) goto fail;
+        stack->base = slot;
+        stack->bytes = stride;
+        stack->guard = guard;
+        stack->next = head;
+        head = stack;
+    }
+    return head;
+
+fail:
+    while (head) {
+        keel_stack_t* stack = head;
+        head = stack->next;
+        free(stack);
+    }
+    if (munmap(base, bytes)) abort();
+    return NULL;
+}
+#endif
+
 static keel_stack_t* stack_create(void) {
+#if defined(_WIN32)
     keel_stack_t* stack = calloc(1, sizeof(*stack));
     if (!stack) return NULL;
-#if defined(_WIN32)
     stack->bytes = KEEL_CORO_STACK_SIZE;
     /* Start with a page of commit. The OS owns the growth guard and
      * rounds the commit up to the system page size. */
     stack->base = CreateFiberEx(4096, stack->bytes, FIBER_FLAG_FLOAT_SWITCH, fiber_entry, NULL);
-    if (!stack->base) goto fail;
-#else
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0 || (uint64_t)page_size > (SIZE_MAX - KEEL_CORO_STACK_SIZE) / 2) goto fail;
-    stack->guard = (size_t)page_size;
-    size_t usable = ((KEEL_CORO_STACK_SIZE + stack->guard - 1) / stack->guard) * stack->guard;
-    stack->bytes = usable + stack->guard;
-    stack->base = mmap(NULL, stack->bytes, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (stack->base == MAP_FAILED) goto fail;
-    if (mprotect(stack->base, stack->guard, PROT_NONE)) {
-        munmap(stack->base, stack->bytes);
-        goto fail;
+    if (!stack->base) {
+        free(stack);
+        return NULL;
     }
-#endif
     return stack;
-
-fail:
-    free(stack);
-    return NULL;
+#else
+    return stack_create_guarded(1);
+#endif
 }
 
 static void stack_destroy(keel_stack_t* stack) {
@@ -908,11 +937,25 @@ keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool) {
 #endif
     keel_os_mutex_lock(&pool->gate);
     keel_stack_t* stack = pool->head;
+#if !defined(_WIN32)
+    /* Wait for a burst before reserving extra stacks. Unused slots count
+     * against the same idle limit as returned stacks. Each can be unmapped
+     * independently if the pool is full when a task returns it. */
+    if (!stack && pool->capacity >= GUARDED_STACK_BATCH &&
+        pool->stats.live_stacks >= pool->capacity) {
+        stack = stack_create_guarded(GUARDED_STACK_BATCH);
+        if (stack) {
+            pool->cached = GUARDED_STACK_BATCH;
+            pool->stats.total_allocated += GUARDED_STACK_BATCH;
+        }
+    }
+#endif
     if (stack) {
         pool->head = stack->next;
         --pool->cached;
         pool->stats.cached_stacks = pool->cached;
-        ++pool->stats.pool_reused;
+        pool->stats.pool_reused += stack->used;
+        stack->used = true;
         ++pool->stats.live_stacks;
         keel_os_mutex_unlock(&pool->gate);
         return stack;
@@ -921,6 +964,7 @@ keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool) {
 
     stack = stack_create();
     if (stack) {
+        stack->used = true;
         keel_os_mutex_lock(&pool->gate);
         ++pool->stats.total_allocated;
         ++pool->stats.live_stacks;
