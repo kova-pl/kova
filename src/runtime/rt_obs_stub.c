@@ -300,8 +300,6 @@ keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
         free(stub);
         return NULL;
     }
-#endif
-#if !defined(_WIN32)
     stub->listener = -1;
     stub->peer_uid = config->peer_uid_configured ? (uid_t)config->peer_uid : geteuid();
 #endif
@@ -321,23 +319,19 @@ keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
 }
 
 void keel_obs_destroy(keel_obs_stub_t *stub) {
+    if (!stub) return;
 #if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
     keel_obs_windows_stop(stub);
 #endif
 #if !defined(_WIN32)
-    if (stub && stub->listener >= 0) {
+    if (stub->listener >= 0) {
         close(stub->listener);
         unlink(stub->socket_path);
     }
-#endif
-    if (stub) {
-#if !defined(_WIN32)
-        if (stub->rings)
-            munmap(stub->rings, stub->ring_bytes);
+    if (stub->rings) munmap(stub->rings, stub->ring_bytes);
 #else
-        free(stub->rings);
+    free(stub->rings);
 #endif
-    }
     free(stub);
 }
 
@@ -645,21 +639,6 @@ static uint64_t refresh_lease(keel_obs_stub_t *stub) {
     return now;
 }
 
-keel_obs_status_t keel_obs_read_ring(keel_obs_stub_t *stub, const keel_obs_poll_req_t *req,
-                                     keel_obs_read_page_t *page) {
-    if (!stub || !req || !page)
-        return KEEL_OBS_BAD_REQUEST;
-    if (!auth_matches(&req->auth, &stub->config.auth))
-        return KEEL_OBS_DENIED;
-    refresh_lease(stub);
-    if (!atomic_load(&stub->active_site) || req->lease_id != stub->used_keys)
-        return KEEL_OBS_EXPIRED;
-    if (!valid_poll(stub, req))
-        return KEEL_OBS_BAD_REQUEST;
-    page->count = read_ring(stub, req->worker_id, req->limit, &page->window, page->records);
-    return KEEL_OBS_OK;
-}
-
 static keel_obs_status_t request(keel_obs_stub_t *stub, uint16_t opcode,
                                  keel_obs_payload_t *body, uint32_t *len, uint32_t *admission) {
     const uint32_t input = *len;
@@ -747,6 +726,41 @@ keel_obs_status_t keel_obs_request(keel_obs_stub_t *stub, uint16_t opcode,
                                     keel_obs_payload_t *body, uint32_t *len) {
     uint32_t admission = 0;
     return request(stub, opcode, body, len, &admission);
+}
+
+typedef struct {
+    keel_obs_wire_hdr_t hdr;
+    keel_obs_payload_t body;
+} obs_frame_t;
+
+_Static_assert(offsetof(obs_frame_t, body) == sizeof(keel_obs_wire_hdr_t),
+               "contiguous frame");
+
+static bool obs_wire_version_valid(const keel_obs_wire_hdr_t *hdr) {
+    return hdr->magic == KEEL_OBS_WIRE_MAGIC && hdr->version == KEEL_OBS_WIRE_VERSION;
+}
+
+static bool obs_lease_admission_requested(const keel_obs_wire_hdr_t *hdr) {
+    return hdr->opcode == KEEL_OBS_OP_OPEN_LEASE && hdr->flags == KEEL_OBS_WIRE_LEASE_ADMISSION;
+}
+
+static bool obs_request_fields_valid(const keel_obs_wire_hdr_t *hdr) {
+    return !hdr->status && (!hdr->flags || obs_lease_admission_requested(hdr)) &&
+           hdr->payload_len <= KEEL_OBS_WIRE_MAX_PAYLOAD;
+}
+
+static size_t obs_reply(keel_obs_stub_t *stub, obs_frame_t *frame, bool valid) {
+    keel_obs_wire_hdr_t *hdr = &frame->hdr;
+    uint32_t admission = 0;
+    if (valid) {
+        hdr->status = request(stub, hdr->opcode, &frame->body, &hdr->payload_len, &admission);
+    } else {
+        hdr->status = KEEL_OBS_BAD_REQUEST;
+        hdr->payload_len = 0;
+    }
+    hdr->flags = obs_lease_admission_requested(hdr) ? admission : 0;
+    hdr->crc32 = keel_obs_wire_crc32(hdr, &frame->body);
+    return sizeof(*hdr) + hdr->payload_len;
 }
 
 #if !defined(_WIN32)
@@ -1047,9 +1061,17 @@ static bool uds_transfer(int fd, const void *request, void *reply, size_t len,
 }
 
 static bool uds_wire_header_valid(const keel_obs_wire_hdr_t *hdr) {
-    return hdr->magic == KEEL_OBS_WIRE_MAGIC && hdr->version == KEEL_OBS_WIRE_VERSION &&
+    return obs_wire_version_valid(hdr) &&
            hdr->opcode >= KEEL_OBS_OP_GET_MANIFEST && hdr->opcode <= KEEL_OBS_OP_POLL_RING &&
            hdr->status <= KEEL_OBS_BREAKER_OPEN && hdr->payload_len <= KEEL_OBS_WIRE_MAX_PAYLOAD;
+}
+
+static int uds_open_socket(void) {
+#if defined(__linux__)
+    return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+#else
+    return socket(AF_UNIX, SOCK_STREAM, 0);
+#endif
 }
 
 size_t keel_obs_uds_exchange(int directory_fd, const char *name,
@@ -1065,16 +1087,12 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
         return 0;
     const uint64_t expires = deadline(now, (uint64_t)timeout_ms * 1000000);
     memcpy(&tx, request, sizeof(tx));
-    if (!uds_wire_header_valid(&tx) || tx.status || tx.payload_len != request_size - sizeof(tx) ||
-        (tx.flags && (tx.opcode != KEEL_OBS_OP_OPEN_LEASE || tx.flags != KEEL_OBS_WIRE_LEASE_ADMISSION)) ||
+    if (!uds_wire_header_valid(&tx) || !obs_request_fields_valid(&tx) ||
+        tx.payload_len != request_size - sizeof(tx) ||
         tx.crc32 != keel_obs_wire_crc32(&tx, (const unsigned char *)request + sizeof(tx)) ||
         !uds_identity_matches(directory_fd, name, identity) || obs_monotonic_now() >= expires)
         return 0;
-#if defined(__linux__)
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-#else
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-#endif
+    int fd = uds_open_socket();
     if (fd < 0)
         return 0;
     size_t size = 0;
@@ -1293,15 +1311,11 @@ int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
         return -1;
     addr.sun_family = AF_UNIX;
     memcpy(addr.sun_path, path, len + 1);
-#if defined(__linux__)
-    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    int fd = uds_open_socket();
     if (fd < 0)
         return -1;
-#else
+#if !defined(__linux__)
     addr.sun_len = sizeof(addr);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0)
-        return -1;
     if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
         close(fd);
         return -1;
@@ -1319,14 +1333,6 @@ int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
     return -1;
 }
 
-typedef struct {
-    keel_obs_wire_hdr_t hdr;
-    keel_obs_payload_t body;
-} obs_frame_t;
-
-_Static_assert(offsetof(obs_frame_t, body) == sizeof(keel_obs_wire_hdr_t),
-               "contiguous frame");
-
 static int serve_peer(keel_obs_stub_t *stub, int fd) {
     const struct timeval timeout = {0, 100000};
     if (!peer_matches(fd, stub->peer_uid) ||
@@ -1342,28 +1348,14 @@ static int serve_peer(keel_obs_stub_t *stub, int fd) {
     obs_frame_t msg;
     keel_obs_wire_hdr_t *hdr = &msg.hdr;
     if (recv(fd, hdr, sizeof(*hdr), MSG_WAITALL) != (ssize_t)sizeof(*hdr) ||
-        hdr->magic != KEEL_OBS_WIRE_MAGIC || hdr->version != KEEL_OBS_WIRE_VERSION)
+        !obs_wire_version_valid(hdr))
         return -1;
 
-    uint32_t len = hdr->payload_len;
-    uint32_t status = KEEL_OBS_BAD_REQUEST;
-    uint32_t admission = 0;
-    const bool wants_admission = hdr->opcode == KEEL_OBS_OP_OPEN_LEASE &&
-                                 hdr->flags == KEEL_OBS_WIRE_LEASE_ADMISSION;
-    if (len <= KEEL_OBS_WIRE_MAX_PAYLOAD && len <= sizeof(msg.body) &&
-        (!hdr->flags || wants_admission) && !hdr->status &&
+    const uint32_t len = hdr->payload_len;
+    const bool valid = obs_request_fields_valid(hdr) && len <= sizeof(msg.body) &&
         (!len || recv(fd, &msg.body, len, MSG_WAITALL) == (ssize_t)len) &&
-        hdr->crc32 == keel_obs_wire_crc32(hdr, &msg.body)) {
-        status = request(stub, hdr->opcode, &msg.body, &len, &admission);
-    } else {
-        len = 0;
-    }
-
-    hdr->flags = wants_admission ? admission : 0;
-    hdr->status = status;
-    hdr->payload_len = len;
-    hdr->crc32 = keel_obs_wire_crc32(hdr, &msg.body);
-    const size_t reply_len = sizeof(*hdr) + len;
+        hdr->crc32 == keel_obs_wire_crc32(hdr, &msg.body);
+    const size_t reply_len = obs_reply(stub, &msg, valid);
 #if defined(MSG_NOSIGNAL)
     const int send_flags = MSG_NOSIGNAL;
 #else

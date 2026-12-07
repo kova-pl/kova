@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -34,6 +35,11 @@ def relative_path(value):
     return bool(value and not path.is_absolute() and not path.anchor
                 and "\\" not in value and ":" not in value and ".." not in path.parts
                 and value == path.as_posix() and value != ".")
+
+
+def invocation_key(case):
+    return (case["command"], case["source"], case.get("cwd", ""), case.get("variant", ""),
+            case.get("env", {}).get("KEEL_LOG", "0"))
 
 
 def load_manifest():
@@ -62,7 +68,7 @@ def load_manifest():
         if env not in ({}, {"KEEL_LOG": "0"}, {"KEEL_LOG": "1"}, {"KEEL_PREVIEWS": ""}):
             raise ValueError(f"invalid environment for {source}: {env!r}")
         # Default values supplied explicitly describe the same invocation.
-        key = (command, source, cwd, variant, env.get("KEEL_LOG", "0"))
+        key = invocation_key(case)
         if key in seen:
             raise ValueError(f"duplicate sentinel: {key}")
         seen.add(key)
@@ -265,7 +271,8 @@ def diagnostics(stderr, base, work):
 
 
 def run_case(compiler, case, work, env, frozen_metadata):
-    env = {**env, "TMPDIR": str(work), "TMP": str(work), "TEMP": str(work), **case.get("env", {})}
+    env = {**env, "TMPDIR": str(work), "TMP": str(work), "TEMP": str(work),
+           "KEEL_LOCAL_CACHE_DIR": str(work / "local-cache"), **case.get("env", {})}
     compiler, path, argument = prepare_case(compiler, case, work, env, frozen_metadata)
     if not path.is_file() and not (case["command"] == "build" and path.is_dir()):
         raise ValueError(f"fixture is missing: {path}")
@@ -299,10 +306,21 @@ def run_case(compiler, case, work, env, frozen_metadata):
     return failures
 
 
+def positive_jobs(value):
+    jobs = int(value)
+    if jobs < 1:
+        raise argparse.ArgumentTypeError("jobs must be at least 1")
+    return jobs
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("keelc", type=Path, help="public Stage-1 compiler")
-    compiler = parser.parse_args().keelc.resolve()
+    parser.add_argument("--jobs", type=positive_jobs,
+                        default=os.environ.get("KEEL_SENTINEL_JOBS", str(min(4, os.cpu_count() or 1))),
+                        help="subprocess workers (defaults to KEEL_SENTINEL_JOBS or up to 4 CPUs)")
+    args = parser.parse_args()
+    compiler = args.keelc.resolve()
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         parser.error(f"missing compiler executable: {compiler}")
     try:
@@ -314,27 +332,38 @@ def main():
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(f"invalid golden manifest: {error}")
 
+    cases = sorted(manifest["cases"], key=invocation_key)
     passed = 0
     with TemporaryDirectory(prefix="keel-stage1-golden-") as temporary:
         temporary = Path(temporary).resolve()
+        global_cache = os.environ.get("KEEL_GLOBAL_CACHE_DIR")
+        # Resolve relative paths before spawning subprocesses in per-case directories.
+        cache = Path(global_cache).resolve() if global_cache else temporary / "global-cache"
+        # KEEL_CACHE_DIR takes precedence over the shared CAS root.
         env = {**os.environ, "KEEL_LOG": "0", "KEEL_PREVIEWS": "",
-               "KEEL_CACHE_DIR": str(temporary / "frontend-cache"),
-               "KEEL_GLOBAL_CACHE_DIR": str(temporary / "global-cache")}
-        for index, case in enumerate(manifest["cases"], 1):
+               "KEEL_CACHE_DIR": "", "KEEL_GLOBAL_CACHE_DIR": str(cache)}
+
+        def run_item(item):
+            index, case = item
             work = temporary / str(index)
-            work.mkdir()
             try:
-                failures = run_case(compiler, case, work, env, frozen_metadata)
+                work.mkdir()
+                return run_case(compiler, case, work, env, frozen_metadata)
             except (OSError, ValueError, subprocess.TimeoutExpired) as error:
-                failures = [str(error)]
-            if failures:
-                context = {key: case[key] for key in ("cwd", "variant", "env") if key in case}
-                label = f"{case['command']} {case['source']}"
-                if context:
-                    label += f" {context}"
-                print(f"FAIL {label}", *failures, sep="\n  ", file=sys.stderr)
-            else:
-                passed += 1
+                return [str(error)]
+
+        with ThreadPoolExecutor(max_workers=args.jobs) as executor:
+            # map yields in case order even when workers finish out of order.
+            results = executor.map(run_item, enumerate(cases, 1))
+            for case, failures in zip(cases, results):
+                if failures:
+                    context = {key: case[key] for key in ("cwd", "variant", "env") if key in case}
+                    label = f"{case['command']} {case['source']}"
+                    if context:
+                        label += f" {context}"
+                    print(f"FAIL {label}", *failures, sep="\n  ", file=sys.stderr)
+                else:
+                    passed += 1
     print(f"{passed}/{SENTINEL_COUNT} Stage-1 golden sentinels passed", flush=True)
     return int(passed != SENTINEL_COUNT)
 

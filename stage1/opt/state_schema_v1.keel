@@ -1,0 +1,153 @@
+//! KOV-371 state retention and transactional field mapping for a component slot.
+
+package keelc_stage1
+
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+pub enum StateSchemaKind { Opaque, PureRecord }
+
+pub struct StateFieldV1 {
+    pub field_id: u64,
+    pub nominal_type_id: u64,
+    pub semantic_version: u64,
+    pub offset: i64,
+    pub size: i64,
+}
+
+pub struct StateSchemaV1 {
+    pub component_key_hash: u64,
+    pub slot_id: u64,
+    pub nominal_type_id: u64,
+    pub layout_bytes: i64,
+    pub semantic_version: u64,
+    pub initializer_hash: u64,
+    pub kind: StateSchemaKind,
+    pub fields: Vec[StateFieldV1],
+    pub has_active_borrow_or_handle: bool,
+    pub type_ops_code_epoch: u64,
+}
+
+pub enum StateSchemaError {
+    InvalidSchema,
+    InvalidValueSize,
+    ActiveBorrowOrHandle,
+    OutOfMemory,
+}
+
+pub enum StateSchemaTransition {
+    // Keep the caller's existing value and its owner.
+    Retained,
+    // Initialize just this slot from the next initializer.
+    LocalReset,
+    // The caller owns this staged value and chooses when to publish it.
+    Migrated(ByteBuffer),
+}
+
+fn state_schema_valid(schema: StateSchemaV1) -> bool {
+    if schema.layout_bytes < 0 || (schema.kind == StateSchemaKind.Opaque && !schema.fields.is_empty()) {
+        return false
+    }
+    let mut i = 0
+    while i < schema.fields.len() {
+        let field = schema.fields.index_get(i)
+        if field.offset < 0 || field.size <= 0 || field.offset > schema.layout_bytes ||
+            field.size > schema.layout_bytes - field.offset { return false }
+        let mut j = 0
+        while j < i {
+            let prior = schema.fields.index_get(j)
+            if field.field_id == prior.field_id ||
+                (field.offset < prior.offset + prior.size && prior.offset < field.offset + field.size) {
+                return false
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn state_schema_field(fields: Vec[StateFieldV1], id: u64) -> Option[StateFieldV1] {
+    for field in fields {
+        if field.field_id == id { return Some(field) }
+    }
+    return None
+}
+
+fn state_schema_same_slot(old: StateSchemaV1, next: StateSchemaV1) -> bool {
+    return old.component_key_hash == next.component_key_hash && old.slot_id == next.slot_id
+}
+
+fn state_schema_same_field_value(old: StateFieldV1, next: StateFieldV1) -> bool {
+    return old.nominal_type_id == next.nominal_type_id &&
+        old.semantic_version == next.semantic_version && old.size == next.size
+}
+
+fn state_schema_exact(old: StateSchemaV1, next: StateSchemaV1) -> bool {
+    if !state_schema_same_slot(old, next) || old.nominal_type_id != next.nominal_type_id ||
+        old.layout_bytes != next.layout_bytes || old.semantic_version != next.semantic_version ||
+        old.initializer_hash != next.initializer_hash || old.kind != next.kind ||
+        old.fields.len() != next.fields.len() { return false }
+    for field in next.fields {
+        let Some(prior) = state_schema_field(old.fields, field.field_id) else { return false }
+        if !state_schema_same_field_value(prior, field) || prior.offset != field.offset { return false }
+    }
+    return true
+}
+
+pub fn state_schema_can_retain(old: StateSchemaV1, next: StateSchemaV1) -> bool {
+    return !old.has_active_borrow_or_handle && !next.has_active_borrow_or_handle &&
+        state_schema_valid(old) && state_schema_valid(next) && state_schema_exact(old, next)
+}
+
+// TypeOps code stays pinned until its value is dropped once. Sequence
+// positions come from the owner's cleanup log.
+pub fn state_schema_abort_cleanup_valid(drop_seq: i64, guard_release_seq: i64, drop_count: i64) -> bool {
+    return drop_count == 1 && drop_seq >= 0 && drop_seq < guard_release_seq
+}
+
+// PureRecord descriptions cover independent byte ranges with stable field IDs.
+// The owner keeps the old value and its TypeOps guard through this operation.
+// Inheritance of ownership for opaque values belongs to the owner.
+pub fn state_schema_transition(old: StateSchemaV1, next: StateSchemaV1,
+        old_value: ByteBuffer, next_initializer: ByteBuffer) -> Result[StateSchemaTransition, StateSchemaError] {
+    if !state_schema_valid(old) || !state_schema_valid(next) { return Err(StateSchemaError.InvalidSchema) }
+    if old_value.len() != old.layout_bytes || next_initializer.len() != next.layout_bytes {
+        return Err(StateSchemaError.InvalidValueSize)
+    }
+    if old.has_active_borrow_or_handle || next.has_active_borrow_or_handle {
+        return Err(StateSchemaError.ActiveBorrowOrHandle)
+    }
+    if state_schema_exact(old, next) { return Ok(StateSchemaTransition.Retained) }
+    if !state_schema_same_slot(old, next) || old.nominal_type_id != next.nominal_type_id ||
+        old.kind != StateSchemaKind.PureRecord || next.kind != StateSchemaKind.PureRecord {
+        return Ok(StateSchemaTransition.LocalReset)
+    }
+
+    // Validate the complete map before allocating the single staging buffer.
+    for field in next.fields {
+        if let Some(prior) = state_schema_field(old.fields, field.field_id) {
+            if !state_schema_same_field_value(prior, field) { return Ok(StateSchemaTransition.LocalReset) }
+        }
+    }
+    let staged = next_initializer.slice_owned(0, next_initializer.len()) catch {
+        return Err(StateSchemaError.OutOfMemory)
+    }
+    for field in next.fields {
+        if let Some(prior) = state_schema_field(old.fields, field.field_id) {
+            let mut i = 0
+            while i < field.size {
+                let Some(byte) = old_value.at(prior.offset + i) else {
+                    staged.destroy()
+                    return Err(StateSchemaError.InvalidValueSize)
+                }
+                staged.set(field.offset + i, byte) catch {
+                    staged.destroy()
+                    return Err(StateSchemaError.InvalidValueSize)
+                }
+                i += 1
+            }
+        }
+    }
+    return Ok(StateSchemaTransition.Migrated(staged))
+}

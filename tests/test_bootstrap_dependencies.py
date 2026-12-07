@@ -33,7 +33,7 @@ def run(command: list[str], *, expect_failure: bool = False) -> str:
 
 def copy_source_tree(source: Path, clone: Path, *, fast: bool) -> None:
     # The prebuilt backend configuration only needs the Stage-1 project inputs.
-    fast_roots = {"CMakeLists.txt", "scripts", "stage1", "std"}
+    fast_roots = {"CMakeLists.txt", "cmake", "rt", "scripts", "stage1", "std", "x"}
 
     def ignored(directory: str, names: list[str]) -> set[str]:
         excluded = {".git", ".cache", "__pycache__"}
@@ -50,13 +50,16 @@ def copy_source_tree(source: Path, clone: Path, *, fast: bool) -> None:
 def write_bootstrap_probe(probe: Path, compiler: Path) -> None:
     probe.write_text(
         f"""from pathlib import Path
+import os
 import subprocess
 import sys
 
 if sys.argv[1:4] != ["build", {STAGE1_ENTRY!r}, "-o"] or len(sys.argv) < 5:
     sys.exit(f"unexpected bootstrap arguments: {{sys.argv[1:]!r}}")
 
-result = subprocess.run([{str(compiler)!r}, "check", sys.argv[2]])
+source = Path.cwd()
+env = {{**os.environ, "KEEL_INSTALLED_ROOT": str(source), "KEEL_STD_DIR": str(source / "std")}}
+result = subprocess.run([{str(compiler)!r}, "check", sys.argv[2]], env=env)
 if result.returncode:
     sys.exit(result.returncode)
 

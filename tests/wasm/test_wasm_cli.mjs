@@ -25,7 +25,8 @@ function cli(compiler, args, cwd, env = {}) {
 }
 
 function build(compiler, input, output, cwd, extra, env = {}) {
-  return cli(compiler, ["build", input, "--release", "-o", output, ...extra], cwd, env).stderr
+  return cli(compiler, ["build", input, "--release", "-o", output, ...extra], cwd, env)
+    .stderr.replaceAll("\r\n", "\n")
 }
 
 async function standalone(compiler, work, stage1) {

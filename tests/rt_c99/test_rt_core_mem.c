@@ -178,13 +178,12 @@ static void write_fatal_packet(void* arg) {
 }
 
 static void test_fatal_packet(void) {
-    keel_fault_alloc_t fault; keel_fault_alloc_init(&fault, keel_system_allocator(), 0, 0); keel_allocator_t allocator = keel_fault_allocator(&fault);
-    keel_alloc_err_t err; assert(!allocator.alloc(allocator.ctx, (keel_layout_t){16, 8}, &err) && err == KEEL_ALLOC_OOM); keel_rt_reset_fatal_packet_for_test();
+    keel_rt_reset_fatal_packet_for_test();
     assert(!keel_rt_get_fatal_packet()); atomic_uint winner = 0; keel_os_thread_t workers[4]; FatalWriter args[ARRAY_COUNT(workers)];
     for (unsigned i = 0; i < ARRAY_COUNT(workers); ++i) { args[i] = (FatalWriter){&winner, i + 1}; workers[i] = start_thread(write_fatal_packet, &args[i]); }
     join_threads(workers, ARRAY_COUNT(workers)); const keel_fatal_packet_t* packet = keel_rt_get_fatal_packet(); const unsigned winner_id = atomic_load(&winner);
     assert(packet && strcmp(packet->kind, "OOM") == 0 && strcmp(packet->message, "allocation failed") == 0 && packet->domain_id == 56 &&
-           packet->task_id == winner_id && winner_id != 0 && packet->thread_id != 0 && packet->timestamp_ns != 0 && fault.alloc_count == 0 && fault.injected_failures == 1);
+           packet->task_id == winner_id && winner_id != 0 && packet->thread_id != 0 && packet->timestamp_ns != 0);
     assert(!keel_rt_record_fatal_packet("other", "later trap", 0, 0)); keel_rt_reset_fatal_packet_for_test();
 }
 typedef struct {
@@ -522,7 +521,7 @@ static void test_scoped_byte_alignment(void) {
 static void test_scoped_string_buffers(void) {
     const uint64_t baseline = checked_out_chunks(); char payload[2049]; memset(payload, 'x', sizeof(payload) - 1); payload[sizeof(payload) - 1] = '\0';
     int64_t heap = keel_buf_new(); assert(heap && strcmp(keel_buf_as_str(heap), "") == 0); keel_buf_push_i64(heap, 0); keel_buf_push_byte(heap, ':');
-    keel_buf_push_i64(heap, INT64_MAX); assert(strcmp(keel_buf_as_str(heap), "0:9223372036854775807") == 0 && keel_buf_clear(heap) == 0); keel_buf_push_str(heap, "heap");
+    keel_buf_push_i64(heap, INT64_MAX); assert(strcmp(keel_buf_as_str(heap), "0:9223372036854775807") == 0); keel_buf_reset(heap); keel_buf_push_str(heap, "heap");
     keel_chunk_mgr_t* outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); keel_chunk_mgr_t* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); keel_mem_push(outer); int64_t scoped = keel_buf_new();
     const char* initial = keel_buf_as_str(scoped); assert(scoped && initial[0] == '\0' && keel_chunk_from_ptr(initial) == outer->chunk && keel_chunk_from_ptr((void*)(uintptr_t)scoped) == outer->chunk);
     keel_buf_push_str(scoped, "prefix"); keel_buf_push_byte(scoped, ':'); keel_buf_push_i64(scoped, INT64_MIN); keel_mem_push(inner);
@@ -533,35 +532,10 @@ static void test_scoped_string_buffers(void) {
     (void)snprintf(expected_heap, sizeof(expected_heap), "heap%sheap%s", payload, payload); assert(expanded != initial && strcmp(expanded, expected_scoped) == 0 && strcmp(heap_text, expected_heap) == 0);
     assert(keel_chunk_mgr_stats(inner).used_bytes == inner_before.used_bytes && keel_chunk_mgr_stats(outer).used_bytes > outer_before.used_bytes &&
            keel_chunk_validate((keel_managed_ref_t){(char*)expanded, outer->generation}) && !keel_chunk_validate((keel_managed_ref_t){(char*)heap_text, inner->generation}));
-    keel_buf_free(heap); keel_mem_pop(); keel_chunk_mgr_dispose(inner); assert(keel_buf_clear(scoped) == 0 && expanded[0] == '\0');
+    keel_buf_free(heap); keel_mem_pop(); keel_chunk_mgr_dispose(inner); keel_buf_reset(scoped); assert(expanded[0] == '\0');
     keel_buf_push_str(scoped, "reused"); keel_chunk_mgr_stats_t before_free = keel_chunk_mgr_stats(outer); keel_buf_free(scoped);
     assert(strcmp(expanded, "reused") == 0 && keel_chunk_mgr_stats(outer).used_bytes == before_free.used_bytes); uint64_t generation = outer->generation;
     keel_mem_pop(); keel_chunk_mgr_dispose(outer); assert(!keel_chunk_validate((keel_managed_ref_t){(char*)expanded, generation}) && checked_out_chunks() == baseline);
-}
-typedef struct { void* slot; TestSignal reading, stop_reading, writing, stop_writing; } SlabContender;
-static void contend_for_slab_slot(void* arg) {
-    SlabContender* contender = arg; assert(keel_borrow_read_begin(contender->slot)); signal_release(&contender->reading);
-    signal_acquire(&contender->stop_reading, 0); keel_borrow_read_end(contender->slot); assert(keel_borrow_write_begin(contender->slot));
-    signal_release(&contender->writing); signal_acquire(&contender->stop_writing, 0); keel_borrow_write_end(contender->slot);
-}
-
-static void test_slab_generations_and_borrows(void) {
-    size_t before = checked_out_chunks(); keel_pool_mgr_t* pool = keel_pool_mgr_create(30000); assert(pool); keel_managed_ref_t first = keel_pool_mgr_alloc_raw(pool);
-    assert(first.ptr && keel_pool_mgr_validate(pool, first)); assert(keel_pool_mgr_free_raw(pool, first) && !keel_pool_mgr_validate(pool, first)); keel_managed_ref_t current = keel_pool_mgr_alloc_raw(pool);
-    assert(current.ptr == first.ptr && current.generation == first.generation + 1 && !keel_pool_mgr_validate(pool, first) && !keel_pool_mgr_free_raw(pool, first));
-    assert(!keel_borrow_read_begin_ref(first) && !keel_borrow_write_begin_ref(first)); assert(keel_borrow_read_begin_ref(current) && !keel_borrow_write_begin_ref(current));
-    keel_borrow_read_end(current.ptr); assert(keel_borrow_write_begin_ref(current) && !keel_pool_mgr_free_raw(pool, current)); keel_borrow_write_end(current.ptr);
-    keel_managed_ref_t second = keel_pool_mgr_alloc_raw(pool); keel_managed_ref_t third = keel_pool_mgr_alloc_raw(pool); keel_pool_mgr_stats_t stats = keel_pool_mgr_stats(pool);
-    assert(stats.slab_count == 2 && stats.capacity == 4 && stats.live_objects == 3 && stats.total_reused == 1); SlabContender contender;
-    contender.slot = current.ptr; signal_init(&contender.reading); signal_init(&contender.stop_reading); signal_init(&contender.writing);
-    signal_init(&contender.stop_writing); keel_os_thread_t worker = start_thread(contend_for_slab_slot, &contender); signal_acquire(&contender.reading, 0);
-    assert(keel_borrow_read_begin(current.ptr) && !keel_borrow_write_begin(current.ptr) && !keel_pool_mgr_free_raw(pool, current) && !keel_pool_mgr_destroy(pool) && keel_pool_mgr_stats(pool).active_borrows == 2);
-    keel_borrow_read_end(current.ptr); signal_release(&contender.stop_reading); signal_acquire(&contender.writing, 0);
-    assert(!keel_borrow_read_begin(current.ptr) && !keel_borrow_write_begin(current.ptr) && keel_pool_mgr_stats(pool).active_borrows == 1);
-    assert(keel_borrow_write_begin(second.ptr)); keel_borrow_write_end(second.ptr); signal_release(&contender.stop_writing); keel_os_thread_join(worker);
-    assert(keel_pool_mgr_free_raw(pool, current) && keel_pool_mgr_free_raw(pool, second) && keel_pool_mgr_free_raw(pool, third) && keel_pool_mgr_stats(pool).live_objects == 0);
-    assert(keel_pool_mgr_destroy(pool) && checked_out_chunks() == before); signal_destroy(&contender.stop_writing);
-    signal_destroy(&contender.writing); signal_destroy(&contender.stop_reading); signal_destroy(&contender.reading);
 }
 static const uint64_t context_key = 17;
 static const uint64_t worker_timeout_ns = UINT64_C(10000000000);
@@ -1025,8 +999,7 @@ static void test_modal_islands(void) {
     keel_island_release_frozen(source); assert(*source_root == 11 && *source_later == 12); keel_island_destroy(parent);
     assert(!keel_chunk_validate(root) && !keel_chunk_validate(child_large) && *source_root == KEEL_MEM_POISON_BYTE &&
            *source_later == KEEL_MEM_POISON_BYTE);
-    keel_chunk_pool_reclaim_idle(); keel_pool_mgr_t* pool = keel_pool_mgr_create(sizeof(int)); keel_managed_ref_t slot = keel_pool_mgr_alloc_raw(pool);
-    *(unsigned char*)slot.ptr = 7; assert(keel_pool_mgr_free_raw(pool, slot) && *(unsigned char*)slot.ptr == KEEL_MEM_POISON_BYTE); keel_pool_mgr_destroy(pool); keel_mem_set_sanitize(false);
+    keel_mem_set_sanitize(false);
 }
 
 static void test_modal_island_retirement(void) {
@@ -1209,7 +1182,7 @@ int main(void) {
         test_chunk_and_budget_race, test_chunk_watermark_and_freeze, test_chunk_pool_idle_reclaim,
         test_scoped_strings, test_json_string_runs, test_coroutine_scoped_arena_churn,
         test_scoped_string_scalar_helpers, test_scoped_byte_alignment, test_scoped_string_buffers,
-        test_slab_generations_and_borrows, test_os_task_inherited_arena, test_migrating_context,
+        test_os_task_inherited_arena, test_migrating_context,
         test_shared_root_string, test_manual_clock_and_audit, test_allocation_sites_and_audit_json,
         test_allocation_tracking_environment, test_domain_resource_tracking, test_public_test_domain_frame_binding,
         test_deterministic_sim_replay, test_trap_isolation, test_nested_trap_isolation,

@@ -4,7 +4,7 @@ import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.crypto.{sha256_hex_bytes_buf}
 import std.fmt.{fmt_i64}
-import std.fs.{OsFs}
+import build_cas
 import std.text.scan.{byte_at, byte_len, byte_slice, ends_with, starts_with}
 import std.text.ops.{to_lower}
 import std.unicode.text.{default_nfc_limits, nfc}
@@ -166,7 +166,7 @@ fn discover_directory(backend: InputDiscoveryBackend, snapshot: InputDiscoverySn
     return Ok(sha256_hex_bytes_buf(listing))
 }
 
-fn same_stamp(a: InputFileStamp, b: InputFileStamp) -> bool {
+pub fn input_stamp_equal(a: InputFileStamp, b: InputFileStamp) -> bool {
     return a.device == b.device && a.inode == b.inode && a.size == b.size &&
         a.mtime_ns == b.mtime_ns && a.ctime_ns == b.ctime_ns &&
         a.link_ctime_ns == b.link_ctime_ns && a.target == b.target
@@ -175,7 +175,7 @@ fn same_stamp(a: InputFileStamp, b: InputFileStamp) -> bool {
 fn reusable(previous: IndexedInput, current: InputFileStamp, options: InputDiscoveryOptions,
               path: String) -> bool {
     if !options.metadata_reliable || options.watcher_overflow || options.now_ns < previous.checked_at_ns ||
-       !same_stamp(previous.stamp, current) || current.mtime_ns <= 0 || current.ctime_ns <= 0 ||
+       !input_stamp_equal(previous.stamp, current) || current.mtime_ns <= 0 || current.ctime_ns <= 0 ||
        previous.checked_at_ns <= INPUT_RACY_WINDOW_NS { return false }
     if let Some(dirty) = options.dirty_paths {
         if dirty.contains(path) || dirty.contains(current.target) { return false }
@@ -228,7 +228,7 @@ fn fill_snapshot(backend: InputDiscoveryBackend, previous: Option[InputDiscovery
                 output.full_reads += 1
                 output.bytes_read += data.len()
                 let after = try backend.observe(output.root, path)
-                if same_stamp(before, after) && data.len() == after.size {
+                if input_stamp_equal(before, after) && data.len() == after.size {
                     hash = sha256_hex_bytes_buf(data)
                     break
                 }
@@ -303,7 +303,7 @@ fn native_list(root: String, path: String, names: Vec[InputDirectoryEntry]) -> R
 }
 
 fn native_read(root: String, path: String, max_bytes: i64) -> Result[Bytes, String] {
-    let fs = OsFs.open(root) catch { return Err("cannot open input root") }
+    let fs = BuildCacheFs.open(root) catch { return Err("cannot open input root") }
     defer fs.destroy()
     let bytes = fs.read_bytes(path, max_bytes) catch { return Err("cannot read input: " + path) }
     return Ok(bytes)
@@ -343,19 +343,29 @@ fn darwin_stat(path: String) -> Result[DarwinInputStat, String] {
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")
+fn darwin_file_stamp(file: DarwinInputStat, target: String) -> Result[InputFileStamp, String] {
+    if (file.mode & 0xf000) != 0x8000 { return Err("input is not a regular file: " + target) }
+    return Ok(InputFileStamp {
+        target: target, device: builtin.bitcast[u64](builtin.to[i64](file.device)), inode: file.inode,
+        size: file.size, mtime_ns: file.mtime_s * 1000000000 + file.mtime_ns,
+        ctime_ns: file.ctime_s * 1000000000 + file.ctime_ns,
+    })
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+pub fn input_native_file_stamp(path: String) -> Result[InputFileStamp, String] {
+    return darwin_file_stamp(try darwin_stat(path), path)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
 fn darwin_observe(root: String, path: String) -> Result[InputFileStamp, String] {
     let absolute = root + "/" + path
     let first = try darwin_stat(absolute)
     let target = try native_relative_target(root, unsafe { keel_rt_host_realpath(absolute) })
     let file = if target == path { first } else { try darwin_stat(root + "/" + target) }
-    if (file.mode & 0xf000) != 0x8000 { return Err("input is not a regular file: " + path) }
-    let symlink = (first.mode & 0xf000) == 0xa000
-    return Ok(InputFileStamp {
-        target: target, device: builtin.bitcast[u64](builtin.to[i64](file.device)), inode: file.inode,
-        size: file.size, mtime_ns: file.mtime_s * 1000000000 + file.mtime_ns,
-        ctime_ns: file.ctime_s * 1000000000 + file.ctime_ns,
-        link_ctime_ns: if symlink { first.ctime_s * 1000000000 + first.ctime_ns } else { 0 },
-    })
+    let mut stamp = try darwin_file_stamp(file, target)
+    if (first.mode & 0xf000) == 0xa000 { stamp.link_ctime_ns = first.ctime_s * 1000000000 + first.ctime_ns }
+    return Ok(stamp)
 }
 
 @cfg(target_os: "macos", target_arch: "aarch64")

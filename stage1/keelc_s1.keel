@@ -11,6 +11,7 @@ import host_driver_tools
 import host_platform_services
 
 import host_frontend_cache
+import host_noop_fastpath.{host_noop_build}
 
 import runtime_abi
 import state
@@ -77,7 +78,7 @@ fn stage1_frontend_overlays(project: i64) -> Vec[HostFrontendOverlay] {
 
 fn stage1_frontend[T](body: fn() -> T) -> T {
     return host_frontend_scope(HostFrontendServices {
-        project_root: host_project_root, std_root: host_std_root,
+        project_root: host_project_root, project_cache_dir: host_project_cache_dir, std_root: host_std_root,
         overlays: stage1_frontend_overlays, native_source: host_project_native_source,
         reset_loaded: host_reset_loaded_sources, record_loaded: host_record_loaded_source,
     }, body)
@@ -389,6 +390,7 @@ struct CliOptions {
     wasm_static_manifest: String,
     wasm_base_url: String,
     definitions: i64,
+    workspace: HpbWorkspaceScope,
     libraries: i64,
     opt_level: i64,
     coro_mode: String,
@@ -429,7 +431,7 @@ fn default_cli_options(argc: i64) -> CliOptions {
         analysis_path: "", analysis_filter: "",
         global_cache_dir: "",
         graph: "", target: "", wasm_chunks: "single", wasm_debug: false, wasm_trace: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
-        wasm_split_plan: "", apply_plan: false, dry_run: false,
+        wasm_split_plan: "", apply_plan: false, dry_run: false, workspace: HpbWorkspaceScope {},
         obs_anchors: "", verify_perf_lock: false, probe: "",
         opt_level: -1, coro_mode: "", release_symbols: "", sanitize_mem: false, sanitize_quarantine: false,
         test_sim: false, test_seed: "", test_shrink: false, track_alloc: "",
@@ -454,6 +456,8 @@ fn stage1_compiler_options(plan: DriverCommandPlan) -> CliOptions {
     opts.global_cache_dir = driver_option(plan, "--global-cache-dir") ?? { "" }
     opts.graph = driver_option(plan, "--emit-mgr-graph") ?? { "" }
     opts.target = driver_option(plan, "--target") ?? { "" }
+    opts.workspace = HpbWorkspaceScope { all: driver_has_option(plan, "--workspace"),
+        packages: driver_option_lines(plan, "-p") + driver_option_lines(plan, "--package") }
     opts.wasm_chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
     opts.wasm_debug = driver_has_option(plan, "--wasm-debug")
     opts.wasm_trace = driver_has_option(plan, "--wasm-trace")
@@ -1143,7 +1147,7 @@ fn stage1_dispatch_compiler(plan: DriverCommandPlan) -> i64 {
     }
     let opts = stage1_compiler_options(plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
-    return stage1_compile_command(plan.command, opts)
+    return host_noop_build(plan, || { return stage1_compile_command(plan.command, opts) })
 }
 
 fn stage1_compile_command(command: String, opts: CliOptions) -> i64 {
@@ -1168,7 +1172,7 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
         timings = timings_new()
     }
     let project = stage1_open_project(opts.input, command, opts.target,
-        flag(opts.system_libs), flag(opts.eject), flag(opts.help), buf_as_str(opts.definitions)) catch error {
+        flag(opts.system_libs), flag(opts.eject), flag(opts.help), buf_as_str(opts.definitions), opts.workspace) catch error {
         if opts.help { return 0 }
         if opts.emit_sema_json || opts.json_diagnostics {
             let st: CompilerState = st_new(false)
@@ -1259,7 +1263,8 @@ fn stage1_check_report(plan: DriverCommandPlan) -> i64 {
 }
 
 fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String] {
-    let project = try stage1_open_project(path, "check", opts.target, flag(opts.system_libs), 0, 0, buf_as_str(opts.definitions))
+    let project = try stage1_open_project(path, "check", opts.target, flag(opts.system_libs), 0, 0,
+        buf_as_str(opts.definitions), HpbWorkspaceScope {})
     defer { unsafe { host_close_project(project) } }
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
@@ -1289,14 +1294,14 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
 }
 
 fn stage1_open_project(input: String, command: String, target: String, system_libs: i64,
-    eject: i64, help: i64, definitions: String) -> Result[i64, String] {
+    eject: i64, help: i64, definitions: String, scope: HpbWorkspaceScope) -> Result[i64, String] {
     return host_resolve_project_with_compiler(input, command, target, system_libs, eject, help,
-        definitions, stage1_compile_build_artifact)
+        definitions, scope, stage1_compile_build_artifact)
 }
 
 fn stage1_fetch(args: Vec[String], out: fn(String) -> bool, err: fn(String) -> bool) -> i64 {
     return build_engine_fetch_cli(args, |project: String, update: bool, offline: bool| {
-        return fetch_dependencies(project, FetchOptions { update: update, offline: offline })
+        return host_fetch_project(project, FetchOptions { update: update, offline: offline })
     }, out, err)
 }
 

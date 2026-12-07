@@ -17,14 +17,15 @@ fn obs_test_put(bytes: Bytes, at: i64, width: i64, value: u64) {
 fn obs_test_wire() {
     let payload = Bytes.from_str("abc") catch { assert_msg(false, "payload"); return }
     defer payload.destroy()
-    let frame = ObsFrame { opcode: 5, flags: 0, request_id: 18446744073709551615, status: OBS_PARTIAL, payload: payload }
+    let frame = ObsFrame { opcode: 5, flags: 0x80000400, request_id: 18446744073709551615, status: OBS_PARTIAL, payload: payload }
     let Some(bytes) = obs_encode_frame(frame) else { assert_msg(false, "encode"); return }
     defer bytes.destroy()
     assert_eq(bytes.len(), 35)
-    assert_msg(obs_hex(bytes, bytes.len()) == "4b4f4253010005000300000000000000ffffffffffffffff01000000988ce0a8616263", "wire golden bytes")
+    assert_msg(obs_hex(bytes, bytes.len()) == "4b4f4253010005000300000000040080ffffffffffffffff01000000b45fb09f616263", "wire golden bytes")
     let Some(decoded) = obs_decode_frame(bytes) else { assert_msg(false, "decode"); return }
     defer decoded.payload.destroy()
-    assert_eq(decoded.request_id, frame.request_id); assert_msg(decoded.payload.eq(payload), "payload round trip")
+    assert_eq(decoded.request_id, frame.request_id); assert_eq(decoded.flags, frame.flags)
+    assert_msg(decoded.payload.eq(payload), "payload round trip")
     for size in 0..32 {
         let truncated = bytes.slice(0, size) catch { assert_msg(false, "slice"); return }; assert_msg(obs_decode_frame(truncated).is_none(), "short header"); truncated.destroy()
     }
@@ -35,6 +36,14 @@ fn obs_test_wire() {
         let bad = bytes.slice(0, bytes.len()) catch { assert_msg(false, "copy"); return }; obs_test_put(bad, at, 1, 255)
         if at != 32 { obs_test_put(bad, 28, 4, builtin.to[u64](obs_frame_crc(bad))) }
         assert_msg(obs_decode_frame(bad).is_none(), "invalid code/version/length/CRC"); bad.destroy()
+    }
+    for opcode in [8, 9] {
+        assert_msg(obs_encode_frame(ObsFrame { opcode: opcode, flags: 0, request_id: 1, status: OBS_OK, payload: payload }).is_none(), "stub opcode range on encode")
+        let bad = bytes.slice(0, bytes.len()) catch { assert_msg(false, "copy"); return }
+        defer bad.destroy()
+        obs_test_put(bad, 6, 2, builtin.lossy_to[u64](opcode))
+        obs_test_put(bad, 28, 4, builtin.to[u64](obs_frame_crc(bad)))
+        assert_msg(obs_decode_frame(bad).is_none(), "stub opcode range on decode")
     }
     let maximum = obs_test_bytes(65536)
     defer maximum.destroy()

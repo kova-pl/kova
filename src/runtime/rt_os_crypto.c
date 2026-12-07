@@ -485,13 +485,6 @@ static bool process_status(process_t* process, keel_process_output_t* output) {
 
 static void process_terminate(process_t* process) { TerminateProcess(process->child, 1); }
 
-static keel_io_err_t process_wait(keel_reactor_t* reactor, process_t* process,
-                                  unsigned* turn, uint64_t until, keel_cancel_state_t* cancel) {
-    (void)process;
-    (void)turn;
-    uint64_t now = keel_monotonic_now_ns();
-    return keel_reactor_sleep_ns(reactor, until > now ? until - now : 0, cancel);
-}
 #else
 #define INVALID_READER (-1)
 
@@ -581,19 +574,24 @@ static bool process_status(process_t* process, keel_process_output_t* output) {
 static void process_terminate(process_t* process) {
     while (kill(process->child, SIGKILL) < 0 && errno == EINTR) {}
 }
+#endif
 
 static keel_io_err_t process_wait(keel_reactor_t* reactor, process_t* process,
                                   unsigned* turn, uint64_t until, keel_cancel_state_t* cancel) {
+#if defined(_WIN32)
+    (void)process;
+    (void)turn;
+#else
     // The reactor has a single-fd wait. Alternate the waited descriptor and
     // bound each wait while independently watching for child exit.
     unsigned chosen = (*turn)++ % 2;
     if (process->readers[chosen] < 0) chosen = 1 - chosen;
     int fd = process->readers[chosen];
     if (fd >= 0) return keel_reactor_wait_fd(reactor, fd, KEEL_REACTOR_READ, cancel, until);
+#endif
     uint64_t now = keel_monotonic_now_ns();
     return keel_reactor_sleep_ns(reactor, until > now ? until - now : 0, cancel);
 }
-#endif
 
 static bool process_append(keel_process_bytes_t* bytes, const uint8_t* data, size_t count,
                             size_t max_bytes) {
@@ -829,10 +827,7 @@ static BOOL CALLBACK init_bcrypt(PINIT_ONCE once, PVOID arg, PVOID* context) {
 int32_t keel_crypto_random_bytes(uint8_t* out, size_t len) {
     if (!out && len) return KEEL_CRYPTO_INVALID;
     const char* failure = getenv("KEEL_CSPRNG_FAIL_TEST");
-    if (failure && strcmp(failure, "1") == 0) {
-        crypto_wipe(out, len);
-        return KEEL_CRYPTO_SYSTEM;
-    }
+    if (failure && strcmp(failure, "1") == 0) goto fail;
     if (!len) return 0;
 #if defined(__APPLE__)
     arc4random_buf(out, len);
@@ -841,10 +836,7 @@ int32_t keel_crypto_random_bytes(uint8_t* out, size_t len) {
         size_t chunk = len - at < (1U << 20) ? len - at : (1U << 20);
         ssize_t read = getrandom(out + at, chunk, 0);
         if (read < 0 && errno == EINTR) continue;
-        if (read <= 0) {
-            crypto_wipe(out, len);
-            return KEEL_CRYPTO_SYSTEM;
-        }
+        if (read <= 0) goto fail;
         at += (size_t)read;
     }
 #elif defined(_WIN32)
@@ -852,17 +844,18 @@ int32_t keel_crypto_random_bytes(uint8_t* out, size_t len) {
     for (size_t at = 0; at < len;) {
         unsigned long chunk = len - at > ULONG_MAX ? ULONG_MAX : (unsigned long)(len - at);
         const unsigned long use_system_preferred_rng = 2;
-        if (!bcrypt_random || bcrypt_random(NULL, out + at, chunk, use_system_preferred_rng) != 0) {
-            crypto_wipe(out, len);
-            return KEEL_CRYPTO_SYSTEM;
-        }
+        if (!bcrypt_random || bcrypt_random(NULL, out + at, chunk, use_system_preferred_rng) != 0)
+            goto fail;
         at += chunk;
     }
 #else
-    crypto_wipe(out, len);
-    return KEEL_CRYPTO_SYSTEM;
+    goto fail;
 #endif
     return 0;
+
+fail:
+    crypto_wipe(out, len);
+    return KEEL_CRYPTO_SYSTEM;
 }
 
 /* OpenSSL 3's default provider supplies the AEAD and HMAC primitives. Loading
@@ -964,11 +957,11 @@ static void crypto_initialize(void) {
     }
 #else
 #if defined(__APPLE__)
-    const char* names[] = { "libcrypto.3.dylib" };
+    const char* name = "libcrypto.3.dylib";
     const char* dirs[] = { "/opt/homebrew/opt/openssl@3/lib", "/usr/local/opt/openssl@3/lib",
                            "/opt/local/libexec/openssl3/lib", "/usr/lib", "/usr/local/lib" };
 #else
-    const char* names[] = { "libcrypto.so.3" };
+    const char* name = "libcrypto.so.3";
     const char* dirs[] = {
 #if defined(__x86_64__)
         "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
@@ -980,7 +973,7 @@ static void crypto_initialize(void) {
 #endif
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
         char path[256];
-        int size = snprintf(path, sizeof(path), "%s/%s", dirs[i], names[0]);
+        int size = snprintf(path, sizeof(path), "%s/%s", dirs[i], name);
         if (size > 0 && (size_t)size < sizeof(path) && crypto_load(dlopen(path, RTLD_NOW | RTLD_LOCAL))) return;
     }
 #endif
@@ -1041,21 +1034,19 @@ int32_t keel_crypto_hkdf_sha256_expand(const uint8_t* prk, size_t prk_len,
     size_t at = 0;
     unsigned counter = 1;
     int32_t status = 0;
+    uint8_t block[KEEL_SHA256_SIZE];
     while (at < len) {
-        uint8_t block[KEEL_SHA256_SIZE];
         input[KEEL_SHA256_SIZE + info_len] = (uint8_t)counter++;
         status = crypto_hmac_sha256(prk, prk_len, input + start,
                                     KEEL_SHA256_SIZE - start + info_len + 1, block);
-        if (status == 0) {
-            size_t count = len - at < sizeof(block) ? len - at : sizeof(block);
-            memcpy(out + at, block, count);
-            memcpy(input, block, sizeof(block));
-            at += count;
-            start = 0;
-        }
-        crypto_wipe(block, sizeof(block));
         if (status != 0) break;
+        size_t count = len - at < sizeof(block) ? len - at : sizeof(block);
+        memcpy(out + at, block, count);
+        memcpy(input, block, sizeof(block));
+        at += count;
+        start = 0;
     }
+    crypto_wipe(block, sizeof(block));
     if (status != 0) crypto_wipe(out, len);
     crypto_wipe(input, KEEL_SHA256_SIZE);
     free(input);

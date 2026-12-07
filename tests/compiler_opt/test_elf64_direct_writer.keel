@@ -1,0 +1,160 @@
+package compiler_opt_elf64_tests
+
+import stage1.opt.elf64_direct_writer.{
+    ElfError, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbol, ELF_ALLOC, ELF_FUNC,
+    R_X86_64_64, R_X86_64_PC32, R_X86_64_PLT32, binary_buffer, binary_le,
+    binary_zeroes, build_elf64_relocatable,
+}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+fn read_le(bytes: ByteBuffer, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        value = (value << 8) | builtin.to[u64](bytes.at(offset + i) ?? 0)
+    }
+    return value
+}
+
+fn field(bytes: ByteBuffer, at: i64, width: i64) -> i64 {
+    return builtin.lossy_to[i64](read_le(bytes, at, width))
+}
+
+fn fixture() -> Result[ByteBuffer, ElfError] {
+    let text = try binary_buffer(6)
+    defer text.destroy()
+    try binary_le(text, 0xc300000000e8, 6) // call outside; ret
+    let data = try binary_buffer(16)
+    defer data.destroy()
+    try binary_zeroes(data, 16)
+    let definitions = Vec[ElfSymbol].new()
+    defer definitions.destroy()
+    definitions.push(ElfSymbol { name: "entry", section: ".text", offset: 0, size: 6, kind: ELF_FUNC })
+    let externals = Vec[String].new()
+    defer externals.destroy()
+    externals.push("outside")
+    externals.push("outside")
+    let calls = Vec[ElfRelocation].new()
+    defer calls.destroy()
+    calls.push(ElfRelocation { offset: 1, target: "outside", kind: R_X86_64_PLT32, addend: -4 })
+    let relocs = Vec[ElfRelocation].new()
+    defer relocs.destroy()
+    relocs.push(ElfRelocation { offset: 0, target: ".text", kind: R_X86_64_64, addend: 3 })
+    relocs.push(ElfRelocation { offset: 8, target: "entry", kind: R_X86_64_PC32, addend: 0 })
+    let extras = Vec[ElfExtraSection].new()
+    defer extras.destroy()
+    extras.push(ElfExtraSection { name: ".data", flags: ELF_ALLOC, alignment: 32, data: data, relocations: relocs })
+    return build_elf64_relocatable(ElfMachine.X86_64, "source.kova", text, definitions, externals, calls, extras)
+}
+
+@test("ELF64 emits an aligned ET_REL with scoped symbols, section names and RELA addends")
+fn elf_object() {
+    let object = fixture() catch { assert_msg(false, "emit ELF"); return }
+    defer object.destroy()
+    let again = fixture() catch { assert_msg(false, "repeat ELF emission"); return }
+    defer again.destroy()
+    assert_msg(object.eq(again), "same inputs generate identical object bytes")
+    assert_eq(read_le(object, 0, 8), 0x00010102464c457f)
+    assert_eq(field(object, 16, 2), 1)
+    assert_eq(field(object, 18, 2), 62)
+    let sh = field(object, 40, 8)
+    assert_eq(sh % 8, 0)
+    assert_eq(field(object, 58, 2), 64)
+    assert_eq(field(object, 60, 2), 9)
+    assert_eq(field(object, 62, 2), 8)
+    assert_eq(object.len(), sh + 9 * 64)
+    assert_eq(field(object, sh + 24, 8), 0)
+
+    let text = sh + 64
+    assert_eq(field(object, text + 8, 8), 6)
+    assert_eq(field(object, text + 24, 8), 64)
+    assert_eq(field(object, text + 32, 8), 6)
+    assert_eq(field(object, 64, 6), 0xc300000000e8)
+    let stack = sh + 2 * 64
+    assert_eq(field(object, stack + 8, 8), 0)
+    assert_eq(field(object, stack + 32, 8), 0)
+    let data = sh + 3 * 64
+    assert_eq(field(object, data + 24, 8) % 32, 0)
+    assert_eq(field(object, data + 48, 8), 32)
+
+    let rela = sh + 4 * 64
+    assert_eq(field(object, rela + 4, 4), 4)
+    assert_eq(field(object, rela + 8, 8), 0x40)
+    assert_eq(field(object, rela + 40, 4), 6)
+    assert_eq(field(object, rela + 44, 4), 1)
+    assert_eq(field(object, rela + 56, 8), 24)
+    let call = field(object, rela + 24, 8)
+    assert_eq(field(object, call, 8), 1)
+    assert_eq(read_le(object, call + 8, 8), 0x500000004)
+    assert_eq(field(object, call + 16, 8), -4)
+
+    let extra_rela = sh + 5 * 64
+    let extra_relocs = field(object, extra_rela + 24, 8)
+    assert_eq(field(object, extra_rela + 44, 4), 3)
+    assert_eq(read_le(object, extra_relocs + 8, 8), 0x200000001)
+    assert_eq(field(object, extra_relocs + 16, 8), 3)
+    assert_eq(read_le(object, extra_relocs + 32, 8), 0x400000002)
+
+    let symtab = sh + 6 * 64
+    let sym = field(object, symtab + 24, 8)
+    assert_eq(field(object, symtab + 32, 8), 6 * 24)
+    assert_eq(field(object, symtab + 40, 4), 7)
+    assert_eq(field(object, symtab + 44, 4), 4)
+    assert_eq(field(object, sym + 24 + 6, 2), 0xfff1)
+    assert_eq(field(object, sym + 72 + 6, 2), 3)
+    assert_eq(field(object, sym + 96 + 4, 1), 0x12)
+    assert_eq(field(object, sym + 120 + 6, 2), 0)
+    let strings = field(object, sh + 7 * 64 + 24, 8)
+    let external_name = strings + field(object, sym + 120, 4)
+    assert_eq(read_le(object, external_name, 8), 0x006564697374756f)
+    let shstr = field(object, sh + 8 * 64 + 24, 8)
+    let stack_name = shstr + field(object, stack, 4)
+    assert_eq(read_le(object, stack_name, 8), 0x4e472e65746f6e2e)
+    assert_eq(read_le(object, stack_name + 8, 8), 0x006b636174732d55)
+}
+
+fn rejected(text: ByteBuffer, defs: Vec[ElfSymbol], externals: Vec[String], relocs: Vec[ElfRelocation],
+    extras: Vec[ElfExtraSection], expected: ElfError) {
+    let result = build_elf64_relocatable(ElfMachine.X86_64, "bad.kova", text, defs, externals, relocs, extras) catch error {
+        assert_eq(error, expected)
+        return
+    }
+    result.destroy()
+    assert_msg(false, "invalid ELF input accepted")
+}
+
+@test("ELF64 rejects unresolved and out-of-range relocations, duplicate sections and bad symbol ranges")
+fn elf_rejections() {
+    let text = binary_buffer(8) catch { assert_msg(false, "allocate text"); return }
+    defer text.destroy()
+    binary_zeroes(text, 8) catch { assert_msg(false, "reserve text"); return }
+    let defs = Vec[ElfSymbol].new()
+    defer defs.destroy()
+    let externals = Vec[String].new()
+    defer externals.destroy()
+    let relocs = Vec[ElfRelocation].new()
+    defer relocs.destroy()
+    let extras = Vec[ElfExtraSection].new()
+    defer extras.destroy()
+    relocs.push(ElfRelocation { offset: 0, target: "missing", kind: R_X86_64_PC32, addend: 0 })
+    rejected(text, defs, externals, relocs, extras, ElfError.UnknownTarget)
+    relocs.clear()
+    relocs.push(ElfRelocation { offset: 1, target: ".text", kind: R_X86_64_64, addend: 0 })
+    rejected(text, defs, externals, relocs, extras, ElfError.InvalidRelocation)
+    relocs.clear()
+    extras.push(ElfExtraSection { name: ".text", flags: 0, alignment: 1, data: text, relocations: relocs })
+    rejected(text, defs, externals, relocs, extras, ElfError.DuplicateSection)
+    extras.clear()
+    defs.push(ElfSymbol { name: "bad", section: ".text", offset: 8, size: 1, kind: ELF_FUNC })
+    rejected(text, defs, externals, relocs, extras, ElfError.InvalidSymbol)
+
+    defs.clear()
+    let empty = build_elf64_relocatable(ElfMachine.X86_64, "empty.kova", text, defs, externals, relocs, extras) catch {
+        assert_msg(false, "empty symbol and relocation lists should work")
+        return
+    }
+    defer empty.destroy()
+    assert_eq(field(empty, 60, 2), 6)
+}

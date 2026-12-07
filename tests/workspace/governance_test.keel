@@ -1,0 +1,50 @@
+package tests.workspace.governance
+
+import std.collections.{Vec}
+import std.workspace.governance.{match_workspace_glob, workspace_path_excluded, workspace_relative_path,
+    workspace_selects_package, workspace_host_build_allowed}
+
+@test("workspace globs match components and recursive directory trees")
+fn test_globs() {
+    assert_msg(match_workspace_glob("crates/core-*", "./crates//core-api"), "component wildcard")
+    assert_msg(!match_workspace_glob("crates/*", "crates/tools/codegen"), "single component")
+    assert_msg(match_workspace_glob("crates/**/codegen", "crates/codegen"), "zero directories")
+    assert_msg(match_workspace_glob("crates/**/codegen", "crates/tools/internal/codegen"), "recursive directories")
+    assert_msg(!match_workspace_glob("crates/**/codegen", "crates/codegen/sub"), "entire path")
+    assert_msg(match_workspace_glob("**/core-*/**/ffi", "crates/core-api/native/ffi"), "multiple recursive stars")
+    assert_msg(match_workspace_glob(".", "."), "workspace root package")
+}
+
+@test("workspace excludes prune matching subtrees at any depth")
+fn test_excluded_subtrees() {
+    let exclusions = Vec[String].new()
+    defer exclusions.destroy()
+    exclusions.push("examples/experimental-*")
+    exclusions.push("crates/**/proto")
+    assert_msg(workspace_path_excluded(exclusions, "examples/experimental-v2"), "excluded package")
+    assert_msg(workspace_path_excluded(exclusions, "examples/experimental-v2/child"), "excluded descendant")
+    assert_msg(workspace_path_excluded(exclusions, "crates/internal/proto/dev"), "recursive exclusion")
+    assert_msg(!workspace_path_excluded(exclusions, "crates/internal/protocol"), "component boundary")
+    assert_msg(!workspace_path_excluded(exclusions, "examples/stable"), "unrelated member")
+}
+
+@test("workspace selection accepts package names and paths")
+fn test_selection() {
+    assert_eq(workspace_relative_path("/repo", "/repo/services/api"), Some("services/api"))
+    assert_eq(workspace_relative_path("/repo", "/repo"), Some("."))
+    assert_eq(workspace_relative_path("/", "/repo"), Some("repo"))
+    assert_msg(!workspace_relative_path("/repo", "/repo-sibling").is_some(), "relative path boundary")
+    assert_msg(workspace_selects_package("api_*", "api_gateway", "services/gateway"), "package name")
+    assert_msg(workspace_selects_package("services/*", "api_gateway", "services/gateway"), "member path")
+    assert_msg(!workspace_selects_package("services/*", "cli", "tools/cli"), "outside selection")
+}
+
+@test("host build allowlist permits only named packages when configured")
+fn test_host_policy() {
+    let allowed = Vec[String].new()
+    defer allowed.destroy()
+    assert_msg(workspace_host_build_allowed(allowed, "app"), "empty allowlist")
+    allowed.push("codegen")
+    assert_msg(workspace_host_build_allowed(allowed, "codegen"), "allowed host tool")
+    assert_msg(!workspace_host_build_allowed(allowed, "app"), "unlisted package")
+}

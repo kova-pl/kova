@@ -16,9 +16,8 @@ write build products outside the repository.
 | `b12_err_obs_overhead/` | `run.py` | B12: error-path and observability overhead. |
 | `b13_compiler_lsp/` | `run.py` | B13: compiler and language-server latency. |
 
-B9 (UI SSR and resume) is retired with the UI/View stack; its benchmarks moved
-to `jihuayu/keel-ui`. The archived `b9_ui_ssr_web/` sources remain for history
-but the suite is intentionally absent from the runnable index.
+B9 (UI SSR and resume) moved to the separate UI/View repository. The archived
+`b9_ui_ssr_web/` sources remain for history.
 
 ## Running benchmarks
 

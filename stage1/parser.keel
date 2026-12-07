@@ -7761,6 +7761,9 @@ fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) 
     if read_state_cell(st.frontend_caching) != 0 && !external && owner == -1 &&
         !has_decl_flag(flags, 1024) {
         let start = ivec_get(signature, 7)
+        let projection = if (flags == 0 || flags == 16) && !str_eq(name, "main") &&
+            !str_starts_with(name, "keel_") && frontend_scalar_signature(signature) { name_pos } else { -1 }
+        let _name = ivec_push(st.frontend_runtime_bodies, projection)
         let _start = ivec_push(st.frontend_runtime_bodies, ivec_get(st.tok_offsets, start))
         let _end = ivec_push(st.frontend_runtime_bodies, ivec_get(st.tok_offsets, cur_pos(st) - 1) + 1)
     }
@@ -9200,6 +9203,25 @@ fn collect_generic_impl(st: CompilerState) -> bool {
 }
 
 
+// Restrict signature patching to ordinary scalar ABI changes. Aggregate
+// layout, ownership and generated declarations still require full collection.
+fn frontend_scalar_signature(signature: i64) -> bool {
+    let params = ivec_get(signature, 0)
+    let mut i = 0
+    while i < ivec_len(params) {
+        let ty = ivec_get(params, i)
+        if !frontend_scalar_type(ty) || ivec_get(ivec_get(signature, 2), i) != 0 ||
+            ivec_get(ivec_get(signature, 11), i) != 0 { return false }
+        i += 1
+    }
+    let ret = ivec_get(signature, 6)
+    return ret == 3 || frontend_scalar_type(ret)
+}
+
+fn frontend_scalar_type(ty: i64) -> bool {
+    return is_integer_type(ty) || ty == 2 || ty == 4 || ty == 15 || ty == 16
+}
+
 fn collect_signatures(st: CompilerState, start: i64, tests: i64) {
     let body_start = ivec_len(st.frontend_runtime_bodies)
     set_pos(st, start)
@@ -9216,18 +9238,35 @@ fn collect_signatures(st: CompilerState, start: i64, tests: i64) {
     let source = svec_get(st.frontend_sources, module * 2)
     if str_eq(source, "") { return }
     let surface = buf_new()
+    let project_signatures = unsafe { host_frontend_project_signatures() }
+    let shape = buf_new()
+    let headers = buf_new()
     let mut cursor = 0
     let mut i = body_start
     while i < ivec_len(st.frontend_runtime_bodies) {
-        let first = ivec_get(st.frontend_runtime_bodies, i)
+        let position = ivec_get(st.frontend_runtime_bodies, i)
+        let first = ivec_get(st.frontend_runtime_bodies, i + 1)
         buf_push_str(surface, str_slice(source, cursor, first))
         buf_push_str(surface, "{}")
-        cursor = ivec_get(st.frontend_runtime_bodies, i + 1)
-        i += 2
+        let mut shape_end = first
+        if project_signatures && position >= 0 {
+            let name = token_text(st, position)
+            shape_end = ivec_get(st.tok_offsets, position) + str_len(name)
+            let header = str_slice(source, shape_end, first)
+            buf_push_str(headers, name + " " + (unsafe { host_frontend_digest(header) }) + "\n")
+        }
+        if project_signatures {
+            buf_push_str(shape, str_slice(source, cursor, shape_end))
+            buf_push_str(shape, "{}")
+        }
+        cursor = ivec_get(st.frontend_runtime_bodies, i + 2)
+        i += 3
     }
-    buf_push_str(surface, str_slice(source, cursor, str_len(source)))
+    let tail = str_slice(source, cursor, str_len(source))
+    buf_push_str(surface, tail)
+    if project_signatures { buf_push_str(shape, tail) }
     unsafe { host_frontend_record_surface(svec_get(st.frontend_sources, module * 2 + 1),
-                                               source, buf_as_str(surface)) }
+        source, buf_as_str(surface), buf_as_str(shape), buf_as_str(headers)) }
 }
 
 fn collect_declaration(st: CompilerState, tests: i64) -> bool {

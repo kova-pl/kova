@@ -205,6 +205,23 @@ KEEL_WASM_ABI keel_chunk_hdr_t* keel_chunk_from_ptr(const void* ptr) {
     return (keel_chunk_hdr_t*)((uintptr_t)ptr & KEEL_CHUNK_MASK);
 }
 
+static inline bool arena_size_valid(size_t size) {
+    if (size > SIZE_MAX - KEEL_CHUNK_SIZE - ARENA_START) return false;
+#if SIZE_MAX > INT64_MAX
+    if (size > INT64_MAX - KEEL_CHUNK_SIZE) return false;
+#endif
+    return true;
+}
+
+static inline keel_managed_ref_t arena_bump(keel_chunk_mgr_stats_t* stats, keel_chunk_hdr_t* hdr,
+                                           int64_t start, int64_t aligned, int64_t charge) {
+    hdr->used_bytes = start + aligned;
+    ++hdr->live_objects;
+    stats->used_bytes += charge;
+    ++stats->live_objects;
+    return (keel_managed_ref_t){(uint8_t*)hdr + start, hdr->generation};
+}
+
 #if defined(KEEL_WASM_LEAN_MEM)
 typedef struct {
     keel_chunk_mgr_t public;
@@ -278,10 +295,7 @@ KEEL_WASM_ABI keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t
 
 static keel_managed_ref_t alloc_from_arena(keel_chunk_mgr_t* public, size_t size, size_t alignment) {
     const keel_managed_ref_t empty = {NULL, 0};
-    if (!public || size > SIZE_MAX - KEEL_CHUNK_SIZE - ARENA_START) return empty;
-#if SIZE_MAX > INT64_MAX
-    if (size > INT64_MAX - KEEL_CHUNK_SIZE) return empty;
-#endif
+    if (!public || !arena_size_valid(size)) return empty;
     arena_mgr_t* mgr = (arena_mgr_t*)public;
     keel_chunk_hdr_t* chunk = mgr->current;
     if (!chunk || (mgr->island_flags & KEEL_CHUNK_FROZEN)) return empty;
@@ -298,11 +312,7 @@ static keel_managed_ref_t alloc_from_arena(keel_chunk_mgr_t* public, size_t size
         if (!oversized) mgr->current = chunk;
         start = ARENA_START;
     }
-    chunk->used_bytes = (int64_t)(start + aligned);
-    ++chunk->live_objects;
-    mgr->stats.used_bytes += charge;
-    ++mgr->stats.live_objects;
-    return (keel_managed_ref_t){(uint8_t*)chunk + start, chunk->generation};
+    return arena_bump(&mgr->stats, chunk, (int64_t)start, (int64_t)aligned, charge);
 }
 
 bool keel_mem_arena_owns(const keel_chunk_mgr_t* mgr, const void* ptr) {
@@ -428,29 +438,30 @@ bool keel_mem_pc_lookup(uint32_t id, uint64_t out[KEEL_MEM_PC_DEPTH]) {
 
 #if defined(__wasm__)
 #define KEEL_THREAD_LOCAL KEEL_WASM_TLS
-#elif defined(_WIN32)
-#include <malloc.h>
-#else
+#elif !defined(_WIN32)
 #include <sys/mman.h>
 #endif
 
-static void* keel_aligned_alloc(size_t alignment, size_t size) {
+#if !defined(__wasm__)
+static void* keel_allocate_chunk_pages(size_t size) {
 #if defined(_WIN32)
-    return _aligned_malloc(size, alignment);
-#elif defined(__wasm__)
-    return keel_wasm_aligned_alloc(alignment, size);
+    /* Reservations are aligned to the Windows allocation granularity (64 KiB).
+     * Avoid committing a second chunk's worth of heap alignment padding. */
+    _Static_assert(KEEL_CHUNK_SIZE == 65536, "Windows chunk alignment");
+    return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-    return aligned_alloc(alignment, size);
+    return aligned_alloc(KEEL_CHUNK_SIZE, size);
 #endif
 }
 
-static void keel_aligned_free(void* ptr) {
+static void keel_release_chunk_pages(void* ptr) {
 #if defined(_WIN32)
-    _aligned_free(ptr);
+    VirtualFree(ptr, 0, MEM_RELEASE);
 #else
     free(ptr);
 #endif
 }
+#endif
 
 #define CHUNK_BUCKETS 1024
 static chunk_record_t* chunk_index[CHUNK_BUCKETS];
@@ -508,16 +519,22 @@ static void quarantine_chunk(chunk_record_t* entry) {
     void* base = entry->base;
     keel_mem_detach_chunk(entry);
     if (!protect_quarantined_chunk(base, true)) {
-        keel_aligned_free(base);
+        keel_release_chunk_pages(base);
         return;
     }
     void* evicted = quarantined_chunks[quarantine_next];
     if (evicted) {
         if (!protect_quarantined_chunk(evicted, false)) abort();
-        keel_aligned_free(evicted);
+        keel_release_chunk_pages(evicted);
     }
     quarantined_chunks[quarantine_next] = base;
     quarantine_next = (quarantine_next + 1) % KEEL_CHUNK_QUARANTINE_CAP;
+}
+
+static bool try_quarantine_chunk(chunk_record_t* entry, bool poisoned) {
+    if (!poisoned || !keel_mem_quarantine_enabled()) return false;
+    quarantine_chunk(entry);
+    return true;
 }
 #endif
 
@@ -636,11 +653,12 @@ void keel_mem_delete_chunk(chunk_record_t* entry) {
     void* base = entry->base;
 #if defined(__wasm__)
     size_t pages = entry->pages;
+#endif
     keel_mem_detach_chunk(entry);
+#if defined(__wasm__)
     keel_wasm_release_pages(base, pages);
 #else
-    keel_mem_detach_chunk(entry);
-    keel_aligned_free(base);
+    keel_release_chunk_pages(base);
 #endif
 }
 
@@ -652,7 +670,7 @@ static chunk_record_t* allocate_chunk(keel_chunk_pool_t* pool, size_t size) {
     entry->pages = size / KEEL_CHUNK_SIZE;
     entry->base = keel_wasm_acquire_pages(entry->pages);
 #else
-    entry->base = keel_aligned_alloc(KEEL_CHUNK_SIZE, size);
+    entry->base = keel_allocate_chunk_pages(size);
 #endif
     if (!entry->base) {
         free(entry);
@@ -878,7 +896,6 @@ void keel_mem_release_chunk(chunk_record_t* entry, bool advise_reclaim) {
     if ((advise_reclaim || pool->free_count >= KEEL_CHUNK_POOL_RECLAIM_WATERMARK) &&
         advise_chunk_reclaim(entry->base)) ++pool->lazy_reclaims;
     entry->kind = CHUNK_RAW;
-    entry->slab = NULL;
     entry->state = CHUNK_CACHED;
     pool->free_chunks[pool->free_count++] = entry->base;
 }
@@ -1017,7 +1034,7 @@ KEEL_WASM_ABI keel_chunk_mgr_t* keel_chunk_mgr_create(int64_t budget_bytes) {
     return keel_mem_create_chunk_mgr(budget_bytes, false);
 }
 
-static void poison_arena_chunk(chunk_record_t* entry) {
+static void poison_arena_chunk(const chunk_record_t* entry) {
     keel_chunk_hdr_t* hdr = entry->base;
     memset((unsigned char*)hdr + ARENA_START, KEEL_MEM_POISON_BYTE,
            (size_t)hdr->used_bytes - ARENA_START);
@@ -1080,10 +1097,7 @@ static void retire_shared(arena_mgr_t* mgr) {
         keel_alloc_track_domain_release(entry->base, KEEL_ALLOC_TRACK_CHUNK);
 #endif
 #if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
-        if (poison && keel_mem_quarantine_enabled()) {
-            quarantine_chunk(entry);
-            continue;
-        }
+        if (try_quarantine_chunk(entry, poison)) continue;
 #endif
         if (keel_mem_cached_arena_chunks.count >= KEEL_CHUNK_POOL_CAP) {
             keel_mem_delete_chunk(entry);
@@ -1158,15 +1172,6 @@ KEEL_WASM_ABI keel_chunk_mgr_stats_t keel_chunk_mgr_stats(const keel_chunk_mgr_t
 }
 
 #if defined(KEEL_NATIVE_ARENA_OBS)
-static inline keel_managed_ref_t arena_bump(arena_lease_t* lease, keel_chunk_hdr_t* hdr,
-                                           int64_t start, int64_t aligned, int64_t charge) {
-    hdr->used_bytes = start + aligned;
-    ++hdr->live_objects;
-    lease->stats.used_bytes += charge;
-    ++lease->stats.live_objects;
-    return (keel_managed_ref_t){(uint8_t*)hdr + start, hdr->generation};
-}
-
 /* Both gate retries pass through the same three internal allocation frames. */
 enum { ARENA_PC_SKIP = 3 };
 #if !defined(__APPLE__) && !defined(_WIN32) && !defined(__GLIBC__)
@@ -1199,7 +1204,7 @@ static ARENA_NOINLINE void arena_grow(arena_mgr_t* mgr, chunk_record_t* entry, i
         int64_t next = (int64_t)ALIGN_TO((size_t)start, ARENA_ALIGNMENT);
         if (next <= (int64_t)KEEL_CHUNK_SIZE - aligned) {
             arena_set_logical_end(entry, (uint32_t)next + KEEL_CHUNK_SIZE - ARENA_START);
-            *ref = arena_bump(&mgr->lease, hdr, next, aligned, charge);
+            *ref = arena_bump(&mgr->lease.stats, hdr, next, aligned, charge);
             return;
         }
     }
@@ -1258,7 +1263,7 @@ static ARENA_NOINLINE void arena_grow(arena_mgr_t* mgr, chunk_record_t* entry, i
     arena_set_logical_end(entry, (uint32_t)start + logical_remaining);
     hdr = entry->base;
     hdr->arena_first_offset = (uint16_t)start;
-    *ref = arena_bump(&mgr->lease, hdr, start, aligned, charge);
+    *ref = arena_bump(&mgr->lease.stats, hdr, start, aligned, charge);
 }
 #endif
 
@@ -1281,7 +1286,7 @@ static ARENA_NOINLINE keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t si
     }
     int64_t charge = aligned + start - hdr->used_bytes;
     if (charge > mgr->public.budget_bytes - lease->stats.used_bytes) return ref;
-    return arena_bump(lease, hdr, start, aligned, charge);
+    return arena_bump(&lease->stats, hdr, start, aligned, charge);
 #else
     bool grow = oversized || start > (int64_t)KEEL_CHUNK_SIZE - aligned;
     int64_t charge = aligned + (grow ? (int64_t)ARENA_START : start - hdr->used_bytes);
@@ -1301,21 +1306,13 @@ static ARENA_NOINLINE keel_managed_ref_t arena_alloc(arena_mgr_t* mgr, size_t si
         hdr = entry->base;
         start = ARENA_START;
     }
-    ref = (keel_managed_ref_t){(uint8_t*)hdr + start, hdr->generation};
-    hdr->used_bytes = start + aligned;
-    ++hdr->live_objects;
-    lease->stats.used_bytes += charge;
-    ++lease->stats.live_objects;
-    return ref;
+    return arena_bump(&lease->stats, hdr, start, aligned, charge);
 #endif
 }
 
 static ARENA_NOINLINE keel_managed_ref_t alloc_from_arena(keel_chunk_mgr_t* mgr, size_t size, size_t alignment) {
     keel_managed_ref_t ref = {NULL, 0};
-    if (!mgr || size > SIZE_MAX - KEEL_CHUNK_SIZE - ARENA_START) return ref;
-#if SIZE_MAX > INT64_MAX
-    if (size > INT64_MAX - KEEL_CHUNK_SIZE) return ref;
-#endif
+    if (!mgr || !arena_size_valid(size)) return ref;
     arena_mgr_t* impl = (arena_mgr_t*)mgr;
     arena_lease_t* lease = &impl->lease;
     bool needs_gate = false;
@@ -1396,10 +1393,7 @@ void keel_mem_adjust_arena_borrows(chunk_record_t* entry, int delta, enum arena_
 #endif
             if (entry->kind == CHUNK_ARENA) {
 #if !defined(KEEL_WASM_MINIMAL) && !defined(__wasm__)
-                if (poison && keel_mem_quarantine_enabled()) {
-                    quarantine_chunk(entry);
-                    return;
-                }
+                if (try_quarantine_chunk(entry, poison)) return;
 #endif
                 chain_append(&keel_mem_cached_arena_chunks, entry);
                 reclaim_arena_cache_overflow();

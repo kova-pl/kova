@@ -1,0 +1,320 @@
+//! KLHP v1 framing and target-side slab lifecycle from KOV-370.
+//! Calls are serialized by the owner. Addresses and page permissions are data
+//! here. The host supplies the reservation base and performs socket I/O,
+//! memory protection, instruction-cache flush, and unwind registration.
+
+package keelc_stage1
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.text.{byte_at}
+
+pub enum HotpatchError {
+    InvalidFrame,
+    InvalidCommit,
+    OutOfMemory,
+}
+
+pub struct HotpatchBinding {
+    pub slab_id: u64,
+    pub entry: u64,
+}
+
+struct HotpatchSlab {
+    id: u64,
+    base: u64,
+    size: u64,
+    page_size: u64,
+    pins: u64,
+    current: bool,
+}
+
+const KLHP_MAGIC: u64 = 0x50484c4b
+const KLHP_HEADER: i64 = 12
+const KLHP_COMMIT_META: i64 = 40
+const KLHP_SEGMENT: i64 = 24
+const KLHP_EXPORT: i64 = 72
+const KLHP_MAX_EXPORTS: i64 = 32
+const KLHP_MAX_SLOTS: i64 = 64
+const KLHP_MAX_SLABS: i64 = 256
+
+fn hotpatch_read(input: ByteBuffer, offset: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    let mut i = width
+    while i > 0 {
+        i -= 1
+        let Some(byte) = input.at(offset + i) else { return 0 }
+        value = (value << 8) | builtin.to[u64](byte)
+    }
+    return value
+}
+
+fn hotpatch_write(output: ByteBuffer, offset: i64, width: i64, mut value: u64) {
+    let mut i = 0
+    while i < width {
+        output.set(offset + i, builtin.truncate[u8](value)) catch {}
+        value >>= 8
+        i += 1
+    }
+}
+
+fn hotpatch_reply(size: i64) -> Result[ByteBuffer, HotpatchError] {
+    let output = Bytes.owned_with_capacity(size) catch { return Err(HotpatchError.OutOfMemory) }
+    output.set_len(size)
+    return Ok(output)
+}
+
+pub struct HotpatchRuntime {
+    slabs: Vec[HotpatchSlab],
+    slots: Vec[HotpatchBinding],
+    exports: ByteBuffer,
+    epoch_value: u64,
+    next_slab: u64,
+    pending: u64,
+}
+
+impl HotpatchRuntime {
+    pub fn create() -> Result[HotpatchRuntime, HotpatchError] {
+        let Some(slabs) = Vec[HotpatchSlab].try_owned_with_capacity(KLHP_MAX_SLABS) else {
+            return Err(HotpatchError.OutOfMemory)
+        }
+        let Some(slots) = Vec[HotpatchBinding].try_owned_with_capacity(KLHP_MAX_SLOTS) else {
+            slabs.destroy()
+            return Err(HotpatchError.OutOfMemory)
+        }
+        let exports = Bytes.owned_with_capacity(KLHP_MAX_EXPORTS * KLHP_EXPORT) catch {
+            slots.destroy()
+            slabs.destroy()
+            return Err(HotpatchError.OutOfMemory)
+        }
+        let mut i = 0
+        while i < KLHP_MAX_SLOTS {
+            slots.push(HotpatchBinding { slab_id: 0, entry: 0 })
+            i += 1
+        }
+        return Ok(HotpatchRuntime {
+            slabs: slabs, slots: slots, exports: exports, epoch_value: 0, next_slab: 1, pending: 0,
+        })
+    }
+
+    pub fn destroy(self) {
+        let exports = self.exports
+        let slots = self.slots
+        let slabs = self.slabs
+        exports.destroy()
+        slots.destroy()
+        slabs.destroy()
+    }
+
+    pub fn register_export(self, name: String, addr: u64) -> bool {
+        let start = self.exports.len()
+        if name.len == 0 || name.len >= 64 || addr == 0 || start == KLHP_MAX_EXPORTS * KLHP_EXPORT {
+            return false
+        }
+        let mut i = 0
+        while i < name.len {
+            if byte_at(name, i) == 0 { return false }
+            i += 1
+        }
+        self.exports.set_len(start + KLHP_EXPORT)
+        i = 0
+        while i < name.len {
+            hotpatch_write(self.exports, start + i, 1, builtin.lossy_to[u64](byte_at(name, i)))
+            i += 1
+        }
+        hotpatch_write(self.exports, start + 64, 8, addr)
+        return true
+    }
+
+    pub fn epoch(self) -> u64 { return self.epoch_value }
+    pub fn slab_count(self) -> i64 { return self.slabs.len() }
+
+    pub fn binding(self, slot: i64) -> Option[HotpatchBinding] {
+        let Some(bind) = self.slots.get(slot) else { return None }
+        if bind.slab_id == 0 { return None }
+        return Some(bind)
+    }
+
+    fn slab_index(self, id: u64) -> i64 {
+        let mut i = 0
+        while i < self.slabs.len() {
+            if self.slabs.index_get(i).id == id { return i }
+            i += 1
+        }
+        return -1
+    }
+
+    // The caller holds this pin through the last use of the entry and releases it once.
+    pub fn pin(self, slot: i64) -> Option[HotpatchBinding] {
+        let Some(bind) = self.binding(slot) else { return None }
+        let index = self.slab_index(bind.slab_id)
+        let mut slab = self.slabs.index_get(index)
+        if slab.pins == 0xffffffffffffffff { return None }
+        slab.pins += 1
+        self.slabs.set(index, slab)
+        return Some(bind)
+    }
+
+    pub fn release(self, slab_id: u64) -> bool {
+        let index = self.slab_index(slab_id)
+        let Some(mut slab) = self.slabs.get(index) else { return false }
+        if slab.pins == 0 { return false }
+        slab.pins -= 1
+        self.slabs.set(index, slab)
+        self.reclaim(slab_id)
+        return true
+    }
+
+    fn reclaim(self, slab_id: u64) -> bool {
+        let index = self.slab_index(slab_id)
+        let Some(slab) = self.slabs.get(index) else { return false }
+        if slab.current || slab.pins != 0 || slab_id == self.pending { return false }
+        let _ = self.slabs.swap_remove(index)
+        return true
+    }
+
+    pub fn disconnect(mut self) {
+        let id = self.pending
+        self.pending = 0
+        self.reclaim(id)
+    }
+
+    fn query(self) -> Result[ByteBuffer, HotpatchError] {
+        let size = self.exports.len()
+        let output = hotpatch_reply(4 + size)?
+        output.set_len(4)
+        hotpatch_write(output, 0, 4, builtin.lossy_to[u64](size / KLHP_EXPORT))
+        output.append_bytes(self.exports) catch {
+            output.destroy()
+            return Err(HotpatchError.OutOfMemory)
+        }
+        return Ok(output)
+    }
+
+    fn reserve(mut self, input: ByteBuffer, base: u64) -> Result[ByteBuffer, HotpatchError] {
+        let output = hotpatch_reply(16)?
+        hotpatch_write(output, 0, 4, 1)
+        let bytes = hotpatch_read(input, 12, 8)
+        let requested_page = hotpatch_read(input, 20, 8)
+        let page: u64 = if requested_page == 0 { 4096 } else { requested_page }
+        if self.pending != 0 || self.slabs.len() == KLHP_MAX_SLABS || self.next_slab > 0xffffffff ||
+            page > 0xffffffff || (page & (page - 1)) != 0 || bytes == 0 || bytes > 0xffffffff {
+            return Ok(output)
+        }
+        let size = (bytes + page - 1) & ~(page - 1)
+        if size > 0xffffffff || base == 0 || base % page != 0 || base > 0xffffffffffffffff - size {
+            return Ok(output)
+        }
+        let mut i = 0
+        while i < self.slabs.len() {
+            let other = self.slabs.index_get(i)
+            if base < other.base + other.size && other.base < base + size { return Ok(output) }
+            i += 1
+        }
+        let id = self.next_slab
+        self.slabs.push(HotpatchSlab {
+            id: id, base: base, size: size, page_size: page, pins: 0, current: false,
+        })
+        self.pending = id
+        self.next_slab += 1
+        hotpatch_write(output, 0, 4, 0)
+        hotpatch_write(output, 4, 4, id)
+        hotpatch_write(output, 8, 8, base)
+        return Ok(output)
+    }
+
+    fn commit(mut self, input: ByteBuffer) -> Result[ByteBuffer, HotpatchError] {
+        if input.len() < KLHP_HEADER + KLHP_COMMIT_META { return Err(HotpatchError.InvalidCommit) }
+        let slab_id = hotpatch_read(input, 12, 4)
+        let slot = builtin.lossy_to[i64](hotpatch_read(input, 16, 4))
+        let entry = hotpatch_read(input, 20, 8)
+        let unwind = hotpatch_read(input, 28, 8)
+        let unwind_size = hotpatch_read(input, 36, 8)
+        let count = builtin.lossy_to[i64](hotpatch_read(input, 44, 4))
+        if slab_id == 0 || slab_id != self.pending || slot >= KLHP_MAX_SLOTS ||
+            hotpatch_read(input, 48, 4) != 0 || count == 0 || count > 16 ||
+            self.epoch_value == 0xffffffffffffffff || (unwind == 0) != (unwind_size == 0) {
+            return Err(HotpatchError.InvalidCommit)
+        }
+        let index = self.slab_index(slab_id)
+        let mut slab = self.slabs.index_get(index)
+        let segments = KLHP_HEADER + KLHP_COMMIT_META
+        let image = segments + count * KLHP_SEGMENT
+        if input.len() != image + builtin.lossy_to[i64](slab.size) { return Err(HotpatchError.InvalidCommit) }
+
+        let mut entry_ok = false
+        let mut unwind_ok = unwind_size == 0
+        let mut pos = segments
+        while pos < image {
+            let start = hotpatch_read(input, pos, 8)
+            let length = hotpatch_read(input, pos + 8, 8)
+            let perm = hotpatch_read(input, pos + 16, 4)
+            if start > slab.size || length == 0 || length > slab.size - start ||
+                start % slab.page_size != 0 || length % slab.page_size != 0 ||
+                perm < 1 || perm > 3 || hotpatch_read(input, pos + 20, 4) != 0 {
+                return Err(HotpatchError.InvalidCommit)
+            }
+            let mut prev = segments
+            while prev < pos {
+                let other = hotpatch_read(input, prev, 8)
+                let other_size = hotpatch_read(input, prev + 8, 8)
+                if start < other + other_size && other < start + length {
+                    return Err(HotpatchError.InvalidCommit)
+                }
+                prev += KLHP_SEGMENT
+            }
+            let base = slab.base + start
+            let end = base + length
+            if perm == 3 && entry >= base && entry < end { entry_ok = true }
+            if unwind >= base && unwind < end && unwind_size <= end - unwind { unwind_ok = true }
+            pos += KLHP_SEGMENT
+        }
+        if !entry_ok || !unwind_ok { return Err(HotpatchError.InvalidCommit) }
+
+        let output = hotpatch_reply(16)?
+        let old = self.slots.index_get(slot)
+        slab.current = true
+        self.slabs.set(index, slab)
+        self.slots.set(slot, HotpatchBinding { slab_id: slab_id, entry: entry })
+        self.pending = 0
+        self.epoch_value += 1
+        if old.slab_id != 0 {
+            let old_index = self.slab_index(old.slab_id)
+            let mut previous = self.slabs.index_get(old_index)
+            previous.current = false
+            self.slabs.set(old_index, previous)
+            self.reclaim(previous.id)
+        }
+        hotpatch_write(output, 8, 8, self.epoch_value)
+        return Ok(output)
+    }
+
+    // Dispatch one complete request. The caller owns the raw reply. A malformed
+    // request ends the session and rolls back its pending reservation.
+    pub fn dispatch(mut self, input: ByteBuffer, reservation_base: u64) -> Result[ByteBuffer, HotpatchError] {
+        if input.len() >= KLHP_HEADER && hotpatch_read(input, 0, 4) == KLHP_MAGIC &&
+            hotpatch_read(input, 6, 2) == 0 &&
+            hotpatch_read(input, 8, 4) == builtin.lossy_to[u64](input.len() - KLHP_HEADER) {
+            let op = hotpatch_read(input, 4, 2)
+            if op == 1 && input.len() == 12 { return self.query() }
+            if op == 2 && input.len() == 36 { return self.reserve(input, reservation_base) }
+            if op == 3 {
+                let output = self.commit(input) catch error {
+                    self.disconnect()
+                    return Err(error)
+                }
+                return Ok(output)
+            }
+            if op == 4 && input.len() == 16 {
+                let output = hotpatch_reply(4)?
+                let id = hotpatch_read(input, 12, 4)
+                let retired = id != 0 && id == self.pending
+                if retired { self.disconnect() }
+                hotpatch_write(output, 0, 4, if retired { 0 } else { 1 })
+                return Ok(output)
+            }
+        }
+        self.disconnect()
+        return Err(HotpatchError.InvalidFrame)
+    }
+}

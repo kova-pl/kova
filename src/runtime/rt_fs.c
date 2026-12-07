@@ -55,9 +55,7 @@ bool keel_path_has_traversal(keel_path_view_t pv) {
 
 keel_io_err_t keel_path_validate(keel_path_view_t pv) {
     if (!pv.ptr || pv.len == 0) return KEEL_IO_INVALID_PATH;
-    for (size_t i = 0; i < pv.len; ++i) {
-        if (pv.ptr[i] == '\0') return KEEL_IO_INVALID_PATH;
-    }
+    if (memchr(pv.ptr, '\0', pv.len)) return KEEL_IO_INVALID_PATH;
     if (!keel_utf8_validate((const uint8_t*)pv.ptr, pv.len)) return KEEL_IO_INVALID_PATH;
     if (keel_path_has_traversal(pv)) return KEEL_IO_PERMISSION_DENIED;
     return KEEL_IO_OK;
@@ -91,39 +89,54 @@ void keel_memfs_destroy(keel_memfs_t* mfs) {
     }
 }
 
-static keel_io_err_t memfs_read_bounded(void* ctx, keel_path_view_t path, uint8_t* out_buf, size_t max_bytes, size_t* out_len) {
-    if (!keel_cap_require(KEEL_CAP_FS_READ)) return KEEL_IO_PERMISSION_DENIED;
-    keel_io_err_t ve = keel_path_validate(path);
-    if (ve != KEEL_IO_OK) return ve;
-    keel_memfs_t* mfs = (keel_memfs_t*)ctx;
+static keel_io_err_t fs_validate_read(keel_path_view_t path) {
+    return keel_cap_require(KEEL_CAP_FS_READ) ? keel_path_validate(path) : KEEL_IO_PERMISSION_DENIED;
+}
+
+static keel_io_err_t fs_validate_write(keel_path_view_t path, bool read_only) {
+    if (read_only) return KEEL_IO_READ_ONLY;
+    return keel_cap_require(KEEL_CAP_FS_WRITE) ? keel_path_validate(path) : KEEL_IO_PERMISSION_DENIED;
+}
+
+static bool fs_path_matches(keel_path_view_t path, const char* name) {
+    return strlen(name) == path.len && memcmp(name, path.ptr, path.len) == 0;
+}
+
+static keel_io_err_t fs_read_bytes(const uint8_t* data, size_t len, uint8_t* out,
+                                   size_t max_bytes, size_t* out_len) {
+    if (len > max_bytes) return KEEL_IO_LIMIT_EXCEEDED;
+    if (out && len) memcpy(out, data, len);
+    if (out_len) *out_len = len;
+    return KEEL_IO_OK;
+}
+
+static keel_memfs_entry_t* memfs_find(keel_memfs_t* mfs, keel_path_view_t path, bool create) {
+    keel_memfs_entry_t* free_slot = NULL;
     for (size_t i = 0; i < KEEL_MEMFS_MAX_FILES; ++i) {
-        if (mfs->files[i].used && strlen(mfs->files[i].path) == path.len &&
-            memcmp(mfs->files[i].path, path.ptr, path.len) == 0) {
-            if (mfs->files[i].len > max_bytes) return KEEL_IO_LIMIT_EXCEEDED;
-            if (out_buf && mfs->files[i].len > 0) memcpy(out_buf, mfs->files[i].data, mfs->files[i].len);
-            if (out_len) *out_len = mfs->files[i].len;
-            return KEEL_IO_OK;
+        keel_memfs_entry_t* entry = &mfs->files[i];
+        if (entry->used) {
+            if (fs_path_matches(path, entry->path)) return entry;
+        } else if (!free_slot) {
+            free_slot = entry;
         }
     }
-    return KEEL_IO_NOT_FOUND;
+    return create ? free_slot : NULL;
+}
+
+static keel_io_err_t memfs_read_bounded(void* ctx, keel_path_view_t path, uint8_t* out_buf, size_t max_bytes, size_t* out_len) {
+    keel_io_err_t result = fs_validate_read(path);
+    if (result != KEEL_IO_OK) return result;
+    const keel_memfs_entry_t* entry = memfs_find(ctx, path, false);
+    if (!entry) return KEEL_IO_NOT_FOUND;
+    return fs_read_bytes(entry->data, entry->len, out_buf, max_bytes, out_len);
 }
 
 static keel_io_err_t memfs_write_atomic(void* ctx, bool read_only, keel_path_view_t path, const uint8_t* data, size_t len) {
-    if (read_only) return KEEL_IO_READ_ONLY;
-    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
-    keel_io_err_t ve = keel_path_validate(path);
-    if (ve != KEEL_IO_OK) return ve;
-    if (path.len >= 64) return KEEL_IO_INVALID_PATH;
-    keel_memfs_t* mfs = (keel_memfs_t*)ctx;
-    keel_memfs_entry_t* slot = NULL;
-    for (size_t i = 0; i < KEEL_MEMFS_MAX_FILES; ++i) {
-        if (mfs->files[i].used && strlen(mfs->files[i].path) == path.len &&
-            memcmp(mfs->files[i].path, path.ptr, path.len) == 0) {
-            slot = &mfs->files[i];
-            break;
-        }
-        if (!mfs->files[i].used && !slot) slot = &mfs->files[i];
-    }
+    keel_io_err_t result = fs_validate_write(path, read_only);
+    if (result != KEEL_IO_OK) return result;
+    keel_memfs_t* mfs = ctx;
+    if (path.len >= sizeof(mfs->files[0].path)) return KEEL_IO_INVALID_PATH;
+    keel_memfs_entry_t* slot = memfs_find(mfs, path, true);
     if (!slot) return KEEL_IO_OTHER;
     uint8_t* copy = len > 0 ? (uint8_t*)malloc(len) : NULL;
     if (len > 0 && !copy) return KEEL_IO_OTHER;
@@ -138,21 +151,14 @@ static keel_io_err_t memfs_write_atomic(void* ctx, bool read_only, keel_path_vie
 }
 
 static keel_io_err_t memfs_remove_file(void* ctx, bool read_only, keel_path_view_t path) {
-    if (read_only) return KEEL_IO_READ_ONLY;
-    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
-    keel_io_err_t ve = keel_path_validate(path);
-    if (ve != KEEL_IO_OK) return ve;
-    keel_memfs_t* mfs = (keel_memfs_t*)ctx;
-    for (size_t i = 0; i < KEEL_MEMFS_MAX_FILES; ++i) {
-        if (mfs->files[i].used && strlen(mfs->files[i].path) == path.len &&
-            memcmp(mfs->files[i].path, path.ptr, path.len) == 0) {
-            free(mfs->files[i].data);
-            mfs->files[i].data = NULL;
-            mfs->files[i].used = false;
-            return KEEL_IO_OK;
-        }
-    }
-    return KEEL_IO_NOT_FOUND;
+    keel_io_err_t result = fs_validate_write(path, read_only);
+    if (result != KEEL_IO_OK) return result;
+    keel_memfs_entry_t* entry = memfs_find(ctx, path, false);
+    if (!entry) return KEEL_IO_NOT_FOUND;
+    free(entry->data);
+    entry->data = NULL;
+    entry->used = false;
+    return KEEL_IO_OK;
 }
 
 keel_fs_t keel_memfs_as_fs(keel_memfs_t* mfs) {
@@ -160,18 +166,13 @@ keel_fs_t keel_memfs_as_fs(keel_memfs_t* mfs) {
 }
 
 static keel_io_err_t embedfs_read_bounded(void* ctx, keel_path_view_t path, uint8_t* out_buf, size_t max_bytes, size_t* out_len) {
-    if (!keel_cap_require(KEEL_CAP_FS_READ)) return KEEL_IO_PERMISSION_DENIED;
-    keel_io_err_t ve = keel_path_validate(path);
-    if (ve != KEEL_IO_OK) return ve;
+    keel_io_err_t result = fs_validate_read(path);
+    if (result != KEEL_IO_OK) return result;
     const keel_embedfs_t* efs = (const keel_embedfs_t*)ctx;
     for (size_t i = 0; i < efs->count; ++i) {
-        if (strlen(efs->entries[i].path) == path.len &&
-            memcmp(efs->entries[i].path, path.ptr, path.len) == 0) {
-            if (efs->entries[i].len > max_bytes) return KEEL_IO_LIMIT_EXCEEDED;
-            if (out_buf && efs->entries[i].len > 0) memcpy(out_buf, efs->entries[i].data, efs->entries[i].len);
-            if (out_len) *out_len = efs->entries[i].len;
-            return KEEL_IO_OK;
-        }
+        const keel_embed_entry_t* entry = &efs->entries[i];
+        if (fs_path_matches(path, entry->path))
+            return fs_read_bytes(entry->data, entry->len, out_buf, max_bytes, out_len);
     }
     return KEEL_IO_NOT_FOUND;
 }
@@ -181,16 +182,13 @@ keel_fs_t keel_embedfs_as_fs(const keel_embedfs_t* efs) {
 }
 
 static keel_io_err_t simfs_read_bounded(void* ctx, keel_path_view_t path, uint8_t* out_buf, size_t max_bytes, size_t* out_len) {
-    if (!keel_cap_require(KEEL_CAP_FS_READ)) return KEEL_IO_PERMISSION_DENIED;
-    keel_io_err_t ve = keel_path_validate(path);
-    if (ve != KEEL_IO_OK) return ve;
+    keel_io_err_t result = fs_validate_read(path);
+    if (result != KEEL_IO_OK) return result;
     keel_simfs_t* sfs = (keel_simfs_t*)ctx;
-    char name[32] = {0};
-    if (path.len >= sizeof(name)) return KEEL_IO_INVALID_PATH;
-    memcpy(name, path.ptr, path.len);
+    if (path.len >= sizeof(sfs->storage->files[0].name)) return KEEL_IO_INVALID_PATH;
     for (size_t i = 0; i < sfs->storage->file_count; ++i) {
         if ((sfs->storage->files[i].exists_durable || sfs->storage->files[i].exists_pending) &&
-            strcmp(sfs->storage->files[i].name, name) == 0) {
+            fs_path_matches(path, sfs->storage->files[i].name)) {
             uint8_t page[KEEL_SIM_PAGE_SIZE];
             keel_sim_storage_read_page(sfs->storage, (int)i, 0, page);
             size_t n = max_bytes < KEEL_SIM_PAGE_SIZE ? max_bytes : KEEL_SIM_PAGE_SIZE;
@@ -203,12 +201,10 @@ static keel_io_err_t simfs_read_bounded(void* ctx, keel_path_view_t path, uint8_
 }
 
 static keel_io_err_t simfs_write_atomic(void* ctx, bool read_only, keel_path_view_t path, const uint8_t* data, size_t len) {
-    if (read_only) return KEEL_IO_READ_ONLY;
-    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
-    keel_io_err_t ve = keel_path_validate(path);
-    if (ve != KEEL_IO_OK) return ve;
+    keel_io_err_t result = fs_validate_write(path, read_only);
+    if (result != KEEL_IO_OK) return result;
     keel_simfs_t* sfs = (keel_simfs_t*)ctx;
-    char name[32] = {0};
+    char name[sizeof(sfs->storage->files[0].name)] = {0};
     if (path.len >= sizeof(name) || len > KEEL_SIM_PAGE_SIZE) return KEEL_IO_INVALID_PATH;
     memcpy(name, path.ptr, path.len);
     int fd = keel_sim_storage_create(sfs->storage, name);
@@ -225,9 +221,7 @@ static keel_io_err_t simfs_write_atomic(void* ctx, bool read_only, keel_path_vie
 
 static keel_io_err_t simfs_remove(void* ctx, bool read_only, keel_path_view_t path) {
     (void)ctx;
-    if (read_only) return KEEL_IO_READ_ONLY;
-    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
-    return keel_path_validate(path);
+    return fs_validate_write(path, read_only);
 }
 
 keel_fs_t keel_simfs_as_fs(keel_simfs_t* sfs) {
@@ -258,29 +252,24 @@ static bool mountfs_resolve(keel_mountfs_t* m, keel_path_view_t path, keel_fs_t*
 }
 
 static keel_io_err_t mountfs_read(void* ctx, keel_path_view_t path, uint8_t* out_buf, size_t max_bytes, size_t* out_len) {
-    if (!keel_cap_require(KEEL_CAP_FS_READ)) return KEEL_IO_PERMISSION_DENIED;
-    keel_io_err_t ve = keel_path_validate(path);
-    if (ve != KEEL_IO_OK) return ve;
+    keel_io_err_t result = fs_validate_read(path);
+    if (result != KEEL_IO_OK) return result;
     keel_fs_t target; keel_path_view_t rel;
     if (!mountfs_resolve((keel_mountfs_t*)ctx, path, &target, &rel)) return KEEL_IO_NOT_FOUND;
     return target.read_bounded(target.ctx, rel, out_buf, max_bytes, out_len);
 }
 
 static keel_io_err_t mountfs_write(void* ctx, bool ro, keel_path_view_t path, const uint8_t* data, size_t len) {
-    if (ro) return KEEL_IO_READ_ONLY;
-    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
-    keel_io_err_t ve = keel_path_validate(path);
-    if (ve != KEEL_IO_OK) return ve;
+    keel_io_err_t result = fs_validate_write(path, ro);
+    if (result != KEEL_IO_OK) return result;
     keel_fs_t target; keel_path_view_t rel;
     if (!mountfs_resolve((keel_mountfs_t*)ctx, path, &target, &rel)) return KEEL_IO_NOT_FOUND;
     return target.write_atomic(target.ctx, target.read_only, rel, data, len);
 }
 
 static keel_io_err_t mountfs_remove(void* ctx, bool ro, keel_path_view_t path) {
-    if (ro) return KEEL_IO_READ_ONLY;
-    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
-    keel_io_err_t ve = keel_path_validate(path);
-    if (ve != KEEL_IO_OK) return ve;
+    keel_io_err_t result = fs_validate_write(path, ro);
+    if (result != KEEL_IO_OK) return result;
     keel_fs_t target; keel_path_view_t rel;
     if (!mountfs_resolve((keel_mountfs_t*)ctx, path, &target, &rel)) return KEEL_IO_NOT_FOUND;
     return target.remove_file(target.ctx, target.read_only, rel);
@@ -1200,38 +1189,21 @@ static keel_io_err_t osfs_entry_kind(keel_osfs_root_t* root, osfs_handle_t paren
 #endif
 }
 
-static keel_io_err_t osfs_kind(keel_osfs_t* fs, keel_path_view_t path, int* kind) {
-    *kind = 0;
-    if (!keel_cap_require(KEEL_CAP_FS_READ)) return KEEL_IO_PERMISSION_DENIED;
+static int osfs_kind(int64_t fs, const char* path) {
+    if (!fs || !path || !keel_cap_require(KEEL_CAP_FS_READ)) return 0;
     osfs_walk_t walk = {0};
-    keel_io_err_t result = osfs_walk(fs, path, false, &walk);
+    keel_io_err_t result = osfs_walk((keel_osfs_t*)(intptr_t)fs,
+                                     (keel_path_view_t){path, strlen(path)}, false, &walk);
+    int kind = 0;
     if (result == KEEL_IO_OK)
-        result = osfs_entry_kind(walk.root, walk.parent, walk.storage, walk.leaf, kind);
+        result = osfs_entry_kind(walk.root, walk.parent, walk.storage, walk.leaf, &kind);
     osfs_walk_close(&walk);
-    if (result == KEEL_IO_NOT_FOUND) result = KEEL_IO_OK;
-    return result;
+    return result == KEEL_IO_OK ? kind : 0;
 }
 
-int64_t keel_fs_os_exists(int64_t fs, const char* path) {
-    if (!fs || !path) return 0;
-    int kind;
-    keel_path_view_t view = {.ptr = path, .len = strlen(path)};
-    return osfs_kind((keel_osfs_t*)(intptr_t)fs, view, &kind) == KEEL_IO_OK && kind != 0;
-}
-
-int64_t keel_fs_os_is_dir(int64_t fs, const char* path) {
-    if (!fs || !path) return 0;
-    int kind;
-    keel_path_view_t view = {.ptr = path, .len = strlen(path)};
-    return osfs_kind((keel_osfs_t*)(intptr_t)fs, view, &kind) == KEEL_IO_OK && kind == 2;
-}
-
-int64_t keel_fs_os_is_file(int64_t fs, const char* path) {
-    if (!fs || !path) return 0;
-    int kind;
-    keel_path_view_t view = {.ptr = path, .len = strlen(path)};
-    return osfs_kind((keel_osfs_t*)(intptr_t)fs, view, &kind) == KEEL_IO_OK && kind == 1;
-}
+int64_t keel_fs_os_exists(int64_t fs, const char* path) { return osfs_kind(fs, path) != 0; }
+int64_t keel_fs_os_is_dir(int64_t fs, const char* path) { return osfs_kind(fs, path) == 2; }
+int64_t keel_fs_os_is_file(int64_t fs, const char* path) { return osfs_kind(fs, path) == 1; }
 
 int64_t keel_fs_os_rename(int64_t fs, const char* from, const char* to) {
     if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;

@@ -1,0 +1,159 @@
+//! Direct AAPCS64 call-stub emitter for Linux ELF64 and Apple arm64 Mach-O.
+
+package stage1.opt.aarch64_direct_emitter
+
+import stage1.opt.elf64_direct_writer.{
+    ElfError, ElfExtraSection, ElfMachine, ElfRelocation, ElfSymbol, ELF_FUNC, R_AARCH64_CALL26,
+    binary_buffer, binary_cstring, binary_le, binary_name_valid, binary_patch_le, binary_zeroes,
+    build_elf64_relocatable,
+}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+
+pub enum Aarch64Format { Elf64, MachO }
+pub enum Aarch64Error { InvalidImmediate, InvalidSymbol, Object(ElfError) }
+
+const TEXT_SIZE: i64 = 24
+const CALL_OFFSET: i64 = 12
+const MACH_HEADER_SIZE: i64 = 32
+const SEGMENT_COMMAND_SIZE: i64 = 152
+const SYMTAB_COMMAND_SIZE: i64 = 24
+const BUILD_VERSION_SIZE: i64 = 24
+const MACH_COMMANDS_SIZE: i64 = SEGMENT_COMMAND_SIZE + SYMTAB_COMMAND_SIZE + BUILD_VERSION_SIZE
+const MACH_TEXT_OFFSET: i64 = MACH_HEADER_SIZE + MACH_COMMANDS_SIZE
+
+pub const CORE_DEBUG_LITE: String = "core-debug-lite"
+pub const LLVM_RELEASE_PLUGIN: String = "llvm-release-plugin"
+
+pub enum LiteSdkRoute { Direct, LoadReleasePlugin, InstallReleasePlugin }
+
+// The caller resolves coroutine mode first. The lite driver only needs the
+// optional plugin when the requested compilation requires LLVM.
+pub fn lite_sdk_route(release: bool, stackless_fallback: bool, plugin_installed: bool) -> LiteSdkRoute {
+    if !release && !stackless_fallback { return LiteSdkRoute.Direct }
+    if plugin_installed { return LiteSdkRoute.LoadReleasePlugin }
+    return LiteSdkRoute.InstallReleasePlugin
+}
+
+pub fn encode_aapcs64_call(add_imm12: i64) -> Result[ByteBuffer, Aarch64Error] {
+    if add_imm12 < 0 || add_imm12 > 4095 { return Err(Aarch64Error.InvalidImmediate) }
+    let text = binary_buffer(TEXT_SIZE) catch error { return Err(Aarch64Error.Object(error)) }
+    binary_zeroes(text, TEXT_SIZE) catch error {
+        text.destroy()
+        return Err(Aarch64Error.Object(error))
+    }
+    binary_patch_le(text, 0, 0xa9bf7bfd, 4) // stp x29, x30, [sp, #-16]!
+    binary_patch_le(text, 4, 0x910003fd, 4) // mov x29, sp
+    binary_patch_le(text, 8, 0x91000000 | (builtin.lossy_to[u64](add_imm12) << 10), 4) // add x0, x0, #imm
+    binary_patch_le(text, CALL_OFFSET, 0x94000000, 4) // bl, patched by the linker
+    binary_patch_le(text, 16, 0xa8c17bfd, 4) // ldp x29, x30, [sp], #16
+    binary_patch_le(text, 20, 0xd65f03c0, 4) // ret
+    return Ok(text)
+}
+
+// Emit a function that calls callee(x + add_imm12) and returns its result.
+// Function and callee are unprefixed linker names. The caller owns the object.
+pub fn emit_aarch64_call_object(format: Aarch64Format, source: String, function: String,
+    callee: String, add_imm12: i64) -> Result[ByteBuffer, Aarch64Error] {
+    if !binary_name_valid(function) || !binary_name_valid(callee) || function == callee {
+        return Err(Aarch64Error.InvalidSymbol)
+    }
+    let text = try encode_aapcs64_call(add_imm12)
+    defer text.destroy()
+    let object = match format {
+        .Elf64 => emit_elf_call(source, function, callee, text),
+        .MachO => emit_macho_call(function, callee, text),
+    } catch error { return Err(Aarch64Error.Object(error)) }
+    return Ok(object)
+}
+
+fn emit_elf_call(source: String, function: String, callee: String, text: ByteBuffer) -> Result[ByteBuffer, ElfError] {
+    let defs = Vec[ElfSymbol].new()
+    defer defs.destroy()
+    defs.push(ElfSymbol { name: function, section: ".text", offset: 0, size: TEXT_SIZE, kind: ELF_FUNC })
+    let externals = Vec[String].new()
+    defer externals.destroy()
+    externals.push(callee)
+    let calls = Vec[ElfRelocation].new()
+    defer calls.destroy()
+    calls.push(ElfRelocation { offset: CALL_OFFSET, target: callee, kind: R_AARCH64_CALL26, addend: 0 })
+    let extras = Vec[ElfExtraSection].new()
+    defer extras.destroy()
+    return build_elf64_relocatable(ElfMachine.AArch64, source, text, defs, externals, calls, extras)
+}
+
+fn emit_macho_call(function: String, callee: String, text: ByteBuffer) -> Result[ByteBuffer, ElfError] {
+    // One segment with one section, one relocation, and two nlist_64 entries.
+    let fixed_size = MACH_TEXT_OFFSET + TEXT_SIZE + 8 + 32
+    if function.len > 4294967295 - callee.len - 12 { return Err(ElfError.TooLarge) }
+    let out = try binary_buffer(fixed_size)
+    encode_macho_call(out, function, callee, text) catch error {
+        out.destroy()
+        return Err(error)
+    }
+    return Ok(out)
+}
+
+fn encode_macho_call(out: ByteBuffer, function: String, callee: String, text: ByteBuffer) -> Result[void, ElfError] {
+    try binary_zeroes(out, MACH_TEXT_OFFSET)
+    out.append_bytes(text) catch { return Err(ElfError.OutOfMemory) }
+    let reloc_offset = out.len()
+    try binary_le(out, builtin.lossy_to[u64](CALL_OFFSET), 4)
+    // r_symbolnum=1, r_pcrel=1, r_length=2 (4 bytes), r_extern=1, ARM64_RELOC_BRANCH26=2.
+    try binary_le(out, 1 | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28), 4)
+    let symbol_offset = out.len()
+    try binary_zeroes(out, 32)
+    let string_offset = out.len()
+    try binary_zeroes(out, 1)
+    try binary_cstring(out, "_" + function)
+    let callee_name_offset = out.len() - string_offset
+    try binary_cstring(out, "_" + callee)
+    try binary_zeroes(out, (8 - out.len() % 8) % 8)
+
+    // n_strx, n_type (N_SECT|N_EXT or N_UNDF|N_EXT), n_sect.
+    binary_patch_le(out, symbol_offset, 1, 4)
+    binary_patch_le(out, symbol_offset + 4, 0x010f, 2)
+    binary_patch_le(out, symbol_offset + 16, builtin.lossy_to[u64](callee_name_offset), 4)
+    binary_patch_le(out, symbol_offset + 20, 0x01, 1)
+
+    binary_patch_le(out, 0, 0xfeedfacf, 4) // MH_MAGIC_64
+    binary_patch_le(out, 4, 0x0100000c, 4) // CPU_TYPE_ARM64
+    binary_patch_le(out, 12, 1, 4) // MH_OBJECT
+    binary_patch_le(out, 16, 3, 4)
+    binary_patch_le(out, 20, builtin.lossy_to[u64](MACH_COMMANDS_SIZE), 4)
+    binary_patch_le(out, 24, 0x2000, 4) // MH_SUBSECTIONS_VIA_SYMBOLS
+
+    let segment = MACH_HEADER_SIZE
+    binary_patch_le(out, segment, 0x19, 4) // LC_SEGMENT_64
+    binary_patch_le(out, segment + 4, builtin.lossy_to[u64](SEGMENT_COMMAND_SIZE), 4)
+    binary_patch_le(out, segment + 32, builtin.lossy_to[u64](TEXT_SIZE), 8) // vmsize
+    binary_patch_le(out, segment + 40, builtin.lossy_to[u64](MACH_TEXT_OFFSET), 8)
+    binary_patch_le(out, segment + 48, builtin.lossy_to[u64](TEXT_SIZE), 8) // filesize
+    binary_patch_le(out, segment + 56, 7, 4) // maxprot
+    binary_patch_le(out, segment + 60, 7, 4) // initprot
+    binary_patch_le(out, segment + 64, 1, 4) // nsects
+
+    let section = segment + 72
+    binary_patch_le(out, section, 0x747865745f5f, 8) // "__text"
+    binary_patch_le(out, section + 16, 0x545845545f5f, 8) // "__TEXT"
+    binary_patch_le(out, section + 40, builtin.lossy_to[u64](TEXT_SIZE), 8)
+    binary_patch_le(out, section + 48, builtin.lossy_to[u64](MACH_TEXT_OFFSET), 4)
+    binary_patch_le(out, section + 52, 2, 4) // log2 alignment
+    binary_patch_le(out, section + 56, builtin.lossy_to[u64](reloc_offset), 4)
+    binary_patch_le(out, section + 60, 1, 4)
+    binary_patch_le(out, section + 64, 0x80000400, 4) // Pure and some instructions.
+
+    let symtab = segment + SEGMENT_COMMAND_SIZE
+    binary_patch_le(out, symtab, 2, 4) // LC_SYMTAB
+    binary_patch_le(out, symtab + 4, builtin.lossy_to[u64](SYMTAB_COMMAND_SIZE), 4)
+    binary_patch_le(out, symtab + 8, builtin.lossy_to[u64](symbol_offset), 4)
+    binary_patch_le(out, symtab + 12, 2, 4)
+    binary_patch_le(out, symtab + 16, builtin.lossy_to[u64](string_offset), 4)
+    binary_patch_le(out, symtab + 20, builtin.lossy_to[u64](out.len() - string_offset), 4)
+    let version = symtab + SYMTAB_COMMAND_SIZE
+    binary_patch_le(out, version, 0x32, 4) // LC_BUILD_VERSION
+    binary_patch_le(out, version + 4, builtin.lossy_to[u64](BUILD_VERSION_SIZE), 4)
+    binary_patch_le(out, version + 8, 1, 4) // PLATFORM_MACOS
+    binary_patch_le(out, version + 12, 0x000b0000, 4) // macOS 11.0, the first Apple arm64 release.
+    return Ok(void)
+}

@@ -717,9 +717,10 @@ def import_resolution_cache_test(keelc: str) -> list[str]:
                 encoding="utf-8",
             )
 
-        def check_build(tag: str, workspace: Path, cache: Path, expected: str, *, whole: int = 0) -> None:
+        def check_build(tag: str, workspace: Path, cache: Path, expected: str, *, whole: int = 0,
+                        env_extra: dict[str, str] | None = None) -> None:
             output = workspace / ("probe.exe" if os.name == "nt" else "probe")
-            _, timings = run_build(keelc, workspace, output, cache)
+            _, timings = run_build(keelc, workspace, output, cache, env_extra=env_extra)
             if (timings["frontend_whole_hits"], timings["frontend_patch_hits"]) != (whole, 0):
                 raise SystemExit(f"{tag}: expected {whole} whole and 0 patch hits ({timings})")
             actual = subprocess.check_output([str(output)], text=True).strip()
@@ -797,10 +798,11 @@ def import_resolution_cache_test(keelc: str) -> list[str]:
         std_app = bundled.parent / "std-app"
         write_app(std_app, ("std.probe", "std_marker"))
         cache = root / "stdlib-cache"
-        check_build("std directory symlink seed", std_app, cache, "std original")
-        check_build("std directory symlink warm", std_app, cache, "std original", whole=1)
+        std_env = {"KOVA_STD_DIR": str(bundled.parent / "std")}
+        check_build("std directory symlink seed", std_app, cache, "std original", env_extra=std_env)
+        check_build("std directory symlink warm", std_app, cache, "std original", whole=1, env_extra=std_env)
         write_probe(std_source, "std.probe", "std_marker", "std edited")
-        check_build("std directory symlink edit", std_app, cache, "std edited")
+        check_build("std directory symlink edit", std_app, cache, "std edited", env_extra=std_env)
         notes.append("stdlib alias: directory cycles terminated and source edits invalidated the cache")
         return notes
 

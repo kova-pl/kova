@@ -11,21 +11,24 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def build_probe(compiler, work, source, *, env=None, opt=0):
     environment = dict(os.environ if env is None else env)
-    environment.setdefault("KEEL_SOURCE_ROOT", str(ROOT))
     environment.setdefault("KEEL_BACKEND_RSP", str(compiler.with_name("keel_backend_libs.rsp")))
-    for module in (ROOT / "stage1").glob("*.keel"):
-        shutil.copy2(module, work)
+    # Keep both relative and stage1-qualified imports on one source tree.
+    source_root = work / "source"
+    stage1 = source_root / "stage1"
+    for tree in ("stage1", "std", "rt", "x"):
+        shutil.copytree(ROOT / tree, source_root / tree)
+    environment["KEEL_INSTALLED_ROOT"] = str(source_root)
+    environment.setdefault("KEEL_STD_DIR", str(source_root / "std"))
     if "import keelc_s1\n" in source:
-        driver = work / "keelc_s1.keel"
+        driver = stage1 / "keelc_s1.keel"
         driver.write_text(driver.read_text(encoding="utf-8").replace(
             "\nfn main(", "\nfn compiler_main(", 1,
         ), encoding="utf-8")
-    entry = work / "backend-probe.keel"
+    entry = stage1 / "backend-probe.keel"
     entry.write_text(source, encoding="utf-8")
     output = work / ("backend-probe" + compiler.suffix)
     result = subprocess.run(
-        [str(compiler), "build", str(entry), "--self-link", f"--opt={opt}",
-         f"--keep-obj={work / 'backend-probe.o'}", "-o", str(output)],
+        [str(compiler), "build", str(entry), "--self-link", f"--opt={opt}", "-o", str(output)],
         cwd=work, env=environment, capture_output=True, text=True, timeout=480,
     )
     if result.returncode:

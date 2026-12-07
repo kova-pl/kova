@@ -44,7 +44,9 @@ def check_archive_precedence(root, compiler, std, fixture, archives):
     )
 
     def build_and_run(case, expected, override=None):
-        env = {**os.environ, "KEEL_CACHE_DIR": str(root / case), "KEEL_GLOBAL_CACHE": "0"}
+        # A cached compiler may have been linked in a different build directory.
+        env = {**os.environ, "KEEL_CACHE_DIR": str(root / case), "KEEL_GLOBAL_CACHE": "0",
+               "KEEL_BACKEND_RSP": str(archives[0].with_name("keel_backend_libs.rsp"))}
         for name in ("KEEL_RT_LIB", "KEEL_STD_DIR", "KEEL_CRASH_OUT", "KEEL_BENCH_BUILD"):
             env.pop(name, None)
         if override is not None:

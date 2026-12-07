@@ -889,12 +889,16 @@ fn lis_emit_original(mut out: Buf, plan: LisPlan, removed: HashMap[String, bool]
     if fnc.variadic { args = lis_with_args(args, "...") }
     out.append((if defined { "define " } else { "declare " }) + lis_space(fnc.linkage) +
         lis_space(fnc.cc) + fnc.ret + " " + lis_global(fnc.name) + "(" + args + ")")
-    if fnc.attrs != "" { out.append(" " + fnc.attrs) }
+    // LLVM function attributes precede the debug attachment.
+    let attrs = if fnc.attrs == "" { "" } else { " " + fnc.attrs }
+    let debug = find_byte_offset(attrs, " !dbg !", 0) ?? byte_len(attrs)
+    out.append(byte_slice(attrs, 0, debug))
     match fnc.poll_export {
         Some(symbol) => { out.append(" \"keel.may_suspend\"=" + lis_quote(symbol)) },
         None => {},
     }
     if fnc.no_suspend { out.append(" \"keel.no_suspend\"") }
+    out.append(byte_slice(attrs, debug, byte_len(attrs)))
     if !defined { out.append("\n"); return Ok(void) }
     out.append(" {\n")
     let identity = HashMap[String, String].new()
@@ -1085,13 +1089,13 @@ fn lis_emit_poll(mut out: Buf, plan: LisPlan, index: i64, word: String) {
     let linkage = lis_space(fnc.poll_linkage)
     let attrs = if fnc.poll_attrs == "" { " nounwind" } else { " nounwind " + fnc.poll_attrs }
     if plan.clones.index_get(index) == "" {
-        let args = lis_args(fnc.params, false, false)
+        let args = lis_args(fnc.params, false, true)
         out.append("declare " + linkage + "i32 " + symbol + "(" +
             lis_with_args(lis_with_args("ptr, ptr", args), "ptr") + ")" + attrs + "\n")
         return
     }
     let prefix = lis_prefix(fnc)
-    let args = lis_args(fnc.params, true, false)
+    let args = lis_args(fnc.params, true, true)
     let params = "ptr %" + prefix + "slab, ptr %" + prefix + "context"
     let slot = "%" + prefix + "slot"
     let state = "%" + prefix + "slot.state"
@@ -1576,8 +1580,9 @@ fn lis_split_llvm_value(text: String, definition: bool, parameter: bool) -> LisV
     let tail = trim_ascii(byte_slice(text, end, byte_len(text)))
     if parameter && !definition { return LisValue { ty: ty, operand: "", attrs: tail } }
     if definition {
-        let local = lis_find_sigil(tail, 37, 0)
-        if local >= 0 {
+        // A named type inside byval(...) is not the parameter's SSA name.
+        let local = lis_assembly_end(tail, 0, 37)
+        if local < byte_len(tail) {
             return LisValue { ty: ty, operand: byte_slice(tail, local, byte_len(tail)),
                 attrs: trim_ascii(byte_slice(tail, 0, local)) }
         }
@@ -1603,7 +1608,10 @@ fn lis_assembly_function(line: String, defined: bool, wasm_entry: bool,
     let start = if defined { 7 } else { 8 }
     let prefix = trim_ascii(byte_slice(line, start, at))
     let linkage = if starts_with(prefix, "internal ") { "internal" }
-        else if starts_with(prefix, "hidden ") { "hidden" } else { "" }
+        else if starts_with(prefix, "hidden ") { "hidden" }
+        else if starts_with(prefix, "dllexport ") { "dllexport" }
+        else if starts_with(prefix, "dllimport ") { "dllimport" }
+        else { "" }
     let ret = if linkage == "" { prefix } else { strip_prefix(prefix, linkage + " ") ?? prefix }
     let close = lis_assembly_end(line, name.end + 1, 41)
     let end = byte_len(line) - (if defined { 1 } else { 0 })

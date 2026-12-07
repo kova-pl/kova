@@ -22,6 +22,9 @@
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
+#if defined(__linux__) && !defined(_DEFAULT_SOURCE)
+#define _DEFAULT_SOURCE
+#endif
 #if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
 #endif
@@ -56,6 +59,7 @@
 #if !defined(_WIN32)
 #include <errno.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <time.h>
@@ -189,15 +193,82 @@ static void test_wait_arbitration(void) {
     keel_wait_op_destroy(&op);
 }
 
+static void scoped_task(void* arg) {
+    const uint64_t type = 42;
+    CHECK(keel_ctx_get(type) == NULL);
+    keel_ctx_push(type, arg);
+    keel_coro_yield();
+    CHECK(keel_ctx_get(type) == arg);
+    keel_ctx_pop(type);
+    CHECK(keel_ctx_get(type) == NULL);
+}
+
+static void test_carrier_scope_reuse(void) {
+    keel_local_sched_t* local = keel_local_sched_create(0);
+    CHECK(local);
+    unsigned values[2] = {1, 2};
+    for (size_t wave = 0; wave < 2; ++wave) {
+        SPAWN(local, local, scoped_task, &values[0]);
+        SPAWN(local, local, scoped_task, &values[1]);
+        CHECK(IDLE(local, local, 5));
+    }
+    CHECK(keel_local_sched_stack_stats(local).pool_reused >= 2);
+    keel_local_sched_destroy(local);
+}
+
+#if !defined(_WIN32)
+static void check_stack_guard(void* address) {
+    pid_t child = fork();
+    CHECK(child >= 0);
+    if (child == 0) {
+        struct rlimit no_core = {0, 0};
+        setrlimit(RLIMIT_CORE, &no_core);
+        signal(SIGSEGV, SIG_DFL);
+        signal(SIGBUS, SIG_DFL);
+        *(volatile char*)address = 1;
+        _exit(0);
+    }
+    int status;
+    CHECK(waitpid(child, &status, 0) == child && WIFSIGNALED(status) &&
+          (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS));
+}
+
+static void test_guarded_stack_batch(void) {
+    enum { capacity = 8 };
+    keel_stack_pool_t pool;
+    CHECK(keel_stack_pool_init(&pool, capacity, KEEL_STACK_RECLAIM_DISABLED));
+    keel_stack_t* stacks[capacity + 2];
+    for (size_t i = 0; i < ARRAY_COUNT(stacks); ++i) {
+        stacks[i] = keel_stack_acquire(&pool);
+        CHECK(stacks[i]);
+    }
+    keel_stack_stats_t stats = keel_stack_pool_stats(&pool);
+    CHECK(stats.total_allocated > ARRAY_COUNT(stacks) && stats.cached_stacks > 0);
+    CHECK(stats.live_stacks == ARRAY_COUNT(stacks) && stats.pool_reused == 0);
+    for (size_t i = capacity; i < ARRAY_COUNT(stacks); ++i) {
+        check_stack_guard((char*)keel_stack_usable_low(stacks[i]) - 1);
+    }
+    for (size_t i = 0; i < ARRAY_COUNT(stacks); ++i) keel_stack_release(&pool, stacks[i]);
+    stats = keel_stack_pool_stats(&pool);
+    CHECK(stats.live_stacks == 0 && stats.cached_stacks == capacity);
+    keel_stack_pool_destroy(&pool);
+}
+#endif
+
 static void test_stack_pool(void) {
     keel_stack_pool_t pool; CHECK(keel_stack_pool_init(&pool, 2, 1)); keel_stack_t* stack = keel_stack_acquire(&pool); CHECK(stack != NULL);
     keel_machine_ctx_t machine = {0}; keel_stack_prepare(stack, &machine);
 #if !defined(_WIN32)
-    long page = sysconf(_SC_PAGESIZE); CHECK(page > 0); CHECK(machine.stack_bottom == (char*)machine.coro.stack_base + page); pid_t guard = fork();
-    CHECK(guard >= 0); if (guard == 0) { struct rlimit no_core = {0, 0};
-        setrlimit(RLIMIT_CORE, &no_core); signal(SIGSEGV, SIG_DFL); signal(SIGBUS, SIG_DFL); *(volatile char*)machine.coro.stack_base = 1;
-        _exit(0); }
-    int status; CHECK(waitpid(guard, &status, 0) == guard && WIFSIGNALED(status) && (WTERMSIG(status) == SIGSEGV || WTERMSIG(status) == SIGBUS));
+    long page = sysconf(_SC_PAGESIZE);
+    CHECK(page > 0 && machine.stack_bottom == (char*)machine.coro.stack_base + page);
+    char* top_page = (char*)keel_stack_usable_top(stack) - page;
+#if defined(__APPLE__)
+    char residency = 0;
+#else
+    unsigned char residency = 0;
+#endif
+    CHECK(mincore(top_page, (size_t)page, &residency) == 0 && !(residency & 1));
+    check_stack_guard(machine.coro.stack_base);
 #endif
     keel_stack_release(&pool, stack); keel_stack_t* reused = keel_stack_acquire(&pool); CHECK(reused == stack); keel_stack_release(&pool, reused);
     keel_stack_stats_t stats = keel_stack_pool_stats(&pool); CHECK(stats.total_allocated == 1 && stats.pool_reused == 1 &&
@@ -360,6 +431,19 @@ static void run_recycled_task(keel_local_sched_t* local, Lease* lease) {
 }
 static void visit_recycled_task(void* arg) { INCREMENT((TEST_ATOMIC(size_t)*)arg, SEQ_CST); }
 
+static void test_ws_reuses_idle_carrier(void) {
+    if (!keel_stack_can_cache_locally(NULL)) return;
+    keel_ws_sched_t* ws = create_ws(1, 0);
+    Lease first = {0}, second = {0};
+    SPAWN(ws, ws, cancel_recycled_task, &first);
+    CHECK(IDLE(ws, ws, 5));
+    SPAWN(ws, ws, cancel_recycled_task, &second);
+    CHECK(IDLE(ws, ws, 5));
+    CHECK(first.record == second.record && first.stack == second.stack);
+    CHECK(keel_ws_sched_stack_stats(ws).total_allocated == 1);
+    DRAINED_DESTROY(ws, ws, 2);
+}
+
 static void test_recycled_fiber_lifetime(void) {
     if (!keel_stack_can_cache_locally(NULL)) return;
     keel_local_sched_t* local = keel_local_sched_create(0); CHECK(local != NULL); Lease first = {0}, second = {.retain_waker = true}, third = {0};
@@ -380,13 +464,18 @@ static void reclaim_spawner(void* arg) { ReclaimRace* race = arg;
     semaphore_release(&race->spawned); ACQUIRE(&race->finish);
 }
 static void finish_immediately(void* arg) { (void)arg; }
+static void block_worker(void* arg) { ACQUIRE((test_semaphore_t*)arg); }
 
 static void test_concurrent_idle_stack_reclaim(void) {
     if (!keel_stack_can_cache_locally(NULL)) return;
     keel_ws_sched_t* sched = create_ws(1, 0); ReclaimRace race = {.sched = sched}; semaphore_init(&race.main_arrived); semaphore_init(&race.worker_arrived);
     semaphore_init(&race.spawned); semaphore_init(&race.child_release); semaphore_init(&race.finish); const unsigned rounds = 256;
-    for (unsigned round = 0; round < rounds; ++round) { const size_t warm = KEEL_EXEC_CACHE_CAPACITY - (round ? 2 : 0);
-        for (size_t i = 0; i < warm; ++i) SPAWN(ws, sched, finish_immediately, NULL);
+    test_semaphore_t warm_gate;
+    semaphore_init(&warm_gate);
+    for (unsigned round = 0; round < rounds; ++round) {
+        SPAWN(ws, sched, block_worker, &warm_gate);
+        for (size_t i = 1; i < KEEL_EXEC_CACHE_CAPACITY; ++i) SPAWN(ws, sched, finish_immediately, NULL);
+        semaphore_release(&warm_gate);
         CHECK(IDLE(ws, sched, 10)); CHECK(keel_ws_sched_stack_stats(sched).cached_stacks == KEEL_EXEC_CACHE_CAPACITY); SPAWN(ws, sched, reclaim_spawner, &race);
         /* Release neither side into the race until both have arrived. */
         semaphore_release(&race.main_arrived); (void)semaphore_take(&race.worker_arrived, 0); (void)keel_ws_sched_reclaim_idle_stacks(sched); ACQUIRE(&race.spawned);
@@ -396,6 +485,7 @@ static void test_concurrent_idle_stack_reclaim(void) {
                 keel_ws_sched_stack_stats(sched).cached_stacks == 0);
     keel_ws_sched_destroy(sched); semaphore_destroy(&race.finish); semaphore_destroy(&race.child_release); semaphore_destroy(&race.spawned);
     semaphore_destroy(&race.worker_arrived); semaphore_destroy(&race.main_arrived);
+    semaphore_destroy(&warm_gate);
 }
 typedef enum {
     WAKE_BEFORE_PARK, WAKE_BEFORE_BLOCK, WAKE_AFTER_SWITCH, WAKE_STALE_WHILE_PARKED
@@ -1191,14 +1281,14 @@ static void test_shrink_revisits_faults_after_reducing_steps(void) {
 
 int main(void) {
     void (*const tests[])(void) = {
-        test_stack_pool, test_slab_stack_scale, test_systemstack,
+        test_stack_pool, test_carrier_scope_reuse, test_slab_stack_scale, test_systemstack,
         test_sim_chaos_replay, test_decision_log_shrinking, test_shrink_revisits_faults_after_reducing_steps,
         test_raw_carrier_smoke, test_wait_arbitration, test_scheduler_deadlines,
-        test_deadline_not_starved_by_yield, test_recycled_stack_fp_state, test_recycled_fiber_lifetime,
+        test_deadline_not_starved_by_yield, test_recycled_stack_fp_state, test_recycled_fiber_lifetime, test_ws_reuses_idle_carrier,
         test_concurrent_idle_stack_reclaim, test_park_stress, test_work_stealing_and_stack_churn, test_isolate_migrates_after_park, test_local_affinity, test_os_manager,
         test_worker_idle_sleep, test_ws_pingpong_wake_stress, test_wake_vs_destroy, test_run_next_fairness,
 #if !defined(_WIN32)
-        test_below_sp_redzone_boundary, test_below_sp_reclaim, test_runtime_stack_profiles,
+        test_guarded_stack_batch, test_below_sp_redzone_boundary, test_below_sp_reclaim, test_runtime_stack_profiles,
 #endif
     };
 

@@ -930,7 +930,7 @@ class CacheCliTests(Case):
         project.mkdir()
         result = self.ok(["cache", "info", "--format=json", "--project", project], env=env)
         info = json.loads(result.stdout)
-        self.assertEqual(info["local_cache"], str(project / ".keel-cache"))
+        self.assertEqual(Path(info["local_cache"]), project / ".keel-cache")
 
 
 class WasmPackTests(Case):

@@ -1,0 +1,869 @@
+#!/usr/bin/env python3
+"""Compute and move layered Kova CI build-artifact caches."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import stat
+import sys
+from typing import Iterable
+
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import bootstrap_lock
+
+
+BUILD_DIR_TOKEN = "@KOVA_BUILD_DIR@"
+MANIFEST_NAME = "cache-manifest.json"
+MANIFEST_SCHEMA = "kova-ci-cache-v1"
+CACHE_KEY_SCHEMA = "kova-ci-cache-key-v1"
+LAYERS = ("compiler", "runtime", "bridge")
+OS_VALUES = ("linux", "macos", "windows")
+ARCH_VALUES = ("x86_64", "aarch64")
+
+RUNTIME_BASES = (
+    "keel_rt",
+    "keel_rt_sys",
+    "keel_rt_compact",
+    "keel_crypto_rt",
+    "keel_rt_obs_stub",
+)
+BACKEND_FILE = "keel_backend_libs.rsp"
+WASM_ARCHIVE = re.compile(r"^libkeel_rt_.*(?:wasm|wasip2).*\.a$")
+
+
+class CacheError(ValueError):
+    """A user-facing cache helper failure."""
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def ensure_dir(path: Path, description: str) -> Path:
+    try:
+        info = path.lstat()
+    except FileNotFoundError as error:
+        raise CacheError(f"{description} does not exist: {path}") from error
+    if path.is_symlink() or not stat.S_ISDIR(info.st_mode):
+        raise CacheError(f"{description} must be a directory: {path}")
+    return path
+
+
+def regular_file(path: Path, description: str) -> Path:
+    try:
+        info = path.lstat()
+    except FileNotFoundError as error:
+        raise CacheError(f"missing {description}: {path}") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise CacheError(f"{description} must be a regular file: {path}")
+    return path
+
+
+def atomic_json(path: Path, document: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.is_symlink():
+        raise CacheError(f"manifest path must not be a symbolic link: {path}")
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        temporary.write_text(
+            json.dumps(document, sort_keys=True, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def tree_hash(root: Path, directories: Iterable[Path], extra_files: Iterable[Path]) -> str:
+    files = []
+    for directory in directories:
+        walk_root = root / directory
+        if not walk_root.exists():
+            continue
+        if walk_root.is_symlink() or not walk_root.is_dir():
+            raise CacheError(f"cache-key input must be a directory: {walk_root}")
+        for directory_path, dirs, names in os.walk(walk_root, onerror=_raise_walk_error):
+            for name in dirs:
+                if Path(directory_path, name).is_symlink():
+                    raise CacheError(
+                        f"cache-key input must not contain symlinks: "
+                        f"{Path(directory_path, name)}"
+                    )
+            for name in names:
+                path = Path(directory_path) / name
+                relative = path.relative_to(root).as_posix()
+                if path.is_symlink() or not path.is_file():
+                    raise CacheError(f"cache-key input must be a regular file: {path}")
+                files.append((relative, path))
+    for path in extra_files:
+        absolute = root / path
+        if absolute.exists():
+            if absolute.is_symlink() or not absolute.is_file():
+                raise CacheError(f"cache-key input must be a regular file: {absolute}")
+            files.append((path, absolute))
+    files.sort(key=lambda item: item[0].encode("utf-8"))
+    digest = hashlib.sha256()
+    digest.update(CACHE_KEY_SCHEMA.encode("utf-8") + b"\n")
+    for relative, path in files:
+        content = hashlib.sha256()
+        with path.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                content.update(chunk)
+        digest.update(relative.encode("utf-8") + b"\0")
+        digest.update(content.hexdigest().encode("ascii") + b"\n")
+    return digest.hexdigest()
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
+def lock_abi_version(path: Path) -> int | None:
+    if not path.exists():
+        return None
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise CacheError(f"cannot read {path}: {error}") from error
+    value = document.get("native_abi_version") if isinstance(document, dict) else None
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise CacheError(f"{path} has an invalid native_abi_version")
+    return value
+
+
+def bridge_section(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise CacheError(f"cannot read {path}: {error}") from error
+    marker = -1
+    search = 0
+    while True:
+        candidate = text.find("if(KEEL_PREBUILT_LLVM_BRIDGE)", search)
+        if candidate < 0:
+            break
+        line_end = text.find("\n", candidate)
+        if line_end < 0:
+            break
+        body = text[line_end + 1 :]
+        if "add_library(keel_llvm_bridge" in body.split("\nendif()", 1)[0]:
+            marker = candidate
+            break
+        search = line_end + 1
+    if marker < 0:
+        raise CacheError(f"{path} does not define the LLVM bridge section")
+    depth = 0
+    index = marker
+    while index < len(text):
+        if text.startswith("if(", index):
+            depth += 1
+            index += 3
+            continue
+        if text.startswith("endif()", index):
+            depth -= 1
+            if depth == 0:
+                end = index + len("endif()")
+                break
+            index += len("endif()")
+            continue
+        index += 1
+    else:
+        raise CacheError(f"unterminated LLVM bridge section in {path}")
+    return text[marker:end]
+
+
+def native_bridge_key(root: Path) -> str:
+    bridge_digest = tree_hash(root, ("native/llvm_bridge",), ())
+    lock = root / "bootstrap.lock"
+    abi = lock_abi_version(lock)
+    if abi is not None:
+        configuration = f"bootstrap.lock native_abi_version={abi}\n".encode("utf-8")
+    else:
+        configuration = bridge_section(root / "CMakeLists.txt").encode("utf-8")
+    digest = hashlib.sha256()
+    digest.update(CACHE_KEY_SCHEMA.encode("utf-8") + b"\n")
+    digest.update(bridge_digest.encode("ascii") + b"\n")
+    digest.update(configuration)
+    return digest.hexdigest()
+
+
+def compute_keys(root: Path, os_name: str, arch: str, build_type: str) -> dict:
+    if os_name not in OS_VALUES:
+        raise CacheError(f"unsupported --os value: {os_name}")
+    if arch not in ARCH_VALUES:
+        raise CacheError(f"unsupported --arch value: {arch}")
+    if not build_type or "/" in build_type or "\\" in build_type:
+        raise CacheError(f"invalid --build-type value: {build_type!r}")
+    try:
+        tree_keys = bootstrap_lock.cache_keys(root)
+    except (OSError, bootstrap_lock.BootstrapError) as error:
+        raise CacheError(str(error)) from error
+    compiler_key = tree_keys["compiler_cache_key"]
+    runtime_key = tree_keys["runtime_cache_key"]
+    bridge_key = native_bridge_key(root)
+    platform = f"{os_name}-{arch}-{build_type}"
+    cas_prefix = f"kova-cas-v2-{platform}-"
+    return {
+        "os": os_name,
+        "arch": arch,
+        "build_type": build_type,
+        "compiler_cache_key": compiler_key,
+        "runtime_cache_key": runtime_key,
+        "native_bridge_key": bridge_key,
+        "compiler_action_key": f"kova-compiler-v1-{platform}-{compiler_key[:24]}",
+        "runtime_action_key": f"kova-runtime-v1-{platform}-{runtime_key[:24]}",
+        "bridge_action_key": f"kova-bridge-v1-{platform}-{bridge_key[:24]}",
+        # v2 snapshots contain compiler data only. Embedded workers live outside the CAS.
+        "cas_action_key": f"{cas_prefix}{compiler_key[:16]}-{runtime_key[:16]}-{bridge_key[:16]}",
+        "cas_restore_prefix": cas_prefix,
+        "revision": tree_keys["revision"],
+    }
+
+
+def emit_outputs(result: dict, github_output: bool) -> None:
+    text = "".join(f"{key}={value}\n" for key, value in result.items())
+    destination = os.environ.get("GITHUB_OUTPUT") if github_output else None
+    if destination:
+        with Path(destination).open("a", encoding="utf-8") as output:
+            output.write(text)
+    else:
+        print(text, end="")
+
+
+def exact_artifact(
+    build_dir: Path,
+    relative: str,
+    description: str,
+    *,
+    required: bool,
+) -> Path | None:
+    path = build_dir / relative
+    if not path.exists():
+        if required:
+            raise CacheError(f"missing {description}: {path}")
+        return None
+    return regular_file(path, description)
+
+
+def host_os() -> str:
+    if sys.platform.startswith("linux"):
+        return "linux"
+    if sys.platform == "win32":
+        return "windows"
+    return "macos"
+
+
+def infer_stage_os(build_dir: Path) -> str:
+    if (
+        (build_dir / "stage1-bin/kova.exe").is_file()
+        or (build_dir / "keel_llvm_bridge.lib").is_file()
+        or (build_dir / "keel_rt.lib").is_file()
+    ):
+        return "windows"
+    return host_os()
+
+
+def executable_artifact(relative: str, source: Path) -> bool:
+    return (
+        bool(source.lstat().st_mode & 0o111)
+        or relative.endswith(".exe")
+        or relative == "kova-obsd"
+        or relative.startswith("stage1-bin/kova")
+    )
+
+
+def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str, Path]]:
+    if layer == "compiler":
+        suffix = ".exe" if os_name == "windows" else ""
+        located = [
+            (
+                f"stage1-bin/kova{suffix}",
+                exact_artifact(
+                    build_dir, f"stage1-bin/kova{suffix}", "stage1 compiler", required=True
+                ),
+            )
+        ]
+        obsd = exact_artifact(
+            build_dir, f"kova-obsd{suffix}", "kova-obsd", required=False
+        )
+        if obsd is not None:
+            located.append((f"kova-obsd{suffix}", obsd))
+        backend = exact_artifact(build_dir, BACKEND_FILE, BACKEND_FILE, required=True)
+        located.append((BACKEND_FILE, backend))
+        return located
+
+    if layer == "bridge":
+        library = "keel_llvm_bridge.lib" if os_name == "windows" else "libkeel_llvm_bridge.a"
+        return [
+            (library, exact_artifact(build_dir, library, "bridge library", required=True)),
+            (BACKEND_FILE, exact_artifact(build_dir, BACKEND_FILE, BACKEND_FILE, required=True)),
+        ]
+
+    if layer == "runtime":
+        located = []
+        native_names = set()
+        for base in RUNTIME_BASES:
+            name = f"{base}.lib" if os_name == "windows" else f"lib{base}.a"
+            native_names.add(name)
+            path = exact_artifact(
+                build_dir, name, base, required=True
+            )
+            located.append((name, path))
+        archives = []
+        for path in build_dir.iterdir():
+            if (
+                path.name not in native_names
+                and WASM_ARCHIVE.fullmatch(path.name)
+                and path.is_file()
+                and not path.is_symlink()
+            ):
+                archives.append(path)
+        for path in sorted(archives):
+            located.append((path.name, path))
+        return located
+
+    raise CacheError(f"unsupported layer: {layer}")
+
+
+def tokenize_backend(
+    path: Path,
+    build_dir: Path,
+    *,
+    windows: bool | None = None,
+) -> bytes:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise CacheError(f"cannot read backend response file {path}: {error}") from error
+    variants = {str(build_dir), build_dir.as_posix(), os.path.abspath(build_dir)}
+    try:
+        variants.add(os.path.realpath(build_dir))
+        variants.add(os.path.realpath(os.path.abspath(build_dir)))
+    except OSError:
+        pass
+    if windows is None:
+        windows = os.path.sep == "\\"
+    lines = []
+    for line in text.splitlines(keepends=True):
+        newline = line[len(line.rstrip("\r\n")) :]
+        body = line[: len(line) - len(newline)]
+        if not any(variant in body for variant in variants if variant):
+            lines.append(line)
+            continue
+        tokens = _rsp_tokens(body, windows=windows)
+        if tokens is not None and len(tokens) == 1:
+            argument = replace_build_prefix(tokens[0], variants, BUILD_DIR_TOKEN)
+            lines.append(quote_rsp_argument(argument, windows=windows) + newline)
+        else:
+            lines.append(replace_build_prefix(body, variants, BUILD_DIR_TOKEN) + newline)
+    return "".join(lines).encode("utf-8")
+
+
+def replace_build_prefix(text: str, variants: set[str], replacement: str) -> str:
+    for variant in sorted(variants, key=len, reverse=True):
+        if not variant:
+            continue
+        start = 0
+        while True:
+            index = text.find(variant, start)
+            if index < 0:
+                break
+            end = index + len(variant)
+            following = text[end : end + 1]
+            if following in {"", "/", "\\"} or following.isspace() or following in "\"'":
+                text = text[:index] + replacement + text[end:]
+                start = index + len(replacement)
+            else:
+                start = end
+    return text
+
+
+def _rsp_tokens(line: str, *, windows: bool = False) -> list[str] | None:
+    if windows:
+        return _windows_tokens(line)
+    try:
+        return shlex.split(line, comments=False, posix=True)
+    except ValueError:
+        return None
+
+
+def _windows_tokens(line: str) -> list[str] | None:
+    tokens = []
+    index = 0
+    while index < len(line):
+        while index < len(line) and line[index].isspace():
+            index += 1
+        if index == len(line):
+            break
+        quoted = line[index] == '"'
+        if quoted:
+            index += 1
+            end = line.find('"', index)
+            if end < 0:
+                return None
+            tokens.append(line[index:end])
+            index = end + 1
+        else:
+            end = index
+            while end < len(line) and not line[end].isspace():
+                end += 1
+            tokens.append(line[index:end])
+            index = end
+    return tokens
+
+
+def quote_rsp_argument(argument: str, *, windows: bool = os.path.sep == "\\") -> str:
+    if any(character in argument for character in "\r\n"):
+        raise CacheError("response-file arguments cannot contain newlines")
+    if any(
+        character.isspace() or character in "\"'\\"
+        for character in argument
+    ):
+        if windows:
+            return '"' + argument + '"'
+        return '"' + argument.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    return argument
+
+
+def stage_layer(layer: str, build_dir: Path, cache_dir: Path, key: str, os_name: str) -> dict:
+    build_dir = ensure_dir(build_dir, "build directory")
+    if os_name is None:
+        os_name = infer_stage_os(build_dir)
+    if os_name not in OS_VALUES:
+        raise CacheError(f"unsupported --os value: {os_name}")
+    windows = os_name == "windows"
+    if cache_dir.exists() and (cache_dir.is_symlink() or not cache_dir.is_dir()):
+        raise CacheError(f"cache directory must be a directory: {cache_dir}")
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    artifacts = layer_artifacts(layer, build_dir, os_name)
+    remove_stale_cache_files(cache_dir, {relative for relative, _ in artifacts})
+    files = []
+    for relative, source in artifacts:
+        destination = cache_dir / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+            raise CacheError(f"cache destination must be a regular file: {destination}")
+        executable = executable_artifact(relative, source)
+        if relative == BACKEND_FILE:
+            payload = tokenize_backend(source, build_dir, windows=windows)
+            destination.write_bytes(payload)
+        else:
+            shutil.copy2(source, destination)
+        mode = destination.stat().st_mode
+        if executable:
+            destination.chmod(mode | 0o111)
+        files.append({
+            "path": relative,
+            "size": destination.stat().st_size,
+            "executable": bool(destination.stat().st_mode & 0o111),
+            "sha256": sha256_file(destination),
+        })
+    manifest = {
+        "schema": MANIFEST_SCHEMA,
+        "layer": layer,
+        "key": key,
+        "files": files,
+    }
+    atomic_json(cache_dir / MANIFEST_NAME, manifest)
+    return manifest
+
+
+def remove_stale_cache_files(cache_dir: Path, keep: set[str]) -> None:
+    manifest_path = cache_dir / MANIFEST_NAME
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return
+    try:
+        document = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return
+    files = document.get("files") if isinstance(document, dict) else None
+    if not isinstance(files, list):
+        return
+    for record in files:
+        if not isinstance(record, dict):
+            continue
+        try:
+            relative = safe_relative_path(record.get("path"))
+        except CacheError:
+            continue
+        if relative in keep:
+            continue
+        path = cache_dir / relative
+        if path.is_file() and not path.is_symlink():
+            path.unlink()
+
+
+def safe_relative_path(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        raise CacheError("manifest file path must be a nonempty string")
+    if value.startswith(("/", "\\", "./", "../")) or "\\" in value:
+        raise CacheError(f"unsafe cache manifest path: {value!r}")
+    parts = value.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        raise CacheError(f"unsafe cache manifest path: {value!r}")
+    return "/".join(parts)
+
+
+def load_manifest(cache_dir: Path, key: str) -> dict:
+    manifest_path = cache_dir / MANIFEST_NAME
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        raise CacheError(f"missing cache manifest: {manifest_path}")
+    try:
+        document = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise CacheError(f"cannot read cache manifest {manifest_path}: {error}") from error
+    if not isinstance(document, dict):
+        raise CacheError("cache manifest must be a JSON object")
+    if document.get("schema") != MANIFEST_SCHEMA:
+        raise CacheError("cache manifest has an unexpected schema")
+    if document.get("key") != key:
+        raise CacheError(f"cache manifest key does not match requested key {key}")
+    layer = document.get("layer")
+    if layer not in LAYERS:
+        raise CacheError("cache manifest has an unexpected layer")
+    files = document.get("files")
+    if not isinstance(files, list):
+        raise CacheError("cache manifest files must be a list")
+    records = {}
+    for record in files:
+        if not isinstance(record, dict):
+            raise CacheError("cache manifest file record must be an object")
+        if set(record) != {"path", "size", "executable", "sha256"}:
+            raise CacheError("cache manifest file record has unexpected fields")
+        relative = safe_relative_path(record["path"])
+        size = record["size"]
+        executable = record["executable"]
+        digest = record["sha256"]
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            raise CacheError(f"cache manifest has an invalid size for {relative}")
+        if not isinstance(executable, bool):
+            raise CacheError(f"cache manifest has an invalid executable flag for {relative}")
+        if (
+            not isinstance(digest, str)
+            or len(digest) != 64
+            or any(character not in "0123456789abcdef" for character in digest)
+        ):
+            raise CacheError(f"cache manifest has an invalid SHA-256 for {relative}")
+        if relative in records:
+            raise CacheError(f"cache manifest lists {relative} more than once")
+        records[relative] = record
+    if not records:
+        raise CacheError("cache manifest contains no files")
+    return {"layer": layer, "files": records}
+
+
+def expected_files(layer: str, files: dict[str, dict]) -> None:
+    def require(relative: str) -> None:
+        if relative not in files:
+            raise CacheError(f"cache manifest is missing required file {relative}")
+
+    if layer == "bridge":
+        library = (
+            "keel_llvm_bridge.lib"
+            if "keel_llvm_bridge.lib" in files
+            else "libkeel_llvm_bridge.a"
+        )
+        if library not in files:
+            raise CacheError("cache manifest is missing the bridge library")
+        expected = {BACKEND_FILE, library}
+    elif layer == "runtime":
+        windows = any(name.endswith(".lib") for name in files)
+        expected = {
+            f"{base}.lib" if windows else f"lib{base}.a"
+            for base in RUNTIME_BASES
+        }
+        for relative in expected:
+            require(relative)
+        for relative in files:
+            if relative not in expected and not (
+                WASM_ARCHIVE.fullmatch(relative)
+                and not relative.endswith(".lib")
+            ):
+                raise CacheError(f"cache manifest has an unexpected runtime file {relative}")
+        return
+    elif layer == "compiler":
+        compiler = (
+            "stage1-bin/kova.exe" if "stage1-bin/kova.exe" in files else "stage1-bin/kova"
+        )
+        require(compiler)
+        require(BACKEND_FILE)
+        expected = {compiler, BACKEND_FILE, "kova-obsd.exe", "kova-obsd"}
+    else:
+        raise CacheError(f"cache manifest has an unexpected layer: {layer}")
+    for relative in files:
+        if relative not in expected:
+            raise CacheError(f"cache manifest has an unexpected {layer} file {relative}")
+
+
+def verify_cache(cache_dir: Path, key: str, layer: str) -> dict:
+    cache_dir = ensure_dir(cache_dir, "cache directory")
+    manifest = load_manifest(cache_dir, key)
+    if manifest["layer"] != layer:
+        raise CacheError(
+            f"cache manifest layer {manifest['layer']!r} does not match requested {layer!r}"
+        )
+    expected_files(layer, manifest["files"])
+    for relative, record in manifest["files"].items():
+        source = cache_dir / relative
+        if source.is_symlink() or not source.is_file():
+            raise CacheError(f"cached file is missing or not regular: {relative}")
+        if source.stat().st_size != record["size"]:
+            raise CacheError(f"cached file size mismatch: {relative}")
+        if sha256_file(source) != record["sha256"]:
+            raise CacheError(f"cached file SHA-256 mismatch: {relative}")
+    return manifest
+
+
+def expand_backend(
+    path: Path,
+    build_dir: Path | None,
+    *,
+    windows: bool | None = None,
+) -> None:
+    if build_dir is None:
+        return
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise CacheError(f"cannot read restored backend response file {path}: {error}") from error
+    if windows is None:
+        windows = os.path.sep == "\\" or (
+            build_dir is not None and "\\" in str(build_dir)
+        )
+    source = str(build_dir)
+    lines = []
+    for line in text.splitlines(keepends=True):
+        newline = line[len(line.rstrip("\r\n")) :]
+        body = line[: len(line) - len(newline)]
+        if BUILD_DIR_TOKEN not in body:
+            lines.append(line)
+            continue
+        tokens = _rsp_tokens(body, windows=windows)
+        if tokens is not None and len(tokens) == 1:
+            argument = tokens[0].replace(BUILD_DIR_TOKEN, source)
+            if windows and not source.endswith("/") and not source.endswith("\\"):
+                argument = argument.replace(BUILD_DIR_TOKEN, source).replace(
+                    source + "/", source + "\\"
+                )
+            lines.append(quote_rsp_argument(argument, windows=windows) + newline)
+        else:
+            lines.append(body.replace(BUILD_DIR_TOKEN, str(build_dir)) + newline)
+    path.write_text("".join(lines), encoding="utf-8")
+
+
+def restore_layer(
+    layer: str,
+    cache_dir: Path,
+    dest_dir: Path,
+    key: str,
+    build_dir: Path | None,
+    *,
+    windows: bool | None = None,
+) -> dict:
+    manifest = verify_cache(cache_dir, key, layer)
+    if dest_dir.exists() and (dest_dir.is_symlink() or not dest_dir.is_dir()):
+        raise CacheError(f"destination must be a directory: {dest_dir}")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    for relative, record in manifest["files"].items():
+        source = cache_dir / relative
+        destination = dest_dir / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.is_symlink() or (destination.exists() and not destination.is_file()):
+            raise CacheError(f"restore destination must be a regular file: {destination}")
+        shutil.copy2(source, destination)
+        mode = destination.stat().st_mode
+        if record["executable"]:
+            destination.chmod(mode | 0o111)
+        else:
+            destination.chmod(mode & ~0o111)
+        if relative == BACKEND_FILE:
+            if windows is None:
+                windows = os.path.sep == "\\" or (
+                    build_dir is not None and "\\" in str(build_dir)
+                )
+            expand_backend(destination, build_dir, windows=windows)
+
+    destination_root = dest_dir.absolute()
+    if layer == "bridge":
+        library = next(
+            relative for relative in manifest["files"] if Path(relative).name != BACKEND_FILE
+        )
+        return {"bridge_lib": str(destination_root / library)}
+    if layer == "runtime":
+        return {"runtime_dir": str(destination_root)}
+    compiler_name = (
+        "kova.exe" if "stage1-bin/kova.exe" in manifest["files"] else "kova"
+    )
+    compiler = destination_root / "stage1-bin" / compiler_name
+    result = {"stage1_compiler": str(compiler)}
+    obsd_name = "kova-obsd.exe" if "kova-obsd.exe" in manifest["files"] else "kova-obsd"
+    if obsd_name in manifest["files"]:
+        result["obsd_bin"] = str(destination_root / obsd_name)
+    return result
+
+
+def command_prune(args: argparse.Namespace) -> int:
+    try:
+        result = prune_cas(args.cas_dir, args.max_mb)
+        print(json.dumps(result, sort_keys=True))
+        return 0
+    except (OSError, CacheError) as error:
+        print(f"ci_cache_helper: {error}", file=sys.stderr)
+        return 1
+
+
+def prune_cas(cas_dir: Path, max_mb: int) -> dict:
+    if max_mb < 0:
+        raise CacheError("--max-mb must be nonnegative")
+    budget = max_mb * 1024 * 1024
+    if not cas_dir.exists():
+        return {"removed_files": 0, "removed_bytes": 0, "remaining_bytes": 0}
+    cas_dir = ensure_dir(cas_dir, "CAS directory")
+    files = []
+    for directory, dirs, names in os.walk(cas_dir, onerror=_raise_walk_error):
+        dirs[:] = [name for name in dirs if not Path(directory, name).is_symlink()]
+        for name in names:
+            path = Path(directory) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            info = path.stat()
+            files.append((path, info.st_size, max(info.st_atime_ns, info.st_mtime_ns)))
+    total = sum(size for _, size, _ in files)
+    removed_files = 0
+    removed_bytes = 0
+    for path, size, _ in sorted(files, key=lambda item: (item[2], str(item[0]))):
+        if total <= budget:
+            break
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            total -= size
+            continue
+        total -= size
+        removed_files += 1
+        removed_bytes += size
+    return {
+        "removed_files": removed_files,
+        "removed_bytes": removed_bytes,
+        "remaining_bytes": total,
+    }
+
+
+def command_keys(args: argparse.Namespace) -> int:
+    try:
+        result = compute_keys(args.root, args.os_name, args.arch, args.build_type)
+        outputs = result
+        if args.github_output:
+            emit_outputs(outputs, True)
+            return 0
+        if args.json:
+            print(json.dumps(outputs, sort_keys=True, indent=2))
+            return 0
+        for key, value in outputs.items():
+            print(f"{key}={value}")
+        return 0
+    except (OSError, CacheError) as error:
+        print(f"ci_cache_helper: {error}", file=sys.stderr)
+        return 1
+
+
+def command_stage(args: argparse.Namespace) -> int:
+    try:
+        manifest = stage_layer(args.layer, args.build_dir, args.cache_dir, args.key, args.os_name)
+        print(json.dumps({
+            "layer": args.layer,
+            "key": args.key,
+            "files": len(manifest["files"]),
+            "cache_dir": str(args.cache_dir),
+        }, sort_keys=True))
+        return 0
+    except (OSError, CacheError) as error:
+        print(f"ci_cache_helper: {error}", file=sys.stderr)
+        return 1
+
+
+def command_restore(args: argparse.Namespace) -> int:
+    try:
+        result = restore_layer(args.layer, args.cache_dir, args.dest_dir, args.key, args.build_dir)
+    except (OSError, CacheError) as error:
+        print(f"::notice::CI cache miss ({args.layer}): {error}")
+        emit_outputs({"hit": "false"}, args.github_output)
+        return 0
+    outputs = {"hit": "true", **result}
+    if args.github_output:
+        emit_outputs(outputs, True)
+    else:
+        for key, value in outputs.items():
+            print(f"{key}={value}")
+    return 0
+
+
+def parse_max_mb(value: str) -> int:
+    try:
+        number = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("--max-mb must be an integer") from error
+    if number < 0:
+        raise argparse.ArgumentTypeError("--max-mb must be nonnegative")
+    return number
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=Path, default=ROOT, help="repository root")
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    keys = subparsers.add_parser("keys", help="compute layered action-cache keys")
+    keys.add_argument("--os", dest="os_name", choices=OS_VALUES, required=True)
+    keys.add_argument("--arch", choices=ARCH_VALUES, required=True)
+    keys.add_argument("--build-type", default="Release")
+    keys.add_argument("--github-output", action="store_true")
+    keys.add_argument("--json", action="store_true")
+
+    stage = subparsers.add_parser("stage", help="copy layer artifacts into a cache directory")
+    stage.add_argument("--layer", choices=LAYERS, required=True)
+    stage.add_argument("--build-dir", type=Path, required=True)
+    stage.add_argument("--cache-dir", type=Path, required=True)
+    stage.add_argument("--key", required=True)
+    stage.add_argument("--os", dest="os_name", choices=OS_VALUES, default=None)
+
+    restore = subparsers.add_parser("restore", help="verify and restore a cached layer")
+    restore.add_argument("--layer", choices=LAYERS, required=True)
+    restore.add_argument("--cache-dir", type=Path, required=True)
+    restore.add_argument("--dest-dir", type=Path, required=True)
+    restore.add_argument("--key", required=True)
+    restore.add_argument("--build-dir", type=Path)
+    restore.add_argument("--github-output", action="store_true")
+
+    prune = subparsers.add_parser("prune-cas", help="evict least-recently-used CAS files")
+    prune.add_argument("--cas-dir", type=Path, required=True)
+    prune.add_argument("--max-mb", type=parse_max_mb, default=512)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    handlers = {
+        "keys": command_keys,
+        "stage": command_stage,
+        "restore": command_restore,
+        "prune-cas": command_prune,
+    }
+    return handlers[args.command](args)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

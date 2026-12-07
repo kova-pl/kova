@@ -487,13 +487,17 @@ void keel_test_domain_init(keel_test_domain_t* td, uint64_t seed) {
     keel_domain_boot(&td->domain, seed ? seed : 1, 0, seed);
 }
 
-uint64_t keel_test_domain_rng_next(keel_test_domain_t* td) {
-    uint64_t x = td->rng_state;
+static uint64_t sim_random_next(uint64_t* state) {
+    uint64_t x = *state;
     x ^= x >> 12;
     x ^= x << 25;
     x ^= x >> 27;
-    td->rng_state = x;
+    *state = x;
     return x * 0x2545f4914f6cdd1dULL;
+}
+
+uint64_t keel_test_domain_rng_next(keel_test_domain_t* td) {
+    return sim_random_next(&td->rng_state);
 }
 
 #if !defined(KEEL_WASM_MINIMAL)
@@ -902,6 +906,16 @@ static void rt_json_envelope(rt_json_writer_t* w, const char* build_id, const ch
     rt_json_append(w, ",\"status\":\"%s\",\"coverage\":{", status);
 }
 
+static const char* rt_json_missing(rt_json_writer_t* w, const char* const* missing, size_t count) {
+    const char* separator = "";
+    for (size_t i = 0; i < count; ++i) {
+        if (!missing[i]) continue;
+        rt_json_append(w, "%s\"%s\"", separator, missing[i]);
+        separator = ",";
+    }
+    return separator;
+}
+
 size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size_t cap) {
     rt_json_writer_t w = {out, cap, 0};
     char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE];
@@ -927,12 +941,7 @@ size_t keel_test_domain_audit_json(const keel_test_domain_t* td, char* out, size
     const char* missing[] = {!td ? "test_domain" : NULL, !*build_id ? "build_id" : NULL,
                             missing_sites ? "heap_sites" : NULL, missing_pcs ? "create_site_pcs" : NULL,
                             alloc_track_unattributed ? "saturated_tracker" : NULL};
-    const char* separator = "";
-    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
-        if (!missing[i]) continue;
-        rt_json_append(&w, "%s\"%s\"", separator, missing[i]);
-        separator = ",";
-    }
+    const char* separator = rt_json_missing(&w, missing, sizeof(missing) / sizeof(missing[0]));
     for (size_t i = 0; i < sizeof(alloc_track_categories) / sizeof(alloc_track_categories[0]); ++i) {
         if (!(alloc_track_missing & (1u << i))) continue;
         rt_json_append(&w, "%s\"uninstrumented_%s\"", separator, alloc_track_categories[i]);
@@ -981,9 +990,9 @@ uint64_t keel_test_seed_from_environment(uint64_t seed) {
     return parsed;
 }
 
-static FILE* open_test_evidence(void) {
-    const char* path = getenv("KEEL_TEST_EVIDENCE_OUT");
-    return path && *path ? fopen(path, "a") : NULL;
+static FILE* open_env_output(const char* name, const char* mode) {
+    const char* path = getenv(name);
+    return path && *path ? fopen(path, mode) : NULL;
 }
 
 void keel_rt_ephemeral_probe_hit(const int64_t* values, uint32_t count, uint32_t limit) {
@@ -994,8 +1003,7 @@ void keel_rt_ephemeral_probe_hit(const int64_t* values, uint32_t count, uint32_t
         if (current >= limit) return;
     } while (!atomic_compare_exchange_weak_explicit(&hits, &current, current + 1,
                                                    memory_order_relaxed, memory_order_relaxed));
-    const char* path = getenv("KEEL_EPHEMERAL_PROBE_OUT");
-    FILE* output = path && *path ? fopen(path, "ab") : NULL;
+    FILE* output = open_env_output("KEEL_EPHEMERAL_PROBE_OUT", "ab");
     if (!output) return;
     keel_ephemeral_probe_hit_t hit = {.mono_ns = keel_monotonic_now_ns(), .count = count};
     memcpy(hit.values, values, count * sizeof(*values));
@@ -1017,7 +1025,7 @@ void keel_std_test_domain_destroy(int64_t domain) {
     keel_test_domain_t* td = (keel_test_domain_t*)(intptr_t)domain;
     if (!td) return;
     if (getenv("KEEL_TRACK_ALLOC")) {
-        FILE* evidence = open_test_evidence();
+        FILE* evidence = open_env_output("KEEL_TEST_EVIDENCE_OUT", "a");
         if (evidence) {
             const char* report = keel_std_test_domain_audit_json(domain);
             fprintf(evidence, "{\"kind\":\"domain_audit\",\"report\":%s}\n", *report ? report : "null");
@@ -1124,11 +1132,7 @@ bool keel_fuzz_run(uint64_t seed, size_t iterations, keel_fuzz_target_fn fn, uin
             state ^= state << 13; state ^= state >> 7; state ^= state << 17;
             buf[j] = (uint8_t)(state & 0xFF);
         }
-        if (!fn(buf, len, &td)) {
-            if (failing_iter) *failing_iter = (uint64_t)i;
-            return false;
-        }
-        if (!keel_test_domain_audit(&td, NULL, 0)) {
+        if (!fn(buf, len, &td) || !keel_test_domain_audit(&td, NULL, 0)) {
             if (failing_iter) *failing_iter = (uint64_t)i;
             return false;
         }
@@ -1179,7 +1183,6 @@ int keel_sim_storage_create(keel_sim_storage_t* st, const char* name) {
     memset(f, 0, sizeof(*f));
     strncpy(f->name, name, sizeof(f->name) - 1);
     f->exists_pending = true;
-    f->exists_durable = false;  // Not durable until fsync_dir!
     sim_hash_u64(&st->trace_hash, SIM_TRACE_STORAGE_CREATE);
     sim_hash_u64(&st->trace_hash, (uint64_t)fd);
     sim_hash_bytes(&st->trace_hash, (const uint8_t*)f->name, sizeof(f->name));
@@ -1203,8 +1206,8 @@ bool keel_sim_storage_read_page(const keel_sim_storage_t* st, int fd, size_t pag
     if (!st || fd < 0 || (size_t)fd >= st->file_count || page_idx >= KEEL_SIM_MAX_PAGES || !out_4k) return false;
     const keel_sim_file_t* f = &st->files[fd];
     if (!f->exists_pending && !f->exists_durable) return false;
-    if (f->page_dirty[page_idx]) memcpy(out_4k, f->dirty_pages[page_idx], KEEL_SIM_PAGE_SIZE);
-    else memcpy(out_4k, f->durable_pages[page_idx], KEEL_SIM_PAGE_SIZE);
+    const uint8_t* page = f->page_dirty[page_idx] ? f->dirty_pages[page_idx] : f->durable_pages[page_idx];
+    memcpy(out_4k, page, KEEL_SIM_PAGE_SIZE);
     return true;
 }
 
@@ -1267,12 +1270,7 @@ void keel_sim_universe_init(keel_sim_universe_t* u, uint64_t seed, int64_t max_d
 }
 
 uint64_t keel_sim_rng_next(keel_sim_universe_t* u) {
-    uint64_t x = u->rng_state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    u->rng_state = x;
-    return x * 0x2545f4914f6cdd1dULL;
+    return sim_random_next(&u->rng_state);
 }
 
 keel_node_proxy_t keel_sim_spawn_node(keel_sim_universe_t* u, keel_sim_storage_t* storage) {
@@ -1465,14 +1463,9 @@ size_t keel_sim_decision_log_format_json(const keel_sim_decision_log_t* log, cha
     rt_json_envelope(&w, build_id, !log ? "unavailable" : (!*build_id || !valid || dropped) ? "partial" : "ok");
     rt_json_append(&w, "\"window\":{\"start_step\":0,\"end_step\":%" PRIu32
                        "},\"shard_epochs\":[],\"dropped\":%" PRIu32 ",\"missing\":[", count, dropped);
-    const char* separator = "";
     const char* missing[] = {!*build_id ? "build_id" : NULL, !valid ? "valid_transcript" : NULL,
                             dropped ? "dropped_decisions" : NULL};
-    for (size_t i = 0; i < sizeof(missing) / sizeof(missing[0]); ++i) {
-        if (!missing[i]) continue;
-        rt_json_append(&w, "%s\"%s\"", separator, missing[i]);
-        separator = ",";
-    }
+    rt_json_missing(&w, missing, sizeof(missing) / sizeof(missing[0]));
     rt_json_append(&w, "]},\"data\":{\"transcript_hash\":\"%016" PRIx64
                        "\",\"hash_verified\":%s,\"decisions\":[", log ? log->transcript_hash : 0,
                    valid ? "true" : "false");
@@ -1828,7 +1821,7 @@ int64_t keel_std_sim_shrink(int64_t log, keel_std_sim_replay_fn replay, int64_t 
     if (keel_sim_shrink_decisions((const keel_sim_decision_log_t*)(intptr_t)log, std_sim_replay, &ctx,
                                   invariant_id, fail_site, result)) {
         if (getenv("KEEL_SIM_SHRINK")) {
-            FILE* evidence = open_test_evidence();
+            FILE* evidence = open_env_output("KEEL_TEST_EVIDENCE_OUT", "a");
             if (evidence) {
                 const char* replay_log = keel_std_decision_log_format_json((int64_t)(intptr_t)&result->log);
                 fprintf(evidence, "{\"kind\":\"schedule_shrink\",\"invariant_id\":%" PRIu64

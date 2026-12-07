@@ -3,7 +3,7 @@
 
 package keelc_stage1
 
-import stage1.build_dag.{BuildBmeta, build_digest_valid}
+import build_dag.{BuildBmeta, build_digest_valid}
 import std.collections.{HashKey, HashMap, HashSet, Vec}
 import std.collections.inline_vec.slot_index.{index_hash}
 
@@ -138,6 +138,32 @@ struct SemaMemoEntry[T] {
     input_digest: String,
     used: UsedSymbols,
     value: T,
+}
+
+// Compare persisted module revisions using the same positive and negative
+// probes as the in-memory memo. The caller must prove each exclusion unused.
+pub fn sema_exports_agree(previous: BuildBmeta, current: BuildBmeta, unused: HashSet[String]) -> bool {
+    if previous.pkg == "" || previous.pkg != current.pkg { return false }
+    let modules = Vec[BuildBmeta].new()
+    defer modules.destroy()
+    modules.push(previous)
+    let before = SemaExportIndex.from_modules(modules) catch { return false }
+    defer before.destroy()
+    modules.set(0, current)
+    let after = SemaExportIndex.from_modules(modules) catch { return false }
+    defer after.destroy()
+
+    let probes = HashMap[SemaImportKey, Option[String]].new()
+    defer probes.destroy()
+    let used = UsedSymbols { probes: probes }
+    let lookups = SemaImportLookups { exports: before, used: used }
+    for symbol in previous.symbols {
+        if !unused.contains(symbol.name) { let _digest = lookups.lookup(previous.pkg, symbol.name) }
+    }
+    for symbol in current.symbols {
+        if !unused.contains(symbol.name) { let _digest = lookups.lookup(current.pkg, symbol.name) }
+    }
+    return used.agrees_with(after)
 }
 
 // A compiler session owns and serializes this memo. Evaluate in the session's

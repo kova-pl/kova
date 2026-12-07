@@ -82,11 +82,6 @@ void keel_collection_words_destroy(int64_t address);
 int64_t keel_collection_word_load(int64_t address, int64_t index);
 void keel_collection_word_store(int64_t address, int64_t index, int64_t value);
 
-/* Map control bytes contain only slot state. Keys and values stay in Keel. */
-int64_t keel_map_control_create(int64_t capacity);
-void keel_map_control_destroy(int64_t control);
-int64_t keel_map_control_get(int64_t control, int64_t index);
-void keel_map_control_set(int64_t control, int64_t index, int64_t state);
 int64_t keel_collection_hash_string(const char* text);
 int64_t keel_collection_mix_hash(int64_t hash);
 

@@ -1,0 +1,153 @@
+# Fast Local Development Cache
+
+`scripts/kova_dev.py` keeps day-to-day Kova builds fast by reusing four
+content-addressed artifacts instead of rebuilding the compiler, LLVM bridge,
+and C runtime on every worktree. It is a Python 3 standard-library CLI and
+works on macOS, Linux and Windows.
+
+The cache is content based, not commit based. Editing docs, tests, or scripts
+does not invalidate it. Editing `stage1/` invalidates only the compiler layer;
+editing `src/runtime/` or `include/keel/runtime/` invalidates only the runtime
+layer; editing `native/llvm_bridge/` invalidates only the native SDK layer.
+
+## Layers
+
+| Layer | Key inputs | Cached artifacts |
+| --- | --- | --- |
+| `stage0` | `bootstrap.lock` target and SHA-256 | Verified `v0.4.3` `keelc` and `kova` |
+| `native_sdk` | `native/llvm_bridge/` and `native_abi_version` | `libkeel_llvm_bridge.a`/`.lib`, `keel_backend_libs.rsp`, `manifest.json` |
+| `compiler` | `stage1/`, `native/llvm_bridge/`, `bootstrap.lock` | `stage1-bin/keelc`, `keelc`, `kova`, `keelc-stage1`, `keel_backend_libs.rsp`, `keel-obsd` |
+| `runtime` | `src/runtime/` and `include/keel/runtime/` | `libkeel_rt*.a`/`keel_rt*.lib`, `libkeel_rt_obs_stub.a`, Wasm runtime packs |
+
+`KEEL_GLOBAL_CACHE_DIR` is a fifth, frontend-level cache: the Stage-1
+frontend, artifact, and CGU CAS. `build` and `test` always export it (unless
+the caller already set it) together with `KEEL_CGU_CACHE=1`, so compiler
+incremental state stays warm across local builds, worktrees, and invocations.
+The default is `~/.cache/kova/cas`, so every worktree shares the same CAS.
+
+Layer slots live under `~/.cache/kova/dev-cache` by default:
+
+```text
+dev-cache/
+  stage0/<version>/<target>/
+  native_sdk/<native_bridge_key>/
+  compiler/<compiler_cache_key>/
+  runtime/<runtime_cache_key>/
+  cas/                         # custom --cache-dir / KOVA_DEV_CACHE_DIR
+```
+
+A non-default CMake preset (for example a Debug or sanitizer preset) gets an
+isolated slot suffix because its binaries and archives differ even when the
+source inputs match.
+
+## Everyday commands
+
+```sh
+# What is warm right now? (text or --json)
+python3 scripts/kova_dev.py status
+python3 scripts/kova_dev.py status --json
+
+# Build the host release preset, restoring caches when possible.
+python3 scripts/kova_dev.py build
+
+# Build and run CTest plus the discovered pure-Kova suites in parallel.
+python3 scripts/kova_dev.py test --parallel 8
+
+# Only the compiled-language suites, or only discovered .keel suites.
+python3 scripts/kova_dev.py test --suite ctest
+python3 scripts/kova_dev.py test --suite kova --filter 'tests/std_*/*.keel'
+```
+
+`build` auto-detects `macos-arm64-release`, `linux-x64-release`, or
+`windows-x64-release`. Pass `--preset` to select another configured preset.
+It also auto-detects `sccache` or `ccache` on `PATH` and passes
+`CMAKE_C_COMPILER_LAUNCHER`/`CMAKE_CXX_COMPILER_LAUNCHER`; pass `--no-ccache`
+to opt out.
+
+### Cache fast paths
+
+When both the compiler and runtime layers hit, `build` copies the cached
+binaries and archives into `build/<preset>/`, verifies the cached `keelc
+--version` runs, and returns without invoking CMake or Ninja. This normally
+takes well under one second. The same fast path is used by `test`, except that
+a missing `CTestTestfile.cmake` triggers one configure so CTest can be run.
+
+On a partial hit, `build` passes the cached Stage-0 compiler and the cached
+LLVM bridge, and (when the merged CMake hooks support it) the cached runtime
+archive directory. CMake then skips the corresponding native compilation.
+With the cache hooks merged, changing only `stage1/` skips bridge and runtime
+compilation, and changing only `src/runtime/` skips Stage 1. Before those hooks
+land, the driver still passes a cached compiler and bridge, but CMake may
+recompile the remaining C sources.
+
+### Overrides and offline use
+
+- `KOVA_STAGE0` points at an existing `keelc`; no download is performed.
+- `KOVA_DEV_CACHE_DIR` overrides the default `~/.cache/kova/dev-cache`.
+- `KEEL_GLOBAL_CACHE_DIR` overrides the CAS path for every layer.
+- `--cache-dir` selects a one-off cache location.
+- `--offline` refuses to download Stage-0 and fails cleanly when it is absent.
+- `--cold-seed` ignores the compiler cache and rebuilds Stage-1 from the
+checked-in bitcode seed.
+- `--no-cache` neither restores nor publishes layer slots.
+- `--configure` forces a configure even when both caches hit.
+- `--force` runs CMake even when both caches hit, without changing the cache.
+- `--dry-run` prints the planned CMake command without running it.
+
+## Maintenance
+
+```sh
+# Keep the three newest generations per layer (the default).
+python3 scripts/kova_dev.py clean
+
+# Keep two.
+python3 scripts/kova_dev.py clean --keep 2
+
+# Remove the local dev-cache (Stage-0 plus layer slots).
+python3 scripts/kova_dev.py clean --all
+```
+
+With the default `~/.cache/kova/dev-cache`, `clean --all` leaves the shared
+CAS at `~/.cache/kova/cas` intact. With an explicit `--cache-dir`, the CAS
+lives inside that directory and is removed with it.
+
+Stage-0 downloads are verified against the SHA-256 in `bootstrap.lock` before
+extraction and are unpacked through a temporary directory plus an atomic
+rename. A digest mismatch aborts without publishing a usable compiler.
+
+## CMake integration
+
+The driver uses the cache options exposed by `cmake/kova_cache.cmake` when
+that helper exists:
+
+- `KEEL_PREBUILT_KEELC` for a Stage-0 or cached compiler.
+- `KEEL_PREBUILT_LLVM_BRIDGE` for the cached bridge archive.
+- `KEEL_PREBUILT_RUNTIME_DIR` for cached native and Wasm runtime archives.
+
+`KEEL_PREBUILT_STAGE1_COMPILER` is used when available so CMake publishes an
+already-built Stage-1 compiler instead of recompiling it. Because unsupported
+options are probed rather than assumed, the driver works both before and after
+the CMake cache-hook merge.
+
+The receipt at `build/<preset>/bootstrap-receipt.json` records the two
+`bootstrap_lock` keys used for the build. `python3 scripts/bootstrap_lock.py
+should-rebuild --receipt build/<preset>/bootstrap-receipt.json` can then explain
+what changed on the next invocation.
+
+## CI and verification
+
+The same keys drive CI restore steps:
+
+1. Validate `bootstrap.lock`.
+2. Compute `compiler_cache_key` and `runtime_cache_key` with
+   `python3 scripts/bootstrap_lock.py tree-hash --github-output`.
+3. Restore each layer independently by key.
+4. Build only the missing layer and write a fresh receipt.
+
+The zero-network unit suite uses temporary Git repositories and fake
+`cmake`/`ctest`/compiler programs:
+
+```sh
+python3 -m unittest tests/tooling/test_kova_dev.py -v
+python3 scripts/bootstrap_lock.py validate bootstrap.lock
+```

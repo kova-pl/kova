@@ -27,7 +27,7 @@ def invoke(compiler, args, cwd, *, source=None, env=None, status=0):
 
 
 def backend_libraries(response):
-    lines = iter(response.read_text().splitlines())
+    lines = iter(response.read_text(encoding="utf-8").splitlines())
     for line in lines:
         if line == "-rpath":
             yield "--link-lib=-Wl,-rpath," + next(lines)
@@ -37,31 +37,33 @@ def backend_libraries(response):
 
 def compiler_fixture(compiler, build, work, name):
     stage1 = work / "stage1"
-    shutil.copytree(ROOT / "stage1", stage1)
+    for tree in ("stage1", "std", "rt", "x"):
+        shutil.copytree(ROOT / tree, work / tree)
     source = FIXTURES / name
     entry = stage1 / name
     shutil.copyfile(source, entry)
     response = build / "keel_backend_libs.rsp"
-    env = {**os.environ, "KEEL_BACKEND_RSP": str(response)}
+    env = {**os.environ, "KEEL_BACKEND_RSP": str(response),
+           "KEEL_INSTALLED_ROOT": str(work), "KEEL_STD_DIR": str(work / "std")}
     expectation = source.with_suffix(".stdout")
     if expectation.is_file():
-        actual = invoke(compiler, ["run", entry], stage1, env=env)
-        expected = expectation.read_text()
+        actual = invoke(compiler, ["run", entry], stage1, env=env).replace("\r\n", "\n")
+        expected = expectation.read_text(encoding="utf-8")
         assert actual == expected, "".join(difflib.unified_diff(
             expected.splitlines(keepends=True), actual.splitlines(keepends=True),
             fromfile="expected", tofile="actual",
         ))
     else:
-        args = ["test", entry, "--opt=0", *backend_libraries(response)]
-        if name == "diag_type_name_stdin_test.keel":
-            (stage1 / "diag_stdin_dep.keel").write_text(
-                "package diag_stdin_dep\npub fn value() -> i64 { return 42 }\n", encoding="utf-8"
-            )
-            payload = "package stdin\r\nfn main() -> void {}\n// 中文\n".encode()
-            invoke(compiler, args, stage1, source=payload,
-                   env={**env, "KEEL_TEST_PIPED_STDIN": "text"})
-        else:
-            invoke(compiler, args, stage1, env=env)
+        invoke(compiler, ["test", entry, "--opt=0", *backend_libraries(response)], stage1, env=env)
+
+
+def diag_type_name_stdin(harness, work):
+    (work / "diag_stdin_dep.keel").write_text(
+        "package diag_stdin_dep\npub fn value() -> i64 { return 42 }\n", encoding="utf-8"
+    )
+    payload = "package stdin\r\nfn main() -> void {}\n// 中文\n".encode("utf-8")
+    invoke(harness, ["diag-type-name-stdin"], work, source=payload,
+           env={**os.environ, "KEEL_TEST_PIPED_STDIN": "text"})
 
 
 def word_width(compiler, work):
@@ -125,6 +127,8 @@ def main():
             stdin_cli(compiler, work)
         elif case == "managers":
             managers(compiler, work)
+        elif case == "diag_type_name_stdin_test.keel":
+            diag_type_name_stdin(Path(sys.argv[3]).resolve(), work)
         else:
             compiler_fixture(compiler, build, work, case)
 

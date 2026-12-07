@@ -821,6 +821,14 @@ int main(int argc, char **argv)
     };
     size_t i;
 
+    if (argc == 3 && strcmp(argv[1], "--emit-worker-object") == 0) {
+        const keel_llvm_bridge_cgu_options options = native_options();
+        keel_llvm_bridge_cgu *cgu = create(&options);
+        load_plain(cgu);
+        STATUS(keel_llvm_bridge_cgu_emit_object(cgu, argv[2], NULL, &error), KEEL_LLVM_BRIDGE_OK);
+        keel_llvm_bridge_cgu_destroy(cgu);
+        return 0;
+    }
     CHECK(argc == 3 || argc == 4);
 #ifdef KEEL_LLVM_BRIDGE_TEST_X86
     test_x86_target();

@@ -1,0 +1,147 @@
+package compiler_opt_state_schema_tests
+
+import stage1.opt.state_schema_v1.{
+    StateSchemaV1, StateSchemaKind, StateFieldV1, StateSchemaError, StateSchemaTransition,
+    state_schema_can_retain, state_schema_transition, state_schema_abort_cleanup_valid,
+}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+
+fn schema(kind: StateSchemaKind, size: i64, fields: Vec[StateFieldV1]) -> StateSchemaV1 {
+    return StateSchemaV1 {
+        component_key_hash: 12, slot_id: 1, nominal_type_id: 15, layout_bytes: size, kind: kind,
+        semantic_version: 1, initializer_hash: 42, fields: fields, has_active_borrow_or_handle: false,
+        type_ops_code_epoch: 1,
+    }
+}
+
+fn field(id: u64, offset: i64, size: i64) -> StateFieldV1 {
+    return StateFieldV1 { field_id: id, nominal_type_id: 100, semantic_version: 1, offset: offset, size: size }
+}
+
+fn assert_reset(result: Result[StateSchemaTransition, StateSchemaError]) {
+    let outcome = result catch { assert_msg(false, "expected local reset"); return }
+    match outcome {
+        StateSchemaTransition.LocalReset => {},
+        StateSchemaTransition.Retained => { assert_msg(false, "retained incompatible value") },
+        StateSchemaTransition.Migrated(bytes) => { bytes.destroy(); assert_msg(false, "migrated incompatible value") },
+    }
+}
+
+fn assert_schema_error(result: Result[StateSchemaTransition, StateSchemaError], expected: StateSchemaError) {
+    match result {
+        Err(error) => { assert_eq(error, expected) },
+        Ok(StateSchemaTransition.Migrated(bytes)) => { bytes.destroy(); assert_msg(false, "unexpected migration") },
+        Ok(_) => { assert_msg(false, "expected schema error") },
+    }
+}
+
+@test("StateSchema retains exact slots and resets same-layout semantic changes")
+fn test_state_schema_retain_and_reset() -> Result[void, String] {
+    let fields = Vec[StateFieldV1].new()
+    defer fields.destroy()
+    let old = schema(StateSchemaKind.Opaque, 8, fields)
+    let mut next = schema(StateSchemaKind.Opaque, 8, fields)
+    let old_value = Bytes.owned_from_str("5000 ms!") catch { return Err("allocate old timer") }
+    defer old_value.destroy()
+    let initializer = Bytes.owned_from_str("0005 sec") catch { return Err("allocate next timer initializer") }
+    defer initializer.destroy()
+
+    next.type_ops_code_epoch = 2
+    assert(state_schema_can_retain(old, next))
+    let retained = state_schema_transition(old, next, old_value, initializer) catch { return Err("retain matching slot") }
+    match retained {
+        StateSchemaTransition.Retained => {},
+        StateSchemaTransition.LocalReset => { return Err("identical schema reset") },
+        StateSchemaTransition.Migrated(bytes) => { bytes.destroy(); return Err("identical schema migrated") },
+    }
+
+    // Same nominal i64 and size, with a version change from milliseconds to seconds.
+    next.semantic_version = 2
+    assert(!state_schema_can_retain(old, next))
+    assert_reset(state_schema_transition(old, next, old_value, initializer))
+    next.semantic_version = 1
+    next.initializer_hash = 43
+    assert_reset(state_schema_transition(old, next, old_value, initializer))
+    next.initializer_hash = 42
+    next.slot_id = 2
+    assert_reset(state_schema_transition(old, next, old_value, initializer))
+    next.slot_id = 1
+    next.component_key_hash = 13
+    assert_reset(state_schema_transition(old, next, old_value, initializer))
+    next.component_key_hash = 12
+    next.has_active_borrow_or_handle = true
+    assert(!state_schema_can_retain(old, next))
+    assert_schema_error(state_schema_transition(old, next, old_value, initializer), StateSchemaError.ActiveBorrowOrHandle)
+    return Ok(void)
+}
+
+@test("StateSchema maps stable fields and initializes new fields in an independent record")
+fn test_state_schema_field_map() -> Result[void, String] {
+    let old_fields = Vec[StateFieldV1].new()
+    defer old_fields.destroy()
+    old_fields.push(field(10, 0, 2))
+    old_fields.push(field(20, 2, 2))
+    old_fields.push(field(30, 4, 2))
+    let old = schema(StateSchemaKind.PureRecord, 6, old_fields)
+    let fields = Vec[StateFieldV1].new()
+    defer fields.destroy()
+    fields.push(field(20, 0, 2))
+    fields.push(field(40, 2, 2))
+    fields.push(field(10, 4, 2))
+    let mut next = schema(StateSchemaKind.PureRecord, 8, fields)
+    next.semantic_version = 2
+    next.type_ops_code_epoch = 2
+    let old_value = Bytes.owned_from_str("aabbcc") catch { return Err("allocate old record") }
+    defer old_value.destroy()
+    let initializer = Bytes.owned_from_str("11DD22__") catch { return Err("allocate record initializer") }
+    defer initializer.destroy()
+    let expected = Bytes.owned_from_str("bbDDaa__") catch { return Err("allocate expected record") }
+    defer expected.destroy()
+
+    let outcome = state_schema_transition(old, next, old_value, initializer) catch { return Err("map record fields") }
+    let StateSchemaTransition.Migrated(mapped) = outcome else { return Err("expected staged record") }
+    defer mapped.destroy()
+    assert(mapped.eq(expected))
+    mapped.set(0, 120) catch { return Err("modify independent stage") }
+    let original = Bytes.owned_from_str("aabbcc") catch { return Err("allocate original record") }
+    defer original.destroy()
+    assert(old_value.eq(original))
+
+    let mut changed = fields.index_get(0)
+    changed.semantic_version = 2
+    fields.set(0, changed)
+    assert_reset(state_schema_transition(old, next, old_value, initializer))
+    changed.semantic_version = 1
+    changed.nominal_type_id = 101
+    fields.set(0, changed)
+    assert_reset(state_schema_transition(old, next, old_value, initializer))
+    assert(old_value.eq(original))
+    return Ok(void)
+}
+
+@test("StateSchema rejects invalid staging inputs and enforces drop before guard release")
+fn test_state_schema_cleanup() -> Result[void, String] {
+    let fields = Vec[StateFieldV1].new()
+    defer fields.destroy()
+    fields.push(field(1, 0, 2))
+    let old = schema(StateSchemaKind.PureRecord, 4, fields)
+    let old_value = Bytes.owned_from_str("data") catch { return Err("allocate source record") }
+    defer old_value.destroy()
+    let initializer = Bytes.owned_from_str("abcd") catch { return Err("allocate initializer") }
+    defer initializer.destroy()
+    let mut next = schema(StateSchemaKind.PureRecord, 3, fields)
+    assert_schema_error(state_schema_transition(old, next, old_value, initializer), StateSchemaError.InvalidValueSize)
+    next.layout_bytes = 4
+    fields.push(field(2, 1, 2))
+    assert_schema_error(state_schema_transition(old, next, old_value, initializer), StateSchemaError.InvalidSchema)
+    fields.set(1, field(1, 2, 2))
+    assert_schema_error(state_schema_transition(old, next, old_value, initializer), StateSchemaError.InvalidSchema)
+    assert(state_schema_abort_cleanup_valid(1, 2, 1))
+    assert(!state_schema_abort_cleanup_valid(2, 2, 1))
+    assert(!state_schema_abort_cleanup_valid(3, 2, 1))
+    assert(!state_schema_abort_cleanup_valid(1, 2, 0))
+    assert(!state_schema_abort_cleanup_valid(1, 2, 2))
+    assert(!state_schema_abort_cleanup_valid(-1, 2, 1))
+    return Ok(void)
+}

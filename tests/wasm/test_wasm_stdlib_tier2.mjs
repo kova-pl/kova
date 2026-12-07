@@ -36,7 +36,7 @@ function run(command, args, cwd, expected = 0) {
 }
 
 function cacheValue(cache, key) {
-  const entry = cache.split("\n").find(line => line.startsWith(`${key}:`))
+  const entry = cache.split(/\r?\n/).find(line => line.startsWith(`${key}:`))
   if (!entry) return undefined
   const path = entry.slice(entry.indexOf("=") + 1)
   return path.endsWith("-NOTFOUND") ? undefined : path

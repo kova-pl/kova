@@ -1,0 +1,190 @@
+package main
+
+import std.extract.{BitpackErr, BitpackOrder, BitpackReader}
+import std.json.{JsonProjectErr, JsonSliceCursor, slice_eq_str}
+import std.text.{ByteScanner, LexRule, MatchPolicy, compile_lexer}
+
+@pure
+extern "C" fn keel_rt_audit_alloc_total() -> u64
+
+const TELEMETRY_LEXER = comptime compile_lexer[[3]LexRule](
+    MatchPolicy.Longest,
+    [
+        LexRule { pattern: "[a-z][a-z0-9_]*=", tag: 1 },
+        LexRule { pattern: "[0-9]+", tag: 2 },
+        LexRule { pattern: "[ \t,]+", tag: 3 },
+    ],
+)
+
+enum GatewayErr {
+    MalformedFrame,
+    InvalidJson,
+    LexError,
+}
+
+struct FrameHeader {
+    length: i64,
+    kind: u64,
+    flags: u64,
+    reserved: bool,
+    stream_id: u64,
+}
+
+@no_alloc
+@no_suspend
+fn read_header(mut bits: BitpackReader) -> Result[FrameHeader, BitpackErr] {
+    let length = try bits.read_unsigned(24)
+    let kind = try bits.read_unsigned(8)
+    let flags = try bits.read_unsigned(8)
+    let reserved = try bits.read_bool()
+    let stream_id = try bits.read_unsigned(31)
+    return Ok(FrameHeader { length: length as i64, kind: kind, flags: flags,
+                            reserved: reserved, stream_id: stream_id })
+}
+
+@no_alloc
+@no_suspend
+fn read_route(mut cursor: JsonSliceCursor) -> Result[u8, JsonProjectErr] {
+    let mut ingress: Option[bool] = None
+    let mut ttl: Option[u8] = None
+    try cursor.expect_object_start()
+    while true {
+        let Some(key) = try cursor.next_object_key_slice() else { break }
+        if slice_eq_str(key, "dir") {
+            if ingress.is_some() { return Err(JsonProjectErr.DuplicateField) }
+            ingress = Some(slice_eq_str(try cursor.read_slice_unescaped(), "ingress"))
+        } else if slice_eq_str(key, "ttl") {
+            if ttl.is_some() { return Err(JsonProjectErr.DuplicateField) }
+            let value = try cursor.read_u8()
+            if value == 0 { return Err(JsonProjectErr.ValidationFailed) }
+            ttl = Some(value)
+        } else {
+            try cursor.skip_value()
+        }
+    }
+    let Some(is_ingress) = ingress else { return Err(JsonProjectErr.MissingField) }
+    let Some(hops) = ttl else { return Err(JsonProjectErr.MissingField) }
+    return Ok(if is_ingress { hops } else { 0 })
+}
+
+@no_alloc
+@no_suspend
+fn project_ttl(input: []u8) -> Result[u8, JsonProjectErr] {
+    let mut cursor = JsonSliceCursor { input: input }
+    let mut ttl: Option[u8] = None
+    try cursor.expect_object_start()
+    while true {
+        let Some(key) = try cursor.next_object_key_slice() else { break }
+        if slice_eq_str(key, "route") {
+            if ttl.is_some() { return Err(JsonProjectErr.DuplicateField) }
+            ttl = Some(try read_route(mut cursor))
+        } else {
+            try cursor.skip_value()
+        }
+    }
+    try cursor.expect_eof()
+    let Some(hops) = ttl else { return Err(JsonProjectErr.MissingField) }
+    return Ok(hops)
+}
+
+@no_alloc
+@no_suspend
+fn route_telemetry_packet(datagram: []u8) -> Result[u64, GatewayErr] {
+    let mut bits = BitpackReader { input: datagram, order: BitpackOrder.BigEndian }
+    let header = read_header(mut bits) catch { return Err(GatewayErr.MalformedFrame) }
+    let rest = bits.remaining() catch { return Err(GatewayErr.MalformedFrame) }
+    if header.reserved { return Err(GatewayErr.MalformedFrame) }
+
+    match header.kind {
+        6 if header.length == 0 && header.flags == 0 && header.stream_id == 0 && rest.len == 8 => { return Ok(0) },
+        0 if header.stream_id > 0 && header.length <= rest.len => {},
+        _ => { return Err(GatewayErr.MalformedFrame) },
+    }
+    let ttl = project_ttl(rest[0..header.length]) catch { return Err(GatewayErr.InvalidJson) }
+    if ttl == 0 { return Ok(0) }
+
+    let tail = rest[header.length..rest.len]
+    let mut scanner = ByteScanner { input: tail, cursor: 0 }
+    let mut total = ttl as u64
+    while !scanner.is_eof() {
+        let token = TELEMETRY_LEXER.next(mut scanner) catch { return Err(GatewayErr.LexError) }
+        let Some(span) = token else { break }
+        if span.tag == 2 {
+            let Some(value) = scanner.parse_u64_span(span) else { return Err(GatewayErr.LexError) }
+            if value > 18446744073709551615 - total { return Err(GatewayErr.LexError) }
+            total += value
+        }
+    }
+    return Ok(total)
+}
+
+fn copy_text(text: String, output: []mut u8, offset: i64) -> i64 {
+    let mut i = 0
+    while i < text.len {
+        output[offset + i] = text[i]
+        i += 1
+    }
+    return i
+}
+
+fn read_packet(packet: []mut u8, len: i64) -> Result[u64, GatewayErr] {
+    let [..bytes] = packet[0..len]
+    return route_telemetry_packet(bytes)
+}
+
+@test("telemetry bitfields, nested JSON and DFA tokens compose without allocation")
+fn telemetry_pipeline() -> void {
+    let packet: []mut u8 = [
+        0, 0, 0, 0, 1, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0,
+    ]
+    let json = "{\"noise\":[1,true,{\"deep\":[null,false,3.14]}],\"route\":{\"dir\":\"ingress\",\"ttl\":64},\"trace_id\":\"tr-99\"}"
+    let body = copy_text(json, packet, 9)
+    let metrics = copy_text("cpu=42, mem=108\tlat=50", packet, 9 + body)
+    packet[2] = body as u8
+    let len = 9 + body + metrics
+
+    let before = unsafe { keel_rt_audit_alloc_total() }
+    let result = read_packet(packet, len)
+    let after = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after, before)
+    match result {
+        Ok(total) => assert(total == 264),
+        Err(_) => assert(false),
+    }
+
+    match read_packet(packet, 8 + body) {
+        Err(GatewayErr.MalformedFrame) => {},
+        _ => assert(false),
+    }
+    packet[len - 1] = 33
+    match read_packet(packet, len) {
+        Err(GatewayErr.LexError) => {},
+        _ => assert(false),
+    }
+    packet[3] = 0x99
+    match read_packet(packet, len) {
+        Err(GatewayErr.MalformedFrame) => {},
+        _ => assert(false),
+    }
+}
+
+@test("ping framing allows an exact payload and rejects truncated input")
+fn telemetry_ping() -> void {
+    let ping: [17]u8 = [0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7]
+    match route_telemetry_packet(ping[0..17]) {
+        Ok(total) => assert(total == 0),
+        Err(_) => assert(false),
+    }
+    match route_telemetry_packet(ping[0..16]) {
+        Err(GatewayErr.MalformedFrame) => {},
+        _ => assert(false),
+    }
+}

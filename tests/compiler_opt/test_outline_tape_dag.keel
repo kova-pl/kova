@@ -1,0 +1,203 @@
+package compiler_opt
+
+import stage1.opt.outline_tape_dag.{
+    outline_source, plan_outline_dag, OutlineImport, OutlineJob, OutlineSpan,
+}
+import std.collections.{Vec}
+import std.text.scan.{byte_slice}
+
+fn span_text(source: String, span: OutlineSpan) -> String {
+    return byte_slice(source, span.start, span.end)
+}
+
+@test("structural_tape_indexes_byte_ranges_and_skips_nested_bodies")
+fn structural_tape_indexes_byte_ranges_and_skips_nested_bodies() -> Result[void, String] {
+    let body = "{\n" +
+        "    let text = \"雪 } \\\" {\"\n" +
+        "    let char = '}'\n" +
+        "    // } pretend the function closed\r\n" +
+        "    /* { /* } nested */ } */\n" +
+        "    let template = f\"{{literal}} {f\"{show(\"}\")}\"}\"\n" +
+        "    if flag { return 1 }\n" +
+        "}"
+    let header = "@require(flag)\npub fn parse[T](flag: bool) -> i64 "
+    let text = "package sample\nimport example.impl.{parse}\n" +
+        "/* fn pretend() {} */\n" + header + body + "\nfn empty() {}\n"
+    let source = outline_source(text) catch { return Err("cannot outline valid source") }
+    defer source.destroy()
+    assert_eq(source.declarations.len(), 2)
+    let first = source.declarations.index_get(0)
+    let Some(name) = first.name else { return Err("missing declaration name") }
+    let Some(first_body) = first.body else { return Err("missing first body") }
+    assert_eq(span_text(text, name), "parse")
+    assert_eq(span_text(text, first.header), header)
+    assert_eq(span_text(text, first_body.span), body)
+
+    let mut i = 0
+    while i < source.tape.len() && source.tape.index_get(i).span.start != first_body.span.start { i += 1 }
+    assert(i < source.tape.len())
+    let body_mark = source.tape.index_get(i)
+    assert_eq(body_mark.span.end, first_body.span.end)
+    assert_eq(body_mark.after, i + 2)
+    assert_eq(span_text(text, source.tape.index_get(i + 1).span), "{ return 1 }")
+    assert_eq(span_text(text, source.tape.index_get(body_mark.after).span), "()")
+
+    let last = source.declarations.index_get(1)
+    let Some(last_body) = last.body else { return Err("missing empty body") }
+    assert_eq(last.header_hash, 0x2830520bffe70b0d)
+    assert_eq(last_body.hash, 0x08f44b07b5901a25)
+    return Ok(void)
+}
+
+@test("body_edits_preserve_header_fingerprints_and_declarations_keep_source_order")
+fn body_edits_preserve_header_fingerprints_and_declarations_keep_source_order() -> Result[void, String] {
+    let prologue = "package outline\n" +
+        "type Callback = fn(i64) -> i64\n" +
+        "extern \"C\" fn emit(n: i64)\n" +
+        "const CONFIG = Config { code: 3 }\n" +
+        "pub struct Config { pub code: i64 }\n" +
+        "impl Config { fn read(self) -> i64 { return self.code } }\n"
+    let old = outline_source(prologue + "pub fn run() -> i64 { return 12 }\n") catch { return Err("old scan failed") }
+    defer old.destroy()
+    let edited = outline_source(prologue + "pub fn run() -> i64 { return 34 }\n") catch { return Err("body scan failed") }
+    defer edited.destroy()
+    let changed = outline_source(prologue + "fn run() -> i64 { return 34 }\n") catch { return Err("header scan failed") }
+    defer changed.destroy()
+
+    assert_eq(old.declarations.len(), 6)
+    match old.declarations.index_get(0).kind {
+        .TypeAlias => {},
+        _ => { return Err("function type inside the alias became a declaration") },
+    }
+    match old.declarations.index_get(1).kind {
+        .ExternFunction => {},
+        _ => { return Err("missing extern function") },
+    }
+    assert(old.declarations.index_get(1).body.is_none())
+    assert(old.declarations.index_get(2).body.is_none())
+    let Some(structure) = old.declarations.index_get(3).body else { return Err("missing struct members") }
+    let Some(implementation) = old.declarations.index_get(4).body else { return Err("missing impl members") }
+    assert_eq(span_text(prologue, structure.span), "{ pub code: i64 }")
+    assert_eq(span_text(prologue, implementation.span), "{ fn read(self) -> i64 { return self.code } }")
+
+    let original = old.declarations.index_get(5)
+    let new_body = edited.declarations.index_get(5)
+    let new_header = changed.declarations.index_get(5)
+    let Some(a) = original.body else { return Err("missing original body") }
+    let Some(b) = new_body.body else { return Err("missing edited body") }
+    let Some(c) = new_header.body else { return Err("missing body after header edit") }
+    assert_eq(original.header_hash, new_body.header_hash)
+    assert(a.hash != b.hash)
+    assert(new_body.header_hash != new_header.header_hash)
+    assert_eq(b.hash, c.hash)
+    return Ok(void)
+}
+
+@test("structural_scan_reports_unterminated_and_mismatched_ranges")
+fn structural_scan_reports_unterminated_and_mismatched_ranges() {
+    match outline_source("/* /* inner */") {
+        Err(.UnterminatedComment(offset)) => { assert_eq(offset, 0) },
+        _ => { assert(false) },
+    }
+    match outline_source("fn f() { \"no closing quote") {
+        Err(.UnterminatedLiteral(offset)) => { assert_eq(offset, 9) },
+        _ => { assert(false) },
+    }
+    match outline_source("fn f() { ] }") {
+        Err(.UnexpectedDelimiter(offset)) => { assert_eq(offset, 9) },
+        _ => { assert(false) },
+    }
+    match outline_source("fn f() {") {
+        Err(.UnclosedDelimiter(offset)) => { assert_eq(offset, 7) },
+        _ => { assert(false) },
+    }
+    match outline_source("fn missing()\nfn valid() {}") {
+        Err(.MissingBody(offset)) => { assert_eq(offset, 0) },
+        _ => { assert(false) },
+    }
+}
+
+fn expect_outline(job: Option[OutlineJob], package_index: i64) -> Result[OutlineJob, String] {
+    let Some(work) = job else { return Err("expected ready outline") }
+    assert_eq(work.package_index, package_index)
+    match work.stage {
+        .PublishOutline => {},
+        _ => { return Err("expected outline stage") },
+    }
+    return Ok(work)
+}
+
+fn expect_body(job: Option[OutlineJob], package_index: i64) -> Result[OutlineJob, String] {
+    let Some(work) = job else { return Err("expected ready body") }
+    assert_eq(work.package_index, package_index)
+    match work.stage {
+        .CheckAndCodegen => {},
+        _ => { return Err("expected body stage") },
+    }
+    return Ok(work)
+}
+
+@test("outline_dag_pipelines_fanout_and_join_across_inflight_bodies")
+fn outline_dag_pipelines_fanout_and_join_across_inflight_bodies() -> Result[void, String] {
+    let imports = Vec[OutlineImport].new()
+    defer imports.destroy()
+    imports.push(OutlineImport { imported: 0, importer: 1 })
+    imports.push(OutlineImport { imported: 0, importer: 2 })
+    imports.push(OutlineImport { imported: 1, importer: 3 })
+    imports.push(OutlineImport { imported: 2, importer: 3 })
+    imports.push(OutlineImport { imported: 2, importer: 3 })
+    let mut dag = plan_outline_dag(4, imports) catch { return Err("valid DAG rejected") }
+    defer dag.destroy()
+
+    let root = try expect_outline(dag.take_ready(), 0)
+    assert(dag.take_ready().is_none())
+    dag.complete(root) catch { return Err("root outline completion failed") }
+    let left = try expect_outline(dag.take_ready(), 1)
+    let right = try expect_outline(dag.take_ready(), 2)
+    let root_body = try expect_body(dag.take_ready(), 0)
+    assert(dag.take_ready().is_none())
+
+    dag.complete(left) catch { return Err("left outline completion failed") }
+    let left_body = try expect_body(dag.take_ready(), 1)
+    assert(dag.take_ready().is_none())
+    dag.complete(right) catch { return Err("right outline completion failed") }
+    let joined = try expect_outline(dag.take_ready(), 3)
+    dag.complete(joined) catch { return Err("join outline completion failed") }
+    let right_body = try expect_body(dag.take_ready(), 2)
+    let joined_body = try expect_body(dag.take_ready(), 3)
+    assert(dag.take_ready().is_none())
+
+    dag.complete(joined_body) catch { return Err("join body completion failed") }
+    dag.complete(right_body) catch { return Err("right body completion failed") }
+    dag.complete(left_body) catch { return Err("left body completion failed") }
+    assert(!dag.is_complete())
+    dag.complete(root_body) catch { return Err("root body completion failed") }
+    assert(dag.is_complete())
+    match dag.complete(root_body) {
+        Err(.JobNotRunning) => {},
+        _ => { return Err("duplicate completion accepted") },
+    }
+    return Ok(void)
+}
+
+@test("outline_dag_rejects_bad_dependencies_and_cycles_before_issuing_jobs")
+fn outline_dag_rejects_bad_dependencies_and_cycles_before_issuing_jobs() -> Result[void, String] {
+    let imports = Vec[OutlineImport].new()
+    defer imports.destroy()
+    let dag = plan_outline_dag(0, imports) catch { return Err("empty graph rejected") }
+    defer dag.destroy()
+    assert(dag.is_complete())
+    imports.push(OutlineImport { imported: 0, importer: 2 })
+    match plan_outline_dag(2, imports) {
+        Err(.InvalidPackage(index)) => { assert_eq(index, 2) },
+        _ => { return Err("out of range package accepted") },
+    }
+    imports.clear()
+    imports.push(OutlineImport { imported: 0, importer: 1 })
+    imports.push(OutlineImport { imported: 1, importer: 0 })
+    match plan_outline_dag(3, imports) {
+        Err(.Cycle) => {},
+        _ => { return Err("cycle accepted") },
+    }
+    return Ok(void)
+}

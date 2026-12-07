@@ -1,0 +1,102 @@
+package tests.workspace.manifest
+
+import std.text.{contains, starts_with}
+import std.workspace.{BuildOptionValue, ModKovaManifest, parse_mod_kova, mod_kova_manifest_destroy,
+    inherit_workspace_dependency, manifest_dependency_destroy}
+
+fn parse(source: String) -> ModKovaManifest {
+    return parse_mod_kova(source) catch error {
+        assert_msg(false, error)
+        return parse(source)
+    }
+}
+
+fn reject(source: String, expected: String) {
+    match parse_mod_kova(source) {
+        Ok(document) => {
+            mod_kova_manifest_destroy(document)
+            assert_msg(false, "unexpectedly accepted: " + source)
+        },
+        Err(error) => {
+            assert_msg(starts_with(error, "mod.kova:"), error)
+            assert_msg(contains(error, expected), error)
+        },
+    }
+}
+
+@test("mod.kova extracts a root package, workspace policy and build source")
+fn test_hybrid_manifest() {
+    let document = parse(
+        "// comment before package\npackage build\nimport std.build.{Build}\n" +
+        "pub const workspace = Workspace { members: [\"crates/**\", \"services/*\"], " +
+        "default_members: [\"services/*\"], exclude: [\"services/experimental-*\"], " +
+        "deps: .{http: \"1.3.0\", codegen: .{path: \"crates/codegen\"}}, only_host_build_deps: [\"codegen\"] }\n" +
+        "pub const mod_info: Mod = .{ name: \"repo\", version: \"0.2.0\", publish: false, deps: .{http: .workspace} }\n" +
+        "pub fn build(mut b: Build) -> void { /* } */ let x = b.path(\"src/{file}.kova\") }"
+    )
+    defer mod_kova_manifest_destroy(document)
+    let Some(package) = document.package else { assert_msg(false, "missing root package"); return }
+    let Some(workspace) = document.workspace else { assert_msg(false, "missing workspace"); return }
+
+    assert_eq(package.name, "repo")
+    assert_eq(package.version, "0.2.0")
+    assert_msg(package.has_explicit_version && !package.publish, "package publication fields")
+    assert_eq(workspace.members.len(), 2)
+    assert_eq(workspace.default_members.index_get(0), "services/*")
+    assert_eq(workspace.exclude.index_get(0), "services/experimental-*")
+    assert_eq(workspace.only_host_build_deps.index_get(0), "codegen")
+    assert_eq(workspace.deps.index_get(0).version, "1.3.0")
+    assert_msg(contains(document.build_fn_source, "import std.build.{Build}"), "build import")
+    assert_msg(contains(document.build_fn_source, "pub fn build"), "build entry")
+    assert_msg(!contains(document.build_fn_source, "pub const"), "build source contains only code")
+}
+
+@test("mod.kova rejects computed data and invalid declarations")
+fn test_manifest_rejection() {
+    reject("pub const mod_info = Mod {name: \"app\", version: version()}", "static data")
+    reject("pub const mod_info = Mod {name: \"a\" + \"b\"}", "expected ,")
+    reject("pub const mod_info = Mod {name: f\"{app}\"}", "static data")
+    reject("Workspace {members: discover()}", "static data")
+    reject("Workspace {members: [], exclude: [\"../outside\"]}", "invalid list entry")
+    reject("Workspace {members: [], only_host_build_deps: [\"src/tool\"]}", "invalid host build dependency")
+    reject("Workspace {members: [], deps: .{http: .workspace}}", "must be concrete")
+    reject("Mod {name: \"app\", deps: .{http: .{workspace: true, version: \"1.0.0\"}}}", "workspace reference")
+    reject("pub const secret = 42; Mod {name: \"app\"}", "declaration")
+    reject("Mod {name: \"app\"} fn build(b: Build) {}", "pub fn build")
+    reject("Mod {name: \"app\"} pub fn build(b: Build) {} pub fn build(b: Build) {}", "pub fn build")
+    reject("Mod {name: \"app\"} pub fn build(b: Build) { f(] }", "unbalanced build code")
+    reject("pub fn build(b: Build) {}", "manifest declaration")
+}
+
+@test("workspace inheritance merges typed options and keeps local paths rooted at the workspace")
+fn test_dependency_inheritance() {
+    let document = parse(
+        "Workspace {members: [], deps: .{base: .{package: \"library\", path: \"crates/lib\", " +
+        "options: .{flag: false, count: 2}}}} " +
+        "Mod {name: \"app\", deps: .{lib: .{workspace: true, package: \"base\", lazy: true, " +
+        "options: .{flag: true, mode: .fast}}}, build_deps: .{base: .workspace}, " +
+        "dev_deps: .{base: .{workspace: true, options: .{flag: \"wrong\"}}}}"
+    )
+    defer mod_kova_manifest_destroy(document)
+    let Some(package) = document.package else { assert_msg(false, "missing package"); return }
+    let Some(workspace) = document.workspace else { assert_msg(false, "missing workspace"); return }
+    let result = inherit_workspace_dependency(package.deps.index_get(0), workspace) catch error {
+        assert_msg(false, error)
+        return
+    }
+    defer manifest_dependency_destroy(result)
+    assert_eq(result.alias, "lib")
+    assert_eq(result.package, "library")
+    assert_eq(result.path, "crates/lib")
+    assert_msg(result.lazy && !result.workspace_alias.is_some(), "inherited dependency state")
+    assert_eq(result.options.len(), 3)
+    assert_eq(result.options.index_get(0).value, BuildOptionValue.Bool(true))
+    assert_eq(workspace.deps.index_get(0).options.index_get(0).value, BuildOptionValue.Bool(false))
+    match inherit_workspace_dependency(package.dev_deps.index_get(0), workspace) {
+        Ok(resolved) => {
+            manifest_dependency_destroy(resolved)
+            assert_msg(false, "workspace option kind conflict was accepted")
+        },
+        Err(error) => { assert_msg(contains(error, "type conflicts"), error) },
+    }
+}

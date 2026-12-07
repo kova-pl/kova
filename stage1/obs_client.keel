@@ -1,6 +1,9 @@
 package keelc_stage1
 
 import obs_agent_stream
+import obs_protocol.{RingReadCursor, RingReadState, advance_ring_read_cursor}
+import obs_protocol.{OBS_WIRE_HEADER_SIZE, OBS_WIRE_MAX_PAYLOAD, ObsStubFrameHeader,
+    decode_obs_stub_header, encode_obs_stub_header, obs_stub_frame_crc}
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.rand.{Csprng}
@@ -13,7 +16,7 @@ pub const OBS_DENIED: i64 = 3
 pub const OBS_EXPIRED: i64 = 4
 pub const OBS_BAD_REQUEST: i64 = 5
 pub const OBS_BREAKER_OPEN: i64 = 6
-pub const OBS_MAX_PAYLOAD: i64 = 65536
+pub const OBS_MAX_PAYLOAD: i64 = OBS_WIRE_MAX_PAYLOAD
 // rt_obs_stub.h: identity is three uint64_t fields. Buffers are owned by
 // the caller; the runtime borrows the pinned directory and all byte pointers.
 extern "C" fn keel_obs_uds_identify(directory: i32, name: String, identity: *mut u8) -> bool
@@ -34,14 +37,14 @@ pub fn obs_uds_identify(directory: i32, name: String) -> Option[Bytes] {
 }
 pub fn obs_uds_exchange(directory: i32, name: String, identity: Bytes, request: Bytes, timeout_ms: u32) -> Option[Bytes] {
     if directory < 0 || !obs_uds_name(name) || identity.len() != 24 || timeout_ms == 0 { return None }
-    let reply = Bytes.owned_with_capacity(32 + OBS_MAX_PAYLOAD) catch { return None }
+    let capacity = OBS_WIRE_HEADER_SIZE + OBS_MAX_PAYLOAD
+    let reply = Bytes.owned_with_capacity(capacity) catch { return None }
     let size = unsafe { keel_obs_uds_exchange(directory, name, identity.as_mut_ptr(), timeout_ms,
-        request.as_mut_ptr(), builtin.lossy_to[usize](request.len()), reply.as_mut_ptr(), builtin.lossy_to[usize](32 + OBS_MAX_PAYLOAD)) }
-    if size < 32 || size > builtin.lossy_to[usize](32 + OBS_MAX_PAYLOAD) { reply.destroy(); return None }
+        request.as_mut_ptr(), builtin.lossy_to[usize](request.len()), reply.as_mut_ptr(), builtin.lossy_to[usize](capacity)) }
+    if size < builtin.lossy_to[usize](OBS_WIRE_HEADER_SIZE) || size > builtin.lossy_to[usize](capacity) { reply.destroy(); return None }
     reply.set_len(builtin.lossy_to[i64](size)); return Some(reply)
 }
 pub struct ObsFrame { pub opcode: i64, pub flags: u32, pub request_id: u64, pub status: i64, pub payload: Bytes, }
-fn obs_codes(opcode: i64, status: i64) -> bool { return opcode >= 1 && opcode <= 7 && status >= 0 && status <= 6 }
 fn obs_read_le(bytes: Bytes, offset: i64, width: i64) -> u64 {
     let mut result: u64 = 0; let mut i = width
     while i > 0 {
@@ -59,40 +62,26 @@ fn obs_write_le(bytes: Bytes, offset: i64, width: i64, mut value: u64) -> bool {
     return true
 }
 pub fn obs_frame_crc(bytes: Bytes) -> u32 {
-    let mut crc: u32 = 4294967295; let mut i = 0
-    while i < bytes.len() {
-        if i < 28 || i >= 32 {
-            let Some(ch) = bytes.at(i) else { return 0 }
-            crc = crc ^ builtin.to[u32](ch)
-        }
-        let mut bit = 0
-        while bit < 8 {
-            crc = if (crc & 1) == 0 { crc >> 1 } else { (crc >> 1) ^ 3988292384 }; bit += 1
-        }
-        i += 1
-    }
-    return crc ^ 4294967295
+    return obs_stub_frame_crc(builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())), bytes.len())
 }
 
 // Returned frame/payload buffers are owned by the caller. The input is borrowed.
 pub fn obs_encode_frame(frame: ObsFrame) -> Option[Bytes] {
-    if !obs_codes(frame.opcode, frame.status) || frame.payload.len() > OBS_MAX_PAYLOAD { return None }
-    let out = Bytes.with_capacity(32 + frame.payload.len()) catch { return None }; out.set_len(32)
-    out.append_bytes(frame.payload) catch { out.destroy(); return None }; let _magic = obs_write_le(out, 0, 4, 1396854603)
-    let _version = obs_write_le(out, 4, 2, 1); let _opcode = obs_write_le(out, 6, 2, builtin.lossy_to[u64](frame.opcode))
-    let _size = obs_write_le(out, 8, 4, builtin.lossy_to[u64](frame.payload.len())); let _flags = obs_write_le(out, 12, 4, builtin.to[u64](frame.flags))
-    let _id = obs_write_le(out, 16, 8, frame.request_id); let _status = obs_write_le(out, 24, 4, builtin.lossy_to[u64](frame.status))
-    let _crc = obs_write_le(out, 28, 4, builtin.to[u64](obs_frame_crc(out)))
+    if frame.payload.len() > OBS_MAX_PAYLOAD { return None }
+    let out = Bytes.with_capacity(OBS_WIRE_HEADER_SIZE + frame.payload.len()) catch { return None }
+    out.set_len(OBS_WIRE_HEADER_SIZE)
+    out.append_bytes(frame.payload) catch { out.destroy(); return None }
+    let header = ObsStubFrameHeader { opcode: frame.opcode, flags: frame.flags, request_id: frame.request_id, status: frame.status }
+    let address = builtin.lossy_to[i64](builtin.addr(out.as_mut_ptr()))
+    if !encode_obs_stub_header(address, out.len(), header) { out.destroy(); return None }
     return Some(out)
 }
 pub fn obs_decode_frame(bytes: Bytes) -> Option[ObsFrame] {
-    if bytes.len() < 32 || obs_read_le(bytes, 0, 4) != 1396854603 || obs_read_le(bytes, 4, 2) != 1 { return None }
-    let opcode = builtin.lossy_to[i64](obs_read_le(bytes, 6, 2)); let status = builtin.lossy_to[i64](obs_read_le(bytes, 24, 4)); let size = obs_read_le(bytes, 8, 4)
-    if !obs_codes(opcode, status) || size > 65536 || builtin.lossy_to[u64](bytes.len()) != 32 + size ||
-        obs_read_le(bytes, 28, 4) != builtin.to[u64](obs_frame_crc(bytes)) { return None }
-    let payload = bytes.slice(32, bytes.len()) catch { return None }
-    return Some(ObsFrame { opcode: opcode, flags: builtin.truncate[u32](obs_read_le(bytes, 12, 4)),
-        request_id: obs_read_le(bytes, 16, 8), status: status, payload: payload })
+    let address = builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr()))
+    let Some(header) = decode_obs_stub_header(address, bytes.len()) else { return None }
+    let payload = bytes.slice(OBS_WIRE_HEADER_SIZE, bytes.len()) catch { return None }
+    return Some(ObsFrame { opcode: header.opcode, flags: header.flags,
+        request_id: header.request_id, status: header.status, payload: payload })
 }
 pub fn obs_status_name(status: i64) -> String {
     if status == OBS_OK { return "ok" }
@@ -658,32 +647,29 @@ fn obs_client_cached_slice(client: ObsClient, lease: u64, tag: u64) -> Option[Ob
     return None
 }
 struct ObsRingPage {
-    prefix: i64, count: i64, dropped: u64, oldest: u64, head: u64, state: u64,
+    prefix: i64, count: i64, dropped: u64, state: RingReadState, cursor: RingReadCursor,
 }
-const OBS_RING_MORE: u64 = 0
-const OBS_RING_DONE: u64 = 1
-const OBS_RING_BUDGET_EXHAUSTED: u64 = 2
 const OBS_RING_LIMIT: i64 = 16
 const OBS_RING_MAX_PAGES: i64 = 64
-fn obs_ring_page(payload: Bytes, windowed: bool, worker: u64, next: u64, high_water: u64, dropped: u64) -> Option[ObsRingPage] {
+fn obs_ring_page(payload: Bytes, windowed: bool, worker: u64, cursor: RingReadCursor) -> Option[ObsRingPage] {
     let prefix = if windowed { 28 } else { 8 }
     if payload.len() < prefix { return None }
     let count = builtin.lossy_to[i64](obs_read_le(payload, if windowed { 24 } else { 0 }, 4))
     if count > OBS_RING_LIMIT || payload.len() != prefix + count * 64 { return None }
-    let mut page = ObsRingPage { prefix: prefix, count: count, dropped: obs_read_le(payload, if windowed { 16 } else { 4 }, 4),
-        oldest: 0, head: 0, state: OBS_RING_DONE }
+    let dropped = obs_read_le(payload, if windowed { 16 } else { 4 }, 4)
+    let mut page = ObsRingPage { prefix: prefix, count: count, dropped: dropped, state: RingReadState.Done, cursor: cursor }
     if windowed {
-        page.oldest = obs_read_le(payload, 0, 8)
-        page.head = obs_read_le(payload, 8, 8)
-        page.state = obs_read_le(payload, 20, 4)
-        if page.oldest < next || page.head < high_water || page.head < page.oldest ||
-            page.dropped < dropped || page.state > OBS_RING_BUDGET_EXHAUSTED { return None }
-        let available = page.head - page.oldest
-        let returned = builtin.lossy_to[u64](count)
-        if returned > available ||
-            (page.state == OBS_RING_MORE && (returned == 0 || returned == available)) ||
-            (page.state == OBS_RING_DONE && returned != available) ||
-            (page.state == OBS_RING_BUDGET_EXHAUSTED && returned != 0 && returned == available) { return None }
+        page.state = match obs_read_le(payload, 20, 4) {
+            0 => RingReadState.More,
+            1 => RingReadState.Done,
+            2 => RingReadState.BudgetExhausted,
+            _ => { return None },
+        }
+        let Some(updated) = advance_ring_read_cursor(cursor, obs_read_le(payload, 0, 8), obs_read_le(payload, 8, 8),
+            dropped, builtin.lossy_to[u64](count), page.state) else { return None }
+        page.cursor = updated
+    } else if dropped > cursor.dropped {
+        page.cursor.dropped = dropped
     }
     for i in 0..count { if obs_read_event(payload, prefix + i * 64).worker != worker { return None } }
     return Some(page)
@@ -710,9 +696,7 @@ fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64
     while worker < workers && pages < OBS_RING_MAX_PAGES && !failed {
         let _worker = obs_write_le(args, 72, 4, worker)
         let legacy = args.slice(0, 80) catch { failed = true; break }
-        let mut dropped: u64 = 0
-        let mut next: u64 = 0
-        let mut high_water: u64 = 0
+        let mut cursor = RingReadCursor { next_seq: 0, head: 0, dropped: 0, has_gap: false }
         while pages < OBS_RING_MAX_PAGES {
             pages += 1
             let Some(initial) = obs_client_call(client, 7, if windowed { args } else { legacy }) else { failed = true; break }
@@ -731,21 +715,18 @@ fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64
                 e.event_history_missing = true; payload.destroy(); break
             }
             if windowed && reply.status != OBS_OK { payload.destroy(); failed = true; break }
-            let Some(page) = obs_ring_page(payload, windowed, worker, next, high_water, dropped) else {
+            let Some(page) = obs_ring_page(payload, windowed, worker, cursor) else {
                 payload.destroy(); failed = true; break
             }
             for i in 0..page.count { e.events.push(obs_read_event(payload, page.prefix + i * 64)) }
             payload.destroy()
-            if page.dropped > dropped { dropped = page.dropped }
+            cursor = page.cursor
             accepted = true
             if windowed {
-                e.ring_gap = e.ring_gap || page.oldest > next
-                next = page.oldest + builtin.lossy_to[u64](page.count)
-                high_water = page.head
-                if page.state == OBS_RING_BUDGET_EXHAUSTED || (page.state == OBS_RING_MORE && pages == OBS_RING_MAX_PAGES) {
+                if page.state == RingReadState.BudgetExhausted || (page.state == RingReadState.More && pages == OBS_RING_MAX_PAGES) {
                     e.event_history_missing = true
                 }
-                if page.state != OBS_RING_MORE { break }
+                if page.state != RingReadState.More { break }
             } else if reply.status == OBS_OK || page.count == 0 {
                 if reply.status == OBS_PARTIAL && page.dropped == 0 { e.event_history_missing = true }
                 break
@@ -754,7 +735,8 @@ fn obs_client_ring_slice(client: ObsClient, lease: u64, tag: u64, error: Vec[i64
             }
         }
         legacy.destroy()
-        e.dropped += dropped
+        e.dropped += cursor.dropped
+        e.ring_gap = e.ring_gap || cursor.has_gap
         worker += 1
     }
     if failed && !accepted { obs_evidence_destroy(e); return None }

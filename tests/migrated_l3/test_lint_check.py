@@ -184,7 +184,10 @@ class LintCheckMigrationTests(unittest.TestCase):
                     self.assertNotIn('E0901', diagnostics, f'compiler std.{package} must retain layout exemptions')
                     self.assertNotIn('E0906', diagnostics, f'compiler std.{package} must retain layout exemptions')
                     self.assertEqual(result.returncode, 0, f'std.{package} must resolve: {diagnostics}')
+        installed_std = self.fixture / 'install/std'
+        shutil.copytree(ROOT / 'std', installed_std)
         verify(self.env(KEEL_STD_DIR=''), relocated)
+        shutil.rmtree(installed_std)
         configured = self.fixture / 'configured-std'
         shutil.copytree(ROOT / 'std', configured)
         self.write('configured-std/root_probe.keel', 'package std.root_probe\npub struct ConfiguredLayout { bytes: []u8 }\npub fn value() -> i64 { return 42 }\n')

@@ -3,8 +3,6 @@
 #include "keel/runtime/rt_types.h"
 #include "keel/runtime/rt_wasm.h"
 
-#include <float.h>
-
 #define WASI_IMPORT(module, name) __attribute__((import_module(module), import_name(name)))
 
 WASI_IMPORT("wasi:clocks/monotonic-clock@0.2.0", "now")
@@ -78,6 +76,11 @@ static void wipe_bytes(void* bytes, size_t count) {
     while (count--) *p++ = 0;
 }
 
+static void wipe_and_free(void* bytes, size_t count) {
+    wipe_bytes(bytes, count);
+    free(bytes);
+}
+
 /* The buffer entry point shares its status ABI with native rt_os_crypto.h. */
 enum { KEEL_CRYPTO_INVALID = -1, KEEL_CRYPTO_SYSTEM = -2 };
 
@@ -101,12 +104,8 @@ int32_t keel_crypto_random_buffer(int64_t out) {
         void* result = (void*)(uintptr_t)random.address;
         const bool complete = result && random.length == chunk;
         if (complete) memcpy(bytes + offset, result, chunk);
-        if (result && result != scratch && random.length) {
-            wipe_bytes(result, random.length);
-            free(result);
-        }
-        wipe_bytes(scratch, chunk);
-        free(scratch);
+        if (result && result != scratch && random.length) wipe_and_free(result, random.length);
+        wipe_and_free(scratch, chunk);
         if (!complete) goto failed;
         offset += chunk;
     }
@@ -179,10 +178,7 @@ const char* keel_json_format_f64(double value, int64_t address);
 
 void keel_print_f64(double value) {
     char buffer[32];
-    if (value != value) keel_println("nan");
-    else if (value > DBL_MAX) keel_println("inf");
-    else if (value < -DBL_MAX) keel_println("-inf");
-    else keel_println(keel_json_format_f64(value, (int64_t)(uintptr_t)buffer));
+    keel_println(keel_json_format_f64(value, (int64_t)(uintptr_t)buffer));
 }
 
 /* The minimal WASIp2 runtime archive is built from this translation unit.

@@ -1,0 +1,243 @@
+package main
+
+import std.json.{JsonProject, JsonProjectErr, JsonProjectOwned, JsonSliceCursor,
+                 json_field, project_slice, project_slice_with, project_slice_with_scratch, slice_eq_str}
+
+@pure
+extern "C" fn keel_rt_audit_alloc_total() -> u64
+
+struct ScalarQuota {
+    qps: u32,
+    active: bool,
+}
+
+impl JsonProjectOwned for ScalarQuota {
+    @no_alloc
+    @no_suspend
+    pub fn project_slice(input: []u8) -> Result[ScalarQuota, JsonProjectErr] {
+        let mut cursor = JsonSliceCursor { input: input }
+        try cursor.expect_object_start()
+        let mut qps: Option[u32] = None
+        let mut active: Option[bool] = None
+        while true {
+            let Some(key) = try cursor.next_object_key_slice() else { break }
+            if slice_eq_str(key, "qps") {
+                if qps.is_some() { return Err(JsonProjectErr.DuplicateField) }
+                let value = try cursor.read_u32()
+                if value < 1 || value > 100000 { return Err(JsonProjectErr.ValidationFailed) }
+                qps = Some(value)
+            } else if slice_eq_str(key, "active") {
+                if active.is_some() { return Err(JsonProjectErr.DuplicateField) }
+                active = Some(try cursor.read_bool())
+            } else {
+                try cursor.skip_value()
+            }
+        }
+        try cursor.expect_eof()
+        let Some(qps_value) = qps else { return Err(JsonProjectErr.MissingField) }
+        let Some(active_value) = active else { return Err(JsonProjectErr.MissingField) }
+        return Ok(ScalarQuota { qps: qps_value, active: active_value })
+    }
+}
+
+fn with_json_input(text: String, visit: fn([]u8) -> void) -> void {
+    let buffer: []mut u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    assert(text.len <= buffer.len)
+    let mut i = 0
+    while i < text.len {
+        buffer[i] = text[i]
+        i += 1
+    }
+    let [..bytes] = buffer[0..i]
+    visit(bytes)
+}
+
+@test("owned scalar JSON projection skips nested values")
+fn json_owned_projection() -> void {
+    with_json_input("{\"noise\":[1,true,{\"deep\":[null,false,3.14]}],\"qps\":5000,\"active\":true}", |bytes: []u8| -> void {
+        let before = unsafe { keel_rt_audit_alloc_total() }
+        let result = project_slice[ScalarQuota](bytes)
+        let after = unsafe { keel_rt_audit_alloc_total() }
+        assert_eq(after, before)
+        match result {
+            Ok(quota) => {
+                assert_eq(quota.qps as i64, 5000)
+                assert(quota.active)
+            },
+            Err(_) => assert(false),
+        }
+    })
+}
+
+@view
+struct RouteMeta {
+    @json_field(path: Some("route.dir"))
+    direction: []u8,
+    @json_field(path: Some("route.ttl"))
+    ttl: u8,
+    @json_field(rename: Some("trace_id"))
+    trace: Option[[]u8],
+}
+
+impl JsonProject for RouteMeta {
+    @no_alloc
+    @no_suspend
+    @effects_of(visit)
+    pub fn with_projected_slice[R](input: []u8, visit: fn(RouteMeta) -> R) -> Result[R, JsonProjectErr] {
+        return read_route[R](input, None, visit)
+    }
+
+    @no_alloc
+    @no_suspend
+    @effects_of(visit)
+    pub fn with_projected_slice_scratch[R](input: []u8, scratch: []mut u8, visit: fn(RouteMeta) -> R) -> Result[R, JsonProjectErr] {
+        return read_route[R](input, Some(scratch), visit)
+    }
+}
+
+@no_alloc
+@no_suspend
+@effects_of(visit)
+fn read_route[R](input: []u8, scratch: Option[[]mut u8], visit: fn(RouteMeta) -> R) -> Result[R, JsonProjectErr] {
+    let mut cursor = JsonSliceCursor { input: input }
+    let mut direction: Option[[]u8] = None
+    let mut ttl: Option[u8] = None
+    let mut trace: Option[[]u8] = None
+    let mut seen_trace = false
+    try cursor.expect_object_start()
+    while true {
+        let key = if let Some(buffer) = scratch { try cursor.next_object_key_into_scratch(buffer) }
+            else { try cursor.next_object_key_slice() }
+        let Some(field) = key else { break }
+        if slice_eq_str(field, "route") {
+            try cursor.expect_object_start()
+            while true {
+                let key = if let Some(buffer) = scratch { try cursor.next_object_key_into_scratch(buffer) }
+                    else { try cursor.next_object_key_slice() }
+                let Some(field) = key else { break }
+                if slice_eq_str(field, "dir") {
+                    if direction.is_some() { return Err(JsonProjectErr.DuplicateField) }
+                    direction = Some(if let Some(buffer) = scratch { try cursor.read_slice_into_scratch(buffer) }
+                        else { try cursor.read_slice_unescaped() })
+                } else if slice_eq_str(field, "ttl") {
+                    if ttl.is_some() { return Err(JsonProjectErr.DuplicateField) }
+                    let value = try cursor.read_u8()
+                    if value == 0 { return Err(JsonProjectErr.ValidationFailed) }
+                    ttl = Some(value)
+                } else {
+                    try cursor.skip_value()
+                }
+            }
+        } else if slice_eq_str(field, "trace_id") {
+            if seen_trace { return Err(JsonProjectErr.DuplicateField) }
+            seen_trace = true
+            if !(try cursor.consume_if_null()) {
+                trace = Some(if let Some(buffer) = scratch { try cursor.read_slice_into_scratch(buffer) }
+                    else { try cursor.read_slice_unescaped() })
+            }
+        } else {
+            try cursor.skip_value()
+        }
+    }
+    try cursor.expect_eof()
+    let Some(dir) = direction else { return Err(JsonProjectErr.MissingField) }
+    let Some(hops) = ttl else { return Err(JsonProjectErr.MissingField) }
+    return Ok(visit(RouteMeta { direction: dir, ttl: hops, trace: trace }))
+}
+
+@test("scoped projection reads nested fields and decodes escaped keys and values into scratch")
+fn json_scratch_projection() -> void {
+    with_json_input("{\"route\":{\"d\\u0069r\":\"in\\ngress\",\"ttl\":12},\"trace_id\":\"a\\u002db\\uD83D\\uDE00\"}", |bytes: []u8| -> void {
+        match project_slice_with[RouteMeta, bool](bytes, |_: RouteMeta| -> bool { false }) {
+            Err(JsonProjectErr.EscapedStringRequiresScratch) => {},
+            _ => assert(false),
+        }
+        let scratch: []mut u8 = [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ]
+        let before = unsafe { keel_rt_audit_alloc_total() }
+        let result = project_slice_with_scratch[RouteMeta, bool](bytes, scratch, |route: RouteMeta| -> bool {
+            let Some(trace) = route.trace else { return false }
+            return route.ttl == 12 && slice_eq_str(route.direction, "in\ngress") && slice_eq_str(trace, "a-b😀")
+        })
+        let after = unsafe { keel_rt_audit_alloc_total() }
+        assert_eq(after, before)
+        match result {
+            Ok(decoded) => assert(decoded),
+            Err(_) => assert(false),
+        }
+        match project_slice_with_scratch[RouteMeta, bool](bytes, scratch[0..2], |_: RouteMeta| -> bool { false }) {
+            Err(JsonProjectErr.EscapedStringRequiresScratch) => {},
+            _ => assert(false),
+        }
+    })
+}
+
+@test("projection rejects missing, duplicate, invalid and trailing data")
+fn json_projection_errors() -> void {
+    let cases: []String = [
+        "{\"active\":true}",
+        "{\"qps\":1,\"qps\":2,\"active\":true}",
+        "{\"qps\":0,\"active\":true}",
+        "{\"qps\":1,\"active\":true} []",
+        "{\"qps\":1,\"active\":true,\"noise\":[1,]}",
+    ]
+    let errors: []JsonProjectErr = [
+        JsonProjectErr.MissingField,
+        JsonProjectErr.DuplicateField,
+        JsonProjectErr.ValidationFailed,
+        JsonProjectErr.TrailingGarbage,
+        JsonProjectErr.InvalidSyntax,
+    ]
+    let mut i = 0
+    while i < cases.len {
+        let expected = errors[i]
+        with_json_input(cases[i], |bytes: []u8| -> void {
+            match project_slice[ScalarQuota](bytes) {
+                Err(error) => assert(error == expected),
+                Ok(_) => assert(false),
+            }
+        })
+        i += 1
+    }
+
+    with_json_input("{\"route\":{\"dir\":\"ingress\",\"ttl\":64},\"trace_id\":null}", |bytes: []u8| -> void {
+        let result = project_slice_with[RouteMeta, bool](bytes, |route: RouteMeta| -> bool {
+            return route.ttl == 64 && slice_eq_str(route.direction, "ingress") && route.trace.is_none()
+        })
+        match result {
+            Ok(projected) => assert(projected),
+            Err(_) => assert(false),
+        }
+    })
+}
+
+@test("JSON cursor enforces the 64-level nesting limit")
+fn json_projection_depth() -> void {
+    let mut raw: [130]u8 = [0; 130]
+    let mut i = 0
+    while i < 65 {
+        raw[i] = 91
+        raw[129 - i] = 93
+        i += 1
+    }
+    let mut within = JsonSliceCursor { input: raw[1..129] }
+    assert(within.skip_value().is_ok())
+    assert(within.expect_eof().is_ok())
+
+    let mut excessive = JsonSliceCursor { input: raw[0..130] }
+    match excessive.skip_value() {
+        Err(JsonProjectErr.MaxDepthExceeded) => {},
+        _ => assert(false),
+    }
+}

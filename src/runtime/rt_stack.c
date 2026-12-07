@@ -566,11 +566,11 @@ static void slab_pool_destroy(keel_coro_slab_pool_t* pool) {
     free(pool);
 }
 
-static bool slab_discard(void* base) {
+static bool discard_stack_pages(void* base, size_t bytes) {
 #ifdef MADV_FREE
-    if (madvise(base, KEEL_CORO_SLAB_SIZE, MADV_FREE) == 0) return true;
+    if (madvise(base, bytes, MADV_FREE) == 0) return true;
 #endif
-    return madvise(base, KEEL_CORO_SLAB_SIZE, MADV_DONTNEED) == 0;
+    return madvise(base, bytes, MADV_DONTNEED) == 0;
 }
 
 static size_t slab_pool_reclaim(keel_coro_slab_pool_t* pool) {
@@ -579,7 +579,7 @@ static size_t slab_pool_reclaim(keel_coro_slab_pool_t* pool) {
         keel_slab_shard_t* shard = &pool->shards[i];
         keel_os_mutex_lock(&shard->gate);
         for (keel_stack_slab_t* slab = shard->available; slab; slab = slab->next_available) {
-            if (!slab->live && !slab->reclaimed && slab_discard(slab->base)) {
+            if (!slab->live && !slab->reclaimed && discard_stack_pages(slab->base, KEEL_CORO_SLAB_SIZE)) {
                 slab->reclaimed = true;
                 ++shard->reclaimed;
                 ++count;
@@ -599,7 +599,7 @@ static keel_coro_slab_stats_t slab_pool_stats(keel_coro_slab_pool_t* pool, uint6
         stats.active_stacks += shard->live;
         stats.idle_slabs += shard->idle;
         stats.reclaimed_slabs += shard->reclaimed;
-        *reused += shard->reused;
+        if (reused) *reused += shard->reused;
     }
     for (size_t i = SLAB_SHARDS; i-- > 0;) keel_os_mutex_unlock(&pool->shards[i].gate);
     stats.vma_count = stats.slab_count;
@@ -625,7 +625,8 @@ _Static_assert(offsetof(keel_coro_ctx_t, r15) == 48, "SysV context layout");
 
 __attribute__((noinline, naked))
 static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
-                            keel_coro_ctx_t* to __attribute__((unused))) {
+                            keel_coro_ctx_t* to __attribute__((unused)),
+                            void (*entry)(void) __attribute__((unused))) {
     __asm__ volatile(
         "movq %rsp, 0(%rdi)\n\t"
         "movq %rbx, 8(%rdi)\n\t"
@@ -641,6 +642,13 @@ static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
         "movq 32(%rsi), %r13\n\t"
         "movq 40(%rsi), %r14\n\t"
         "movq 48(%rsi), %r15\n\t"
+        /* A saved RSP points at the switch call's return address (8 mod
+         * 16). A new stack starts at its aligned, untouched top. */
+        "testb $8, %spl\n\t"
+        "jnz 1f\n\t"
+        "pushq $0\n\t"
+        "jmpq *%rdx\n\t"
+        "1:\n\t"
         "ret\n\t");
 }
 
@@ -684,39 +692,63 @@ static void keel_ctx_switch(keel_coro_ctx_t* from __attribute__((unused)),
 #endif
 #endif
 
+#if !defined(_WIN32)
+enum { GUARDED_STACK_BATCH = 8 };
+
+static keel_stack_t* stack_create_guarded(size_t count) {
+    long page_size = sysconf(_SC_PAGESIZE);
+    if (page_size <= 0 || (uint64_t)page_size > (SIZE_MAX - KEEL_CORO_STACK_SIZE) / 2) return NULL;
+    size_t guard = (size_t)page_size;
+    size_t usable = ((KEEL_CORO_STACK_SIZE + guard - 1) / guard) * guard;
+    size_t stride = usable + guard;
+    if (stride > SIZE_MAX / count) return NULL;
+    size_t bytes = stride * count;
+    char* base = mmap(NULL, bytes, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return NULL;
+
+    /* Every slot starts inaccessible. Enable each usable range separately
+     * so even neighboring stacks have an OS-enforced guard between them. */
+    keel_stack_t* head = NULL;
+    for (size_t i = 0; i < count; ++i) {
+        char* slot = base + i * stride;
+        if (mprotect(slot + guard, usable, PROT_READ | PROT_WRITE)) goto fail;
+        keel_stack_t* stack = calloc(1, sizeof(*stack));
+        if (!stack) goto fail;
+        stack->base = slot;
+        stack->bytes = stride;
+        stack->guard = guard;
+        stack->next = head;
+        head = stack;
+    }
+    return head;
+
+fail:
+    while (head) {
+        keel_stack_t* stack = head;
+        head = stack->next;
+        free(stack);
+    }
+    if (munmap(base, bytes)) abort();
+    return NULL;
+}
+#endif
+
 static keel_stack_t* stack_create(void) {
+#if defined(_WIN32)
     keel_stack_t* stack = calloc(1, sizeof(*stack));
     if (!stack) return NULL;
-#if defined(_WIN32)
     stack->bytes = KEEL_CORO_STACK_SIZE;
-    /* The OS owns the guard and grows the committed portion on demand. */
-    stack->base = CreateFiberEx(0, stack->bytes, FIBER_FLAG_FLOAT_SWITCH, fiber_entry, NULL);
+    /* Start with a page of commit. The OS owns the growth guard and
+     * rounds the commit up to the system page size. */
+    stack->base = CreateFiberEx(4096, stack->bytes, FIBER_FLAG_FLOAT_SWITCH, fiber_entry, NULL);
     if (!stack->base) {
         free(stack);
         return NULL;
     }
-#else
-    long page_size = sysconf(_SC_PAGESIZE);
-    if (page_size <= 0 || (uint64_t)page_size > (SIZE_MAX - KEEL_CORO_STACK_SIZE) / 2) {
-        free(stack);
-        return NULL;
-    }
-    stack->guard = (size_t)page_size;
-    size_t usable = ((KEEL_CORO_STACK_SIZE + stack->guard - 1) / stack->guard) * stack->guard;
-    stack->bytes = usable + stack->guard;
-    stack->base = mmap(NULL, stack->bytes, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (stack->base == MAP_FAILED) {
-        free(stack);
-        return NULL;
-    }
-    if (mprotect(stack->base, stack->guard, PROT_NONE)) {
-        munmap(stack->base, stack->bytes);
-        free(stack);
-        return NULL;
-    }
-#endif
     return stack;
+#else
+    return stack_create_guarded(1);
+#endif
 }
 
 static void stack_destroy(keel_stack_t* stack) {
@@ -730,12 +762,7 @@ static void stack_destroy(keel_stack_t* stack) {
 
 static void stack_reclaim(keel_stack_t* stack) {
 #if !defined(_WIN32)
-    void* usable = (char*)stack->base + stack->guard;
-    size_t bytes = stack->bytes - stack->guard;
-#ifdef MADV_FREE
-    if (madvise(usable, bytes, MADV_FREE) == 0) return;
-#endif
-    (void)madvise(usable, bytes, MADV_DONTNEED);
+    (void)discard_stack_pages(keel_stack_usable_low(stack), stack->bytes - stack->guard);
 #else
     (void)stack; /* Fibers own their stack memory. Eviction uses DeleteFiber. */
 #endif
@@ -779,12 +806,7 @@ size_t keel_stack_reclaim_below_sp(keel_stack_t* stack, void* current_sp) {
     uintptr_t reclaim_end = (sp - redzone) & ~(uintptr_t)(stack->guard - 1);
     size_t bytes = (size_t)(reclaim_end - low);
     size_t pages = bytes / stack->guard;
-    if (!pages) return 0;
-#ifdef MADV_FREE
-    if (madvise((void*)low, bytes, MADV_FREE) == 0) return pages;
-#endif
-    if (madvise((void*)low, bytes, MADV_DONTNEED) == 0) return pages;
-    return 0;
+    return pages && discard_stack_pages((void*)low, bytes) ? pages : 0;
 #endif
 }
 
@@ -903,8 +925,7 @@ keel_stack_stats_t keel_stack_pool_stats(keel_stack_pool_t* pool) {
 
 keel_coro_slab_stats_t keel_stack_pool_slab_stats(keel_stack_pool_t* pool) {
 #if !defined(_WIN32)
-    uint64_t reused = 0;
-    if (pool && pool->slab) return slab_pool_stats(pool->slab, &reused);
+    if (pool && pool->slab) return slab_pool_stats(pool->slab, NULL);
 #else
     (void)pool;
 #endif
@@ -918,11 +939,25 @@ keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool) {
 #endif
     keel_os_mutex_lock(&pool->gate);
     keel_stack_t* stack = pool->head;
+#if !defined(_WIN32)
+    /* Wait for a burst before reserving extra stacks. Unused slots count
+     * against the same idle limit as returned stacks. Each can be unmapped
+     * independently if the pool is full when a task returns it. */
+    if (!stack && pool->capacity >= GUARDED_STACK_BATCH &&
+        pool->stats.live_stacks >= pool->capacity) {
+        stack = stack_create_guarded(GUARDED_STACK_BATCH);
+        if (stack) {
+            pool->cached = GUARDED_STACK_BATCH;
+            pool->stats.total_allocated += GUARDED_STACK_BATCH;
+        }
+    }
+#endif
     if (stack) {
         pool->head = stack->next;
         --pool->cached;
         pool->stats.cached_stacks = pool->cached;
-        ++pool->stats.pool_reused;
+        pool->stats.pool_reused += stack->used;
+        stack->used = true;
         ++pool->stats.live_stacks;
         keel_os_mutex_unlock(&pool->gate);
         return stack;
@@ -931,6 +966,7 @@ keel_stack_t* keel_stack_acquire(keel_stack_pool_t* pool) {
 
     stack = stack_create();
     if (stack) {
+        stack->used = true;
         keel_os_mutex_lock(&pool->gate);
         ++pool->stats.total_allocated;
         ++pool->stats.live_stacks;
@@ -948,26 +984,11 @@ bool keel_stack_can_cache_locally(const keel_stack_pool_t* pool) {
 #endif
 }
 
-void keel_stack_release_uncached(keel_stack_pool_t* pool, keel_stack_t* stack) {
+static void stack_release_regular(keel_stack_pool_t* pool, keel_stack_t* stack, bool cache) {
     if (pool) {
         keel_os_mutex_lock(&pool->gate);
         --pool->stats.live_stacks;
-        keel_os_mutex_unlock(&pool->gate);
-    }
-    stack_destroy(stack);
-}
-
-void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack) {
-#if !defined(_WIN32)
-    if (stack->slab) {
-        slab_release(stack);
-        return;
-    }
-#endif
-    if (pool) {
-        keel_os_mutex_lock(&pool->gate);
-        --pool->stats.live_stacks;
-        if (pool->cached < pool->capacity) {
+        if (cache && pool->cached < pool->capacity) {
             if (pool->cached >= pool->reclaim_watermark) stack_reclaim(stack);
             stack->next = pool->head;
             pool->head = stack;
@@ -979,6 +1000,20 @@ void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack) {
         keel_os_mutex_unlock(&pool->gate);
     }
     stack_destroy(stack);
+}
+
+void keel_stack_release_uncached(keel_stack_pool_t* pool, keel_stack_t* stack) {
+    stack_release_regular(pool, stack, false);
+}
+
+void keel_stack_release(keel_stack_pool_t* pool, keel_stack_t* stack) {
+#if !defined(_WIN32)
+    if (stack->slab) {
+        slab_release(stack);
+        return;
+    }
+#endif
+    stack_release_regular(pool, stack, true);
 }
 
 #if !defined(_WIN32)
@@ -1023,10 +1058,6 @@ void keel_stack_prepare(keel_stack_t* stack, keel_machine_ctx_t* ctx) {
 #else
     uintptr_t top = ((uintptr_t)stack->base + stack->bytes) & ~(uintptr_t)15;
 #if defined(__x86_64__)
-    /* ret pops the entry address, leaving rsp % 16 == 8 at C entry. */
-    top -= 2 * sizeof(uintptr_t);
-    ((void (**)(void))top)[0] = stack_entry;
-    ((uintptr_t*)top)[1] = 0;
     ctx->coro.ctx.rsp = (void*)top;
 #else
     ctx->coro.ctx.sp = (void*)top;
@@ -1126,7 +1157,11 @@ void keel_stack_switch(keel_machine_ctx_t* from, keel_machine_ctx_t* to, bool ex
     /* Slab stacks have equal mapping and usable bases, with no guard page. */
     uintptr_t guard = to->coro.stack_base != to->stack_bottom ? (uintptr_t)to->coro.stack_base : 0;
     atomic_store_explicit(&guard_carrier->guard, guard, memory_order_relaxed);
+#if defined(__x86_64__)
+    keel_ctx_switch(&from->coro.ctx, &to->coro.ctx, stack_entry);
+#else
     keel_ctx_switch(&from->coro.ctx, &to->coro.ctx);
+#endif
     keel_stack_first_entry(from);
 #endif
 }

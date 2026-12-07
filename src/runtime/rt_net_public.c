@@ -18,10 +18,12 @@
 
 #if defined(_WIN32)
 #include <ws2tcpip.h>
+#define EGRESS_INET_PTON InetPtonA
 #else
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <netinet/tcp.h>
+#define EGRESS_INET_PTON inet_pton
 #endif
 
 enum { EGRESS_DNS_CAPACITY = 254 };
@@ -47,13 +49,8 @@ typedef struct keel_net_egress_rule {
 } egress_rule_t;
 
 static bool egress_parse_address(const char* text, egress_address_t* address) {
-#if defined(_WIN32)
-    if (InetPtonA(AF_INET, text, address->bytes) == 1) address->family = AF_INET;
-    else if (InetPtonA(AF_INET6, text, address->bytes) == 1) address->family = AF_INET6;
-#else
-    if (inet_pton(AF_INET, text, address->bytes) == 1) address->family = AF_INET;
-    else if (inet_pton(AF_INET6, text, address->bytes) == 1) address->family = AF_INET6;
-#endif
+    if (EGRESS_INET_PTON(AF_INET, text, address->bytes) == 1) address->family = AF_INET;
+    else if (EGRESS_INET_PTON(AF_INET6, text, address->bytes) == 1) address->family = AF_INET6;
     else return false;
     return true;
 }
@@ -527,18 +524,6 @@ int64_t keel_net_local_port(int64_t fd) {
     return -1;
 }
 
-static int64_t send_datagram(keel_socket_t fd, const struct addrinfo* address, const char* data, int length) {
-    for (;;) {
-        if (keel_cancel_is_canceled(keel_cancel_current())) return -1;
-        int64_t count = sendto(fd, data, length, KEEL_SEND_FLAGS, address->ai_addr,
-                               (keel_socklen_t)address->ai_addrlen);
-        if (count >= 0) return count;
-        int error = socket_error();
-        if (socket_interrupted(error)) continue;
-        if (!socket_would_block(error) || !socket_wait(fd, KEEL_REACTOR_WRITE)) return -1;
-    }
-}
-
 int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
                               const char* data, int64_t length) {
     if (port <= 0 || !data || length < 0 || length > UINT16_MAX ||
@@ -550,7 +535,8 @@ int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
     int64_t count = -1;
     for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
         if (addr->ai_family != local.ss_family || !egress_check(host, port, addr, false)) continue;
-        count = send_datagram((keel_socket_t)fd, addr, data, (int)length);
+        count = socket_send_once((keel_socket_t)fd, data, (int)length, addr->ai_addr,
+                                 (keel_socklen_t)addr->ai_addrlen, true);
         if (count >= 0) break;
     }
     freeaddrinfo(addresses);
@@ -559,19 +545,11 @@ int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
 
 int64_t keel_net_send_buffer(int64_t fd, int64_t buffer) {
     if (fd < 0 || !buffer) return -1;
-    const char* data = keel_bytes_data(buffer);
     int64_t length = keel_bytes_len(buffer);
     if (!length) return 0;
     int count = length > INT_MAX ? INT_MAX : (int)length;
-    for (;;) {
-        if (keel_cancel_is_canceled(keel_cancel_current())) return -1;
-        int64_t result = send((keel_socket_t)fd, data, count, KEEL_SEND_FLAGS);
-        if (result > 0) return result;
-        if (result == 0) return -1;
-        int error = socket_error();
-        if (socket_interrupted(error)) continue;
-        if (!socket_would_block(error) || !socket_wait((keel_socket_t)fd, KEEL_REACTOR_WRITE)) return -1;
-    }
+    int64_t result = socket_send_once((keel_socket_t)fd, keel_bytes_data(buffer), count, NULL, 0, true);
+    return result > 0 ? result : -1;
 }
 
 int64_t keel_net_recv_buffer(int64_t fd, int64_t buffer) {

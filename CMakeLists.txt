@@ -10,6 +10,11 @@ option(KOVA_STATIC_TOOLCHAIN
     OFF)
 set(KOVA_MUSL_SYSROOT "" CACHE PATH
     "Path to the musl sysroot prefix used when KOVA_STATIC_TOOLCHAIN=ON on Linux")
+set(KOVA_PREBUILT_COMPILER "" CACHE FILEPATH "Optional prebuilt Stage-1 Kova compiler")
+set(KEEL_PREBUILT_LLVM_BRIDGE "" CACHE FILEPATH
+    "Optional host bridge archive for a C-only bootstrap build")
+include(cmake/kova_cache.cmake)
+
 if(KOVA_STATIC_TOOLCHAIN)
     if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
         set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS deployment target" FORCE)
@@ -20,15 +25,13 @@ if(KOVA_STATIC_TOOLCHAIN)
     if(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux" AND NOT KOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC)
         set(KOVA_BOOTSTRAP "")
         set(KOVA_PREBUILT_COMPILER "")
+        set(KEEL_PREBUILT_STAGE1_COMPILER "")
         set(KEEL_BOOTSTRAP_FROM_SEED ON CACHE BOOL
             "Bootstrap Stage-1 from bootstrap/stage1_seed.bc via the LLVM bridge" FORCE)
     endif()
 endif()
 
-set(KOVA_PREBUILT_COMPILER "" CACHE FILEPATH "Optional prebuilt Stage-1 Kova compiler")
-set(KEEL_PREBUILT_LLVM_BRIDGE "" CACHE FILEPATH
-    "Optional host bridge archive for a C-only bootstrap build")
-if(KOVA_PREBUILT_COMPILER)
+if(KOVA_PREBUILT_COMPILER AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     if(KOVA_BOOTSTRAP AND NOT KOVA_BOOTSTRAP STREQUAL KOVA_PREBUILT_COMPILER)
         message(FATAL_ERROR "KOVA_PREBUILT_COMPILER and KOVA_BOOTSTRAP select different compilers")
     endif()
@@ -42,13 +45,16 @@ if(KOVA_PREBUILT_COMPILER)
     endif()
 endif()
 
-if(KEEL_BOOTSTRAP_BACKEND_RSP)
+if(KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+    set(_keel_compiler_only ON)
     project(keelc VERSION 0.2.0 LANGUAGES NONE)
-elseif(KEEL_PREBUILT_LLVM_BRIDGE)
+elseif(KEEL_PREBUILT_LLVM_BRIDGE AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     project(keelc VERSION 0.2.0 LANGUAGES C)
 else()
     project(keelc VERSION 0.2.0 LANGUAGES C CXX)
 endif()
+
+keel_enable_compiler_cache()
 
 option(KEEL_BOOTSTRAP_FROM_SEED
     "Bootstrap Stage-1 from bootstrap/stage1_seed.bc via the LLVM bridge"
@@ -89,7 +95,7 @@ if(_keel_llvm_targets_help STREQUAL "Release LLVM target families")
     unset(_keel_llvm_targets_help)
 endif()
 
-if(NOT KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_PREBUILT_LLVM_BRIDGE
+if(NOT _keel_compiler_only AND NOT KEEL_PREBUILT_LLVM_BRIDGE
    AND KEEL_LLVM_RELEASE AND CMAKE_BUILD_TYPE STREQUAL "Release")
     get_property(_keel_llvm_targets_type CACHE KEEL_LLVM_TARGETS PROPERTY TYPE)
     set(_keel_llvm_targets_value "$CACHE{KEEL_LLVM_TARGETS}")
@@ -116,18 +122,23 @@ endif()
 set(KEEL_BOOTSTRAP_SEED "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/stage1_seed.bc" CACHE FILEPATH
     "Path to the Stage-1 LLVM bitcode bootstrap seed used when KEEL_BOOTSTRAP_FROM_SEED is ON")
 
-if(KOVA_BOOTSTRAP AND KEEL_BOOTSTRAP_FROM_SEED)
-    message(FATAL_ERROR "Specify at most one of KOVA_BOOTSTRAP or KEEL_BOOTSTRAP_FROM_SEED=ON")
-endif()
-
-if(NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KOVA_BOOTSTRAP)
-    message(FATAL_ERROR "Enable KEEL_BOOTSTRAP_FROM_SEED or set KOVA_BOOTSTRAP")
+if(KEEL_PREBUILT_STAGE1_COMPILER)
+    if(NOT EXISTS "${KEEL_PREBUILT_STAGE1_COMPILER}" OR IS_DIRECTORY "${KEEL_PREBUILT_STAGE1_COMPILER}")
+        message(FATAL_ERROR "KEEL_PREBUILT_STAGE1_COMPILER must point to an existing executable")
+    endif()
+else()
+    if(KOVA_BOOTSTRAP AND KEEL_BOOTSTRAP_FROM_SEED)
+        message(FATAL_ERROR "Specify at most one of KOVA_BOOTSTRAP or KEEL_BOOTSTRAP_FROM_SEED=ON")
+    endif()
+    if(NOT KEEL_BOOTSTRAP_FROM_SEED AND NOT KOVA_BOOTSTRAP)
+        message(FATAL_ERROR "Enable KEEL_BOOTSTRAP_FROM_SEED or set KOVA_BOOTSTRAP")
+    endif()
 endif()
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
 
-# A prebuilt backend provides the native inputs for the Stage-1 rules below.
-if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
+# The legacy compiler-only build gets its native inputs from the response file.
+if(NOT _keel_compiler_only)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -253,21 +264,6 @@ set(_keel_wasm_json_sources src/runtime/rt_wasm_json.c)
 set(_keel_wasm_debug_sources src/runtime/rt_wasm_debug.c)
 set(_keel_wasm_loader_source src/runtime/rt_wasm_loader.c)
 
-add_library(keel_rt_core_objects OBJECT
-    ${_keel_wasm_micro_sources}
-    ${_keel_wasm_gc_sources}
-    ${_keel_wasm_collections_sources}
-    ${_keel_wasm_bytes_sources}
-    ${_keel_wasm_err_sources}
-    ${_keel_wasm_debug_sources}
-    src/runtime/rt_mem_legacy.c
-    src/runtime/rt_types_legacy.c
-)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$")
-    target_sources(keel_rt_core_objects PRIVATE
-        ${_keel_wasm_json_sources} ${_keel_wasm_loader_source})
-endif()
-
 # Use a target-capable Clang independently of the host C/C++ compiler.
 find_program(KEEL_WASM_CLANG NAMES clang clang-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
 find_program(KEEL_WASM_AR NAMES llvm-ar llvm-ar-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
@@ -303,7 +299,10 @@ function(keel_add_wasm_archive name)
     set(_keel_wasm_archives "${_keel_wasm_archives};${archive}" PARENT_SCOPE)
 endfunction()
 
-if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
+if(KEEL_PREBUILT_RUNTIME_DIR)
+    keel_import_runtime_archives()
+    keel_stage_cached_wasm_archives(_keel_wasm_archives)
+elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/runtime/*.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/*.h")
@@ -364,6 +363,29 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     endforeach()
 endif()
 add_custom_target(keel_rt_wasm DEPENDS ${_keel_wasm_archives})
+
+if(KEEL_PREBUILT_RUNTIME_DIR)
+    set(_keel_runtime_link_scope INTERFACE)
+    if(KEEL_NATIVE_SANITIZER_TESTS OR KEEL_RUNTIME_SANITIZER)
+        message(FATAL_ERROR "Runtime sanitizer tests require source builds without KEEL_PREBUILT_RUNTIME_DIR")
+    endif()
+else()
+set(_keel_runtime_link_scope PUBLIC)
+add_library(keel_rt_core_objects OBJECT
+    ${_keel_wasm_micro_sources}
+    ${_keel_wasm_gc_sources}
+    ${_keel_wasm_collections_sources}
+    ${_keel_wasm_bytes_sources}
+    ${_keel_wasm_err_sources}
+    ${_keel_wasm_debug_sources}
+    src/runtime/rt_mem_legacy.c
+    src/runtime/rt_types_legacy.c
+)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$")
+    target_sources(keel_rt_core_objects PRIVATE
+        ${_keel_wasm_json_sources} ${_keel_wasm_loader_source})
+endif()
+
 add_library(keel_rt_sys_objects OBJECT
     src/runtime/keel_rt.c
     src/runtime/rt_core.c
@@ -496,28 +518,11 @@ foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_r
         endif()
     endif()
 endforeach()
-if(MSVC)
-    # C++ callers of the native runtime must allow traps to unwind through C linkage.
-    foreach(runtime_archive IN ITEMS keel_rt_sys keel_rt)
-        target_compile_options(${runtime_archive} INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc->")
-    endforeach()
-else()
+if(NOT MSVC)
     foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
         target_compile_options(${runtime_objects} PRIVATE -fexceptions)
     endforeach()
 endif()
-if(WIN32)
-    set(_keel_rt_system_libraries ws2_32)
-else()
-    find_package(Threads REQUIRED)
-    set(_keel_rt_system_libraries Threads::Threads ${CMAKE_DL_LIBS})
-    target_link_libraries(keel_rt_sys_objects PRIVATE Threads::Threads)
-    target_link_libraries(keel_rt_core_objects PRIVATE Threads::Threads)
-    target_link_libraries(keel_rt_compact_objects PRIVATE Threads::Threads)
-endif()
-target_link_libraries(keel_rt_sys PUBLIC ${_keel_rt_system_libraries})
-target_link_libraries(keel_rt PUBLIC ${_keel_rt_system_libraries})
-
 add_library(keel_rt_obs_stub STATIC src/runtime/rt_obs_stub.c)
 target_include_directories(keel_rt_obs_stub PUBLIC include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -526,6 +531,26 @@ if(UNIX)
     target_compile_options(keel_rt_obs_stub PRIVATE
         -Os -ffunction-sections -fdata-sections -fvisibility=hidden ${_keel_rt_atomic_flags})
 endif()
+endif()
+
+if(WIN32)
+    set(_keel_rt_system_libraries ws2_32)
+else()
+    find_package(Threads REQUIRED)
+    set(_keel_rt_system_libraries Threads::Threads ${CMAKE_DL_LIBS})
+    if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+        target_link_libraries(keel_rt_sys_objects PRIVATE Threads::Threads)
+        target_link_libraries(keel_rt_core_objects PRIVATE Threads::Threads)
+        target_link_libraries(keel_rt_compact_objects PRIVATE Threads::Threads)
+    endif()
+endif()
+foreach(runtime_archive IN ITEMS keel_rt_sys keel_rt)
+    target_link_libraries(${runtime_archive} ${_keel_runtime_link_scope} ${_keel_rt_system_libraries})
+    if(MSVC)
+        # C++ callers of the native runtime must allow traps to unwind through C linkage.
+        target_compile_options(${runtime_archive} INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc->")
+    endif()
+endforeach()
 
 # LLVM/LLD are used through the native bridge.
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
@@ -688,6 +713,7 @@ else()
     endif()
     target_link_libraries(keel_llvm_bridge PRIVATE ${_keel_bridge_libs})
     keel_enable_warnings(keel_llvm_bridge)
+
 endif()
 
 function(keel_apply_dead_strip target)
@@ -723,9 +749,11 @@ set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources} "${
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
 set(_keel_prebuilt_backend_inputs "")
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
-    if(NOT KOVA_BOOTSTRAP OR NOT EXISTS "${KEEL_BOOTSTRAP_BACKEND_RSP}"
+    if((NOT KOVA_BOOTSTRAP AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+       OR NOT EXISTS "${KEEL_BOOTSTRAP_BACKEND_RSP}"
        OR IS_DIRECTORY "${KEEL_BOOTSTRAP_BACKEND_RSP}")
-        message(FATAL_ERROR "KEEL_BOOTSTRAP_BACKEND_RSP requires KOVA_BOOTSTRAP and an existing response file")
+        message(FATAL_ERROR
+            "KEEL_BOOTSTRAP_BACKEND_RSP requires an existing response file and KOVA_BOOTSTRAP or KEEL_PREBUILT_STAGE1_COMPILER")
     endif()
     set(_keel_backend_rsp "${KEEL_BOOTSTRAP_BACKEND_RSP}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_backend_rsp}")
@@ -762,14 +790,22 @@ if(KEEL_BOOTSTRAP_BACKEND_RSP)
 endif()
 set(_keel_stage1_bootstrap_env
     "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}")
-if(KOVA_PREBUILT_COMPILER AND NOT KEEL_BOOTSTRAP_BACKEND_RSP)
+# Preserve the configure-time KEEL_GLOBAL_CACHE_DIR for builds run from another
+# environment. When unset at configure time, cmake -E env inherits it at build time.
+if(DEFINED ENV{KEEL_GLOBAL_CACHE_DIR})
+    string(REPLACE ";" "\\;" _keel_global_cache_dir "$ENV{KEEL_GLOBAL_CACHE_DIR}")
+    list(APPEND _keel_stage1_bootstrap_env "KEEL_GLOBAL_CACHE_DIR=${_keel_global_cache_dir}")
+endif()
+if(KEEL_PREBUILT_STAGE1_COMPILER OR (KOVA_PREBUILT_COMPILER AND NOT KEEL_BOOTSTRAP_BACKEND_RSP))
     # Use this build's compact and crypto archives alongside the new bridge.
     list(APPEND _keel_stage1_bootstrap_env "KEEL_RT_LIB=$<TARGET_FILE:keel_rt>")
 endif()
 set(_keel_seed_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-seed-bin")
 set(_keel_seed_exe "${_keel_seed_dir}/keelc-seed${CMAKE_EXECUTABLE_SUFFIX}")
 
-if(KOVA_BOOTSTRAP)
+if(KEEL_PREBUILT_STAGE1_COMPILER)
+    message(STATUS "Using cached Stage-1 compiler: ${KEEL_PREBUILT_STAGE1_COMPILER}")
+elseif(KOVA_BOOTSTRAP)
     if(NOT EXISTS "${KOVA_BOOTSTRAP}")
         message(FATAL_ERROR "KOVA_BOOTSTRAP does not point to an existing file: ${KOVA_BOOTSTRAP}")
     endif()
@@ -777,8 +813,8 @@ if(KOVA_BOOTSTRAP)
     if(KOVA_BOOTSTRAP MATCHES "\\.py$")
         list(PREPEND _keel_stage1_bootstrap_command "${Python3_EXECUTABLE}")
     endif()
-    set(_keel_stage1_bootstrap_dep "${KOVA_BOOTSTRAP}")
-    message(STATUS "Bootstrapping Stage-1 with prebuilt kova: ${KOVA_BOOTSTRAP}")
+    set(_keel_stage1_bootstrap_dep "${KEELC_BOOTSTRAP}")
+    message(STATUS "Bootstrapping Stage-1 with prebuilt keelc: ${KEELC_BOOTSTRAP}")
 else()
     if(NOT EXISTS "${KEEL_BOOTSTRAP_SEED}")
         message(FATAL_ERROR "KEEL_BOOTSTRAP_SEED does not point to an existing file: ${KEEL_BOOTSTRAP_SEED}")
@@ -794,6 +830,8 @@ endif()
 set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
 set(_keel_stage1_exe "${_keel_stage1_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+set(_kova_public_exe "${_keel_public_exe}")
+set(KOVA_EXECUTABLE "${_keel_public_exe}")
 
 if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
@@ -852,18 +890,30 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
             "--llvm-lib-dir=${LLVM_LIBRARY_DIRS}"
             "--musl-sysroot=${KOVA_MUSL_SYSROOT}")
     endif()
+    if(KEEL_PREBUILT_STAGE1_COMPILER)
+        # gen_backend_rsp.py reads the generated link line. It only needs the
+        # linker inputs to exist when Stage-1 itself is already available.
+        set_property(TARGET keelc-seed-boot PROPERTY EXCLUDE_FROM_ALL TRUE)
+        set(_keel_backend_link_deps keel_llvm_bridge keel_rt keel_rt_obs_stub
+            "${CMAKE_CURRENT_BINARY_DIR}/CMakeCache.txt" "${CMAKE_CURRENT_LIST_FILE}")
+    else()
+        set(_keel_backend_link_deps keelc-seed-boot)
+    endif()
     add_custom_command(
         OUTPUT "${_keel_backend_rsp}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
                 "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_C_COMPILER}"
                 "--msvc-runtime=${_keel_msvc_runtime}"
                 ${_keel_gen_rsp_static_args}
-        DEPENDS keelc-seed-boot keel_rt_compact keel_crypto_rt keel_rt_wasm scripts/gen_backend_rsp.py
+        DEPENDS ${_keel_backend_link_deps} keel_rt_compact keel_crypto_rt keel_rt_wasm scripts/gen_backend_rsp.py
         VERBATIM
         COMMENT "Extracting linker inputs from keelc-seed-boot"
     )
 endif()
 
+if(KEEL_PREBUILT_STAGE1_COMPILER)
+    keel_stage_cached_file("${KEEL_PREBUILT_STAGE1_COMPILER}" "${_keel_stage1_exe}")
+else()
 if(KEEL_BOOTSTRAP_FROM_SEED)
     set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
     set(_keel_seed_link_before "")
@@ -875,7 +925,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         list(APPEND _keel_seed_link_before -dead_strip)
         list(APPEND _keel_seed_link_after -lSystem)
     elseif(WIN32)
-        list(APPEND _keel_seed_link_before /subsystem:console /OPT:REF /OPT:ICF /STACK:33554432)
+        list(APPEND _keel_seed_link_before /subsystem:console /OPT:REF /STACK:33554432)
         set(_keel_seed_lib_dirs "$ENV{LIB}")
         foreach(_lib_dir IN LISTS _keel_seed_lib_dirs)
             list(APPEND _keel_seed_link_before "/libpath:${_lib_dir}")
@@ -935,13 +985,13 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
                 --opt=0 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_backend_rsp}"
                 "$<TARGET_FILE:keel_crypto_rt>" ${_keel_seed_link_after}
-        DEPENDS keelc-seed-boot keel_crypto_rt "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}"
+        DEPENDS kova-seed-boot keel_crypto_rt "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}"
         VERBATIM
         COMMENT "Materializing Stage-1 from portable LLVM bitcode"
     )
-    set(_keel_stage1_bootstrap_message "Bootstrapping self-hosted kova from the Stage-1 seed")
+    set(_keel_stage1_bootstrap_message "Bootstrapping self-hosted keelc from the Stage-1 seed")
 else()
-    set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted kova")
+    set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted keelc")
 endif()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
@@ -958,6 +1008,7 @@ add_custom_command(
     VERBATIM
     COMMENT "${_keel_stage1_bootstrap_message}"
 )
+endif()
 # Keep the tracked output in a subdirectory so the Ninja phony target can
 # share the public executable's basename without generating legacy aliases.
 add_custom_target(kova ALL
@@ -965,11 +1016,16 @@ add_custom_target(kova ALL
     DEPENDS "${_keel_stage1_exe}"
     VERBATIM
 )
+if(KEEL_PREBUILT_STAGE1_COMPILER)
+    add_custom_target(keel_stage1_backend DEPENDS "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs})
+    add_dependencies(keel_stage1_backend keel_rt keel_rt_compact keel_crypto_rt keel_rt_obs_stub keel_rt_wasm)
+    add_dependencies(kova keel_stage1_backend)
+endif()
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 
 # The prebuilt compiler and response file provide the inputs for the same
 # Stage-1 rules above without configuring the native toolchain.
-if(KEEL_BOOTSTRAP_BACKEND_RSP)
+if(_keel_compiler_only)
     return()
 endif()
 
@@ -978,7 +1034,7 @@ endif()
 if(UNIX OR WIN32)
     set(_keel_obsd_dir "${CMAKE_CURRENT_BINARY_DIR}/obsd-bin")
     set(_keel_obsd_exe "${_keel_obsd_dir}/kova-obsd${CMAKE_EXECUTABLE_SUFFIX}")
-    set(KEEL_OBSD_EXECUTABLE "${CMAKE_CURRENT_BINARY_DIR}/kova-obsd${CMAKE_EXECUTABLE_SUFFIX}")
+    set(KOVA_OBSD_EXECUTABLE "${CMAKE_CURRENT_BINARY_DIR}/kova-obsd${CMAKE_EXECUTABLE_SUFFIX}")
     add_custom_command(
         OUTPUT "${_keel_obsd_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_obsd_dir}"
@@ -986,15 +1042,19 @@ if(UNIX OR WIN32)
                 "--link-lib=$<TARGET_FILE:keel_rt_obs_stub>" -o "${_keel_obsd_exe}"
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS "${_keel_stage1_exe}" ${_keel_bootstrap_source_deps} keel_rt_obs_stub
+        DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
+            keel_rt keel_rt_compact keel_crypto_rt keel_rt_obs_stub
         VERBATIM
         COMMENT "Building the pure-Kova kova-obsd"
     )
     add_custom_target(kova-obsd ALL
-        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_obsd_exe}" "${KEEL_OBSD_EXECUTABLE}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_obsd_exe}" "${KOVA_OBSD_EXECUTABLE}"
         DEPENDS "${_keel_obsd_exe}"
         VERBATIM
     )
+    if(KEEL_PREBUILT_STAGE1_COMPILER)
+        add_dependencies(kova-obsd kova)
+    endif()
     install(PROGRAMS "${_keel_obsd_exe}" DESTINATION bin)
 endif()
 
@@ -1013,7 +1073,7 @@ install(FILES bootstrap/stage1_seed.bc bootstrap/stage1_seed.kir bootstrap/SEED_
     DESTINATION bootstrap)
 
 # Several test fixtures use the native SDK's C++ compiler.
-if(KEEL_PREBUILT_LLVM_BRIDGE)
+if(NOT CMAKE_CXX_COMPILER_LOADED)
     return()
 endif()
 
@@ -1143,6 +1203,11 @@ int main(int argc, char** argv) {
     add_test(NAME keelc_llvm_bridge_abi_tests
         COMMAND keelc_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}"
             "${_keel_bridge_wasm64_bitcode}" ${_keel_macos_sdk})
+    if(TARGET keel_llvm_bridge_worker)
+        add_test(NAME keelc_llvm_bridge_worker_cache
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_bridge_worker_cache.py"
+                "$<TARGET_FILE:keelc_llvm_bridge_abi_tests>" "$<TARGET_FILE:keel_llvm_bridge_worker>")
+    endif()
 endif()
 
 set(_keel_bootstrap_dependency_test
@@ -1185,16 +1250,56 @@ add_test(NAME keelc_emit_analysis_tests
 add_test(NAME keelc_analysis_worker
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_analysis_worker.py"
             "${_keel_public_exe}")
+# Keep concurrent CTest jobs from skewing the warm edit latency check.
+set_tests_properties(keelc_analysis_worker PROPERTIES RUN_SERIAL TRUE)
+
+# The snapshot, codegen and white-box fixtures share one self-linked compiler build.
+# Serialize it with the scalar diagnostics compiler to bound peak build RAM.
+set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=1)
+set(_keel_stage1_test_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-test-harness")
+set(_keel_stage1_test_exe "${_keel_stage1_test_dir}/stage1-tests${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_stage1_test_fixtures
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/stage1_test_harness.keel"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kir_post_emit_verify_test.keel"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/diag_type_name_stdin_test.keel"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/cgu_codegen_probe.keel")
+file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
+add_custom_command(
+    OUTPUT "${_keel_stage1_test_exe}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
+        "${_keel_stage1_test_dir}/sources" ${_keel_stage1_test_fixtures}
+    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=2"
+        "KEEL_INSTALLED_ROOT=${_keel_stage1_test_dir}/sources"
+        "KEEL_STD_DIR=${_keel_stage1_test_dir}/sources/std"
+        "${_keel_public_exe}" build "${_keel_stage1_test_dir}/sources/stage1/stage1_test_harness.keel"
+        -o "${_keel_stage1_test_exe}" --self-link --opt=0
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS kova "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+        ${_keel_bootstrap_source_deps} ${_keel_stage1_test_bundled_sources}
+        tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures}
+    JOB_POOL keel_stage1_compile
+    VERBATIM
+    COMMENT "Building shared Stage-1 test harness"
+)
+add_custom_target(keelc_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}")
+
 add_test(NAME keelc_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
-            "${_keel_public_exe}")
+            "${_keel_public_exe}" "${_keel_stage1_test_exe}")
 add_test(NAME keelc_stage1_golden_sentinels
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_golden_sentinels.py"
             "${_keel_public_exe}")
 set_tests_properties(keelc_stage1_golden_sentinels PROPERTIES TIMEOUT 600)
 
-foreach(_fixture IN ITEMS v1_p0_hir_selfcheck kir_post_emit_verify_test diag_type_name_stdin_test obs_agent_stream_test
-        win64_path_view_test)
+add_test(NAME keelc_stage1_kir_post_emit_verify_test COMMAND "${_keel_stage1_test_exe}" kir-post-emit)
+add_test(NAME keelc_stage1_diag_type_name_stdin_test
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+        "${_keel_public_exe}" diag_type_name_stdin_test.keel "${_keel_stage1_test_exe}")
+set_tests_properties(keelc_stage1_kir_post_emit_verify_test keelc_stage1_diag_type_name_stdin_test
+    PROPERTIES TIMEOUT 660)
+
+foreach(_fixture IN ITEMS v1_p0_hir_selfcheck obs_agent_stream_test win64_path_view_test)
     add_test(NAME keelc_stage1_${_fixture}
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
                 "${_keel_public_exe}" "${_fixture}.keel")
@@ -1357,8 +1462,26 @@ add_test(NAME keelc_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
 set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120)
 
-# Exercise String arguments across the instruction-selector fallback boundary,
-# then check the public compiler and two default-O0 self-hosted generations.
+# Build the O0 Stage-2 compiler once so CTest can check its diagnostics and
+# codegen directly. verify_bootstrap.sh covers the full Stage-2/Stage-3 fixed point.
+set(_keel_scalar_stage2_dir "${CMAKE_CURRENT_BINARY_DIR}/scalar-diagnostics")
+set(_keel_scalar_stage2 "${_keel_scalar_stage2_dir}/keelc-stage2${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(
+    OUTPUT "${_keel_scalar_stage2}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_scalar_stage2_dir}"
+    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=2"
+        "${_keel_public_exe}" build stage1/keelc_s1.keel
+        -o "${_keel_scalar_stage2}" --self-link --opt=0
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS kova "${_keel_stage1_exe}" ${_keel_bootstrap_source_deps}
+        "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+    JOB_POOL keel_stage1_compile
+    VERBATIM
+    COMMENT "Building the O0 Stage-2 compiler for scalar diagnostics"
+)
+add_custom_target(keelc_scalar_diagnostics_stage2 ALL DEPENDS "${_keel_scalar_stage2}")
+
+# Exercise String arguments across the instruction-selector fallback boundary.
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" [=[
 import json
 import os
@@ -1367,15 +1490,15 @@ import subprocess
 import sys
 import tempfile
 
-compiler = pathlib.Path(sys.argv[1]).resolve()
-root = pathlib.Path(sys.argv[2]).resolve()
-environment = {**os.environ, "KEEL_BACKEND_RSP": sys.argv[3], "KEEL_CGU_COUNT": "2"}
+compilers = [pathlib.Path(path).resolve() for path in sys.argv[1:3]]
+root = pathlib.Path(sys.argv[3]).resolve()
+environment = {**os.environ, "KEEL_BACKEND_RSP": sys.argv[4], "KEEL_CGU_COUNT": "2"}
 message = "integer literal is out of range for u8"
 
 
-def run(*args, timeout=60):
+def run(*args):
     return subprocess.run(args, cwd=root, env=environment, text=True,
-                          capture_output=True, timeout=timeout)
+                          capture_output=True, timeout=60)
 
 
 def check_diagnostic(executable, source):
@@ -1396,7 +1519,7 @@ def check_diagnostic(executable, source):
 
 with tempfile.TemporaryDirectory(prefix="keel-scalar-diagnostics-") as directory:
     work = pathlib.Path(directory)
-    environment["KEEL_CACHE_DIR"] = str(work / "cache")
+    environment["TMPDIR"] = directory
     # The String metadata straddles the register/stack boundary. The checked
     # u128 multiplication forces LLVM's O0 GlobalISel to fall back on Darwin.
     abi = work / "string_abi.keel"
@@ -1409,32 +1532,23 @@ fn main() {
     diagnostic(0, 0, 9, false, "E0202", "integer literal is out of range for u8", 2)
 }
 ''')
-    for optimization in (0, 2, 3):
-        executable = work / ("string_abi" + compiler.suffix)
-        result = run(compiler, "build", abi, "-o", executable, f"--opt={optimization}")
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        result = run(executable)
-        assert result.returncode == 0 and result.stdout == "E0202: " + message + "\n", (
-            optimization, result.stdout, result.stderr)
-
     source = work / "overflow.keel"
     source.write_text("package scalar_diagnostics\nfn byte(n: u8) {}\nfn bad() { byte(256) }\n")
-    check_diagnostic(compiler, source)
-    for generation in (2, 3):
-        executable = work / (f"keelc-stage{generation}" + compiler.suffix)
-        result = run(compiler, "build", root / "stage1/keelc_s1.keel", "-o", executable,
-                     "--self-link", "--opt=0", timeout=600)
-        assert result.returncode == 0, (generation, result.stdout, result.stderr)
-        compiler = executable
+    for compiler in compilers:
         check_diagnostic(compiler, source)
+        for optimization in (0, 2, 3):
+            executable = work / (f"{compiler.stem}-string-abi-{optimization}" + compiler.suffix)
+            result = run(compiler, "build", abi, "-o", executable, f"--opt={optimization}")
+            assert result.returncode == 0, (compiler, optimization, result.stdout, result.stderr)
+            result = run(executable)
+            assert result.returncode == 0 and result.stdout == "E0202: " + message + "\n", (
+                compiler, optimization, result.stdout, result.stderr)
 ]=])
 add_test(NAME keelc_scalar_diagnostics COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" "${_keel_public_exe}"
+    "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" "${_keel_public_exe}" "${_keel_scalar_stage2}"
     "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_backend_rsp}")
-# Each self-hosted build also runs parallel codegen. Reserve both gate slots
-# and bound its inner workers so native-build tests cannot oversubscribe it.
-set_tests_properties(keelc_scalar_diagnostics PROPERTIES
-    PROCESSORS 2 PRIORITY 10 TIMEOUT 1500)
+set_tests_properties(keelc_scalar_diagnostics PROPERTIES TIMEOUT 90
+    ENVIRONMENT "${_keel_library_conformance_env}")
 
 add_test(NAME keelc_bc04_provenance COMMAND "${_keel_public_exe}" test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc04_provenance_test.keel")
@@ -1717,7 +1831,7 @@ int main(int argc, char** argv) {
     endforeach()
 endif()
 keel_add_migrated_l3_test(cgu_codegen "${_keel_public_exe}" "${_keel_backend_rsp}"
-    --llvm-as "${KEEL_L3_LLVM_AS}")
+    --llvm-as "${KEEL_L3_LLVM_AS}" --probe-harness "${_keel_stage1_test_exe}")
 keel_add_migrated_l3_test(debug_decode "${_keel_public_exe}" --backend-rsp "${_keel_backend_rsp}")
 foreach(suite IN ITEMS dwarf_debug llvm_ir_contracts)
     keel_add_migrated_l3_test(${suite} "${_keel_public_exe}" --llvm-opt "${KEEL_L3_LLVM_OPT}")
@@ -1733,6 +1847,8 @@ foreach(suite IN ITEMS frontend global_cache pipeline)
     set_tests_properties(keelc_${suite}_tests PROPERTIES ENVIRONMENT "KEELC=${_keel_public_exe}")
 endforeach()
 
+# These standalone probes compile runtime sources outside the shipped archives.
+if(NOT KEEL_PREBUILT_RUNTIME_DIR)
 add_library(keel_l3_ed25519_probe SHARED src/runtime/rt_ed25519.c)
 target_include_directories(keel_l3_ed25519_probe PRIVATE include)
 set_target_properties(keel_l3_ed25519_probe PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
@@ -1778,16 +1894,17 @@ add_test(NAME keelc_ed25519_tests
     COMMAND "${Python3_EXECUTABLE}" "${_keel_l3_native_runner}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_ed25519.py"
             "$<TARGET_FILE:keel_l3_ed25519_probe>")
-
-if(WIN32 AND KEEL_OBSD_EXECUTABLE)
-    add_test(NAME keelc_obsd_help COMMAND "${KEEL_OBSD_EXECUTABLE}" --help)
 endif()
-if(UNIX AND KEEL_OBSD_EXECUTABLE)
+
+if(WIN32 AND KOVA_OBSD_EXECUTABLE)
+    add_test(NAME keelc_obsd_help COMMAND "${KOVA_OBSD_EXECUTABLE}" --help)
+endif()
+if(UNIX AND KOVA_OBSD_EXECUTABLE)
     add_test(NAME keelc_obs_client_cursor_tests
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_obs_client_cursor.py"
-                --keelc "${_keel_public_exe}" --obsd "${KEEL_OBSD_EXECUTABLE}")
+                --keelc "${_keel_public_exe}" --obsd "${KOVA_OBSD_EXECUTABLE}")
     include("${CMAKE_CURRENT_SOURCE_DIR}/tests/obsd_windows/register.cmake")
-    set(_keel_obsd_test_daemon "${KEEL_OBSD_EXECUTABLE}")
+    set(_keel_obsd_test_daemon "${KOVA_OBSD_EXECUTABLE}")
     if(APPLE)
         # Darwin checks RLIMIT_FSIZE against the descriptor offset before applying O_APPEND.
         # For the audit short-write fixture, place the offset at EOF so the kernel
@@ -1828,7 +1945,7 @@ exec "$KEEL_OBSD_TEST_BINARY" "$@"
         --keelc "${_keel_public_exe}" --stub-library "$<TARGET_FILE:keel_rt_obs_stub>")
     if(APPLE)
         set_tests_properties(keelc_obsd_mtls_tests PROPERTIES ENVIRONMENT
-            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>;KEEL_OBSD_TEST_BINARY=${KEEL_OBSD_EXECUTABLE}")
+            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>;KEEL_OBSD_TEST_BINARY=${KOVA_OBSD_EXECUTABLE}")
     endif()
 endif()
 
@@ -1849,10 +1966,12 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_build.py" "${_keel_public_exe}")
 endif()
 
-add_executable(keelc_rt_wasm_json_tests tests/test_rt_wasm_json.c src/runtime/rt_wasm_json.c)
-target_include_directories(keelc_rt_wasm_json_tests PRIVATE include)
-keel_enable_warnings(keelc_rt_wasm_json_tests)
-add_test(NAME keelc_rt_wasm_json_tests COMMAND keelc_rt_wasm_json_tests)
+if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+    add_executable(keelc_rt_wasm_json_tests tests/test_rt_wasm_json.c src/runtime/rt_wasm_json.c)
+    target_include_directories(keelc_rt_wasm_json_tests PRIVATE include)
+    keel_enable_warnings(keelc_rt_wasm_json_tests)
+    add_test(NAME keelc_rt_wasm_json_tests COMMAND keelc_rt_wasm_json_tests)
+endif()
 
 # MSVC enables the runtime headers' C11 atomics in its C11 mode.
 set(_keel_runtime_test_c_standard 99)

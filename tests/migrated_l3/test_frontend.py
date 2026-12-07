@@ -821,7 +821,7 @@ class FmtCliTests(FrontendCase):
 
         recursive = self.invoke(["fmt", "--check", project])
         self.assertEqual(recursive.returncode, 1)
-        self.assertIn(str(pending), recursive.stdout)
+        self.assertIn(pending.as_posix(), recursive.stdout)
 
     def test_fmt_cli_diff(self) -> None:
         # test_fmt_cli_diff: --check --diff headers/hunk/old/new, no write;
@@ -830,8 +830,8 @@ class FmtCliTests(FrontendCase):
         result = self.invoke(["fmt", "--check", "--diff", path])
         self.assertEqual(result.returncode, 1, result.stderr)
         diff = result.stdout
-        self.assertIn(f"--- {path}", diff)
-        self.assertIn(f"+++ {path}", diff)
+        self.assertIn(f"--- {path.as_posix()}", diff)
+        self.assertIn(f"+++ {path.as_posix()}", diff)
         self.assertIn("@@", diff)
         self.assertIn("-fn sample()->i64{1}", diff)
         self.assertIn("+fn sample() -> i64 { 1 }", diff)

@@ -6,7 +6,6 @@
 #define KEEL_RT_WASM_INTERNAL
 #include "keel/runtime/rt_wasm.h"
 #include "keel/runtime/rt_audit_internal.h"
-#include "rt_strbuf_internal.h"
 
 #if !defined(__wasm__)
 #include "keel/runtime/rt_internal.h"
@@ -92,7 +91,27 @@ static bool is_utf8_boundary(const uint8_t* data, size_t len, size_t idx) {
 
 static keel_str_t inline_text(const uint8_t* data, size_t len) {
     keel_str_t out = {0};
-    if (len) memcpy(out.u.sso.buf, data, len);
+    uint8_t* bytes = out.u.sso.buf;
+#if !defined(__wasm__)
+    // Fixed-width copies inline without reading past the input's last byte.
+    if (len >= 16) {
+        memcpy(bytes, data, 16);
+        memcpy(bytes + len - 8, data + len - 8, 8);
+    } else if (len >= 8) {
+        memcpy(bytes, data, 8);
+        memcpy(bytes + len - 8, data + len - 8, 8);
+    } else if (len >= 4) {
+        memcpy(bytes, data, 4);
+        memcpy(bytes + len - 4, data + len - 4, 4);
+    } else if (len >= 2) {
+        memcpy(bytes, data, 2);
+        bytes[len - 1] = data[len - 1];
+    } else if (len) {
+        bytes[0] = data[0];
+    }
+#else
+    if (len) memcpy(bytes, data, len);
+#endif
     out.u.sso.meta = (uint8_t)len;
     return out;
 }
@@ -210,8 +229,31 @@ KEEL_WASM_ABI bool keel_str_eq(keel_str_t a, keel_str_t b) {
 }
 
 KEEL_WASM_ABI bool keel_str_value_eq(const keel_str_t* a, const keel_str_t* b) {
-    size_t len = text_length(a);
-    return len == text_length(b) && (!len || memcmp(keel_str_data(a), keel_str_data(b), len) == 0);
+    if (a == b) return true;
+    bool a_inline = text_is_inline(a), b_inline = text_is_inline(b);
+    size_t len = a_inline ? a->u.sso.meta : a->u.view.len;
+    if (len != (b_inline ? b->u.sso.meta : b->u.view.len)) return false;
+    if (!len) return true;
+    const uint8_t* left = a_inline ? a->u.sso.buf : a->u.view.ptr;
+    const uint8_t* right = b_inline ? b->u.sso.buf : b->u.view.ptr;
+    if (left == right) return true;
+#if !defined(__wasm__)
+    // Constant-width comparisons inline on native. Compare the head and tail
+    // so short views never read beyond their length, even when unaligned.
+    if (len <= 16) {
+        if (len >= 8) {
+            return memcmp(left, right, 8) == 0 && memcmp(left + len - 8, right + len - 8, 8) == 0;
+        }
+        if (len >= 4) {
+            return memcmp(left, right, 4) == 0 && memcmp(left + len - 4, right + len - 4, 4) == 0;
+        }
+        if (len >= 2) {
+            return memcmp(left, right, 2) == 0 && memcmp(left + len - 2, right + len - 2, 2) == 0;
+        }
+        return *left == *right;
+    }
+#endif
+    return memcmp(left, right, len) == 0;
 }
 
 KEEL_WASM_ABI void keel_copy_bytes(void* dst, const void* src, size_t len) {
@@ -256,7 +298,13 @@ KEEL_WASM_ABI void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t*
         return;
     }
     if ((uint64_t)end > len) end = (int64_t)len;
-    keel_str_value_copy(out, keel_str_data(s) + (size_t)start, (size_t)(end - start), false);
+    const uint8_t* data = keel_str_data(s) + (size_t)start;
+    size_t slice_len = (size_t)(end - start);
+    if (slice_len <= KEEL_STR_INLINE_CAP) {
+        *out = inline_text(data, slice_len);
+        return;
+    }
+    keel_str_value_copy(out, data, slice_len, false);
 }
 
 KEEL_WASM_ABI void keel_str_value_borrow_cstr(keel_str_t* out, const char* s) {
@@ -346,12 +394,25 @@ KEEL_LEGACY_TEXT_ABI int64_t keel_str_eq_cstr(const char* a, const char* b) {
     return strcmp(a, b) == 0 ? 1 : 0;
 }
 
+typedef struct {
+    char* data;
+    size_t len;
+    size_t cap;
+    void* arena;
+} keel_c_strbuf_t;
+
+enum { KEEL_STRBUF_INITIAL_CAPACITY = 64 };
+_Static_assert(KEEL_STRBUF_INITIAL_CAPACITY >= _Alignof(keel_str_t) + sizeof(keel_str_t),
+               "string buffer must hold a taken text descriptor");
+
 static int64_t keel_buf_create(size_t prefix) {
     void* arena = keel_mem_has_scoped_arena() ? keel_mem_current() : NULL;
     keel_c_strbuf_t* b;
     size_t header_size = prefix + sizeof(*b);
     if (arena) {
-        const size_t cap = 512;
+        /* Scoped buffers retain their initial storage until the arena ends.
+         * Most compiler formatting buffers hold only a short token. */
+        const size_t cap = KEEL_STRBUF_INITIAL_CAPACITY;
         char* storage = keel_mem_scoped_alloc(arena, header_size + cap, 16);
         if (!storage) {
             keel_trap(KEEL_RT_TRAP_TEXT("out of memory creating scoped string buffer"));
@@ -363,7 +424,7 @@ static int64_t keel_buf_create(size_t prefix) {
         char* storage = keel_rt_audit_calloc(header_size);
         if (!storage) return 0;
         b = (keel_c_strbuf_t*)(storage + prefix);
-        b->cap = 64;
+        b->cap = KEEL_STRBUF_INITIAL_CAPACITY;
         b->data = keel_rt_audit_malloc(b->cap);
         if (!b->data) {
             keel_rt_audit_free(storage, header_size);
@@ -379,7 +440,7 @@ KEEL_WASM_ABI int64_t keel_buf_new(void) { return keel_buf_create(0); }
 
 KEEL_WASM_ABI int64_t keel_buf_new_with_prefix(int64_t bytes) {
     if (bytes < 0 || bytes % _Alignof(keel_str_t) != 0 ||
-        (uint64_t)bytes > SIZE_MAX - sizeof(keel_c_strbuf_t) - 512) return 0;
+        (uint64_t)bytes > SIZE_MAX - sizeof(keel_c_strbuf_t) - KEEL_STRBUF_INITIAL_CAPACITY) return 0;
     return keel_buf_create((size_t)bytes);
 }
 
@@ -407,10 +468,6 @@ static bool keel_buf_ensure(keel_c_strbuf_t* b, size_t extra) {
     return true;
 }
 
-KEEL_WASM_ABI void keel_buf_push_byte(int64_t h, int64_t ch) {
-    (void)keel_strbuf_push_byte(h, ch);
-}
-
 static int64_t keel_buf_append(keel_c_strbuf_t* b, const char* s, size_t n) {
     if (n >= b->cap - b->len) {
         uintptr_t offset = (uintptr_t)s - (uintptr_t)b->data;
@@ -431,10 +488,6 @@ KEEL_WASM_ABI void keel_buf_push_span(int64_t h, const uint8_t* s, size_t n) {
 KEEL_WASM_ABI size_t keel_buf_byte_len(int64_t h) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     return b ? b->len : 0;
-}
-
-KEEL_WASM_ABI void keel_buf_push_str(int64_t h, const char* s) {
-    (void)keel_strbuf_push_str(h, s);
 }
 
 KEEL_WASM_ABI void keel_buf_push_text_slice(int64_t h, const char* text, int64_t start, int64_t end) {
@@ -600,10 +653,6 @@ KEEL_WASM_ABI void keel_buf_push_json_quoted(int64_t h, int64_t value_address, b
 #endif
 }
 
-KEEL_WASM_ABI void keel_buf_push_i64(int64_t h, int64_t v) {
-    (void)keel_strbuf_push_i64(h, v);
-}
-
 KEEL_WASM_ABI const char* keel_buf_as_str(int64_t h) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     return (b && b->data) ? b->data : "";
@@ -632,8 +681,13 @@ KEEL_WASM_ABI void keel_buf_free_with_prefix(int64_t h, int64_t bytes) {
 
 KEEL_WASM_ABI void keel_buf_free(int64_t h) { keel_buf_free_with_prefix(h, 0); }
 
+#if defined(KEEL_WASM_MINIMAL)
+#define KEEL_BUF_STATUS_ABI static
+#else
+#define KEEL_BUF_STATUS_ABI
+#endif
 
-KEEL_STRBUF_INTERNAL int64_t keel_strbuf_push_byte(int64_t h, int64_t ch) {
+KEEL_BUF_STATUS_ABI int64_t keel_buf_push_byte_r(int64_t h, int64_t ch) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b) return 0;
     if (!keel_buf_ensure(b, 1)) return -1;
@@ -642,12 +696,20 @@ KEEL_STRBUF_INTERNAL int64_t keel_strbuf_push_byte(int64_t h, int64_t ch) {
     return 0;
 }
 
-KEEL_STRBUF_INTERNAL int64_t keel_strbuf_push_str(int64_t h, const char* s) {
+KEEL_WASM_ABI void keel_buf_push_byte(int64_t h, int64_t ch) {
+    (void)keel_buf_push_byte_r(h, ch);
+}
+
+KEEL_BUF_STATUS_ABI int64_t keel_buf_push_str_r(int64_t h, const char* s) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     return b && s ? keel_buf_append(b, s, strlen(s)) : 0;
 }
 
-KEEL_STRBUF_INTERNAL int64_t keel_strbuf_push_i64(int64_t h, int64_t v) {
+KEEL_WASM_ABI void keel_buf_push_str(int64_t h, const char* s) {
+    (void)keel_buf_push_str_r(h, s);
+}
+
+KEEL_BUF_STATUS_ABI int64_t keel_buf_push_i64_r(int64_t h, int64_t v) {
     keel_c_strbuf_t* b = (keel_c_strbuf_t*)(intptr_t)h;
     if (!b) return 0;
     char digits[20];
@@ -660,4 +722,8 @@ KEEL_STRBUF_INTERNAL int64_t keel_strbuf_push_i64(int64_t h, int64_t v) {
     } while (magnitude);
     if (v < 0) *--start = '-';
     return keel_buf_append(b, start, (size_t)(end - start));
+}
+
+KEEL_WASM_ABI void keel_buf_push_i64(int64_t h, int64_t v) {
+    (void)keel_buf_push_i64_r(h, v);
 }

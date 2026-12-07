@@ -83,6 +83,11 @@ static int64_t fail(const char* message) {
     return -1;
 }
 
+static bool reject(const char* message) {
+    last_error = message;
+    return false;
+}
+
 static const char out_of_memory[] = "out of memory";
 
 static void* reserve_array(void* array, size_t* capacity, size_t needed, size_t item_size) {
@@ -133,6 +138,12 @@ static Text* text_alloc(size_t len) {
         text->len = len;
         text->bytes[len] = '\0';
     }
+    return text;
+}
+
+static Text* text_copy(const char* bytes, size_t len) {
+    Text* text = text_alloc(len);
+    if (text) memcpy(text->bytes, bytes, len);
     return text;
 }
 
@@ -356,8 +367,7 @@ static bool register_handle(Handle* handle, HandleKind kind) {
     mutex_lock(&registry_mutex);
     if (next_handle == INT64_MAX) {
         mutex_unlock(&registry_mutex);
-        fail("SQL handle space exhausted");
-        return false;
+        return reject("SQL handle space exhausted");
     }
     handle->id = ++next_handle;
     handle->refs = 1;
@@ -410,8 +420,7 @@ static bool ensure_thread_token(void) {
     if (next_thread_token != UINT64_MAX) thread_token = ++next_thread_token;
     mutex_unlock(&registry_mutex);
     if (thread_token != 0) return true;
-    fail("SQL thread token space exhausted");
-    return false;
+    return reject("SQL thread token space exhausted");
 }
 
 /* A WAL record contains a complete committed snapshot. Its checked header
@@ -687,10 +696,7 @@ static char* input_name(Input* input) {
 static bool decode_cell(Input* input, ValueType type, Value* cell) {
     uint64_t present;
     if (!input_number(input, &present, 1)) return false;
-    if (present > 1) {
-        fail("invalid WAL value");
-        return false;
-    }
+    if (present > 1) return reject("invalid WAL value");
     if (!present) {
         cell->type = VALUE_NULL;
         return true;
@@ -699,21 +705,14 @@ static bool decode_cell(Input* input, ValueType type, Value* cell) {
         size_t len;
         const char* bytes = input_string(input, &len);
         if (!bytes) return false;
-        Text* text = text_alloc(len);
-        if (!text) {
-            fail(out_of_memory);
-            return false;
-        }
-        memcpy(text->bytes, bytes, len);
+        Text* text = text_copy(bytes, len);
+        if (!text) return reject(out_of_memory);
         *cell = (Value){.type = VALUE_TEXT, .as.text = text};
         return true;
     }
     uint64_t value;
     if (!input_number(input, &value, type == VALUE_BOOL ? 1 : 8)) return false;
-    if (type == VALUE_BOOL && value > 1) {
-        fail("invalid WAL boolean");
-        return false;
-    }
+    if (type == VALUE_BOOL && value > 1) return reject("invalid WAL boolean");
     *cell = (Value){.type = type, .as.integer = signed_bits(value)};
     return true;
 }
@@ -727,37 +726,25 @@ static bool decode_table(Input* input, Table* table) {
     /* Each column consumes at least 10 bytes. Each cell consumes at least 1. */
     if (!width || width > input->left / 10 || width > SIZE_MAX / sizeof(Column) ||
         rows > input->left / width || rows * width > SIZE_MAX / sizeof(Value)) {
-        fail("invalid WAL table dimensions");
-        return false;
+        return reject("invalid WAL table dimensions");
     }
     table->columns = calloc((size_t)width, sizeof(Column));
-    if (!table->columns) {
-        fail(out_of_memory);
-        return false;
-    }
+    if (!table->columns) return reject(out_of_memory);
     table->width = (size_t)width;
     for (size_t c = 0; c < table->width; ++c) {
         Column* col = &table->columns[c];
         col->name = input_name(input);
         uint64_t type;
         if (!col->name || !input_number(input, &type, 1)) return false;
-        if (type != VALUE_INT && type != VALUE_TEXT && type != VALUE_BOOL) {
-            fail("invalid WAL column type");
-            return false;
-        }
+        if (type != VALUE_INT && type != VALUE_TEXT && type != VALUE_BOOL)
+            return reject("invalid WAL column type");
         col->type = (ValueType)type;
     }
     size_t count = (size_t)rows * table->width;
-    if (count > input->left) {
-        fail("invalid WAL row count");
-        return false;
-    }
+    if (count > input->left) return reject("invalid WAL row count");
     if (count) {
         table->cells = calloc(count, sizeof(Value));
-        if (!table->cells) {
-            fail(out_of_memory);
-            return false;
-        }
+        if (!table->cells) return reject(out_of_memory);
         table->capacity = count;
         table->rows = (size_t)rows;
         for (size_t i = 0; i < count; ++i) {
@@ -773,73 +760,46 @@ static bool snapshot_decode(const Buffer* bytes, Snapshot* state) {
     Input input = {bytes->data, bytes->len};
     uint64_t count;
     if (!input_number(&input, &count, 8)) return false;
-    if (count > input.left / 35 || count > SIZE_MAX / sizeof(Table)) {
-        fail("invalid WAL table count");
-        return false;
-    }
+    if (count > input.left / 35 || count > SIZE_MAX / sizeof(Table))
+        return reject("invalid WAL table count");
     if (count) {
         state->tables = calloc((size_t)count, sizeof(Table));
-        if (!state->tables) {
-            fail(out_of_memory);
-            return false;
-        }
+        if (!state->tables) return reject(out_of_memory);
         state->capacity = (size_t)count;
     }
     for (uint64_t i = 0; i < count; ++i) {
         if (!decode_table(&input, &state->tables[state->count++])) return false;
     }
-    if (input.left) {
-        fail("unexpected bytes in WAL snapshot");
-        return false;
-    }
+    if (input.left) return reject("unexpected bytes in WAL snapshot");
     return true;
 }
 
 static bool wal_replay(Db* db, int64_t size, Buffer* latest) {
-    if (file_seek(db->fd, 0, SEEK_SET) != 0) {
-        fail("cannot seek WAL file");
-        return false;
-    }
+    if (file_seek(db->fd, 0, SEEK_SET) != 0) return reject("cannot seek WAL file");
     while (size - db->wal_end >= WAL_HEADER_SIZE) {
         unsigned char header[WAL_HEADER_SIZE];
-        if (!read_all(db->fd, header, sizeof(header))) {
-            fail("cannot read WAL header");
-            return false;
-        }
-        if (memcmp(header, "KSL1", 4) != 0 || keel_crc32(header, 12) != get_le(header + 12, 4)) {
-            fail("invalid WAL header or checksum");
-            return false;
-        }
+        if (!read_all(db->fd, header, sizeof(header))) return reject("cannot read WAL header");
+        if (memcmp(header, "KSL1", 4) != 0 || keel_crc32(header, 12) != get_le(header + 12, 4))
+            return reject("invalid WAL header or checksum");
         uint64_t len = get_le(header + 4, 8);
         int64_t remaining = size - db->wal_end;
         if (remaining < WAL_OVERHEAD || len > (uint64_t)(remaining - WAL_OVERHEAD)) break;
-        if (len < 8 || len > SIZE_MAX) {
-            fail("invalid WAL snapshot size");
-            return false;
-        }
+        if (len < 8 || len > SIZE_MAX) return reject("invalid WAL snapshot size");
         unsigned char* data = reserve_array(latest->data, &latest->capacity, (size_t)len, 1);
-        if (!data) {
-            fail(out_of_memory);
-            return false;
-        }
+        if (!data) return reject(out_of_memory);
         latest->data = data;
         latest->len = (size_t)len;
         unsigned char footer[WAL_FOOTER_SIZE];
-        if (!read_all(db->fd, data, latest->len) || !read_all(db->fd, footer, sizeof(footer))) {
-            fail("cannot read WAL snapshot");
-            return false;
-        }
-        if (memcmp(footer + 4, "DONE", 4) != 0 || keel_crc32(data, latest->len) != get_le(footer, 4)) {
-            fail("invalid WAL snapshot checksum");
-            return false;
-        }
+        if (!read_all(db->fd, data, latest->len) || !read_all(db->fd, footer, sizeof(footer)))
+            return reject("cannot read WAL snapshot");
+        if (memcmp(footer + 4, "DONE", 4) != 0 || keel_crc32(data, latest->len) != get_le(footer, 4))
+            return reject("invalid WAL snapshot checksum");
         db->wal_end += WAL_OVERHEAD + (int64_t)len;
     }
     if (latest->len && !snapshot_decode(latest, &db->committed)) return false;
     if (db->wal_end != size &&
         (!file_truncate(db->fd, db->wal_end) || !file_sync(db->fd))) {
-        fail("cannot discard incomplete WAL tail");
-        return false;
+        return reject("cannot discard incomplete WAL tail");
     }
     return true;
 }
@@ -848,10 +808,8 @@ static bool wal_open(Db* db, const char* path) {
     db->fd = file_open(path);
     if (db->fd < 0) return false;
     int64_t size = file_seek(db->fd, 0, SEEK_END);
-    if (size < 0 || (size == 0 && !file_sync_creation(path, db->fd))) {
-        fail("cannot prepare WAL file");
-        return false;
-    }
+    if (size < 0 || (size == 0 && !file_sync_creation(path, db->fd)))
+        return reject("cannot prepare WAL file");
     Buffer latest = {0};
     bool recovered = wal_replay(db, size, &latest);
     free(latest.data);
@@ -862,14 +820,12 @@ static bool wal_append(Db* db, const Snapshot* state) {
     Buffer payload = {0};
     if (!snapshot_encode(state, &payload)) {
         free(payload.data);
-        fail(out_of_memory);
-        return false;
+        return reject(out_of_memory);
     }
     if (db->wal_end > INT64_MAX - WAL_OVERHEAD ||
         payload.len > (uint64_t)(INT64_MAX - WAL_OVERHEAD - db->wal_end)) {
         free(payload.data);
-        fail("WAL file is too large");
-        return false;
+        return reject("WAL file is too large");
     }
     unsigned char header[WAL_HEADER_SIZE];
     memcpy(header, "KSL1", 4);
@@ -929,8 +885,7 @@ static bool token(Parser* p, char ch) {
 
 static bool expect(Parser* p, char ch, const char* error) {
     if (token(p, ch)) return true;
-    fail(error);
-    return false;
+    return reject(error);
 }
 
 static bool keyword(Parser* p, const char* word) {
@@ -947,8 +902,7 @@ static bool keyword(Parser* p, const char* word) {
 
 static bool expect_word(Parser* p, const char* word, const char* error) {
     if (keyword(p, word)) return true;
-    fail(error);
-    return false;
+    return reject(error);
 }
 
 static char* parse_name(Parser* p) {
@@ -970,23 +924,14 @@ static char* parse_name(Parser* p) {
 }
 
 static bool parse_digits(Parser* p, uint64_t max, uint64_t* value) {
-    if (!digit((unsigned char)*p->next)) {
-        fail("expected decimal digits");
-        return false;
-    }
+    if (!digit((unsigned char)*p->next)) return reject("expected decimal digits");
     uint64_t number = 0;
     do {
         unsigned d = (unsigned)(*p->next++ - '0');
-        if (number > (max - d) / 10) {
-            fail("SQL integer is out of range");
-            return false;
-        }
+        if (number > (max - d) / 10) return reject("SQL integer is out of range");
         number = number * 10 + d;
     } while (digit((unsigned char)*p->next));
-    if (ident_char((unsigned char)*p->next)) {
-        fail("invalid SQL number");
-        return false;
-    }
+    if (ident_char((unsigned char)*p->next)) return reject("invalid SQL number");
     *value = number;
     return true;
 }
@@ -996,10 +941,7 @@ static bool parse_text(Parser* p, Value* value) {
     size_t len = 0;
     for (;;) {
         char ch = *p->next++;
-        if (ch == '\0') {
-            fail("unterminated SQL text literal");
-            return false;
-        }
+        if (ch == '\0') return reject("unterminated SQL text literal");
         if (ch == '\'') {
             if (*p->next != '\'') break;
             ++p->next;
@@ -1007,10 +949,7 @@ static bool parse_text(Parser* p, Value* value) {
         ++len;
     }
     Text* text = text_alloc(len);
-    if (!text) {
-        fail(out_of_memory);
-        return false;
-    }
+    if (!text) return reject(out_of_memory);
     for (size_t i = 0; i < len; ++i) {
         char ch = *start++;
         text->bytes[i] = ch;
@@ -1030,17 +969,11 @@ static size_t find_binding(const Stmt* stmt, int64_t index) {
 static bool parse_parameter(Parser* p, Expr* expr, char marker) {
     uint64_t index;
     if (marker == '?') {
-        if (p->highest_parameter == INT64_MAX) {
-            fail("SQL parameter index is out of range");
-            return false;
-        }
+        if (p->highest_parameter == INT64_MAX) return reject("SQL parameter index is out of range");
         index = (uint64_t)p->highest_parameter + 1;
     } else {
         if (!parse_digits(p, INT64_MAX, &index)) return false;
-        if (!index) {
-            fail("SQL parameter indexes start at 1");
-            return false;
-        }
+        if (!index) return reject("SQL parameter indexes start at 1");
     }
     if (index > (uint64_t)p->highest_parameter) p->highest_parameter = (int64_t)index;
     Stmt* stmt = p->stmt;
@@ -1048,10 +981,7 @@ static bool parse_parameter(Parser* p, Expr* expr, char marker) {
     if (slot == SIZE_MAX) {
         Binding* grown = reserve_array(stmt->bindings, &stmt->binding_capacity,
                                        stmt->binding_count + 1, sizeof(Binding));
-        if (!grown) {
-            fail(out_of_memory);
-            return false;
-        }
+        if (!grown) return reject(out_of_memory);
         stmt->bindings = grown;
         slot = stmt->binding_count++;
         grown[slot] = (Binding){.index = (int64_t)index};
@@ -1073,12 +1003,9 @@ static bool parse_expr(Parser* p, Expr* expr) {
         expr->literal.type = VALUE_NULL;
         return true;
     }
-    if (keyword(p, "true")) {
-        expr->literal = (Value){.type = VALUE_BOOL, .as.integer = 1};
-        return true;
-    }
-    if (keyword(p, "false")) {
-        expr->literal.type = VALUE_BOOL;
+    bool is_true = keyword(p, "true");
+    if (is_true || keyword(p, "false")) {
+        expr->literal = (Value){.type = VALUE_BOOL, .as.integer = is_true};
         return true;
     }
     bool negative = ch == '-';
@@ -1103,9 +1030,11 @@ static Part* add_part(Parts* parts) {
     return part;
 }
 
-static bool parse_column(Parser* p, Part* part) {
+static Part* parse_named_part(Parser* p, Parts* parts) {
+    Part* part = add_part(parts);
+    if (!part) return NULL;
     part->name = parse_name(p);
-    return part->name != NULL;
+    return part->name ? part : NULL;
 }
 
 static bool parse_create(Parser* p) {
@@ -1119,20 +1048,17 @@ static bool parse_create(Parser* p) {
     stmt->table = parse_name(p);
     if (!stmt->table || !expect(p, '(', "expected column definitions")) return false;
     do {
-        Part* field = add_part(&stmt->fields);
-        if (!field || !parse_column(p, field)) return false;
+        Part* field = parse_named_part(p, &stmt->fields);
+        if (!field) return false;
         if (keyword(p, "int")) field->type = VALUE_INT;
         else if (keyword(p, "text")) field->type = VALUE_TEXT;
         else if (keyword(p, "bool")) field->type = VALUE_BOOL;
         else {
-            fail("expected INT, TEXT, or BOOL");
-            return false;
+            return reject("expected INT, TEXT, or BOOL");
         }
         for (size_t i = 0; i + 1 < stmt->fields.count; ++i) {
-            if (strcmp(stmt->fields.items[i].name, field->name) == 0) {
-                fail("duplicate column name");
-                return false;
-            }
+            if (strcmp(stmt->fields.items[i].name, field->name) == 0)
+                return reject("duplicate column name");
         }
     } while (token(p, ','));
     return expect(p, ')', "expected ')' after column definitions");
@@ -1140,8 +1066,7 @@ static bool parse_create(Parser* p) {
 
 static bool parse_projection(Parser* p) {
     do {
-        Part* field = add_part(&p->stmt->fields);
-        if (!field || !parse_column(p, field)) return false;
+        if (!parse_named_part(p, &p->stmt->fields)) return false;
     } while (token(p, ','));
     return true;
 }
@@ -1159,18 +1084,12 @@ static bool parse_insert(Parser* p) {
         !expect(p, '(', "expected '(' after VALUES")) return false;
     size_t count = 0;
     do {
-        if (named && count >= stmt->fields.count) {
-            fail("too many INSERT values");
-            return false;
-        }
+        if (named && count >= stmt->fields.count) return reject("too many INSERT values");
         Part* field = named ? &stmt->fields.items[count] : add_part(&stmt->fields);
         if (!field || !parse_expr(p, &field->expr)) return false;
         ++count;
     } while (token(p, ','));
-    if (count != stmt->fields.count) {
-        fail("too few INSERT values");
-        return false;
-    }
+    if (count != stmt->fields.count) return reject("too few INSERT values");
     return expect(p, ')', "expected ')' after INSERT values");
 }
 
@@ -1199,15 +1118,14 @@ static bool parse_comparison(Parser* p, Comparison* comparison) {
     return true;
 
 invalid:
-    fail("expected SQL comparison operator");
-    return false;
+    return reject("expected SQL comparison operator");
 }
 
 static bool parse_where(Parser* p) {
     if (!keyword(p, "where")) return true;
     do {
-        Part* field = add_part(&p->stmt->where);
-        if (!field || !parse_column(p, field) || !parse_comparison(p, &field->comparison) ||
+        Part* field = parse_named_part(p, &p->stmt->where);
+        if (!field || !parse_comparison(p, &field->comparison) ||
             !parse_expr(p, &field->expr)) return false;
     } while (keyword(p, "and"));
     return true;
@@ -1238,8 +1156,8 @@ static bool parse_update(Parser* p) {
     stmt->table = parse_name(p);
     if (!stmt->table || !expect_word(p, "set", "expected SET after UPDATE table")) return false;
     do {
-        Part* field = add_part(&stmt->fields);
-        if (!field || !parse_column(p, field) || !expect(p, '=', "expected '=' in UPDATE") ||
+        Part* field = parse_named_part(p, &stmt->fields);
+        if (!field || !expect(p, '=', "expected '=' in UPDATE") ||
             !parse_expr(p, &field->expr)) return false;
     } while (token(p, ','));
     return parse_where(p);
@@ -1272,11 +1190,9 @@ static bool parse_sql(Stmt* stmt, const char* sql) {
         token(&p, ';');
         whitespace(&p);
         if (*p.next == '\0') return true;
-        fail("unexpected SQL after statement");
-        return false;
+        return reject("unexpected SQL after statement");
     }
-    fail("unsupported SQL statement");
-    return false;
+    return reject("unsupported SQL statement");
 }
 
 typedef struct {
@@ -1295,10 +1211,7 @@ static bool resolve_parts(const Stmt* stmt, const Table* table, const Parts* par
                           bool assignments, Resolved** out) {
     if (!parts->count) return true;
     Resolved* resolved = calloc(parts->count, sizeof(Resolved));
-    if (!resolved) {
-        fail(out_of_memory);
-        return false;
-    }
+    if (!resolved) return reject(out_of_memory);
     *out = resolved;
     for (size_t i = 0; i < parts->count; ++i) {
         const Part* part = &parts->items[i];
@@ -1306,10 +1219,7 @@ static bool resolve_parts(const Stmt* stmt, const Table* table, const Parts* par
         if (part->name && resolve_column(table, part->name, &column) < 0) return false;
         if (assignments && part->name) {
             for (size_t prev = 0; prev < i; ++prev) {
-                if (resolved[prev].column == column) {
-                    fail("duplicate target column");
-                    return false;
-                }
+                if (resolved[prev].column == column) return reject("duplicate target column");
             }
         }
         Value value = part->expr.binding == SIZE_MAX
@@ -1317,10 +1227,8 @@ static bool resolve_parts(const Stmt* stmt, const Table* table, const Parts* par
         ValueType type = table->columns[column].type;
         if (type == VALUE_BOOL && value.type == VALUE_INT && part->expr.binding != SIZE_MAX &&
             (value.as.integer == 0 || value.as.integer == 1)) value.type = VALUE_BOOL;
-        if (value.type != type && value.type != VALUE_NULL) {
-            fail("value does not match SQL column type");
-            return false;
-        }
+        if (value.type != type && value.type != VALUE_NULL)
+            return reject("value does not match SQL column type");
         resolved[i] = (Resolved){column, value, part->comparison};
     }
     return true;
@@ -1457,20 +1365,18 @@ typedef struct {
     Value key;
 } Match;
 
-static int compare_matches_asc(const void* a, const void* b) {
-    const Match* first = a;
-    const Match* second = b;
+static int compare_match_keys(const Match* first, const Match* second, bool descending) {
     int order = compare_values(first->key, second->key);
-    if (order != 0) return order;
+    if (order != 0) return descending ? -order : order;
     return (first->row > second->row) - (first->row < second->row);
 }
 
+static int compare_matches_asc(const void* a, const void* b) {
+    return compare_match_keys(a, b, false);
+}
+
 static int compare_matches_desc(const void* a, const void* b) {
-    const Match* first = a;
-    const Match* second = b;
-    int order = compare_values(second->key, first->key);
-    if (order != 0) return order;
-    return (first->row > second->row) - (first->row < second->row);
+    return compare_match_keys(a, b, true);
 }
 
 static bool select_rows(Stmt* stmt, const Table* table, const size_t* projection,
@@ -1485,8 +1391,7 @@ static bool select_rows(Stmt* stmt, const Table* table, const size_t* projection
             Match* grown = reserve_array(matches, &capacity, count + 1, sizeof(Match));
             if (!grown) {
                 free(matches);
-                fail(out_of_memory);
-                return false;
+                return reject(out_of_memory);
             }
             matches = grown;
             matches[count++] = (Match){.row = row};
@@ -1512,8 +1417,7 @@ static bool select_rows(Stmt* stmt, const Table* table, const size_t* projection
         }
         if (!result.cells) {
             free(matches);
-            fail(out_of_memory);
-            return false;
+            return reject(out_of_memory);
         }
         for (size_t r = 0; r < count; ++r) {
             for (size_t c = 0; c < result.width; ++c) {
@@ -1555,14 +1459,8 @@ static bool wait_for_lease(Db* db) {
     while (!db->closed && db->owner && db->owner != thread_token) {
         cond_wait(&db->changed, &db->mutex);
     }
-    if (db->closed) {
-        fail("database is closed");
-        return false;
-    }
-    if (db->poisoned) {
-        fail("WAL outcome is uncertain; reopen the database");
-        return false;
-    }
+    if (db->closed) return reject("database is closed");
+    if (db->poisoned) return reject("WAL outcome is uncertain; reopen the database");
     return true;
 }
 
@@ -1749,10 +1647,8 @@ static void stmt_bind(int64_t id, int64_t index, ValueType type, int64_t integer
             } else if (!bytes) {
                 stmt->bind_error = "TEXT parameter is missing";
             } else {
-                size_t len = strlen(bytes);
-                Text* text = text_alloc(len);
+                Text* text = text_copy(bytes, strlen(bytes));
                 if (text) {
-                    memcpy(text->bytes, bytes, len);
                     next = (Value){.type = VALUE_TEXT, .as.text = text};
                 } else {
                     stmt->bind_error = out_of_memory;
@@ -1796,8 +1692,7 @@ int64_t keel_sql_stmt_exec(int64_t id) {
 static bool cursor_current(const Stmt* stmt) {
     uint64_t epoch = stmt->result.tx_epoch;
     if (!epoch || (stmt->db->owner && stmt->db->tx_epoch == epoch)) return true;
-    fail("SELECT cursor's transaction has ended");
-    return false;
+    return reject("SELECT cursor's transaction has ended");
 }
 
 int64_t keel_sql_stmt_step(int64_t id) {

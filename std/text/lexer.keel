@@ -1,0 +1,621 @@
+//! Compile-time deterministic DFA scanner (`@no_alloc @no_suspend` at runtime).
+//! Implements RFC-0018 Layer 2B (`MatchPolicy`, `LexRule`, `ByteScanner`, `CompiledLexer`, `compile_lexer`).
+
+package std.text
+
+@repr(.u8)
+pub enum MatchPolicy {
+    Longest,
+    First,
+}
+
+pub struct LexRule {
+    pub pattern: String,
+    pub tag: u16,
+}
+
+pub struct LexSpan {
+    pub tag: u16,
+    pub start: usize,
+    pub end: usize,
+}
+
+@repr(.u8)
+pub enum LexErr {
+    NoMatch,
+    InvalidUtf8,
+}
+
+/// Create a local view with the input slice and an initial cursor of zero.
+@view
+pub struct ByteScanner {
+    pub input: []u8,
+    pub cursor: usize,
+}
+
+impl ByteScanner {
+    @no_alloc
+    @no_suspend
+    @pure
+    pub fn is_eof(self) -> bool {
+        return (self.cursor as i64) >= self.input.len
+    }
+
+    @no_alloc
+    @no_suspend
+    @pure
+    pub fn remaining(self) -> []u8 {
+        let cur = self.cursor as i64
+        let n = self.input.len
+        if cur >= n { return self.input[n..n] }
+        return self.input[cur..n]
+    }
+
+    @no_alloc
+    @no_suspend
+    @pure
+    pub fn slice_span(self, span: LexSpan) -> []u8 {
+        let s = span.start as i64
+        let e = span.end as i64
+        return self.input[s..e]
+    }
+
+    @no_alloc
+    @no_suspend
+    @pure
+    pub fn parse_u64_span(self, span: LexSpan) -> Option[u64] {
+        let mut p = span.start as i64
+        let e = span.end as i64
+        if p < 0 || e <= p || e > self.input.len { return None }
+        let max_div: u64 = (1844674407370955161 as u64)
+        let mut acc: u64 = 0 as u64
+        while p < e {
+            let b = self.input[p]
+            if b < (48 as u8) || b > (57 as u8) { return None }
+            let d: u64 = (b - (48 as u8)) as u64
+            if acc > max_div || (acc == max_div && d > (5 as u64)) { return None }
+            acc = acc * (10 as u64) + d
+            p += 1
+        }
+        return Some(acc)
+    }
+}
+
+const DFA_DEAD: u16 = 65535 as u16
+const MAX_POS: i64 = 62
+const MAX_CLASSES: i64 = 32
+const MAX_DFA_STATES: i64 = 64
+
+pub struct CompiledLexer {
+    pub class_map: [256]u8,
+    pub num_classes: u16,
+    pub num_states: u16,
+    pub policy_first: bool,
+    pub accept_tag: [64]u16,
+    pub trans: [2048]u16,
+}
+
+impl CompiledLexer {
+    @no_alloc
+    @no_suspend
+    pub fn next(self, mut scanner: ByteScanner) -> Result[Option[LexSpan], LexErr] {
+        let n = scanner.input.len
+        let start = scanner.cursor as i64
+        if start >= n {
+            return Ok(None)
+        }
+        let stride = self.num_classes as i64
+        let mut state: i64 = 0
+        let mut pos = start
+        let mut best_tag: u16 = 0 as u16
+        let mut best_end: i64 = -1
+
+        while pos < n {
+            let b = scanner.input[pos] as i64
+            let cls = self.class_map[b] as i64
+            let next_st = self.trans[state * stride + cls]
+            if next_st == DFA_DEAD {
+                break
+            }
+            state = next_st as i64
+            pos += 1
+            let tag = self.accept_tag[state]
+            if tag != (0 as u16) {
+                best_tag = tag
+                best_end = pos
+                if self.policy_first {
+                    scanner.cursor = best_end as usize
+                    return Ok(Some(LexSpan {
+                        tag: best_tag,
+                        start: start as usize,
+                        end: best_end as usize,
+                    }))
+                }
+            }
+        }
+        if best_end > start {
+            scanner.cursor = best_end as usize
+            return Ok(Some(LexSpan {
+                tag: best_tag,
+                start: start as usize,
+                end: best_end as usize,
+            }))
+        }
+        return Err(LexErr.NoMatch)
+    }
+}
+
+// 256-byte sets represented as 8 x 32-bit lanes stored in i64 (0 .. 0xFFFF_FFFF)
+const ALL_32: i64 = 4294967295
+
+comptime fn b32_bit(ch: i64) -> i64 {
+    return 1 << (ch & 31)
+}
+
+comptime fn b32_shorthand_lane(esc: i64, lane: i64) -> i64 {
+    // Digits '0'..'9' (48..57) live in lane 1 (32..63), bits 16..25 = 1023 << 16 = 67043328
+    let digits_l1: i64 = 67043328
+    if esc == 100 || esc == 68 {
+        let m: i64 = if lane == 1 { digits_l1 } else { 0 }
+        return if esc == 68 { m ^ ALL_32 } else { m }
+    }
+    if esc == 119 || esc == 87 {
+        // '0'..'9' in lane 1; 'A'..'Z' (65..90) + '_' (95) in lane 2 (64..95): bits 1..26 + bit 31;
+        // 'a'..'z' (97..122) in lane 3 (96..127): bits 1..26
+        let alpha26: i64 = ((1 << 26) - 1) << 1
+        let mut m: i64 = 0
+        if lane == 1 { m = digits_l1 }
+        else if lane == 2 { m = alpha26 | (1 << 31) }
+        else if lane == 3 { m = alpha26 }
+        return if esc == 87 { m ^ ALL_32 } else { m }
+    }
+    if esc == 115 || esc == 83 {
+        // \t(9)..\r(13) in lane 0; ' '(32) in lane 1 bit 0
+        let mut m: i64 = 0
+        if lane == 0 { m = (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13) }
+        else if lane == 1 { m = 1 }
+        return if esc == 83 { m ^ ALL_32 } else { m }
+    }
+    let mut lit = esc
+    if esc == 110 { lit = 10 }
+    else if esc == 114 { lit = 13 }
+    else if esc == 116 { lit = 9 }
+    else if esc == 48 { lit = 0 }
+    if (lit >> 5) == lane {
+        return b32_bit(lit)
+    }
+    return 0
+}
+
+/// Compile an ordered fixed array of rules, for example
+/// `comptime compile_lexer[[2]LexRule](MatchPolicy.Longest, rules)`.
+/// Tag zero and rules that accept empty input are rejected. Equal-length
+/// matches prefer the earliest rule. First stops at the earliest accept.
+pub comptime fn compile_lexer[Rules](policy: MatchPolicy, rules: Rules) -> Result[CompiledLexer, String] {
+    let rule_count = rules.len as i64
+    if rule_count == 0 {
+        return Err("compile_lexer requires at least one LexRule")
+    }
+    if rule_count > 62 {
+        return Err("compile_lexer supports at most 62 rules per table")
+    }
+
+    let mut pos_count: i64 = 0
+    // Flat 62 * 8 = 496 lane words for 256-bit byte sets per NFA position
+    let mut pos_lanes: [512]i64 = [0; 512]
+    let mut follow: [64]i64 = [0; 64]
+    let mut pos_rule: [64]i64 = [0; 64]
+    let mut rule_tags: [64]u16 = [0 as u16; 64]
+    let mut start_mask: i64 = 0
+    let mut accept_pos_mask: i64 = 0
+
+    let mut alt_has: [24]bool = [false; 24]
+    let mut alt_null: [24]bool = [false; 24]
+    let mut alt_first: [24]i64 = [0; 24]
+    let mut alt_last: [24]i64 = [0; 24]
+    let mut alt_star: [24]bool = [false; 24]
+
+    let mut seq_has: [24]bool = [false; 24]
+    let mut seq_null: [24]bool = [false; 24]
+    let mut seq_first: [24]i64 = [0; 24]
+    let mut seq_last: [24]i64 = [0; 24]
+    let mut seq_star: [24]bool = [false; 24]
+
+    let mut lanes: [8]i64 = [0; 8]
+
+    let mut r: i64 = 0
+    while r < rule_count {
+        let rule = rules[r]
+        if rule.tag == (0 as u16) {
+            return Err("compile_lexer rule tag 0 is reserved; use tags >= 1")
+        }
+        rule_tags[r] = rule.tag
+        let pat = rule.pattern
+        let n = pat.len
+        if n == 0 {
+            return Err("compile_lexer rule pattern cannot be empty")
+        }
+
+        let mut depth: i64 = 0
+        alt_has[0] = false
+        seq_has[0] = false
+        let mut i: i64 = 0
+
+        while i < n {
+            let ch = pat[i]
+            if ch == (40 as u8) {
+                if depth + 1 >= 24 {
+                    return Err("lexer regex nesting depth exceeds limit (24)")
+                }
+                depth += 1
+                alt_has[depth] = false
+                seq_has[depth] = false
+                i += 1
+                continue
+            }
+            if ch == (124 as u8) {
+                if (seq_has[depth] == false) {
+                    return Err("empty regex branch is not allowed in lexer rule")
+                }
+                if (alt_has[depth] == false) {
+                    alt_null[depth] = seq_null[depth]
+                    alt_first[depth] = seq_first[depth]
+                    alt_last[depth] = seq_last[depth]
+                    alt_star[depth] = seq_star[depth]
+                    alt_has[depth] = true
+                } else {
+                    alt_null[depth] = alt_null[depth] || seq_null[depth]
+                    alt_first[depth] = alt_first[depth] | seq_first[depth]
+                    alt_last[depth] = alt_last[depth] | seq_last[depth]
+                    alt_star[depth] = alt_star[depth] || seq_star[depth]
+                }
+                seq_has[depth] = false
+                i += 1
+                if i >= n {
+                    return Err("empty trailing regex branch after `|`")
+                }
+                continue
+            }
+
+            let mut a_null = false
+            let mut a_first: i64 = 0
+            let mut a_last: i64 = 0
+            let mut a_star = false
+
+            if ch == (41 as u8) {
+                if depth == 0 {
+                    return Err("unexpected `)` in lexer rule")
+                }
+                if (seq_has[depth] == false) {
+                    return Err("empty regex group `()` is not allowed")
+                }
+                if (alt_has[depth] == false) {
+                    a_null = seq_null[depth]
+                    a_first = seq_first[depth]
+                    a_last = seq_last[depth]
+                    a_star = seq_star[depth]
+                } else {
+                    a_null = alt_null[depth] || seq_null[depth]
+                    a_first = alt_first[depth] | seq_first[depth]
+                    a_last = alt_last[depth] | seq_last[depth]
+                    a_star = alt_star[depth] || seq_star[depth]
+                }
+                depth -= 1
+                i += 1
+            } else if ch == (42 as u8) || ch == (43 as u8) || ch == (63 as u8) {
+                return Err("dangling quantifier in lexer rule")
+            } else if ch == (93 as u8) {
+                return Err("unmatched `]` in lexer rule")
+            } else {
+                let mut l: i64 = 0
+                while l < 8 {
+                    lanes[l] = 0
+                    l += 1
+                }
+
+                if ch == (91 as u8) {
+                    i += 1
+                    let mut neg = false
+                    if i < n && pat[i] == (94 as u8) {
+                        neg = true
+                        i += 1
+                    }
+                    let mut count: i64 = 0
+                    let mut closed = false
+                    while i < n {
+                        if pat[i] == (93 as u8) && count > 0 {
+                            i += 1
+                            closed = true
+                            break
+                        }
+                        let mut lo = pat[i] as i64
+                        let mut is_short = false
+                        if lo == 92 {
+                            i += 1
+                            if i >= n { return Err("unterminated escape inside `[...]`") }
+                            let esc = pat[i] as i64
+                            if esc == 100 || esc == 68 || esc == 119 || esc == 87 || esc == 115 || esc == 83 {
+                                let mut sl: i64 = 0
+                                while sl < 8 {
+                                    lanes[sl] = lanes[sl] | b32_shorthand_lane(esc, sl)
+                                    sl += 1
+                                }
+                                is_short = true
+                            } else if esc == 110 { lo = 10 }
+                            else if esc == 114 { lo = 13 }
+                            else if esc == 116 { lo = 9 }
+                            else { lo = esc }
+                        }
+                        i += 1
+                        count += 1
+                        if !is_short {
+                            if i + 1 < n && pat[i] == (45 as u8) && pat[i + 1] != (93 as u8) {
+                                i += 1
+                                let mut hi = pat[i] as i64
+                                if hi == 92 {
+                                    i += 1
+                                    if i >= n { return Err("unterminated escape in `[...]` range") }
+                                    let esc2 = pat[i] as i64
+                                    if esc2 == 110 { hi = 10 }
+                                    else if esc2 == 114 { hi = 13 }
+                                    else if esc2 == 116 { hi = 9 }
+                                    else { hi = esc2 }
+                                }
+                                i += 1
+                                if hi < lo { return Err("reversed character range in `[...]`") }
+                                let mut c = lo
+                                while c <= hi {
+                                    let ln = c >> 5
+                                    lanes[ln] = lanes[ln] | b32_bit(c)
+                                    c += 1
+                                }
+                            } else {
+                                let ln = lo >> 5
+                                lanes[ln] = lanes[ln] | b32_bit(lo)
+                            }
+                        }
+                    }
+                    if !closed {
+                        return Err("unclosed `[...]` character class in lexer rule")
+                    }
+                    if neg {
+                        let mut nl: i64 = 0
+                        while nl < 8 {
+                            lanes[nl] = lanes[nl] ^ ALL_32
+                            nl += 1
+                        }
+                    }
+                } else if ch == (46 as u8) {
+                    lanes[0] = ALL_32 ^ (1 << 10)
+                    let mut dl: i64 = 1
+                    while dl < 8 {
+                        lanes[dl] = ALL_32
+                        dl += 1
+                    }
+                    i += 1
+                } else if ch == (92 as u8) {
+                    if i + 1 >= n {
+                        return Err("trailing `\\` escape in lexer rule")
+                    }
+                    let esc = pat[i + 1] as i64
+                    let mut el: i64 = 0
+                    while el < 8 {
+                        lanes[el] = b32_shorthand_lane(esc, el)
+                        el += 1
+                    }
+                    i += 2
+                } else {
+                    let lit = ch as i64
+                    lanes[lit >> 5] = b32_bit(lit)
+                    i += 1
+                }
+
+                if pos_count >= MAX_POS {
+                    return Err("compile_lexer exceeded maximum NFA position budget (62)")
+                }
+                let pid = pos_count
+                let mut pl: i64 = 0
+                while pl < 8 {
+                    pos_lanes[pid * 8 + pl] = lanes[pl]
+                    pl += 1
+                }
+                pos_rule[pid] = r
+                pos_count = pid + 1
+                let pbit: i64 = 1 << pid
+                a_first = pbit
+                a_last = pbit
+            }
+
+            if i < n && (pat[i] == (42 as u8) || pat[i] == (43 as u8) || pat[i] == (63 as u8)) {
+                let q = pat[i]
+                i += 1
+                if i < n && (pat[i] == (42 as u8) || pat[i] == (43 as u8) || pat[i] == (63 as u8)) {
+                    return Err("nested ungrouped quantifier (`**`, `*+`, `++`) is rejected")
+                }
+                if (q == (42 as u8) || q == (43 as u8)) && (a_null || a_star) {
+                    return Err("nested unbounded repetition over nullable/repeated sub-expression is rejected (ReDoS/DFA explosion guard)")
+                }
+                if q == (42 as u8) || q == (43 as u8) {
+                    let mut p: i64 = 0
+                    while p < pos_count {
+                        if (a_last & (1 << p)) != 0 {
+                            follow[p] = follow[p] | a_first
+                        }
+                        p += 1
+                    }
+                    a_star = true
+                    if q == (42 as u8) { a_null = true }
+                } else {
+                    a_null = true
+                }
+            }
+
+            if (seq_has[depth] == false) {
+                seq_null[depth] = a_null
+                seq_first[depth] = a_first
+                seq_last[depth] = a_last
+                seq_star[depth] = a_star
+                seq_has[depth] = true
+            } else {
+                let prev_last = seq_last[depth]
+                let mut p: i64 = 0
+                while p < pos_count {
+                    if (prev_last & (1 << p)) != 0 {
+                        follow[p] = follow[p] | a_first
+                    }
+                    p += 1
+                }
+                if seq_null[depth] {
+                    seq_first[depth] = seq_first[depth] | a_first
+                }
+                if a_null {
+                    seq_last[depth] = prev_last | a_last
+                } else {
+                    seq_last[depth] = a_last
+                }
+                seq_null[depth] = seq_null[depth] && a_null
+                seq_star[depth] = seq_star[depth] || a_star
+            }
+        }
+
+        if depth != 0 {
+            return Err("unclosed `(` in lexer rule")
+        }
+        if (seq_has[0] == false) {
+            return Err("empty regex branch is not allowed in lexer rule")
+        }
+        let mut f_null = seq_null[0]
+        let mut f_first = seq_first[0]
+        let mut f_last = seq_last[0]
+        if alt_has[0] {
+            f_null = alt_null[0] || f_null
+            f_first = alt_first[0] | f_first
+            f_last = alt_last[0] | f_last
+        }
+        if f_null {
+            return Err("lexer rule cannot match the empty string (zero-length token loop hazard)")
+        }
+        start_mask = start_mask | f_first
+        accept_pos_mask = accept_pos_mask | f_last
+        r += 1
+    }
+
+    let mut class_map: [256]u8 = [0 as u8; 256]
+    let mut class_sigs: [32]i64 = [0; 32]
+    let mut num_classes: i64 = 0
+    let mut byte_val: i64 = 0
+    while byte_val < 256 {
+        let mut sig: i64 = 0
+        let ln = byte_val >> 5
+        let bt = b32_bit(byte_val)
+        let mut p: i64 = 0
+        while p < pos_count {
+            if (pos_lanes[p * 8 + ln] & bt) != 0 {
+                sig = sig | (1 << p)
+            }
+            p += 1
+        }
+        let mut found_cls: i64 = -1
+        let mut c: i64 = 0
+        while c < num_classes {
+            if class_sigs[c] == sig {
+                found_cls = c
+                break
+            }
+            c += 1
+        }
+        if found_cls < 0 {
+            if num_classes >= MAX_CLASSES {
+                return Err("compile_lexer exceeded byte equivalence class limit (32)")
+            }
+            found_cls = num_classes
+            class_sigs[num_classes] = sig
+            num_classes += 1
+        }
+        class_map[byte_val] = found_cls as u8
+        byte_val += 1
+    }
+
+    let mut dfa_sets: [64]i64 = [0; 64]
+    let mut accept_tag: [64]u16 = [0 as u16; 64]
+    let mut trans: [2048]u16 = [DFA_DEAD; 2048]
+
+    dfa_sets[0] = 0
+    let mut num_states: i64 = 1
+    let mut cur_state: i64 = 0
+
+    while cur_state < num_states {
+        let active_set = dfa_sets[cur_state]
+        if cur_state > 0 {
+            let acc_bits = active_set & accept_pos_mask
+            if acc_bits != 0 {
+                let mut best_rule: i64 = 999999
+                let mut p: i64 = 0
+                while p < pos_count {
+                    if (acc_bits & (1 << p)) != 0 {
+                        let pr = pos_rule[p]
+                        if pr < best_rule { best_rule = pr }
+                    }
+                    p += 1
+                }
+                if best_rule < rule_count {
+                    accept_tag[cur_state] = rule_tags[best_rule]
+                }
+            }
+        }
+
+        let mut avail: i64 = 0
+        if cur_state == 0 {
+            avail = start_mask
+        } else {
+            let mut p: i64 = 0
+            while p < pos_count {
+                if (active_set & (1 << p)) != 0 {
+                    avail = avail | follow[p]
+                }
+                p += 1
+            }
+        }
+
+        let mut c: i64 = 0
+        while c < num_classes {
+            let next_set = avail & class_sigs[c]
+            if next_set != 0 {
+                let mut target_st: i64 = -1
+                let mut s: i64 = 1
+                while s < num_states {
+                    if dfa_sets[s] == next_set {
+                        target_st = s
+                        break
+                    }
+                    s += 1
+                }
+                if target_st < 0 {
+                    if num_states >= MAX_DFA_STATES {
+                        return Err("compile_lexer DFA state count exceeded compile-time budget (64)")
+                    }
+                    target_st = num_states
+                    dfa_sets[num_states] = next_set
+                    num_states += 1
+                }
+                trans[cur_state * num_classes + c] = target_st as u16
+            }
+            c += 1
+        }
+        cur_state += 1
+    }
+
+    let is_first = match policy {
+        MatchPolicy.First => true,
+        MatchPolicy.Longest => false,
+    }
+
+    return Ok(CompiledLexer {
+        class_map: class_map,
+        num_classes: num_classes as u16,
+        num_states: num_states as u16,
+        policy_first: is_first,
+        accept_tag: accept_tag,
+        trans: trans,
+    })
+}

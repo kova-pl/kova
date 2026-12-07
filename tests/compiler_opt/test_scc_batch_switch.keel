@@ -1,0 +1,226 @@
+package compiler_opt_scc_batch_tests
+
+import stage1.opt.scc_batch_switch.{
+    SccBatchError, SccFunction, SccCall, scc_recompile_closure,
+    StateRootKind, StateRootField, StateRootLayout, StateRootTier, classify_state_root,
+    SccSlotUpdate, SccBatch, SccBatchSwitch,
+}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+
+fn function(component: i64, old_abi: Option[u64], new_abi: u64, body: bool, dto: bool) -> SccFunction {
+    return SccFunction { component: component, old_abi: old_abi, new_abi: new_abi, body_edited: body, dto_edited: dto }
+}
+
+fn field(id: u64, kind: StateRootKind, offset: i64, default_value: Option[i64]) -> StateRootField {
+    return StateRootField { id: id, kind: kind, offset: offset, default_value: default_value }
+}
+
+fn layout(size: i64, fields: Vec[StateRootField]) -> StateRootLayout {
+    return StateRootLayout { id: 99, size: size, fields: fields }
+}
+
+fn batch(epoch: u64, slab: u64, mask: u64, updates: Vec[SccSlotUpdate], state: StateRootLayout,
+        break_c_abi: bool) -> SccBatch {
+    return SccBatch {
+        base_epoch: epoch, slab_id: slab, required_slots: mask, updates: updates,
+        layout: state, pinned_c_abi_changed: break_c_abi,
+    }
+}
+
+fn assert_rejected[T](result: Result[T, SccBatchError], expected: SccBatchError) {
+    match result {
+        Ok(_) => { assert_msg(false, "expected batch rejection") },
+        Err(error) => { assert_eq(error, expected) },
+    }
+}
+
+fn assert_tier(result: Result[StateRootTier, SccBatchError], expected: StateRootTier) {
+    let tier = result catch { assert_msg(false, "expected compatible StateRoot"); return }
+    assert_eq(tier, expected)
+}
+
+fn assert_published(result: Result[u64, SccBatchError], expected: u64) {
+    let epoch = result catch { assert_msg(false, "expected successful publication"); return }
+    assert_eq(epoch, expected)
+}
+
+fn assert_word(result: Option[u64], expected: u64) {
+    let Some(value) = result else { assert_msg(false, "expected pinned StateRoot field"); return }
+    assert_eq(value, expected)
+}
+
+@test("SCC invalidation includes ABI callers, DTO users and whole affected components")
+fn test_scc_closure() -> Result[void, String] {
+    let functions = Vec[SccFunction].new()
+    defer functions.destroy()
+    functions.push(function(0, Some(10), 11, false, false))
+    functions.push(function(0, Some(20), 20, false, false))
+    functions.push(function(2, Some(30), 30, false, false))
+    functions.push(function(2, Some(40), 40, false, false))
+    functions.push(function(4, Some(50), 50, false, false))
+    functions.push(function(5, None, 60, false, false))
+    functions.push(function(6, Some(70), 70, false, true))
+    functions.push(function(7, Some(80), 80, true, false))
+    let calls = Vec[SccCall].new()
+    defer calls.destroy()
+    calls.push(SccCall { caller: 0, callee: 1 })
+    calls.push(SccCall { caller: 1, callee: 0 })
+    calls.push(SccCall { caller: 2, callee: 0 })
+    calls.push(SccCall { caller: 4, callee: 2 })
+    let selected = scc_recompile_closure(functions, calls) catch { return Err("plan affected functions") }
+    defer selected.destroy()
+    assert_eq(selected.len(), 7)
+    let mut i = 0
+    while i < selected.len() {
+        assert_eq(selected.index_get(i), if i < 4 { i } else { i + 1 })
+        i += 1
+    }
+    calls.push(SccCall { caller: 8, callee: 0 })
+    match scc_recompile_closure(functions, calls) {
+        Ok(unexpected) => { unexpected.destroy(); return Err("accepted invalid caller index") },
+        Err(error) => { assert_eq(error, SccBatchError.InvalidGraph) },
+    }
+    return Ok(void)
+}
+
+@test("StateRoot classifies reorder, signed widening and ABI or resource rejection")
+fn test_scc_state_classifier() -> Result[void, String] {
+    let old_fields = Vec[StateRootField].new()
+    defer old_fields.destroy()
+    old_fields.push(field(1, StateRootKind.I32, 0, None))
+    old_fields.push(field(2, StateRootKind.I64, 8, None))
+    let old = layout(16, old_fields)
+    let next_fields = Vec[StateRootField].new()
+    defer next_fields.destroy()
+    next_fields.push(old_fields.index_get(1))
+    next_fields.push(old_fields.index_get(0))
+    assert_tier(classify_state_root(old, layout(16, next_fields), false), StateRootTier.InPlace)
+    next_fields.set(0, field(2, StateRootKind.I64, 0, None))
+    next_fields.set(1, field(1, StateRootKind.I64, 8, None))
+    next_fields.push(field(3, StateRootKind.I64, 16, Some(99)))
+    let next = layout(24, next_fields)
+    assert_tier(classify_state_root(old, next, false), StateRootTier.Projected)
+    assert_rejected(classify_state_root(old, next, true), SccBatchError.PinnedCAbiBreak)
+    assert_rejected(classify_state_root(next, old, false), SccBatchError.IncompatibleFieldType)
+    next_fields.set(2, field(3, StateRootKind.RawHandle, 16, Some(5)))
+    assert_rejected(classify_state_root(old, next, false), SccBatchError.NonDefaultResourceField)
+    next_fields.set(2, field(3, StateRootKind.I64, 16, None))
+    assert_rejected(classify_state_root(old, next, false), SccBatchError.NonDefaultResourceField)
+    next_fields.set(2, field(3, StateRootKind.I64, 12, Some(5)))
+    assert_rejected(classify_state_root(old, next, false), SccBatchError.InvalidLayout)
+    next_fields.set(2, field(2, StateRootKind.I64, 16, Some(5)))
+    assert_rejected(classify_state_root(old, next, false), SccBatchError.InvalidLayout)
+    return Ok(void)
+}
+
+@test("SCC publication switches both slots and projected state while old requests stay pinned")
+fn test_scc_epoch_publication() -> Result[void, String] {
+    let old_fields = Vec[StateRootField].new()
+    defer old_fields.destroy()
+    old_fields.push(field(1, StateRootKind.I32, 0, None))
+    old_fields.push(field(2, StateRootKind.I64, 8, None))
+    let old = layout(16, old_fields)
+    let state = Bytes.owned_with_capacity(16) catch { return Err("allocate boot state") }
+    defer state.destroy()
+    state.set_len(16)
+    let updates = Vec[SccSlotUpdate].new()
+    defer updates.destroy()
+    updates.push(SccSlotUpdate { slot: 0, entry: 100 })
+    updates.push(SccSlotUpdate { slot: 1, entry: 101 })
+    let rt = SccBatchSwitch.create(old, state, updates) catch { return Err("create batch switch") }
+    defer rt.destroy()
+    let Some(boot) = rt.acquire() else { return Err("pin boot epoch") }
+    assert_eq(boot, 0)
+    assert(rt.set_state_word(boot, 1, 0xfffffffd))
+    assert(rt.set_state_word(boot, 2, 4242))
+
+    let next_fields = Vec[StateRootField].new()
+    defer next_fields.destroy()
+    next_fields.push(field(2, StateRootKind.I64, 0, None))
+    next_fields.push(field(1, StateRootKind.I64, 8, None))
+    next_fields.push(field(3, StateRootKind.I64, 16, Some(99)))
+    let next = layout(24, next_fields)
+    updates.set(0, SccSlotUpdate { slot: 0, entry: 200 })
+    updates.set(1, SccSlotUpdate { slot: 0, entry: 201 })
+    assert_rejected(rt.publish(batch(boot, 1, 3, updates, next, false)), SccBatchError.InvalidSlots)
+    updates.set(1, SccSlotUpdate { slot: 1, entry: 201 })
+    assert_rejected(rt.publish(batch(boot, 1, 7, updates, next, false)), SccBatchError.InvalidSlots)
+    assert_rejected(rt.publish(batch(boot, 1, 3, updates, next, true)), SccBatchError.PinnedCAbiBreak)
+    next_fields.set(2, field(3, StateRootKind.RawHandle, 16, None))
+    assert_rejected(rt.publish(batch(boot, 1, 3, updates, next, false)), SccBatchError.NonDefaultResourceField)
+    assert_eq(rt.active_epoch(), boot)
+    assert_eq(rt.live_epochs(), 1)
+    assert(!rt.slab_live(1))
+    assert_word(rt.state_word(boot, 1), 0xfffffffd)
+
+    next_fields.set(2, field(3, StateRootKind.I64, 16, Some(99)))
+    assert_published(rt.publish(batch(boot, 1, 3, updates, next, false)), 1)
+    let Some(current) = rt.acquire() else { return Err("pin published batch") }
+    let Some(boot_0) = rt.binding(boot, 0) else { return Err("read boot slot 0") }
+    let Some(boot_1) = rt.binding(boot, 1) else { return Err("read boot slot 1") }
+    let Some(current_0) = rt.binding(current, 0) else { return Err("read current slot 0") }
+    let Some(current_1) = rt.binding(current, 1) else { return Err("read current slot 1") }
+    assert_eq(boot_0.entry, 100)
+    assert_eq(boot_1.entry, 101)
+    assert_eq(current_0.entry, 200)
+    assert_eq(current_1.entry, 201)
+    assert_word(rt.state_word(current, 1), 0xfffffffffffffffd)
+    assert_word(rt.state_word(current, 2), 4242)
+    assert_word(rt.state_word(current, 3), 99)
+    assert(rt.set_state_word(boot, 2, 7))
+    assert_word(rt.state_word(current, 2), 4242)
+    assert_rejected(rt.publish(batch(boot, 2, 3, updates, next, false)), SccBatchError.StaleEpoch)
+    assert(rt.release(boot))
+    assert(rt.binding(boot, 0).is_none())
+    assert(!rt.release(boot))
+
+    let _ = updates.pop()
+    updates.set(0, SccSlotUpdate { slot: 0, entry: 300 })
+    assert_published(rt.publish(batch(current, 2, 1, updates, next, false)), 2)
+    assert(rt.release(current))
+    assert(rt.slab_live(1))
+    let Some(carried) = rt.acquire() else { return Err("pin carried binding") }
+    let Some(carried_1) = rt.binding(carried, 1) else { return Err("read carried slot") }
+    assert_eq(carried_1.slab_id, 1)
+    assert_eq(carried_1.entry, 201)
+    updates.set(0, SccSlotUpdate { slot: 1, entry: 401 })
+    assert_published(rt.publish(batch(carried, 3, 2, updates, next, false)), 3)
+    assert(rt.slab_live(1))
+    assert(rt.release(carried))
+    assert(!rt.slab_live(1))
+    assert_eq(rt.live_epochs(), 1)
+    return Ok(void)
+}
+
+@test("SCC epoch capacity preserves pinned generations and permits retry after release")
+fn test_scc_epoch_limit() -> Result[void, String] {
+    let fields = Vec[StateRootField].new()
+    defer fields.destroy()
+    let updates = Vec[SccSlotUpdate].new()
+    defer updates.destroy()
+    let state = Bytes.owned_with_capacity(0) catch { return Err("allocate empty StateRoot") }
+    defer state.destroy()
+    let empty = layout(0, fields)
+    let rt = SccBatchSwitch.create(empty, state, updates) catch { return Err("create batch switch") }
+    defer rt.destroy()
+    let mut epoch: u64 = 0
+    while epoch < 63 {
+        let Some(pin) = rt.acquire() else { return Err("pin generation") }
+        assert_eq(pin, epoch)
+        assert_published(rt.publish(batch(epoch, 0, 0, updates, empty, false)), epoch + 1)
+        epoch += 1
+    }
+    let Some(last) = rt.acquire() else { return Err("pin final generation") }
+    assert_eq(last, 63)
+    assert_eq(rt.live_epochs(), 64)
+    assert_rejected(rt.publish(batch(last, 0, 0, updates, empty, false)), SccBatchError.EpochLimit)
+    assert_eq(rt.active_epoch(), last)
+    assert(rt.release(0))
+    assert_published(rt.publish(batch(last, 0, 0, updates, empty, false)), 64)
+    assert_eq(rt.live_epochs(), 64)
+    assert(rt.release(last))
+    assert_eq(rt.live_epochs(), 63)
+    assert(!rt.release(0))
+    return Ok(void)
+}
