@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""Audit seed and production reachability and verify native runtime link providers."""
+
+import argparse
+from collections import defaultdict
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+from check_rt_abi_parity import ROOT, nm_definitions, normalize, object_format
+
+
+BUCKETS = ("seed_only", "shared", "production_only", "unreferenced_or_internal")
+IDENT = r"[A-Za-z_]\w*"
+COMMENTS = r"//[^\n]*|/\*[\s\S]*?\*/"
+QUOTED = r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`[^`]*`'''
+NONCODE = re.compile(rf"(?P<comment>{COMMENTS})|{QUOTED}")
+PARENS = re.compile(r"[()]")
+BODY_START = re.compile(r"\s*\{")
+C_PREFIX = rf"(?P<type>(?:{IDENT}[\s*]+)+?)"
+C_FUNCTION = re.compile(rf"^[ \t]*{C_PREFIX}(?P<name>{IDENT})\s*\(", re.M | re.ASCII)
+C_DATA = re.compile(
+    rf"^{C_PREFIX}(?P<name>{IDENT})\s*(?:\[[^\n;]*\]\s*)?(?P<end>[=;])",
+    re.M | re.ASCII,
+)
+C_DIRECTIVE = re.compile(r"^[ \t]*\#(?:[^\n\\]|\\[^\n]|\\\n)*", re.M)
+C_ATTRIBUTE = re.compile(r"\b(?:__attribute__|__declspec|KEEL_WASM_HOST_EXPORT)\s*\(")
+C_NONDEFINITION = frozenset(("static", "typedef", "return", "else", "goto"))
+KOVA_EXPORT = re.compile(
+    rf'@export\s*(?:\(\s*(?:symbol\s*:\s*)?"(?P<alias>{IDENT})"\s*\))?'
+    rf'(?:\s*@\w+(?:\([^\n]*\))?)*\s+(?:pub\s+)?(?:unsafe\s+)?'
+    rf'(?:extern\s+"C"\s+)?fn\s+(?P<name>{IDENT})\b'
+)
+KOVA_EXTERN = re.compile(rf'\bextern\s+"C"\s+fn\s+({IDENT})\s*\(')
+IR_GLOBAL = re.compile(rf'@(?:"({IDENT})"|({IDENT})(?![\w.$-]))')
+IR_DEFINITION = re.compile(
+    rf'^\s*(?:define\b[^@\n]*@(?:"({IDENT})"|({IDENT})(?![\w.$-]))'
+    rf'|@(?:"({IDENT})"|({IDENT})(?![\w.$-]))[ \t]*=(?![ \t]*extern(?:al|_weak)\b))',
+    re.M,
+)
+
+FILE_SUBSYSTEM = {
+    "bytes": "mem", "carrier": "sched", "collections": "mem", "coro": "sched",
+    "err": "core", "host": "os", "http": "net", "keel": "core", "stack": "sched",
+    "stackless": "sched", "tls": "net", "types": "mem", "wasip2": "os", "wasm": "core",
+}
+SYMBOL_SUBSYSTEM = (
+    ("chan", ("vthread_chan_", "vthread_slot_", "sync_chan_", "sync_permit_", "chan_",
+              "abi_select_")),
+    ("sched", ("vthread_", "ws_sched_", "local_sched_", "os_sched_", "sched_", "sl_",
+               "stackless_", "coro_", "task_")),
+    ("mem", ("mem_", "alloc_", "arena_", "borrow_", "chunk_", "island_", "gc_",
+             "bytes_", "str_", "buf_", "ivec_", "svec_", "typed_buf_", "collection_")),
+    ("obs", ("obs_",)),
+    ("sync", ("sync_", "mutex_", "sem_", "completion_", "cancel_", "wait_")),
+    ("net", ("net_", "tcp_", "udp_", "dns_", "http_", "tls_")),
+    ("fs", ("fs_", "file_", "path_", "read_file", "write_file", "remove_file",
+            "remove_dir", "make_temp_dir")),
+    ("os", ("os_", "host_", "env_", "crypto_", "argc", "argv", "monotonic_", "wall_")),
+    ("io", ("io_", "print", "eprint", "offload_", "reactor_")),
+    ("debug", ("debug_", "crash_")),
+)
+
+
+def read_text(path):
+    return path.read_text(encoding="utf-8")
+
+
+def closing_paren(source, opening):
+    depth = 1
+    for match in PARENS.finditer(source, opening + 1):
+        depth += 1 if match[0] == "(" else -1
+        if depth == 0:
+            return match.end()
+    return len(source)
+
+
+def mask_comments(source, *, strings=False):
+    def replacement(match):
+        if match.lastgroup == "comment" or strings:
+            return "\n" * match[0].count("\n") or " "
+        return match[0]
+
+    return NONCODE.sub(replacement, source)
+
+
+def c_symbols(source):
+    source = mask_comments(source, strings=True)
+    # A platform-specific #define can rename a function declarator, as with
+    # KEEL_ENTRY_FALLBACK in rt_keel_abi.c. Inventory both target variants.
+    aliases = defaultdict(set)
+    for macro, name in re.findall(r"^[ \t]*#define[ \t]+([A-Z_]\w*)[ \t]+([a-z_]\w*)[ \t]*$", source, re.M):
+        aliases[macro].add(name)
+    source = C_DIRECTIVE.sub("\n", source)
+    parts = []
+    cursor = 0
+    for match in C_ATTRIBUTE.finditer(source):
+        if match.start() >= cursor:
+            parts.append(source[cursor:match.start()])
+            cursor = closing_paren(source, match.end() - 1)
+    parts.append(source[cursor:])
+    source = " ".join(parts)
+    for match in C_FUNCTION.finditer(source):
+        if C_NONDEFINITION.intersection(re.findall(IDENT, match["type"])):
+            continue
+        end = closing_paren(source, match.end() - 1)
+        if BODY_START.match(source, end):
+            yield from aliases.get(match["name"], {match["name"]})
+    for match in C_DATA.finditer(source):
+        types = set(re.findall(IDENT, match["type"]))
+        if (not types & C_NONDEFINITION and types not in ({"struct"}, {"union"}, {"enum"})
+                and (match["end"] == "=" or "extern" not in types)):
+            yield match["name"]
+
+
+def subsystem(name, path):
+    short = re.sub(r"^(?:keel_|kova_)(?:rt_)?", "", name)
+    for label, prefixes in SYMBOL_SUBSYSTEM:
+        if short.startswith(prefixes):
+            return label
+    stem = path.stem.removeprefix("rt_").split("_")[0]
+    return FILE_SUBSYSTEM.get(stem, stem if stem in dict(SYMBOL_SUBSYSTEM) else "core")
+
+
+def c_inventory(root):
+    definitions = defaultdict(set)
+    for path in sorted((root / "src/runtime").glob("*.c")):
+        for name in c_symbols(read_text(path)):
+            definitions[name].add(path.relative_to(root))
+    return dict(definitions)
+
+
+def kova_exports(root):
+    exports = set()
+    for path in sorted((root / "rt").rglob("c_abi_exports.keel")):
+        source = mask_comments(read_text(path))
+        exports.update(match["alias"] or match["name"] for match in KOVA_EXPORT.finditer(source))
+        for match in KOVA_EXTERN.finditer(source):
+            end = closing_paren(source, match.end() - 1)
+            if re.match(r"(?:[ \t]*->[^\n;{]+)?\s*\{", source[end:]):
+                exports.add(match[1])
+    return exports
+
+
+def production_source_references(root, candidates):
+    prefixes = "|".join(re.escape(prefix) for prefix in sorted({name[:4] for name in candidates}))
+    tokens = re.compile(
+        rf"{COMMENTS}|(?P<string>{QUOTED})|\bfn\s+{IDENT}(?=\s*[(\[])"
+        rf"|\b(?P<symbol>(?:{prefixes})\w*)\b", re.ASCII,
+    )
+    found = set()
+    for directory in ("stage1", "std", "rt", "tests"):
+        for path in sorted((root / directory).rglob("*.keel")):
+            source = read_text(path)
+            for literal, symbol in tokens.findall(source):
+                if symbol in candidates:
+                    found.add(symbol)
+                elif literal and directory == "stage1":
+                    # Stage-1 also emits runtime references as LLVM IR strings.
+                    # Keep exact symbol literals such as the llvm_ir_stackless constants.
+                    if literal[1:-1] in candidates:
+                        found.add(literal[1:-1])
+                    found.update((a or b) for a, b in IR_GLOBAL.findall(literal) if (a or b) in candidates)
+    return found
+
+
+def llvm_tools(tool):
+    if found := shutil.which(tool):
+        yield found
+    if brew := shutil.which("brew"):
+        candidate = Path(brew).parent.parent / "opt/llvm/bin" / tool
+        if candidate.is_file():
+            yield str(candidate)
+
+
+def nm_commands(explicit=None):
+    if explicit:
+        return [explicit]
+    return list(dict.fromkeys([*llvm_tools("llvm-nm"), *filter(None, (shutil.which("nm"),))]))
+
+
+def nm_undefined(output):
+    for line in output.splitlines():
+        if match := re.fullmatch(r"\s*(\S+)\s+[Uwv](?:\s+[\da-fA-F]+){0,2}\s*", line):
+            yield match[1]
+
+
+def nm_symbols(path, commands, *, undefined=False):
+    fmt = object_format(path)
+    failures = []
+    parse = nm_undefined if undefined else nm_definitions
+    for command in commands:
+        try:
+            result = subprocess.run([command, "-P", "-g", str(path.resolve())],
+                                    capture_output=True, text=True, errors="replace",
+                                    env={**os.environ, "LC_ALL": "C"})
+        except OSError as error:
+            failures.append(f"{Path(command).name}: {error.strerror}")
+            continue
+        # Some nm versions return success for a bitcode archive they could
+        # not decode. Treat reported inspection errors as tool failures.
+        if result.returncode == 0 and not re.search(r"error:|plugin needed", result.stderr, re.I):
+            return {normalize(name, fmt) for name in parse(result.stdout)}
+        failures.append(f"{Path(command).name}: {result.stderr.strip() or result.returncode}")
+    raise ValueError(f"cannot read symbols from {path}: " + "; ".join(failures or ["install llvm-nm or nm"]))
+
+
+def seed_symbol_list(path, candidates):
+    found = set()
+    for line in read_text(path).splitlines():
+        fields = line.partition("#")[0].split()
+        if len(fields) == 1:
+            found.add(fields[0])
+        elif len(fields) >= 2 and fields[1] in ("U", "w", "v"):
+            found.add(fields[0])
+        elif len(fields) == 2 and fields[0] in ("U", "w", "v"):
+            found.add(fields[1])
+    return found | {name[1:] for name in found if name.startswith("_") and name not in candidates}
+
+
+def ir_references(source):
+    source = re.sub(r';(?=(?:[^"\n]*"[^"\n]*")*[^"\n]*$)[^\n]*', "", source, flags=re.M)
+    defined = {next(name for name in match if name) for match in IR_DEFINITION.findall(source)}
+    return {a or b for a, b in IR_GLOBAL.findall(source)} - defined
+
+
+def fallback_seed(path, raw, candidates):
+    if not raw.startswith((b"BC\xc0\xde", b"\xde\xc0\x17\x0b")):
+        source = raw.decode("utf-8")
+        if re.search(r"^\s*(?:@|(?:declare|define|source_filename|target triple)\b)", source, re.M):
+            return ir_references(source), "llvm_ir", path
+        raise ValueError(f"{path}: expected LLVM bitcode or textual LLVM IR")
+    companion = path.with_suffix(".ll")
+    if companion.is_file():
+        return ir_references(read_text(companion)), "llvm_ir", companion
+    # KIR records explicit externs but the compiler can add calls when
+    # lowering them. Also protect names visible in the bitcode string data.
+    # Substring matches can overattribute seed use, so label this evidence.
+    companion = path.with_suffix(".kir")
+    found = set()
+    if companion.is_file():
+        found.update(re.findall(rf"^EXT\s+({IDENT})\b", read_text(companion), re.M))
+    groups = defaultdict(list)
+    for name in candidates:
+        encoded = name.encode()
+        groups[encoded[:4]].append(encoded)
+    if groups:
+        prefixes = b"|".join(re.escape(prefix) for prefix in sorted(groups))
+        for match in re.finditer(rb"(?=(" + prefixes + rb"))", raw):
+            found.update(name.decode() for name in groups[match[1]] if raw.startswith(name, match.start()))
+    return found, "conservative_kir_and_bitcode_strings" if companion.is_file() else "conservative_bitcode_strings", path
+
+
+def relative(path, root):
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except ValueError:
+        return path.as_posix()
+
+
+def seed_references(args, root, candidates):
+    if args.seed_symbols_file:
+        path = args.seed_symbols_file
+        return seed_symbol_list(path, candidates), [{"method": "symbol_list", "path": relative(path, root)}]
+    paths = [args.seed_bc] if args.seed_bc else sorted((root / "bootstrap").glob("*.bc"))
+    if not paths:
+        raise ValueError("no bootstrap/*.bc found; supply --seed-bc or --seed-symbols-file")
+    commands = nm_commands(args.nm)
+    found, evidence = set(), []
+    for path in paths:
+        with path.open("rb") as stream:
+            binary = stream.read(4) in (b"BC\xc0\xde", b"\xde\xc0\x17\x0b")
+        try:
+            if not binary:
+                symbols, method, source = fallback_seed(path, path.read_bytes(), candidates)
+            else:
+                symbols, method, source = nm_symbols(path, commands, undefined=True), "nm_undefined", path
+        except ValueError:
+            if args.nm or not binary:
+                raise
+            symbols, method, source = fallback_seed(path, path.read_bytes(), candidates)
+        found.update(symbols)
+        evidence.append({"method": method, "path": relative(source, root)})
+    return found, evidence
+
+
+def audit_reachability(args, root):
+    definitions = c_inventory(root)
+    if not definitions:
+        raise ValueError("no exported C runtime definitions found in src/runtime/*.c")
+    exports = kova_exports(root)
+    candidates = definitions.keys() | exports
+    seed, evidence = seed_references(args, root, candidates)
+    if args.prod_obj:
+        production = nm_symbols(args.prod_obj, nm_commands(args.nm), undefined=True)
+        production_evidence = {"method": "nm_undefined", "path": relative(args.prod_obj, root)}
+    else:
+        production = production_source_references(root, candidates)
+        production_evidence = {"method": "keel_source", "paths": ["stage1", "std", "rt", "tests"]}
+
+    subsystems = defaultdict(lambda: dict.fromkeys(BUCKETS, 0))
+    totals = dict.fromkeys(BUCKETS, 0)
+    symbols = {}
+    for name, paths in sorted(definitions.items()):
+        if name in seed:
+            bucket = "shared" if name in production else "seed_only"
+        else:
+            bucket = "production_only" if name in production else "unreferenced_or_internal"
+        sources = sorted(paths)
+        group = subsystem(name, sources[0])
+        symbols[name] = {"subsystem": group, "bucket": bucket, "kova_exported": name in exports,
+                         "c_sources": [path.as_posix() for path in sources]}
+        subsystems[group][bucket] += 1
+        totals[bucket] += 1
+    ranked = sorted((name for name in subsystems if subsystems[name]["production_only"]),
+                    key=lambda name: (-subsystems[name]["production_only"], name))
+    return {
+        "seed_evidence": evidence, "production_evidence": production_evidence,
+        "symbols": symbols, "subsystems": dict(subsystems), "totals": totals,
+        "top_production_only": [{"subsystem": name, "count": subsystems[name]["production_only"]}
+                                for name in ranked],
+        "kova_exports": sorted(exports),
+    }
+
+
+def print_reachability(report):
+    print("# Runtime symbol reachability\n")
+    print("Seed evidence — " + ", ".join(f'`{item["path"]}` ({item["method"]})'
+                                         for item in report["seed_evidence"]))
+    print(f'Production evidence — {report["production_evidence"]["method"]}\n')
+    print("| Subsystem | " + " | ".join(BUCKETS) + " |")
+    print("| --- | " + " | ".join("---:" for _ in BUCKETS) + " |")
+    for name, counts in [*sorted(report["subsystems"].items()), ("**Total**", report["totals"])]:
+        print(f"| {name} | " + " | ".join(str(counts[bucket]) for bucket in BUCKETS) + " |")
+    top = ", ".join(f'{item["subsystem"]} ({item["count"]})' for item in report["top_production_only"][:5])
+    print(f"\n**Top production_only cutover candidates** — {top or 'none'}")
+    if sched := report["subsystems"].get("sched"):
+        print(f'\n**sched pilot** — {sched["production_only"]} production_only, '
+              f'{sched["shared"]} shared, {sched["seed_only"]} seed_only.')
+    print(f'\nKova C ABI exports ({len(report["kova_exports"])}) — '
+          + (", ".join(f"`{name}`" for name in report["kova_exports"]) or "none"))
+
+
+def main(argv=None, *, root=ROOT):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--audit-reachability", action="store_true", help="audit runtime references (default)")
+    parser.add_argument("--json", action="store_true", help="emit a JSON report")
+    parser.add_argument("--nm", "--llvm-nm", help="path or name of an nm-compatible executable")
+    seed = parser.add_mutually_exclusive_group()
+    seed.add_argument("--seed-bc", type=Path, help="seed bitcode or textual LLVM IR")
+    seed.add_argument("--seed-symbols-file", type=Path, help="seed undefined names, one per line or nm output")
+    parser.add_argument("--prod-obj", type=Path, help="read production undefined symbols from a native object")
+    args = parser.parse_args(argv)
+    try:
+        report = audit_reachability(args, root)
+    except (OSError, ValueError) as error:
+        parser.exit(2, f"{parser.prog}: {error}\n")
+    if args.json:
+        print(json.dumps(report, indent=2, sort_keys=True))
+    else:
+        print_reachability(report)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
