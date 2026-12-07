@@ -207,6 +207,8 @@ struct CompilerState {
     function_template_index: i64,
     trait_impl_index: i64,
     aggregates: i64,
+    structural_types: StateCell,
+    structural_type_count: StateCell,
     aggregate_templates: i64,
     type_aliases: i64,
     fn_template_names: i64,
@@ -663,6 +665,8 @@ fn st_new(running_tests: bool) -> CompilerState {
         function_template_index: sym_index_new(),
         trait_impl_index: pair_index_new(),
         aggregates: ivec_new(),
+        structural_types: new_state_cell(0),
+        structural_type_count: new_state_cell(0),
         aggregate_templates: ivec_new(),
         type_aliases: ivec_new(),
         fn_template_names: svec_new(),
@@ -1706,11 +1710,12 @@ fn kir_error_members(st: CompilerState, ty: i64) -> String {
 }
 
 fn same_numbers(left: i64, right: i64) -> bool {
-    if ivec_len(left) != ivec_len(right) {
+    let count = ivec_len(left)
+    if count != ivec_len(right) {
         return false
     }
     let mut i: i64 = 0
-    while i < ivec_len(left) {
+    while i < count {
         if ivec_get(left, i) != ivec_get(right, i) {
             return false
         }
@@ -1719,21 +1724,83 @@ fn same_numbers(left: i64, right: i64) -> bool {
     return true
 }
 
-fn intern_type(st: CompilerState, pos: i64, kind: i64, types: i64) -> i64 {
-    let table: i64 = aggregate_table(st)
-    let mut ty: i64 = first_aggregate_type()
-    while ty < ivec_len(table) + first_aggregate_type() {
-        if aggregate_kind(st, ty) == kind && same_numbers(member_types(st, ty), types) {
-            return ty
+fn structural_type_hash(kind: i64, types: i64) -> i64 {
+    let count = ivec_len(types)
+    let mut hash = kind.bitcast[u64]()
+    let mut i = 0
+    while i < count {
+        hash = hash.wrapping_mul(0x9e3779b97f4a7c15) ^ ivec_get(types, i).bitcast[u64]()
+        i += 1
+    }
+    return pair_index_hash(hash.bitcast[i64](), count)
+}
+
+fn structural_type_slot(st: CompilerState, slots: i64, capacity: i64, kind: i64, types: i64) -> i64 {
+    let mask = capacity - 1
+    let mut slot = structural_type_hash(kind, types) & mask
+    while true {
+        let ty = ivec_get(slots, slot)
+        if ty == 0 { return slot }
+        let entry = aggregate_entry(st, ty)
+        if ivec_get(entry, 1) == kind && same_numbers(ivec_get(entry, 3), types) {
+            return slot
         }
-        ty += 1
+        slot = (slot + 1) & mask
+    }
+    return 0
+}
+
+fn grow_structural_types(st: CompilerState, old: i64, capacity: i64) -> i64 {
+    let slots = ivec_new()
+    let mut i = 0
+    while i < capacity {
+        let _slot = ivec_push(slots, 0)
+        i += 1
+    }
+    let previous = ivec_len(old)
+    i = 0
+    while i < previous {
+        let ty = ivec_get(old, i)
+        if ty != 0 {
+            let entry = aggregate_entry(st, ty)
+            let slot = structural_type_slot(st, slots, capacity, ivec_get(entry, 1), ivec_get(entry, 3))
+            ivec_set(slots, slot, ty)
+        }
+        i += 1
+    }
+    write_state_cell(st.structural_types, slots)
+    return slots
+}
+
+// The index only holds structural entries, whose kinds and components are
+// fixed once registered. The aggregate table still assigns IDs in registration order.
+fn intern_type(st: CompilerState, pos: i64, kind: i64, types: i64) -> i64 {
+    let mut slots = read_state_cell(st.structural_types)
+    let mut capacity = ivec_len(slots)
+    let mut slot = 0
+    if capacity > 0 {
+        slot = structural_type_slot(st, slots, capacity, kind, types)
+        let found = ivec_get(slots, slot)
+        if found != 0 { return found }
+    }
+    let count = read_state_cell(st.structural_type_count)
+    if (count + 1) * 100 >= capacity * 65 {
+        if capacity == 0 {
+            capacity = 16
+        } else {
+            capacity *= 2
+        }
+        slots = grow_structural_types(st, slots, capacity)
+        slot = structural_type_slot(st, slots, capacity, kind, types)
     }
     let entry: i64 = ivec_new()
     let _pos: i64 = ivec_push(entry, pos)
     let _kind: i64 = ivec_push(entry, kind)
     let _names: i64 = ivec_push(entry, 0)
     let _types: i64 = ivec_push(entry, types)
-    let _entry: i64 = ivec_push(table, entry)
+    let ty = ivec_push(aggregate_table(st), entry) + first_aggregate_type()
+    ivec_set(slots, slot, ty)
+    write_state_cell(st.structural_type_count, count + 1)
     return ty
 }
 
