@@ -1,0 +1,400 @@
+//! Persistent package slots for zero-relink test batches. Uploaded programs
+//! are bounded bytecode interpreted against a per-test scratch range.
+
+package stage1.opt.persistent_test_host
+
+import stage1.opt.scratch_arena.{ScratchArena}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.encoding.{hex_decode}
+import std.mem.{ArenaMgr}
+import std.net.{NetErr, TcpListener, TcpStream, tcp_recv_frame, tcp_send_frame}
+import std.text.{parse_i64, split, split_once}
+
+const SCRATCH_BYTES: i64 = 256
+const MAX_PACKAGES: i64 = 1024
+const MAX_PROGRAM_BYTES: i64 = 4096
+pub const TEST_HOST_MAX_FRAME: i64 = MAX_PACKAGES * (2 * MAX_PROGRAM_BYTES + 1) + 32
+const DIGEST_SEED: u64 = 0xcbf29ce484222325
+const DIGEST_PRIME: u64 = 0x100000001b3
+
+// Each program starts with the input in a signed 64-bit accumulator.
+// 00 return, 01 fail, 02 trap (terminal and required as the last byte).
+// 03 add, 04 multiply, 05 xor (8-byte little-endian immediate, wrapping).
+// 06 load, 07 store low byte (2-byte little-endian scratch offset).
+// 08 trap if the accumulator is zero.
+pub struct TestRunSummary {
+    pub passed: i64,
+    pub failed: i64,
+    pub trapped: i64,
+    pub skipped_unaffected: i64,
+    pub digest: u64,
+}
+
+pub enum TestHostError {
+    InvalidConfiguration,
+    InvalidPackage,
+    InvalidProgram,
+    BadRequest,
+    OutOfMemory,
+}
+
+pub enum TestHostReply {
+    Batch(TestRunSummary),
+    Rejected(TestHostError),
+    Bye,
+}
+
+enum TestOutcome { Passed(i64), Failed, Trapped }
+
+struct Dependent {
+    package_index: i64,
+    next: i64,
+}
+
+// Serialize access to the host. The owner destroys it after serving requests.
+pub struct PersistentTestHost {
+    slots: Vec[Option[ByteBuffer]],
+    dependents: Vec[i64],
+    edges: Vec[Dependent],
+    tests_per_package: i64,
+    arena: ScratchArena,
+}
+
+fn destroy_programs(programs: Vec[Option[ByteBuffer]]) {
+    for program in programs {
+        if let Some(code) = program { code.destroy() }
+    }
+    programs.destroy()
+}
+
+impl PersistentTestHost {
+    pub fn create(package_count: i64, tests_per_package: u32) -> Result[PersistentTestHost, TestHostError] {
+        if package_count < 0 || package_count > MAX_PACKAGES {
+            return Err(TestHostError.InvalidConfiguration)
+        }
+        let Some(slots) = Vec[Option[ByteBuffer]].try_owned_with_capacity(package_count) else {
+            return Err(TestHostError.OutOfMemory)
+        }
+        let Some(dependents) = Vec[i64].try_owned_with_capacity(package_count) else {
+            slots.destroy()
+            return Err(TestHostError.OutOfMemory)
+        }
+        let Some(edges) = Vec[Dependent].try_owned_with_capacity(0) else {
+            dependents.destroy()
+            slots.destroy()
+            return Err(TestHostError.OutOfMemory)
+        }
+        let arena = ScratchArena.create(SCRATCH_BYTES) catch {
+            edges.destroy()
+            dependents.destroy()
+            slots.destroy()
+            return Err(TestHostError.OutOfMemory)
+        }
+        for _index in 0..package_count {
+            slots.push(None)
+            dependents.push(-1)
+        }
+        return Ok(PersistentTestHost {
+            slots: slots, dependents: dependents, edges: edges, arena: arena,
+            tests_per_package: builtin.to[i64](tests_per_package),
+        })
+    }
+
+    pub fn destroy(self) {
+        let slots = self.slots
+        let dependents = self.dependents
+        let edges = self.edges
+        let arena = self.arena
+        destroy_programs(slots)
+        dependents.destroy()
+        edges.destroy()
+        arena.destroy()
+    }
+
+    fn valid_package(self, index: i64) -> bool { return index >= 0 && index < self.slots.len() }
+
+    pub fn add_dependency(self, upstream: i64, downstream: i64) -> Result[void, TestHostError] {
+        if !self.valid_package(upstream) || !self.valid_package(downstream) {
+            return Err(TestHostError.InvalidPackage)
+        }
+        let head = self.dependents.index_get(upstream)
+        let mut index = head
+        while index >= 0 {
+            let edge = self.edges.index_get(index)
+            if edge.package_index == downstream { return Ok(void) }
+            index = edge.next
+        }
+        let end = self.edges.len()
+        if end == self.edges.capacity() && !self.edges.try_reserve((end + 1) * 2) {
+            return Err(TestHostError.OutOfMemory)
+        }
+        self.edges.push(Dependent { package_index: downstream, next: head })
+        let _set = self.dependents.set(upstream, end)
+        return Ok(void)
+    }
+
+    fn install(self, index: i64, next: ByteBuffer) {
+        let previous = self.slots.index_get(index)
+        let _set = self.slots.set(index, Some(next))
+        if let Some(old) = previous { old.destroy() }
+    }
+
+    // Publish one owned snapshot only after validation succeeds.
+    pub fn patch(self, index: i64, program: ByteBuffer) -> Result[void, TestHostError] {
+        if !self.valid_package(index) { return Err(TestHostError.InvalidPackage) }
+        try validate_program(program)
+        let owned = program.slice_owned(0, program.len()) catch { return Err(TestHostError.OutOfMemory) }
+        self.install(index, owned)
+        return Ok(void)
+    }
+
+    pub fn run_all(mut self) -> TestRunSummary {
+        return self.run_batch(None)
+    }
+
+    pub fn run_impacted(mut self, index: i64) -> Result[TestRunSummary, TestHostError] {
+        if !self.valid_package(index) { return Err(TestHostError.InvalidPackage) }
+        let selected = Vec[bool].with_capacity(self.slots.len())
+        defer selected.destroy()
+        for _slot in 0..self.slots.len() { selected.push(false) }
+        let queue = Vec[i64].with_capacity(self.slots.len())
+        defer queue.destroy()
+        let _first = selected.set(index, true)
+        queue.push(index)
+        let mut cursor = 0
+        while cursor < queue.len() {
+            let mut edge_index = self.dependents.index_get(queue.index_get(cursor))
+            while edge_index >= 0 {
+                let edge = self.edges.index_get(edge_index)
+                if !selected.index_get(edge.package_index) {
+                    let _mark = selected.set(edge.package_index, true)
+                    queue.push(edge.package_index)
+                }
+                edge_index = edge.next
+            }
+            cursor += 1
+        }
+        return Ok(self.run_batch(Some(selected)))
+    }
+
+    fn run_batch(mut self, selected: Option[Vec[bool]]) -> TestRunSummary {
+        let mut summary = TestRunSummary {
+            passed: 0, failed: 0, trapped: 0, skipped_unaffected: 0, digest: DIGEST_SEED,
+        }
+        for pkg in 0..self.slots.len() {
+            if let Some(mask) = selected {
+                if !mask.index_get(pkg) {
+                    summary.skipped_unaffected += self.tests_per_package
+                    continue
+                }
+            }
+            let Some(program) = self.slots.index_get(pkg) else {
+                summary.failed += self.tests_per_package
+                continue
+            }
+            for test in 0..self.tests_per_package {
+                let input = (pkg + 1) * 10 + test + 1
+                match self.execute(program, input) {
+                    .Passed(value) => {
+                        summary.passed += 1
+                        summary.digest = (summary.digest ^ builtin.bitcast[u64](value)).wrapping_mul(DIGEST_PRIME)
+                    },
+                    .Failed => { summary.failed += 1 },
+                    .Trapped => { summary.trapped += 1 },
+                }
+            }
+        }
+        return summary
+    }
+
+    fn execute(mut self, program: ByteBuffer, input: i64) -> TestOutcome {
+        self.arena.reset()
+        let Some(scratch) = self.arena.alloc(SCRATCH_BYTES, 8) else { return TestOutcome.Trapped }
+        let mut offset = 0
+        let mut acc = input
+        while offset < program.len() {
+            let opcode = program.at(offset) ?? { return TestOutcome.Trapped }
+            offset += 1
+            match opcode {
+                0 => { return TestOutcome.Passed(acc) },
+                1 => { return TestOutcome.Failed },
+                2 => { return TestOutcome.Trapped },
+                3 => {
+                    acc = acc.wrapping_add(read_operand(program, offset, 8))
+                    offset += 8
+                },
+                4 => {
+                    acc = acc.wrapping_mul(read_operand(program, offset, 8))
+                    offset += 8
+                },
+                5 => {
+                    acc = acc ^ read_operand(program, offset, 8)
+                    offset += 8
+                },
+                6 => {
+                    let index = read_operand(program, offset, 2)
+                    let byte = self.arena.read(scratch, index) ?? { return TestOutcome.Trapped }
+                    acc = builtin.to[i64](byte)
+                    offset += 2
+                },
+                7 => {
+                    let index = read_operand(program, offset, 2)
+                    if !self.arena.write(scratch, index, builtin.truncate[u8](acc)) { return TestOutcome.Trapped }
+                    offset += 2
+                },
+                8 => { if acc == 0 { return TestOutcome.Trapped } },
+                _ => { return TestOutcome.Trapped },
+            }
+        }
+        return TestOutcome.Trapped
+    }
+
+    // KTH1 RUN_ALL | KTH1 RUN_IMPACTED <index> | KTH1 QUIT
+    // KTH1 PATCH_AND_RUN <index> <hex program>
+    // KTH1 LOAD_ALL_AND_RUN <one hex program per package in index order>
+    pub fn handle_request(mut self, request: String) -> TestHostReply {
+        let reply = self.dispatch(request) catch error { return TestHostReply.Rejected(error) }
+        return reply
+    }
+
+    fn dispatch(mut self, request: String) -> Result[TestHostReply, TestHostError] {
+        if request.len > TEST_HOST_MAX_FRAME { return Err(TestHostError.BadRequest) }
+        let (version, payload) = split_once(request, " ") ?? { return Err(TestHostError.BadRequest) }
+        if version != "KTH1" { return Err(TestHostError.BadRequest) }
+        let (command, args) = split_once(payload, " ") ?? { (payload, "") }
+        if command == "RUN_ALL" && payload == command { return Ok(TestHostReply.Batch(self.run_all())) }
+        if command == "QUIT" && payload == command { return Ok(TestHostReply.Bye) }
+        if command == "RUN_IMPACTED" {
+            let index = parse_i64(args) ?? { return Err(TestHostError.BadRequest) }
+            return Ok(TestHostReply.Batch(try self.run_impacted(index)))
+        }
+        if command == "PATCH_AND_RUN" {
+            let (index_text, hex) = split_once(args, " ") ?? { return Err(TestHostError.BadRequest) }
+            let index = parse_i64(index_text) ?? { return Err(TestHostError.BadRequest) }
+            if !self.valid_package(index) { return Err(TestHostError.InvalidPackage) }
+            self.install(index, try decode_program(hex))
+            return Ok(TestHostReply.Batch(try self.run_impacted(index)))
+        }
+        if command == "LOAD_ALL_AND_RUN" {
+            try self.load_all(args)
+            return Ok(TestHostReply.Batch(self.run_all()))
+        }
+        return Err(TestHostError.BadRequest)
+    }
+
+    // Stage the entire batch so a malformed replacement cannot publish a
+    // partial load. The staged handles are owned even in an IPC arena.
+    fn load_all(self, args: String) -> Result[void, TestHostError] {
+        let count = self.slots.len()
+        if count == 0 {
+            if args == "" { return Ok(void) }
+            return Err(TestHostError.BadRequest)
+        }
+        let staged = Vec[Option[ByteBuffer]].with_capacity(count)
+        defer destroy_programs(staged)
+        let mut parts = split(args, " ")
+        for _index in 0..count {
+            let Some(part) = parts.next() else { return Err(TestHostError.BadRequest) }
+            parts = part.rest
+            staged.push(Some(try decode_program(part.value)))
+        }
+        if parts.next().is_some() { return Err(TestHostError.BadRequest) }
+        for index in 0..count {
+            if let Some(program) = staged.index_get(index) {
+                self.install(index, program)
+                let _transferred = staged.set(index, None)
+            }
+        }
+        return Ok(void)
+    }
+
+    // One framed request per local connection. The caller owns the listener
+    // and should expose it only to trusted compiler clients. A bad or closed
+    // connection is discarded without ending the host's accept loop.
+    pub fn serve(mut self, listener: TcpListener) -> Result[void, NetErr] {
+        while true {
+            let mut stream = try listener.accept()
+            let quit = self.serve_connection(stream)
+            stream.close()
+            if quit { return Ok(void) }
+        }
+        return Ok(void)
+    }
+
+    fn serve_connection(mut self, stream: TcpStream) -> bool {
+        let memory = ArenaMgr.create(9223372036854775807)
+        defer memory.destroy()
+        return with (mem: memory) {
+            let request = tcp_recv_frame(stream, TEST_HOST_MAX_FRAME) catch { return false }
+            let reply = self.handle_request(request)
+            tcp_send_frame(stream, encode_test_host_reply(reply), TEST_HOST_MAX_FRAME) catch {}
+            match reply {
+                .Bye => true,
+                _ => false,
+            }
+        }
+    }
+}
+
+fn read_operand(program: ByteBuffer, offset: i64, width: i64) -> i64 {
+    let mut value: u64 = 0
+    for i in 0..width {
+        let byte = program.at(offset + i) ?? { 0 }
+        value = value | (builtin.to[u64](byte) << builtin.lossy_to[u64](i * 8))
+    }
+    return builtin.bitcast[i64](value)
+}
+
+fn validate_program(program: ByteBuffer) -> Result[void, TestHostError] {
+    let size = program.len()
+    if size == 0 || size > MAX_PROGRAM_BYTES { return Err(TestHostError.InvalidProgram) }
+    let mut i = 0
+    while i < size {
+        let opcode = program.at(i) ?? { return Err(TestHostError.InvalidProgram) }
+        i += 1
+        match opcode {
+            0 | 1 | 2 => {
+                if i == size { return Ok(void) }
+                return Err(TestHostError.InvalidProgram)
+            },
+            3 | 4 | 5 => { i += 8 },
+            6 | 7 => { i += 2 },
+            8 => {},
+            _ => { return Err(TestHostError.InvalidProgram) },
+        }
+    }
+    return Err(TestHostError.InvalidProgram)
+}
+
+fn decode_program(hex: String) -> Result[ByteBuffer, TestHostError] {
+    if hex.len == 0 || hex.len > 2 * MAX_PROGRAM_BYTES { return Err(TestHostError.InvalidProgram) }
+    let bytes = hex_decode(hex) catch { return Err(TestHostError.InvalidProgram) }
+    let program = ByteBuffer.owned_with_capacity(bytes.len()) catch { return Err(TestHostError.OutOfMemory) }
+    for i in 0..bytes.len() {
+        let byte = bytes.at(i) ?? { 0 }
+        program.push_byte(byte) catch {
+            program.destroy()
+            return Err(TestHostError.OutOfMemory)
+        }
+    }
+    validate_program(program) catch error {
+        program.destroy()
+        return Err(error)
+    }
+    return Ok(program)
+}
+
+pub fn encode_test_host_reply(reply: TestHostReply) -> String {
+    return match reply {
+        .Batch(sum) => f"KTH1 OK {sum.passed} {sum.failed} {sum.trapped} {sum.skipped_unaffected} {sum.digest}",
+        .Bye => "KTH1 BYE",
+        .Rejected(error) => match error {
+            .InvalidConfiguration => "KTH1 ERR configuration",
+            .InvalidPackage => "KTH1 ERR package",
+            .InvalidProgram => "KTH1 ERR program",
+            .BadRequest => "KTH1 ERR request",
+            .OutOfMemory => "KTH1 ERR memory",
+        },
+    }
+}

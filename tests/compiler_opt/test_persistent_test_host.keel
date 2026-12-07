@@ -1,0 +1,146 @@
+package compiler_opt
+
+import stage1.opt.persistent_test_host.{PersistentTestHost, TestHostReply, encode_test_host_reply}
+import std.bytes.{ByteBuffer}
+import std.net.{TcpStream, tcp_connect_loopback, tcp_listen_loopback, tcp_recv_frame, tcp_send_frame}
+
+fn test_program(values: []i64) -> Result[ByteBuffer, String] {
+    let code = ByteBuffer.create() catch { return Err("cannot allocate test program") }
+    for i in 0..values.len {
+        code.push_byte(builtin.truncate[u8](values[i])) catch {
+            code.destroy()
+            return Err("cannot write test program")
+        }
+    }
+    return Ok(code)
+}
+
+@test("persistent_host_patches_owned_slots_and_runs_transitive_dependents_in_package_order")
+fn persistent_host_patches_owned_slots_and_runs_transitive_dependents_in_package_order() -> Result[void, String] {
+    let mut host = PersistentTestHost.create(4, 2) catch { return Err("cannot create host") }
+    defer host.destroy()
+    // Insert edges in an order different from the execution order and include
+    // a cycle and a duplicate. The traversal must visit each package once.
+    host.add_dependency(1, 0) catch { return Err("cannot add edge") }
+    host.add_dependency(2, 1) catch { return Err("cannot add edge") }
+    host.add_dependency(0, 2) catch { return Err("cannot add edge") }
+    host.add_dependency(2, 0) catch { return Err("cannot add edge") }
+    host.add_dependency(2, 0) catch { return Err("cannot add duplicate edge") }
+    let code = try test_program([0])
+    for i in 0..4 {
+        host.patch(i, code) catch { code.destroy(); return Err("cannot patch slot") }
+    }
+    code.destroy()
+
+    let all = host.run_all()
+    assert_eq(all.passed, 8)
+    assert_eq(all.failed, 0)
+    assert_eq(all.digest, 0x16deb3e9e259ccf5)
+    let impacted = host.run_impacted(2) catch { return Err("cannot run impacted tests") }
+    assert_eq(impacted.passed, 6)
+    assert_eq(impacted.skipped_unaffected, 2)
+    assert_eq(impacted.digest, 0x001e99bf22665246)
+    let repeated = host.run_impacted(0) catch { return Err("cannot run impacted tests again") }
+    assert_eq(repeated.digest, impacted.digest)
+    return Ok(void)
+}
+
+@test("persistent_host_contains_scratch_faults_and_zeroes_the_next_tests_arena")
+fn persistent_host_contains_scratch_faults_and_zeroes_the_next_tests_arena() -> Result[void, String] {
+    let mut host = PersistentTestHost.create(5, 3) catch { return Err("cannot create host") }
+    defer host.destroy()
+    // Test 11 writes byte 0 and then traps. Tests 12 and 13 trap if they see
+    // its write, otherwise they return 1 and 2. Package 1 writes out of bounds.
+    let zero_check = "0701000600000501000000000000000807000006010003f5ffffffffffffff0800"
+    let loaded = host.handle_request("KTH1 LOAD_ALL_AND_RUN " + zero_check + " 07000100 01 00 00")
+    let TestHostReply.Batch(batch) = loaded else { return Err("cannot load fault fixture") }
+    assert_eq(batch.passed, 8)
+    assert_eq(batch.failed, 3)
+    assert_eq(batch.trapped, 4)
+    assert_eq(batch.skipped_unaffected, 0)
+
+    let isolated = host.run_impacted(0) catch { return Err("cannot rerun trap slot") }
+    assert_eq(isolated.passed, 2)
+    assert_eq(isolated.trapped, 1)
+    assert_eq(isolated.skipped_unaffected, 12)
+    let plain = host.run_impacted(3) catch { return Err("cannot run later package") }
+    assert_eq(plain.passed, 3)
+    assert_eq(plain.trapped, 0)
+    return Ok(void)
+}
+
+@test("persistent_host_rejects_bad_frames_and_keeps_previous_programs_on_failed_loads")
+fn persistent_host_rejects_bad_frames_and_keeps_previous_programs_on_failed_loads() -> Result[void, String] {
+    let mut host = PersistentTestHost.create(2, 1) catch { return Err("cannot create host") }
+    defer host.destroy()
+    let missing = host.run_all()
+    assert_eq(missing.failed, 2)
+    let initial = encode_test_host_reply(host.handle_request("KTH1 LOAD_ALL_AND_RUN 00 01"))
+    assert_eq(initial, "KTH1 OK 1 1 0 0 12638163011299821354")
+    for request in [
+        "KTH1 LOAD_ALL_AND_RUN 02 zz",
+        "KTH1 LOAD_ALL_AND_RUN 02 0301",
+        "KTH1 LOAD_ALL_AND_RUN 02 0001",
+        "KTH1 PATCH_AND_RUN 0 ff",
+        "KTH1 PATCH_AND_RUN 0 080",
+    ] {
+        assert_eq(encode_test_host_reply(host.handle_request(request)), "KTH1 ERR program")
+        assert_eq(encode_test_host_reply(host.handle_request("KTH1 RUN_ALL")), initial)
+    }
+    for request in ["KTH1 LOAD_ALL_AND_RUN 02", "KTH1 LOAD_ALL_AND_RUN 02 00 00", "KTH0 RUN_ALL", "KTH1 QUIT x"] {
+        assert_eq(encode_test_host_reply(host.handle_request(request)), "KTH1 ERR request")
+        assert_eq(encode_test_host_reply(host.handle_request("KTH1 RUN_ALL")), initial)
+    }
+    assert_eq(encode_test_host_reply(host.handle_request("KTH1 PATCH_AND_RUN -1 00")), "KTH1 ERR package")
+    assert_eq(encode_test_host_reply(host.handle_request("KTH1 RUN_IMPACTED 2")), "KTH1 ERR package")
+
+    let patched = encode_test_host_reply(host.handle_request("KTH1 PATCH_AND_RUN 0 02"))
+    assert_eq(patched, "KTH1 OK 0 0 1 1 14695981039346656037")
+    assert_eq(encode_test_host_reply(host.handle_request("KTH1 RUN_ALL")), "KTH1 OK 0 1 1 0 14695981039346656037")
+    return Ok(void)
+}
+
+fn send_request(port: i64, request: String) -> Result[TcpStream, String] {
+    let mut client = tcp_connect_loopback(port) catch { return Err("could not connect to test host") }
+    tcp_send_frame(client, request, 4096) catch {
+        client.close()
+        return Err("could not send request")
+    }
+    return Ok(client)
+}
+
+fn expect_reply(client: TcpStream, reply: String) -> Result[void, String] {
+    let actual = tcp_recv_frame(client, 4096) catch { return Err("could not read response") }
+    assert_eq(actual, reply)
+    return Ok(void)
+}
+
+@test("persistent_host_serves_multiple_local_ipc_connections_through_patch_trap_and_quit")
+fn persistent_host_serves_multiple_local_ipc_connections_through_patch_trap_and_quit() -> Result[void, String] {
+    let mut listener = tcp_listen_loopback() catch { return Err("cannot bind local IPC listener") }
+    defer { listener.close() }
+    let mut host = PersistentTestHost.create(1, 1) catch { return Err("cannot create host") }
+    defer host.destroy()
+
+    // Queue small frames before serving so the test needs no second thread.
+    let mut abandoned = tcp_connect_loopback(listener.port) catch { return Err("cannot open abandoned connection") }
+    abandoned.close()
+    let mut load = try send_request(listener.port, "KTH1 LOAD_ALL_AND_RUN 00")
+    defer { load.close() }
+    let mut trap = try send_request(listener.port, "KTH1 PATCH_AND_RUN 0 02")
+    defer { trap.close() }
+    let mut patch = try send_request(listener.port, "KTH1 PATCH_AND_RUN 0 03020000000000000000")
+    defer { patch.close() }
+    let mut rerun = try send_request(listener.port, "KTH1 RUN_ALL")
+    defer { rerun.close() }
+    let mut quit = try send_request(listener.port, "KTH1 QUIT")
+    defer { quit.close() }
+    host.serve(listener) catch { return Err("cannot serve local IPC") }
+
+    try expect_reply(load, "KTH1 OK 1 0 0 0 12638163011299821354")
+    try expect_reply(trap, "KTH1 OK 0 0 1 0 14695981039346656037")
+    try expect_reply(patch, "KTH1 OK 1 0 0 0 12638156414230052088")
+    try expect_reply(rerun, "KTH1 OK 1 0 0 0 12638156414230052088")
+    try expect_reply(quit, "KTH1 BYE")
+    return Ok(void)
+}
