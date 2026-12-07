@@ -1096,6 +1096,28 @@ foreach(_fixture IN ITEMS cmap frozen)
     set_tests_properties(keelc_std_${_fixture}_publication PROPERTIES TIMEOUT 120)
 endforeach()
 
+foreach(_fixture IN ITEMS
+    rt_atomic_nosuspend
+    rt_sys_posix
+    rt_sys_windows
+    rt_mem_arena_frozen_slot
+    rt_coro_stack_carrier
+    rt_sched_steal_timer_park
+    rt_sync_mutex_sem_channel
+    rt_io_sys_poller_token
+    rt_io_reactor_orphan_sched
+    rt_obs_event_ledger
+    obs_capture_integration
+    runtime_diag/live_provider_adapter
+    runtime_diag/incident_consumer_adapter
+    runtime_diag/diagnostic_playbook
+    mem_v051_support_matrix)
+    get_filename_component(_name "${_fixture}" NAME)
+    add_test(NAME keelc_${_name} COMMAND "${_keel_public_exe}" test
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/${_fixture}.keel")
+    set_tests_properties(keelc_${_name} PROPERTIES TIMEOUT 120)
+endforeach()
+
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
 
