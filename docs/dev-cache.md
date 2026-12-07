@@ -33,7 +33,7 @@ dev-cache/
   native_sdk/<native_bridge_key>/
   compiler/<compiler_cache_key>/
   runtime/<runtime_cache_key>/
-  cas/                         # only for an explicit --cache-dir
+  cas/                         # custom --cache-dir / KOVA_DEV_CACHE_DIR
 ```
 
 A non-default CMake preset (for example a Debug or sanitizer preset) gets an
