@@ -1119,6 +1119,8 @@ add_test(NAME keelc_emit_analysis_tests
 add_test(NAME keelc_analysis_worker
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_analysis_worker.py"
             "${_keel_public_exe}")
+# Keep concurrent CTest jobs from skewing the warm edit latency check.
+set_tests_properties(keelc_analysis_worker PROPERTIES RUN_SERIAL TRUE)
 
 # The snapshot and white-box fixtures share one self-linked compiler build.
 # Serialize it with the scalar diagnostics compiler to bound peak build RAM.
