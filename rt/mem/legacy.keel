@@ -7,6 +7,7 @@ const LEASED: u32 = 0
 const CACHED: u32 = 1
 const FROZEN: u32 = 2
 const FROZEN_RETURNED: u32 = 3
+const ARENA_LARGE: u32 = 2
 const SHARED_BUSY: i32 = 3
 const CHUNK_ALIGNMENT: usize = 65536
 const ARENA_ALIGNMENT: usize = 64
@@ -36,11 +37,26 @@ pub struct ChunkPool {
 // Read only fields covered by the chunk gate and the admitted arena binding.
 const CHUNK_POOL_OFFSET: usize = 16
 const CHUNK_STATE_OFFSET: usize = 24
+const CHUNK_KIND_OFFSET: usize = 28
 const POOL_NEXT_OFFSET: usize = 48
 const LEASE_OFFSET: usize = 88
 const BORROW_SLOTS_OFFSET: usize = 104
 const ACTIVE_BORROWS_OFFSET: usize = 32
 const ISLAND_FLAGS_OFFSET: usize = 40
+const FREE_COUNT_OFFSET: usize = 512
+const CHECKED_OUT_OFFSET: usize = 1072
+const CACHE_CHUNKS_OFFSET: usize = 8
+const CACHED_CHAIN_COUNT_OFFSET: usize = 16
+
+@repr(.c)
+pub struct PoolStats {
+    checked_out: usize,
+    pub cached_chunks: usize,
+    frozen_chunks: usize,
+    total_allocated: u64,
+    total_reused: u64,
+    lazy_reclaims: u64,
+}
 
 extern "C" fn keel_mem_lock_chunks()
 extern "C" fn keel_mem_unlock_chunks()
@@ -49,6 +65,14 @@ extern "C" fn keel_mem_acquire_chunk(pool: *mut ChunkPool) -> usize
 extern "C" fn keel_mem_release_chunk(entry: usize, reclaim: bool)
 extern "C" fn keel_mem_delete_chunk(entry: usize)
 extern "C" fn keel_mem_detach_chunk(entry: usize)
+extern "C" fn keel_mem_delete_first_chunk(chain: usize)
+extern "C" fn keel_mem_current_cache() -> usize
+extern "C" fn keel_mem_pool_global() -> *mut ChunkPool
+extern "C" fn keel_mem_pool_cached_chain() -> usize
+extern "C" fn keel_mem_pool_cache_list() -> usize
+extern "C" fn keel_mem_pool_cache_count(cache: usize) -> u32
+extern "C" fn keel_mem_pool_cache_reused(cache: usize) -> u64
+extern "C" fn keel_mem_pool_take_cached_count(cache: usize) -> u32
 extern "C" fn keel_mem_admit_legacy_ref(entry: usize, payload: usize, generation: u64,
                                        check_generation: bool, ending: bool) -> i32
 extern "C" fn keel_mem_leave_arena(lease: usize, state: i32)
@@ -182,4 +206,99 @@ pub fn adjust_borrow(value: ManagedRef, check_generation: bool, write: bool, end
         keel_mem_adjust_arena_borrows(entry, delta as i32, state)
     }
     return true
+}
+
+pub fn chunk_pool_stats(pool: *const ChunkPool) -> PoolStats {
+    if builtin.addr(pool) == 0 {
+        return PoolStats {
+            checked_out: 0, cached_chunks: 0, frozen_chunks: 0,
+            total_allocated: 0, total_reused: 0, lazy_reclaims: 0,
+        }
+    }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let snapshot = unsafe { *pool }
+    let mut stats = PoolStats {
+        checked_out: snapshot.checked_out,
+        cached_chunks: snapshot.free_count,
+        frozen_chunks: if snapshot.closed { 0 } else { snapshot.total_frozen as usize },
+        total_allocated: snapshot.total_allocated,
+        total_reused: snapshot.total_reused,
+        lazy_reclaims: snapshot.lazy_reclaims,
+    }
+    if builtin.addr(pool) == builtin.addr(unsafe { keel_mem_pool_global() }) {
+        let chain = unsafe { keel_mem_pool_cached_chain() }
+        stats.cached_chunks += load_word(chain + CACHED_CHAIN_COUNT_OFFSET)
+        // TLS chunks remain indexed and reserved until the owner releases them.
+        let mut cache = unsafe { keel_mem_pool_cache_list() }
+        while cache != 0 {
+            let count = unsafe { keel_mem_pool_cache_count(cache) } as usize
+            stats.checked_out = stats.checked_out.wrapping_sub(count)
+            stats.cached_chunks += count
+            stats.total_reused = stats.total_reused.wrapping_add(unsafe { keel_mem_pool_cache_reused(cache) })
+            cache = load_word(cache)
+        }
+    }
+    return stats
+}
+
+pub fn global_pool_stats() -> PoolStats {
+    return chunk_pool_stats(unsafe { builtin.ptr_cast[*const ChunkPool](keel_mem_pool_global()) })
+}
+
+pub fn global_pool_large_count() -> usize {
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    let pool = unsafe { *keel_mem_pool_global() }
+    let mut entry = pool.owned_chunks
+    let mut count: usize = 0
+    while entry != 0 {
+        let kind = unsafe { ptr_load[u32](builtin.lossy_to[i64](entry + CHUNK_KIND_OFFSET), 0) }
+        if kind == ARENA_LARGE { count += 1 }
+        entry = load_word(entry + POOL_NEXT_OFFSET)
+    }
+    return count
+}
+
+pub fn reclaim_idle() {
+    let cache = unsafe { keel_mem_current_cache() }
+    if cache != 0 {
+        let count = unsafe { keel_mem_pool_take_cached_count(cache) }
+        if count != 0 {
+            unsafe { keel_mem_lock_chunks() }
+            let pool = builtin.addr(unsafe { keel_mem_pool_global() })
+            let checked_out = pool + CHECKED_OUT_OFFSET
+            unsafe { ptr_store[usize](builtin.lossy_to[i64](checked_out), 0, load_word(checked_out) - count as usize) }
+            let chunks = builtin.lossy_to[i64](cache + CACHE_CHUNKS_OFFSET)
+            for i in 0..(count as i64) {
+                unsafe { keel_mem_delete_chunk(ptr_load[usize](chunks, i)) }
+            }
+            unsafe { keel_mem_unlock_chunks() }
+        }
+    }
+
+    let chain = unsafe { keel_mem_pool_cached_chain() }
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    while load_word(chain) != 0 {
+        unsafe { keel_mem_delete_first_chunk(chain) }
+    }
+}
+
+pub fn reclaim_global_raw_chunks() {
+    let pool = builtin.addr(unsafe { keel_mem_pool_global() })
+    let count_address = pool + FREE_COUNT_OFFSET
+    let count_slot = builtin.lossy_to[i64](count_address)
+    let chunks = builtin.lossy_to[i64](pool)
+    unsafe { keel_mem_lock_chunks() }
+    defer { unsafe { keel_mem_unlock_chunks() } }
+    while load_word(count_address) != 0 {
+        let index = load_word(count_address) - 1
+        unsafe {
+            let base = ptr_load[usize](chunks, index as i64)
+            ptr_store[usize](count_slot, 0, index)
+            ptr_store[usize](chunks, index as i64, 0)
+            keel_mem_delete_chunk(keel_mem_find_chunk(base))
+        }
+    }
 }

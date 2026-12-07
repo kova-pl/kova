@@ -36,67 +36,31 @@ void keel_chunk_pool_freeze_64k(keel_chunk_pool_t* pool, void* chunk) {
     keel_mem_unlock_chunks();
 }
 
-keel_chunk_pool_stats_t keel_chunk_pool_stats(const keel_chunk_pool_t* pool) {
-    keel_chunk_pool_stats_t stats = {0};
-    if (!pool) return stats;
-    keel_mem_lock_chunks();
-    stats = (keel_chunk_pool_stats_t){
-        pool->checked_out, pool->free_count, pool->closed ? 0 : pool->total_frozen,
-        pool->total_allocated, pool->total_reused, pool->lazy_reclaims,
-    };
-    if (pool == &keel_mem_global_chunks) {
-        stats.cached_chunks += keel_mem_cached_arena_chunks.count;
-        /* Chunks held by a TLS cache remain indexed and reserved from the pool. */
-        for (arena_cache_t* cache = keel_mem_arena_caches; cache; cache = cache->next) {
-            unsigned cached = keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
-            stats.checked_out -= cached;
-            stats.cached_chunks += cached;
-            stats.total_reused += keel_rt_atomic_load(&cache->reused, memory_order_relaxed);
-        }
-    }
-    keel_mem_unlock_chunks();
-    return stats;
+keel_chunk_pool_t* keel_mem_pool_global(void) { return &keel_mem_global_chunks; }
+chunk_chain_t* keel_mem_pool_cached_chain(void) { return &keel_mem_cached_arena_chunks; }
+arena_cache_t* keel_mem_pool_cache_list(void) { return keel_mem_arena_caches; }
+
+unsigned keel_mem_pool_cache_count(const arena_cache_t* cache) {
+    return keel_rt_atomic_load(&cache->chunk_count, memory_order_relaxed);
 }
 
-keel_chunk_pool_stats_t keel_global_chunk_pool_stats(void) {
-    return keel_chunk_pool_stats(&keel_mem_global_chunks);
+uint64_t keel_mem_pool_cache_reused(const arena_cache_t* cache) {
+    return keel_rt_atomic_load(&cache->reused, memory_order_relaxed);
 }
 
-size_t keel_global_chunk_pool_large_count(void) {
-    size_t count = 0;
-    keel_mem_lock_chunks();
-    for (chunk_record_t* entry = keel_mem_global_chunks.owned_chunks; entry; entry = entry->pool_next) {
-        if (entry->kind == CHUNK_ARENA_LARGE) ++count;
-    }
-    keel_mem_unlock_chunks();
-    return count;
-}
-
-void keel_chunk_pool_reclaim_idle(void) {
-    arena_cache_t* cache = keel_mem_current_cache();
-    if (cache) {
-        unsigned count = keel_rt_atomic_exchange(&cache->chunk_count, 0, memory_order_acq_rel);
-        if (count) {
-            keel_mem_lock_chunks();
-            keel_mem_global_chunks.checked_out -= count;
-            for (unsigned i = 0; i < count; ++i) keel_mem_delete_chunk(cache->chunks[i]);
-            keel_mem_unlock_chunks();
-        }
-    }
-    keel_mem_lock_chunks();
-    while (keel_mem_cached_arena_chunks.first) keel_mem_delete_first_chunk(&keel_mem_cached_arena_chunks);
-    keel_mem_unlock_chunks();
-}
-
-size_t keel_chunk_pool_cached_count(void) {
-    return keel_global_chunk_pool_stats().cached_chunks;
+unsigned keel_mem_pool_take_cached_count(arena_cache_t* cache) {
+    return keel_rt_atomic_exchange(&cache->chunk_count, 0, memory_order_acq_rel);
 }
 
 /* ABI offsets for the native Kova pool and borrow entry points. */
 _Static_assert(sizeof(keel_chunk_pool_t) == 1096 && sizeof(void*) == 8, "native chunk pool ABI");
 _Static_assert(offsetof(chunk_record_t, pool) == 16 && offsetof(chunk_record_t, state) == 24 &&
-               offsetof(chunk_record_t, pool_next) == 48 && offsetof(chunk_record_t, arena) == 88 &&
-               offsetof(chunk_record_t, legacy_borrows) == 104, "native chunk record ABI");
+               offsetof(chunk_record_t, kind) == 28 && offsetof(chunk_record_t, pool_next) == 48 &&
+               offsetof(chunk_record_t, arena) == 88 && offsetof(chunk_record_t, legacy_borrows) == 104,
+               "native chunk record ABI");
+_Static_assert(offsetof(keel_chunk_pool_t, free_count) == 512 && offsetof(keel_chunk_pool_t, checked_out) == 1072 &&
+               offsetof(arena_cache_t, chunks) == 8 && offsetof(chunk_chain_t, count) == 16,
+               "native chunk cache ABI");
 _Static_assert(offsetof(keel_chunk_hdr_t, active_borrows) == 32 &&
                offsetof(keel_chunk_hdr_t, island_flags) == 40, "native chunk header ABI");
 

@@ -4,8 +4,9 @@ import rt.mem.gc_exports
 import rt.mem.local_gc.{create, destroy, pin, request_collect, set_scope}
 import rt.mem.gc_retention.{GcRetention, gc_retention}
 import rt.mem.legacy.{
-    ChunkPool, ManagedRef, adjust_borrow, chunk_pool_acquire, chunk_pool_destroy,
-    chunk_pool_init, chunk_pool_is_frozen, chunk_pool_release, chunk_validate,
+    ChunkPool, ManagedRef, PoolStats, adjust_borrow, chunk_pool_acquire, chunk_pool_destroy,
+    chunk_pool_init, chunk_pool_is_frozen, chunk_pool_release, chunk_pool_stats, chunk_validate,
+    global_pool_large_count, global_pool_stats, reclaim_global_raw_chunks, reclaim_idle,
 }
 
 @export("keel_obs_gc_retention")
@@ -93,4 +94,41 @@ fn gc_request_collect(gc: usize) -> bool {
 @export("keel_mem_gc_clear_scope")
 fn gc_clear_scope(gc: usize) {
     set_scope(gc, 0)
+}
+
+@export("keel_chunk_pool_stats")
+fn c_chunk_pool_stats(pool: *const ChunkPool) -> PoolStats { return chunk_pool_stats(pool) }
+
+@export("keel_global_chunk_pool_stats")
+fn c_global_pool_stats() -> PoolStats { return global_pool_stats() }
+
+@export("keel_global_chunk_pool_large_count")
+fn c_global_pool_large_count() -> usize { return global_pool_large_count() }
+
+@export("keel_chunk_pool_cached_count")
+fn c_chunk_pool_cached_count() -> usize { return global_pool_stats().cached_chunks }
+
+@export("keel_chunk_pool_reclaim_idle")
+fn c_chunk_pool_reclaim_idle() { reclaim_idle() }
+
+extern "C" fn keel_task_current_exec() -> usize
+extern "C" fn keel_task_cancel_current()
+
+@export("keel_obs_mem_reclaim")
+fn c_mem_reclaim(level: u32, gc: usize) -> u32 {
+    match level {
+        0 => {
+            reclaim_idle()
+            // The local collector returns empty pages to the raw freelist.
+            reclaim_global_raw_chunks()
+            return 0
+        }
+        1 => { return if request_collect(gc) { 0 } else { 5 } }
+        2 => {
+            if unsafe { keel_task_current_exec() } == 0 { return 2 }
+            unsafe { keel_task_cancel_current() }
+            return 0
+        }
+        _ => { return 5 }
+    }
 }
