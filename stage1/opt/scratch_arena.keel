@@ -1,0 +1,88 @@
+package scratch_arena
+
+import std.bytes.{Bytes, BytesErr}
+
+// A worker owns one arena. Keep a single arena value and reset it after
+// emitting each function or abandoning its lowering.
+// Copy IR that must outlive reset with snapshot before handing it off.
+pub struct ScratchArena {
+    storage: Bytes,
+    limit: i64,
+    generation_id: i64,
+    peak: i64,
+}
+
+// Offsets are byte offsets in the IR workspace. A range is valid only in the
+// arena and generation that allocated it, while that arena remains alive.
+pub struct ScratchRange {
+    owner: i64,
+    generation_id: i64,
+    start: i64,
+    count: i64,
+}
+
+impl ScratchRange {
+    pub fn offset(self) -> i64 { return self.start }
+}
+
+impl ScratchArena {
+    pub fn create(capacity: i64) -> Result[ScratchArena, BytesErr] {
+        let storage = Bytes.owned_with_capacity(capacity)?
+        return Ok(ScratchArena { storage: storage, limit: capacity, generation_id: 1, peak: 0 })
+    }
+
+    pub fn generation(self) -> i64 { return self.generation_id }
+    pub fn capacity(self) -> i64 { return self.limit }
+    pub fn watermark(self) -> i64 { return self.storage.len() }
+    pub fn high_water(self) -> i64 { return self.peak }
+
+    pub fn reset(mut self) {
+        assert_eq(self.generation_id < 9223372036854775807, true)
+        self.storage.clear()
+        self.generation_id += 1
+    }
+
+    pub fn alloc(mut self, count: i64, alignment: i64) -> Option[ScratchRange] {
+        if count <= 0 || alignment <= 0 || (alignment & (alignment - 1)) != 0 { return None }
+        let used = self.watermark()
+        let padding = (alignment - used % alignment) % alignment
+        let remaining = self.limit - used
+        if padding > remaining || count > remaining - padding { return None }
+        let start = used + padding
+        let end = start + count
+        self.storage.set_len(end)
+        let mut index = start
+        while index < end {
+            self.storage.set(index, 0) catch { assert_eq(0, 1) }
+            index += 1
+        }
+        if end > self.peak { self.peak = end }
+        return Some(ScratchRange {
+            owner: self.storage.runtime_handle(), generation_id: self.generation_id,
+            start: start, count: count,
+        })
+    }
+
+    fn contains(self, range: ScratchRange) -> bool {
+        return range.owner == self.storage.runtime_handle() &&
+            range.generation_id == self.generation_id
+    }
+
+    pub fn read(self, range: ScratchRange, index: i64) -> Option[u8] {
+        if !self.contains(range) || index < 0 || index >= range.count { return None }
+        return self.storage.at(range.start + index)
+    }
+
+    pub fn write(self, range: ScratchRange, index: i64, byte: u8) -> bool {
+        if !self.contains(range) || index < 0 || index >= range.count { return false }
+        self.storage.set(range.start + index, byte) catch { return false }
+        return true
+    }
+
+    pub fn snapshot(self, range: ScratchRange) -> Result[Bytes, BytesErr] {
+        if !self.contains(range) { return Err(BytesErr.OutOfBounds) }
+        return self.storage.slice_owned(range.start, range.start + range.count)
+    }
+
+    pub fn destroy(self) { self.storage.destroy() }
+}

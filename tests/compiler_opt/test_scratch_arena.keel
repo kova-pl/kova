@@ -1,0 +1,61 @@
+package compiler_opt_tests
+
+import stage1.opt.scratch_arena.{ScratchArena}
+import std.testing.{TestDomain}
+
+@test("aligned scratch allocations honor the fixed budget")
+fn arena_budget() {
+    let mut arena = ScratchArena.create(16) catch { assert_eq(0, 1); return }
+    defer arena.destroy()
+    let Some(first) = arena.alloc(3, 1) else { assert_eq(0, 1); return }
+    let Some(second) = arena.alloc(8, 8) else { assert_eq(0, 1); return }
+    assert_eq(first.offset(), 0)
+    assert_eq(second.offset(), 8)
+    assert_eq(arena.watermark(), 16)
+    assert_eq(arena.alloc(1, 1).is_none(), true)
+    assert_eq(arena.alloc(1, 3).is_none(), true)
+    assert_eq(arena.alloc(9223372036854775807, 8).is_none(), true)
+    assert_eq(arena.watermark(), 16)
+    assert_eq(arena.write(first, 3, 17), false)
+    assert_eq(arena.read(second, -1).is_none(), true)
+}
+
+fn exercise_arena_reuse() {
+    let mut arena = ScratchArena.create(256) catch { assert_eq(0, 1); return }
+    defer arena.destroy()
+    let mut other = ScratchArena.create(256) catch { assert_eq(0, 1); return }
+    defer other.destroy()
+    let Some(first) = arena.alloc(256, 8) else { assert_eq(0, 1); return }
+    let Some(_other) = other.alloc(256, 8) else { assert_eq(0, 1); return }
+    assert_eq(other.write(first, 0, 1), false)
+    assert_eq(arena.write(first, 0, 42), true)
+    let owned = arena.snapshot(first) catch { assert_eq(0, 1); return }
+    defer owned.destroy()
+
+    let mut fn_index = 0
+    while fn_index < 2048 {
+        arena.reset()
+        assert_eq(arena.watermark(), 0)
+        assert_eq(arena.generation(), fn_index + 2)
+        let Some(range) = arena.alloc(32, 8) else { assert_eq(0, 1); return }
+        assert_eq(range.offset(), 0)
+        assert_eq(arena.read(first, 0).is_none(), true)
+        assert_eq(arena.read(range, 0) ?? { 255 }, 0)
+        assert_eq(arena.write(range, 0, 99), true)
+        assert_eq(arena.watermark(), 32)
+        fn_index += 1
+    }
+    assert_eq(arena.capacity(), 256)
+    assert_eq(arena.high_water(), 256)
+    assert_eq(owned.at(0) ?? { 255 }, 42)
+}
+
+@test("function reset invalidates ranges and reuses clean storage")
+fn arena_reuse() {
+    let domain = TestDomain.create(366)
+    defer domain.destroy()
+    assert(domain.track_alloc("all"))
+    defer domain.stop_tracking()
+    exercise_arena_reuse()
+    assert(domain.audit())
+}
