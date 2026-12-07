@@ -425,9 +425,14 @@ if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86
     target_sources(keel_rt PRIVATE "${_keel_rt_arch_object}" "${_keel_rt_atomic_object}")
     target_sources(keel_rt_sys PRIVATE "${_keel_rt_arch_object}" "${_keel_rt_atomic_object}")
 endif()
-add_library(keel_crypto_rt STATIC src/runtime/rt_ed25519.c)
+# Release packages, cached runtimes, and older compiler drivers carry this
+# archive name. Keep a symbol-free object so native librarians can produce it.
+set(_keel_crypto_compat_source "${CMAKE_CURRENT_BINARY_DIR}/keel_crypto_compat.c")
+file(GENERATE OUTPUT "${_keel_crypto_compat_source}"
+    CONTENT "typedef int keel_crypto_compat_translation_unit;\n")
+add_library(keel_crypto_rt STATIC "${_keel_crypto_compat_source}")
 keel_enable_warnings(keel_crypto_rt)
-foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt keel_crypto_rt)
+foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
     target_include_directories(${runtime_archive} PUBLIC include)
 endforeach()
 # Embedded LLD links generated executables directly, without the compiler
@@ -436,7 +441,7 @@ endforeach()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     set(_keel_rt_atomic_flags -mno-outline-atomics)
 endif()
-foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects keel_crypto_rt)
+foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
     target_include_directories(${runtime_objects} PRIVATE include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_options(${runtime_objects} PRIVATE ${_keel_rt_atomic_flags})
@@ -847,9 +852,8 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
         COMMAND "$<TARGET_FILE:keelc-seed-boot>" "${KEEL_BOOTSTRAP_SEED}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
-                ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_backend_rsp}"
-                "$<TARGET_FILE:keel_crypto_rt>" ${_keel_seed_link_after}
-        DEPENDS keelc-seed-boot keel_crypto_rt "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}"
+                ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_backend_rsp}" ${_keel_seed_link_after}
+        DEPENDS keelc-seed-boot "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}"
         VERBATIM
         COMMENT "Materializing Stage-1 from portable LLVM bitcode"
     )
