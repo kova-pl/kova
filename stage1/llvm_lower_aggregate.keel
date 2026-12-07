@@ -1,0 +1,836 @@
+//! Aggregate construction and access, storage, and equality.
+package keelc_stage1
+
+import runtime_abi
+import std.collections.{Vec}
+import std.text.{contains}
+import opt.modal_escape.{ModalInst, ModalLowering, ModalOp, analyze_modal_escape}
+
+fn lil_extract(b: LilBody, val: LilValue, ty: String, path: String) -> Result[LilValue, String] {
+    if ty == "void" { return Ok(lil_void()) }
+    return Ok(lil_value(b, ty, "extractvalue " + (try lil_typed(b.module, val)) + ", " + path))
+}
+
+fn lil_insert(b: LilBody, val: LilValue, field: LilValue, path: String) -> Result[LilValue, String] {
+    if field.ty == "void" { return Ok(val) }
+    return Ok(lil_value(b, val.ty, "insertvalue " + (try lil_typed(b.module, val)) + ", " +
+                        (try lil_typed(b.module, field)) + ", " + path))
+}
+
+fn lil_struct_literal(b: LilBody, at: i64, spread: bool) -> Result[LilValue, String] {
+    let m = b.module
+    let ty = "struct:" + (try lil_word(m, at, 0))
+    let mut value = LilValue { ty: ty, ir: "zeroinitializer" }
+    let mut i = at + 3
+    let end = lil_next(m, at)
+    if spread {
+        value = try lil_expr(b, i)
+        if value.ty != ty { return Err("struct spread has the wrong type") }
+        i = lil_next(m, i)
+    }
+    while i < end {
+        let key = lil_text(m, i)
+        if str_len(key) < 2 || str_at(key, str_len(key) - 1) != 61 || i + 1 >= end { return Err("expected struct field initializer") }
+        let field = try lil_field(b, ty, lil_slice(key, 0, str_len(key) - 1), -1)
+        let field_value = try lil_expr(b, i + 1)
+        value = try lil_insert(b, value, try lil_coerce(b, field_value, field.ty), field.path)
+        i = lil_next(m, i + 1)
+    }
+    return Ok(value)
+}
+
+fn lil_enum_literal(b: LilBody, at: i64) -> Result[LilValue, String] {
+    let m = b.module
+    let ty = "enum:" + (try lil_word(m, at, 0))
+    let info = m.types.get(ty) ?? { return Err("unknown enum " + ty) }
+    let ordinal = try lil_word(m, at, 2)
+    let _tag = try lil_nat(ordinal)
+    let tag = LilValue { ty: lil_enum_tag(info), ir: ordinal }
+    let initial = try lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" }, tag, "0")
+    let mut cursor = lil_arg(m, at, 3)
+    if cursor < 0 { return Ok(initial) }
+    let slot = try lil_alloca(b, ty)
+    try lil_store(b, slot, initial)
+    let payload = lil_value(b, "ptr_mut:u8", "getelementptr inbounds " + (try lil_type(m, ty)) +
+                            ", ptr " + slot.ptr + ", i32 0, i32 1")
+    let mut offset = 0
+    while cursor < lil_next(m, at) {
+        let value = try lil_expr(b, cursor)
+        let store = lil_value(b, "ptr_mut:" + value.ty, "getelementptr i8, ptr " + payload.ir +
+                              ", " + lil_word_type(m) + " " + i64_text(offset))
+        try lil_store(b, LilPlace { ty: value.ty, ptr: store.ir, alignment: 1 }, value)
+        offset += lil_aligned(lil_max(8, (try lil_layout(m, value.ty, 0)).size), 8)
+        cursor = lil_next(m, cursor)
+    }
+    if offset > (try lil_enum_size(m, info, 0)) { return Err("enum payload exceeds " + ty) }
+    return lil_load(b, slot)
+}
+
+fn lil_place(b: LilBody, at: i64) -> Result[LilPlace, String] {
+    let m = b.module
+    if at < 0 || at >= m.nodes.len() { return Err("missing place") }
+    if !m.nodes.index_get(at).form { return lil_local(b, lil_text(m, at)) }
+    let head = lil_head(m, at)
+    if head == "var" { return lil_local(b, try lil_word(m, at, 0)) }
+    if head == "un" && (try lil_word(m, at, 0)) == "*" {
+        let addr = try lil_operand(b, at, 1)
+        if (try lil_type(m, addr.ty)) != "ptr" { return Err("dereference requires a pointer") }
+        return Ok(LilPlace { ty: lil_inner(addr.ty), ptr: addr.ir, alignment: 1 })
+    }
+    if head == "field" {
+        let id = try lil_required(m, at, 0)
+        let base_place = lil_place(b, id) catch {
+            let value = try lil_expr(b, id)
+            if !str_starts_with(value.ty, "ref:") { return Err("field base is not addressable") }
+            LilPlace { ty: lil_inner(value.ty), ptr: value.ir, alignment: 1 }
+        }
+        let base = if str_starts_with(base_place.ty, "ref:") {
+            let pointer = try lil_load(b, base_place)
+            LilPlace { ty: lil_inner(base_place.ty), ptr: pointer.ir, alignment: 1 }
+        } else { base_place }
+        let field = try lil_field(b, base.ty, try lil_word(m, at, 1), try lil_nat(try lil_word(m, at, 2)))
+        return lil_gep_field(b, base.ptr, base.ty, field)
+    }
+    if head == "SLICE_INDEX" || head == "slice_index" || head == "SLICE_BYTE" || head == "slice_byte" {
+        return lil_slice_access(b, at)
+    }
+    return Err("expression is not addressable: " + head)
+}
+
+fn lil_array_base(b: LilBody, at: i64) -> Result[LilPlace, String] {
+    let head = lil_head(b.module, at)
+    if head == "var" { return lil_place(b, at) }
+    let value = try lil_expr(b, at)
+    let pointer = try lil_address_of_value(b, value)
+    return Ok(LilPlace { ty: value.ty, ptr: pointer, alignment: 1 })
+}
+
+fn lil_array_place(b: LilBody, base: LilPlace, source: i64, offset_node: i64) -> Result[LilPlace, String] {
+    let m = b.module
+    let info = try lil_array_info(m, base.ty)
+    let proof = lil_loop_index(b, source, offset_node, info.size)
+    let index = proof ?? { try lil_expr(b, offset_node) }
+    if index.ty != "i64" { return Err("array index must be i64") }
+    if proof.is_none() {
+        let outside = try lil_compare(b, "uge", index, LilValue { ty: "i64", ir: i64_text(info.size) })
+        try lil_trap_if(b, outside, 2, "fixed array index is out of bounds")
+    }
+    let ty = lil_type_key(try lil_type_arg(m, info.align, 4))
+    let offset = try lil_cast(b, index, "usize")
+    let ptr = lil_value(b, "ptr_mut:" + ty, "getelementptr inbounds " + (try lil_type(m, base.ty)) +
+                        ", ptr " + base.ptr + ", i32 0, " + (try lil_typed(m, offset)))
+    return Ok(LilPlace { ty: ty, ptr: ptr.ir, alignment: 1 })
+}
+
+fn lil_array_literal(b: LilBody, at: i64, repeat: bool) -> Result[LilValue, String] {
+    let m = b.module
+    let declared = try lil_type_arg(m, at, 0)
+    let ty = if m.types.contains(declared) { declared } else { "struct:" + declared }
+    let info = try lil_array_info(m, ty)
+    let element = lil_type_key(try lil_type_arg(m, info.align, 4))
+    let llvm = try lil_type(m, ty)
+    let mut cursor = lil_arg(m, at, 1)
+    if !repeat && m.options.optimized {
+        if let Some(constant) = try lil_array_constant(b, at, info, element) {
+            return Ok(LilValue { ty: ty, ir: constant })
+        }
+    }
+    if repeat {
+        let value = try lil_expr(b, cursor)
+        if value.ty != element { return Err("array repeat type mismatch") }
+        let slot = try lil_alloca(b, ty)
+        let index = try lil_alloca(b, "usize")
+        try lil_store(b, index, LilValue { ty: "usize", ir: "0" })
+        let head = lil_label(b)
+        let body = lil_label(b)
+        let exit = lil_label(b)
+        lil_jump(b, head)
+        lil_block(b, head)
+        let i = try lil_load(b, index)
+        try lil_branch(b, try lil_compare(b, "ult", i, LilValue { ty: "usize", ir: i64_text(info.size) }), body, exit)
+        lil_block(b, body)
+        let ptr = lil_value(b, "ptr_mut:" + element, "getelementptr inbounds " + llvm +
+                            ", ptr " + slot.ptr + ", i32 0, " + (try lil_typed(m, i)))
+        try lil_store(b, LilPlace { ty: element, ptr: ptr.ir, alignment: 1 }, value)
+        let next = lil_value(b, "usize", "add nuw " + (try lil_typed(m, i)) + ", 1")
+        try lil_store(b, index, next)
+        lil_jump(b, head)
+        lil_block(b, exit)
+        return lil_load(b, slot)
+    }
+    let mut result = LilValue { ty: ty, ir: "zeroinitializer" }
+    let mut i = 0
+    while cursor >= 0 && cursor < lil_next(m, at) {
+        let value = try lil_expr(b, cursor)
+        if value.ty != element || i >= info.size { return Err("invalid array initializer") }
+        result = try lil_insert(b, result, value, i64_text(i))
+        i += 1
+        cursor = lil_next(m, cursor)
+    }
+    if i != info.size { return Err("array initializer count mismatch") }
+    return Ok(result)
+}
+
+fn lil_array_reads_only(m: LilLowerer, name: String, start: i64, stop: i64) -> bool {
+    let mut cursor = start
+    while cursor < stop {
+        if lil_text(m, cursor) == name && !m.nodes.index_get(cursor).quoted {
+            if cursor < 4 || lil_head(m, cursor - 2) != "var" ||
+               lil_head(m, cursor - 4) != "ARRAY_GET" ||
+               lil_arg(m, cursor - 4, 0) != cursor - 2 { return false }
+        }
+        cursor += 1
+    }
+    return true
+}
+
+fn lil_reuse_array_slot(b: LilBody, slots: Vec[LilArraySlot], ty: String) -> Result[LilPlace, String] {
+    let m = b.module
+    let layout = try lil_layout(m, ty, 0)
+    let mut index = 0
+    while index < slots.len() {
+        let slot = slots.index_get(index)
+        let mut live = false
+        for cleanup in b.cleanups { if cleanup.slot == slot.ptr { live = true; break } }
+        if !live {
+            slots.set(index, LilArraySlot { ptr: slot.ptr, size: lil_max(layout.size, slot.size),
+                align: lil_max(layout.align, slot.align) })
+            return Ok(LilPlace { ty: ty, ptr: slot.ptr, alignment: layout.align })
+        }
+        index += 1
+    }
+    let ptr = "%array.slot." + i64_text(lil_fresh(m))
+    slots.push(LilArraySlot { ptr: ptr, size: layout.size, align: layout.align })
+    return Ok(LilPlace { ty: ty, ptr: ptr, alignment: layout.align })
+}
+
+fn lil_pool_array(b: LilBody, at: i64, stop: i64, name: String, ty: String, initializer: i64) -> Result[bool, String] {
+    let m = b.module
+    if b.function_end < 0 || name == "_" || lil_head(m, initializer) != "ARRAY_LIT" { return Ok(false) }
+    // Pool only locals that are read by value through ARRAY_GET. An update,
+    // alias, escape, or shadowing declaration keeps an independent slot.
+    let end = if m.options.optimized { b.function_end } else { stop }
+    if !lil_array_reads_only(m, name, lil_next(m, at), end) { return Ok(false) }
+    let info = try lil_array_info(m, ty)
+    let element = try lil_type_arg(m, info.align, 4)
+    let value = (try lil_array_constant(b, initializer, info, element)) ?? { return Ok(false) }
+    if m.options.optimized {
+        let symbol = lil_constant_array(m, (try lil_type(m, ty)) + " " + value,
+            (try lil_layout(m, element, 0)).align)
+        b.locals.push(LilBinding { name: name, ty: ty, slot: symbol })
+    } else if let Some(slots) = b.array_slots {
+        let slot = try lil_reuse_array_slot(b, slots, ty)
+        lil_instruction(b, try lil_lifetime(b, slot.ptr, true))
+        try lil_store(b, slot, LilValue { ty: ty, ir: value })
+        b.locals.push(LilBinding { name: name, ty: ty, slot: slot.ptr })
+        b.cleanups.push(LilCleanup { start: 0, end: 0, locals: 0, slot: slot.ptr,
+            instruction: try lil_lifetime(b, slot.ptr, false) })
+    } else { return Ok(false) }
+    return Ok(true)
+}
+
+fn lil_array_constant(b: LilBody, initializer: i64, info: LilLayout, element: String) -> Result[Option[String], String] {
+    let m = b.module
+    let values = Vec[String].new()
+    defer values.destroy()
+    let mut cursor = lil_arg(m, initializer, 1)
+    while cursor >= 0 && cursor < lil_next(m, initializer) {
+        let head = lil_head(m, cursor)
+        if head != "int" && head != "scalar" && head != "float" && head != "bool" { return Ok(None) }
+        let value = try lil_expr(b, cursor)
+        if value.ty != element { return Ok(None) }
+        values.push(try lil_typed(m, value))
+        cursor = lil_next(m, cursor)
+    }
+    if values.len() != info.size { return Ok(None) }
+    return Ok(Some("[" + lil_join(values, ", ") + "]"))
+}
+
+fn lil_constant_array(m: LilLowerer, constant: String, align: i64) -> String {
+    let cache_key = "\n" + constant
+    let mut symbol = m.literals.get(cache_key) ?? ""
+    if symbol == "" {
+        symbol = "@.keel.array." + i64_text(lil_fresh(m))
+        lil_line(m.globals, symbol + " = private unnamed_addr constant " + constant +
+            ", align " + i64_text(align))
+        m.literals.insert(cache_key, symbol)
+    }
+    return symbol
+}
+
+fn lil_slice_parts(b: LilBody, value: LilValue) -> Result[LilPlace, String] {
+    if lil_is_text(value.ty) {
+        let ptr = try lil_string_address(b, value)
+        return Ok(LilPlace { ty: "u8", ptr: ptr.ir, alignment: 1 })
+    }
+    if !str_starts_with(value.ty, "slice:") && !str_starts_with(value.ty, "slice_mut:") {
+        return Err("expected slice, got " + value.ty)
+    }
+    let element = lil_inner(value.ty)
+    let data = try lil_extract(b, value, "ptr:" + element, "0")
+    return Ok(LilPlace { ty: element, ptr: data.ir, alignment: 1 })
+}
+
+fn lil_slice_length(b: LilBody, value: LilValue) -> Result[LilValue, String] {
+    if !lil_is_text(value.ty) {
+        if !str_starts_with(value.ty, "slice:") && !str_starts_with(value.ty, "slice_mut:") {
+            return Err("expected slice, got " + value.ty)
+        }
+        return lil_cast(b, try lil_extract(b, value, "usize", "1"), "i64")
+    }
+    let metadata = if b.module.options.target.kind == 2 { "5" } else { "3" }
+    let length = if b.module.options.target.kind == 2 { "4" } else { "2" }
+    let tag = try lil_extract(b, value, "u8", metadata + ", 3")
+    let short = try lil_cast(b, tag, "u32")
+    let long = try lil_extract(b, value, "u32", length)
+    let inline = try lil_compare(b, "ult", tag, LilValue { ty: "u8", ir: "64" })
+    return lil_cast(b, try lil_select(b, inline, short, long), "i64")
+}
+
+fn lil_slice_access(b: LilBody, at: i64) -> Result[LilPlace, String] {
+    let m = b.module
+    let source = try lil_required(m, at, 0)
+    let offset_node = try lil_required(m, at, 1)
+    let slice = try lil_expr(b, source)
+    let proof = lil_loop_index(b, source, offset_node, -1)
+    let index = proof ?? { try lil_expr(b, offset_node) }
+    if index.ty != "i64" { return Err("slice index must be i64") }
+    if proof.is_none() {
+        let count = try lil_slice_length(b, slice)
+        try lil_trap_if(b, try lil_compare(b, "uge", index, count), 2, "slice index out of bounds")
+    }
+    let base = if lil_is_text(slice.ty) {
+        let view = try lil_string_view(b, slice)
+        LilPlace { ty: "u8", ptr: view.ir, alignment: 1 }
+    } else { try lil_slice_parts(b, slice) }
+    let offset = try lil_cast(b, index, "usize")
+    let ptr = lil_value(b, "ptr_mut:" + base.ty, "getelementptr inbounds " + (try lil_type(b.module, base.ty)) +
+                        ", ptr " + base.ptr + ", " + (try lil_typed(b.module, offset)))
+    return Ok(LilPlace { ty: base.ty, ptr: ptr.ir, alignment: 1 })
+}
+
+fn lil_wrap(b: LilBody, ty: String, kind: String, payload: LilValue) -> Result[LilValue, String] {
+    let m = b.module
+    let out = LilValue { ty: ty, ir: "zeroinitializer" }
+    if str_starts_with(ty, "opt:") {
+        let inner = lil_type_key(lil_inner(ty))
+        if kind == "none" { return Ok(out) }
+        if kind != "some" || lil_type_key(payload.ty) != inner { return Err("invalid Option payload for " + ty) }
+        if lil_nullable(inner) { return Ok(LilValue { ty: ty, ir: payload.ir }) }
+        return lil_insert(b, try lil_insert(b, out, LilValue { ty: "bool", ir: "true" }, "0"), payload, "1")
+    }
+    if !str_starts_with(ty, "res:") || (kind != "ok" && kind != "err") { return Err("invalid Result wrapper") }
+    let parts = try lil_result_parts(ty)
+    defer parts.destroy()
+    if kind == "ok" && payload.ty == parts.index_get(0) {
+        return lil_insert(b, try lil_insert(b, out, LilValue { ty: "bool", ir: "true" }, "0"), payload, "1")
+    }
+    if kind == "err" {
+        return lil_insert(b, out, try lil_coerce(b, payload, parts.index_get(1)), "2")
+    }
+    return Err("invalid Result payload for " + ty)
+}
+
+fn lil_option_tag(b: LilBody, value: LilValue) -> Result[LilValue, String] {
+    let inner = lil_inner(value.ty)
+    if str_starts_with(inner, "ref:") {
+        return Ok(lil_value(b, "bool", "icmp ne ptr " + value.ir + ", null"))
+    }
+    if str_starts_with(inner, "dyn:") {
+        let table = try lil_extract(b, value, "ptr:void", "1")
+        return Ok(lil_value(b, "bool", "icmp ne ptr " + table.ir + ", null"))
+    }
+    return lil_extract(b, value, "bool", "0")
+}
+
+fn lil_memory_manager(b: LilBody, value: LilValue) -> Result[LilValue, String] {
+    if str_starts_with(value.ty, "struct:") {
+        let field = try lil_field(b, value.ty, "handle", -1)
+        return lil_cast(b, try lil_extract(b, value, field.ty, field.path), "ptr:void")
+    }
+    return lil_cast(b, value, "ptr:void")
+}
+
+fn lil_allocation(b: LilBody, value: LilValue, manager: LilValue) -> Result[LilValue, String] {
+    let m = b.module
+    let ty = "ref:" + value.ty
+    let layout = try lil_layout(m, value.ty, 0)
+    let addr = if manager.ty == "void" { LilValue { ty: "ptr:void", ir: "null" } }
+               else { try lil_memory_manager(b, manager) }
+    let pointer = try lil_arena_alloc(b, ty, addr, LilValue { ty: "i64", ir: i64_text(lil_max(1, layout.size)) }, layout.align)
+    try lil_store(b, LilPlace { ty: value.ty, ptr: pointer.ir, alignment: layout.align }, value)
+    return Ok(pointer)
+}
+
+// A freshly allocated reference consumed by a field read has no aliases.
+// Preserve allocation through the active manager when it can observe the
+// allocation. The default arena does not need to retain the temporary.
+fn lil_modal_field(b: LilBody, at: i64, allocation: i64) -> Result[LilValue, String] {
+    let m = b.module
+    let value = try lil_operand(b, allocation, 0)
+    if lil_dead(b) { return Ok(lil_void()) }
+    let layout = try lil_layout(m, value.ty, 0)
+    let field = try lil_field(b, value.ty, try lil_word(m, at, 1), try lil_nat(try lil_word(m, at, 2)))
+    let uses = Vec[ModalInst].new()
+    defer uses.destroy()
+    uses.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 0, byte_size: layout.size })
+    uses.push(ModalInst { op: ModalOp.FieldLoad, src: 0 })
+    let report = analyze_modal_escape(uses)
+    defer report.destroy()
+    let plan = report.allocations.index_get(0).lowering
+    if plan == ModalLowering.KeepHeapArena {
+        let pointer = try lil_allocation(b, value, lil_void())
+        return lil_load(b, try lil_gep_field(b, pointer.ir, value.ty, field))
+    }
+    let ret = lil_c_scalar_return(m.options.target, "bool", "i1", 1)
+    try lil_declare(m, "keel_mem_has_scoped_arena", ret, "", "")
+    let scoped = lil_label(b)
+    let local = lil_label(b)
+    let done = lil_label(b)
+    let result = try lil_alloca(b, field.ty)
+    let ambient = lil_value(b, "bool", "call " + ret + " @keel_mem_has_scoped_arena()")
+    try lil_branch(b, ambient, scoped, local)
+    lil_block(b, scoped)
+    let pointer = try lil_allocation(b, value, lil_void())
+    let from_arena = try lil_load(b, try lil_gep_field(b, pointer.ir, value.ty, field))
+    try lil_store(b, result, from_arena)
+    lil_jump(b, done)
+    lil_block(b, local)
+    let from_local = if plan == ModalLowering.ScalarizeToSsa { try lil_extract(b, value, field.ty, field.path) }
+        else {
+            let slot = try lil_alloca(b, value.ty)
+            try lil_store(b, slot, value)
+            try lil_load(b, try lil_gep_field(b, slot.ptr, value.ty, field))
+        }
+    try lil_store(b, result, from_local)
+    lil_jump(b, done)
+    lil_block(b, done)
+    return lil_load(b, result)
+}
+
+fn lil_arena_alloc(b: LilBody, ty: String, manager: LilValue, size: LilValue, alignment: i64) -> Result[LilValue, String] {
+    try lil_declare(b.module, "keel_arena_alloc", "ptr", "ptr, i64", "")
+    let mask = alignment - 1
+    let bytes = if alignment > 16 { try lil_arithmetic(b, "+", size, LilValue { ty: "i64", ir: i64_text(mask) }) } else { size }
+    let pointer = lil_value(b, ty, "call ptr @keel_arena_alloc(ptr " + manager.ir + ", i64 " + bytes.ir + ")")
+    if alignment <= 16 { return Ok(pointer) }
+    let raw = try lil_cast(b, pointer, "usize")
+    let rounded = lil_value(b, "usize", "add " + (try lil_typed(b.module, raw)) + ", " + i64_text(mask))
+    let aligned = lil_value(b, "usize", "and " + (try lil_typed(b.module, rounded)) + ", " + i64_text(-alignment))
+    return lil_cast(b, aligned, ty)
+}
+
+fn lil_raw_memory(b: LilBody, at: i64, head: String) -> Result[LilValue, String] {
+    let m = b.module
+    let ty = try lil_type_arg(m, at, 0)
+    let layout = try lil_layout(m, ty, 0)
+    if head == "ALIGNOF" { return Ok(LilValue { ty: "i64", ir: i64_text(layout.align) }) }
+    let addr = try lil_operand(b, at, 1)
+    if head == "TYPED_ALLOC" {
+        let width = lil_max(1, layout.size)
+        let bound = (9223372036854775807 - (layout.align - 1)) / width
+        let outside = try lil_compare(b, "ugt", addr, LilValue { ty: "i64", ir: i64_text(bound) })
+        try lil_trap_if(b, outside, 0, "typed allocation size out of range")
+        let size = lil_value(b, "i64", "mul nuw nsw i64 " + addr.ir + ", " + i64_text(width))
+        let pointer = try lil_arena_alloc(b, "ptr_mut:" + ty, LilValue { ty: "ptr:void", ir: "null" }, size, layout.align)
+        return lil_cast(b, pointer, "i64")
+    }
+    let pointer = try lil_cast(b, addr, "ptr_mut:" + ty)
+    let index = try lil_cast(b, try lil_operand(b, at, 2), "usize")
+    let element = lil_value(b, pointer.ty, "getelementptr " + (try lil_type(m, ty)) + ", ptr " + pointer.ir +
+                            ", " + (try lil_typed(m, index)))
+    let place = LilPlace { ty: ty, ptr: element.ir, alignment: 1 }
+    if head == "PTR_LOAD" { return lil_load(b, place) }
+    try lil_store(b, place, try lil_operand(b, at, 3))
+    return Ok(lil_void())
+}
+
+fn lil_slice_make(b: LilBody, ty: String, data: String, length: LilValue) -> Result[LilValue, String] {
+    let slice = try lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" },
+                               LilValue { ty: "ptr:void", ir: data }, "0")
+    return lil_insert(b, slice, try lil_cast(b, length, "usize"), "1")
+}
+
+fn lil_slice_literal(b: LilBody, at: i64) -> Result[LilValue, String] {
+    let m = b.module
+    let ty = try lil_type_arg(m, at, 0)
+    let element = lil_inner(ty)
+    let args = Vec[LilValue].new()
+    defer args.destroy()
+    let mut i = lil_arg(m, at, 1)
+    while i >= 0 && i < lil_next(m, at) {
+        let v = try lil_expr(b, i)
+        if v.ty != element { return Err("slice element type mismatch") }
+        args.push(v)
+        i = lil_next(m, i)
+    }
+    return lil_slice_elements(b, ty, args)
+}
+
+fn lil_slice_elements(b: LilBody, ty: String, args: Vec[LilValue]) -> Result[LilValue, String] {
+    let m = b.module
+    let element = lil_inner(ty)
+    let count = args.len()
+    if count == 0 { return Ok(LilValue { ty: ty, ir: "zeroinitializer" }) }
+    let layout = try lil_layout(m, element, 0)
+    let llvm = try lil_type(m, element)
+    let storage = try lil_arena_alloc(b, "ptr_mut:" + element, LilValue { ty: "ptr:void", ir: "null" },
+        LilValue { ty: "i64", ir: i64_text(lil_max(1, count * layout.size)) }, layout.align)
+    let mut i = 0
+    for v in args {
+        let ptr = lil_value(b, "ptr_mut:" + element, "getelementptr inbounds " + llvm + ", ptr " +
+                            storage.ir + ", " + lil_word_type(m) + " " + i64_text(i))
+        try lil_store(b, LilPlace { ty: element, ptr: ptr.ir, alignment: layout.align }, v)
+        i += 1
+    }
+    return lil_slice_make(b, ty, storage.ir, LilValue { ty: "i64", ir: i64_text(count) })
+}
+
+fn lil_utf8_boundary(b: LilBody, data: String, offset: LilValue, size: LilValue) -> Result[void, String] {
+    let inside = try lil_compare(b, "ult", offset, size)
+    let check = lil_label(b)
+    let join = lil_label(b)
+    try lil_branch(b, inside, check, join)
+    lil_block(b, check)
+    let addr = try lil_cast(b, offset, "usize")
+    let pointer = lil_value(b, "ptr:u8", "getelementptr inbounds i8, ptr " + data + ", " + (try lil_typed(b.module, addr)))
+    let byte = try lil_load(b, LilPlace { ty: "u8", ptr: pointer.ir, alignment: 1 })
+    let lead = lil_value(b, "u8", "and i8 " + byte.ir + ", 192")
+    try lil_trap_if(b, try lil_compare(b, "eq", lead, LilValue { ty: "u8", ir: "128" }), 0,
+                    "slice range is not on UTF-8 character boundary")
+    lil_jump(b, join)
+    lil_block(b, join)
+    return Ok(void)
+}
+
+fn lil_slice_range(b: LilBody, at: i64, head: String) -> Result[LilValue, String] {
+    let m = b.module
+    let source = try lil_required(m, at, 0)
+    let array = if head == "ARRAY_SUB" { try lil_array_base(b, source) }
+                else { LilPlace { ty: "", ptr: "", alignment: 1 } }
+    let base = if head == "ARRAY_SUB" { lil_void() } else { try lil_expr(b, source) }
+    let start = try lil_operand(b, at, 1)
+    let end = try lil_operand(b, at, 2)
+    let mut length = LilValue { ty: "i64", ir: "" }
+    let mut element = ""
+    let mut data = ""
+    if head == "ARRAY_SUB" {
+        let info = try lil_array_info(m, array.ty)
+        length = LilValue { ty: "i64", ir: i64_text(info.size) }
+        element = lil_type_key(try lil_type_arg(m, info.align, 4))
+        data = array.ptr
+    } else {
+        length = try lil_slice_length(b, base)
+        let parts = try lil_slice_parts(b, base)
+        element = parts.ty
+        data = parts.ptr
+    }
+    let past = try lil_compare(b, "ugt", end, length)
+    let reversed = try lil_compare(b, "ugt", start, end)
+    try lil_trap_if(b, lil_value(b, "bool", "or i1 " + past.ir + ", " + reversed.ir), 2, "slice range out of bounds")
+    if head == "STRING_SUB" {
+        try lil_utf8_boundary(b, data, start, length)
+        try lil_utf8_boundary(b, data, end, length)
+    }
+    let count = lil_value(b, "i64", "sub nuw i64 " + end.ir + ", " + start.ir)
+    let offset = try lil_cast(b, start, "usize")
+    let ptr = lil_value(b, "ptr:" + element, "getelementptr " + (try lil_type(m, element)) +
+                        ", ptr " + data + ", " + (try lil_typed(m, offset)))
+    if head == "STRING_SUB" {
+        let output = try lil_alloca(b, "str")
+        let len = try lil_cast(b, count, "usize")
+        try lil_declare(m, "keel_str_value_copy", "void", "ptr, ptr, " + lil_word_type(m) + ", i32", "")
+        lil_instruction(b, "call void @keel_str_value_copy(ptr " + output.ptr + ", ptr " + ptr.ir +
+                        ", " + (try lil_typed(m, len)) + ", i32 0)")
+        return lil_load(b, output)
+    }
+    return lil_slice_make(b, if head == "SLICE_RANGE" && !lil_is_text(base.ty) { base.ty } else { "slice:" + element },
+                         ptr.ir, count)
+}
+
+fn lil_heap_allocate(b: LilBody, size: i64) -> Result[LilValue, String] {
+    let word = lil_word_type(b.module)
+    try lil_declare(b.module, "malloc", "ptr", word, "")
+    return Ok(lil_value(b, "ptr:void", "call ptr @malloc(" + word + " " + i64_text(lil_max(1, size)) + ")"))
+}
+
+fn lil_heap_free(b: LilBody, ptr: LilValue) -> Result[void, String] {
+    try lil_declare(b.module, "free", "void", "ptr", "")
+    lil_instruction(b, "call void @free(ptr " + ptr.ir + ")")
+    return Ok(void)
+}
+
+fn lil_box_or_channel(b: LilBody, at: i64, head: String) -> Result[LilValue, String] {
+    let m = b.module
+    if head == "BOX_FREE" {
+        let pointer = try lil_cast(b, try lil_operand(b, at, 0), "ptr:void")
+        try lil_heap_free(b, pointer)
+        return Ok(lil_void())
+    }
+    if head == "BOX_ALLOC" {
+        let value = try lil_operand(b, at, 0)
+        let size = (try lil_layout(m, value.ty, 0)).size
+        let pointer = try lil_heap_allocate(b, size)
+        let ready = lil_label(b)
+        let done = lil_label(b)
+        let found = lil_value(b, "bool", "icmp ne ptr " + pointer.ir + ", null")
+        try lil_branch(b, found, ready, done)
+        lil_block(b, ready)
+        try lil_store(b, LilPlace { ty: value.ty, ptr: pointer.ir, alignment: 1 }, value)
+        lil_jump(b, done)
+        lil_block(b, done)
+        return lil_cast(b, pointer, "i64")
+    }
+    let ty = try lil_type_arg(m, at, 0)
+    let value = try lil_operand(b, at, 1)
+    let size = (try lil_layout(m, ty, 0)).size
+    let llvm = try lil_type(m, ty)
+    let boxed = head == "BOX_LOAD" || size > 8
+    if head == "CHANNEL_PACK" {
+        if boxed {
+            let pointer = try lil_heap_allocate(b, size)
+            let failed = lil_value(b, "bool", "icmp eq ptr " + pointer.ir + ", null")
+            try lil_trap_if(b, failed, 0, "cannot allocate channel payload")
+            try lil_store(b, LilPlace { ty: ty, ptr: pointer.ir, alignment: 1 }, value)
+            return lil_cast(b, pointer, "i64")
+        }
+        if llvm == "ptr" { return lil_cast(b, value, "i64") }
+        let bits = lil_integer_bits(m, ty)
+        if bits > 0 {
+            let raw = LilValue { ty: if bits == 1 { "bool" } else { "u" + i64_text(bits) }, ir: value.ir }
+            return lil_cast(b, raw, "i64")
+        }
+        if lil_float(ty) {
+            let word = if ty == "f32" { "u32" } else { "u64" }
+            let raw = lil_value(b, word, "bitcast " + (try lil_typed(m, value)) + " to " + (try lil_type(m, word)))
+            return lil_cast(b, raw, "i64")
+        }
+        let slot = try lil_alloca(b, "i64")
+        try lil_store(b, slot, LilValue { ty: "i64", ir: "0" })
+        try lil_store(b, LilPlace { ty: ty, ptr: slot.ptr, alignment: 1 }, value)
+        return lil_load(b, slot)
+    }
+    if boxed {
+        let ptr = try lil_cast(b, value, "ptr:void")
+        if head == "CHANNEL_DISCARD" { try lil_heap_free(b, ptr); return Ok(lil_void()) }
+        let payload = try lil_load(b, LilPlace { ty: ty, ptr: ptr.ir, alignment: 1 })
+        if head == "CHANNEL_UNPACK" { try lil_heap_free(b, ptr) }
+        return Ok(payload)
+    }
+    if head == "CHANNEL_DISCARD" { return Ok(lil_void()) }
+    if llvm == "ptr" || lil_integer_bits(m, ty) > 0 { return lil_cast(b, value, ty) }
+    if lil_float(ty) {
+        let word = if ty == "f32" { "u32" } else { "u64" }
+        let bits = try lil_cast(b, value, word)
+        return Ok(lil_value(b, ty, "bitcast " + (try lil_typed(m, bits)) + " to " + llvm))
+    }
+    let slot = try lil_address_of_value(b, value)
+    return lil_load(b, LilPlace { ty: ty, ptr: slot, alignment: 1 })
+}
+
+fn lil_equal(b: LilBody, a: LilValue, c: LilValue) -> Result[LilValue, String] {
+    let m = b.module
+    let ty = a.ty
+    if a.ty != c.ty { return Err("comparison type mismatch") }
+    if ty == "void" { return Ok(LilValue { ty: "bool", ir: "true" }) }
+    if lil_is_text(ty) { return lil_text_binary(b, "==", a, c) }
+    if lil_float(ty) { return lil_compare(b, "oeq", a, c) }
+    let llvm = try lil_type(m, ty)
+    if llvm == "ptr" || lil_integer_bits(m, ty) > 0 { return lil_compare(b, "eq", a, c) }
+    if llvm == "%keel.dyn_trait" {
+        let left = try lil_extract(b, a, "ptr:void", "0")
+        let right = try lil_extract(b, c, "ptr:void", "0")
+        let ltab = try lil_extract(b, a, "ptr:void", "1")
+        let rtab = try lil_extract(b, c, "ptr:void", "1")
+        let data = try lil_compare(b, "eq", left, right)
+        let table = try lil_compare(b, "eq", ltab, rtab)
+        return Ok(lil_value(b, "bool", "and i1 " + data.ir + ", " + table.ir))
+    }
+    if str_starts_with(ty, "struct:") {
+        let physical = Vec[String].new()
+        let fields = Vec[LilField].new()
+        defer physical.destroy()
+        defer fields.destroy()
+        let _custom = try lil_struct_fields(m, ty, physical, fields)
+        let mut equal = LilValue { ty: "bool", ir: "true" }
+        for field in fields {
+            let left = try lil_extract(b, a, field.ty, field.path)
+            let right = try lil_extract(b, c, field.ty, field.path)
+            let current = try lil_equal(b, left, right)
+            equal = lil_value(b, "bool", "and i1 " + equal.ir + ", " + current.ir)
+        }
+        return Ok(equal)
+    }
+    if str_starts_with(ty, "opt:") || str_starts_with(ty, "res:") { return lil_wrapper_equal(b, a, c) }
+    if str_starts_with(ty, "enum:") || str_starts_with(ty, "errunion:") {
+        return lil_tagged_equal(b, a, c)
+    }
+    return Err("LLVM equality is unavailable for " + ty)
+}
+
+struct LilVariant { fields: Vec[String] }
+
+fn lil_tagged_variants(m: LilLowerer, ty: String, out: Vec[LilVariant]) -> Result[String, String] {
+    if str_starts_with(ty, "errunion:") {
+        let types = lil_error_types(ty)
+        defer types.destroy()
+        for member in types {
+            let payload = Vec[String].new()
+            payload.push(lil_error_enum(member))
+            out.push(LilVariant { fields: payload })
+        }
+        return Ok("i32")
+    }
+    let info = m.types.get(ty) ?? { return Err("unknown enum " + ty) }
+    let mut at = info.node + 3
+    let end = lil_next(m, info.node)
+    while at < end {
+        let name = lil_text(m, at)
+        if name == "[" || name == "]" { at += 1; continue }
+        if m.nodes.index_get(at).form { return Err("expected enum variant name") }
+        at = lil_next(m, at)
+        let payload = Vec[String].new()
+        out.push(LilVariant { fields: payload })
+        if at < end && m.nodes.index_get(at).form {
+            let payload_end = lil_next(m, at)
+            let mut i = at + 1
+            while i < payload_end {
+                let item = lil_type_token(m, i)
+                if item != "," { payload.push(lil_type_key(item)) }
+                i = lil_next(m, i)
+            }
+            at = payload_end
+        }
+    }
+    return Ok(lil_enum_tag(info))
+}
+
+fn lil_tagged_equal(b: LilBody, a: LilValue, c: LilValue) -> Result[LilValue, String] {
+    let m = b.module
+    let variants = Vec[LilVariant].new()
+    let labels = Vec[String].new()
+    let cases = Vec[String].new()
+    defer { for shape in variants { let fields = shape.fields; fields.destroy() }; variants.destroy() }
+    defer labels.destroy()
+    defer cases.destroy()
+    let tag_ty = try lil_tagged_variants(m, a.ty, variants)
+    let tag = try lil_extract(b, a, tag_ty, "0")
+    let other = try lil_extract(b, c, tag_ty, "0")
+    let typed = try lil_typed(m, tag)
+    let llvm = try lil_type(m, tag_ty)
+    let match_label = lil_label(b)
+    let done = lil_label(b)
+    let result = try lil_alloca(b, "bool")
+    try lil_store(b, result, LilValue { ty: "bool", ir: "false" })
+    let addr_a = try lil_address_of_value(b, a)
+    let addr_c = try lil_address_of_value(b, c)
+    let payload_a = try lil_error_payload(b, LilPlace { ty: a.ty, ptr: addr_a, alignment: 1 }, "u8")
+    let payload_c = try lil_error_payload(b, LilPlace { ty: c.ty, ptr: addr_c, alignment: 1 }, "u8")
+    for i in 0..variants.len() {
+        let label = lil_label(b)
+        labels.push(label)
+        cases.push(llvm + " " + i64_text(i) + ", label %" + label)
+    }
+    try lil_branch(b, try lil_compare(b, "eq", tag, other), match_label, done)
+    lil_block(b, match_label)
+    lil_terminate(b, "switch " + typed + ", label %" + done + " [" + lil_join(cases, " ") + "]")
+    let mut index = 0
+    for shape in variants {
+        lil_block(b, labels.index_get(index))
+        let mut equal = LilValue { ty: "bool", ir: "true" }
+        let mut offset = 0
+        for field in shape.fields {
+            if field == "void" { continue }
+            let left = lil_byte_address(b, payload_a.ptr, offset)
+            let right = lil_byte_address(b, payload_c.ptr, offset)
+            let x = try lil_load(b, LilPlace { ty: field, ptr: left, alignment: 1 })
+            let y = try lil_load(b, LilPlace { ty: field, ptr: right, alignment: 1 })
+            let item = try lil_equal(b, x, y)
+            equal = lil_value(b, "bool", "and i1 " + equal.ir + ", " + item.ir)
+            offset += lil_aligned(lil_max(8, (try lil_layout(m, field, 0)).size), 8)
+        }
+        try lil_store(b, result, equal)
+        lil_jump(b, done)
+        index += 1
+    }
+    lil_block(b, done)
+    return lil_load(b, result)
+}
+
+fn lil_wrapper_equal(b: LilBody, a: LilValue, c: LilValue) -> Result[LilValue, String] {
+    let option = str_starts_with(a.ty, "opt:")
+    let mut yes_ty = lil_inner(a.ty)
+    let mut no_ty = "void"
+    if !option {
+        let types = try lil_result_parts(a.ty)
+        yes_ty = types.index_get(0)
+        no_ty = types.index_get(1)
+        types.destroy()
+    }
+    let x = try lil_extract(b, a, "bool", "0")
+    let y = try lil_extract(b, c, "bool", "0")
+    let matched = lil_label(b)
+    let yes = lil_label(b)
+    let no = lil_label(b)
+    let done = lil_label(b)
+    let slot = try lil_alloca(b, "bool")
+    try lil_store(b, slot, LilValue { ty: "bool", ir: "false" })
+    try lil_branch(b, try lil_compare(b, "eq", x, y), matched, done)
+    lil_block(b, matched)
+    try lil_branch(b, x, yes, no)
+    lil_block(b, yes)
+    try lil_store(b, slot, try lil_equal(b, try lil_extract(b, a, yes_ty, "1"), try lil_extract(b, c, yes_ty, "1")))
+    lil_jump(b, done)
+    lil_block(b, no)
+    try lil_store(b, slot, try lil_equal(b, try lil_extract(b, a, no_ty, "2"), try lil_extract(b, c, no_ty, "2")))
+    lil_jump(b, done)
+    lil_block(b, done)
+    return lil_load(b, slot)
+}
+
+fn lil_error_payload(b: LilBody, slot: LilPlace, member: String) -> Result[LilPlace, String] {
+    let llvm = try lil_type(b.module, slot.ty)
+    let start = lil_value(b, "ptr_mut:" + member, "getelementptr inbounds " + llvm + ", ptr " + slot.ptr + ", i32 0, i32 1")
+    return Ok(LilPlace { ty: member, ptr: start.ir, alignment: 1 })
+}
+
+fn lil_error_member(b: LilBody, value: LilValue, index: i64) -> Result[LilValue, String] {
+    let types = lil_error_types(value.ty)
+    defer types.destroy()
+    let member = types.get(index) ?? { return Err("invalid error union member") }
+    let slot = try lil_address_of_value(b, value)
+    let payload = try lil_error_payload(b, LilPlace { ty: value.ty, ptr: slot, alignment: 1 }, lil_error_enum(member))
+    return lil_load(b, payload)
+}
+
+fn lil_error_union(b: LilBody, ty: String, index: i64, member: LilValue) -> Result[LilValue, String] {
+    let types = lil_error_types(ty)
+    defer types.destroy()
+    let expected = types.get(index) ?? { return Err("unknown member of " + ty) }
+    if lil_error_enum(expected) != member.ty { return Err("incorrect error union member " + member.ty) }
+    let initial = try lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" },
+                                 LilValue { ty: "i32", ir: i64_text(index) }, "0")
+    let slot = try lil_alloca(b, ty)
+    try lil_store(b, slot, initial)
+    try lil_store(b, try lil_error_payload(b, slot, member.ty), member)
+    return lil_load(b, slot)
+}
+
+fn lil_coerce(b: LilBody, value: LilValue, ty: String) -> Result[LilValue, String] {
+    if value.ty == ty || lil_type_key(value.ty) == lil_type_key(ty) {
+        return Ok(LilValue { ty: ty, ir: value.ir })
+    }
+    if str_starts_with(ty, "errunion:") && str_starts_with(value.ty, "enum:") {
+        let types = lil_error_types(ty)
+        defer types.destroy()
+        let mut i = 0
+        for member in types {
+            if lil_error_enum(member) == value.ty { return lil_error_union(b, ty, i, value) }
+            i += 1
+        }
+    }
+    if str_starts_with(value.ty, "ref:") && lil_inner(value.ty) == ty {
+        return lil_load(b, LilPlace { ty: ty, ptr: value.ir, alignment: 1 })
+    }
+    return Err("expected " + ty + ", got " + value.ty)
+}
