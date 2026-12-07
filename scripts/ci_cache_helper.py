@@ -37,6 +37,11 @@ HARNESS_INPUTS = (
     "tests/stage1_conformance/diag_type_name_stdin_test.keel",
     "tests/migrated_l3/cgu_codegen_probe.keel",
 )
+STAGE1_ENTRY = "stage1/keelc_s1.keel"
+SOURCE_EXTENSIONS = (".keel", ".bmeta", ".kova")
+IMPORT_PATH = re.compile(r"\bimport\s+([a-zA-Z_]\w*(?:\s*\.\s*[a-zA-Z_]\w*)*)")
+SOURCE_TRIVIA = re.compile(r"""//[^\r\n]*|/\*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'""")
+COMMENT_DELIMITER = re.compile(r"/\*|\*/")
 OS_VALUES = ("linux", "macos", "windows")
 ARCH_VALUES = ("x86_64", "aarch64")
 
@@ -216,6 +221,117 @@ def native_bridge_key(root: Path) -> str:
     return digest.hexdigest()
 
 
+def import_candidates(directory: Path, entry_dir: Path, name: str) -> Iterable[Path]:
+    """List checkout paths in Stage-1 loader order for a standalone build."""
+    parts = name.split(".")
+    namespace, leaf = parts[0], parts[-1]
+    relative = Path(*parts)
+    if name == "std":
+        return
+    for extension in SOURCE_EXTENSIONS:
+        flat = relative.with_suffix(extension)
+        nested = relative / (leaf + extension)
+        if namespace in ("std", "rt"):
+            yield nested
+            yield flat
+        elif namespace == "x" and len(parts) > 1:
+            for suffix in (nested, flat):
+                # A staged harness uses the distribution first. For the in-tree
+                # compiler these paths are searched from the importer upwards.
+                yield from (parent / suffix for parent in (directory, *directory.parents))
+        else:
+            if namespace == "stage1" and len(parts) > 1 and extension == ".keel":
+                yield flat
+            yield directory / flat
+            yield entry_dir / flat
+            yield entry_dir / (leaf + extension)
+            yield directory / nested
+            yield entry_dir / nested
+            if name == "mem.mem" and extension == ".keel":
+                yield Path("std/mem/mem.keel")
+                yield Path("std/mem.keel")
+
+
+def without_source_trivia(source: str) -> str:
+    pieces = []
+    end = 0
+    while match := SOURCE_TRIVIA.search(source, end):
+        pieces.append(source[end:match.start()])
+        end = match.end()
+        if match.group() == "/*":
+            depth = 1
+            for delimiter in COMMENT_DELIMITER.finditer(source, end):
+                depth += 1 if delimiter.group() == "/*" else -1
+                if depth == 0:
+                    end = delimiter.end()
+                    break
+            else:
+                end = len(source)
+        pieces.append(" ")
+    pieces.append(source[end:])
+    return "".join(pieces)
+
+
+def stage1_import_hash(root: Path, entry: Path, fixtures: Iterable[str] = ()) -> str:
+    # The harness copies fixtures over stage1/ before invoking the loader.
+    overlay = {entry.parent / Path(name).name: Path(name) for name in fixtures}
+    candidate_files = {}
+    loaded = {}
+    implicit = set()
+
+    def resolve(directory: Path, name: str) -> Path | None:
+        for candidate in import_candidates(directory, entry.parent, name):
+            source = overlay.get(candidate, candidate)
+            if candidate not in candidate_files:
+                candidate_files[candidate] = (root / source).is_file()
+            if candidate_files[candidate]:
+                return candidate
+        return None
+
+    def load(module: Path, *, prelude: bool = False) -> None:
+        if module in loaded:
+            return
+        source = overlay.get(module, module)
+        path = regular_file(root / source, "Stage-1 import")
+        loaded[module] = sha256_file(path)
+        if module.suffix == ".bmeta":
+            companion = path.with_suffix(".comptime")
+            if companion.is_file():
+                loaded[module.with_suffix(".comptime")] = sha256_file(companion)
+            return
+        if prelude:
+            return
+        code = without_source_trivia(path.read_text(encoding="utf-8"))
+        for match in IMPORT_PATH.finditer(code):
+            name = re.sub(r"\s+", "", match[1])
+            dependency = resolve(module.parent, name)
+            if dependency is not None:
+                load(dependency)
+        if re.search(r"(?<![\w.])eprintln\s*\(", code) and not re.search(r"\bfn\s+eprintln\s*\(", code):
+            implicit.add("std.io")
+        for derive in re.findall(r"@derive\s*\(([^()]*)\)", code):
+            recipes = {recipe.strip() for recipe in derive.split(",")}
+            if "Json" in recipes:
+                implicit.add("std.json")
+            if recipes & {"Debug", "Display"}:
+                implicit.add("std.fmt")
+
+    load(entry)
+    for name in ("std.io", "std.json", "std.fmt"):
+        if name in implicit:
+            module = resolve(entry.parent, name)
+            if module is not None:
+                load(module, prelude=name == "std.io")
+
+    # Only names the resolver could select need a presence check. A new
+    # higher-priority file changes this list even when its bytes are identical.
+    fingerprint = [
+        sorted((path.as_posix(), present) for path, present in candidate_files.items()),
+        sorted((path.as_posix(), digest) for path, digest in loaded.items()),
+    ]
+    return hashlib.sha256(json.dumps(fingerprint, separators=(",", ":")).encode()).hexdigest()
+
+
 def compute_keys(root: Path, os_name: str, arch: str, build_type: str) -> dict:
     if os_name not in OS_VALUES:
         raise CacheError(f"unsupported --os value: {os_name}")
@@ -260,18 +376,21 @@ def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
     digest = artifact["sha256"]
     platform = f'{keys["os"]}-{keys["arch"]}-{keys["build_type"]}'
     host = hashlib.sha256(f"{digest}\n{toolchain}\n".encode()).hexdigest()[:24]
-    # The compiler links some bundled Kova modules into its own image.
-    # Track those language trees, independently of the C runtime archives.
-    bundled = tree_hash(root, ("std", "rt", "x"), (),
-                        suffixes=(".keel", ".kova", ".bmeta", ".comptime", "keel.mod", "mod.kova"))
-    compiler = hashlib.sha256(f'{keys["compiler_cache_key"]}\n{bundled}\n'.encode()).hexdigest()[:24]
-    harness = tree_hash(root, (), HARNESS_INPUTS)[:24]
+    sources = stage1_import_hash(root, Path(STAGE1_ENTRY))
+    compiler = hashlib.sha256(f'{keys["native_bridge_key"]}\n{sources}\n'.encode()).hexdigest()[:24]
+    staging, harness_entry, *fixtures = HARNESS_INPUTS
+    harness_sources = stage1_import_hash(
+        root, Path("stage1") / Path(harness_entry).name, (harness_entry, *fixtures),
+    )
+    harness = hashlib.sha256(
+        f"{tree_hash(root, (), (staging,))}\n{harness_sources}\n".encode()
+    ).hexdigest()[:24]
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
     return {
         "stage0_version": lock["stage0_version"].removeprefix("v"),
         "stage0_digest": digest,
-        "stage1_objects_action_key": f"kova-stage1-objects-v1-{platform}-{host}-{compiler}",
-        "stage1_harness_action_key": f"kova-stage1-harness-v1-{platform}-{host}-{compiler}-{harness}",
+        "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{compiler}",
+        "stage1_harness_action_key": f"kova-stage1-harness-v2-{platform}-{host}-{compiler}-{harness}",
         "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
         "stage1_cas_restore_prefix": cas_prefix,
     }

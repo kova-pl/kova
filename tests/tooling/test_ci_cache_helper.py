@@ -37,6 +37,8 @@ class RepositoryFixture(unittest.TestCase):
         git(self.root, "config", "user.name", "Cache Test")
         git(self.root, "config", "user.email", "cache@example.invalid")
         self.write("stage1/compiler.keel", "package compiler\n")
+        self.write(helper.STAGE1_ENTRY, "package compiler\nimport compiler\nimport std.bytes\n")
+        self.write(helper.HARNESS_INPUTS[1], "package harness\nimport keelc_s1\n")
         self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 1;\n")
         self.write("src/runtime/runtime.c", "int runtime = 1;\n")
         self.write("include/keel/runtime/rt.h", "#define RT 1\n")
@@ -147,6 +149,45 @@ class KeysTests(RepositoryFixture):
         changed = self.keys(*options)
         self.assertNotEqual(harness["stage0_digest"], changed["stage0_digest"])
         self.assertNotEqual(harness["stage1_objects_action_key"], changed["stage1_objects_action_key"])
+
+    def test_stage1_keys_follow_transitive_imports_and_shadowing(self):
+        options = ("--stage1-toolchain", "llvm-23")
+        self.write("stage1/compiler.keel", """\
+package compiler
+/* An outer comment /* import std.http.wire */ import std.sql.engine */
+lazy import std . bytes . { Bytes as Buffer }
+""")
+        self.write("std/bytes.keel", "package std.bytes\nimport std.buffer\n")
+        self.write("std/buffer.kova", "package std.buffer\n")
+        self.write("std/sql/engine.keel", "package std.sql.engine\n")
+        self.write("std/http/wire.keel", "package std.http.wire\n")
+        baseline = self.keys(*options)
+        for source in ("std/sql/engine.keel", "std/http/wire.keel", "stage1/unused.keel"):
+            self.write(source, "package changed\n")
+            changed = self.keys(*options)
+            for key in ("stage1_objects_action_key", "stage1_harness_action_key", "stage1_cas_action_key"):
+                self.assertEqual(baseline[key], changed[key], source)
+
+        self.write("std/buffer.kova", "package std.buffer\n// transitive edit\n")
+        changed = self.keys(*options)
+        self.assertNotEqual(baseline["stage1_objects_action_key"], changed["stage1_objects_action_key"])
+        self.write("std/bytes/bytes.keel", (self.root / "std/bytes.keel").read_bytes())
+        shadowed = self.keys(*options)
+        self.assertNotEqual(changed["stage1_objects_action_key"], shadowed["stage1_objects_action_key"])
+        self.assertNotEqual(changed["stage1_harness_action_key"], shadowed["stage1_harness_action_key"])
+        (self.root / "std/bytes/bytes.keel").unlink()
+        self.assertEqual(changed, self.keys(*options))
+
+    def test_harness_keys_follow_fixture_overlay_and_its_imports(self):
+        options = ("--stage1-toolchain", "llvm-23")
+        self.write(helper.HARNESS_INPUTS[1], "package harness\nimport cgu_codegen_probe\n")
+        self.write(helper.HARNESS_INPUTS[-1], "package probe\nimport std.harness_only\n")
+        self.write("std/harness_only.keel", "package std.harness_only\n")
+        baseline = self.keys(*options)
+        self.write("std/harness_only.keel", "package std.harness_only\n// harness edit\n")
+        changed = self.keys(*options)
+        self.assertEqual(baseline["stage1_objects_action_key"], changed["stage1_objects_action_key"])
+        self.assertNotEqual(baseline["stage1_harness_action_key"], changed["stage1_harness_action_key"])
 
     def test_json_keys_are_deterministic_and_scope_isolated(self):
         baseline = self.keys()
