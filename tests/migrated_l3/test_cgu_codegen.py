@@ -602,19 +602,18 @@ CTX_SLOT other "widget-fp" "widget.slot"
         single_run = self.run_binary(single_exe)
         self.assertTrue(single_run[1], single_run)
 
-        cgu_count = 4 if sys.platform == "win32" else None
-        sharded_exe, cold, _ = self.build(original, "sharded", cgu_count=cgu_count)
+        sharded_exe, cold, _ = self.build(original, "sharded")
         self.all_misses(cold, 4)
         self.assertEqual(self.run_binary(sharded_exe), single_run)
 
-        _, warm, _ = self.build(original, "sharded", cgu_count=cgu_count)
+        _, warm, _ = self.build(original, "sharded")
         total = cold["cgu_total"]
         self.all_hits(warm, total)
         relocated = original.replace("KIR 2\n", 'KIR 2\n; @file 0 "/tmp/other-workspace/src/module.keel"\n', 1)
-        _, moved, _ = self.build(relocated, "relocated", cgu_count=cgu_count)
+        _, moved, _ = self.build(relocated, "relocated")
         self.all_hits(moved, total)
 
-        changed_exe, changed, _ = self.build(mutated, "mutated", cgu_count=cgu_count)
+        changed_exe, changed, _ = self.build(mutated, "mutated")
         changed_single, _, _ = self.build(mutated, "mutated-single", extra=self.work / "mutated-single.o")
         self.one_miss(changed, total)
         if sys.platform == "win32":
@@ -640,10 +639,9 @@ CTX_SLOT other "widget-fp" "widget.slot"
 
     def test_default_debug_cache(self):
         kir = synthetic_kir()
-        cgu_count = 4 if sys.platform == "win32" else None
-        _, cold, _ = self.build(kir, "debug-default", mode="debug", cgu_count=cgu_count)
+        _, cold, _ = self.build(kir, "debug-default", mode="debug")
         self.all_misses(cold, 4)
-        executable, warm, _ = self.build(kir, "debug-default", mode="debug", cgu_count=cgu_count)
+        executable, warm, _ = self.build(kir, "debug-default", mode="debug")
         self.all_hits(warm, cold["cgu_total"])
         if sys.platform == "darwin":
             debug_map = self.command("nm", "-ap", executable).stdout.decode()
@@ -652,6 +650,18 @@ CTX_SLOT other "widget-fp" "widget.slot"
             self.assertGreaterEqual(len(objects), 2, debug_map)
             for obj in objects:
                 self.assertTrue((self.work / obj).is_file(), obj)
+
+    @unittest.skipUnless(sys.platform == "win32", "COFF resolves undefined symbols before dead stripping")
+    def test_coff_auto_cgu_recovers_dead_optional_reference(self):
+        kir = synthetic_kir(helpers=64, steps=2) + """\
+EXT unresolved_optional_runtime_feature void
+FN unused_optional_feature void
+EXPR (call unresolved_optional_runtime_feature)
+ENDFN
+"""
+        output, stats, _ = self.build(kir, "optional")
+        self.assertEqual(stats["cgu_total"], 0, stats)
+        self.assertEqual(self.run_binary(output), (0, b"193\n"))
 
     def test_release_adaptive_cgu_boundaries(self):
         for definitions, count in ((63, 0), (64, 4), (255, 4), (256, 8)):

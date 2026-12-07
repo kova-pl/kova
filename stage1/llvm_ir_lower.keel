@@ -5556,12 +5556,7 @@ fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, targe
     if options.keep_object != "" || options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
        (target.kind != 1 && options.opt_level != 0) || coro == "stackless" { return -1 }
     let configured = unsafe { keel_env_get("KEEL_CGU_COUNT") }
-    let requested = parse_i64(configured) ?? {
-        // O0 COFF executable lowering needs module-wide dead-code elimination
-        // before the linker resolves references to optional runtime features.
-        if kind == 1 && options.opt_level == 0 && contains(target.triple, "-windows-") { return -1 }
-        return 0
-    }
+    let requested = parse_i64(configured) ?? { return 0 }
     return if requested <= 1 { -1 } else { requested }
 }
 
@@ -5879,6 +5874,7 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     defer lkp_free_module(parsed)
     lil_tick(backend, 0, parse_start)
     let count = if requested == 0 && target_kind == 1 { lil_auto_cgus(parsed) } else { requested }
+    let coff_executable = kind == 1 && options.opt_level == 0 && contains(cgu.target.triple, "-windows-")
     let legacy_spawn = lis_coro_mode_enables_stackless(coro, options.opt_level, false)
     if shardable && count != 1 && !lil_needs_coro_module(parsed, legacy_spawn, options.opt_level != 0) {
         // Self-links can afford repartitioning after a body edit in exchange
@@ -5888,14 +5884,19 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
         })
         defer lkp_free_shards(shards)
         if shards.len() > 1 {
-            return lil_link_shards(backend, cgu, kind, output, options, parsed, kir, shards, storage,
+            let result = lil_link_shards(backend, cgu, kind, output, options, parsed, kir, shards, storage,
                 services, cache, manifest, dwarf)
+            // COFF resolves references before discarding dead sections. A
+            // single O0 module can eliminate dead private functions earlier.
+            if !coff_executable || requested != 0 || result.status != 4 ||
+               !contains(result.diagnostic, "undefined symbol") { return result }
+            for i in 4..7 { backend.timings.set(i, 0) }
         }
     }
 
     let mut lowering = lil_lower_options(options, cgu.target, kind == 1 || kind == 3)
     // A single COFF executable object can discard unused private definitions.
-    lowering.coff_executable = kind == 1 && options.opt_level == 0 && contains(cgu.target.triple, "-windows-")
+    lowering.coff_executable = coff_executable
     let scratch = if options.keep_object != "" || (options.retain_debug_object && options.opt_level == 0) { "" }
                   else { unsafe { keel_make_temp_dir("keel-lil-") } }
     let object = if options.keep_object != "" { options.keep_object }
