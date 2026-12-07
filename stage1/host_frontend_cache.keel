@@ -296,13 +296,40 @@ fn hfc_compiler_digest() -> Result[String, String] {
     return Ok(host_frontend_digest(material.finish()))
 }
 
+fn hfc_compiler_digest_for_stamp(fs: BuildCacheFs) -> Result[String, String] {
+    if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) { return hfc_compiler_digest() }
+    let path = hfc_canonical(unsafe { keel_rt_host_executable() })
+    let stamp = hca_file_stamp(path) catch { return hfc_compiler_digest() }
+    // The portable stamp has only a modification time. Use content hashing
+    // directly on hosts that cannot detect file replacement or restored mtimes.
+    if stamp.ctime_ns == 0 { return hfc_compiler_digest() }
+    let mut material = Buf.new()
+    defer material.close()
+    material.append("kova.compiler-content-digest.v1\n")
+    hca_std_stamp(material, path, stamp)
+    let slot = hfc_blob("compiler-digests", host_frontend_digest(material.finish()), ".ref")
+    let saved = fs.read_to_string(slot, 64) catch { "" }
+    if build_digest_valid(saved) { return Ok(saved) }
+    let digest = try hfc_compiler_digest()
+    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+        return Err("compiler changed while fingerprinting")
+    }
+    fs.mkdir_all(hfc_dirname(slot)) catch { return Ok(digest) }
+    fs.write_atomic(slot, digest) catch { return Ok(digest) }
+    return Ok(digest)
+}
+
 fn hfc_cached_compiler_digest() -> Result[String, String] {
+    return hfc_scoped_compiler_digest(None)
+}
+
+fn hfc_scoped_compiler_digest(fs: Option[BuildCacheFs]) -> Result[String, String] {
     let scope = context.get(HFC_SCOPE) ?? { return hfc_compiler_digest() }
     let digests = scope.compiler_digest
     if let Some(digest) = digests.get(0) {
         return Ok(digest.to_str() catch { return Err("cannot read retained compiler digest") })
     }
-    let digest = try hfc_compiler_digest()
+    let digest = if let Some(cache) = fs { try hfc_compiler_digest_for_stamp(cache) } else { try hfc_compiler_digest() }
     // A later target may run under a different temporary compiler arena.
     let retained = Bytes.owned_from_str(digest) catch { return Err("cannot retain compiler digest") }
     digests.push(retained)
@@ -996,7 +1023,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     }
     let mut success = false
     defer { if !success { hfc_destroy_session(session) } }
-    let compiler = try hfc_cached_compiler_digest()
+    let compiler = try hfc_scoped_compiler_digest(Some(fs))
     let dependencies = try hfc_inputs_read(inputs, fs, root, services, project)
     session.state_key = cacheable_environment_fingerprint("frontend", [compiler, options_key, dependencies])
     session.key = hfc_entry_key(session.state_key, inputs.files)
