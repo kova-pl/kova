@@ -8,7 +8,7 @@ import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import opt.std_kbm3_bundle.{StdKbm3Export}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
-import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex, sha256_hex_bytes_buf}
+import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
 import std.json.{JsonBuilder}
 import std.fmt.{Buf}
 import runtime_abi
@@ -202,6 +202,30 @@ fn hfc_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
     return fs.read_bytes(hfc_basename(path), limit)
 }
 
+// Read a known-size input with one open and one allocation. The extra byte
+// detects growth even if the caller's subsequent metadata check misses it.
+fn hfc_read_stamped_bytes(path: String, size: i64, limit: i64) -> Result[Bytes, String] {
+    if size < 0 || size > limit { return Err("input exceeds read limit") }
+    let fs = try BuildCacheFs.open(hfc_dirname(path))
+    defer fs.destroy()
+    let name = hfc_basename(path)
+    let data = Bytes.with_capacity(size + 1) catch { return Err("cannot allocate input buffer") }
+    let count_storage = Bytes.with_capacity(sizeof[usize]()) catch {
+        data.destroy()
+        return Err("cannot allocate input read count")
+    }
+    defer count_storage.destroy()
+    let count = unsafe { builtin.ptr_cast[*mut usize](count_storage.as_mut_ptr()) }
+    let status = unsafe { keel_osfs_read_at_bytes(fs.handle, name, builtin.lossy_to[usize](name.len),
+        0, data.as_mut_ptr(), builtin.lossy_to[usize](size + 1), count) }
+    if status != 0 || unsafe { *count } != builtin.lossy_to[usize](size) {
+        data.destroy()
+        return Err("cannot read input at expected size")
+    }
+    data.set_len(size)
+    return Ok(data)
+}
+
 fn hfc_read_text(path: String, limit: i64) -> Result[String, String] {
     let fs = try BuildCacheFs.open(hfc_dirname(path))
     defer fs.destroy()
@@ -245,7 +269,10 @@ fn hfc_compiler_digest() -> Result[String, String] {
     let count = unsafe { builtin.ptr_cast[*mut usize](count_bytes.as_mut_ptr()) }
     let mut material = Buf.new()
     defer material.close()
-    material.append(f"keel.compiler.v1\n{size}\n")
+    // Keep the original compiler fingerprint when cache acceleration is off.
+    let native_hash = hfc_os() == "windows" && hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") })
+    let schema = if native_hash { "keel.compiler.sha256-chunks.v1" } else { "keel.compiler.v1" }
+    material.append(f"{schema}\n{size}\n")
     let mut start = 0
     while start < size {
         let width = if size - start > chunk_size { chunk_size } else { size - start }
@@ -254,7 +281,7 @@ fn hfc_compiler_digest() -> Result[String, String] {
             builtin.lossy_to[u64](start), bytes.as_mut_ptr(), length, count) }
         if status != 0 || unsafe { *count } != length { return Err("cannot read compiler fingerprint chunk") }
         bytes.set_len(width)
-        material.append(hfc_binary_digest(bytes))
+        material.append(if native_hash { hca_sha256(bytes) } else { hfc_binary_digest(bytes) })
         start += width
     }
     if unsafe { keel_rt_host_file_size(path) } != size || unsafe { keel_rt_host_file_stamp(path) } != stamp {
@@ -1668,10 +1695,10 @@ fn hno_path_valid(path: String) -> bool {
 }
 
 fn hno_file(path: String, stamp: InputFileStamp) -> Result[HnoFile, String] {
-    let bytes = try hfc_read_bytes(path, 268435456)
+    let bytes = try hfc_read_stamped_bytes(path, stamp.size, 268435456)
     defer bytes.destroy()
-    let digest = sha256_hex_bytes_buf(bytes)
-    if bytes.len() != stamp.size || !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+    let digest = hca_sha256(bytes)
+    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
         return Err("file changed while hashing " + path)
     }
     return Ok(HnoFile { path: path, stamp: stamp, sha256: digest })

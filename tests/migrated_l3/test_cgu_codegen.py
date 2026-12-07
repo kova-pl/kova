@@ -8,6 +8,7 @@ probe passes raw KIR to Stage-1 and reads the backend timings.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import hashlib
 import io
 import json
 import os
@@ -161,20 +162,20 @@ ATTR fn marker export "open_world_marker"
 """
 
 
-def synthetic_kir(mutate=False):
+def synthetic_kir(mutate=False, *, helpers=200, steps=50):
     lines = ["KIR 2"]
-    for function in range(200):
+    for function in range(helpers):
         lines.append(f"FN helper_{function} i64 x:i64")
-        for step in range(50):
+        for step in range(steps):
             operand = "x" if step == 0 else f"v{step - 1}"
             value = step + 1
             if mutate and function == 97 and step == 0:
                 value += 1
             lines.append(f"LET v{step} i64 (bin + (var {operand}) (int {value}))")
-        if function < 199:
-            lines.append(f"RET (call helper_{function + 1} (var v49))")
+        if function + 1 < helpers:
+            lines.append(f"RET (call helper_{function + 1} (var v{steps - 1}))")
         else:
-            lines.append("RET (var v49)")
+            lines.append(f"RET (var v{steps - 1})")
         lines.append("ENDFN")
     lines.extend([
         "FN main i64",
@@ -254,7 +255,8 @@ class CguCodegenTests(unittest.TestCase):
     def prepare(cls, directory, probe_harness):
         cls.suite = Path(directory).resolve()
         cls.env = dict(os.environ)
-        for name in ("KOVA_LLVM_BRIDGE_WORKER_EXE", "KEEL_CGU_COUNT", "KEEL_CORO_MODE",
+        for name in ("KOVA_LLVM_BRIDGE_WORKER_EXE", "KEEL_BRIDGE_WORKER_NO_CACHE",
+                     "KEEL_CGU_COUNT", "KEEL_CGU_JOBS", "KEEL_CORO_MODE",
                      "KEEL_SANITIZE_MEM", "KEEL_TEST_CGU_COMPILER_DIGEST"):
             cls.env.pop(name, None)
         cls.env.update(
@@ -275,11 +277,12 @@ class CguCodegenTests(unittest.TestCase):
             # Use one CGU for the standalone probe build. The cases use their own CGU settings.
             env = dict(cls.env, KEEL_CGU_COUNT="1")
             cls.probe = (build_probe(cls.compiler, cls.suite, source, env=env),)
-        result = invoke(*cls.probe, "compiler-digest", cwd=cls.suite, env=cls.env)
-        digest = result.stdout.decode("ascii").strip()
-        if result.returncode != 0 or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-            raise AssertionError(transcript(result))
-        cls.env["KEEL_TEST_CGU_COMPILER_DIGEST"] = digest
+        # Fingerprint the test executable once without hashing it in the unoptimized harness.
+        digest = hashlib.sha256()
+        with cls.probe[0].open("rb") as executable:
+            for chunk in iter(lambda: executable.read(1024 * 1024), b""):
+                digest.update(chunk)
+        cls.env["KEEL_TEST_CGU_COMPILER_DIGEST"] = digest.hexdigest()
 
     def setUp(self):
         self.work = self.suite / self._testMethodName
@@ -473,7 +476,7 @@ class CguCodegenTests(unittest.TestCase):
         kir = "KIR 2\nFN main i64\nRET (call part0)\nENDFN\n" + "".join(
             f"FN part{i} i64\nRET (int 42)\nENDFN\n" for i in range(16)
         )
-        _, native, _ = self.build(kir, "target-native")
+        _, native, _ = self.build(kir, "target-native", cgu_count=2)
         self.all_misses(native, 2)
         total = native["cgu_total"]
         for target in WASM_TARGETS:
@@ -549,7 +552,7 @@ CTX_SLOT other "widget-fp" "widget.slot"
         self.assertTrue(single_run[1], single_run)
 
         sharded_exe, cold, _ = self.build(original, "sharded")
-        self.all_misses(cold, 8)
+        self.all_misses(cold, 4)
         self.assertEqual(self.run_binary(sharded_exe), single_run)
 
         _, warm, _ = self.build(original, "sharded")
@@ -586,7 +589,7 @@ CTX_SLOT other "widget-fp" "widget.slot"
     def test_default_debug_cache(self):
         kir = synthetic_kir()
         _, cold, _ = self.build(kir, "debug-default", mode="debug")
-        self.all_misses(cold, 8)
+        self.all_misses(cold, 4)
         executable, warm, _ = self.build(kir, "debug-default", mode="debug")
         self.all_hits(warm, cold["cgu_total"])
         if sys.platform == "darwin":
@@ -596,6 +599,56 @@ CTX_SLOT other "widget-fp" "widget.slot"
             self.assertGreaterEqual(len(objects), 2, debug_map)
             for obj in objects:
                 self.assertTrue((self.work / obj).is_file(), obj)
+
+    @unittest.skipUnless(sys.platform == "win32", "COFF resolves undefined symbols before dead stripping")
+    def test_coff_auto_cgu_recovers_dead_optional_reference(self):
+        kir = synthetic_kir(helpers=64, steps=2) + """\
+EXT unresolved_optional_runtime_feature void
+FN unused_optional_feature void
+EXPR (call unresolved_optional_runtime_feature)
+ENDFN
+"""
+        output, stats, _ = self.build(kir, "optional")
+        self.assertEqual(stats["cgu_total"], 0, stats)
+        self.assertEqual(self.run_binary(output), (0, b"193\n"))
+
+    def test_release_adaptive_cgu_boundaries(self):
+        for definitions, count in ((63, 0), (64, 4), (255, 4), (256, 8)):
+            with self.subTest(definitions=definitions):
+                # Extern declarations do not contribute to the threshold.
+                kir = synthetic_kir(helpers=definitions - 1, steps=2)
+                kir += "".join(f"EXT unused_{i} void\n" for i in range(16))
+                output, stats, _ = self.build(kir, "tier", mode="release", cgu_count="auto")
+                self.assertEqual((stats["cgu_total"], stats["cgu_misses"]), (count, count), stats)
+                self.assertEqual(self.run_binary(output), (0, f"{1 + 3 * (definitions - 1)}\n".encode()))
+
+    def test_release_cgu_dispatch_and_worker_determinism(self):
+        # With three CGUs, private_remote is outside the vtable's owner.
+        kir = TRAIT_DISPATCH.replace("private_call", "private_remote") + """\
+FN main i64
+LET widget struct:Widget (struct Widget n=(int 42))
+LET hidden dyn:Hidden (make_dyn Hidden Widget (var widget))
+LET published dyn:Published (make_dyn Published Widget (var widget))
+EXPR (call print_i64 (call private_remote (var hidden)))
+EXPR (call print_i64 (call public_call (var published)))
+RET (int 0)
+ENDFN
+"""
+        kir += "".join(f"FN spare_{i} void\nENDFN\n" for i in range(64))
+        single, stats, _ = self.build(kir, "dispatch-single", mode="release", cgu_count=1)
+        self.assertEqual(stats["cgu_total"], 0, stats)
+        expected = self.run_binary(single)
+        self.assertEqual(expected, (0, b"42\n42\n"))
+        self.env["KEEL_CGU_JOBS"] = "1"
+        serial, stats, _ = self.build(kir, "dispatch", mode="release", cgu_count=3)
+        self.assertEqual(stats["cgu_total"], 3, stats)
+        self.assertEqual(self.run_binary(serial), expected)
+        serial_bytes = serial.read_bytes()
+        self.env["KEEL_CGU_JOBS"] = "3"
+        parallel, stats, _ = self.build(kir, "dispatch", mode="release", cgu_count=3)
+        self.assertEqual(stats["cgu_total"], 3, stats)
+        self.assertEqual(self.run_binary(parallel), expected)
+        self.assertEqual(parallel.read_bytes(), serial_bytes)
 
     def test_completed_poll_slot_ir(self):
         original = self.env.get("KEEL_CORO_MODE")

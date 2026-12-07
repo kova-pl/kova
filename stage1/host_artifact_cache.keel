@@ -476,8 +476,8 @@ fn hac_link_seed(action: LilLinkAction, os: String, compiler: String, objects: V
         toolchain: compiler, objects: objects, libraries: libraries, flags: flags }))
 }
 
-fn hac_link_dependency_digest(path: String) -> Result[String, String] {
-    let bytes = try hfc_read_bytes(path, HAC_ARTIFACT_LIMIT)
+fn hac_link_dependency_digest(path: String, size: i64, os: String) -> Result[String, String] {
+    let bytes = try hfc_read_stamped_bytes(path, size, HAC_ARTIFACT_LIMIT)
     defer bytes.destroy()
     if bytes.len() >= 8 {
         let prefix = bytes.slice(0, 8) catch { return Err("cannot identify linker dependency") }
@@ -486,11 +486,11 @@ fn hac_link_dependency_digest(path: String) -> Result[String, String] {
         // A dependency report can list a thin archive without its members.
         if magic == "!<thin>\n" { return Err("thin archive has unreported link inputs") }
     }
-    if host_os() == "linux" && ends_with(path, ".so") && bytes.at(0) != Some(0x7f) {
+    if os == "linux" && ends_with(path, ".so") && bytes.at(0) != Some(0x7f) {
         let script = bytes.to_str() catch { return Err("unrecognized ELF link dependency") }
         if contains(script, "SEARCH_DIR") { return Err("linker script adds untracked search directories") }
     }
-    return Ok(blake3_hex_bytes_buf(bytes))
+    return Ok(if os == "windows" { "sha256:" + hca_sha256(bytes) } else { blake3_hex_bytes_buf(bytes) })
 }
 
 fn hac_closed_link_key(action: LilLinkAction, compiler: String, objects: Vec[String], flags: Vec[String],
@@ -498,6 +498,7 @@ fn hac_closed_link_key(action: LilLinkAction, compiler: String, objects: Vec[Str
     if deps.files.len() == 0 { return Err("empty linker dependency report") }
     let libraries = Vec[String].new()
     defer libraries.destroy()
+    let os = host_os()
     for path in deps.missing {
         if hfc_canonical(path) != "" { return Err("linker search has a new candidate") }
     }
@@ -507,7 +508,7 @@ fn hac_closed_link_key(action: LilLinkAction, compiler: String, objects: Vec[Str
         if started > 0 && (before.mtime_ns >= started || before.ctime_ns >= started) {
             return Err("link input changed while linking")
         }
-        let digest = try hac_link_dependency_digest(resolved)
+        let digest = try hac_link_dependency_digest(resolved, before.size, os)
         if digest == "" || !input_stamp_equal(before, try hca_file_stamp(resolved)) {
             return Err("cannot verify link dependency " + path)
         }

@@ -132,8 +132,8 @@ def exercise(compiler: Path, root: Path) -> None:
     stat = source.stat()
     source.write_bytes(source.read_bytes().replace(b'"one"', b'"onE"'))
     assert source.stat().st_size == stat.st_size
-    if sys.platform == "darwin" and os.uname().machine == "arm64":
-        # Darwin also checks ctime, including when mtime is put back.
+    if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
+        # Check change time by restoring the recorded modification time.
         os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     miss(build())
     program("onE")
@@ -180,7 +180,7 @@ def exercise(compiler: Path, root: Path) -> None:
     executable = output.read_bytes()
     stat = output.stat()
     output.write_bytes(bytes([executable[0] ^ 1]) + executable[1:])
-    if sys.platform == "darwin" and os.uname().machine == "arm64":
+    if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
         os.utime(output, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     miss(build())
     program("onE")
@@ -227,6 +227,41 @@ def exercise(compiler: Path, root: Path) -> None:
         miss(build(link))
         assert subprocess.run([output], timeout=30).returncode == 1
         hit(build(link))
+
+    if os.name == "nt" and shutil.which("cl") and shutil.which("lib"):
+        native = root / "marker.c"
+        native_object = root / "marker.obj"
+        library = root / "marker.lib"
+        (sources / "main.keel").write_text(
+            'package warm_noop\nextern "C" fn native_marker() -> i64\n'
+            'pub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
+            encoding="utf-8",
+        )
+
+        def archive(marker: int) -> None:
+            native.write_text(f"long long native_marker(void) {{ return {marker}; }}\n", encoding="utf-8")
+            checked_run(["cl", "/nologo", "/c", f"/Fo{native_object}", native], cwd=root)
+            # Build from scratch so the library's contents contain one object.
+            library.unlink(missing_ok=True)
+            checked_run(["lib", "/nologo", f"/OUT:{library}", native_object], cwd=root)
+
+        link = f"--link-lib={library.as_posix()}"
+        closed = {"KEEL_NOOP_FASTPATH": "0"}
+        archive(1)
+        miss(build(link, changes=closed))
+        initial_binary = output.read_bytes()
+        output.unlink()
+        miss(build(link, changes=closed))
+        assert "closed link action hit" in last_stderr, last_stderr
+        assert output.read_bytes() == initial_binary
+
+        stamp = library.stat()
+        archive(2)
+        assert library.stat().st_size == stamp.st_size
+        os.utime(library, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        miss(build(link, changes=closed))
+        assert "closed link action hit" not in last_stderr, last_stderr
+        assert subprocess.run([output], timeout=30).returncode == 1
 
 
 def main() -> None:

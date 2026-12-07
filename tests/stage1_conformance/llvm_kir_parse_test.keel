@@ -63,6 +63,39 @@ fn parse_rejections() {
     assert_eq(legacy.version, 1)
 }
 
+fn self_link_shard_order() {
+    let text = "KIR 2\n" +
+        "FN first i64\nRET (int 1)\nENDFN\n" +
+        "FN second i64\nRET (call first)\nENDFN\n" +
+        "EXT ignored void\n" +
+        "FN third i64\nRET (call second)\nENDFN\n" +
+        "FN fourth i64\nRET (call third)\nENDFN\n" +
+        "FN fifth i64\nRET (call fourth)\nENDFN\n" +
+        "FN main i64\nRET (call fifth)\nENDFN\n"
+    let module = lkp_parse_kir(text) catch error { assert_msg(false, error); return }
+    defer lkp_free_module(module)
+    let shards = lkp_partition_cgus(module, 3, LkpCguOptions { balance_bodies: true })
+    defer lkp_free_shards(shards)
+    assert_eq(shards.len(), 3)
+    let mut next = 0
+    for shard in shards {
+        let mut definitions = 0
+        for symbol in shard.symbols {
+            if symbol.declaration { continue }
+            definitions += 1
+            let name = module.functions.index_get(symbol.function_id).signature.name
+            if name == "main" { assert_eq(shard.index, 0) }
+            else {
+                if next == 2 { next += 1 } // Skip the extern declaration.
+                assert_eq(symbol.function_id, next)
+                next += 1
+            }
+        }
+        assert_msg(definitions > 0, "each CGU owns a definition")
+    }
+    assert_eq(next, 6)
+}
+
 fn guarded_matches() {
     let text = "KIR 2\nFN guarded i64 [ value:opt:i64 ]\n" +
         "RET (ifexpr i64 (match_expr bool (var value) (arm some:_:i64 (bool 1)) (default (bool 0))) " +
@@ -133,6 +166,7 @@ fn layout_queries() {
 fn main() -> i64 {
     parse_tree()
     parse_rejections()
+    self_link_shard_order()
     guarded_matches()
     typed_literals()
     cached_body_selection()
