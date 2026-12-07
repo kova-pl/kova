@@ -1123,6 +1123,13 @@ foreach(_fixture IN ITEMS
         ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
 
+foreach(_kernel IN ITEMS cgu_partition)
+    add_test(NAME keelc_${_kernel} COMMAND "${_keel_public_exe}" test
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_cache/test_${_kernel}.keel")
+    set_tests_properties(keelc_${_kernel} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "KEEL_NO_CACHE=1;${_keel_library_conformance_env}")
+endforeach()
+
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
 
