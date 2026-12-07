@@ -1,0 +1,112 @@
+package compiler_opt
+
+import stage1.opt.thinlto_icf_cas.{
+    materialize_thinlto_blob, plan_post_opt_icf, semantic_opt_summary, thinlto_can_skip_importer,
+    PostOptFunction, SemanticOptExport, THINLTO_NOUNWIND, THINLTO_READONLY,
+}
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.fs.{OsFs}
+
+@test("thinlto_only_cuts_off_unchanged_caller_visible_facts")
+fn thinlto_only_cuts_off_unchanged_caller_visible_facts() -> Result[void, String] {
+    let exports = Vec[SemanticOptExport].new()
+    defer exports.destroy()
+    let mut heavy = SemanticOptExport {
+        symbol: "heavy", caller_contract: "i64(i64)", effects: 0,
+        inline_eligible: false, inline_ir_digest: "old private body",
+    }
+    let mut fast = SemanticOptExport {
+        symbol: "fast", caller_contract: "i64(i64)", effects: THINLTO_READONLY,
+        inline_eligible: true, inline_ir_digest: "multiply by 3",
+    }
+    exports.push(heavy)
+    exports.push(fast)
+    let original = try semantic_opt_summary(exports)
+
+    heavy.inline_ir_digest = "edited private body"
+    let _fast = exports.set(0, fast)
+    let _heavy = exports.set(1, heavy)
+    assert(thinlto_can_skip_importer(original, try semantic_opt_summary(exports)))
+
+    fast.inline_ir_digest = "multiply by 7"
+    let _inline_edit = exports.set(0, fast)
+    let inline_edit = try semantic_opt_summary(exports)
+    assert(!thinlto_can_skip_importer(original, inline_edit))
+
+    fast.effects = THINLTO_READONLY | THINLTO_NOUNWIND
+    let _effect_edit = exports.set(0, fast)
+    assert(!thinlto_can_skip_importer(inline_edit, try semantic_opt_summary(exports)))
+
+    exports.push(fast)
+    match semantic_opt_summary(exports) {
+        Ok(_) => { assert(false) },
+        Err(_) => {},
+    }
+    return Ok(void)
+}
+
+@test("thinlto_icf_checks_machine_bytes_relocations_and_address_identity")
+fn thinlto_icf_checks_machine_bytes_relocations_and_address_identity() -> Result[void, String] {
+    let code = Bytes.from_str("machine A") catch { return Err("test allocation failed") }
+    defer code.destroy()
+    let other_code = Bytes.from_str("machine B") catch { return Err("test allocation failed") }
+    defer other_code.destroy()
+    let bodies = Vec[PostOptFunction].new()
+    defer bodies.destroy()
+    bodies.push(PostOptFunction { code: code, link_context: "target-abi", relocations: Some("reloc A") })
+    bodies.push(PostOptFunction { code: code, link_context: "target-abi", relocations: Some("reloc A") })
+    bodies.push(PostOptFunction { code: code, link_context: "target-abi", relocations: Some("reloc B") })
+    bodies.push(PostOptFunction { code: other_code, link_context: "target-abi", relocations: Some("reloc A") })
+    bodies.push(PostOptFunction { code: code, link_context: "target-abi", relocations: None })
+    bodies.push(PostOptFunction {
+        code: code, link_context: "target-abi", relocations: Some("reloc A"), address_significant: true,
+    })
+    bodies.push(PostOptFunction { code: code, link_context: "other-abi", relocations: Some("reloc A") })
+
+    let plan = try plan_post_opt_icf(bodies)
+    defer plan.destroy()
+    assert_eq(plan.len(), 7)
+    assert_eq(plan.index_get(1), 0)
+    let mut i = 2
+    while i < plan.len() {
+        assert_eq(plan.index_get(i), i)
+        i += 1
+    }
+    return Ok(void)
+}
+
+@test("thinlto_cas_hardlink_is_idempotent_and_preserves_an_existing_output")
+fn thinlto_cas_hardlink_is_idempotent_and_preserves_an_existing_output() -> Result[void, String] {
+    let fs = OsFs.open(".") catch { return Err("cannot open test directory") }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { return Err("cannot create test scratch directory") }
+    defer { fs.remove(dir) catch {} }
+    let data = "immutable object"
+    let digest = sha256_hex(data)
+    let blob = dir + "/" + digest
+    let output = dir + "/out"
+    let occupied = dir + "/occupied"
+    defer {
+        fs.remove(blob) catch {}
+        fs.remove(output) catch {}
+        fs.remove(occupied) catch {}
+    }
+    fs.write_atomic(blob, data) catch { return Err("cannot write blob") }
+    fs.write_atomic(occupied, "keep me") catch { return Err("cannot write sentinel") }
+    try materialize_thinlto_blob(dir, digest, output)
+    // A repeat succeeds only when the path already names the same inode.
+    try materialize_thinlto_blob(dir, digest, output)
+    match materialize_thinlto_blob(dir, digest, occupied) {
+        Ok(_) => { assert(false) },
+        Err(_) => {},
+    }
+    match materialize_thinlto_blob(dir, "../out", occupied) {
+        Ok(_) => { assert(false) },
+        Err(_) => {},
+    }
+    assert_eq(fs.read_to_string(output, 100) catch { return Err("cannot read output") }, data)
+    assert_eq(fs.read_to_string(occupied, 100) catch { return Err("cannot read sentinel") }, "keep me")
+    return Ok(void)
+}

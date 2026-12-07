@@ -1,0 +1,185 @@
+package stage1.opt.thinlto_icf_cas
+
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.crypto.{sha256_hex_bytes_buf}
+import std.fmt.{fmt_i64}
+import std.text.scan.{byte_at, byte_len}
+
+pub const THINLTO_READONLY: i64 = 1
+pub const THINLTO_NOUNWIND: i64 = 2
+
+pub struct SemanticOptExport {
+    pub symbol: String,
+    // Includes caller-visible ABI and optimization attributes outside effects.
+    pub caller_contract: String,
+    pub effects: i64,
+    pub inline_eligible: bool,
+    // Digest of canonical inline IR and all dependencies imported with it.
+    pub inline_ir_digest: String = "",
+}
+
+pub struct SemanticOptSummary {
+    digest: String,
+}
+
+impl SemanticOptSummary {
+    pub fn digest(self) -> String { return self.digest }
+}
+
+fn export_less(left: SemanticOptExport, right: SemanticOptExport) -> bool {
+    let mut i = 0
+    while i < byte_len(left.symbol) && i < byte_len(right.symbol) {
+        let a = byte_at(left.symbol, i)
+        let b = byte_at(right.symbol, i)
+        if a != b { return a < b }
+        i += 1
+    }
+    return byte_len(left.symbol) < byte_len(right.symbol)
+}
+
+fn append_field(data: Bytes, value: String) -> Result[void, String] {
+    data.append_str(fmt_i64(byte_len(value)) + ":") catch { return Err("cannot build optimization key") }
+    data.append_str(value) catch { return Err("cannot build optimization key") }
+    return Ok(void)
+}
+
+pub fn semantic_opt_summary(exports: Vec[SemanticOptExport]) -> Result[SemanticOptSummary, String] {
+    let ordered = exports.clone()
+    defer ordered.destroy()
+    ordered.sort_by(export_less)
+    let data = Bytes.from_str("kova.thinlto.summary.v1") catch { return Err("cannot build optimization summary") }
+    defer data.destroy()
+    let mut previous = ""
+    for item in ordered {
+        if item.symbol == "" || item.symbol == previous {
+            return Err("missing or duplicate ThinLTO export symbol")
+        }
+        if item.inline_eligible && item.inline_ir_digest == "" {
+            return Err("inline-eligible export needs an inline IR digest")
+        }
+        try append_field(data, item.symbol)
+        try append_field(data, item.caller_contract)
+        try append_field(data, fmt_i64(item.effects))
+        try append_field(data, if item.inline_eligible { "inline" } else { "opaque" })
+        if item.inline_eligible { try append_field(data, item.inline_ir_digest) }
+        previous = item.symbol
+    }
+    return Ok(SemanticOptSummary { digest: sha256_hex_bytes_buf(data) })
+}
+
+// This decides propagation to importers. The edited producer still rebuilds.
+pub fn thinlto_can_skip_importer(previous: SemanticOptSummary, current: SemanticOptSummary) -> bool {
+    return previous.digest == current.digest
+}
+
+pub struct PostOptFunction {
+    pub code: Bytes,
+    // Target ABI, entry alignment, unwind semantics and linker visibility.
+    pub link_context: String,
+    // Canonical relocation table including targets and addends. Some("") means
+    // no relocations. None means the backend could not establish equivalence.
+    pub relocations: Option[String],
+    pub address_significant: bool = false,
+}
+
+pub fn post_opt_icf_key(body: PostOptFunction) -> Result[Option[String], String] {
+    if body.address_significant || body.link_context == "" || body.code.is_empty() { return Ok(None) }
+    if let Some(relocations) = body.relocations {
+        let data = Bytes.from_str("kova.post-opt.icf.v1") catch { return Err("cannot build ICF key") }
+        defer data.destroy()
+        try append_field(data, body.link_context)
+        try append_field(data, relocations)
+        data.append_bytes(body.code) catch { return Err("cannot build ICF key") }
+        return Ok(Some(sha256_hex_bytes_buf(data)))
+    }
+    return Ok(None)
+}
+
+// Each slot maps to the first equivalent body in input order. Unfoldable
+// bodies are their own representatives. The caller owns the returned vector.
+pub fn plan_post_opt_icf(bodies: Vec[PostOptFunction]) -> Result[Vec[i64], String] {
+    let first = HashMap[String, i64].new()
+    defer first.destroy()
+    let representatives = Vec[i64].new()
+    let mut i = 0
+    while i < bodies.len() {
+        let key = post_opt_icf_key(bodies.index_get(i)) catch error {
+            representatives.destroy()
+            return Err(error)
+        }
+        let mut representative = i
+        if let Some(digest) = key {
+            if let Some(previous) = first.get(digest) {
+                representative = previous
+            } else {
+                let _inserted = first.insert(digest, i)
+            }
+        }
+        representatives.push(representative)
+        i += 1
+    }
+    return Ok(representatives)
+}
+
+extern "C" fn link(source: String, destination: String) -> i32
+extern "C" fn keel_rt_host_file_identity(path: String, fd: i32, follow: i32, words: *mut u8) -> i32
+
+fn valid_digest(digest: String) -> bool {
+    if byte_len(digest) != 64 { return false }
+    let mut i = 0
+    while i < 64 {
+        let b = byte_at(digest, i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn valid_native_path(path: String) -> bool {
+    if path == "" { return false }
+    let mut i = 0
+    while i < byte_len(path) {
+        if byte_at(path, i) == 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+@repr(.c)
+struct CasIdentity {
+    device: u64,
+    inode: u64,
+    owner: u64,
+    mode: u64,
+}
+
+fn regular_identity(path: String) -> Option[CasIdentity] {
+    let storage = Bytes.with_capacity(sizeof[CasIdentity]()) catch { return None }
+    defer storage.destroy()
+    let pointer = storage.as_mut_ptr()
+    if unsafe { keel_rt_host_file_identity(path, -1, 0, pointer) } != 0 { return None }
+    let identity = unsafe { *builtin.ptr_cast[*const CasIdentity](pointer) }
+    if (identity.mode & 0xf000) != 0x8000 { return None }
+    return Some(identity)
+}
+
+fn same_regular_inode(source: String, destination: String) -> bool {
+    let Some(a) = regular_identity(source) else { return false }
+    let Some(b) = regular_identity(destination) else { return false }
+    return a.device == b.device && a.inode == b.inode
+}
+
+// POSIX, same filesystem. The caller supplies trusted parent directories and
+// a published, immutable regular blob at root/digest. Consumers must replace
+// materialized paths atomically if they need writable outputs.
+pub fn materialize_thinlto_blob(root: String, digest: String, destination: String) -> Result[void, String] {
+    if !valid_digest(digest) || !valid_native_path(root) || !valid_native_path(destination) {
+        return Err("invalid ThinLTO CAS path or digest")
+    }
+    let source = root + "/" + digest
+    if unsafe { link(source, destination) } == 0 || same_regular_inode(source, destination) {
+        return Ok(void)
+    }
+    return Err("cannot hardlink ThinLTO CAS blob")
+}
