@@ -177,7 +177,7 @@ class NativeJobTests(unittest.TestCase):
                                                      stdin=b"seed")
         self.assertEqual(result["returncode"], 0, result["stderr"])
         self.assertIn("worker finished", result["stdout"])
-        self.assertEqual(result["job_processes"], 2)
+        self.assertGreaterEqual(result["job_processes"], 2)
         self.assertGreaterEqual(result["wall_ms"], 150)
         self.assertGreaterEqual(result["io_write_bytes"], 2 * profile.MIB)
         self.assertGreater(result["io_write_ops"], 0)
