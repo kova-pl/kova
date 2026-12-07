@@ -356,7 +356,6 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_host_os.c
     src/runtime/rt_os_crypto.c
     src/runtime/rt_debug.c
-    src/runtime/rt_sql.c
 )
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
@@ -1905,7 +1904,6 @@ keel_add_runtime_test(core_mem)
 keel_add_runtime_test(mem_arena_obs)
 keel_add_runtime_test(mem_gc_reclaim)
 keel_add_runtime_test(debug)
-keel_add_runtime_test(sql)
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub)
 target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub)
