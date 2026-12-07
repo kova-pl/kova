@@ -230,6 +230,53 @@ pub fn hcd_write_atomic(path: String, bytes: Bytes) -> bool {
     return true
 }
 
+fn hcd_depfile_path(out: i64, path: String, windows: bool) -> bool {
+    let drive = windows && has_drive_root(path)
+    let mut backslashes = 0
+    for i in 0..path.len {
+        let byte = build_str_at(path, i)
+        if byte == 10 || byte == 13 { return false }
+        if byte == 32 || byte == 9 || byte == 35 || (byte == 58 && !(drive && i == 1)) {
+            // A quoted space, tab, hash or non-drive colon needs 2n + 1
+            // backslashes.
+            for j in 0..backslashes { buf_push_byte(out, 92) }
+            buf_push_byte(out, 92)
+        } else if byte == 36 {
+            buf_push_byte(out, 36)
+        }
+        buf_push_byte(out, byte)
+        backslashes = if byte == 92 { backslashes + 1 } else { 0 }
+    }
+    // A trailing backslash run would otherwise escape the caller's rule
+    // separator or prerequisite delimiter.
+    for j in 0..backslashes { buf_push_byte(out, 92) }
+    return true
+}
+
+pub fn hcd_write_depfile(path: String, target: String, sources: Vec[String]) -> bool {
+    let windows = host_os() == "windows"
+    if windows {
+        // Make and Ninja accept forward slashes in Windows paths, including drive roots.
+        for i in 0..sources.len() { sources.set(i, hps_path(sources.index_get(i))) }
+    }
+    sources.sort_by(build_less)
+    let out = buf_new()
+    defer { unsafe { keel_buf_free(out) } }
+    if !hcd_depfile_path(out, hps_path(target), windows) { return false }
+    buf_push_byte(out, 58)
+    let mut previous = ""
+    for source in sources {
+        if source == previous || standard_input_path(source) { continue }
+        buf_push_byte(out, 32)
+        if !hcd_depfile_path(out, source, windows) { return false }
+        previous = source
+    }
+    buf_push_byte(out, 10)
+    let bytes = Bytes.from_str(buf_as_str(out)) catch { return false }
+    defer bytes.destroy()
+    return hcd_write_atomic(path, bytes)
+}
+
 pub fn hcd_canonical_coro_mode(name: String) -> Option[String] {
     return if name == "auto" || name == "stackful" || name == "stackless" { Some(name) } else { None }
 }
