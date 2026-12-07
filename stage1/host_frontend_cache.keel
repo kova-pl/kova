@@ -4,6 +4,7 @@ import build_cas
 import build_dag
 import host_cache_accel
 import host_project_build
+import opt.cacheable_env_key.{cacheable_environment_fingerprint}
 import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import opt.std_kbm3_bundle.{StdKbm3Export}
 import std.bytes.{Bytes}
@@ -587,8 +588,6 @@ struct HfcSession {
     local: String,
     state_key: String,
     key: String,
-    compiler: String,
-    options: String,
     inputs: HfcInputs,
     base: Option[HfcEntry],
     pending: Vec[HfcPackage],
@@ -745,9 +744,9 @@ fn hfc_render_entry(key: String, digest: String, entry: HfcEntry) -> String {
     return writer.finish()
 }
 
-fn hfc_entry_key(compiler: String, options: String, files: Vec[HfcFile]) -> String {
+fn hfc_entry_key(environment: String, files: Vec[HfcFile]) -> String {
     let material = build_buf_new()
-    build_buf_push_str(material, "keel.frontend.entry.v1\ncompiler=" + compiler + "\noptions=" + options + "\n")
+    build_buf_push_str(material, "keel.frontend.entry.v2\n" + environment + "\n")
     hfc_hash_files(material, files)
     return host_frontend_digest(build_buf_as_str(material))
 }
@@ -788,7 +787,7 @@ fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] 
         files.push(HfcFile { id: path, path: "", digest: hash })
         previous = path
     }
-    if hfc_entry_key(session.compiler, session.options, files) != key { return Err("frontend entry key mismatch") }
+    if hfc_entry_key(session.state_key, files) != key { return Err("frontend entry key mismatch") }
 
     let package_objects = try build_json_array(build_json_raw(manifest, "packages"))
     defer package_objects.destroy()
@@ -905,7 +904,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     }
     let mut session = HfcSession {
         project: project, services: services, fs: fs, local: services.project_cache_dir(project),
-        state_key: "", key: "", compiler: "", options: "", inputs: inputs,
+        state_key: "", key: "", inputs: inputs,
         base: None, pending: Vec[HfcPackage].new(), loaded: Vec[String].new(), patches: Vec[HfcPatch].new(),
         imports: HashMap[String, String].new(), surfaces: HashMap[String, String].new(),
         projections: HashMap[String, String].new(),
@@ -915,10 +914,10 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     }
     let mut success = false
     defer { if !success { hfc_destroy_session(session) } }
-    session.compiler = try hfc_cached_compiler_digest()
-    session.options = options_key + "\ndeps=" + (try hfc_inputs_read(inputs, fs, root, services, project))
-    session.key = hfc_entry_key(session.compiler, session.options, inputs.files)
-    session.state_key = host_frontend_digest(session.compiler + "\n" + session.options)
+    let compiler = try hfc_cached_compiler_digest()
+    let dependencies = try hfc_inputs_read(inputs, fs, root, services, project)
+    session.state_key = cacheable_environment_fingerprint("frontend", [compiler, options_key, dependencies])
+    session.key = hfc_entry_key(session.state_key, inputs.files)
 
     let previous = hfc_previous_key(session)
     let current = hfc_read_entry(session, session.key)
