@@ -1,0 +1,121 @@
+package compiler_opt_aarch64_tests
+
+import stage1.opt.aarch64_direct_emitter.{
+    Aarch64Error, Aarch64Format, CORE_DEBUG_LITE, LLVM_RELEASE_PLUGIN, LiteSdkRoute,
+    emit_aarch64_call_object, encode_aapcs64_call, lite_sdk_route,
+}
+import std.bytes.{ByteBuffer}
+
+fn word(bytes: ByteBuffer, offset: i64, width: i64) -> i64 {
+    let mut result: i64 = 0
+    let mut remaining = width
+    while remaining > 0 {
+        remaining -= 1
+        result = (result << 8) | builtin.to[i64](bytes.at(offset + remaining) ?? 0)
+    }
+    return result
+}
+
+fn check_body(bytes: ByteBuffer, offset: i64, immediate: i64) {
+    assert_eq(word(bytes, offset, 4), 0xa9bf7bfd)
+    assert_eq(word(bytes, offset + 4, 4), 0x910003fd)
+    assert_eq(word(bytes, offset + 8, 4), 0x91000000 | (immediate << 10))
+    assert_eq(word(bytes, offset + 12, 4), 0x94000000)
+    assert_eq(word(bytes, offset + 16, 4), 0xa8c17bfd)
+    assert_eq(word(bytes, offset + 20, 4), 0xd65f03c0)
+}
+
+@test("AArch64 ELF64 emits AAPCS64 instructions and a CALL26 relocation")
+fn aarch64_elf() {
+    let object = emit_aarch64_call_object(Aarch64Format.Elf64, "call.kova", "entry", "helper", 7) catch {
+        assert_msg(false, "emit ELF64")
+        return
+    }
+    defer object.destroy()
+    assert_eq(word(object, 18, 2), 183)
+    assert_eq(word(object, 60, 2), 7)
+    let sh = word(object, 40, 8)
+    let text = sh + 64
+    check_body(object, word(object, text + 24, 8), 7)
+    assert_eq(word(object, text + 32, 8), 24)
+    assert_eq(word(object, text + 48, 8), 4)
+    let rela = sh + 3 * 64
+    let rel = word(object, rela + 24, 8)
+    assert_eq(word(object, rel, 8), 12)
+    assert_eq(word(object, rel + 8, 4), 283)
+    assert_eq(word(object, rel + 16, 8), 0)
+    let symtab = sh + 4 * 64
+    let sym_index = word(object, rel + 12, 4)
+    let sym = word(object, symtab + 24, 8)
+    let strings = word(object, sh + 5 * 64 + 24, 8)
+    assert_eq(word(object, symtab + 44, 4), 4)
+    assert_eq(word(object, strings + word(object, sym + 3 * 24, 4), 3), 0x7824) // $x
+    let target = sym + sym_index * 24
+    assert_eq(word(object, target + 6, 2), 0)
+    assert_eq(word(object, strings + word(object, target, 4), 7), 0x007265706c6568)
+}
+
+@test("arm64 Mach-O emits __TEXT,__text, underscored symbols and a BRANCH26 relocation")
+fn arm64_macho() {
+    let object = emit_aarch64_call_object(Aarch64Format.MachO, "call.kova", "entry", "helper", 4095) catch {
+        assert_msg(false, "emit Mach-O")
+        return
+    }
+    defer object.destroy()
+    assert_eq(word(object, 0, 4), 0xfeedfacf)
+    assert_eq(word(object, 4, 4), 0x0100000c)
+    assert_eq(word(object, 12, 4), 1)
+    assert_eq(word(object, 16, 4), 3)
+    assert_eq(word(object, 32, 4), 0x19)
+    let section = 32 + 72
+    assert_eq(word(object, section, 8), 0x747865745f5f)
+    assert_eq(word(object, section + 16, 8), 0x545845545f5f)
+    assert_eq(word(object, section + 52, 4), 2)
+    check_body(object, word(object, section + 48, 4), 4095)
+    let reloc = word(object, section + 56, 4)
+    assert_eq(word(object, reloc, 4), 12)
+    assert_eq(word(object, reloc + 4, 4), 0x2d000001)
+
+    let symtab = 32 + word(object, 36, 4)
+    assert_eq(word(object, symtab, 4), 2)
+    assert_eq(word(object, symtab + 12, 4), 2)
+    let symbols = word(object, symtab + 8, 4)
+    let strings = word(object, symtab + 16, 4)
+    assert_eq(word(object, symbols + 4, 2), 0x010f)
+    assert_eq(word(object, symbols + 20, 2), 1)
+    assert_eq(word(object, strings + word(object, symbols, 4), 7), 0x007972746e655f)
+    assert_eq(word(object, strings + word(object, symbols + 16, 4), 8), 0x007265706c65685f)
+    assert_eq(strings + word(object, symtab + 20, 4), object.len())
+    let version = symtab + word(object, symtab + 4, 4)
+    assert_eq(word(object, version, 4), 0x32)
+    assert_eq(word(object, version + 8, 4), 1)
+    assert_eq(word(object, version + 12, 4), 0x000b0000)
+}
+
+@test("AArch64 rejects truncated immediates and ambiguous call symbols")
+fn bad_aarch64_inputs() {
+    for immediate in [-1, 4096] {
+        match encode_aapcs64_call(immediate) {
+            Err(Aarch64Error.InvalidImmediate) => {},
+            Err(_) => assert_msg(false, "unexpected immediate error"),
+            Ok(bytes) => { bytes.destroy(); assert_msg(false, "accepted invalid immediate") },
+        }
+    }
+    match emit_aarch64_call_object(Aarch64Format.MachO, "call.kova", "same", "same", 0) {
+        Err(Aarch64Error.InvalidSymbol) => {},
+        Err(_) => assert_msg(false, "unexpected symbol error"),
+        Ok(bytes) => { bytes.destroy(); assert_msg(false, "accepted self-call in an external call stub") },
+    }
+}
+
+@test("Lite SDK requests LLVM only for release or resolved stackless fallback")
+fn lite_sdk_split() {
+    assert_eq(CORE_DEBUG_LITE, "core-debug-lite")
+    assert_eq(LLVM_RELEASE_PLUGIN, "llvm-release-plugin")
+    assert_eq(lite_sdk_route(false, false, false), LiteSdkRoute.Direct)
+    assert_eq(lite_sdk_route(false, false, true), LiteSdkRoute.Direct)
+    assert_eq(lite_sdk_route(true, false, false), LiteSdkRoute.InstallReleasePlugin)
+    assert_eq(lite_sdk_route(false, true, false), LiteSdkRoute.InstallReleasePlugin)
+    assert_eq(lite_sdk_route(true, false, true), LiteSdkRoute.LoadReleasePlugin)
+    assert_eq(lite_sdk_route(false, true, true), LiteSdkRoute.LoadReleasePlugin)
+}
