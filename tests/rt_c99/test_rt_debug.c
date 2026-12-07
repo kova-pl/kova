@@ -148,6 +148,45 @@ static void require(bool condition, const char* message) {
     abort();
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+/* Private ELF helpers from rt_debug.c, also exercised on Mach-O hosts. */
+typedef struct {
+    uint64_t offset;
+    uint64_t vaddr;
+    uint64_t filesz;
+    uint64_t memsz;
+} elf_file_mapping_t;
+
+extern const uint8_t* keel_debug_elf_note_data(uintptr_t slide, const elf_file_mapping_t* note,
+                                              const elf_file_mapping_t* load, bool readable);
+
+static void test_elf_note_mapping(void) {
+    uint8_t mapped[64] = {0};
+    const uintptr_t slide = (uintptr_t)mapped - 0x2000;
+    const elf_file_mapping_t load = {0x1000, 0x2000, sizeof(mapped), 0x1000};
+    elf_file_mapping_t note = {0x1010, 0x2010, 16, 16};
+    require(keel_debug_elf_note_data(slide, &note, &load, true) == mapped + 16,
+            "readable file-backed ELF note was skipped");
+    require(!keel_debug_elf_note_data(slide, &note, &load, false),
+            "ELF note was accepted in an unreadable load");
+    note.vaddr = 0x2020;
+    require(!keel_debug_elf_note_data(slide, &note, &load, true),
+            "ELF note was accepted with a different file-to-memory translation");
+    note = (elf_file_mapping_t){0x1038, 0x2038, 16, 16};
+    require(!keel_debug_elf_note_data(slide, &note, &load, true),
+            "ELF note extended beyond the file-backed portion of the load");
+    note = (elf_file_mapping_t){0x3000, 0x4000, 16, 16};
+    require(!keel_debug_elf_note_data(slide, &note, &load, true),
+            "ELF note outside the load was accepted");
+    note = (elf_file_mapping_t){0x1010, 0x2010, 16, 0};
+    require(!keel_debug_elf_note_data(slide, &note, &load, true),
+            "file-only ELF note was accepted");
+    note.memsz = note.filesz;
+    require(!keel_debug_elf_note_data(UINTPTR_MAX - 0x2018, &note, &load, true),
+            "ELF note address range wrapped");
+}
+#endif
+
 #if defined(__APPLE__) || defined(__GLIBC__)
 typedef struct {
 #if defined(__APPLE__)
@@ -861,6 +900,9 @@ static void* capture_cold_thread(void* arg) {
 #endif
 
 int main(int argc, char** argv) {
+#if defined(__APPLE__) || defined(__linux__)
+    test_elf_note_mapping();
+#endif
 #if defined(__APPLE__) || defined(__GLIBC__)
     verify_allocation_watch();
 #endif

@@ -281,6 +281,40 @@ static void hex_bytes(char* out, size_t size, const uint8_t* bytes, size_t count
     out[used] = '\0';
 }
 
+/* Use the same ELF range checks in the Linux loader and the native C tests. */
+typedef struct {
+    uint64_t offset;
+    uint64_t vaddr;
+    uint64_t filesz;
+    uint64_t memsz;
+} elf_file_mapping_t;
+
+static bool elf_file_range_vaddr(const elf_file_mapping_t* load, uint64_t offset,
+                                 uint64_t size, uint64_t* vaddr) {
+    if (offset < load->offset || load->filesz > load->memsz ||
+        load->filesz > UINT64_MAX - load->offset || load->filesz > UINT64_MAX - load->vaddr)
+        return false;
+
+    const uint64_t delta = offset - load->offset;
+    if (delta > load->filesz || size > load->filesz - delta) return false;
+    *vaddr = load->vaddr + delta;
+    return true;
+}
+
+__attribute__((visibility("hidden")))
+const uint8_t* keel_debug_elf_note_data(uintptr_t slide, const elf_file_mapping_t* note,
+                                       const elf_file_mapping_t* load, bool readable) {
+    uint64_t vaddr;
+    if (!readable || !note->filesz || note->filesz > note->memsz ||
+        !elf_file_range_vaddr(load, note->offset, note->filesz, &vaddr) || vaddr != note->vaddr ||
+        vaddr > UINTPTR_MAX - slide)
+        return NULL;
+
+    const uintptr_t address = slide + (uintptr_t)vaddr;
+    if (note->filesz > UINTPTR_MAX - address) return NULL;
+    return (const uint8_t*)address;
+}
+
 #endif
 
 #if defined(__APPLE__)
@@ -332,6 +366,11 @@ static void discover_images(void) {
     }
 }
 #elif defined(__linux__)
+static elf_file_mapping_t elf_file_mapping(const ElfW(Phdr)* header) {
+    return (elf_file_mapping_t){header->p_offset, header->p_vaddr,
+                                header->p_filesz, header->p_memsz};
+}
+
 static bool publish_elf_image(const ElfW(Phdr)* phdr, size_t phnum, uintptr_t slide,
                               const char* name, bool main) {
     uint64_t low = UINT64_MAX;
@@ -345,7 +384,17 @@ static bool publish_elf_image(const ElfW(Phdr)* phdr, size_t phnum, uintptr_t sl
             if (start < low) low = start;
             if (end > high) high = end;
         } else if (header->p_type == PT_NOTE) {
-            const uint8_t* note = (const uint8_t*)(slide + header->p_vaddr);
+            const elf_file_mapping_t note_mapping = elf_file_mapping(header);
+            const uint8_t* note = NULL;
+            for (size_t load_index = 0; load_index < phnum; ++load_index) {
+                const ElfW(Phdr)* segment = &phdr[load_index];
+                if (segment->p_type != PT_LOAD) continue;
+                const elf_file_mapping_t load = elf_file_mapping(segment);
+                note = keel_debug_elf_note_data(slide, &note_mapping, &load,
+                                                (segment->p_flags & PF_R) != 0);
+                if (note) break;
+            }
+            if (!note) continue;
             size_t remaining = header->p_filesz;
             while (remaining >= sizeof(ElfW(Nhdr))) {
                 ElfW(Nhdr) header_note;
