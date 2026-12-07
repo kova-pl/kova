@@ -1,0 +1,146 @@
+// Owner-only diagnostics for the local collector.
+package rt.mem.gc_retention
+
+const PATH_DEPTH: u32 = 8
+const SITE_SHIFT: u32 = 8
+const SENSITIVE: u32 = 0x80
+const OK: u32 = 0
+const PARTIAL: u32 = 1
+const UNAVAILABLE: u32 = 2
+const BAD_REQUEST: u32 = 5
+
+// Mirrors keel_obs_gc_retention_t in rt_obs_stub.h.
+@repr(.c)
+pub struct GcRetention {
+    reachable_objects: u64,
+    reachable_bytes: u64,
+    site_ids: [8]u32,
+    depth: u8,
+    redacted_mask: u8,
+    truncated: u8,
+    reserved: [5]u8,
+}
+
+// Mirrors keel_type_trace_info_t and the collector's local_gc_object_t.
+@repr(.c)
+struct GcTrace {
+    type_name: usize,
+    size: u32,
+    align: u32,
+    edge_count: u32,
+    edge_offsets: usize,
+    frozen_count: u32,
+}
+
+@repr(.c)
+struct GcObject {
+    trace: *const GcTrace,
+    attribution: u32,
+    mark_epoch: u32,
+}
+
+@repr(.c)
+struct PathFrame {
+    slot: usize,
+    next_edge: u32,
+    edge_count: u32,
+    attribution: u32,
+}
+
+extern "C" fn keel_local_gc_get_root(gc: *mut void) -> usize
+extern "C" fn keel_mem_gc_retention_start(gc: *mut void) -> u64
+extern "C" fn keel_mem_gc_retention_visit(slot: usize, epoch: u32) -> *const GcObject
+extern "C" fn keel_mem_gc_retention_edge(gc: *mut void, slot: usize, index: u32, epoch: u32) -> usize
+extern "C" fn realloc(address: *mut void, bytes: usize) -> *mut void
+extern "C" fn free(address: *mut void)
+
+fn empty_retention() -> GcRetention {
+    return GcRetention {
+        reachable_objects: 0, reachable_bytes: 0, site_ids: [0; 8],
+        depth: 0, redacted_mask: 0, truncated: 0, reserved: [0; 5],
+    }
+}
+
+pub fn gc_retention(gc: *mut void, site: u32, out: *mut GcRetention) -> u32 {
+    if builtin.addr(out) == 0 { return BAD_REQUEST }
+    let mut result = empty_retention()
+    unsafe { *out = result }
+    if builtin.addr(gc) == 0 || site == 0 || site > 0xffffff { return BAD_REQUEST }
+    let start = unsafe { keel_mem_gc_retention_start(gc) }
+    if start == ~(0 as u64) { return PARTIAL }
+    if start == 0 { return OK }
+    let epoch = start as u32
+
+    let empty = PathFrame { slot: 0, next_edge: 0, edge_count: 0, attribution: 0 }
+    let mut short_path: [8]PathFrame = [empty; 8]
+    let mut path = unsafe { ptr.from_addr[*mut void](0 as usize) }
+    defer { unsafe { free(path) } }
+    let mut capacity = PATH_DEPTH as usize
+    let mut depth: i64 = 0
+    let mut next = unsafe { keel_local_gc_get_root(gc) }
+
+    // Keep the current DFS ancestry without taking over the collector's links.
+    while next != 0 || depth != 0 {
+        if next != 0 {
+            if depth as usize == capacity {
+                let frame_size = sizeof[PathFrame]() as usize
+                if capacity > (~(0 as usize)) / 2 / frame_size { return UNAVAILABLE }
+                let larger = unsafe { realloc(path, capacity * 2 * frame_size) }
+                if builtin.addr(larger) == 0 { return UNAVAILABLE }
+                if builtin.addr(path) == 0 {
+                    let address = builtin.lossy_to[i64](builtin.addr(larger))
+                    for i in 0..8 {
+                        unsafe { ptr_store[PathFrame](address, i, short_path[i]) }
+                    }
+                }
+                path = larger
+                capacity *= 2
+            }
+            let visit = unsafe { *keel_mem_gc_retention_visit(next, epoch) }
+            let trace = unsafe { *visit.trace }
+            let frame = PathFrame {
+                slot: next, next_edge: 0, edge_count: trace.edge_count, attribution: visit.attribution,
+            }
+            let address = builtin.lossy_to[i64](builtin.addr(path))
+            if address == 0 { short_path[depth] = frame }
+            else { unsafe { ptr_store[PathFrame](address, depth, frame) } }
+            depth += 1
+            if visit.attribution >> SITE_SHIFT == site {
+                result.reachable_objects += 1
+                result.reachable_bytes += if trace.size == 0 { 1 as u64 } else { trace.size as u64 }
+                if result.depth == 0 {
+                    let limit = PATH_DEPTH as i64
+                    let count = if depth > limit { limit } else { depth }
+                    result.depth = count as u8
+                    result.truncated = if depth > limit { 1 } else { 0 }
+                    for i in 0..count {
+                        let index = depth - i - 1
+                        let entry = if address == 0 { short_path[index] }
+                                    else { unsafe { ptr_load[PathFrame](address, index) } }
+                        result.site_ids[i] = entry.attribution >> SITE_SHIFT
+                        if entry.attribution & SENSITIVE != 0 {
+                            result.redacted_mask |= (1 as u8) << (i as u8)
+                        }
+                    }
+                }
+            }
+            next = 0
+        }
+
+        let index = depth - 1
+        let address = builtin.lossy_to[i64](builtin.addr(path))
+        let mut frame = if address == 0 { short_path[index] }
+                        else { unsafe { ptr_load[PathFrame](address, index) } }
+        if frame.next_edge == frame.edge_count {
+            depth -= 1
+            continue
+        }
+        next = unsafe { keel_mem_gc_retention_edge(gc, frame.slot, frame.next_edge, epoch) }
+        if next == 1 { return UNAVAILABLE }
+        frame.next_edge += 1
+        if address == 0 { short_path[index] = frame }
+        else { unsafe { ptr_store[PathFrame](address, index, frame) } }
+    }
+    unsafe { *out = result }
+    return OK
+}

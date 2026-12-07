@@ -469,82 +469,24 @@ KEEL_WASM_ABI void keel_local_gc_maybe_collect(keel_local_gc_t* gc) {
 }
 
 #if defined(KEEL_NATIVE_ARENA_OBS)
-typedef struct {
-    local_gc_slot_t* slot;
-    uint32_t next_edge;
-} local_gc_path_frame_t;
-
-static void local_gc_record_path(keel_obs_gc_retention_t* out, const local_gc_path_frame_t* path,
-                                 size_t depth) {
-    out->truncated = depth > KEEL_MEM_GC_ROOT_DEPTH;
-    out->depth = out->truncated ? KEEL_MEM_GC_ROOT_DEPTH : (uint8_t)depth;
-    for (uint32_t i = 0; i < out->depth; ++i) {
-        uint32_t packed = path[depth - i - 1].slot->object.size_class;
-        out->site_ids[i] = packed >> LOCAL_GC_SITE_SHIFT;
-        if (packed & LOCAL_GC_SENSITIVE) out->redacted_mask |= (uint8_t)(1u << i);
-    }
+/* Bridge the retention walker to the collector's private layout and epoch. */
+uint64_t keel_mem_gc_retention_start(keel_local_gc_t* gc) {
+    if (gc->pin_depth) return UINT64_MAX;
+    return gc->root ? local_gc_next_epoch(gc) : 0;
 }
 
-keel_obs_status_t keel_obs_gc_retention(keel_local_gc_t* gc, uint32_t site_id,
-                                       keel_obs_gc_retention_t* out) {
-    if (!out) return KEEL_OBS_BAD_REQUEST;
-    *out = (keel_obs_gc_retention_t){0};
-    if (!gc || !site_id || site_id > KEEL_LOCAL_GC_SITE_MAX) return KEEL_OBS_BAD_REQUEST;
-    if (gc->pin_depth) return KEEL_OBS_PARTIAL;
-    if (!gc->root) return KEEL_OBS_OK;
+const local_gc_object_t* keel_mem_gc_retention_visit(void* payload, uint32_t epoch) {
+    local_gc_slot_t* slot = (local_gc_slot_t*)payload - 1;
+    slot->object.mark_epoch = epoch;
+    return &slot->object;
+}
 
-    uint32_t epoch = local_gc_next_epoch(gc);
-    local_gc_path_frame_t short_path[KEEL_MEM_GC_ROOT_DEPTH];
-    local_gc_path_frame_t* path = short_path;
-    size_t capacity = KEEL_MEM_GC_ROOT_DEPTH;
-    size_t depth = 0;
-    local_gc_slot_t* next = (local_gc_slot_t*)gc->root - 1;
-    keel_obs_gc_retention_t result = {0};
-    keel_obs_status_t status = KEEL_OBS_OK;
-
-    /* Keep the current DFS ancestry. The collection's intrusive links stay
-     * available to the collector, including the links of free slots. */
-    while (next || depth) {
-        if (next) {
-            if (depth == capacity) {
-                if (capacity > SIZE_MAX / 2 / sizeof(*path)) {
-                    status = KEEL_OBS_UNAVAILABLE;
-                    break;
-                }
-                size_t bytes = 2 * capacity * sizeof(*path);
-                bool on_stack = path == short_path;
-                local_gc_path_frame_t* larger = realloc(on_stack ? NULL : path, bytes);
-                if (!larger) {
-                    status = KEEL_OBS_UNAVAILABLE;
-                    break;
-                }
-                if (on_stack) memcpy(larger, short_path, sizeof(short_path));
-                path = larger;
-                capacity *= 2;
-            }
-            next->object.mark_epoch = epoch;
-            path[depth++] = (local_gc_path_frame_t){.slot = next};
-            if ((next->object.size_class >> LOCAL_GC_SITE_SHIFT) == site_id) {
-                ++result.reachable_objects;
-                result.reachable_bytes += local_gc_payload_size(next->object.trace);
-                if (!result.depth) local_gc_record_path(&result, path, depth);
-            }
-            next = NULL;
-        }
-
-        local_gc_path_frame_t* frame = &path[depth - 1];
-        if (frame->next_edge == frame->slot->object.trace->ref_mut_count) {
-            --depth;
-            continue;
-        }
-        if (!local_gc_unmarked_edge(gc, frame->slot, frame->next_edge++, epoch, &next)) {
-            status = KEEL_OBS_UNAVAILABLE;
-            break;
-        }
-    }
-    if (path != short_path) free(path);
-    if (status == KEEL_OBS_OK) *out = result;
-    return status;
+/* A malformed descriptor is distinct from an absent or already visited edge. */
+uintptr_t keel_mem_gc_retention_edge(const keel_local_gc_t* gc, const void* payload,
+                                    uint32_t i, uint32_t epoch) {
+    local_gc_slot_t* next;
+    if (!local_gc_unmarked_edge(gc, (const local_gc_slot_t*)payload - 1, i, epoch, &next)) return 1;
+    return next ? (uintptr_t)(next + 1) : 0;
 }
 #endif
 
