@@ -7,7 +7,7 @@ How it works:
 2. Instruments every non-synthetic function (`FN`), every executable source line (`; @loc`), every structured
    `IF` / `ELSE` / `ENDIF` true & false branch (synthesizing implicit `ELSE` probes when absent), and every
    lowered `(ifexpr void <cond> (block <then>) (block <else>))` true & false branch in `stage1/dev_cache/*.keel`.
-3. Compiles instrumented `KIR 2` via `keelc-seed-boot --keep-obj` and links with a pure LLVM 23 IR counter table
+3. Compiles instrumented `KIR 2` via the self-hosted backend and links with a pure LLVM 23 IR counter table
    (`cov_rt.ll` -> `clang-23 -x ir`, 0 lines of C/C++), accumulating hardware execution counts across all test suites.
 4. Also runs `clang-23 -x ir --coverage` + `llvm-cov-23 gcov -f -b` on the LLVM IR emission to cross-check
    low-level LLVM CFG branch-edge execution.
@@ -396,7 +396,8 @@ fn main() -> i64 {
         encoding="utf-8",
     )
     executable = directory / "link_cov_test"
-    subprocess.run([str(KEELC_BIN), "build", "--self-link", "-o", str(executable), str(source)],
+    # Optimize the driver to keep recursive lowering of instrumented branches within the native stack.
+    subprocess.run([str(KEELC_BIN), "build", "--self-link", "--opt=2", "-o", str(executable), str(source)],
                    cwd=REPO_ROOT, env=env, check=True)
     return executable
 
