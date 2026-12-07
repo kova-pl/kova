@@ -228,6 +228,19 @@ fn read(fs: i64, data: *mut u8, count: *mut usize) -> i32 {
         self.assertIn("alloca { ptr, i64 }, align 16", ir)
         self.assertRegex(ir, r"call i32 @keel_osfs_read_at\(i64 [^,]+, ptr %[^,]+,")
 
+    @unittest.skipUnless(os.name == "nt", "requires a native COFF link")
+    def test_coff_o0_inspection_retains_unused_functions(self):
+        source = self.write("coff_dead.keel", """extern "C" fn optional_library_function() -> i64
+fn unused() -> i64 { return unsafe { optional_library_function() } }
+fn main() -> i64 { return 0 }
+""")
+        ir = self.check("check", source, "--emit-llvm", "-O0")
+        self.assertIn("@keel_fn_unused()", ir)
+        self.assertIn("call i64 @optional_library_function()", ir)
+        output = self.root / "coff_dead.exe"
+        self.check("build", source, "-O0", "-o", output)
+        self.assertEqual(subprocess.run([output], timeout=30).returncode, 0)
+
     def exports(self, library):
         if os.name == "nt":
             command = ["dumpbin", "/exports", library]

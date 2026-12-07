@@ -103,6 +103,26 @@ static void load_plain(keel_llvm_bridge_cgu *cgu)
     free(bytes);
 }
 
+static void test_coff_o0_dead_code(const char *directory, keel_llvm_bridge_target target)
+{
+    const char ir[] = "declare void @unused_coff_dependency()\n"
+                      "define internal void @dead() { call void @unused_coff_dependency()\n ret void }\n"
+                      "define void @public_coff_entry() { ret void }\n";
+    const keel_llvm_bridge_cgu_options options = {target, 0, 1, NULL};
+    keel_llvm_bridge_cgu *cgu = create(&options);
+    char inspected[4096], object[4096];
+    make_path(inspected, sizeof(inspected), directory, "coff inspect.ll");
+    make_path(object, sizeof(object), directory, "coff strip.o");
+    STATUS(keel_llvm_bridge_cgu_load_ir(cgu, ir, sizeof(ir) - 1, &error), KEEL_LLVM_BRIDGE_OK);
+    STATUS(keel_llvm_bridge_cgu_emit_ir(cgu, inspected, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(file_contains(inspected, "@dead()", sizeof("@dead()") - 1));
+    STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_OK);
+    CHECK(!file_contains(object, "unused_coff_dependency", sizeof("unused_coff_dependency") - 1));
+    CHECK(file_contains(object, "public_coff_entry", sizeof("public_coff_entry") - 1));
+    CHECK(remove(inspected) == 0 && remove(object) == 0);
+    keel_llvm_bridge_cgu_destroy(cgu);
+}
+
 #ifdef KEEL_LLVM_BRIDGE_TEST_X86
 static void test_x86_target(void)
 {
@@ -675,6 +695,7 @@ int main(int argc, char **argv)
     test_fatal_link(argv[1], argv[2]);
 #endif
     test_native(argv[1], argc == 4 ? argv[3] : NULL);
+    test_coff_o0_dead_code(argv[1], split_targets[1]);
     for (i = 0; i < sizeof(split_targets) / sizeof(split_targets[0]); ++i)
         test_split_dwarf(argv[1], split_targets[i]);
 #ifdef KEEL_LLVM_BRIDGE_TEST_WASM

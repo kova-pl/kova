@@ -45,6 +45,7 @@
 #include <llvm/Transforms/Coroutines/CoroEarly.h>
 #include <llvm/Transforms/Coroutines/CoroElide.h>
 #include <llvm/Transforms/Coroutines/CoroSplit.h>
+#include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/ThinLTOBitcodeWriter.h>
 #include <llvm/Transforms/Utils/AssignGUID.h>
 #include <llvm/Transforms/Utils/CanonicalizeAliases.h>
@@ -1093,6 +1094,15 @@ Status keel_llvm_bridge_cgu_emit_object(keel_llvm_bridge_cgu* cgu, const char* o
             (std::strcmp(output_path, split_dwarf_output_path) == 0 ||
              llvm::sys::fs::equivalent(output_path, split_dwarf_output_path)))
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "object and split DWARF outputs must be distinct");
+        // COFF resolves undefined symbols before /OPT:REF drops dead sections.
+        // Run this at object emission so O0 IR inspection retains those bodies.
+        if (cgu->machine->getOptLevel() == llvm::CodeGenOptLevel::None &&
+            cgu->module->getTargetTriple().isOSBinFormatCOFF()) {
+            llvm::PassBuilder builder(cgu->machine.get());
+            llvm::ModulePassManager pipeline;
+            pipeline.addPass(llvm::GlobalDCEPass());
+            run_pipeline(*cgu->module, builder, pipeline);
+        }
         return emit_in_worker(*cgu, output_path, split_dwarf_output_path, error);
     });
 }
