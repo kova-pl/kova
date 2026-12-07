@@ -166,6 +166,7 @@ class RunnerTests(Fixture):
         document = json.loads(output.getvalue())
         self.assertEqual(document["summary"]["passed"], 3)
         self.assertEqual(document["summary"]["failed"], 0)
+        self.assertGreaterEqual(document["summary"]["wall_seconds"], 0.0)
         self.assertEqual(
             [result["suite"] for result in document["results"]],
             ["tests/conformance/alpha.keel", "tests/conformance/nested/deep.keel",

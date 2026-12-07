@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SUITES = (
     "tests/conformance",
     "tests/std_compress",
- "tests/std_units",
+    "tests/std_units",
     "tests/dev_cache",
     "tests/compiler_opt",
 )
@@ -103,10 +103,6 @@ def resolve_compiler(root: Path, compiler: str | None) -> Path | None:
         if executable:
             return Path(executable).absolute()
     return None
-
-
-def compiler_command(compiler: Path) -> str:
-    return "test"
 
 
 def run_suite(
@@ -213,10 +209,10 @@ def run_all(
     return sorted(results, key=lambda item: item["suite"])
 
 
-def summarize(results: list[dict]) -> dict:
+def summarize(results: list[dict], wall_seconds: float | None = None) -> dict:
     passed = [result for result in results if result["passed"]]
     failed = [result for result in results if not result["passed"]]
-    return {
+    summary = {
         "schema_version": 1,
         "suites": len(results),
         "passed": len(passed),
@@ -231,6 +227,9 @@ def summarize(results: list[dict]) -> dict:
             for result in failed
         ],
     }
+    if wall_seconds is not None:
+        summary["wall_seconds"] = round(wall_seconds, 3)
+    return summary
 
 
 def render_text(summary: dict, results: list[dict]) -> str:
@@ -256,11 +255,11 @@ def command_list(args: argparse.Namespace) -> int:
             print(json.dumps({
                 "schema_version": 1,
                 "diff": False,
-                "files": [suite.relative_to(args.root).as_posix() for suite in suites],
+                "files": [suite.relative_to(args.root.resolve()).as_posix() for suite in suites],
             }, sort_keys=True))
         else:
             for suite in suites:
-                print(suite.relative_to(args.root).as_posix())
+                print(suite.relative_to(args.root.resolve()).as_posix())
         return 0
     except (OSError, DiscoveryError) as error:
         print(f"discover_kova_tests: {error}", file=sys.stderr)
@@ -272,6 +271,7 @@ def command_run(args: argparse.Namespace) -> int:
     if compiler is None and not args.check:
         print("discover_kova_tests: no kova/keelc found; pass --compiler", file=sys.stderr)
         return 2
+    started = time.monotonic()
     try:
         suites = discover(args.root, args.suites, filter_glob=args.filter)
         if not suites:
@@ -285,7 +285,7 @@ def command_run(args: argparse.Namespace) -> int:
                 parallel=args.parallel,
                 timeout=args.timeout,
             )
-        summary = summarize(results)
+        summary = summarize(results, time.monotonic() - started)
         if args.json:
             document = {"summary": summary, "results": results}
             print(json.dumps(document, sort_keys=True))
