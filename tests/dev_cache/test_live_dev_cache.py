@@ -64,6 +64,33 @@ class LiveDevCache(unittest.TestCase):
             self.assertEqual(sum(log.count(f"[wasm-cache] miss {package}") for log in logs), 1, logs)
             self.assertEqual(sum(log.count(f"[wasm-cache] hit {package}") for log in logs), 1, logs)
 
+    def test_canary_recomputes_and_replaces_a_misrouted_wasm_chunk(self):
+        app = self.work / "app"
+        shutil.copytree(ROOT / "tests/wasm/fixtures/layered", app)
+        output = self.work / "out"
+        cmd = ("build", str(app), "--release", "--target=wasm32-unknown-unknown",
+               "--wasm-chunks=layered", "-o", str(output))
+        self.invoke(*cmd)
+        imports = json.loads((output / "importmap.json").read_text())["imports"]
+        scores = next(output / name for key, name in imports.items() if key.startswith("keel:scores@"))
+        expected = scores.read_bytes()
+        root = self.work / "global"
+        actions = {}
+        for action in (root / "ac").glob("*/*"):
+            text = action.read_text()
+            row = text.splitlines()[2].split("\t")
+            if row[1] == "chunk.wasm":
+                digest = row[0]
+                actions[action] = (text, (root / "cas" / digest[:2] / digest).read_bytes())
+        target = next(path for path, (_, data) in actions.items() if data == expected)
+        other = next(text for text, data in actions.values() if data != expected)
+        target.write_text(other)
+
+        checked = self.invoke(*cmd, "--compiler-dev=canary", KEEL_DEBUG_FRONTEND="1", KOVA_DEV_CANARY_SAMPLE_BPS="10000")
+        self.assertIn("canary replaced mismatched WASM chunk scores", checked.stderr)
+        self.assertEqual(scores.read_bytes(), expected)
+        self.assertEqual(target.read_text(), actions[target][0])
+
     def test_cache_verify_enforces_wire_ratchet(self):
         lock = ROOT / "contracts/wire_ratchet.lock"
         candidate = self.work / "wire-candidate.lock"
