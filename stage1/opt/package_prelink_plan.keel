@@ -1,0 +1,176 @@
+//! Plan incremental ELF links using cached package-level ld -r objects.
+//! Inputs are ordered as they would be for a final link over loose objects.
+
+package stage1.opt.package_prelink_plan
+
+import stage1.build_dag.{build_digest_valid}
+import std.bytes.{Bytes}
+import std.collections.{HashSet, Vec}
+import std.crypto.{sha256_hex_bytes_buf}
+import std.fmt.{fmt_i64}
+import std.text.scan.{byte_at, byte_len, ends_with, starts_with}
+
+pub enum PrelinkError {
+    InvalidConfiguration,
+    InvalidPackage,
+    DuplicatePackage,
+    InvalidObjectPath,
+    InvalidObjectDigest,
+    InvalidTemporaryOutput,
+    OutOfMemory,
+}
+
+pub struct PrelinkObject {
+    pub path: String,
+    // Lowercase, 64-digit content digest of the complete relocatable object.
+    pub digest: String,
+}
+
+pub struct PrelinkPackage {
+    pub name: String,
+    pub objects: Vec[PrelinkObject],
+    // Keep packages under active development at loose object granularity.
+    pub active: bool,
+}
+
+pub struct PrelinkConfig {
+    pub target: String,
+    pub linker: String,
+    // Bind the linker binary and configuration, independently of its path.
+    pub linker_fingerprint: String,
+    pub cache_dir: String,
+}
+
+pub struct PackagePrelinkJob {
+    pub package_name: String,
+    pub key: String,
+    pub artifact_path: String,
+    pub objects: Vec[String],
+}
+
+impl PackagePrelinkJob {
+    // Use a unique temporary in the cache directory. After successful ld -r,
+    // the executor verifies the result and atomically publishes artifact_path.
+    // The caller owns the returned argv, which excludes the executable.
+    pub fn partial_link_args(self, temporary_output: String) -> Result[Vec[String], PrelinkError] {
+        if !field_valid(temporary_output) { return Err(PrelinkError.InvalidTemporaryOutput) }
+        let output = path_arg(temporary_output)
+        if output == self.artifact_path { return Err(PrelinkError.InvalidTemporaryOutput) }
+        let args = Vec[String].with_capacity(3 + self.objects.len())
+        args.push("-r")
+        args.push("-o")
+        args.push(output)
+        for path in self.objects { args.push(path) }
+        return Ok(args)
+    }
+}
+
+pub struct PackagePrelinkPlan {
+    pub linker: String,
+    pub jobs: Vec[PackagePrelinkJob],
+    // Includes reusable artifacts and outputs of jobs. Run jobs successfully
+    // before invoking the final link.
+    pub final_inputs: Vec[String],
+}
+
+impl PackagePrelinkPlan {
+    pub fn destroy(self) {
+        let PackagePrelinkPlan { linker: _, jobs, final_inputs } = self
+        for job in jobs { job.objects.destroy() }
+        jobs.destroy()
+        final_inputs.destroy()
+    }
+}
+
+fn field_valid(value: String) -> bool {
+    let size = byte_len(value)
+    if size == 0 { return false }
+    for i in 0..size {
+        if byte_at(value, i) == 0 { return false }
+    }
+    return true
+}
+
+// Keep relative paths that start with '-' or '@' literal in linker argv.
+fn path_arg(path: String) -> String {
+    if starts_with(path, "-") || starts_with(path, "@") { return "./" + path }
+    return path
+}
+
+fn digest_field(bytes: Bytes, value: String) -> Result[void, PrelinkError] {
+    bytes.append_str(fmt_i64(byte_len(value)) + ":") catch { return Err(PrelinkError.OutOfMemory) }
+    bytes.append_str(value) catch { return Err(PrelinkError.OutOfMemory) }
+    return Ok(void)
+}
+
+fn package_key(config: PrelinkConfig, pkg: PrelinkPackage) -> Result[String, PrelinkError] {
+    let bytes = Bytes.from_str("kova.package-prelink.v1") catch { return Err(PrelinkError.OutOfMemory) }
+    defer bytes.destroy()
+    try digest_field(bytes, config.target)
+    try digest_field(bytes, config.linker_fingerprint)
+    try digest_field(bytes, pkg.name)
+    // ld -r sees the ordered object stream. Paths can vary across worktrees.
+    for obj in pkg.objects { try digest_field(bytes, obj.digest) }
+    return Ok(sha256_hex_bytes_buf(bytes))
+}
+
+// cached_keys contains validated cache artifacts for this cache directory.
+// The planner never runs a linker or accesses the filesystem.
+pub fn plan_package_prelink(config: PrelinkConfig, first_inputs: Vec[String],
+    packages: Vec[PrelinkPackage], cached_keys: HashSet[String]) -> Result[PackagePrelinkPlan, PrelinkError] {
+    if !field_valid(config.target) || !field_valid(config.linker) ||
+        !field_valid(config.linker_fingerprint) || !field_valid(config.cache_dir) {
+        return Err(PrelinkError.InvalidConfiguration)
+    }
+
+    let plan = PackagePrelinkPlan {
+        linker: config.linker, jobs: Vec[PackagePrelinkJob].new(), final_inputs: Vec[String].new(),
+    }
+    fill_plan(plan, config, first_inputs, packages, cached_keys) catch error {
+        plan.destroy()
+        return Err(error)
+    }
+    return Ok(plan)
+}
+
+fn fill_plan(plan: PackagePrelinkPlan, config: PrelinkConfig, first_inputs: Vec[String],
+    packages: Vec[PrelinkPackage], cached_keys: HashSet[String]) -> Result[void, PrelinkError] {
+    let package_names = HashSet[String].with_capacity(packages.len())
+    defer package_names.destroy()
+    let folder = if ends_with(config.cache_dir, "/") {
+        config.cache_dir
+    } else {
+        config.cache_dir + "/"
+    }
+
+    for path in first_inputs {
+        if !field_valid(path) { return Err(PrelinkError.InvalidObjectPath) }
+        plan.final_inputs.push(path_arg(path))
+    }
+
+    for pkg in packages {
+        if !field_valid(pkg.name) { return Err(PrelinkError.InvalidPackage) }
+        if !package_names.insert(pkg.name) { return Err(PrelinkError.DuplicatePackage) }
+        for obj in pkg.objects {
+            if !field_valid(obj.path) { return Err(PrelinkError.InvalidObjectPath) }
+            if !build_digest_valid(obj.digest) { return Err(PrelinkError.InvalidObjectDigest) }
+        }
+
+        if pkg.active || pkg.objects.len() < 2 {
+            for obj in pkg.objects { plan.final_inputs.push(path_arg(obj.path)) }
+            continue
+        }
+
+        let key = try package_key(config, pkg)
+        let artifact_path = path_arg(folder + key + ".ro")
+        if !cached_keys.contains(key) {
+            let objects = Vec[String].with_capacity(pkg.objects.len())
+            for obj in pkg.objects { objects.push(path_arg(obj.path)) }
+            plan.jobs.push(PackagePrelinkJob {
+                package_name: pkg.name, key: key, artifact_path: artifact_path, objects: objects,
+            })
+        }
+        plan.final_inputs.push(artifact_path)
+    }
+    return Ok(void)
+}

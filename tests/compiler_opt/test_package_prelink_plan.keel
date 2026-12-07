@@ -1,0 +1,202 @@
+package compiler_opt_package_prelink_tests
+
+import stage1.opt.package_prelink_plan.{
+    PrelinkConfig, PrelinkError, PrelinkObject, PrelinkPackage, plan_package_prelink,
+}
+import std.collections.{HashSet, Vec}
+import std.crypto.{sha256_hex}
+import std.fmt.{fmt_i64}
+import std.text.{ends_with}
+
+fn linker_config(target: String, fingerprint: String, executable: String, cache_dir: String) -> PrelinkConfig {
+    return PrelinkConfig { target: target, linker_fingerprint: fingerprint, linker: executable, cache_dir: cache_dir }
+}
+
+fn config() -> PrelinkConfig {
+    return linker_config("x86_64-unknown-linux-gnu", "gold-elf-v1", "ld.gold", "cache")
+}
+
+fn free_packages(packages: Vec[PrelinkPackage]) {
+    for pkg in packages { pkg.objects.destroy() }
+    packages.destroy()
+}
+
+@test("N-09 plans 48 ordered link inputs for 512 functions, with 15 reusable package objects")
+fn prelink_scaling() {
+    let roots = Vec[String].new()
+    defer roots.destroy()
+    roots.push("main.o")
+    let packages = Vec[PrelinkPackage].new()
+    defer free_packages(packages)
+    for pkg in 0..16 {
+        let name = "pkg_" + fmt_i64(pkg)
+        let objects = Vec[PrelinkObject].new()
+        for function in 0..32 {
+            let stem = name + "_fn_" + fmt_i64(function)
+            objects.push(PrelinkObject { path: stem + ".o", digest: sha256_hex(stem) })
+        }
+        packages.push(PrelinkPackage { name: name, objects: objects, active: pkg == 0 })
+    }
+    let cached = HashSet[String].create()
+    defer cached.destroy()
+
+    let cold = plan_package_prelink(config(), roots, packages, cached) catch { assert_msg(false, "plan cold link"); return }
+    defer cold.destroy()
+    assert_eq(cold.linker, "ld.gold")
+    assert_eq(cold.final_inputs.len(), 48)
+    assert_eq(cold.jobs.len(), 15)
+    assert_eq(cold.final_inputs.index_get(0), "main.o")
+    assert_eq(cold.final_inputs.index_get(1), "pkg_0_fn_0.o")
+    assert_eq(cold.final_inputs.index_get(32), "pkg_0_fn_31.o")
+    for i in 0..cold.jobs.len() {
+        let job = cold.jobs.index_get(i)
+        let name = "pkg_" + fmt_i64(i + 1)
+        assert_eq(job.package_name, name)
+        assert_eq(job.objects.len(), 32)
+        assert_eq(job.objects.index_get(0), name + "_fn_0.o")
+        assert_eq(job.objects.index_get(31), name + "_fn_31.o")
+        assert_eq(job.artifact_path, "cache/" + job.key + ".ro")
+        assert_eq(cold.final_inputs.index_get(33 + i), job.artifact_path)
+        assert_msg(cached.insert(job.key), "one artifact key per package")
+    }
+
+    let active = packages.index_get(0)
+    assert_msg(active.objects.set(0, PrelinkObject { path: "edited.o", digest: sha256_hex("edited") }), "replace first object")
+    let warm = plan_package_prelink(config(), roots, packages, cached) catch { assert_msg(false, "plan warm link"); return }
+    defer warm.destroy()
+    assert_eq(warm.jobs.len(), 0)
+    assert_eq(warm.final_inputs.len(), 48)
+    assert_eq(warm.final_inputs.index_get(1), "edited.o")
+    for i in 2..48 {
+        assert_eq(warm.final_inputs.index_get(i), cold.final_inputs.index_get(i))
+    }
+}
+
+@test("Prelink keys follow ordered content, target and toolchain while ignoring worktree paths")
+fn prelink_cache_identity() {
+    let roots = Vec[String].new()
+    defer roots.destroy()
+    let objects = Vec[PrelinkObject].new()
+    defer objects.destroy()
+    let left = PrelinkObject { path: "left.o", digest: sha256_hex("left") }
+    let right = PrelinkObject { path: "right.o", digest: sha256_hex("right") }
+    objects.push(left)
+    objects.push(right)
+    let packages = Vec[PrelinkPackage].new()
+    defer packages.destroy()
+    packages.push(PrelinkPackage { name: "pkg", objects: objects, active: false })
+    let cached = HashSet[String].create()
+    defer cached.destroy()
+    let cold = plan_package_prelink(config(), roots, packages, cached) catch { assert(false); return }
+    defer cold.destroy()
+    let key = cold.jobs.index_get(0).key
+    assert_msg(cached.insert(key), "record the cached artifact")
+
+    assert_msg(objects.set(0, PrelinkObject { path: "another-worktree/left.o", digest: left.digest }), "move object")
+    let moved_config = linker_config(config().target, config().linker_fingerprint, "/usr/bin/ld.gold", "another-cache/")
+    let moved = plan_package_prelink(moved_config, roots, packages, cached) catch { assert(false); return }
+    defer moved.destroy()
+    assert_eq(moved.jobs.len(), 0)
+    assert_eq(moved.final_inputs.index_get(0), "another-cache/" + key + ".ro")
+
+    let target = linker_config("aarch64-unknown-linux-gnu", config().linker_fingerprint, "ld.gold", "cache")
+    let retargeted = plan_package_prelink(target, roots, packages, cached) catch { assert(false); return }
+    defer retargeted.destroy()
+    assert_eq(retargeted.jobs.len(), 1)
+    assert_msg(retargeted.jobs.index_get(0).key != key, "target must invalidate cache")
+
+    let toolchain = linker_config(config().target, "gold-elf-v2", "ld.gold", "cache")
+    let relinked = plan_package_prelink(toolchain, roots, packages, cached) catch { assert(false); return }
+    defer relinked.destroy()
+    assert_eq(relinked.jobs.len(), 1)
+    assert_msg(relinked.jobs.index_get(0).key != key, "linker fingerprint must invalidate cache")
+
+    assert_msg(objects.set(1, PrelinkObject { path: right.path, digest: sha256_hex("new right") }), "replace object contents")
+    let changed = plan_package_prelink(config(), roots, packages, cached) catch { assert(false); return }
+    defer changed.destroy()
+    assert_eq(changed.jobs.len(), 1)
+    assert_msg(changed.jobs.index_get(0).key != key, "object bytes must invalidate cache")
+
+    objects.clear()
+    objects.push(right)
+    objects.push(left)
+    let reordered = plan_package_prelink(config(), roots, packages, cached) catch { assert(false); return }
+    defer reordered.destroy()
+    assert_eq(reordered.jobs.len(), 1)
+    assert_msg(reordered.jobs.index_get(0).key != key, "link order must invalidate cache")
+}
+
+@test("Prelink passes literal argv paths and keeps empty and single-object packages loose")
+fn prelink_argv() {
+    let roots = Vec[String].new()
+    defer roots.destroy()
+    roots.push("@main.o")
+    let packages = Vec[PrelinkPackage].new()
+    defer free_packages(packages)
+    let singleton = Vec[PrelinkObject].new()
+    singleton.push(PrelinkObject { path: "-relative.o", digest: sha256_hex("single") })
+    packages.push(PrelinkPackage { name: "one", objects: singleton, active: false })
+    packages.push(PrelinkPackage { name: "empty", objects: Vec[PrelinkObject].new(), active: false })
+    let group = Vec[PrelinkObject].new()
+    group.push(PrelinkObject { path: "has spaces.o", digest: sha256_hex("left") })
+    group.push(PrelinkObject { path: "@other.o", digest: sha256_hex("right") })
+    packages.push(PrelinkPackage { name: "group", objects: group, active: false })
+    let cached = HashSet[String].create()
+    defer cached.destroy()
+    let plan = plan_package_prelink(config(), roots, packages, cached) catch { assert(false); return }
+    defer plan.destroy()
+    assert_eq(plan.final_inputs.len(), 3)
+    assert_eq(plan.final_inputs.index_get(0), "./@main.o")
+    assert_eq(plan.final_inputs.index_get(1), "./-relative.o")
+    assert_msg(ends_with(plan.final_inputs.index_get(2), ".ro"), "last input is package object")
+    let job = plan.jobs.index_get(0)
+    let args = job.partial_link_args("cache/unique temporary.ro") catch { assert(false); return }
+    defer args.destroy()
+    assert_eq(args.len(), 5)
+    assert_eq(args.index_get(0), "-r")
+    assert_eq(args.index_get(1), "-o")
+    assert_eq(args.index_get(2), "cache/unique temporary.ro")
+    assert_eq(args.index_get(3), "has spaces.o")
+    assert_eq(args.index_get(4), "./@other.o")
+    let invalid = job.partial_link_args(job.artifact_path) catch error {
+        assert_eq(error, PrelinkError.InvalidTemporaryOutput)
+        return
+    }
+    invalid.destroy()
+    assert_msg(false, "job must publish from temporary output")
+}
+
+fn rejected_plan(cfg: PrelinkConfig, roots: Vec[String], packages: Vec[PrelinkPackage],
+    cached: HashSet[String], expected: PrelinkError) {
+    let plan = plan_package_prelink(cfg, roots, packages, cached) catch error {
+        assert_eq(error, expected)
+        return
+    }
+    plan.destroy()
+    assert_msg(false, "accepted invalid planning input")
+}
+
+@test("Prelink rejects invalid object metadata, paths and duplicate package identities")
+fn rejection_cases() {
+    let roots = Vec[String].new()
+    defer roots.destroy()
+    let objects = Vec[PrelinkObject].new()
+    defer objects.destroy()
+    let packages = Vec[PrelinkPackage].new()
+    defer packages.destroy()
+    let cached = HashSet[String].create()
+    defer cached.destroy()
+    let pkg = PrelinkPackage { name: "pkg", objects: objects, active: false }
+    packages.push(pkg)
+    rejected_plan(linker_config("", "id", "ld.gold", "cache"), roots, packages, cached,
+        PrelinkError.InvalidConfiguration)
+
+    objects.push(PrelinkObject { path: "bad.o", digest: "not-a-content-digest" })
+    rejected_plan(config(), roots, packages, cached, PrelinkError.InvalidObjectDigest)
+    objects.clear()
+    objects.push(PrelinkObject { path: "", digest: sha256_hex("object") })
+    rejected_plan(config(), roots, packages, cached, PrelinkError.InvalidObjectPath)
+    objects.clear()
+    packages.push(pkg)
+    rejected_plan(config(), roots, packages, cached, PrelinkError.DuplicatePackage)
+}
