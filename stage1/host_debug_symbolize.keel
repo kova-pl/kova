@@ -1,0 +1,487 @@
+//! Crash packet decoding, native symbolization, and report rendering.
+package keelc_stage1
+
+import host_debug_format
+import host_debug_dwarf
+import runtime_abi
+import host_platform
+import build_cas
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.text.{byte_at, byte_len, byte_slice, ends_with, find_byte_offset, starts_with}
+
+fn hdd_read_object(path: String) -> Result[HddObject, String] {
+    let fs = BuildCacheFs.open(path_dirname(path)) catch { return Err(HDD_INVALID_OBJECT) }
+    defer fs.destroy()
+    // Reserve a sentinel byte in the shared reader's limit arithmetic.
+    let bytes = fs.read_bytes(path_basename(path), 9223372036854775806) catch { return Err(HDD_INVALID_OBJECT) }
+    let sections = Vec[HddSection].new()
+    let symbols = Vec[HddSymbolTable].new()
+    let magic = hdd_load(bytes, 0, 4, false)
+    let parsed: Result[HddObject, String] = if magic == 0x464c457f { hdd_elf(bytes, sections, symbols) }
+        else if magic == 0xfeedface || magic == 0xfeedfacf || magic == 0xcefaedfe || magic == 0xcffaedfe {
+            hdd_macho(bytes, magic, sections, symbols)
+        } else { Err(HDD_INVALID_OBJECT) }
+    let image = parsed catch error {
+        sections.destroy()
+        symbols.destroy()
+        bytes.destroy()
+        return Err(error)
+    }
+    return Ok(image)
+}
+
+pub fn hdd_executable_build_id(path: String) -> String {
+    let real = hdd_regular_path(path)
+    if real == "" { return "" }
+    let image = hdd_read_object(real) catch { return "" }
+    defer hdd_destroy_object(image)
+    return image.build_id
+}
+
+fn hdd_native_symbol(image: HddObject, target: u64) -> String {
+    let bytes = image.bytes
+    let wide = image.address_size == 8
+    let big = image.big_endian
+    let mut best = ""
+    let mut best_address: u64 = 0
+    for table in image.symbols {
+        let mut at = table.entries.start
+        while at <= table.entries.end - table.stride {
+            let entry = at
+            at += table.stride
+            let kind = hdd_byte(bytes, entry + (if table.macho || wide { 4 } else { 12 }))
+            let value_at = entry + (if table.macho || wide { 8 } else { 4 })
+            let value = hdd_load(bytes, value_at, image.address_size, big)
+            if value > target || value < best_address || value == 0 { continue }
+            if table.macho {
+                if (kind & 0xee) != 0x0e { continue } // N_SECT without N_STAB
+            } else {
+                let section = hdd_load(bytes, entry + (if wide { 6 } else { 14 }), 2, big)
+                let size = hdd_load(bytes, entry + (if wide { 16 } else { 8 }), image.address_size, big)
+                if (kind & 15) != 2 || section == 0 || (size != 0 && target - value >= size) { continue }
+            }
+            let name_at = builtin.lossy_to[i64](hdd_load(bytes, entry, 4, big))
+            let mut name = hdd_cstr(bytes, table.strings.start + name_at, table.strings.end)
+            if table.macho && starts_with(name, "_") { name = byte_slice(name, 1, byte_len(name)) }
+            if name != "" { best = name; best_address = value }
+        }
+    }
+    return best
+}
+
+pub struct HddInlineFrame { function_name: String, file: String, line: u64, column: u64, }
+
+fn hdd_inline_frame(name: String, location: HddLineLocation) -> HddInlineFrame {
+    return HddInlineFrame { function_name: name, file: location.file, line: location.line, column: location.column }
+}
+
+fn hdd_unit_frames(image: HddObject, reader: HddReader, info: HddSection, header: HddUnit,
+    target: u64, chain: Vec[HddInlineFrame]) -> Result[bool, String] {
+    let dies = Vec[HddDie].new()
+    let matches = Vec[bool].new()
+    let files = Vec[String].new()
+    defer {
+        dies.destroy()
+        matches.destroy()
+        files.destroy()
+    }
+    let unit = try hdd_read_dies(image, reader, info, header, dies)
+    let mut index = -1
+    for i in 0..dies.len() {
+        let die = dies.index_get(i)
+        let active = (die.parent < 0 || matches.index_get(die.parent)) && (try hdd_die_contains(image, unit, die, target))
+        matches.push(active)
+        if active { index = i }
+    }
+    let mut location = try hdd_line_table(image, unit, files, target)
+    if index < 0 {
+        if location.file != "" {
+            chain.push(hdd_inline_frame(hdd_native_symbol(image, target), location))
+            return Ok(true)
+        }
+        return Ok(false)
+    }
+    while index >= 0 {
+        let die = dies.index_get(index)
+        let mut name = try hdd_die_name(image, unit, dies, index)
+        if name == "" && die.parent < 0 { name = hdd_native_symbol(image, target) }
+        if name != "" || location.file != "" { chain.push(hdd_inline_frame(name, location)) }
+        location = if die.call_file.code == 0 { HddLineLocation {} }
+            else { hdd_location(files, die.call_file.number, die.call_line, die.call_column) }
+        index = die.parent
+    }
+    return Ok(true)
+}
+
+fn hdd_prepare_dwarf(image: HddObject) -> Result[void, String] {
+    let sections = image.sections
+    let bytes = image.bytes
+    for i in 0..sections.len() {
+        let entry = sections.index_get(i)
+        if entry.compression == 0 { continue }
+        // Only materialize sections that feed the address and line readers.
+        if entry.name != ".debug_info" && entry.name != ".debug_abbrev" && entry.name != ".debug_str" &&
+            entry.name != ".debug_str_offsets" && entry.name != ".debug_line" && entry.name != ".debug_line_str" &&
+            entry.name != ".debug_ranges" && entry.name != ".debug_rnglists" && entry.name != ".debug_addr" { continue }
+        if entry.compression != 1 || entry.raw_size > 536870912 { return Err(HDD_INVALID_DWARF) }
+        let expanded = try hdd_inflate_zlib(bytes, entry.start, entry.end, builtin.lossy_to[i64](entry.raw_size))
+        defer expanded.destroy()
+        if builtin.lossy_to[u64](expanded.len()) != entry.raw_size { return Err(HDD_INVALID_DWARF) }
+        let start = bytes.len()
+        bytes.append_bytes(expanded) catch { return Err(HDD_INVALID_DWARF) }
+        sections.set(i, HddSection { name: entry.name, start: start, end: bytes.len() })
+    }
+    return Ok(void)
+}
+
+fn hdd_symbolize(image: HddObject, address: u64, chain: Vec[HddInlineFrame]) -> Result[void, String] {
+    if image.sections.is_empty() { return Err("debug_info_missing") }
+    try hdd_prepare_dwarf(image)
+    if let Some(info) = hdd_find_section(image, ".debug_info") {
+        let reader = hdd_reader(image, info.start, info.end)
+        defer reader.position.destroy()
+        while reader.position.index_get(0) < reader.end {
+            let start = reader.position.index_get(0) - info.start
+            let contribution = try hdd_contribution(reader)
+            let unit_reader = hdd_reader(image, reader.position.index_get(0), contribution.end)
+            defer unit_reader.position.destroy()
+            reader.position.set(0, contribution.end)
+            let Some(unit) = (try hdd_read_unit(unit_reader, start, contribution.offset_size)) else { continue }
+            if try hdd_unit_frames(image, unit_reader, info, unit, address, chain) { return Ok(void) }
+        }
+    }
+    let name = hdd_native_symbol(image, address)
+    if name != "" { chain.push(hdd_inline_frame(name, HddLineLocation {})) }
+    return Ok(void)
+}
+
+// Resolve a link-time PC in a single native object. The caller owns the
+// returned vector. A frame with an empty file has no source location.
+pub fn hdd_symbolize_address(path: String, address: u64) -> Result[Vec[HddInlineFrame], String] {
+    let real = hdd_regular_path(path)
+    if real == "" { return Err("symbol_file_missing") }
+    let image = try hdd_read_object(real)
+    defer hdd_destroy_object(image)
+    let chain = Vec[HddInlineFrame].new()
+    hdd_symbolize(image, address, chain) catch error {
+        chain.destroy()
+        return Err(error)
+    }
+    return Ok(chain)
+}
+
+// rt_debug.h wire formats, including the four-byte CRC trailer.
+const HDD_CRASH_MAGIC: u64 = 0x4c45454b
+const HDD_TRAP_MAGIC: u64 = 0x50415254
+const HDD_V1_SIZE = 636
+const HDD_V2_SIZE = 4740
+const HDD_TRAP_SIZE = 4772
+const HDD_IMAGE_START = 376
+const HDD_IMAGE_SIZE = 224
+const HDD_V2_FRAME_START = 3960
+const HDD_MODULE_BASE = 4728
+
+struct HddImageRecord {
+    id: u64,
+    main: bool,
+    base: u64,
+    size: u64,
+    slide: u64,
+    name: String,
+    build_id: String,
+}
+
+struct HddSymbolLookup { reason: String = "", object: Option[HddObject] = None, }
+
+fn hdd_read_image(wire: Bytes, index: i64) -> HddImageRecord {
+    let start = HDD_IMAGE_START + index * HDD_IMAGE_SIZE
+    return HddImageRecord {
+        id: hdd_load(wire, start, 4, false),
+        main: (hdd_load(wire, start + 4, 4, false) & 1) != 0,
+        base: hdd_load(wire, start + 8, 8, false),
+        size: hdd_load(wire, start + 16, 8, false),
+        slide: hdd_load(wire, start + 24, 8, false),
+        name: hdd_cstr(wire, start + 32, start + 159),
+        build_id: hdd_cstr(wire, start + 160, start + 223),
+    }
+}
+
+fn hdd_dsym_file(bundle: String, name: String) -> String {
+    return path_join(path_join(bundle, "Contents/Resources/DWARF"), name)
+}
+
+fn hdd_symbol_candidates(store: String, module: String, id: String, paths: Vec[String]) {
+    if store == "" { return }
+    let directory = unsafe { keel_rt_host_dir_open(store) }
+    if directory == 0 {
+        paths.push(store)
+        return
+    }
+    unsafe { keel_rt_host_dir_close(directory) }
+    let mut end = byte_len(store)
+    while end > 1 && (byte_at(store, end - 1) == 47 || (host_os() == "windows" && byte_at(store, end - 1) == 92)) {
+        end -= 1
+    }
+    let bundle = byte_slice(store, 0, end)
+    let name = path_basename(bundle)
+    if byte_len(name) > 5 && ends_with(name, ".dSYM") {
+        paths.push(hdd_dsym_file(bundle, byte_slice(name, 0, byte_len(name) - 5)))
+        return
+    }
+    if byte_len(id) > 2 {
+        paths.push(path_join(store, ".build-id/" + byte_slice(id, 0, 2) + "/" + byte_slice(id, 2, byte_len(id)) + ".debug"))
+    }
+    if module != "" && module != "." && module != ".." && (find_byte_offset(module, ":", 0)).is_none() {
+        paths.push(hdd_dsym_file(path_join(store, module + ".dSYM"), module))
+        paths.push(path_join(store, module + ".debug"))
+        paths.push(path_join(store, module))
+    }
+}
+
+fn hdd_symbol_image(store: String, image: HddImageRecord) -> HddSymbolLookup {
+    if image.build_id == "" { return HddSymbolLookup { reason: "build_id_missing" } }
+    let id = hdd_normalized_id(image.build_id)
+    if id == "" { return HddSymbolLookup { reason: "invalid_build_id" } }
+    let paths = Vec[String].new()
+    defer paths.destroy()
+    hdd_symbol_candidates(store, path_basename(image.name), id, paths)
+    let mut reason = "symbol_file_missing"
+    for path in paths {
+        let real = hdd_regular_path(path)
+        if real == "" { continue }
+        let object = hdd_read_object(real) catch {
+            if reason == "symbol_file_missing" { reason = HDD_INVALID_OBJECT }
+            continue
+        }
+        if object.build_id != id {
+            if reason != "debug_info_missing" { reason = "build_id_mismatch" }
+        } else if object.sections.is_empty() {
+            reason = "debug_info_missing"
+        } else {
+            return HddSymbolLookup { object: Some(object) }
+        }
+        hdd_destroy_object(object)
+    }
+    return HddSymbolLookup { reason: reason }
+}
+
+fn hdd_crc32(wire: Bytes, end: i64) -> u64 {
+    let mut crc: u64 = 0xffffffff
+    for i in 0..end {
+        crc ^= builtin.to[u64](wire.at(i) ?? 0)
+        for bit in 0..8 {
+            let mask: u64 = if (crc & 1) != 0 { 0xedb88320 } else { 0 }
+            crc = (crc >> 1) ^ mask
+        }
+    }
+    return crc ^ 0xffffffff
+}
+
+fn hdd_read_packet(path: String) -> Result[Bytes, String] {
+    let real = hdd_regular_path(path)
+    if real == "" { return Err("packet_unreadable") }
+    let fs = BuildCacheFs.open(path_dirname(real)) catch { return Err("packet_unreadable") }
+    defer fs.destroy()
+    let filename = path_basename(real)
+    let count = Bytes.with_capacity(sizeof[usize]()) catch { return Err("packet_unreadable") }
+    defer count.destroy()
+    let length = unsafe { builtin.ptr_cast[*mut usize](count.as_mut_ptr()) }
+    let wire = Bytes.with_capacity(HDD_PACKET_LIMIT) catch { return Err("packet_unreadable") }
+    let status = unsafe { keel_osfs_read_at_bytes(fs.handle, filename, builtin.lossy_to[usize](filename.len),
+        0, wire.as_mut_ptr(), builtin.lossy_to[usize](HDD_PACKET_LIMIT), length) }
+    if status != 0 {
+        wire.destroy()
+        return Err("packet_unreadable")
+    }
+    wire.set_len(builtin.lossy_to[i64](unsafe { *length }))
+    return Ok(wire)
+}
+
+fn hdd_crash_error(kind: String, reason: String) -> String {
+    return "{\"build_id\":\"\",\"coverage\":{\"dropped\":0,\"missing\":[{\"reason\":\"" + reason +
+        "\"}],\"window\":null},\"data\":{},\"frames\":[],\"packet_kind\":\"" + kind +
+        "\",\"reason\":\"" + reason + "\",\"schema_version\":1,\"status\":\"unavailable\"}"
+}
+
+fn hdd_nullable_quote(out: i64, text: String, present: bool) {
+    if present { hdd_push_quoted(out, text, HddQuoteStyle.Crash) }
+    else { buf_push_str(out, "null") }
+}
+
+fn hdd_frame_chain(out: i64, chain: Vec[HddInlineFrame]) {
+    for i in 0..chain.len() {
+        if i != 0 { buf_push_byte(out, 44) }
+        let frame = chain.index_get(i)
+        let line = frame.line
+        let column = frame.column
+        buf_push_str(out, "{" + f"\"column\":{column},\"file\":")
+        hdd_nullable_quote(out, frame.file, frame.file != "")
+        buf_push_str(out, ",\"function\":")
+        hdd_nullable_quote(out, frame.function_name, frame.function_name != "")
+        buf_push_str(out, f",\"line\":{line}" + "}")
+    }
+}
+
+fn hdd_resolve_frame(symbol: HddSymbolLookup, address: u64, chain: Vec[HddInlineFrame]) -> String {
+    let Some(object) = symbol.object else { return symbol.reason }
+    hdd_symbolize(object, address, chain) catch error {
+        chain.clear()
+        return error
+    }
+    for frame in chain {
+        if frame.file != "" && frame.line != 0 { return "" }
+    }
+    return "source_location_missing"
+}
+
+fn hdd_decode_frames(wire: Bytes, legacy: bool, images: Vec[HddImageRecord], store: String, kind: String,
+    frames: i64, missing: i64) -> bool {
+    let cache = Vec[HddSymbolLookup].new()
+    defer {
+        for cached in cache {
+            if let Some(object) = cached.object { hdd_destroy_object(object) }
+        }
+        cache.destroy()
+    }
+    for image in images { cache.push(HddSymbolLookup {}) }
+    let count = builtin.lossy_to[i64](hdd_load(wire, 36, 4, false))
+    if count == 0 {
+        buf_push_str(missing, "{\"reason\":\"pc_unavailable\"}")
+        return true
+    }
+    let interrupted = !legacy && hdd_load(wire, 0, 4, false) == HDD_CRASH_MAGIC &&
+        (kind == "SIGSEGV" || kind == "SIGBUS" || kind == "SIGILL" || kind == "SIGABRT")
+    let mut incomplete = false
+    let chain = Vec[HddInlineFrame].new()
+    defer chain.destroy()
+    for i in 0..count {
+        chain.clear()
+        let start = if legacy { 368 + i * 8 } else { HDD_V2_FRAME_START + i * 24 }
+        let pc = hdd_load(wire, start, 8, false)
+        let relative: u64 = if legacy { 0 } else { hdd_load(wire, start + 8, 8, false) }
+        let id: u64 = if legacy { 0 } else { hdd_load(wire, start + 16, 4, false) }
+        let mut index = -1
+        if id != 0 {
+            for candidate in 0..images.len() {
+                if images.index_get(candidate).id == id { index = candidate; break }
+            }
+        }
+        let mut module = ""
+        let mut reason = if legacy { "build_id_missing" } else { "image_unavailable" }
+        if index >= 0 {
+            let image = images.index_get(index)
+            module = path_basename(image.name)
+            if pc < image.base || image.base < image.slide || relative != pc - image.base ||
+                (image.size != 0 && relative >= image.size) {
+                reason = "invalid_relative_address"
+            } else {
+                let mut symbol = cache.index_get(index)
+                if symbol.reason == "" && symbol.object.is_none() {
+                    symbol = hdd_symbol_image(store, image)
+                    cache.set(index, symbol)
+                }
+                let bias: u64 = if !interrupted && relative > 0 { 1 } else { 0 }
+                reason = hdd_resolve_frame(symbol, pc - image.slide - bias, chain)
+            }
+        }
+        if reason != "" {
+            if incomplete { buf_push_byte(missing, 44) }
+            buf_push_str(missing, "{" + f"\"frame_index\":{i},\"image_id\":{id},\"reason\":\"{reason}\"" + "}")
+            incomplete = true
+        }
+        if i != 0 { buf_push_byte(frames, 44) }
+        buf_push_str(frames, "{" + f"\"image_id\":{id},\"inline_chain\":[")
+        hdd_frame_chain(frames, chain)
+        buf_push_str(frames, "],\"module\":")
+        hdd_nullable_quote(frames, module, index >= 0)
+        buf_push_str(frames, f",\"pc\":{pc},\"rel_addr\":")
+        buf_push_str(frames, if legacy { "null" } else { f"{relative}" })
+        buf_push_byte(frames, 125)
+    }
+    return incomplete
+}
+
+fn hdd_trap_summary(out: i64, wire: Bytes, kind: String, message: String) {
+    let trap = hdd_load(wire, 4736, 4, false)
+    let lock = if hdd_load(wire, 4740, 4, false) != 0 { "true" } else { "false" }
+    let cleanup_depth = hdd_load(wire, 4744, 4, false)
+    let cleanup_top_kind = hdd_load(wire, 4748, 4, false)
+    let async_site_id = hdd_load(wire, 4752, 8, false)
+    let flight_seq = hdd_load(wire, 4760, 8, false)
+    buf_push_str(out, ",\"trap_summary\":{" + f"\"async_site_id\":{async_site_id},\"cleanup_depth\":{cleanup_depth},")
+    buf_push_str(out, f"\"cleanup_top_kind\":{cleanup_top_kind},\"flight_seq\":{flight_seq},\"holding_shared_lock\":{lock},\"kind\":")
+    hdd_push_quoted(out, kind, HddQuoteStyle.Crash)
+    buf_push_str(out, ",\"message\":")
+    hdd_push_quoted(out, message, HddQuoteStyle.Crash)
+    buf_push_str(out, f",\"trap_kind\":{trap}" + "}")
+}
+
+fn hdd_crash_report(wire: Bytes, packet_kind: String, legacy: bool, trap: bool, images: Vec[HddImageRecord], store: String) -> String {
+    let frames = buf_new()
+    let missing = buf_new()
+    let kind = hdd_cstr(wire, 48, 111)
+    let message = hdd_cstr(wire, 112, 367)
+    let incomplete = hdd_decode_frames(wire, legacy, images, store, kind, frames, missing)
+    let mut id = ""
+    for image in images {
+        if image.main { id = image.build_id; break }
+    }
+    let timestamp = hdd_load(wire, 40, 8, false)
+    let domain = hdd_load(wire, 8, 8, false)
+    let task = hdd_load(wire, 16, 8, false)
+    let thread = hdd_load(wire, 24, 8, false)
+    let carrier = hdd_load(wire, 32, 4, false)
+    let base = hdd_load(wire, if legacy { 624 } else { HDD_MODULE_BASE }, 8, false)
+    let status = if incomplete { "partial" } else { "ok" }
+    let out = buf_new()
+    buf_push_str(out, "{\"build_id\":")
+    hdd_push_quoted(out, id, HddQuoteStyle.Crash)
+    buf_push_str(out, ",\"coverage\":{\"dropped\":0,\"missing\":[" + build_buf_as_str(missing) + "],\"window\":")
+    if timestamp == 0 { buf_push_str(out, "null") }
+    else { buf_push_str(out, "{" + f"\"end_mono_ns\":{timestamp},\"start_mono_ns\":{timestamp}" + "}") }
+    buf_push_str(out, "},\"data\":{" + f"\"carrier_kind\":{carrier},\"domain_id\":{domain},\"kind\":")
+    hdd_push_quoted(out, kind, HddQuoteStyle.Crash)
+    buf_push_str(out, ",\"message\":")
+    hdd_push_quoted(out, message, HddQuoteStyle.Crash)
+    buf_push_str(out, f",\"module_base\":{base},\"task_id\":{task},\"thread_id\":{thread}" + "},\"frames\":[")
+    buf_push_str(out, build_buf_as_str(frames) + f"],\"packet_kind\":\"{packet_kind}\",\"schema_version\":1,\"status\":\"{status}\"")
+    if trap { hdd_trap_summary(out, wire, kind, message) }
+    buf_push_byte(out, 125)
+    return build_buf_as_str(out)
+}
+
+// Borrows the packet bytes. The report is a complete JSON object without a
+// final newline, including when the packet is unavailable or incomplete.
+pub fn hdd_decode_crash_bytes(wire: Bytes, symbols: String) -> String {
+    let size = wire.len()
+    if size < 4 { return hdd_crash_error("unknown", "truncated_packet") }
+    let magic = hdd_load(wire, 0, 4, false)
+    if magic != HDD_CRASH_MAGIC && magic != HDD_TRAP_MAGIC { return hdd_crash_error("unknown", "unknown_magic") }
+    if size < 8 { return hdd_crash_error("unknown", "truncated_packet") }
+    let version = hdd_load(wire, 4, 4, false)
+    let legacy = magic == HDD_CRASH_MAGIC && version == 1
+    let trap = magic == HDD_TRAP_MAGIC && version == 1
+    let current = magic == HDD_CRASH_MAGIC && version == 2
+    if !legacy && !trap && !current { return hdd_crash_error("unknown", "unsupported_version") }
+    let kind = if legacy { "crash_v1" } else if trap { "fatal_trap_v1" } else { "crash_v2" }
+    let expected = if legacy { HDD_V1_SIZE } else if trap { HDD_TRAP_SIZE } else { HDD_V2_SIZE }
+    if size < expected { return hdd_crash_error(kind, "truncated_packet") }
+    if size > expected { return hdd_crash_error(kind, "unexpected_packet_size") }
+    if hdd_crc32(wire, size - 4) != hdd_load(wire, size - 4, 4, false) { return hdd_crash_error(kind, "bad_crc32") }
+    let count: u64 = if legacy { 0 } else { hdd_load(wire, 368, 4, false) }
+    if count > 16 || hdd_load(wire, 32, 4, false) > 1 || hdd_load(wire, 36, 4, false) > 32 ||
+        (trap && (hdd_load(wire, 4740, 4, false) > 1 || hdd_load(wire, 4744, 4, false) > 1024)) {
+        return hdd_crash_error(kind, "invalid_packet")
+    }
+    let images = Vec[HddImageRecord].new()
+    defer images.destroy()
+    for i in 0..builtin.lossy_to[i64](count) { images.push(hdd_read_image(wire, i)) }
+    return hdd_crash_report(wire, kind, legacy, trap, images, symbols)
+}
+
+pub fn hdd_decode_crash_packet_json(packet: String, symbols: String) -> String {
+    let wire = hdd_read_packet(packet) catch { return hdd_crash_error("unknown", "packet_unreadable") }
+    defer wire.destroy()
+    return hdd_decode_crash_bytes(wire, symbols)
+}

@@ -1,0 +1,516 @@
+//! Host debug formatting, diagnostics, Wasm snapshots, and C-header interop.
+package keelc_stage1
+
+import runtime_abi
+import host_platform
+import driver_c_bindgen
+import build_cas
+import build_dag
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.json.{JsonCursor, JsonDecodeErr}
+import std.text.{byte_at, byte_len, byte_slice, ends_with, find_byte_offset, starts_with}
+
+const HDD_HEX = "0123456789abcdef"
+
+enum HddQuoteStyle { Probe, Diagnostic, Crash, }
+
+fn hdd_push_quoted(out: i64, text: String, style: HddQuoteStyle) {
+    // Probe strings escape all controls as hex. The diagnostic renderer
+    // historically escapes only newline, CR and tab. Crash reports use JSON.
+    buf_push_byte(out, 34)
+    for i in 0..text.len {
+        let byte = builtin.to[i64](text[i])
+        if byte == 34 || byte == 92 {
+            buf_push_byte(out, 92)
+            buf_push_byte(out, byte)
+        } else if style != HddQuoteStyle.Probe && (byte == 10 || byte == 13 || byte == 9) {
+            buf_push_str(out, if byte == 10 { "\\n" } else if byte == 13 { "\\r" } else { "\\t" })
+        } else if byte < 32 && style != HddQuoteStyle.Diagnostic {
+            buf_push_str(out, "\\u00")
+            buf_push_byte(out, byte_at(HDD_HEX, byte / 16))
+            buf_push_byte(out, byte_at(HDD_HEX, byte % 16))
+        } else {
+            buf_push_byte(out, byte)
+        }
+    }
+    buf_push_byte(out, 34)
+}
+
+pub fn hdd_json_string(text: String) -> String {
+    let out = buf_new()
+    hdd_push_quoted(out, text, HddQuoteStyle.Probe)
+    return build_buf_as_str(out)
+}
+
+pub fn hdd_emit_c_header(records: Vec[CHeaderRecord], exports: Vec[CHeaderExport]) -> Result[String, String] {
+    return driver_emit_c_header(records, exports)
+}
+
+pub fn hdd_parse_c_header(source: String, file: String) -> Result[String, String] {
+    return driver_bind_c_header(source, file)
+}
+
+pub fn hdd_write_interop_output(path: String, content: String) -> Result[void, String] {
+    let fs = BuildCacheFs.open(path_dirname(path)) catch { return Err("cannot write " + path) }
+    defer fs.destroy()
+    let bytes = Bytes.create() catch { return Err("cannot write " + path) }
+    defer bytes.destroy()
+    build_append_text(bytes, content)
+    fs.write_bytes_atomic(path_basename(path), bytes) catch { return Err("cannot write " + path) }
+    return Ok(void)
+}
+
+pub fn hdd_run_probe_program(executable: String, args_start: i64, working_directory: String) -> i64 {
+    // host_run_inherited uses keel_rt_host_spawn, the synchronous runtime
+    // primitive. The working directory applies exclusively to the child.
+    return host_run_inherited(executable, args_start, working_directory)
+}
+
+pub struct HddWasmImport { resolved_path: String, is_lazy: bool, }
+pub struct HddWasmFile { path: String, package_name: String, imports: Vec[HddWasmImport], }
+pub struct HddWasmReference { file: String, name: String, target_name: String, }
+pub struct HddWasmSnapshot { files: Vec[HddWasmFile], references: Vec[HddWasmReference], }
+
+pub fn hdd_destroy_wasm_snapshot(snapshot: HddWasmSnapshot) {
+    let files = snapshot.files
+    let references = snapshot.references
+    for file in files { file.imports.destroy() }
+    files.destroy()
+    references.destroy()
+}
+
+fn hdd_read_json_object(cursor: JsonCursor, seen: Vec[String]) -> Result[Option[String], JsonDecodeErr] {
+    let Some(key) = (try cursor.next_object_field()) else { return Ok(None) }
+    for prior in seen {
+        if key == prior { return Err(JsonDecodeErr.InvalidSyntax) }
+    }
+    seen.push(key)
+    return Ok(Some(key))
+}
+
+fn hdd_skip_json(cursor: JsonCursor) -> Result[void, JsonDecodeErr] {
+    cursor.skip_ws()
+    let kind = cursor.peek_byte()
+    if kind == 123 {
+        let keys = Vec[String].new()
+        defer keys.destroy()
+        try cursor.expect_object_start()
+        while (try hdd_read_json_object(cursor, keys)).is_some() { try hdd_skip_json(cursor) }
+    } else if kind == 91 {
+        try cursor.expect_array_start()
+        while try cursor.next_array_elem() { try hdd_skip_json(cursor) }
+    } else {
+        try cursor.skip_value()
+    }
+    return Ok(void)
+}
+
+fn hdd_snapshot_text(cursor: JsonCursor) -> Result[String, JsonDecodeErr] {
+    cursor.skip_ws()
+    if cursor.peek_byte() == 34 { return cursor.read_string() }
+    try hdd_skip_json(cursor)
+    return Ok("")
+}
+
+fn hdd_wasm_import(cursor: JsonCursor) -> Result[HddWasmImport, JsonDecodeErr] {
+    let mut row = HddWasmImport { resolved_path: "", is_lazy: false }
+    cursor.skip_ws()
+    if cursor.peek_byte() != 123 {
+        try hdd_skip_json(cursor)
+        return Ok(row)
+    }
+    let keys = Vec[String].new()
+    defer keys.destroy()
+    try cursor.expect_object_start()
+    while true {
+        let Some(key) = (try hdd_read_json_object(cursor, keys)) else { break }
+        if key == "resolved_path" {
+            row.resolved_path = try hdd_snapshot_text(cursor)
+        } else if key == "is_lazy" {
+            cursor.skip_ws()
+            let kind = cursor.peek_byte()
+            if kind == 116 || kind == 102 { row.is_lazy = try cursor.read_bool() }
+            else { try hdd_skip_json(cursor) }
+        } else { try hdd_skip_json(cursor) }
+    }
+    return Ok(row)
+}
+
+fn hdd_wasm_file(cursor: JsonCursor, imports: Vec[HddWasmImport]) -> Result[HddWasmFile, JsonDecodeErr] {
+    let mut row = HddWasmFile { path: "", package_name: "", imports: imports }
+    cursor.skip_ws()
+    if cursor.peek_byte() != 123 {
+        try hdd_skip_json(cursor)
+        return Ok(row)
+    }
+    let keys = Vec[String].new()
+    defer keys.destroy()
+    try cursor.expect_object_start()
+    while true {
+        let Some(key) = (try hdd_read_json_object(cursor, keys)) else { break }
+        if key == "path" {
+            row.path = try hdd_snapshot_text(cursor)
+        } else if key == "package" {
+            row.package_name = try hdd_snapshot_text(cursor)
+        } else if key == "import_decls" {
+            cursor.skip_ws()
+            if cursor.peek_byte() == 91 {
+                try cursor.expect_array_start()
+                while try cursor.next_array_elem() { imports.push(try hdd_wasm_import(cursor)) }
+            } else { try hdd_skip_json(cursor) }
+        } else { try hdd_skip_json(cursor) }
+    }
+    return Ok(row)
+}
+
+fn hdd_wasm_reference(cursor: JsonCursor) -> Result[HddWasmReference, JsonDecodeErr] {
+    let mut row = HddWasmReference { file: "", name: "", target_name: "" }
+    cursor.skip_ws()
+    if cursor.peek_byte() != 123 {
+        try hdd_skip_json(cursor)
+        return Ok(row)
+    }
+    let keys = Vec[String].new()
+    defer keys.destroy()
+    try cursor.expect_object_start()
+    while true {
+        let Some(key) = (try hdd_read_json_object(cursor, keys)) else { break }
+        if key == "file" { row.file = try hdd_snapshot_text(cursor) }
+        else if key == "name" { row.name = try hdd_snapshot_text(cursor) }
+        else if key == "target_name" { row.target_name = try hdd_snapshot_text(cursor) }
+        else { try hdd_skip_json(cursor) }
+    }
+    return Ok(row)
+}
+
+fn hdd_read_wasm_files(cursor: JsonCursor, snapshot: HddWasmSnapshot) -> Result[bool, JsonDecodeErr] {
+    cursor.skip_ws()
+    if cursor.peek_byte() != 123 {
+        try hdd_skip_json(cursor)
+        try cursor.expect_eof()
+        return Ok(false)
+    }
+    let keys = Vec[String].new()
+    defer keys.destroy()
+    try cursor.expect_object_start()
+    let mut found = false
+    while true {
+        let Some(key) = (try hdd_read_json_object(cursor, keys)) else { break }
+        cursor.skip_ws()
+        if key == "files" && cursor.peek_byte() == 91 {
+            found = true
+            try cursor.expect_array_start()
+            while try cursor.next_array_elem() {
+                let imports = Vec[HddWasmImport].new()
+                let file = hdd_wasm_file(cursor, imports) catch error {
+                    imports.destroy()
+                    return Err(error)
+                }
+                snapshot.files.push(file)
+            }
+        } else if key == "references" && cursor.peek_byte() == 91 {
+            try cursor.expect_array_start()
+            while try cursor.next_array_elem() { snapshot.references.push(try hdd_wasm_reference(cursor)) }
+        } else { try hdd_skip_json(cursor) }
+    }
+    try cursor.expect_eof()
+    return Ok(found)
+}
+
+// On success the caller owns the vectors and closes them together.
+pub fn hdd_parse_stage1_wasm_files(text: String) -> Result[Option[HddWasmSnapshot], JsonDecodeErr] {
+    if text == "" { return Ok(None) }
+    let snapshot = HddWasmSnapshot { files: Vec[HddWasmFile].new(), references: Vec[HddWasmReference].new() }
+    let found = hdd_read_wasm_files(JsonCursor.create(text), snapshot) catch error {
+        hdd_destroy_wasm_snapshot(snapshot)
+        return Err(error)
+    }
+    if found { return Ok(Some(snapshot)) }
+    hdd_destroy_wasm_snapshot(snapshot)
+    return Ok(None)
+}
+
+pub enum HddSeverity { Error, Warning, Note, }
+
+pub struct HddDiagnostic {
+    code: String,
+    severity: HddSeverity = HddSeverity.Error,
+    offset: u32 = 0,
+    length: u32 = 0,
+    message: String,
+    hint: String = "",
+}
+
+pub fn hdd_severity_text(severity: HddSeverity) -> String {
+    return match severity {
+        HddSeverity.Error => "error",
+        HddSeverity.Warning => "warning",
+        HddSeverity.Note => "note",
+    }
+}
+
+pub fn hdd_diagnostic_error_count(diagnostics: Vec[HddDiagnostic]) -> i64 {
+    let mut count = 0
+    for item in diagnostics {
+        if item.severity == HddSeverity.Error { count += 1 }
+    }
+    return count
+}
+
+struct HddLineCol { line: i64, column: i64, }
+
+fn hdd_line_starts(source: String) -> Vec[i64] {
+    let starts = Vec[i64].new()
+    starts.push(0)
+    for i in 0..source.len {
+        if source[i] == 10 { starts.push(i + 1) }
+    }
+    return starts
+}
+
+fn hdd_line_col(starts: Vec[i64], offset: u32) -> HddLineCol {
+    let position = builtin.to[i64](offset)
+    let mut lo = 0
+    let mut hi = starts.len()
+    while hi - lo > 1 {
+        let middle = lo + (hi - lo) / 2
+        if starts.index_get(middle) <= position { lo = middle }
+        else { hi = middle }
+    }
+    let column = builtin.lossy_to[u32](position - starts.index_get(lo) + 1)
+    return HddLineCol { line: lo + 1, column: builtin.to[i64](column) }
+}
+
+fn hdd_push_text(out: i64, text: String, start: i64, end: i64) {
+    for i in start..end { buf_push_byte(out, builtin.to[i64](text[i])) }
+}
+
+pub fn hdd_emit_diagnostics_human(path: String, source: String, diagnostics: Vec[HddDiagnostic]) -> String {
+    let starts = hdd_line_starts(source)
+    defer starts.destroy()
+    let out = buf_new()
+    for item in diagnostics {
+        let location = hdd_line_col(starts, item.offset)
+        let line = location.line
+        let column = location.column
+        let severity = hdd_severity_text(item.severity)
+        buf_push_str(out, severity + "[")
+        hdd_push_text(out, item.code, 0, item.code.len)
+        buf_push_str(out, "]: ")
+        hdd_push_text(out, item.message, 0, item.message.len)
+        buf_push_str(out, "\n  --> ")
+        hdd_push_text(out, path, 0, path.len)
+        buf_push_str(out, f":{line}:{column}\n")
+        let start = starts.index_get(line - 1)
+        let mut end = starts.get(line) ?? source.len
+        while end > start && (source[end - 1] == 10 || source[end - 1] == 13) {
+            end -= 1
+        }
+        if start != end {
+            buf_push_str(out, "   |\n   | ")
+            hdd_push_text(out, source, start, end)
+            buf_push_str(out, "\n   | ")
+            for i in 1..column { buf_push_byte(out, 32) }
+            let carets = if item.length == 0 { 1 } else if item.length > 40 { 40 } else { builtin.to[i64](item.length) }
+            for i in 0..carets { buf_push_byte(out, 94) }
+            buf_push_byte(out, 10)
+        }
+        if item.hint != "" {
+            buf_push_str(out, "   = hint: ")
+            hdd_push_text(out, item.hint, 0, item.hint.len)
+            buf_push_byte(out, 10)
+        }
+    }
+    return build_buf_as_str(out)
+}
+
+pub fn hdd_emit_diagnostics_json(path: String, source: String, diagnostics: Vec[HddDiagnostic]) -> String {
+    let starts = hdd_line_starts(source)
+    defer starts.destroy()
+    let out = buf_new()
+    buf_push_str(out, "{\n  \"file\": ")
+    hdd_push_quoted(out, path, HddQuoteStyle.Diagnostic)
+    let errors = hdd_diagnostic_error_count(diagnostics)
+    buf_push_str(out, f",\n  \"error_count\": {errors},\n  \"diagnostics\": [")
+    for i in 0..diagnostics.len() {
+        let item = diagnostics.index_get(i)
+        let start = hdd_line_col(starts, item.offset)
+        let end = hdd_line_col(starts, builtin.lossy_to[u32](builtin.to[u64](item.offset) + builtin.to[u64](item.length)))
+        if i > 0 { buf_push_byte(out, 44) }
+        buf_push_str(out, "\n    {\"code\": ")
+        hdd_push_quoted(out, item.code, HddQuoteStyle.Diagnostic)
+        buf_push_str(out, ", \"severity\": ")
+        hdd_push_quoted(out, hdd_severity_text(item.severity), HddQuoteStyle.Diagnostic)
+        let line = start.line
+        let col = start.column
+        let end_line = end.line
+        let end_col = end.column
+        buf_push_str(out, f", \"line\": {line}, \"col\": {col}, \"end_line\": {end_line}, \"end_col\": {end_col}, \"message\": ")
+        hdd_push_quoted(out, item.message, HddQuoteStyle.Diagnostic)
+        if item.hint != "" {
+            buf_push_str(out, ", \"hint\": ")
+            hdd_push_quoted(out, item.hint, HddQuoteStyle.Diagnostic)
+        }
+        buf_push_byte(out, 125)
+    }
+    buf_push_str(out, "\n  ]\n}\n")
+    return build_buf_as_str(out)
+}
+
+// All offsets and extents below refer to the wire or the object file, never
+// to a native struct layout. Convert a file offset only after bounding it.
+const HDD_INVALID_OBJECT = "symbol_file_invalid"
+const HDD_INVALID_DWARF = "symbolization_failed"
+const HDD_PACKET_LIMIT = 4773
+
+struct HddSection {
+    name: String = "",
+    start: i64 = 0,
+    end: i64 = 0,
+    compression: u64 = 0,
+    raw_size: u64 = 0,
+}
+
+struct HddObject {
+    bytes: Bytes,
+    big_endian: bool,
+    address_size: i64,
+    sections: Vec[HddSection],
+    symbols: Vec[HddSymbolTable],
+    build_id: String,
+}
+
+struct HddSymbolTable {
+    entries: HddSection,
+    strings: HddSection,
+    stride: i64,
+    macho: bool,
+}
+
+fn hdd_byte(bytes: Bytes, offset: i64) -> i64 {
+    return builtin.to[i64](bytes.at(offset) ?? 0)
+}
+
+fn hdd_load(bytes: Bytes, offset: i64, width: i64, big_endian: bool) -> u64 {
+    let mut value: u64 = 0
+    for i in 0..width {
+        let at = if big_endian { i } else { width - i - 1 }
+        value = (value << 8) | builtin.to[u64](bytes.at(offset + at) ?? 0)
+    }
+    return value
+}
+
+fn hdd_cstr_end(bytes: Bytes, start: i64, limit: i64) -> i64 {
+    let mut end = start
+    while end < limit && hdd_byte(bytes, end) != 0 { end += 1 }
+    return end
+}
+
+fn hdd_continuation(byte: i64) -> bool { return byte >= 128 && byte <= 191 }
+
+fn hdd_utf8_width(bytes: Bytes, start: i64, end: i64) -> i64 {
+    let first = hdd_byte(bytes, start)
+    if first < 128 { return 1 }
+    let width = if first >= 194 && first <= 223 { 2 }
+        else if first >= 224 && first <= 239 { 3 }
+        else if first >= 240 && first <= 244 { 4 }
+        else { return -1 }
+    if end - start < 2 { return -1 }
+    let second = hdd_byte(bytes, start + 1)
+    if !hdd_continuation(second) || (first == 224 && second < 160) ||
+        (first == 237 && second > 159) || (first == 240 && second < 144) ||
+        (first == 244 && second > 143) { return -1 }
+    let mut advance = 2
+    while advance < width && advance < end - start && hdd_continuation(hdd_byte(bytes, start + advance)) {
+        advance += 1
+    }
+    return if advance == width { width } else { -advance }
+}
+
+fn hdd_bytes_text(bytes: Bytes, mut start: i64, end: i64) -> String {
+    if start >= end { return "" }
+    let out = buf_new()
+    while start < end {
+        let width = hdd_utf8_width(bytes, start, end)
+        if width < 0 {
+            buf_push_str(out, "�")
+            start -= width
+        } else {
+            for i in 0..width { buf_push_byte(out, hdd_byte(bytes, start + i)) }
+            start += width
+        }
+    }
+    return build_buf_as_str(out)
+}
+
+fn hdd_cstr(bytes: Bytes, start: i64, limit: i64) -> String {
+    return hdd_bytes_text(bytes, start, hdd_cstr_end(bytes, start, limit))
+}
+
+fn hdd_hex(bytes: Bytes, start: i64, end: i64) -> String {
+    let out = buf_new()
+    for i in start..end {
+        let byte = hdd_byte(bytes, i)
+        buf_push_byte(out, byte_at(HDD_HEX, byte / 16))
+        buf_push_byte(out, byte_at(HDD_HEX, byte % 16))
+    }
+    return build_buf_as_str(out)
+}
+
+fn hdd_normalized_id(id: String) -> String {
+    let out = buf_new()
+    if byte_len(id) % 2 != 0 { buf_push_byte(out, 48) }
+    for i in 0..byte_len(id) {
+        let byte = byte_at(id, i)
+        if byte >= 65 && byte <= 70 { buf_push_byte(out, byte + 32) }
+        else if (byte >= 48 && byte <= 57) || (byte >= 97 && byte <= 102) { buf_push_byte(out, byte) }
+        else {
+            unsafe { keel_buf_free(out) }
+            return ""
+        }
+    }
+    return build_buf_as_str(out)
+}
+
+fn hdd_section(name: String, start: u64, size: u64, limit: i64) -> Result[HddSection, String] {
+    let length = builtin.lossy_to[u64](limit)
+    if start > length || size > length - start { return Err(HDD_INVALID_OBJECT) }
+    return Ok(HddSection { name: name, start: builtin.lossy_to[i64](start), end: builtin.lossy_to[i64](start + size) })
+}
+
+fn hdd_find_section(image: HddObject, name: String) -> Option[HddSection] {
+    for section in image.sections {
+        if section.name == name { return Some(section) }
+    }
+    return None
+}
+
+fn hdd_align(value: i64, alignment: i64) -> i64 {
+    return (value + alignment - 1) / alignment * alignment
+}
+
+fn hdd_regular_path(path: String) -> String {
+    if path == "" { return "" }
+    let real = unsafe { keel_rt_host_realpath(path) }
+    if real == "" { return "" }
+    let fs = BuildCacheFs.open(path_dirname(real)) catch { return "" }
+    defer fs.destroy()
+    return if fs.is_file(path_basename(real)) { real } else { "" }
+}
+
+fn hdd_destroy_object(image: HddObject) {
+    let sections = image.sections
+    let symbols = image.symbols
+    let bytes = image.bytes
+    sections.destroy()
+    symbols.destroy()
+    bytes.destroy()
+}
+
+fn hdd_debug_path(parent: String, name: String) -> String {
+    if name == "" || parent == "" || starts_with(name, "/") || starts_with(name, "\\") || has_drive_root(name) {
+        return name
+    }
+    return path_join(parent, name)
+}
