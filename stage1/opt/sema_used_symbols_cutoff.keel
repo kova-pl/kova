@@ -1,0 +1,204 @@
+//! Entity-level semantic memoization. A successful query records both the
+//! imported symbol digests it read and the scoped lookups that found no export.
+
+package keelc_stage1
+
+import stage1.build_dag.{BuildBmeta, build_digest_valid}
+import std.collections.{HashKey, HashMap, HashSet, Vec}
+import std.collections.inline_vec.slot_index.{index_hash}
+
+pub struct SemaImportKey {
+    scope: String,
+    name: String,
+}
+
+impl HashKey for SemaImportKey {
+    pub fn hash(self) -> i64 { return index_hash(self.scope).wrapping_mul(1099511628211) ^ index_hash(self.name) }
+    pub fn equal(self, other: SemaImportKey) -> bool {
+        return self.scope == other.scope && self.name == other.name
+    }
+}
+
+pub struct SemaExportIndex {
+    symbols: HashMap[SemaImportKey, String],
+}
+
+impl SemaExportIndex {
+    // Index each revision once and share it across its entity queries.
+    pub fn from_modules(modules: Vec[BuildBmeta]) -> Result[SemaExportIndex, String] {
+        let symbols = HashMap[SemaImportKey, String].new()
+        let scopes = HashSet[String].create()
+        defer scopes.destroy()
+        let mut i = 0
+        while i < modules.len() {
+            let metadata = modules.index_get(i)
+            if metadata.pkg == "" || !scopes.insert(metadata.pkg) {
+                symbols.destroy()
+                return Err("missing or duplicate semantic import scope")
+            }
+            let mut j = 0
+            while j < metadata.symbols.len() {
+                let symbol = metadata.symbols.index_get(j)
+                let key = SemaImportKey { scope: metadata.pkg, name: symbol.name }
+                if symbol.name == "" || !build_digest_valid(symbol.digest) {
+                    symbols.destroy()
+                    return Err("invalid semantic export")
+                }
+                if let Some(_) = symbols.insert(key, symbol.digest) {
+                    symbols.destroy()
+                    return Err("duplicate semantic export")
+                }
+                j += 1
+            }
+            i += 1
+        }
+        return Ok(SemaExportIndex { symbols: symbols })
+    }
+
+    pub fn destroy(self) { self.symbols.destroy() }
+}
+
+// Some(digest) is a positive dependency. None records absence from this
+// specific scope, including a failed lookup before a lower-priority fallback.
+struct UsedSymbols {
+    probes: HashMap[SemaImportKey, Option[String]],
+}
+
+impl UsedSymbols {
+    fn agrees_with(self, exports: SemaExportIndex) -> bool {
+        let mut i = 0
+        while i < self.probes.len() {
+            let entry = self.probes.iter_get(i)
+            let current = exports.symbols.get(entry.key)
+            match entry.value {
+                Some(expected) => {
+                    let Some(actual) = current else { return false }
+                    if actual != expected { return false }
+                },
+                None => {
+                    if let Some(_) = current { return false }
+                },
+            }
+            i += 1
+        }
+        return true
+    }
+}
+
+// Valid for the duration of the query callback. Route every import probe
+// through this handle, including probes that fail before fallback resolution.
+pub struct SemaImportLookups {
+    exports: SemaExportIndex,
+    used: UsedSymbols,
+}
+
+impl SemaImportLookups {
+    pub fn lookup(self, scope: String, symbol_name: String) -> Option[String] {
+        let key = SemaImportKey { scope: scope, name: symbol_name }
+        let digest = self.exports.symbols.get(key)
+        let _ = self.used.probes.insert(key, digest)
+        return digest
+    }
+}
+
+pub enum SemaQueryKind {
+    Declaration,
+    Function,
+    Layout,
+}
+
+pub struct SemaQueryKey {
+    pub entity: String,
+    pub kind: SemaQueryKind,
+}
+
+impl HashKey for SemaQueryKey {
+    pub fn hash(self) -> i64 {
+        let kind: i64 = match self.kind { .Declaration => 0, .Function => 1, .Layout => 2 }
+        return index_hash(self.entity).wrapping_mul(3) ^ kind
+    }
+
+    pub fn equal(self, other: SemaQueryKey) -> bool {
+        return self.kind == other.kind && self.entity == other.entity
+    }
+}
+
+pub enum SemaQueryError {
+    Cycle,
+    Cancelled,
+    Failed(String),
+}
+
+pub struct SemaQueryResult[T] {
+    pub value: T,
+    pub hit: bool,
+}
+
+struct SemaMemoEntry[T] {
+    input_digest: String,
+    used: UsedSymbols,
+    value: T,
+}
+
+// A compiler session owns and serializes this memo. Evaluate in the session's
+// allocation scope so recorded strings and probe tables outlive cache hits.
+// Result values use ordinary copy semantics and have the same lifetime.
+pub struct SemaQueryMemo[T] {
+    entries: HashMap[SemaQueryKey, SemaMemoEntry[T]],
+    in_progress: HashSet[SemaQueryKey],
+}
+
+impl[T] SemaQueryMemo[T] {
+    pub fn create() -> SemaQueryMemo[T] {
+        return SemaQueryMemo[T] {
+            entries: HashMap[SemaQueryKey, SemaMemoEntry[T]].new(),
+            in_progress: HashSet[SemaQueryKey].create(),
+        }
+    }
+
+    pub fn destroy(self) {
+        let entries = self.entries
+        let in_progress = self.in_progress
+        let mut i = 0
+        while i < entries.len() {
+            let probes = entries.iter_get(i).value.used.probes
+            probes.destroy()
+            i += 1
+        }
+        entries.destroy()
+        in_progress.destroy()
+    }
+
+    // input_digest covers the entity's local inputs, import search order,
+    // compiler settings, and the results of any other local entity queries
+    // used as inputs. Function bodies enter imported fingerprints only if
+    // the semantic consumer inspects them (for example generic/comptime code).
+    pub fn evaluate[C](self, key: SemaQueryKey, input_digest: String, exports: SemaExportIndex,
+        state: C, cancelled: fn(C) -> bool,
+        compute: fn(SemaImportLookups, C) -> Result[T, SemaQueryError]) -> Result[SemaQueryResult[T], SemaQueryError] {
+        if cancelled(state) { return Err(SemaQueryError.Cancelled) }
+        if self.in_progress.contains(key) { return Err(SemaQueryError.Cycle) }
+        if let Some(prior) = self.entries.get(key) {
+            if input_digest == prior.input_digest && prior.used.agrees_with(exports) {
+                return Ok(SemaQueryResult[T] { value: prior.value, hit: true })
+            }
+        }
+
+        let _ = self.in_progress.insert(key)
+        defer { let _ = self.in_progress.remove(key) }
+        let used = UsedSymbols { probes: HashMap[SemaImportKey, Option[String]].new() }
+        let result = compute(SemaImportLookups { exports: exports, used: used }, state) catch error {
+            used.probes.destroy()
+            return Err(error)
+        }
+        if cancelled(state) {
+            used.probes.destroy()
+            return Err(SemaQueryError.Cancelled)
+        }
+        let entry = SemaMemoEntry[T] { input_digest: input_digest, used: used, value: result }
+        if let Some(previous) = self.entries.insert(key, entry) {
+            previous.used.probes.destroy()
+        }
+        return Ok(SemaQueryResult[T] { value: result, hit: false })
+    }
+}

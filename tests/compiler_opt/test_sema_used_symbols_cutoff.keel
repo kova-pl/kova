@@ -1,0 +1,137 @@
+package keelc_stage1
+
+import stage1.build_dag.{BuildBmeta, BuildSymbol, build_bmeta, build_symbol}
+import stage1.opt.sema_used_symbols_cutoff.{
+    SemaExportIndex, SemaImportLookups, SemaQueryError, SemaQueryKey, SemaQueryKind, SemaQueryMemo,
+}
+import std.collections.{Vec}
+import std.crypto.{blake3_hex}
+
+fn sema_test_exports(signature: String, body: String, extra: bool, shadow: bool, removed: bool) -> Result[SemaExportIndex, String] {
+    let high = Vec[BuildSymbol].new()
+    defer high.destroy()
+    let low = Vec[BuildSymbol].new()
+    defer low.destroy()
+    if extra { high.push(build_symbol(0, "unrelated", "fn()->i64", false, false, "")) }
+    if shadow { high.push(build_symbol(0, "parse", signature, false, false, "")) }
+    if !removed { low.push(build_symbol(0, "parse", signature, false, false, "")) }
+    low.push(build_symbol(1, "Token", "struct { value: i64 }", false, false, ""))
+
+    let overrides = try build_bmeta("overrides", high, "")
+    defer overrides.symbols.destroy()
+    // A regular function body affects the linked artifact but sema only reads its signature.
+    let library = try build_bmeta("library", low, blake3_hex(body))
+    defer library.symbols.destroy()
+    let modules = Vec[BuildBmeta].new()
+    defer modules.destroy()
+    modules.push(overrides)
+    modules.push(library)
+    return SemaExportIndex.from_modules(modules)
+}
+
+fn sema_test_never_cancelled(state: bool) -> bool { return state }
+
+fn sema_test_parse(imports: SemaImportLookups, state: bool) -> Result[String, SemaQueryError] {
+    if let Some(signature) = imports.lookup("overrides", "parse") { return Ok(signature) }
+    let Some(signature) = imports.lookup("library", "parse") else { return Err(SemaQueryError.Failed("missing parse")) }
+    return Ok(signature)
+}
+
+fn sema_test_layout(imports: SemaImportLookups, state: bool) -> Result[String, SemaQueryError] {
+    let Some(layout) = imports.lookup("library", "Token") else { return Err(SemaQueryError.Failed("missing Token")) }
+    return Ok(layout)
+}
+
+@test("UsedSymbols preserves hits across imported body edits and unrelated exports")
+fn sema_test_cutoff() {
+    let base = sema_test_exports("fn(i64)->i64", "return arg", false, false, false) catch { assert_msg(false, "baseline exports"); return }
+    defer base.destroy()
+    let edited = sema_test_exports("fn(i64)->i64", "return arg + 1", true, false, false) catch { assert_msg(false, "body edit"); return }
+    defer edited.destroy()
+    let type_edit = sema_test_exports("fn(i64)->bool", "return true", true, false, false) catch { assert_msg(false, "signature edit"); return }
+    defer type_edit.destroy()
+    let shadowed = sema_test_exports("fn(i64)->bool", "return true", true, true, false) catch { assert_msg(false, "shadowing export"); return }
+    defer shadowed.destroy()
+    let removed = sema_test_exports("fn(i64)->bool", "return true", true, false, true) catch { assert_msg(false, "removed export"); return }
+    defer removed.destroy()
+
+    let memo = SemaQueryMemo[String].create()
+    defer memo.destroy()
+    let parse = SemaQueryKey { entity: "client.handle", kind: SemaQueryKind.Function }
+    let layout = SemaQueryKey { entity: "client.handle", kind: SemaQueryKind.Layout }
+    let first = memo.evaluate(parse, "handle-v1", base, false, sema_test_never_cancelled, sema_test_parse) catch { assert_msg(false, "cold query"); return }
+    let first_layout = memo.evaluate(layout, "handle-v1", base, false, sema_test_never_cancelled, sema_test_layout) catch { assert_msg(false, "cold layout"); return }
+    assert_msg(!first.hit && !first_layout.hit, "entity kinds keep independent entries")
+
+    let unchanged = memo.evaluate(parse, "handle-v1", base, false, sema_test_never_cancelled, sema_test_parse) catch { assert_msg(false, "same revision"); return }
+    let hit = memo.evaluate(parse, "handle-v1", edited, false, sema_test_never_cancelled, sema_test_parse) catch { assert_msg(false, "body-only edit"); return }
+    assert_msg(unchanged.hit && hit.hit && hit.value == first.value, "used signature and failed probe are stable")
+
+    let changed = memo.evaluate(parse, "handle-v1", type_edit, false, sema_test_never_cancelled, sema_test_parse) catch { assert_msg(false, "changed signature"); return }
+    assert_msg(!changed.hit && changed.value != hit.value, "positive dependency invalidated")
+    let layout_hit = memo.evaluate(layout, "handle-v1", type_edit, false, sema_test_never_cancelled, sema_test_layout) catch { assert_msg(false, "reused layout"); return }
+    assert_msg(layout_hit.hit, "another entity can reuse its own import observations")
+
+    let shadow = memo.evaluate(parse, "handle-v1", shadowed, false, sema_test_never_cancelled, sema_test_parse) catch { assert_msg(false, "shadowed symbol"); return }
+    assert_msg(!shadow.hit && shadow.value == changed.value, "new higher-priority export invalidates an equivalent fallback")
+    let local_edit = memo.evaluate(parse, "handle-v2", shadowed, false, sema_test_never_cancelled, sema_test_parse) catch { assert_msg(false, "local edit"); return }
+    assert_msg(!local_edit.hit, "local inputs also participate in reuse")
+
+    match memo.evaluate(parse, "handle-v2", removed, false, sema_test_never_cancelled, sema_test_parse) {
+        Err(.Failed(reason)) => assert_eq(reason, "missing parse"),
+        _ => assert_msg(false, "a removed import must be resolved again"),
+    }
+}
+
+struct SemaTestCycle {
+    memo: SemaQueryMemo[i64],
+    exports: SemaExportIndex,
+    key: SemaQueryKey,
+}
+
+fn sema_test_cycle_step(imports: SemaImportLookups, state: SemaTestCycle) -> Result[i64, SemaQueryError] {
+    let nested = try state.memo.evaluate(state.key, "cycle", state.exports, state, sema_test_cycle_cancelled, sema_test_cycle_step)
+    return Ok(nested.value)
+}
+
+fn sema_test_cycle_cancelled(state: SemaTestCycle) -> bool { return false }
+
+fn sema_test_cancelled(state: Vec[bool]) -> bool { return state.index_get(0) }
+
+fn sema_test_cancel_during_query(imports: SemaImportLookups, state: Vec[bool]) -> Result[i64, SemaQueryError] {
+    state.set(0, true)
+    return Ok(10)
+}
+
+fn sema_test_finish(imports: SemaImportLookups, state: Vec[bool]) -> Result[i64, SemaQueryError] {
+    return Ok(20)
+}
+
+@test("semantic memo clears in-flight state and publishes only completed queries")
+fn sema_test_inflight_cleanup() {
+    let modules = Vec[BuildBmeta].new()
+    defer modules.destroy()
+    let exports = SemaExportIndex.from_modules(modules) catch { assert_msg(false, "empty import index"); return }
+    defer exports.destroy()
+    let memo = SemaQueryMemo[i64].create()
+    defer memo.destroy()
+    let key = SemaQueryKey { entity: "TypeA", kind: SemaQueryKind.Declaration }
+    let cycle = SemaTestCycle { memo: memo, exports: exports, key: key }
+    match memo.evaluate(key, "cycle", exports, cycle, sema_test_cycle_cancelled, sema_test_cycle_step) {
+        Err(.Cycle) => {},
+        _ => assert_msg(false, "recursive query must report a cycle"),
+    }
+
+    let state = Vec[bool].new()
+    defer state.destroy()
+    state.push(false)
+    match memo.evaluate(key, "cycle", exports, state, sema_test_cancelled, sema_test_cancel_during_query) {
+        Err(.Cancelled) => {},
+        _ => assert_msg(false, "cancellation at completion blocks publication"),
+    }
+    state.set(0, false)
+    let retry = memo.evaluate(key, "cycle", exports, state, sema_test_cancelled, sema_test_finish) catch { assert_msg(false, "retry after abort"); return }
+    assert_msg(!retry.hit && retry.value == 20, "failed queries leave no memo entry")
+    let hit = memo.evaluate(key, "cycle", exports, state, sema_test_cancelled, sema_test_finish) catch { assert_msg(false, "reuse retry"); return }
+    assert_msg(hit.hit && hit.value == 20, "successful retry is memoized")
+}
