@@ -775,61 +775,56 @@ def _cas_references(inventory: CasInventory) -> tuple[dict[str, set[str]], dict[
     return roots, blobs
 
 
-def _cas_reclaimable_set(inventory: CasInventory) -> set[str]:
-    """Return action roots that are pinned by a live lease or shared leaf."""
-    roots = _cas_references(inventory)[0]
-    owners = _cas_lease_owners(inventory)
-    protected_blobs: set[str] = set()
-    protected_actions: set[str] = set(owners)
-    for action_key in protected_actions:
-        protected_blobs.update(roots.get(action_key, set()))
-    for action_key, digests in roots.items():
-        if action_key in protected_actions:
-            continue
-        if any(digest in protected_blobs for digest in digests):
-            protected_actions.add(action_key)
-    return protected_actions
-
-
-def _cas_pin_entries(inventory: CasInventory) -> None:
-    roots = _cas_references(inventory)[0]
-    protected_actions = _cas_reclaimable_set(inventory)
-    protected_blobs: set[str] = set()
-    for action_key in protected_actions:
-        protected_blobs.update(roots.get(action_key, set()))
-    owners = _cas_leaf_owners(inventory)
-    for entry in inventory.entries:
-        entry.pinned = False
-        entry.pin_reason = ""
-        if entry.category == "index_journal" or entry.category == "prefetch_unpack":
-            entry.pinned = True
-            entry.pin_reason = "visible_ac_root" if entry.category == "index_journal" else "active_worktree_lease"
-            continue
-        name = entry.path.name
-        if SHA256_RE.fullmatch(name) and len(owners.get(name, ())) > 1:
-            entry.pinned = True
-            entry.pin_reason = "visible_ac_root"
-            continue
-        if SHA256_RE.fullmatch(name) and name in protected_blobs:
-            entry.pinned = True
-            entry.pin_reason = "active_worktree_lease"
-
-
 def _cas_lease_owners(inventory: CasInventory) -> dict[str, str]:
-    owners: dict[str, str] = {}
-    for lock in inventory.active_leases:
-        owners[lock.stem] = lock.as_posix()
-    return owners
+    return {lock.stem: lock.as_posix() for lock in inventory.active_leases}
 
 
 def _cas_leaf_owners(inventory: CasInventory) -> dict[str, set[str]]:
-    """Return all action roots that reference each CAS leaf digest."""
     roots = _cas_references(inventory)[0]
     owners: dict[str, set[str]] = {}
     for action_key, digests in roots.items():
         for digest in digests:
             owners.setdefault(digest, set()).add(action_key)
     return owners
+
+
+def _cas_protected_blobs(inventory: CasInventory) -> set[str]:
+    """Return digests held by a live lease or shared between action roots."""
+    roots = _cas_references(inventory)[0]
+    owners = _cas_leaf_owners(inventory)
+    protected = {digest for digest, actions in owners.items() if len(actions) > 1}
+    for action_key in _cas_lease_owners(inventory):
+        protected.update(roots.get(action_key, set()))
+    return protected
+
+
+def _cas_pin_entries(inventory: CasInventory) -> None:
+    roots, blobs = _cas_references(inventory)
+    protected_blobs = _cas_protected_blobs(inventory)
+    owners = _cas_leaf_owners(inventory)
+    for entry in inventory.entries:
+        entry.pinned = False
+        entry.pin_reason = ""
+        name = entry.path.name
+        if entry.category == "index_journal":
+            entry.pinned = True
+            entry.pin_reason = "visible_ac_root"
+        elif entry.category == "prefetch_unpack":
+            entry.pinned = True
+            entry.pin_reason = "active_worktree_lease"
+        elif entry.category == "scratch":
+            continue
+        elif SHA256_RE.fullmatch(name):
+            actions = owners.get(name, set())
+            if len(actions) > 1:
+                entry.pinned = True
+                entry.pin_reason = "visible_ac_root"
+            elif name in protected_blobs or any(action in _cas_lease_owners(inventory) for action in actions):
+                entry.pinned = True
+                entry.pin_reason = "active_worktree_lease"
+        elif name in blobs:
+            entry.pinned = blobs[name].pinned
+            entry.pin_reason = blobs[name].pin_reason
 
 
 def cas_quota_report(inventory: CasInventory) -> dict:
@@ -884,12 +879,14 @@ def cas_quota_report(inventory: CasInventory) -> dict:
 def cas_gc_plan(inventory: CasInventory, max_mib: int) -> dict:
     report = cas_quota_report(inventory)
     budget = max_mib * 1024 * 1024
-    roots = _cas_references(inventory)[0]
+    roots, blobs = _cas_references(inventory)
+    owners = _cas_leaf_owners(inventory)
+    protected = _cas_protected_blobs(inventory)
     selected: list[CasEntry] = []
+    evicted_actions: set[str] = set()
     remaining = report["physical_dedup_bytes"]
     seen: set[tuple[int, int]] = set()
-    owners = _cas_leaf_owners(inventory)
-    protected_actions = _cas_reclaimable_set(inventory)
+
     candidates = sorted(
         (entry for entry in inventory.entries if not entry.pinned),
         key=lambda entry: (entry.last_access, entry.category, entry.path.as_posix()),
@@ -897,11 +894,17 @@ def cas_gc_plan(inventory: CasInventory, max_mib: int) -> dict:
     for entry in candidates:
         if remaining <= budget:
             break
-        if any(
-            entry.path.name in roots.get(action_key, set()) and action_key not in protected_actions
-            for action_key in roots
-        ) and len(owners.get(entry.path.name, ())) > 1:
-            continue
+        name = entry.path.name
+        if entry.action_key is not None:
+            if entry.action_key in evicted_actions:
+                continue
+            evicted_actions.add(entry.action_key)
+        if SHA256_RE.fullmatch(name):
+            if owners.get(name) and all(action in evicted_actions for action in owners[name]):
+                if name in protected:
+                    continue
+            elif name in protected:
+                continue
         if entry.dedup_key is not None and entry.dedup_key in seen:
             continue
         if entry.dedup_key is not None:
@@ -932,7 +935,7 @@ def cas_gc_plan(inventory: CasInventory, max_mib: int) -> dict:
 
 def cas_gc_apply(plan: dict, *, dry_run: bool) -> dict:
     if dry_run:
-        result = {
+        return {
             "status": "dry_run" if plan["status"] == "ok" else plan["status"],
             "budget_bytes": plan["budget_bytes"],
             "bytes_before": plan["bytes_before"],
@@ -946,7 +949,6 @@ def cas_gc_apply(plan: dict, *, dry_run: bool) -> dict:
             "active_lease_count": plan["active_lease_count"],
             "quota": plan["quota"],
         }
-        return result
 
     removed_files = 0
     removed_bytes = 0
