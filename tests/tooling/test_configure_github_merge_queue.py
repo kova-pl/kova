@@ -103,14 +103,17 @@ class WorkflowContractTests(unittest.TestCase):
             text = (ROOT / ".github/workflows" / name).read_text()
             data = load_yaml_text(text)
             if data is not None:
-                self.assertEqual(data["on"], {
+                triggers = {
                     "merge_group": {"types": ["checks_requested"]},
                     "push": {"branches": ["main"]},
                     "pull_request": {
                         "branches": ["main"],
                         "types": ["opened", "reopened", "synchronize", "ready_for_review"],
                     },
-                }, name)
+                }
+                if name == "ci.yml":
+                    triggers["workflow_dispatch"] = None
+                self.assertEqual(data["on"], triggers, name)
                 self.assertEqual(data["concurrency"], {
                     "group": "${{ github.workflow }}-${{ github.ref }}"
                              "${{ github.event_name != 'pull_request' && "
@@ -139,8 +142,9 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("workflow_dispatch:", text)
         self.assertIn("date_stamp:", text)
         self.assertNotIn("CMAKE_BUILD_PARALLEL_LEVEL", text)
-        self.assertEqual(text.count("timeout-minutes: 120"), 6)
-        for job in ("plan", "linux", "macos-arm64", "windows-x64", "verify-bundle", "publish"):
+        self.assertEqual(text.count("timeout-minutes: 120"), 7)
+        for job in ("plan", "linux", "linux-x64-cold-seed", "macos-arm64", "windows-x64",
+                    "verify-bundle", "publish"):
             self.assertIn(f"  {job}:", text)
         for token in (
             "linux-x86_64",
@@ -174,7 +178,7 @@ class WorkflowContractTests(unittest.TestCase):
             jobs = ci_workflow["jobs"]
             required = set()
             for platform, extra in {
-                "linux-x64": {"linux-x64-extras", "linux-x64-cold-seed"},
+                "linux-x64": {"linux-x64-extras"},
                 "macos-arm64": {"macos-arm64-extras"},
                 "windows-x64": set(),
             }.items():

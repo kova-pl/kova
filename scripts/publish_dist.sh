@@ -403,7 +403,7 @@ def validate_archive(path, target, extension):
             elif len(parts) >= 3 and parts[1] in {"std", "include", "x"}:
                 pass
             elif len(parts) == 3 and parts[1] == "lib" and (
-                parts[2] in {"libkeel_rt.a", "libkeel_crypto_rt.a", "libkeel_rt_compact.a", "libkeel_rt_obs_stub.a"}
+                parts[2] in {"libkeel_rt.a", "libkeel_crypto_rt.a", "libkeel_rt_compact.a", "libkeel_rt_obs_stub.a", "libkova_rt_core.a"}
                 or re.fullmatch(r"lib(?:keel|kova)_rt_(?:[a-z0-9_]+_wasm[a-z0-9_]*|wasip2)\.a", parts[2])
             ):
                 pass

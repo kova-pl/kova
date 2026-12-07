@@ -38,6 +38,7 @@ pub struct LilLowerOptions {
     pub size_level: i64 = 0,
     pub split_dwarf_name: String,
     pub coff_executable: bool = false,
+    pub export_only: bool = false,
 }
 
 pub struct LilLowerResult {
@@ -3302,7 +3303,8 @@ fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, co
     }
     let size_attrs = if m.options.size_level == 5 { " optsize minsize" }
         else if m.options.size_level == 4 { " optsize" } else { "" }
-    let visibility = if f.host_entry != "" || name == "keel_vthread_entry" || name == "stage1_analyzer_available" ||
+    let visibility = if m.options.export_only { "internal " }
+        else if f.host_entry != "" || name == "keel_vthread_entry" || name == "stage1_analyzer_available" ||
         name == "stage1_format_available" { "" }
         else if m.options.coff_executable && name != "main" && f.export_name == "" { "internal " }
         else if m.shared || m.shard.is_some() { "hidden " } else { "" }
@@ -4168,7 +4170,6 @@ fn lil_format(b: LilBody, at: i64, log: bool) -> Result[LilValue, String] {
     return lil_load(b, out)
 }
 
-
 fn lil_heap_allocate(b: LilBody, size: i64) -> Result[LilValue, String] {
     let word = lil_word_type(b.module)
     try lil_declare(b.module, "malloc", "ptr", word, "")
@@ -4597,6 +4598,7 @@ pub struct LilRoots {
 
 pub struct LilNativeRuntimeLibs {
     pub full: String,
+    pub kova_core: String,
     pub crypto: String,
     pub compact: String,
 }
@@ -4687,7 +4689,10 @@ pub fn lil_find_native_runtime_libs(roots: LilRoots, compact: bool) -> Result[Li
     let full = try lil_native_archive(exe, override, roots.runtime, "libkeel_rt.a", true)
     let crypto = try lil_native_archive(exe, override, roots.crypto, "libkeel_crypto_rt.a", false)
     let small = if compact { try lil_native_archive(exe, override, roots.compact, "libkeel_rt_compact.a", false) } else { "" }
-    return Ok(LilNativeRuntimeLibs { full: full, crypto: crypto, compact: small })
+    let core = path_join(path_dirname(full), "libkova_rt_core.a")
+    let use_core = unsafe { keel_env_get("KOVA_BOOTSTRAP_WITHOUT_RT_CORE") } != "1" && lil_file_exists(core)
+    return Ok(LilNativeRuntimeLibs { full: full, kova_core: if use_core { core } else { "" },
+                                     crypto: crypto, compact: small })
 }
 
 pub fn lil_find_wasm_archive(roots: LilRoots, name: String) -> String {
@@ -4810,6 +4815,7 @@ pub struct LilBackendOptions {
     pub target: String = "",
     pub opt_level: i64 = 0,
     pub keep_object: String = "",
+    pub export_only: bool = false,
     pub retain_debug_object: bool = false,
     pub split_dwarf_name: String = "",
     pub split_dwarf_output: String = "",
@@ -5389,6 +5395,7 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
         args.push("@" + rsp)
     }
     args.push(libs.full)
+    if libs.kova_core != "" { args.push(libs.kova_core) }
     args.push(libs.crypto)
     if format == "macos" || format == "darwin" { args.push("-lSystem") }
     else if format == "windows" {
@@ -5463,6 +5470,7 @@ fn lil_native_sidecar_requested(options: LilBackendOptions, kind: u32) -> bool {
 
 fn lil_lower_options(options: LilBackendOptions, target: LilTarget, entry: bool) -> LilLowerOptions {
     return LilLowerOptions { target: target, entry: entry, optimized: options.opt_level > 0,
+        export_only: options.export_only,
         size_level: options.opt_level,
         line_tables: options.split_dwarf_name != "" ||
                      (target.kind == 1 && (options.opt_level == 0 || options.release_symbols)) ||
@@ -5509,6 +5517,12 @@ fn lil_emit_object(backend: LilBackend, cgu: LilCgu, options: LilBackendOptions,
     return lil_emit_loaded_object(cgu, options, object, storage)
 }
 
+// CMake retains the O0 self-link inputs as a native archive for relinking.
+fn lil_retain_cgu_archive(options: LilBackendOptions) -> bool {
+    return options.self_link && options.opt_level == 0 && options.keep_object != "" &&
+        unsafe { keel_env_get("KEEL_KEEP_SELF_LINK_ARCHIVE") } == "1"
+}
+
 fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
                     objects: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
     let args = Vec[String].new()
@@ -5545,11 +5559,16 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
             }
         }
     }
-    return lil_bridge_link(cgu, kind, output, args, storage)
+    try lil_bridge_link(cgu, kind, output, args, storage)
+    if kind == 1 && lil_retain_cgu_archive(options) {
+        try lil_archive(cgu, options.keep_object, objects, storage)
+    }
+    return Ok(void)
 }
 
 fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, target: LilTarget) -> i64 {
-    if options.macho_hotpatch || options.keep_object != "" || options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
+    if options.macho_hotpatch || (options.keep_object != "" && !lil_retain_cgu_archive(options)) ||
+       options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
        (target.kind != 1 && (options.opt_level != 0 || coro == "stackless")) { return -1 }
     let configured = unsafe { keel_env_get("KEEL_CGU_COUNT") }
     let requested = parse_i64(configured) ?? { return 0 }
@@ -5915,10 +5934,13 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     let mut lowering = lil_lower_options(options, cgu.target, kind == 1 || kind == 3)
     // A single COFF executable object can discard unused private definitions.
     lowering.coff_executable = coff_executable
-    let scratch = if options.keep_object != "" || (options.retain_debug_object && options.opt_level == 0) { "" }
+    let retain_archive = lil_retain_cgu_archive(options)
+    let keep_single = options.keep_object != "" && !retain_archive
+    let keep_debug = options.retain_debug_object && options.opt_level == 0 && !retain_archive
+    let scratch = if keep_single || keep_debug { "" }
                   else { unsafe { keel_make_temp_dir("keel-lil-") } }
-    let object = if options.keep_object != "" { options.keep_object }
-                 else if options.retain_debug_object && options.opt_level == 0 { output + ".o" }
+    let object = if keep_single { options.keep_object }
+                 else if keep_debug { output + ".o" }
                  else if scratch != "" { path_join(lil_normal_path(scratch), "module.o") } else { "" }
     if object == "" { return lil_backend_status(3, "cannot create LLVM object scratch directory") }
     defer {

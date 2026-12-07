@@ -95,7 +95,7 @@ for runtime_name in keel_rt keel_crypto_rt; do
 done
 # Include all WASM packs, including the standalone and PIC math archives.
 for runtime_glob in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt_*_wasm*.a \
-        "$build"/libkeel_rt_wasip2.a "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
+        "$build"/libkeel_rt_wasip2.a "$build"/libkova_rt_core.a "$build"/libkova_rt_*_wasm*.a "$build"/libkova_rt_wasip2.a; do
     if [[ -f "$runtime_glob" ]]; then
         install -m 644 "$runtime_glob" "$package/lib/${runtime_glob##*/}"
     fi

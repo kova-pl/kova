@@ -19,7 +19,7 @@ STAGE0_LIBRARIES = {
 }
 PRODUCTION_LIBRARIES = {
     "keel_llvm_bridge",
-    "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub",
+    "keel_rt", "keel_rt_compact", "keel_crypto_rt", "keel_rt_obs_stub", "kova_rt_core",
 }
 STAGE0_OBJECT = re.compile(
     r"^(?:lexer|parser|formatter|checker|bmeta|eval|lower|loader)\.cpp\.(?:o|obj)$",

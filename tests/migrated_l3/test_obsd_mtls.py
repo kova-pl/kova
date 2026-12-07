@@ -490,6 +490,11 @@ class ObsdMtlsTests(unittest.TestCase):
         if not stub.is_file():
             raise RuntimeError(f"required runtime stub library missing: {stub}")
 
+        libraries = [stub.resolve()]
+        core = stub.with_name("libkova_rt_core.a")
+        if core.is_file():
+            libraries.append(core.resolve())
+
         # A short, trusted parent also fits Darwin's sockaddr_un path limit.
         shared = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="ko-certs-", dir="/tmp")))
         cls.certs = Certificates(shared, openssl_command())
@@ -502,7 +507,7 @@ class ObsdMtlsTests(unittest.TestCase):
         cls.target_binary = shared / "target"
         result = run(
             [*cc, "-std=c11", "-Wall", "-Wextra", "-I", ROOT / "include",
-             source, stub.resolve(), "-o", cls.target_binary],
+             source, *libraries, "-o", cls.target_binary],
             shared, timeout=30,
         )
         if result.returncode != 0:
