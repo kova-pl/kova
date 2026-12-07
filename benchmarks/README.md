@@ -49,6 +49,13 @@ explicitly with `--suites cross_lang`.
 Missing suite folders or runners are fatal by default; `--allow-missing` is
 only for intentionally partial checkouts or CI bootstrap runs.
 
+`compute_codegen.keel` isolates a counted slice reduction and a rotate-mix
+checksum from the kinds of operations exercised by T1-B. Build the same source
+with both compilers using `-O3`, then alternate five timed invocations of each
+executable and compare the medians. Both executables should print
+`14167971567438027918`. Use `check --emit-llvm --opt=0` to inspect the checks
+and intrinsics before LLVM optimization.
+
 ## Result ownership and ignore policy
 
 Generated `b*/results.json` and `b*/results.md` reports are runner-owned
