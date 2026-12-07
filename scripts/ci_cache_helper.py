@@ -149,12 +149,22 @@ def bridge_section(path: Path) -> str:
         text = path.read_text(encoding="utf-8")
     except OSError as error:
         raise CacheError(f"cannot read {path}: {error}") from error
-    marker = text.find("if(KEEL_PREBUILT_LLVM_BRIDGE)")
+    marker = -1
+    search = 0
+    while True:
+        candidate = text.find("if(KEEL_PREBUILT_LLVM_BRIDGE)", search)
+        if candidate < 0:
+            break
+        line_end = text.find("\n", candidate)
+        if line_end < 0:
+            break
+        body = text[line_end + 1 :]
+        if "add_library(keel_llvm_bridge" in body.split("\nendif()", 1)[0]:
+            marker = candidate
+            break
+        search = line_end + 1
     if marker < 0:
         raise CacheError(f"{path} does not define the LLVM bridge section")
-    end = text.find("\n", marker)
-    if end < 0:
-        raise CacheError(f"unterminated LLVM bridge section in {path}")
     depth = 0
     index = marker
     while index < len(text):

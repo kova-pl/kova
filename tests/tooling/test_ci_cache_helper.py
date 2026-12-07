@@ -75,8 +75,16 @@ class RepositoryFixture(unittest.TestCase):
     def cmake_document() -> str:
         return """\
 cmake_minimum_required(VERSION 3.20)
+if(KEEL_PREBUILT_LLVM_BRIDGE)
+    project(keelc VERSION 0.2.0 LANGUAGES C)
+else()
+    project(keelc VERSION 0.2.0 LANGUAGES C CXX)
+endif()
 set(_keel_bridge_libs bridge)
 if(KEEL_PREBUILT_LLVM_BRIDGE)
+    if(NOT EXISTS "${KEEL_PREBUILT_LLVM_BRIDGE}")
+        message(FATAL_ERROR "missing bridge")
+    endif()
     add_library(keel_llvm_bridge STATIC IMPORTED)
 else()
     add_executable(keel_llvm_bridge_worker native/llvm_bridge/llvm_bridge.cpp)
