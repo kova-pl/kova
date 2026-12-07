@@ -151,17 +151,12 @@ typedef struct {
     int64_t values[KEEL_OBS_FIELD_COUNT];
 } keel_obs_scalars_t;
 
+/* The C runtime no longer exports a predicate VM ABI. Callers use the pure
+ * Kova implementation in `rt.obs.pred_vm`; the stub evaluates plans internally. */
+
 /* Wire structs use native little-endian layout on the supported targets. Computes
  * the frame CRC with the header's crc32 bytes treated as zero. */
 uint32_t keel_obs_wire_crc32(const keel_obs_wire_hdr_t *header, const void *payload);
-
-/* A source operand must have been defined by an earlier instruction. Only the
- * final instruction may return. The evaluator requires this verified plan and
- * receives scalar values by value, with no instruction that accesses host memory. */
-bool keel_obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
-                          uint64_t allowed_field_mask, uint64_t sensitive_mask);
-bool keel_obs_pred_eval(const keel_obs_pred_insn_t *plan, uint32_t count,
-                        keel_obs_scalars_t scalars);
 
 #define KEEL_OBS_MAX_POOL_BYTES (8u * 1024u * 1024u)
 #define KEEL_OBS_MAX_LEASE_KEYS 1024u

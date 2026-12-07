@@ -315,85 +315,6 @@ static void wire_abi_and_crc(void) {
     }
 }
 
-static void valid_predicates(void) {
-    const struct {
-        keel_obs_pred_opcode_t op;
-        int64_t a;
-        int64_t b;
-        bool result;
-    } cases[] = {
-        {KEEL_OBS_PRED_EQ, 1, 1, true}, {KEEL_OBS_PRED_EQ, 1, 2, false},
-        {KEEL_OBS_PRED_NE, -1, 1, true}, {KEEL_OBS_PRED_NE, 1, 1, false},
-        {KEEL_OBS_PRED_LT, -1, 0, true}, {KEEL_OBS_PRED_LT, 0, 0, false},
-        {KEEL_OBS_PRED_LE, 1, 1, true}, {KEEL_OBS_PRED_LE, 2, 1, false},
-        {KEEL_OBS_PRED_GT, 0, -1, true}, {KEEL_OBS_PRED_GT, 0, 0, false},
-        {KEEL_OBS_PRED_GE, 1, 1, true}, {KEEL_OBS_PRED_GE, 1, 2, false},
-        {KEEL_OBS_PRED_AND, 1, 2, true}, {KEEL_OBS_PRED_AND, 0, 2, false},
-        {KEEL_OBS_PRED_OR, 0, 2, true}, {KEEL_OBS_PRED_OR, 0, 0, false},
-        {KEEL_OBS_PRED_NOT, 0, 2, true}, {KEEL_OBS_PRED_NOT, 1, 0, false},
-        {KEEL_OBS_PRED_BITAND, 1, 3, true}, {KEEL_OBS_PRED_BITAND, 1, 2, false},
-    };
-    for (size_t i = 0; i < ARRAY_COUNT(cases); ++i) {
-        keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX] = {
-            [0] = {KEEL_OBS_PRED_LOAD_FIELD, 0, 0, 0, 0, 0},
-            [1] = {KEEL_OBS_PRED_CONST_I64, 1, 0, 0, 0, cases[i].b},
-            [2] = {(uint8_t)cases[i].op, 2, 0, 1, 0, 0},
-            [KEEL_OBS_PRED_MAX - 1] = {KEEL_OBS_PRED_RET, 0, 2, 0, 0, 0},
-        };
-        const keel_obs_scalars_t scalars = {{cases[i].a, 0, sentinel}};
-        CHECK(keel_obs_pred_verify(plan, ARRAY_COUNT(plan), 1, 0));
-        CHECK(keel_obs_pred_eval(plan, ARRAY_COUNT(plan), scalars) == cases[i].result);
-    }
-}
-
-static uint32_t next_random(uint32_t *rng) {
-    *rng ^= *rng << 13;
-    *rng ^= *rng >> 17;
-    *rng ^= *rng << 5;
-    return *rng;
-}
-
-static void malformed_predicates(void) {
-    uint32_t rng = 0x6e2b0d9du;
-    for (uint32_t iteration = 0; iteration < 100000; ++iteration) {
-        keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX] = {0};
-        uint32_t count = 4 + next_random(&rng) % (KEEL_OBS_PRED_MAX - 3);
-        for (uint32_t i = 0; i < count - 1; ++i) {
-            const uint8_t dst = (uint8_t)(next_random(&rng) % 14);
-            plan[i] = (keel_obs_pred_insn_t){KEEL_OBS_PRED_CONST_I64, dst, 0, 0, 0,
-                                             next_random(&rng)};
-        }
-        plan[0].dst = 0;
-        plan[count - 1] = (keel_obs_pred_insn_t){KEEL_OBS_PRED_RET, 0, 0, 0, 0, 0};
-        keel_obs_pred_insn_t *insn = &plan[1 + next_random(&rng) % (count - 2)];
-        const keel_obs_pred_insn_t *input = plan;
-        switch (iteration % 12) {
-        case 0: *insn = (keel_obs_pred_insn_t){KEEL_OBS_PRED_LOAD_FIELD, 0, 0, 0, 2, 0}; break;
-        case 1: *insn = (keel_obs_pred_insn_t){KEEL_OBS_PRED_LOAD_FIELD, 0, 0, 0, 1, 0}; break;
-        case 2: insn->op = (uint8_t)(14 + next_random(&rng) % 242); break;
-        case 3: insn->dst = (uint8_t)(16 + next_random(&rng) % 240); break;
-        case 4: insn->src1 = (uint8_t)(16 + next_random(&rng) % 240); break;
-        case 5: count = 33 + next_random(&rng) % 0xffff0000u; break;
-        case 6: plan[count - 1].op = KEEL_OBS_PRED_CONST_I64; break;
-        case 7: *insn = (keel_obs_pred_insn_t){KEEL_OBS_PRED_NOT, 0, 15, 0, 0, 0}; break;
-        case 8: *insn = (keel_obs_pred_insn_t){KEEL_OBS_PRED_EQ, 0, 0, 15, 0, 0}; break;
-        case 9: insn->op = KEEL_OBS_PRED_RET; break;
-        case 10:
-            *insn = (keel_obs_pred_insn_t){
-                KEEL_OBS_PRED_LOAD_FIELD, 0, 0, 0, 3 + next_random(&rng) % 100, 0,
-            };
-            break;
-        case 11:
-            if (next_random(&rng) & 1)
-                input = NULL;
-            else
-                count = 0;
-            break;
-        }
-        CHECK(!keel_obs_pred_verify(input, count, 5, 4));
-    }
-}
-
 static bool contains_bytes(const void *buffer, size_t len, const void *token, size_t token_len) {
     const unsigned char *bytes = buffer;
     for (size_t i = 0; i + token_len <= len; ++i) {
@@ -1841,8 +1762,6 @@ int main(void) {
         void (*run)(void);
     } cases[] = {
         {"wire ABI, golden CRC and 28 Tier-0 sites", wire_abi_and_crc},
-        {"all predicate opcodes and 32-op limit", valid_predicates},
-        {"100,000 malformed predicate plans", malformed_predicates},
         {"double-blind sensitive fields and ring bytes", sensitive_fields_are_double_blind},
         {"200,000 miss attempts and pool cap", miss_storm_and_pool},
         {"DROP_NEWEST and empty/partial page accounting", drop_newest_and_page_budget},

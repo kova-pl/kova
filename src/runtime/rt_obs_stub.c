@@ -90,8 +90,8 @@ uint32_t keel_obs_wire_crc32(const keel_obs_wire_hdr_t *header, const void *payl
     return ~keel_crc32_update(crc, payload, header->payload_len);
 }
 
-bool keel_obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
-                          uint64_t allowed_field_mask, uint64_t sensitive_mask) {
+static bool obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
+                            uint64_t allowed_field_mask, uint64_t sensitive_mask) {
     if (!plan || !count || count > KEEL_OBS_PRED_MAX)
         return false;
 
@@ -118,8 +118,8 @@ bool keel_obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
     return false;
 }
 
-bool keel_obs_pred_eval(const keel_obs_pred_insn_t *plan, uint32_t count,
-                        keel_obs_scalars_t scalars) {
+static bool obs_pred_eval(const keel_obs_pred_insn_t *plan, uint32_t count,
+                          const int64_t scalars[KEEL_OBS_FIELD_COUNT]) {
     int64_t regs[16] = {0};
     for (uint32_t i = 0; i < count; ++i) {
         const keel_obs_pred_insn_t p = plan[i];
@@ -127,7 +127,7 @@ bool keel_obs_pred_eval(const keel_obs_pred_insn_t *plan, uint32_t count,
         int64_t value;
         switch (p.op) {
         case KEEL_OBS_PRED_NOP: continue;
-        case KEEL_OBS_PRED_LOAD_FIELD: value = scalars.values[p.field_idx]; break;
+        case KEEL_OBS_PRED_LOAD_FIELD: value = scalars[p.field_idx]; break;
         case KEEL_OBS_PRED_CONST_I64: value = p.imm; break;
         case KEEL_OBS_PRED_EQ: value = a == b; break;
         case KEEL_OBS_PRED_NE: value = a != b; break;
@@ -405,12 +405,10 @@ keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker_id,
         } else {
             if (--worker->attempts == 0)
                 atomic_store_explicit(&worker->exhausted, true, memory_order_relaxed);
-            keel_obs_scalars_t scalars;
             for (uint32_t i = 0; i < KEEL_OBS_FIELD_COUNT; ++i)
-                scalars.values[i] = event.fields[i] =
-                    (stub->projection & (1u << i)) ? event.fields[i] : 0;
+                event.fields[i] = (stub->projection & (1u << i)) ? event.fields[i] : 0;
             result = KEEL_OBS_EMIT_FILTERED;
-            if (keel_obs_pred_eval(stub->plan, stub->count, scalars)) {
+            if (obs_pred_eval(stub->plan, stub->count, event.fields)) {
                 uint64_t published = atomic_load_explicit(&worker->published, memory_order_relaxed);
                 uint32_t head = (uint32_t)published;
                 uint32_t tail = atomic_load_explicit(&worker->tail, memory_order_acquire);
@@ -508,8 +506,8 @@ static keel_obs_status_t open_lease(keel_obs_stub_t *stub, keel_obs_payload_t *b
         (probe && ttl < stub->config.probe_window_ns))
         return KEEL_OBS_BAD_REQUEST;
     const keel_obs_tier0_site_t *anchor = &keel_obs_tier0_sites[site - 1];
-    if (!keel_obs_pred_verify(req->plan, req->count, anchor->allowed_field_mask,
-                              anchor->sensitive_mask))
+    if (!obs_pred_verify(req->plan, req->count, anchor->allowed_field_mask,
+                         anchor->sensitive_mask))
         return KEEL_OBS_BAD_REQUEST;
 
     if (!workers_quiescent(stub))
