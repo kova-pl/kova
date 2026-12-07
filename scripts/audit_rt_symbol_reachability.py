@@ -41,6 +41,16 @@ IR_DEFINITION = re.compile(
     rf'|@(?:"({IDENT})"|({IDENT})(?![\w.$-]))[ \t]*=(?![ \t]*extern(?:al|_weak)\b))',
     re.M,
 )
+MAP_NAME = re.compile(r"[A-Za-z_.$][\w.$]*", re.ASCII)
+MACH_OBJECT = re.compile(r"^\s*\[\s*(\d+)\]\s+(.+)$")
+MACH_SYMBOL = re.compile(r"^\s*(0x[\da-f]+)\s+0x[\da-f]+\s+\[\s*(\d+)\]\s+(\S+)\s*$", re.I)
+GNU_ROW = re.compile(
+    r"^\s*(?:(?:\.[^\s]+|\*fill\*)\s+)?(0x[\da-f]+)\s+(?:(0x[\da-f]+)(?:\s+|$))?(.*?)\s*$",
+    re.I,
+)
+LLD_ROW = re.compile(r"^\s*([\da-f]+)\s+[\da-f]+\s+[\da-f]+\s+\d+\s+(.+?)\s*$", re.I)
+LLD_INPUT = re.compile(r"^(.+?):\(\..*\)$")
+ARCHIVE_MEMBER = re.compile(r"^(.+\.(?:a|lib))\((.+)\)$", re.I)
 
 FILE_SUBSYSTEM = {
     "bytes": "mem", "carrier": "sched", "collections": "mem", "coro": "sched",
@@ -188,10 +198,9 @@ def nm_undefined(output):
             yield match[1]
 
 
-def nm_symbols(path, commands, *, undefined=False):
+def read_nm(path, commands):
     fmt = object_format(path)
     failures = []
-    parse = nm_undefined if undefined else nm_definitions
     for command in commands:
         try:
             result = subprocess.run([command, "-P", "-g", str(path.resolve())],
@@ -203,9 +212,24 @@ def nm_symbols(path, commands, *, undefined=False):
         # Some nm versions return success for a bitcode archive they could
         # not decode. Treat reported inspection errors as tool failures.
         if result.returncode == 0 and not re.search(r"error:|plugin needed", result.stderr, re.I):
-            return {normalize(name, fmt) for name in parse(result.stdout)}
+            return result.stdout, fmt
         failures.append(f"{Path(command).name}: {result.stderr.strip() or result.returncode}")
     raise ValueError(f"cannot read symbols from {path}: " + "; ".join(failures or ["install llvm-nm or nm"]))
+
+
+def nm_symbols(path, commands, *, undefined=False):
+    output, fmt = read_nm(path, commands)
+    parse = nm_undefined if undefined else nm_definitions
+    return {normalize(name, fmt) for name in parse(output)}
+
+
+def binary_definitions(path, commands):
+    output, fmt = read_nm(path, commands)
+    defined = defaultdict(set)
+    for line in output.splitlines():
+        for name in nm_definitions(line):
+            defined[normalize(name, fmt)].add(int(line.split()[2], 16))
+    return defined
 
 
 def seed_symbol_list(path, candidates):
@@ -344,25 +368,192 @@ def print_reachability(report):
           + (", ".join(f"`{name}`" for name in report["kova_exports"]) or "none"))
 
 
+def mach_map_symbols(lines):
+    objects = {}
+    table = None
+    for line in lines:
+        if line.startswith("#"):
+            heading = line[1:].strip()
+            if heading in ("Object files:", "Sections:", "Symbols:", "Dead Stripped Symbols:"):
+                table = heading
+        elif table == "Object files:" and (match := MACH_OBJECT.fullmatch(line)):
+            objects[match[1]] = match[2].strip()
+        elif table == "Symbols:" and (match := MACH_SYMBOL.fullmatch(line)):
+            address, index, name = match.groups()
+            if index in objects:
+                yield normalize(name, "macho"), int(address, 16), objects[index]
+
+
+def gnu_map_symbols(lines):
+    # The discarded-section prefix can contain the same input sections as
+    # the live map. Only follow input ownership in the final memory map.
+    for index, line in enumerate(lines):
+        if line.strip() == "Linker script and memory map":
+            lines = lines[index + 1:]
+            break
+    provider = None
+    for line in lines:
+        if match := GNU_ROW.fullmatch(line):
+            address, size, tail = match.groups()
+            if size is not None:
+                provider = tail if ARCHIVE_MEMBER.fullmatch(tail) or tail.endswith((".o", ".obj")) else None
+            elif provider and MAP_NAME.fullmatch(tail):
+                yield tail, int(address, 16), provider
+        elif line.strip():
+            provider = None
+
+
+def lld_map_symbols(lines):
+    provider = None
+    for line in lines:
+        if match := LLD_ROW.fullmatch(line):
+            address, tail = match.groups()
+            if input_section := LLD_INPUT.fullmatch(tail):
+                provider = input_section[1]
+            elif provider and not tail.startswith(".") and MAP_NAME.fullmatch(tail):
+                yield tail, int(address, 16), provider
+            elif tail.startswith("."):
+                provider = None
+
+
+def read_link_map(path):
+    lines = read_text(path).splitlines()
+    if "# Object files:" in lines and "# Symbols:" in lines:
+        rows = mach_map_symbols(lines)
+    elif any(line.split() == ["VMA", "LMA", "Size", "Align", "Out", "In", "Symbol"] for line in lines):
+        rows = lld_map_symbols(lines)
+    else:
+        rows = gnu_map_symbols(lines)
+    providers = defaultdict(set)
+    for name, address, provider in rows:
+        providers[name].add((address, provider))
+    return providers
+
+
+def is_archive_provider(provider, archive, bases):
+    member = ARCHIVE_MEMBER.fullmatch(provider)
+    if not member:
+        return False
+    path = Path(member[1])
+    if path.is_absolute():
+        return path.resolve() == archive
+    return any((base / path).resolve() == archive for base in bases)
+
+
+def check_provider(name, definitions, kova, rows, archive, bases):
+    missing_from = [label for label, symbols in (("Kova archive", kova), ("final binary", definitions))
+                    if name not in symbols]
+    if missing_from:
+        return {"status": "missing", "detail": "absent from " + " and ".join(missing_from)}
+    addresses = definitions[name]
+    matched = {(address, provider) for address, provider in rows if address in addresses}
+    if not matched:
+        if rows:
+            actual = ", ".join(f"{address:#x}" for address in sorted(addresses))
+            mapped = ", ".join(f"{address:#x}" for address in sorted({address for address, _ in rows}))
+            detail = f"binary address {actual} differs from link map address {mapped}"
+        else:
+            detail = "no live link map entry proves the provider"
+        return {"status": "unproven", "detail": detail}
+    providers = sorted({provider for _, provider in matched})
+    if len(providers) != 1 or {address for address, _ in matched} != addresses:
+        return {"status": "unproven", "detail": "ambiguous or incomplete link map ownership",
+                "providers": providers}
+    if is_archive_provider(providers[0], archive, bases):
+        return {"status": "verified", "providers": providers}
+    return {"status": "shadowed", "detail": "final definition comes from " + providers[0],
+            "providers": providers}
+
+
+def verify_final_link(args, root):
+    commands = nm_commands(args.nm)
+    archive = args.rt_core_archive.resolve()
+    kova = nm_symbols(archive, commands)
+    if args.c_runtime_archive:
+        c_paths = [args.c_runtime_archive]
+    else:
+        c_paths = sorted(path for path in args.c_objects.rglob("*")
+                         if path.suffix in (".o", ".obj") and path.is_file())
+        if not c_paths:
+            raise ValueError(f"no .o or .obj files found in {args.c_objects}")
+    c_providers = set().union(*(nm_symbols(path, commands) for path in c_paths))
+    definitions = binary_definitions(args.binary, commands)
+    seed_evidence = []
+    if args.expect_kova:
+        expected = {name.strip() for group in args.expect_kova for name in group.split(",")}
+        if not all(MAP_NAME.fullmatch(name) for name in expected):
+            raise ValueError("--expect-kova requires comma-separated symbol names")
+    else:
+        exports = kova | kova_exports(root)
+        seed, seed_evidence = seed_references(args, root, exports)
+        expected = (exports & definitions.keys()) - seed
+
+    link_map = read_link_map(args.link_map) if args.link_map else {}
+    bases = () if not args.link_map else (Path.cwd(), args.link_map.parent, args.binary.parent)
+    results = {name: check_provider(name, definitions, kova, link_map.get(name, ()), archive, bases)
+               for name in sorted(expected)}
+    passed = bool(results) and all(result["status"] == "verified" for result in results.values())
+    return {
+        "passed": passed, "expected_archive": relative(args.rt_core_archive, root),
+        "kova_providers": sorted(kova), "c_providers": sorted(c_providers),
+        "duplicates": sorted(kova & c_providers), "seed_evidence": seed_evidence,
+        "symbols": results,
+    }
+
+
+def print_verification(report):
+    print(f'Exported definitions — {len(report["kova_providers"])} Kova, {len(report["c_providers"])} C')
+    print(f'Duplicate definitions ({len(report["duplicates"])}) — ' + (", ".join(report["duplicates"]) or "none"))
+    if not report["symbols"]:
+        print("No active non-seed Kova exports found in the final binary.")
+    for name, result in report["symbols"].items():
+        if result["status"] == "verified":
+            print(f'  verified {name} <- {result["providers"][0]}')
+        else:
+            print(f'- expected {name} <- {report["expected_archive"]}')
+            print(f'+ {result["status"]} {name} — {result["detail"]}')
+    print("Final-link provider verification " + ("PASS" if report["passed"] else "FAIL"))
+
+
 def main(argv=None, *, root=ROOT):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--audit-reachability", action="store_true", help="audit runtime references (default)")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--audit-reachability", action="store_true", help="audit runtime references (default)")
+    mode.add_argument("--verify-final-link", action="store_true", help="verify final native link providers")
     parser.add_argument("--json", action="store_true", help="emit a JSON report")
     parser.add_argument("--nm", "--llvm-nm", help="path or name of an nm-compatible executable")
     seed = parser.add_mutually_exclusive_group()
     seed.add_argument("--seed-bc", type=Path, help="seed bitcode or textual LLVM IR")
     seed.add_argument("--seed-symbols-file", type=Path, help="seed undefined names, one per line or nm output")
     parser.add_argument("--prod-obj", type=Path, help="read production undefined symbols from a native object")
+    parser.add_argument("--rt-core-archive", type=Path, help="Kova runtime core archive")
+    c_runtime = parser.add_mutually_exclusive_group()
+    c_runtime.add_argument("--c-runtime-archive", type=Path, help="C runtime archive")
+    c_runtime.add_argument("--c-objects", type=Path, help="directory of C runtime object files")
+    parser.add_argument("--binary", type=Path, help="final linked executable with symbols")
+    parser.add_argument("--link-map", type=Path, help="linker map from the binary's link; needed for provider proof")
+    parser.add_argument("--expect-kova", action="append",
+                        help="comma-separated symbols to verify (default: active non-seed Kova exports)")
     args = parser.parse_args(argv)
+    if args.verify_final_link:
+        if not (args.rt_core_archive and (args.c_runtime_archive or args.c_objects) and args.binary):
+            parser.error("--verify-final-link requires --rt-core-archive, --binary, and --c-runtime-archive or --c-objects")
+        if args.prod_obj:
+            parser.error("--prod-obj applies to reachability only")
+    elif any((args.rt_core_archive, args.c_runtime_archive, args.c_objects, args.binary, args.link_map,
+              args.expect_kova)):
+        parser.error("archive, binary and linker map options require --verify-final-link")
     try:
-        report = audit_reachability(args, root)
+        report = verify_final_link(args, root) if args.verify_final_link else audit_reachability(args, root)
     except (OSError, ValueError) as error:
         parser.exit(2, f"{parser.prog}: {error}\n")
     if args.json:
         print(json.dumps(report, indent=2, sort_keys=True))
+    elif args.verify_final_link:
+        print_verification(report)
     else:
         print_reachability(report)
-    return 0
+    return int(args.verify_final_link and not report["passed"])
 
 
 if __name__ == "__main__":

@@ -178,5 +178,152 @@ class ReachabilityTests(AuditFixture):
                          report["totals"]["production_only"])
 
 
+class FinalLinkTests(AuditFixture):
+    symbol = "keel_sched_switch"
+
+    def setup_link(self, macho=False, c_objects=False):
+        magic = b"\xcf\xfa\xed\xfe" if macho else b"\x7fELF"
+        archive_bytes = b"!<arch>\n" + b"sched.o/        0           0     0     100644  4         `\n" + magic
+        self.kova = self.write("libkova_rt_core.a", archive_bytes)
+        self.c = self.write("c runtime/rt_sched.o" if c_objects else "libkeel_runtime.a",
+                            magic if c_objects else archive_bytes)
+        self.binary = self.write("program", magic)
+        self.prefix = "_" if macho else ""
+        prefix = self.prefix
+        self.outputs = {
+            self.kova.resolve(): f"sched.o:\n{prefix}{self.symbol} T 0 8\n{prefix}keel_seed_sched T 8 8\n"
+                                 f"{prefix}keel_archived_only T 10 8\n{prefix}keel_imported U\n",
+            self.c.resolve(): f"rt_sched.o:\n{prefix}{self.symbol} T 0 8\n{prefix}keel_c_only T 8 8\n",
+            self.binary.resolve(): f"{prefix}{self.symbol} T 1000 8\n{prefix}keel_seed_sched T 1008 8\n"
+                                   f"{prefix}keel_imported U\n",
+        }
+        mock = patch.object(audit.subprocess, "run", side_effect=self.fixture_nm)
+        mock.start()
+        self.addCleanup(mock.stop)
+        self.arguments = ["--verify-final-link", "--nm", "fixture-nm", "--rt-core-archive", self.kova,
+                          "--binary", self.binary]
+        self.arguments += ["--c-objects", self.c.parent] if c_objects else ["--c-runtime-archive", self.c]
+
+    def fixture_nm(self, command, **kwargs):
+        self.assertEqual(command[:3], ["fixture-nm", "-P", "-g"])
+        return subprocess.CompletedProcess(command, 0, self.outputs[Path(command[-1])], "")
+
+    def verify(self, fmt, map_provider, address="1000", *, seed=None):
+        kova = self.kova.name + "(sched.o)"
+        if fmt == "macho":
+            map_text = f"""
+                # Path: program
+                # Arch: arm64
+                # Object files:
+                [  0] linker synthesized
+                [  1] {map_provider}
+                [  2] {kova}
+                # Sections:
+                0x1000 0x10 __TEXT __text
+                # Symbols:
+                # Address Size File Name
+                0x{address} 0x8 [  1] _{self.symbol}
+                # Dead Stripped Symbols:
+                0x1000 0x8 [  2] _{self.symbol}
+            """
+        elif fmt == "gnu":
+            map_text = f"""
+                Archive member included to satisfy reference by file (symbol)
+                {kova} main.o ({self.symbol})
+
+                Discarded input sections
+                 .text.{self.symbol}
+                                0x00001000 0x8 {kova}
+                                0x00001000 {self.symbol}
+
+                Linker script and memory map
+
+                .text           0x00001000       0x8
+                 .text.{self.symbol}
+                                0x{address} 0x8 {map_provider}
+                                0x{address} {self.symbol}
+            """
+        else:
+            map_text = f"""
+                     VMA      LMA     Size Align Out     In      Symbol
+                    1000     1000       10     8 .text
+                 {address}     {address}        8     8         {map_provider}:(.text.{self.symbol})
+                 {address}     {address}        8     1                 {self.symbol}
+                    1008     1008        8     8         {kova}:(.text.keel_seed_sched)
+                    1008     1008        8     1                 keel_seed_sched
+            """
+        link_map = self.write("program.map", map_text)
+        arguments = [*self.arguments, "--link-map", link_map]
+        if seed is not None:
+            arguments.extend(["--seed-symbols-file", seed])
+        else:
+            arguments.extend(["--expect-kova", self.symbol])
+        return self.run_json(*arguments)
+
+    def assert_provider_wins(self, fmt):
+        kova = "libkova_rt_core.a(sched.o)"
+        code, report = self.verify(fmt, kova)
+        self.assertEqual(code, 0)
+        self.assertTrue(report["passed"])
+        self.assertEqual(report["duplicates"], [self.symbol])
+        self.assertEqual(report["symbols"][self.symbol], {"status": "verified", "providers": [kova]})
+        self.assertNotIn("keel_imported", report["kova_providers"])
+
+    def assert_c_shadows(self, fmt, c_provider):
+        code, report = self.verify(fmt, c_provider)
+        self.assertEqual(code, 1)
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["symbols"][self.symbol]["status"], "shadowed")
+        self.assertEqual(report["symbols"][self.symbol]["providers"], [c_provider])
+
+    def test_macos_link_map_proves_kova_or_exposes_archive_shadow(self):
+        self.setup_link(macho=True)
+        self.assert_provider_wins("macho")
+        self.assert_c_shadows("macho", "libkeel_runtime.a(rt_sched.o)")
+
+    def test_gnu_link_map_ignores_discarded_kova_member_when_c_wins(self):
+        self.setup_link()
+        self.assert_provider_wins("gnu")
+        self.assert_c_shadows("gnu", "libkeel_runtime.a(rt_sched.o)")
+
+    def test_lld_link_map_also_supports_loose_c_objects(self):
+        self.setup_link(c_objects=True)
+        self.assert_provider_wins("lld")
+        self.assert_c_shadows("lld", "c runtime/rt_sched.o")
+
+    def test_default_expectations_skip_seed_and_inactive_kova_exports(self):
+        self.setup_link()
+        seed = self.write("seed.txt", "keel_seed_sched\n")
+        status, report = self.verify("lld", "libkova_rt_core.a(sched.o)", seed=seed)
+        self.assertEqual(status, 0)
+        self.assertEqual(list(report["symbols"]), [self.symbol])
+
+    def test_explicit_list_reports_exact_missing_and_unproven_providers(self):
+        self.setup_link()
+        names = f"{self.symbol},keel_archived_only,keel_imported"
+        code, report = self.run_json(*self.arguments, "--expect-kova", names)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["symbols"], {
+            self.symbol: {"status": "unproven", "detail": "no live link map entry proves the provider"},
+            "keel_archived_only": {"status": "missing", "detail": "absent from final binary"},
+            "keel_imported": {"status": "missing", "detail": "absent from Kova archive and final binary"},
+        })
+        stdout = io.StringIO()
+        with redirect_stdout(stdout):
+            status = audit.main([*map(str, self.arguments), "--expect-kova", names], root=self.root)
+        self.assertEqual(status, 1)
+        self.assertIn("- expected keel_archived_only <- libkova_rt_core.a", stdout.getvalue())
+        self.assertIn("+ missing keel_archived_only — absent from final binary", stdout.getvalue())
+
+    def test_map_with_wrong_address_or_same_archive_basename_cannot_pass(self):
+        self.setup_link()
+        code, report = self.verify("gnu", "libkova_rt_core.a(sched.o)", address="1010")
+        self.assertEqual(code, 1)
+        self.assertEqual(report["symbols"][self.symbol], {
+            "status": "unproven", "detail": "binary address 0x1000 differs from link map address 0x1010",
+        })
+        self.assert_c_shadows("gnu", "different/libkova_rt_core.a(sched.o)")
+
+
 if __name__ == "__main__":
     unittest.main()
