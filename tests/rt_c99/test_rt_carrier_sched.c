@@ -396,6 +396,19 @@ static void run_recycled_task(keel_local_sched_t* local, Lease* lease) {
 }
 static void visit_recycled_task(void* arg) { INCREMENT((TEST_ATOMIC(size_t)*)arg, SEQ_CST); }
 
+static void test_ws_reuses_idle_carrier(void) {
+    if (!keel_stack_can_cache_locally(NULL)) return;
+    keel_ws_sched_t* ws = create_ws(1, 0);
+    Lease first = {0}, second = {0};
+    SPAWN(ws, ws, cancel_recycled_task, &first);
+    CHECK(IDLE(ws, ws, 5));
+    SPAWN(ws, ws, cancel_recycled_task, &second);
+    CHECK(IDLE(ws, ws, 5));
+    CHECK(first.record == second.record && first.stack == second.stack);
+    CHECK(keel_ws_sched_stack_stats(ws).total_allocated == 1);
+    DRAINED_DESTROY(ws, ws, 2);
+}
+
 static void test_recycled_fiber_lifetime(void) {
     if (!keel_stack_can_cache_locally(NULL)) return;
     keel_local_sched_t* local = keel_local_sched_create(0); CHECK(local != NULL); Lease first = {0}, second = {.retain_waker = true}, third = {0};
@@ -416,13 +429,18 @@ static void reclaim_spawner(void* arg) { ReclaimRace* race = arg;
     semaphore_release(&race->spawned); ACQUIRE(&race->finish);
 }
 static void finish_immediately(void* arg) { (void)arg; }
+static void block_worker(void* arg) { ACQUIRE((test_semaphore_t*)arg); }
 
 static void test_concurrent_idle_stack_reclaim(void) {
     if (!keel_stack_can_cache_locally(NULL)) return;
     keel_ws_sched_t* sched = create_ws(1, 0); ReclaimRace race = {.sched = sched}; semaphore_init(&race.main_arrived); semaphore_init(&race.worker_arrived);
     semaphore_init(&race.spawned); semaphore_init(&race.child_release); semaphore_init(&race.finish); const unsigned rounds = 256;
-    for (unsigned round = 0; round < rounds; ++round) { const size_t warm = KEEL_EXEC_CACHE_CAPACITY - (round ? 2 : 0);
-        for (size_t i = 0; i < warm; ++i) SPAWN(ws, sched, finish_immediately, NULL);
+    test_semaphore_t warm_gate;
+    semaphore_init(&warm_gate);
+    for (unsigned round = 0; round < rounds; ++round) {
+        SPAWN(ws, sched, block_worker, &warm_gate);
+        for (size_t i = 1; i < KEEL_EXEC_CACHE_CAPACITY; ++i) SPAWN(ws, sched, finish_immediately, NULL);
+        semaphore_release(&warm_gate);
         CHECK(IDLE(ws, sched, 10)); CHECK(keel_ws_sched_stack_stats(sched).cached_stacks == KEEL_EXEC_CACHE_CAPACITY); SPAWN(ws, sched, reclaim_spawner, &race);
         /* Release neither side into the race until both have arrived. */
         semaphore_release(&race.main_arrived); (void)semaphore_take(&race.worker_arrived, 0); (void)keel_ws_sched_reclaim_idle_stacks(sched); ACQUIRE(&race.spawned);
@@ -432,6 +450,7 @@ static void test_concurrent_idle_stack_reclaim(void) {
                 keel_ws_sched_stack_stats(sched).cached_stacks == 0);
     keel_ws_sched_destroy(sched); semaphore_destroy(&race.finish); semaphore_destroy(&race.child_release); semaphore_destroy(&race.spawned);
     semaphore_destroy(&race.worker_arrived); semaphore_destroy(&race.main_arrived);
+    semaphore_destroy(&warm_gate);
 }
 typedef enum {
     WAKE_BEFORE_PARK, WAKE_BEFORE_BLOCK, WAKE_AFTER_SWITCH, WAKE_STALE_WHILE_PARKED
@@ -1230,7 +1249,7 @@ int main(void) {
         test_stack_pool, test_carrier_scope_reuse, test_slab_stack_scale, test_systemstack,
         test_sim_chaos_replay, test_decision_log_shrinking, test_shrink_revisits_faults_after_reducing_steps,
         test_raw_carrier_smoke, test_wait_arbitration, test_scheduler_deadlines,
-        test_deadline_not_starved_by_yield, test_recycled_stack_fp_state, test_recycled_fiber_lifetime,
+        test_deadline_not_starved_by_yield, test_recycled_stack_fp_state, test_recycled_fiber_lifetime, test_ws_reuses_idle_carrier,
         test_concurrent_idle_stack_reclaim, test_park_stress, test_work_stealing_and_stack_churn, test_isolate_migrates_after_park, test_local_affinity, test_os_manager,
         test_worker_idle_sleep, test_ws_pingpong_wake_stress, test_wake_vs_destroy, test_run_next_fairness,
 #if !defined(_WIN32)
