@@ -175,6 +175,10 @@ def exercise(compiler: Path, root: Path) -> None:
     timing = build(timing_options=("--timings", "--json"))
     assert timing["schema"] == schema["schema"]
     assert timing["spans"] == [] and timing["cgu_total"] == 0, timing
+    assert timing["baseline"] == {
+        "schema_version": 1, "trajectory": "hot_noop", "reason": "HIT_VERIFIED",
+        "wall_ns": timing["total_wall_us"] * 1000,
+    }, timing
 
     hit(build())
     executable = output.read_bytes()

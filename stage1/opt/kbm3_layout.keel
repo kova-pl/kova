@@ -6,6 +6,7 @@ package stage1.opt.kbm3_layout
 import std.bytes.{Bytes, ByteBuffer}
 import std.collections.{Vec}
 import std.crypto.{sha256_hex}
+import std.internal.rt.{keel_buf_new, keel_buf_free}
 import std.text.{byte_at}
 
 const HEADER: i64 = 32
@@ -16,6 +17,9 @@ const MAP_THRESHOLD: i64 = 65536
 extern "C" fn keel_cap_require(bit: u64) -> bool
 extern "C" fn keel_rt_host_frozen_read(path: String, limit: i64, map_threshold: i64, view: *mut i64) -> i32
 extern "C" fn keel_rt_host_frozen_release(address: i64, size: i64, mapped: i32)
+extern "C" fn keel_utf8_validate(data: *const u8, size: usize) -> bool
+extern "C" fn keel_buf_push_span(h: i64, data: i64, length: usize)
+extern "C" fn keel_buf_take_text_value(h: i64) -> i64
 
 pub enum Kbm3Error {
     OpenFailed,
@@ -48,6 +52,10 @@ pub struct FrozenImage {
 
 impl FrozenImage {
     pub fn open(path: String, mode: ImageReadMode) -> Result[FrozenImage, Kbm3Error] {
+        return FrozenImage.open_bounded(path, mode, MAX_IMAGE_BYTES)
+    }
+
+    pub fn open_bounded(path: String, mode: ImageReadMode, limit: i64) -> Result[FrozenImage, Kbm3Error] {
         // KEEL_CAP_FS_READ. Check before calling host I/O directly.
         if image_contains_nul(path) || !unsafe { keel_cap_require(1) } {
             return Err(Kbm3Error.OpenFailed)
@@ -60,7 +68,8 @@ impl FrozenImage {
         defer fields.destroy()
         let data = fields.as_mut_ptr()
         let view = unsafe { builtin.ptr_cast[*mut i64](data) }
-        let storage = unsafe { keel_rt_host_frozen_read(path, MAX_IMAGE_BYTES, threshold, view) }
+        let bound = if limit < MAX_IMAGE_BYTES { limit } else { MAX_IMAGE_BYTES }
+        let storage = unsafe { keel_rt_host_frozen_read(path, bound, threshold, view) }
         if storage == -1 { return Err(Kbm3Error.OpenFailed) }
         if storage == -3 { return Err(Kbm3Error.OutOfMemory) }
         if storage == -4 { return Err(Kbm3Error.TooLarge) }
@@ -108,6 +117,21 @@ impl FrozenImage {
             i += 1
         }
         return true
+    }
+
+    // Copy once when a caller needs a String that survives closing the view.
+    pub fn copy_text(self, offset: i64, length: i64) -> Result[String, Kbm3Error] {
+        if offset < 0 || length < 0 || offset > self.size || length > self.size - offset { return Err(Kbm3Error.Truncated) }
+        let count = builtin.lossy_to[usize](length)
+        let data = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](self.address + offset)) }
+        if !unsafe { keel_utf8_validate(data, count) } { return Err(Kbm3Error.InvalidName) }
+        let buffer = unsafe { keel_buf_new() }
+        if buffer == 0 { return Err(Kbm3Error.OutOfMemory) }
+        defer { unsafe { keel_buf_free(buffer) } }
+        unsafe { keel_buf_push_span(buffer, self.address + offset, count) }
+        let text = unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+        if text.len != length { return Err(Kbm3Error.OutOfMemory) }
+        return Ok(text)
     }
 
     fn validate_module(self) -> Result[i64, Kbm3Error] {

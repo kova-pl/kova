@@ -7,6 +7,7 @@ import host_macho_hotpatch
 import llvm_ir_lower
 import runtime_abi
 import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
+import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_backend_pass_stamp}
 import std.collections.{Vec}
 import std.process.{env_get}
 
@@ -25,11 +26,15 @@ fn hcc_configure(options: LilBackendOptions, target: LilTarget, kind: u32) -> Li
     let compiler = hfc_cached_compiler_digest() catch { return LilCacheConfig {} }
     let override = if options.global_cache_dir != "" { options.global_cache_dir } else { context.get(LIL_CACHE_OVERRIDE) ?? "" }
     let root = hac_cgu_cache_root(true, compiler, override)
+    let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
     let debug = if options.opt_level == 0 && target.kind == 1 && unsafe { keel_rt_host_os() } == "linux" {
-        lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") })
+        lazy_dwarf_cgu_mode(dev_mode)
     } else { "" }
+    let llvm = if pipeline_dev_pass_keys(dev_mode) {
+        f"bridge-23/pass={pipeline_backend_pass_stamp(options.opt_level != 0, options.opt_level)}"
+    } else { "bridge-23" }
     let fingerprint = hac_codegen_fingerprint(HacCodegenKey {
-        compiler_digest: compiler, llvm_version: "bridge-23",
+        compiler_digest: compiler, llvm_version: llvm,
         target: target.triple + "\n" + target.data_layout + "\nlink-kind=" + i64_text(builtin.to[i64](kind)) + "\n" + debug,
         opt_level: options.opt_level, release: options.opt_level != 0, verify: options.verify_llvm,
         coro_mode: unsafe { keel_env_get("KEEL_CORO_MODE") }, shared: kind == 2,

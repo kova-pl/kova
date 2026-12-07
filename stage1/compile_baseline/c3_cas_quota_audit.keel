@@ -6,7 +6,7 @@ package compile_baseline
 
 import s0_perf_baseline
 import s1_bounded_emit_buf
-import std.collections.{Vec}
+import std.collections.{HashSet, Vec}
 
 // Five Canonical Quota Categories (Document 01 §8.3) + Toolchain Pin Bucket
 pub const CAT_SHARED_PERSISTENT: i64 = 1
@@ -82,8 +82,10 @@ pub fn c3_audit_cas_inventory(
     min_free_space_bytes: i64,
     available_disk_bytes: i64
 ) -> CasQuotaStats {
-    let seen_dev = Vec[i64].new()
-    let seen_ino = Vec[i64].new()
+    let seen = HashSet[String].create()
+    let pinned = HashSet[String].create()
+    defer seen.destroy()
+    defer pinned.destroy()
 
     let mut logical_sum: i64 = 0
     let mut phys_sum: i64 = 0
@@ -100,22 +102,13 @@ pub fn c3_audit_cas_inventory(
             logical_sum = logical_sum + obj.logical_bytes
             file_cnt = file_cnt + 1
 
-            let mut dup = false
-            let mut k: i64 = 0
-            while k < seen_dev.len() {
-                if seen_dev.index_get(k) == obj.dev_id && seen_ino.index_get(k) == obj.inode_id {
-                    dup = true
-                    break
-                }
-                k = k + 1
+            let identity = if obj.dev_id == 0 && obj.inode_id == 0 { f"unknown/{i}" }
+                           else { f"{obj.dev_id}/{obj.inode_id}" }
+            if obj.pin_reason != PIN_NONE && pinned.insert(identity) {
+                pinned_sum += obj.physical_bytes
             }
-            if !dup {
-                seen_dev.push(obj.dev_id)
-                seen_ino.push(obj.inode_id)
+            if seen.insert(identity) {
                 phys_sum = phys_sum + obj.physical_bytes
-                if obj.pin_reason != PIN_NONE {
-                    pinned_sum = pinned_sum + obj.physical_bytes
-                }
                 if obj.category_bit == CAT_SCRATCH {
                     scratch_sum = scratch_sum + obj.physical_bytes
                 }
@@ -126,9 +119,6 @@ pub fn c3_audit_cas_inventory(
         }
         i = i + 1
     }
-
-    seen_dev.destroy()
-    seen_ino.destroy()
 
     let over_soft = soft_budget_bytes > 0 && phys_sum >= soft_budget_bytes
     let low_disk = available_disk_bytes < min_free_space_bytes

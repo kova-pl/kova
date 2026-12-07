@@ -19,6 +19,12 @@ import std.fmt.{Buf}
 import llvm_ir_lower.{LilLinkAction, LIL_CACHE_OVERRIDE}
 import opt.input_discovery_index.{input_stamp_equal}
 import opt.thinlto_icf_cas.{materialize_thinlto_blob}
+import dev_cache.cas_singleflight.{cas_singleflight_resolve}
+import dev_cache.bundle_range_index.{BundleMemberSlice, r24_validate_member_slice, r24_within_amplification_cap_4x}
+import dev_cache.remote_cost_selector_kernel.{r23_read_range_or_recompute}
+import dev_cache.trust_domain_kernel.{r28_mirror_namespace}
+import dev_cache.blast_canary.{canary_should_sample_action}
+import dev_cache.feature_gate.{DEV_CANARY_DEFAULT_SAMPLE_BPS}
 import dev_cache.link_action_input.{
     LinkActionInput, link_action_key, CachedLinkOutputManifest, DELIVERY_BINARY_ONLY, r27_can_satisfy_delivery,
 }
@@ -526,8 +532,40 @@ fn hac_closed_link_key(action: LilLinkAction, compiler: String, objects: Vec[Str
         toolchain: compiler, objects: objects, libraries: libraries, flags: flags }))
 }
 
-fn hac_restore_link(cache: BuildCas, digest: String, output: String) -> Result[void, String] {
-    let bytes = (try build_cas_get(cache, digest)) ?? { return Err("missing linked executable") }
+fn hac_read_mirror_link(digest: String, record: String) -> Option[Bytes] {
+    let root = unsafe { keel_env_get("KOVA_CAS_MIRROR") }
+    if root == "" { return None }
+    let size = hac_uint(record, "binary_size") ?? 0
+    let recompute_ms = hac_uint(record, "link_wall_ms") ?? 0
+    if size == 0 || size > builtin.bitcast[u64](HAC_ARTIFACT_LIMIT) || recompute_ms == 0 { return None }
+    let namespace = r28_mirror_namespace(unsafe { keel_env_get("KOVA_CAS_MIRROR_DOMAIN") }) ?? { return None }
+    let rtt = build_cli_uint(unsafe { keel_env_get("KOVA_CAS_MIRROR_RTT_MS") }) ?? 1
+    let bandwidth = build_cli_uint(unsafe { keel_env_get("KOVA_CAS_MIRROR_MBPS") }) ?? 1000
+    if !r23_read_range_or_recompute(size, rtt, bandwidth, recompute_ms) { return None }
+    let fs = BuildCacheFs.open(root) catch { return None }
+    defer fs.destroy()
+    let index = fs.read_to_string(namespace + "/" + build_cache_path("ranges", digest), 256) catch { return None }
+    let fields = split_vec(trim(index), "\t")
+    defer fields.destroy()
+    if fields.len() != 4 { return None }
+    let bundle = fields.index_get(0)
+    let total = build_cli_uint(fields.index_get(1)) ?? { return None }
+    let offset = build_cli_uint(fields.index_get(2)) ?? { return None }
+    let length = build_cli_uint(fields.index_get(3)) ?? { return None }
+    if !build_digest_valid(bundle) || length != size || total > 9223372036854775807 || offset > total { return None }
+    let slice = BundleMemberSlice { bundle_total_bytes: builtin.bitcast[i64](total),
+        offset_bytes: builtin.bitcast[i64](offset), length_bytes: builtin.bitcast[i64](length),
+        block_wire_bytes: index.len + builtin.bitcast[i64](length) }
+    if !r24_validate_member_slice(slice) || !r24_within_amplification_cap_4x(slice.length_bytes, slice.block_wire_bytes) { return None }
+    let bytes = fs.read_range(namespace + "/bundles/" + bundle + ".pack", offset, slice.length_bytes) catch { return None }
+    if build_blake3_bytes(bytes) != digest { bytes.destroy(); return None }
+    hfc_debug("range mirror link artifact hit")
+    return Some(bytes)
+}
+
+fn hac_restore_link(cache: BuildCas, digest: String, output: String, record: String) -> Result[void, String] {
+    let local = try build_cas_get(cache, digest)
+    let bytes = local ?? { hac_read_mirror_link(digest, record) ?? { return Err("missing linked executable") } }
     defer bytes.destroy()
     let manifest = CachedLinkOutputManifest { has_unsigned_binary: !bytes.is_empty(),
         has_debug_sidecar: false, contains_traversal_or_symlink_escape: false }
@@ -641,12 +679,12 @@ fn hac_try_link_hit(cache: BuildCas, record: String, action: LilLinkAction, comp
     let key = try hac_closed_link_key(action, compiler, objects, flags, deps, 0)
     if key != build_json_text(record, "key") { return Err("link input cache miss") }
     let blob = build_json_text(record, "binary")
-    try hac_restore_link(cache, blob, action.output)
+    try hac_restore_link(cache, blob, action.output, record)
     hno_record_link(action, deps, blob) catch error { hfc_debug("no-op cache skipped: " + error) }
     return Ok(void)
 }
 
-fn hac_store_link(cache: BuildCas, slot: String, key: String, action: LilLinkAction,
+fn hac_store_link(cache: BuildCas, slot: String, key: String, action: LilLinkAction, elapsed_ms: i64,
                   deps: HacLinkDependencies) -> Result[void, String] {
     let bytes = try hfc_read_bytes(action.output, HAC_ARTIFACT_LIMIT)
     defer bytes.destroy()
@@ -657,6 +695,8 @@ fn hac_store_link(cache: BuildCas, slot: String, key: String, action: LilLinkAct
     writer.begin_object()
     writer.field_str("key", key)
     writer.field_str("binary", digest)
+    writer.field_i64("binary_size", bytes.len())
+    writer.field_i64("link_wall_ms", elapsed_ms)
     hfc_json_write_strings(writer, "files", deps.files)
     hfc_json_write_strings(writer, "missing", deps.missing)
     writer.end_object()
@@ -873,7 +913,9 @@ pub fn hac_cached_link(request: LilLinkAction, link: fn(Vec[String]) -> Result[v
     let now = unsafe { keel_wall_now_ns() }
     // Windows file stamps are FILETIME ticks since 1601.
     let started = if os == "windows" && now > 0 { now / 100 + 116444736000000000 } else { now }
+    let linked_at = unsafe { keel_monotonic_now_ns() }
     link(args) catch { return link(action.args) }
+    let link_wall_ms = ((unsafe { keel_monotonic_now_ns() }) - linked_at) / 1000000 + 1
 
     let reported = Vec[String].new()
     let files = Vec[String].new()
@@ -910,7 +952,7 @@ pub fn hac_cached_link(request: LilLinkAction, link: fn(Vec[String]) -> Result[v
     let current = hac_link_seed(action, os, compiler, objects, flags, true) catch { return Ok(void) }
     if current != seed { return Ok(void) }
     let key = hac_closed_link_key(action, compiler, objects, flags, deps, started) catch { return Ok(void) }
-    hac_store_link(cache, slot, key, action, deps) catch {}
+    hac_store_link(cache, slot, key, action, link_wall_ms, deps) catch {}
     return Ok(void)
 }
 
@@ -1113,17 +1155,44 @@ fn hac_unlock_file(lock: i64) { unsafe { keel_rt_host_unlock_file(lock) } }
 pub fn hac_cached_wasm_chunk(layout: HacCacheLayout, chunk: HacWasmChunk, lock: HacCacheLock,
     compile: fn(HacWasmChunk) -> Result[Bytes, String]) -> Result[HacWasmCached, String] {
     if !build_digest_valid(chunk.key) { return Err("invalid WASM chunk key for `" + chunk.name + "`") }
-    if let Some(bytes) = hac_wasm_lookup(layout, chunk.key) { return Ok(HacWasmCached { bytes: bytes, hit: true }) }
     let acquire = lock.acquire
-    let release = lock.release
-    let held = try acquire(hac_lock_path(layout, chunk.key))
-    defer release(held)
-    if let Some(bytes) = hac_wasm_lookup(layout, chunk.key) { return Ok(HacWasmCached { bytes: bytes, hit: true }) }
-    let bytes = compile(chunk) catch error {
-        return Err(if error == "" { "cannot compile WASM chunk " + chunk.name } else { error })
+    let lookup = || { return hac_wasm_lookup(layout, chunk.key) }
+    let claim = || { return acquire(hac_lock_path(layout, chunk.key)) }
+    let (bytes, hit) = try cas_singleflight_resolve(lookup, claim, lock.release, || {
+        let bytes = compile(chunk) catch error {
+            return Err(if error == "" { "cannot compile WASM chunk " + chunk.name } else { error })
+        }
+        hac_wasm_store(layout, chunk, bytes) catch error { bytes.destroy(); return Err(error) }
+        return Ok(bytes)
+    })
+    if hit && unsafe { keel_env_get("KOVA_COMPILER_DEV") } == "canary" {
+        let requested = build_cli_uint(unsafe { keel_env_get("KOVA_DEV_CANARY_SAMPLE_BPS") }) ??
+            builtin.bitcast[u64](DEV_CANARY_DEFAULT_SAMPLE_BPS)
+        let rate = if requested <= 10000 { builtin.bitcast[i64](requested) } else { DEV_CANARY_DEFAULT_SAMPLE_BPS }
+        let id = builtin.bitcast[i64](hac_hex_prefix(chunk.key, 16))
+        if canary_should_sample_action(id, 0, rate) {
+            let checked = compile(chunk) catch error { bytes.destroy(); return Err(error) }
+            if checked.eq(bytes) {
+                checked.destroy()
+                hfc_debug("canary verified WASM chunk " + chunk.name)
+            } else {
+                bytes.destroy()
+                let held = claim() catch error { checked.destroy(); return Err(error) }
+                let release = lock.release
+                defer release(held)
+                // A concurrent canary may already have repaired this slot.
+                let mut repair = true
+                if let Some(current) = lookup() {
+                    repair = !current.eq(checked)
+                    current.destroy()
+                }
+                if repair { hac_wasm_store(layout, chunk, checked) catch error { checked.destroy(); return Err(error) } }
+                hfc_debug("canary replaced mismatched WASM chunk " + chunk.name)
+                return Ok(HacWasmCached { bytes: checked, hit: false })
+            }
+        }
     }
-    hac_wasm_store(layout, chunk, bytes) catch error { bytes.destroy(); return Err(error) }
-    return Ok(HacWasmCached { bytes: bytes, hit: false })
+    return Ok(HacWasmCached { bytes: bytes, hit: hit })
 }
 
 fn hac_valid_json(text: String) -> bool {

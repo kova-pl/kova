@@ -11,6 +11,10 @@ import opt.scc_batch_switch.{scc_dependency_batches}
 import opt.state_schema_v1.{StateSnapshotKind}
 import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import opt.std_kbm3_bundle.{StdKbm3Export}
+import opt.kbm3_layout.{FrozenImage, ImageReadMode}
+import llvm_kir_parse.{lkp_hash_shard}
+import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_frontend_pass_stamp}
+import dev_cache.shm_zero_copy_comptime.{SHM_COMPTIME_FILE_HEADER, shm_encode_comptime_file, shm_comptime_file_payload}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
@@ -653,6 +657,8 @@ struct HfcSession {
     services: HostFrontendServices,
     fs: BuildCacheFs,
     interface_cas: Option[ProjectionCas],
+    cache_root: String,
+    comptime_frame: bool,
     local: String,
     state_key: String,
     key: String,
@@ -859,6 +865,46 @@ fn hfc_write_snapshot(fs: BuildCacheFs, area: String, extension: String, kind: S
     return Ok(digest)
 }
 
+fn hfc_frame_digest(kir: String) -> String {
+    return host_frontend_digest("keel.comptime-file.v1\n" + host_frontend_digest(kir))
+}
+
+fn hfc_read_cached_kir(session: HfcSession, digest: String, limit: i64) -> Result[String, String] {
+    if !session.comptime_frame {
+        return hfc_read_snapshot(session.fs, hfc_blob("kir", digest, ".kbir"), digest,
+            StateSnapshotKind.FrontendKir, limit)
+    }
+    let path = hfc_blob("kir", digest, ".kir")
+    let image = FrozenImage.open_bounded(hfc_join(session.cache_root, path), ImageReadMode.Mapped,
+        limit + SHM_COMPTIME_FILE_HEADER) catch { return Err("cannot open cached comptime frame") }
+    defer image.close()
+    if image.len() < SHM_COMPTIME_FILE_HEADER { return Err("truncated cached comptime frame") }
+    let length = shm_comptime_file_payload(image.len(), image.u64_at(0), image.u64_at(8), image.u64_at(16)) ?? {
+        return Err("invalid cached comptime frame")
+    }
+    let kir = image.copy_text(SHM_COMPTIME_FILE_HEADER, length) catch { return Err("invalid cached comptime text") }
+    if kir == "" || hfc_frame_digest(kir) != digest { return Err("invalid frontend KIR blob") }
+    hfc_debug("verified cached comptime frame")
+    return Ok(kir)
+}
+
+fn hfc_write_cached_kir(session: HfcSession, kir: String, limit: i64) -> Result[String, String] {
+    if !session.comptime_frame {
+        return hfc_write_snapshot(session.fs, "kir", ".kbir", StateSnapshotKind.FrontendKir, kir, limit)
+    }
+    if kir == "" || kir.len > limit { return Err("invalid frontend KIR size") }
+    let digest = hfc_frame_digest(kir)
+    let path = hfc_blob("kir", digest, ".kir")
+    let old = hfc_read_cached_kir(session, digest, kir.len) catch { "" }
+    if old != kir {
+        let frame = shm_encode_comptime_file(kir) catch { return Err("cannot encode cached comptime frame") }
+        defer frame.destroy()
+        try session.fs.mkdir_all(hfc_dirname(path))
+        try session.fs.write_bytes_atomic(path, frame)
+    }
+    return Ok(digest)
+}
+
 fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] {
     if !build_digest_valid(key) { return Err("invalid frontend entry key") }
     let manifest = try session.fs.read_to_string(hfc_blob("entries", key, ".json"), HFC_MANIFEST_LIMIT)
@@ -867,8 +913,7 @@ fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] 
     }
     let digest = build_json_text(manifest, "kir")
     if !build_digest_valid(digest) { return Err("invalid frontend KIR digest") }
-    let kir = try hfc_read_snapshot(session.fs, hfc_blob("kir", digest, ".kbir"), digest,
-        StateSnapshotKind.FrontendKir, HFC_INPUT_LIMIT)
+    let kir = try hfc_read_cached_kir(session, digest, HFC_INPUT_LIMIT)
 
     let loaded = try hfc_json_strings(build_json_raw(manifest, "loaded"))
     let files = Vec[HfcFile].new()
@@ -914,7 +959,7 @@ fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] 
 }
 
 fn hfc_publish_entry(session: HfcSession, entry: HfcEntry) -> Result[void, String] {
-    let digest = try hfc_write_snapshot(session.fs, "kir", ".kbir", StateSnapshotKind.FrontendKir, entry.kir, HFC_INPUT_LIMIT)
+    let digest = try hfc_write_cached_kir(session, entry.kir, HFC_INPUT_LIMIT)
     let manifest = hfc_blob("entries", session.key, ".json")
     try session.fs.mkdir_all(hfc_dirname(manifest))
     let json = hfc_render_entry(session.key, digest, entry)
@@ -1039,6 +1084,8 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let cache = build_cas_global_root(unsafe { keel_env_get("KEEL_CACHE_DIR") }, hfc_os())
     let normalized_cache = if hfc_os() == "windows" { replace_all(cache, "\\", "/") } else { cache }
     let fs = try build_cache_directory(normalized_cache)
+    let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
+    let comptime_frame = dev_mode == "lean-disk" || dev_mode == "canary"
     let inputs = HfcInputs {
         files: Vec[HfcFile].new(), dependencies: Vec[HfcFile].new(),
         ids: HashMap[String, String].new(), paths: HashMap[String, String].new(),
@@ -1047,6 +1094,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     }
     let mut session = HfcSession {
         project: project, services: services, fs: fs, interface_cas: None, local: services.project_cache_dir(project),
+        cache_root: normalized_cache, comptime_frame: comptime_frame,
         state_key: "", key: "", inputs: inputs,
         base: None, pending: Vec[HfcPackage].new(), loaded: Vec[String].new(), patches: Vec[HfcPatch].new(),
         imports: HashMap[String, String].new(), surfaces: HashMap[String, String].new(),
@@ -1060,7 +1108,15 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     defer { if !success { hfc_destroy_session(session) } }
     let compiler = try hfc_environment_compiler(inputs, fs)
     let dependencies = try hfc_inputs_read(inputs, fs, root, services, project)
-    session.state_key = cacheable_environment_fingerprint("frontend", [compiler, options_key, dependencies])
+    let mut cache_options = options_key
+    if comptime_frame { cache_options = cache_options + "\ncomptime_frame=v1" }
+    if pipeline_dev_pass_keys(dev_mode) {
+        let option_id = builtin.bitcast[i64](lkp_hash_shard(options_key))
+        let deps_id = builtin.bitcast[i64](lkp_hash_shard(dependencies))
+        cache_options = cache_options + f"\npass_stamp={pipeline_frontend_pass_stamp(option_id, deps_id)}"
+        hfc_debug("frontend pass fingerprint active")
+    }
+    session.state_key = cacheable_environment_fingerprint("frontend", [compiler, cache_options, dependencies])
     session.key = hfc_entry_key(session.state_key, inputs.files)
 
     if !restore_build {

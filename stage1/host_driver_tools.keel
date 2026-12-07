@@ -6,6 +6,13 @@ import driver_cli
 import driver_main
 import host_platform_services
 import driver_fmt_lint
+import host_frontend_cache.{hfc_read_text}
+import host_cache_accel.{hca_file_stamp}
+import dev_cache.cas_gc_quota.{CAS_PIN_NONE, cas_quota_has_pin}
+import compile_baseline.c3_cas_quota_audit.{CAT_INDEX_JOURNAL, CAT_SHARED_PERSISTENT, PIN_NONE,
+    PIN_VISIBLE_AC_ROOT, CasObjectRecord, c3_audit_cas_inventory}
+import dev_cache.ratchet_enforcer.{CandidateWireDecl, RATCHET_LOCK_OK, parse_wire_ratchet_records,
+    verify_declarations_against_ratchet_lock}
 import std.collections.{HashMap, Vec}
 import std.crypto.{random_hex}
 import std.process.{Cmd}
@@ -327,7 +334,49 @@ fn host_cache_action_references(cache: BuildCacheFs, entry: HostCacheEntry,
 
 struct HostCacheAction { entry: HostCacheEntry, blobs: Vec[String], }
 
-fn host_cache_gc(fs: i64, entries: Vec[HostCacheEntry], max_size: Option[i64], max_age: Option[i64]) {
+fn host_cache_verify_wire_ratchet(lock: String, candidate: String, allow_additions: bool) -> Result[void, String] {
+    let baseline = try parse_wire_ratchet_records(try hfc_read_text(lock, 1048576))
+    defer baseline.destroy()
+    let proposed = try parse_wire_ratchet_records(try hfc_read_text(candidate, 1048576))
+    defer proposed.destroy()
+    let declarations = Vec[CandidateWireDecl].with_capacity(proposed.len())
+    defer declarations.destroy()
+    for row in proposed {
+        declarations.push(CandidateWireDecl { decl_line: row.lock_line, has_wire_tag_attr: true,
+            wire_tag_u16: row.wire_tag_u16, semantic_id: row.semantic_id,
+            is_extension: row.is_extension, is_tombstone: row.is_tombstone })
+    }
+    let diag = verify_declarations_against_ratchet_lock(baseline, declarations, allow_additions)
+    if diag.code != RATCHET_LOCK_OK {
+        return Err(f"wire ratchet violation {diag.code} for tag {diag.offending_tag_u16} (lock line {diag.lock_line}, candidate line {diag.decl_line})")
+    }
+    return Ok(void)
+}
+
+fn host_cache_gc_audit(fs: i64, root: String, entries: Vec[HostCacheEntry], counts: HashMap[String, i64],
+    budget: i64, cas: i64, ac: i64) {
+    let inventory = Vec[CasObjectRecord].new()
+    defer inventory.destroy()
+    for entry in entries {
+        if unsafe { keel_fs_os_is_file(fs, entry.path) } == 0 { continue }
+        let (device, inode) = if let Ok(identity) = hca_file_stamp(path_join(root, entry.path)) {
+            (builtin.bitcast[i64](identity.device), builtin.bitcast[i64](identity.inode))
+        } else { (0, 0) }
+        let blob = host_cache_shard(entry.path, "cas")
+        let pinned = blob && cas_quota_has_pin(counts.get(path_basename(entry.path)) ?? 0, CAS_PIN_NONE)
+        inventory.push(CasObjectRecord { object_id: inventory.len(), dev_id: device,
+            inode_id: inode, category_bit: if blob { CAT_SHARED_PERSISTENT } else { CAT_INDEX_JOURNAL },
+            logical_bytes: entry.size, physical_bytes: entry.size, pin_reason: if pinned { PIN_VISIBLE_AC_ROOT } else { PIN_NONE },
+            coarse_last_access_epoch: entry.stamp, recompute_cost_ms: 0, from_dev_cache_view: false, retired: false })
+    }
+    let audit = c3_audit_cas_inventory(inventory, true, budget, 0, 0)
+    let full = if audit.prefetch_halted { "true" } else { "false" }
+    println(f"{{\"total_bytes\":{audit.logical_total_bytes},\"unique_inode_bytes\":{audit.physical_dedup_bytes}," +
+        f"\"pinned_inode_bytes\":{audit.unreclaimable_pinned_bytes},\"files\":{audit.active_file_count}," +
+        f"\"cas_count\":{cas},\"ac_count\":{ac},\"quota_reached\":{full}}}")
+}
+
+fn host_cache_gc(fs: i64, root: String, entries: Vec[HostCacheEntry], max_size: Option[i64], max_age: Option[i64], json: bool) {
     entries.sort_by(|a: HostCacheEntry, b: HostCacheEntry| { return a.stamp < b.stamp })
     let cutoff = if let Some(age) = max_age { (unsafe { keel_wall_now_ns() }) / 1000000000 - age } else { 0 }
     let budget = max_size ?? { 9223372036854775807 }
@@ -376,16 +425,18 @@ fn host_cache_gc(fs: i64, entries: Vec[HostCacheEntry], max_size: Option[i64], m
         }
         let digest = path_basename(entry.path)
         let old = cutoff != 0 && entry.stamp / 1000000000 < cutoff
-        if (total > budget || old) && (counts.get(digest) ?? { 0 }) == 0 &&
+        if (total > budget || old) && !cas_quota_has_pin(counts.get(digest) ?? 0, CAS_PIN_NONE) &&
             unsafe { keel_fs_os_remove(fs, entry.path) } == 0 {
             total -= entry.size
         } else { cas += 1 }
     }
-    println("gc complete: " + i64_text(total) + " B, " + i64_text(cas) + " CAS blobs, " + i64_text(ac) + " AC records")
+    if json { host_cache_gc_audit(fs, root, entries, counts, budget, cas, ac) }
+    else { println("gc complete: " + i64_text(total) + " B, " + i64_text(cas) + " CAS blobs, " + i64_text(ac) + " AC records") }
 }
 
 fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
     let mut action = ""; let mut global = ""; let mut local = ""; let mut project = "."
+    let mut ratchet_lock = ""; let mut ratchet_candidate = ""; let mut allow_additions = false
     let mut json = false; let mut size: Option[i64] = None; let mut age: Option[i64] = None
     let mut i = 0
     while i < args.len() {
@@ -395,7 +446,12 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
             action = arg; continue
         }
         if arg == "--json" { json = true; continue }
-        if arg == "--help" || arg == "-h" { println("usage: keelc cache [info|gc|verify|clean]"); return Ok(0) }
+        if arg == "--update-wire-ratchet" { allow_additions = true; continue }
+        if arg == "--help" || arg == "-h" {
+            println("usage: keelc cache [info|gc|verify|clean]")
+            println("       keelc cache verify --wire-ratchet-lock <file> --wire-ratchet-candidate <file> [--update-wire-ratchet]")
+            return Ok(0)
+        }
         let eq = find_byte_offset(arg, "=", 0) ?? { -1 }
         let name = if eq >= 0 { str_slice(arg, 0, eq) } else { arg }
         let value = if eq >= 0 { str_slice(arg, eq + 1, str_len(arg)) } else {
@@ -409,7 +465,15 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
         else if name == "--format" { json = value == "json" }
         else if name == "--max-size" { size = Some(try host_cache_size_format(value, false)) }
         else if name == "--max-age" { age = Some(try host_cache_size_format(value, true)) }
+        else if name == "--wire-ratchet-lock" { ratchet_lock = value }
+        else if name == "--wire-ratchet-candidate" { ratchet_candidate = value }
         else { return Err("unknown cache option " + arg) }
+    }
+    if ratchet_lock != "" || ratchet_candidate != "" || allow_additions {
+        if action != "verify" || ratchet_lock == "" || ratchet_candidate == "" {
+            return Err("wire ratchet verification requires cache verify with both --wire-ratchet-lock and --wire-ratchet-candidate")
+        }
+        try host_cache_verify_wire_ratchet(ratchet_lock, ratchet_candidate, allow_additions)
     }
     let from_env = unsafe { keel_env_get("KEEL_GLOBAL_CACHE_DIR") }
     let source = if global != "" { "explicit" } else if from_env != "" { "KEEL_GLOBAL_CACHE_DIR" }
@@ -425,7 +489,7 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
     defer entries.destroy()
     if fs != 0 { host_cache_collect(fs, global, ".", entries) }
     if action == "verify" { return Ok(host_cache_verify(fs, entries)) }
-    if action == "gc" { host_cache_gc(fs, entries, size, age); return Ok(0) }
+    if action == "gc" { host_cache_gc(fs, global, entries, size, age, json); return Ok(0) }
     if action == "clean" {
         for area in ["cas", "ac", "p", "rt", "locks"] {
             if fs != 0 && unsafe { keel_fs_os_is_dir(fs, area) } != 0 {
