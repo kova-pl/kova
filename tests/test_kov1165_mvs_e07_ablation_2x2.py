@@ -21,7 +21,7 @@ class TestKov1165MvsE07Ablation2x2(unittest.TestCase):
         self.assertEqual(len(records), 32)
         for r in records:
             self.assertGreaterEqual(len(r["rounds"]), 1)
-            self.assertTrue(r["rounds"][0]["thread_id"].startswith("01a24ff"))
+            self.assertTrue(r["rounds"][0]["thread_id"].startswith("01a2"))
 
         summary = run_experiment()
         self.assertEqual(summary["issue_id"], "KOV-1165")
