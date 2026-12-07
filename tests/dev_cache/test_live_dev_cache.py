@@ -80,6 +80,29 @@ class LiveDevCache(unittest.TestCase):
         rejected = self.invoke(*verify, "--update-wire-ratchet", status=2)
         self.assertIn("wire ratchet violation 103", rejected.stderr)
 
+    def test_cache_gc_audits_retained_action_roots(self):
+        def cached(area, digest, data):
+            path = self.work / "global" / area / digest[:2] / digest
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            return path
+
+        digest = "a" * 64
+        blob = cached("cas", digest, b"data")
+        orphan = cached("cas", "b" * 64, b"orphan")
+        record = f"keel.action.v2\n-\t-\n{digest}\tartifact\t4\n".encode()
+        cached("ac", "c" * 64, record)
+        for old in (blob, orphan):
+            os.utime(old, (1000000000, 1000000000))
+
+        result = self.invoke("cache", "gc", "--max-age=1m", "--json")
+        audit = json.loads(result.stdout)
+        self.assertEqual(audit["total_bytes"], len(record) + 4)
+        self.assertEqual(audit["pinned_inode_bytes"], 4)
+        self.assertEqual(audit["cas_count"], 1)
+        self.assertTrue(blob.is_file())
+        self.assertFalse(orphan.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

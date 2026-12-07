@@ -7,6 +7,10 @@ import driver_main
 import host_platform_services
 import driver_fmt_lint
 import host_frontend_cache.{hfc_read_text}
+import host_cache_accel.{hca_file_stamp}
+import dev_cache.cas_gc_quota.{CAS_PIN_NONE, cas_quota_has_pin}
+import compile_baseline.c3_cas_quota_audit.{CAT_INDEX_JOURNAL, CAT_SHARED_PERSISTENT, PIN_NONE,
+    PIN_VISIBLE_AC_ROOT, CasObjectRecord, c3_audit_cas_inventory}
 import dev_cache.ratchet_enforcer.{CandidateWireDecl, RATCHET_LOCK_OK, parse_wire_ratchet_records,
     verify_declarations_against_ratchet_lock}
 import std.collections.{HashMap, Vec}
@@ -349,7 +353,30 @@ fn host_cache_verify_wire_ratchet(lock: String, candidate: String, allow_additio
     return Ok(void)
 }
 
-fn host_cache_gc(fs: i64, entries: Vec[HostCacheEntry], max_size: Option[i64], max_age: Option[i64]) {
+fn host_cache_gc_audit(fs: i64, root: String, entries: Vec[HostCacheEntry], counts: HashMap[String, i64],
+    budget: i64, cas: i64, ac: i64) {
+    let inventory = Vec[CasObjectRecord].new()
+    defer inventory.destroy()
+    for entry in entries {
+        if unsafe { keel_fs_os_is_file(fs, entry.path) } == 0 { continue }
+        let (device, inode) = if let Ok(identity) = hca_file_stamp(path_join(root, entry.path)) {
+            (builtin.bitcast[i64](identity.device), builtin.bitcast[i64](identity.inode))
+        } else { (0, 0) }
+        let blob = host_cache_shard(entry.path, "cas")
+        let pinned = blob && cas_quota_has_pin(counts.get(path_basename(entry.path)) ?? 0, CAS_PIN_NONE)
+        inventory.push(CasObjectRecord { object_id: inventory.len(), dev_id: device,
+            inode_id: inode, category_bit: if blob { CAT_SHARED_PERSISTENT } else { CAT_INDEX_JOURNAL },
+            logical_bytes: entry.size, physical_bytes: entry.size, pin_reason: if pinned { PIN_VISIBLE_AC_ROOT } else { PIN_NONE },
+            coarse_last_access_epoch: entry.stamp, recompute_cost_ms: 0, from_dev_cache_view: false, retired: false })
+    }
+    let audit = c3_audit_cas_inventory(inventory, true, budget, 0, 0)
+    let full = if audit.prefetch_halted { "true" } else { "false" }
+    println(f"{{\"total_bytes\":{audit.logical_total_bytes},\"unique_inode_bytes\":{audit.physical_dedup_bytes}," +
+        f"\"pinned_inode_bytes\":{audit.unreclaimable_pinned_bytes},\"files\":{audit.active_file_count}," +
+        f"\"cas_count\":{cas},\"ac_count\":{ac},\"quota_reached\":{full}}}")
+}
+
+fn host_cache_gc(fs: i64, root: String, entries: Vec[HostCacheEntry], max_size: Option[i64], max_age: Option[i64], json: bool) {
     entries.sort_by(|a: HostCacheEntry, b: HostCacheEntry| { return a.stamp < b.stamp })
     let cutoff = if let Some(age) = max_age { (unsafe { keel_wall_now_ns() }) / 1000000000 - age } else { 0 }
     let budget = max_size ?? { 9223372036854775807 }
@@ -398,12 +425,13 @@ fn host_cache_gc(fs: i64, entries: Vec[HostCacheEntry], max_size: Option[i64], m
         }
         let digest = path_basename(entry.path)
         let old = cutoff != 0 && entry.stamp / 1000000000 < cutoff
-        if (total > budget || old) && (counts.get(digest) ?? { 0 }) == 0 &&
+        if (total > budget || old) && !cas_quota_has_pin(counts.get(digest) ?? 0, CAS_PIN_NONE) &&
             unsafe { keel_fs_os_remove(fs, entry.path) } == 0 {
             total -= entry.size
         } else { cas += 1 }
     }
-    println("gc complete: " + i64_text(total) + " B, " + i64_text(cas) + " CAS blobs, " + i64_text(ac) + " AC records")
+    if json { host_cache_gc_audit(fs, root, entries, counts, budget, cas, ac) }
+    else { println("gc complete: " + i64_text(total) + " B, " + i64_text(cas) + " CAS blobs, " + i64_text(ac) + " AC records") }
 }
 
 fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
@@ -461,7 +489,7 @@ fn host_cache_cli(args: Vec[String]) -> Result[i64, String] {
     defer entries.destroy()
     if fs != 0 { host_cache_collect(fs, global, ".", entries) }
     if action == "verify" { return Ok(host_cache_verify(fs, entries)) }
-    if action == "gc" { host_cache_gc(fs, entries, size, age); return Ok(0) }
+    if action == "gc" { host_cache_gc(fs, global, entries, size, age, json); return Ok(0) }
     if action == "clean" {
         for area in ["cas", "ac", "p", "rt", "locks"] {
             if fs != 0 && unsafe { keel_fs_os_is_dir(fs, area) } != 0 {
