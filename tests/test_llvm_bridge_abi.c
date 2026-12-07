@@ -646,6 +646,7 @@ static void test_worker_launch_fallback(const char *directory)
     keel_llvm_bridge_cgu *cgu;
 
     /* Force the extracted-worker fallback without a noexec mount. */
+    CHECK(setenv("KEEL_BRIDGE_WORKER_NO_CACHE", "1", 1) == 0);
     CHECK(setenv("KEEL_LLVM_BRIDGE_EXEC_DIR", "/dev/null", 1) == 0);
 #if defined(__linux__)
     struct statvfs mount;
@@ -684,6 +685,15 @@ int main(int argc, char **argv)
 #endif
     };
     size_t i;
+
+    if (argc == 3 && strcmp(argv[1], "--emit-worker-object") == 0) {
+        const keel_llvm_bridge_cgu_options options = native_options();
+        keel_llvm_bridge_cgu *cgu = create(&options);
+        load_plain(cgu);
+        STATUS(keel_llvm_bridge_cgu_emit_object(cgu, argv[2], NULL, &error), KEEL_LLVM_BRIDGE_OK);
+        keel_llvm_bridge_cgu_destroy(cgu);
+        return 0;
+    }
 
     CHECK(argc == 3 || argc == 4);
 #ifdef KEEL_LLVM_BRIDGE_TEST_X86

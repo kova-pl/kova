@@ -1082,6 +1082,11 @@ int main(int argc, char** argv) {
     add_test(NAME keelc_llvm_bridge_abi_tests
         COMMAND keelc_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}"
             "${_keel_bridge_wasm64_bitcode}" ${_keel_macos_sdk})
+    if(TARGET keel_llvm_bridge_worker)
+        add_test(NAME keelc_llvm_bridge_worker_cache
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_bridge_worker_cache.py"
+                "$<TARGET_FILE:keelc_llvm_bridge_abi_tests>" "$<TARGET_FILE:keel_llvm_bridge_worker>")
+    endif()
 endif()
 
 set(_keel_bootstrap_dependency_test
