@@ -198,7 +198,6 @@ sys.exit(0)
             "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
             "KOVA_TEST_LOG": str(self.log),
             "KOVA_DEV_CACHE_DIR": str(self.cache),
-            "KOVA_DEV_ALLOW_FILE_URLS": "1",
         }
         environment.pop("KEEL_GLOBAL_CACHE_DIR", None)
         environment.pop("KOVA_STAGE0", None)
@@ -245,8 +244,7 @@ class Stage0Tests(Fixture):
         result = self.cli("ensure-stage0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("keelc=", result.stdout)
-        with patch.dict(os.environ, {"KOVA_DEV_ALLOW_FILE_URLS": "1"}):
-            lock = kova_dev.load_lock(self.root)
+        lock = kova_dev.load_lock(self.root)
         compiler = kova_dev.stage0_path(self.cache, lock, kova_dev.host_target())
         self.assertIsNotNone(compiler)
         self.assertTrue(compiler.is_file())
@@ -256,8 +254,7 @@ class Stage0Tests(Fixture):
         result = self.cli("ensure-stage0")
         self.assertEqual(result.returncode, 1)
         self.assertIn("SHA-256 mismatch", result.stderr)
-        with patch.dict(os.environ, {"KOVA_DEV_ALLOW_FILE_URLS": "1"}):
-            lock = kova_dev.load_lock(self.root)
+        lock = kova_dev.load_lock(self.root)
         self.assertIsNone(kova_dev.stage0_path(self.cache, lock, kova_dev.host_target()))
 
     def test_ensure_stage0_offline_miss(self):
@@ -306,8 +303,7 @@ class StatusTests(Fixture):
         self.assertEqual(document["global_cas"]["files"], 0)
 
     def test_native_key_tracks_bridge_and_abi_not_stage1(self):
-        with patch.dict(os.environ, {"KOVA_DEV_ALLOW_FILE_URLS": "1"}):
-            lock = kova_dev.load_lock(self.root)
+        lock = kova_dev.load_lock(self.root)
         baseline = kova_dev.native_bridge_key(self.root, lock)
         self.write("stage1/compiler.keel", "package compiler\n// changed\n")
         self.assertEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
@@ -424,11 +420,43 @@ class EnsureStage0Tests(Fixture):
         self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", summary["command"])
         for option in (
             "-DKEEL_PREBUILT_KEELC=",
-            "-DKEEL_PREBUILT_STAGE1_COMPILER=",
             "-DKEEL_PREBUILT_LLVM_BRIDGE=",
-            "-DKEEL_PREBUILT_RUNTIME_DIR=",
         ):
             self.assertIn(option, summary["command"])
+
+    def test_cold_seed_builds_and_repopulates(self):
+        self.stage0_archive()
+        self.assertEqual(self.cli("build").returncode, 0)
+        self.clear_log()
+        result = self.cli("build", "--json", "--cold-seed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.commands()), 2, self.commands())
+        summary = json.loads(result.stdout)
+        self.assertEqual(
+            summary["layers"],
+            {"stage0": "MISS", "native_sdk": "MISS", "compiler": "MISS", "runtime": "MISS"},
+        )
+        self.assertFalse(summary["restored"])
+
+    def test_corrupt_compiler_slot_triggers_repair_build(self):
+        self.stage0_archive()
+        self.assertEqual(self.cli("build").returncode, 0)
+        status = json.loads(self.cli("status", "--json").stdout)
+        compiler_slot = Path(status["compiler"]["path"])
+        (compiler_slot / "keelc").write_text("# broken\n")
+        self.clear_log()
+        result = self.cli("build", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.commands()), 2, self.commands())
+        summary = json.loads(result.stdout)
+        self.assertIn("repair", summary)
+        self.assertEqual(summary["layers"]["compiler"], "MISS")
+        self.clear_log()
+        result = self.cli("build", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), [], "repair must repopulate the slot")
+        status = json.loads(self.cli("status", "--json").stdout)
+        self.assertEqual(status["compiler"]["state"], "HIT")
 
     def test_offline_without_stage0_fails_cleanly(self):
         result = self.cli("build", "--offline")
@@ -529,6 +557,18 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
         self.assertEqual(options["-DKEEL_PREBUILT_KEELC"], "")
         self.assertEqual(options["-DKEEL_PREBUILT_RUNTIME_DIR"], "")
         self.assertTrue(options["-DKEEL_PREBUILT_LLVM_BRIDGE"])
+
+    def test_cold_seed_clears_merged_hook_options(self):
+        result = self.cli("build", "--dry-run", "--json", "--cold-seed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        for option in (
+            "-DKEEL_PREBUILT_KEELC=",
+            "-DKEEL_PREBUILT_STAGE1_COMPILER=",
+            "-DKEEL_PREBUILT_LLVM_BRIDGE=",
+            "-DKEEL_PREBUILT_RUNTIME_DIR=",
+        ):
+            self.assertIn(option, summary["command"])
 
     def test_configure_forces_cmake_on_full_hit(self):
         self.stage0_archive()

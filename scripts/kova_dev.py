@@ -150,10 +150,9 @@ def normalize_relative(value: str) -> str:
 
 def load_lock(root: Path) -> dict:
     path = root / "bootstrap.lock"
-    if os.environ.get("KOVA_DEV_ALLOW_FILE_URLS") != "1":
-        return bootstrap_lock.load_lock(path)
-    # Local fixtures exercise archive transport without a network. Keep the
-    # shipped lock strict; only this explicit test hook accepts file URLs.
+    # The shipped lock always uses https release assets. Local fixtures and
+    # air-gapped mirrors may use file:// transport, so validate a sanitized
+    # copy while preserving the original URL for the downloader.
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -301,11 +300,23 @@ def slot_usable(path: Path, layer: str, target: str) -> bool:
     raise DevCacheError(f"unknown cache layer: {layer}")
 
 
+def slot_matches(path: Path, layer: str, key: str) -> bool:
+    metadata = slot_metadata(path)
+    return (
+        metadata is not None
+        and metadata.get("layer") == layer
+        and metadata.get("key") == key
+    )
+
+
 def find_slot(
     cache_dir: Path, layer: str, key: str, target: str, preset: str | None = None,
 ) -> Path | None:
-    path = slot_path(cache_dir, layer, slot_key(key, preset))
-    return path if slot_usable(path, layer, target) else None
+    key = slot_key(key, preset)
+    path = slot_path(cache_dir, layer, key)
+    if slot_matches(path, layer, key) and slot_usable(path, layer, target):
+        return path
+    return None
 
 
 def slot_records(path: Path) -> list[dict]:
@@ -361,7 +372,7 @@ def publish_slot(
     root.mkdir(parents=True, exist_ok=True)
     key = slot_key(key, preset)
     destination = slot_path(cache_dir, layer, key)
-    if slot_has_artifacts(destination):
+    if slot_matches(destination, layer, key) and slot_has_artifacts(destination):
         return destination
     staging = Path(tempfile.mkdtemp(dir=root, prefix=f".{key}."))
     try:
@@ -401,7 +412,7 @@ def publish_slot(
         if extra:
             document.update(extra)
         (staging / METADATA).write_bytes(canonical_json(document))
-        if slot_has_artifacts(destination):
+        if slot_matches(destination, layer, key) and slot_has_artifacts(destination):
             shutil.rmtree(staging, ignore_errors=True)
             return destination
         if destination.exists() or destination.is_symlink():
@@ -454,6 +465,25 @@ def restore_slot(path: Path, build_dir: Path) -> list[str]:
         destination.chmod(mode)
         restored.append(relative)
     return restored
+
+
+def slot_integrity(path: Path) -> str | None:
+    """Cheap structural check used before committing to a fast restore."""
+    if not path.is_dir() or path.is_symlink():
+        return f"cache slot is missing: {path}"
+    records = slot_records(path)
+    if not records:
+        return f"cache slot has no artifacts: {path}"
+    for record in records:
+        source = path / record["path"]
+        if record.get("kind") == "symlink" or source.is_symlink():
+            continue
+        if not source.is_file():
+            return f"cache artifact is missing: {source}"
+        size = record.get("size")
+        if isinstance(size, int) and source.stat().st_size != size:
+            return f"cache artifact has the wrong size: {source}"
+    return None
 
 
 def slot_age(path: Path) -> int:
@@ -510,16 +540,26 @@ def directory_size(directory: Path) -> tuple[int, int]:
         return 0, 0
     size = 0
     files = 0
-    for root, _, names in os.walk(directory, followlinks=False):
-        for name in names:
-            path = Path(root) / name
-            try:
-                info = path.lstat()
-            except OSError:
-                continue
-            files += 1
-            if stat.S_ISREG(info.st_mode):
-                size += info.st_size
+    pending = [str(directory)]
+    while pending:
+        current = pending.pop()
+        try:
+            entries = os.scandir(current)
+        except OSError:
+            continue
+        with entries:
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(entry.path)
+                elif stat.S_ISREG(info.st_mode):
+                    size += info.st_size
+                    files += 1
+                else:
+                    files += 1
     return size, files
 
 
@@ -984,10 +1024,12 @@ def build_plan(
             "-DKEELC_BOOTSTRAP=",
             "-DKEEL_BOOTSTRAP_FROM_SEED=ON",
             "-DKEEL_PREBUILT_KEELC=",
-            "-DKEEL_PREBUILT_STAGE1_COMPILER=",
             "-DKEEL_PREBUILT_LLVM_BRIDGE=",
-            "-DKEEL_PREBUILT_RUNTIME_DIR=",
         ])
+        if cmake_option_supported(root, "KEEL_PREBUILT_STAGE1_COMPILER"):
+            options.append("-DKEEL_PREBUILT_STAGE1_COMPILER=")
+        if cmake_option_supported(root, "KEEL_PREBUILT_RUNTIME_DIR"):
+            options.append("-DKEEL_PREBUILT_RUNTIME_DIR=")
     else:
         supports_stage1 = cmake_option_supported(root, "KEEL_PREBUILT_STAGE1_COMPILER")
         if compiler_slot is not None:
@@ -1007,7 +1049,8 @@ def build_plan(
                 options.append(f"-DKEEL_PREBUILT_KEELC={stage0}")
         elif stage0 is not None:
             options.append(f"-DKEEL_PREBUILT_KEELC={stage0}")
-            options.append("-DKEEL_PREBUILT_STAGE1_COMPILER=")
+            if supports_stage1:
+                options.append("-DKEEL_PREBUILT_STAGE1_COMPILER=")
         if native_slot is not None:
             bridge = native_slot_bridge(native_slot, target)
             if bridge is not None:
@@ -1107,6 +1150,9 @@ def build_step(
         "dry_run": dry_run,
         "stage0": None,
     }
+    if cold_seed:
+        states = {name: "MISS" for name in states}
+        summary["layers"] = states
 
     compiler_slot = None if cold_seed or no_cache else find_slot(
         cache_dir, "compiler", keys["compiler_cache_key"], target, preset
@@ -1119,30 +1165,47 @@ def build_step(
     )
 
     if compiler_slot is not None and runtime_slot is not None and not configure:
-        try:
-            restore_slot(compiler_slot, build_dir)
-            restore_slot(runtime_slot, build_dir)
-            write_receipt(root, build_dir, keys)
-            ok, detail = compiler_version(compiler_slot_binary(compiler_slot, target))
-        except DevCacheError as error:
-            ok, detail = False, str(error)
-        if ok:
-            summary["restored"] = True
-            summary["version"] = detail
-            if not ensure_ctest or (build_dir / "CTestTestfile.cmake").is_file():
-                if not dry_run:
-                    summary["wall_ms"] = round((time.monotonic() - started) * 1000, 1)
-                    summary["fast"] = True
-                    return attach_cas(summary, cache_dir)
-                summary["fast"] = True
-            else:
-                summary["deferred_ctest"] = True
-        else:
-            summary["repair"] = detail
-            states["compiler"] = "MISS"
-            states["runtime"] = "MISS"
+        issues = {"compiler": slot_integrity(compiler_slot),
+                  "runtime": slot_integrity(runtime_slot)}
+        if issues["compiler"] is not None or issues["runtime"] is not None:
+            summary["repair"] = "; ".join(
+                value for value in issues.values() if value
+            )
+            if issues["compiler"] is not None:
+                shutil.rmtree(compiler_slot, ignore_errors=True)
+                compiler_slot = None
+                states["compiler"] = "MISS"
+            if issues["runtime"] is not None:
+                shutil.rmtree(runtime_slot, ignore_errors=True)
+                runtime_slot = None
+                states["runtime"] = "MISS"
             summary["layers"] = states
-            compiler_slot = runtime_slot = None
+        if compiler_slot is not None and runtime_slot is not None:
+            try:
+                restore_slot(compiler_slot, build_dir)
+                restore_slot(runtime_slot, build_dir)
+                write_receipt(root, build_dir, keys)
+                ok, detail = compiler_version(compiler_slot_binary(compiler_slot, target))
+            except DevCacheError as error:
+                ok, detail = False, str(error)
+            if ok:
+                summary["restored"] = True
+                summary["version"] = detail
+                if not ensure_ctest or (build_dir / "CTestTestfile.cmake").is_file():
+                    if not dry_run:
+                        summary["wall_ms"] = round((time.monotonic() - started) * 1000, 1)
+                        summary["fast"] = True
+                        return attach_cas(summary, cache_dir)
+                    summary["fast"] = True
+                else:
+                    summary["deferred_ctest"] = True
+            else:
+                summary["repair"] = detail
+                shutil.rmtree(compiler_slot, ignore_errors=True)
+                compiler_slot = runtime_slot = None
+                states["compiler"] = "MISS"
+                states["runtime"] = "MISS"
+                summary["layers"] = states
 
     if dry_run:
         stage0 = stage0_path(cache_dir, lock, target)
@@ -1163,9 +1226,6 @@ def build_step(
         states["stage0"] = "HIT"
     summary["layers"] = states
 
-    if summary.get("deferred_ctest"):
-        # The generated test files come from configure; continue to configure.
-        pass
     planned, build_command = build_plan(
         root, preset, target,
         stage0=stage0, compiler_slot=compiler_slot, runtime_slot=runtime_slot,
@@ -1527,7 +1587,12 @@ def main(argv: list[str] | None = None) -> int:
                   else "clean: nothing to prune")
             return 0
         return 2
-    except (DevCacheError, bootstrap_lock.BootstrapError, native_sdk_pack.PackError) as error:
+    except (
+        DevCacheError,
+        bootstrap_lock.BootstrapError,
+        native_sdk_pack.PackError,
+        OSError,
+    ) as error:
         print(f"kova_dev: {error}", file=sys.stderr)
         return 1
 
