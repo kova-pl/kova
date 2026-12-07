@@ -251,14 +251,15 @@ def test_uds(fixture: Fixture) -> None:
 def test_object_only_rejects_publication(fixture: Fixture) -> None:
     output = fixture.root / "not-an-executable.o"
     fixture.source.write_text("fn main() -> i64 { return 0 }\n", encoding="utf-8")
-    result = subprocess.run(
-        [fixture.compiler, "build", fixture.source, "--backend=direct", "--emit-obj",
-         f"--hotpatch-sock={fixture.root / 's'}", "-o", output],
-        cwd=fixture.root, env=fixture.env, timeout=10, capture_output=True, text=True,
-    )
-    assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
-    assert "--hotpatch-sock requires a native executable build" in result.stderr, result.stderr
-    assert not output.exists()
+    for object_option in ("--emit-obj", "--target=aarch64"):
+        result = subprocess.run(
+            [fixture.compiler, "build", fixture.source, "--backend=direct", object_option,
+             f"--hotpatch-sock={fixture.root / 's'}", "-o", output],
+            cwd=fixture.root, env=fixture.env, timeout=10, capture_output=True, text=True,
+        )
+        assert result.returncode == 2, (result.returncode, result.stdout, result.stderr)
+        assert "--hotpatch-sock requires a native executable build" in result.stderr, result.stderr
+        assert not output.exists()
 
 
 def bench(fixture: Fixture, repetitions: int) -> None:
