@@ -19,10 +19,10 @@ research implementation dependencies.
 | `package_prelink_plan` | `hpb_prelink_c_objects` calls `plan_package_prelink` | Linux release builds in `--compiler-dev=fast` can reuse ordered relocatable objects for dependencies with multiple default C inputs. Prelink failures leave the loose inputs available. |
 | `lazy_dwarf_link` | `lil_backend_build` and `hcc_configure` call `lazy_dwarf_cgu_mode` | On Linux, `--compiler-dev=lean-disk` retains line tables and skips eager split DWARF. A build with `--compiler-dev=off` can emit the full sidecars using a separate cache identity. |
 
-The macOS ARM64 signer remains a standalone module. The live LLD image has
-4 KiB CodeDirectory slots and the linker emits no `.kova.patch` region or
-trampoline table. The current refresh routine requires 16 KiB slots and a
-verified patch layout. Changed images continue through the full native link.
+W11 deferred the macOS ARM64 signer. The LLD images used 4 KiB CodeDirectory
+slots, while the signer expected 16 KiB slots. W15 added both page sizes and
+a live update path for same-size instruction edits using the existing linked
+layout. See the [native hotpatch build options](../dev-cache.md#native-executable-hotpatching).
 
 The persistent release CGU cache serves ordinary ELF and Mach-O executables.
 Eligible builds default to four shards starting at 16 definitions and eight

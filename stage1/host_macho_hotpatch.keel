@@ -1,0 +1,276 @@
+// Incremental Mach-O updates retain the link layout and replace only verified
+// instruction immediates. The published executable always gets a fresh inode.
+package keelc_stage1
+
+import build_cas
+import build_fetch
+import runtime_abi
+import host_cache_accel
+import host_debug_decode
+import host_frontend_cache
+import host_platform
+import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
+import dev_cache.macho_adhoc_codesign
+import std.bytes.{Bytes}
+import std.collections.{Vec, HashMap}
+import std.process.{Cmd}
+import std.crypto.{blake3_hex}
+import std.text.{starts_with}
+
+const MHP_GEOMETRY: i64 = CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS
+const MHP_VERIFY: i64 = CODESIGN_FALLBACK_POST_VERIFY_MISMATCH
+
+struct MhpLayout {
+    text: i64 = 0,
+    text_size: i64 = 0,
+    text_addr: u64 = 0,
+    text_section: i64 = 0,
+    reloc: i64 = 0,
+    reloc_count: i64 = 0,
+    symbols: i64 = 0,
+    symbol_count: i64 = 0,
+    strings: i64 = 0,
+    strings_end: i64 = 0,
+}
+
+struct MhpSymbol {
+    name: String,
+    offset: i64,
+}
+
+fn mhp_ptr(bytes: Bytes, offset: i64) -> *mut u8 {
+    return unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](offset)) }
+}
+
+fn mhp_le(bytes: Bytes, at: i64, width: i64) -> i64 {
+    return builtin.lossy_to[i64](hdd_load(bytes, at, width, false))
+}
+
+fn mhp_layout(image: Bytes, file_type: i64) -> Result[MhpLayout, i64] {
+    if image.len() < 32 || mhp_le(image, 0, 4) != MH_MAGIC_64 ||
+        mhp_le(image, 4, 4) != CPU_TYPE_ARM64 || mhp_le(image, 12, 4) != file_type {
+        return Err(MHP_GEOMETRY)
+    }
+    let limit = 32 + mhp_le(image, 20, 4)
+    let count = mhp_le(image, 16, 4)
+    if limit > image.len() || count > (limit - 32) / 8 { return Err(MHP_GEOMETRY) }
+    let mut at = 32
+    let mut section = 0
+    let mut layout = MhpLayout {}
+    for _ in 0..count {
+        if at > limit - 8 { return Err(MHP_GEOMETRY) }
+        let kind = mhp_le(image, at, 4)
+        let size = mhp_le(image, at + 4, 4)
+        if size < 8 || size > limit - at { return Err(MHP_GEOMETRY) }
+        if kind == 0x19 { // LC_SEGMENT_64
+            if size < 72 { return Err(MHP_GEOMETRY) }
+            let sections = mhp_le(image, at + 64, 4)
+            if sections > (size - 72) / 80 { return Err(MHP_GEOMETRY) }
+            for i in 0..sections {
+                section += 1
+                let offset = at + 72 + i * 80
+                if hdd_cstr(image, offset, offset + 16) != "__text" ||
+                    hdd_cstr(image, offset + 16, offset + 32) != "__TEXT" { continue }
+                if layout.text_section != 0 || section > 255 { return Err(MHP_GEOMETRY) }
+                layout.text_section = section
+                layout.text_addr = hdd_load(image, offset + 32, 8, false)
+                layout.text_size = mhp_le(image, offset + 40, 8)
+                layout.text = mhp_le(image, offset + 48, 4)
+                layout.reloc = mhp_le(image, offset + 56, 4)
+                layout.reloc_count = mhp_le(image, offset + 60, 4)
+            }
+        } else if kind == 2 { // LC_SYMTAB
+            if size != 24 || layout.symbols != 0 { return Err(MHP_GEOMETRY) }
+            layout.symbols = mhp_le(image, at + 8, 4)
+            layout.symbol_count = mhp_le(image, at + 12, 4)
+            layout.strings = mhp_le(image, at + 16, 4)
+            layout.strings_end = layout.strings + mhp_le(image, at + 20, 4)
+        }
+        at += size
+    }
+    if at != limit || layout.text < limit || layout.text % 4 != 0 || layout.text_size <= 0 ||
+        layout.text_size % 4 != 0 || layout.text_size > image.len() - layout.text ||
+        layout.reloc + layout.reloc_count * 8 > image.len() ||
+        layout.symbols < limit || layout.symbols + layout.symbol_count * 16 > image.len() ||
+        layout.strings < limit || layout.strings_end > image.len() {
+        return Err(MHP_GEOMETRY)
+    }
+    return Ok(layout)
+}
+
+fn mhp_symbols(image: Bytes, layout: MhpLayout, symbols: Vec[MhpSymbol]) -> bool {
+    for i in 0..layout.symbol_count {
+        let pos = layout.symbols + i * 16
+        let kind = mhp_le(image, pos + 4, 1)
+        if (kind & 0xee) != 0x0e || mhp_le(image, pos + 5, 1) != layout.text_section { continue }
+        let addr = hdd_load(image, pos + 8, 8, false)
+        // LLD gives __mh_execute_header a text section index even though
+        // its address precedes the instruction section.
+        if addr < layout.text_addr || addr - layout.text_addr >= builtin.lossy_to[u64](layout.text_size) { continue }
+        let start = layout.strings + mhp_le(image, pos, 4)
+        if start >= layout.strings_end { return false }
+        let end = hdd_cstr_end(image, start, layout.strings_end)
+        if end >= layout.strings_end { return false }
+        let name = hdd_cstr(image, start, end)
+        // LLVM's ltmp labels are section bases and local branch targets.
+        if starts_with(name, "_") {
+            symbols.push(MhpSymbol { name: name, offset: builtin.lossy_to[i64](addr - layout.text_addr) })
+        }
+    }
+    symbols.sort_by(|a: MhpSymbol, b: MhpSymbol| { return a.offset < b.offset })
+    return true
+}
+
+fn mhp_range_eq(left: Bytes, right: Bytes, start: i64, size: i64) -> bool {
+    return size == 0 || unsafe { memcmp(mhp_ptr(left, start), mhp_ptr(right, start), builtin.lossy_to[usize](size)) } == 0
+}
+
+extern "C" fn memcmp(left: *mut u8, right: *mut u8, size: usize) -> i32
+
+fn mhp_word(image: Bytes, offset: i64) -> u32 {
+    return unsafe { *builtin.ptr_cast[*const u32](mhp_ptr(image, offset)) }
+}
+
+fn mhp_wide_move(old: u32, changed: u32) -> bool {
+    // MOVN, MOVZ and MOVK share the move-wide encoding. Keep the destination,
+    // operation, width, and halfword selection fixed.
+    return (old & 0x1f800000) == 0x12800000 && (old & 0x60000000) != 0x20000000 &&
+        ((old ^ changed) & 0xffe0001f) == 0
+}
+
+fn mhp_relocations(object: Bytes, layout: MhpLayout, words: HashMap[i64, bool]) -> bool {
+    for i in 0..layout.reloc_count {
+        let pos = layout.reloc + i * 8
+        let at = mhp_le(object, pos, 4)
+        let width = 1 << ((mhp_le(object, pos + 4, 4) >> 25) & 3)
+        if at > layout.text_size - width { return false }
+        for word in at / 4..(at + width - 1) / 4 + 1 {
+            words.insert(word, true)
+        }
+    }
+    return true
+}
+
+fn mhp_plan(old: Bytes, current: Bytes, image: Bytes, cd: ParsedMachoCodeDir,
+    edits: Vec[MachoCodeEdit]) -> Result[void, i64] {
+    let obj = try mhp_layout(old, 1) // MH_OBJECT
+    let end = obj.text + obj.text_size
+    if old.len() != current.len() || !mhp_range_eq(old, current, 0, obj.text) ||
+        !mhp_range_eq(old, current, end, old.len() - end) { return Err(MHP_GEOMETRY) }
+    if mhp_range_eq(old, current, obj.text, obj.text_size) { return Ok(void) }
+
+    let linked = try mhp_layout(image, MH_EXECUTE)
+    if linked.text + linked.text_size > cd.code_limit { return Err(MHP_GEOMETRY) }
+    let before = Vec[MhpSymbol].new()
+    let after = Vec[MhpSymbol].new()
+    let relocated = HashMap[i64, bool].new()
+    let names = HashMap[String, i64].new()
+    defer before.destroy()
+    defer after.destroy()
+    defer relocated.destroy()
+    defer names.destroy()
+    if !mhp_symbols(old, obj, before) || !mhp_symbols(image, linked, after) ||
+        !mhp_relocations(old, obj, relocated) { return Err(MHP_GEOMETRY) }
+    for i in 0..after.len() {
+        let name = after.index_get(i).name
+        names.insert(name, if names.contains(name) { -1 } else { i })
+    }
+
+    let mut symbol_index = -1
+    for word in 0..obj.text_size / 4 {
+        let offset = word * 4
+        let previous = mhp_word(old, obj.text + offset)
+        let changed = mhp_word(current, obj.text + offset)
+        if previous == changed { continue }
+        if !mhp_wide_move(previous, changed) || relocated.contains(word) { return Err(MHP_GEOMETRY) }
+        while symbol_index + 1 < before.len() && before.index_get(symbol_index + 1).offset <= offset {
+            symbol_index += 1
+        }
+        let Some(symbol) = before.get(symbol_index) else { return Err(MHP_GEOMETRY) }
+        if symbol_index > 0 && before.index_get(symbol_index - 1).offset == symbol.offset { return Err(MHP_GEOMETRY) }
+        let index = names.get(symbol.name) ?? { return Err(MHP_GEOMETRY) }
+        let Some(target) = after.get(index) else { return Err(MHP_GEOMETRY) }
+        if index > 0 && after.index_get(index - 1).offset == target.offset { return Err(MHP_GEOMETRY) }
+        let stop = if let Some(next) = after.get(index + 1) { next.offset } else { linked.text_size }
+        let dest = target.offset + offset - symbol.offset
+        if dest % 4 != 0 || dest > stop - 4 || mhp_word(image, linked.text + dest) != previous {
+            return Err(MHP_GEOMETRY)
+        }
+        edits.push(MachoCodeEdit { offset: linked.text + dest, instruction: changed })
+    }
+    return Ok(void)
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+extern "C" fn clonefile(source: String, destination: String, flags: i32) -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+extern "C" fn fileno(file: i64) -> i32
+@cfg(target_os: "macos", target_arch: "aarch64")
+extern "C" fn pwrite(fd: i32, bytes: *mut u8, count: usize, offset: i64) -> i64
+@cfg(target_os: "macos", target_arch: "aarch64")
+extern "C" fn fsync(fd: i32) -> i32
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn mhp_write_stage(file: String, image: Bytes, cd: ParsedMachoCodeDir, live: InputFileStamp,
+    staged: InputFileStamp, edits: Vec[MachoCodeEdit]) -> Result[i64, i64] {
+    let handle = unsafe { fopen(file, "r+b") }
+    if handle == 0 { return Err(MHP_VERIFY) }
+    defer { let _ = unsafe { fclose(handle) } }
+    let fd = unsafe { fileno(handle) }
+    let count = try refresh_macho_arm64_staging(image, cd, builtin.lossy_to[i64](live.inode),
+        builtin.lossy_to[i64](staged.inode), edits, |start: i64, size: i64| {
+            return unsafe { pwrite(fd, mhp_ptr(image, start), builtin.lossy_to[usize](size), start) } == size
+        })
+    if unsafe { fsync(fd) } != 0 { return Err(MHP_VERIFY) }
+    return Ok(count)
+}
+
+struct MhpResult { pages: i64, page_shift: i64, slots: i64, }
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn mhp_update(output: String, expected: String, old: Bytes, current: Bytes) -> Result[MhpResult, i64] {
+    let live = hca_file_stamp(output) catch { return Err(MHP_GEOMETRY) }
+    let image = hfc_read_stamped_bytes(output, live.size, 268435456) catch { return Err(MHP_GEOMETRY) }
+    defer image.destroy()
+    let cd = parse_macho_arm64_codedir_bytes(image)
+    if !cd.valid { return Err(cd.fallback_reason) }
+    if mhp_stamp(live) != expected || unsafe { keel_rt_host_executable_access(output) } != 0 { return Err(MHP_VERIFY) }
+    let edits = Vec[MachoCodeEdit].new()
+    defer edits.destroy()
+    try mhp_plan(old, current, image, cd, edits)
+    if edits.is_empty() { return Ok(MhpResult { pages: 0, page_shift: cd.page_shift, slots: cd.n_code_slots }) }
+
+    let parent = path_dirname(output)
+    let fs = BuildCacheFs.open(parent) catch { return Err(MHP_VERIFY) }
+    defer fs.destroy()
+    let temporary = fs.temp_dir() catch { return Err(MHP_VERIFY) }
+    let relative = path_join(temporary, path_basename(output))
+    let file = path_join(parent, relative)
+    defer {
+        fs.remove(relative) catch {}
+        let _ = unsafe { keel_remove_dir(path_join(parent, temporary)) }
+    }
+    if unsafe { clonefile(output, file, 1) } != 0 { // CLONE_NOFOLLOW
+        fs.write_bytes_atomic(relative, image) catch { return Err(MHP_VERIFY) }
+        if unsafe { keel_rt_host_copy_file_mode(output, file) } != 0 { return Err(MHP_VERIFY) }
+    }
+    let staged = hca_file_stamp(file) catch { return Err(MHP_VERIFY) }
+    if staged.size != live.size { return Err(MHP_GEOMETRY) }
+    let pages = try mhp_write_stage(file, image, cd, live, staged, edits)
+    let command = Cmd.new("/usr/bin/codesign") catch { return Err(MHP_VERIFY) }
+    let status = command.arg("--verify").arg("--strict").arg(file).timeout_ms(2000).status() catch {
+        return Err(MHP_VERIFY)
+    }
+    let latest = hca_file_stamp(output) catch { return Err(MHP_VERIFY) }
+    if status != 0 || !input_stamp_equal(live, latest) ||
+        unsafe { keel_fs_os_rename(fs.handle, relative, path_basename(output)) } != 0 { return Err(MHP_VERIFY) }
+    return Ok(MhpResult { pages: pages, page_shift: cd.page_shift, slots: cd.n_code_slots })
+}
+
+fn mhp_stamp(stamp: InputFileStamp) -> String {
+    return f"{stamp.device}/{stamp.inode}/{stamp.size}/{stamp.mtime_ns}/{stamp.ctime_ns}"
+}
+
+fn mhp_output_key(output: String) -> String {
+    return blake3_hex("kova.macho-hotpatch.v1\n" + output)
+}

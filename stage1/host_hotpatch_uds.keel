@@ -1,0 +1,32 @@
+package keelc_stage1
+
+import host_uds
+import host_platform
+import host_frontend_cache
+import driver_stdio
+import runtime_abi
+import opt.hotpatch_uds_protocol.{HotpatchImageResult, KLHP_MAX_IMAGE, hotpatch_publish_image}
+import std.bytes.{Bytes}
+
+fn host_hotpatch_publish(output: String, socket: String) {
+    let deadline = builtin.lossy_to[u64](unsafe { keel_monotonic_now_ns() }) + 500000000
+    let fd = unsafe { keel_rt_host_unix_connect(socket, deadline) }
+    let result = if fd < 0 { HotpatchImageResult.Unavailable } else {
+        defer { let _ = unsafe { keel_rt_host_close(fd) } }
+        host_hotpatch_exchange(fd, output, deadline)
+    }
+    let message = match result {
+        .Committed => "committed image",
+        .Unavailable => "listener unavailable or staging failed, using local executable",
+        .CommitUnconfirmed => "commit unconfirmed, using local executable",
+    }
+    let _ = stage1_stderr("[hotpatch] UDS " + message + "\n")
+}
+
+fn host_hotpatch_exchange(fd: i32, output: String, deadline: u64) -> HotpatchImageResult {
+    let image = hfc_read_bytes(hps_absolute(output), KLHP_MAX_IMAGE) catch { return HotpatchImageResult.Unavailable }
+    defer image.destroy()
+    return hotpatch_publish_image(image, |bytes: Bytes, writing: bool| {
+        return host_uds_transfer(fd, bytes, 0, bytes.len(), writing, deadline)
+    })
+}

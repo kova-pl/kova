@@ -4,6 +4,7 @@ import runtime_abi
 import platform_errno
 import process
 import driver_stdio
+import host_uds
 import build_cas
 import build_dag
 import obs_agent_stream
@@ -17,16 +18,8 @@ import std.text.{ends_with}
 // The obs command owns policy, framing and rendering in Keel. Native calls
 // below are the existing socket/TLS and durable audit primitives only.
 extern "C" fn keel_tcp_connect_addr(host: String, port: i64) -> i64
-extern "C" fn keel_rt_host_unix_connect(path: String, deadline: u64) -> i32
-extern "C" fn keel_rt_host_unix_transfer(fd: i32, data: *mut u8, length: i64, writing: i32, deadline: u64) -> i32
 extern "C" fn keel_rt_host_audit_write(path: String, record: String, length: i64) -> i32
 extern "C" fn keel_rt_host_unlink(path: String) -> i32
-extern "C" fn keel_rt_host_close(fd: i32) -> i32
-
-fn hoc_unix_transfer(fd: i32, bytes: Bytes, start: i64, end: i64, writing: bool, deadline: u64) -> bool {
-    let data = unsafe { ptr.from_addr[*mut u8](builtin.addr(bytes.as_mut_ptr()) + builtin.lossy_to[usize](start)) }
-    return unsafe { keel_rt_host_unix_transfer(fd, data, end - start, if writing { 1 } else { 0 }, deadline) } == 0
-}
 
 fn hoc_unix_exchange(path: String, request: Bytes) -> Option[Bytes] {
     if !obs_mtls_c_text(path) { return None }
@@ -34,11 +27,11 @@ fn hoc_unix_exchange(path: String, request: Bytes) -> Option[Bytes] {
     let fd = unsafe { keel_rt_host_unix_connect(path, deadline) }
     if fd < 0 { return None }
     defer { let _closed = unsafe { keel_rt_host_close(fd) } }
-    if !hoc_unix_transfer(fd, request, 0, request.len(), true, deadline) { return None }
+    if !host_uds_transfer(fd, request, 0, request.len(), true, deadline) { return None }
     let reply = Bytes.with_capacity(32 + OBS_MAX_PAYLOAD) catch { return None }; reply.set_len(32)
-    if !hoc_unix_transfer(fd, reply, 0, 32, false, deadline) { reply.destroy(); return None }
+    if !host_uds_transfer(fd, reply, 0, 32, false, deadline) { reply.destroy(); return None }
     let size = builtin.lossy_to[i64](obs_read_le(reply, 8, 4)); if size > OBS_MAX_PAYLOAD { reply.destroy(); return None }; reply.set_len(32 + size)
-    if !hoc_unix_transfer(fd, reply, 32, 32 + size, false, deadline) { reply.destroy(); return None }
+    if !host_uds_transfer(fd, reply, 32, 32 + size, false, deadline) { reply.destroy(); return None }
     let Some(frame) = obs_decode_frame(reply) else { reply.destroy(); return None }; frame.payload.destroy()
     return Some(reply)
 }

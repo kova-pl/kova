@@ -7,6 +7,7 @@ package dev_cache
 
 import lazy_dwarf_link
 import macho_adhoc_codesign
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 
 fn push_u32_le(buf: Vec[i64], val: i64) {
@@ -34,8 +35,9 @@ fn build_signed_arm64_macho_ext(
 ) -> Vec[i64] {
     let img = Vec[i64].new()
 
+    let page_bytes = 1 << page_shift
     let n_special: i64 = 2
-    let n_code = (code_limit + ARM64_CS_PAGE_BYTES - 1) / ARM64_CS_PAGE_BYTES
+    let n_code = (code_limit + page_bytes - 1) / page_bytes
     let cd_header_ident_bytes: i64 = 48
     let hash_offset = cd_header_ident_bytes + n_special * CS_SHA256_LEN
     let cd_len = hash_offset + n_code * CS_SHA256_LEN
@@ -104,8 +106,8 @@ fn build_signed_arm64_macho_ext(
     // Positive code slots `0 .. n_code - 1`
     let mut s: i64 = 0
     while s < n_code {
-        let p_start = s * ARM64_CS_PAGE_BYTES
-        let mut p_end = p_start + ARM64_CS_PAGE_BYTES
+        let p_start = s * page_bytes
+        let mut p_end = p_start + page_bytes
         if p_end > code_limit {
             p_end = code_limit
         }
@@ -362,15 +364,15 @@ fn d12_four_hazard_guards_100pct_fallback_to_full_relink() {
     defer img_cms_cert.destroy()
     assert_eq(refresh_macho_arm64_adhoc_image(img_cms_cert, 7777, 7781, 4096, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_NON_ADHOC_OR_HARDENED)
 
-    // Hazard 3a/3b/3c/3d: Out-of-bounds past `codeLimit`, Mach-O header/load-command overwrite (`offset = 16 < 48`), 4 KiB page (`12`), malformed `cmdsize = 0`
+    // Hazard 3a/3b/3c/3d: Out-of-bounds past `codeLimit`, Mach-O header/load-command overwrite (`offset = 16 < 48`), unsupported page shift (`13`), malformed `cmdsize = 0`
     let img_oob = build_signed_arm64_macho(code_limit, CS_ADHOC, ARM64_CS_PAGE_SHIFT)
     defer img_oob.destroy()
     assert_eq(refresh_macho_arm64_adhoc_image(img_oob, 7777, 7782, 32766, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
     assert_eq(refresh_macho_arm64_adhoc_image(img_oob, 7777, 7783, 16, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
 
-    let img_4k = build_signed_arm64_macho(code_limit, CS_ADHOC, 12)
-    defer img_4k.destroy()
-    assert_eq(refresh_macho_arm64_adhoc_image(img_4k, 7777, 7784, 4096, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
+    let unsupported = build_signed_arm64_macho(code_limit, CS_ADHOC, 13)
+    defer unsupported.destroy()
+    assert_eq(refresh_macho_arm64_adhoc_image(unsupported, 7777, 7784, 4096, patch_b, 1024, tramp_b).fallback_reason, CODESIGN_FALLBACK_GEOMETRY_OR_BOUNDS)
 
     let img_bad_lc = build_signed_arm64_macho(code_limit, CS_ADHOC, ARM64_CS_PAGE_SHIFT)
     defer img_bad_lc.destroy()
@@ -388,4 +390,51 @@ fn d12_four_hazard_guards_100pct_fallback_to_full_relink() {
     let r_tamper = audit_or_fallback_macho_image(img_tamper)
     assert_eq(r_tamper.link_mode, LINK_MODE_FULL_RELINK)
     assert_eq(r_tamper.fallback_reason, CODESIGN_FALLBACK_POST_VERIFY_MISMATCH)
+}
+
+@test("d12_lld_4k_slots_refresh_cross_page_patch_and_partial_tail")
+fn d12_lld_4k_slots_refresh_cross_page_patch_and_partial_tail() {
+    let image = build_signed_arm64_macho(8195, CS_ADHOC, ARM64_CS_LLD_PAGE_SHIFT)
+    defer image.destroy()
+    let hunk = Vec[i64].new()
+    defer hunk.destroy()
+    hunk.push(42)
+    hunk.push(99)
+    let refreshed = refresh_macho_arm64_adhoc_image(image, 1, 2, 4095, hunk, 8193, hunk)
+    assert_eq(refreshed.fallback_reason, CODESIGN_OK_INCREMENTAL)
+    assert_eq(refreshed.dirty_slots_refreshed, 3)
+    assert_msg(verify_macho_arm64_all_slots(image), "4 KiB slots and partial tail verify")
+}
+
+
+@cfg(target_os: "macos")
+@test("d12_native_refresh_writes_only_instruction_and_its_code_slot")
+fn d12_native_refresh_writes_only_instruction_and_its_code_slot() {
+    let model = build_signed_arm64_macho(8195, CS_ADHOC, ARM64_CS_LLD_PAGE_SHIFT)
+    defer model.destroy()
+    let image = Bytes.with_capacity(model.len()) catch { assert_msg(false, "cannot allocate code signature fixture"); return }
+    defer image.destroy()
+    for byte in model {
+        image.push_byte(builtin.truncate[u8](byte)) catch { assert_msg(false, "cannot fill code signature fixture"); return }
+    }
+    let cd = parse_macho_arm64_codedir_bytes(image)
+    assert_eq(cd.valid, true)
+    let edits = Vec[MachoCodeEdit].new()
+    defer edits.destroy()
+    edits.push(MachoCodeEdit { offset: 4096, instruction: 0x52800540 })
+    let ranges = Vec[i64].new()
+    defer ranges.destroy()
+    let refreshed = refresh_macho_arm64_staging(image, cd, 1, 2, edits, |offset: i64, size: i64| {
+        ranges.push(offset)
+        ranges.push(size)
+        return true
+    }) catch { assert_msg(false, "native refresh failed"); return }
+    assert_eq(refreshed, 1)
+    assert_eq(ranges.len(), 4)
+    assert_eq(ranges.index_get(0), 4096)
+    assert_eq(ranges.index_get(1), 4)
+    assert_eq(ranges.index_get(2), cd.codedir_off + cd.hash_offset + CS_SHA256_LEN)
+    assert_eq(ranges.index_get(3), CS_SHA256_LEN)
+    for i in 0..image.len() { model.set(i, builtin.to[i64](image.at(i) ?? 0)) }
+    assert_eq(verify_macho_arm64_all_slots(model), true)
 }

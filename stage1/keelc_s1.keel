@@ -8,6 +8,7 @@ import host_codegen_cache
 import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
 import host_project_build
 import host_obs_cli
+import host_hotpatch_uds
 import host_driver_tools
 
 import host_platform_services
@@ -419,6 +420,8 @@ struct CliOptions {
     dump_ast: bool,
     dump_ir: bool,
     self_link: bool,
+    hotpatch: bool,
+    hotpatch_socket: String,
     system_libs: bool,
     shared: bool,
     eject: bool,
@@ -444,7 +447,7 @@ fn default_cli_options(argc: i64) -> CliOptions {
         emit_sema_json: false, json_diagnostics: false, timings: false, timings_json: false,
         timings_chrome: "", verify_llvm: false,
         syntax_only: false, dump_ast: false,
-        dump_ir: false, self_link: false, system_libs: false, shared: false, eject: false,
+        dump_ir: false, self_link: false, hotpatch: false, hotpatch_socket: "", system_libs: false, shared: false, eject: false,
         help: false,
     }
 }
@@ -502,6 +505,8 @@ fn stage1_compiler_options(plan: DriverCommandPlan) -> CliOptions {
     opts.dump_ast = driver_has_option(plan, "--dump-ast")
     opts.dump_ir = driver_has_option(plan, "--dump-ir")
     opts.self_link = driver_has_option(plan, "--self-link")
+    opts.hotpatch_socket = driver_option(plan, "--hotpatch-sock") ?? { "" }
+    opts.hotpatch = driver_has_option(plan, "--hotpatch") || opts.hotpatch_socket != ""
     opts.system_libs = driver_has_option(plan, "--system-libs")
     opts.shared = driver_has_option(plan, "--shared")
     opts.eject = driver_has_option(plan, "--eject-build")
@@ -940,6 +945,10 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     }
     let archive: bool = library_output == 1 && !opts.shared
     let shared: bool = opts.shared || library_output == 2
+    if opts.hotpatch_socket != "" && (archive || shared) {
+        cli_error("--hotpatch-sock requires a native executable build")
+        return 2
+    }
     let mut libraries: String = buf_as_str(opts.libraries)
     if !wasm_target(opts.target) {
         let status: i64 = unsafe { host_prepare_native_link(project, index, opts.target,
@@ -996,6 +1005,9 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
             wasm_debug: opts.wasm_debug, require_materialization: inspect_ir,
             global_cache_dir: opts.global_cache_dir,
             release_cgus: release_cgus,
+            macho_hotpatch: opts.hotpatch && host_os() == "macos" && host_arch() == "aarch64" &&
+                !archive && !shared && !opts.self_link && object_path == "" && !inspect_ir &&
+                !wasm_target(opts.target) && opts.release_symbols != "line-tables",
         }
         let rc = if opts.wasm_trace {
             unsafe { hcd_wasm_trace(codegen_project, input, opts.target, opts.opt_level,
@@ -1006,14 +1018,16 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         } else if wasm_target(opts.target) {
             host_kir_status(lil_backend_link_wasm_kir_ex(backend, kir, output, options, false))
         } else {
-            host_llvm_link(backend, kir, output, options, shared, archive)
+            hcc_link_native(backend, kir, output, options, shared, archive)
         }
         if timings != 0 { backend_timing_span(timings, started) }
         if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {
             capture_backend_timings(timings, backend)
         }
-        if rc == 0 { return unsafe { host_finish_project_build(project, index, output) } }
-        return rc
+        if rc != 0 { return rc }
+        let finished = unsafe { host_finish_project_build(project, index, output) }
+        if finished == 0 && opts.hotpatch_socket != "" { host_hotpatch_publish(output, opts.hotpatch_socket) }
+        return finished
     }
     direct_backend_note(opts, "direct -> llvm (run and test require a native executable)")
     let directory: String = scratch_directory()
