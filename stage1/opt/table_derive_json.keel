@@ -1,0 +1,154 @@
+package table_derive_json
+
+import std.bytes.{Bytes, BytesErr}
+import std.collections.{HashMap}
+import std.encoding.{ByteString}
+
+pub const JSON_FIELD_DESCRIPTOR_BYTES: i64 = 16
+const HEADER_BYTES: i64 = 4
+const MAX_NAME_POOL: i64 = 4294967295
+
+// The derive frontend supplies the resolved wire name, native byte offset,
+// and the codec's type tag and flags after resolving field annotations.
+pub struct JsonField {
+    pub name: String,
+    pub offset: i64,
+    pub type_tag: u8,
+    pub flags: u8,
+}
+
+pub struct JsonFieldDescriptor {
+    pub field: JsonField,
+    pub name_hash: u64,
+}
+
+pub enum JsonTableError {
+    FieldOffsetOutOfRange(i64),
+    TableTooLarge,
+    InvalidTable,
+    MissingField,
+    Storage(BytesErr),
+}
+
+struct InternedName {
+    offset: i64,
+    hash: u64,
+}
+
+fn name_hash(bytes: ByteString) -> u64 {
+    let mut hash: u64 = 14695981039346656037
+    for index in 0..bytes.len() {
+        let byte = builtin.to[u64](bytes.at(index) ?? 0)
+        hash = (hash ^ byte).wrapping_mul(1099511628211)
+    }
+    return hash
+}
+
+fn append_le(bytes: Bytes, word: u64, width: i64) -> Result[void, JsonTableError] {
+    let mut value = word
+    for _index in 0..width {
+        bytes.push_byte(builtin.truncate[u8](value & 255)) catch error {
+            return Err(JsonTableError.Storage(error))
+        }
+        value >>= 8
+    }
+    return Ok(void)
+}
+
+fn read_le(bytes: Bytes, start: i64, width: i64) -> u64 {
+    let mut value: u64 = 0
+    for index in 0..width {
+        let byte = builtin.to[u64](bytes.at(start + index) ?? 0)
+        value |= byte << builtin.bitcast[u64](index * 8)
+    }
+    return value
+}
+
+fn intern_name(pool: Bytes, names: HashMap[String, InternedName], text: String) -> Result[InternedName, JsonTableError] {
+    if let Some(entry) = names.get(text) { return Ok(entry) }
+    let offset = pool.len()
+    if text.len >= MAX_NAME_POOL - offset { return Err(JsonTableError.TableTooLarge) }
+    pool.append_str(text) catch error { return Err(JsonTableError.Storage(error)) }
+    pool.push_byte(0) catch error { return Err(JsonTableError.Storage(error)) }
+    let entry = InternedName { offset: offset, hash: name_hash(ByteString.from_str(text)) }
+    let _inserted = names.insert(text, entry)
+    return Ok(entry)
+}
+
+// Emit one little-endian row count, then 16 bytes per field in declaration
+// order (u32 name offset, u16 field offset, u8 tag, u8 flags, u64 FNV-1a).
+// The trailing UTF-8 name pool stores each distinct name once, terminated by
+// NUL. Offsets are relative to the start of the pool. The caller owns the blob.
+pub fn emit_json_table(fields: []JsonField) -> Result[Bytes, JsonTableError] {
+    if fields.len > 4294967295 { return Err(JsonTableError.TableTooLarge) }
+    let rows = Bytes.owned_with_capacity(HEADER_BYTES + fields.len * JSON_FIELD_DESCRIPTOR_BYTES) catch error {
+        return Err(JsonTableError.Storage(error))
+    }
+    let mut complete = false
+    defer { if !complete { rows.destroy() } }
+    let pool = Bytes.create() catch error { return Err(JsonTableError.Storage(error)) }
+    let names = HashMap[String, InternedName].new()
+    defer { names.destroy(); pool.destroy() }
+
+    try append_le(rows, builtin.bitcast[u64](fields.len), HEADER_BYTES)
+    for field in fields {
+        if field.offset < 0 || field.offset > 65535 {
+            return Err(JsonTableError.FieldOffsetOutOfRange(field.offset))
+        }
+        let name = try intern_name(pool, names, field.name)
+        try append_le(rows, builtin.bitcast[u64](name.offset), 4)
+        try append_le(rows, builtin.bitcast[u64](field.offset), 2)
+        try append_le(rows, builtin.to[u64](field.type_tag), 1)
+        try append_le(rows, builtin.to[u64](field.flags), 1)
+        try append_le(rows, name.hash, 8)
+    }
+    rows.append_bytes(pool) catch error { return Err(JsonTableError.Storage(error)) }
+    complete = true
+    return Ok(rows)
+}
+
+// Borrowed view for a shared codec or a codegen consumer. The blob must stay
+// alive and immutable while the view is in use. Rows are validated on access.
+pub struct TableDeriveJson {
+    blob: Bytes,
+    count: i64,
+    pool: i64,
+}
+
+impl TableDeriveJson {
+    pub fn open(blob: Bytes) -> Result[TableDeriveJson, JsonTableError] {
+        if blob.len() < HEADER_BYTES { return Err(JsonTableError.InvalidTable) }
+        let count = builtin.lossy_to[i64](read_le(blob, 0, HEADER_BYTES))
+        let pool = HEADER_BYTES + count * JSON_FIELD_DESCRIPTOR_BYTES
+        if pool > blob.len() || blob.len() - pool > MAX_NAME_POOL {
+            return Err(JsonTableError.InvalidTable)
+        }
+        return Ok(TableDeriveJson { blob: blob, count: count, pool: pool })
+    }
+
+    pub fn len(self) -> i64 { return self.count }
+
+    pub fn field(self, index: i64) -> Result[JsonFieldDescriptor, JsonTableError] {
+        if index < 0 || index >= self.count { return Err(JsonTableError.MissingField) }
+        let row = HEADER_BYTES + index * JSON_FIELD_DESCRIPTOR_BYTES
+        let offset = builtin.lossy_to[i64](read_le(self.blob, row, 4))
+        let start = self.pool + offset
+        if start >= self.blob.len() || (offset > 0 && self.blob.at(start - 1) != Some(0)) {
+            return Err(JsonTableError.InvalidTable)
+        }
+        let end = self.blob.index_of_byte(0, start) ?? { return Err(JsonTableError.InvalidTable) }
+        let bytes = self.blob.slice(start, end) catch error { return Err(JsonTableError.Storage(error)) }
+        defer bytes.destroy()
+        let hash = read_le(self.blob, row + 8, 8)
+        if hash != name_hash(ByteString.from_bytes(bytes)) { return Err(JsonTableError.InvalidTable) }
+        let text = bytes.to_str() catch error { return Err(JsonTableError.Storage(error)) }
+        return Ok(JsonFieldDescriptor {
+            field: JsonField {
+                name: text, offset: builtin.lossy_to[i64](read_le(self.blob, row + 4, 2)),
+                type_tag: builtin.truncate[u8](read_le(self.blob, row + 6, 1)),
+                flags: builtin.truncate[u8](read_le(self.blob, row + 7, 1)),
+            },
+            name_hash: hash,
+        })
+    }
+}

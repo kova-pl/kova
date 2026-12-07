@@ -1,0 +1,88 @@
+package compiler_opt_tests
+
+import stage1.opt.table_derive_json.{
+    JSON_FIELD_DESCRIPTOR_BYTES, JsonField, JsonTableError, TableDeriveJson, emit_json_table
+}
+
+@test("JSON derive metadata round-trips through packed little-endian rows")
+fn descriptor_round_trip() {
+    let fields = [
+        JsonField { name: "id", offset: 0x1234, type_tag: 1, flags: 0x83 },
+        JsonField { name: "日本語", offset: 65535, type_tag: 255, flags: 2 },
+        JsonField { name: "quote\"\\\n", offset: 0, type_tag: 3, flags: 0 },
+        JsonField { name: "", offset: 12, type_tag: 3, flags: 7 },
+        JsonField { name: "id", offset: 8, type_tag: 4, flags: 0 },
+    ]
+    let encoded = emit_json_table(fields) catch { assert(false); return }
+    defer encoded.destroy()
+    let copy = encoded.slice_owned(0, encoded.len()) catch { assert(false); return }
+    defer copy.destroy()
+    let table = TableDeriveJson.open(copy) catch { assert(false); return }
+    assert_eq(table.len(), 5)
+    assert_eq(encoded.len(), 4 + 5 * JSON_FIELD_DESCRIPTOR_BYTES + 3 + 10 + 9 + 1)
+    for index in 0..fields.len {
+        let descriptor = table.field(index) catch { assert(false); return }
+        let expected = fields[index]
+        assert_eq(descriptor.field.name, expected.name)
+        assert_eq(descriptor.field.offset, expected.offset)
+        assert_eq(descriptor.field.type_tag, expected.type_tag)
+        assert_eq(descriptor.field.flags, expected.flags)
+    }
+    let first = table.field(0) catch { assert(false); return }
+    let unicode = table.field(1) catch { assert(false); return }
+    assert_eq(first.name_hash, 0x08b72e07b55c3ac0)
+    assert_eq(unicode.name_hash, 0xee9ee2b5c854ef87)
+    let first_row: []u8 = [0, 0, 0, 0, 0x34, 0x12, 1, 0x83, 0xc0, 0x3a, 0x5c, 0xb5, 7, 0x2e, 0xb7, 8]
+    for index in 0..JSON_FIELD_DESCRIPTOR_BYTES {
+        assert_eq(encoded.at(4 + index) ?? 255, first_row[index])
+    }
+    assert_eq(encoded.at(4 + 4 * JSON_FIELD_DESCRIPTOR_BYTES) ?? 255, 0)
+    assert(table.field(5).is_err())
+}
+
+@test("descriptor emission is deterministic and interns names across rows")
+fn compact_table() {
+    let field = JsonField { name: "shared", offset: 8, type_tag: 1, flags: 0 }
+    let fields: [1280]JsonField = [field; 1280]
+    let first = emit_json_table(fields[..]) catch { assert(false); return }
+    defer first.destroy()
+    let second = emit_json_table(fields[..]) catch { assert(false); return }
+    defer second.destroy()
+    assert_eq(first.len(), 4 + 1280 * JSON_FIELD_DESCRIPTOR_BYTES + 7)
+    assert(first.eq(second))
+    let table = TableDeriveJson.open(first) catch { assert(false); return }
+    assert_eq(table.len(), 1280)
+    let last = table.field(1279) catch { assert(false); return }
+    assert_eq(last.field.name, "shared")
+}
+
+@test("table reader and emitter reject invalid offsets and truncated artifacts")
+fn malformed_table() {
+    match emit_json_table([JsonField { name: "v", offset: 65536, type_tag: 1, flags: 0 }]) {
+        Err(JsonTableError.FieldOffsetOutOfRange(offset)) => assert_eq(offset, 65536),
+        Ok(blob) => { blob.destroy(); assert(false) },
+        _ => assert(false),
+    }
+    let blob = emit_json_table([JsonField { name: "name", offset: 0, type_tag: 2, flags: 0 }]) catch {
+        assert(false)
+        return
+    }
+    defer blob.destroy()
+    let truncated = blob.slice_owned(0, 19) catch { assert(false); return }
+    defer truncated.destroy()
+    assert(TableDeriveJson.open(truncated).is_err())
+    let unterminated = blob.slice_owned(0, blob.len() - 1) catch { assert(false); return }
+    defer unterminated.destroy()
+    let missing_end = TableDeriveJson.open(unterminated) catch { assert(false); return }
+    assert(missing_end.field(0).is_err())
+    let bad_offset = blob.slice_owned(0, blob.len()) catch { assert(false); return }
+    defer bad_offset.destroy()
+    bad_offset.set(4, 1) catch { assert(false); return }
+    let misplaced = TableDeriveJson.open(bad_offset) catch { assert(false); return }
+    assert(misplaced.field(0).is_err())
+    let bad_hash = blob.slice_owned(0, blob.len()) catch { assert(false); return }
+    defer bad_hash.destroy()
+    bad_hash.set(12, (bad_hash.at(12) ?? 0) ^ 1) catch { assert(false); return }
+    let corrupt = TableDeriveJson.open(bad_hash) catch { assert(false); return }
+    assert(corrupt.field(0).is_err())
+}
