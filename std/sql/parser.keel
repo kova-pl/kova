@@ -3,6 +3,7 @@
 package std.sql
 
 import std.collections.{Vec}
+import std.encoding.{ByteString}
 import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_as_str}
 import std.text.{byte_at, byte_slice, to_lower}
 
@@ -92,15 +93,21 @@ fn sql_error(message: String) -> SqlRuntimeErr {
 
 fn sql_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
 
+fn sql_input_byte(source: ByteString, index: i64) -> i64 {
+    let Some(byte) = source.at(index) else { return -1 }
+    return builtin.to[i64](byte)
+}
+
 struct SqlParser {
     source: String,
+    bytes: ByteString,
     pos: []mut i64,
     parameters: Vec[i64],
     highest: []mut i64,
 }
 
 impl SqlParser {
-    fn peek(self) -> i64 { return byte_at(self.source, self.pos[0]) }
+    fn peek(self) -> i64 { return sql_input_byte(self.bytes, self.pos[0]) }
 
     fn skip_space(self) -> void {
         while sql_space(self.peek()) { self.pos[0] += 1 }
@@ -118,12 +125,12 @@ impl SqlParser {
         let start = self.pos[0]
         let mut i = 0
         while i < lower.len {
-            let ch = byte_at(self.source, start + i)
+            let ch = sql_input_byte(self.bytes, start + i)
             let folded = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
             if folded != byte_at(lower, i) { return false }
             i += 1
         }
-        if is_ident_char(byte_at(self.source, start + i)) { return false }
+        if is_ident_char(sql_input_byte(self.bytes, start + i)) { return false }
         self.pos[0] += i
         return true
     }
@@ -227,7 +234,7 @@ impl SqlParser {
     fn comparison(self) -> Result[SqlComparison, SqlRuntimeErr] {
         self.skip_space()
         let op = self.peek()
-        let next = byte_at(self.source, self.pos[0] + 1)
+        let next = sql_input_byte(self.bytes, self.pos[0] + 1)
         self.pos[0] += 1
         if op == 61 { return Ok(SqlComparison.Eq) }
         if op == 33 && next == 61 {
@@ -363,7 +370,10 @@ impl SqlParser {
 }
 
 fn sql_parse(source: String) -> Result[SqlPlan, SqlRuntimeErr] {
-    let parser = SqlParser { source: source, pos: [0], parameters: Vec[i64].new(), highest: [0] }
+    let parser = SqlParser {
+        source: source, bytes: ByteString.from_str(source), pos: [0],
+        parameters: Vec[i64].new(), highest: [0],
+    }
     let command = if parser.keyword("create") { SqlCommand.Create }
         else if parser.keyword("insert") { SqlCommand.Insert }
         else if parser.keyword("select") { SqlCommand.Select }

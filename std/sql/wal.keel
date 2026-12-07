@@ -6,6 +6,8 @@ import parser
 import storage
 import file
 import std.bytes.{Bytes}
+import std.encoding.{ByteString}
+import std.hash.crc.{crc32_ieee}
 
 const SQL_WAL_HEADER: i64 = 16
 const SQL_WAL_FOOTER: i64 = 8
@@ -21,19 +23,8 @@ fn sql_bytes_address(bytes: Bytes) -> i64 {
     return unsafe { builtin.lossy_to[i64](builtin.addr(bytes.as_mut_ptr())) }
 }
 
-fn sql_crc32(address: i64, count: i64) -> u32 {
-    let mut crc: u32 = 0xffffffff
-    let mut i = 0
-    while i < count {
-        crc = crc ^ builtin.to[u32](unsafe { ptr_load[u8](address, i) })
-        let mut bit = 0
-        while bit < 8 {
-            crc = (crc >> 1) ^ (if (crc & 1) != 0 { 0xedb88320 } else { 0 })
-            bit += 1
-        }
-        i += 1
-    }
-    return crc ^ 0xffffffff
+fn sql_wal_checksum(bytes: Bytes) -> u64 {
+    return builtin.to[u64](crc32_ieee(ByteString.from_bytes(bytes)))
 }
 
 fn sql_wal_number(address: i64, width: i64) -> u64 {
@@ -246,13 +237,14 @@ fn sql_wal_replay(file: SqlFile, size: i64) -> Result[SqlRecovery, SqlRuntimeErr
     defer footer.destroy()
     let payload = try sql_bytes(0)
     defer payload.destroy()
+    header.set_len(12)
     let h = sql_bytes_address(header)
     let f = sql_bytes_address(footer)
     let mut end = 0
     while size - end >= SQL_WAL_HEADER {
         if !sql_file_all(file, h, SQL_WAL_HEADER, false) { return Err(sql_error("cannot read WAL header")) }
         if sql_wal_number(h, 4) != SQL_WAL_MAGIC ||
-           builtin.to[u64](sql_crc32(h, 12)) != sql_wal_number(h + 12, 4) {
+           sql_wal_checksum(header) != sql_wal_number(h + 12, 4) {
             return Err(sql_error("invalid WAL header or checksum"))
         }
         let length = sql_wal_number(h + 4, 8)
@@ -267,11 +259,11 @@ fn sql_wal_replay(file: SqlFile, size: i64) -> Result[SqlRecovery, SqlRuntimeErr
         if !sql_file_all(file, data, n, false) || !sql_file_all(file, f, SQL_WAL_FOOTER, false) {
             return Err(sql_error("cannot read WAL snapshot"))
         }
+        payload.set_len(n)
         if sql_wal_number(f + 4, 4) != SQL_WAL_COMMITTED ||
-           builtin.to[u64](sql_crc32(data, n)) != sql_wal_number(f, 4) {
+           sql_wal_checksum(payload) != sql_wal_number(f, 4) {
             return Err(sql_error("invalid WAL snapshot checksum"))
         }
-        payload.set_len(n)
         end += SQL_WAL_OVERHEAD + n
     }
     let snapshot = if payload.len() == 0 { try SqlSnapshot.create(0) } else { try sql_wal_decode(payload) }
@@ -304,10 +296,10 @@ impl SqlJournal {
         defer header.destroy()
         try sql_wal_put(header, SQL_WAL_MAGIC, 4)
         try sql_wal_put(header, builtin.lossy_to[u64](length), 8)
-        try sql_wal_put(header, builtin.to[u64](sql_crc32(sql_bytes_address(header), 12)), 4)
+        try sql_wal_put(header, sql_wal_checksum(header), 4)
         let footer = try sql_bytes(SQL_WAL_FOOTER)
         defer footer.destroy()
-        try sql_wal_put(footer, builtin.to[u64](sql_crc32(sql_bytes_address(payload), length)), 4)
+        try sql_wal_put(footer, sql_wal_checksum(payload), 4)
         try sql_wal_put(footer, SQL_WAL_COMMITTED, 4)
 
         // Sync the snapshot before writing its commit marker. Recovery can
