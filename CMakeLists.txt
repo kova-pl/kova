@@ -922,6 +922,28 @@ function(keel_depfile_args depfile)
     endif()
 endfunction()
 
+function(keel_write_source_membership_stamp stamp)
+    set(paths)
+    foreach(path IN LISTS ARGN)
+        if(NOT path MATCHES "\\.keel$")
+            continue()
+        endif()
+        file(RELATIVE_PATH relative "${CMAKE_CURRENT_SOURCE_DIR}" "${path}")
+        list(APPEND paths "${relative}")
+    endforeach()
+    list(SORT paths)
+    list(REMOVE_DUPLICATES paths)
+    string(REPLACE ";" "\n" contents "${paths}")
+    set(contents "${contents}\n")
+    set(previous "")
+    if(EXISTS "${stamp}")
+        file(READ "${stamp}" previous)
+    endif()
+    if(NOT previous STREQUAL contents)
+        file(WRITE "${stamp}" "${contents}")
+    endif()
+endfunction()
+
 set(_keel_rewrite_depfile "${CMAKE_CURRENT_SOURCE_DIR}/cmake/rewrite_kova_depfile.py")
 
 if(NOT _keel_compiler_only AND _keel_musl_triple)
@@ -1232,6 +1254,20 @@ endif()
 file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
     "rt/*.keel" "rt/*.kova" "rt/*.bmeta" "rt/*.comptime")
 file(GLOB _kova_rt_subsystem_roots CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rt/*/c_abi_exports.keel")
+# Exact depfiles name only the current import closure. Track source additions
+# and removals separately so a higher-priority nested path invalidates the edge.
+set(_kova_rt_source_membership_stamp "${CMAKE_CURRENT_BINARY_DIR}/kova_rt_core.source-membership")
+keel_write_source_membership_stamp("${_kova_rt_source_membership_stamp}"
+    ${_kova_rt_sources} ${_keel_std_sources})
+set(_keel_stage_source_membership_stamp "${CMAKE_CURRENT_BINARY_DIR}/keelc_stage.source-membership")
+keel_write_source_membership_stamp("${_keel_stage_source_membership_stamp}"
+    ${_keel_stage1_sources} ${_keel_std_sources} ${_kova_rt_sources})
+set(_kova_rt_source_membership_dep)
+set(_keel_stage_source_membership_dep)
+if(KOVA_USE_EXACT_DEPFILE)
+    set(_kova_rt_source_membership_dep "${_kova_rt_source_membership_stamp}")
+    set(_keel_stage_source_membership_dep "${_keel_stage_source_membership_stamp}")
+endif()
 set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/rt")
 set(_kova_rt_target_args)
 if(_keel_musl_triple)
@@ -1324,7 +1360,7 @@ else()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
         set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}")
         if(KOVA_USE_EXACT_DEPFILE)
-            set(source_deps "${piece}")
+            set(source_deps "${piece}" ${_kova_rt_source_membership_dep})
         endif()
         keel_depfile_args("${object}.d")
         add_custom_command(OUTPUT "${object}"
@@ -1528,11 +1564,21 @@ add_test(NAME keelc_analysis_worker
 # Keep concurrent CTest jobs from skewing the warm edit latency check.
 set_tests_properties(keelc_analysis_worker PROPERTIES RUN_SERIAL TRUE)
 
+set(_keel_depfile_test_environment
+    "KEELC_BIN=${_keel_public_exe};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+if(CMAKE_GENERATOR MATCHES "^Ninja")
+    set(_keel_test_ninja_exe "${CMAKE_MAKE_PROGRAM}")
+else()
+    find_program(_keel_test_ninja_exe NAMES ninja)
+endif()
+if(_keel_test_ninja_exe)
+    string(APPEND _keel_depfile_test_environment ";KOVA_TEST_NINJA=${_keel_test_ninja_exe}")
+endif()
 foreach(suite IN ITEMS depfile_emission cmake_depfile_incremental)
     add_test(NAME keelc_${suite}
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py")
     set_tests_properties(keelc_${suite} PROPERTIES
-        ENVIRONMENT "KEELC_BIN=${_keel_public_exe};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+        ENVIRONMENT "${_keel_depfile_test_environment}")
 endforeach()
 
 # The snapshot, codegen and white-box fixtures share one self-linked compiler build.
@@ -1559,8 +1605,9 @@ set(_keel_stage1_test_std_override)
 if(KOVA_USE_EXACT_DEPFILE)
     set(_keel_self_hosted_compiler_deps "${_keel_public_exe}")
     # The original harness entry is among the fixture dependencies.
-    set(_keel_stage1_test_source_deps "${_keel_rewrite_depfile}")
-    set(_keel_stage2_source_deps "${CMAKE_CURRENT_SOURCE_DIR}/stage1/keelc_s1.keel")
+    set(_keel_stage1_test_source_deps "${_keel_rewrite_depfile}" ${_keel_stage_source_membership_dep})
+    set(_keel_stage2_source_deps "${CMAKE_CURRENT_SOURCE_DIR}/stage1/keelc_s1.keel"
+        ${_keel_stage_source_membership_dep})
     set(_keel_stage1_test_std_override "KOVA_STD_DIR=${_keel_stage1_test_sources}/std")
     set(_keel_stage1_test_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
         "${_keel_stage1_test_exe}.d" "${_keel_stage1_test_exe}"
@@ -1578,7 +1625,8 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             "KOVA_STD_DIR=${_keel_stage1_test_sources}/std"
         COMPILE "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
             --self-link --opt=0
-        DEPENDS ${_keel_self_hosted_compiler_deps} tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures})
+        DEPENDS ${_keel_self_hosted_compiler_deps} tests/stage_stage1_test_harness.py
+            ${_keel_stage1_test_fixtures} ${_keel_stage_source_membership_dep})
 else()
 keel_depfile_args("${_keel_stage1_test_exe}.d")
 add_custom_command(
@@ -1840,7 +1888,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
         COMPILE "${_keel_public_exe}" build stage1/keelc_s1.keel
             --self-link --opt=0
-        DEPENDS ${_keel_self_hosted_compiler_deps})
+        DEPENDS ${_keel_self_hosted_compiler_deps} ${_keel_stage_source_membership_dep})
 else()
 keel_depfile_args("${_keel_scalar_stage2}.d")
 add_custom_command(
