@@ -14,7 +14,7 @@ from tempfile import TemporaryDirectory
 
 
 def main():
-    compiler, clang, runtime = (Path(arg).resolve() for arg in sys.argv[1:])
+    compiler, clang, runtime, runtime_core = (Path(arg).resolve() for arg in sys.argv[1:])
     fixture = Path(__file__).resolve().parent / "issues/071_err_tree/guard_fault.keel"
     flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-fno-omit-frame-pointer"]
     with TemporaryDirectory(prefix="keel-err-guard-sanitizers-") as directory:
@@ -36,7 +36,7 @@ def main():
         assert b"__asan_report_" in obj.read_bytes(), "Keel function bodies lack ASan checks"
         executable = work / "guard_fault"
         subprocess.run(
-            [clang, *flags, obj, runtime, "-pthread", "-ldl", "-o", executable],
+            [clang, *flags, obj, runtime, runtime_core, runtime, "-pthread", "-ldl", "-o", executable],
             check=True, timeout=120,
         )
         env = {

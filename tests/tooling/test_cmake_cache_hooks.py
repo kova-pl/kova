@@ -140,6 +140,55 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.assertEqual(self.registered_tests(cached), tests)
 
+    def test_stage1_runtime_core_link_dependencies(self):
+        suffix = ".exe" if os.name == "nt" else ""
+        archive = "libkova_rt_core.a"
+        for cache_objects in ("ON", "OFF"):
+            with self.subTest(cache_objects=cache_objects):
+                build = self.work / cache_objects
+                self.configure(build, f"-DKEEL_CACHE_STAGE1_OBJECTS={cache_objects}")
+                self.command(
+                    sys.executable, ROOT / "scripts/gen_backend_rsp.py", build,
+                    os.environ.get("CC", "cc"), "--msvc-runtime=MultiThreaded",
+                )
+                rsp = (build / "keel_backend_libs.rsp").read_text(encoding="utf-8")
+                self.assertRegex(rsp.replace("\\", "/"), r"/libkeel_rt\.a|keel_rt\.lib")
+                self.assertNotIn(archive, rsp)
+                bootstrap = self.command(
+                    "ninja", "-C", build, "-t", "commands", f"stage1-bin/kova{suffix}",
+                ).stdout
+                self.assertNotIn(archive, bootstrap)
+                for output in ("stage1-test-harness/stage1-tests", "scalar-diagnostics/keelc-stage2"):
+                    with self.subTest(output=output):
+                        target = output + suffix
+                        query = self.command("ninja", "-C", build, "-t", "query", target).stdout
+                        self.assertIn(f"\n    {archive}\n", query)
+                        commands = self.command("ninja", "-C", build, "-t", "commands", target)
+                        link = commands.stdout.splitlines()[-1].replace("\\", "/")
+                        if cache_objects == "ON":
+                            self.assertRegex(
+                                link, r"--link-object .*@.*keel_backend_libs\.rsp.*?/libkova_rt_core\.a",
+                            )
+                            if platform.system() == "Linux":
+                                self.assertLess(link.index(f"/{archive}"), link.rindex("/libkeel_rt.a"))
+                        else:
+                            self.assertIn("--self-link", link)
+                            self.assertIn("KEEL_BACKEND_RSP=", link)
+                            self.assertNotIn("KOVA_BOOTSTRAP_WITHOUT_RT_CORE", link)
+
+    @unittest.skipUnless(platform.system() in ("Linux", "Darwin"), "Requires a Unix Clang toolchain")
+    def test_native_sanitizer_runtime_includes_native_leaf_objects(self):
+        clang = shutil.which("clang-23") or shutil.which("clang")
+        if clang is None:
+            self.skipTest("Clang is unavailable")
+        build = self.work / "sanitizers"
+        self.configure(build, "-DKEEL_NATIVE_SANITIZER_TESTS=ON", f"-DCMAKE_C_COMPILER={clang}")
+        for archive in ("libkeel_rt.a", "libkeel_rt_sys.a", "libkeel_rt_native_sanitizers.a"):
+            with self.subTest(archive=archive):
+                query = self.command("ninja", "-C", build, "-t", "query", archive).stdout
+                for leaf in ("keel_rt_arch.o", "keel_rt_atomic.o"):
+                    self.assertIn(f"\n    {leaf}\n", query)
+
     @unittest.skipUnless(os.name == "nt", "Requires the Windows CMake preset")
     def test_windows_stage1_link_commands_expand_crt(self):
         runtime = "MultiThreaded$<$<IN_LIST:$<CONFIG>,Debug;RelWithDebInfo>:DebugDLL>"
