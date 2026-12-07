@@ -878,7 +878,6 @@ void keel_mem_release_chunk(chunk_record_t* entry, bool advise_reclaim) {
     if ((advise_reclaim || pool->free_count >= KEEL_CHUNK_POOL_RECLAIM_WATERMARK) &&
         advise_chunk_reclaim(entry->base)) ++pool->lazy_reclaims;
     entry->kind = CHUNK_RAW;
-    entry->slab = NULL;
     entry->state = CHUNK_CACHED;
     pool->free_chunks[pool->free_count++] = entry->base;
 }

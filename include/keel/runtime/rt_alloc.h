@@ -31,31 +31,6 @@ typedef struct keel_allocator {
 // System / Mimalloc-compatible default byte allocator
 keel_allocator_t keel_system_allocator(void);
 
-// FixedBufferAllocator: zero-heap linear allocator over a caller-provided stack buffer (@no_alloc)
-typedef struct {
-    uint8_t* buf;
-    size_t cap;
-    size_t offset;
-} keel_fixed_buf_alloc_t;
-
-void keel_fixed_buf_alloc_init(keel_fixed_buf_alloc_t* fba, uint8_t* buf, size_t cap);
-void keel_fixed_buf_alloc_reset(keel_fixed_buf_alloc_t* fba);
-keel_allocator_t keel_fixed_buf_allocator(keel_fixed_buf_alloc_t* fba);
-
-// FaultInjectAllocator: deterministic OOM fault injection for `keel test`
-typedef struct {
-    keel_allocator_t inner;
-    size_t fail_after_allocs;  // 0 = fail immediately on next alloc if enabled
-    size_t alloc_count;
-    size_t max_bytes;          // 0 = unlimited
-    size_t used_bytes;
-    bool fail_enabled;
-    size_t injected_failures;
-} keel_fault_alloc_t;
-
-void keel_fault_alloc_init(keel_fault_alloc_t* fa, keel_allocator_t inner, size_t fail_after_allocs, size_t max_bytes);
-keel_allocator_t keel_fault_allocator(keel_fault_alloc_t* fa);
-
 // 64KB aligned PageAllocator / ChunkPool with MADV_FREE release & freeze_chunk isolation
 #define KEEL_CHUNK_POOL_CAP 64
 #define KEEL_CHUNK_POOL_RECLAIM_WATERMARK 16

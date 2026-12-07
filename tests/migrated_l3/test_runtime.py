@@ -1,8 +1,7 @@
-"""Port the 25 cases in tests/test_runtime.cpp to a keelc-built C99 ABI probe.
+"""Run the migrated runtime cases through a keelc-built C99 ABI probe.
 
 Run with python3 tests/migrated_l3/test_runtime.py /path/to/keelc.
-The C99 cases preserve the original runtime checks and the four compile-time
-layout assertions. This gate exercises the C declarations of the runtime ABI.
+The cases exercise the C runtime ABI and assert the string and byte layouts.
 The original also compiled their C++ declarations and had an optional CMake
 target that ran the cold-packet lifetime checks under native sanitizers.
 """
@@ -636,26 +635,7 @@ static void test_rt_sim_universe_net_and_storage(void) {
     free(st);
 }
 
-static void test_rt_std_alloc_and_chunk_pool(void) {
-    uint8_t storage[65 + 15];
-    size_t padding = (16 - (uintptr_t)storage % 16) % 16;
-    uint8_t* stack_buf = storage + padding;
-    keel_fixed_buf_alloc_t fba;
-    keel_fixed_buf_alloc_init(&fba, stack_buf + 1, 64);
-    keel_allocator_t fa = keel_fixed_buf_allocator(&fba);
-    keel_alloc_err_t err = KEEL_ALLOC_OK;
-    void* p1 = fa.alloc(fa.ctx, (keel_layout_t){32, 16}, &err);
-    CHECK(p1 == stack_buf + 16 && err == KEEL_ALLOC_OK);
-    void* p2 = fa.alloc(fa.ctx, (keel_layout_t){48, 8}, &err);
-    CHECK(p2 == NULL && err == KEEL_ALLOC_OOM);
-    keel_fault_alloc_t fault;
-    keel_fault_alloc_init(&fault, keel_system_allocator(), 1, 0);
-    keel_allocator_t fla = keel_fault_allocator(&fault);
-    void* okp = fla.alloc(fla.ctx, (keel_layout_t){64, 8}, &err);
-    CHECK(okp != NULL && err == KEEL_ALLOC_OK);
-    void* failp = fla.alloc(fla.ctx, (keel_layout_t){64, 8}, &err);
-    CHECK(failp == NULL && err == KEEL_ALLOC_OOM && fault.injected_failures == 1);
-    fla.free(fla.ctx, okp, 64, 8);
+static void test_rt_chunk_pool(void) {
     keel_chunk_pool_t pool;
     keel_chunk_pool_init(&pool);
     void* c1 = keel_chunk_pool_acquire_64k(&pool);
@@ -1080,7 +1060,7 @@ int64_t keel_test_runtime_cases(void) {
     test_rt_atomic_mutex_rwlock();
     test_rt_manual_clock_test_domain_fuzz_bench();
     test_rt_sim_universe_net_and_storage();
-    test_rt_std_alloc_and_chunk_pool();
+    test_rt_chunk_pool();
     test_rt_std_sync_primitives();
     test_rt_task_scope_cancel_and_supervisor();
     test_rt_io_epoll_transfer_and_connpool();

@@ -55,7 +55,6 @@ bool keel_mem_chunk_birth(keel_managed_ref_t ref, keel_chunk_birth_t* out);
 #define ARENA_BYTE_ALIGNMENT 16
 #define ALIGN_TO(value, alignment) (((value) + (alignment) - 1) & ~((alignment) - 1))
 #define ARENA_START ALIGN_TO(sizeof(keel_chunk_hdr_t), ARENA_ALIGNMENT)
-#define SLAB_START ARENA_START
 #define ARENA_LARGE_THRESHOLD (60 * 1024)
 
 static inline bool keel_mem_arena_contains(const keel_chunk_hdr_t* hdr, const void* ptr) {
@@ -74,14 +73,13 @@ void keel_mem_arena_freeze(keel_chunk_mgr_t* mgr);
 void keel_mem_arena_adopt(keel_chunk_mgr_t* dst, keel_chunk_mgr_t* src);
 #else
 enum chunk_state { CHUNK_LEASED, CHUNK_CACHED, CHUNK_FROZEN, CHUNK_FROZEN_RETURNED };
-enum chunk_kind { CHUNK_RAW, CHUNK_ARENA, CHUNK_ARENA_LARGE, CHUNK_SLAB, CHUNK_LOCAL_GC };
+enum chunk_kind { CHUNK_RAW, CHUNK_ARENA, CHUNK_ARENA_LARGE, CHUNK_LOCAL_GC };
 enum arena_state {
     ARENA_PRIVATE, ARENA_PRIVATE_BUSY, ARENA_SHARED, ARENA_SHARED_BUSY,
     ARENA_RETIRED_CACHED, ARENA_RETIRED_SHARED
 };
 enum { ARENA_BOUND = 1, ARENA_PINNED = 2 };
 
-typedef struct keel_pool_slab keel_pool_slab_t;
 typedef struct arena_lease arena_lease_t;
 typedef struct keel_chunk_record {
     void* base;
@@ -97,7 +95,6 @@ typedef struct keel_chunk_record {
     keel_chunk_pool_t* pool;
     enum chunk_state state;
     enum chunk_kind kind;
-    keel_pool_slab_t* slab;
     struct keel_chunk_record* hash_next;
     struct keel_chunk_record** hash_link;
     struct keel_chunk_record* pool_next;
