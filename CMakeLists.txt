@@ -1245,6 +1245,10 @@ add_test(NAME keelc_stage1_golden_sentinels
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_golden_sentinels.py"
             "${_keel_public_exe}")
 set_tests_properties(keelc_stage1_golden_sentinels PROPERTIES TIMEOUT 600)
+add_test(NAME keelc_stage1_target_abi_contract
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_target_abi_contract.py"
+            "${_keel_public_exe}")
+set_tests_properties(keelc_stage1_target_abi_contract PROPERTIES TIMEOUT 60)
 
 add_test(NAME keelc_stage1_kir_post_emit_verify_test COMMAND "${_keel_stage1_test_exe}" kir-post-emit)
 add_test(NAME keelc_stage1_diag_type_name_stdin_test
