@@ -799,7 +799,7 @@ def _cas_protected_blobs(inventory: CasInventory) -> set[str]:
 
 
 def _cas_pin_entries(inventory: CasInventory) -> None:
-    roots, blobs = _cas_references(inventory)
+    roots, _ = _cas_references(inventory)
     protected_blobs = _cas_protected_blobs(inventory)
     owners = _cas_leaf_owners(inventory)
     lease_owners = _cas_lease_owners(inventory)
@@ -823,9 +823,6 @@ def _cas_pin_entries(inventory: CasInventory) -> None:
             elif name in protected_blobs or any(action in lease_owners for action in actions):
                 entry.pinned = True
                 entry.pin_reason = "active_worktree_lease"
-        elif name in blobs:
-            entry.pinned = blobs[name].pinned
-            entry.pin_reason = blobs[name].pin_reason
 
 
 def cas_quota_report(inventory: CasInventory) -> dict:
@@ -880,7 +877,7 @@ def cas_quota_report(inventory: CasInventory) -> dict:
 def cas_gc_plan(inventory: CasInventory, max_mib: int) -> dict:
     report = cas_quota_report(inventory)
     budget = max_mib * 1024 * 1024
-    roots, blobs = _cas_references(inventory)
+    roots = _cas_references(inventory)[0]
     owners = _cas_leaf_owners(inventory)
     protected = _cas_protected_blobs(inventory)
     selected: list[CasEntry] = []
