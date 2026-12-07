@@ -5,6 +5,8 @@ import build_dag
 import host_cache_accel
 import host_project_build
 import opt.cacheable_env_key.{cacheable_environment_fingerprint}
+import opt.kbir_flat_snapshot.{encode_compiler_snapshot, open_compiler_snapshot}
+import opt.state_schema_v1.{StateSnapshotKind}
 import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import opt.std_kbm3_bundle.{StdKbm3Export}
 import std.bytes.{Bytes}
@@ -167,6 +169,7 @@ pub fn host_bmeta_write_companion(path: String, header: String, payload: String)
 
 // These native functions only expose OS path discovery. File contents and
 // persistence use the existing binary-safe runtime filesystem capability.
+@no_suspend
 extern "C" fn keel_eprintln(text: String)
 extern "C" fn keel_buf_push_text_slice(buffer: i64, text: String, start: i64, end: i64)
 extern "C" fn keel_rt_host_stdout_path() -> String
@@ -711,7 +714,7 @@ fn hfc_render_entry(key: String, digest: String, entry: HfcEntry) -> String {
     let mut writer = JsonBuilder.create()
     defer writer.close()
     writer.begin_object()
-    writer.field_str("format", "keel.frontend.v1")
+    writer.field_str("format", "keel.frontend.v2")
     writer.field_str("key", key)
     writer.field_str("kir", digest)
     hfc_json_write_strings(writer, "loaded", entry.loaded)
@@ -755,16 +758,38 @@ fn hfc_blob(area: String, digest: String, ext: String) -> String {
     return "frontend-v1/" + build_cache_path(area, digest) + ext
 }
 
+fn hfc_read_snapshot(fs: BuildCacheFs, path: String, digest: String,
+                     kind: StateSnapshotKind, limit: i64) -> Result[String, String] {
+    let data = try fs.read_bytes(path, limit + limit / 255 + 32)
+    defer data.destroy()
+    if hfc_binary_digest(data) != digest { return Err("snapshot content digest mismatch") }
+    let text = open_compiler_snapshot(kind, data, limit) catch { return Err("invalid snapshot header or payload") }
+    return Ok(text)
+}
+
+fn hfc_write_snapshot(fs: BuildCacheFs, area: String, extension: String, kind: StateSnapshotKind,
+                      text: String, limit: i64) -> Result[String, String] {
+    let data = encode_compiler_snapshot(kind, text, limit) catch { return Err("cannot encode frontend snapshot") }
+    defer data.destroy()
+    let digest = hfc_binary_digest(data)
+    let path = hfc_blob(area, digest, extension)
+    try fs.mkdir_all(hfc_dirname(path))
+    let old = fs.read_bytes(path, data.len()) catch { build_bytes() }
+    defer old.destroy()
+    if !old.eq(data) { try fs.write_bytes_atomic(path, data) }
+    return Ok(digest)
+}
+
 fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] {
     if !build_digest_valid(key) { return Err("invalid frontend entry key") }
     let manifest = try session.fs.read_to_string(hfc_blob("entries", key, ".json"), HFC_MANIFEST_LIMIT)
-    if build_json_text(manifest, "format") != "keel.frontend.v1" || build_json_text(manifest, "key") != key {
+    if build_json_text(manifest, "format") != "keel.frontend.v2" || build_json_text(manifest, "key") != key {
         return Err("invalid frontend entry manifest")
     }
     let digest = build_json_text(manifest, "kir")
     if !build_digest_valid(digest) { return Err("invalid frontend KIR digest") }
-    let kir = try session.fs.read_to_string(hfc_blob("kir", digest, ".kir"), HFC_INPUT_LIMIT)
-    if kir == "" || host_frontend_digest(kir) != digest { return Err("invalid frontend KIR blob") }
+    let kir = try hfc_read_snapshot(session.fs, hfc_blob("kir", digest, ".kbir"), digest,
+        StateSnapshotKind.FrontendKir, HFC_INPUT_LIMIT)
 
     let loaded = try hfc_json_strings(build_json_raw(manifest, "loaded"))
     let files = Vec[HfcFile].new()
@@ -810,14 +835,9 @@ fn hfc_read_entry(session: HfcSession, key: String) -> Result[HfcEntry, String] 
 }
 
 fn hfc_publish_entry(session: HfcSession, entry: HfcEntry) -> Result[void, String] {
-    if entry.kir == "" || entry.kir.len > HFC_INPUT_LIMIT { return Err("invalid frontend KIR size") }
-    let digest = host_frontend_digest(entry.kir)
-    let blob = hfc_blob("kir", digest, ".kir")
+    let digest = try hfc_write_snapshot(session.fs, "kir", ".kbir", StateSnapshotKind.FrontendKir, entry.kir, HFC_INPUT_LIMIT)
     let manifest = hfc_blob("entries", session.key, ".json")
-    try session.fs.mkdir_all(hfc_dirname(blob))
     try session.fs.mkdir_all(hfc_dirname(manifest))
-    let old = session.fs.read_to_string(blob, entry.kir.len) catch { "" }
-    if old != entry.kir { try session.fs.write_atomic(blob, entry.kir) }
     let json = hfc_render_entry(session.key, digest, entry)
     if json == "" || json.len > HFC_MANIFEST_LIMIT { return Err("invalid frontend manifest size") }
     return session.fs.write_atomic(manifest, json)
@@ -920,6 +940,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     session.key = hfc_entry_key(session.state_key, inputs.files)
 
     let previous = hfc_previous_key(session)
+    let manifest_path = hfc_blob("entries", session.key, ".json")
     let current = hfc_read_entry(session, session.key)
     if let Ok(entry) = current {
         session.base = Some(entry)
@@ -928,6 +949,9 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
         hfc_restore_loaded(session, entry)
         if previous != session.key { hfc_write_state(session) }
         hfc_debug("whole-program frontend cache hit")
+    } else if fs.is_file(manifest_path) {
+        hfc_debug("invalid frontend snapshot or manifest; rebuilding")
+        session.invalidations += 1
     } else if previous != "" && previous != session.key {
         let prior = hfc_read_entry(session, previous)
         if let Ok(entry) = prior {

@@ -473,6 +473,20 @@ pub fn leaf_value() -> i64 { return make_middle().base.value + bias() }
     assert timings["cgu_hits"] == timings["cgu_total"] == 4, (timings, trace)
     assert timings["kir_deserialize_us"] == 0, (timings, trace)
 
+    entries = list((Path(env["KEEL_CACHE_DIR"]) / "frontend-v1/entries").glob("*/*.json"))
+    entry = json.loads(max(entries, key=lambda path: path.stat().st_mtime_ns).read_text())
+    assert entry["format"] == "keel.frontend.v2", entry
+    assert any(pkg["name"] == "incremental" for pkg in entry["packages"]), entry
+    digest = entry["kir"]
+    snapshot = Path(env["KEEL_CACHE_DIR"]) / f"frontend-v1/kir/{digest[:2]}/{digest}.kbir"
+    original = snapshot.read_bytes()
+    assert original.startswith(b"KBIR\x02\x01\0\0"), original[:16]
+    snapshot.write_bytes(original[:11])
+    timings, trace = build(mirror, 16)
+    assert timings["frontend_whole_hits"] == 0, (timings, trace)
+    assert "invalid frontend snapshot or manifest; rebuilding" in trace, trace
+    assert snapshot.read_bytes() == original
+
 
 def test_package_patch_builtin_shadowing(work, env):
     root = work / "builtin-shadowing"
