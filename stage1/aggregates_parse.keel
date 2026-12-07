@@ -1,0 +1,769 @@
+package keelc_stage1
+
+import aggregates_helpers
+
+import host_frontend_cache
+
+import runtime_abi
+import state
+import annotations
+import annotation_effects
+import const_generics
+import dyn_traits
+import kinds
+import hir_frontend
+import std.collections
+
+fn parse_type_union(st: CompilerState) -> i64 {
+    let pos = cur_pos(st)
+    let first = parse_primary_type(st)
+    if !consume_kind(st, TOK_PIPE) {
+        return first
+    }
+    let members = ivec_new()
+    let mut non_value = first == unresolved_non_value_type()
+    let mut valid = append_error_members(st, pos, members, first)
+    let mut more = true
+    while more {
+        let member_pos = cur_pos(st)
+        let ty = parse_primary_type(st)
+        non_value = non_value || ty == unresolved_non_value_type()
+        valid = append_error_members(st, member_pos, members, ty) && valid
+        more = consume_kind(st, TOK_PIPE)
+    }
+    if !valid {
+        if non_value {
+            return unresolved_non_value_type()
+        }
+        return -1
+    }
+    if ivec_len(members) == 1 {
+        return ivec_get(members, 0)
+    }
+    return intern_type(st, pos, AGG_ERROR_UNION, members)
+}
+
+fn parse_type(st: CompilerState) -> i64 {
+    let first = parse_type_union(st)
+    let operator = cur_pos(st)
+    if consume_kind(st, TOK_BANG) {
+        report_error_at(st, operator, "E0121", "legacy error-union syntax `T ! E` was removed; use `Result[T, E]`")
+        let _removed_type = parse_type_union(st)
+        return -1
+    }
+    return first
+}
+
+fn parse_primary_type(st: CompilerState) -> i64 {
+    let pos = cur_pos(st)
+    if consume_kind(st, TOK_STAR) {
+        let mutable = consume_kw(st, "mut")
+        if !mutable { let _const = consume_kw(st, "const") }
+        return raw_pointer_type(st, pos, parse_primary_type(st), mutable)
+    }
+    if consume_kind(st, TOK_LBRACKET) {
+        if consume_kind(st, TOK_RBRACKET) {
+            let writable = consume_kw(st, "mut")
+            return slice_type(st, pos, parse_primary_type(st), writable)
+        }
+        let length = parse_const_argument(st, 14, true)
+        let _close = expect_kind(st, TOK_RBRACKET, "`]` after array length")
+        let element = parse_primary_type(st)
+        if length < 0 { return -1 }
+        return fixed_array_type(st, pos, type_component(st, length, 1), element)
+    }
+    if consume_kind(st, TOK_LPAREN) {
+        let inner = parse_type(st)
+        if consume_kind(st, TOK_COMMA) {
+            let types = ivec_new()
+            let _inner = ivec_push(types, inner)
+            while peek_kind(st) != TOK_RPAREN && peek_kind(st) != TOK_EOF {
+                let _element = ivec_push(types, parse_type(st))
+                if !consume_kind(st, TOK_COMMA) { break }
+            }
+            let _close = expect_kind(st, TOK_RPAREN, "`)` after tuple type")
+            return tuple_type(st, pos, types)
+        }
+        let _close = expect_kind(st, TOK_RPAREN, "`)` after type")
+        return inner
+    }
+    if consume_kw(st, "extern") {
+        let abi = extern_abi(st)
+        if abi != 1 || !consume_kw(st, "fn") {
+            report_error_at(st, pos, "E0101", "expected `extern \"C\" fn` in a C callback type")
+            return -1
+        }
+        return parse_function_type(st, pos, 8)
+    }
+    if peek_kind(st) == TOK_AT || at_kw(st, "fn") {
+        let flags = parse_annotation_prefix(st, "fn_type")
+        if flags < 0 {
+            return -1
+        }
+        if !consume_kw(st, "fn") {
+            report_error_at(st, pos, "E0101", "expected `fn` after function-type annotations")
+            return -1
+        }
+        return parse_function_type(st, pos, declared_effect_mask(flags))
+    }
+    if consume_kw(st, "ref") {
+        let qualifier = consume_ref_qualifier(st)
+        if qualifier != HIR_REF_ANY { enable_modal_package(st, pos) }
+        return managed_ref_type(st, pos, parse_primary_type(st), qualifier)
+    }
+    if consume_kw(st, "dyn") {
+        let trait_pos = cur_pos(st)
+        let name = peek_text(st)
+        if !expect_kind(st, TOK_IDENT, "a trait name after `dyn`") {
+            return -1
+        }
+        let trait_ty = lookup_trait(st, name)
+        if trait_ty < 0 {
+            report_error_at(st, pos, "E0202", "unknown trait `" + name + "`")
+        }
+        check_named_type_access(st, trait_pos, trait_ty)
+        return parse_dyn_type(st, pos, trait_ty)
+    }
+    if peek_kind(st) != TOK_IDENT {
+        report_error_at(st, pos, "E0120", "expected a type")
+        return -1
+    }
+    let name = peek_text(st)
+    advance(st)
+    if peek_kind(st) == TOK_DOT && str_eq(package_name(st, pos), "std.config") {
+        let binding = meta_binding_find(st, name)
+        if binding >= 0 && meta_binding_index(st, binding, 1) == META_WIRE_FIELD {
+            advance(st)
+            let member = peek_text(st)
+            let _member = expect_kind(st, TOK_IDENT, "a wire descriptor type")
+            let owner = meta_binding_index(st, binding, 2)
+            let ty = meta_field_type(st, owner, meta_binding_index(st, binding, 3))
+            if str_eq(member, "Type") { return ty }
+            if str_eq(member, "Element") && aggregate_kind(st, ty) == AGG_OPTION { return type_component(st, ty, 0) }
+            report_error_at(st, pos, "E0815", "unknown wire descriptor type `" + member + "`")
+            return -1
+        }
+    }
+    let trait_ty = read_state_cell(st.active_trait)
+    if trait_ty >= 0 && str_eq(name, "Self") {
+        let implementation = read_state_cell(st.active_impl)
+        if consume_kind(st, TOK_DOT) {
+            let member_pos = cur_pos(st)
+            let member = peek_text(st)
+            if !expect_kind(st, TOK_IDENT, "an associated type name") {
+                return -1
+            }
+            let slot = find_member_name(trait_assoc_names(st, trait_ty), member)
+            if slot < 0 {
+                report_error_at(st, member_pos, "E0724", "unknown associated type `" + member + "`")
+                return -1
+            }
+            return resolve_associated_slot(st, pos, trait_ty, slot)
+        }
+        if implementation != 0 {
+            return ivec_get(implementation, 2)
+        }
+        return trait_projection(st, pos, trait_ty, -1)
+    }
+    let impl_owner = read_state_cell(st.active_impl_owner)
+    if impl_owner >= 0 && str_eq(name, "Self") {
+        return impl_owner
+    }
+    let parameter = type_parameter_index(st, read_state_cell(st.active_type_params), name)
+    if parameter >= 0 {
+        if const_parameter_type(st, ivec_get(read_state_cell(st.active_type_params), parameter)) >= 0 {
+            report_error_at(st, pos, "E0872", "a const parameter is a value, not a type")
+            return -1
+        }
+        return active_type_argument(st, parameter)
+    }
+    if trait_ty >= 0 {
+        let slot = find_member_name(trait_assoc_names(st, trait_ty), name)
+        if slot >= 0 { return resolve_associated_slot(st, pos, trait_ty, slot) }
+    }
+    if str_eq(name, "Option") || str_eq(name, "Result") || str_eq(name, "Key") {
+        if !consume_kind(st, TOK_LBRACKET) || peek_kind(st) == TOK_RBRACKET {
+            report_error_at(st, pos, "E0202", "`" + name + "` requires type arguments")
+            return -1
+        }
+        let inner = parse_type(st)
+        let mut ty = -1
+        if str_eq(name, "Result") {
+            if !expect_kind(st, TOK_COMMA, "`,` before the Result error type") {
+                return -1
+            }
+            ty = parsed_result_type(st, pos, inner, parse_type(st))
+        } else if str_eq(name, "Key") {
+            ty = key_type(st, pos, inner, 0)
+        } else if inner == unresolved_non_value_type() {
+            ty = inner
+        } else {
+            ty = option_type(st, pos, inner)
+        }
+        let _close = expect_kind(st, TOK_RBRACKET, "`]` after type arguments")
+        return ty
+    }
+    let alias = lookup_type_alias(st, name)
+    if alias != 0 {
+        let mut args = 0
+        if peek_kind(st) == TOK_LBRACKET {
+            args = parse_parameter_arguments(st, ivec_get(alias, 1), 0)
+        }
+        return resolve_type_alias(st, pos, alias, args)
+    }
+    if peek_kind(st) == TOK_LBRACKET {
+        return instantiate_aggregate(st, pos, name, parse_parameter_arguments(st, ivec_get(lookup_aggregate_template(st, name), 2), 0))
+    }
+    let scalar = scalar_type(name)
+    if scalar >= 0 {
+        return scalar
+    }
+    let ty = lookup_aggregate(st, name)
+    if ty < 0 {
+        if lookup_aggregate_template(st, name) != 0 {
+            report_error_at(st, pos, "E0202", "missing type arguments for `" + name + "`")
+        } else {
+            report_error_at(st, pos, "E0202", "unknown type `" + name + "`")
+        }
+    }
+    check_named_type_access(st, pos, ty)
+    return ty
+}
+
+fn parse_function_type(st: CompilerState, pos: i64, effects: i64) -> i64 {
+    if !expect_kind(st, TOK_LPAREN, "`(` before function-type parameters") {
+        return -1
+    }
+    let params = ivec_new()
+    while peek_kind(st) != TOK_RPAREN && peek_kind(st) != TOK_EOF {
+        let param_pos = cur_pos(st)
+        let ty = parse_type(st)
+        if ty == TY_VOID {
+            report_error_at(st, param_pos, "E0202", "a function-type parameter cannot be void")
+        }
+        let _param = ivec_push(params, ty)
+        if !consume_kind(st, TOK_COMMA) {
+            break
+        }
+    }
+    let close = cur_pos(st)
+    if !expect_kind(st, TOK_RPAREN, "`)` after function-type parameters") {
+        return -1
+    }
+    let mut ret = TY_VOID
+    if consume_kind(st, TOK_ARROW) {
+        ret = parse_type(st)
+    } else if starts_arrowless_return(st, close, true) {
+        report_error_at(st, cur_pos(st), "E0701", "insert `->` before the explicit return type")
+        ret = parse_type(st)
+    }
+    return function_type(st, pos, params, ret, effects)
+}
+
+fn type_parameter_index(st: CompilerState, parameters: i64, name: String) -> i64 {
+    let mut i = 0
+    while i < ivec_len(parameters) {
+        if str_eq(token_text(st, ivec_get(parameters, i)), name) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn parse_type_parameters(st: CompilerState, validate_bounds: bool) -> i64 {
+    let parameters = ivec_new()
+    if !consume_kind(st, TOK_LBRACKET) {
+        return parameters
+    }
+    while peek_kind(st) != TOK_RBRACKET && peek_kind(st) != TOK_EOF {
+        let constant = consume_kw(st, "const")
+        let pos = cur_pos(st)
+        if !expect_kind(st, TOK_IDENT, "a type parameter") {
+            return parameters
+        }
+        if type_parameter_index(st, parameters, token_text(st, pos)) >= 0 {
+            report_error_at(st, pos, "E0200", "duplicate type parameter `" + token_text(st, pos) + "`")
+        }
+        let _param = ivec_push(parameters, pos)
+        if constant {
+            let _colon = expect_kind(st, TOK_COLON, "`:` before the const parameter type")
+            let scalar_pos = cur_pos(st)
+            let _scalar = expect_kind(st, TOK_IDENT, "a scalar const parameter type")
+            if !allowed_const_scalar(scalar_type(token_text(st, scalar_pos))) {
+                report_error_at(st, scalar_pos, "E0870", "unsupported const parameter scalar type")
+            }
+        } else if consume_kind(st, TOK_COLON) {
+            let mut more = true
+            while more {
+                let mut bound_pos = cur_pos(st)
+                if !expect_kind(st, TOK_IDENT, "a trait bound") {
+                    return parameters
+                }
+                while consume_kind(st, TOK_DOT) {
+                    bound_pos = cur_pos(st)
+                    let _part = expect_kind(st, TOK_IDENT, "a trait name")
+                }
+                if validate_bounds {
+                    check_named_type_access(st, bound_pos, lookup_trait(st, token_text(st, bound_pos)))
+                }
+                if peek_kind(st) == TOK_LBRACKET {
+                    skip_type_arguments(st)
+                }
+                more = consume_kind(st, TOK_PLUS)
+            }
+        }
+        if !consume_kind(st, TOK_COMMA) {
+            break
+        }
+    }
+    if ivec_len(parameters) == 0 {
+        report_error_at(st, cur_pos(st), "E0101", "expected at least one type parameter")
+    }
+    let _close = expect_kind(st, TOK_RBRACKET, "`]` after type parameters")
+    return parameters
+}
+
+fn record_trait_bounds(st: CompilerState, pos: i64, parameters: i64, args: i64) {
+    let mut i = 0
+    while i < ivec_len(parameters) {
+        let parameter = ivec_get(parameters, i)
+        if const_parameter_type(st, parameter) < 0 && str_eq(token_text(st, parameter + 1), ":") {
+            let check = ivec_new()
+            let _site = ivec_push(check, pos)
+            let _bound = ivec_push(check, parameter + 2)
+            let _argument = ivec_push(check, ivec_get(args, i))
+            let _check = ivec_push(st.pending_trait_bounds, check)
+        }
+        i += 1
+    }
+}
+
+fn validate_trait_bounds(st: CompilerState) {
+    let pending = st.pending_trait_bounds
+    let mut i = 0
+    while i < ivec_len(pending) {
+        let check = ivec_get(pending, i)
+        let owner = ivec_get(check, 2)
+        set_pos(st, ivec_get(check, 1))
+        let mut more = true
+        while more {
+            let mut name = peek_text(st)
+            advance(st)
+            while consume_kind(st, TOK_DOT) {
+                name = peek_text(st)
+                advance(st)
+            }
+            if peek_kind(st) == TOK_LBRACKET {
+                skip_type_arguments(st)
+            }
+            let trait_ty = lookup_trait(st, name)
+            if trait_ty < 0 || !implements_trait(st, trait_ty, owner) {
+                report_error_at(st, ivec_get(check, 0), "E0210", "type " + type_name(st, owner) + " does not implement trait `" + name + "`")
+            }
+            more = consume_kind(st, TOK_PLUS)
+        }
+        i += 1
+    }
+}
+
+fn skip_type_arguments(st: CompilerState) {
+    advance(st)
+    let mut depth = 1
+    while depth > 0 && peek_kind(st) != TOK_EOF {
+        if peek_kind(st) == TOK_LBRACKET {
+            depth += 1
+        } else if peek_kind(st) == TOK_RBRACKET {
+            depth -= 1
+        }
+        advance(st)
+    }
+    if depth != 0 {
+        report_error_at(st, cur_pos(st), "E0101", "expected `]` after type arguments")
+    }
+}
+
+fn parse_type_arguments(st: CompilerState) -> i64 {
+    return parse_parameter_arguments(st, 0, 0)
+}
+
+fn parse_parameter_arguments(st: CompilerState, parameters: i64, offset: i64) -> i64 {
+    advance(st)
+    let args = ivec_new()
+    while peek_kind(st) != TOK_RBRACKET && peek_kind(st) != TOK_EOF {
+        let scalar = const_parameter_type(st, ivec_get(parameters, offset + ivec_len(args)))
+        let mut arg = -1
+        if scalar >= 0 {
+            arg = parse_const_argument(st, scalar, false)
+        } else {
+            arg = parse_type(st)
+        }
+        let _arg = ivec_push(args, arg)
+        if !consume_kind(st, TOK_COMMA) {
+            break
+        }
+    }
+    let _close = expect_kind(st, TOK_RBRACKET, "`]` after type arguments")
+    return args
+}
+
+fn instantiate_aggregate(st: CompilerState, pos: i64, name: String, args: i64) -> i64 {
+    if str_eq(name, "Channel") {
+        let channel = lookup_aggregate(st, "Channel")
+        if is_std_channel(st, channel, "Channel") && lookup_aggregate_template(st, "ChannelOf") != 0 {
+            return instantiate_channel(st, pos, channel, args)
+        }
+    }
+    let template = lookup_aggregate_template(st, name)
+    let parameters = ivec_get(template, 2)
+    if template == 0 || ivec_len(parameters) != ivec_len(args) {
+        report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" + name + "`")
+        return -1
+    }
+    let mut noun = "struct"
+    if ivec_get(template, 1) == AGG_ENUM {
+        noun = "enum"
+    }
+    check_type_decl_access(st, pos, ivec_get(template, 0), ivec_get(template, 4), noun)
+    if has_unresolved_type_arguments(args) {
+        return -1
+    }
+    // Legacy standard-library layouts still use the original collections for
+    // internal storage. Enforce the newer collections' checks at every site.
+    let legacy_storage = legacy_collection_storage_name(name) && str_starts_with(package_name(st, pos), "std.")
+    if !legacy_storage && str_eq(package_name(st, ivec_get(template, 0)), "std.collections") && collection_storage_name(name) {
+        let mut facts = 0
+        let mut i = 0
+        while i < ivec_len(args) {
+            facts = facts | frontend_hir_type_facts(st, ivec_get(args, i))
+            i += 1
+        }
+        if (facts & HIR_MODAL_RO_REF) != 0 {
+            report_error_at(st, pos, "E0901", "cannot store a universal reference in " + name)
+        }
+        if (facts & HIR_MODAL_SLICE) != 0 {
+            report_error_at(st, pos, "E0906", "cannot store a raw slice in " + name)
+        }
+        if (facts & (HIR_MODAL_RO_REF | HIR_MODAL_SLICE)) != 0 { return -1 }
+    }
+    let mangled = specialized_name(st, name, args)
+    let existing = lookup_aggregate(st, mangled)
+    if existing >= 0 {
+        return existing
+    }
+    let depth = read_state_cell(st.aggregate_specialization_depth)
+    if depth == MAX_AGGREGATE_SPECIALIZATION_DEPTH {
+        report_error_at(st, pos, "E0202", "aggregate specialization is recursively expanding")
+        return -1
+    }
+    let kind = ivec_get(template, 1)
+    let ty = new_aggregate(st, ivec_get(template, 0), mangled, kind, args, ivec_get(template, 4))
+    if is_impl_pattern(st, ty) || has_trait_projection(st, ty) {
+        return ty
+    }
+    record_trait_bounds(st, pos, parameters, args)
+    let saved = cur_pos(st)
+    let old_parameters = read_state_cell(st.active_type_params)
+    let old_args = read_state_cell(st.active_type_args)
+    let request = read_state_cell(st.alias_request)
+    write_state_cell(st.alias_request, -1)
+    write_state_cell(st.active_type_params, parameters)
+    write_state_cell(st.active_type_args, args)
+    write_state_cell(st.aggregate_specialization_depth, depth + 1)
+    set_pos(st, ivec_get(template, 3))
+    let _ok = parse_aggregate_body(st, aggregate_entry(st, ty), true)
+    set_pos(st, saved)
+    write_state_cell(st.active_type_params, old_parameters)
+    write_state_cell(st.active_type_args, old_args)
+    write_state_cell(st.aggregate_specialization_depth, depth)
+    write_state_cell(st.alias_request, request)
+    return ty
+}
+
+fn parse_aggregate_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
+    if !expect_kind(st, TOK_LBRACE, "`{` before aggregate members") {
+        return false
+    }
+    if ivec_get(entry, 1) == AGG_ENUM {
+        return parse_enum_body(st, entry, concrete)
+    }
+    return parse_struct_body(st, entry, concrete)
+}
+
+fn struct_default_type_ok(st: CompilerState, expected: i64, actual: i64) -> bool {
+    if expected < 0 || actual < 0 { return true }
+    if assignable(st, expected, actual) { return true }
+    return is_float_type(expected) && is_integer_type(actual)
+}
+
+fn struct_field_default_value(st: CompilerState, pos: i64, field_ty: i64, start: i64) -> String {
+    if start < 0 { return "(void)" }
+    let saved = cur_pos(st)
+    set_pos(st, start)
+    let vm = comptime_vm(st)
+    let value = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    if read_state_cell(vm.failed) == 0 {
+        let coerced = comptime_coerce(vm, pos, field_ty, value)
+        if read_state_cell(vm.failed) == 0 {
+            let text = comptime_kir_value(st, pos, field_ty, coerced, 0)
+            set_pos(st, saved)
+            set_last_ty(st, field_ty)
+            return text
+        }
+    }
+    set_pos(st, saved)
+    set_last_ty(st, -1)
+    return "(void)"
+}
+
+fn validate_struct_field_default(st: CompilerState, pos: i64, field_ty: i64,
+                                 start: i64, end: i64) -> bool {
+    if start < 0 { return true }
+    let mut i = start
+    while i < end {
+        if ivec_get(st.tok_kinds, i) == TOK_INC {
+            report_error_at(st, pos, "E0804", "struct field default must be a pure compile-time constant")
+            return false
+        }
+        i += 1
+    }
+    let saved = cur_pos(st)
+    let saved_diagnostics = read_state_cell(st.suppress_diagnostics)
+    write_state_cell(st.suppress_diagnostics, 1)
+    set_pos(st, start)
+    // Preserve the field default's direct concatenation restriction without
+    // changing the evaluation of constants and comptime functions it calls.
+    let mut vm = comptime_vm(st)
+    vm.field_default_start = start
+    vm.field_default_end = end
+    let value = comptime_expression(vm, comptime_frame(), 1, true, 0)
+    let mut pure = read_state_cell(vm.failed) == 0 && cur_pos(st) == end
+    let mut coerced = pure
+    let mut actual = value.ty
+    if pure {
+        let checked = comptime_coerce(vm, pos, field_ty, value)
+        coerced = read_state_cell(vm.failed) == 0
+        if coerced { actual = checked.ty }
+    }
+    write_state_cell(st.suppress_diagnostics, saved_diagnostics)
+    set_pos(st, saved)
+    if !pure {
+        report_error_at(st, pos, "E0804", "struct field default must be a pure compile-time constant")
+        return false
+    }
+    if !struct_default_type_ok(st, field_ty, actual) || !coerced {
+        report_error_at(st, pos, "E0202", "struct field default type mismatch: expected " +
+            type_name(st, field_ty) + ", found " + type_name(st, actual))
+        return false
+    }
+    return true
+}
+
+fn record_pending_struct_default(st: CompilerState, pos: i64, field_ty: i64,
+                                 start: i64, end: i64) {
+    let mut i = 0
+    while i < ivec_len(st.pending_struct_defaults) {
+        let entry = ivec_get(st.pending_struct_defaults, i)
+        if ivec_get(entry, 1) == field_ty && ivec_get(entry, 2) == start && ivec_get(entry, 3) == end {
+            return
+        }
+        i += 1
+    }
+    let entry = ivec_new()
+    let _pos = ivec_push(entry, pos)
+    let _type = ivec_push(entry, field_ty)
+    let _start = ivec_push(entry, start)
+    let _end = ivec_push(entry, end)
+    let _entry = ivec_push(st.pending_struct_defaults, entry)
+}
+
+fn validate_pending_struct_defaults(st: CompilerState) {
+    write_state_cell(st.struct_defaults_sealed, 1)
+    let mut i = 0
+    while i < ivec_len(st.pending_struct_defaults) {
+        let entry = ivec_get(st.pending_struct_defaults, i)
+        let _valid = validate_struct_field_default(st, ivec_get(entry, 0), ivec_get(entry, 1),
+            ivec_get(entry, 2), ivec_get(entry, 3))
+        i += 1
+    }
+}
+
+fn parse_struct_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
+    let name = svec_get(ivec_get(entry, 4), 0)
+    let decl = buf_new()
+    if ivec_get(entry, 1) == AGG_C_STRUCT {
+        buf_push_str(decl, "STRUCT_C " + name)
+    } else {
+        buf_push_str(decl, "STRUCT " + name)
+    }
+    let names = ivec_get(entry, 2)
+    let types = ivec_get(entry, 3)
+    while consume_kind(st, TOK_SEMI) {}
+    while peek_kind(st) != TOK_RBRACE && peek_kind(st) != TOK_EOF {
+        let flags = parse_declaration_annotations(st, "field")
+        if flags < 0 {
+            return false
+        }
+        if cfg_inactive(flags) {
+            skip_inactive_member(st)
+            continue
+        }
+        let field_pos = cur_pos(st)
+        let field = peek_text(st)
+        if !expect_kind(st, TOK_IDENT, "a field name") ||
+            !expect_kind(st, TOK_COLON, "`:` after the field name") {
+            return false
+        }
+        let type_pos = cur_pos(st)
+        let field_ty = parse_type(st)
+        let end_type = cur_pos(st)
+        let info = ivec_new()
+        let _position = ivec_push(info, field_pos)
+        let mut default_start = -1
+        let mut default_end = -1
+        if consume_kind(st, TOK_EQ) {
+            default_start = cur_pos(st)
+            default_end = comptime_expression_end(st, true)
+            if read_state_cell(st.struct_defaults_sealed) == 0 {
+                record_pending_struct_default(st, field_pos, field_ty, default_start, default_end)
+            } else {
+                let _valid_default = validate_struct_field_default(st, field_pos, field_ty, default_start, default_end)
+            }
+        }
+        let _start = ivec_push(info, default_start)
+        let _end = ivec_push(info, default_end)
+        let _field = ivec_push(ivec_get(entry, 12), info)
+        if find_member_name(names, field) >= 0 {
+            report_error_at(st, field_pos, "E0200", "duplicate field `" + field + "` in `" + name + "`")
+        }
+        if field_ty == TY_VOID {
+            report_error_at(st, field_pos, "E0202", "field `" + field + "` cannot have type void")
+        }
+        let _name = svec_push(names, field)
+        let _type = ivec_push(types, field_ty)
+        let _flags = ivec_push(ivec_get(entry, 8), flags)
+        if concrete {
+            buf_push_str(decl, " " + field + ":" + ty_to_kir(st, field_ty))
+        } else {
+            let spans = ivec_get(entry, 9)
+            let _type_start = ivec_push(spans, type_pos)
+            let _type_end = ivec_push(spans, end_type)
+        }
+        let field_end = token_line(st, cur_pos(st) - 1)
+        let mut separated = consume_kind(st, TOK_COMMA)
+        while consume_kind(st, TOK_SEMI) { separated = true }
+        if !separated && token_line(st, cur_pos(st)) == field_end {
+            break
+        }
+    }
+    if !expect_kind(st, TOK_RBRACE, "`}` after struct fields") {
+        return false
+    }
+    if concrete {
+        svec_set(ivec_get(entry, 4), 1, buf_as_str(decl))
+    }
+    return true
+}
+
+fn parse_enum_body(st: CompilerState, entry: i64, concrete: bool) -> bool {
+    let pos = ivec_get(entry, 0)
+    let name = svec_get(ivec_get(entry, 4), 0)
+    let names = ivec_get(entry, 2)
+    let decl = buf_new()
+    buf_push_str(decl, "ENUM " + name)
+    while peek_kind(st) != TOK_RBRACE && peek_kind(st) != TOK_EOF {
+        let flags = parse_declaration_annotations(st, "variant")
+        if flags < 0 { return false }
+        if cfg_inactive(flags) {
+            skip_inactive_member(st)
+            continue
+        }
+        let variant_pos = cur_pos(st)
+        let variant = peek_text(st)
+        if !expect_kind(st, TOK_IDENT, "a variant name") {
+            return false
+        }
+        if find_member_name(names, variant) >= 0 {
+            report_error_at(st, variant_pos, "E0200", "duplicate variant `" + variant + "`")
+        }
+        let _name = svec_push(names, variant)
+        let info = ivec_new()
+        let _position = ivec_push(info, variant_pos)
+        let _reserved_start = ivec_push(info, -1)
+        let _reserved_end = ivec_push(info, -1)
+        let payload_names = svec_new()
+        let _payload_names = ivec_push(info, payload_names)
+        let payload_positions = ivec_new()
+        let _payload_positions = ivec_push(info, payload_positions)
+        let _variant = ivec_push(ivec_get(entry, 12), info)
+        let types = ivec_new()
+        let _types = ivec_push(ivec_get(entry, 3), types)
+        let mut spans = 0
+        if !concrete {
+            spans = ivec_new()
+            let _spans = ivec_push(ivec_get(entry, 9), spans)
+        }
+        buf_push_str(decl, " " + variant)
+        let named_payload = consume_kind(st, TOK_LBRACE)
+        if named_payload || consume_kind(st, TOK_LPAREN) {
+            let mut delimiter = TOK_RPAREN
+            if named_payload { delimiter = TOK_RBRACE }
+            buf_push_str(decl, "(")
+            while peek_kind(st) != delimiter && peek_kind(st) != TOK_EOF {
+                let _position = ivec_push(payload_positions, cur_pos(st))
+                let mut field = ""
+                if named_payload {
+                    field = peek_text(st)
+                    if !expect_kind(st, TOK_IDENT, "a variant field name") ||
+                        !expect_kind(st, TOK_COLON, "`:` after variant field") { return false }
+                    if find_member_name(payload_names, field) >= 0 {
+                        report_error_at(st, variant_pos, "E0200", "duplicate variant field `" + field + "`")
+                    }
+                }
+                let _field = svec_push(payload_names, field)
+                let type_pos = cur_pos(st)
+                let payload_ty = parse_type(st)
+                if payload_ty < 0 && concrete {
+                    return false
+                }
+                if payload_ty == TY_VOID {
+                    report_error_at(st, type_pos, "E0202", "variant payload cannot have type void")
+                }
+                if ivec_len(types) > 0 {
+                    buf_push_str(decl, ",")
+                }
+                if concrete {
+                    buf_push_str(decl, "(" + ty_to_kir(st, payload_ty) + ")")
+                } else {
+                    save_type_span(st, spans, type_pos)
+                }
+                let _type = ivec_push(types, payload_ty)
+                if !consume_kind(st, TOK_COMMA) {
+                    break
+                }
+            }
+            if !expect_kind(st, delimiter, "a closing delimiter after variant payload types") {
+                return false
+            }
+            buf_push_str(decl, ")")
+        }
+        if !consume_kind(st, TOK_COMMA) {
+            break
+        }
+    }
+    if !expect_kind(st, TOK_RBRACE, "`}` after enum variants") {
+        return false
+    }
+    if svec_len(names) == 0 {
+        report_error_at(st, pos, "E0202", "enum `" + name + "` requires at least one variant")
+    }
+    if concrete {
+        svec_set(ivec_get(entry, 4), 1, buf_as_str(decl))
+    }
+    return true
+}
+
+fn save_type_span(st: CompilerState, spans: i64, start: i64) {
+    let _start = ivec_push(spans, start)
+    let _end = ivec_push(spans, cur_pos(st))
+}

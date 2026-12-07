@@ -1,0 +1,214 @@
+package keelc_stage1
+
+import aggregates_helpers
+import aggregates_parse
+
+import host_frontend_cache
+
+import runtime_abi
+import state
+import annotations
+import annotation_effects
+import const_generics
+import dyn_traits
+import kinds
+import hir_frontend
+import std.collections
+
+fn unique_type_name(st: CompilerState, pos: i64, kind: i64) -> bool {
+    let name = token_text(st, pos)
+    if scalar_type(name) >= 0 || str_eq(name, "Option") || str_eq(name, "Result") || str_eq(name, "Key") ||
+        lookup_aggregate(st, name) >= 0 || lookup_aggregate_template(st, name) != 0 ||
+        lookup_type_alias(st, name) != 0 {
+        report_error_at(st, pos, "E0200", "duplicate type definition `" + name + "`")
+        return false
+    }
+    let trait_ty = lookup_trait(st, name)
+    // A package-local trait shadows an imported trait with the same name, which
+    // keeps pre-existing user traits (for example a bespoke `TaskManager`)
+    // compiling after `std.task` grows its own standard trait. The shadow gets
+    // a private KIR identity below so both traits can coexist.
+    if trait_ty >= 0 {
+        if kind == AGG_TRAIT && !same_package(st, token_package(st, pos),
+            token_package(st, ivec_get(aggregate_entry(st, trait_ty), 0))) {
+            return true
+        }
+        report_error_at(st, pos, "E0200", "duplicate type definition `" + name + "`")
+        return false
+    }
+    return true
+}
+
+fn declare_aggregate(st: CompilerState, pos: i64, kind: i64, annotations: i64) {
+    if !unique_type_name(st, pos, kind) {
+        return
+    }
+    if has_decl_flag(annotations, 8) {
+        if kind > AGG_C_STRUCT {
+            report_error_at(st, pos, "E0202", "`@view` requires a struct")
+        } else if has_decl_flag(annotations, 4) {
+            report_error_at(st, pos, "E0213", "a struct cannot be both `@unique` and `@view`")
+        }
+    }
+    let name = token_text(st, pos)
+    let saved = cur_pos(st)
+    set_pos(st, pos + 1)
+    if peek_kind(st) == TOK_LBRACKET {
+        if annotation_named(st, pos - 1, "derive") != 0 {
+            report_error_at(st, pos, "E0827", "@derive(...) is not yet supported on generic types")
+        }
+        let parameters = parse_type_parameters(st, false)
+        let template = ivec_new()
+        let _pos = ivec_push(template, pos)
+        let _kind = ivec_push(template, kind)
+        let _params = ivec_push(template, parameters)
+        let _body = ivec_push(template, cur_pos(st))
+        let _annotations = ivec_push(template, annotations)
+        let _members = ivec_push(template, new_aggregate_entry(pos, name, kind, 0, annotations, 0))
+        let _entry = ivec_push(st.aggregate_templates, template)
+    } else {
+        let imported = if kind == AGG_TRAIT { lookup_trait(st, name) } else { -1 }
+        let type_id = new_aggregate(st, pos, name, kind, 0, annotations)
+        if kind == AGG_TRAIT && imported >= 0 {
+            if !shadow_name_registered(st, name) {
+                let _name = svec_push(st.trait_shadow_names, name)
+            }
+            // Give the package-local trait its own KIR identity so both traits,
+            // their vtables, and their mangled impl methods can coexist.
+            svec_set(ivec_get(aggregate_entry(st, type_id), 4), 0,
+                name + "$local" + i64_text(type_id))
+        }
+    }
+    set_pos(st, saved)
+}
+
+fn declare_type_alias(st: CompilerState, flags: i64) -> bool {
+    let pos = cur_pos(st)
+    if !expect_kind(st, TOK_IDENT, "a type alias name") || !unique_type_name(st, pos, -1) {
+        return false
+    }
+    let parameters = parse_type_parameters(st, false)
+    if !expect_kind(st, TOK_EQ, "`=` before the alias target") {
+        return false
+    }
+    let alias = ivec_new()
+    let _name = ivec_push(alias, pos)
+    let _parameters = ivec_push(alias, parameters)
+    let _target = ivec_push(alias, cur_pos(st))
+    let _flags = ivec_push(alias, flags)
+    let _active = ivec_push(alias, 0)
+    let _target_type = ivec_push(alias, -1)
+    let _target_end = ivec_push(alias, -1)
+    let _alias = ivec_push(st.type_aliases, alias)
+    return true
+}
+
+// Discover names before resolving any field or function types, including
+// references to later declarations and types in other loaded modules.
+fn collect_aggregate_names(st: CompilerState, start: i64) {
+    set_pos(st, start)
+    let mut depth = 0
+    while peek_kind(st) != TOK_EOF {
+        let mut annotations = 0
+        if depth == 0 {
+            annotations = parse_declaration_annotations(st, "")
+            if annotations < 0 {
+                return
+            }
+            if cfg_inactive(annotations) {
+                skip_inactive_declaration(st)
+                continue
+            }
+            if consume_kw(st, "type") {
+                if !declare_type_alias(st, annotations) {
+                    return
+                }
+            }
+        }
+        let token = peek_kind(st)
+        let next = peek_kind_at(st, 2)
+        if depth == 0 && peek_kind_at(st, 1) == TOK_IDENT &&
+            (next == TOK_LBRACE || next == TOK_LBRACKET || next == TOK_COLON) {
+            if at_kw(st, "struct") {
+                declare_aggregate(st, cur_pos(st) + 1, AGG_STRUCT + annotations % 2, annotations)
+            } else if at_kw(st, "enum") {
+                declare_aggregate(st, cur_pos(st) + 1, AGG_ENUM, annotations)
+            } else if at_kw(st, "trait") && (next == TOK_LBRACE || next == TOK_COLON) {
+                declare_aggregate(st, cur_pos(st) + 1, AGG_TRAIT, annotations)
+            }
+        }
+        if token == TOK_LBRACE {
+            depth += 1
+        } else if token == TOK_RBRACE {
+            depth -= 1
+        }
+        advance(st)
+    }
+}
+
+fn parse_aggregate_decl(st: CompilerState) -> bool {
+    let name = peek_text(st)
+    if !expect_kind(st, TOK_IDENT, "an aggregate name") {
+        return false
+    }
+    if peek_kind(st) == TOK_LBRACKET {
+        let parameters = parse_type_parameters(st, true)
+        let template = lookup_aggregate_template(st, name)
+        write_state_cell(st.active_type_params, parameters)
+        write_state_cell(st.active_type_args, empty_type_arguments(parameters))
+        let valid = parse_aggregate_body(st, ivec_get(template, 5), false)
+        write_state_cell(st.active_type_params, 0)
+        write_state_cell(st.active_type_args, 0)
+        return valid
+    }
+    let ty = lookup_aggregate(st, name)
+    if ty < 0 {
+        return false
+    }
+    return parse_aggregate_body(st, aggregate_entry(st, ty), true)
+}
+
+fn save_aggregate_declaration(st: CompilerState, ty: i64, line: String) {
+    svec_set(ivec_get(aggregate_entry(st, ty), 4), 1, line)
+}
+
+fn package_fingerprint(st: CompilerState, pos: i64) -> String {
+    let module = token_package(st, pos)
+    if module < 0 { return unsafe { host_package_fingerprint("") } }
+    while svec_len(st.package_fingerprints) <= module {
+        let _empty = svec_push(st.package_fingerprints, "")
+    }
+    let mut fingerprint = svec_get(st.package_fingerprints, module)
+    if str_eq(fingerprint, "") {
+        fingerprint = unsafe { host_package_fingerprint(package_name(st, pos)) }
+        svec_set(st.package_fingerprints, module, fingerprint)
+    }
+    return fingerprint
+}
+
+fn emit_aggregate_declarations(st: CompilerState) {
+    let mut helper = 0
+    while helper < svec_len(st.closure_functions) {
+        if suspend_contains(svec_get(st.closure_functions, helper), "FN $syntax.concat.") {
+            emit_line(st, hir_kir_concat_value_abi())
+            break
+        }
+        helper += 1
+    }
+    let mut ty = first_aggregate_type()
+    while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
+        let kind = aggregate_kind(st, ty)
+        if kind <= AGG_ENUM || kind == AGG_TRAIT {
+            let declaration = svec_get(ivec_get(aggregate_entry(st, ty), 4), 1)
+            if !str_eq(declaration, "") {
+                emit_line(st, declaration + type_layout_attributes(st, ty, true))
+                if kind == AGG_STRUCT || kind == AGG_C_STRUCT {
+                    let owner = ivec_get(aggregate_entry(st, ty), 0)
+                    emit_line(st, "ATTR struct " + aggregate_name(st, ty) +
+                        " package_fingerprint " + bmeta_quote(package_fingerprint(st, owner)))
+                }
+            }
+        }
+        ty += 1
+    }
+}

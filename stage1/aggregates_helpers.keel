@@ -1,0 +1,748 @@
+package keelc_stage1
+
+import host_frontend_cache
+
+import runtime_abi
+import state
+import annotations
+import annotation_effects
+import const_generics
+import dyn_traits
+import kinds
+import hir_frontend
+import std.collections
+
+// Wave 3 changes this one constant to make declaration layout fatal.
+const STRICT_ANNOTATION_LAYOUT_ERROR: i64 = 0
+
+fn annotation_layout_diagnostic(st: CompilerState, entry: i64, message: String) {
+    if read_state_cell(st.suppress_diagnostics) != 0 { return }
+    let pos = ivec_get(entry, 0) - 1
+    // Dependency diagnostics must not pollute the caller's snapshot. Bundled
+    // stdlib sources are migrated separately; strict mode still checks them.
+    if STRICT_ANNOTATION_LAYOUT_ERROR == 0 &&
+        contains_number(st.bundled_layout_modules, token_package(st, pos)) { return }
+    // Legacy full semantic snapshots retain their existing diagnostic set.
+    // Parser clients and check-only snapshots receive the transition warning;
+    // the strict switch applies to every output mode.
+    if STRICT_ANNOTATION_LAYOUT_ERROR == 0 && read_state_cell(st.structured_output) != 0 &&
+        read_state_cell(st.check_only) == 0 { return }
+    let file = svec_get(st.tok_files, pos)
+    let line = token_line(st, pos)
+    let col = ivec_get(st.tok_cols, pos)
+    let length = str_len(annotation_name(entry)) + 1
+    if STRICT_ANNOTATION_LAYOUT_ERROR != 0 {
+        save_error(st, "E0921", file, line, col, length, message)
+    } else {
+        save_diagnostic(st, "warning", "W0921", file, line, col, length, message)
+    }
+}
+
+fn annotation_layout_source(st: CompilerState, pos: i64) -> String {
+    let file = svec_get(st.tok_files, pos)
+    let record = snapshot_file_record(st, file)
+    if record != 0 { return svec_get(ivec_get(record, 0), 0) }
+    let module = token_package(st, pos)
+    if module >= 0 && module * 2 < svec_len(st.frontend_sources) {
+        return svec_get(st.frontend_sources, module * 2)
+    }
+    return unsafe { keel_read_file(file) }
+}
+
+fn annotation_blank_gap(st: CompilerState, last: i64, next: i64) -> bool {
+    if token_line(st, next) <= token_line(st, last) + 1 { return false }
+    let source = annotation_layout_source(st, last)
+    if source == "" { return true }
+    let end = ivec_get(st.tok_offsets, next)
+    let mut pos = ivec_get(st.tok_offsets, last) + str_len(token_text(st, last))
+    let mut full_line = false
+    let mut blank = true
+    while pos < end {
+        let byte = str_at(source, pos)
+        if byte == 10 || byte == 13 {
+            if full_line && blank { return true }
+            full_line = true
+            blank = true
+            if byte == 13 && str_at(source, pos + 1) == 10 { pos += 1 }
+        } else if byte != 32 && byte != 9 { blank = false }
+        pos += 1
+    }
+    return false
+}
+
+fn check_declaration_annotation_layout(st: CompilerState, subject: i64) {
+    let records = annotations_at(st, subject)
+    let mut i = 0
+    while i < ivec_len(records) {
+        let entry = ivec_get(records, i)
+        let name = annotation_name(entry)
+        if name != "likely" && name != "unlikely" {
+            let args = ivec_get(entry, 1)
+            let last = if ivec_get(st.tok_kinds, args - 1) == 40 { ivec_get(entry, 2) } else { args - 1 }
+            let next = last + 1
+            let at = ivec_get(entry, 0) - 1
+            let prior_inline = at > 0 && svec_get(st.tok_files, at - 1) == svec_get(st.tok_files, at) &&
+                token_line(st, at - 1) == token_line(st, at)
+            if prior_inline || token_line(st, last) == token_line(st, next) {
+                annotation_layout_diagnostic(st, entry,
+                    "declaration annotations must occupy separate lines; hint: put each @annotation and the declaration on its own line")
+            } else if annotation_blank_gap(st, last, next) {
+                annotation_layout_diagnostic(st, entry,
+                    "blank line after a declaration annotation; hint: remove blank lines between annotations and the declaration")
+            }
+        }
+        i += 1
+    }
+}
+
+// Keep discovery metadata on ordinary functions. All other prefixes continue
+// through the existing annotation validator during the dual-syntax transition.
+fn discovery_annotation(name: String) -> bool {
+    return name == "test" || name == "fuzz" || name == "bench"
+}
+
+fn discovery_annotation_targets(name: String) -> String {
+    return if discovery_annotation(name) { "|fn|" } else { annotation_targets(name) }
+}
+
+fn has_discovery_prefix(st: CompilerState) -> bool {
+    let mut pos = cur_pos(st)
+    if token_text(st, pos) == "pub" { pos += 1 }
+    while ivec_get(st.tok_kinds, pos) == 64 {
+        if discovery_annotation(token_text(st, pos + 1)) { return true }
+        pos += 2
+        while ivec_get(st.tok_kinds, pos) == 46 { pos += 2 }
+        if ivec_get(st.tok_kinds, pos) == 40 {
+            let mut depth = 1
+            pos += 1
+            while depth > 0 && ivec_get(st.tok_kinds, pos) != 0 {
+                if ivec_get(st.tok_kinds, pos) == 40 { depth += 1 }
+                if ivec_get(st.tok_kinds, pos) == 41 { depth -= 1 }
+                pos += 1
+            }
+        }
+        if token_text(st, pos) == "pub" { pos += 1 }
+    }
+    return false
+}
+
+fn validate_discovery_annotation(st: CompilerState, records: i64, index: i64, entry: i64) {
+    let mut i = 0
+    while i < index {
+        if discovery_annotation(annotation_name(ivec_get(records, i))) {
+            report_error_at(st, ivec_get(entry, 0), "E0802", "duplicate or conflicting test discovery annotations")
+        }
+        i += 1
+    }
+    let start = ivec_get(entry, 1)
+    let end = ivec_get(entry, 2)
+    if start < end && ivec_get(st.tok_kinds, start) != 3 &&
+        !(ivec_get(st.tok_kinds, start) == 1 && ivec_get(st.tok_kinds, start + 1) == 58) {
+        report_error_at(st, start, "E0803", "expected an optional quoted display name or named discovery options")
+    }
+    if start + 1 < end && ivec_get(st.tok_kinds, start) == 3 && ivec_get(st.tok_kinds, start + 1) != 44 {
+        report_error_at(st, start + 1, "E0803", "expected `,` after the discovery display name")
+    }
+}
+
+fn parse_declaration_annotations(st: CompilerState, host: String) -> i64 {
+    let known = ivec_len(st.annotations)
+    let flags = if has_discovery_prefix(st) { parse_discovery_prefix(st, host) } else { parse_annotation_prefix(st, host) }
+    // Layout diagnostics never discard the declaration, including in strict
+    // mode. The first prefix pass owns the diagnostic so later passes recover
+    // the same annotation records without issuing duplicate warnings.
+    if flags >= 0 && ivec_len(st.annotations) > known {
+        check_declaration_annotation_layout(st, cur_pos(st))
+    }
+    return flags
+}
+
+fn parse_discovery_prefix(st: CompilerState, host: String) -> i64 {
+    let mut flags: i64 = 0
+    if consume_kw(st, "pub") { flags = 16 }
+    if peek_kind(st) != 64 { return flags }
+    let records: i64 = ivec_new()
+    while consume_kind(st, 64) {
+        let entry: i64 = read_annotation(st)
+        if entry == 0 { return -1 }
+        let _entry: i64 = ivec_push(records, entry)
+        if consume_kw(st, "pub") { flags = add_decl_flag(flags, 16) }
+    }
+
+    let subject: i64 = cur_pos(st)
+    let mut target: String = host
+    if str_eq(host, "") { target = declaration_target(st) }
+    if annotations_at(st, subject) == 0 {
+        let index: i64 = ivec_new()
+        let _subject: i64 = ivec_push(index, subject)
+        let _records: i64 = ivec_push(index, records)
+        let _index: i64 = ivec_push(st.annotations, index)
+    }
+
+    let before: i64 = error_count(st)
+    let mut i: i64 = 0
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        let pos: i64 = ivec_get(entry, 0)
+        let name: String = annotation_name(entry)
+        let targets: String = discovery_annotation_targets(name)
+        if !str_eq(targets, "") && !annotation_has_target(targets, target) &&
+            str_eq(annotation_import_package(st, name, pos), "") {
+            report_error_at(st, pos, "E0801", "`@" + name + "` cannot target " + target)
+        }
+        i += 1
+    }
+    if error_count(st) != before { return -1 }
+
+    i = 0
+    let mut active: bool = true
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        if str_eq(annotation_name(entry), "cfg") {
+            active = cfg_matches(st, entry) && active
+        }
+        i += 1
+    }
+    if error_count(st) != before { return -1 }
+    if !active { return add_decl_flag(flags, 512) }
+
+    i = 0
+    while i < ivec_len(records) {
+        let entry: i64 = ivec_get(records, i)
+        let pos: i64 = ivec_get(entry, 0)
+        let name: String = annotation_name(entry)
+        let targets: String = discovery_annotation_targets(name)
+        if !str_eq(targets, "") && !annotation_has_target(targets, target) {
+            let imported = annotation_import_package(st, name, pos)
+            if read_state_cell(st.annotation_name_pass) == 0 {
+                validate_schema_application(st, records, i, subject, target, imported)
+            }
+            i += 1
+            continue
+        }
+        if discovery_annotation(name) {
+            validate_discovery_annotation(st, records, i, entry)
+            i += 1
+            continue
+        }
+        let intrinsic: i64 = annotation_flag(name)
+        if intrinsic != 0 { flags = add_decl_flag(flags, intrinsic) }
+        if str_eq(name, "effects_of") { flags = add_decl_flag(flags, DECL_EFFECTS_OF) }
+        if str_eq(name, "context_value") {
+            report_error_at(st, pos, "E0702", "`@context_value` is retired; use `Key[T]`")
+        } else if str_eq(name, "value") {
+            report_error_at(st, pos, "E0700", "`@value` is retired; structs and enums are pure values by default")
+        } else if str_eq(name, "may_suspend") {
+            report_error_at(st, pos, "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension")
+        } else if str_eq(targets, "") {
+            // Qualified markers in metadata describe a declaration already
+            // checked by its producer. Its schema need not be imported here.
+            let metadata_marker = annotation_qualifier_end(name) >= 0 && metadata_declaration(st, subject)
+            if read_state_cell(st.annotation_name_pass) == 0 && !metadata_marker {
+                validate_schema_application(st, records, i, subject, target, "")
+            }
+        } else if annotation_conflict(st, records, i, name) {
+            report_error_at(st, pos, "E0802", "duplicate or conflicting annotation `@" + name + "`")
+        } else if str_eq(name, "preview") && !preview_enabled(st, entry) {
+            report_error_at(st, pos, "E0809", "preview feature is not enabled")
+        } else {
+            if str_eq(name, "allow") || str_eq(name, "deny") || str_eq(name, "forbid") {
+                validate_annotation_policy(st, records, entry, name)
+            } else if str_eq(name, "must_use") || str_eq(name, "deprecated") {
+                validate_policy_arguments(st, entry, name)
+            } else if str_eq(name, "export") {
+                validate_export_arguments(st, entry)
+            } else if str_eq(name, "json") {
+                validate_wire_annotation(st, entry, target)
+            } else if annotation_no_arguments(name) && ivec_get(entry, 1) != ivec_get(entry, 2) {
+                report_error_at(st, pos, "E0803", "`@" + name + "` takes no arguments")
+            }
+            let layout: i64 = annotation_layout(st, entry, name, target)
+            if layout != 0 { flags = add_decl_flag(flags, layout) }
+        }
+        i += 1
+    }
+    let schema: i64 = find_annotation(st, records, "annotation")
+    if schema != 0 && !valid_annotation_schema(st, schema, flags, subject) {
+        report_error_at(st, ivec_get(schema, 0), "E0804", "annotation schema requires a pure struct and valid targets")
+    }
+    if error_count(st) != before { return -1 }
+    return flags
+}
+
+fn lookup_aggregate(st: CompilerState, name: String) -> i64 {
+    let index = st.aggregate_index
+    let mut i = ivec_get(index, 2)
+    let table = aggregate_table(st)
+    while i < ivec_len(table) {
+        let ty = i + first_aggregate_type()
+        let kind = aggregate_kind(st, ty)
+        if kind <= AGG_ENUM {
+            sym_index_insert(index, aggregate_name(st, ty), ty)
+        }
+        i += 1
+    }
+    ivec_set(index, 2, i)
+    return sym_index_find(index, name)
+}
+
+fn lookup_member(st: CompilerState, ty: i64, name: String) -> i64 {
+    return find_member_name(member_names(st, ty), name)
+}
+
+fn find_member_name(names: i64, name: String) -> i64 {
+    let mut i = 0
+    while i < svec_len(names) {
+        if str_eq(svec_get(names, i), name) {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn check_named_type_access(st: CompilerState, pos: i64, ty: i64) {
+    let kind = aggregate_kind(st, ty)
+    if (kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT {
+        let entry = aggregate_entry(st, ty)
+        let mut noun = "struct"
+        if kind == AGG_ENUM {
+            noun = "enum"
+        } else if kind == AGG_TRAIT {
+            noun = "trait"
+        }
+        check_type_decl_access(st, pos, ivec_get(entry, 0), ivec_get(entry, 7), noun)
+    }
+}
+
+fn lookup_type_alias(st: CompilerState, name: String) -> i64 {
+    let index = st.type_alias_index
+    let mut i = ivec_get(index, 2)
+    while i < ivec_len(st.type_aliases) {
+        let alias = ivec_get(st.type_aliases, i)
+        sym_index_insert(index, token_text(st, ivec_get(alias, 0)), alias)
+        i += 1
+    }
+    ivec_set(index, 2, i)
+    let found = sym_index_find(index, name)
+    if found < 0 { return 0 }
+    return found
+}
+
+fn resolve_type_alias(st: CompilerState, pos: i64, alias: i64, args: i64) -> i64 {
+    let name_pos = ivec_get(alias, 0)
+    let parameters = ivec_get(alias, 1)
+    let name = token_text(st, name_pos)
+    check_type_decl_access(st, pos, name_pos, ivec_get(alias, 3), "type alias")
+    if ivec_len(parameters) != ivec_len(args) {
+        report_error_at(st, pos, "E0202", "incorrect number of type arguments for alias `" + name + "`")
+        return -1
+    }
+    if ivec_get(alias, 4) != 0 {
+        report_error_at(st, pos, "E0202", "cyclic type alias `" + name + "`")
+        return -1
+    }
+    let request = read_state_cell(st.alias_request)
+    if request < 0 {
+        write_state_cell(st.alias_request, pos)
+    }
+    ivec_set(alias, 4, 1)
+    let target = resolve_signature_type(st, ivec_get(alias, 2), parameters, args)
+    ivec_set(alias, 4, 0)
+    write_state_cell(st.alias_request, request)
+    return target
+}
+
+fn append_error_members(st: CompilerState, pos: i64, members: i64, ty: i64) -> bool {
+    if aggregate_kind(st, ty) == AGG_ERROR_UNION {
+        let types = member_types(st, ty)
+        let mut i = 0
+        while i < ivec_len(types) {
+            let _added = append_error_members(st, pos, members, ivec_get(types, i))
+            i += 1
+        }
+        return true
+    }
+    if aggregate_kind(st, ty) != AGG_ENUM {
+        if ty >= 0 {
+            report_error_at(st, pos, "E0202", "error union members must be enums")
+        }
+        return false
+    }
+    if contains_number(members, ty) {
+        return true
+    }
+    let name = qualified_aggregate_name(st, ty)
+    let mut i = ivec_push(members, ty)
+    while i > 0 && name_before(name, qualified_aggregate_name(st, ivec_get(members, i - 1))) {
+        ivec_set(members, i, ivec_get(members, i - 1))
+        i -= 1
+    }
+    ivec_set(members, i, ty)
+    return true
+}
+
+fn tuple_name(st: CompilerState, ty: i64) -> String {
+    let out = buf_new()
+    let types = member_types(st, ty)
+    buf_push_str(out, "$tuple." + i64_text(ivec_len(types)) + "$")
+    let mut i = 0
+    while i < ivec_len(types) {
+        buf_push_str(out, i64_text(ivec_get(types, i)) + "$")
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn tuple_declaration(st: CompilerState, ty: i64) -> String {
+    let declaration = buf_new()
+    let types = member_types(st, ty)
+    buf_push_str(declaration, "STRUCT " + tuple_name(st, ty))
+    let mut i = 0
+    while i < ivec_len(types) {
+        buf_push_str(declaration, " _" + i64_text(i) + ":" + ty_to_kir(st, ivec_get(types, i)))
+        i += 1
+    }
+    return buf_as_str(declaration)
+}
+
+fn tuple_type(st: CompilerState, pos: i64, types: i64) -> i64 {
+    let count = ivec_len(types)
+    if count < 2 || count > 8 {
+        report_error_at(st, pos, "E0202", "a tuple must contain between 2 and 8 elements")
+        return -1
+    }
+    // An open template has no tuple layout until its arguments are bound.
+    if has_unresolved_type_arguments(types) { return -1 }
+    let mut i = 0
+    while i < count {
+        if ivec_get(types, i) == TY_VOID {
+            report_error_at(st, pos, "E0202", "a tuple cannot contain void")
+            return -1
+        }
+        i += 1
+    }
+    let next = first_aggregate_type() + ivec_len(aggregate_table(st))
+    let ty = intern_type(st, pos, AGG_TUPLE, types)
+    if ty == next {
+        let _declaration = svec_push(st.closure_structs, tuple_declaration(st, ty))
+    }
+    let entry = aggregate_entry(st, ty)
+    if ivec_get(entry, 2) == 0 {
+        let names = svec_new()
+        i = 0
+        while i < count {
+            let _name = svec_push(names, "_" + i64_text(i))
+            i += 1
+        }
+        ivec_set(entry, 2, names)
+    }
+    return ty
+}
+
+fn resolve_associated_slot(st: CompilerState, pos: i64, trait_ty: i64, slot: i64) -> i64 {
+    let implementation = read_state_cell(st.active_impl)
+    if implementation != 0 { return ivec_get(ivec_get(implementation, 4), slot) }
+    return trait_projection(st, pos, trait_ty, slot)
+}
+
+fn qualified_aggregate_name(st: CompilerState, ty: i64) -> String {
+    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    let owner = token_package(st, pos)
+    return svec_get(st.module_packages, owner) + "." + aggregate_name(st, ty)
+}
+
+fn name_before(left: String, right: String) -> bool {
+    let mut i = 0
+    while i < str_len(left) && i < str_len(right) {
+        let l = str_at(left, i)
+        let r = str_at(right, i)
+        if l != r {
+            return l < r
+        }
+        i += 1
+    }
+    return str_len(left) < str_len(right)
+}
+
+fn mangle_type(st: CompilerState, out: i64, ty: i64) {
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_BUILTIN || kind == AGG_MEM {
+        buf_push_str(out, ty_to_kir(st, ty))
+        buf_push_byte(out, 36)
+    } else if kind <= AGG_ENUM {
+        let name = aggregate_name(st, ty)
+        buf_push_str(out, "N" + i64_text(str_len(name)) + "$" + name)
+    } else if kind == AGG_OPTION {
+        buf_push_byte(out, 79)
+        mangle_type(st, out, type_component(st, ty, 0))
+    } else if kind == AGG_RESULT {
+        buf_push_byte(out, 82)
+        mangle_type(st, out, type_component(st, ty, 0))
+        mangle_type(st, out, type_component(st, ty, 1))
+    } else if kind == AGG_DYN {
+        let name = dyn_contract_name(st, ty)
+        buf_push_str(out, "D" + i64_text(str_len(name)) + "$" + name)
+    } else if kind == AGG_REF {
+        buf_push_byte(out, 72)
+        let qualifier = managed_ref_kind(st, ty)
+        if qualifier != HIR_REF_ANY { buf_push_str(out, i64_text(qualifier) + "$") }
+        mangle_type(st, out, type_component(st, ty, 0))
+    } else if kind == AGG_RAW_POINTER {
+        buf_push_str(out, "P" + i64_text(type_component(st, ty, 1)) + "$")
+        mangle_type(st, out, type_component(st, ty, 0))
+    } else if kind == AGG_TRAIT_PROJECTION {
+        buf_push_str(out, "A" + i64_text(type_component(st, ty, 0)) + "$" + i64_text(type_component(st, ty, 1)) + "$")
+    } else if kind == AGG_GENERIC_VAR {
+        buf_push_str(out, "B" + i64_text(type_component(st, ty, 0)) + "$")
+    } else if kind == AGG_FN {
+        let types = member_types(st, ty)
+        buf_push_str(out, "F" + i64_text(function_effects(st, ty)) + "$" + i64_text(ivec_len(types) - 2) + "$")
+        mangle_type(st, out, ivec_get(types, 0))
+        let mut i = 2
+        while i < ivec_len(types) {
+            mangle_type(st, out, ivec_get(types, i))
+            i += 1
+        }
+    } else if kind == AGG_CONST_ARG {
+        buf_push_str(out, "C" + ty_to_kir(st, type_component(st, ty, 0)) + "$" +
+            unsigned_text(type_component(st, ty, 1).bitcast[u64]()) + "$")
+    } else if kind == AGG_ARRAY {
+        buf_push_str(out, "Y" + i64_text(type_component(st, ty, 1)) + "$")
+        mangle_type(st, out, type_component(st, ty, 0))
+    } else if kind == AGG_TUPLE {
+        buf_push_byte(out, 81)
+        let types = member_types(st, ty)
+        buf_push_str(out, i64_text(ivec_len(types)) + "$")
+        let mut i = 0
+        while i < ivec_len(types) {
+            mangle_type(st, out, ivec_get(types, i))
+            i += 1
+        }
+    } else if kind == AGG_KEY {
+        buf_push_str(out, "K" + i64_text(context_key_id(st, ty)) + "$")
+        mangle_type(st, out, type_component(st, ty, 0))
+    } else {
+        let members = member_types(st, ty)
+        buf_push_str(out, "U" + i64_text(ivec_len(members)) + "$")
+        let mut i = 0
+        while i < ivec_len(members) {
+            mangle_type(st, out, ivec_get(members, i))
+            i += 1
+        }
+    }
+}
+
+// Type keys are self-delimiting and "$" is reserved to the compiler.
+fn specialized_name(st: CompilerState, name: String, args: i64) -> String {
+    let out = buf_new()
+    buf_push_str(out, name + "$")
+    let mut i = 0
+    while i < ivec_len(args) {
+        mangle_type(st, out, ivec_get(args, i))
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn lookup_aggregate_template(st: CompilerState, name: String) -> i64 {
+    let templates = st.aggregate_templates
+    let index = st.aggregate_template_index
+    let mut i = ivec_get(index, 2)
+    while i < ivec_len(templates) {
+        let entry = ivec_get(templates, i)
+        sym_index_insert(index, token_text(st, ivec_get(entry, 0)), entry)
+        i += 1
+    }
+    ivec_set(index, 2, i)
+    let found = sym_index_find(index, name)
+    if found < 0 { return 0 }
+    return found
+}
+
+fn new_aggregate_entry(pos: i64, name: String, kind: i64, args: i64, annotations: i64, context_id: i64) -> i64 {
+    let entry = ivec_new()
+    let kir = svec_new()
+    let _name = svec_push(kir, name)
+    let _line = svec_push(kir, "")
+    let _pos = ivec_push(entry, pos)
+    let _kind = ivec_push(entry, kind)
+    let _names = ivec_push(entry, svec_new())
+    let _types = ivec_push(entry, ivec_new())
+    let _kir = ivec_push(entry, kir)
+    let _args = ivec_push(entry, args)
+    let _context = ivec_push(entry, context_id)
+    let _annotations = ivec_push(entry, annotations)
+    let _field_flags = ivec_push(entry, ivec_new())
+    let _type_spans = ivec_push(entry, ivec_new())
+    let _assoc_names = ivec_push(entry, svec_new())
+    let _assoc_bounds = ivec_push(entry, ivec_new())
+    let _field_tokens = ivec_push(entry, ivec_new())
+    let _supertraits = ivec_push(entry, ivec_new())
+    let _assoc_positions = ivec_push(entry, ivec_new())
+    return entry
+}
+
+fn new_aggregate(st: CompilerState, pos: i64, name: String, kind: i64, args: i64, annotations: i64) -> i64 {
+    let entry = new_aggregate_entry(pos, name, kind, args, annotations, 0)
+    return ivec_push(aggregate_table(st), entry) + first_aggregate_type()
+}
+
+fn hash_context_key(name: String) -> i64 {
+    let mut hash = 1
+    let mut i = 0
+    while i < str_len(name) {
+        hash = (hash * 131 + str_at(name, i)) % 10000000000000007
+        i += 1
+    }
+    return hash + 1
+}
+
+fn aggregate_arguments(st: CompilerState, ty: i64) -> i64 {
+    let kind = aggregate_kind(st, ty)
+    if kind < AGG_STRUCT || kind > AGG_ENUM {
+        return 0
+    }
+    return ivec_get(aggregate_entry(st, ty), 5)
+}
+
+// An open generic type is usually unresolved (-1). Preserve a distinct
+// result when its known shape rules out deep immutability for every argument.
+// It can pass through aliases and wrappers without instantiating anything.
+fn unresolved_non_value_type() -> i64 {
+    return -2
+}
+
+fn has_unresolved_type_arguments(args: i64) -> bool {
+    return contains_number(args, -1) || contains_number(args, unresolved_non_value_type())
+}
+
+fn parsed_result_type(st: CompilerState, pos: i64, ok: i64, err: i64) -> i64 {
+    let ty = result_type(st, pos, ok, err)
+    if ty < 0 && (ok == unresolved_non_value_type() || err == unresolved_non_value_type()) {
+        return unresolved_non_value_type()
+    }
+    return ty
+}
+
+// Each named @value declaration checks its own members. Layout validation
+// walks the same by-value edges and rejects any cycles between declarations.
+fn validate_view_members(st: CompilerState, entry: i64) {
+    if has_decl_flag(ivec_get(entry, 7), 8) {
+        return
+    }
+    let pos = ivec_get(entry, 0)
+    let types = ivec_get(entry, 3)
+    let mut i = 0
+    while i < ivec_len(types) {
+        let member = ivec_get(types, i)
+        if ivec_get(entry, 1) == AGG_ENUM {
+            let mut j = 0
+            while j < ivec_len(member) {
+                if type_contains_view(st, ivec_get(member, j)) {
+                    report_error_at(st, pos, "E0712", "an enum cannot store an `@view` payload")
+                    return
+                }
+                j += 1
+            }
+        } else if type_contains_view(st, member) {
+            report_error_at(st, pos, "E0712", "a non-`@view` struct cannot store an `@view` field")
+            return
+        }
+        i += 1
+    }
+}
+
+fn validate_layout(st: CompilerState, ty: i64, marks: i64) {
+    let index = ty - first_aggregate_type()
+    let kind = aggregate_kind(st, ty)
+    if index < 0 || (kind >= AGG_TRAIT && kind != AGG_ARRAY && kind != AGG_TUPLE) ||
+        ivec_get(marks, index) == 2 {
+        return
+    }
+    let pos = ivec_get(aggregate_entry(st, ty), 0)
+    if ivec_get(marks, index) == 1 {
+        report_error_at(st, pos, "E0202", "recursive by-value type `" + type_name(st, ty) + "`")
+        return
+    }
+    ivec_set(marks, index, 1)
+    if kind == AGG_ARRAY {
+        validate_layout(st, type_component(st, ty, 0), marks)
+        ivec_set(marks, index, 2)
+        return
+    }
+    let types = member_types(st, ty)
+    let mut i = 0
+    while i < ivec_len(types) {
+        let field_ty = ivec_get(types, i)
+        if kind == AGG_C_STRUCT && !c_layout_type(st, field_ty, false, false, 0) {
+            let field = ivec_get(ivec_get(aggregate_entry(st, ty), 12), i)
+            report_error_at(st, ivec_get(field, 0), "E0225", "C struct field requires a C-compatible type")
+        }
+        if aggregate_kind(st, ty) == AGG_ENUM {
+            let mut j = 0
+            while j < ivec_len(field_ty) {
+                validate_layout(st, ivec_get(field_ty, j), marks)
+                j += 1
+            }
+        } else {
+            validate_layout(st, field_ty, marks)
+        }
+        i += 1
+    }
+    ivec_set(marks, index, 2)
+}
+
+fn validate_modal_aggregate_layouts(st: CompilerState) {
+    let diagnostics = Vec[HirDiagnostic].new()
+    let types = frontend_hir_types()
+    let declarations = Vec[HirTypeId].new()
+    let mut i = 0
+    while i < ivec_len(aggregate_table(st)) {
+        let ty = i + first_aggregate_type()
+        let kind = aggregate_kind(st, ty)
+        if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+            let pos = ivec_get(aggregate_entry(st, ty), 0)
+            // Templates provide trusted synthetic layouts with no source declaration.
+            // Bundled library modules may use internal layouts.
+            if pos >= 0 &&
+                !contains_number(st.bundled_layout_modules, token_package(st, pos)) {
+                declarations.push(frontend_hir_type(st, types, ty))
+            }
+        }
+        i += 1
+    }
+    let visiting = hir_cfg_vector(types.table.rows.len(), 0)
+    i = 0
+    while i < declarations.len() {
+        let row = hir_get_type(types.table, declarations.index_get(i))
+        hir_verify_modal_type(types.table, row, visiting, diagnostics)
+        i += 1
+    }
+    report_hir_diagnostics(st, diagnostics)
+}
+
+fn validate_aggregate_layouts(st: CompilerState) {
+    let count = ivec_len(aggregate_table(st))
+    let marks = ivec_new()
+    let mut i = 0
+    while i < count {
+        let _mark = ivec_push(marks, 0)
+        i += 1
+    }
+    i = 0
+    while i < count {
+        let ty = i + first_aggregate_type()
+        validate_layout(st, ty, marks)
+        let kind = aggregate_kind(st, ty)
+        if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+            validate_view_members(st, aggregate_entry(st, ty))
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.aggregate_templates) {
+        validate_view_members(st, ivec_get(ivec_get(st.aggregate_templates, i), 5))
+        i += 1
+    }
+}
