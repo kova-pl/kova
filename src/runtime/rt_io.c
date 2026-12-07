@@ -135,9 +135,7 @@ int64_t keel_tcp_accept(int64_t listen_fd) {
             socket_close_native(accepted);
             return -1;
         }
-        int error = socket_error();
-        if (socket_interrupted(error)) continue;
-        if (!socket_would_block(error) || !socket_wait(fd, KEEL_REACTOR_READ)) return -1;
+        if (!socket_retry(fd, KEEL_REACTOR_READ, socket_error())) return -1;
     }
 }
 
@@ -146,17 +144,9 @@ int64_t keel_tcp_send_bytes(int64_t fd, const char* data, int64_t len) {
     int64_t sent = 0;
     while (sent < len) {
         int count = len - sent > INT_MAX ? INT_MAX : (int)(len - sent);
-        int64_t n = send((keel_socket_t)fd, data + sent, count, KEEL_SEND_FLAGS);
-        if (n > 0) {
-            sent += n;
-        } else {
-            if (n == 0) return -1;
-            int error = socket_error();
-            if (socket_interrupted(error)) continue;
-            if (!socket_would_block(error) || !socket_wait((keel_socket_t)fd, KEEL_REACTOR_WRITE)) {
-                return -1;
-            }
-        }
+        int64_t n = socket_send_once((keel_socket_t)fd, data + sent, count, NULL, 0, false);
+        if (n <= 0) return -1;
+        sent += n;
     }
     return sent;
 }
@@ -172,9 +162,7 @@ int64_t keel_tcp_recv_bytes(int64_t fd, char* data, int64_t len, int32_t peek) {
     for (;;) {
         int64_t n = recv((keel_socket_t)fd, data, count, peek ? MSG_PEEK : 0);
         if (n >= 0) return n;
-        int error = socket_error();
-        if (socket_interrupted(error)) continue;
-        if (!socket_would_block(error) || !socket_wait((keel_socket_t)fd, KEEL_REACTOR_READ)) return -1;
+        if (!socket_retry((keel_socket_t)fd, KEEL_REACTOR_READ, socket_error())) return -1;
     }
 }
 
@@ -219,9 +207,6 @@ static bool tcp_read_exact(int64_t fd, char* data, size_t size) {
     return true;
 }
 
-static const char http_token_chars[] =
-    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~";
-
 int32_t keel_http_field_value_valid(const char* value) {
     return !value || keel_http_field_value(value, strlen(value));
 }
@@ -242,7 +227,7 @@ int32_t keel_http_header_kind(const char* headers, int64_t start, int64_t colon,
         (uint64_t)end > strlen(headers) || headers[colon] != ':') return HTTP_FIELD_INVALID;
     const char* name = headers + start;
     size_t size = (size_t)(colon - start);
-    if (strspn(name, http_token_chars) != size ||
+    if (strspn(name, KEEL_HTTP_TOKEN_CHARS) != size ||
         !keel_http_field_value(headers + colon + 1, (size_t)(end - colon - 1))) {
         return HTTP_FIELD_INVALID;
     }
@@ -422,7 +407,7 @@ static bool http_conn_scan_head(const char* data, size_t size, size_t* scan,
                 return true;
             }
             const char* line = data + *line_start;
-            size_t name = strspn(line, http_token_chars); /* Stops at or before the CR. */
+            size_t name = strspn(line, KEEL_HTTP_TOKEN_CHARS); /* Stops at or before the CR. */
             if (!name || line[name] != ':') return false;
         } else if (line_size >= 9 && memcmp(data, "HTTP/1.1 ", 9) == 0) {
             if (line_size < 12) return false;
@@ -614,14 +599,7 @@ int64_t keel_udp_send_to_loopback(int64_t fd, int64_t port, const char* data, in
         return -1;
     }
     struct sockaddr_in addr = loopback_address(port);
-    for (;;) {
-        int64_t n = sendto((keel_socket_t)fd, data, (int)len, KEEL_SEND_FLAGS,
-                           (struct sockaddr*)&addr, sizeof(addr));
-        if (n >= 0) return n;
-        int error = socket_error();
-        if (socket_interrupted(error)) continue;
-        if (!socket_would_block(error) || !socket_wait((keel_socket_t)fd, KEEL_REACTOR_WRITE)) return -1;
-    }
+    return socket_send_once((keel_socket_t)fd, data, (int)len, (struct sockaddr*)&addr, sizeof(addr), false);
 }
 
 const char* keel_udp_recv_from(int64_t fd, int64_t max_bytes) {
@@ -638,8 +616,7 @@ const char* keel_udp_recv_from(int64_t fd, int64_t max_bytes) {
 #if defined(_WIN32)
         if (error == WSAEMSGSIZE) { n = max_bytes; break; }
 #endif
-        if (socket_interrupted(error)) continue;
-        if (!socket_would_block(error) || !socket_wait((keel_socket_t)fd, KEEL_REACTOR_READ)) break;
+        if (!socket_retry((keel_socket_t)fd, KEEL_REACTOR_READ, error)) break;
     }
     char* out = n > 0 ? keel_rt_alloc_cstr((size_t)n) : NULL;
     if (out) {
@@ -973,6 +950,16 @@ static keel_io_err_t reactor_watch_update(reactor_shard_t* shard, reactor_watch_
 }
 
 #elif defined(__linux__)
+static void signal_eventfd(int fd) {
+    uint64_t one = 1;
+    while (write(fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+}
+
+static void drain_eventfd(int fd) {
+    uint64_t counter;
+    while (read(fd, &counter, sizeof(counter)) < 0 && errno == EINTR) {}
+}
+
 static bool reactor_backend_init(reactor_shard_t* shard) {
     shard->poll_fd = epoll_create1(EPOLL_CLOEXEC);
     if (shard->poll_fd < 0) return false;
@@ -992,8 +979,7 @@ static void reactor_backend_destroy(reactor_shard_t* shard) {
 }
 
 static void reactor_signal(reactor_shard_t* shard) {
-    uint64_t one = 1;
-    while (write(shard->control_fd, &one, sizeof(one)) < 0 && errno == EINTR) {}
+    signal_eventfd(shard->control_fd);
 }
 
 static keel_io_err_t reactor_watch_update(reactor_shard_t* shard, reactor_watch_t* watch,
@@ -1018,10 +1004,10 @@ static keel_io_err_t reactor_watch_update(reactor_shard_t* shard, reactor_watch_
 #else
 enum { REACTOR_KQUEUE_BATCH = 256, REACTOR_KQUEUE_CHANGES = 128, REACTOR_KQUEUE_INLINE_WATCHES = 4096 };
 
-static int reactor_kqueue_change(reactor_shard_t* shard, struct kevent* ev, int count) {
+static int kqueue_change(int fd, struct kevent* ev) {
     int rc;
     do {
-        rc = kevent(shard->poll_fd, ev, count, NULL, 0, NULL);
+        rc = kevent(fd, ev, 1, NULL, 0, NULL);
     } while (rc < 0 && errno == EINTR);
     return rc;
 }
@@ -1033,7 +1019,7 @@ static bool reactor_backend_init(reactor_shard_t* shard) {
     struct kevent control;
     EV_SET(&control, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
     if (fcntl(shard->poll_fd, F_SETFD, FD_CLOEXEC) == 0 &&
-        reactor_kqueue_change(shard, &control, 1) == 0) return true;
+        kqueue_change(shard->poll_fd, &control) == 0) return true;
     close(shard->poll_fd);
     return false;
 }
@@ -1048,7 +1034,7 @@ static void reactor_signal(reactor_shard_t* shard) {
     if (!shard->polling || shard->control_pending) return;
     struct kevent control;
     EV_SET(&control, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
-    shard->control_pending = reactor_kqueue_change(shard, &control, 1) == 0;
+    shard->control_pending = kqueue_change(shard->poll_fd, &control) == 0;
 }
 
 static void reactor_queue_change(reactor_shard_t* shard, reactor_watch_t* watch) {
@@ -1116,29 +1102,20 @@ static bool reactor_watch_rehash(reactor_shard_t* shard, size_t buckets) {
         free(generations);
         return false;
     }
-    for (size_t i = 0; i < shard->watch_buckets; ++i) {
-        for (reactor_watch_t* watch = shard->watch_index[i]; watch;) {
-            reactor_watch_t* next = watch->fd_next;
-            size_t bucket = reactor_watch_bucket((uintptr_t)watch->fd, buckets);
-            watch->fd_next = index[bucket];
-            index[bucket] = watch;
-            watch = next;
-        }
-    }
-    for (size_t i = 0; i < shard->watch_buckets; ++i) {
-        for (reactor_watch_t* watch = shard->generation_index[i]; watch;) {
-            reactor_watch_t* next = watch->generation_next;
-            size_t bucket = reactor_watch_bucket(watch->generation, buckets);
-            watch->generation_next = generations[bucket];
-            generations[bucket] = watch;
-            watch = next;
-        }
-    }
-    free(shard->watch_index);
+    reactor_watch_t** previous = shard->watch_index;
+    size_t previous_buckets = shard->watch_buckets;
     free(shard->generation_index);
     shard->watch_index = index;
     shard->generation_index = generations;
     shard->watch_buckets = buckets;
+    for (size_t i = 0; i < previous_buckets; ++i) {
+        for (reactor_watch_t* watch = previous[i]; watch;) {
+            reactor_watch_t* next = watch->fd_next;
+            reactor_index_link(shard, watch);
+            watch = next;
+        }
+    }
+    free(previous);
     return true;
 }
 
@@ -1222,7 +1199,7 @@ static void reactor_refresh_watch(reactor_shard_t* shard, reactor_watch_t* watch
         (arm == KEEL_REACTOR_READ || arm == KEEL_REACTOR_WRITE)) {
         struct kevent change;
         reactor_kqueue_arm(watch, arm, &change);
-        if (reactor_kqueue_change(shard, &change, 1) == 0) {
+        if (kqueue_change(shard->poll_fd, &change) == 0) {
             watch->installed |= arm;
             watch->events |= arm;
         } else {
@@ -1357,8 +1334,7 @@ static bool reactor_poll(reactor_shard_t* shard, uint64_t ns, reactor_wait_t** w
     for (int i = 0; i < ready; ++i) {
         uintptr_t generation = (uintptr_t)events[i].data.u64;
         if (!generation) {
-            uint64_t counter;
-            while (read(shard->control_fd, &counter, sizeof(counter)) < 0 && errno == EINTR) {}
+            drain_eventfd(shard->control_fd);
             continue;
         }
         uint32_t flags = events[i].events;
@@ -1530,6 +1506,27 @@ static reactor_watch_t* reactor_add_watch(reactor_shard_t* shard, intptr_t fd) {
     return watch;
 }
 
+/* The gate keeps descriptor generations stable while publishing a wait. */
+static void reactor_admit_watch(reactor_shard_t* shard, intptr_t fd, reactor_wait_t* wait,
+                                reactor_wait_t** wakes) {
+    reactor_watch_t* watch = reactor_find_fd(shard, fd);
+    if (!watch) watch = reactor_add_watch(shard, fd);
+    if (!watch) {
+        reactor_complete(wait, KEEL_IO_OTHER, wakes);
+        return;
+    }
+    wait->watch = watch;
+    wait->watch_next = watch->waiters;
+    watch->waiters = wait;
+    if (watch->ready_events & wait->events) {
+        watch->ready_events &= ~wait->events;
+        reactor_complete(wait, KEEL_IO_OK, wakes);
+    } else {
+        if (wait->deadline) reactor_add_timer(shard, wait);
+        reactor_refresh_watch(shard, watch, wakes);
+    }
+}
+
 static void reactor_cancel_wait(void* arg) {
     reactor_wait_t* wait = arg;
     reactor_shard_t* shard = wait->shard;
@@ -1586,8 +1583,6 @@ static keel_io_err_t reactor_wait(reactor_shard_t* shard, intptr_t fd, unsigned 
         return KEEL_IO_CLOSED;
     }
     ++shard->users;
-    /* Publish the wait before releasing the gate. A close cannot retire
-     * this descriptor and replace its generation halfway through admission. */
     if (cancel && keel_cancel_is_canceled(cancel)) {
         reactor_complete(wait, KEEL_IO_CANCELED, &wakes);
     } else if (deadline && deadline <= keel_monotonic_now_ns()) {
@@ -1597,22 +1592,7 @@ static keel_io_err_t reactor_wait(reactor_shard_t* shard, intptr_t fd, unsigned 
         reactor_complete(wait, KEEL_IO_CLOSED, &wakes);
 #endif
     } else if (events) {
-        reactor_watch_t* watch = reactor_find_fd(shard, fd);
-        if (!watch) watch = reactor_add_watch(shard, fd);
-        if (watch) {
-            wait->watch = watch;
-            wait->watch_next = watch->waiters;
-            watch->waiters = wait;
-            if (watch->ready_events & events) {
-                watch->ready_events &= ~events;
-                reactor_complete(wait, KEEL_IO_OK, &wakes);
-            } else {
-                if (deadline) reactor_add_timer(shard, wait);
-                reactor_refresh_watch(shard, watch, &wakes);
-            }
-        } else {
-            reactor_complete(wait, KEEL_IO_OTHER, &wakes);
-        }
+        reactor_admit_watch(shard, fd, wait, &wakes);
     } else {
         reactor_add_timer(shard, wait);
     }
@@ -1785,22 +1765,7 @@ keel_io_err_t keel_reactor_watch_fd_async(keel_reactor_t* reactor, intptr_t fd, 
     } else if (deadline_ns && deadline_ns <= keel_monotonic_now_ns()) {
         reactor_complete(wait, KEEL_IO_WOULD_BLOCK, &wakes);
     } else {
-        reactor_watch_t* watch = reactor_find_fd(shard, fd);
-        if (!watch) watch = reactor_add_watch(shard, fd);
-        if (!watch) {
-            reactor_complete(wait, KEEL_IO_OTHER, &wakes);
-        } else {
-            wait->watch = watch;
-            wait->watch_next = watch->waiters;
-            watch->waiters = wait;
-            if (deadline_ns) reactor_add_timer(shard, wait);
-            if (watch->ready_events & events) {
-                watch->ready_events &= ~events;
-                reactor_complete(wait, KEEL_IO_OK, &wakes);
-            } else {
-                reactor_refresh_watch(shard, watch, &wakes);
-            }
-        }
+        reactor_admit_watch(shard, fd, wait, &wakes);
 #if defined(_WIN32)
         if (wait->watch) reactor_signal(shard);
 #else
@@ -2568,8 +2533,7 @@ static bool linear_uring_cancel(keel_io_loop_t* loop, keel_inflight_io_t* io) {
 }
 
 static void linear_backend_signal(keel_io_loop_t* loop) {
-    uint64_t one = 1;
-    while (write(loop->control, &one, sizeof(one)) < 0 && errno == EINTR) {}
+    signal_eventfd(loop->control);
 }
 
 static bool linear_backend_init(keel_io_loop_t* loop) {
@@ -2643,8 +2607,7 @@ static void linear_backend_driver(void* arg) {
         struct epoll_event events[2];
         int ready = epoll_wait(loop->poll_fd, events, 2, retry_cancel ? 10 : -1);
         if (ready < 0 && errno != EINTR) keel_rt_fatal_trap("file I/O epoll wait failed");
-        uint64_t counter;
-        while (read(loop->control, &counter, sizeof(counter)) < 0 && errno == EINTR) {}
+        drain_eventfd(loop->control);
         keel_os_mutex_lock(&loop->gate);
     }
     keel_os_mutex_unlock(&loop->gate);
@@ -2752,18 +2715,18 @@ static void linear_backend_driver(void* arg) {
 
 #else
 static int linear_kqueue_control(keel_io_loop_t* loop, uint16_t flags, uint32_t fflags) {
-    int rc;
-    do {
 #if defined(__APPLE__)
-        struct kevent64_s control = {.filter = EVFILT_USER, .flags = flags, .fflags = fflags};
+    int rc;
+    struct kevent64_s control = {.filter = EVFILT_USER, .flags = flags, .fflags = fflags};
+    do {
         rc = kevent64(loop->poll_fd, &control, 1, NULL, 0, 0, NULL);
-#else
-        struct kevent control;
-        EV_SET(&control, 0, EVFILT_USER, flags, fflags, 0, NULL);
-        rc = kevent(loop->poll_fd, &control, 1, NULL, 0, NULL);
-#endif
     } while (rc < 0 && errno == EINTR);
     return rc;
+#else
+    struct kevent control;
+    EV_SET(&control, 0, EVFILT_USER, flags, fflags, 0, NULL);
+    return kqueue_change(loop->poll_fd, &control);
+#endif
 }
 
 static bool linear_backend_init(keel_io_loop_t* loop) {
