@@ -235,6 +235,14 @@ class LockTests(unittest.TestCase):
 
 
 class Stage0Tests(Fixture):
+    def test_ensure_stage0_rejects_invalid_lock(self):
+        document = self.lock_document()
+        document["native_abi_version"] = 0
+        self.write("bootstrap.lock", json.dumps(document))
+        result = self.cli("ensure-stage0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("native_abi_version", result.stderr)
+
     def test_ensure_stage0_file_url_and_digest(self):
         self.stage0_archive()
         result = self.cli("ensure-stage0")
@@ -346,6 +354,14 @@ class Stage0Tests(Fixture):
 
 
 class StatusTests(Fixture):
+    def test_status_rejects_invalid_lock(self):
+        document = self.lock_document()
+        document["schema_version"] = 2
+        self.write("bootstrap.lock", json.dumps(document))
+        result = self.cli("status", "--json")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("schema_version must be 1", result.stderr)
+
     def test_status_json_reports_misses_then_hits(self):
         result = self.cli("status", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
