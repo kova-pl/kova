@@ -120,6 +120,18 @@ jobs:
     steps:
       - *checkout
 
+      - &linux-swap
+        name: Configure swap space on Linux runner
+        run: |
+          swap_total=$(awk '/^SwapTotal:/ { print $2 }' /proc/meminfo)
+          if [[ "$swap_total" -lt 12582912 && ! -e /swapfile ]]; then
+            sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+          fi
+          free -h
+
       - &linux-tools
         name: Install build tools and LLVM 23
         run: |
@@ -280,13 +292,14 @@ jobs:
             --key "$CACHE_KEY" --github-output
 
       - name: Configure and build
-        env: &cached-build-env
+        env:
           PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
           STAGE1_OBJECTS: ${{ runner.temp }}/kova-ci-inputs/stage1
           RUNTIME_CORE_DIR: ${{ steps.restore-runtime-core.outputs.runtime_core_dir }}
           RUNTIME_CORE_PRODUCER: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
           KEEL_CACHE_DIR: ''
+          KEEL_CGU_JOBS: "1"
           KOVA_CACHE_STATS: '1'
         run: |
           # The tests exercise source-built bridge and runtime targets on every run.
@@ -423,6 +436,14 @@ jobs:
           overwrite: true
           retention-days: 3
 
+      - &linux-oom-diagnostics
+        name: Report Linux memory and OOM diagnostics
+        if: failure()
+        run: |
+          free -h
+          df -h /
+          sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 30 || true
+
   macos-arm64-build:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: macos-15
@@ -469,7 +490,14 @@ jobs:
       - *restore-runtime-core
 
       - name: Configure and build
-        env: *cached-build-env
+        env: &cached-build-env
+          PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
+          KEEL_STD_DIR: ${{ github.workspace }}/std
+          STAGE1_OBJECTS: ${{ runner.temp }}/kova-ci-inputs/stage1
+          RUNTIME_CORE_DIR: ${{ steps.restore-runtime-core.outputs.runtime_core_dir }}
+          RUNTIME_CORE_PRODUCER: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
+          KEEL_CACHE_DIR: ''
+          KOVA_CACHE_STATS: '1'
         run: |
           # The tests exercise source-built bridge and runtime targets on every run.
           cmake --preset macos-arm64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
@@ -752,6 +780,7 @@ jobs:
         shell: bash
     steps:
       - *checkout
+      - *linux-swap
       - *linux-tools
 
       - name: Cache the cold-seed C and C++ objects
@@ -767,6 +796,7 @@ jobs:
           KEEL_CACHE_ACCEL: '0'
           KEEL_FRONTEND_CACHE: '0'
           KEEL_CGU_CACHE: '0'
+          KEEL_CGU_JOBS: "1"
         run: |
           export CCACHE_DIR="$RUNNER_TEMP/kova-cold-seed-objects"
           export CCACHE_BASEDIR="$GITHUB_WORKSPACE" CCACHE_MAXSIZE=512M CCACHE_COMPILERCHECK=content
@@ -778,6 +808,8 @@ jobs:
             -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
             -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
           bash scripts/verify_bootstrap.sh "$cold_build"
+
+      - *linux-oom-diagnostics
 
   linux-x64:
     needs: [linux-x64-build, linux-x64-tests, linux-x64-extras, ci-escalation, linux-x64-cold-seed]

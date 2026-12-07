@@ -174,7 +174,7 @@ class WorkflowContractTests(unittest.TestCase):
             verify = next(s for s in cold["steps"] if s.get("name") == "Verify cold-seed bootstrap fixed point")
             nightly = workflow_jobs("nightly.yml")["linux-x64-cold-seed"]
             nightly_verify = next(s for s in nightly["steps"] if s.get("name") == verify["name"])
-            self.assertEqual(verify["env"], nightly_verify["env"])
+            self.assertEqual(verify["env"], {**nightly_verify["env"], "KEEL_CGU_JOBS": "1"})
             self.assertEqual(verify["run"], nightly_verify["run"])
             cold = verify["run"]
 
@@ -183,6 +183,31 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("-DCMAKE_C_COMPILER_LAUNCHER=ccache", cold)
         self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", cold)
         self.assertIn("bash scripts/verify_bootstrap.sh", cold)
+
+    def test_linux_compile_jobs_guard_against_oom(self):
+        if yaml is None:
+            self.skipTest("PyYAML is required to resolve shared workflow steps")
+
+        for job, compile_name in (
+            ("linux-x64-build", "Configure and build"),
+            ("linux-x64-cold-seed", "Verify cold-seed bootstrap fixed point"),
+        ):
+            with self.subTest(job=job):
+                steps = self.jobs[job]["steps"]
+                names = [step.get("name") for step in steps]
+                swap_index = names.index("Configure swap space on Linux runner")
+                compile_index = names.index(compile_name)
+                diagnostics_index = names.index("Report Linux memory and OOM diagnostics")
+                self.assertLess(swap_index, compile_index)
+                self.assertLess(compile_index, diagnostics_index)
+
+                swap = steps[swap_index]["run"]
+                self.assertIn("/proc/meminfo", swap)
+                self.assertIn("-lt 12582912 && ! -e /swapfile", swap)
+                self.assertIn("fallocate -l 16G /swapfile || sudo dd", swap)
+                self.assertIn("swapon /swapfile", swap)
+                self.assertEqual(steps[compile_index]["env"]["KEEL_CGU_JOBS"], "1")
+                self.assertEqual(steps[diagnostics_index]["if"], "failure()")
 
     def test_linux_summary_has_all_dependencies_and_checks_for_skip(self):
         gate = self.jobs["linux-x64"]
