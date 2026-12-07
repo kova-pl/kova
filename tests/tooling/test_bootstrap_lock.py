@@ -102,6 +102,18 @@ class TreeHashTests(RepositoryFixture):
         self.assertEqual(baseline["compiler_cache_key"], lock.cache_keys(self.root)["compiler_cache_key"])
         self.assertEqual(baseline["runtime_cache_key"], lock.cache_keys(self.root)["runtime_cache_key"])
 
+    def test_clean_crlf_checkout_uses_git_filter_rules(self):
+        self.write(".gitattributes", "src/runtime/*.c text eol=crlf\n")
+        git(self.root, "add", ".gitattributes")
+        git(self.root, "commit", "-q", "-m", "crlf input")
+        self.write("src/runtime/runtime.c", "int unix = 2;\r\n")
+        git(self.root, "add", "--renormalize", "src/runtime/runtime.c")
+        git(self.root, "commit", "-q", "-m", "runtime source")
+        baseline = lock.cache_keys(self.root)
+        self.assertEqual(baseline["runtime_reasons"], [])
+        self.assertEqual(git(self.root, "status", "--porcelain").stdout, "")
+        self.assertEqual(baseline["runtime_cache_key"], lock.cache_keys(self.root)["runtime_cache_key"])
+
     def test_runtime_hash_ignores_compiler_but_tracks_header_and_source(self):
         baseline = lock.cache_keys(self.root)
         self.write("src/runtime/runtime.c", "int runtime = 2;\n")
@@ -154,6 +166,14 @@ class TreeHashTests(RepositoryFixture):
         baseline = lock.cache_keys(self.root)
         self.write("src/runtime/output.o", "object bytes\n")
         self.assertEqual(baseline["runtime_cache_key"], lock.cache_keys(self.root)["runtime_cache_key"])
+
+    def test_build_artifacts_outside_scopes_do_not_change_keys(self):
+        baseline = lock.cache_keys(self.root)
+        cmake = self.write("build/CMakeCache.txt", "CMAKE_HOME_DIRECTORY=...\n")
+        object_file = self.write("build/CMakeFiles/keelc.dir/main.c.o", "binary\n")
+        os.utime(cmake, (1, 1))
+        os.utime(object_file, (2, 2))
+        self.assertEqual(baseline, lock.cache_keys(self.root))
 
     def test_revision_must_be_head_or_full_sha(self):
         with self.assertRaisesRegex(lock.BootstrapError, "revision must be"):

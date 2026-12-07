@@ -73,10 +73,6 @@ def git_paths(root: Path, *arguments: str) -> list[str]:
     ]
 
 
-def object_digest(kind: bytes, content: bytes) -> bytes:
-    return hashlib.sha256(kind + b"\0" + str(len(content)).encode() + b"\0" + content).digest()
-
-
 def tracked_entries(root: Path, revision: str) -> dict[str, tuple[str, bytes]]:
     entries: dict[str, tuple[str, bytes]] = {}
     output = run_git(root, "ls-tree", "-r", "-z", "--full-tree", revision).stdout
@@ -89,18 +85,19 @@ def tracked_entries(root: Path, revision: str) -> dict[str, tuple[str, bytes]]:
         mode, kind, object_id = metadata.split(b" ", 2)
         if kind != b"blob" or mode not in {b"100644", b"100755", b"120000"}:
             continue
-        entries[path.decode("utf-8", "surrogateescape")] = (mode.decode(), object_id)
+        entries[path.decode("utf-8", "surrogateescape")] = (
+            mode.decode(), bytes.fromhex(object_id.decode())
+        )
     return entries
 
 
 def current_entries(root: Path) -> dict[str, tuple[str, bytes]]:
-    """Hash non-ignored worktree files and symlinks without building new objects."""
-    paths = sorted({
-        *git_paths(root, "ls-files", "-z", "--cached"),
-        *git_paths(root, "ls-files", "-z", "--others", "--exclude-standard"),
-    })
+    """Hash non-ignored worktree files with Git's filter-aware object rules."""
+    index = index_entries(root)
+    dirty = dirty_paths(root)
+    untracked = set(git_paths(root, "ls-files", "-z", "--others", "--exclude-standard"))
     entries: dict[str, tuple[str, bytes]] = {}
-    for path in paths:
+    for path in sorted(set(index) | untracked):
         absolute = root / path
         try:
             info = absolute.lstat()
@@ -108,15 +105,68 @@ def current_entries(root: Path) -> dict[str, tuple[str, bytes]]:
             continue
         if info.st_mode & 0o170000 == 0o040000:
             continue
-        if info.st_mode & 0o170000 == 0o120000:
-            target = os.readlink(absolute).encode("utf-8", "surrogateescape")
-            entries[path] = ("120000", object_digest(b"blob", target))
-        elif info.st_mode & 0o170000 == 0o100000:
-            mode = "100755" if info.st_mode & 0o111 and os.access(absolute, os.X_OK) else "100644"
-            with absolute.open("rb") as stream:
-                content = stream.read()
-            entries[path] = (mode, object_digest(b"blob", content))
+        if path in dirty or path in untracked:
+            entries[path] = worktree_digest(root, path)
+        else:
+            entries[path] = index[path]
     return entries
+
+
+def index_entries(root: Path) -> dict[str, tuple[str, bytes]]:
+    entries: dict[str, tuple[str, bytes]] = {}
+    output = run_git(root, "ls-files", "-z", "--stage").stdout
+    for record in output.split(b"\0"):
+        if not record:
+            continue
+        metadata, separator, path = record.partition(b"\t")
+        if not separator:
+            raise BootstrapError("invalid git ls-files output")
+        mode, object_id, stage = metadata.split(b" ")
+        if stage != b"0" or mode not in {b"100644", b"100755", b"120000"}:
+            continue
+        entries[path.decode("utf-8", "surrogateescape")] = (
+            mode.decode(), bytes.fromhex(object_id.decode())
+        )
+    return entries
+
+
+def dirty_paths(root: Path) -> set[str]:
+    paths = set()
+    for arguments in (
+        ("diff", "--name-only", "-z"),
+        ("diff", "--cached", "--name-only", "-z"),
+    ):
+        paths.update(git_paths(root, *arguments))
+    return paths
+
+
+def worktree_digest(root: Path, path: str) -> tuple[str, bytes]:
+    absolute = root / path
+    if absolute.is_symlink():
+        target = os.readlink(absolute).encode("utf-8", "surrogateescape")
+        return "120000", git_content_digest(root, target)
+    mode = "100755" if os.access(absolute, os.X_OK) else "100644"
+    return mode, git_worktree_digest(root, path)
+
+
+def git_worktree_digest(root: Path, path: str) -> bytes:
+    """Hash content through Git's attributes and clean filters."""
+    result = run_git(
+        root, "hash-object", f"--path={path}", "--stdin",
+        input=(root / path).read_bytes(),
+    )
+    object_id = result.stdout.strip()
+    if len(object_id) not in {40, 64}:
+        raise BootstrapError(f"git hash-object returned an invalid object id for {path}")
+    return bytes.fromhex(object_id.decode())
+
+
+def git_content_digest(root: Path, content: bytes) -> bytes:
+    result = run_git(root, "hash-object", "--stdin", input=content)
+    object_id = result.stdout.strip()
+    if len(object_id) not in {40, 64}:
+        raise BootstrapError("git hash-object returned an invalid content object id")
+    return bytes.fromhex(object_id.decode())
 
 
 def ignored_paths(root: Path, scopes: Iterable[str]) -> set[str]:
@@ -140,7 +190,7 @@ def scoped_entries(
 ) -> tuple[dict[str, tuple[str, bytes]], dict[str, str]]:
     """Return a content-addressed map using HEAD plus the worktree overlay."""
     tracked = {
-        path: (entry[0], object_digest(b"blob", git_object_content(root, revision, path)))
+        path: entry
         for path, entry in tracked_entries(root, revision).items()
         if normalize_scope_path(root, path, TREE_SCOPES["compiler"] + TREE_SCOPES["runtime"])
     }
@@ -166,11 +216,6 @@ def scoped_entries(
             reasons[path] = "modified in the worktree"
         merged[path] = entry
     return merged, reasons
-
-
-def git_object_content(root: Path, revision: str, path: str) -> bytes:
-    """Return the exact content of a tracked file in a commit."""
-    return run_git(root, "show", f"{revision}:{path}").stdout
 
 
 def tree_digest(
