@@ -198,6 +198,9 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertEqual(job["env"]["BUILD_JOB"], build_id)
                     self.assertEqual(job["env"]["BUILD_DIR"], build["env"]["BUILD_DIR"])
                     self.assertEqual(job["env"]["CAS_MAX_MB"], "192")
+                    if platform == "linux-x64":
+                        for compiler in ("CC", "CXX"):
+                            self.assertEqual(job["env"][compiler], build["env"][compiler])
                     steps = job["steps"]
                     download = next(step for step in steps if "download-artifact" in step.get("uses", ""))
                     self.assertEqual(download["with"]["name"], "${{ env.BUILD_JOB }}-ctest")
