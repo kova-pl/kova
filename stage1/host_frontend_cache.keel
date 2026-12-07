@@ -6,6 +6,8 @@ import host_cache_accel
 import host_project_build
 import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import opt.std_kbm3_bundle.{StdKbm3Export}
+import llvm_kir_parse.{lkp_hash_shard}
+import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_frontend_pass_stamp}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
@@ -916,7 +918,14 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let mut success = false
     defer { if !success { hfc_destroy_session(session) } }
     session.compiler = try hfc_cached_compiler_digest()
-    session.options = options_key + "\ndeps=" + (try hfc_inputs_read(inputs, fs, root, services, project))
+    let dependencies = try hfc_inputs_read(inputs, fs, root, services, project)
+    session.options = options_key + "\ndeps=" + dependencies
+    if pipeline_dev_pass_keys(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) {
+        let option_id = builtin.bitcast[i64](lkp_hash_shard(options_key))
+        let deps_id = builtin.bitcast[i64](lkp_hash_shard(dependencies))
+        session.options = session.options + f"\npass_stamp={pipeline_frontend_pass_stamp(option_id, deps_id)}"
+        hfc_debug("frontend pass fingerprint active")
+    }
     session.key = hfc_entry_key(session.compiler, session.options, inputs.files)
     session.state_key = host_frontend_digest(session.compiler + "\n" + session.options)
 

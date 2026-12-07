@@ -49,6 +49,16 @@ class LiveDevCache(unittest.TestCase):
         })
         self.assertTrue(timing["spans"])
 
+    def test_frontend_reuses_the_dev_pass_fingerprint(self):
+        cmd = ("build", self.source.name, "--compiler-dev=fast", "-o", "program")
+        first = self.invoke(*cmd, KEEL_NOOP_FASTPATH="0", KEEL_DEBUG_FRONTEND="1")
+        self.assertIn("frontend pass fingerprint active", first.stderr)
+        second = self.invoke(*cmd, KEEL_NOOP_FASTPATH="0", KEEL_DEBUG_FRONTEND="1")
+        self.assertIn("whole-program frontend cache hit", second.stderr)
+        ordinary = self.invoke("build", self.source.name, "-o", "program",
+                               KEEL_NOOP_FASTPATH="0", KEEL_DEBUG_FRONTEND="1")
+        self.assertNotIn("whole-program frontend cache hit", ordinary.stderr)
+
     def test_concurrent_wasm_builds_publish_each_chunk_once(self):
         app = self.work / "app"
         shutil.copytree(ROOT / "tests/wasm/fixtures/layered", app)
