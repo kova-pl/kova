@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_conc.h"
+#include "rt_sched_sync_internal.h"
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_debug.h"
 #endif
@@ -736,11 +737,7 @@ void keel_coro_disarm_waker(keel_carrier_waker_t waker) {
 }
 
 bool keel_wait_op_init(keel_wait_op_t* op) {
-    keel_wait_gate_init(&op->gate);
-    op->outcome = KEEL_WAIT_PENDING;
-    op->winning_arm = KEEL_WAIT_NO_ARM;
-    op->result = 0;
-    op->user = NULL;
+    keel_wait_op_reset(op);
     op->waker = keel_coro_arm_waker();
     if (op->waker.target) return true;
     keel_wait_gate_destroy(&op->gate);
@@ -755,15 +752,9 @@ void keel_wait_op_destroy(keel_wait_op_t* op) {
 
 static keel_wait_outcome_t wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns,
                                         bool interruptible) {
-    bool pending;
-    if (keel_wait_gate_trylock(&op->gate)) {
-        pending = op->outcome == KEEL_WAIT_PENDING;
-        keel_wait_gate_unlock(&op->gate);
-    } else {
-        keel_wait_gate_lock(&op->gate);
-        pending = op->outcome == KEEL_WAIT_PENDING;
-        keel_wait_gate_unlock(&op->gate);
-    }
+    keel_wait_gate_lock(&op->gate);
+    bool pending = op->outcome == KEEL_WAIT_PENDING;
+    keel_wait_gate_unlock(&op->gate);
     bool notified = pending && (interruptible
         ? keel_coro_park_interruptible(op->waker, deadline_ns)
         : keel_coro_park_with_waker(op->waker, deadline_ns));
@@ -798,7 +789,7 @@ keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_out
 
 bool keel_wait_op_try_complete(keel_wait_op_t* op, keel_wait_outcome_t outcome,
                                size_t arm_index, uintptr_t result) {
-    if (!keel_wait_gate_trylock(&op->gate)) keel_wait_gate_lock(&op->gate);
+    keel_wait_gate_lock(&op->gate);
     keel_carrier_waker_t notification = keel_wait_op_claim_locked(op, outcome, arm_index, result);
     keel_wait_gate_unlock(&op->gate);
     bool won = notification.target != NULL;
