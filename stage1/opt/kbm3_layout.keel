@@ -17,7 +17,8 @@ extern "C" fn keel_cap_require(bit: u64) -> bool
 extern "C" fn keel_rt_host_frozen_read(path: String, limit: i64, map_threshold: i64, view: *mut i64) -> i32
 extern "C" fn keel_rt_host_frozen_release(address: i64, size: i64, mapped: i32)
 extern "C" fn keel_utf8_validate(data: *const u8, size: usize) -> bool
-extern "C" fn keel_str_value_copy(out: *mut void, data: *const u8, size: usize, require_backing: u32)
+extern "C" fn keel_str_value_borrow_cstr(out: *mut void, data: *const u8)
+extern "C" fn keel_str_value_evacuate(out: *mut void, view: *const void)
 
 pub enum Kbm3Error {
     OpenFailed,
@@ -118,15 +119,22 @@ impl FrozenImage {
     }
 
     // Copy once when a caller needs a String that survives closing the view.
-    pub fn copy_text(self, offset: i64, length: i64) -> Result[String, Kbm3Error] {
-        if offset < 0 || length < 0 || offset > self.size || length > self.size - offset { return Err(Kbm3Error.Truncated) }
+    pub fn copy_terminated_text(self, offset: i64, length: i64) -> Result[String, Kbm3Error] {
+        if offset < 0 || length < 0 || offset >= self.size || length >= self.size - offset { return Err(Kbm3Error.Truncated) }
+        if self.byte(offset + length) != 0 { return Err(Kbm3Error.InvalidName) }
         let count = builtin.lossy_to[usize](length)
         let data = unsafe { ptr.from_addr[*const u8](builtin.lossy_to[usize](self.address + offset)) }
         if !unsafe { keel_utf8_validate(data, count) } { return Err(Kbm3Error.InvalidName) }
         let slot = Bytes.with_capacity(sizeof[String]()) catch { return Err(Kbm3Error.OutOfMemory) }
         defer slot.destroy()
-        let out = unsafe { builtin.ptr_cast[*mut String](slot.as_mut_ptr()) }
-        unsafe { keel_str_value_copy(builtin.ptr_cast[*mut void](out), data, count, 0) }
+        let owned = Bytes.with_capacity(sizeof[String]()) catch { return Err(Kbm3Error.OutOfMemory) }
+        defer owned.destroy()
+        let view = unsafe { builtin.ptr_cast[*mut String](slot.as_mut_ptr()) }
+        let out = unsafe { builtin.ptr_cast[*mut String](owned.as_mut_ptr()) }
+        unsafe { keel_str_value_borrow_cstr(builtin.ptr_cast[*mut void](view), data) }
+        let text = unsafe { *view }
+        if text.len != length { return Err(Kbm3Error.InvalidName) }
+        unsafe { keel_str_value_evacuate(builtin.ptr_cast[*mut void](out), builtin.ptr_cast[*const void](view)) }
         return Ok(unsafe { *out })
     }
 

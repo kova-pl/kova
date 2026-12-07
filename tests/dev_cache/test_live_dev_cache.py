@@ -71,7 +71,7 @@ class LiveDevCache(unittest.TestCase):
         frame, = (self.work / "frontend" / "frontend-v1" / "kir").glob("*/*.kir")
         before = frame.read_bytes()
         self.assertEqual(int.from_bytes(before[8:16], "little"), 2)
-        self.assertEqual(int.from_bytes(before[16:24], "little"), len(before) - 24)
+        self.assertEqual(int.from_bytes(before[16:24], "little"), len(before) - 25)
         warm = self.invoke(*cmd, **env)
         self.assertIn("verified cached comptime frame", warm.stderr)
         self.assertIn("whole-program frontend cache hit", warm.stderr)
