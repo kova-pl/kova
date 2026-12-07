@@ -1957,9 +1957,19 @@ exec "$KEEL_OBSD_TEST_BINARY" "$@"
     endif()
     keel_add_migrated_l3_test(obsd_mtls "${_keel_obsd_test_daemon}"
         --keelc "${_keel_public_exe}" --stub-library "$<TARGET_FILE:keel_rt_obs_stub>")
+    # The mTLS fixture compiles a C client against the two observation archives.
+    # Append the host runtime after those archives for Kova atomics and traps.
+    set(_keel_obsd_test_cc "${CMAKE_CURRENT_BINARY_DIR}/obsd-mtls/cc-with-runtime")
+    file(GENERATE OUTPUT "${_keel_obsd_test_cc}" CONTENT [=[#!/bin/sh
+exec "$KEEL_OBSD_TEST_CC" "$@" "$KEEL_OBSD_TEST_RT"
+]=] FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE)
+    set_property(TEST keelc_obsd_mtls_tests APPEND PROPERTY ENVIRONMENT
+        "CC=\"${_keel_obsd_test_cc}\"" "KEEL_OBSD_TEST_CC=${CMAKE_C_COMPILER}"
+        "KEEL_OBSD_TEST_RT=$<TARGET_FILE:keel_rt>")
     if(APPLE)
-        set_tests_properties(keelc_obsd_mtls_tests PROPERTIES ENVIRONMENT
-            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>;KEEL_OBSD_TEST_BINARY=${KEEL_OBSD_EXECUTABLE}")
+        set_property(TEST keelc_obsd_mtls_tests APPEND PROPERTY ENVIRONMENT
+            "KEEL_OBSD_TEST_APPEND_LIMIT=$<TARGET_FILE:keel_obsd_test_append_limit>"
+            "KEEL_OBSD_TEST_BINARY=${KEEL_OBSD_EXECUTABLE}")
     endif()
 endif()
 
