@@ -1,0 +1,140 @@
+//! W3: Production CAS 5-category quota and lease-safe sliding GC tests.
+
+package dev_cache
+
+import cas_gc_quota
+import cas_singleflight
+import std.collections.{Vec}
+
+fn make_entry(
+    object_id: i64,
+    action_hi: i64,
+    action_lo: i64,
+    bytes: i64,
+    access: i64,
+    category: i64,
+    pin: i64
+) -> CasQuotaEntry {
+    return CasQuotaEntry {
+        object_id: object_id,
+        action_key_hi: action_hi,
+        action_key_lo: action_lo,
+        category_bit: category,
+        logical_bytes: bytes,
+        physical_bytes: bytes,
+        dedup_group: 0,
+        last_access_epoch: access,
+        recompute_cost_ms: object_id,
+        active_lease_readers: 0,
+        pin_reason: pin,
+        retired: false,
+    }
+}
+
+@test("w3_sliding_gc_evicts_oldest_unleased_and_preserves_active_worktree")
+fn w3_sliding_gc_evicts_oldest_unleased_and_preserves_active_worktree() {
+    let entries = Vec[CasQuotaEntry].new()
+    defer entries.destroy()
+    entries.push(make_entry(1, 101, 201, 100, 10, CAS_CAT_SCRATCH, CAS_PIN_NONE))
+    entries.push(make_entry(2, 102, 202, 100, 20, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    entries.push(make_entry(3, 103, 203, 100, 30, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_ACTIVE_WORKTREE_LEASE))
+    entries.push(make_entry(4, 104, 204, 100, 40, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE))
+    entries.push(make_entry(5, 105, 205, 100, 50, CAS_CAT_INDEX_JOURNAL, CAS_PIN_NONE))
+    let leases = Vec[CasWorktreeLease].new()
+    defer leases.destroy()
+    leases.push(CasWorktreeLease {
+        lease_id: 9001, action_key_hi: 104, action_key_lo: 204, deadline_epoch_ms: 0,
+    })
+    leases.push(CasWorktreeLease {
+        lease_id: 9002, action_key_hi: 999, action_key_lo: 999, deadline_epoch_ms: 100,
+    })
+
+    let plan = cas_sliding_gc(entries, leases, 250, 100, true)
+    assert_eq(plan.status, CAS_GC_DRY_RUN)
+    assert_eq(plan.bytes_before, 500)
+    assert_eq(plan.bytes_after, 200)
+    assert_eq(plan.evicted_count, 3)
+    assert_eq(plan.active_lease_count, 1)
+    assert_eq(plan.protected_entries, 2)
+
+    let live = cas_sliding_gc(entries, leases, 250, 100, false)
+    assert_eq(live.status, CAS_GC_OK)
+    assert_msg(!entries.index_get(2).retired, "pinned active worktree survives")
+    assert_msg(!entries.index_get(3).retired, "action-key lease root survives")
+    assert_msg(entries.index_get(0).retired, "oldest scratch evicts first")
+    assert_msg(entries.index_get(1).retired, "next oldest evicts")
+    assert_msg(entries.index_get(4).retired, "third unpinned entry evicts")
+}
+
+@test("w3_sliding_gc_reports_active_lease_floor_when_budget_is_impossible")
+fn w3_sliding_gc_reports_active_lease_floor_when_budget_is_impossible() {
+    let entries = Vec[CasQuotaEntry].new()
+    defer entries.destroy()
+    entries.push(make_entry(1, 11, 21, 100, 1, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_ACTIVE_WORKTREE_LEASE))
+    entries.push(make_entry(2, 12, 22, 100, 2, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_VISIBLE_AC_ROOT))
+    let leases = Vec[CasWorktreeLease].new()
+    defer leases.destroy()
+    let result = cas_sliding_gc(entries, leases, 50, 10, false)
+    assert_eq(result.status, CAS_GC_BUDGET_EXCEEDED_ACTIVE_LEASES)
+    assert_eq(result.evicted_count, 0)
+    assert_eq(result.protected_entries, 2)
+    assert_eq(result.bytes_after, 200)
+}
+
+@test("w3_quota_audit_dedups_inode_links_and_reports_all_categories")
+fn w3_quota_audit_dedups_inode_links_and_reports_all_categories() {
+    let entries = Vec[CasQuotaEntry].new()
+    defer entries.destroy()
+    let base = make_entry(1, 1, 1, 100, 1, CAS_CAT_SHARED_PERSISTENT, CAS_PIN_NONE)
+    entries.push(CasQuotaEntry {
+        object_id: base.object_id, action_key_hi: base.action_key_hi, action_key_lo: base.action_key_lo,
+        category_bit: base.category_bit, logical_bytes: base.logical_bytes, physical_bytes: base.physical_bytes,
+        dedup_group: 77, last_access_epoch: 1, recompute_cost_ms: 1,
+        active_lease_readers: 0, pin_reason: CAS_PIN_NONE, retired: false,
+    })
+    let linked = make_entry(2, 2, 2, 100, 2, CAS_CAT_INDEX_JOURNAL, CAS_PIN_ACTIVE_WORKTREE_LEASE)
+    entries.push(CasQuotaEntry {
+        object_id: linked.object_id, action_key_hi: linked.action_key_hi, action_key_lo: linked.action_key_lo,
+        category_bit: linked.category_bit, logical_bytes: linked.logical_bytes, physical_bytes: linked.physical_bytes,
+        dedup_group: 77, last_access_epoch: 2, recompute_cost_ms: 2,
+        active_lease_readers: 0, pin_reason: linked.pin_reason, retired: false,
+    })
+    entries.push(make_entry(3, 3, 3, 40, 3, CAS_CAT_SCRATCH, CAS_PIN_NONE))
+    entries.push(make_entry(4, 4, 4, 20, 4, CAS_CAT_PREFETCH_UNPACK, CAS_PIN_NONE))
+    entries.push(make_entry(5, 5, 5, 30, 5, CAS_CAT_RUNTIME_OLD_CODE, CAS_PIN_NONE))
+    entries.push(make_entry(6, 6, 6, 10, 6, CAS_CAT_TOOLCHAIN_PIN, CAS_PIN_TOOLCHAIN_RELEASE))
+    let leases = Vec[CasWorktreeLease].new()
+    defer leases.destroy()
+    leases.push(CasWorktreeLease { lease_id: 8, action_key_hi: 2, action_key_lo: 2, deadline_epoch_ms: 0 })
+    let audit = cas_audit_quota(entries, leases, 10, 150, 1000000, 0)
+    defer cas_quota_audit_destroy(audit)
+    assert_eq(audit.logical_total_bytes, 300)
+    assert_eq(audit.physical_dedup_bytes, 200)
+    assert_eq(audit.unreclaimable_pinned_bytes, 10)
+    assert_eq(audit.scratch_peak_bytes, 40)
+    assert_eq(audit.toolchain_pinned_bytes, 10)
+    assert_eq(audit.active_lease_count, 1)
+    assert_msg(audit.prefetch_halted, "soft budget halts prefetch")
+    assert_eq(audit.categories.len(), 6)
+}
+
+@test("w3_crashed_lease_recovery_and_singleflight_roots")
+fn w3_crashed_lease_recovery_and_singleflight_roots() {
+    assert_eq(cas_lease_recovery_action(false, 1, 1, 5000, 100), CAS_LEASE_RECOVER)
+    assert_eq(cas_lease_recovery_action(true, 1, 1, 5000, 100), CAS_LEASE_ACTIVE)
+    assert_eq(cas_lease_recovery_action(true, 1, 1, 5000, 5000), CAS_LEASE_RECOVER)
+    assert_eq(cas_lease_recovery_action(true, 2, 1, 5000, 100), CAS_LEASE_RECOVER)
+
+    let table = Vec[SingleflightSlot].new()
+    defer table.destroy()
+    let claimed = cas_singleflight_acquire(table, 11, 22, 2001, 1, 100, 5000, true, false)
+    assert_eq(claimed.role, SF_ROLE_LEADER_CLAIMED)
+    let followers = cas_singleflight_acquire(table, 11, 22, 2002, 1, 100, 5000, true, false)
+    assert_eq(followers.role, SF_ROLE_FOLLOWER_WAIT)
+    let roots = cas_lease_roots_from_singleflight(table, 200)
+    defer roots.destroy()
+    assert_eq(roots.len(), 1)
+    assert_eq(roots.index_get(0).action_key_hi, 11)
+    assert_eq(roots.index_get(0).action_key_lo, 22)
+    assert_eq(roots.index_get(0).lease_id, 2001)
+}
