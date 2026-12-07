@@ -741,14 +741,14 @@ def command_keys(args: argparse.Namespace) -> int:
     try:
         result = compute_keys(args.root, args.os_name, args.arch, args.build_type)
         outputs = result
+        if args.github_output:
+            emit_outputs(outputs, True)
+            return 0
         if args.json:
             print(json.dumps(outputs, sort_keys=True, indent=2))
             return 0
-        if args.github_output:
-            emit_outputs(outputs, True)
-        else:
-            for key, value in outputs.items():
-                print(f"{key}={value}")
+        for key, value in outputs.items():
+            print(f"{key}={value}")
         return 0
     except (OSError, CacheError) as error:
         print(f"ci_cache_helper: {error}", file=sys.stderr)
