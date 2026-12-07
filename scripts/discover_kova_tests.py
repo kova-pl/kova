@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Discover and run pure-Kova ``.keel`` test suites without CTest registration."""
+"""Discover and run Kova ``.keel`` test suites without CTest registration."""
 
 from __future__ import annotations
 
@@ -118,12 +118,18 @@ def run_suite(
     source: Path | None = None,
 ) -> dict:
     started = time.monotonic()
-    command = [str(compiler), "test", str(source or suite.relative_to(root))]
+    relative = suite.relative_to(root)
+    command = [str(compiler), "test", str(source or relative)]
+    env = {**os.environ, "KEELC": str(compiler)}
+    if relative.as_posix() == "tests/std_units/signal/signal_test.keel":
+        # The signal harness compiles and links the native process fixture.
+        command = ["bash", str(suite.with_name("run_tests.sh"))]
+        env["KEELC_BIN"] = str(compiler)
     try:
         result = subprocess.run(
             command,
             cwd=root,
-            env={**os.environ, "KEELC": str(compiler)},
+            env=env,
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

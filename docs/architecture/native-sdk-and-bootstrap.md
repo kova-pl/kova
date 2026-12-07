@@ -135,7 +135,7 @@ CI sequence:
 The runtime cache must never depend on a compiler cache key and vice versa.
 Changing only `src/runtime/` must not rebuild Stage 1 or the bridge.
 
-## Pure-Kova test discovery
+## Kova test discovery
 
 `scripts/discover_kova_tests.py` supplements hand-maintained `add_test()`
 entries for pure-Kova suites. It discovers `.keel` files that contain a `@test`
@@ -157,6 +157,7 @@ python3 scripts/discover_kova_tests.py --filter 'tests/std_*/*.keel' --json
 invoke `kova test` or `keelc test` per suite, run up to `--parallel` suites at
 once, preserve deterministic report order, and print a clean pass/fail and
 timing summary. Nested tests can use `KEELC` to invoke the selected compiler.
+The signal suite uses its existing Bash harness to link the C fixture.
 `--json` is suitable for CI artifact collection.
 
 ## Disjoint implementation
