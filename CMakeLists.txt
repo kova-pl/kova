@@ -1036,6 +1036,10 @@ endif()
 # even on incremental builds. Stage-2/3 and user programs find it beside keel_rt.
 # A cached Stage-1/runtime supplies only the upstream inputs to the same DAG.
 file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel")
+# Removing an imported file must invalidate objects even after its dependency disappears.
+set(_kova_rt_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/kova_rt_sources.txt")
+list(JOIN _kova_rt_sources "\n" _kova_rt_source_list)
+file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_source_list@\n" @ONLY)
 file(GLOB _kova_rt_subsystem_roots CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rt/*/c_abi_exports.keel")
 set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/rt")
 set(_kova_rt_target_args)
@@ -1058,7 +1062,7 @@ foreach(piece IN ITEMS "${_kova_rt_root}/c_abi_exports.keel" ${_kova_rt_subsyste
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
         COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
                 --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}"
-        DEPENDS "${_keel_stage1_exe}" ${_kova_rt_sources}
+        DEPENDS "${_keel_stage1_exe}" ${_kova_rt_sources} "${_kova_rt_source_manifest}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         COMMENT "Compiling Kova runtime object ${piece_name}"
         VERBATIM)
