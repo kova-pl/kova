@@ -1,0 +1,298 @@
+//! Frozen C2-04 standard-library index. The 64-byte STDKBM3 header binds an
+//! ABI epoch, target triple, and payload checksum to an open-addressed table.
+//! A lookup returns a span into the mapped string pool.
+
+package stage1.opt.std_kbm3_bundle
+
+import stage1.opt.kbm3_layout.{
+    FrozenImage, ImageReadMode, Kbm3Error, MAX_IMAGE_BYTES, image_align8, image_buffer,
+    image_contains_nul, image_put32, image_put64, image_put_text, kbm3_text_less,
+}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.text.{byte_at}
+
+const STD_KBM3_MAGIC: u64 = 0x00334d424b445453
+const STD_KBM3_HEADER: i64 = 64
+const STD_KBM3_SLOT: i64 = 24
+const STD_KBM3_HASH_FACTOR: u64 = 0x94d049bb133111eb
+
+pub enum StdKbm3Error {
+    Image(Kbm3Error),
+    BadMagic,
+    AbiMismatch,
+    TargetMismatch,
+    ChecksumMismatch,
+    CorruptIndex,
+}
+
+pub struct StdKbm3Export {
+    pub qualified_name: String,
+    pub signature: String,
+}
+
+// A range relative to the bundle that returned it.
+pub struct StdKbm3Signature {
+    offset: i64,
+    length: i64,
+}
+
+impl StdKbm3Signature {
+    pub fn len(self) -> i64 { return self.length }
+}
+
+struct StdKbm3Index {
+    modules: i64,
+    symbols: i64,
+    capacity: i64,
+    strings: i64,
+    string_bytes: i64,
+}
+
+@unique
+pub struct StdKbm3Bundle {
+    image: FrozenImage,
+    index: StdKbm3Index,
+}
+
+impl StdKbm3Bundle {
+    pub fn mount(path: String, abi_epoch: u64, target: String) -> Result[StdKbm3Bundle, StdKbm3Error] {
+        let image = FrozenImage.open(path, ImageReadMode.Mapped) catch error { return Err(StdKbm3Error.Image(error)) }
+        let mut bundle = StdKbm3Bundle {
+            image: move image,
+            index: StdKbm3Index { modules: 0, symbols: 0, capacity: 0, strings: 0, string_bytes: 0 },
+        }
+        let index = bundle.validate(abi_epoch, target) catch error { bundle.close(); return Err(error) }
+        bundle.set_index(index)
+        return Ok(move bundle)
+    }
+
+    fn set_index(mut self, index: StdKbm3Index) { self.index = index }
+
+    pub fn close(move self) { self.image.close() }
+
+    pub fn module_count(self) -> i64 { return self.index.modules }
+    pub fn symbol_count(self) -> i64 { return self.index.symbols }
+
+    pub fn lookup(self, qualified_name: String) -> Option[StdKbm3Signature] {
+        let hash = std_kbm3_hash(qualified_name)
+        let mask = self.index.capacity - 1
+        let mut slot = std_kbm3_home(hash, mask)
+        let mut probes = 0
+        while probes < self.index.capacity {
+            let pos = STD_KBM3_HEADER + slot * STD_KBM3_SLOT
+            let stored = self.image.u64_at(pos)
+            if stored == 0 { return None }
+            if stored == hash && builtin.to[i64](self.image.u32_at(pos + 12)) == qualified_name.len {
+                let name = builtin.to[i64](self.image.u32_at(pos + 8))
+                if self.image.matches(self.index.strings + name, qualified_name) {
+                    return Some(StdKbm3Signature {
+                        offset: builtin.to[i64](self.image.u32_at(pos + 16)),
+                        length: builtin.to[i64](self.image.u32_at(pos + 20)),
+                    })
+                }
+            }
+            slot = (slot + 1) & mask
+            probes += 1
+        }
+        return None
+    }
+
+    pub fn signature_byte(self, signature: StdKbm3Signature, index: i64) -> Option[u8] {
+        if index < 0 || index >= signature.length || !self.valid_signature(signature) { return None }
+        return Some(self.image.byte(self.index.strings + signature.offset + index))
+    }
+
+    pub fn signature_matches(self, signature: StdKbm3Signature, expected: String) -> bool {
+        return expected.len == signature.length && self.valid_signature(signature) &&
+            self.image.matches(self.index.strings + signature.offset, expected)
+    }
+
+    fn valid_signature(self, signature: StdKbm3Signature) -> bool {
+        return std_kbm3_pool_span(self.index.string_bytes, signature.offset, signature.length)
+    }
+
+    fn validate(self, abi_epoch: u64, target: String) -> Result[StdKbm3Index, StdKbm3Error] {
+        let size = self.image.len()
+        if size < STD_KBM3_HEADER { return Err(StdKbm3Error.Image(Kbm3Error.Truncated)) }
+        if self.image.u64_at(0) != STD_KBM3_MAGIC { return Err(StdKbm3Error.BadMagic) }
+        if self.image.u64_at(8) != abi_epoch { return Err(StdKbm3Error.AbiMismatch) }
+        if self.image.u64_at(16) != std_kbm3_hash(target) { return Err(StdKbm3Error.TargetMismatch) }
+
+        let modules = builtin.to[i64](self.image.u32_at(36))
+        let symbols = builtin.to[i64](self.image.u32_at(40))
+        let capacity = builtin.to[i64](self.image.u32_at(44))
+        let table = builtin.to[i64](self.image.u32_at(48))
+        let strings = builtin.to[i64](self.image.u32_at(52))
+        let string_bytes = builtin.to[i64](self.image.u32_at(56))
+        if builtin.to[i64](self.image.u32_at(32)) != size || self.image.u32_at(60) != 0 ||
+            capacity < 16 || (capacity & (capacity - 1)) != 0 || symbols > capacity / 2 ||
+            table != STD_KBM3_HEADER || strings != table + capacity * STD_KBM3_SLOT ||
+            string_bytes <= 0 || image_align8(strings + string_bytes) != size {
+            return Err(StdKbm3Error.CorruptIndex)
+        }
+        if self.image.byte(strings) != 0 || self.image.byte(strings + string_bytes - 1) != 0 {
+            return Err(StdKbm3Error.CorruptIndex)
+        }
+
+        let mut hash = std_kbm3_hash_start(size - STD_KBM3_HEADER)
+        let mut i = STD_KBM3_HEADER
+        while i < size {
+            hash = std_kbm3_hash_byte(hash, self.image.byte(i))
+            i += 1
+        }
+        if std_kbm3_hash_end(hash) != self.image.u64_at(24) { return Err(StdKbm3Error.ChecksumMismatch) }
+
+        // Scan from an empty slot so a wrapped cluster is checked as one run.
+        // A slot whose home lies outside its cluster is unreachable by lookup.
+        let mask = capacity - 1
+        let mut empty = 0
+        while empty < capacity && self.image.u64_at(table + empty * STD_KBM3_SLOT) != 0 { empty += 1 }
+        if empty == capacity { return Err(StdKbm3Error.CorruptIndex) }
+        let mut occupied = 0
+        let mut run = 0
+        i = 1
+        while i < capacity {
+            let slot = (empty + i) & mask
+            let pos = table + slot * STD_KBM3_SLOT
+            let key = self.image.u64_at(pos)
+            if key == 0 {
+                run = 0
+            } else {
+                let name = builtin.to[i64](self.image.u32_at(pos + 8))
+                let name_len = builtin.to[i64](self.image.u32_at(pos + 12))
+                let signature = builtin.to[i64](self.image.u32_at(pos + 16))
+                let signature_len = builtin.to[i64](self.image.u32_at(pos + 20))
+                if ((slot - std_kbm3_home(key, mask)) & mask) > run ||
+                    name == 0 || name_len == 0 || !std_kbm3_pool_span(string_bytes, name, name_len) ||
+                    !std_kbm3_pool_span(string_bytes, signature, signature_len) {
+                    return Err(StdKbm3Error.CorruptIndex)
+                }
+                if self.image.byte(strings + name + name_len) != 0 ||
+                    self.image.byte(strings + signature + signature_len) != 0 {
+                    return Err(StdKbm3Error.CorruptIndex)
+                }
+                occupied += 1
+                run += 1
+            }
+            i += 1
+        }
+        if occupied != symbols { return Err(StdKbm3Error.CorruptIndex) }
+        return Ok(StdKbm3Index { modules: modules, symbols: symbols, capacity: capacity, strings: strings, string_bytes: string_bytes })
+    }
+}
+
+fn std_kbm3_pool_span(size: i64, offset: i64, length: i64) -> bool {
+    return offset >= 0 && offset < size && length >= 0 && length < size - offset
+}
+
+fn std_kbm3_home(hash: u64, mask: i64) -> i64 {
+    return builtin.lossy_to[i64](hash & builtin.lossy_to[u64](mask))
+}
+
+fn std_kbm3_hash_start(length: i64) -> u64 {
+    return 0x517cc1b727220a95 ^ builtin.lossy_to[u64](length).wrapping_mul(0x9e3779b97f4a7c15)
+}
+
+fn std_kbm3_hash_byte(hash: u64, byte: u8) -> u64 {
+    return (hash ^ builtin.to[u64](byte)).wrapping_mul(STD_KBM3_HASH_FACTOR)
+}
+
+fn std_kbm3_hash_end(hash: u64) -> u64 {
+    let mixed = hash ^ (hash >> 31)
+    return if mixed == 0 { 1 } else { mixed }
+}
+
+pub fn std_kbm3_hash(text: String) -> u64 {
+    let mut hash = std_kbm3_hash_start(text.len)
+    let mut i = 0
+    while i < text.len {
+        hash = std_kbm3_hash_byte(hash, builtin.lossy_to[u8](byte_at(text, i)))
+        i += 1
+    }
+    return std_kbm3_hash_end(hash)
+}
+
+fn std_kbm3_export_less(left: StdKbm3Export, right: StdKbm3Export) -> bool {
+    return kbm3_text_less(left.qualified_name, right.qualified_name)
+}
+
+// Offline SDK packer. Publish its output by atomic replacement of std.kbm3.
+pub fn encode_std_kbm3(abi_epoch: u64, target: String, module_count: u32,
+    exports: Vec[StdKbm3Export]) -> Result[ByteBuffer, Kbm3Error] {
+    let count = exports.len()
+    if count > (MAX_IMAGE_BYTES - STD_KBM3_HEADER) / (STD_KBM3_SLOT * 2) {
+        return Err(Kbm3Error.TooLarge)
+    }
+    let mut capacity = 16
+    while capacity < count * 2 { capacity *= 2 }
+    let strings = STD_KBM3_HEADER + capacity * STD_KBM3_SLOT
+    if strings >= MAX_IMAGE_BYTES { return Err(Kbm3Error.TooLarge) }
+    let Some(sorted) = exports.try_clone_owned() else { return Err(Kbm3Error.OutOfMemory) }
+    defer sorted.destroy()
+    sorted.sort_by(std_kbm3_export_less)
+
+    let mut total = strings + 1
+    let mut i = 0
+    while i < count {
+        let entry = sorted.index_get(i)
+        if entry.qualified_name.len == 0 || image_contains_nul(entry.qualified_name) || image_contains_nul(entry.signature) {
+            return Err(Kbm3Error.InvalidName)
+        }
+        if i > 0 && sorted.index_get(i - 1).qualified_name == entry.qualified_name { return Err(Kbm3Error.DuplicateName) }
+        if entry.qualified_name.len >= MAX_IMAGE_BYTES - total { return Err(Kbm3Error.TooLarge) }
+        total += entry.qualified_name.len + 1
+        if entry.signature.len != 0 {
+            if entry.signature.len >= MAX_IMAGE_BYTES - total { return Err(Kbm3Error.TooLarge) }
+            total += entry.signature.len + 1
+        }
+        i += 1
+    }
+
+    let size = image_align8(total)
+    let buffer = try image_buffer(size)
+    let base = builtin.lossy_to[i64](builtin.addr(buffer.as_mut_ptr()))
+    let mask = capacity - 1
+    let mut cursor = strings + 1
+    i = 0
+    while i < count {
+        let entry = sorted.index_get(i)
+        let hash = std_kbm3_hash(entry.qualified_name)
+        let mut slot = std_kbm3_home(hash, mask)
+        while unsafe { ptr_load[u64](base + STD_KBM3_HEADER + slot * STD_KBM3_SLOT, 0) } != 0 {
+            slot = (slot + 1) & mask
+        }
+        let pos = STD_KBM3_HEADER + slot * STD_KBM3_SLOT
+        image_put64(buffer, pos, hash)
+        image_put32(buffer, pos + 8, cursor - strings)
+        image_put32(buffer, pos + 12, entry.qualified_name.len)
+        image_put_text(buffer, cursor, entry.qualified_name)
+        cursor += entry.qualified_name.len + 1
+        if entry.signature.len != 0 {
+            image_put32(buffer, pos + 16, cursor - strings)
+            image_put32(buffer, pos + 20, entry.signature.len)
+            image_put_text(buffer, cursor, entry.signature)
+            cursor += entry.signature.len + 1
+        }
+        i += 1
+    }
+
+    let mut payload = std_kbm3_hash_start(size - STD_KBM3_HEADER)
+    i = STD_KBM3_HEADER
+    while i < size {
+        payload = std_kbm3_hash_byte(payload, unsafe { ptr_load[u8](base, i) })
+        i += 1
+    }
+    image_put64(buffer, 0, STD_KBM3_MAGIC)
+    image_put64(buffer, 8, abi_epoch)
+    image_put64(buffer, 16, std_kbm3_hash(target))
+    image_put64(buffer, 24, std_kbm3_hash_end(payload))
+    image_put32(buffer, 32, size)
+    image_put32(buffer, 36, builtin.to[i64](module_count))
+    image_put32(buffer, 40, count)
+    image_put32(buffer, 44, capacity)
+    image_put32(buffer, 48, STD_KBM3_HEADER)
+    image_put32(buffer, 52, strings)
+    image_put32(buffer, 56, total - strings)
+    return Ok(buffer)
+}

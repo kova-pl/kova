@@ -1,0 +1,96 @@
+package compiler_opt_std_bundle_tests
+
+import stage1.opt.kbm3_layout.{Kbm3Error, image_put32}
+import stage1.opt.std_kbm3_bundle.{
+    StdKbm3Bundle, StdKbm3Error, StdKbm3Export, encode_std_kbm3, std_kbm3_hash,
+}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.crypto.{sha256_hex_bytes_buf}
+import std.fs.{OsFs}
+
+const SDK_TEST_TARGET: String = "aarch64-apple-darwin"
+
+fn sdk_test_image() -> Result[ByteBuffer, Kbm3Error] {
+    let exports = Vec[StdKbm3Export].new()
+    defer exports.destroy()
+    exports.push(StdKbm3Export { qualified_name: "std.math.fn6", signature: "fn(i64)->i64" })
+    exports.push(StdKbm3Export { qualified_name: "std.math.fn15", signature: "fn(f64)->f64" })
+    exports.push(StdKbm3Export { qualified_name: "std.bytes.Bytes", signature: "" })
+    return encode_std_kbm3(7, SDK_TEST_TARGET, 2, exports)
+}
+
+fn sdk_test_reject(path: String, epoch: u64, target: String, expected: StdKbm3Error) {
+    let bundle = StdKbm3Bundle.mount(path, epoch, target) catch error {
+        assert_eq(error, expected)
+        return
+    }
+    bundle.close()
+    assert_msg(false, "mounted incompatible or corrupt std.kbm3")
+}
+
+@test("frozen std.kbm3 lookup probes through collisions and compares names")
+fn sdk_test_lookup() {
+    let image = sdk_test_image() catch { assert_msg(false, "encode frozen SDK"); return }
+    defer image.destroy()
+    assert_eq(sha256_hex_bytes_buf(image), "5dd80f104ced7a239b915dc85ebf6d8ae1945c9acdfeb0af704b09637030c818")
+    assert_eq(std_kbm3_hash(SDK_TEST_TARGET), 0xccfa34d03cb672ca)
+    assert_eq(std_kbm3_hash("std.math.fn6") & 15, 15)
+    assert_eq(std_kbm3_hash("std.math.fn15") & 15, 15)
+
+    let fs = OsFs.open(".") catch { assert_msg(false, "open test root"); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert_msg(false, "create test directory"); return }
+    defer { fs.remove(dir) catch {} }
+    let path = dir + "/std.kbm3"
+    defer { fs.remove(path) catch {} }
+    fs.write_bytes_atomic(path, image) catch { assert_msg(false, "publish frozen SDK"); return }
+
+    let bundle = StdKbm3Bundle.mount(path, 7, SDK_TEST_TARGET) catch { assert_msg(false, "mount frozen SDK"); return }
+    defer bundle.close()
+    assert_eq(bundle.module_count(), 2)
+    assert_eq(bundle.symbol_count(), 3)
+    let Some(integer) = bundle.lookup("std.math.fn6") else { assert_msg(false, "lookup integer signature"); return }
+    let Some(floating) = bundle.lookup("std.math.fn15") else { assert_msg(false, "lookup floating signature"); return }
+    let Some(no_signature) = bundle.lookup("std.bytes.Bytes") else { assert_msg(false, "lookup type name"); return }
+    assert_msg(bundle.signature_matches(integer, "fn(i64)->i64"), "integer signature")
+    assert_msg(bundle.signature_matches(floating, "fn(f64)->f64"), "floating signature")
+    assert_msg(bundle.signature_matches(no_signature, ""), "empty signature")
+    assert_eq(bundle.signature_byte(integer, 3) ?? 0, 105)
+    if let Some(_) = bundle.signature_byte(integer, integer.len()) {
+        assert_msg(false, "signature reads stop at the span boundary")
+    }
+    if let Some(_) = bundle.lookup("std.math.fn26") {
+        assert_msg(false, "missing name with the same home slot")
+    }
+}
+
+@test("frozen std.kbm3 rejects ABI, target, checksum and structural mismatches")
+fn sdk_test_guards() {
+    let image = sdk_test_image() catch { assert_msg(false, "encode frozen SDK"); return }
+    defer image.destroy()
+    let fs = OsFs.open(".") catch { assert_msg(false, "open test root"); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert_msg(false, "create test directory"); return }
+    defer { fs.remove(dir) catch {} }
+    let path = dir + "/std.kbm3"
+    defer { fs.remove(path) catch {} }
+    fs.write_bytes_atomic(path, image) catch { assert_msg(false, "publish frozen SDK"); return }
+
+    sdk_test_reject(path, 8, SDK_TEST_TARGET, StdKbm3Error.AbiMismatch)
+    sdk_test_reject(path, 7, "x86_64-unknown-linux-gnu", StdKbm3Error.TargetMismatch)
+    image_put32(image, 48, 65)
+    fs.write_bytes_atomic(path, image) catch { assert_msg(false, "publish misaligned SDK"); return }
+    sdk_test_reject(path, 7, SDK_TEST_TARGET, StdKbm3Error.CorruptIndex)
+    image_put32(image, 48, 64)
+
+    // Symbol count is outside the payload checksum and must be checked separately.
+    image_put32(image, 40, 2)
+    fs.write_bytes_atomic(path, image) catch { assert_msg(false, "publish wrong symbol count"); return }
+    sdk_test_reject(path, 7, SDK_TEST_TARGET, StdKbm3Error.CorruptIndex)
+    image_put32(image, 40, 3)
+
+    image.set(449, 0) catch { assert_msg(false, "damage the pool"); return }
+    fs.write_bytes_atomic(path, image) catch { assert_msg(false, "publish damaged SDK"); return }
+    sdk_test_reject(path, 7, SDK_TEST_TARGET, StdKbm3Error.ChecksumMismatch)
+}
