@@ -57,6 +57,9 @@ _Static_assert(KEEL_CRASH_PACKET_WIRE_SIZE == sizeof(keel_crash_packet_t) + 4,
                "crash packet wire layout");
 _Static_assert(KEEL_CRASH_PACKET_V2_WIRE_SIZE == sizeof(keel_crash_packet_v2_t) + 4,
                "crash packet v2 wire layout");
+_Static_assert(sizeof(keel_debug_image_record_t) == 32 + KEEL_DEBUG_IMAGE_NAME_SIZE +
+               KEEL_DEBUG_IMAGE_BUILD_ID_SIZE, "crash image wire stride");
+_Static_assert(sizeof(keel_crash_frame_v2_t) == 24, "crash frame wire stride");
 
 void keel_sim_chaos_trace(keel_sim_chaos_t* chaos, uint64_t event, uint64_t subject, uint64_t detail) {
     const uint64_t fields[] = {event, subject, detail};
@@ -206,10 +209,13 @@ static bool copy_image_record(keel_debug_image_record_t* out, const image_slot_t
     return false;
 }
 
+static uint32_t published_image_count(void) {
+    const uint32_t count = atomic_load_explicit(&image_published, memory_order_acquire);
+    return count < KEEL_CRASH_MAX_IMAGES ? count : KEEL_CRASH_MAX_IMAGES;
+}
+
 static uint32_t find_image(const char* name, uint64_t base_addr) {
-    if (!name) return 0;
-    uint32_t count = atomic_load_explicit(&image_published, memory_order_acquire);
-    if (count > KEEL_CRASH_MAX_IMAGES) count = KEEL_CRASH_MAX_IMAGES;
+    const uint32_t count = published_image_count();
     for (uint32_t index = 0; index < count; ++index) {
         keel_debug_image_record_t record;
         if (!copy_image_record(&record, &image_slots[index])) continue;
@@ -425,10 +431,8 @@ static void ensure_images_discovered(void) {
 #endif
 }
 
-size_t keel_debug_snapshot_images(keel_debug_image_record_t* out, size_t capacity) {
-    ensure_images_discovered();
-    const uint32_t published = atomic_load_explicit(&image_published, memory_order_acquire);
-    const uint32_t available = published > KEEL_CRASH_MAX_IMAGES ? KEEL_CRASH_MAX_IMAGES : published;
+static size_t snapshot_published_images(keel_debug_image_record_t* out, size_t capacity) {
+    const uint32_t available = published_image_count();
     if (!out) return available;
     const size_t limit = capacity < available ? capacity : available;
     size_t copied = 0;
@@ -439,6 +443,11 @@ size_t keel_debug_snapshot_images(keel_debug_image_record_t* out, size_t capacit
         ++copied;
     }
     return copied;
+}
+
+size_t keel_debug_snapshot_images(keel_debug_image_record_t* out, size_t capacity) {
+    ensure_images_discovered();
+    return snapshot_published_images(out, capacity);
 }
 
 #if (defined(__GNUC__) || defined(__clang__)) && !defined(_WIN32)
@@ -468,8 +477,7 @@ static uint64_t executable_base(void) {
     /* The runtime can also be embedded in a dylib, where the executable's
      * header symbol is unavailable. Discovery publishes the main image in
      * normal context before either crash track can run. */
-    uint32_t count = atomic_load_explicit(&image_published, memory_order_acquire);
-    if (count > KEEL_CRASH_MAX_IMAGES) count = KEEL_CRASH_MAX_IMAGES;
+    const uint32_t count = published_image_count();
     for (uint32_t i = 0; i < count; ++i) {
         keel_debug_image_record_t image;
         if (copy_image_record(&image, &image_slots[i]) && (image.flags & KEEL_DEBUG_IMAGE_MAIN))
@@ -637,23 +645,13 @@ static void make_packet_v2(keel_crash_packet_v2_t* out, const keel_crash_packet_
     copy_text(out->kind, sizeof(out->kind), base->kind);
     copy_text(out->message, sizeof(out->message), base->message);
 
-    uint32_t published = atomic_load_explicit(&image_published, memory_order_acquire);
-    if (published > KEEL_CRASH_MAX_IMAGES) published = KEEL_CRASH_MAX_IMAGES;
-    uint32_t images = 0;
-    for (uint32_t index = 0; index < published; ++index) {
-        keel_debug_image_record_t record;
-        if (!copy_image_record(&record, &image_slots[index])) continue;
-        out->images[images++] = record;
-    }
-    out->image_count = images;
+    out->image_count = (uint32_t)snapshot_published_images(out->images, KEEL_CRASH_MAX_IMAGES);
 
     out->frame_count = base->frame_count;
     for (uint32_t frame = 0; frame < out->frame_count; ++frame) {
         const uint64_t pc = base->frames[frame];
         out->frames[frame].pc = pc;
-        out->frames[frame].image_id = 0;
-        out->frames[frame].rel_addr = 0;
-        for (uint32_t image = 0; image < images; ++image) {
+        for (uint32_t image = 0; image < out->image_count; ++image) {
             const keel_debug_image_record_t* record = &out->images[image];
             if (!record->size || pc < record->base_addr) continue;
             if (pc - record->base_addr >= record->size) continue;
@@ -692,6 +690,17 @@ static uint64_t read_le(const uint8_t** src, size_t bytes) {
     return value;
 }
 
+static bool valid_wire(const uint8_t* wire, size_t size, size_t expected) {
+    if (!wire || size != expected) return false;
+    const uint8_t* checksum = wire + size - 4;
+    return read_le(&checksum, 4) == keel_crc32(wire, size - 4);
+}
+
+static void write_wire_text(uint8_t** dest, const char* src, size_t size) {
+    copy_text((char*)*dest, size, src);
+    *dest += size;
+}
+
 bool keel_debug_packet_encode(const keel_crash_packet_t* packet, uint8_t* wire, size_t size) {
     if (!valid_packet(packet) || !wire || size < KEEL_CRASH_PACKET_WIRE_SIZE) return false;
     memset(wire, 0, KEEL_CRASH_PACKET_WIRE_SIZE);
@@ -704,22 +713,17 @@ bool keel_debug_packet_encode(const keel_crash_packet_t* packet, uint8_t* wire, 
     write_le(&cursor, packet->carrier_kind, 4);
     write_le(&cursor, packet->frame_count, 4);
     write_le(&cursor, packet->timestamp_ns, 8);
-    copy_text((char*)cursor, sizeof(packet->kind), packet->kind);
-    cursor += sizeof(packet->kind);
-    copy_text((char*)cursor, sizeof(packet->message), packet->message);
-    cursor += sizeof(packet->message);
-    for (size_t i = 0; i < KEEL_CRASH_MAX_FRAMES; ++i) {
-        write_le(&cursor, i < packet->frame_count ? packet->frames[i] : 0, 8);
-    }
+    write_wire_text(&cursor, packet->kind, sizeof(packet->kind));
+    write_wire_text(&cursor, packet->message, sizeof(packet->message));
+    for (size_t i = 0; i < packet->frame_count; ++i) write_le(&cursor, packet->frames[i], 8);
+    cursor += (KEEL_CRASH_MAX_FRAMES - packet->frame_count) * 8;
     write_le(&cursor, packet->module_base, 8);
     write_le(&cursor, keel_crc32(wire, (size_t)(cursor - wire)), 4);
     return true;
 }
 
 bool keel_debug_packet_decode(keel_crash_packet_t* out, const uint8_t* wire, size_t size) {
-    if (!out || !wire || size != KEEL_CRASH_PACKET_WIRE_SIZE) return false;
-    const uint8_t* check = wire + size - 4;
-    if (read_le(&check, 4) != keel_crc32(wire, size - 4)) return false;
+    if (!out || !valid_wire(wire, size, KEEL_CRASH_PACKET_WIRE_SIZE)) return false;
     const uint8_t* cursor = wire;
     keel_crash_packet_t packet = {0};
     packet.magic = (uint32_t)read_le(&cursor, 4);
@@ -735,10 +739,8 @@ bool keel_debug_packet_decode(keel_crash_packet_t* out, const uint8_t* wire, siz
     cursor += sizeof(packet.kind);
     copy_text(packet.message, sizeof(packet.message), (const char*)cursor);
     cursor += sizeof(packet.message);
-    for (size_t i = 0; i < KEEL_CRASH_MAX_FRAMES; ++i) {
-        uint64_t pc = read_le(&cursor, 8);
-        if (i < packet.frame_count) packet.frames[i] = pc;
-    }
+    for (size_t i = 0; i < packet.frame_count; ++i) packet.frames[i] = read_le(&cursor, 8);
+    cursor += (KEEL_CRASH_MAX_FRAMES - packet.frame_count) * 8;
     packet.module_base = read_le(&cursor, 8);
     *out = packet;
     return true;
@@ -752,10 +754,10 @@ static bool valid_packet_v2(const keel_crash_packet_v2_t* packet) {
            packet->image_count <= KEEL_CRASH_MAX_IMAGES;
 }
 
-static void copy_wire_text(char* dst, size_t size, const uint8_t* src) {
-    if (!size) return;
-    memcpy(dst, src, size);
+static void read_wire_text(const uint8_t** src, char* dst, size_t size) {
+    memcpy(dst, *src, size);
     dst[size - 1] = '\0';
+    *src += size;
 }
 
 static uint8_t* encode_v2_payload(const keel_crash_packet_v2_t* packet, uint8_t* wire,
@@ -769,33 +771,30 @@ static uint8_t* encode_v2_payload(const keel_crash_packet_v2_t* packet, uint8_t*
     write_le(&cursor, packet->carrier_kind, 4);
     write_le(&cursor, packet->frame_count, 4);
     write_le(&cursor, packet->timestamp_ns, 8);
-    copy_text((char*)cursor, sizeof(packet->kind), packet->kind);
-    cursor += sizeof(packet->kind);
-    copy_text((char*)cursor, sizeof(packet->message), packet->message);
-    cursor += sizeof(packet->message);
+    write_wire_text(&cursor, packet->kind, sizeof(packet->kind));
+    write_wire_text(&cursor, packet->message, sizeof(packet->message));
     write_le(&cursor, packet->image_count, 4);
     write_le(&cursor, packet->reserved, 4);
-    for (size_t index = 0; index < KEEL_CRASH_MAX_IMAGES; ++index) {
-        const keel_debug_image_record_t* image =
-            index < packet->image_count ? &packet->images[index] : NULL;
-        write_le(&cursor, image ? image->image_id : 0, 4);
-        write_le(&cursor, image ? image->flags : 0, 4);
-        write_le(&cursor, image ? image->base_addr : 0, 8);
-        write_le(&cursor, image ? image->size : 0, 8);
-        write_le(&cursor, image ? image->slide : 0, 8);
-        if (image) copy_text((char*)cursor, sizeof(image->name), image->name);
-        cursor += sizeof(packet->images[index].name);
-        if (image) copy_text((char*)cursor, sizeof(image->build_id), image->build_id);
-        cursor += sizeof(packet->images[index].build_id);
+    /* The caller zeroes the wire buffer, including unused table entries. */
+    for (size_t index = 0; index < packet->image_count; ++index) {
+        const keel_debug_image_record_t* image = &packet->images[index];
+        write_le(&cursor, image->image_id, 4);
+        write_le(&cursor, image->flags, 4);
+        write_le(&cursor, image->base_addr, 8);
+        write_le(&cursor, image->size, 8);
+        write_le(&cursor, image->slide, 8);
+        write_wire_text(&cursor, image->name, sizeof(image->name));
+        write_wire_text(&cursor, image->build_id, sizeof(image->build_id));
     }
-    for (size_t index = 0; index < KEEL_CRASH_MAX_FRAMES; ++index) {
-        const keel_crash_frame_v2_t* frame =
-            index < packet->frame_count ? &packet->frames[index] : NULL;
-        write_le(&cursor, frame ? frame->pc : 0, 8);
-        write_le(&cursor, frame ? frame->rel_addr : 0, 8);
-        write_le(&cursor, frame ? frame->image_id : 0, 4);
-        write_le(&cursor, frame ? frame->reserved : 0, 4);
+    cursor += (KEEL_CRASH_MAX_IMAGES - packet->image_count) * sizeof(packet->images[0]);
+    for (size_t index = 0; index < packet->frame_count; ++index) {
+        const keel_crash_frame_v2_t* frame = &packet->frames[index];
+        write_le(&cursor, frame->pc, 8);
+        write_le(&cursor, frame->rel_addr, 8);
+        write_le(&cursor, frame->image_id, 4);
+        write_le(&cursor, frame->reserved, 4);
     }
+    cursor += (KEEL_CRASH_MAX_FRAMES - packet->frame_count) * sizeof(packet->frames[0]);
     write_le(&cursor, packet->module_base, 8);
     return cursor;
 }
@@ -822,44 +821,37 @@ static const uint8_t* decode_v2_payload(keel_crash_packet_v2_t* out, const uint8
     packet.carrier_kind = (uint32_t)read_le(&cursor, 4);
     packet.frame_count = (uint32_t)read_le(&cursor, 4);
     packet.timestamp_ns = read_le(&cursor, 8);
-    copy_wire_text(packet.kind, sizeof(packet.kind), cursor);
-    cursor += sizeof(packet.kind);
-    copy_wire_text(packet.message, sizeof(packet.message), cursor);
-    cursor += sizeof(packet.message);
+    read_wire_text(&cursor, packet.kind, sizeof(packet.kind));
+    read_wire_text(&cursor, packet.message, sizeof(packet.message));
     packet.image_count = (uint32_t)read_le(&cursor, 4);
     packet.reserved = (uint32_t)read_le(&cursor, 4);
     if (!valid_packet_v2(&packet)) return NULL;
-    for (size_t index = 0; index < KEEL_CRASH_MAX_IMAGES; ++index) {
-        keel_debug_image_record_t image;
-        memset(&image, 0, sizeof(image));
-        image.image_id = (uint32_t)read_le(&cursor, 4);
-        image.flags = (uint32_t)read_le(&cursor, 4);
-        image.base_addr = read_le(&cursor, 8);
-        image.size = read_le(&cursor, 8);
-        image.slide = read_le(&cursor, 8);
-        copy_wire_text(image.name, sizeof(image.name), cursor);
-        cursor += sizeof(image.name);
-        copy_wire_text(image.build_id, sizeof(image.build_id), cursor);
-        cursor += sizeof(image.build_id);
-        if (index < packet.image_count) packet.images[index] = image;
+    for (size_t index = 0; index < packet.image_count; ++index) {
+        keel_debug_image_record_t* image = &packet.images[index];
+        image->image_id = (uint32_t)read_le(&cursor, 4);
+        image->flags = (uint32_t)read_le(&cursor, 4);
+        image->base_addr = read_le(&cursor, 8);
+        image->size = read_le(&cursor, 8);
+        image->slide = read_le(&cursor, 8);
+        read_wire_text(&cursor, image->name, sizeof(image->name));
+        read_wire_text(&cursor, image->build_id, sizeof(image->build_id));
     }
-    for (size_t index = 0; index < KEEL_CRASH_MAX_FRAMES; ++index) {
-        keel_crash_frame_v2_t frame;
-        frame.pc = read_le(&cursor, 8);
-        frame.rel_addr = read_le(&cursor, 8);
-        frame.image_id = (uint32_t)read_le(&cursor, 4);
-        frame.reserved = (uint32_t)read_le(&cursor, 4);
-        if (index < packet.frame_count) packet.frames[index] = frame;
+    cursor += (KEEL_CRASH_MAX_IMAGES - packet.image_count) * sizeof(packet.images[0]);
+    for (size_t index = 0; index < packet.frame_count; ++index) {
+        keel_crash_frame_v2_t* frame = &packet.frames[index];
+        frame->pc = read_le(&cursor, 8);
+        frame->rel_addr = read_le(&cursor, 8);
+        frame->image_id = (uint32_t)read_le(&cursor, 4);
+        frame->reserved = (uint32_t)read_le(&cursor, 4);
     }
+    cursor += (KEEL_CRASH_MAX_FRAMES - packet.frame_count) * sizeof(packet.frames[0]);
     packet.module_base = read_le(&cursor, 8);
     *out = packet;
     return cursor;
 }
 
 bool keel_debug_packet_v2_decode(keel_crash_packet_v2_t* out, const uint8_t* wire, size_t size) {
-    if (!out || !wire || size != KEEL_CRASH_PACKET_V2_WIRE_SIZE) return false;
-    const uint8_t* check = wire + size - 4;
-    if (read_le(&check, 4) != keel_crc32(wire, size - 4)) return false;
+    if (!out || !valid_wire(wire, size, KEEL_CRASH_PACKET_V2_WIRE_SIZE)) return false;
     return decode_v2_payload(out, wire, KEEL_CRASH_PACKET_MAGIC, KEEL_CRASH_PACKET_V2_VERSION)
            != NULL;
 }
@@ -885,9 +877,7 @@ bool keel_debug_fatal_trap_packet_encode(const keel_fatal_trap_packet_v1_t* pack
 
 bool keel_debug_fatal_trap_packet_decode(keel_fatal_trap_packet_v1_t* out,
                                         const uint8_t* wire, size_t size) {
-    if (!out || !wire || size != KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE) return false;
-    const uint8_t* check = wire + size - 4;
-    if (read_le(&check, 4) != keel_crc32(wire, size - 4)) return false;
+    if (!out || !valid_wire(wire, size, KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE)) return false;
     keel_fatal_trap_packet_v1_t packet;
     const uint8_t* cursor = decode_v2_payload(&packet.crash, wire, KEEL_FATAL_TRAP_MAGIC,
                                                KEEL_FATAL_TRAP_VERSION);
