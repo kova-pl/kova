@@ -1,0 +1,231 @@
+"""Regression tests for S3 4-platform static host toolchain contracts [KOV-1030]."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SETUP_POSIX = ROOT / "scripts" / "setup_posix_static_llvm.sh"
+GEN_RSP = ROOT / "scripts" / "gen_backend_rsp.py"
+RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
+
+
+class SetupPosixStaticLlvmTests(unittest.TestCase):
+    def run_setup(self, *args):
+        return subprocess.run(
+            ["bash", str(SETUP_POSIX), *args],
+            capture_output=True, text=True, check=False,
+        )
+
+    def test_print_plan_for_all_posix_targets(self):
+        expected = {
+            "linux-x86_64": ("linux", "x86_64", "X86;WebAssembly", "x86_64-unknown-linux-musl", None),
+            "linux-aarch64": ("linux", "aarch64", "AArch64;WebAssembly", "aarch64-unknown-linux-musl", None),
+            "macos-arm64": ("macos", "arm64", "AArch64;WebAssembly", None, "13.0"),
+        }
+        for target, (os_kind, arch, families, triple, macos_min) in expected.items():
+            with self.subTest(target=target):
+                res = self.run_setup("--target", target, "--print-plan")
+                self.assertEqual(res.returncode, 0, res.stderr)
+                plan = json.loads(res.stdout)
+                self.assertEqual(plan["os"], os_kind)
+                self.assertEqual(plan["arch"], arch)
+                self.assertEqual(plan["llvm_targets_to_build"], families)
+                self.assertEqual(plan["musl_triple"], triple)
+                self.assertEqual(plan["macos_deployment_target"], macos_min)
+                self.assertFalse(plan["shared_libs_allowed"])
+
+    def test_verify_only_accepts_pure_static_sdk_and_rejects_stray_shared_libs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sdk = Path(tmp) / "sdk"
+            musl = Path(tmp) / "musl"
+            plan = json.loads(
+                self.run_setup("--target", "linux-x86_64", "--print-plan").stdout
+            )
+            for rel in plan["required_artifacts"]:
+                path = sdk / rel
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"!<arch>\n")
+            (musl / "lib").mkdir(parents=True, exist_ok=True)
+            for crt in ("crt1.o", "crti.o", "crtn.o", "libc.a", "libcompiler_rt.a"):
+                (musl / "lib" / crt).write_bytes(b"stub")
+
+            ok = self.run_setup(
+                "--target", "linux-x86_64", "--sdk-dir", str(sdk),
+                "--musl-dir", str(musl), "--verify-only",
+            )
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            stray = sdk / "lib" / "libzstd.so.1"
+            stray.write_bytes(b"shared")
+            bad = self.run_setup(
+                "--target", "linux-x86_64", "--sdk-dir", str(sdk),
+                "--musl-dir", str(musl), "--verify-only",
+            )
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("forbidden shared library", bad.stderr)
+            stray.unlink()
+
+            musl_so = musl / "lib" / "libc.so"
+            musl_so.write_bytes(b"shared")
+            bad_musl = self.run_setup(
+                "--target", "linux-x86_64", "--sdk-dir", str(sdk),
+                "--musl-dir", str(musl), "--verify-only",
+            )
+            self.assertNotEqual(bad_musl.returncode, 0)
+            self.assertIn("forbidden shared library", bad_musl.stderr)
+
+
+class GenBackendRspStaticTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.build = self.root / "build"
+        self.sdk_lib = self.root / "sdk" / "lib"
+        self.musl_lib = self.root / "musl" / "lib"
+        (self.build / "CMakeFiles" / "keelc-seed-boot.dir").mkdir(parents=True)
+        self.sdk_lib.mkdir(parents=True)
+        self.musl_lib.mkdir(parents=True)
+        for archive in (
+            "libLLVMCore.a", "liblldELF.a", "liblldWasm.a", "liblldCommon.a",
+            "libc++.a", "libc++abi.a", "libunwind.a", "libz.a", "libzstd.a",
+            "libclang_rt.builtins-x86_64.a",
+        ):
+            (self.sdk_lib / archive).write_bytes(b"!<arch>\n")
+        (self.build / "libkeel_llvm_bridge.a").write_bytes(b"!<arch>\n")
+        (self.build / "libkeel_rt.a").write_bytes(b"!<arch>\n")
+
+    def write_link_txt(self, extra):
+        link_txt = self.build / "CMakeFiles" / "keelc-seed-boot.dir" / "link.txt"
+        link_txt.write_text(
+            f"/usr/bin/clang -static -Wl,-z,stack-size=8388608 -nostdlib++ "
+            f"CMakeFiles/keelc-seed-boot.dir/bootstrap/boot_from_kir.c.o "
+            f"-o keelc-seed-boot libkeel_llvm_bridge.a libkeel_rt.a "
+            f"{self.sdk_lib}/liblldELF.a {self.sdk_lib}/libLLVMCore.a {extra}\n",
+            encoding="utf-8",
+        )
+
+    def test_linux_static_replaces_shared_libs_and_strips_rpath_and_stack_flag(self):
+        if sys.platform == "win32":
+            self.skipTest("POSIX link.txt fixture")
+        (self.sdk_lib / "libzstd.so.1").write_bytes(b"shared")
+        self.write_link_txt(f"-Wl,-rpath,/opt/homebrew/lib {self.sdk_lib}/libzstd.so.1 -lz")
+        res = subprocess.run(
+            [
+                sys.executable, "-B", str(GEN_RSP), str(self.build), "false",
+                "--static-toolchain", f"--llvm-lib-dir={self.sdk_lib}",
+                f"--musl-sysroot={self.root / 'musl'}",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rsp = (self.build / "keel_backend_libs.rsp").read_text(encoding="utf-8")
+        self.assertNotIn(".so", rsp)
+        self.assertNotIn(".dylib", rsp)
+        self.assertNotIn("rpath", rsp)
+        self.assertNotIn("stack-size", rsp)
+        self.assertIn(str(self.sdk_lib / "libzstd.a"), rsp)
+        self.assertIn(str(self.sdk_lib / "libz.a"), rsp)
+        self.assertIn(str(self.sdk_lib / "libc++.a"), rsp)
+        self.assertIn(str(self.sdk_lib / "libc++abi.a"), rsp)
+
+    def test_static_mode_fails_closed_when_shared_dep_has_no_static_replacement(self):
+        if sys.platform == "win32":
+            self.skipTest("POSIX link.txt fixture")
+        unreplaceable = self.root / "libmystery.so.2"
+        unreplaceable.write_bytes(b"shared")
+        self.write_link_txt(str(unreplaceable))
+        res = subprocess.run(
+            [
+                sys.executable, "-B", str(GEN_RSP), str(self.build), "false",
+                "--static-toolchain", f"--llvm-lib-dir={self.sdk_lib}",
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("forbids shared dependency", res.stderr)
+
+    def test_windows_static_mode_rejects_dynamic_md_crt(self):
+        sys.path.insert(0, str(ROOT / "scripts"))
+        try:
+            import gen_backend_rsp
+            with patch.object(gen_backend_rsp.sys, "platform", "win32"):
+                with self.assertRaisesRegex(ValueError, "MultiThreaded"):
+                    gen_backend_rsp.host_libraries(
+                        "cl", "MultiThreadedDLL", static_toolchain=True
+                    )
+                libs = gen_backend_rsp.host_libraries(
+                    "cl", "MultiThreaded", static_toolchain=True
+                )
+                self.assertIn("libcpmt.lib", libs)
+                self.assertNotIn("msvcprt.lib", libs)
+        finally:
+            sys.path.pop(0)
+
+    def test_release_workflow_enforces_four_platform_static_gates(self):
+        workflow = RELEASE_YML.read_text(encoding="utf-8")
+        for required_snippet in (
+            "setup_posix_static_llvm.sh --target \"$RELEASE_TARGET\"",
+            "setup_posix_static_llvm.sh --target macos-arm64",
+            "-DKOVA_STATIC_TOOLCHAIN=ON",
+            "not a dynamic executable|statically linked",
+            "GLIBC_|GLIBCXX_",
+            "/usr/lib/libSystem.B.dylib",
+            "dumpbin /dependents",
+        ):
+            self.assertIn(required_snippet, workflow)
+
+
+@unittest.skipUnless(
+    sys.platform.startswith("linux")
+    and shutil.which("musl-gcc")
+    and shutil.which("readelf")
+    and shutil.which("ldd"),
+    "Linux musl-gcc + readelf + ldd required for live static ELF audit",
+)
+class LiveMuslStaticElfAuditTests(unittest.TestCase):
+    def test_musl_static_elf_has_zero_interp_zero_glibc_and_8mib_stack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "probe.c"
+            exe = Path(tmp) / "probe"
+            src.write_text(
+                "#include <stdio.h>\n"
+                "int main(void) { puts(\"kova-static-ok\"); return 0; }\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["musl-gcc", "-O2", "-static", "-Wl,-z,stack-size=8388608", str(src), "-o", str(exe)],
+                check=True,
+            )
+            out = subprocess.check_output([str(exe)], text=True).strip()
+            self.assertEqual(out, "kova-static-ok")
+
+            ldd_res = subprocess.run(["ldd", str(exe)], capture_output=True, text=True, check=False)
+            combined = ldd_res.stdout + ldd_res.stderr
+            self.assertRegex(combined, r"not a dynamic executable|statically linked")
+
+            phdrs = subprocess.check_output(["readelf", "-W", "-l", str(exe)], text=True)
+            self.assertNotIn("INTERP", phdrs)
+            stack_sizes = [
+                int(line.split()[5], 16)
+                for line in phdrs.splitlines()
+                if line.strip().startswith("GNU_STACK")
+            ]
+            self.assertEqual(len(stack_sizes), 1)
+            self.assertGreaterEqual(stack_sizes[0], 8388608)
+
+            vers = subprocess.check_output(["readelf", "-W", "-V", str(exe)], text=True)
+            self.assertNotIn("GLIBC_", vers)
+            self.assertNotIn("GLIBCXX_", vers)
+
+
+if __name__ == "__main__":
+    unittest.main()

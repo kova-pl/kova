@@ -19,14 +19,16 @@ POWERSHELL = shutil.which("pwsh") or shutil.which("powershell")
 ENV_KEYS = ("VERSION", "PREFIX", "ASSET_DIR", "REPO")
 
 
-def write_release(directory, tag, target, *, omit_runtime=False):
+def write_release(directory, tag, target, *, omit_runtime=False, extra_files=None, compiler_mode=0o755):
     directory.mkdir(parents=True, exist_ok=True)
     windows = target == "windows-x86_64"
-    name = f"keel-{tag}-{target}"
+    name = f"kova-{tag}-{target}"
     archive = directory / f"{name}.{('zip' if windows else 'tar.gz')}"
-    compiler = "bin/keelc.exe" if windows else "bin/keelc"
+    compiler = "bin/kova.exe" if windows else "bin/kova"
+    companion = "bin/kova-obsd.exe" if windows else "bin/kova-obsd"
     files = {
-        compiler: b"windows test executable" if windows else b"#!/bin/sh\necho 'keelc fixture'\n",
+        compiler: b"windows test executable" if windows else b"#!/bin/sh\necho 'kova fixture'\n",
+        companion: b"windows companion executable" if windows else b"#!/bin/sh\necho 'kova-obsd fixture'\n",
         "lib/libkeel_rt.a": b"new runtime",
         "include/keel/runtime.h": b"new header",
         "std/core.keel": b"new standard library",
@@ -34,6 +36,8 @@ def write_release(directory, tag, target, *, omit_runtime=False):
     }
     if omit_runtime:
         del files["lib/libkeel_rt.a"]
+    if extra_files:
+        files.update(extra_files)
     if windows:
         with zipfile.ZipFile(archive, "w") as package:
             for filename, contents in files.items():
@@ -42,7 +46,12 @@ def write_release(directory, tag, target, *, omit_runtime=False):
         with tarfile.open(archive, "w:gz") as package:
             for filename, contents in files.items():
                 member = tarfile.TarInfo(f"{name}/{filename}")
-                member.mode = 0o755 if filename == compiler else 0o644
+                if filename == compiler:
+                    member.mode = compiler_mode
+                elif filename.startswith("bin/"):
+                    member.mode = 0o755
+                else:
+                    member.mode = 0o644
                 member.size = len(contents)
                 package.addfile(member, io.BytesIO(contents))
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
@@ -91,12 +100,11 @@ class InstallerCases:
             self.assertEqual(result.returncode, 0, result.stdout)
         else:
             self.assertNotEqual(result.returncode, 0, result.stdout)
-            # PowerShell wraps its error view to the terminal width.
             self.assertIn(error.lower(), result.stdout.lower())
         return result.stdout
 
     def seed_install(self):
-        for name in (self.compiler, "bin/other-tool", "lib/libkeel_rt.a",
+        for name in (self.compiler, self.companion, "bin/other-tool", "lib/libkeel_rt.a",
                      "lib/other.a", "include/keel/other.h", "std/stale.keel", "x/stale.keel"):
             path = self.prefix / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -111,17 +119,20 @@ class InstallerCases:
 
     def assert_installed(self):
         self.assertTrue((self.prefix / self.compiler).is_file())
+        self.assertTrue((self.prefix / self.companion).is_file())
+        self.assertFalse(list((self.prefix / "bin").glob("keelc*")))
+        self.assertFalse(list((self.prefix / "bin").glob("keel-obsd*")))
         self.assertEqual((self.prefix / "lib/libkeel_rt.a").read_bytes(), b"new runtime")
         self.assertTrue((self.prefix / "include/keel/runtime.h").is_file())
         self.assertTrue((self.prefix / "std/core.keel").is_file())
         self.assertTrue((self.prefix / "x/module.keel").is_file())
-        self.assertFalse((self.prefix / ".keel-install.lock").exists())
+        self.assertFalse((self.prefix / ".kova-install.lock").exists())
 
     def assert_preserved(self, snapshot):
         self.assertEqual(self.snapshot(), snapshot)
-        self.assertFalse((self.prefix / ".keel-install.lock").exists())
+        self.assertFalse((self.prefix / ".kova-install.lock").exists())
 
-    def test_kova_precedes_keel_on_upgrade(self):
+    def test_legacy_keel_env_vars_are_ignored_on_upgrade(self):
         self.seed_install()
         self.set_defaults("KEEL", tag="invalid", prefix=self.root / "legacy prefix")
         self.env["KEEL_ASSET_DIR"] = str(self.root / "missing")
@@ -134,15 +145,31 @@ class InstallerCases:
             self.assertFalse((self.prefix / name).exists())
         self.assertFalse((self.root / "legacy prefix").exists())
 
-    def test_keel_fallback_and_crlf_checksums(self):
-        self.set_defaults("KEEL", tag=STABLE[1:])
+    def test_crlf_checksums_and_no_keel_fallback(self):
+        self.set_defaults("KEEL", tag=STABLE[1:], prefix=self.root / "legacy prefix")
         for key in ENV_KEYS:
-            self.env[f"KOVA_{key}"] = ""
+            self.env.pop(f"KOVA_{key}", None)
+        # Without KOVA_ASSET_DIR, KEEL_ASSET_DIR must NOT be used as a fallback;
+        # the installer tries remote fetch (which our stub blocks).
+        expected_err = "requires windows x64" if (self.target == "windows-x86_64" and os.name != "nt") else "network request"
+        self.invoke(error=expected_err)
+        self.assertFalse((self.root / "legacy prefix").exists())
+
+        self.set_defaults("KOVA", tag=STABLE[1:])
         write_release(self.assets, STABLE, self.target)
         checksums = self.assets / "SHA256SUMS.txt"
         checksums.write_bytes(checksums.read_bytes().replace(b"\n", b"\r\n"))
         self.invoke()
         self.assert_installed()
+
+    def test_archive_with_legacy_keelc_or_keel_obsd_is_rejected(self):
+        suffix = ".exe" if self.target == "windows-x86_64" else ""
+        for legacy_bin in (f"bin/keelc{suffix}", f"bin/keel-obsd{suffix}"):
+            with self.subTest(legacy_bin=legacy_bin):
+                write_release(self.assets, STABLE, self.target, extra_files={legacy_bin: b"legacy"})
+                original = self.seed_install()
+                self.invoke(error="legacy compatibility binary")
+                self.assert_preserved(original)
 
     def test_explicit_preview_tag_overrides_environment(self):
         write_release(self.assets, PREVIEW, self.target)
@@ -237,7 +264,6 @@ class InstallerCases:
         shutil.rmtree(collision)
         collision.write_bytes(b"user file")
         original = self.snapshot()
-        # The first bin swap would trigger the late-write hook.
         self.env["INSTALL_TEST_ADD_SHARED"] = "1"
         self.invoke(error="expected a directory")
         self.assert_preserved(original)
@@ -268,7 +294,7 @@ class InstallerCases:
         self.assertIn("could not remove installation staging or backups", output.lower())
         self.assertNotIn("lock was held during backup cleanup", output.lower())
         self.assert_installed()
-        backups = list(self.prefix.glob(".keel-install.*/**/stale.keel"))
+        backups = list(self.prefix.glob(".kova-install.*/**/stale.keel"))
         self.assertTrue(backups)
         del self.env["INSTALL_TEST_FAIL_CLEANUP"]
         self.invoke()
@@ -278,17 +304,18 @@ class InstallerCases:
     def test_existing_install_lock_keeps_recovery_files(self):
         write_release(self.assets, STABLE, self.target)
         self.seed_install()
-        lock = self.prefix / ".keel-install.lock"
+        lock = self.prefix / ".kova-install.lock"
         lock.mkdir()
         (lock / "backup").write_bytes(b"another installation's backup")
         original = self.snapshot()
-        self.invoke(error=".keel-install.lock")
+        self.invoke(error=".kova-install.lock")
         self.assertEqual(self.snapshot(), original)
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX shell and tar required")
 class ShellInstallerTests(InstallerCases, unittest.TestCase):
-    compiler = "bin/keelc"
+    compiler = "bin/kova"
+    companion = "bin/kova-obsd"
     command = ("sh", SCRIPTS / "install.sh")
 
     def setUp(self):
@@ -299,17 +326,17 @@ class ShellInstallerTests(InstallerCases, unittest.TestCase):
         self.target = {
             ("Darwin", "arm64"): "macos-arm64",
             ("Linux", "x86_64"): "linux-x86_64",
-            ("Linux", "aarch64"): "linux-arm64",
-            ("Linux", "arm64"): "linux-arm64",
+            ("Linux", "aarch64"): "linux-aarch64",
+            ("Linux", "arm64"): "linux-aarch64",
         }.get((platform.system(), platform.machine()))
         if not self.target:
             self.use_platform("Linux", "aarch64")
-            self.target = "linux-arm64"
+            self.target = "linux-aarch64"
         for name in ("curl", "wget"):
             self.stub(name, 'echo "unexpected network request" >&2\nexit 99\n')
         self.stub("mv", f"""
 case "${{INSTALL_TEST_ADD_SHARED:-}}:${{2:-}}" in
-    1:"$KOVA_PREFIX/bin"|1:*/.keel-install.*/new/bin/keelc)
+    1:"$KOVA_PREFIX/bin"|1:*/.kova-install.*/new/bin/kova)
         echo 'added during install' > "$KOVA_PREFIX/bin/late-tool"
         if [ -d "$KOVA_PREFIX/include/keel" ]; then
             echo 'added during install' > "$KOVA_PREFIX/include/keel/late.h"
@@ -317,15 +344,15 @@ case "${{INSTALL_TEST_ADD_SHARED:-}}:${{2:-}}" in
         ;;
 esac
 case "${{INSTALL_TEST_FAIL_SWAP:-}}:${{2:-}}" in
-    1:*/.keel-install.*/new/std) echo 'simulated swap failure' >&2; exit 1 ;;
+    1:*/.kova-install.*/new/std) echo 'simulated swap failure' >&2; exit 1 ;;
 esac
 exec "{shutil.which('mv')}" "$@"
 """)
         self.stub("rm", f"""
 target=${{3:-}}
 case "${{INSTALL_TEST_FAIL_CLEANUP:-}}:${{target%/*}}:${{target##*/}}" in
-    1:"$KOVA_PREFIX":.keel-install.*)
-        if [ -d "$KOVA_PREFIX/.keel-install.lock" ]; then
+    1:"$KOVA_PREFIX":.kova-install.*)
+        if [ -d "$KOVA_PREFIX/.kova-install.lock" ]; then
             echo 'lock was held during backup cleanup' >&2
         fi
         echo 'simulated backup cleanup failure' >&2
@@ -346,12 +373,17 @@ exec "{shutil.which('rm')}" "$@"
     def flags(self, tag):
         return ("--version", tag, "--asset-dir", self.assets, "--prefix", self.prefix)
 
+    def test_non_executable_compiler_mode_is_rejected(self):
+        write_release(self.assets, STABLE, self.target, compiler_mode=0o644)
+        self.invoke(error="executable bin/kova")
+        self.assertFalse(self.prefix.exists())
+
     def test_signal_during_lock_acquisition_releases_lock_and_allows_retry(self):
         write_release(self.assets, STABLE, self.target)
         original = self.seed_install()
         self.stub("mkdir", f"""
 "{shutil.which('mkdir')}" "$@" || exit $?
-if [ "${{INSTALL_TEST_INTERRUPT_LOCK:-}}" = 1 ] && [ "${{2:-}}" = "$KOVA_PREFIX/.keel-install.lock" ]; then
+if [ "${{INSTALL_TEST_INTERRUPT_LOCK:-}}" = 1 ] && [ "${{2:-}}" = "$KOVA_PREFIX/.kova-install.lock" ]; then
     echo 'simulated lock acquisition interrupt' >&2
     kill -s TERM "$PPID" "$$"
 fi
@@ -359,7 +391,7 @@ fi
         self.env["INSTALL_TEST_INTERRUPT_LOCK"] = "1"
         self.invoke(error="simulated lock acquisition interrupt")
         self.assert_preserved(original)
-        self.assertFalse(list(self.prefix.glob(".keel-install.*")))
+        self.assertFalse(list(self.prefix.glob(".kova-install.*")))
         del self.env["INSTALL_TEST_INTERRUPT_LOCK"]
         self.invoke()
         self.assert_installed()
@@ -369,25 +401,27 @@ fi
             ("Darwin", "arm64", "macos-arm64"),
             ("Linux", "x86_64", "linux-x86_64"),
             ("Linux", "amd64", "linux-x86_64"),
-            ("Linux", "aarch64", "linux-arm64"),
-            ("Linux", "arm64", "linux-arm64"),
+            ("Linux", "aarch64", "linux-aarch64"),
+            ("Linux", "arm64", "linux-aarch64"),
         ):
             with self.subTest(kernel=kernel, machine=machine):
                 self.use_platform(kernel, machine)
                 archive = write_release(self.assets, STABLE, target)
                 self.assertIn(archive.name, self.invoke())
                 compiler = self.prefix / self.compiler
-                self.assertEqual(subprocess.check_output([compiler], text=True).strip(), "keelc fixture")
+                self.assertEqual(subprocess.check_output([compiler], text=True).strip(), "kova fixture")
+                companion = self.prefix / self.companion
+                self.assertEqual(subprocess.check_output([companion], text=True).strip(), "kova-obsd fixture")
 
     def test_unsupported_platform(self):
         self.use_platform("Darwin", "x86_64")
         self.invoke(error="unsupported platform")
         self.assertFalse(self.prefix.exists())
 
-    def test_remote_repo_precedence_and_fallback_without_network(self):
+    def test_remote_repo_defaults_to_kova_pl_kova_without_keel_fallback(self):
         write_release(self.assets, STABLE, self.target)
         self.env.pop("KOVA_ASSET_DIR")
-        self.env.update(INSTALL_TEST_ASSETS=str(self.assets), KEEL_REPO="fallback/dist")
+        self.env.update(INSTALL_TEST_ASSETS=str(self.assets), KEEL_REPO="legacy/ignored")
         self.stub("curl", """
 while [ "$1" != -o ]; do shift; done
 output=$2
@@ -402,14 +436,15 @@ exec cp "$INSTALL_TEST_ASSETS/$filename" "$output"
         self.env.update(KOVA_REPO="preferred/dist", INSTALL_TEST_REPO="preferred/dist")
         self.invoke()
         self.assert_installed()
-        self.env.update(KOVA_REPO="", INSTALL_TEST_REPO="fallback/dist")
+        self.env.update(KOVA_REPO="", INSTALL_TEST_REPO="kova-pl/kova")
         self.invoke()
         self.assert_installed()
 
 
 @unittest.skipUnless(POWERSHELL, "PowerShell required")
 class PowerShellInstallerTests(InstallerCases, unittest.TestCase):
-    compiler = "bin/keelc.exe"
+    compiler = "bin/kova.exe"
+    companion = "bin/kova-obsd.exe"
     target = "windows-x86_64"
 
     def setUp(self):
@@ -423,21 +458,21 @@ function Invoke-WebRequest { throw 'Unexpected network request.' }
 function Move-Item([string]$LiteralPath, [string]$Destination) {
     if ($env:INSTALL_TEST_ADD_SHARED -and (
         $LiteralPath -eq (Join-Path $env:KOVA_PREFIX 'bin') -or
-        $LiteralPath -match '[\\/]\.keel-install\.[^\\/]+[\\/]new[\\/]bin[\\/]keelc\.exe$')) {
+        $LiteralPath -match '[\\/]\.kova-install\.[^\\/]+[\\/]new[\\/]bin[\\/]kova\.exe$')) {
         [IO.File]::WriteAllText((Join-Path $env:KOVA_PREFIX 'bin/late-tool'), "added during install`n")
         if (Test-Path -LiteralPath (Join-Path $env:KOVA_PREFIX 'include/keel')) {
             [IO.File]::WriteAllText((Join-Path $env:KOVA_PREFIX 'include/keel/late.h'), "added during install`n")
         }
     }
-    if ($env:INSTALL_TEST_FAIL_SWAP -and $LiteralPath -match '[\\/]\.keel-install\.[^\\/]+[\\/]new[\\/]std$') {
+    if ($env:INSTALL_TEST_FAIL_SWAP -and $LiteralPath -match '[\\/]\.kova-install\.[^\\/]+[\\/]new[\\/]std$') {
         throw 'simulated swap failure'
     }
     Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination
 }
 function Remove-Item([string]$LiteralPath, [switch]$Recurse, [switch]$Force) {
     if ($env:INSTALL_TEST_FAIL_CLEANUP -and (Split-Path -LiteralPath $LiteralPath) -eq $env:KOVA_PREFIX -and
-        [IO.Path]::GetFileName($LiteralPath) -like '.keel-install.*') {
-        if (Test-Path -LiteralPath (Join-Path $env:KOVA_PREFIX '.keel-install.lock')) {
+        [IO.Path]::GetFileName($LiteralPath) -like '.kova-install.*') {
+        if (Test-Path -LiteralPath (Join-Path $env:KOVA_PREFIX '.kova-install.lock')) {
             Write-Host 'lock was held during backup cleanup'
         }
         throw 'simulated backup cleanup failure'

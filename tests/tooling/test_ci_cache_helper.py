@@ -245,8 +245,8 @@ class ArtifactFixture(RepositoryFixture):
         suffix = ".exe" if os_name == "windows" else ""
         windows = os_name == "windows"
         if layer == "compiler":
-            self.artifact(f"stage1-bin/keelc{suffix}", b"compiler", executable=True)
-            self.artifact(f"keel-obsd{suffix}", b"obsd", executable=True)
+            self.artifact(f"stage1-bin/kova{suffix}", b"compiler", executable=True)
+            self.artifact(f"kova-obsd{suffix}", b"obsd", executable=True)
             self.backend()
         elif layer == "bridge":
             library = "keel_llvm_bridge.lib" if windows else "libkeel_llvm_bridge.a"
@@ -290,13 +290,13 @@ class RoundTripTests(ArtifactFixture):
                 else:
                     self.assertEqual(
                         Path(outputs["stage1_compiler"]),
-                        self.destination / "stage1-bin/keelc",
+                        self.destination / "stage1-bin/kova",
                     )
                     self.assertEqual(
-                        Path(outputs["obsd_bin"]), self.destination / "keel-obsd"
+                        Path(outputs["obsd_bin"]), self.destination / "kova-obsd"
                     )
                     self.assertEqual(
-                        os.stat(self.destination / "stage1-bin/keelc").st_mode & 0o111,
+                        os.stat(self.destination / "stage1-bin/kova").st_mode & 0o111,
                         0o111,
                     )
 
@@ -336,7 +336,7 @@ class RoundTripTests(ArtifactFixture):
         )
         self.assertEqual(
             {item["path"] for item in manifest["files"]},
-            {"stage1-bin/keelc.exe", "keel-obsd.exe", "keel_backend_libs.rsp"},
+            {"stage1-bin/kova.exe", "kova-obsd.exe", "keel_backend_libs.rsp"},
         )
 
     def test_backend_rsp_is_relocatable_across_build_dirs(self):

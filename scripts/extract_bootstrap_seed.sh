@@ -251,7 +251,7 @@ if [[ ! -x "$LLVM_OPT" ]]; then
     LLVM_OPT="$(command -v opt)"
 fi
 LLVM_DIS="$(dirname "$LLVM_OPT")/llvm-dis"
-(cd "$ROOT_DIR" && "$BUILD_DIR/keelc-stage2" check stage1/keelc_s1.keel --opt=0 \
+(cd "$ROOT_DIR" && "$BUILD_DIR/kova-stage2" check stage1/keelc_s1.keel --opt=0 \
     --emit-kir="$STAGED_KIR" --emit-llvm) > "$WORK_DIR/stage1.ll"
 cmp "$BUILD_DIR/stage2.kir" "$STAGED_KIR"
 verify_bootstrap_seed_externs "$STAGED_KIR"
@@ -319,6 +319,6 @@ bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BLIND_BUILD"
 cmp "$STAGED_KIR" "$BLIND_BUILD/stage2.kir"
 
 echo "[5/5] Publishing the verified seed and manifest..."
-COMPILER_VER="$("$BUILD_DIR/keelc" --version | awk '{print $2}')"
+COMPILER_VER="$("$BUILD_DIR/kova" --version | awk '{print $2}')"
 KIR_SHA="$(publish_bootstrap_seed "$ROOT_DIR" "$STAGED_KIR" "$STAGED_BC" "$COMPILER_VER")"
 echo "Published and blind-verified stage1_seed.bc and stage1_seed.kir (KIR SHA-256 $KIR_SHA)"

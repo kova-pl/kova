@@ -18,9 +18,22 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #if defined(__linux__)
+#if defined(__has_include) && __has_include(<linux/openat2.h>)
 #include <linux/openat2.h>
+#else
+struct open_how {
+    uint64_t flags;
+    uint64_t mode;
+    uint64_t resolve;
+};
+#define RESOLVE_NO_SYMLINKS 0x04ULL
+#define RESOLVE_BENEATH     0x08ULL
+#endif
 #include <sys/random.h>
 #include <sys/syscall.h>
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
 #elif defined(__APPLE__)
 #include <sys/param.h>
 #endif

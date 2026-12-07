@@ -20,7 +20,7 @@ concurrency:
 env:
   BUILD_DIR: build/nightly
   KOVA_DIST_DIR: ${{ github.workspace }}/build/nightly/dist
-  NIGHTLY_BASE_VERSION: v0.4.4
+  NIGHTLY_BASE_VERSION: v0.4.5
 
 jobs:
   plan:
@@ -60,7 +60,7 @@ jobs:
             echo '::error::nightly date_stamp is not a valid calendar date.'
             exit 1
           fi
-          if [[ "$BASE_VERSION" != v0.4.4 ]]; then
+          if [[ "$BASE_VERSION" != v0.4.5 ]]; then
             echo '::error::Unexpected nightly base version.'
             exit 1
           fi
@@ -141,9 +141,32 @@ jobs:
           echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
             | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 g++-12 ccache \
-            clang-23 lld-23 llvm-23-dev liblld-23-dev libpolly-23-dev
+          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 make xz-utils ccache \
+            clang-23 lld-23 llvm-23 libclang-rt-23-dev
           echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
+
+      - name: Restore static musl + pruned LLVM 23 SDK
+        id: linux-llvm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: |
+            ${{ runner.temp }}/keel-llvm-static-sdk
+            ${{ runner.temp }}/keel-musl-sysroot
+          key: ${{ matrix.job }}-llvm-23.1.6-musl-static-v1-${{ hashFiles('scripts/setup_posix_static_llvm.sh') }}
+
+      - name: Build or verify static musl + pruned LLVM 23 SDK
+        run: |
+          bash scripts/setup_posix_static_llvm.sh --target "$RELEASE_TARGET"
+          printf 'KOVA_STATIC_TOOLCHAIN_SYSROOT=%s/lib\n' "$RUNNER_TEMP/keel-musl-sysroot" >> "$GITHUB_ENV"
+
+      - name: Save static musl + pruned LLVM 23 SDK
+        if: steps.linux-llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: |
+            ${{ runner.temp }}/keel-llvm-static-sdk
+            ${{ runner.temp }}/keel-musl-sysroot
+          key: ${{ steps.linux-llvm-cache.outputs.cache-primary-key }}
 
       - uses: actions/setup-node@v4
         with:
@@ -156,18 +179,15 @@ jobs:
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
           KEEL_BRIDGE_WORKER_CACHE_DIR: ${{ runner.temp }}/kova-ci-bridge-workers
-          NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'cmake/**', 'scripts/gen_backend_rsp.py') }}
+          NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'cmake/**', 'scripts/gen_backend_rsp.py', 'scripts/setup_posix_static_llvm.sh') }}
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --github-output
           # The native artifacts depend on the installed compiler and LLVM/LLD.
           case "$CACHE_OS" in
-            linux) toolchain=$(dpkg-query -W clang-23 llvm-23-dev liblld-23-dev g++-12) ;;
+            linux) toolchain=$(dpkg-query -W clang-23 lld-23 libclang-rt-23-dev) ;;
             macos)
-              llvm_prefix=$(brew --prefix llvm)
-              lld_prefix=$(brew --prefix lld)
               toolchain=$(
-                "$llvm_prefix/bin/llvm-config" --version &&
-                "$lld_prefix/bin/ld64.lld" --version &&
+                "$(brew --prefix llvm@23)/bin/llvm-config" --version &&
                 xcrun --show-sdk-version &&
                 cc --version
               )
@@ -256,7 +276,7 @@ jobs:
 
       - name: Configure and build
         env: &nightly-build-env
-          PREBUILT_KEELC: ${{ steps.prebuilt.outputs.keelc }}
+          PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
           BRIDGE_LIB: ${{ steps.restore-bridge.outputs.bridge_lib }}
           RUNTIME_DIR: ${{ steps.restore-runtime.outputs.runtime_dir }}
@@ -277,9 +297,10 @@ jobs:
           cmake --preset linux-x64-release -B "$BUILD_DIR" "${cache_args[@]}" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKEEL_PREBUILT_STAGE1_COMPILER= \
-            -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC" \
-            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
-            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
+            -DKOVA_STATIC_TOOLCHAIN=ON \
+            -DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT" \
+            -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
+            -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build "$BUILD_DIR"
 
       - &ccache-stats
@@ -354,9 +375,7 @@ jobs:
         run: |
           archive="$KOVA_DIST_DIR/kova-v${RELEASE_VERSION#v}-${RELEASE_TARGET}.tar.gz"
           test -f "$archive"
-          tar -tzf "$archive" | grep -Ex 'kova'
           tar -tzf "$archive" | grep -E '/bin/kova$'
-          tar -tzf "$archive" | grep -E '/bin/keelc$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_rt\.a$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_crypto_rt\.a$'
           tar -tzf "$archive" | grep -E '/std/.+$'
@@ -389,7 +408,6 @@ jobs:
           if-no-files-found: error
           path: |
             ${{ env.KOVA_DIST_DIR }}/kova-v*-${{ matrix.target }}.tar.gz
-            ${{ env.KOVA_DIST_DIR }}/keel-v*-${{ matrix.target }}.tar.gz
             ${{ env.KOVA_DIST_DIR }}/SHA256SUMS.txt
 
   macos-arm64:
@@ -417,14 +435,26 @@ jobs:
       - name: Install build tools and LLVM
         run: |
           test "$(uname -m)" = arm64
-          brew install cmake ninja llvm lld openssl@3 ccache
+          brew install cmake ninja llvm@23 openssl@3 ccache
+          echo "$(brew --prefix llvm@23)/bin" >> "$GITHUB_PATH"
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
-          llvm_version=$("$(brew --prefix llvm)/bin/llvm-config" --version)
-          echo "LLVM $llvm_version"
-          if (( ${llvm_version%%.*} < 23 )); then
-            echo '::error::LLVM 23 or newer is required.'
-            exit 1
-          fi
+
+      - name: Restore static pruned LLVM 23 SDK (macOS 13.0)
+        id: macos-llvm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/keel-llvm-static-sdk
+          key: macos-arm64-llvm-23.1.6-static-macos13-v1-${{ hashFiles('scripts/setup_posix_static_llvm.sh') }}
+
+      - name: Build or verify static pruned LLVM 23 SDK (macOS 13.0)
+        run: bash scripts/setup_posix_static_llvm.sh --target macos-arm64
+
+      - name: Save static pruned LLVM 23 SDK (macOS 13.0)
+        if: steps.macos-llvm-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/keel-llvm-static-sdk
+          key: ${{ steps.macos-llvm-cache.outputs.cache-primary-key }}
 
       - uses: actions/setup-node@v4
         with:
@@ -454,9 +484,10 @@ jobs:
           cmake --preset macos-arm64-release -B "$BUILD_DIR" "${cache_args[@]}" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKEEL_PREBUILT_STAGE1_COMPILER= \
-            -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC" \
-            -DLLVM_DIR="$(brew --prefix llvm)/lib/cmake/llvm" \
-            -DLLD_DIR="$(brew --prefix lld)/lib/cmake/lld"
+            -DKOVA_STATIC_TOOLCHAIN=ON \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
+            -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build "$BUILD_DIR"
 
       - *ccache-stats
@@ -485,9 +516,7 @@ jobs:
         run: |
           archive="$KOVA_DIST_DIR/kova-v${RELEASE_VERSION#v}-${RELEASE_TARGET}.tar.gz"
           test -f "$archive"
-          tar -tzf "$archive" | grep -Ex 'kova'
           tar -tzf "$archive" | grep -E '/bin/kova$'
-          tar -tzf "$archive" | grep -E '/bin/keelc$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_rt\.a$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_crypto_rt\.a$'
           tar -tzf "$archive" | grep -E '/std/.+$'
@@ -506,7 +535,6 @@ jobs:
           if-no-files-found: error
           path: |
             ${{ env.KOVA_DIST_DIR }}/kova-v*-macos-arm64.tar.gz
-            ${{ env.KOVA_DIST_DIR }}/keel-v*-macos-arm64.tar.gz
             ${{ env.KOVA_DIST_DIR }}/SHA256SUMS.txt
 
   windows-x64:
@@ -594,8 +622,8 @@ jobs:
             -DKEEL_PREBUILT_STAGE1_COMPILER= `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
-            "-DKEEL_PREBUILT_KEELC=$env:PREBUILT_KEELC" `
-            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            "-DKOVA_PREBUILT_COMPILER=$env:PREBUILT_KOVA" `
+            -DKOVA_STATIC_TOOLCHAIN=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             "-DCMAKE_TOOLCHAIN_FILE=$env:KEEL_VCPKG_TOOLCHAIN" `
             "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" `
             -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_MANIFEST_MODE=OFF `
@@ -634,9 +662,7 @@ jobs:
           $entries = [System.IO.Compression.ZipFile]::OpenRead($archive.FullName)
           try {
             $names = $entries.Entries | ForEach-Object { $_.FullName }
-            if ($names -notcontains 'kova.exe') { throw 'Archive-root kova.exe is missing.' }
             if (-not ($names -match '/bin/kova\.exe$')) { throw 'kova.exe is missing.' }
-            if (-not ($names -match '/bin/keelc\.exe$')) { throw 'keelc.exe is missing.' }
             if (-not ($names -match '/lib/libkeel_rt\.a$')) { throw 'libkeel_rt.a is missing.' }
             if (-not ($names -match '/lib/libkeel_crypto_rt\.a$')) { throw 'libkeel_crypto_rt.a is missing.' }
             if (-not ($names -match '/std/.+$')) { throw 'std/ payload is missing.' }
@@ -667,7 +693,6 @@ jobs:
           if-no-files-found: error
           path: |
             ${{ env.KOVA_DIST_DIR }}/kova-v*-windows-x86_64.zip
-            ${{ env.KOVA_DIST_DIR }}/keel-v*-windows-x86_64.zip
             ${{ env.KOVA_DIST_DIR }}/SHA256SUMS.txt
 
   verify-bundle:
@@ -698,7 +723,7 @@ jobs:
           DIST_REPO: ${{ vars.KOVA_DIST_REPO || 'kova-pl/kova' }}
         run: |
           export LC_ALL=C
-          mkdir release legacy-release nightly-manifests
+          mkdir release nightly-manifests
           for entry in \
             linux-x64:linux-x86_64:tar.gz \
             linux-arm64:linux-aarch64:tar.gz \
@@ -706,26 +731,20 @@ jobs:
             windows-x64:windows-x86_64:zip; do
             IFS=: read -r job target extension <<< "$entry"
             directory="nightly-artifacts/nightly-$job"
-            for branding in kova keel; do
-              bundle=release
-              [[ "$branding" != keel ]] || bundle=legacy-release
-              archive="$branding-v${RELEASE_VERSION#v}-$target.$extension"
-              hash=$(awk -v archive="$archive" '
-                length($1) != 64 || $1 !~ /^[a-f0-9]+$/ || $2 !~ /^[A-Za-z0-9._+-]+$/ ||
-                  $0 != $1 "  " $2 || seen[$2]++ { exit 1 }
-                $2 == archive { count++; digest = $1 }
-                END { if (count != 1) exit 1; print digest }
-              ' "$directory/SHA256SUMS.txt") || {
-                echo "::error::Invalid checksum record for $archive"
-                exit 1
-              }
-              cp -- "$directory/$archive" "$bundle/$archive"
-              printf '%s  %s\n' "$hash" "$archive" >> "$bundle/SHA256SUMS.txt"
-            done
+            archive="kova-v${RELEASE_VERSION#v}-$target.$extension"
+            hash=$(awk -v archive="$archive" '
+              length($1) != 64 || $1 !~ /^[a-f0-9]+$/ || $2 !~ /^[A-Za-z0-9._+-]+$/ ||
+                $0 != $1 "  " $2 || seen[$2]++ { exit 1 }
+              $2 == archive { count++; digest = $1 }
+              END { if (count != 1) exit 1; print digest }
+            ' "$directory/SHA256SUMS.txt") || {
+              echo "::error::Invalid checksum record for $archive"
+              exit 1
+            }
+            cp -- "$directory/$archive" "release/$archive"
+            printf '%s  %s\n' "$hash" "$archive" >> "release/SHA256SUMS.txt"
           done
-          for bundle in release legacy-release; do
-            sort -k 2,2 -o "$bundle/SHA256SUMS.txt" "$bundle/SHA256SUMS.txt"
-          done
+          sort -k 2,2 -o release/SHA256SUMS.txt release/SHA256SUMS.txt
           export KEEL_SOURCE_ROOT="$GITHUB_WORKSPACE"
           NIGHTLY_DATE_STAMP="${{ needs.plan.outputs.date-stamp }}" \
             NIGHTLY_MANIFEST_DIR="$PWD/nightly-manifests" \
@@ -739,10 +758,10 @@ jobs:
           smoke=$(mktemp -d "$RUNNER_TEMP/kova-install.XXXXXXXX")
           tar -xzf "$archive" -C "$smoke"
           root="$smoke/kova-v${RELEASE_VERSION#v}-linux-x86_64"
-          test -x "$smoke/kova"
+          test -x "$root/bin/kova"
           export KEEL_CACHE_DIR="$smoke/cache" KEEL_STD_DIR="$root/std"
           cd "$smoke"
-          ./kova init smoke
+          "$root/bin/kova" init smoke
           cat > smoke/src/main.keel <<'KEEL'
           package smoke
           import std.sync
@@ -753,7 +772,7 @@ jobs:
               return 0
           }
           KEEL
-          ./kova build smoke -O0
+          "$root/bin/kova" build smoke -O0
 
       - name: Upload verified nightly metadata
         uses: actions/upload-artifact@v4

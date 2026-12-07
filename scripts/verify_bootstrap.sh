@@ -165,9 +165,9 @@ source "$ROOT_DIR/scripts/extract_bootstrap_seed.sh"
 exec 9>> "$BUILD_DIR/.verify-bootstrap.lock"
 python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 
-echo "[1/5] Build public keelc (Stage-1)"
-seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target keelc
-cmp "$BUILD_DIR/keelc" "$BUILD_DIR/keelc-stage1"
+echo "[1/5] Build public kova (Stage-1)"
+seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target kova
+cmp "$BUILD_DIR/kova" "$BUILD_DIR/stage1-bin/kova"
 
 WORK_DIR="$(mktemp -d "$BUILD_DIR/bootstrap.XXXXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
@@ -186,22 +186,27 @@ if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     if [[ "$build_type" == "Debug" ]]; then
         OPT_FLAG="--opt=0"
     fi
+    static_tc="$(sed -n 's/^KOVA_STATIC_TOOLCHAIN:BOOL=//p' "$BUILD_DIR/CMakeCache.txt")"
+    musl_root="$(sed -n 's/^KOVA_MUSL_SYSROOT:PATH=//p' "$BUILD_DIR/CMakeCache.txt")"
+    if [[ "$static_tc" == "ON" && -n "$musl_root" && -d "$musl_root/lib" ]]; then
+        export KOVA_STATIC_TOOLCHAIN_SYSROOT="$musl_root/lib"
+    fi
 fi
 
-echo "[2/5] Functional check of public keelc"
-"$BUILD_DIR/keelc" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
-"$BUILD_DIR/keelc" check "$hello" --emit-sema-json | python3 -c '
+echo "[2/5] Functional check of public kova"
+"$BUILD_DIR/kova" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+"$BUILD_DIR/kova" check "$hello" --emit-sema-json | python3 -c '
 import json, sys
 snapshot = json.load(sys.stdin)
 assert snapshot["schema_version"] == 1 and not snapshot["diagnostics"]
 assert any(symbol["kind"] == "fn" and symbol["name"] == "main" for symbol in snapshot["symbols"])
 '
-test "$("$BUILD_DIR/keelc" run "$hello")" = "Hello, World!"
+test "$("$BUILD_DIR/kova" run "$hello")" = "Hello, World!"
 
 # Mach-O signatures include the executable basename, and Debug maps record
 # the absolute object path. Link both stages through the same paths and leave
 # the final object at the linked path for the debugger.
-link_output="$WORK_DIR/keelc"
+link_output="$WORK_DIR/kova"
 link_object="$BUILD_DIR/stage3.o"
 build_stage() {
     local compiler="$1" stage="$2"
@@ -212,16 +217,16 @@ build_stage() {
         "$OPT_FLAG" \
         --self-link)
     mv -f -- "$WORK_DIR/bootstrap.kir" "$BUILD_DIR/$stage.kir"
-    mv -f -- "$link_output" "$BUILD_DIR/keelc-$stage"
+    mv -f -- "$link_output" "$BUILD_DIR/kova-$stage"
 }
 
-echo "[3/5] public keelc (Stage-1) -> keelc-stage2"
-build_stage "$BUILD_DIR/keelc" stage2
+echo "[3/5] public kova (Stage-1) -> kova-stage2"
+build_stage "$BUILD_DIR/kova" stage2
 mv -f -- "$link_object" "$BUILD_DIR/stage2.o"
 
-echo "[4/5] keelc-stage2 -> keelc-stage3"
-build_stage "$BUILD_DIR/keelc-stage2" stage3
-test "$("$BUILD_DIR/keelc-stage3" run "$hello")" = "Hello, World!"
+echo "[4/5] kova-stage2 -> kova-stage3"
+build_stage "$BUILD_DIR/kova-stage2" stage3
+test "$("$BUILD_DIR/kova-stage3" run "$hello")" = "Hello, World!"
 
 echo "[5/5] Fixed-point SHA-256 and byte comparison"
 if command -v sha256sum >/dev/null 2>&1; then
@@ -230,8 +235,8 @@ else
     SHA256_CMD=(shasum -a 256)
 fi
 "${SHA256_CMD[@]}" "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir" \
-    "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o" "$BUILD_DIR/keelc-stage2" "$BUILD_DIR/keelc-stage3"
+    "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o" "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
 cmp "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir"
 cmp "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o"
-cmp "$BUILD_DIR/keelc-stage2" "$BUILD_DIR/keelc-stage3"
+cmp "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
 echo "Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, objects, and executables are byte-identical"

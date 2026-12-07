@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "keel/runtime/rt_internal.h"
 
 #include <stdlib.h>
@@ -25,7 +27,8 @@ extern int __sigreturn(void*, int, uintptr_t);
 #if defined(__linux__)
 #include <sys/syscall.h>
 #include <sys/uio.h>
-#if defined(__aarch64__)
+#if defined(__aarch64__) && !defined(EXTRA_MAGIC)
+/* musl exposes these kernel record declarations through signal.h. */
 #include <asm/sigcontext.h>
 #endif
 #endif
@@ -159,7 +162,7 @@ static void relocate_signal_context(ucontext_t* context, uintptr_t from, uintptr
     context->uc_mcontext.fpregs = relocate_frame_pointer(context->uc_mcontext.fpregs, from, to, bytes);
 #elif defined(__linux__) && defined(__aarch64__)
     /* The kernel may put extended register state after the inline records. */
-    unsigned char* records = context->uc_mcontext.__reserved;
+    unsigned char* records = (unsigned char*)context->uc_mcontext.__reserved;
     size_t remaining = sizeof(context->uc_mcontext.__reserved);
     while (remaining >= sizeof(struct _aarch64_ctx)) {
         struct _aarch64_ctx* record = (void*)records;
