@@ -5,7 +5,7 @@ import std.workspace.{ManifestDependency, BuildManifest, ManifestEntry, Workspac
     workspace_manifest_destroy, parse_keel_work, mod_kova_manifest_destroy, parse_mod_kova,
     inherit_workspace_dependency, BuildOptionValue}
 import std.workspace.governance.{workspace_relative_path, workspace_path_excluded, workspace_path_segments,
-    workspace_segment_matches, workspace_selects_package}
+    workspace_segment_matches, workspace_selects_package, workspace_host_build_allowed}
 import std.text.{split_vec}
 import runtime_abi
 import host_platform
@@ -995,19 +995,46 @@ fn hpb_remove_scratch_tree(path: String, depth: i64) {
     }
 }
 
-fn hpb_script_new(root: String, manifest: BuildManifest, target: String,
-    flags: Vec[ManifestEntry]) -> Result[HpbScript, String] {
-    let path = path_join(root, "build.keel")
-    let script = try build_script_parse_with_limits(try hpb_read(path, HPB_FILE_LIMIT), path, build_script_limits())
+fn hpb_build_source(root: String) -> Result[Option[ManifestEntry], String] {
+    let modern = path_join(root, "mod.kova")
+    if hpb_is_file(modern) {
+        let document = try parse_mod_kova(try hpb_read(modern, HPB_FILE_LIMIT))
+        defer mod_kova_manifest_destroy(document)
+        if document.build_fn_source != "" {
+            return Ok(Some(ManifestEntry { name: modern, value: document.build_fn_source }))
+        }
+    }
+    let legacy = path_join(root, "build.keel")
+    if !hpb_is_file(legacy) { return Ok(None) }
+    return Ok(Some(ManifestEntry { name: legacy, value: try hpb_read(legacy, HPB_FILE_LIMIT) }))
+}
+
+fn hpb_check_host_build(root: String, package: String, steps: Vec[ScriptStep]) -> Result[void, String] {
+    for i in 0..steps.len() {
+        if steps.index_get(i).kind == "system" {
+            let Some(workspace) = try hpb_find_workspace(root) else { return Ok(void) }
+            defer workspace_manifest_destroy(workspace.manifest)
+            if !workspace_host_build_allowed(workspace.manifest.only_host_build_deps, package) {
+                return Err("package `" + package + "` invokes a host system command outside workspace.only_host_build_deps")
+            }
+            return Ok(void)
+        }
+    }
+    return Ok(void)
+}
+
+fn hpb_script_new(project: HpbProject, input: ManifestEntry, target: String) -> Result[HpbScript, String] {
+    let script = try build_script_parse_with_limits(input.value, input.name, build_script_limits())
     defer build_script_destroy(script)
     let host = hpb_host_target()
-    let graph = try build_script_evaluate(script, manifest, if target == "" { host } else { target }, host, flags)
+    let graph = try build_script_evaluate(script, project.manifest, if target == "" { host } else { target }, host, project.flags)
     let dag = build_dag_new()
     let completed = Vec[bool].new()
     let mut success = false
     defer {
         if !success { build_script_result_destroy(graph); build_dag_destroy(dag); completed.destroy() }
     }
+    try hpb_check_host_build(project.root, project.manifest.name, graph.steps)
     let mut i = 0
     while i < graph.steps.len() {
         let _id = build_dag_add(dag, graph.steps.index_get(i).name)
@@ -1554,8 +1581,8 @@ fn hpb_native_step(root: String, script: HpbScript, loaded: Vec[ManifestEntry], 
 fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: String, cache: String,
     testing: bool, dependency: bool, link: HpbLink) -> Result[void, String] {
     let root = project.root
-    if hpb_is_file(path_join(root, "build.keel")) {
-        let script = try hpb_script_new(root, project.manifest, target, project.flags)
+    if let Some(input) = try hpb_build_source(root) {
+        let script = try hpb_script_new(project, input, target)
         defer hpb_script_destroy(script)
         let step = hpb_native_step(root, script, loaded, testing, dependency)
         if step >= 0 { try hpb_prepare_script(project, script, step, link) }
@@ -1863,8 +1890,8 @@ fn hpb_select_entry(handle: i64, input: String, command: String, target: String,
         try hpb_eject(project)
         return Ok(void)
     }
-    if hpb_is_file(path_join(root, "build.keel")) {
-        let script = try hpb_script_new(root, project.manifest, target, project.flags)
+    if let Some(input) = try hpb_build_source(root) {
+        let script = try hpb_script_new(project, input, target)
         project.scripts.push(script)
         if command == "test" {
             let mut i = 0
