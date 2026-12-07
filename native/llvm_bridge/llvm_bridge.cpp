@@ -333,9 +333,6 @@ std::string cached_worker() {
     llvm::SmallString<128> directory;
     if (auto root = llvm::sys::Process::GetEnv("KEEL_BRIDGE_WORKER_CACHE_DIR"); root && !root->empty()) {
         directory = *root;
-    } else if (auto root = llvm::sys::Process::GetEnv("KEEL_GLOBAL_CACHE_DIR"); root && !root->empty()) {
-        directory = *root;
-        path::append(directory, "bridge-workers");
     } else {
         path::system_temp_directory(/*erasedOnReboot=*/true, directory);
         path::append(directory, "keel-llvm-bridge-workers");
