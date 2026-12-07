@@ -1,0 +1,778 @@
+//! Result envelopes, evidence/cursor types, and JSON serialization helpers.
+package stage1.obs_runtime_contract
+
+import std.collections.{Vec}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.scan.{byte_at, byte_len}
+
+import obs_runtime_contract_types
+
+pub enum ResultStatus {
+    Ok,
+    Partial,
+    Unavailable,
+    Unsupported,
+    Expired,
+    Stale,
+    Conflict,
+    Denied,
+    Error,
+}
+
+pub fn result_status_name(status: ResultStatus) -> String {
+    return match status {
+        ResultStatus.Ok => "ok",
+        ResultStatus.Partial => "partial",
+        ResultStatus.Unavailable => "unavailable",
+        ResultStatus.Unsupported => "unsupported",
+        ResultStatus.Expired => "expired",
+        ResultStatus.Stale => "stale",
+        ResultStatus.Conflict => "conflict",
+        ResultStatus.Denied => "denied",
+        ResultStatus.Error => "error",
+    }
+}
+
+pub fn parse_result_status(name: String) -> Option[ResultStatus] {
+    if name == "ok" { return Some(ResultStatus.Ok) }
+    if name == "partial" { return Some(ResultStatus.Partial) }
+    if name == "unavailable" { return Some(ResultStatus.Unavailable) }
+    if name == "unsupported" { return Some(ResultStatus.Unsupported) }
+    if name == "expired" { return Some(ResultStatus.Expired) }
+    if name == "stale" { return Some(ResultStatus.Stale) }
+    if name == "conflict" { return Some(ResultStatus.Conflict) }
+    if name == "denied" { return Some(ResultStatus.Denied) }
+    if name == "error" { return Some(ResultStatus.Error) }
+    return None
+}
+
+pub struct ShardSampleMeta {
+    pub producer_id: i64,
+    pub epoch: i64,
+    pub sampled_at_ns: i64,
+    pub stale: bool,
+    pub in_systemstack: bool,
+    pub missed_slots: bool,
+}
+
+pub struct DroppedRange {
+    pub shard_id: i64,
+    pub start_seq: i64,
+    pub end_seq: i64,
+    pub dropped_count: i64,
+    pub reason: String,
+}
+
+pub struct CoverageSummary {
+    pub missing: Vec[String],
+    pub dropped_ranges: Vec[DroppedRange],
+    pub truncation: String,
+}
+
+impl CoverageSummary {
+    pub fn has_gaps(self) -> bool {
+        return self.missing.len() > 0 ||
+        self.dropped_ranges.len() > 0 ||
+        (byte_len(self.truncation) > 0 && self.truncation != "none")
+    }
+
+    pub fn destroy(self) -> void {
+        let CoverageSummary { missing, dropped_ranges, .. } = move self
+        missing.destroy()
+        dropped_ranges.destroy()
+    }
+}
+
+pub struct ResultCost {
+    pub work_units: i64,
+    pub copied_bytes: i64,
+    pub charged_attempts: i64,
+}
+
+pub struct RuntimeResultEnvelope {
+    pub schema: String,
+    pub status: ResultStatus,
+    pub error_code: String,
+    pub lifecycle: CaptureLifecycle,
+    pub subject: EntityRef,
+    pub build_id: String,
+    pub code_epoch: String,
+    pub symbolization_available: bool,
+    pub window_start_ns: i64,
+    pub window_end_ns: i64,
+    pub scope: CaptureScope,
+    pub consistency: CaptureConsistency,
+    pub shards: Vec[ShardSampleMeta],
+    pub coverage: CoverageSummary,
+    pub data_summary_json: String,
+    pub next_cursor: String,
+    pub available_queries: Vec[String],
+    pub cost: ResultCost,
+}
+
+impl RuntimeResultEnvelope {
+    pub fn destroy(self) -> void {
+        let RuntimeResultEnvelope { shards, coverage, available_queries, .. } = move self
+        shards.destroy()
+        coverage.destroy()
+        available_queries.destroy()
+    }
+}
+
+pub enum EvidenceKind {
+    Assertion,
+    Observation,
+    Test,
+    Replay,
+    StaticCheck,
+    Proof,
+}
+
+pub fn evidence_kind_name(kind: EvidenceKind) -> String {
+    return match kind {
+        EvidenceKind.Assertion => "assertion",
+        EvidenceKind.Observation => "observation",
+        EvidenceKind.Test => "test",
+        EvidenceKind.Replay => "replay",
+        EvidenceKind.StaticCheck => "static_check",
+        EvidenceKind.Proof => "proof",
+    }
+}
+
+pub fn parse_evidence_kind(name: String) -> Option[EvidenceKind] {
+    if name == "assertion" { return Some(EvidenceKind.Assertion) }
+    if name == "observation" { return Some(EvidenceKind.Observation) }
+    if name == "test" { return Some(EvidenceKind.Test) }
+    if name == "replay" { return Some(EvidenceKind.Replay) }
+    if name == "static_check" { return Some(EvidenceKind.StaticCheck) }
+    if name == "proof" { return Some(EvidenceKind.Proof) }
+    return None
+}
+
+pub enum VerificationStage {
+    UnverifiedClaim,
+    Prepared,
+    ReferenceResolved,
+    ReviewAccepted,
+    ValidationRecord,
+    ReproducedForModel,
+    StaticCheckVerified,
+    ProofVerified,
+}
+
+pub fn verification_stage_name(stage: VerificationStage) -> String {
+    return match stage {
+        VerificationStage.UnverifiedClaim => "unverified_claim",
+        VerificationStage.Prepared => "prepared",
+        VerificationStage.ReferenceResolved => "reference_resolved",
+        VerificationStage.ReviewAccepted => "review_accepted",
+        VerificationStage.ValidationRecord => "validation_record",
+        VerificationStage.ReproducedForModel => "reproduced_for_model",
+        VerificationStage.StaticCheckVerified => "static_check",
+        VerificationStage.ProofVerified => "proof",
+    }
+}
+
+pub fn parse_verification_stage(name: String) -> Option[VerificationStage] {
+    if name == "unverified_claim" { return Some(VerificationStage.UnverifiedClaim) }
+    if name == "prepared" { return Some(VerificationStage.Prepared) }
+    if name == "reference_resolved" { return Some(VerificationStage.ReferenceResolved) }
+    if name == "review_accepted" { return Some(VerificationStage.ReviewAccepted) }
+    if name == "validation_record" { return Some(VerificationStage.ValidationRecord) }
+    if name == "reproduced_for_model" { return Some(VerificationStage.ReproducedForModel) }
+    if name == "static_check" { return Some(VerificationStage.StaticCheckVerified) }
+    if name == "proof" { return Some(VerificationStage.ProofVerified) }
+    return None
+}
+
+pub struct EvidenceRecord {
+    pub record_id: String,
+    pub subject: EntityRef,
+    pub claim: String,
+    pub evidence_kind: EvidenceKind,
+    pub verification_stage: VerificationStage,
+    pub rule_id: String,
+    pub rule_version: i64,
+    pub fact_ids: Vec[String],
+    pub unestablished_conclusions: Vec[String],
+}
+
+impl EvidenceRecord {
+    pub fn destroy(self) -> void {
+        let EvidenceRecord { fact_ids, unestablished_conclusions, .. } = move self
+        fact_ids.destroy()
+        unestablished_conclusions.destroy()
+    }
+}
+
+pub fn validate_evidence_record(rec: EvidenceRecord) -> Result[bool, String] {
+    if byte_len(rec.record_id) == 0 || byte_len(rec.claim) == 0 {
+        return Err("evidence_missing_id_or_claim")
+    }
+    if !rec.subject.is_well_formed() {
+        return Err("evidence_invalid_subject")
+    }
+    let needs_execution_evidence = match rec.verification_stage {
+        VerificationStage.ValidationRecord => true,
+        VerificationStage.ReproducedForModel => true,
+        VerificationStage.StaticCheckVerified => true,
+        VerificationStage.ProofVerified => true,
+        _ => false,
+    }
+    if needs_execution_evidence {
+        if byte_len(rec.rule_id) == 0 || rec.rule_version <= 0 || rec.fact_ids.len() == 0 {
+            return Err("verification_stage_missing_backing_evidence")
+        }
+    }
+    if verification_stage_name(rec.verification_stage) == "prepared" &&
+    evidence_kind_name(rec.evidence_kind) == "proof" &&
+    rec.unestablished_conclusions.len() == 0 {
+        return Err("prepared_proof_must_list_unexecuted_obligation")
+    }
+    return Ok(true)
+}
+
+pub struct BoundQueryCursor {
+    pub cursor_id: String,
+    pub schema: String,
+    pub process_incarnation: String,
+    pub build_id: String,
+    pub snapshot_or_session_id: String,
+    pub selector_digest: String,
+    pub window_start_ns: i64,
+    pub window_end_ns: i64,
+    pub subject: EntityRef,
+    pub initial_budget_units: i64,
+    pub cumulative_spent_units: i64,
+    pub initial_budget_bytes: i64,
+    pub cumulative_spent_bytes: i64,
+    pub page_index: i64,
+}
+
+impl BoundQueryCursor {
+    pub fn remaining_units(self) -> i64 {
+        if self.cumulative_spent_units >= self.initial_budget_units {
+            return 0
+        }
+        return self.initial_budget_units - self.cumulative_spent_units
+    }
+
+    pub fn remaining_bytes(self) -> i64 {
+        if self.cumulative_spent_bytes >= self.initial_budget_bytes {
+            return 0
+        }
+        return self.initial_budget_bytes - self.cumulative_spent_bytes
+    }
+}
+
+pub struct CursorStepOutcome {
+    pub status: ResultStatus,
+    pub reason: String,
+    pub next_cursor: BoundQueryCursor,
+}
+
+pub fn advance_bound_cursor(
+    cursor: BoundQueryCursor,
+    req_incarnation: String,
+    req_build_id: String,
+    req_snapshot_id: String,
+    req_selector_digest: String,
+    req_window_start_ns: i64,
+    req_window_end_ns: i64,
+    live_subject: EntityRef,
+    claimed_budget_units: i64,
+    claimed_budget_bytes: i64,
+    page_cost_units: i64,
+    page_cost_bytes: i64,
+) -> CursorStepOutcome {
+    if cursor.schema != RUNTIME_RESULT_SCHEMA_V1 {
+        return CursorStepOutcome {
+            status: ResultStatus.Unsupported,
+            reason: "cursor_schema_mismatch",
+            next_cursor: cursor,
+        }
+    }
+    if cursor.process_incarnation != req_incarnation {
+        return CursorStepOutcome {
+            status: ResultStatus.Expired,
+            reason: "cursor_incarnation_mismatch",
+            next_cursor: cursor,
+        }
+    }
+    if cursor.build_id != req_build_id {
+        return CursorStepOutcome {
+            status: ResultStatus.Denied,
+            reason: "cursor_build_mismatch",
+            next_cursor: cursor,
+        }
+    }
+    if cursor.snapshot_or_session_id != req_snapshot_id ||
+    cursor.selector_digest != req_selector_digest ||
+    cursor.window_start_ns != req_window_start_ns ||
+    cursor.window_end_ns != req_window_end_ns {
+        return CursorStepOutcome {
+            status: ResultStatus.Conflict,
+            reason: "cursor_cross_window_or_selector_mismatch",
+            next_cursor: cursor,
+        }
+    }
+    if claimed_budget_units > cursor.initial_budget_units ||
+    claimed_budget_bytes > cursor.initial_budget_bytes {
+        return CursorStepOutcome {
+            status: ResultStatus.Denied,
+            reason: "cursor_budget_refresh_forbidden",
+            next_cursor: cursor,
+        }
+    }
+    if !cursor.subject.matches_exact(live_subject) {
+        return CursorStepOutcome {
+            status: ResultStatus.Stale,
+            reason: "subject_generation_changed_during_pagination",
+            next_cursor: cursor,
+        }
+    }
+    if page_cost_units < 0 || page_cost_bytes < 0 {
+        return CursorStepOutcome {
+            status: ResultStatus.Error,
+            reason: "negative_page_cost",
+            next_cursor: cursor,
+        }
+    }
+    let next_units = cursor.cumulative_spent_units + page_cost_units
+    let next_bytes = cursor.cumulative_spent_bytes + page_cost_bytes
+    if next_units > cursor.initial_budget_units || next_bytes > cursor.initial_budget_bytes {
+        let capped = BoundQueryCursor {
+            cursor_id: cursor.cursor_id,
+            schema: cursor.schema,
+            process_incarnation: cursor.process_incarnation,
+            build_id: cursor.build_id,
+            snapshot_or_session_id: cursor.snapshot_or_session_id,
+            selector_digest: cursor.selector_digest,
+            window_start_ns: cursor.window_start_ns,
+            window_end_ns: cursor.window_end_ns,
+            subject: cursor.subject,
+            initial_budget_units: cursor.initial_budget_units,
+            cumulative_spent_units: cursor.initial_budget_units,
+            initial_budget_bytes: cursor.initial_budget_bytes,
+            cumulative_spent_bytes: cursor.initial_budget_bytes,
+            page_index: cursor.page_index,
+        }
+        return CursorStepOutcome {
+            status: ResultStatus.Partial,
+            reason: "cumulative_budget_exhausted",
+            next_cursor: capped,
+        }
+    }
+    let updated = BoundQueryCursor {
+        cursor_id: f"{cursor.snapshot_or_session_id}:p{cursor.page_index + 1}",
+        schema: cursor.schema,
+        process_incarnation: cursor.process_incarnation,
+        build_id: cursor.build_id,
+        snapshot_or_session_id: cursor.snapshot_or_session_id,
+        selector_digest: cursor.selector_digest,
+        window_start_ns: cursor.window_start_ns,
+        window_end_ns: cursor.window_end_ns,
+        subject: cursor.subject,
+        initial_budget_units: cursor.initial_budget_units,
+        cumulative_spent_units: next_units,
+        initial_budget_bytes: cursor.initial_budget_bytes,
+        cumulative_spent_bytes: next_bytes,
+        page_index: cursor.page_index + 1,
+    }
+    return CursorStepOutcome { status: ResultStatus.Ok, reason: "ok", next_cursor: updated }
+}
+
+pub enum ContractRejectCode {
+    InputTooLarge,
+    MalformedLengthOrSyntax,
+    NestingDepthExceeded,
+    ListLimitExceeded,
+    WorkBudgetExceeded,
+    UnknownSchema,
+    UnknownRequiredFeature,
+    FakeAvailableWithoutProbe,
+    SilentMissingMasquerade,
+    BuildOrEpochInvalid,
+}
+
+pub fn contract_reject_code_name(code: ContractRejectCode) -> String {
+    return match code {
+        ContractRejectCode.InputTooLarge => "input_too_large",
+        ContractRejectCode.MalformedLengthOrSyntax => "malformed_length_or_syntax",
+        ContractRejectCode.NestingDepthExceeded => "nesting_depth_exceeded",
+        ContractRejectCode.ListLimitExceeded => "list_limit_exceeded",
+        ContractRejectCode.WorkBudgetExceeded => "work_budget_exceeded",
+        ContractRejectCode.UnknownSchema => "unknown_schema",
+        ContractRejectCode.UnknownRequiredFeature => "unknown_required_feature",
+        ContractRejectCode.FakeAvailableWithoutProbe => "available_requires_provider_and_probe",
+        ContractRejectCode.SilentMissingMasquerade => "missing_or_gap_cannot_report_unqualified_ok",
+        ContractRejectCode.BuildOrEpochInvalid => "build_or_epoch_invalid",
+    }
+}
+
+pub fn scan_json_bounds(
+    raw: String,
+    declared_len: i64,
+    budget: ContractParseBudget,
+) -> Result[i64, ContractRejectCode] {
+    let actual_len = byte_len(raw)
+    if declared_len >= 0 && declared_len != actual_len {
+        return Err(ContractRejectCode.MalformedLengthOrSyntax)
+    }
+    if actual_len <= 0 {
+        return Err(ContractRejectCode.MalformedLengthOrSyntax)
+    }
+    if actual_len > budget.max_input_bytes {
+        return Err(ContractRejectCode.InputTooLarge)
+    }
+    let mut depth: i64 = 0
+    let mut in_str = false
+    let mut escaped = false
+    let mut work: i64 = 0
+    let mut i: i64 = 0
+    while i < actual_len {
+        work += 1
+        if work > budget.max_work_units {
+            return Err(ContractRejectCode.WorkBudgetExceeded)
+        }
+        let ch = byte_at(raw, i)
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if ch == 92 {
+                escaped = true
+            } else if ch == 34 {
+                in_str = false
+            }
+        } else {
+            if ch == 34 {
+                in_str = true
+            } else if ch == 123 || ch == 91 {
+                depth += 1
+                if depth > budget.max_nesting_depth {
+                    return Err(ContractRejectCode.NestingDepthExceeded)
+                }
+            } else if ch == 125 || ch == 93 {
+                depth -= 1
+                if depth < 0 {
+                    return Err(ContractRejectCode.MalformedLengthOrSyntax)
+                }
+            }
+        }
+        i += 1
+    }
+    if in_str || depth != 0 {
+        return Err(ContractRejectCode.MalformedLengthOrSyntax)
+    }
+    return Ok(work)
+}
+
+pub fn encode_capability_receipt_json(r: RuntimeCapabilityReceipt) -> String {
+    let mut b = JsonBuilder.create()
+    b.begin_object()
+    b.field_str("schema", r.schema)
+    b.field_str("min_compatible_schema", r.min_compatible_schema)
+    b.begin_field_array("required_features")
+    let mut fi = 0
+    while fi < r.required_features.len() {
+        b.elem_str(r.required_features.index_get(fi))
+        fi += 1
+    }
+    b.end_array()
+    b.field_str("baseline_commit", r.baseline_commit)
+    b.begin_field_object("instance")
+    b.field_str("incarnation", r.process_incarnation)
+    b.field_str("build", r.build_id)
+    b.begin_field_array("code_epochs")
+    let mut ei = 0
+    while ei < r.code_epochs.len() {
+        let ep = r.code_epochs.index_get(ei)
+        b.begin_object()
+        b.field_str("epoch_id", ep.epoch_id)
+        b.field_str("authority", ep.authority)
+        b.field_bool("available", ep.available)
+        b.end_object()
+        ei += 1
+    }
+    b.end_array()
+    b.end_object()
+
+    b.begin_field_object("target")
+    b.field_str("os", r.target_os)
+    b.field_str("arch", r.target_arch)
+    b.field_str("runtime_abi", r.runtime_abi)
+    b.end_object()
+
+    b.field_str("build_profile", build_profile_name(r.build_profile))
+    b.field_bool("inspectable_enabled", r.inspectable_enabled)
+
+    b.begin_field_array("providers")
+    let mut pi = 0
+    while pi < r.providers.len() {
+        let p = r.providers.index_get(pi)
+        b.begin_object()
+        b.field_str("kind", p.kind)
+        b.field_i64("version", p.version)
+        b.field_str("stage", implementation_stage_name(p.stage))
+        b.field_str("availability", availability_state_name(p.availability))
+        b.field_str("adoption", adoption_state_name(p.adoption))
+        b.field_bool("has_registered_provider", p.has_registered_provider)
+        b.field_bool("has_executable_probe", p.has_executable_probe)
+        b.field_str("probe_entry", p.probe_entry)
+        b.field_str("reason", p.reason)
+        b.begin_field_array("fields")
+        let mut k = 0
+        while k < p.fields.len() {
+            b.elem_str(p.fields.index_get(k))
+            k += 1
+        }
+        b.end_array()
+        b.end_object()
+        pi += 1
+    }
+    b.end_array()
+
+    b.begin_field_object("capture")
+    b.field_str("site_manifest", r.capture_site_manifest)
+    b.field_str("projection_manifest", r.projection_manifest_state)
+    b.field_i64("max_sessions", r.max_sessions)
+    b.field_i64("max_pred_insns", r.max_pred_insns)
+    b.end_object()
+
+    b.begin_field_object("query")
+    b.field_i64("max_page_bytes", r.max_page_bytes)
+    b.field_i64("max_work_units", r.max_work_units)
+    b.end_object()
+
+    b.begin_field_object("history")
+    b.field_bool("recording", r.history_recording)
+    b.field_str("available_window", r.history_available_window)
+    b.field_str("loss", r.history_loss_reason)
+    b.end_object()
+
+    b.begin_field_object("artifacts")
+    b.field_str("symbols_digest", r.symbols_digest)
+    b.field_str("source_map_digest", r.source_map_digest)
+    b.field_bool("symbols_available", r.symbols_available)
+    b.end_object()
+
+    b.end_object()
+    return b.finish()
+}
+
+pub fn encode_result_envelope_json(env: RuntimeResultEnvelope) -> String {
+    let mut b = JsonBuilder.create()
+    b.begin_object()
+    b.field_str("schema", env.schema)
+    b.field_str("status", result_status_name(env.status))
+    b.field_str("error_code", env.error_code)
+    b.field_str("lifecycle", capture_lifecycle_name(env.lifecycle))
+
+    b.begin_field_object("subject")
+    b.field_str("instance", env.subject.process_incarnation)
+    b.field_str("kind", entity_kind_name(env.subject.kind))
+    b.field_i64("id", env.subject.local_id)
+    b.field_i64("generation", env.subject.generation)
+    b.end_object()
+
+    b.field_str("build", env.build_id)
+    b.field_str("code_epoch", env.code_epoch)
+    b.field_bool("symbolization_available", env.symbolization_available)
+
+    b.begin_field_object("capture")
+    b.field_i64("window_start_ns", env.window_start_ns)
+    b.field_i64("window_end_ns", env.window_end_ns)
+    b.field_str("scope", capture_scope_name(env.scope))
+    b.field_str("consistency", capture_consistency_name(env.consistency))
+    b.begin_field_array("shards")
+    let mut si = 0
+    while si < env.shards.len() {
+        let s = env.shards.index_get(si)
+        b.begin_object()
+        b.field_i64("producer", s.producer_id)
+        b.field_i64("epoch", s.epoch)
+        b.field_i64("sampled_at_ns", s.sampled_at_ns)
+        b.field_bool("stale", s.stale)
+        b.field_bool("in_systemstack", s.in_systemstack)
+        b.field_bool("missed_slots", s.missed_slots)
+        b.end_object()
+        si += 1
+    }
+    b.end_array()
+    b.end_object()
+
+    b.begin_field_object("coverage")
+    b.begin_field_array("missing")
+    let mut mi = 0
+    while mi < env.coverage.missing.len() {
+        b.elem_str(env.coverage.missing.index_get(mi))
+        mi += 1
+    }
+    b.end_array()
+    b.begin_field_array("dropped_ranges")
+    let mut di = 0
+    while di < env.coverage.dropped_ranges.len() {
+        let dr = env.coverage.dropped_ranges.index_get(di)
+        b.begin_object()
+        b.field_i64("shard_id", dr.shard_id)
+        b.field_i64("start_seq", dr.start_seq)
+        b.field_i64("end_seq", dr.end_seq)
+        b.field_i64("dropped_count", dr.dropped_count)
+        b.field_str("reason", dr.reason)
+        b.end_object()
+        di += 1
+    }
+    b.end_array()
+    b.field_str("truncation", env.coverage.truncation)
+    b.end_object()
+
+    b.field_str("data_summary", env.data_summary_json)
+
+    b.begin_field_object("next")
+    b.field_str("cursor", env.next_cursor)
+    b.begin_field_array("available_queries")
+    let mut qi = 0
+    while qi < env.available_queries.len() {
+        b.elem_str(env.available_queries.index_get(qi))
+        qi += 1
+    }
+    b.end_array()
+    b.end_object()
+
+    b.begin_field_object("cost")
+    b.field_i64("work_units", env.cost.work_units)
+    b.field_i64("copied_bytes", env.cost.copied_bytes)
+    b.field_i64("charged_attempts", env.cost.charged_attempts)
+    b.end_object()
+
+    b.end_object()
+    return b.finish()
+}
+
+fn decode_str_list(
+    cursor: JsonCursor,
+    max_items: i64,
+) -> Result[Vec[String], ContractRejectCode] {
+    cursor.expect_array_start() catch {
+        return Err(ContractRejectCode.MalformedLengthOrSyntax)
+    }
+    let out = Vec[String].create()
+    while true {
+        let has_elem = cursor.next_array_elem() catch {
+            out.destroy()
+            return Err(ContractRejectCode.MalformedLengthOrSyntax)
+        }
+        if !has_elem {
+            break
+        }
+        if out.len() >= max_items {
+            out.destroy()
+            return Err(ContractRejectCode.ListLimitExceeded)
+        }
+        let s = cursor.read_string() catch {
+            out.destroy()
+            return Err(ContractRejectCode.MalformedLengthOrSyntax)
+        }
+        out.push(s)
+    }
+    return Ok(out)
+}
+
+pub fn decode_and_verify_capability_header(
+    raw: String,
+    declared_len: i64,
+    budget: ContractParseBudget,
+) -> Result[String, ContractRejectCode] {
+    let _ = try scan_json_bounds(raw, declared_len, budget)
+    let cursor = JsonCursor.create(raw)
+    cursor.expect_object_start() catch {
+        return Err(ContractRejectCode.MalformedLengthOrSyntax)
+    }
+    let mut schema = ""
+    let mut build_profile_ok = true
+    let mut required_features = Vec[String].create()
+    let mut incarnation = ""
+    let mut build_id = ""
+
+    while true {
+        let key_opt = cursor.next_object_field() catch {
+            required_features.destroy()
+            return Err(ContractRejectCode.MalformedLengthOrSyntax)
+        }
+        let key = key_opt ?? { break }
+        if key == "schema" {
+            schema = cursor.read_string() catch {
+                required_features.destroy()
+                return Err(ContractRejectCode.MalformedLengthOrSyntax)
+            }
+        } else if key == "required_features" {
+            required_features.destroy()
+            match decode_str_list(cursor, budget.max_list_items) {
+                Ok(parsed) => { required_features = parsed },
+                Err(code) => { return Err(code) },
+            }
+        } else if key == "build_profile" {
+            let bp = cursor.read_string() catch {
+                required_features.destroy()
+                return Err(ContractRejectCode.MalformedLengthOrSyntax)
+            }
+            match parse_build_profile(bp) {
+                Some(_) => {},
+                None => { build_profile_ok = false },
+            }
+        } else if key == "instance" {
+            cursor.expect_object_start() catch {
+                required_features.destroy()
+                return Err(ContractRejectCode.MalformedLengthOrSyntax)
+            }
+            while true {
+                let ik_opt = cursor.next_object_field() catch {
+                    required_features.destroy()
+                    return Err(ContractRejectCode.MalformedLengthOrSyntax)
+                }
+                let ik = ik_opt ?? { break }
+                if ik == "incarnation" {
+                    incarnation = cursor.read_string() catch {
+                        required_features.destroy()
+                        return Err(ContractRejectCode.MalformedLengthOrSyntax)
+                    }
+                } else if ik == "build" {
+                    build_id = cursor.read_string() catch {
+                        required_features.destroy()
+                        return Err(ContractRejectCode.MalformedLengthOrSyntax)
+                    }
+                } else {
+                    cursor.skip_value() catch {
+                        required_features.destroy()
+                        return Err(ContractRejectCode.MalformedLengthOrSyntax)
+                    }
+                }
+            }
+        } else {
+            cursor.skip_value() catch {
+                required_features.destroy()
+                return Err(ContractRejectCode.MalformedLengthOrSyntax)
+            }
+        }
+    }
+
+    if schema != CAPABILITY_RECEIPT_SCHEMA_V1 || !build_profile_ok {
+        required_features.destroy()
+        return Err(ContractRejectCode.UnknownSchema)
+    }
+    if byte_len(incarnation) == 0 || byte_len(build_id) == 0 {
+        required_features.destroy()
+        return Err(ContractRejectCode.BuildOrEpochInvalid)
+    }
+    let mut i = 0
+    while i < required_features.len() {
+        let feat = required_features.index_get(i)
+        if !is_supported_feature_v1(feat) {
+            required_features.destroy()
+            return Err(ContractRejectCode.UnknownRequiredFeature)
+        }
+        i += 1
+    }
+    required_features.destroy()
+    return Ok(f"{incarnation}:{build_id}")
+}

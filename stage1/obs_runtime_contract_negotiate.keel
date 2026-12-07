@@ -1,0 +1,417 @@
+//! Provider specs, contract validation/negotiation, and envelope constructors.
+package stage1.obs_runtime_contract
+
+import std.collections.{Vec}
+import std.text.scan.{byte_len, starts_with}
+
+import obs_runtime_contract_types
+import obs_runtime_contract_envelope
+
+pub struct StdlibProviderSpec {
+    pub domain: String,
+    pub base_fields: String,
+    pub enhanced_candidates: String,
+    pub wire_primary_opcode: i64,
+    pub wire_primary_name: String,
+    pub baseline_availability: AvailabilityState,
+    pub baseline_adoption: AdoptionState,
+    pub upstream_owner_issue: String,
+}
+
+pub fn build_stdlib_provider_matrix() -> Vec[StdlibProviderSpec] {
+    let list = Vec[StdlibProviderSpec].create()
+    list.push(StdlibProviderSpec {
+        domain: "task_scope",
+        base_fields: "parent_child,exec_state,business_state,cleanup_state,cancel_reason,last_progress_ns",
+        enhanced_candidates: "spawn_resume_chain,scheduler_samples",
+        wire_primary_opcode: WIRE_OP_DRILL_DOWN,
+        wire_primary_name: "KEEL_OBS_OP_DRILL_DOWN",
+        baseline_availability: AvailabilityState.Partial,
+        baseline_adoption: AdoptionState.Controlled,
+        upstream_owner_issue: "KOV-295/KOV-396",
+    })
+    list.push(StdlibProviderSpec {
+        domain: "mutex_permit",
+        base_fields: "holder_entity,wait_condition,handoff_epoch",
+        enhanced_candidates: "contention_history,queue_wait_ns",
+        wire_primary_opcode: WIRE_OP_DRILL_DOWN,
+        wire_primary_name: "KEEL_OBS_OP_DRILL_DOWN",
+        baseline_availability: AvailabilityState.Partial,
+        baseline_adoption: AdoptionState.Controlled,
+        upstream_owner_issue: "KOV-287/KOV-295",
+    })
+    list.push(StdlibProviderSpec {
+        domain: "channel",
+        base_fields: "capacity,backlog_len,send_waiters,recv_waiters,closed_state,commit_seq",
+        enhanced_candidates: "selective_msg_digest_no_payload",
+        wire_primary_opcode: WIRE_OP_DRILL_DOWN,
+        wire_primary_name: "KEEL_OBS_OP_DRILL_DOWN",
+        baseline_availability: AvailabilityState.Unsupported,
+        baseline_adoption: AdoptionState.Deferred,
+        upstream_owner_issue: "KOV-285/KOV-295",
+    })
+    list.push(StdlibProviderSpec {
+        domain: "io_pool",
+        base_fields: "submit_progress_final,buffer_owner,taint_or_close",
+        enhanced_candidates: "request_stage_latency,io_error_bucket",
+        wire_primary_opcode: WIRE_OP_CAUSAL_SLICE,
+        wire_primary_name: "KEEL_OBS_OP_CAUSAL_SLICE",
+        baseline_availability: AvailabilityState.Partial,
+        baseline_adoption: AdoptionState.Controlled,
+        upstream_owner_issue: "KOV-325/KOV-295",
+    })
+    list.push(StdlibProviderSpec {
+        domain: "manager_island",
+        base_fields: "capacity_bytes,retained_bytes,known_owner,reclaim_condition",
+        enhanced_candidates: "birth_sampling,bounded_retention_chain",
+        wire_primary_opcode: WIRE_OP_OVERVIEW,
+        wire_primary_name: "KEEL_OBS_OP_OVERVIEW",
+        baseline_availability: AvailabilityState.Partial,
+        baseline_adoption: AdoptionState.Controlled,
+        upstream_owner_issue: "KOV-407/KOV-295",
+    })
+    list.push(StdlibProviderSpec {
+        domain: "timer_deadline",
+        base_fields: "scheduled_ns,fired_ns,cancelled,owner_operation",
+        enhanced_candidates: "timer_jitter_ns,wakeup_lag",
+        wire_primary_opcode: WIRE_OP_CAUSAL_SLICE,
+        wire_primary_name: "KEEL_OBS_OP_CAUSAL_SLICE",
+        baseline_availability: AvailabilityState.Unsupported,
+        baseline_adoption: AdoptionState.Deferred,
+        upstream_owner_issue: "KOV-285/KOV-295",
+    })
+    list.push(StdlibProviderSpec {
+        domain: "ffi_boundary",
+        base_fields: "enter_exit_ns,caller_task,opaque_reason,platform_visibility",
+        enhanced_candidates: "native_adapter_sample_opt_in",
+        wire_primary_opcode: WIRE_OP_DRILL_DOWN,
+        wire_primary_name: "KEEL_OBS_OP_DRILL_DOWN",
+        baseline_availability: AvailabilityState.Unsupported,
+        baseline_adoption: AdoptionState.Deferred,
+        upstream_owner_issue: "KOV-427/KOV-428",
+    })
+    list.push(StdlibProviderSpec {
+        domain: "code_epoch",
+        base_fields: "active_epoch,pin_reason,retained_code_bytes",
+        enhanced_candidates: "cross_epoch_diff,long_retention_explain",
+        wire_primary_opcode: WIRE_OP_GET_MANIFEST,
+        wire_primary_name: "KEEL_OBS_OP_GET_MANIFEST",
+        baseline_availability: AvailabilityState.Unsupported,
+        baseline_adoption: AdoptionState.Deferred,
+        upstream_owner_issue: "KOV-294/KOV-344",
+    })
+    return list
+}
+
+pub fn map_provider_op_to_wire_opcode(semantic_op: String) -> Option[i64] {
+    if semantic_op == "capabilities" { return Some(WIRE_OP_GET_MANIFEST) }
+    if semantic_op == "enumerate" { return Some(WIRE_OP_OVERVIEW) }
+    if semantic_op == "counters" { return Some(WIRE_OP_OVERVIEW) }
+    if semantic_op == "snapshot" { return Some(WIRE_OP_DRILL_DOWN) }
+    if semantic_op == "relations" { return Some(WIRE_OP_CAUSAL_SLICE) }
+    if semantic_op == "capture_open" { return Some(WIRE_OP_OPEN_LEASE) }
+    if semantic_op == "capture_poll" { return Some(WIRE_OP_POLL_RING) }
+    if semantic_op == "capture_close" { return Some(WIRE_OP_CLOSE_LEASE) }
+    return None
+}
+
+pub fn validate_capability_receipt(
+    receipt: RuntimeCapabilityReceipt,
+    budget: ContractParseBudget,
+) -> Result[bool, ContractRejectCode] {
+    if receipt.schema != CAPABILITY_RECEIPT_SCHEMA_V1 {
+        return Err(ContractRejectCode.UnknownSchema)
+    }
+    if byte_len(receipt.build_id) == 0 ||
+    byte_len(receipt.process_incarnation) == 0 ||
+    byte_len(receipt.baseline_commit) == 0 {
+        return Err(ContractRejectCode.BuildOrEpochInvalid)
+    }
+    if receipt.required_features.len() > budget.max_list_items ||
+    receipt.providers.len() > budget.max_list_items ||
+    receipt.code_epochs.len() > budget.max_list_items {
+        return Err(ContractRejectCode.ListLimitExceeded)
+    }
+    let mut fi = 0
+    while fi < receipt.required_features.len() {
+        let feat = receipt.required_features.index_get(fi)
+        if !is_supported_feature_v1(feat) {
+            return Err(ContractRejectCode.UnknownRequiredFeature)
+        }
+        fi += 1
+    }
+    let mut pi = 0
+    while pi < receipt.providers.len() {
+        let p = receipt.providers.index_get(pi)
+        if p.fields.len() > budget.max_list_items {
+            return Err(ContractRejectCode.ListLimitExceeded)
+        }
+        if availability_state_name(p.availability) == "available" {
+            if !p.has_registered_provider || !p.has_executable_probe || byte_len(p.probe_entry) == 0 {
+                return Err(ContractRejectCode.FakeAvailableWithoutProbe)
+            }
+            if implementation_stage_name(p.stage) == "design_only" ||
+            implementation_stage_name(p.stage) == "code_exists" {
+                return Err(ContractRejectCode.FakeAvailableWithoutProbe)
+            }
+        }
+        pi += 1
+    }
+    return Ok(true)
+}
+
+pub fn validate_result_envelope(
+    env: RuntimeResultEnvelope,
+    budget: ContractParseBudget,
+) -> Result[bool, ContractRejectCode] {
+    if env.schema != RUNTIME_RESULT_SCHEMA_V1 {
+        return Err(ContractRejectCode.UnknownSchema)
+    }
+    if !env.subject.is_well_formed() || byte_len(env.build_id) == 0 {
+        return Err(ContractRejectCode.BuildOrEpochInvalid)
+    }
+    if env.shards.len() > budget.max_list_items ||
+    env.coverage.missing.len() > budget.max_list_items ||
+    env.coverage.dropped_ranges.len() > budget.max_list_items ||
+    env.available_queries.len() > budget.max_list_items {
+        return Err(ContractRejectCode.ListLimitExceeded)
+    }
+    if result_status_name(env.status) == "ok" && env.coverage.has_gaps() {
+        return Err(ContractRejectCode.SilentMissingMasquerade)
+    }
+    return Ok(true)
+}
+
+pub struct NegotiationResult {
+    pub accepted: bool,
+    pub negotiated_schema: String,
+    pub degraded_to_subset: bool,
+    pub reject_reason: String,
+}
+
+pub fn negotiate_client_contract(
+    client_min_schema: String,
+    client_max_schema: String,
+    client_required_features: Vec[String],
+) -> NegotiationResult {
+    let supports_v1 = client_min_schema == CAPABILITY_RECEIPT_SCHEMA_V1 ||
+    client_max_schema == CAPABILITY_RECEIPT_SCHEMA_V1 ||
+    (client_min_schema == "kov.runtime-capabilities.v0" &&
+        starts_with(client_max_schema, "kov.runtime-capabilities.v1"))
+    if !supports_v1 {
+        return NegotiationResult {
+            accepted: false,
+            negotiated_schema: "",
+            degraded_to_subset: false,
+            reject_reason: "incompatible_schema_range",
+        }
+    }
+    let mut i = 0
+    while i < client_required_features.len() {
+        let f = client_required_features.index_get(i)
+        if !is_supported_feature_v1(f) {
+            return NegotiationResult {
+                accepted: false,
+                negotiated_schema: "",
+                degraded_to_subset: false,
+                reject_reason: f"unsupported_required_feature:{f}",
+            }
+        }
+        i += 1
+    }
+    let is_legacy_subset = client_min_schema == "kov.runtime-capabilities.v0"
+    return NegotiationResult {
+        accepted: true,
+        negotiated_schema: CAPABILITY_RECEIPT_SCHEMA_V1,
+        degraded_to_subset: is_legacy_subset,
+        reject_reason: "",
+    }
+}
+
+pub fn build_fixed_baseline_receipt_linux_x64(
+    incarnation: String,
+    build_id: String,
+    symbols_present: bool,
+) -> RuntimeCapabilityReceipt {
+    let req = Vec[String].create()
+    req.push("entity_ref_v1")
+    req.push("per_shard_scope_v1")
+    req.push("bounded_cursor_v1")
+    req.push("typed_evidence_v1")
+    req.push("legacy_wire_v1_map")
+
+    let epochs = Vec[CodeEpochRef].create()
+    epochs.push(CodeEpochRef {
+        epoch_id: "static-epoch-0",
+        authority: "static_single_epoch",
+        available: true,
+    })
+
+    let providers = Vec[ProviderCapability].create()
+
+    let tier0_fields = Vec[String].create()
+    tier0_fields.push("mono_ns")
+    tier0_fields.push("entity_id")
+    tier0_fields.push("generation")
+    tier0_fields.push("site_id")
+    tier0_fields.push("worker_id")
+    tier0_fields.push("scalar_fields_0_1")
+    providers.push(ProviderCapability {
+        kind: "tier0_scalar_probe_ring",
+        version: 1,
+        stage: ImplementationStage.ExecutableProbed,
+        availability: AvailabilityState.Available,
+        adoption: AdoptionState.Controlled,
+        has_registered_provider: true,
+        has_executable_probe: true,
+        probe_entry: "src/runtime/rt_obs_stub.c:keel_obs_request",
+        reason: "28_tier0_sites_32_insn_scalar_vm_single_lease",
+        fields: tier0_fields,
+    })
+
+    let sched_fields = Vec[String].create()
+    sched_fields.push("worker_epoch")
+    sched_fields.push("entity_snap_wire_68b")
+    providers.push(ProviderCapability {
+        kind: "scheduler_snapshot_hook",
+        version: 1,
+        stage: ImplementationStage.CodeExists,
+        availability: AvailabilityState.Partial,
+        adoption: AdoptionState.Controlled,
+        has_registered_provider: true,
+        has_executable_probe: true,
+        probe_entry: "src/obs/obs_client.cpp:Client::drill_down",
+        reason: "optional_callback_not_default_wired_to_kov295_producer",
+        fields: sched_fields,
+    })
+
+    let proj_fields = Vec[String].create()
+    providers.push(ProviderCapability {
+        kind: "typed_value_projection",
+        version: 1,
+        stage: ImplementationStage.DesignOnly,
+        availability: AvailabilityState.Unsupported,
+        adoption: AdoptionState.Deferred,
+        has_registered_provider: false,
+        has_executable_probe: false,
+        probe_entry: "",
+        reason: "awaiting_kov388_adr_and_kov398_compiler_projection",
+        fields: proj_fields,
+    })
+
+    let fstack_fields = Vec[String].create()
+    providers.push(ProviderCapability {
+        kind: "foreign_stack_walk",
+        version: 1,
+        stage: ImplementationStage.DesignOnly,
+        availability: AvailabilityState.Unsupported,
+        adoption: AdoptionState.Rejected,
+        has_registered_provider: false,
+        has_executable_probe: false,
+        probe_entry: "",
+        reason: "opaque_ffi_boundary_no_arbitrary_native_unwind",
+        fields: fstack_fields,
+    })
+
+    let sym_digest = if symbols_present {
+        "sha256:8bea5cd6179acd7510cce291e7e3dad055606f1b000000000000000000000001"
+    } else {
+        ""
+    }
+    return RuntimeCapabilityReceipt {
+        schema: CAPABILITY_RECEIPT_SCHEMA_V1,
+        min_compatible_schema: CAPABILITY_RECEIPT_SCHEMA_V1,
+        required_features: req,
+        baseline_commit: BASELINE_COMMIT_SHA,
+        process_incarnation: incarnation,
+        build_id: build_id,
+        code_epochs: epochs,
+        target_os: "linux",
+        target_arch: "x86_64",
+        runtime_abi: "kovar.rt.v0.4",
+        build_profile: BuildProfile.Production,
+        inspectable_enabled: false,
+        providers: providers,
+        capture_site_manifest: LEGACY_OBS_MANIFEST_SCHEMA_V1,
+        projection_manifest_state: "unsupported",
+        max_sessions: 1,
+        max_pred_insns: 32,
+        max_page_bytes: 65536,
+        max_work_units: 8192,
+        history_recording: false,
+        history_available_window: "lease_bounded_only",
+        history_loss_reason: "kov295_always_on_history_not_merged_at_8bea5cd6",
+        symbols_digest: sym_digest,
+        source_map_digest: sym_digest,
+        symbols_available: symbols_present,
+    }
+}
+
+pub fn make_missing_history_or_symbol_envelope(
+    subject: EntityRef,
+    build_id: String,
+    code_epoch: String,
+    provider_connected: bool,
+    history_recorded: bool,
+    symbols_present: bool,
+    work_units: i64,
+) -> RuntimeResultEnvelope {
+    let shards = Vec[ShardSampleMeta].create()
+    let missing = Vec[String].create()
+    let dropped = Vec[DroppedRange].create()
+    let queries = Vec[String].create()
+
+    let mut status = ResultStatus.Ok
+    let mut err_code = ""
+    if !provider_connected {
+        status = ResultStatus.Unavailable
+        err_code = "provider_disconnected"
+        missing.push("provider_connection")
+    } else if !history_recorded {
+        status = ResultStatus.Unavailable
+        err_code = "history_not_recorded"
+        missing.push("always_on_history_ring")
+        queries.push("overview")
+    } else if !symbols_present {
+        status = ResultStatus.Partial
+        err_code = "symbols_unavailable_raw_ids_only"
+        missing.push("symbols_sidecar")
+        queries.push("drill_down")
+    } else {
+        queries.push("drill_down")
+        queries.push("causal_slice")
+    }
+
+    return RuntimeResultEnvelope {
+        schema: RUNTIME_RESULT_SCHEMA_V1,
+        status: status,
+        error_code: err_code,
+        lifecycle: if provider_connected { CaptureLifecycle.Sealed } else { CaptureLifecycle.Expired },
+        subject: subject,
+        build_id: build_id,
+        code_epoch: code_epoch,
+        symbolization_available: provider_connected && symbols_present,
+        window_start_ns: 1000,
+        window_end_ns: 2000,
+        scope: CaptureScope.PerShard,
+        consistency: CaptureConsistency.EntityConsistent,
+        shards: shards,
+        coverage: CoverageSummary {
+            missing: missing,
+            dropped_ranges: dropped,
+            truncation: "none",
+        },
+        data_summary_json: if provider_connected && history_recorded {
+            "{\"raw_site_id\":10}"
+        } else {
+            "{}"
+        },
+        next_cursor: "",
+        available_queries: queries,
+        cost: ResultCost {
+            work_units: work_units,
+            copied_bytes: 0,
+            charged_attempts: 1,
+        },
+    }
+}
