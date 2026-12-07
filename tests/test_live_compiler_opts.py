@@ -32,6 +32,11 @@ class CompilerOpts(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
+    def function_ir(self, ir, name):
+        definition = re.search(rf"^define [^\n]* @keel_fn_{name}\(.*?^}}", ir, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(definition, name)
+        return definition[0]
+
     def test_native_scalar_and_wasm_pointer_layout(self):
         triple = {
             ("Darwin", "arm64"): "arm64-apple-darwin",
@@ -178,9 +183,7 @@ fn main() {
                 intrinsic = rf"@llvm\.{direction}\.i{width}\("
                 self.assertEqual(len(re.findall(rf"(?m)^declare i{width} {intrinsic}", ir)), 1)
                 self.assertRegex(ir, rf"call i{width} {intrinsic}")
-        signed = re.search(r"^define [^\n]* @keel_fn_signed\(.*?^}", ir, re.MULTILINE | re.DOTALL)
-        self.assertIsNotNone(signed)
-        self.assertIn("ashr", signed[0].split("@keel_fn_signed(", 1)[1])
+        self.assertIn("ashr", self.function_ir(ir, "signed"))
         output = self.root / ("app.exe" if platform.system() == "Windows" else "app")
         self.kova("build", self.source, "--release", "-o", output)
         subprocess.run([output], check=True, timeout=30)
@@ -207,6 +210,93 @@ fn main() {
             trapped = subprocess.run([output, *args], capture_output=True, text=True, timeout=30)
             self.assertNotEqual(trapped.returncode, 0)
             self.assertIn(diagnostic, trapped.stderr)
+
+    def test_counted_loops_elide_checks_for_fixed_arrays_and_slices(self):
+        self.source.write_text("""
+fn fixed(data: [4]u64) -> u64 {
+    let mut total: u64 = 0
+    for i in 0..4 { total = total.wrapping_add(data[i]) }
+    return total
+}
+fn range(data: []u64) -> u64 {
+    let mut total: u64 = 0
+    let n = data.len()
+    for i in 0..n { total = total.wrapping_add(data[i]) }
+    return total
+}
+fn counted(data: []u64) -> u64 {
+    let mut i: i64 = 0
+    let mut total: u64 = 0
+    while i < data.len() {
+        total = total.wrapping_add(data[i])
+        i += 1
+    }
+    return total
+}
+fn main() {
+    let data: [4]u64 = [3, 5, 7, 11]
+    assert_eq(fixed(data), 26)
+    assert_eq(range(data[0..4]), 26)
+    assert_eq(counted(data[0..4]), 26)
+    assert_eq(range(data[0..0]), 0)
+    assert_eq(counted(data[0..0]), 0)
+}
+""")
+        ir = self.kova("check", self.source, "--emit-llvm", "--opt=0")
+        for name in ("fixed", "range", "counted"):
+            body = self.function_ir(ir, name)
+            self.assertIn("getelementptr inbounds", body)
+            self.assertIn("add nsw i64", body)
+            self.assertNotIn("@keel_trap_with_kind", body)
+        output = self.root / ("app.exe" if platform.system() == "Windows" else "app")
+        self.kova("build", self.source, "--release", "-o", output)
+        subprocess.run([output], check=True, timeout=30)
+
+    def test_bounds_checks_survive_unproven_loops(self):
+        cases = [
+            ("negative", "let mut i = -1; while i < data.len() { return data[i] }; return 0"),
+            ("shortened", """
+                let mut slice = data
+                let n = slice.len()
+                for i in 0..n { slice = data[0..0]; return slice[i] }
+                return 0
+            """),
+            ("step", """
+                let mut i = 0
+                while i < data.len() { i += 2; return data[i] }
+                return 0
+            """),
+            ("nonmonotone", """
+                let mut i = 0
+                while i < data.len() { i -= 1; return data[i] }
+                return 0
+            """),
+            ("unrelated_bound", "for i in 0..n { if i > 0 { return data[i] } }; return 0"),
+            ("out_of_range_constant", "for i in 0..data.len() { return data[1] }; return 0"),
+        ]
+        definitions = [f"fn {name}(data: []i64, n: i64) -> i64 {{ {body} }}" for name, body in cases]
+        dispatch = [f"if argc == {i + 1} {{ return {name}(data, 2) }}"
+                    for i, (name, _) in enumerate(cases)]
+        self.source.write_text("\n".join([
+            'extern "C" fn keel_argc() -> i64',
+            *definitions,
+            "fn main() -> i64 {",
+            "let data: []i64 = [17]",
+            "let argc = unsafe { keel_argc() }",
+            *dispatch,
+            "return 0",
+            "}",
+        ]))
+        ir = self.kova("check", self.source, "--emit-llvm", "--opt=0")
+        for name, _ in cases:
+            self.assertIn("@keel_trap_with_kind(i32 2", self.function_ir(ir, name))
+        output = self.root / ("app.exe" if platform.system() == "Windows" else "app")
+        self.kova("build", self.source, "--release", "-o", output)
+        for i, (name, _) in enumerate(cases):
+            with self.subTest(name=name):
+                trapped = subprocess.run([output, *(["extra"] * i)], capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(trapped.returncode, 0)
+                self.assertIn("slice index out of bounds", trapped.stderr)
 
 
 if __name__ == "__main__":
