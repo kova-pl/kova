@@ -1,0 +1,113 @@
+package compiler_opt_tests
+
+import stage1.opt.target_layout.{
+    AbiExtension, AbiMode, RegisterClass, ScalarType, TargetLayout, array_layout, classify_abi,
+    layout_target, record_layout, scalar_layout
+}
+
+@test("natural record padding and array stride match the four target ABIs")
+fn natural_layout() {
+    let u8_layout = scalar_layout(ScalarType.U8)
+    let ptr = scalar_layout(ScalarType.Pointer)
+    let u16_layout = scalar_layout(ScalarType.U16)
+    let Some(record) = record_layout([u8_layout, ptr, u16_layout]) else { assert(false); return }
+    defer record.offsets.destroy()
+    let Some(array) = array_layout(record.value, 3) else { assert(false); return }
+    let Some(outer) = record_layout([u8_layout, array, u16_layout]) else { assert(false); return }
+    defer outer.offsets.destroy()
+
+    assert_eq(u8_layout.size(), 1)
+    assert_eq(u16_layout.align(), 2)
+    assert_eq(ptr.size(), 8)
+    assert_eq(ptr.align(), 8)
+    assert_eq(record.value.size(), 24)
+    assert_eq(record.value.align(), 8)
+    assert_eq(record.offsets.index_get(0), 0)
+    assert_eq(record.offsets.index_get(1), 8)
+    assert_eq(record.offsets.index_get(2), 16)
+    assert_eq(array.size(), 72)
+    assert_eq(outer.offsets.index_get(1), 8)
+    assert_eq(outer.offsets.index_get(2), 80)
+    assert_eq(outer.value.size(), 88)
+
+    for triple in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+                   "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+        let Some(target) = layout_target(triple) else { assert(false); return }
+        assert(classify_abi(target, outer.value, true).mode == AbiMode.HiddenSret)
+    }
+    assert(layout_target("wasm32-unknown-unknown").is_none())
+    assert(array_layout(ptr, 9223372036854775807).is_none())
+    assert(array_layout(ptr, -1).is_none())
+    let Some(huge) = array_layout(u8_layout, 9223372036854775807) else { assert(false); return }
+    assert(record_layout([huge, ptr]).is_none())
+}
+
+@test("Win64 passes a 16-byte pair indirectly")
+fn pair_abi() {
+    let wide = scalar_layout(ScalarType.I64)
+    let Some(pair) = record_layout([wide, wide]) else { assert(false); return }
+    defer pair.offsets.destroy()
+    assert_eq(pair.value.size(), 16)
+    assert_eq(pair.value.align(), 8)
+    assert_eq(pair.offsets.index_get(1), 8)
+    let win = TargetLayout.WindowsX86_64
+    assert(classify_abi(win, pair.value, false).mode == AbiMode.Indirect)
+    assert(classify_abi(win, pair.value, true).mode == AbiMode.HiddenSret)
+    for target in [TargetLayout.LinuxX86_64, TargetLayout.LinuxAarch64, TargetLayout.MacosArm64] {
+        for returning in [false, true] {
+            let abi = classify_abi(target, pair.value, returning)
+            assert(abi.mode == AbiMode.Registers)
+            assert_eq(abi.registers, 2)
+            assert(abi.first == RegisterClass.Integer && abi.second == RegisterClass.Integer)
+        }
+    }
+    let Some(narrow) = array_layout(scalar_layout(ScalarType.I16), 3) else { assert(false); return }
+    assert_eq(narrow.size(), 6)
+    assert(classify_abi(win, narrow, false).mode == AbiMode.Indirect)
+    let Some(one) = record_layout([wide]) else { assert(false); return }
+    defer one.offsets.destroy()
+    assert_eq(classify_abi(win, one.value, true).registers, 1)
+}
+
+@test("AArch64 preserves nested HFAs and SysV merges classes by eightbyte")
+fn floating_abi() {
+    let f64_layout = scalar_layout(ScalarType.F64)
+    let f32_layout = scalar_layout(ScalarType.F32)
+    let u32_layout = scalar_layout(ScalarType.U32)
+    let Some(two) = array_layout(f64_layout, 2) else { assert(false); return }
+    let Some(hfa) = record_layout([two, f64_layout]) else { assert(false); return }
+    defer hfa.offsets.destroy()
+    assert_eq(hfa.value.size(), 24)
+    for arm in [TargetLayout.LinuxAarch64, TargetLayout.MacosArm64] {
+        let abi = classify_abi(arm, hfa.value, true)
+        assert(abi.mode == AbiMode.Hfa)
+        assert_eq(abi.hfa_element_bytes, 8)
+        assert_eq(abi.registers, 3)
+    }
+    let sysv = TargetLayout.LinuxX86_64
+    assert(classify_abi(sysv, hfa.value, false).mode == AbiMode.StackByValue)
+    assert(classify_abi(sysv, hfa.value, true).mode == AbiMode.HiddenSret)
+    let Some(mixed) = record_layout([f32_layout, u32_layout, f64_layout]) else { assert(false); return }
+    defer mixed.offsets.destroy()
+    let abi = classify_abi(sysv, mixed.value, true)
+    assert(abi.first == RegisterClass.Integer)
+    assert(abi.second == RegisterClass.Floating)
+    assert_eq(abi.registers, 2)
+    assert(classify_abi(TargetLayout.MacosArm64, mixed.value, true).mode == AbiMode.Registers)
+}
+
+@test("scalar extension follows each target calling convention")
+fn narrow_scalar_abi() {
+    let signed = scalar_layout(ScalarType.I8)
+    let unsigned = scalar_layout(ScalarType.U16)
+    for target in [TargetLayout.LinuxX86_64, TargetLayout.MacosArm64] {
+        assert(classify_abi(target, signed, true).extension == AbiExtension.Sign)
+        assert(classify_abi(target, unsigned, false).extension == AbiExtension.Zero)
+    }
+    for target in [TargetLayout.LinuxAarch64, TargetLayout.WindowsX86_64] {
+        assert(classify_abi(target, signed, false).extension == AbiExtension.None)
+    }
+    let boolean = scalar_layout(ScalarType.Bool)
+    assert_eq(boolean.size(), 1)
+    assert(classify_abi(TargetLayout.WindowsX86_64, boolean, true).extension == AbiExtension.Zero)
+}

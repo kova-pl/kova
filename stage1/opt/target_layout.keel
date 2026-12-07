@@ -1,0 +1,219 @@
+package target_layout
+
+import std.collections.{Vec}
+
+pub enum TargetLayout { LinuxX86_64, LinuxAarch64, MacosArm64, WindowsX86_64 }
+
+pub fn layout_target(triple: String) -> Option[TargetLayout] {
+    if triple == "linux-x86_64" || triple == "x86_64-unknown-linux-gnu" {
+        return Some(TargetLayout.LinuxX86_64)
+    }
+    if triple == "linux-aarch64" || triple == "aarch64-unknown-linux-gnu" {
+        return Some(TargetLayout.LinuxAarch64)
+    }
+    if triple == "macos-arm64" || triple == "arm64-apple-darwin" || triple == "aarch64-apple-darwin" {
+        return Some(TargetLayout.MacosArm64)
+    }
+    if triple == "windows-x86_64" || triple == "x86_64-pc-windows-msvc" {
+        return Some(TargetLayout.WindowsX86_64)
+    }
+    return None
+}
+
+pub enum ScalarType { Bool, I8, U8, I16, U16, I32, U32, I64, U64, Pointer, F32, F64 }
+
+// Natural C layout of the N-02 scalar, array and record types. All four
+// targets share the same byte layout for these types. Summaries are composed
+// bottom-up so repeated ABI queries never need to visit the fields again.
+pub struct TypeLayout {
+    bytes: i64,
+    alignment: i64,
+    scalar: Option[ScalarType],
+    integer_bytes: i64,
+    float_bytes: i64,
+    hfa_width: i64,
+    hfa_count: i64,
+}
+
+impl TypeLayout {
+    pub fn size(self) -> i64 { return self.bytes }
+    pub fn align(self) -> i64 { return self.alignment }
+}
+
+pub struct RecordLayout {
+    pub value: TypeLayout,
+    pub offsets: Vec[i64],
+}
+
+pub fn scalar_layout(kind: ScalarType) -> TypeLayout {
+    let width = match kind {
+        ScalarType.Bool | ScalarType.I8 | ScalarType.U8 => 1,
+        ScalarType.I16 | ScalarType.U16 => 2,
+        ScalarType.I32 | ScalarType.U32 | ScalarType.F32 => 4,
+        _ => 8,
+    }
+    let float = kind == ScalarType.F32 || kind == ScalarType.F64
+    let mask = (1 << width) - 1
+    return TypeLayout {
+        bytes: width, alignment: width, scalar: Some(kind),
+        integer_bytes: if float { 0 } else { mask },
+        float_bytes: if float { mask } else { 0 },
+        hfa_width: if float { width } else { 0 },
+        hfa_count: if float { 1 } else { 0 },
+    }
+}
+
+const MAX_SIZE: i64 = 9223372036854775807
+
+pub fn array_layout(element: TypeLayout, count: i64) -> Option[TypeLayout] {
+    if count <= 0 || count > MAX_SIZE / element.bytes { return None }
+    let size = element.bytes * count
+    let mut int_bytes = 0
+    let mut float_bytes = 0
+    if size <= 16 {
+        for i in 0..count {
+            let offset = i * element.bytes
+            int_bytes |= element.integer_bytes << offset
+            float_bytes |= element.float_bytes << offset
+        }
+    }
+    let hfa = element.hfa_count > 0 && count <= 4 / element.hfa_count
+    return Some(TypeLayout {
+        bytes: size, alignment: element.alignment, scalar: None,
+        integer_bytes: int_bytes, float_bytes: float_bytes,
+        hfa_width: if hfa { element.hfa_width } else { 0 },
+        hfa_count: if hfa { count * element.hfa_count } else { 0 },
+    })
+}
+
+fn align_offset(offset: i64, alignment: i64) -> Option[i64] {
+    let padding = (alignment - offset % alignment) % alignment
+    if padding > MAX_SIZE - offset { return None }
+    return Some(offset + padding)
+}
+
+// The caller owns offsets and releases them with Vec.destroy().
+pub fn record_layout(fields: []TypeLayout) -> Option[RecordLayout] {
+    if fields.len() == 0 { return None }
+    let offsets = Vec[i64].new()
+    let mut complete = false
+    defer { if !complete { offsets.destroy() } }
+    let mut end = 0
+    let mut alignment = 1
+    let mut int_bytes = 0
+    let mut float_bytes = 0
+    let mut homogeneous = true
+    let mut hfa_width = 0
+    let mut hfa_count = 0
+    for field in fields {
+        let Some(offset) = align_offset(end, field.alignment) else { return None }
+        if field.bytes > MAX_SIZE - offset { return None }
+        end = offset + field.bytes
+        offsets.push(offset)
+        if field.alignment > alignment { alignment = field.alignment }
+        // Mask bits identify bytes occupied by scalar leaves. Aggregates
+        // larger than two eightbytes use memory under SysV.
+        if end <= 16 {
+            int_bytes |= field.integer_bytes << offset
+            float_bytes |= field.float_bytes << offset
+        }
+        if homogeneous {
+            homogeneous = field.hfa_count > 0 && field.hfa_count <= 4 - hfa_count &&
+                (hfa_width == 0 || field.hfa_width == hfa_width)
+            hfa_width = field.hfa_width
+            hfa_count += field.hfa_count
+        }
+    }
+    let Some(size) = align_offset(end, alignment) else { return None }
+    complete = true
+    return Some(RecordLayout {
+        value: TypeLayout {
+            bytes: size, alignment: alignment, scalar: None,
+            integer_bytes: int_bytes, float_bytes: float_bytes,
+            hfa_width: if homogeneous { hfa_width } else { 0 },
+            hfa_count: if homogeneous { hfa_count } else { 0 },
+        },
+        offsets: offsets,
+    })
+}
+
+pub enum AbiMode { Scalar, Registers, Hfa, StackByValue, Indirect, HiddenSret }
+pub enum RegisterClass { Unused, Integer, Floating }
+pub enum AbiExtension { None, Sign, Zero }
+
+pub struct AbiPassing {
+    pub mode: AbiMode,
+    pub registers: i64,
+    pub first: RegisterClass,
+    pub second: RegisterClass,
+    pub hfa_element_bytes: i64,
+    pub extension: AbiExtension,
+}
+
+fn classify_eightbyte(int_bytes: i64, float_bytes: i64) -> RegisterClass {
+    if (int_bytes & 255) != 0 { return RegisterClass.Integer }
+    if (float_bytes & 255) != 0 { return RegisterClass.Floating }
+    return RegisterClass.Unused
+}
+
+fn indirect(target: TargetLayout, returning: bool) -> AbiPassing {
+    return AbiPassing {
+        mode: if returning { AbiMode.HiddenSret }
+            else if target == TargetLayout.LinuxX86_64 { AbiMode.StackByValue }
+            else { AbiMode.Indirect },
+        registers: 0, first: RegisterClass.Unused, second: RegisterClass.Unused,
+        hfa_element_bytes: 0, extension: AbiExtension.None,
+    }
+}
+
+fn scalar_extension(target: TargetLayout, kind: ScalarType) -> AbiExtension {
+    if kind == ScalarType.Bool && target == TargetLayout.WindowsX86_64 { return AbiExtension.Zero }
+    if target != TargetLayout.LinuxX86_64 && target != TargetLayout.MacosArm64 {
+        return AbiExtension.None
+    }
+    return match kind {
+        ScalarType.I8 | ScalarType.I16 => AbiExtension.Sign,
+        ScalarType.Bool | ScalarType.U8 | ScalarType.U16 => AbiExtension.Zero,
+        _ => AbiExtension.None,
+    }
+}
+
+// Classify one value before accounting for register pressure from other
+// arguments. Indirect arguments carry a pointer to the caller's copy.
+pub fn classify_abi(target: TargetLayout, layout: TypeLayout, returning: bool) -> AbiPassing {
+    let unused = RegisterClass.Unused
+    let integer = RegisterClass.Integer
+    let floating = RegisterClass.Floating
+    if let Some(kind) = layout.scalar {
+        return AbiPassing {
+            mode: AbiMode.Scalar, registers: 1,
+            first: if layout.hfa_count == 1 { floating } else { integer },
+            second: unused, hfa_element_bytes: 0, extension: scalar_extension(target, kind),
+        }
+    }
+    let arm = target == TargetLayout.LinuxAarch64 || target == TargetLayout.MacosArm64
+    if arm && layout.hfa_count > 0 {
+        return AbiPassing {
+            mode: AbiMode.Hfa, registers: layout.hfa_count, first: floating,
+            second: if layout.hfa_count > 1 { floating } else { unused },
+            hfa_element_bytes: layout.hfa_width, extension: AbiExtension.None,
+        }
+    }
+    let size = layout.bytes
+    if target == TargetLayout.WindowsX86_64 {
+        if size > 8 || (size & (size - 1)) != 0 { return indirect(target, returning) }
+    } else if size > 16 {
+        return indirect(target, returning)
+    }
+    let mut first = integer
+    let mut second = if size > 8 { integer } else { unused }
+    if target == TargetLayout.LinuxX86_64 {
+        first = classify_eightbyte(layout.integer_bytes, layout.float_bytes)
+        second = classify_eightbyte(layout.integer_bytes >> 8, layout.float_bytes >> 8)
+    }
+    return AbiPassing {
+        mode: AbiMode.Registers,
+        registers: (if first == unused { 0 } else { 1 }) + (if second == unused { 0 } else { 1 }),
+        first: first, second: second, hfa_element_bytes: 0, extension: AbiExtension.None,
+    }
+}
