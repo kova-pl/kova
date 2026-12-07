@@ -29,6 +29,9 @@ class TestKov760G13Status(unittest.TestCase):
                 "g03_pressure_sampler.keel",
                 "g04_whole_profile_ledger.keel",
                 "g05_feedback_controller.keel",
+                "g06_recoverable_wal.keel",
+                "g07_compiler_pipeline_adapter.keel",
+                "g08_test_runner_adapter.keel",
                 "g13_status_explain.keel",
             ):
                 shutil.copy2(REPO_ROOT / "stage1/arg_governor" / name, pkg / name)

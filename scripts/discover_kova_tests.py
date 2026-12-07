@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import contextmanager, nullcontext
+from dataclasses import asdict, dataclass
+import errno
 import fnmatch
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -34,6 +38,85 @@ SINGLE_TEST_ATTRIBUTE = re.compile(r"[ \t]*@test(?:[ \t]*\(.*\)|[ \t]*)")
 
 class DiscoveryError(ValueError):
     """A user-facing discovery or execution failure."""
+
+
+@dataclass(frozen=True)
+class JobBudget:
+    workers: int
+    shared_slots: int
+    source: str
+
+
+def select_job_budget(root: Path, compiler: Path, requested: int | None, suites: int) -> JobBudget:
+    slots, source = 1, "conservative-fallback"
+    try:
+        result = subprocess.run(
+            [str(compiler), "resources", "status", "--json"],
+            cwd=root, capture_output=True, timeout=10, check=False,
+        )
+        status = json.loads(result.stdout) if result.returncode == 0 else None
+        if isinstance(status, dict) and status.get("schema") == "kova.arg.status.v1":
+            jobs = status.get("test_jobs")
+            if type(jobs) is int and jobs > 0:
+                slots, source = jobs, "kova-resources"
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    try:
+        cap = int(os.environ.get("KOVA_MAX_JOBS", ""))
+    except ValueError:
+        cap = 0
+    if cap > 0:
+        slots = min(slots, cap)
+    return JobBudget(min(slots, requested or slots, suites), slots, source)
+
+
+def job_slot_directory() -> Path:
+    if os.name == "nt":
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        directory = local / "Kova" / "test-slots"
+        directory.mkdir(parents=True, exist_ok=True)
+        return directory
+    # TMPDIR can differ across worktrees. The slots must share an inode namespace.
+    uid = os.getuid()
+    directory = Path("/tmp") / f"kova-test-slots-{uid}"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or info.st_mode & 0o077:
+        raise DiscoveryError(f"test slot directory must be private to the current user: {directory}")
+    return directory
+
+
+def try_lock_slot(fd: int) -> bool:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+            return False
+        raise
+    return True
+
+
+@contextmanager
+def shared_job_slot(directory: Path, slots: int):
+    # Keep the files in place so a waiter and holder always lock the same inode.
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    while True:
+        for slot in range(slots):
+            fd = os.open(directory / str(slot), flags, 0o600)
+            try:
+                if try_lock_slot(fd):
+                    yield
+                    return
+            finally:
+                os.close(fd)
+        time.sleep(0.05)
 
 
 def suite_root(root: Path, configured: str) -> Path:
@@ -210,9 +293,12 @@ def run_all(
     *,
     parallel: int,
     timeout: float | None = None,
+    shared_slots: int | None = None,
 ) -> list[dict]:
     if not suites:
         return []
+    slot_directory = job_slot_directory() if shared_slots is not None else None
+
     with (
         tempfile.TemporaryDirectory(prefix="kova-discovery-") as temporary,
         ThreadPoolExecutor(max_workers=min(parallel, len(suites))) as executor,
@@ -228,10 +314,16 @@ def run_all(
                 shutil.copy2(module, cache_sources)
             for suite in cache_suites:
                 staged[suite] = Path(shutil.copy2(suite, cache_sources))
-        futures = [
-            executor.submit(run_suite, root, compiler, suite, timeout, source=staged.get(suite))
-            for suite in suites
-        ]
+        def execute(suite: Path) -> dict:
+            slot = (
+                shared_job_slot(slot_directory, shared_slots)
+                if slot_directory is not None and shared_slots is not None
+                else nullcontext()
+            )
+            with slot:
+                return run_suite(root, compiler, suite, timeout, source=staged.get(suite))
+
+        futures = [executor.submit(execute, suite) for suite in suites]
         results = [future.result() for future in as_completed(futures)]
     return sorted(results, key=lambda item: item["suite"])
 
@@ -304,19 +396,26 @@ def command_run(args: argparse.Namespace) -> int:
         if not suites:
             print("discover_kova_tests: no pure-Kova test suites matched", file=sys.stderr)
             return 2
+        budget = None
         if args.check:
             results = [check_suite(args.root, suite) for suite in suites]
         else:
+            budget = select_job_budget(args.root, compiler, args.parallel, len(suites))
             results = run_all(
                 args.root, suites, compiler,
-                parallel=args.parallel,
+                parallel=budget.workers,
                 timeout=args.timeout,
+                shared_slots=budget.shared_slots,
             )
         summary = summarize(results, time.monotonic() - started)
+        if budget is not None:
+            summary["job_budget"] = asdict(budget)
         if args.json:
             document = {"summary": summary, "results": results}
             print(json.dumps(document, sort_keys=True))
         else:
+            if budget is not None:
+                print(f"{budget.workers} test workers, {budget.shared_slots} shared slots ({budget.source})")
             print(render_text(summary, results), end="")
         return 0 if summary["failed"] == 0 else 1
     except (OSError, DiscoveryError) as error:
@@ -355,7 +454,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--list", action="store_true", help="list discovered suites")
     parser.add_argument("--compiler", help="kova/keelc executable")
-    parser.add_argument("--parallel", type=positive_int, default=max(1, os.cpu_count() or 1))
+    parser.add_argument(
+        "--parallel", type=positive_int,
+        help="cap local workers within the shared kova resources budget (also capped by KOVA_MAX_JOBS)",
+    )
     parser.add_argument("--filter", help="fnmatch glob against repository-relative paths")
     parser.add_argument("--json", action="store_true", help="emit JSON")
     parser.add_argument("--timeout", type=positive_float, help="per-suite timeout in seconds")
