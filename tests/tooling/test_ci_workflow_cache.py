@@ -51,13 +51,18 @@ class WorkflowCacheTests(unittest.TestCase):
             "paths": [
                 "scripts/install.sh",
                 "scripts/install.ps1",
+                "scripts/package_release.sh",
+                "scripts/package_release.ps1",
+                "scripts/build_sysroot_stubs.py",
+                "scripts/smoke_baremetal_sdk.sh",
                 "tests/test_install_scripts.py",
                 ".github/workflows/release-smoke.yml",
             ],
         })
         for name, job in workflow["jobs"].items():
             with self.subTest(job=name):
-                self.assertEqual(job.get("if"), DRAFT_PR_GUARD)
+                expected = "github.event_name == 'workflow_dispatch'" if name == "baremetal" else DRAFT_PR_GUARD
+                self.assertEqual(job.get("if"), expected)
 
     def assert_cache_layers(self, steps, layers):
         by_id = {step["id"]: step for step in steps if "id" in step}
