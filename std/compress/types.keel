@@ -739,48 +739,31 @@ pub fn validate_safe_archive_path(path: String) -> Result[String, CompressErr] {
     return validate_safe_archive_path_range(raw, 0, raw.len(), false)
 }
 
-// Caller-owned stack/inline buffer for `@no_alloc` hot-path compression and decompression
-// (mirrors `std.alloc.FixedBufferAllocator` without touching heap or `context.mem`).
-// Packing bytes into words keeps the by-value Wasm ABI below its parameter limit.
+// Zero-allocation LZ4 buffer over mutable storage supplied by the caller.
+// The buffer and any slices it exposes borrow that storage.
 pub struct CompressFixedBuf {
-    words: [512]u64,
+    storage: []mut u8,
     pub len: i64,
-    pub capacity: i64,
 }
 
 impl CompressFixedBuf {
     @no_alloc
     @pure
-    pub fn create(capacity: i64) -> CompressFixedBuf {
-        let cap = if capacity < 0 { 0 } else if capacity > 4096 { 4096 } else { capacity }
-        return CompressFixedBuf {
-            words: [0; 512],
-            len: 0,
-            capacity: cap,
-        }
+    pub fn create(storage: []mut u8) -> CompressFixedBuf {
+        return CompressFixedBuf { storage: storage, len: 0 }
     }
 
     @no_alloc
     @pure
     pub fn at(self, index: i64) -> u8 {
-        if index < 0 || index >= self.len {
-            return to_u8(0)
-        }
-        return self.read_byte(index)
+        if index < 0 || index >= self.len { return to_u8(0) }
+        return self.storage[index]
     }
 
     @no_alloc
     @pure
-    fn read_byte(self, index: i64) -> u8 {
-        let shift = to_u64((index % 8) * 8)
-        return u64_to_u8(self.words[index / 8] >> shift)
-    }
-
-    @no_alloc
-    fn set_byte(mut self, index: i64, byte: u8) {
-        let word = index / 8
-        let shift = to_u64((index % 8) * 8)
-        let mask = to_u64(255) << shift
-        self.words[word] = (self.words[word] & ~mask) | (u8_to_u64(byte) << shift)
+    pub fn bytes(self) -> []u8 {
+        let [..used] = self.storage[0..self.len]
+        return used
     }
 }

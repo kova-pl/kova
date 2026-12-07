@@ -9,7 +9,7 @@ import std.encoding.{ByteString, hex_encode_bytes}
 import std.io.{MemoryReader, MemoryWriter}
 
 @no_alloc
-fn verify_no_alloc_hot_paths() -> i64 {
+fn verify_no_alloc_hot_paths(packed: []mut u8, unpacked: []mut u8) -> i64 {
     let mut src_arr: [64]u8 = [0 as u8; 64]
     let mut i = 0
     while i < 64 {
@@ -17,21 +17,15 @@ fn verify_no_alloc_hot_paths() -> i64 {
         src_arr[i] = (65 + (i & 3)) as u8
         i += 1
     }
-    let comp_buf = CompressFixedBuf.create(128)
+    let comp_buf = CompressFixedBuf.create(packed)
     let comp_out = lz4_block_compress_fixed(src_arr[0..64], comp_buf) catch { return -1 }
     let comp_len = comp_out.len
     if comp_len <= 0 || comp_len >= 64 {
         return -2
     }
-    let mut packed: [128]u8 = [0; 128]
-    i = 0
-    while i < comp_len {
-        packed[i] = comp_out.at(i)
-        i += 1
-    }
     let limits = DecompressLimits.strict(64, 16, 65536)
-    let dec_buf = CompressFixedBuf.create(64)
-    let dec_out = lz4_block_decompress_fixed(packed[0..comp_len], dec_buf, limits) catch { return -3 }
+    let dec_buf = CompressFixedBuf.create(unpacked)
+    let dec_out = lz4_block_decompress_fixed(comp_out.bytes(), dec_buf, limits) catch { return -3 }
     if dec_out.len != 64 {
         return -4
     }
@@ -61,6 +55,20 @@ fn verify_no_alloc_hot_paths() -> i64 {
         return -13
     }
     return comp_len
+}
+
+fn run_no_alloc_hot_paths() -> i64 {
+    let packed: []mut u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    let unpacked: []mut u8 = [
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    return verify_no_alloc_hot_paths(packed, unpacked)
 }
 
 fn make_sample_payload(kind: i64) -> ByteBuffer {
@@ -291,7 +299,7 @@ fn verify_pax_tar_and_multi_method_zip() -> void {
 
 @test("std.compress @no_alloc hot-path codecs and checksums")
 fn std_compress_no_alloc_hot_path_codecs_and_checksums() -> void {
-    let comp_len = verify_no_alloc_hot_paths()
+    let comp_len = run_no_alloc_hot_paths()
     assert_eq(if comp_len > 0 && comp_len < 32 { 1 } else { 0 }, 1)
 }
 
@@ -308,7 +316,7 @@ fn std_compress_multi_entry_PAX_Tar_and_Stored_Deflate_Zstd_Zip() -> void {
 }
 
 fn main() -> i64 {
-    let comp_len = verify_no_alloc_hot_paths()
+    let comp_len = run_no_alloc_hot_paths()
     assert_eq(if comp_len > 0 && comp_len < 32 { 1 } else { 0 }, 1)
     println("PASS @no_alloc LZ4/Deflate slice codecs & RFC checksums")
 
