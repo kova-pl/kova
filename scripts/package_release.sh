@@ -113,7 +113,7 @@ for runtime_glob in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt
         install -m 644 "$runtime_glob" "$package/lib/${runtime_glob##*/}"
     fi
 done
-cp -R "$root/std" "$root/include" "$package/"
+cp -R "$root/std" "$root/x" "$root/include" "$package/"
 for asset in README.md LICENSE LICENSE-APACHE LICENSE-MIT; do
     [[ -f "$root/$asset" ]] && cp "$root/$asset" "$package/"
 done

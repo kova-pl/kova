@@ -1,0 +1,238 @@
+package issue75_csv_dotenv
+
+import std.collections.{Vec}
+import std.config.{ConfigLayer, ConfigValue, SecretString, load, resolve}
+import std.csv.{Csv, CsvErrKind, CsvFieldView, CsvReadOptions, CsvReader, CsvStreamTokenKind, CsvWriteOptions, CsvWriter, csv_decode_rows, csv_encode_rows}
+import std.diag.{RenderFormat, SourceFile}
+import std.dotenv.{Dotenv, DotenvErrKind, DotenvOptions}
+import std.os.{env_get}
+import std.text.{contains}
+import std.time.{Duration}
+
+@pure
+extern "C" fn keel_rt_audit_alloc_total() -> u64
+
+pub struct AuditRow {
+    @json(rename: "user_id", aliases: ["uid"])
+    pub id: i64,
+    pub name: String,
+    @sensitive
+    pub api_token: String = "default-secret",
+    pub timeout: Duration = Duration { nanos: 250000000 },
+    @json(omit_none: true)
+    pub note: Option[String],
+    @json(skip_serializing: true)
+    pub ingest_seq: i64 = 0,
+}
+
+@test("csv streaming reader borrows unescaped slices with zero heap allocation and unescapes quotes in scratch")
+fn csv_streaming_reader_borrows_unescaped_slices_with_zero_heap_allocation_and_unescapes_quotes_in_scratch() -> void {
+    let raw: []u8 = [
+        97, 108, 112, 104, 97, 44,
+        34, 98, 44, 10, 34, 34, 99, 34, 44,
+        52, 50, 13, 10,
+    ]
+    let scratch: []mut u8 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let mut reader = CsvReader.create(CsvReadOptions.defaults())
+
+    let before_allocs = unsafe { keel_rt_audit_alloc_total() }
+
+    let t0 = reader.next_token(raw, scratch) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    assert(t0.kind == CsvStreamTokenKind.Field)
+    assert(!t0.from_scratch)
+    assert_eq(t0.end - t0.start, 5)
+    assert_eq(raw[t0.start] as i64, 97)
+
+    let t1 = reader.next_token(raw, scratch) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    assert(t1.kind == CsvStreamTokenKind.Field)
+    assert(t1.from_scratch)
+    assert_eq(t1.end - t1.start, 5)
+    assert_eq(scratch[0] as i64, 98)
+    assert_eq(scratch[1] as i64, 44)
+    assert_eq(scratch[2] as i64, 10)
+    assert_eq(scratch[3] as i64, 34)
+    assert_eq(scratch[4] as i64, 99)
+
+    let t2 = reader.next_token(raw, scratch) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    assert(t2.kind == CsvStreamTokenKind.Field)
+    assert(!t2.from_scratch)
+    assert_eq(t2.end - t2.start, 2)
+
+    let t3 = reader.next_token(raw, scratch) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    assert(t3.kind == CsvStreamTokenKind.EndOfRecord)
+
+    let t4 = reader.next_token(raw, scratch) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    assert(t4.kind == CsvStreamTokenKind.EndOfInput)
+
+    let after_allocs = unsafe { keel_rt_audit_alloc_total() }
+    assert_eq(after_allocs, before_allocs)
+
+    let stats = Vec[bool].create()
+    defer stats.destroy()
+    let count = Csv.scan_fields(raw, scratch, CsvReadOptions.defaults(), |view: CsvFieldView| -> bool {
+        stats.push(view.unescaped && view.bytes.len == 5 && view.bytes[3] == 34 as u8)
+        return true
+    }) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    assert_eq(count, 1)
+    assert_eq(stats.len(), 3)
+    assert(stats.get(1) ?? false)
+}
+
+@test("csv enforces max_record_bytes and renders KOV-37 SourceDiag spans")
+fn csv_enforces_max_record_bytes_and_renders_KOV_37_SourceDiag_spans() -> void {
+    let mut small_opts = CsvReadOptions.defaults()
+    small_opts.max_record_bytes = 12
+    let oversized = "id,desc\n1,this_record_exceeds_twelve_bytes\n"
+    let res = Csv.parse_table(oversized, small_opts)
+    assert(res.is_err())
+    if let Err(err) = res {
+        assert(err.kind == CsvErrKind.RecordTooLarge)
+        assert_eq(err.line, 2)
+        let diag = err.to_source_diag(1)
+        let sources: []SourceFile = [SourceFile { id: 1, name: "rows.csv", text: oversized }]
+        let rendered = diag.render(sources, RenderFormat.Json)
+        diag.destroy()
+        assert(contains(rendered, "\"code\":\"CSV\""))
+        assert(contains(rendered, "rows.csv"))
+    }
+}
+
+@test("csv writer sanitizes spreadsheet formula injection triggers")
+fn csv_writer_sanitizes_spreadsheet_formula_injection_triggers() -> void {
+    let mut writer = CsvWriter.create(CsvWriteOptions.safe_spreadsheet())
+    writer = writer.write_record(["=cmd|'/C calc'!A0", "+SUM(A1:A2)", "-2+3", "@IMPORTXML()", "safe-text"])
+    assert_eq(writer.records_written(), 1)
+    let encoded = writer.finish()
+    assert(contains(encoded, "\"'=cmd|'/C calc'!A0\"") || contains(encoded, "'=cmd"))
+    assert(contains(encoded, "'+SUM(A1:A2)"))
+    assert(contains(encoded, "'-2+3"))
+    assert(contains(encoded, "'@IMPORTXML()"))
+    assert(contains(encoded, ",safe-text\n"))
+}
+
+@test("csv SerializeShape and DeserializeShape struct slice round-trip")
+fn csv_SerializeShape_and_DeserializeShape_struct_slice_round_trip() -> void {
+    let input_csv = "uid,name,api_token,timeout,note,ingest_seq\n" +
+        "7,\"Alice,\nAdmin\",tok_live_999,1500ms,\"quoted \"\"memo\"\"\",41\n" +
+        "8,Bob,,,\"\",42\n"
+    let rows: Vec[AuditRow] = csv_decode_rows[AuditRow](input_csv, CsvReadOptions.defaults()) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    defer rows.destroy()
+    assert_eq(rows.len(), 2)
+
+    let Some(first) = rows.get(0) else {
+        assert(false)
+        return
+    }
+    assert_eq(first.id, 7)
+    assert(first.name == "Alice,\nAdmin")
+    assert(first.api_token == "tok_live_999")
+    assert_eq(first.timeout.as_ms(), 1500)
+    assert((first.note ?? "") == "quoted \"memo\"")
+    assert_eq(first.ingest_seq, 41)
+
+    let Some(second) = rows.get(1) else {
+        assert(false)
+        return
+    }
+    assert_eq(second.id, 8)
+    assert(second.api_token == "default-secret")
+    assert_eq(second.timeout.as_ms(), 250)
+    assert(second.note.is_none() == false)
+
+    let slice_rows: []AuditRow = [first, second]
+    let exported = csv_encode_rows[AuditRow](slice_rows, CsvWriteOptions.defaults()) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    assert(contains(exported, "user_id,name,api_token,timeout,note\n"))
+    assert(!contains(exported, "ingest_seq"))
+    assert(!contains(exported, "tok_live_999"))
+    assert(contains(exported, "[REDACTED]"))
+}
+
+@test("dotenv parses multiline quotes, wraps secrets, builds EnvSnapshot without setenv, and blocks $(...)")
+fn dotenv_parses_multiline_quotes_wraps_secrets_builds_EnvSnapshot_without_setenv_and_blocks() -> void {
+    let env_text = "# Local service configuration\n" +
+        "export APP_HOST = 127.0.0.1 # loopback\n" +
+        "APP_PORT=8088\n" +
+        "APP_ENDPOINT=\"http://${APP_HOST}:${APP_PORT}/v1\"\n" +
+        "TLS_CERT=\"-----BEGIN CERT-----\nMIIBCgKCAQEA\n-----END CERT-----\"\n" +
+        "DATABASE_PASSWORD='s3cr3t!value'\n"
+
+    let env_before = env_get("DATABASE_PASSWORD")
+    let doc = Dotenv.parse_with_options(env_text, DotenvOptions { expand_variables: true }) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    assert_eq(doc.len(), 5)
+    assert((doc.get("APP_ENDPOINT") ?? "") == "http://127.0.0.1:8088/v1")
+    assert(contains(doc.get("TLS_CERT") ?? "", "MIIBCgKCAQEA\n-----END CERT-----"))
+
+    // Global process environment must NEVER be mutated (`setenv` is never called).
+    assert(env_get("DATABASE_PASSWORD") == env_before)
+
+    let snap = doc.to_env_snapshot() catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    let _keep_snap = snap
+
+    let layer = doc.to_config_layer()
+    let resolved = resolve(ConfigLayer.create(), ConfigLayer.create(), layer, ConfigLayer.create())
+    if let Some(entry) = resolved.get("DATABASE_PASSWORD") {
+        let is_secret = match entry.value {
+            ConfigValue.Secret(sec) => sec.expose() == "s3cr3t!value" && sec.display_redacted() == "[REDACTED]",
+            _ => false,
+        }
+        assert(is_secret)
+    } else {
+        assert(false)
+    }
+
+    // Shell command substitution (`$(...)` and unescaped backticks) must fail deterministically.
+    let cmd_sub = Dotenv.parse("PWN=$(id -u)\n")
+    assert(cmd_sub.is_err())
+    if let Err(err) = cmd_sub {
+        assert(err.kind == DotenvErrKind.CommandSubstitutionForbidden)
+    }
+
+    let backtick_sub = Dotenv.parse("PWN=\"hello `uname -a`\"\n")
+    assert(backtick_sub.is_err())
+    if let Err(err) = backtick_sub {
+        assert(err.kind == DotenvErrKind.CommandSubstitutionForbidden)
+    }
+
+    let mut strict_opts = DotenvOptions.defaults()
+    strict_opts.reject_duplicate_keys = true
+    let dup_err = Dotenv.parse_with_options("A=1\nA=2\n", strict_opts)
+    assert(dup_err.is_err())
+}
+
+fn main() {
+    let doc = Dotenv.parse("SERVICE_NAME=kovar\n") catch {
+        assert(false)
+        return
+    }
+    assert((doc.get("SERVICE_NAME") ?? "") == "kovar")
+}

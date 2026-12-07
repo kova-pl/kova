@@ -1,0 +1,836 @@
+//! Pure, side-effect-free `.env` parser producing `DotenvDoc`, `ConfigLayer`,
+//! and `EnvSnapshot` without mutating global process environment (`setenv`).
+//! Multi-line quoted values are supported while shell command substitution
+//! (`$(...)` and unescaped backticks) is deterministically rejected.
+
+package std.dotenv
+
+import std.config.{ConfigLayer, ConfigValue, SecretString}
+import std.diag.{LabeledSpan, Severity, SourceDiag, SourceSpan}
+import std.fmt.{fmt_i64}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str}
+import std.os.{EnvPairs, EnvSnapshot}
+
+pub enum DotenvErrKind {
+    InputTooLarge,
+    InvalidKey,
+    MissingEquals,
+    UnterminatedQuote,
+    InvalidEscape,
+    CommandSubstitutionForbidden,
+    TrailingCharacters,
+    DuplicateKey,
+    UnresolvedVariable,
+    InvalidVariableSyntax,
+    ExpansionLimitExceeded,
+    SnapshotConversionFailed,
+}
+
+pub struct DotenvError {
+    pub kind: DotenvErrKind,
+    pub offset: i64,
+    pub end_offset: i64,
+    pub line: i64,
+    pub column: i64,
+    pub key: String,
+    pub detail: String,
+}
+
+impl DotenvError {
+    @pure
+    pub fn kind_name(self) -> String {
+        return match self.kind {
+            .InputTooLarge => "input_too_large",
+            .InvalidKey => "invalid_key",
+            .MissingEquals => "missing_equals",
+            .UnterminatedQuote => "unterminated_quote",
+            .InvalidEscape => "invalid_escape",
+            .CommandSubstitutionForbidden => "command_substitution_forbidden",
+            .TrailingCharacters => "trailing_characters",
+            .DuplicateKey => "duplicate_key",
+            .UnresolvedVariable => "unresolved_variable",
+            .InvalidVariableSyntax => "invalid_variable_syntax",
+            .ExpansionLimitExceeded => "expansion_limit_exceeded",
+            .SnapshotConversionFailed => "snapshot_conversion_failed",
+        }
+    }
+
+    @pure
+    pub fn message(self) -> String {
+        let prefix = if self.key == "" { "" } else { " (key `" + self.key + "`)" }
+        return "dotenv error [" + self.kind_name() + "]" + prefix +
+            " at line " + fmt_i64(self.line) + ", column " + fmt_i64(self.column) +
+            ": " + self.detail
+    }
+
+    pub fn to_source_diag(self, file_id: i64) -> SourceDiag {
+        let diag = SourceDiag.create("DOTENV", Severity.Error, self.detail)
+        let end_pos = if self.end_offset > self.offset { self.end_offset } else { self.offset + 1 }
+        diag.labels.push(LabeledSpan {
+            span: SourceSpan { file_id: file_id, start: self.offset, end: end_pos },
+            label: self.kind_name(),
+            severity: Severity.Error,
+        })
+        return diag
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dotenv_err(kind: DotenvErrKind, offset: i64, end_offset: i64, line: i64, column: i64,
+              key: String, detail: String) -> DotenvError {
+    return DotenvError {
+        kind: kind,
+        offset: offset,
+        end_offset: end_offset,
+        line: line,
+        column: column,
+        key: key,
+        detail: detail,
+    }
+}
+
+pub struct DotenvOptions {
+    pub allow_export_prefix: bool = true,
+    pub forbid_command_substitution: bool = true,
+    pub expand_variables: bool = false,
+    pub strict_variables: bool = false,
+    pub reject_duplicate_keys: bool = false,
+    pub auto_secret_keys: bool = true,
+    pub max_bytes: i64 = 1048576,
+    pub max_expanded_bytes: i64 = 1048576,
+}
+
+impl DotenvOptions {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn defaults() -> DotenvOptions {
+        return DotenvOptions {}
+    }
+}
+
+pub struct DotenvEntry {
+    pub key: String,
+    pub value: String,
+    pub secret: bool,
+    pub line: i64,
+}
+
+struct DotenvNode {
+    entry: DotenvEntry,
+    index: i64,
+    prev: Option[ref DotenvNode],
+}
+
+pub struct DotenvDoc {
+    last: Option[ref DotenvNode],
+    count: i64,
+}
+
+impl DotenvDoc {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn empty() -> DotenvDoc {
+        return DotenvDoc { last: None, count: 0 }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.count
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn entry_at(self, index: i64) -> Option[DotenvEntry] {
+        if index < 0 || index >= self.count { return None }
+        let mut cur = self.last
+        while true {
+            let Some(node) = cur else { return None }
+            if node.index == index { return Some(node.entry) }
+            cur = node.prev
+        }
+        return None
+    }
+
+    // Repeated keys resolve to the latest entry, matching `EnvSnapshot` and `ConfigLayer`.
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn get(self, key: String) -> Option[String] {
+        let mut cur = self.last
+        while true {
+            let Some(node) = cur else { return None }
+            if node.entry.key == key {
+                return Some(node.entry.value)
+            }
+            cur = node.prev
+        }
+        return None
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn has(self, key: String) -> bool {
+        return match self.get(key) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    @pure
+    pub fn to_config_layer(self) -> ConfigLayer {
+        let mut layer = ConfigLayer.create()
+        let mut i = 0
+        while i < self.count {
+            if let Some(item) = self.entry_at(i) {
+                let cv = if item.secret {
+                    ConfigValue.Secret(SecretString.create(item.value))
+                } else {
+                    ConfigValue.Text(item.value)
+                }
+                layer = layer.set(item.key, cv)
+            }
+            i += 1
+        }
+        return layer
+    }
+
+    pub fn to_env_snapshot(self) -> Result[EnvSnapshot, DotenvError] {
+        let mut pairs = EnvPairs.empty()
+        let mut i = 0
+        while i < self.count {
+            if let Some(item) = self.entry_at(i) {
+                pairs = pairs.pair(item.key, item.value)
+            }
+            i += 1
+        }
+        let snap = EnvSnapshot.from_pairs(pairs) catch {
+            return Err(dotenv_err(DotenvErrKind.SnapshotConversionFailed, 0, 0, 1, 1,
+                "", "failed to construct EnvSnapshot from parsed `.env` entries"))
+        }
+        return Ok(snap)
+    }
+}
+
+@pure
+fn dotenv_buf_snapshot(buffer: i64) -> String {
+    let s = unsafe { keel_buf_as_str(buffer) }
+    return s + ""
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dotenv_is_horizontal_space(b: u8) -> bool {
+    return b == 32 as u8 || b == 9 as u8
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dotenv_is_key_start(b: u8) -> bool {
+    return (b >= 65 as u8 && b <= 90 as u8) ||
+        (b >= 97 as u8 && b <= 122 as u8) ||
+        b == 95 as u8
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dotenv_is_key_continue(b: u8) -> bool {
+    return dotenv_is_key_start(b) || (b >= 48 as u8 && b <= 57 as u8) || b == 46 as u8
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dotenv_ascii_upper(b: u8) -> u8 {
+    return if b >= builtin.truncate[u8](97) && b <= builtin.truncate[u8](122) { b - builtin.truncate[u8](32) } else { b }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn dotenv_contains_upper_pattern(key: String, pattern: String) -> bool {
+    if pattern.len == 0 || key.len < pattern.len { return false }
+    let limit = key.len - pattern.len
+    let mut i = 0
+    while i <= limit {
+        let mut j = 0
+        let mut matched = true
+        while j < pattern.len {
+            if dotenv_ascii_upper(key[i + j]) != pattern[j] {
+                matched = false
+                break
+            }
+            j += 1
+        }
+        if matched { return true }
+        i += 1
+    }
+    return false
+}
+
+@pure
+@no_alloc
+@no_suspend
+pub fn dotenv_is_likely_secret_key(key: String) -> bool {
+    return dotenv_contains_upper_pattern(key, "SECRET") ||
+        dotenv_contains_upper_pattern(key, "TOKEN") ||
+        dotenv_contains_upper_pattern(key, "PASSWORD") ||
+        dotenv_contains_upper_pattern(key, "PASSWD") ||
+        dotenv_contains_upper_pattern(key, "API_KEY") ||
+        dotenv_contains_upper_pattern(key, "PRIVATE_KEY")
+}
+
+// Resolve a single `$VAR`, `${VAR}`, or `${VAR:-fallback}` token starting at `dollar_pos`
+// against `doc`, returning `(resolved_value, next_pos)`.
+@pure
+fn dotenv_resolve_var(text: String, dollar_pos: i64, end_limit: i64, doc: DotenvDoc,
+                      opts: DotenvOptions, key: String, line: i64, col: i64) -> Result[(String, i64), DotenvError] {
+    if dollar_pos + 1 >= end_limit {
+        return Ok(("$", dollar_pos + 1))
+    }
+    if text[dollar_pos + 1] == builtin.truncate[u8](123) {
+        let mut close = dollar_pos + 2
+        while close < end_limit && text[close] != 125 as u8 {
+            close += 1
+        }
+        if close >= end_limit {
+            return Err(dotenv_err(DotenvErrKind.InvalidVariableSyntax, dollar_pos, end_limit,
+                line, col, key, "unclosed `${...}` variable interpolation"))
+        }
+        let expr = text[dollar_pos + 2..close]
+        let mut sep = -1
+        let mut k = 0
+        while k + 1 < expr.len {
+            if expr[k] == 58 as u8 && expr[k + 1] == 45 as u8 {
+                sep = k
+                break
+            }
+            k += 1
+        }
+        let var_name = if sep >= 0 { expr[0..sep] } else { expr }
+        if var_name.len == 0 || !dotenv_is_key_start(var_name[0]) {
+            return Err(dotenv_err(DotenvErrKind.InvalidVariableSyntax, dollar_pos, close + 1,
+                line, col, key, "invalid variable identifier in `${...}`"))
+        }
+        let mut v = 1
+        while v < var_name.len {
+            if !dotenv_is_key_continue(var_name[v]) {
+                return Err(dotenv_err(DotenvErrKind.InvalidVariableSyntax, dollar_pos, close + 1,
+                    line, col, key, "invalid variable identifier in `${...}`"))
+            }
+            v += 1
+        }
+        let resolved = match doc.get(var_name) {
+            Some(found) => if sep >= 0 && found == "" { expr[sep + 2..expr.len] } else { found },
+            None => {
+                if sep >= 0 {
+                    expr[sep + 2..expr.len]
+                } else if opts.strict_variables {
+                    return Err(dotenv_err(DotenvErrKind.UnresolvedVariable, dollar_pos, close + 1,
+                        line, col, key, "unresolved `.env` variable `" + var_name + "`"))
+                } else {
+                    ""
+                }
+            },
+        }
+        return Ok((resolved, close + 1))
+    }
+
+    if dotenv_is_key_start(text[dollar_pos + 1]) {
+        let mut end_var = dollar_pos + 2
+        while end_var < end_limit && dotenv_is_key_continue(text[end_var]) {
+            end_var += 1
+        }
+        let var_name = text[dollar_pos + 1..end_var]
+        let resolved = match doc.get(var_name) {
+            Some(found) => found,
+            None => {
+                if opts.strict_variables {
+                    return Err(dotenv_err(DotenvErrKind.UnresolvedVariable, dollar_pos, end_var,
+                        line, col, key, "unresolved `.env` variable `" + var_name + "`"))
+                }
+                ""
+            },
+        }
+        return Ok((resolved, end_var))
+    }
+
+    return Ok(("$", dollar_pos + 1))
+}
+
+@pure
+fn dotenv_expand_unquoted(text: String, raw_start: i64, raw_end: i64, doc: DotenvDoc,
+                          opts: DotenvOptions, key: String, line: i64, col: i64,
+                          mut total_expanded: i64) -> Result[(String, i64), DotenvError] {
+    if !opts.expand_variables {
+        let slice = text[raw_start..raw_end]
+        total_expanded += slice.len
+        if total_expanded > opts.max_expanded_bytes {
+            return Err(dotenv_err(DotenvErrKind.ExpansionLimitExceeded, raw_start, raw_end,
+                line, col, key, "`.env` expanded output exceeded max_expanded_bytes"))
+        }
+        return Ok((slice, total_expanded))
+    }
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut i = raw_start
+    let mut cur_len = 0
+    while i < raw_end {
+        if text[i] == builtin.truncate[u8](36) {
+            let (part, next_i) = try dotenv_resolve_var(text, i, raw_end, doc, opts, key, line, col)
+            cur_len += part.len
+            if total_expanded + cur_len > opts.max_expanded_bytes {
+                return Err(dotenv_err(DotenvErrKind.ExpansionLimitExceeded, i, next_i,
+                    line, col, key, "`.env` variable interpolation exceeded max_expanded_bytes"))
+            }
+            unsafe { keel_buf_push_str(buf, part) }
+            i = next_i
+        } else {
+            cur_len += 1
+            if total_expanded + cur_len > opts.max_expanded_bytes {
+                return Err(dotenv_err(DotenvErrKind.ExpansionLimitExceeded, i, i + 1,
+                    line, col, key, "`.env` variable interpolation exceeded max_expanded_bytes"))
+            }
+            unsafe { keel_buf_push_byte(buf, text[i] as i64) }
+            i += 1
+        }
+    }
+    return Ok((dotenv_buf_snapshot(buf), total_expanded + cur_len))
+}
+
+// Pure `.env` parser: never reads or mutates host OS environment variables.
+@pure
+pub fn dotenv_parse_with_options(text: String, opts: DotenvOptions) -> Result[DotenvDoc, DotenvError] {
+    let n = text.len
+    if n > opts.max_bytes {
+        return Err(dotenv_err(DotenvErrKind.InputTooLarge, 0, n, 1, 1,
+            "", "`.env` input exceeds max_bytes limit"))
+    }
+
+    let mut pos = 0
+    if n >= 3 && text[0] == builtin.truncate[u8](239) && text[1] == builtin.truncate[u8](187) && text[2] == builtin.truncate[u8](191) {
+        pos = 3
+    }
+    let mut line = 1
+    let mut col = 1
+    let mut doc = DotenvDoc.empty()
+    let mut total_expanded = 0
+
+    while pos < n {
+        while pos < n {
+            let b = text[pos]
+            if dotenv_is_horizontal_space(b) {
+                pos += 1
+                col += 1
+                continue
+            }
+            if b == 13 as u8 && pos + 1 < n && text[pos + 1] == 10 as u8 {
+                pos += 2
+                line += 1
+                col = 1
+                continue
+            }
+            if b == 10 as u8 {
+                pos += 1
+                line += 1
+                col = 1
+                continue
+            }
+            if b == 35 as u8 {
+                while pos < n && text[pos] != 10 as u8 {
+                    pos += 1
+                }
+                continue
+            }
+            break
+        }
+        if pos >= n { break }
+
+        let entry_line = line
+        let key_start_col = col
+        let mut key_start = pos
+
+        if opts.allow_export_prefix && pos + 7 <= n && text[pos..pos + 6] == "export" &&
+            dotenv_is_horizontal_space(text[pos + 6]) {
+            pos += 6
+            col += 6
+            while pos < n && dotenv_is_horizontal_space(text[pos]) {
+                pos += 1
+                col += 1
+            }
+            key_start = pos
+        }
+
+        if pos >= n || !dotenv_is_key_start(text[pos]) {
+            return Err(dotenv_err(DotenvErrKind.InvalidKey, pos, pos + 1,
+                line, col, "", "expected environment variable identifier `[A-Za-z_][A-Za-z0-9_.]*`"))
+        }
+        while pos < n && dotenv_is_key_continue(text[pos]) {
+            pos += 1
+            col += 1
+        }
+        let key = text[key_start..pos]
+
+        if opts.reject_duplicate_keys && doc.has(key) {
+            return Err(dotenv_err(DotenvErrKind.DuplicateKey, key_start, pos,
+                entry_line, key_start_col, key, "duplicate `.env` key `" + key + "`"))
+        }
+
+        while pos < n && dotenv_is_horizontal_space(text[pos]) {
+            pos += 1
+            col += 1
+        }
+        if pos >= n || text[pos] != 61 as u8 {
+            return Err(dotenv_err(DotenvErrKind.MissingEquals, pos, pos + 1,
+                line, col, key, "expected `=` after `.env` key `" + key + "`"))
+        }
+        pos += 1
+        col += 1
+        while pos < n && dotenv_is_horizontal_space(text[pos]) {
+            pos += 1
+            col += 1
+        }
+
+        let val_offset = pos
+        let val_line = line
+        let val_col = col
+        let mut value = ""
+
+        if pos >= n || text[pos] == 10 as u8 ||
+            (text[pos] == 13 as u8 && pos + 1 < n && text[pos + 1] == 10 as u8) ||
+            text[pos] == 35 as u8 {
+            if pos < n && text[pos] == 35 as u8 {
+                while pos < n && text[pos] != 10 as u8 { pos += 1 }
+            }
+            value = ""
+        } else if text[pos] == 39 as u8 {
+            // Single-quoted literal `'...'`: multi-line, zero escapes, literal `$(...)`.
+            pos += 1
+            col += 1
+            let content_start = pos
+            let mut closed = false
+            while pos < n {
+                let b = text[pos]
+                if b == 39 as u8 {
+                    value = text[content_start..pos]
+                    pos += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                pos += 1
+                if b == 10 as u8 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+            }
+            if !closed {
+                return Err(dotenv_err(DotenvErrKind.UnterminatedQuote, val_offset, n,
+                    val_line, val_col, key, "unterminated single-quoted `.env` value"))
+            }
+            total_expanded += value.len
+            if total_expanded > opts.max_expanded_bytes {
+                return Err(dotenv_err(DotenvErrKind.ExpansionLimitExceeded, val_offset, pos,
+                    val_line, val_col, key, "`.env` expanded output exceeded max_expanded_bytes"))
+            }
+            while pos < n && dotenv_is_horizontal_space(text[pos]) {
+                pos += 1
+                col += 1
+            }
+            if pos < n && text[pos] == 35 as u8 {
+                while pos < n && text[pos] != 10 as u8 { pos += 1 }
+            } else if pos < n && text[pos] != 10 as u8 &&
+                !(text[pos] == 13 as u8 && pos + 1 < n && text[pos + 1] == 10 as u8) {
+                return Err(dotenv_err(DotenvErrKind.TrailingCharacters, pos, pos + 1,
+                    line, col, key, "unexpected trailing characters after single-quoted `.env` value"))
+            }
+        } else if text[pos] == 34 as u8 {
+            // Double-quoted `"..."`: multi-line, standard escapes, explicit `$(...)`/backtick rejection.
+            pos += 1
+            col += 1
+            let buf = unsafe { keel_buf_new() }
+            defer { unsafe { keel_buf_free(buf) } }
+            let mut cur_len = 0
+            let mut closed = false
+
+            while pos < n {
+                let b = text[pos]
+                if b == 34 as u8 {
+                    pos += 1
+                    col += 1
+                    closed = true
+                    break
+                }
+                if b == 92 as u8 {
+                    if pos + 1 >= n {
+                        return Err(dotenv_err(DotenvErrKind.UnterminatedQuote, val_offset, n,
+                            val_line, val_col, key, "dangling backslash at end of double-quoted `.env` value"))
+                    }
+                    let esc = text[pos + 1]
+                    let decoded_byte: i64 = match esc as i64 {
+                        110 => 10,
+                        114 => 13,
+                        116 => 9,
+                        34 => 34,
+                        92 => 92,
+                        36 => 36,
+                        96 => 96,
+                        _ => -1,
+                    }
+                    if decoded_byte < 0 {
+                        return Err(dotenv_err(DotenvErrKind.InvalidEscape, pos, pos + 2,
+                            line, col, key, "unsupported escape sequence in double-quoted `.env` value"))
+                    }
+                    cur_len += 1
+                    if total_expanded + cur_len > opts.max_expanded_bytes {
+                        return Err(dotenv_err(DotenvErrKind.ExpansionLimitExceeded, pos, pos + 2,
+                            line, col, key, "`.env` expanded output exceeded max_expanded_bytes"))
+                    }
+                    unsafe { keel_buf_push_byte(buf, decoded_byte) }
+                    pos += 2
+                    col += 2
+                    continue
+                }
+                if opts.forbid_command_substitution {
+                    if b == 96 as u8 {
+                        return Err(dotenv_err(DotenvErrKind.CommandSubstitutionForbidden, pos, pos + 1,
+                            line, col, key, "backtick shell command substitution is forbidden in `.env`"))
+                    }
+                    if b == 36 as u8 && pos + 1 < n && text[pos + 1] == 40 as u8 {
+                        return Err(dotenv_err(DotenvErrKind.CommandSubstitutionForbidden, pos, pos + 2,
+                            line, col, key, "`$(...)` shell command substitution is forbidden in `.env`"))
+                    }
+                }
+                if opts.expand_variables && b == 36 as u8 {
+                    // Find closing unescaped `"` or end of text as upper bound for `${...}`.
+                    let mut limit = pos + 1
+                    while limit < n && text[limit] != 34 as u8 && text[limit] != 10 as u8 {
+                        limit += 1
+                    }
+                    let (part, next_pos) = try dotenv_resolve_var(
+                        text, pos, limit, doc, opts, key, line, col)
+                    cur_len += part.len
+                    if total_expanded + cur_len > opts.max_expanded_bytes {
+                        return Err(dotenv_err(DotenvErrKind.ExpansionLimitExceeded, pos, next_pos,
+                            line, col, key, "`.env` variable interpolation exceeded max_expanded_bytes"))
+                    }
+                    unsafe { keel_buf_push_str(buf, part) }
+                    col += next_pos - pos
+                    pos = next_pos
+                    continue
+                }
+
+                cur_len += 1
+                if total_expanded + cur_len > opts.max_expanded_bytes {
+                    return Err(dotenv_err(DotenvErrKind.ExpansionLimitExceeded, pos, pos + 1,
+                        line, col, key, "`.env` expanded output exceeded max_expanded_bytes"))
+                }
+                unsafe { keel_buf_push_byte(buf, b as i64) }
+                pos += 1
+                if b == 10 as u8 {
+                    line += 1
+                    col = 1
+                } else {
+                    col += 1
+                }
+            }
+            if !closed {
+                return Err(dotenv_err(DotenvErrKind.UnterminatedQuote, val_offset, n,
+                    val_line, val_col, key, "unterminated double-quoted `.env` value"))
+            }
+            value = dotenv_buf_snapshot(buf)
+            total_expanded += cur_len
+
+            while pos < n && dotenv_is_horizontal_space(text[pos]) {
+                pos += 1
+                col += 1
+            }
+            if pos < n && text[pos] == 35 as u8 {
+                while pos < n && text[pos] != 10 as u8 { pos += 1 }
+            } else if pos < n && text[pos] != 10 as u8 &&
+                !(text[pos] == 13 as u8 && pos + 1 < n && text[pos + 1] == 10 as u8) {
+                return Err(dotenv_err(DotenvErrKind.TrailingCharacters, pos, pos + 1,
+                    line, col, key, "unexpected trailing characters after double-quoted `.env` value"))
+            }
+        } else {
+            let raw_start = pos
+            let mut raw_end = pos
+            while pos < n {
+                let b = text[pos]
+                if b == 10 as u8 || (b == 13 as u8 && pos + 1 < n && text[pos + 1] == 10 as u8) {
+                    break
+                }
+                if b == 35 as u8 && pos > raw_start && dotenv_is_horizontal_space(text[pos - 1]) {
+                    while pos < n && text[pos] != 10 as u8 { pos += 1 }
+                    break
+                }
+                if opts.forbid_command_substitution {
+                    if b == 96 as u8 {
+                        return Err(dotenv_err(DotenvErrKind.CommandSubstitutionForbidden, pos, pos + 1,
+                            line, col, key, "backtick shell command substitution is forbidden in `.env`"))
+                    }
+                    if b == 36 as u8 && pos + 1 < n && text[pos + 1] == 40 as u8 {
+                        return Err(dotenv_err(DotenvErrKind.CommandSubstitutionForbidden, pos, pos + 2,
+                            line, col, key, "`$(...)` shell command substitution is forbidden in `.env`"))
+                    }
+                }
+                pos += 1
+                col += 1
+                if !dotenv_is_horizontal_space(b) {
+                    raw_end = pos
+                }
+            }
+            let (expanded, next_total) = try dotenv_expand_unquoted(
+                text, raw_start, raw_end, doc, opts, key, val_line, val_col, total_expanded)
+            value = expanded
+            total_expanded = next_total
+        }
+
+        let entry = DotenvEntry {
+            key: key,
+            value: value,
+            secret: opts.auto_secret_keys && dotenv_is_likely_secret_key(key),
+            line: entry_line,
+        }
+        let node = new DotenvNode { entry: entry, index: doc.count, prev: doc.last }
+        doc = DotenvDoc { last: Some(node), count: doc.count + 1 }
+    }
+
+    return Ok(doc)
+}
+
+@pure
+pub fn dotenv_parse_layer_with_options(text: String, opts: DotenvOptions) -> Result[ConfigLayer, DotenvError] {
+    let doc = try dotenv_parse_with_options(text, opts)
+    return Ok(doc.to_config_layer())
+}
+
+pub fn dotenv_parse_env_snapshot_with_options(text: String, opts: DotenvOptions) -> Result[EnvSnapshot, DotenvError] {
+    let doc = try dotenv_parse_with_options(text, opts)
+    return doc.to_env_snapshot()
+}
+
+@pure
+fn dotenv_escape_double_quoted(value: String) -> String {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    unsafe { keel_buf_push_byte(buf, 34) }
+    let mut i = 0
+    while i < value.len {
+        let b = value[i]
+        let esc = match b as i64 {
+            10 => "\\n",
+            13 => "\\r",
+            9 => "\\t",
+            34 => "\\\"",
+            92 => "\\\\",
+            36 => "\\$",
+            96 => "\\`",
+            _ => "",
+        }
+        if esc != "" {
+            unsafe { keel_buf_push_str(buf, esc) }
+        } else {
+            unsafe { keel_buf_push_byte(buf, b as i64) }
+        }
+        i += 1
+    }
+    unsafe { keel_buf_push_byte(buf, 34) }
+    return dotenv_buf_snapshot(buf)
+}
+
+@pure
+pub fn dotenv_format(doc: DotenvDoc) -> String {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut i = 0
+    while i < doc.len() {
+        if let Some(item) = doc.entry_at(i) {
+            unsafe {
+                keel_buf_push_str(buf, item.key)
+                keel_buf_push_byte(buf, 61)
+                keel_buf_push_str(buf, dotenv_escape_double_quoted(item.value))
+                keel_buf_push_byte(buf, 10)
+            }
+        }
+        i += 1
+    }
+    return dotenv_buf_snapshot(buf)
+}
+
+
+@pure
+pub fn dotenv_parse(text: String) -> Result[DotenvDoc, DotenvError] {
+    return dotenv_parse_with_options(text, DotenvOptions.defaults())
+}
+
+@pure
+pub fn dotenv_parse_layer(text: String) -> Result[ConfigLayer, DotenvError] {
+    return dotenv_parse_layer_with_options(text, DotenvOptions.defaults())
+}
+
+pub fn dotenv_parse_env_snapshot(text: String) -> Result[EnvSnapshot, DotenvError] {
+    return dotenv_parse_env_snapshot_with_options(text, DotenvOptions.defaults())
+}
+
+@pure
+pub fn dotenv_to_config_layer_with_policy(doc: DotenvDoc, auto_secrets: bool) -> ConfigLayer {
+    let mut layer = ConfigLayer.create()
+    let mut i = 0
+    while i < doc.len() {
+        if let Some(entry) = doc.entry_at(i) {
+            if auto_secrets && (entry.secret || dotenv_is_likely_secret_key(entry.key)) {
+                layer = layer.set(entry.key, ConfigValue.Secret(SecretString.create(entry.value)))
+            } else {
+                layer = layer.set(entry.key, ConfigValue.Text(entry.value))
+            }
+        }
+        i += 1
+    }
+    return layer
+}
+
+pub struct Dotenv {}
+
+impl Dotenv {
+    @pure
+    pub fn parse(text: String) -> Result[DotenvDoc, DotenvError] {
+        return dotenv_parse(text)
+    }
+
+    @pure
+    pub fn parse_with_options(text: String, opts: DotenvOptions) -> Result[DotenvDoc, DotenvError] {
+        return dotenv_parse_with_options(text, opts)
+    }
+
+    @pure
+    pub fn parse_layer(text: String) -> Result[ConfigLayer, DotenvError] {
+        return dotenv_parse_layer(text)
+    }
+
+    @pure
+    pub fn parse_layer_with_options(text: String, opts: DotenvOptions) -> Result[ConfigLayer, DotenvError] {
+        return dotenv_parse_layer_with_options(text, opts)
+    }
+
+    pub fn parse_env_snapshot(text: String) -> Result[EnvSnapshot, DotenvError] {
+        return dotenv_parse_env_snapshot(text)
+    }
+
+    @pure
+    pub fn format(doc: DotenvDoc) -> String {
+        return dotenv_format(doc)
+    }
+}

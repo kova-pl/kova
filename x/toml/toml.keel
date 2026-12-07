@@ -1,0 +1,2379 @@
+//! Pure TOML v1.0.0 parser, serializer, `toml-test` tagged JSON adapter,
+//! `std.time.civil` temporal mapper, `std.diag` source diagnostics, and
+//! `SerializeShape` / `DeserializeShape` + `std.config` integration.
+
+package x.toml
+
+import std.config.{ConfigLayer, ConfigValue, config_encode_wire, load, resolve}
+import std.diag.{LabeledSpan, Severity, SourceDiag, SourceSpan}
+import std.fmt.{fmt_bool, fmt_i64}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str}
+import std.json.{JsonCursor}
+import std.meta
+import std.time.civil.{CivilDate, CivilDateTime, CivilTime, CivilTimeErr, OffsetDateTime, UtcOffset}
+
+pub enum TomlErrKind {
+    InputTooLarge,
+    MaxDepthExceeded,
+    InvalidSyntax,
+    InvalidKey,
+    DuplicateKey,
+    TableConflict,
+    InlineTableImmutable,
+    StaticArrayConflict,
+    UnterminatedString,
+    InvalidEscape,
+    InvalidUnicodeScalar,
+    InvalidControlChar,
+    InvalidNumber,
+    IntegerOverflow,
+    InvalidDateTime,
+    UnexpectedTrailingTokens,
+    DecodeFailed,
+    EncodeFailed,
+}
+
+pub struct TomlError {
+    pub kind: TomlErrKind,
+    pub offset: i64,
+    pub end_offset: i64,
+    pub line: i64,
+    pub column: i64,
+    pub reason: String,
+}
+
+impl TomlError {
+    @pure
+    pub fn kind_name(self) -> String {
+        return match self.kind {
+            .InputTooLarge => "input_too_large",
+            .MaxDepthExceeded => "max_depth_exceeded",
+            .InvalidSyntax => "invalid_syntax",
+            .InvalidKey => "invalid_key",
+            .DuplicateKey => "duplicate_key",
+            .TableConflict => "table_conflict",
+            .InlineTableImmutable => "inline_table_immutable",
+            .StaticArrayConflict => "static_array_conflict",
+            .UnterminatedString => "unterminated_string",
+            .InvalidEscape => "invalid_escape",
+            .InvalidUnicodeScalar => "invalid_unicode_scalar",
+            .InvalidControlChar => "invalid_control_char",
+            .InvalidNumber => "invalid_number",
+            .IntegerOverflow => "integer_overflow",
+            .InvalidDateTime => "invalid_datetime",
+            .UnexpectedTrailingTokens => "unexpected_trailing_tokens",
+            .DecodeFailed => "decode_failed",
+            .EncodeFailed => "encode_failed",
+        }
+    }
+
+    @pure
+    pub fn message(self) -> String {
+        return "toml error [" + self.kind_name() + "] at line " + fmt_i64(self.line) +
+            ", column " + fmt_i64(self.column) + ": " + self.reason
+    }
+
+    pub fn to_source_diag(self, file_id: i64) -> SourceDiag {
+        let diag = SourceDiag.create("TOML", Severity.Error, self.reason)
+        let end_pos = if self.end_offset > self.offset { self.end_offset } else { self.offset + 1 }
+        diag.labels.push(LabeledSpan {
+            span: SourceSpan { file_id: file_id, start: self.offset, end: end_pos },
+            label: self.kind_name(),
+            severity: Severity.Error,
+        })
+        return diag
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn toml_err(kind: TomlErrKind, offset: i64, end_offset: i64, line: i64, column: i64, reason: String) -> TomlError {
+    return TomlError {
+        kind: kind,
+        offset: offset,
+        end_offset: end_offset,
+        line: line,
+        column: column,
+        reason: reason,
+    }
+}
+
+pub struct TomlLimits {
+    pub max_bytes: i64 = 1048576,
+    pub max_depth: i64 = 64,
+}
+
+impl TomlLimits {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn defaults() -> TomlLimits {
+        return TomlLimits {}
+    }
+}
+
+pub enum TomlTemporalKind {
+    OffsetDateTime,
+    LocalDateTime,
+    LocalDate,
+    LocalTime,
+}
+
+pub struct TomlDateTime {
+    pub kind: TomlTemporalKind,
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub nanosecond: u32,
+    pub offset_minutes: i32,
+    pub unknown_local_offset: bool,
+}
+
+@pure
+fn toml_pad_digits(buf: i64, value: i64, width: i64) -> void {
+    let text = fmt_i64(if value < 0 { -value } else { value })
+    let mut pad = width - text.len
+    while pad > 0 {
+        unsafe { keel_buf_push_byte(buf, 48) }
+        pad -= 1
+    }
+    unsafe { keel_buf_push_str(buf, text) }
+}
+
+@pure
+fn toml_push_nanos_fraction(buf: i64, nanos: u32) -> void {
+    if nanos == 0 { return }
+    let mut val = builtin.to[i64](nanos)
+    let mut digits = 9
+    while digits > 1 && val % 10 == 0 {
+        val /= 10
+        digits -= 1
+    }
+    unsafe { keel_buf_push_byte(buf, 46) }
+    toml_pad_digits(buf, val, digits)
+}
+
+@pure
+fn toml_buf_snapshot(buf: i64) -> String {
+    let s = unsafe { keel_buf_as_str(buf) }
+    return s + ""
+}
+
+impl TomlDateTime {
+    @pure
+    pub fn canonical_text(self) -> String {
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        match self.kind {
+            .LocalDate => {
+                toml_pad_digits(buf, self.year as i64, 4)
+                unsafe { keel_buf_push_byte(buf, 45) }
+                toml_pad_digits(buf, self.month as i64, 2)
+                unsafe { keel_buf_push_byte(buf, 45) }
+                toml_pad_digits(buf, self.day as i64, 2)
+            },
+            .LocalTime => {
+                toml_pad_digits(buf, self.hour as i64, 2)
+                unsafe { keel_buf_push_byte(buf, 58) }
+                toml_pad_digits(buf, self.minute as i64, 2)
+                unsafe { keel_buf_push_byte(buf, 58) }
+                toml_pad_digits(buf, self.second as i64, 2)
+                toml_push_nanos_fraction(buf, self.nanosecond)
+            },
+            .LocalDateTime => {
+                toml_pad_digits(buf, self.year as i64, 4)
+                unsafe { keel_buf_push_byte(buf, 45) }
+                toml_pad_digits(buf, self.month as i64, 2)
+                unsafe { keel_buf_push_byte(buf, 45) }
+                toml_pad_digits(buf, self.day as i64, 2)
+                unsafe { keel_buf_push_byte(buf, 84) }
+                toml_pad_digits(buf, self.hour as i64, 2)
+                unsafe { keel_buf_push_byte(buf, 58) }
+                toml_pad_digits(buf, self.minute as i64, 2)
+                unsafe { keel_buf_push_byte(buf, 58) }
+                toml_pad_digits(buf, self.second as i64, 2)
+                toml_push_nanos_fraction(buf, self.nanosecond)
+            },
+            .OffsetDateTime => {
+                toml_pad_digits(buf, self.year as i64, 4)
+                unsafe { keel_buf_push_byte(buf, 45) }
+                toml_pad_digits(buf, self.month as i64, 2)
+                unsafe { keel_buf_push_byte(buf, 45) }
+                toml_pad_digits(buf, self.day as i64, 2)
+                unsafe { keel_buf_push_byte(buf, 84) }
+                toml_pad_digits(buf, self.hour as i64, 2)
+                unsafe { keel_buf_push_byte(buf, 58) }
+                toml_pad_digits(buf, self.minute as i64, 2)
+                unsafe { keel_buf_push_byte(buf, 58) }
+                toml_pad_digits(buf, self.second as i64, 2)
+                toml_push_nanos_fraction(buf, self.nanosecond)
+                if self.offset_minutes == 0 && !self.unknown_local_offset {
+                    unsafe { keel_buf_push_byte(buf, 90) }
+                } else {
+                    let neg = self.offset_minutes < 0 || self.unknown_local_offset
+                    let mag = if self.offset_minutes < 0 { -self.offset_minutes } else { self.offset_minutes }
+                    unsafe { keel_buf_push_byte(buf, if neg { 45 } else { 43 }) }
+                    toml_pad_digits(buf, (mag / 60) as i64, 2)
+                    unsafe { keel_buf_push_byte(buf, 58) }
+                    toml_pad_digits(buf, (mag % 60) as i64, 2)
+                }
+            },
+        }
+        return toml_buf_snapshot(buf)
+    }
+
+    pub fn to_civil_date(self) -> Result[CivilDate, CivilTimeErr] {
+        if let .LocalTime = self.kind { return Err(CivilTimeErr.InvalidDate) }
+        return CivilDate.new(self.year, self.month, self.day)
+    }
+
+    pub fn to_civil_time(self) -> Result[CivilTime, CivilTimeErr] {
+        if let .LocalDate = self.kind { return Err(CivilTimeErr.InvalidTime) }
+        return CivilTime.new(self.hour, self.minute, self.second, self.nanosecond)
+    }
+
+    pub fn to_civil_datetime(self) -> Result[CivilDateTime, CivilTimeErr] {
+        match self.kind {
+            .LocalDate => { return Err(CivilTimeErr.InvalidTime) },
+            .LocalTime => { return Err(CivilTimeErr.InvalidDate) },
+            _ => {},
+        }
+        let date = try CivilDate.new(self.year, self.month, self.day)
+        let time = try CivilTime.new(self.hour, self.minute, self.second, self.nanosecond)
+        return Ok(CivilDateTime { date: date, time: time })
+    }
+
+    pub fn to_offset_datetime(self) -> Result[OffsetDateTime, CivilTimeErr] {
+        match self.kind {
+            .OffsetDateTime => {},
+            _ => { return Err(CivilTimeErr.InvalidOffset) },
+        }
+        return OffsetDateTime.parse_rfc3339(self.canonical_text())
+    }
+}
+
+pub enum TomlFloatKind {
+    Finite,
+    PosInf,
+    NegInf,
+    Nan,
+}
+
+pub struct TomlFloat {
+    pub kind: TomlFloatKind,
+    pub raw: String,
+}
+
+// Table provenance states enforcing TOML v1.0.0 redefinition/immutability rules.
+const TOML_TABLE_OPEN_IMPLICIT: i64 = 0
+const TOML_TABLE_HEADER_DEFINED: i64 = 1
+const TOML_TABLE_DOTTED_IMPLICIT: i64 = 2
+const TOML_TABLE_INLINE_SEALED: i64 = 3
+
+pub enum TomlValue {
+    Str(String),
+    Int(i64),
+    Float(TomlFloat),
+    Bool(bool),
+    DateTime(TomlDateTime),
+    Array(TomlArray),
+    Table(TomlTable),
+}
+
+struct TomlItemNode {
+    value: TomlValue,
+    index: i64,
+    prev: Option[ref TomlItemNode],
+}
+
+pub struct TomlArray {
+    last: Option[ref TomlItemNode],
+    count: i64,
+    is_aot: bool,
+}
+
+impl TomlArray {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn empty(is_aot: bool) -> TomlArray {
+        return TomlArray { last: None, count: 0, is_aot: is_aot }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.count
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_array_of_tables(self) -> bool {
+        return self.is_aot
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn get(self, index: i64) -> Option[TomlValue] {
+        if index < 0 || index >= self.count { return None }
+        let mut cur = self.last
+        while true {
+            let Some(node) = cur else { return None }
+            if node.index == index { return Some(node.value) }
+            cur = node.prev
+        }
+        return None
+    }
+
+    @pure
+    fn push(self, value: TomlValue) -> TomlArray {
+        let node = new TomlItemNode { value: value, index: self.count, prev: self.last }
+        return TomlArray { last: Some(node), count: self.count + 1, is_aot: self.is_aot }
+    }
+
+    @pure
+    fn replace_last(self, value: TomlValue) -> TomlArray {
+        let Some(node) = self.last else { return self.push(value) }
+        let updated = new TomlItemNode { value: value, index: node.index, prev: node.prev }
+        return TomlArray { last: Some(updated), count: self.count, is_aot: self.is_aot }
+    }
+}
+
+struct TomlEntryNode {
+    key: String,
+    value: TomlValue,
+    index: i64,
+    prev: Option[ref TomlEntryNode],
+}
+
+pub struct TomlTable {
+    last: Option[ref TomlEntryNode],
+    count: i64,
+    state: i64,
+    scope_epoch: i64,
+}
+
+impl TomlTable {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn empty(state: i64, scope_epoch: i64) -> TomlTable {
+        return TomlTable { last: None, count: 0, state: state, scope_epoch: scope_epoch }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.count
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn entry_at(self, index: i64) -> Option[(String, TomlValue)] {
+        if index < 0 || index >= self.count { return None }
+        let mut cur = self.last
+        while true {
+            let Some(node) = cur else { return None }
+            if node.index == index { return Some((node.key, node.value)) }
+            cur = node.prev
+        }
+        return None
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn get(self, key: String) -> Option[TomlValue] {
+        let mut cur = self.last
+        while true {
+            let Some(node) = cur else { return None }
+            if node.key == key { return Some(node.value) }
+            cur = node.prev
+        }
+        return None
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn has(self, key: String) -> bool {
+        return match self.get(key) {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    @pure
+    fn put_new(self, key: String, value: TomlValue) -> TomlTable {
+        let node = new TomlEntryNode { key: key, value: value, index: self.count, prev: self.last }
+        return TomlTable {
+            last: Some(node),
+            count: self.count + 1,
+            state: self.state,
+            scope_epoch: self.scope_epoch,
+        }
+    }
+
+    @pure
+    fn replace_existing(self, key: String, value: TomlValue) -> TomlTable {
+        return TomlTable {
+            last: toml_replace_entry_node(self.last, key, value),
+            count: self.count,
+            state: self.state,
+            scope_epoch: self.scope_epoch,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn with_state(self, state: i64, scope_epoch: i64) -> TomlTable {
+        return TomlTable {
+            last: self.last,
+            count: self.count,
+            state: state,
+            scope_epoch: scope_epoch,
+        }
+    }
+}
+
+@pure
+fn toml_replace_entry_node(node_opt: Option[ref TomlEntryNode], key: String, value: TomlValue) -> Option[ref TomlEntryNode] {
+    let Some(node) = node_opt else { return None }
+    if node.key == key {
+        let updated = new TomlEntryNode { key: key, value: value, index: node.index, prev: node.prev }
+        return Some(updated)
+    }
+    let prev = toml_replace_entry_node(node.prev, key, value)
+    let cloned = new TomlEntryNode { key: node.key, value: node.value, index: node.index, prev: prev }
+    return Some(cloned)
+}
+
+pub struct TomlDoc {
+    pub root: TomlTable,
+}
+
+impl TomlDoc {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn get(self, key: String) -> Option[TomlValue] {
+        return self.root.get(key)
+    }
+
+    @pure
+    pub fn to_json(self) -> String {
+        return toml_to_json(self)
+    }
+
+    @pure
+    pub fn to_tagged_json(self) -> String {
+        return toml_to_tagged_json(self)
+    }
+
+    @pure
+    pub fn to_config_layer(self) -> ConfigLayer {
+        return toml_to_config_layer(self)
+    }
+
+    @pure
+    pub fn format(self) -> String {
+        return toml_format(self)
+    }
+
+    // Dotted lookup convenience (`server.host`).
+    @pure
+    pub fn get_path(self, dotted: String) -> Option[TomlValue] {
+        let mut current = TomlValue.Table(self.root)
+        let mut start = 0
+        let n = dotted.len
+        while start <= n {
+            let mut end = start
+            while end < n && dotted[end] != 46 as u8 { end += 1 }
+            let seg = dotted[start..end]
+            match current {
+                .Table(tbl) => {
+                    let Some(value) = tbl.get(seg) else { return None }
+                    current = value
+                },
+                _ => { return None },
+            }
+            if end >= n { return Some(current) }
+            start = end + 1
+        }
+        return Some(current)
+    }
+}
+
+// ── UTF-8 & Lexical Helpers (`@pure`) ────────────────────────────────────────
+
+@pure
+@no_alloc
+@no_suspend
+fn toml_ws(b: u8) -> bool {
+    return b == 32 as u8 || b == 9 as u8
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn toml_bare_key_char(b: u8) -> bool {
+    return (b >= 65 as u8 && b <= 90 as u8) ||
+        (b >= 97 as u8 && b <= 122 as u8) ||
+        (b >= 48 as u8 && b <= 57 as u8) ||
+        b == 45 as u8 || b == 95 as u8
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn toml_disallowed_ctrl(b: u8) -> bool {
+    return (b < 32 as u8 && b != 9 as u8) || b == 127 as u8
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn toml_hex_val(b: u8) -> i64 {
+    if b >= builtin.truncate[u8](48) && b <= builtin.truncate[u8](57) { return builtin.to[i64]((b - builtin.truncate[u8](48))  ) }
+    if b >= builtin.truncate[u8](65) && b <= builtin.truncate[u8](70) { return builtin.to[i64]((b - builtin.truncate[u8](65))  ) + 10 }
+    if b >= builtin.truncate[u8](97) && b <= builtin.truncate[u8](102) { return builtin.to[i64]((b - builtin.truncate[u8](97))  ) + 10 }
+    return -1
+}
+
+@pure
+fn toml_push_utf8_scalar(buf: i64, code: i64) -> bool {
+    if code < 0 || code > 1114111 || (code >= 55296 && code <= 57343) {
+        return false
+    }
+    if code < 128 {
+        unsafe { keel_buf_push_byte(buf, code) }
+    } else if code < 2048 {
+        unsafe {
+            keel_buf_push_byte(buf, 192 + (code / 64))
+            keel_buf_push_byte(buf, 128 + (code % 64))
+        }
+    } else if code < 65536 {
+        unsafe {
+            keel_buf_push_byte(buf, 224 + (code / 4096))
+            keel_buf_push_byte(buf, 128 + ((code / 64) % 64))
+            keel_buf_push_byte(buf, 128 + (code % 64))
+        }
+    } else {
+        unsafe {
+            keel_buf_push_byte(buf, 240 + (code / 262144))
+            keel_buf_push_byte(buf, 128 + ((code / 4096) % 64))
+            keel_buf_push_byte(buf, 128 + ((code / 64) % 64))
+            keel_buf_push_byte(buf, 128 + (code % 64))
+        }
+    }
+    return true
+}
+
+struct TomlScan {
+    pos: i64,
+    line: i64,
+    col: i64,
+}
+
+impl TomlScan {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn skip_hspace(mut self, text: String) -> void {
+        while self.pos < text.len && toml_ws(text[self.pos]) {
+            self.pos += 1
+            self.col += 1
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn skip_comment(mut self, text: String) -> Result[void, TomlError] {
+        if self.pos < text.len && text[self.pos] == 35 as u8 {
+            self.pos += 1
+            self.col += 1
+            while self.pos < text.len {
+                let b = text[self.pos]
+                if b == 10 as u8 { break }
+                if b == 13 as u8 {
+                    if self.pos + 1 < text.len && text[self.pos + 1] == 10 as u8 {
+                        break
+                    }
+                    return Err(toml_err(TomlErrKind.InvalidControlChar, self.pos, self.pos + 1,
+                        self.line, self.col, "bare CR (`\\r`) is forbidden inside TOML comments"))
+                }
+                if toml_disallowed_ctrl(b) {
+                    return Err(toml_err(TomlErrKind.InvalidControlChar, self.pos, self.pos + 1,
+                        self.line, self.col, "control characters are forbidden inside TOML comments"))
+                }
+                self.pos += 1
+                self.col += 1
+            }
+        }
+        return Ok(void)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn skip_ws_comments_newlines(mut self, text: String) -> Result[void, TomlError] {
+        let n = text.len
+        while self.pos < n {
+            let b = text[self.pos]
+            if toml_ws(b) {
+                self.pos += 1
+                self.col += 1
+                continue
+            }
+            if b == 35 as u8 {
+                try self.skip_comment(text)
+                continue
+            }
+            if b == 10 as u8 {
+                self.pos += 1
+                self.line += 1
+                self.col = 1
+                continue
+            }
+            if b == 13 as u8 {
+                if self.pos + 1 < n && text[self.pos + 1] == 10 as u8 {
+                    self.pos += 2
+                    self.line += 1
+                    self.col = 1
+                    continue
+                }
+                return Err(toml_err(TomlErrKind.InvalidControlChar, self.pos, self.pos + 1,
+                    self.line, self.col, "bare CR (`\\r`) without LF (`\\n`) is invalid in TOML"))
+            }
+            break
+        }
+        return Ok(void)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    fn expect_line_end_or_eof(mut self, text: String) -> Result[void, TomlError] {
+        self.skip_hspace(text)
+        try self.skip_comment(text)
+        if self.pos >= text.len { return Ok(void) }
+        let b = text[self.pos]
+        if b == 10 as u8 {
+            self.pos += 1
+            self.line += 1
+            self.col = 1
+            return Ok(void)
+        }
+        if b == 13 as u8 && self.pos + 1 < text.len && text[self.pos + 1] == 10 as u8 {
+            self.pos += 2
+            self.line += 1
+            self.col = 1
+            return Ok(void)
+        }
+        return Err(toml_err(TomlErrKind.UnexpectedTrailingTokens, self.pos, self.pos + 1,
+            self.line, self.col, "expected newline or end of file after TOML statement"))
+    }
+}
+
+// ── Strings & Dotted Keys (`@pure`) ──────────────────────────────────────────
+
+@pure
+fn toml_parse_unicode_escape(text: String, mut scan: TomlScan, digits: i64, buf: i64) -> Result[TomlScan, TomlError] {
+    let esc_start = scan.pos - 2
+    let esc_line = scan.line
+    let esc_col = scan.col - 2
+    if scan.pos + digits > text.len {
+        return Err(toml_err(TomlErrKind.InvalidUnicodeScalar, esc_start, text.len,
+            esc_line, esc_col, "incomplete Unicode escape sequence"))
+    }
+    let mut code: i64 = 0
+    let mut i = 0
+    while i < digits {
+        let hv = toml_hex_val(text[scan.pos + i])
+        if hv < 0 {
+            return Err(toml_err(TomlErrKind.InvalidUnicodeScalar, esc_start, scan.pos + i + 1,
+                esc_line, esc_col, "non-hex digit in TOML Unicode escape"))
+        }
+        code = code * 16 + hv
+        i += 1
+    }
+    if !toml_push_utf8_scalar(buf, code) {
+        return Err(toml_err(TomlErrKind.InvalidUnicodeScalar, esc_start, scan.pos + digits,
+            esc_line, esc_col, "Unicode escape must be a valid Unicode scalar value"))
+    }
+    scan.pos += digits
+    scan.col += digits
+    return Ok(scan)
+}
+
+@pure
+fn toml_parse_basic_string(text: String, mut scan: TomlScan) -> Result[(String, TomlScan), TomlError] {
+    let n = text.len
+    let open_pos = scan.pos
+    let open_line = scan.line
+    let open_col = scan.col
+
+    // Multi-line basic string `"""..."""`.
+    if scan.pos + 2 < n && text[scan.pos + 1] == builtin.truncate[u8](34) && text[scan.pos + 2] == builtin.truncate[u8](34) {
+        scan.pos += 3
+        scan.col += 3
+        if scan.pos < n && text[scan.pos] == builtin.truncate[u8](10) {
+            scan.pos += 1
+            scan.line += 1
+            scan.col = 1
+        } else if scan.pos + 1 < n && text[scan.pos] == builtin.truncate[u8](13) && text[scan.pos + 1] == builtin.truncate[u8](10) {
+            scan.pos += 2
+            scan.line += 1
+            scan.col = 1
+        }
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+
+        while scan.pos < n {
+            let b = text[scan.pos]
+            if b == builtin.truncate[u8](34) {
+                let mut quotes = 0
+                while scan.pos + quotes < n && text[scan.pos + quotes] == builtin.truncate[u8](34) && quotes < 6 {
+                    quotes += 1
+                }
+                if quotes >= 6 {
+                    return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + quotes,
+                        scan.line, scan.col, "3 or more unescaped quotes inside `\"\"\"` string"))
+                }
+                if quotes >= 3 {
+                    let extra = quotes - 3
+                    let mut q = 0
+                    while q < extra {
+                        unsafe { keel_buf_push_byte(buf, 34) }
+                        q += 1
+                    }
+                    scan.pos += quotes
+                    scan.col += quotes
+                    return Ok((toml_buf_snapshot(buf), scan))
+                }
+                let mut q = 0
+                while q < quotes {
+                    unsafe { keel_buf_push_byte(buf, 34) }
+                    q += 1
+                }
+                scan.pos += quotes
+                scan.col += quotes
+                continue
+            }
+            if b == builtin.truncate[u8](92) {
+                scan.pos += 1
+                scan.col += 1
+                if scan.pos >= n {
+                    return Err(toml_err(TomlErrKind.UnterminatedString, open_pos, n,
+                        open_line, open_col, "unterminated multi-line basic string"))
+                }
+                // Line-ending backslash trims trailing spaces/tabs + newline + all subsequent whitespace/newlines.
+                let mut look = scan.pos
+                while look < n && toml_ws(text[look]) { look += 1 }
+                if look < n && (text[look] == 10 as u8 ||
+                    (text[look] == 13 as u8 && look + 1 < n && text[look + 1] == 10 as u8)) {
+                    scan.pos = look
+                    while scan.pos < n {
+                        let wb = text[scan.pos]
+                        if toml_ws(wb) {
+                            scan.pos += 1
+                            scan.col += 1
+                        } else if wb == 10 as u8 {
+                            scan.pos += 1
+                            scan.line += 1
+                            scan.col = 1
+                        } else if wb == 13 as u8 && scan.pos + 1 < n && text[scan.pos + 1] == 10 as u8 {
+                            scan.pos += 2
+                            scan.line += 1
+                            scan.col = 1
+                        } else {
+                            break
+                        }
+                    }
+                    continue
+                }
+
+                let esc = text[scan.pos]
+                scan.pos += 1
+                scan.col += 1
+                if esc == 117 as u8 {
+                    scan = try toml_parse_unicode_escape(text, scan, 4, buf)
+                    continue
+                }
+                if esc == 85 as u8 {
+                    scan = try toml_parse_unicode_escape(text, scan, 8, buf)
+                    continue
+                }
+                let mapped: i64 = match esc as i64 {
+                    98 => 8,
+                    116 => 9,
+                    110 => 10,
+                    102 => 12,
+                    114 => 13,
+                    34 => 34,
+                    92 => 92,
+                    _ => -1,
+                }
+                if mapped < 0 {
+                    return Err(toml_err(TomlErrKind.InvalidEscape, scan.pos - 2, scan.pos,
+                        scan.line, scan.col - 2, "invalid escape sequence in TOML basic string"))
+                }
+                unsafe { keel_buf_push_byte(buf, mapped) }
+                continue
+            }
+            if b == builtin.truncate[u8](10) {
+                unsafe { keel_buf_push_byte(buf, 10) }
+                scan.pos += 1
+                scan.line += 1
+                scan.col = 1
+                continue
+            }
+            if b == builtin.truncate[u8](13) {
+                if scan.pos + 1 < n && text[scan.pos + 1] == builtin.truncate[u8](10) {
+                    unsafe { keel_buf_push_byte(buf, 10) }
+                    scan.pos += 2
+                    scan.line += 1
+                    scan.col = 1
+                    continue
+                }
+                return Err(toml_err(TomlErrKind.InvalidControlChar, scan.pos, scan.pos + 1,
+                    scan.line, scan.col, "bare CR (`\\r`) is invalid in TOML multi-line basic string"))
+            }
+            if toml_disallowed_ctrl(b) {
+                return Err(toml_err(TomlErrKind.InvalidControlChar, scan.pos, scan.pos + 1,
+                    scan.line, scan.col, "control characters must be escaped in TOML strings"))
+            }
+            unsafe { keel_buf_push_byte(buf, b as i64) }
+            scan.pos += 1
+            scan.col += 1
+        }
+        return Err(toml_err(TomlErrKind.UnterminatedString, open_pos, n,
+            open_line, open_col, "unterminated multi-line basic string `\"\"\"`"))
+    }
+
+    // Single-line basic string `"..."`.
+    scan.pos += 1
+    scan.col += 1
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    while scan.pos < n {
+        let b = text[scan.pos]
+        if b == 34 as u8 {
+            scan.pos += 1
+            scan.col += 1
+            return Ok((toml_buf_snapshot(buf), scan))
+        }
+        if b == 10 as u8 || b == 13 as u8 {
+            return Err(toml_err(TomlErrKind.UnterminatedString, open_pos, scan.pos,
+                open_line, open_col, "newline is not allowed in single-line TOML basic string"))
+        }
+        if b == 92 as u8 {
+            scan.pos += 1
+            scan.col += 1
+            if scan.pos >= n {
+                return Err(toml_err(TomlErrKind.UnterminatedString, open_pos, n,
+                    open_line, open_col, "unterminated TOML basic string"))
+            }
+            let esc = text[scan.pos]
+            scan.pos += 1
+            scan.col += 1
+            if esc == 117 as u8 {
+                scan = try toml_parse_unicode_escape(text, scan, 4, buf)
+                continue
+            }
+            if esc == 85 as u8 {
+                scan = try toml_parse_unicode_escape(text, scan, 8, buf)
+                continue
+            }
+            let mapped: i64 = match esc as i64 {
+                98 => 8,
+                116 => 9,
+                110 => 10,
+                102 => 12,
+                114 => 13,
+                34 => 34,
+                92 => 92,
+                _ => -1,
+            }
+            if mapped < 0 {
+                return Err(toml_err(TomlErrKind.InvalidEscape, scan.pos - 2, scan.pos,
+                    scan.line, scan.col - 2, "invalid escape sequence in TOML basic string"))
+            }
+            unsafe { keel_buf_push_byte(buf, mapped) }
+            continue
+        }
+        if toml_disallowed_ctrl(b) {
+            return Err(toml_err(TomlErrKind.InvalidControlChar, scan.pos, scan.pos + 1,
+                scan.line, scan.col, "control characters must be escaped in TOML basic strings"))
+        }
+        unsafe { keel_buf_push_byte(buf, b as i64) }
+        scan.pos += 1
+        scan.col += 1
+    }
+    return Err(toml_err(TomlErrKind.UnterminatedString, open_pos, n,
+        open_line, open_col, "unterminated TOML basic string"))
+}
+
+@pure
+fn toml_parse_literal_string(text: String, mut scan: TomlScan) -> Result[(String, TomlScan), TomlError] {
+    let n = text.len
+    let open_pos = scan.pos
+    let open_line = scan.line
+    let open_col = scan.col
+
+    // Multi-line literal string `'''...'''`.
+    if scan.pos + 2 < n && text[scan.pos + 1] == builtin.truncate[u8](39) && text[scan.pos + 2] == builtin.truncate[u8](39) {
+        scan.pos += 3
+        scan.col += 3
+        if scan.pos < n && text[scan.pos] == builtin.truncate[u8](10) {
+            scan.pos += 1
+            scan.line += 1
+            scan.col = 1
+        } else if scan.pos + 1 < n && text[scan.pos] == builtin.truncate[u8](13) && text[scan.pos + 1] == builtin.truncate[u8](10) {
+            scan.pos += 2
+            scan.line += 1
+            scan.col = 1
+        }
+        let buf = unsafe { keel_buf_new() }
+        defer { unsafe { keel_buf_free(buf) } }
+        while scan.pos < n {
+            let b = text[scan.pos]
+            if b == builtin.truncate[u8](39) {
+                let mut quotes = 0
+                while scan.pos + quotes < n && text[scan.pos + quotes] == builtin.truncate[u8](39) && quotes < 6 {
+                    quotes += 1
+                }
+                if quotes >= 6 {
+                    return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + quotes,
+                        scan.line, scan.col, "3 or more consecutive `'` inside `'''` literal string"))
+                }
+                if quotes >= 3 {
+                    let extra = quotes - 3
+                    let mut q = 0
+                    while q < extra {
+                        unsafe { keel_buf_push_byte(buf, 39) }
+                        q += 1
+                    }
+                    scan.pos += quotes
+                    scan.col += quotes
+                    return Ok((toml_buf_snapshot(buf), scan))
+                }
+                let mut q = 0
+                while q < quotes {
+                    unsafe { keel_buf_push_byte(buf, 39) }
+                    q += 1
+                }
+                scan.pos += quotes
+                scan.col += quotes
+                continue
+            }
+            if b == builtin.truncate[u8](10) {
+                unsafe { keel_buf_push_byte(buf, 10) }
+                scan.pos += 1
+                scan.line += 1
+                scan.col = 1
+                continue
+            }
+            if b == builtin.truncate[u8](13) {
+                if scan.pos + 1 < n && text[scan.pos + 1] == builtin.truncate[u8](10) {
+                    unsafe { keel_buf_push_byte(buf, 10) }
+                    scan.pos += 2
+                    scan.line += 1
+                    scan.col = 1
+                    continue
+                }
+                return Err(toml_err(TomlErrKind.InvalidControlChar, scan.pos, scan.pos + 1,
+                    scan.line, scan.col, "bare CR (`\\r`) is invalid in TOML literal string"))
+            }
+            if toml_disallowed_ctrl(b) {
+                return Err(toml_err(TomlErrKind.InvalidControlChar, scan.pos, scan.pos + 1,
+                    scan.line, scan.col, "control characters are forbidden in TOML literal strings"))
+            }
+            unsafe { keel_buf_push_byte(buf, b as i64) }
+            scan.pos += 1
+            scan.col += 1
+        }
+        return Err(toml_err(TomlErrKind.UnterminatedString, open_pos, n,
+            open_line, open_col, "unterminated multi-line literal string `'''`"))
+    }
+
+    // Single-line literal `'...'`.
+    scan.pos += 1
+    scan.col += 1
+    let start = scan.pos
+    while scan.pos < n {
+        let b = text[scan.pos]
+        if b == 39 as u8 {
+            let out = text[start..scan.pos]
+            scan.pos += 1
+            scan.col += 1
+            return Ok((out, scan))
+        }
+        if b == 10 as u8 || b == 13 as u8 {
+            return Err(toml_err(TomlErrKind.UnterminatedString, open_pos, scan.pos,
+                open_line, open_col, "newline is forbidden in single-line TOML literal string"))
+        }
+        if toml_disallowed_ctrl(b) {
+            return Err(toml_err(TomlErrKind.InvalidControlChar, scan.pos, scan.pos + 1,
+                scan.line, scan.col, "control characters are forbidden in TOML literal strings"))
+        }
+        scan.pos += 1
+        scan.col += 1
+    }
+    return Err(toml_err(TomlErrKind.UnterminatedString, open_pos, n,
+        open_line, open_col, "unterminated TOML literal string"))
+}
+
+struct TomlKeyNode {
+    segment: String,
+    index: i64,
+    prev: Option[ref TomlKeyNode],
+}
+
+struct TomlKeyPath {
+    last: Option[ref TomlKeyNode],
+    count: i64,
+}
+
+impl TomlKeyPath {
+    @pure
+    @no_alloc
+    @no_suspend
+    fn get(self, index: i64) -> String {
+        let mut cur = self.last
+        while true {
+            let Some(node) = cur else { return "" }
+            if node.index == index { return node.segment }
+            cur = node.prev
+        }
+        return ""
+    }
+}
+
+@pure
+fn toml_parse_simple_key(text: String, mut scan: TomlScan) -> Result[(String, TomlScan), TomlError] {
+    scan.skip_hspace(text)
+    if scan.pos >= text.len {
+        return Err(toml_err(TomlErrKind.InvalidKey, scan.pos, scan.pos,
+            scan.line, scan.col, "expected TOML key"))
+    }
+    let b = text[scan.pos]
+    if b == builtin.truncate[u8](34) {
+        if scan.pos + 2 < text.len && text[scan.pos + 1] == builtin.truncate[u8](34) && text[scan.pos + 2] == builtin.truncate[u8](34) {
+            return Err(toml_err(TomlErrKind.InvalidKey, scan.pos, scan.pos + 3,
+                scan.line, scan.col, "multi-line strings cannot be used as TOML keys"))
+        }
+        return toml_parse_basic_string(text, scan)
+    }
+    if b == builtin.truncate[u8](39) {
+        if scan.pos + 2 < text.len && text[scan.pos + 1] == builtin.truncate[u8](39) && text[scan.pos + 2] == builtin.truncate[u8](39) {
+            return Err(toml_err(TomlErrKind.InvalidKey, scan.pos, scan.pos + 3,
+                scan.line, scan.col, "multi-line literal strings cannot be used as TOML keys"))
+        }
+        return toml_parse_literal_string(text, scan)
+    }
+    let start = scan.pos
+    while scan.pos < text.len && toml_bare_key_char(text[scan.pos]) {
+        scan.pos += 1
+        scan.col += 1
+    }
+    if scan.pos == start {
+        return Err(toml_err(TomlErrKind.InvalidKey, scan.pos, scan.pos + 1,
+            scan.line, scan.col, "invalid bare TOML key character"))
+    }
+    return Ok((text[start..scan.pos], scan))
+}
+
+@pure
+fn toml_parse_key_path(text: String, mut scan: TomlScan, max_depth: i64) -> Result[(TomlKeyPath, TomlScan), TomlError] {
+    let mut last: Option[ref TomlKeyNode] = None
+    let mut count = 0
+    while true {
+        if count >= max_depth {
+            return Err(toml_err(TomlErrKind.MaxDepthExceeded, scan.pos, scan.pos + 1,
+                scan.line, scan.col, "TOML dotted key exceeds max_depth"))
+        }
+        let (seg, next_scan) = try toml_parse_simple_key(text, scan)
+        scan = next_scan
+        let node = new TomlKeyNode { segment: seg, index: count, prev: last }
+        last = Some(node)
+        count += 1
+        scan.skip_hspace(text)
+        if scan.pos < text.len && text[scan.pos] == 46 as u8 {
+            scan.pos += 1
+            scan.col += 1
+            continue
+        }
+        break
+    }
+    return Ok((TomlKeyPath { last: last, count: count }, scan))
+}
+
+// ── Numbers & Temporal Literals (`@pure`) ────────────────────────────────────
+
+@pure
+@no_alloc
+@no_suspend
+fn toml_is_delimiter(b: u8) -> bool {
+    return toml_ws(b) || b == 10 as u8 || b == 13 as u8 ||
+        b == 44 as u8 || b == 93 as u8 || b == 125 as u8 || b == 35 as u8
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn toml_month_days(year: i32, month: u8) -> u8 {
+    return match month {
+        2 => if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 },
+        4 => 30,
+        6 => 30,
+        9 => 30,
+        11 => 30,
+        _ => 31,
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn toml_fixed_digits(s: String, start: i64, width: i64) -> i64 {
+    if start + width > s.len { return -1 }
+    let mut val: i64 = 0
+    let mut i = 0
+    while i < width {
+        let b = s[start + i]
+        if b < 48 as u8 || b > 57 as u8 { return -1 }
+        val = val * 10 + (b - 48 as u8) as i64
+        i += 1
+    }
+    return val
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn toml_try_parse_local_time_part(s: String, start: i64) -> Option[(u8, u8, u8, u32, i64)] {
+    if start + 8 > s.len { return None }
+    if s[start + 2] != 58 as u8 || s[start + 5] != 58 as u8 { return None }
+    let hh = toml_fixed_digits(s, start, 2)
+    let mm = toml_fixed_digits(s, start + 3, 2)
+    let ss = toml_fixed_digits(s, start + 6, 2)
+    if hh < 0 || hh > 23 || mm < 0 || mm > 59 || ss < 0 || ss > 59 { return None }
+    let mut pos = start + 8
+    let mut nanos: u32 = 0
+    if pos < s.len && s[pos] == 46 as u8 {
+        pos += 1
+        let frac_start = pos
+        let mut digits = 0
+        while pos < s.len && s[pos] >= 48 as u8 && s[pos] <= 57 as u8 {
+            if digits < 9 {
+                nanos = nanos * 10 + (s[pos] - 48 as u8) as u32
+            }
+            digits += 1
+            pos += 1
+        }
+        if pos == frac_start { return None }
+        while digits < 9 {
+            nanos *= 10
+            digits += 1
+        }
+    }
+    return Some((hh as u8, mm as u8, ss as u8, nanos, pos))
+}
+
+@pure
+fn toml_parse_datetime(raw: String, offset: i64, line: i64, col: i64) -> Result[TomlDateTime, TomlError] {
+    // Local Time `HH:MM:SS[.fff]`
+    if raw.len >= 8 && raw[2] == 58 as u8 {
+        let Some(time) = toml_try_parse_local_time_part(raw, 0) else {
+            return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len,
+                line, col, "invalid TOML local time literal"))
+        }
+        let (hh, mm, ss, nanos, end_pos) = time
+        if end_pos != raw.len {
+            return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len,
+                line, col, "invalid trailing characters in TOML local time literal"))
+        }
+        return Ok(TomlDateTime {
+            kind: TomlTemporalKind.LocalTime,
+            year: 0, month: 1, day: 1,
+            hour: hh, minute: mm, second: ss, nanosecond: nanos,
+            offset_minutes: 0, unknown_local_offset: false,
+        })
+    }
+
+    // Date prefix `YYYY-MM-DD`
+    if raw.len < 10 || raw[4] != 45 as u8 || raw[7] != 45 as u8 {
+        return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len,
+            line, col, "invalid TOML date literal"))
+    }
+    let yyyy = toml_fixed_digits(raw, 0, 4)
+    let mo = toml_fixed_digits(raw, 5, 2)
+    let dd = toml_fixed_digits(raw, 8, 2)
+    if yyyy < 0 || mo < 1 || mo > 12 {
+        return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len,
+            line, col, "month out of range in TOML date literal"))
+    }
+    if dd < 1 || dd > toml_month_days(yyyy as i32, mo as u8) as i64 {
+        return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len,
+            line, col, "day out of range for Gregorian month in TOML date literal"))
+    }
+    if raw.len == 10 {
+        return Ok(TomlDateTime {
+            kind: TomlTemporalKind.LocalDate,
+            year: yyyy as i32, month: mo as u8, day: dd as u8,
+            hour: 0, minute: 0, second: 0, nanosecond: 0,
+            offset_minutes: 0, unknown_local_offset: false,
+        })
+    }
+
+    let sep = raw[10]
+    if sep != 84 as u8 && sep != 116 as u8 && sep != 32 as u8 {
+        return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len,
+            line, col, "invalid date-time separator in TOML literal"))
+    }
+    let Some(time) = toml_try_parse_local_time_part(raw, 11) else {
+        return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len,
+            line, col, "invalid time component in TOML datetime literal"))
+    }
+    let (hh, mm, ss, nanos, zone_pos) = time
+    if zone_pos == raw.len {
+        return Ok(TomlDateTime {
+            kind: TomlTemporalKind.LocalDateTime,
+            year: yyyy as i32, month: mo as u8, day: dd as u8,
+            hour: hh, minute: mm, second: ss, nanosecond: nanos,
+            offset_minutes: 0, unknown_local_offset: false,
+        })
+    }
+
+    let zch = raw[zone_pos]
+    if zch == 90 as u8 || zch == 122 as u8 {
+        if zone_pos + 1 != raw.len {
+            return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len,
+                line, col, "unexpected characters after `Z` offset"))
+        }
+        return Ok(TomlDateTime {
+            kind: TomlTemporalKind.OffsetDateTime,
+            year: yyyy as i32, month: mo as u8, day: dd as u8,
+            hour: hh, minute: mm, second: ss, nanosecond: nanos,
+            offset_minutes: 0, unknown_local_offset: false,
+        })
+    }
+
+    if (zch != 43 as u8 && zch != 45 as u8) || zone_pos + 6 != raw.len || raw[zone_pos + 3] != 58 as u8 {
+        return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len,
+            line, col, "invalid UTC offset in TOML datetime literal"))
+    }
+    let off_h = toml_fixed_digits(raw, zone_pos + 1, 2)
+    let off_m = toml_fixed_digits(raw, zone_pos + 4, 2)
+    if off_h < 0 || off_h > 23 || off_m < 0 || off_m > 59 {
+        return Err(toml_err(TomlErrKind.InvalidDateTime, offset, offset + raw.len,
+            line, col, "UTC offset out of range in TOML datetime literal"))
+    }
+    let total_min = (off_h * 60 + off_m) as i32
+    let signed_min = if zch == 45 as u8 { -total_min } else { total_min }
+    return Ok(TomlDateTime {
+        kind: TomlTemporalKind.OffsetDateTime,
+        year: yyyy as i32, month: mo as u8, day: dd as u8,
+        hour: hh, minute: mm, second: ss, nanosecond: nanos,
+        offset_minutes: signed_min,
+        unknown_local_offset: zch == 45 as u8 && total_min == 0,
+    })
+}
+
+@pure
+fn toml_validate_digits_with_underscores(s: String, start: i64, end: i64, radix: i64) -> Option[String] {
+    if start >= end { return None }
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    let mut prev_underscore = true
+    let mut i = start
+    while i < end {
+        let b = s[i]
+        if b == builtin.truncate[u8](95) {
+            if prev_underscore || i + 1 == end { return None }
+            prev_underscore = true
+            i += 1
+            continue
+        }
+        let dv = if radix == 16 {
+            toml_hex_val(b)
+        } else if radix == 10 {
+            if b >= builtin.truncate[u8](48) && b <= builtin.truncate[u8](57) { (b - builtin.truncate[u8](48)) as i64 } else { -1 }
+        } else if radix == 8 {
+            if b >= builtin.truncate[u8](48) && b <= builtin.truncate[u8](55) { (b - builtin.truncate[u8](48)) as i64 } else { -1 }
+        } else {
+            if b == 48 as u8 || b == 49 as u8 { (b - 48 as u8) as i64 } else { -1 }
+        }
+        if dv < 0 { return None }
+        unsafe { keel_buf_push_byte(buf, b as i64) }
+        prev_underscore = false
+        i += 1
+    }
+    if prev_underscore { return None }
+    return Some(toml_buf_snapshot(buf))
+}
+
+@pure
+fn toml_parse_radix_i64(clean: String, radix: u64, negative: bool,
+                        offset: i64, end_offset: i64, line: i64, col: i64) -> Result[i64, TomlError] {
+    let limit: u64 = if negative { 9223372036854775808 } else { 9223372036854775807 }
+    let mut acc: u64 = 0
+    let mut i = 0
+    while i < clean.len {
+        let digit = toml_hex_val(clean[i]) as u64
+        if acc > (limit - digit) / radix {
+            return Err(toml_err(TomlErrKind.IntegerOverflow, offset, end_offset,
+                line, col, "TOML integer literal overflows signed 64-bit range"))
+        }
+        acc = acc * radix + digit
+        i += 1
+    }
+    if negative {
+        if acc == 9223372036854775808 {
+            return Ok(-9223372036854775807 - 1)
+        }
+        return Ok(-(builtin.bitcast[i64](acc)))
+    }
+    return Ok(builtin.bitcast[i64](acc))
+}
+
+@pure
+fn toml_parse_bare_scalar(text: String, mut scan: TomlScan) -> Result[(TomlValue, TomlScan), TomlError] {
+    let start = scan.pos
+    let start_line = scan.line
+    let start_col = scan.col
+    let n = text.len
+
+    while scan.pos < n && !toml_is_delimiter(text[scan.pos]) {
+        scan.pos += 1
+        scan.col += 1
+    }
+    // Space-separated TOML datetime (`1979-05-27 07:32:00Z`): look ahead across a single space if followed by `HH:MM`.
+    if scan.pos - start == 10 && text[start + 4] == 45 as u8 && text[start + 7] == 45 as u8 &&
+        scan.pos + 6 <= n && text[scan.pos] == 32 as u8 &&
+        text[scan.pos + 1] >= 48 as u8 && text[scan.pos + 1] <= 57 as u8 &&
+        text[scan.pos + 2] >= 48 as u8 && text[scan.pos + 2] <= 57 as u8 &&
+        text[scan.pos + 3] == 58 as u8 {
+        scan.pos += 1
+        scan.col += 1
+        while scan.pos < n && !toml_is_delimiter(text[scan.pos]) {
+            scan.pos += 1
+            scan.col += 1
+        }
+    }
+
+    let raw = text[start..scan.pos]
+    let end_pos = scan.pos
+    if raw == "true" { return Ok((TomlValue.Bool(true), scan)) }
+    if raw == "false" { return Ok((TomlValue.Bool(false), scan)) }
+    if raw == "inf" || raw == "+inf" {
+        return Ok((TomlValue.Float(TomlFloat { kind: TomlFloatKind.PosInf, raw: "inf" }), scan))
+    }
+    if raw == "-inf" {
+        return Ok((TomlValue.Float(TomlFloat { kind: TomlFloatKind.NegInf, raw: "-inf" }), scan))
+    }
+    if raw == "nan" || raw == "+nan" || raw == "-nan" {
+        return Ok((TomlValue.Float(TomlFloat { kind: TomlFloatKind.Nan, raw: "nan" }), scan))
+    }
+
+    // Detect TOML temporal literal (`YYYY-MM-DD...` or `HH:MM:SS...`).
+    if (raw.len >= 10 && raw[4] == 45 as u8 && raw[7] == 45 as u8 &&
+        raw[0] >= 48 as u8 && raw[0] <= 57 as u8) ||
+        (raw.len >= 8 && raw[2] == 58 as u8 && raw[5] == 58 as u8 &&
+        raw[0] >= 48 as u8 && raw[0] <= 57 as u8) {
+        let dt = try toml_parse_datetime(raw, start, start_line, start_col)
+        return Ok((TomlValue.DateTime(dt), scan))
+    }
+
+    // Base-prefixed integers (`0x`, `0o`, `0b` — no leading `+` or `-` allowed per TOML v1.0).
+    if raw.len >= 3 && raw[0] == 48 as u8 &&
+        (raw[1] == 120 as u8 || raw[1] == 111 as u8 || raw[1] == 98 as u8) {
+        let radix = if raw[1] == 120 as u8 { 16 } else if raw[1] == 111 as u8 { 8 } else { 2 }
+        let Some(clean) = toml_validate_digits_with_underscores(raw, 2, raw.len, radix) else {
+            return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
+                start_line, start_col, "invalid base-prefixed TOML integer `" + raw + "`"))
+        }
+        let val = try toml_parse_radix_i64(clean, radix as u64, false, start, end_pos, start_line, start_col)
+        return Ok((TomlValue.Int(val), scan))
+    }
+
+    let mut idx = 0
+    let mut neg = false
+    if raw.len > 0 && (raw[0] == 43 as u8 || raw[0] == 45 as u8) {
+        neg = raw[0] == 45 as u8
+        idx = 1
+    }
+    if idx >= raw.len {
+        return Err(toml_err(TomlErrKind.InvalidSyntax, start, end_pos,
+            start_line, start_col, "unexpected bare token `" + raw + "`"))
+    }
+
+    // Check whether decimal integer or float (`.` or `e`/`E`).
+    let mut dot_pos = -1
+    let mut exp_pos = -1
+    let mut k = idx
+    while k < raw.len {
+        let b = raw[k]
+        if b == 46 as u8 {
+            if dot_pos >= 0 || exp_pos >= 0 {
+                return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
+                    start_line, start_col, "malformed decimal point in `" + raw + "`"))
+            }
+            dot_pos = k
+        } else if b == 101 as u8 || b == 69 as u8 {
+            if exp_pos >= 0 {
+                return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
+                    start_line, start_col, "multiple exponents in `" + raw + "`"))
+            }
+            exp_pos = k
+        }
+        k += 1
+    }
+
+    if dot_pos < 0 && exp_pos < 0 {
+        let Some(int_clean) = toml_validate_digits_with_underscores(raw, idx, raw.len, 10) else {
+            return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
+                start_line, start_col, "invalid TOML integer `" + raw + "`"))
+        }
+        if int_clean.len > 1 && int_clean[0] == 48 as u8 {
+            return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
+                start_line, start_col, "leading zeros are forbidden in TOML decimal integers"))
+        }
+        let val = try toml_parse_radix_i64(int_clean, 10, neg, start, end_pos, start_line, start_col)
+        return Ok((TomlValue.Int(val), scan))
+    }
+
+    // Validate float parts (`int [. frac] [e [+-] exp]`).
+    let int_end = if dot_pos >= 0 { dot_pos } else { exp_pos }
+    let Some(int_part) = toml_validate_digits_with_underscores(raw, idx, int_end, 10) else {
+        return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
+            start_line, start_col, "invalid integer part in TOML float `" + raw + "`"))
+    }
+    if int_part.len > 1 && int_part[0] == 48 as u8 {
+        return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
+            start_line, start_col, "leading zeros are forbidden in TOML floats"))
+    }
+
+    let mut frac_part = ""
+    if dot_pos >= 0 {
+        let frac_end = if exp_pos >= 0 { exp_pos } else { raw.len }
+        let Some(f) = toml_validate_digits_with_underscores(raw, dot_pos + 1, frac_end, 10) else {
+            return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
+                start_line, start_col, "invalid fractional part in TOML float `" + raw + "`"))
+        }
+        frac_part = f
+    }
+
+    let mut exp_sign = ""
+    let mut exp_part = ""
+    if exp_pos >= 0 {
+        let mut exp_start = exp_pos + 1
+        if exp_start < raw.len && (raw[exp_start] == 43 as u8 || raw[exp_start] == 45 as u8) {
+            if raw[exp_start] == 45 as u8 { exp_sign = "-" } else { exp_sign = "+" }
+            exp_start += 1
+        }
+        let Some(ep) = toml_validate_digits_with_underscores(raw, exp_start, raw.len, 10) else {
+            return Err(toml_err(TomlErrKind.InvalidNumber, start, end_pos,
+                start_line, start_col, "invalid exponent part in TOML float `" + raw + "`"))
+        }
+        exp_part = ep
+    }
+
+    let mut normalized = (if neg { "-" } else { "" }) + int_part
+    if dot_pos >= 0 {
+        normalized = normalized + "." + frac_part
+    }
+    if exp_pos >= 0 {
+        normalized = normalized + "e" + exp_sign + exp_part
+    }
+    return Ok((TomlValue.Float(TomlFloat { kind: TomlFloatKind.Finite, raw: normalized }), scan))
+}
+
+// ── Tree Mutation &TOML v1.0 Table Rules (`@pure`) ──────────────────────────
+
+@pure
+fn toml_insert_dotted_in_table(tbl: TomlTable, path: TomlKeyPath, depth_idx: i64,
+                               value: TomlValue, epoch: i64,
+                               err_pos: i64, err_line: i64, err_col: i64) -> Result[TomlTable, TomlError] {
+    let seg = path.get(depth_idx)
+    if depth_idx + 1 == path.count {
+        if tbl.has(seg) {
+            return Err(toml_err(TomlErrKind.DuplicateKey, err_pos, err_pos + seg.len,
+                err_line, err_col, "duplicate TOML key `" + seg + "`"))
+        }
+        return Ok(tbl.put_new(seg, value))
+    }
+
+    if let Some(existing) = tbl.get(seg) {
+        match existing {
+            .Table(sub) => {
+                if sub.state == TOML_TABLE_INLINE_SEALED {
+                    return Err(toml_err(TomlErrKind.InlineTableImmutable, err_pos, err_pos + seg.len,
+                        err_line, err_col, "cannot extend sealed inline table `" + seg + "`"))
+                }
+                if sub.state == TOML_TABLE_HEADER_DEFINED {
+                    return Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + seg.len,
+                        err_line, err_col, "cannot add dotted keys into header-defined table `" + seg + "`"))
+                }
+                if sub.state == TOML_TABLE_OPEN_IMPLICIT || sub.scope_epoch != epoch {
+                    return Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + seg.len,
+                        err_line, err_col, "cannot reopen dotted table `" + seg + "` from outside its defining block"))
+                }
+                let updated_sub = try toml_insert_dotted_in_table(
+                    sub, path, depth_idx + 1, value, epoch, err_pos, err_line, err_col)
+                return Ok(tbl.replace_existing(seg, TomlValue.Table(updated_sub)))
+            },
+            _ => {
+                return Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + seg.len,
+                    err_line, err_col, "cannot index non-table key `" + seg + "` as a dotted table"))
+            },
+        }
+    }
+
+    let fresh = TomlTable.empty(TOML_TABLE_DOTTED_IMPLICIT, epoch)
+    let populated = try toml_insert_dotted_in_table(
+        fresh, path, depth_idx + 1, value, epoch, err_pos, err_line, err_col)
+    return Ok(tbl.put_new(seg, TomlValue.Table(populated)))
+}
+
+// Insert a key-value assignment into the active `[header]` or `[[aot]]` target within `root`.
+@pure
+fn toml_insert_under_section(tbl: TomlTable, section: Option[TomlKeyPath], sec_idx: i64,
+                             key_path: TomlKeyPath, value: TomlValue, epoch: i64,
+                             err_pos: i64, err_line: i64, err_col: i64) -> Result[TomlTable, TomlError] {
+    let Some(sec) = section else {
+        return toml_insert_dotted_in_table(tbl, key_path, 0, value, epoch, err_pos, err_line, err_col)
+    }
+    if sec_idx >= sec.count {
+        return toml_insert_dotted_in_table(tbl, key_path, 0, value, epoch, err_pos, err_line, err_col)
+    }
+    let seg = sec.get(sec_idx)
+    let Some(child) = tbl.get(seg) else {
+        return Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + 1,
+            err_line, err_col, "internal section target missing `" + seg + "`"))
+    }
+    return match child {
+        .Table(sub) => {
+            let updated = try toml_insert_under_section(
+                sub, section, sec_idx + 1, key_path, value, epoch, err_pos, err_line, err_col)
+            Ok(tbl.replace_existing(seg, TomlValue.Table(updated)))
+        },
+        .Array(arr) => {
+            if !arr.is_aot || arr.len() == 0 {
+                return Err(toml_err(TomlErrKind.StaticArrayConflict, err_pos, err_pos + 1,
+                    err_line, err_col, "cannot target static array `" + seg + "`"))
+            }
+            let Some(last_elem) = arr.get(arr.len() - 1) else {
+                return Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + 1,
+                    err_line, err_col, "empty array of tables"))
+            }
+            match last_elem {
+                .Table(last_tbl) => {
+                    let updated_last = try toml_insert_under_section(
+                        last_tbl, section, sec_idx + 1, key_path, value, epoch, err_pos, err_line, err_col)
+                    Ok(tbl.replace_existing(seg, TomlValue.Array(arr.replace_last(TomlValue.Table(updated_last)))))
+                },
+                _ => Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + 1,
+                    err_line, err_col, "array-of-tables element is not a table")),
+            }
+        },
+        _ => Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + 1,
+            err_line, err_col, "section path traverses scalar key `" + seg + "`")),
+    }
+}
+
+@pure
+fn toml_open_header(tbl: TomlTable, path: TomlKeyPath, idx: i64, is_aot: bool, epoch: i64,
+                    err_pos: i64, err_line: i64, err_col: i64) -> Result[TomlTable, TomlError] {
+    let seg = path.get(idx)
+    if idx + 1 == path.count {
+        if is_aot {
+            if let Some(existing) = tbl.get(seg) {
+                return match existing {
+                    .Array(arr) => {
+                        if !arr.is_aot {
+                            return Err(toml_err(TomlErrKind.StaticArrayConflict, err_pos, err_pos + seg.len,
+                                err_line, err_col, "cannot append `[[" + seg + "]]` to static array"))
+                        }
+                        let next_arr = arr.push(TomlValue.Table(TomlTable.empty(TOML_TABLE_HEADER_DEFINED, epoch)))
+                        Ok(tbl.replace_existing(seg, TomlValue.Array(next_arr)))
+                    },
+                    _ => Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + seg.len,
+                        err_line, err_col, "cannot redefine `" + seg + "` as array of tables")),
+                }
+            }
+            let fresh_arr = TomlArray.empty(true).push(TomlValue.Table(TomlTable.empty(TOML_TABLE_HEADER_DEFINED, epoch)))
+            return Ok(tbl.put_new(seg, TomlValue.Array(fresh_arr)))
+        }
+
+        // Standard `[table]` header.
+        if let Some(existing) = tbl.get(seg) {
+            return match existing {
+                .Table(sub) => {
+                    if sub.state != TOML_TABLE_OPEN_IMPLICIT {
+                        return Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + seg.len,
+                            err_line, err_col, "duplicate or previously sealed TOML table `[" + seg + "]`"))
+                    }
+                    Ok(tbl.replace_existing(seg, TomlValue.Table(sub.with_state(TOML_TABLE_HEADER_DEFINED, epoch))))
+                },
+                _ => Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + seg.len,
+                    err_line, err_col, "cannot redefine non-table key `" + seg + "` as table")),
+            }
+        }
+        return Ok(tbl.put_new(seg, TomlValue.Table(TomlTable.empty(TOML_TABLE_HEADER_DEFINED, epoch))))
+    }
+
+    // Intermediate segment in `[a.b.c]` or `[[a.b.c]]`.
+    if let Some(existing) = tbl.get(seg) {
+        return match existing {
+            .Table(sub) => {
+                if sub.state == TOML_TABLE_INLINE_SEALED {
+                    return Err(toml_err(TomlErrKind.InlineTableImmutable, err_pos, err_pos + seg.len,
+                        err_line, err_col, "cannot define sub-table inside sealed inline table `" + seg + "`"))
+                }
+                let updated = try toml_open_header(sub, path, idx + 1, is_aot, epoch, err_pos, err_line, err_col)
+                Ok(tbl.replace_existing(seg, TomlValue.Table(updated)))
+            },
+            .Array(arr) => {
+                if !arr.is_aot || arr.len() == 0 {
+                    return Err(toml_err(TomlErrKind.StaticArrayConflict, err_pos, err_pos + seg.len,
+                        err_line, err_col, "cannot define sub-table under static array `" + seg + "`"))
+                }
+                let Some(last_elem) = arr.get(arr.len() - 1) else {
+                    return Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + seg.len,
+                        err_line, err_col, "empty array of tables"))
+                }
+                match last_elem {
+                    .Table(last_tbl) => {
+                        let updated_last = try toml_open_header(
+                            last_tbl, path, idx + 1, is_aot, epoch, err_pos, err_line, err_col)
+                        Ok(tbl.replace_existing(seg, TomlValue.Array(arr.replace_last(TomlValue.Table(updated_last)))))
+                    },
+                    _ => Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + seg.len,
+                        err_line, err_col, "array-of-tables element is not a table")),
+                }
+            },
+            _ => Err(toml_err(TomlErrKind.TableConflict, err_pos, err_pos + seg.len,
+                err_line, err_col, "cannot define sub-table under scalar key `" + seg + "`")),
+        }
+    }
+
+    let implicit_parent = TomlTable.empty(TOML_TABLE_OPEN_IMPLICIT, epoch)
+    let populated = try toml_open_header(implicit_parent, path, idx + 1, is_aot, epoch, err_pos, err_line, err_col)
+    return Ok(tbl.put_new(seg, TomlValue.Table(populated)))
+}
+
+@pure
+fn toml_seal_inline_tables(tbl: TomlTable) -> TomlTable {
+    let mut sealed = TomlTable.empty(TOML_TABLE_INLINE_SEALED, tbl.scope_epoch)
+    let mut i = 0
+    while i < tbl.len() {
+        if let Some(entry) = tbl.entry_at(i) {
+            let (k, v) = entry
+            let next_v = match v {
+                .Table(sub) => TomlValue.Table(toml_seal_inline_tables(sub)),
+                _ => v,
+            }
+            sealed = sealed.put_new(k, next_v)
+        }
+        i += 1
+    }
+    return sealed
+}
+
+// ── Recursive Value Parser (`@pure`) ─────────────────────────────────────────
+
+@pure
+fn toml_parse_value(text: String, mut scan: TomlScan, depth: i64, limits: TomlLimits) -> Result[(TomlValue, TomlScan), TomlError] {
+    if depth >= limits.max_depth {
+        return Err(toml_err(TomlErrKind.MaxDepthExceeded, scan.pos, scan.pos + 1,
+            scan.line, scan.col, "TOML nesting exceeds max_depth limit"))
+    }
+    scan.skip_hspace(text)
+    if scan.pos >= text.len {
+        return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos,
+            scan.line, scan.col, "expected TOML value before end of input"))
+    }
+
+    let b = text[scan.pos]
+    if b == builtin.truncate[u8](34) {
+        let (s, next_scan) = try toml_parse_basic_string(text, scan)
+        return Ok((TomlValue.Str(s), next_scan))
+    }
+    if b == builtin.truncate[u8](39) {
+        let (s, next_scan) = try toml_parse_literal_string(text, scan)
+        return Ok((TomlValue.Str(s), next_scan))
+    }
+    if b == builtin.truncate[u8](91) {
+        // Array `[ ... ]` (may span multiple lines and comments, trailing comma allowed).
+        scan.pos += 1
+        scan.col += 1
+        let mut arr = TomlArray.empty(false)
+        while true {
+            try scan.skip_ws_comments_newlines(text)
+            if scan.pos >= text.len {
+                return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos,
+                    scan.line, scan.col, "unclosed TOML array `[`"))
+            }
+            if text[scan.pos] == 93 as u8 {
+                scan.pos += 1
+                scan.col += 1
+                return Ok((TomlValue.Array(arr), scan))
+            }
+            let (elem, after_elem) = try toml_parse_value(text, scan, depth + 1, limits)
+            scan = after_elem
+            arr = arr.push(elem)
+            try scan.skip_ws_comments_newlines(text)
+            if scan.pos < text.len && text[scan.pos] == 44 as u8 {
+                scan.pos += 1
+                scan.col += 1
+                continue
+            }
+            if scan.pos < text.len && text[scan.pos] == 93 as u8 {
+                scan.pos += 1
+                scan.col += 1
+                return Ok((TomlValue.Array(arr), scan))
+            }
+            return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 1,
+                scan.line, scan.col, "expected `,` or `]` in TOML array"))
+        }
+    }
+    if b == builtin.truncate[u8](123) {
+        // Inline table `{ k = v, ... }` (TOML v1.0.0: single-line, no trailing comma, sealed upon close).
+        let inline_epoch = -1000 - scan.pos
+        scan.pos += 1
+        scan.col += 1
+        scan.skip_hspace(text)
+        let mut tbl = TomlTable.empty(TOML_TABLE_DOTTED_IMPLICIT, inline_epoch)
+        if scan.pos < text.len && text[scan.pos] == builtin.truncate[u8](125) {
+            scan.pos += 1
+            scan.col += 1
+            return Ok((TomlValue.Table(tbl.with_state(TOML_TABLE_INLINE_SEALED, inline_epoch)), scan))
+        }
+        while true {
+            scan.skip_hspace(text)
+            if scan.pos >= text.len || text[scan.pos] == 10 as u8 || text[scan.pos] == 13 as u8 {
+                return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 1,
+                    scan.line, scan.col, "newlines are forbidden inside TOML v1.0 inline tables"))
+            }
+            let key_pos = scan.pos
+            let key_line = scan.line
+            let key_col = scan.col
+            let (kpath, after_key) = try toml_parse_key_path(text, scan, limits.max_depth - depth)
+            scan = after_key
+            scan.skip_hspace(text)
+            if scan.pos >= text.len || text[scan.pos] != 61 as u8 {
+                return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 1,
+                    scan.line, scan.col, "expected `=` after key in TOML inline table"))
+            }
+            scan.pos += 1
+            scan.col += 1
+            let (val, after_val) = try toml_parse_value(text, scan, depth + 1, limits)
+            scan = after_val
+            tbl = try toml_insert_dotted_in_table(tbl, kpath, 0, val, inline_epoch, key_pos, key_line, key_col)
+            scan.skip_hspace(text)
+            if scan.pos < text.len && text[scan.pos] == 44 as u8 {
+                scan.pos += 1
+                scan.col += 1
+                scan.skip_hspace(text)
+                if scan.pos < text.len && text[scan.pos] == 125 as u8 {
+                    return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos - 1, scan.pos + 1,
+                        scan.line, scan.col, "trailing commas are forbidden in TOML v1.0 inline tables"))
+                }
+                continue
+            }
+            if scan.pos < text.len && text[scan.pos] == 125 as u8 {
+                scan.pos += 1
+                scan.col += 1
+                return Ok((TomlValue.Table(toml_seal_inline_tables(tbl)), scan))
+            }
+            return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 1,
+                scan.line, scan.col, "expected `,` or `}` in TOML inline table"))
+        }
+    }
+
+    return toml_parse_bare_scalar(text, scan)
+}
+
+@pure
+pub fn toml_parse_with_limits(text: String, limits: TomlLimits) -> Result[TomlDoc, TomlError] {
+    let n = text.len
+    if n > limits.max_bytes {
+        return Err(toml_err(TomlErrKind.InputTooLarge, 0, n, 1, 1,
+            "TOML document exceeds max_bytes limit"))
+    }
+    let mut start_pos = 0
+    if n >= 3 && text[0] == builtin.truncate[u8](239) && text[1] == builtin.truncate[u8](187) && text[2] == builtin.truncate[u8](191) {
+        start_pos = 3
+    }
+    let mut scan = TomlScan { pos: start_pos, line: 1, col: 1 }
+    let mut epoch: i64 = 1
+    let mut root = TomlTable.empty(TOML_TABLE_HEADER_DEFINED, epoch)
+    let mut active_section: Option[TomlKeyPath] = None
+
+    while true {
+        try scan.skip_ws_comments_newlines(text)
+        if scan.pos >= n { break }
+
+        if text[scan.pos] == 91 as u8 {
+            let hdr_pos = scan.pos
+            let hdr_line = scan.line
+            let hdr_col = scan.col
+            let is_aot = scan.pos + 1 < n && text[scan.pos + 1] == 91 as u8
+            if is_aot {
+                scan.pos += 2
+                scan.col += 2
+            } else {
+                scan.pos += 1
+                scan.col += 1
+            }
+            let (hpath, after_hdr) = try toml_parse_key_path(text, scan, limits.max_depth)
+            scan = after_hdr
+            scan.skip_hspace(text)
+            if is_aot {
+                if scan.pos + 1 >= n || text[scan.pos] != 93 as u8 || text[scan.pos + 1] != 93 as u8 {
+                    return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 2,
+                        scan.line, scan.col, "expected closing `]]` after TOML array-of-tables header"))
+                }
+                scan.pos += 2
+                scan.col += 2
+            } else {
+                if scan.pos >= n || text[scan.pos] != 93 as u8 {
+                    return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 1,
+                        scan.line, scan.col, "expected closing `]` after TOML table header"))
+                }
+                scan.pos += 1
+                scan.col += 1
+            }
+            try scan.expect_line_end_or_eof(text)
+            epoch += 1
+            root = try toml_open_header(root, hpath, 0, is_aot, epoch, hdr_pos, hdr_line, hdr_col)
+            active_section = Some(hpath)
+            continue
+        }
+
+        let key_pos = scan.pos
+        let key_line = scan.line
+        let key_col = scan.col
+        let (kpath, after_key) = try toml_parse_key_path(text, scan, limits.max_depth)
+        scan = after_key
+        scan.skip_hspace(text)
+        if scan.pos >= n || text[scan.pos] != 61 as u8 {
+            return Err(toml_err(TomlErrKind.InvalidSyntax, scan.pos, scan.pos + 1,
+                scan.line, scan.col, "expected `=` after TOML key"))
+        }
+        scan.pos += 1
+        scan.col += 1
+        let (val, after_val) = try toml_parse_value(text, scan, 1, limits)
+        scan = after_val
+        try scan.expect_line_end_or_eof(text)
+        root = try toml_insert_under_section(
+            root, active_section, 0, kpath, val, epoch, key_pos, key_line, key_col)
+    }
+
+    return Ok(TomlDoc { root: root })
+}
+
+@pure
+pub fn toml_parse(text: String) -> Result[TomlDoc, TomlError] {
+    return toml_parse_with_limits(text, TomlLimits.defaults())
+}
+
+// ── JSON, `toml-test` Tagged JSON & `ConfigLayer` Converters (`@pure`) ───────
+
+@pure
+fn toml_push_json_escaped(buf: i64, s: String) -> void {
+    unsafe { keel_buf_push_byte(buf, 34) }
+    let hex = "0123456789abcdef"
+    let mut i = 0
+    while i < s.len {
+        let b = s[i] as i64
+        if b == 34 {
+            unsafe { keel_buf_push_str(buf, "\\\"") }
+        } else if b == 92 {
+            unsafe { keel_buf_push_str(buf, "\\\\") }
+        } else if b == 8 {
+            unsafe { keel_buf_push_str(buf, "\\b") }
+        } else if b == 12 {
+            unsafe { keel_buf_push_str(buf, "\\f") }
+        } else if b == 10 {
+            unsafe { keel_buf_push_str(buf, "\\n") }
+        } else if b == 13 {
+            unsafe { keel_buf_push_str(buf, "\\r") }
+        } else if b == 9 {
+            unsafe { keel_buf_push_str(buf, "\\t") }
+        } else if b < 32 {
+            unsafe {
+                keel_buf_push_str(buf, "\\u00")
+                keel_buf_push_byte(buf, hex[b / 16] as i64)
+                keel_buf_push_byte(buf, hex[b % 16] as i64)
+            }
+        } else {
+            unsafe { keel_buf_push_byte(buf, b) }
+        }
+        i += 1
+    }
+    unsafe { keel_buf_push_byte(buf, 34) }
+}
+
+@pure
+fn toml_emit_json_value(buf: i64, val: TomlValue) -> void {
+    match val {
+        .Str(s) => toml_push_json_escaped(buf, s),
+        .Int(n) => unsafe { keel_buf_push_str(buf, fmt_i64(n)) },
+        .Bool(b) => unsafe { keel_buf_push_str(buf, fmt_bool(b)) },
+        .Float(fl) => {
+            match fl.kind {
+                .Finite => unsafe { keel_buf_push_str(buf, fl.raw) },
+                _ => toml_push_json_escaped(buf, fl.raw),
+            }
+        },
+        .DateTime(dt) => toml_push_json_escaped(buf, dt.canonical_text()),
+        .Array(arr) => {
+            unsafe { keel_buf_push_byte(buf, 91) }
+            let mut i = 0
+            while i < arr.len() {
+                if i > 0 { unsafe { keel_buf_push_byte(buf, 44) } }
+                if let Some(item) = arr.get(i) {
+                    toml_emit_json_value(buf, item)
+                }
+                i += 1
+            }
+            unsafe { keel_buf_push_byte(buf, 93) }
+        },
+        .Table(tbl) => {
+            unsafe { keel_buf_push_byte(buf, 123) }
+            let mut i = 0
+            while i < tbl.len() {
+                if i > 0 { unsafe { keel_buf_push_byte(buf, 44) } }
+                if let Some(entry) = tbl.entry_at(i) {
+                    let (k, v) = entry
+                    toml_push_json_escaped(buf, k)
+                    unsafe { keel_buf_push_byte(buf, 58) }
+                    toml_emit_json_value(buf, v)
+                }
+                i += 1
+            }
+            unsafe { keel_buf_push_byte(buf, 125) }
+        },
+    }
+}
+
+@pure
+pub fn toml_value_to_json(val: TomlValue) -> String {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    toml_emit_json_value(buf, val)
+    return toml_buf_snapshot(buf)
+}
+
+@pure
+pub fn toml_to_json(doc: TomlDoc) -> String {
+    return toml_value_to_json(TomlValue.Table(doc.root))
+}
+
+@pure
+fn toml_emit_tagged_value(buf: i64, val: TomlValue) -> void {
+    match val {
+        .Str(s) => {
+            unsafe { keel_buf_push_str(buf, "{\"type\":\"string\",\"value\":") }
+            toml_push_json_escaped(buf, s)
+            unsafe { keel_buf_push_byte(buf, 125) }
+        },
+        .Int(n) => {
+            unsafe { keel_buf_push_str(buf, "{\"type\":\"integer\",\"value\":") }
+            toml_push_json_escaped(buf, fmt_i64(n))
+            unsafe { keel_buf_push_byte(buf, 125) }
+        },
+        .Bool(b) => {
+            unsafe { keel_buf_push_str(buf, "{\"type\":\"bool\",\"value\":") }
+            toml_push_json_escaped(buf, fmt_bool(b))
+            unsafe { keel_buf_push_byte(buf, 125) }
+        },
+        .Float(fl) => {
+            unsafe { keel_buf_push_str(buf, "{\"type\":\"float\",\"value\":") }
+            toml_push_json_escaped(buf, fl.raw)
+            unsafe { keel_buf_push_byte(buf, 125) }
+        },
+        .DateTime(dt) => {
+            let tag = match dt.kind {
+                .OffsetDateTime => "datetime",
+                .LocalDateTime => "datetime-local",
+                .LocalDate => "date-local",
+                .LocalTime => "time-local",
+            }
+            unsafe { keel_buf_push_str(buf, "{\"type\":\"" + tag + "\",\"value\":") }
+            toml_push_json_escaped(buf, dt.canonical_text())
+            unsafe { keel_buf_push_byte(buf, 125) }
+        },
+        .Array(arr) => {
+            unsafe { keel_buf_push_byte(buf, 91) }
+            let mut i = 0
+            while i < arr.len() {
+                if i > 0 { unsafe { keel_buf_push_byte(buf, 44) } }
+                if let Some(item) = arr.get(i) {
+                    toml_emit_tagged_value(buf, item)
+                }
+                i += 1
+            }
+            unsafe { keel_buf_push_byte(buf, 93) }
+        },
+        .Table(tbl) => {
+            unsafe { keel_buf_push_byte(buf, 123) }
+            let mut i = 0
+            while i < tbl.len() {
+                if i > 0 { unsafe { keel_buf_push_byte(buf, 44) } }
+                if let Some(entry) = tbl.entry_at(i) {
+                    let (k, v) = entry
+                    toml_push_json_escaped(buf, k)
+                    unsafe { keel_buf_push_byte(buf, 58) }
+                    toml_emit_tagged_value(buf, v)
+                }
+                i += 1
+            }
+            unsafe { keel_buf_push_byte(buf, 125) }
+        },
+    }
+}
+
+// Standard BurntSushi `toml-test` decoder JSON representation.
+@pure
+pub fn toml_to_tagged_json(doc: TomlDoc) -> String {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    toml_emit_tagged_value(buf, TomlValue.Table(doc.root))
+    return toml_buf_snapshot(buf)
+}
+
+@pure
+fn toml_populate_layer(mut layer: ConfigLayer, prefix: String, tbl: TomlTable) -> ConfigLayer {
+    let mut i = 0
+    while i < tbl.len() {
+        if let Some(entry) = tbl.entry_at(i) {
+            let (k, v) = entry
+            let path = if prefix == "" { k } else { prefix + "." + k }
+            match v {
+                .Str(s) => { layer = layer.set(path, ConfigValue.Text(s)) },
+                .Int(n) => { layer = layer.set(path, ConfigValue.Int(n)) },
+                .Bool(b) => { layer = layer.set(path, ConfigValue.Bool(b)) },
+                .DateTime(dt) => { layer = layer.set(path, ConfigValue.Text(dt.canonical_text())) },
+                .Float(fl) => {
+                    match fl.kind {
+                        .Finite => { layer = layer.set(path, ConfigValue.Json(fl.raw)) },
+                        _ => { layer = layer.set(path, ConfigValue.Text(fl.raw)) },
+                    }
+                },
+                .Array(_) => {
+                    layer = layer.set(path, ConfigValue.Json(toml_value_to_json(v)))
+                },
+                .Table(sub) => {
+                    layer = layer.set(path, ConfigValue.Json(toml_value_to_json(TomlValue.Table(sub))))
+                    layer = toml_populate_layer(layer, path, sub)
+                },
+            }
+        }
+        i += 1
+    }
+    return layer
+}
+
+@pure
+pub fn toml_to_config_layer(doc: TomlDoc) -> ConfigLayer {
+    return toml_populate_layer(ConfigLayer.create(), "", doc.root)
+}
+
+@pure
+pub fn toml_parse_layer(text: String) -> Result[ConfigLayer, TomlError] {
+    let doc = try toml_parse(text)
+    return Ok(toml_to_config_layer(doc))
+}
+
+// Decode a TOML v1.0.0 document into any typed Kovar struct `T` via `std.config`
+// and `meta.deserialize_shape[T]()`.
+pub fn toml_decode[T](text: String) -> Result[T, TomlError] {
+    let layer = try toml_parse_layer(text)
+    let empty = ConfigLayer.create()
+    let loaded = load[T](resolve(empty, layer, empty, empty)) catch cfg_err {
+        return Err(toml_err(TomlErrKind.DecodeFailed, 0, 0, 1, 1,
+            cfg_err.path + ": " + cfg_err.reason))
+    }
+    return Ok(loaded.value)
+}
+
+// ── Deterministic TOML v1.0 Serializer & `SerializeShape` Encoder ────────────
+
+@pure
+@no_alloc
+@no_suspend
+fn toml_is_valid_bare_key(key: String) -> bool {
+    if key.len == 0 { return false }
+    let mut i = 0
+    while i < key.len {
+        if !toml_bare_key_char(key[i]) { return false }
+        i += 1
+    }
+    return true
+}
+
+@pure
+fn toml_write_key(buf: i64, key: String) -> void {
+    if toml_is_valid_bare_key(key) {
+        unsafe { keel_buf_push_str(buf, key) }
+    } else {
+        toml_push_json_escaped(buf, key)
+    }
+}
+
+@pure
+fn toml_write_inline_value(buf: i64, val: TomlValue) -> void {
+    match val {
+        .Str(s) => toml_push_json_escaped(buf, s),
+        .Int(n) => unsafe { keel_buf_push_str(buf, fmt_i64(n)) },
+        .Bool(b) => unsafe { keel_buf_push_str(buf, fmt_bool(b)) },
+        .Float(fl) => unsafe { keel_buf_push_str(buf, fl.raw) },
+        .DateTime(dt) => unsafe { keel_buf_push_str(buf, dt.canonical_text()) },
+        .Array(arr) => {
+            unsafe { keel_buf_push_byte(buf, 91) }
+            let mut i = 0
+            while i < arr.len() {
+                if i > 0 { unsafe { keel_buf_push_str(buf, ", ") } }
+                if let Some(item) = arr.get(i) {
+                    toml_write_inline_value(buf, item)
+                }
+                i += 1
+            }
+            unsafe { keel_buf_push_byte(buf, 93) }
+        },
+        .Table(tbl) => {
+            unsafe { keel_buf_push_byte(buf, 123) }
+            let mut i = 0
+            while i < tbl.len() {
+                if i > 0 { unsafe { keel_buf_push_str(buf, ", ") } }
+                if let Some(entry) = tbl.entry_at(i) {
+                    let (k, v) = entry
+                    unsafe { keel_buf_push_byte(buf, 32) }
+                    toml_write_key(buf, k)
+                    unsafe { keel_buf_push_str(buf, " = ") }
+                    toml_write_inline_value(buf, v)
+                }
+                i += 1
+            }
+            if tbl.len() > 0 { unsafe { keel_buf_push_byte(buf, 32) } }
+            unsafe { keel_buf_push_byte(buf, 125) }
+        },
+    }
+}
+
+@pure
+fn toml_write_table_sections(buf: i64, prefix: String, tbl: TomlTable, emit_header: bool) -> void {
+    let mut has_scalars = false
+    let mut i = 0
+    while i < tbl.len() {
+        if let Some(entry) = tbl.entry_at(i) {
+            let (_, v) = entry
+            match v {
+                .Table(_) => {},
+                _ => { has_scalars = true },
+            }
+        }
+        i += 1
+    }
+
+    if emit_header && (has_scalars || tbl.len() == 0) {
+        unsafe {
+            keel_buf_push_byte(buf, 91)
+            keel_buf_push_str(buf, prefix)
+            keel_buf_push_str(buf, "]\n")
+        }
+    }
+
+    i = 0
+    while i < tbl.len() {
+        if let Some(entry) = tbl.entry_at(i) {
+            let (k, v) = entry
+            match v {
+                .Table(_) => {},
+                _ => {
+                    toml_write_key(buf, k)
+                    unsafe { keel_buf_push_str(buf, " = ") }
+                    toml_write_inline_value(buf, v)
+                    unsafe { keel_buf_push_byte(buf, 10) }
+                },
+            }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < tbl.len() {
+        if let Some(entry) = tbl.entry_at(i) {
+            let (k, v) = entry
+            if let .Table(sub) = v {
+                let key_buf = unsafe { keel_buf_new() }
+                toml_write_key(key_buf, k)
+                let rendered_k = toml_buf_snapshot(key_buf)
+                unsafe { keel_buf_free(key_buf) }
+                let child_prefix = if prefix == "" { rendered_k } else { prefix + "." + rendered_k }
+                if emit_header || has_scalars {
+                    unsafe { keel_buf_push_byte(buf, 10) }
+                }
+                toml_write_table_sections(buf, child_prefix, sub, true)
+            }
+        }
+        i += 1
+    }
+}
+
+@pure
+pub fn toml_format(doc: TomlDoc) -> String {
+    let buf = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buf) } }
+    toml_write_table_sections(buf, "", doc.root, false)
+    return toml_buf_snapshot(buf)
+}
+
+fn toml_from_json_cursor(cursor: JsonCursor) -> Result[Option[TomlValue], TomlError] {
+    cursor.skip_ws()
+    if cursor.is_null() {
+        cursor.read_null() catch {
+            return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON null"))
+        }
+        return Ok(None)
+    }
+    let peek = cursor.peek_byte()
+    if peek == 34 {
+        let s = cursor.read_string() catch {
+            return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON string"))
+        }
+        return Ok(Some(TomlValue.Str(s)))
+    }
+    if peek == 116 || peek == 102 {
+        let b = cursor.read_bool() catch {
+            return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON boolean"))
+        }
+        return Ok(Some(TomlValue.Bool(b)))
+    }
+    if peek == 91 {
+        cursor.expect_array_start() catch {
+            return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON array"))
+        }
+        let mut arr = TomlArray.empty(false)
+        while cursor.next_array_elem() catch { false } {
+            let item = try toml_from_json_cursor(cursor)
+            if let Some(val) = item {
+                arr = arr.push(val)
+            }
+        }
+        return Ok(Some(TomlValue.Array(arr)))
+    }
+    if peek == 123 {
+        cursor.expect_object_start() catch {
+            return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON object"))
+        }
+        let mut tbl = TomlTable.empty(TOML_TABLE_HEADER_DEFINED, 1)
+        while true {
+            let next = cursor.next_object_key() catch {
+                return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON object key"))
+            }
+            let Some(key) = next else { break }
+            let val_opt = try toml_from_json_cursor(cursor)
+            if let Some(val) = val_opt {
+                tbl = tbl.put_new(key, val)
+            }
+        }
+        return Ok(Some(TomlValue.Table(tbl)))
+    }
+    let raw = cursor.read_raw_value() catch {
+        return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "invalid JSON number"))
+    }
+    let mut has_dot_or_exp = false
+    let mut i = 0
+    while i < raw.len {
+        let ch = raw[i]
+        if ch == 46 as u8 || ch == 101 as u8 || ch == 69 as u8 {
+            has_dot_or_exp = true
+        }
+        i += 1
+    }
+    if has_dot_or_exp {
+        return Ok(Some(TomlValue.Float(TomlFloat { kind: TomlFloatKind.Finite, raw: raw })))
+    }
+    let sub_cursor = JsonCursor.create(raw)
+    let int_val = sub_cursor.read_i64() catch {
+        return Ok(Some(TomlValue.Float(TomlFloat { kind: TomlFloatKind.Finite, raw: raw })))
+    }
+    return Ok(Some(TomlValue.Int(int_val)))
+}
+
+// Encode a typed struct into TOML v1.0.0 respecting `meta.serialize_shape[T]()`
+// (`@sensitive` redaction, `@json(rename: ..., skip_serializing: ..., omit_none: ...)`),
+// omitting `null` fields since TOML v1.0 has no `null` literal.
+pub fn toml_encode[T](value: T) -> Result[String, TomlError] {
+    let shape: WireShape = comptime meta.serialize_shape[T]()
+    if shape.kind != "object" {
+        return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1,
+            "TOML root serialization requires an object struct shape"))
+    }
+    let raw_json = config_encode_wire[T](value)
+    let cursor = JsonCursor.create(raw_json)
+    let converted = try toml_from_json_cursor(cursor)
+    let Some(root_val) = converted else {
+        return Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "TOML root cannot be null"))
+    }
+    return match root_val {
+        .Table(tbl) => Ok(toml_format(TomlDoc { root: tbl })),
+        _ => Err(toml_err(TomlErrKind.EncodeFailed, 0, 0, 1, 1, "TOML root must be a table")),
+    }
+}
+
+
+pub struct Toml {}
+
+impl Toml {
+    @pure
+    pub fn parse(text: String) -> Result[TomlDoc, TomlError] {
+        return toml_parse(text)
+    }
+
+    @pure
+    pub fn parse_with_limits(text: String, limits: TomlLimits) -> Result[TomlDoc, TomlError] {
+        return toml_parse_with_limits(text, limits)
+    }
+
+    @pure
+    pub fn parse_layer(text: String) -> Result[ConfigLayer, TomlError] {
+        return toml_parse_layer(text)
+    }
+
+    @pure
+    pub fn to_json(doc: TomlDoc) -> String {
+        return toml_to_json(doc)
+    }
+
+    @pure
+    pub fn to_tagged_json(doc: TomlDoc) -> String {
+        return toml_to_tagged_json(doc)
+    }
+
+    @pure
+    pub fn to_config_layer(doc: TomlDoc) -> ConfigLayer {
+        return toml_to_config_layer(doc)
+    }
+
+    @pure
+    pub fn format(doc: TomlDoc) -> String {
+        return toml_format(doc)
+    }
+}

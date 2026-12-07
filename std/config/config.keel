@@ -651,6 +651,49 @@ fn config_render_optional[T](value: Option[T]) -> String {
     }
 }
 
+fn config_write_wire_fields[T](mut writer: JsonBuilder, value: T) {
+    comptime for field in meta.serialize_shape[T]() {
+        comptime if field.is_pub == 1 {
+            comptime if field.skipped == 0 {
+                comptime if field.optional == 1 {
+                    let item = field.get(value)
+                    if !field.omit_none || !item.is_none() {
+                        writer.field_raw(field.wire_name, if field.sensitive { "\"[REDACTED]\"" }
+                            else { config_render_optional[field.Element](item) })
+                    }
+                } else comptime if field.nested == 1 {
+                    if field.sensitive {
+                        writer.field_str(field.wire_name, "[REDACTED]")
+                    } else {
+                        if !field.flatten { writer.begin_field_object(field.wire_name) }
+                        config_write_wire_fields[field.Type](writer, field.get(value))
+                        if !field.flatten { writer.end_object() }
+                    }
+                } else {
+                    writer.field_raw(field.wire_name, if field.sensitive { "\"[REDACTED]\"" }
+                        else { config_render[field.Type](field.get(value)) })
+                }
+            }
+        }
+    }
+}
+
+// Serialize typed configuration without the provenance envelope.
+pub fn config_encode_wire[T](value: T) -> String {
+    comptime if meta.config_kind[T]() != 0 {
+        return config_render[T](value)
+    } else {
+        let shape: WireShape = comptime meta.serialize_shape[T]()
+        if shape.kind != "object" { return config_render[T](value) }
+        let mut writer = JsonBuilder.create()
+        defer writer.close()
+        writer.begin_object()
+        config_write_wire_fields[T](writer, value)
+        writer.end_object()
+        return writer.finish()
+    }
+}
+
 fn config_secret_entry(entry: Option[ConfigEntry]) -> bool {
     if let Some(input) = entry {
         if let .Secret(_) = input.value { return true }

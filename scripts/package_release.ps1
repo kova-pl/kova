@@ -115,7 +115,7 @@ try {
             Copy-Item -LiteralPath $wasiArchive -Destination $lib
         }
     }
-    foreach ($asset in @('std', 'include', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
+    foreach ($asset in @('std', 'x', 'include', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
         $assetPath = Join-Path $root $asset
         if (Test-Path -LiteralPath $assetPath) {
             Copy-Item -LiteralPath $assetPath -Destination $package -Recurse

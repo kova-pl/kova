@@ -925,6 +925,7 @@ if(_keel_wasm_archives)
     install(FILES ${_keel_wasm_archives} DESTINATION lib)
 endif()
 install(DIRECTORY std/ DESTINATION std)
+install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.keel")
 install(DIRECTORY rt/ DESTINATION rt FILES_MATCHING PATTERN "*.keel" PATTERN "*.def")
 install(DIRECTORY include/keel/runtime DESTINATION include/keel)
 install(FILES bootstrap/stage1_seed.bc bootstrap/stage1_seed.kir bootstrap/SEED_MANIFEST.txt
@@ -1120,6 +1121,12 @@ endforeach()
 
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
+
+add_test(NAME keelc_std_config_codecs
+    COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/075_codec_config/verify.py"
+        --keelc "${_keel_public_exe}")
+set_tests_properties(keelc_std_config_codecs PROPERTIES TIMEOUT 120)
 
 add_test(NAME keelc_issue071_err_tree COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/071_err_tree/main.keel")

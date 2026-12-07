@@ -1,0 +1,367 @@
+package issue75_toml_yaml_config
+
+import std.config.{ConfigLayer, ConfigSource, ConfigValue, SecretString}
+import std.config.layers.{ConfigFormat, ConfigLayers, config_load_stack, config_load_toml, config_load_yaml}
+import std.diag.{RenderFormat, SourceFile}
+import std.text.{contains}
+import std.time.{Duration}
+import x.toml.{Toml, TomlErrKind, TomlTemporalKind, TomlValue, toml_decode, toml_encode}
+import x.yaml.{Yaml, YamlErrKind, YamlParseOptions, YamlValue, yaml_decode, yaml_encode}
+
+@derive(Json)
+pub enum LogMode {
+    @json(rename: "structured", aliases: ["json"])
+    Structured,
+    Compact,
+}
+
+pub struct ListenerConfig {
+    pub host: String = "127.0.0.1",
+    pub port: u16 = 8080,
+    @json(rename: "read_timeout", aliases: ["timeout"])
+    pub timeout: Duration = Duration { nanos: 500000000 },
+}
+
+pub struct StorageConfig {
+    pub dsn: String = "sqlite://memory",
+    pub password: SecretString,
+    @sensitive
+    pub signing_key: String = "dev-signing-key",
+    pub max_conns: u32 = 16,
+}
+
+pub struct AppServiceConfig {
+    pub service_name: String = "kovar-gateway",
+    @json(aliases: ["http"])
+    pub listener: ListenerConfig,
+    pub storage: StorageConfig,
+    pub mode: LogMode = LogMode.Compact,
+    @json(omit_none: true)
+    pub region: Option[String],
+}
+
+@test("toml v1.0 compliance: tables, array-of-tables, sealed inline tables, numbers, escapes, and KOV-38 civil time")
+fn toml_v1_0_compliance_tables_array_of_tables_sealed_inline_tables_numbers_escapes_and_KOV_38_civil_time() -> void {
+    let toml_input = "# TOML v1.0.0 compliance fixture\n" +
+        "title = \"Kovar \\u0043odec\"\n" +
+        "hex_mask = 0xdead_beef\n" +
+        "oct_perm = 0o755\n" +
+        "bin_flags = 0b1010_0101\n" +
+        "ratio = 6.626e-34\n" +
+        "pos_inf = +inf\n" +
+        "not_num = nan\n" +
+        "release_at = 2026-12-01T13:45:30.250+08:00\n" +
+        "local_dt = 2026-12-01T09:30:00\n" +
+        "local_day = 2026-12-01\n" +
+        "alarm = 07:15:00.5\n" +
+        "inline_point = { x = 10, y = 20 }\n" +
+        "multiline = \"\"\"\n" +
+        "hello \\\n" +
+        "   world\"\"\"\n" +
+        "raw_win = '''C:\\kovar\\bin'''\n" +
+        "\n" +
+        "[server.http]\n" +
+        "port = 9000\n" +
+        "\n" +
+        "[[plugins]]\n" +
+        "name = \"auth\"\n" +
+        "enabled = true\n" +
+        "\n" +
+        "[[plugins]]\n" +
+        "name = \"metrics\"\n" +
+        "enabled = false\n"
+
+    let doc = Toml.parse(toml_input) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+
+    let tagged = doc.to_tagged_json()
+    assert(contains(tagged, "{\"type\":\"string\",\"value\":\"Kovar Codec\"}"))
+    assert(contains(tagged, "{\"type\":\"integer\",\"value\":\"3735928559\"}"))
+    assert(contains(tagged, "{\"type\":\"integer\",\"value\":\"493\"}"))
+    assert(contains(tagged, "{\"type\":\"integer\",\"value\":\"165\"}"))
+    assert(contains(tagged, "{\"type\":\"float\",\"value\":\"inf\"}"))
+    assert(contains(tagged, "{\"type\":\"float\",\"value\":\"nan\"}"))
+    assert(contains(tagged, "{\"type\":\"datetime\",\"value\":\"2026-12-01T13:45:30.25+08:00\"}"))
+    assert(contains(tagged, "{\"type\":\"datetime-local\",\"value\":\"2026-12-01T09:30:00\"}"))
+    assert(contains(tagged, "{\"type\":\"date-local\",\"value\":\"2026-12-01\"}"))
+    assert(contains(tagged, "{\"type\":\"time-local\",\"value\":\"07:15:00.5\"}"))
+
+    // Verify direct mapping to KOV-38 `std.time.civil`.
+    if let Some(dt_val) = doc.get("release_at") {
+        if let TomlValue.DateTime(dt) = dt_val {
+            assert(dt.kind == TomlTemporalKind.OffsetDateTime)
+            let odt = dt.to_offset_datetime() catch {
+                assert(false)
+                return
+            }
+            assert_eq(odt.civil().date.year() as i64, 2026)
+            assert_eq(odt.civil().date.month() as i64, 12)
+            assert_eq(odt.civil().date.day() as i64, 1)
+            assert_eq(odt.offset().as_secs() as i64, 8 * 3600)
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+
+    if let Some(ml_val) = doc.get("multiline") {
+        if let TomlValue.Str(s) = ml_val {
+            assert(s == "hello world")
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+
+    // Inline tables are sealed in TOML v1.0.0: extending via `[inline.sub]` or dotted key must fail.
+    let sealed_err = Toml.parse("inline = { a = 1 }\n[inline.sub]\nb = 2\n")
+    assert(sealed_err.is_err())
+    if let Err(err) = sealed_err {
+        assert(err.kind == TomlErrKind.InlineTableImmutable)
+        let diag = err.to_source_diag(10)
+        let sources: []SourceFile = [SourceFile { id: 10, name: "bad.toml", text: "inline = { a = 1 }\n[inline.sub]\nb = 2\n" }]
+        let plain = diag.render(sources, RenderFormat.Plain)
+        diag.destroy()
+        assert(contains(plain, "TOML"))
+        assert(contains(plain, "bad.toml"))
+    }
+}
+
+@test("yaml 1.2 Core Schema: Norway string fidelity, block scalars, flow collections, and safe merge keys")
+fn yaml_1_2_Core_Schema_Norway_string_fidelity_block_scalars_flow_collections_and_safe_merge_keys() -> void {
+    let yaml_input = "---\n" +
+        "country: NO\n" +
+        "flag_yes: yes\n" +
+        "enabled: true\n" +
+        "octal_mode: 0o644\n" +
+        "hex_id: 0x2a\n" +
+        "literal_note: |-\n" +
+        "  line one\n" +
+        "  line two\n" +
+        "folded_note: >-\n" +
+        "  alpha\n" +
+        "  beta\n" +
+        "\n" +
+        "  gamma\n" +
+        "defaults: &base_svc\n" +
+        "  host: 0.0.0.0\n" +
+        "  port: 8080\n" +
+        "production:\n" +
+        "  <<: *base_svc\n" +
+        "  port: 9443\n" +
+        "routes:\n" +
+        "  - name: health\n" +
+        "    codes: [200, 204]\n" +
+        "...\n"
+
+    let doc = Yaml.parse(yaml_input) catch err {
+        assert_msg(false, err.reason)
+        return
+    }
+    let as_json = doc.to_json() catch err {
+        assert_msg(false, err.reason)
+        return
+    }
+    // In YAML 1.2 Core Schema, `NO` and `yes` MUST remain strings, not booleans!
+    assert(contains(as_json, "\"country\":\"NO\""))
+    assert(contains(as_json, "\"flag_yes\":\"yes\""))
+    assert(contains(as_json, "\"enabled\":true"))
+    assert(contains(as_json, "\"octal_mode\":420"))
+    assert(contains(as_json, "\"hex_id\":42"))
+    assert(contains(as_json, "\"literal_note\":\"line one\\nline two\""))
+    assert(contains(as_json, "\"folded_note\":\"alpha beta\\ngamma\""))
+    assert(contains(as_json, "\"production\":{\"host\":\"0.0.0.0\",\"port\":9443}"))
+    assert(contains(as_json, "\"routes\":[{\"name\":\"health\",\"codes\":[200,204]}]"))
+}
+
+@test("yaml security gates permanently reject constructor tags, Billion Laughs alias bombs, and cycles")
+fn yaml_security_gates_permanently_reject_constructor_tags_Billion_Laughs_alias_bombs_and_cycles() -> void {
+    // 1. Arbitrary type constructor tags (`!!python/object`, `!custom`, `%TAG`) are permanently forbidden.
+    let rce_payload = "exploit: !!python/object/apply:os.system [\"id\"]\n"
+    let tag_res = Yaml.parse(rce_payload)
+    assert(tag_res.is_err())
+    if let Err(err) = tag_res {
+        assert(err.kind == YamlErrKind.ForbiddenTag)
+        let diag = err.to_source_diag(20)
+        let sources: []SourceFile = [SourceFile { id: 20, name: "untrusted.yaml", text: rce_payload }]
+        let rendered = diag.render(sources, RenderFormat.Plain)
+        diag.destroy()
+        assert(contains(rendered, "YAML"))
+        assert(contains(rendered, "forbidden"))
+    }
+
+    let custom_tag = Yaml.parse("item: !CustomType { cmd: \"sh\" }\n")
+    assert(custom_tag.is_err())
+    if let Err(err) = custom_tag {
+        assert(err.kind == YamlErrKind.ForbiddenTag)
+    }
+
+    let tag_directive = Yaml.parse("%TAG ! tag:example.com,2026:\n---\na: 1\n")
+    assert(tag_directive.is_err())
+    if let Err(err) = tag_directive {
+        assert(err.kind == YamlErrKind.ForbiddenTag)
+    }
+
+    // 2. Classic 9-level exponential Billion Laughs alias bomb (10^9 leaves from < 600 bytes)
+    // must be deterministically stopped by `max_alias_expansions` before memory amplification!
+    let billion_laughs = "a0: &a0 \"lol\"\n" +
+        "a1: &a1 [*a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0, *a0]\n" +
+        "a2: &a2 [*a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1, *a1]\n" +
+        "a3: &a3 [*a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2, *a2]\n" +
+        "a4: &a4 [*a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3, *a3]\n" +
+        "a5: &a5 [*a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4, *a4]\n" +
+        "a6: &a6 [*a5, *a5, *a5, *a5, *a5, *a5, *a5, *a5, *a5, *a5]\n" +
+        "a7: &a7 [*a6, *a6, *a6, *a6, *a6, *a6, *a6, *a6, *a6, *a6]\n" +
+        "a8: &a8 [*a7, *a7, *a7, *a7, *a7, *a7, *a7, *a7, *a7, *a7]\n" +
+        "a9: &a9 [*a8, *a8, *a8, *a8, *a8, *a8, *a8, *a8, *a8, *a8]\n"
+    let bomb_res = Yaml.parse(billion_laughs)
+    assert(bomb_res.is_err())
+    if let Err(err) = bomb_res {
+        assert(err.kind == YamlErrKind.AliasExpansionBudgetExceeded)
+    }
+
+    // 3. Large-payload byte amplification stopped by `max_expanded_bytes`.
+    let mut tight_bytes = YamlParseOptions.defaults()
+    tight_bytes.max_alias_expansions = 1000
+    tight_bytes.max_expanded_bytes = 64
+    let byte_bomb = "chunk: &chunk \"0123456789abcdef0123456789abcdef\"\n" +
+        "copies: [*chunk, *chunk, *chunk]\n"
+    let byte_res = Yaml.parse_with_options(byte_bomb, tight_bytes)
+    assert(byte_res.is_err())
+    if let Err(err) = byte_res {
+        assert(err.kind == YamlErrKind.ExpandedBytesBudgetExceeded)
+    }
+
+    // 4. Self-referential anchor cycle stopped with `CyclicAnchor`.
+    let cycle_res = Yaml.parse("loop: &self_ref [*self_ref]\n")
+    assert(cycle_res.is_err())
+    if let Err(err) = cycle_res {
+        assert(err.kind == YamlErrKind.CyclicAnchor)
+    }
+}
+
+@test("end-to-end 4-layer std.config + SerializeShape / DeserializeShape across TOML, YAML, and .env")
+fn end_to_end_4_layer_std_config_SerializeShape_DeserializeShape_across_TOML_YAML_and_env() -> void {
+    let defaults = ConfigLayer.create()
+        .set("listener.port", ConfigValue.Int(8000))
+        .set("storage.max_conns", ConfigValue.Int(8))
+
+    let yaml_file = "service_name: kovar-edge\n" +
+        "http:\n" +
+        "  host: 0.0.0.0\n" +
+        "  port: 8443\n" +
+        "  timeout: 1200ms\n" +
+        "storage:\n" +
+        "  dsn: postgres://db.internal/kovar\n" +
+        "  password: file-fallback-secret\n" +
+        "  signing_key: file-hmac-key\n" +
+        "mode: json\n" +
+        "region: ap-southeast-1\n"
+
+    let dotenv_override = "APP_STORAGE_PASSWORD=\"env-prod-secret-99\"\n" +
+        "APP_STORAGE_MAX_CONNS=64\n"
+
+    let cli_override = ConfigLayer.create()
+        .set("listener.port", ConfigValue.Int(9443))
+
+    let loaded = config_load_stack[AppServiceConfig](
+        defaults,
+        ConfigFormat.Yaml,
+        yaml_file,
+        dotenv_override,
+        cli_override,
+    ) catch err {
+        assert_msg(false, err.reason)
+        return
+    }
+
+    let cfg = loaded.value
+    assert(cfg.service_name == "kovar-edge")
+    assert(cfg.listener.host == "0.0.0.0")
+    assert_eq(cfg.listener.port as i64, 9443)
+    assert_eq(cfg.listener.timeout.as_ms(), 1200)
+    assert(cfg.storage.dsn == "postgres://db.internal/kovar")
+    assert(cfg.storage.password.expose() == "env-prod-secret-99")
+    assert_eq(cfg.storage.max_conns as i64, 64)
+    assert(cfg.mode == LogMode.Structured)
+    assert((cfg.region ?? "") == "ap-southeast-1")
+
+    // Verify secret redaction in `effective_json()` and `SerializeShape` encoders!
+    let effective = loaded.effective_json()
+    assert(!contains(effective, "env-prod-secret-99"))
+    assert(!contains(effective, "file-hmac-key"))
+    assert(contains(effective, "[REDACTED]"))
+
+    assert(loaded.source("listener.port") == Some(ConfigSource.Cli))
+    assert(loaded.source("storage.password") == Some(ConfigSource.Env))
+    assert(loaded.source("storage.dsn") == Some(ConfigSource.File))
+
+    // Round-trip encode `cfg` to TOML and YAML via `SerializeShape`:
+    // secrets stay `[REDACTED]` and wire names (`read_timeout`, `structured`) are honored!
+    let encoded_toml = toml_encode[AppServiceConfig](cfg) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    assert(!contains(encoded_toml, "env-prod-secret-99"))
+    assert(contains(encoded_toml, "[REDACTED]"))
+    assert(contains(encoded_toml, "port = 9443"))
+
+    let decoded_from_toml = toml_decode[AppServiceConfig](encoded_toml) catch err {
+        assert_msg(false, err.message())
+        return
+    }
+    assert_eq(decoded_from_toml.listener.port as i64, 9443)
+    assert((decoded_from_toml.region ?? "") == "ap-southeast-1")
+
+    let encoded_yaml = yaml_encode[AppServiceConfig](cfg) catch err {
+        assert_msg(false, err.reason)
+        return
+    }
+    assert(!contains(encoded_yaml, "env-prod-secret-99"))
+    assert(contains(encoded_yaml, "\"[REDACTED]\""))
+    assert(contains(encoded_yaml, "port: 9443"))
+
+    let decoded_from_yaml = yaml_decode[AppServiceConfig](encoded_yaml) catch err {
+        assert_msg(false, err.reason)
+        return
+    }
+    assert_eq(decoded_from_yaml.listener.port as i64, 9443)
+    assert(decoded_from_yaml.service_name == "kovar-edge")
+
+    let toml_loaded = config_load_toml[AppServiceConfig](encoded_toml) catch err {
+        assert_msg(false, err.reason)
+        return
+    }
+    assert_eq(toml_loaded.value.storage.max_conns as i64, 64)
+
+    let yaml_loaded = config_load_yaml[AppServiceConfig](encoded_yaml) catch err {
+        assert_msg(false, err.reason)
+        return
+    }
+    assert_eq(yaml_loaded.value.storage.max_conns as i64, 64)
+
+    let _layer_check = ConfigLayers.from_toml("a = 1\n") catch err {
+        assert_msg(false, err.reason)
+        return
+    }
+}
+
+fn main() {
+    let doc = Yaml.parse("country: NO\nport: 8080\n") catch {
+        assert(false)
+        return
+    }
+    if let YamlValue.Map(mp) = doc.root {
+        if let Some(YamlValue.Str(c)) = mp.get("country") {
+            assert(c == "NO")
+        } else {
+            assert(false)
+        }
+    } else {
+        assert(false)
+    }
+}

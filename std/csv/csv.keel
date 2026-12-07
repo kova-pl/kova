@@ -1,0 +1,1357 @@
+//! Streaming RFC 4180 CSV reader/writer with zero-copy `@view` field borrowing,
+//! spreadsheet formula-injection sanitization, and `SerializeShape` /
+//! `DeserializeShape` struct-slice codecs.
+
+package std.csv
+
+import std.collections.{Vec}
+import std.config.{ConfigLayer, ConfigValue, config_encode_wire, load, resolve}
+import std.diag.{LabeledSpan, Severity, SourceDiag, SourceSpan}
+import std.fmt.{fmt_i64}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, keel_buf_push_str}
+import std.json.{JsonCursor}
+import std.meta
+
+pub enum CsvErrKind {
+    RecordTooLarge,
+    TooManyFields,
+    UnterminatedQuote,
+    UnexpectedQuote,
+    InvalidBareCarriageReturn,
+    ScratchBufferOverflow,
+    UnknownHeader,
+    DuplicateHeader,
+    ColumnCountMismatch,
+    MissingHeaderRow,
+    RowBindFailed,
+    InvalidRowJson,
+}
+
+pub struct CsvError {
+    pub kind: CsvErrKind,
+    pub offset: i64,
+    pub end_offset: i64,
+    pub line: i64,
+    pub column: i64,
+    pub record_index: i64,
+    pub detail: String,
+}
+
+impl CsvError {
+    @pure
+    pub fn kind_name(self) -> String {
+        return match self.kind {
+            .RecordTooLarge => "record_too_large",
+            .TooManyFields => "too_many_fields",
+            .UnterminatedQuote => "unterminated_quote",
+            .UnexpectedQuote => "unexpected_quote",
+            .InvalidBareCarriageReturn => "invalid_bare_cr",
+            .ScratchBufferOverflow => "scratch_buffer_overflow",
+            .UnknownHeader => "unknown_header",
+            .DuplicateHeader => "duplicate_header",
+            .ColumnCountMismatch => "column_count_mismatch",
+            .MissingHeaderRow => "missing_header_row",
+            .RowBindFailed => "row_bind_failed",
+            .InvalidRowJson => "invalid_row_json",
+        }
+    }
+
+    @pure
+    pub fn message(self) -> String {
+        return "csv error (" + self.kind_name() + ") at line " + fmt_i64(self.line) +
+            ", column " + fmt_i64(self.column) + ": " + self.detail
+    }
+
+    pub fn to_source_diag(self, file_id: i64) -> SourceDiag {
+        let diag = SourceDiag.create("CSV", Severity.Error, self.detail)
+        let end_pos = if self.end_offset > self.offset { self.end_offset } else { self.offset + 1 }
+        diag.labels.push(LabeledSpan {
+            span: SourceSpan { file_id: file_id, start: self.offset, end: end_pos },
+            label: self.kind_name(),
+            severity: Severity.Error,
+        })
+        return diag
+    }
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn csv_err(kind: CsvErrKind, offset: i64, end_offset: i64, line: i64, column: i64,
+           record_index: i64, detail: String) -> CsvError {
+    return CsvError {
+        kind: kind,
+        offset: offset,
+        end_offset: end_offset,
+        line: line,
+        column: column,
+        record_index: record_index,
+        detail: detail,
+    }
+}
+
+pub struct CsvReadOptions {
+    pub delimiter: u8 = 44,
+    pub has_header: bool = true,
+    pub reject_unknown_headers: bool = true,
+    pub empty_as_null: bool = true,
+    pub allow_ragged_rows: bool = false,
+    pub skip_blank_lines: bool = true,
+    pub max_record_bytes: i64 = 1048576,
+    pub max_fields_per_record: i64 = 1024,
+}
+
+impl CsvReadOptions {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn defaults() -> CsvReadOptions {
+        return CsvReadOptions {}
+    }
+}
+
+pub struct CsvWriteOptions {
+    pub delimiter: u8 = 44,
+    pub include_header: bool = true,
+    pub crlf: bool = false,
+    pub sanitize_formulas: bool = false,
+}
+
+impl CsvWriteOptions {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn defaults() -> CsvWriteOptions {
+        return CsvWriteOptions {}
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn safe_spreadsheet() -> CsvWriteOptions {
+        return CsvWriteOptions { sanitize_formulas: true }
+    }
+}
+
+// Scoped zero-copy view over a single decoded CSV field. Unescaped fields
+// borrow directly from the caller's input slice; fields containing escaped `""`
+// borrow the unescaped prefix written into the caller's scratch slice.
+@view
+pub struct CsvFieldView {
+    pub bytes: []u8,
+    pub record_index: i64,
+    pub field_index: i64,
+    pub quoted: bool,
+    pub unescaped: bool,
+}
+
+pub enum CsvStreamTokenKind {
+    Field,
+    EndOfRecord,
+    EndOfInput,
+}
+
+pub struct CsvStreamToken {
+    pub kind: CsvStreamTokenKind,
+    pub start: i64,
+    pub end: i64,
+    pub record_index: i64,
+    pub field_index: i64,
+    pub quoted: bool,
+    pub from_scratch: bool,
+}
+
+pub struct CsvReader {
+    pos: i64,
+    line: i64,
+    column: i64,
+    record_index: i64,
+    field_index: i64,
+    record_bytes: i64,
+    pending_trailing_field: bool,
+    done: bool,
+    opts: CsvReadOptions,
+}
+
+impl CsvReader {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn create(opts: CsvReadOptions) -> CsvReader {
+        return CsvReader {
+            pos: 0,
+            line: 1,
+            column: 1,
+            record_index: 0,
+            field_index: 0,
+            record_bytes: 0,
+            pending_trailing_field: false,
+            done: false,
+            opts: opts,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn next_token(mut self, input: []u8, scratch: []mut u8) -> Result[CsvStreamToken, CsvError] {
+        let n = input.len
+        if self.done {
+            return Ok(CsvStreamToken {
+                kind: CsvStreamTokenKind.EndOfInput, start: n, end: n,
+                record_index: self.record_index, field_index: 0,
+                quoted: false, from_scratch: false,
+            })
+        }
+
+        // Strip leading UTF-8 BOM once at byte 0.
+        if self.pos == 0 && self.record_index == 0 && self.field_index == 0 && !self.pending_trailing_field {
+            if n >= 3 && input[0] == 239 as u8 && input[1] == 187 as u8 && input[2] == 191 as u8 {
+                self.pos = 3
+            }
+        }
+
+        // Skip blank lines between records when configured.
+        if self.opts.skip_blank_lines && self.field_index == 0 && !self.pending_trailing_field {
+            while self.pos < n {
+                let b = input[self.pos]
+                if b == 10 as u8 {
+                    self.pos += 1
+                    self.line += 1
+                    self.column = 1
+                    continue
+                }
+                if b == 13 as u8 {
+                    if self.pos + 1 >= n || input[self.pos + 1] != 10 as u8 {
+                        return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, self.pos, self.pos + 1,
+                            self.line, self.column, self.record_index,
+                            "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
+                    }
+                    self.pos += 2
+                    self.line += 1
+                    self.column = 1
+                    continue
+                }
+                break
+            }
+        }
+
+        if self.pos >= n && !self.pending_trailing_field {
+            if self.field_index > 0 {
+                let rec = self.record_index
+                self.record_index += 1
+                self.field_index = 0
+                self.record_bytes = 0
+                self.done = true
+                return Ok(CsvStreamToken {
+                    kind: CsvStreamTokenKind.EndOfRecord, start: n, end: n,
+                    record_index: rec, field_index: 0, quoted: false, from_scratch: false,
+                })
+            }
+            self.done = true
+            return Ok(CsvStreamToken {
+                kind: CsvStreamTokenKind.EndOfInput, start: n, end: n,
+                record_index: self.record_index, field_index: 0, quoted: false, from_scratch: false,
+            })
+        }
+
+        // Handle end-of-record newline after at least one field has been read (and no trailing comma is pending).
+        if !self.pending_trailing_field && self.field_index > 0 && self.pos < n {
+            let b = input[self.pos]
+            if b == 10 as u8 {
+                let nl_pos = self.pos
+                self.pos += 1
+                self.line += 1
+                self.column = 1
+                let rec = self.record_index
+                self.record_index += 1
+                self.field_index = 0
+                self.record_bytes = 0
+                return Ok(CsvStreamToken {
+                    kind: CsvStreamTokenKind.EndOfRecord, start: nl_pos, end: self.pos,
+                    record_index: rec, field_index: 0, quoted: false, from_scratch: false,
+                })
+            }
+            if b == 13 as u8 {
+                if self.pos + 1 >= n || input[self.pos + 1] != 10 as u8 {
+                    return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, self.pos, self.pos + 1,
+                        self.line, self.column, self.record_index,
+                        "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
+                }
+                let nl_pos = self.pos
+                self.pos += 2
+                self.line += 1
+                self.column = 1
+                let rec = self.record_index
+                self.record_index += 1
+                self.field_index = 0
+                self.record_bytes = 0
+                return Ok(CsvStreamToken {
+                    kind: CsvStreamTokenKind.EndOfRecord, start: nl_pos, end: self.pos,
+                    record_index: rec, field_index: 0, quoted: false, from_scratch: false,
+                })
+            }
+        }
+
+        if self.field_index >= self.opts.max_fields_per_record {
+            return Err(csv_err(CsvErrKind.TooManyFields, self.pos, self.pos + 1,
+                self.line, self.column, self.record_index,
+                "CSV record exceeds max_fields_per_record limit"))
+        }
+
+        // A trailing delimiter right before newline or EOF yields one empty field.
+        if self.pending_trailing_field {
+            if self.pos >= n || input[self.pos] == 10 as u8 || input[self.pos] == 13 as u8 {
+                self.pending_trailing_field = false
+                let f_idx = self.field_index
+                self.field_index += 1
+                return Ok(CsvStreamToken {
+                    kind: CsvStreamTokenKind.Field, start: self.pos, end: self.pos,
+                    record_index: self.record_index, field_index: f_idx,
+                    quoted: false, from_scratch: false,
+                })
+            }
+            self.pending_trailing_field = false
+        }
+
+        // Empty line when skip_blank_lines == false produces a single empty field.
+        if self.pos < n && (input[self.pos] == 10 as u8 || input[self.pos] == 13 as u8) {
+            let f_idx = self.field_index
+            self.field_index += 1
+            return Ok(CsvStreamToken {
+                kind: CsvStreamTokenKind.Field, start: self.pos, end: self.pos,
+                record_index: self.record_index, field_index: f_idx,
+                quoted: false, from_scratch: false,
+            })
+        }
+
+        let delim = self.opts.delimiter
+        let start_pos = self.pos
+        let start_line = self.line
+        let start_col = self.column
+
+        // Quoted field: `"..."`
+        if input[self.pos] == 34 as u8 {
+            self.pos += 1
+            self.column += 1
+            self.record_bytes += 1
+            if self.record_bytes > self.opts.max_record_bytes {
+                return Err(csv_err(CsvErrKind.RecordTooLarge, start_pos, self.pos,
+                    start_line, start_col, self.record_index,
+                    "CSV record exceeds max_record_bytes limit"))
+            }
+            let content_start = self.pos
+            let mut has_escaped = false
+            let mut scratch_len = 0
+
+            while self.pos < n {
+                let b = input[self.pos]
+                if b == 34 as u8 {
+                    // Escaped `""` inside quoted field.
+                    if self.pos + 1 < n && input[self.pos + 1] == 34 as u8 {
+                        if !has_escaped {
+                            let prefix_len = self.pos - content_start
+                            if prefix_len > scratch.len {
+                                return Err(csv_err(CsvErrKind.ScratchBufferOverflow, start_pos, self.pos + 2,
+                                    self.line, self.column, self.record_index,
+                                    "caller scratch buffer too small to unescape quoted CSV field"))
+                            }
+                            let mut k = 0
+                            while k < prefix_len {
+                                scratch[k] = input[content_start + k]
+                                k += 1
+                            }
+                            scratch_len = prefix_len
+                            has_escaped = true
+                        }
+                        if scratch_len >= scratch.len {
+                            return Err(csv_err(CsvErrKind.ScratchBufferOverflow, self.pos, self.pos + 2,
+                                self.line, self.column, self.record_index,
+                                "caller scratch buffer too small to unescape quoted CSV field"))
+                        }
+                        scratch[scratch_len] = 34 as u8
+                        scratch_len += 1
+                        self.pos += 2
+                        self.column += 2
+                        self.record_bytes += 2
+                        if self.record_bytes > self.opts.max_record_bytes {
+                            return Err(csv_err(CsvErrKind.RecordTooLarge, start_pos, self.pos,
+                                start_line, start_col, self.record_index,
+                                "CSV record exceeds max_record_bytes limit"))
+                        }
+                        continue
+                    }
+
+                    // Closing quote `"`.
+                    let content_end = self.pos
+                    self.pos += 1
+                    self.column += 1
+                    self.record_bytes += 1
+                    if self.record_bytes > self.opts.max_record_bytes {
+                        return Err(csv_err(CsvErrKind.RecordTooLarge, start_pos, self.pos,
+                            start_line, start_col, self.record_index,
+                            "CSV record exceeds max_record_bytes limit"))
+                    }
+
+                    if self.pos < n {
+                        let after = input[self.pos]
+                        if after == delim {
+                            self.pos += 1
+                            self.column += 1
+                            self.record_bytes += 1
+                            if self.record_bytes > self.opts.max_record_bytes {
+                                return Err(csv_err(CsvErrKind.RecordTooLarge, start_pos, self.pos,
+                                    start_line, start_col, self.record_index,
+                                    "CSV record exceeds max_record_bytes limit"))
+                            }
+                            self.pending_trailing_field = true
+                        } else if after != 10 as u8 && after != 13 as u8 {
+                            return Err(csv_err(CsvErrKind.UnexpectedQuote, self.pos, self.pos + 1,
+                                self.line, self.column, self.record_index,
+                                "unexpected character after closing quote in CSV field"))
+                        }
+                    }
+
+                    let f_idx = self.field_index
+                    self.field_index += 1
+                    if has_escaped {
+                        return Ok(CsvStreamToken {
+                            kind: CsvStreamTokenKind.Field, start: 0, end: scratch_len,
+                            record_index: self.record_index, field_index: f_idx,
+                            quoted: true, from_scratch: true,
+                        })
+                    }
+                    return Ok(CsvStreamToken {
+                        kind: CsvStreamTokenKind.Field, start: content_start, end: content_end,
+                        record_index: self.record_index, field_index: f_idx,
+                        quoted: true, from_scratch: false,
+                    })
+                }
+
+                if has_escaped {
+                    if scratch_len >= scratch.len {
+                        return Err(csv_err(CsvErrKind.ScratchBufferOverflow, self.pos, self.pos + 1,
+                            self.line, self.column, self.record_index,
+                            "caller scratch buffer too small to unescape quoted CSV field"))
+                    }
+                    scratch[scratch_len] = b
+                    scratch_len += 1
+                }
+
+                self.pos += 1
+                self.record_bytes += 1
+                if b == 10 as u8 {
+                    self.line += 1
+                    self.column = 1
+                } else {
+                    self.column += 1
+                }
+                if self.record_bytes > self.opts.max_record_bytes {
+                    return Err(csv_err(CsvErrKind.RecordTooLarge, start_pos, self.pos,
+                        start_line, start_col, self.record_index,
+                        "CSV record exceeds max_record_bytes limit"))
+                }
+            }
+
+            return Err(csv_err(CsvErrKind.UnterminatedQuote, start_pos, n,
+                start_line, start_col, self.record_index,
+                "unterminated quoted field at end of CSV input"))
+        }
+
+        // Unquoted field: zero-copy slice directly into `input`.
+        while self.pos < n {
+            let b = input[self.pos]
+            if b == delim {
+                let end_pos = self.pos
+                self.pos += 1
+                self.column += 1
+                self.record_bytes += 1
+                if self.record_bytes > self.opts.max_record_bytes {
+                    return Err(csv_err(CsvErrKind.RecordTooLarge, start_pos, self.pos,
+                        start_line, start_col, self.record_index,
+                        "CSV record exceeds max_record_bytes limit"))
+                }
+                self.pending_trailing_field = true
+                let f_idx = self.field_index
+                self.field_index += 1
+                return Ok(CsvStreamToken {
+                    kind: CsvStreamTokenKind.Field, start: start_pos, end: end_pos,
+                    record_index: self.record_index, field_index: f_idx,
+                    quoted: false, from_scratch: false,
+                })
+            }
+            if b == 10 as u8 {
+                let end_pos = self.pos
+                let f_idx = self.field_index
+                self.field_index += 1
+                return Ok(CsvStreamToken {
+                    kind: CsvStreamTokenKind.Field, start: start_pos, end: end_pos,
+                    record_index: self.record_index, field_index: f_idx,
+                    quoted: false, from_scratch: false,
+                })
+            }
+            if b == 13 as u8 {
+                if self.pos + 1 >= n || input[self.pos + 1] != 10 as u8 {
+                    return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, self.pos, self.pos + 1,
+                        self.line, self.column, self.record_index,
+                        "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
+                }
+                let end_pos = self.pos
+                let f_idx = self.field_index
+                self.field_index += 1
+                return Ok(CsvStreamToken {
+                    kind: CsvStreamTokenKind.Field, start: start_pos, end: end_pos,
+                    record_index: self.record_index, field_index: f_idx,
+                    quoted: false, from_scratch: false,
+                })
+            }
+            if b == 34 as u8 {
+                return Err(csv_err(CsvErrKind.UnexpectedQuote, self.pos, self.pos + 1,
+                    self.line, self.column, self.record_index,
+                    "unescaped quote (`\"`) inside unquoted CSV field"))
+            }
+            self.pos += 1
+            self.column += 1
+            self.record_bytes += 1
+            if self.record_bytes > self.opts.max_record_bytes {
+                return Err(csv_err(CsvErrKind.RecordTooLarge, start_pos, self.pos,
+                    start_line, start_col, self.record_index,
+                    "CSV record exceeds max_record_bytes limit"))
+            }
+        }
+
+        let f_idx = self.field_index
+        self.field_index += 1
+        return Ok(CsvStreamToken {
+            kind: CsvStreamTokenKind.Field, start: start_pos, end: self.pos,
+            record_index: self.record_index, field_index: f_idx,
+            quoted: false, from_scratch: false,
+        })
+    }
+}
+
+// Zero-allocation streaming scan over `input`, borrowing unescaped slices via
+// `@view CsvFieldView` and writing into `scratch` only when `""` escapes occur.
+@pure
+@no_alloc
+@no_suspend
+@effects_of(visit)
+pub fn csv_scan_fields(input: []u8, scratch: []mut u8, opts: CsvReadOptions,
+                   visit: fn(CsvFieldView) -> bool) -> Result[i64, CsvError] {
+    let mut reader = CsvReader.create(opts)
+    let mut records = 0
+    while true {
+        let tok = try reader.next_token(input, scratch)
+        match tok.kind {
+            .Field => {
+                let slice: []u8 = if tok.from_scratch {
+                    let [..bytes] = scratch[tok.start..tok.end]
+                    bytes
+                } else {
+                    input[tok.start..tok.end]
+                }
+                let view = CsvFieldView {
+                    bytes: slice,
+                    record_index: tok.record_index,
+                    field_index: tok.field_index,
+                    quoted: tok.quoted,
+                    unescaped: tok.from_scratch,
+                }
+                if !visit(view) {
+                    return Ok(records)
+                }
+            },
+            .EndOfRecord => {
+                records += 1
+            },
+            .EndOfInput => {
+                return Ok(records)
+            },
+        }
+    }
+    return Ok(records)
+}
+
+// ── Pure String Table Representation (`@pure`) ───────────────────────────────
+
+pub struct CsvCell {
+    pub text: String,
+    pub quoted: bool,
+    pub offset: i64,
+    pub line: i64,
+    pub column: i64,
+}
+
+struct CsvCellNode {
+    cell: CsvCell,
+    index: i64,
+    prev: Option[ref CsvCellNode],
+}
+
+pub struct CsvRecord {
+    last: Option[ref CsvCellNode],
+    count: i64,
+    pub record_index: i64,
+    pub line: i64,
+}
+
+impl CsvRecord {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn len(self) -> i64 {
+        return self.count
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn cell_at(self, index: i64) -> Option[CsvCell] {
+        if index < 0 || index >= self.count { return None }
+        let mut cur = self.last
+        while true {
+            let Some(node) = cur else { return None }
+            if node.index == index { return Some(node.cell) }
+            cur = node.prev
+        }
+        return None
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn get(self, index: i64) -> Option[String] {
+        let Some(c) = self.cell_at(index) else { return None }
+        return Some(c.text)
+    }
+}
+
+struct CsvRecordNode {
+    row: CsvRecord,
+    index: i64,
+    prev: Option[ref CsvRecordNode],
+}
+
+pub struct CsvTable {
+    headers: Option[CsvRecord],
+    last_row: Option[ref CsvRecordNode],
+    rows: i64,
+}
+
+impl CsvTable {
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn has_headers(self) -> bool {
+        return match self.headers {
+            Some(_) => true,
+            None => false,
+        }
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn header_row(self) -> Option[CsvRecord] {
+        return self.headers
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn row_count(self) -> i64 {
+        return self.rows
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn row_at(self, index: i64) -> Option[CsvRecord] {
+        if index < 0 || index >= self.rows { return None }
+        let mut cur = self.last_row
+        while true {
+            let Some(node) = cur else { return None }
+            if node.index == index { return Some(node.row) }
+            cur = node.prev
+        }
+        return None
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn header_index(self, name: String) -> Option[i64] {
+        let Some(hdr) = self.headers else { return None }
+        let mut i = 0
+        while i < hdr.count {
+            if let Some(col_name) = hdr.get(i) {
+                if col_name == name { return Some(i) }
+            }
+            i += 1
+        }
+        return None
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn cell_by_name(self, row_index: i64, column_name: String) -> Option[String] {
+        let Some(col) = self.header_index(column_name) else { return None }
+        let Some(row) = self.row_at(row_index) else { return None }
+        return row.get(col)
+    }
+}
+
+@pure
+fn csv_unescape_quotes(text: String, start: i64, end: i64) -> String {
+    let mut out = ""
+    let mut run_start = start
+    let mut i = start
+    while i < end {
+        if text[i] == builtin.truncate[u8](34) && i + 1 < end && text[i + 1] == builtin.truncate[u8](34) {
+            out = out + text[run_start..i + 1]
+            i += 2
+            run_start = i
+        } else {
+            i += 1
+        }
+    }
+    if run_start < end {
+        out = out + text[run_start..end]
+    }
+    return out
+}
+
+// Pure String-based RFC 4180 parser enforcing `max_record_bytes` and exact spans.
+@pure
+pub fn csv_parse_table(text: String, opts: CsvReadOptions) -> Result[CsvTable, CsvError] {
+    let n = text.len
+    let mut pos = 0
+    if n >= 3 && text[0] == builtin.truncate[u8](239) && text[1] == builtin.truncate[u8](187) && text[2] == builtin.truncate[u8](191) {
+        pos = 3
+    }
+    let mut line = 1
+    let mut col = 1
+    let mut raw_record_idx = 0
+    let mut header: Option[CsvRecord] = None
+    let mut last_row: Option[ref CsvRecordNode] = None
+    let mut data_row_count = 0
+    let delim = opts.delimiter
+
+    while pos < n {
+        if opts.skip_blank_lines {
+            while pos < n {
+                let b = text[pos]
+                if b == builtin.truncate[u8](10) {
+                    pos += 1
+                    line += 1
+                    col = 1
+                    continue
+                }
+                if b == builtin.truncate[u8](13) {
+                    if pos + 1 >= n || text[pos + 1] != 10 as u8 {
+                        return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, pos, pos + 1,
+                            line, col, raw_record_idx,
+                            "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
+                    }
+                    pos += 2
+                    line += 1
+                    col = 1
+                    continue
+                }
+                break
+            }
+            if pos >= n { break }
+        }
+
+        let rec_line = line
+        let mut record_bytes = 0
+        let mut cells: Option[ref CsvCellNode] = None
+        let mut field_count = 0
+        let mut at_record_end = false
+
+        while !at_record_end {
+            if field_count >= opts.max_fields_per_record {
+                return Err(csv_err(CsvErrKind.TooManyFields, pos, pos + 1,
+                    line, col, raw_record_idx,
+                    "CSV record exceeds max_fields_per_record limit"))
+            }
+
+            let cell_offset = pos
+            let cell_line = line
+            let cell_col = col
+            let mut cell_text = ""
+            let mut cell_quoted = false
+
+            if pos < n && text[pos] == builtin.truncate[u8](34) {
+                cell_quoted = true
+                pos += 1
+                col += 1
+                record_bytes += 1
+                if record_bytes > opts.max_record_bytes {
+                    return Err(csv_err(CsvErrKind.RecordTooLarge, cell_offset, pos,
+                        cell_line, cell_col, raw_record_idx,
+                        "CSV record exceeds max_record_bytes limit"))
+                }
+                let content_start = pos
+                let mut has_escaped = false
+                let mut closed = false
+
+                while pos < n {
+                    let b = text[pos]
+                    if b == builtin.truncate[u8](34) {
+                        if pos + 1 < n && text[pos + 1] == builtin.truncate[u8](34) {
+                            has_escaped = true
+                            pos += 2
+                            col += 2
+                            record_bytes += 2
+                            if record_bytes > opts.max_record_bytes {
+                                return Err(csv_err(CsvErrKind.RecordTooLarge, cell_offset, pos,
+                                    cell_line, cell_col, raw_record_idx,
+                                    "CSV record exceeds max_record_bytes limit"))
+                            }
+                            continue
+                        }
+                        let content_end = pos
+                        pos += 1
+                        col += 1
+                        record_bytes += 1
+                        if record_bytes > opts.max_record_bytes {
+                            return Err(csv_err(CsvErrKind.RecordTooLarge, cell_offset, pos,
+                                cell_line, cell_col, raw_record_idx,
+                                "CSV record exceeds max_record_bytes limit"))
+                        }
+                        cell_text = if has_escaped {
+                            csv_unescape_quotes(text, content_start, content_end)
+                        } else {
+                            text[content_start..content_end]
+                        }
+                        closed = true
+                        break
+                    }
+                    pos += 1
+                    record_bytes += 1
+                    if b == builtin.truncate[u8](10) {
+                        line += 1
+                        col = 1
+                    } else {
+                        col += 1
+                    }
+                    if record_bytes > opts.max_record_bytes {
+                        return Err(csv_err(CsvErrKind.RecordTooLarge, cell_offset, pos,
+                            cell_line, cell_col, raw_record_idx,
+                            "CSV record exceeds max_record_bytes limit"))
+                    }
+                }
+
+                if !closed {
+                    return Err(csv_err(CsvErrKind.UnterminatedQuote, cell_offset, n,
+                        cell_line, cell_col, raw_record_idx,
+                        "unterminated quoted field at end of CSV input"))
+                }
+
+                if pos < n {
+                    let after = text[pos]
+                    if after == delim {
+                        pos += 1
+                        col += 1
+                        record_bytes += 1
+                        if record_bytes > opts.max_record_bytes {
+                            return Err(csv_err(CsvErrKind.RecordTooLarge, cell_offset, pos,
+                                cell_line, cell_col, raw_record_idx,
+                                "CSV record exceeds max_record_bytes limit"))
+                        }
+                    } else if after == builtin.truncate[u8](10) {
+                        pos += 1
+                        line += 1
+                        col = 1
+                        at_record_end = true
+                    } else if after == builtin.truncate[u8](13) {
+                        if pos + 1 >= n || text[pos + 1] != 10 as u8 {
+                            return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, pos, pos + 1,
+                                line, col, raw_record_idx,
+                                "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
+                        }
+                        pos += 2
+                        line += 1
+                        col = 1
+                        at_record_end = true
+                    } else {
+                        return Err(csv_err(CsvErrKind.UnexpectedQuote, pos, pos + 1,
+                            line, col, raw_record_idx,
+                            "unexpected character after closing quote in CSV field"))
+                    }
+                } else {
+                    at_record_end = true
+                }
+            } else {
+                let start = pos
+                while pos < n {
+                    let b = text[pos]
+                    if b == delim || b == 10 as u8 || b == 13 as u8 {
+                        break
+                    }
+                    if b == 34 as u8 {
+                        return Err(csv_err(CsvErrKind.UnexpectedQuote, pos, pos + 1,
+                            line, col, raw_record_idx,
+                            "unescaped quote (`\"`) inside unquoted CSV field"))
+                    }
+                    pos += 1
+                    col += 1
+                    record_bytes += 1
+                    if record_bytes > opts.max_record_bytes {
+                        return Err(csv_err(CsvErrKind.RecordTooLarge, cell_offset, pos,
+                            cell_line, cell_col, raw_record_idx,
+                            "CSV record exceeds max_record_bytes limit"))
+                    }
+                }
+                cell_text = text[start..pos]
+                if pos >= n {
+                    at_record_end = true
+                } else if text[pos] == delim {
+                    pos += 1
+                    col += 1
+                    record_bytes += 1
+                    if record_bytes > opts.max_record_bytes {
+                        return Err(csv_err(CsvErrKind.RecordTooLarge, cell_offset, pos,
+                            cell_line, cell_col, raw_record_idx,
+                            "CSV record exceeds max_record_bytes limit"))
+                    }
+                } else if text[pos] == builtin.truncate[u8](10) {
+                    pos += 1
+                    line += 1
+                    col = 1
+                    at_record_end = true
+                } else {
+                    if pos + 1 >= n || text[pos + 1] != 10 as u8 {
+                        return Err(csv_err(CsvErrKind.InvalidBareCarriageReturn, pos, pos + 1,
+                            line, col, raw_record_idx,
+                            "bare CR (`\\r`) without LF (`\\n`) is invalid in RFC 4180 CSV"))
+                    }
+                    pos += 2
+                    line += 1
+                    col = 1
+                    at_record_end = true
+                }
+            }
+
+            let c = CsvCell {
+                text: cell_text,
+                quoted: cell_quoted,
+                offset: cell_offset,
+                line: cell_line,
+                column: cell_col,
+            }
+            let node = new CsvCellNode { cell: c, index: field_count, prev: cells }
+            cells = Some(node)
+            field_count += 1
+        }
+
+        let built_row = CsvRecord {
+            last: cells,
+            count: field_count,
+            record_index: raw_record_idx,
+            line: rec_line,
+        }
+        raw_record_idx += 1
+
+        if opts.has_header && raw_record_idx == 1 {
+            header = Some(built_row)
+        } else {
+            if !opts.allow_ragged_rows {
+                if let Some(hdr) = header {
+                    if built_row.count != hdr.count {
+                        return Err(csv_err(CsvErrKind.ColumnCountMismatch, pos, pos,
+                            rec_line, 1, built_row.record_index,
+                            "CSV row column count (" + fmt_i64(built_row.count) +
+                            ") does not match header count (" + fmt_i64(hdr.count) + ")"))
+                    }
+                }
+            }
+            let rnode = new CsvRecordNode { row: built_row, index: data_row_count, prev: last_row }
+            last_row = Some(rnode)
+            data_row_count += 1
+        }
+    }
+
+    return Ok(CsvTable {
+        headers: header,
+        last_row: last_row,
+        rows: data_row_count,
+    })
+}
+
+// ── RFC 4180 Writer & Formula-Injection Sanitizer (`@pure`) ──────────────────
+
+@pure
+@no_alloc
+@no_suspend
+pub fn csv_is_formula_trigger(byte: u8) -> bool {
+    // '=', '+', '-', '@', '\t', '\r' trigger formula evaluation in Excel/Sheets/Calc.
+    return byte == 61 as u8 || byte == 43 as u8 || byte == 45 as u8 ||
+        byte == 64 as u8 || byte == 9 as u8 || byte == 13 as u8
+}
+
+@pure
+fn csv_double_quotes(value: String) -> String {
+    let mut out = ""
+    let mut run_start = 0
+    let mut i = 0
+    while i < value.len {
+        if value[i] == builtin.truncate[u8](34) {
+            out = out + value[run_start..i] + "\"\""
+            i += 1
+            run_start = i
+        } else {
+            i += 1
+        }
+    }
+    if run_start < value.len {
+        out = out + value[run_start..value.len]
+    }
+    return out
+}
+
+@pure
+pub fn csv_escape_field(value: String, opts: CsvWriteOptions) -> String {
+    let protect = opts.sanitize_formulas && value.len > 0 && csv_is_formula_trigger(value[0])
+    let payload = if protect { "'" + value } else { value }
+    let mut needs_quotes = protect
+    let mut i = 0
+    while i < payload.len && !needs_quotes {
+        let b = payload[i]
+        if b == opts.delimiter || b == 34 as u8 || b == 10 as u8 || b == 13 as u8 {
+            needs_quotes = true
+        }
+        i += 1
+    }
+    if !needs_quotes {
+        return payload
+    }
+    return "\"" + csv_double_quotes(payload) + "\""
+}
+
+@pure
+fn csv_delim_str(delimiter: u8) -> String {
+    if delimiter == builtin.truncate[u8](44) { return "," }
+    if delimiter == builtin.truncate[u8](9) { return "\t" }
+    if delimiter == builtin.truncate[u8](59) { return ";" }
+    if delimiter == builtin.truncate[u8](124) { return "|" }
+    let sample = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~"
+    let code = builtin.to[i64](delimiter)
+    if code >= 32 && code <= 126 {
+        return sample[code - 32..code - 31]
+    }
+    return ","
+}
+
+@pure
+pub fn csv_format_record(fields: []String, opts: CsvWriteOptions) -> String {
+    let sep = csv_delim_str(opts.delimiter)
+    let mut out = ""
+    let mut i = 0
+    while i < fields.len {
+        if i > 0 { out = out + sep }
+        out = out + csv_escape_field(fields[i], opts)
+        i += 1
+    }
+    return out + (if opts.crlf { "\r\n" } else { "\n" })
+}
+
+// ── `SerializeShape` / `DeserializeShape` Struct-Slice Integration ───────────
+
+fn csv_alias_matches(header: String, aliases_json: String) -> bool {
+    if aliases_json == "[]" { return false }
+    let cursor = JsonCursor.create(aliases_json)
+    cursor.expect_array_start() catch { return false }
+    while cursor.next_array_elem() catch { false } {
+        let alias = cursor.read_string() catch { return false }
+        if alias == header { return true }
+    }
+    return false
+}
+
+fn csv_json_field_cell(raw_object: String, target_key: String) -> Result[String, void] {
+    let cursor = JsonCursor.create(raw_object)
+    cursor.expect_object_start() catch { return Err(void) }
+    let mut found: Option[String] = None
+    while true {
+        let next = cursor.next_object_key() catch { return Err(void) }
+        let Some(key) = next else { break }
+        cursor.skip_ws()
+        let peek = cursor.peek_byte()
+        if key != target_key {
+            cursor.skip_value() catch { return Err(void) }
+            continue
+        }
+        if peek == 34 {
+            let text = cursor.read_string() catch { return Err(void) }
+            found = Some(text)
+        } else if cursor.is_null() {
+            cursor.read_null() catch { return Err(void) }
+            found = Some("")
+        } else {
+            let raw = cursor.read_raw_value() catch { return Err(void) }
+            found = Some(raw)
+        }
+    }
+    cursor.expect_eof() catch { return Err(void) }
+    return Ok(found ?? "")
+}
+
+// Serialize a slice of typed structs into RFC 4180 CSV ordered by
+// `meta.serialize_shape[T]()`, preserving `@sensitive` / `SecretString` redaction
+// and `@json(rename: ..., skip_serializing: ..., omit_none: ...)` contracts.
+pub fn csv_encode_rows[T](rows: []T, opts: CsvWriteOptions) -> Result[String, CsvError] {
+    let sep = csv_delim_str(opts.delimiter)
+    let eol = if opts.crlf { "\r\n" } else { "\n" }
+    let mut out = ""
+
+    if opts.include_header {
+        let mut col_idx = 0
+        comptime for field in meta.serialize_shape[T]() {
+            comptime if field.skipped == 0 {
+                if field.wire_name != "" {
+                    if col_idx > 0 { out = out + sep }
+                    out = out + csv_escape_field(field.wire_name, opts)
+                    col_idx += 1
+                }
+            }
+        }
+        out = out + eol
+    }
+
+    let mut r = 0
+    while r < rows.len {
+        let raw_json = config_encode_wire[T](rows[r])
+        let mut col_idx = 0
+        comptime for field in meta.serialize_shape[T]() {
+            comptime if field.skipped == 0 {
+                if field.wire_name != "" {
+                    let cell = csv_json_field_cell(raw_json, field.wire_name) catch {
+                        return Err(csv_err(CsvErrKind.InvalidRowJson, 0, 0, r + 1, col_idx + 1, r,
+                            "row JSON serialization did not produce an object for field `" + field.wire_name + "`"))
+                    }
+                    if col_idx > 0 { out = out + sep }
+                    out = out + csv_escape_field(cell, opts)
+                    col_idx += 1
+                }
+            }
+        }
+        out = out + eol
+        r += 1
+    }
+    return Ok(out)
+}
+
+@pure
+@no_alloc
+@no_suspend
+fn csv_looks_like_json_composite(type_name: String, cell: String) -> bool {
+    if cell.len == 0 { return false }
+    if type_name.len >= 2 && type_name[0] == 91 as u8 && type_name[1] == 93 as u8 { return true }
+    let first = cell[0]
+    return first == 91 as u8 || first == 123 as u8
+}
+
+// Deserialize RFC 4180 CSV records into `Vec[T]` driven by `meta.deserialize_shape[T]()`,
+// honoring `@json(rename: ..., aliases: ..., skip_deserializing: ..., decoder: ...)`,
+// defaults, `Option[T]`, `Duration`, and `SecretString`.
+pub fn csv_decode_rows[T](text: String, opts: CsvReadOptions) -> Result[Vec[T], CsvError] {
+    if !opts.has_header {
+        return Err(csv_err(CsvErrKind.MissingHeaderRow, 0, 0, 1, 1, 0,
+            "typed CSV decoding requires `has_header: true`"))
+    }
+    let table = try csv_parse_table(text, opts)
+    let results = Vec[T].create()
+    let Some(hdr) = table.header_row() else {
+        return Ok(results)
+    }
+
+    // Validate header columns against `meta.deserialize_shape[T]()`.
+    let mut seen_wires = ConfigLayer.create()
+    let mut h = 0
+    while h < hdr.len() {
+        let Some(hdr_cell) = hdr.cell_at(h) else { break }
+        let hdr_name = hdr_cell.text
+        let mut matched_wire = ""
+        comptime for field in meta.deserialize_shape[T]() {
+            comptime if field.is_pub == 1 {
+                comptime if field.skipped == 0 {
+                    if field.wire_name != "" && matched_wire == "" && (hdr_name == field.wire_name || csv_alias_matches(hdr_name, field.aliases_json)) {
+                        matched_wire = field.wire_name
+                    }
+                }
+            }
+        }
+        if matched_wire == "" {
+            if opts.reject_unknown_headers {
+                results.destroy()
+                return Err(csv_err(CsvErrKind.UnknownHeader, hdr_cell.offset, hdr_cell.offset + hdr_name.len,
+                    hdr_cell.line, hdr_cell.column, 0,
+                    "unknown CSV header column `" + hdr_name + "`"))
+            }
+        } else {
+            let probe = resolve(ConfigLayer.create(), seen_wires, ConfigLayer.create(), ConfigLayer.create())
+            if let Some(_) = probe.get(matched_wire) {
+                results.destroy()
+                return Err(csv_err(CsvErrKind.DuplicateHeader, hdr_cell.offset, hdr_cell.offset + hdr_name.len,
+                    hdr_cell.line, hdr_cell.column, 0,
+                    "duplicate CSV header binding for field `" + matched_wire + "`"))
+            }
+            seen_wires = seen_wires.set(matched_wire, ConfigValue.Bool(true))
+        }
+        h += 1
+    }
+
+    let empty = ConfigLayer.create()
+    let mut r = 0
+    while r < table.row_count() {
+        let Some(row) = table.row_at(r) else { break }
+        let mut layer = ConfigLayer.create()
+        let mut c = 0
+        while c < row.len() && c < hdr.len() {
+            let hdr_name = hdr.get(c) ?? ""
+            let Some(cell) = row.cell_at(c) else { break }
+            comptime for field in meta.deserialize_shape[T]() {
+                comptime if field.is_pub == 1 {
+                    comptime if field.skipped == 0 {
+                        if field.wire_name != "" && (hdr_name == field.wire_name || csv_alias_matches(hdr_name, field.aliases_json)) {
+                            if opts.empty_as_null && !cell.quoted && cell.text == "" {
+                                comptime if field.optional == 1 {
+                                    layer = layer.set(field.wire_name, ConfigValue.Null)
+                                } else comptime if field.has_default == 0 {
+                                    layer = layer.set(field.wire_name, ConfigValue.Text(""))
+                                }
+                            } else if csv_looks_like_json_composite(field.type_name, cell.text) {
+                                layer = layer.set(field.wire_name, ConfigValue.Json(cell.text))
+                            } else {
+                                layer = layer.set(field.wire_name, ConfigValue.Text(cell.text))
+                            }
+                        }
+                    }
+                }
+            }
+            c += 1
+        }
+
+        let bound = load[T](resolve(empty, layer, empty, empty)) catch cfg_err {
+            results.destroy()
+            return Err(csv_err(CsvErrKind.RowBindFailed, 0, 0, row.line, 1, row.record_index,
+                cfg_err.path + ": " + cfg_err.reason))
+        }
+        results.push(bound.value)
+        r += 1
+    }
+
+    return Ok(results)
+}
+
+
+// Stateful streaming RFC 4180 writer backed by an internal runtime byte buffer,
+// supporting incremental cell/row emission and optional spreadsheet formula
+// injection sanitization (`=`, `+`, `-`, `@`, `\t`, `\r`).
+pub struct CsvWriter {
+    buf: i64,
+    opts: CsvWriteOptions,
+    col_in_row: i64,
+    rows_written: i64,
+}
+
+impl CsvWriter {
+    @pure
+    pub fn create(opts: CsvWriteOptions) -> CsvWriter {
+        return CsvWriter {
+            buf: unsafe { keel_buf_new() },
+            opts: opts,
+            col_in_row: 0,
+            rows_written: 0,
+        }
+    }
+
+    @pure
+    pub fn write_field(mut self, value: String) -> CsvWriter {
+        if self.col_in_row > 0 {
+            unsafe { keel_buf_push_byte(self.buf, self.opts.delimiter as i64) }
+        }
+        let escaped = csv_escape_field(value, self.opts)
+        unsafe { keel_buf_push_str(self.buf, escaped) }
+        self.col_in_row += 1
+        return self
+    }
+
+    @pure
+    pub fn end_record(mut self) -> CsvWriter {
+        if self.opts.crlf {
+            unsafe { keel_buf_push_str(self.buf, "\r\n") }
+        } else {
+            unsafe { keel_buf_push_byte(self.buf, 10) }
+        }
+        self.col_in_row = 0
+        self.rows_written += 1
+        return self
+    }
+
+    @pure
+    pub fn write_record(mut self, fields: []String) -> CsvWriter {
+        let mut i = 0
+        while i < fields.len {
+            self = self.write_field(fields[i])
+            i += 1
+        }
+        return self.end_record()
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn records_written(self) -> i64 {
+        return self.rows_written
+    }
+
+    @pure
+    pub fn finish(self) -> String {
+        let out = (unsafe { keel_buf_as_str(self.buf) }) + ""
+        unsafe { keel_buf_free(self.buf) }
+        return out
+    }
+}
+
+pub struct Csv {}
+
+impl Csv {
+    @pure
+    @no_alloc
+    @no_suspend
+    @effects_of(visit)
+    pub fn scan_fields(
+        input: []u8,
+        scratch: []mut u8,
+        opts: CsvReadOptions,
+        visit: fn(CsvFieldView) -> bool,
+    ) -> Result[i64, CsvError] {
+        return csv_scan_fields(input, scratch, opts, visit)
+    }
+
+    @pure
+    pub fn parse_table(text: String, opts: CsvReadOptions) -> Result[CsvTable, CsvError] {
+        return csv_parse_table(text, opts)
+    }
+
+    @pure
+    @no_alloc
+    @no_suspend
+    pub fn is_formula_trigger(byte: u8) -> bool {
+        return csv_is_formula_trigger(byte)
+    }
+
+    @pure
+    pub fn escape_field(value: String, opts: CsvWriteOptions) -> String {
+        return csv_escape_field(value, opts)
+    }
+
+    @pure
+    pub fn format_record(fields: []String, opts: CsvWriteOptions) -> String {
+        return csv_format_record(fields, opts)
+    }
+}
