@@ -236,7 +236,6 @@ class RunnerTests(Fixture):
         self.assertIn("tests/conformance/alpha.keel", result.stdout)
 
     def test_direct_check_rejects_malformed_attributes(self):
-        compiler = self.fake_compiler()
         malformed = self.write(
             "tests/conformance/malformed.keel",
             '@test("bad"\nfn bad() {}\n',
@@ -255,12 +254,12 @@ class RunnerTests(Fixture):
                 self.assertEqual(discover.main([
                     "--root", str(self.root), "--suite", "tests/conformance", "--check",
                 ]), 0)
-            self.assertEqual(
-                discover.check_suite(
-                    self.root, self.root / "tests/conformance/alpha.keel"
-                )["exit_code"],
-                0,
-            )
+        self.assertEqual(
+            discover.check_suite(
+                self.root, self.root / "tests/conformance/alpha.keel"
+            )["exit_code"],
+            0,
+        )
 
     def test_missing_executable_is_a_clean_failure(self):
         nonexec = self.write("build/not-executable", "#!/bin/sh\nexit 0\n")
