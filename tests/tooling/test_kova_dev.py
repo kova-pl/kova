@@ -642,7 +642,7 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
         options = {
             argument.split("=", 1)[0]: argument.split("=", 1)[1]
             for argument in summary["command"]
-            if argument.startswith("-DKEEL_")
+            if argument.startswith(("-DKEEL_", "-DKOVA_"))
         }
         self.assertTrue(options["-DKOVA_PREBUILT_COMPILER"])
         self.assertNotIn("stage1-bin", options["-DKOVA_PREBUILT_COMPILER"])
@@ -663,7 +663,7 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
         options = {
             argument.split("=", 1)[0]: argument.split("=", 1)[1]
             for argument in summary["command"]
-            if argument.startswith("-DKEEL_")
+            if argument.startswith(("-DKEEL_", "-DKOVA_"))
         }
         cached = Path(options["-DKEEL_PREBUILT_STAGE1_COMPILER"])
         self.assertTrue(cached.is_file())
