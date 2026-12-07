@@ -148,6 +148,122 @@ static void require(bool condition, const char* message) {
     abort();
 }
 
+#if defined(__APPLE__) || defined(__linux__)
+/* Private ELF helpers from rt_debug.c, also exercised on Mach-O hosts. */
+typedef struct {
+    uint64_t offset;
+    uint64_t vaddr;
+    uint64_t filesz;
+    uint64_t memsz;
+} elf_file_mapping_t;
+
+extern const uint8_t* keel_debug_elf_note_data(uintptr_t slide, const elf_file_mapping_t* note,
+                                              const elf_file_mapping_t* load, bool readable);
+extern bool keel_debug_elf_phdr_load_bias(uintptr_t phdr_addr, uint64_t phoff, size_t phnum,
+                                         size_t phent, const elf_file_mapping_t* load,
+                                         uintptr_t* slide);
+extern void keel_debug_elf_note_build_id(const uint8_t* note, size_t remaining,
+                                        uint64_t segment_align,
+                                        char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE]);
+
+static void test_elf_note_mapping(void) {
+    uint8_t mapped[64] = {0};
+    const uintptr_t slide = (uintptr_t)mapped - 0x2000;
+    const elf_file_mapping_t load = {0x1000, 0x2000, sizeof(mapped), 0x1000};
+    elf_file_mapping_t note = {0x1010, 0x2010, 16, 16};
+    require(keel_debug_elf_note_data(slide, &note, &load, true) == mapped + 16,
+            "readable file-backed ELF note was skipped");
+    note.memsz = load.memsz - (note.vaddr - load.vaddr);
+    require(keel_debug_elf_note_data(slide, &note, &load, true) == mapped + 16,
+            "ELF note ending at the load's virtual boundary was skipped");
+    ++note.memsz;
+    require(!keel_debug_elf_note_data(slide, &note, &load, true),
+            "ELF note extended beyond the load's virtual range");
+    note.memsz = note.filesz;
+    require(!keel_debug_elf_note_data(slide, &note, &load, false),
+            "ELF note was accepted in an unreadable load");
+    note.vaddr = 0x2020;
+    require(!keel_debug_elf_note_data(slide, &note, &load, true),
+            "ELF note was accepted with a different file-to-memory translation");
+    note = (elf_file_mapping_t){0x1038, 0x2038, 16, 16};
+    require(!keel_debug_elf_note_data(slide, &note, &load, true),
+            "ELF note extended beyond the file-backed portion of the load");
+    note = (elf_file_mapping_t){0x3000, 0x4000, 16, 16};
+    require(!keel_debug_elf_note_data(slide, &note, &load, true),
+            "ELF note outside the load was accepted");
+    note = (elf_file_mapping_t){0x1010, 0x2010, 16, 0};
+    require(!keel_debug_elf_note_data(slide, &note, &load, true),
+            "file-only ELF note was accepted");
+    note.memsz = note.filesz;
+    require(!keel_debug_elf_note_data(UINTPTR_MAX - 0x2018, &note, &load, true),
+            "ELF note address range wrapped");
+}
+
+static void test_elf_phdr_load_bias(void) {
+    const elf_file_mapping_t header_load = {0, 0x10000, 0x1000, 0x1000};
+    elf_file_mapping_t table_load = {0x1000, 0x30000, 0x200, 0x400};
+    const uint64_t phoff = 0x1040;
+    const size_t phnum = 3, phent = 56;
+    const uintptr_t expected_slide = 0x500000;
+    const uintptr_t phdr_addr = expected_slide + 0x30040;
+    uintptr_t slide;
+
+    require(!keel_debug_elf_phdr_load_bias(phdr_addr, phoff, phnum, phent, &header_load, &slide),
+            "ELF header load was accepted for a separately mapped program-header table");
+    require(keel_debug_elf_phdr_load_bias(phdr_addr, phoff, phnum, phent, &table_load, &slide) &&
+                slide == expected_slide,
+            "separate ELF program-header load produced the wrong load bias");
+    require(!keel_debug_elf_phdr_load_bias(0x3003f, phoff, phnum, phent, &table_load, &slide),
+            "ELF program-header load bias underflowed");
+    require(!keel_debug_elf_phdr_load_bias(phdr_addr, phoff, SIZE_MAX, phent, &table_load, &slide),
+            "ELF program-header table size wrapped");
+    table_load.filesz = 0x80;
+    require(!keel_debug_elf_phdr_load_bias(phdr_addr, phoff, phnum, phent, &table_load, &slide),
+            "ELF program-header table extended beyond the file-backed portion of the load");
+}
+
+static void test_elf_note_alignment(void) {
+    const uint32_t first_header[] = {4, 4, 1};
+    const uint32_t build_id_header[] = {4, 20, 3}; /* NT_GNU_BUILD_ID */
+    const uint8_t digest[] = {
+        0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09,
+        0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13,
+    };
+    const char* expected = "000102030405060708090a0b0c0d0e0f10111213";
+    uint8_t notes[64] = {0};
+    memcpy(notes, first_header, sizeof(first_header));
+    memcpy(notes + 12, "GNU", 4);
+    memcpy(notes + 16, "data", 4);
+    memcpy(notes + 24, build_id_header, sizeof(build_id_header));
+    memcpy(notes + 36, "GNU", 4);
+    memcpy(notes + 40, digest, sizeof(digest));
+
+    char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE] = {0};
+    keel_debug_elf_note_build_id(notes, sizeof(notes), 8, build_id);
+    require(strcmp(build_id, expected) == 0, "8-byte-aligned GNU build ID was missed");
+
+    const uint64_t alignments[] = {0, 1, 4};
+    for (size_t index = 0; index < sizeof(alignments) / sizeof(alignments[0]); ++index) {
+        build_id[0] = '\0';
+        keel_debug_elf_note_build_id(notes + 24, 36, alignments[index], build_id);
+        require(strcmp(build_id, expected) == 0, "4-byte ELF note layout did not parse a build ID");
+    }
+
+    build_id[0] = '\0';
+    keel_debug_elf_note_build_id(notes + 24, 36, 3, build_id);
+    require(!build_id[0], "ELF note with 3-byte alignment was accepted");
+    keel_debug_elf_note_build_id(notes, sizeof(notes), 16, build_id);
+    require(!build_id[0], "unsupported ELF note alignment was accepted");
+    keel_debug_elf_note_build_id(notes, 59, 8, build_id);
+    require(!build_id[0], "truncated GNU build ID was accepted");
+
+    const uint32_t oversized = UINT32_MAX;
+    memcpy(notes + 24, &oversized, sizeof(oversized));
+    keel_debug_elf_note_build_id(notes, sizeof(notes), 8, build_id);
+    require(!build_id[0], "oversized ELF note name was accepted");
+}
+#endif
+
 #if defined(__APPLE__) || defined(__GLIBC__)
 typedef struct {
 #if defined(__APPLE__)
@@ -861,6 +977,11 @@ static void* capture_cold_thread(void* arg) {
 #endif
 
 int main(int argc, char** argv) {
+#if defined(__APPLE__) || defined(__linux__)
+    test_elf_note_mapping();
+    test_elf_phdr_load_bias();
+    test_elf_note_alignment();
+#endif
 #if defined(__APPLE__) || defined(__GLIBC__)
     verify_allocation_watch();
 #endif

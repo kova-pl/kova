@@ -281,6 +281,93 @@ static void hex_bytes(char* out, size_t size, const uint8_t* bytes, size_t count
     out[used] = '\0';
 }
 
+/* Use the same ELF range checks in the Linux loader and the native C tests. */
+typedef struct {
+    uint64_t offset;
+    uint64_t vaddr;
+    uint64_t filesz;
+    uint64_t memsz;
+} elf_file_mapping_t;
+
+static bool elf_file_range_vaddr(const elf_file_mapping_t* load, uint64_t offset,
+                                 uint64_t size, uint64_t* vaddr) {
+    if (offset < load->offset || load->filesz > load->memsz ||
+        load->filesz > UINT64_MAX - load->offset || load->filesz > UINT64_MAX - load->vaddr)
+        return false;
+
+    const uint64_t delta = offset - load->offset;
+    if (delta > load->filesz || size > load->filesz - delta) return false;
+    *vaddr = load->vaddr + delta;
+    return true;
+}
+
+__attribute__((visibility("hidden")))
+const uint8_t* keel_debug_elf_note_data(uintptr_t slide, const elf_file_mapping_t* note,
+                                       const elf_file_mapping_t* load, bool readable) {
+    uint64_t vaddr;
+    if (!readable || !note->filesz || note->filesz > note->memsz ||
+        !elf_file_range_vaddr(load, note->offset, note->filesz, &vaddr) || vaddr != note->vaddr ||
+        vaddr > UINTPTR_MAX - slide)
+        return NULL;
+
+    if (load->memsz > UINT64_MAX - load->vaddr ||
+        note->memsz > load->memsz - (vaddr - load->vaddr))
+        return NULL;
+
+    const uintptr_t address = slide + (uintptr_t)vaddr;
+    if (note->memsz > UINTPTR_MAX - address) return NULL;
+    return (const uint8_t*)address;
+}
+
+__attribute__((visibility("hidden")))
+bool keel_debug_elf_phdr_load_bias(uintptr_t phdr_addr, uint64_t phoff, size_t phnum, size_t phent,
+                                  const elf_file_mapping_t* load, uintptr_t* slide) {
+    if (!phnum || !phent || phnum > SIZE_MAX / phent) return false;
+
+    uint64_t vaddr;
+    if (!elf_file_range_vaddr(load, phoff, phnum * phent, &vaddr) || vaddr > phdr_addr)
+        return false;
+
+    *slide = phdr_addr - (uintptr_t)vaddr;
+    return true;
+}
+
+static bool elf_note_aligned_end(size_t start, uint32_t length, size_t alignment,
+                                 size_t remaining, size_t* end) {
+    if (length > remaining - start) return false;
+    const size_t unaligned_end = start + length;
+    const size_t padding = (alignment - unaligned_end % alignment) % alignment;
+    if (padding > remaining - unaligned_end) return false;
+    *end = unaligned_end + padding;
+    return true;
+}
+
+__attribute__((visibility("hidden")))
+void keel_debug_elf_note_build_id(const uint8_t* note, size_t remaining, uint64_t segment_align,
+                                  char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE]) {
+    if (segment_align != 0 && segment_align != 1 && segment_align != 4 && segment_align != 8)
+        return;
+    const size_t alignment = segment_align == 8 ? 8 : 4;
+    const uint32_t gnu_build_id = 3; /* NT_GNU_BUILD_ID */
+
+    /* ELF note headers contain three native-endian words in both ELF classes. */
+    uint32_t header[3];
+    while (remaining >= sizeof(header)) {
+        memcpy(header, note, sizeof(header));
+        const uint32_t namesz = header[0], descsz = header[1], type = header[2];
+        size_t desc, next;
+        /* Both offsets are aligned relative to the start of this note. */
+        if (!elf_note_aligned_end(sizeof(header), namesz, alignment, remaining, &desc) ||
+            !elf_note_aligned_end(desc, descsz, alignment, remaining, &next))
+            break;
+        if (type == gnu_build_id && namesz == 4 && memcmp(note + sizeof(header), "GNU", 4) == 0 &&
+            descsz <= (KEEL_DEBUG_IMAGE_BUILD_ID_SIZE - 1) / 2)
+            hex_bytes(build_id, KEEL_DEBUG_IMAGE_BUILD_ID_SIZE, note + desc, descsz);
+        note += next;
+        remaining -= next;
+    }
+}
+
 #endif
 
 #if defined(__APPLE__)
@@ -332,6 +419,11 @@ static void discover_images(void) {
     }
 }
 #elif defined(__linux__)
+static elf_file_mapping_t elf_file_mapping(const ElfW(Phdr)* header) {
+    return (elf_file_mapping_t){header->p_offset, header->p_vaddr,
+                                header->p_filesz, header->p_memsz};
+}
+
 static bool publish_elf_image(const ElfW(Phdr)* phdr, size_t phnum, uintptr_t slide,
                               const char* name, bool main) {
     uint64_t low = UINT64_MAX;
@@ -345,24 +437,17 @@ static bool publish_elf_image(const ElfW(Phdr)* phdr, size_t phnum, uintptr_t sl
             if (start < low) low = start;
             if (end > high) high = end;
         } else if (header->p_type == PT_NOTE) {
-            const uint8_t* note = (const uint8_t*)(slide + header->p_vaddr);
-            size_t remaining = header->p_filesz;
-            while (remaining >= sizeof(ElfW(Nhdr))) {
-                ElfW(Nhdr) header_note;
-                memcpy(&header_note, note, sizeof(header_note));
-                note += sizeof(header_note);
-                remaining -= sizeof(header_note);
-                const uint64_t name_size = ((uint64_t)header_note.n_namesz + 3) & ~UINT64_C(3);
-                const uint64_t desc_size = ((uint64_t)header_note.n_descsz + 3) & ~UINT64_C(3);
-                if (name_size > remaining || desc_size > remaining - name_size) break;
-                if (header_note.n_type == NT_GNU_BUILD_ID && header_note.n_namesz == 4 &&
-                    memcmp(note, "GNU", 4) == 0 &&
-                    header_note.n_descsz <= (sizeof(build_id) - 1) / 2) {
-                    hex_bytes(build_id, sizeof(build_id), note + name_size, header_note.n_descsz);
-                }
-                note += name_size + desc_size;
-                remaining -= name_size + desc_size;
+            const elf_file_mapping_t note_mapping = elf_file_mapping(header);
+            const uint8_t* note = NULL;
+            for (size_t load_index = 0; load_index < phnum; ++load_index) {
+                const ElfW(Phdr)* segment = &phdr[load_index];
+                if (segment->p_type != PT_LOAD) continue;
+                const elf_file_mapping_t load = elf_file_mapping(segment);
+                note = keel_debug_elf_note_data(slide, &note_mapping, &load,
+                                                (segment->p_flags & PF_R) != 0);
+                if (note) break;
             }
+            if (note) keel_debug_elf_note_build_id(note, header->p_filesz, header->p_align, build_id);
         }
     }
     if (low == UINT64_MAX || high <= low) return false;
@@ -417,19 +502,24 @@ static void discover_images(void) {
     if (discovery.main_registered || !phdr || getauxval(AT_PHENT) != sizeof(*phdr)) return;
 
     const size_t phnum = getauxval(AT_PHNUM);
+    if (phnum > (UINTPTR_MAX - phdr_addr) / sizeof(*phdr)) return;
     for (size_t index = 0; index < phnum; ++index) {
-        if (phdr[index].p_type != PT_PHDR) continue;
+        if (phdr[index].p_type != PT_PHDR || phdr[index].p_vaddr > phdr_addr) continue;
         (void)publish_elf_image(phdr, phnum, phdr_addr - phdr[index].p_vaddr, NULL, true);
         return;
     }
 
-    /* A static ELF may omit PT_PHDR. Use the PT_LOAD that maps its ELF header. */
+    /* Without PT_PHDR, the table and the ELF header can have different
+     * file-to-memory translations. Use the load that maps the whole table. */
     const ElfW(Ehdr)* ehdr = (const ElfW(Ehdr)*)__ehdr_start;
-    const uintptr_t base = (uintptr_t)ehdr;
-    if (phdr_addr - base != ehdr->e_phoff) return;
     for (size_t index = 0; index < phnum; ++index) {
-        if (phdr[index].p_type != PT_LOAD || phdr[index].p_offset != 0) continue;
-        (void)publish_elf_image(phdr, phnum, base - phdr[index].p_vaddr, NULL, true);
+        if (phdr[index].p_type != PT_LOAD) continue;
+        const elf_file_mapping_t load = elf_file_mapping(&phdr[index]);
+        uintptr_t slide;
+        if (!keel_debug_elf_phdr_load_bias(phdr_addr, ehdr->e_phoff, phnum, sizeof(*phdr),
+                                          &load, &slide))
+            continue;
+        (void)publish_elf_image(phdr, phnum, slide, NULL, true);
         return;
     }
 }
