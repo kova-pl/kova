@@ -172,6 +172,23 @@ def run(command, cwd, timeout=COMMAND_TIMEOUT):
     return subprocess.run(command, cwd=cwd, capture_output=True, timeout=timeout, check=False)
 
 
+def observation_link_arguments(stub, platform=None):
+    """Return archive arguments that resolve the observation runtime cycle."""
+    stub = Path(stub)
+    core = stub.with_name("libkova_rt_core.a")
+    if not core.is_file():
+        return [stub.resolve()]
+
+    archives = [stub.resolve(), core.resolve()]
+    platform = sys.platform if platform is None else platform
+    if platform.startswith("linux"):
+        runtime = stub.with_name("libkeel_rt.a")
+        if stub.name != runtime.name and runtime.is_file():
+            archives.append(runtime.resolve())
+        return ["-Wl,--start-group", *archives, "-Wl,--end-group"]
+    return archives
+
+
 def transcript(result):
     return (
         f"{result.args!r} exited {result.returncode}\n"
@@ -490,10 +507,7 @@ class ObsdMtlsTests(unittest.TestCase):
         if not stub.is_file():
             raise RuntimeError(f"required runtime stub library missing: {stub}")
 
-        libraries = [stub.resolve()]
-        core = stub.with_name("libkova_rt_core.a")
-        if core.is_file():
-            libraries.append(core.resolve())
+        libraries = observation_link_arguments(stub)
 
         # A short, trusted parent also fits Darwin's sockaddr_un path limit.
         shared = Path(cls.enterClassContext(tempfile.TemporaryDirectory(prefix="ko-certs-", dir="/tmp")))
