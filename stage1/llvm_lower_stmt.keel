@@ -1,0 +1,811 @@
+//! Statement and control-flow lowering, including scoped cleanup and loop bounds.
+package keelc_stage1
+
+import runtime_abi
+import std.collections.{Vec}
+
+fn lil_trim_locals(b: LilBody, len: i64) {
+    while b.locals.len() > len { let _local = b.locals.pop() }
+}
+
+fn lil_trim_cleanups(b: LilBody, len: i64) {
+    while b.cleanups.len() > len { let _cleanup = b.cleanups.pop() }
+}
+
+fn lil_cleanup_to(b: LilBody, base: i64) -> Result[void, String] {
+    let mut i = b.cleanups.len()
+    while i > base && !lil_dead(b) {
+        i -= 1
+        let cleanup = b.cleanups.index_get(i)
+        if cleanup.instruction != "" { lil_instruction(b, cleanup.instruction) }
+        else {
+            let locals = Vec[LilBinding].new()
+            let cleanups = Vec[LilCleanup].new()
+            defer locals.destroy()
+            defer cleanups.destroy()
+            let mut at = 0
+            while at < cleanup.locals { locals.push(b.locals.index_get(at)); at += 1 }
+            let child = LilBody { module: b.module, out: b.out, allocas: b.allocas, locals: locals,
+                                 loops: b.loops, cleanups: cleanups, state: b.state, ty: b.ty, scope: b.scope }
+            let _end = try lil_statements(child, cleanup.start, cleanup.end)
+        }
+    }
+    return Ok(void)
+}
+
+fn lil_return(b: LilBody, value: LilValue) -> Result[void, String] {
+    if lil_dead(b) { return Ok(void) }
+    let result = try lil_coerce(b, value, b.ty)
+    try lil_cleanup_to(b, 0)
+    return lil_emit_return(b, result)
+}
+
+fn lil_emit_return(b: LilBody, result: LilValue) -> Result[void, String] {
+    if lil_dead(b) { return Ok(void) }
+    if b.compact_result { try lil_return_compact(b, result) }
+    else if result.ty == "void" { lil_terminate(b, "ret void") }
+    else { lil_terminate(b, "ret " + (try lil_typed(b.module, result))) }
+    return Ok(void)
+}
+
+fn lil_branch_body(b: LilBody, at: i64, ty: String) -> Result[LilValue, String] {
+    let m = b.module
+    if at < 0 { return Ok(lil_void()) }
+    if lil_head(m, at) != "block" { return lil_expr(b, at) }
+    let locals = b.locals.len()
+    let cleanups = b.cleanups.len()
+    defer lil_trim_locals(b, locals)
+    defer lil_trim_cleanups(b, cleanups)
+    let tail = try lil_statements(b, at + 2, lil_next(m, at))
+    let mut value = lil_void()
+    if !lil_dead(b) {
+        if tail.end == "tail" { value = try lil_operand(b, tail.next, 0) }
+        else if ty != "void" { return Err("missing value for block of type " + ty) }
+        try lil_cleanup_to(b, cleanups)
+    }
+    return Ok(if ty == "void" { lil_void() } else { value })
+}
+
+fn lil_if_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
+    let m = b.module
+    let ty = try lil_type_arg(m, at, 0)
+    let cond = try lil_operand(b, at, 1)
+    if lil_dead(b) { return Ok(lil_void()) }
+    let yes = lil_label(b)
+    let no = lil_label(b)
+    let exit = lil_label(b)
+    let slot = if ty == "void" { LilPlace { ty: ty, ptr: "", alignment: 1 } } else { try lil_alloca(b, ty) }
+    try lil_branch(b, cond, yes, no)
+    lil_block(b, yes)
+    let a = try lil_branch_body(b, try lil_required(m, at, 2), ty)
+    let yes_live = !lil_dead(b)
+    if yes_live {
+        if ty != "void" { try lil_store(b, slot, a) }
+        lil_jump(b, exit)
+    }
+    lil_block(b, no)
+    let c = try lil_branch_body(b, lil_arg(m, at, 3), ty)
+    let no_live = !lil_dead(b)
+    if no_live {
+        if ty != "void" { try lil_store(b, slot, c) }
+        lil_jump(b, exit)
+    }
+    if !yes_live && !no_live { return Ok(lil_void()) }
+    lil_block(b, exit)
+    if ty == "void" { return Ok(lil_void()) }
+    return lil_load(b, slot)
+}
+
+fn lil_push_mem(b: LilBody, manager: LilValue) -> Result[void, String] {
+    let m = b.module
+    let address = try lil_memory_manager(b, manager)
+    try lil_declare(m, "keel_mem_push", "void", "ptr", "")
+    try lil_declare(m, "keel_mem_pop", "void", "", "")
+    lil_instruction(b, "call void @keel_mem_push(ptr " + address.ir + ")")
+    b.cleanups.push(LilCleanup { start: 0, end: 0, locals: 0, instruction: "call void @keel_mem_pop()" })
+    return Ok(void)
+}
+
+fn lil_push_context(b: LilBody, id: String, value: LilValue) -> Result[void, String] {
+    let m = b.module
+    let key = try lil_context_id(m, id)
+    let pointer = try lil_address_of_value(b, value)
+    if m.options.target.kind != 1 {
+        let frame = lil_raw_alloca(b, "{ ptr, ptr }", 8)
+        let cleanup = lil_raw_alloca(b, "{ ptr, ptr, ptr, i32, i32 }", 8)
+        let entry_type = "{ i64, ptr }"
+        let entry = lil_raw_alloca(b, entry_type, 8)
+        let binding = lil_value(b, "", "insertvalue " + entry_type + " { i64 " + key +
+            ", ptr null }, ptr " + pointer + ", 1")
+        lil_instruction(b, "store " + entry_type + " " + binding.ir + ", ptr " + entry + ", align 8")
+        try lil_declare(m, "keel_evidence_ctx_push", "void", "ptr, ptr, ptr", "")
+        try lil_declare(m, "keel_evidence_ctx_pop", "void", "ptr, ptr", "")
+        let args = "(ptr " + frame + ", ptr " + cleanup
+        lil_instruction(b, "call void @keel_evidence_ctx_push" + args + ", ptr " + entry + ")")
+        b.cleanups.push(LilCleanup { instruction: "call void @keel_evidence_ctx_pop" + args + ")",
+            start: 0, end: 0, locals: 0 })
+        return Ok(void)
+    }
+    try lil_declare(m, "keel_ctx_push", "void", "i64, ptr", "")
+    try lil_declare(m, "keel_ctx_pop", "void", "i64", "")
+    lil_instruction(b, "call void @keel_ctx_push(i64 " + key + ", ptr " + pointer + ")")
+    b.cleanups.push(LilCleanup { start: 0, end: 0, locals: 0, instruction: "call void @keel_ctx_pop(i64 " + key + ")" })
+    return Ok(void)
+}
+
+fn lil_with_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
+    let m = b.module
+    let ty = try lil_type_arg(m, at, 0)
+    let base = b.cleanups.len()
+    defer lil_trim_cleanups(b, base)
+    let mut cursor = try lil_required(m, at, 1)
+    if m.nodes.index_get(cursor).form {
+        if lil_head(m, cursor) != "mem" { return Err("expected a memory clause") }
+        let manager = try lil_required(m, cursor, 0)
+        if lil_text(m, manager) != "none" { try lil_push_mem(b, try lil_expr(b, manager)) }
+    } else if lil_text(m, cursor) != "none" { return Err("expected with_expr memory clause or none") }
+    cursor = lil_next(m, cursor)
+    while cursor < lil_next(m, at) && lil_head(m, cursor) == "ctx" {
+        try lil_push_context(b, try lil_word(m, cursor, 0), try lil_operand(b, cursor, 1))
+        cursor = lil_next(m, cursor)
+    }
+    if cursor >= lil_next(m, at) { return Err("missing with_expr body") }
+    let result = try lil_branch_body(b, cursor, ty)
+    try lil_cleanup_to(b, base)
+    return Ok(result)
+}
+
+fn lil_propagate(b: LilBody, at: i64, head: String) -> Result[LilValue, String] {
+    let m = b.module
+    let value = try lil_operand(b, at, 0)
+    if lil_dead(b) { return Ok(lil_void()) }
+    let option = head == "orelse"
+    let mut ok_ty = lil_inner(value.ty)
+    let mut err_ty = ""
+    if option {
+        if !str_starts_with(value.ty, "opt:") { return Err("orelse requires an Option") }
+    } else {
+        if !str_starts_with(value.ty, "res:") { return Err(head + " requires a Result") }
+        let parts = try lil_result_parts(value.ty)
+        ok_ty = parts.index_get(0)
+        err_ty = parts.index_get(1)
+        parts.destroy()
+    }
+    let present = if option { try lil_option_tag(b, value) } else { try lil_extract(b, value, "bool", "0") }
+    let yes = lil_label(b)
+    let no = lil_label(b)
+    let exit = lil_label(b)
+    let slot = if ok_ty == "void" { LilPlace { ty: "void", ptr: "", alignment: 1 } } else { try lil_alloca(b, ok_ty) }
+    try lil_branch(b, present, yes, no)
+    lil_block(b, no)
+    if head == "try" {
+        try lil_return(b, try lil_wrap(b, b.ty, "err", try lil_extract(b, value, err_ty, "2")))
+    } else {
+        let locals = b.locals.len()
+        let handler = if option { try lil_required(m, at, 1) } else { try lil_required(m, at, 3) }
+        if !option {
+            try lil_bind(b, try lil_word(m, at, 1), err_ty, try lil_extract(b, value, err_ty, "2"))
+        }
+        let fallback = try lil_branch_body(b, handler, ok_ty)
+        lil_trim_locals(b, locals)
+        if !lil_dead(b) {
+            if ok_ty != "void" { try lil_store(b, slot, fallback) }
+            lil_jump(b, exit)
+        }
+    }
+    lil_block(b, yes)
+    if ok_ty != "void" {
+        let payload = if option && lil_nullable(ok_ty) { LilValue { ty: ok_ty, ir: value.ir } }
+                      else { try lil_extract(b, value, ok_ty, "1") }
+        try lil_store(b, slot, payload)
+    }
+    lil_jump(b, exit)
+    lil_block(b, exit)
+    if ok_ty == "void" { return Ok(lil_void()) }
+    return lil_load(b, slot)
+}
+
+fn lil_closing(key: String) -> String {
+    if key == "IF" { return "ENDIF" }
+    if key == "WHILE" { return "ENDWHILE" }
+    if key == "FOR" { return "ENDFOR" }
+    if key == "DEFER" { return "ENDDEFER" }
+    if key == "WITH_MEM" { return "ENDWITH_MEM" }
+    if key == "WITH_CTX" { return "ENDWITH_CTX" }
+    if key == "MATCH" { return "ENDMATCH" }
+    return ""
+}
+
+fn lil_seek(m: LilLowerer, start: i64, stop: i64, end: String, allow_else: bool) -> Result[i64, String] {
+    let stack = Vec[String].new()
+    defer stack.destroy()
+    let mut at = start
+    while at < stop {
+        let key = lil_head(m, at)
+        if stack.is_empty() && (key == end || (allow_else && key == "ELSE")) { return Ok(at) }
+        let nested = lil_closing(key)
+        if nested != "" { stack.push(nested) }
+        else if !stack.is_empty() && stack.index_get(stack.len() - 1) == key { let _close = stack.pop() }
+        at = lil_next(m, at)
+    }
+    return Err("missing " + end)
+}
+
+fn lil_scoped(b: LilBody, start: i64, stop: i64) -> Result[void, String] {
+    let locals = b.locals.len()
+    let cleanups = b.cleanups.len()
+    defer lil_trim_locals(b, locals)
+    defer lil_trim_cleanups(b, cleanups)
+    let _end = try lil_statements(b, start, stop)
+    try lil_cleanup_to(b, cleanups)
+    return Ok(void)
+}
+
+fn lil_if_statement(b: LilBody, at: i64, stop: i64, inline: bool) -> Result[i64, String] {
+    let m = b.module
+    let cond = try lil_operand(b, at, 0)
+    let after = lil_next(m, at)
+    let yes = lil_label(b)
+    let no = lil_label(b)
+    let join = lil_label(b)
+    let yes_body = if inline { try lil_required(m, at, 1) } else { after }
+    let yes_end = if inline { lil_next(m, yes_body) } else { try lil_seek(m, after, stop, "ENDIF", true) }
+    let no_body = if inline { lil_arg(m, at, 2) }
+                  else if lil_head(m, yes_end) == "ELSE" { lil_next(m, yes_end) } else { -1 }
+    let no_end = if no_body < 0 { yes_end }
+                 else if inline { lil_next(m, no_body) }
+                 else { try lil_seek(m, no_body, stop, "ENDIF", false) }
+    let next = if inline { after } else { lil_next(m, no_end) }
+    if lil_dead(b) { return Ok(next) }
+    try lil_branch(b, cond, yes, no)
+    lil_block(b, yes)
+    try lil_scoped(b, if inline { yes_body + 2 } else { yes_body }, yes_end)
+    let yes_live = !lil_dead(b)
+    lil_jump(b, join)
+    lil_block(b, no)
+    if no_body >= 0 { try lil_scoped(b, if inline { no_body + 2 } else { no_body }, no_end) }
+    let no_live = !lil_dead(b)
+    lil_jump(b, join)
+    if yes_live || no_live { lil_block(b, join) }
+    return Ok(next)
+}
+
+fn lil_var_name(m: LilLowerer, at: i64) -> String {
+    if at < 0 || !m.nodes.index_get(at).form || lil_head(m, at) != "var" { return "" }
+    return lil_word(m, at, 0) catch { "" }
+}
+
+fn lil_loop_index(b: LilBody, source: i64, index: i64, array_size: i64) -> Option[LilValue] {
+    let bounds = b.bounds ?? { return None }
+    if index < bounds.first || index >= bounds.end || (bounds.bump >= 0 && index >= bounds.bump) { return None }
+    let counter = lil_local(b, lil_var_name(b.module, index)) catch { return None }
+    if counter.ptr != bounds.counter.ptr { return None }
+    if array_size >= 0 {
+        if bounds.array_limit >= 0 && bounds.array_limit <= array_size { return Some(bounds.index) }
+    } else if bounds.slice_slot != "" {
+        let slice = lil_local(b, lil_var_name(b.module, source)) catch { return None }
+        if slice.ptr == bounds.slice_slot { return Some(bounds.index) }
+    }
+    return None
+}
+
+fn lil_loop_address_taken(b: LilBody, name: String) -> bool {
+    let m = b.module
+    for at in b.function_start..b.function_end {
+        if !m.nodes.index_get(at).form { continue }
+        let head = lil_head(m, at)
+        if head != "un" && head != "call" { continue }
+        let op = lil_word(m, at, 0) catch { continue }
+        if lil_var_name(m, lil_arg(m, at, 1)) != name { continue }
+        if head == "un" {
+            if op == "&" || op == "&mut" { return true }
+        } else if let Some(f) = m.symbols.get(op) {
+            if f.borrowed { return true }
+        }
+    }
+    return false
+}
+
+fn lil_loop_writes(m: LilLowerer, first: i64, end: i64, name: String, allowed: i64) -> bool {
+    if name == "" { return false }
+    for at in first..end {
+        if at == allowed || !m.nodes.index_get(at).form { continue }
+        let head = lil_head(m, at)
+        if (head == "LET" || head == "let") && (lil_word(m, at, 0) catch { "" }) == name { return true }
+        let target = if head == "SET" || head == "set" { lil_arg(m, at, 0) }
+            else if head == "UPDATE" || head == "update" { lil_arg(m, at, 1) }
+            else { -1 }
+        if lil_var_name(m, target) == name { return true }
+        // Deferred bodies can run after the induction update.
+        if allowed >= 0 && (head == "DEFER" || head == "defer") { return true }
+    }
+    return false
+}
+
+fn lil_loop_let(m: LilLowerer, first: i64, end: i64, name: String) -> i64 {
+    let mut found = -1
+    let mut at = first
+    while at < end {
+        let head = lil_head(m, at)
+        if head == "LET" || head == "let" {
+            if (lil_word(m, at, 0) catch { "" }) == name { found = lil_arg(m, at, 2) }
+        }
+        at = lil_next(m, at)
+    }
+    return found
+}
+
+fn lil_loop_bounds(b: LilBody, at: i64, lets: i64, limit: i64, name: String,
+                   mut bounds: LilLoopBounds) -> Option[LilLoopBounds] {
+    let m = b.module
+    if name == "_" || b.function_start < 0 || limit < 0 { return None }
+    let mut length = limit
+    let length_name = lil_var_name(m, limit)
+    if length_name != "" {
+        length = lil_loop_let(m, lets, at, length_name)
+        if length < 0 || lil_loop_address_taken(b, length_name) ||
+           lil_loop_writes(m, length, at, length_name, -1) ||
+           (bounds.bump >= 0 && lil_loop_writes(m, bounds.first, bounds.end, length_name, -1)) { return None }
+    }
+    let head = lil_head(m, length)
+    if head == "SLICE_LEN" || head == "slice_len" {
+        let name = lil_var_name(m, lil_arg(m, length, 0))
+        if name == "" { return None }
+        let slice = lil_local(b, name) catch { return None }
+        if !str_starts_with(slice.ty, "slice:") && !str_starts_with(slice.ty, "slice_mut:") { return None }
+        if lil_loop_address_taken(b, name) || lil_loop_writes(m, bounds.first, bounds.end, name, -1) { return None }
+        if length_name != "" && lil_loop_writes(m, length, at, name, -1) { return None }
+        bounds.slice_slot = slice.ptr
+    } else {
+        bounds.array_limit = lil_literal_i64(m, length) ?? { return None }
+        if bounds.array_limit < 0 { return None }
+    }
+    if lil_loop_address_taken(b, name) ||
+       lil_loop_writes(m, bounds.first, bounds.end, name, bounds.bump) { return None }
+    return Some(bounds)
+}
+
+fn lil_while_bounds(b: LilBody, at: i64, lets: i64, first: i64, end: i64) -> Option[LilLoopBounds] {
+    let m = b.module
+    let guard = lil_arg(m, at, 0)
+    if guard < 0 || lil_head(m, guard) != "bin" || (lil_word(m, guard, 0) catch { "" }) != "<" { return None }
+    let name = lil_var_name(m, lil_arg(m, guard, 1))
+    if name == "" { return None }
+    let counter = lil_local(b, name) catch { return None }
+    if counter.ty != "i64" { return None }
+    let init = lil_loop_let(m, lets, at, name)
+    if init < 0 || lil_literal_i64(m, init) != Some(0) || lil_loop_writes(m, init, at, name, -1) { return None }
+    let mut tail = -1
+    let mut cursor = first
+    while cursor < end {
+        if !str_starts_with(lil_head(m, cursor), "@") { tail = cursor }
+        cursor = lil_next(m, cursor)
+    }
+    if tail < 0 { return None }
+    let key = lil_head(m, tail)
+    if key == "UPDATE" || key == "update" {
+        let rhs = lil_arg(m, tail, 2)
+        if (lil_word(m, tail, 0) catch { "" }) != "+=" || lil_var_name(m, lil_arg(m, tail, 1)) != name ||
+           rhs < 0 || lil_literal_i64(m, rhs) != Some(1) { return None }
+    } else if key == "SET" || key == "set" {
+        let rhs = lil_arg(m, tail, 1)
+        if lil_var_name(m, lil_arg(m, tail, 0)) != name || rhs < 0 ||
+           lil_head(m, rhs) != "bin" || (lil_word(m, rhs, 0) catch { "" }) != "+" ||
+           lil_var_name(m, lil_arg(m, rhs, 1)) != name { return None }
+        let step = lil_arg(m, rhs, 2)
+        if step < 0 || lil_literal_i64(m, step) != Some(1) { return None }
+    } else { return None }
+    return lil_loop_bounds(b, at, lets, lil_arg(m, guard, 2), name,
+        LilLoopBounds { counter: counter, index: lil_void(), first: first, end: end,
+            slice_slot: "", array_limit: -1, bump: tail })
+}
+
+fn lil_while(b: LilBody, at: i64, stop: i64, inline: bool, lets: i64) -> Result[i64, String] {
+    let m = b.module
+    let after = lil_next(m, at)
+    let block = if inline { try lil_required(m, at, 1) } else { after }
+    let end = if inline { lil_next(m, block) } else { try lil_seek(m, block, stop, "ENDWHILE", false) }
+    let next = if inline { after } else { lil_next(m, end) }
+    let first = if inline { block + 2 } else { block }
+    let proof = lil_while_bounds(b, at, lets, first, end)
+    let head = lil_label(b)
+    let body = lil_label(b)
+    let exit = lil_label(b)
+    lil_jump(b, head)
+    lil_block(b, head)
+    let mut body_lowering = b
+    let cond = if let Some(bounds) = proof {
+        let mut proven = bounds
+        proven.index = try lil_load(b, bounds.counter)
+        body_lowering.bounds = Some(proven)
+        try lil_compare(b, "slt", proven.index, try lil_operand(b, try lil_required(m, at, 0), 2))
+    } else { try lil_operand(b, at, 0) }
+    if lil_dead(b) { return Ok(next) }
+    try lil_branch(b, cond, body, exit)
+    lil_block(b, body)
+    b.loops.push(LilLoop { next: head, exit: exit, cleanups: b.cleanups.len() })
+    defer { let _loop = b.loops.pop() }
+    try lil_scoped(body_lowering, first, end)
+    lil_jump(b, head)
+    lil_block(b, exit)
+    return Ok(next)
+}
+
+fn lil_for(b: LilBody, at: i64, stop: i64, inline: bool, lets: i64) -> Result[i64, String] {
+    let m = b.module
+    let name = try lil_word(m, at, 0)
+    let initial = try lil_operand(b, at, 1)
+    let limit = try lil_operand(b, at, 2)
+    let inclusive_text = try lil_word(m, at, 3)
+    let inclusive = inclusive_text == "true" || inclusive_text == "1"
+    let block = if inline { try lil_required(m, at, 4) } else { lil_next(m, at) }
+    let end = if inline { lil_next(m, block) } else { try lil_seek(m, block, stop, "ENDFOR", false) }
+    let next = if inline { lil_next(m, at) } else { lil_next(m, end) }
+    if lil_dead(b) { return Ok(next) }
+    let locals = b.locals.len()
+    defer lil_trim_locals(b, locals)
+    let counter = try lil_alloca(b, "i64")
+    try lil_store(b, counter, initial)
+    if name != "_" { b.locals.push(LilBinding { name: name, ty: "i64", slot: counter.ptr }) }
+    let head = lil_label(b)
+    let body = lil_label(b)
+    let bump = lil_label(b)
+    let exit = lil_label(b)
+    lil_jump(b, head)
+    lil_block(b, head)
+    let i = try lil_load(b, counter)
+    let first = if inline { block + 2 } else { block }
+    let proof: Option[LilLoopBounds] = if !inclusive && initial.ir == "0" {
+        lil_loop_bounds(b, at, lets, try lil_required(m, at, 2), name,
+            LilLoopBounds { counter: counter, index: i, first: first, end: end, slice_slot: "", array_limit: -1 })
+    } else { None }
+    try lil_branch(b, try lil_compare(b, if inclusive { "sle" } else { "slt" }, i, limit), body, exit)
+    lil_block(b, body)
+    b.loops.push(LilLoop { next: bump, exit: exit, cleanups: b.cleanups.len() })
+    defer { let _loop = b.loops.pop() }
+    let mut body_lowering = b
+    if proof.is_some() { body_lowering.bounds = proof }
+    try lil_scoped(body_lowering, first, end)
+    lil_jump(b, bump)
+    lil_block(b, bump)
+    // Avoid overflowing at the inclusive upper endpoint.
+    let current = if proof.is_some() { i } else {
+        let current = try lil_load(b, counter)
+        let increment = lil_label(b)
+        try lil_branch(b, try lil_compare(b, "slt", current, limit), increment, exit)
+        lil_block(b, increment)
+        current
+    }
+    try lil_store(b, counter, lil_value(b, "i64", "add nsw i64 " + current.ir + ", 1"))
+    lil_jump(b, head)
+    lil_block(b, exit)
+    return Ok(next)
+}
+
+fn lil_statement(b: LilBody, at: i64, stop: i64, lets: i64) -> Result[i64, String] {
+    let m = b.module
+    let key = lil_head(m, at)
+    let next = lil_next(m, at)
+    if let Some(bounds) = b.bounds {
+        if bounds.bump == at {
+            try lil_store(b, bounds.counter, lil_value(b, "i64", "add nsw i64 " + bounds.index.ir + ", 1"))
+            return Ok(next)
+        }
+    }
+    if key == "LET" || key == "let" {
+        let name = try lil_word(m, at, 0)
+        let ty = try lil_type_arg(m, at, 1)
+        if try lil_pool_array(b, at, stop, name, ty, try lil_required(m, at, 2)) { return Ok(next) }
+        let value = try lil_operand(b, at, 2)
+        if !lil_dead(b) { try lil_bind(b, name, ty, value) }
+    } else if key == "UPDATE" || key == "update" || key == "SET" || key == "set" {
+        let update = key == "UPDATE" || key == "update"
+        let place = try lil_place(b, try lil_required(m, at, if update { 1 } else { 0 }))
+        let rhs = try lil_operand(b, at, if update { 2 } else { 1 })
+        if !lil_dead(b) {
+            let mut value = rhs
+            if update {
+                let op = try lil_word(m, at, 0)
+                if str_len(op) < 2 { return Err("missing compound assignment operator") }
+                value = try lil_arithmetic(b, lil_slice(op, 0, str_len(op) - 1), try lil_load(b, place), rhs)
+            }
+            try lil_store(b, place, value)
+        }
+    } else if key == "ARRAY_SET" {
+        let source = try lil_required(m, at, 0)
+        let base = try lil_place(b, source)
+        let slot = try lil_array_place(b, base, source, try lil_required(m, at, 1))
+        try lil_store(b, slot, try lil_operand(b, at, 2))
+    } else if key == "RET" || key == "ret" {
+        let result = if lil_arg(m, at, 0) < 0 { lil_void() } else { try lil_operand(b, at, 0) }
+        try lil_return(b, result)
+    } else if key == "MUST_TAIL_CALL" || key == "must_tail_call" {
+        for cleanup in b.cleanups {
+            if cleanup.slot == "" { return Err("musttail cannot bypass cleanup") }
+        }
+        let call = try lil_required(m, at, 0)
+        if lil_head(m, call) != "call" { return Err("musttail requires a direct call") }
+        let result = try lil_direct_call(b, call, true)
+        if !lil_dead(b) { try lil_emit_return(b, try lil_coerce(b, result, b.ty)) }
+    } else if key == "EXPR" || key == "expr" {
+        let _value = try lil_operand(b, at, 0)
+    } else if key == "IF" || key == "if" { return lil_if_statement(b, at, stop, key == "if") }
+    else if key == "WHILE" || key == "while" { return lil_while(b, at, stop, key == "while", lets) }
+    else if key == "FOR" || key == "for" { return lil_for(b, at, stop, key == "for", lets) }
+    else if key == "MATCH" { return lil_match_statement(b, at, stop) }
+    else if key == "match" { let _value = try lil_match_expr(b, at) }
+    else if key == "BREAK" || key == "break" || key == "CONTINUE" || key == "continue" {
+        if b.loops.is_empty() { return Err(key + " requires an enclosing loop") }
+        let loop = b.loops.index_get(b.loops.len() - 1)
+        try lil_cleanup_to(b, loop.cleanups)
+        lil_jump(b, if key == "BREAK" || key == "break" { loop.exit } else { loop.next })
+    } else if key == "DEFER" || key == "defer" {
+        let block = if key == "DEFER" { next } else { try lil_required(m, at, 0) }
+        let end = if key == "DEFER" { try lil_seek(m, block, stop, "ENDDEFER", false) } else { lil_next(m, block) }
+        b.cleanups.push(LilCleanup { start: if key == "DEFER" { block } else { block + 2 },
+                                     end: end, locals: b.locals.len(), instruction: "" })
+        return Ok(if key == "DEFER" { lil_next(m, end) } else { next })
+    } else if key == "WITH_MEM" || key == "WITH_CTX" {
+        let end = try lil_seek(m, next, stop, lil_closing(key), false)
+        let base = b.cleanups.len()
+        defer lil_trim_cleanups(b, base)
+        if key == "WITH_MEM" { try lil_push_mem(b, try lil_operand(b, at, 0)) }
+        else { try lil_push_context(b, try lil_word(m, at, 0), try lil_operand(b, at, 1)) }
+        try lil_scoped(b, next, end)
+        try lil_cleanup_to(b, base)
+        return Ok(lil_next(m, end))
+    } else if key == "block" {
+        let _value = try lil_branch_body(b, at, "void")
+    } else if key == "@loc" {
+        try lil_set_location(b, at)
+    } else if key != "ATTR" && !str_starts_with(key, "@") {
+        return Err("unsupported KIR statement " + key)
+    }
+    return Ok(next)
+}
+
+fn lil_statements(b: LilBody, start: i64, stop: i64) -> Result[LilBlock, String] {
+    let m = b.module
+    let mut at = start
+    let mut lets = start
+    while at < stop && !lil_dead(b) {
+        let head = lil_head(m, at)
+        if head == "tail" { return Ok(LilBlock { next: at, end: "tail" }) }
+        let line = m.nodes.index_get(at).line
+        at = lil_statement(b, at, stop, lets) catch message { return Err("KIR line " + i64_text(line) + ": " + message) }
+        if head != "LET" && head != "let" && !str_starts_with(head, "@") { lets = at }
+    }
+    return Ok(LilBlock { next: at, end: "" })
+}
+
+fn lil_context_id(m: LilLowerer, text: String) -> Result[String, String] {
+    let resolved = m.context_ids.get(text) ?? { text }
+    return lil_integer(resolved)
+}
+
+fn lil_match_cond(b: LilBody, value: LilValue, pattern: String) -> Result[LilValue, String] {
+    let kind = if lil_find(pattern, 58, 0) < 0 { pattern } else { lil_slice(pattern, 0, lil_find(pattern, 58, 0)) }
+    if kind == "int" { return lil_compare(b, "eq", value, LilValue { ty: value.ty, ir: try lil_integer(lil_inner(pattern)) }) }
+    if kind == "bool" {
+        return lil_compare(b, "eq", value, LilValue { ty: "bool", ir: if lil_inner(pattern) == "1" { "true" } else { "false" } })
+    }
+    if kind == "none" || kind == "some" {
+        let tag = try lil_option_tag(b, value)
+        return Ok(if kind == "some" { tag } else { lil_value(b, "bool", "xor i1 " + tag.ir + ", true") })
+    }
+    if kind == "ok" || kind == "err" {
+        let tag = try lil_extract(b, value, "bool", "0")
+        return Ok(if kind == "ok" { tag } else { lil_value(b, "bool", "xor i1 " + tag.ir + ", true") })
+    }
+    if kind == "errunion" {
+        let rest = lil_inner(pattern)
+        let end = lil_find(rest, 58, 0)
+        if end < 0 { return Err("invalid error union pattern") }
+        let variant = lil_tail(rest, end + 1)
+        let index = try lil_error_variant_index(value.ty, variant)
+        let match_label = lil_label(b)
+        let join = lil_label(b)
+        let slot = try lil_alloca(b, "bool")
+        try lil_store(b, slot, LilValue { ty: "bool", ir: "false" })
+        let tag = try lil_extract(b, value, "i32", "0")
+        let matches = try lil_compare(b, "eq", tag, LilValue { ty: "i32", ir: i64_text(index) })
+        try lil_branch(b, matches, match_label, join)
+        lil_block(b, match_label)
+        let member = try lil_error_member(b, value, index)
+        try lil_store(b, slot, try lil_match_cond(b, member, "variant:" + variant))
+        lil_jump(b, join)
+        lil_block(b, join)
+        return lil_load(b, slot)
+    }
+    if kind == "variant" {
+        let tail = lil_inner(lil_inner(pattern))
+        let colon = lil_find(tail, 58, 0)
+        let ordinal = if colon < 0 { tail } else { lil_slice(tail, 0, colon) }
+        let info = b.module.types.get(value.ty) ?? { return Err("expected an enum pattern") }
+        let ty = lil_enum_tag(info)
+        let tag = try lil_extract(b, value, ty, "0")
+        return lil_compare(b, "eq", tag, LilValue { ty: ty, ir: try lil_integer(ordinal) })
+    }
+    return Err("unsupported match pattern " + pattern)
+}
+
+fn lil_pattern_bind(b: LilBody, value: LilValue, pattern: String) -> Result[void, String] {
+    let m = b.module
+    let first = lil_find(pattern, 58, 0)
+    if first < 0 { return Ok(void) }
+    let kind = lil_slice(pattern, 0, first)
+    let rest = lil_tail(pattern, first + 1)
+    if kind == "some" || kind == "ok" || kind == "err" {
+        let colon = lil_find(rest, 58, 0)
+        if colon < 0 { return Err("missing pattern binding type") }
+        let name = lil_slice(rest, 0, colon)
+        let ty = lil_tail(rest, colon + 1)
+        if name == "_" { return Ok(void) }
+        let payload = if kind == "some" && lil_nullable(ty) { LilValue { ty: ty, ir: value.ir } }
+                      else { try lil_extract(b, value, ty, if kind == "err" { "2" } else { "1" }) }
+        try lil_bind(b, name, ty, payload)
+    } else if kind == "errunion" {
+        let colon = lil_find(rest, 58, 0)
+        if colon < 0 { return Err("invalid error union binding") }
+        let variant = lil_tail(rest, colon + 1)
+        let index = try lil_error_variant_index(value.ty, variant)
+        let member = try lil_error_member(b, value, index)
+        return lil_pattern_bind(b, member, "variant:" + variant)
+    } else if kind == "variant" {
+        let tag = lil_inner(rest)
+        let colon = lil_find(tag, 58, 0)
+        if colon < 0 { return Ok(void) }
+        let snapshot = try lil_alloca_named(b, value.ty, "match.snapshot")
+        try lil_store(b, snapshot, value)
+        let payload = lil_value(b, "ptr:u8", "getelementptr inbounds " + (try lil_type(m, value.ty)) +
+                                ", ptr " + snapshot.ptr + ", i32 0, i32 1")
+        let mut offset = 0
+        let mut start = colon + 1
+        while start < str_len(tag) {
+            let split = lil_find(tag, 58, start)
+            if split < 0 { return Err("expected a typed enum binding") }
+            let name = lil_slice(tag, start, split)
+            let mut end = split + 1
+            let mut depth = 0
+            while end < str_len(tag) {
+                let byte = str_at(tag, end)
+                if byte == 44 && depth == 0 { break }
+                if byte == 40 { depth += 1 }
+                if byte == 41 { depth -= 1 }
+                end += 1
+            }
+            let ty = lil_type_key(lil_slice(tag, split + 1, end))
+            let metric = try lil_layout(m, ty, 0)
+            if name != "_" {
+                let pointer = lil_value(b, "ptr:" + ty, "getelementptr i8, ptr " + payload.ir +
+                                        ", " + lil_word_type(m) + " " + i64_text(offset))
+                try lil_bind(b, name, ty, try lil_load(b, LilPlace { ty: ty, ptr: pointer.ir, alignment: 1 }))
+            }
+            offset += lil_aligned(lil_max(8, metric.size), 8)
+            start = end + 1
+        }
+    }
+    return Ok(void)
+}
+
+fn lil_match_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
+    let m = b.module
+    let ty = try lil_type_arg(m, at, 0)
+    let value = try lil_operand(b, at, 1)
+    if lil_dead(b) { return Ok(lil_void()) }
+    let join = lil_label(b)
+    let slot = if ty == "void" { LilPlace { ty: "", ptr: "", alignment: 1 } } else { try lil_alloca(b, ty) }
+    let mut cursor = try lil_required(m, at, 2)
+    let mut incoming = false
+    let mut default = false
+    while cursor < lil_next(m, at) {
+        let head = lil_head(m, cursor)
+        let next = lil_label(b)
+        default = head == "default"
+        let locals = b.locals.len()
+        let mut body = try lil_required(m, cursor, 0)
+        if !default {
+            if head != "arm" { return Err("expected match arm") }
+            let pattern = try lil_word(m, cursor, 0)
+            let match_label = lil_label(b)
+            try lil_branch(b, try lil_match_cond(b, value, pattern), match_label, next)
+            lil_block(b, match_label)
+            try lil_pattern_bind(b, value, pattern)
+            body = try lil_required(m, cursor, 1)
+        }
+        let result = try lil_branch_body(b, body, ty)
+        lil_trim_locals(b, locals)
+        if !lil_dead(b) {
+            if ty != "void" { try lil_store(b, slot, result) }
+            lil_jump(b, join)
+            incoming = true
+        }
+        cursor = lil_next(m, cursor)
+        if default { break }
+        lil_block(b, next)
+    }
+    if !default {
+        if ty == "void" { lil_jump(b, join); incoming = true }
+        else { lil_terminate(b, "unreachable") }
+    }
+    if !incoming { return Ok(lil_void()) }
+    lil_block(b, join)
+    return if ty == "void" { Ok(lil_void()) } else { lil_load(b, slot) }
+}
+
+fn lil_match_statement(b: LilBody, at: i64, stop: i64) -> Result[i64, String] {
+    let m = b.module
+    let value = try lil_operand(b, at, 0)
+    let end = try lil_seek(m, lil_next(m, at), stop, "ENDMATCH", false)
+    let join = lil_label(b)
+    let mut incoming = false
+    let mut default = false
+    let mut arm = lil_next(m, at)
+    while arm < end && !lil_dead(b) {
+        let head = lil_head(m, arm)
+        default = head == "DEFAULT"
+        if !default && head != "ARM" { return Err("expected ARM or DEFAULT") }
+        let mut body_end = lil_next(m, arm)
+        while body_end < end {
+            let key = lil_head(m, body_end)
+            if key == "ARM" || key == "DEFAULT" { break }
+            let closing = lil_closing(key)
+            if closing != "" { body_end = try lil_seek(m, lil_next(m, body_end), end, closing, false) }
+            body_end = lil_next(m, body_end)
+        }
+        let locals = b.locals.len()
+        let next = lil_label(b)
+        if !default {
+            let pattern = try lil_word(m, arm, 0)
+            let match_label = lil_label(b)
+            try lil_branch(b, try lil_match_cond(b, value, pattern), match_label, next)
+            lil_block(b, match_label)
+            try lil_pattern_bind(b, value, pattern)
+        }
+        try lil_scoped(b, lil_next(m, arm), body_end)
+        lil_trim_locals(b, locals)
+        if !lil_dead(b) { lil_jump(b, join); incoming = true }
+        arm = body_end
+        if default { break }
+        lil_block(b, next)
+    }
+    if !default && !lil_dead(b) { lil_jump(b, join); incoming = true }
+    if incoming { lil_block(b, join) }
+    return Ok(lil_next(m, end))
+}
+
+fn lil_spawn(b: LilBody, at: i64, scoped: bool) -> Result[LilValue, String] {
+    let m = b.module
+    let handle = try lil_operand(b, at, 0)
+    let name = try lil_word(m, at, 1)
+    let target = m.symbols.get(name) ?? { return Err("unknown spawn trampoline " + name) }
+    let environment = try lil_cast(b, try lil_operand(b, at, 2), "ptr:void")
+    if lil_dead(b) { return Ok(lil_void()) }
+    let trampoline = "@.lil.spawn." + i64_text(lil_fresh(m))
+    let params = if scoped { "ptr %cancel, ptr %env, ptr %out" } else { "ptr %env" }
+    let ret = if scoped { "i32" } else { "void" }
+    lil_line(m.functions, "define internal " + ret + " " + trampoline + "(" + params + ") nounwind {")
+    lil_line(m.functions, "entry:")
+    lil_line(m.functions, "  %env.word = ptrtoint ptr %env to i64")
+    if scoped {
+        lil_line(m.functions, "  %cancel.word = ptrtoint ptr %cancel to i64")
+        lil_line(m.functions, "  %out.word = ptrtoint ptr %out to i64")
+        lil_line(m.functions, "  %status = call i32 " + lil_symbol(target.symbol) +
+                 "(i64 %cancel.word, i64 %env.word, i64 %out.word)")
+        lil_line(m.functions, "  ret i32 %status")
+    } else {
+        lil_line(m.functions, "  call void " + lil_symbol(target.symbol) + "(i64 %env.word)")
+        lil_line(m.functions, "  ret void")
+    }
+    lil_line(m.functions, "}\n")
+    if scoped {
+        let scope = try lil_cast(b, handle, "ptr:void")
+        try lil_declare(m, "keel_vscope_spawn", "i32", "ptr, ptr, ptr", "")
+        let status = lil_value(b, "u32", "call i32 @keel_vscope_spawn(ptr " + scope.ir + ", ptr " +
+                               trampoline + ", ptr " + environment.ir + ")")
+        return lil_cast(b, status, "i64")
+    }
+    try lil_declare(m, "keel_vthread_spawn_native", "i64", "i64, ptr, ptr", "")
+    return Ok(lil_value(b, "i64", "call i64 @keel_vthread_spawn_native(i64 " + handle.ir +
+                        ", ptr " + trampoline + ", ptr " + environment.ir + ")"))
+}
