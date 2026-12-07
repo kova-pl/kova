@@ -322,6 +322,9 @@ void keel_fs_mem_free(int64_t handle) {
 #if defined(_WIN32)
 typedef HANDLE osfs_handle_t;
 #define OSFS_BAD_HANDLE INVALID_HANDLE_VALUE
+/* A handle-relative rename reopens its destination directory for write access.
+ * Share writes with that open while keeping pinned directories non-deletable. */
+#define OSFS_SHARE_DIRECTORY (FILE_SHARE_READ | FILE_SHARE_WRITE)
 
 typedef NTSTATUS (NTAPI *osfs_nt_create_t)(PHANDLE, ACCESS_MASK, POBJECT_ATTRIBUTES,
     PIO_STATUS_BLOCK, PLARGE_INTEGER, ULONG, ULONG, ULONG, ULONG, PVOID, ULONG);
@@ -425,7 +428,7 @@ static keel_io_err_t osfs_configure_root(keel_osfs_root_t* root, const char* pat
         free(wide);
         return KEEL_IO_INVALID_PATH;
     }
-    root->handle = CreateFileW(wide, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ,
+    root->handle = CreateFileW(wide, FILE_TRAVERSE | FILE_READ_ATTRIBUTES, OSFS_SHARE_DIRECTORY,
                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS |
                               FILE_FLAG_OPEN_REPARSE_POINT, NULL);
     DWORD error = GetLastError();
@@ -499,9 +502,8 @@ static keel_io_err_t osfs_open_dir(keel_osfs_root_t* root, osfs_handle_t parent,
                                  const char* name, const char* relative, osfs_handle_t* out) {
     (void)relative;
     bool is_dir;
-    /* Keep each directory pinned with sharing that excludes deletion and
-     * opening it for writes while we use it for relative name resolution. */
-    keel_io_err_t result = osfs_nt_child(root, parent, name, FILE_TRAVERSE, FILE_SHARE_READ,
+    /* Keep each directory pinned while resolving relative names. */
+    keel_io_err_t result = osfs_nt_child(root, parent, name, FILE_TRAVERSE, OSFS_SHARE_DIRECTORY,
                                        OSFS_NT_OPEN, OSFS_NT_OPEN_REPARSE, out, &is_dir);
     if (result == KEEL_IO_OK && !is_dir) {
         osfs_close(*out);
@@ -513,7 +515,7 @@ static keel_io_err_t osfs_open_dir(keel_osfs_root_t* root, osfs_handle_t parent,
 static keel_io_err_t osfs_create_dir(keel_osfs_root_t* root, osfs_handle_t parent, const char* name) {
     osfs_handle_t child;
     bool is_dir;
-    keel_io_err_t result = osfs_nt_child(root, parent, name, FILE_TRAVERSE, FILE_SHARE_READ,
+    keel_io_err_t result = osfs_nt_child(root, parent, name, FILE_TRAVERSE, OSFS_SHARE_DIRECTORY,
                                        OSFS_NT_CREATE, OSFS_NT_DIRECTORY, &child, &is_dir);
     if (result == KEEL_IO_OK) osfs_close(child);
     return result;
