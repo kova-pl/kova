@@ -54,3 +54,33 @@ with `--max-lines 39591`.
 | `stage1/obs_client.keel` `obs_uds_identify` and `obs_uds_exchange`, plus `stage1/host_obs_cli.keel` `hoc_unix_exchange` | Move framing and the deadline loop onto `rt.io.reactor` and `rt.sys` after providing directory-relative connect and peer-identity primitives with the current Darwin and Linux behavior. Preserve the pinned directory, pre/post identity checks and cancellation cleanup. |
 | `stage1/host_obs_cli.keel` `hoc_connect` and `stage1/obs_mtls.keel` `obs_mtls_accept_fd` | Replace the one-worker C scope used for deadlines with `rt.io.reactor` and `rt.io.in_flight_op` as the socket backends gain equivalent cancellation and completion ownership. Keep the existing TLS authentication and deadline fixtures as gates. |
 | `stage1/state.keel`, `stage1/lexer.keel` and `stage1/parser.keel` callers of the `stage1/runtime_abi.keel` vector wrappers | Start with one bounded scratch table. Move its arena ownership through `rt.mem.arena` and its operations to `std.collections.Vec`. Check handle aliasing, cleanup and OOM behavior before applying the change to other tables. Removing the old C entry points requires a separate seed refresh. |
+
+## RT-7
+
+`python3 scripts/check_c_runtime_loc.py` reports the following physical line counts
+from the starting revision `1091cec1` and after the Stage-1 migration.
+
+| Runtime path or inventory | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| `src/runtime/rt_obs_stub.c` | 1,428 | 1,428 | 0 |
+| `include/keel/runtime/rt_obs_stub.h` | 456 | 456 | 0 |
+| All C sources | 32,959 | 32,959 | 0 |
+| Private headers and includes | 1,006 | 1,006 | 0 |
+| Public headers | 5,035 | 5,035 | 0 |
+| **Combined runtime** | **39,000** | **39,000** | **0** |
+
+- Stage-1 and the daemon use `rt.obs.wire` for the native stub's 32-byte
+  little-endian header, opcode and status validation, and IEEE CRC-32 with
+  bytes 28–31 treated as zero. The epoch-bearing `ObsWireHeader` retains its
+  own format. Lease admission and replay flags pass through the codec.
+- `rt.obs.event_ring` validates contiguous page progress against each worker's
+  next sequence, sampled head and cumulative drops. Stage-1 still decodes both
+  legacy and windowed replies, enforces per-page worker identity, and keeps
+  validated records when a later page fails.
+- `git grep -w` and `llvm-nm --undefined-only bootstrap/stage1_seed.bc` confirmed
+  the seed still imports `keel_obs_uds_identify` and `keel_obs_uds_exchange`.
+  The POSIX and Windows native transports and C tests still call
+  `keel_obs_wire_crc32`. `read_ring` still serves both native poll reply formats.
+  The daemon still imports the C audit and signal functions. The migrated code
+  was already Kova, and every candidate C framing and ring helper still has a
+  caller, so this step removes zero C runtime lines.
