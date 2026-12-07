@@ -207,6 +207,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(build["env"]["KEEL_CACHE_ACCEL"], "0")
                 if os_name == "linux":
                     self.assertIn("-DKEEL_NATIVE_SANITIZER_TESTS=ON", build["run"])
+                    self.assertIn("-DKEEL_LINUX_CI_TEST_SHARDS=ON", build["run"])
                 if os_name != "windows":
                     extra_steps = jobs[f"{name}-extras"]["steps"]
                     discovery = next(step for step in extra_steps if
@@ -252,8 +253,9 @@ class WorkflowCacheTests(unittest.TestCase):
                 build_id = f"{platform}-build"
                 build = jobs[build_id]
                 shards = jobs[f"{platform}-tests"]
+                count = 6 if platform == "linux-x64" else 3
                 self.assertEqual(shards["strategy"], {
-                    "fail-fast": False, "matrix": {"shard": [1, 2, 3]},
+                    "fail-fast": False, "matrix": {"shard": list(range(1, count + 1))},
                 })
                 consumers = [shards]
                 if platform != "windows-x64":
@@ -301,17 +303,33 @@ class WorkflowCacheTests(unittest.TestCase):
         job = workflow["jobs"]["linux-x64-tests"]
         step = next(step for step in job["steps"]
                     if step.get("name") == "Test the public Stage-1 compiler and native libraries")
-        names = [f"test_{index}" for index in range(8)]
-        names.insert(2, "keelc_cgu_codegen_tests")
+        names = [f"test_{index}" for index in range(12)]
+        golden = ["keelc_stage1_golden_sentinels_1", "keelc_stage1_golden_sentinels_2"]
+        names.extend([*golden, "keelc_cgu_codegen_tests"])
+        count = len(job["strategy"]["matrix"]["shard"])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             build = root / "build" / "linux-x64-release"
             build.mkdir(parents=True)
             ctest = Path(shutil.which("ctest")).as_posix()
             (build / "CTestTestfile.cmake").write_text(
-                "".join(f'add_test({name} "{ctest}" --version)\n' for name in names),
+                "".join(f'add_test({name} "{ctest}" --version)\n' for name in names)
+                + "".join(f"set_tests_properties({name} PROPERTIES COST 240 PROCESSORS 4)\n"
+                          for name in golden),
                 encoding="utf-8",
             )
+            # Run CTest's real inventory and selection, without launching test processes.
+            wrapper = root / "ctest"
+            wrapper.write_text(
+                '#!/bin/bash\n'
+                f'if [[ "$*" == *--show-only=json-v1* ]]; then exec "{ctest}" "$@"; fi\n'
+                f'exec "{ctest}" "$@" --show-only=json-v1\n',
+                encoding="utf-8",
+            )
+            wrapper.chmod(0o755)
+            (root / "scripts").mkdir()
+            shutil.copyfile(WORKFLOWS.parents[1] / "scripts/run_ctest_shard.py",
+                            root / "scripts/run_ctest_shard.py")
             (root / "CMakePresets.json").write_text(json.dumps({
                 "version": 4,
                 "configurePresets": [{
@@ -326,16 +344,16 @@ class WorkflowCacheTests(unittest.TestCase):
             for shard in job["strategy"]["matrix"]["shard"]:
                 with self.subTest(shard=shard):
                     result = subprocess.run(
-                        ["bash", "-e", "-c", 'ctest() { command ctest "$@" --show-only=json-v1; }\n'
-                         + step["run"]],
+                        ["bash", "-e", "-c", step["run"]],
                         cwd=root, env={**os.environ, "BUILD_DIR": "build/linux-x64-release",
-                                       "SHARD": str(shard)},
+                                       "SHARD": str(shard), "SHARD_COUNT": str(count),
+                                       "PATH": f"{root}{os.pathsep}{os.environ['PATH']}"},
                         text=True, capture_output=True, check=True,
                     )
                     selected = [test["name"] for test in json.loads(result.stdout)["tests"]]
                     self.assertTrue(selected)
-                    if shard == 1:
-                        self.assertEqual(selected, ["keelc_cgu_codegen_tests"])
+                    if shard <= len(golden):
+                        self.assertEqual(selected, [golden[shard - 1]])
                     executed.extend(selected)
             self.assertCountEqual(executed, names)
 

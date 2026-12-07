@@ -322,12 +322,24 @@ def positive_jobs(value):
     return jobs
 
 
+def shard_number(value):
+    index, separator, count = value.partition("/")
+    if not separator or not index.isdecimal() or not count.isdecimal():
+        raise argparse.ArgumentTypeError("shard must be an index/count pair")
+    index, count = int(index), int(count)
+    if not 1 <= index <= count <= SENTINEL_COUNT:
+        raise argparse.ArgumentTypeError("shard index/count is out of range")
+    return index, count
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("keelc", type=Path, help="public Stage-1 compiler")
     parser.add_argument("--jobs", type=positive_jobs,
                         default=os.environ.get("KEEL_SENTINEL_JOBS", str(min(4, os.cpu_count() or 1))),
                         help="subprocess workers (defaults to KEEL_SENTINEL_JOBS or up to 4 CPUs)")
+    parser.add_argument("--shard", type=shard_number, default=(1, 1),
+                        help="run this one-based index/count slice of the golden cases")
     args = parser.parse_args()
     compiler = args.keelc.resolve()
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
@@ -341,7 +353,8 @@ def main():
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(f"invalid golden manifest: {error}")
 
-    cases = sorted(manifest["cases"], key=invocation_key)
+    index, count = args.shard
+    cases = sorted(manifest["cases"], key=invocation_key)[index - 1::count]
     passed = 0
     with TemporaryDirectory(prefix="keel-stage1-golden-") as temporary:
         temporary = Path(temporary).resolve()
@@ -386,8 +399,8 @@ def main():
                     print(f"FAIL {label}", *failures, sep="\n  ", file=sys.stderr)
                 else:
                     passed += 1
-    print(f"{passed}/{SENTINEL_COUNT} Stage-1 golden sentinels passed", flush=True)
-    return int(passed != SENTINEL_COUNT)
+    print(f"{passed}/{len(cases)} Stage-1 golden sentinels passed", flush=True)
+    return int(passed != len(cases))
 
 
 if __name__ == "__main__":

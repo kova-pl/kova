@@ -67,6 +67,7 @@ option(KEEL_BOOTSTRAP_FROM_SEED
     "Bootstrap Stage-1 from bootstrap/stage1_seed.bc via the LLVM bridge"
     ON)
 option(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST "Run the full cold-seed bootstrap dependency test" OFF)
+option(KEEL_LINUX_CI_TEST_SHARDS "Split the golden tests and apply Linux CI scheduling costs" OFF)
 option(KEEL_LLVM_RELEASE
     "Require static LLVM and LLD with only the host and WebAssembly target families for Release builds"
     OFF)
@@ -1327,10 +1328,20 @@ add_custom_target(keelc_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe
 add_test(NAME keelc_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
             "${_keel_public_exe}" "${_keel_stage1_test_exe}")
-add_test(NAME keelc_stage1_golden_sentinels
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_golden_sentinels.py"
-            "${_keel_public_exe}")
-set_tests_properties(keelc_stage1_golden_sentinels PROPERTIES TIMEOUT 600)
+if(KEEL_LINUX_CI_TEST_SHARDS)
+    foreach(shard RANGE 1 2)
+        add_test(NAME keelc_stage1_golden_sentinels_${shard}
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_golden_sentinels.py"
+                    "${_keel_public_exe}" --shard "${shard}/2" --jobs 4)
+        set_tests_properties(keelc_stage1_golden_sentinels_${shard}
+            PROPERTIES TIMEOUT 600 COST 240 PROCESSORS 4)
+    endforeach()
+else()
+    add_test(NAME keelc_stage1_golden_sentinels
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_golden_sentinels.py"
+                "${_keel_public_exe}")
+    set_tests_properties(keelc_stage1_golden_sentinels PROPERTIES TIMEOUT 600)
+endif()
 
 add_test(NAME keelc_stage1_kir_post_emit_verify_test COMMAND "${_keel_stage1_test_exe}" kir-post-emit)
 add_test(NAME keelc_stage1_diag_type_name_stdin_test
@@ -2165,6 +2176,30 @@ add_test(NAME keelc_stackless_coro_tests
                  "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/coro_stackless_demo.keel"
          WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/stackless-coro-tests")
 set_tests_properties(keelc_stackless_coro_tests PROPERTIES TIMEOUT 180)
+
+if(KEEL_LINUX_CI_TEST_SHARDS)
+    # Wall times rounded from CI run 47804971234. CTest starts heavier tests first.
+    set_tests_properties(keelc_ephemeral_probe_tests PROPERTIES COST 270)
+    set_tests_properties(keelc_lint_check_tests PROPERTIES COST 230)
+    set_tests_properties(keelc_global_cache_tests PROPERTIES COST 195)
+    if(TEST keelc_build_system_native)
+        set_tests_properties(keelc_build_system_native PROPERTIES COST 130)
+    endif()
+    set_tests_properties(keelc_bootstrap_dependencies keelc_build_system_tests PROPERTIES COST 95)
+    set_tests_properties(keelc_tooling_ffi_tests PROPERTIES COST 70)
+    set_tests_properties(keelc_doc_tool_tests keelc_native_runtime_search PROPERTIES COST 55)
+    if(TEST keelc_wasm_layered_node_tests)
+        set_tests_properties(keelc_wasm_layered_node_tests PROPERTIES COST 70)
+    endif()
+    if(TEST keelc_wasm_stdlib_tier2)
+        set_tests_properties(keelc_wasm_stdlib_tier2 PROPERTIES COST 55)
+    endif()
+    set_tests_properties(keelc_emit_analysis_tests keelc_live_compiler_opts keelc_obs_manifest_gov_tests PROPERTIES COST 40)
+    set_tests_properties(keelc_pipeline_tests keelc_stackless_coro_tests PROPERTIES COST 35)
+    set_tests_properties(keelc_debug_decode_tests keelc_relocated_crypto_tests keelc_llvm_perf_tests PROPERTIES COST 30)
+    # This suite needs all four runner CPUs to stay inside its timeout.
+    set_tests_properties(keelc_cgu_codegen_tests PROPERTIES COST 25 PROCESSORS 4)
+endif()
 
 if(UNIX)
     # Keep generated test sources and their relative imports in the build tree.

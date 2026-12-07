@@ -249,6 +249,7 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
             -DKEEL_NATIVE_SANITIZER_TESTS=ON \
+            -DKEEL_LINUX_CI_TEST_SHARDS=ON \
             -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
             -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
           cmake --build --preset linux-x64-release
@@ -519,14 +520,14 @@ jobs:
     needs: linux-x64-build
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    strategy: &test-shards
+    strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3]
+        shard: [1, 2, 3, 4, 5, 6]
     env:
       BUILD_DIR: build/linux-x64-release
       BUILD_JOB: linux-x64-build
-      CAS_SHARD_PREFIX: kova-cas-tests-v1-linux-x64-${{ matrix.shard }}-
+      CAS_SHARD_PREFIX: kova-cas-tests-v2-linux-x64-${{ matrix.shard }}-
       CAS_MAX_MB: '192'
       CC: /usr/lib/llvm-23/bin/clang-23
       CXX: /usr/bin/clang++-23
@@ -579,19 +580,13 @@ jobs:
             ${{ needs[env.BUILD_JOB].outputs.cas-key }}
             ${{ needs[env.BUILD_JOB].outputs.cas-prefix }}
 
-      - &run-shard
-        name: Test the public Stage-1 compiler and native libraries
+      - name: Test the public Stage-1 compiler and native libraries
         env:
           SHARD: ${{ matrix.shard }}
+          SHARD_COUNT: ${{ strategy.job-total }}
         run: |
-          # The CGU suite needs a dedicated runner to avoid the 300-second timeout.
-          cgu='^keelc_cgu_codegen_tests$'
-          preset="${BUILD_DIR##*/}"
-          if [[ "$SHARD" == 1 ]]; then
-            ctest --preset "$preset" -R "$cgu"
-          else
-            ctest --preset "$preset" -E "$cgu" -I "$((SHARD - 1)),,2"
-          fi
+          python3 scripts/run_ctest_shard.py --preset "${BUILD_DIR##*/}" \
+            --shard "$SHARD" --count "$SHARD_COUNT" --jobs 4
 
       - *prune-cas
       - &save-test-cas
@@ -680,12 +675,16 @@ jobs:
             fi
           done
 
+  # Keep the same sharding on macOS and Windows, where the golden suite fits.
   macos-arm64-tests:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     needs: macos-arm64-build
     runs-on: macos-15
     timeout-minutes: 120
-    strategy: *test-shards
+    strategy: &test-shards
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
     env:
       BUILD_DIR: build/macos-arm64-release
       BUILD_JOB: macos-arm64-build
@@ -702,7 +701,20 @@ jobs:
       - *unpack-tests
       - *configure-test-cas
       - *restore-test-cas
-      - *run-shard
+      - &run-shard
+        name: Test the public Stage-1 compiler and native libraries
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # The CGU suite needs a dedicated runner to avoid the 300-second timeout.
+          cgu='^keelc_cgu_codegen_tests$'
+          preset="${BUILD_DIR##*/}"
+          if [[ "$SHARD" == 1 ]]; then
+            ctest --preset "$preset" -R "$cgu"
+          else
+            ctest --preset "$preset" -E "$cgu" -I "$((SHARD - 1)),,2"
+          fi
+
       - *prune-cas
       - *save-test-cas
 
