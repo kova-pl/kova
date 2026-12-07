@@ -413,13 +413,20 @@ class GlobalCacheCase(unittest.TestCase):
         self.assertEqual(second["cgu_hits"], second["cgu_total"], second)
 
     def test_optimization_bypasses_o0_manifest(self) -> None:
-        # source:115-117: -O2 does not consume the O0 module manifest.
+        # Release and debug must use different CGU objects and manifests.
         self.assert_cache_root()
         worktree = self.make_worktree("worktree-opt")
-        _, cold, _ = self.build(worktree, expect_cold=True)
+        self.build(worktree, expect_cold=True)
         binary, optimized, _ = self.build(worktree, "program-opt", "--opt=2")
-        self.assertEqual(optimized["cgu_total"], 0, optimized)
         self.assertEqual(self.run_binary(binary), (41, ""))
+        self.assertEqual(optimized["cgu_hits"], 0, optimized)
+        if os.name == "nt":
+            self.assertEqual(optimized["cgu_total"], 0, optimized)
+        else:
+            self.assertGreaterEqual(optimized["cgu_total"], 2, optimized)
+            self.assertEqual(optimized["cgu_misses"], optimized["cgu_total"], optimized)
+            _, warm, _ = self.build(worktree, "program-opt", "--opt=2", expect_cold=False)
+            self.assertEqual(warm["cgu_hits"], optimized["cgu_total"], warm)
 
     def test_missing_cgu_object_rebuilds_one_and_then_repairs(self) -> None:
         # source:119-125: removing an object yields one miss; the next build

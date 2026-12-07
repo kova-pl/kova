@@ -82,6 +82,7 @@ pub struct LkpFunc {
     pub source: String = "",
     pub location: LkpLocation = LkpLocation {},
     pub source_file: String = "",
+    pub cgu_source: String = "",
     pub locations: Vec[LkpLocation],
     pub inline_mode: String = "",
     pub temperature: String = "",
@@ -178,6 +179,7 @@ struct LkpParser {
     cleanup_compat: Vec[bool],
     lines: Vec[LkpLine],
     comments: Vec[LkpLocation],
+    cgu_sources: HashMap[i64, String],
     source_cursor: Vec[i64],
     binding_counter: Vec[i64],
     assignments: Vec[String],
@@ -625,7 +627,7 @@ fn lkp_new_parser(module: LkpModule, legacy: bool, lines: Vec[LkpLine]) -> LkpPa
         primitives: HashMap[String, i64].new(), semantic_count: Vec[i64].new(),
         traits: HashMap[String, i64].new(), functions: HashMap[String, i64].new(),
         runtime: HashMap[String, LkpSignature].new(), aliases: HashMap[String, u64].new(),
-        contexts: HashMap[u64, i64].new(), comments: Vec[LkpLocation].new(),
+        contexts: HashMap[u64, i64].new(), comments: Vec[LkpLocation].new(), cgu_sources: HashMap[i64, String].new(),
         source_cursor: Vec[i64].new(), binding_counter: Vec[i64].new(), cleanup_compat: Vec[bool].new(),
         assignments: Vec[String].new(),
     }
@@ -673,6 +675,7 @@ fn lkp_free_parser(p: LkpParser) {
     contexts.destroy()
     cleanup_compat.destroy()
     comments.destroy()
+    p.cgu_sources.destroy()
     source_cursor.destroy()
     binding_counter.destroy()
     assignments.destroy()
@@ -757,7 +760,9 @@ fn lkp_global(p: LkpParser, item: LkpGlobal) {
 
 fn lkp_record_comment(p: LkpParser, c: LkpCursor) -> Result[void, String] {
     let tag = try lkp_word(c, "")
-    if tag == "@file" {
+    if tag == "cgu-source" {
+        let _old = p.cgu_sources.insert(c.line.number - 1, try lkp_word(c, ""))
+    } else if tag == "@file" {
         let id = try lkp_comment_number(c)
         let path = try lkp_quoted(c, true)
         let _old = p.module.files.insert(id, path)
@@ -1338,6 +1343,7 @@ fn lkp_record_function(p: LkpParser, range: LkpBodyRange) {
     let mut f = p.module.functions.index_get(range.function_id)
     let first = lkp_line(p, range.first).number
     let last = lkp_line(p, range.last).number
+    f.cgu_source = p.cgu_sources.get(first) ?? ""
     let mut i = range.first
     while i <= range.last {
         if i != range.first { unsafe { keel_buf_push_byte(buffer, 10) } }
@@ -3311,7 +3317,7 @@ fn lkp_source_file_key(file: String) -> String {
     return byte_slice(file, parent + 1, parent_end) + "/" + byte_slice(file, slash + 1, end)
 }
 
-fn lkp_hash_shard(text: String) -> u64 {
+pub fn lkp_hash_shard(text: String) -> u64 {
     let mut hash: u64 = 14695981039346656037
     let mut i = 0
     while i < byte_len(text) {
@@ -3320,6 +3326,11 @@ fn lkp_hash_shard(text: String) -> u64 {
         i += 1
     }
     return hash
+}
+
+fn lkp_cgu_source(f: LkpFunc, release: bool) -> String {
+    if release && f.cgu_source != "" { return f.cgu_source }
+    return lkp_source_file_key(f.source_file)
 }
 
 fn lkp_normalize(text: String, buffer: i64) {
@@ -3444,7 +3455,8 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         let name = f.signature.name
         if !f.is_extern {
             defined += 1
-            if name != "main" && f.source_file != "" { let _added = files.insert(lkp_source_file_key(f.source_file)) }
+            let source = lkp_cgu_source(f, options.release_nonlto)
+            if name != "main" && source != "" { let _added = files.insert(source) }
         }
         if options.release_nonlto {
             // Preserve KIR order and declaration details that can affect
@@ -3471,11 +3483,13 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         else if f.is_extern { assigned.push(-1) }
         else {
             let mut seed = name
-            if f.source_file != "" {
-                let file = lkp_source_file_key(f.source_file)
-                seed = if affinity { "file:" + file } else { file + "::" + name }
+            let source = lkp_cgu_source(f, options.release_nonlto)
+            if source != "" {
+                seed = if affinity { "file:" + source } else { source + "::" + name }
             }
-            assigned.push(builtin.bitcast[i64](lkp_hash_shard(seed) % builtin.bitcast[u64](count)))
+            let hash = lkp_hash_shard(seed)
+            let bucket = if options.release_nonlto { hash ^ (hash >> 32) } else { hash }
+            assigned.push(builtin.bitcast[i64](bucket % builtin.bitcast[u64](count)))
         }
         i += 1
     }

@@ -60,6 +60,7 @@ class LiveReleaseCguCache(unittest.TestCase):
                 incremental = build()
                 self.assertEqual(incremental["cgu_hits"], 3, incremental)
                 self.assertEqual(incremental["cgu_misses"], 1, incremental)
+                self.assertEqual(incremental["frontend_patch_hits"], 1, incremental)
                 self.assertEqual(subprocess.check_output([output], text=True).strip(), "122")
                 expected = output.read_bytes()
                 output.unlink()
