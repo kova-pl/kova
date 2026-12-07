@@ -1,5 +1,6 @@
 """Exercise dev-cache behavior through the public compiler commands."""
 
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -36,6 +37,15 @@ class LiveDevCache(unittest.TestCase):
                              KOVA_DEV_CACHE_MAX_BYTES="1")
         self.assertIn("below 64 MiB", result.stderr)
         self.invoke("build", self.source.name, "--compiler-dev=on", "--dev-cache-max-bytes=67108864")
+
+    def test_compile_baseline_reports_measured_wall_time(self):
+        result = self.invoke("build", self.source.name, "--timings", "--json")
+        timing = json.loads(result.stdout.splitlines()[-1])
+        self.assertEqual(timing["baseline"], {
+            "schema_version": 1, "trajectory": "compile", "reason": "NOT_RECORDED",
+            "wall_ns": timing["total_wall_us"] * 1000,
+        })
+        self.assertTrue(timing["spans"])
 
 
 if __name__ == "__main__":
