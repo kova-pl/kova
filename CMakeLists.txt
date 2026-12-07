@@ -1127,7 +1127,8 @@ foreach(_kernel IN ITEMS
     cgu_partition
     link_action_input
     remote_cost_selector_kernel
-    bundle_range_index)
+    bundle_range_index
+    trust_domain_kernel)
     add_test(NAME keelc_${_kernel} COMMAND "${_keel_public_exe}" test
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/dev_cache/test_${_kernel}.keel")
     set_tests_properties(keelc_${_kernel} PROPERTIES TIMEOUT 120
