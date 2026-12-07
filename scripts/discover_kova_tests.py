@@ -23,6 +23,9 @@ DEFAULT_SUITES = (
     "tests/std_units",
     "tests/dev_cache",
     "tests/compiler_opt",
+    "tests/rfc0018",
+    "tests/workspace",
+    "tests/mcp",
 )
 TEST_ATTRIBUTE = re.compile(r"(?m)^[ \t]*@test\b")
 SINGLE_TEST_ATTRIBUTE = re.compile(r"[ \t]*@test(?:[ \t]*\(.*\)|[ \t]*)")
@@ -117,6 +120,7 @@ def run_suite(
         result = subprocess.run(
             command,
             cwd=root,
+            env={**os.environ, "KEELC": str(compiler)},
             text=True,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -324,7 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--suite", dest="suites", action="append",
-        help="test suite directory; may be repeated (defaults to the five pure-Kova roots)",
+        help="test suite directory; may be repeated to override the default roots",
     )
     parser.add_argument("--list", action="store_true", help="list discovered suites")
     parser.add_argument("--compiler", help="kova/keelc executable")

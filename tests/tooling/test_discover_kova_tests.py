@@ -45,8 +45,10 @@ class Fixture(unittest.TestCase):
 
     def fake_compiler(self, *, fail: set[str] | None = None, delay: float = 0.0) -> Path:
         compiler = self.write("build/kova", f"""#!{sys.executable}
-import pathlib, sys, time
+import os, pathlib, sys, time
 time.sleep({delay!r})
+if os.environ.get("KEELC") != sys.argv[0]:
+    sys.exit("nested tests must use the selected compiler")
 suite = sys.argv[2]
 failed = {sorted(fail or [])!r}
 if suite in failed:

@@ -140,7 +140,8 @@ Changing only `src/runtime/` must not rebuild Stage 1 or the bridge.
 `scripts/discover_kova_tests.py` supplements hand-maintained `add_test()`
 entries for pure-Kova suites. It discovers `.keel` files that contain a `@test`
 declaration under `tests/conformance`, `tests/std_compress`,
-`tests/std_units`, `tests/dev_cache` and `tests/compiler_opt` by default.
+`tests/std_units`, `tests/dev_cache`, `tests/compiler_opt`, `tests/rfc0018`,
+`tests/workspace` and `tests/mcp` by default.
 Optional directories such as `tests/compiler_opt` are skipped when absent.
 
 Commands:
@@ -155,7 +156,8 @@ python3 scripts/discover_kova_tests.py --filter 'tests/std_*/*.keel' --json
 `--check` validates suite metadata without launching a compiler. Normal runs
 invoke `kova test` or `keelc test` per suite, run up to `--parallel` suites at
 once, preserve deterministic report order, and print a clean pass/fail and
-timing summary. `--json` is suitable for CI artifact collection.
+timing summary. Nested tests can use `KEELC` to invoke the selected compiler.
+`--json` is suitable for CI artifact collection.
 
 ## Disjoint implementation
 
