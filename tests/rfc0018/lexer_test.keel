@@ -1,0 +1,101 @@
+package main
+
+import std.text.{ByteScanner, LexErr, LexRule, LexSpan, MatchPolicy, compile_lexer}
+
+const FIRST_MATCH = comptime compile_lexer[[2]LexRule](
+    MatchPolicy.First,
+    [
+        LexRule { pattern: "id", tag: 10 },
+        LexRule { pattern: "id[0-9]+", tag: 11 },
+    ],
+)
+
+const LONGEST_MATCH = comptime compile_lexer[[2]LexRule](
+    MatchPolicy.Longest,
+    [
+        LexRule { pattern: "id", tag: 10 },
+        LexRule { pattern: "[a-z0-9]+", tag: 11 },
+    ],
+)
+
+const NESTED_REPETITION = comptime match compile_lexer[[1]LexRule](
+    MatchPolicy.Longest, [LexRule { pattern: "(a+)+", tag: 1 }],
+) {
+    Err(message) => message,
+    Ok(_) => "",
+}
+
+const NULLABLE_RULE = comptime match compile_lexer[[1]LexRule](
+    MatchPolicy.Longest, [LexRule { pattern: "a?", tag: 1 }],
+) {
+    Err(message) => message,
+    Ok(_) => "",
+}
+
+const POSITION_BUDGET = comptime match compile_lexer[[1]LexRule](
+    MatchPolicy.Longest,
+    [LexRule { pattern: "123456789012345678901234567890123456789012345678901234567890123", tag: 1 }],
+) {
+    Err(message) => message,
+    Ok(_) => "",
+}
+
+@test("first accept, maximal munch, priority ties and failed-token cursor")
+fn lexer_match_policies() -> void {
+    let raw: [5]u8 = [105, 100, 57, 57, 33]
+    let mut first = ByteScanner { input: raw[0..4], cursor: 0 }
+    match FIRST_MATCH.next(mut first) {
+        Ok(Some(span)) => {
+            assert_eq(span.tag as i64, 10)
+            assert_eq(span.start as i64, 0)
+            assert_eq(span.end as i64, 2)
+        },
+        _ => assert(false),
+    }
+    assert_eq(first.remaining().len, 2)
+
+    let mut keyword = ByteScanner { input: raw[0..2], cursor: 0 }
+    match LONGEST_MATCH.next(mut keyword) {
+        Ok(Some(span)) => assert_eq(span.tag as i64, 10),
+        _ => assert(false),
+    }
+    assert(keyword.is_eof())
+    match LONGEST_MATCH.next(mut keyword) {
+        Ok(None) => {},
+        _ => assert(false),
+    }
+
+    let mut identifier = ByteScanner { input: raw[0..5], cursor: 0 }
+    match LONGEST_MATCH.next(mut identifier) {
+        Ok(Some(span)) => {
+            assert_eq(span.tag as i64, 11)
+            assert_eq(span.end as i64, 4)
+            assert_eq(identifier.slice_span(span).len, 4)
+        },
+        _ => assert(false),
+    }
+    match LONGEST_MATCH.next(mut identifier) {
+        Err(LexErr.NoMatch) => assert_eq(identifier.cursor as i64, 4),
+        _ => assert(false),
+    }
+}
+
+@test("comptime lexer rejects nested repetition, nullable rules and oversized automata")
+fn lexer_rejects_invalid_rules() -> void {
+    assert(NESTED_REPETITION == "nested unbounded repetition over nullable/repeated sub-expression is rejected (ReDoS/DFA explosion guard)")
+    assert(NULLABLE_RULE == "lexer rule cannot match the empty string (zero-length token loop hazard)")
+    assert(POSITION_BUDGET == "compile_lexer exceeded maximum NFA position budget (62)")
+}
+
+@test("scanner parses the full unsigned 64-bit range and rejects overflow")
+fn lexer_span_numbers() -> void {
+    let raw: [21]u8 = [49, 56, 52, 52, 54, 55, 52, 52, 48, 55, 51, 55, 48, 57, 53, 53, 49, 54, 49, 53, 48]
+    let scanner = ByteScanner { input: raw[0..21], cursor: 0 }
+    match scanner.parse_u64_span(LexSpan { tag: 1, start: 0, end: 20 }) {
+        Some(value) => assert(value == 18446744073709551615),
+        None => assert(false),
+    }
+    assert(scanner.parse_u64_span(LexSpan { tag: 1, start: 0, end: 21 }).is_none())
+    assert(scanner.parse_u64_span(LexSpan { tag: 1, start: 2, end: 2 }).is_none())
+    assert(scanner.parse_u64_span(LexSpan { tag: 1, start: 0, end: 22 }).is_none())
+}
