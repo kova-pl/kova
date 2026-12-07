@@ -1,0 +1,736 @@
+package keelc_stage1
+
+import std.collections.{Vec, HashMap, HashSet}
+import std.bytes.{Bytes}
+import std.text.{byte_at, byte_len, byte_slice, starts_with, find_byte_offset, to_lower, contains}
+import std.fmt.{fmt_i64, fmt_u64}
+import std.crypto.{blake3_hex}
+import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str}
+import compile_baseline.r2_release_nonlto_cache.{r2_persistent_object_key}
+import compile_baseline.cgu_partition.{r20_assign_hash_bucket}
+import opt.target_layout.{layout_target, llvm_scalar_layout}
+import opt.coro_cgu_unlock.{CoroSpawnEdge, coro_body_affinity, coro_cgu_bucket}
+
+extern "C" fn keel_buf_take_text_value(h: i64) -> i64
+extern "C" fn keel_rt_host_strtod(text: String) -> f64
+extern "C" fn keel_rt_host_strtof(text: String) -> f32
+
+fn lkp_buffer_text(buffer: i64) -> String {
+    return unsafe { ptr_load[String](keel_buf_take_text_value(buffer), 0) }
+}
+
+const LKP_U64_MAX: u64 = 18446744073709551615
+const LKP_I64_MIN_MAGNITUDE: u64 = 9223372036854775808
+const LKP_I64_MAX_MAGNITUDE: u64 = 9223372036854775807
+const LKP_U32_LIMIT: u64 = 4294967296
+const LKP_U32_MAX: u64 = 4294967295
+const LKP_I32_MAX: u64 = 2147483647
+const LKP_ZERO: u64 = 0
+const LKP_ONE: u64 = 1
+// All pool references are zero-based. -1 represents an absent reference.
+// A module owns its vectors and maps. Strings use the caller's active memory
+// scope. Keep the module alive while lowering its shards.
+pub struct LkpLocation {
+    pub file_id: i64 = 0,
+    pub line: i64 = 0,
+    pub column: i64 = 0,
+    pub kir_line: i64 = 0,
+    pub is_pub: bool = false,
+}
+
+pub struct LkpField {
+    pub name: String,
+    pub type_id: i64,
+    pub alignment: i64 = 0,
+}
+
+pub struct LkpSignature {
+    pub name: String,
+    pub result: i64 = -1,
+    pub params: Vec[LkpField],
+    pub runtime: bool = false,
+}
+
+pub struct LkpType {
+    pub kind: String,
+    pub abi_slot: i64 = -1,
+    pub name: String = "",
+    pub first: i64 = -1,
+    pub second: i64 = -1,
+    pub fields: Vec[LkpField],
+    pub cases: Vec[LkpSignature],
+    pub members: Vec[i64],
+    pub repr: String = "",
+    pub tag_bits: i64 = 32,
+    pub alignment: i64 = 0,
+    pub array_length: Option[u64] = None,
+    pub array_element: i64 = -1,
+    pub package_fingerprint: String = "",
+}
+
+pub struct LkpGlobal {
+    pub kind: String,
+    pub name: String,
+    pub target: String = "",
+    pub text: String = "",
+    pub type_id: i64 = -1,
+    pub context_id: u64 = 0,
+    pub symbols: Vec[String],
+}
+
+pub struct LkpFunc {
+    pub signature: LkpSignature,
+    pub is_extern: bool,
+    pub body: i64 = -1,
+    instruction_start: i64 = 0,
+    instruction_end: i64 = 0,
+    pub source: String = "",
+    pub location: LkpLocation = LkpLocation {},
+    pub source_file: String = "",
+    pub cgu_source: String = "",
+    pub locations: Vec[LkpLocation],
+    pub inline_mode: String = "",
+    pub temperature: String = "",
+    pub suspension: String = "",
+    pub export_symbol: String = "",
+    pub borrow_mut_self: bool = false,
+    pub wasm_math_intrinsic: bool = false,
+}
+
+// A block evaluates its tail before running its fallthrough cleanups.
+pub struct LkpBlock {
+    pub instructions: Vec[i64],
+    pub tail: i64 = -1,
+    pub cleanups: Vec[i64],
+}
+
+pub struct LkpOperand {
+    // Word and string carry spellings or decoded bytes. Type and block
+    // operands point to their pools. Expr operands can reference compound
+    // forms such as match arms. Binding indices identify the binding type.
+    pub kind: String,
+    pub text: String = "",
+    pub index: i64 = -1,
+    pub integer_bits: Option[u64] = None,
+    pub float_value: Option[f64] = None,
+}
+
+pub struct LkpInst {
+    pub opcode: String,
+    pub operands: Vec[LkpOperand],
+    pub type_id: i64 = -1,
+    pub location: LkpLocation,
+    // Deferred nodes refer to the lexical body and resolved binding names.
+    // Evaluate the transfer value before running these cleanups in order.
+    pub cleanups: Vec[i64],
+    pub pattern: Option[LkpPattern] = None,
+}
+
+pub struct LkpModule {
+    pub version: i64,
+    pub package_name: String,
+    pub global_text: String,
+    pub types: Vec[LkpType],
+    pub functions: Vec[LkpFunc],
+    pub blocks: Vec[LkpBlock],
+    pub instructions: Vec[LkpInst],
+    pub globals: Vec[LkpGlobal],
+    pub files: HashMap[i64, String],
+    pub cleanup_push_compat: bool = false,
+}
+
+pub type LkpParseResult = Result[LkpModule, String]
+
+pub struct LkpShardSymbol {
+    pub function_id: i64,
+    pub declaration: bool,
+    pub from_metadata: bool,
+    pub symbol: String,
+    pub export_symbol: String,
+    pub visibility: String,
+}
+
+pub struct LkpShard {
+    pub index: i64,
+    pub count: i64,
+    pub key_source: String,
+    pub key: String,
+    pub symbols: Vec[LkpShardSymbol],
+    pub defines_vtables: bool,
+    pub lower_coroutines: bool = false,
+}
+
+struct LkpLine {
+    text: String,
+    number: i64,
+}
+
+struct LkpCursor {
+    line: LkpLine,
+    position: Vec[i64],
+}
+
+struct LkpParser {
+    module: LkpModule,
+    legacy: bool,
+    named: HashMap[String, i64],
+    primitives: HashMap[String, i64],
+    semantic_count: Vec[i64],
+    derived: HashMap[String, i64],
+    traits: HashMap[String, i64],
+    functions: HashMap[String, i64],
+    runtime: HashMap[String, LkpSignature],
+    aliases: HashMap[String, u64],
+    contexts: HashMap[u64, i64],
+    cleanup_compat: Vec[bool],
+    lines: Vec[LkpLine],
+    comments: Vec[LkpLocation],
+    cgu_sources: HashMap[i64, String],
+    source_cursor: Vec[i64],
+    binding_counter: Vec[i64],
+    assignments: Vec[String],
+}
+
+struct LkpBodyRange {
+    function_id: i64,
+    first: i64,
+    last: i64,
+}
+
+struct LkpBinding {
+    source_name: String,
+    name: String,
+    type_id: i64,
+}
+
+struct LkpScope {
+    bindings: Vec[LkpBinding],
+    cleanups: Vec[i64],
+    loop_base: i64 = -1,
+    in_defer: bool = false,
+    function_id: i64,
+    facts: Option[LkpMatchFacts] = None,
+}
+
+struct LkpMatchFacts {
+    variable: String,
+    required: Option[LkpPattern] = None,
+    excluded: Vec[LkpPattern],
+}
+
+fn lkp_new_module() -> LkpModule {
+    return LkpModule {
+        version: 2, package_name: "stage1_kir", global_text: "",
+        types: Vec[LkpType].new(), functions: Vec[LkpFunc].new(),
+        blocks: Vec[LkpBlock].new(), instructions: Vec[LkpInst].new(),
+        globals: Vec[LkpGlobal].new(), files: HashMap[i64, String].new(),
+    }
+}
+
+pub fn lkp_free_module(module: LkpModule) {
+    let mut i = 0
+    while i < module.types.len() {
+        let ty = module.types.index_get(i)
+        let mut j = 0
+        while j < ty.cases.len() {
+            ty.cases.index_get(j).params.destroy()
+            j += 1
+        }
+        let fields = ty.fields
+        let cases = ty.cases
+        let members = ty.members
+        fields.destroy()
+        cases.destroy()
+        members.destroy()
+        i += 1
+    }
+    i = 0
+    while i < module.functions.len() {
+        let f = module.functions.index_get(i)
+        let params = f.signature.params
+        let locations = f.locations
+        params.destroy()
+        locations.destroy()
+        i += 1
+    }
+    i = 0
+    while i < module.blocks.len() {
+        module.blocks.index_get(i).instructions.destroy()
+        module.blocks.index_get(i).cleanups.destroy()
+        i += 1
+    }
+    i = 0
+    while i < module.instructions.len() {
+        let node = module.instructions.index_get(i)
+        let operands = node.operands
+        let cleanups = node.cleanups
+        operands.destroy()
+        cleanups.destroy()
+        i += 1
+    }
+    i = 0
+    while i < module.globals.len() {
+        module.globals.index_get(i).symbols.destroy()
+        i += 1
+    }
+    let types = module.types
+    let functions = module.functions
+    let blocks = module.blocks
+    let instructions = module.instructions
+    let globals = module.globals
+    let files = module.files
+    types.destroy()
+    functions.destroy()
+    blocks.destroy()
+    instructions.destroy()
+    globals.destroy()
+    files.destroy()
+}
+
+pub fn lkp_parse_error(result: LkpParseResult) -> String {
+    return match result { Ok(_) => "", Err(message) => message, }
+}
+
+fn lkp_error(c: LkpCursor, message: String) -> String {
+    return "line " + fmt_i64(c.line.number) + ": " + message
+}
+
+fn lkp_space(b: i64) -> bool { return b == 32 || b == 9 || b == 13 }
+
+fn lkp_has_id(ids: Vec[i64], value: i64) -> bool {
+    let mut i = 0
+    while i < ids.len() {
+        if ids.index_get(i) == value { return true }
+        i += 1
+    }
+    return false
+}
+
+fn lkp_integer(kind: String) -> bool {
+    return kind == "i8" || kind == "i16" || kind == "i32" || kind == "i64" || kind == "i128" ||
+        kind == "u8" || kind == "u16" || kind == "u32" || kind == "u64" || kind == "u128" ||
+        kind == "isize" || kind == "usize"
+}
+
+fn lkp_numeric(kind: String) -> bool { return lkp_integer(kind) || kind == "f32" || kind == "f64" }
+
+fn lkp_type_name(module: LkpModule, id: i64) -> String {
+    return lkp_display_type(module, id, false)
+}
+
+pub fn lkp_display_type(module: LkpModule, id: i64, materialized: bool) -> String {
+    let ty = module.types.index_get(id)
+    if ty.kind == "mem" { return "ArenaMgr" }
+    if ty.kind == "dyn" { return "dyn " + ty.name }
+    if ty.kind == "ptr" { return "*" + lkp_display_type(module, ty.first, materialized) }
+    if ty.kind == "ptr_mut" { return "*mut " + lkp_display_type(module, ty.first, materialized) }
+    if ty.kind == "slice" { return "[]" + lkp_display_type(module, ty.first, materialized) }
+    if ty.kind == "slice_mut" { return "[]mut " + lkp_display_type(module, ty.first, materialized) }
+    if ty.kind == "ref" { return "ref " + lkp_display_type(module, ty.first, materialized) }
+    if ty.kind == "opt" { return "Option[" + lkp_display_type(module, ty.first, materialized) + "]" }
+    if ty.kind == "res" { return "Result[" + lkp_display_type(module, ty.first, materialized) + ", " + lkp_display_type(module, ty.second, materialized) + "]" }
+    if ty.kind == "fnptr" || ty.kind == "errunion" {
+        let is_fn = ty.kind == "fnptr"
+        let mut name = if is_fn { "fn(" } else { "" }
+        let mut i = 0
+        while i < ty.members.len() {
+            if i != 0 { name = name + (if is_fn { ", " } else { " | " }) }
+            name = name + lkp_display_type(module, ty.members.index_get(i), materialized)
+            i += 1
+        }
+        if is_fn { name = name + ") -> " + lkp_display_type(module, ty.first, materialized) }
+        return name
+    }
+    if materialized && ty.fields.is_empty() {
+        match ty.array_length {
+            Some(n) => { return "[" + fmt_u64(n) + "]" + lkp_display_type(module, ty.array_element, materialized) },
+            None => {},
+        }
+    }
+    return ty.name
+}
+
+fn lkp_check_type(p: LkpParser, c: LkpCursor, expected: i64, actual: i64) -> Result[void, String] {
+    if !p.legacy && expected != actual {
+        return Err(lkp_error(c, "expected " + lkp_type_name(p.module, expected) + ", got " + lkp_type_name(p.module, actual)))
+    }
+    return Ok(void)
+}
+
+pub struct LkpPattern {
+    pub kind: String,
+    pub tag: i64 = 0,
+    pub member: i64 = -1,
+}
+
+pub struct LkpCguOptions {
+    pub shared_library: bool = false,
+    pub optimize: bool = false,
+    pub keep_object: bool = false,
+    pub stackless: bool = false,
+    pub fingerprint: String = "",
+    pub release_nonlto: bool = false,
+    pub balance_bodies: bool = false,
+    pub coro_groups: Option[Vec[i64]] = None,
+}
+
+pub fn lkp_coro_groups(module: LkpModule, legacy_spawn: bool) -> Option[Vec[i64]] {
+    if module.version != 2 { return None }
+    let symbols = Vec[u64].new()
+    let names = HashMap[String, i64].new()
+    let calls = Vec[Vec[i64]].new()
+    let roots = Vec[i64].new()
+    let spawns = Vec[CoroSpawnEdge].new()
+    defer {
+        for callees in calls { callees.destroy() }
+        calls.destroy()
+        symbols.destroy()
+        names.destroy()
+        roots.destroy()
+        spawns.destroy()
+    }
+    for i in 0..module.functions.len() {
+        let f = module.functions.index_get(i)
+        // Imported poll ABIs still require the legacy whole-module rewrite.
+        if f.suspension == "may_suspend" { return None }
+        let _name = names.insert(f.signature.name, i)
+        symbols.push(lkp_hash_shard(f.signature.name))
+        calls.push(Vec[i64].new())
+    }
+    for i in 0..module.functions.len() {
+        let f = module.functions.index_get(i)
+        if f.is_extern { continue }
+        if f.suspension == "no_suspend" { roots.push(i) }
+        let callees = calls.index_get(i)
+        for j in f.instruction_start..f.instruction_end {
+            let inst = module.instructions.index_get(j)
+            if inst.opcode == "call" {
+                let name = inst.operands.index_get(0).text
+                if legacy_spawn && name == "keel_vthread_spawn_native" { return None }
+                if let Some(callee) = names.get(name) {
+                    if !module.functions.index_get(callee).is_extern { callees.push(callee) }
+                }
+            } else if legacy_spawn && inst.opcode == "SPAWN_CLOSURE" {
+                let trampoline = names.get(inst.operands.index_get(1).text) ?? { return None }
+                if module.functions.index_get(trampoline).is_extern { return None }
+                spawns.push(CoroSpawnEdge { owner: i, trampoline: trampoline })
+            }
+        }
+    }
+    return Some(coro_body_affinity(symbols, calls, roots, spawns))
+}
+
+fn lkp_source_file_key(file: String) -> String {
+    let end = byte_len(file)
+    let mut slash = end - 1
+    while slash >= 0 && byte_at(file, slash) != 47 { slash -= 1 }
+    if slash < 0 { return file }
+    let mut parent_end = slash
+    while parent_end > 0 && byte_at(file, parent_end - 1) == 47 { parent_end -= 1 }
+    if parent_end == 0 { return byte_slice(file, slash + 1, end) }
+    let mut parent = parent_end - 1
+    while parent >= 0 && byte_at(file, parent) != 47 { parent -= 1 }
+    return byte_slice(file, parent + 1, parent_end) + "/" + byte_slice(file, slash + 1, end)
+}
+
+pub fn lkp_hash_shard(text: String) -> u64 {
+    let mut hash: u64 = 14695981039346656037
+    let mut i = 0
+    while i < byte_len(text) {
+        let byte = builtin.bitcast[u64](byte_at(text, i))
+        hash = (hash ^ byte).wrapping_mul(1099511628211)
+        i += 1
+    }
+    return hash
+}
+
+fn lkp_cgu_source(f: LkpFunc, release: bool) -> String {
+    if release && f.cgu_source != "" { return f.cgu_source }
+    return lkp_source_file_key(f.source_file)
+}
+
+fn lkp_normalize(text: String, buffer: i64) {
+    let mut start = 0
+    while start < byte_len(text) {
+        let end = find_byte_offset(text, "\n", start) ?? byte_len(text)
+        let mut left = start
+        let mut right = end
+        while left < right && lkp_space(byte_at(text, left)) { left += 1 }
+        while left < right && lkp_space(byte_at(text, right - 1)) { right -= 1 }
+        if left < right && byte_at(text, left) != 59 {
+            unsafe {
+                keel_buf_push_str(buffer, byte_slice(text, left, right))
+                keel_buf_push_byte(buffer, 10)
+            }
+        }
+        start = end + 1
+    }
+}
+
+fn lkp_signature_text(module: LkpModule, f: LkpFunc) -> String {
+    let sig = f.signature
+    let mut text = sig.name + " " + lkp_display_type(module, sig.result, true) + "("
+    let mut i = 0
+    while i < sig.params.len() {
+        if i > 0 { text = text + "," }
+        text = text + lkp_display_type(module, sig.params.index_get(i).type_id, true)
+        i += 1
+    }
+    return text + ")" + (if f.borrow_mut_self { " borrow_mut_self" } else { "" })
+}
+
+fn lkp_string_less(a: String, b: String) -> bool {
+    let mut i = 0
+    while i < byte_len(a) && i < byte_len(b) {
+        let lhs = byte_at(a, i)
+        let rhs = byte_at(b, i)
+        if lhs != rhs { return lhs < rhs }
+        i += 1
+    }
+    return byte_len(a) < byte_len(b)
+}
+
+fn lkp_cgu_location(module: LkpModule, loc: LkpLocation, override_file: String) -> String {
+    let path = if override_file == "" { module.files.get(loc.file_id) ?? "" } else { override_file }
+    let file = if path == "" { fmt_i64(loc.file_id) } else { lkp_source_file_key(path) }
+    return file + " " + fmt_i64(loc.line) + " " + fmt_i64(loc.column) + "\n"
+}
+
+fn lkp_cgu_symbols(module: LkpModule, assigned: Vec[i64], index: i64, count: i64, options: LkpCguOptions) -> Vec[LkpShardSymbol] {
+    let symbols = Vec[LkpShardSymbol].new()
+    let mut i = 0
+    while i < module.functions.len() {
+        let f = module.functions.index_get(i)
+        let name = f.signature.name
+        let defined = assigned.index_get(i) == index
+        if name != "main" || defined {
+            let foreign = f.is_extern && !defined
+            let export = if defined { f.export_symbol } else { "" }
+            let host = name == "main" || name == "keel_vthread_entry" || name == "stage1_analyze_snapshot" ||
+                name == "stage1_analyzer_available" || name == "stage1_format_source" || name == "stage1_format_available"
+            let internal = defined && count == 1 && (if options.shared_library { name != "keel_vthread_entry" } else { export == "" && !host })
+            let hidden = !internal && (if options.shared_library { defined } else { count > 1 && export == "" && !foreign })
+            let visibility = if internal { "internal" } else if hidden { "hidden" } else { "default" }
+            symbols.push(LkpShardSymbol {
+                function_id: i, declaration: !defined, from_metadata: !defined && !f.is_extern,
+                symbol: if foreign { name } else { "keel_fn_" + name },
+                export_symbol: export, visibility: visibility,
+            })
+        }
+        i += 1
+    }
+    return symbols
+}
+
+fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, count: i64,
+                      declarations: String, release_nonlto: bool) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe {
+        keel_buf_push_str(buffer, "shard=" + fmt_i64(index) + "/" + fmt_i64(count) + "\n")
+        keel_buf_push_str(buffer, "package=" + module.package_name + "\n")
+        keel_buf_push_str(buffer, declarations)
+    }
+    let mut i = 0
+    while i < module.functions.len() {
+        if assigned.index_get(i) == index {
+            let f = module.functions.index_get(i)
+            if f.source != "" {
+                unsafe { keel_buf_push_str(buffer, "function " + f.signature.name + "\n") }
+                if release_nonlto { unsafe { keel_buf_push_str(buffer, f.source) } }
+                else { lkp_normalize(f.source, buffer) }
+                unsafe { keel_buf_push_byte(buffer, 10) }
+            }
+            if !release_nonlto && (f.location.line != 0 || !f.locations.is_empty()) {
+                unsafe { keel_buf_push_str(buffer, "decl-loc " + lkp_cgu_location(module, f.location, f.source_file)) }
+                let mut j = 0
+                while j < f.locations.len() {
+                    unsafe { keel_buf_push_str(buffer, "stmt-loc " + lkp_cgu_location(module, f.locations.index_get(j), "")) }
+                    j += 1
+                }
+            }
+        }
+        i += 1
+    }
+    return lkp_buffer_text(buffer)
+}
+
+// max_cgus is the requested count. Zero selects backend heuristics, and one
+// disables sharding. A single returned shard also represents an unsharded build.
+pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptions) -> Vec[LkpShard] {
+    let files = HashSet[String].create()
+    let assigned = Vec[i64].new()
+    let signatures = Vec[String].new()
+    defer files.destroy()
+    defer assigned.destroy()
+    defer signatures.destroy()
+    let mut i = 0
+    let mut defined = 0
+    let mut total_weight = 0
+    let mut main_weight = 0
+    while i < module.functions.len() {
+        let f = module.functions.index_get(i)
+        let name = f.signature.name
+        if !f.is_extern {
+            defined += 1
+            if options.balance_bodies {
+                let weight = byte_len(f.source)
+                total_weight += weight
+                if name == "main" { main_weight = weight }
+            } else {
+                let source = lkp_cgu_source(f, options.release_nonlto)
+                if name != "main" && source != "" { let _added = files.insert(source) }
+            }
+        }
+        i += 1
+    }
+    let mut count = 1
+    if max_cgus >= 0 && max_cgus != 1 && !options.optimize && !options.keep_object && !options.stackless &&
+        (!options.shared_library || max_cgus >= 2) && (!options.release_nonlto || defined >= 16) {
+        let requested = if max_cgus >= 2 { max_cgus } else if defined >= 128 { 16 } else if defined >= 16 { defined / 8 } else { 1 }
+        if defined > 1 { count = if requested < defined { requested } else { defined } }
+    }
+    let result = Vec[LkpShard].new()
+    let groups = options.coro_groups
+    let mut main_group = -1
+    if let Some(affinity) = groups {
+        for j in 0..module.functions.len() {
+            if module.functions.index_get(j).signature.name == "main" { main_group = affinity.index_get(j); break }
+        }
+    }
+    let affinity = files.len() >= 2
+    let bucket_weight = total_weight / count
+    let mut bucket = 0
+    let mut weight = main_weight
+    let mut occupied = main_weight != 0
+    let mut remaining = defined - (if occupied { 1 } else { 0 })
+    i = 0
+    while i < module.functions.len() {
+        let f = module.functions.index_get(i)
+        let name = f.signature.name
+        if options.release_nonlto {
+            // Keep ordered declarations that affect lowering in every shard's key.
+            if f.source != "" {
+                let end = find_byte_offset(f.source, "\n", 0) ?? byte_len(f.source)
+                signatures.push(byte_slice(f.source, 0, end))
+            }
+        } else if name != "main" || count > 1 { signatures.push(lkp_signature_text(module, f)) }
+        let group = if let Some(affinity) = groups { affinity.index_get(i) } else { -1 }
+        if name == "main" || (group >= 0 && group == main_group) { assigned.push(0) }
+        else if f.is_extern { assigned.push(-1) }
+        else if group >= 0 {
+            assigned.push(coro_cgu_bucket(lkp_hash_shard(module.functions.index_get(group).signature.name), count))
+        }
+        else if options.balance_bodies {
+            // KIR emits related definitions together. Keep that order so LLVM
+            // can inline hot helpers while source bytes balance codegen work.
+            let later = count - 1 - bucket
+            if occupied && later > 0 && (weight >= bucket_weight * (bucket + 1) || remaining == later) {
+                bucket += 1
+            }
+            assigned.push(bucket)
+            weight += byte_len(f.source)
+            remaining -= 1
+            occupied = true
+        }
+        else {
+            let mut seed = name
+            let source = lkp_cgu_source(f, options.release_nonlto)
+            if source != "" {
+                seed = if affinity { "file:" + source } else { source + "::" + name }
+            }
+            let hash = lkp_hash_shard(seed)
+            let partition_hash = if options.release_nonlto { hash ^ (hash >> 32) } else { hash }
+            assigned.push(r20_assign_hash_bucket(partition_hash, count))
+        }
+        i += 1
+    }
+    if !options.release_nonlto { signatures.sort_by(lkp_string_less) }
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_str(buffer, "aggregates\n") }
+    if options.release_nonlto { unsafe { keel_buf_push_str(buffer, module.global_text) } }
+    else { lkp_normalize(module.global_text, buffer) }
+    unsafe { keel_buf_push_str(buffer, "\nexterns\n") }
+    i = 0
+    while i < signatures.len() {
+        unsafe { keel_buf_push_str(buffer, signatures.index_get(i) + "\n") }
+        i += 1
+    }
+    let declaration_text = lkp_buffer_text(buffer)
+    let declarations = if options.release_nonlto { blake3_hex(declaration_text) + "\n" } else { declaration_text }
+    i = 0
+    while i < count {
+        let key_source = lkp_cgu_key_source(module, assigned, i, count, declarations, options.release_nonlto)
+        let mut key = ""
+        if options.fingerprint != "" {
+            let locs = if defined == 0 { "\nlocs=0\n" } else { "\nlocs=1\n" }
+            key = if options.release_nonlto { r2_persistent_object_key(options.fingerprint, key_source) }
+                  else { blake3_hex(options.fingerprint + locs + key_source) }
+        }
+        result.push(LkpShard {
+            index: i, count: count, defines_vtables: i == 0, key_source: key_source, key: key,
+            symbols: lkp_cgu_symbols(module, assigned, i, count, options),
+            lower_coroutines: groups.is_some(),
+        })
+        i += 1
+    }
+    return result
+}
+
+pub fn lkp_free_shards(shards: Vec[LkpShard]) {
+    let mut i = 0
+    while i < shards.len() {
+        shards.index_get(i).symbols.destroy()
+        i += 1
+    }
+    shards.destroy()
+}
+
+pub struct LkpFieldLayout {
+    pub offset: u64,
+    pub size: u64,
+    pub alignment: u64,
+}
+
+pub struct LkpTypeLayout {
+    pub size: u64,
+    pub alignment: u64,
+    pub fields: Vec[LkpFieldLayout],
+}
+
+// String arguments use the compiler's C-string ABI. All output storage stays
+// owned by this module until the bridge returns, including the 512-byte error.
+extern "C" fn keel_llvm_bridge_layout_query(triple: String, ir_decls: String, type_name: String,
+    size: *mut u64, alignment: *mut u64, fields: *mut u8, cap: usize, error: *mut u8) -> i32
+
+struct LkpRawLayout {
+    size: u64,
+    alignment: u64,
+    offsets: Vec[u64],
+}
+
+struct LkpLayoutField {
+    llvm: String,
+    physical_index: i64,
+    explicit_alignment: u64 = 0,
+}
+
+struct LkpPhysicalType {
+    llvm: String = "",
+    fields: Vec[LkpLayoutField],
+    // Aligned packed structs may have an outer carrier with a zero-length vector.
+    packed_body: String = "",
+    packed: bool = false,
+}
+
+struct LkpLayoutPlan {
+    module: LkpModule,
+    triple: String,
+    intptr: String,
+    offset_capacity: i64,
+    output: i64,
+    types: HashMap[i64, LkpPhysicalType],
+    metrics: HashMap[String, LkpRawLayout],
+    active: HashSet[i64],
+}

@@ -29,7 +29,7 @@ TARGETS = (
     ("dev_cache/trust_domain_kernel", "r28_mirror_namespace", "host_artifact_cache", "hac_read_mirror_link"),
     ("dev_cache/wire_canonical", "wire_append_text_frame", "dev_cache/link_action_input", "link_action_key"),
     ("compile_baseline/c3_cas_quota_audit", "c3_audit_cas_inventory", "host_driver_tools", "host_cache_gc_audit"),
-    ("compile_baseline/cgu_partition", "r20_assign_hash_bucket", "llvm_kir_parse", "lkp_partition_cgus"),
+    ("compile_baseline/cgu_partition", "r20_assign_hash_bucket", "llvm_kir_types", "lkp_partition_cgus"),
     ("compile_baseline/s0_perf_baseline", "s0_compile_timing_json", "host_platform_services", "host_finish_build_timings"),
 )
 
