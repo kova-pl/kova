@@ -125,11 +125,20 @@ records, referenced blobs, or pinned roots covered by that lease. Crashed
 leaders leave an unlocked `.lock` plus `.tmp` artifacts; a later sweep removes
 them once the lock age is older than one second.
 
+Eviction units are action roots, not individual files. Reclaiming an old
+`ac/`, `frontend-v1/entries/`, or `cas/kir-*.cgu` root removes every payload
+referenced only by that root, while shared blobs stay until their last root is
+gone. Retained action records therefore never point at a missing blob.
+
 `status --json` reports the five quota categories under
 `global_cas.quota.categories` and exposes `global_cas.active_lease_count`.
 Physical bytes are deduplicated by `(device, inode)`, while logical bytes count
 each action link. The categories are `shared_persistent`, `index_journal`,
 `scratch`, `prefetch_unpack`, `runtime_old_code`, plus `toolchain_pin`.
+All six rows are emitted even when their byte count is zero. A path under a
+`toolchain*` root is reported as `toolchain_pin` and is always pinned.
+`prefetch_halted` reflects the 2 GiB soft target or low available disk space,
+not merely the presence of a cache entry.
 
 With the default `~/.cache/kova/dev-cache`, `clean --all` leaves the shared
 CAS at `~/.cache/kova/cas` intact. With an explicit `--cache-dir`, the CAS
