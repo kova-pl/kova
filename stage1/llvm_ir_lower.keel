@@ -1008,6 +1008,21 @@ fn lil_intop(b: LilBody, name: String, a: LilValue, c: LilValue) -> Result[LilVa
 struct LilLayout { size: i64, align: i64 }
 struct LilParam { name: String, ty: String, next: i64 }
 
+fn lil_wasm_byval(m: LilLowerer, ty: String) -> Result[String, String] {
+    if m.options.target.kind == 1 || !str_starts_with(ty, "struct:") { return Ok("") }
+    let layout = try lil_layout(m, ty, 0)
+    // LLVM flattens aggregate arguments on Wasm. Keep large records in memory
+    // so their fields cannot consume the engine's parameter budget.
+    if layout.size <= 256 { return Ok("") }
+    return Ok("ptr byval(" + (try lil_type(m, ty)) + ") align " + i64_text(layout.align))
+}
+
+fn lil_call_argument(b: LilBody, value: LilValue) -> Result[String, String] {
+    let byval = try lil_wasm_byval(b.module, value.ty)
+    if byval == "" { return lil_typed(b.module, value) }
+    return Ok(byval + " " + (try lil_address_of_value(b, value)))
+}
+
 fn lil_parameter(m: LilLowerer, at: i64, unnamed: bool) -> Result[LilParam, String] {
     let text = lil_type_token(m, at)
     let next = lil_next(m, at)
@@ -1537,7 +1552,7 @@ fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, Stri
         if f.foreign {
             let passed = try lil_foreign_argument(b, f, argument_index, v)
             arguments.push((try lil_c_param(m, passed.ty)) + " " + passed.ir)
-        } else { arguments.push(try lil_typed(m, v)) }
+        } else { arguments.push(try lil_call_argument(b, v)) }
         argument_index += 1
         p = param.next
         a = lil_next(m, a)
@@ -1592,7 +1607,10 @@ fn lil_signature(m: LilLowerer, f: LilFunction, names: bool, attrs: bool) -> Res
             let abi_ty = lil_foreign_type(m, f, arguments.len(), param.ty)
             if attrs { try lil_c_param(m, abi_ty) } else { try lil_c_type(m, abi_ty) }
         } else if (arguments.is_empty() && f.borrowed) || lil_legacy_trap_parameter(f, arguments.len()) { "ptr" }
-        else { try lil_type(m, param.ty) }
+        else {
+            let byval = try lil_wasm_byval(m, param.ty)
+            if byval != "" { byval } else { try lil_type(m, param.ty) }
+        }
         let nonnull = if !f.foreign && str_starts_with(param.ty, "ref:") { " nonnull" } else { "" }
         let name = if names { " %" + lil_quote(param.name + "." + i64_text(arguments.len())) } else { "" }
         arguments.push(ty + nonnull + name)
@@ -2052,7 +2070,7 @@ fn lil_invoke(b: LilBody, at: i64) -> Result[LilValue, String] {
     defer args.destroy()
     while cursor >= 0 && cursor < lil_next(m, at) {
         let value = try lil_expr(b, cursor)
-        args.push(try lil_typed(m, value))
+        args.push(try lil_call_argument(b, value))
         cursor = lil_next(m, cursor)
     }
     if str_starts_with(lil_type_key(callable.ty), "fnptr:") {
@@ -3140,6 +3158,8 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
             let value = if lil_legacy_trap_parameter(f, n) {
                 let pointer = LilValue { ty: "ptr:u8", ir: argument }
                 if n == 0 { try lil_cast(b, pointer, param.ty) } else { try lil_from_cstr(b, pointer, param.ty) }
+            } else if (try lil_wasm_byval(m, param.ty)) != "" {
+                try lil_load(b, LilPlace { ty: param.ty, ptr: argument, alignment: lil_alignment(m, param.ty) })
             } else { LilValue { ty: param.ty, ir: argument } }
             try lil_bind(b, param.name, param.ty, value)
         }
@@ -3387,13 +3407,16 @@ fn lil_vtable_thunk(m: LilLowerer, table: String, f: LilFunction) -> Result[Stri
     defer params.destroy()
     defer args.destroy()
     params.push("ptr %self")
-    let load = !f.borrowed && receiver_llvm != "ptr"
-    args.push(if load { receiver_llvm + " %receiver" } else { "ptr %self" })
+    let receiver_byval = if f.borrowed { "" } else { try lil_wasm_byval(m, receiver.ty) }
+    let load = !f.borrowed && receiver_llvm != "ptr" && receiver_byval == ""
+    args.push(if load { receiver_llvm + " %receiver" }
+        else if receiver_byval != "" { receiver_byval + " %self" } else { "ptr %self" })
     let mut at = receiver.next
     while at < lil_next(m, f.header) {
         if lil_text(m, at) == "]" { break }
         let p = try lil_parameter(m, at, false)
-        let arg = (try lil_type(m, p.ty)) + " %arg" + i64_text(args.len())
+        let byval = try lil_wasm_byval(m, p.ty)
+        let arg = (if byval != "" { byval } else { try lil_type(m, p.ty) }) + " %arg" + i64_text(args.len())
         params.push(arg)
         args.push(arg)
         at = p.next
@@ -3466,7 +3489,7 @@ fn lil_dyn(b: LilBody, at: i64, head: String) -> Result[LilValue, String] {
     args.push("ptr " + data.ir)
     let mut i = lil_arg(m, at, 4)
     while i >= 0 && i < lil_next(m, at) {
-        args.push(try lil_typed(m, try lil_expr(b, i)))
+        args.push(try lil_call_argument(b, try lil_expr(b, i)))
         i = lil_next(m, i)
     }
     let call = "call " + (try lil_type(m, ty)) + " " + method + "(" + lil_join(args, ", ") + ")"
@@ -4251,7 +4274,7 @@ fn lil_export(m: LilLowerer, f: LilFunction) -> Result[void, String] {
         defer pieces.destroy()
         let abi = try lil_c_abi(m, param.ty, false, regs, pieces)
         let value = try lil_export_arg(b, param.ty, abi, pieces, signature)
-        args.push(try lil_typed(m, value))
+        args.push(try lil_call_argument(b, value))
         p = param.next
     }
     let call = "call " + (try lil_type(m, f.ty)) + " " + lil_symbol(f.symbol) + "(" + lil_join(args, ", ") + ")"
