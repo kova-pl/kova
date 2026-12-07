@@ -6,6 +6,7 @@ import host_codegen_cache
 import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
 import host_project_build
 import host_obs_cli
+import host_hotpatch_uds
 import host_driver_tools
 
 import host_platform_services
@@ -415,6 +416,7 @@ struct CliOptions {
     dump_ir: bool,
     self_link: bool,
     hotpatch: bool,
+    hotpatch_socket: String,
     system_libs: bool,
     shared: bool,
     eject: bool,
@@ -440,7 +442,7 @@ fn default_cli_options(argc: i64) -> CliOptions {
         emit_sema_json: false, json_diagnostics: false, timings: false, timings_json: false,
         timings_chrome: "", verify_llvm: false,
         syntax_only: false, dump_ast: false,
-        dump_ir: false, self_link: false, hotpatch: false, system_libs: false, shared: false, eject: false,
+        dump_ir: false, self_link: false, hotpatch: false, hotpatch_socket: "", system_libs: false, shared: false, eject: false,
         help: false,
     }
 }
@@ -495,7 +497,8 @@ fn stage1_compiler_options(plan: DriverCommandPlan) -> CliOptions {
     opts.dump_ast = driver_has_option(plan, "--dump-ast")
     opts.dump_ir = driver_has_option(plan, "--dump-ir")
     opts.self_link = driver_has_option(plan, "--self-link")
-    opts.hotpatch = driver_has_option(plan, "--hotpatch")
+    opts.hotpatch_socket = driver_option(plan, "--hotpatch-sock") ?? { "" }
+    opts.hotpatch = driver_has_option(plan, "--hotpatch") || opts.hotpatch_socket != ""
     opts.system_libs = driver_has_option(plan, "--system-libs")
     opts.shared = driver_has_option(plan, "--shared")
     opts.eject = driver_has_option(plan, "--eject-build")
@@ -892,6 +895,10 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     if str_eq(command, "check") || (opts.header_path != "" && !opts.shared) { return 0 }
     let archive: bool = library_output == 1 && !opts.shared
     let shared: bool = opts.shared || library_output == 2
+    if opts.hotpatch_socket != "" && (archive || shared) {
+        cli_error("--hotpatch-sock requires a native executable build")
+        return 2
+    }
     let mut libraries: String = buf_as_str(opts.libraries)
     if !wasm_target(opts.target) {
         let status: i64 = unsafe { host_prepare_native_link(project, index, opts.target,
@@ -949,8 +956,10 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {
             capture_backend_timings(timings, backend)
         }
-        if rc == 0 { return unsafe { host_finish_project_build(project, index, output) } }
-        return rc
+        if rc != 0 { return rc }
+        let finished = unsafe { host_finish_project_build(project, index, output) }
+        if finished == 0 && opts.hotpatch_socket != "" { host_hotpatch_publish(output, opts.hotpatch_socket) }
+        return finished
     }
     let directory: String = scratch_directory()
     if str_eq(directory, "") { return 1 }
