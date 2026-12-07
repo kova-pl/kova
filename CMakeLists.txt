@@ -1029,7 +1029,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
 
     function(keel_link_stage1 output name)
-        cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE" "" "ENV;COMPILE;PREPARE;DEPENDS" ${ARGN})
+        cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE;LINK_RUNTIME_CORE" "" "ENV;COMPILE;PREPARE;DEPENDS" ${ARGN})
         set(stats "${Python3_EXECUTABLE}" "${_keel_ci_cache_helper}" cache-stats --artifact "${name}")
         set(prelink "")
         get_filename_component(directory "${output}" DIRECTORY)
@@ -1079,13 +1079,24 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         if(STAGE1_OPTIMIZED)
             set(compact "$<$<NOT:$<CONFIG:Debug>>:$<TARGET_FILE:keel_rt_compact>>")
         endif()
+        set(runtime_core_args "")
+        set(runtime_core_dep "")
+        if(STAGE1_LINK_RUNTIME_CORE)
+            # The response file supplies the first keel_rt scan. Scan it again
+            # for native references introduced by kova_rt_core on ELF.
+            set(runtime_core_args "$<TARGET_FILE:kova_rt_core>")
+            if(NOT APPLE AND NOT WIN32)
+                list(APPEND runtime_core_args "$<TARGET_FILE:keel_rt>")
+            endif()
+            set(runtime_core_dep kova_rt_core)
+        endif()
         add_custom_command(OUTPUT "${output}"
             COMMAND ${_keel_stage1_bootstrap_env} ${stats} --action link ${prelink} --
                 "$<TARGET_FILE:keelc-seed-boot>" --link-object "${output}"
                 ${_keel_seed_link_before} ${link_objects} ${compact} "@${_keel_backend_rsp}"
-                "$<TARGET_FILE:keel_crypto_rt>" "${_keel_seed_link_after}"
+                ${runtime_core_args} "$<TARGET_FILE:keel_crypto_rt>" "${_keel_seed_link_after}"
             DEPENDS "${object}" keelc-seed-boot "${_keel_backend_rsp}" keel_rt_compact keel_crypto_rt
-                "${_keel_ci_cache_helper}"
+                ${runtime_core_dep} "${_keel_ci_cache_helper}"
             COMMAND_EXPAND_LISTS
             VERBATIM
             COMMENT "Linking Stage-1 executable ${name}")
@@ -1475,7 +1486,7 @@ set(_keel_stage1_test_fixtures
 file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
 if(KEEL_CACHE_STAGE1_OBJECTS)
-    keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests CGU_ARCHIVE
+    keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests CGU_ARCHIVE LINK_RUNTIME_CORE
         PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
             "${_keel_stage1_test_dir}/sources" ${_keel_stage1_test_fixtures}
         ENV
@@ -1497,7 +1508,7 @@ add_custom_command(
         "${_keel_public_exe}" build "${_keel_stage1_test_dir}/sources/stage1/stage1_test_harness.keel"
         -o "${_keel_stage1_test_exe}" --self-link --opt=0
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    DEPENDS kova "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+    DEPENDS kova "${_keel_stage1_exe}" kova_rt_core "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
         ${_keel_bootstrap_source_deps} ${_keel_stage1_test_bundled_sources}
         tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures}
     JOB_POOL keel_stage1_compile
@@ -1739,7 +1750,7 @@ set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120
 set(_keel_scalar_stage2_dir "${CMAKE_CURRENT_BINARY_DIR}/scalar-diagnostics")
 set(_keel_scalar_stage2 "${_keel_scalar_stage2_dir}/keelc-stage2${CMAKE_EXECUTABLE_SUFFIX}")
 if(KEEL_CACHE_STAGE1_OBJECTS)
-    keel_link_stage1("${_keel_scalar_stage2}" keelc-stage2 CGU_ARCHIVE
+    keel_link_stage1("${_keel_scalar_stage2}" keelc-stage2 CGU_ARCHIVE LINK_RUNTIME_CORE
         ENV
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
         COMPILE "${_keel_public_exe}" build stage1/keelc_s1.keel
@@ -1753,7 +1764,7 @@ add_custom_command(
         "${_keel_public_exe}" build stage1/keelc_s1.keel
         -o "${_keel_scalar_stage2}" --self-link --opt=0
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    DEPENDS kova "${_keel_stage1_exe}" ${_keel_bootstrap_source_deps}
+    DEPENDS kova "${_keel_stage1_exe}" kova_rt_core ${_keel_bootstrap_source_deps}
         "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
     JOB_POOL keel_stage1_compile
     VERBATIM
