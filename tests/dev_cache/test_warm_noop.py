@@ -132,8 +132,8 @@ def exercise(compiler: Path, root: Path) -> None:
     stat = source.stat()
     source.write_bytes(source.read_bytes().replace(b'"one"', b'"onE"'))
     assert source.stat().st_size == stat.st_size
-    if sys.platform == "darwin" and os.uname().machine == "arm64":
-        # Darwin also checks ctime, including when mtime is put back.
+    if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
+        # Check change time by restoring the recorded modification time.
         os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     miss(build())
     program("onE")
@@ -180,7 +180,7 @@ def exercise(compiler: Path, root: Path) -> None:
     executable = output.read_bytes()
     stat = output.stat()
     output.write_bytes(bytes([executable[0] ^ 1]) + executable[1:])
-    if sys.platform == "darwin" and os.uname().machine == "arm64":
+    if os.name == "nt" or (sys.platform == "darwin" and os.uname().machine == "arm64"):
         os.utime(output, ns=(stat.st_atime_ns, stat.st_mtime_ns))
     miss(build())
     program("onE")
