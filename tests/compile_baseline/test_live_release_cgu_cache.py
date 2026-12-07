@@ -31,10 +31,9 @@ class LiveReleaseCguCache(unittest.TestCase):
                     source.write_text(f"package release_cgus.{package}\n" + "\n".join(helpers) +
                                       f"\npub fn {package}_total() -> i64 {{ return {total} }}\n")
                     main.append(f"import {package}")
-                (src / "main.keel").write_text("\n".join(main) + "\nfn main() {\n" +
-                                               "let total = alpha_total() + beta_total() + "
-                                               "gamma_total() + delta_total()\n"
-                                               'println(f"{total}")\n}\n')
+                (src / "main.keel").write_text("\n".join(main) + "\nfn main() -> i64 {\n" +
+                                               "return alpha_total() + beta_total() + "
+                                               "gamma_total() + delta_total()\n}\n")
                 output = work / "program"
                 env = {**os.environ, "KEEL_NOOP_FASTPATH": "0", "KEEL_CGU_CACHE": "1",
                        "KEEL_CGU_COUNT": "4", "KEEL_CACHE_DIR": str(work / "local-cache")}
@@ -50,7 +49,7 @@ class LiveReleaseCguCache(unittest.TestCase):
 
                 cold = build()
                 self.assertEqual(cold["cgu_misses"], 4, cold)
-                self.assertEqual(subprocess.check_output([output], text=True).strip(), "112")
+                self.assertEqual(subprocess.run([output], check=False).returncode, 112)
                 warm = build()
                 self.assertEqual(warm["cgu_hits"], 4, warm)
                 self.assertEqual(warm["cgu_misses"], 0, warm)
@@ -61,7 +60,7 @@ class LiveReleaseCguCache(unittest.TestCase):
                 self.assertEqual(incremental["cgu_hits"], 3, incremental)
                 self.assertEqual(incremental["cgu_misses"], 1, incremental)
                 self.assertEqual(incremental["frontend_patch_hits"], 1, incremental)
-                self.assertEqual(subprocess.check_output([output], text=True).strip(), "122")
+                self.assertEqual(subprocess.run([output], check=False).returncode, 122)
                 expected = output.read_bytes()
                 output.unlink()
                 rebuild = build(KEEL_CGU_CACHE="0", KEEL_FRONTEND_CACHE="0")
