@@ -1,0 +1,190 @@
+package keelc_stage1
+
+import std.bytes.{Bytes}
+import std.text.{byte_address, byte_at, byte_len}
+
+import rt.sys.mod.{HostOsKind, SysResult}
+import rt.sys.posix.{dispatch_target_syscall6, sys_fsync, sys_write}
+
+extern "C" fn keel_rt_host_arch() -> String
+extern "C" fn keel_rt_host_os() -> String
+
+const OBS_AUDIT_BLOCK: i64 = 4096
+const OBS_AUDIT_LOCK_EX: i64 = 2
+const OBS_AUDIT_LOCK_UN: i64 = 8
+const OBS_AUDIT_SEEK_SET: i64 = 0
+const OBS_AUDIT_SEEK_END: i64 = 2
+const OBS_AUDIT_EINTR: i32 = 4
+const OBS_AUDIT_BSD_CLASS: i64 = 33554432
+
+fn obs_audit_os() -> HostOsKind {
+    let name = unsafe { keel_rt_host_os() }
+    if name == "macos" { return HostOsKind.MacOs }
+    if name == "linux" { return HostOsKind.Linux }
+    return HostOsKind.Unknown
+}
+
+fn obs_audit_arm64() -> bool {
+    return unsafe { keel_rt_host_arch() } == "aarch64"
+}
+
+fn obs_audit_flock_number(os: HostOsKind, arm64: bool) -> i64 {
+    if os == HostOsKind.MacOs { return OBS_AUDIT_BSD_CLASS + 131 }
+    if os == HostOsKind.Linux { return if arm64 { 32 } else { 73 } }
+    return -1
+}
+
+fn obs_audit_lseek_number(os: HostOsKind, arm64: bool) -> i64 {
+    if os == HostOsKind.MacOs { return OBS_AUDIT_BSD_CLASS + 199 }
+    if os == HostOsKind.Linux { return if arm64 { 62 } else { 8 } }
+    return -1
+}
+
+fn obs_audit_pread_number(os: HostOsKind, arm64: bool) -> i64 {
+    if os == HostOsKind.MacOs { return OBS_AUDIT_BSD_CLASS + 153 }
+    if os == HostOsKind.Linux { return if arm64 { 67 } else { 17 } }
+    return -1
+}
+
+fn obs_audit_ftruncate_number(os: HostOsKind, arm64: bool) -> i64 {
+    if os == HostOsKind.MacOs { return OBS_AUDIT_BSD_CLASS + 201 }
+    if os == HostOsKind.Linux { return if arm64 { 46 } else { 77 } }
+    return -1
+}
+
+fn obs_audit_raw(os: HostOsKind, arm64: bool, number: i64, a0: i64, a1: i64,
+    a2: i64, a3: i64,
+) -> SysResult {
+    return dispatch_target_syscall6(os, arm64, number, a0, a1, a2, a3, 0, 0)
+}
+
+fn obs_audit_lock(os: HostOsKind, arm64: bool, fd: i32, operation: i64) -> bool {
+    if fd < 0 { return false }
+    while true {
+        let result = obs_audit_raw(os, arm64, obs_audit_flock_number(os, arm64),
+            builtin.to[i64](fd), operation, 0, 0,
+        )
+        if result.errno == OBS_AUDIT_EINTR { continue }
+        return result.errno == 0
+    }
+    return false
+}
+
+fn obs_audit_seek(os: HostOsKind, arm64: bool, fd: i32, offset: i64,
+    whence: i64,
+) -> Option[i64] {
+    while true {
+        let result = obs_audit_raw(os, arm64, obs_audit_lseek_number(os, arm64),
+            builtin.to[i64](fd), offset, whence, 0,
+        )
+        if result.errno == OBS_AUDIT_EINTR { continue }
+        if result.errno != 0 || result.value < 0 { return None }
+        return Some(result.value)
+    }
+    return None
+}
+
+fn obs_audit_pread(os: HostOsKind, arm64: bool, fd: i32, address: usize,
+    length: i64, offset: i64,
+) -> Option[i64] {
+    while true {
+        let result = obs_audit_raw(os, arm64, obs_audit_pread_number(os, arm64),
+            builtin.to[i64](fd), builtin.lossy_to[i64](address), length, offset,
+        )
+        if result.errno == OBS_AUDIT_EINTR { continue }
+        if result.errno != 0 || result.value < 0 { return None }
+        return Some(result.value)
+    }
+    return None
+}
+
+fn obs_audit_truncate(os: HostOsKind, arm64: bool, fd: i32, length: i64) -> bool {
+    while true {
+        let result = obs_audit_raw(os, arm64, obs_audit_ftruncate_number(os, arm64),
+            builtin.to[i64](fd), length, 0, 0,
+        )
+        if result.errno == OBS_AUDIT_EINTR { continue }
+        return result.errno == 0
+    }
+    return false
+}
+
+fn obs_audit_sync(os: HostOsKind, arm64: bool, fd: i32) -> bool {
+    while true {
+        let result = sys_fsync(os, arm64, fd)
+        if result.errno == OBS_AUDIT_EINTR { continue }
+        return result.errno == 0
+    }
+    return false
+}
+
+fn obs_audit_write(os: HostOsKind, arm64: bool, fd: i32, record: String) -> bool {
+    let length = byte_len(record)
+    let address = builtin.lossy_to[usize](byte_address(record))
+    while true {
+        let result = sys_write(os, arm64, fd, address, builtin.lossy_to[usize](length))
+        if result.errno == OBS_AUDIT_EINTR { continue }
+        return result.errno == 0 && result.value == length
+    }
+    return false
+}
+
+fn obs_audit_record_valid(record: String) -> bool {
+    let length = byte_len(record)
+    if length == 0 || byte_at(record, length - 1) != 10 { return false }
+    for i in 0..length - 1 {
+        if byte_at(record, i) == 10 { return false }
+    }
+    return true
+}
+
+fn obs_audit_complete_length(os: HostOsKind, arm64: bool, fd: i32,
+    length: i64,
+) -> Option[i64] {
+    if length <= 0 { return Some(0) }
+    let block = Bytes.owned_with_capacity(OBS_AUDIT_BLOCK) catch { return None }
+    defer block.destroy()
+    let mut remaining = length
+    while remaining > 0 {
+        let count = if remaining > OBS_AUDIT_BLOCK { OBS_AUDIT_BLOCK } else { remaining }
+        let offset = remaining - count
+        let Some(got) = obs_audit_pread(os, arm64, fd,
+            builtin.lossy_to[usize](builtin.addr(block.as_mut_ptr())), count, offset,
+        ) else {
+            return None
+        }
+        if got != count { return None }
+        block.set_len(count)
+        let mut index = count
+        while index > 0 {
+            let Some(value) = block.at(index - 1) else { return None }
+            if builtin.to[i64](value) == 10 { return Some(offset + index) }
+            index -= 1
+        }
+        remaining = offset
+    }
+    return Some(0)
+}
+
+pub fn obs_audit_append_fd(directory_fd: i32, fd: i32, record: String) -> bool {
+    if directory_fd < 0 || fd < 0 || !obs_audit_record_valid(record) { return false }
+    let os = obs_audit_os()
+    if os == HostOsKind.Unknown { return false }
+    let arm64 = obs_audit_arm64()
+    if !obs_audit_lock(os, arm64, fd, OBS_AUDIT_LOCK_EX) { return false }
+    defer { let _released = obs_audit_lock(os, arm64, fd, OBS_AUDIT_LOCK_UN) }
+    let Some(size) = obs_audit_seek(os, arm64, fd, 0, OBS_AUDIT_SEEK_END) else { return false }
+    let Some(boundary) = obs_audit_complete_length(os, arm64, fd, size) else { return false }
+    if boundary != size && !obs_audit_truncate(os, arm64, fd, boundary) { return false }
+    let Some(_position) = obs_audit_seek(os, arm64, fd, boundary, OBS_AUDIT_SEEK_SET) else {
+        return false
+    }
+    if obs_audit_write(os, arm64, fd, record) && obs_audit_sync(os, arm64, fd) &&
+    obs_audit_sync(os, arm64, directory_fd) {
+        return true
+    }
+    if obs_audit_truncate(os, arm64, fd, boundary) {
+        let _synced = obs_audit_sync(os, arm64, fd)
+    }
+    return false
+}

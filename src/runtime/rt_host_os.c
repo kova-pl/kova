@@ -810,7 +810,8 @@ int keel_rt_host_audit_open(int directory, const char *name) {
     (void)name;
     return -1;
 #else
-    return openat(directory, name, O_RDWR | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0600);
+    return openat(directory, name,
+                  O_RDWR | O_CREAT | O_APPEND | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0600);
 #endif
 }
 
