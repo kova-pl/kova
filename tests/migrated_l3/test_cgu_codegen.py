@@ -666,6 +666,8 @@ CTX_SLOT other "widget-fp" "widget.slot"
 
     def test_explicit_sleep_token_ir(self):
         llvm = self.inspect(REACTOR_SLEEP_KIR)
+        if sys.platform == "win32":
+            self.assertIn("define dllexport void @test_drop_reactor(", llvm)
         self.assertIn("call i32 @keel_sl_reactor_sleep_arm(i64 123, i64 456, i64 789, ptr ", llvm)
         self.assertIn("call i32 @keel_sl_reactor_sleep_poll", llvm)
         self.assertIn("call void @keel_reactor_timer_release", llvm)
