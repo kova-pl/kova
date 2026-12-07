@@ -147,7 +147,10 @@ typedef struct {
     bool failed;
 } tls_stream_t;
 
-static tls_module_t tls_open(const char* path) {
+static tls_module_t tls_open_in(const char* directory, const char* name) {
+    char path[1024];
+    int length = snprintf(path, sizeof(path), "%s" TLS_PATH_SEPARATOR "%s", directory, name);
+    if (length <= 0 || (size_t)length >= sizeof(path)) return NULL;
 #if defined(_WIN32)
     return LoadLibraryExA(path, NULL, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
 #else
@@ -172,32 +175,30 @@ static void tls_unload(tls_module_t module) {
 }
 
 /* A custom BIO keeps Winsock SOCKET width and suppresses SIGPIPE on POSIX. */
-static int tls_bio_read(BIO* bio, char* data, int length) {
+static int tls_bio_transfer(BIO* bio, char* output, const char* input, int length) {
     tls.BIO_clear_flags(bio, BIO_RETRY_MASK);
-    if (!data || length <= 0) return 0;
+    if ((!output && !input) || length <= 0) return 0;
     const tls_stream_t* stream = tls.BIO_get_data(bio);
+    keel_socket_t fd = (keel_socket_t)stream->fd;
     for (;;) {
-        int count = (int)recv((keel_socket_t)stream->fd, data, length, 0);
+        int count = input ? (int)send(fd, input, length, KEEL_SEND_FLAGS)
+                          : (int)recv(fd, output, length, 0);
         if (count >= 0) return count;
         int error = socket_error();
         if (socket_interrupted(error)) continue;
-        if (socket_would_block(error)) tls.BIO_set_flags(bio, BIO_FLAGS_READ | BIO_FLAGS_SHOULD_RETRY);
+        if (socket_would_block(error)) {
+            tls.BIO_set_flags(bio, (input ? BIO_FLAGS_WRITE : BIO_FLAGS_READ) | BIO_FLAGS_SHOULD_RETRY);
+        }
         return -1;
     }
 }
 
+static int tls_bio_read(BIO* bio, char* data, int length) {
+    return tls_bio_transfer(bio, data, NULL, length);
+}
+
 static int tls_bio_write(BIO* bio, const char* data, int length) {
-    tls.BIO_clear_flags(bio, BIO_RETRY_MASK);
-    if (!data || length <= 0) return 0;
-    const tls_stream_t* stream = tls.BIO_get_data(bio);
-    for (;;) {
-        int count = (int)send((keel_socket_t)stream->fd, data, length, KEEL_SEND_FLAGS);
-        if (count >= 0) return count;
-        int error = socket_error();
-        if (socket_interrupted(error)) continue;
-        if (socket_would_block(error)) tls.BIO_set_flags(bio, BIO_FLAGS_WRITE | BIO_FLAGS_SHOULD_RETRY);
-        return -1;
-    }
+    return tls_bio_transfer(bio, NULL, data, length);
 }
 
 static long tls_bio_ctrl(BIO* bio, int command, long arg, void* ptr) {
@@ -206,13 +207,9 @@ static long tls_bio_ctrl(BIO* bio, int command, long arg, void* ptr) {
 }
 
 static bool tls_load_pair(const char* directory, const char* crypto_name, const char* ssl_name) {
-    char path[1024];
-    int length = snprintf(path, sizeof(path), "%s" TLS_PATH_SEPARATOR "%s", directory, crypto_name);
-    if (length < 0 || (size_t)length >= sizeof(path)) return false;
-    tls_module_t crypto = tls_open(path);
+    tls_module_t crypto = tls_open_in(directory, crypto_name);
     if (!crypto) return false;
-    length = snprintf(path, sizeof(path), "%s" TLS_PATH_SEPARATOR "%s", directory, ssl_name);
-    tls_module_t ssl = length > 0 && (size_t)length < sizeof(path) ? tls_open(path) : NULL;
+    tls_module_t ssl = tls_open_in(directory, ssl_name);
     if (!ssl) goto fail;
 
 #define LOAD_FROM(module, name) do { \
@@ -559,13 +556,10 @@ int64_t keel_tls_peer_cn(int64_t handle, char* output, int64_t capacity) {
     int64_t result = 0;
     if (length > 0 && utf8 && !memchr(utf8, '\0', (size_t)length)) {
         result = length;
-        if (output) {
-            if (capacity <= length) {
-                result = KEEL_TLS_BAD_CONFIG;
-            } else {
-                memcpy(output, utf8, (size_t)length);
-                output[length] = '\0';
-            }
+        if (output && capacity <= length) result = KEEL_TLS_BAD_CONFIG;
+        else if (output) {
+            memcpy(output, utf8, (size_t)length);
+            output[length] = '\0';
         }
     }
     tls.CRYPTO_free(utf8, NULL, 0);
@@ -608,8 +602,9 @@ int64_t keel_tls_read(int64_t handle, char* data, int64_t length, uint64_t deadl
 }
 
 int64_t keel_tls_send_str(int64_t handle, const char* text, uint64_t deadline) {
-    if (!text || strlen(text) > INT64_MAX) return KEEL_TLS_IO_FAILED;
-    return keel_tls_write(handle, text, (int64_t)strlen(text), deadline);
+    if (!text) return KEEL_TLS_IO_FAILED;
+    size_t length = strlen(text);
+    return length > INT64_MAX ? KEEL_TLS_IO_FAILED : keel_tls_write(handle, text, (int64_t)length, deadline);
 }
 
 int64_t keel_tls_send_buffer(int64_t handle, int64_t buffer, uint64_t deadline) {
