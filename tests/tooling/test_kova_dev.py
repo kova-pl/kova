@@ -407,6 +407,10 @@ class EnsureStage0Tests(Fixture):
         status = json.loads(self.cli("status", "--json").stdout)
         for layer in ("stage0", "native_sdk", "compiler", "runtime"):
             self.assertEqual(status[layer]["state"], "HIT", layer)
+        native = Path(status["native_sdk"]["path"])
+        self.assertTrue((native / "manifest.json").is_file())
+        self.assertTrue((native / "keel_backend_libs.rsp").is_file())
+        self.assertTrue(list(native.rglob("libkeel_llvm_bridge.a")))
 
         self.clear_log()
         result = self.cli("build", "--json")
@@ -758,6 +762,18 @@ class CleanTests(Fixture):
             if not path.name.startswith(".")
         )
         self.assertEqual(remaining, sorted(keys[2:]))
+
+    def test_clean_all_removes_the_dev_cache(self):
+        (self.cache / "compiler").mkdir(parents=True)
+        (self.cache / "compiler" / "stale").write_text("x")
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "clean", "--all",
+             "--cache-dir", str(self.cache)],
+            cwd=self.root, env=self.environment(), text=True,
+            capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.cache.exists())
 
 
 if __name__ == "__main__":
