@@ -1,11 +1,20 @@
 """Tests for path-based cold-seed escalation and its CI gate."""
 
 import json
+import os
 from pathlib import Path
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
+
+try:
+    import yaml
+except ImportError:
+    yaml = None
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -13,6 +22,7 @@ SCRIPT = ROOT / "scripts/ci_escalation.py"
 sys.path.insert(0, str(SCRIPT.parent))
 
 from ci_escalation import match_paths
+from configure_github_merge_queue import REQUIRED_CHECKS
 
 
 class EscalationTests(unittest.TestCase):
@@ -131,3 +141,110 @@ class EscalationTests(unittest.TestCase):
     def commit(self, repo):
         self.git(repo, "add", "-A")
         self.git(repo, "commit", "-qm", "Fixture commit")
+
+
+def workflow_jobs(name):
+    text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+    if yaml is not None:
+        return yaml.safe_load(text)["jobs"]
+    jobs = text.split("\njobs:\n", 1)[1]
+    return dict(re.findall(r"^  ([\w-]+):\n(.*?)(?=^  [\w-]+:\n|\Z)", jobs, re.M | re.S))
+
+
+class WorkflowContractTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.jobs = workflow_jobs("ci.yml")
+
+    def test_ci_classifies_and_conditionally_runs_the_cold_seed_job(self):
+        classifier = self.jobs["ci-escalation"]
+        cold = self.jobs["linux-x64-cold-seed"]
+        condition = "${{ needs.ci-escalation.outputs.cold_seed == 'true' }}"
+        output = "${{ steps.classify.outputs.cold_seed }}"
+        if yaml is None:
+            self.assertIn(f"cold_seed: {output}", classifier)
+            self.assertIn("    needs: ci-escalation\n", cold)
+            self.assertIn(f"    if: {condition}\n", cold)
+        else:
+            self.assertEqual(classifier["outputs"]["cold_seed"], output)
+            self.assertEqual(cold["needs"], "ci-escalation")
+            self.assertEqual(cold["if"], condition)
+            classify = next(step for step in classifier["steps"] if step.get("id") == "classify")
+            classifier = classify["run"]
+            verify = next(s for s in cold["steps"] if s.get("name") == "Verify cold-seed bootstrap fixed point")
+            nightly = workflow_jobs("nightly.yml")["linux-x64-cold-seed"]
+            nightly_verify = next(s for s in nightly["steps"] if s.get("name") == verify["name"])
+            self.assertEqual(verify["env"], nightly_verify["env"])
+            self.assertEqual(verify["run"], nightly_verify["run"])
+            cold = verify["run"]
+
+        self.assertIn('python3 scripts/ci_escalation.py --github-output "$GITHUB_OUTPUT"', classifier)
+        self.assertRegex(classifier, r"pull_request\|merge_group\).*--fallback-escalate")
+        self.assertIn("-DCMAKE_C_COMPILER_LAUNCHER=ccache", cold)
+        self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", cold)
+        self.assertIn("bash scripts/verify_bootstrap.sh", cold)
+
+    def test_linux_summary_has_all_dependencies_and_checks_for_skip(self):
+        gate = self.jobs["linux-x64"]
+        required = {"linux-x64-build", "linux-x64-tests", "linux-x64-extras",
+                    "ci-escalation", "linux-x64-cold-seed"}
+        if yaml is None:
+            needs = re.search(r"(?m)^    needs: \[(.+)\]$", gate)
+            self.assertIsNotNone(needs)
+            self.assertEqual(set(needs[1].split(", ")), required)
+            self.assertIn("    if: always()", gate)
+            self.assertIn("needs.linux-x64-cold-seed.result", gate)
+            self.assertIn("needs.ci-escalation.outputs.cold_seed", gate)
+            run = gate.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
+        else:
+            self.assertEqual(set(gate["needs"]), required)
+            self.assertIn("always()", gate["if"])
+            env = gate["steps"][0]["env"]
+            self.assertEqual(env["COLD_SEED_RESULT"], "${{ needs.linux-x64-cold-seed.result }}")
+            self.assertEqual(env["COLD_SEED_REQUIRED"], "${{ needs.ci-escalation.outputs.cold_seed }}")
+            for job in required - {"linux-x64-cold-seed"}:
+                self.assertIn(f"needs.{job}.result", env["REQUIRED_RESULTS"])
+            run = gate["steps"][0]["run"]
+        self.assertIn("false:skipped|true:success", run)
+
+        bash = shutil.which("bash")
+        if bash:
+            for cold_required, result, other, passes in (
+                ("false", "skipped", "success", True),
+                ("true", "success", "success", True),
+                ("true", "failure", "success", False),
+                ("true", "cancelled", "success", False),
+                ("true", "skipped", "success", False),
+                ("false", "skipped", "failure", False),
+                ("", "skipped", "success", False),
+            ):
+                with self.subTest(cold_required=cold_required, result=result, other=other):
+                    check = subprocess.run([bash, "-euc", textwrap.dedent(run)], env={
+                        **os.environ,
+                        "REQUIRED_RESULTS": f"build=success tests={other} extras=success escalation=success",
+                        "COLD_SEED_REQUIRED": cold_required,
+                        "COLD_SEED_RESULT": result,
+                    }, capture_output=True, text=True)
+                    self.assertEqual(check.returncode == 0, passes, check.stdout + check.stderr)
+
+    def test_merge_queue_check_names_stay_intact(self):
+        self.assertEqual(REQUIRED_CHECKS, (
+            "linux-x64", "macos-arm64", "windows-x64",
+            "prebuilt-suites (ubuntu-24.04)", "prebuilt-suites (macos-15)", "cpp-loc-guard",
+        ))
+        loc = workflow_jobs("cpp-loc-guard.yml")
+        for job in (*REQUIRED_CHECKS[:3], "prebuilt-suites"):
+            self.assertIn(job, self.jobs)
+        self.assertIn("cpp-loc-guard", loc)
+        if yaml is None:
+            self.assertIn("runner: [ubuntu-24.04, macos-15]", self.jobs["prebuilt-suites"])
+            for job in (*REQUIRED_CHECKS[:3], "prebuilt-suites"):
+                self.assertNotRegex(self.jobs[job], r"(?m)^    name:")
+            self.assertNotRegex(loc["cpp-loc-guard"], r"(?m)^    name:")
+        else:
+            self.assertEqual(self.jobs["prebuilt-suites"]["strategy"]["matrix"], {
+                "runner": ["ubuntu-24.04", "macos-15"],
+            })
+            for job in (*REQUIRED_CHECKS[:3], "prebuilt-suites"):
+                self.assertEqual(self.jobs[job].get("name", job), job)
+            self.assertEqual(loc["cpp-loc-guard"].get("name", "cpp-loc-guard"), "cpp-loc-guard")
