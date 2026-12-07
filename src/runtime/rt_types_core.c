@@ -91,7 +91,27 @@ static bool is_utf8_boundary(const uint8_t* data, size_t len, size_t idx) {
 
 static keel_str_t inline_text(const uint8_t* data, size_t len) {
     keel_str_t out = {0};
-    if (len) memcpy(out.u.sso.buf, data, len);
+    uint8_t* bytes = out.u.sso.buf;
+#if !defined(__wasm__)
+    // Fixed-width copies inline without reading past the input's last byte.
+    if (len >= 16) {
+        memcpy(bytes, data, 16);
+        memcpy(bytes + len - 8, data + len - 8, 8);
+    } else if (len >= 8) {
+        memcpy(bytes, data, 8);
+        memcpy(bytes + len - 8, data + len - 8, 8);
+    } else if (len >= 4) {
+        memcpy(bytes, data, 4);
+        memcpy(bytes + len - 4, data + len - 4, 4);
+    } else if (len >= 2) {
+        memcpy(bytes, data, 2);
+        bytes[len - 1] = data[len - 1];
+    } else if (len) {
+        bytes[0] = data[0];
+    }
+#else
+    if (len) memcpy(bytes, data, len);
+#endif
     out.u.sso.meta = (uint8_t)len;
     return out;
 }
@@ -278,7 +298,13 @@ KEEL_WASM_ABI void keel_str_value_slice_bytes(keel_str_t* out, const keel_str_t*
         return;
     }
     if ((uint64_t)end > len) end = (int64_t)len;
-    keel_str_value_copy(out, keel_str_data(s) + (size_t)start, (size_t)(end - start), false);
+    const uint8_t* data = keel_str_data(s) + (size_t)start;
+    size_t slice_len = (size_t)(end - start);
+    if (slice_len <= KEEL_STR_INLINE_CAP) {
+        *out = inline_text(data, slice_len);
+        return;
+    }
+    keel_str_value_copy(out, data, slice_len, false);
 }
 
 KEEL_WASM_ABI void keel_str_value_borrow_cstr(keel_str_t* out, const char* s) {
