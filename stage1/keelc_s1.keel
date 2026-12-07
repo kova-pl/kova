@@ -1273,14 +1273,24 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
     defer { unsafe { host_close_project(project) } }
     let arena = ArenaMgr.create(9223372036854775807)
     defer arena.destroy()
-    let encoded = with (mem: arena) { Bytes.owned_from_str(stage1_check_source_snapshot(path, opts, project)) }
+    let encoded = with (mem: arena) {
+        let check = || { return stage1_check_source_snapshot(path, opts, project) }
+        let report = if standard_input_path(path) {
+            check().0
+        } else {
+            let options = frontend_cache_options_key("check-report", opts, project, path)
+            let identity = cacheable_environment_fingerprint("check-source", [options, path])
+            host_frontend_check(project, identity, check)
+        }
+        Bytes.owned_from_str(report)
+    }
     let snapshot = encoded catch { return Err("cannot retain check snapshot") }
     defer snapshot.destroy()
     let text = snapshot.to_str() catch { return Err("invalid check snapshot") }
     return Ok(text)
 }
 
-fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) -> String {
+fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) -> (String, bool) {
     let st = st_new(false)
     configure_annotation_target_triple(st, opts.target)
     write_state_cell(st.check_only, 1)
@@ -1295,7 +1305,8 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
         if opts.syntax_only { parse_program_syntax(st, starts, false) }
         else { let _kir = compile_program_to_kir(st, starts, 0) }
     }
-    return semantic_check_snapshot(st, !opts.syntax_only)
+    let report = semantic_check_snapshot(st, !opts.syntax_only)
+    return (report, error_count(st) == 0)
 }
 
 fn stage1_open_project(input: String, command: String, target: String, system_libs: i64,

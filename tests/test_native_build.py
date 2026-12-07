@@ -581,6 +581,34 @@ pub fn {name}_value() -> i64 {{ return 1 }}
     assert retried == reference, (retried, reference)
 
 
+def test_check_snapshot_cache(work, env):
+    root = work / "check-snapshot"
+    source = root / "main.keel"
+    write(source, "package check_snapshot\nfn main() -> i64 { return 0 }\n")
+    cache = work / "check-cache"
+    env = {**env, "KEEL_CACHE_DIR": str(cache)}
+    command = [compiler, "check", source]
+    cold = run(command, work, env)
+    warm = run(command, work, env)
+    assert warm.stdout == cold.stdout
+    assert "frontend check snapshot hit" in warm.stderr, warm.stderr
+
+    report, = (cache / "frontend-v1/check-reports").glob("*/*.kchk")
+    original = report.read_bytes()
+    assert original.startswith(b"KCHK\x01\x01\0\0"), original[:16]
+    report.write_bytes(original[:-1])
+    recovered = run(command, work, env)
+    assert "invalid frontend check snapshot; rechecking" in recovered.stderr, recovered.stderr
+    assert recovered.stdout == cold.stdout
+    assert report.read_bytes() == original
+
+    write(source, source.read_text().replace("return 0", 'return "invalid"'))
+    broken = run(command, work, env, expect=1)
+    reference = run(command, work, {**env, "KEEL_FRONTEND_CACHE": "0"}, expect=1)
+    assert "frontend check snapshot hit" not in broken.stderr
+    assert broken.stdout == reference.stdout
+
+
 with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     work = Path(directory).resolve()
     env = {**os.environ, "KEEL_CACHE_DIR": str(work / "cache"), "KEEL_DEBUG_FRONTEND": "1"}
@@ -595,3 +623,4 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_incremental_package_cache(work, env)
     test_package_patch_builtin_shadowing(work, env)
     test_package_patch_json_diagnostics(work, env)
+    test_check_snapshot_cache(work, env)

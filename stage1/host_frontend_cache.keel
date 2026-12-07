@@ -912,7 +912,8 @@ fn hfc_restore_loaded(session: HfcSession, entry: HfcEntry) {
     for id in entry.loaded { services.record_loaded(session.project, session.inputs.paths.index_get(id)) }
 }
 
-fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcScope) -> Result[HfcSession, String] {
+fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcScope,
+                    restore_build: bool) -> Result[HfcSession, String] {
     let services = scope.services
     let cache = build_cas_global_root(unsafe { keel_env_get("KEEL_CACHE_DIR") }, hfc_os())
     let normalized_cache = if hfc_os() == "windows" { replace_all(cache, "\\", "/") } else { cache }
@@ -939,6 +940,10 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     session.state_key = cacheable_environment_fingerprint("frontend", [compiler, options_key, dependencies])
     session.key = hfc_entry_key(session.state_key, inputs.files)
 
+    if !restore_build {
+        success = true
+        return Ok(session)
+    }
     let previous = hfc_previous_key(session)
     let manifest_path = hfc_blob("entries", session.key, ".json")
     let current = hfc_read_entry(session, session.key)
@@ -977,22 +982,61 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     return Ok(session)
 }
 
-pub fn host_frontend_begin(project: i64, options_key: String) -> i64 {
+fn hfc_begin(project: i64, options_key: String, restore_build: bool) -> i64 {
     host_frontend_end()
     let Some(scope) = context.get(HFC_SCOPE) else { return 0 }
     if project == 0 { return 0 }
     let enabled = unsafe { keel_env_get("KEEL_FRONTEND_CACHE") }
-    if enabled == "0" || enabled == "false" { return 0 }
+    if enabled == "0" || enabled == "false" || unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" { return 0 }
     let root = hfc_canonical(scope.services.project_root(project))
     if root == "" { return 0 }
-    hno_begin_project(project, root)
-    let session = hfc_open_session(project, root, options_key, scope) catch error {
+    if restore_build { hno_begin_project(project, root) }
+    let session = hfc_open_session(project, root, options_key, scope, restore_build) catch error {
         if let Some(capture) = context.get(HNO_CAPTURE) { hno_abort(capture, error) }
         hfc_debug(error)
         return 0
     }
     hfc_set_session(session)
     return 1
+}
+
+pub fn host_frontend_begin(project: i64, options_key: String) -> i64 {
+    return hfc_begin(project, options_key, true)
+}
+
+pub fn host_frontend_check(project: i64, options_key: String, check: fn() -> (String, bool)) -> String {
+    if hfc_begin(project, options_key, false) == 0 { return check().0 }
+    defer host_frontend_end()
+    let session = hfc_session() ?? { return check().0 }
+    let fs = session.fs
+    let slot = hfc_blob("checks", session.key, ".ref")
+    if let Ok(digest) = fs.read_to_string(slot, 64) {
+        if build_digest_valid(digest) {
+            let cached = hfc_read_snapshot(fs, hfc_blob("check-reports", digest, ".kchk"), digest,
+                StateSnapshotKind.CheckReport, HFC_MANIFEST_LIMIT)
+            if let Ok(report) = cached {
+                hfc_debug("frontend check snapshot hit")
+                return report
+            }
+        }
+        hfc_debug("invalid frontend check snapshot; rechecking")
+    }
+    let (report, checked) = check()
+    if checked {
+        if let Some(current) = hfc_session() {
+            if current.cacheable && current.loaded.len() > 0 {
+                hfc_publish_check(fs, slot, report) catch error { hfc_debug(error) }
+            }
+        }
+    }
+    return report
+}
+
+fn hfc_publish_check(fs: BuildCacheFs, slot: String, report: String) -> Result[void, String] {
+    let digest = try hfc_write_snapshot(fs, "check-reports", ".kchk", StateSnapshotKind.CheckReport,
+        report, HFC_MANIFEST_LIMIT)
+    try fs.mkdir_all(hfc_dirname(slot))
+    return fs.write_atomic(slot, digest)
 }
 
 pub fn host_frontend_mode() -> i64 {
