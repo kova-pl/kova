@@ -532,8 +532,7 @@ jobs:
         env: *prebuilt-smoke-env
         run: *prebuilt-smoke-command
 
-      - &macos-tools
-        name: Install build tools and LLVM
+      - name: Install build tools and LLVM
         run: |
           test "$(uname -m)" = arm64
           brew install cmake ninja llvm lld openssl@3 ccache
@@ -586,8 +585,40 @@ jobs:
       - *prune-cas
       - *save-cas
 
-      - *pack-tests
-      - *upload-tests
+      - name: Configure isolated test compiler cache
+        id: test-cas
+        if: github.event_name != 'push'
+        run: |
+          cache_dir="$RUNNER_TEMP/kova-ci-macos-test-cas"
+          rm -rf "$cache_dir"
+          mkdir -p "$cache_dir"
+          printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
+            "$cache_dir" >> "$GITHUB_ENV"
+
+      - name: 'Test the public Stage-1 compiler and native libraries (shard 1: CGU and odd)'
+        if: github.event_name != 'push' && steps.test-cas.outcome == 'success'
+        run: |
+          set -euo pipefail
+          cgu='^keelc_cgu_codegen_tests$'
+          preset="${BUILD_DIR##*/}"
+          ctest --preset "$preset" -R "$cgu"
+          ctest --preset "$preset" -E "$cgu" -I "1,,2"
+
+      - name: 'Test the public Stage-1 compiler and native libraries (shard 2: even)'
+        if: ${{ !cancelled() && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          cgu='^keelc_cgu_codegen_tests$'
+          preset="${BUILD_DIR##*/}"
+          ctest --preset "$preset" -E "$cgu" -I "2,,2"
+
+      - name: Run discovered pure-Kova test suites
+        if: ${{ !cancelled() && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
+        run: python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" --parallel 4 --timeout 300
+
+      - name: Verify the VS Code LSP stdio client
+        if: ${{ !cancelled() && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
+        run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"
 
   windows-x64-build:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -912,60 +943,8 @@ jobs:
               ;;
           esac
 
-  # Two post-build slots keep macOS within the arm64 runner capacity.
-  macos-arm64-tests:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    needs: macos-arm64-build
-    runs-on: macos-15
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: [1, 2]
-    env:
-      BUILD_DIR: build/macos-arm64-release
-      BUILD_JOB: macos-arm64-build
-      CAS_SHARD_PREFIX: kova-cas-tests-v2-macos-arm64-${{ matrix.shard }}-
-      CAS_MAX_MB: '192'
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - *checkout
-      - *macos-tools
-      - *node
-      - *download-tests
-      - *unpack-tests
-      - *configure-test-cas
-      - *restore-test-cas
-      - name: Test the public Stage-1 compiler and native libraries
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-          # The CGU suite needs a dedicated runner to avoid the 300-second timeout.
-          cgu='^keelc_cgu_codegen_tests$'
-          preset="${BUILD_DIR##*/}"
-          if [[ "$SHARD" == 1 ]]; then
-            ctest --preset "$preset" -R "$cgu"
-            ctest --preset "$preset" -E "$cgu" -I "1,,2"
-          else
-            ctest --preset "$preset" -E "$cgu" -I "2,,2"
-          fi
-
-      - name: Run discovered pure-Kova test suites
-        if: matrix.shard == 2
-        run: python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" --parallel 4 --timeout 300
-
-      - name: Verify the VS Code LSP stdio client
-        if: matrix.shard == 2
-        run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"
-
-      - *prune-cas
-      - *save-test-cas
-
   macos-arm64:
-    needs: [macos-arm64-build, macos-arm64-tests]
+    needs: [macos-arm64-build]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
