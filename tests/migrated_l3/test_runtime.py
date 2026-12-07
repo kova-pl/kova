@@ -871,11 +871,11 @@ static void test_stage1_cli_helpers(void) {
     CHECK(keel_remove_file(file) == 0 && !path_exists(file));
     CHECK(keel_remove_file(file) == -1);
 #if defined(_WIN32)
-    const wchar_t* unicode_file = L".keel_runtime_\x2013.keel";
-    stream = _wfopen(unicode_file, L"wb");
+    const char* unicode_file = ".keel_runtime_\xe2\x80\x93.keel";
+    stream = _wfopen(L".keel_runtime_\x2013.keel", L"wb");
     CHECK(stream != NULL && fclose(stream) == 0);
-    CHECK(keel_file_exists(".keel_runtime_\xe2\x80\x93.keel") == 1);
-    CHECK(DeleteFileW(unicode_file) != 0);
+    CHECK(keel_file_exists(unicode_file) == 1);
+    CHECK(keel_remove_file(unicode_file) == 0 && keel_file_exists(unicode_file) == 0);
 #endif
     const char* name = "KEEL_WAVE1_TEST_ENV";
 #ifdef _WIN32
@@ -911,7 +911,11 @@ static void test_stage1_cli_helpers(void) {
     CHECK(strcmp(keel_rt_host_getenv(unicode_name, &found), "") == 0 && !found);
 
     const char* path = keel_make_temp_dir("keel-\xe9\x9b\xaa-");
-    CHECK(strstr(path, "/keel-\xe9\x9b\xaa-") != NULL && keel_remove_dir(path) == 0);
+    CHECK(strstr(path, "/keel-\xe9\x9b\xaa-") || strstr(path, "\\keel-\xe9\x9b\xaa-"));
+    const char* directory = keel_path_join(path, ".");
+    CHECK(directory && keel_file_exists(directory) == 1);
+    CHECK(keel_remove_dir(path) == 0 && keel_file_exists(directory) == 0);
+    free((void*)directory);
     free((void*)path);
 #endif
 }
