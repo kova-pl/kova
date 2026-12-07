@@ -2,36 +2,22 @@ package keelc_stage1
 
 import build_cas
 import build_dag
+import driver_cli
+import driver_stdio
+import host_artifact_cache
 import host_cache_accel
 import host_frontend_cache
+import host_platform_services
+import host_project_build
+import llvm_ir_lower
 import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import runtime_abi
-import std.collections.{Vec}
+import std.collections.{HashMap, Vec}
 import std.crypto.{sha256_hex_bytes_buf}
 import std.fmt.{Buf}
-import std.text.{contains, split_vec, starts_with}
+import std.text.{contains, find_byte_offset, parse_i64, split_vec, starts_with}
 
 const HNO_MANIFEST_LIMIT: i64 = 4194304
-
-struct HnoFile {
-    path: String,
-    stamp: InputFileStamp,
-    sha256: String,
-}
-
-fn hno_path_valid(path: String) -> bool {
-    return path != "" && !contains(path, "\t") && !contains(path, "\n") && !contains(path, "\r") && !contains(path, "\0")
-}
-
-fn hno_file(path: String, stamp: InputFileStamp) -> Result[HnoFile, String] {
-    let bytes = try hfc_read_bytes(path, 268435456)
-    defer bytes.destroy()
-    let digest = sha256_hex_bytes_buf(bytes)
-    if bytes.len() != stamp.size || !input_stamp_equal(stamp, try hca_file_stamp(path)) {
-        return Err("file changed while hashing " + path)
-    }
-    return Ok(HnoFile { path: path, stamp: stamp, sha256: digest })
-}
 
 fn hno_encode_path(root: String, path: String) -> String {
     let prefix = path_join(root, "")
@@ -89,4 +75,243 @@ fn hno_open_manifest(text: String) -> Result[String, String] {
     let body = str_slice(text, 65, text.len)
     if host_frontend_digest(body) != str_slice(text, 0, 64) { return Err("invalid no-op manifest checksum") }
     return Ok(body)
+}
+
+fn hno_write_manifest(cache: BuildCas, slot: String, header: String, link: HnoLink, rows: String) -> Result[void, String] {
+    let mut out = Buf.new()
+    defer out.close()
+    out.append(header + "\n")
+    hno_write_file(out, "O", link.output.path, link.output)
+    out.append(link.blob + "\n")
+    out.append(rows)
+    let text = hno_seal(out.finish())
+    if text.len > HNO_MANIFEST_LIMIT { return Err("no-op manifest exceeds limit") }
+    try cache.fs.mkdir_all(path_dirname(slot))
+    return cache.fs.write_atomic(slot, text)
+}
+
+fn hno_publish(capture: HnoCapture, root: String, slot: String, key: String) -> Result[void, String] {
+    let link = capture.link.get(0) ?? { return Ok(void) }
+    if capture.project.is_empty() || !hno_unchanged_file(link.output, false) { return Ok(void) }
+    let mut rows = Buf.new()
+    defer rows.close()
+    for entry in capture.files {
+        let file = try hno_file(entry.key, entry.value)
+        hno_write_file(rows, "F", hno_encode_path(capture.cwd, entry.key), file)
+    }
+    for dir in capture.dirs {
+        if !hno_check_directory(dir, link.output.path) { return Err("directory changed during build " + dir.path) }
+        rows.append(f"D\t{hno_encode_path(capture.cwd, dir.path)}\t{dir.stamp}\t{dir.listing}\n")
+    }
+    for entry in capture.aliases {
+        if hfc_canonical(entry.key) != entry.value { return Err("path changed during build " + entry.key) }
+        rows.append(f"A\t{hno_encode_path(capture.cwd, entry.key)}\t{entry.value}\n")
+    }
+    let compiler = try hfc_cached_compiler_digest()
+    let cache = try build_cas_open(root)
+    defer build_cas_close(cache)
+    return hno_write_manifest(cache, slot, key + "\t" + compiler, link, rows.finish())
+}
+
+fn hno_validate_row(line: String, cwd: String, output: String) -> Result[void, String] {
+    let row = split_vec(line, "\t")
+    defer row.destroy()
+    if row.len() < 2 { return Err("incomplete no-op manifest row") }
+    let path = try hno_decode_path(cwd, row.index_get(1))
+    let kind = row.index_get(0)
+    let unchanged = if kind == "F" {
+        hno_unchanged_file(try hno_read_file(row, path), true)
+    } else if kind == "A" {
+        row.len() == 3 && hfc_canonical(path) == row.index_get(2)
+    } else if kind == "D" {
+        if row.len() != 4 { return Err("invalid no-op directory row") }
+        let stamp = parse_i64(row.index_get(2)) ?? { return Err("invalid no-op directory mtime") }
+        let listing = row.index_get(3)
+        if listing != "" && !build_digest_valid(listing) { return Err("invalid no-op directory listing") }
+        hno_check_directory(HnoDirectory { path: path, stamp: stamp, listing: listing }, output)
+    } else { false }
+    if !unchanged { return Err("no-op input changed " + path) }
+    return Ok(void)
+}
+
+fn hno_line(body: String, start: i64) -> Result[i64, String] {
+    return Ok(find_byte_offset(body, "\n", start) ?? { return Err("truncated no-op manifest") })
+}
+
+// Returns true when delivery required a restore. Existing modified outputs
+// always miss, even when a verified blob is available.
+fn hno_hit(cache: BuildCas, slot: String, cwd: String, key: String) -> Result[bool, String] {
+    let body = try hno_open_manifest(try cache.fs.read_to_string(slot, HNO_MANIFEST_LIMIT))
+    let header_end = try hno_line(body, 0)
+    let header = str_slice(body, 0, header_end)
+    if header.len != key.len + 65 || !starts_with(header, key + "\t") ||
+        !build_digest_valid(str_slice(header, key.len + 1, header.len)) { return Err("no-op key changed") }
+    let output_end = try hno_line(body, header_end + 1)
+    let output = split_vec(str_slice(body, header_end + 1, output_end), "\t")
+    defer output.destroy()
+    if output.len() != 8 || output.index_get(0) != "O" { return Err("no-op output missing") }
+    let path = try hno_decode_path(cwd, "a" + output.index_get(1))
+    let file = try hno_read_file(output, path)
+    let blob_end = try hno_line(body, output_end + 1)
+    let blob = str_slice(body, output_end + 1, blob_end)
+    if !build_digest_valid(blob) || blob_end + 1 == body.len { return Err("incomplete no-op manifest") }
+    let resolved = hfc_canonical(path)
+    let restoring = resolved == ""
+    if !restoring && (resolved != path || !hno_unchanged_file(file, false) || unsafe { keel_rt_host_executable_access(path) } != 0) {
+        return Err("no-op output changed")
+    }
+    let mut start = blob_end + 1
+    while start < body.len {
+        let end = try hno_line(body, start)
+        try hno_validate_row(str_slice(body, start, end), cwd, path)
+        start = end + 1
+    }
+    if restoring {
+        let bytes = (try build_cas_get(cache, blob)) ?? { return Err("missing no-op executable blob") }
+        defer bytes.destroy()
+        if bytes.len() != file.stamp.size || sha256_hex_bytes_buf(bytes) != file.sha256 {
+            return Err("no-op executable blob changed")
+        }
+        try hac_deliver_link(path, bytes, true)
+        let updated = HnoFile { path: path, stamp: try hca_file_stamp(path), sha256: file.sha256 }
+        hno_write_manifest(cache, slot, header, HnoLink { output: updated, blob: blob },
+            str_slice(body, blob_end + 1, body.len)) catch {}
+    }
+    return Ok(restoring)
+}
+
+fn hno_eligible(plan: DriverCommandPlan) -> bool {
+    if plan.command != "build" || plan.action != "compile" || plan.syntax_only ||
+        !plan.program_args.is_empty() || !plan.diagnostics.is_empty() { return false }
+    if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) ||
+        unsafe { keel_env_get("KEEL_NOOP_FASTPATH") } == "0" ||
+        unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" ||
+        unsafe { keel_env_get("KEEL_BENCH_BUILD") } == "1" ||
+        unsafe { keel_env_get("KEEL_CRASH_OUT") } != "" ||
+        unsafe { keel_env_get("KEEL_BENCH_COUNTERS_OUT") } != "" { return false }
+    let cgu = unsafe { keel_env_get("KEEL_CGU_CACHE") }
+    let frontend = unsafe { keel_env_get("KEEL_FRONTEND_CACHE") }
+    let target = driver_option(plan, "--target") ?? { "" }
+    if cgu == "0" || cgu == "false" || cgu == "off" ||
+        frontend == "0" || frontend == "false" || starts_with(target, "wasm") { return false }
+    for option in plan.options {
+        let name = option.name
+        // Side outputs and build scripts must run through their usual driver.
+        if name != "-o" && name != "-D" && name != "--opt" && name != "--release" &&
+            name != "--target" && name != "--coro-mode" && name != "--link-lib" &&
+            name != "--global-cache-dir" && name != "--system-libs" && name != "--verify-llvm" &&
+            name != "--timings" && name != "--time-report" && name != "--json" && name != "--format" {
+            return false
+        }
+    }
+    return true
+}
+
+fn hno_request_key(plan: DriverCommandPlan, cwd: String) -> Result[String, String] {
+    let mut out = Buf.new()
+    defer out.close()
+    out.append("keel.noop.v1\n")
+    hca_frame(out, cwd)
+    let compiler = hfc_canonical(unsafe { keel_rt_host_executable() })
+    hca_std_stamp(out, compiler, try hca_file_stamp(compiler))
+    let input = plan.inputs.get(0) ?? { "." }
+    let resolved = hfc_canonical(input)
+    if resolved == "" { return Err("no-op input does not exist") }
+    hca_frame(out, resolved)
+    hca_frame(out, plan.output)
+    hca_frame(out, hpb_host_target())
+    out.append(f"{plan.opt_level}\n")
+    let argc = unsafe { keel_argc() }
+    for index in 0..argc { hca_frame(out, unsafe { keel_argv(index) }) }
+    for name in [
+        "KEEL_CACHE_ACCEL", "KEEL_NO_CACHE", "KEEL_CGU_COUNT", "KEEL_CGU_CACHE", "KEEL_FRONTEND_CACHE",
+        "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR", "KEEL_LOCAL_CACHE_DIR", "KEEL_GLOBAL_CACHE",
+        "KOVA_CACHE_DIR", "KOVA_GLOBAL_CACHE_DIR", "KOVA_LOCAL_CACHE_DIR", "KOVA_GLOBAL_CACHE",
+        "KEEL_SOURCE_ROOT", "KEEL_INSTALLED_ROOT", "KEEL_STD_DIR", "KOVA_STD_DIR",
+        "KEEL_RT_LIB", "KEEL_BACKEND_RSP", "KEEL_LLVM_TOOLS_DIR", "KEEL_LLVM_BRIDGE_EXEC_DIR",
+        "KEEL_BRIDGE_WORKER_CACHE_DIR", "KEEL_BRIDGE_WORKER_NO_CACHE",
+        "KEEL_PREVIEWS", "KEEL_KIR_LOCS", "KEEL_CORO_MODE", "KOVA_CORO_MODE", "KOVA_COMPILER_DEV",
+        "KEEL_SANITIZE_MEM", "KEEL_SANITIZE_QUARANTINE", "KEEL_DEBUG_FRONTEND",
+        "KEEL_CC", "KEEL_CXX", "KOVA_CC", "KOVA_CXX", "KEEL_MACOS_PROGRAM_MIN_VERSION", "KOVA_MACOS_PROGRAM_MIN_VERSION",
+        "PATH", "SDKROOT", "MACOSX_DEPLOYMENT_TARGET", "LIB", "LINK", "_LINK_", "LLD_REPRODUCE",
+    ] { hca_frame(out, unsafe { keel_env_get(name) }) }
+    let roots = host_llvm_default_roots()
+    let runtime = try lil_find_native_runtime_libs(roots, plan.opt_level > 0)
+    for path in [roots.source, host_installed_root(), host_std_root(), runtime.full, runtime.crypto, runtime.compact] {
+        hca_frame(out, hfc_canonical(path))
+    }
+    if host_os() == "macos" { hca_frame(out, hfc_canonical(lil_sdk_root(roots))) }
+    if host_os() == "linux" {
+        let target = LilTarget { kind: 0, triple: hpb_host_target(), data_layout: "" }
+        hca_frame(out, lil_linux_gcc_dir(target))
+        hca_frame(out, lil_linux_loader(target))
+        for name in ["", "Scrt1.o", "crti.o", "crtn.o"] { hca_frame(out, lil_linux_library(target, roots, name)) }
+    }
+    return Ok(host_frontend_digest(out.finish()))
+}
+
+fn hno_timings(plan: DriverCommandPlan, started: i64, restored: bool) -> i64 {
+    if !driver_has_option(plan, "--timings") && !driver_has_option(plan, "--time-report") { return 0 }
+    let elapsed = (unsafe { keel_monotonic_now_ns() } - started) / 1000
+    if driver_has_option(plan, "--json") {
+        let report = host_begin_build_timings()
+        defer host_close_build_timings(report)
+        return host_finish_build_timings(report, "", 2, elapsed, 0, 0, 0, 0, 0, 0)
+    }
+    if plan.json_diagnostics {
+        let delivered = if restored { "true" } else { "false" }
+        let text = "{\"noop_fastpath\":true,\"noop_restored\":" + delivered + ",\"project_resolve_us\":0," +
+            "\"load_lex_us\":0,\"parse_collect_us\":0,\"comptime_us\":0,\"sema_emit_kir_us\":0,\"kir_deserialize_us\":0," +
+            "\"llvm_lower_us\":0,\"llvm_codegen_us\":0,\"lld_link_us\":0,\"cgu_total\":0,\"cgu_hits\":0,\"cgu_misses\":0," +
+            f"\"total_us\":{elapsed}" + "}\n"
+        return if stage1_stdout(text) { 0 } else { 1 }
+    }
+    let report = host_begin_build_timings()
+    defer host_close_build_timings(report)
+    return host_finish_build_timings(report, "", 1, elapsed, 0, 0, 0, 0, 0, 0)
+}
+
+pub fn host_noop_build(plan: DriverCommandPlan, build: fn() -> i64) -> i64 {
+    if !hno_eligible(plan) { return build() }
+    let started = unsafe { keel_monotonic_now_ns() }
+    let wall = unsafe { keel_wall_now_ns() }
+    if wall <= 0 { return build() }
+    let cwd = hfc_canonical(".")
+    if cwd == "" { return build() }
+    let key = hno_request_key(plan, cwd) catch { return build() }
+    let slot = build_cache_path("noop-builds-v1", key)
+    let root = hac_global_cache_root(driver_option(plan, "--global-cache-dir") ?? { "" })
+    if let Ok(fs) = BuildCacheFs.open(root) {
+        let hit = hno_hit(BuildCas { fs: fs }, slot, cwd, key)
+        fs.destroy()
+        if let Ok(restored) = hit { return hno_timings(plan, started, restored) }
+    }
+
+    let project = Vec[i64].new()
+    let output = Vec[String].new()
+    let files = HashMap[String, InputFileStamp].new()
+    let dirs = Vec[HnoDirectory].new()
+    let aliases = HashMap[String, String].new()
+    let link = Vec[HnoLink].new()
+    defer {
+        project.destroy(); output.destroy(); files.destroy()
+        dirs.destroy(); aliases.destroy(); link.destroy()
+    }
+    project.push(0)
+    output.push(if plan.output_specified { plan.output } else { "" })
+    let capture = HnoCapture {
+        cwd: cwd, start: if host_os() == "windows" { wall / 100 + 116444736000000000 } else { wall },
+        project: project, output: output, files: files, dirs: dirs, aliases: aliases, link: link,
+    }
+    let input = hfc_canonical(plan.inputs.get(0) ?? { "." })
+    let start = if hfc_is_directory(input) { input } else { path_dirname(input) }
+    hno_manifest_paths(capture, start) catch { return build() }
+    with (HNO_CAPTURE: capture) {
+        let result = build()
+        if result == 0 {
+            let active = context.get(HNO_CAPTURE) ?? { return result }
+            hno_publish(active, root, slot, key) catch error { hfc_debug("no-op cache skipped: " + error) }
+        }
+        return result
+    }
 }
