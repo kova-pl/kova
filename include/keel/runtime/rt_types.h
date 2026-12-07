@@ -165,10 +165,12 @@ void keel_buf_push_span(int64_t h, const uint8_t* s, size_t n);
 size_t keel_buf_byte_len(int64_t h);
 void keel_buf_push_i64(int64_t h, int64_t v);
 int keel_format_snprintf(char* output, size_t capacity, const char* format, ...);
+#if !defined(KEEL_WASM_MINIMAL)
 /* Status-returning bootstrap variants return -1 on an injected failure. */
 int64_t keel_buf_push_byte_r(int64_t h, int64_t ch);
 int64_t keel_buf_push_str_r(int64_t h, const char* s);
 int64_t keel_buf_push_i64_r(int64_t h, int64_t v);
+#endif
 const char* keel_buf_as_str(int64_t h);
 /* Copy the buffer's current contents into an arena-aware NUL-terminated
  * string. Outside a scoped arena the caller owns the returned bytes. */
