@@ -8,6 +8,7 @@ import std.crypto.{blake3_hex}
 import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str}
 import compile_baseline.r2_release_nonlto_cache.{r2_persistent_object_key}
 import opt.target_layout.{layout_target, llvm_scalar_layout}
+import opt.coro_cgu_unlock.{CoroSpawnEdge, coro_body_affinity, coro_cgu_bucket}
 
 extern "C" fn keel_buf_take_text_value(h: i64) -> i64
 extern "C" fn keel_rt_host_strtod(text: String) -> f64
@@ -80,6 +81,8 @@ pub struct LkpFunc {
     pub signature: LkpSignature,
     pub is_extern: bool,
     pub body: i64 = -1,
+    instruction_start: i64 = 0,
+    instruction_end: i64 = 0,
     pub source: String = "",
     pub location: LkpLocation = LkpLocation {},
     pub source_file: String = "",
@@ -153,6 +156,7 @@ pub struct LkpShard {
     pub key: String,
     pub symbols: Vec[LkpShardSymbol],
     pub defines_vtables: bool,
+    pub lower_coroutines: bool = false,
 }
 
 struct LkpLine {
@@ -3205,7 +3209,9 @@ fn lkp_parse_body(p: LkpParser, range: LkpBodyRange) -> Result[void, String] {
         let _set = f.signature.params.set(i, LkpField { name: binding.text, type_id: binding.index })
         i += 1
     }
+    f.instruction_start = p.module.instructions.len()
     f.body = try lkp_line_block(p, cursor, scope, "ENDFN", "", "")
+    f.instruction_end = p.module.instructions.len()
     try lkp_ending(p, cursor, "ENDFN")
     let _set = p.module.functions.set(range.function_id, f)
     return Ok(void)
@@ -3304,6 +3310,53 @@ pub struct LkpCguOptions {
     pub fingerprint: String = "",
     pub release_nonlto: bool = false,
     pub balance_bodies: bool = false,
+    pub coro_groups: Option[Vec[i64]] = None,
+}
+
+pub fn lkp_coro_groups(module: LkpModule, legacy_spawn: bool) -> Option[Vec[i64]] {
+    if module.version != 2 { return None }
+    let symbols = Vec[u64].new()
+    let names = HashMap[String, i64].new()
+    let calls = Vec[Vec[i64]].new()
+    let roots = Vec[i64].new()
+    let spawns = Vec[CoroSpawnEdge].new()
+    defer {
+        for callees in calls { callees.destroy() }
+        calls.destroy()
+        symbols.destroy()
+        names.destroy()
+        roots.destroy()
+        spawns.destroy()
+    }
+    for i in 0..module.functions.len() {
+        let f = module.functions.index_get(i)
+        // Imported poll ABIs still require the legacy whole-module rewrite.
+        if f.suspension == "may_suspend" { return None }
+        let _name = names.insert(f.signature.name, i)
+        symbols.push(lkp_hash_shard(f.signature.name))
+        calls.push(Vec[i64].new())
+    }
+    for i in 0..module.functions.len() {
+        let f = module.functions.index_get(i)
+        if f.is_extern { continue }
+        if f.suspension == "no_suspend" { roots.push(i) }
+        let callees = calls.index_get(i)
+        for j in f.instruction_start..f.instruction_end {
+            let inst = module.instructions.index_get(j)
+            if inst.opcode == "call" {
+                let name = inst.operands.index_get(0).text
+                if legacy_spawn && name == "keel_vthread_spawn_native" { return None }
+                if let Some(callee) = names.get(name) {
+                    if !module.functions.index_get(callee).is_extern { callees.push(callee) }
+                }
+            } else if legacy_spawn && inst.opcode == "SPAWN_CLOSURE" {
+                let trampoline = names.get(inst.operands.index_get(1).text) ?? { return None }
+                if module.functions.index_get(trampoline).is_extern { return None }
+                spawns.push(CoroSpawnEdge { owner: i, trampoline: trampoline })
+            }
+        }
+    }
+    return Some(coro_body_affinity(symbols, calls, roots, spawns))
 }
 
 fn lkp_source_file_key(file: String) -> String {
@@ -3477,6 +3530,13 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         if defined > 1 { count = if requested < defined { requested } else { defined } }
     }
     let result = Vec[LkpShard].new()
+    let groups = options.coro_groups
+    let mut main_group = -1
+    if let Some(affinity) = groups {
+        for j in 0..module.functions.len() {
+            if module.functions.index_get(j).signature.name == "main" { main_group = affinity.index_get(j); break }
+        }
+    }
     let affinity = files.len() >= 2
     let bucket_weight = total_weight / count
     let mut bucket = 0
@@ -3494,8 +3554,12 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
                 signatures.push(byte_slice(f.source, 0, end))
             }
         } else if name != "main" || count > 1 { signatures.push(lkp_signature_text(module, f)) }
-        if name == "main" { assigned.push(0) }
+        let group = if let Some(affinity) = groups { affinity.index_get(i) } else { -1 }
+        if name == "main" || (group >= 0 && group == main_group) { assigned.push(0) }
         else if f.is_extern { assigned.push(-1) }
+        else if group >= 0 {
+            assigned.push(coro_cgu_bucket(lkp_hash_shard(module.functions.index_get(group).signature.name), count))
+        }
         else if options.balance_bodies {
             // KIR emits related definitions together. Keep that order so LLVM
             // can inline hot helpers while source bytes balance codegen work.
@@ -3546,6 +3610,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         result.push(LkpShard {
             index: i, count: count, defines_vtables: i == 0, key_source: key_source, key: key,
             symbols: lkp_cgu_symbols(module, assigned, i, count, options),
+            lower_coroutines: groups.is_some(),
         })
         i += 1
     }

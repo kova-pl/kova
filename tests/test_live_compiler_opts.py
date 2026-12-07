@@ -1,5 +1,6 @@
 """Exercise optimization modules through the public compiler driver."""
 
+import json
 import os
 import platform
 from pathlib import Path
@@ -91,6 +92,27 @@ fn main() { assert_eq(fast(middle(slow(42))), 42) }
         positions = [next(i for i, line in enumerate(definitions) if f"@keel_fn_{name}(" in line)
                      for name in ("fast", "middle", "slow")]
         self.assertEqual(positions, sorted(positions))
+
+    @unittest.skipUnless(platform.system() in ("Darwin", "Linux"), "native release CGU cache")
+    def test_stackless_spawn_uses_reusable_cgus(self):
+        fixture = Path(__file__).resolve().parent / "fixtures" / "coro_stackless_demo.keel"
+        self.source.write_text(fixture.read_text())
+        output = self.root / "app"
+        env = {**os.environ, "KEEL_CGU_COUNT": "4", "KEEL_CGU_CACHE": "1"}
+        args = ["build", self.source, "--release", "--coro-mode=stackless", "--timings",
+                "--json", "--global-cache-dir", self.root / "cache", "-o", output]
+        cold = json.loads(self.kova(*args, env=env))
+        self.assertGreater(cold["cgu_total"], 1)
+        result = subprocess.run([output], check=True, capture_output=True, text=True, timeout=30)
+        self.assertRegex(result.stderr, r"stackless spawned=[1-9]\d* suspends=[1-9]\d*")
+        # Edit a non-coroutine function body. Unchanged shards can still link
+        # against the edited object while keeping their transformed coroutines.
+        self.source.write_text(self.source.read_text().replace('println("result="', 'println("sum="'))
+        edited = json.loads(self.kova(*args, env=env))
+        self.assertGreater(edited["cgu_hits"], 0)
+        self.assertEqual(edited["cgu_misses"], 1)
+        updated = subprocess.run([output], check=True, capture_output=True, text=True, timeout=30)
+        self.assertEqual(updated.stdout, result.stdout.replace("result=", "sum="))
 
 
 if __name__ == "__main__":
