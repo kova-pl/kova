@@ -6,12 +6,11 @@
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_tls_dyn.h"
-#include "rt_http_internal.h"
 #include "rt_socket_internal.h"
 
+#include <errno.h>
 #include <limits.h>
 #include <stdatomic.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -23,15 +22,12 @@
 #include <sys/uio.h>
 #endif
 
-#define HTTP_BODY_LIMIT 1048576
 #define HTTP_BUFFER_SIZE 16384
-#define HTTP_WIRE_LIMIT (KEEL_HTTP_HEAD_LIMIT + HTTP_BODY_LIMIT)
 #define HTTP_CLOSE_NS 100000000
 #define HTTP_EXCHANGE_NS UINT64_C(15000000000)
 #define HTTP_RATE_GRACE_NS UINT64_C(200000000)
 #define HTTP_MIN_READ_BYTES_PER_SEC UINT64_C(4096)
 #define HTTP_TLS_RECORD_SIZE 16384
-#define HTTP_HEAD_INLINE 256
 #define HTTP_BUF_CACHE_PER_THREAD 4
 #define HTTP_BUF_GLOBAL_CAP 64
 
@@ -60,11 +56,13 @@ struct http_shutdown {
 typedef struct {
     int64_t fd;
     int64_t tls;
-    int64_t reserved; /* Preserves the size reported by keel_http_wire_struct_size. */
     http_peer_t* peer;
     int64_t flags;
     uint64_t header_ns;
     uint64_t idle_ns;
+    uint64_t scan_deadline;
+    uint64_t scan_first_byte;
+    uint64_t scan_progress_deadline;
     int32_t error;
     bool received;
     bool pooled;
@@ -72,11 +70,6 @@ typedef struct {
     size_t end;
     size_t capacity;
     char* data;
-    /* Response heads normally fit inline. Oversized heads spill to head_data,
-     * which is released once the response has been written. */
-    char head_inline[HTTP_HEAD_INLINE];
-    char* head_data;
-    size_t head_capacity;
     size_t allocation_size;
     char host[];
 } http_wire_t;
@@ -436,10 +429,9 @@ static http_wire_t* wire_handle(int64_t handle) {
 }
 
 static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t* peer) {
-    size_t host_size = host ? strlen(host) : 0;
-    int64_t error = KEEL_HTTP_TOO_LARGE;
-    if (host_size > KEEL_HTTP_HEAD_LIMIT - sizeof("Host: []:")) goto failed;
-    const size_t host_capacity = host ? host_size + sizeof("Host: []:") : sizeof("Host: 127.0.0.1:");
+    if (!host) host = "127.0.0.1";
+    const size_t host_capacity = strlen(host) + 1;
+    int64_t error = KEEL_HTTP_OUT_OF_MEMORY;
     const size_t allocation_size = sizeof(http_wire_t) + host_capacity;
     http_wire_t* wire = keel_rt_audit_malloc(allocation_size);
     if (!wire) {
@@ -454,12 +446,7 @@ static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t*
         peer->reading = false;
         keel_os_mutex_unlock(&peer->owner->mutex);
     }
-    if (host) {
-        snprintf(wire->host, host_capacity,
-                 strchr(host, ':') ? "Host: [%s]:" : "Host: %s:", host);
-    } else {
-        memcpy(wire->host, "Host: 127.0.0.1:", sizeof("Host: 127.0.0.1:"));
-    }
+    memcpy(wire->host, host, host_capacity);
     keel_rt_audit_change_handles(1);
     return (int64_t)(intptr_t)wire;
 
@@ -525,7 +512,6 @@ void keel_http_wire_destroy(int64_t handle) {
     http_wire_t* wire = wire_handle(handle);
     if (!wire) return;
     keel_http_wire_disconnect(handle);
-    keel_rt_audit_free(wire->head_data, wire->head_capacity);
     keel_rt_audit_free(wire, wire->allocation_size);
     keel_rt_audit_change_handles(-1);
 }
@@ -666,196 +652,6 @@ int32_t keel_http_wire_wait_readable(int64_t handle) {
     return wire->error;
 }
 
-static bool ows(char c) { return c == ' ' || c == '\t'; }
-
-static const char* field_colon(const char* line, const char* end) {
-    /* strspn stops at the colon or the CR terminating this counted line. */
-    size_t name = strspn(line, KEEL_HTTP_TOKEN_CHARS);
-    if (!name || name >= (size_t)(end - line) || line[name] != ':') return NULL;
-    const char* colon = line + name;
-    return keel_http_field_value(colon + 1, (size_t)(end - colon - 1)) ? colon : NULL;
-}
-
-static bool end_to_end_trailer(const char* line, size_t n) {
-    return !keel_http_field_is(line, n, "content-length") && !keel_http_field_is(line, n, "transfer-encoding") &&
-           !keel_http_field_is(line, n, "host") && !keel_http_field_is(line, n, "connection") &&
-           !keel_http_field_is(line, n, "trailer") && !keel_http_field_is(line, n, "upgrade");
-}
-
-static int hex_value(unsigned char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-
-static const char* quoted_extension(const char* p, const char* end) {
-    for (++p; p < end; ++p) {
-        unsigned char c = (unsigned char)*p;
-        if (c == '"') return p + 1;
-        if (c == '\\') {
-            if (++p == end) break;
-            c = (unsigned char)*p;
-        }
-        if ((c < 32 && c != '\t') || c == 127) break;
-    }
-    return NULL;
-}
-
-static bool chunk_extensions(const char* p, const char* end) {
-    while (p < end) {
-        while (p < end && ows(*p)) ++p;
-        if (p == end || *p++ != ';') return false;
-        while (p < end && ows(*p)) ++p;
-        const char* name = p;
-        p += strspn(p, KEEL_HTTP_TOKEN_CHARS);
-        if (p == name) return false;
-        const char* equals = p;
-        while (equals < end && ows(*equals)) ++equals;
-        if (equals == end || *equals != '=') continue;
-        p = equals + 1;
-        while (p < end && ows(*p)) ++p;
-        if (p == end) return false;
-        if (*p == '"') {
-            p = quoted_extension(p, end);
-            if (!p) return false;
-        } else {
-            const char* value = p;
-            p += strspn(p, KEEL_HTTP_TOKEN_CHARS);
-            if (p == value) return false;
-        }
-    }
-    return true;
-}
-
-/* Cursor offsets survive buffer relocation. A fragmented line is scanned
- * only once, and each complete chunk is validated only once. */
-typedef struct {
-    size_t pos;
-    size_t scan;
-    size_t length;
-    size_t decoded;
-    bool payload;
-    bool trailers;
-} http_chunk_t;
-
-/* Return 1 for a complete body, 0 for missing bytes, or an HTTP error. */
-static int scan_chunks(http_chunk_t* chunk, const char* data, size_t used,
-                       size_t limit, size_t body_limit, char* output) {
-    while (chunk->pos < used) {
-        if (chunk->payload) {
-            size_t end = chunk->pos + chunk->length;
-            if (used < end + 2) return 0;
-            if (data[end] != '\r' || data[end + 1] != '\n' ||
-                memchr(data + chunk->pos, '\0', chunk->length)) return KEEL_HTTP_MALFORMED;
-            if (output) memcpy(output + chunk->decoded, data + chunk->pos, chunk->length);
-            chunk->decoded += chunk->length;
-            chunk->scan = chunk->pos = end + 2;
-            chunk->payload = false;
-            continue;
-        }
-
-        const char* lf = memchr(data + chunk->scan, '\n', used - chunk->scan);
-        if (!lf) {
-            chunk->scan = used;
-            return used - chunk->pos >= KEEL_HTTP_HEAD_LIMIT ? KEEL_HTTP_TOO_LARGE : 0;
-        }
-        const char* line = data + chunk->pos;
-        if (lf == line || lf[-1] != '\r') return KEEL_HTTP_MALFORMED;
-        if ((size_t)(lf - line) >= KEEL_HTTP_HEAD_LIMIT) return KEEL_HTTP_TOO_LARGE;
-        const char* end = lf - 1;
-        chunk->scan = chunk->pos = (size_t)(lf - data) + 1;
-        if (chunk->trailers) {
-            if (line == end) return 1;
-            const char* colon = field_colon(line, end);
-            if (!colon || !end_to_end_trailer(line, (size_t)(colon - line))) return KEEL_HTTP_MALFORMED;
-            continue;
-        }
-
-        const char* p = line;
-        size_t length = 0;
-        int digit;
-        while (p < end && (digit = hex_value((unsigned char)*p)) >= 0) {
-            length = length * 16 + (unsigned)digit;
-            if (length > body_limit - chunk->decoded) return KEEL_HTTP_TOO_LARGE;
-            ++p;
-        }
-        if (p == line || !chunk_extensions(p, end)) return KEEL_HTTP_MALFORMED;
-        if (!length) {
-            chunk->trailers = true;
-        } else {
-            if (limit - chunk->pos < 2 || length > limit - chunk->pos - 2) return KEEL_HTTP_TOO_LARGE;
-            chunk->payload = true;
-            chunk->length = length;
-        }
-    }
-    return 0;
-}
-
-typedef struct {
-    size_t line;
-    size_t scan;
-    size_t end;
-    size_t length;
-    bool has_length;
-    bool has_encoding;
-    bool chunked;
-    int status;
-} http_head_t;
-
-static int scan_head(http_head_t* head, const char* data, size_t used, int32_t response) {
-    while (head->scan < used) {
-        const char* lf = memchr(data + head->scan, '\n', used - head->scan);
-        if (!lf) break;
-        const char* line = data + head->line;
-        if (lf == line || lf[-1] != '\r') return KEEL_HTTP_MALFORMED;
-        const char* end = lf - 1;
-        if (!head->line) {
-            if (!keel_http_field_value(line, (size_t)(end - line))) return KEEL_HTTP_MALFORMED;
-            size_t size = (size_t)(end - line);
-            if (response) {
-                if (size < 13 || memcmp(line, "HTTP/1.1 ", 9) || line[12] != ' ' ||
-                    line[9] < '1' || line[9] > '5' || line[10] < '0' || line[10] > '9' ||
-                    line[11] < '0' || line[11] > '9') return KEEL_HTTP_MALFORMED;
-                head->status = (line[9] - '0') * 100 + (line[10] - '0') * 10 + line[11] - '0';
-            } else if (size < 9 || memcmp(end - 9, " HTTP/1.1", 9)) {
-                return KEEL_HTTP_MALFORMED;
-            }
-        } else if (line == end) {
-            head->end = (size_t)(lf - data) + 1;
-            return head->has_encoding && !head->chunked ? KEEL_HTTP_UNSUPPORTED_ENCODING : 1;
-        } else {
-            const char* colon = field_colon(line, end);
-            if (!colon) return KEEL_HTTP_MALFORMED;
-            size_t name_size = (size_t)(colon - line);
-            if (name_size == 14 && keel_http_field_is(line, name_size, "content-length")) {
-                if (head->has_length || head->has_encoding) return KEEL_HTTP_MALFORMED;
-                head->has_length = true;
-                const char* p = colon + 1;
-                while (p < end && ows(*p)) ++p;
-                if (p == end || *p < '0' || *p > '9') return KEEL_HTTP_MALFORMED;
-                /* Saturate here so a later TE field always rejects the conflict. */
-                while (p < end && *p >= '0' && *p <= '9') {
-                    if (head->length <= HTTP_BODY_LIMIT) head->length = head->length * 10 + (unsigned)(*p - '0');
-                    ++p;
-                }
-                while (p < end && ows(*p)) ++p;
-                if (p != end) return KEEL_HTTP_MALFORMED;
-            } else if (name_size == 17 && keel_http_field_is(line, name_size, "transfer-encoding")) {
-                if (head->has_encoding || head->has_length) return KEEL_HTTP_MALFORMED;
-                head->has_encoding = true;
-                const char* p = colon + 1;
-                while (p < end && ows(*p)) ++p;
-                while (p < end && ows(end[-1])) --end;
-                head->chunked = keel_http_field_is(p, (size_t)(end - p), "chunked");
-            }
-        }
-        head->scan = head->line = (size_t)(lf - data) + 1;
-    }
-    head->scan = used;
-    return 0;
-}
-
 static int64_t tls_status(int64_t count) {
     if (count >= 0) return count;
     return count == KEEL_TLS_TIMED_OUT ? KEEL_HTTP_TIMED_OUT : KEEL_HTTP_IO_FAILED;
@@ -937,23 +733,16 @@ static int64_t fill(http_wire_t* wire, size_t limit, uint64_t deadline) {
     return n;
 }
 
-typedef struct {
-    uint64_t deadline;
-    uint64_t first_byte;
-} http_exchange_progress_t;
-
 /* Buffered bytes belong to the current frame until take() consumes it.
- * Use their rate budget as a readiness deadline so even a silent peer
- * cannot wait past the grace period without sufficient progress. */
-static int64_t fill_frame(http_wire_t* wire, size_t limit, uint64_t header_deadline,
-                          const http_exchange_progress_t* progress) {
+ * Use their rate budget as a readiness deadline even if the peer goes silent. */
+static int64_t fill_frame(http_wire_t* wire, size_t limit, uint64_t header_deadline) {
     uint64_t deadline = earlier_deadline(header_deadline, deadline_after(wire->idle_ns));
-    if (progress->deadline) {
+    if (wire->scan_progress_deadline) {
         uint64_t bytes = wire->end - wire->start;
         uint64_t rate_ns = bytes * UINT64_C(1000000000) / HTTP_MIN_READ_BYTES_PER_SEC;
         if (rate_ns < HTTP_RATE_GRACE_NS) rate_ns = HTTP_RATE_GRACE_NS;
-        deadline = earlier_deadline(deadline, progress->deadline);
-        deadline = earlier_deadline(deadline, deadline_from(progress->first_byte, rate_ns));
+        deadline = earlier_deadline(deadline, wire->scan_progress_deadline);
+        deadline = earlier_deadline(deadline, deadline_from(wire->scan_first_byte, rate_ns));
     }
     return fill(wire, limit, deadline);
 }
@@ -977,91 +766,85 @@ static const char* take(http_wire_t* wire, size_t bytes) {
     return text;
 }
 
-const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t response) {
+int64_t keel_http_wire_scan_begin(int64_t handle, int32_t track_progress, int64_t limit) {
     http_wire_t* wire = wire_handle(handle);
-    if (!wire || wire->fd < 0) return "";
-    if (wire->error) return NULL;
-    if (max_bytes <= 0) return frame_error(wire, KEEL_HTTP_TOO_LARGE);
-    size_t limit = max_bytes < HTTP_WIRE_LIMIT ? (size_t)max_bytes : HTTP_WIRE_LIMIT;
-    size_t head_limit = limit < KEEL_HTTP_HEAD_LIMIT ? limit : KEEL_HTTP_HEAD_LIMIT;
+    if (!wire || wire->fd < 0) return 0;
+    if (wire->error) return wire->error;
+    if (limit <= 0) {
+        frame_error(wire, KEEL_HTTP_TOO_LARGE);
+        return wire->error;
+    }
     uint64_t now = keel_monotonic_now_ns();
-    uint64_t deadline = wire->received ? 0 : deadline_from(now, wire->header_ns);
-    uint64_t first_wait = earlier_deadline(deadline, deadline_from(now, wire->idle_ns));
-    http_exchange_progress_t progress = {.deadline = response ? 0 : deadline_from(now, HTTP_EXCHANGE_NS)};
-    first_wait = earlier_deadline(first_wait, progress.deadline);
+    wire->scan_deadline = wire->received ? 0 : deadline_from(now, wire->header_ns);
+    wire->scan_progress_deadline = track_progress ? deadline_from(now, HTTP_EXCHANGE_NS) : 0;
+    uint64_t first_wait = earlier_deadline(wire->scan_deadline, deadline_from(now, wire->idle_ns));
+    first_wait = earlier_deadline(first_wait, wire->scan_progress_deadline);
     if (wire->peer) {
         int status = prepare_managed_read(wire, first_wait);
-        if (status <= 0) return status ? frame_error(wire, status) : "";
+        if (status <= 0) {
+            if (status < 0) frame_error(wire, status);
+            return status;
+        }
     }
     if (wire->start == wire->end) {
-        int64_t n = fill(wire, head_limit, first_wait);
-        if (!n) {
-            wire_release_data(wire);
-            return "";
-        }
-        if (n < 0) return frame_error(wire, n);
-    }
-    progress.first_byte = keel_monotonic_now_ns();
-    if (wire->received) deadline = deadline_from(progress.first_byte, wire->header_ns);
-    http_head_t head = {0};
-    for (;;) {
-        size_t used = wire->end - wire->start;
-        int status = scan_head(&head, wire->data + wire->start, used < head_limit ? used : head_limit, response);
-        if (status < 0) return frame_error(wire, status);
-        if (status > 0) break;
-        int64_t n = fill_frame(wire, head_limit, deadline, &progress);
-        if (n <= 0) return frame_error(wire, n ? n : KEEL_HTTP_INCOMPLETE);
-    }
-
-    if (response && (head.status < 200 || head.status == 204) && (head.has_length || head.has_encoding))
-        return frame_error(wire, KEEL_HTTP_MALFORMED);
-    if (head.status == 205 && (head.length || head.has_encoding))
-        return frame_error(wire, KEEL_HTTP_MALFORMED);
-    if (response == 2 || (response && keel_http_status_without_body(head.status)))
-        return take(wire, head.end);
-
-    if (head.chunked) {
-        http_chunk_t chunk = {.pos = head.end, .scan = head.end};
-        for (;;) {
-            size_t used = wire->end - wire->start;
-            int status = scan_chunks(&chunk, wire->data + wire->start, used < limit ? used : limit,
-                                     limit, HTTP_BODY_LIMIT, NULL);
-            if (status < 0) return frame_error(wire, status);
-            if (status > 0) return take(wire, chunk.pos);
-            int64_t n = fill_frame(wire, limit, 0, &progress);
-            if (n <= 0) return frame_error(wire, n ? n : KEEL_HTTP_INCOMPLETE);
+        int64_t n = fill(wire, (size_t)limit, first_wait);
+        if (n <= 0) {
+            if (n < 0) frame_error(wire, n);
+            else wire_release_data(wire);
+            return n;
         }
     }
-
-    if (head.length > HTTP_BODY_LIMIT || head.length > limit - head.end)
-        return frame_error(wire, KEEL_HTTP_TOO_LARGE);
-    size_t total = head.end + head.length;
-    while (wire->end - wire->start < total) {
-        int64_t n = fill_frame(wire, limit, 0, &progress);
-        if (n <= 0) return frame_error(wire, n ? n : KEEL_HTTP_INCOMPLETE);
-    }
-    if (memchr(wire->data + wire->start + head.end, '\0', head.length))
-        return frame_error(wire, KEEL_HTTP_MALFORMED);
-    return take(wire, total);
+    wire->scan_first_byte = keel_monotonic_now_ns();
+    if (wire->received) wire->scan_deadline = deadline_from(wire->scan_first_byte, wire->header_ns);
+    return (int64_t)(wire->end - wire->start);
 }
 
-const char* keel_http_wire_recv_tail(int64_t handle, int64_t max_bytes) {
+int64_t keel_http_wire_scan_next(int64_t handle, int32_t header, int64_t limit) {
     http_wire_t* wire = wire_handle(handle);
-    if (!wire || wire->fd < 0 || max_bytes <= 0) return "";
-    if (wire->error) return NULL;
+    if (!wire || wire->fd < 0) return KEEL_HTTP_IO_FAILED;
+    if (wire->error) return wire->error;
+    int64_t n = limit <= 0 ? KEEL_HTTP_TOO_LARGE :
+        fill_frame(wire, (size_t)limit, header ? wire->scan_deadline : 0);
+    if (n <= 0) {
+        frame_error(wire, n ? n : KEEL_HTTP_INCOMPLETE);
+        return wire->error;
+    }
+    return (int64_t)(wire->end - wire->start);
+}
+
+int64_t keel_http_wire_scan_data(int64_t handle) {
+    http_wire_t* wire = wire_handle(handle);
+    if (!wire || !wire->data) return 0;
+    return (int64_t)(intptr_t)(wire->data + wire->start);
+}
+
+const char* keel_http_wire_scan_take(int64_t handle, int64_t length) {
+    http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0 || length <= 0) return "";
+    if ((size_t)length > wire->end - wire->start) return frame_error(wire, KEEL_HTTP_MALFORMED);
+    return take(wire, (size_t)length);
+}
+
+int64_t keel_http_wire_read_to_close(int64_t handle, int64_t max_bytes) {
+    http_wire_t* wire = wire_handle(handle);
+    if (!wire || wire->fd < 0 || max_bytes <= 0) return 0;
+    if (wire->error) return wire->error;
     size_t limit = max_bytes < HTTP_BUFFER_SIZE ? (size_t)max_bytes : HTTP_BUFFER_SIZE;
     if (wire->start == wire->end) {
         int64_t n = fill(wire, limit, deadline_after(wire->idle_ns));
-        if (!n) {
-            wire_release_data(wire);
-            return "";
+        if (n <= 0) {
+            if (n < 0) frame_error(wire, n);
+            else wire_release_data(wire);
+            return n;
         }
-        if (n < 0) return frame_error(wire, n);
     }
     size_t used = wire->end - wire->start;
-    if (used > limit) used = limit;
-    if (memchr(wire->data + wire->start, '\0', used)) return frame_error(wire, KEEL_HTTP_MALFORMED);
-    return take(wire, used);
+    return (int64_t)(used < limit ? used : limit);
+}
+
+void keel_http_wire_scan_fail(int64_t handle, int32_t error) {
+    http_wire_t* wire = wire_handle(handle);
+    if (wire) frame_error(wire, error);
 }
 
 static int64_t wire_send_span(http_wire_t* wire, const char* data, int64_t bytes) {
@@ -1080,8 +863,7 @@ static int64_t wire_send_span(http_wire_t* wire, const char* data, int64_t bytes
 
 int64_t keel_http_wire_send(int64_t handle, const char* data, int64_t bytes) {
     http_wire_t* wire = wire_handle(handle);
-    if (!wire || wire->fd < 0 || !data || bytes < 0 || bytes > HTTP_WIRE_LIMIT) return KEEL_HTTP_IO_FAILED;
-    if (memchr(data, '\0', (size_t)bytes)) return KEEL_HTTP_MALFORMED;
+    if (!wire || wire->fd < 0 || !data || bytes < 0) return KEEL_HTTP_IO_FAILED;
     return wire_send_span(wire, data, bytes);
 }
 
@@ -1148,16 +930,12 @@ int64_t keel_http_wire_send_parts(int64_t handle, const char* head, int64_t head
                                   const char* body, int64_t body_size) {
     http_wire_t* wire = wire_handle(handle);
     if (!wire || wire->fd < 0) return KEEL_HTTP_IO_FAILED;
-    if (!head || head_size < 0 || head_size > KEEL_HTTP_HEAD_LIMIT ||
-        (!body && body_size) || body_size < 0 || body_size > HTTP_BODY_LIMIT ||
-        memchr(head, '\0', (size_t)head_size) ||
-        (body_size && memchr(body, '\0', (size_t)body_size))) {
-        return KEEL_HTTP_MALFORMED;
-    }
+    if (!head || head_size < 0 || (!body && body_size) || body_size < 0 ||
+        head_size > INT64_MAX - body_size) return KEEL_HTTP_IO_FAILED;
     return wire_send_parts(wire, head, (size_t)head_size, body, (size_t)body_size);
 }
 
-/* The frame produced by keel_http_wire_recv already carries a terminator, so
+/* The frame produced by the scanner already carries a terminator, so
  * a body that reaches the end of the frame can alias it instead of paying a
  * second arena copy. */
 const char* keel_http_wire_tail(const char* text, int64_t start) {

@@ -59,8 +59,6 @@ int64_t keel_tcp_send_bytes(int64_t fd, const char* data, int64_t len);
 void keel_tcp_close(int64_t fd);
 uint64_t keel_monotonic_now_ns(void);
 const char* keel_http_wire_tail(const char* text, int64_t start);
-int64_t keel_http_wire_send_parts(int64_t handle, const char* head, int64_t head_size,
-                                  const char* body, int64_t body_size);
 
 #define REQUEST_HEAD "POST / HTTP/1.1\r\nHost: localhost\r\n"
 #define CHUNKED_REQUEST REQUEST_HEAD "Transfer-Encoding: Chunked\r\n\r\n" \
@@ -216,8 +214,17 @@ static bool frame_equals(const char* raw, const char* expected) {
     return equal;
 }
 
+int64_t keel_test_http_frame_length(int64_t handle, int64_t limit, int32_t mode);
+
+static const char* receive_frame(int64_t wire, int64_t limit, int32_t mode) {
+    const int64_t count = keel_test_http_frame_length(wire, limit, mode);
+    if (count < 0) return NULL;
+    if (count == 0) return "";
+    return keel_http_wire_scan_take(wire, count);
+}
+
 static void expect_frame(int64_t wire, const char* expected, int32_t response) {
-    const char* raw = keel_http_wire_recv(wire, max_frame, response);
+    const char* raw = receive_frame(wire, max_frame, response);
     const size_t received = raw ? strlen(raw) : 0;
     if (frame_equals(raw, expected)) return;
     fprintf(stderr, "FAIL: unexpected HTTP frame (mode %d, wire error %d, expected %zu bytes, received %zu)\n",
@@ -288,7 +295,7 @@ static void reject_frame(const char* bytes, int64_t size, int32_t expected, int6
     require(keel_tcp_send_bytes(peers.client, bytes, size) == size, "write rejected frame");
     keel_tcp_close(peers.client);
     peers.client = -1;
-    require(!keel_http_wire_recv(wire, limit, 0), "reject invalid frame");
+    require(!receive_frame(wire, limit, 0), "reject invalid frame");
     require(keel_http_wire_error(wire) == expected, "specific framing error");
     keel_http_wire_destroy(wire);
     close_peers(&peers);
@@ -405,7 +412,7 @@ static void test_wire_tail_aliases(void) {
     const int64_t wire = open_wire(&peers.server, 0);
     require(keel_tcp_send_bytes(peers.client, fixed, sizeof(fixed) - 1) == sizeof(fixed) - 1,
             "write fixed request");
-    const char* raw = keel_http_wire_recv(wire, max_frame, 0);
+    const char* raw = receive_frame(wire, max_frame, 0);
     require(raw != NULL, "receive request frame");
     const char* separator = strstr(raw, "\r\n\r\n");
     require(separator != NULL, "locate request body");
@@ -421,7 +428,7 @@ static void test_wire_tail_aliases(void) {
 static void test_idle_wire_borrows_no_buffer(void) {
     peers_t peers = open_peers();
     const int64_t wire = open_wire(&peers.server, 0);
-    require(keel_http_wire_struct_size() < 512, "wire keeps only its small header and inline response head");
+    require(keel_http_wire_struct_size() < 512, "wire keeps only its small connection state");
     require(keel_http_wire_buffer_capacity(wire) == 0, "idle wire borrows no read buffer");
     require(keel_http_buf_pool_stats().checked_out == 0, "pool starts with no borrowed buffers");
 
@@ -453,7 +460,7 @@ static void test_oversized_body_grows_and_releases(void) {
     require(keel_tcp_send_bytes(peers.client, frame, size) == size, "write body larger than the pooled buffer");
     require(keel_http_wire_wait_readable(wire) == 1, "oversized body becomes readable");
     require(keel_http_wire_buffer_capacity(wire) == 0, "wait does not allocate before the read");
-    require(frame_equals(keel_http_wire_recv(wire, max_frame, 0), frame), "oversized body arrives intact");
+    require(frame_equals(receive_frame(wire, max_frame, 0), frame), "oversized body arrives intact");
     require(keel_http_wire_buffer_capacity(wire) == 0,
             "grown buffer is freed after the complete frame is consumed");
     require(keel_http_buf_pool_stats().checked_out == 0, "oversized growth leaves no pooled lease");
@@ -464,7 +471,7 @@ static void test_oversized_body_grows_and_releases(void) {
 
 static void expect_timeout(int64_t wire) {
     const uint64_t start = keel_monotonic_now_ns();
-    require(!keel_http_wire_recv(wire, max_frame, 0), "stalled read must fail");
+    require(!receive_frame(wire, max_frame, 0), "stalled read must fail");
     require(keel_http_wire_error(wire) == KEEL_HTTP_TIMED_OUT, "stalled read must time out");
     const uint64_t elapsed = keel_monotonic_now_ns() - start;
     require(elapsed >= second / 25 && elapsed < 2 * second, "read returned at its deadline");

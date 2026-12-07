@@ -1,0 +1,101 @@
+//! Counted byte operations shared by HTTP/1.1 framing and parsing.
+
+package std.http
+
+import std.internal.rt.{keel_str_byte_at}
+import std.text.{byte_len}
+
+fn max_head_bytes() -> i64 { return 32768 }
+
+fn scan_byte(address: i64, offset: i64) -> i64 {
+    return builtin.to[i64](unsafe { ptr_load[u8](address, offset) })
+}
+
+fn scan_find(address: i64, start: i64, end: i64, octet: i64) -> i64 {
+    let mut pos = start
+    while pos < end {
+        if scan_byte(address, pos) == octet { return pos }
+        pos += 1
+    }
+    return -1
+}
+
+fn scan_matches(address: i64, start: i64, end: i64, lower: String) -> bool {
+    if end - start != byte_len(lower) { return false }
+    let mut pos = start
+    while pos < end {
+        let ch = scan_byte(address, pos)
+        let folded = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+        if folded != unsafe { keel_str_byte_at(lower, pos - start) } { return false }
+        pos += 1
+    }
+    return true
+}
+
+fn scan_field_value(address: i64, start: i64, end: i64) -> bool {
+    let mut pos = start
+    while pos < end {
+        let ch = scan_byte(address, pos)
+        if (ch < 32 && ch != 9) || ch == 127 { return false }
+        pos += 1
+    }
+    return true
+}
+
+fn scan_field_kind(address: i64, start: i64, colon: i64, end: i64) -> i32 {
+    if colon <= start || !scan_field_value(address, colon + 1, end) { return -1 }
+    if chunk_token(address, start, colon) != colon { return -1 }
+    if scan_matches(address, start, colon, "content-length") { return 1 }
+    if scan_matches(address, start, colon, "transfer-encoding") { return 2 }
+    if scan_matches(address, start, colon, "host") { return 3 }
+    if scan_matches(address, start, colon, "content-type") { return 4 }
+    if scan_matches(address, start, colon, "connection") { return 5 }
+    return 0
+}
+
+fn scan_trailer(address: i64, start: i64, end: i64) -> bool {
+    let colon = scan_find(address, start, end, 58)
+    let kind = scan_field_kind(address, start, colon, end)
+    return kind >= 0 && kind != 1 && kind != 2 && kind != 3 && kind != 5 &&
+        !scan_matches(address, start, colon, "trailer") &&
+        !scan_matches(address, start, colon, "upgrade")
+}
+
+// Offsets survive buffer growth and compaction. 'searched' records bytes
+// already checked for LF when a line spans reads.
+fn scan_line(address: i64, start: i64, searched: i64, size: i64) -> i64 {
+    let lf = scan_find(address, searched, size, 10)
+    if lf < 0 {
+        return if size - start >= max_head_bytes() { -3 } else { -2 }
+    }
+    if lf == start || scan_byte(address, lf - 1) != 13 { return -1 }
+    if lf - start >= max_head_bytes() { return -3 }
+    return lf - 1
+}
+
+fn scan_payload(address: i64, start: i64, end: i64) -> bool {
+    return scan_byte(address, end) == 13 && scan_byte(address, end + 1) == 10 &&
+        scan_find(address, start, end, 0) < 0
+}
+
+fn http_token_byte(ch: i64) -> bool {
+    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
+        ch == 33 || (ch >= 35 && ch <= 39) || ch == 42 || ch == 43 || ch == 45 || ch == 46 ||
+        ch == 94 || ch == 95 || ch == 96 || ch == 124 || ch == 126
+}
+
+fn http_ows(ch: i64) -> bool {
+    return ch == 32 || ch == 9
+}
+
+fn chunk_ows(address: i64, start: i64, end: i64) -> i64 {
+    let mut pos = start
+    while pos < end && http_ows(scan_byte(address, pos)) { pos += 1 }
+    return pos
+}
+
+fn chunk_token(address: i64, start: i64, end: i64) -> i64 {
+    let mut pos = start
+    while pos < end && http_token_byte(scan_byte(address, pos)) { pos += 1 }
+    return pos
+}

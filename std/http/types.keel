@@ -6,13 +6,18 @@ import std.net
 import std.tls
 import std.text
 import std.internal.rt
+import octets
 
 extern "C" fn keel_http_wire_open(fd: i64, tls: i64, host: String) -> i64
 extern "C" fn keel_http_wire_try_open(fd: i64, tls: i64, host: String) -> i64
 extern "C" fn keel_http_wire_tcp_writer(handle: i64) -> i64
 extern "C" fn keel_http_wire_host(handle: i64) -> String
-extern "C" fn keel_http_wire_recv(handle: i64, max_bytes: i64, response: i32) -> String
-extern "C" fn keel_http_wire_recv_tail(handle: i64, max_bytes: i64) -> String
+extern "C" fn keel_http_wire_scan_begin(handle: i64, track_progress: i32, limit: i64) -> i64
+extern "C" fn keel_http_wire_scan_next(handle: i64, header: i32, limit: i64) -> i64
+extern "C" fn keel_http_wire_scan_data(handle: i64) -> i64
+extern "C" fn keel_http_wire_scan_take(handle: i64, length: i64) -> String
+extern "C" fn keel_http_wire_read_to_close(handle: i64, max_bytes: i64) -> i64
+extern "C" fn keel_http_wire_scan_fail(handle: i64, error: i32) -> void
 extern "C" fn keel_http_wire_wait_readable(handle: i64) -> i32
 extern "C" fn keel_http_wire_send(handle: i64, wire: String, bytes: i64) -> i64
 extern "C" fn keel_http_wire_tail(text: String, start: i64) -> String
@@ -242,7 +247,6 @@ impl HttpResponseWithHeaders {
     }
 }
 
-fn max_head_bytes() -> i64 { return 32768 }
 fn max_body_bytes() -> i64 { return 1048576 }
 fn tcp_chunk_bytes() -> i64 { return 4096 }
 fn max_message_bytes() -> i64 { return max_head_bytes() + max_body_bytes() }
@@ -318,16 +322,7 @@ fn header_kind(headers: String, start: i64, colon: i64, end: i64) -> i32 {
         http_wire_octet(headers, colon) != 58 {
         return -1
     }
-    let name = http_slice(headers, start, colon)
-    if !is_token(name) || !is_field_value(http_slice(headers, colon + 1, end)) {
-        return -1
-    }
-    if same_header(name, "content-length") { return 1 }
-    if same_header(name, "transfer-encoding") { return 2 }
-    if same_header(name, "host") { return 3 }
-    if same_header(name, "content-type") { return 4 }
-    if same_header(name, "connection") { return 5 }
-    return 0
+    return scan_field_kind(string_base(headers), start, colon, end)
 }
 
 fn same_header_ci(left: String, right: String) -> bool {
@@ -396,24 +391,24 @@ fn split_target(target: String) -> RequestTarget {
 }
 
 fn parse_content_length(s: String) -> Result[i64, HttpErr] {
-    let size = byte_len(s)
-    if size == 0 {
-        return Err(HttpErr.Malformed)
-    }
+    let length = scan_content_length(string_base(s), 0, byte_len(s))
+    if length < 0 { return Err(HttpErr.Malformed) }
+    if length > max_body_bytes() { return Err(HttpErr.MessageTooLarge) }
+    return Ok(length)
+}
+
+// Saturate the count while checking every byte for decimal syntax.
+fn scan_content_length(address: i64, start: i64, end: i64) -> i64 {
+    if start == end { return -1 }
     let mut length = 0
-    let mut i = 0
-    while i < size {
-        let digit = http_byte(s, i) - 48
-        if digit < 0 || digit > 9 {
-            return Err(HttpErr.Malformed)
-        }
-        length = length * 10 + digit
-        if length > max_body_bytes() {
-            return Err(HttpErr.MessageTooLarge)
-        }
+    let mut i = start
+    while i < end {
+        let digit = scan_byte(address, i) - 48
+        if digit < 0 || digit > 9 { return -1 }
+        if length <= max_body_bytes() { length = length * 10 + digit }
         i += 1
     }
-    return Ok(length)
+    return length
 }
 
 fn valid_host(s: String) -> bool {

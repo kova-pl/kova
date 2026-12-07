@@ -53,6 +53,18 @@ typedef struct {
 
 keel_http_buf_pool_stats_t keel_http_buf_pool_stats(void);
 
+/* One frame buffer for the pure-Kova HTTP/1.1 boundary scanner. The scanner
+ * owns framing decisions; the transport owns buffering, pooling and deadlines.
+ * The read calls return the buffered byte count, zero for clean EOF before a
+ * frame, and a negative KEEL_HTTP_* error. The address is borrowed until
+ * the next read, take, failure, or close on the handle. */
+int64_t keel_http_wire_scan_begin(int64_t handle, int32_t track_progress, int64_t limit);
+int64_t keel_http_wire_scan_next(int64_t handle, int32_t header, int64_t limit);
+int64_t keel_http_wire_scan_data(int64_t handle);
+const char* keel_http_wire_scan_take(int64_t handle, int64_t length);
+int64_t keel_http_wire_read_to_close(int64_t handle, int64_t max_bytes);
+void keel_http_wire_scan_fail(int64_t handle, int32_t error);
+
 /* Durations in monotonic nanoseconds. Zero disables the corresponding
  * configurable timeout. Idle bounds the wait for keep-alive traffic and
  * progress through the header and body.
@@ -60,14 +72,6 @@ keel_http_buf_pool_stats_t keel_http_buf_pool_stats(void);
  * request. It is never refreshed while reading that header. */
 void keel_http_wire_timeouts(int64_t handle, uint64_t header_ns, uint64_t idle_ns);
 
-/* Reads one complete wire frame, including any chunk metadata, into the
- * current allocation context. Empty means clean EOF, NULL means error.
- * response is 0 for a request, 1 for a response, 2 for a HEAD response.
- * Requests also have a 15 s receive budget and a 4096 B/s progress floor
- * with a 200 ms grace period from the first bytes.
- * After a framing or I/O error discard the connection. */
-const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t response);
-const char* keel_http_wire_recv_tail(int64_t handle, int64_t max_bytes);
 int64_t keel_http_wire_send(int64_t handle, const char* wire, int64_t bytes);
 int64_t keel_http_wire_send_parts(int64_t handle, const char* head, int64_t head_size,
                                   const char* body, int64_t body_size);

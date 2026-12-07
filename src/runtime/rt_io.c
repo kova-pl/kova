@@ -16,7 +16,6 @@
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_net_public.h"
-#include "rt_http_internal.h"
 #include "rt_socket_internal.h"
 #if !defined(_WIN32)
 #include <arpa/inet.h>

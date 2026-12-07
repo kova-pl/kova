@@ -349,7 +349,10 @@ static void test_audit_http_wire(void) {
         check(keel_tcp_send_bytes(client, request, request_size) == request_size,
               "send a request large enough to grow the read buffer");
         if (fail_after >= 0) keel_rt_audit_oom_arm(fail_after);
-        const char* frame = keel_http_wire_recv(wire, request_size, 0);
+        int64_t used = keel_http_wire_scan_begin(wire, 1, request_size);
+        while (used > 0 && used < request_size)
+            used = keel_http_wire_scan_next(wire, 0, request_size);
+        const char* frame = used == request_size ? keel_http_wire_scan_take(wire, used) : NULL;
         if (fail_after >= 0) {
             check(!frame && keel_http_wire_error(wire) == KEEL_HTTP_OUT_OF_MEMORY && keel_rt_audit_oom_hits() == 1 &&
                       keel_rt_audit_alloc_total() == before_read.attempts + fail_after + 1,

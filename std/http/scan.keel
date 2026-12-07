@@ -1,0 +1,152 @@
+//! Incremental HTTP/1.1 frame boundaries over a transport-owned byte span.
+
+package std.http
+
+import types
+import parse
+import octets
+
+fn scan_min(left: i64, right: i64) -> i64 {
+    return if left < right { left } else { right }
+}
+
+struct HttpScanState {
+    handle: i64,
+    used: i64,
+}
+
+impl HttpScanState {
+    fn address(self) -> i64 {
+        return unsafe { keel_http_wire_scan_data(self.handle) }
+    }
+
+    fn read(mut self, header: bool, limit: i64) -> i64 {
+        self.used = unsafe { keel_http_wire_scan_next(self.handle, if header { 1 } else { 0 }, limit) }
+        return self.used
+    }
+
+    fn line(mut self, start: i64, header: bool, limit: i64) -> i64 {
+        let mut searched = start
+        while true {
+            let size = scan_min(self.used, limit)
+            let end = scan_line(self.address(), start, searched, size)
+            if end != -2 { return end }
+            searched = size
+            let count = self.read(header, limit)
+            if count < 0 { return count }
+        }
+        return -2
+    }
+}
+
+fn scan_start_line(address: i64, end: i64, response: bool) -> i64 {
+    if !scan_field_value(address, 0, end) { return -1 }
+    if response { return scan_status(address, end) }
+    if end < 9 || !scan_request_version(address, end - 9) { return -1 }
+    return 0
+}
+
+fn scan_request_version(address: i64, pos: i64) -> bool {
+    let version = " HTTP/1.1"
+    let mut i = 0
+    while i < 9 {
+        if scan_byte(address, pos + i) != http_byte(version, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn scan_chunked_frame(mut state: HttpScanState, start: i64, limit: i64) -> i64 {
+    let mut pos = start
+    let mut decoded = 0
+    while true {
+        let end = state.line(pos, false, limit)
+        if end < 0 { return end }
+        let count = read_chunk_size(state.address(), pos, end, max_body_bytes() - decoded) catch error {
+            return match error { HttpErr.MessageTooLarge => -3, _ => -1 }
+        }
+        pos = end + 2
+        if count == 0 { break }
+        let payload_end = pos + count
+        if payload_end + 2 > limit { return -3 }
+        while state.used < payload_end + 2 {
+            let size = state.read(false, limit)
+            if size < 0 { return size }
+        }
+        if !scan_payload(state.address(), pos, payload_end) { return -1 }
+        decoded += count
+        pos = payload_end + 2
+    }
+    while true {
+        let end = state.line(pos, false, limit)
+        if end < 0 { return end }
+        if end == pos { return end + 2 }
+        if !scan_trailer(state.address(), pos, end) { return -1 }
+        pos = end + 2
+    }
+    return -2
+}
+
+fn scan_frame(mut state: HttpScanState, limit: i64, mode: i32) -> i64 {
+    let head_limit = scan_min(limit, max_head_bytes())
+    let line_end = state.line(0, true, head_limit)
+    if line_end < 0 { return line_end }
+    let status = scan_start_line(state.address(), line_end, mode != 0)
+    if status < 0 { return status }
+    let mut pos = line_end + 2
+    let mut length = -1
+    let mut has_encoding = false
+    let mut chunked = false
+    while true {
+        let end = state.line(pos, true, head_limit)
+        if end < 0 { return end }
+        if end == pos {
+            pos += 2
+            break
+        }
+        let address = state.address()
+        let colon = scan_find(address, pos, end, 58)
+        let kind = scan_field_kind(address, pos, colon, end)
+        if kind < 0 { return -1 }
+        if kind == 1 || kind == 2 {
+            if length >= 0 || has_encoding { return -1 }
+            let start = chunk_ows(address, colon + 1, end)
+            let mut stop = end
+            while stop > start && http_ows(scan_byte(address, stop - 1)) { stop -= 1 }
+            if kind == 1 {
+                length = scan_content_length(address, start, stop)
+                if length < 0 { return length }
+            } else {
+                has_encoding = true
+                chunked = scan_matches(address, start, stop, "chunked")
+            }
+        }
+        pos = end + 2
+    }
+    if has_encoding && !chunked { return -6 }
+    if mode != 0 {
+        if !valid_response_framing(status, length, chunked) { return -1 }
+        if mode == 2 || no_content(status) { return pos }
+    }
+    if chunked { return scan_chunked_frame(state, pos, limit) }
+    if length <= 0 { return pos }
+    if length > max_body_bytes() || length > limit - pos { return -3 }
+    let end = pos + length
+    while state.used < end {
+        let size = state.read(false, limit)
+        if size < 0 { return size }
+    }
+    return if scan_find(state.address(), pos, end, 0) >= 0 { -1 } else { end }
+}
+
+// Measure one frame. Take only the returned length so any following
+// message stays buffered on the connection.
+pub fn http_wire_frame_length(handle: i64, max_bytes: i64, mode: i32) -> i64 {
+    let limit = scan_min(max_bytes, max_message_bytes())
+    let used = unsafe { keel_http_wire_scan_begin(handle, if mode == 0 { 1 } else { 0 }, scan_min(limit, max_head_bytes())) }
+    if used <= 0 { return used }
+    let state = HttpScanState { handle: handle, used: used }
+    let end = scan_frame(state, limit, mode)
+    if end < 0 { unsafe { keel_http_wire_scan_fail(handle, builtin.lossy_to[i32](end)) } }
+    return end
+}

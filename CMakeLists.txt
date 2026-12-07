@@ -1904,6 +1904,18 @@ target_compile_definitions(keelc_rt_sync_tests PRIVATE "$<$<COMPILE_LANGUAGE:C>:
 keel_add_runtime_test(io_fs)
 keel_add_runtime_test(net_tls)
 keel_add_runtime_test(http_tls)
+# Share std.http's frame scanner with the native transport test harness.
+set(_keel_http_frame_object "${CMAKE_CURRENT_BINARY_DIR}/http_frame${CMAKE_C_OUTPUT_EXTENSION}")
+set(_keel_http_frame_library "${CMAKE_CURRENT_BINARY_DIR}/http_frame${CMAKE_SHARED_LIBRARY_SUFFIX}")
+add_custom_command(
+    OUTPUT "${_keel_http_frame_object}"
+    BYPRODUCTS "${_keel_http_frame_library}"
+    COMMAND "${CMAKE_COMMAND}" -E env "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+        "${_keel_public_exe}" build "${CMAKE_CURRENT_SOURCE_DIR}/tests/rt_c99/http_frame.keel"
+        --shared --release "--keep-obj=${_keel_http_frame_object}" -o "${_keel_http_frame_library}"
+    DEPENDS keelc "${CMAKE_CURRENT_SOURCE_DIR}/tests/rt_c99/http_frame.keel" ${_keel_std_sources}
+    VERBATIM)
+target_sources(keelc_rt_http_tls_tests PRIVATE "${_keel_http_frame_object}")
 keel_add_runtime_test(os_crypto)
 keel_add_runtime_test(core_mem)
 keel_add_runtime_test(mem_arena_obs)

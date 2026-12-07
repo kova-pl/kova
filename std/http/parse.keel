@@ -5,8 +5,9 @@ package std.http
 import std.text
 import std.fmt
 import std.bytes.{Bytes}
-import std.internal.rt.{bytes_append_span, bytes_text}
+import std.internal.rt.{bytes_append_span, bytes_text, string_base}
 import types
+import octets
 
 struct WireHead {
     line: String,
@@ -51,28 +52,40 @@ fn request_from_head(head: WireHead) -> Result[HttpRequest, HttpErr] {
 }
 
 fn status_from_line(line: String) -> Result[i64, HttpErr] {
+    let address = string_base(line)
     let size = byte_len(line)
-    if size < 13 || !starts_with(line, "HTTP/1.1 ") || http_byte(line, 12) != 32 {
-        return Err(HttpErr.Malformed)
+    let status = scan_status(address, size)
+    if status < 0 || !scan_field_value(address, 13, size) { return Err(HttpErr.Malformed) }
+    return Ok(status)
+}
+
+fn scan_status(address: i64, size: i64) -> i64 {
+    if size < 13 || scan_byte(address, 12) != 32 { return -1 }
+    let prefix = "HTTP/1.1 "
+    let mut i = 0
+    while i < 9 {
+        if scan_byte(address, i) != http_byte(prefix, i) { return -1 }
+        i += 1
     }
-    let a = http_byte(line, 9) - 48
-    let b = http_byte(line, 10) - 48
-    let c = http_byte(line, 11) - 48
-    if a < 1 || a > 5 || b < 0 || b > 9 || c < 0 || c > 9 || !is_field_value(http_slice(line, 13, size)) {
-        return Err(HttpErr.Malformed)
-    }
-    return Ok(a * 100 + b * 10 + c)
+    let a = scan_byte(address, 9) - 48
+    let b = scan_byte(address, 10) - 48
+    let c = scan_byte(address, 11) - 48
+    if a < 1 || a > 5 || b < 0 || b > 9 || c < 0 || c > 9 { return -1 }
+    return a * 100 + b * 10 + c
 }
 
 fn no_content(status: i64) -> bool {
     return status < 200 || status == 204 || status == 205 || status == 304
 }
 
+fn valid_response_framing(status: i64, length: i64, chunked: bool) -> bool {
+    if status < 200 || status == 204 { return length < 0 && !chunked }
+    if status == 205 { return length <= 0 && !chunked }
+    return true
+}
+
 fn response_length(status: i64, fields: HeaderFields) -> Result[i64, HttpErr] {
-    if (status < 200 || status == 204) && (fields.content_length >= 0 || fields.chunked) {
-        return Err(HttpErr.Malformed)
-    }
-    if status == 205 && (fields.content_length > 0 || fields.chunked) {
+    if !valid_response_framing(status, fields.content_length, fields.chunked) {
         return Err(HttpErr.Malformed)
     }
     return Ok(if no_content(status) { 0 } else { fields.content_length })
@@ -304,46 +317,15 @@ fn http_hex_value(ch: i64) -> i64 {
     return -1
 }
 
-fn http_token_byte(ch: i64) -> bool {
-    return (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) ||
-        ch == 33 || (ch >= 35 && ch <= 39) || ch == 42 || ch == 43 || ch == 45 || ch == 46 ||
-        ch == 94 || ch == 95 || ch == 96 || ch == 124 || ch == 126
-}
-
-fn chunk_octet(raw: String, index: i64) -> i64 {
-    return http_wire_octet(raw, index)
-}
-
-fn chunk_has_nul(raw: String, start: i64, end: i64) -> bool {
-    let mut pos = start
-    while pos < end {
-        if chunk_octet(raw, pos) == 0 { return true }
-        pos += 1
-    }
-    return false
-}
-
-fn chunk_ows(raw: String, start: i64, end: i64) -> i64 {
-    let mut pos = start
-    while pos < end && (chunk_octet(raw, pos) == 32 || chunk_octet(raw, pos) == 9) { pos += 1 }
-    return pos
-}
-
-fn chunk_token(raw: String, start: i64, end: i64) -> i64 {
-    let mut pos = start
-    while pos < end && http_token_byte(chunk_octet(raw, pos)) { pos += 1 }
-    return pos
-}
-
-fn chunk_quoted(raw: String, start: i64, end: i64) -> Result[i64, HttpErr] {
+fn chunk_quoted(address: i64, start: i64, end: i64) -> Result[i64, HttpErr] {
     let mut pos = start + 1
     while pos < end {
-        let mut ch = chunk_octet(raw, pos)
+        let mut ch = scan_byte(address, pos)
         if ch == 34 { return Ok(pos + 1) }
         if ch == 92 {
             pos += 1
             if pos >= end { return Err(HttpErr.Malformed) }
-            ch = chunk_octet(raw, pos)
+            ch = scan_byte(address, pos)
         }
         if (ch < 32 && ch != 9) || ch == 127 { return Err(HttpErr.Malformed) }
         pos += 1
@@ -351,22 +333,22 @@ fn chunk_quoted(raw: String, start: i64, end: i64) -> Result[i64, HttpErr] {
     return Err(HttpErr.Malformed)
 }
 
-fn validate_chunk_extensions(raw: String, start: i64, end: i64) -> Result[void, HttpErr] {
+fn validate_chunk_extensions(address: i64, start: i64, end: i64) -> Result[void, HttpErr] {
     let mut pos = start
     while pos < end {
-        pos = chunk_ows(raw, pos, end)
-        if pos == end || chunk_octet(raw, pos) != 59 { return Err(HttpErr.Malformed) }
-        let name = chunk_ows(raw, pos + 1, end)
-        pos = chunk_token(raw, name, end)
+        pos = chunk_ows(address, pos, end)
+        if pos == end || scan_byte(address, pos) != 59 { return Err(HttpErr.Malformed) }
+        let name = chunk_ows(address, pos + 1, end)
+        pos = chunk_token(address, name, end)
         if pos == name { return Err(HttpErr.Malformed) }
-        let equals = chunk_ows(raw, pos, end)
-        if equals < end && chunk_octet(raw, equals) == 61 {
-            let value = chunk_ows(raw, equals + 1, end)
+        let equals = chunk_ows(address, pos, end)
+        if equals < end && scan_byte(address, equals) == 61 {
+            let value = chunk_ows(address, equals + 1, end)
             if value == end { return Err(HttpErr.Malformed) }
-            if chunk_octet(raw, value) == 34 {
-                pos = try chunk_quoted(raw, value, end)
+            if scan_byte(address, value) == 34 {
+                pos = try chunk_quoted(address, value, end)
             } else {
-                pos = chunk_token(raw, value, end)
+                pos = chunk_token(address, value, end)
                 if pos == value { return Err(HttpErr.Malformed) }
             }
         }
@@ -374,45 +356,38 @@ fn validate_chunk_extensions(raw: String, start: i64, end: i64) -> Result[void, 
     return Ok(void)
 }
 
-fn chunk_line(raw: String, start: i64, size: i64) -> Result[i64, HttpErr] {
-    let lf = http_wire_find_octet(raw, start, size, 10)
-    if lf < 0 { return Err(HttpErr.Incomplete) }
-    if lf == start || chunk_octet(raw, lf - 1) != 13 { return Err(HttpErr.Malformed) }
-    if lf - start >= max_head_bytes() { return Err(HttpErr.MessageTooLarge) }
-    return Ok(lf - 1)
+fn chunk_line(address: i64, start: i64, size: i64) -> Result[i64, HttpErr] {
+    let end = scan_line(address, start, start, size)
+    if end == -1 { return Err(HttpErr.Malformed) }
+    if end == -3 { return Err(HttpErr.MessageTooLarge) }
+    if end < 0 { return Err(HttpErr.Incomplete) }
+    return Ok(end)
 }
 
-fn read_chunk_size(raw: String, start: i64, end: i64, available: i64) -> Result[i64, HttpErr] {
+fn read_chunk_size(address: i64, start: i64, end: i64, available: i64) -> Result[i64, HttpErr] {
     let mut pos = start
     let mut size = 0
     while pos < end {
-        let digit = http_hex_value(chunk_octet(raw, pos))
+        let digit = http_hex_value(scan_byte(address, pos))
         if digit < 0 { break }
         size = size * 16 + digit
         if size > available { return Err(HttpErr.MessageTooLarge) }
         pos += 1
     }
     if pos == start { return Err(HttpErr.Malformed) }
-    try validate_chunk_extensions(raw, pos, end)
+    try validate_chunk_extensions(address, pos, end)
     return Ok(size)
 }
 
-fn http_check_trailers(raw: String, start: i64, size: i64) -> Result[void, HttpErr] {
+fn http_check_trailers(address: i64, start: i64, size: i64) -> Result[void, HttpErr] {
     let mut pos = start
     while true {
-        let end = try chunk_line(raw, pos, size)
+        let end = try chunk_line(address, pos, size)
         if end == pos {
             if end + 2 != size { return Err(HttpErr.TrailingData) }
             return Ok(void)
         }
-        let colon = http_wire_find_octet(raw, pos, end, 58)
-        if colon <= pos { return Err(HttpErr.Malformed) }
-        let line = http_slice(raw, pos, end)
-        if http_wire_empty(line) { return Err(HttpErr.MessageTooLarge) }
-        let kind = header_kind(line, 0, colon - pos, end - pos)
-        if kind < 0 || kind == 1 || kind == 2 || kind == 3 || kind == 5 { return Err(HttpErr.Malformed) }
-        let name = http_slice(line, 0, colon - pos)
-        if same_header(name, "trailer") || same_header(name, "upgrade") { return Err(HttpErr.Malformed) }
+        if !scan_trailer(address, pos, end) { return Err(HttpErr.Malformed) }
         pos = end + 2
     }
     return Err(HttpErr.Incomplete)
@@ -424,6 +399,7 @@ pub fn decode_http_chunks(raw: String, offset: i64) -> Result[String, HttpErr] {
     if size > max_message_bytes() { return Err(HttpErr.MessageTooLarge) }
     if offset < 0 || offset > size { return Err(HttpErr.Malformed) }
     if offset == size { return Err(HttpErr.Incomplete) }
+    let address = string_base(raw)
     let capacity = if size - offset < max_body_bytes() { size - offset } else { max_body_bytes() }
     let output = Bytes.with_capacity(capacity) catch { return Err(HttpErr.MessageTooLarge) }
     defer output.destroy()
@@ -431,21 +407,18 @@ pub fn decode_http_chunks(raw: String, offset: i64) -> Result[String, HttpErr] {
     let mut pos = offset
     let mut total = 0
     while true {
-        let end = try chunk_line(raw, pos, size)
-        let count = try read_chunk_size(raw, pos, end, max_body_bytes() - total)
+        let end = try chunk_line(address, pos, size)
+        let count = try read_chunk_size(address, pos, end, max_body_bytes() - total)
         pos = end + 2
         if count == 0 {
-            try http_check_trailers(raw, pos, size)
+            try http_check_trailers(address, pos, size)
             if total == 0 { return Ok("") }
             let text = bytes_text(buffer, total)
             if http_wire_empty(text) { return Err(HttpErr.MessageTooLarge) }
             return Ok(text)
         }
         if count + 2 > size - pos { return Err(HttpErr.Incomplete) }
-        if chunk_octet(raw, pos + count) != 13 || chunk_octet(raw, pos + count + 1) != 10 {
-            return Err(HttpErr.Malformed)
-        }
-        if chunk_has_nul(raw, pos, pos + count) { return Err(HttpErr.Malformed) }
+        if !scan_payload(address, pos, pos + count) { return Err(HttpErr.Malformed) }
         if !bytes_append_span(buffer, raw, pos, pos + count) {
             return Err(HttpErr.Malformed)
         }
