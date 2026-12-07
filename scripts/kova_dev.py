@@ -541,9 +541,11 @@ def locate_keelc(directory: Path) -> Path | None:
     return candidates[0]
 
 
-def stage0_path(cache_dir: Path, lock: dict, target: str) -> Path | None:
+def stage0_path(
+    cache_dir: Path, lock: dict, target: str, *, use_override: bool = True,
+) -> Path | None:
     override = os.environ.get("KOVA_STAGE0")
-    if override:
+    if override and use_override:
         path = Path(override).expanduser()
         if not path.is_file():
             raise DevCacheError(f"KOVA_STAGE0 does not point to a file: {path}")
@@ -1096,10 +1098,14 @@ def build_step(
         "build_dir": str(build_dir),
         "cache_dir": str(cache_dir),
         "global_cache_dir": environment["KEEL_GLOBAL_CACHE_DIR"],
+        "compiler_cache_key": keys["compiler_cache_key"],
+        "runtime_cache_key": keys["runtime_cache_key"],
+        "native_bridge_key": bridge_key,
         "layers": states,
         "restored": False,
         "cmake": False,
         "dry_run": dry_run,
+        "stage0": None,
     }
 
     compiler_slot = None if cold_seed or no_cache else find_slot(
@@ -1140,6 +1146,7 @@ def build_step(
 
     if dry_run:
         stage0 = stage0_path(cache_dir, lock, target)
+        summary["stage0"] = str(stage0) if stage0 is not None else None
         planned, _ = build_plan(
             root, preset, target,
             stage0=stage0, compiler_slot=compiler_slot, runtime_slot=runtime_slot,
@@ -1213,6 +1220,7 @@ def build_step(
         for layer in ("compiler", "runtime", "native_sdk"):
             prune_layer(cache_dir, layer, KEEP_SLOTS)
     summary["populated"] = populated
+    summary["stage0"] = str(stage0) if stage0 is not None else None
     summary["wall_ms"] = round((time.monotonic() - started) * 1000, 1)
     return attach_cas(summary, cache_dir)
 
@@ -1245,7 +1253,7 @@ def status_report(root: Path, cache_dir: Path, preset: str | None) -> dict:
     bridge_key = native_bridge_key(root, lock)
     selected = preset or host_preset()
     build_dir = build_directory(root, selected)
-    stage0 = stage0_path(cache_dir, lock, target)
+    stage0 = stage0_path(cache_dir, lock, target, use_override=False)
     native = find_slot(cache_dir, "native_sdk", bridge_key, target, selected)
     compiler = find_slot(cache_dir, "compiler", keys["compiler_cache_key"], target, selected)
     runtime = find_slot(cache_dir, "runtime", keys["runtime_cache_key"], target, selected)
@@ -1268,6 +1276,10 @@ def status_report(root: Path, cache_dir: Path, preset: str | None) -> dict:
         "preset": selected,
         "build_dir": str(build_dir),
         "cache_dir": str(cache_dir),
+        "compiler_cache_key": keys["compiler_cache_key"],
+        "runtime_cache_key": keys["runtime_cache_key"],
+        "native_bridge_key": bridge_key,
+        "revision": keys.get("revision"),
         "keys": {
             "compiler_cache_key": keys["compiler_cache_key"],
             "runtime_cache_key": keys["runtime_cache_key"],

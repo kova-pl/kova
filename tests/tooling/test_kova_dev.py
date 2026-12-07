@@ -269,11 +269,25 @@ class Stage0Tests(Fixture):
         compiler = self.write_bin("custom-keelc", "#!" + sys.executable + "\nprint('custom')\n")
         environment = {**self.environment(), "KOVA_STAGE0": str(compiler)}
         result = subprocess.run(
-            [sys.executable, "-B", str(SCRIPT), "ensure-stage0"],
+            [sys.executable, "-B", str(SCRIPT), "--root", str(self.root),
+             "ensure-stage0"],
             cwd=self.root, env=environment, text=True, capture_output=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(str(compiler), result.stdout)
+
+    def test_status_reports_cached_stage0_not_override(self):
+        compiler = self.write_bin(
+            "custom-keelc", "#!" + sys.executable + "\nprint('custom')\n"
+        )
+        environment = {**self.environment(), "KOVA_STAGE0": str(compiler)}
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--root", str(self.root),
+             "status", "--json"],
+            cwd=self.root, env=environment, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["stage0"]["state"], "MISS")
 
 
 class StatusTests(Fixture):
@@ -281,6 +295,9 @@ class StatusTests(Fixture):
         result = self.cli("status", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
         document = json.loads(result.stdout)
+        self.assertRegex(document["compiler_cache_key"], r"^[0-9a-f]{64}$")
+        self.assertRegex(document["runtime_cache_key"], r"^[0-9a-f]{64}$")
+        self.assertRegex(document["native_bridge_key"], r"^[0-9a-f]{64}$")
         for name in ("stage0", "native_sdk", "compiler", "runtime"):
             self.assertEqual(document[name]["state"], "MISS")
         self.assertIn("compiler_cache_key", document["keys"])
@@ -457,6 +474,102 @@ class TestCommandTests(Fixture):
         result = self.cli("test", "--no-build", "--suite", "ctest")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(len(self.commands()), 1)
+
+
+class MergedHookTests(Fixture):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write("cmake/kova_cache.cmake", """\
+set(KEEL_PREBUILT_RUNTIME_DIR "" CACHE PATH "runtime")
+set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
+""")
+        git(self.root, "add", "cmake/kova_cache.cmake")
+        git(self.root, "commit", "-q", "-m", "cache hooks")
+
+    def test_partial_stage1_build_uses_stage0_and_cached_native_runtime(self):
+        self.stage0_archive()
+        self.assertEqual(self.cli("build").returncode, 0)
+        self.write("stage1/compiler.keel", "package compiler\n// edit\n")
+        self.clear_log()
+        result = self.cli("build", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["layers"]["compiler"], "MISS")
+        self.assertEqual(summary["layers"]["native_sdk"], "HIT")
+        self.assertEqual(summary["layers"]["runtime"], "HIT")
+        options = {
+            argument.split("=", 1)[0]: argument.split("=", 1)[1]
+            for argument in summary["command"]
+            if argument.startswith("-DKEEL_")
+        }
+        self.assertTrue(options["-DKEEL_PREBUILT_KEELC"])
+        self.assertNotIn("stage1-bin", options["-DKEEL_PREBUILT_KEELC"])
+        self.assertTrue(options["-DKEEL_PREBUILT_LLVM_BRIDGE"])
+        self.assertTrue(options["-DKEEL_PREBUILT_RUNTIME_DIR"])
+        self.assertEqual(options["-DKEEL_PREBUILT_STAGE1_COMPILER"], "")
+
+    def test_partial_runtime_build_reuses_cached_stage1(self):
+        self.stage0_archive()
+        self.assertEqual(self.cli("build").returncode, 0)
+        self.write("src/runtime/runtime.c", "int runtime = 2;\n")
+        self.clear_log()
+        result = self.cli("build", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertEqual(summary["layers"]["compiler"], "HIT")
+        self.assertEqual(summary["layers"]["runtime"], "MISS")
+        options = {
+            argument.split("=", 1)[0]: argument.split("=", 1)[1]
+            for argument in summary["command"]
+            if argument.startswith("-DKEEL_")
+        }
+        cached = Path(options["-DKEEL_PREBUILT_STAGE1_COMPILER"])
+        self.assertTrue(cached.is_file())
+        self.assertIn("compiler", cached.as_posix())
+        self.assertEqual(options["-DKEEL_PREBUILT_KEELC"], "")
+        self.assertEqual(options["-DKEEL_PREBUILT_RUNTIME_DIR"], "")
+        self.assertTrue(options["-DKEEL_PREBUILT_LLVM_BRIDGE"])
+
+    def test_configure_forces_cmake_on_full_hit(self):
+        self.stage0_archive()
+        self.assertEqual(self.cli("build").returncode, 0)
+        self.clear_log()
+        result = self.cli("build", "--configure", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.commands()), 2, self.commands())
+        summary = json.loads(result.stdout)
+        self.assertFalse(summary.get("fast", False))
+
+    def test_ensure_ctest_configured_when_missing(self):
+        self.stage0_archive()
+        self.assertEqual(self.cli("build").returncode, 0)
+        build = self.root / "build" / kova_dev.host_preset()
+        (build / "CTestTestfile.cmake").unlink()
+        self.clear_log()
+        result = self.cli("build", "--ensure-ctest", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.commands()), 2, self.commands())
+        self.assertTrue((build / "CTestTestfile.cmake").is_file())
+
+
+class StatusDetailTests(Fixture):
+    def test_cas_size_and_preset_selection(self):
+        (self.cache / "cas").mkdir(parents=True)
+        (self.cache / "cas" / "entry").write_bytes(b"cas bytes")
+        result = self.cli("status", "--json", "--preset", kova_dev.host_preset())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        self.assertEqual(document["global_cas"]["bytes"], 9)
+        self.assertEqual(document["global_cas"]["files"], 1)
+        self.assertEqual(document["global_cas"]["state"], "HIT")
+        self.assertTrue(document["build_dir"].endswith(kova_dev.host_preset()))
+
+    def test_receipt_reports_match_after_population(self):
+        archive = self.stage0_archive()
+        self.assertIsNotNone(archive)
+        self.assertEqual(self.cli("build").returncode, 0)
+        document = json.loads(self.cli("status", "--json").stdout)
+        self.assertTrue(document["receipt"]["matches"])
 
 
 class CleanTests(Fixture):
