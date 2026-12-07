@@ -107,6 +107,48 @@ static void leave_arena(keel_chunk_mgr_t* arena) {
     keel_chunk_mgr_dispose(arena);
 }
 
+/* The bootstrap seed declares these legacy vector entries directly. */
+extern int64_t keel_ivec_new(void);
+extern int64_t keel_ivec_len(int64_t handle);
+extern int64_t keel_ivec_push(int64_t handle, int64_t value);
+extern int64_t keel_ivec_get(int64_t handle, int64_t index);
+extern int64_t keel_ivec_set(int64_t handle, int64_t index, int64_t value);
+extern int64_t keel_svec_new(void);
+extern int64_t keel_svec_len(int64_t handle);
+extern int64_t keel_svec_push(int64_t handle, const char* value);
+extern const char* keel_svec_get(int64_t handle, int64_t index);
+extern int64_t keel_svec_set(int64_t handle, int64_t index, const char* value);
+
+static void test_legacy_vector_bounds(void) {
+    check(keel_ivec_len(0) == 0 && keel_ivec_get(0, 0) == 0 &&
+              keel_ivec_set(0, 0, 1) == -1, "integer vector null handle");
+    check(keel_svec_len(0) == 0 && strcmp(keel_svec_get(0, 0), "") == 0 &&
+              keel_svec_set(0, 0, "x") == -1, "string vector null handle");
+    keel_chunk_mgr_t* arena = enter_arena();
+    const int64_t integers = keel_ivec_new();
+    const int64_t strings = keel_svec_new();
+    check(integers && strings, "allocate legacy vectors");
+    check(keel_ivec_get(integers, 0) == 0 &&
+              strcmp(keel_svec_get(strings, 0), "") == 0, "legacy vectors start empty");
+    for (int64_t i = 0; i < 33; ++i) {
+        check(keel_ivec_push(integers, i + 1) == i, "grow integer vector");
+        check(keel_svec_push(strings, "x") == i, "grow string vector");
+    }
+    check(keel_ivec_len(integers) == 33 && keel_svec_len(strings) == 33, "legacy vector lengths");
+    const int64_t invalid[] = {INT64_MIN, -1, 33, INT64_MAX};
+    for (size_t i = 0; i < ARRAY_COUNT(invalid); ++i) {
+        check(keel_ivec_get(integers, invalid[i]) == 0 &&
+                  keel_ivec_set(integers, invalid[i], 1) == -1, "integer vector bounds");
+        check(strcmp(keel_svec_get(strings, invalid[i]), "") == 0 &&
+                  keel_svec_set(strings, invalid[i], "x") == -1, "string vector bounds");
+    }
+    check(keel_ivec_get(integers, 32) == 33 && keel_ivec_set(integers, 32, 34) == 0 &&
+              keel_ivec_get(integers, 32) == 34, "last integer vector slot");
+    check(strcmp(keel_svec_get(strings, 32), "x") == 0 && keel_svec_set(strings, 32, "y") == 0 &&
+              strcmp(keel_svec_get(strings, 32), "y") == 0, "last string vector slot");
+    leave_arena(arena);
+}
+
 static bool arena_owns(const keel_chunk_mgr_t* arena, const void* ptr) {
     return ptr && keel_chunk_from_ptr(ptr) == arena->chunk;
 }
@@ -689,6 +731,7 @@ static void test_scoped_requests(void) {
 }
 
 int main(void) {
+    test_legacy_vector_bounds();
     check(!keel_mem_has_scoped_arena(), "tests start without a scoped arena");
 #if defined(KEEL_TEST_ASAN_HEAP_HOOKS)
     check(__sanitizer_install_malloc_and_free_hooks(on_allocation, on_free) > 0, "install sanitizer heap hooks");

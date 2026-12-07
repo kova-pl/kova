@@ -107,25 +107,38 @@ fn zero_hash_block() -> HashBlock {
     return hash_block(zero, zero)
 }
 
-struct ReadHashBlock {
-    words: HashBlock,
-    rest: ByteReader,
+fn hash_byte(input: ByteString, index: i64) -> u32 {
+    return builtin.to[u32](input.at(index) ?? 0)
 }
 
 // Read up to one 64-byte block. Unfilled bytes are zero.
-fn read_hash_block(mut cursor: ByteReader, size: i64, little: bool) -> ReadHashBlock {
+fn read_hash_block(input: ByteString, start: i64, size: i64, little: bool) -> HashBlock {
     let mut words = zero_hash_block()
-    let mut i = 0
-    while i < size {
-        let index = i / 4
-        let in_word = if little { i % 4 } else { 3 - i % 4 }
-        let byte = builtin.to[u32](cursor.byte() ?? 0)
-        let word = words.word(index) | (byte << builtin.truncate[u32](in_word * 8))
-        words = words.replace(index, word)
-        cursor = cursor.advance()
-        i += 1
+    let mut offset = 0
+    while offset + 4 <= size {
+        let index = start + offset
+        let a = hash_byte(input, index)
+        let b = hash_byte(input, index + 1)
+        let c = hash_byte(input, index + 2)
+        let d = hash_byte(input, index + 3)
+        let word = if little { a | (b << 8) | (c << 16) | (d << 24) }
+            else { (a << 24) | (b << 16) | (c << 8) | d }
+        words = words.replace(offset / 4, word)
+        offset += 4
     }
-    return ReadHashBlock { words: words, rest: cursor }
+    if offset < size {
+        let slot = offset / 4
+        let mut word: u32 = 0
+        let mut byte = 0
+        while offset < size {
+            let shift = if little { byte * 8 } else { (3 - byte) * 8 }
+            word |= hash_byte(input, start + offset) << builtin.truncate[u32](shift)
+            offset += 1
+            byte += 1
+        }
+        words = words.replace(slot, word)
+    }
+    return words
 }
 
 fn hash_rotr(x: u32, bits: u32) -> u32 {
@@ -251,22 +264,24 @@ fn sha256_compress(state: HashWords, mut schedule: HashBlock) -> HashWords {
     }
 }
 
-fn sha256_finish(mut state: HashWords, mut cursor: ByteReader, prefix_bytes: u64) -> HashWords {
-    let total = prefix_bytes + builtin.bitcast[u64](cursor.remaining())
+fn sha256_finish(mut state: HashWords, input: ByteString, prefix_bytes: u64) -> HashWords {
+    let size = input.len()
+    let total = prefix_bytes + builtin.bitcast[u64](size)
     let Some(bit_length) = total.checked_mul(8) else {
         assert_eq(0, 1)
         return state
     }
-    while cursor.remaining() >= 64 {
-        let block = read_hash_block(cursor, 64, false)
-        state = sha256_compress(state, block.words)
-        cursor = block.rest
+    let mut offset = 0
+    while size - offset >= 64 {
+        let block = read_hash_block(input, offset, 64, false)
+        state = sha256_compress(state, block)
+        offset += 64
     }
 
-    let remaining = cursor.remaining()
+    let remaining = size - offset
     let slot = remaining / 4
     let shift = builtin.truncate[u32]((3 - remaining % 4) * 8)
-    let mut final_block = read_hash_block(cursor, remaining, false).words
+    let mut final_block = read_hash_block(input, offset, remaining, false)
     final_block = final_block.replace(slot, final_block.word(slot) | (builtin.truncate[u32](128) << shift))
     if remaining >= 56 {
         state = sha256_compress(state, final_block)
@@ -313,7 +328,7 @@ pub fn sha256_hex(input: String) -> String {
 }
 
 pub fn sha256_hex_bytes(input: ByteString) -> String {
-    return hash_hex(sha256_finish(hash_iv(), input.reader(), 0), false)
+    return hash_hex(sha256_finish(hash_iv(), input, 0), false)
 }
 
 pub fn sha256_hex_bytes_buf(input: ByteBuffer) -> String {
@@ -335,12 +350,12 @@ pub fn hmac_sha256_hex(key: String, msg: String) -> String {
 
 pub fn hmac_sha256_hex_bytes(key: ByteString, msg: ByteString) -> String {
     let key_block = if key.len() > 64 {
-        hash_block(sha256_finish(hash_iv(), key.reader(), 0), zero_hash_words())
+        hash_block(sha256_finish(hash_iv(), key, 0), zero_hash_words())
     } else {
-        read_hash_block(key.reader(), key.len(), false).words
+        read_hash_block(key, 0, key.len(), false)
     }
     let inner_state = sha256_compress(hash_iv(), hmac_pad(key_block, 0x36363636))
-    let inner = sha256_finish(inner_state, msg.reader(), 64)
+    let inner = sha256_finish(inner_state, msg, 64)
 
     let outer_state = sha256_compress(hash_iv(), hmac_pad(key_block, 0x5c5c5c5c))
     let mut final_block = hash_block(inner, zero_hash_words())
@@ -432,36 +447,27 @@ impl BlakeOutput {
     }
 }
 
-struct BlakeSubtree {
-    output: BlakeOutput,
-    rest: ByteReader,
-}
-
-fn blake_chunk(mut cursor: ByteReader, chunk: u64, mut size: i64) -> BlakeSubtree {
+fn blake_chunk(input: ByteString, mut offset: i64, chunk: u64, mut size: i64) -> BlakeOutput {
     let mut cv = hash_iv()
     let mut flags: u32 = 1 // CHUNK_START
     while size > 64 {
-        let block = read_hash_block(cursor, 64, true)
-        let output = BlakeOutput { cv: cv, block: block.words, counter: chunk, size: 64, flags: flags }
+        let block = read_hash_block(input, offset, 64, true)
+        let output = BlakeOutput { cv: cv, block: block, counter: chunk, size: 64, flags: flags }
         cv = output.compress(false)
         flags = 0
-        cursor = block.rest
+        offset += 64
         size -= 64
     }
 
-    let block = read_hash_block(cursor, size, true)
-    return BlakeSubtree {
-        output: BlakeOutput {
-            cv: cv, block: block.words, counter: chunk, size: builtin.truncate[u32](size),
-            flags: flags | 2, // CHUNK_END
-        },
-        rest: block.rest,
+    return BlakeOutput {
+        cv: cv, block: read_hash_block(input, offset, size, true), counter: chunk, size: builtin.truncate[u32](size),
+        flags: flags | 2, // CHUNK_END
     }
 }
 
-fn blake_subtree(cursor: ByteReader, chunk: u64, size: i64) -> BlakeSubtree {
+fn blake_subtree(input: ByteString, offset: i64, chunk: u64, size: i64) -> BlakeOutput {
     if size <= 1024 {
-        return blake_chunk(cursor, chunk, size)
+        return blake_chunk(input, offset, chunk, size)
     }
     // The left subtree contains the largest power of two full chunks that
     // leaves at least one byte on the right. Depth is logarithmic in size.
@@ -469,15 +475,12 @@ fn blake_subtree(cursor: ByteReader, chunk: u64, size: i64) -> BlakeSubtree {
     while left_size <= (size - 1) / 2 {
         left_size *= 2
     }
-    let left = blake_subtree(cursor, chunk, left_size)
-    let right = blake_subtree(left.rest, chunk + builtin.bitcast[u64](left_size / 1024), size - left_size)
-    let children = hash_block(left.output.compress(false), right.output.compress(false))
-    return BlakeSubtree {
-        output: BlakeOutput {
-            cv: hash_iv(), block: children, counter: 0, size: 64,
-            flags: 4, // PARENT
-        },
-        rest: right.rest,
+    let left = blake_subtree(input, offset, chunk, left_size)
+    let right = blake_subtree(input, offset + left_size, chunk + builtin.bitcast[u64](left_size / 1024), size - left_size)
+    let children = hash_block(left.compress(false), right.compress(false))
+    return BlakeOutput {
+        cv: hash_iv(), block: children, counter: 0, size: 64,
+        flags: 4, // PARENT
     }
 }
 
@@ -486,8 +489,8 @@ pub fn blake3_hex(input: String) -> String {
 }
 
 pub fn blake3_hex_bytes(input: ByteString) -> String {
-    let root = blake_subtree(input.reader(), 0, input.len())
-    return hash_hex(root.output.compress(true), true)
+    let root = blake_subtree(input, 0, 0, input.len())
+    return hash_hex(root.compress(true), true)
 }
 
 pub fn blake3_hex_bytes_buf(input: ByteBuffer) -> String {
