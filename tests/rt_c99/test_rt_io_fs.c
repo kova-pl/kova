@@ -202,8 +202,8 @@ static void tcp_accept_and_receive(void* arg) {
 static void tcp_write_transfer(void* arg) {
     tcp_transfer_t* test = arg;
     keel_carrier_set_switch_observer(signal_first_park, &test->sending);
-    // Use bounded sends so a single Winsock request cannot queue the transfer.
-    const size_t burst = 64 * 1024;
+    // Keep writes below the send buffer so Winsock can queue several bursts.
+    const size_t burst = 8 * 1024;
     for (size_t sent = 0; sent < test->payload_size;) {
         size_t remaining = test->payload_size - sent;
         size_t size = remaining < burst ? remaining : burst;
