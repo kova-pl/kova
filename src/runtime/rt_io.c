@@ -177,98 +177,6 @@ keel_io_err_t keel_io_engine_close_shielded(keel_io_engine_t* eng, int* fd_slot)
     return KEEL_IO_OK;
 }
 
-keel_io_err_t keel_io_read_all_bounded(keel_reader_t r, uint8_t* out_buf, size_t max_bytes, size_t* out_len) {
-    size_t total = 0;
-    for (;;) {
-        uint8_t tmp[64];
-        size_t chunk_cap = sizeof(tmp);
-        size_t n = 0;
-        keel_io_err_t err = r.read(r.ctx, tmp, chunk_cap, &n);
-        if (err == KEEL_IO_EOF || (err == KEEL_IO_OK && n == 0)) {
-            if (out_len) *out_len = total;
-            return KEEL_IO_OK;
-        }
-        if (err != KEEL_IO_OK) {
-            if (out_len) *out_len = total;
-            return err;
-        }
-        if (total + n > max_bytes) {
-            if (out_len) *out_len = total;
-            return KEEL_IO_LIMIT_EXCEEDED;
-        }
-        if (out_buf) memcpy(out_buf + total, tmp, n);
-        total += n;
-    }
-}
-
-keel_transfer_err_t keel_io_write_all(keel_writer_t w, const uint8_t* data, size_t len, const keel_cancel_state_t* cancel) {
-    keel_transfer_err_t res = {0, KEEL_IO_OK};
-    while (res.transferred < len) {
-        if (cancel && keel_cancel_is_canceled(cancel)) {
-            res.cause = KEEL_IO_CANCELED;
-            return res;
-        }
-        size_t n = 0;
-        keel_io_err_t err = w.write(w.ctx, data + res.transferred, len - res.transferred, &n);
-        res.transferred += n;
-        if (err != KEEL_IO_OK) {
-            res.cause = err;
-            return res;
-        }
-        if (n == 0) {
-            res.cause = KEEL_IO_CLOSED;
-            return res;
-        }
-    }
-    return res;
-}
-
-void keel_conn_pool_init(keel_conn_pool_t* pool, size_t cap) {
-    memset(pool, 0, sizeof(*pool));
-    pool->cap = cap <= KEEL_CONN_POOL_MAX ? cap : KEEL_CONN_POOL_MAX;
-}
-
-int keel_conn_pool_acquire(keel_conn_pool_t* pool, int (*factory)(void)) {
-    for (size_t i = 0; i < pool->cap; ++i) {
-        if (pool->slots[i].alive && !pool->slots[i].in_use && !pool->slots[i].tainted) {
-            pool->slots[i].in_use = true;
-            pool->reused_count++;
-            return (int)i;
-        }
-    }
-    for (size_t i = 0; i < pool->cap; ++i) {
-        if (!pool->slots[i].alive) {
-            int fd = factory ? factory() : (int)(100 + i);
-            if (fd < 0) return -1;
-            pool->slots[i].fd = fd;
-            pool->slots[i].alive = true;
-            pool->slots[i].in_use = true;
-            pool->slots[i].tainted = false;
-            return (int)i;
-        }
-    }
-    return -1;
-}
-
-void keel_conn_pool_mark_tainted(keel_conn_pool_t* pool, int slot_idx) {
-    if (slot_idx >= 0 && (size_t)slot_idx < pool->cap) {
-        pool->slots[slot_idx].tainted = true;
-    }
-}
-
-void keel_conn_pool_release(keel_conn_pool_t* pool, int slot_idx, void (*destroy_fn)(int fd)) {
-    if (slot_idx < 0 || (size_t)slot_idx >= pool->cap) return;
-    keel_conn_slot_t* s = &pool->slots[slot_idx];
-    s->in_use = false;
-    if (s->tainted) {
-        if (destroy_fn && s->fd >= 0) destroy_fn(s->fd);
-        s->fd = -1;
-        s->alive = false;
-        s->tainted = false;
-        pool->evicted_tainted_count++;
-    }
-}
-
 #define KEEL_SOCKET_READ_LIMIT (16 * 1024 * 1024)
 #define KEEL_UDP_PAYLOAD_LIMIT 65507
 
@@ -420,7 +328,7 @@ static size_t socket_readable_size(keel_socket_t fd) {
     return 1;
 }
 
-const char* keel_tcp_recv_chunk(int64_t fd, int64_t max_bytes) {
+const char* keel_tcp_recv_str(int64_t fd, int64_t max_bytes) {
     if (fd < 0 || max_bytes <= 0) return "";
     if (max_bytes > KEEL_SOCKET_READ_LIMIT) max_bytes = KEEL_SOCKET_READ_LIMIT;
     // Probe before allocating. This avoids a full budget charge for a small
@@ -438,10 +346,6 @@ const char* keel_tcp_recv_chunk(int64_t fd, int64_t max_bytes) {
     }
     out[n] = '\0';
     return out;
-}
-
-const char* keel_tcp_recv_str(int64_t fd, int64_t max_bytes) {
-    return keel_tcp_recv_chunk(fd, max_bytes);
 }
 
 static bool tcp_read_exact(int64_t fd, char* data, size_t size) {
@@ -608,34 +512,18 @@ typedef struct {
     size_t rlen;
     char rbuf[16384];
     char wbuf[KEEL_HTTP_HEAD_LIMIT + 1];
-    char host_header[];
 } http_conn_t;
 
-int64_t keel_http_conn_create_for_host(int64_t fd, const char* host) {
-    const size_t host_len = host ? strlen(host) : 0;
-    if (host_len > KEEL_HTTP_HEAD_LIMIT - sizeof("Host: []:")) {
-        keel_tcp_close(fd);
-        return 0;
-    }
-    const size_t header_size = host ? host_len + sizeof("Host: []:") : 1;
-    http_conn_t* conn = malloc(sizeof(*conn) + header_size);
+int64_t keel_http_conn_create(int64_t fd) {
+    http_conn_t* conn = malloc(sizeof(*conn));
     if (conn) {
         conn->fd = fd;
         conn->request_flags = 1;
         conn->rpos = conn->rlen = 0;
-        if (host) {
-            snprintf(conn->host_header, header_size, strchr(host, ':') ? "Host: [%s]:" : "Host: %s:", host);
-        } else {
-            conn->host_header[0] = '\0';
-        }
     } else {
         keel_tcp_close(fd);
     }
     return (int64_t)(intptr_t)conn;
-}
-
-int64_t keel_http_conn_create(int64_t fd) {
-    return keel_http_conn_create_for_host(fd, NULL);
 }
 
 /* An empty buffer is normalized when consuming it. Compact only when the
@@ -818,16 +706,6 @@ int64_t keel_http_conn_send_response(int64_t handle, int64_t status, const char*
 int64_t keel_http_conn_fd(int64_t handle) {
     const http_conn_t* conn = (const http_conn_t*)(intptr_t)handle;
     return conn ? conn->fd : -1;
-}
-
-const char* keel_http_conn_host_header(int64_t handle) {
-    const http_conn_t* conn = (const http_conn_t*)(intptr_t)handle;
-    return conn && conn->host_header[0] ? conn->host_header : "Host: 127.0.0.1:";
-}
-
-int64_t keel_http_conn_request_flags(int64_t handle) {
-    const http_conn_t* conn = (const http_conn_t*)(intptr_t)handle;
-    return conn ? conn->request_flags : 0;
 }
 
 void keel_http_conn_set_request_flags(int64_t handle, int64_t flags) {

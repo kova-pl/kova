@@ -91,11 +91,6 @@ uint64_t keel_io_inflight_id(const keel_inflight_io_t* io);
 bool keel_io_sim_post_cqe(keel_io_loop_t* loop, uint64_t id, keel_io_result_t result);
 
 // Partial-transfer progress error (std.io.TransferErr)
-typedef struct {
-    size_t transferred;
-    keel_io_err_t cause;
-} keel_transfer_err_t;
-
 // Async IoEngine backed by Linux epoll / macOS kqueue / Windows watcher with shielded cleanup
 #if defined(_WIN32)
 typedef struct {
@@ -181,7 +176,6 @@ int64_t keel_tcp_send_bytes(int64_t fd, const char* data, int64_t len);
 /* Read a single available chunk. Peek leaves the bytes in the receive queue. */
 int64_t keel_tcp_recv_bytes(int64_t fd, char* data, int64_t len, int32_t peek);
 const char* keel_tcp_recv_str(int64_t fd, int64_t max_bytes);
-const char* keel_tcp_recv_chunk(int64_t fd, int64_t max_bytes);
 /* Read one Content-Length-framed HTTP/1.1 message. An empty string marks
  * clean EOF before a message. NULL marks a framing, allocation, or I/O error.
  * Serialize reads and discard the stream after a framing error. */
@@ -192,11 +186,7 @@ const char* keel_tcp_recv_http_response(int64_t fd, int64_t max_bytes, int32_t h
 int32_t keel_http_header_kind(const char* headers, int64_t start, int64_t colon, int64_t end);
 /* One owner per HTTP connection. The handle owns the socket. */
 int64_t keel_http_conn_create(int64_t fd);
-/* Copy the host into the connection's HTTP Host header prefix. */
-int64_t keel_http_conn_create_for_host(int64_t fd, const char* host);
-const char* keel_http_conn_host_header(int64_t handle);
 int64_t keel_http_conn_fd(int64_t handle);
-int64_t keel_http_conn_request_flags(int64_t handle);
 void keel_http_conn_set_request_flags(int64_t handle, int64_t flags);
 void keel_http_conn_disconnect(int64_t handle);
 void keel_http_conn_destroy(int64_t handle);
@@ -216,44 +206,6 @@ int64_t keel_udp_local_port(int64_t fd);
 int64_t keel_udp_send_to_loopback(int64_t fd, int64_t port, const char* data, int64_t len);
 const char* keel_udp_recv_from(int64_t fd, int64_t max_bytes);
 void keel_udp_close(int64_t fd);
-
-// Stream Reader / Writer vtable + bounded read + write_all with TransferErr
-typedef struct keel_reader {
-    void* ctx;
-    keel_io_err_t (*read)(void* ctx, uint8_t* buf, size_t len, size_t* out_n);
-} keel_reader_t;
-
-typedef struct keel_writer {
-    void* ctx;
-    keel_io_err_t (*write)(void* ctx, const uint8_t* buf, size_t len, size_t* out_n);
-} keel_writer_t;
-
-// Enforces hard max_bytes ceiling (returns KEEL_IO_LIMIT_EXCEEDED if exceeded)
-keel_io_err_t keel_io_read_all_bounded(keel_reader_t r, uint8_t* out_buf, size_t max_bytes, size_t* out_len);
-
-// Writes all bytes, returning exact `transferred` count on partial write / cancel
-keel_transfer_err_t keel_io_write_all(keel_writer_t w, const uint8_t* data, size_t len, const keel_cancel_state_t* cancel);
-
-// ConnPool[C] with Tainted Eviction state machine
-#define KEEL_CONN_POOL_MAX 16
-typedef struct {
-    int fd;
-    bool in_use;
-    bool tainted;
-    bool alive;
-} keel_conn_slot_t;
-
-typedef struct {
-    keel_conn_slot_t slots[KEEL_CONN_POOL_MAX];
-    size_t cap;
-    uint64_t evicted_tainted_count;
-    uint64_t reused_count;
-} keel_conn_pool_t;
-
-void keel_conn_pool_init(keel_conn_pool_t* pool, size_t cap);
-int keel_conn_pool_acquire(keel_conn_pool_t* pool, int (*factory)(void));
-void keel_conn_pool_mark_tainted(keel_conn_pool_t* pool, int slot_idx);
-void keel_conn_pool_release(keel_conn_pool_t* pool, int slot_idx, void (*destroy_fn)(int fd));
 
 // Blocking C FFI offload wrapper
 typedef int64_t (*keel_blocking_fn_t)(void* arg);

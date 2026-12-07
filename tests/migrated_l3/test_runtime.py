@@ -747,30 +747,7 @@ static void test_rt_task_scope_cancel_and_supervisor(void) {
     keel_chunk_pool_release_64k(&pool, ch, false);
     keel_chunk_pool_destroy(&pool);
 }
-typedef struct { const uint8_t* data; size_t len; size_t pos; } MemReaderCtx;
-static keel_io_err_t mem_read_fn(void* ctx, uint8_t* buf, size_t len, size_t* out_n) {
-    MemReaderCtx* m = ctx;
-    if (m->pos >= m->len) { *out_n = 0; return KEEL_IO_EOF; }
-    size_t n = (m->len - m->pos) < len ? (m->len - m->pos) : len;
-    memcpy(buf, m->data + m->pos, n);
-    m->pos += n;
-    *out_n = n;
-    return KEEL_IO_OK;
-}
-typedef struct { size_t max_before_cancel; size_t written; keel_cancel_state_t* cancel; } PartialWriterCtx;
-static keel_io_err_t partial_write_fn(void* ctx, const uint8_t* buf, size_t len, size_t* out_n) {
-    (void)buf;
-    PartialWriterCtx* w = ctx;
-    size_t chunk = len < 4 ? len : 4;
-    w->written += chunk;
-    *out_n = chunk;
-    if (w->written >= w->max_before_cancel && w->cancel) keel_cancel_trigger(w->cancel);
-    return KEEL_IO_OK;
-}
-static int g_conn_destroyed_count = 0;
-static void on_conn_destroy(int fd) { (void)fd; g_conn_destroyed_count++; }
-
-static void test_rt_io_epoll_transfer_and_connpool(void) {
+static void test_rt_io_engine(void) {
     keel_io_engine_t eng;
     CHECK(keel_io_engine_init(&eng));
     int fds[2] = {-1, -1};
@@ -800,23 +777,6 @@ static void test_rt_io_epoll_transfer_and_connpool(void) {
     CHECK(keel_io_engine_close_shielded(&eng, &fds[0]) == KEEL_IO_OK);
     keel_io_engine_close_shielded(&eng, &fds[1]);
     keel_io_engine_destroy(&eng);
-    const uint8_t payload[21] = "0123456789abcdefghij";
-    MemReaderCtx rctx = {payload, 20, 0};
-    uint8_t out[16];
-    size_t out_n = 0;
-    CHECK(keel_io_read_all_bounded((keel_reader_t){&rctx, mem_read_fn}, out, 10, &out_n) == KEEL_IO_LIMIT_EXCEEDED);
-    keel_cancel_state_t cs;
-    keel_cancel_init(&cs, NULL, 0);
-    PartialWriterCtx wctx = {8, 0, &cs};
-    keel_transfer_err_t te = keel_io_write_all((keel_writer_t){&wctx, partial_write_fn}, payload, 20, &cs);
-    CHECK(te.cause == KEEL_IO_CANCELED && te.transferred == 8);
-    keel_conn_pool_t cp;
-    keel_conn_pool_init(&cp, 4);
-    g_conn_destroyed_count = 0;
-    int s0 = keel_conn_pool_acquire(&cp, NULL);
-    keel_conn_pool_mark_tainted(&cp, s0);
-    keel_conn_pool_release(&cp, s0, on_conn_destroy);
-    CHECK(cp.evicted_tainted_count == 1 && g_conn_destroyed_count == 1);
 }
 
 static void test_rt_std_fs_path_mem_embed_sim_mount(void) {
@@ -1063,7 +1023,7 @@ int64_t keel_test_runtime_cases(void) {
     test_rt_chunk_pool();
     test_rt_std_sync_primitives();
     test_rt_task_scope_cancel_and_supervisor();
-    test_rt_io_epoll_transfer_and_connpool();
+    test_rt_io_engine();
     test_rt_std_fs_path_mem_embed_sim_mount();
     test_rt_multithreaded_atomic_and_mutex();
     test_stage1_cli_helpers();
