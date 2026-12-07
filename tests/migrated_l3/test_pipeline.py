@@ -569,7 +569,9 @@ class ProgramExecutionTests(Case):
         self.assertTrue(llvm.startswith('; ModuleID = '), llvm[:120])
         for name in ('create', 'set_recv', 'set_send', 'set_tick', 'set_canceled', 'status', 'value', 'destroy'):
             self.assertIn(f'@keel_abi_select_{name}(', llvm, name)
-        self.assertRegex(llvm, r'call i64 @keel_abi_select_wait_fair\(i64 [^,\n]+, ptr @select\.cursor[.\d]*\)')
+        cursor = re.search(r'call i64 @keel_abi_select_wait_fair\(i64 [^,\n]+, ptr (@[\w.]+)\)', llvm)
+        self.assertIsNotNone(cursor, "fair select must pass a persistent cursor")
+        self.assertIn(f'{cursor.group(1)} = private global i64 0, align 8', llvm)
 
     def test_generic_channels_round_trip_scalars_and_aggregates(self) -> None:
         source = self.source('channels.keel', 'import std.sync\n\nstruct Small { first: i32, second: u16 }\nstruct Data { value: i64 }\n\nfn main() {\n    let legacy: Channel = Channel[i64].create(2)\n    defer legacy.destroy()\n    legacy.send(-42) catch { assert_eq(0, 1) }\n    assert_eq(legacy.try_recv() ?? 0, -42)\n\n    let bits = Channel[bool].create(1)\n    defer bits.destroy()\n    bits.send(true) catch { assert_eq(0, 1) }\n    assert_eq(if bits.try_recv() ?? false { 1 } else { 0 }, 1)\n\n    let numbers = Channel[f64].create(1)\n    defer numbers.destroy()\n    numbers.send(-1.5) catch { assert_eq(0, 1) }\n    assert_eq(if (numbers.try_recv() ?? 0.0) == -1.5 { 1 } else { 0 }, 1)\n\n    let small = Channel[Small].create(1)\n    defer small.destroy()\n    small.send(Small { first: -7, second: 49 }) catch { assert_eq(0, 1) }\n    let item = small.try_recv() ?? Small { first: 0, second: 0 }\n    assert_eq((item.first as i64) + (item.second as i64), 42)\n\n    let references = Channel[ref Data].create(1)\n    defer references.destroy()\n    let data = new Data { value: 42 }\n    references.send(data) catch { assert_eq(0, 1) }\n    let received = references.try_recv() ?? data\n    assert_eq(received.value, 42)\n}\n')
