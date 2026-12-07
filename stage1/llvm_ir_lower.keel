@@ -15,6 +15,7 @@ import std.path.components.{PathView}
 import std.collections.{Vec, HashMap}
 import std.text.{split_vec, replace_all, contains, parse_i64}
 import std.internal.rt.{keel_buf_free}
+import compile_baseline.r1_llvm_cgu_lifecycle.{r1_with_llvm_cgu}
 import compile_baseline.s1_bounded_emit_buf.{s1_emit_append_native, s1_emit_reuse_native}
 import opt.scratch_arena.{ScratchArena}
 
@@ -5575,8 +5576,17 @@ fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec
                    object: String) -> Result[void, String] {
     let storage = Vec[Bytes].new()
     defer lil_free_storage(storage)
-    let cgu = try lil_cgu_open(options, kind <= 2, storage)
-    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    return r1_with_llvm_cgu(
+        || { return lil_cgu_open(options, kind <= 2, storage) },
+        |cgu: LilCgu| { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } },
+        |cgu: LilCgu| {
+            return lil_emit_shard(backend, selection, nodes, parsed, options, kind, target, cgu, object, storage)
+        })
+}
+
+fn lil_emit_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
+                  parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
+                  cgu: LilCgu, object: String, storage: Vec[Bytes]) -> Result[void, String] {
     // Once LLVM owns the parsed module, release the lowering tables and IR
     // text before the object-emission worker loads its own copy of the module.
     let scratch = ArenaMgr.create(9223372036854775807)
