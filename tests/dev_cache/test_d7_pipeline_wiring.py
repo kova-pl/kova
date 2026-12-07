@@ -129,7 +129,10 @@ release_fast:
     def test_stage1_mainline_hooks_present_and_clean(self) -> None:
         cli_src = (REPO_ROOT / "stage1/driver_cli.keel").read_text(encoding="utf-8")
         main_src = (REPO_ROOT / "stage1/driver_main.keel").read_text(encoding="utf-8")
-        bmeta_src = (REPO_ROOT / "stage1/bmeta.keel").read_text(encoding="utf-8")
+        bmeta_src = "\n".join(
+            path.read_text(encoding="utf-8")
+            for path in sorted((REPO_ROOT / "stage1").glob("bmeta*.keel"))
+        )
         engine_src = (REPO_ROOT / "stage1/build_engine.keel").read_text(encoding="utf-8")
         cas_src = (REPO_ROOT / "stage1/build_cas.keel").read_text(encoding="utf-8")
 
