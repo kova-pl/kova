@@ -270,13 +270,12 @@ def relative_import_candidates(source, parts, stage1):
     )))
 
 
-def stage1_import_candidates(parts, stage1):
+def stage1_import_candidates(source, parts, stage1):
     relative = parts[1:]
     leaf = parts[-1] + ".keel"
     return tuple(dict.fromkeys((
         stage1.joinpath(*relative[:-1], leaf),
-        stage1 / leaf,
-        stage1.joinpath(*relative, leaf),
+        *relative_import_candidates(source, parts, stage1),
     )))
 
 
@@ -292,7 +291,7 @@ def resolve_import(source, name, root):
     if first == "rt" and len(parts) > 1:
         return first_module_path(module_candidates(root / "rt", parts[1:]))
     if first == "stage1" and len(parts) > 1:
-        return first_module_path(stage1_import_candidates(parts, stage1))
+        return first_module_path(stage1_import_candidates(source, parts, stage1))
     if first == "x" and len(parts) > 1:
         return None
 

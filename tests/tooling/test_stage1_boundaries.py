@@ -335,15 +335,21 @@ class Stage1BoundaryTests(unittest.TestCase):
             )
             self.assertEqual(resolve_import(source, "stage1.explicit_flat", root), flat)
 
-        with self.subTest("explicit stage1 nested fallback"):
-            nested = self.write_module(
+        with self.subTest("explicit stage1 nested fallback retains stage1 prefix"):
+            self.write_module(
                 root,
                 "stage1/explicit_nested/explicit_nested.keel",
                 "fn explicit_nested() -> i64 { return 0 }\n",
             )
+            self.assertIsNone(resolve_import(source, "stage1.explicit_nested", root))
+            retained = self.write_module(
+                root,
+                "stage1/stage1/explicit_nested.keel",
+                "fn retained_explicit_nested() -> i64 { return 0 }\n",
+            )
             self.assertEqual(
                 resolve_import(source, "stage1.explicit_nested", root),
-                nested,
+                retained,
             )
 
         with self.subTest("explicit stage1 entry-root leaf before nested"):
