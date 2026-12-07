@@ -2019,7 +2019,8 @@ add_custom_command(
     COMMAND "${CMAKE_COMMAND}" -E env "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
         "${_keel_public_exe}" build "${CMAKE_CURRENT_SOURCE_DIR}/tests/rt_c99/http_frame.keel"
         --shared --release "--keep-obj=${_keel_http_frame_object}" -o "${_keel_http_frame_library}"
-    DEPENDS keelc "${CMAKE_CURRENT_SOURCE_DIR}/tests/rt_c99/http_frame.keel" ${_keel_std_sources}
+    DEPENDS kova "${_keel_stage1_exe}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/rt_c99/http_frame.keel" ${_keel_std_sources}
     VERBATIM)
 target_sources(keelc_rt_http_tls_tests PRIVATE "${_keel_http_frame_object}")
 keel_add_runtime_test(os_crypto)
