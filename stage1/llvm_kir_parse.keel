@@ -6,6 +6,7 @@ import std.text.{byte_at, byte_len, byte_slice, starts_with, find_byte_offset, t
 import std.fmt.{fmt_i64, fmt_u64}
 import std.crypto.{blake3_hex}
 import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_push_str, keel_buf_as_str}
+import compile_baseline.r2_release_nonlto_cache.{r2_persistent_object_key}
 
 extern "C" fn keel_buf_take_text_value(h: i64) -> i64
 extern "C" fn keel_rt_host_strtod(text: String) -> f64
@@ -3294,6 +3295,7 @@ pub struct LkpCguOptions {
     pub keep_object: bool = false,
     pub stackless: bool = false,
     pub fingerprint: String = "",
+    pub release_nonlto: bool = false,
 }
 
 fn lkp_source_file_key(file: String) -> String {
@@ -3393,7 +3395,8 @@ fn lkp_cgu_symbols(module: LkpModule, assigned: Vec[i64], index: i64, count: i64
     return symbols
 }
 
-fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, count: i64, declarations: String) -> String {
+fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, count: i64,
+                      declarations: String, release_nonlto: bool) -> String {
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
     unsafe {
@@ -3407,10 +3410,11 @@ fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, count: 
             let f = module.functions.index_get(i)
             if f.source != "" {
                 unsafe { keel_buf_push_str(buffer, "function " + f.signature.name + "\n") }
-                lkp_normalize(f.source, buffer)
+                if release_nonlto { unsafe { keel_buf_push_str(buffer, f.source) } }
+                else { lkp_normalize(f.source, buffer) }
                 unsafe { keel_buf_push_byte(buffer, 10) }
             }
-            if f.location.line != 0 || !f.locations.is_empty() {
+            if !release_nonlto && (f.location.line != 0 || !f.locations.is_empty()) {
                 unsafe { keel_buf_push_str(buffer, "decl-loc " + lkp_cgu_location(module, f.location, f.source_file)) }
                 let mut j = 0
                 while j < f.locations.len() {
@@ -3442,12 +3446,19 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
             defined += 1
             if name != "main" && f.source_file != "" { let _added = files.insert(lkp_source_file_key(f.source_file)) }
         }
-        if name != "main" { signatures.push(lkp_signature_text(module, f)) }
+        if options.release_nonlto {
+            // Preserve KIR order and declaration details that can affect
+            // lowering or optimization even in a shard without this body.
+            if f.source != "" {
+                let end = find_byte_offset(f.source, "\n", 0) ?? byte_len(f.source)
+                signatures.push(byte_slice(f.source, 0, end))
+            }
+        } else if name != "main" { signatures.push(lkp_signature_text(module, f)) }
         i += 1
     }
     let mut count = 1
     if max_cgus >= 0 && max_cgus != 1 && !options.optimize && !options.keep_object && !options.stackless &&
-        (!options.shared_library || max_cgus >= 2) {
+        (!options.shared_library || max_cgus >= 2) && (!options.release_nonlto || defined >= 16) {
         let requested = if max_cgus >= 2 { max_cgus } else if defined >= 128 { 16 } else if defined >= 16 { defined / 8 } else { 1 }
         if defined > 1 { count = if requested < defined { requested } else { defined } }
     }
@@ -3468,26 +3479,29 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         }
         i += 1
     }
-    signatures.sort_by(lkp_string_less)
+    if !options.release_nonlto { signatures.sort_by(lkp_string_less) }
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
     unsafe { keel_buf_push_str(buffer, "aggregates\n") }
-    lkp_normalize(module.global_text, buffer)
+    if options.release_nonlto { unsafe { keel_buf_push_str(buffer, module.global_text) } }
+    else { lkp_normalize(module.global_text, buffer) }
     unsafe { keel_buf_push_str(buffer, "\nexterns\n") }
     i = 0
     while i < signatures.len() {
         unsafe { keel_buf_push_str(buffer, signatures.index_get(i) + "\n") }
         i += 1
     }
-    let declarations = lkp_buffer_text(buffer)
+    let declaration_text = lkp_buffer_text(buffer)
+    let declarations = if options.release_nonlto { blake3_hex(declaration_text) + "\n" } else { declaration_text }
     let result = Vec[LkpShard].new()
     i = 0
     while i < count {
-        let key_source = lkp_cgu_key_source(module, assigned, i, count, declarations)
+        let key_source = lkp_cgu_key_source(module, assigned, i, count, declarations, options.release_nonlto)
         let mut key = ""
         if options.fingerprint != "" {
             let locs = if defined == 0 { "\nlocs=0\n" } else { "\nlocs=1\n" }
-            key = blake3_hex(options.fingerprint + locs + key_source)
+            key = if options.release_nonlto { r2_persistent_object_key(options.fingerprint, key_source) }
+                  else { blake3_hex(options.fingerprint + locs + key_source) }
         }
         result.push(LkpShard {
             index: i, count: count, defines_vtables: i == 0, key_source: key_source, key: key,

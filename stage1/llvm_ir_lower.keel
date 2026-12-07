@@ -4894,6 +4894,7 @@ pub struct LilBackendOptions {
     pub libraries: String = "",
     pub global_cache_dir: String = "",
     pub require_materialization: bool = false,
+    pub release_cgus: bool = false,
 }
 
 pub struct LilCacheConfig {
@@ -5513,12 +5514,19 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
     return lil_bridge_link(cgu, kind, output, args, storage)
 }
 
-fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String) -> i64 {
-    if options.opt_level != 0 || options.keep_object != "" || options.split_dwarf_name != "" || kind == 4 ||
-       lis_coro_mode_enables_stackless(coro, options.opt_level, false) { return -1 }
+fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, release: bool) -> i64 {
+    if !release && (options.opt_level != 0 || options.keep_object != "" || options.split_dwarf_name != "" || kind == 4 ||
+       lis_coro_mode_enables_stackless(coro, options.opt_level, false)) { return -1 }
     let configured = unsafe { keel_env_get("KEEL_CGU_COUNT") }
-    let requested = parse_i64(configured) ?? { return 0 }
+    let requested = parse_i64(configured) ?? { return if release { 4 } else { 0 } }
     return if requested <= 1 { -1 } else { requested }
+}
+
+fn lil_can_shard_release(options: LilBackendOptions, kind: u32, target: LilTarget, kir: String) -> bool {
+    return options.release_cgus && kind == 1 && (options.opt_level == 2 || options.opt_level == 3) &&
+        !options.self_link && !options.release_symbols && !options.require_materialization &&
+        options.keep_object == "" && options.split_dwarf_name == "" && !contains(target.triple, "-windows-") &&
+        !contains(kir, "keel_vthread_spawn_native") && !contains(kir, "may_suspend") && !contains(kir, "no_suspend")
 }
 
 fn lil_load_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
@@ -5645,7 +5653,7 @@ fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: Stri
         if manifest != "" { access.manifest_store(cache.root, manifest, keys) catch {} }
     }
     // Mach-O debug maps reference each input object after linking.
-    retain = cache.root == "" && unsafe { keel_rt_host_os() } == "macos" && kind != 0
+    retain = options.opt_level == 0 && cache.root == "" && unsafe { keel_rt_host_os() } == "macos" && kind != 0
     return lil_backend_status(0, "")
 }
 
@@ -5683,11 +5691,12 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
 
     let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
-    let requested = lil_requested_cgus(options, kind, coro)
+    let release = lil_can_shard_release(options, kind, cgu.target, kir)
+    let requested = lil_requested_cgus(options, kind, coro, release)
     let shardable = requested >= 0 && (kind != 2 || requested >= 2) && backend.hooks.transform.is_none()
     let services: Option[LilCacheServices] = if shardable { context.get(LIL_CACHE_SERVICES) } else { None }
     let cache = if let Some(access) = services { access.configure(options, cgu.target, kind) } else { LilCacheConfig {} }
-    let dwarf = cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux"
+    let dwarf = !release && cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux"
     let mut manifest = ""
     if cache.root != "" && !options.require_materialization {
         if let Some(access) = services {
@@ -5712,7 +5721,7 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     lil_tick(backend, 0, parse_start)
     if shardable && !lil_has_suspension_contracts(parsed) {
         let shards = lkp_partition_cgus(parsed, requested, LkpCguOptions {
-            shared_library: kind == 2, fingerprint: cache.fingerprint,
+            shared_library: kind == 2, fingerprint: cache.fingerprint, release_nonlto: release,
         })
         defer lkp_free_shards(shards)
         if shards.len() > 1 {
