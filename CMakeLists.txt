@@ -474,6 +474,10 @@ foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_r
         # Dynamic-library builds embed this archive. Runtime internals must never
         # become part of the shared library's exported symbol set.
         target_compile_options(${runtime_objects} PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_compile_definitions(${runtime_objects} PRIVATE _GNU_SOURCE _ISOC2X_SOURCE=0)
+            target_compile_options(${runtime_objects} PRIVATE -U_ISOC2X_SOURCE)
+        endif()
     endif()
     if(APPLE)
         # The runtime ships inside generated programs, whose deployment target can

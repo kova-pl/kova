@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_conc.h"
 #if !defined(KEEL_WASM_MINIMAL)

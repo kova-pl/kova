@@ -100,6 +100,11 @@ for runtime_glob in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt
         install -m 644 "$runtime_glob" "$package/lib/${runtime_glob##*/}"
     fi
 done
+if [[ -d "$build/sysroot" ]]; then
+    cp -R "$build/sysroot" "$package/lib/sysroot"
+elif [[ "${KOVA_SKIP_SYSROOT_STUBS:-0}" != "1" ]] && { [[ "$target" == macos-arm64 ]] || [[ -n "${KOVA_MUSL_SYSROOT:-}" ]] || [[ -d "/usr/lib/${arch}-linux-musl" ]]; }; then
+    python3 "$root/scripts/build_sysroot_stubs.py" --output-dir "$package/lib/sysroot" --target "$target"
+fi
 cp -R "$root/std" "$root/x" "$root/include" "$package/"
 for asset in README.md LICENSE LICENSE-APACHE LICENSE-MIT; do
     [[ -f "$root/$asset" ]] && cp "$root/$asset" "$package/"

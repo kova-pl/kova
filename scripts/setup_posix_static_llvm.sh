@@ -213,6 +213,14 @@ if [[ "$OS_KIND" == "linux" ]]; then
         make -j"$JOBS"
         make install
     )
+    for uapi in /usr/include/linux /usr/include/asm-generic; do
+        [[ -d "$uapi" ]] && cp -rfL "$uapi" "$MUSL_DIR/include/"
+    done
+    if [[ -d "/usr/include/${ARCH}-linux-gnu/asm" ]]; then
+        cp -rfL "/usr/include/${ARCH}-linux-gnu/asm" "$MUSL_DIR/include/"
+    elif [[ -d "/usr/include/asm" ]]; then
+        cp -rfL "/usr/include/asm" "$MUSL_DIR/include/"
+    fi
     DEP_CFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
     DEP_CXXFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
 else
