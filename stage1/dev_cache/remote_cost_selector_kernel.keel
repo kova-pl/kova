@@ -1,0 +1,44 @@
+package dev_cache
+
+// R-23 (KOV-380) remote fetch cost model using EWMA latency and throughput.
+
+pub struct NetCostSelection {
+    pub use_remote_zlib: bool,
+    pub circuit_break_to_local: bool,
+    pub predicted_remote_ms_x100: u64,
+}
+
+pub fn select_r23_fetch_or_recompute(
+    uncompressed_bytes: u64,
+    ewma_rtt_ms: u64,
+    ewma_bw_mbps: u64,
+    est_local_compile_ms: u64,
+    consecutive_transport_faults: u32,
+) -> NetCostSelection {
+    if consecutive_transport_faults >= 2 {
+        return NetCostSelection {
+            use_remote_zlib: false,
+            circuit_break_to_local: true,
+            predicted_remote_ms_x100: 0,
+        }
+    }
+    let latency_x100 = builtin.lossy_to[u128](ewma_rtt_ms) * 100
+    let max_prediction: u128 = 18446744073709551615
+    if uncompressed_bytes < 65536 && ewma_rtt_ms >= 25 {
+        return NetCostSelection {
+            use_remote_zlib: false,
+            circuit_break_to_local: false,
+            predicted_remote_ms_x100: builtin.lossy_to[u64](if latency_x100 > max_prediction { max_prediction } else { latency_x100 }),
+        }
+    }
+    let safe_bw = if ewma_bw_mbps == 0 { 1 } else { ewma_bw_mbps }
+    let wire_bits = (builtin.lossy_to[u128](uncompressed_bytes) * 28 * 8) / 100
+    let transfer_ms_x100 = (wire_bits * 100) / (builtin.lossy_to[u128](safe_bw) * 1000)
+    let total_remote_x100 = latency_x100 + transfer_ms_x100
+    let threshold_x100 = builtin.lossy_to[u128](est_local_compile_ms) * 85
+    return NetCostSelection {
+        use_remote_zlib: total_remote_x100 < threshold_x100,
+        circuit_break_to_local: false,
+        predicted_remote_ms_x100: builtin.lossy_to[u64](if total_remote_x100 > max_prediction { max_prediction } else { total_remote_x100 }),
+    }
+}

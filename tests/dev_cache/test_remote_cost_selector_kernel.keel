@@ -1,0 +1,30 @@
+package compiler_wave1_tests
+
+import stage1.dev_cache.remote_cost_selector_kernel.{select_r23_fetch_or_recompute}
+
+@test("remote selection uses throughput and protects small compiles from latency")
+fn remote_cost_thresholds() {
+    let large = select_r23_fetch_or_recompute(1000000, 10, 100, 100, 0)
+    assert_msg(large.use_remote_zlib, "fast transfer wins")
+    assert_eq(large.predicted_remote_ms_x100, 3240)
+
+    let small = select_r23_fetch_or_recompute(65535, 25, 100, 100, 0)
+    assert_msg(!small.use_remote_zlib, "prefer local compilation on a high RTT")
+    assert_eq(small.predicted_remote_ms_x100, 2500)
+
+    let slow = select_r23_fetch_or_recompute(1000000, 10, 0, 100, 1)
+    assert_msg(!slow.use_remote_zlib && !slow.circuit_break_to_local, "zero bandwidth sample uses the floor")
+    assert_eq(slow.predicted_remote_ms_x100, 225000)
+}
+
+@test("remote selection opens the breaker and avoids wrapped cost estimates")
+fn remote_cost_faults_and_overflow() {
+    let fault = select_r23_fetch_or_recompute(1000000, 10, 100, 100, 2)
+    assert_msg(!fault.use_remote_zlib && fault.circuit_break_to_local, "two transport faults")
+    assert_eq(fault.predicted_remote_ms_x100, 0)
+
+    let max: u64 = 18446744073709551615
+    let huge = select_r23_fetch_or_recompute(max, max, 1, 100, 0)
+    assert_msg(!huge.use_remote_zlib, "an unrepresentable cost stays expensive")
+    assert_eq(huge.predicted_remote_ms_x100, max)
+}
