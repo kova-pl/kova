@@ -16,17 +16,17 @@ EXCLUDED_OPT = {"compiler_pgo_layout", "coro_cgu_unlock", "modal_escape", "outli
 # at the production boundary. The callback graph below traces each caller to
 # main, while the import graph independently checks module resolution.
 TARGETS = (
-    ("dev_cache/blast_canary", "canary_should_sample_action", "host_artifact_cache", "hac_cached_wasm_chunk"),
-    ("dev_cache/bundle_range_index", "r24_validate_member_slice", "host_artifact_cache", "hac_read_mirror_link"),
-    ("dev_cache/cas_singleflight", "cas_singleflight_resolve", "host_artifact_cache", "hac_cached_wasm_chunk"),
+    ("dev_cache/blast_canary", "canary_should_sample_action", "host_artifact_cache_store", "hac_cached_wasm_chunk"),
+    ("dev_cache/bundle_range_index", "r24_validate_member_slice", "host_artifact_cache_link", "hac_read_mirror_link"),
+    ("dev_cache/cas_singleflight", "cas_singleflight_resolve", "host_artifact_cache_store", "hac_cached_wasm_chunk"),
     ("dev_cache/chunk_kview", "chunk_range_fits", "dev_cache/bundle_range_index", "r24_validate_member_slice"),
     ("dev_cache/feature_gate", "dev_cache_resolve_config", "dev_cache/pipeline_bridge", "pipeline_parse_cli_plan"),
-    ("dev_cache/link_action_input", "link_action_key", "host_artifact_cache", "hac_closed_link_key"),
+    ("dev_cache/link_action_input", "link_action_key", "host_artifact_cache_link", "hac_closed_link_key"),
     ("dev_cache/pass_fingerprint", "plan_sema_action_key", "dev_cache/pipeline_bridge", "pipeline_frontend_pass_stamp"),
     ("dev_cache/ratchet_enforcer", "verify_declarations_against_ratchet_lock", "host_driver_tools", "host_cache_verify_wire_ratchet"),
-    ("dev_cache/remote_cost_selector_kernel", "r23_read_range_or_recompute", "host_artifact_cache", "hac_read_mirror_link"),
+    ("dev_cache/remote_cost_selector_kernel", "r23_read_range_or_recompute", "host_artifact_cache_link", "hac_read_mirror_link"),
     ("dev_cache/shm_zero_copy_comptime", "shm_comptime_file_payload", "host_frontend_cache", "hfc_read_cached_kir"),
-    ("dev_cache/trust_domain_kernel", "r28_mirror_namespace", "host_artifact_cache", "hac_read_mirror_link"),
+    ("dev_cache/trust_domain_kernel", "r28_mirror_namespace", "host_artifact_cache_link", "hac_read_mirror_link"),
     ("dev_cache/wire_canonical", "wire_append_text_frame", "dev_cache/link_action_input", "link_action_key"),
     ("compile_baseline/c3_cas_quota_audit", "c3_audit_cas_inventory", "host_driver_tools", "host_cache_gc_audit"),
     ("compile_baseline/cgu_partition", "r20_assign_hash_bucket", "llvm_kir_types", "lkp_partition_cgus"),
