@@ -1,0 +1,584 @@
+package keelc_stage1
+
+import bmeta_emit
+
+import host_frontend_cache
+
+import runtime_abi
+import state
+import aggregates
+import lexer
+import kinds
+
+// The exact decimal expansion of the binary significand matches Stage-0.
+fn bmeta_float_source(value: ComptimeValue) -> String {
+    let number = comptime_float_operand(value)
+    let mut sign = ""
+    if unsafe { copysign(1.0, number) } < 0.0 { sign = "-" }
+    let magnitude = unsafe { copysign(number, 1.0) }
+    if magnitude == 0.0 { return sign + "0.0" }
+    let mut exponent = builtin.to[i64](unsafe { ilogb(magnitude) }) - 52
+    let mut mantissa = builtin.lossy_to[i64](unsafe { keel_rt_host_scalbn(magnitude, builtin.truncate[i32](-exponent)) })
+    while exponent < 0 && mantissa % 2 == 0 {
+        mantissa /= 2
+        exponent += 1
+    }
+    let digits = ivec_new()
+    while mantissa > 0 {
+        let _digit = ivec_push(digits, mantissa % 10)
+        mantissa /= 10
+    }
+    let factor = if exponent < 0 { 5 } else { 2 }
+    let fraction = if exponent < 0 { -exponent } else { 0 }
+    let mut n = if exponent < 0 { -exponent } else { exponent }
+    while n > 0 {
+        let mut carry = 0
+        let mut i = 0
+        while i < ivec_len(digits) {
+            let product = ivec_get(digits, i) * factor + carry
+            ivec_set(digits, i, product % 10)
+            carry = product / 10
+            i += 1
+        }
+        if carry > 0 { let _digit = ivec_push(digits, carry) }
+        n -= 1
+    }
+    let out = buf_new()
+    buf_push_str(out, sign)
+    let mut i = ivec_len(digits)
+    if i <= fraction { i = fraction + 1 }
+    while i > 0 {
+        if fraction > 0 && i == fraction { buf_push_str(out, ".") }
+        i -= 1
+        let digit = if i < ivec_len(digits) { ivec_get(digits, i) } else { 0 }
+        buf_push_byte(out, BYTE_0 + digit)
+    }
+    if fraction == 0 { buf_push_str(out, ".0") }
+    return buf_as_str(out)
+}
+
+// A folded composite constant is exported as the source literal that rebuilds
+// it. Downstream packages fold the same initializer with their own comptime VM.
+fn comptime_source_value(st: CompilerState, ty: i64, value: ComptimeValue, depth: i64) -> String {
+    if depth >= MAX_COMPTIME_SOURCE_DEPTH { return "" }
+    if value.result != 0 {
+        if value.result == 3 { return "None" }
+        let kind = aggregate_kind(st, ty)
+        let mut payload_ty = value.payload
+        if payload_ty < 0 {
+            if kind == AGG_RESULT && value.result == 2 {
+                payload_ty = type_component(st, ty, 1)
+            } else {
+                payload_ty = type_component(st, ty, 0)
+            }
+        }
+        let payload = comptime_source_value(st, payload_ty,
+            comptime_plain(value.ty, value.bits, value.text, value.node), depth + 1)
+        if str_eq(payload, "") { return "" }
+        if kind == AGG_RESULT {
+            if value.result == 2 { return "Err(" + payload + ")" }
+            return "Ok(" + payload + ")"
+        }
+        return "Some(" + payload + ")"
+    }
+    if value.node >= 0 {
+        let kind = comptime_node_kind(st, value.node)
+        if kind == COMPTIME_NODE_STRUCT {
+            let names = member_names(st, ty)
+            let types = member_types(st, ty)
+            let out = buf_new()
+            buf_push_str(out, aggregate_name(st, ty) + " {")
+            let mut i = 0
+            while i < svec_len(names) {
+                let field = comptime_source_value(st, ivec_get(types, i),
+                    comptime_elem_get(st, value.node, i), depth + 1)
+                if str_eq(field, "") { return "" }
+                buf_push_str(out, " " + svec_get(names, i) + ": " + field + ",")
+                i += 1
+            }
+            buf_push_str(out, " }")
+            return buf_as_str(out)
+        }
+        if kind == COMPTIME_NODE_ENUM {
+            let names = member_names(st, ty)
+            let tag = value.bits
+            if tag < 0 || tag >= svec_len(names) { return "" }
+            let out = buf_new()
+            buf_push_str(out, aggregate_name(st, ty) + "." + svec_get(names, tag))
+            let payload_types = ivec_get(member_types(st, ty), tag)
+            if comptime_node_len(st, value.node) > 0 {
+                buf_push_str(out, "(")
+                let mut i = 0
+                while i < comptime_node_len(st, value.node) {
+                    let mut expected = -1
+                    if i < ivec_len(payload_types) { expected = ivec_get(payload_types, i) }
+                    let item = comptime_source_value(st, expected,
+                        comptime_elem_get(st, value.node, i), depth + 1)
+                    if str_eq(item, "") { return "" }
+                    if i > 0 { buf_push_str(out, ", ") }
+                    buf_push_str(out, item)
+                    i += 1
+                }
+                buf_push_str(out, ")")
+            }
+            return buf_as_str(out)
+        }
+        if kind == COMPTIME_NODE_ARRAY {
+            let element = type_component(st, ty, 0)
+            let out = buf_new()
+            buf_push_str(out, "[")
+            let mut i = 0
+            while i < comptime_node_len(st, value.node) {
+                let item = comptime_source_value(st, element,
+                    comptime_elem_get(st, value.node, i), depth + 1)
+                if str_eq(item, "") { return "" }
+                if i > 0 { buf_push_str(out, ", ") }
+                buf_push_str(out, item)
+                i += 1
+            }
+            buf_push_str(out, "]")
+            return buf_as_str(out)
+        }
+    }
+    // Payload-less variants carry only their tag, so they have no arena node.
+    if aggregate_kind(st, ty) == AGG_ENUM {
+        let names = member_names(st, ty)
+        if value.bits >= 0 && value.bits < svec_len(names) {
+            return aggregate_name(st, ty) + "." + svec_get(names, value.bits)
+        }
+    }
+    let ty2 = ty
+    if is_float_type(ty2) { return bmeta_float_source(value) }
+    if ty2 == TY_STRING { return kir_quote(value.text) }
+    if ty2 == TY_BOOL {
+        if value.bits == 0 { return "false" }
+        return "true"
+    }
+    if ty2 == TY_CHAR { return source_char(value.bits) }
+    if is_integer_type(ty2) {
+        if is_unsigned_type(ty2) { return unsigned_text(builtin.bitcast[u64](value.bits)) }
+        return i64_text(value.bits)
+    }
+    return ""
+}
+
+// A folded constant is only importable when every type in its shape is also
+// exported; otherwise downstream seeding would reference a private type.
+fn bmeta_type_exported(st: CompilerState, owner: i64, ty: i64, depth: i64) -> bool {
+    if depth >= MAX_METADATA_TYPE_DEPTH || ty < 0 { return false }
+    let kind = aggregate_kind(st, ty)
+    if kind >= AGG_STRUCT && kind <= AGG_ENUM {
+        let entry = aggregate_entry(st, ty)
+        if !bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 7)) { return false }
+        let args = aggregate_arguments(st, ty)
+        let mut i = 0
+        while i < ivec_len(args) {
+            if !bmeta_type_exported(st, owner, ivec_get(args, i), depth + 1) { return false }
+            i += 1
+        }
+        return true
+    }
+    if kind == AGG_OPTION || kind == AGG_SLICE || kind == AGG_ARRAY || kind == AGG_RAW_POINTER {
+        return bmeta_type_exported(st, owner, type_component(st, ty, 0), depth + 1)
+    }
+    if kind == AGG_RESULT {
+        return bmeta_type_exported(st, owner, type_component(st, ty, 0), depth + 1) &&
+            bmeta_type_exported(st, owner, type_component(st, ty, 1), depth + 1)
+    }
+    return true
+}
+
+fn bmeta_const_record(st: CompilerState, owner: i64, entry: i64) -> String {
+    let value: ComptimeValue = comptime_load(ivec_get(entry, 5))
+    let declared = ivec_get(entry, 3)
+    let ty = if declared < 0 { value.ty } else { declared }
+    if !bmeta_type_exported(st, owner, ty, 0) { return "" }
+    let source = comptime_source_value(st, ty, value, 0)
+    if str_eq(source, "") { return "" }
+    return "{\"name\":" + bmeta_quote(token_text(st, ivec_get(entry, 0))) +
+        ",\"type\":" + bmeta_quote(bmeta_type(st, ty)) +
+        ",\"value\":" + bmeta_quote(source) + "}"
+}
+
+fn bmeta_collect_const(st: CompilerState, owner: i64, entry: i64, consts: i64) {
+    if ivec_get(entry, 4) == 2 && bmeta_is_export(st, owner, ivec_get(entry, 0), ivec_get(entry, 6)) {
+        let record = bmeta_const_record(st, owner, entry)
+        if !str_eq(record, "") { bmeta_insert(consts, record) }
+    }
+}
+
+fn bmeta_collect_consts(st: CompilerState, owner: i64, consts: i64) {
+    let mut i = 0
+    while i < ivec_len(st.comptime_constants) {
+        bmeta_collect_const(st, owner, ivec_get(st.comptime_constants, i), consts)
+        i += 1
+    }
+}
+
+fn bmeta_consts_extension(consts: i64) -> String {
+    if svec_len(consts) == 0 { return "" }
+    return ",\"consts\":[" + bmeta_join(consts, ",") + "]"
+}
+
+// Shared body renderer. Both the whole-program path and the per-package cache
+// manifest go through it so their recorded fingerprints cannot drift apart.
+fn bmeta_body(owner_name: String, aliases: i64, structs: i64, enums: i64, traits: i64,
+              methods: i64, functions: i64, impls: i64, keys: i64, consts: i64,
+              private_fns: i64, private_consts: i64, extra: String) -> String {
+    let mut private_closure: String = ""
+    if svec_len(private_fns) > 0 {
+        private_closure = ",\"private_comptime_fns\":[" + bmeta_join(private_fns, ",") + "]"
+    }
+    if svec_len(private_consts) > 0 {
+        private_closure = private_closure + ",\"private_consts\":[" + bmeta_join(private_consts, ",") + "]"
+    }
+    return "{\"package\":" + bmeta_quote(owner_name) +
+        ",\"aliases\":[" + bmeta_join(aliases, ",") +
+        "],\"structs\":[" + bmeta_join(structs, ",") +
+        "],\"enums\":[" + bmeta_join(enums, ",") +
+        "],\"traits\":[" + bmeta_join(traits, ",") +
+        "],\"methods\":[" + bmeta_join(methods, ",") +
+        "],\"fns\":[" + bmeta_join(functions, ",") +
+        "],\"impls\":[" + bmeta_join(impls, ",") +
+        "],\"keys\":[" + bmeta_join(keys, ",") + "]" +
+        bmeta_consts_extension(consts) + private_closure + extra + "}"
+}
+
+fn bmeta_envelope(body: String, width: i64) -> String {
+    // Whole-program metadata keeps the historical 16-hex FNV fingerprint for
+    // Stage-0 parity. Per-package metadata is consumed by the host KBM2 codec,
+    // which requires 64 lowercase hex characters; the bit-by-bit FNV loop is
+    // far too slow to repeat per package, so those records use host BLAKE3.
+    let mut text: String = ""
+    if width != 0 {
+        text = unsafe { host_frontend_digest(body) }
+    } else {
+        text = bmeta_fingerprint(body)
+    }
+    let fingerprint = bmeta_quote(text)
+    return "{\"version\":1,\"fingerprint\":" + fingerprint + ",\"semantic_fingerprint\":" + fingerprint + ",\"summary\":" + body + "}"
+}
+
+fn canonical_bmeta_all(st: CompilerState, owner: i64, implementation: bool,
+                       aliases: i64, structs: i64, enums: i64, traits: i64,
+                       functions: i64, methods: i64, keys: i64, consts: i64, impls: i64,
+                       private_fns: i64, private_consts: i64) {
+    let mut ty = first_aggregate_type()
+    while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
+        let kind = aggregate_kind(st, ty)
+        if ((kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT) &&
+            aggregate_arguments(st, ty) == 0 {
+            bmeta_collect_type(st, owner, aggregate_entry(st, ty), 0, structs, enums, traits)
+        }
+        ty += 1
+    }
+    let mut i = 0
+    while i < ivec_len(st.aggregate_templates) {
+        let template = ivec_get(st.aggregate_templates, i)
+        bmeta_collect_type(st, owner, ivec_get(template, 5), ivec_get(template, 2), structs, enums, traits)
+        i += 1
+    }
+    bmeta_collect_aliases(st, owner, aliases)
+    bmeta_collect_functions(st, owner, functions, methods, implementation)
+    bmeta_collect_impls(st, owner, impls)
+    bmeta_collect_keys(st, owner, keys)
+    bmeta_collect_consts(st, owner, consts)
+    if implementation { bmeta_collect_private_entries(st, owner, private_fns, private_consts) }
+}
+
+fn bmeta_lazy_imports(st: CompilerState, owner: String) -> String {
+    if st.lazy_imports.len() == 0 { return "" }
+    let paths = svec_new()
+    let mut i = 0
+    while i < st.lazy_imports.len() {
+        let record = st.lazy_imports.index_get(i)
+        let path = bmeta_quote(record.path)
+        if str_eq(svec_get(st.module_packages, record.module), owner) {
+            let mut j = 0
+            while j < svec_len(paths) && !str_eq(svec_get(paths, j), path) { j += 1 }
+            if j == svec_len(paths) { bmeta_insert(paths, path) }
+        }
+        i += 1
+    }
+    if svec_len(paths) == 0 { return "" }
+    return ",\"lazy_imports\":[" + bmeta_join(paths, ",") + "]"
+}
+
+fn canonical_bmeta_with(st: CompilerState, owner: i64, extensions: i64, implementation: bool) -> String {
+    let aliases = svec_new()
+    let structs = svec_new()
+    let enums = svec_new()
+    let traits = svec_new()
+    let functions = svec_new()
+    let methods = svec_new()
+    let keys = svec_new()
+    let consts = svec_new()
+    let impls = svec_new()
+    let private_fns = svec_new()
+    let private_consts = svec_new()
+    canonical_bmeta_all(st, owner, implementation, aliases, structs, enums, traits, functions,
+                        methods, keys, consts, impls, private_fns, private_consts)
+    let mut extra: String = bmeta_lazy_imports(st, svec_get(st.module_packages, owner))
+    if extensions != 0 {
+        extra = extra + bmeta_target_extension(st, owner)
+    }
+    let body = bmeta_body(svec_get(st.module_packages, owner), aliases, structs, enums,
+        traits, methods, functions, impls, keys, consts, private_fns, private_consts, extra)
+    let mut width = 0
+    if extensions == 0 { width = 1 }
+    return bmeta_envelope(body, width)
+}
+
+fn canonical_bmeta(st: CompilerState) -> String {
+    let header = canonical_bmeta_with(st, 0, 1, false)
+    // Metadata-only imports execute comptime functions from a companion file.
+    // Keep the executable closure out of the header and verify its binding at
+    // import time, since the header may be distributed independently.
+    let mut i = 0
+    while i < ivec_len(st.declarations) {
+        let id = ivec_get(ivec_get(st.declarations, i), 0)
+        let pos = ivec_get(st.fn_positions, id)
+        let flags = ivec_get(st.fn_flags, id)
+        if has_decl_flag(flags, 1024) && bmeta_is_export(st, 0, pos, flags) {
+            let path = unsafe { host_bmeta_companion_path() }
+            if !str_eq(path, "") {
+                let payload = canonical_bmeta_with(st, 0, 1, true)
+                unsafe { host_bmeta_write_companion(path, header, payload) }
+            }
+            return header
+        }
+        i += 1
+    }
+    return header
+}
+
+// Per-package metadata derived from the merged program state. Collectors filter
+// exports through `same_package(st, owner, ...)`, so selecting the first module
+// of the package is enough and no package needs a second parse. Program-wide
+// target-layout extension stays out so a package's record
+// depends only on its own declarations.
+fn canonical_bmeta_for(st: CompilerState, owner: String) -> String {
+    if svec_len(st.module_packages) == 0 { return "" }
+    let mut i = 0
+    while i < svec_len(st.module_packages) {
+        if str_eq(svec_get(st.module_packages, i), owner) {
+            return canonical_bmeta_with(st, i, 0, false)
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn bmeta_cache_quoted(list: i64) -> String {
+    let quoted = svec_new()
+    let mut i = 0
+    while i < svec_len(list) {
+        let _item = svec_push(quoted, bmeta_quote(svec_get(list, i)))
+        i += 1
+    }
+    return "[" + bmeta_join(quoted, ",") + "]"
+}
+
+// Whole-program cache manifest. Records are bucketed by owning package in a
+// single pass over each program table, then rendered through the same body
+// helper as the single-package path so both fingerprints agree byte for byte.
+// The host does the envelope framing, KBM2 encoding and cache writes: building
+// that JSON here copied every package summary three more times, which cost
+// well over a second on 500-package repositories.
+fn bmeta_cache_manifest(st: CompilerState) -> i64 {
+    let names = svec_new()
+    let module_bucket = ivec_new()
+    let aliases = ivec_new()
+    let structs = ivec_new()
+    let enums = ivec_new()
+    let traits = ivec_new()
+    let methods = ivec_new()
+    let functions = ivec_new()
+    let impls = ivec_new()
+    let keys = ivec_new()
+    let consts = ivec_new()
+    let files = ivec_new()
+    let fn_names = ivec_new()
+    let mut i = 0
+    while i < svec_len(st.module_packages) {
+        let name = svec_get(st.module_packages, i)
+        let mut bucket = find_member_name(names, name)
+        if bucket < 0 {
+            let _name = svec_push(names, name)
+            let _a = ivec_push(aliases, svec_new())
+            let _s = ivec_push(structs, svec_new())
+            let _e = ivec_push(enums, svec_new())
+            let _t = ivec_push(traits, svec_new())
+            let _m = ivec_push(methods, svec_new())
+            let _f = ivec_push(functions, svec_new())
+            let _im = ivec_push(impls, svec_new())
+            let _k = ivec_push(keys, svec_new())
+            let _c = ivec_push(consts, svec_new())
+            let _fi = ivec_push(files, svec_new())
+            let _fn = ivec_push(fn_names, svec_new())
+            bucket = svec_len(names) - 1
+        }
+        let _b = ivec_push(module_bucket, bucket)
+        let file = svec_get(st.tok_files, ivec_get(st.module_starts, i))
+        let bucket_files = ivec_get(files, bucket)
+        if find_member_name(bucket_files, file) < 0 {
+            let _file = svec_push(bucket_files, file)
+        }
+        i += 1
+    }
+
+    let mut ty = first_aggregate_type()
+    while ty < ivec_len(aggregate_table(st)) + first_aggregate_type() {
+        let kind = aggregate_kind(st, ty)
+        if ((kind >= AGG_STRUCT && kind <= AGG_ENUM) || kind == AGG_TRAIT) &&
+            aggregate_arguments(st, ty) == 0 {
+            let entry = aggregate_entry(st, ty)
+            let owner = token_package(st, ivec_get(entry, 0))
+            if owner >= 0 {
+                let bucket = ivec_get(module_bucket, owner)
+                bmeta_collect_type(st, owner, entry, 0, ivec_get(structs, bucket),
+                                   ivec_get(enums, bucket), ivec_get(traits, bucket))
+            }
+        }
+        ty += 1
+    }
+    i = 0
+    while i < ivec_len(st.aggregate_templates) {
+        let template = ivec_get(st.aggregate_templates, i)
+        let entry = ivec_get(template, 5)
+        let owner = token_package(st, ivec_get(entry, 0))
+        if owner >= 0 {
+            let bucket = ivec_get(module_bucket, owner)
+            bmeta_collect_type(st, owner, entry, ivec_get(template, 2), ivec_get(structs, bucket),
+                               ivec_get(enums, bucket), ivec_get(traits, bucket))
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < ivec_len(st.type_aliases) {
+        let alias = ivec_get(st.type_aliases, i)
+        let owner = token_package(st, ivec_get(alias, 0))
+        if owner >= 0 {
+            let bucket = ivec_get(module_bucket, owner)
+            bmeta_collect_alias(st, owner, alias, ivec_get(aliases, bucket))
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, i)
+        let id = ivec_get(declaration, 0)
+        if ivec_get(declaration, 4) == 0 {
+            let pos = ivec_get(st.fn_positions, id)
+            let flags = ivec_get(st.fn_flags, id)
+            let owner = token_package(st, pos)
+            if owner >= 0 {
+                let bucket = ivec_get(module_bucket, owner)
+                bmeta_collect_function(st, owner, ivec_get(functions, bucket),
+                                       ivec_get(methods, bucket), pos, ivec_get(declaration, 1), flags, 0, false)
+                if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
+                    // A downstream body can fold this implementation. The
+                    // header-only frontend cannot patch that dependency yet.
+                    return 0
+                }
+            }
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.fn_templates) {
+        let template = ivec_get(st.fn_templates, i)
+        let pos = ivec_get(template, 0)
+        let flags = ivec_get(template, 6)
+        let owner = token_package(st, pos)
+        if owner >= 0 {
+            let bucket = ivec_get(module_bucket, owner)
+            bmeta_collect_function(st, owner, ivec_get(functions, bucket), ivec_get(methods, bucket),
+                                   pos, ivec_get(template, 3), flags, template, false)
+            if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
+                return 0
+            }
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < ivec_len(st.trait_implementations) {
+        let entry = ivec_get(st.trait_implementations, i)
+        let owner = token_package(st, ivec_get(entry, 0))
+        if owner >= 0 {
+            let bucket = ivec_get(module_bucket, owner)
+            bmeta_collect_impl(st, owner, entry, ivec_get(impls, bucket))
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.context_keys) {
+        let entry = ivec_get(st.context_keys, i)
+        let owner = token_package(st, ivec_get(entry, 0))
+        if owner >= 0 {
+            let bucket = ivec_get(module_bucket, owner)
+            bmeta_collect_key(st, owner, entry, ivec_get(keys, bucket))
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.comptime_constants) {
+        let entry = ivec_get(st.comptime_constants, i)
+        let owner = token_package(st, ivec_get(entry, 0))
+        if owner >= 0 {
+            let bucket = ivec_get(module_bucket, owner)
+            bmeta_collect_const(st, owner, entry, ivec_get(consts, bucket))
+        }
+        i += 1
+    }
+
+    i = 0
+    while i < svec_len(st.fn_names) {
+        let pos = ivec_get(st.fn_positions, i)
+        if pos >= 0 {
+            let owner = token_package(st, pos)
+            if owner >= 0 {
+                let bucket = ivec_get(module_bucket, owner)
+                let name = svec_get(st.fn_names, i)
+                let bucket_names = ivec_get(fn_names, bucket)
+                if !str_starts_with(name, "$closure.") && find_member_name(bucket_names, name) < 0 {
+                    let _name = svec_push(bucket_names, name)
+                }
+            }
+        }
+        i += 1
+    }
+
+    let main_id = lookup_fn(st, "main")
+    let mut main_bucket = -1
+    if main_id >= 0 {
+        let pos = ivec_get(st.fn_positions, main_id)
+        if pos >= 0 {
+            let owner = token_package(st, pos)
+            if owner >= 0 { main_bucket = ivec_get(module_bucket, owner) }
+        }
+    }
+
+    i = 0
+    while i < svec_len(names) {
+        let name = svec_get(names, i)
+        let body = bmeta_body(name, ivec_get(aliases, i), ivec_get(structs, i),
+            ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
+            ivec_get(impls, i), ivec_get(keys, i), ivec_get(consts, i), 0, 0, bmeta_lazy_imports(st, name))
+        let mut is_main = 0
+        if main_bucket == i { is_main = 1 }
+        let stored = unsafe {
+            host_frontend_store_package(name, bmeta_cache_quoted(ivec_get(files, i)),
+                bmeta_cache_quoted(ivec_get(fn_names, i)), is_main, body)
+        }
+        if stored == 0 { return 0 }
+        i += 1
+    }
+    return 1
+}
+
+// Metadata uses a JSON envelope. Decode its structure before selecting
+// fields so nested signatures and unfamiliar extension records are safe.
