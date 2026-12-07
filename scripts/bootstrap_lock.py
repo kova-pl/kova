@@ -144,7 +144,7 @@ def worktree_digest(root: Path, path: str) -> tuple[str, bytes]:
     absolute = root / path
     if absolute.is_symlink():
         target = os.readlink(absolute).encode("utf-8", "surrogateescape")
-        return "120000", git_content_digest(root, target)
+        return "120000", git_content_digest(root, path, target)
     mode = "100755" if os.access(absolute, os.X_OK) else "100644"
     return mode, git_worktree_digest(root, path)
 
@@ -161,8 +161,8 @@ def git_worktree_digest(root: Path, path: str) -> bytes:
     return bytes.fromhex(object_id.decode())
 
 
-def git_content_digest(root: Path, content: bytes) -> bytes:
-    result = run_git(root, "hash-object", "--stdin", input=content)
+def git_content_digest(root: Path, path: str, content: bytes) -> bytes:
+    result = run_git(root, "hash-object", f"--path={path}", "--stdin", input=content)
     object_id = result.stdout.strip()
     if len(object_id) not in {40, 64}:
         raise BootstrapError("git hash-object returned an invalid content object id")
@@ -175,7 +175,7 @@ def ignored_paths(root: Path, scopes: Iterable[str]) -> set[str]:
     return set(git_paths(root, *arguments))
 
 
-def normalize_scope_path(root: Path, path: str, scopes: Iterable[str]) -> str | None:
+def normalize_scope_path(path: str, scopes: Iterable[str]) -> str | None:
     for scope in scopes:
         if path == scope:
             return path
@@ -192,7 +192,7 @@ def scoped_entries(
     tracked = {
         path: entry
         for path, entry in tracked_entries(root, revision).items()
-        if normalize_scope_path(root, path, TREE_SCOPES["compiler"] + TREE_SCOPES["runtime"])
+        if normalize_scope_path(path, TREE_SCOPES["compiler"] + TREE_SCOPES["runtime"])
     }
     current = current_entries(root)
     ignored = ignored_paths(root, TREE_SCOPES["compiler"] + TREE_SCOPES["runtime"])
@@ -208,7 +208,7 @@ def scoped_entries(
             continue
         merged[path] = entry
     for path, entry in current.items():
-        if not normalize_scope_path(root, path, TREE_SCOPES["compiler"] + TREE_SCOPES["runtime"]):
+        if not normalize_scope_path(path, TREE_SCOPES["compiler"] + TREE_SCOPES["runtime"]):
             continue
         if path not in tracked:
             reasons[path] = "added in the worktree"
@@ -231,7 +231,7 @@ def tree_digest(
     else:
         entries = {
             path: entry for path, entry in worktree.items()
-            if normalize_scope_path(root, path, scopes)
+            if normalize_scope_path(path, scopes)
         }
         reasons = {}
     files = []
@@ -254,18 +254,18 @@ def tree_digest(
 
 def cache_keys(root: Path, *, revision_name: str = "HEAD") -> dict:
     root = root.resolve()
-    object_format(root)
     resolved = revision(root, revision_name)
     worktree, reasons = scoped_entries(root, resolved)
     compiler_key, _ = tree_digest(root, "compiler", revision=resolved, worktree=worktree)
     runtime_key, _ = tree_digest(root, "runtime", revision=resolved, worktree=worktree)
+    object_format(root)
     scoped_reasons = {
         path: reason for path, reason in reasons.items()
-        if normalize_scope_path(root, path, TREE_SCOPES["compiler"])
+        if normalize_scope_path(path, TREE_SCOPES["compiler"])
     }
     runtime_reasons = {
         path: reason for path, reason in reasons.items()
-        if normalize_scope_path(root, path, TREE_SCOPES["runtime"])
+        if normalize_scope_path(path, TREE_SCOPES["runtime"])
     }
     return {
         "schema_version": SCHEMA_VERSION,
@@ -292,9 +292,11 @@ def compare_receipt(root: Path, receipt: dict) -> dict:
     compiler = receipt["compiler_cache_key"] != current["compiler_cache_key"]
     runtime = receipt["runtime_cache_key"] != current["runtime_cache_key"]
     if compiler:
-        reasons.append("compiler inputs changed: " + ", ".join(current["compiler_reasons"]))
+        detail = "; ".join(current["compiler_reasons"])
+        reasons.append("compiler inputs changed" + (": " + detail if detail else ""))
     if runtime:
-        reasons.append("runtime inputs changed: " + ", ".join(current["runtime_reasons"]))
+        detail = "; ".join(current["runtime_reasons"])
+        reasons.append("runtime inputs changed" + (": " + detail if detail else ""))
     if not reasons:
         reasons.append("cache receipt and worktree match")
     return {
@@ -437,10 +439,11 @@ def command_should_rebuild(args: argparse.Namespace) -> int:
 def command_receipt(args: argparse.Namespace) -> int:
     try:
         receipt = write_receipt(args.root, args.output)
+        resolved = args.output.resolve()
         print(json.dumps({
             "compiler_cache_key": receipt["compiler_cache_key"],
             "runtime_cache_key": receipt["runtime_cache_key"],
-            "receipt": str(args.output),
+            "receipt": str(resolved),
         }, sort_keys=True))
         return 0
     except (OSError, BootstrapError) as error:
