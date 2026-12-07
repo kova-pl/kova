@@ -132,7 +132,7 @@ def toolchain():
     require(clang.splitlines()[0] == "Apple clang version 21.0.0 (clang-2100.1.1.101)"
             and "Target: arm64-apple-darwin" in clang, f"expected pinned Apple Clang 21, got {clang}")
     symbols = value("nm", "-gU", runtime)
-    native_http = re.search(r" T _keel_tcp_recv_http$", symbols, re.M) is not None
+    native_http = re.search(r" T _(keel_http_wire_open|keel_http_conn_create)$", symbols, re.M) is not None
     revision = git_revision if native_http else BASE_STDLIB
     archive, _ = command(["git", "-C", ROOT, "archive", revision, "std"])
     command(["/usr/bin/tar", "-xf", "-", "-C", WORK], data=archive)
