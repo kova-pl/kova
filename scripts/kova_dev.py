@@ -62,14 +62,6 @@ HOST_TARGETS = {
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 SAFE_SLOT_RE = re.compile(r"[0-9a-f]{64}(?:-[A-Za-z0-9_.-]+)?")
 DEFAULT_CAS_QUOTA_MIB = 2048
-CAS_CATEGORY_LABELS = {
-    "shared_persistent": "shared_persistent",
-    "index_journal": "index_journal",
-    "scratch": "scratch",
-    "prefetch_unpack": "prefetch_unpack",
-    "runtime_old_code": "runtime_old_code",
-    "toolchain_pin": "toolchain_pin",
-}
 
 
 class DevCacheError(Exception):
