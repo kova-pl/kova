@@ -1,18 +1,22 @@
 # Use a cache directory produced for the same target, toolchain and build type.
 set(KEEL_PREBUILT_RUNTIME_DIR "" CACHE PATH
     "Directory containing prebuilt native runtime archives and optional Wasm packs")
+set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH
+    "Existing Stage-1 executable to publish directly without self-compilation")
 option(KEEL_USE_CCACHE "Auto-detect sccache or ccache for C and C++ compilation" OFF)
 
-if(KEEL_USE_CCACHE)
-    find_program(_keel_compiler_cache NAMES sccache ccache)
-    if(_keel_compiler_cache)
-        foreach(lang IN ITEMS C CXX)
-            if(NOT DEFINED CMAKE_${lang}_COMPILER_LAUNCHER)
-                set(CMAKE_${lang}_COMPILER_LAUNCHER "${_keel_compiler_cache}")
-            endif()
-        endforeach()
+function(keel_enable_compiler_cache)
+    if(KEEL_USE_CCACHE)
+        find_program(_keel_compiler_cache NAMES sccache ccache)
+        if(_keel_compiler_cache)
+            foreach(lang IN ITEMS C CXX)
+                if(NOT DEFINED CMAKE_${lang}_COMPILER_LAUNCHER)
+                    set(CMAKE_${lang}_COMPILER_LAUNCHER "${_keel_compiler_cache}" PARENT_SCOPE)
+                endif()
+            endforeach()
+        endif()
     endif()
-endif()
+endfunction()
 
 function(keel_stage_cached_file source destination)
     if(NOT source STREQUAL destination)
