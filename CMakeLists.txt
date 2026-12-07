@@ -1153,7 +1153,7 @@ foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites
     set_tests_properties(keelc_${_fixture} PROPERTIES TIMEOUT 120)
 endforeach()
 
-foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo)
+foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo std_sql_real_demo std_sql_comprehensive)
     add_test(NAME keelc_${_fixture} COMMAND "${_keel_public_exe}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}.keel")
     set_tests_properties(keelc_${_fixture} PROPERTIES TIMEOUT 120)
