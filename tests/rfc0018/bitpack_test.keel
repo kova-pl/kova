@@ -1,0 +1,93 @@
+package main
+
+import std.extract.{BitpackErr, BitpackOrder, BitpackReader, bitpack_byte_width}
+
+const SENSOR_BYTES = comptime bitpack_byte_width[[3]u8]([4, 12, 16])
+const HTTP2_BYTES = comptime bitpack_byte_width[[5]u8]([24, 8, 8, 1, 31])
+const IPV4_BYTES = comptime bitpack_byte_width[[13]u8]([4, 4, 6, 2, 16, 16, 3, 13, 8, 8, 16, 32, 32])
+const UNALIGNED = comptime match bitpack_byte_width[[2]u8]([4, 8]) {
+    Err(message) => message,
+    Ok(_) => "",
+}
+const INVALID_WIDTH = comptime match bitpack_byte_width[[2]u8]([0, 64]) {
+    Err(message) => message,
+    Ok(_) => "",
+}
+
+@test("bitpack layout validates byte alignment and field widths at comptime")
+fn bitpack_layout() -> void {
+    assert_eq(SENSOR_BYTES, 4)
+    assert_eq(HTTP2_BYTES, 9)
+    assert_eq(IPV4_BYTES, 20)
+    assert(UNALIGNED == "bitpack layout must occupy a whole number of bytes")
+    assert(INVALID_WIDTH == "bitpack field width must be in 1..64")
+}
+
+fn read_sensor(input: []u8) -> Result[bool, BitpackErr] {
+    let mut reader = BitpackReader { input: input, order: BitpackOrder.LittleEndian }
+    let channel = try reader.read_unsigned(4)
+    let delta = try reader.read_signed(12)
+    let sequence = try reader.read_unsigned(16)
+    let tail = try reader.remaining()
+    return Ok(channel == 10 && delta == -5 && sequence == 0x1234 &&
+              tail.len == 1 && tail[0] == 7)
+}
+
+@test("little-endian sensor fields sign-extend and leave the original tail")
+fn bitpack_sensor() -> void {
+    let raw: [5]u8 = [0xBA, 0xFF, 0x34, 0x12, 7]
+    match read_sensor(raw[0..5]) {
+        Ok(passed) => assert(passed),
+        Err(_) => assert(false),
+    }
+}
+
+fn read_wide_fields(input: []u8) -> Result[bool, BitpackErr] {
+    let mut big = BitpackReader { input: input, order: BitpackOrder.BigEndian, bit_offset: 4 }
+    let mut little = BitpackReader { input: input, order: BitpackOrder.LittleEndian, bit_offset: 4 }
+    let be = try big.read_unsigned(64)
+    let le = try little.read_unsigned(64)
+    let mut signed = BitpackReader { input: input, order: BitpackOrder.BigEndian }
+    let negative = try signed.read_signed(64)
+    return Ok(be == 0x123456789ABCDEF0 && le == 0x1EFCDAB89674523F &&
+              negative == -1070935975390360081)
+}
+
+@test("bitpack reads full-width fields across nine bytes")
+fn bitpack_wide_fields() -> void {
+    let raw: [9]u8 = [0xF1, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x01]
+    match read_wide_fields(raw[0..9]) {
+        Ok(passed) => assert(passed),
+        Err(_) => assert(false),
+    }
+}
+
+@test("bitpack errors preserve the offset and reject an unaligned tail")
+fn bitpack_read_errors() -> void {
+    let raw: [1]u8 = [0x80]
+    let mut reader = BitpackReader { input: raw[0..1], order: BitpackOrder.BigEndian }
+    match reader.read_unsigned(0) {
+        Err(BitpackErr.InvalidWidth) => assert_eq(reader.bit_offset, 0),
+        _ => assert(false),
+    }
+    match reader.read_bool() {
+        Ok(value) => assert(value),
+        Err(_) => assert(false),
+    }
+    match reader.read_unsigned(8) {
+        Err(BitpackErr.OutOfBounds) => assert_eq(reader.bit_offset, 1),
+        _ => assert(false),
+    }
+    match reader.remaining() {
+        Err(BitpackErr.Unaligned) => {},
+        _ => assert(false),
+    }
+    match reader.read_unsigned(7) {
+        Ok(value) => assert(value == 0),
+        Err(_) => assert(false),
+    }
+    match reader.remaining() {
+        Ok(tail) => assert_eq(tail.len, 0),
+        Err(_) => assert(false),
+    }
+}
