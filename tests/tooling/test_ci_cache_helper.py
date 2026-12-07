@@ -105,6 +105,44 @@ set(_keel_bridge_libs ${_keel_bridge_libs})
 
 
 class KeysTests(RepositoryFixture):
+    def test_stage1_object_keys_track_codegen_inputs_without_the_linker_inputs(self):
+        options = ("--stage1-toolchain", "llvm-23")
+        self.write("std/bytes.keel", "package std.bytes\n")
+        baseline = self.keys(*options)
+        self.write("src/runtime/runtime.c", "int runtime = 2;\n")
+        self.write("std/README.md", "documentation\n")
+        self.write("tests/unrelated.keel", "package test\n")
+        runtime = self.keys(*options)
+        self.assertNotEqual(baseline["runtime_action_key"], runtime["runtime_action_key"])
+        for key in ("stage1_objects_action_key", "stage1_harness_action_key", "stage1_cas_action_key"):
+            self.assertEqual(baseline[key], runtime[key])
+
+        self.write(helper.HARNESS_INPUTS[0], "# New harness staging code\n")
+        harness = self.keys(*options)
+        self.assertEqual(baseline["stage1_objects_action_key"], harness["stage1_objects_action_key"])
+        self.assertNotEqual(baseline["stage1_harness_action_key"], harness["stage1_harness_action_key"])
+
+        for source in ("std/bytes.keel", "stage1/compiler.keel"):
+            with self.subTest(source=source):
+                self.write(source, "package changed\n")
+                changed = self.keys(*options)
+                self.assertNotEqual(harness["stage1_objects_action_key"], changed["stage1_objects_action_key"])
+                self.assertEqual(harness["stage1_cas_restore_prefix"], changed["stage1_cas_restore_prefix"])
+                harness = changed
+
+        for arguments in (("--stage1-toolchain", "llvm-24"),
+                          (*options, "--os", "linux", "--arch", "x86_64")):
+            changed = self.keys(*arguments)
+            self.assertNotEqual(harness["stage1_objects_action_key"], changed["stage1_objects_action_key"])
+            self.assertNotEqual(harness["stage1_cas_restore_prefix"], changed["stage1_cas_restore_prefix"])
+
+        lock = self.lock_document()
+        lock["artifacts"]["macos-arm64"]["sha256"] = "f" * 64
+        self.write("bootstrap.lock", json.dumps(lock))
+        changed = self.keys(*options)
+        self.assertNotEqual(harness["stage0_digest"], changed["stage0_digest"])
+        self.assertNotEqual(harness["stage1_objects_action_key"], changed["stage1_objects_action_key"])
+
     def test_json_keys_are_deterministic_and_scope_isolated(self):
         baseline = self.keys()
         self.assertEqual(baseline, self.keys())
@@ -271,6 +309,19 @@ class ArtifactFixture(RepositoryFixture):
 
 
 class RoundTripTests(ArtifactFixture):
+    def test_stage1_object_layers_restore_into_one_directory(self):
+        for layer, paths in helper.STAGE1_OBJECTS.items():
+            with self.subTest(layer=layer):
+                self.cache = self.root / layer
+                for relative in paths:
+                    self.artifact(relative, relative.encode())
+                result = self.stage_restore(layer, "windows")
+                self.assertEqual(result, {"stage1_objects_dir": self.destination.as_posix()})
+                for relative in paths:
+                    self.assertEqual((self.destination / Path(relative).name).read_bytes(), relative.encode())
+        self.assertCountEqual((path.name for path in self.destination.iterdir()),
+                              ("kova.o", "keelc-stage2.o", "stage1-tests.o"))
+
     def test_posix_layers_round_trip(self):
         for layer in ("bridge", "runtime", "compiler"):
             with self.subTest(layer=layer):

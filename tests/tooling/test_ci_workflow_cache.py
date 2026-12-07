@@ -89,14 +89,23 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(restore["uses"], "actions/cache/restore@v5")
                 self.assertEqual(restore["with"]["path"], path)
                 key = restore["with"]["key"]
-                self.assertIn(f"steps.cache-keys.outputs.{layer}_action_key", key)
-                self.assertIn("steps.cache-keys.outputs.native_inputs", key)
+                self.assertIn(f"steps.cache-keys.outputs.{layer.replace('-', '_')}_action_key", key)
+                if is_ci:
+                    self.assertIn('--stage1-toolchain "$native_inputs"', keys["run"])
+                    self.assertNotIn("runtime_action_key", key)
+                else:
+                    self.assertIn("steps.cache-keys.outputs.native_inputs", key)
                 self.assertIn(f"ci_cache_helper.py restore --layer {layer}", verify["run"])
                 self.assertIn("--github-output", verify["run"])
                 self.assertEqual(verify["env"]["CACHE_KEY"], key)
                 self.assertIn(f"ci_cache_helper.py stage --layer {layer}", stage["run"])
                 self.assertEqual(stage["env"]["CACHE_KEY"], key)
-                self.assertEqual(stage["if"], f"steps.restore-{layer}.outputs.hit != 'true'")
+                condition = f"steps.restore-{layer}.outputs.hit != 'true'"
+                if is_ci:
+                    self.assertTrue(stage["if"].startswith(condition + " && "))
+                    self.assertIn("steps.prebuilt.outcome == 'success'", stage["if"])
+                else:
+                    self.assertEqual(stage["if"], condition)
                 self.assertLess(steps.index(keys), steps.index(restore))
                 self.assertLess(steps.index(restore), steps.index(verify))
                 self.assertLess(steps.index(verify), steps.index(build))
@@ -106,29 +115,35 @@ class WorkflowCacheTests(unittest.TestCase):
 
         cas = by_id["cache-cas"]
         self.assertEqual(cas["uses"], "actions/cache/restore@v5")
+        prefix = "stage1_" if is_ci else ""
         self.assertEqual(cas["with"], {
             "path": CAS_DIR,
-            "key": "${{ steps.cache-keys.outputs.cas_action_key }}",
-            "restore-keys": "${{ steps.cache-keys.outputs.cas_restore_prefix }}",
+            "key": "${{ steps.cache-keys.outputs." + prefix + "cas_action_key }}",
+            "restore-keys": "${{ steps.cache-keys.outputs." + prefix + "cas_restore_prefix }}",
         })
         self.assertLess(steps.index(cas), steps.index(build))
         prune = by_id["prune-cas"]
-        budget = '"${CAS_MAX_MB:-480}"' if is_ci else "480"
+        budget = '"${CAS_MAX_MB:-768}"' if is_ci else "480"
         self.assertIn('ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" '
                       f'--max-mb {budget}', prune["run"])
         self.assertEqual(prune["if"], "steps.cache-cas.outputs.cache-hit != 'true'")
-        save = self.assert_cache_save(steps, CAS_DIR, cas["with"]["key"], prune)
+        save = self.assert_cache_save(steps, CAS_DIR, cas["with"]["key"], prune,
+                                      bootstrap_provenance=is_ci)
         self.assertLess(steps.index(build), steps.index(prune))
         if is_ci:
             self.assertLess(steps.index(save), steps.index(handoff))
         else:
             self.assertLess(steps.index(handoff), steps.index(prune))
 
-    def assert_cache_save(self, steps, path, key, preparer):
+    def assert_cache_save(self, steps, path, key, preparer, *, bootstrap_provenance=False):
         save = next(step for step in steps if step.get("uses") == "actions/cache/save@v5"
                     and step["with"]["path"] == path)
         self.assertEqual(save["with"]["key"], key)
-        self.assertEqual(save["if"], f"steps.{preparer['id']}.outcome == 'success'")
+        condition = f"steps.{preparer['id']}.outcome == 'success'"
+        if bootstrap_provenance:
+            condition += (" && (steps.prebuilt.outcome == 'success' || "
+                          "steps.restore-stage1-objects.outputs.hit == 'true')")
+        self.assertEqual(save["if"], condition)
         self.assertIs(save["continue-on-error"], True)
         self.assertLess(steps.index(preparer), steps.index(save))
         return save
@@ -181,11 +196,15 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual((job["env"]["CACHE_OS"], job["env"]["CACHE_ARCH"]),
                                  (os_name, arch))
                 steps = job["steps"]
-                self.assert_cache_layers(steps, ("compiler",))
+                self.assert_cache_layers(steps, ("stage1-objects", "stage1-harness"))
                 build = next(step for step in steps if step.get("name") == "Configure and build")
                 self.assertNotIn("-DKEEL_PREBUILT_LLVM_BRIDGE=", build["run"])
                 self.assertNotIn("-DKEEL_PREBUILT_RUNTIME_DIR=", build["run"])
-                self.assertIn("-DKEEL_PREBUILT_STAGE1_COMPILER=", build["run"])
+                self.assertIn("-DKEEL_CACHE_STAGE1_OBJECTS=ON", build["run"])
+                self.assertIn("-DKEEL_PREBUILT_STAGE1_OBJECTS=", build["run"])
+                self.assertEqual(build["env"]["KEEL_LOCAL_CACHE_DIR"], CAS_DIR + "/bootstrap-state")
+                self.assertEqual(build["env"]["KEEL_CACHE_DIR"], "")
+                self.assertEqual(build["env"]["KEEL_CACHE_ACCEL"], "0")
                 if os_name == "linux":
                     self.assertIn("-DKEEL_NATIVE_SANITIZER_TESTS=ON", build["run"])
                     cold_job = jobs["linux-x64-cold-seed"]
