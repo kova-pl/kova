@@ -30,7 +30,6 @@ import tempfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/keelc")).resolve()
-SEED_BOOT_BIN = KEELC_BIN.with_name("keelc-seed-boot")
 BUILD_LIB_DIR = KEELC_BIN.parent
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
@@ -374,6 +373,34 @@ def build_all_symbols_touch_file(mod_files: list[Path]) -> str:
     return f"package dev_cache\n{imports}\npub fn __cov_anchor() -> i64 {{ return 0 }}\n"
 
 
+def build_kir_test_linker(directory: Path, env: dict[str, str]) -> Path:
+    """Compile the test driver against the same KIR backend as the compiler."""
+    source = directory / "link_cov_test.keel"
+    source.write_text(
+        """import stage1.llvm_ir_lower.{LilBackendOptions, host_create_llvm_backend, host_kir_status,
+    lil_backend_destroy, lil_backend_link_kir_ex}
+import stage1.build_cas.{BuildCacheFs}
+
+fn main() -> i64 {
+    let fs = BuildCacheFs.open(".") catch { return 1 }
+    defer fs.destroy()
+    let bytes = fs.read_bytes("inst.kir", 67108864) catch { return 1 }
+    defer bytes.destroy()
+    let kir = bytes.to_str() catch { return 1 }
+    let backend = host_create_llvm_backend()
+    defer lil_backend_destroy(backend)
+    return host_kir_status(lil_backend_link_kir_ex(backend, kir, "cov_exe",
+        LilBackendOptions { libraries: "../cov_rt.o" }))
+}
+""",
+        encoding="utf-8",
+    )
+    executable = directory / "link_cov_test"
+    subprocess.run([str(KEELC_BIN), "build", "--self-link", "-o", str(executable), str(source)],
+                   cwd=REPO_ROOT, env=env, check=True)
+    return executable
+
+
 def collect_coverage(verbose: bool = True) -> dict[str, object]:
     env = make_env()
     mod_files = sorted((REPO_ROOT / "stage1/dev_cache").glob("*.keel"))
@@ -386,6 +413,9 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
 
     with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="keel_cov_run_") as tmp:
         td = Path(tmp)
+        env["KEEL_BACKEND_RSP"] = str(BUILD_LIB_DIR / "keel_backend_libs.rsp")
+        env["KOVA_LLVM_BRIDGE_WORKER_EXE"] = str(KEELC_BIN)
+        linker = build_kir_test_linker(td, env)
         cov_rt_ll = td / "cov_rt.ll"
         cov_rt_o = td / "cov_rt.o"
         cov_rt_ll.write_text(PURE_LLVM23_COV_RT_IR, encoding="utf-8")
@@ -406,6 +436,7 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
                 [
                     str(KEELC_BIN),
                     "build",
+                    "--opt=2",
                     "--release-symbols=line-tables",
                     f"--emit-kir={kir_path}",
                     str(runner_path),
@@ -424,38 +455,10 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
         for suite_dir, inst_kir in kir_snapshots:
             final_kir = inst_kir.replace("__TOTAL_PROBE_COUNT__", str(total_probes))
             inst_kir_path = suite_dir / "inst.kir"
-            inst_obj_path = suite_dir / "inst.o"
             inst_kir_path.write_text(final_kir, encoding="utf-8")
 
-            # `keelc-seed-boot` emits `inst.o` cleanly (may return non-zero only at internal lld step, which we link via clang-23)
-            subprocess.run(
-                [str(SEED_BOOT_BIN), str(inst_kir_path), str(suite_dir / "dummy"), f"--keep-obj={inst_obj_path}"],
-                cwd=str(suite_dir),
-                env=env,
-                capture_output=True,
-            )
-            assert inst_obj_path.exists(), f"failed to emit {inst_obj_path}"
-
+            subprocess.run([str(linker)], cwd=suite_dir, env=env, check=True)
             cov_exe = suite_dir / "cov_exe"
-            subprocess.run(
-                [
-                    clang23,
-                    *(["-fuse-ld=lld"] if sys.platform == "darwin" else []),
-                    str(inst_obj_path),
-                    str(cov_rt_o),
-                    str(BUILD_LIB_DIR / "libkeel_rt.a"),
-                    str(BUILD_LIB_DIR / "libkeel_crypto_rt.a"),
-                    str(BUILD_LIB_DIR / "libkeel_common.a"),
-                    "-lm",
-                    "-lpthread",
-                    "-ldl",
-                    "-o",
-                    str(cov_exe),
-                ],
-                cwd=str(suite_dir),
-                env=env,
-                check=True,
-            )
             subprocess.run([str(cov_exe)], cwd=str(suite_dir), env=env, check=True)
             dump_file = suite_dir / "keel_cov.bin"
             assert dump_file.exists(), f"missing coverage dump in {suite_dir}"
@@ -574,8 +577,9 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
                 print(f"{mname:30s} {f_str:>12s} {l_str:>14s} {b_str:>14s}  {' | '.join(miss)}")
             print("=" * 105)
             t = summary["totals"]
+            label = f"TOTAL ({len(mod_files)} modules)"
             print(
-                f"{'TOTAL (12 pure-Kovar modules)':30s} "
+                f"{label:30s} "
                 f"{t['functions_hit']}/{t['functions_total']} ({t['functions_pct']:5.1f}%) "
                 f"{t['lines_hit']}/{t['lines_total']} ({t['lines_pct']:5.1f}%) "
                 f"{t['branches_hit']}/{t['branches_total']} ({t['branches_pct']:5.1f}%)"
