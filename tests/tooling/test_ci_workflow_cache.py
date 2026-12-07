@@ -32,6 +32,16 @@ class WorkflowCacheTests(unittest.TestCase):
             with self.subTest(workflow=path.name):
                 self.assertIsInstance(load_workflow(path)["jobs"], dict)
 
+    def test_ci_jobs_skip_draft_pull_requests(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        guard = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
+        for name, job in jobs.items():
+            with self.subTest(job=name):
+                expected = f"always() && ({guard})" if name in (
+                    "linux-x64", "macos-arm64", "windows-x64",
+                ) else guard
+                self.assertEqual(job.get("if"), expected)
+
     def assert_cache_layers(self, steps, layers):
         by_id = {step["id"]: step for step in steps if "id" in step}
         build = next(step for step in steps if step.get("name") == "Configure and build")

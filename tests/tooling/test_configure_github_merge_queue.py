@@ -98,15 +98,19 @@ class WorkflowContractTests(unittest.TestCase):
             with self.subTest(path=path.name):
                 structural_workflow_check(path.read_text(), path.name)
 
-    def test_gate_workflows_include_merge_group_and_preserve_existing_triggers(self):
+    def test_gate_workflows_trigger_for_main_and_merge_queue(self):
         for name in ("ci.yml", "cpp-loc-guard.yml"):
             text = (ROOT / ".github/workflows" / name).read_text()
             data = load_yaml_text(text)
             if data is not None:
-                self.assertIn("merge_group", data["on"])
-                self.assertEqual(data["on"]["merge_group"]["types"], ["checks_requested"])
-                self.assertIn("push", data["on"])
-                self.assertIn("pull_request", data["on"])
+                self.assertEqual(data["on"], {
+                    "merge_group": {"types": ["checks_requested"]},
+                    "push": {"branches": ["main"]},
+                    "pull_request": {
+                        "branches": ["main"],
+                        "types": ["opened", "reopened", "synchronize", "ready_for_review"],
+                    },
+                }, name)
                 self.assertEqual(data["concurrency"], {
                     "group": "${{ github.workflow }}-${{ github.ref }}"
                              "${{ github.event_name != 'pull_request' && "
@@ -116,6 +120,16 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertIn("merge_group:\n    types: [checks_requested]", text)
             self.assertIn("timeout-minutes: 120", text)
         self.assertIn("kova-pl/setup-kova@main", (ROOT / ".github/workflows/ci.yml").read_text())
+
+    def test_loc_guard_allows_merge_groups_and_skips_drafts_and_deleted_pushes(self):
+        path = ROOT / ".github/workflows/cpp-loc-guard.yml"
+        data = load_yaml_text(path.read_text())
+        if data is None:
+            self.skipTest("PyYAML is required to validate job conditions")
+        self.assertEqual(data["jobs"]["cpp-loc-guard"]["if"],
+                         "github.event_name == 'merge_group' || "
+                         "(github.event_name == 'pull_request' && !github.event.pull_request.draft) || "
+                         "(github.event_name == 'push' && !github.event.deleted)")
 
     def test_nightly_workflow_contract(self):
         path = ROOT / ".github/workflows/nightly.yml"
@@ -165,7 +179,8 @@ class WorkflowContractTests(unittest.TestCase):
                 "windows-x64": set(),
             }.items():
                 gate = jobs[platform]
-                self.assertEqual(gate["if"], "always()")
+                self.assertEqual(gate["if"], "always() && "
+                                 "(github.event_name != 'pull_request' || !github.event.pull_request.draft)")
                 self.assertEqual(set(gate["needs"]), {f"{platform}-build", f"{platform}-tests"} | extra)
                 self.assertNotIn("strategy", gate)
                 required.add(gate.get("name", platform))
