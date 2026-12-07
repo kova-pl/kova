@@ -176,6 +176,36 @@ class ManifestTests(unittest.TestCase):
                               channel="nightly")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("does not match version", result.stderr)
+    def test_nightly_manifests_share_assets_across_three_tags(self):
+        nightly = "v0.4.4-nightly.20261205"
+        self.reset(nightly)
+        destination = self.directory / "nightly-manifests"
+        destination.mkdir()
+        environment = dict(os.environ, NIGHTLY_DATE_STAMP="20261205",
+                           NIGHTLY_MANIFEST_DIR=str(destination),
+                           SOURCE_DATE_EPOCH=EPOCH)
+        for name in ("KOVA_RELEASE_TAG", "KEEL_RELEASE_TAG", "RELEASE_TAG",
+                     "KEEL_SOURCE_ROOT", "MANIFEST_DIST_DIR"):
+            environment.pop(name, None)
+        result = subprocess.run(
+            [str(ROOT / "scripts/publish_dist.sh"), "--nightly-manifests",
+             REPOSITORY, "nightly", nightly, COMMIT, str(self.directory)],
+            capture_output=True, text=True, env=environment,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for tag in (nightly, "nightly-20261205", "nightly"):
+            manifest_path = destination / tag / "manifest.json"
+            self.assertTrue(manifest_path.is_file(), tag)
+            manifest = json.loads(manifest_path.read_text())
+            self.assertEqual(manifest["release_tag"], tag)
+            self.assertEqual(manifest["channel"], "nightly")
+            self.assertEqual(manifest["artifacts"]["windows-x86_64"]["url"],
+                             f"https://github.com/{REPOSITORY}/releases/download/{tag}/"
+                             f"kova-{nightly}-windows-x86_64.zip")
+            self.assertFalse(list(manifest_path.parent.glob("*.tar.gz")))
+            self.assertFalse(list(manifest_path.parent.glob("*.zip")))
+        self.assertEqual(sorted(path.name for path in destination.iterdir()),
+                         sorted((nightly, "nightly-20261205", "nightly")))
     def test_invalid_bundles_never_write_a_manifest(self):
         def rejected(error, *, options=None, mutate=None, **publish):
             self.reset(**(options or {}))

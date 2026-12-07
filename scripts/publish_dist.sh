@@ -51,16 +51,21 @@ Pass --check to validate locally and write manifest.json beside the assets.
 with -rc.N or build metadata. Add --legacy-bundle to verify the keel-v*
 archives and write metadata for local legacy installers. Plain publication
 exits 1 after the same local preflight; release.yml uploads the Kova assets.
-Invalid arguments exit 2. Invalid artifacts or metadata exit 1.
+Set MANIFEST_DIST_DIR to write the verified manifest outside the artifact
+directory. --nightly-manifests writes one manifest for the semantic, dated,
+and rolling nightly tags under NIGHTLY_MANIFEST_DIR. Invalid arguments exit 2.
+Invalid artifacts or metadata exit 1.
 EOF
     exit 0
 fi
 
 check_only=0
 legacy_version=0
+nightly_manifests=0
 case "${1-}" in
     --check) check_only=1; shift ;;
     --check-legacy) check_only=1; legacy_version=1; shift ;;
+    --nightly-manifests) check_only=1; nightly_manifests=1; shift ;;
 esac
 branding=kova
 if [[ ${1-} == --legacy-bundle ]]; then
@@ -109,6 +114,10 @@ if (( legacy_version )); then
     esac
 elif [[ ! "$version" =~ ^$version_pattern$ ]]; then
     echo "error: invalid release version: $version" >&2
+    exit 2
+fi
+if (( nightly_manifests )) && [[ "$channel" != nightly ]]; then
+    usage >&2
     exit 2
 fi
 
@@ -502,11 +511,43 @@ with manifest.open("w", encoding="utf-8", newline="\n") as stream:
     stream.write("\n")
 PY
 
+if (( nightly_manifests )); then
+    date_stamp=${NIGHTLY_DATE_STAMP:-${version##*-nightly.}}
+    [[ "$date_stamp" =~ ^[0-9]{8}$ ]] ||
+        { echo "error: NIGHTLY_DATE_STAMP must be YYYYMMDD" >&2; exit 2; }
+    [[ "$version" == *"-nightly.$date_stamp" ]] ||
+        { echo "error: nightly version and date stamp disagree" >&2; exit 2; }
+    nightly_dir=${NIGHTLY_MANIFEST_DIR:-}
+    [[ -d "$nightly_dir" ]] ||
+        { echo "error: nightly manifest destination does not exist: $nightly_dir" >&2; exit 1; }
+    for tag in "$version" "nightly-$date_stamp" nightly; do
+        destination="$nightly_dir/$tag"
+        mkdir -p -- "$destination"
+        ln -- "$artifact_dir/SHA256SUMS.txt" \
+            "$artifact_dir/kova-v${version#v}-"*.tar.gz \
+            "$artifact_dir/kova-v${version#v}-"*.zip "$destination/"
+        RELEASE_TAG="$tag" NIGHTLY_MANIFEST_DIR= MANIFEST_DIST_DIR="$destination" \
+            "${BASH_SOURCE[0]}" --check "$repository" nightly "$version" \
+            "$source_commit" "$destination"
+        rm -f -- "$destination/SHA256SUMS.txt" \
+            "$destination/kova-v${version#v}-"*.tar.gz \
+            "$destination/kova-v${version#v}-"*.zip
+    done
+    exit 0
+fi
+
 if (( ! check_only )); then
     echo 'error: public distribution publishing is not implemented; release.yml uploads the verified bundle' >&2
     exit 1
 fi
 
-mv -- "$manifest_tmp" "$artifact_dir/manifest.json"
+if [[ -n "${MANIFEST_DIST_DIR:-}" ]]; then
+    [[ -d "$MANIFEST_DIST_DIR" ]] ||
+        { echo "error: manifest destination does not exist: $MANIFEST_DIST_DIR" >&2; exit 1; }
+    mv -- "$manifest_tmp" "$MANIFEST_DIST_DIR/manifest.json"
+else
+    mv -- "$manifest_tmp" "$artifact_dir/manifest.json"
+fi
 trap - EXIT
-printf 'Verified local release bundle: %s\n' "$artifact_dir/manifest.json"
+printf 'Verified local release bundle: %s\n' \
+    "${MANIFEST_DIST_DIR:-$artifact_dir}/manifest.json"
