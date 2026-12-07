@@ -201,6 +201,7 @@ struct HfcInputs {
     ids: HashMap[String, String],
     paths: HashMap[String, String],
     snapshot: HcaInputSnapshot,
+    check_only: bool,
 }
 
 fn hfc_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
@@ -379,6 +380,34 @@ fn hfc_record_path(inputs: HfcInputs, path: String, id: String) {
     let _reverse = inputs.paths.get_or_insert(id, path)
 }
 
+fn hfc_check_stamp_digest(path: String, stamp: InputFileStamp) -> String {
+    let mut material = Buf.new()
+    defer material.close()
+    hca_std_stamp(material, path, stamp)
+    return host_frontend_digest(material.finish())
+}
+
+fn hfc_environment_compiler(inputs: HfcInputs, fs: BuildCacheFs) -> Result[String, String] {
+    if inputs.check_only && inputs.snapshot.enabled {
+        let path = hfc_canonical(unsafe { keel_rt_host_executable() })
+        if let Ok(stamp) = hca_file_stamp(path) {
+            if stamp.ctime_ns != 0 { return Ok(hfc_check_stamp_digest(path, stamp)) }
+        }
+    }
+    return hfc_scoped_compiler_digest(Some(fs))
+}
+
+fn hfc_input_digest(inputs: HfcInputs, path: String) -> Result[String, String] {
+    if inputs.check_only && inputs.snapshot.enabled {
+        if let Ok(stamp) = inputs.snapshot.observe(path) {
+            // A native change time covers in-place changes with a restored
+            // mtime. Hosts with a portable stamp still hash source contents.
+            if stamp.ctime_ns != 0 { return Ok(hfc_check_stamp_digest(path, stamp)) }
+        }
+    }
+    return inputs.snapshot.digest(path, hfc_file_digest)
+}
+
 fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String,
             namespace: String, bundled: bool, aliased: bool, ancestors: HashSet[String],
             frozen: Option[Vec[HfcFile]]) -> Result[void, String] {
@@ -435,7 +464,7 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
             if let Some(files) = frozen {
                 files.push(HfcFile { id: source_id, path: target, digest: "" })
             } else {
-                let digest = try inputs.snapshot.digest(target, hfc_file_digest)
+                let digest = try hfc_input_digest(inputs, target)
                 let record = HfcFile { id: source_id, path: target, digest: digest }
                 if external { inputs.dependencies.push(record) } else { inputs.files.push(record) }
             }
@@ -444,7 +473,7 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
                 hno_discover_path(companion)
                 if hfc_is_file(companion) {
                     inputs.dependencies.push(HfcFile {
-                        id: source_id + "\0comptime", path: "", digest: try inputs.snapshot.digest(companion, hfc_file_digest),
+                        id: source_id + "\0comptime", path: "", digest: try hfc_input_digest(inputs, companion),
                     })
                 }
             }
@@ -495,10 +524,14 @@ fn hfc_frozen_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, files: Vec[
     defer material.close()
     material.append("keel.frontend.std-stamps.v1\n")
     hca_frame(material, root)
+    let mut use_check_stamps = inputs.check_only
     for file in files {
-        hca_std_stamp(material, file.id, try inputs.snapshot.observe(file.path))
+        let observed = try inputs.snapshot.observe(file.path)
+        if observed.ctime_ns == 0 { use_check_stamps = false }
+        hca_std_stamp(material, file.id, observed)
     }
     let stamp = host_frontend_digest(material.finish())
+    if use_check_stamps { return Ok(stamp) }
     let cached = hca_std_lookup(fs, stamp)
     if cached != "" {
         hfc_debug("std KBM3 bundle hit")
@@ -533,7 +566,7 @@ fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, ancestors: Ha
         inputs.dependencies.push(HfcFile { id: "@stdlib", path: "", digest: bundle })
     } else {
         for file in files {
-            inputs.dependencies.push(HfcFile { id: file.id, path: file.path, digest: try hfc_file_digest(file.path) })
+            inputs.dependencies.push(HfcFile { id: file.id, path: file.path, digest: try hfc_input_digest(inputs, file.path) })
         }
     }
     return Ok(void)
@@ -1010,6 +1043,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
         files: Vec[HfcFile].new(), dependencies: Vec[HfcFile].new(),
         ids: HashMap[String, String].new(), paths: HashMap[String, String].new(),
         snapshot: HcaInputSnapshot.create(hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") })),
+        check_only: !restore_build,
     }
     let mut session = HfcSession {
         project: project, services: services, fs: fs, interface_cas: None, local: services.project_cache_dir(project),
@@ -1024,7 +1058,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     }
     let mut success = false
     defer { if !success { hfc_destroy_session(session) } }
-    let compiler = try hfc_scoped_compiler_digest(Some(fs))
+    let compiler = try hfc_environment_compiler(inputs, fs)
     let dependencies = try hfc_inputs_read(inputs, fs, root, services, project)
     session.state_key = cacheable_environment_fingerprint("frontend", [compiler, options_key, dependencies])
     session.key = hfc_entry_key(session.state_key, inputs.files)
