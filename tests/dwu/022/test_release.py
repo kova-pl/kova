@@ -146,19 +146,18 @@ list(GET families 0 host)
 set(LLVM_NATIVE_ARCH "${{host}}")
 set(LLVM_TARGETS_TO_BUILD "${{families}}")
 set(LLVM_ALL_TARGETS "AArch64;X86;WebAssembly;ARM;RISCV")
-set(_keel_public_exe "${{CMAKE_BINARY_DIR}}/keelc${{CMAKE_EXECUTABLE_SUFFIX}}")
+set(_keel_public_exe "${{CMAKE_BINARY_DIR}}/kova${{CMAKE_EXECUTABLE_SUFFIX}}")
 add_library(LLVM${{host}}CodeGen STATIC host.c)
 add_library(LLVMWebAssemblyCodeGen STATIC wasm.c)
 add_library({stage1_library} STATIC stage1_only.c)
 foreach(lib IN ITEMS LLVMCore lldMachO lldELF lldCOFF lldWasm lldCommon
-                     keel_llvm_bridge keel_llvm_bridge_worker preserved)
+                     keel_llvm_bridge preserved)
     add_library(${{lib}} STATIC empty.c)
 endforeach()
 add_library(LLVM SHARED IMPORTED)
 set_target_properties(LLVM PROPERTIES IMPORTED_LOCATION "/unusable/libLLVM.dylib")
 target_link_libraries(keel_llvm_bridge PRIVATE preserved LLVM)
 target_link_libraries(preserved INTERFACE {stage1_library})
-target_link_libraries(keel_llvm_bridge_worker PRIVATE preserved LLVM)
 function(llvm_map_components_to_libnames output)
     foreach(component IN LISTS ARGN)
         if(component IN_LIST LLVM_ALL_TARGETS AND NOT component IN_LIST LLVM_TARGETS_TO_BUILD)
@@ -176,7 +175,7 @@ endif()
 add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
 target_link_libraries(keelc-seed-boot PRIVATE keel_llvm_bridge)
 set(_keel_backend_rsp "${{CMAKE_BINARY_DIR}}/keel_backend_libs.rsp")
-set(_keel_stage1_exe "${{CMAKE_BINARY_DIR}}/stage1-bin/keelc${{CMAKE_EXECUTABLE_SUFFIX}}")
+set(_keel_stage1_exe "${{CMAKE_BINARY_DIR}}/stage1-bin/kova${{CMAKE_EXECUTABLE_SUFFIX}}")
 file(GENERATE OUTPUT "${{CMAKE_BINARY_DIR}}/inputs-$<CONFIG>.rsp" CONTENT
     "\"$<TARGET_FILE:LLVM${{host}}CodeGen>\"\n\"$<TARGET_FILE:LLVMWebAssemblyCodeGen>\"\n\"$<TARGET_FILE:{stage1_library}>\"\n")
 add_custom_command(OUTPUT "${{_keel_backend_rsp}}"
@@ -196,7 +195,7 @@ add_custom_command(OUTPUT "${{_keel_stage1_exe}}"
     COMMAND "${{CMAKE_COMMAND}}" -E make_directory "${{CMAKE_BINARY_DIR}}/stage1-bin"
     COMMAND "${{CMAKE_COMMAND}}" -E copy "$<TARGET_FILE:stage1-link>" "${{_keel_stage1_exe}}"
     DEPENDS stage1-link "${{_keel_backend_rsp}}" VERBATIM)
-add_custom_target(keelc ALL
+add_custom_target(kova ALL
     COMMAND "${{CMAKE_COMMAND}}" -E copy "${{_keel_stage1_exe}}" "${{_keel_public_exe}}"
     DEPENDS "${{_keel_stage1_exe}}" VERBATIM)
 function(check_replacement)

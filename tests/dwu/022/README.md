@@ -18,8 +18,7 @@ cache variable to the Release presets:
 
 The module immediately replaces stale `KEEL_LLVM_TARGETS` cache values, before
 the root maps components from a newly selected LLVM installation. It defers link
-configuration until the root has discovered LLVM/LLD, created `keel_llvm_bridge` and
-`keel_llvm_bridge_worker`, defined `_keel_backend_rsp`, `_keel_stage1_exe` and
+configuration until the root has discovered LLVM/LLD, created `keel_llvm_bridge`, defined `_keel_backend_rsp`, `_keel_stage1_exe` and
 `_keel_public_exe` with their bootstrap commands, found Python3, and enabled CTest.
 It replaces LLVM/LLD entries in both the private and propagated static link
 lists, preserving other dependencies. No compiler source changes are required:

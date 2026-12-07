@@ -148,6 +148,8 @@ typedef struct keel_llvm_bridge_link_options {
  * has a symbol table, and uses the format indicated by its first member.
  */
 #ifndef KEEL_LLVM_BRIDGE_USE_STUBS
+/* Internal multicall worker entry invoked for argv[1] == "__internal_llvm_worker". */
+int32_t keel_llvm_bridge_worker_entry(const char *request_path);
 /* Return the compressed size including gzip framing, or -1 on failure. */
 int64_t keel_llvm_bridge_gzip_size(const uint8_t *data, int64_t size);
 /* Write JSON records (name, flags, kind, size) from a Wasm object or archive.
@@ -206,6 +208,7 @@ static inline keel_llvm_bridge_status keel_llvm_bridge_stub_error(keel_llvm_brid
     return KEEL_LLVM_BRIDGE_UNAVAILABLE;
 }
 
+static inline int32_t keel_llvm_bridge_worker_entry(const char *request_path) { (void)request_path; return 64 + KEEL_LLVM_BRIDGE_UNAVAILABLE; }
 static inline int64_t keel_llvm_bridge_gzip_size(const uint8_t *data, int64_t size)
 {
     (void)data;

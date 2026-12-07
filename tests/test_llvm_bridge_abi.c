@@ -632,6 +632,54 @@ static void test_link_validation(void)
 #endif
 }
 
+static void test_pruned_targets_and_layout_queries(void)
+{
+    const char *pruned_triples[] = {
+        "riscv64-unknown-linux-gnu",
+        "amdgcn-amd-amdhsa",
+        "nvptx64-nvidia-cuda",
+        "powerpc64le-unknown-linux-gnu",
+        "s390x-ibm-linux-gnu",
+        "hexagon-unknown-elf",
+#if defined(__aarch64__) || defined(_M_ARM64)
+        "x86_64-unknown-linux-gnu",
+#else
+        "aarch64-unknown-linux-gnu",
+#endif
+    };
+    const char *official_layout_triples[] = {
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "arm64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+    };
+    keel_llvm_bridge_cgu *out = NULL;
+    char canonical[256], offsets[128];
+    uint64_t size = 0, align = 0;
+    size_t i;
+
+    for (i = 0; i < sizeof(pruned_triples) / sizeof(pruned_triples[0]); ++i) {
+        const keel_llvm_bridge_cgu_options opts = {
+            {KEEL_LLVM_BRIDGE_NATIVE, pruned_triples[i]}, 0, 1, NULL
+        };
+        STATUS(keel_llvm_bridge_cgu_create(&opts, &out, &error),
+               KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET);
+        CHECK(out == NULL);
+    }
+
+    for (i = 0; i < sizeof(official_layout_triples) / sizeof(official_layout_triples[0]); ++i) {
+        CHECK(keel_llvm_bridge_canonical_layout_target(
+                  official_layout_triples[i], canonical, sizeof(canonical)) == KEEL_LLVM_BRIDGE_OK);
+        CHECK(strstr(canonical, " 8 little") != NULL);
+        STATUS(keel_llvm_bridge_layout_query(
+                   official_layout_triples[i], "%Pair = type { i8, [15 x i8], i64 }", "%Pair",
+                   &size, &align, offsets, sizeof(offsets), &error),
+               KEEL_LLVM_BRIDGE_OK);
+        CHECK(size == 24 && align == 8 && strcmp(offsets, "[0,1,16]") == 0);
+    }
+
+}
+
 #if defined(KEEL_LLVM_BRIDGE_TEST_WASM) && !defined(_WIN32)
 static void test_worker_launch_fallback(const char *directory)
 {
@@ -643,21 +691,36 @@ static void test_worker_launch_fallback(const char *directory)
     const keel_llvm_bridge_link_options link = {
         options.target, KEEL_LLVM_BRIDGE_WASM_STANDALONE, output, args, 2
     };
+    const char *previous_tmpdir = getenv("TMPDIR");
+    char saved_tmpdir[4096];
+    int had_tmpdir = 0;
     keel_llvm_bridge_cgu *cgu;
 
-    /* Force the extracted-worker fallback without a noexec mount. */
-    CHECK(setenv("KEEL_LLVM_BRIDGE_EXEC_DIR", "/dev/null", 1) == 0);
+    if (previous_tmpdir != NULL) {
+        int written = snprintf(saved_tmpdir, sizeof(saved_tmpdir), "%s", previous_tmpdir);
+        CHECK(written >= 0 && (size_t)written < sizeof(saved_tmpdir));
+        had_tmpdir = 1;
+    }
+
+    /* Bad worker executable override fails cleanly without crashing the caller. */
+    CHECK(setenv("KOVA_LLVM_BRIDGE_WORKER_EXE", "/dev/null", 1) == 0);
+    make_path(object, sizeof(object), directory, "worker fallback.o");
+    make_path(output, sizeof(output), directory, "worker fallback.wasm");
+    cgu = create(&options);
+    load_plain(cgu);
+    CHECK(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error) != KEEL_LLVM_BRIDGE_OK);
+    CHECK(error.message[0] != '\0');
+    keel_llvm_bridge_cgu_destroy(cgu);
+    CHECK(unsetenv("KOVA_LLVM_BRIDGE_WORKER_EXE") == 0);
+
 #if defined(__linux__)
     struct statvfs mount;
-    /* Typical Linux hosts provide writable temporary storage mounted noexec. */
+    /* Multicall self-exec works even when TMPDIR is mounted noexec. */
     if (statvfs("/dev/shm", &mount) == 0 && (mount.f_flag & ST_NOEXEC) &&
         access("/dev/shm", W_OK | X_OK) == 0) {
         CHECK(setenv("TMPDIR", "/dev/shm", 1) == 0);
-        CHECK(unsetenv("KEEL_LLVM_BRIDGE_EXEC_DIR") == 0);
     }
 #endif
-    make_path(object, sizeof(object), directory, "worker fallback.o");
-    make_path(output, sizeof(output), directory, "worker fallback.wasm");
     cgu = create(&options);
     load_plain(cgu);
     STATUS(keel_llvm_bridge_cgu_emit_object(cgu, object, NULL, &error), KEEL_LLVM_BRIDGE_OK);
@@ -665,11 +728,18 @@ static void test_worker_launch_fallback(const char *directory)
     STATUS(keel_llvm_bridge_link_wasm(&link, &error), KEEL_LLVM_BRIDGE_OK);
     CHECK(file_contains(output, "\0asm", 4) && file_contains(output, "main", 4));
     CHECK(remove(object) == 0 && remove(output) == 0);
+
+    if (had_tmpdir)
+        CHECK(setenv("TMPDIR", saved_tmpdir, 1) == 0);
+    else
+        CHECK(unsetenv("TMPDIR") == 0);
 }
 #endif
 
 int main(int argc, char **argv)
 {
+    if (argc == 3 && strcmp(argv[1], "__internal_llvm_worker") == 0)
+        return (int)keel_llvm_bridge_worker_entry(argv[2]);
     const keel_llvm_bridge_target split_targets[] = {
 #if defined(__aarch64__) || defined(_M_ARM64)
         {KEEL_LLVM_BRIDGE_NATIVE, "aarch64-unknown-linux-gnu"},
@@ -705,9 +775,12 @@ int main(int argc, char **argv)
 #ifdef KEEL_LLVM_BRIDGE_TEST_X86
     test_x86_target();
 #endif
+    test_pruned_targets_and_layout_queries();
     test_link_validation();
 #if defined(KEEL_LLVM_BRIDGE_TEST_WASM) && !defined(_WIN32)
     test_worker_launch_fallback(argv[1]);
 #endif
+    CHECK(keel_llvm_bridge_worker_entry(NULL) == 64 + KEEL_LLVM_BRIDGE_INTERNAL_ERROR);
+    CHECK(keel_llvm_bridge_worker_entry("") == 64 + KEEL_LLVM_BRIDGE_INTERNAL_ERROR);
     return 0;
 }

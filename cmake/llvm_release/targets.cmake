@@ -122,7 +122,7 @@ function(keel_configure_llvm_release)
     # Replace only LLVM/LLD inputs, preserving the project's runtime and build
     # dependencies. Update both properties: static PRIVATE links also propagate
     # through LINK_ONLY in the interface used by compiler bootstrap consumers.
-    foreach(target IN ITEMS keel_llvm_bridge keel_llvm_bridge_worker)
+    foreach(target IN ITEMS keel_llvm_bridge)
         foreach(property IN ITEMS LINK_LIBRARIES INTERFACE_LINK_LIBRARIES)
             get_target_property(previous ${target} ${property})
             if(NOT previous)
