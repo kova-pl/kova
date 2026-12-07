@@ -1,0 +1,526 @@
+// Chunk-indexed, non-moving mark and sweep for an exclusively owned manager.
+package rt.mem.local_gc
+
+import rt.mem.allocation.{calloc, free, memset}
+
+const CHUNK_BYTES: usize = 65536
+const SMALL_MAX: usize = 128
+const LARGE_CLASS: u32 = 24
+const CLASS_COUNT: usize = 25
+const CLASS_MASK: u32 = 0x7f
+pub const SENSITIVE: u32 = 0x80
+pub const SITE_SHIFT: u32 = 8
+pub const SITE_MAX: u32 = 0xffffff
+
+// C ABI for the compiler-emitted trace and the public stats result.
+@repr(.c)
+pub struct Trace {
+    type_name: usize,
+    pub size: u32,
+    pub alignment: u32,
+    pub edge_count: u32,
+    pub edges: usize,
+    frozen_count: u32,
+}
+
+@repr(.c)
+pub struct Stats {
+    pub live_objects: u64,
+    pub live_bytes: u64,
+    pub total_collections: u64,
+    pub total_reclaimed_objects: u64,
+    pub total_reclaimed_bytes: u64,
+    pub empty_chunks_returned: u64,
+}
+
+@repr(.c)
+struct ChunkIndex {
+    first: usize,
+    buckets: usize,
+    bucket_count: usize,
+    chunk_count: usize,
+}
+
+@repr(.c)
+struct Pin {
+    fiber: u64,
+    depth: u32,
+}
+
+@repr(.c)
+struct Imports {
+    islands: usize,
+    count: usize,
+    capacity: usize,
+}
+
+@repr(.c)
+struct Collector {
+    mgr_id: u64,
+    budget: u64,
+    root: usize,
+    scope: usize,
+    epoch: u32,
+    collection_requested: bool,
+    header_size: usize,
+}
+
+@repr(.c)
+struct Chunk {
+    next: usize,
+    size_class: u32,
+    stride: u32,
+    first_payload: u32,
+    slot_capacity: u32,
+    slot_count: u32,
+    hash_next: usize,
+}
+
+@repr(.c)
+pub struct Slot {
+    next: usize,
+    pub trace: usize,
+    pub attribution: u32,
+    pub epoch: u32,
+}
+
+extern "C" fn keel_mem_gc_next_id() -> u64
+extern "C" fn keel_mem_gc_header_size() -> usize
+extern "C" fn keel_mem_gc_acquire_page(id: u64) -> usize
+extern "C" fn keel_mem_gc_release_page(page: usize)
+extern "C" fn keel_mem_gc_poison_enabled() -> bool
+extern "C" fn keel_mem_gc_scrub(payload: usize, size: usize)
+extern "C" fn keel_mem_gc_pin(owner: usize, fiber: u64, ending: bool) -> bool
+extern "C" fn keel_mem_gc_require_unpinned(depth: u32) -> bool
+extern "C" fn keel_mem_gc_prepare_destroy(scope: usize, depth: u32) -> bool
+extern "C" fn keel_mem_gc_import(imports: usize, island: usize) -> usize
+extern "C" fn keel_mem_gc_release_imports(imports: usize)
+extern "C" fn keel_mem_gc_bad_root()
+extern "C" fn keel_mem_gc_bad_edge()
+extern "C" fn keel_mem_gc_record_collection(reclaimed: u64)
+
+// The private allocations place the class tables after the fixed-size state.
+fn index_address(gc: usize) -> usize { return gc + sizeof[Collector]() as usize }
+fn stats_address(gc: usize) -> usize { return index_address(gc) + sizeof[ChunkIndex]() as usize }
+fn pin_address(gc: usize) -> usize { return stats_address(gc) + sizeof[Stats]() as usize }
+fn imports_address(gc: usize) -> usize { return pin_address(gc) + sizeof[Pin]() as usize }
+fn classes_address(gc: usize) -> usize { return imports_address(gc) + sizeof[Imports]() as usize }
+
+fn current_address(gc: usize, class: u32) -> usize {
+    return classes_address(gc) + (class as usize) * sizeof[usize]() as usize
+}
+
+fn free_address(gc: usize, class: u32) -> usize {
+    return current_address(gc, class) + CLASS_COUNT * sizeof[usize]() as usize
+}
+
+fn load[T](address: usize) -> T {
+    return unsafe { ptr_load[T](builtin.lossy_to[i64](address), 0) }
+}
+
+fn store[T](address: usize, value: T) {
+    unsafe { ptr_store[T](builtin.lossy_to[i64](address), 0, value) }
+}
+
+fn page_base(address: usize) -> usize { return address & ~(CHUNK_BYTES - 1) }
+
+fn slot_at(page: usize, chunk: Chunk, index: u32) -> usize {
+    return page + chunk.first_payload as usize + (index * chunk.stride) as usize - sizeof[Slot]() as usize
+}
+
+pub fn payload_size(trace: Trace) -> usize { return if trace.size == 0 { 1 } else { trace.size as usize } }
+pub fn load_trace(address: usize) -> Trace { return load[Trace](address) }
+pub fn slot_trace(slot: usize) -> Trace { return load_trace(load[Slot](slot).trace) }
+
+fn update_header(page: usize, bytes: i64, objects: i64) {
+    // The first two words of keel_chunk_hdr_t are the manager and generation.
+    store[i64](page + 16, load[i64](page + 16) + bytes)
+    store[i64](page + 24, load[i64](page + 24) + objects)
+}
+
+pub fn create(budget: i64) -> usize {
+    let allocation_size = classes_address(0) + 2 * CLASS_COUNT * sizeof[usize]() as usize
+    let gc = unsafe { calloc(1, allocation_size) }
+    if gc == 0 { return 0 }
+    store[Collector](gc, Collector {
+        mgr_id: unsafe { keel_mem_gc_next_id() },
+        budget: if budget > 0 { budget as u64 } else { CHUNK_BYTES as u64 },
+        root: 0, scope: 0, epoch: 0, collection_requested: false,
+        header_size: unsafe { keel_mem_gc_header_size() },
+    })
+    return gc
+}
+
+pub fn mgr_id(gc: usize) -> u64 { return if gc == 0 { 0 } else { load[Collector](gc).mgr_id } }
+pub fn root(gc: usize) -> usize { return if gc == 0 { 0 } else { load[Collector](gc).root } }
+pub fn pin_depth(gc: usize) -> u32 { return load[Pin](pin_address(gc)).depth }
+
+pub fn set_scope(gc: usize, scope: usize) {
+    let mut state = load[Collector](gc)
+    state.scope = scope
+    store[Collector](gc, state)
+}
+
+pub fn request_collect(gc: usize) -> bool {
+    if gc == 0 { return false }
+    let mut state = load[Collector](gc)
+    state.collection_requested = true
+    store[Collector](gc, state)
+    return true
+}
+
+pub fn pin(gc: usize, fiber: u64, ending: bool) -> bool {
+    return gc != 0 && unsafe { keel_mem_gc_pin(pin_address(gc), fiber, ending) }
+}
+
+pub fn import_frozen(gc: usize, island: usize) -> usize {
+    return if gc == 0 { 0 } else { unsafe { keel_mem_gc_import(imports_address(gc), island) } }
+}
+
+fn bucket_address(buckets: usize, count: usize, page: usize) -> usize {
+    let index = page / CHUNK_BYTES
+    return buckets + ((index ^ (index >> 12)) & (count - 1)) * sizeof[usize]() as usize
+}
+
+fn index_chunk(buckets: usize, count: usize, page: usize, header_size: usize, mut chunk: Chunk) {
+    let address = bucket_address(buckets, count, page)
+    chunk.hash_next = load[usize](address)
+    store[Chunk](page + header_size, chunk)
+    store[usize](address, page)
+}
+
+fn reserve_bucket(mut index: ChunkIndex, header_size: usize) -> ChunkIndex {
+    if index.chunk_count < index.bucket_count { return index }
+    let max_buckets = ~(0 as usize) / 2 / sizeof[usize]() as usize
+    if index.bucket_count > max_buckets { return index }
+    let count = if index.bucket_count == 0 { 8 as usize } else { index.bucket_count * 2 }
+    let buckets = unsafe { calloc(count, sizeof[usize]() as usize) }
+    if buckets == 0 { return index }
+    let mut page = index.first
+    while page != 0 {
+        let chunk = load[Chunk](page + header_size)
+        index_chunk(buckets, count, page, header_size, chunk)
+        page = chunk.next
+    }
+    unsafe { free(index.buckets) }
+    index.buckets = buckets
+    index.bucket_count = count
+    return index
+}
+
+fn new_chunk(gc: usize, state: Collector, class: u32, stride: usize, start: usize, capacity: usize) -> usize {
+    let mut index = reserve_bucket(load[ChunkIndex](index_address(gc)), state.header_size)
+    if index.chunk_count == index.bucket_count { return 0 }
+    // A resized index remains installed if page acquisition fails.
+    store[ChunkIndex](index_address(gc), index)
+    let page = unsafe { keel_mem_gc_acquire_page(state.mgr_id) }
+    if page == 0 { return 0 }
+    let chunk = Chunk {
+        next: index.first, size_class: class, stride: stride as u32, first_payload: start as u32,
+        slot_capacity: capacity as u32, slot_count: 0, hash_next: 0,
+    }
+    index_chunk(index.buckets, index.bucket_count, page, state.header_size, chunk)
+    index.chunk_count += 1
+    index.first = page
+    store[ChunkIndex](index_address(gc), index)
+    store[usize](current_address(gc, class), page)
+    return page
+}
+
+fn return_chunk(mut index: ChunkIndex, page: usize, chunk: Chunk, header_size: usize) -> ChunkIndex {
+    let bucket = bucket_address(index.buckets, index.bucket_count, page)
+    let first = load[usize](bucket)
+    if first == page {
+        store[usize](bucket, chunk.hash_next)
+    } else {
+        let mut current = first
+        let mut link = load[Chunk](current + header_size)
+        while link.hash_next != page {
+            current = link.hash_next
+            link = load[Chunk](current + header_size)
+        }
+        link.hash_next = chunk.hash_next
+        store[Chunk](current + header_size, link)
+    }
+    index.chunk_count -= 1
+    unsafe { keel_mem_gc_release_page(page) }
+    return index
+}
+
+fn align_up(value: usize, alignment: usize) -> usize {
+    return (value + alignment - 1) & ~(alignment - 1)
+}
+
+pub fn allocate(gc: usize, trace_address: usize, site: u32, sensitive: bool) -> usize {
+    if gc == 0 || trace_address == 0 || site > SITE_MAX { return 0 }
+    let trace = load_trace(trace_address)
+    let alignment = trace.alignment as usize
+    if alignment == 0 || alignment >= CHUNK_BYTES || (alignment & (alignment - 1)) != 0 ||
+       (trace.size as usize) >= CHUNK_BYTES || (trace.edge_count != 0 && trace.edges == 0) { return 0 }
+
+    let state = load[Collector](gc)
+    let mut stats = load[Stats](stats_address(gc))
+    let size = payload_size(trace)
+    if size as u64 > state.budget - stats.live_bytes { return 0 }
+    let alignment = if alignment < 8 { 8 as usize } else { alignment }
+    let slot_size = sizeof[Slot]() as usize
+    let needed = align_up(slot_size + size, alignment)
+    let mut stride = needed
+    let mut class = if needed <= SMALL_MAX { (stride / 8 - 1) as u32 } else { 15 as u32 }
+    if needed > SMALL_MAX {
+        stride = SMALL_MAX
+        while stride < needed && class < LARGE_CLASS {
+            stride *= 2
+            class += 1
+        }
+    }
+
+    let free_list = free_address(gc, class)
+    let mut slot = load[usize](free_list)
+    let mut page = page_base(slot)
+    if slot != 0 {
+        store[usize](free_list, load[Slot](slot).next)
+    } else {
+        page = load[usize](current_address(gc, class))
+        if page == 0 || load[Chunk](page + state.header_size).slot_count == load[Chunk](page + state.header_size).slot_capacity {
+            let large = class == LARGE_CLASS
+            let payload_alignment = if large { alignment } else { stride & (~stride + 1) }
+            let start = align_up(state.header_size + sizeof[Chunk]() as usize + slot_size, payload_alignment)
+            if start + size > CHUNK_BYTES { return 0 }
+            let capacity = if large { 1 as usize } else { (CHUNK_BYTES - start + slot_size) / stride }
+            page = new_chunk(gc, state, class, stride, start, capacity)
+            if page == 0 { return 0 }
+        }
+        let mut chunk = load[Chunk](page + state.header_size)
+        slot = slot_at(page, chunk, chunk.slot_count)
+        chunk.slot_count += 1
+        store[Chunk](page + state.header_size, chunk)
+    }
+    let attribution = if sensitive { SENSITIVE } else { site << SITE_SHIFT }
+    store[Slot](slot, Slot { next: 0, trace: trace_address, attribution: class | attribution, epoch: 0 })
+    let payload = slot + slot_size
+    let _ = unsafe { memset(payload, 0, size) }
+    update_header(page, size as i64, 1)
+    stats.live_objects += 1
+    stats.live_bytes += size as u64
+    store[Stats](stats_address(gc), stats)
+    return payload
+}
+
+fn find_slot(index: ChunkIndex, header_size: usize, address: usize) -> usize {
+    if index.bucket_count == 0 { return 0 }
+    let base = page_base(address)
+    let mut page = load[usize](bucket_address(index.buckets, index.bucket_count, base))
+    // Only index entries designate mapped storage belonging to this manager.
+    while page != 0 && page != base { page = load[Chunk](page + header_size).hash_next }
+    if page == 0 { return 0 }
+    let chunk = load[Chunk](page + header_size)
+    let offset = address - page
+    if offset < chunk.first_payload as usize { return 0 }
+    let relative = offset - chunk.first_payload as usize
+    let stride = chunk.stride as usize
+    if relative % stride != 0 || relative / stride >= chunk.slot_count as usize { return 0 }
+    let slot = address - sizeof[Slot]() as usize
+    let object = load[Slot](slot)
+    return if object.trace != 0 && (object.attribution & CLASS_MASK) == chunk.size_class { slot } else { 0 }
+}
+
+pub fn set_root(gc: usize, address: usize, trace: usize) {
+    if gc == 0 { return }
+    let mut state = load[Collector](gc)
+    let mut valid = address == 0 && trace == 0
+    if address != 0 && trace != 0 {
+        let slot = find_slot(load[ChunkIndex](index_address(gc)), state.header_size, address)
+        valid = slot != 0 && load[Slot](slot).trace == trace
+    }
+    if !valid {
+        unsafe { keel_mem_gc_bad_root() }
+        return
+    }
+    state.root = address
+    store[Collector](gc, state)
+}
+
+pub fn visit(slot: usize, epoch: u32) -> Slot {
+    let mut object = load[Slot](slot)
+    object.epoch = epoch
+    store[Slot](slot, object)
+    return object
+}
+
+pub fn root_slot(gc: usize) -> usize {
+    let address = root(gc)
+    return if address == 0 { 0 } else { address - sizeof[Slot]() as usize }
+}
+
+pub fn next_epoch(gc: usize) -> u32 {
+    let mut state = load[Collector](gc)
+    if state.epoch == ~(0 as u32) {
+        // Clear old marks before reusing the first nonzero epoch.
+        let mut page = load[ChunkIndex](index_address(gc)).first
+        while page != 0 {
+            let chunk = load[Chunk](page + state.header_size)
+            for i in 0..(chunk.slot_count as i64) { let _ = visit(slot_at(page, chunk, i as u32), 0) }
+            page = chunk.next
+        }
+        state.epoch = 0
+    }
+    state.epoch += 1
+    store[Collector](gc, state)
+    return state.epoch
+}
+
+pub fn edge(gc: usize, slot: usize, trace: Trace, index: u32, epoch: u32) -> usize {
+    let offset = unsafe { ptr_load[u32](builtin.lossy_to[i64](trace.edges), index as i64) }
+    let width = sizeof[usize]() as u32
+    if offset > trace.size || trace.size - offset < width { return 1 }
+    // Descriptors may name unaligned fields. Assemble the word as memcpy does.
+    let address = slot + sizeof[Slot]() as usize + offset as usize
+    let mut child: usize = 0
+    for i in 0..(width as i64) {
+        let byte = unsafe { ptr_load[u8](builtin.lossy_to[i64](address), i) }
+        child |= (byte as usize) << ((i * 8) as usize)
+    }
+    if child == 0 { return 0 }
+    let target = find_slot(load[ChunkIndex](index_address(gc)), load[Collector](gc).header_size, child)
+    return if target != 0 && load[Slot](target).epoch != epoch { target } else { 0 }
+}
+
+fn push(slot: usize, head: usize, epoch: u32) {
+    let mut object = load[Slot](slot)
+    object.next = head
+    object.epoch = epoch
+    store[Slot](slot, object)
+}
+
+fn mark(gc: usize, epoch: u32) -> bool {
+    let mut work = root_slot(gc)
+    if work == 0 { return true }
+    push(work, 0, epoch)
+    while work != 0 {
+        let slot = work
+        let object = load[Slot](slot)
+        work = object.next
+        let trace = load_trace(object.trace)
+        for i in 0..(trace.edge_count as i64) {
+            let next = edge(gc, slot, trace, i as u32, epoch)
+            if next == 1 {
+                unsafe { keel_mem_gc_bad_edge() }
+                return false
+            }
+            if next != 0 {
+                push(next, work, epoch)
+                work = next
+            }
+        }
+    }
+    return true
+}
+
+fn sweep(gc: usize, state: Collector, mut stats: Stats, epoch: u32) -> Stats {
+    let _ = unsafe { memset(free_address(gc, 0), 0, CLASS_COUNT * sizeof[usize]() as usize) }
+    let poison = unsafe { keel_mem_gc_poison_enabled() }
+    let mut index = load[ChunkIndex](index_address(gc))
+    let mut page = index.first
+    let mut previous: usize = 0
+    while page != 0 {
+        let chunk = load[Chunk](page + state.header_size)
+        let free_list = free_address(gc, chunk.size_class)
+        let mut free_slots = load[usize](free_list)
+        for i in 0..(chunk.slot_count as i64) {
+            let slot = slot_at(page, chunk, i as u32)
+            let mut object = load[Slot](slot)
+            if object.trace != 0 {
+                if object.epoch == epoch { continue }
+                let size = payload_size(load_trace(object.trace))
+                let payload = slot + sizeof[Slot]() as usize
+                if object.attribution & SENSITIVE != 0 { unsafe { keel_mem_gc_scrub(payload, size) } }
+                if poison { let _ = unsafe { memset(payload, 221, size) } }
+                object.trace = 0
+                update_header(page, -(size as i64), -1)
+                stats.live_objects -= 1
+                stats.live_bytes -= size as u64
+                stats.total_reclaimed_objects = stats.total_reclaimed_objects.wrapping_add(1)
+                stats.total_reclaimed_bytes = stats.total_reclaimed_bytes.wrapping_add(size as u64)
+            }
+            object.next = free_slots
+            store[Slot](slot, object)
+            free_slots = slot
+        }
+        if load[i64](page + 24) != 0 {
+            store[usize](free_list, free_slots)
+            previous = page
+        } else {
+            if previous == 0 {
+                index.first = chunk.next
+            } else {
+                let address = previous + state.header_size
+                let mut kept = load[Chunk](address)
+                kept.next = chunk.next
+                store[Chunk](address, kept)
+            }
+            let current = current_address(gc, chunk.size_class)
+            if load[usize](current) == page { store[usize](current, 0) }
+            index = return_chunk(index, page, chunk, state.header_size)
+            stats.empty_chunks_returned = stats.empty_chunks_returned.wrapping_add(1)
+        }
+        page = chunk.next
+    }
+    store[ChunkIndex](index_address(gc), index)
+    return stats
+}
+
+pub fn collect(gc: usize) {
+    if gc == 0 || !unsafe { keel_mem_gc_require_unpinned(pin_depth(gc)) } { return }
+    let epoch = next_epoch(gc)
+    if !mark(gc, epoch) { return }
+    let mut state = load[Collector](gc)
+    let before = load[Stats](stats_address(gc))
+    let mut after = sweep(gc, state, before, epoch)
+    after.total_collections = after.total_collections.wrapping_add(1)
+    store[Stats](stats_address(gc), after)
+    state.collection_requested = false
+    store[Collector](gc, state)
+    unsafe { keel_mem_gc_record_collection(after.total_reclaimed_objects.wrapping_sub(before.total_reclaimed_objects)) }
+}
+
+pub fn maybe_collect(gc: usize) {
+    if gc == 0 || pin_depth(gc) != 0 { return }
+    let state = load[Collector](gc)
+    if state.collection_requested || load[Stats](stats_address(gc)).live_bytes > state.budget - state.budget / 4 {
+        collect(gc)
+    }
+}
+
+pub fn destroy(gc: usize) {
+    if gc == 0 { return }
+    let state = load[Collector](gc)
+    if !unsafe { keel_mem_gc_prepare_destroy(state.scope, pin_depth(gc)) } { return }
+    let index = load[ChunkIndex](index_address(gc))
+    let mut page = index.first
+    while page != 0 {
+        let chunk = load[Chunk](page + state.header_size)
+        for i in 0..(chunk.slot_count as i64) {
+            let slot = slot_at(page, chunk, i as u32)
+            let object = load[Slot](slot)
+            if object.trace != 0 && (object.attribution & SENSITIVE) != 0 {
+                unsafe { keel_mem_gc_scrub(slot + sizeof[Slot]() as usize, payload_size(load_trace(object.trace))) }
+            }
+        }
+        unsafe { keel_mem_gc_release_page(page) }
+        page = chunk.next
+    }
+    unsafe {
+        keel_mem_gc_release_imports(imports_address(gc))
+        free(index.buckets)
+        free(gc)
+    }
+}
+
+pub fn stats(gc: usize) -> Stats {
+    if gc != 0 { return load[Stats](stats_address(gc)) }
+    return Stats {
+        live_objects: 0, live_bytes: 0, total_collections: 0, total_reclaimed_objects: 0,
+        total_reclaimed_bytes: 0, empty_chunks_returned: 0,
+    }
+}

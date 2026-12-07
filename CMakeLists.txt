@@ -271,7 +271,7 @@ set(_keel_wasm_micro_sources
     src/runtime/rt_types_core.c
     src/runtime/rt_stackless.c
 )
-set(_keel_wasm_gc_sources src/runtime/rt_mem_gc.c)
+set(_keel_wasm_gc_sources rt/mem/gc_pal.c)
 set(_keel_wasm_collections_sources src/runtime/rt_collections.c)
 set(_keel_wasm_bytes_sources src/runtime/rt_bytes.c)
 set(_keel_wasm_err_sources src/runtime/rt_err_cold.c)
@@ -350,11 +350,17 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         foreach(pack IN ITEMS micro gc collections bytes err json debug)
             set(sources ${_keel_wasm_${pack}_sources})
             keel_compile_wasm_objects(objects "${triple}" "${directory}/standalone" SOURCES ${sources})
+            if(pack STREQUAL "gc")
+                list(APPEND objects "${directory}/standalone/gc_exports.o")
+            endif()
             keel_add_wasm_archive("${pack}_${arch}" ${objects})
             if(pack STREQUAL "micro")
                 list(APPEND sources "${_keel_wasm_loader_source}")
             endif()
             keel_compile_wasm_objects(objects "${triple}" "${directory}/pic" SOURCES ${sources} FLAGS ${pic_flags})
+            if(pack STREQUAL "gc")
+                list(APPEND objects "${directory}/pic/gc_exports.o")
+            endif()
             keel_add_wasm_archive("${pack}_${arch}_pic" ${objects})
             if(NOT pack STREQUAL "debug")
                 list(APPEND compat_objects ${objects})
@@ -917,7 +923,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
                 "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_C_COMPILER}"
                 "--msvc-runtime=${_keel_msvc_runtime}"
                 ${_keel_gen_rsp_static_args}
-        DEPENDS ${_keel_backend_link_deps} keel_rt_compact keel_crypto_rt keel_rt_wasm scripts/gen_backend_rsp.py
+        DEPENDS ${_keel_backend_link_deps} keel_rt_compact keel_crypto_rt scripts/gen_backend_rsp.py
         VERBATIM
         COMMENT "Extracting linker inputs from keelc-seed-boot"
     )
@@ -1040,6 +1046,42 @@ file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR
 set(_kova_rt_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/kova_rt_sources.txt")
 list(JOIN _kova_rt_sources "\n" _kova_rt_source_list)
 file(CONFIGURE OUTPUT "${_kova_rt_source_manifest}" CONTENT "@_kova_rt_source_list@\n" @ONLY)
+# The seed and Stage-1 link native archives. Compile the freestanding GC
+# pack after Stage-1 exists so the runtime packs do not feed back into bootstrap.
+if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+    foreach(arch IN ITEMS wasm32 wasm64)
+        if(NOT KEEL_HAS_RUNTIME_${arch})
+            continue()
+        endif()
+        set(triple "${arch}-unknown-unknown")
+        foreach(variant IN ITEMS standalone pic)
+            set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}/${variant}")
+            set(layered OFF)
+            set(flags)
+            if(variant STREQUAL "pic")
+                set(layered ON)
+                set(flags -fPIC)
+            endif()
+            add_custom_command(OUTPUT "${directory}/gc_exports.o"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+                COMMAND ${_keel_stage1_bootstrap_env} "${CMAKE_COMMAND}"
+                    "-Dcompiler=${_keel_stage1_exe}"
+                    "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/rt/mem/gc_exports.keel"
+                    "-Dtriple=${triple}" "-Dlayered=${layered}"
+                    "-Doutput=${directory}/gc_exports.ll"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/rt/mem/emit_gc_wasm_ir.cmake"
+                COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Oz -ffreestanding
+                    -mbulk-memory -msign-ext -mnontrapping-fptoint ${flags}
+                    -c "${directory}/gc_exports.ll" -o "${directory}/gc_exports.o"
+                DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_kova_rt_sources}
+                    "${_kova_rt_source_manifest}" rt/mem/emit_gc_wasm_ir.cmake
+                BYPRODUCTS "${directory}/gc_exports.ll"
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                VERBATIM)
+        endforeach()
+    endforeach()
+endif()
+add_dependencies(kova keel_rt_wasm)
 file(GLOB _kova_rt_subsystem_roots CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rt/*/c_abi_exports.keel")
 set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/rt")
 set(_kova_rt_target_args)
