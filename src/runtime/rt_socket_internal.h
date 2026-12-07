@@ -1,0 +1,74 @@
+#pragma once
+
+#include "keel/runtime/rt_io.h"
+#include "keel/runtime/rt_sync.h"
+
+#if defined(_WIN32)
+#include <winsock2.h>
+typedef SOCKET keel_socket_t;
+typedef int keel_socklen_t;
+#define KEEL_INVALID_SOCKET INVALID_SOCKET
+static inline int socket_error(void) { return WSAGetLastError(); }
+static inline bool socket_interrupted(int error) { return error == WSAEINTR; }
+static inline bool socket_would_block(int error) { return error == WSAEWOULDBLOCK; }
+static inline bool socket_connecting(int error) { return error == WSAEINPROGRESS || error == WSAEALREADY; }
+static inline void socket_close_native(keel_socket_t fd) { closesocket(fd); }
+static inline bool socket_nonblocking(keel_socket_t fd) {
+    u_long enabled = 1;
+    return ioctlsocket(fd, FIONBIO, &enabled) == 0;
+}
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/socket.h>
+#include <unistd.h>
+typedef int keel_socket_t;
+typedef socklen_t keel_socklen_t;
+#define KEEL_INVALID_SOCKET (-1)
+static inline int socket_error(void) { return errno; }
+static inline bool socket_interrupted(int error) { return error == EINTR; }
+static inline bool socket_would_block(int error) { return error == EAGAIN || error == EWOULDBLOCK; }
+static inline bool socket_connecting(int error) { return error == EINPROGRESS || error == EALREADY; }
+static inline void socket_close_native(keel_socket_t fd) { close(fd); }
+static inline bool socket_nonblocking(keel_socket_t fd) {
+    int flags = fcntl(fd, F_GETFL);
+    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+#endif
+
+#if defined(MSG_NOSIGNAL)
+#define KEEL_SEND_FLAGS MSG_NOSIGNAL
+#else
+#define KEEL_SEND_FLAGS 0
+#endif
+
+static inline bool socket_wait(keel_socket_t fd, unsigned events) {
+    // The reactor uses the current cancellation token's deadline when set.
+    return keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)fd, events,
+                                keel_cancel_current(), 0) == KEEL_IO_OK;
+}
+
+static inline bool socket_set_option(keel_socket_t fd, int level, int option) {
+    const int enabled = 1;
+    return setsockopt(fd, level, option, (const char*)&enabled, sizeof(enabled)) == 0;
+}
+
+static inline bool socket_disable_sigpipe(keel_socket_t fd) {
+#ifdef SO_NOSIGPIPE
+    return socket_set_option(fd, SOL_SOCKET, SO_NOSIGPIPE);
+#else
+    (void)fd;
+    return true;
+#endif
+}
+
+static inline bool socket_connect(keel_socket_t fd, const struct sockaddr* address, keel_socklen_t length) {
+    if (connect(fd, address, length) == 0) return true;
+    int error = socket_error();
+    if (!socket_connecting(error) && !socket_would_block(error) && !socket_interrupted(error)) {
+        return false;
+    }
+    length = sizeof(error);
+    return socket_wait(fd, KEEL_REACTOR_WRITE) &&
+           getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&error, &length) == 0 && error == 0;
+}

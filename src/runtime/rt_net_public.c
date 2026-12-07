@@ -8,7 +8,7 @@
 #include "keel/runtime/rt_net_public.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_io.h"
+#include "rt_socket_internal.h"
 
 #include <limits.h>
 #include <stdatomic.h>
@@ -18,44 +18,10 @@
 
 #if defined(_WIN32)
 #include <ws2tcpip.h>
-typedef SOCKET net_socket_t;
-typedef int net_socklen_t;
-#define NET_INVALID_SOCKET INVALID_SOCKET
-#define NET_INTERRUPTED WSAEINTR
-#define NET_WOULD_BLOCK WSAEWOULDBLOCK
-#define NET_IN_PROGRESS WSAEINPROGRESS
-#define NET_ALREADY WSAEALREADY
-static int net_error(void) { return WSAGetLastError(); }
-static bool net_nonblocking(net_socket_t fd) {
-    u_long enabled = 1;
-    return ioctlsocket(fd, FIONBIO, &enabled) == 0;
-}
 #else
 #include <arpa/inet.h>
-#include <errno.h>
-#include <fcntl.h>
 #include <netdb.h>
-#include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/socket.h>
-typedef int net_socket_t;
-typedef socklen_t net_socklen_t;
-#define NET_INVALID_SOCKET (-1)
-#define NET_INTERRUPTED EINTR
-#define NET_WOULD_BLOCK EWOULDBLOCK
-#define NET_IN_PROGRESS EINPROGRESS
-#define NET_ALREADY EALREADY
-static int net_error(void) { return errno; }
-static bool net_nonblocking(net_socket_t fd) {
-    int flags = fcntl(fd, F_GETFL);
-    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-#endif
-
-#ifdef MSG_NOSIGNAL
-#define NET_SEND_FLAGS MSG_NOSIGNAL
-#else
-#define NET_SEND_FLAGS 0
 #endif
 
 enum { EGRESS_DNS_CAPACITY = 254 };
@@ -446,9 +412,9 @@ static struct addrinfo* resolve(const char* host, int64_t port, int type, resolv
     return addresses;
 }
 
-static bool numeric_address(const struct addrinfo* address, char* text, net_socklen_t capacity) {
+static bool numeric_address(const struct addrinfo* address, char* text, keel_socklen_t capacity) {
     return (address->ai_family == AF_INET || address->ai_family == AF_INET6) &&
-        getnameinfo(address->ai_addr, (net_socklen_t)address->ai_addrlen,
+        getnameinfo(address->ai_addr, (keel_socklen_t)address->ai_addrlen,
                     text, capacity, NULL, 0, NI_NUMERICHOST) == 0;
 }
 
@@ -486,24 +452,16 @@ const char* keel_net_resolve_host(const char* host, int64_t port) {
     return result ? result : "";
 }
 
-static bool set_flag(net_socket_t fd, int level, int option) {
-    const int enabled = 1;
-    return setsockopt(fd, level, option, (const char*)&enabled, sizeof(enabled)) == 0;
-}
-
-static net_socket_t open_socket(const struct addrinfo* address, int type) {
-    if (address->ai_family != AF_INET && address->ai_family != AF_INET6) return NET_INVALID_SOCKET;
-    net_socket_t fd = socket(address->ai_family, type, address->ai_protocol);
-    if (fd == NET_INVALID_SOCKET) return fd;
-    if (!net_nonblocking(fd)) goto fail;
-#if defined(SO_NOSIGPIPE)
-    if (!set_flag(fd, SOL_SOCKET, SO_NOSIGPIPE)) goto fail;
-#endif
-    if (type == SOCK_STREAM && !set_flag(fd, IPPROTO_TCP, TCP_NODELAY)) goto fail;
+static keel_socket_t open_socket(const struct addrinfo* address, int type) {
+    if (address->ai_family != AF_INET && address->ai_family != AF_INET6) return KEEL_INVALID_SOCKET;
+    keel_socket_t fd = socket(address->ai_family, type, address->ai_protocol);
+    if (fd == KEEL_INVALID_SOCKET) return fd;
+    if (!socket_nonblocking(fd) || !socket_disable_sigpipe(fd)) goto fail;
+    if (type == SOCK_STREAM && !socket_set_option(fd, IPPROTO_TCP, TCP_NODELAY)) goto fail;
     return fd;
 fail:
     keel_tcp_close((int64_t)fd);
-    return NET_INVALID_SOCKET;
+    return KEEL_INVALID_SOCKET;
 }
 
 static int64_t bind_socket(const char* host, int64_t port, int type) {
@@ -512,17 +470,17 @@ static int64_t bind_socket(const char* host, int64_t port, int type) {
     if (!addresses) return -1;
     int64_t result = -1;
     for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
-        net_socket_t fd = open_socket(addr, type);
-        if (fd == NET_INVALID_SOCKET) continue;
+        keel_socket_t fd = open_socket(addr, type);
+        if (fd == KEEL_INVALID_SOCKET) continue;
 #if defined(_WIN32)
         /* Winsock SO_REUSEADDR permits another process to hijack this bind. */
         const int bind_option = SO_EXCLUSIVEADDRUSE;
 #else
         const int bind_option = SO_REUSEADDR;
 #endif
-        if (set_flag(fd, SOL_SOCKET, bind_option) &&
-            (addr->ai_family != AF_INET6 || set_flag(fd, IPPROTO_IPV6, IPV6_V6ONLY)) &&
-            bind(fd, addr->ai_addr, (net_socklen_t)addr->ai_addrlen) == 0 &&
+        if (socket_set_option(fd, SOL_SOCKET, bind_option) &&
+            (addr->ai_family != AF_INET6 || socket_set_option(fd, IPPROTO_IPV6, IPV6_V6ONLY)) &&
+            bind(fd, addr->ai_addr, (keel_socklen_t)addr->ai_addrlen) == 0 &&
             (type != SOCK_STREAM || listen(fd, SOMAXCONN) == 0)) {
             result = (int64_t)fd;
             break;
@@ -536,28 +494,6 @@ static int64_t bind_socket(const char* host, int64_t port, int type) {
 int64_t keel_tcp_listen_addr(const char* host, int64_t port) { return bind_socket(host, port, SOCK_STREAM); }
 int64_t keel_udp_bind_addr(const char* host, int64_t port) { return bind_socket(host, port, SOCK_DGRAM); }
 
-static bool wait_socket(net_socket_t fd, unsigned events) {
-    return keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)fd, events,
-                                keel_cancel_current(), 0) == KEEL_IO_OK;
-}
-
-static bool would_block(int error) {
-#if !defined(_WIN32)
-    if (error == EAGAIN) return true;
-#endif
-    return error == NET_WOULD_BLOCK;
-}
-
-static bool connect_socket(net_socket_t fd, const struct addrinfo* addr) {
-    if (connect(fd, addr->ai_addr, (net_socklen_t)addr->ai_addrlen) == 0) return true;
-    int error = net_error();
-    if (!would_block(error) && error != NET_IN_PROGRESS &&
-        error != NET_ALREADY && error != NET_INTERRUPTED) return false;
-    net_socklen_t length = sizeof(error);
-    return wait_socket(fd, KEEL_REACTOR_WRITE) &&
-        getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&error, &length) == 0 && error == 0;
-}
-
 int64_t keel_tcp_connect_addr(const char* host, int64_t port) {
     if (port <= 0 || !egress_check(host, port, NULL, true)) return -1;
     struct addrinfo* addresses = resolve(host, port, SOCK_STREAM, RESOLVE_DESTINATION);
@@ -566,9 +502,9 @@ int64_t keel_tcp_connect_addr(const char* host, int64_t port) {
     for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
         if (keel_cancel_is_canceled(keel_cancel_current())) break;
         if (!egress_check(host, port, addr, false)) continue;
-        net_socket_t fd = open_socket(addr, SOCK_STREAM);
-        if (fd == NET_INVALID_SOCKET) continue;
-        if (connect_socket(fd, addr)) {
+        keel_socket_t fd = open_socket(addr, SOCK_STREAM);
+        if (fd == KEEL_INVALID_SOCKET) continue;
+        if (socket_connect(fd, addr->ai_addr, (keel_socklen_t)addr->ai_addrlen)) {
             result = (int64_t)fd;
             break;
         }
@@ -579,8 +515,8 @@ int64_t keel_tcp_connect_addr(const char* host, int64_t port) {
 }
 
 static bool local_address(int64_t fd, struct sockaddr_storage* address) {
-    net_socklen_t length = sizeof(*address);
-    return fd >= 0 && getsockname((net_socket_t)fd, (struct sockaddr*)address, &length) == 0;
+    keel_socklen_t length = sizeof(*address);
+    return fd >= 0 && getsockname((keel_socket_t)fd, (struct sockaddr*)address, &length) == 0;
 }
 
 int64_t keel_net_local_port(int64_t fd) {
@@ -591,15 +527,15 @@ int64_t keel_net_local_port(int64_t fd) {
     return -1;
 }
 
-static int64_t send_datagram(net_socket_t fd, const struct addrinfo* address, const char* data, int length) {
+static int64_t send_datagram(keel_socket_t fd, const struct addrinfo* address, const char* data, int length) {
     for (;;) {
         if (keel_cancel_is_canceled(keel_cancel_current())) return -1;
-        int64_t count = sendto(fd, data, length, NET_SEND_FLAGS, address->ai_addr,
-                               (net_socklen_t)address->ai_addrlen);
+        int64_t count = sendto(fd, data, length, KEEL_SEND_FLAGS, address->ai_addr,
+                               (keel_socklen_t)address->ai_addrlen);
         if (count >= 0) return count;
-        int error = net_error();
-        if (error == NET_INTERRUPTED) continue;
-        if (!would_block(error) || !wait_socket(fd, KEEL_REACTOR_WRITE)) return -1;
+        int error = socket_error();
+        if (socket_interrupted(error)) continue;
+        if (!socket_would_block(error) || !socket_wait(fd, KEEL_REACTOR_WRITE)) return -1;
     }
 }
 
@@ -614,7 +550,7 @@ int64_t keel_udp_send_to_addr(int64_t fd, const char* host, int64_t port,
     int64_t count = -1;
     for (const struct addrinfo* addr = addresses; addr; addr = addr->ai_next) {
         if (addr->ai_family != local.ss_family || !egress_check(host, port, addr, false)) continue;
-        count = send_datagram((net_socket_t)fd, addr, data, (int)length);
+        count = send_datagram((keel_socket_t)fd, addr, data, (int)length);
         if (count >= 0) break;
     }
     freeaddrinfo(addresses);
@@ -629,12 +565,12 @@ int64_t keel_net_send_buffer(int64_t fd, int64_t buffer) {
     int count = length > INT_MAX ? INT_MAX : (int)length;
     for (;;) {
         if (keel_cancel_is_canceled(keel_cancel_current())) return -1;
-        int64_t result = send((net_socket_t)fd, data, count, NET_SEND_FLAGS);
+        int64_t result = send((keel_socket_t)fd, data, count, KEEL_SEND_FLAGS);
         if (result > 0) return result;
         if (result == 0) return -1;
-        int error = net_error();
-        if (error == NET_INTERRUPTED) continue;
-        if (!would_block(error) || !wait_socket((net_socket_t)fd, KEEL_REACTOR_WRITE)) return -1;
+        int error = socket_error();
+        if (socket_interrupted(error)) continue;
+        if (!socket_would_block(error) || !socket_wait((keel_socket_t)fd, KEEL_REACTOR_WRITE)) return -1;
     }
 }
 

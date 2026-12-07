@@ -8,7 +8,7 @@
 #include "keel/runtime/rt_tls_dyn.h"
 #include "keel/runtime/rt_collections.h"
 #include "keel/runtime/rt_internal.h"
-#include "keel/runtime/rt_io.h"
+#include "rt_socket_internal.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -20,18 +20,13 @@
 #include <ws2tcpip.h>
 typedef HMODULE tls_module_t;
 typedef FARPROC tls_symbol_t;
-typedef SOCKET tls_socket_t;
 #define TLS_PATH_SEPARATOR "\\"
 #define TLS_INET_PTON InetPtonA
 #else
 #include <arpa/inet.h>
 #include <dlfcn.h>
-#include <errno.h>
-#include <fcntl.h>
-#include <sys/socket.h>
 typedef void* tls_module_t;
 typedef void* tls_symbol_t;
-typedef int tls_socket_t;
 #define TLS_PATH_SEPARATOR "/"
 #define TLS_INET_PTON inet_pton
 #endif
@@ -176,56 +171,17 @@ static void tls_unload(tls_module_t module) {
 #endif
 }
 
-static int tls_socket_error(void) {
-#if defined(_WIN32)
-    return WSAGetLastError();
-#else
-    return errno;
-#endif
-}
-
-static bool tls_interrupted(int error) {
-#if defined(_WIN32)
-    return error == WSAEINTR;
-#else
-    return error == EINTR;
-#endif
-}
-
-static bool tls_would_block(int error) {
-#if defined(_WIN32)
-    return error == WSAEWOULDBLOCK;
-#else
-    return error == EAGAIN || error == EWOULDBLOCK;
-#endif
-}
-
-static bool tls_prepare_socket(tls_socket_t socket) {
-#if defined(_WIN32)
-    u_long enabled = 1;
-    return ioctlsocket(socket, FIONBIO, &enabled) == 0;
-#else
-    int flags = fcntl(socket, F_GETFL);
-    if (flags < 0 || fcntl(socket, F_SETFL, flags | O_NONBLOCK) != 0) return false;
-#if defined(SO_NOSIGPIPE)
-    const int enabled = 1;
-    if (setsockopt(socket, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) != 0) return false;
-#endif
-    return true;
-#endif
-}
-
 /* A custom BIO keeps Winsock SOCKET width and suppresses SIGPIPE on POSIX. */
 static int tls_bio_read(BIO* bio, char* data, int length) {
     tls.BIO_clear_flags(bio, BIO_RETRY_MASK);
     if (!data || length <= 0) return 0;
     const tls_stream_t* stream = tls.BIO_get_data(bio);
     for (;;) {
-        int count = (int)recv((tls_socket_t)stream->fd, data, length, 0);
+        int count = (int)recv((keel_socket_t)stream->fd, data, length, 0);
         if (count >= 0) return count;
-        int error = tls_socket_error();
-        if (tls_interrupted(error)) continue;
-        if (tls_would_block(error)) tls.BIO_set_flags(bio, BIO_FLAGS_READ | BIO_FLAGS_SHOULD_RETRY);
+        int error = socket_error();
+        if (socket_interrupted(error)) continue;
+        if (socket_would_block(error)) tls.BIO_set_flags(bio, BIO_FLAGS_READ | BIO_FLAGS_SHOULD_RETRY);
         return -1;
     }
 }
@@ -234,17 +190,12 @@ static int tls_bio_write(BIO* bio, const char* data, int length) {
     tls.BIO_clear_flags(bio, BIO_RETRY_MASK);
     if (!data || length <= 0) return 0;
     const tls_stream_t* stream = tls.BIO_get_data(bio);
-#ifdef MSG_NOSIGNAL
-    const int flags = MSG_NOSIGNAL;
-#else
-    const int flags = 0;
-#endif
     for (;;) {
-        int count = (int)send((tls_socket_t)stream->fd, data, length, flags);
+        int count = (int)send((keel_socket_t)stream->fd, data, length, KEEL_SEND_FLAGS);
         if (count >= 0) return count;
-        int error = tls_socket_error();
-        if (tls_interrupted(error)) continue;
-        if (tls_would_block(error)) tls.BIO_set_flags(bio, BIO_FLAGS_WRITE | BIO_FLAGS_SHOULD_RETRY);
+        int error = socket_error();
+        if (socket_interrupted(error)) continue;
+        if (socket_would_block(error)) tls.BIO_set_flags(bio, BIO_FLAGS_WRITE | BIO_FLAGS_SHOULD_RETRY);
         return -1;
     }
 }
@@ -487,7 +438,10 @@ static int64_t tls_handshake(int64_t fd, const char* hostname, const char* ca_fi
     }
     status = tls_ready(deadline);
     if (status != KEEL_TLS_OK) return status;
-    if (!keel_default_reactor() || !tls_prepare_socket((tls_socket_t)fd)) return KEEL_TLS_IO_FAILED;
+    keel_socket_t socket = (keel_socket_t)fd;
+    if (!keel_default_reactor() || !socket_nonblocking(socket) || !socket_disable_sigpipe(socket)) {
+        return KEEL_TLS_IO_FAILED;
+    }
 
     tls_stream_t* stream = calloc(1, sizeof(*stream));
     if (!stream) return KEEL_TLS_IO_FAILED;

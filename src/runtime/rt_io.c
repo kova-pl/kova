@@ -17,8 +17,11 @@
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_net_public.h"
 #include "rt_http_internal.h"
+#include "rt_socket_internal.h"
 #if !defined(_WIN32)
-#include <fcntl.h>
+#include <arpa/inet.h>
+#include <netinet/tcp.h>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #endif
 #if defined(__linux__)
@@ -266,46 +269,6 @@ void keel_conn_pool_release(keel_conn_pool_t* pool, int slot_idx, void (*destroy
     }
 }
 
-#if defined(_WIN32)
-typedef SOCKET keel_socket_t;
-typedef int keel_socklen_t;
-#define KEEL_INVALID_SOCKET INVALID_SOCKET
-static int socket_error(void) { return WSAGetLastError(); }
-static bool socket_interrupted(int error) { return error == WSAEINTR; }
-static bool socket_would_block(int error) { return error == WSAEWOULDBLOCK; }
-static bool socket_connecting(int error) { return error == WSAEINPROGRESS || error == WSAEALREADY; }
-static void socket_close_native(keel_socket_t fd) { closesocket(fd); }
-static bool socket_nonblocking(keel_socket_t fd) {
-    u_long enabled = 1;
-    return ioctlsocket(fd, FIONBIO, &enabled) == 0;
-}
-#else
-#include <arpa/inet.h>
-#include <fcntl.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
-#include <sys/ioctl.h>
-#include <sys/socket.h>
-typedef int keel_socket_t;
-typedef socklen_t keel_socklen_t;
-#define KEEL_INVALID_SOCKET (-1)
-static int socket_error(void) { return errno; }
-static bool socket_interrupted(int error) { return error == EINTR; }
-static bool socket_would_block(int error) { return error == EAGAIN || error == EWOULDBLOCK; }
-static bool socket_connecting(int error) { return error == EINPROGRESS || error == EALREADY; }
-static void socket_close_native(keel_socket_t fd) { close(fd); }
-static bool socket_nonblocking(keel_socket_t fd) {
-    int flags = fcntl(fd, F_GETFL);
-    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
-}
-#endif
-
-#if defined(MSG_NOSIGNAL)
-#define KEEL_SEND_FLAGS MSG_NOSIGNAL
-#else
-#define KEEL_SEND_FLAGS 0
-#endif
-
 #define KEEL_SOCKET_READ_LIMIT (16 * 1024 * 1024)
 #define KEEL_UDP_PAYLOAD_LIMIT 65507
 
@@ -337,22 +300,8 @@ keel_reactor_t* keel_default_reactor(void) {
 }
 #endif
 
-static bool socket_wait(keel_socket_t fd, unsigned events) {
-    // The reactor uses the current cancellation token's deadline when set.
-    return keel_reactor_wait_fd(keel_default_reactor(), (intptr_t)fd, events,
-                                keel_cancel_current(), 0) == KEEL_IO_OK;
-}
-
-static bool socket_set_option(keel_socket_t fd, int level, int option) {
-    const int enabled = 1;
-    return setsockopt(fd, level, option, (const char*)&enabled, sizeof(enabled)) == 0;
-}
-
 static bool socket_configure_stream(keel_socket_t fd) {
-#if defined(SO_NOSIGPIPE)
-    if (!socket_set_option(fd, SOL_SOCKET, SO_NOSIGPIPE)) return false;
-#endif
-    return socket_set_option(fd, IPPROTO_TCP, TCP_NODELAY);
+    return socket_disable_sigpipe(fd) && socket_set_option(fd, IPPROTO_TCP, TCP_NODELAY);
 }
 
 static struct sockaddr_in loopback_address(int64_t port) {
@@ -399,17 +348,8 @@ int64_t keel_tcp_connect_loopback(int64_t port) {
     keel_socket_t fd = open_loopback_socket(SOCK_STREAM);
     if (fd == KEEL_INVALID_SOCKET) return -1;
     struct sockaddr_in addr = loopback_address(port);
-    if (!socket_configure_stream(fd)) goto failed;
-    if (connect(fd, (struct sockaddr*)&addr, sizeof(addr)) == 0) return (int64_t)fd;
-    int error = socket_error();
-    if (socket_connecting(error) || socket_would_block(error) || socket_interrupted(error)) {
-        keel_socklen_t len = sizeof(error);
-        if (socket_wait(fd, KEEL_REACTOR_WRITE) &&
-            getsockopt(fd, SOL_SOCKET, SO_ERROR, (char*)&error, &len) == 0 && error == 0) {
-            return (int64_t)fd;
-        }
-    }
-failed:
+    if (socket_configure_stream(fd) &&
+        socket_connect(fd, (struct sockaddr*)&addr, sizeof(addr))) return (int64_t)fd;
     keel_tcp_close((int64_t)fd);
     return -1;
 }
