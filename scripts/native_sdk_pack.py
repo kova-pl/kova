@@ -131,16 +131,10 @@ def locate_library(build_dir: Path, explicit: Path | None) -> Path:
     )
 
 
-def library_symlink_error(path: Path) -> None:
-    if path.is_symlink():
-        raise PackError(f"LLVM bridge library must be a regular file: {path}")
-
-
 def backend_response_file(build_dir: Path, explicit: Path | None) -> Path:
     if explicit is not None:
         return regular_file(explicit, "backend response file")
     found = sorted(build_dir.glob(f"**/{BACKEND_FILE}"))
-    candidate = build_dir / BACKEND_FILE
     if len(found) == 1:
         return regular_file(found[0], "backend response file")
     if not found:
@@ -164,8 +158,6 @@ def collect_inputs(
         path for path in (root / BRIDGE_SOURCE).rglob("*")
         if is_regular_file(path) and path.suffix in {".h", ".hpp"}
     )
-    if not extra_headers:
-        extra_headers = [header]
     return header, library, rsp, extra_headers
 
 
@@ -179,7 +171,6 @@ def manifest_files(
     header, library, rsp, extra = collect_inputs(
         root, build_dir, bridge_lib=bridge_lib, backend_rsp=backend_rsp
     )
-    library_symlink_error(library)
     entries: list[tuple[str, Path]] = []
     if header.parent == root / "include/keel/runtime":
         entries.append(("include/keel/runtime/llvm_bridge.h", header))
@@ -274,30 +265,39 @@ def safe_tarinfo(info: tarfile.TarInfo) -> tarfile.TarInfo:
     return info
 
 
-def tar_bytes(prefix: str, files: Iterable[tuple[str, bytes]]) -> bytes:
+def tar_payload(prefix: str, files: Iterable[tuple[str, bytes]]) -> bytes:
+    output = io.BytesIO()
+    with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as archive:
+        info = safe_tarinfo(tarfile.TarInfo(prefix))
+        info.type, info.mode = tarfile.DIRTYPE, 0o755
+        archive.addfile(info)
+        for relative, data in files:
+            info = safe_tarinfo(tarfile.TarInfo(f"{prefix}/{relative}"))
+            info.size = len(data)
+            info.mode = 0o644
+            archive.addfile(info, io.BytesIO(data))
+    return output.getvalue()
+
+
+def tar_gzip_bytes(prefix: str, files: Iterable[tuple[str, bytes]]) -> bytes:
     output = io.BytesIO()
     with gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as stream:
-        with tarfile.open(fileobj=stream, mode="w", format=tarfile.PAX_FORMAT) as archive:
-            info = safe_tarinfo(tarfile.TarInfo(prefix))
-            info.type, info.mode = tarfile.DIRTYPE, 0o755
-            archive.addfile(info)
-            for relative, data in files:
-                info = safe_tarinfo(tarfile.TarInfo(f"{prefix}/{relative}"))
-                info.size = len(data)
-                info.mode = 0o644
-                archive.addfile(info, io.BytesIO(data))
+        stream.write(tar_payload(prefix, files))
     return output.getvalue()
 
 
 def tar_zstd_bytes(prefix: str, files: Iterable[tuple[str, bytes]]) -> bytes:
-    uncompressed = tar_bytes(prefix, files)
-    return zstd_compress(gzip.decompress(uncompressed))
+    return zstd_compress(tar_payload(prefix, files))
 
 
 def write_archive(destination: Path, files: dict[str, bytes], compression: str, prefix: str) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     ordered = sorted(files.items())
-    payload = tar_zstd_bytes(prefix, ordered) if compression == "zst" else tar_bytes(prefix, ordered)
+    payload = (
+        tar_zstd_bytes(prefix, ordered)
+        if compression == "zst"
+        else tar_gzip_bytes(prefix, ordered)
+    )
     fd, name = tempfile.mkstemp(dir=destination.parent, prefix=f".{destination.name}.")
     try:
         with os.fdopen(fd, "wb") as stream:

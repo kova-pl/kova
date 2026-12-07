@@ -157,6 +157,13 @@ class PackTests(Fixture):
         with self.assertRaisesRegex(sdk.PackError, "regular file"):
             self.pack()
 
+    def test_public_header_without_bridge_copy_is_packaged(self):
+        (self.root / "native/llvm_bridge/llvm_bridge.h").unlink()
+        self.write("include/keel/runtime/llvm_bridge.h", HEADER)
+        manifest = self.pack()
+        self.assertEqual(manifest["abi_version"], 7)
+        self.assertIn("include/keel/runtime/llvm_bridge.h", self.members())
+
     def test_library_symlink_is_rejected(self):
         actual = self.root / "real.a"
         actual.write_bytes(self.library.read_bytes())
