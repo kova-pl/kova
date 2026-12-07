@@ -207,14 +207,6 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(build["env"]["KEEL_CACHE_ACCEL"], "0")
                 if os_name == "linux":
                     self.assertIn("-DKEEL_NATIVE_SANITIZER_TESTS=ON", build["run"])
-                    cold_job = jobs["linux-x64-cold-seed"]
-                    self.assertNotIn("needs", cold_job)
-                    cold = next(step for step in cold_job["steps"] if
-                                step.get("name") == "Verify cold-seed bootstrap fixed point")
-                    self.assertRegex(cold["run"], r"-DKEEL_PREBUILT_STAGE1_COMPILER=\s")
-                    self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", cold["run"])
-                    self.assertIn("verify_bootstrap.sh", cold["run"])
-                    self.assertEqual(cold["env"]["KEEL_CGU_CACHE"], "0")
                 if os_name != "windows":
                     extra_steps = jobs[f"{name}-extras"]["steps"]
                     discovery = next(step for step in extra_steps if
@@ -222,8 +214,36 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertIn('python3 scripts/discover_kova_tests.py '
                                   '--compiler "$BUILD_DIR/kova" --parallel 4',
                                   discovery["run"])
-                    self.assertTrue(any("verify_stage1_parity.sh" in step.get("run", "")
-                                        and "--gate=all" in step["run"] for step in extra_steps))
+                    self.assertFalse(any("verify_stage1_parity.sh" in step.get("run", "")
+                                         for step in extra_steps))
+
+    def test_cold_seed_runs_only_in_daily_or_manual_nightly(self):
+        name = "linux-x64-cold-seed"
+        ci = load_workflow(WORKFLOWS / "ci.yml")
+        nightly = load_workflow(WORKFLOWS / "nightly.yml")
+        self.assertNotIn(name, ci["jobs"])
+        self.assertNotIn(name, ci["jobs"]["linux-x64"]["needs"])
+        # No changed-path list, including bootstrap/**, can trigger this job from a push or PR.
+        self.assertEqual(set(nightly["on"]), {"schedule", "workflow_dispatch"})
+        self.assertIn("0 18 * * *", {entry["cron"] for entry in nightly["on"]["schedule"]})
+        cold = next(step for step in nightly["jobs"][name]["steps"]
+                    if step.get("name") == "Verify cold-seed bootstrap fixed point")
+        self.assertRegex(cold["run"], r"-DKEEL_PREBUILT_STAGE1_COMPILER=\s")
+        self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", cold["run"])
+        self.assertIn("verify_bootstrap.sh", cold["run"])
+        self.assertEqual(cold["env"], {
+            "KEEL_NO_CACHE": "1",
+            "KEEL_CACHE_ACCEL": "0",
+            "KEEL_FRONTEND_CACHE": "0",
+            "KEEL_CGU_CACHE": "0",
+        })
+
+    def test_nightly_retains_full_stage1_parity(self):
+        jobs = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]
+        for platform in ("linux", "macos-arm64"):
+            with self.subTest(platform=platform):
+                self.assertTrue(any("verify_stage1_parity.sh" in step.get("run", "")
+                                    and "--gate=all" in step["run"] for step in jobs[platform]["steps"]))
 
     def test_platform_shards_consume_one_build_and_save_separate_cas_snapshots(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]

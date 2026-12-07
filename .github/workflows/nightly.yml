@@ -132,7 +132,8 @@ jobs:
           SETUP_KOVA_DIGEST: ${{ steps.setup-kova.outputs.digest }}
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/prepare_ci_kova.py
 
-      - name: Install build tools and LLVM 23
+      - &install-linux-tools
+        name: Install build tools and LLVM 23
         run: |
           set -o pipefail
           curl --fail --silent --show-error --location --retry 3 \
@@ -409,6 +410,47 @@ jobs:
           path: |
             ${{ env.KOVA_DIST_DIR }}/kova-v*-${{ matrix.target }}.tar.gz
             ${{ env.KOVA_DIST_DIR }}/SHA256SUMS.txt
+
+  linux-x64-cold-seed:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CC: /usr/lib/llvm-23/bin/clang-23
+      CXX: /usr/bin/clang++-23
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.plan.outputs.source-commit }}
+          persist-credentials: false
+
+      - *install-linux-tools
+
+      - name: Install native LLVM development packages
+        run: |
+          sudo apt-get install -y --no-install-recommends g++-12 \
+            llvm-23-dev liblld-23-dev libpolly-23-dev
+
+      - name: Cache the cold-seed C and C++ objects
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/kova-cold-seed-objects
+          key: kova-cold-seed-objects-v1-linux-x64-${{ needs.plan.outputs.source-commit }}
+          restore-keys: kova-cold-seed-objects-v1-linux-x64-
+
+      - name: Verify cold-seed bootstrap fixed point
+        env: *fresh-bootstrap-env
+        run: |
+          export CCACHE_DIR="$RUNNER_TEMP/kova-cold-seed-objects"
+          export CCACHE_BASEDIR="$GITHUB_WORKSPACE" CCACHE_MAXSIZE=512M CCACHE_COMPILERCHECK=content
+          cold_build=build/linux-x64-cold-seed
+          cmake --preset linux-x64-release -B "$cold_build" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DKOVA_PREBUILT_COMPILER= -DKEEL_PREBUILT_STAGE1_COMPILER= \
+            -DKEEL_PREBUILT_LLVM_BRIDGE= -DKEEL_BOOTSTRAP_FROM_SEED=ON \
+            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
+            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
+          bash scripts/verify_bootstrap.sh "$cold_build"
 
   macos-arm64:
     needs: plan

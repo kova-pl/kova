@@ -8,6 +8,7 @@ name: CI
     types: [opened, reopened, synchronize, ready_for_review]
   merge_group:
     types: [checks_requested]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -27,7 +28,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v6
+      - &checkout
+        uses: actions/checkout@v6
         with:
           persist-credentials: false
 
@@ -88,9 +90,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - *checkout
 
       - &linux-tools
         name: Install build tools and LLVM 23
@@ -147,7 +147,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: ${{ runner.temp }}/kova-ci-objects
-          key: &object-key ${{ steps.cache-keys.outputs.object_restore_prefix }}${{ github.workflow }}-${{ github.sha }}
+          key: ${{ steps.cache-keys.outputs.object_restore_prefix }}${{ github.workflow }}-${{ github.sha }}
           restore-keys: ${{ steps.cache-keys.outputs.object_restore_prefix }}
 
       - &configure-ccache
@@ -364,9 +364,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - *checkout
 
       - &macos-tools
         name: Install build tools and LLVM
@@ -429,9 +427,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
+      - *checkout
 
       - &msvc
         uses: ilammy/msvc-dev-cmd@v1
@@ -517,49 +513,6 @@ jobs:
 
       - *pack-tests
       - *upload-tests
-
-  linux-x64-cold-seed:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    env:
-      CACHE_OS: linux
-      CACHE_ARCH: x86_64
-      CC: /usr/lib/llvm-23/bin/clang-23
-      CXX: /usr/bin/clang++-23
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - &checkout
-        uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - *linux-tools
-      - *cache-keys
-      - name: Restore the C/C++ object cache
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-ci-objects
-          key: *object-key
-          restore-keys: ${{ steps.cache-keys.outputs.object_restore_prefix }}
-      - *configure-ccache
-
-      - name: Verify cold-seed bootstrap fixed point
-        env:
-          KEEL_NO_CACHE: '1'
-          KEEL_CACHE_ACCEL: '0'
-          KEEL_FRONTEND_CACHE: '0'
-          KEEL_CGU_CACHE: '0'
-        run: |
-          cold_build=build/linux-x64-cold-seed
-          cmake --preset linux-x64-release -B "$cold_build" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DKOVA_PREBUILT_COMPILER= -DKEEL_PREBUILT_STAGE1_COMPILER= \
-            -DKEEL_PREBUILT_LLVM_BRIDGE= -DKEEL_BOOTSTRAP_FROM_SEED=ON \
-            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
-            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
-          bash scripts/verify_bootstrap.sh "$cold_build"
 
   linux-x64-tests:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -703,15 +656,11 @@ jobs:
           count=$(find "$work" -name '*.dwo' -size +0c | wc -l)
           test "$count" -ge 1
 
-      - name: Verify public Stage-1 conformance
-        # The all gate includes Stage-1 core conformance.
-        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
-
       - *prune-cas
       - *save-test-cas
 
   linux-x64:
-    needs: [linux-x64-build, linux-x64-tests, linux-x64-extras, linux-x64-cold-seed]
+    needs: [linux-x64-build, linux-x64-tests, linux-x64-extras]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -784,10 +733,6 @@ jobs:
 
       - name: Verify the VS Code LSP stdio client
         run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"
-
-      - name: Verify public Stage-1 conformance
-        # The all gate includes Stage-1 core conformance.
-        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
 
       - *prune-cas
       - *save-test-cas
