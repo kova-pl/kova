@@ -33,6 +33,7 @@
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/TargetParser/Host.h>
 #ifndef KEEL_LLVM_BRIDGE_WORKER_MAIN
+#include <llvm/ADT/ScopeExit.h>
 #include <llvm/AsmParser/SlotMapping.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/Object/Archive.h>
@@ -41,6 +42,7 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/Compression.h>
 #include <llvm/Support/JSON.h>
+#include <llvm/Support/LockFileManager.h>
 #include <llvm/Transforms/Coroutines/CoroCleanup.h>
 #include <llvm/Transforms/Coroutines/CoroEarly.h>
 #include <llvm/Transforms/Coroutines/CoroElide.h>
@@ -65,7 +67,10 @@
 #include <utility>
 #include <vector>
 
-#if !defined(_WIN32) && !defined(KEEL_LLVM_BRIDGE_WORKER_MAIN)
+#if defined(_WIN32) && !defined(KEEL_LLVM_BRIDGE_WORKER_MAIN)
+#include <llvm/Support/ConvertUTF.h>
+#include <windows.h>
+#elif !defined(KEEL_LLVM_BRIDGE_WORKER_MAIN)
 #include <unistd.h>
 #if defined(__linux__)
 #include <fcntl.h>
@@ -92,6 +97,8 @@ LLD_HAS_DRIVER(elf)
 #else
 extern "C" void keel_llvm_bridge_write_worker_image(void* output,
                                                      void (*write)(void*, const char*, size_t));
+extern "C" const char* keel_llvm_bridge_worker_digest(void);
+extern "C" size_t keel_llvm_bridge_worker_size(void);
 #endif
 
 struct keel_llvm_bridge_cgu {
@@ -320,6 +327,88 @@ void write_worker_image(llvm::raw_ostream& out) {
     });
 }
 
+std::string cached_worker() {
+    namespace fs = llvm::sys::fs;
+    namespace path = llvm::sys::path;
+    llvm::SmallString<128> directory;
+    if (auto root = llvm::sys::Process::GetEnv("KEEL_BRIDGE_WORKER_CACHE_DIR"); root && !root->empty()) {
+        directory = *root;
+    } else if (auto root = llvm::sys::Process::GetEnv("KEEL_GLOBAL_CACHE_DIR"); root && !root->empty()) {
+        directory = *root;
+        path::append(directory, "bridge-workers");
+    } else {
+        path::system_temp_directory(/*erasedOnReboot=*/true, directory);
+        path::append(directory, "keel-llvm-bridge-workers");
+    }
+    fs::file_status dir_status;
+    if (fs::status(directory, dir_status, false) &&
+        (fs::create_directories(directory, true, fs::owner_all) || fs::status(directory, dir_status, false)))
+        return {};
+    if (!fs::is_directory(dir_status))
+        return {};
+#ifndef _WIN32
+    // The default cache can be under a system-wide temporary directory.
+    if (dir_status.getUser() != ::geteuid() || (dir_status.permissions() & (fs::group_write | fs::others_write)))
+        return {};
+#endif
+    llvm::SmallString<128> stem(directory);
+    path::append(stem, ("worker-" + llvm::StringRef(keel_llvm_bridge_worker_digest(), 16)).str());
+    auto program = stem.str().str();
+#ifdef _WIN32
+    program += ".exe";
+#endif
+    const auto ready = [&] {
+        fs::file_status status;
+        return !fs::status(program, status, false) && fs::is_regular_file(status) &&
+#ifndef _WIN32
+               status.getUser() == ::geteuid() && (status.permissions() & fs::owner_exe) &&
+               !(status.permissions() & (fs::group_write | fs::others_write)) &&
+#endif
+               status.getSize() == keel_llvm_bridge_worker_size();
+    };
+    if (ready())
+        return program;
+
+    // Recheck under the lock so simultaneous cold starts write one image.
+    llvm::LockFileManager lock(program);
+    auto locked = lock.tryLock();
+    if (!locked) {
+        llvm::consumeError(locked.takeError());
+        return ready() ? program : std::string();
+    }
+    if (!*locked)
+        (void)lock.waitForUnlockFor(std::chrono::seconds(30));
+    if (ready())
+        return program;
+    if (!*locked)
+        return {};
+
+    llvm::SmallString<128> temp;
+    int fd;
+    if (fs::createUniqueFile(stem + "." + llvm::Twine(llvm::sys::Process::getProcessId()) +
+                             ".%%%%%%%%%%%%%%%%.tmp", fd, temp, fs::OF_None, fs::owner_read | fs::owner_write))
+        return {};
+    const llvm::scope_exit cleanup([&] { (void)fs::remove(temp); });
+    ObjectOutput image(fd);
+    write_worker_image(image);
+#ifndef _WIN32
+    if (fs::setPermissions(fd, fs::owner_write | fs::all_read | fs::all_exe))
+        return {};
+#endif
+    if (image.finish())
+        return {};
+#ifdef _WIN32
+    std::wstring source, target;
+    if (llvm::ConvertUTF8toWide(temp, source) && llvm::ConvertUTF8toWide(program, target) &&
+        ::MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING))
+        return program;
+#else
+    if (!fs::rename(temp, program))
+        return program;
+#endif
+    return ready() ? program : std::string();
+}
+
 #ifdef __linux__
 int open_worker_image() {
     unsigned flags = MFD_CLOEXEC;
@@ -362,8 +451,13 @@ Status run_worker(const WorkerFiles& files, llvm::StringRef operation,
         return !launch_failed;
     };
     bool launched = false;
+    const bool no_cache = llvm::sys::Process::GetEnv("KEEL_BRIDGE_WORKER_NO_CACHE") == "1";
+    if (!no_cache) {
+        const auto program = cached_worker();
+        launched = !program.empty() && launch(program);
+    }
 #ifdef __linux__
-    if (const int fd = open_worker_image(); fd >= 0) {
+    if (const int fd = !launched && !no_cache ? open_worker_image() : -1; fd >= 0) {
         ObjectOutput image(fd);
         write_worker_image(image);
         image.flush();
