@@ -16,10 +16,19 @@ CI_WORKFLOW_FILE = "ci.yml"
 ACTIVE_STATUSES = ("in_progress", "queued")
 MAX_WAIT_SECONDS = 1200
 POLL_INTERVAL_SECONDS = 45
+REQUEST_TIMEOUT_SECONDS = 30.0
 
 
 class AdmissionError(RuntimeError):
     """The GitHub API query for active CI runs failed."""
+
+
+class _AdmissionDeadlineReached(RuntimeError):
+    """The next API query would start after the bounded admission deadline."""
+
+    def __init__(self, active_runs: tuple[ActiveRun, ...]):
+        super().__init__("macOS admission deadline reached")
+        self.active_runs = active_runs
 
 
 @dataclass(frozen=True)
@@ -68,23 +77,45 @@ def active_ci_runs(
     *,
     run: Callable[..., subprocess.CompletedProcess[str]] | None = None,
     workflow: str = CI_WORKFLOW_FILE,
+    request_timeout: float = REQUEST_TIMEOUT_SECONDS,
+    deadline: float | None = None,
+    monotonic: Callable[[], float] | None = None,
 ) -> tuple[ActiveRun, ...]:
     """Return the in-progress and queued runs for the CI workflow."""
     if not repository:
         raise AdmissionError("GITHUB_REPOSITORY is not set")
     run = subprocess.run if run is None else run
+    monotonic = time.monotonic if monotonic is None else monotonic
 
     active: dict[int, ActiveRun] = {}
     for status in ACTIVE_STATUSES:
+        timeout = request_timeout
+        if deadline is not None:
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                raise _AdmissionDeadlineReached(
+                    tuple(active[identifier] for identifier in sorted(active))
+                )
+            timeout = max(1.0, min(request_timeout, remaining))
         endpoint = (
             f"repos/{repository}/actions/workflows/{workflow}/runs"
             f"?status={status}&per_page=100"
         )
         command = ["gh", "api", "--paginate", "--slurp", endpoint]
         try:
-            completed = run(command, check=True, capture_output=True, text=True)
+            completed = run(
+                command,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
         except FileNotFoundError as exc:
             raise AdmissionError("gh CLI is not installed") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise AdmissionError(
+                f"gh api timed out for {status} runs after {timeout:g}s"
+            ) from exc
         except subprocess.CalledProcessError as exc:
             detail = (exc.stderr or exc.stdout or "").strip()
             raise AdmissionError(
@@ -131,12 +162,15 @@ def wait_for_admission(
     sleep: Callable[[float], None] | None = None,
     monotonic: Callable[[], float] | None = None,
     log: Callable[[str], None] | None = None,
+    request_timeout: float = REQUEST_TIMEOUT_SECONDS,
 ) -> AdmissionResult:
     """Wait for active CI runs, but admit Nightly when the bounded cap expires."""
     if max_wait_seconds < 0:
         raise ValueError("max_wait_seconds must not be negative")
     if poll_interval_seconds <= 0:
         raise ValueError("poll_interval_seconds must be positive")
+    if request_timeout <= 0:
+        raise ValueError("request_timeout must be positive")
     sleep = time.sleep if sleep is None else sleep
     monotonic = time.monotonic if monotonic is None else monotonic
     log = print if log is None else log
@@ -147,7 +181,29 @@ def wait_for_admission(
 
     while True:
         try:
-            active = active_ci_runs(repository, run=run)
+            active = active_ci_runs(
+                repository,
+                run=run,
+                request_timeout=request_timeout,
+                deadline=deadline,
+                monotonic=monotonic,
+            )
+        except _AdmissionDeadlineReached as exc:
+            now = monotonic()
+            elapsed = int(max(0.0, now - start))
+            active = exc.active_runs or previous_active
+            if active:
+                described = ", ".join(entry.describe() for entry in active)
+                log(
+                    f"::warning::macOS admission bounded wait expired after {elapsed}s "
+                    f"with active CI runs: {described}; proceeding."
+                )
+            else:
+                log(
+                    f"::warning::macOS admission bounded wait expired after {elapsed}s "
+                    "before another API query could start; proceeding."
+                )
+            return AdmissionResult(True, elapsed, active, None, True)
         except AdmissionError as exc:
             elapsed = int(max(0.0, monotonic() - start))
             log(

@@ -150,6 +150,63 @@ class MacosAdmissionTests(unittest.TestCase):
         self.assertTrue(any("API check failed" in line for line in logs))
         self.assertTrue(any("without blocking Nightly" in line for line in logs))
 
+    def test_subprocess_timeout_warns_and_admits(self):
+        clock = FakeClock()
+        logs: list[str] = []
+        timeouts: list[float] = []
+
+        def timeout(command, **kwargs):
+            timeouts.append(kwargs["timeout"])
+            raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+        status = admission.main(
+            ["--repository", "kova-pl/kova"],
+            run=timeout,
+            sleep=clock.sleep,
+            monotonic=clock.monotonic,
+            log=logs.append,
+        )
+        self.assertEqual(status, 0)
+        self.assertEqual(timeouts, [admission.REQUEST_TIMEOUT_SECONDS])
+        self.assertEqual(clock.sleeps, [])
+        self.assertTrue(any("timed out" in line for line in logs))
+        self.assertTrue(any("without blocking Nightly" in line for line in logs))
+
+    def test_zero_remaining_budget_admits_without_another_query(self):
+        clock = FakeClock()
+        logs: list[str] = []
+        queries: list[str] = []
+
+        def run(command, **kwargs):
+            queries.append(command[-1])
+            clock.now += 10.0
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=json.dumps([{
+                    "total_count": 1,
+                    "workflow_runs": [run_record(100, "in_progress")],
+                }]),
+                stderr="",
+            )
+
+        result = admission.wait_for_admission(
+            "kova-pl/kova",
+            max_wait_seconds=10,
+            poll_interval_seconds=5,
+            run=run,
+            sleep=clock.sleep,
+            monotonic=clock.monotonic,
+            log=logs.append,
+        )
+        self.assertTrue(result.admitted)
+        self.assertTrue(result.cap_expired)
+        self.assertEqual(result.deferred_seconds, 10)
+        self.assertEqual([entry.id for entry in result.active_runs], [100])
+        self.assertEqual(len(queries), 1)
+        self.assertEqual(clock.sleeps, [])
+        self.assertTrue(any("bounded wait expired after 10s" in line for line in logs))
+
 
 @unittest.skipIf(yaml is None, "PyYAML is required to validate workflow jobs")
 class CiWorkflowSchedulingTests(unittest.TestCase):
