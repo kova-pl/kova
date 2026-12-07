@@ -8,7 +8,7 @@ import opt.input_discovery_index.{InputFileStamp, input_stamp_equal}
 import opt.std_kbm3_bundle.{StdKbm3Export}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
-import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex, sha256_hex_bytes_buf}
+import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
 import std.json.{JsonBuilder}
 import std.fmt.{Buf}
 import runtime_abi
@@ -245,7 +245,9 @@ fn hfc_compiler_digest() -> Result[String, String] {
     let count = unsafe { builtin.ptr_cast[*mut usize](count_bytes.as_mut_ptr()) }
     let mut material = Buf.new()
     defer material.close()
-    material.append(f"keel.compiler.v1\n{size}\n")
+    let windows = hfc_os() == "windows"
+    let schema = if windows { "keel.compiler.sha256-chunks.v1" } else { "keel.compiler.v1" }
+    material.append(f"{schema}\n{size}\n")
     let mut start = 0
     while start < size {
         let width = if size - start > chunk_size { chunk_size } else { size - start }
@@ -254,7 +256,7 @@ fn hfc_compiler_digest() -> Result[String, String] {
             builtin.lossy_to[u64](start), bytes.as_mut_ptr(), length, count) }
         if status != 0 || unsafe { *count } != length { return Err("cannot read compiler fingerprint chunk") }
         bytes.set_len(width)
-        material.append(hfc_binary_digest(bytes))
+        material.append(if windows { hca_sha256(bytes) } else { hfc_binary_digest(bytes) })
         start += width
     }
     if unsafe { keel_rt_host_file_size(path) } != size || unsafe { keel_rt_host_file_stamp(path) } != stamp {
@@ -1670,7 +1672,7 @@ fn hno_path_valid(path: String) -> bool {
 fn hno_file(path: String, stamp: InputFileStamp) -> Result[HnoFile, String] {
     let bytes = try hfc_read_bytes(path, 268435456)
     defer bytes.destroy()
-    let digest = sha256_hex_bytes_buf(bytes)
+    let digest = hca_sha256(bytes)
     if bytes.len() != stamp.size || !input_stamp_equal(stamp, try hca_file_stamp(path)) {
         return Err("file changed while hashing " + path)
     }

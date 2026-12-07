@@ -6,8 +6,10 @@ import runtime_abi
 import opt.input_discovery_index.{InputFileStamp, input_native_file_stamp}
 import opt.sema_used_symbols_cutoff.{sema_exports_agree}
 import opt.std_kbm3_bundle.{StdKbm3Export, encode_std_kbm3}
+import std.bytes.{ByteString, Bytes}
 import std.collections.{HashMap, HashSet, Vec}
-import std.crypto.{blake3_hex_bytes_buf}
+import std.crypto.{blake3_hex_bytes_buf, sha256_hex_bytes_buf}
+import std.encoding.{hex_encode_bytes}
 import std.fmt.{Buf}
 
 extern "C" fn keel_rt_host_file_size(path: String) -> i64
@@ -18,6 +20,34 @@ const HCA_STD_TARGET: String = "keel.frontend.std-inputs"
 const HCA_STD_LIMIT: i64 = 16777216
 
 pub fn hca_enabled(setting: String) -> bool { return setting != "0" }
+
+@cfg(target_os: "windows")
+extern "C" fn BCryptHash(algorithm: i64, secret: i64, secret_size: u32,
+    input: *mut u8, input_size: u32, output: *mut u8, output_size: u32) -> i32
+
+@cfg(target_os: "windows")
+fn hca_native_sha256(bytes: Bytes) -> Option[String] {
+    if bytes.len() > 4294967295 { return None }
+    let digest = Bytes.with_capacity(32) catch { return None }
+    defer digest.destroy()
+    // BCRYPT_SHA256_ALG_HANDLE is a predefined Windows algorithm handle.
+    let status = unsafe { BCryptHash(0x41, 0, 0, bytes.as_mut_ptr(),
+        builtin.lossy_to[u32](bytes.len()), digest.as_mut_ptr(), 32) }
+    if status != 0 { return None }
+    digest.set_len(32)
+    return Some(hex_encode_bytes(ByteString.from_bytes(digest)))
+}
+
+@cfg(target_os: "windows")
+fn hca_sha256(bytes: Bytes) -> String {
+    return hca_native_sha256(bytes) ?? { sha256_hex_bytes_buf(bytes) }
+}
+
+@cfg(target_os: "macos")
+fn hca_sha256(bytes: Bytes) -> String { return sha256_hex_bytes_buf(bytes) }
+
+@cfg(target_os: "linux")
+fn hca_sha256(bytes: Bytes) -> String { return sha256_hex_bytes_buf(bytes) }
 
 struct HcaInputSnapshot {
     enabled: bool,
