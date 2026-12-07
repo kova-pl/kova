@@ -1540,6 +1540,7 @@ add_test(NAME keelc_bc04_provenance COMMAND "${_keel_public_exe}" test
 set_tests_properties(keelc_bc04_provenance PROPERTIES TIMEOUT 120)
 
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bc04_provenance_rejections.py" [=[
+import json
 import pathlib
 import re
 import subprocess
@@ -1572,12 +1573,25 @@ cases = [
     ("from_addr_missing_source", "fn bad() { let x = unsafe { ptr.from_addr[*u8]() } }", "E0202", "one source value"),
 ]
 with tempfile.TemporaryDirectory(prefix="keel-bc04-provenance-") as directory:
+    expected = {}
     for name, body, code, diagnostic in cases:
         source = pathlib.Path(directory) / (name + ".keel")
         source.write_text("package bc04.provenance.reject\n" + body + "\n")
-        result = subprocess.run([sys.argv[1], "check", str(source)], text=True, capture_output=True)
-        output = result.stdout + result.stderr
-        assert result.returncode == 1 and code in output and diagnostic in output, (name, result.returncode, output)
+        expected[source.name] = (code, diagnostic)
+    result = subprocess.run(
+        [sys.argv[1], "check", "--format=json", *(str(pathlib.Path(directory) / name) for name in expected)],
+        text=True, capture_output=True,
+    )
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    report = json.loads(result.stdout)
+    targets = {pathlib.Path(target["path"]).name: target for target in report["targets"]}
+    assert report["checked"] == report["failed"] == len(expected) and targets.keys() == expected.keys(), report
+    for name, (code, diagnostic) in expected.items():
+        target = targets[name]
+        assert target["status"] == "fail" and any(
+            item["severity"] == "error" and item["code"] == code and diagnostic in item["message"]
+            for item in target["diagnostics"]
+        ), target
     source = pathlib.Path(directory) / "lowering.keel"
     source.write_text("""
 @export
@@ -1606,7 +1620,8 @@ fn pointer_retype(p: *mut u8) -> *mut u32 { return unsafe { ptr_cast[*mut u32](p
 ]=])
 add_test(NAME keelc_bc04_provenance_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_provenance_rejections.py" "${_keel_public_exe}")
-set_tests_properties(keelc_bc04_provenance_rejections PROPERTIES TIMEOUT 120)
+set_tests_properties(keelc_bc04_provenance_rejections PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
 
 option(KEEL_NATIVE_SANITIZER_TESTS "Verify generated error guards and runtime with ASan/UBSan/LSan" OFF)
 if(KEEL_NATIVE_SANITIZER_TESTS)
