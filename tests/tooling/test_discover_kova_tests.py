@@ -1,0 +1,275 @@
+"""Unit coverage for scripts/discover_kova_tests.py."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts/discover_kova_tests.py"
+sys.path.insert(0, str(ROOT / "scripts"))
+import discover_kova_tests as discover
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.suites = ["tests/conformance", "tests/std_utils", "tests/dev_cache"]
+        self.write("tests/conformance/zeta.keel", '@test("z")\nfn z() { assert_eq(1, 1) }\n')
+        self.write("tests/conformance/alpha.keel", 'package alpha\n@test("a")\nfn a() { assert_eq(1, 1) }\n')
+        self.write("tests/conformance/library.keel", 'package library\nfn helper() -> i64 { return 1 }\n')
+        self.write("tests/conformance/nested/deep.keel", '@test\nfn deep() { assert_eq(1, 1) }\n')
+        self.write("tests/std_utils/multiple.keel", '@test("a")\nfn a() {}\n@test("b")\nfn b() {}\n')
+        self.write("tests/dev_cache/test_runner.keel", '@test\nfn runner() {}\n')
+        self.write("docs/not_a_suite.keel", '@test\nfn nope() {}\n')
+
+    def write(self, relative: str, contents: str, *, executable: bool = False) -> Path:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents)
+        if executable:
+            path.chmod(path.stat().st_mode | stat.S_IXUSR)
+        return path
+
+    def fake_compiler(self, *, fail: set[str] | None = None, delay: float = 0.0) -> Path:
+        compiler = self.write("build/kova", f"""#!{sys.executable}
+import pathlib, sys, time
+time.sleep({delay!r})
+suite = sys.argv[2]
+failed = {sorted(fail or [])!r}
+if suite in failed:
+    sys.stderr.write("assertion failed in " + suite + "\\n")
+    sys.exit(1)
+print("[PASS] " + suite)
+""", executable=True)
+        return compiler
+
+
+class DiscoveryTests(Fixture):
+    def test_only_files_with_test_attributes_are_discovered(self):
+        suites = discover.discover(self.root, self.suites)
+        expected = [
+            "tests/conformance/alpha.keel",
+            "tests/conformance/nested/deep.keel",
+            "tests/conformance/zeta.keel",
+            "tests/dev_cache/test_runner.keel",
+            "tests/std_utils/multiple.keel",
+        ]
+        self.assertEqual(
+            [suite.relative_to(self.root).as_posix() for suite in suites],
+            expected,
+        )
+
+    def test_filter_matches_relative_path_or_filename(self):
+        suites = discover.discover(self.root, self.suites, filter_glob="nested/*")
+        self.assertEqual(
+            [suite.relative_to(self.root).as_posix() for suite in suites],
+            ["tests/conformance/nested/deep.keel"],
+        )
+        suites = discover.discover(self.root, self.suites, filter_glob="alpha.keel")
+        self.assertEqual(
+            [suite.relative_to(self.root).as_posix() for suite in suites],
+            ["tests/conformance/alpha.keel"],
+        )
+
+    def test_optional_suite_directories_are_skipped(self):
+        suites = discover.discover(
+            self.root, ["tests/conformance", "tests/sentinel", "tests/std_utils"]
+        )
+        self.assertEqual(len(suites), 4)
+
+    def test_absolute_or_relative_suite_paths_are_supported(self):
+        relative = discover.discover(self.root, ["tests/std_utils"])
+        absolute = discover.discover(
+            self.root, [str((self.root / "tests/std_utils").resolve())]
+        )
+        self.assertEqual(
+            [suite.relative_to(self.root).as_posix() for suite in relative],
+            [suite.relative_to(self.root).as_posix() for suite in absolute],
+        )
+
+    def test_list_cli_json_and_text(self):
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(discover.main([
+                "--root", str(self.root), "--suite", "tests/conformance",
+                "--suite", "tests/std_utils", "--list",
+            ]), 0)
+        lines = output.getvalue().splitlines()
+        self.assertEqual(lines, [
+            "tests/conformance/alpha.keel",
+            "tests/conformance/nested/deep.keel",
+            "tests/conformance/zeta.keel",
+            "tests/std_utils/multiple.keel",
+        ])
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(discover.main([
+                "--root", str(self.root), "--suite", "tests/conformance", "--list", "--json",
+            ]), 0)
+        document = json.loads(output.getvalue())
+        self.assertEqual(document["schema_version"], 1)
+        self.assertEqual(document["files"][0], "tests/conformance/alpha.keel")
+
+    def test_compiler_resolution_prefers_build_then_path(self):
+        build = self.fake_compiler()
+        self.assertEqual(discover.resolve_compiler(self.root, None), build)
+        explicit = self.write("tools/custom", "#!" + sys.executable, executable=True)
+        self.assertEqual(discover.resolve_compiler(self.root, str(explicit)), explicit)
+        self.assertEqual(discover.resolve_compiler(self.root, "build/kova"), build)
+        with patch.object(discover.shutil, "which", return_value="/usr/bin/kova"):
+            self.assertEqual(discover.resolve_compiler(self.root, None), build)
+        explicit_missing = self.root / "tools/missing"
+        with self.assertRaisesRegex(discover.DiscoveryError, "compiler does not exist"):
+            discover.resolve_compiler(self.root, str(explicit_missing))
+
+    def test_compiler_resolution_falls_back_to_path(self):
+        with patch.object(discover.shutil, "which", side_effect=lambda name: f"/usr/bin/{name}"):
+            self.assertEqual(discover.resolve_compiler(self.root, None), Path("/usr/bin/kova"))
+
+    def test_no_compiler_fails_without_running(self):
+        with patch.object(discover.shutil, "which", return_value=None), \
+                redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(discover.main([
+                "--root", str(self.root), "--suite", "tests/conformance",
+            ]), 2)
+        self.assertIn("no kova/keelc found", error.getvalue())
+
+
+class RunnerTests(Fixture):
+    def test_passing_runner_text_and_json(self):
+        compiler = self.fake_compiler()
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(discover.main([
+                "--root", str(self.root), "--suite", "tests/conformance",
+                "--compiler", str(compiler), "--parallel", "2",
+            ]), 0)
+        text = output.getvalue()
+        for suite in ("alpha.keel", "nested/deep.keel", "zeta.keel"):
+            self.assertIn(f"PASS tests/conformance/{suite}", text)
+        self.assertIn("3 passed, 0 failed, 3 total", text)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(discover.main([
+                "--root", str(self.root), "--suite", "tests/conformance",
+                "--compiler", str(compiler), "--json",
+            ]), 0)
+        document = json.loads(output.getvalue())
+        self.assertEqual(document["summary"]["passed"], 3)
+        self.assertEqual(document["summary"]["failed"], 0)
+        self.assertEqual(
+            [result["suite"] for result in document["results"]],
+            ["tests/conformance/alpha.keel", "tests/conformance/nested/deep.keel",
+             "tests/conformance/zeta.keel"],
+        )
+
+    def test_failure_report_order_and_exit_status(self):
+        compiler = self.fake_compiler(fail={"tests/conformance/zeta.keel"})
+        with tempfile.TemporaryDirectory() as temporary:
+            json_path = Path(temporary) / "report.json"
+            output = io.StringIO()
+            with redirect_stdout(output):
+                self.assertEqual(discover.main([
+                    "--root", str(self.root), "--suite", "tests/conformance",
+                    "--compiler", str(compiler), "--json",
+                ]), 1)
+            document = json.loads(output.getvalue())
+            self.assertEqual(document["summary"]["passed"], 2)
+            self.assertEqual(document["summary"]["failed"], 1)
+            self.assertEqual(document["summary"]["failures"][0]["suite"], "tests/conformance/zeta.keel")
+            json_path.write_text(output.getvalue())
+            report = json.loads(json_path.read_text())
+            self.assertIn("assertion failed", report["summary"]["failures"][0]["stderr"])
+
+    def test_parallelism_is_bounded_and_timeout_is_reported(self):
+        compiler = self.fake_compiler(delay=0.2)
+        start = discover.time.monotonic()
+        results = discover.run_all(
+            self.root, discover.discover(self.root, ["tests/conformance"]),
+            compiler, parallel=3,
+        )
+        self.assertLess(discover.time.monotonic() - start, 1.2)
+        self.assertEqual(len(results), 3)
+        slow = self.fake_compiler(delay=2.0)
+        results = discover.run_all(
+            self.root, discover.discover(self.root, ["tests/std_utils"]),
+            slow, parallel=1, timeout=0.05,
+        )
+        self.assertFalse(results[0]["passed"])
+        self.assertIn("timed out", results[0]["stderr"])
+
+    def test_filter_and_empty_selection(self):
+        compiler = self.fake_compiler()
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(discover.main([
+                "--root", str(self.root), "--suite", "tests/conformance",
+                "--filter", "nested/*", "--compiler", str(compiler),
+            ]), 0)
+        with redirect_stderr(io.StringIO()) as error:
+            self.assertEqual(discover.main([
+                "--root", str(self.root), "--suite", "tests/conformance",
+                "--filter", "no-match.keel", "--compiler", str(compiler),
+            ]), 2)
+        self.assertIn("no pure-Kova test suites matched", error.getvalue())
+
+    def test_subprocess_runner_rejects_bad_arguments(self):
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--parallel", "0"],
+            text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 2)
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--root", str(self.root), "--list"],
+            text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("tests/conformance/alpha.keel", result.stdout)
+
+    def test_direct_check_rejects_malformed_attributes(self):
+        compiler = self.fake_compiler()
+        malformed = self.write(
+            "tests/conformance/malformed.keel",
+            '@test("bad"\nfn bad() {}\n',
+        )
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(discover.main([
+                "--root", str(self.root), "--suite", "tests/conformance",
+                "--check", "--json",
+            ]), 1)
+        document = json.loads(output.getvalue())
+        self.assertEqual(document["summary"]["failed"], 1)
+        self.assertIn("malformed @test", document["summary"]["failures"][0]["stderr"])
+        with patch.object(discover, "resolve_compiler", return_value=None):
+            malformed.unlink()
+            with redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(discover.main([
+                    "--root", str(self.root), "--suite", "tests/conformance", "--check",
+                ]), 0)
+            self.assertEqual(
+                discover.check_suite(
+                    self.root, self.root / "tests/conformance/alpha.keel"
+                )["exit_code"],
+                0,
+            )
+
+    def test_missing_executable_is_a_clean_failure(self):
+        nonexec = self.write("build/not-executable", "#!/bin/sh\nexit 0\n")
+        results = discover.run_all(
+            self.root, discover.discover(self.root, ["tests/std_utils"]),
+            nonexec, parallel=1,
+        )
+        self.assertFalse(results[0]["passed"])
+        self.assertIn("Permission denied", results[0]["stderr"])
+
+
+if __name__ == "__main__":
+    unittest.main()
