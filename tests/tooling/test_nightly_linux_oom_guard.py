@@ -1,7 +1,6 @@
 """Verify the Linux Nightly runner memory safeguards."""
 
 from pathlib import Path
-import re
 import unittest
 
 try:
@@ -41,27 +40,24 @@ class NightlyLinuxOOMGuardTests(unittest.TestCase):
                     self.assertLess(steps.index(swap), steps.index(self.named_step(steps, name)))
 
                 script = swap["run"]
-                guard = re.search(
-                    r'^if \[\[ "\$swap_total" -lt 12582912 && ! -e /swapfile \]\]; then\n'
-                    r"(.*?)^fi$",
-                    script,
-                    re.MULTILINE | re.DOTALL,
+                setup, swapon, verification = script.partition('sudo swapon "$swapfile"\n')
+                self.assertTrue(swapon)
+                self.assertNotRegex(script, r"!\s+-e\s+/swapfile\b")
+                for command in ("free -h", "df -h /", "swapfile=/kova-swapfile"):
+                    self.assertIn(command, setup.splitlines())
+                self.assertRegex(setup, r"swap_total=.*SwapTotal:.* /proc/meminfo")
+                self.assertIn('"$swap_total" -lt 12582912', setup)
+                self.assertIn("/proc/swaps", setup)
+                self.assertIn('"$disk_free_kib" -lt 20971520', setup)
+                self.assertRegex(
+                    verification,
+                    r'(?m)^swap_total_after=.*SwapTotal:.* /proc/meminfo.*\n'
+                    r'free -h\nswapon --show\n'
+                    r'if \[\[ "\$swap_total_after" -lt 12582912 \]\]; then\n'
+                    r'  if \[\[ "\$disk_free_kib" -lt 20971520 \]\]; then\n'
+                    r'    echo "::warning::.*\n'
+                    r'  else\n    echo "::error::.*\n    exit 1$',
                 )
-                self.assertIsNotNone(guard, "Expected a 12 GiB threshold and a missing swapfile")
-                before_guard = script[:guard.start()].splitlines()
-                for command in ("free -h", "df -h /"):
-                    self.assertIn(command, before_guard)
-                self.assertRegex(script[:guard.start()], r"swap_total=.*SwapTotal:.* /proc/meminfo")
-
-                commands = [line.strip() for line in guard.group(1).splitlines()]
-                expected = [
-                    "sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384",
-                    "sudo chmod 600 /swapfile",
-                    "sudo mkswap /swapfile",
-                    "sudo swapon /swapfile",
-                    "free -h",
-                ]
-                self.assertEqual(commands, expected)
 
     def test_build_and_bootstrap_use_one_codegen_worker(self):
         for job_name, build_names in LINUX_BUILD_STEPS.items():
