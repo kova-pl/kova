@@ -20,6 +20,7 @@ import compile_baseline.s1_bounded_emit_buf.{s1_emit_append_native, s1_emit_reus
 import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
 import opt.scratch_arena.{ScratchArena}
 import opt.target_layout.{llvm_scalar_layout}
+import opt.compiler_pgo_layout.{compiler_layout_rank}
 
 pub struct LilTarget {
     pub kind: u32,
@@ -54,7 +55,7 @@ pub struct LilKirNode {
 }
 
 struct LilBinding { name: String, ty: String, slot: String }
-struct LilFunction { symbol: String, ty: String, header: i64, stop: i64, foreign: bool, imported: bool, export_name: String, host_entry: String, borrowed: bool, attrs: String, wasm_math: bool = false, compact_result: bool = false }
+struct LilFunction { symbol: String, ty: String, header: i64, stop: i64, foreign: bool, imported: bool, export_name: String, host_entry: String, borrowed: bool, attrs: String, wasm_math: bool = false, compact_result: bool = false, temperature: String = "" }
 struct LilValue { ty: String, ir: String, likelihood: i64 = 0 }
 struct LilPlace { ty: String, ptr: String, alignment: i64 }
 struct LilLoop { next: String, exit: String, cleanups: i64 }
@@ -2921,6 +2922,7 @@ fn lil_register_attribute(m: LilLowerer, at: i64) -> Result[void, String] {
         else if attr == "borrow_mut_self" { info.borrowed = true }
         else if attr == "inlinehint" || attr == "alwaysinline" || attr == "noinline" || attr == "cold" || attr == "hot" {
             info.attrs = info.attrs + " " + attr
+            if attr == "cold" || attr == "hot" { info.temperature = attr }
         } else if attr == "no_suspend" {
             info.attrs = info.attrs + " \"keel.no_suspend\""
         } else if attr == "may_suspend" {
@@ -3235,6 +3237,8 @@ fn lil_entry(m: LilLowerer, file: i64, line: i64) -> Result[void, String] {
     return Ok(void)
 }
 
+struct LilFunctionLocation { name: String, file: i64, line: i64, column: i64 }
+
 fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
     let target = m.options.target
     let text = if target.kind == 2 { "{ ptr, i32, ptr, i32, i32, [4 x i8], [0 x i64] }" }
@@ -3248,6 +3252,13 @@ fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
     lil_abi_metadata(m)
     lil_memory_metadata(m)
     try lil_register(m)
+    let order_by_temperature = target.kind == 1 && m.options.optimized
+    let layout = Vec[Vec[LilFunctionLocation]].new()
+    for _rank in 0..3 { layout.push(Vec[LilFunctionLocation].new()) }
+    defer {
+        for band in layout { band.destroy() }
+        layout.destroy()
+    }
     let mut at = 0
     let mut file = 0
     let mut line = 1
@@ -3287,10 +3298,23 @@ fn lil_emit_module(m: LilLowerer) -> Result[void, String] {
                 main_file = file
                 main_line = line
             }
-            lil_emit_function(m, f, file, line, column) catch message { return Err("in " + name + ": " + message) }
+            if order_by_temperature && key == "FN" {
+                layout.index_get(compiler_layout_rank(f.temperature)).push(
+                    LilFunctionLocation { name: name, file: file, line: line, column: column })
+            } else {
+                lil_emit_function(m, f, file, line, column) catch message { return Err("in " + name + ": " + message) }
+            }
             if f.stop >= 0 { next = lil_next(m, f.stop) }
         }
         at = next
+    }
+    for band in layout {
+        for item in band {
+            let f = m.symbols.get(item.name) ?? { return Err("missing function " + item.name) }
+            lil_emit_function(m, f, item.file, item.line, item.column) catch message {
+                return Err("in " + item.name + ": " + message)
+            }
+        }
     }
     if m.options.entry { try lil_entry(m, main_file, main_line) }
     return Ok(void)

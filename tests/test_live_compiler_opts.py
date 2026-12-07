@@ -77,6 +77,21 @@ pub fn eprintln(message: String) { unsafe { keel_eprintln(message) } }
         self.assertRegex(ir, rf"attributes #{attributes} = .*\bnoinline\b")
         self.assertNotIn("keel_fn_unrelated", ir)
 
+    def test_hot_warm_cold_llvm_definition_order(self):
+        self.source.write_text("""
+@cold
+fn slow(x: u32) -> u32 { return x ^ 3 }
+fn middle(x: u32) -> u32 { return x ^ 2 }
+@hot
+fn fast(x: u32) -> u32 { return x ^ 1 }
+fn main() { assert_eq(fast(middle(slow(42))), 42) }
+""")
+        ir = self.kova("check", self.source, "--emit-llvm", "--opt=2")
+        definitions = [line for line in ir.splitlines() if line.startswith("define ")]
+        positions = [next(i for i, line in enumerate(definitions) if f"@keel_fn_{name}(" in line)
+                     for name in ("fast", "middle", "slow")]
+        self.assertEqual(positions, sorted(positions))
+
 
 if __name__ == "__main__":
     unittest.main()
