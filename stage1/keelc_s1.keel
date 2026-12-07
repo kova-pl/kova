@@ -503,11 +503,31 @@ fn stage1_compiler_options(plan: DriverCommandPlan) -> CliOptions {
 }
 
 fn frontend_cache_eligible(command: String, opts: CliOptions) -> bool {
-    return str_eq(command, "build") && str_eq(opts.wasm_chunks, "single") && !opts.wasm_trace && !opts.syntax_only && !opts.dump_ast &&
+    return str_eq(command, "build") && frontend_cache_outputs_eligible(opts)
+}
+
+fn frontend_cache_outputs_eligible(opts: CliOptions) -> bool {
+    return str_eq(opts.wasm_chunks, "single") && !opts.wasm_trace && !opts.syntax_only && !opts.dump_ast &&
         !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") &&
         !opts.emit_sema_json && !opts.emit_bmeta && !opts.dump_ir && !opts.emit_llvm &&
         str_eq(opts.analysis_path, "") &&
         str_eq(opts.graph, "") && str_eq(opts.header_path, "")
+}
+
+fn stage1_check_target(input: String, project: i64, opts: CliOptions) -> i64 {
+    let key = frontend_cache_options_key("check-target", opts, project, input)
+    let identity = cacheable_environment_fingerprint("check-source", [key, input])
+    let status = host_frontend_check(project, input, identity, || {
+        let diagnosed = Vec[bool].with_capacity(1)
+        defer diagnosed.destroy()
+        diagnosed.push(false)
+        return with (HFC_CHECK_DIAGNOSTIC: diagnosed) {
+            let kir = compile_input(input, project, false, opts, 0, 0, 0)
+            if kir == "" || !kir_verify_report(st_new(false), kir, input) { ("failed", false) }
+            else { ("ok", !diagnosed.index_get(0)) }
+        }
+    })
+    return if status == "ok" { 0 } else { 1 }
 }
 
 fn wasm_target(target: String) -> bool {
@@ -825,6 +845,10 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
     // backend resolves `auto` from the optimization level.
     unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
+    if command == "check" && !standard_input_path(input) && frontend_cache_outputs_eligible(opts) &&
+        !opts.timings && !opts.json_diagnostics && opts.kir_path == "" && opts.probe == "" {
+        return stage1_check_target(input, project, opts)
+    }
     let mut cache_open: i64 = 0
     if !standard_input_path(input) && frontend_cache_eligible(command, opts) {
         cache_open = unsafe {
