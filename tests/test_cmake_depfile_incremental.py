@@ -83,23 +83,18 @@ set(output "${CMAKE_CURRENT_BINARY_DIR}/app${host_exe_suffix}")
 file(GLOB_RECURSE sources CONFIGURE_DEPENDS RELATIVE "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/*.keel")
 list(SORT sources)
-set(membership_stamp "${CMAKE_CURRENT_BINARY_DIR}/sources.membership")
-set(previous "")
-if(EXISTS "${membership_stamp}")
-    file(READ "${membership_stamp}" previous)
-endif()
 string(REPLACE ";" "\\n" membership "${sources}")
 set(membership "${membership}\\n")
-if(NOT previous STREQUAL membership)
-    file(WRITE "${membership_stamp}" "${membership}")
-endif()
+string(SHA256 membership_hash "${membership}")
 add_custom_command(
     OUTPUT "${output}"
     COMMAND "${compiler}" build "${entry}" -o "${output}" --emit-depfile "${output}.d"
+    COMMAND "${python_executable}" "${rewriter}" --membership-hash "${membership_hash}"
+        "${output}.d" "${output}"
     COMMAND "${CMAKE_COMMAND}" "-DLOG=${CMAKE_CURRENT_BINARY_DIR}/invocations.txt"
         -P "${CMAKE_CURRENT_SOURCE_DIR}/record.cmake"
     DEPFILE "${output}.d"
-    DEPENDS "${entry}" "${membership_stamp}"
+    DEPENDS "${entry}" "${rewriter}"
     VERBATIM)
 add_custom_target(program ALL DEPENDS "${output}")
 """)
@@ -107,7 +102,9 @@ add_custom_target(program ALL DEPENDS "${output}")
     def configure_exact_project(self):
         self.run_command(self.cmake, "-S", self.work, "-B", self.build_dir, "-G", "Ninja",
                          f"-DCMAKE_MAKE_PROGRAM={self.ninja.as_posix()}",
-                         f"-Dcompiler={self.compiler.as_posix()}", f"-Dhost_exe_suffix={EXE_SUFFIX}")
+                         f"-Dcompiler={self.compiler.as_posix()}", f"-Dhost_exe_suffix={EXE_SUFFIX}",
+                         f"-Dpython_executable={Path(sys.executable).as_posix()}",
+                         f"-Drewriter={(ROOT / 'cmake' / 'rewrite_kova_depfile.py').as_posix()}")
 
     def run_command(self, *args, status=0):
         result = subprocess.run(
@@ -120,6 +117,11 @@ add_custom_target(program ALL DEPENDS "${output}")
     def build(self, count):
         log = self.run_command(self.cmake, "--build", self.build_dir)
         self.assertEqual(self.invocations.read_text(encoding="utf-8").splitlines(), ["build"] * count, log)
+        if "ninja: no work to do" not in log:
+            output_mtime = self.output.stat().st_mtime_ns
+            for path in self.work.rglob("*.keel"):
+                if path.stat().st_mtime_ns > output_mtime:
+                    os.utime(path, ns=(output_mtime, output_mtime))
         return log
 
     def assert_no_rebuild(self, count):
@@ -165,7 +167,7 @@ add_custom_target(program ALL DEPENDS "${output}")
         self.edit(dep_b, "package dep_b\npub fn value() -> i64 { return 44 }\n")
         self.assert_no_rebuild(3)
 
-    def test_membership_stamp_tracks_higher_priority_nested_source(self):
+    def test_membership_hash_tracks_shadowing_source_add_and_remove(self):
         self.write("main.keel", "import std.shadow.{answer}\nfn main() -> i64 { return answer() }\n")
         flat = self.write("std/shadow.keel", "package std.shadow\n"
                                              "pub fn answer() -> i64 { return 11 }\n")
@@ -177,15 +179,10 @@ add_custom_target(program ALL DEPENDS "${output}")
         self.run_command(self.output, status=11)
         self.assertIn(flat.relative_to(self.work).as_posix(),
                       self.depfile.read_text(encoding="utf-8"))
-        stamp = self.build_dir / "sources.membership"
-        stamp_mtime = stamp.stat().st_mtime_ns
 
         self.edit(unused, "package std.unused\n// unimported edit\n")
         self.assert_no_rebuild(1)
-        self.assertEqual(stamp.stat().st_mtime_ns, stamp_mtime)
 
-        # Keep the membership stamp strictly newer on whole-second filesystems.
-        time.sleep(1.1)
         nested = self.write("std/shadow/shadow.keel", "package std.shadow\n"
                                                        "pub fn answer() -> i64 { return 22 }\n")
         self.build(2)
@@ -193,7 +190,14 @@ add_custom_target(program ALL DEPENDS "${output}")
         rule = self.depfile.read_text(encoding="utf-8")
         self.assertIn(nested.relative_to(self.work).as_posix(), rule)
         self.assertNotIn(flat.relative_to(self.work).as_posix(), rule)
-        self.assertNotEqual(stamp.stat().st_mtime_ns, stamp_mtime)
+
+        nested.unlink()
+        self.build(3)
+        self.run_command(self.output, status=11)
+        rule = self.depfile.read_text(encoding="utf-8")
+        self.assertIn(flat.relative_to(self.work).as_posix(), rule)
+        self.assertNotIn(nested.relative_to(self.work).as_posix(), rule)
+        self.assert_no_rebuild(3)
 
 
 class KovaDepfileConfigurationTest(unittest.TestCase):
@@ -204,12 +208,20 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         self.assertIn('set(depfile_arg --emit-depfile "${depfile}" PARENT_SCOPE)', cmake)
         self.assertIn('set(depfile_keyword DEPFILE "${depfile}" PARENT_SCOPE)', cmake)
 
-        helper = cmake.split("function(keel_write_source_membership_stamp stamp)", 1)[1].split(
+        helper = cmake.split("function(keel_source_membership_hash result)", 1)[1].split(
             "endfunction()", 1)[0]
         self.assertIn("list(SORT paths)", helper)
-        self.assertIn("file(READ \"${stamp}\" previous)", helper)
-        self.assertIn("if(NOT previous STREQUAL contents)", helper)
-        self.assertIn('file(WRITE "${stamp}" "${contents}")', helper)
+        self.assertIn('string(REPLACE ";" "\\n" contents "${paths}")', helper)
+        self.assertIn('string(SHA256 hash "${contents}")', helper)
+        self.assertNotIn("file(WRITE", helper)
+
+        membership = cmake.split("set(_kova_rt_source_membership_args)\n", 1)[1].split(
+            "\nendif()", 1)[0]
+        self.assertIn("if(KOVA_USE_EXACT_DEPFILE)", membership)
+        self.assertIn("keel_source_membership_hash(_kova_rt_source_membership_hash", membership)
+        self.assertIn("keel_source_membership_hash(_keel_stage_source_membership_hash", membership)
+        self.assertNotIn("file(WRITE", membership)
+        self.assertNotIn(".source-membership", cmake)
 
         bootstrap = cmake.split('OUTPUT "${_keel_stage1_exe}"', 1)[1].split("endif()", 1)[0]
         self.assertIn("${_keel_bootstrap_source_deps}", bootstrap)
@@ -218,7 +230,9 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
 
         runtime = cmake.split("foreach(piece IN ITEMS", 1)[1].split("endforeach()", 1)[0]
         self.assertIn('set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}")', runtime)
-        self.assertIn('set(source_deps "${piece}" ${_kova_rt_source_membership_dep})', runtime)
+        self.assertIn('set(source_deps "${piece}" "${_keel_rewrite_depfile}")', runtime)
+        self.assertIn("${_kova_rt_source_membership_args}", runtime)
+        self.assertIn("${rewrite}", runtime)
         self.assertIn('DEPENDS "${_keel_stage1_exe}" ${source_deps}', runtime)
         self.assertIn("${depfile_arg}", runtime)
         self.assertIn("${depfile_keyword}", runtime)
@@ -231,10 +245,19 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         self.assertNotIn("${_keel_bootstrap_source_deps}", exact)
         self.assertNotIn("${_keel_stage1_test_bundled_sources}", exact)
         self.assertIn('set(_keel_self_hosted_compiler_deps "${_keel_public_exe}")', exact)
-        self.assertIn('${_keel_stage_source_membership_dep}', exact)
-        self.assertIn('${_keel_stage1_test_fixtures} ${_keel_stage_source_membership_dep}', cmake)
-        self.assertIn('DEPENDS ${_keel_self_hosted_compiler_deps} '
-                      '${_keel_stage_source_membership_dep}', cmake)
+        self.assertIn('${_keel_stage_source_membership_args}', exact)
+        self.assertNotIn("${_keel_stage_source_membership_dep}", cmake)
+
+        link_stage1 = cmake.split("function(keel_link_stage1", 1)[1].split(
+            "\n    endfunction()", 1)[0]
+        self.assertIn("${_keel_stage_source_membership_args}", link_stage1)
+
+        stage1_rewrite = cmake.split("set(_keel_stage1_test_rewrite COMMAND", 1)[1].split(
+            "--staged", 1)[0]
+        self.assertIn("${_keel_stage_source_membership_args}", stage1_rewrite)
+        stage2_rewrite = cmake.split("set(_keel_stage2_rewrite COMMAND", 1)[1].split(
+            "set(_keel_stage1_test_std_override", 1)[0]
+        self.assertIn("${_keel_stage_source_membership_args}", stage2_rewrite)
         for output, sources in (("_keel_stage1_test_exe", "_keel_stage1_test_source_deps"),
                                 ("_keel_scalar_stage2", "_keel_stage2_source_deps")):
             with self.subTest(output=output):
@@ -244,6 +267,8 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
                 self.assertIn("${depfile_keyword}", edge)
                 self.assertNotIn("${_keel_bootstrap_source_deps}", edge)
                 self.assertNotIn("${_keel_stage1_test_bundled_sources}", edge)
+                rewrite = "_keel_stage1_test_rewrite" if output == "_keel_stage1_test_exe" else "_keel_stage2_rewrite"
+                self.assertIn(f"${{{rewrite}}}", edge)
 
         self.assertIn('if(CMAKE_GENERATOR MATCHES "^Ninja")', cmake)
         self.assertIn("find_program(_keel_test_ninja_exe NAMES ninja)", cmake)

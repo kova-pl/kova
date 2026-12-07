@@ -54,6 +54,7 @@ def main():
     parser.add_argument("depfile", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--staged", type=Path)
+    parser.add_argument("--membership-hash")
     parser.add_argument("fixtures", type=Path, nargs="*")
     args = parser.parse_intermixed_args()
     rewrite_depfile(args.depfile, args.output, args.staged, args.fixtures)

@@ -922,7 +922,7 @@ function(keel_depfile_args depfile)
     endif()
 endfunction()
 
-function(keel_write_source_membership_stamp stamp)
+function(keel_source_membership_hash result)
     set(paths)
     foreach(path IN LISTS ARGN)
         if(NOT path MATCHES "\\.keel$")
@@ -935,13 +935,8 @@ function(keel_write_source_membership_stamp stamp)
     list(REMOVE_DUPLICATES paths)
     string(REPLACE ";" "\n" contents "${paths}")
     set(contents "${contents}\n")
-    set(previous "")
-    if(EXISTS "${stamp}")
-        file(READ "${stamp}" previous)
-    endif()
-    if(NOT previous STREQUAL contents)
-        file(WRITE "${stamp}" "${contents}")
-    endif()
+    string(SHA256 hash "${contents}")
+    set(${result} "${hash}" PARENT_SCOPE)
 endfunction()
 
 set(_keel_rewrite_depfile "${CMAKE_CURRENT_SOURCE_DIR}/cmake/rewrite_kova_depfile.py")
@@ -1121,7 +1116,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
                 set(compile_deps "${CMAKE_CURRENT_LIST_FILE}" "${_keel_rewrite_depfile}"
                     kova_rt_core "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs})
                 set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
-                    "${object}.d" "${object}")
+                    ${_keel_stage_source_membership_args} "${object}.d" "${object}")
                 if(STAGE1_STAGED_SOURCES)
                     list(APPEND rewrite --staged "${STAGE1_STAGED_SOURCES}" ${_keel_stage1_test_fixtures})
                 endif()
@@ -1254,19 +1249,20 @@ endif()
 file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
     "rt/*.keel" "rt/*.kova" "rt/*.bmeta" "rt/*.comptime")
 file(GLOB _kova_rt_subsystem_roots CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rt/*/c_abi_exports.keel")
-# Exact depfiles name only the current import closure. Track source additions
-# and removals separately so a higher-priority nested path invalidates the edge.
-set(_kova_rt_source_membership_stamp "${CMAKE_CURRENT_BINARY_DIR}/kova_rt_core.source-membership")
-keel_write_source_membership_stamp("${_kova_rt_source_membership_stamp}"
-    ${_kova_rt_sources} ${_keel_std_sources})
-set(_keel_stage_source_membership_stamp "${CMAKE_CURRENT_BINARY_DIR}/keelc_stage.source-membership")
-keel_write_source_membership_stamp("${_keel_stage_source_membership_stamp}"
-    ${_keel_stage1_sources} ${_keel_std_sources} ${_kova_rt_sources})
-set(_kova_rt_source_membership_dep)
-set(_keel_stage_source_membership_dep)
+# Exact depfiles name only the current import closure. Put a deterministic
+# source-membership hash in each edge's command line so additions and removals
+# invalidate it without relying on filesystem timestamp resolution.
+set(_kova_rt_source_membership_args)
+set(_keel_stage_source_membership_args)
 if(KOVA_USE_EXACT_DEPFILE)
-    set(_kova_rt_source_membership_dep "${_kova_rt_source_membership_stamp}")
-    set(_keel_stage_source_membership_dep "${_keel_stage_source_membership_stamp}")
+    keel_source_membership_hash(_kova_rt_source_membership_hash
+        ${_kova_rt_sources} ${_keel_std_sources})
+    set(_kova_rt_source_membership_args
+        --membership-hash "${_kova_rt_source_membership_hash}")
+    keel_source_membership_hash(_keel_stage_source_membership_hash
+        ${_keel_stage1_sources} ${_keel_std_sources} ${_kova_rt_sources})
+    set(_keel_stage_source_membership_args
+        --membership-hash "${_keel_stage_source_membership_hash}")
 endif()
 set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/rt")
 set(_kova_rt_target_args)
@@ -1359,14 +1355,18 @@ else()
         string(REGEX REPLACE "\\.keel$" "" piece_name "${piece_name}")
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
         set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}")
+        set(rewrite)
         if(KOVA_USE_EXACT_DEPFILE)
-            set(source_deps "${piece}" ${_kova_rt_source_membership_dep})
+            set(source_deps "${piece}" "${_keel_rewrite_depfile}")
+            set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
+                ${_kova_rt_source_membership_args} "${object}.d" "${object}")
         endif()
         keel_depfile_args("${object}.d")
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
             COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
                     --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
+            ${rewrite}
             DEPENDS "${_keel_stage1_exe}" ${source_deps}
             ${depfile_keyword}
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -1602,14 +1602,19 @@ set(_keel_stage1_test_source_deps ${_keel_bootstrap_source_deps} ${_keel_stage1_
 set(_keel_stage2_source_deps ${_keel_bootstrap_source_deps})
 set(_keel_stage1_test_rewrite)
 set(_keel_stage1_test_std_override)
+set(_keel_stage2_rewrite)
 if(KOVA_USE_EXACT_DEPFILE)
     set(_keel_self_hosted_compiler_deps "${_keel_public_exe}")
     # The original harness entry is among the fixture dependencies.
-    set(_keel_stage1_test_source_deps "${_keel_rewrite_depfile}" ${_keel_stage_source_membership_dep})
+    set(_keel_stage1_test_source_deps "${_keel_rewrite_depfile}")
     set(_keel_stage2_source_deps "${CMAKE_CURRENT_SOURCE_DIR}/stage1/keelc_s1.keel"
-        ${_keel_stage_source_membership_dep})
+        "${_keel_rewrite_depfile}")
+    set(_keel_stage2_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
+        ${_keel_stage_source_membership_args}
+        "${_keel_scalar_stage2}.d" "${_keel_scalar_stage2}")
     set(_keel_stage1_test_std_override "KOVA_STD_DIR=${_keel_stage1_test_sources}/std")
     set(_keel_stage1_test_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
+        ${_keel_stage_source_membership_args}
         "${_keel_stage1_test_exe}.d" "${_keel_stage1_test_exe}"
         --staged "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures})
 endif()
@@ -1626,7 +1631,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         COMPILE "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
             --self-link --opt=0
         DEPENDS ${_keel_self_hosted_compiler_deps} tests/stage_stage1_test_harness.py
-            ${_keel_stage1_test_fixtures} ${_keel_stage_source_membership_dep})
+            ${_keel_stage1_test_fixtures})
 else()
 keel_depfile_args("${_keel_stage1_test_exe}.d")
 add_custom_command(
@@ -1888,7 +1893,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
         COMPILE "${_keel_public_exe}" build stage1/keelc_s1.keel
             --self-link --opt=0
-        DEPENDS ${_keel_self_hosted_compiler_deps} ${_keel_stage_source_membership_dep})
+        DEPENDS ${_keel_self_hosted_compiler_deps})
 else()
 keel_depfile_args("${_keel_scalar_stage2}.d")
 add_custom_command(
@@ -1897,6 +1902,7 @@ add_custom_command(
     COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=2"
         "${_keel_public_exe}" build stage1/keelc_s1.keel
         -o "${_keel_scalar_stage2}" --self-link --opt=0 ${depfile_arg}
+    ${_keel_stage2_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_self_hosted_compiler_deps} kova_rt_core ${_keel_stage2_source_deps}
         "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
