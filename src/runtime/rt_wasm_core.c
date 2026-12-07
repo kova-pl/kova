@@ -7,10 +7,12 @@
 #endif
 
 #if defined(__wasm__)
-KEEL_WASM_ABI void* memcpy(void* dst, const void* src, size_t len) {
-    uint8_t* to = dst;
-    const uint8_t* from = src;
+static void copy_forward(uint8_t* to, const uint8_t* from, size_t len) {
     for (size_t i = 0; i < len; ++i) to[i] = from[i];
+}
+
+KEEL_WASM_ABI void* memcpy(void* dst, const void* src, size_t len) {
+    copy_forward(dst, src, len);
     return dst;
 }
 
@@ -18,7 +20,7 @@ KEEL_WASM_ABI void* memmove(void* dst, const void* src, size_t len) {
     uint8_t* to = dst;
     const uint8_t* from = src;
     if ((uintptr_t)to <= (uintptr_t)from) {
-        for (size_t i = 0; i < len; ++i) to[i] = from[i];
+        copy_forward(to, from, len);
     } else {
         while (len) {
             --len;
@@ -97,13 +99,10 @@ static void* wasm_take_pages(size_t pages) {
     while (*link && (*link)->pages < pages) link = &(*link)->next;
     if (*link) {
         wasm_page_span_t* span = *link;
-        if (span->pages == pages) {
-            *link = span->next;
-        } else {
-            span->pages -= pages;
-            return (uint8_t*)span + span->pages * WASM_PAGE_SIZE;
-        }
-        return span;
+        const size_t remaining = span->pages - pages;
+        if (remaining) span->pages = remaining;
+        else *link = span->next;
+        return (uint8_t*)span + remaining * WASM_PAGE_SIZE;
     }
     size_t first_page = __builtin_wasm_memory_grow(0, pages);
     if (first_page == SIZE_MAX) return NULL;

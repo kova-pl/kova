@@ -60,7 +60,7 @@ static void decode(uint64_t bits, uint64_t* mantissa, int* power) {
 }
 
 static char digit_at(const exact_decimal_t* decimal, int index) {
-    return index < decimal->count ? decimal->digits[index] : '0';
+    return index >= 0 && index < decimal->count ? decimal->digits[index] : '0';
 }
 
 KEEL_WASM_ABI const char* keel_json_decimal_point(void) { return "."; }
@@ -111,25 +111,21 @@ KEEL_WASM_ABI const char* keel_json_format_f64(double value, int64_t address) {
     while (decimal.count > 1 && decimal.digits[decimal.count - 1] == '0') --decimal.count;
 
     const int exponent = decimal.exponent;
-    if (exponent < -4 || exponent >= 17) {
-        *cursor++ = decimal.digits[0];
-        if (decimal.count > 1) *cursor++ = '.';
-        for (int i = 1; i < decimal.count; ++i) *cursor++ = decimal.digits[i];
+    const bool scientific = exponent < -4 || exponent >= 17;
+    const int whole_digits = scientific ? 1 : exponent + 1;
+    if (whole_digits <= 0) *cursor++ = '0';
+    for (int i = 0; i < whole_digits; ++i) *cursor++ = digit_at(&decimal, i);
+    if (whole_digits < decimal.count) {
+        *cursor++ = '.';
+        for (int i = whole_digits; i < decimal.count; ++i) *cursor++ = digit_at(&decimal, i);
+    }
+    if (scientific) {
         *cursor++ = 'e';
         *cursor++ = exponent < 0 ? '-' : '+';
         const int magnitude = exponent < 0 ? -exponent : exponent;
         if (magnitude >= 100) *cursor++ = (char)('0' + magnitude / 100);
         *cursor++ = (char)('0' + magnitude / 10 % 10);
         *cursor++ = (char)('0' + magnitude % 10);
-    } else if (exponent < 0) {
-        *cursor++ = '0';
-        *cursor++ = '.';
-        for (int i = -1; i > exponent; --i) *cursor++ = '0';
-        for (int i = 0; i < decimal.count; ++i) *cursor++ = decimal.digits[i];
-    } else {
-        for (int i = 0; i <= exponent; ++i) *cursor++ = digit_at(&decimal, i);
-        if (decimal.count > exponent + 1) *cursor++ = '.';
-        for (int i = exponent + 1; i < decimal.count; ++i) *cursor++ = decimal.digits[i];
     }
     *cursor = '\0';
     return out;
@@ -169,10 +165,11 @@ KEEL_WASM_ABI double keel_json_parse_f64(const char* text) {
 
     uint64_t bits = 0;
     const uint64_t infinity = UINT64_C(0x7ff0000000000000);
-    if (seen && offset + exponent > 308) {
+    const int64_t decimal_exponent = offset + exponent;
+    if (seen && decimal_exponent > 308) {
         bits = infinity;
-    } else if (seen && offset + exponent >= -324) {
-        input.exponent = (int)(offset + exponent);
+    } else if (seen && decimal_exponent >= -324) {
+        input.exponent = (int)decimal_exponent;
         uint64_t hi = infinity;
         /* Find the first value whose upper midpoint rounds the input down.
          * Adjacent ties round to the even significand. */
