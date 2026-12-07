@@ -15,6 +15,8 @@ import std.path.components.{PathView}
 import std.collections.{Vec, HashMap}
 import std.text.{split_vec, replace_all, contains, parse_i64}
 import std.internal.rt.{keel_buf_free}
+import compile_baseline.s1_bounded_emit_buf.{s1_emit_append_native, s1_emit_reuse_native}
+import opt.scratch_arena.{ScratchArena}
 
 pub struct LilTarget {
     pub kind: u32,
@@ -67,6 +69,7 @@ struct LilLowerer {
     globals: i64,
     functions: i64,
     metadata: i64,
+    emit_scratch: Vec[i64],
     sequence: Vec[i64],
     files: HashMap[String, i64],
     vtables: HashMap[String, String],
@@ -3118,13 +3121,14 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
     let locals = Vec[LilBinding].new()
     let loops = Vec[LilLoop].new()
     let cleanups = Vec[LilCleanup].new()
-    let out = buf_new()
-    let allocas = buf_new()
+    let out = s1_emit_reuse_native(m.emit_scratch.index_get(0), 65536)
+    let allocas = s1_emit_reuse_native(m.emit_scratch.index_get(1), 65536)
+    m.emit_scratch.index_set(0, out)
+    m.emit_scratch.index_set(1, allocas)
     defer state.destroy()
     defer locals.destroy()
     defer loops.destroy()
     defer cleanups.destroy()
-    defer { unsafe { keel_buf_free(out); keel_buf_free(allocas) } }
     let arrays = Vec[LilArraySlot].new()
     defer arrays.destroy()
     let scratch = Vec[String].new()
@@ -3184,8 +3188,8 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
     for slot in arrays {
         lil_line(m.functions, "  " + slot.ptr + " = alloca [" + i64_text(slot.size) + " x i8], align " + i64_text(slot.align))
     }
-    buf_push_str(m.functions, buf_as_str(allocas))
-    buf_push_str(m.functions, buf_as_str(out))
+    s1_emit_append_native(m.functions, allocas)
+    s1_emit_append_native(m.functions, out)
     lil_line(m.functions, "}\n")
     if f.export_name != "" { try lil_export(m, f) }
     if f.host_entry != "" {
@@ -3331,6 +3335,13 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     let globals = buf_new()
     let functions = buf_new()
     let metadata = buf_new()
+    let emit_scratch = Vec[i64].new()
+    emit_scratch.push(buf_new())
+    emit_scratch.push(buf_new())
+    defer {
+        for buffer in emit_scratch { unsafe { keel_buf_free(buffer) } }
+        emit_scratch.destroy()
+    }
     defer symbols.destroy()
     defer types.destroy()
     defer declarations.destroy()
@@ -3348,6 +3359,7 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     defer { unsafe { keel_buf_free(globals); keel_buf_free(functions); keel_buf_free(metadata) } }
     let m = LilLowerer { options: options, nodes: nodes, symbols: symbols, types: types,
         declarations: declarations, literals: literals, globals: globals, functions: functions, metadata: metadata,
+        emit_scratch: emit_scratch,
         sequence: sequence, files: files, field_alignments: field_alignments, source_files: source_files,
         vtables: vtables, context_ids: context_ids, stack_slots: stack_slots, memory_metadata: memory_metadata,
         shard: shard, shared: shared,
@@ -3365,7 +3377,12 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     }
     try lil_emit_module(m)
     if let Some(module) = parsed { try lil_type_metadata(m, module) }
-    return Ok(buf_as_str(m.globals) + "\n" + buf_as_str(m.functions) + "\n" + buf_as_str(m.metadata))
+    buf_push_byte(globals, 10)
+    s1_emit_append_native(globals, functions)
+    buf_push_byte(globals, 10)
+    s1_emit_append_native(globals, metadata)
+    let address = unsafe { keel_buf_take_text_value(globals) }
+    return Ok(unsafe { ptr_load[String](address, 0) })
 }
 
 // The adapter owns nodes and may reuse them across targets.
@@ -5170,14 +5187,19 @@ fn lil_prepare(backend: LilBackend, parsed: LkpModule, kir: String, options: Lil
     }, None)
 }
 
-fn lil_arguments(args: Vec[String], storage: Vec[Bytes]) -> Result[Bytes, String] {
+fn lil_arguments(args: Vec[String], storage: Vec[Bytes], mut scratch: ScratchArena) -> Result[Bytes, String] {
     let table = try lil_bytes(args.len() * sizeof[usize]())
     storage.push(table)
     let address = lil_bytes_addr(table)
     let mut i = 0
     for arg in args {
         if arg == "" { return Err("empty linker argument") }
-        let pointer = try lil_cstring(arg, storage, false)
+        let length = str_len(arg)
+        for offset in 0..length {
+            if str_at(arg, offset) == 0 { return Err("embedded NUL in LLVM bridge argument") }
+        }
+        let staged = scratch.append_c_string(arg) catch { return Err("cannot write LLVM bridge argument") }
+        let pointer = if let Some(address) = staged { address } else { try lil_cstring(arg, storage, false) }
         unsafe { ptr_store[usize](address, i, builtin.addr(pointer)) }
         i += 1
     }
@@ -5186,7 +5208,9 @@ fn lil_arguments(args: Vec[String], storage: Vec[Bytes]) -> Result[Bytes, String
 
 fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
     let out = try lil_cstring(output, storage, false)
-    let table = try lil_arguments(args, storage)
+    let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate linker argument storage") }
+    defer scratch.destroy()
+    let table = try lil_arguments(args, storage, scratch)
     let target = LilBridgeTarget { kind: cgu.target.kind, triple: try lil_cstring(cgu.target.triple, storage, false) }
     let options = LilBridgeLinkOptions { target: target, kind: kind, output: out,
         arguments: unsafe { ptr.from_addr[*mut usize](builtin.addr(table.as_mut_ptr())) },
@@ -5204,7 +5228,9 @@ fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: Vec[String], st
 
 fn lil_archive(cgu: LilCgu, output: String, args: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
     let out = try lil_cstring(output, storage, false)
-    let table = try lil_arguments(args, storage)
+    let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate archive argument storage") }
+    defer scratch.destroy()
+    let table = try lil_arguments(args, storage, scratch)
     let status = unsafe {
         keel_llvm_bridge_write_archive(out, ptr.from_addr[*mut usize](builtin.addr(table.as_mut_ptr())),
                                       builtin.lossy_to[usize](args.len()), cgu.error.as_mut_ptr())
