@@ -3294,6 +3294,7 @@ pub struct LkpCguOptions {
     pub keep_object: bool = false,
     pub stackless: bool = false,
     pub fingerprint: String = "",
+    pub balance_bodies: bool = false,
 }
 
 fn lkp_source_file_key(file: String) -> String {
@@ -3440,9 +3441,10 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         let name = f.signature.name
         if !f.is_extern {
             defined += 1
-            if name != "main" && f.source_file != "" { let _added = files.insert(lkp_source_file_key(f.source_file)) }
+            if !options.balance_bodies && name != "main" && f.source_file != "" {
+                let _added = files.insert(lkp_source_file_key(f.source_file))
+            }
         }
-        if name != "main" { signatures.push(lkp_signature_text(module, f)) }
         i += 1
     }
     let mut count = 1
@@ -3451,13 +3453,33 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         let requested = if max_cgus >= 2 { max_cgus } else if defined >= 128 { 16 } else if defined >= 16 { defined / 8 } else { 1 }
         if defined > 1 { count = if requested < defined { requested } else { defined } }
     }
+    let result = Vec[LkpShard].new()
     let affinity = files.len() >= 2
+    let mut weights = Vec[i64].new()
+    defer weights.destroy()
+    if options.balance_bodies {
+        for _ in 0..count { weights.push(0) }
+        for f in module.functions {
+            if f.signature.name == "main" { weights.index_set(0, byte_len(f.source)) }
+        }
+    }
     i = 0
     while i < module.functions.len() {
         let f = module.functions.index_get(i)
         let name = f.signature.name
+        if name != "main" || count > 1 { signatures.push(lkp_signature_text(module, f)) }
         if name == "main" { assigned.push(0) }
         else if f.is_extern { assigned.push(-1) }
+        else if options.balance_bodies {
+            // Source bytes approximate lowering and codegen cost. Source order
+            // and the lowest-index tie break are independent of the host.
+            let mut bucket = 0
+            for candidate in 1..count {
+                if weights.index_get(candidate) < weights.index_get(bucket) { bucket = candidate }
+            }
+            assigned.push(bucket)
+            weights.index_set(bucket, weights.index_get(bucket) + byte_len(f.source))
+        }
         else {
             let mut seed = name
             if f.source_file != "" {
@@ -3480,7 +3502,6 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         i += 1
     }
     let declarations = lkp_buffer_text(buffer)
-    let result = Vec[LkpShard].new()
     i = 0
     while i < count {
         let key_source = lkp_cgu_key_source(module, assigned, i, count, declarations)

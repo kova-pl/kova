@@ -3439,6 +3439,10 @@ fn lil_vtable_method_symbol(table: String, f: LilFunction) -> String {
 
 fn lil_private_method(m: LilLowerer, trait_name: String, index: i64) -> Result[String, String] {
     if !m.options.optimized || m.private_traits.get(trait_name).is_none() { return Ok("") }
+    // The vtable owner emits the private thunk. Other CGUs call through the table.
+    if let Some(shard) = m.shard {
+        if !shard.defines_vtables { return Ok("") }
+    }
     let table = m.trait_tables.get(trait_name) ?? { return Ok("") }
     if table < 0 { return Ok("") }
     let mut at = lil_arg(m, table, 3)
@@ -4986,9 +4990,15 @@ fn lil_cached_timings(mut backend: LilBackend, count: i64) {
     backend.timings.index_set(7, 1)
 }
 
-fn lil_has_suspension_contracts(parsed: LkpModule) -> bool {
+fn lil_needs_coro_module(parsed: LkpModule, legacy_spawn: bool, optimized: bool) -> bool {
     for function in parsed.functions {
-        if function.suspension == "may_suspend" { return true }
+        if function.suspension == "may_suspend" || (optimized && function.suspension == "no_suspend") ||
+           (legacy_spawn && function.signature.name == "keel_vthread_spawn_native") { return true }
+    }
+    if legacy_spawn {
+        for instruction in parsed.instructions {
+            if instruction.opcode == "SPAWN_CLOSURE" { return true }
+        }
     }
     return false
 }
@@ -5513,12 +5523,27 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
     return lil_bridge_link(cgu, kind, output, args, storage)
 }
 
-fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String) -> i64 {
-    if options.opt_level != 0 || options.keep_object != "" || options.split_dwarf_name != "" || kind == 4 ||
-       lis_coro_mode_enables_stackless(coro, options.opt_level, false) { return -1 }
+fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, target: LilTarget) -> i64 {
+    if options.keep_object != "" || options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
+       (target.kind != 1 && options.opt_level != 0) || coro == "stackless" { return -1 }
     let configured = unsafe { keel_env_get("KEEL_CGU_COUNT") }
-    let requested = parse_i64(configured) ?? { return 0 }
+    let requested = parse_i64(configured) ?? {
+        // O0 COFF executable lowering needs module-wide dead-code elimination
+        // before the linker resolves references to optional runtime features.
+        if kind == 1 && options.opt_level == 0 && contains(target.triple, "-windows-") { return -1 }
+        return 0
+    }
     return if requested <= 1 { -1 } else { requested }
+}
+
+fn lil_auto_cgus(parsed: LkpModule) -> i64 {
+    let mut definitions = 0
+    for function in parsed.functions {
+        if !function.is_extern { definitions += 1 }
+    }
+    if definitions >= 256 { return 8 }
+    if definitions >= 64 { return 4 }
+    return 1
 }
 
 fn lil_load_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
@@ -5645,7 +5670,7 @@ fn lil_link_shards(mut backend: LilBackend, cgu: LilCgu, kind: u32, output: Stri
         if manifest != "" { access.manifest_store(cache.root, manifest, keys) catch {} }
     }
     // Mach-O debug maps reference each input object after linking.
-    retain = cache.root == "" && unsafe { keel_rt_host_os() } == "macos" && kind != 0
+    retain = cache.root == "" && options.opt_level == 0 && unsafe { keel_rt_host_os() } == "macos" && kind != 0
     return lil_backend_status(0, "")
 }
 
@@ -5683,16 +5708,19 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
 
     let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
-    let requested = lil_requested_cgus(options, kind, coro)
-    let shardable = requested >= 0 && (kind != 2 || requested >= 2) && backend.hooks.transform.is_none()
-    let services: Option[LilCacheServices] = if shardable { context.get(LIL_CACHE_SERVICES) } else { None }
-    let cache = if let Some(access) = services { access.configure(options, cgu.target, kind) } else { LilCacheConfig {} }
+    let requested = lil_requested_cgus(options, kind, coro, cgu.target)
+    let shardable = requested >= 0 && backend.hooks.transform.is_none()
+    let services: Option[LilCacheServices] = if shardable && options.opt_level == 0 {
+        context.get(LIL_CACHE_SERVICES)
+    } else { None }
+    let mut cache = if let Some(access) = services { access.configure(options, cgu.target, kind) } else { LilCacheConfig {} }
+    if cache.fingerprint != "" && options.self_link { cache.fingerprint = cache.fingerprint + "\nself-link" }
     let dwarf = cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux"
     let mut manifest = ""
     if cache.root != "" && !options.require_materialization {
         if let Some(access) = services {
             manifest = access.manifest_key(cache.fingerprint, requested, options.retain_debug_object, kir)
-            let limit = if requested >= 2 { requested } else { 16 }
+            let limit = if requested >= 2 { requested } else if target_kind == 1 { 8 } else { 16 }
             if let Some(objects) = access.manifest_lookup(cache.root, manifest, limit, dwarf) {
                 defer objects.destroy()
                 if let Ok(_) = lil_link_objects(backend, cgu, kind, output, options, objects, storage) {
@@ -5710,9 +5738,13 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     }
     defer lkp_free_module(parsed)
     lil_tick(backend, 0, parse_start)
-    if shardable && !lil_has_suspension_contracts(parsed) {
-        let shards = lkp_partition_cgus(parsed, requested, LkpCguOptions {
-            shared_library: kind == 2, fingerprint: cache.fingerprint,
+    let count = if requested == 0 && target_kind == 1 { lil_auto_cgus(parsed) } else { requested }
+    let legacy_spawn = lis_coro_mode_enables_stackless(coro, options.opt_level, false)
+    if shardable && count != 1 && !lil_needs_coro_module(parsed, legacy_spawn, options.opt_level != 0) {
+        // Self-links can afford repartitioning after a body edit in exchange
+        // for balanced large functions. Other builds retain cache affinity.
+        let shards = lkp_partition_cgus(parsed, count, LkpCguOptions {
+            shared_library: kind == 2, fingerprint: cache.fingerprint, balance_bodies: options.self_link,
         })
         defer lkp_free_shards(shards)
         if shards.len() > 1 {
