@@ -802,6 +802,7 @@ def _cas_pin_entries(inventory: CasInventory) -> None:
     roots, blobs = _cas_references(inventory)
     protected_blobs = _cas_protected_blobs(inventory)
     owners = _cas_leaf_owners(inventory)
+    lease_owners = _cas_lease_owners(inventory)
     for entry in inventory.entries:
         entry.pinned = False
         entry.pin_reason = ""
@@ -819,7 +820,7 @@ def _cas_pin_entries(inventory: CasInventory) -> None:
             if len(actions) > 1:
                 entry.pinned = True
                 entry.pin_reason = "visible_ac_root"
-            elif name in protected_blobs or any(action in _cas_lease_owners(inventory) for action in actions):
+            elif name in protected_blobs or any(action in lease_owners for action in actions):
                 entry.pinned = True
                 entry.pin_reason = "active_worktree_lease"
         elif name in blobs:
