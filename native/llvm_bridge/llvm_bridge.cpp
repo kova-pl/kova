@@ -240,7 +240,11 @@ void initialize_targets() {
 }
 
 llvm::Triple host_triple() {
-    return llvm::Triple(llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple()));
+    llvm::Triple triple(llvm::Triple::normalize(llvm::sys::getDefaultTargetTriple()));
+#ifdef KOVA_MACOS_DEPLOYMENT_TARGET
+    triple.setOSName("macosx" KOVA_MACOS_DEPLOYMENT_TARGET);
+#endif
+    return triple;
 }
 
 Status resolve_target(const keel_llvm_bridge_target& target, llvm::Triple& triple, Error* error) {

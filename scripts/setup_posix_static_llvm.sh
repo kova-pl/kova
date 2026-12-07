@@ -224,7 +224,7 @@ if [[ "$OS_KIND" == "linux" ]]; then
     elif [[ -d "/usr/include/asm" ]]; then
         cp -rfL "/usr/include/asm" "$MUSL_DIR/include/"
     fi
-    DEP_LINK_FLAGS="-fuse-ld=lld --rtlib=compiler-rt -static"
+    DEP_LINK_FLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=none -static"
     DEP_CFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
     DEP_CXXFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
 else
@@ -391,6 +391,9 @@ cmake -S "$WORK/llvm-src/llvm" -B "$WORK/llvm-build" -G Ninja \
     -DBUILD_SHARED_LIBS=OFF \
     -DLLVM_BUILD_LLVM_DYLIB=OFF \
     -DLLVM_LINK_LLVM_DYLIB=OFF \
+    -DLLVM_BUILD_LLVM_C_DYLIB=OFF \
+    -DLLVM_TOOL_LTO_BUILD=OFF \
+    -DLLVM_TOOL_REMARKS_SHLIB_BUILD=OFF \
     -DLLVM_BUILD_TOOLS=OFF \
     -DLLVM_BUILD_UTILS=OFF \
     -DLLVM_INCLUDE_TOOLS=ON \
