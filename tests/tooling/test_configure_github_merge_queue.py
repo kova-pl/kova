@@ -137,7 +137,7 @@ class WorkflowContractTests(unittest.TestCase):
             "--prerelease",
             "--latest=false",
             "--generate-notes",
-            'dated-tag=nightly-%s',
+            "nightly-notes.md",
         ):
             self.assertIn(token, text)
         if data is not None:
