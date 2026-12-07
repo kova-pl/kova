@@ -10,6 +10,8 @@ import driver_fmt_lint
 import driver_doc
 import driver_c_bindgen
 import driver_lsp
+import dev_cache.feature_gate.{dev_cache_mode_name}
+import dev_cache.pipeline_bridge.{pipeline_parse_cli_plan}
 import runtime_abi
 import std.bytes.{Bytes}
 import std.collections.{Vec}
@@ -85,9 +87,22 @@ fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: Vec[DriverSave
     let sanitize = driver_option(plan, "--sanitize") ?? { "" }
     if sanitize != "" { try driver_env_set_compat(saved, "SANITIZE_MEM", "1") }
     let dev_mode = driver_option(plan, "--compiler-dev") ?? { "" }
-    if dev_mode != "" { try driver_env_set(saved, "KOVA_COMPILER_DEV", dev_mode) }
+    let env_dev_mode = driver_env_get("KOVA_COMPILER_DEV") ?? { "" }
     let dev_quota = driver_option(plan, "--dev-cache-max-bytes") ?? { "" }
-    if dev_quota != "" { try driver_env_set(saved, "KOVA_DEV_CACHE_MAX_BYTES", dev_quota) }
+    if dev_mode != "" || env_dev_mode != "" || dev_quota != "" {
+        let quota_text = if dev_quota != "" { dev_quota } else { driver_env_get("KOVA_DEV_CACHE_MAX_BYTES") ?? { "" } }
+        let quota = if quota_text == "" { 0 } else {
+            let Some(size) = driver_unsigned(quota_text) else { return Err("invalid dev cache byte quota") }
+            if size > 9223372036854775807 { return Err("invalid dev cache byte quota") }
+            builtin.bitcast[i64](size)
+        }
+        let cache_plan = try pipeline_parse_cli_plan(true, plan.command, "", false, dev_mode, env_dev_mode, quota, 0, false)
+        let effective_mode = dev_cache_mode_name(cache_plan.config.runtime_mode)
+        if effective_mode != env_dev_mode && (dev_mode != "" || env_dev_mode != "") {
+            try driver_env_set(saved, "KOVA_COMPILER_DEV", effective_mode)
+        }
+        if dev_quota != "" { try driver_env_set(saved, "KOVA_DEV_CACHE_MAX_BYTES", dev_quota) }
+    }
     if driver_has_option(plan, "--update-wire-ratchet") { try driver_env_set(saved, "KOVA_UPDATE_WIRE_RATCHET", "1") }
     if plan.command == "test" {
         if driver_has_option(plan, "--sim") { try driver_env_set_compat(saved, "SIM_ENABLED", "1") }
