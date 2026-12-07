@@ -559,6 +559,17 @@ static void test_keep_alive_idle_timeout(void) {
     close_peers(&peers);
 }
 
+static void test_request_progress_timeout(const char* prefix) {
+    peers_t peers = open_peers();
+    const int64_t wire = open_wire(&peers.server, 0);
+    keel_http_wire_timeouts(wire, 5 * second, 5 * second);
+    require(keel_tcp_send_str(peers.client, prefix) > 0, "write partial request");
+    expect_timeout(wire);
+    require(keel_http_wire_buffer_capacity(wire) == 0, "timed-out frame returned its buffer");
+    keel_http_wire_destroy(wire);
+    close_peers(&peers);
+}
+
 static int64_t open_shutdown(void) {
     const int64_t stop = keel_http_shutdown_open();
     require(stop > 0, "open shutdown controller");
@@ -889,6 +900,9 @@ int main(void) {
     test_timeout(false);
     test_timeout(true);
     test_keep_alive_idle_timeout();
+    test_request_progress_timeout("GET / HTTP/1.1\r\nHost: localhost");
+    test_request_progress_timeout("POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\na");
+    test_request_progress_timeout("POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n8\r\na");
     test_drain_deadline();
     test_managed_wait_readable_shutdown();
 

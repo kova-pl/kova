@@ -31,6 +31,9 @@
 #define HTTP_BUFFER_SIZE 16384
 #define HTTP_WIRE_LIMIT (HTTP_HEAD_LIMIT + HTTP_BODY_LIMIT)
 #define HTTP_CLOSE_NS 100000000
+#define HTTP_EXCHANGE_NS UINT64_C(15000000000)
+#define HTTP_RATE_GRACE_NS UINT64_C(200000000)
+#define HTTP_MIN_READ_BYTES_PER_SEC UINT64_C(4096)
 #define HTTP_TLS_RECORD_SIZE 16384
 #define HTTP_HEAD_INLINE 256
 #define HTTP_BUF_CACHE_PER_THREAD 4
@@ -236,10 +239,13 @@ keel_http_buf_pool_stats_t keel_http_buf_pool_stats(void) {
     return stats;
 }
 
-static uint64_t deadline_after(uint64_t ns) {
+static uint64_t deadline_from(uint64_t now, uint64_t ns) {
     if (!ns) return 0;
-    uint64_t now = keel_monotonic_now_ns();
     return ns > UINT64_MAX - now ? UINT64_MAX : now + ns;
+}
+
+static uint64_t deadline_after(uint64_t ns) {
+    return ns ? deadline_from(keel_monotonic_now_ns(), ns) : 0;
 }
 
 static uint64_t earlier_deadline(uint64_t first, uint64_t second) {
@@ -1011,8 +1017,32 @@ static int64_t fill(http_wire_t* wire, size_t limit, uint64_t deadline) {
     if (available > limit - used) available = limit - used;
     if (available < wanted) available = wanted;
     int64_t n = read_transport(wire, wire->data + wire->end, available, deadline);
-    if (n > 0) wire->end += (size_t)n;
+    if (n > 0) {
+        if (deadline && keel_monotonic_now_ns() >= deadline) return KEEL_HTTP_TIMED_OUT;
+        wire->end += (size_t)n;
+    }
     return n;
+}
+
+typedef struct {
+    uint64_t deadline;
+    uint64_t first_byte;
+} http_exchange_progress_t;
+
+/* Buffered bytes belong to the current frame until take() consumes it.
+ * Use their rate budget as a readiness deadline so even a silent peer
+ * cannot wait past the grace period without sufficient progress. */
+static int64_t fill_frame(http_wire_t* wire, size_t limit, uint64_t header_deadline,
+                          const http_exchange_progress_t* progress) {
+    uint64_t deadline = earlier_deadline(header_deadline, deadline_after(wire->idle_ns));
+    if (progress->deadline) {
+        uint64_t bytes = wire->end - wire->start;
+        uint64_t rate_ns = bytes * UINT64_C(1000000000) / HTTP_MIN_READ_BYTES_PER_SEC;
+        if (rate_ns < HTTP_RATE_GRACE_NS) rate_ns = HTTP_RATE_GRACE_NS;
+        deadline = earlier_deadline(deadline, progress->deadline);
+        deadline = earlier_deadline(deadline, deadline_from(progress->first_byte, rate_ns));
+    }
+    return fill(wire, limit, deadline);
 }
 
 static const char* frame_error(http_wire_t* wire, int64_t error) {
@@ -1041,8 +1071,11 @@ const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t respo
     if (max_bytes <= 0) return frame_error(wire, KEEL_HTTP_TOO_LARGE);
     size_t limit = max_bytes < HTTP_WIRE_LIMIT ? (size_t)max_bytes : HTTP_WIRE_LIMIT;
     size_t head_limit = limit < HTTP_HEAD_LIMIT ? limit : HTTP_HEAD_LIMIT;
-    uint64_t deadline = wire->received ? 0 : deadline_after(wire->header_ns);
-    uint64_t first_wait = earlier_deadline(deadline, deadline_after(wire->idle_ns));
+    uint64_t now = keel_monotonic_now_ns();
+    uint64_t deadline = wire->received ? 0 : deadline_from(now, wire->header_ns);
+    uint64_t first_wait = earlier_deadline(deadline, deadline_from(now, wire->idle_ns));
+    http_exchange_progress_t progress = {.deadline = response ? 0 : deadline_from(now, HTTP_EXCHANGE_NS)};
+    first_wait = earlier_deadline(first_wait, progress.deadline);
     if (wire->peer) {
         int status = prepare_managed_read(wire, first_wait);
         if (status <= 0) return status ? frame_error(wire, status) : "";
@@ -1055,14 +1088,15 @@ const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t respo
         }
         if (n < 0) return frame_error(wire, n);
     }
-    if (wire->received) deadline = deadline_after(wire->header_ns);
+    progress.first_byte = keel_monotonic_now_ns();
+    if (wire->received) deadline = deadline_from(progress.first_byte, wire->header_ns);
     http_head_t head = {0};
     for (;;) {
         size_t used = wire->end - wire->start;
         int status = scan_head(&head, wire->data + wire->start, used < head_limit ? used : head_limit, response);
         if (status < 0) return frame_error(wire, status);
         if (status > 0) break;
-        int64_t n = fill(wire, head_limit, deadline);
+        int64_t n = fill_frame(wire, head_limit, deadline, &progress);
         if (n <= 0) return frame_error(wire, n ? n : KEEL_HTTP_INCOMPLETE);
     }
 
@@ -1081,7 +1115,7 @@ const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t respo
                                      limit, HTTP_BODY_LIMIT, NULL);
             if (status < 0) return frame_error(wire, status);
             if (status > 0) return take(wire, chunk.pos);
-            int64_t n = fill(wire, limit, deadline_after(wire->idle_ns));
+            int64_t n = fill_frame(wire, limit, 0, &progress);
             if (n <= 0) return frame_error(wire, n ? n : KEEL_HTTP_INCOMPLETE);
         }
     }
@@ -1090,7 +1124,7 @@ const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t respo
         return frame_error(wire, KEEL_HTTP_TOO_LARGE);
     size_t total = head.end + head.length;
     while (wire->end - wire->start < total) {
-        int64_t n = fill(wire, limit, deadline_after(wire->idle_ns));
+        int64_t n = fill_frame(wire, limit, 0, &progress);
         if (n <= 0) return frame_error(wire, n ? n : KEEL_HTTP_INCOMPLETE);
     }
     if (memchr(wire->data + wire->start + head.end, '\0', head.length))

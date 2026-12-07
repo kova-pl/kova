@@ -54,8 +54,9 @@ typedef struct {
 
 keel_http_buf_pool_stats_t keel_http_buf_pool_stats(void);
 
-/* Durations in monotonic nanoseconds. Zero disables a timeout. Idle bounds
- * the wait for keep-alive traffic and body progress.
+/* Durations in monotonic nanoseconds. Zero disables the corresponding
+ * configurable timeout. Idle bounds the wait for keep-alive traffic and
+ * progress through the header and body.
  * The header budget starts with the initial read or the first byte of a later
  * request. It is never refreshed while reading that header. */
 void keel_http_wire_timeouts(int64_t handle, uint64_t header_ns, uint64_t idle_ns);
@@ -63,6 +64,8 @@ void keel_http_wire_timeouts(int64_t handle, uint64_t header_ns, uint64_t idle_n
 /* Reads one complete wire frame, including any chunk metadata, into the
  * current allocation context. Empty means clean EOF, NULL means error.
  * response is 0 for a request, 1 for a response, 2 for a HEAD response.
+ * Requests also have a 15 s receive budget and a 4096 B/s progress floor
+ * with a 200 ms grace period from the first bytes.
  * After a framing or I/O error discard the connection. */
 const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t response);
 const char* keel_http_wire_recv_tail(int64_t handle, int64_t max_bytes);
