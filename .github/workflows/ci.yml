@@ -105,7 +105,7 @@ jobs:
           echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
             | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 g++-12 \
+          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 g++-12 ccache \
             clang-23 libclang-rt-23-dev lld-23 llvm-23-dev liblld-23-dev libpolly-23-dev
           echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
 
@@ -139,7 +139,25 @@ jobs:
           esac
           native_inputs=$(printf '%s\n' "$toolchain" "$NATIVE_CONFIG_HASH" | git hash-object --stdin)
           printf 'native_inputs=%s\n' "$native_inputs" >> "$GITHUB_OUTPUT"
+          printf 'object_restore_prefix=kova-objects-v1-%s-%s-%s-\n' \
+            "$CACHE_OS" "$CACHE_ARCH" "$native_inputs" >> "$GITHUB_OUTPUT"
           printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
+
+      - &restore-objects
+        name: Restore the C/C++ object cache
+        uses: actions/cache@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-objects
+          key: ${{ steps.cache-keys.outputs.object_restore_prefix }}${{ github.workflow }}-${{ github.sha }}
+          restore-keys: ${{ steps.cache-keys.outputs.object_restore_prefix }}
+
+      - &configure-ccache
+        name: Configure ccache
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/kova-ci-objects
+        run: |
+          printf 'CCACHE_DIR=%s\nCCACHE_BASEDIR=%s\nCCACHE_MAXSIZE=512M\nCCACHE_COMPILERCHECK=content\n' \
+            "$CCACHE_DIR" "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
       - &cache-bridge
         name: Restore cached LLVM bridge
@@ -239,11 +257,16 @@ jobs:
             cache_args+=("-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER")
           fi
           cmake --preset linux-x64-release "${cache_args[@]}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC" \
             -DKEEL_NATIVE_SANITIZER_TESTS=ON \
             -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
             -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
           cmake --build --preset linux-x64-release
+
+      - &ccache-stats
+        name: Report ccache statistics
+        run: ccache --show-stats
 
       - &stage-bridge
         name: Stage LLVM bridge for caching
@@ -376,6 +399,7 @@ jobs:
         run: |
           cold_build=build/linux-x64-cold-seed
           cmake --preset linux-x64-release -B "$cold_build" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKEEL_PREBUILT_KEELC= -DKEEL_PREBUILT_STAGE1_COMPILER= \
             -DKEEL_PREBUILT_LLVM_BRIDGE= -DKEEL_BOOTSTRAP_FROM_SEED=ON \
             -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
@@ -404,7 +428,7 @@ jobs:
       - name: Install build tools and LLVM
         run: |
           test "$(uname -m)" = arm64
-          brew install cmake ninja llvm lld openssl@3
+          brew install cmake ninja llvm lld openssl@3 ccache
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           llvm_version=$("$(brew --prefix llvm)/bin/llvm-config" --version)
           echo "LLVM $llvm_version"
@@ -418,6 +442,8 @@ jobs:
           node-version: '24'
 
       - *cache-keys
+      - *restore-objects
+      - *configure-ccache
       - *cache-bridge
       - *cache-runtime
       - *cache-compiler
@@ -441,9 +467,11 @@ jobs:
           if [[ -n "$STAGE1_COMPILER" ]]; then
             cache_args+=("-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER")
           fi
-          cmake --preset macos-arm64-release "${cache_args[@]}" -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC"
+          cmake --preset macos-arm64-release "${cache_args[@]}" -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset macos-arm64-release
 
+      - *ccache-stats
       - *stage-bridge
       - *save-bridge
       - *stage-runtime
@@ -514,7 +542,20 @@ jobs:
             ${{ runner.temp }}/keel-vcpkg-installed
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+        with:
+          version: v0.16.0
+          disable_annotations: true
+
       - *cache-keys
+      - *restore-objects
+      - name: Configure sccache
+        env:
+          SCCACHE_DIR: ${{ runner.temp }}/kova-ci-objects
+        run: |
+          "SCCACHE_DIR=$env:SCCACHE_DIR" >> $env:GITHUB_ENV
+          "SCCACHE_CACHE_SIZE=512M" >> $env:GITHUB_ENV
       - *cache-bridge
       - *cache-runtime
       - *cache-compiler
@@ -542,6 +583,7 @@ jobs:
           # Prefer the vcpkg zstd config, which exports zstd::libzstd_static.
           cmake --preset windows-x64-release @cacheArgs `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
             "-DKEEL_PREBUILT_KEELC=$env:PREBUILT_KEELC" `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             "-DCMAKE_TOOLCHAIN_FILE=$env:KEEL_VCPKG_TOOLCHAIN" `
@@ -552,6 +594,9 @@ jobs:
             "-DLLD_DIR=$env:LLVM_ROOT/lib/cmake/lld" `
             -DKEEL_LLD_DRIVER_STATIC=OFF
           cmake --build --preset windows-x64-release
+
+      - name: Report sccache statistics
+        run: sccache --show-stats
 
       - *stage-bridge
       - *save-bridge

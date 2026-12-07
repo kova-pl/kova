@@ -13,6 +13,7 @@ WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 WINDOWS_LLVM_KEY = "windows-2022-x64-llvm-23.1.6-prebuilt-mt-v1"
 CACHE_DIR = "${{ runner.temp }}/kova-ci-cache"
 CAS_DIR = "${{ runner.temp }}/kova-ci-cas"
+OBJECT_DIR = "${{ runner.temp }}/kova-ci-objects"
 
 
 def load_workflow(path):
@@ -95,6 +96,31 @@ class WorkflowCacheTests(unittest.TestCase):
         sdk = next(step for step in steps if step.get("id") == "llvm-cache")
         self.assertEqual(sdk["uses"], "actions/cache/restore@v5")
         self.assertEqual(sdk["with"]["key"], WINDOWS_LLVM_KEY)
+
+    def test_native_object_caches_roll_across_revisions(self):
+        prefix = "${{ steps.cache-keys.outputs.object_restore_prefix }}"
+        for workflow, linux in (("ci", "linux-x64"), ("nightly", "linux")):
+            jobs = load_workflow(WORKFLOWS / f"{workflow}.yml")["jobs"]
+            for platform in (linux, "macos-arm64", "windows-x64"):
+                with self.subTest(workflow=workflow, platform=platform):
+                    steps = jobs[platform]["steps"]
+                    launcher = "sccache" if platform == "windows-x64" else "ccache"
+                    cache = next(s for s in steps if s.get("name") == "Restore the C/C++ object cache")
+                    config = next(s for s in steps if s.get("name") == f"Configure {launcher}")
+                    build = next(s for s in steps if s.get("name") == "Configure and build")
+                    keys = next(s for s in steps if s.get("id") == "cache-keys")
+                    self.assertIn('"$CACHE_OS" "$CACHE_ARCH" "$native_inputs"', keys["run"])
+                    self.assertEqual(cache["uses"], "actions/cache@v5")
+                    self.assertEqual(cache["with"]["path"], OBJECT_DIR)
+                    self.assertEqual(cache["with"]["restore-keys"], prefix)
+                    revision = "github.sha" if workflow == "ci" else "needs.plan.outputs.source-commit"
+                    self.assertEqual(cache["with"]["key"], prefix + "${{ github.workflow }}-"
+                                     + "${{ " + revision + " }}")
+                    self.assertEqual(config["env"][f"{launcher.upper()}_DIR"], OBJECT_DIR)
+                    self.assertLess(steps.index(cache), steps.index(config))
+                    self.assertLess(steps.index(config), steps.index(build))
+                    for lang in ("C", "CXX"):
+                        self.assertIn(f"-DCMAKE_{lang}_COMPILER_LAUNCHER={launcher}", build["run"])
 
     def test_ci_preserves_gates_and_wires_all_platforms(self):
         workflow = load_workflow(WORKFLOWS / "ci.yml")
