@@ -193,6 +193,21 @@ class RunnerTests(Fixture):
             report = json.loads(json_path.read_text())
             self.assertIn("assertion failed", report["summary"]["failures"][0]["stderr"])
 
+    def test_dev_cache_suite_runs_with_sibling_modules(self):
+        self.write("stage1/dev_cache/helper.keel", "package dev_cache\n")
+        compiler = self.write("build/kova", f"""#!{sys.executable}
+from pathlib import Path
+import sys
+entry = Path(sys.argv[2])
+assert entry.is_file()
+assert entry.with_name("helper.keel").read_text() == "package dev_cache\\n"
+""", executable=True)
+        suite = self.root / "tests/dev_cache/test_runner.keel"
+        [result] = discover.run_all(self.root, [suite], compiler, parallel=1)
+        self.assertTrue(result["passed"], result["stderr"])
+        self.assertEqual(result["suite"], "tests/dev_cache/test_runner.keel")
+        self.assertFalse(suite.with_name("helper.keel").exists())
+
     def test_parallelism_is_bounded_and_timeout_is_reported(self):
         compiler = self.fake_compiler(delay=0.2)
         start = discover.time.monotonic()

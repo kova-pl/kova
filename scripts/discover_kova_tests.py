@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 
@@ -113,9 +114,11 @@ def run_suite(
     compiler: Path,
     suite: Path,
     timeout: float | None,
+    *,
+    source: Path | None = None,
 ) -> dict:
     started = time.monotonic()
-    command = [str(compiler), "test", str(suite.relative_to(root))]
+    command = [str(compiler), "test", str(source or suite.relative_to(root))]
     try:
         result = subprocess.run(
             command,
@@ -204,9 +207,23 @@ def run_all(
 ) -> list[dict]:
     if not suites:
         return []
-    with ThreadPoolExecutor(max_workers=min(parallel, len(suites))) as executor:
+    with (
+        tempfile.TemporaryDirectory(prefix="kova-discovery-") as temporary,
+        ThreadPoolExecutor(max_workers=min(parallel, len(suites))) as executor,
+    ):
+        staged = {}
+        cache_suites = [suite for suite in suites if suite.parent == root / "tests/dev_cache"]
+        cache_modules = root / "stage1/dev_cache"
+        if cache_suites and cache_modules.is_dir():
+            # The dev-cache fixtures use sibling imports, as in their Python harnesses.
+            cache_sources = Path(temporary) / "dev_cache"
+            cache_sources.mkdir()
+            for module in cache_modules.glob("*.keel"):
+                shutil.copy2(module, cache_sources)
+            for suite in cache_suites:
+                staged[suite] = Path(shutil.copy2(suite, cache_sources))
         futures = [
-            executor.submit(run_suite, root, compiler, suite, timeout)
+            executor.submit(run_suite, root, compiler, suite, timeout, source=staged.get(suite))
             for suite in suites
         ]
         results = [future.result() for future in as_completed(futures)]
