@@ -1,0 +1,1077 @@
+//! Bounded offline incident bundle reader, quotas, validation, and envelopes.
+package stage1.diagnostics.incident_bundle
+
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
+
+import stage1.obs_runtime_contract.{
+    CaptureConsistency, CaptureScope, capture_consistency_name, capture_scope_name,
+    runtime_result_schema_v1,
+}
+import incident_bundle_schema
+import incident_bundle_codec
+
+struct ReaderQuotaCell {
+    work_used: i64,
+    copied_bytes: i64,
+    charged_attempts: i64,
+}
+
+// Validated offline bundle reader providing `obs_client`-compatible `kov.runtime-result.v1` envelopes.
+pub struct OfflineBundleReader {
+    limits: BundleReaderLimits,
+    status: BundleOpenStatus,
+    reject_code: String,
+    incident_id: String,
+    process_incarnation: String,
+    build_id: String,
+    code_epochs: Vec[String],
+    trigger_source: String,
+    trigger_fingerprint: u64,
+    clock_domain: String,
+    req_window_start_ns: i64,
+    req_window_end_ns: i64,
+    actual_window_start_ns: i64,
+    actual_window_end_ns: i64,
+    build_profile: String,
+    completeness: String,
+    manifest_missing_reasons: Vec[String],
+    dropped_events: i64,
+    dropped_intervals: i64,
+    redaction_applied: bool,
+    redacted_fields: i64,
+    projection_policy: String,
+    symbolization_available: bool,
+    symbolization_reason: String,
+    replay_readiness: ReplayReadiness,
+    replay_material_sufficient: bool,
+    entries: Vec[VerifiedComponentEntry],
+    payloads: Vec[PackedPayloadBlob],
+    findings: Vec[ValidationFinding],
+    quota: Vec[ReaderQuotaCell],
+}
+
+fn empty_rejected_reader(
+    limits: BundleReaderLimits,
+    issue_kind: ValidationIssueKind,
+    detail: String,
+    work_used: i64,
+) -> OfflineBundleReader {
+    let findings = Vec[ValidationFinding].create()
+    findings.push(ValidationFinding {
+        kind: issue_kind,
+        fatal_reject: true,
+        component_id: "",
+        detail: detail,
+    })
+    let quota = Vec[ReaderQuotaCell].with_capacity(1)
+    quota.push(ReaderQuotaCell { work_used: work_used, copied_bytes: 0, charged_attempts: 1 })
+    return OfflineBundleReader {
+        limits: limits,
+        status: BundleOpenStatus.Rejected,
+        reject_code: validation_issue_name(issue_kind),
+        incident_id: "",
+        process_incarnation: "",
+        build_id: "",
+        code_epochs: Vec[String].create(),
+        trigger_source: "",
+        trigger_fingerprint: 0,
+        clock_domain: "",
+        req_window_start_ns: 0,
+        req_window_end_ns: 0,
+        actual_window_start_ns: 0,
+        actual_window_end_ns: 0,
+        build_profile: "",
+        completeness: "unavailable",
+        manifest_missing_reasons: Vec[String].create(),
+        dropped_events: 0,
+        dropped_intervals: 0,
+        redaction_applied: false,
+        redacted_fields: 0,
+        projection_policy: "",
+        symbolization_available: false,
+        symbolization_reason: "bundle_rejected",
+        replay_readiness: ReplayReadiness.NotReplayable,
+        replay_material_sufficient: false,
+        entries: Vec[VerifiedComponentEntry].create(),
+        payloads: Vec[PackedPayloadBlob].create(),
+        findings: findings,
+        quota: quota,
+    }
+}
+
+pub fn open_incident_bundle(raw_json: String, limits: BundleReaderLimits) -> OfflineBundleReader {
+    let raw_len = byte_len(raw_json)
+    let mut work: i64 = 1
+
+    // 1. Pre-allocation length & tail truncation checks before full decode.
+    if raw_len <= 0 {
+        return empty_rejected_reader(
+            limits,
+            ValidationIssueKind.TruncatedInput,
+            "empty bundle input",
+            work,
+        )
+    }
+    if raw_len > limits.max_raw_bundle_bytes {
+        return empty_rejected_reader(
+            limits,
+            ValidationIssueKind.OversizedLength,
+            "raw bundle exceeds max_raw_bundle_bytes",
+            work,
+        )
+    }
+    work += (raw_len / 256) + 1
+    if work > limits.max_scan_work_units {
+        return empty_rejected_reader(
+            limits,
+            ValidationIssueKind.BudgetExhausted,
+            "decode scan budget exceeded",
+            work,
+        )
+    }
+
+    let decoded_res = decode_bundle_container(raw_json, limits)
+    let container = decoded_res catch err_kind {
+        return empty_rejected_reader(limits, err_kind, "bundle decode validation failed", work)
+    }
+
+    let m = container.manifest
+    let blobs = container.blobs
+    let findings = Vec[ValidationFinding].create()
+    let entries = Vec[VerifiedComponentEntry].create()
+
+    // 1b. Enforce manifest byte budget before indexing components.
+    let mut inline_blob_bytes: i64 = 0
+    let mut b_idx = 0
+    while b_idx < blobs.len() {
+        inline_blob_bytes += byte_len(blobs.index_get(b_idx).content)
+        b_idx += 1
+    }
+    let approx_manifest_bytes = if raw_len > inline_blob_bytes { raw_len - inline_blob_bytes } else { 0 }
+    if approx_manifest_bytes > limits.max_manifest_bytes {
+        let out = empty_rejected_reader(
+            limits,
+            ValidationIssueKind.OversizedLength,
+            "manifest section exceeds max_manifest_bytes",
+            work,
+        )
+        container.destroy()
+        findings.destroy()
+        entries.destroy()
+        return out
+    }
+
+    // 2. Schema & required feature negotiation.
+    if m.schema != INCIDENT_BUNDLE_SCHEMA_V1 {
+        let out = empty_rejected_reader(
+            limits,
+            ValidationIssueKind.UnsupportedSchema,
+            m.schema,
+            work,
+        )
+        container.destroy()
+        findings.destroy()
+        entries.destroy()
+        return out
+    }
+    let mut rf = 0
+    while rf < m.required_features.len() {
+        let feat = m.required_features.index_get(rf)
+        if !is_supported_required_feature(feat) {
+            let out = empty_rejected_reader(
+                limits,
+                ValidationIssueKind.UnknownRequiredFeature,
+                feat,
+                work,
+            )
+            container.destroy()
+            findings.destroy()
+            entries.destroy()
+            return out
+        }
+        rf += 1
+    }
+
+    // 3. Identity & time-window contract validation.
+    if byte_len(m.incident_id) == 0 || byte_len(m.process_incarnation) == 0 || byte_len(m.build_id) == 0 ||
+    m.code_epochs.len() == 0 {
+        let out = empty_rejected_reader(
+            limits,
+            ValidationIssueKind.MissingIdentityField,
+            "incident_id, process_incarnation, build_id, and code_epochs are mandatory",
+            work,
+        )
+        container.destroy()
+        findings.destroy()
+        entries.destroy()
+        return out
+    }
+    if m.req_window_start_ns < 0 || m.req_window_end_ns < m.req_window_start_ns ||
+    m.actual_window_start_ns < 0 || m.actual_window_end_ns < m.actual_window_start_ns ||
+    m.dropped_events < 0 || m.dropped_intervals < 0 || m.captured_bytes < 0 {
+        let out = empty_rejected_reader(
+            limits,
+            ValidationIssueKind.InvalidTimeWindow,
+            "negative or inverted window",
+            work,
+        )
+        container.destroy()
+        findings.destroy()
+        entries.destroy()
+        return out
+    }
+    if m.components.len() > limits.max_components {
+        let out = empty_rejected_reader(
+            limits,
+            ValidationIssueKind.ComponentLimitExceeded,
+            "component count exceeds max_components",
+            work,
+        )
+        container.destroy()
+        findings.destroy()
+        entries.destroy()
+        return out
+    }
+
+    // 4. Redaction vs replay readiness honesty check.
+    let mut effective_replay = m.replay_readiness
+    let mut effective_replay_sufficient = m.replay_material_sufficient
+    if m.redaction_applied && m.replay_material_sufficient {
+        effective_replay = ReplayReadiness.NotReplayable
+        effective_replay_sufficient = false
+        findings.push(ValidationFinding {
+            kind: ValidationIssueKind.ReplayRedactionConflict,
+            fatal_reject: false,
+            component_id: "",
+            detail: "redacted bundle cannot claim sufficient exact replay material; downgraded to not_replayable",
+        })
+    }
+
+    // 5. Per-component structural, path-escape, quota, overflow, build/epoch, and digest verification.
+    let seen_ids = Vec[String].create()
+    let mut total_payload_bytes: i64 = 0
+    let mut total_records: i64 = 0
+    let mut symbolization_ok = false
+    let mut symbolization_reason = "no_build_artifact_entry"
+    let mut any_untrusted = false
+
+    let mut i = 0
+    while i < m.components.len() {
+        work += 3
+        if work > limits.max_scan_work_units {
+            seen_ids.destroy()
+            container.destroy()
+            findings.destroy()
+            entries.destroy()
+            return empty_rejected_reader(
+                limits,
+                ValidationIssueKind.BudgetExhausted,
+                "component scan budget exceeded",
+                work,
+            )
+        }
+
+        let spec = m.components.index_get(i)
+        if byte_len(spec.component_id) == 0 || contains_str(seen_ids, spec.component_id) {
+            seen_ids.destroy()
+            container.destroy()
+            findings.destroy()
+            entries.destroy()
+            return empty_rejected_reader(
+                limits,
+                ValidationIssueKind.DuplicateComponentId,
+                spec.component_id,
+                work,
+            )
+        }
+        seen_ids.push(spec.component_id)
+
+        if !is_safe_logical_bundle_path(spec.logical_path) {
+            seen_ids.destroy()
+            container.destroy()
+            findings.destroy()
+            entries.destroy()
+            return empty_rejected_reader(
+                limits,
+                ValidationIssueKind.MaliciousLogicalPath,
+                spec.logical_path,
+                work,
+            )
+        }
+
+        if spec.declared_length < 0 || spec.declared_length > limits.max_component_bytes {
+            seen_ids.destroy()
+            container.destroy()
+            findings.destroy()
+            entries.destroy()
+            return empty_rejected_reader(
+                limits,
+                ValidationIssueKind.OversizedLength,
+                spec.component_id,
+                work,
+            )
+        }
+
+        let next_bytes = checked_add_count(
+            total_payload_bytes,
+            spec.declared_length,
+            limits.max_total_payload_bytes,
+        )
+        if next_bytes == None {
+            seen_ids.destroy()
+            container.destroy()
+            findings.destroy()
+            entries.destroy()
+            return empty_rejected_reader(
+                limits,
+                ValidationIssueKind.OversizedLength,
+                "total payload budget exceeded",
+                work,
+            )
+        }
+        total_payload_bytes = next_bytes ?? 0
+
+        let next_records = checked_add_count(
+            total_records,
+            spec.record_count,
+            MAX_SAFE_RECORD_COUNT,
+        )
+        if next_records == None {
+            seen_ids.destroy()
+            container.destroy()
+            findings.destroy()
+            entries.destroy()
+            return empty_rejected_reader(
+                limits,
+                ValidationIssueKind.CountOverflow,
+                spec.component_id,
+                work,
+            )
+        }
+        total_records = next_records ?? 0
+
+        if !check_ref_chain_depth(m.components, i, 1, limits.max_reference_depth) {
+            seen_ids.destroy()
+            container.destroy()
+            findings.destroy()
+            entries.destroy()
+            return empty_rejected_reader(
+                limits,
+                ValidationIssueKind.ReferenceDepthExceeded,
+                spec.component_id,
+                work,
+            )
+        }
+
+        let mut comp_trusted = true
+        let mut untrusted_reason = ""
+        let mut effective_basis = spec.claim_basis
+        let mut payload_idx = -1
+
+        // Enforce Diagnosis vs Observed Evidence boundary: model/diagnosis may NEVER claim `observed`.
+        if spec.kind == ComponentKind.Diagnosis && spec.claim_basis == ClaimBasis.Observed {
+            effective_basis = ClaimBasis.ModelHypothesis
+            comp_trusted = false
+            untrusted_reason = "claim_basis_violation"
+            any_untrusted = true
+            findings.push(ValidationFinding {
+                kind: ValidationIssueKind.ClaimBasisViolation,
+                fatal_reject: false,
+                component_id: spec.component_id,
+                detail: "diagnosis component attempted to upgrade claim_basis to observed",
+            })
+        }
+
+        // Verify build_id and code_epoch match manifest identity (never substitute latest symbols!).
+        let epoch_valid = byte_len(spec.code_epoch) > 0 && contains_str(
+            m.code_epochs,
+            spec.code_epoch,
+        )
+        if spec.build_id != m.build_id || !epoch_valid {
+            comp_trusted = false
+            any_untrusted = true
+            if spec.storage_mode == StorageMode.ExternalRef {
+                untrusted_reason = "external_ref_mismatch"
+                findings.push(ValidationFinding {
+                    kind: ValidationIssueKind.ExternalRefMismatch,
+                    fatal_reject: false,
+                    component_id: spec.component_id,
+                    detail: "external reference build_id or code_epoch mismatches incident manifest",
+                })
+            } else {
+                untrusted_reason = "build_or_epoch_mismatch"
+                findings.push(ValidationFinding {
+                    kind: ValidationIssueKind.BuildOrEpochMismatch,
+                    fatal_reject: false,
+                    component_id: spec.component_id,
+                    detail: "component build_id or code_epoch mismatches incident manifest",
+                })
+            }
+            if spec.kind == ComponentKind.BuildArtifact {
+                symbolization_ok = false
+                symbolization_reason = "symbol_unavailable_build_or_epoch_mismatch"
+            }
+        } else if spec.storage_mode == StorageMode.Missing {
+            comp_trusted = false
+            any_untrusted = true
+            untrusted_reason = if byte_len(spec.missing_reason) > 0 { spec.missing_reason } else { "component_missing" }
+            findings.push(ValidationFinding {
+                kind: ValidationIssueKind.ComponentMissing,
+                fatal_reject: spec.required,
+                component_id: spec.component_id,
+                detail: untrusted_reason,
+            })
+            if spec.required {
+                seen_ids.destroy()
+                container.destroy()
+                findings.destroy()
+                entries.destroy()
+                return empty_rejected_reader(
+                    limits,
+                    ValidationIssueKind.ComponentMissing,
+                    spec.component_id,
+                    work,
+                )
+            }
+            if spec.kind == ComponentKind.BuildArtifact {
+                symbolization_ok = false
+                symbolization_reason = "symbol_unavailable_missing_artifact"
+            }
+        } else if spec.storage_mode == StorageMode.ExternalRef {
+            if !spec.external_available || byte_len(spec.sha256_digest) != 64 {
+                comp_trusted = false
+                any_untrusted = true
+                untrusted_reason = "external_artifact_unavailable"
+                findings.push(ValidationFinding {
+                    kind: ValidationIssueKind.ComponentMissing,
+                    fatal_reject: false,
+                    component_id: spec.component_id,
+                    detail: "external artifact reference unavailable or missing digest; symbolization disabled",
+                })
+                if spec.kind == ComponentKind.BuildArtifact {
+                    symbolization_ok = false
+                    symbolization_reason = "symbol_unavailable_external_missing"
+                }
+            } else if spec.kind == ComponentKind.BuildArtifact && comp_trusted {
+                symbolization_ok = true
+                symbolization_reason = "verified_external_artifact_digest"
+            }
+        } else {
+            // InlinePacked: verify blob exists, byte length matches declared_length, and SHA-256 matches!
+            payload_idx = find_blob_index(blobs, spec.component_id)
+            if payload_idx < 0 {
+                comp_trusted = false
+                any_untrusted = true
+                untrusted_reason = "packed_blob_missing"
+                findings.push(ValidationFinding {
+                    kind: ValidationIssueKind.ComponentMissing,
+                    fatal_reject: spec.required,
+                    component_id: spec.component_id,
+                    detail: "declared inline_packed component missing from blobs array",
+                })
+                if spec.required {
+                    seen_ids.destroy()
+                    container.destroy()
+                    findings.destroy()
+                    entries.destroy()
+                    return empty_rejected_reader(
+                        limits,
+                        ValidationIssueKind.ComponentMissing,
+                        spec.component_id,
+                        work,
+                    )
+                }
+            } else {
+                let blob = blobs.index_get(payload_idx)
+                let actual_len = byte_len(blob.content)
+                work += (actual_len / 512) + 1
+                if actual_len != spec.declared_length {
+                    comp_trusted = false
+                    any_untrusted = true
+                    untrusted_reason = "length_mismatch"
+                    findings.push(ValidationFinding {
+                        kind: ValidationIssueKind.LengthMismatch,
+                        fatal_reject: spec.required,
+                        component_id: spec.component_id,
+                        detail: "packed blob byte length differs from declared_length",
+                    })
+                    if spec.required {
+                        seen_ids.destroy()
+                        container.destroy()
+                        findings.destroy()
+                        entries.destroy()
+                        return empty_rejected_reader(
+                            limits,
+                            ValidationIssueKind.LengthMismatch,
+                            spec.component_id,
+                            work,
+                        )
+                    }
+                } else {
+                    let digest = sha256_hex(blob.content)
+                    if digest != spec.sha256_digest {
+                        comp_trusted = false
+                        any_untrusted = true
+                        untrusted_reason = "digest_mismatch"
+                        findings.push(ValidationFinding {
+                            kind: ValidationIssueKind.DigestMismatch,
+                            fatal_reject: spec.required,
+                            component_id: spec.component_id,
+                            detail: "packed blob SHA-256 digest mismatch",
+                        })
+                        if spec.required {
+                            seen_ids.destroy()
+                            container.destroy()
+                            findings.destroy()
+                            entries.destroy()
+                            return empty_rejected_reader(
+                                limits,
+                                ValidationIssueKind.DigestMismatch,
+                                spec.component_id,
+                                work,
+                            )
+                        }
+                    } else if spec.kind == ComponentKind.BuildArtifact && comp_trusted {
+                        symbolization_ok = true
+                        symbolization_reason = "verified_inline_artifact"
+                    }
+                }
+            }
+        }
+
+        entries.push(VerifiedComponentEntry {
+            component_id: spec.component_id,
+            kind: spec.kind,
+            logical_path: spec.logical_path,
+            storage_mode: spec.storage_mode,
+            trusted: comp_trusted,
+            untrusted_reason: untrusted_reason,
+            byte_length: spec.declared_length,
+            sha256_digest: spec.sha256_digest,
+            record_count: spec.record_count,
+            claim_basis: effective_basis,
+            payload_index: if comp_trusted { payload_idx } else { -1 },
+        })
+        i += 1
+    }
+    seen_ids.destroy()
+
+    // Copy owned strings/lists needed by reader before destroying temporary manifest spec lists.
+    let epochs_copy = Vec[String].with_capacity(m.code_epochs.len())
+    let mut ec = 0
+    while ec < m.code_epochs.len() {
+        epochs_copy.push(m.code_epochs.index_get(ec))
+        ec += 1
+    }
+    let missing_copy = Vec[String].with_capacity(m.missing_reasons.len())
+    let mut mc = 0
+    while mc < m.missing_reasons.len() {
+        missing_copy.push(m.missing_reasons.index_get(mc))
+        mc += 1
+    }
+
+    let is_partial = any_untrusted ||
+    m.completeness != "complete" ||
+    m.missing_reasons.len() > 0 ||
+    m.dropped_events > 0 ||
+    m.dropped_intervals > 0 ||
+    m.actual_window_start_ns > m.req_window_start_ns
+
+    let open_status = if is_partial { BundleOpenStatus.Partial } else { BundleOpenStatus.Ok }
+    if any_untrusted {
+        effective_replay_sufficient = false
+        if effective_replay == ReplayReadiness.ReplayCandidate {
+            effective_replay = ReplayReadiness.PartialModel
+        }
+    }
+
+    let quota = Vec[ReaderQuotaCell].with_capacity(1)
+    quota.push(ReaderQuotaCell {
+        work_used: work,
+        copied_bytes: total_payload_bytes,
+        charged_attempts: 1,
+    })
+
+    let reader = OfflineBundleReader {
+        limits: limits,
+        status: open_status,
+        reject_code: "",
+        incident_id: m.incident_id,
+        process_incarnation: m.process_incarnation,
+        build_id: m.build_id,
+        code_epochs: epochs_copy,
+        trigger_source: m.trigger_source,
+        trigger_fingerprint: m.trigger_fingerprint,
+        clock_domain: m.clock_domain,
+        req_window_start_ns: m.req_window_start_ns,
+        req_window_end_ns: m.req_window_end_ns,
+        actual_window_start_ns: m.actual_window_start_ns,
+        actual_window_end_ns: m.actual_window_end_ns,
+        build_profile: m.build_profile,
+        completeness: m.completeness,
+        manifest_missing_reasons: missing_copy,
+        dropped_events: m.dropped_events,
+        dropped_intervals: m.dropped_intervals,
+        redaction_applied: m.redaction_applied,
+        redacted_fields: m.redacted_fields,
+        projection_policy: m.projection_policy,
+        symbolization_available: symbolization_ok,
+        symbolization_reason: symbolization_reason,
+        replay_readiness: effective_replay,
+        replay_material_sufficient: effective_replay_sufficient,
+        entries: entries,
+        payloads: blobs,
+        findings: findings,
+        quota: quota,
+    }
+    m.destroy()
+    return reader
+}
+
+impl OfflineBundleReader {
+    pub fn destroy(self) -> void {
+        let OfflineBundleReader {
+            code_epochs, manifest_missing_reasons, entries, payloads, findings, quota,
+            ..
+        } = move self
+        code_epochs.destroy()
+        manifest_missing_reasons.destroy()
+        entries.destroy()
+        payloads.destroy()
+        findings.destroy()
+        quota.destroy()
+    }
+
+    pub fn open_status(self) -> BundleOpenStatus {
+        return self.status
+    }
+
+    pub fn reject_reason_code(self) -> String {
+        return self.reject_code
+    }
+
+    pub fn is_symbolization_available(self) -> bool {
+        return self.symbolization_available
+    }
+
+    pub fn is_replay_material_sufficient(self) -> bool {
+        return self.replay_material_sufficient
+    }
+
+    pub fn replay_state(self) -> ReplayReadiness {
+        return self.replay_readiness
+    }
+
+    pub fn finding_count(self) -> i64 {
+        return self.findings.len()
+    }
+
+    pub fn finding_at(self, index: i64) -> ValidationFinding {
+        return self.findings.index_get(index)
+    }
+
+    pub fn validation_report(self) -> BundleValidationReport {
+        let mut trusted = 0
+        let mut untrusted = 0
+        let mut obs_records: i64 = 0
+        let mut diag_records: i64 = 0
+        let mut i = 0
+        while i < self.entries.len() {
+            let e = self.entries.index_get(i)
+            if e.trusted {
+                trusted += 1
+                if e.kind == ComponentKind.Diagnosis {
+                    diag_records += e.record_count
+                } else if e.kind == ComponentKind.EventsChunk || e.kind == ComponentKind.Snapshot {
+                    obs_records += e.record_count
+                }
+            } else {
+                untrusted += 1
+            }
+            i += 1
+        }
+
+        let copy_findings = Vec[ValidationFinding].with_capacity(self.findings.len())
+        let mut f = 0
+        while f < self.findings.len() {
+            copy_findings.push(self.findings.index_get(f))
+            f += 1
+        }
+        let q = self.quota.index_get(0)
+        return BundleValidationReport {
+            status: self.status,
+            reject_code: self.reject_code,
+            symbolization_available: self.symbolization_available,
+            symbolization_reason: self.symbolization_reason,
+            replay_readiness: self.replay_readiness,
+            replay_material_sufficient: self.replay_material_sufficient,
+            trusted_count: trusted,
+            untrusted_or_missing_count: untrusted,
+            observed_evidence_records: obs_records,
+            diagnosis_records: diag_records,
+            work_units_charged: q.work_used,
+            bytes_indexed: q.copied_bytes,
+            findings: copy_findings,
+        }
+    }
+
+    // Retrieve verified raw payload for a trusted inline component; never returns untrusted/corrupt bytes
+    // and never fabricates default zero-valued payloads for missing components.
+    pub fn read_trusted_component_payload(self, component_id: String) -> Option[String] {
+        if self.status == BundleOpenStatus.Rejected {
+            return None
+        }
+        let mut i = 0
+        while i < self.entries.len() {
+            let e = self.entries.index_get(i)
+            if e.component_id == component_id {
+                if !e.trusted || e.payload_index < 0 {
+                    return None
+                }
+                let mut q = self.quota.index_get(0)
+                if q.work_used + 1 > self.limits.max_scan_work_units {
+                    return None
+                }
+                let text = self.payloads.index_get(e.payload_index).content
+                q.work_used += 1
+                q.charged_attempts += 1
+                let mut qvec = self.quota
+                qvec.index_set(0, q)
+                return Some(text)
+            }
+            i += 1
+        }
+        return None
+    }
+
+    // Produce `kov.runtime-result.v1` envelope for `obs_client` offline summary integration.
+    pub fn query_offline_summary_envelope(self) -> String {
+        let mut q = self.quota.index_get(0)
+        q.work_used += 2
+        q.charged_attempts += 1
+        let mut qvec = self.quota
+        qvec.index_set(0, q)
+
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("schema", runtime_result_schema_v1())
+        b.field_str("status", bundle_open_status_name(self.status))
+
+        b.begin_field_object("subject")
+        b.field_str("instance", self.process_incarnation)
+        b.field_str("entity", self.incident_id)
+        b.field_i64("generation", 1)
+        b.end_object()
+
+        b.field_str("build", self.build_id)
+
+        b.begin_field_object("capture")
+        b.field_str("clock_domain", self.clock_domain)
+        b.field_i64("req_start_ns", self.req_window_start_ns)
+        b.field_i64("req_end_ns", self.req_window_end_ns)
+        b.field_i64("actual_start_ns", self.actual_window_start_ns)
+        b.field_i64("actual_end_ns", self.actual_window_end_ns)
+        b.field_str("scope", "offline_bundle")
+        b.field_str("consistency", "bounded_snapshot")
+        b.end_object()
+
+        b.begin_field_object("coverage")
+        b.begin_field_array("missing")
+        let mut m = 0
+        while m < self.manifest_missing_reasons.len() {
+            b.elem_str(self.manifest_missing_reasons.index_get(m))
+            m += 1
+        }
+        let mut e_idx = 0
+        while e_idx < self.entries.len() {
+            let ent = self.entries.index_get(e_idx)
+            if !ent.trusted {
+                b.elem_str(ent.component_id + ":" + ent.untrusted_reason)
+            }
+            e_idx += 1
+        }
+        b.end_array()
+        b.field_i64("dropped_events", self.dropped_events)
+        b.field_i64("dropped_intervals", self.dropped_intervals)
+        b.field_str("truncation", "none")
+        b.end_object()
+
+        b.begin_field_object("data")
+        if self.status == BundleOpenStatus.Rejected {
+            b.field_str("reject_code", self.reject_code)
+        } else {
+            b.field_str("trigger_source", self.trigger_source)
+            b.field_i64("trigger_fingerprint", self.trigger_fingerprint as i64)
+            b.field_bool("symbolization_available", self.symbolization_available)
+            b.field_str("symbolization_reason", self.symbolization_reason)
+            b.field_bool("redaction_applied", self.redaction_applied)
+            b.field_str("replay_readiness", replay_readiness_name(self.replay_readiness))
+            b.field_bool("replay_material_sufficient", self.replay_material_sufficient)
+
+            b.begin_field_array("trusted_observed_components")
+            let mut ti = 0
+            while ti < self.entries.len() {
+                let ent = self.entries.index_get(ti)
+                if ent.trusted && ent.kind != ComponentKind.Diagnosis {
+                    b.elem_str(ent.component_id)
+                }
+                ti += 1
+            }
+            b.end_array()
+
+            b.begin_field_array("separated_diagnosis_components")
+            let mut di = 0
+            while di < self.entries.len() {
+                let ent = self.entries.index_get(di)
+                if ent.trusted && ent.kind == ComponentKind.Diagnosis {
+                    b.elem_str(ent.component_id)
+                }
+                di += 1
+            }
+            b.end_array()
+
+            b.begin_field_array("untrusted_or_missing_components")
+            let mut ui = 0
+            while ui < self.entries.len() {
+                let ent = self.entries.index_get(ui)
+                if !ent.trusted {
+                    b.begin_object()
+                    b.field_str("component_id", ent.component_id)
+                    b.field_str("reason", ent.untrusted_reason)
+                    b.end_object()
+                }
+                ui += 1
+            }
+            b.end_array()
+        }
+        b.end_object()
+
+        b.begin_field_object("next")
+        b.field_str("cursor", "")
+        b.begin_field_array("available_queries")
+        if self.status != BundleOpenStatus.Rejected {
+            b.elem_str("evidence_index")
+            b.elem_str("diagnoses")
+        }
+        b.end_array()
+        b.end_object()
+
+        b.begin_field_object("cost")
+        b.field_i64("work_units", q.work_used)
+        b.field_i64("copied_bytes", q.copied_bytes)
+        b.field_i64("charged_attempts", q.charged_attempts)
+        b.end_object()
+
+        b.end_object()
+        return b.finish()
+    }
+
+    // Paginated offline evidence index strictly restricted to trusted observed components
+    // (never mixes Diagnosis items into observed evidence, and respects max_output_bytes).
+    pub fn query_observed_evidence_index(
+        self,
+        start_offset: i64,
+        max_items: i64,
+        max_page_bytes: i64,
+    ) -> String {
+        let mut q = self.quota.index_get(0)
+        if q.work_used + 2 > self.limits.max_scan_work_units {
+            let mut err_b = JsonBuilder.create()
+            defer err_b.close()
+            err_b.begin_object()
+            err_b.field_str("schema", runtime_result_schema_v1())
+            err_b.field_str("status", "denied")
+            err_b.field_str("reason", "work_budget_exhausted")
+            err_b.end_object()
+            return err_b.finish()
+        }
+
+        let effective_byte_cap = if max_page_bytes > 0 && max_page_bytes < self.limits.max_output_bytes {
+            max_page_bytes
+        } else {
+            self.limits.max_output_bytes
+        }
+        let item_cap = if max_items > 0 { max_items } else { 1 }
+        let start = if start_offset > 0 { start_offset } else { 0 }
+
+        let mut emitted = 0
+        let mut matched_idx = 0
+        let mut est_bytes = 128
+        let mut truncated = false
+        let mut next_offset = -1
+
+        let selected = Vec[VerifiedComponentEntry].create()
+        defer selected.destroy()
+
+        let mut i = 0
+        while i < self.entries.len() {
+            let ent = self.entries.index_get(i)
+            let is_observed_raw = ent.trusted && (
+                ent.kind == ComponentKind.EventsChunk ||
+                ent.kind == ComponentKind.Snapshot ||
+                ent.kind == ComponentKind.CapturePlan
+            )
+            if is_observed_raw {
+                if matched_idx >= start {
+                    let row_est = 96 + byte_len(ent.component_id) + byte_len(ent.logical_path)
+                    if emitted >= item_cap || (emitted > 0 && est_bytes + row_est > effective_byte_cap) {
+                        truncated = true
+                        next_offset = matched_idx
+                        break
+                    }
+                    selected.push(ent)
+                    emitted += 1
+                    est_bytes += row_est
+                }
+                matched_idx += 1
+            }
+            i += 1
+        }
+
+        q.work_used += 2 + emitted
+        q.charged_attempts += 1
+        let mut qvec = self.quota
+        qvec.index_set(0, q)
+
+        let mut env_status = bundle_open_status_name(self.status)
+        if env_status == "ok" && truncated {
+            env_status = "partial"
+        }
+
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("schema", runtime_result_schema_v1())
+        b.field_str("status", env_status)
+        b.field_str("build", self.build_id)
+
+        b.begin_field_object("coverage")
+        b.field_str("truncation", if truncated { "result_budget" } else { "none" })
+        b.field_i64("dropped_events", self.dropped_events)
+        b.end_object()
+
+        b.begin_field_object("data")
+        b.begin_field_array("observed_evidence")
+        let mut si = 0
+        while si < selected.len() {
+            let item = selected.index_get(si)
+            b.begin_object()
+            b.field_str("component_id", item.component_id)
+            b.field_str("kind", component_kind_name(item.kind))
+            b.field_str("logical_path", item.logical_path)
+            b.field_str("claim_basis", claim_basis_name(item.claim_basis))
+            b.field_i64("byte_length", item.byte_length)
+            b.field_i64("record_count", item.record_count)
+            b.field_str("sha256_digest", item.sha256_digest)
+            b.end_object()
+            si += 1
+        }
+        b.end_array()
+        b.end_object()
+
+        b.begin_field_object("next")
+        if truncated && next_offset >= 0 {
+            b.field_i64("cursor_offset", next_offset)
+        } else {
+            b.field_null("cursor_offset")
+        }
+        b.end_object()
+
+        b.begin_field_object("cost")
+        b.field_i64("work_units", q.work_used)
+        b.field_i64("copied_bytes", q.copied_bytes)
+        b.field_i64("charged_attempts", q.charged_attempts)
+        b.end_object()
+
+        b.end_object()
+        return b.finish()
+    }
+
+    // Separate query path for derived / model-hypothesis diagnoses (never promoted to observed facts).
+    pub fn query_diagnoses_envelope(self, start_offset: i64, max_items: i64) -> String {
+        let mut q = self.quota.index_get(0)
+        if q.work_used + 2 > self.limits.max_scan_work_units {
+            let mut err_b = JsonBuilder.create()
+            defer err_b.close()
+            err_b.begin_object()
+            err_b.field_str("schema", runtime_result_schema_v1())
+            err_b.field_str("status", "denied")
+            err_b.field_str("reason", "work_budget_exhausted")
+            err_b.end_object()
+            return err_b.finish()
+        }
+        let item_cap = if max_items > 0 { max_items } else { 1 }
+        let start = if start_offset > 0 { start_offset } else { 0 }
+        let selected = Vec[VerifiedComponentEntry].create()
+        defer selected.destroy()
+
+        let mut matched_idx = 0
+        let mut i = 0
+        while i < self.entries.len() {
+            let ent = self.entries.index_get(i)
+            if ent.trusted && ent.kind == ComponentKind.Diagnosis {
+                if matched_idx >= start && selected.len() < item_cap {
+                    selected.push(ent)
+                }
+                matched_idx += 1
+            }
+            i += 1
+        }
+
+        q.work_used += 2 + selected.len()
+        q.charged_attempts += 1
+        let mut qvec = self.quota
+        qvec.index_set(0, q)
+
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("schema", runtime_result_schema_v1())
+        b.field_str("status", bundle_open_status_name(self.status))
+        b.field_str("build", self.build_id)
+        b.begin_field_object("data")
+        b.begin_field_array("diagnoses")
+        let mut si = 0
+        while si < selected.len() {
+            let item = selected.index_get(si)
+            b.begin_object()
+            b.field_str("component_id", item.component_id)
+            b.field_str("logical_path", item.logical_path)
+            b.field_str("claim_basis", claim_basis_name(item.claim_basis))
+            b.field_bool("is_observed_fact", false)
+            b.field_i64("record_count", item.record_count)
+            b.field_str("sha256_digest", item.sha256_digest)
+            b.end_object()
+            si += 1
+        }
+        b.end_array()
+        b.end_object()
+        b.begin_field_object("cost")
+        b.field_i64("work_units", q.work_used)
+        b.field_i64("copied_bytes", q.copied_bytes)
+        b.field_i64("charged_attempts", q.charged_attempts)
+        b.end_object()
+        b.end_object()
+        return b.finish()
+    }
+}
+
+pub fn incident_bundle_schema_v1() -> String {
+    return INCIDENT_BUNDLE_SCHEMA_V1
+}
+
+pub fn bundle_default_capture_scope() -> String {
+    return capture_scope_name(CaptureScope.OfflineBundle)
+}
+
+pub fn bundle_default_consistency() -> String {
+    return capture_consistency_name(CaptureConsistency.PointInTimeOffline)
+}
+
+pub fn bundle_contains_substring(haystack: String, needle: String) -> bool {
+    return find_byte_offset(haystack, needle, 0) != None
+}
