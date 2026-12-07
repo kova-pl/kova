@@ -1,5 +1,10 @@
 package dev_cache
 
+import std.collections.{Vec}
+import std.crypto.{blake3_hex}
+import std.fmt.{Buf}
+import std.text.{byte_at}
+
 // R-27 (KOV-384) link action closure and cached delivery contract.
 
 pub const DELIVERY_BINARY_ONLY: i64 = 1
@@ -25,4 +30,51 @@ pub fn r27_can_satisfy_delivery(m: CachedLinkOutputManifest, req_mode: i64) -> b
     }
     return req_mode == DELIVERY_BINARY_ONLY ||
         (req_mode == DELIVERY_WITH_DEBUG_SIDECAR && m.has_debug_sidecar)
+}
+
+// Canonical identity of the resolved action. The ordered flags also encode
+// where each file was supplied because archive search can depend on order.
+pub struct LinkActionInput {
+    pub target: String,
+    pub opt_level: i64,
+    pub toolchain: String,
+    pub objects: Vec[String],
+    pub libraries: Vec[String],
+    pub flags: Vec[String],
+}
+
+fn link_action_frame(mut out: Buf, value: String) {
+    out.append(f"{value.len}:")
+    out.append(value)
+}
+
+fn link_action_less(a: String, b: String) -> bool {
+    for i in 0..a.len {
+        if i == b.len { return false }
+        let left = byte_at(a, i)
+        let right = byte_at(b, i)
+        if left != right { return left < right }
+    }
+    return a.len < b.len
+}
+
+fn link_action_list(mut out: Buf, items: Vec[String]) {
+    out.append(f"{items.len()}:")
+    for item in items { link_action_frame(out, item) }
+}
+
+pub fn link_action_key(input: LinkActionInput) -> String {
+    let Some(libraries) = input.libraries.try_clone_owned() else { return "" }
+    defer libraries.destroy()
+    libraries.sort_by(link_action_less)
+    let mut out = Buf.new()
+    defer out.close()
+    out.append("keel.link-action.v1\n")
+    link_action_frame(out, input.target)
+    link_action_frame(out, f"{input.opt_level}")
+    link_action_frame(out, input.toolchain)
+    link_action_list(out, input.objects)
+    link_action_list(out, libraries)
+    link_action_list(out, input.flags)
+    return blake3_hex(out.finish())
 }
