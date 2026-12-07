@@ -9,7 +9,6 @@
 #endif
 
 #include "keel/runtime/rt_obs_stub.h"
-#include "rt_crc32.h"
 #include "rt_atomic.h"
 
 #include <stdlib.h>
@@ -80,70 +79,11 @@ _Static_assert(offsetof(keel_obs_entity_snap_t, async_sites) == 52,
 _Static_assert(offsetof(keel_obs_entity_snap_t, async_sites) + sizeof(((keel_obs_entity_snap_t*)0)->async_sites)
                == KEEL_OBS_ENTITY_WIRE_BYTES, "entity snapshot wire size");
 
-uint32_t keel_obs_wire_crc32(const keel_obs_wire_hdr_t *header, const void *payload) {
-    const uint32_t zero = 0;
-    uint32_t crc = keel_crc32_update(UINT32_MAX, header,
-                                     offsetof(keel_obs_wire_hdr_t, crc32));
-    crc = keel_crc32_update(crc, &zero, sizeof(zero));
-    return ~keel_crc32_update(crc, payload, header->payload_len);
-}
-
-static bool obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
-                            uint64_t allowed_field_mask, uint64_t sensitive_mask) {
-    if (!plan || !count || count > KEEL_OBS_PRED_MAX)
-        return false;
-
-    const uint64_t readable = allowed_field_mask & ~sensitive_mask;
-    unsigned initialized = 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        const keel_obs_pred_insn_t p = plan[i];
-        if ((p.dst | p.src0 | p.src1) >= 16 || p.op > KEEL_OBS_PRED_RET)
-            return false;
-        if (p.op == KEEL_OBS_PRED_NOP)
-            continue;
-        if (p.op == KEEL_OBS_PRED_LOAD_FIELD &&
-            (p.field_idx >= KEEL_OBS_FIELD_COUNT || !(readable & (UINT64_C(1) << p.field_idx))))
-            return false;
-        if (p.op >= KEEL_OBS_PRED_EQ && !(initialized & (1u << p.src0)))
-            return false;
-        if (p.op >= KEEL_OBS_PRED_EQ && p.op <= KEEL_OBS_PRED_BITAND &&
-            p.op != KEEL_OBS_PRED_NOT && !(initialized & (1u << p.src1)))
-            return false;
-        if (p.op == KEEL_OBS_PRED_RET)
-            return i + 1 == count;
-        initialized |= 1u << p.dst;
-    }
-    return false;
-}
-
-static bool obs_pred_eval(const keel_obs_pred_insn_t *plan, uint32_t count,
-                          const int64_t scalars[KEEL_OBS_FIELD_COUNT]) {
-    int64_t regs[16] = {0};
-    for (uint32_t i = 0; i < count; ++i) {
-        const keel_obs_pred_insn_t p = plan[i];
-        const int64_t a = regs[p.src0], b = regs[p.src1];
-        int64_t value;
-        switch (p.op) {
-        case KEEL_OBS_PRED_NOP: continue;
-        case KEEL_OBS_PRED_LOAD_FIELD: value = scalars[p.field_idx]; break;
-        case KEEL_OBS_PRED_CONST_I64: value = p.imm; break;
-        case KEEL_OBS_PRED_EQ: value = a == b; break;
-        case KEEL_OBS_PRED_NE: value = a != b; break;
-        case KEEL_OBS_PRED_LT: value = a < b; break;
-        case KEEL_OBS_PRED_LE: value = a <= b; break;
-        case KEEL_OBS_PRED_GT: value = a > b; break;
-        case KEEL_OBS_PRED_GE: value = a >= b; break;
-        case KEEL_OBS_PRED_AND: value = a && b; break;
-        case KEEL_OBS_PRED_OR: value = a || b; break;
-        case KEEL_OBS_PRED_NOT: value = !a; break;
-        case KEEL_OBS_PRED_BITAND: value = a & b; break;
-        case KEEL_OBS_PRED_RET: return a != 0;
-        default: return false;
-        }
-        regs[p.dst] = value;
-    }
-    return false;
-}
+/* The verified-plan VM and wire checksum are linked from kova_rt_core. */
+bool keel_obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
+                          uint64_t allowed_field_mask, uint64_t sensitive_mask);
+bool keel_obs_pred_eval(const keel_obs_pred_insn_t *plan, uint32_t count,
+                       const int64_t scalars[KEEL_OBS_FIELD_COUNT]);
 
 /* Slot 2 is reserved for sensitive data. Isolate sites also mask slot 1.
  * All other allowed inputs are numeric runtime metadata. */
@@ -406,7 +346,7 @@ keel_obs_emit_result_t keel_obs_emit(keel_obs_stub_t *stub, uint32_t worker_id,
             for (uint32_t i = 0; i < KEEL_OBS_FIELD_COUNT; ++i)
                 event.fields[i] = (stub->projection & (1u << i)) ? event.fields[i] : 0;
             result = KEEL_OBS_EMIT_FILTERED;
-            if (obs_pred_eval(stub->plan, stub->count, event.fields)) {
+            if (keel_obs_pred_eval(stub->plan, stub->count, event.fields)) {
                 uint64_t published = atomic_load_explicit(&worker->published, memory_order_relaxed);
                 uint32_t head = (uint32_t)published;
                 uint32_t tail = atomic_load_explicit(&worker->tail, memory_order_acquire);
@@ -504,7 +444,7 @@ static keel_obs_status_t open_lease(keel_obs_stub_t *stub, keel_obs_payload_t *b
         (probe && ttl < stub->config.probe_window_ns))
         return KEEL_OBS_BAD_REQUEST;
     const keel_obs_tier0_site_t *anchor = &keel_obs_tier0_sites[site - 1];
-    if (!obs_pred_verify(req->plan, req->count, anchor->allowed_field_mask,
+    if (!keel_obs_pred_verify(req->plan, req->count, anchor->allowed_field_mask,
                          anchor->sensitive_mask))
         return KEEL_OBS_BAD_REQUEST;
 
@@ -1194,21 +1134,6 @@ int keel_obs_serve_once(keel_obs_stub_t *stub) {
     return result;
 }
 #else
-bool keel_obs_uds_identify(int directory_fd, const char *name,
-                           keel_obs_uds_identity_t *identity) {
-    (void)directory_fd; (void)name; (void)identity;
-    return false;
-}
-
-size_t keel_obs_uds_exchange(int directory_fd, const char *name,
-                             const keel_obs_uds_identity_t *identity, uint32_t timeout_ms,
-                             const void *request, size_t request_size,
-                             void *reply, size_t reply_capacity) {
-    (void)directory_fd; (void)name; (void)identity; (void)timeout_ms;
-    (void)request; (void)request_size; (void)reply; (void)reply_capacity;
-    return 0;
-}
-
 int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
     (void)stub;
     (void)path;

@@ -542,6 +542,9 @@ if(NOT MSVC)
     endforeach()
 endif()
 add_library(keel_rt_obs_stub STATIC src/runtime/rt_obs_stub.c)
+if(WIN32)
+    target_sources(keel_rt_obs_stub PRIVATE src/runtime/rt_obs_uds_windows.c)
+endif()
 target_include_directories(keel_rt_obs_stub PUBLIC include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
 keel_enable_warnings(keel_rt_obs_stub)
@@ -880,7 +883,8 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
     target_link_libraries(keelc-seed-boot PRIVATE keel_llvm_bridge keel_rt)
     if(WIN32)
-        # The portable seed can refer to observation symbols before COFF stripping.
+        # COFF bootstrap extracts only the two UDS compatibility functions.
+        # The observation VM lives in a separate member used after Stage-1.
         target_link_libraries(keelc-seed-boot PRIVATE keel_rt_obs_stub)
         if(MSVC)
             # This helper also runs LLVM codegen for the portable seed.
@@ -1037,6 +1041,12 @@ set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/rt")
 set(_kova_rt_target_args)
 if(_keel_musl_triple)
     list(APPEND _kova_rt_target_args "--target=${_keel_musl_triple}")
+elseif(APPLE)
+    set(_kova_rt_macos_min "${CMAKE_OSX_DEPLOYMENT_TARGET}")
+    if(NOT _kova_rt_macos_min)
+        set(_kova_rt_macos_min "14.0")
+    endif()
+    list(APPEND _kova_rt_target_args "--target=${CMAKE_SYSTEM_PROCESSOR}-apple-macosx${_kova_rt_macos_min}")
 endif()
 set(_kova_rt_objects)
 foreach(piece IN ITEMS "${_kova_rt_root}/c_abi_exports.keel" ${_kova_rt_subsystem_roots})
@@ -1074,7 +1084,7 @@ if(UNIX OR WIN32)
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
-            keel_rt keel_rt_compact keel_crypto_rt keel_rt_obs_stub
+            keel_rt keel_rt_compact keel_crypto_rt keel_rt_obs_stub kova_rt_core
         VERBATIM
         COMMENT "Building the pure-Kova kova-obsd"
     )
@@ -2085,7 +2095,7 @@ keel_add_runtime_test(mem_gc_reclaim)
 keel_add_runtime_test(debug)
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub)
-target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub)
+target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub kova_rt_core)
 
 if(UNIX)
     add_executable(keelc_rt_stack_guard_tests tests/test_rt_stack_guard.c)
