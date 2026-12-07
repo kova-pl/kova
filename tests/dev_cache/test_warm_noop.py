@@ -228,6 +228,41 @@ def exercise(compiler: Path, root: Path) -> None:
         assert subprocess.run([output], timeout=30).returncode == 1
         hit(build(link))
 
+    if os.name == "nt" and shutil.which("cl") and shutil.which("lib"):
+        native = root / "marker.c"
+        native_object = root / "marker.obj"
+        library = root / "marker.lib"
+        (sources / "main.keel").write_text(
+            'package warm_noop\nextern "C" fn native_marker() -> i64\n'
+            'pub fn main() -> i64 { return unsafe { native_marker() } - 1 }\n',
+            encoding="utf-8",
+        )
+
+        def archive(marker: int) -> None:
+            native.write_text(f"long long native_marker(void) {{ return {marker}; }}\n", encoding="utf-8")
+            checked_run(["cl", "/nologo", "/c", f"/Fo{native_object}", native], cwd=root)
+            # Build from scratch so the library's contents contain one object.
+            library.unlink(missing_ok=True)
+            checked_run(["lib", "/nologo", f"/OUT:{library}", native_object], cwd=root)
+
+        link = f"--link-lib={library.as_posix()}"
+        closed = {"KEEL_NOOP_FASTPATH": "0"}
+        archive(1)
+        miss(build(link, changes=closed))
+        initial_binary = output.read_bytes()
+        output.unlink()
+        miss(build(link, changes=closed))
+        assert "closed link action hit" in last_stderr, last_stderr
+        assert output.read_bytes() == initial_binary
+
+        stamp = library.stat()
+        archive(2)
+        assert library.stat().st_size == stamp.st_size
+        os.utime(library, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        miss(build(link, changes=closed))
+        assert "closed link action hit" not in last_stderr, last_stderr
+        assert subprocess.run([output], timeout=30).returncode == 1
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)

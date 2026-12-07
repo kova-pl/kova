@@ -202,6 +202,30 @@ fn hfc_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
     return fs.read_bytes(hfc_basename(path), limit)
 }
 
+// Read a known-size input with one open and one allocation. The extra byte
+// detects growth even if the caller's subsequent metadata check misses it.
+fn hfc_read_stamped_bytes(path: String, size: i64, limit: i64) -> Result[Bytes, String] {
+    if size < 0 || size > limit { return Err("input exceeds read limit") }
+    let fs = try BuildCacheFs.open(hfc_dirname(path))
+    defer fs.destroy()
+    let name = hfc_basename(path)
+    let data = Bytes.with_capacity(size + 1) catch { return Err("cannot allocate input buffer") }
+    let count_storage = Bytes.with_capacity(sizeof[usize]()) catch {
+        data.destroy()
+        return Err("cannot allocate input read count")
+    }
+    defer count_storage.destroy()
+    let count = unsafe { builtin.ptr_cast[*mut usize](count_storage.as_mut_ptr()) }
+    let status = unsafe { keel_osfs_read_at_bytes(fs.handle, name, builtin.lossy_to[usize](name.len),
+        0, data.as_mut_ptr(), builtin.lossy_to[usize](size + 1), count) }
+    if status != 0 || unsafe { *count } != builtin.lossy_to[usize](size) {
+        data.destroy()
+        return Err("cannot read input at expected size")
+    }
+    data.set_len(size)
+    return Ok(data)
+}
+
 fn hfc_read_text(path: String, limit: i64) -> Result[String, String] {
     let fs = try BuildCacheFs.open(hfc_dirname(path))
     defer fs.destroy()
@@ -1670,10 +1694,10 @@ fn hno_path_valid(path: String) -> bool {
 }
 
 fn hno_file(path: String, stamp: InputFileStamp) -> Result[HnoFile, String] {
-    let bytes = try hfc_read_bytes(path, 268435456)
+    let bytes = try hfc_read_stamped_bytes(path, stamp.size, 268435456)
     defer bytes.destroy()
     let digest = hca_sha256(bytes)
-    if bytes.len() != stamp.size || !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
         return Err("file changed while hashing " + path)
     }
     return Ok(HnoFile { path: path, stamp: stamp, sha256: digest })
