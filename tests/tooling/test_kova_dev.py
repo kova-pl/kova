@@ -1058,6 +1058,46 @@ class CacheGcTests(Fixture):
         self.assertFalse(manifest.exists(), "KIR manifest is an evictable runtime root")
         self.assertFalse(cgu.exists(), "CGU payload leaves with its KIR manifest")
 
+    def test_frontend_manifest_evicts_with_its_bmeta_payloads(self):
+        cas = self.cache / "cas"
+        bmeta_key = "e" * 64
+        bmeta = cas / "frontend-v1" / "bmeta" / bmeta_key[:2] / f"{bmeta_key}.bmeta"
+        bmeta.parent.mkdir(parents=True, exist_ok=True)
+        bmeta.write_bytes(b"b" * (1024 * 1024))
+        os.utime(bmeta, (1, 1))
+        entry_key = "f" * 64
+        entry = cas / "frontend-v1" / "entries" / entry_key[:2] / f"{entry_key}.json"
+        entry.parent.mkdir(parents=True, exist_ok=True)
+        entry.write_text(
+            json.dumps({"format": "keel.frontend.v1", "key": entry_key, "bmeta": bmeta_key}),
+            encoding="utf-8",
+        )
+        os.utime(entry, (1, 1))
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(entry.exists())
+        self.assertFalse(bmeta.exists(), "frontend bmeta leaves with its entry root")
+
+    def test_link_action_root_evicts_with_its_binary_blob(self):
+        cas = self.cache / "cas"
+        binary_key = "1" * 64
+        binary = cas / "cas" / binary_key[:2] / binary_key
+        binary.parent.mkdir(parents=True, exist_ok=True)
+        binary.write_bytes(b"e" * (1024 * 1024))
+        os.utime(binary, (1, 1))
+        seed = "2" * 64
+        slot = cas / "link-actions-v2" / seed[:2] / seed
+        slot.parent.mkdir(parents=True, exist_ok=True)
+        slot.write_text(
+            json.dumps({"key": "3" * 64, "binary": binary_key, "files": [], "missing": []}),
+            encoding="utf-8",
+        )
+        os.utime(slot, (1, 1))
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(slot.exists(), "closed link action is an evictable root")
+        self.assertFalse(binary.exists(), "linked binary leaves with its link action")
+
     @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
     def test_cache_gc_preserves_active_lease_even_below_budget(self):
         entries = self.seed_cas()

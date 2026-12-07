@@ -621,7 +621,9 @@ def _cas_category(relative: PurePosixPath) -> str:
         return "index_journal"
     if top == "cas" and (relative.name.endswith(".dwo") or relative.name.endswith(".digests")):
         return "prefetch_unpack"
-    if top in {"ac", "early"} or parts[:2] in {("frontend-v1", "entries"), ("frontend-v1", "kir")}:
+    if top in {"ac", "early", "link-actions-v2"} or parts[:2] in {
+        ("frontend-v1", "entries"), ("frontend-v1", "kir"), ("frontend-v1", "bmeta"),
+    }:
         return "index_journal"
     if top == "p":
         return "shared_persistent"
@@ -661,6 +663,10 @@ def _cas_action_key(relative: PurePosixPath) -> str | None:
         key = parts[2]
         if SHA256_RE.fullmatch(key):
             return key
+    if len(parts) == 3 and parts[0] == "link-actions-v2":
+        key = parts[2]
+        if SHA256_RE.fullmatch(key):
+            return key
     if len(parts) == 3 and parts[0] == "cas":
         name = parts[2]
         if name.startswith("kir-") and name.endswith(".cgu"):
@@ -692,6 +698,10 @@ def _cas_payload_digests(relative: PurePosixPath) -> set[str]:
     if len(parts) == 4 and parts[:2] == ("frontend-v1", "kir"):
         name = parts[3]
         digest = name.removesuffix(".kir")
+        if SHA256_RE.fullmatch(digest):
+            return {digest}
+    if len(parts) == 4 and parts[:2] == ("frontend-v1", "bmeta"):
+        digest = parts[3].removesuffix(".bmeta")
         if SHA256_RE.fullmatch(digest):
             return {digest}
     return set()
@@ -808,10 +818,10 @@ def _cas_references(inventory: CasInventory) -> tuple[dict[str, set[str]], dict[
     roots: dict[str, set[str]] = {}
     blobs: dict[str, CasEntry] = {}
     for entry in inventory.entries:
-        if entry.category == "index_journal" and entry.action_key is not None:
+        if entry.action_key is not None:
             roots[entry.action_key] = _read_action_references(entry.path, entry.action_key)
-        if SHA256_RE.fullmatch(entry.path.name):
-            blobs[entry.path.name] = entry
+        for digest in entry.payload_digests:
+            blobs[digest] = entry
     return roots, blobs
 
 
