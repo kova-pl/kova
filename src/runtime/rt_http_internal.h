@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #define KEEL_HTTP_HEAD_LIMIT 32768
+#define KEEL_HTTP_TOKEN_CHARS "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~"
 
 static inline bool keel_http_status_without_body(int64_t status) {
     return status < 200 || status == 204 || status == 205 || status == 304;
