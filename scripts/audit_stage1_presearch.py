@@ -126,7 +126,7 @@ def audit():
     traces = traces_from_main(graph, bodies)
     failures = []
     abi = source("target_abi")
-    lower = source("llvm_ir_lower")
+    lower = source("llvm_lower_func")
     abi_reached = (
         abi in graph.get(lower, set())
         and (abi, "lil_foreign_declare") in traces
@@ -153,10 +153,15 @@ def audit():
     print(f"Research census import closure: {len(census & graph.keys())}/{len(census)}")
     for path in sorted(missing):
         print(f"Unreached census module: {path.relative_to(ROOT)}")
-    other = set(STAGE1.rglob("*.keel")) - graph.keys() - census
+    lowering = set(STAGE1.glob("llvm_lower_*.keel"))
+    missing_lowering = lowering - graph.keys()
+    print(f"LLVM lowering import closure: {len(lowering & graph.keys())}/{len(lowering)}")
+    for path in sorted(missing_lowering):
+        print(f"Unreached LLVM lowering module: {path.relative_to(ROOT)}")
+    other = set(STAGE1.rglob("*.keel")) - graph.keys() - census - lowering
     for path in sorted(other):
         print(f"Unreached source outside census: {path.relative_to(ROOT)}")
-    return bool(failures) or not abi_reached
+    return bool(failures or missing_lowering) or not abi_reached
 
 
 if __name__ == "__main__":
