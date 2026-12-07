@@ -338,7 +338,12 @@ def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str
     raise CacheError(f"unsupported layer: {layer}")
 
 
-def tokenize_backend(path: Path, build_dir: Path) -> bytes:
+def tokenize_backend(
+    path: Path,
+    build_dir: Path,
+    *,
+    windows: bool | None = None,
+) -> bytes:
     try:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as error:
@@ -349,7 +354,8 @@ def tokenize_backend(path: Path, build_dir: Path) -> bytes:
         variants.add(os.path.realpath(os.path.abspath(build_dir)))
     except OSError:
         pass
-    windows = os.path.sep == "\\"
+    if windows is None:
+        windows = os.path.sep == "\\"
     lines = []
     for line in text.splitlines(keepends=True):
         newline = line[len(line.rstrip("\r\n")) :]
@@ -438,6 +444,7 @@ def stage_layer(layer: str, build_dir: Path, cache_dir: Path, key: str, os_name:
         os_name = infer_stage_os(build_dir)
     if os_name not in OS_VALUES:
         raise CacheError(f"unsupported --os value: {os_name}")
+    windows = os_name == "windows"
     if cache_dir.exists() and (cache_dir.is_symlink() or not cache_dir.is_dir()):
         raise CacheError(f"cache directory must be a directory: {cache_dir}")
     cache_dir.mkdir(parents=True, exist_ok=True)
@@ -451,7 +458,7 @@ def stage_layer(layer: str, build_dir: Path, cache_dir: Path, key: str, os_name:
             raise CacheError(f"cache destination must be a regular file: {destination}")
         executable = executable_artifact(relative, source)
         if relative == BACKEND_FILE:
-            payload = tokenize_backend(source, build_dir)
+            payload = tokenize_backend(source, build_dir, windows=windows)
             destination.write_bytes(payload)
         else:
             shutil.copy2(source, destination)
@@ -636,7 +643,7 @@ def expand_backend(
         windows = os.path.sep == "\\" or (
             build_dir is not None and "\\" in str(build_dir)
         )
-    source = str(build_dir).replace("\\", "/") if windows else str(build_dir)
+    source = str(build_dir)
     lines = []
     for line in text.splitlines(keepends=True):
         newline = line[len(line.rstrip("\r\n")) :]
@@ -647,6 +654,10 @@ def expand_backend(
         tokens = _rsp_tokens(body, windows=windows)
         if tokens is not None and len(tokens) == 1:
             argument = tokens[0].replace(BUILD_DIR_TOKEN, source)
+            if windows and not source.endswith("/") and not source.endswith("\\"):
+                argument = argument.replace(BUILD_DIR_TOKEN, source).replace(
+                    source + "/", source + "\\"
+                )
             lines.append(quote_rsp_argument(argument, windows=windows) + newline)
         else:
             lines.append(body.replace(BUILD_DIR_TOKEN, str(build_dir)) + newline)
@@ -679,6 +690,10 @@ def restore_layer(
         else:
             destination.chmod(mode & ~0o111)
         if relative == BACKEND_FILE:
+            if windows is None:
+                windows = os.path.sep == "\\" or (
+                    build_dir is not None and "\\" in str(build_dir)
+                )
             expand_backend(destination, build_dir, windows=windows)
 
     destination_root = dest_dir.absolute()
