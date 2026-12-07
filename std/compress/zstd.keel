@@ -1,0 +1,358 @@
+//! Pure-Kovar RFC 8878 Zstandard frame encoder and bounded decoder (`std.compress`).
+
+package std.compress
+
+import std.bytes.{Bytes, ByteBuffer}
+
+const ZSTD_MAGIC: u64 = 0xfd2fb528
+const ZSTD_MAX_BLOCK_SIZE: i64 = 131072
+
+struct ZstdFrameHeader {
+    window: i64,
+    content_size: i64,
+    has_checksum: bool,
+}
+
+fn zstd_parse_frame_header(
+    mut cur: ZstdCursor,
+    limits: DecompressLimits,
+    remaining_out_budget: i64,
+) -> Result[(ZstdCursor, ZstdFrameHeader), CompressErr] {
+    let desc_u64 = try cur.uint(1)
+    let desc = u64_to_i64(desc_u64)
+    if (desc & 8) != 0 {
+        return Err(CompressErr.Malformed)
+    }
+    let single = (desc & 32) != 0
+    let mut window = 0
+    if !single {
+        let code_u64 = try cur.uint(1)
+        let code = u64_to_i64(code_u64)
+        let exp = 10 + (code >> 3)
+        if exp > 31 {
+            return Err(CompressErr.QuotaExceeded)
+        }
+        let base = 1 << exp
+        window = base + (base / 8) * (code & 7)
+    }
+    let dict_flag = desc & 3
+    if dict_flag != 0 {
+        let dict_bytes = if dict_flag == 3 { 4 } else { dict_flag }
+        let dict_id = try cur.uint(dict_bytes)
+        if dict_id != 0 {
+            return Err(CompressErr.Unsupported)
+        }
+    }
+    let size_flag = desc >> 6
+    let fcs_width = if size_flag != 0 { 1 << size_flag } else if single { 1 } else { 0 }
+    let mut content_size = -1
+    if fcs_width != 0 {
+        let raw_fcs = try cur.uint(fcs_width)
+        let fcs = if fcs_width == 2 { raw_fcs + 256 } else { raw_fcs }
+        if remaining_out_budget >= 0 && fcs > to_u64(remaining_out_budget) {
+            return Err(CompressErr.QuotaExceeded)
+        }
+        content_size = u64_to_i64(fcs)
+    }
+    if single {
+        window = content_size
+    }
+    try limits.check_window(window)
+    return Ok((cur, ZstdFrameHeader {
+        window: window,
+        content_size: content_size,
+        has_checksum: (desc & 4) != 0,
+    }))
+}
+
+pub fn zstd_decompress_into(
+    out: ByteBuffer,
+    input: ByteBuffer,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    if start < 0 || end <= start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    let out_origin = out.len()
+    let mut cur = ZstdCursor.open(input, start, end)
+    let mut frames_decoded = 0
+    while cur.pos < cur.end {
+        let magic = try cur.uint(4)
+        if magic == ZSTD_MAGIC {
+            frames_decoded += 1
+            if limits.max_entries > 0 && frames_decoded > limits.max_entries {
+                return Err(CompressErr.QuotaExceeded)
+            }
+            let frame_out_start = out.len()
+            let rem_budget = limits.max_output_bytes - (frame_out_start - out_origin)
+            let (c2, hdr) = try zstd_parse_frame_header(cur, limits, rem_budget)
+            cur = c2
+            let block_limit = if hdr.window < ZSTD_MAX_BLOCK_SIZE { hdr.window } else { ZSTD_MAX_BLOCK_SIZE }
+
+            let mut workspace_opt: Option[ZstdBlockWorkspace] = None
+            defer {
+                if let Some(ws) = workspace_opt {
+                    ws.destroy()
+                }
+            }
+
+            let mut last_block = false
+            while !last_block {
+                let bhdr_u64 = try cur.uint(3)
+                let bhdr = u64_to_i64(bhdr_u64)
+                last_block = (bhdr & 1) != 0
+                let kind = (bhdr >> 1) & 3
+                let bsize = bhdr >> 3
+                if kind == 3 || bsize > ZSTD_MAX_BLOCK_SIZE {
+                    return Err(CompressErr.Malformed)
+                }
+                if kind == 2 {
+                    let comp_before = cur.pos - start
+                    let bstart = try cur.take(bsize)
+                    let mut ws = workspace_opt ?? {
+                        let created = try ZstdBlockWorkspace.create(block_limit)
+                        created
+                    }
+                    // Clear temporarily so double-destroy cannot happen on error before reassignment
+                    workspace_opt = None
+                    let ws_next = ws.decode_compressed_block(
+                        out,
+                        input,
+                        bstart,
+                        cur.pos,
+                        hdr.window,
+                        frame_out_start,
+                        block_limit,
+                        comp_before,
+                        out_origin,
+                        limits,
+                    ) catch err {
+                        ws.destroy()
+                        return Err(err)
+                    }
+                    workspace_opt = Some(ws_next)
+                } else if kind == 0 {
+                    if bsize > block_limit {
+                        return Err(CompressErr.Malformed)
+                    }
+                    let bstart = try cur.take(bsize)
+                    try limits.check_output_step(cur.pos - start, out.len() - out_origin, bsize)
+                    try buf_append_range(out, input, bstart, bsize)
+                } else {
+                    if bsize > block_limit {
+                        return Err(CompressErr.Malformed)
+                    }
+                    let val_u64 = try cur.uint(1)
+                    try limits.check_output_step(cur.pos - start, out.len() - out_origin, bsize)
+                    let val = u64_to_u8(val_u64)
+                    out.reserve(bsize) catch { return Err(CompressErr.QuotaExceeded) }
+                    let mut k = 0
+                    while k < bsize {
+                        try buf_push(out, val)
+                        k += 1
+                    }
+                }
+                if hdr.content_size >= 0 && out.len() - frame_out_start > hdr.content_size {
+                    return Err(CompressErr.Malformed)
+                }
+            }
+            if hdr.content_size >= 0 && out.len() - frame_out_start != hdr.content_size {
+                return Err(CompressErr.Malformed)
+            }
+            if hdr.has_checksum {
+                let expected_u64 = try cur.uint(4)
+                let expected = u64_to_u32(expected_u64)
+                let actual = u64_to_u32(xxh64_bytes(out, frame_out_start, out.len(), 0))
+                if expected != actual {
+                    return Err(CompressErr.ChecksumMismatch)
+                }
+            }
+        } else if (magic & 0xfffffff0) == 0x184d2a50 {
+            let skip_u64 = try cur.uint(4)
+            let _pos = try cur.take(u64_to_i64(skip_u64))
+        } else {
+            return Err(CompressErr.Malformed)
+        }
+    }
+    if frames_decoded == 0 && out.len() == out_origin {
+        try limits.check_output_step(end - start, 0, 0)
+    }
+    return Ok(void)
+}
+
+pub fn zstd_decompress_bytes(input: ByteBuffer, limits: DecompressLimits) -> Result[ByteBuffer, CompressErr] {
+    let out = try buf_new_cap(64)
+    zstd_decompress_into(out, input, 0, input.len(), limits) catch err {
+        out.destroy()
+        return Err(err)
+    }
+    return Ok(out)
+}
+
+fn zstd_rle_run_len(input: ByteBuffer, start: i64, end: i64) -> i64 {
+    let first = input.at(start)
+    let mut stop = start + 1
+    while stop < end && input.at(stop) == first {
+        stop += 1
+    }
+    return stop - start
+}
+
+pub fn zstd_compress_into(out: ByteBuffer, input: ByteBuffer, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    let size = end - start
+    try buf_put_le(out, ZSTD_MAGIC, 4)
+    // Single_Segment_Flag = 1 (0x20) + Content_Checksum_flag = 1 (0x04)
+    if size <= 255 {
+        try buf_push_i64(out, 0x24)
+        try buf_put_le(out, to_u64(size), 1)
+    } else if size <= 65791 {
+        try buf_push_i64(out, 0x64)
+        try buf_put_le(out, to_u64(size - 256), 2)
+    } else {
+        try buf_push_i64(out, 0xa4)
+        try buf_put_le(out, to_u64(size), 4)
+    }
+
+    if size == 0 {
+        // Last_Block = 1, Block_Type = 0 (Raw), Block_Size = 0
+        try buf_put_le(out, 1, 3)
+    } else {
+        let scratch = try buf_new_cap(4096)
+        defer scratch.destroy()
+        let mut pos = start
+        while pos < end {
+            let chunk_end = if end - pos <= ZSTD_MAX_BLOCK_SIZE { end } else { pos + ZSTD_MAX_BLOCK_SIZE }
+            let chunk_len = chunk_end - pos
+            let is_last: u64 = if chunk_end == end { 1 } else { 0 }
+
+            // Check pure single-byte RLE first
+            let run = zstd_rle_run_len(input, pos, chunk_end)
+            if run == chunk_len && chunk_len >= 4 {
+                let bhdr = (to_u64(chunk_len) << 3) | (to_u64(1) << 1) | is_last
+                try buf_put_le(out, bhdr, 3)
+                try buf_push(out, input.at(pos) ?? to_u8(0))
+            } else {
+                scratch.clear()
+                let compressed_ok = try zstd_encode_compressed_block_payload(scratch, input, pos, chunk_end)
+                if compressed_ok && scratch.len() < chunk_len {
+                    let bhdr = (to_u64(scratch.len()) << 3) | (to_u64(2) << 1) | is_last
+                    try buf_put_le(out, bhdr, 3)
+                    try buf_append_range(out, scratch, 0, scratch.len())
+                } else {
+                    let bhdr = (to_u64(chunk_len) << 3) | is_last
+                    try buf_put_le(out, bhdr, 3)
+                    try buf_append_range(out, input, pos, chunk_len)
+                }
+            }
+            pos = chunk_end
+        }
+    }
+
+    let checksum32 = u64_to_u32(xxh64_bytes(input, start, end, 0))
+    try buf_put_le(out, u32_to_u64(checksum32), 4)
+    return Ok(void)
+}
+
+pub fn zstd_compress_bytes(input: ByteBuffer) -> Result[ByteBuffer, CompressErr] {
+    let out = try buf_new_cap(input.len() / 2 + 24)
+    zstd_compress_into(out, input, 0, input.len()) catch err {
+        out.destroy()
+        return Err(err)
+    }
+    return Ok(out)
+}
+
+pub struct ZstdCompressor {
+    buffer: ByteBuffer,
+    finished: bool,
+}
+
+impl ZstdCompressor {
+    pub fn create() -> Result[ZstdCompressor, CompressErr] {
+        return Ok(ZstdCompressor { buffer: try buf_new_cap(256), finished: false })
+    }
+
+    pub fn destroy(self) -> void {
+        self.buffer.destroy()
+    }
+}
+
+impl Compressor for ZstdCompressor {
+    pub fn compress_step(
+        mut self,
+        src: ByteBuffer,
+        src_pos: i64,
+        src_end: i64,
+        dst: ByteBuffer,
+        finish: bool,
+    ) -> Result[StreamStep, CompressErr] {
+        if self.finished {
+            return Ok(StreamStep { status: StreamStatus.Done, consumed: 0, produced: 0 })
+        }
+        let take = src_end - src_pos
+        if take > 0 {
+            try buf_append_range(self.buffer, src, src_pos, take)
+        }
+        if !finish {
+            return Ok(StreamStep { status: StreamStatus.NeedInput, consumed: take, produced: 0 })
+        }
+        let before = dst.len()
+        try zstd_compress_into(dst, self.buffer, 0, self.buffer.len())
+        self.buffer.clear()
+        self.finished = true
+        return Ok(StreamStep {
+            status: StreamStatus.Done,
+            consumed: take,
+            produced: dst.len() - before,
+        })
+    }
+
+    pub fn reset(mut self) -> void {
+        self.buffer.clear()
+        self.finished = false
+    }
+}
+
+pub struct ZstdDecompressor {
+    done: bool,
+}
+
+impl ZstdDecompressor {
+    @no_alloc
+    @pure
+    pub fn create() -> ZstdDecompressor {
+        return ZstdDecompressor { done: false }
+    }
+}
+
+impl Decompressor for ZstdDecompressor {
+    pub fn decompress_step(
+        mut self,
+        src: ByteBuffer,
+        src_pos: i64,
+        src_end: i64,
+        dst: ByteBuffer,
+        limits: DecompressLimits,
+    ) -> Result[StreamStep, CompressErr] {
+        if self.done {
+            return Ok(StreamStep { status: StreamStatus.Done, consumed: 0, produced: 0 })
+        }
+        let before = dst.len()
+        try zstd_decompress_into(dst, src, src_pos, src_end, limits)
+        self.done = true
+        return Ok(StreamStep {
+            status: StreamStatus.Done,
+            consumed: src_end - src_pos,
+            produced: dst.len() - before,
+        })
+    }
+
+    pub fn reset(mut self) -> void {
+        self.done = false
+    }
+}

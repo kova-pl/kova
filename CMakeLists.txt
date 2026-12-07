@@ -1128,6 +1128,12 @@ add_test(NAME keelc_std_config_codecs
         --keelc "${_keel_public_exe}")
 set_tests_properties(keelc_std_config_codecs PROPERTIES TIMEOUT 120)
 
+foreach(_suite IN ITEMS codec security_fuzz)
+    add_test(NAME keelc_std_compress_${_suite} COMMAND "${_keel_public_exe}" test
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_compress/compress_${_suite}_test.keel")
+    set_tests_properties(keelc_std_compress_${_suite} PROPERTIES TIMEOUT 240)
+endforeach()
+
 add_test(NAME keelc_issue071_err_tree COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/071_err_tree/main.keel")
 add_test(NAME keelc_issue071_err_tree_sanitize COMMAND "${_keel_public_exe}" run

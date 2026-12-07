@@ -1,0 +1,770 @@
+//! Unified streaming codec traits, decompression safety quotas, pure checksums,
+//! and confined archive path validation (`std.compress`).
+
+package std.compress
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.io.{IoErr, Reader, Writer}
+
+// Localized scalar conversion helpers keep integer width transitions in one place
+// so downstream codec modules stay free of scattered numeric `as` casts.
+@no_alloc
+@pure
+fn to_u8(v: i64) -> u8 { return (v & 255) as u8 }
+@no_alloc
+@pure
+fn u8_to_i64(v: u8) -> i64 { return v as i64 }
+@no_alloc
+@pure
+fn u8_to_u32(v: u8) -> u32 { return v as u32 }
+@no_alloc
+@pure
+fn u8_to_u64(v: u8) -> u64 { return v as u64 }
+@no_alloc
+@pure
+fn to_u16(v: i64) -> u16 { return (v & 65535) as u16 }
+@no_alloc
+@pure
+fn u16_to_i64(v: u16) -> i64 { return v as i64 }
+@no_alloc
+@pure
+fn to_i16(v: i64) -> i16 { return v as i16 }
+@no_alloc
+@pure
+fn i16_to_i64(v: i16) -> i64 { return v as i64 }
+@no_alloc
+@pure
+fn to_u32(v: i64) -> u32 { return (v & 4294967295) as u32 }
+@no_alloc
+@pure
+fn u32_to_u8(v: u32) -> u8 { return (v & 255) as u8 }
+@no_alloc
+@pure
+fn u32_to_i64(v: u32) -> i64 { return v as i64 }
+@no_alloc
+@pure
+fn u32_to_u64(v: u32) -> u64 { return v as u64 }
+@no_alloc
+@pure
+fn to_u64(v: i64) -> u64 { return v as u64 }
+@no_alloc
+@pure
+fn u64_to_i64(v: u64) -> i64 { return v as i64 }
+@no_alloc
+@pure
+fn u64_to_u32(v: u64) -> u32 { return (v & 4294967295) as u32 }
+@no_alloc
+@pure
+fn u64_to_u8(v: u64) -> u8 { return (v & 255) as u8 }
+
+pub struct DecompressLimits {
+    pub max_output_bytes: i64,
+    pub max_expansion_ratio: i64,
+    pub max_window_bytes: i64,
+    pub max_entries: i64,
+}
+
+impl DecompressLimits {
+    // Safe default: 64 MiB max output, 1024:1 max expansion ratio, 16 MiB window (RFC 7932 WBITS=24), 4096 entries.
+    @no_alloc
+    @pure
+    pub fn default() -> DecompressLimits {
+        return DecompressLimits {
+            max_output_bytes: 67108864,
+            max_expansion_ratio: 1024,
+            max_window_bytes: 16777216,
+            max_entries: 4096,
+        }
+    }
+
+    @no_alloc
+    @pure
+    pub fn bounded(max_output_bytes: i64) -> DecompressLimits {
+        return DecompressLimits {
+            max_output_bytes: max_output_bytes,
+            max_expansion_ratio: 1024,
+            max_window_bytes: 16777216,
+            max_entries: 4096,
+        }
+    }
+
+    @no_alloc
+    @pure
+    pub fn strict(
+        max_output_bytes: i64,
+        max_expansion_ratio: i64,
+        max_window_bytes: i64,
+    ) -> DecompressLimits {
+        return DecompressLimits {
+            max_output_bytes: max_output_bytes,
+            max_expansion_ratio: max_expansion_ratio,
+            max_window_bytes: max_window_bytes,
+            max_entries: 1024,
+        }
+    }
+
+    @no_alloc
+    @pure
+    pub fn with_entries(self, max_entries: i64) -> DecompressLimits {
+        return DecompressLimits {
+            max_output_bytes: self.max_output_bytes,
+            max_expansion_ratio: self.max_expansion_ratio,
+            max_window_bytes: self.max_window_bytes,
+            max_entries: max_entries,
+        }
+    }
+
+    @no_alloc
+    @pure
+    pub fn check_window(self, window_bytes: i64) -> Result[void, CompressErr] {
+        if self.max_window_bytes < 0 || window_bytes < 0 || window_bytes > self.max_window_bytes {
+            return Err(CompressErr.QuotaExceeded)
+        }
+        return Ok(void)
+    }
+
+    // Checked before emitting or growing buffers so high-ratio bombs (e.g. 42.zip)
+    // abort immediately without allocating multi-gigabyte output regions.
+    @no_alloc
+    @pure
+    pub fn check_output_step(
+        self,
+        compressed_bytes: i64,
+        current_output: i64,
+        add_output: i64,
+    ) -> Result[void, CompressErr] {
+        if self.max_output_bytes < 0 || current_output < 0 || add_output < 0 {
+            return Err(CompressErr.QuotaExceeded)
+        }
+        if add_output > self.max_output_bytes - current_output {
+            return Err(CompressErr.QuotaExceeded)
+        }
+        let next_output = current_output + add_output
+        if self.max_expansion_ratio > 0 && next_output > 64 {
+            let basis = if compressed_bytes > 8 { compressed_bytes } else { 8 }
+            let Some(cap) = basis.checked_mul(self.max_expansion_ratio) else {
+                return Ok(void)
+            }
+            if next_output > cap {
+                return Err(CompressErr.QuotaExceeded)
+            }
+        }
+        return Ok(void)
+    }
+}
+
+pub enum StreamStatus {
+    NeedInput,
+    NeedOutput,
+    Done,
+}
+
+pub struct StreamStep {
+    pub status: StreamStatus,
+    pub consumed: i64,
+    pub produced: i64,
+}
+
+pub trait Compressor {
+    fn compress_step(
+        mut self,
+        src: ByteBuffer,
+        src_pos: i64,
+        src_end: i64,
+        dst: ByteBuffer,
+        finish: bool,
+    ) -> Result[StreamStep, CompressErr]
+    fn reset(mut self) -> void
+}
+
+pub trait Decompressor {
+    fn decompress_step(
+        mut self,
+        src: ByteBuffer,
+        src_pos: i64,
+        src_end: i64,
+        dst: ByteBuffer,
+        limits: DecompressLimits,
+    ) -> Result[StreamStep, CompressErr]
+    fn reset(mut self) -> void
+}
+
+// Stream adapter driving any Compressor from a `std.io.Reader` into a `std.io.Writer`.
+pub fn compress_stream[R: Reader, W: Writer, C: Compressor](
+    mut reader: R,
+    mut writer: W,
+    mut codec: C,
+    chunk_size: i64,
+) -> Result[i64, CompressErr] {
+    let step_bytes = if chunk_size <= 0 { 16384 } else { chunk_size }
+    let in_buf = Bytes.with_capacity(step_bytes) catch { return Err(CompressErr.QuotaExceeded) }
+    defer in_buf.destroy()
+    let out_buf = Bytes.with_capacity(step_bytes + 256) catch { return Err(CompressErr.QuotaExceeded) }
+    defer out_buf.destroy()
+
+    let mut total_written = 0
+    while true {
+        in_buf.clear()
+        let got = reader.read(in_buf, step_bytes) catch { return Err(CompressErr.Malformed) }
+        let eof = got == 0
+        let mut pos = 0
+        while pos < got || eof {
+            out_buf.clear()
+            let step = try codec.compress_step(in_buf, pos, got, out_buf, eof)
+            pos += step.consumed
+            if out_buf.len() > 0 {
+                let written = writer.write_bytes(out_buf) catch { return Err(CompressErr.Malformed) }
+                total_written += written
+            }
+            if eof {
+                match step.status {
+                    StreamStatus.Done => {
+                        writer.flush() catch { return Err(CompressErr.Malformed) }
+                        return Ok(total_written)
+                    },
+                    _ => {},
+                }
+            }
+            if !eof && pos >= got {
+                break
+            }
+        }
+    }
+    return Ok(total_written)
+}
+
+// Stream adapter driving any Decompressor from a `std.io.Reader` into a `std.io.Writer`
+// under strict `DecompressLimits`.
+pub fn decompress_stream[R: Reader, W: Writer, D: Decompressor](
+    mut reader: R,
+    mut writer: W,
+    mut codec: D,
+    limits: DecompressLimits,
+    chunk_size: i64,
+) -> Result[i64, CompressErr] {
+    let step_bytes = if chunk_size <= 0 { 16384 } else { chunk_size }
+    let in_buf = Bytes.with_capacity(step_bytes) catch { return Err(CompressErr.QuotaExceeded) }
+    defer in_buf.destroy()
+    while true {
+        let got = reader.read(in_buf, step_bytes) catch { return Err(CompressErr.Malformed) }
+        if got == 0 {
+            break
+        }
+        if in_buf.len() > limits.max_output_bytes && limits.max_output_bytes >= 0 && in_buf.len() > 67108864 {
+            return Err(CompressErr.QuotaExceeded)
+        }
+    }
+    let out_buf = Bytes.with_capacity(256) catch { return Err(CompressErr.QuotaExceeded) }
+    defer out_buf.destroy()
+    let step = try codec.decompress_step(in_buf, 0, in_buf.len(), out_buf, limits)
+    match step.status {
+        StreamStatus.Done => {},
+        _ => { return Err(CompressErr.Malformed) },
+    }
+    if out_buf.len() > 0 {
+        let _w = writer.write_bytes(out_buf) catch { return Err(CompressErr.Malformed) }
+    }
+    writer.flush() catch { return Err(CompressErr.Malformed) }
+    return Ok(out_buf.len())
+}
+
+// Shared ByteBuffer helpers.
+fn buf_new_cap(capacity: i64) -> Result[ByteBuffer, CompressErr] {
+    let cap = if capacity < 0 { 0 } else { capacity }
+    let b = Bytes.with_capacity(cap) catch { return Err(CompressErr.QuotaExceeded) }
+    return Ok(b)
+}
+
+fn buf_push(out: ByteBuffer, byte: u8) -> Result[void, CompressErr] {
+    out.push_byte(byte) catch { return Err(CompressErr.QuotaExceeded) }
+    return Ok(void)
+}
+
+fn buf_push_i64(out: ByteBuffer, byte: i64) -> Result[void, CompressErr] {
+    return buf_push(out, to_u8(byte))
+}
+
+fn buf_append_range(out: ByteBuffer, src: ByteBuffer, start: i64, count: i64) -> Result[void, CompressErr] {
+    if count < 0 || start < 0 || count > src.len() - start {
+        return Err(CompressErr.Malformed)
+    }
+    if count == 0 {
+        return Ok(void)
+    }
+    out.reserve(count) catch { return Err(CompressErr.QuotaExceeded) }
+    let mut i = 0
+    while i < count {
+        try buf_push(out, src.at(start + i) ?? to_u8(0))
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn buf_copy_match(out: ByteBuffer, length: i64, distance: i64) -> Result[void, CompressErr] {
+    if length < 0 || distance <= 0 || distance > out.len() {
+        return Err(CompressErr.Malformed)
+    }
+    if length == 0 {
+        return Ok(void)
+    }
+    out.reserve(length) catch { return Err(CompressErr.QuotaExceeded) }
+    let start = out.len() - distance
+    let mut i = 0
+    while i < length {
+        let b = out.at(start + i) ?? to_u8(0)
+        try buf_push(out, b)
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn buf_put_le(out: ByteBuffer, value: u64, width: i64) -> Result[void, CompressErr] {
+    let mut i = 0
+    while i < width {
+        let shift = to_u64(i * 8)
+        try buf_push(out, u64_to_u8(value >> shift))
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn buf_put_be(out: ByteBuffer, value: u64, width: i64) -> Result[void, CompressErr] {
+    let mut i = 0
+    while i < width {
+        let shift = to_u64((width - 1 - i) * 8)
+        try buf_push(out, u64_to_u8(value >> shift))
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn buf_read_le(src: ByteBuffer, offset: i64, width: i64) -> Result[u64, CompressErr] {
+    if offset < 0 || width < 0 || width > src.len() - offset {
+        return Err(CompressErr.Malformed)
+    }
+    let mut val: u64 = 0
+    let mut i = 0
+    while i < width {
+        let b = u8_to_u64(src.at(offset + i) ?? to_u8(0))
+        val |= b << to_u64(i * 8)
+        i += 1
+    }
+    return Ok(val)
+}
+
+fn buf_read_be(src: ByteBuffer, offset: i64, width: i64) -> Result[u64, CompressErr] {
+    if offset < 0 || width < 0 || width > src.len() - offset {
+        return Err(CompressErr.Malformed)
+    }
+    let mut val: u64 = 0
+    let mut i = 0
+    while i < width {
+        let b = u8_to_u64(src.at(offset + i) ?? to_u8(0))
+        val = (val << 8) | b
+        i += 1
+    }
+    return Ok(val)
+}
+
+fn vec_i64_zeros(size: i64) -> Vec[i64] {
+    let v = Vec[i64].with_capacity(size)
+    let mut i = 0
+    while i < size {
+        v.push(0)
+        i += 1
+    }
+    return v
+}
+
+// ============================================================================
+// Pure-Kovar Checksums (CRC32 IEEE, CRC32C Castagnoli, Adler-32, XXH32, XXH64)
+// ============================================================================
+
+@no_alloc
+@pure
+fn crc32_ieee_step(mut crc: u32, byte: u8) -> u32 {
+    crc ^= u8_to_u32(byte)
+    let mut bit = 0
+    while bit < 8 {
+        let mask: u32 = if (crc & 1) != 0 { 0xedb88320 } else { 0 }
+        crc = (crc >> 1) ^ mask
+        bit += 1
+    }
+    return crc
+}
+
+@no_alloc
+@pure
+pub fn crc32_ieee_slice(data: []u8) -> u32 {
+    let mut crc: u32 = 0xffffffff
+    let mut i = 0
+    while i < data.len {
+        crc = crc32_ieee_step(crc, data[i])
+        i += 1
+    }
+    return crc ^ 0xffffffff
+}
+
+pub fn crc32_ieee_update(mut crc: u32, buf: ByteBuffer, start: i64, end: i64) -> u32 {
+    let mut state = crc ^ 0xffffffff
+    let mut i = start
+    while i < end {
+        state = crc32_ieee_step(state, buf.at(i) ?? to_u8(0))
+        i += 1
+    }
+    return state ^ 0xffffffff
+}
+
+pub fn crc32_ieee_bytes(buf: ByteBuffer, start: i64, end: i64) -> u32 {
+    return crc32_ieee_update(0, buf, start, end)
+}
+
+@no_alloc
+@pure
+fn crc32c_step(mut crc: u32, byte: u8) -> u32 {
+    crc ^= u8_to_u32(byte)
+    let mut bit = 0
+    while bit < 8 {
+        let mask: u32 = if (crc & 1) != 0 { 0x82f63b78 } else { 0 }
+        crc = (crc >> 1) ^ mask
+        bit += 1
+    }
+    return crc
+}
+
+@no_alloc
+@pure
+pub fn crc32c_slice(data: []u8) -> u32 {
+    let mut crc: u32 = 0xffffffff
+    let mut i = 0
+    while i < data.len {
+        crc = crc32c_step(crc, data[i])
+        i += 1
+    }
+    return crc ^ 0xffffffff
+}
+
+pub fn crc32c_bytes(buf: ByteBuffer, start: i64, end: i64) -> u32 {
+    let mut crc: u32 = 0xffffffff
+    let mut i = start
+    while i < end {
+        crc = crc32c_step(crc, buf.at(i) ?? to_u8(0))
+        i += 1
+    }
+    return crc ^ 0xffffffff
+}
+
+@no_alloc
+@pure
+pub fn adler32_slice(data: []u8) -> u32 {
+    let mut a: u32 = 1
+    let mut b: u32 = 0
+    let mut i = 0
+    while i < data.len {
+        a = (a + u8_to_u32(data[i])) % 65521
+        b = (b + a) % 65521
+        i += 1
+    }
+    return (b << 16) | a
+}
+
+pub fn adler32_bytes(buf: ByteBuffer, start: i64, end: i64) -> u32 {
+    let mut a: u32 = 1
+    let mut b: u32 = 0
+    let mut i = start
+    while i < end {
+        a = (a + u8_to_u32(buf.at(i) ?? to_u8(0))) % 65521
+        b = (b + a) % 65521
+        i += 1
+    }
+    return (b << 16) | a
+}
+
+// xxHash XXH32 (used by LZ4 Frame header, block, and content checksums).
+const XXH32_P1: u32 = 2654435761
+const XXH32_P2: u32 = 2246822519
+const XXH32_P3: u32 = 3266489917
+const XXH32_P4: u32 = 668265263
+const XXH32_P5: u32 = 374761393
+
+@no_alloc
+@pure
+fn xxh32_rotl(x: u32, r: u32) -> u32 {
+    return (x << r) | (x >> (32 - r))
+}
+
+@no_alloc
+@pure
+fn xxh32_round(acc: u32, lane: u32) -> u32 {
+    return xxh32_rotl(acc.wrapping_add(lane.wrapping_mul(XXH32_P2)), 13).wrapping_mul(XXH32_P1)
+}
+
+@no_alloc
+@pure
+fn slice_u32_le(data: []u8, pos: i64) -> u32 {
+    let b0 = u8_to_u32(data[pos])
+    let b1 = u8_to_u32(data[pos + 1]) << 8
+    let b2 = u8_to_u32(data[pos + 2]) << 16
+    let b3 = u8_to_u32(data[pos + 3]) << 24
+    return b0 | b1 | b2 | b3
+}
+
+@no_alloc
+@pure
+pub fn xxh32_slice(data: []u8, seed: u32) -> u32 {
+    let len = data.len
+    let mut pos = 0
+    let mut h32: u32 = 0
+    if len >= 16 {
+        let mut v1 = seed.wrapping_add(XXH32_P1).wrapping_add(XXH32_P2)
+        let mut v2 = seed.wrapping_add(XXH32_P2)
+        let mut v3 = seed
+        let mut v4 = seed.wrapping_sub(XXH32_P1)
+        while len - pos >= 16 {
+            v1 = xxh32_round(v1, slice_u32_le(data, pos))
+            v2 = xxh32_round(v2, slice_u32_le(data, pos + 4))
+            v3 = xxh32_round(v3, slice_u32_le(data, pos + 8))
+            v4 = xxh32_round(v4, slice_u32_le(data, pos + 12))
+            pos += 16
+        }
+        h32 = xxh32_rotl(v1, 1)
+            .wrapping_add(xxh32_rotl(v2, 7))
+            .wrapping_add(xxh32_rotl(v3, 12))
+            .wrapping_add(xxh32_rotl(v4, 18))
+    } else {
+        h32 = seed.wrapping_add(XXH32_P5)
+    }
+    h32 = h32.wrapping_add(to_u32(len))
+    while len - pos >= 4 {
+        h32 = h32.wrapping_add(slice_u32_le(data, pos).wrapping_mul(XXH32_P3))
+        h32 = xxh32_rotl(h32, 17).wrapping_mul(XXH32_P4)
+        pos += 4
+    }
+    while pos < len {
+        h32 = h32.wrapping_add(u8_to_u32(data[pos]).wrapping_mul(XXH32_P5))
+        h32 = xxh32_rotl(h32, 11).wrapping_mul(XXH32_P1)
+        pos += 1
+    }
+    h32 ^= h32 >> 15
+    h32 = h32.wrapping_mul(XXH32_P2)
+    h32 ^= h32 >> 13
+    h32 = h32.wrapping_mul(XXH32_P3)
+    h32 ^= h32 >> 16
+    return h32
+}
+
+fn buf_u32_le_unchecked(buf: ByteBuffer, pos: i64) -> u32 {
+    let b0 = u8_to_u32(buf.at(pos) ?? to_u8(0))
+    let b1 = u8_to_u32(buf.at(pos + 1) ?? to_u8(0)) << 8
+    let b2 = u8_to_u32(buf.at(pos + 2) ?? to_u8(0)) << 16
+    let b3 = u8_to_u32(buf.at(pos + 3) ?? to_u8(0)) << 24
+    return b0 | b1 | b2 | b3
+}
+
+pub fn xxh32_bytes(buf: ByteBuffer, start: i64, end: i64, seed: u32) -> u32 {
+    let len = end - start
+    let mut pos = start
+    let mut h32: u32 = 0
+    if len >= 16 {
+        let mut v1 = seed.wrapping_add(XXH32_P1).wrapping_add(XXH32_P2)
+        let mut v2 = seed.wrapping_add(XXH32_P2)
+        let mut v3 = seed
+        let mut v4 = seed.wrapping_sub(XXH32_P1)
+        while end - pos >= 16 {
+            v1 = xxh32_round(v1, buf_u32_le_unchecked(buf, pos))
+            v2 = xxh32_round(v2, buf_u32_le_unchecked(buf, pos + 4))
+            v3 = xxh32_round(v3, buf_u32_le_unchecked(buf, pos + 8))
+            v4 = xxh32_round(v4, buf_u32_le_unchecked(buf, pos + 12))
+            pos += 16
+        }
+        h32 = xxh32_rotl(v1, 1)
+            .wrapping_add(xxh32_rotl(v2, 7))
+            .wrapping_add(xxh32_rotl(v3, 12))
+            .wrapping_add(xxh32_rotl(v4, 18))
+    } else {
+        h32 = seed.wrapping_add(XXH32_P5)
+    }
+    h32 = h32.wrapping_add(to_u32(len))
+    while end - pos >= 4 {
+        h32 = h32.wrapping_add(buf_u32_le_unchecked(buf, pos).wrapping_mul(XXH32_P3))
+        h32 = xxh32_rotl(h32, 17).wrapping_mul(XXH32_P4)
+        pos += 4
+    }
+    while pos < end {
+        h32 = h32.wrapping_add(u8_to_u32(buf.at(pos) ?? to_u8(0)).wrapping_mul(XXH32_P5))
+        h32 = xxh32_rotl(h32, 11).wrapping_mul(XXH32_P1)
+        pos += 1
+    }
+    h32 ^= h32 >> 15
+    h32 = h32.wrapping_mul(XXH32_P2)
+    h32 ^= h32 >> 13
+    h32 = h32.wrapping_mul(XXH32_P3)
+    h32 ^= h32 >> 16
+    return h32
+}
+
+// xxHash XXH64 (used by Zstandard RFC 8878 content checksum: low 32 bits of XXH64(seed=0)).
+const XXH64_P1: u64 = 11400714785074694791
+const XXH64_P2: u64 = 14029467366897019727
+const XXH64_P3: u64 = 1609587929392839161
+const XXH64_P4: u64 = 9650029242287828579
+const XXH64_P5: u64 = 2870177450012600261
+
+@no_alloc
+@pure
+fn xxh64_rotl(word: u64, bits: u64) -> u64 {
+    return (word << bits) | (word >> (64 - bits))
+}
+
+@no_alloc
+@pure
+fn xxh64_round(acc: u64, word: u64) -> u64 {
+    return xxh64_rotl(acc.wrapping_add(word.wrapping_mul(XXH64_P2)), 31).wrapping_mul(XXH64_P1)
+}
+
+@no_alloc
+@pure
+fn xxh64_merge(acc: u64, lane: u64) -> u64 {
+    return (acc ^ xxh64_round(0, lane)).wrapping_mul(XXH64_P1).wrapping_add(XXH64_P4)
+}
+
+fn buf_u64_le_unchecked(buf: ByteBuffer, pos: i64) -> u64 {
+    let lo = u32_to_u64(buf_u32_le_unchecked(buf, pos))
+    let hi = u32_to_u64(buf_u32_le_unchecked(buf, pos + 4))
+    return lo | (hi << 32)
+}
+
+pub fn xxh64_bytes(buf: ByteBuffer, start: i64, end: i64, seed: u64) -> u64 {
+    let mut pos = start
+    let mut hash: u64 = 0
+    if end - start >= 32 {
+        let mut v1 = seed.wrapping_add(XXH64_P1).wrapping_add(XXH64_P2)
+        let mut v2 = seed.wrapping_add(XXH64_P2)
+        let mut v3 = seed
+        let mut v4 = seed.wrapping_sub(XXH64_P1)
+        while end - pos >= 32 {
+            v1 = xxh64_round(v1, buf_u64_le_unchecked(buf, pos))
+            v2 = xxh64_round(v2, buf_u64_le_unchecked(buf, pos + 8))
+            v3 = xxh64_round(v3, buf_u64_le_unchecked(buf, pos + 16))
+            v4 = xxh64_round(v4, buf_u64_le_unchecked(buf, pos + 24))
+            pos += 32
+        }
+        hash = xxh64_rotl(v1, 1)
+            .wrapping_add(xxh64_rotl(v2, 7))
+            .wrapping_add(xxh64_rotl(v3, 12))
+            .wrapping_add(xxh64_rotl(v4, 18))
+        hash = xxh64_merge(xxh64_merge(xxh64_merge(xxh64_merge(hash, v1), v2), v3), v4)
+    } else {
+        hash = seed.wrapping_add(XXH64_P5)
+    }
+    hash = hash.wrapping_add(to_u64(end - start))
+    while end - pos >= 8 {
+        hash ^= xxh64_round(0, buf_u64_le_unchecked(buf, pos))
+        hash = xxh64_rotl(hash, 27).wrapping_mul(XXH64_P1).wrapping_add(XXH64_P4)
+        pos += 8
+    }
+    if end - pos >= 4 {
+        hash ^= u32_to_u64(buf_u32_le_unchecked(buf, pos)).wrapping_mul(XXH64_P1)
+        hash = xxh64_rotl(hash, 23).wrapping_mul(XXH64_P2).wrapping_add(XXH64_P3)
+        pos += 4
+    }
+    while pos < end {
+        hash ^= u8_to_u64(buf.at(pos) ?? to_u8(0)).wrapping_mul(XXH64_P5)
+        hash = xxh64_rotl(hash, 11).wrapping_mul(XXH64_P1)
+        pos += 1
+    }
+    hash = (hash ^ (hash >> 33)).wrapping_mul(XXH64_P2)
+    hash = (hash ^ (hash >> 29)).wrapping_mul(XXH64_P3)
+    return hash ^ (hash >> 32)
+}
+
+// ============================================================================
+// Confined Archive Path Validation (KOV-42 openat2 RESOLVE_BENEATH semantics)
+// ============================================================================
+
+// Validates a relative archive entry path directly on raw bytes before String
+// conversion so embedded NUL bytes, Windows drive letters, backslashes, leading
+// slashes, `.` and `..` traversal segments are unconditionally blocked.
+pub fn validate_safe_archive_path_range(
+    raw: ByteBuffer,
+    start: i64,
+     mut end: i64,
+    allow_trailing_slash: bool,
+) -> Result[String, CompressErr] {
+    if start < 0 || end < start || end > raw.len() {
+        return Err(CompressErr.UnsafePath)
+    }
+    if allow_trailing_slash && end > start && u8_to_i64(raw.at(end - 1) ?? to_u8(0)) == 47 {
+        end -= 1
+    }
+    if start >= end {
+        return Err(CompressErr.UnsafePath)
+    }
+    let mut seg_start = start
+    let mut i = start
+    while i <= end {
+        let ch = if i < end { u8_to_i64(raw.at(i) ?? to_u8(0)) } else { 47 }
+        // Reject NUL (0), control chars (< 32, 127), backslash '\' (92), colon ':' (58)
+        if i < end && (ch <= 31 || ch == 127 || ch == 92 || ch == 58) {
+            return Err(CompressErr.UnsafePath)
+        }
+        if ch == 47 {
+            let width = i - seg_start
+            if width == 0 {
+                return Err(CompressErr.UnsafePath)
+            }
+            let first = u8_to_i64(raw.at(seg_start) ?? to_u8(0))
+            if first == 46 {
+                if width == 1 {
+                    return Err(CompressErr.UnsafePath)
+                }
+                if width == 2 && u8_to_i64(raw.at(seg_start + 1) ?? to_u8(0)) == 46 {
+                    return Err(CompressErr.UnsafePath)
+                }
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    let sub = raw.slice(start, end) catch { return Err(CompressErr.Malformed) }
+    defer sub.destroy()
+    let text = sub.to_str() catch { return Err(CompressErr.InvalidText) }
+    return Ok(text)
+}
+
+pub fn validate_safe_archive_path(path: String) -> Result[String, CompressErr] {
+    let raw = Bytes.from_str(path) catch { return Err(CompressErr.InvalidText) }
+    defer raw.destroy()
+    return validate_safe_archive_path_range(raw, 0, raw.len(), false)
+}
+
+// Caller-owned stack/inline buffer for `@no_alloc` hot-path compression and decompression
+// (mirrors `std.alloc.FixedBufferAllocator` without touching heap or `context.mem`).
+pub struct CompressFixedBuf {
+    pub data: [4096]u8,
+    pub len: i64,
+    pub capacity: i64,
+}
+
+impl CompressFixedBuf {
+    @no_alloc
+    @pure
+    pub fn create(capacity: i64) -> CompressFixedBuf {
+        let cap = if capacity < 0 { 0 } else if capacity > 4096 { 4096 } else { capacity }
+        return CompressFixedBuf {
+            data: [to_u8(0); 4096],
+            len: 0,
+            capacity: cap,
+        }
+    }
+
+    @no_alloc
+    @pure
+    pub fn at(self, index: i64) -> u8 {
+        if index < 0 || index >= self.len {
+            return to_u8(0)
+        }
+        return self.data[index]
+    }
+}

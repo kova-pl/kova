@@ -1,0 +1,161 @@
+//! Pure-Kovar RFC 1950 Zlib encoder and bounded decoder (`std.compress`).
+
+package std.compress
+
+import std.bytes.{Bytes, ByteBuffer}
+
+pub fn zlib_compress_into(out: ByteBuffer, input: ByteBuffer, start: i64, end: i64) -> Result[void, CompressErr] {
+    if start < 0 || end < start || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    // CMF = 0x78 (Deflate, 32 KiB window), FLG = 0x9c ((0x78*256 + 0x9c) % 31 == 0)
+    try buf_push_i64(out, 0x78)
+    try buf_push_i64(out, 0x9c)
+    try deflate_compress_into(out, input, start, end)
+    let adler = adler32_bytes(input, start, end)
+    try buf_put_be(out, u32_to_u64(adler), 4)
+    return Ok(void)
+}
+
+pub fn zlib_compress_bytes(input: ByteBuffer) -> Result[ByteBuffer, CompressErr] {
+    let out = try buf_new_cap(input.len() / 2 + 16)
+    zlib_compress_into(out, input, 0, input.len()) catch err {
+        out.destroy()
+        return Err(err)
+    }
+    return Ok(out)
+}
+
+pub fn zlib_decompress_into(
+    out: ByteBuffer,
+    input: ByteBuffer,
+    start: i64,
+    end: i64,
+    limits: DecompressLimits,
+) -> Result[void, CompressErr] {
+    if start < 0 || end - start < 6 || end > input.len() {
+        return Err(CompressErr.Malformed)
+    }
+    let cmf = u8_to_i64(input.at(start) ?? to_u8(0))
+    let flg = u8_to_i64(input.at(start + 1) ?? to_u8(0))
+    if (cmf & 15) != 8 || (cmf >> 4) > 7 || (cmf * 256 + flg) % 31 != 0 {
+        return Err(CompressErr.Malformed)
+    }
+    if (flg & 32) != 0 {
+        return Err(CompressErr.Unsupported)
+    }
+    let window = 1 << ((cmf >> 4) + 8)
+    try limits.check_window(window)
+
+    let out_start = out.len()
+    let payload_end = end - 4
+    let after = try deflate_decompress_stream_at(out, input, start + 2, payload_end, window, limits)
+    if after != payload_end {
+        return Err(CompressErr.Malformed)
+    }
+    let expected = u64_to_u32(try buf_read_be(input, payload_end, 4))
+    let actual = adler32_bytes(out, out_start, out.len())
+    if expected != actual {
+        return Err(CompressErr.ChecksumMismatch)
+    }
+    return Ok(void)
+}
+
+pub fn zlib_decompress_bytes(input: ByteBuffer, limits: DecompressLimits) -> Result[ByteBuffer, CompressErr] {
+    let out = try buf_new_cap(64)
+    zlib_decompress_into(out, input, 0, input.len(), limits) catch err {
+        out.destroy()
+        return Err(err)
+    }
+    return Ok(out)
+}
+
+pub struct ZlibCompressor {
+    buffer: ByteBuffer,
+    finished: bool,
+}
+
+impl ZlibCompressor {
+    pub fn create() -> Result[ZlibCompressor, CompressErr] {
+        return Ok(ZlibCompressor { buffer: try buf_new_cap(256), finished: false })
+    }
+
+    pub fn destroy(self) -> void {
+        self.buffer.destroy()
+    }
+}
+
+impl Compressor for ZlibCompressor {
+    pub fn compress_step(
+        mut self,
+        src: ByteBuffer,
+        src_pos: i64,
+        src_end: i64,
+        dst: ByteBuffer,
+        finish: bool,
+    ) -> Result[StreamStep, CompressErr] {
+        if self.finished {
+            return Ok(StreamStep { status: StreamStatus.Done, consumed: 0, produced: 0 })
+        }
+        let take = src_end - src_pos
+        if take > 0 {
+            try buf_append_range(self.buffer, src, src_pos, take)
+        }
+        if !finish {
+            return Ok(StreamStep { status: StreamStatus.NeedInput, consumed: take, produced: 0 })
+        }
+        let before = dst.len()
+        try zlib_compress_into(dst, self.buffer, 0, self.buffer.len())
+        self.buffer.clear()
+        self.finished = true
+        return Ok(StreamStep {
+            status: StreamStatus.Done,
+            consumed: take,
+            produced: dst.len() - before,
+        })
+    }
+
+    pub fn reset(mut self) -> void {
+        self.buffer.clear()
+        self.finished = false
+    }
+}
+
+pub struct ZlibDecompressor {
+    done: bool,
+}
+
+impl ZlibDecompressor {
+    @no_alloc
+    @pure
+    pub fn create() -> ZlibDecompressor {
+        return ZlibDecompressor { done: false }
+    }
+}
+
+impl Decompressor for ZlibDecompressor {
+    pub fn decompress_step(
+        mut self,
+        src: ByteBuffer,
+        src_pos: i64,
+        src_end: i64,
+        dst: ByteBuffer,
+        limits: DecompressLimits,
+    ) -> Result[StreamStep, CompressErr] {
+        if self.done {
+            return Ok(StreamStep { status: StreamStatus.Done, consumed: 0, produced: 0 })
+        }
+        let before = dst.len()
+        try zlib_decompress_into(dst, src, src_pos, src_end, limits)
+        self.done = true
+        return Ok(StreamStep {
+            status: StreamStatus.Done,
+            consumed: src_end - src_pos,
+            produced: dst.len() - before,
+        })
+    }
+
+    pub fn reset(mut self) -> void {
+        self.done = false
+    }
+}

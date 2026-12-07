@@ -1,8 +1,21 @@
-//! Quota-gated stored gzip, LZSS, and single-entry ustar for text payloads.
-//! Gzip and ustar use hex transport because bootstrap String cannot carry NUL.
-//! Decode the hex with std.encoding for the standard binary wire format.
+//! Pure-Kovar streaming compression codecs (`Deflate`, `Gzip`, `Zlib`, `Zstd`,
+//! `LZ4`, `Brotli`) and confined multi-entry archive readers/writers (`Tar`, `Zip`).
+//! Preserves legacy hex-transport stored gzip, LZ1, and single-entry ustar helpers
+//! for backward compatibility.
 
 package std.compress
+
+import types
+import deflate
+import gzip
+import zlib
+import zstd_fse
+import zstd_block
+import zstd
+import lz4
+import brotli
+import tar
+import zip
 
 import std.encoding
 import std.fmt
@@ -84,11 +97,12 @@ pub fn gzip_wrap_stored(data: String) -> String {
     return output.finish()
 }
 
-// Accepts a single member with no optional header fields and valid UTF-8 data.
+// Accepts a hex-encoded RFC 1952 gzip member (stored, fixed Huffman, or dynamic Huffman)
+// with no optional header fields and valid UTF-8 data, bounded by `max_bytes`.
 pub fn gzip_unwrap_bounded(blob: String, max_bytes: i64) -> Result[String, CompressErr] {
     if max_bytes < 0 { return Err(CompressErr.QuotaExceeded) }
     let input = ByteString.from_str(blob)
-    if input.len() < 46 || input.len() % 2 != 0 || try read_wire_le(input, 0, 2) != 0x8b1f {
+    if input.len() < 36 || input.len() % 2 != 0 || try read_wire_le(input, 0, 2) != 0x8b1f {
         return Err(CompressErr.Malformed)
     }
     let method = try read_wire_le(input, 4, 1)
@@ -98,34 +112,38 @@ pub fn gzip_unwrap_bounded(blob: String, max_bytes: i64) -> Result[String, Compr
     if (flags & 224) != 0 { return Err(CompressErr.Malformed) }
     if method != 8 || (flags & 30) != 0 { return Err(CompressErr.Unsupported) }
 
-    let trailer = input.len() - 16
-    let payload = StringWriter.create()
-    defer payload.close()
-    let mut offset = 20
-    let mut expanded = 0
-    while true {
-        if trailer - offset < 10 { return Err(CompressErr.Malformed) }
-        let header = try read_wire_le(input, offset, 1)
-        if (header & 6) == 6 { return Err(CompressErr.Malformed) }
-        if (header & 6) != 0 { return Err(CompressErr.Unsupported) }
-        let count = try read_wire_le(input, offset + 2, 2)
-        let complement = try read_wire_le(input, offset + 6, 2)
-        offset += 10
-        if count + complement != 65535 || count * 2 > trailer - offset {
-            return Err(CompressErr.Malformed)
-        }
-        if count > max_bytes - expanded { return Err(CompressErr.QuotaExceeded) }
-        compress_write(payload, byte_slice(blob, offset, offset + count * 2))
-        offset += count * 2
-        expanded += count
-        if (header & 1) != 0 { break }
+    let raw_bs = hex_decode(blob) catch { return Err(CompressErr.Malformed) }
+    let raw_bytes = raw_bs.to_bytes() catch { return Err(CompressErr.QuotaExceeded) }
+    defer raw_bytes.destroy()
+    if raw_bytes.len() < 18 {
+        return Err(CompressErr.Malformed)
     }
-    if offset != trailer { return Err(CompressErr.Malformed) }
-    let crc = try read_wire_le(input, trailer, 4)
-    let isize = try read_wire_le(input, trailer + 8, 4)
-    if isize != builtin.to[i64](builtin.truncate[u32](expanded)) { return Err(CompressErr.ChecksumMismatch) }
-    let data = try decoded_text(payload.finish())
-    if crc != builtin.bitcast[i64](crc32_str(data)) { return Err(CompressErr.ChecksumMismatch) }
+    let out = try buf_new_cap(if max_bytes < 256 { max_bytes } else { 256 })
+    defer out.destroy()
+    let limits = DecompressLimits {
+        max_output_bytes: max_bytes,
+        max_expansion_ratio: 0,
+        max_window_bytes: 32768,
+        max_entries: 1,
+    }
+    let after = try deflate_decompress_stream_at(out, raw_bytes, 10, raw_bytes.len() - 8, 32768, limits)
+    if after != raw_bytes.len() - 8 {
+        return Err(CompressErr.Malformed)
+    }
+    let crc = u64_to_u32(try buf_read_le(raw_bytes, after, 4))
+    let isize = u64_to_u32(try buf_read_le(raw_bytes, after + 4, 4))
+    if isize != to_u32(out.len()) {
+        return Err(CompressErr.ChecksumMismatch)
+    }
+    let actual_crc = crc32_ieee_bytes(out, 0, out.len())
+    if crc != actual_crc {
+        return Err(CompressErr.ChecksumMismatch)
+    }
+    // Reject embedded NUL bytes to match `ByteString.as_text()` legacy contract
+    if let Some(_nul_idx) = out.index_of_byte(to_u8(0), 0) {
+        return Err(CompressErr.InvalidText)
+    }
+    let data = out.to_str() catch { return Err(CompressErr.InvalidText) }
     return Ok(data)
 }
 

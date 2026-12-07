@@ -1,0 +1,616 @@
+//! Pure-Kovar multi-entry `ZipReader` and `ZipWriter` supporting Stored, DEFLATE,
+//! and Zstandard entries with 3-layer 42.zip bomb & Zip-Slip defenses (`std.compress`).
+
+package std.compress
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+
+const ZIP_LOCAL_SIG: u64 = 0x04034b50
+const ZIP_CENTRAL_SIG: u64 = 0x02014b50
+const ZIP_EOCD_SIG: u64 = 0x06054b50
+const ZIP_UTF8_FLAG: u64 = 0x0800
+
+pub enum ZipMethod {
+    Stored,
+    Deflate,
+    Zstd,
+}
+
+@no_alloc
+@pure
+fn zip_method_code(method: ZipMethod) -> i64 {
+    return match method {
+        ZipMethod.Stored => 0,
+        ZipMethod.Deflate => 8,
+        ZipMethod.Zstd => 93,
+    }
+}
+
+pub struct ZipArchiveEntry {
+    pub path: String,
+    pub data: ByteBuffer,
+    pub method: ZipMethod,
+    pub crc32: u32,
+}
+
+impl ZipArchiveEntry {
+    pub fn destroy(self) -> void {
+        self.data.destroy()
+    }
+}
+
+struct ZipWrittenRecord {
+    path_bytes: ByteBuffer,
+    method_code: i64,
+    crc: u32,
+    comp_size: i64,
+    uncomp_size: i64,
+    local_offset: i64,
+}
+
+impl ZipWrittenRecord {
+    fn destroy(self) -> void {
+        self.path_bytes.destroy()
+    }
+}
+
+pub struct ZipWriter {
+    out: ByteBuffer,
+    records: Vec[ZipWrittenRecord],
+    finished: bool,
+}
+
+impl ZipWriter {
+    pub fn create() -> Result[ZipWriter, CompressErr] {
+        return Ok(ZipWriter {
+            out: try buf_new_cap(512),
+            records: Vec[ZipWrittenRecord].with_capacity(8),
+            finished: false,
+        })
+    }
+
+    pub fn add_file(
+        mut self,
+        path: String,
+        data: ByteBuffer,
+        method: ZipMethod,
+    ) -> Result[ZipWriter, CompressErr] {
+        if self.finished {
+            return Err(CompressErr.Malformed)
+        }
+        let safe_path = try validate_safe_archive_path(path)
+        let path_bytes = Bytes.from_str(safe_path) catch { return Err(CompressErr.InvalidText) }
+        if path_bytes.len() > 65535 {
+            path_bytes.destroy()
+            return Err(CompressErr.Unsupported)
+        }
+
+        let payload = buf_new_cap(data.len() / 2 + 32) catch err {
+            path_bytes.destroy()
+            return Err(err)
+        }
+        defer payload.destroy()
+
+        let mcode = zip_method_code(method)
+        if mcode == 0 {
+            buf_append_range(payload, data, 0, data.len()) catch err {
+                path_bytes.destroy()
+                return Err(err)
+            }
+        } else if mcode == 8 {
+            deflate_compress_into(payload, data, 0, data.len()) catch err {
+                path_bytes.destroy()
+                return Err(err)
+            }
+        } else {
+            zstd_compress_into(payload, data, 0, data.len()) catch err {
+                path_bytes.destroy()
+                return Err(err)
+            }
+        }
+
+        let crc = crc32_ieee_bytes(data, 0, data.len())
+        let comp_size = payload.len()
+        let uncomp_size = data.len()
+        let local_offset = self.out.len()
+        let version_needed: u64 = if mcode == 93 { 63 } else { 20 }
+
+        // Local File Header (30 bytes + filename)
+        let write_hdr = (|| -> Result[void, CompressErr] {
+            try buf_put_le(self.out, ZIP_LOCAL_SIG, 4)
+            try buf_put_le(self.out, version_needed, 2)
+            try buf_put_le(self.out, ZIP_UTF8_FLAG, 2)
+            try buf_put_le(self.out, to_u64(mcode), 2)
+            try buf_put_le(self.out, 0, 2) // mod time
+            try buf_put_le(self.out, 0, 2) // mod date
+            try buf_put_le(self.out, u32_to_u64(crc), 4)
+            try buf_put_le(self.out, to_u64(comp_size), 4)
+            try buf_put_le(self.out, to_u64(uncomp_size), 4)
+            try buf_put_le(self.out, to_u64(path_bytes.len()), 2)
+            try buf_put_le(self.out, 0, 2) // extra len
+            try buf_append_range(self.out, path_bytes, 0, path_bytes.len())
+            try buf_append_range(self.out, payload, 0, comp_size)
+            return Ok(void)
+        })()
+        write_hdr catch err {
+            path_bytes.destroy()
+            return Err(err)
+        }
+
+        self.records.push(ZipWrittenRecord {
+            path_bytes: path_bytes,
+            method_code: mcode,
+            crc: crc,
+            comp_size: comp_size,
+            uncomp_size: uncomp_size,
+            local_offset: local_offset,
+        })
+        return Ok(self)
+    }
+
+    pub fn finish(mut self) -> Result[ByteBuffer, CompressErr] {
+        if self.finished {
+            return Ok(self.out)
+        }
+        let cd_offset = self.out.len()
+        let count = self.records.len()
+        if count > 65535 {
+            return Err(CompressErr.Unsupported)
+        }
+        let mut i = 0
+        while i < count {
+            if let Some(rec) = self.records.get(i) {
+                let ver: u64 = if rec.method_code == 93 { 63 } else { 20 }
+                // Unix regular file mode 0100644 (`0x81a4 << 16`)
+                let ext_attr: u64 = 0x81a40000
+                try buf_put_le(self.out, ZIP_CENTRAL_SIG, 4)
+                try buf_put_le(self.out, (3 << 8) | ver, 2) // version made by: Unix (3)
+                try buf_put_le(self.out, ver, 2)
+                try buf_put_le(self.out, ZIP_UTF8_FLAG, 2)
+                try buf_put_le(self.out, to_u64(rec.method_code), 2)
+                try buf_put_le(self.out, 0, 2)
+                try buf_put_le(self.out, 0, 2)
+                try buf_put_le(self.out, u32_to_u64(rec.crc), 4)
+                try buf_put_le(self.out, to_u64(rec.comp_size), 4)
+                try buf_put_le(self.out, to_u64(rec.uncomp_size), 4)
+                try buf_put_le(self.out, to_u64(rec.path_bytes.len()), 2)
+                try buf_put_le(self.out, 0, 2) // extra len
+                try buf_put_le(self.out, 0, 2) // comment len
+                try buf_put_le(self.out, 0, 2) // disk number
+                try buf_put_le(self.out, 0, 2) // internal attrs
+                try buf_put_le(self.out, ext_attr, 4)
+                try buf_put_le(self.out, to_u64(rec.local_offset), 4)
+                try buf_append_range(self.out, rec.path_bytes, 0, rec.path_bytes.len())
+            }
+            i += 1
+        }
+        let cd_size = self.out.len() - cd_offset
+        // End of Central Directory Record (22 bytes)
+        try buf_put_le(self.out, ZIP_EOCD_SIG, 4)
+        try buf_put_le(self.out, 0, 2)
+        try buf_put_le(self.out, 0, 2)
+        try buf_put_le(self.out, to_u64(count), 2)
+        try buf_put_le(self.out, to_u64(count), 2)
+        try buf_put_le(self.out, to_u64(cd_size), 4)
+        try buf_put_le(self.out, to_u64(cd_offset), 4)
+        try buf_put_le(self.out, 0, 2)
+
+        i = 0
+        while i < count {
+            if let Some(rec) = self.records.get(i) {
+                rec.destroy()
+            }
+            i += 1
+        }
+        self.records.clear()
+        self.finished = true
+        return Ok(self.out)
+    }
+
+    pub fn destroy(self) -> void {
+        let records = self.records
+        let out = self.out
+        let mut i = 0
+        while i < records.len() {
+            if let Some(rec) = records.get(i) {
+                rec.destroy()
+            }
+            i += 1
+        }
+        records.destroy()
+        out.destroy()
+    }
+}
+
+struct ZipCentralMeta {
+    name_start: i64,
+    name_len: i64,
+    flags: i64,
+    method_code: i64,
+    crc: u32,
+    comp_size: i64,
+    uncomp_size: i64,
+    local_offset: i64,
+    ext_attr: u64,
+    is_dir: bool,
+}
+
+fn zip_find_eocd(archive: ByteBuffer) -> Result[i64, CompressErr] {
+    let total = archive.len()
+    if total < 22 {
+        return Err(CompressErr.Malformed)
+    }
+    let min_pos = if total > 65557 { total - 65557 } else { 0 }
+    let mut pos = total - 22
+    while pos >= min_pos {
+        let sig = try buf_read_le(archive, pos, 4)
+        if sig == ZIP_EOCD_SIG {
+            let comment_len = u64_to_i64(try buf_read_le(archive, pos + 20, 2))
+            if pos + 22 + comment_len == total {
+                return Ok(pos)
+            }
+        }
+        pos -= 1
+    }
+    return Err(CompressErr.Malformed)
+}
+
+// Parses ZIP64 Extra Field `0x0001` when 32-bit fields hold `0xffffffff`.
+fn zip_parse_zip64_extra(
+    archive: ByteBuffer,
+    extra_start: i64,
+    extra_len: i64,
+    mut uncomp_size: i64,
+    mut comp_size: i64,
+    mut local_offset: i64,
+) -> Result[(i64, i64, i64), CompressErr] {
+    let end = extra_start + extra_len
+    let mut pos = extra_start
+    while pos + 4 <= end {
+        let header_id = u64_to_i64(try buf_read_le(archive, pos, 2))
+        let data_size = u64_to_i64(try buf_read_le(archive, pos + 2, 2))
+        pos += 4
+        if data_size > end - pos {
+            return Err(CompressErr.Malformed)
+        }
+        if header_id == 1 {
+            let mut fpos = pos
+            let fend = pos + data_size
+            if uncomp_size == 4294967295 {
+                if fend - fpos < 8 { return Err(CompressErr.Malformed) }
+                uncomp_size = u64_to_i64(try buf_read_le(archive, fpos, 8))
+                fpos += 8
+            }
+            if comp_size == 4294967295 {
+                if fend - fpos < 8 { return Err(CompressErr.Malformed) }
+                comp_size = u64_to_i64(try buf_read_le(archive, fpos, 8))
+                fpos += 8
+            }
+            if local_offset == 4294967295 {
+                if fend - fpos < 8 { return Err(CompressErr.Malformed) }
+                local_offset = u64_to_i64(try buf_read_le(archive, fpos, 8))
+            }
+            return Ok((uncomp_size, comp_size, local_offset))
+        }
+        pos += data_size
+    }
+    return Ok((uncomp_size, comp_size, local_offset))
+}
+
+pub struct ZipReader {
+    archive: ByteBuffer,
+    entries: Vec[ZipCentralMeta],
+    cursor: i64,
+    bytes_unpacked: i64,
+}
+
+impl ZipReader {
+    pub fn open(archive: ByteBuffer, limits: DecompressLimits) -> Result[ZipReader, CompressErr] {
+        let eocd_pos = try zip_find_eocd(archive)
+        let disk_num = u64_to_i64(try buf_read_le(archive, eocd_pos + 4, 2))
+        let cd_disk = u64_to_i64(try buf_read_le(archive, eocd_pos + 6, 2))
+        if disk_num != 0 || cd_disk != 0 {
+            return Err(CompressErr.Unsupported)
+        }
+        let total_entries = u64_to_i64(try buf_read_le(archive, eocd_pos + 10, 2))
+        let cd_size = u64_to_i64(try buf_read_le(archive, eocd_pos + 12, 4))
+        let cd_offset = u64_to_i64(try buf_read_le(archive, eocd_pos + 16, 4))
+
+        if limits.max_entries > 0 && total_entries > limits.max_entries {
+            return Err(CompressErr.QuotaExceeded)
+        }
+        if cd_offset < 0 || cd_size < 0 || cd_offset > eocd_pos || cd_size > eocd_pos - cd_offset {
+            return Err(CompressErr.Malformed)
+        }
+
+        let metas = Vec[ZipCentralMeta].with_capacity(total_entries)
+        let mut pos = cd_offset
+        let cd_end = cd_offset + cd_size
+        let mut idx = 0
+        while idx < total_entries {
+            if cd_end - pos < 46 {
+                metas.destroy()
+                return Err(CompressErr.Malformed)
+            }
+            let sig = buf_read_le(archive, pos, 4) catch err {
+                metas.destroy()
+                return Err(err)
+            }
+            if sig != ZIP_CENTRAL_SIG {
+                metas.destroy()
+                return Err(CompressErr.Malformed)
+            }
+            let ver_made = u64_to_i64(buf_read_le(archive, pos + 4, 2) catch { 0 })
+            let flags = u64_to_i64(buf_read_le(archive, pos + 8, 2) catch { 0 })
+            let method_code = u64_to_i64(buf_read_le(archive, pos + 10, 2) catch { 0 })
+            let crc = u64_to_u32(buf_read_le(archive, pos + 16, 4) catch { 0 })
+            let mut comp_size = u64_to_i64(buf_read_le(archive, pos + 20, 4) catch { 0 })
+            let mut uncomp_size = u64_to_i64(buf_read_le(archive, pos + 24, 4) catch { 0 })
+            let name_len = u64_to_i64(buf_read_le(archive, pos + 28, 2) catch { 0 })
+            let extra_len = u64_to_i64(buf_read_le(archive, pos + 30, 2) catch { 0 })
+            let comment_len = u64_to_i64(buf_read_le(archive, pos + 32, 2) catch { 0 })
+            let ext_attr = buf_read_le(archive, pos + 38, 4) catch { 0 }
+            let mut local_offset = u64_to_i64(buf_read_le(archive, pos + 42, 4) catch { 0 })
+
+            let var_total = name_len + extra_len + comment_len
+            if var_total > cd_end - (pos + 46) {
+                metas.destroy()
+                return Err(CompressErr.Malformed)
+            }
+            // Reject encrypted entries (bit 0)
+            if (flags & 1) != 0 {
+                metas.destroy()
+                return Err(CompressErr.Unsupported)
+            }
+            // Reject Unix symlinks (`S_IFMT == 0o120000 == 0xa000` in upper 16 bits when host_os == 3 Unix)
+            if (ver_made >> 8) == 3 {
+                let unix_mode = (u64_to_i64(ext_attr) >> 16) & 0xf000
+                if unix_mode == 0xa000 {
+                    metas.destroy()
+                    return Err(CompressErr.UnsafePath)
+                }
+            }
+            if uncomp_size == 4294967295 || comp_size == 4294967295 || local_offset == 4294967295 {
+                let z64 = zip_parse_zip64_extra(
+                    archive,
+                    pos + 46 + name_len,
+                    extra_len,
+                    uncomp_size,
+                    comp_size,
+                    local_offset,
+                ) catch err {
+                    metas.destroy()
+                    return Err(err)
+                }
+                let (u64_sz, c64_sz, off64) = z64
+                uncomp_size = u64_sz
+                comp_size = c64_sz
+                local_offset = off64
+            }
+            let name_start = pos + 46
+            let is_dir = name_len > 0 && u8_to_i64(archive.at(name_start + name_len - 1) ?? to_u8(0)) == 47
+            // Validate path safety immediately at open time!
+            let _safe = validate_safe_archive_path_range(archive, name_start, name_start + name_len, is_dir) catch err {
+                metas.destroy()
+                return Err(err)
+            }
+
+            metas.push(ZipCentralMeta {
+                name_start: name_start,
+                name_len: name_len,
+                flags: flags,
+                method_code: method_code,
+                crc: crc,
+                comp_size: comp_size,
+                uncomp_size: uncomp_size,
+                local_offset: local_offset,
+                ext_attr: ext_attr,
+                is_dir: is_dir,
+            })
+            pos += 46 + var_total
+            idx += 1
+        }
+        if pos != cd_end {
+            metas.destroy()
+            return Err(CompressErr.Malformed)
+        }
+
+        // Layer-1 `42.zip` overlapping local-header bomb check:
+        // Verify every local header span `[local_offset, local_end)` lies strictly before `cd_offset`
+        // AND no two Central Directory entries alias/overlap the same compressed byte range!
+        let spans_start = Vec[i64].with_capacity(total_entries)
+        defer spans_start.destroy()
+        let spans_end = Vec[i64].with_capacity(total_entries)
+        defer spans_end.destroy()
+
+        let mut i = 0
+        while i < total_entries {
+            if let Some(m) = metas.get(i) {
+                if m.local_offset < 0 || cd_offset - m.local_offset < 30 {
+                    metas.destroy()
+                    return Err(CompressErr.Malformed)
+                }
+                let lsig = buf_read_le(archive, m.local_offset, 4) catch err {
+                    metas.destroy()
+                    return Err(err)
+                }
+                if lsig != ZIP_LOCAL_SIG {
+                    metas.destroy()
+                    return Err(CompressErr.Malformed)
+                }
+                let lname_len = u64_to_i64(buf_read_le(archive, m.local_offset + 26, 2) catch { 0 })
+                let lextra_len = u64_to_i64(buf_read_le(archive, m.local_offset + 28, 2) catch { 0 })
+                let data_start = m.local_offset + 30 + lname_len + lextra_len
+                if m.comp_size < 0 || data_start > cd_offset || m.comp_size > cd_offset - data_start {
+                    metas.destroy()
+                    return Err(CompressErr.Malformed)
+                }
+                let span_end = data_start + m.comp_size
+                // Check against previously seen spans for overlap (`42.zip` kernel reuse detection)
+                let mut j = 0
+                while j < spans_start.len() {
+                    let s0 = spans_start.get(j) ?? 0
+                    let e0 = spans_end.get(j) ?? 0
+                    if m.local_offset < e0 && span_end > s0 {
+                        metas.destroy()
+                        return Err(CompressErr.QuotaExceeded)
+                    }
+                    j += 1
+                }
+                spans_start.push(m.local_offset)
+                spans_end.push(span_end)
+            }
+            i += 1
+        }
+
+        return Ok(ZipReader {
+            archive: archive,
+            entries: metas,
+            cursor: 0,
+            bytes_unpacked: 0,
+        })
+    }
+
+    pub fn entry_count(self) -> i64 {
+        return self.entries.len()
+    }
+
+    pub fn next_entry(mut self, limits: DecompressLimits) -> Result[(ZipReader, Option[ZipArchiveEntry]), CompressErr] {
+        while self.cursor < self.entries.len() {
+            let Some(entry_meta) = self.entries.get(self.cursor) else {
+                self.cursor = self.entries.len()
+                return Ok((self, None))
+            }
+            self.cursor += 1
+            if entry_meta.is_dir {
+                // Directory entries carry zero payload; skip to next regular file or validate empty
+                if entry_meta.uncomp_size != 0 {
+                    return Err(CompressErr.Malformed)
+                }
+            } else {
+                let safe_path = try validate_safe_archive_path_range(
+                    self.archive,
+                    entry_meta.name_start,
+                    entry_meta.name_start + entry_meta.name_len,
+                    false,
+                )
+                let lname_len = u64_to_i64(try buf_read_le(self.archive, entry_meta.local_offset + 26, 2))
+                let lextra_len = u64_to_i64(try buf_read_le(self.archive, entry_meta.local_offset + 28, 2))
+                let data_start = entry_meta.local_offset + 30 + lname_len + lextra_len
+                let data_end = data_start + entry_meta.comp_size
+
+                let rem_budget = limits.max_output_bytes - self.bytes_unpacked
+                if limits.max_output_bytes < 0 || entry_meta.uncomp_size < 0 || entry_meta.uncomp_size > rem_budget {
+                    return Err(CompressErr.QuotaExceeded)
+                }
+                let entry_limits = DecompressLimits {
+                    max_output_bytes: rem_budget,
+                    max_expansion_ratio: limits.max_expansion_ratio,
+                    max_window_bytes: limits.max_window_bytes,
+                    max_entries: limits.max_entries,
+                }
+
+                let out = try buf_new_cap(if entry_meta.uncomp_size < 4096 { entry_meta.uncomp_size } else { 4096 })
+                let method_enum = if entry_meta.method_code == 0 {
+                    ZipMethod.Stored
+                } else if entry_meta.method_code == 8 {
+                    ZipMethod.Deflate
+                } else if entry_meta.method_code == 93 {
+                    ZipMethod.Zstd
+                } else {
+                    out.destroy()
+                    return Err(CompressErr.Unsupported)
+                }
+
+                if entry_meta.method_code == 0 {
+                    if entry_meta.comp_size != entry_meta.uncomp_size {
+                        out.destroy()
+                        return Err(CompressErr.Malformed)
+                    }
+                    entry_limits.check_output_step(entry_meta.comp_size, 0, entry_meta.uncomp_size) catch err {
+                        out.destroy()
+                        return Err(err)
+                    }
+                    buf_append_range(out, self.archive, data_start, entry_meta.comp_size) catch err {
+                        out.destroy()
+                        return Err(err)
+                    }
+                } else if entry_meta.method_code == 8 {
+                    let after = deflate_decompress_stream_at(
+                        out,
+                        self.archive,
+                        data_start,
+                        data_end,
+                        32768,
+                        entry_limits,
+                    ) catch err {
+                        out.destroy()
+                        return Err(err)
+                    }
+                    if after != data_end {
+                        out.destroy()
+                        return Err(CompressErr.Malformed)
+                    }
+                } else {
+                    zstd_decompress_into(out, self.archive, data_start, data_end, entry_limits) catch err {
+                        out.destroy()
+                        return Err(err)
+                    }
+                }
+
+                if out.len() != entry_meta.uncomp_size {
+                    out.destroy()
+                    return Err(CompressErr.Malformed)
+                }
+                let actual_crc = crc32_ieee_bytes(out, 0, out.len())
+                if actual_crc != entry_meta.crc {
+                    out.destroy()
+                    return Err(CompressErr.ChecksumMismatch)
+                }
+                self.bytes_unpacked += out.len()
+                return Ok((self, Some(ZipArchiveEntry {
+                    path: safe_path,
+                    data: out,
+                    method: method_enum,
+                    crc32: actual_crc,
+                })))
+            }
+        }
+        return Ok((self, None))
+    }
+
+    pub fn destroy(self) -> void {
+        self.entries.destroy()
+    }
+}
+
+pub fn zip_unpack_all_bytes(
+    archive: ByteBuffer,
+    limits: DecompressLimits,
+) -> Result[Vec[ZipArchiveEntry], CompressErr] {
+    let mut reader = try ZipReader.open(archive, limits)
+    let out = Vec[ZipArchiveEntry].with_capacity(reader.entry_count())
+    while true {
+        let step = reader.next_entry(limits) catch err {
+            reader.destroy()
+            let mut i = 0
+            while i < out.len() {
+                if let Some(e) = out.get(i) {
+                    e.destroy()
+                }
+                i += 1
+            }
+            out.destroy()
+            return Err(err)
+        }
+        let (r2, item_opt) = step
+        reader = r2
+        match item_opt {
+            Some(entry) => { out.push(entry) },
+            None => { break },
+        }
+    }
+    reader.destroy()
+    return Ok(out)
+}

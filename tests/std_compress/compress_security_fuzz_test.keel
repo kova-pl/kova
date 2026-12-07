@@ -1,0 +1,422 @@
+//! Negative security gates & deterministic fuzzing suite for `std.compress` (KOV-71):
+//! 1. High-ratio compression bombs & `42.zip` overlapping Central Directory bombs;
+//! 2. Zip-Slip, Tar-Slip, PAX `path=` override escape, and Unix/USTAR symlink breakout;
+//! 3. Prefix-truncation & xorshift64* mutation fuzzing across all 6 codecs & 2 archives.
+
+package tests.std_compress.security_fuzz_test
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.compress
+
+fn fail_now() -> ByteBuffer {
+    assert_eq(0, 1)
+    return Bytes.with_capacity(0) catch { assert_eq(0, 1); fail_now() }
+}
+
+fn put_le_raw(b: ByteBuffer, mut v: u64, width: i64) -> void {
+    let mut i = 0
+    while i < width {
+        b.push_byte((v & 255) as u8) catch { assert_eq(0, 1) }
+        v >>= 8
+        i += 1
+    }
+}
+
+fn is_quota_exceeded[T](res: Result[T, CompressErr]) -> bool {
+    return match res {
+        Err(CompressErr.QuotaExceeded) => true,
+        _ => false,
+    }
+}
+
+fn is_unsafe_path[T](res: Result[T, CompressErr]) -> bool {
+    return match res {
+        Err(CompressErr.UnsafePath) => true,
+        _ => false,
+    }
+}
+
+fn verify_bomb_defenses() -> void {
+    // 1. High-expansion single-stream bomb (128 KiB of zeros compresses to < 60 bytes -> > 2000:1 ratio!)
+    let zeros = Bytes.with_capacity(32768) catch { fail_now() }
+    defer zeros.destroy()
+    let mut i = 0
+    while i < 32768 {
+        zeros.push_byte(0 as u8) catch { assert_eq(0, 1) }
+        i += 1
+    }
+
+    // Even when `max_output_bytes = 2 MiB` is generous, `max_expansion_ratio = 20` MUST abort early!
+    let ratio_guard = DecompressLimits.strict(2097152, 20, 8388608)
+
+    let def_bomb = deflate_compress_bytes(zeros) catch { fail_now() }
+    defer def_bomb.destroy()
+    assert_eq(if is_quota_exceeded(deflate_decompress_bytes(def_bomb, ratio_guard)) { 1 } else { 0 }, 1)
+
+    let gz_bomb = gzip_compress_bytes(zeros) catch { fail_now() }
+    defer gz_bomb.destroy()
+    assert_eq(if is_quota_exceeded(gzip_decompress_bytes(gz_bomb, ratio_guard)) { 1 } else { 0 }, 1)
+
+    let zl_bomb = zlib_compress_bytes(zeros) catch { fail_now() }
+    defer zl_bomb.destroy()
+    assert_eq(if is_quota_exceeded(zlib_decompress_bytes(zl_bomb, ratio_guard)) { 1 } else { 0 }, 1)
+
+    let zs_bomb = zstd_compress_bytes(zeros) catch { fail_now() }
+    defer zs_bomb.destroy()
+    assert_eq(if is_quota_exceeded(zstd_decompress_bytes(zs_bomb, ratio_guard)) { 1 } else { 0 }, 1)
+
+    let l4_bomb = lz4_compress_bytes(zeros) catch { fail_now() }
+    defer l4_bomb.destroy()
+    assert_eq(if is_quota_exceeded(lz4_decompress_bytes(l4_bomb, ratio_guard)) { 1 } else { 0 }, 1)
+
+    let br_bomb = brotli_compress_bytes(zeros) catch { fail_now() }
+    defer br_bomb.destroy()
+    assert_eq(if is_quota_exceeded(brotli_decompress_bytes(br_bomb, ratio_guard)) { 1 } else { 0 }, 1)
+
+    // 2. Window quota defense (`max_window_bytes = 1024` rejects 32 KiB Zlib / 64 KiB LZ4 / 64 KiB Brotli)
+    let win_guard = DecompressLimits.strict(2097152, 4096, 1024)
+    assert_eq(if is_quota_exceeded(zlib_decompress_bytes(zl_bomb, win_guard)) { 1 } else { 0 }, 1)
+    assert_eq(if is_quota_exceeded(lz4_decompress_bytes(l4_bomb, win_guard)) { 1 } else { 0 }, 1)
+    assert_eq(if is_quota_exceeded(brotli_decompress_bytes(br_bomb, win_guard)) { 1 } else { 0 }, 1)
+
+    // 3. Classic `42.zip` Overlapping Central Directory Local-Header Bomb:
+    // Construct 1 Local File Header at offset 0 (`"a.txt"`, payload `"hello"`), and TWO Central Directory
+    // entries (`"a.txt"` and `"b.txt"`) that BOTH point `local_offset = 0` to alias the same compressed kernel!
+    let bomb_zip = Bytes.with_capacity(256) catch { fail_now() }
+    defer bomb_zip.destroy()
+    let data_hi = Bytes.from_str("hello") catch { fail_now() }
+    defer data_hi.destroy()
+    let crc_hi = crc32_ieee_bytes(data_hi, 0, 5)
+
+    // Local Header at offset 0
+    put_le_raw(bomb_zip, 0x04034b50, 4)
+    put_le_raw(bomb_zip, 20, 2)
+    put_le_raw(bomb_zip, 0, 2)
+    put_le_raw(bomb_zip, 0, 2)
+    put_le_raw(bomb_zip, 0, 4)
+    put_le_raw(bomb_zip, crc_hi as u64, 4)
+    put_le_raw(bomb_zip, 5, 4)
+    put_le_raw(bomb_zip, 5, 4)
+    put_le_raw(bomb_zip, 5, 2)
+    put_le_raw(bomb_zip, 0, 2)
+    bomb_zip.append_str("a.txt") catch { assert_eq(0, 1) }
+    bomb_zip.append_str("hello") catch { assert_eq(0, 1) }
+
+    let cd_start = bomb_zip.len()
+    let mut c = 0
+    while c < 2 {
+        put_le_raw(bomb_zip, 0x02014b50, 4)
+        put_le_raw(bomb_zip, 20, 2)
+        put_le_raw(bomb_zip, 20, 2)
+        put_le_raw(bomb_zip, 0, 2)
+        put_le_raw(bomb_zip, 0, 2)
+        put_le_raw(bomb_zip, 0, 4)
+        put_le_raw(bomb_zip, crc_hi as u64, 4)
+        put_le_raw(bomb_zip, 5, 4)
+        put_le_raw(bomb_zip, 5, 4)
+        put_le_raw(bomb_zip, 5, 2)
+        put_le_raw(bomb_zip, 0, 2)
+        put_le_raw(bomb_zip, 0, 2)
+        put_le_raw(bomb_zip, 0, 2)
+        put_le_raw(bomb_zip, 0, 2)
+        put_le_raw(bomb_zip, 0, 4)
+        put_le_raw(bomb_zip, 0, 4) // BOTH point to `local_offset = 0`!
+        bomb_zip.append_str(if c == 0 { "a.txt" } else { "b.txt" }) catch { assert_eq(0, 1) }
+        c += 1
+    }
+    let cd_len = bomb_zip.len() - cd_start
+    put_le_raw(bomb_zip, 0x06054b50, 4)
+    put_le_raw(bomb_zip, 0, 4)
+    put_le_raw(bomb_zip, 2, 2)
+    put_le_raw(bomb_zip, 2, 2)
+    put_le_raw(bomb_zip, cd_len as u64, 4)
+    put_le_raw(bomb_zip, cd_start as u64, 4)
+    put_le_raw(bomb_zip, 0, 2)
+
+    let overlap_res = ZipReader.open(bomb_zip, DecompressLimits.default())
+    match overlap_res {
+        Ok(zr) => {
+            zr.destroy()
+            assert_eq(0, 1)
+        },
+        Err(CompressErr.QuotaExceeded) => {},
+        Err(_) => { assert_eq(0, 1) },
+    }
+}
+
+fn fix_tar_header_checksum(tar: ByteBuffer, hdr_off: i64) -> void {
+    let mut i = 0
+    while i < 8 {
+        tar.set(hdr_off + 148 + i, 32 as u8) catch {}
+        i += 1
+    }
+    let mut sum = 0
+    i = 0
+    while i < 512 {
+        sum += (tar.at(hdr_off + i) ?? (0 as u8)) as i64
+        i += 1
+    }
+    let mut d = 5
+    while d >= 0 {
+        tar.set(hdr_off + 148 + d, (48 + (sum & 7)) as u8) catch {}
+        sum >>= 3
+        d -= 1
+    }
+    tar.set(hdr_off + 154, 0 as u8) catch {}
+}
+
+fn verify_zip_slip_and_tar_slip_defenses() -> void {
+    // 1. Direct path validation across traversal vectors
+    assert_eq(if is_unsafe_path(validate_safe_archive_path("../etc/passwd")) { 1 } else { 0 }, 1)
+    assert_eq(if is_unsafe_path(validate_safe_archive_path("safe/../../etc/shadow")) { 1 } else { 0 }, 1)
+    assert_eq(if is_unsafe_path(validate_safe_archive_path("/etc/hosts")) { 1 } else { 0 }, 1)
+    assert_eq(if is_unsafe_path(validate_safe_archive_path("C:\\Windows\\system.ini")) { 1 } else { 0 }, 1)
+    assert_eq(if is_unsafe_path(validate_safe_archive_path("sub\\evil.dll")) { 1 } else { 0 }, 1)
+    assert_eq(if is_unsafe_path(validate_safe_archive_path("./dotfile")) { 1 } else { 0 }, 1)
+    assert_eq(if is_unsafe_path(validate_safe_archive_path("a//b")) { 1 } else { 0 }, 1)
+
+    // Embedded NUL byte attack on raw buffer (`"ok.txt\0../evil"`)
+    let nul_raw = Bytes.from_str("ok.txt") catch { fail_now() }
+    defer nul_raw.destroy()
+    nul_raw.push_byte(0 as u8) catch {}
+    nul_raw.append_str("../evil") catch {}
+    assert_eq(if is_unsafe_path(validate_safe_archive_path_range(nul_raw, 0, nul_raw.len(), false)) { 1 } else { 0 }, 1)
+
+    // 2. Crafted PAX `path=../../etc/passwd` Override Attack (USTAR header looks clean `"innocent.txt"`!)
+    let mut tw = TarWriter.create() catch { assert_eq(0, 1); return }
+    // Force PAX header with a long clean path of exact same byte length, then mutate PAX payload in wire bytes!
+    let clean_pax_target = "aaaa/bbbb/cccc/dddd/eeee/ffff/gggg/hhhh/iiii/jjjj/kkkk/llll/mmmm/nnnn/oooo/pppp/qqqq/rrrr/ssss/tttt/uuuu.txt"
+    let dummy = Bytes.from_str("x") catch { fail_now() }
+    defer dummy.destroy()
+    tw = tw.add_file(clean_pax_target, dummy, 420, 0) catch { assert_eq(0, 1); return }
+    let pax_tar = tw.finish() catch { fail_now() }
+    defer tw.destroy()
+
+    // Overwrite the first 3 characters of `clean_pax_target` inside PAX data block `[512..1024)` with `../`!
+    let slash_idx = pax_tar.index_of_byte(61 as u8, 512) ?? -1 // '=' in `... path=aaaa/...`
+    assert_eq(if slash_idx > 512 { 1 } else { 0 }, 1)
+    pax_tar.set(slash_idx + 1, 46 as u8) catch {} // '.'
+    pax_tar.set(slash_idx + 2, 46 as u8) catch {} // '.'
+    pax_tar.set(slash_idx + 3, 47 as u8) catch {} // '/'
+
+    assert_eq(if is_unsafe_path(tar_unpack_all_bytes(pax_tar, DecompressLimits.default())) { 1 } else { 0 }, 1)
+
+    // 3. Crafted Tar Symlink (`typeflag = '2'`) Breakout Attack
+    let mut tw2 = TarWriter.create() catch { assert_eq(0, 1); return }
+    tw2 = tw2.add_file("legit.txt", dummy, 420, 0) catch { assert_eq(0, 1); return }
+    let sym_tar = tw2.finish() catch { fail_now() }
+    defer tw2.destroy()
+    sym_tar.set(156, 50 as u8) catch {} // typeflag = '2' (SYMTYPE)
+    fix_tar_header_checksum(sym_tar, 0)
+    assert_eq(if is_unsafe_path(tar_unpack_all_bytes(sym_tar, DecompressLimits.default())) { 1 } else { 0 }, 1)
+
+    // 4. Crafted Zip Unix Symlink (`S_IFLNK = 0o120777` in `external_attrs`) Breakout Attack
+    let mut zw = ZipWriter.create() catch { assert_eq(0, 1); return }
+    zw = zw.add_file("link_entry", dummy, ZipMethod.Stored) catch { assert_eq(0, 1); return }
+    let sym_zip = zw.finish() catch { fail_now() }
+    defer zw.destroy()
+    // Locate Central Directory signature `0x02014b50` and patch `external_attrs` (`cd_pos + 38`) to `0xa1ff0000`
+    let mut cd_pos = 0
+    while cd_pos + 46 < sym_zip.len() {
+        if (sym_zip.at(cd_pos) ?? (0 as u8)) == (0x50 as u8) &&
+            (sym_zip.at(cd_pos + 1) ?? (0 as u8)) == (0x4b as u8) &&
+            (sym_zip.at(cd_pos + 2) ?? (0 as u8)) == (0x01 as u8) &&
+            (sym_zip.at(cd_pos + 3) ?? (0 as u8)) == (0x02 as u8) {
+            break
+        }
+        cd_pos += 1
+    }
+    sym_zip.set(cd_pos + 40, 0xff as u8) catch {}
+    sym_zip.set(cd_pos + 41, 0xa1 as u8) catch {} // 0xa1ff = 0120777 (Unix symlink)
+    match ZipReader.open(sym_zip, DecompressLimits.default()) {
+        Ok(zr) => { zr.destroy(); assert_eq(0, 1) },
+        Err(CompressErr.UnsafePath) => {},
+        Err(_) => { assert_eq(0, 1) },
+    }
+}
+
+@no_alloc
+@pure
+fn xorshift64(mut s: u64) -> u64 {
+    s ^= s << 13
+    s ^= s >> 7
+    s ^= s << 17
+    return s
+}
+
+fn exercise_all_decoders_never_panic(mutated: ByteBuffer, limits: DecompressLimits) -> void {
+    match deflate_decompress_bytes(mutated, limits) {
+        Ok(b) => { b.destroy() },
+        Err(_) => {},
+    }
+    match gzip_decompress_bytes(mutated, limits) {
+        Ok(b) => { b.destroy() },
+        Err(_) => {},
+    }
+    match zlib_decompress_bytes(mutated, limits) {
+        Ok(b) => { b.destroy() },
+        Err(_) => {},
+    }
+    match zstd_decompress_bytes(mutated, limits) {
+        Ok(b) => { b.destroy() },
+        Err(_) => {},
+    }
+    match lz4_decompress_bytes(mutated, limits) {
+        Ok(b) => { b.destroy() },
+        Err(_) => {},
+    }
+    match lz4_block_decompress_bytes(mutated, limits) {
+        Ok(b) => { b.destroy() },
+        Err(_) => {},
+    }
+    match brotli_decompress_bytes(mutated, limits) {
+        Ok(b) => { b.destroy() },
+        Err(_) => {},
+    }
+    match tar_unpack_all_bytes(mutated, limits) {
+        Ok(list) => {
+            let mut i = 0
+            while i < list.len() {
+                if let Some(e) = list.get(i) { e.destroy() }
+                i += 1
+            }
+            list.destroy()
+        },
+        Err(_) => {},
+    }
+    match zip_unpack_all_bytes(mutated, limits) {
+        Ok(list) => {
+            let mut i = 0
+            while i < list.len() {
+                if let Some(e) = list.get(i) { e.destroy() }
+                i += 1
+            }
+            list.destroy()
+        },
+        Err(_) => {},
+    }
+}
+
+fn verify_truncation_and_mutation_fuzzing() -> void {
+    let seed_msg = Bytes.from_str("fuzz-corpus-seed-alpha-beta-alpha-beta-1234567890-kovar!") catch { fail_now() }
+    defer seed_msg.destroy()
+
+    let gz = gzip_compress_bytes(seed_msg) catch { fail_now() }
+    defer gz.destroy()
+    let zs = zstd_compress_bytes(seed_msg) catch { fail_now() }
+    defer zs.destroy()
+    let l4 = lz4_compress_bytes(seed_msg) catch { fail_now() }
+    defer l4.destroy()
+    let br = brotli_compress_bytes(seed_msg) catch { fail_now() }
+    defer br.destroy()
+
+    let fuzz_limits = DecompressLimits.strict(4096, 32, 8388608).with_entries(16)
+
+    // 1. Exhaustive prefix truncation on every valid frame (0 .. len - 1 MUST fail cleanly, 0 crashes)
+    let mut cut = 0
+    while cut < gz.len() {
+        let sub = gz.slice(0, cut) catch { fail_now() }
+        match gzip_decompress_bytes(sub, fuzz_limits) {
+            Ok(b) => { b.destroy(); assert_eq(0, 1) },
+            Err(_) => {},
+        }
+        sub.destroy()
+        cut += 1
+    }
+    cut = 0
+    while cut < zs.len() {
+        let sub = zs.slice(0, cut) catch { fail_now() }
+        match zstd_decompress_bytes(sub, fuzz_limits) {
+            Ok(b) => { b.destroy(); assert_eq(0, 1) },
+            Err(_) => {},
+        }
+        sub.destroy()
+        cut += 1
+    }
+    cut = 0
+    while cut < l4.len() {
+        let sub = l4.slice(0, cut) catch { fail_now() }
+        match lz4_decompress_bytes(sub, fuzz_limits) {
+            Ok(b) => { b.destroy(); assert_eq(0, 1) },
+            Err(_) => {},
+        }
+        sub.destroy()
+        cut += 1
+    }
+    cut = 0
+    while cut < br.len() {
+        let sub = br.slice(0, cut) catch { fail_now() }
+        match brotli_decompress_bytes(sub, fuzz_limits) {
+            Ok(b) => { b.destroy(); assert_eq(0, 1) },
+            Err(_) => {},
+        }
+        sub.destroy()
+        cut += 1
+    }
+
+    // 2. Deterministic xorshift64* bit-flip + random frame fuzzing (300 iterations × 9 decoders = 2,700 decoder runs)
+    let mut rng: u64 = 0x71c0de2026cafe01
+    let mut iter = 0
+    while iter < 300 {
+        rng = xorshift64(rng)
+        let mode = (rng & 7) as i64
+        let base = match mode {
+            0 => gz,
+            1 => zs,
+            2 => l4,
+            _ => br,
+        }
+        let m = if mode < 4 {
+            let cloned = base.slice(0, base.len()) catch { fail_now() }
+            if cloned.len() > 0 {
+                rng = xorshift64(rng)
+                let pos = (rng % (cloned.len() as u64)) as i64
+                rng = xorshift64(rng)
+                let cur_b = cloned.at(pos) ?? (0 as u8)
+                cloned.set(pos, cur_b ^ (((rng & 254) | 1) as u8)) catch {}
+            }
+            cloned
+        } else {
+            rng = xorshift64(rng)
+            let rlen = (rng % 96) as i64
+            let rbuf = Bytes.with_capacity(rlen) catch { fail_now() }
+            let mut k = 0
+            while k < rlen {
+                rng = xorshift64(rng)
+                rbuf.push_byte((rng & 255) as u8) catch {}
+                k += 1
+            }
+            rbuf
+        }
+        exercise_all_decoders_never_panic(m, fuzz_limits)
+        m.destroy()
+        iter += 1
+    }
+}
+
+@test("std.compress 42.zip and high-expansion bomb defenses")
+fn std_compress_42_zip_and_high_expansion_bomb_defenses() -> void {
+    verify_bomb_defenses()
+}
+
+@test("std.compress Zip-Slip, Tar-Slip, PAX override, and symlink defenses")
+fn std_compress_Zip_Slip_Tar_Slip_PAX_override_and_symlink_defenses() -> void {
+    verify_zip_slip_and_tar_slip_defenses()
+}
+
+@test("std.compress truncation and mutation fuzzing zero-panic gate")
+fn std_compress_truncation_and_mutation_fuzzing_zero_panic_gate() -> void {
+    verify_truncation_and_mutation_fuzzing()
+}
+
+fn main() -> i64 {
+    verify_bomb_defenses()
+    println("PASS 42.zip overlapping-header & high-ratio decompression bomb defenses")
+
+    verify_zip_slip_and_tar_slip_defenses()
+    println("PASS Zip-Slip / Tar-Slip / PAX override / Unix symlink defenses")
+
+    verify_truncation_and_mutation_fuzzing()
+    println("PASS truncation & 2700x deterministic fuzzing runs (0 panics / 0 OOB)")
+    return 0
+}
