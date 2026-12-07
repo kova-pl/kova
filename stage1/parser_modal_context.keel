@@ -1,0 +1,459 @@
+package keelc_stage1
+
+import host_frontend_cache
+import runtime_abi
+import state
+import aggregates
+import scalar_literals
+import move_flow
+import hir_frontend
+import std.collections.{HashMap, HashSet, Vec}
+
+// Modal, island and context-key parsing and checks.
+fn check_arena_collection(st: CompilerState, pos: i64, ty: i64) {
+    if read_state_cell(st.arena_context) != 0 && frontend_collection_type(st, ty) &&
+        (frontend_hir_type_facts(st, ty) & HIR_MODAL_ERROR) != 0 {
+        report_error_at(st, pos, "E0907", "AnyError cannot be stored in an arena-backed collection")
+    }
+}
+
+fn modal_view_error(view: i64) -> String {
+    return if view == HIR_REF_TEMP_RO { "E0903" } else { "E0902" }
+}
+
+fn modal_contains_writable(st: CompilerState, ty: i64) -> bool {
+    return ty >= first_aggregate_type() && (frontend_hir_type_facts(st, ty) & HIR_MODAL_WRITABLE) != 0
+}
+
+fn modal_wrapper_mismatch(st: CompilerState, expected: i64, actual: i64) -> i64 {
+    let target = managed_ref_kind(st, expected)
+    let source = managed_ref_kind(st, actual)
+    if target == HIR_REF_MUT && source != HIR_REF_NONE && source != target &&
+        pointee_type(st, expected) == pointee_type(st, actual) { return source }
+    let kind = aggregate_kind(st, actual)
+    if kind != aggregate_kind(st, expected) { return HIR_REF_NONE }
+    if kind == AGG_OPTION || kind == AGG_RESULT {
+        let first = modal_wrapper_mismatch(st, type_component(st, expected, 0), type_component(st, actual, 0))
+        if first != HIR_REF_NONE || kind == AGG_OPTION { return first }
+        return modal_wrapper_mismatch(st, type_component(st, expected, 1), type_component(st, actual, 1))
+    }
+    return HIR_REF_NONE
+}
+
+fn adapt_modal_value(st: CompilerState, pos: i64, ty: i64, view: i64, projection: bool) -> i64 {
+    if view == HIR_REF_NONE || view == HIR_REF_MUT { return ty }
+    let qualifier = managed_ref_kind(st, ty)
+    if qualifier != HIR_REF_NONE {
+        let adapted = hir_adapt_ref(view, qualifier)
+        if adapted == qualifier { return ty }
+        return managed_ref_type(st, pos, pointee_type(st, ty), adapted)
+    }
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_OPTION {
+        let payload = adapt_modal_value(st, pos, type_component(st, ty, 0), view, false)
+        return option_type(st, pos, payload)
+    }
+    if kind == AGG_RESULT {
+        let ok = adapt_modal_value(st, pos, type_component(st, ty, 0), view, false)
+        let err = adapt_modal_value(st, pos, type_component(st, ty, 1), view, false)
+        return result_type(st, pos, ok, err)
+    }
+    if !modal_contains_writable(st, ty) { return ty }
+    if projection && !declaration_in_package(st, ty, "std.mem", "UnsafeCell") { return ty }
+    report_error_at(st, pos, modal_view_error(view), "cannot extract a writable aggregate through a read-only view")
+    return -1
+}
+
+fn set_modal_projection(st: CompilerState, pos: i64, ty: i64, view: i64, continues: bool) {
+    let adapted = adapt_modal_value(st, pos, ty, view, continues)
+    set_last_ty(st, adapted)
+    if continues && adapted == ty && view != HIR_REF_NONE && view != HIR_REF_MUT &&
+        managed_ref_kind(st, ty) == HIR_REF_NONE && modal_contains_writable(st, ty) {
+        write_state_cell(st.projection_view, view)
+    }
+}
+
+fn set_modal_binding_type(st: CompilerState, pos: i64, binding: i64) {
+    let ty = modal_var_type(st, pos, binding)
+    set_last_ty(st, ty)
+    if managed_ref_kind(st, ty) == HIR_REF_NONE && modal_binding_downgraded(st, binding) &&
+        modal_contains_writable(st, ty) {
+        write_state_cell(st.projection_view, HIR_REF_TEMP_RO)
+    }
+}
+
+fn retired_arena_builtin(st: CompilerState, pos: i64, name: String) -> bool {
+    if str_eq(name, "arena_create") || str_eq(name, "arena_destroy") || str_eq(name, "arena_used") || str_eq(name, "arena_live") {
+        report_error_at(st, pos, "E0703", "global `" + name + "` is retired; use `std.mem.ArenaMgr` (`ArenaMgr.create`, `.destroy`, `.used`, or `.live`)")
+        return true
+    }
+    return false
+}
+
+fn contains_expression(value: String, expression: String) -> bool {
+    let width: i64 = str_len(expression)
+    let mut i: i64 = 0
+    let mut quoted: bool = false
+    let limit: i64 = str_len(value) - width
+    while i <= limit {
+        let byte: i64 = str_at(value, i)
+        if quoted && byte == 92 {
+            i += 1
+        } else if byte == 34 {
+            quoted = !quoted
+        } else if !quoted && byte == 40 && str_eq(str_slice(value, i, i + width), expression) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn merge_island_origins(left: i64, right: i64) -> i64 {
+    if right == 0 || left == right { return left }
+    if left == 0 { return right }
+    return -1
+}
+
+fn remember_island_value(st: CompilerState, value: String, origin: i64) {
+    if origin != 0 { record_island_value(st, value, origin) }
+}
+
+fn record_island_value(st: CompilerState, value: String, origin: i64) {
+    let _value = svec_push(st.island_values, value)
+    let _origin = ivec_push(st.island_origins, origin)
+}
+
+fn island_value_origin(st: CompilerState, ty: i64, value: String) -> i64 {
+    let frame = read_state_cell(st.island_frame)
+    if frame == 0 || (ty != TY_STRING && ty < first_aggregate_type()) { return 0 }
+    let facts = frontend_hir_type_facts(st, ty)
+    let closure = aggregate_kind(st, ty) == AGG_CLOSURE
+    if !closure && (facts & (HIR_MODAL_BUFFER | HIR_MODAL_WRITABLE | HIR_MODAL_RAW_REF)) == 0 { return 0 }
+    let binding = operand_binding(st, value, false)
+    if binding >= 0 { return ivec_get(st.var_island_origins, binding) }
+    if str_starts_with(value, "(str ") || str_starts_with(value, "(wrap none ") { return 0 }
+    let mut origin = 0
+    let mut i = svec_len(st.island_values)
+    while i > 0 {
+        i -= 1
+        let known = svec_get(st.island_values, i)
+        let recorded = ivec_get(st.island_origins, i)
+        if str_eq(value, known) { return recorded }
+        if contains_expression(value, known) {
+            origin = merge_island_origins(origin, recorded)
+        }
+    }
+    i = 0
+    while i < var_count(st) {
+        let recorded = ivec_get(st.var_island_origins, i)
+        if recorded != 0 && contains_expression(value, var_kir_value(st, i)) {
+            origin = merge_island_origins(origin, recorded)
+        }
+        i += 1
+    }
+    let memory = read_state_cell(st.island_memory)
+    if memory != 0 && (str_starts_with(value, "(bin ++ ") || str_starts_with(value, "(new ")) {
+        origin = merge_island_origins(origin, memory)
+    }
+    if origin != 0 || closure { return origin }
+    return frame
+}
+
+fn check_island_store(st: CompilerState, pos: i64, source: i64, destination: i64) {
+    if source != 0 && (source < 0 || source != destination) {
+        report_error_at(st, pos, "E0908", "cannot store an island-bound value in a different memory scope")
+    }
+}
+
+fn check_island_method_storage(st: CompilerState, pos: i64, owner: i64, operands: i64, receiver: bool) {
+    if read_state_cell(st.island_frame) == 0 { return }
+    let name = token_text(st, pos)
+    let values = ivec_get(operands, 0)
+    let types = ivec_get(operands, 2)
+    if !receiver && str_eq(name, "create") && declaration_in_package(st, owner, "std.mem", "MutIsland") &&
+        svec_len(values) == 2 {
+        let source = island_value_origin(st, ivec_get(types, 1), svec_get(values, 1))
+        check_island_store(st, pos, source, 0)
+        return
+    }
+    if !receiver { return }
+    let cell = str_eq(name, "set") && declaration_in_package(st, owner, "std.mem", "UnsafeCell")
+    let collection = frontend_collection_type(st, owner) &&
+        (str_eq(name, "push") || str_eq(name, "push_max") || str_eq(name, "try_push") ||
+         str_eq(name, "insert") || str_eq(name, "get_or_insert") || str_eq(name, "push_back") ||
+         str_eq(name, "push_front") || str_eq(name, "set") || str_eq(name, "extend") || str_eq(name, "index_set"))
+    if !cell && !collection { return }
+    let destination = island_value_origin(st, owner, svec_get(values, 0))
+    let mut i = 1
+    while i < svec_len(values) {
+        let source = island_value_origin(st, ivec_get(types, i), svec_get(values, i))
+        check_island_store(st, pos, source, destination)
+        i += 1
+    }
+}
+
+// Placement scopes are also recorded on bindings whose static type does not
+// mention a reference (containers keep their storage behind a handle). This
+// separates an outer receiver from one created inside the same arena block.
+fn expression_arena_depth(st: CompilerState, value: String) -> i64 {
+    let values: i64 = read_state_cell(st.placed_refs)
+    let depths: i64 = read_state_cell(st.placement_depths)
+    let mut depth: i64 = 0
+    let mut i: i64 = 0
+    while i < svec_len(values) {
+        let origin: i64 = ivec_get(depths, i)
+        if origin > depth && contains_expression(value, svec_get(values, i)) {
+            depth = origin
+        }
+        i += 1
+    }
+    i = 0
+    while i < var_count(st) {
+        let origin: i64 = ivec_get(st.var_arena_depths, i)
+        if origin > depth && contains_expression(value, var_kir_value(st, i)) {
+            depth = origin
+        }
+        i += 1
+    }
+    return depth
+}
+
+fn find_context_key(st: CompilerState, owner: String, name: String) -> i64 {
+    let mut i: i64 = 0
+    while i < ivec_len(st.context_keys) {
+        let entry: i64 = ivec_get(st.context_keys, i)
+        let pos: i64 = ivec_get(entry, 0)
+        if str_eq(owner, package_name(st, pos)) && str_eq(name, token_text(st, pos)) {
+            return entry
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn lookup_context_key(st: CompilerState, pos: i64, name: String) -> i64 {
+    let owner: String = package_name(st, pos)
+    let local: i64 = find_context_key(st, owner, name)
+    if local != 0 {
+        return local
+    }
+    let mut found: i64 = 0
+    let mut i: i64 = 0
+    while i < ivec_len(st.context_keys) {
+        let entry: i64 = ivec_get(st.context_keys, i)
+        let decl: i64 = ivec_get(entry, 0)
+        if str_eq(name, token_text(st, decl)) && has_decl_flag(ivec_get(entry, 1), 16) {
+            if found != 0 {
+                report_error_at(st, pos, "E0200", "ambiguous context key `" + name + "`")
+                return 0
+            }
+            found = entry
+        }
+        i += 1
+    }
+    return found
+}
+
+fn qualified_context_key(st: CompilerState, pos: i64, name: String) -> i64 {
+    let mut i: i64 = 0
+    while i < ivec_len(st.context_keys) {
+        let entry: i64 = ivec_get(st.context_keys, i)
+        let decl: i64 = ivec_get(entry, 0)
+        if str_eq(qualified_name(package_name(st, decl), token_text(st, decl)), name) {
+            check_decl_access(st, pos, decl, ivec_get(entry, 1), "context key", "read")
+            return entry
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn parse_global_context_key(st: CompilerState, pos: i64, name: String) -> i64 {
+    let start: i64 = cur_pos(st)
+    let mut qualified: String = name
+    while peek_kind(st) == 46 && peek_kind_at(st, 1) == 1 {
+        advance(st)
+        qualified = qualified + "." + peek_text(st)
+        advance(st)
+        let entry: i64 = qualified_context_key(st, pos, qualified)
+        if entry != 0 { return entry }
+    }
+    set_pos(st, start)
+    return lookup_context_key(st, pos, name)
+}
+
+fn known_context_key_id(st: CompilerState, id: i64) -> bool {
+    let mut i: i64 = 0
+    while i < ivec_len(st.context_key_types) {
+        if context_key_id(st, ivec_get(st.context_key_types, i)) == id { return true }
+        i += 1
+    }
+    return false
+}
+
+fn register_context_slot(st: CompilerState, pos: i64, canonical: String, imported: i64) -> i64 {
+    let fingerprint = package_fingerprint(st, pos)
+    let computed = builtin.bitcast[i64](unsafe { host_semantic_id_64(fingerprint, canonical) })
+    let id = if imported == 0 { computed } else { imported }
+    let mut i = 0
+    while i < st.context_slots.len() {
+        let slot = st.context_slots.index_get(i)
+        if slot.id == id && str_eq(slot.canonical, canonical) { return id }
+        i += 1
+    }
+    if known_context_key_id(st, id) {
+        report_error_at(st, pos, "E0200", "nominal context key ID collision for `" + canonical + "`")
+    } else if computed == id {
+        st.context_slots.push(ContextSlot { id: id, fingerprint: fingerprint, canonical: canonical })
+    }
+    return id
+}
+
+fn collect_context_key(st: CompilerState, flags: i64) -> bool {
+    let pos: i64 = cur_pos(st)
+    let name: String = peek_text(st)
+    if !expect_kind(st, 1, "a Key declaration name") || !expect_kind(st, 58, "`:` after Key name") {
+        return false
+    }
+    let annotated: i64 = parse_type(st)
+    if !expect_kind(st, 61, "`=` before Key initializer") {
+        return false
+    }
+    let init: i64 = parse_type(st)
+    if !expect_kind(st, 123, "`{` in Key initializer") || !expect_kind(st, 125, "`}` after empty Key initializer") {
+        return false
+    }
+    if aggregate_kind(st, annotated) != 11 || annotated != init {
+        report_error_at(st, pos, "E0202", "global declaration requires an immutable `Key[T]` with a matching initializer")
+        return false
+    }
+    let owner: String = package_name(st, pos)
+    if find_context_key(st, owner, name) != 0 {
+        report_error_at(st, pos, "E0200", "duplicate context key `" + name + "`")
+        return false
+    }
+    let canonical = qualified_name(owner, name)
+    let id = register_context_slot(st, pos, canonical, imported_context_id(st, canonical))
+    let ty: i64 = key_type(st, pos, type_component(st, annotated, 0), id)
+    let key: i64 = ivec_new()
+    let _pos: i64 = ivec_push(key, pos)
+    let _flags: i64 = ivec_push(key, flags)
+    let _ty: i64 = ivec_push(key, ty)
+    let _entry: i64 = ivec_push(st.context_keys, key)
+    return true
+}
+
+fn context_dispatch_name(payload: i64) -> String {
+    return "$context.get." + i64_text(payload)
+}
+
+// The manager callbacks are C function pointers, which the bootstrap compiler
+// cannot express in shared std source. Stage-1 emits the extern declarations
+// directly into KIR instead, after all std modules have been parsed.
+fn emit_manager_ffi_externs(st: CompilerState) {
+    emit_line(st, "EXT keel_custom_mem_mgr_create i64 i64" +
+        " (fnptr:((i64),(i64),(i64)):(i64))" +
+        " (fnptr:((i64)):(void))" +
+        " (fnptr:((i64)):(i64))")
+    emit_line(st, "EXT keel_custom_mem_mgr_destroy void i64")
+    emit_line(st, "EXT keel_custom_mem_mgr_used i64 i64")
+    emit_line(st, "EXT keel_err_mgr_push void (fnptr:((i64),(str),(str),(i64)):(i64)) i64")
+    emit_line(st, "EXT keel_err_mgr_pop void")
+    emit_line(st, "EXT keel_rt_trap_try_call i64 (fnptr:((i64)):(i64)) i64" +
+        " (fnptr:((i64),(str),(str),(i64)):(i64)) i64 i64")
+}
+
+fn emit_context_dispatchers(st: CompilerState) {
+    // Every function and closure body has been parsed by this point, so the
+    // deferred `with (err: ...)` suspension analysis can see transitive edges.
+    check_with_err_suspension(st)
+    emit_manager_ffi_externs(st)
+    let mut next: i64 = 0
+    while next < ivec_len(st.context_dispatch_types) {
+        let payload: i64 = ivec_get(st.context_dispatch_types, next)
+        let result: i64 = option_type(st, 0, payload)
+        let payload_kir: String = ty_to_kir(st, payload)
+        let option_kir: String = ty_to_kir(st, result)
+        emit_line(st, "FN " + context_dispatch_name(payload) + " " + option_kir + " $key:i64")
+        let mut i: i64 = 0
+        while i < ivec_len(st.context_key_types) {
+            let candidate: i64 = ivec_get(st.context_key_types, i)
+            if type_component(st, candidate, 0) == payload {
+                let number: String = i64_text(context_key_id(st, candidate))
+                emit_line(st, "IF (bin == (var $key) (int " + number + "))")
+                emit_line(st, "RET (ctx_get " + unsigned_text(builtin.bitcast[u64](context_key_id(st, candidate))) + " " + payload_kir + ")")
+                emit_line(st, "ENDIF")
+            }
+            i += 1
+        }
+        emit_line(st, "RET (wrap none " + option_kir + ")")
+        emit_line(st, "ENDFN")
+        next += 1
+    }
+}
+
+fn propagate_may_suspend(st: CompilerState) {
+    let roots = st.suspend_roots
+    let edges = st.suspend_edges
+    if ivec_len(roots) == 0 || edges.is_empty() { return }
+    let callers = HashMap[i64, i64].new()
+    let previous = Vec[i64].with_capacity(edges.len())
+    let seen = HashSet[i64].with_capacity(ivec_len(roots))
+    defer { callers.destroy(); previous.destroy(); seen.destroy() }
+    for i in 0..edges.len() {
+        let callee = edges.index_get(i).callee
+        previous.push(callers.get(callee) ?? -1)
+        let _head = callers.insert(callee, i)
+    }
+    for i in 0..ivec_len(roots) { let _root = seen.insert(ivec_get(roots, i)) }
+
+    // An appended caller becomes a new root. Scope ids include closures, so
+    // membership is independent of the function declaration table.
+    let mut next = 0
+    while next < ivec_len(roots) {
+        let callee = ivec_get(roots, next)
+        let mut edge = callers.get(callee) ?? -1
+        while edge >= 0 {
+            let caller = edges.index_get(edge).caller
+            if seen.insert(caller) {
+                let _root = ivec_push(roots, caller)
+            }
+            edge = previous.index_get(edge)
+        }
+        next += 1
+    }
+}
+
+fn check_with_err_suspension(st: CompilerState) {
+    propagate_may_suspend(st)
+    let mut i: i64 = 0
+    while i < st.suspend_sites.len() {
+        let site = st.suspend_sites.index_get(i)
+        if contains_number(st.suspend_roots, site.callee) {
+            report_error_at(st, site.pos, "E0220",
+                "legacy `with (err: ...)` body cannot call suspendable function `" + site.name + "`")
+        }
+        i += 1
+    }
+}
+
+struct IslandReturn {
+    frame: i64,
+    ty: i64,
+    slot: String,
+    storage: String,
+    join: i64,
+    defers: i64,
+}
+
+// The frame handle remains an integer for the existing parser state cells.
+// Strings needed for emission use the same indexed string storage as operands.
+fn island_return_state(state: i64) -> IslandReturn {
+    let names = ivec_get(state, 2)
+    return IslandReturn {
+        frame: ivec_get(state, 0), ty: ivec_get(state, 1),
+        slot: svec_get(names, 0), storage: svec_get(names, 1),
+        join: ivec_get(state, 3), defers: ivec_get(state, 5),
+    }
+}
