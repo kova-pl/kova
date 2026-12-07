@@ -61,7 +61,9 @@ static bool legacy_vector_reserve_slot(legacy_vector_t* v, size_t element_size) 
 }
 
 static bool legacy_vector_has_index(const legacy_vector_t* v, int64_t idx) {
-    return v && idx >= 0 && (uint64_t)idx < v->len;
+    /* Even the smallest supported element is a pointer or an int64_t, so
+     * len cannot reach the unsigned representation of a negative index. */
+    return v && (uint64_t)idx < v->len;
 }
 
 int64_t keel_ivec_new(void) { return legacy_vector_new(); }
