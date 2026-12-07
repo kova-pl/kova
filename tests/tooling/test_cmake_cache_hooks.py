@@ -82,12 +82,13 @@ class CMakeCacheHooksTests(unittest.TestCase):
         result = self.configure(build, option, succeeds=False)
         self.assertRegex(result.stderr, r"KEEL_PREBUILT_RUNTIME_DIR is missing (lib)?keel_rt_sys\.(a|lib)")
 
-    def test_stage1_cache_preserves_tests_supported_by_prebuilt_compilers(self):
+    def test_default_and_stage1_only_register_same_tests(self):
         default = self.work / "default"
         self.configure(default)
         tests = self.registered_tests(default)
         self.assertIn("keelc_bootstrap_dependencies", tests)
         self.assertIn("keelc_ed25519_tests", tests)
+        self.assertIn("keelc_llvm_bridge_worker_cache", tests)
         self.assertIn("keelc_rt_wasm_json_tests", tests)
 
         cached = self.work / "cached"
@@ -96,11 +97,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
             f"-DKEEL_PREBUILT_STAGE1_COMPILER={sys.executable}",
             f"-DKEEL_BOOTSTRAP_SEED={self.work / 'missing-seed.bc'}",
         )
-        # The worker test invokes an internal command from the freshly built
-        # driver. A prebuilt compiler can predate that command.
-        worker_test = "keelc_llvm_bridge_worker_cache"
-        self.assertIn(worker_test, tests)
-        self.assertEqual(self.registered_tests(cached), tests - {worker_test})
+        self.assertEqual(self.registered_tests(cached), tests)
 
     def test_publish_with_cached_runtime_compiler_and_bridge(self):
         cache = self.work / "cache"
