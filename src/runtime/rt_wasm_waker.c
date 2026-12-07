@@ -52,7 +52,6 @@ static unsigned wasm_find_waker_slot(void) {
     return wasm_waker_capacity;
 }
 
-KEEL_WASM_HOST_EXPORT(keel_wasm_register_waker)
 KEEL_WASM_ABI uint32_t keel_wasm_register_waker(void* async_frame, void (*resume_fn)(void*)) {
     if (!resume_fn) return 0;
     unsigned index = wasm_find_waker_slot();
@@ -75,7 +74,6 @@ KEEL_WASM_ABI uint32_t keel_wasm_register_waker(void* async_frame, void (*resume
     return waker->id;
 }
 
-KEEL_WASM_HOST_EXPORT(keel_wasm_wake)
 KEEL_WASM_ABI void keel_wasm_wake(uint32_t waker_id) {
     unsigned index = waker_id & WASM_WAKER_MASK;
     if (index >= wasm_waker_capacity) return;
@@ -105,7 +103,6 @@ KEEL_WASM_ABI void keel_wasm_cancel_waker(uint32_t id, void (*resume)(void*)) {
 }
 #endif
 
-KEEL_WASM_HOST_EXPORT(keel_wasm_step)
 KEEL_WASM_ABI uint32_t keel_wasm_step(void) {
     if (keel_wasm_stepping) return 0;
     keel_wasm_stepping = true;

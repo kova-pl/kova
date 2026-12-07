@@ -394,12 +394,10 @@ KEEL_WASM_ABI void keel_assert_eq(int64_t lhs, int64_t rhs) {
     if (lhs != rhs) keel_trap("assertion failed");
 }
 
-KEEL_WASM_HOST_EXPORT(keel_wasm_last_trap_kind)
 KEEL_WASM_ABI int32_t keel_wasm_last_trap_kind(void) {
     return wasm_trap_kind;
 }
 
-KEEL_WASM_HOST_EXPORT(keel_wasm_last_trap_message)
 KEEL_WASM_ABI const char* keel_wasm_last_trap_message(void) {
     return wasm_trap_kind < 0 ? NULL : wasm_trap_message;
 }
@@ -557,8 +555,6 @@ KEEL_WASM_ABI char* keel_rt_alloc_cstr(size_t len) {
 }
 #endif
 
-KEEL_WASM_HOST_EXPORT(keel_wasm_alloc_bytes)
 KEEL_WASM_ABI void* keel_wasm_alloc_bytes(size_t len) { return malloc(len ? len : 1); }
 
-KEEL_WASM_HOST_EXPORT(keel_wasm_free_bytes)
 KEEL_WASM_ABI void keel_wasm_free_bytes(void* ptr) { free(ptr); }
