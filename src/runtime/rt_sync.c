@@ -686,8 +686,6 @@ keel_mpmc_chan_t* keel_sync_channel_allocate(size_t ring_size) {
     return ch;
 }
 
-extern bool keel_sync_ring_publish(keel_mpmc_chan_t* ch, int64_t value, bool permitted);
-extern bool keel_sync_ring_pop(keel_mpmc_chan_t* ch, int64_t* out);
 extern int32_t keel_sync_channel_apply(keel_mpmc_chan_t* ch, bool send, bool reserve,
                                         int64_t value, int64_t* out, keel_wait_op_t* receiver);
 extern int32_t keel_sync_ring_claim_direct(keel_mpmc_chan_t* ch, int64_t value);
@@ -713,7 +711,6 @@ _Static_assert(offsetof(channel_transfer_t, wait_order) == 24, "channel transfer
 _Static_assert(sizeof(keel_carrier_waker_t) == 16, "carrier wake layout");
 
 extern void keel_sync_channel_pump(keel_mpmc_chan_t* ch, keel_carrier_waker_t* notifications);
-extern void keel_sync_channel_notify(keel_mpmc_chan_t* ch, bool sent);
 extern int32_t keel_sync_channel_probe(sync_waiter_t* waiter, const sync_limits_t* limits,
                                        size_t* arm, keel_wait_op_t* probe_op, keel_carrier_waker_t* wakes);
 extern void keel_sync_channel_register(sync_waiter_t* waiter, keel_carrier_waker_t* wakes);
@@ -866,86 +863,30 @@ static void channel_waiter(sync_waiter_t* waiter, keel_mpmc_chan_t* ch,
     if (ch->permits && !ch->capacity) waiter->retire = channel_retire;
 }
 
-static bool channel_try(keel_mpmc_chan_t* ch, channel_transfer_t* transfer) {
+keel_wait_status_t keel_sync_channel_try(keel_mpmc_chan_t* ch, int64_t value, int64_t* out, bool send) {
+    channel_transfer_t transfer = {.send = send, .value = value, .out = out};
     sync_waiter_t waiter;
-    channel_waiter(&waiter, ch, transfer, KEEL_WAIT_NO_ARM);
+    channel_waiter(&waiter, ch, &transfer, KEEL_WAIT_NO_ARM);
     size_t arm;
-    return channel_try_commit(&waiter, NULL, &arm, NULL) == KEEL_WAIT_COMPLETED;
+    return (keel_wait_status_t)channel_try_commit(&waiter, NULL, &arm, NULL);
 }
 
-static bool channel_try_status(keel_mpmc_chan_t* ch, channel_transfer_t* transfer,
-                               keel_wait_status_t* status_out) {
-    sync_waiter_t waiter;
-    channel_waiter(&waiter, ch, transfer, KEEL_WAIT_NO_ARM);
-    size_t arm = KEEL_WAIT_NO_ARM;
-    keel_wait_outcome_t outcome = channel_try_commit(&waiter, NULL, &arm, NULL);
-    if (status_out) *status_out = (keel_wait_status_t)outcome;
-    return outcome != KEEL_WAIT_PENDING;
-}
-
-bool keel_mpmc_chan_try_send_status(keel_mpmc_chan_t* ch, int64_t value,
-                                    keel_wait_status_t* status_out) {
-    channel_transfer_t transfer = {.send = true, .value = value};
-    return channel_try_status(ch, &transfer, status_out);
-}
-
-bool keel_mpmc_chan_try_recv_status(keel_mpmc_chan_t* ch, int64_t* out,
-                                    keel_wait_status_t* status_out) {
-    channel_transfer_t transfer = {.out = out};
-    return channel_try_status(ch, &transfer, status_out);
-}
-
-bool keel_mpmc_chan_try_send(keel_mpmc_chan_t* ch, int64_t value) {
-    return channel_try(ch, &(channel_transfer_t){.send = true, .value = value});
-}
-
-bool keel_mpmc_chan_try_recv(keel_mpmc_chan_t* ch, int64_t* out) {
-    if (!ch->capacity || ch->permits) return channel_try(ch, &(channel_transfer_t){.out = out});
-    if (!keel_sync_ring_pop(ch, out)) return false;
-    keel_sync_channel_notify(ch, false);
-    return true;
-}
-
-static keel_wait_status_t channel_wait(keel_mpmc_chan_t* ch, channel_transfer_t* transfer,
-                                       keel_cancel_state_t* cancel, int64_t deadline) {
+keel_wait_status_t keel_sync_channel_wait(keel_mpmc_chan_t* ch, int64_t value, int64_t* out,
+                                          bool send, bool reserve, keel_cancel_state_t* cancel,
+                                          int64_t deadline) {
     if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
+    channel_transfer_t transfer = {.send = send, .reserve = reserve, .value = value, .out = out};
     sync_waiter_t waiter;
-    channel_waiter(&waiter, ch, transfer, KEEL_WAIT_NO_ARM);
+    channel_waiter(&waiter, ch, &transfer, KEEL_WAIT_NO_ARM);
     sync_limits_t limits = sync_limits(cancel, deadline);
     size_t arm;
     keel_wait_outcome_t outcome = channel_try_commit(&waiter, &limits, &arm, NULL);
     return outcome != KEEL_WAIT_PENDING ? (keel_wait_status_t)outcome
-         : sync_wait_blocking(&waiter, limits, channel_register, false, transfer);
+         : sync_wait_blocking(&waiter, limits, channel_register, false, &transfer);
 }
 
-keel_wait_status_t keel_mpmc_chan_reserve_wait(keel_mpmc_chan_t* ch,
-                                             keel_cancel_state_t* cancel, int64_t deadline_ns) {
-    if (!ch->permits) return KEEL_SYNC_WAIT_INIT_FAILED;
-    channel_transfer_t transfer = {.send = true, .reserve = true};
-    return channel_wait(ch, &transfer, cancel, deadline_ns);
-}
-
-void keel_mpmc_chan_finish_permit(keel_mpmc_chan_t* ch, bool send, int64_t value) {
-    keel_os_mutex_lock(&ch->source.gate);
-    --ch->reserved;
-    ch->reserved_receiver_op = NULL;
-    if (send && !keel_sync_ring_publish(ch, value, true)) {
-        keel_os_mutex_unlock(&ch->source.gate);
-        keel_rt_fatal_trap("channel send permit lost its reserved capacity");
-    }
-    chan_pump_unlock(ch);
-}
-
-keel_wait_status_t keel_mpmc_chan_send_wait(keel_mpmc_chan_t* ch, int64_t value,
-                                          keel_cancel_state_t* cancel, int64_t deadline_ns) {
-    channel_transfer_t transfer = {.send = true, .value = value};
-    return channel_wait(ch, &transfer, cancel, deadline_ns);
-}
-
-keel_wait_status_t keel_mpmc_chan_recv_wait(keel_mpmc_chan_t* ch, int64_t* out,
-                                          keel_cancel_state_t* cancel, int64_t deadline_ns) {
-    channel_transfer_t transfer = {.out = out};
-    return channel_wait(ch, &transfer, cancel, deadline_ns);
+void keel_sync_channel_permit_fault(void) {
+    keel_rt_fatal_trap("channel send permit lost its reserved capacity");
 }
 
 typedef struct {
@@ -959,8 +900,10 @@ static void mpmc_arm_retire(sync_waiter_t* waiter) {
     free((mpmc_arm_t*)waiter); /* waiter is the first member */
 }
 
-static bool mpmc_arm(keel_mpmc_chan_t* ch, channel_transfer_t transfer, keel_wait_op_t* op,
-                     keel_carrier_wait_node_t* node, keel_wait_status_t* out_status) {
+bool keel_sync_channel_arm(keel_mpmc_chan_t* ch, int64_t value, int64_t* out, bool send,
+                            keel_wait_op_t* op, keel_carrier_wait_node_t* node,
+                            keel_wait_status_t* out_status) {
+    channel_transfer_t transfer = {.send = send, .value = value, .out = out};
     if (!ch || !op || !node) {
         if (out_status) *out_status = KEEL_SYNC_WAIT_CLOSED;
         return true;
@@ -991,13 +934,6 @@ static bool mpmc_arm(keel_mpmc_chan_t* ch, channel_transfer_t transfer, keel_wai
     return false;
 }
 
-bool keel_mpmc_chan_wait_op_arm_recv(keel_mpmc_chan_t* ch, keel_wait_op_t* op,
-                                    keel_carrier_wait_node_t* node, int64_t* out_val,
-                                    keel_wait_status_t* out_status) {
-    channel_transfer_t transfer = {.out = out_val};
-    return mpmc_arm(ch, transfer, op, node, out_status);
-}
-
 void keel_mpmc_chan_wait_op_cancel_recv(keel_mpmc_chan_t* ch, keel_wait_op_t* op,
                                        keel_carrier_wait_node_t* node) {
     if (!ch || !node) return;
@@ -1006,18 +942,6 @@ void keel_mpmc_chan_wait_op_cancel_recv(keel_mpmc_chan_t* ch, keel_wait_op_t* op
     if (queued) sync_retire(node->owner_ctx);
     keel_os_mutex_unlock(&ch->source.gate);
     if (queued && op) keel_wait_op_try_complete(op, KEEL_WAIT_CANCELED, KEEL_WAIT_NO_ARM, 0);
-}
-
-bool keel_mpmc_chan_wait_op_arm_send(keel_mpmc_chan_t* ch, int64_t value, keel_wait_op_t* op,
-                                    keel_carrier_wait_node_t* node,
-                                    keel_wait_status_t* out_status) {
-    channel_transfer_t transfer = {.send = true, .value = value};
-    return mpmc_arm(ch, transfer, op, node, out_status);
-}
-
-void keel_mpmc_chan_wait_op_cancel_send(keel_mpmc_chan_t* ch, keel_wait_op_t* op,
-                                       keel_carrier_wait_node_t* node) {
-    keel_mpmc_chan_wait_op_cancel_recv(ch, op, node);
 }
 
 static void sync_publish_unlock(sync_source_t* source, const void* owner,
