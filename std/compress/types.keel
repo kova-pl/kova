@@ -741,8 +741,9 @@ pub fn validate_safe_archive_path(path: String) -> Result[String, CompressErr] {
 
 // Caller-owned stack/inline buffer for `@no_alloc` hot-path compression and decompression
 // (mirrors `std.alloc.FixedBufferAllocator` without touching heap or `context.mem`).
+// Packing bytes into words keeps the by-value Wasm ABI below its parameter limit.
 pub struct CompressFixedBuf {
-    pub data: [4096]u8,
+    words: [512]u64,
     pub len: i64,
     pub capacity: i64,
 }
@@ -753,7 +754,7 @@ impl CompressFixedBuf {
     pub fn create(capacity: i64) -> CompressFixedBuf {
         let cap = if capacity < 0 { 0 } else if capacity > 4096 { 4096 } else { capacity }
         return CompressFixedBuf {
-            data: [to_u8(0); 4096],
+            words: [0; 512],
             len: 0,
             capacity: cap,
         }
@@ -765,6 +766,21 @@ impl CompressFixedBuf {
         if index < 0 || index >= self.len {
             return to_u8(0)
         }
-        return self.data[index]
+        return self.read_byte(index)
+    }
+
+    @no_alloc
+    @pure
+    fn read_byte(self, index: i64) -> u8 {
+        let shift = to_u64((index % 8) * 8)
+        return u64_to_u8(self.words[index / 8] >> shift)
+    }
+
+    @no_alloc
+    fn set_byte(mut self, index: i64, byte: u8) {
+        let word = index / 8
+        let shift = to_u64((index % 8) * 8)
+        let mask = to_u64(255) << shift
+        self.words[word] = (self.words[word] & ~mask) | (u8_to_u64(byte) << shift)
     }
 }
