@@ -1,0 +1,155 @@
+package compiler_opt_projection_tests
+
+import stage1.opt.projection_cas.{
+    ProjectedFieldAccess, ProjectedFnSigAccess, ProjectionCacheTier, ProjectionCas,
+    ProjectionCasKey, projection_cas_key,
+}
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.fs.{OsFs}
+import std.text.{byte_slice}
+
+fn projection_test_key(body: u64, fields: Vec[ProjectedFieldAccess], signatures: Vec[ProjectedFnSigAccess]) -> String {
+    let key = projection_cas_key(body, fields, signatures) catch error { assert_msg(false, error); return "" }
+    return key.hex()
+}
+
+@test("projection digest is canonical and binds touched field offsets, types and callee ABI")
+fn projection_test_digest() {
+    let fields = Vec[ProjectedFieldAccess].new()
+    defer fields.destroy()
+    let signatures = Vec[ProjectedFnSigAccess].new()
+    defer signatures.destroy()
+    let first = ProjectedFieldAccess { struct_type_id: 1, field_name_id: 1, byte_offset: 0, field_type_hash: 123 }
+    let second = ProjectedFieldAccess { struct_type_id: 1, field_name_id: 2, byte_offset: 8, field_type_hash: 456 }
+    let call_a = ProjectedFnSigAccess { fn_symbol_id: 3, abi_sig_hash: 789 }
+    let call_b = ProjectedFnSigAccess { fn_symbol_id: 4, abi_sig_hash: 999 }
+    fields.push(first)
+    fields.push(second)
+    signatures.push(call_a)
+    signatures.push(call_b)
+    let original = projection_test_key(12, fields, signatures)
+    assert_eq(original, "bfa86127f5b6a2a7cb5fd9ae721f5032")
+    assert_msg(projection_test_key(13, fields, signatures) != original, "local inputs participate")
+
+    fields.set(0, second)
+    fields.set(1, first)
+    fields.push(second)
+    signatures.set(0, call_b)
+    signatures.set(1, call_a)
+    signatures.push(call_b)
+    assert_eq(projection_test_key(12, fields, signatures), original)
+    assert_eq(fields.index_get(0).field_name_id, 2)
+    assert_eq(signatures.index_get(0).fn_symbol_id, 4)
+    let _ = fields.pop()
+    let _ = signatures.pop()
+
+    fields.set(0, ProjectedFieldAccess { struct_type_id: 1, field_name_id: 2, byte_offset: 16, field_type_hash: 456 })
+    assert_msg(projection_test_key(12, fields, signatures) != original, "an intervening field moved a used offset")
+    fields.set(0, ProjectedFieldAccess { struct_type_id: 1, field_name_id: 2, byte_offset: 8, field_type_hash: 457 })
+    assert_msg(projection_test_key(12, fields, signatures) != original, "used field type changed")
+    fields.set(0, second)
+    signatures.set(0, ProjectedFnSigAccess { fn_symbol_id: 4, abi_sig_hash: 1000 })
+    assert_msg(projection_test_key(12, fields, signatures) != original, "used signature changed")
+}
+
+fn projection_test_hit(cache: ProjectionCas, key: ProjectionCasKey, tier: ProjectionCacheTier, expected: ByteBuffer) {
+    let found = cache.lookup(key) catch error { assert_msg(false, error); return }
+    let Some(artifact) = found else { assert_msg(false, "expected a cache hit"); return }
+    defer artifact.bytes.destroy()
+    assert_eq(artifact.tier, tier)
+    assert_msg(artifact.bytes.eq(expected), "artifact bytes are unchanged")
+}
+
+fn projection_test_miss(cache: ProjectionCas, key: ProjectionCasKey) {
+    let found = cache.lookup(key) catch error { assert_msg(false, error); return }
+    if let Some(artifact) = found {
+        artifact.bytes.destroy()
+        assert_msg(false, "expected a cache miss")
+    }
+}
+
+fn projection_test_remove(fs: OsFs, key: ProjectionCasKey, digest: String) {
+    fs.remove("projection-v1/" + key.hex()) catch {}
+    let shard = "cas/" + byte_slice(digest, 0, 2)
+    fs.remove(shard + "/" + digest) catch {}
+    fs.remove(shard) catch {}
+}
+
+@test("projection CAS evicts cached RAM bytes, reloads from disk and rejects corrupt blobs")
+fn projection_test_eviction() {
+    let parent = OsFs.open(".") catch { assert_msg(false, "open test root"); return }
+    defer parent.destroy()
+    let root = parent.temp_dir() catch { assert_msg(false, "create cache directory"); return }
+    defer { parent.remove(root) catch {} }
+    let fs = OsFs.open(root) catch { assert_msg(false, "open cache test directory"); return }
+    defer fs.destroy()
+    defer { fs.remove("projection-v1") catch {}; fs.remove("cas") catch {} }
+    let cache = ProjectionCas.open(root, 2, 8) catch error { assert_msg(false, error); return }
+    defer cache.close()
+
+    let a = Bytes.owned_from_str("aaa") catch { assert_msg(false, "allocate artifact a"); return }
+    defer a.destroy()
+    let b = Bytes.owned_from_str("bbbb") catch { assert_msg(false, "allocate artifact b"); return }
+    defer b.destroy()
+    let c = Bytes.owned_from_str("ccccc") catch { assert_msg(false, "allocate artifact c"); return }
+    defer c.destroy()
+    let key_a = ProjectionCasKey { hi: 0, lo: 1 }
+    let key_b = ProjectionCasKey { hi: 0, lo: 2 }
+    let key_c = ProjectionCasKey { hi: 0, lo: 3 }
+    assert_eq(key_a.hex(), "00000000000000000000000000000001")
+    projection_test_miss(cache, key_a)
+    let digest_a = cache.store(key_a, a) catch error { assert_msg(false, error); return }
+    defer projection_test_remove(fs, key_a, digest_a)
+    let digest_b = cache.store(key_b, b) catch error { assert_msg(false, error); return }
+    defer projection_test_remove(fs, key_b, digest_b)
+    projection_test_hit(cache, key_a, ProjectionCacheTier.Ram, a)
+    projection_test_hit(cache, key_b, ProjectionCacheTier.Ram, b)
+
+    let digest_c = cache.store(key_c, c) catch error { assert_msg(false, error); return }
+    defer projection_test_remove(fs, key_c, digest_c)
+    projection_test_hit(cache, key_c, ProjectionCacheTier.Ram, c)
+    // Inserting five bytes evicts both older entries to fit the eight-byte limit.
+    projection_test_hit(cache, key_a, ProjectionCacheTier.Disk, a)
+    projection_test_hit(cache, key_a, ProjectionCacheTier.Ram, a)
+    projection_test_hit(cache, key_b, ProjectionCacheTier.Disk, b)
+
+    let fresh = ProjectionCas.open(root, 0, 0) catch error { assert_msg(false, error); return }
+    defer fresh.close()
+    projection_test_hit(fresh, key_c, ProjectionCacheTier.Disk, c)
+    let blob = "cas/" + byte_slice(digest_c, 0, 2) + "/" + digest_c
+    fs.write_atomic(blob, "wrong") catch { assert_msg(false, "corrupt the persisted blob"); return }
+    projection_test_miss(fresh, key_c)
+}
+
+@test("independent projection cache sessions see atomic index updates")
+fn projection_test_republication() {
+    let parent = OsFs.open(".") catch { assert_msg(false, "open test root"); return }
+    defer parent.destroy()
+    let root = parent.temp_dir() catch { assert_msg(false, "create cache directory"); return }
+    defer { parent.remove(root) catch {} }
+    let fs = OsFs.open(root) catch { assert_msg(false, "open cache test directory"); return }
+    defer fs.destroy()
+    defer { fs.remove("projection-v1") catch {}; fs.remove("cas") catch {} }
+    let writer = ProjectionCas.open(root, 1, 64) catch error { assert_msg(false, error); return }
+    defer writer.close()
+    let reader = ProjectionCas.open(root, 1, 64) catch error { assert_msg(false, error); return }
+    defer reader.close()
+    let old = Bytes.owned_from_str("object v1") catch { assert_msg(false, "allocate old artifact"); return }
+    defer old.destroy()
+    let next = Bytes.owned_from_str("object v2") catch { assert_msg(false, "allocate new artifact"); return }
+    defer next.destroy()
+    let key = ProjectionCasKey { hi: 1, lo: 0 }
+    let first = writer.store(key, old) catch error { assert_msg(false, error); return }
+    defer projection_test_remove(fs, key, first)
+    projection_test_hit(reader, key, ProjectionCacheTier.Disk, old)
+    projection_test_hit(reader, key, ProjectionCacheTier.Ram, old)
+
+    let second = writer.store(key, next) catch error { assert_msg(false, error); return }
+    defer projection_test_remove(fs, key, second)
+    projection_test_hit(reader, key, ProjectionCacheTier.Disk, next)
+    projection_test_hit(reader, key, ProjectionCacheTier.Ram, next)
+
+    fs.write_atomic("projection-v1/" + key.hex(), "invalid digest") catch { assert_msg(false, "corrupt index"); return }
+    projection_test_miss(reader, key)
+}

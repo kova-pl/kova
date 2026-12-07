@@ -1,0 +1,233 @@
+//! Projection keys bind generated code to the exact imported field layouts
+//! and function signatures it uses. Artifacts live in the compiler's BLAKE3 CAS.
+
+package keelc_stage1
+
+import stage1.build_cas.{BuildCas, build_cas_open, build_cas_close, build_cas_get, build_cas_put}
+import stage1.build_dag.{build_digest_valid}
+import std.bytes.{ByteBuffer}
+import std.collections.{HashMap, Vec}
+import std.collections.ring_buf.{RingBuf}
+import std.fmt.{fmt_hex_lower}
+import std.fs.{OsFs}
+import std.text.{byte_slice}
+
+pub struct ProjectedFieldAccess {
+    pub struct_type_id: u32,
+    pub field_name_id: u32,
+    pub byte_offset: u32,
+    pub field_type_hash: u64,
+}
+
+pub struct ProjectedFnSigAccess {
+    pub fn_symbol_id: u32,
+    pub abi_sig_hash: u64,
+}
+
+pub struct ProjectionCasKey {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+impl ProjectionCasKey {
+    pub fn hex(self) -> String {
+        return projection_hex_word(self.hi) + projection_hex_word(self.lo)
+    }
+}
+
+fn projection_hex_word(word: u64) -> String {
+    let hex = fmt_hex_lower(builtin.bitcast[i64](word))
+    return byte_slice("0000000000000000", 0, 16 - hex.len) + hex
+}
+
+fn projection_field_less(left: ProjectedFieldAccess, right: ProjectedFieldAccess) -> bool {
+    if left.struct_type_id != right.struct_type_id { return left.struct_type_id < right.struct_type_id }
+    if left.field_name_id != right.field_name_id { return left.field_name_id < right.field_name_id }
+    if left.byte_offset != right.byte_offset { return left.byte_offset < right.byte_offset }
+    return left.field_type_hash < right.field_type_hash
+}
+
+fn projection_signature_less(left: ProjectedFnSigAccess, right: ProjectedFnSigAccess) -> bool {
+    if left.fn_symbol_id != right.fn_symbol_id { return left.fn_symbol_id < right.fn_symbol_id }
+    return left.abi_sig_hash < right.abi_sig_hash
+}
+
+fn projection_splitmix(value: u64) -> u64 {
+    let next = value.wrapping_add(0x9e3779b97f4a7c15)
+    let a = (next ^ (next >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    let b = (a ^ (a >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return b ^ (b >> 31)
+}
+
+// C3-06 mixes the explicit little-endian wire bytes of each aligned record.
+// Reserved words are zero. The second lane uses a byte index within the record.
+fn projection_mix_word(mut key: ProjectionCasKey, value: u64, start: i64, width: i64) -> ProjectionCasKey {
+    let mut i = 0
+    let mut remaining = value
+    while i < width {
+        let byte = remaining & 255
+        key.hi = (key.hi ^ byte).wrapping_mul(0x100000001b3)
+        key.lo = projection_splitmix(key.lo ^ (byte + builtin.lossy_to[u64](start + i)))
+        remaining >>= 8
+        i += 1
+    }
+    return key
+}
+
+// The local digest must bind the HIR body, target, compiler and codegen
+// options. The projection IDs must stay stable across compilation sessions.
+pub fn projection_cas_key(local_digest: u64, fields: Vec[ProjectedFieldAccess],
+    signatures: Vec[ProjectedFnSigAccess]) -> Result[ProjectionCasKey, String] {
+    let Some(sorted_fields) = fields.try_clone_owned() else { return Err("cannot copy field projections") }
+    defer sorted_fields.destroy()
+    let Some(sorted_signatures) = signatures.try_clone_owned() else { return Err("cannot copy signature projections") }
+    defer sorted_signatures.destroy()
+    sorted_fields.sort_by(projection_field_less)
+    sorted_signatures.sort_by(projection_signature_less)
+    let mut key = ProjectionCasKey {
+        hi: 0xcbf29ce484222325 ^ local_digest,
+        lo: projection_splitmix(local_digest ^ 0xa5a55a5aa5a55a5a),
+    }
+    let mut i = 0
+    while i < sorted_fields.len() {
+        let field = sorted_fields.index_get(i)
+        if i == 0 || projection_field_less(sorted_fields.index_get(i - 1), field) {
+            key = projection_mix_word(key, builtin.to[u64](field.struct_type_id), 0, 4)
+            key = projection_mix_word(key, builtin.to[u64](field.field_name_id), 4, 4)
+            key = projection_mix_word(key, builtin.to[u64](field.byte_offset), 8, 4)
+            key = projection_mix_word(key, 0, 12, 4)
+            key = projection_mix_word(key, field.field_type_hash, 16, 8)
+        }
+        i += 1
+    }
+    i = 0
+    while i < sorted_signatures.len() {
+        let signature = sorted_signatures.index_get(i)
+        if i == 0 || projection_signature_less(sorted_signatures.index_get(i - 1), signature) {
+            key = projection_mix_word(key, builtin.to[u64](signature.fn_symbol_id), 0, 4)
+            key = projection_mix_word(key, 0, 4, 4)
+            key = projection_mix_word(key, signature.abi_sig_hash, 8, 8)
+        }
+        i += 1
+    }
+    return Ok(key)
+}
+
+struct ProjectionRamRing {
+    fifo: RingBuf[String],
+    blobs: HashMap[String, ByteBuffer],
+    live_bytes: Vec[i64],
+    byte_limit: i64,
+}
+
+impl ProjectionRamRing {
+    fn create(entries: i64, byte_limit: i64) -> ProjectionRamRing {
+        let live_bytes = Vec[i64].with_capacity(1)
+        live_bytes.push(0)
+        return ProjectionRamRing {
+            fifo: RingBuf[String].with_capacity(entries), blobs: HashMap[String, ByteBuffer].new(),
+            live_bytes: live_bytes, byte_limit: byte_limit,
+        }
+    }
+
+    fn remember(self, digest: String, bytes: ByteBuffer) {
+        let size = bytes.len()
+        if self.fifo.capacity() == 0 || size > self.byte_limit || self.blobs.contains(digest) { return }
+        let owned = bytes.slice_owned(0, size) catch { return }
+        let mut used = self.live_bytes.index_get(0)
+        while self.fifo.is_full() || size > self.byte_limit - used {
+            let Some(victim) = self.fifo.pop_front() else { break }
+            let Some(evicted) = self.blobs.remove(victim) else { continue }
+            used -= evicted.len()
+            evicted.destroy()
+        }
+        self.fifo.push_back(digest)
+        let _ = self.blobs.insert(digest, owned)
+        self.live_bytes.set(0, used + size)
+    }
+
+    fn lookup(self, digest: String) -> Option[ByteBuffer] {
+        let Some(blob) = self.blobs.get(digest) else { return None }
+        let copy = blob.slice_owned(0, blob.len()) catch { return None }
+        return Some(copy)
+    }
+
+    fn destroy(self) {
+        let blobs = self.blobs
+        let fifo = self.fifo
+        let live_bytes = self.live_bytes
+        let mut i = 0
+        while i < blobs.len() {
+            let blob = blobs.iter_get(i).value
+            blob.destroy()
+            i += 1
+        }
+        blobs.destroy()
+        fifo.destroy()
+        live_bytes.destroy()
+    }
+}
+
+pub enum ProjectionCacheTier {
+    Ram,
+    Disk,
+}
+
+pub struct ProjectionArtifact {
+    // Caller owns this buffer.
+    pub bytes: ByteBuffer,
+    pub tier: ProjectionCacheTier,
+}
+
+// A cache instance belongs to a serialized compiler session. On-disk records
+// are atomic and the immutable CAS blobs can be shared by independent sessions.
+pub struct ProjectionCas {
+    disk: BuildCas,
+    fs: OsFs,
+    ring: ProjectionRamRing,
+}
+
+impl ProjectionCas {
+    pub fn open(root: String, ring_entries: i64, ring_bytes: i64) -> Result[ProjectionCas, String] {
+        if ring_entries < 0 || ring_bytes < 0 { return Err("negative projection ring limit") }
+        let disk = try build_cas_open(root)
+        let fs = OsFs.open(root) catch { build_cas_close(disk); return Err("cannot open projection cache root") }
+        fs.mkdir_all("projection-v1") catch {
+            fs.destroy()
+            build_cas_close(disk)
+            return Err("cannot create projection cache index")
+        }
+        return Ok(ProjectionCas { disk: disk, fs: fs, ring: ProjectionRamRing.create(ring_entries, ring_bytes) })
+    }
+
+    pub fn close(self) {
+        let disk = self.disk
+        let fs = self.fs
+        let ring = self.ring
+        ring.destroy()
+        fs.destroy()
+        build_cas_close(disk)
+    }
+
+    pub fn store(self, key: ProjectionCasKey, bytes: ByteBuffer) -> Result[String, String] {
+        let digest = try build_cas_put(self.disk, bytes)
+        let path = "projection-v1/" + key.hex()
+        self.fs.write_atomic(path, digest) catch { return Err("cannot publish projection cache record") }
+        self.ring.remember(digest, bytes)
+        return Ok(digest)
+    }
+
+    pub fn lookup(self, key: ProjectionCasKey) -> Result[Option[ProjectionArtifact], String] {
+        let path = "projection-v1/" + key.hex()
+        let digest = self.fs.read_to_string(path, 64) catch { return Ok(None) }
+        if !build_digest_valid(digest) { return Ok(None) }
+        // Use the content digest for RAM too so an index update from another
+        // compiler session cannot return a superseded artifact.
+        if let Some(bytes) = self.ring.lookup(digest) {
+            return Ok(Some(ProjectionArtifact { bytes: bytes, tier: ProjectionCacheTier.Ram }))
+        }
+        let Some(bytes) = (try build_cas_get(self.disk, digest)) else { return Ok(None) }
+        self.ring.remember(digest, bytes)
+        return Ok(Some(ProjectionArtifact { bytes: bytes, tier: ProjectionCacheTier.Disk }))
+    }
+}
