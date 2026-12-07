@@ -107,6 +107,10 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertEqual(data["on"]["merge_group"]["types"], ["checks_requested"])
                 self.assertIn("push", data["on"])
                 self.assertIn("pull_request", data["on"])
+                self.assertEqual(data["concurrency"], {
+                    "group": "${{ github.workflow }}-${{ github.ref }}",
+                    "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+                })
             self.assertIn("merge_group:\n    types: [checks_requested]", text)
             self.assertIn("timeout-minutes: 120", text)
         self.assertIn("kova-pl/setup-kova@main", (ROOT / ".github/workflows/ci.yml").read_text())
