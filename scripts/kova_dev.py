@@ -232,12 +232,10 @@ def slot_key(key: str, preset: str | None) -> str:
 def compiler_names(target: str | None = None) -> dict[str, str]:
     suffix = ".exe" if (target == "windows-x86_64" or (target is None and os.name == "nt")) else ""
     return {
-        "stage1": f"stage1-bin/keelc{suffix}",
-        "keelc": f"keelc{suffix}",
+        "stage1": f"stage1-bin/kova{suffix}",
         "kova": f"kova{suffix}",
-        "alias": f"keelc-stage1{suffix}",
         "rsp": "keel_backend_libs.rsp",
-        "obsd": f"keel-obsd{suffix}",
+        "obsd": f"kova-obsd{suffix}",
     }
 
 
@@ -297,7 +295,7 @@ def slot_usable(path: Path, layer: str, target: str) -> bool:
         return False
     if layer == "compiler":
         names = compiler_names(target)
-        return (path / names["keelc"]).is_file() or (path / names["stage1"]).is_file()
+        return (path / names["kova"]).is_file() or (path / names["stage1"]).is_file()
     if layer == "runtime":
         return any((path / name).is_file() for name in runtime_archive_names(target))
     if layer == "native_sdk":
@@ -366,7 +364,7 @@ def slot_records(path: Path) -> list[dict]:
 def is_executable_artifact(relative: str) -> bool:
     return PurePosixPath(relative).name in {
         "keelc", "keelc.exe", "kova", "kova.exe", "keelc-stage1",
-        "keelc-stage1.exe", "keel-obsd", "keel-obsd.exe",
+        "keelc-stage1.exe", "kova-obsd", "kova-obsd.exe",
     }
 
 
@@ -866,7 +864,7 @@ def compiler_version(compiler: Path) -> tuple[bool, str]:
 
 def compiler_slot_binary(slot: Path, target: str) -> Path:
     names = compiler_names(target)
-    cached = slot / names["keelc"]
+    cached = slot / names["kova"]
     return cached if cached.is_file() else slot / names["stage1"]
 
 
@@ -918,7 +916,7 @@ def compiler_cache_entries(build_dir: Path) -> list[tuple[Path, str]]:
 
 def has_compiler_outputs(build_dir: Path) -> bool:
     names = compiler_names()
-    return all((build_dir / names[key]).is_file() for key in ("keelc", "stage1", "rsp"))
+    return all((build_dir / names[key]).is_file() for key in ("kova", "stage1", "rsp"))
 
 
 def runtime_cache_entries(build_dir: Path, target: str) -> list[tuple[Path, str]]:
@@ -1033,9 +1031,9 @@ def build_plan(
     options: list[str] = []
     if cold_seed:
         options.extend([
-            "-DKEELC_BOOTSTRAP=",
+            "-DKOVA_BOOTSTRAP=",
             "-DKEEL_BOOTSTRAP_FROM_SEED=ON",
-            "-DKEEL_PREBUILT_KEELC=",
+            "-DKOVA_PREBUILT_COMPILER=",
             "-DKEEL_PREBUILT_LLVM_BRIDGE=",
         ])
         if cmake_option_supported(root, "KEEL_PREBUILT_STAGE1_COMPILER"):
@@ -1051,16 +1049,16 @@ def build_plan(
             if supports_stage1 and (cached.is_file() or staged.is_file()):
                 options.extend([
                     f"-DKEEL_PREBUILT_STAGE1_COMPILER={cached if cached.is_file() else staged}",
-                    "-DKEEL_PREBUILT_KEELC=",
+                    "-DKOVA_PREBUILT_COMPILER=",
                 ])
             elif cached.is_file() or staged.is_file():
                 options.append(
-                    f"-DKEEL_PREBUILT_KEELC={cached if cached.is_file() else staged}"
+                    f"-DKOVA_PREBUILT_COMPILER={cached if cached.is_file() else staged}"
                 )
             elif stage0 is not None:
-                options.append(f"-DKEEL_PREBUILT_KEELC={stage0}")
+                options.append(f"-DKOVA_PREBUILT_COMPILER={stage0}")
         elif stage0 is not None:
-            options.append(f"-DKEEL_PREBUILT_KEELC={stage0}")
+            options.append(f"-DKOVA_PREBUILT_COMPILER={stage0}")
             if supports_stage1:
                 options.append("-DKEEL_PREBUILT_STAGE1_COMPILER=")
         if native_slot is not None:
@@ -1449,8 +1447,6 @@ def run_kova_suites(
 ) -> subprocess.CompletedProcess:
     suffix = executable_suffix()
     compiler = build_dir / f"kova{suffix}"
-    if not compiler.is_file():
-        compiler = build_dir / f"keelc{suffix}"
     command = [
         sys.executable, str(root / "scripts/discover_kova_tests.py"),
         "--compiler", str(compiler), "--parallel", str(parallel),

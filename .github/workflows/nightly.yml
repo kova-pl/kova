@@ -256,7 +256,7 @@ jobs:
 
       - name: Configure and build
         env: &nightly-build-env
-          PREBUILT_KEELC: ${{ steps.prebuilt.outputs.keelc }}
+          PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
           BRIDGE_LIB: ${{ steps.restore-bridge.outputs.bridge_lib }}
           RUNTIME_DIR: ${{ steps.restore-runtime.outputs.runtime_dir }}
@@ -277,7 +277,7 @@ jobs:
           cmake --preset linux-x64-release -B "$BUILD_DIR" "${cache_args[@]}" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKEEL_PREBUILT_STAGE1_COMPILER= \
-            -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC" \
+            -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
             -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
             -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
           cmake --build "$BUILD_DIR"
@@ -354,9 +354,7 @@ jobs:
         run: |
           archive="$KOVA_DIST_DIR/kova-v${RELEASE_VERSION#v}-${RELEASE_TARGET}.tar.gz"
           test -f "$archive"
-          tar -tzf "$archive" | grep -Ex 'kova'
           tar -tzf "$archive" | grep -E '/bin/kova$'
-          tar -tzf "$archive" | grep -E '/bin/keelc$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_rt\.a$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_crypto_rt\.a$'
           tar -tzf "$archive" | grep -E '/std/.+$'
@@ -454,7 +452,7 @@ jobs:
           cmake --preset macos-arm64-release -B "$BUILD_DIR" "${cache_args[@]}" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKEEL_PREBUILT_STAGE1_COMPILER= \
-            -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC" \
+            -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
             -DLLVM_DIR="$(brew --prefix llvm)/lib/cmake/llvm" \
             -DLLD_DIR="$(brew --prefix lld)/lib/cmake/lld"
           cmake --build "$BUILD_DIR"
@@ -485,9 +483,7 @@ jobs:
         run: |
           archive="$KOVA_DIST_DIR/kova-v${RELEASE_VERSION#v}-${RELEASE_TARGET}.tar.gz"
           test -f "$archive"
-          tar -tzf "$archive" | grep -Ex 'kova'
           tar -tzf "$archive" | grep -E '/bin/kova$'
-          tar -tzf "$archive" | grep -E '/bin/keelc$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_rt\.a$'
           tar -tzf "$archive" | grep -E '/lib/libkeel_crypto_rt\.a$'
           tar -tzf "$archive" | grep -E '/std/.+$'
@@ -594,7 +590,7 @@ jobs:
             -DKEEL_PREBUILT_STAGE1_COMPILER= `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
-            "-DKEEL_PREBUILT_KEELC=$env:PREBUILT_KEELC" `
+            "-DKOVA_PREBUILT_COMPILER=$env:PREBUILT_KOVA" `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             "-DCMAKE_TOOLCHAIN_FILE=$env:KEEL_VCPKG_TOOLCHAIN" `
             "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" `
@@ -634,9 +630,7 @@ jobs:
           $entries = [System.IO.Compression.ZipFile]::OpenRead($archive.FullName)
           try {
             $names = $entries.Entries | ForEach-Object { $_.FullName }
-            if ($names -notcontains 'kova.exe') { throw 'Archive-root kova.exe is missing.' }
             if (-not ($names -match '/bin/kova\.exe$')) { throw 'kova.exe is missing.' }
-            if (-not ($names -match '/bin/keelc\.exe$')) { throw 'keelc.exe is missing.' }
             if (-not ($names -match '/lib/libkeel_rt\.a$')) { throw 'libkeel_rt.a is missing.' }
             if (-not ($names -match '/lib/libkeel_crypto_rt\.a$')) { throw 'libkeel_crypto_rt.a is missing.' }
             if (-not ($names -match '/std/.+$')) { throw 'std/ payload is missing.' }
@@ -698,7 +692,7 @@ jobs:
           DIST_REPO: ${{ vars.KOVA_DIST_REPO || 'kova-pl/kova' }}
         run: |
           export LC_ALL=C
-          mkdir release legacy-release nightly-manifests
+          mkdir release nightly-manifests
           for entry in \
             linux-x64:linux-x86_64:tar.gz \
             linux-arm64:linux-aarch64:tar.gz \
@@ -706,26 +700,20 @@ jobs:
             windows-x64:windows-x86_64:zip; do
             IFS=: read -r job target extension <<< "$entry"
             directory="nightly-artifacts/nightly-$job"
-            for branding in kova keel; do
-              bundle=release
-              [[ "$branding" != keel ]] || bundle=legacy-release
-              archive="$branding-v${RELEASE_VERSION#v}-$target.$extension"
-              hash=$(awk -v archive="$archive" '
-                length($1) != 64 || $1 !~ /^[a-f0-9]+$/ || $2 !~ /^[A-Za-z0-9._+-]+$/ ||
-                  $0 != $1 "  " $2 || seen[$2]++ { exit 1 }
-                $2 == archive { count++; digest = $1 }
-                END { if (count != 1) exit 1; print digest }
-              ' "$directory/SHA256SUMS.txt") || {
-                echo "::error::Invalid checksum record for $archive"
-                exit 1
-              }
-              cp -- "$directory/$archive" "$bundle/$archive"
-              printf '%s  %s\n' "$hash" "$archive" >> "$bundle/SHA256SUMS.txt"
-            done
+            archive="kova-v${RELEASE_VERSION#v}-$target.$extension"
+            hash=$(awk -v archive="$archive" '
+              length($1) != 64 || $1 !~ /^[a-f0-9]+$/ || $2 !~ /^[A-Za-z0-9._+-]+$/ ||
+                $0 != $1 "  " $2 || seen[$2]++ { exit 1 }
+              $2 == archive { count++; digest = $1 }
+              END { if (count != 1) exit 1; print digest }
+            ' "$directory/SHA256SUMS.txt") || {
+              echo "::error::Invalid checksum record for $archive"
+              exit 1
+            }
+            cp -- "$directory/$archive" "release/$archive"
+            printf '%s  %s\n' "$hash" "$archive" >> "release/SHA256SUMS.txt"
           done
-          for bundle in release legacy-release; do
-            sort -k 2,2 -o "$bundle/SHA256SUMS.txt" "$bundle/SHA256SUMS.txt"
-          done
+          sort -k 2,2 -o release/SHA256SUMS.txt release/SHA256SUMS.txt
           export KEEL_SOURCE_ROOT="$GITHUB_WORKSPACE"
           NIGHTLY_DATE_STAMP="${{ needs.plan.outputs.date-stamp }}" \
             NIGHTLY_MANIFEST_DIR="$PWD/nightly-manifests" \
@@ -739,10 +727,10 @@ jobs:
           smoke=$(mktemp -d "$RUNNER_TEMP/kova-install.XXXXXXXX")
           tar -xzf "$archive" -C "$smoke"
           root="$smoke/kova-v${RELEASE_VERSION#v}-linux-x86_64"
-          test -x "$smoke/kova"
+          test -x "$root/bin/kova"
           export KEEL_CACHE_DIR="$smoke/cache" KEEL_STD_DIR="$root/std"
           cd "$smoke"
-          ./kova init smoke
+          "$root/bin/kova" init smoke
           cat > smoke/src/main.keel <<'KEEL'
           package smoke
           import std.sync
@@ -753,7 +741,7 @@ jobs:
               return 0
           }
           KEEL
-          ./kova build smoke -O0
+          "$root/bin/kova" build smoke -O0
 
       - name: Upload verified nightly metadata
         uses: actions/upload-artifact@v4

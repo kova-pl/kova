@@ -142,9 +142,9 @@ class CMakeCacheHooksTests(unittest.TestCase):
         self.assertIn(f"sccache{suffix}", cxx)
         self.assertNotIn(f"sccache{suffix}", c)
 
-        self.command("cmake", "--build", build, "--target", "keelc")
+        self.command("cmake", "--build", build, "--target", "kova")
         self.assertFalse((build / f"keelc-seed-boot{suffix}").exists())
-        for name in ("stage1-bin/keelc", "keelc", "kova", "keelc-stage1"):
+        for name in ("stage1-bin/kova", "kova"):
             self.assertEqual((build / f"{name}{suffix}").read_bytes(), compiler.read_bytes())
         for archive in RUNTIME_ARCHIVES:
             candidates = (build / f"lib{archive}.a", build / f"{archive}.lib")
