@@ -195,7 +195,7 @@ fn print_timings(timings: i64, json: bool) {
     print_timing_row("total           ", timing_value(timings, 10))
 }
 
-fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64) -> String {
+fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_result_only: bool) -> String {
     // Materialization keeps source anchors for verification and diagnostics.
     write_state_cell(st.emit_kir_locs, 1)
     if read_state_cell(st.structured_output) != 0 && read_state_cell(st.check_only) == 0 {
@@ -363,7 +363,8 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64) -> Strin
     if error_count(st) != 0 { return "" }
     write_state_cell(st.snapshot_body_complete, 1)
     if timings != 0 { timing_mark(timings, 5) }
-    return kir_deduplicate_locations(buf_as_str(read_state_cell(st.kir_buf)))
+    let kir = buf_as_str(read_state_cell(st.kir_buf))
+    return if check_result_only { kir } else { kir_deduplicate_locations(kir) }
 }
 
 // ── CLI Driver ────────────────────────────────────────────────────────────────
@@ -522,8 +523,8 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions) -> i64 {
         defer diagnosed.destroy()
         diagnosed.push(false)
         return with (HFC_CHECK_DIAGNOSTIC: diagnosed) {
-            let kir = compile_input(input, project, false, opts, 0, 0, 0)
-            if kir == "" || !kir_verify_report(st_new(false), kir, input) { ("failed", false) }
+            let kir = compile_input(input, project, false, opts, 0, 0, 0, true)
+            if kir == "" { ("failed", false) }
             else { ("ok", !diagnosed.index_get(0)) }
         }
     })
@@ -661,7 +662,7 @@ fn stage1_emit_c_header(st: CompilerState, kir: String, output: String) -> Resul
 }
 
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
-                 cache_open: i64, patch_diagnostics: i64) -> String {
+                 cache_open: i64, patch_diagnostics: i64, check_result_only: bool) -> String {
     let st: CompilerState = st_new(testing)
     let retain_locations = read_state_cell(st.emit_kir_locs) != 0
     let patching = cache_open != 0 && unsafe { host_frontend_mode() } == 2
@@ -686,7 +687,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         }
         if error_count(st) == 0 {
             if opts.syntax_only { kir = "syntax checked" }
-            else { kir = compile_program_to_kir(st, starts, timings) }
+            else { kir = compile_program_to_kir(st, starts, timings, check_result_only) }
         }
     }
     // Analysis-only callers retain unreachable forms for lint warnings. KIR
@@ -694,7 +695,13 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if !opts.syntax_only && error_count(st) == 0 && !str_eq(kir, "") {
         kir = kir_remove_unreachable(kir)
         if !kir_verify_report(st, kir, in_path) { kir = "" }
-        else if !retain_locations { kir = kir_strip_locations(kir) }
+        else if !check_result_only && !retain_locations { kir = kir_strip_locations(kir) }
+    }
+    // A status-only check verifies the emitted forms with their diagnostic
+    // anchors. There is no consumer for a second, canonicalized KIR stream.
+    if check_result_only {
+        let _width = unsafe { host_set_pointer_width(previous_width) }
+        return if error_count(st) == 0 && kir != "" { "checked" } else { "" }
     }
     if error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
         if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version()) { kir = "" }
@@ -723,7 +730,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             unsafe { keel_eprintln("[frontend-cache] partial frontend failed " + diagnostic_json(st, in_path)) }
         }
         unsafe { host_frontend_disable_patch() }
-        return compile_input(in_path, project, testing, opts, timings, cache_open, 0)
+        return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false)
     }
     if opts.emit_sema_json {
         println(semantic_snapshot(st, opts.syntax_only))
@@ -742,7 +749,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             let patched = unsafe { host_frontend_patch(kir, changed_meta) }
             if patched == 0 {
                 unsafe { host_frontend_disable_patch() }
-                return compile_input(in_path, project, testing, opts, timings, cache_open, 0)
+                return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false)
             }
             let mut diagnostics = patch_diagnostics
             if emit_success_json {
@@ -750,7 +757,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 append_snapshot_diagnostics(st, true, diagnostics)
             }
             if patched == 2 {
-                return compile_input(in_path, project, testing, opts, timings, cache_open, diagnostics)
+                return compile_input(in_path, project, testing, opts, timings, cache_open, diagnostics, false)
             }
             if emit_success_json {
                 println(diagnostic_envelope(in_path, 0, "[" + bmeta_join(diagnostics, ",") + "]"))
@@ -859,7 +866,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     if cache_open != 0 && unsafe { host_frontend_mode() } == 1 {
         kir = unsafe { host_frontend_kir() }
     } else {
-        kir = compile_input(input, project, testing, opts, timings, cache_open, 0)
+        kir = compile_input(input, project, testing, opts, timings, cache_open, 0, false)
     }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
@@ -1059,7 +1066,7 @@ fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_han
     let starts: i64 = ivec_new()
     if load_program(st, entry_path, starts, project) {
         if error_count(st) == 0 {
-            let _kir: String = compile_program_to_kir(st, starts, 0)
+            let _kir: String = compile_program_to_kir(st, starts, 0, false)
         }
     }
     if is_check_only { return semantic_check_snapshot(st, want_lints) }
@@ -1099,7 +1106,7 @@ fn stage1_check_analysis(input: String, project: i64, target: String, filter: St
             }
             i += 1
         }
-        let kir = compile_program_to_kir(st, starts, 0)
+        let kir = compile_program_to_kir(st, starts, 0, false)
         if error_count(st) == 0 && !str_eq(kir, "") {
             emitted = emit_analysis(st, kir, path, filter, stage1_version())
         }
@@ -1113,7 +1120,7 @@ fn stage1_check_analysis(input: String, project: i64, target: String, filter: St
 fn stage1_compile_build_artifact(input: String, project: i64, target: String, testing: i64) -> String {
     let mut opts = default_cli_options(0)
     opts.target = target
-    return stage1_frontend(|| { return compile_input(input, project, testing != 0, opts, 0, 0, 0) })
+    return stage1_frontend(|| { return compile_input(input, project, testing != 0, opts, 0, 0, 0, false) })
 }
 
 
@@ -1140,7 +1147,7 @@ fn stage1_verify_split_sources(request: HwsVerifyRequest) -> String {
     let previous_width: i64 = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut kir: String = ""
     if load_program(st, entry_path, starts, project) && error_count(st) == 0 {
-        kir = compile_program_to_kir(st, starts, 0)
+        kir = compile_program_to_kir(st, starts, 0, false)
     }
     let _width: i64 = unsafe { host_set_pointer_width(previous_width) }
     hir_modal_check_trap_decisions(st)
@@ -1327,7 +1334,7 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
     defer { let _width = unsafe { host_set_pointer_width(previous_width) } }
     if load_program(st, path, starts, project) && error_count(st) == 0 {
         if opts.syntax_only { parse_program_syntax(st, starts, false) }
-        else { let _kir = compile_program_to_kir(st, starts, 0) }
+        else { let _kir = compile_program_to_kir(st, starts, 0, true) }
     }
     let report = semantic_check_snapshot(st, !opts.syntax_only)
     return (report, error_count(st) == 0)
