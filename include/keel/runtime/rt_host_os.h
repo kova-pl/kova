@@ -18,6 +18,13 @@ const char *keel_rt_host_stdout_path(void);
 const char *keel_rt_host_realpath(const char *path);
 int64_t keel_rt_host_file_stamp(const char *path);
 int64_t keel_rt_host_file_size(const char *path);
+/* Read an immutable file snapshot. On success, view receives the address and
+ * size, and the result is 0 (buffered) or 1 (mapped). Release with the same
+ * address, size and result. Errors are -1 (open), -2 (read), -3 (allocation)
+ * and -4 (size limit exceeded). */
+int32_t keel_rt_host_frozen_read(const char *path, int64_t limit,
+                                 int64_t map_threshold, int64_t view[2]);
+void keel_rt_host_frozen_release(int64_t address, int64_t size, int32_t mapped);
 int keel_rt_host_executable_access(const char *path);
 int keel_rt_host_copy_executable(const char *source, const char *destination);
 int keel_rt_host_seal_file(const char *path);
