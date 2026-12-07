@@ -1,0 +1,57 @@
+package stage1_conformance_host_test_runner
+
+import stage1.host_test_runner.{
+    host_test_aggregate_name, host_test_aggregate_source, host_test_batch_plan,
+    host_test_host_decode, host_test_host_reply_is_bye,
+}
+import std.collections.{Vec}
+
+fn runner_source(name: String) -> String {
+    return "package " + name + "\n\n@test(\"" + name + "\")\nfn case() {}\n"
+}
+
+@test("batch plan imports every eligible sibling once")
+fn batch_plan_imports_every_eligible_sibling_once() {
+    let paths = Vec[String].new()
+    let sources = Vec[String].new()
+    defer { paths.destroy(); sources.destroy() }
+    paths.push("tests/a_test.keel")
+    paths.push("tests/b_test.keel")
+    sources.push(runner_source("suite_a"))
+    sources.push(runner_source("suite_b"))
+    let plan = host_test_batch_plan(paths, sources)
+    assert(plan.eligible)
+    assert(plan.aggregate_source == "// generated persistent test batch\npackage keel.test.batch.a_test\n\nimport a_test\nimport b_test\n")
+    assert_eq(host_test_aggregate_name(paths), "keel.test.batch.a_test")
+}
+
+@test("batch plan falls back for duplicate modules packages or no tests")
+fn batch_plan_falls_back_for_duplicate_modules_packages_or_no_tests() {
+    let paths = Vec[String].new()
+    let sources = Vec[String].new()
+    defer { paths.destroy(); sources.destroy() }
+    paths.push("a/test_runner.keel")
+    paths.push("b/test_runner.keel")
+    sources.push(runner_source("suite_a"))
+    sources.push(runner_source("suite_b"))
+    assert(!host_test_batch_plan(paths, sources).eligible)
+
+    let one_path = Vec[String].new()
+    let one_source = Vec[String].new()
+    one_path.push("tests/empty.keel")
+    one_source.push("package empty\n")
+    assert(!host_test_batch_plan(one_path, one_source).eligible)
+}
+
+@test("persistent host replies decode only complete batch frames")
+fn persistent_host_replies_decode_only_complete_batch_frames() {
+    let Ok(summary) = host_test_host_decode("KTH1 OK 7 2 1 3 12345") else { assert_msg(false, "valid frame rejected"); return }
+    assert_eq(summary.passed, 7)
+    assert_eq(summary.failed, 2)
+    assert_eq(summary.trapped, 1)
+    assert_eq(summary.skipped_unaffected, 3)
+    assert_eq(summary.digest, 12345)
+    assert(host_test_host_reply_is_bye("KTH1 BYE"))
+    assert(match host_test_host_decode("KTH1 OK 1 0") { Err(_) => true, _ => false })
+    assert(match host_test_host_decode("KTH1 ERR program") { Err(_) => true, _ => false })
+}

@@ -1,0 +1,214 @@
+//! Persistent test-batch coordination for the Stage-1 `test` command.
+//!
+//! The persistent host owns the bounded batch protocol and fault-isolated
+//! execution slots. This module owns the compiler-side policy: identify a
+//! multi-file test batch, build an import-only aggregate harness, and only
+//! enable the aggregate when every module can be imported without changing
+//! package identity or import resolution.
+
+package keelc_stage1
+
+import stage1.opt.persistent_test_host.{
+    PersistentTestHost, TestHostError, TestRunSummary, encode_test_host_reply,
+}
+import runtime_abi
+import std.collections.{Vec}
+import std.text.{find_byte_offset, parse_i64, starts_with, ends_with}
+
+extern "C" fn keel_env_get(name: String) -> String
+
+pub const TEST_HOST_DISABLE_ENV: String = "KEEL_PERSISTENT_TEST_HOST"
+pub const TEST_HOST_DISABLE_ENV_COMPAT: String = "KOVA_PERSISTENT_TEST_HOST"
+
+pub struct TestBatchPlan {
+    pub eligible: bool,
+    pub aggregate_source: String,
+}
+
+fn host_test_text_at(text: String, index: i64) -> i64 {
+    if index < 0 || index >= text.len { return -1 }
+    return str_at(text, index)
+}
+
+fn host_test_line(text: String, start: i64, end: i64) -> String {
+    return str_slice(text, start, end)
+}
+
+fn host_test_starts_with(text: String, prefix: String) -> bool {
+    return starts_with(text, prefix)
+}
+
+fn host_test_trim(text: String) -> String {
+    let mut start = 0
+    let mut end = text.len
+    while start < end {
+        let byte = host_test_text_at(text, start)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 { start += 1 } else { break }
+    }
+    while end > start {
+        let byte = host_test_text_at(text, end - 1)
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 { end -= 1 } else { break }
+    }
+    return str_slice(text, start, end)
+}
+
+fn host_test_package_name(source: String) -> String {
+    let mut offset = 0
+    while offset < source.len {
+        let newline = find_byte_offset(source, "\n", offset) ?? { -1 }
+        let end = if newline < 0 { source.len } else { newline }
+        let line = host_test_trim(host_test_line(source, offset, end))
+        if line == "" || host_test_starts_with(line, "//") { offset = if newline < 0 { source.len } else { newline + 1 }; continue }
+        if host_test_starts_with(line, "package ") {
+            let name = host_test_trim(str_slice(line, 8, line.len))
+            if name != "" { return name }
+        }
+        return ""
+    }
+    return ""
+}
+
+fn host_test_module_stem(path: String) -> String {
+    let slash = find_byte_offset(path, "/", 0) ?? { -1 }
+    let mut name = path
+    if slash >= 0 {
+        let mut start = slash + 1
+        while start < path.len {
+            let next = find_byte_offset(path, "/", start) ?? { -1 }
+            if next < 0 { break }
+            start = next + 1
+        }
+        name = str_slice(path, start, path.len)
+    }
+    if ends_with(name, ".keel") { return str_slice(name, 0, name.len - 5) }
+    if ends_with(name, ".kova") { return str_slice(name, 0, name.len - 5) }
+    return name
+}
+
+fn host_test_import_name(path: String) -> String {
+    return host_test_module_stem(path)
+}
+
+fn host_test_source_has_test_attribute(source: String) -> bool {
+    let mut offset = 0
+    while offset < source.len {
+        let newline = find_byte_offset(source, "\n", offset) ?? { -1 }
+        let end = if newline < 0 { source.len } else { newline }
+        let line = host_test_trim(host_test_line(source, offset, end))
+        if host_test_starts_with(line, "@test") { return true }
+        offset = if newline < 0 { source.len } else { newline + 1 }
+    }
+    return false
+}
+
+pub fn host_test_aggregate_name(inputs: Vec[String]) -> String {
+    if inputs.is_empty() { return "keel.test.batch" }
+    let first = host_test_module_stem(inputs.index_get(0))
+    if first != "" { return "keel.test.batch." + first }
+    return "keel.test.batch"
+}
+
+// The aggregate is a pure import closure. It intentionally contains no
+// non-test declarations; the compiler discovers the imported @test entries.
+pub fn host_test_aggregate_source(inputs: Vec[String], package_name: String) -> String {
+    let mut source = "// generated persistent test batch\npackage " + package_name + "\n\n"
+    let mut i = 0
+    while i < inputs.len() {
+        let path = inputs.index_get(i)
+        let module = host_test_import_name(path)
+        if module != "" { source = source + "import " + module + "\n" }
+        i += 1
+    }
+    return source
+}
+
+// A batch is eligible only when every input has an explicit package and a
+// unique flat module name. This mirrors the compiler's relative import lookup:
+// importing a sibling module resolves as <dir>/<name>.keel. Nested or duplicate
+// names stay on the existing one-image-per-file path instead of fabricating a
+// different program.
+pub fn host_test_batch_plan(inputs: Vec[String], sources: Vec[String]) -> TestBatchPlan {
+    let rejected = TestBatchPlan { eligible: false, aggregate_source: "" }
+    if inputs.len() < 2 || inputs.len() != sources.len() { return rejected }
+    let names = Vec[String].new()
+    defer names.destroy()
+    let mut i = 0
+    while i < inputs.len() {
+        let path = inputs.index_get(i)
+        let source = sources.index_get(i)
+        let package = host_test_package_name(source)
+        let module = host_test_import_name(path)
+        if package == "" || module == "" || !host_test_source_has_test_attribute(source) { return rejected }
+        let mut j = 0
+        while j < names.len() {
+            if names.index_get(j) == module { return rejected }
+            j += 1
+        }
+        names.push(module)
+        i += 1
+    }
+    return TestBatchPlan {
+        eligible: true,
+        aggregate_source: host_test_aggregate_source(inputs, host_test_aggregate_name(inputs)),
+    }
+}
+
+pub fn host_test_host_enabled() -> bool {
+    let configured = unsafe { keel_env_get(TEST_HOST_DISABLE_ENV) }
+    let compat = unsafe { keel_env_get(TEST_HOST_DISABLE_ENV_COMPAT) }
+    let value = if configured != "" { configured } else { compat }
+    let normalized = host_test_trim(value)
+    return !(normalized == "0" || normalized == "false" || normalized == "off" || normalized == "no")
+}
+
+pub fn host_test_host_decode(reply: String) -> Result[TestRunSummary, String] {
+    if !host_test_starts_with(reply, "KTH1 OK ") { return Err(reply) }
+    let fields = str_slice(reply, 8, reply.len)
+    let parts = Vec[String].new()
+    defer parts.destroy()
+    let mut start = 0
+    let mut index = 0
+    while index <= fields.len {
+        if index == fields.len || host_test_text_at(fields, index) == 32 {
+            parts.push(str_slice(fields, start, index))
+            start = index + 1
+        }
+        index += 1
+    }
+    if parts.len() != 5 { return Err("malformed persistent test host reply") }
+    let passed = parse_i64(parts.index_get(0)) ?? { return Err("malformed persistent test host count") }
+    let failed = parse_i64(parts.index_get(1)) ?? { return Err("malformed persistent test host count") }
+    let trapped = parse_i64(parts.index_get(2)) ?? { return Err("malformed persistent test host count") }
+    let skipped = parse_i64(parts.index_get(3)) ?? { return Err("malformed persistent test host count") }
+    let digest = host_test_parse_u64(parts.index_get(4)) ?? { return Err("malformed persistent test host digest") }
+    return Ok(TestRunSummary {
+        passed: passed, failed: failed, trapped: trapped, skipped_unaffected: skipped, digest: digest,
+    })
+}
+
+pub fn host_test_host_reply_is_bye(reply: String) -> bool {
+    return reply == "KTH1 BYE"
+}
+
+pub fn host_test_host_create(packages: i64, tests_per_package: u32) -> Result[PersistentTestHost, TestHostError] {
+    return PersistentTestHost.create(packages, tests_per_package)
+}
+
+pub fn host_test_host_encode(reply: TestRunSummary) -> String {
+    return encode_test_host_reply(TestHostReply.Batch(reply))
+}
+
+pub fn host_test_parse_u64(text: String) -> Option[u64] {
+    if text == "" { return None }
+    let mut value: u64 = 0
+    let mut i = 0
+    while i < text.len {
+        let byte = host_test_text_at(text, i)
+        if byte < 48 || byte > 57 { return None }
+        let digit = builtin.lossy_to[u64](byte - 48)
+        if value > (18446744073709551615 - digit) / 10 { return None }
+        value = value * 10 + digit
+        i += 1
+    }
+    return Some(value)
+}
