@@ -53,6 +53,14 @@ def canonical_json(document: object) -> bytes:
     ).encode("utf-8")
 
 
+def zstd_compress(payload: bytes) -> bytes:
+    try:
+        from compression import zstd
+    except ImportError as error:
+        raise PackError("tar.zst requires Python 3.14+ compression.zstd") from error
+    return zstd.compress(payload, 3)
+
+
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
@@ -266,14 +274,9 @@ def safe_tarinfo(info: tarfile.TarInfo) -> tarfile.TarInfo:
     return info
 
 
-def tar_bytes(prefix: str, files: Iterable[tuple[str, bytes]], compression: str) -> bytes:
+def tar_bytes(prefix: str, files: Iterable[tuple[str, bytes]]) -> bytes:
     output = io.BytesIO()
-    opener = gzip.GzipFile if compression == "gz" else _zstd_output
-    if compression == "gz":
-        stream_context = opener(fileobj=output, mode="wb", mtime=0)
-    else:
-        stream_context = opener(output)
-    with stream_context as stream:
+    with gzip.GzipFile(fileobj=output, mode="wb", mtime=0) as stream:
         with tarfile.open(fileobj=stream, mode="w", format=tarfile.PAX_FORMAT) as archive:
             info = safe_tarinfo(tarfile.TarInfo(prefix))
             info.type, info.mode = tarfile.DIRTYPE, 0o755
@@ -286,17 +289,15 @@ def tar_bytes(prefix: str, files: Iterable[tuple[str, bytes]], compression: str)
     return output.getvalue()
 
 
-def _zstd_output(output):
-    try:
-        from compression import zstd
-    except ImportError as error:
-        raise PackError("tar.zst requires Python 3.14+ compression.zstd") from error
-    return zstd.ZstdFile(output, mode="wb", level=3)
+def tar_zstd_bytes(prefix: str, files: Iterable[tuple[str, bytes]]) -> bytes:
+    uncompressed = tar_bytes(prefix, files)
+    return zstd_compress(gzip.decompress(uncompressed))
 
 
 def write_archive(destination: Path, files: dict[str, bytes], compression: str, prefix: str) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    payload = tar_bytes(prefix, sorted(files.items()), compression)
+    ordered = sorted(files.items())
+    payload = tar_zstd_bytes(prefix, ordered) if compression == "zst" else tar_bytes(prefix, ordered)
     fd, name = tempfile.mkstemp(dir=destination.parent, prefix=f".{destination.name}.")
     try:
         with os.fdopen(fd, "wb") as stream:
