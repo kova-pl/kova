@@ -1,6 +1,7 @@
 // Native ABI for stack-allocated synchronization primitives.
 package rt.sync.c_abi_exports
 
+import rt.sync.task_scope.{scope_init, scope_spawn}
 import rt.sync.once.{once_elect, once_publish, flight_init, flight_apply, flight_publish,
                      once_map_enter, once_map_leave, once_map_destroy}
 import rt.sync.select.{select_wait}
@@ -578,4 +579,115 @@ fn channel_arm_send(ch: *mut void, value: i64, op: *mut void, node: *mut void, s
 @export("keel_mpmc_chan_wait_op_cancel_send")
 fn channel_cancel_send(ch: *mut void, op: *mut void, node: *mut void) {
     unsafe { keel_mpmc_chan_wait_op_cancel_recv(ch, op, node) }
+}
+
+extern "C" fn keel_sync_queue_unlink(queue: *mut WaitQueue, node: usize, prior: usize)
+extern "C" fn keel_completion_init(completion: *mut bool)
+extern "C" fn keel_completion_signal(completion: *mut bool)
+extern "C" fn keel_completion_wait(completion: *mut bool, cancel: *mut void, deadline: i64) -> i32
+extern "C" fn keel_sync_vsupervisor_create(ws: usize, local: usize, limit: usize) -> *mut void
+extern "C" fn keel_sync_task_group_spawn(group: *mut void, entry: *const void, arg: *mut void) -> i32
+extern "C" fn keel_sync_task_group_stop(group: *mut void)
+extern "C" fn keel_sync_task_group_wait(group: *mut void)
+extern "C" fn keel_sync_task_group_destroy(group: *mut void)
+
+const WAIT_NODE_WOKEN: i64 = 32
+const WAIT_NODE_NEXT: i64 = 40
+
+@export("keel_wait_queue_init")
+fn wait_queue_init_abi(queue: *mut WaitQueue) { unsafe { *queue = empty_queue() } }
+
+@export("keel_wait_queue_push")
+fn wait_queue_push_abi(queue: *mut WaitQueue, node: *mut void) {
+    unsafe {
+        let address = builtin.addr(node)
+        let fields = builtin.lossy_to[i64](address)
+        let mut state = *queue
+        ptr_store[usize](fields + WAIT_NODE_NEXT, 0, 0)
+        ptr_store[bool](fields + WAIT_NODE_WOKEN, 0, false)
+        if state.tail != 0 {
+            ptr_store[usize](builtin.lossy_to[i64](state.tail) + WAIT_NODE_NEXT, 0, address)
+        } else { state.head = address }
+        state.tail = address
+        state.count = state.count.wrapping_add(1)
+        *queue = state
+    }
+}
+
+@export("keel_wait_queue_remove")
+fn wait_queue_remove_abi(queue: *mut WaitQueue, node: *mut void) -> bool {
+    let address = builtin.addr(node)
+    let mut cursor = unsafe { (*queue).head }
+    let mut prior: usize = 0
+    while cursor != 0 {
+        if cursor == address {
+            unsafe { keel_sync_queue_unlink(queue, cursor, prior) }
+            return true
+        }
+        prior = cursor
+        cursor = unsafe { ptr_load[usize](builtin.lossy_to[i64](cursor) + WAIT_NODE_NEXT, 0) }
+    }
+    return false
+}
+
+@export("keel_completion_is_done")
+fn completion_done_abi(completion: *const bool) -> bool {
+    let owner = builtin.addr(completion)
+    if owner == 0 { return false }
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    let done = unsafe { *completion }
+    unsafe { keel_sync_resource_unlock(source) }
+    return done
+}
+
+@export("keel_shutdown_init")
+fn shutdown_init_abi(shutdown: *mut bool) { unsafe { keel_completion_init(shutdown) } }
+
+@export("keel_shutdown_trigger")
+fn shutdown_trigger_abi(shutdown: *mut bool) { unsafe { keel_completion_signal(shutdown) } }
+
+@export("keel_shutdown_wait")
+fn shutdown_wait_abi(shutdown: *mut bool, cancel: *mut void, deadline: i64) -> i32 {
+    return unsafe { keel_completion_wait(shutdown, cancel, deadline) }
+}
+
+@export("keel_task_scope_group_init")
+fn task_scope_init_abi(group: *mut void, parent: *mut void, deadline: i64) {
+    scope_init(builtin.addr(group), builtin.addr(parent), deadline)
+}
+
+@export("keel_task_scope_spawn")
+fn task_scope_spawn_abi(group: *mut void, entry: *const void, arg: *mut void) -> i32 {
+    return scope_spawn(builtin.addr(group), builtin.addr(entry), builtin.addr(arg))
+}
+
+@export("keel_vsupervisor_create_ws")
+fn vsupervisor_create_ws_abi(scheduler: *mut void, limit: usize) -> *mut void {
+    return unsafe { keel_sync_vsupervisor_create(builtin.addr(scheduler), 0, limit) }
+}
+
+@export("keel_vsupervisor_create_local")
+fn vsupervisor_create_local_abi(scheduler: *mut void, limit: usize) -> *mut void {
+    return unsafe { keel_sync_vsupervisor_create(0, builtin.addr(scheduler), limit) }
+}
+
+@export("keel_vsupervisor_adopt")
+fn vsupervisor_adopt_abi(group: *mut void, entry: *const void, arg: *mut void) -> i32 {
+    if builtin.addr(group) == 0 { return 2 }
+    return unsafe { keel_sync_task_group_spawn(group, entry, arg) }
+}
+
+@export("keel_vsupervisor_stop")
+fn vsupervisor_stop_abi(group: *mut void) { unsafe { keel_sync_task_group_stop(group) } }
+
+@export("keel_vsupervisor_drain")
+fn vsupervisor_drain_abi(group: *mut void) {
+    unsafe { keel_sync_task_group_stop(group); keel_sync_task_group_wait(group) }
+}
+
+@export("keel_vsupervisor_destroy")
+fn vsupervisor_destroy_abi(group: *mut void) {
+    if builtin.addr(group) == 0 { return }
+    vsupervisor_drain_abi(group)
+    unsafe { keel_sync_task_group_destroy(group) }
 }
