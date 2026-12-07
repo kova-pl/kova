@@ -146,12 +146,48 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.assertIn("Unexpanded generator expression in", result.stderr)
 
+    def build_cached_compiler_fixture(self):
+        source = self.work / "compiler fixture"
+        source.mkdir()
+        (source / "CMakeLists.txt").write_text('''\
+cmake_minimum_required(VERSION 3.20)
+project(cached_compiler_fixture LANGUAGES C)
+add_library(fixture_object OBJECT object.c)
+add_executable(compiler compiler.c)
+add_dependencies(compiler fixture_object)
+target_compile_definitions(compiler PRIVATE "FIXTURE_OBJECT=\\\"$<TARGET_OBJECTS:fixture_object>\\\"")
+''', encoding="utf-8")
+        (source / "object.c").write_text("int fixture_symbol;\n", encoding="utf-8")
+        (source / "compiler.c").write_text('''\
+#include <stdio.h>
+#include <string.h>
+
+int main(int argc, char **argv) {
+    if (argc < 4 || strcmp(argv[1], "build") != 0) return 1;
+    for (int i = 2; i + 1 < argc; ++i) {
+        if (strcmp(argv[i], "-o") != 0) continue;
+        FILE *input = fopen(FIXTURE_OBJECT, "rb");
+        FILE *output = fopen(argv[i + 1], "wb");
+        if (!input || !output) return 1;
+        int byte;
+        while ((byte = fgetc(input)) != EOF) {
+            if (fputc(byte, output) == EOF) return 1;
+        }
+        return ferror(input) || fclose(output) != 0;
+    }
+    return 1;
+}
+''', encoding="utf-8")
+        build = self.work / "compiler build"
+        self.command("cmake", "-S", source, "-B", build, "-G", "Ninja")
+        self.command("cmake", "--build", build)
+        return build / ("compiler.exe" if os.name == "nt" else "compiler")
+
     def test_publish_with_cached_runtime_compiler_and_bridge(self):
         cache = self.work / "cache"
         cache.mkdir()
         suffix = ".exe" if os.name == "nt" else ""
-        compiler = cache / f"compiler{suffix}"
-        shutil.copy2(sys.executable, compiler)
+        compiler = self.build_cached_compiler_fixture()
         for archive in (*RUNTIME_ARCHIVES, "keel_llvm_bridge", "keel_rt_wasip2"):
             (cache / f"lib{archive}.a").write_bytes(b"!<arch>\n")
         launchers = self.work / "launchers"
@@ -198,6 +234,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
             candidates = (build / f"lib{archive}.a", build / f"{archive}.lib")
             self.assertTrue(any(path.is_file() for path in candidates), f"{archive} was not copied")
         self.assertEqual((build / "libkeel_rt_wasip2.a").read_bytes(), b"!<arch>\n")
+        self.assertTrue((build / "libkova_rt_core.a").read_bytes().startswith(b"!<arch>\n"))
         self.assertNotIn("$<", (build / "keel_backend_libs.rsp").read_text(encoding="utf-8"))
 
 
