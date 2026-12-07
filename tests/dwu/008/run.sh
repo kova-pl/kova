@@ -6,16 +6,16 @@ cd "$root"
 
 compiler=${KEELC:-}
 if [ -z "$compiler" ]; then
-    for candidate in "$root/build/keelc" "$root"/build/*/keelc; do
+    for candidate in "$root/build/kova" "$root"/build/*/kova; do
         if [ -f "$candidate" ] && [ -x "$candidate" ]; then
             compiler=$candidate
             break
         fi
     done
 fi
-compiler=${compiler:-keelc}
+compiler=${compiler:-kova}
 if ! command -v "$compiler" >/dev/null 2>&1; then
-    printf 'Compiler not found or not executable: %s. Build keelc or set KEELC.\n' "$compiler" >&2
+    printf 'Compiler not found or not executable: %s. Build kova or set KEELC.\n' "$compiler" >&2
     exit 1
 fi
 

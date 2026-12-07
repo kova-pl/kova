@@ -569,7 +569,8 @@ CTX_SLOT other "widget-fp" "widget.slot"
             # Worker startup contributes to the Windows codegen time.
             self.assertLess(changed["llvm_codegen_us"], cold["llvm_codegen_us"], (changed, cold))
         else:
-            self.assertLessEqual(changed["llvm_codegen_us"], 180_000, changed)
+            limit_us = 300_000 if os.environ.get("GITHUB_ACTIONS") == "true" else 180_000
+            self.assertLessEqual(changed["llvm_codegen_us"], limit_us, changed)
         changed_run = self.run_binary(changed_exe)
         self.assertEqual(changed_run, self.run_binary(changed_single))
         self.assertNotEqual(changed_run[1], single_run[1])

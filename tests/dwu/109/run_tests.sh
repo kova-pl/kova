@@ -10,12 +10,12 @@ python3 -B "$here/verify.py" "$scratch"
 
 if [[ -n "${KEELC:-}" ]]; then
     compiler="$(command -v "$KEELC")"
-elif [[ -x "$root/build/keelc" ]]; then
-    compiler="$root/build/keelc"
-elif compiler="$(command -v keelc)"; then
+elif [[ -x "$root/build/kova" ]]; then
+    compiler="$root/build/kova"
+elif compiler="$(command -v kova)"; then
     :
 else
-    echo 'keelc is required for the Keel fixture checks. Set KEELC to a compiler path.' >&2
+    echo 'kova is required for the Keel fixture checks. Set KEELC to a compiler path.' >&2
     exit 1
 fi
 compiler="$(cd -- "$(dirname -- "$compiler")" && pwd -P)/$(basename -- "$compiler")"

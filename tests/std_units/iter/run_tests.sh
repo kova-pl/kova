@@ -7,7 +7,7 @@ if [[ -n "${KEELC_BIN:-}" ]]; then
 elif [[ -n "${1:-}" ]]; then
     keelc="$1"
 else
-    keelc="$suite_dir/../../../build/keelc"
+    keelc="$suite_dir/../../../build/kova"
 fi
 
 find "$suite_dir" -type f -name '*.keel' -print0 | (

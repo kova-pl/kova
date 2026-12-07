@@ -33,12 +33,12 @@ if [ -n "${KEELC:-}" ]; then
         printf 'error: KEELC does not name an executable: %s\n' "$KEELC" >&2
         exit 1
     fi
-elif [ -x "$ROOT/build/keelc" ]; then
-    KEELC="$ROOT/build/keelc"
-elif KEELC=$(command -v keelc 2>/dev/null); then
+elif [ -x "$ROOT/build/kova" ]; then
+    KEELC="$ROOT/build/kova"
+elif KEELC=$(command -v kova 2>/dev/null); then
     :
 else
-    printf 'error: keelc not found; build ./build/keelc, add it to PATH, or set KEELC\n' >&2
+    printf 'error: kova not found; build ./build/kova, add it to PATH, or set KEELC\n' >&2
     exit 1
 fi
 

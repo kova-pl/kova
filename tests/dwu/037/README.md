@@ -14,8 +14,8 @@ tests/dwu/037/run_tests.sh
 The runner resolves the compiler in this order:
 
 1. `KEELC` when set
-2. `$ROOT/build/keelc`
-3. `keelc` on `PATH`
+2. `$ROOT/build/kova`
+3. `kova` on `PATH`
 
 It checks formatting, compiles the suite, runs it in a private temporary
 directory, compares stdout with `main.stdout`, removes the temporary directory,

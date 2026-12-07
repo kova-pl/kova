@@ -46,9 +46,8 @@ def compiler() -> Path:
     override = os.environ.get("KEELC")
     candidates = [Path(override)] if override else []
     candidates += [
-        BUILD / "keelc",
-        BUILD / "keelc-stage1",
-        BUILD / "stage1-bin" / "keelc",
+        BUILD / "kova",
+        BUILD / "stage1-bin" / "kova",
         BUILD / "keelc-seed-boot",
     ]
     for candidate in candidates:

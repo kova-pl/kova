@@ -7,7 +7,7 @@ Supports two modes:
    `@no_alloc` heap/string-slice bans, `@view` non-escaping invariants, `comptime if`
    integer-equality constraints, global symbol collision freedom against `std/`,
    and write-scope hygiene.
-2. Full Stage-1 `keelc` compilation & runtime execution (`python3 verify.py --keelc /path/to/keelc`):
+2. Full Stage-1 `keelc` compilation & runtime execution (`python3 verify.py --keelc /path/to/kova`):
    Runs all static checks plus `keelc check`, `keelc inspect wire-shape --json`,
    and `keelc test` across both KOV-75 test suites.
 """

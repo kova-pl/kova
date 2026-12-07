@@ -7,9 +7,9 @@ if [ -n "${KEEL_BIN:-}" ]; then
 elif [ -n "${KEELC:-}" ]; then
     compiler=$KEELC
 else
-    compiler="$root/build/keelc"
+    compiler="$root/build/kova"
     if [ ! -x "$compiler" ]; then
-        compiler=$(command -v keelc 2>/dev/null || true)
+        compiler=$(command -v kova 2>/dev/null || true)
     fi
 fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/dwu-010.XXXXXX")

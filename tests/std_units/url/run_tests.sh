@@ -4,7 +4,7 @@ set -euo pipefail
 suite_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 keelc=${KEELC_BIN:-${1:-}}
 if [[ -z "$keelc" ]]; then
-    keelc="$suite_dir/../../../build/keelc"
+    keelc="$suite_dir/../../../build/kova"
 fi
 if ! command -v "$keelc" >/dev/null; then
     printf 'Keel compiler not found: %s\n' "$keelc" >&2

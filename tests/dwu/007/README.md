@@ -42,5 +42,5 @@ This suite covers the Kova `std.archive.tar` reader and writer:
 bash tests/dwu/007/run.sh
 ```
 
-Set `KEELC=/path/to/keelc` to override the compiler. The runner builds in a
+Set `KEELC=/path/to/kova` to override the compiler. The runner builds in a
 temporary directory and removes it on exit.

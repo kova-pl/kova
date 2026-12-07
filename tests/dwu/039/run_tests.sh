@@ -25,12 +25,12 @@ if [[ -n "${KEELC:-}" ]]; then
         printf 'error: KEELC does not name an executable: %s\n' "$KEELC" >&2
         exit 1
     fi
-elif KEELC="$(resolve_compiler "$ROOT/build/keelc")"; then
+elif KEELC="$(resolve_compiler "$ROOT/build/kova")"; then
     :
-elif KEELC="$(resolve_compiler keelc)"; then
+elif KEELC="$(resolve_compiler kova)"; then
     :
 else
-    printf 'error: keelc not found; set KEELC, build ./build/keelc, or add keelc to PATH\n' >&2
+    printf 'error: kova not found; set KEELC, build ./build/kova, or add kova to PATH\n' >&2
     exit 1
 fi
 

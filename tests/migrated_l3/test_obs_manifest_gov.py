@@ -7,7 +7,7 @@ reports the remaining in-process codec/perf-lock decisions at the end.
 
 Run with the public keelc from the build tree, for example:
 
-    python3 tests/migrated_l3/test_obs_manifest_gov.py build/macos-arm64-release/keelc
+    python3 tests/migrated_l3/test_obs_manifest_gov.py build/macos-arm64-release/kova
 """
 
 import argparse
@@ -1011,7 +1011,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "compiler", nargs="?", type=Path,
-        default=ROOT / "build/macos-arm64-release/keelc",
+        default=ROOT / "build/macos-arm64-release/kova",
         help="public keelc from the build tree",
     )
     args = parser.parse_args()

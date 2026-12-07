@@ -1,6 +1,6 @@
 """Run the migrated runtime cases through a keelc-built C99 ABI probe.
 
-Run with python3 tests/migrated_l3/test_runtime.py /path/to/keelc.
+Run with python3 tests/migrated_l3/test_runtime.py /path/to/kova.
 The cases exercise the C runtime ABI and assert the string and byte layouts.
 The original also compiled their C++ declarations and had an optional CMake
 target that ran the cold-packet lifetime checks under native sanitizers.

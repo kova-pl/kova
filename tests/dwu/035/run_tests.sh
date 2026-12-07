@@ -21,16 +21,16 @@ resolve_keelc() {
         printf 'KEELC is set but not executable: %s\n' "$KEELC" >&2
         return 1
     fi
-    if [ -x "$ROOT/build/keelc" ]; then
-        printf '%s\n' "$ROOT/build/keelc"
+    if [ -x "$ROOT/build/kova" ]; then
+        printf '%s\n' "$ROOT/build/kova"
         return 0
     fi
-    found=$(resolve_named_command keelc)
+    found=$(resolve_named_command kova)
     if [ -n "$found" ] && [ -x "$found" ]; then
         printf '%s\n' "$found"
         return 0
     fi
-    printf 'keelc not found; set KEELC or build the compiler\n' >&2
+    printf 'kova not found; set KEELC or build the compiler\n' >&2
     return 127
 }
 

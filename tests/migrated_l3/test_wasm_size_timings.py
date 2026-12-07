@@ -123,7 +123,7 @@ def keelc_candidates():
     override = os.environ.get("KEELC")
     if override:
         yield Path(override)
-    for name in ("keelc", "keelc.exe"):
+    for name in ("kova", "kova.exe"):
         for base in (
             ROOT / "build/macos-arm64-release",
             ROOT / "build/macos-arm64-debug",
@@ -132,7 +132,7 @@ def keelc_candidates():
             ROOT / "build",
         ):
             yield base / name
-    yield Path(shutil.which("keelc") or "")
+    yield Path(shutil.which("kova") or "")
 
 
 def locate_keelc(explicit: Path | None = None) -> Path:
@@ -142,7 +142,7 @@ def locate_keelc(explicit: Path | None = None) -> Path:
         if candidate and candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
     raise FileNotFoundError(
-        "keelc was not found; pass the compiler path or set KEELC to the "
+        "kova was not found; pass the compiler path or set KEELC to the "
         "macos-arm64-release build output"
     )
 
