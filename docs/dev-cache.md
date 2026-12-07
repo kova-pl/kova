@@ -107,6 +107,30 @@ python3 scripts/kova_dev.py clean --keep 2
 python3 scripts/kova_dev.py clean --all
 ```
 
+## Shared CAS quota and leases
+
+The shared CAS is bounded by a sliding quota (2 GiB by default):
+
+```sh
+# Preview the oldest-first eviction without changing any file.
+python3 scripts/kova_dev.py cache-gc --dry-run
+
+# Evict down to 2 GiB, recovering stale locks and temp files as it goes.
+python3 scripts/kova_dev.py cache-gc --max-mib 2048
+```
+
+`cache-gc` treats an actively held advisory lock under `locks/` (or a live
+`bridge-workers/*.lock`) as an active worktree lease. It never evicts action
+records, referenced blobs, or pinned roots covered by that lease. Crashed
+leaders leave an unlocked `.lock` plus `.tmp` artifacts; a later sweep removes
+them once the lock age is older than one second.
+
+`status --json` reports the five quota categories under
+`global_cas.quota.categories` and exposes `global_cas.active_lease_count`.
+Physical bytes are deduplicated by `(device, inode)`, while logical bytes count
+each action link. The categories are `shared_persistent`, `index_journal`,
+`scratch`, `prefetch_unpack`, `runtime_old_code`, plus `toolchain_pin`.
+
 With the default `~/.cache/kova/dev-cache`, `clean --all` leaves the shared
 CAS at `~/.cache/kova/cas` intact. With an explicit `--cache-dir`, the CAS
 lives inside that directory and is removed with it.
