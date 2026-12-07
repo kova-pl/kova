@@ -1,0 +1,144 @@
+package compiler_opt
+
+import stage1.opt.kbir_flat_snapshot.{
+    encode_kbir_snapshot, open_kbir_snapshot, KbirError, KbirFunction, KbirModule, KbirOp, KbirSymbol, KbirType,
+}
+import std.bytes.{Bytes}
+import std.encoding.{hex_decode}
+
+// Emitted by the PR #175 C++ v1 builder with one function and one op.
+const KBIR_REFERENCE: String =
+    "4b424952010000000100000080000000fb62969956e2530040000000000000004000000001000000" +
+    "60000000010000007000000000000000700000000c00000001000000050000000700000002000000" +
+    "000000000100000002000000090000000700010003000000040000000a00000000656e74727900282900760000000000"
+
+// The same layout and a correct payload checksum, but the op text offset
+// points into the middle of "entry".
+const KBIR_BAD_REFERENCE: String =
+    "4b4249520100000001000000800000001f57d416b51e44ec40000000000000004000000001000000" +
+    "60000000010000007000000000000000700000000c00000001000000050000000700000002000000" +
+    "000000000100000002000000090000000700010003000000040000000200000000656e74727900282900760000000000"
+
+fn fixture(hex: String) -> Result[Bytes, KbirError] {
+    let binary = hex_decode(hex) catch { return Err(KbirError.InvalidLayout) }
+    let bytes = binary.to_bytes() catch { return Err(KbirError.OutOfMemory) }
+    return Ok(bytes)
+}
+
+@test("kbir_matches_reference_v1_byte_for_byte")
+fn kbir_matches_reference_v1_byte_for_byte() -> Result[void, KbirError] {
+    let expected = try fixture(KBIR_REFERENCE)
+    defer expected.destroy()
+    let parsed = try open_kbir_snapshot(expected)
+    let entry = try parsed.function_at(0)
+    let op = try parsed.op_at(0)
+    assert_eq(entry.name, "entry")
+    assert_eq(entry.signature, "()")
+    assert_eq(entry.line, 9)
+    assert_eq(op.text, "v")
+    assert_eq(op.opcode, 7)
+    assert_eq(op.arg_b, 4)
+
+    let module = KbirModule.create()
+    defer module.destroy()
+    module.functions.push(entry)
+    module.ops.push(op)
+    let encoded = try encode_kbir_snapshot(module)
+    defer encoded.destroy()
+    assert(encoded.eq(expected))
+    return Ok(void)
+}
+
+@test("kbir_round_trips_semantics_and_contiguous_operation_spans")
+fn kbir_round_trips_semantics_and_contiguous_operation_spans() -> Result[void, KbirError] {
+    let module = KbirModule.create()
+    defer module.destroy()
+    module.types.push(KbirType { name: "Δ", fields_signature: "{x:i64}", package_hash: 0xf005aabbccddeeff })
+    module.functions.push(KbirFunction { name: "entry", signature: "(Δ)", first_op: 0, op_count: 1, flags: 0, line: 2 })
+    module.functions.push(KbirFunction { name: "helper", signature: "()", first_op: 1, op_count: 1, flags: 5, line: 8 })
+    module.functions.push(KbirFunction { name: "declaration", signature: "()", first_op: 2, op_count: 0, flags: 0, line: 9 })
+    module.ops.push(KbirOp { opcode: 1, flags: 1, arg_a: 5, arg_b: 4, text: "Δ" })
+    module.ops.push(KbirOp { opcode: 60000, flags: 0, arg_a: 0xffffffff, arg_b: 10, text: "" })
+    module.symbols.push(KbirSymbol { name: "entry", type_name: "(Δ)", file: "pkg/main.kova", line: 2, column: 3, flags: 1 })
+    let encoded = try encode_kbir_snapshot(module)
+    defer encoded.destroy()
+    assert_eq(encoded.len() % 8, 0)
+
+    let view = try open_kbir_snapshot(encoded)
+    assert_eq(view.counts().types, 1)
+    assert_eq(view.counts().functions, 3)
+    assert_eq(view.counts().ops, 2)
+    assert_eq(view.counts().symbols, 1)
+    let ty = try view.type_at(0)
+    let function = try view.function_at(1)
+    let op = try view.op_at(1)
+    let symbol = try view.symbol_at(0)
+    assert_eq(ty.name, "Δ")
+    assert_eq(ty.fields_signature, "{x:i64}")
+    assert_eq(ty.package_hash, 0xf005aabbccddeeff)
+    assert_eq(function.name, "helper")
+    assert_eq(function.first_op, 1)
+    assert_eq(function.op_count, 1)
+    assert_eq(op.text, "")
+    assert_eq(op.opcode, 60000)
+    assert_eq(op.arg_a, 0xffffffff)
+    assert_eq(symbol.name, "entry")
+    assert_eq(symbol.type_name, "(Δ)")
+    assert_eq(symbol.file, "pkg/main.kova")
+    assert_eq(symbol.column, 3)
+    match view.symbol_at(1) {
+        Err(error) => { assert(error == KbirError.RecordOutOfBounds) },
+        Ok(_) => { assert(false) },
+    }
+    return Ok(void)
+}
+
+fn expect_open_error(bytes: Bytes, expected: KbirError) {
+    match open_kbir_snapshot(bytes) {
+        Err(error) => { assert(error == expected) },
+        Ok(_) => { assert(false) },
+    }
+}
+
+@test("kbir_rejects_corruption_overlapping_sections_and_invalid_references")
+fn kbir_rejects_corruption_overlapping_sections_and_invalid_references() -> Result[void, KbirError] {
+    let data = try fixture(KBIR_REFERENCE)
+    defer data.destroy()
+    data.set(115, 0xff) catch { return Err(KbirError.InvalidLayout) }
+    expect_open_error(data, KbirError.ChecksumMismatch)
+
+    let overlap = try fixture(KBIR_REFERENCE)
+    defer overlap.destroy()
+    overlap.set(40, 64) catch { return Err(KbirError.InvalidLayout) }
+    expect_open_error(overlap, KbirError.InvalidLayout)
+
+    let unsupported = try fixture(KBIR_REFERENCE)
+    defer unsupported.destroy()
+    unsupported.set(8, 2) catch { return Err(KbirError.InvalidLayout) }
+    expect_open_error(unsupported, KbirError.UnsupportedVersion)
+
+    let truncated = data.slice(0, 63) catch { return Err(KbirError.OutOfMemory) }
+    defer truncated.destroy()
+    expect_open_error(truncated, KbirError.TooSmall)
+    let bad_ref = try fixture(KBIR_BAD_REFERENCE)
+    defer bad_ref.destroy()
+    expect_open_error(bad_ref, KbirError.InvalidStringReference)
+    return Ok(void)
+}
+
+@test("kbir_encodes_empty_modules_and_rejects_orphan_ops")
+fn kbir_encodes_empty_modules_and_rejects_orphan_ops() -> Result[void, KbirError] {
+    let module = KbirModule.create()
+    defer module.destroy()
+    let data = try encode_kbir_snapshot(module)
+    defer data.destroy()
+    let view = try open_kbir_snapshot(data)
+    assert_eq(data.len(), 72)
+    assert_eq(view.counts().ops, 0)
+    module.ops.push(KbirOp { opcode: 1, flags: 0, arg_a: 0, arg_b: 0, text: "" })
+    match encode_kbir_snapshot(module) {
+        Err(error) => { assert(error == KbirError.InvalidFunctionSpan) },
+        Ok(bytes) => { bytes.destroy(); assert(false) },
+    }
+    return Ok(void)
+}

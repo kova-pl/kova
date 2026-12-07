@@ -1,0 +1,419 @@
+package stage1.opt.kbir_flat_snapshot
+
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.text.scan.{byte_len}
+
+const KBIR_MAGIC: u64 = 0x0000015249424b
+const KBIR_VERSION: u64 = 1
+const KBIR_HEADER_BYTES: i64 = 64
+const KBIR_TYPE_BYTES: i64 = 24
+const KBIR_FUNCTION_BYTES: i64 = 32
+const KBIR_OP_BYTES: i64 = 16
+const KBIR_SYMBOL_BYTES: i64 = 32
+const KBIR_MAX_BYTES: i64 = 4294967295
+
+pub enum KbirError {
+    TooSmall,
+    BadMagic,
+    UnsupportedVersion,
+    InvalidLayout,
+    ChecksumMismatch,
+    InvalidStringPool,
+    InvalidStringReference,
+    InvalidText,
+    InvalidFunctionSpan,
+    RecordOutOfBounds,
+    TooLarge,
+    OutOfMemory,
+}
+
+pub struct KbirType {
+    pub name: String,
+    pub fields_signature: String,
+    pub package_hash: u64,
+}
+
+pub struct KbirFunction {
+    pub name: String,
+    pub signature: String,
+    pub first_op: u32,
+    pub op_count: u32,
+    pub flags: u32,
+    pub line: u32,
+}
+
+pub struct KbirOp {
+    pub opcode: u16,
+    pub flags: u16,
+    pub arg_a: u32,
+    pub arg_b: u32,
+    pub text: String,
+}
+
+pub struct KbirSymbol {
+    pub name: String,
+    pub type_name: String,
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    pub flags: u32,
+}
+
+pub struct KbirModule {
+    pub types: Vec[KbirType],
+    pub functions: Vec[KbirFunction],
+    pub ops: Vec[KbirOp],
+    pub symbols: Vec[KbirSymbol],
+}
+
+impl KbirModule {
+    pub fn create() -> KbirModule {
+        return KbirModule {
+            types: Vec[KbirType].new(), functions: Vec[KbirFunction].new(),
+            ops: Vec[KbirOp].new(), symbols: Vec[KbirSymbol].new(),
+        }
+    }
+
+    pub fn destroy(self) {
+        let types = self.types
+        let functions = self.functions
+        let ops = self.ops
+        let symbols = self.symbols
+        types.destroy()
+        functions.destroy()
+        ops.destroy()
+        symbols.destroy()
+    }
+}
+
+pub struct KbirCounts {
+    pub types: i64,
+    pub functions: i64,
+    pub ops: i64,
+    pub symbols: i64,
+}
+
+struct KbirLayout {
+    functions: i64,
+    ops: i64,
+    symbols: i64,
+    pool: i64,
+}
+
+fn kbir_layout(counts: KbirCounts) -> KbirLayout {
+    let functions = KBIR_HEADER_BYTES + counts.types * KBIR_TYPE_BYTES
+    let ops = functions + counts.functions * KBIR_FUNCTION_BYTES
+    let symbols = ops + counts.ops * KBIR_OP_BYTES
+    return KbirLayout { functions: functions, ops: ops, symbols: symbols, pool: symbols + counts.symbols * KBIR_SYMBOL_BYTES }
+}
+
+fn align8(value: i64) -> i64 { return (value + 7) & ~7 }
+
+fn word(data: Bytes, start: i64, width: i64) -> u64 {
+    let mut result: u64 = 0
+    let mut i = 0
+    while i < width {
+        let byte = data.at(start + i) ?? 0
+        result = result | (builtin.to[u64](byte) << builtin.bitcast[u64](i * 8))
+        i += 1
+    }
+    return result
+}
+
+fn word32(data: Bytes, at: i64) -> u32 { return builtin.truncate[u32](word(data, at, 4)) }
+fn slot(data: Bytes, at: i64) -> i64 { return builtin.to[i64](word32(data, at)) }
+
+fn put(data: Bytes, start: i64, width: i64, value: u64) -> Result[void, KbirError] {
+    let mut i = 0
+    while i < width {
+        let byte = builtin.truncate[u8](value >> builtin.bitcast[u64](i * 8))
+        data.set(start + i, byte) catch { return Err(KbirError.InvalidLayout) }
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn put_slot(data: Bytes, at: i64, value: i64) -> Result[void, KbirError] {
+    return put(data, at, 4, builtin.bitcast[u64](value))
+}
+
+// KBIR v1 uses the reference bridge's word-mixing checksum over the padded
+// payload. The canonical layout always has a whole number of 8-byte words.
+fn payload_checksum(data: Bytes) -> u64 {
+    let scramble: u64 = 0xbf58476d1ce4e5b9
+    let mix: u64 = 0x94d049bb133111eb
+    let length = builtin.bitcast[u64](data.len() - KBIR_HEADER_BYTES)
+    let seed: u64 = 0x9e3779b97f4a7c15
+    let mut hash = seed ^ length.wrapping_mul(scramble)
+    let mut at = KBIR_HEADER_BYTES
+    while at < data.len() {
+        let value = word(data, at, 8)
+        hash = (hash ^ (value ^ (value >> 30)).wrapping_mul(scramble)).wrapping_mul(mix)
+        at += 8
+    }
+    return hash ^ (hash >> 31)
+}
+
+struct KbirWriter {
+    bytes: Bytes,
+    pool_start: i64,
+    interned: HashMap[String, i64],
+}
+
+impl KbirWriter {
+    fn text_offset(self, value: String) -> Result[i64, KbirError] {
+        if value == "" { return Ok(0) }
+        if let Some(offset) = self.interned.get(value) { return Ok(offset) }
+        let start = self.bytes.len()
+        if byte_len(value) + 1 > KBIR_MAX_BYTES - start { return Err(KbirError.TooLarge) }
+        self.bytes.append_str(value) catch { return Err(KbirError.OutOfMemory) }
+        self.bytes.push_byte(0) catch { return Err(KbirError.OutOfMemory) }
+        let offset = start - self.pool_start
+        let _saved = self.interned.insert(value, offset)
+        return Ok(offset)
+    }
+
+    fn text_ref(self, at: i64, value: String) -> Result[void, KbirError] {
+        let offset = try self.text_offset(value)
+        try put_slot(self.bytes, at, offset)
+        return put_slot(self.bytes, at + 4, byte_len(value))
+    }
+}
+
+fn write_snapshot(data: Bytes, module: KbirModule, layout: KbirLayout, counts: KbirCounts) -> Result[void, KbirError] {
+    let interned = HashMap[String, i64].new()
+    defer interned.destroy()
+    let writer = KbirWriter { bytes: data, pool_start: layout.pool, interned: interned }
+    let mut at = KBIR_HEADER_BYTES
+    for ty in module.types {
+        try writer.text_ref(at, ty.name)
+        try writer.text_ref(at + 8, ty.fields_signature)
+        try put(data, at + 16, 8, ty.package_hash)
+        at += KBIR_TYPE_BYTES
+    }
+
+    at = layout.functions
+    let mut next_op = 0
+    for function in module.functions {
+        if builtin.to[i64](function.first_op) != next_op { return Err(KbirError.InvalidFunctionSpan) }
+        next_op += builtin.to[i64](function.op_count)
+        if next_op > counts.ops { return Err(KbirError.InvalidFunctionSpan) }
+        try writer.text_ref(at, function.name)
+        try writer.text_ref(at + 8, function.signature)
+        try put(data, at + 16, 4, builtin.to[u64](function.first_op))
+        try put(data, at + 20, 4, builtin.to[u64](function.op_count))
+        try put(data, at + 24, 4, builtin.to[u64](function.flags))
+        try put(data, at + 28, 4, builtin.to[u64](function.line))
+        at += KBIR_FUNCTION_BYTES
+    }
+    if next_op != counts.ops { return Err(KbirError.InvalidFunctionSpan) }
+
+    at = layout.ops
+    for op in module.ops {
+        try put(data, at, 2, builtin.to[u64](op.opcode))
+        try put(data, at + 2, 2, builtin.to[u64](op.flags))
+        try put(data, at + 4, 4, builtin.to[u64](op.arg_a))
+        try put(data, at + 8, 4, builtin.to[u64](op.arg_b))
+        try put_slot(data, at + 12, try writer.text_offset(op.text))
+        at += KBIR_OP_BYTES
+    }
+
+    at = layout.symbols
+    for symbol in module.symbols {
+        try writer.text_ref(at, symbol.name)
+        try writer.text_ref(at + 8, symbol.type_name)
+        try put_slot(data, at + 16, try writer.text_offset(symbol.file))
+        try put(data, at + 20, 4, builtin.to[u64](symbol.line))
+        try put(data, at + 24, 4, builtin.to[u64](symbol.column))
+        try put(data, at + 28, 4, builtin.to[u64](symbol.flags))
+        at += KBIR_SYMBOL_BYTES
+    }
+
+    let pool_len = data.len() - layout.pool
+    let total = align8(data.len())
+    if total > KBIR_MAX_BYTES { return Err(KbirError.TooLarge) }
+    while data.len() < total {
+        data.push_byte(0) catch { return Err(KbirError.OutOfMemory) }
+    }
+    try put(data, 0, 8, KBIR_MAGIC)
+    try put(data, 8, 2, KBIR_VERSION)
+    try put_slot(data, 12, total)
+    try put(data, 16, 8, payload_checksum(data))
+    try put_slot(data, 24, KBIR_HEADER_BYTES)
+    try put_slot(data, 28, counts.types)
+    try put_slot(data, 32, layout.functions)
+    try put_slot(data, 36, counts.functions)
+    try put_slot(data, 40, layout.ops)
+    try put_slot(data, 44, counts.ops)
+    try put_slot(data, 48, layout.symbols)
+    try put_slot(data, 52, counts.symbols)
+    try put_slot(data, 56, layout.pool)
+    return put_slot(data, 60, pool_len)
+}
+
+// The caller owns the returned bytes. Input rows remain owned by the module.
+pub fn encode_kbir_snapshot(module: KbirModule) -> Result[Bytes, KbirError] {
+    let counts = KbirCounts {
+        types: module.types.len(), functions: module.functions.len(), ops: module.ops.len(), symbols: module.symbols.len(),
+    }
+    if counts.types > KBIR_MAX_BYTES || counts.functions > KBIR_MAX_BYTES ||
+       counts.ops > KBIR_MAX_BYTES || counts.symbols > KBIR_MAX_BYTES { return Err(KbirError.TooLarge) }
+    let layout = kbir_layout(counts)
+    if align8(layout.pool + 1) > KBIR_MAX_BYTES { return Err(KbirError.TooLarge) }
+    let data = Bytes.with_capacity(layout.pool + 1) catch { return Err(KbirError.OutOfMemory) }
+    data.set_len(layout.pool + 1)
+    write_snapshot(data, module, layout, counts) catch error {
+        data.destroy()
+        return Err(error)
+    }
+    return Ok(data)
+}
+
+// An indexed view borrows the original bytes. Keep the buffer alive and
+// immutable through every query. Strings are materialized only on access.
+pub struct KbirView {
+    data: Bytes,
+    layout: KbirLayout,
+    sizes: KbirCounts,
+    pool_len: i64,
+}
+
+impl KbirView {
+    pub fn counts(self) -> KbirCounts { return self.sizes }
+
+    fn valid_start(self, offset: i64) -> bool {
+        return offset >= 0 && offset < self.pool_len &&
+            (offset == 0 || self.data.at(self.layout.pool + offset - 1) == Some(0))
+    }
+
+    fn text_end(self, offset: i64) -> Option[i64] {
+        if !self.valid_start(offset) { return None }
+        let start = self.layout.pool + offset
+        if let Some(end) = self.data.index_of_byte(0, start) { return Some(end - self.layout.pool) }
+        return None
+    }
+
+    fn valid_ref(self, at: i64) -> bool {
+        let offset = slot(self.data, at)
+        let size = slot(self.data, at + 4)
+        return self.text_end(offset) == Some(offset + size)
+    }
+
+    fn text(self, offset: i64, end: i64) -> Result[String, KbirError] {
+        if offset == end { return Ok("") }
+        let part = self.data.slice(self.layout.pool + offset, self.layout.pool + end) catch {
+            return Err(KbirError.OutOfMemory)
+        }
+        defer part.destroy()
+        let value = part.to_str() catch { return Err(KbirError.InvalidText) }
+        return Ok(value)
+    }
+
+    fn field(self, at: i64) -> Result[String, KbirError] {
+        let offset = slot(self.data, at)
+        return self.text(offset, offset + slot(self.data, at + 4))
+    }
+
+    fn c_text(self, at: i64) -> Result[String, KbirError] {
+        let offset = slot(self.data, at)
+        let Some(end) = self.text_end(offset) else { return Err(KbirError.InvalidStringReference) }
+        return self.text(offset, end)
+    }
+
+    pub fn type_at(self, index: i64) -> Result[KbirType, KbirError] {
+        if index < 0 || index >= self.sizes.types { return Err(KbirError.RecordOutOfBounds) }
+        let at = KBIR_HEADER_BYTES + index * KBIR_TYPE_BYTES
+        return Ok(KbirType {
+            name: try self.field(at), fields_signature: try self.field(at + 8), package_hash: word(self.data, at + 16, 8),
+        })
+    }
+
+    pub fn function_at(self, index: i64) -> Result[KbirFunction, KbirError] {
+        if index < 0 || index >= self.sizes.functions { return Err(KbirError.RecordOutOfBounds) }
+        let at = self.layout.functions + index * KBIR_FUNCTION_BYTES
+        return Ok(KbirFunction {
+            name: try self.field(at), signature: try self.field(at + 8),
+            first_op: word32(self.data, at + 16), op_count: word32(self.data, at + 20),
+            flags: word32(self.data, at + 24), line: word32(self.data, at + 28),
+        })
+    }
+
+    pub fn op_at(self, index: i64) -> Result[KbirOp, KbirError] {
+        if index < 0 || index >= self.sizes.ops { return Err(KbirError.RecordOutOfBounds) }
+        let at = self.layout.ops + index * KBIR_OP_BYTES
+        return Ok(KbirOp {
+            opcode: builtin.truncate[u16](word(self.data, at, 2)),
+            flags: builtin.truncate[u16](word(self.data, at + 2, 2)),
+            arg_a: word32(self.data, at + 4), arg_b: word32(self.data, at + 8), text: try self.c_text(at + 12),
+        })
+    }
+
+    pub fn symbol_at(self, index: i64) -> Result[KbirSymbol, KbirError] {
+        if index < 0 || index >= self.sizes.symbols { return Err(KbirError.RecordOutOfBounds) }
+        let at = self.layout.symbols + index * KBIR_SYMBOL_BYTES
+        return Ok(KbirSymbol {
+            name: try self.field(at), type_name: try self.field(at + 8), file: try self.c_text(at + 16),
+            line: word32(self.data, at + 20), column: word32(self.data, at + 24), flags: word32(self.data, at + 28),
+        })
+    }
+}
+
+fn verify_records(view: KbirView) -> Result[void, KbirError] {
+    let mut at = KBIR_HEADER_BYTES
+    while at < view.layout.functions {
+        if !view.valid_ref(at) || !view.valid_ref(at + 8) { return Err(KbirError.InvalidStringReference) }
+        at += KBIR_TYPE_BYTES
+    }
+    let mut next_op = 0
+    while at < view.layout.ops {
+        if !view.valid_ref(at) || !view.valid_ref(at + 8) { return Err(KbirError.InvalidStringReference) }
+        if slot(view.data, at + 16) != next_op { return Err(KbirError.InvalidFunctionSpan) }
+        next_op += slot(view.data, at + 20)
+        if next_op > view.sizes.ops { return Err(KbirError.InvalidFunctionSpan) }
+        at += KBIR_FUNCTION_BYTES
+    }
+    if next_op != view.sizes.ops { return Err(KbirError.InvalidFunctionSpan) }
+
+    while at < view.layout.symbols {
+        if !view.valid_start(slot(view.data, at + 12)) { return Err(KbirError.InvalidStringReference) }
+        at += KBIR_OP_BYTES
+    }
+    while at < view.layout.pool {
+        if !view.valid_ref(at) || !view.valid_ref(at + 8) || !view.valid_start(slot(view.data, at + 16)) {
+            return Err(KbirError.InvalidStringReference)
+        }
+        at += KBIR_SYMBOL_BYTES
+    }
+    return Ok(void)
+}
+
+pub fn open_kbir_snapshot(data: Bytes) -> Result[KbirView, KbirError] {
+    if data.len() < KBIR_HEADER_BYTES { return Err(KbirError.TooSmall) }
+    if word(data, 0, 8) != KBIR_MAGIC { return Err(KbirError.BadMagic) }
+    if word(data, 8, 2) != KBIR_VERSION || word(data, 10, 2) != 0 { return Err(KbirError.UnsupportedVersion) }
+
+    let counts = KbirCounts {
+        types: slot(data, 28), functions: slot(data, 36), ops: slot(data, 44), symbols: slot(data, 52),
+    }
+    let layout = kbir_layout(counts)
+    let pool_len = slot(data, 60)
+    let pool_end = layout.pool + pool_len
+    if data.len() != slot(data, 12) || pool_len == 0 || align8(pool_end) != data.len() ||
+       slot(data, 24) != KBIR_HEADER_BYTES || slot(data, 32) != layout.functions ||
+       slot(data, 40) != layout.ops || slot(data, 48) != layout.symbols || slot(data, 56) != layout.pool {
+        return Err(KbirError.InvalidLayout)
+    }
+    if word(data, 16, 8) != payload_checksum(data) { return Err(KbirError.ChecksumMismatch) }
+    if data.at(layout.pool) != Some(0) || data.at(pool_end - 1) != Some(0) {
+        return Err(KbirError.InvalidStringPool)
+    }
+    let mut at = pool_end
+    while at < data.len() {
+        if data.at(at) != Some(0) { return Err(KbirError.InvalidStringPool) }
+        at += 1
+    }
+    let view = KbirView { data: data, layout: layout, sizes: counts, pool_len: pool_len }
+    try verify_records(view)
+    return Ok(view)
+}
