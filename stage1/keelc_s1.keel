@@ -75,6 +75,7 @@ extern "C" fn keel_rt_set_env(name: String, value: String)
 
 const STAGE1_WASM_SPLIT: Key[i64] = Key[i64] {}
 const STAGE1_BUILD_TIMINGS: Key[HostBuildTimings] = Key[HostBuildTimings] {}
+const STAGE1_DEPFILE_TARGETS: Key[Vec[String]] = Key[Vec[String]] {}
 
 fn stage1_frontend_overlays(project: i64) -> Vec[HostFrontendOverlay] {
     let project_overlays = host_project_overlays(project)
@@ -894,11 +895,12 @@ fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, t
     return compile_target_with_backend(command, opts, project, index, timings, backend)
 }
 
-fn stage1_finish_depfile(status: i64, opts: CliOptions, project: i64, output: String) -> i64 {
+fn stage1_record_depfile_target(status: i64, opts: CliOptions, output: String) -> i64 {
     if status != 0 || opts.depfile_path == "" { return status }
-    if hcd_write_depfile(opts.depfile_path, output, project) { return 0 }
-    cli_error("cannot write depfile `" + opts.depfile_path + "`")
-    return DRIVER_USAGE
+    if let Some(targets) = context.get(STAGE1_DEPFILE_TARGETS) {
+        if targets.len() == 0 { targets.push(output) }
+    }
+    return status
 }
 
 fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, index: i64, timings: i64,
@@ -974,7 +976,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         let status: i64 = unsafe { hcd_wasm_chunks(codegen_project, input, opts.target, opts.opt_level,
             output, flag(str_eq(command, "build")), opts.wasm_static_manifest, opts.wasm_base_url, flag(opts.wasm_debug), kir, snapshot) }
         if timings != 0 { backend_timing_span(timings, started) }
-        return stage1_finish_depfile(status, opts, project, output)
+        return stage1_record_depfile_target(status, opts, output)
     }
 
     if !str_eq(opts.kir_path, "") && unsafe { keel_write_file(opts.kir_path, kir) } != 0 {
@@ -996,11 +998,11 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         }
     }
     if str_eq(command, "check") { return 0 }
-    if opts.header_path != "" && !opts.shared { return stage1_finish_depfile(0, opts, project, opts.header_path) }
+    if opts.header_path != "" && !opts.shared { return stage1_record_depfile_target(0, opts, opts.header_path) }
     if opts.emit_obj {
         let output = if opts.output != "" { opts.output } else { path_stem(input) + ".o" }
         let status = stage1_emit_native_object(opts, backend, kir, input, output, inspect_ir, timings)
-        return stage1_finish_depfile(status, opts, project, output)
+        return stage1_record_depfile_target(status, opts, output)
     }
     let archive: bool = library_output == 1 && !opts.shared
     let shared: bool = opts.shared || library_output == 2
@@ -1049,7 +1051,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
                         direct_backend_note(opts, "direct (wasm32)")
                         if timings != 0 { backend_timing_span(timings, started) }
                         let status = unsafe { host_finish_project_build(project, index, output) }
-                        return stage1_finish_depfile(status, opts, project, output)
+                        return stage1_record_depfile_target(status, opts, output)
                     },
                     Err(reason) => { direct_backend_note(opts, "direct -> llvm (" + reason + ")") },
                 }
@@ -1087,7 +1089,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         if rc != 0 { return rc }
         let finished = unsafe { host_finish_project_build(project, index, output) }
         if finished == 0 && opts.hotpatch_socket != "" { host_hotpatch_publish(output, opts.hotpatch_socket) }
-        return stage1_finish_depfile(finished, opts, project, output)
+        return stage1_record_depfile_target(finished, opts, output)
     }
     direct_backend_note(opts, "direct -> llvm (run and test require a native executable)")
     let directory: String = scratch_directory()
@@ -1407,10 +1409,14 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
             return batched
         }
     }
-    let mut result = with (STAGE1_WASM_SPLIT: codegen_project) {
+    let depfile_targets = Vec[String].new()
+    defer depfile_targets.destroy()
+    let mut result = with (STAGE1_WASM_SPLIT: codegen_project, STAGE1_DEPFILE_TARGETS: depfile_targets) {
         build_engine_execute_project(count, opts.analysis_path != "",
             |index: i64| { return compile_target(command, opts, project, index, timings) }, stage1_stderr)
     }
+    let depfile_sources = if opts.depfile_path == "" { Vec[String].new() } else { host_loaded_sources(project) }
+    defer depfile_sources.destroy()
     if timings != 0 {
         let now: i64 = unsafe { keel_monotonic_now_ns() }
         ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
@@ -1422,6 +1428,15 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
             if format == 0 { print_timings(timings, true) }
             if result == 0 { result = timing_status }
         } else { print_timings(timings, opts.json_diagnostics) }
+    }
+    if result == 0 && opts.depfile_path != "" {
+        if depfile_targets.len() == 0 {
+            cli_error("cannot determine depfile target")
+            result = DRIVER_USAGE
+        } else if !hcd_write_depfile(opts.depfile_path, depfile_targets.index_get(0), depfile_sources) {
+            cli_error("cannot write depfile `" + opts.depfile_path + "`")
+            result = DRIVER_USAGE
+        }
     }
     unsafe { host_frontend_end() }
     return result

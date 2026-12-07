@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -72,6 +73,18 @@ class DepfileEmissionTest(unittest.TestCase):
     def project(self):
         self.write("project/keel.mod", '{name: "depfile_test", version: "0.1.0", paths: ["src"]}\n')
         return self.work / "project"
+
+    @staticmethod
+    def make_supports_escaped_prerequisite_colons(make):
+        version = subprocess.run(
+            [make, "--version"], capture_output=True, text=True, timeout=30,
+        ).stdout.split()
+        if version[:2] != ["GNU", "Make"]:
+            return False
+        try:
+            return int(version[2].split(".", 1)[0]) >= 4
+        except (IndexError, ValueError):
+            return False
 
     def test_executable_has_sorted_deduplicated_transitive_sources(self):
         entry = self.write("main.kova", "import layer.{answer}\nimport leaf.{base_value}\n"
@@ -163,12 +176,36 @@ class DepfileEmissionTest(unittest.TestCase):
         self.assertEqual(self.depfile.read_bytes(),
                          f"{self.work.as_posix()}/app\\:debug: {entry.as_posix()}\n".encode())
 
+    @unittest.skipIf(os.name == "nt", "colon is reserved in Windows file names")
+    def test_prerequisite_colon_is_escaped(self):
+        entry = self.write("source:part/main.keel", "fn main() -> i64 { return 0 }\n")
+        self.build(entry)
+        expected = f"{self.output.as_posix()}: {self.work.as_posix()}/source\\:part/main.keel\n"
+        self.assertEqual(self.depfile.read_bytes(), expected.encode())
+
+        make = shutil.which("make")
+        # GNU Make <4 treats the backslash as part of the prerequisite name.
+        if make and self.make_supports_escaped_prerequisite_colons(make):
+            parsed = subprocess.run(
+                [make, "-f", str(self.depfile)], cwd=self.work,
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(parsed.returncode, 0, parsed.stdout + parsed.stderr)
+
     @unittest.skipIf(os.name == "nt", "backslashes are Windows path separators")
     def test_backslash_before_a_space_is_doubled(self):
         entry = self.write("source\\ dir/main.keel", "fn main() -> i64 { return 0 }\n")
         self.build(entry)
         encoded = self.work.as_posix() + "/source" + "\\" * 3 + " dir/main.keel"
         self.assertEqual(self.depfile.read_bytes(), f"{self.output.as_posix()}: {encoded}\n".encode())
+
+    @unittest.skipIf(os.name == "nt", "backslashes are Windows path separators")
+    def test_target_trailing_backslash_is_doubled_before_colon(self):
+        entry = self.write("main.keel", "fn main() -> i64 { return 0 }\n")
+        self.output = self.work / "app\\"
+        self.build(entry)
+        target = self.output.as_posix() + "\\"
+        self.assertEqual(self.depfile.read_bytes(), f"{target}: {entry.as_posix()}\n".encode())
 
     def test_stdin_is_omitted_but_its_imports_are_recorded(self):
         leaf = self.write("leaf.keel", "package leaf\npub fn value() -> i64 { return 0 }\n")
@@ -199,6 +236,21 @@ class DepfileEmissionTest(unittest.TestCase):
         failed = self.build(entry, status=2)
         self.assertIn("cannot write depfile", failed.stderr)
         self.assertTrue(self.output.is_file())
+
+    def test_timings_failure_does_not_publish_depfile(self):
+        entry = self.write("main.keel", "fn main() -> i64 { return 0 }\n")
+        blocked = self.write("blocked-timings", "regular file")
+        trace = blocked / "trace.json"
+        failed = self.build(entry, "--timings-chrome", trace, status=None)
+        self.assertIn("cannot write build timings trace", failed.stderr)
+        self.assertFalse(self.depfile.exists())
+        self.assertTrue(self.output.is_file())
+
+        self.depfile.parent.mkdir(parents=True)
+        self.depfile.write_bytes(b"sentinel\n")
+        failed = self.build(entry, "--timings-chrome", trace, status=None)
+        self.assertIn("cannot write build timings trace", failed.stderr)
+        self.assertEqual(self.depfile.read_bytes(), b"sentinel\n")
 
     def test_cli_requires_a_nonempty_path_and_one_build_input(self):
         entry = self.write("main.keel", "fn main() -> i64 { return 0 }\n")
