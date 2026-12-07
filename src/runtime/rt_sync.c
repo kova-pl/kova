@@ -1702,24 +1702,33 @@ static bool shared_lock_poisoned(const _Atomic bool* poisoned, const _Atomic boo
     return true;
 }
 
-static bool shared_exclusive_acquire(_Atomic int32_t* state, int32_t held,
-                                     const _Atomic bool* poisoned, const _Atomic bool* trap_on_poison) {
-    for (;;) {
-        if (shared_lock_poisoned(poisoned, trap_on_poison)) return false;
-        int32_t expected = 0;
-        /* Yield only on real contention. A spurious CAS failure would add
-         * a coroutine yield and change deterministic replay. */
-        if (atomic_compare_exchange_strong_explicit(state, &expected, held, memory_order_acquire,
-                                                    memory_order_relaxed)) {
-            if (!atomic_load_explicit(poisoned, memory_order_acquire)) return true;
-            atomic_store_explicit(state, 0, memory_order_release);
-            (void)shared_lock_poisoned(poisoned, trap_on_poison);
-            return false;
-        }
-        if (keel_task_is_canceled()) return false;
-        if (keel_carrier_is_coroutine()) keel_coro_yield();
-        else keel_wait_spin_yield();
+bool keel_sync_shared_poisoned(const _Atomic bool* poisoned) {
+    return atomic_load_explicit(poisoned, memory_order_acquire);
+}
+
+bool keel_sync_shared_compare(_Atomic int32_t* state, int32_t expected, int32_t next, bool weak) {
+    if (weak) {
+        return atomic_compare_exchange_weak_explicit(state, &expected, next,
+                                                     memory_order_acquire, memory_order_relaxed);
     }
+    return atomic_compare_exchange_strong_explicit(state, &expected, next,
+                                                   memory_order_acquire, memory_order_relaxed);
+}
+
+void keel_sync_shared_yield(void) {
+    if (keel_carrier_is_coroutine()) keel_coro_yield();
+    else keel_wait_spin_yield();
+}
+
+extern int32_t keel_sync_shared_acquire(_Atomic int32_t* state, const _Atomic bool* poisoned,
+                                        int32_t held, bool reader);
+
+static bool shared_acquire(_Atomic int32_t* state, const _Atomic bool* poisoned,
+                           const _Atomic bool* trap_on_poison, int32_t held, bool reader) {
+    int32_t acquired = keel_sync_shared_acquire(state, poisoned, held, reader);
+    /* Trap only after the Kova frame returns, so C++ handlers can unwind. */
+    if (acquired < 0) (void)shared_lock_poisoned(poisoned, trap_on_poison);
+    return acquired > 0;
 }
 
 static void shared_exclusive_release(_Atomic int32_t* state, _Atomic bool* poisoned,
@@ -1745,7 +1754,7 @@ void keel_mutex_init(keel_mutex_t* m) {
 }
 
 bool keel_mutex_lock(keel_mutex_t* m) {
-    if (!shared_exclusive_acquire(&m->locked, 1, &m->poisoned, &m->trap_on_poison)) return false;
+    if (!shared_acquire(&m->locked, &m->poisoned, &m->trap_on_poison, 1, false)) return false;
     keel_rt_enter_shared_write_lock();
     keel_cleanup_push(&m->cleanup, KEEL_CLEANUP_KIND_LOCK_POISON, mutex_cleanup, m);
     return true;
@@ -1776,21 +1785,7 @@ void keel_rwlock_init(keel_rwlock_t* rw) {
 }
 
 bool keel_rwlock_read_lock(keel_rwlock_t* rw) {
-    for (;;) {
-        if (shared_lock_poisoned(&rw->poisoned, &rw->trap_on_poison)) return false;
-        int32_t state = atomic_load_explicit(&rw->state, memory_order_relaxed);
-        if (state >= 0 && state < INT32_MAX &&
-            atomic_compare_exchange_weak_explicit(&rw->state, &state, state + 1,
-                                                  memory_order_acquire, memory_order_relaxed)) {
-            if (!atomic_load_explicit(&rw->poisoned, memory_order_acquire)) return true;
-            keel_rwlock_read_unlock(rw);
-            (void)shared_lock_poisoned(&rw->poisoned, &rw->trap_on_poison);
-            return false;
-        }
-        if (keel_task_is_canceled()) return false;
-        if (keel_carrier_is_coroutine()) keel_coro_yield();
-        else keel_wait_spin_yield();
-    }
+    return shared_acquire(&rw->state, &rw->poisoned, &rw->trap_on_poison, 0, true);
 }
 
 void keel_rwlock_read_unlock(keel_rwlock_t* rw) {
@@ -1798,7 +1793,7 @@ void keel_rwlock_read_unlock(keel_rwlock_t* rw) {
 }
 
 bool keel_rwlock_write_lock(keel_rwlock_t* rw) {
-    if (!shared_exclusive_acquire(&rw->state, -1, &rw->poisoned, &rw->trap_on_poison)) return false;
+    if (!shared_acquire(&rw->state, &rw->poisoned, &rw->trap_on_poison, -1, false)) return false;
     keel_rt_enter_shared_write_lock();
     keel_cleanup_push(&rw->cleanup, KEEL_CLEANUP_KIND_LOCK_POISON, rwlock_write_cleanup, rw);
     return true;
