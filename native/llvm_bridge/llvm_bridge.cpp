@@ -575,7 +575,7 @@ Status run_linker(const keel_llvm_bridge_link_options& options, lld::Flavor flav
         argv.push_back(arg);
     }
     // Translate the glibc link plan emitted by the checked-in bootstrap seed.
-    if (const char* static_sysroot = std::getenv("KOVA_STATIC_TOOLCHAIN_SYSROOT");
+    if (const char* static_sysroot = std::getenv("KOVA_BOOTSTRAP_LEGACY_SYSROOT");
         flavor == lld::Gnu && options.kind == KEEL_LLVM_BRIDGE_NATIVE_EXECUTABLE && nonempty(static_sysroot) &&
         !llvm::is_contained(inputs, llvm::StringRef("-Bstatic")) &&
         !llvm::is_contained(inputs, llvm::StringRef("-static"))) {

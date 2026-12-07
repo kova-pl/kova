@@ -202,9 +202,12 @@ if [[ "$OS_KIND" == "linux" ]]; then
     rm -rf -- "$MUSL_DIR"
     mkdir -p "$MUSL_DIR"
     echo "[1/4] Building static musl ${MUSL_VERSION} sysroot (${MUSL_TRIPLE})..."
-    fetch_tarball "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" "$WORK/musl.tar.gz"
-    mkdir -p "$WORK/musl-src"
-    tar -xzf "$WORK/musl.tar.gz" -C "$WORK/musl-src" --strip-components=1
+    if fetch_tarball "https://musl.libc.org/releases/musl-${MUSL_VERSION}.tar.gz" "$WORK/musl.tar.gz"; then
+        mkdir -p "$WORK/musl-src"
+        tar -xzf "$WORK/musl.tar.gz" -C "$WORK/musl-src" --strip-components=1
+    else
+        git clone --depth 1 --branch "v${MUSL_VERSION}" https://github.com/ifduyue/musl.git "$WORK/musl-src"
+    fi
     (
         cd "$WORK/musl-src"
         CC="$HOST_CC --target=${MUSL_TRIPLE}" AR="$HOST_AR" RANLIB="$HOST_RANLIB" \
@@ -213,6 +216,14 @@ if [[ "$OS_KIND" == "linux" ]]; then
         make -j"$JOBS"
         make install
     )
+    for uapi in /usr/include/linux /usr/include/asm-generic; do
+        [[ -d "$uapi" ]] && cp -rfL "$uapi" "$MUSL_DIR/include/"
+    done
+    if [[ -d "/usr/include/${ARCH}-linux-gnu/asm" ]]; then
+        cp -rfL "/usr/include/${ARCH}-linux-gnu/asm" "$MUSL_DIR/include/"
+    elif [[ -d "/usr/include/asm" ]]; then
+        cp -rfL "/usr/include/asm" "$MUSL_DIR/include/"
+    fi
     DEP_LINK_FLAGS="-fuse-ld=lld --rtlib=compiler-rt -static"
     DEP_CFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
     DEP_CXXFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
@@ -358,7 +369,8 @@ else
         "-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0"
         "-DCMAKE_OSX_SYSROOT=${MACOS_SYSROOT}"
         "-DCMAKE_C_FLAGS=${DEP_CFLAGS}"
-        "-DCMAKE_CXX_FLAGS=${DEP_CXXFLAGS} -nostdinc++ -isystem ${SDK_DIR}/include/c++/v1"
+        "-DCMAKE_CXX_FLAGS=${DEP_CXXFLAGS} -nostdinc++ -nostdlib++ -isystem ${SDK_DIR}/include/c++/v1"
+        "-DCMAKE_CXX_STANDARD_LIBRARIES=${SDK_DIR}/lib/libc++.a ${SDK_DIR}/lib/libc++abi.a"
     )
 fi
 
@@ -371,7 +383,6 @@ cmake -S "$WORK/llvm-src/llvm" -B "$WORK/llvm-build" -G Ninja \
     -DCMAKE_RANLIB="$HOST_RANLIB" \
     -DCMAKE_INSTALL_PREFIX="$SDK_DIR" \
     -DCMAKE_PREFIX_PATH="$SDK_DIR" \
-    -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
     "${LLVM_PLATFORM_ARGS[@]}" \
     -DLLVM_ENABLE_PROJECTS="lld" \
     -DLLVM_TARGETS_TO_BUILD="$LLVM_TARGETS" \

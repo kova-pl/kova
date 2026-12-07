@@ -75,6 +75,14 @@ try {
             Copy-Item -LiteralPath $wasiArchive -Destination $lib
         }
     }
+    $builtSysroot = Join-Path $build 'sysroot'
+    if (Test-Path -LiteralPath $builtSysroot -PathType Container) {
+        Copy-Item -LiteralPath $builtSysroot -Destination (Join-Path $lib 'sysroot') -Recurse
+    }
+    elseif ($env:KOVA_SKIP_SYSROOT_STUBS -ne '1' -and (Get-Command llvm-dlltool -ErrorAction SilentlyContinue)) {
+        & python (Join-Path $root 'scripts/build_sysroot_stubs.py') --output-dir (Join-Path $lib 'sysroot') --target windows-x86_64
+        if ($LASTEXITCODE -ne 0) { throw "Failed to populate Windows sysroot stubs ($LASTEXITCODE)." }
+    }
     foreach ($asset in @('std', 'x', 'include', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
         $assetPath = Join-Path $root $asset
         if (Test-Path -LiteralPath $assetPath) {

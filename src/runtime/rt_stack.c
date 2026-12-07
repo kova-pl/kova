@@ -1,4 +1,6 @@
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "keel/runtime/rt_internal.h"
 
 #include <stdlib.h>

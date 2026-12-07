@@ -511,6 +511,9 @@ foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_r
         # Dynamic-library builds embed this archive. Runtime internals must never
         # become part of the shared library's exported symbol set.
         target_compile_options(${runtime_objects} PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+            target_compile_definitions(${runtime_objects} PRIVATE _GNU_SOURCE)
+        endif()
     endif()
     if(APPLE)
         # The runtime ships inside generated programs, whose deployment target can
@@ -849,6 +852,9 @@ else()
     # The checked-in seed predates multicall. Its bridge uses the boot helper
     # until the first compiler built from current sources can dispatch itself.
     set(_keel_seed_worker_env "KOVA_LLVM_BRIDGE_WORKER_EXE=$<TARGET_FILE:keelc-seed-boot>")
+    if(KOVA_STATIC_TOOLCHAIN AND KOVA_MUSL_SYSROOT)
+        list(APPEND _keel_seed_worker_env "KOVA_BOOTSTRAP_LEGACY_SYSROOT=${KOVA_MUSL_SYSROOT}/lib")
+    endif()
     message(STATUS "Bootstrapping Stage-1 from LLVM bitcode: ${KEEL_BOOTSTRAP_SEED}")
 endif()
 
@@ -1130,11 +1136,9 @@ int main(int argc, char** argv) {
     add_test(NAME keelc_llvm_bridge_abi_tests
         COMMAND keelc_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}"
             "${_keel_bridge_wasm64_bitcode}" ${_keel_macos_sdk})
-    if(NOT KEEL_PREBUILT_STAGE1_COMPILER)
-        add_test(NAME keelc_llvm_bridge_worker_cache
-            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_bridge_worker_cache.py"
-                "$<TARGET_FILE:keelc_llvm_bridge_abi_tests>" "${_keel_kova_exe}")
-    endif()
+    add_test(NAME keelc_llvm_bridge_worker_cache
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_bridge_worker_cache.py"
+            "$<TARGET_FILE:keelc_llvm_bridge_abi_tests>" "${_keel_public_exe}")
 endif()
 
 set(_keel_bootstrap_dependency_test
