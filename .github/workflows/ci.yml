@@ -52,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, macos-15]
+        runner: [ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
@@ -83,7 +83,8 @@ jobs:
         if: steps.setup-kova.outcome == 'failure'
         run: echo '::notice::Prebuilt Kova installation failed. See the setup-kova step for details.'
 
-      - name: Run prebuilt compiler smoke suites
+      - &prebuilt-smoke-suite
+        name: Run prebuilt compiler smoke suites
         if: steps.prebuilt.outcome == 'success'
         shell: bash
         env:
@@ -489,6 +490,48 @@ jobs:
     steps:
       - *checkout
 
+      - name: Read the pinned prebuilt SDK
+        id: stage0
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+
+          lock = json.loads(Path("bootstrap.lock").read_text(encoding="utf-8"))
+          print("version=" + lock["stage0_version"].removeprefix("v"))
+          print("digest=" + lock["artifacts"]["macos-arm64"]["sha256"])
+          PY
+
+      - name: Install prebuilt Kova
+        id: setup-kova
+        uses: kova-pl/setup-kova@main
+        continue-on-error: true
+        with:
+          version: ${{ steps.stage0.outputs.version }}
+          token: ${{ github.token }}
+
+      - name: Locate the prebuilt SDK
+        id: prebuilt
+        if: steps.setup-kova.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          SETUP_KOVA_PATH: ${{ steps.setup-kova.outputs.kova-path }}
+          SETUP_KOVA_VERSION: ${{ steps.setup-kova.outputs.version }}
+          SETUP_KOVA_TARGET: ${{ steps.setup-kova.outputs.target }}
+          SETUP_KOVA_DIGEST: ${{ steps.setup-kova.outputs.digest }}
+          EXPECTED_DIGEST: ${{ steps.stage0.outputs.digest }}
+        run: |
+          test "$SETUP_KOVA_DIGEST" = "$EXPECTED_DIGEST"
+          python3 scripts/prepare_ci_kova.py
+
+      - name: Report unavailable prebuilt compiler
+        if: steps.setup-kova.outcome == 'failure'
+        run: echo '::notice::Prebuilt Kova installation failed. See the setup-kova step for details.'
+
+      - *prebuilt-smoke-suite
+
       - &macos-tools
         name: Install build tools and LLVM
         run: |
@@ -513,8 +556,6 @@ jobs:
       - *cache-cas
       - *restore-stage1-objects
       - *restore-stage1-harness
-      - *setup-build-bootstrap
-      - *prepare-native-kova
       - *restore-runtime-core
 
       - name: Configure and build

@@ -39,6 +39,13 @@ def structural_workflow_check(text: str, name: str) -> None:
 
 class RulesetPayloadTests(unittest.TestCase):
     def test_payload_matches_required_checks_and_merge_queue_policy(self):
+        self.assertEqual(merge_queue.REQUIRED_CHECKS, (
+            "linux-x64",
+            "macos-arm64",
+            "windows-x64",
+            "prebuilt-suites (ubuntu-24.04)",
+            "cpp-loc-guard",
+        ))
         payload = merge_queue.build_ruleset_payload("main")
         self.assertEqual(payload["name"], "Kova merge queue")
         self.assertEqual(payload["enforcement"], "active")
@@ -192,6 +199,7 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertEqual(cold_seed["needs"], "ci-escalation")
             self.assertEqual(cold_seed["if"], "${{ needs.ci-escalation.outputs.cold_seed == 'true' }}")
             prebuilt = jobs["prebuilt-suites"]
+            self.assertEqual(prebuilt["strategy"]["matrix"]["runner"], ["ubuntu-24.04"])
             for runner in prebuilt["strategy"]["matrix"]["runner"]:
                 required.append(f"{prebuilt.get('name', 'prebuilt-suites')} ({runner})")
             guard = load_yaml_text(loc)["jobs"]["cpp-loc-guard"]
