@@ -1,0 +1,221 @@
+package stage1.opt.generic_gec
+
+import std.bytes.{Bytes}
+import std.collections.{HashSet, Vec}
+import std.crypto.{sha256_hex, sha256_hex_bytes_buf}
+import std.fmt.{fmt_i64}
+import std.text.scan.{byte_at, byte_len}
+
+fn frame(value: String) -> String {
+    return fmt_i64(byte_len(value)) + ":" + value
+}
+
+pub struct LogicalFunction {
+    pub package_id: String,
+    pub symbol_path: String,
+    pub role: String,
+    pub abi_fingerprint: String,
+}
+
+pub fn logical_function_id(function: LogicalFunction) -> String {
+    return sha256_hex("kova.logical-fn.v1" + frame(function.package_id) +
+        frame(function.symbol_path) + frame(function.role) + frame(function.abi_fingerprint))
+}
+
+pub fn logical_closure_id(parent_id: String, preorder: i64, capture_layout: String,
+                          ambiguous: bool) -> Option[String] {
+    if ambiguous || parent_id == "" || preorder < 0 { return None }
+    return Some(sha256_hex("kova.logical-closure.v1" + frame(parent_id) +
+        frame(fmt_i64(preorder)) + frame(capture_layout)))
+}
+
+pub struct GenericAbiShape {
+    pub size: i64,
+    pub alignment: i64,
+    pub register_class: String,
+    pub niche_mask: String,
+    pub drop_glue: String,
+    // Pass a fully qualified nominal identity when the body observes the type.
+    pub reflected_nominal: Option[String] = None,
+}
+
+pub fn generic_abi_fingerprint(shape: GenericAbiShape) -> Result[String, String] {
+    if shape.size < 0 || shape.alignment <= 0 || (shape.alignment & (shape.alignment - 1)) != 0 ||
+       shape.register_class == "" { return Err("invalid generic ABI shape") }
+    let mut reflection = "erased"
+    if let Some(nominal) = shape.reflected_nominal {
+        if nominal == "" { return Err("reflected type needs a nominal identity") }
+        reflection = "reflected" + frame(nominal)
+    }
+    return Ok(sha256_hex("kova.generic-abi.v1" + frame(fmt_i64(shape.size)) +
+        frame(fmt_i64(shape.alignment)) + frame(shape.register_class) +
+        frame(shape.niche_mask) + frame(shape.drop_glue) + frame(reflection)))
+}
+
+pub struct GenericInstance {
+    pub logical_id: String,
+    pub generic_definition_id: String,
+    pub target_abi: String,
+    // Fingerprint of normalized operations, resolved witnesses and dependencies.
+    pub specialization_key: String,
+    pub arguments: Vec[GenericAbiShape],
+    pub address_taken: bool = false,
+}
+
+pub struct GenericCodePlan {
+    pub shared_body_key: String,
+    // Address-sensitive instances must retain this distinct entry point (a
+    // forwarding thunk if the body is shared), protected from address folding.
+    pub distinct_entry: Option[String],
+}
+
+pub fn plan_generic_code(instance: GenericInstance) -> Result[GenericCodePlan, String] {
+    if instance.logical_id == "" || instance.generic_definition_id == "" ||
+       instance.target_abi == "" || instance.specialization_key == "" {
+        return Err("incomplete generic instance")
+    }
+    let input = Bytes.from_str("kova.generic-code.v1" + frame(instance.generic_definition_id) +
+        frame(instance.target_abi) + frame(instance.specialization_key)) catch {
+        return Err("cannot build generic code key")
+    }
+    defer input.destroy()
+    for arg in instance.arguments {
+        let abi = try generic_abi_fingerprint(arg)
+        input.append_str(frame(abi)) catch { return Err("cannot build generic code key") }
+    }
+    return Ok(GenericCodePlan {
+        shared_body_key: sha256_hex_bytes_buf(input),
+        distinct_entry: if instance.address_taken { Some(instance.logical_id) } else { None },
+    })
+}
+
+pub struct GenericActionNode {
+    pub logical_id: String,
+    // Canonical body digest includes logical identities of referenced callees.
+    pub body_digest: String,
+    // Edges refer to node indices within this graph.
+    pub dependencies: Vec[i64],
+}
+
+struct GenericVisit {
+    index: i64 = -1,
+    lowlink: i64 = -1,
+    active: bool = false,
+}
+
+struct GenericDfsFrame {
+    node: i64,
+    next_edge: i64 = 0,
+}
+
+fn push_visit(visits: Vec[GenericVisit], work: Vec[GenericDfsFrame], active: Vec[i64], node: i64, index: i64) {
+    let _saved = visits.set(node, GenericVisit { index: index, lowlink: index, active: true })
+    work.push(GenericDfsFrame { node: node })
+    active.push(node)
+}
+
+fn lower_lowlink(visits: Vec[GenericVisit], node: i64, candidate: i64) {
+    let mut state = visits.index_get(node)
+    if candidate < state.lowlink {
+        state.lowlink = candidate
+        let _saved = visits.set(node, state)
+    }
+}
+
+fn text_less(a: String, b: String) -> bool {
+    let mut i = 0
+    while i < byte_len(a) && i < byte_len(b) {
+        if byte_at(a, i) != byte_at(b, i) { return byte_at(a, i) < byte_at(b, i) }
+        i += 1
+    }
+    return byte_len(a) < byte_len(b)
+}
+
+fn complete_component(nodes: Vec[GenericActionNode], visits: Vec[GenericVisit],
+                      active: Vec[i64], keys: Vec[String], root: i64) -> Result[void, String] {
+    let members = Vec[i64].new()
+    defer members.destroy()
+    let rows = Vec[String].new()
+    defer rows.destroy()
+    while let Some(member) = active.pop() {
+        let mut state = visits.index_get(member)
+        state.active = false
+        let _saved = visits.set(member, state)
+        let node = nodes.index_get(member)
+        members.push(member)
+        rows.push(frame(node.logical_id) + frame(node.body_digest))
+        if member == root { break }
+    }
+    rows.sort_by(text_less)
+    let input = Bytes.from_str("kova.generic-scc.v1") catch { return Err("cannot build generic SCC key") }
+    defer input.destroy()
+    for row in rows {
+        input.append_str(row) catch { return Err("cannot build generic SCC key") }
+    }
+    let key = sha256_hex_bytes_buf(input)
+    for member in members {
+        let _saved = keys.set(member, key)
+    }
+    return Ok(void)
+}
+
+// Iterative Tarjan traversal. Each member of a recursive component gets the
+// same action digest, independent of traversal order and unrelated components.
+pub fn generic_scc_action_keys(nodes: Vec[GenericActionNode]) -> Result[Vec[String], String] {
+    let ids = HashSet[String].create()
+    defer ids.destroy()
+    let visits = Vec[GenericVisit].with_capacity(nodes.len())
+    defer visits.destroy()
+    for node in nodes {
+        if node.logical_id == "" || node.body_digest == "" || !ids.insert(node.logical_id) {
+            return Err("missing body digest or missing or duplicate generic action identity")
+        }
+        for edge in node.dependencies {
+            if edge < 0 || edge >= nodes.len() { return Err("generic dependency is out of range") }
+        }
+        visits.push(GenericVisit {})
+    }
+
+    let keys = Vec[String].with_capacity(nodes.len())
+    let work = Vec[GenericDfsFrame].new()
+    defer work.destroy()
+    let active = Vec[i64].new()
+    defer active.destroy()
+    for _node in nodes { keys.push("") }
+    let mut index = 0
+    let mut root = 0
+    while root < nodes.len() {
+        if visits.index_get(root).index < 0 {
+            push_visit(visits, work, active, root, index)
+            index += 1
+        }
+        while let Some(mut step) = work.pop() {
+            let edges = nodes.index_get(step.node).dependencies
+            if step.next_edge < edges.len() {
+                let child = edges.index_get(step.next_edge)
+                step.next_edge += 1
+                work.push(step)
+                let state = visits.index_get(child)
+                if state.index < 0 {
+                    push_visit(visits, work, active, child, index)
+                    index += 1
+                } else if state.active {
+                    lower_lowlink(visits, step.node, state.index)
+                }
+            } else {
+                let state = visits.index_get(step.node)
+                if state.index == state.lowlink {
+                    complete_component(nodes, visits, active, keys, step.node) catch error {
+                        keys.destroy()
+                        return Err(error)
+                    }
+                }
+                if let Some(parent) = work.last() {
+                    lower_lowlink(visits, parent.node, state.lowlink)
+                }
+            }
+        }
+        root += 1
+    }
+    return Ok(keys)
+}
