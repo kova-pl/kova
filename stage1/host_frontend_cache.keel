@@ -2,6 +2,9 @@ package keelc_stage1
 
 import build_cas
 import build_dag
+import host_cache_accel
+import stage1.opt.input_discovery_index.{input_stamp_equal}
+import stage1.opt.std_kbm3_bundle.{StdKbm3Export}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
@@ -189,6 +192,7 @@ struct HfcInputs {
     dependencies: Vec[HfcFile],
     ids: HashMap[String, String],
     paths: HashMap[String, String],
+    snapshot: HcaInputSnapshot,
 }
 
 fn hfc_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
@@ -310,7 +314,8 @@ fn hfc_record_path(inputs: HfcInputs, path: String, id: String) {
 }
 
 fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String,
-            namespace: String, bundled: bool, aliased: bool, ancestors: HashSet[String]) -> Result[void, String] {
+            namespace: String, bundled: bool, aliased: bool, ancestors: HashSet[String],
+            frozen: Option[Vec[HfcFile]]) -> Result[void, String] {
     let entries = Vec[HfcDirEntry].new()
     defer entries.destroy()
     try hfc_directory(directory, entries)
@@ -345,21 +350,26 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
         }
         if dir {
             if !ancestors.contains(target) {
-                try hfc_walk(inputs, root, target, id, namespace, bundled, aliased || link, ancestors)
+                try hfc_walk(inputs, root, target, id, namespace, bundled, aliased || link, ancestors, frozen)
             }
         } else {
             let external = bundled || aliased || link
             let source_id = if external { namespace + id } else { id }
-            let record = HfcFile { id: source_id, path: target, digest: try hfc_file_digest(target) }
             hfc_record_path(inputs, target, source_id)
             // Windows' loader can retain a junction's lexical spelling.
             if target != hfc_join(root, id) { hfc_record_path(inputs, hfc_join(root, id), source_id) }
-            if external { inputs.dependencies.push(record) } else { inputs.files.push(record) }
+            if let Some(files) = frozen {
+                files.push(HfcFile { id: source_id, path: target, digest: "" })
+            } else {
+                let digest = try inputs.snapshot.digest(target, hfc_file_digest)
+                let record = HfcFile { id: source_id, path: target, digest: digest }
+                if external { inputs.dependencies.push(record) } else { inputs.files.push(record) }
+            }
             if ends_with(target, ".bmeta") {
                 let companion = build_str_slice(target, 0, target.len - 6) + ".comptime"
                 if hfc_is_file(companion) {
                     inputs.dependencies.push(HfcFile {
-                        id: source_id + "\0comptime", path: "", digest: try hfc_file_digest(companion),
+                        id: source_id + "\0comptime", path: "", digest: try inputs.snapshot.digest(companion, hfc_file_digest),
                     })
                 }
             }
@@ -386,14 +396,63 @@ fn hfc_extension_root(roots: Vec[String], path: String, probe: bool) {
         (!probe || hfc_extension_candidate(root)) { roots.push(root) }
 }
 
-fn hfc_inputs_read(inputs: HfcInputs, root: String, services: HostFrontendServices, project: i64) -> Result[String, String] {
+fn hfc_frozen_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, files: Vec[HfcFile]) -> Result[String, String] {
+    let mut material = Buf.new()
+    defer material.close()
+    material.append("keel.frontend.std-stamps.v1\n")
+    hca_frame(material, root)
+    for file in files {
+        hca_std_stamp(material, file.id, try inputs.snapshot.observe(file.path))
+    }
+    let stamp = host_frontend_digest(material.finish())
+    let cached = hca_std_lookup(fs, stamp)
+    if cached != "" {
+        hfc_debug("std KBM3 bundle hit")
+        return Ok(cached)
+    }
+    let exports = Vec[StdKbm3Export].new()
+    defer exports.destroy()
+    for file in files {
+        let before = try inputs.snapshot.observe(file.path)
+        let digest = try inputs.snapshot.digest(file.path, hfc_file_digest)
+        if !input_stamp_equal(before, try hca_file_stamp(file.path)) {
+            return Err("stdlib changed while fingerprinting")
+        }
+        exports.push(StdKbm3Export { qualified_name: file.id, signature: digest })
+    }
+    return hca_std_store(fs, stamp, exports)
+}
+
+fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, ancestors: HashSet[String]) -> Result[void, String] {
+    if !inputs.snapshot.enabled {
+        return hfc_walk(inputs, root, root, "", "@stdlib/", true, false, ancestors, None)
+    }
+    let files = Vec[HfcFile].new()
+    defer files.destroy()
+    try hfc_walk(inputs, root, root, "", "@stdlib/", true, false, ancestors, Some(files))
+    let bundle = hfc_frozen_std(inputs, fs, root, files) catch error {
+        hfc_debug(error)
+        ""
+    }
+    if bundle != "" {
+        inputs.dependencies.push(HfcFile { id: "@stdlib", path: "", digest: bundle })
+    } else {
+        for file in files {
+            inputs.dependencies.push(HfcFile { id: file.id, path: file.path, digest: try hfc_file_digest(file.path) })
+        }
+    }
+    return Ok(void)
+}
+
+fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, services: HostFrontendServices,
+                   project: i64) -> Result[String, String] {
     let ancestors = HashSet[String].with_capacity(8)
     defer ancestors.destroy()
-    try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors)
+    try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors, None)
     if inputs.files.len() == 0 { return Err("frontend project has no source files") }
     inputs.files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
     let std_root = hfc_canonical(services.std_root())
-    if std_root != "" { try hfc_walk(inputs, std_root, std_root, "", "@stdlib/", true, false, ancestors) }
+    if std_root != "" { try hfc_read_std(inputs, fs, std_root, ancestors) }
 
     let roots = Vec[String].new()
     defer roots.destroy()
@@ -413,7 +472,7 @@ fn hfc_inputs_read(inputs: HfcInputs, root: String, services: HostFrontendServic
     for x_root in roots {
         let prefix = if contributing == 0 { "@x/" } else { "@x-" + build_i64_text(contributing) + "/" }
         let before = inputs.dependencies.len()
-        try hfc_walk(inputs, x_root, x_root, "", prefix, true, false, ancestors)
+        try hfc_walk(inputs, x_root, x_root, "", prefix, true, false, ancestors, None)
         if inputs.dependencies.len() != before { contributing += 1 }
     }
     let overlays = services.overlays(project)
@@ -527,6 +586,7 @@ fn hfc_destroy_session(session: HfcSession) {
     dependencies.destroy()
     ids.destroy()
     paths.destroy()
+    inputs.snapshot.destroy()
     if let Some(entry) = base { hfc_destroy_entry(entry) }
     hfc_destroy_packages(pending)
     loaded.destroy()
@@ -775,6 +835,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let inputs = HfcInputs {
         files: Vec[HfcFile].new(), dependencies: Vec[HfcFile].new(),
         ids: HashMap[String, String].new(), paths: HashMap[String, String].new(),
+        snapshot: HcaInputSnapshot.create(hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") })),
     }
     let mut session = HfcSession {
         project: project, services: services, fs: fs, local: services.project_cache_dir(project),
@@ -788,7 +849,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let mut success = false
     defer { if !success { hfc_destroy_session(session) } }
     session.compiler = try hfc_cached_compiler_digest()
-    session.options = options_key + "\ndeps=" + (try hfc_inputs_read(inputs, root, services, project))
+    session.options = options_key + "\ndeps=" + (try hfc_inputs_read(inputs, fs, root, services, project))
     session.key = hfc_entry_key(session.compiler, session.options, inputs.files)
     session.state_key = host_frontend_digest(session.compiler + "\n" + session.options)
 
