@@ -7,6 +7,7 @@ import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_back
 import host_project_build
 import host_obs_cli
 import host_driver_tools
+import host_test_runner
 
 import host_platform_services
 
@@ -1200,6 +1201,24 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
             opts.wasm_split_plan, opts.target, flag(opts.apply_plan), flag(opts.dry_run)) }
         if status != 0 { return if status < 0 { 0 } else { status } }
     }
+    if str_eq(command, "test") && count > 1 && host_test_host_enabled() {
+        let batch_paths = host_test_batch_inputs(project, count)
+        let batch_sources = host_test_batch_sources(project, count)
+        let plan = host_test_batch_plan(batch_paths, batch_sources)
+        if plan.eligible {
+            let decision = host_test_batch_probe(count)
+            let batched = if decision.use_batch {
+                host_test_execute_aggregate(opts, project, count, plan, batch_paths, batch_sources)
+            } else { -1 }
+            if batched >= 0 {
+                batch_paths.destroy()
+                batch_sources.destroy()
+                return batched
+            }
+        }
+        batch_paths.destroy()
+        batch_sources.destroy()
+    }
     let mut result = with (STAGE1_WASM_SPLIT: codegen_project) {
         build_engine_execute_project(count, opts.analysis_path != "",
             |index: i64| { return compile_target(command, opts, project, index, timings) }, stage1_stderr)
@@ -1218,6 +1237,65 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
     }
     unsafe { host_frontend_end() }
     return result
+}
+
+fn host_test_batch_inputs(project: i64, count: i64) -> Vec[String] {
+    let paths = Vec[String].new()
+    let mut index = 0
+    while index < count {
+        let path = host_project_input(project, index)
+        if str_eq(path, "") { return paths }
+        paths.push(path)
+        index += 1
+    }
+    return paths
+}
+
+fn host_test_batch_sources(project: i64, count: i64) -> Vec[String] {
+    let sources = Vec[String].new()
+    let mut index = 0
+    while index < count {
+        let path = host_project_input(project, index)
+        let source = unsafe { keel_read_file(path) }
+        if str_eq(source, "") { return sources }
+        sources.push(source)
+        index += 1
+    }
+    return sources
+}
+
+// Return a status only after the aggregate image ran to completion. Negative
+// values mean the aggregate path was unavailable, so the caller keeps the
+// existing per-input execution and reporting path.
+fn host_test_execute_aggregate(opts: CliOptions, project: i64, count: i64, plan: TestBatchPlan,
+    paths: Vec[String], sources: Vec[String]) -> i64 {
+    let staged = host_test_stage_batch(host_project_cache_dir(project), paths, plan, sources) catch {
+        return -1
+    }
+    let executable = unsafe { keel_rt_host_executable() }
+    if str_eq(executable, "") { return -1 }
+    let mut child = Cmd.new(executable) catch { return -1 }
+    child = child.arg("test")
+    child = child.arg(staged.aggregate_path)
+    if opts.global_cache_dir != "" {
+        child = child.arg("--global-cache-dir")
+        child = child.arg(opts.global_cache_dir)
+    }
+    if opts.test_sim { child = child.arg("--sim") }
+    if opts.test_shrink { child = child.arg("--shrink") }
+    if opts.test_seed != "" { child = child.arg("--seed=" + opts.test_seed) }
+    if opts.track_alloc != "" { child = child.arg("--track-alloc=" + opts.track_alloc) }
+    if opts.sanitize_quarantine { child = child.arg("--sanitize=mem,quarantine") }
+    else if opts.sanitize_mem { child = child.arg("--sanitize=mem") }
+    let result = child.output() catch { return -1 }
+    defer result.destroy()
+    if result.timed_out || result.signaled { return -1 }
+    let error = result.stderr_str() catch { "" }
+    if result.exit_code != 0 { return -1 }
+    let output = result.stdout_str() catch { return -1 }
+    if error != "" && !stage1_stderr(error) { return 2 }
+    if output != "" && !stage1_stdout(output) { return 2 }
+    return 0
 }
 
 fn stage1_version() -> String { return "0.2.0" }

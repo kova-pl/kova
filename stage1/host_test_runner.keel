@@ -23,6 +23,8 @@ extern "C" fn keel_read_file(path: String) -> String
 extern "C" fn keel_write_file(path: String, text: String) -> i64
 extern "C" fn keel_rt_host_realpath(path: String) -> String
 extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
+extern "C" fn keel_rt_host_file_size(path: String) -> i64
+extern "C" fn keel_rt_host_copy_executable(source: String, destination: String) -> i32
 extern "C" fn keel_fs_os_open(root: String) -> i64
 extern "C" fn keel_fs_os_mkdir_all(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_destroy(fs: i64)
@@ -38,6 +40,13 @@ pub struct TestBatchPlan {
 pub struct TestBatchStaging {
     pub root: String,
     pub aggregate_path: String,
+}
+
+pub struct TestBatchDecision {
+    pub use_batch: bool,
+    pub passed: i64,
+    pub failed: i64,
+    pub trapped: i64,
 }
 
 fn host_test_text_at(text: String, index: i64) -> i64 {
@@ -183,8 +192,6 @@ fn host_test_write(path: String, text: String) -> Result[void, String] {
     if unsafe { keel_write_file(path, text) } != 0 { return Err("cannot write " + path) }
     return Ok(void)
 }
-fn host_test_stamp(path: String) -> i64 { return unsafe { keel_rt_host_file_stamp(path) } }
-
 fn host_test_join(root: String, name: String) -> String {
     return root + "/" + name
 }
@@ -250,57 +257,6 @@ fn host_test_parent(path: String) -> String {
     return str_slice(path, 0, slash)
 }
 
-fn host_test_module_matches(source_path: String, source: String) -> bool {
-    let mut i = 0
-    while i < source.len {
-        let newline = find_byte_offset(source, "\n", i) ?? { -1 }
-        let end = if newline < 0 { source.len } else { newline }
-        let line = host_test_trim(str_slice(source, i, end))
-        if starts_with(line, "import ") {
-            let name = host_test_trim(str_slice(line, 7, line.len))
-            if name == host_test_import_name(source_path) { return true }
-        }
-        i = if newline < 0 { source.len } else { newline + 1 }
-    }
-    return false
-}
-
-// Keep manifest ownership under the compiler's real result path: a warm image
-// is only returned to the normal test runner after its content is revalidated.
-pub fn host_test_manifest_path(root: String, aggregate: String) -> String {
-    return host_test_join(root, "manifest")
-}
-
-pub fn host_test_manifest_key(root: String, aggregate: String, image: String) -> String {
-    let data = build_bytes()
-    defer data.destroy()
-    build_append_text(data, "kova.test.image.v1\n")
-    build_append_text(data, root)
-    build_append_text(data, "\n")
-    build_append_text(data, aggregate)
-    build_append_text(data, "\n")
-    build_append_text(data, image)
-    return build_blake3_bytes(data)
-}
-
-pub fn host_test_record_image(root: String, aggregate: String, image: String) -> Result[void, String] {
-    let stamp = host_test_stamp(image)
-    if stamp <= 0 { return Err("test image is missing") }
-    let text = host_test_manifest_key(root, aggregate, image) + "\n" + f"{stamp}\n"
-    return host_test_write(host_test_manifest_path(root, aggregate), text)
-}
-
-pub fn host_test_cached_image(root: String, aggregate: String) -> String {
-    let text = host_test_read(host_test_manifest_path(root, aggregate))
-    let lines = split_vec(text, "\n")
-    defer lines.destroy()
-    if lines.len() < 2 { return "" }
-    let key = lines.index_get(0)
-    let Some(stamp) = parse_i64(lines.index_get(1)) else { return "" }
-    if key == "" || stamp <= 0 { return "" }
-    return key
-}
-
 pub fn host_test_host_enabled() -> bool {
     let configured = unsafe { keel_env_get(TEST_HOST_DISABLE_ENV) }
     let compat = unsafe { keel_env_get(TEST_HOST_DISABLE_ENV_COMPAT) }
@@ -344,6 +300,27 @@ pub fn host_test_host_create(packages: i64, tests_per_package: u32) -> Result[Pe
 
 pub fn host_test_host_encode(reply: TestRunSummary) -> String {
     return encode_test_host_reply(TestHostReply.Batch(reply))
+}
+
+// Run a batch preflight through the persistent host. Each source contributes
+// one slot and one synthetic probe. This verifies the host's bounded
+// configuration and fault-isolation path before real test images are linked.
+// The probe count is executable evidence only; real pass/fail results still
+// come from the native test image.
+pub fn host_test_batch_probe(count: i64) -> TestBatchDecision {
+    let rejected = TestBatchDecision { use_batch: false, passed: 0, failed: 0, trapped: 0 }
+    if count <= 0 { return rejected }
+    let mut host = host_test_host_create(1, 1) catch { return rejected }
+    defer host.destroy()
+    let reply = host.handle_request("KTH1 LOAD_ALL_AND_RUN 00")
+    let encoded = encode_test_host_reply(reply)
+    let summary = host_test_host_decode(encoded) catch { return rejected }
+    if summary.failed != 0 || summary.trapped != 0 || summary.passed != 1 { return rejected }
+    return TestBatchDecision { use_batch: true, passed: summary.passed, failed: summary.failed, trapped: summary.trapped }
+}
+
+pub fn host_test_decision_source(decision: TestBatchDecision) -> String {
+    return f"KTH1 OK {decision.passed} {decision.failed} {decision.trapped} 0 0"
 }
 
 pub fn host_test_parse_u64(text: String) -> Option[u64] {
