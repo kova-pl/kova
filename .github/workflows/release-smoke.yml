@@ -7,6 +7,10 @@ name: Release smoke
     paths:
       - scripts/install.sh
       - scripts/install.ps1
+      - scripts/package_release.sh
+      - scripts/package_release.ps1
+      - scripts/build_sysroot_stubs.py
+      - scripts/smoke_baremetal_sdk.sh
       - tests/test_install_scripts.py
       - .github/workflows/release-smoke.yml
   workflow_dispatch:
@@ -23,6 +27,10 @@ name: Release smoke
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   install:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -35,14 +43,14 @@ jobs:
         include:
           - platform: linux-x86_64
             runner: ubuntu-24.04
-          - platform: linux-arm64
+          - platform: linux-aarch64
             runner: ubuntu-24.04-arm
           - platform: macos-arm64
             runner: macos-15
           - platform: windows-x86_64
             runner: windows-2022
     env:
-      KOVA_REPO: ${{ inputs.repository || vars.KOVA_DIST_REPO || vars.KEEL_DIST_REPO || github.repository }}
+      KOVA_REPO: ${{ inputs.repository || vars.KOVA_DIST_REPO || github.repository }}
       KOVA_VERSION: ${{ inputs.version }}
     steps:
       - uses: actions/checkout@v6
@@ -60,9 +68,10 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && runner.os != 'Windows'
         shell: bash
         run: |
-          work=$(mktemp -d "$RUNNER_TEMP/keel-release-smoke.XXXXXXXX")
+          work=$(mktemp -d "$RUNNER_TEMP/kova-release-smoke.XXXXXXXX")
           sh scripts/install.sh --prefix "$work/install"
-          compiler="$work/install/bin/keelc"
+          compiler="$work/install/bin/kova"
+          test ! -e "$work/install/bin/keelc"
           cd "$work"
           "$compiler" --version
           "$compiler" init smoke
@@ -74,12 +83,31 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          $work = Join-Path $env:RUNNER_TEMP ("keel-release-smoke-" + [guid]::NewGuid().ToString('N'))
+          $work = Join-Path $env:RUNNER_TEMP ("kova-release-smoke-" + [guid]::NewGuid().ToString('N'))
           $prefix = Join-Path $work 'install'
           & ./scripts/install.ps1 -Prefix $prefix
-          $compiler = Join-Path $prefix 'bin/keelc.exe'
+          $compiler = Join-Path $prefix 'bin/kova.exe'
+          if (Test-Path -LiteralPath (Join-Path $prefix 'bin/keelc.exe')) {
+            throw 'Legacy keelc.exe must not be installed.'
+          }
           Set-Location -LiteralPath $work
           & $compiler --version
           & $compiler init smoke
           & $compiler fetch smoke --offline
           & $compiler check smoke
+
+  baremetal:
+    name: Debian 12 and Alpine SDK smoke
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      KOVA_REPO: ${{ inputs.repository || vars.KOVA_DIST_REPO || github.repository }}
+      KOVA_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build and run with the published SDK
+        run: bash scripts/smoke_baremetal_sdk.sh

@@ -4852,14 +4852,62 @@ pub fn lil_find_wasm_archive(roots: LilRoots, name: String) -> String {
     return ""
 }
 
+pub fn lil_bundled_sysroot(roots: LilRoots, subdir: String) -> String {
+    let env_root = unsafe { keel_env_get("KOVA_SYSROOT_DIR") }
+    if env_root != "" {
+        let direct = path_join(env_root, subdir)
+        if lil_dir_exists(direct) { return direct }
+        if lil_dir_exists(env_root) { return env_root }
+    }
+    let exe = lil_executable_dir(roots)
+    if exe != "" {
+        let sdk_sysroot = path_join(path_join(path_dirname(exe), "lib"), path_join("sysroot", subdir))
+        if lil_dir_exists(sdk_sysroot) { return sdk_sysroot }
+        let sibling_sysroot = path_join(path_join(exe, "sysroot"), subdir)
+        if lil_dir_exists(sibling_sysroot) { return sibling_sysroot }
+    }
+    if roots.runtime != "" {
+        let build_sysroot = path_join(path_join(path_dirname(lil_normal_path(roots.runtime)), "sysroot"), subdir)
+        if lil_dir_exists(build_sysroot) { return build_sysroot }
+    }
+    return ""
+}
+
+fn lil_has_dynamic_ffi_inputs(libraries: String) -> bool {
+    let lines = split_vec(libraries, "\n")
+    defer lines.destroy()
+    for line in lines {
+        if contains(line, ".so") || str_starts_with(line, "-l") || contains(line, "--dynamic-linker") {
+            return true
+        }
+    }
+    return false
+}
+
+fn lil_resolve_linux_static_sysroot(options: LilBackendOptions, target: LilTarget, roots: LilRoots, shared: bool) -> String {
+    let mode = (context.get(LIL_LIBC_MODE) ?? "")
+    if shared || mode == "gnu" || mode == "system" { return "" }
+    let explicit_env = unsafe { keel_env_get("KOVA_STATIC_TOOLCHAIN_SYSROOT") }
+    if explicit_env != "" && lil_file_exists(path_join(explicit_env, "libc.a")) { return explicit_env }
+    if mode != "musl" && lil_has_dynamic_ffi_inputs(options.libraries) { return "" }
+    let subdir = "linux-" + lil_linux_arch(target) + "-musl"
+    let bundled = lil_bundled_sysroot(roots, subdir)
+    if bundled != "" && lil_file_exists(path_join(bundled, "libc.a")) { return bundled }
+    return ""
+}
+
 fn lil_sdk_root(roots: LilRoots) -> String {
-    if lil_dir_exists(roots.sdk) { return roots.sdk }
-    let env = unsafe { keel_env_get("SDKROOT") }
-    if lil_dir_exists(env) { return env }
-    let clt = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
-    if lil_dir_exists(clt) { return clt }
-    let xcode = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
-    if lil_dir_exists(xcode) { return xcode }
+    if unsafe { keel_env_get("KOVA_FORCE_BUNDLED_SYSROOT") } != "1" {
+        if lil_dir_exists(roots.sdk) { return roots.sdk }
+        let env = unsafe { keel_env_get("SDKROOT") }
+        if lil_dir_exists(env) { return env }
+        let clt = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+        if lil_dir_exists(clt) { return clt }
+        let xcode = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+        if lil_dir_exists(xcode) { return xcode }
+    }
+    let bundled = lil_bundled_sysroot(roots, "macos-aarch64")
+    if bundled != "" { return bundled }
     return ""
 }
 
@@ -4902,6 +4950,8 @@ pub struct LilHooks {
     pub inspect: Option[fn(LkpModule, LilInspectOptions) -> Result[LilInspectOutput, String]] = None,
     pub release_sidecar: Option[fn(String) -> Result[void, String]] = None,
 }
+
+pub const LIL_LIBC_MODE: Key[String] = Key[String] {}
 
 pub struct LilBackendOptions {
     pub target: String = "",
@@ -5279,7 +5329,7 @@ fn lil_append_inputs(args: Vec[String], libraries: String, format: String) {
     }
 }
 
-fn lil_linux_arch(target: LilTarget) -> String {
+pub fn lil_linux_arch(target: LilTarget) -> String {
     return if str_starts_with(target.triple, "aarch64") { "aarch64" } else { "x86_64" }
 }
 
@@ -5402,42 +5452,74 @@ fn lil_append_windows_libraries(args: Vec[String]) {
 fn lil_append_windows_link_flags(args: Vec[String]) {
     args.push("/OPT:REF")
     args.push("/Brepro")
-    let search = split_vec(unsafe { keel_env_get("LIB") }, ";")
-    defer search.destroy()
-    for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
+    if unsafe { keel_env_get("KOVA_FORCE_BUNDLED_SYSROOT") } != "1" {
+        let search = split_vec(unsafe { keel_env_get("LIB") }, ";")
+        defer search.destroy()
+        for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
+    }
 }
 
-fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
+pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
                      roots: LilRoots, shared: bool, output: String) -> Result[void, String] {
     let format = unsafe { keel_rt_host_os() }
     let compact = !shared && options.opt_level > 0 && !options.release_symbols &&
                   unsafe { keel_env_get("KEEL_CRASH_OUT") } == "" &&
                   unsafe { keel_env_get("KEEL_BENCH_BUILD") } != "1"
     let libs = try lil_find_native_runtime_libs(roots, compact)
+    let static_sysroot = if format == "linux" && !shared {
+        lil_resolve_linux_static_sysroot(options, target, roots, shared)
+    } else { "" }
+    if format == "linux" && !shared && (context.get(LIL_LIBC_MODE) ?? "") == "musl" && static_sysroot == "" {
+        return Err("musl link requested but no musl sysroot was found")
+    }
     if format == "macos" || format == "darwin" {
         let sdk = lil_sdk_root(roots)
         if sdk != "" { args.push("-syslibroot"); args.push(sdk) }
         args.push("-dead_strip")
         if options.macho_hotpatch { args.push("-no_deduplicate") }
+        if options.self_link && !shared { args.push("-stack_size"); args.push("0x800000") }
         if shared { args.push("-install_name"); args.push("@rpath/" + path_basename(output)) }
     } else if format == "windows" {
         if !shared { args.push("/subsystem:console") }
         // Leave room for the nested parser frames in unoptimized self-links.
         if options.self_link && !shared { args.push("/STACK:16777216") }
         lil_append_windows_link_flags(args)
+        if options.opt_level > 0 { args.push("/OPT:ICF") }
+        let bundled_win = lil_bundled_sysroot(roots, "windows-x86_64")
+        if bundled_win != "" { args.push("/libpath:" + bundled_win) }
     } else if format == "linux" {
-        if !shared {
-            args.push("-pie")
+        if static_sysroot != "" {
+            let rcrt = path_join(static_sysroot, "rcrt1.o")
+            let static_pie = !options.self_link && lil_file_exists(rcrt)
+            if static_pie {
+                args.push("-static")
+                args.push("-pie")
+            } else {
+                args.push("-Bstatic")
+            }
+            args.push("--no-dynamic-linker")
             args.push("--eh-frame-hdr")
-            args.push("-dynamic-linker")
-            args.push(lil_linux_loader(target))
-            let crt = lil_linux_library(target, roots, "Scrt1.o")
-            if crt != "" { args.push(crt) }
+            args.push("--gc-sections")
+            args.push("-z")
+            args.push("stack-size=8388608")
+            if options.release_symbols { args.push("--build-id=sha1") }
+            let start_crt = if static_pie { rcrt } else { path_join(static_sysroot, "crt1.o") }
+            args.push(start_crt)
+            args.push(path_join(static_sysroot, "crti.o"))
+        } else {
+            if !shared {
+                args.push("-pie")
+                args.push("--eh-frame-hdr")
+                args.push("-dynamic-linker")
+                args.push(lil_linux_loader(target))
+                let crt = lil_linux_library(target, roots, "Scrt1.o")
+                if crt != "" { args.push(crt) }
+            }
+            args.push("--gc-sections")
+            if options.release_symbols { args.push("--build-id=sha1") }
+            let crti = lil_linux_library(target, roots, "crti.o")
+            if crti != "" { args.push(crti) }
         }
-        args.push("--gc-sections")
-        if options.release_symbols { args.push("--build-id=sha1") }
-        let crti = lil_linux_library(target, roots, "crti.o")
-        if crti != "" { args.push(crti) }
     } else { return Err("unsupported native linker host " + format) }
     for object in objects { args.push(object) }
     if compact { args.push(libs.compact) }
@@ -5453,8 +5535,18 @@ fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBacken
     else if format == "windows" {
         lil_append_windows_libraries(args)
     } else {
-        if shared { args.push("-lpthread") }
-        lil_append_linux_libraries(args, target, roots)
+        if static_sysroot != "" {
+            args.push("-L" + static_sysroot)
+            let unwind = path_join(static_sysroot, "libunwind.a")
+            if lil_file_exists(unwind) { args.push(unwind) }
+            args.push("-lc")
+            let builtins = path_join(static_sysroot, "libcompiler_rt.a")
+            if lil_file_exists(builtins) { args.push(builtins) }
+            args.push(path_join(static_sysroot, "crtn.o"))
+        } else {
+            if shared { args.push("-lpthread") }
+            lil_append_linux_libraries(args, target, roots)
+        }
     }
     return Ok(void)
 }

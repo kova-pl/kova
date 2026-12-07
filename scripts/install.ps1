@@ -1,10 +1,9 @@
 <#
 .SYNOPSIS
-Installs the Windows x64 Keel release.
+Installs the Windows x64 Kova SDK release.
 .DESCRIPTION
-Use -Version with vX.Y.Z, vX.Y.Z-preview.N, or rolling. The default is v0.2.0.
+Use -Version with vX.Y.Z, vX.Y.Z-preview.N, or rolling. The default is v0.4.3.
 KOVA_VERSION, KOVA_REPO, KOVA_PREFIX and KOVA_ASSET_DIR set defaults.
-The corresponding KEEL_* variables are fallbacks.
 Set KOVA_REPO to the public distribution repository (owner/repo).
 For local rolling installs, supply preview/index.json and a directory per release tag.
 For an exact tag, the asset directory may also contain the release files directly.
@@ -24,18 +23,18 @@ param(
 $ErrorActionPreference = 'Stop'
 
 function Get-InstallDefault([string]$Name, [string]$Default) {
-    foreach ($namespace in @('KOVA', 'KEEL')) {
-        $value = [Environment]::GetEnvironmentVariable("${namespace}_$Name")
-        if ($value) { return $value }
-    }
+    $value = [Environment]::GetEnvironmentVariable("KOVA_$Name")
+    if ($value) { return $value }
     return $Default
 }
 
-if (-not $Version) { $Version = Get-InstallDefault 'VERSION' 'v0.2.0' }
+if (-not $Version) { $Version = Get-InstallDefault 'VERSION' 'v0.4.3' }
 if (-not $Prefix) { $Prefix = Get-InstallDefault 'PREFIX' (Join-Path $HOME '.local') }
-if (-not $AssetDir) { $AssetDir = Get-InstallDefault 'ASSET_DIR' }
-$defaultRepo = 'kova-pl/kova'
-$repo = Get-InstallDefault 'REPO' $defaultRepo
+if (-not $AssetDir) {
+    $defaultAssetDir = Get-InstallDefault 'ASSET_DIR'
+    if ($defaultAssetDir) { $AssetDir = $defaultAssetDir }
+}
+$repo = Get-InstallDefault 'REPO' 'kova-pl/kova'
 $component = '(0|[1-9][0-9]*)'
 $tagPattern = "v$component\.$component\.$component"
 $previewPattern = "\A$tagPattern-preview\.[1-9][0-9]*\z"
@@ -148,7 +147,7 @@ function Install-SharedTree($Staged, [string]$Destination, [string]$Backup) {
 }
 
 $platform = 'windows-x86_64'
-$work = Join-Path ([System.IO.Path]::GetTempPath()) ("keel-install-" + [guid]::NewGuid().ToString('N'))
+$work = Join-Path ([System.IO.Path]::GetTempPath()) ("kova-install-" + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $work | Out-Null
 $committed = $false
 try {
@@ -179,7 +178,7 @@ try {
         $Version = $index.latest
     }
 
-    $name = "keel-$Version-$platform"
+    $name = "kova-$Version-$platform"
     $archiveName = "$name.zip"
     $base = "https://github.com/$repo/releases/download/$Version"
     if ($AssetDir) {
@@ -190,32 +189,22 @@ try {
     }
 
     $channel = if ($Version -cmatch $previewPattern) { 'preview' } else { 'stable' }
-    $manifestDigest = $null
-    # Local assets and current remote releases must provide a manifest. Only the
-    # source repository's pre-manifest stable tags may use checksum-only installs.
-    $manifestRequired = $true
-    if (-not $AssetDir -and -not $rolling -and $repo -ieq $defaultRepo -and
-        @('v0.1.0', 'v0.2.0') -ccontains $Version) {
-        $manifestRequired = $false
+    Receive-Asset 'manifest.json'
+    $manifest = Read-ReleaseJson (Join-Path $work 'manifest.json')
+    if ($manifest.version -isnot [string] -or $manifest.version -cne $Version -or
+        $manifest.channel -isnot [string] -or $manifest.channel -cne $channel -or
+        $manifest.source_commit -isnot [string] -or $manifest.source_commit -cnotmatch '\A[0-9a-f]{40}\z' -or
+        $manifest.published_at -isnot [string] -or
+        $manifest.published_at -cnotmatch '\A[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z\z' -or
+        $manifest.artifacts -isnot [pscustomobject]) {
+        throw "Invalid manifest.json for $channel release $Version."
     }
-    if ($manifestRequired) {
-        Receive-Asset 'manifest.json'
-        $manifest = Read-ReleaseJson (Join-Path $work 'manifest.json')
-        if ($manifest.version -isnot [string] -or $manifest.version -cne $Version -or
-            $manifest.channel -isnot [string] -or $manifest.channel -cne $channel -or
-            $manifest.source_commit -isnot [string] -or $manifest.source_commit -cnotmatch '\A[0-9a-f]{40}\z' -or
-            $manifest.published_at -isnot [string] -or
-            $manifest.published_at -cnotmatch '\A[0-9]{4}(-[0-9]{2}){2}T[0-9]{2}(:[0-9]{2}){2}Z\z' -or
-            $manifest.artifacts -isnot [pscustomobject]) {
-            throw "Invalid manifest.json for $channel release $Version."
-        }
-        $artifact = $manifest.artifacts.$platform
-        if ($artifact.filename -isnot [string] -or $artifact.filename -cne $archiveName -or
-            $artifact.sha256 -isnot [string] -or $artifact.sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
-            throw "Invalid manifest artifact entry for $platform."
-        }
-        $manifestDigest = $artifact.sha256
+    $artifact = $manifest.artifacts.$platform
+    if ($artifact.filename -isnot [string] -or $artifact.filename -cne $archiveName -or
+        $artifact.sha256 -isnot [string] -or $artifact.sha256 -cnotmatch '\A[0-9a-f]{64}\z') {
+        throw "Invalid manifest artifact entry for $platform."
     }
+    $manifestDigest = $artifact.sha256
 
     Receive-Asset 'SHA256SUMS.txt'
     $records = [System.Collections.Generic.Dictionary[string, string]]::new([StringComparer]::Ordinal)
@@ -227,7 +216,7 @@ try {
     }
     $expected = $records[$archiveName]
     if (-not $expected) { throw "Missing checksum for $archiveName." }
-    if ($manifestDigest -and $expected -cne $manifestDigest) {
+    if ($expected -cne $manifestDigest) {
         throw "manifest.json and SHA256SUMS.txt disagree for $archiveName."
     }
 
@@ -242,10 +231,16 @@ try {
     $unpacked = Join-Path $work 'unpacked'
     Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
     $package = Join-Path $unpacked $name
-    foreach ($required in @('bin/keelc.exe', 'lib/libkeel_rt.a')) {
+    foreach ($required in @('bin/kova.exe', 'lib/libkeel_rt.a')) {
         $entry = Get-Item -LiteralPath (Join-Path $package $required) -Force -ErrorAction SilentlyContinue
         if (-not $entry -or $entry.PSIsContainer -or $entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Archive is missing $required."
+        }
+    }
+    $binDir = Join-Path $package 'bin'
+    foreach ($legacy in Get-ChildItem -LiteralPath $binDir -Force -ErrorAction SilentlyContinue) {
+        if ($legacy.Name -match '^(?:keelc|keel-obsd)') {
+            throw "Archive contains legacy compatibility binary $($legacy.Name)."
         }
     }
     if (-not (Test-Path -LiteralPath (Join-Path $package 'std') -PathType Container)) {
@@ -254,12 +249,12 @@ try {
 
     $Prefix = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Prefix)
     [IO.Directory]::CreateDirectory($Prefix) | Out-Null
-    $lock = Join-Path $Prefix '.keel-install.lock'
+    $lock = Join-Path $Prefix '.kova-install.lock'
     New-Item -ItemType Directory -Path $lock | Out-Null
     $attempted = [System.Collections.Generic.Stack[hashtable]]::new()
     $transaction = $null
     try {
-        $transaction = Join-Path $Prefix ('.keel-install.' + [guid]::NewGuid().ToString('N'))
+        $transaction = Join-Path $Prefix ('.kova-install.' + [guid]::NewGuid().ToString('N'))
         New-Item -ItemType Directory -Path $transaction | Out-Null
         $new = Join-Path $transaction 'new'
         $old = Join-Path $transaction 'old'
@@ -335,7 +330,7 @@ try {
     }
 
     $bin = (Resolve-Path -LiteralPath (Join-Path $Prefix 'bin')).ProviderPath
-    Write-Host "Installed keelc $($Version.TrimStart('v')) into $(Join-Path $bin 'keelc.exe')"
+    Write-Host "Installed kova $($Version.TrimStart('v')) into $(Join-Path $bin 'kova.exe')"
     if (($env:PATH -split [System.IO.Path]::PathSeparator) -notcontains $bin) {
         $escapedBin = $bin.Replace("'", "''")
         Write-Host "Add the compiler to PATH in this session with `$env:PATH = '$escapedBin' + [IO.Path]::PathSeparator + `$env:PATH"

@@ -3,18 +3,14 @@ set -euo pipefail
 
 # Release interface used by release.yml and setup-kova:
 #   [build_dir] [version] [target], with an optional leading v or release/
-#   (default 0.2.0). The target defaults to KOVA_TARGET, KEEL_TARGET, then the
-#   native host. kova-v<version>-<target>.tar.gz|zip contains one top-level
-#   directory with bin/kova, its bin/keelc compatibility alias, runtime
-#   archives and bundled std/include trees. The archive root contains
-#   kova/kova.exe and the libraries it needs. Set KEEL_STD_DIR to the versioned
-#   tree's std/ when building through this entry point. A keel-v* archive
-#   with the legacy directory name is also produced for scripts/install.*.
-#   Targets are macos-arm64, linux-x86_64, linux-aarch64 and windows-x86_64;
-#   linux-arm64 is accepted as a transition alias.
+#   (default 0.4.3). The target defaults to KOVA_TARGET, then the native host.
+#   kova-v<version>-<target>.tar.gz|zip contains one top-level directory with
+#   bin/kova, optional bin/kova-obsd, runtime archives and bundled std/include
+#   trees. Targets are macos-arm64, linux-x86_64, linux-aarch64 and
+#   windows-x86_64; linux-arm64 is normalized to linux-aarch64.
 #   SHA256SUMS.txt uses sha256sum/shasum text records: digest, two spaces,
-#   archive basename, newline, sorted by basename. KOVA_DIST_DIR takes
-#   precedence over the historical KOVAR_DIST_DIR and KEEL_DIST_DIR names.
+#   archive basename, newline, sorted by basename. KOVA_DIST_DIR sets the
+#   destination directory (default <repo>/dist).
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 os=$(uname -s)
@@ -35,7 +31,7 @@ case "$os-$arch" in
     windows-x86_64) host_target=windows-x86_64 ;;
     *) host_target=$os-$arch ;;
 esac
-target=${3:-${KOVA_TARGET:-${KEEL_TARGET:-$host_target}}}
+target=${3:-${KOVA_TARGET:-$host_target}}
 case "$target" in
     linux-x64) target=linux-x86_64 ;;
     linux-arm64) target=linux-aarch64 ;;
@@ -54,7 +50,7 @@ case "$target" in
     windows-x86_64) preset=windows-x64-release ;;
 esac
 build=$(cd -- "${1:-$root/build/$preset}" && pwd)
-version=${2:-0.2.0}
+version=${2:-0.4.3}
 version=${version#release/}
 version=${version#v}
 if [[ $# -gt 3 || ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?$ ]]; then
@@ -84,23 +80,14 @@ trap 'rm -rf -- "$work"' EXIT
 package="$work/$name"
 mkdir -p "$package/bin" "$package/lib"
 
-# KOV-836 renames the driver to kova. Keep packaging usable on both sides of
-# that cut-over, while publishing the final bin/kova entry point.
-compiler=
-for candidate in kova keelc kovar; do
-    if [[ -f "$build/$candidate$suffix" ]]; then
-        compiler="$build/$candidate$suffix"
-        break
-    fi
-done
-[[ -n "$compiler" ]] ||
-    { echo "No kova, keelc or kovar compiler found in $build" >&2; exit 1; }
+compiler="$build/kova$suffix"
+[[ -f "$compiler" ]] ||
+    { echo "No kova compiler found in $build" >&2; exit 1; }
 install -m 755 "$compiler" "$package/bin/kova$suffix"
-for companion in kova-obsd keel-obsd kovar-obsd; do
-    if [[ -f "$build/$companion$suffix" ]]; then
-        install -m 755 "$build/$companion$suffix" "$package/bin/$companion$suffix"
-    fi
-done
+if [[ -f "$build/kova-obsd$suffix" ]]; then
+    install -m 755 "$build/kova-obsd$suffix" "$package/bin/kova-obsd$suffix"
+fi
+
 for runtime_name in keel_rt keel_crypto_rt; do
     runtime="$build/lib$runtime_name.a"
     if [[ "$target" == windows-x86_64 && ! -f "$runtime" ]]; then runtime="$build/$runtime_name.lib"; fi
@@ -113,95 +100,89 @@ for runtime_glob in "$build"/libkeel_rt_{compact,obs_stub}.a "$build"/libkeel_rt
         install -m 644 "$runtime_glob" "$package/lib/${runtime_glob##*/}"
     fi
 done
+if [[ -d "$build/sysroot" ]]; then
+    cp -R "$build/sysroot" "$package/lib/sysroot"
+elif [[ "${KOVA_SKIP_SYSROOT_STUBS:-0}" != "1" ]] && { [[ "$target" == macos-arm64 ]] || [[ -n "${KOVA_MUSL_SYSROOT:-}" ]] || [[ -d "/usr/lib/${arch}-linux-musl" ]]; }; then
+    python3 "$root/scripts/build_sysroot_stubs.py" --output-dir "$package/lib/sysroot" --target "$target"
+fi
 cp -R "$root/std" "$root/x" "$root/include" "$package/"
 for asset in README.md LICENSE LICENSE-APACHE LICENSE-MIT; do
     [[ -f "$root/$asset" ]] && cp "$root/$asset" "$package/"
 done
 
-# A shared LLVM/LLD build must carry its non-system Mach-O dependencies.
-bundle_macho() {
-    local original=$1 target=$2 relative=$3
-    local dep candidate leaf bundled id rpath
-    local has_dependencies=false
-    id=$(otool -D "$original" | sed -n '2p')
-    while IFS= read -r dep; do
-        [[ "$dep" != "$id" ]] || continue
-        case "$dep" in
-            /usr/lib/*|/System/Library/*) continue ;;
-            @rpath/*)
-                candidate="$(dirname -- "$original")/${dep#@rpath/}"
-                if [[ ! -f "$candidate" ]]; then
-                    while IFS= read -r rpath; do
-                        rpath=${rpath/@loader_path/$(dirname -- "$original")}
-                        rpath=${rpath/@executable_path/$build}
-                        candidate="$rpath/${dep#@rpath/}"
-                        [[ ! -f "$candidate" ]] || break
-                    done < <(otool -l "$original" | awk '/cmd LC_RPATH/ { getline; getline; print $2 }')
-                fi
-                ;;
-            @loader_path/*) candidate="$(dirname -- "$original")/${dep#@loader_path/}" ;;
-            @executable_path/*) candidate="$build/${dep#@executable_path/}" ;;
-            *) candidate=$dep ;;
-        esac
-        if [[ ! -f "$candidate" ]]; then
-            echo "Cannot bundle $dep required by $original" >&2
-            return 1
+# Split Debuginfo sidecar + binary stripping + strict SDK archive whitelist [KOV-1032]
+debug_name="${name}-debug"
+debug_dir="$work/$debug_name/bin"
+debug_archive=""
+if [[ "${KOVA_SPLIT_DEBUGINFO:-1}" == "1" ]]; then
+    mkdir -p "$debug_dir"
+    for staged_bin in "$package/bin/kova$suffix" "$package/bin/kova-obsd$suffix"; do
+        [[ -f "$staged_bin" ]] || continue
+        bin_base="$(basename -- "$staged_bin")"
+        magic_hex="$(python3 -c 'import sys; print(open(sys.argv[1], "rb").read(4).hex())' "$staged_bin")"
+        if [[ "$os" == macos && ( "$magic_hex" == "cffaedfe" || "$magic_hex" == "feedfacf" ) ]]; then
+            if otool -L "$staged_bin" | sed -n '2,$p' | awk '{print $1}' | grep -Ev '^(/usr/lib/|/System/Library/)'; then
+                echo "Forbidden non-system Mach-O dylib dependency in $staged_bin" >&2
+                exit 1
+            fi
+            if command -v dsymutil >/dev/null 2>&1; then
+                dsymutil "$staged_bin" -o "$debug_dir/${bin_base}.dSYM" 2>/dev/null || cp "$staged_bin" "$debug_dir/${bin_base}.debug"
+            fi
+            command -v strip >/dev/null 2>&1 && strip -S -x "$staged_bin" 2>/dev/null || true
+            command -v codesign >/dev/null 2>&1 && codesign --force --sign - "$staged_bin" 2>/dev/null || true
+        elif [[ "$os" == linux && "$magic_hex" == "7f454c46" ]]; then
+            objcopy_bin="$(command -v llvm-objcopy-23 || command -v llvm-objcopy-22 || command -v llvm-objcopy || command -v objcopy || true)"
+            strip_bin="$(command -v llvm-strip-23 || command -v llvm-strip-22 || command -v llvm-strip || command -v strip || true)"
+            if [[ -n "$objcopy_bin" ]]; then
+                "$objcopy_bin" --only-keep-debug "$staged_bin" "$debug_dir/${bin_base}.debug" 2>/dev/null || cp "$staged_bin" "$debug_dir/${bin_base}.debug"
+            fi
+            if [[ -n "$strip_bin" ]]; then
+                "$strip_bin" --strip-unneeded "$staged_bin" 2>/dev/null || true
+            fi
+            if [[ -n "$objcopy_bin" && -f "$debug_dir/${bin_base}.debug" ]]; then
+                "$objcopy_bin" --remove-section=.gnu_debuglink "$staged_bin" 2>/dev/null || true
+                (cd "$debug_dir" && "$objcopy_bin" --add-gnu-debuglink="${bin_base}.debug" "$staged_bin") 2>/dev/null || true
+            fi
         fi
-        leaf=${dep##*/}
-        has_dependencies=true
-        bundled="$package/lib/$leaf"
-        if [[ ! -f "$bundled" ]]; then
-            cp -L "$candidate" "$bundled"
-            chmod u+w "$bundled"
-            install_name_tool -id "@loader_path/$leaf" "$bundled"
-            bundle_macho "$candidate" "$bundled" '@loader_path'
+    done
+    if [[ -n "$(ls -A "$debug_dir" 2>/dev/null || true)" ]]; then
+        debug_archive="${debug_name}.${extension}"
+        if [[ "$extension" == zip ]]; then
+            (cd "$work" && zip -q -r "$debug_archive" "$debug_name")
+        else
+            COPYFILE_DISABLE=1 tar -czf "$work/$debug_archive" -C "$work" "$debug_name"
         fi
-        install_name_tool -change "$dep" "$relative/$leaf" "$target"
-    done < <(otool -L "$original" | sed -n '2,$s/^[[:space:]]*\(.*\) (compatibility version.*$/\1/p')
-    if [[ "$relative" == '@rpath' && "$has_dependencies" == true ]]; then
-        # Remove build-machine paths so both copies load the bundled libraries.
-        while IFS= read -r rpath; do
-            install_name_tool -delete_rpath "$rpath" "$target"
-        done < <(otool -l "$target" | awk '/cmd LC_RPATH/ { getline; getline; sub(/^ *path /, ""); sub(/ \(offset.*$/, ""); print }')
-        install_name_tool -add_rpath '@loader_path' -add_rpath '@loader_path/../lib' "$target"
-    fi
-    codesign --force --sign - "$target" 2>/dev/null
-}
-
-if [[ "$os" == macos ]]; then
-    bundle_macho "$package/bin/kova$suffix" "$package/bin/kova$suffix" '@rpath'
-    if [[ -f "$package/bin/kova-obsd" ]]; then
-        bundle_macho "$package/bin/kova-obsd" "$package/bin/kova-obsd" '@loader_path/../lib'
-    fi
-    if [[ -f "$package/bin/keel-obsd" ]]; then
-        bundle_macho "$package/bin/keel-obsd" "$package/bin/keel-obsd" '@loader_path/../lib'
-    fi
-    if [[ -f "$package/bin/kovar-obsd" ]]; then
-        bundle_macho "$package/bin/kovar-obsd" "$package/bin/kovar-obsd" '@loader_path/../lib'
     fi
 fi
-install -m 755 "$package/bin/kova$suffix" "$package/bin/keelc$suffix"
-install -m 755 "$package/bin/kova$suffix" "$package/bin/kova-stage1$suffix"
-install -m 755 "$package/bin/kova$suffix" "$package/bin/keelc-stage1$suffix"
 
-# Keep the root compiler byte-identical and put its libraries where the
-# driver and dynamic loader can resolve them after extracting the bundle.
-root_executable="kova$suffix"
-install -m 755 "$package/bin/kova$suffix" "$work/$root_executable"
-libraries=()
-for library in "$package"/lib/*; do
-    cp -p -- "$library" "$work/"
-    libraries+=("${library##*/}")
-done
-
+forbidden_member="$(find "$package" \( -name '*.dylib' -o -name '*.so' -o -name '*.so.*' -o -name '*.dll' -o -name '*.pdb' -o -name '*llvm_bridge*' -o -name '*.bc' -o -path '*/bootstrap/*' \) -print -quit)"
+if [[ -n "$forbidden_member" ]]; then
+    echo "Forbidden non-whitelist artifact in SDK package: $forbidden_member" >&2
+    exit 1
+fi
 archive="$name.$extension"
 if [[ "$extension" == zip ]]; then
-    (cd "$work" && zip -q -r "$archive" "$name" "$root_executable" "${libraries[@]}")
+    (cd "$work" && zip -q -r "$archive" "$name")
 else
     # macOS bsdtar writes AppleDouble ._ members for files carrying extended
     # attributes. Keep those metadata sidecars out of the public archive.
-    COPYFILE_DISABLE=1 tar -czf "$work/$archive" -C "$work" "$name" "$root_executable" "${libraries[@]}"
+    COPYFILE_DISABLE=1 tar -czf "$work/$archive" -C "$work" "$name"
 fi
+python3 - "$work/$archive" "$package" "${KOVA_MAX_ARCHIVE_MIB:-65}" <<'PY'
+from pathlib import Path
+import math
+import sys
+archive_path, pkg_dir, max_mib = Path(sys.argv[1]), Path(sys.argv[2]), float(sys.argv[3])
+if not math.isfinite(max_mib) or not 0 < max_mib <= 65:
+    sys.exit("KOVA_MAX_ARCHIVE_MIB must be within (0, 65]")
+archive_mib = archive_path.stat().st_size / (1024 * 1024)
+files = sorted(((p.stat().st_size, p.relative_to(pkg_dir).as_posix()) for p in pkg_dir.rglob("*") if p.is_file()), reverse=True)
+print(f"[SDK Size Report] {archive_path.name}: {archive_mib:.2f} MiB (ceiling {max_mib:.1f} MiB)")
+for sz, rel in files[:10]:
+    print(f"  {sz / (1024 * 1024):6.2f} MiB  {rel}")
+if archive_mib > max_mib:
+    sys.exit(f"Release archive {archive_path.name} ({archive_mib:.2f} MiB) exceeds hard budget {max_mib:.1f} MiB")
+PY
 mkdir "$work/unpacked" "$work/clean"
 if [[ "$extension" == zip ]]; then
     unzip -q "$work/$archive" -d "$work/unpacked"
@@ -211,10 +192,17 @@ fi
 (
     cd "$work/clean"
     export TMPDIR="$work/clean"
+    unset KOVA_STATIC_TOOLCHAIN_SYSROOT
+    if [[ -d "$work/unpacked/$name/lib/sysroot" ]]; then
+        export KOVA_FORCE_BUNDLED_SYSROOT=1
+    fi
     compiler="$work/unpacked/$name/bin/kova$suffix"
-    test -f "$work/unpacked/$root_executable"
-    cmp "$work/unpacked/$root_executable" "$compiler"
-    "$compiler" --version | grep -E '^(kova|keelc|kovar) [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+    test ! -e "$work/unpacked/$name/bin/keelc$suffix"
+    test ! -e "$work/unpacked/$name/bin/keel-obsd$suffix"
+    "$compiler" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+    if [[ -f "$work/unpacked/$name/bin/kova-obsd$suffix" ]]; then
+        "$work/unpacked/$name/bin/kova-obsd$suffix" --version | grep -E '^kova-obsd [0-9]+\.[0-9]+\.[0-9]+'
+    fi
     "$compiler" init smoke
     "$compiler" fetch smoke --offline
     cat > smoke/src/main.keel <<'KEEL'
@@ -227,8 +215,6 @@ pub fn main() -> i64 {
     return 0
 }
 KEEL
-    cp -R smoke root-smoke
-    KEEL_STD_DIR="$work/unpacked/$name/std" "$work/unpacked/$root_executable" build root-smoke -O0
     for mode in -O0 --release; do
         "$compiler" build smoke "$mode"
         "$compiler" run smoke "$mode"
@@ -242,7 +228,6 @@ snapshot = json.load(sys.stdin)
 if snapshot["schema_version"] != 1 or snapshot["diagnostics"]:
     sys.exit("Package smoke semantic check failed.")
 expected = Path(sys.argv[1]).resolve()
-# Snapshot paths are relative to the parent directory of the entry file.
 source_dir = Path("smoke/src")
 if not any((source_dir / file["path"]).resolve() == expected for file in snapshot["files"]):
     sys.exit(f"Package smoke expected bundled {expected} in the semantic snapshot.")
@@ -250,19 +235,10 @@ if not any((source_dir / file["path"]).resolve() == expected for file in snapsho
     node "$root/editors/vscode/test_lsp_stdio.mjs" "$compiler"
 )
 
-legacy_name="keel-v$version-$target"
-legacy_archive="$legacy_name.$extension"
-mv -- "$package" "$work/$legacy_name"
-if [[ "$extension" == zip ]]; then
-    (cd "$work" && zip -q -r "$legacy_archive" "$legacy_name")
-else
-    COPYFILE_DISABLE=1 tar -czf "$work/$legacy_archive" -C "$work" "$legacy_name"
-fi
-
-dist=${KOVA_DIST_DIR:-${KOVAR_DIST_DIR:-${KEEL_DIST_DIR:-"$root/dist"}}}
+dist=${KOVA_DIST_DIR:-"$root/dist"}
 mkdir -p "$dist"
 publish_release() {
-    local work=$1 archive=$2 legacy_archive=$3 dist=$4
+    local work=$1 archive=$2 dist=$3 debug_archive=${4:-}
     local destination existing
     local -a checksum
     if command -v sha256sum >/dev/null 2>&1; then
@@ -270,28 +246,31 @@ publish_release() {
     else
         checksum=(shasum -a 256)
     fi
-    for destination in "$dist/$archive" "$dist/$legacy_archive" "$dist/SHA256SUMS.txt"; do
+    for destination in "$dist/$archive" "$dist/SHA256SUMS.txt"; do
         if [[ -d "$destination" ]]; then
             printf 'Cannot publish release file to a directory: %s\n' "$destination" >&2
             exit 1
         fi
     done
     {
-        (cd "$work" && "${checksum[@]}" "$archive" "$legacy_archive")
+        (cd "$work" && "${checksum[@]}" "$archive")
+        if [[ -n "$debug_archive" && -f "$work/$debug_archive" ]]; then
+            (cd "$work" && "${checksum[@]}" "$debug_archive")
+        fi
         (
             cd "$dist"
             shopt -s nullglob
-            for existing in {kova,keel}-v*.{tar.gz,zip}; do
-                [[ -f "$existing" && "$existing" != "$archive" && "$existing" != "$legacy_archive" ]] || continue
+            for existing in kova-v*.{tar.gz,zip}; do
+                [[ -f "$existing" && "$existing" != "$archive" && "$existing" != "$debug_archive" ]] || continue
                 "${checksum[@]}" "$existing"
             done
         )
     } | LC_ALL=C sort -k2,2 > "$work/SHA256SUMS.txt"
     mv -- "$work/$archive" "$dist/$archive"
-    mv -- "$work/$legacy_archive" "$dist/$legacy_archive"
+    if [[ -n "$debug_archive" && -f "$work/$debug_archive" ]]; then
+        mv -- "$work/$debug_archive" "$dist/$debug_archive"
+    fi
     mv -- "$work/SHA256SUMS.txt" "$dist/SHA256SUMS.txt"
-    # Re-read every published archive instead of trusting the bytes we just
-    # hashed in the staging directory.
     if command -v sha256sum >/dev/null 2>&1; then
         (cd "$dist" && sha256sum --check --strict SHA256SUMS.txt >/dev/null)
     else
@@ -299,39 +278,35 @@ publish_release() {
     fi
 }
 
-# Keep the lock file in place so all publishers lock the same file.
 lock_file="$dist/.kova-package.lock"
 if [[ "$os" == windows ]]; then
-    # Use the same Win32 sharing lock from Git Bash, MSYS and Cygwin.
-    # PowerShell keeps the file open until the Bash publisher exits.
     {
         printf 'set -euo pipefail\n'
         declare -f publish_release
-        printf 'publish_release %q %q %q %q\n' "$work" "$archive" "$legacy_archive" "$dist"
+        printf 'publish_release %q %q %q %q\n' "$work" "$archive" "$dist" "$debug_archive"
     } > "$work/publish.sh"
     lock_path=$(cygpath -aw "$lock_file")
     bash_path=$(cygpath -aw "${BASH%.exe}.exe")
     publish_path=$(cygpath -am "$work/publish.sh")
-    KEEL_PACKAGE_LOCK_PATH="$lock_path" KEEL_PACKAGE_BASH_PATH="$bash_path" \
-        KEEL_PACKAGE_PUBLISH_PATH="$publish_path" \
+    KOVA_PACKAGE_LOCK_PATH="$lock_path" KOVA_PACKAGE_BASH_PATH="$bash_path" \
+        KOVA_PACKAGE_PUBLISH_PATH="$publish_path" \
         powershell.exe -NoProfile -NonInteractive -Command '
             $ErrorActionPreference = [System.Management.Automation.ActionPreference]::Stop
             $lock = $null
             while ($null -eq $lock) {
                 try {
                     $lock = [IO.File]::Open(
-                        $env:KEEL_PACKAGE_LOCK_PATH,
+                        $env:KOVA_PACKAGE_LOCK_PATH,
                         [IO.FileMode]::OpenOrCreate,
                         [IO.FileAccess]::ReadWrite,
                         [IO.FileShare]::None)
                 } catch [IO.IOException] {
-                    # ERROR_SHARING_VIOLATION
                     if (($_.Exception.GetBaseException().HResult -band 0xffff) -ne 32) { throw }
                     Start-Sleep -Milliseconds 100
                 }
             }
             try {
-                & $env:KEEL_PACKAGE_BASH_PATH $env:KEEL_PACKAGE_PUBLISH_PATH
+                & $env:KOVA_PACKAGE_BASH_PATH $env:KOVA_PACKAGE_PUBLISH_PATH
                 exit $LASTEXITCODE
             } finally {
                 $lock.Dispose()
@@ -339,9 +314,8 @@ if [[ "$os" == windows ]]; then
         '
 else
     (
-        # Bash holds the lock on fd 9 after the Python helper exits.
         python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
-        publish_release "$work" "$archive" "$legacy_archive" "$dist"
+        publish_release "$work" "$archive" "$dist" "$debug_archive"
     ) 9>> "$lock_file"
 fi
-printf '%s\n' "$dist/$archive" "$dist/$legacy_archive" "$dist/SHA256SUMS.txt"
+printf '%s\n' "$dist/$archive" "$dist/SHA256SUMS.txt"

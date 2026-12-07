@@ -3,13 +3,12 @@
 
 package keelc_stage1
 
-import stage1.build_cas.{BuildCas, build_cas_open, build_cas_close, build_cas_get, build_cas_put}
-import stage1.build_dag.{build_digest_valid}
+import build_cas.{BuildCas, build_cas_open, build_cas_close, build_cas_get, build_cas_put}
+import build_dag.{build_digest_valid}
 import std.bytes.{ByteBuffer}
 import std.collections.{HashMap, Vec}
 import std.collections.ring_buf.{RingBuf}
 import std.fmt.{fmt_hex_lower}
-import std.fs.{OsFs}
 import std.text.{byte_slice}
 
 pub struct ProjectedFieldAccess {
@@ -174,6 +173,7 @@ pub enum ProjectionCacheTier {
 }
 
 pub struct ProjectionArtifact {
+    pub digest: String,
     // Caller owns this buffer.
     pub bytes: ByteBuffer,
     pub tier: ProjectionCacheTier,
@@ -183,7 +183,6 @@ pub struct ProjectionArtifact {
 // are atomic and the immutable CAS blobs can be shared by independent sessions.
 pub struct ProjectionCas {
     disk: BuildCas,
-    fs: OsFs,
     ring: ProjectionRamRing,
 }
 
@@ -191,43 +190,46 @@ impl ProjectionCas {
     pub fn open(root: String, ring_entries: i64, ring_bytes: i64) -> Result[ProjectionCas, String] {
         if ring_entries < 0 || ring_bytes < 0 { return Err("negative projection ring limit") }
         let disk = try build_cas_open(root)
-        let fs = OsFs.open(root) catch { build_cas_close(disk); return Err("cannot open projection cache root") }
-        fs.mkdir_all("projection-v1") catch {
-            fs.destroy()
-            build_cas_close(disk)
-            return Err("cannot create projection cache index")
-        }
-        return Ok(ProjectionCas { disk: disk, fs: fs, ring: ProjectionRamRing.create(ring_entries, ring_bytes) })
+        return Ok(ProjectionCas { disk: disk, ring: ProjectionRamRing.create(ring_entries, ring_bytes) })
     }
 
     pub fn close(self) {
         let disk = self.disk
-        let fs = self.fs
         let ring = self.ring
         ring.destroy()
-        fs.destroy()
         build_cas_close(disk)
     }
 
     pub fn store(self, key: ProjectionCasKey, bytes: ByteBuffer) -> Result[String, String] {
-        let digest = try build_cas_put(self.disk, bytes)
+        let digest = try self.store_blob(bytes)
+        self.disk.fs.mkdir_all("projection-v1") catch { return Err("cannot create projection cache index") }
         let path = "projection-v1/" + key.hex()
-        self.fs.write_atomic(path, digest) catch { return Err("cannot publish projection cache record") }
+        self.disk.fs.write_atomic(path, digest) catch { return Err("cannot publish projection cache record") }
+        return Ok(digest)
+    }
+
+    // A consumer with an atomic manifest can publish the address there.
+    pub fn store_blob(self, bytes: ByteBuffer) -> Result[String, String] {
+        let digest = try build_cas_put(self.disk, bytes)
         self.ring.remember(digest, bytes)
         return Ok(digest)
     }
 
     pub fn lookup(self, key: ProjectionCasKey) -> Result[Option[ProjectionArtifact], String] {
         let path = "projection-v1/" + key.hex()
-        let digest = self.fs.read_to_string(path, 64) catch { return Ok(None) }
+        let digest = self.disk.fs.read_to_string(path, 64) catch { return Ok(None) }
+        return self.lookup_blob(digest)
+    }
+
+    pub fn lookup_blob(self, digest: String) -> Result[Option[ProjectionArtifact], String] {
         if !build_digest_valid(digest) { return Ok(None) }
         // Use the content digest for RAM too so an index update from another
         // compiler session cannot return a superseded artifact.
         if let Some(bytes) = self.ring.lookup(digest) {
-            return Ok(Some(ProjectionArtifact { bytes: bytes, tier: ProjectionCacheTier.Ram }))
+            return Ok(Some(ProjectionArtifact { digest: digest, bytes: bytes, tier: ProjectionCacheTier.Ram }))
         }
         let Some(bytes) = (try build_cas_get(self.disk, digest)) else { return Ok(None) }
         self.ring.remember(digest, bytes)
-        return Ok(Some(ProjectionArtifact { bytes: bytes, tier: ProjectionCacheTier.Disk }))
+        return Ok(Some(ProjectionArtifact { digest: digest, bytes: bytes, tier: ProjectionCacheTier.Disk }))
     }
 }

@@ -35,7 +35,7 @@ suffix=
 case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*) suffix=.exe ;;
 esac
-stage1="$build_dir/keelc$suffix"
+stage1="$build_dir/kova$suffix"
 fixtures="$root_dir/tests/stage1_conformance"
 examples="$root_dir/examples"
 
@@ -752,10 +752,10 @@ verify_bundled_extension_imports() {
     local project="$work_dir/bundled-extension" caller="$work_dir/extension-caller" prior="$PWD"
     local bundle="$work_dir/extension-bundle"
     mkdir -p "$project/src" "$caller/x/bundle_probe" "$bundle/bin" "$bundle/x/bundle_probe"
-    cp "$stage1" "$bundle/bin/keelc$suffix"
+    cp "$stage1" "$bundle/bin/kova$suffix"
     ln -s "$root_dir/std" "$bundle/std"
     ln -s "$build_dir" "$bundle/lib"
-    local stage1="$bundle/bin/keelc$suffix"
+    local stage1="$bundle/bin/kova$suffix"
     cat > "$bundle/x/bundle_probe/bundle_probe.keel" <<'KEEL'
 package x.bundle_probe
 pub fn bundled_answer() -> i64 { return 42 }

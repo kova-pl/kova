@@ -33,6 +33,78 @@ pub struct SccCall {
     pub callee: i64,
 }
 
+struct SccVisit {
+    index: i64 = -1,
+    low: i64 = -1,
+    active: bool = false,
+}
+
+struct SccFrame { node: i64, next: i64 = 0, }
+
+fn scc_visit(visits: Vec[SccVisit], stack: Vec[SccFrame], active: Vec[i64], node: i64, index: i64) {
+    visits.set(node, SccVisit { index: index, low: index, active: true })
+    stack.push(SccFrame { node: node })
+    active.push(node)
+}
+
+fn scc_lower(visits: Vec[SccVisit], node: i64, low: i64) {
+    let mut visit = visits.index_get(node)
+    if low < visit.low {
+        visit.low = low
+        visits.set(node, visit)
+    }
+}
+
+// Tarjan finishes each component after its dependencies. The explicit DFS
+// stack also handles long import chains without growing the compiler stack.
+pub fn scc_dependency_batches(dependencies: Vec[Vec[i64]], roots: Vec[i64]) -> Result[Vec[Vec[i64]], SccBatchError] {
+    let count = dependencies.len()
+    for edges in dependencies {
+        for edge in edges { if edge < 0 || edge >= count { return Err(SccBatchError.InvalidGraph) } }
+    }
+    for root in roots { if root < 0 || root >= count { return Err(SccBatchError.InvalidGraph) } }
+    let visits = Vec[SccVisit].with_capacity(count)
+    let stack = Vec[SccFrame].new()
+    let active = Vec[i64].new()
+    let batches = Vec[Vec[i64]].new()
+    defer { visits.destroy(); stack.destroy(); active.destroy() }
+    for _edges in dependencies { visits.push(SccVisit {}) }
+    let mut index = 0
+    for root in roots {
+        if visits.index_get(root).index >= 0 { continue }
+        scc_visit(visits, stack, active, root, index)
+        index += 1
+        while let Some(mut frame) = stack.pop() {
+            let edges = dependencies.index_get(frame.node)
+            if frame.next < edges.len() {
+                let child = edges.index_get(frame.next)
+                frame.next += 1
+                stack.push(frame)
+                let state = visits.index_get(child)
+                if state.index < 0 {
+                    scc_visit(visits, stack, active, child, index)
+                    index += 1
+                } else if state.active { scc_lower(visits, frame.node, state.index) }
+            } else {
+                let state = visits.index_get(frame.node)
+                if state.index == state.low {
+                    let batch = Vec[i64].new()
+                    while let Some(node) = active.pop() {
+                        let mut member = visits.index_get(node)
+                        member.active = false
+                        visits.set(node, member)
+                        batch.push(node)
+                        if node == frame.node { break }
+                    }
+                    batches.push(batch)
+                }
+                if let Some(parent) = stack.last() { scc_lower(visits, parent.node, state.low) }
+            }
+        }
+    }
+    return Ok(batches)
+}
+
 // ABI changes reach direct callers. Each selected function brings its whole
 // SCC into the batch. Callers of an unchanged ABI can keep their existing code.
 pub fn scc_recompile_closure(functions: Vec[SccFunction], calls: Vec[SccCall]) -> Result[Vec[i64], SccBatchError] {

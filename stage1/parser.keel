@@ -31,7 +31,7 @@ import native_spawn
 import native_channel
 import const_generics
 import dyn_traits
-import std.collections.{Vec}
+import std.collections.{HashMap, HashSet, Vec}
 
 // Run once per freshly lexed file, before semantic passes can stop at the
 // first invalid declaration. Keep tokens intact for formatter/parser recovery.
@@ -7046,19 +7046,34 @@ fn check_err_boundary_callee(st: CompilerState, pos: i64, name: String, callee: 
 }
 
 fn propagate_may_suspend(st: CompilerState) {
-    let mut changed: bool = true
-    while changed {
-        changed = false
-        let mut i: i64 = 0
-        while i < st.suspend_edges.len() {
-            let edge = st.suspend_edges.index_get(i)
-            if contains_number(st.suspend_roots, edge.callee) &&
-                !contains_number(st.suspend_roots, edge.caller) {
-                let _root = ivec_push(st.suspend_roots, edge.caller)
-                changed = true
+    let roots = st.suspend_roots
+    let edges = st.suspend_edges
+    if ivec_len(roots) == 0 || edges.is_empty() { return }
+    let callers = HashMap[i64, i64].new()
+    let previous = Vec[i64].with_capacity(edges.len())
+    let seen = HashSet[i64].with_capacity(ivec_len(roots))
+    defer { callers.destroy(); previous.destroy(); seen.destroy() }
+    for i in 0..edges.len() {
+        let callee = edges.index_get(i).callee
+        previous.push(callers.get(callee) ?? -1)
+        let _head = callers.insert(callee, i)
+    }
+    for i in 0..ivec_len(roots) { let _root = seen.insert(ivec_get(roots, i)) }
+
+    // An appended caller becomes a new root. Scope ids include closures, so
+    // membership is independent of the function declaration table.
+    let mut next = 0
+    while next < ivec_len(roots) {
+        let callee = ivec_get(roots, next)
+        let mut edge = callers.get(callee) ?? -1
+        while edge >= 0 {
+            let caller = edges.index_get(edge).caller
+            if seen.insert(caller) {
+                let _root = ivec_push(roots, caller)
             }
-            i += 1
+            edge = previous.index_get(edge)
         }
+        next += 1
     }
 }
 

@@ -55,14 +55,14 @@ if "--build" in sys.argv:
     build = Path(sys.argv[sys.argv.index("--build") + 1])
     suffix = ".exe" if os.name == "nt" else ""
     (build / "stage1-bin").mkdir(parents=True, exist_ok=True)
-    compiler = build / f"stage1-bin/keelc{suffix}"
+    compiler = build / f"stage1-bin/kova{suffix}"
     compiler.write_text("#!@@PYTHON@@\\nprint('Kova 9.9.9 test')\\n")
     compiler.chmod(0o755)
-    for name in (f"keelc{suffix}", f"kova{suffix}", f"keelc-stage1{suffix}"):
+    for name in (f"kova{suffix}",):
         shutil.copyfile(compiler, build / name)
         (build / name).chmod(0o755)
     (build / "keel_backend_libs.rsp").write_text("-lm\\n")
-    (build / f"keel-obsd{suffix}").write_text("obsd")
+    (build / f"kova-obsd{suffix}").write_text("obsd")
     for name in ("libkeel_rt.a", "libkeel_rt_sys.a", "libkeel_rt_core.a",
                  "libkeel_rt_compact.a", "libkeel_crypto_rt.a",
                  "libkeel_rt_obs_stub.a", "libkeel_llvm_bridge.a"):
@@ -308,14 +308,14 @@ class Stage0Tests(Fixture):
         library = ".lib" if os.name == "nt" else ".a"
         compiler = self.cache / "compiler" / keys["compiler"]
         (compiler / "stage1-bin").mkdir(parents=True)
-        (compiler / f"stage1-bin/keelc{suffix}").write_text(
+        (compiler / f"stage1-bin/kova{suffix}").write_text(
             "#!" + sys.executable + "\nprint('seed')\n"
         )
-        (compiler / f"stage1-bin/keelc{suffix}").chmod(0o755)
+        (compiler / f"stage1-bin/kova{suffix}").chmod(0o755)
         shutil.copyfile(
-            compiler / f"stage1-bin/keelc{suffix}", compiler / f"keelc{suffix}"
+            compiler / f"stage1-bin/kova{suffix}", compiler / f"kova{suffix}"
         )
-        (compiler / f"keelc{suffix}").chmod(0o755)
+        (compiler / f"kova{suffix}").chmod(0o755)
         runtime = self.cache / "runtime" / keys["runtime"]
         runtime.mkdir(parents=True)
         (runtime / f"{prefix}keel_rt{library}").write_bytes(b"!<arch>\n")
@@ -337,8 +337,7 @@ class Stage0Tests(Fixture):
         compiler = self.cache / "compiler" / status["keys"]["compiler_cache_key"]
         (compiler / "stage1-bin").mkdir(parents=True)
         script = "#!" + sys.executable + "\nprint('Kova seeded')\n"
-        for relative in (f"stage1-bin/keelc{suffix}", f"keelc{suffix}",
-                         f"kova{suffix}", f"keelc-stage1{suffix}"):
+        for relative in (f"stage1-bin/kova{suffix}", f"kova{suffix}"):
             path = compiler / relative
             path.write_text(script)
             path.chmod(0o755)
@@ -424,7 +423,7 @@ class EnsureStage0Tests(Fixture):
         self.assertTrue(summary["fast"])
         self.assertLess(summary["wall_ms"], 2500)
         build = self.root / "build" / kova_dev.host_preset()
-        self.assertTrue((build / "stage1-bin/keelc").is_file())
+        self.assertTrue((build / "stage1-bin/kova").is_file())
         self.assertTrue((build / "bootstrap-receipt.json").is_file())
         self.assertTrue((self.cache / "cas-stats.json").is_file())
         receipt = json.loads((build / "bootstrap-receipt.json").read_text())
@@ -432,7 +431,7 @@ class EnsureStage0Tests(Fixture):
             receipt["compiler_cache_key"],
             status["keys"]["compiler_cache_key"],
         )
-        self.assertTrue(os.access(build / "keelc", os.X_OK))
+        self.assertTrue(os.access(build / "kova", os.X_OK))
 
     def test_stage1_edit_keeps_other_keys_hit(self):
         self.stage0_archive()
@@ -512,7 +511,7 @@ class EnsureStage0Tests(Fixture):
         summary = json.loads(result.stdout)
         self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", summary["command"])
         for option in (
-            "-DKEEL_PREBUILT_KEELC=",
+            "-DKOVA_PREBUILT_COMPILER=",
             "-DKEEL_PREBUILT_LLVM_BRIDGE=",
         ):
             self.assertIn(option, summary["command"])
@@ -536,7 +535,7 @@ class EnsureStage0Tests(Fixture):
         self.assertEqual(self.cli("build").returncode, 0)
         status = json.loads(self.cli("status", "--json").stdout)
         compiler_slot = Path(status["compiler"]["path"])
-        (compiler_slot / "keelc").write_text("# broken\n")
+        (compiler_slot / "kova").write_text("# broken\n")
         self.clear_log()
         result = self.cli("build", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -563,7 +562,7 @@ class EnsureStage0Tests(Fixture):
         self.assertFalse(summary["cmake"])
         options = [
             argument for argument in summary["command"]
-            if argument.startswith("-DKEEL_PREBUILT_KEELC=")
+            if argument.startswith("-DKOVA_PREBUILT_COMPILER=")
         ]
         self.assertEqual(len(options), 1)
         self.assertTrue(options[0].split("=", 1)[1])
@@ -647,10 +646,10 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
         options = {
             argument.split("=", 1)[0]: argument.split("=", 1)[1]
             for argument in summary["command"]
-            if argument.startswith("-DKEEL_")
+            if argument.startswith(("-DKEEL_", "-DKOVA_"))
         }
-        self.assertTrue(options["-DKEEL_PREBUILT_KEELC"])
-        self.assertNotIn("stage1-bin", options["-DKEEL_PREBUILT_KEELC"])
+        self.assertTrue(options["-DKOVA_PREBUILT_COMPILER"])
+        self.assertNotIn("stage1-bin", options["-DKOVA_PREBUILT_COMPILER"])
         self.assertTrue(options["-DKEEL_PREBUILT_LLVM_BRIDGE"])
         self.assertTrue(options["-DKEEL_PREBUILT_RUNTIME_DIR"])
         self.assertEqual(options["-DKEEL_PREBUILT_STAGE1_COMPILER"], "")
@@ -668,12 +667,12 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
         options = {
             argument.split("=", 1)[0]: argument.split("=", 1)[1]
             for argument in summary["command"]
-            if argument.startswith("-DKEEL_")
+            if argument.startswith(("-DKEEL_", "-DKOVA_"))
         }
         cached = Path(options["-DKEEL_PREBUILT_STAGE1_COMPILER"])
         self.assertTrue(cached.is_file())
         self.assertIn("compiler", cached.as_posix())
-        self.assertEqual(options["-DKEEL_PREBUILT_KEELC"], "")
+        self.assertEqual(options["-DKOVA_PREBUILT_COMPILER"], "")
         self.assertEqual(options["-DKEEL_PREBUILT_RUNTIME_DIR"], "")
         self.assertTrue(options["-DKEEL_PREBUILT_LLVM_BRIDGE"])
 
@@ -682,7 +681,7 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
         self.assertEqual(result.returncode, 0, result.stderr)
         summary = json.loads(result.stdout)
         for option in (
-            "-DKEEL_PREBUILT_KEELC=",
+            "-DKOVA_PREBUILT_COMPILER=",
             "-DKEEL_PREBUILT_STAGE1_COMPILER=",
             "-DKEEL_PREBUILT_LLVM_BRIDGE=",
             "-DKEEL_PREBUILT_RUNTIME_DIR=",

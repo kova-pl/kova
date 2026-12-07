@@ -4,7 +4,7 @@ param(
     [string]$BuildDir,
 
     [Parameter(Position = 1)]
-    [string]$Version = '0.2.0',
+    [string]$Version = '0.4.3',
 
     [Parameter(Position = 2)]
     [string]$Target
@@ -18,15 +18,7 @@ if (-not $BuildDir) {
 $build = (Resolve-Path -LiteralPath $BuildDir).ProviderPath
 
 if (-not $Target) {
-    $Target = if ($env:KOVA_TARGET) {
-        $env:KOVA_TARGET
-    }
-    elseif ($env:KEEL_TARGET) {
-        $env:KEEL_TARGET
-    }
-    else {
-        'windows-x86_64'
-    }
+    $Target = if ($env:KOVA_TARGET) { $env:KOVA_TARGET } else { 'windows-x86_64' }
 }
 if ($Target -ceq 'windows-x64') { $Target = 'windows-x86_64' }
 if ($Target -cne 'windows-x86_64') {
@@ -41,56 +33,25 @@ if ($Version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?\z') {
 
 $name = "kova-v$Version-windows-x86_64"
 $archiveName = "$name.zip"
-$legacyName = "keel-v$Version-windows-x86_64"
-$legacyArchiveName = "$legacyName.zip"
-$dist = if ($env:KOVA_DIST_DIR) {
-    $env:KOVA_DIST_DIR
-}
-elseif ($env:KOVAR_DIST_DIR) {
-    $env:KOVAR_DIST_DIR
-}
-elseif ($env:KEEL_DIST_DIR) {
-    $env:KEEL_DIST_DIR
-}
-else {
-    Join-Path $root 'dist'
-}
+$dist = if ($env:KOVA_DIST_DIR) { $env:KOVA_DIST_DIR } else { Join-Path $root 'dist' }
 $work = Join-Path $build ("kova-package-" + [guid]::NewGuid().ToString('N'))
 $package = Join-Path $work $name
 $archive = Join-Path $work $archiveName
-$legacyArchive = Join-Path $work $legacyArchiveName
 
 try {
     $bin = Join-Path $package 'bin'
     $lib = Join-Path $package 'lib'
     New-Item -ItemType Directory -Path $bin, $lib | Out-Null
 
-    # KOV-836 renames the driver to kova. Keep packaging usable on both sides of
-    # that cut-over, while publishing the final bin/kova.exe entry point.
-    $compiler = $null
-    foreach ($candidate in @('kova.exe', 'keelc.exe', 'kovar.exe')) {
-        $path = Join-Path $build $candidate
-        if (Test-Path -LiteralPath $path -PathType Leaf) {
-            $compiler = $path
-            break
-        }
-    }
-    if (-not $compiler) {
-        throw "No kova, keelc or kovar compiler found in $build."
+    $compiler = Join-Path $build 'kova.exe'
+    if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+        throw "No kova.exe compiler found in $build."
     }
     Copy-Item -LiteralPath $compiler -Destination (Join-Path $bin 'kova.exe')
-    Copy-Item -LiteralPath (Join-Path $bin 'kova.exe') -Destination (Join-Path $bin 'keelc.exe')
-    Copy-Item -LiteralPath (Join-Path $bin 'kova.exe') -Destination (Join-Path $bin 'kova-stage1.exe')
-    Copy-Item -LiteralPath (Join-Path $bin 'kova.exe') -Destination (Join-Path $bin 'keelc-stage1.exe')
 
-    # Keep the root compiler byte-identical to the relocatable entry point.
-    $rootExecutable = Join-Path $work 'kova.exe'
-    Copy-Item -LiteralPath (Join-Path $bin 'kova.exe') -Destination $rootExecutable
-    foreach ($companion in @('kova-obsd.exe', 'keel-obsd.exe', 'kovar-obsd.exe')) {
-        $executable = Join-Path $build $companion
-        if (Test-Path -LiteralPath $executable -PathType Leaf) {
-            Copy-Item -LiteralPath $executable -Destination $bin
-        }
+    $companion = Join-Path $build 'kova-obsd.exe'
+    if (Test-Path -LiteralPath $companion -PathType Leaf) {
+        Copy-Item -LiteralPath $companion -Destination (Join-Path $bin 'kova-obsd.exe')
     }
 
     # The compiler's relocatable runtime lookup uses these names on every platform.
@@ -103,7 +64,6 @@ try {
             Copy-Item -LiteralPath $runtimeArchive -Destination (Join-Path $lib "lib$runtimeName.a")
         }
     }
-    # Include all WASM packs, including the standalone and PIC math archives.
     foreach ($pattern in @('libkeel_rt_*_wasm*.a', 'libkova_rt_*_wasm*.a')) {
         foreach ($wasmArchive in Get-ChildItem -LiteralPath $build -Filter $pattern -File) {
             Copy-Item -LiteralPath $wasmArchive.FullName -Destination $lib
@@ -115,6 +75,14 @@ try {
             Copy-Item -LiteralPath $wasiArchive -Destination $lib
         }
     }
+    $builtSysroot = Join-Path $build 'sysroot'
+    if (Test-Path -LiteralPath $builtSysroot -PathType Container) {
+        Copy-Item -LiteralPath $builtSysroot -Destination (Join-Path $lib 'sysroot') -Recurse
+    }
+    elseif ($env:KOVA_SKIP_SYSROOT_STUBS -ne '1' -and (Get-Command llvm-dlltool -ErrorAction SilentlyContinue)) {
+        & python (Join-Path $root 'scripts/build_sysroot_stubs.py') --output-dir (Join-Path $lib 'sysroot') --target windows-x86_64
+        if ($LASTEXITCODE -ne 0) { throw "Failed to populate Windows sysroot stubs ($LASTEXITCODE)." }
+    }
     foreach ($asset in @('std', 'x', 'include', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
         $assetPath = Join-Path $root $asset
         if (Test-Path -LiteralPath $assetPath) {
@@ -122,27 +90,59 @@ try {
         }
     }
 
-    $rootMembers = @($package, $rootExecutable)
-    foreach ($library in Get-ChildItem -LiteralPath $lib -File) {
-        $path = Join-Path $work $library.Name
-        Copy-Item -LiteralPath $library.FullName -Destination $path
-        $rootMembers += $path
+    $forbidden = Get-ChildItem -LiteralPath $package -Recurse -File | Where-Object {
+        $_.Extension -in @('.dll', '.pdb', '.so', '.dylib', '.bc') -or $_.Name -like '*llvm_bridge*'
     }
-    Compress-Archive -LiteralPath $rootMembers -DestinationPath $archive -CompressionLevel Optimal
+    if ($forbidden) { throw "Forbidden non-whitelist artifact in Windows SDK package: $($forbidden[0].FullName)" }
+    $debugName = "$name-debug"
+    $debugArchiveName = "$debugName.zip"
+    $debugArchive = Join-Path $work $debugArchiveName
+    $hasDebugSidecar = $false
+    if ($env:KOVA_SPLIT_DEBUGINFO -ne '0') {
+        $debugBin = Join-Path $work "$debugName/bin"
+        New-Item -ItemType Directory -Path $debugBin -Force | Out-Null
+        $objcopy = Get-Command llvm-objcopy -ErrorAction Stop
+        foreach ($nameRoot in @('kova', 'kova-obsd')) {
+            $payload = Join-Path $bin "$nameRoot.exe"
+            if (-not (Test-Path -LiteralPath $payload -PathType Leaf)) { continue }
+            $pdbPath = Join-Path $build "$nameRoot.pdb"
+            if (Test-Path -LiteralPath $pdbPath -PathType Leaf) {
+                Copy-Item -LiteralPath $pdbPath -Destination $debugBin
+            }
+            else {
+                # Self-links carry COFF/DWARF symbols without a PDB.
+                & $objcopy.Source --only-keep-debug $payload (Join-Path $debugBin "$nameRoot.debug")
+                if ($LASTEXITCODE -ne 0) { throw "Could not extract debug symbols from $payload." }
+            }
+            & $objcopy.Source --strip-debug $payload
+            if ($LASTEXITCODE -ne 0) { throw "Could not strip debug symbols from $payload." }
+            $hasDebugSidecar = $true
+        }
+        if ($hasDebugSidecar) {
+            Compress-Archive -LiteralPath (Join-Path $work $debugName) -DestinationPath $debugArchive -CompressionLevel Optimal
+        }
+    }
+    Compress-Archive -LiteralPath $package -DestinationPath $archive -CompressionLevel Optimal
+    $maxMib = if ($env:KOVA_MAX_ARCHIVE_MIB) { [double]$env:KOVA_MAX_ARCHIVE_MIB } else { 65.0 }
+    if ([double]::IsNaN($maxMib) -or $maxMib -le 0 -or $maxMib -gt 65) {
+        throw "KOVA_MAX_ARCHIVE_MIB must be within (0, 65]."
+    }
+    $archiveMib = (Get-Item -LiteralPath $archive).Length / 1MB
+    Write-Host ("[SDK Size Report] {0}: {1:N2} MiB (ceiling {2:N1} MiB)" -f $archiveName, $archiveMib, $maxMib)
+    if ($archiveMib -gt $maxMib) { throw "Windows release archive $archiveName ($archiveMib MiB) exceeds hard budget $maxMib MiB" }
     $unpacked = Join-Path $work 'unpacked'
     $clean = Join-Path $work 'clean'
     Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
     New-Item -ItemType Directory -Path $clean | Out-Null
 
     $compiler = Join-Path $unpacked "$name/bin/kova.exe"
-    $rootCompiler = Join-Path $unpacked 'kova.exe'
-    if (-not (Test-Path -LiteralPath $rootCompiler -PathType Leaf)) {
-        throw 'Package archive is missing the root kova.exe executable.'
+    if (Test-Path -LiteralPath (Join-Path $unpacked "$name/bin/keelc.exe")) {
+        throw 'Package archive must not contain legacy bin/keelc.exe.'
     }
-    if ((Get-FileHash -LiteralPath $rootCompiler -Algorithm SHA256).Hash -cne
-        (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash) {
-        throw 'Package archive root kova.exe does not match bin/kova.exe.'
+    if (Test-Path -LiteralPath (Join-Path $unpacked "$name/bin/keel-obsd.exe")) {
+        throw 'Package archive must not contain legacy bin/keel-obsd.exe.'
     }
+
     $priorTmp = $env:TMP
     $priorTemp = $env:TEMP
     $env:TMP = $clean
@@ -150,10 +150,17 @@ try {
     Push-Location -LiteralPath $clean
     try {
         $versionLine = & $compiler --version
-        if ($LASTEXITCODE -ne 0 -or $versionLine -cnotmatch '^(kova|keelc|kovar) [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
-            throw "Package smoke expected Stage-1 kova, keelc or kovar, got '$versionLine'."
+        if ($LASTEXITCODE -ne 0 -or $versionLine -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
+            throw "Package smoke expected Stage-1 kova, got '$versionLine'."
         }
         Write-Host $versionLine
+        $obsdExe = Join-Path $unpacked "$name/bin/kova-obsd.exe"
+        if (Test-Path -LiteralPath $obsdExe -PathType Leaf) {
+            $obsdVer = & $obsdExe --version
+            if ($LASTEXITCODE -ne 0 -or $obsdVer -cnotmatch '^kova-obsd [0-9]+\.[0-9]+\.[0-9]+') {
+                throw "Package smoke expected kova-obsd version output, got '$obsdVer'."
+            }
+        }
         & $compiler init smoke
         if ($LASTEXITCODE -ne 0) { throw "Package smoke init failed ($LASTEXITCODE)." }
         & $compiler fetch smoke --offline
@@ -169,17 +176,6 @@ pub fn main() -> i64 {
 }
 '@ | Set-Content -LiteralPath 'smoke/src/main.keel' -Encoding ascii
 
-        Copy-Item -LiteralPath 'smoke' -Destination 'root-smoke' -Recurse
-        $priorStd = $env:KEEL_STD_DIR
-        try {
-            $env:KEEL_STD_DIR = Join-Path $unpacked "$name/std"
-            & $rootCompiler build root-smoke -O0
-            if ($LASTEXITCODE -ne 0) { throw "Package smoke root build failed ($LASTEXITCODE)." }
-        }
-        finally {
-            $env:KEEL_STD_DIR = $priorStd
-        }
-
         foreach ($mode in @('-O0', '--release')) {
             foreach ($command in @('build', 'run')) {
                 & $compiler $command smoke $mode
@@ -193,7 +189,6 @@ pub fn main() -> i64 {
             throw 'Package smoke semantic check failed.'
         }
         $bundledSync = [IO.Path]::GetFullPath((Join-Path $unpacked "$name/std/sync/sync.keel"))
-        # Snapshot paths are relative to the entry file's directory.
         $sourceDir = Join-Path $clean 'smoke/src'
         $bundledFile = $snapshot.files | Where-Object {
             $path = $_.path
@@ -212,13 +207,8 @@ pub fn main() -> i64 {
         $env:TEMP = $priorTemp
     }
 
-    $legacyPackage = Join-Path $work $legacyName
-    Move-Item -LiteralPath $package -Destination $legacyPackage
-    Compress-Archive -LiteralPath $legacyPackage -DestinationPath $legacyArchive -CompressionLevel Optimal
-
     New-Item -ItemType Directory -Path $dist -Force | Out-Null
     $dist = (Resolve-Path -LiteralPath $dist).ProviderPath
-    # Share the Win32 lock with the Git Bash packager. Keep the lock file in place.
     $lockPath = Join-Path $dist '.kova-package.lock'
     $lock = $null
     while ($null -eq $lock) {
@@ -226,35 +216,38 @@ pub fn main() -> i64 {
             $lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
         }
         catch [IO.IOException] {
-            # ERROR_SHARING_VIOLATION
             if (($_.Exception.GetBaseException().HResult -band 0xffff) -ne 32) { throw }
             Start-Sleep -Milliseconds 100
         }
     }
     try {
-        foreach ($file in @($archiveName, $legacyArchiveName, 'SHA256SUMS.txt')) {
+        foreach ($file in @($archiveName, 'SHA256SUMS.txt')) {
             if (Test-Path -LiteralPath (Join-Path $dist $file) -PathType Container) {
                 throw "Cannot publish release file to a directory: $file"
             }
         }
         $archives = [Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
         foreach ($item in Get-ChildItem -LiteralPath $dist -File) {
-            if ($item.Name -cmatch '^(?:kova|keel)-v.+\.(?:tar\.gz|zip)$') {
+            if ($item.Name -cmatch '^kova-v.+\.(?:tar\.gz|zip)$') {
                 $archives[$item.Name] = $item.FullName
             }
         }
         $archives[$archiveName] = $archive
-        $archives[$legacyArchiveName] = $legacyArchive
+        if ($hasDebugSidecar -and (Test-Path -LiteralPath $debugArchive -PathType Leaf)) {
+            $archives[$debugArchiveName] = $debugArchive
+        }
         $lines = foreach ($item in $archives.GetEnumerator()) {
             $digest = (Get-FileHash -LiteralPath $item.Value -Algorithm SHA256).Hash.ToLowerInvariant()
             "$digest  $($item.Key)"
         }
         $checksum = Join-Path $work 'SHA256SUMS.txt'
         [IO.File]::WriteAllText($checksum, ($lines -join [char]10) + [char]10)
-        Move-Item -LiteralPath $archive, $legacyArchive -Destination $dist -Force
+        Move-Item -LiteralPath $archive -Destination $dist -Force
+        if ($hasDebugSidecar -and (Test-Path -LiteralPath $debugArchive -PathType Leaf)) {
+            Move-Item -LiteralPath $debugArchive -Destination $dist -Force
+        }
         $checksumPath = Join-Path $dist 'SHA256SUMS.txt'
         Move-Item -LiteralPath $checksum -Destination $checksumPath -Force
-        # Re-read every published archive instead of trusting the staged bytes.
         foreach ($line in [IO.File]::ReadAllLines($checksumPath)) {
             if ($line -cnotmatch '^([a-f0-9]{64})  ([A-Za-z0-9._+-]+)$') {
                 throw 'Publish wrote a malformed SHA256SUMS.txt record.'
@@ -270,7 +263,7 @@ pub fn main() -> i64 {
     finally {
         $lock.Dispose()
     }
-    Write-Output (Join-Path $dist $archiveName), (Join-Path $dist $legacyArchiveName), (Join-Path $dist 'SHA256SUMS.txt')
+    Write-Output (Join-Path $dist $archiveName), (Join-Path $dist 'SHA256SUMS.txt')
 }
 finally {
     if (Test-Path -LiteralPath $work) {

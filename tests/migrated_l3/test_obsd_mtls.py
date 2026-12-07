@@ -478,14 +478,14 @@ class ObsdMtlsTests(unittest.TestCase):
         if os.name != "posix" or not ssl.HAS_TLSv1_3:
             raise RuntimeError("POSIX UDS and Python TLS 1.3 support are required")
         default_daemons = [
-            ROOT / "build" / preset / "keel-obsd"
+            ROOT / "build" / preset / "kova-obsd"
             for preset in ("macos-arm64-release", "linux-x64-release",
                            "macos-arm64-debug", "linux-x64-debug", "")
         ]
         default = next((path for path in default_daemons if path.is_file()), default_daemons[0])
         cls.daemon_binary = require_command(cls.daemon_path or os.environ.get("KEEL_OBSD") or default)
         build_dir = cls.daemon_binary.parent
-        cls.compiler = require_command(cls.compiler_path or os.environ.get("KEELC") or build_dir / "keelc")
+        cls.compiler = require_command(cls.compiler_path or os.environ.get("KEELC") or build_dir / "kova")
         stub = cls.stub_library or build_dir / "libkeel_rt_obs_stub.a"
         if not stub.is_file():
             raise RuntimeError(f"required runtime stub library missing: {stub}")
@@ -551,7 +551,7 @@ class ObsdMtlsTests(unittest.TestCase):
             self.addCleanup(lambda: print(f"keel-obsd {process.details()}", file=sys.stderr))
         self.addCleanup(process.close)
         line = process.line()
-        ready = re.fullmatch(rb"keel-obsd listening on port ([0-9]+)", line)
+        ready = re.fullmatch(rb"(?:kova|keel)-obsd listening on port ([0-9]+)", line)
         self.assertIsNotNone(ready, (line, process.details()))
         port = int(ready[1])
         self.assertIn(port, range(1, 65536))

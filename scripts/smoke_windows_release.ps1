@@ -77,7 +77,6 @@ $summary = [ordered]@{
         checksums = $null
         sdk = $null
         compiler = $null
-        root_compiler = $null
         smoke_dir = $null
         hello_source = $null
         hello_executable = $null
@@ -390,12 +389,9 @@ try {
         -Detail "$sdkRoot; relocated $($relocatedRootFiles.Count) archive-root files"
 
     $watch = [System.Diagnostics.Stopwatch]::StartNew()
-    $rootCompiler = Join-Path $sdkRoot 'kova.exe'
     $compiler = Join-Path $sdkRoot 'bin/kova.exe'
     $requiredFiles = @(
-        'kova.exe',
         'bin/kova.exe',
-        'bin/keelc.exe',
         'lib/libkeel_rt.a',
         'lib/libkeel_crypto_rt.a',
         'lib/libkeel_rt_compact.a',
@@ -417,13 +413,7 @@ try {
             throw "Extracted SDK is missing directory '$relative'."
         }
     }
-    $compilerHash = (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash
-    $rootCompilerHash = (Get-FileHash -LiteralPath $rootCompiler -Algorithm SHA256).Hash
-    if ($compilerHash -cne $rootCompilerHash) {
-        throw 'Root kova.exe and bin/kova.exe are not byte-identical.'
-    }
     $summary.paths.compiler = $compiler
-    $summary.paths.root_compiler = $rootCompiler
     $watch.Stop()
     Add-SmokeCheck -Name 'verify-package-layout' -Passed $true `
         -DurationMilliseconds $watch.Elapsed.TotalMilliseconds `

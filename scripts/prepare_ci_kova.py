@@ -11,11 +11,9 @@ import tempfile
 
 
 def main() -> None:
-    kova = Path(os.environ["SETUP_KOVA_PATH"])
-    prefix = kova.parent.parent
+    setup_kova = Path(os.environ["SETUP_KOVA_PATH"])
+    prefix = setup_kova.parent.parent if setup_kova.parent.name == "bin" else setup_kova.parent
     if not (prefix / "std").is_dir() or not (prefix / "lib/libkeel_rt.a").is_file():
-        # setup-kova currently installs only the root executable. Its verified
-        # archive is already cached, including the relocatable package prefix.
         version = os.environ["SETUP_KOVA_VERSION"]
         target = os.environ["SETUP_KOVA_TARGET"]
         digest = os.environ["SETUP_KOVA_DIGEST"]
@@ -39,12 +37,12 @@ def main() -> None:
         else:
             shutil.unpack_archive(archive, destination, filter="data")
 
-    keelc = prefix / "bin" / ("keelc" + kova.suffix)
-    if not (prefix / "std").is_dir() or not (prefix / "lib/libkeel_rt.a").is_file():
+    kova = prefix / "bin" / ("kova" + setup_kova.suffix)
+    if not kova.is_file() or not (prefix / "std").is_dir() or not (prefix / "lib/libkeel_rt.a").is_file():
         raise SystemExit(f"Incomplete Kova SDK at {prefix}")
-    subprocess.run([keelc, "--version"], check=True)
+    subprocess.run([kova, "--version"], check=True)
     with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8") as output:
-        print(f"keelc={keelc.as_posix()}", file=output)
+        print(f"kova={kova.as_posix()}", file=output)
 
 
 if __name__ == "__main__":

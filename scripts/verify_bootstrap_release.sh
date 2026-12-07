@@ -6,7 +6,7 @@ usage() {
 Usage: verify_bootstrap_release.sh --check-package <archive> <SHA256SUMS.txt>
 
 Check one local public release archive against its exact basename in the
-checksum list, then check its layout, compiler alias and archive payload.
+checksum list, then check its single-track SDK layout and archive payload.
 Supports the public macOS/Linux tar.gz and Windows zip formats. Requires
 Python 3. Pass a checksum list from a trusted source. This check is
 platform-independent and does not extract or execute the compiler.
@@ -14,11 +14,10 @@ platform-independent and does not extract or execute the compiler.
 The package check returns 0 on success, 1 for invalid or missing artifacts,
 and 2 for invalid arguments. Success prints the verified basename. A bootstrap
 fixed-point check also needs a matching source checkout: extract the verified
-package, run the extracted keelc --version, then configure a fresh release
+package, run the extracted kova --version, then configure a fresh release
 build with -DKEEL_BOOTSTRAP_FROM_SEED=OFF
--DKEELC_BOOTSTRAP=<absolute-extracted-keelc>, and use verify_bootstrap.sh
-(verify_bootstrap.ps1 on Windows) on that build. CMake supplies the build's
-backend linker response file for --self-link.
+-DKOVA_BOOTSTRAP=<absolute-extracted-kova>, and use verify_bootstrap.sh
+(verify_bootstrap.ps1 on Windows) on that build.
 EOF
 }
 
@@ -95,8 +94,8 @@ def verify_tar_headers(archive, encoding, errors):
 
 def verify_package():
     match = re.fullmatch(
-        r"(keel-v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?"
-        r"-(macos-arm64|linux-x86_64|windows-x86_64))\.(tar\.gz|zip)",
+        r"(kova-v[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?"
+        r"-(macos-arm64|linux-x86_64|linux-aarch64|windows-x86_64))\.(tar\.gz|zip)",
         archive.name,
     )
     if not match:
@@ -132,31 +131,21 @@ def verify_package():
                  in (0, stat.S_IFREG, stat.S_IFDIR), 0)
                 for item in package.infolist()
             )
-            open_member = package.open
         else:
             verify_tar_headers(archive, package.encoding, package.errors)
             entries = (
                 (item.name, item.isdir(), item.isdir() or item.isfile(), item.mode)
                 for item in package
             )
-            open_member = package.extractfile
 
-        binaries = verify_layout(entries, root, platform)
+        verify_layout(entries, root, platform)
         if windows:
             try:
                 bad_member = package.testzip()
             except Exception as error:
-                # ZIP codecs use different exception types for decoding failures.
                 raise ValueError(f"could not read ZIP payload: {error}") from error
             if bad_member is not None:
                 raise ValueError(f"ZIP member failed data or CRC check: {bad_member!r}")
-
-        digests = []
-        for name in binaries:
-            with open_member(name) as stream:
-                digests.append(sha256(stream))
-        if digests[0] != digests[1]:
-            raise ValueError("compiler binaries must be byte-identical")
 
 
 def verify_layout(entries, root, platform):
@@ -167,7 +156,6 @@ def verify_layout(entries, root, platform):
         if not supported or archive_path in seen:
             raise ValueError(f"invalid or duplicate archive member: {name!r}")
         seen.add(archive_path)
-        # macOS tar can emit an AppleDouble sidecar for the root directory.
         if platform == "macos-arm64" and name == f"._{root}" and not directory:
             continue
         parts = archive_path.split("/")
@@ -188,16 +176,20 @@ def verify_layout(entries, root, platform):
 
     windows = platform == "windows-x86_64"
     suffix = ".exe" if windows else ""
-    binaries = (f"bin/keelc{suffix}", f"bin/keelc-stage1{suffix}")
-    for path in (*binaries, "lib/libkeel_rt.a", "lib/libkeel_crypto_rt.a", "README.md"):
+    allowed_bins = {f"bin/kova{suffix}", f"bin/kova-obsd{suffix}"}
+    for path in files:
+        if path.startswith("bin/") and path not in allowed_bins:
+            raise ValueError(f"disallowed binary in archive: {path}")
+    for path in (f"bin/kova{suffix}", "lib/libkeel_rt.a", "lib/libkeel_crypto_rt.a", "README.md"):
         if path not in files:
             raise ValueError(f"missing archive member: {path}")
-    if not windows and any(files[path][1] & 0o111 == 0 for path in binaries):
-        raise ValueError("compiler binaries must be executable")
+    if not windows and (files[f"bin/kova{suffix}"][1] & 0o111 == 0):
+        raise ValueError("compiler binary must be executable")
+    if not windows and f"bin/kova-obsd{suffix}" in files and (files[f"bin/kova-obsd{suffix}"][1] & 0o111 == 0):
+        raise ValueError("companion binary must be executable")
     for directory in ("std", "include"):
         if not any(path.startswith(f"{directory}/") for path in files):
             raise ValueError(f"missing archive payload: {directory}/")
-    return tuple(files[path][0] for path in binaries)
 
 
 try:
