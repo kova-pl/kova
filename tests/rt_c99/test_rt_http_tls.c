@@ -18,7 +18,6 @@
 #else
 #include <errno.h>
 #include <pthread.h>
-#include <sched.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -26,8 +25,8 @@
 /*
  * Assertion mapping from tests/test_rt_http_tls.cpp at 8f4419a4.
  *
- * - test_chunk_codec and test_pipelined retain each codec check, combined
- *   and one-byte sends, and exact frame checks.
+ * - test_chunk_codec and the pipeline tests retain the codec checks and
+ *   compare exact frames with coalesced and split reads.
  * - test_rejection -> reject_frame, with all ten inputs in source order.
  * - test_response_writer_bytes -> check_response, with all nine expected
  *   byte sequences and parse modes. test_response_writer_rejects and
@@ -124,19 +123,6 @@ static void join_worker(worker_t* worker) {
 }
 
 static void sleep_us(long micros) {
-    if (micros < 1000) {
-        /* Coarse sleep timers can stretch a fragmented request past the
-         * progress deadline before the fixture finishes sending it. */
-        const uint64_t deadline = keel_monotonic_now_ns() + (uint64_t)micros * 1000;
-        do {
-#ifdef _WIN32
-            SwitchToThread();
-#else
-            sched_yield();
-#endif
-        } while (keel_monotonic_now_ns() < deadline);
-        return;
-    }
 #ifdef _WIN32
     Sleep((DWORD)(micros / 1000));
 #else
@@ -233,7 +219,12 @@ static bool frame_equals(const char* raw, const char* expected) {
 }
 
 static void expect_frame(int64_t wire, const char* expected, int32_t response) {
-    require(frame_equals(keel_http_wire_recv(wire, max_frame, response), expected), "unexpected HTTP frame");
+    const char* raw = keel_http_wire_recv(wire, max_frame, response);
+    const size_t received = raw ? strlen(raw) : 0;
+    if (frame_equals(raw, expected)) return;
+    fprintf(stderr, "FAIL: unexpected HTTP frame (mode %d, wire error %d, expected %zu bytes, received %zu)\n",
+            (int)response, (int)keel_http_wire_error(wire), strlen(expected), received);
+    exit(EXIT_FAILURE);
 }
 
 static void send_frame(int64_t wire, const char* bytes) {
@@ -273,35 +264,36 @@ static void test_chunk_codec(void) {
                 memcmp(output, "0\r\n\r\n", 5) == 0, "encode an empty chunked body");
 }
 
-typedef struct {
-    int64_t fd;
-    bool fragmented;
-} pipeline_sender_t;
+static void test_pipelined(const char* first) {
+    const size_t first_size = strlen(first);
+    const size_t size = first_size + sizeof(fixed) - 1;
+    char* pipeline = malloc(size);
+    require(pipeline != NULL, "allocate request pipeline");
+    memcpy(pipeline, first, first_size);
+    memcpy(pipeline + first_size, fixed, sizeof(fixed) - 1);
 
-static void send_pipeline(void* arg) {
-    const pipeline_sender_t* sender = arg;
-    const int64_t size = sizeof(request_pipeline) - 1;
-    if (!sender->fragmented) {
-        require(keel_tcp_send_bytes(sender->fd, request_pipeline, size) == size, "write pipelined requests");
-        return;
-    }
-    for (int64_t i = 0; i < size; ++i) {
-        require(keel_tcp_send_bytes(sender->fd, request_pipeline + i, 1) == 1, "write fragmented request");
-        sleep_us(200);
-    }
-}
-
-static void test_pipelined(bool fragmented) {
     peers_t peers = open_peers();
     const int64_t wire = open_wire(&peers.server, 0);
-    pipeline_sender_t sender = {peers.client, fragmented};
-    worker_t worker;
-    start_worker(&worker, send_pipeline, &sender);
-    expect_frame(wire, chunked, 0);
+    require(keel_tcp_send_bytes(peers.client, pipeline, (int64_t)size) == (int64_t)size,
+            "write pipelined requests");
+    free(pipeline);
+    expect_frame(wire, first, 0);
     expect_frame(wire, fixed, 0);
-    join_worker(&worker);
     keel_http_wire_destroy(wire);
     close_peers(&peers);
+}
+
+static void test_fragmented_pipeline(void) {
+    const char format[] = REQUEST_HEAD "X-Pad: %*s\r\nTransfer-Encoding: Chunked\r\n\r\n"
+                          "%x;tag=\"a\\\"b\"\r\n%0*d\r\n0\r\nX-Trace: done\r\n\r\n";
+    /* Queue the whole pipeline. The header exceeds the 16 KiB receive
+     * buffer and the chunk extends past its first growth to 32 KiB. */
+    enum { header_padding = 16 * 1024, chunk_size = 20 * 1024 };
+    char first[header_padding + chunk_size + sizeof(format)];
+    const int size = snprintf(first, sizeof(first), format, header_padding, "",
+                              (unsigned)chunk_size, chunk_size, 0);
+    require(size > 0 && (size_t)size < sizeof(first), "format fragmented request");
+    test_pipelined(first);
 }
 
 static void reject_frame(const char* bytes, int64_t size, int32_t expected, int64_t limit) {
@@ -895,8 +887,8 @@ static void test_idle_https_shutdown(const certs_t* certs) {
 
 int main(void) {
     test_chunk_codec();
-    test_pipelined(false);
-    test_pipelined(true);
+    test_pipelined(chunked);
+    test_fragmented_pipeline();
     test_rejection();
     test_response_writer_bytes();
     test_response_writer_rejects();
