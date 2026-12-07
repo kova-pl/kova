@@ -862,20 +862,21 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
             host_frontend_begin(project, frontend_cache_options_key(command, opts, project, input))
         }
     }
-    let mut kir: String = ""
-    if cache_open != 0 && unsafe { host_frontend_mode() } == 1 {
-        kir = unsafe { host_frontend_kir() }
-    } else {
-        kir = compile_input(input, project, testing, opts, timings, cache_open, 0, false)
-    }
+    let cache_mode = if cache_open != 0 { unsafe { host_frontend_mode() } } else { 0 }
+    let kir = if cache_mode == 1 { unsafe { host_frontend_kir() } }
+        else { compile_input(input, project, testing, opts, timings, cache_open, 0, false) }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
-    // Cached programs cross the same trust boundary as newly emitted KIR.
-    let verification = st_new(false)
-    write_state_cell(verification.json_diagnostics, flag(opts.json_diagnostics))
-    if !kir_verify_report(verification, kir, input) {
-        if opts.json_diagnostics { println(diagnostic_json(verification, input)) }
-        return 1
+    // compile_input verifies fresh KIR before stripping location comments.
+    // Cache hits, spliced programs and appended Wasm contracts need their
+    // final form verified here.
+    if cache_mode != 0 || opts.wasm_chunks == "layered" || opts.wasm_trace {
+        let verification = st_new(false)
+        write_state_cell(verification.json_diagnostics, flag(opts.json_diagnostics))
+        if !kir_verify_report(verification, kir, input) {
+            if opts.json_diagnostics { println(diagnostic_json(verification, input)) }
+            return 1
+        }
     }
     let uses_codegen_project = opts.wasm_chunks == "layered" || opts.wasm_trace ||
         opts.obs_anchors != "" || opts.verify_perf_lock || opts.probe != ""
