@@ -26,6 +26,7 @@
 #include <stddef.h>
 #include <spawn.h>
 #include <sys/file.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -214,6 +215,78 @@ int64_t keel_rt_host_file_size(const char *path) {
     struct stat info;
     return stat(path, &info) == 0 && S_ISREG(info.st_mode) ? info.st_size : 0;
 #endif
+}
+
+int32_t keel_rt_host_frozen_read(const char *path, int64_t limit,
+                                 int64_t map_threshold, int64_t view[2]) {
+#if defined(_WIN32)
+    wchar_t *wide = host_wide(path);
+    if (!wide) return -1;
+    FILE *file = _wfopen(wide, L"rb");
+    free(wide);
+    if (!file) return -1;
+    struct _stat64 info;
+    int stat_ok = _fstat64(_fileno(file), &info) == 0 &&
+                  (info.st_mode & _S_IFMT) == _S_IFREG;
+    /* A private buffer lets the publisher replace the file while a view is live. */
+    (void)map_threshold;
+#else
+    FILE *file = fopen(path, "rb");
+    if (!file) return -1;
+    const int fd = fileno(file);
+    struct stat info;
+    int stat_ok = fstat(fd, &info) == 0 && S_ISREG(info.st_mode);
+#endif
+    int32_t result = -2;
+    if (!stat_ok || info.st_size < 0) goto done;
+    if (info.st_size > limit || (uint64_t)info.st_size > SIZE_MAX) {
+        result = -4;
+        goto done;
+    }
+    const size_t size = (size_t)info.st_size;
+    void *data = NULL;
+#if !defined(_WIN32)
+    if (size != 0 && info.st_size >= map_threshold) {
+        data = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (data == MAP_FAILED) goto done;
+        result = 1;
+        goto success;
+    }
+#endif
+    if (size != 0) {
+        data = malloc(size);
+        if (!data) {
+            result = -3;
+            goto done;
+        }
+        if (fread(data, 1, size, file) != size) {
+            free(data);
+            goto done;
+        }
+    }
+    result = 0;
+#if !defined(_WIN32)
+success:
+#endif
+    view[0] = (int64_t)(intptr_t)data;
+    view[1] = info.st_size;
+done:
+    fclose(file);
+    return result;
+}
+
+void keel_rt_host_frozen_release(int64_t address, int64_t size, int32_t mapped) {
+    void *data = (void *)(intptr_t)address;
+#if defined(_WIN32)
+    (void)size;
+    (void)mapped;
+#else
+    if (mapped) {
+        munmap(data, (size_t)size);
+        return;
+    }
+#endif
+    free(data);
 }
 
 int keel_rt_host_executable_access(const char *path) {
