@@ -253,41 +253,44 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
             for name, job in self.jobs.items()
             if job.get("runs-on") == "macos-15"
         }
-        self.assertEqual(
-            set(macos_jobs), {"macos-arm64-build", "macos-arm64-tests"}
-        )
+        self.assertEqual(set(macos_jobs), {"macos-arm64-build"})
+        self.assertNotIn("macos-arm64-tests", self.jobs)
+        self.assertNotIn("macos-arm64-tests", self.text)
         self.assertNotIn("macos-arm64-extras", self.jobs)
         self.assertNotIn("macos-arm64-extras", self.text)
 
         build = macos_jobs["macos-arm64-build"]
-        tests = macos_jobs["macos-arm64-tests"]
+        self.assertEqual(build["runs-on"], "macos-15")
+        self.assertEqual(build["timeout-minutes"], 120)
         self.assertNotIn("strategy", build)
-        self.assertFalse(tests["strategy"]["fail-fast"])
-        self.assertEqual(tests["strategy"]["matrix"]["shard"], [1, 2])
-
-        allocations = 1 + len(tests["strategy"]["matrix"]["shard"])
-        self.assertEqual(allocations, 3)
 
     def test_macos_shards_cover_every_ctest_test_exactly_once(self):
-        steps = self.jobs["macos-arm64-tests"]["steps"]
-        test_step = next(
-            step for step in steps
-            if step.get("name") == "Test the public Stage-1 compiler and native libraries"
-        )
-        self.assertNotIn("continue-on-error", test_step)
-        self.assertIn("set -euo pipefail", test_step["run"])
+        steps = self.jobs["macos-arm64-build"]["steps"]
+        step_names = [
+            "Test the public Stage-1 compiler and native libraries "
+            "(shard 1: CGU and odd)",
+            "Test the public Stage-1 compiler and native libraries "
+            "(shard 2: even)",
+        ]
+        names = [step.get("name") for step in steps]
+        for name in step_names:
+            self.assertEqual(names.count(name), 1)
+        test_steps = [steps[names.index(name)] for name in step_names]
+        for test_step in test_steps:
+            self.assertEqual(test_step["if"], "github.event_name != 'push'")
+            self.assertNotIn("continue-on-error", test_step)
+            self.assertIn("set -euo pipefail", test_step["run"])
 
-        calls = {
-            shard: self.run_macos_ctest_step(test_step, shard)
-            for shard in (1, 2)
-        }
+        calls = [self.run_macos_ctest_step(test_step) for test_step in test_steps]
         cgu = "^keelc_cgu_codegen_tests$"
-        self.assertEqual(calls[1], [
-            ["--preset", "macos-arm64-release", "-R", cgu],
-            ["--preset", "macos-arm64-release", "-E", cgu, "-I", "1,,2"],
-        ])
-        self.assertEqual(calls[2], [
-            ["--preset", "macos-arm64-release", "-E", cgu, "-I", "2,,2"],
+        self.assertEqual(calls, [
+            [
+                ["--preset", "macos-arm64-release", "-R", cgu],
+                ["--preset", "macos-arm64-release", "-E", cgu, "-I", "1,,2"],
+            ],
+            [
+                ["--preset", "macos-arm64-release", "-E", cgu, "-I", "2,,2"],
+            ],
         ])
 
         non_cgu = ["alpha", "beta", "gamma", "delta", "epsilon"]
@@ -298,15 +301,15 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
                 + non_cgu[cgu_index:]
             )
             selected = []
-            for shard in (1, 2):
-                for command in calls[shard]:
+            for shard_calls in calls:
+                for command in shard_calls:
                     names = self.select_ctest_tests(tests, command)
                     self.assertTrue(names)
                     selected.extend(names)
             self.assertCountEqual(selected, tests)
 
     def test_macos_extras_are_required_steps_on_second_shard(self):
-        steps = self.jobs["macos-arm64-tests"]["steps"]
+        steps = self.jobs["macos-arm64-build"]["steps"]
         names = [step.get("name") for step in steps]
         expected = {
             "Run discovered pure-Kova test suites":
@@ -319,12 +322,19 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
             with self.subTest(step=name):
                 self.assertEqual(names.count(name), 1)
                 step = steps[names.index(name)]
-                self.assertEqual(step["if"], "matrix.shard == 2")
+                self.assertEqual(step["if"], "github.event_name != 'push'")
                 self.assertFalse(step.get("continue-on-error", False))
                 self.assertEqual(step["run"], command)
 
+        ctest_names = (
+            "Test the public Stage-1 compiler and native libraries "
+            "(shard 1: CGU and odd)",
+            "Test the public Stage-1 compiler and native libraries "
+            "(shard 2: even)",
+        )
+        last_ctest = max(names.index(name) for name in ctest_names)
         self.assertLess(
-            names.index("Test the public Stage-1 compiler and native libraries"),
+            last_ctest,
             names.index("Run discovered pure-Kova test suites"),
         )
         self.assertLess(
@@ -353,11 +363,27 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
 
     def test_macos_required_gate_waits_for_build_job(self):
         gate = self.jobs["macos-arm64"]
-        self.assertEqual(gate["needs"], ["macos-arm64-build", "macos-arm64-tests"])
+        self.assertEqual(gate["needs"], ["macos-arm64-build"])
         self.assertEqual(gate.get("name", "macos-arm64"), "macos-arm64")
+        self.assertEqual(gate["runs-on"], "ubuntu-24.04")
+        self.assertEqual(
+            gate["if"],
+            "always() && (github.event_name != 'pull_request' "
+            "|| !github.event.pull_request.draft)",
+        )
+        gate_step = next(
+            step for step in gate["steps"]
+            if step.get("name") == "Require every platform job to pass"
+        )
+        self.assertNotIn("if", gate_step)
+        self.assertNotIn("continue-on-error", gate_step)
+        self.assertEqual(
+            gate_step["env"]["RESULTS"], "${{ join(needs.*.result, ' ') }}"
+        )
+        self.assertIn('if [[ "$result" != success ]]', gate_step["run"])
 
     @staticmethod
-    def run_macos_ctest_step(step, shard: int):
+    def run_macos_ctest_step(step):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             log = root / "ctest-calls"
@@ -375,7 +401,6 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
                     "BUILD_DIR": "build/macos-arm64-release",
                     "CTEST_LOG": str(log),
                     "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
-                    "SHARD": str(shard),
                 },
                 check=True,
                 capture_output=True,
