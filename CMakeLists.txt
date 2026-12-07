@@ -1157,6 +1157,10 @@ foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo std_sql_real_dem
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}.keel")
     set_tests_properties(keelc_${_fixture} PROPERTIES TIMEOUT 120)
 endforeach()
+add_test(NAME keelc_std_sql_compile_fail
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+            "${_keel_public_exe}" sql-compile-fail)
+set_tests_properties(keelc_std_sql_compile_fail PROPERTIES TIMEOUT 120)
 foreach(_fixture IN ITEMS cmap frozen)
     add_test(NAME keelc_std_${_fixture}_publication COMMAND "${_keel_public_exe}" test
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}.keel")
