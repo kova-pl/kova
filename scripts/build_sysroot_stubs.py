@@ -2,8 +2,8 @@
 """Generate compact (< 1.5 MiB compressed) self-contained SDK sysroot/CRT link stubs [KOV-1031].
 
 Layout produced under <output_root> (installed into <sdk>/lib/sysroot/):
-  - linux-x86_64-musl/  : rcrt1.o, crt1.o, Scrt1.o, crti.o, crtn.o, libc.a, libunwind.a, empty lib{m,pthread,dl,rt}.a
-  - linux-aarch64-musl/ : rcrt1.o, crt1.o, Scrt1.o, crti.o, crtn.o, libc.a, libunwind.a, empty lib{m,pthread,dl,rt}.a
+  - linux-x86_64-musl/  : rcrt1.o, crt1.o, Scrt1.o, crti.o, crtn.o, libc.a, libunwind.a, optional libcompiler_rt.a, empty lib{m,pthread,dl,rt}.a
+  - linux-aarch64-musl/ : rcrt1.o, crt1.o, Scrt1.o, crti.o, crtn.o, libc.a, libunwind.a, optional libcompiler_rt.a, empty lib{m,pthread,dl,rt}.a
   - macos-aarch64/usr/lib/libSystem.tbd (+ macos-aarch64/libSystem.tbd)
   - windows-x86_64/     : kernel32.lib, ntdll.lib, ws2_32.lib, bcrypt.lib, advapi32.lib,
                           synchronization.lib, ucrt.lib, libucrt.lib, vcruntime.lib,
@@ -290,6 +290,12 @@ def build_linux_musl_sysroot(dest_dir, arch, musl_lib_dir=None, unwind_archive=N
             src = selected / "crt1.o"
         target = dest_dir / obj
         shutil.copyfile(src, target)
+        strip_debug(target, strip_tool)
+
+    builtins = selected / "libcompiler_rt.a"
+    if builtins.is_file():
+        target = dest_dir / builtins.name
+        shutil.copyfile(builtins, target)
         strip_debug(target, strip_tool)
 
     for empty_lib in ("libm.a", "libpthread.a", "libdl.a", "librt.a", "libxnet.a"):

@@ -135,7 +135,7 @@ verify_sdk() {
     fi
     if [[ "$OS_KIND" == "linux" ]]; then
         local crt
-        for crt in crt1.o crti.o crtn.o libc.a; do
+        for crt in crt1.o crti.o crtn.o libc.a libcompiler_rt.a; do
             if [[ ! -f "$MUSL_DIR/lib/$crt" ]]; then
                 echo "error: musl sysroot at $MUSL_DIR is missing lib/$crt" >&2
                 return 1
@@ -296,7 +296,10 @@ if [[ "$OS_KIND" == "linux" ]]; then
         -DCMAKE_INSTALL_PREFIX="$MUSL_DIR"
     cmake --build "$WORK/builtins-build" -j "$JOBS"
     cmake --install "$WORK/builtins-build"
-    find "$MUSL_DIR" -name 'libclang_rt.builtins*.a' -exec cp -f {} "$SDK_DIR/lib/" \;
+    builtins=$(find "$MUSL_DIR" -type f -name 'libclang_rt.builtins*.a' -print -quit)
+    test -n "$builtins"
+    cp -f "$builtins" "$SDK_DIR/lib/"
+    cp -f "$builtins" "$MUSL_DIR/lib/libcompiler_rt.a"
 
     RT_COMMON_FLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O2 -fPIC"
     cmake -S "$WORK/llvm-src/runtimes" -B "$WORK/cxx-build" -G Ninja \

@@ -54,7 +54,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"!<arch>\n")
             (musl / "lib").mkdir(parents=True, exist_ok=True)
-            for crt in ("crt1.o", "crti.o", "crtn.o", "libc.a"):
+            for crt in ("crt1.o", "crti.o", "crtn.o", "libc.a", "libcompiler_rt.a"):
                 (musl / "lib" / crt).write_bytes(b"stub")
 
             ok = self.run_setup(
