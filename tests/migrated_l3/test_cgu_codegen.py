@@ -220,20 +220,20 @@ ATTR fn marker export "open_world_marker"
 """
 
 
-def synthetic_kir(mutate=False):
+def synthetic_kir(mutate=False, *, helpers=200, steps=50):
     lines = ["KIR 2"]
-    for function in range(200):
+    for function in range(helpers):
         lines.append(f"FN helper_{function} i64 x:i64")
-        for step in range(50):
+        for step in range(steps):
             operand = "x" if step == 0 else f"v{step - 1}"
             value = step + 1
             if mutate and function == 97 and step == 0:
                 value += 1
             lines.append(f"LET v{step} i64 (bin + (var {operand}) (int {value}))")
-        if function < 199:
-            lines.append(f"RET (call helper_{function + 1} (var v49))")
+        if function + 1 < helpers:
+            lines.append(f"RET (call helper_{function + 1} (var v{steps - 1}))")
         else:
-            lines.append("RET (var v49)")
+            lines.append(f"RET (var v{steps - 1})")
         lines.append("ENDFN")
     lines.extend([
         "FN main i64",
@@ -315,7 +315,8 @@ class CguCodegenTests(unittest.TestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.suite = Path(directory.name).resolve()
         cls.env = dict(os.environ)
-        for name in ("KEEL_CGU_COUNT", "KEEL_CORO_MODE", "KEEL_SANITIZE_MEM", "KEEL_TEST_CGU_COMPILER_DIGEST"):
+        for name in ("KEEL_CGU_COUNT", "KEEL_CGU_JOBS", "KEEL_CORO_MODE", "KEEL_SANITIZE_MEM",
+                     "KEEL_TEST_CGU_COMPILER_DIGEST"):
             cls.env.pop(name, None)
         cls.env.update(
             KEEL_BACKEND_RSP=str(cls.backend_rsp),
@@ -526,7 +527,7 @@ class CguCodegenTests(unittest.TestCase):
         kir = "KIR 2\nFN main i64\nRET (call part0)\nENDFN\n" + "".join(
             f"FN part{i} i64\nRET (int 42)\nENDFN\n" for i in range(16)
         )
-        _, native, _ = self.build(kir, "target-native")
+        _, native, _ = self.build(kir, "target-native", cgu_count=2)
         self.all_misses(native, 2)
         total = native["cgu_total"]
         for target in WASM_TARGETS:
@@ -601,18 +602,19 @@ CTX_SLOT other "widget-fp" "widget.slot"
         single_run = self.run_binary(single_exe)
         self.assertTrue(single_run[1], single_run)
 
-        sharded_exe, cold, _ = self.build(original, "sharded")
-        self.all_misses(cold, 8)
+        cgu_count = 4 if sys.platform == "win32" else None
+        sharded_exe, cold, _ = self.build(original, "sharded", cgu_count=cgu_count)
+        self.all_misses(cold, 4)
         self.assertEqual(self.run_binary(sharded_exe), single_run)
 
-        _, warm, _ = self.build(original, "sharded")
+        _, warm, _ = self.build(original, "sharded", cgu_count=cgu_count)
         total = cold["cgu_total"]
         self.all_hits(warm, total)
         relocated = original.replace("KIR 2\n", 'KIR 2\n; @file 0 "/tmp/other-workspace/src/module.keel"\n', 1)
-        _, moved, _ = self.build(relocated, "relocated")
+        _, moved, _ = self.build(relocated, "relocated", cgu_count=cgu_count)
         self.all_hits(moved, total)
 
-        changed_exe, changed, _ = self.build(mutated, "mutated")
+        changed_exe, changed, _ = self.build(mutated, "mutated", cgu_count=cgu_count)
         changed_single, _, _ = self.build(mutated, "mutated-single", extra=self.work / "mutated-single.o")
         self.one_miss(changed, total)
         if sys.platform == "win32":
@@ -638,9 +640,10 @@ CTX_SLOT other "widget-fp" "widget.slot"
 
     def test_default_debug_cache(self):
         kir = synthetic_kir()
-        _, cold, _ = self.build(kir, "debug-default", mode="debug")
-        self.all_misses(cold, 8)
-        executable, warm, _ = self.build(kir, "debug-default", mode="debug")
+        cgu_count = 4 if sys.platform == "win32" else None
+        _, cold, _ = self.build(kir, "debug-default", mode="debug", cgu_count=cgu_count)
+        self.all_misses(cold, 4)
+        executable, warm, _ = self.build(kir, "debug-default", mode="debug", cgu_count=cgu_count)
         self.all_hits(warm, cold["cgu_total"])
         if sys.platform == "darwin":
             debug_map = self.command("nm", "-ap", executable).stdout.decode()
@@ -649,6 +652,44 @@ CTX_SLOT other "widget-fp" "widget.slot"
             self.assertGreaterEqual(len(objects), 2, debug_map)
             for obj in objects:
                 self.assertTrue((self.work / obj).is_file(), obj)
+
+    def test_release_adaptive_cgu_boundaries(self):
+        for definitions, count in ((63, 0), (64, 4), (255, 4), (256, 8)):
+            with self.subTest(definitions=definitions):
+                # Extern declarations do not contribute to the threshold.
+                kir = synthetic_kir(helpers=definitions - 1, steps=2)
+                kir += "".join(f"EXT unused_{i} void\n" for i in range(16))
+                output, stats, _ = self.build(kir, "tier", mode="release", cgu_count="auto")
+                self.assertEqual((stats["cgu_total"], stats["cgu_misses"]), (count, count), stats)
+                self.assertEqual(self.run_binary(output), (0, f"{1 + 3 * (definitions - 1)}\n".encode()))
+
+    def test_release_cgu_dispatch_and_worker_determinism(self):
+        # With three CGUs, private_remote is outside the vtable's owner.
+        kir = TRAIT_DISPATCH.replace("private_call", "private_remote") + """\
+FN main i64
+LET widget struct:Widget (struct Widget n=(int 42))
+LET hidden dyn:Hidden (make_dyn Hidden Widget (var widget))
+LET published dyn:Published (make_dyn Published Widget (var widget))
+EXPR (call print_i64 (call private_remote (var hidden)))
+EXPR (call print_i64 (call public_call (var published)))
+RET (int 0)
+ENDFN
+"""
+        kir += "".join(f"FN spare_{i} void\nENDFN\n" for i in range(64))
+        single, stats, _ = self.build(kir, "dispatch-single", mode="release", cgu_count=1)
+        self.assertEqual(stats["cgu_total"], 0, stats)
+        expected = self.run_binary(single)
+        self.assertEqual(expected, (0, b"42\n42\n"))
+        self.env["KEEL_CGU_JOBS"] = "1"
+        serial, stats, _ = self.build(kir, "dispatch", mode="release", cgu_count=3)
+        self.assertEqual(stats["cgu_total"], 3, stats)
+        self.assertEqual(self.run_binary(serial), expected)
+        serial_bytes = serial.read_bytes()
+        self.env["KEEL_CGU_JOBS"] = "3"
+        parallel, stats, _ = self.build(kir, "dispatch", mode="release", cgu_count=3)
+        self.assertEqual(stats["cgu_total"], 3, stats)
+        self.assertEqual(self.run_binary(parallel), expected)
+        self.assertEqual(parallel.read_bytes(), serial_bytes)
 
     def test_completed_poll_slot_ir(self):
         original = self.env.get("KEEL_CORO_MODE")

@@ -116,7 +116,7 @@ WHITE_BOX_GAPS = (
     "the CLI performs source-to-KIR compilation.",
     "test_module_manifest:113-117 — LLVM verification invalidation/reuse and "
     "-O2 total == 0. Partial CLI evidence: --verify-llvm produces 0 hits then "
-    "all hits; --opt=2 reports cgu_total == 0. Exact CodegenOptions.verify_llvm "
+    "all hits; --opt=2 does not reuse O0 objects. Exact CodegenOptions.verify_llvm "
     "fingerprint and materialized()/full_hit() predicates are internal.",
     "test_module_manifest:119-125 — missing object disables the skip and "
     "repair restores full hits. Partial CLI evidence: deleting a cgu-*.o "
@@ -418,7 +418,8 @@ class GlobalCacheCase(unittest.TestCase):
         worktree = self.make_worktree("worktree-opt")
         _, cold, _ = self.build(worktree, expect_cold=True)
         binary, optimized, _ = self.build(worktree, "program-opt", "--opt=2")
-        self.assertEqual(optimized["cgu_total"], 0, optimized)
+        self.assertEqual((optimized["cgu_total"], optimized["cgu_hits"], optimized["cgu_misses"]),
+                         (4, 0, 4), optimized)
         self.assertEqual(self.run_binary(binary), (41, ""))
 
     def test_missing_cgu_object_rebuilds_one_and_then_repairs(self) -> None:
