@@ -1132,7 +1132,7 @@ add_test(NAME keelc_analysis_worker
 # Keep concurrent CTest jobs from skewing the warm edit latency check.
 set_tests_properties(keelc_analysis_worker PROPERTIES RUN_SERIAL TRUE)
 
-# The snapshot and white-box fixtures share one self-linked compiler build.
+# The snapshot, codegen and white-box fixtures share one self-linked compiler build.
 # Serialize it with the scalar diagnostics compiler to bound peak build RAM.
 set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=1)
 set(_keel_stage1_test_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-test-harness")
@@ -1140,7 +1140,8 @@ set(_keel_stage1_test_exe "${_keel_stage1_test_dir}/stage1-tests${CMAKE_EXECUTAB
 set(_keel_stage1_test_fixtures
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/stage1_test_harness.keel"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kir_post_emit_verify_test.keel"
-    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/diag_type_name_stdin_test.keel")
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/diag_type_name_stdin_test.keel"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/cgu_codegen_probe.keel")
 file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
 add_custom_command(
@@ -1709,7 +1710,7 @@ int main(int argc, char** argv) {
     endforeach()
 endif()
 keel_add_migrated_l3_test(cgu_codegen "${_keel_public_exe}" "${_keel_backend_rsp}"
-    --llvm-as "${KEEL_L3_LLVM_AS}")
+    --llvm-as "${KEEL_L3_LLVM_AS}" --probe-harness "${_keel_stage1_test_exe}")
 keel_add_migrated_l3_test(debug_decode "${_keel_public_exe}" --backend-rsp "${_keel_backend_rsp}")
 foreach(suite IN ITEMS dwarf_debug llvm_ir_contracts)
     keel_add_migrated_l3_test(${suite} "${_keel_public_exe}" --llvm-opt "${KEEL_L3_LLVM_OPT}")
