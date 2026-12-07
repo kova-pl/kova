@@ -133,8 +133,8 @@ def index_entries(root: Path) -> dict[str, tuple[str, bytes]]:
 def dirty_paths(root: Path) -> set[str]:
     paths = set()
     for arguments in (
-        ("diff", "--name-only", "-z"),
-        ("diff", "--cached", "--name-only", "-z"),
+        ("diff-files", "--name-only", "-z", "--no-renames"),
+        ("diff-index", "--cached", "--name-only", "-z", "--no-renames", "HEAD", "--"),
     ):
         paths.update(git_paths(root, *arguments))
     return paths

@@ -140,6 +140,14 @@ class TreeHashTests(RepositoryFixture):
         self.write("src/runtime/new.c", "int added;\n")
         self.assertNotEqual(deleted["runtime_cache_key"], lock.cache_keys(self.root)["runtime_cache_key"])
 
+    def test_deletion_in_scoped_clean_tree_changes_only_scope(self):
+        baseline = lock.cache_keys(self.root)
+        (self.root / "stage1/compiler.keel").unlink()
+        changed = lock.cache_keys(self.root)
+        self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
+        self.assertEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
+        self.assertIn("deleted in the worktree", " ".join(changed["compiler_reasons"]))
+
     def test_symlink_worktree_change_is_reflected(self):
         baseline = lock.cache_keys(self.root)
         target = self.root / "native/llvm_bridge/llvm_bridge.cpp"
