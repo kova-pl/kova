@@ -24,6 +24,7 @@ import tempfile
 import time
 
 from bench_incremental_monorepo import write_workspace
+from migrate_v042_syntax import migrate
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -468,11 +469,32 @@ def monorepo_suite(trial):
     trial.compile("private-body-edit", workspace, output, skip=None if warm else "warm build failed")
 
 
+def stage_legacy_source(trial, relative_path, replacements=()):
+    source = (trial.args.fixtures / relative_path).read_text(encoding="utf-8")
+    for old, new in replacements:
+        source = source.replace(old, new, 1)
+    migrated, issues = migrate(source)
+    unresolved = [issue for issue in issues if issue.status != "rewrite"]
+    if unresolved:
+        issue = unresolved[0]
+        raise ValueError(f"{relative_path}:{issue.line}:{issue.column}: {issue.reason}")
+    target = trial.directory / "fixtures" / relative_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(migrated, encoding="utf-8", newline="\n")
+    return target
+
+
 def compute_suite(trial):
-    fixtures = trial.args.fixtures
+    stage_legacy_source(trial, "cross_lang/b4_cpu_compute/cpu.keel")
+    cpu = stage_legacy_source(trial, "cross_lang/b4_cpu_compute/main.keel")
+    mixed = stage_legacy_source(trial, "bench_keel.keel", (
+        ("let server = try HttpServer.bind_loopback()", "let mut server = try HttpServer.bind_loopback()"),
+        # Both digest chains' buffers accumulate until the batch is reset.
+        ("let arena = ArenaMgr.create(65536)", "let arena = ArenaMgr.create(262144)"),
+    ))
     workloads = (
-        ("B4 CPU", fixtures / "cross_lang/b4_cpu_compute/main.keel", b"K"),
-        ("bench_keel", fixtures / "bench_keel.keel", b""),
+        ("B4 CPU", cpu, b"K"),
+        ("bench_keel", mixed, b""),
     )
     for name, source, stdin in workloads:
         output = trial.directory / f"{name}.exe"
@@ -498,7 +520,11 @@ def write_json_fixture(path, count):
 
 
 def json_suite(trial):
-    source = trial.args.fixtures / "b7_json_string_cow/keel/main.keel"
+    source = stage_legacy_source(trial, "b7_json_string_cow/keel/main.keel", (
+        ("let count = parse_i64(argv.get(2) orelse { return 1 }) orelse { return 1 }",
+         "let Some(count_arg) = argv.get(2) else { return 1 }\n"
+         "    let Some(count) = parse_i64(count_arg) else { return 1 }"),
+    ))
     output = trial.directory / "json.exe"
     fixture = trial.directory / "orders.ndjson"
     write_json_fixture(fixture, trial.args.json_records)
@@ -506,7 +532,7 @@ def json_suite(trial):
     for phase in ("json", "unique_inplace", "shared_read", "fork_write"):
         command = [output, phase, trial.args.json_records]
         if phase == "json":
-            command.append(fixture)
+            command.append(fixture.name)
         trial.measure(f"B7 {phase} run", command, skip=None if built else "compile failed")
 
 
@@ -595,6 +621,9 @@ def render_markdown(report):
         "Job peaks are kernel-reported committed memory. I/O includes process-tree transfers, "
         "including captured output. Filesystem writeback and physical disk traffic require storage tracing. "
         "File footprints are logical sizes. Cold builds start with empty compiler caches.", "",
+        "Native compute and JSON sources are staged with the repo's legacy syntax migration. "
+        "The mixed benchmark uses a 256 KiB hash arena per batch. B7 uses generated NDJSON, "
+        "and successive builds in a suite share its cache.", "",
         "| " + " | ".join(columns) + " |",
         "| " + " | ".join(["---"] * 5 + ["---:"] * len(RESOURCE_COLUMNS)) + " |",
     ]
@@ -642,7 +671,15 @@ def main(argv=None):
                     modes = ("0", "1") if repetition % 2 else ("1", "0")
                 for mode in modes:
                     directory = Path(scratch) / f"{suite}-{repetition}-{mode}"
-                    RUN_SUITES[suite](Trial(args, profiler, directory, rows, suite, repetition, mode))
+                    trial = Trial(args, profiler, directory, rows, suite, repetition, mode)
+                    try:
+                        RUN_SUITES[suite](trial)
+                    except (OSError, ValueError) as error:
+                        rows.append({
+                            "suite": suite, "scenario": "setup", "repeat": repetition,
+                            "cache_accel": mode, "status": "error", "error": str(error),
+                        })
+                        print(f"  {error}", file=sys.stderr, flush=True)
     report = {
         "schema_version": 1,
         "environment": {
