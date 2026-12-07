@@ -1,11 +1,7 @@
-#if defined(__linux__)
-#ifndef _GNU_SOURCE
+#if defined(__linux__) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE
-#endif
-#elif defined(__APPLE__)
-#ifndef _DARWIN_C_SOURCE
+#elif defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
 #define _DARWIN_C_SOURCE
-#endif
 #endif
 
 #include "keel/runtime/rt_obs_stub.h"
@@ -31,7 +27,6 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #if !defined(_WIN32)
 #include <errno.h>
 #include <fcntl.h>
-#include <limits.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -41,7 +36,7 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
-#if !defined(__linux__)
+#if !defined(__linux__) && !defined(__APPLE__)
 #include <sys/wait.h>
 #endif
 #if defined(__linux__)
@@ -52,17 +47,6 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 
 #if defined(__BYTE_ORDER__) && __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
 #error "KeelObsWire requires a little-endian target"
-#endif
-
-#if !defined(_WIN32)
-#if defined(__APPLE__)
-#define OBS_MAP_ANON MAP_ANON
-#define OBS_RING_RELEASE MADV_FREE_REUSABLE
-#define OBS_RING_REUSE MADV_FREE_REUSE
-#else
-#define OBS_MAP_ANON MAP_ANONYMOUS
-#define OBS_RING_RELEASE MADV_DONTNEED
-#endif
 #endif
 
 _Static_assert(sizeof(keel_obs_wire_hdr_t) == 32, "wire header layout");
@@ -169,7 +153,7 @@ size_t keel_obs_pal_size(void) {
 bool keel_obs_pal_initialize(keel_obs_stub_t *stub) {
 #if !defined(_WIN32)
     stub->rings = mmap(NULL, stub->ring_bytes, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | OBS_MAP_ANON, -1, 0);
+                       MAP_PRIVATE | MAP_ANON, -1, 0);
     if (stub->rings == MAP_FAILED) return false;
     stub->listener = -1;
     stub->peer_uid = stub->config.peer_uid_configured ? (uid_t)stub->config.peer_uid : geteuid();
@@ -203,7 +187,7 @@ bool keel_obs_pal_warm(keel_obs_stub_t *stub) {
     stub->rings = malloc(stub->ring_bytes);
     if (!stub->rings) return false;
 #elif defined(__APPLE__)
-    madvise(stub->rings, stub->ring_bytes, OBS_RING_REUSE);
+    madvise(stub->rings, stub->ring_bytes, MADV_FREE_REUSE);
 #endif
     /* Fault in the reserved pages before workers publish events. */
     for (size_t i = 0; i < stub->ring_bytes; i += 4096)
@@ -212,8 +196,10 @@ bool keel_obs_pal_warm(keel_obs_stub_t *stub) {
 }
 
 void keel_obs_pal_reclaim(keel_obs_stub_t *stub) {
-#if !defined(_WIN32)
-    madvise(stub->rings, stub->ring_bytes, OBS_RING_RELEASE);
+#if defined(__APPLE__)
+    madvise(stub->rings, stub->ring_bytes, MADV_FREE_REUSABLE);
+#elif !defined(_WIN32)
+    madvise(stub->rings, stub->ring_bytes, MADV_DONTNEED);
 #else
     free(stub->rings);
     stub->rings = NULL;
@@ -251,19 +237,19 @@ static bool peer_matches(int fd, uid_t expected) {
 }
 
 static socklen_t uds_address(struct sockaddr_un *addr, int directory_fd, const char *name) {
-    const size_t name_length = strnlen(name, sizeof(addr->sun_path));
-    if (name_length == sizeof(addr->sun_path))
-        return 0;
+    size_t len = strnlen(name, sizeof(addr->sun_path));
+    if (!len || len == sizeof(addr->sun_path)) return 0;
 #if defined(__linux__)
-    const int len = snprintf(addr->sun_path, sizeof(addr->sun_path), "/proc/self/fd/%d/%s",
-                             directory_fd, name);
-    if (len < 0 || (size_t)len >= sizeof(addr->sun_path))
-        return 0;
+    if (directory_fd >= 0) {
+        const int written = snprintf(addr->sun_path, sizeof(addr->sun_path), "/proc/self/fd/%d/%s",
+                                     directory_fd, name);
+        if (written < 0 || (size_t)written >= sizeof(addr->sun_path)) return 0;
+        len = (size_t)written;
+    } else
 #else
     (void)directory_fd;
-    const size_t len = name_length;
-    memcpy(addr->sun_path, name, len + 1);
 #endif
+        memcpy(addr->sun_path, name, len + 1);
     addr->sun_family = AF_UNIX;
     const socklen_t size = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + len + 1);
 #ifdef __APPLE__
@@ -325,100 +311,75 @@ static void uds_close_fd(void *context) {
 /* Darwin exports this per-thread working-directory SPI from libSystem. */
 extern int pthread_fchdir_np(int fd);
 
-typedef struct {
-    int socket_fd;
-    int directory_fd;
-    int result_fd;
-    struct sockaddr_un address;
-    socklen_t length;
-    uint64_t expires;
-} uds_connector_t;
-
 enum { UDS_CONNECT_FAILED, UDS_CONNECT_DONE, UDS_CONNECT_PENDING };
 
-static void *uds_run_connector(void *context) {
-    uds_connector_t *job = context;
-    unsigned char result = UDS_CONNECT_FAILED;
+typedef struct {
+    bool (*pipe)(int *);
+    bool (*spawn)(void *);
+    bool (*enter)(int, uint64_t);
+    int (*dup)(int);
+    int (*connect)(int, const void *, uint32_t);
+    int (*setcancelstate)(int, int *);
+    int (*close)(int);
+    ssize_t (*read)(int, void *, size_t);
+    ssize_t (*write)(int, const void *, size_t);
+    int *(*error)(void);
+} obs_darwin_connector_ops_t;
+
+void *keel_obs_darwin_connect_worker(void *job);
+int keel_obs_darwin_connect(int fd, int directory, const void *address, uint32_t size, uint64_t expires,
+                            int *fds, int cancel_state, const obs_uds_ops_t *ops,
+                            const obs_darwin_connector_ops_t *connector);
+
+static bool uds_darwin_enter(int directory, uint64_t expires) {
     sigset_t signals;
-    /* Host signal handlers must not run with the connector's private cwd. */
-    if (sigfillset(&signals) == 0 && pthread_sigmask(SIG_BLOCK, &signals, NULL) == 0 &&
-        obs_monotonic_now() < job->expires && pthread_fchdir_np(job->directory_fd) == 0 &&
-        obs_monotonic_now() < job->expires) {
-        if (connect(job->socket_fd, (const struct sockaddr *)&job->address, job->length) == 0)
-            result = UDS_CONNECT_DONE;
-        else if (errno == EINPROGRESS)
-            result = UDS_CONNECT_PENDING;
-    }
-    close(job->directory_fd);
-    close(job->socket_fd);
-    while (write(job->result_fd, &result, sizeof(result)) < 0 && errno == EINTR) {}
-    close(job->result_fd);
-    free(job);
-    return NULL;
+    return sigfillset(&signals) == 0 && pthread_sigmask(SIG_BLOCK, &signals, NULL) == 0 &&
+           obs_monotonic_now() < expires && pthread_fchdir_np(directory) == 0;
+}
+
+static int uds_darwin_dup(int fd) {
+    return fcntl(fd, F_DUPFD_CLOEXEC, 0);
+}
+
+static int uds_darwin_connect(int fd, const void *address, uint32_t size) {
+    if (connect(fd, address, size) == 0) return UDS_CONNECT_DONE;
+    return errno == EINPROGRESS ? UDS_CONNECT_PENDING : UDS_CONNECT_FAILED;
+}
+
+static bool uds_darwin_pipe(int *fds) {
+    if (pipe(fds) < 0) return false;
+    if (fcntl(fds[0], F_SETFD, FD_CLOEXEC) == 0 && fcntl(fds[1], F_SETFD, FD_CLOEXEC) == 0 &&
+        fcntl(fds[1], F_SETNOSIGPIPE, 1) == 0) return true;
+    close(fds[1]);
+    return false;
+}
+
+static bool uds_darwin_spawn(void *job) {
+    pthread_attr_t attrs;
+    if (pthread_attr_init(&attrs) != 0) return false;
+    pthread_t worker;
+    const bool started = pthread_attr_setdetachstate(&attrs, PTHREAD_CREATE_DETACHED) == 0 &&
+                         pthread_create(&worker, &attrs, keel_obs_darwin_connect_worker, job) == 0;
+    pthread_attr_destroy(&attrs);
+    return started;
 }
 
 static int uds_connect_relative(int fd, int directory_fd, const struct sockaddr_un *addr,
                                 socklen_t len, uint64_t expires) {
     int cancel_state;
-    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) != 0)
-        return -1;
-    int done[2];
-    if (pipe(done) < 0) {
-        pthread_setcancelstate(cancel_state, NULL);
-        return -1;
-    }
-
-    unsigned char result = UDS_CONNECT_FAILED;
-    uds_connector_t *job = NULL;
-    pthread_cleanup_push(uds_close_fd, &done[0]);
-    if (fcntl(done[0], F_SETFD, FD_CLOEXEC) < 0 ||
-        fcntl(done[1], F_SETFD, FD_CLOEXEC) < 0 ||
-        fcntl(done[1], F_SETNOSIGPIPE, 1) < 0)
-        goto finish;
-    job = malloc(sizeof(*job));
-    if (!job)
-        goto finish;
-    *job = (uds_connector_t){fcntl(fd, F_DUPFD_CLOEXEC, 0),
-                             fcntl(directory_fd, F_DUPFD_CLOEXEC, 0),
-                             done[1], *addr, len, expires};
-    /* The detached worker owns both duplicates and its result writer after
-     * launch. The exchange can close its own descriptors at the deadline. */
-    pthread_attr_t attrs;
-    if (job->socket_fd < 0 || job->directory_fd < 0 || pthread_attr_init(&attrs) != 0)
-        goto finish;
-    pthread_t worker;
-    const bool started = pthread_attr_setdetachstate(&attrs, PTHREAD_CREATE_DETACHED) == 0 &&
-                         pthread_create(&worker, &attrs, uds_run_connector, job) == 0;
-    pthread_attr_destroy(&attrs);
-    if (started) {
-        job = NULL;
-        done[1] = -1;
-        pthread_setcancelstate(cancel_state, NULL);
-        while (keel_obs_wire_wait(done[0], false, expires, &uds_ops)) {
-            unsigned char reported;
-            const ssize_t count = read(done[0], &reported, sizeof(reported));
-            if (count == sizeof(reported))
-                result = reported;
-            if (count >= 0 || errno != EINTR)
-                break;
-        }
-        pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
-    }
-
-finish:
-    if (job) {
-        if (job->socket_fd >= 0)
-            close(job->socket_fd);
-        if (job->directory_fd >= 0)
-            close(job->directory_fd);
-        free(job);
-    }
-    if (done[1] >= 0)
-        close(done[1]);
+    if (pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, &cancel_state) != 0) return -1;
+    static const obs_darwin_connector_ops_t connector = {
+        uds_darwin_pipe, uds_darwin_spawn, uds_darwin_enter, uds_darwin_dup, uds_darwin_connect,
+        pthread_setcancelstate, close, read, write, __error,
+    };
+    int fds[3] = {-1, -1, 0};
+    int result;
+    pthread_cleanup_push(uds_close_fd, &fds[0]);
+    result = keel_obs_darwin_connect(fd, directory_fd, addr, len, expires, fds, cancel_state, &uds_ops, &connector);
+    pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
     pthread_cleanup_pop(1);
     pthread_setcancelstate(cancel_state, NULL);
-    if (result == UDS_CONNECT_DONE)
-        return 0;
+    if (result == UDS_CONNECT_DONE) return 0;
     errno = result == UDS_CONNECT_PENDING ? EINPROGRESS : ECONNREFUSED;
     return -1;
 }
@@ -474,17 +435,7 @@ static int uds_connect_relative(int fd, int directory_fd, const struct sockaddr 
 static bool uds_connect(int fd, int directory_fd, const char *name, uint64_t expires) {
     struct sockaddr_un addr = {0};
     const socklen_t size = uds_address(&addr, directory_fd, name);
-    if (!size)
-        return false;
-#if !defined(__linux__)
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0)
-        return false;
-#endif
-#ifdef SO_NOSIGPIPE
-    const int enabled = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, sizeof(enabled)) < 0)
-        return false;
-#endif
+    if (!size || !socket_disable_sigpipe(fd)) return false;
 #if defined(__linux__)
     const int connected = connect(fd, (const struct sockaddr *)&addr, size);
 #elif defined(__APPLE__)
@@ -521,7 +472,11 @@ static int uds_open_socket(void) {
 #if defined(__linux__)
     return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 #else
-    return socket(AF_UNIX, SOCK_STREAM, 0);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0 || (fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 && fcntl(fd, F_SETFL, O_NONBLOCK) == 0))
+        return fd;
+    close(fd);
+    return -1;
 #endif
 }
 
@@ -560,24 +515,12 @@ size_t keel_obs_uds_exchange(int dir, const char *name, const keel_obs_uds_ident
 
 int keel_obs_listen(keel_obs_stub_t *stub, const char *path) {
     struct sockaddr_un addr = {0};
-    size_t len = strlen(path);
-    if (stub->listener >= 0 || !len || len >= sizeof(addr.sun_path))
-        return -1;
-    addr.sun_family = AF_UNIX;
-    memcpy(addr.sun_path, path, len + 1);
+    if (stub->listener >= 0 || !uds_address(&addr, -1, path)) return -1;
     int fd = uds_open_socket();
-    if (fd < 0)
-        return -1;
-#if !defined(__linux__)
-    addr.sun_len = sizeof(addr);
-    if (fcntl(fd, F_SETFD, FD_CLOEXEC) < 0 || fcntl(fd, F_SETFL, O_NONBLOCK) < 0) {
-        close(fd);
-        return -1;
-    }
-#endif
+    if (fd < 0) return -1;
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0) {
         if (chmod(path, 0600) == 0 && listen(fd, 16) == 0) {
-            memcpy(stub->socket_path, path, len + 1);
+            memcpy(stub->socket_path, addr.sun_path, sizeof(stub->socket_path));
             stub->listener = fd;
             return fd;
         }
@@ -591,14 +534,8 @@ static int serve_peer(keel_obs_stub_t *stub, int fd) {
     const struct timeval timeout = {0, 100000};
     if (!peer_matches(fd, stub->peer_uid) ||
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0)
-        return -1;
-#if defined(SO_NOSIGPIPE)
-    const int no_sigpipe = 1;
-    if (setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) < 0)
-        return -1;
-#endif
-
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0 ||
+        !socket_disable_sigpipe(fd)) return -1;
     obs_frame_t frame;
     return keel_obs_wire_serve(stub, fd, &frame, &uds_ops);
 }
