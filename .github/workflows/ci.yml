@@ -52,7 +52,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-24.04, macos-15]
+        runner: [ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     steps:
@@ -86,11 +86,11 @@ jobs:
       - name: Run prebuilt compiler smoke suites
         if: steps.prebuilt.outcome == 'success'
         shell: bash
-        env:
+        env: &prebuilt-smoke-env
           KOVA: ${{ steps.prebuilt.outputs.kova }}
           KEELC: ${{ steps.prebuilt.outputs.kova }}
           KEELC_BIN: ${{ steps.prebuilt.outputs.kova }}
-        run: |
+        run: &prebuilt-smoke-command |
           export PATH="$(dirname "$KOVA"):$PATH"
           kova --version
           kova test tests/fv_kova_corpus/verified_algorithms.kova
@@ -489,6 +489,44 @@ jobs:
     steps:
       - *checkout
 
+      - name: Read the pinned prebuilt SDK
+        id: stage0
+        shell: bash
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+
+          lock = json.loads(Path("bootstrap.lock").read_text(encoding="utf-8"))
+          print("version=" + lock["stage0_version"].removeprefix("v"))
+          print("digest=" + lock["artifacts"]["macos-arm64"]["sha256"])
+          PY
+
+      - name: Install prebuilt Kova
+        id: setup-kova
+        uses: kova-pl/setup-kova@main
+        with:
+          version: ${{ steps.stage0.outputs.version }}
+          token: ${{ github.token }}
+
+      - name: Locate the prebuilt SDK
+        id: prebuilt
+        shell: bash
+        env:
+          SETUP_KOVA_PATH: ${{ steps.setup-kova.outputs.kova-path }}
+          SETUP_KOVA_VERSION: ${{ steps.setup-kova.outputs.version }}
+          SETUP_KOVA_TARGET: ${{ steps.setup-kova.outputs.target }}
+          SETUP_KOVA_DIGEST: ${{ steps.setup-kova.outputs.digest }}
+          EXPECTED_DIGEST: ${{ steps.stage0.outputs.digest }}
+        run: |
+          test "$SETUP_KOVA_DIGEST" = "$EXPECTED_DIGEST"
+          python3 scripts/prepare_ci_kova.py
+
+      - name: Run prebuilt compiler smoke suites
+        shell: bash
+        env: *prebuilt-smoke-env
+        run: *prebuilt-smoke-command
+
       - &macos-tools
         name: Install build tools and LLVM
         run: |
@@ -513,8 +551,6 @@ jobs:
       - *cache-cas
       - *restore-stage1-objects
       - *restore-stage1-harness
-      - *setup-build-bootstrap
-      - *prepare-native-kova
       - *restore-runtime-core
 
       - name: Configure and build
