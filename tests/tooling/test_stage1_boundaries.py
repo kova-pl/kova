@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -157,18 +158,18 @@ class Stage1BoundaryTests(unittest.TestCase):
                 {frozenset({"dev_cache/main", "dev_cache/feature_gate/feature_gate"})},
             )
 
-        with self.subTest("nested layout preferred over flat"):
+        with self.subTest("flat layout preferred over nested"):
             root = self.temporary_repo()
             self.write_module(root, "stage1/layout/use.keel", "import target\n")
             self.write_module(
                 root,
                 "stage1/layout/target.keel",
-                "fn flat_target() -> i64 { return 0 }\n",
+                "import layout.use\n",
             )
             self.write_module(
                 root,
                 "stage1/layout/target/target.keel",
-                "import layout.use\n",
+                "fn nested_target() -> i64 { return 0 }\n",
             )
 
             result, report = self.audit_json(root)
@@ -176,7 +177,7 @@ class Stage1BoundaryTests(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertEqual(
                 {frozenset(cycle["scc"]) for cycle in report["cycles"]},
-                {frozenset({"layout/target/target", "layout/use"})},
+                {frozenset({"layout/target", "layout/use"})},
             )
 
     def test_singleton_self_loop(self):
@@ -274,6 +275,148 @@ class Stage1BoundaryTests(unittest.TestCase):
         }
         self.assertIn(("foo", "foo_sub", ("foo_sub", "foo")), inversions)
         self.assertIn(("foo", "foo_a", ("foo_a", "helper", "foo")), inversions)
+
+    def test_import_candidate_precedence(self):
+        resolve_import = runpy.run_path(str(SCRIPT))["resolve_import"]
+        root = self.temporary_repo()
+        source = self.write_module(
+            root,
+            "stage1/candidate_consumer.keel",
+            "fn consume() -> i64 { return 0 }\n",
+        )
+
+        with self.subTest("relative flat preferred over nested"):
+            flat = self.write_module(
+                root,
+                "stage1/relative_flat.keel",
+                "fn relative_flat() -> i64 { return 0 }\n",
+            )
+            self.write_module(
+                root,
+                "stage1/relative_flat/relative_flat.keel",
+                "fn nested_relative_flat() -> i64 { return 0 }\n",
+            )
+            self.assertEqual(resolve_import(source, "relative_flat", root), flat)
+
+        with self.subTest("relative nested fallback"):
+            nested = self.write_module(
+                root,
+                "stage1/relative_nested/relative_nested.keel",
+                "fn relative_nested() -> i64 { return 0 }\n",
+            )
+            self.assertEqual(resolve_import(source, "relative_nested", root), nested)
+
+        with self.subTest("relative entry-root leaf before nested"):
+            leaf = self.write_module(
+                root,
+                "stage1/entry_leaf.keel",
+                "fn entry_leaf() -> i64 { return 0 }\n",
+            )
+            self.write_module(
+                root,
+                "stage1/missing_relative/entry_leaf/entry_leaf.keel",
+                "fn nested_entry_leaf() -> i64 { return 0 }\n",
+            )
+            self.assertEqual(
+                resolve_import(source, "missing_relative.entry_leaf", root),
+                leaf,
+            )
+
+        with self.subTest("explicit stage1 flat preferred over nested"):
+            flat = self.write_module(
+                root,
+                "stage1/explicit_flat.keel",
+                "fn explicit_flat() -> i64 { return 0 }\n",
+            )
+            self.write_module(
+                root,
+                "stage1/explicit_flat/explicit_flat.keel",
+                "fn nested_explicit_flat() -> i64 { return 0 }\n",
+            )
+            self.assertEqual(resolve_import(source, "stage1.explicit_flat", root), flat)
+
+        with self.subTest("explicit stage1 nested fallback"):
+            nested = self.write_module(
+                root,
+                "stage1/explicit_nested/explicit_nested.keel",
+                "fn explicit_nested() -> i64 { return 0 }\n",
+            )
+            self.assertEqual(
+                resolve_import(source, "stage1.explicit_nested", root),
+                nested,
+            )
+
+        with self.subTest("explicit stage1 entry-root leaf before nested"):
+            leaf = self.write_module(
+                root,
+                "stage1/explicit_entry_leaf.keel",
+                "fn explicit_entry_leaf() -> i64 { return 0 }\n",
+            )
+            self.write_module(
+                root,
+                "stage1/explicit_missing/explicit_entry_leaf/explicit_entry_leaf.keel",
+                "fn nested_explicit_entry_leaf() -> i64 { return 0 }\n",
+            )
+            self.assertEqual(
+                resolve_import(
+                    source,
+                    "stage1.explicit_missing.explicit_entry_leaf",
+                    root,
+                ),
+                leaf,
+            )
+
+        with self.subTest("mounted roots prefer nested before flat"):
+            std_nested = self.write_module(
+                root,
+                "std/mounted_std/mounted_std.keel",
+                "fn mounted_std() -> i64 { return 0 }\n",
+            )
+            self.write_module(
+                root,
+                "std/mounted_std.keel",
+                "fn flat_std() -> i64 { return 0 }\n",
+            )
+            rt_nested = self.write_module(
+                root,
+                "rt/mounted_rt/mounted_rt.keel",
+                "fn mounted_rt() -> i64 { return 0 }\n",
+            )
+            self.write_module(
+                root,
+                "rt/mounted_rt.keel",
+                "fn flat_rt() -> i64 { return 0 }\n",
+            )
+
+            self.assertEqual(
+                resolve_import(source, "std.mounted_std", root),
+                std_nested,
+            )
+            self.assertEqual(
+                resolve_import(source, "rt.mounted_rt", root),
+                rt_nested,
+            )
+
+        with self.subTest("mounted roots use flat when nested is absent"):
+            std_flat = self.write_module(
+                root,
+                "std/flat_std.keel",
+                "fn flat_std_only() -> i64 { return 0 }\n",
+            )
+            rt_flat = self.write_module(
+                root,
+                "rt/flat_rt.keel",
+                "fn flat_rt_only() -> i64 { return 0 }\n",
+            )
+
+            self.assertEqual(
+                resolve_import(source, "std.flat_std", root),
+                std_flat,
+            )
+            self.assertEqual(
+                resolve_import(source, "rt.flat_rt", root),
+                rt_flat,
+            )
 
     def test_keelc_s1_entrypoint_direct_and_transitive_inversions(self):
         root = self.temporary_repo()

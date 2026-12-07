@@ -259,6 +259,27 @@ def module_candidates(base, parts):
     return nested, flat
 
 
+def relative_import_candidates(source, parts, stage1):
+    leaf = parts[-1] + ".keel"
+    return tuple(dict.fromkeys((
+        source.parent.joinpath(*parts[:-1], leaf),
+        stage1.joinpath(*parts[:-1], leaf),
+        stage1 / leaf,
+        source.parent.joinpath(*parts, leaf),
+        stage1.joinpath(*parts, leaf),
+    )))
+
+
+def stage1_import_candidates(parts, stage1):
+    relative = parts[1:]
+    leaf = parts[-1] + ".keel"
+    return tuple(dict.fromkeys((
+        stage1.joinpath(*relative[:-1], leaf),
+        stage1 / leaf,
+        stage1.joinpath(*relative, leaf),
+    )))
+
+
 def resolve_import(source, name, root):
     parts = tuple(name.split("."))
     if not parts or not all(identifier(part) for part in parts):
@@ -271,15 +292,11 @@ def resolve_import(source, name, root):
     if first == "rt" and len(parts) > 1:
         return first_module_path(module_candidates(root / "rt", parts[1:]))
     if first == "stage1" and len(parts) > 1:
-        return first_module_path(module_candidates(stage1, parts[1:]))
+        return first_module_path(stage1_import_candidates(parts, stage1))
     if first == "x" and len(parts) > 1:
         return None
 
-    candidates = []
-    for base in (source.parent, stage1):
-        candidates.extend(module_candidates(base, parts))
-    candidates.append(stage1.joinpath(parts[-1] + ".keel"))
-    return first_module_path(dict.fromkeys(candidates))
+    return first_module_path(relative_import_candidates(source, parts, stage1))
 
 
 def module_in_stage1(path, root):
