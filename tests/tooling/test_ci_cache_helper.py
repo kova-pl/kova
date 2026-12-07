@@ -363,7 +363,7 @@ class RoundTripTests(ArtifactFixture):
             windows=True,
         )
         restored = (self.destination / "keel_backend_libs.rsp").read_text()
-        self.assertIn(r"C:/work/build/libkeel_rt.a", restored)
+        self.assertIn(r"C:\work\build\libkeel_rt.a", restored)
 
     def test_windows_unquoted_backslash_paths_are_preserved(self):
         rsp = self.build / "keel_backend_libs.rsp"
