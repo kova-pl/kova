@@ -615,7 +615,11 @@ CTX_SLOT other "widget-fp" "widget.slot"
         changed_exe, changed, _ = self.build(mutated, "mutated")
         changed_single, _, _ = self.build(mutated, "mutated-single", extra=self.work / "mutated-single.o")
         self.one_miss(changed, total)
-        self.assertLessEqual(changed["llvm_codegen_us"], 180_000, changed)
+        if sys.platform == "win32":
+            # Each emission extracts and launches a statically linked worker.
+            self.assertLess(changed["llvm_codegen_us"], cold["llvm_codegen_us"], (changed, cold))
+        else:
+            self.assertLessEqual(changed["llvm_codegen_us"], 180_000, changed)
         changed_run = self.run_binary(changed_exe)
         self.assertEqual(changed_run, self.run_binary(changed_single))
         self.assertNotEqual(changed_run[1], single_run[1])
