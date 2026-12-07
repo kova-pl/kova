@@ -1,8 +1,7 @@
-"""Exercise the Stage-1 snapshot API with a local build's keelc and linker inputs."""
+"""Exercise the Stage-1 snapshot API through the shared test harness."""
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -10,25 +9,12 @@ from tempfile import TemporaryDirectory
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HARNESS = '''
-fn main() -> i64 {
-    let entry = unsafe { keel_argv(1) }
-    let arena = ArenaMgr.create(9223372036854775807)
-    defer arena.destroy()
-    return with (mem: arena) {
-        stage1_frontend(|| {
-            for flags in 0..4 { println(stage1_analyze_snapshot(entry, 0, flags)) }
-            return 0
-        })
-    }
-}
-'''
 
 
 def snapshots(harness, entry):
     result = subprocess.run(
-        [harness, entry], capture_output=True, encoding="utf-8",
-        env={**os.environ, "KEEL_KIR_LOCS": "1"}, timeout=30,
+        [harness, "snapshot", entry], capture_output=True, encoding="utf-8",
+        env={**os.environ, "KEEL_KIR_LOCS": "1", "KEEL_SOURCE_ROOT": str(ROOT)}, timeout=30,
     )
     assert result.returncode == 0, (f"{result.returncode:#x}", result.stdout, result.stderr)
     full, full_lints, check, check_lints = map(json.loads, result.stdout.splitlines())
@@ -99,24 +85,9 @@ def assert_const_continuations(compiler, harness, root):
 
 def main():
     compiler = Path(sys.argv[1]).resolve()
+    harness = Path(sys.argv[2]).resolve()
     with TemporaryDirectory() as directory:
         root = Path(directory)
-        sources = root / "stage1"
-        for tree in ("stage1", "std", "rt", "x"):
-            shutil.copytree(ROOT / tree, root / tree)
-        entry = sources / "keelc_s1.keel"
-        compiler_source, main_marker, _ = entry.read_text(encoding="utf-8").partition("\nfn main() -> i64 {")
-        assert main_marker, entry
-        entry.write_text(compiler_source + "\n" + HARNESS, encoding="utf-8", newline="\n")
-        harness = root / ("snapshot" + compiler.suffix)
-        subprocess.run(
-            [compiler, "build", entry, "-o", harness, "--self-link", "--opt=0"],
-            check=True, cwd=ROOT,
-            env={**os.environ, "KEEL_INSTALLED_ROOT": str(root), "KEEL_STD_DIR": str(root / "std"),
-                 "KEEL_BACKEND_RSP": str(compiler.parent / "keel_backend_libs.rsp")},
-            timeout=300,
-        )
-
         assert_syntax_clean(compiler, ROOT / "std/mem/mem.keel")
         pointer_types = root / "pointer_types.keel"
         pointer_types.write_text('''fn probe() -> void {

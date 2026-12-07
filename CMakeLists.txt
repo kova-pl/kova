@@ -1119,16 +1119,53 @@ add_test(NAME keelc_emit_analysis_tests
 add_test(NAME keelc_analysis_worker
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_analysis_worker.py"
             "${_keel_public_exe}")
+
+# The snapshot and white-box fixtures share one self-linked compiler build.
+# Serialize it with the scalar diagnostics compiler to bound peak build RAM.
+set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=1)
+set(_keel_stage1_test_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-test-harness")
+set(_keel_stage1_test_exe "${_keel_stage1_test_dir}/stage1-tests${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_stage1_test_fixtures
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/stage1_test_harness.keel"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/kir_post_emit_verify_test.keel"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/diag_type_name_stdin_test.keel")
+file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
+add_custom_command(
+    OUTPUT "${_keel_stage1_test_exe}"
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
+        "${_keel_stage1_test_dir}/sources" ${_keel_stage1_test_fixtures}
+    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=2"
+        "KEEL_INSTALLED_ROOT=${_keel_stage1_test_dir}/sources"
+        "KEEL_STD_DIR=${_keel_stage1_test_dir}/sources/std"
+        "${_keel_public_exe}" build "${_keel_stage1_test_dir}/sources/stage1/stage1_test_harness.keel"
+        -o "${_keel_stage1_test_exe}" --self-link --opt=0
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS keelc "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+        ${_keel_bootstrap_source_deps} ${_keel_stage1_test_bundled_sources}
+        tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures}
+    JOB_POOL keel_stage1_compile
+    VERBATIM
+    COMMENT "Building shared Stage-1 test harness"
+)
+add_custom_target(keelc_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}")
+
 add_test(NAME keelc_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
-            "${_keel_public_exe}")
+            "${_keel_public_exe}" "${_keel_stage1_test_exe}")
 add_test(NAME keelc_stage1_golden_sentinels
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_golden_sentinels.py"
             "${_keel_public_exe}")
 set_tests_properties(keelc_stage1_golden_sentinels PROPERTIES TIMEOUT 600)
 
-foreach(_fixture IN ITEMS v1_p0_hir_selfcheck kir_post_emit_verify_test diag_type_name_stdin_test obs_agent_stream_test
-        win64_path_view_test)
+add_test(NAME keelc_stage1_kir_post_emit_verify_test COMMAND "${_keel_stage1_test_exe}" kir-post-emit)
+add_test(NAME keelc_stage1_diag_type_name_stdin_test
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+        "${_keel_public_exe}" diag_type_name_stdin_test.keel "${_keel_stage1_test_exe}")
+set_tests_properties(keelc_stage1_kir_post_emit_verify_test keelc_stage1_diag_type_name_stdin_test
+    PROPERTIES TIMEOUT 660)
+
+foreach(_fixture IN ITEMS v1_p0_hir_selfcheck obs_agent_stream_test win64_path_view_test)
     add_test(NAME keelc_stage1_${_fixture}
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
                 "${_keel_public_exe}" "${_fixture}.keel")
@@ -1304,6 +1341,7 @@ add_custom_command(
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS keelc "${_keel_stage1_exe}" ${_keel_bootstrap_source_deps}
         "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+    JOB_POOL keel_stage1_compile
     VERBATIM
     COMMENT "Building the O0 Stage-2 compiler for scalar diagnostics"
 )

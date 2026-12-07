@@ -54,16 +54,16 @@ def compiler_fixture(compiler, build, work, name):
             fromfile="expected", tofile="actual",
         ))
     else:
-        args = ["test", entry, "--opt=0", *backend_libraries(response)]
-        if name == "diag_type_name_stdin_test.keel":
-            (stage1 / "diag_stdin_dep.keel").write_text(
-                "package diag_stdin_dep\npub fn value() -> i64 { return 42 }\n", encoding="utf-8"
-            )
-            payload = "package stdin\r\nfn main() -> void {}\n// 中文\n".encode()
-            invoke(compiler, args, stage1, source=payload,
-                   env={**env, "KEEL_TEST_PIPED_STDIN": "text"})
-        else:
-            invoke(compiler, args, stage1, env=env)
+        invoke(compiler, ["test", entry, "--opt=0", *backend_libraries(response)], stage1, env=env)
+
+
+def diag_type_name_stdin(harness, work):
+    (work / "diag_stdin_dep.keel").write_text(
+        "package diag_stdin_dep\npub fn value() -> i64 { return 42 }\n", encoding="utf-8"
+    )
+    payload = "package stdin\r\nfn main() -> void {}\n// 中文\n".encode("utf-8")
+    invoke(harness, ["diag-type-name-stdin"], work, source=payload,
+           env={**os.environ, "KEEL_TEST_PIPED_STDIN": "text"})
 
 
 def word_width(compiler, work):
@@ -127,6 +127,8 @@ def main():
             stdin_cli(compiler, work)
         elif case == "managers":
             managers(compiler, work)
+        elif case == "diag_type_name_stdin_test.keel":
+            diag_type_name_stdin(Path(sys.argv[3]).resolve(), work)
         else:
             compiler_fixture(compiler, build, work, case)
 
