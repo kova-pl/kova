@@ -159,6 +159,9 @@ typedef struct {
 
 extern const uint8_t* keel_debug_elf_note_data(uintptr_t slide, const elf_file_mapping_t* note,
                                               const elf_file_mapping_t* load, bool readable);
+extern bool keel_debug_elf_phdr_load_bias(uintptr_t phdr_addr, uint64_t phoff, size_t phnum,
+                                         size_t phent, const elf_file_mapping_t* load,
+                                         uintptr_t* slide);
 
 static void test_elf_note_mapping(void) {
     uint8_t mapped[64] = {0};
@@ -184,6 +187,29 @@ static void test_elf_note_mapping(void) {
     note.memsz = note.filesz;
     require(!keel_debug_elf_note_data(UINTPTR_MAX - 0x2018, &note, &load, true),
             "ELF note address range wrapped");
+}
+
+static void test_elf_phdr_load_bias(void) {
+    const elf_file_mapping_t header_load = {0, 0x10000, 0x1000, 0x1000};
+    elf_file_mapping_t table_load = {0x1000, 0x30000, 0x200, 0x400};
+    const uint64_t phoff = 0x1040;
+    const size_t phnum = 3, phent = 56;
+    const uintptr_t expected_slide = 0x500000;
+    const uintptr_t phdr_addr = expected_slide + 0x30040;
+    uintptr_t slide;
+
+    require(!keel_debug_elf_phdr_load_bias(phdr_addr, phoff, phnum, phent, &header_load, &slide),
+            "ELF header load was accepted for a separately mapped program-header table");
+    require(keel_debug_elf_phdr_load_bias(phdr_addr, phoff, phnum, phent, &table_load, &slide) &&
+                slide == expected_slide,
+            "separate ELF program-header load produced the wrong load bias");
+    require(!keel_debug_elf_phdr_load_bias(0x3003f, phoff, phnum, phent, &table_load, &slide),
+            "ELF program-header load bias underflowed");
+    require(!keel_debug_elf_phdr_load_bias(phdr_addr, phoff, SIZE_MAX, phent, &table_load, &slide),
+            "ELF program-header table size wrapped");
+    table_load.filesz = 0x80;
+    require(!keel_debug_elf_phdr_load_bias(phdr_addr, phoff, phnum, phent, &table_load, &slide),
+            "ELF program-header table extended beyond the file-backed portion of the load");
 }
 #endif
 
@@ -902,6 +928,7 @@ static void* capture_cold_thread(void* arg) {
 int main(int argc, char** argv) {
 #if defined(__APPLE__) || defined(__linux__)
     test_elf_note_mapping();
+    test_elf_phdr_load_bias();
 #endif
 #if defined(__APPLE__) || defined(__GLIBC__)
     verify_allocation_watch();

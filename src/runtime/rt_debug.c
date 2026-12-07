@@ -315,6 +315,19 @@ const uint8_t* keel_debug_elf_note_data(uintptr_t slide, const elf_file_mapping_
     return (const uint8_t*)address;
 }
 
+__attribute__((visibility("hidden")))
+bool keel_debug_elf_phdr_load_bias(uintptr_t phdr_addr, uint64_t phoff, size_t phnum, size_t phent,
+                                  const elf_file_mapping_t* load, uintptr_t* slide) {
+    if (!phnum || !phent || phnum > SIZE_MAX / phent) return false;
+
+    uint64_t vaddr;
+    if (!elf_file_range_vaddr(load, phoff, phnum * phent, &vaddr) || vaddr > phdr_addr)
+        return false;
+
+    *slide = phdr_addr - (uintptr_t)vaddr;
+    return true;
+}
+
 #endif
 
 #if defined(__APPLE__)
@@ -466,19 +479,24 @@ static void discover_images(void) {
     if (discovery.main_registered || !phdr || getauxval(AT_PHENT) != sizeof(*phdr)) return;
 
     const size_t phnum = getauxval(AT_PHNUM);
+    if (phnum > (UINTPTR_MAX - phdr_addr) / sizeof(*phdr)) return;
     for (size_t index = 0; index < phnum; ++index) {
-        if (phdr[index].p_type != PT_PHDR) continue;
+        if (phdr[index].p_type != PT_PHDR || phdr[index].p_vaddr > phdr_addr) continue;
         (void)publish_elf_image(phdr, phnum, phdr_addr - phdr[index].p_vaddr, NULL, true);
         return;
     }
 
-    /* A static ELF may omit PT_PHDR. Use the PT_LOAD that maps its ELF header. */
+    /* Without PT_PHDR, the table and the ELF header can have different
+     * file-to-memory translations. Use the load that maps the whole table. */
     const ElfW(Ehdr)* ehdr = (const ElfW(Ehdr)*)__ehdr_start;
-    const uintptr_t base = (uintptr_t)ehdr;
-    if (phdr_addr - base != ehdr->e_phoff) return;
     for (size_t index = 0; index < phnum; ++index) {
-        if (phdr[index].p_type != PT_LOAD || phdr[index].p_offset != 0) continue;
-        (void)publish_elf_image(phdr, phnum, base - phdr[index].p_vaddr, NULL, true);
+        if (phdr[index].p_type != PT_LOAD) continue;
+        const elf_file_mapping_t load = elf_file_mapping(&phdr[index]);
+        uintptr_t slide;
+        if (!keel_debug_elf_phdr_load_bias(phdr_addr, ehdr->e_phoff, phnum, sizeof(*phdr),
+                                          &load, &slide))
+            continue;
+        (void)publish_elf_image(phdr, phnum, slide, NULL, true);
         return;
     }
 }
