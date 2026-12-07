@@ -315,7 +315,7 @@ async function layered(compiler, work, t) {
   const scores = join(app, "src", "scores.keel")
   await writeFile(scores, (await readFile(scores, "utf8")).replace("return 20", "return 21"))
   const editLog = build(compiler, app, out, work, args, env)
-  assert.deepEqual(editLog.match(/\[wasm-cache\] miss [^\n]+/g), ["[wasm-cache] miss scores"])
+  assert.deepEqual(editLog.match(/\[wasm-cache\] miss [^\r\n]+/g), ["[wasm-cache] miss scores"])
   const edited = await readBundle(out)
   assert.deepEqual(Object.keys(edited.modules), Object.keys(before.modules))
   const changed = Object.keys(edited.modules).filter(id => before.modules[id].sha256 !== edited.modules[id].sha256)

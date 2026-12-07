@@ -45,8 +45,8 @@ def compiler_fixture(compiler, build, work, name):
     env = {**os.environ, "KEEL_BACKEND_RSP": str(response)}
     expectation = source.with_suffix(".stdout")
     if expectation.is_file():
-        actual = invoke(compiler, ["run", entry], stage1, env=env)
-        expected = expectation.read_text()
+        actual = invoke(compiler, ["run", entry], stage1, env=env).replace("\r\n", "\n")
+        expected = expectation.read_text(encoding="utf-8")
         assert actual == expected, "".join(difflib.unified_diff(
             expected.splitlines(keepends=True), actual.splitlines(keepends=True),
             fromfile="expected", tofile="actual",

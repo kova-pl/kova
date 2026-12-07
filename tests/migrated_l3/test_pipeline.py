@@ -102,7 +102,7 @@ class Case(unittest.TestCase):
         self.assertIsFile(objects)
         self.assertIsFile(kir)
         self.assertIn('KIR', read(kir))
-        run = subprocess.run([str(binary), *(str(item) for item in args)], cwd=cwd or self.work, env=env or self.env, input='', text=True, capture_output=True, timeout=120)
+        run = subprocess.run([str(binary), *(str(item) for item in args)], cwd=cwd or self.work, env=env or self.env, input='', encoding='utf-8', capture_output=True, timeout=120)
         return (run, result)
 
     def emit_llvm(self, path: Path, level: int | None=None, env=None) -> str:
