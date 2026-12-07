@@ -1110,13 +1110,23 @@ int64_t keel_run_cmd(const char* cmd) {
 }
 
 int64_t keel_remove_file(const char* path) {
+#if defined(_WIN32)
+    return path ? keel_rt_host_unlink(path) : -1;
+#else
     return path && remove(path) == 0 ? 0 : -1;
+#endif
 }
 
 int64_t keel_remove_dir(const char* path) {
     if (!path) return -1;
 #if defined(_WIN32)
-    return _rmdir(path);
+    wchar_t* wide = host_wide(path);
+    if (!wide) return -1;
+    const int status = _wrmdir(wide);
+    const int error = errno;
+    free(wide);
+    errno = error;
+    return status;
 #else
     return rmdir(path);
 #endif
