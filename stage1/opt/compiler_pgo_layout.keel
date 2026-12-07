@@ -1,0 +1,82 @@
+package stage1.opt.compiler_pgo_layout
+
+import std.collections.{HashSet, Vec}
+
+pub enum PgoLinker {
+    LldElf,
+    LldMachO,
+    Gold,
+}
+
+// Each input is a canonical file identity supplied by the caller. Aliases of
+// a file must share an identity. Repeating a file within one split is allowed.
+pub fn verify_pgo_split_disjoint(train: Vec[String], holdout: Vec[String]) -> bool {
+    if train.is_empty() || holdout.is_empty() { return false }
+    let training = HashSet[String].with_capacity(train.len())
+    defer training.destroy()
+    for file in train {
+        if file == "" { return false }
+        let _new = training.insert(file)
+    }
+    for file in holdout {
+        if file == "" || training.contains(file) { return false }
+    }
+    return true
+}
+
+pub struct CompilerPgoLayout {
+    // Empty when profile tooling is unavailable. Use these flags for both
+    // compilation and linking of the training executable.
+    pub instrument_flags: Vec[String],
+    // Use these flags for compilation and linking of the final executable.
+    pub release_flags: Vec[String],
+    // Use this driver flag for each link.
+    pub linker_flag: String,
+    // Forward ExtTSP to the ThinLTO backend at the final link.
+    pub release_link_flags: Vec[String],
+}
+
+impl CompilerPgoLayout {
+    pub fn destroy(self) {
+        let CompilerPgoLayout { instrument_flags, release_flags, linker_flag: _, release_link_flags } = self
+        instrument_flags.destroy()
+        release_flags.destroy()
+        release_link_flags.destroy()
+    }
+}
+
+// Supply the planned indexed merge output, or None when llvm-profdata is
+// unavailable. The final link may consume the profile only after a successful merge.
+pub fn plan_compiler_pgo_layout(linker: PgoLinker, profile: Option[String]) -> Result[CompilerPgoLayout, String] {
+    if let Some(path) = profile {
+        if path == "" { return Err("missing indexed profile path") }
+    }
+    let linker_flag = match linker {
+        PgoLinker.Gold => "-fuse-ld=gold",
+        _ => "-fuse-ld=lld",
+    }
+    let instrument_flags = Vec[String].new()
+    let release_flags = Vec[String].new()
+    let release_link_flags = Vec[String].new()
+    release_flags.push("-O3")
+    release_flags.push("-flto=thin")
+    if let Some(path) = profile {
+        instrument_flags.push("-O2")
+        instrument_flags.push("-fprofile-instr-generate")
+        release_flags.push("-fprofile-instr-use=" + path)
+        release_flags.push("-Wno-profile-instr-unprofiled")
+        release_flags.push("-ffunction-sections")
+        let enable = "-enable-ext-tsp-block-placement=1"
+        release_link_flags.push(match linker {
+            PgoLinker.LldElf => "-Wl,--mllvm=" + enable,
+            PgoLinker.LldMachO => "-Wl,-mllvm," + enable,
+            PgoLinker.Gold => "-Wl,-plugin-opt=" + enable,
+        })
+    }
+    return Ok(CompilerPgoLayout {
+        instrument_flags: instrument_flags,
+        release_flags: release_flags,
+        linker_flag: linker_flag,
+        release_link_flags: release_link_flags,
+    })
+}
