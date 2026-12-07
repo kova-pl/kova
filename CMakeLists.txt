@@ -1291,8 +1291,25 @@ add_test(NAME keelc_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
 set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120)
 
-# Exercise String arguments across the instruction-selector fallback boundary,
-# then check the public compiler and two default-O0 self-hosted generations.
+# Build the O0 Stage-2 compiler once so CTest can check its diagnostics and
+# codegen directly. verify_bootstrap.sh covers the full Stage-2/Stage-3 fixed point.
+set(_keel_scalar_stage2_dir "${CMAKE_CURRENT_BINARY_DIR}/scalar-diagnostics")
+set(_keel_scalar_stage2 "${_keel_scalar_stage2_dir}/keelc-stage2${CMAKE_EXECUTABLE_SUFFIX}")
+add_custom_command(
+    OUTPUT "${_keel_scalar_stage2}"
+    COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_scalar_stage2_dir}"
+    COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=2"
+        "${_keel_public_exe}" build stage1/keelc_s1.keel
+        -o "${_keel_scalar_stage2}" --self-link --opt=0
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    DEPENDS keelc "${_keel_stage1_exe}" ${_keel_bootstrap_source_deps}
+        "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+    VERBATIM
+    COMMENT "Building the O0 Stage-2 compiler for scalar diagnostics"
+)
+add_custom_target(keelc_scalar_diagnostics_stage2 ALL DEPENDS "${_keel_scalar_stage2}")
+
+# Exercise String arguments across the instruction-selector fallback boundary.
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" [=[
 import json
 import os
@@ -1301,15 +1318,15 @@ import subprocess
 import sys
 import tempfile
 
-compiler = pathlib.Path(sys.argv[1]).resolve()
-root = pathlib.Path(sys.argv[2]).resolve()
-environment = {**os.environ, "KEEL_BACKEND_RSP": sys.argv[3], "KEEL_CGU_COUNT": "2"}
+compilers = [pathlib.Path(path).resolve() for path in sys.argv[1:3]]
+root = pathlib.Path(sys.argv[3]).resolve()
+environment = {**os.environ, "KEEL_BACKEND_RSP": sys.argv[4], "KEEL_CGU_COUNT": "2"}
 message = "integer literal is out of range for u8"
 
 
-def run(*args, timeout=60):
+def run(*args):
     return subprocess.run(args, cwd=root, env=environment, text=True,
-                          capture_output=True, timeout=timeout)
+                          capture_output=True, timeout=60)
 
 
 def check_diagnostic(executable, source):
@@ -1343,32 +1360,22 @@ fn main() {
     diagnostic(0, 0, 9, false, "E0202", "integer literal is out of range for u8", 2)
 }
 ''')
-    for optimization in (0, 2, 3):
-        executable = work / ("string_abi" + compiler.suffix)
-        result = run(compiler, "build", abi, "-o", executable, f"--opt={optimization}")
-        assert result.returncode == 0, (result.stdout, result.stderr)
-        result = run(executable)
-        assert result.returncode == 0 and result.stdout == "E0202: " + message + "\n", (
-            optimization, result.stdout, result.stderr)
-
     source = work / "overflow.keel"
     source.write_text("package scalar_diagnostics\nfn byte(n: u8) {}\nfn bad() { byte(256) }\n")
-    check_diagnostic(compiler, source)
-    for generation in (2, 3):
-        executable = work / (f"keelc-stage{generation}" + compiler.suffix)
-        result = run(compiler, "build", root / "stage1/keelc_s1.keel", "-o", executable,
-                     "--self-link", "--opt=0", timeout=600)
-        assert result.returncode == 0, (generation, result.stdout, result.stderr)
-        compiler = executable
+    for compiler in compilers:
         check_diagnostic(compiler, source)
+        for optimization in (0, 2, 3):
+            executable = work / (f"{compiler.stem}-string-abi-{optimization}" + compiler.suffix)
+            result = run(compiler, "build", abi, "-o", executable, f"--opt={optimization}")
+            assert result.returncode == 0, (compiler, optimization, result.stdout, result.stderr)
+            result = run(executable)
+            assert result.returncode == 0 and result.stdout == "E0202: " + message + "\n", (
+                compiler, optimization, result.stdout, result.stderr)
 ]=])
 add_test(NAME keelc_scalar_diagnostics COMMAND "${Python3_EXECUTABLE}"
-    "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" "${_keel_public_exe}"
+    "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" "${_keel_public_exe}" "${_keel_scalar_stage2}"
     "${CMAKE_CURRENT_SOURCE_DIR}" "${_keel_backend_rsp}")
-# Each self-hosted build also runs parallel codegen. Reserve both gate slots
-# and bound its inner workers so native-build tests cannot oversubscribe it.
-set_tests_properties(keelc_scalar_diagnostics PROPERTIES
-    PROCESSORS 2 PRIORITY 10 TIMEOUT 1500)
+set_tests_properties(keelc_scalar_diagnostics PROPERTIES TIMEOUT 90)
 
 add_test(NAME keelc_bc04_provenance COMMAND "${_keel_public_exe}" test
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/bc04_provenance_test.keel")
