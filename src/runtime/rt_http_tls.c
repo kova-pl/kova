@@ -6,6 +6,7 @@
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_tls_dyn.h"
+#include "rt_http_internal.h"
 
 #include <limits.h>
 #include <stdatomic.h>
@@ -26,10 +27,9 @@
 #include <unistd.h>
 #endif
 
-#define HTTP_HEAD_LIMIT 32768
 #define HTTP_BODY_LIMIT 1048576
 #define HTTP_BUFFER_SIZE 16384
-#define HTTP_WIRE_LIMIT (HTTP_HEAD_LIMIT + HTTP_BODY_LIMIT)
+#define HTTP_WIRE_LIMIT (KEEL_HTTP_HEAD_LIMIT + HTTP_BODY_LIMIT)
 #define HTTP_CLOSE_NS 100000000
 #define HTTP_EXCHANGE_NS UINT64_C(15000000000)
 #define HTTP_RATE_GRACE_NS UINT64_C(200000000)
@@ -467,7 +467,7 @@ static http_wire_t* wire_handle(int64_t handle) {
 static int64_t wire_open(int64_t fd, int64_t tls, const char* host, http_peer_t* peer) {
     size_t host_size = host ? strlen(host) : 0;
     int64_t error = KEEL_HTTP_TOO_LARGE;
-    if (host_size > HTTP_HEAD_LIMIT - sizeof("Host: []:")) goto failed;
+    if (host_size > KEEL_HTTP_HEAD_LIMIT - sizeof("Host: []:")) goto failed;
     const size_t host_capacity = host ? host_size + sizeof("Host: []:") : sizeof("Host: 127.0.0.1:");
     const size_t allocation_size = sizeof(http_wire_t) + host_capacity;
     http_wire_t* wire = keel_rt_audit_malloc(allocation_size);
@@ -722,24 +722,6 @@ static bool token_byte(unsigned char c) {
            (c >= '0' && c <= '9') || (c && strchr("!#$%&'*+-.^`|~", c));
 }
 
-static bool field_value(const char* p, const char* end) {
-    for (; p < end; ++p) {
-        unsigned char c = (unsigned char)*p;
-        if ((c < 32 && c != '\t') || c == 127) return false;
-    }
-    return true;
-}
-
-static bool field_is(const char* name, size_t size, const char* lower) {
-    for (size_t i = 0; i < size; ++i) {
-        if (!lower[i]) return false;
-        unsigned char c = (unsigned char)name[i];
-        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-        if (c != (unsigned char)lower[i]) return false;
-    }
-    return lower[size] == '\0';
-}
-
 static bool ows(char c) { return c == ' ' || c == '\t'; }
 
 static const char* field_colon(const char* line, const char* end) {
@@ -748,13 +730,13 @@ static const char* field_colon(const char* line, const char* end) {
                               "0123456789!#$%&'*+-.^`|~");
     if (!name || name >= (size_t)(end - line) || line[name] != ':') return NULL;
     const char* colon = line + name;
-    return field_value(colon + 1, end) ? colon : NULL;
+    return keel_http_field_value(colon + 1, (size_t)(end - colon - 1)) ? colon : NULL;
 }
 
 static bool end_to_end_trailer(const char* line, size_t n) {
-    return !field_is(line, n, "content-length") && !field_is(line, n, "transfer-encoding") &&
-           !field_is(line, n, "host") && !field_is(line, n, "connection") &&
-           !field_is(line, n, "trailer") && !field_is(line, n, "upgrade");
+    return !keel_http_field_is(line, n, "content-length") && !keel_http_field_is(line, n, "transfer-encoding") &&
+           !keel_http_field_is(line, n, "host") && !keel_http_field_is(line, n, "connection") &&
+           !keel_http_field_is(line, n, "trailer") && !keel_http_field_is(line, n, "upgrade");
 }
 
 static int hex_value(unsigned char c) {
@@ -833,11 +815,11 @@ static int scan_chunks(http_chunk_t* chunk, const char* data, size_t used,
         const char* lf = memchr(data + chunk->scan, '\n', used - chunk->scan);
         if (!lf) {
             chunk->scan = used;
-            return used - chunk->pos >= HTTP_HEAD_LIMIT ? KEEL_HTTP_TOO_LARGE : 0;
+            return used - chunk->pos >= KEEL_HTTP_HEAD_LIMIT ? KEEL_HTTP_TOO_LARGE : 0;
         }
         const char* line = data + chunk->pos;
         if (lf == line || lf[-1] != '\r') return KEEL_HTTP_MALFORMED;
-        if ((size_t)(lf - line) >= HTTP_HEAD_LIMIT) return KEEL_HTTP_TOO_LARGE;
+        if ((size_t)(lf - line) >= KEEL_HTTP_HEAD_LIMIT) return KEEL_HTTP_TOO_LARGE;
         const char* end = lf - 1;
         chunk->scan = chunk->pos = (size_t)(lf - data) + 1;
         if (chunk->trailers) {
@@ -897,7 +879,7 @@ static int scan_head(http_head_t* head, const char* data, size_t used, int32_t r
         if (lf == line || lf[-1] != '\r') return KEEL_HTTP_MALFORMED;
         const char* end = lf - 1;
         if (!head->line) {
-            if (!field_value(line, end)) return KEEL_HTTP_MALFORMED;
+            if (!keel_http_field_value(line, (size_t)(end - line))) return KEEL_HTTP_MALFORMED;
             size_t size = (size_t)(end - line);
             if (response) {
                 if (size < 13 || memcmp(line, "HTTP/1.1 ", 9) || line[12] != ' ' ||
@@ -914,7 +896,7 @@ static int scan_head(http_head_t* head, const char* data, size_t used, int32_t r
             const char* colon = field_colon(line, end);
             if (!colon) return KEEL_HTTP_MALFORMED;
             size_t name_size = (size_t)(colon - line);
-            if (name_size == 14 && field_is(line, name_size, "content-length")) {
+            if (name_size == 14 && keel_http_field_is(line, name_size, "content-length")) {
                 if (head->has_length || head->has_encoding) return KEEL_HTTP_MALFORMED;
                 head->has_length = true;
                 const char* p = colon + 1;
@@ -927,13 +909,13 @@ static int scan_head(http_head_t* head, const char* data, size_t used, int32_t r
                 }
                 while (p < end && ows(*p)) ++p;
                 if (p != end) return KEEL_HTTP_MALFORMED;
-            } else if (name_size == 17 && field_is(line, name_size, "transfer-encoding")) {
+            } else if (name_size == 17 && keel_http_field_is(line, name_size, "transfer-encoding")) {
                 if (head->has_encoding || head->has_length) return KEEL_HTTP_MALFORMED;
                 head->has_encoding = true;
                 const char* p = colon + 1;
                 while (p < end && ows(*p)) ++p;
                 while (p < end && ows(end[-1])) --end;
-                head->chunked = field_is(p, (size_t)(end - p), "chunked");
+                head->chunked = keel_http_field_is(p, (size_t)(end - p), "chunked");
             }
         }
         head->scan = head->line = (size_t)(lf - data) + 1;
@@ -1070,7 +1052,7 @@ const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t respo
     if (wire->error) return NULL;
     if (max_bytes <= 0) return frame_error(wire, KEEL_HTTP_TOO_LARGE);
     size_t limit = max_bytes < HTTP_WIRE_LIMIT ? (size_t)max_bytes : HTTP_WIRE_LIMIT;
-    size_t head_limit = limit < HTTP_HEAD_LIMIT ? limit : HTTP_HEAD_LIMIT;
+    size_t head_limit = limit < KEEL_HTTP_HEAD_LIMIT ? limit : KEEL_HTTP_HEAD_LIMIT;
     uint64_t now = keel_monotonic_now_ns();
     uint64_t deadline = wire->received ? 0 : deadline_from(now, wire->header_ns);
     uint64_t first_wait = earlier_deadline(deadline, deadline_from(now, wire->idle_ns));
@@ -1104,7 +1086,7 @@ const char* keel_http_wire_recv(int64_t handle, int64_t max_bytes, int32_t respo
         return frame_error(wire, KEEL_HTTP_MALFORMED);
     if (head.status == 205 && (head.length || head.has_encoding))
         return frame_error(wire, KEEL_HTTP_MALFORMED);
-    if (response == 2 || (response && (head.status < 200 || head.status == 204 || head.status == 205 || head.status == 304)))
+    if (response == 2 || (response && keel_http_status_without_body(head.status)))
         return take(wire, head.end);
 
     if (head.chunked) {
@@ -1192,20 +1174,16 @@ static void head_append_str(http_head_buf_t* out, const char* text) {
     head_append(out, text, strlen(text));
 }
 
-static void head_append_i64(http_head_buf_t* out, int64_t value) {
+static void head_append_uint(http_head_buf_t* out, uint64_t value) {
     char digits[24];
-    int size = snprintf(digits, sizeof(digits), "%lld", (long long)value);
+    int size = snprintf(digits, sizeof(digits), "%llu", (unsigned long long)value);
     if (size > 0) head_append(out, digits, (size_t)size);
 }
 
 /* Field values may contain tab and visible bytes only, matching the language
  * side's is_field_value gate. This rejects any smuggled CR/LF. */
 static bool head_field_text(const char* text) {
-    if (!text) return false;
-    for (const unsigned char* p = (const unsigned char*)text; *p; ++p) {
-        if ((*p < 32 && *p != '\t') || *p == 127) return false;
-    }
-    return true;
+    return text && keel_http_field_value(text, strlen(text));
 }
 
 static bool head_name_char(unsigned char c) {
@@ -1228,7 +1206,7 @@ static bool head_name_char(unsigned char c) {
 static bool head_extra_text(const char* extra) {
     if (!extra || !*extra) return true;
     size_t size = strlen(extra);
-    if (size < 2 || size > HTTP_HEAD_LIMIT || extra[size - 2] != '\r' || extra[size - 1] != '\n') {
+    if (size < 2 || size > KEEL_HTTP_HEAD_LIMIT || extra[size - 2] != '\r' || extra[size - 1] != '\n') {
         return false;
     }
     size_t line_start = 0;
@@ -1239,10 +1217,6 @@ static bool head_extra_text(const char* extra) {
             size_t name = 0;
             while (name < length && head_name_char((unsigned char)extra[line_start + name])) ++name;
             if (name == 0 || name >= length || extra[line_start + name] != ':') return false;
-            for (size_t j = name + 1; j < length; ++j) {
-                unsigned char c = (unsigned char)extra[line_start + j];
-                if ((c < 32 && c != '\t') || c == 127) return false;
-            }
             i += 2;
             line_start = i;
             continue;
@@ -1255,7 +1229,7 @@ static bool head_extra_text(const char* extra) {
 }
 
 static char* wire_head_reserve(http_wire_t* wire, size_t needed, size_t* capacity) {
-    if (needed > HTTP_HEAD_LIMIT + 1) return NULL;
+    if (needed > KEEL_HTTP_HEAD_LIMIT + 1) return NULL;
     if (needed <= sizeof(wire->head_inline)) {
         *capacity = sizeof(wire->head_inline);
         return wire->head_inline;
@@ -1282,12 +1256,13 @@ static void wire_head_trim(http_wire_t* wire) {
     }
 }
 
-static size_t build_response_head(char* data, size_t capacity, int64_t status, const char* reason,
-                                  const char* content_type, int64_t body_length, bool include_length,
-                                  const char* extra_headers, const char* allow, bool keep_alive) {
+size_t keel_http_build_response_head(char* data, size_t capacity, int64_t status,
+                                     const char* reason, const char* content_type,
+                                     size_t body_length, bool include_length,
+                                     const char* extra_headers, const char* allow, bool keep_alive) {
     http_head_buf_t head = {data, 0, capacity, true};
     head_append_str(&head, "HTTP/1.1 ");
-    head_append_i64(&head, status);
+    head_append_uint(&head, (uint64_t)status);
     head_append(&head, " ", 1);
     head_append_str(&head, reason);
     head_append(&head, "\r\n", 2);
@@ -1298,7 +1273,7 @@ static size_t build_response_head(char* data, size_t capacity, int64_t status, c
     }
     if (include_length) {
         head_append_str(&head, "Content-Length: ");
-        head_append_i64(&head, body_length);
+        head_append_uint(&head, body_length);
         head_append(&head, "\r\n", 2);
     }
     if (extra_headers && *extra_headers) head_append_str(&head, extra_headers);
@@ -1406,32 +1381,32 @@ int64_t keel_http_wire_send_response(int64_t handle, int64_t status, const char*
         !head_extra_text(extra_headers)) return KEEL_HTTP_MALFORMED;
     size_t body_size = strlen(body);
     if (body_size > HTTP_BODY_LIMIT) return KEEL_HTTP_TOO_LARGE;
-    bool no_content = status < 200 || status == 204 || status == 205 || status == 304;
+    bool no_content = keel_http_status_without_body(status);
     if (no_content && body_size) return KEEL_HTTP_MALFORMED;
     bool include_length = !(no_content && status != 205);
 
     size_t head_capacity = 0;
     char* data = wire_head_reserve(wire, sizeof(wire->head_inline), &head_capacity);
     if (!data) return KEEL_HTTP_OUT_OF_MEMORY;
-    size_t head_size = build_response_head(data, head_capacity, status, reason, content_type,
-                                           (int64_t)body_size, include_length, extra_headers, allow,
+    size_t head_size = keel_http_build_response_head(data, head_capacity, status, reason, content_type,
+                                           body_size, include_length, extra_headers, allow,
                                            keep_alive != 0);
     if (head_size == SIZE_MAX) {
-        if (wire->head_capacity > HTTP_HEAD_LIMIT) {
+        if (wire->head_capacity > KEEL_HTTP_HEAD_LIMIT) {
             wire_head_trim(wire);
             return KEEL_HTTP_TOO_LARGE;
         }
-        data = wire_head_reserve(wire, HTTP_HEAD_LIMIT + 1, &head_capacity);
+        data = wire_head_reserve(wire, KEEL_HTTP_HEAD_LIMIT + 1, &head_capacity);
         if (!data) return KEEL_HTTP_OUT_OF_MEMORY;
-        head_size = build_response_head(data, head_capacity, status, reason, content_type,
-                                        (int64_t)body_size, include_length, extra_headers, allow,
+        head_size = keel_http_build_response_head(data, head_capacity, status, reason, content_type,
+                                        body_size, include_length, extra_headers, allow,
                                         keep_alive != 0);
         if (head_size == SIZE_MAX) {
             wire_head_trim(wire);
             return KEEL_HTTP_TOO_LARGE;
         }
     }
-    if (head_size > HTTP_HEAD_LIMIT) {
+    if (head_size > KEEL_HTTP_HEAD_LIMIT) {
         wire_head_trim(wire);
         return KEEL_HTTP_TOO_LARGE;
     }

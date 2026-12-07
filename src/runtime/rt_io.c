@@ -16,6 +16,7 @@
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_net_public.h"
+#include "rt_http_internal.h"
 #if !defined(_WIN32)
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -503,8 +504,6 @@ const char* keel_tcp_recv_str(int64_t fd, int64_t max_bytes) {
     return keel_tcp_recv_chunk(fd, max_bytes);
 }
 
-#define KEEL_HTTP_HEAD_LIMIT (32 * 1024)
-
 static bool tcp_read_exact(int64_t fd, char* data, size_t size) {
     while (size) {
         int64_t n = keel_tcp_recv_bytes(fd, data, (int64_t)size, 0);
@@ -515,29 +514,11 @@ static bool tcp_read_exact(int64_t fd, char* data, size_t size) {
     return true;
 }
 
-static bool http_field_is(const char* name, size_t size, const char* lower) {
-    if (size != strlen(lower)) return false;
-    for (size_t i = 0; i < size; ++i) {
-        char c = name[i];
-        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-        if (c != lower[i]) return false;
-    }
-    return true;
-}
-
 static const char http_token_chars[] =
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789!#$%&'*+-.^_`|~";
 
-static bool http_field_value_valid(const char* value, size_t size) {
-    for (size_t i = 0; i < size; ++i) {
-        unsigned char c = (unsigned char)value[i];
-        if ((c < 32 && c != '\t') || c == 127) return false;
-    }
-    return true;
-}
-
 int32_t keel_http_field_value_valid(const char* value) {
-    return !value || http_field_value_valid(value, strlen(value));
+    return !value || keel_http_field_value(value, strlen(value));
 }
 
 /* Numeric codes are shared with std.http's header inspection. */
@@ -557,14 +538,14 @@ int32_t keel_http_header_kind(const char* headers, int64_t start, int64_t colon,
     const char* name = headers + start;
     size_t size = (size_t)(colon - start);
     if (strspn(name, http_token_chars) != size ||
-        !http_field_value_valid(headers + colon + 1, (size_t)(end - colon - 1))) {
+        !keel_http_field_value(headers + colon + 1, (size_t)(end - colon - 1))) {
         return HTTP_FIELD_INVALID;
     }
-    if (http_field_is(name, size, "content-length")) return HTTP_FIELD_CONTENT_LENGTH;
-    if (http_field_is(name, size, "transfer-encoding")) return HTTP_FIELD_TRANSFER_ENCODING;
-    if (http_field_is(name, size, "host")) return HTTP_FIELD_HOST;
-    if (http_field_is(name, size, "content-type")) return HTTP_FIELD_CONTENT_TYPE;
-    if (http_field_is(name, size, "connection")) return HTTP_FIELD_CONNECTION;
+    if (keel_http_field_is(name, size, "content-length")) return HTTP_FIELD_CONTENT_LENGTH;
+    if (keel_http_field_is(name, size, "transfer-encoding")) return HTTP_FIELD_TRANSFER_ENCODING;
+    if (keel_http_field_is(name, size, "host")) return HTTP_FIELD_HOST;
+    if (keel_http_field_is(name, size, "content-type")) return HTTP_FIELD_CONTENT_TYPE;
+    if (keel_http_field_is(name, size, "connection")) return HTTP_FIELD_CONNECTION;
     return HTTP_FIELD_OTHER;
 }
 
@@ -599,15 +580,15 @@ static bool http_body_size(const char* head, size_t size, bool head_request, siz
         const char* colon = memchr(line, ':', (size_t)(line_end - line));
         if (!colon || colon == line) return false;
         size_t name_size = (size_t)(colon - line);
-        if (http_field_is(line, name_size, "transfer-encoding")) return false;
-        if (http_field_is(line, name_size, "content-length")) {
+        if (keel_http_field_is(line, name_size, "transfer-encoding")) return false;
+        if (keel_http_field_is(line, name_size, "content-length")) {
             if (has_length || !http_content_length(colon + 1, line_end, &length)) return false;
             has_length = true;
         }
     }
     if (response) {
         int status = (head[9] - '0') * 100 + (head[10] - '0') * 10 + (head[11] - '0');
-        if (head_request || status < 200 || status == 204 || status == 205 || status == 304) {
+        if (head_request || keel_http_status_without_body(status)) {
             length = 0;
         }
     }
@@ -875,32 +856,23 @@ int64_t keel_http_conn_send_response(int64_t handle, int64_t status, const char*
         return -1;
     }
     size_t length = strlen(body);
-    bool no_body = status < 200 || status == 204 || status == 205 || status == 304;
+    const bool no_body = keel_http_status_without_body(status);
     if (no_body && length) return -1;
 
-    const char* type_prefix = *content_type ? "Content-Type: " : "";
-    const char* type_end = *content_type ? "\r\n" : "";
-    const char* connection = keep_alive ? "keep-alive" : "close";
-    int head;
-    if (no_body && status != 205) {
-        head = snprintf(conn->wbuf, sizeof(conn->wbuf), "HTTP/1.1 %d %s\r\n%s%s%sConnection: %s\r\n\r\n",
-                        (int)status, status_text, type_prefix, content_type, type_end, connection);
-    } else {
-        head = snprintf(conn->wbuf, sizeof(conn->wbuf),
-                        "HTTP/1.1 %d %s\r\n%s%s%sContent-Length: %zu\r\nConnection: %s\r\n\r\n",
-                        (int)status, status_text, type_prefix, content_type, type_end, length, connection);
-    }
-    if (head < 0) return -1;
-    if ((size_t)head >= sizeof(conn->wbuf)) return -2;
+    const size_t head = keel_http_build_response_head(conn->wbuf, sizeof(conn->wbuf) - 1,
+                                                     status, status_text, content_type, length,
+                                                     !no_body || status == 205, NULL, NULL,
+                                                     keep_alive != 0);
+    if (head == SIZE_MAX) return -2;
     if (conn->request_flags & 2) length = 0; /* HEAD advertises the corresponding GET length. */
-    if ((uint64_t)length > (uint64_t)(INT64_MAX - head)) return -1;
-    if (length <= sizeof(conn->wbuf) - (size_t)head) {
+    if ((uint64_t)length > (uint64_t)(INT64_MAX - (int64_t)head)) return -1;
+    if (length <= sizeof(conn->wbuf) - head) {
         memcpy(conn->wbuf + head, body, length);
-        return keel_tcp_send_bytes(conn->fd, conn->wbuf, head + (int64_t)length);
+        return keel_tcp_send_bytes(conn->fd, conn->wbuf, (int64_t)head + (int64_t)length);
     }
-    if (keel_tcp_send_bytes(conn->fd, conn->wbuf, head) < 0 ||
+    if (keel_tcp_send_bytes(conn->fd, conn->wbuf, (int64_t)head) < 0 ||
         keel_tcp_send_bytes(conn->fd, body, (int64_t)length) < 0) return -1;
-    return head + (int64_t)length;
+    return (int64_t)head + (int64_t)length;
 }
 
 int64_t keel_http_conn_fd(int64_t handle) {
