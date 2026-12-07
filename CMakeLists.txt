@@ -1208,6 +1208,8 @@ endforeach()
 
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
+set_tests_properties(keelc_std_crypto_ed25519 PROPERTIES
+    ENVIRONMENT "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
 
 add_test(NAME keelc_std_config_codecs
     COMMAND "${Python3_EXECUTABLE}"
