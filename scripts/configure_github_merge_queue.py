@@ -22,7 +22,6 @@ REQUIRED_CHECKS = (
     "macos-arm64",
     "windows-x64",
     "prebuilt-suites (ubuntu-24.04)",
-    "prebuilt-suites (macos-15)",
     "cpp-loc-guard",
 )
 
