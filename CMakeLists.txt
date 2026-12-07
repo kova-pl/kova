@@ -1364,6 +1364,7 @@ set_tests_properties(keelc_bc04_migration PROPERTIES TIMEOUT 150
 # Generated fixtures keep the BC-04 rejection contract beside its CTest entry.
 # Check the diagnostic as well as the exit code so unrelated failures cannot pass.
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" [=[
+import json
 import pathlib
 import subprocess
 import sys
@@ -1396,13 +1397,26 @@ cases = [
     ("i128_underflow", "let x: i128 = -170141183460469231731687303715884105729", "out of range for i128"),
 ]
 with tempfile.TemporaryDirectory(prefix="keel-bc04-") as directory:
+    expected = {}
     for name, body, diagnostic in cases:
         source = pathlib.Path(directory) / (name + ".keel")
         declarations = body.startswith("fn ")
         source.write_text("package bc04.reject\n" + (body if declarations else "fn bad() { " + body + " }") + "\n")
-        result = subprocess.run([sys.argv[1], "check", str(source)], text=True, capture_output=True)
-        output = result.stdout + result.stderr
-        assert result.returncode == 1 and "E0202" in output and diagnostic in output, (name, result.returncode, output)
+        expected[source.name] = diagnostic
+    result = subprocess.run(
+        [sys.argv[1], "check", "--format=json", *(str(pathlib.Path(directory) / name) for name in expected)],
+        text=True, capture_output=True,
+    )
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    report = json.loads(result.stdout)
+    targets = {pathlib.Path(target["path"]).name: target for target in report["targets"]}
+    assert report["checked"] == report["failed"] == len(expected) and targets.keys() == expected.keys(), report
+    for name, diagnostic in expected.items():
+        target = targets[name]
+        assert target["status"] == "fail" and any(
+            item["severity"] == "error" and item["code"] == "E0202" and diagnostic in item["message"]
+            for item in target["diagnostics"]
+        ), target
     source = pathlib.Path(directory) / "target_width.keel"
     source.write_text("fn byte(n: usize) {} fn bad() { byte(4294967296) }\n")
     result = subprocess.run([sys.argv[1], "check", str(source), "--target=wasm32-unknown-unknown"], text=True, capture_output=True)
@@ -1411,7 +1425,9 @@ with tempfile.TemporaryDirectory(prefix="keel-bc04-") as directory:
 ]=])
 add_test(NAME keelc_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
-set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120)
+# These intentional failures cannot publish a check snapshot.
+set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
 
 # Build the O0 Stage-2 compiler once so CTest can check its diagnostics and
 # codegen directly. verify_bootstrap.sh covers the full Stage-2/Stage-3 fixed point.
