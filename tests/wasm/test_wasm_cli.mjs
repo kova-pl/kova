@@ -130,11 +130,11 @@ async function standalonePruning(compiler, work, t) {
   assert.ok(trimmedBytes.length < bytes.length - 512,
     `bridge-free module is ${trimmedBytes.length} bytes; full module is ${bytes.length}`)
   const trimmedModule = await WebAssembly.compile(trimmedBytes)
-  const exports = WebAssembly.Module.exports(trimmedModule).map(item => item.name)
-  assert.ok(exports.includes("keel_fn_main"))
+  const exported = WebAssembly.Module.exports(trimmedModule).map(item => item.name)
+  assert.ok(exported.includes("keel_fn_main"))
   for (const bridge of ["alloc_bytes", "free_bytes", "wake", "step", "register_waker",
                         "last_trap_kind", "last_trap_message"])
-    assert.ok(!exports.includes(`keel_wasm_${bridge}`), `${bridge} remains exported`)
+    assert.ok(!exported.includes(`keel_wasm_${bridge}`), `${bridge} remains exported`)
   assert.equal((await WebAssembly.instantiate(trimmedModule)).exports.keel_fn_main(), 42n)
   t.diagnostic(`-Oz standalone raw/gzip bytes: ${bytes.length}/${gzip}`)
   t.diagnostic(`bridge-free -Oz raw/gzip bytes: ${trimmedBytes.length}/${gzipSync(trimmedBytes).length}`)
