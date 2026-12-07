@@ -15,6 +15,10 @@ import std.path.components.{PathView}
 import std.collections.{Vec, HashMap}
 import std.text.{split_vec, replace_all, contains, parse_i64}
 import std.internal.rt.{keel_buf_free}
+import compile_baseline.r1_llvm_cgu_lifecycle.{r1_with_llvm_cgu}
+import compile_baseline.s1_bounded_emit_buf.{s1_emit_append_native, s1_emit_reuse_native}
+import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
+import opt.scratch_arena.{ScratchArena}
 
 pub struct LilTarget {
     pub kind: u32,
@@ -67,6 +71,7 @@ struct LilLowerer {
     globals: i64,
     functions: i64,
     metadata: i64,
+    emit_scratch: Vec[i64],
     sequence: Vec[i64],
     files: HashMap[String, i64],
     vtables: HashMap[String, String],
@@ -3087,7 +3092,7 @@ fn lil_vtable(m: LilLowerer, at: i64) -> Result[void, String] {
     return Ok(void)
 }
 
-fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column: i64) -> Result[void, String] {
+fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, column: i64) -> Result[void, String] {
     let name = try lil_word(m, f.header, 0)
     if f.foreign {
         if name == "keel_str_byte_len" {
@@ -3118,13 +3123,14 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
     let locals = Vec[LilBinding].new()
     let loops = Vec[LilLoop].new()
     let cleanups = Vec[LilCleanup].new()
-    let out = buf_new()
-    let allocas = buf_new()
+    let out = s1_emit_reuse_native(m.emit_scratch.index_get(0), 65536)
+    let allocas = s1_emit_reuse_native(m.emit_scratch.index_get(1), 65536)
+    m.emit_scratch.index_set(0, out)
+    m.emit_scratch.index_set(1, allocas)
     defer state.destroy()
     defer locals.destroy()
     defer loops.destroy()
     defer cleanups.destroy()
-    defer { unsafe { keel_buf_free(out); keel_buf_free(allocas) } }
     let arrays = Vec[LilArraySlot].new()
     defer arrays.destroy()
     let scratch = Vec[String].new()
@@ -3184,8 +3190,8 @@ fn lil_emit_function(m: LilLowerer, f: LilFunction, file: i64, line: i64, column
     for slot in arrays {
         lil_line(m.functions, "  " + slot.ptr + " = alloca [" + i64_text(slot.size) + " x i8], align " + i64_text(slot.align))
     }
-    buf_push_str(m.functions, buf_as_str(allocas))
-    buf_push_str(m.functions, buf_as_str(out))
+    s1_emit_append_native(m.functions, allocas)
+    s1_emit_append_native(m.functions, out)
     lil_line(m.functions, "}\n")
     if f.export_name != "" { try lil_export(m, f) }
     if f.host_entry != "" {
@@ -3331,6 +3337,13 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     let globals = buf_new()
     let functions = buf_new()
     let metadata = buf_new()
+    let emit_scratch = Vec[i64].new()
+    emit_scratch.push(buf_new())
+    emit_scratch.push(buf_new())
+    defer {
+        for buffer in emit_scratch { unsafe { keel_buf_free(buffer) } }
+        emit_scratch.destroy()
+    }
     defer symbols.destroy()
     defer types.destroy()
     defer declarations.destroy()
@@ -3348,6 +3361,7 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     defer { unsafe { keel_buf_free(globals); keel_buf_free(functions); keel_buf_free(metadata) } }
     let m = LilLowerer { options: options, nodes: nodes, symbols: symbols, types: types,
         declarations: declarations, literals: literals, globals: globals, functions: functions, metadata: metadata,
+        emit_scratch: emit_scratch,
         sequence: sequence, files: files, field_alignments: field_alignments, source_files: source_files,
         vtables: vtables, context_ids: context_ids, stack_slots: stack_slots, memory_metadata: memory_metadata,
         shard: shard, shared: shared,
@@ -3365,7 +3379,12 @@ fn lil_run_lower(nodes: Vec[LilKirNode], options: LilLowerOptions, parsed: Optio
     }
     try lil_emit_module(m)
     if let Some(module) = parsed { try lil_type_metadata(m, module) }
-    return Ok(buf_as_str(m.globals) + "\n" + buf_as_str(m.functions) + "\n" + buf_as_str(m.metadata))
+    buf_push_byte(globals, 10)
+    s1_emit_append_native(globals, functions)
+    buf_push_byte(globals, 10)
+    s1_emit_append_native(globals, metadata)
+    let address = unsafe { keel_buf_take_text_value(globals) }
+    return Ok(unsafe { ptr_load[String](address, 0) })
 }
 
 // The adapter owns nodes and may reuse them across targets.
@@ -4898,6 +4917,7 @@ pub struct LilBackendOptions {
     pub libraries: String = "",
     pub global_cache_dir: String = "",
     pub require_materialization: bool = false,
+    pub release_cgus: bool = false,
 }
 
 pub struct LilCacheConfig {
@@ -4923,7 +4943,7 @@ pub struct LilCacheServices {
     pub lookup: fn(String, String, bool) -> Option[String],
     pub lock: fn(String, String) -> Result[i64, String],
     pub unlock: fn(i64),
-    pub publish: fn(String, String, String, String) -> Result[String, String],
+    pub publish: fn(String, String, String, String, bool) -> Result[String, String],
     pub manifest_key: fn(String, i64, bool, String) -> String,
     pub manifest_lookup: fn(String, String, i64, bool) -> Option[Vec[String]],
     pub manifest_store: fn(String, String, Vec[String]) -> Result[void, String],
@@ -5185,14 +5205,19 @@ fn lil_prepare(backend: LilBackend, parsed: LkpModule, kir: String, options: Lil
     }, None)
 }
 
-fn lil_arguments(args: Vec[String], storage: Vec[Bytes]) -> Result[Bytes, String] {
+fn lil_arguments(args: Vec[String], storage: Vec[Bytes], mut scratch: ScratchArena) -> Result[Bytes, String] {
     let table = try lil_bytes(args.len() * sizeof[usize]())
     storage.push(table)
     let address = lil_bytes_addr(table)
     let mut i = 0
     for arg in args {
         if arg == "" { return Err("empty linker argument") }
-        let pointer = try lil_cstring(arg, storage, false)
+        let length = str_len(arg)
+        for offset in 0..length {
+            if str_at(arg, offset) == 0 { return Err("embedded NUL in LLVM bridge argument") }
+        }
+        let staged = scratch.append_c_string(arg) catch { return Err("cannot write LLVM bridge argument") }
+        let pointer = if let Some(address) = staged { address } else { try lil_cstring(arg, storage, false) }
         unsafe { ptr_store[usize](address, i, builtin.addr(pointer)) }
         i += 1
     }
@@ -5201,7 +5226,9 @@ fn lil_arguments(args: Vec[String], storage: Vec[Bytes]) -> Result[Bytes, String
 
 fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
     let out = try lil_cstring(output, storage, false)
-    let table = try lil_arguments(args, storage)
+    let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate linker argument storage") }
+    defer scratch.destroy()
+    let table = try lil_arguments(args, storage, scratch)
     let target = LilBridgeTarget { kind: cgu.target.kind, triple: try lil_cstring(cgu.target.triple, storage, false) }
     let options = LilBridgeLinkOptions { target: target, kind: kind, output: out,
         arguments: unsafe { ptr.from_addr[*mut usize](builtin.addr(table.as_mut_ptr())) },
@@ -5219,12 +5246,22 @@ fn lil_bridge_link(cgu: LilCgu, kind: u32, output: String, args: Vec[String], st
 
 fn lil_archive(cgu: LilCgu, output: String, args: Vec[String], storage: Vec[Bytes]) -> Result[void, String] {
     let out = try lil_cstring(output, storage, false)
-    let table = try lil_arguments(args, storage)
+    let scratch = ScratchArena.create(16384) catch { return Err("cannot allocate archive argument storage") }
+    defer scratch.destroy()
+    let table = try lil_arguments(args, storage, scratch)
     let status = unsafe {
         keel_llvm_bridge_write_archive(out, ptr.from_addr[*mut usize](builtin.addr(table.as_mut_ptr())),
                                       builtin.lossy_to[usize](args.len()), cgu.error.as_mut_ptr())
     }
     return lil_bridge_check(status, cgu.error, "write LLVM archive")
+}
+
+pub fn host_prelink_elf(target: String, output: String, args: Vec[String]) -> Result[void, String] {
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(LilBackendOptions { target: target }, true, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    return lil_bridge_link(cgu, 1, output, args, storage)
 }
 
 fn lil_append_inputs(args: Vec[String], libraries: String, format: String) {
@@ -5560,13 +5597,21 @@ fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, targe
     return if requested <= 1 { -1 } else { requested }
 }
 
-fn lil_auto_cgus(parsed: LkpModule) -> i64 {
+fn lil_can_shard_release(options: LilBackendOptions, kind: u32, target: LilTarget, kir: String) -> bool {
+    return options.release_cgus && kind == 1 && (options.opt_level == 2 || options.opt_level == 3) &&
+        !options.self_link && !options.release_symbols && !options.require_materialization &&
+        options.keep_object == "" && options.split_dwarf_name == "" && !contains(target.triple, "-windows-") &&
+        !contains(kir, "keel_vthread_spawn_native") && !contains(kir, "may_suspend") && !contains(kir, "no_suspend")
+}
+
+fn lil_auto_cgus(parsed: LkpModule, release: bool) -> i64 {
     let mut definitions = 0
     for function in parsed.functions {
         if !function.is_extern { definitions += 1 }
     }
     if definitions >= 256 { return 8 }
-    if definitions >= 64 { return 4 }
+    // Keep the release cache useful for smaller builds with file-level affinity.
+    if definitions >= 64 || (release && definitions >= 16) { return 4 }
     return 1
 }
 
@@ -5583,11 +5628,14 @@ fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec
                    object: String) -> Result[void, String] {
     let storage = Vec[Bytes].new()
     defer lil_free_storage(storage)
-    let cgu = try lil_cgu_open(options, kind <= 2, storage)
-    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
-    return lil_emit_object(backend, cgu, options, object, storage, || {
-        return lil_lower_shard(backend, selection, nodes, parsed, options, kind, target)
-    })
+    return r1_with_llvm_cgu(
+        || { return lil_cgu_open(options, kind <= 2, storage) },
+        |cgu: LilCgu| { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } },
+        |cgu: LilCgu| {
+            return lil_emit_object(backend, cgu, options, object, storage, || {
+                return lil_lower_shard(backend, selection, nodes, parsed, options, kind, target)
+            })
+        })
 }
 
 struct LilShardWork {
@@ -5752,7 +5800,7 @@ fn lil_link_shard_batch(mut backend: LilBackend, nodes: Vec[LilKirNode], parsed:
     try lil_compile_batch(backend, nodes, parsed, batch, kind, target)
     for work in batch {
         let path = if work.cached != "" { work.cached } else if let Some(access) = ops {
-            try access.publish(cache.root, work.shard.key, work.object, work.options.split_dwarf_output)
+            try access.publish(cache.root, work.shard.key, work.object, work.options.split_dwarf_output, work.options.opt_level != 0)
         } else { work.object }
         let timing = if work.cached != "" { 5 } else { 6 }
         backend.timings.index_set(timing, backend.timings.index_get(timing) + 1)
@@ -5843,14 +5891,16 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
 
     let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
+    let release = lil_can_shard_release(options, kind, cgu.target, kir)
     let requested = lil_requested_cgus(options, kind, coro, cgu.target)
     let shardable = requested >= 0 && backend.hooks.transform.is_none()
-    let services: Option[LilCacheServices] = if shardable && options.opt_level == 0 {
+    let services: Option[LilCacheServices] = if shardable && (options.opt_level == 0 || release) {
         context.get(LIL_CACHE_SERVICES)
     } else { None }
     let mut cache = if let Some(access) = services { access.configure(options, cgu.target, kind) } else { LilCacheConfig {} }
     if cache.fingerprint != "" && options.self_link { cache.fingerprint = cache.fingerprint + "\nself-link" }
-    let dwarf = cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux"
+    let dwarf = !release && cache.root != "" && target_kind == 1 && unsafe { keel_rt_host_os() } == "linux" &&
+        lazy_dwarf_cgu_mode(unsafe { keel_env_get("KOVA_COMPILER_DEV") }) == "split-dwarf"
     let mut manifest = ""
     if cache.root != "" && !options.require_materialization {
         if let Some(access) = services {
@@ -5873,14 +5923,15 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     }
     defer lkp_free_module(parsed)
     lil_tick(backend, 0, parse_start)
-    let count = if requested == 0 && target_kind == 1 { lil_auto_cgus(parsed) } else { requested }
+    let count = if requested == 0 && target_kind == 1 { lil_auto_cgus(parsed, release) } else { requested }
     let coff_executable = kind == 1 && options.opt_level == 0 && contains(cgu.target.triple, "-windows-")
     let legacy_spawn = lis_coro_mode_enables_stackless(coro, options.opt_level, false)
     if shardable && count != 1 && !lil_needs_coro_module(parsed, legacy_spawn, options.opt_level != 0) {
         // Self-links can afford repartitioning after a body edit in exchange
         // for balanced large functions. Other builds retain cache affinity.
         let shards = lkp_partition_cgus(parsed, count, LkpCguOptions {
-            shared_library: kind == 2, fingerprint: cache.fingerprint, balance_bodies: options.self_link,
+            shared_library: kind == 2, fingerprint: cache.fingerprint,
+            balance_bodies: options.self_link, release_nonlto: release,
         })
         defer lkp_free_shards(shards)
         if shards.len() > 1 {

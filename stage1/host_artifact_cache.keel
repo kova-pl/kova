@@ -16,6 +16,7 @@ import host_frontend_cache
 import host_cache_accel
 import llvm_ir_lower.{LilLinkAction, LIL_CACHE_OVERRIDE}
 import opt.input_discovery_index.{input_stamp_equal}
+import opt.thinlto_icf_cas.{materialize_thinlto_blob}
 import dev_cache.link_action_input.{
     LinkActionInput, link_action_key, CachedLinkOutputManifest, DELIVERY_BINARY_ONLY, r27_can_satisfy_delivery,
 }
@@ -805,8 +806,31 @@ fn hac_publish(fs: BuildCacheFs, root: String, name: String, bytes: Bytes) -> Re
     return Ok(void)
 }
 
+// Use the complete object bytes as the equivalence test, including all
+// relocations and symbol identities. The action path is still per CGU.
+fn hac_publish_cgu_blob(layout: HacCacheLayout, fs: BuildCacheFs, root: String,
+                        name: String, digest: String, object: Bytes) -> Result[void, String] {
+    let blob = hac_cas_path(layout, digest)
+    let blob_root = path_dirname(blob)
+    if hac_file_digest(blob, false) != digest {
+        let blob_fs = try build_cache_directory(blob_root)
+        defer blob_fs.destroy()
+        try hac_publish(blob_fs, blob_root, digest, object)
+    }
+    let stage = try fs.temp_dir()
+    let temporary = path_join(stage, "object")
+    defer {
+        fs.remove(temporary) catch {}
+        unsafe { keel_remove_dir(path_join(root, stage)) }
+    }
+    try materialize_thinlto_blob(blob_root, digest, path_join(root, temporary))
+    if unsafe { keel_fs_os_rename(fs.handle, temporary, name) } != 0 { return Err("cannot publish " + name) }
+    return Ok(void)
+}
+
 // Callers hold the per-key writer lock until the index has been published.
-pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Option[Bytes]) -> Result[String, String] {
+pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Option[Bytes],
+                     share_blob: bool) -> Result[String, String] {
     if layout.root == "" || !build_digest_valid(key) || object.is_empty() {
         return Err("cannot verify newly compiled CGU artifacts")
     }
@@ -816,12 +840,15 @@ pub fn hac_cgu_store(layout: HacCacheLayout, key: String, object: Bytes, dwo: Op
     defer fs.destroy()
     let digests = Vec[String].new()
     defer digests.destroy()
-    digests.push(blake3_hex_bytes_buf(object))
+    let digest = blake3_hex_bytes_buf(object)
+    digests.push(digest)
     if let Some(bytes) = dwo {
         digests.push(blake3_hex_bytes_buf(bytes))
     }
     let name = path_basename(path)
-    try hac_publish(fs, parent, name, object)
+    let shared = share_blob && unsafe { keel_rt_host_os() } != "windows" &&
+        hac_publish_cgu_blob(layout, fs, parent, name, digest, object).is_ok()
+    if !shared { try hac_publish(fs, parent, name, object) }
     if let Some(bytes) = dwo { try hac_publish(fs, parent, name + ".dwo", bytes) }
     hac_write_index(path + ".digests", digests) catch {}
     return Ok(path)

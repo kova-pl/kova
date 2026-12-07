@@ -27,7 +27,7 @@ impl SemanticOptSummary {
     pub fn digest(self) -> String { return self.digest }
 }
 
-fn export_less(left: SemanticOptExport, right: SemanticOptExport) -> bool {
+fn thinlto_export_less(left: SemanticOptExport, right: SemanticOptExport) -> bool {
     let mut i = 0
     while i < byte_len(left.symbol) && i < byte_len(right.symbol) {
         let a = byte_at(left.symbol, i)
@@ -47,7 +47,7 @@ fn append_field(data: Bytes, value: String) -> Result[void, String] {
 pub fn semantic_opt_summary(exports: Vec[SemanticOptExport]) -> Result[SemanticOptSummary, String] {
     let ordered = exports.clone()
     defer ordered.destroy()
-    ordered.sort_by(export_less)
+    ordered.sort_by(thinlto_export_less)
     let data = Bytes.from_str("kova.thinlto.summary.v1") catch { return Err("cannot build optimization summary") }
     defer data.destroy()
     let mut previous = ""
@@ -125,6 +125,21 @@ pub fn plan_post_opt_icf(bodies: Vec[PostOptFunction]) -> Result[Vec[i64], Strin
 extern "C" fn link(source: String, destination: String) -> i32
 extern "C" fn keel_rt_host_file_identity(path: String, fd: i32, follow: i32, words: *mut u8) -> i32
 
+@cfg(target_os: "macos")
+fn thinlto_link_blob(source: String, destination: String) -> bool {
+    return unsafe { link(source, destination) } == 0
+}
+
+@cfg(target_os: "linux")
+fn thinlto_link_blob(source: String, destination: String) -> bool {
+    return unsafe { link(source, destination) } == 0
+}
+
+@cfg(target_os: "windows")
+fn thinlto_link_blob(source: String, destination: String) -> bool {
+    return false
+}
+
 fn valid_digest(digest: String) -> bool {
     if byte_len(digest) != 64 { return false }
     let mut i = 0
@@ -178,7 +193,8 @@ pub fn materialize_thinlto_blob(root: String, digest: String, destination: Strin
         return Err("invalid ThinLTO CAS path or digest")
     }
     let source = root + "/" + digest
-    if unsafe { link(source, destination) } == 0 || same_regular_inode(source, destination) {
+    if regular_identity(source).is_none() { return Err("ThinLTO CAS source is not a regular blob") }
+    if thinlto_link_blob(source, destination) || same_regular_inode(source, destination) {
         return Ok(void)
     }
     return Err("cannot hardlink ThinLTO CAS blob")

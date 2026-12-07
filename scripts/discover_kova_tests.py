@@ -304,16 +304,18 @@ def run_all(
         ThreadPoolExecutor(max_workers=min(parallel, len(suites))) as executor,
     ):
         staged = {}
-        cache_suites = [suite for suite in suites if suite.parent == root / "tests/dev_cache"]
-        cache_modules = root / "stage1/dev_cache"
-        if cache_suites and cache_modules.is_dir():
-            # The dev-cache fixtures use sibling imports, as in their Python harnesses.
-            cache_sources = Path(temporary) / "dev_cache"
-            cache_sources.mkdir()
-            for module in cache_modules.glob("*.keel"):
-                shutil.copy2(module, cache_sources)
-            for suite in cache_suites:
-                staged[suite] = Path(shutil.copy2(suite, cache_sources))
+        for family in ("dev_cache", "compile_baseline"):
+            family_suites = [suite for suite in suites if suite.parent == root / "tests" / family]
+            modules = root / "stage1" / family
+            if family_suites and modules.is_dir():
+                # Match the sibling-import layout of the Python harnesses.
+                sources = Path(temporary) / family
+                sources.mkdir()
+                for module in modules.glob("*.keel"):
+                    shutil.copy2(module, sources)
+                for suite in family_suites:
+                    staged[suite] = Path(shutil.copy2(suite, sources))
+
         def execute(suite: Path) -> dict:
             slot = (
                 shared_job_slot(slot_directory, shared_slots)
