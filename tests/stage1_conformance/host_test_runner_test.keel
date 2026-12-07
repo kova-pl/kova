@@ -2,9 +2,18 @@ package stage1_conformance_host_test_runner
 
 import stage1.host_test_runner.{
     host_test_aggregate_name, host_test_aggregate_source, host_test_batch_plan,
-    host_test_batch_probe, host_test_host_decode, host_test_host_reply_is_bye,
+    host_test_batch_probe, host_test_cached_image, host_test_ensure_parent, host_test_image_path,
+    host_test_host_decode, host_test_host_reply_is_bye, host_test_manifest_path,
+    host_test_record_image,
 }
 import std.collections.{Vec}
+import std.text.{split_vec}
+
+extern "C" fn keel_make_temp_dir(prefix: String) -> String
+extern "C" fn keel_write_file(path: String, text: String) -> i64
+extern "C" fn keel_read_file(path: String) -> String
+extern "C" fn keel_remove_file(path: String) -> i64
+extern "C" fn keel_remove_dir(path: String) -> i64
 
 fn runner_source(name: String) -> String {
     return "package " + name + "\n\n@test(\"" + name + "\")\nfn case() {}\n"
@@ -56,12 +65,54 @@ fn persistent_host_replies_decode_only_complete_batch_frames() {
     assert(match host_test_host_decode("KTH1 ERR program") { Err(_) => true, _ => false })
 }
 
-@test("persistent host probe executes a clean bounded slot")
-fn persistent_host_probe_executes_a_clean_bounded_slot() {
+@test("persistent host probe executes one clean slot per selected input")
+fn persistent_host_probe_executes_one_clean_slot_per_selected_input() {
     let decision = host_test_batch_probe(16)
     assert(decision.use_batch)
-    assert_eq(decision.passed, 1)
+    assert_eq(decision.passed, 16)
     assert_eq(decision.failed, 0)
     assert_eq(decision.trapped, 0)
 }
 
+fn manifest_field(text: String, index: i64) -> String {
+    let lines = split_vec(text, "\n")
+    defer lines.destroy()
+    return lines.index_get(index)
+}
+
+@test("warm image manifest rejects stale key size stamp and image")
+fn warm_image_manifest_rejects_stale_key_size_stamp_and_image() {
+    let root = unsafe { keel_make_temp_dir("keel-test-image-") }
+    assert_msg(root != "", "temporary image root")
+    let image = host_test_image_path(root)
+    let source = root + "/batch_test.keel"
+    let manifest = host_test_manifest_path(root)
+    defer {
+        let _image = unsafe { keel_remove_file(image) }
+        let _manifest = unsafe { keel_remove_file(manifest) }
+        let _source = unsafe { keel_remove_file(source) }
+        let _images = unsafe { keel_remove_dir(root + "/images") }
+        let _root = unsafe { keel_remove_dir(root) }
+    }
+    host_test_ensure_parent(root + "/images") catch error { assert_msg(false, error); return }
+    assert_msg(unsafe { keel_write_file(image, "image") } == 0, "write image")
+    assert_msg(unsafe { keel_write_file(source, "aggregate") } == 0, "write source")
+    host_test_record_image(root, source, image, "test") catch error { assert_msg(false, error); return }
+    assert_eq(host_test_cached_image(root, source, "test"), image)
+    assert_eq(host_test_cached_image(root, source, "other"), "")
+    assert_eq(host_test_cached_image(root, source + ".edited", "test"), "")
+
+    let recorded = unsafe { keel_read_file(manifest) }
+    let key = manifest_field(recorded, 0)
+    let stamp = manifest_field(recorded, 1)
+    let size = manifest_field(recorded, 2)
+    let stale_size = key + "\n" + stamp + "\n" + size + "0\n" + image + "\n"
+    assert_msg(unsafe { keel_write_file(manifest, stale_size) } == 0, "rewrite size")
+    assert_eq(host_test_cached_image(root, source, "test"), "")
+    assert_msg(unsafe { keel_write_file(manifest, "stale-key\n" + stamp + "\n" + size + "\n" + image + "\n") } == 0, "rewrite key")
+    assert_eq(host_test_cached_image(root, source, "test"), "")
+    assert_msg(unsafe { keel_write_file(manifest, recorded) } == 0, "restore manifest")
+    let _removed = unsafe { keel_remove_file(image) }
+    assert_eq(host_test_cached_image(root, source, "test"), "")
+    assert(match host_test_record_image(root, source, image, "test") { Err(_) => true, _ => false })
+}

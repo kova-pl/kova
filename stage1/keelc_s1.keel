@@ -7,7 +7,11 @@ import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_back
 import host_project_build
 import host_obs_cli
 import host_driver_tools
-import host_test_runner
+import host_test_runner.{
+    TEST_IMAGE_ROOT_ENV, TestBatchDecision, TestBatchPlan, TestBatchStaging,
+    host_test_batch_probe, host_test_batch_plan, host_test_cached_image, host_test_image_path,
+    host_test_ensure_parent, host_test_host_enabled, host_test_record_image, host_test_stage_batch,
+}
 
 import host_platform_services
 
@@ -57,7 +61,7 @@ import build_fetch
 import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.mem.{ArenaMgr}
-import std.text.{find_byte_offset}
+import std.text.{find_byte_offset, split_vec}
 
 extern "C" fn keel_buf_free(handle: i64)
 extern "C" fn keel_llvm_bridge_is_host_target(triple: String) -> i32
@@ -943,7 +947,11 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     }
     let directory: String = scratch_directory()
     if str_eq(directory, "") { return 1 }
-    let executable: String = directory + "/program" + unsafe { host_executable_suffix() }
+    let image_override: String = if testing { unsafe { keel_env_get(TEST_IMAGE_ROOT_ENV) } } else { "" }
+    let executable: String = if image_override != "" {
+        image_override
+    } else { directory + "/program" + unsafe { host_executable_suffix() } }
+    if image_override != "" && unsafe { host_create_output_directory(executable) } != 0 { return 1 }
     let mut rc = host_llvm_link(backend, kir, executable, LilBackendOptions {
         opt_level: opts.opt_level, keep_object: opts.object_path, libraries: libraries,
         verify_llvm: opts.verify_llvm, require_materialization: inspect_ir || opts.sanitize_mem,
@@ -960,7 +968,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
             rc = unsafe { host_run_inherited(executable, opts.args_start, cwd) }
         }
     }
-    let _binary: i64 = unsafe { keel_remove_file(executable) }
+    if image_override == "" { let _binary: i64 = unsafe { keel_remove_file(executable) } }
     let _directory: i64 = unsafe { keel_remove_dir(directory) }
     return rc
 }
@@ -1201,23 +1209,28 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
             opts.wasm_split_plan, opts.target, flag(opts.apply_plan), flag(opts.dry_run)) }
         if status != 0 { return if status < 0 { 0 } else { status } }
     }
-    if str_eq(command, "test") && count > 1 && host_test_host_enabled() {
+    if str_eq(command, "test") && count > 1 && host_test_host_enabled() && host_test_batch_options_ok(opts) {
         let batch_paths = host_test_batch_inputs(project, count)
         let batch_sources = host_test_batch_sources(project, count)
         let plan = host_test_batch_plan(batch_paths, batch_sources)
+        let mut batched = -1
         if plan.eligible {
             let decision = host_test_batch_probe(count)
-            let batched = if decision.use_batch {
-                host_test_execute_aggregate(opts, project, count, plan, batch_paths, batch_sources)
+            batched = if decision.use_batch {
+                host_test_execute_aggregate(opts, project, plan, batch_paths, batch_sources)
             } else { -1 }
-            if batched >= 0 {
-                batch_paths.destroy()
-                batch_sources.destroy()
-                return batched
-            }
         }
         batch_paths.destroy()
         batch_sources.destroy()
+        if batched >= 0 {
+            if timings != 0 {
+                let now: i64 = unsafe { keel_monotonic_now_ns() }
+                ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
+                print_timings(timings, opts.json_diagnostics)
+            }
+            unsafe { host_frontend_end() }
+            return batched
+        }
     }
     let mut result = with (STAGE1_WASM_SPLIT: codegen_project) {
         build_engine_execute_project(count, opts.analysis_path != "",
@@ -1264,19 +1277,75 @@ fn host_test_batch_sources(project: i64, count: i64) -> Vec[String] {
     return sources
 }
 
+fn host_test_batch_options_ok(opts: CliOptions) -> bool {
+    return str_eq(opts.target, "") && str_eq(opts.probe, "") && str_eq(opts.kir_path, "") &&
+        str_eq(opts.object_path, "") && str_eq(opts.header_path, "") && str_eq(opts.analysis_path, "") &&
+        str_eq(opts.analysis_filter, "") && str_eq(opts.graph, "") && str_eq(opts.wasm_split_plan, "") &&
+        str_eq(opts.wasm_static_manifest, "") && str_eq(opts.wasm_base_url, "") &&
+        str_eq(opts.obs_anchors, "") && str_eq(opts.wasm_chunks, "single") &&
+        !opts.emit_llvm && !opts.dump_ir && !opts.dump_ast && !opts.emit_bmeta && !opts.emit_sema_json &&
+        !opts.syntax_only && !opts.wasm_debug && !opts.wasm_trace && !opts.verify_perf_lock &&
+        !opts.shared && !opts.eject && !opts.help
+}
+
+fn host_test_batch_variant(opts: CliOptions) -> String {
+    return "opt=" + i64_text(opts.opt_level) + "\ncoro=" + opts.coro_mode +
+        "\nsystem=" + i64_text(flag(opts.system_libs)) + "\nverify=" + i64_text(flag(opts.verify_llvm)) +
+        "\nsanitize=" + i64_text(flag(opts.sanitize_mem)) + "\nquarantine=" + i64_text(flag(opts.sanitize_quarantine)) +
+        "\ndefinitions=" + buf_as_str(opts.definitions) + "\nlibraries=" + buf_as_str(opts.libraries)
+}
+
+fn host_test_batch_opt_flag(level: i64) -> String {
+    if level == 2 { return "-O2" }
+    if level == 3 { return "-O3" }
+    if level == 4 { return "-Os" }
+    if level == 5 { return "-Oz" }
+    return "-O0"
+}
+
 // Return a status only after the aggregate image ran to completion. Negative
 // values mean the aggregate path was unavailable, so the caller keeps the
 // existing per-input execution and reporting path.
-fn host_test_execute_aggregate(opts: CliOptions, project: i64, count: i64, plan: TestBatchPlan,
+fn host_test_execute_aggregate(opts: CliOptions, project: i64, plan: TestBatchPlan,
     paths: Vec[String], sources: Vec[String]) -> i64 {
     let staged = host_test_stage_batch(host_project_cache_dir(project), paths, plan, sources) catch {
         return -1
+    }
+    let variant = host_test_batch_variant(opts)
+    let cached = host_test_cached_image(staged.root, staged.aggregate_path, variant)
+    if cached != "" {
+        let status = unsafe { host_run_test(cached, host_project_cwd(project), flag(opts.test_sim),
+            opts.test_seed, flag(opts.test_shrink), opts.track_alloc, flag(opts.sanitize_quarantine)) }
+        return if status >= 0 { status } else { -1 }
+    }
+    let image = host_test_image_path(staged.root)
+    let image_parent = path_dirname(image)
+    host_test_ensure_parent(image_parent) catch { return -1 }
+    let saved_image = unsafe { keel_env_get(TEST_IMAGE_ROOT_ENV) }
+    unsafe { keel_rt_set_env(TEST_IMAGE_ROOT_ENV, image) }
+    defer {
+        if saved_image != "" { unsafe { keel_rt_set_env(TEST_IMAGE_ROOT_ENV, saved_image) } }
+        else { unsafe { keel_rt_host_unsetenv(TEST_IMAGE_ROOT_ENV) } }
     }
     let executable = unsafe { keel_rt_host_executable() }
     if str_eq(executable, "") { return -1 }
     let mut child = Cmd.new(executable) catch { return -1 }
     child = child.arg("test")
     child = child.arg(staged.aggregate_path)
+    child = child.arg(host_test_batch_opt_flag(opts.opt_level))
+    if opts.coro_mode != "" { child = child.arg("--coro-mode=" + opts.coro_mode) }
+    if opts.system_libs { child = child.arg("--system-libs") }
+    if opts.verify_llvm { child = child.arg("--verify-llvm") }
+    let definitions = split_vec(buf_as_str(opts.definitions), "\n")
+    defer definitions.destroy()
+    for definition in definitions {
+        if definition != "" { child = child.arg("-D" + definition) }
+    }
+    let libraries = split_vec(buf_as_str(opts.libraries), "\n")
+    defer libraries.destroy()
+    for library in libraries {
+        if library != "" { child = child.arg("--link-lib=" + library) }
+    }
     if opts.global_cache_dir != "" {
         child = child.arg("--global-cache-dir")
         child = child.arg(opts.global_cache_dir)
@@ -1295,6 +1364,7 @@ fn host_test_execute_aggregate(opts: CliOptions, project: i64, count: i64, plan:
     let output = result.stdout_str() catch { return -1 }
     if error != "" && !stage1_stderr(error) { return 2 }
     if output != "" && !stage1_stdout(output) { return 2 }
+    host_test_record_image(staged.root, staged.aggregate_path, image, variant) catch {}
     return 0
 }
 
