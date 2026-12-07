@@ -1,0 +1,451 @@
+//! Incident bundle schema, storage/claim types, limits, and validation primitives.
+package stage1.diagnostics.incident_bundle
+
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.json.{JsonBuilder, JsonCursor}
+import std.text.scan.{byte_at, byte_len, byte_slice, find_byte_offset, starts_with}
+
+import stage1.obs_runtime_contract.{
+    CaptureConsistency, CaptureScope, capture_consistency_name, capture_scope_name,
+    runtime_result_schema_v1,
+}
+
+pub const INCIDENT_BUNDLE_SCHEMA_V1: String = "kov.incident-bundle.v1"
+pub const MAX_SAFE_RECORD_COUNT: i64 = 4000000000000000000
+
+pub enum ComponentKind {
+    EventsChunk,
+    Snapshot,
+    CapturePlan,
+    Diagnosis,
+    BuildArtifact,
+}
+
+pub fn component_kind_name(kind: ComponentKind) -> String {
+    return match kind {
+        ComponentKind.EventsChunk => "events_chunk",
+        ComponentKind.Snapshot => "snapshot",
+        ComponentKind.CapturePlan => "capture_plan",
+        ComponentKind.Diagnosis => "diagnosis",
+        ComponentKind.BuildArtifact => "build_artifact",
+    }
+}
+
+pub fn parse_component_kind(name: String) -> Option[ComponentKind] {
+    if name == "events_chunk" { return Some(ComponentKind.EventsChunk) }
+    if name == "snapshot" { return Some(ComponentKind.Snapshot) }
+    if name == "capture_plan" { return Some(ComponentKind.CapturePlan) }
+    if name == "diagnosis" { return Some(ComponentKind.Diagnosis) }
+    if name == "build_artifact" { return Some(ComponentKind.BuildArtifact) }
+    return None
+}
+
+pub enum StorageMode {
+    InlinePacked,
+    ExternalRef,
+    Missing,
+}
+
+pub fn storage_mode_name(mode: StorageMode) -> String {
+    return match mode {
+        StorageMode.InlinePacked => "inline_packed",
+        StorageMode.ExternalRef => "external_ref",
+        StorageMode.Missing => "missing",
+    }
+}
+
+pub fn parse_storage_mode(name: String) -> Option[StorageMode] {
+    if name == "inline_packed" { return Some(StorageMode.InlinePacked) }
+    if name == "external_ref" { return Some(StorageMode.ExternalRef) }
+    if name == "missing" { return Some(StorageMode.Missing) }
+    return None
+}
+
+pub enum ClaimBasis {
+    Observed,
+    Derived,
+    ModelHypothesis,
+    Unknown,
+}
+
+pub fn claim_basis_name(basis: ClaimBasis) -> String {
+    return match basis {
+        ClaimBasis.Observed => "observed",
+        ClaimBasis.Derived => "derived",
+        ClaimBasis.ModelHypothesis => "model_hypothesis",
+        ClaimBasis.Unknown => "unknown",
+    }
+}
+
+pub fn parse_claim_basis(name: String) -> Option[ClaimBasis] {
+    if name == "observed" { return Some(ClaimBasis.Observed) }
+    if name == "derived" { return Some(ClaimBasis.Derived) }
+    if name == "model_hypothesis" { return Some(ClaimBasis.ModelHypothesis) }
+    if name == "unknown" { return Some(ClaimBasis.Unknown) }
+    return None
+}
+
+pub enum ReplayReadiness {
+    NotReplayable,
+    PartialModel,
+    ReplayCandidate,
+}
+
+pub fn replay_readiness_name(r: ReplayReadiness) -> String {
+    return match r {
+        ReplayReadiness.NotReplayable => "not_replayable",
+        ReplayReadiness.PartialModel => "partial_model",
+        ReplayReadiness.ReplayCandidate => "replay_candidate",
+    }
+}
+
+pub fn parse_replay_readiness(name: String) -> Option[ReplayReadiness] {
+    if name == "not_replayable" { return Some(ReplayReadiness.NotReplayable) }
+    if name == "partial_model" { return Some(ReplayReadiness.PartialModel) }
+    if name == "replay_candidate" { return Some(ReplayReadiness.ReplayCandidate) }
+    return None
+}
+
+pub enum ValidationIssueKind {
+    UnsupportedSchema,
+    UnknownRequiredFeature,
+    MissingIdentityField,
+    InvalidTimeWindow,
+    BuildOrEpochMismatch,
+    ComponentMissing,
+    DigestMismatch,
+    LengthMismatch,
+    TruncatedInput,
+    DuplicateComponentId,
+    CountOverflow,
+    MaliciousLogicalPath,
+    ExternalRefMismatch,
+    OversizedLength,
+    ComponentLimitExceeded,
+    ReferenceDepthExceeded,
+    ClaimBasisViolation,
+    ReplayRedactionConflict,
+    BudgetExhausted,
+}
+
+pub fn validation_issue_name(kind: ValidationIssueKind) -> String {
+    return match kind {
+        ValidationIssueKind.UnsupportedSchema => "unsupported_schema",
+        ValidationIssueKind.UnknownRequiredFeature => "unknown_required_feature",
+        ValidationIssueKind.MissingIdentityField => "missing_identity_field",
+        ValidationIssueKind.InvalidTimeWindow => "invalid_time_window",
+        ValidationIssueKind.BuildOrEpochMismatch => "build_or_epoch_mismatch",
+        ValidationIssueKind.ComponentMissing => "component_missing",
+        ValidationIssueKind.DigestMismatch => "digest_mismatch",
+        ValidationIssueKind.LengthMismatch => "length_mismatch",
+        ValidationIssueKind.TruncatedInput => "truncated_input",
+        ValidationIssueKind.DuplicateComponentId => "duplicate_component_id",
+        ValidationIssueKind.CountOverflow => "count_overflow",
+        ValidationIssueKind.MaliciousLogicalPath => "malicious_logical_path",
+        ValidationIssueKind.ExternalRefMismatch => "external_ref_mismatch",
+        ValidationIssueKind.OversizedLength => "oversized_length",
+        ValidationIssueKind.ComponentLimitExceeded => "component_limit_exceeded",
+        ValidationIssueKind.ReferenceDepthExceeded => "reference_depth_exceeded",
+        ValidationIssueKind.ClaimBasisViolation => "claim_basis_violation",
+        ValidationIssueKind.ReplayRedactionConflict => "replay_redaction_conflict",
+        ValidationIssueKind.BudgetExhausted => "budget_exhausted",
+    }
+}
+
+pub struct ValidationFinding {
+    pub kind: ValidationIssueKind,
+    pub fatal_reject: bool,
+    pub component_id: String,
+    pub detail: String,
+}
+
+pub struct BundleReaderLimits {
+    pub max_raw_bundle_bytes: i64,
+    pub max_manifest_bytes: i64,
+    pub max_component_bytes: i64,
+    pub max_total_payload_bytes: i64,
+    pub max_components: i64,
+    pub max_reference_depth: i64,
+    pub max_scan_work_units: i64,
+    pub max_output_bytes: i64,
+}
+
+impl BundleReaderLimits {
+    pub fn defaults() -> BundleReaderLimits {
+        return BundleReaderLimits {
+            max_raw_bundle_bytes: 1048576,
+            max_manifest_bytes: 131072,
+            max_component_bytes: 262144,
+            max_total_payload_bytes: 786432,
+            max_components: 32,
+            max_reference_depth: 8,
+            max_scan_work_units: 5000,
+            max_output_bytes: 65536,
+        }
+    }
+}
+
+pub struct BundleComponentSpec {
+    pub component_id: String,
+    pub kind: ComponentKind,
+    pub logical_path: String,
+    pub storage_mode: StorageMode,
+    pub build_id: String,
+    pub code_epoch: String,
+    pub declared_length: i64,
+    pub sha256_digest: String,
+    pub record_count: i64,
+    pub required: bool,
+    pub external_available: bool,
+    pub claim_basis: ClaimBasis,
+    pub fact_refs: Vec[String],
+    pub missing_reason: String,
+}
+
+impl BundleComponentSpec {
+    pub fn clone_spec(self) -> BundleComponentSpec {
+        let refs = Vec[String].with_capacity(self.fact_refs.len())
+        let mut i = 0
+        while i < self.fact_refs.len() {
+            refs.push(self.fact_refs.index_get(i))
+            i += 1
+        }
+        return BundleComponentSpec {
+            component_id: self.component_id,
+            kind: self.kind,
+            logical_path: self.logical_path,
+            storage_mode: self.storage_mode,
+            build_id: self.build_id,
+            code_epoch: self.code_epoch,
+            declared_length: self.declared_length,
+            sha256_digest: self.sha256_digest,
+            record_count: self.record_count,
+            required: self.required,
+            external_available: self.external_available,
+            claim_basis: self.claim_basis,
+            fact_refs: refs,
+            missing_reason: self.missing_reason,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        self.fact_refs.destroy()
+    }
+}
+
+pub struct PackedPayloadBlob {
+    pub component_id: String,
+    pub content: String,
+}
+
+pub struct IncidentManifest {
+    pub schema: String,
+    pub required_features: Vec[String],
+    pub incident_id: String,
+    pub process_incarnation: String,
+    pub build_id: String,
+    pub code_epochs: Vec[String],
+    pub trigger_source: String,
+    pub trigger_fingerprint: u64,
+    pub rule_version: i64,
+    pub clock_domain: String,
+    pub req_window_start_ns: i64,
+    pub req_window_end_ns: i64,
+    pub actual_window_start_ns: i64,
+    pub actual_window_end_ns: i64,
+    pub build_profile: String,
+    pub capabilities_digest: String,
+    pub capture_plan_id: String,
+    pub completeness: String,
+    pub missing_reasons: Vec[String],
+    pub dropped_events: i64,
+    pub dropped_intervals: i64,
+    pub capture_work_units: i64,
+    pub captured_bytes: i64,
+    pub redaction_applied: bool,
+    pub redacted_fields: i64,
+    pub projection_policy: String,
+    pub replay_readiness: ReplayReadiness,
+    pub replay_material_sufficient: bool,
+    pub components: Vec[BundleComponentSpec],
+}
+
+impl IncidentManifest {
+    pub fn destroy(self) -> void {
+        let IncidentManifest { required_features, code_epochs, missing_reasons, components, .. } = move self
+        required_features.destroy()
+        code_epochs.destroy()
+        missing_reasons.destroy()
+        let mut i = 0
+        while i < components.len() {
+            components.index_get(i).destroy()
+            i += 1
+        }
+        components.destroy()
+    }
+}
+
+pub struct IncidentBundleContainer {
+    pub manifest: IncidentManifest,
+    pub blobs: Vec[PackedPayloadBlob],
+}
+
+impl IncidentBundleContainer {
+    pub fn destroy(self) -> void {
+        let IncidentBundleContainer { manifest, blobs, .. } = move self
+        manifest.destroy()
+        blobs.destroy()
+    }
+}
+
+pub enum BundleOpenStatus {
+    Ok,
+    Partial,
+    Rejected,
+}
+
+pub fn bundle_open_status_name(s: BundleOpenStatus) -> String {
+    return match s {
+        BundleOpenStatus.Ok => "ok",
+        BundleOpenStatus.Partial => "partial",
+        BundleOpenStatus.Rejected => "error",
+    }
+}
+
+pub struct VerifiedComponentEntry {
+    pub component_id: String,
+    pub kind: ComponentKind,
+    pub logical_path: String,
+    pub storage_mode: StorageMode,
+    pub trusted: bool,
+    pub untrusted_reason: String,
+    pub byte_length: i64,
+    pub sha256_digest: String,
+    pub record_count: i64,
+    pub claim_basis: ClaimBasis,
+    pub payload_index: i64,
+}
+
+pub struct BundleValidationReport {
+    pub status: BundleOpenStatus,
+    pub reject_code: String,
+    pub symbolization_available: bool,
+    pub symbolization_reason: String,
+    pub replay_readiness: ReplayReadiness,
+    pub replay_material_sufficient: bool,
+    pub trusted_count: i64,
+    pub untrusted_or_missing_count: i64,
+    pub observed_evidence_records: i64,
+    pub diagnosis_records: i64,
+    pub work_units_charged: i64,
+    pub bytes_indexed: i64,
+    pub findings: Vec[ValidationFinding],
+}
+
+impl BundleValidationReport {
+    pub fn destroy(self) -> void {
+        self.findings.destroy()
+    }
+}
+
+// Strict logical path confinement check:
+// Must be relative to one of the 5 canonical logical namespaces, ASCII printable without
+// backslashes, drive letters, leading slashes, empty segments, `.` or `..` traversal.
+pub fn is_safe_logical_bundle_path(path: String) -> bool {
+    let n = byte_len(path)
+    if n <= 0 || n > 256 {
+        return false
+    }
+    if path == "manifest.json" || path == "artifacts/refs.json" {
+        return true
+    }
+    let allowed_prefix = starts_with(path, "events/") ||
+    starts_with(path, "snapshots/") ||
+    starts_with(path, "capture_plans/") ||
+    starts_with(path, "diagnoses/") ||
+    starts_with(path, "artifacts/")
+    if !allowed_prefix {
+        return false
+    }
+    if byte_at(path, 0) == 47 || byte_at(path, n - 1) == 47 {
+        return false
+    }
+
+    let mut seg_start = 0
+    let mut i = 0
+    while i <= n {
+        let ch = if i < n { byte_at(path, i) } else { 47 }
+        if i < n {
+            // Reject control bytes, backslash '\' (92), ':' (58), NUL, quotes, or whitespace.
+            if ch <= 32 || ch >= 127 || ch == 92 || ch == 58 || ch == 34 {
+                return false
+            }
+        }
+        if ch == 47 {
+            let seg_len = i - seg_start
+            if seg_len <= 0 {
+                return false
+            }
+            let seg = byte_slice(path, seg_start, i)
+            if seg == "." || seg == ".." {
+                return false
+            }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    return true
+}
+
+fn is_supported_required_feature(feature: String) -> bool {
+    return feature == "packed_blobs_v1" ||
+    feature == "external_artifact_refs_v1" ||
+    feature == "separated_diagnosis_claims_v1"
+}
+
+fn contains_str(list: Vec[String], needle: String) -> bool {
+    let mut i = 0
+    while i < list.len() {
+        if list.index_get(i) == needle {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn checked_add_count(acc: i64, delta: i64, max_cap: i64) -> Option[i64] {
+    if acc < 0 || delta < 0 || acc > max_cap || delta > max_cap - acc {
+        return None
+    }
+    return Some(acc + delta)
+}
+
+pub fn make_inline_component(
+    component_id: String,
+    kind: ComponentKind,
+    logical_path: String,
+    build_id: String,
+    code_epoch: String,
+    payload: String,
+    record_count: i64,
+    claim_basis: ClaimBasis,
+) -> BundleComponentSpec {
+    return BundleComponentSpec {
+        component_id: component_id,
+        kind: kind,
+        logical_path: logical_path,
+        storage_mode: StorageMode.InlinePacked,
+        build_id: build_id,
+        code_epoch: code_epoch,
+        declared_length: byte_len(payload),
+        sha256_digest: sha256_hex(payload),
+        record_count: record_count,
+        required: false,
+        external_available: true,
+        claim_basis: claim_basis,
+        fact_refs: Vec[String].create(),
+        missing_reason: "",
+    }
+}
