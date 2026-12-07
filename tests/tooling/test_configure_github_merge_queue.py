@@ -137,7 +137,7 @@ class WorkflowContractTests(unittest.TestCase):
             "--prerelease",
             "--latest=false",
             "--generate-notes",
-            "nightly-notes.md",
+            "nightly-metadata/$tag/manifest.json",
         ):
             self.assertIn(token, text)
         if data is not None:
