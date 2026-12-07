@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 from threading import Barrier
+import unittest
 
 
 def sha256(path):
@@ -16,7 +17,7 @@ def sha256(path):
     return digest.hexdigest()
 
 
-def main(probe, worker):
+def check_worker_cache(probe, worker):
     digest = sha256(worker)
     worker_name = f"worker-{digest[:16]}" + (".exe" if os.name == "nt" else "")
     with tempfile.TemporaryDirectory(prefix="bridge worker cache ", dir=Path.cwd()) as directory:
@@ -72,16 +73,36 @@ def main(probe, worker):
 
         with ThreadPoolExecutor(max_workers=4) as pool:
             list(pool.map(concurrent_emit, range(4)))
-        assert sha256(check_worker(global_cache / "bridge-workers")) == digest
+        assert not global_cache.exists()
+        default_cache = temp / "keel-llvm-bridge-workers"
+        default_worker = check_worker(default_cache)
+        assert sha256(default_worker) == digest
+        before = default_worker.stat()
 
         emit("default", {})
-        check_worker(temp / "keel-llvm-bridge-workers")
+        after = check_worker(default_cache).stat()
+        assert (after.st_dev, after.st_ino, after.st_mtime_ns) == (before.st_dev, before.st_ino, before.st_mtime_ns)
 
         bypass = root / "bypass cache"
         emit("bypass", {"KEEL_BRIDGE_WORKER_CACHE_DIR": str(bypass), "KEEL_BRIDGE_WORKER_NO_CACHE": "1"})
         assert not bypass.exists()
-        assert list(temp.iterdir()) == [temp / "keel-llvm-bridge-workers"]
+        assert list(temp.iterdir()) == [default_cache]
+
+
+class BridgeWorkerCacheTests(unittest.TestCase):
+    artifacts = None
+
+    def test_worker_cache(self):
+        artifacts = self.artifacts
+        if artifacts is None:
+            probe = os.environ.get("KEEL_BRIDGE_TEST_PROBE")
+            worker = os.environ.get("KEEL_BRIDGE_TEST_WORKER")
+            if not probe or not worker:
+                self.skipTest("Set KEEL_BRIDGE_TEST_PROBE and KEEL_BRIDGE_TEST_WORKER to the built executables")
+            artifacts = (Path(probe).resolve(), Path(worker).resolve())
+        check_worker_cache(*artifacts)
 
 
 if __name__ == "__main__":
-    main(*map(Path, sys.argv[1:]))
+    BridgeWorkerCacheTests.artifacts = tuple(map(Path, sys.argv[1:]))
+    unittest.main(argv=sys.argv[:1])

@@ -22,7 +22,7 @@ def main():
         shutil.copyfile(fixture, sources / fixture.name)
 
     # The test entry point owns main. Keep the compiler module and its imports
-    # available to all three tests without writing into the source tree.
+    # available to the test fixtures without writing into the source tree.
     compiler = sources / "keelc_s1.keel"
     prefix, marker, _ = compiler.read_text(encoding="utf-8").rpartition("\nfn main() -> i64 {")
     if not marker:

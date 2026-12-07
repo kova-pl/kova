@@ -11,6 +11,11 @@ name: CI
 permissions:
   contents: read
 
+concurrency:
+  # Shared groups can replace a pending run even when cancel-in-progress is false.
+  group: ${{ github.workflow }}-${{ github.ref }}${{ github.event_name != 'pull_request' && format('-{0}-{1}', github.run_id, github.run_attempt) || '' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   prebuilt-suites:
     strategy:
@@ -24,8 +29,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - &setup-kova
-        name: Install prebuilt Kova
+      - name: Install prebuilt Kova
         id: setup-kova
         uses: kova-pl/setup-kova@main
         continue-on-error: true
@@ -65,9 +69,12 @@ jobs:
             tests/test_fv_f4_frame_invariants.py \
             tests/web_kova/test_web_c1_portable_profile.py
 
-  linux-x64:
+  linux-x64-build:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    outputs:
+      cas-key: ${{ steps.cache-keys.outputs.cas_action_key }}
+      cas-prefix: ${{ steps.cache-keys.outputs.cas_restore_prefix }}
     env:
       BUILD_DIR: build/linux-x64-release
       CACHE_OS: linux
@@ -82,17 +89,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - *setup-kova
-
-      - &prepare-native-kova
-        name: Locate the prebuilt SDK
-        id: prebuilt
-        if: steps.setup-kova.outcome == 'success'
-        continue-on-error: true
-        env: *setup-kova-outputs
-        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/prepare_ci_kova.py
-
-      - name: Install build tools and LLVM 23
+      - &linux-tools
+        name: Install build tools and LLVM 23
         run: |
           set -o pipefail
           curl --fail --silent --show-error --location --retry 3 \
@@ -101,11 +99,12 @@ jobs:
           echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
             | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 g++-12 \
+          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 g++-12 ccache \
             clang-23 libclang-rt-23-dev lld-23 llvm-23-dev liblld-23-dev libpolly-23-dev
           echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
 
-      - uses: actions/setup-node@v4
+      - &node
+        uses: actions/setup-node@v4
         with:
           node-version: '24'
 
@@ -115,6 +114,7 @@ jobs:
         shell: bash
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
+          KEEL_BRIDGE_WORKER_CACHE_DIR: ${{ runner.temp }}/kova-ci-bridge-workers
           NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'cmake/**', 'scripts/gen_backend_rsp.py') }}
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --github-output
@@ -135,23 +135,26 @@ jobs:
           esac
           native_inputs=$(printf '%s\n' "$toolchain" "$NATIVE_CONFIG_HASH" | git hash-object --stdin)
           printf 'native_inputs=%s\n' "$native_inputs" >> "$GITHUB_OUTPUT"
-          printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
+          printf 'object_restore_prefix=kova-objects-v1-%s-%s-%s-\n' \
+            "$CACHE_OS" "$CACHE_ARCH" "$native_inputs" >> "$GITHUB_OUTPUT"
+          printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\nKEEL_BRIDGE_WORKER_CACHE_DIR=%s\n' \
+            "$KEEL_GLOBAL_CACHE_DIR" "$KEEL_BRIDGE_WORKER_CACHE_DIR" >> "$GITHUB_ENV"
 
-      - &cache-bridge
-        name: Restore cached LLVM bridge
-        id: cache-bridge
-        uses: actions/cache/restore@v5
+      - &restore-objects
+        name: Restore the C/C++ object cache
+        uses: actions/cache@v5
         with:
-          path: ${{ runner.temp }}/kova-ci-cache/bridge
-          key: &bridge-action-key ${{ steps.cache-keys.outputs.bridge_action_key }}-${{ steps.cache-keys.outputs.native_inputs }}
+          path: ${{ runner.temp }}/kova-ci-objects
+          key: &object-key ${{ steps.cache-keys.outputs.object_restore_prefix }}${{ github.workflow }}-${{ github.sha }}
+          restore-keys: ${{ steps.cache-keys.outputs.object_restore_prefix }}
 
-      - &cache-runtime
-        name: Restore cached runtime archives
-        id: cache-runtime
-        uses: actions/cache/restore@v5
-        with:
-          path: ${{ runner.temp }}/kova-ci-cache/runtime
-          key: &runtime-action-key ${{ steps.cache-keys.outputs.runtime_action_key }}-${{ steps.cache-keys.outputs.native_inputs }}
+      - &configure-ccache
+        name: Configure ccache
+        env:
+          CCACHE_DIR: ${{ runner.temp }}/kova-ci-objects
+        run: |
+          printf 'CCACHE_DIR=%s\nCCACHE_BASEDIR=%s\nCCACHE_MAXSIZE=512M\nCCACHE_COMPILERCHECK=content\n' \
+            "$CCACHE_DIR" "$GITHUB_WORKSPACE" >> "$GITHUB_ENV"
 
       - &cache-compiler
         name: Restore cached Stage-1 compiler
@@ -171,28 +174,6 @@ jobs:
           key: ${{ steps.cache-keys.outputs.cas_action_key }}
           restore-keys: ${{ steps.cache-keys.outputs.cas_restore_prefix }}
 
-      - &restore-bridge
-        name: Verify cached LLVM bridge
-        id: restore-bridge
-        shell: bash
-        env:
-          CACHE_KEY: *bridge-action-key
-        run: |
-          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer bridge \
-            --cache-dir "$RUNNER_TEMP/kova-ci-cache/bridge" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/bridge" \
-            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --key "$CACHE_KEY" --github-output
-
-      - &restore-runtime
-        name: Verify cached runtime archives
-        id: restore-runtime
-        shell: bash
-        env:
-          CACHE_KEY: *runtime-action-key
-        run: |
-          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer runtime \
-            --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/runtime" \
-            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --key "$CACHE_KEY" --github-output
-
       - &restore-compiler
         name: Verify cached Stage-1 compiler
         id: restore-compiler
@@ -204,125 +185,46 @@ jobs:
             --cache-dir "$RUNNER_TEMP/kova-ci-cache/compiler" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/compiler" \
             --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --key "$CACHE_KEY" --github-output
 
-      - &cache-summary
-        name: Report cache hits
-        shell: bash
-        env:
-          BRIDGE: ${{ steps.restore-bridge.outputs.hit == 'true' && 'HIT' || 'MISS' }}
-          RUNTIME: ${{ steps.restore-runtime.outputs.hit == 'true' && 'HIT' || 'MISS' }}
-          COMPILER: ${{ steps.restore-compiler.outputs.hit == 'true' && 'HIT' || 'MISS' }}
-          CAS: ${{ steps.cache-cas.outputs.cache-hit == 'true' && 'HIT' || (steps.cache-cas.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
-        run: |
-          note=""
-          if [[ "$CACHE_OS" == linux ]]; then note=" (Linux runtime builds from source for sanitizer probes)"; fi
-          echo "CI cache bridge=$BRIDGE runtime=$RUNTIME compiler=$COMPILER cas=$CAS$note"
+      - &setup-build-bootstrap
+        name: Install prebuilt Kova
+        id: setup-kova
+        if: steps.restore-compiler.outputs.hit != 'true'
+        uses: kova-pl/setup-kova@main
+        continue-on-error: true
+        with:
+          version: '0.4.3'
+          token: ${{ github.token }}
+
+      - &prepare-native-kova
+        name: Locate the prebuilt SDK
+        id: prebuilt
+        if: steps.setup-kova.outcome == 'success'
+        continue-on-error: true
+        env: *setup-kova-outputs
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/prepare_ci_kova.py
 
       - name: Configure and build
         env: &cached-build-env
           PREBUILT_KEELC: ${{ steps.prebuilt.outputs.keelc }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
-          BRIDGE_LIB: ${{ steps.restore-bridge.outputs.bridge_lib }}
-          RUNTIME_DIR: ${{ steps.restore-runtime.outputs.runtime_dir }}
           STAGE1_COMPILER: ${{ steps.restore-compiler.outputs.stage1_compiler }}
         run: |
+          # The tests exercise source-built bridge and runtime targets on every run.
           cache_args=()
-          if [[ -n "$BRIDGE_LIB" ]]; then
-            cache_args+=("-DKEEL_PREBUILT_LLVM_BRIDGE=$BRIDGE_LIB"
-              "-DCMAKE_PROJECT_keelc_INCLUDE=$GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake")
-          fi
-          # The native sanitizer probes require runtime source targets.
           if [[ -n "$STAGE1_COMPILER" ]]; then
             cache_args+=("-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER")
           fi
           cmake --preset linux-x64-release "${cache_args[@]}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC" \
             -DKEEL_NATIVE_SANITIZER_TESTS=ON \
             -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
             -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
           cmake --build --preset linux-x64-release
 
-      - &stage-bridge
-        name: Stage LLVM bridge for caching
-        id: stage-bridge
-        if: steps.restore-bridge.outputs.hit != 'true'
-        shell: bash
-        continue-on-error: true
-        env:
-          CACHE_KEY: *bridge-action-key
-        run: |
-          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer bridge \
-            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/bridge" \
-            --key "$CACHE_KEY" --os "$CACHE_OS"
-
-      - &save-bridge
-        name: Save the LLVM bridge cache
-        if: steps.stage-bridge.outcome == 'success'
-        uses: actions/cache/save@v5
-        continue-on-error: true
-        with:
-          path: ${{ runner.temp }}/kova-ci-cache/bridge
-          key: *bridge-action-key
-
-      - &stage-runtime
-        name: Stage runtime archives for caching
-        id: stage-runtime
-        if: steps.restore-runtime.outputs.hit != 'true'
-        shell: bash
-        continue-on-error: true
-        env:
-          CACHE_KEY: *runtime-action-key
-        run: |
-          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer runtime \
-            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime" \
-            --key "$CACHE_KEY" --os "$CACHE_OS"
-
-      - &save-runtime
-        name: Save the runtime archives cache
-        if: steps.stage-runtime.outcome == 'success'
-        uses: actions/cache/save@v5
-        continue-on-error: true
-        with:
-          path: ${{ runner.temp }}/kova-ci-cache/runtime
-          key: *runtime-action-key
-
-      - name: Test the public Stage-1 compiler and native libraries
-        run: ctest --preset linux-x64-release --output-on-failure
-
-      - name: Run discovered pure-Kova test suites
-        run: python3 scripts/discover_kova_tests.py --compiler build/linux-x64-release/kova --parallel 4 --timeout 300
-
-      - name: Verify the VS Code LSP stdio client
-        run: node editors/vscode/test_lsp_stdio.mjs build/linux-x64-release/keelc
-
-      - name: Incremental monorepo smoke gate
-        run: |
-          # Each invocation fingerprints the compiler before checking the frontend cache.
-          python3 scripts/bench_incremental_monorepo.py \
-            --keelc build/linux-x64-release/keelc \
-            --packages 20 \
-            --max-wall-ms 4500
-
-      - name: Verify DWARF debug tests and Split DWARF sidecars
-        run: |
-          ctest --test-dir build/linux-x64-release -R '^keelc_dwarf_debug_tests$' --output-on-failure
-          work=$(mktemp -d)
-          {
-            echo 'package dwo'
-            for i in $(seq 0 17); do
-              printf 'fn f%02d() -> i64 { return %d }\n' "$i" "$i"
-            done
-            echo 'pub fn main() -> i64 { return f00() }'
-          } > "$work/dwo.keel"
-          KEEL_CGU_COUNT=2 KEEL_GLOBAL_CACHE_DIR="$work/cache" \
-            build/linux-x64-release/keelc build "$work/dwo.keel" --opt=0 -o "$work/dwo"
-          count=$(find "$work" -name '*.dwo' -size +0c | wc -l)
-          test "$count" -ge 1
-
-      - name: Verify public Stage-1 conformance
-        run: bash scripts/verify_stage1_parity.sh build/linux-x64-release --gate=all
-
-      - name: Verify Stage-1 core conformance
-        run: bash scripts/verify_stage1_parity.sh build/linux-x64-release --gate=stage1-core
+      - &ccache-stats
+        name: Report ccache statistics
+        run: ccache --show-stats
 
       - &stage-compiler
         name: Stage the Stage-1 compiler for caching
@@ -352,7 +254,7 @@ jobs:
         if: steps.cache-cas.outputs.cache-hit != 'true'
         shell: bash
         continue-on-error: true
-        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" --max-mb 512
+        run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" --max-mb "${CAS_MAX_MB:-480}"
 
       - &save-cas
         name: Save the compiler CAS
@@ -363,24 +265,34 @@ jobs:
           path: ${{ runner.temp }}/kova-ci-cas
           key: ${{ steps.cache-keys.outputs.cas_action_key }}
 
-      - name: Verify cold-seed bootstrap fixed point
-        env:
-          KEEL_NO_CACHE: '1'
-          KEEL_CACHE_ACCEL: '0'
-          KEEL_FRONTEND_CACHE: '0'
-          KEEL_CGU_CACHE: '0'
+      - &pack-tests
+        name: Pack the CTest inputs
+        shell: bash
         run: |
-          cold_build=build/linux-x64-cold-seed
-          cmake --preset linux-x64-release -B "$cold_build" \
-            -DKEEL_PREBUILT_KEELC= -DKEEL_PREBUILT_STAGE1_COMPILER= \
-            -DKEEL_PREBUILT_LLVM_BRIDGE= -DKEEL_BOOTSTRAP_FROM_SEED=ON \
-            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
-            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
-          bash scripts/verify_bootstrap.sh "$cold_build"
+          # Retain execute permissions, hard links, generated fixtures and CTest metadata.
+          printf '%s\n' "$GITHUB_WORKSPACE" "$RUNNER_TEMP" > "$BUILD_DIR/.ctest-roots"
+          tar -C "$GITHUB_WORKSPACE" --exclude=CMakeFiles --exclude=stage1-seed-bin \
+            --exclude=worker_image.c --exclude='*.o' --exclude='*.obj' \
+            --exclude='*.pdb' --exclude='*.dSYM' --exclude=compile_commands.json -cf - "$BUILD_DIR" | \
+            zstd -q -f -T2 -3 -o "$RUNNER_TEMP/ctest-inputs.tar.zst"
 
-  macos-arm64:
+      - &upload-tests
+        name: Upload the CTest inputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.job }}-ctest
+          path: ${{ runner.temp }}/ctest-inputs.tar.zst
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+  macos-arm64-build:
     runs-on: macos-15
     timeout-minutes: 120
+    outputs:
+      cas-key: ${{ steps.cache-keys.outputs.cas_action_key }}
+      cas-prefix: ${{ steps.cache-keys.outputs.cas_restore_prefix }}
     env:
       BUILD_DIR: build/macos-arm64-release
       CACHE_OS: macos
@@ -393,14 +305,11 @@ jobs:
         with:
           persist-credentials: false
 
-      - *setup-kova
-
-      - *prepare-native-kova
-
-      - name: Install build tools and LLVM
+      - &macos-tools
+        name: Install build tools and LLVM
         run: |
           test "$(uname -m)" = arm64
-          brew install cmake ninja llvm lld openssl@3
+          brew install cmake ninja llvm lld openssl@3 ccache
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
           llvm_version=$("$(brew --prefix llvm)/bin/llvm-config" --version)
           echo "LLVM $llvm_version"
@@ -409,65 +318,44 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
+      - *node
 
       - *cache-keys
-      - *cache-bridge
-      - *cache-runtime
+      - *restore-objects
+      - *configure-ccache
       - *cache-compiler
       - *cache-cas
-      - *restore-bridge
-      - *restore-runtime
       - *restore-compiler
-      - *cache-summary
+      - *setup-build-bootstrap
+      - *prepare-native-kova
 
       - name: Configure and build
         env: *cached-build-env
         run: |
+          # The tests exercise source-built bridge and runtime targets on every run.
           cache_args=()
-          if [[ -n "$BRIDGE_LIB" ]]; then
-            cache_args+=("-DKEEL_PREBUILT_LLVM_BRIDGE=$BRIDGE_LIB"
-              "-DCMAKE_PROJECT_keelc_INCLUDE=$GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake")
-          fi
-          if [[ -n "$RUNTIME_DIR" ]]; then
-            cache_args+=("-DKEEL_PREBUILT_RUNTIME_DIR=$RUNTIME_DIR")
-          fi
           if [[ -n "$STAGE1_COMPILER" ]]; then
             cache_args+=("-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER")
           fi
-          cmake --preset macos-arm64-release "${cache_args[@]}" -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC"
+          cmake --preset macos-arm64-release "${cache_args[@]}" -DKEEL_PREBUILT_KEELC="$PREBUILT_KEELC" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           cmake --build --preset macos-arm64-release
 
-      - *stage-bridge
-      - *save-bridge
-      - *stage-runtime
-      - *save-runtime
-
-      - name: Test the public Stage-1 compiler and native libraries
-        run: ctest --preset macos-arm64-release --output-on-failure
-
-      - name: Run discovered pure-Kova test suites
-        run: python3 scripts/discover_kova_tests.py --compiler build/macos-arm64-release/kova --parallel 4 --timeout 300
-
-      - name: Verify the VS Code LSP stdio client
-        run: node editors/vscode/test_lsp_stdio.mjs build/macos-arm64-release/keelc
-
-      - name: Verify public Stage-1 conformance
-        run: bash scripts/verify_stage1_parity.sh build/macos-arm64-release --gate=all
-
-      - name: Verify Stage-1 core conformance
-        run: bash scripts/verify_stage1_parity.sh build/macos-arm64-release --gate=stage1-core
-
+      - *ccache-stats
       - *stage-compiler
       - *save-compiler
       - *prune-cas
       - *save-cas
 
-  windows-x64:
+      - *pack-tests
+      - *upload-tests
+
+  windows-x64-build:
     runs-on: windows-2022
     timeout-minutes: 120
+    outputs:
+      cas-key: ${{ steps.cache-keys.outputs.cas_action_key }}
+      cas-prefix: ${{ steps.cache-keys.outputs.cas_restore_prefix }}
     env:
       BUILD_DIR: build/windows-x64-release
       CACHE_OS: windows
@@ -480,15 +368,13 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: ilammy/msvc-dev-cmd@v1
+      - &msvc
+        uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
-      - *setup-kova
-
-      - *prepare-native-kova
-
-      - name: Restore the LLVM SDK and static dependencies
+      - &windows-sdk
+        name: Restore the LLVM SDK and static dependencies
         id: llvm-cache
         uses: actions/cache/restore@v5
         with:
@@ -497,7 +383,9 @@ jobs:
             ${{ runner.temp }}/keel-vcpkg-installed
           key: windows-2022-x64-llvm-23.1.6-prebuilt-mt-v1
 
-      - name: Set up LLVM and LLD 23 with static dependencies
+      - &windows-tools
+        name: Set up LLVM and LLD 23 with static dependencies
+        shell: pwsh
         run: ./scripts/setup_windows_llvm.ps1
 
       - name: Save the LLVM SDK and static dependencies
@@ -510,34 +398,38 @@ jobs:
             ${{ runner.temp }}/keel-vcpkg-installed
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@fd02668681acd5f960e1372061bee5e3e987195c # v0.0.11
+        with:
+          version: v0.16.0
+          disable_annotations: true
+
       - *cache-keys
-      - *cache-bridge
-      - *cache-runtime
+      - *restore-objects
+      - name: Configure sccache
+        env:
+          SCCACHE_DIR: ${{ runner.temp }}/kova-ci-objects
+        run: |
+          "SCCACHE_DIR=$env:SCCACHE_DIR" >> $env:GITHUB_ENV
+          "SCCACHE_CACHE_SIZE=512M" >> $env:GITHUB_ENV
       - *cache-compiler
       - *cache-cas
-      - *restore-bridge
-      - *restore-runtime
       - *restore-compiler
-      - *cache-summary
-
+      - *setup-build-bootstrap
+      - *prepare-native-kova
       - name: Configure and build
         env: *cached-build-env
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          # The tests exercise source-built bridge and runtime targets on every run.
           $cacheArgs = @()
-          if ($env:BRIDGE_LIB) {
-            $cacheArgs += "-DKEEL_PREBUILT_LLVM_BRIDGE=$env:BRIDGE_LIB"
-            $cacheArgs += "-DCMAKE_PROJECT_keelc_INCLUDE=$env:GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake"
-          }
-          if ($env:RUNTIME_DIR) {
-            $cacheArgs += "-DKEEL_PREBUILT_RUNTIME_DIR=$env:RUNTIME_DIR"
-          }
           if ($env:STAGE1_COMPILER) {
             $cacheArgs += "-DKEEL_PREBUILT_STAGE1_COMPILER=$env:STAGE1_COMPILER"
           }
           # Prefer the vcpkg zstd config, which exports zstd::libzstd_static.
           cmake --preset windows-x64-release @cacheArgs `
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
             "-DKEEL_PREBUILT_KEELC=$env:PREBUILT_KEELC" `
             -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
             "-DCMAKE_TOOLCHAIN_FILE=$env:KEEL_VCPKG_TOOLCHAIN" `
@@ -549,15 +441,317 @@ jobs:
             -DKEEL_LLD_DRIVER_STATIC=OFF
           cmake --build --preset windows-x64-release
 
-      - *stage-bridge
-      - *save-bridge
-      - *stage-runtime
-      - *save-runtime
-
-      - name: Test the public Stage-1 compiler and native libraries
-        run: ctest --preset windows-x64-release --output-on-failure
+      - name: Report sccache statistics
+        run: sccache --show-stats
 
       - *stage-compiler
       - *save-compiler
       - *prune-cas
       - *save-cas
+
+      - *pack-tests
+      - *upload-tests
+
+  linux-x64-cold-seed:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CACHE_OS: linux
+      CACHE_ARCH: x86_64
+      CC: clang-23
+      CXX: clang++-23
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - &checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - *linux-tools
+      - *cache-keys
+      - name: Restore the C/C++ object cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-objects
+          key: *object-key
+          restore-keys: ${{ steps.cache-keys.outputs.object_restore_prefix }}
+      - *configure-ccache
+
+      - name: Verify cold-seed bootstrap fixed point
+        env:
+          KEEL_NO_CACHE: '1'
+          KEEL_CACHE_ACCEL: '0'
+          KEEL_FRONTEND_CACHE: '0'
+          KEEL_CGU_CACHE: '0'
+        run: |
+          cold_build=build/linux-x64-cold-seed
+          cmake --preset linux-x64-release -B "$cold_build" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DKEEL_PREBUILT_KEELC= -DKEEL_PREBUILT_STAGE1_COMPILER= \
+            -DKEEL_PREBUILT_LLVM_BRIDGE= -DKEEL_BOOTSTRAP_FROM_SEED=ON \
+            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
+            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
+          bash scripts/verify_bootstrap.sh "$cold_build"
+
+  linux-x64-tests:
+    needs: linux-x64-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy: &test-shards
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    env:
+      BUILD_DIR: build/linux-x64-release
+      BUILD_JOB: linux-x64-build
+      CAS_SHARD_PREFIX: kova-cas-tests-v1-linux-x64-${{ matrix.shard }}-
+      CAS_MAX_MB: '192'
+      CC: clang-23
+      CXX: clang++-23
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - *linux-tools
+      - *node
+      - &download-tests
+        name: Download the CTest inputs
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ env.BUILD_JOB }}-ctest
+          path: ${{ runner.temp }}
+
+      - &unpack-tests
+        name: Unpack the CTest inputs
+        run: |
+          zstd -q -dc "$RUNNER_TEMP/ctest-inputs.tar.zst" | tar -xf - -C "$GITHUB_WORKSPACE"
+          # CTest metadata and linker response files carry absolute paths.
+          diff "$BUILD_DIR/.ctest-roots" <(printf '%s\n' "$GITHUB_WORKSPACE" "$RUNNER_TEMP")
+
+      - &configure-test-cas
+        name: Configure the compiler and bridge worker caches
+        env:
+          KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
+          KEEL_BRIDGE_WORKER_CACHE_DIR: ${{ runner.temp }}/kova-ci-bridge-workers
+        run: |
+          printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\nKEEL_BRIDGE_WORKER_CACHE_DIR=%s\n' \
+            "$KEEL_GLOBAL_CACHE_DIR" "$KEEL_BRIDGE_WORKER_CACHE_DIR" >> "$GITHUB_ENV"
+
+      - &restore-test-cas
+        name: Restore the test shard CAS
+        id: cache-cas
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-cas
+          key: &test-cas-key ${{ env.CAS_SHARD_PREFIX }}${{ github.sha }}
+          restore-keys: |
+            ${{ env.CAS_SHARD_PREFIX }}
+            ${{ needs[env.BUILD_JOB].outputs.cas-key }}
+            ${{ needs[env.BUILD_JOB].outputs.cas-prefix }}
+
+      - &run-shard
+        name: Test the public Stage-1 compiler and native libraries
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          # The CGU suite needs a dedicated runner to avoid the 300-second timeout.
+          cgu='^keelc_cgu_codegen_tests$'
+          preset="${BUILD_DIR##*/}"
+          if [[ "$SHARD" == 1 ]]; then
+            ctest --preset "$preset" -R "$cgu"
+          else
+            ctest --preset "$preset" -E "$cgu" -I "$((SHARD - 1)),,2"
+          fi
+
+      - *prune-cas
+      - &save-test-cas
+        name: Save the test shard CAS
+        if: steps.prune-cas.outcome == 'success'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/kova-ci-cas
+          key: *test-cas-key
+
+  linux-x64-extras:
+    needs: linux-x64-build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      BUILD_DIR: build/linux-x64-release
+      BUILD_JOB: linux-x64-build
+      CAS_SHARD_PREFIX: kova-cas-tests-v1-linux-x64-extras-
+      CAS_MAX_MB: '192'
+      CC: clang-23
+      CXX: clang++-23
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - *linux-tools
+      - *node
+      - *download-tests
+      - *unpack-tests
+      - *configure-test-cas
+      - *restore-test-cas
+
+      - name: Run discovered pure-Kova test suites
+        run: python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" --parallel 4 --timeout 300
+
+      - name: Verify the VS Code LSP stdio client
+        run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/keelc"
+
+      - name: Incremental monorepo smoke gate
+        run: |
+          # Each invocation fingerprints the compiler before checking the frontend cache.
+          python3 scripts/bench_incremental_monorepo.py \
+            --keelc "$BUILD_DIR/keelc" \
+            --packages 20 \
+            --max-wall-ms 4500
+
+      - name: Verify Split DWARF sidecars
+        run: |
+          work=$(mktemp -d)
+          {
+            echo 'package dwo'
+            for i in $(seq 0 17); do
+              printf 'fn f%02d() -> i64 { return %d }\n' "$i" "$i"
+            done
+            echo 'pub fn main() -> i64 { return f00() }'
+          } > "$work/dwo.keel"
+          KEEL_CGU_COUNT=2 KEEL_GLOBAL_CACHE_DIR="$work/cache" \
+            "$BUILD_DIR/keelc" build "$work/dwo.keel" --opt=0 -o "$work/dwo"
+          count=$(find "$work" -name '*.dwo' -size +0c | wc -l)
+          test "$count" -ge 1
+
+      - name: Verify public Stage-1 conformance
+        # The all gate includes Stage-1 core conformance.
+        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
+
+      - *prune-cas
+      - *save-test-cas
+
+  linux-x64:
+    needs: [linux-x64-build, linux-x64-tests, linux-x64-extras, linux-x64-cold-seed]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - &platform-gate
+        name: Require every platform job to pass
+        shell: bash
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          read -r -a results <<< "$RESULTS"
+          (( ${#results[@]} > 0 ))
+          for result in "${results[@]}"; do
+            if [[ "$result" != success ]]; then
+              echo "::error::A required platform job reported $result"
+              exit 1
+            fi
+          done
+
+  macos-arm64-tests:
+    needs: macos-arm64-build
+    runs-on: macos-15
+    timeout-minutes: 120
+    strategy: *test-shards
+    env:
+      BUILD_DIR: build/macos-arm64-release
+      BUILD_JOB: macos-arm64-build
+      CAS_SHARD_PREFIX: kova-cas-tests-v1-macos-arm64-${{ matrix.shard }}-
+      CAS_MAX_MB: '192'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - *macos-tools
+      - *node
+      - *download-tests
+      - *unpack-tests
+      - *configure-test-cas
+      - *restore-test-cas
+      - *run-shard
+      - *prune-cas
+      - *save-test-cas
+
+  macos-arm64-extras:
+    needs: macos-arm64-build
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      BUILD_DIR: build/macos-arm64-release
+      BUILD_JOB: macos-arm64-build
+      CAS_SHARD_PREFIX: kova-cas-tests-v1-macos-arm64-extras-
+      CAS_MAX_MB: '192'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - *macos-tools
+      - *node
+      - *download-tests
+      - *unpack-tests
+      - *configure-test-cas
+      - *restore-test-cas
+
+      - name: Run discovered pure-Kova test suites
+        run: python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" --parallel 4 --timeout 300
+
+      - name: Verify the VS Code LSP stdio client
+        run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/keelc"
+
+      - name: Verify public Stage-1 conformance
+        # The all gate includes Stage-1 core conformance.
+        run: bash scripts/verify_stage1_parity.sh "$BUILD_DIR" --gate=all
+
+      - *prune-cas
+      - *save-test-cas
+
+  macos-arm64:
+    needs: [macos-arm64-build, macos-arm64-tests, macos-arm64-extras]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - *platform-gate
+
+  windows-x64-tests:
+    needs: windows-x64-build
+    runs-on: windows-2022
+    timeout-minutes: 120
+    strategy: *test-shards
+    env:
+      BUILD_DIR: build/windows-x64-release
+      BUILD_JOB: windows-x64-build
+      CAS_SHARD_PREFIX: kova-cas-tests-v1-windows-x64-${{ matrix.shard }}-
+      CAS_MAX_MB: '192'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - *checkout
+      - *msvc
+      - *windows-sdk
+      - *windows-tools
+      - *download-tests
+      - *unpack-tests
+      - *configure-test-cas
+      - *restore-test-cas
+      - *run-shard
+      - *prune-cas
+      - *save-test-cas
+
+  windows-x64:
+    needs: [windows-x64-build, windows-x64-tests]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - *platform-gate

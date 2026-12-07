@@ -1,0 +1,77 @@
+package keelc_stage1
+
+import keelc_s1
+import runtime_abi
+import llvm_ir_lower
+import driver_stdio
+import host_codegen_cache
+import host_frontend_cache
+import std.bytes.{Bytes}
+import std.mem.{ArenaMgr}
+
+fn cgu_probe_main(first_arg: i64) -> i64 {
+    let arena = ArenaMgr.create(9223372036854775807)
+    defer arena.destroy()
+    return with (mem: arena) {
+        stage1_frontend(|| {
+            // All subprocesses in this suite run the same probe executable.
+            let digest = unsafe { keel_env_get("KEEL_TEST_CGU_COMPILER_DIGEST") }
+            if digest != "" {
+                let scope = context.get(HFC_SCOPE) ?? { return 1 }
+                let retained = Bytes.owned_from_str(digest) catch { return 1 }
+                scope.compiler_digest.push(retained)
+            }
+            return cgu_probe_run(first_arg)
+        })
+    }
+}
+
+fn cgu_probe_run(first_arg: i64) -> i64 {
+    let mode = unsafe { keel_argv(first_arg) }
+    let input = unsafe { keel_argv(first_arg + 1) }
+    let arg = unsafe { keel_argv(first_arg + 2) }
+    if mode == "compiler-digest" {
+        let digest = hfc_cached_compiler_digest() catch message {
+            unsafe { keel_eprintln(message) }
+            return 1
+        }
+        println(digest)
+        return 0
+    }
+    if mode == "identity" {
+        let id = host_semantic_id_64(input, arg)
+        println(f"{id}")
+        println(host_frontend_digest(input + "::" + arg))
+        return 0
+    }
+    let kir = unsafe { keel_read_file(input) }
+    let extra = unsafe { keel_argv(first_arg + 3) }
+    let backend = host_create_llvm_backend()
+    defer lil_backend_destroy(backend)
+    if mode == "inspect" || mode == "inspect-opt" {
+        let result = lil_backend_inspect_kir_target(backend, kir, LilBackendOptions {
+            opt_level: if mode == "inspect-opt" { 2 } else { 0 }, target: arg,
+        }, LilInspectOptions { emit_llvm: true }) catch message {
+            unsafe { keel_eprintln("kir deserialize error: " + message) }
+            return 2
+        }
+        if result.diagnostic != "" {
+            unsafe { keel_eprintln(result.diagnostic) }
+            return 1
+        }
+        return if stage1_stdout(result.ll) { 0 } else { 1 }
+    }
+    let options = LilBackendOptions {
+        opt_level: if mode == "release" { 2 } else { 0 },
+        target: if mode == "wasm" { extra } else { "" },
+        keep_object: if mode == "wasm" { "" } else { extra },
+        retain_debug_object: mode == "debug",
+    }
+    let result = with (LIL_CACHE_SERVICES: hcc_cache_services()) {
+        if mode == "wasm" { lil_backend_link_wasm_kir_ex(backend, kir, arg, options, false) }
+        else if mode == "shared" { lil_backend_link_shared_kir_ex(backend, kir, arg, options) }
+        else { lil_backend_link_kir_ex(backend, kir, arg, options) }
+    }
+    println(lil_backend_last_timings_json(backend))
+    return host_kir_status(result)
+}

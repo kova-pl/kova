@@ -246,7 +246,7 @@ struct keel_exec_rec {
     keel_switch_observer_t observer;
     void* observer_arg;
     keel_cleanup_node_t* cleanup_top;
-    keel_scope_stacks_t scopes;
+    keel_scope_stacks_t* scopes;
     keel_isolation_state_t isolation;
     keel_wake_target_t park_target;
     /* Tier 3 home-worker fixed-VA freeze state. */
@@ -313,7 +313,10 @@ keel_cleanup_node_t** keel_carrier_cleanup_slot(keel_exec_rec_t* rec) {
 
 static keel_exec_rec_t* exec_alloc(bool coroutine, keel_exec_rec_t* rec) {
     if (rec) {
+        keel_scope_stacks_t* scopes = rec->scopes;
         memset(rec, 0, offsetof(keel_exec_rec_t, gate));
+        rec->scopes = scopes;
+        if (scopes) memset(scopes, 0, offsetof(keel_scope_stacks_t, legacy_mem));
     } else {
         rec = calloc(1, sizeof(*rec));
         if (!rec) return NULL;
@@ -345,10 +348,21 @@ void keel_exec_release(keel_exec_rec_t* rec) {
     if (atomic_fetch_sub_explicit(&rec->refs, 1, memory_order_acq_rel) != 1) return;
     if (!rec->coroutine) keel_os_cond_destroy(&rec->thread_cond);
     keel_os_mutex_destroy(&rec->gate);
+    free(rec->scopes);
     free(rec);
 }
 
-keel_scope_stacks_t* keel_carrier_scopes(keel_exec_rec_t* rec) { return &rec->scopes; }
+keel_scope_stacks_t* keel_carrier_scopes(keel_exec_rec_t* rec) {
+    if (!rec->scopes) {
+        keel_scope_stacks_t* scopes = malloc(sizeof(*scopes));
+        if (!scopes) keel_rt_fatal_trap("out of memory allocating task evidence stacks");
+        /* Scope lookups only need the heads and depths. Legacy pushes
+         * initialize their own entries, so leave unused pages untouched. */
+        memset(scopes, 0, offsetof(keel_scope_stacks_t, legacy_mem));
+        rec->scopes = scopes;
+    }
+    return rec->scopes;
+}
 keel_isolation_state_t* keel_carrier_isolation(keel_exec_rec_t* rec) { return &rec->isolation; }
 
 static void target_retain(keel_wake_target_t* target) {
