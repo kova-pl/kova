@@ -352,12 +352,18 @@ typedef struct {
     void* arena;
 } keel_c_strbuf_t;
 
+enum { KEEL_STRBUF_INITIAL_CAPACITY = 64 };
+_Static_assert(KEEL_STRBUF_INITIAL_CAPACITY >= _Alignof(keel_str_t) + sizeof(keel_str_t),
+               "string buffer must hold a taken text descriptor");
+
 static int64_t keel_buf_create(size_t prefix) {
     void* arena = keel_mem_has_scoped_arena() ? keel_mem_current() : NULL;
     keel_c_strbuf_t* b;
     size_t header_size = prefix + sizeof(*b);
     if (arena) {
-        const size_t cap = 512;
+        /* Scoped buffers retain their initial storage until the arena ends.
+         * Most compiler formatting buffers hold only a short token. */
+        const size_t cap = KEEL_STRBUF_INITIAL_CAPACITY;
         char* storage = keel_mem_scoped_alloc(arena, header_size + cap, 16);
         if (!storage) {
             keel_trap(KEEL_RT_TRAP_TEXT("out of memory creating scoped string buffer"));
@@ -369,7 +375,7 @@ static int64_t keel_buf_create(size_t prefix) {
         char* storage = keel_rt_audit_calloc(header_size);
         if (!storage) return 0;
         b = (keel_c_strbuf_t*)(storage + prefix);
-        b->cap = 64;
+        b->cap = KEEL_STRBUF_INITIAL_CAPACITY;
         b->data = keel_rt_audit_malloc(b->cap);
         if (!b->data) {
             keel_rt_audit_free(storage, header_size);
@@ -385,7 +391,7 @@ KEEL_WASM_ABI int64_t keel_buf_new(void) { return keel_buf_create(0); }
 
 KEEL_WASM_ABI int64_t keel_buf_new_with_prefix(int64_t bytes) {
     if (bytes < 0 || bytes % _Alignof(keel_str_t) != 0 ||
-        (uint64_t)bytes > SIZE_MAX - sizeof(keel_c_strbuf_t) - 512) return 0;
+        (uint64_t)bytes > SIZE_MAX - sizeof(keel_c_strbuf_t) - KEEL_STRBUF_INITIAL_CAPACITY) return 0;
     return keel_buf_create((size_t)bytes);
 }
 

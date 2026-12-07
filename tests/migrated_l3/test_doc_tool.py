@@ -286,7 +286,7 @@ class DocToolTests(unittest.TestCase):
     @staticmethod
     def write(path, contents):
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(contents)
+        path.write_text(contents, encoding="utf-8")
 
     def environment(self):
         cache = self.temp / "cache"
@@ -306,7 +306,7 @@ class DocToolTests(unittest.TestCase):
             cwd=self.temp,
             env=self.environment(),
             capture_output=True,
-            text=text,
+            encoding="utf-8" if text else None,
             timeout=120,
         )
 
@@ -343,15 +343,15 @@ class DocToolTests(unittest.TestCase):
         self.assert_status(written, 0)
         for name in ("INDEX.md", "lib.md", "utils.md"):
             self.assertTrue((output / name).is_file(), f"missing Markdown file {name}")
-        index = (output / "INDEX.md").read_text()
+        index = (output / "INDEX.md").read_text(encoding="utf-8")
         self.assert_contains(index, "[lib](lib.md)")
         self.assert_contains(index, "[utils](utils.md)")
-        self.assert_contains((output / "lib.md").read_text(), "# doc_demo_pkg / lib")
-        self.assert_contains((output / "utils.md").read_text(), "# doc_demo_pkg / utils")
+        self.assert_contains((output / "lib.md").read_text(encoding="utf-8"), "# doc_demo_pkg / lib")
+        self.assert_contains((output / "utils.md").read_text(encoding="utf-8"), "# doc_demo_pkg / utils")
 
         file_output = self.temp / "single.md"
         self.assert_status(self.run_doc(self.library, "-o", file_output), 0)
-        self.assert_contains(file_output.read_text(), "## Point")
+        self.assert_contains(file_output.read_text(encoding="utf-8"), "## Point")
 
     def test_json(self):
         result = self.run_doc(self.package, "--json")
@@ -418,9 +418,9 @@ class DocToolTests(unittest.TestCase):
         for name in HTML_ARTIFACTS:
             self.assertTrue((site / name).is_file(), f"missing HTML artifact {name}")
 
-        index = (site / "index.html").read_text()
-        lib = (site / "lib.html").read_text()
-        utils = (site / "utils.html").read_text()
+        index = (site / "index.html").read_text(encoding="utf-8")
+        lib = (site / "lib.html").read_text(encoding="utf-8")
+        utils = (site / "utils.html").read_text(encoding="utf-8")
         self.assert_contains(index, 'id="search"')
         self.assert_contains(index, "lib.html")
         self.assert_contains(index, "utils.html")
@@ -434,7 +434,7 @@ class DocToolTests(unittest.TestCase):
         self.assert_contains(utils, 'id="struct.Label"')
         self.assert_contains(utils, 'id="fn.clamp"')
 
-        search = json.loads((site / "search-index.json").read_text())
+        search = json.loads((site / "search-index.json").read_text(encoding="utf-8"))
         self.assertIn(
             {
                 "name": "Point",

@@ -27,7 +27,7 @@ fn main() -> i64 {
 
 def snapshots(harness, entry):
     result = subprocess.run(
-        [harness, entry], capture_output=True, text=True,
+        [harness, entry], capture_output=True, encoding="utf-8",
         env={**os.environ, "KEEL_KIR_LOCS": "1"}, timeout=30,
     )
     assert result.returncode == 0, (f"{result.returncode:#x}", result.stdout, result.stderr)
@@ -50,7 +50,7 @@ def snapshots(harness, entry):
 def assert_syntax_clean(compiler, entry):
     result = subprocess.run(
         [compiler, "check", "--syntax-only", "--format=json", entry],
-        capture_output=True, text=True, cwd=ROOT, timeout=60,
+        capture_output=True, encoding="utf-8", cwd=ROOT, timeout=60,
     )
     assert result.returncode == 0, (result.stdout, result.stderr)
     snapshot = json.loads(result.stdout)
@@ -91,7 +91,7 @@ def assert_const_continuations(compiler, harness, root):
         full, _ = snapshots(harness, entry)
         assert not full["diagnostics"], (multiline, full["diagnostics"])
         result = subprocess.run(
-            [compiler, "run", entry], capture_output=True, text=True,
+            [compiler, "run", entry], capture_output=True, encoding="utf-8",
             cwd=ROOT, timeout=60,
         )
         assert result.returncode == 0, (multiline, result.stdout, result.stderr)
@@ -104,9 +104,9 @@ def main():
         sources = root / "stage1"
         shutil.copytree(ROOT / "stage1", sources)
         entry = sources / "keelc_s1.keel"
-        compiler_source, main_marker, _ = entry.read_text().partition("\nfn main() -> i64 {")
+        compiler_source, main_marker, _ = entry.read_text(encoding="utf-8").partition("\nfn main() -> i64 {")
         assert main_marker, entry
-        entry.write_text(compiler_source + "\n" + HARNESS, newline="\n")
+        entry.write_text(compiler_source + "\n" + HARNESS, encoding="utf-8", newline="\n")
         harness = root / ("snapshot" + compiler.suffix)
         subprocess.run(
             [compiler, "build", entry, "-o", harness, "--self-link", "--opt=0"],

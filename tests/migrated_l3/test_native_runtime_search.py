@@ -35,8 +35,9 @@ def check_search(root, probe):
 
         def lookup(build_path):
             return subprocess.run(
-                [probe, bin_dir, configured, build_path, name, str(int(is_main))],
-                capture_output=True, text=True, timeout=10,
+                [probe, bin_dir.as_posix(), configured.as_posix(), build_path.as_posix(),
+                 name, str(int(is_main))],
+                capture_output=True, encoding="utf-8", timeout=10,
             )
 
         missing = lookup(built)
@@ -45,19 +46,19 @@ def check_search(root, probe):
             candidates.append(configured)
         candidates.extend((configured.parent / name, lib / name, built))
         expected = [f"native runtime archive `{name}` not found", "Searched paths"]
-        expected.extend(f"  {path}" for path in candidates)
+        expected.extend(f"  {path.as_posix()}" for path in candidates)
         assert missing.returncode == 1 and missing.stderr.splitlines() == expected, missing
 
         built.touch()
         adjacent.mkdir()
         fallback = lookup(built)
-        assert (fallback.returncode, fallback.stdout.strip(), fallback.stderr) == (0, str(built), ""), fallback
+        assert (fallback.returncode, fallback.stdout.strip(), fallback.stderr) == (0, built.as_posix(), ""), fallback
 
         alternate_name = f"{built.stem.removeprefix('lib')}.lib"
         alternate = bin_dir / alternate_name
         alternate.touch()
         platform = lookup(build / alternate_name)
-        assert (platform.returncode, platform.stdout.strip(), platform.stderr) == (0, str(alternate), ""), platform
+        assert (platform.returncode, platform.stdout.strip(), platform.stderr) == (0, alternate.as_posix(), ""), platform
 
 
 if __name__ == "__main__":

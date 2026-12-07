@@ -25,11 +25,33 @@ WASM_TARGETS = ("wasm32-unknown-unknown", "wasm64-unknown-unknown")
 PROBE = PROBE_IMPORTS.replace("import llvm_ir_lower", """import keelc_s1
 import llvm_ir_lower
 import host_codegen_cache
-import host_frontend_cache""") + """
+import host_frontend_cache
+import std.bytes.{Bytes}""") + """
 fn probe_main() -> i64 {
+    return stage1_frontend(|| {
+        // All subprocesses in this suite run the same probe executable.
+        let digest = unsafe { keel_env_get("KEEL_TEST_CGU_COMPILER_DIGEST") }
+        if digest != "" {
+            let scope = context.get(HFC_SCOPE) ?? { return 1 }
+            let retained = Bytes.owned_from_str(digest) catch { return 1 }
+            scope.compiler_digest.push(retained)
+        }
+        probe_run()
+    })
+}
+
+fn probe_run() -> i64 {
     let mode = unsafe { keel_argv(1) }
     let input = unsafe { keel_argv(2) }
     let arg = unsafe { keel_argv(3) }
+    if mode == "compiler-digest" {
+        let digest = hfc_cached_compiler_digest() catch message {
+            unsafe { keel_eprintln(message) }
+            return 1
+        }
+        println(digest)
+        return 0
+    }
     if mode == "identity" {
         let id = host_semantic_id_64(input, arg)
         println(f"{id}")
@@ -293,7 +315,7 @@ class CguCodegenTests(unittest.TestCase):
         cls.addClassCleanup(directory.cleanup)
         cls.suite = Path(directory.name).resolve()
         cls.env = dict(os.environ)
-        for name in ("KEEL_CGU_COUNT", "KEEL_CORO_MODE", "KEEL_SANITIZE_MEM"):
+        for name in ("KEEL_CGU_COUNT", "KEEL_CORO_MODE", "KEEL_SANITIZE_MEM", "KEEL_TEST_CGU_COMPILER_DIGEST"):
             cls.env.pop(name, None)
         cls.env.update(
             KEEL_BACKEND_RSP=str(cls.backend_rsp),
@@ -306,6 +328,11 @@ class CguCodegenTests(unittest.TestCase):
             TEMP=str(cls.suite),
         )
         cls.probe = build_probe(cls.compiler, cls.suite, PROBE, env=cls.env)
+        result = invoke(cls.probe, "compiler-digest", cwd=cls.suite, env=cls.env)
+        digest = result.stdout.decode("ascii").strip()
+        if result.returncode != 0 or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            raise AssertionError(transcript(result))
+        cls.env["KEEL_TEST_CGU_COMPILER_DIGEST"] = digest
 
     def setUp(self):
         self.work = self.suite / self._testMethodName
@@ -588,7 +615,11 @@ CTX_SLOT other "widget-fp" "widget.slot"
         changed_exe, changed, _ = self.build(mutated, "mutated")
         changed_single, _, _ = self.build(mutated, "mutated-single", extra=self.work / "mutated-single.o")
         self.one_miss(changed, total)
-        self.assertLessEqual(changed["llvm_codegen_us"], 180_000, changed)
+        if sys.platform == "win32":
+            # Each emission extracts and launches a statically linked worker.
+            self.assertLess(changed["llvm_codegen_us"], cold["llvm_codegen_us"], (changed, cold))
+        else:
+            self.assertLessEqual(changed["llvm_codegen_us"], 180_000, changed)
         changed_run = self.run_binary(changed_exe)
         self.assertEqual(changed_run, self.run_binary(changed_single))
         self.assertNotEqual(changed_run[1], single_run[1])
@@ -639,6 +670,8 @@ CTX_SLOT other "widget-fp" "widget.slot"
 
     def test_explicit_sleep_token_ir(self):
         llvm = self.inspect(REACTOR_SLEEP_KIR)
+        if sys.platform == "win32":
+            self.assertIn("define dllexport void @test_drop_reactor(", llvm)
         self.assertIn("call i32 @keel_sl_reactor_sleep_arm(i64 123, i64 456, i64 789, ptr ", llvm)
         self.assertIn("call i32 @keel_sl_reactor_sleep_poll", llvm)
         self.assertIn("call void @keel_reactor_timer_release", llvm)

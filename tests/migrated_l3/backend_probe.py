@@ -28,8 +28,7 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
     entry.write_text(source, encoding="utf-8")
     output = work / ("backend-probe" + compiler.suffix)
     result = subprocess.run(
-        [str(compiler), "build", str(entry), "--self-link", f"--opt={opt}",
-         f"--keep-obj={work / 'backend-probe.o'}", "-o", str(output)],
+        [str(compiler), "build", str(entry), "--self-link", f"--opt={opt}", "-o", str(output)],
         cwd=work, env=environment, capture_output=True, text=True, timeout=480,
     )
     if result.returncode:

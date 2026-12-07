@@ -2,7 +2,8 @@
 # Install the published compiler for macOS arm64 or Linux x86_64/arm64.
 set -eu
 
-repo=${KOVA_REPO:-${KEEL_REPO:-jihuayu/keel}}
+default_repo=kova-pl/kova
+repo=${KOVA_REPO:-${KEEL_REPO:-$default_repo}}
 version=${KOVA_VERSION:-${KEEL_VERSION:-v0.2.0}}
 prefix=${KOVA_PREFIX:-${KEEL_PREFIX:-"$HOME/.local"}}
 asset_dir=${KOVA_ASSET_DIR:-${KEEL_ASSET_DIR:-}}
@@ -235,7 +236,7 @@ manifest_digest=
 # source repository's pre-manifest stable tags may use checksum-only installs.
 repo_key=$(printf '%s' "$repo" | LC_ALL=C tr '[:upper:]' '[:lower:]')
 manifest_required=true
-if [ -z "$asset_dir" ] && [ "$rolling" = false ] && [ "$repo_key" = jihuayu/keel ]; then
+if [ -z "$asset_dir" ] && [ "$rolling" = false ] && [ "$repo_key" = "$default_repo" ]; then
     case "$version" in
         v0.1.0|v0.2.0) manifest_required=false ;;
     esac

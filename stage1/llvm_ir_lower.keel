@@ -8,7 +8,8 @@ import llvm_kir_parse
 import llvm_ir_analysis
 import llvm_ir_stackless
 import std.fmt.{fmt_u64}
-import std.bytes.{Bytes}
+import std.mem.{ArenaMgr}
+import std.bytes.{Bytes, BytesErr}
 import std.crypto.{blake3_hex}
 import std.path.components.{PathView}
 import std.collections.{Vec, HashMap}
@@ -5329,6 +5330,28 @@ fn lil_append_linux_libraries(args: Vec[String], target: LilTarget, roots: LilRo
     if crtn != "" { args.push(crtn) }
 }
 
+fn lil_append_windows_libraries(args: Vec[String]) {
+    let crt = unsafe { keel_rt_host_win_crt() }
+    let static_crt = crt == "MultiThreaded" || crt == "MultiThreadedDebug"
+    let suffix = if crt == "MultiThreadedDebug" || crt == "MultiThreadedDebugDLL" { "d.lib" } else { ".lib" }
+    let prefix = if static_crt { "lib" } else { "" }
+    let startup = if static_crt { "libcmt" } else { "msvcrt" }
+    args.push(startup + suffix)
+    args.push(prefix + "vcruntime" + suffix)
+    args.push(prefix + "ucrt" + suffix)
+    for name in ["legacy_stdio_definitions.lib", "kernel32.lib", "ws2_32.lib", "synchronization.lib", "bcrypt.lib"] {
+        args.push(name)
+    }
+}
+
+fn lil_append_windows_link_flags(args: Vec[String]) {
+    args.push("/OPT:REF")
+    args.push("/Brepro")
+    let search = split_vec(unsafe { keel_env_get("LIB") }, ";")
+    defer search.destroy()
+    for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
+}
+
 fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBackendOptions, target: LilTarget,
                      roots: LilRoots, shared: bool, output: String) -> Result[void, String] {
     let format = unsafe { keel_rt_host_os() }
@@ -5345,10 +5368,7 @@ fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBacken
         if !shared { args.push("/subsystem:console") }
         // Leave room for the nested parser frames in unoptimized self-links.
         if options.self_link && !shared { args.push("/STACK:16777216") }
-        args.push("/OPT:REF")
-        let search = split_vec(unsafe { keel_env_get("LIB") }, ";")
-        defer search.destroy()
-        for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
+        lil_append_windows_link_flags(args)
     } else if format == "linux" {
         if !shared {
             args.push("-pie")
@@ -5375,17 +5395,7 @@ fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBacken
     args.push(libs.crypto)
     if format == "macos" || format == "darwin" { args.push("-lSystem") }
     else if format == "windows" {
-        let crt = unsafe { keel_rt_host_win_crt() }
-        let static_crt = crt == "MultiThreaded" || crt == "MultiThreadedDebug"
-        let suffix = if crt == "MultiThreadedDebug" || crt == "MultiThreadedDebugDLL" { "d.lib" } else { ".lib" }
-        let prefix = if static_crt { "lib" } else { "" }
-        let startup = if static_crt { "libcmt" } else { "msvcrt" }
-        args.push(startup + suffix)
-        args.push(prefix + "vcruntime" + suffix)
-        args.push(prefix + "ucrt" + suffix)
-        args.push("legacy_stdio_definitions.lib")
-        args.push("kernel32.lib")
-        args.push("ws2_32.lib")
+        lil_append_windows_libraries(args)
     } else {
         if shared { args.push("-lpthread") }
         lil_append_linux_libraries(args, target, roots)
@@ -5449,15 +5459,20 @@ fn lil_lower_options(options: LilBackendOptions, target: LilTarget, entry: bool)
         split_dwarf_name: options.split_dwarf_name }
 }
 
-fn lil_emit_object(backend: LilBackend, cgu: LilCgu, ll: String, options: LilBackendOptions,
-                   object: String, storage: Vec[Bytes]) -> Result[void, String] {
+fn lil_emit_loaded_object(cgu: LilCgu, options: LilBackendOptions,
+                          object: String, storage: Vec[Bytes]) -> Result[void, String] {
     let obj_path = try lil_cstring(object, storage, false)
     let dwo_path = try lil_cstring(options.split_dwarf_output, storage, true)
+    let status = unsafe { keel_llvm_bridge_cgu_emit_object(cgu.handle, obj_path, dwo_path, cgu.error.as_mut_ptr()) }
+    return lil_bridge_check(status, cgu.error, "emit LLVM object")
+}
+
+fn lil_emit_object(backend: LilBackend, cgu: LilCgu, ll: String, options: LilBackendOptions,
+                   object: String, storage: Vec[Bytes]) -> Result[void, String] {
     let start = lil_now()
     defer lil_tick(backend, 2, start)
     try lil_cgu_load(cgu, ll, options.opt_level)
-    let status = unsafe { keel_llvm_bridge_cgu_emit_object(cgu.handle, obj_path, dwo_path, cgu.error.as_mut_ptr()) }
-    return lil_bridge_check(status, cgu.error, "emit LLVM object")
+    return lil_emit_loaded_object(cgu, options, object, storage)
 }
 
 fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
@@ -5506,13 +5521,9 @@ fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String) -> i6
     return if requested <= 1 { -1 } else { requested }
 }
 
-fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
-                   parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
-                   object: String) -> Result[void, String] {
-    let storage = Vec[Bytes].new()
-    defer lil_free_storage(storage)
-    let cgu = try lil_cgu_open(options, kind <= 2, storage)
-    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+fn lil_load_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
+                  parsed: LkpModule, options: LilBackendOptions, kind: u32,
+                  target: LilTarget, cgu: LilCgu) -> Result[void, String] {
     let start = lil_now()
     let lowering = lil_lower_options(options, target, selection.defines_vtables && (kind == 1 || kind == 3))
     let ll = lil_run_lower(nodes, lowering, Some(parsed), Some(selection), kind == 2) catch message {
@@ -5520,7 +5531,38 @@ fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec
         return Err(message)
     }
     lil_tick(backend, 1, start)
-    return lil_emit_object(backend, cgu, ll, options, object, storage)
+    let load_start = lil_now()
+    defer lil_tick(backend, 2, load_start)
+    return lil_cgu_load(cgu, ll, options.opt_level)
+}
+
+fn lil_build_shard(backend: LilBackend, selection: LilShardSelection, nodes: Vec[LilKirNode],
+                   parsed: LkpModule, options: LilBackendOptions, kind: u32, target: LilTarget,
+                   object: String) -> Result[void, String] {
+    let storage = Vec[Bytes].new()
+    defer lil_free_storage(storage)
+    let cgu = try lil_cgu_open(options, kind <= 2, storage)
+    defer { unsafe { keel_llvm_bridge_cgu_destroy(cgu.handle) } }
+    // Once LLVM owns the parsed module, release the lowering tables and IR
+    // text before the object-emission worker loads its own copy of the module.
+    let scratch = ArenaMgr.create(9223372036854775807)
+    let no_error: Option[Result[Bytes, BytesErr]] = None
+    let loaded = with (mem: scratch) {
+        match lil_load_shard(backend, selection, nodes, parsed, options, kind, target, cgu) {
+            Ok(_) => no_error,
+            Err(message) => Some(Bytes.owned_from_str(message)),
+        }
+    }
+    scratch.destroy()
+    if let Some(error) = loaded {
+        let copy = error catch { return Err("cannot retain CGU codegen error") }
+        defer copy.destroy()
+        let message = copy.to_str() catch { return Err("cannot read CGU codegen error") }
+        return Err(message)
+    }
+    let start = lil_now()
+    defer lil_tick(backend, 2, start)
+    return lil_emit_loaded_object(cgu, options, object, storage)
 }
 
 struct LilShardObject { path: String, hit: bool }
@@ -5626,6 +5668,9 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     let sidecar = lil_native_sidecar_requested(options, kind)
     if kind == 1 && options.release_symbols && options.opt_level != 2 && options.opt_level != 3 {
         return lil_backend_status(1, "release line tables require optimization level 2 or 3")
+    }
+    if sidecar && unsafe { keel_rt_host_os() } == "windows" {
+        return lil_backend_status(1, "release line-table sidecars require a Mach-O or ELF executable")
     }
     if sidecar && backend.hooks.release_sidecar.is_none() {
         return lil_backend_status(1, "release line tables require a release sidecar adapter")
