@@ -190,6 +190,15 @@ class PackTests(Fixture):
         with self.assertRaisesRegex(sdk.PackError, "must end in"):
             self.pack(out=self.root / "sdk.zip")
 
+    def test_cli_without_abi_version_is_a_usage_error(self):
+        with redirect_stderr(io.StringIO()) as error:
+            with self.assertRaises(SystemExit):
+                sdk.main([
+                    "pack", "--root", str(self.root), "--build-dir", str(self.build),
+                    "--target", "linux-x86_64", "--out", str(self.out),
+                ])
+        self.assertIn("--abi-version", error.getvalue())
+
 
 class VerifyTests(Fixture):
     def test_extract_and_verify(self):
