@@ -103,6 +103,45 @@ class LiveDevCache(unittest.TestCase):
         self.assertTrue(blob.is_file())
         self.assertFalse(orphan.exists())
 
+    def test_native_link_mirror_reads_a_verified_range(self):
+        root = self.work / "global"
+        mirror = self.work / "mirror"
+        output = self.work / ("program.exe" if os.name == "nt" else "program")
+        cmd = ("build", self.source.name, "-o", str(output))
+        options = {"KEEL_NOOP_FASTPATH": "0", "KEEL_DEBUG_FRONTEND": "1", "KOVA_CAS_MIRROR": str(mirror),
+                   "KOVA_CAS_MIRROR_DOMAIN": "ci", "KOVA_CAS_MIRROR_RTT_MS": "0", "KOVA_CAS_MIRROR_MBPS": "10000"}
+        self.invoke(*cmd, **options)
+        record, = list((root / "link-actions-v2").glob("*/*"))
+        digest = json.loads(record.read_text())["binary"]
+        local = root / "cas" / digest[:2] / digest
+        binary = local.read_bytes()
+        bundle_id = "e" * 64
+        domain = mirror / "domains" / "ci"
+        bundle = domain / "bundles" / f"{bundle_id}.pack"
+        index = domain / "ranges" / digest[:2] / digest
+        bundle.parent.mkdir(parents=True)
+        index.parent.mkdir(parents=True)
+        payload = b"prefix" + binary + b"suffix"
+        bundle.write_bytes(payload)
+        index.write_text(f"{bundle_id}\t{len(payload)}\t6\t{len(binary)}\n")
+
+        local.unlink()
+        output.unlink()
+        fetched = self.invoke(*cmd, **options)
+        self.assertIn("range mirror link artifact hit", fetched.stderr)
+        self.assertEqual(output.read_bytes(), binary)
+        self.assertFalse(local.exists())
+
+        for override in ({"KOVA_CAS_MIRROR_DOMAIN": "quarantine"}, {"KOVA_CAS_MIRROR_RTT_MS": "1000000"}, {}):
+            if not override:
+                bundle.write_bytes(b"prefix" + bytes(len(binary)) + b"suffix")
+            if local.exists():
+                local.unlink()
+            output.unlink()
+            fallback = self.invoke(*cmd, **{**options, **override})
+            self.assertNotIn("range mirror link artifact hit", fallback.stderr)
+            self.assertTrue(local.exists())
+
 
 if __name__ == "__main__":
     unittest.main()
