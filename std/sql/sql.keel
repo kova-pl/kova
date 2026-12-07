@@ -2,7 +2,11 @@
 
 package std.sql
 
-import std.internal.opaque.{OpaqueHandle}
+import parser
+import storage
+import engine
+import std.internal.rt
+import std.mem.{ArenaMgr, ArenaRef}
 
 pub enum SqlErr {
     InvalidIdentifier,
@@ -14,14 +18,6 @@ impl SqlErr {
     pub fn from(err: SqlRuntimeErr) -> SqlErr {
         return SqlErr.Runtime(err)
     }
-}
-
-fn is_ident_start(ch: i64) -> bool {
-    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
-}
-
-fn is_ident_char(ch: i64) -> bool {
-    return is_ident_start(ch) || (ch >= 48 && ch <= 57)
 }
 
 pub fn sql_validate_ident(ident: String) -> Result[i64, SqlErr] {
@@ -106,10 +102,6 @@ fn sql_byte(statement: String, pos: i64) -> i64 {
     return unsafe { keel_str_byte_at(statement, pos) }
 }
 
-fn sql_space(ch: i64) -> bool {
-    return ch == 32 || (ch >= 9 && ch <= 13)
-}
-
 fn sql_param_neighbor(ch: i64) -> bool {
     return is_ident_char(ch) || ch == 36 || ch >= 128
 }
@@ -133,68 +125,28 @@ fn sql_tx_control(statement: String, pos: i64) -> bool {
         sql_keyword(statement, pos, "PREPARE")
 }
 
-// Embedded SQL handles are independent of the driver-based pool.
-extern "C" fn keel_sql_open(path: String) -> i64
-extern "C" fn keel_sql_close(db: i64) -> void
-extern "C" fn keel_sql_begin(db: i64) -> i64
-extern "C" fn keel_sql_commit(db: i64) -> i64
-extern "C" fn keel_sql_rollback(db: i64) -> i64
-extern "C" fn keel_sql_stmt_prepare(db: i64, sql: String) -> i64
-extern "C" fn keel_sql_stmt_bind_i64(stmt: i64, idx: i64, value: i64) -> void
-extern "C" fn keel_sql_stmt_bind_text(stmt: i64, idx: i64, value: String) -> void
-extern "C" fn keel_sql_stmt_exec(stmt: i64) -> i64
-extern "C" fn keel_sql_stmt_step(stmt: i64) -> i64
-extern "C" fn keel_sql_stmt_col_i64(stmt: i64, col: i64) -> i64
-extern "C" fn keel_sql_stmt_col_text(stmt: i64, col: i64) -> String
-extern "C" fn keel_sql_stmt_finalize(stmt: i64) -> void
-extern "C" fn keel_sql_last_error(db: i64) -> String
-
-pub struct SqlRuntimeErr {
-    pub message: String,
-}
-
-fn sql_runtime_error() -> SqlRuntimeErr {
-    return SqlRuntimeErr { message: unsafe { keel_sql_last_error(0) } }
-}
-
-fn sql_runtime_result() -> Result[void, SqlRuntimeErr] {
-    let error = sql_runtime_error()
-    if error.message.len != 0 { return Err(error) }
-    return Ok(void)
-}
-
-fn sql_transaction_result(status: i64) -> Result[void, SqlRuntimeErr] {
-    if status < 0 { return Err(sql_runtime_error()) }
-    return Ok(void)
-}
-
-fn sql_prepare(db: i64, sql: String) -> Result[SqlStmt, SqlRuntimeErr] {
-    let handle = unsafe { keel_sql_stmt_prepare(db, sql) }
-    if handle <= 0 { return Err(sql_runtime_error()) }
-    return Ok(SqlStmt { handle: OpaqueHandle[SqlStatementTag].from_raw(handle) })
-}
-
-fn sql_exec(db: i64, sql: String) -> Result[i64, SqlRuntimeErr] {
-    let stmt = try sql_prepare(db, sql)
-    defer stmt.finalize()
-    return stmt.exec()
-}
-
 // File paths name the durable journal. Transactions run on the native
 // thread that begins them. Finish the transaction before yielding that
 // thread to other tasks. Use defer db.close() to release the file lock.
-struct SqlDatabaseTag {}
-
 @unique
 pub struct SqlDb {
-    handle: OpaqueHandle[SqlDatabaseTag],
+    ticket: SqlTicket,
+    arena: ArenaMgr,
 }
 
 impl SqlDb {
     pub fn open(path: String) -> Result[SqlDb, SqlRuntimeErr] {
-        let handle = unsafe { keel_sql_open(path) }
-        if handle <= 0 { return Err(sql_runtime_error()) }
-        return Ok(SqlDb { handle: OpaqueHandle[SqlDatabaseTag].from_raw(handle) })
+        let Some(arena) = ArenaMgr.try_create(0) else { return Err(sql_oom()) }
+        let Some(reference) = ArenaRef[Option[SqlConnection]].try_alloc(arena) else {
+            arena.destroy()
+            return Err(sql_oom())
+        }
+        let connection = SqlConnection.open(path) catch error {
+            arena.destroy()
+            return Err(error)
+        }
+        unsafe { ptr_store[Option[SqlConnection]](builtin.lossy_to[i64](reference.address()), 0, Some(connection)) }
+        return Ok(SqlDb { ticket: SqlTicket { reference: reference }, arena: arena })
     }
 
     pub fn open_memory() -> Result[SqlDb, SqlRuntimeErr] {
@@ -202,11 +154,11 @@ impl SqlDb {
     }
 
     pub fn exec(self, sql: String) -> Result[i64, SqlRuntimeErr] {
-        return sql_exec(self.handle.raw(), sql)
+        return sql_exec(self.ticket, sql)
     }
 
     pub fn prepare(self, sql: String) -> Result[SqlStmt, SqlRuntimeErr] {
-        return sql_prepare(self.handle.raw(), sql)
+        return sql_prepare(self.ticket, sql)
     }
 
     // Return the first column of the first row, or None if there is no row.
@@ -248,92 +200,99 @@ impl SqlDb {
     }
 
     pub fn begin(self) -> Result[void, SqlRuntimeErr] {
-        return sql_transaction_result(unsafe { keel_sql_begin(self.handle.raw()) })
+        return sql_transaction(self.ticket, SqlCommand.Begin)
     }
 
     pub fn transaction(self) -> Result[TxGuard, SqlRuntimeErr] {
         try self.begin()
-        return Ok(TxGuard { handle: self.handle, active: [true] })
+        return Ok(TxGuard { ticket: self.ticket, active: [true] })
     }
 
     pub fn commit(self) -> Result[void, SqlRuntimeErr] {
-        return sql_transaction_result(unsafe { keel_sql_commit(self.handle.raw()) })
+        return sql_transaction(self.ticket, SqlCommand.Commit)
     }
 
     pub fn rollback(self) -> Result[void, SqlRuntimeErr] {
-        return sql_transaction_result(unsafe { keel_sql_rollback(self.handle.raw()) })
+        return sql_transaction(self.ticket, SqlCommand.Rollback)
     }
 
     pub fn close(move self) -> void { self.destroy() }
 
     fn destroy(self) -> void {
-        // The runtime removes the ID from its registry before releasing it.
-        unsafe { keel_sql_close(self.handle.raw()) }
+        if let Some(connection) = self.ticket.invalidate() { connection.close() }
+        let arena = self.arena
+        arena.destroy()
     }
+}
+
+fn sql_prepare(ticket: SqlTicket, sql: String) -> Result[SqlStmt, SqlRuntimeErr] {
+    let db = try ticket.acquire()
+    defer db.release()
+    return Ok(SqlStmt { prepared: try SqlPrepared.prepare(db, sql) })
+}
+
+fn sql_exec(ticket: SqlTicket, sql: String) -> Result[i64, SqlRuntimeErr] {
+    let stmt = try sql_prepare(ticket, sql)
+    defer stmt.finalize()
+    return stmt.exec()
+}
+
+fn sql_transaction(ticket: SqlTicket, command: SqlCommand) -> Result[void, SqlRuntimeErr] {
+    let db = try ticket.acquire()
+    defer db.release()
+    return db.transaction(command)
 }
 
 // Use one statement per caller, or serialize its bind/exec/step/read
 // sequence. Parameters are one-based and columns are zero-based.
-struct SqlStatementTag {}
-
 @unique
 pub struct SqlStmt {
-    handle: OpaqueHandle[SqlStatementTag],
+    prepared: SqlPrepared,
 }
 
 impl SqlStmt {
     pub fn bind_i64(self, idx: i64, value: i64) -> Result[void, SqlRuntimeErr] {
-        unsafe { keel_sql_stmt_bind_i64(self.handle.raw(), idx, value) }
-        return sql_runtime_result()
+        return self.prepared.bind(idx, SqlLiteral.Int(value))
     }
 
     pub fn bind_text(self, idx: i64, value: String) -> Result[void, SqlRuntimeErr] {
-        unsafe { keel_sql_stmt_bind_text(self.handle.raw(), idx, value) }
-        return sql_runtime_result()
+        return self.prepared.bind(idx, SqlLiteral.Text(value))
     }
 
-    // The embedded runtime stores BOOL values as i64 0/1 and coerces them at
-    // execution time.
     pub fn bind_bool(self, idx: i64, value: bool) -> Result[void, SqlRuntimeErr] {
         return self.bind_i64(idx, if value { 1 } else { 0 })
     }
 
-    pub fn exec(self) -> Result[i64, SqlRuntimeErr] {
-        let affected = unsafe { keel_sql_stmt_exec(self.handle.raw()) }
-        if affected < 0 { return Err(sql_runtime_error()) }
-        return Ok(affected)
-    }
+    pub fn exec(self) -> Result[i64, SqlRuntimeErr] { return self.prepared.exec() }
 
-    pub fn step(self) -> Result[bool, SqlRuntimeErr] {
-        let status = unsafe { keel_sql_stmt_step(self.handle.raw()) }
-        if status < 0 { return Err(sql_runtime_error()) }
-        return Ok(status == 1)
-    }
+    pub fn step(self) -> Result[bool, SqlRuntimeErr] { return self.prepared.step() }
 
     pub fn col_i64(self, col: i64) -> Result[i64, SqlRuntimeErr] {
-        let value = unsafe { keel_sql_stmt_col_i64(self.handle.raw(), col) }
-        try sql_runtime_result()
-        return Ok(value)
+        let stmt = self.prepared
+        stmt.db.lock.lock()
+        defer stmt.db.lock.unlock()
+        let value = try stmt.column_locked(col)
+        return value.integer()
     }
 
     pub fn col_text(self, col: i64) -> Result[String, SqlRuntimeErr] {
-        let value = unsafe { keel_sql_stmt_col_text(self.handle.raw(), col) }
-        try sql_runtime_result()
-        // Copy into a Keel string so it survives reusing or finalizing the statement.
-        return Ok("" + value)
+        let stmt = self.prepared
+        stmt.db.lock.lock()
+        defer stmt.db.lock.unlock()
+        let value = try stmt.column_locked(col)
+        if let SqlValue.Text(text) = value { return text.copy_string() }
+        return Err(sql_error("column is not a TEXT value"))
     }
 
     pub fn finalize(move self) -> void { self.destroy() }
 
-    fn destroy(self) -> void {
-        unsafe { keel_sql_stmt_finalize(self.handle.raw()) }
-    }
+    fn destroy(self) -> void { self.prepared.finalize() }
 }
 
 // Keep the database open and use the guard for transaction control until
 // commit or rollback. Like SqlDb.begin(), the guard stays on its native thread.
 pub struct TxGuard {
-    handle: OpaqueHandle[SqlDatabaseTag],
+    ticket: SqlTicket,
     active: []mut bool,
 }
 
@@ -345,19 +304,19 @@ impl TxGuard {
         if sql_tx_control(sql, pos) {
             return Err(SqlRuntimeErr { message: "use TxGuard methods for transaction control" })
         }
-        return sql_exec(self.handle.raw(), sql)
+        return sql_exec(self.ticket, sql)
     }
 
     pub fn commit(self) -> Result[void, SqlRuntimeErr] {
         if !self.active[0] { return Err(SqlRuntimeErr { message: "transaction is closed" }) }
-        try sql_transaction_result(unsafe { keel_sql_commit(self.handle.raw()) })
+        try sql_transaction(self.ticket, SqlCommand.Commit)
         self.active[0] = false
         return Ok(void)
     }
 
     pub fn rollback(self) -> Result[void, SqlRuntimeErr] {
         if !self.active[0] { return Ok(void) }
-        try sql_transaction_result(unsafe { keel_sql_rollback(self.handle.raw()) })
+        try sql_transaction(self.ticket, SqlCommand.Rollback)
         self.active[0] = false
         return Ok(void)
     }

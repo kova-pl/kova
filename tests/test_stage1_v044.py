@@ -89,9 +89,7 @@ def stdin_cli(compiler, work):
     invoke(compiler, ["check", "-"], work, source=large)
 
 
-def managers(compiler, work):
-    fixture = ROOT / "tests/fixtures/custom_managers_demo.keel"
-    invoke(compiler, ["run", fixture], work)
+def compile_fail_blocks(compiler, work, fixture, cwd):
     for block in fixture.read_text().split("// BEGIN compile-fail ")[1:]:
         header, _, tail = block.partition("\n")
         name, *expected = header.split()
@@ -106,7 +104,7 @@ def managers(compiler, work):
                 fragments.setdefault(source, []).append(line.removeprefix("//| "))
         for path, lines in fragments.items():
             path.write_text("\n".join(lines) + "\n")
-        output = invoke(compiler, ["check", directory / "main.keel", "--format=json"], work, status=1)
+        output = invoke(compiler, ["check", directory / "main.keel", "--format=json"], cwd, status=1)
         report = json.loads(output)
         diagnostics = report.get("diagnostics", [])
         for target in report.get("targets", []):
@@ -126,7 +124,11 @@ def main():
         elif case == "stdin":
             stdin_cli(compiler, work)
         elif case == "managers":
-            managers(compiler, work)
+            fixture = ROOT / "tests/fixtures/custom_managers_demo.keel"
+            invoke(compiler, ["run", fixture], work)
+            compile_fail_blocks(compiler, work, fixture, work)
+        elif case == "sql-compile-fail":
+            compile_fail_blocks(compiler, work, ROOT / "tests/fixtures/std_sql_comprehensive.keel", ROOT)
         elif case == "diag_type_name_stdin_test.keel":
             diag_type_name_stdin(Path(sys.argv[3]).resolve(), work)
         else:

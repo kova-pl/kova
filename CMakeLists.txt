@@ -419,7 +419,6 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_host_os.c
     src/runtime/rt_os_crypto.c
     src/runtime/rt_debug.c
-    src/runtime/rt_sql.c
 )
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
@@ -1266,11 +1265,17 @@ foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites
     set_tests_properties(keelc_${_fixture} PROPERTIES TIMEOUT 120)
 endforeach()
 
-foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo)
+foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo std_sql_real_demo std_sql_comprehensive)
     add_test(NAME keelc_${_fixture} COMMAND "${_keel_public_exe}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}.keel")
     set_tests_properties(keelc_${_fixture} PROPERTIES TIMEOUT 120)
 endforeach()
+set_tests_properties(keelc_std_sql_real_demo keelc_std_sql_comprehensive
+    PROPERTIES ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME keelc_std_sql_compile_fail
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+            "${_keel_public_exe}" sql-compile-fail)
+set_tests_properties(keelc_std_sql_compile_fail PROPERTIES TIMEOUT 120)
 foreach(_fixture IN ITEMS cmap frozen)
     add_test(NAME keelc_std_${_fixture}_publication COMMAND "${_keel_public_exe}" test
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}.keel")
@@ -1985,7 +1990,6 @@ keel_add_runtime_test(core_mem)
 keel_add_runtime_test(mem_arena_obs)
 keel_add_runtime_test(mem_gc_reclaim)
 keel_add_runtime_test(debug)
-keel_add_runtime_test(sql)
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub)
 target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub)
