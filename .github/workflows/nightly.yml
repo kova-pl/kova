@@ -102,6 +102,7 @@ jobs:
       RELEASE_TARGET: ${{ matrix.target }}
       CC: /usr/lib/llvm-23/bin/clang-23
       CXX: /usr/bin/clang++-23
+      KEEL_CGU_JOBS: "1"
     defaults:
       run:
         shell: bash
@@ -110,6 +111,21 @@ jobs:
         with:
           ref: ${{ needs.plan.outputs.source-commit }}
           persist-credentials: false
+
+      - &configure-linux-swap
+        name: Configure swap space on Linux runner
+        shell: bash
+        run: |
+          free -h
+          df -h /
+          swap_total=$(awk '/^SwapTotal:/ {print $2}' /proc/meminfo)
+          if [[ "$swap_total" -lt 12582912 && ! -e /swapfile ]]; then
+            sudo fallocate -l 16G /swapfile || sudo dd if=/dev/zero of=/swapfile bs=1M count=16384
+            sudo chmod 600 /swapfile
+            sudo mkswap /swapfile
+            sudo swapon /swapfile
+            free -h
+          fi
 
       - &setup-kova
         name: Install prebuilt Kova
@@ -411,6 +427,15 @@ jobs:
             ${{ env.KOVA_DIST_DIR }}/kova-v*-${{ matrix.target }}.tar.gz
             ${{ env.KOVA_DIST_DIR }}/SHA256SUMS.txt
 
+      - &report-linux-oom
+        name: Report Linux memory and OOM diagnostics
+        if: failure()
+        shell: bash
+        run: |
+          free -h
+          df -h /
+          sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 30 || true
+
   linux-x64-cold-seed:
     needs: plan
     runs-on: ubuntu-24.04
@@ -418,11 +443,14 @@ jobs:
     env:
       CC: /usr/lib/llvm-23/bin/clang-23
       CXX: /usr/bin/clang++-23
+      KEEL_CGU_JOBS: "1"
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ needs.plan.outputs.source-commit }}
           persist-credentials: false
+
+      - *configure-linux-swap
 
       - *install-linux-tools
 
@@ -451,6 +479,8 @@ jobs:
             -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
             -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
           bash scripts/verify_bootstrap.sh "$cold_build"
+
+      - *report-linux-oom
 
   macos-arm64:
     needs: plan
