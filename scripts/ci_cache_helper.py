@@ -225,7 +225,9 @@ def native_bridge_key(root: Path) -> str:
     return digest.hexdigest()
 
 
-def import_candidates(directory: Path, entry_dir: Path, name: str) -> Iterable[Path]:
+def import_candidates(
+    directory: Path, entry_dir: Path, name: str, *, legacy: bool, staged: bool,
+) -> Iterable[Path]:
     """List checkout paths in Stage-1 loader order for a standalone build."""
     parts = name.split(".")
     namespace, leaf = parts[0], parts[-1]
@@ -235,16 +237,18 @@ def import_candidates(directory: Path, entry_dir: Path, name: str) -> Iterable[P
     for extension in SOURCE_EXTENSIONS:
         flat = relative.with_suffix(extension)
         nested = relative / (leaf + extension)
-        if namespace in ("std", "rt"):
+        if namespace == "std" or (namespace == "rt" and not legacy):
             yield nested
             yield flat
         elif namespace == "x" and len(parts) > 1:
             for suffix in (nested, flat):
                 # A staged harness uses the distribution first. For the in-tree
                 # compiler these paths are searched from the importer upwards.
+                if staged:
+                    yield suffix
                 yield from (parent / suffix for parent in (directory, *directory.parents))
         else:
-            if namespace == "stage1" and len(parts) > 1 and extension == ".keel":
+            if not legacy and namespace == "stage1" and len(parts) > 1 and extension == ".keel":
                 yield flat
             yield directory / flat
             yield entry_dir / flat
@@ -276,7 +280,9 @@ def without_source_trivia(source: str) -> str:
     return "".join(pieces)
 
 
-def stage1_import_hash(root: Path, entry: Path, fixtures: Iterable[str] = ()) -> str:
+def stage1_import_hash(
+    root: Path, entry: Path, fixtures: Iterable[str] = (), *, legacy: bool = False,
+) -> str:
     # The harness copies fixtures over stage1/ before invoking the loader.
     overlay = {entry.parent / Path(name).name: Path(name) for name in fixtures}
     candidate_files = {}
@@ -284,7 +290,7 @@ def stage1_import_hash(root: Path, entry: Path, fixtures: Iterable[str] = ()) ->
     implicit = set()
 
     def resolve(directory: Path, name: str) -> Path | None:
-        for candidate in import_candidates(directory, entry.parent, name):
+        for candidate in import_candidates(directory, entry.parent, name, legacy=legacy, staged=bool(overlay)):
             source = overlay.get(candidate, candidate)
             if candidate not in candidate_files:
                 candidate_files[candidate] = (root / source).is_file()
@@ -297,7 +303,8 @@ def stage1_import_hash(root: Path, entry: Path, fixtures: Iterable[str] = ()) ->
             return
         source = overlay.get(module, module)
         path = regular_file(root / source, "Stage-1 import")
-        loaded[module] = sha256_file(path)
+        data = path.read_bytes()
+        loaded[module] = hashlib.sha256(data).hexdigest()
         if module.suffix == ".bmeta":
             companion = path.with_suffix(".comptime")
             if companion.is_file():
@@ -305,7 +312,7 @@ def stage1_import_hash(root: Path, entry: Path, fixtures: Iterable[str] = ()) ->
             return
         if prelude:
             return
-        code = without_source_trivia(path.read_text(encoding="utf-8"))
+        code = without_source_trivia(data.decode("utf-8"))
         for match in IMPORT_PATH.finditer(code):
             name = re.sub(r"\s+", "", match[1])
             dependency = resolve(module.parent, name)
@@ -380,8 +387,15 @@ def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
     digest = artifact["sha256"]
     platform = f'{keys["os"]}-{keys["arch"]}-{keys["build_type"]}'
     host = hashlib.sha256(f"{digest}\n{toolchain}\n".encode()).hexdigest()[:24]
-    sources = stage1_import_hash(root, Path(STAGE1_ENTRY))
-    compiler = hashlib.sha256(f'{keys["native_bridge_key"]}\n{sources}\n'.encode()).hexdigest()[:24]
+    entry = Path(STAGE1_ENTRY)
+    sources = stage1_import_hash(root, entry)
+    # kova.o is produced by the pinned SDK and keelc-stage2.a by the compiler
+    # from this checkout. v0.4.3 treated rt.* and stage1.* as relative imports.
+    stage0_version = lock["stage0_version"].removeprefix("v")
+    bootstrap_sources = stage1_import_hash(root, entry, legacy=True) if stage0_version == "0.4.3" else sources
+    compiler = hashlib.sha256(
+        f'{keys["native_bridge_key"]}\n{sources}\n{bootstrap_sources}\n'.encode()
+    ).hexdigest()[:24]
     staging, harness_entry, *fixtures = HARNESS_INPUTS
     harness_sources = stage1_import_hash(
         root, Path("stage1") / Path(harness_entry).name, (harness_entry, *fixtures),
@@ -392,7 +406,7 @@ def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
     runtime_core = tree_hash(root, ("rt",), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
     return {
-        "stage0_version": lock["stage0_version"].removeprefix("v"),
+        "stage0_version": stage0_version,
         "stage0_digest": digest,
         "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{compiler}",
         "stage1_harness_action_key": f"kova-stage1-harness-v2-{platform}-{host}-{compiler}-{harness}",

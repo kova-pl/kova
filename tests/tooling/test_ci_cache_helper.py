@@ -189,6 +189,18 @@ lazy import std . bytes . { Bytes as Buffer }
         self.assertEqual(baseline["stage1_objects_action_key"], changed["stage1_objects_action_key"])
         self.assertNotEqual(baseline["stage1_harness_action_key"], changed["stage1_harness_action_key"])
 
+    def test_pinned_bootstrap_and_current_compiler_both_guard_relative_imports(self):
+        options = ("--stage1-toolchain", "llvm-23")
+        self.write(helper.STAGE1_ENTRY, "package compiler\nimport stage1.compiler\n")
+        baseline = self.keys(*options)
+        # The current loader resolves the qualified module from the source
+        # root first. The pinned loader searches relative to the importer.
+        shadow = self.write("stage1/stage1/compiler.keel", (self.root / "stage1/compiler.keel").read_bytes())
+        shadowed = self.keys(*options)
+        self.assertNotEqual(baseline["stage1_objects_action_key"], shadowed["stage1_objects_action_key"])
+        shadow.unlink()
+        self.assertEqual(baseline, self.keys(*options))
+
     def test_runtime_core_key_tracks_sources_producer_and_target(self):
         options = ("--stage1-toolchain", "llvm-23")
         self.write("rt/c_abi_exports.keel", "package rt\n")
