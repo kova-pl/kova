@@ -24,6 +24,8 @@ class LiveDevCache(unittest.TestCase):
 
     def invoke(self, *args, status=0, **overrides):
         env = {**os.environ, "KOVA_COMPILER_DEV": "", "KOVA_DEV_CACHE_MAX_BYTES": "",
+               "KOVA_STD_DIR": str(ROOT / "std"), "KEEL_STD_DIR": str(ROOT / "std"),
+               "KEEL_SOURCE_ROOT": str(ROOT),
                "KEEL_GLOBAL_CACHE_DIR": str(self.work / "global"),
                "KEEL_CACHE_DIR": str(self.work / "frontend"), **overrides}
         result = subprocess.run([str(COMPILER), *args], cwd=self.work, env=env,
@@ -115,7 +117,11 @@ class LiveDevCache(unittest.TestCase):
                 actions[action] = (text, (root / "cas" / digest[:2] / digest).read_bytes())
         target = next(path for path, (_, data) in actions.items() if data == expected)
         other = next(text for text, data in actions.values() if data != expected)
-        target.write_text(other)
+        replacement = target.with_suffix(".replacement")
+        replacement.write_text(other)
+        if os.name == "nt":
+            target.chmod(0o600)
+        replacement.replace(target)
 
         checked = self.invoke(*cmd, "--compiler-dev=canary", KEEL_DEBUG_FRONTEND="1", KOVA_DEV_CANARY_SAMPLE_BPS="10000")
         self.assertIn("canary replaced mismatched WASM chunk scores", checked.stderr)
