@@ -4,8 +4,9 @@ W11 starts from `80dfd76a`. The census covers the 63 tracked Keel sources in
 `stage1/arg_governor`, `stage1/compile_baseline`, `stage1/dev_cache`, and
 `stage1/opt`. The import closure from `stage1/keelc_s1.keel` grew from **5/63**
 to **18/63**. Eight newly reachable modules have calls from the live compiler.
-The other five newly reachable modules are transitive imports of research
-implementation dependencies.
+That brings the census with live invocation evidence from **5/63** to
+**13/63**. The other five newly reachable modules are transitive imports of
+research implementation dependencies.
 
 | Module | Live operation | Scope |
 | --- | --- | --- |
@@ -88,3 +89,26 @@ respectively. Cold release writes increased as the build populated the object ca
 python3 scripts/bench_core_presearch.py "$baseline_build/kova" "$wired_build/kova" \
   --baseline-root "$baseline_checkout" --repeat 3 --output "$benchmark_json"
 ```
+
+## Verification
+
+The macOS arm64 v0.4.3 release archive matched `bootstrap.lock` with SHA-256
+`eee6113469b60ce594d9714ef3e5f199aa9faa1c58f45413dd9bbb435e376212`.
+`scripts/verify_bootstrap.sh` passed using that Stage-0 and a Release build
+configured with the portable seed disabled. Its byte comparisons matched for
+Stage-2 and Stage-3.
+
+| Artifact | Shared SHA-256 |
+| --- | --- |
+| KIR | `63e3c4701cf8fcdcd6f548a0df46e097b7a6d0ef30a01fd372d21c066aa07ab3` |
+| Object | `4e11059c89883f025da8a7766d5b44111b64ecd99f7366f61e9a83ae209ff3f6` |
+| Executable | `15cef0c58dc90202e6ab3074567a6e420bb696490f56ceb977b656344e23d501` |
+
+- The strict C++ budget passed at 1,749 of 2,500 lines. This branch adds zero C++ lines.
+- Fifteen CTests passed across the LLVM bridge, CGU codegen, compiler pipeline,
+  frontend, IR contracts, native builds, cache, and DWARF.
+- `scripts/discover_kova_tests.py` passed all 71 suites selected from
+  `tests/compile_baseline`, `tests/dev_cache`, `tests/compiler_opt`, and
+  `tests/conformance`. All six Python compile-baseline tests also passed.
+- A release executable linked from four CGUs passed `codesign --verify --strict`.
+  Its embedded ad-hoc signature used 4 KiB pages.
