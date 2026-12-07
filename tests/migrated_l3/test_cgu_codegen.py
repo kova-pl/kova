@@ -8,6 +8,7 @@ probe passes raw KIR to Stage-1 and reads the backend timings.
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import hashlib
 import io
 import json
 import os
@@ -276,11 +277,12 @@ class CguCodegenTests(unittest.TestCase):
             # Use one CGU for the standalone probe build. The cases use their own CGU settings.
             env = dict(cls.env, KEEL_CGU_COUNT="1")
             cls.probe = (build_probe(cls.compiler, cls.suite, source, env=env),)
-        result = invoke(*cls.probe, "compiler-digest", cwd=cls.suite, env=cls.env)
-        digest = result.stdout.decode("ascii").strip()
-        if result.returncode != 0 or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
-            raise AssertionError(transcript(result))
-        cls.env["KEEL_TEST_CGU_COMPILER_DIGEST"] = digest
+        # Fingerprint the test executable once without hashing it in the unoptimized harness.
+        digest = hashlib.sha256()
+        with cls.probe[0].open("rb") as executable:
+            for chunk in iter(lambda: executable.read(1024 * 1024), b""):
+                digest.update(chunk)
+        cls.env["KEEL_TEST_CGU_COMPILER_DIGEST"] = digest.hexdigest()
 
     def setUp(self):
         self.work = self.suite / self._testMethodName
