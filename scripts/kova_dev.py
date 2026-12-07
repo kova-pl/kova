@@ -197,6 +197,9 @@ def native_bridge_key(root: Path, lock: dict) -> str:
                 raise DevCacheError(f"unsupported native bridge input: {path}")
 
     visit(bridge)
+    header = root / "include/keel/runtime/llvm_bridge.h"
+    if header.is_file() and not header.is_relative_to(bridge):
+        entries.append(["include/keel/runtime/llvm_bridge.h", digest_file(header)])
     document = {
         "schema": "kova/native-bridge-key-v1",
         "abi_version": lock["native_abi_version"],
@@ -221,7 +224,8 @@ def slot_key(key: str, preset: str | None) -> str:
     runtime archives differ even though the source inputs match."""
     if not preset or preset == host_preset():
         return key
-    return f"{key}-{preset}"
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", preset)
+    return f"{key}-{safe}"
 
 
 def compiler_names(target: str | None = None) -> dict[str, str]:
@@ -608,6 +612,13 @@ def stage0_binaries(compiler: Path) -> tuple[Path, Path]:
         alias = compiler.with_name(f"keelc-stage1{suffix}")
         kova = alias if alias.is_file() else compiler
     return compiler, kova
+
+
+def expected_stage0(cache_dir: Path, lock: dict, target: str) -> Path:
+    """Predict the public release layout without downloading anything."""
+    directory = stage0_directory(cache_dir, lock, target)
+    suffix = ".exe" if target == "windows-x86_64" else ""
+    return directory / f"bin/keelc{suffix}"
 
 
 def download(url: str, destination: Path) -> None:
@@ -1218,6 +1229,8 @@ def build_step(
 
     if dry_run:
         stage0 = stage0_path(cache_dir, lock, target)
+        if stage0 is None and not cold_seed:
+            stage0 = expected_stage0(cache_dir, lock, target)
         summary["stage0"] = str(stage0) if stage0 is not None else None
         planned, _ = build_plan(
             root, preset, target,

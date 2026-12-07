@@ -372,6 +372,15 @@ class StatusTests(Fixture):
         self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 2;\n")
         self.assertNotEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
 
+    def test_native_key_includes_public_bridge_header(self):
+        lock = kova_dev.load_lock(self.root)
+        baseline = kova_dev.native_bridge_key(self.root, lock)
+        self.write(
+            "include/keel/runtime/llvm_bridge.h",
+            "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n// public\n",
+        )
+        self.assertNotEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
+
 
 class EnsureStage0Tests(Fixture):
     def test_build_population_and_warm_hit(self):
@@ -524,6 +533,19 @@ class EnsureStage0Tests(Fixture):
         result = self.cli("build", "--offline")
         self.assertEqual(result.returncode, 1)
         self.assertIn("--offline", result.stderr)
+
+    def test_dry_run_predicts_stage0_without_downloading(self):
+        result = self.cli("build", "--dry-run", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertFalse(summary["cmake"])
+        options = [
+            argument for argument in summary["command"]
+            if argument.startswith("-DKEEL_PREBUILT_KEELC=")
+        ]
+        self.assertEqual(len(options), 1)
+        self.assertTrue(options[0].split("=", 1)[1])
+        self.assertFalse((self.cache / "stage0").exists())
 
     def test_global_cache_and_ccache_export(self):
         self.stage0_archive()
