@@ -151,7 +151,8 @@ class InstallerCases:
             self.env.pop(f"KOVA_{key}", None)
         # Without KOVA_ASSET_DIR, KEEL_ASSET_DIR must NOT be used as a fallback;
         # the installer tries remote fetch (which our stub blocks).
-        self.invoke(error="network request")
+        expected_err = "requires windows x64" if (self.target == "windows-x86_64" and os.name != "nt") else "network request"
+        self.invoke(error=expected_err)
         self.assertFalse((self.root / "legacy prefix").exists())
 
         self.set_defaults("KOVA", tag=STABLE[1:])
