@@ -32,6 +32,10 @@ set(KEEL_PREBUILT_LLVM_BRIDGE "" CACHE FILEPATH
     "Optional host bridge archive with multicall worker support")
 include(cmake/kova_cache.cmake)
 option(KEEL_CACHE_STAGE1_OBJECTS "Separate native Stage-1 compilation and linking" OFF)
+option(KOVA_USE_EXACT_DEPFILE "Use kova --emit-depfile with Ninja DEPFILE for self-hosted compiler edges" OFF)
+if(KOVA_USE_EXACT_DEPFILE AND NOT CMAKE_GENERATOR MATCHES "^Ninja")
+    message(FATAL_ERROR "KOVA_USE_EXACT_DEPFILE requires a Ninja generator")
+endif()
 set(KEEL_PREBUILT_STAGE1_OBJECTS "" CACHE PATH "Directory of verified Stage-1 link objects")
 set(KEEL_PREBUILT_RUNTIME_CORE_DIR "" CACHE PATH "Directory of the verified Kova runtime archive")
 set(KEEL_RUNTIME_CORE_PRODUCER_KEY "" CACHE STRING "Cache key of the compiler producing the Kova runtime")
@@ -898,7 +902,27 @@ endif()
 
 set(_keel_stage1_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-bin")
 set(_keel_stage1_exe "${_keel_stage1_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
-set(_keel_public_exe "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_public_alias "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+set(_keel_public_exe "${_keel_public_alias}")
+set(_keel_public_copy_dep "${_keel_stage1_exe}")
+if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
+    # Ninja reserves the root-level kova node for the phony target on Unix.
+    # Give self-hosted edges a tracked compiler file in a separate directory.
+    set(_keel_public_dir "${CMAKE_CURRENT_BINARY_DIR}/self-hosted-bin")
+    set(_keel_public_exe "${_keel_public_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
+    set(_keel_public_copy_dep "${_keel_public_exe}")
+endif()
+
+function(keel_depfile_args depfile)
+    set(depfile_arg "" PARENT_SCOPE)
+    set(depfile_keyword "" PARENT_SCOPE)
+    if(KOVA_USE_EXACT_DEPFILE)
+        set(depfile_arg --emit-depfile "${depfile}" PARENT_SCOPE)
+        set(depfile_keyword DEPFILE "${depfile}" PARENT_SCOPE)
+    endif()
+endfunction()
+
+set(_keel_rewrite_depfile "${CMAKE_CURRENT_SOURCE_DIR}/cmake/rewrite_kova_depfile.py")
 
 if(NOT _keel_compiler_only AND _keel_musl_triple)
     # Static musl executables cannot load OpenSSL with dlopen. Select the
@@ -1030,7 +1054,8 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
 
     function(keel_link_stage1 output name)
-        cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE;LINK_RUNTIME_CORE" "" "ENV;COMPILE;PREPARE;DEPENDS" ${ARGN})
+        cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE;LINK_RUNTIME_CORE" "STAGED_SOURCES"
+            "ENV;COMPILE;PREPARE;DEPENDS" ${ARGN})
         set(stats "${Python3_EXECUTABLE}" "${_keel_ci_cache_helper}" cache-stats --artifact "${name}")
         set(prelink "")
         get_filename_component(directory "${output}" DIRECTORY)
@@ -1064,13 +1089,31 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
                 set(prepare COMMAND ${STAGE1_PREPARE})
             endif()
             set(temporary "${directory}/compile-${name}${CMAKE_EXECUTABLE_SUFFIX}")
+            set(compile_deps ${_keel_stage1_compile_deps})
+            set(depfile_arg)
+            set(depfile_keyword)
+            set(rewrite)
+            list(GET STAGE1_COMPILE 0 compiler)
+            if(KOVA_USE_EXACT_DEPFILE AND compiler STREQUAL _keel_public_exe)
+                keel_depfile_args("${object}.d")
+                set(compile_deps "${CMAKE_CURRENT_LIST_FILE}" "${_keel_rewrite_depfile}"
+                    kova_rt_core "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs})
+                set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
+                    "${object}.d" "${object}")
+                if(STAGE1_STAGED_SOURCES)
+                    list(APPEND rewrite --staged "${STAGE1_STAGED_SOURCES}" ${_keel_stage1_test_fixtures})
+                endif()
+            endif()
             add_custom_command(OUTPUT "${object}"
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
                 ${prepare}
                 COMMAND ${_keel_stage1_bootstrap_env} ${STAGE1_ENV}
                     ${stats} --action compile -- ${STAGE1_COMPILE} -o "${temporary}" "--keep-obj=${object}"
+                    ${depfile_arg}
+                ${rewrite}
                 COMMAND "${CMAKE_COMMAND}" -E rm -f "${temporary}"
-                DEPENDS ${_keel_stage1_compile_deps} ${STAGE1_DEPENDS} "${_keel_ci_cache_helper}"
+                DEPENDS ${compile_deps} ${STAGE1_DEPENDS} "${_keel_ci_cache_helper}"
+                ${depfile_keyword}
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 JOB_POOL keel_stage1_compile
                 VERBATIM
@@ -1156,9 +1199,16 @@ endif()
 endif()
 # Keep the tracked output in a subdirectory so the Ninja phony target can
 # share the public executable's basename without generating legacy aliases.
+if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
+    add_custom_command(OUTPUT "${_keel_public_exe}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy "${_keel_stage1_exe}" "${_keel_public_exe}"
+        DEPENDS "${_keel_stage1_exe}"
+        VERBATIM)
+endif()
 add_custom_target(kova ALL
-    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_stage1_exe}" "${_keel_public_exe}"
-    DEPENDS "${_keel_stage1_exe}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_public_copy_dep}" "${_keel_public_alias}"
+    DEPENDS "${_keel_public_copy_dep}"
     VERBATIM
 )
 if(KEEL_PREBUILT_STAGE1_COMPILER)
@@ -1272,11 +1322,17 @@ else()
         string(REPLACE "/" "_" piece_name "${piece_name}")
         string(REGEX REPLACE "\\.keel$" "" piece_name "${piece_name}")
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
+        set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}")
+        if(KOVA_USE_EXACT_DEPFILE)
+            set(source_deps "${piece}")
+        endif()
+        keel_depfile_args("${object}.d")
         add_custom_command(OUTPUT "${object}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
             COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
-                    --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}"
-            DEPENDS "${_keel_stage1_exe}" ${_kova_rt_sources} "${_kova_rt_source_manifest}"
+                    --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
+            DEPENDS "${_keel_stage1_exe}" ${source_deps}
+            ${depfile_keyword}
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
             COMMENT "Compiling Kova runtime object ${piece_name}"
             VERBATIM)
@@ -1472,6 +1528,13 @@ add_test(NAME keelc_analysis_worker
 # Keep concurrent CTest jobs from skewing the warm edit latency check.
 set_tests_properties(keelc_analysis_worker PROPERTIES RUN_SERIAL TRUE)
 
+foreach(suite IN ITEMS depfile_emission cmake_depfile_incremental)
+    add_test(NAME keelc_${suite}
+        COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py")
+    set_tests_properties(keelc_${suite} PROPERTIES
+        ENVIRONMENT "KEELC_BIN=${_keel_public_exe};KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std;KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
+endforeach()
+
 # The snapshot, codegen and white-box fixtures share one self-linked compiler build.
 if(NOT KEEL_CACHE_STAGE1_OBJECTS)
     # Bound peak RAM for ordinary local builds.
@@ -1486,32 +1549,53 @@ set(_keel_stage1_test_fixtures
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/cgu_codegen_probe.keel")
 file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
+set(_keel_stage1_test_sources "${_keel_stage1_test_dir}/sources")
+set(_keel_stage1_test_entry "${_keel_stage1_test_sources}/stage1/stage1_test_harness.keel")
+set(_keel_self_hosted_compiler_deps kova "${_keel_stage1_exe}")
+set(_keel_stage1_test_source_deps ${_keel_bootstrap_source_deps} ${_keel_stage1_test_bundled_sources})
+set(_keel_stage2_source_deps ${_keel_bootstrap_source_deps})
+set(_keel_stage1_test_rewrite)
+set(_keel_stage1_test_std_override)
+if(KOVA_USE_EXACT_DEPFILE)
+    set(_keel_self_hosted_compiler_deps "${_keel_public_exe}")
+    # The original harness entry is among the fixture dependencies.
+    set(_keel_stage1_test_source_deps "${_keel_rewrite_depfile}")
+    set(_keel_stage2_source_deps "${CMAKE_CURRENT_SOURCE_DIR}/stage1/keelc_s1.keel")
+    set(_keel_stage1_test_std_override "KOVA_STD_DIR=${_keel_stage1_test_sources}/std")
+    set(_keel_stage1_test_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
+        "${_keel_stage1_test_exe}.d" "${_keel_stage1_test_exe}"
+        --staged "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures})
+endif()
 if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests CGU_ARCHIVE LINK_RUNTIME_CORE
+        STAGED_SOURCES "${_keel_stage1_test_sources}"
         PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
-            "${_keel_stage1_test_dir}/sources" ${_keel_stage1_test_fixtures}
+            "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
         ENV
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
-            "KEEL_INSTALLED_ROOT=${_keel_stage1_test_dir}/sources"
-            "KEEL_STD_DIR=${_keel_stage1_test_dir}/sources/std"
-            "KOVA_STD_DIR=${_keel_stage1_test_dir}/sources/std"
-        COMPILE "${_keel_public_exe}" build "${_keel_stage1_test_dir}/sources/stage1/stage1_test_harness.keel"
+            "KEEL_INSTALLED_ROOT=${_keel_stage1_test_sources}"
+            "KEEL_STD_DIR=${_keel_stage1_test_sources}/std"
+            "KOVA_STD_DIR=${_keel_stage1_test_sources}/std"
+        COMPILE "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
             --self-link --opt=0
-        DEPENDS kova "${_keel_stage1_exe}" tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures})
+        DEPENDS ${_keel_self_hosted_compiler_deps} tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures})
 else()
+keel_depfile_args("${_keel_stage1_test_exe}.d")
 add_custom_command(
     OUTPUT "${_keel_stage1_test_exe}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
-        "${_keel_stage1_test_dir}/sources" ${_keel_stage1_test_fixtures}
+        "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
     COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=2"
-        "KEEL_INSTALLED_ROOT=${_keel_stage1_test_dir}/sources"
-        "KEEL_STD_DIR=${_keel_stage1_test_dir}/sources/std"
-        "${_keel_public_exe}" build "${_keel_stage1_test_dir}/sources/stage1/stage1_test_harness.keel"
-        -o "${_keel_stage1_test_exe}" --self-link --opt=0
+        "KEEL_INSTALLED_ROOT=${_keel_stage1_test_sources}"
+        "KEEL_STD_DIR=${_keel_stage1_test_sources}/std" ${_keel_stage1_test_std_override}
+        "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
+        -o "${_keel_stage1_test_exe}" --self-link --opt=0 ${depfile_arg}
+    ${_keel_stage1_test_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    DEPENDS kova "${_keel_stage1_exe}" kova_rt_core "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
-        ${_keel_bootstrap_source_deps} ${_keel_stage1_test_bundled_sources}
+    DEPENDS ${_keel_self_hosted_compiler_deps} kova_rt_core "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+        ${_keel_stage1_test_source_deps}
         tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures}
+    ${depfile_keyword}
     JOB_POOL keel_stage1_compile
     VERBATIM
     COMMENT "Building shared Stage-1 test harness"
@@ -1756,17 +1840,19 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
         COMPILE "${_keel_public_exe}" build stage1/keelc_s1.keel
             --self-link --opt=0
-        DEPENDS kova "${_keel_stage1_exe}")
+        DEPENDS ${_keel_self_hosted_compiler_deps})
 else()
+keel_depfile_args("${_keel_scalar_stage2}.d")
 add_custom_command(
     OUTPUT "${_keel_scalar_stage2}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_scalar_stage2_dir}"
     COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=2"
         "${_keel_public_exe}" build stage1/keelc_s1.keel
-        -o "${_keel_scalar_stage2}" --self-link --opt=0
+        -o "${_keel_scalar_stage2}" --self-link --opt=0 ${depfile_arg}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-    DEPENDS kova "${_keel_stage1_exe}" kova_rt_core ${_keel_bootstrap_source_deps}
+    DEPENDS ${_keel_self_hosted_compiler_deps} kova_rt_core ${_keel_stage2_source_deps}
         "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+    ${depfile_keyword}
     JOB_POOL keel_stage1_compile
     VERBATIM
     COMMENT "Building the O0 Stage-2 compiler for scalar diagnostics"
