@@ -32,8 +32,9 @@ class LiveReleaseCguCache(unittest.TestCase):
                                       f"\npub fn {package}_total() -> i64 {{ return {total} }}\n")
                     main.append(f"import {package}")
                 (src / "main.keel").write_text("\n".join(main) + "\nfn main() {\n" +
-                                               "println(alpha_total() + beta_total() + "
-                                               "gamma_total() + delta_total())\n}\n")
+                                               "let total = alpha_total() + beta_total() + "
+                                               "gamma_total() + delta_total()\n"
+                                               'println(f"{total}")\n}\n')
                 output = work / "program"
                 env = {**os.environ, "KEEL_NOOP_FASTPATH": "0", "KEEL_CGU_CACHE": "1",
                        "KEEL_CGU_COUNT": "4", "KEEL_CACHE_DIR": str(work / "local-cache")}
@@ -42,7 +43,7 @@ class LiveReleaseCguCache(unittest.TestCase):
                     result = subprocess.run(
                         [str(COMPILER), "build", ".", opt, "--timings", "--format=json",
                          "--global-cache-dir", str(work / "cache"), "-o", str(output)],
-                        cwd=work, env={**env, **override}, capture_output=True, text=True,
+                        cwd=work, env={**env, **override}, capture_output=True, text=True, timeout=300,
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     return json.loads(result.stdout.splitlines()[-1])
