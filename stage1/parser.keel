@@ -38,54 +38,9 @@ import parser_modal_context
 import parser_imports
 import parser_meta_ct
 import parser_types_sigs
-
-// ── Semantic snapshot capture ────────────────────────────────────────────────
-
-fn snapshot_owner(st: CompilerState) -> String {
-    let id: i64 = read_state_cell(st.current_fn_id)
-    if id >= 0 && id < svec_len(st.fn_names) {
-        return svec_get(st.fn_names, id)
-    }
-    return ""
-}
-
-fn record_local(st: CompilerState, pos: i64, ty: i64, is_mut: i64, owner: String) {
-    if read_state_cell(st.structured_output) == 0 || pos < 0 { return }
-    if pair_index_find(st.snapshot_local_seen, pos, 0) != 0 { return }
-    pair_index_insert(st.snapshot_local_seen, pos, 0, 1)
-    let _pos: i64 = ivec_push(st.snapshot_locals, pos)
-    let _ty: i64 = ivec_push(st.snapshot_locals, ty)
-    let _mut: i64 = ivec_push(st.snapshot_locals, is_mut)
-    let _depth: i64 = ivec_push(st.snapshot_locals, read_state_cell(st.scope_depth))
-    let _name: i64 = svec_push(st.snapshot_local_strings, token_text(st, pos))
-    let _owner: i64 = svec_push(st.snapshot_local_strings, owner)
-}
-
-fn record_deprecated_site(st: CompilerState, pos: i64, name: String, id: i64) {
-    if read_state_cell(st.structured_output) == 0 || id < 0 { return }
-    if function_annotation(st, id, "deprecated") == 0 { return }
-    let _pos: i64 = ivec_push(st.deprecated_sites, pos)
-    let _name: i64 = svec_push(st.deprecated_names, name)
-}
-
-fn record_must_use_site(st: CompilerState, pos: i64) {
-    if read_state_cell(st.structured_output) == 0 { return }
-    let _pos: i64 = ivec_push(st.must_use_sites, pos)
-}
-
-fn current_function_owner(st: CompilerState) -> i64 {
-    let id: i64 = read_state_cell(st.current_fn_id)
-    if id < 0 { return -1 }
-    let mut i: i64 = ivec_len(st.declarations)
-    while i > 0 {
-        i -= 1
-        let declaration: i64 = ivec_get(st.declarations, i)
-        if ivec_get(declaration, 0) == id {
-            return ivec_get(ivec_get(declaration, 1), 10)
-        }
-    }
-    return -1
-}
+import parser_runtime_support
+import parser_decl_helpers
+import parser_lower_ops
 
 // ── Expression Parser (Pratt / Precedence Climbing -> KIR S-expr) ─────────────
 
@@ -454,40 +409,6 @@ fn parse_primary(st: CompilerState) -> String {
     return "(int 0)"
 }
 
-fn function_reference(st: CompilerState, pos: i64, name: String, id: i64) -> String {
-    if id < 0 {
-        set_last_ty(st, -1)
-        return "(void)"
-    }
-    check_function_access(st, pos, id, "reference")
-    // Function types cannot carry this trusted-storage obligation. Require a
-    // closure with an explicit unsafe body rather than erase it in a value.
-    if raw_mem_operation(st, id) {
-        report_error_at(st, pos, "E0223", "raw memory reclamation cannot be used as a safe function value; wrap the call in an unsafe block")
-    }
-    let declaration: i64 = ivec_get(st.fn_positions, id)
-    let mut ty: i64 = function_value_type(st, id)
-    if ty >= 0 && is_lazy_import_call(st, pos, declaration, name, -1) {
-        let effects = function_effects(st, ty)
-        ty = function_type(st, declaration, fn_param_types(st, id), fn_ret(st, id), effects - effects % 2)
-    }
-    let expected: i64 = read_state_cell(st.expected_expr_ty)
-    let target: String = kir_function_name(st, name)
-    if c_function_pointer(st, ty) || can_form_c_callback(st, expected, ty) {
-        let mut thin: i64 = ty
-        if !c_function_pointer(st, ty) { thin = expected }
-        set_last_ty(st, thin)
-        return "(FN_ADDR " + ty_to_kir(st, thin) + " " + target + ")"
-    }
-    set_last_ty(st, ty)
-    return "(CLOSURE " + ty_to_kir(st, ty) + " " + target + ")"
-}
-
-fn can_form_c_callback(st: CompilerState, expected: i64, actual: i64) -> bool {
-    return c_function_pointer(st, expected) && same_function_shape(st, expected, actual) &&
-        effect_superset(function_effects(st, actual), function_effects(st, expected))
-}
-
 fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
     // An optional member's result context does not describe its receiver.
     let expected: i64 = if group_followed_by_optional(st, cur_pos(st) - 1) { -1 } else {
@@ -540,24 +461,6 @@ fn parse_constructor(st: CompilerState, pos: i64, name: String) -> String {
     return wrapped
 }
 
-// A later operand with statements forces earlier operands to evaluate
-// before those statements. Otherwise the backend evaluates operands inline.
-fn operand_list() -> i64 {
-    let list: i64 = ivec_new()
-    let _exprs: i64 = ivec_push(list, svec_new())
-    let _preludes: i64 = ivec_push(list, svec_new())
-    let _types: i64 = ivec_push(list, ivec_new())
-    let _borrows = ivec_push(list, ivec_new())
-    return list
-}
-
-fn add_operand(list: i64, expr: String, prelude: String, ty: i64) {
-    let _expr: i64 = svec_push(ivec_get(list, 0), expr)
-    let _prelude: i64 = svec_push(ivec_get(list, 1), prelude)
-    let _type: i64 = ivec_push(ivec_get(list, 2), ty)
-    let _borrow = ivec_push(ivec_get(list, 3), 0)
-}
-
 fn parse_operand(st: CompilerState, list: i64) {
     parse_typed_operand(st, list, -1)
 }
@@ -581,20 +484,6 @@ fn group_is_tuple_literal(st: CompilerState) -> bool {
         }
         if kind == 44 && depth == 1 { return true }
         offset += 1
-    }
-    return false
-}
-
-fn group_followed_by_optional(st: CompilerState, open: i64) -> bool {
-    let mut pos = open + 1
-    let mut depth = 1
-    while pos < ivec_len(st.tok_kinds) {
-        let kind = ivec_get(st.tok_kinds, pos)
-        if kind == 0 { return false }
-        if kind == 40 { depth += 1 }
-        if kind == 41 { depth -= 1 }
-        if depth == 0 { return ivec_get(st.tok_kinds, pos + 1) == TOK_QUESTION_DOT }
-        pos += 1
     }
     return false
 }
@@ -688,49 +577,6 @@ fn capture_operand(st: CompilerState, list: i64, expected: i64, defer_number: bo
     }
     let prelude: String = end_capture(st, previous)
     add_operand(list, value, prelude, get_last_ty(st))
-}
-
-fn coerce_operand(st: CompilerState, list: i64, index: i64, pos: i64, expected: i64, name: String) {
-    let values: i64 = ivec_get(list, 0)
-    let types: i64 = ivec_get(list, 2)
-    set_last_ty(st, ivec_get(types, index))
-    let site: String = "argument " + i64_text(index + 1) + " of `" + name + "`"
-    let original: String = svec_get(values, index)
-    let resolved: String = resolve_numeric(st, original, expected)
-    let value: String = coerce_value(st, pos, expected, resolved, site)
-    if !str_eq(value, original) {
-        svec_set(values, index, value)
-        ivec_set(types, index, get_last_ty(st))
-    }
-}
-
-fn operand_index(order: i64, first: i64) -> i64 {
-    if first >= 0 {
-        if order == 0 {
-            return first
-        }
-        return order - 1
-    }
-    return order
-}
-
-fn emit_operand_preludes(st: CompilerState, list: i64, first: i64) {
-    let exprs: i64 = ivec_get(list, 0)
-    let preludes: i64 = ivec_get(list, 1)
-    let types: i64 = ivec_get(list, 2)
-    let mut last: i64 = svec_len(preludes) - 1
-    while last >= 0 && str_eq(svec_get(preludes, operand_index(last, first)), "") {
-        last -= 1
-    }
-    let mut i: i64 = 0
-    while i <= last {
-        let index: i64 = operand_index(i, first)
-        emit_statements(st, svec_get(preludes, index))
-        if i < last && ivec_get(types, index) >= 0 && ivec_get(ivec_get(list, 3), index) == 0 {
-            svec_set(exprs, index, temporary_value(st, ivec_get(types, index), svec_get(exprs, index)))
-        }
-        i += 1
-    }
 }
 
 fn parse_slice_literal(st: CompilerState) -> String {
@@ -1022,125 +868,6 @@ fn parse_struct_literal(st: CompilerState, pos: i64, ty: i64) -> String {
     return value
 }
 
-fn tuple_index_segments(field: String) -> i64 {
-    let segments: i64 = svec_new()
-    let length: i64 = str_len(field)
-    let mut start: i64 = 0
-    let mut i: i64 = 0
-    while i <= length {
-        if i == length || str_at(field, i) == 46 {
-            let _segment: i64 = svec_push(segments, str_slice(field, start, i))
-            start = i + 1
-        }
-        i += 1
-    }
-    return segments
-}
-
-fn continues_projection(st: CompilerState) -> bool {
-    return (peek_kind(st) == TOK_DOT && peek_kind_at(st, 2) != TOK_LPAREN &&
-        peek_kind_at(st, 2) != TOK_LBRACKET) || peek_kind(st) == TOK_LBRACKET
-}
-
-fn projection_capability(st: CompilerState, ty: i64) -> i64 {
-    let view = read_state_cell(st.projection_view)
-    return if view != HIR_REF_NONE { view } else { managed_ref_kind(st, ty) }
-}
-
-fn parse_field(st: CompilerState, base: String) -> String {
-    let receiver = get_last_ty(st)
-    let view = projection_capability(st, receiver)
-    let projection = read_state_cell(st.projection_place)
-    let ty: i64 = pointee_type(st, receiver)
-    let pos: i64 = cur_pos(st)
-    let field: String = peek_text(st)
-    let tuple: bool = aggregate_kind(st, ty) == 22
-    let numeric: bool = peek_kind(st) == 2
-    set_last_ty(st, -1)
-    if !tuple {
-        if !expect_kind(st, 1, "a field name after `.`") || ty < 0 {
-            return base
-        }
-    } else if ty < 0 {
-        advance(st)
-        return base
-    } else {
-        // `.0` lexes as INT, but `.0.1` lexes as one FLOAT token. Split the
-        // text so chained tuple projections stay a single field path.
-        if !numeric && peek_kind(st) != 4 {
-            report_error_at(st, pos, "E0201", "tuple fields use numeric indices like `.0`, not `." + field + "`")
-            advance(st)
-            return base
-        }
-        advance(st)
-        let segments: i64 = tuple_index_segments(field)
-        let mut cursor: String = base
-        let mut cursor_ty: i64 = ty
-        let mut i: i64 = 0
-        while i < svec_len(segments) {
-            if aggregate_kind(st, cursor_ty) != 22 {
-                report_error_at(st, pos, "E0201", "tuple field `." + field + "` reaches a non-tuple type")
-                return base
-            }
-            let arity: i64 = ivec_len(member_types(st, cursor_ty))
-            let segment: String = svec_get(segments, i)
-            let mut index: i64 = -1
-            let mut j: i64 = 0
-            while j < arity {
-                if str_eq(segment, i64_text(j)) { index = j }
-                j += 1
-            }
-            if index < 0 {
-                report_error_at(st, pos, "E0201", "tuple field `." + segment + "` is out of bounds for arity " + i64_text(arity))
-                return base
-            }
-            cursor = "(field " + cursor + " _" + i64_text(index) + " " + i64_text(index) + ")"
-            cursor_ty = type_component(st, cursor_ty, index)
-            i += 1
-        }
-        set_modal_projection(st, pos, cursor_ty, view, continues_projection(st))
-        return cursor
-    }
-    if aggregate_kind(st, ty) == 20 && str_eq(field, "len") {
-        emit_stmt(st, "EXPR", "expr", " " + base)
-        set_last_ty(st, 0)
-        return "(int " + i64_text(type_component(st, ty, 1)) + ")"
-    }
-    if (ty == 1 || aggregate_kind(st, ty) == 18) && str_eq(field, "len") {
-        set_last_ty(st, 0)
-        return slice_expression(st, ty, "SLICE_LEN", " " + base)
-    }
-    if aggregate_kind(st, ty) != 1 && aggregate_kind(st, ty) != 2 {
-        report_error_at(st, pos, "E0202", "field access requires a struct, found " + type_name(st, ty))
-        return base
-    }
-    let index: i64 = lookup_member(st, ty, field)
-    if index < 0 {
-        report_error_at(st, pos, "E0201", "unknown field `" + field + "` on `" + aggregate_name(st, ty) + "`")
-        return base
-    }
-    check_named_type_access(st, pos, ty)
-    let field_info: i64 = ivec_get(ivec_get(aggregate_entry(st, ty), 12), index)
-    if read_state_cell(st.expression_sensitivity) == 1 && sensitive_member(st, ty, index) {
-        mark_sensitive_expression(st)
-    }
-    record_reference(st, pos, field, ivec_get(field_info, 0), field, "field",
-        ivec_get(member_types(st, ty), index))
-    let owner: i64 = token_package(st, ivec_get(aggregate_entry(st, ty), 0))
-    if !same_package(st, token_package(st, pos), owner) && !has_decl_flag(ivec_get(ivec_get(aggregate_entry(st, ty), 8), index), 16) {
-        report_error_at(st, pos, "E0212", "cannot access private field `" + field + "` on `" + aggregate_name(st, ty) + "` from package `" + svec_get(st.module_packages, owner) + "`")
-    }
-    let member = ivec_get(member_types(st, ty), index)
-    let qualifier = managed_ref_kind(st, member)
-    set_modal_projection(st, pos, member, view, continues_projection(st))
-    if projection != 0 && qualifier == HIR_REF_NONE {
-        let _field = ivec_push(projection, pos)
-        let _type = ivec_push(projection, member)
-        write_state_cell(st.projection_place, projection)
-    }
-    return "(field " + base + " " + field + " " + i64_text(index) + ")"
-}
-
 fn parse_index(st: CompilerState, base: String) -> String {
     return parse_index_place(st, base, 0)
 }
@@ -1154,62 +881,6 @@ fn parse_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, p
     }
     let _close: bool = expect_kind(st, 93, "`]` after slice range")
     return finish_slice_range(st, pos, base_ty, operands, places)
-}
-
-fn open_slice_receiver(st: CompilerState, base_ty: i64, operands: i64) -> String {
-    let base: String = svec_get(ivec_get(operands, 0), 0)
-    if aggregate_kind(st, base_ty) == 20 { return base }
-    let receiver: String = temporary_value(st, base_ty, base)
-    svec_set(ivec_get(operands, 0), 0, receiver)
-    return receiver
-}
-
-fn open_slice_end(st: CompilerState, base_ty: i64, receiver: String) -> String {
-    if aggregate_kind(st, base_ty) == 20 {
-        return "(int " + i64_text(type_component(st, base_ty, 1)) + ")"
-    }
-    return slice_expression(st, base_ty, "SLICE_LEN", " " + receiver)
-}
-
-fn finish_slice_range(st: CompilerState, pos: i64, base_ty: i64, operands: i64, places: i64) -> String {
-    coerce_operand(st, operands, 1, pos, 0, "slice range")
-    coerce_operand(st, operands, 2, pos, 0, "slice range")
-    if places != 0 {
-        report_error_at(st, pos, "E0203", "cannot assign to a slice range")
-    }
-    let kind: i64 = aggregate_kind(st, base_ty)
-    if kind == 20 {
-        // Keep the original array place even when the bounds need preludes.
-        let values: i64 = ivec_get(operands, 0)
-        let preludes: i64 = ivec_get(operands, 1)
-        let mut i: i64 = 1
-        while i < 3 {
-            let prelude: String = svec_get(preludes, i)
-            if !str_eq(prelude, "") {
-                svec_set(values, i, "(with_expr i64 (mem none) " + kir_block(prelude, svec_get(values, i)) + ")")
-            }
-            i += 1
-        }
-        let ty: i64 = slice_type(st, pos, type_component(st, base_ty, 0), false)
-        let value: String = temporary_value(st, ty, "(ARRAY_SUB " + svec_get(values, 0) + " " +
-            svec_get(values, 1) + " " + svec_get(values, 2) + ")")
-        remember_placement(st, value, read_state_cell(st.scope_depth))
-        set_last_ty(st, ty)
-        return value
-    }
-    let args: String = emit_arguments(st, operands)
-    if base_ty == 1 {
-        check_no_alloc(st, pos, "slice a String")
-        set_last_ty(st, 1)
-        return track_scoped_allocation(st, "(STRING_SUB" + args + ")")
-    }
-    if kind == 18 {
-        set_last_ty(st, base_ty)
-        return "(SLICE_RANGE" + args + ")"
-    }
-    report_error_at(st, pos, "E0202", "slicing requires an array, slice, or String")
-    set_last_ty(st, -1)
-    return "(void)"
 }
 
 fn parse_open_slice_range(st: CompilerState, pos: i64, base_ty: i64, pair: i64, places: i64) -> String {
@@ -1397,59 +1068,6 @@ fn parse_optional_member(st: CompilerState, pos: i64, receiver: String) -> Strin
         ") (default (wrap none " + ty_to_kir(st, result) + ")))"
 }
 
-fn parse_cast(st: CompilerState, value: String) -> String {
-    let pos: i64 = cur_pos(st)
-    let source: i64 = get_last_ty(st)
-    let target: i64 = parse_primary_type(st)
-    set_last_ty(st, target)
-    if source < 0 || target < 0 {
-        return value
-    }
-    if source != target && aggregate_kind(st, source) == 12 && has_decl_flag(function_effects(st, source), 8) {
-        report_error_at(st, pos, "E0224", "cannot remove the unsafe requirement from an extern C function value")
-        return value
-    }
-    if aggregate_kind(st, source) == 21 || aggregate_kind(st, target) == 21 {
-        if aggregate_kind(st, source) != 21 || aggregate_kind(st, target) != 21 {
-            report_error_at(st, pos, "E0202", "raw pointer casts require two raw pointer types")
-        } else if read_state_cell(st.unsafe_depth) == 0 {
-            report_error_at(st, pos, "E0223", "raw pointer cast requires an unsafe block")
-        }
-        return "(cast " + ty_to_kir(st, target) + " " + value + ")"
-    }
-    if source != target && (can_widen_result(st, target, source) || (aggregate_kind(st, target) == 6 && can_widen_error(st, target, source))) {
-        return "(with_expr " + ty_to_kir(st, target) + " none " + kir_block("", value) + ")"
-    }
-    let integral: bool = is_integer_type(source) || source == 16 || source == 2
-    if source != target && !(is_numeric_type(target) && (integral || is_float_type(source))) && !(target == 16 && integral) {
-        report_error_at(st, pos, "E0202", "unsupported cast from " + type_name(st, source) + " to " + type_name(st, target))
-        set_last_ty(st, -1)
-        return value
-    }
-    return "(cast " + ty_to_kir(st, target) + " " + value + ")"
-}
-
-fn lossless_numeric_conversion(st: CompilerState, source: i64, target: i64) -> bool {
-    if source == target { return true }
-    let sw: i64 = integer_bit_width_for_target(source, configured_pointer_width(st))
-    let tw: i64 = integer_bit_width_for_target(target, configured_pointer_width(st))
-    if is_integer_type(source) && is_integer_type(target) {
-        if is_unsigned_type(source) == is_unsigned_type(target) { return tw >= sw }
-        return is_unsigned_type(source) && !is_unsigned_type(target) && tw > sw
-    }
-    if source == 15 && target == 4 { return true }
-    if is_integer_type(source) && is_float_type(target) {
-        let precision: i64 = if target == 15 { 24 } else { 53 }
-        // A signed N-bit integer also includes -2^(N-1), so N-1 bits suffice.
-        return sw - (if is_unsigned_type(source) { 0 } else { 1 }) <= precision
-    }
-    return false
-}
-
-fn numeric_cast(st: CompilerState, ty: i64, value: String) -> String {
-    return "(cast " + ty_to_kir(st, ty) + " " + value + ")"
-}
-
 // Pointer casts retain the pointer; an address is only a usize, with no
 // provenance carried through integers or synthesized by ptr.from_addr.
 fn parse_pointer_conversion(st: CompilerState, pos: i64, name: String, types: i64, operands: i64) -> String {
@@ -1485,63 +1103,6 @@ fn parse_pointer_conversion(st: CompilerState, pos: i64, name: String, types: i6
     set_last_ty(st, target)
     return "(with_expr " + ty_to_kir(st, target) + " none " +
         kir_block(prelude, numeric_cast(st, target, value)) + ")"
-}
-
-fn integer_bound(st: CompilerState, ty: i64, minimum: bool) -> String {
-    let kir: String = ty_to_kir(st, ty)
-    let zero: String = "(scalar " + kir + " 0)"
-    if is_unsigned_type(ty) {
-        return if minimum { zero } else { "(un ~ " + zero + ")" }
-    }
-    let shift: String = "(scalar " + kir + " " +
-        i64_text(integer_bit_width_for_target(ty, configured_pointer_width(st)) - 1) + ")"
-    let low: String = "(bin << (scalar " + kir + " 1) " + shift + ")"
-    return if minimum { low } else { "(un ~ " + low + ")" }
-}
-
-fn numeric_range_condition(st: CompilerState, source: i64, target: i64, value: String) -> String {
-    let sw: i64 = integer_bit_width_for_target(source, configured_pointer_width(st))
-    let tw: i64 = integer_bit_width_for_target(target, configured_pointer_width(st))
-    if is_integer_type(source) && is_integer_type(target) {
-        let su: bool = is_unsigned_type(source)
-        let tu: bool = is_unsigned_type(target)
-        let mut lower: String = "(bool 1)"
-        let mut upper: String = "(bool 1)"
-        if !su && (tu || tw < sw) {
-            lower = "(bin >= " + value + " " + numeric_cast(st, source, integer_bound(st, target, true)) + ")"
-        }
-        if (su && !tu && tw <= sw) || (su == tu && tw < sw) || (!su && tu && tw < sw) {
-            upper = "(bin <= " + value + " " + numeric_cast(st, source, integer_bound(st, target, false)) + ")"
-        }
-        return "(bin && " + lower + " " + upper + ")"
-    }
-    if is_float_type(source) && is_integer_type(target) {
-        // Check in f64 so f32 bounds never round outwards. Match the existing
-        // KIR float cast's truncation toward zero, without evaluating it on failure.
-        let operand: String = numeric_cast(st, 4, value)
-        let exponent: i64 = tw - (if is_unsigned_type(target) { 0 } else { 1 })
-        let mut power: String = numeric_cast(st, 4, "(bin << (scalar u128 1) (scalar u128 " +
-            i64_text(if exponent == 128 { 127 } else { exponent }) + "))")
-        if exponent == 128 { power = "(bin * " + power + " (scalar f64 2.0))" }
-        let mut lower: String = "(bin > " + operand + " (scalar f64 -1.0))"
-        if !is_unsigned_type(target) {
-            if tw <= 53 {
-                lower = "(bin > " + operand + " (bin - (un - " + power + ") (scalar f64 1.0)))"
-            } else {
-                lower = "(bin >= " + operand + " (un - " + power + "))"
-            }
-        }
-        return "(bin && " + lower + " (bin < " + operand + " " + power + "))"
-    }
-    if source == 4 && target == 15 {
-        let max: String = "(scalar f64 3.4028234663852886e38)"
-        return "(bin && (bin >= " + value + " (un - " + max + ")) (bin <= " + value + " " + max + "))"
-    }
-    if source == 18 && target == 15 {
-        // f32::MAX = (2^24 - 1) * 2^104, exactly representable in u128.
-        return "(bin <= " + value + " (bin << (scalar u128 16777215) (scalar u128 104)))"
-    }
-    return "(bool 1)"
 }
 
 fn parse_numeric_conversion(st: CompilerState, pos: i64, name: String, types: i64, operands: i64) -> String {
@@ -1638,98 +1199,6 @@ fn parse_integer_operation(st: CompilerState, pos: i64, name: String, operands: 
     }
     set_last_ty(st, ty)
     return "(intop " + name + args + ")"
-}
-
-fn integer_operation_hint(st: CompilerState, checked: bool) -> i64 {
-    let mut expected: i64 = read_state_cell(st.expected_expr_ty)
-    if checked && aggregate_kind(st, expected) == 4 {
-        expected = type_component(st, expected, 0)
-    } else if checked && peek_kind(st) != 22 {
-        expected = -1
-    }
-    if is_integer_type(expected) && !at_kw(st, "as") && peek_kind(st) != 46 {
-        return expected
-    }
-    return 0
-}
-
-// Match a lazy package qualifier or an explicitly aliased imported item.
-// Ordinary unqualified names still follow the existing local lookup rules.
-fn lazy_call_binding(st: CompilerState, module: i64, root: String) -> String {
-    if st.lazy_imports.len() == 0 || lookup_var(st, root) >= 0 { return "" }
-    let mut i = 0
-    while i < st.lazy_imports.len() {
-        let record = st.lazy_imports.index_get(i)
-        i += 1
-        if record.module != module { continue }
-        if !str_eq(record.item, "") {
-            if str_eq(record.binding, root) && !str_eq(root, record.item) {
-                let local = lookup_fn(st, root)
-                if local < 0 || token_package(st, ivec_get(st.fn_positions, local)) != module {
-                    return lazy_import_call_name(record.path, record.item)
-                }
-            }
-            if str_eq(record.binding, root) && str_eq(root, record.item) {
-                let imported = lazy_import_call_name(record.path, record.item)
-                if !str_eq(imported, root) {
-                    let local = lookup_fn(st, root)
-                    if local < 0 || token_package(st, ivec_get(st.fn_positions, local)) != module {
-                        return imported
-                    }
-                }
-            }
-            continue
-        }
-        let mut path = root
-        let mut end = cur_pos(st)
-        while ivec_get(st.tok_kinds, end) == 46 && ivec_get(st.tok_kinds, end + 1) == 1 {
-            let name = token_text(st, end + 1)
-            let suffix = ivec_get(st.tok_kinds, end + 2)
-            if suffix == 40 || suffix == 91 {
-                if str_eq(path, record.path) || str_eq(path, record.binding) {
-                    set_pos(st, end + 2)
-                    return lazy_import_call_name(record.path, name)
-                }
-                break
-            }
-            path = path + "." + name
-            end += 2
-        }
-    }
-    return ""
-}
-
-fn check_lazy_call_effects(st: CompilerState, pos: i64, declaration: i64, name: String, effects: i64, receiver: i64) {
-    if !is_lazy_import_call(st, pos, declaration, name, receiver) {
-        check_call_effects(st, pos, name, effects)
-        return
-    }
-    mark_suspend_root(st)
-    let caller = read_state_cell(st.current_fn_flags)
-    if has_decl_flag(caller, 128) || err_boundary_active(st) {
-        report_error_at(st, pos, "E0920", "cannot call lazy-imported module inside @no_suspend function")
-        return
-    }
-    check_call_effects(st, pos, name, effects - effects % 2)
-}
-
-fn is_compiler_builtin(name: String) -> bool {
-    return has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || is_pointer_conversion(name) || str_eq(name, "freeze") ||
-        str_eq(name, "sizeof") || str_eq(name, "__keel_invariant_check") ||
-        !str_eq(storage_operation(name), "")
-}
-
-fn frontend_shadowed_builtins(st: CompilerState) -> String {
-    let names = svec_new()
-    collect_shadowed_builtins(st.fn_names, names)
-    collect_shadowed_builtins(st.fn_template_names, names)
-    return bmeta_cache_quoted(names)
-}
-
-fn note_builtin_call_fallback(st: CompilerState, name: String) {
-    if read_state_cell(st.frontend_caching) != 0 {
-        unsafe { host_frontend_builtin_fallback(name) }
-    }
 }
 
 fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, imported: bool,
@@ -1868,14 +1337,6 @@ fn parse_sizeof(st: CompilerState, pos: i64, args: i64) -> String {
     return "(sizeof " + ty_to_kir(st, ty) + ")"
 }
 
-fn storage_operation(name: String) -> String {
-    if str_eq(name, "alignof") { return "ALIGNOF" }
-    if str_eq(name, "keel_typed_alloc_raw") { return "TYPED_ALLOC" }
-    if str_eq(name, "ptr_load") || str_eq(name, "keel_typed_ptr_load") { return "PTR_LOAD" }
-    if str_eq(name, "ptr_store") || str_eq(name, "keel_typed_ptr_store") { return "PTR_STORE" }
-    return ""
-}
-
 fn parse_assertion(st: CompilerState, pos: i64, name: String, operands: i64) -> String {
     let params: i64 = ivec_new()
     let _cond: i64 = ivec_push(params, 2)
@@ -1968,32 +1429,6 @@ fn parse_indirect_call(st: CompilerState, pos: i64, ty: i64, value: String) -> S
         record_analysis_site(st, ANALYSIS_INDIRECT, pos, cur_pos(st) - 1, -1, effects, call)
     }
     return call
-}
-
-fn callable_type(st: CompilerState, ty: i64) -> bool {
-    let kind: i64 = aggregate_kind(st, ty)
-    return kind == 12 || kind == 17
-}
-
-fn closure_environment_name(id: i64) -> String {
-    return "$closure.env." + i64_text(id)
-}
-
-fn closure_function_name(id: i64) -> String {
-    return "$closure." + i64_text(id)
-}
-
-fn record_closure_return(st: CompilerState, pos: i64, ty: i64) {
-    if ty < 0 {
-        return
-    }
-    let known: i64 = read_state_cell(st.closure_return_ty)
-    if known < 0 {
-        write_state_cell(st.closure_return_ty, ty)
-    } else if known != ty && !assignable(st, known, ty) {
-        report_error_at(st, pos, "E0202", "conflicting closure return types: expected " +
-            type_name(st, known) + ", found " + type_name(st, ty))
-    }
 }
 
 fn parse_closure(st: CompilerState) -> String {
@@ -2198,12 +1633,6 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     return value
 }
 
-fn save_closure_function(st: CompilerState, name: String, ret: i64, params: String, body: String) {
-    let declaration: String = "FN " + name + " " + ty_to_kir(st, ret) + params +
-        "\nEXPR (with_expr void none " + kir_block(body, "") + ")\nENDFN"
-    let _declaration: i64 = svec_push(st.closure_functions, declaration)
-}
-
 fn parse_captured_call(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
     let signature: i64 = type_component(st, ty, 0)
     let sig_types: i64 = member_types(st, signature)
@@ -2405,12 +1834,6 @@ fn infer_call_arguments(st: CompilerState, template: i64, args: i64, operands: i
     infer_signature_type(st, result_source, parameters, args, expected_result)
 }
 
-fn builtin_comparable_type(st: CompilerState, ty: i64) -> bool {
-    if ty < 0 { return false }
-    if is_numeric_type(ty) || ty == 1 || ty == 2 || ty == 16 { return true }
-    return supports_value_equality(st, ty, ivec_new())
-}
-
 fn parse_builtin_assert_eq(st: CompilerState, pos: i64) -> String {
     let operands: i64 = operand_list()
     capture_operand(st, operands, -1, true)
@@ -2449,67 +1872,6 @@ fn parse_builtin_assert_eq(st: CompilerState, pos: i64) -> String {
     return "(ASSERT " + equal + " (str \"assertion failed\"))"
 }
 
-fn request_builtin_support(st: CompilerState, flag: i64) {
-    let mask: i64 = read_state_cell(st.builtin_methods)
-    if flag == 1 && mask % 2 == 0 { write_state_cell(st.builtin_methods, mask + 1) }
-}
-
-fn install_builtin_support(st: CompilerState) {
-    let mask: i64 = read_state_cell(st.builtin_methods)
-    if mask == 0 { return }
-    let saved: i64 = read_state_cell(st.pos)
-    if mask % 2 == 1 { install_string_method_support(st) }
-    write_state_cell(st.pos, saved)
-}
-
-fn install_string_method_support(st: CompilerState) {
-    if lookup_fn(st, "__keel_str_contains") >= 0 { return }
-    let mut source: String = ""
-    if lookup_fn(st, "keel_str_byte_len") < 0 {
-        source = source + "extern \"c\" fn keel_str_byte_len(s: String) -> i64\n"
-    }
-    if lookup_fn(st, "keel_str_byte_at_known") < 0 {
-        source = source + "extern \"c\" fn keel_str_byte_at_known(s: String, len: i64, idx: i64) -> i64\n"
-    }
-    source = source +
-        "fn __keel_str_matches(s: String, n: i64, needle: String, m: i64, start: i64) -> bool {\n" +
-        "  let mut offset = 0\n" +
-        "  while offset < m {\n" +
-        "    let at = unsafe { keel_str_byte_at_known(s, n, start + offset) }\n" +
-        "    let want = unsafe { keel_str_byte_at_known(needle, m, offset) }\n" +
-        "    if at != want { return false }\n" +
-        "    offset += 1\n" +
-        "  }\n" +
-        "  return true\n" +
-        "}\n" +
-        "pub fn __keel_str_contains(s: String, needle: String) -> bool {\n" +
-        "  let n = unsafe { keel_str_byte_len(s) }\n" +
-        "  let m = unsafe { keel_str_byte_len(needle) }\n" +
-        "  if m == 0 { return true }\n" +
-        "  if m > n { return false }\n" +
-        "  let mut start = 0\n" +
-        "  while start + m <= n {\n" +
-        "    if __keel_str_matches(s, n, needle, m, start) { return true }\n" +
-        "    start += 1\n" +
-        "  }\n" +
-        "  return false\n" +
-        "}\n" +
-        "pub fn __keel_str_starts_with(s: String, prefix: String) -> bool {\n" +
-        "  let n = unsafe { keel_str_byte_len(s) }\n" +
-        "  let m = unsafe { keel_str_byte_len(prefix) }\n" +
-        "  if m > n { return false }\n" +
-        "  return __keel_str_matches(s, n, prefix, m, 0)\n" +
-        "}\n" +
-        "pub fn __keel_str_ends_with(s: String, suffix: String) -> bool {\n" +
-        "  let n = unsafe { keel_str_byte_len(s) }\n" +
-        "  let m = unsafe { keel_str_byte_len(suffix) }\n" +
-        "  if m > n { return false }\n" +
-        "  return __keel_str_matches(s, n, suffix, m, n - m)\n" +
-        "}\n"
-    let start: i64 = recipe_module(st, source, "<built-in String methods>", "std.string")
-    collect_signatures(st, start, ivec_new())
-}
-
 fn parse_builtin_method(st: CompilerState, pos: i64, receiver_ty: i64, receiver: String, name: String, explicit: i64) -> String {
     if explicit != 0 { return "" }
     let kind: i64 = aggregate_kind(st, receiver_ty)
@@ -2518,15 +1880,6 @@ fn parse_builtin_method(st: CompilerState, pos: i64, receiver_ty: i64, receiver:
     if receiver_ty == 1 { return parse_string_method(st, pos, receiver, name) }
     if kind == 18 || kind == 20 { return parse_slice_method(st, pos, receiver_ty, receiver, name) }
     return ""
-}
-
-fn parse_no_argument_method(st: CompilerState, pos: i64, name: String) -> bool {
-    if peek_kind(st) == 41 {
-        advance(st)
-        return true
-    }
-    report_error_at(st, pos, "E0202", "`" + name + "` does not take arguments")
-    return false
 }
 
 fn parse_option_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
@@ -2698,56 +2051,12 @@ fn parse_string_method(st: CompilerState, pos: i64, receiver: String, name: Stri
     return "(call " + helper + args + ")"
 }
 
-fn parse_slice_method(st: CompilerState, pos: i64, ty: i64, receiver: String, name: String) -> String {
-    if str_eq(name, "len") {
-        if !parse_no_argument_method(st, pos, name) {
-            set_last_ty(st, -1)
-            return "(int 0)"
-        }
-        set_last_ty(st, 0)
-        if aggregate_kind(st, ty) == 20 {
-            return "(int " + i64_text(type_component(st, ty, 1)) + ")"
-        }
-        return slice_expression(st, ty, "SLICE_LEN", " " + receiver)
-    }
-    if str_eq(name, "is_empty") {
-        if !parse_no_argument_method(st, pos, name) {
-            set_last_ty(st, -1)
-            return "(bool 0)"
-        }
-        set_last_ty(st, 2)
-        let mut length: String = "(int " + i64_text(type_component(st, ty, 1)) + ")"
-        if aggregate_kind(st, ty) != 20 { length = slice_expression(st, ty, "SLICE_LEN", " " + receiver) }
-        return "(bin == " + length + " (int 0))"
-    }
-    return ""
-}
-
 fn parse_method_call(st: CompilerState, receiver_ty: i64, receiver: String, instance: bool) -> String {
     return parse_method_call_with_type_parameter(st, receiver_ty, receiver, instance, -1, false)
 }
 
 fn parse_static_method_call(st: CompilerState, receiver_ty: i64, type_parameter: i64) -> String {
     return parse_method_call_with_type_parameter(st, receiver_ty, "", false, type_parameter, false)
-}
-
-// Only the scalar survives lowering. Package and source coordinates are
-// independent of the absolute checkout path.
-fn cold_error_site(st: CompilerState, pos: i64) -> String {
-    let file = path_basename(svec_get(st.tok_files, pos))
-    let key = package_name(st, pos) + ":" + file + ":" + i64_text(token_line(st, pos)) +
-        ":" + i64_text(ivec_get(st.tok_cols, pos))
-    let hash = sym_index_hash(key) & 4294967295
-    return " (scalar u32 " + i64_text(if hash == 0 { 1 } else { hash }) + ")"
-}
-
-fn cold_error_site_method(st: CompilerState, owner: i64, name: String) -> i64 {
-    if !declaration_in_package(st, owner, "std.err", "AnyError") { return -1 }
-    if str_eq(name, "coded") || str_eq(name, "msg") || str_eq(name, "context") ||
-        str_eq(name, "context_coded") || str_eq(name, "from_report") || str_eq(name, "aggregate") {
-        return lookup_fn(st, method_name(st, owner, "__" + name + "_at"))
-    }
-    return -1
 }
 
 fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, receiver: String,
@@ -3076,140 +2385,6 @@ fn parse_dyn_call(st: CompilerState, pos: i64, dyn_ty: i64, receiver: String, na
     return call
 }
 
-fn container_method(st: CompilerState, pos: i64, receiver: String, owner: i64, name: String) -> i64 {
-    let bound: i64 = method_trait_bound(st, receiver, owner, name)
-    if bound >= 0 { return lookup_trait_method_function(st, pos, owner, name, bound) }
-    let target: String = method_name(st, owner, name)
-    let id: i64 = lookup_fn(st, target)
-    if id >= 0 { return id }
-    if aggregate_arguments(st, owner) != 0 {
-        let template: i64 = lookup_function_template(st, impl_template_name(aggregate_base_name(st, owner), name))
-        let parameters: i64 = ivec_get(template, 1)
-        if template != 0 && ivec_len(parameters) == ivec_get(template, 5) {
-            let args: i64 = empty_type_arguments(parameters)
-            let impl_type: i64 = ivec_get(template, 4)
-            infer_signature_type(st, impl_type, parameters, args, owner)
-            if resolve_signature_type(st, impl_type, parameters, args) == owner {
-                return specialize_function(st, pos, target, template, args, owner)
-            }
-        }
-    }
-    return lookup_trait_method_function(st, pos, owner, name, -1)
-}
-
-fn validate_container_method(st: CompilerState, pos: i64, id: i64, name: String, owner: i64, arity: i64) -> bool {
-    if id < 0 || !has_receiver(st, id) || ivec_len(fn_param_types(st, id)) != arity {
-        report_error_at(st, pos, "E0202", type_name(st, owner) + " requires `" + name + "` with " +
-            i64_text(arity - 1) + " argument(s) and a self receiver")
-        return false
-    }
-    let flags: i64 = ivec_get(st.fn_flags, id)
-    check_named_type_access(st, pos, owner)
-    check_decl_access(st, pos, ivec_get(st.fn_positions, id), flags, "method", "call")
-    check_call_effects(st, pos, name, declared_effect_mask(flags))
-    warn_deprecated_call(st, pos, id, name)
-    return true
-}
-
-fn container_mut_receiver(st: CompilerState, id: i64) -> bool {
-    return ivec_get(ivec_get(st.fn_param_mut, id), 0) != 0
-}
-
-fn open_receiver_loan(st: CompilerState, projection: i64, pos: i64) -> i64 {
-    let previous = read_state_cell(st.receiver_loans)
-    if projection == 0 { return previous }
-    let mut loan = previous
-    while loan != 0 {
-        verify_receiver_projections(st, ivec_get(loan, 1), projection, pos)
-        loan = ivec_get(loan, 0)
-    }
-    let live = ivec_new()
-    let _parent = ivec_push(live, previous)
-    let _place = ivec_push(live, projection)
-    write_state_cell(st.receiver_loans, live)
-    return previous
-}
-
-fn receiver_starts_with_binding(value: String) -> bool {
-    return str_starts_with(value, "(var ") || str_starts_with(value, "(field ");
-}
-
-// A `mut self` value method writes through the receiver address. Only a
-// mutable binding or a mutable field place may be passed that way; writable
-// heap storage and raw-pointer places are already mutable by construction.
-fn receiver_place_mutable(st: CompilerState, value: String) -> bool {
-    if str_starts_with(value, "(field ") {
-        return receiver_place_mutable(st, field_base_fragment(value))
-    }
-    if !str_starts_with(value, "(var ") {
-        return true
-    }
-    let name: String = receiver_binding_name(value)
-    let mut i: i64 = var_count(st)
-    while i > 0 {
-        i -= 1
-        if str_eq(name, var_kir_name(st, i)) {
-            return var_mutable(st, i)
-        }
-    }
-    return false
-}
-
-fn field_base_fragment(value: String) -> String {
-    let mut i: i64 = 7
-    let mut depth: i64 = 0
-    while i < str_len(value) {
-        let byte: i64 = str_at(value, i)
-        if byte == 40 {
-            depth += 1
-        } else if byte == 41 {
-            depth -= 1
-        } else if byte == 32 && depth == 0 {
-            return str_slice(value, 7, i)
-        }
-        i += 1
-    }
-    return ""
-}
-
-fn receiver_binding_name(value: String) -> String {
-    let mut end: i64 = 5
-    while end < str_len(value) && str_at(value, end) != 41 {
-        end += 1
-    }
-    return str_slice(value, 5, end)
-}
-
-fn check_mut_self_receiver(st: CompilerState, pos: i64, name: String, value: String, receiver: i64) {
-    let binding = operand_binding(st, value, true)
-    let qualifier = managed_ref_kind(st, receiver)
-    let root = if binding < 0 { HIR_REF_NONE } else { managed_ref_kind(st, var_type(st, binding)) }
-    if binding >= 0 && modal_binding_downgraded(st, binding) && modal_contains_writable(st, var_type(st, binding)) {
-        report_error_at(st, pos, "E0903", "cannot call a mut self method through a downgraded binding")
-        return
-    }
-    if qualifier == HIR_REF_TEMP_RO || root == HIR_REF_TEMP_RO {
-        report_error_at(st, pos, "E0903", "cannot call a mut self method through a downgraded reference")
-        return
-    }
-    if qualifier == HIR_REF_FROZEN || root == HIR_REF_FROZEN ||
-        ((qualifier == HIR_REF_ANY || root == HIR_REF_ANY) && modal_package(st, pos)) {
-        report_error_at(st, pos, "E0902", "cannot call a mut self method through a read-only reference")
-        return
-    }
-    if qualifier == HIR_REF_MUT || root == HIR_REF_MUT || !receiver_starts_with_binding(value) { return }
-    if !receiver_place_mutable(st, value) {
-        report_error_at(st, pos, "E0203", "`mut self` method `" + name +
-            "` requires a mutable receiver; declare the binding with `let mut` or use a mutable field place")
-    }
-}
-
-fn container_call(st: CompilerState, id: i64, receiver: String, args: String) -> String {
-    let mut name: String = svec_get(st.fn_names, id)
-    if container_mut_receiver(st, id) { name = name + ".$place" }
-    return "(call " + name + " " + receiver + args + ")"
-}
-
 fn parse_container_operand(st: CompilerState, id: i64, index: i64, site: String) -> String {
     let pos: i64 = cur_pos(st)
     let mut expected: i64 = -1
@@ -3287,10 +2462,6 @@ fn parse_effect_arguments(st: CompilerState, pos: i64, name: String, params: i64
     return emit_arguments(st, operands)
 }
 
-fn receiver_moves(moves: i64, name: String) -> bool {
-    return ivec_get(moves, 0) != 0 || str_eq(name, "destroy")
-}
-
 fn collect_arguments(st: CompilerState, name: String, params: i64, moves: i64, operands: i64, defer_numbers: bool) -> i64 {
     return collect_effect_arguments(st, name, params, moves, operands, defer_numbers, -1, false)
 }
@@ -3322,82 +2493,6 @@ fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expecte
     ivec_set(ivec_get(operands, 3), index, place)
 }
 
-fn has_mutable_arguments(operands: i64) -> bool {
-    let borrows = ivec_get(operands, 3)
-    let mut i = 0
-    while i < ivec_len(borrows) {
-        if ivec_get(borrows, i) != 0 { return true }
-        i += 1
-    }
-    return false
-}
-
-fn finish_mutable_call(st: CompilerState, pos: i64, id: i64, target: String, args: String, operands: i64) -> String {
-    check_arena_collection(st, pos, get_last_ty(st))
-    let call = "(call " + target + args + ")"
-    let record = read_state_cell(st.analysis_site_index) != 0 && id >= 0
-    if !has_mutable_arguments(operands) || id < 0 {
-        if record { record_analysis_site(st, ANALYSIS_CALL, pos, cur_pos(st) - 1, id, 0, call) }
-        return call
-    }
-    let flags = ivec_get(st.fn_flags, id)
-    let values = ivec_get(operands, 0)
-    let types = fn_param_types(st, id)
-    let borrowed = ivec_get(operands, 3)
-    let mut index = 0
-    let start_errors = error_count(st)
-    while index < ivec_len(borrowed) {
-        if ivec_get(borrowed, index) != 0 {
-            if is_extern_c(flags) || ivec_get(st.fn_positions, id) < 0 ||
-                !mutable_value_parameter(st, id, index) {
-                report_error_at(st, pos, "E0203", "`mut` argument requires a direct mutable Keel parameter")
-            } else if ivec_get(ivec_get(operands, 2), index) != ivec_get(types, index) {
-                report_error_at(st, pos, "E0902", "a mutable borrow requires the exact parameter type")
-            }
-        }
-        index += 1
-    }
-    if error_count(st) != start_errors || svec_len(values) != ivec_len(types) { return call }
-    let mut init = ""
-    let mut argument_values = ""
-    let mut output_slots = ""
-    let mut writeback = ""
-    index = 0
-    while index < ivec_len(types) {
-        let value = svec_get(values, index)
-        let kir = ty_to_kir(st, ivec_get(types, index))
-        let slot = new_temporary(st)
-        let is_receiver_place = index == 0 && source_has_extension(target, ".$place")
-        if is_receiver_place {
-            argument_values = argument_values + " " + value
-        } else {
-            init = init + " (let " + slot + " " + kir + " " + value + ")"
-            argument_values = argument_values + " (var " + slot + ")"
-        }
-        if mutable_value_parameter(st, id, index) {
-            let out = new_temporary(st)
-            init = init + " (let " + out + " i64 " +
-                stack_slot(st, pos, mutable_parameter_output(index), "(var " + slot + ")") + ")"
-            output_slots = output_slots + " (var " + out + ")"
-            if ivec_get(borrowed, index) != 0 {
-                writeback = writeback + " (set " + value + " (PTR_LOAD " + kir + " (var " + out + ") (int 0)))"
-            }
-        }
-        index += 1
-    }
-    let result = fn_ret(st, id)
-    let kir = ty_to_kir(st, result)
-    let invoke = "(call " + kir_function_name(st, svec_get(st.fn_names, id)) + ".$mut" +
-        argument_values + output_slots + ")"
-    if record { record_analysis_site(st, ANALYSIS_CALL, pos, cur_pos(st) - 1, id, 0, invoke) }
-    let returned = new_temporary(st)
-    if result == TY_VOID {
-        return "(with_expr void none (block" + init + " (expr " + invoke + ")" + writeback + "))"
-    }
-    return "(with_expr " + kir + " none (block" + init + " (let " + returned + " " + kir +
-        " " + invoke + ")" + writeback + " (tail (var " + returned + "))))"
-}
-
 fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_numbers: bool,
                         index: i64, effect_param: i64) {
     let required = if index == effect_param { call_effect_requirements(st) } else { 0 }
@@ -3424,43 +2519,6 @@ fn capture_call_operand(st: CompilerState, operands: i64, expected: i64, defer_n
             report_error_at(st, pos, "E0914", "callback argument violates the enclosing function's effects")
         }
     }
-}
-
-fn begin_sensitive_expression(st: CompilerState) -> i64 {
-    let enclosing = read_state_cell(st.expression_sensitivity)
-    write_state_cell(st.expression_sensitivity, 1)
-    write_state_cell(st.sensitive_tuple, 0)
-    return enclosing
-}
-
-fn end_sensitive_expression(st: CompilerState, enclosing: i64) -> bool {
-    let sensitive = read_state_cell(st.expression_sensitivity) == 2
-    write_state_cell(st.expression_sensitivity, enclosing)
-    return sensitive
-}
-
-// A tuple's elements describe the value only when it spans the entire
-// expression. Calls and other enclosing expressions keep the aggregate taint.
-fn remember_sensitive_tuple(st: CompilerState, start: i64, elements: i64) {
-    if elements == 0 || read_state_cell(st.expression_sensitivity) == 0 { return }
-    let span = ivec_new()
-    let _start = ivec_push(span, start)
-    let _end = ivec_push(span, cur_pos(st))
-    let _elements = ivec_push(span, elements)
-    write_state_cell(st.sensitive_tuple, span)
-}
-
-fn sensitive_tuple_at(st: CompilerState, start: i64) -> i64 {
-    let span = read_state_cell(st.sensitive_tuple)
-    if span == 0 || ivec_get(span, 0) != start || ivec_get(span, 1) != cur_pos(st) { return 0 }
-    return ivec_get(span, 2)
-}
-
-fn end_sensitive_value(st: CompilerState, enclosing: i64, start: i64) -> i64 {
-    let sensitive = end_sensitive_expression(st, enclosing)
-    if !sensitive { return 0 }
-    let elements = sensitive_tuple_at(st, start)
-    return if elements == 0 { -1 } else { elements }
 }
 
 fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves: i64,
@@ -3505,261 +2563,6 @@ fn collect_effect_arguments(st: CompilerState, name: String, params: i64, moves:
     let _close: bool = expect_kind(st, 41, "`)` after arguments")
     if cold_field { add_operand(operands, if opaque { "(bool 1)" } else { "(bool 0)" }, "", TY_BOOL) }
     return argc
-}
-
-fn check_call_arity(st: CompilerState, pos: i64, name: String, arity: i64, argc: i64) {
-    if argc != arity {
-        report_error_at(st, pos, "E0202", "`" + name + "` expects " + i64_text(arity) + " argument(s), got " + i64_text(argc))
-    }
-}
-
-fn emit_arguments(st: CompilerState, operands: i64) -> String {
-    emit_operand_preludes(st, operands, -1)
-    let exprs: i64 = ivec_get(operands, 0)
-    let b: i64 = buf_new()
-    let mut i: i64 = 0
-    while i < svec_len(exprs) {
-        buf_push_str(b, " " + svec_get(exprs, i))
-        i += 1
-    }
-    return buf_as_str(b)
-}
-
-fn cold_error_display(st: CompilerState, pos: i64, trait_ty: i64, source: i64, name: String,
-                      binding: String) -> String {
-    let mut id = lookup_fn(st, method_name(st, source, name))
-    if id < 0 && trait_ty >= 0 {
-        id = lookup_trait_method_function(st, pos, source, name, trait_ty)
-    }
-    let flags = ivec_get(st.fn_flags, id)
-    let params = fn_param_types(st, id)
-    if id < 0 || !has_receiver(st, id) || !has_decl_flag(flags, 16) ||
-        ivec_len(params) != 1 || ivec_get(params, 0) != source || fn_ret(st, id) != TY_STRING ||
-        receiver_moves(ivec_get(st.fn_moves, id), name) || container_mut_receiver(st, id) {
-        return ""
-    }
-    check_call_effects(st, pos, name, declared_effect_mask(flags))
-    check_err_boundary_callee(st, pos, name, id)
-    return "(call " + svec_get(st.fn_names, id) + " " + binding + ")"
-}
-
-fn cold_error_default_message(st: CompilerState, source: i64, binding: String, fallback: String) -> String {
-    if aggregate_kind(st, source) != AGG_ENUM { return fallback }
-    let entry = aggregate_entry(st, source)
-    let redacted = "(str \"[REDACTED]\")"
-    if sensitive_annotation(st, ivec_get(entry, 0) - 1) { return redacted }
-    let names = member_names(st, source)
-    let variants = ivec_get(entry, 12)
-    let out = buf_new()
-    buf_push_str(out, "(match_expr str " + binding)
-    let mut i = 0
-    while i < svec_len(names) {
-        let message = if sensitive_annotation(st, ivec_get(ivec_get(variants, i), 0)) { redacted }
-            else { "(str " + kir_quote(svec_get(names, i)) + ")" }
-        buf_push_str(out, " (arm variant:" + aggregate_name(st, source) + ":" + i64_text(i) +
-            " " + message + ")")
-        i += 1
-    }
-    buf_push_str(out, " (default " + fallback + "))")
-    return buf_as_str(out)
-}
-
-fn cold_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, binding: String) -> String {
-    if !declaration_in_package(st, target, "std.err", "AnyError") { return "" }
-    let kind = aggregate_kind(st, source)
-    if kind < AGG_STRUCT || kind > AGG_ENUM { return "" }
-    if declaration_in_package(st, source, "std.err", "ErrReport") {
-        let id = cold_error_site_method(st, target, "from_report")
-        if id < 0 { return "" }
-        check_call_effects(st, pos, "from_report", declared_effect_mask(ivec_get(st.fn_flags, id)))
-        return "(call " + svec_get(st.fn_names, id) + " " + binding + cold_error_site(st, pos) + ")"
-    }
-    let id = cold_error_site_method(st, target, "coded")
-    if id < 0 { return "" }
-    check_call_effects(st, pos, "coded", declared_effect_mask(ivec_get(st.fn_flags, id)))
-    let fallback = "(str " + kir_quote(aggregate_base_name(st, source)) + ")"
-    let trait_ty = trait_in_package(st, "ErrorDisplay", token_package(st, ivec_get(aggregate_entry(st, target), 0)))
-    let code = cold_error_display(st, pos, trait_ty, source, "error_code", binding)
-    let message = cold_error_display(st, pos, trait_ty, source, "error_message", binding)
-    return "(call " + svec_get(st.fn_names, id) + " " + (if code == "" { fallback } else { code }) +
-        " " + (if message == "" { cold_error_default_message(st, source, binding, fallback) } else { message }) +
-        cold_error_site(st, pos) + ")"
-}
-
-fn try_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, binding: String) -> String {
-    let kind: i64 = aggregate_kind(st, target)
-    if kind < 1 || kind > 3 { return "" }
-    let from: String = method_name(st, target, "from")
-    let id: i64 = lookup_fn(st, from)
-    let params: i64 = fn_param_types(st, id)
-    let flags: i64 = ivec_get(st.fn_flags, id)
-    if id >= 0 && !has_receiver(st, id) && has_decl_flag(flags, 16) && fn_ret(st, id) == target &&
-        ivec_len(params) == 1 && ivec_get(params, 0) == source {
-        check_call_effects(st, pos, "from", declared_effect_mask(flags))
-        return "(call " + from + " " + binding + ")"
-    }
-    let cold = cold_error_conversion(st, pos, target, source, binding)
-    if cold != "" { return cold }
-    if kind != 3 { return "" }
-    let variants: i64 = member_types(st, target)
-    let mut selected: i64 = -1
-    let mut i: i64 = 0
-    while i < ivec_len(variants) {
-        let types: i64 = ivec_get(variants, i)
-        if ivec_len(types) == 1 && ivec_get(types, 0) == source {
-            if selected >= 0 {
-                report_error_at(st, pos, "E0202", "ambiguous `try` conversion to `" + aggregate_name(st, target) + "`")
-                return ""
-            }
-            selected = i
-        }
-        i += 1
-    }
-    if selected < 0 { return "" }
-    let variant: String = svec_get(member_names(st, target), selected)
-    return "(enum " + aggregate_name(st, target) + " " + variant + " " + i64_text(selected) + " " + binding + ")"
-}
-
-fn map_result_error(st: CompilerState, ty: i64, target: i64, operand: String,
-                    err_name: String, conversion: String, prelude: String) -> String {
-    let ok = type_component(st, ty, 0)
-    let err = type_component(st, ty, 1)
-    let converted = result_type(st, cur_pos(st), ok, target)
-    let shape = ty_to_kir(st, converted)
-    let ok_name = if ok == TY_VOID { "_" } else { new_temporary(st) }
-    let ok_value = if ok == TY_VOID { "(void)" } else { "(var " + ok_name + ")" }
-    let error = kir_branch(prelude, "(wrap err " + shape + " " + conversion + ")")
-    set_last_ty(st, converted)
-    return "(match_expr " + shape + " " + operand +
-        " (arm ok:" + ok_name + ":" + ty_to_kir(st, ok) + " (wrap ok " + shape + " " + ok_value + "))" +
-        " (arm err:" + err_name + ":" + ty_to_kir(st, err) + " " + error + "))"
-}
-
-fn convert_try_result(st: CompilerState, pos: i64, ty: i64, target: i64, operand: String) -> String {
-    let err = type_component(st, ty, 1)
-    let err_name = new_temporary(st)
-    let conversion = try_error_conversion(st, pos, target, err, "(var " + err_name + ")")
-    if conversion == "" {
-        let _ok = require_type(st, pos, target, err, "`try` propagation")
-        set_last_ty(st, ty)
-        return operand
-    }
-    return map_result_error(st, ty, target, operand, err_name, conversion, "")
-}
-
-fn record_bare_anyerror_erasure(st: CompilerState, pos: i64, source: i64) {
-    if read_state_cell(st.emit_lints) == 0 ||
-        (ivec_get(st.tok_kinds, pos) != BYTE_QUESTION && !str_eq(token_text(st, pos), "try")) ||
-        read_state_cell(st.closure_captures) != 0 { return }
-    let id = read_state_cell(st.current_fn_id)
-    if id < 0 || !has_decl_flag(ivec_get(st.fn_flags, id), 16) { return }
-    let declaration = ivec_get(st.fn_positions, id)
-    let origin = ivec_get(aggregate_entry(st, source), 0)
-    if declaration < 0 || origin < 0 ||
-        same_package(st, token_package(st, declaration), token_package(st, origin)) { return }
-    let _site = ivec_push(st.bare_anyerror_sites, pos)
-}
-
-fn lower_try_result(st: CompilerState, pos: i64, operand_pos: i64, operand: String, label: String) -> String {
-    let activation = read_state_cell(st.island_return)
-    if activation != 0 && read_state_cell(st.return_ty) != -2 &&
-        !has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
-        return lower_activation_try(st, activation, pos, operand_pos, operand, true)
-    }
-    let ty: i64 = get_last_ty(st)
-    let ret: i64 = read_state_cell(st.return_ty)
-    let mut result: String = "(try " + operand + ")"
-    if aggregate_kind(st, ty) != 5 || aggregate_kind(st, ret) != 5 {
-        report_error_at(st, pos, "E0205", label + " requires a Result operand and a Result return type")
-        set_last_ty(st, -1)
-    } else {
-        let target: i64 = type_component(st, ret, 1)
-        let err: i64 = type_component(st, ty, 1)
-        let direct = !can_widen_error(st, target, err) && declaration_in_package(st, target, "std.err", "AnyError")
-        let error_name = if direct { new_temporary(st) } else { "" }
-        let conversion = if !direct { "" } else {
-            cold_error_conversion(st, pos, target, err, "(var " + error_name + ")")
-        }
-        if conversion != "" {
-            record_bare_anyerror_erasure(st, pos, err)
-            // Return from the failure arm directly, keeping the success value
-            // in its original layout and materializing the packet before cleanup.
-            let cold = new_temporary(st)
-            result = "(catch " + operand + " " + error_name + " " + ty_to_kir(st, err) +
-                " (block (let " + cold + " " +
-                ty_to_kir(st, target) + " " + conversion + ")" + errdefer_statements(st, 0, "(bool 1)") +
-                " (ret (wrap err " + ty_to_kir(st, ret) + " (var " + cold + ")))))"
-        } else {
-            let input = if can_widen_error(st, target, err) { operand } else {
-                convert_try_result(st, pos, ty, target, operand)
-            }
-            let input_ty = get_last_ty(st)
-            result = "(try " + cleanup_exit_value(st, 0, input_ty,
-                preserve_returning_cold_error(st, input_ty, input)) + ")"
-        }
-        set_last_ty(st, type_component(st, ty, 0))
-        flow_value_use(st, operand_pos, operand, ty, 9)
-        let success: i64 = flow_split(st, "")
-        flow_run_defers_for(st, 0, HIR_EXIT_ERROR)
-        flow_exit_bindings(st, 0, pos)
-        flow_select(st, success)
-    }
-    return result
-}
-
-fn option_payload_type(st: CompilerState, ty: i64) -> i64 {
-    if ty == 5 { return 0 }
-    if aggregate_kind(st, ty) == 4 { return type_component(st, ty, 0) }
-    return -1
-}
-
-fn option_pattern(st: CompilerState, binding: String, payload: i64) -> String {
-    return "some:" + binding + ":" + ty_to_kir(st, payload)
-}
-
-fn lower_try_option(st: CompilerState, pos: i64, operand: String) -> String {
-    let activation = read_state_cell(st.island_return)
-    if activation != 0 && read_state_cell(st.return_ty) != -2 &&
-        !has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_BOUNDARY_FLAG) {
-        return lower_activation_try(st, activation, pos, pos, operand, false)
-    }
-    let ty: i64 = get_last_ty(st)
-    let ret: i64 = read_state_cell(st.return_ty)
-    if ret != 5 && aggregate_kind(st, ret) != 4 {
-        report_error_at(st, pos, "E0205", "Option propagation requires the enclosing function to return an Option")
-        set_last_ty(st, -1)
-        return operand
-    }
-    let payload: i64 = option_payload_type(st, ty)
-    let subject: String = temporary_value(st, ty, operand)
-    let present: String = "(match_expr bool " + subject + " (arm " + option_pattern(st, "_", payload) +
-        " (bool 1)) (default (bool 0)))"
-    let failure: i64 = flow_split(st, present)
-    let success: i64 = flow_current(st)
-    flow_select(st, failure)
-    emit_control(st, "IF (un ! " + present + ")", " (if (un ! " + present + ") (block")
-    flow_run_defers_for(st, 0, HIR_EXIT_NORMAL)
-    flow_exit_bindings(st, 0, pos)
-    emit_stmt(st, "RET", "ret", " (wrap none " + ty_to_kir(st, ret) + ")")
-    emit_control(st, "ENDIF", "))")
-    flow_select(st, success)
-    set_last_ty(st, payload)
-    let name: String = new_temporary(st)
-    let fallback: String = pattern_unreachable_value(st, payload)
-    return "(match_expr " + ty_to_kir(st, payload) + " " + subject + " (arm " +
-        option_pattern(st, name, payload) + " (var " + name + ")) (default " + fallback + "))"
-}
-
-fn lower_try_operator(st: CompilerState, pos: i64, operand: String) -> String {
-    if aggregate_kind(st, get_last_ty(st)) == 5 {
-        return lower_try_result(st, pos, pos, operand, "`?`")
-    }
-    if get_last_ty(st) == 5 || aggregate_kind(st, get_last_ty(st)) == 4 {
-        return lower_try_option(st, pos, operand)
-    }
-    report_error_at(st, pos, "E0205", "`?` requires a Result or Option operand")
-    set_last_ty(st, -1)
-    return operand
 }
 
 fn parse_unary(st: CompilerState) -> String {
@@ -3832,35 +2635,6 @@ fn parse_unary(st: CompilerState) -> String {
     return parse_postfix(st)
 }
 
-fn raw_dereference(st: CompilerState, pos: i64, operand: String, writing: bool) -> String {
-    let pointer: i64 = get_last_ty(st)
-    let element: i64 = type_component(st, pointer, 0)
-    let qualifier = managed_ref_kind(st, pointer)
-    if qualifier != HIR_REF_NONE && element != TY_VOID {
-        if writing && qualifier != HIR_REF_MUT {
-            let code = if qualifier == HIR_REF_TEMP_RO { "E0903" } else { "E0902" }
-            report_error_at(st, pos, code, "cannot write through a read-only reference")
-        }
-        let raw = raw_pointer_type(st, pos, element, qualifier == HIR_REF_MUT)
-        let place = stack_reinterpret(st, pos, "managed_deref", operand, ty_to_kir(st, raw))
-        set_modal_projection(st, pos, element, qualifier, continues_projection(st))
-        return "(un * " + place + ")"
-    }
-    if aggregate_kind(st, pointer) != 21 || element == 3 {
-        report_error_at(st, pos, "E0202", "dereference requires a raw pointer to a sized value")
-        set_last_ty(st, -1)
-        return "(void)"
-    }
-    if read_state_cell(st.unsafe_depth) == 0 {
-        report_error_at(st, pos, "E0223", "raw pointer dereference requires an unsafe block")
-    }
-    if writing && !raw_pointer_mutable(st, pointer) {
-        report_error_at(st, pos, "E0203", "cannot write through a read-only raw pointer")
-    }
-    set_last_ty(st, element)
-    return "(un * " + operand + ")"
-}
-
 fn parse_new(st: CompilerState, pos: i64) -> String {
     check_no_alloc(st, pos, "allocate with `new`")
     let expected: i64 = read_state_cell(st.expected_expr_ty)
@@ -3924,142 +2698,6 @@ fn parse_new(st: CompilerState, pos: i64) -> String {
     return allocation
 }
 
-fn remember_placement(st: CompilerState, value: String, depth: i64) {
-    if depth > 0 {
-        let _value: i64 = svec_push(read_state_cell(st.placed_refs), value)
-        let _depth: i64 = ivec_push(read_state_cell(st.placement_depths), depth)
-    }
-}
-
-fn track_scoped_allocation(st: CompilerState, value: String) -> String {
-    let depth: i64 = read_state_cell(st.ambient_manager_depth)
-    let ty: i64 = get_last_ty(st)
-    if depth == 0 || (!type_contains_string(st, ty) && !type_reaches(st, ty, 6, 0)) {
-        return value
-    }
-    let temporary: String = temporary_value(st, ty, value)
-    remember_placement(st, temporary, depth)
-    return temporary
-}
-
-fn placement_depth(st: CompilerState, ty: i64, value: String) -> i64 {
-    if !type_reaches(st, ty, 3, 0) {
-        return 0
-    }
-    let values: i64 = read_state_cell(st.placed_refs)
-    let depths: i64 = read_state_cell(st.placement_depths)
-    let mut depth: i64 = 0
-    let mut i: i64 = 0
-    while i < svec_len(values) {
-        let origin: i64 = ivec_get(depths, i)
-        if origin > depth && contains_expression(value, svec_get(values, i)) {
-            depth = origin
-        }
-        i += 1
-    }
-    i = 0
-    while i < var_count(st) {
-        let origin: i64 = ivec_get(st.var_managers, i)
-        if origin > depth && contains_expression(value, var_kir_value(st, i)) {
-            depth = origin
-        }
-        i += 1
-    }
-    return depth
-}
-
-fn check_placement_escape(st: CompilerState, pos: i64, origin: i64, destination: i64) {
-    if origin > destination {
-        report_error_at(st, pos, "E0707", "managed reference escapes its local arena manager")
-    }
-}
-
-fn tuple_equality_supported(st: CompilerState, ty: i64) -> bool {
-    let types: i64 = member_types(st, ty)
-    let mut i: i64 = 0
-    while i < ivec_len(types) {
-        let member: i64 = ivec_get(types, i)
-        if aggregate_kind(st, member) == 22 {
-            if !tuple_equality_supported(st, member) { return false }
-        } else if !supports_value_equality(st, member, ivec_new()) {
-            return false
-        }
-        i += 1
-    }
-    return true
-}
-
-// Tuple equality is structural and element-wise. Nested tuples expand here
-// rather than registering a KIR helper so tuple layout stays a pure struct.
-fn tuple_equality_expr(st: CompilerState, ty: i64, left: String, right: String) -> String {
-    let types: i64 = member_types(st, ty)
-    let mut equal: String = "(bool 1)"
-    let mut i: i64 = 0
-    while i < ivec_len(types) {
-        let member: i64 = ivec_get(types, i)
-        let index: String = i64_text(i)
-        let left_field: String = "(field " + left + " _" + index + " " + index + ")"
-        let right_field: String = "(field " + right + " _" + index + " " + index + ")"
-        let mut comparison: String = ""
-        if aggregate_kind(st, member) == 22 {
-            let nested_left: String = temporary_value(st, member, left_field)
-            let nested_right: String = temporary_value(st, member, right_field)
-            comparison = tuple_equality_expr(st, member, nested_left, nested_right)
-        } else {
-            comparison = value_equality_expr(st, member, left_field, right_field)
-        }
-        equal = equality_conjunction(equal, comparison)
-        i += 1
-    }
-    return equal
-}
-
-fn integer_only_operator(kind: i64) -> bool {
-    return kind == 37 || kind == 124 || kind == 94 || kind == 38 || kind == 256 || kind == 257
-}
-
-fn binary_result_type(st: CompilerState, pos: i64, kind: i64, left: i64, right: i64) -> i64 {
-    if left < 0 || right < 0 {
-        return -1
-    }
-    let op: String = token_text(st, pos)
-    if !require_type(st, pos, left, right, "operator `" + op + "`") {
-        return -1
-    }
-    if kind == 11 || kind == 12 {
-        if is_numeric_type(left) || left == 16 || left == 2 || left == 1 {
-            return 2
-        }
-        if structural_equality_type(st, left) || aggregate_kind(st, left) == 9 || aggregate_kind(st, left) == 22 {
-            let supported: bool = if aggregate_kind(st, left) == 22 {
-                tuple_equality_supported(st, left)
-            } else {
-                supports_value_equality(st, left, ivec_new())
-            }
-            if !supported {
-                report_error_at(st, pos, "E0715", "structural equality is unavailable for `" + type_name(st, left) + "`")
-                return -1
-            }
-            return 2
-        }
-    } else if is_ordering(kind) {
-        if is_numeric_type(left) || left == 16 {
-            return 2
-        }
-    } else if kind == 17 || (kind == 43 && left == 1) {
-        if left == 1 {
-            check_no_alloc(st, pos, "concatenate strings with `" + op + "`")
-            return 1
-        }
-    } else if kind == 15 || kind == 16 {
-        if left == 2 { return 2 }
-    } else if is_integer_type(left) || (is_float_type(left) && !integer_only_operator(kind)) {
-        return left
-    }
-    report_error_at(st, pos, "E0202", "operator `" + op + "` does not support " + type_name(st, left) + " operands")
-    return -1
-}
-
 fn parse_binary(st: CompilerState, min_prec: i64) -> String {
     return parse_binary_tail(st, min_prec, parse_unary(st))
 }
@@ -4105,45 +2743,6 @@ fn parse_binary_tail(st: CompilerState, min_prec: i64, initial: String) -> Strin
     return lhs
 }
 
-// Add generated runtime declarations once, reusing existing native bindings.
-fn ensure_string_concat(st: CompilerState, count: i64) {
-    let helper = "FN $syntax.concat." + i64_text(count) + " str"
-    let mut i = 0
-    while i < svec_len(st.closure_functions) {
-        if suspend_contains(svec_get(st.closure_functions, i), helper) { return }
-        i += 1
-    }
-    let runtime = hir_kir_concat_runtime()
-    let mut start = 0
-    i = 0
-    while i < str_len(runtime) {
-        if str_at(runtime, i) == 10 {
-            let line = str_slice(runtime, start, i)
-            let mut name_end = start + 4
-            while str_at(runtime, name_end) != 32 { name_end += 1 }
-            let name = str_slice(runtime, start + 4, name_end)
-            // emit_aggregate_declarations emits these before foreign adapters.
-            let mut declared = name == "keel_str_value_address" || name == "keel_str_value_copy" || name == "keel_copy_bytes"
-            let mut j = 0
-            while j < svec_len(st.fn_names) {
-                if is_extern_c(ivec_get(st.fn_flags, j)) && token_text(st, ivec_get(st.fn_positions, j)) == name {
-                    declared = true
-                }
-                j += 1
-            }
-            j = 0
-            while j < svec_len(st.closure_functions) {
-                if svec_get(st.closure_functions, j) == line { declared = true }
-                j += 1
-            }
-            if !declared { let _line = svec_push(st.closure_functions, line) }
-            start = i + 1
-        }
-        i += 1
-    }
-    let _helper = svec_push(st.closure_functions, hir_kir_concat_helper(count))
-}
-
 // Snapshot every operand before the pre-sized builder is created. In particular,
 // an orelse/try operand may leave the function or loop without owning a builder.
 fn parse_string_chain(st: CompilerState, initial: String) -> String {
@@ -4163,130 +2762,6 @@ fn parse_string_chain(st: CompilerState, initial: String) -> String {
     }
     set_last_ty(st, 1)
     return string_concat_value(st, values)
-}
-
-// Use the same primitive and ambient memory context as `++`. A short chain
-// fits KEEL_STR_INLINE_CAP (23 bytes), so none of its prefixes allocate either.
-// Keep the pre-sized builder for longer chains, after all operands are captured.
-fn string_concat_value(st: CompilerState, values: i64) -> String {
-    let count = svec_len(values)
-    let mut joined = svec_get(values, 0)
-    let mut size = "(SLICE_LEN " + joined + ")"
-    let mut i = 1
-    while i < count {
-        let value = svec_get(values, i)
-        joined = "(bin ++ " + joined + " " + value + ")"
-        size = "(bin + " + size + " (SLICE_LEN " + value + "))"
-        i += 1
-    }
-    if count == 2 { return track_scoped_allocation(st, joined) }
-    ensure_string_concat(st, count)
-    let value = "(ifexpr str (bin <= " + size + " (int 23)) " + joined + " " +
-        hir_kir_string_concat(values, "") + ")"
-    return track_scoped_allocation(st, value)
-}
-
-fn combine_binary(st: CompilerState, pos: i64, kind: i64, lhs: String, left_ty: i64, rhs: String, prelude: String) -> String {
-    let right_ty: i64 = get_last_ty(st)
-    if deferred_numeric(left_ty) && deferred_numeric(right_ty) {
-        let fallback: i64 = numeric_fallback(st, left_ty)
-        if fallback == numeric_fallback(st, right_ty) &&
-            (kind == 43 || kind == 45 || kind == 42 || kind == 47 || (integer_only_operator(kind) && fallback == 0)) {
-            return defer_numeric(st, fallback, kind, pos, left_ty, right_ty)
-        }
-    }
-    let mut right: String = resolve_numeric(st, rhs, left_ty)
-    let right_type: i64 = get_last_ty(st)
-    set_last_ty(st, left_ty)
-    let mut left: String = resolve_numeric(st, lhs, right_type)
-    let mut left_type: i64 = get_last_ty(st)
-    if (kind == 11 || kind == 12) && left_type == 5 && aggregate_kind(st, right_type) == 4 &&
-        str_eq(left, "(wrap none opt:i64)") {
-        left = "(wrap none " + ty_to_kir(st, right_type) + ")"
-        left_type = right_type
-    }
-    if !str_eq(prelude, "") {
-        if kind == 15 || kind == 16 {
-            // `&&` and `||` short-circuit the right operand. Keep any
-            // temporaries needed to evaluate it inside a block on the RHS
-            // edge instead of hoisting them ahead of the logical operator.
-            right = "(with_expr bool none (block " + prelude + " (tail " + right + ")))"
-        } else {
-            left = temporary_value(st, left_type, left)
-            emit_statements(st, prelude)
-        }
-    }
-    let result: i64 = binary_result_type(st, pos, kind, left_type, right_type)
-    set_last_ty(st, result)
-    if result == 2 && (kind == 11 || kind == 12) && aggregate_kind(st, left_type) == 22 {
-        let left_temp: String = temporary_value(st, left_type, left)
-        let right_temp: String = temporary_value(st, left_type, right)
-        let equal: String = tuple_equality_expr(st, left_type, left_temp, right_temp)
-        if kind == 12 {
-            return "(un ! " + equal + ")"
-        }
-        return equal
-    }
-    if result == 2 && (kind == 11 || kind == 12) && (structural_equality_type(st, left_type) || left_type == 1) {
-        let equal: String = value_equality_expr(st, left_type, left, right)
-        if kind == 12 {
-            return "(un ! " + equal + ")"
-        }
-        return equal
-    }
-    let expression: String = "(bin " + token_text(st, pos) + " " + left + " " + right + ")"
-    if kind == 17 {
-        return track_scoped_allocation(st, expression)
-    }
-    return expression
-}
-
-// Only delimiters and keywords decide whether this catch is in an outer
-// control-flow head. A parenthesized expression starts a fresh binding context.
-fn catch_in_control_head(st: CompilerState, pos: i64) -> bool {
-    let mut i = pos - 1
-    let mut depth = 0
-    let mut completed_matches = 0
-    let mut arm_body = false
-    while i >= 0 {
-        let kind = ivec_get(st.tok_kinds, i)
-        if depth == 1 && kind == 21 { arm_body = true }
-        if depth == 0 {
-            if kind == 59 || kind == 21 { return false }
-            if kind == 125 {
-                let next = ivec_get(st.tok_kinds, i + 1)
-                if token_line(st, i) != token_line(st, i + 1) ||
-                    (i + 1 < pos && binary_precedence(next) == 0 && next != 46 &&
-                     next != TOK_QUESTION_DOT && next != 40 && next != 91 && token_text(st, i + 1) != "as") {
-                    return false
-                }
-            }
-            if kind == 1 {
-                let word = token_text(st, i)
-                // An arm list already passed by the scan belongs to a
-                // completed match/select operand, not an active outer head.
-                if (word == "match" || word == "select") && completed_matches > 0 {
-                    completed_matches -= 1
-                    i -= 1
-                    continue
-                }
-                if word == "if" || word == "while" || word == "for" || word == "match" { return true }
-                if word == "return" || (word == "let" && token_text(st, i - 1) != "if" &&
-                    token_text(st, i - 1) != "while") { return false }
-            }
-        }
-        if kind == 41 || kind == 93 || kind == 125 {
-            if depth == 0 { arm_body = false }
-            depth += 1
-        }
-        if kind == 40 || kind == 91 || kind == 123 {
-            if depth == 0 { return false }
-            depth -= 1
-            if depth == 0 && kind == 123 && arm_body { completed_matches += 1 }
-        }
-        i -= 1
-    }
-    return false
 }
 
 fn parse_recovery(st: CompilerState, pos: i64, op: i64, lhs: String, ty: i64, min_prec: i64) -> String {
@@ -4402,25 +2877,6 @@ fn parse_if(st: CompilerState, mode: i64) -> String {
     return ""
 }
 
-fn skip_binding_pattern(st: CompilerState) -> bool {
-    let mut depth: i64 = 0
-    let start: i64 = cur_pos(st)
-    while peek_kind(st) != 0 {
-        let kind: i64 = peek_kind(st)
-        if depth == 0 {
-            if kind == 61 { return true }
-            if kind == 125 || kind == 59 || (cur_pos(st) > start && token_line(st, cur_pos(st)) != token_line(st, cur_pos(st) - 1)) {
-                break
-            }
-        }
-        if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
-        if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
-        advance(st)
-    }
-    report_error_at(st, cur_pos(st), "E0101", "expected `=` after the binding pattern")
-    return false
-}
-
 fn parse_if_let(st: CompilerState, mode: i64) -> String {
     let pattern_pos: i64 = cur_pos(st)
     if !skip_binding_pattern(st) { return "" }
@@ -4468,101 +2924,6 @@ fn pattern_let_else(st: CompilerState, pos: i64, condition: String) {
     emit_control(st, "ENDIF", "))")
     flow_select(st, success)
     set_block_exit(st, false)
-}
-
-// Check actual reachability: an inner-loop break falls through, whereas an
-// outer-loop jump or an infinite loop cannot reach the end of this block.
-fn flow_reaches_binding_end(st: CompilerState, entry: i64, end: i64) -> bool {
-    if end < 0 { return false }
-    let graph = read_state_cell(st.move_flow)
-    if graph == 0 { return !block_exits(st) }
-    let nodes = ivec_get(graph, 0)
-    let edges = ivec_get(graph, 1)
-    let seen = ivec_new()
-    let queue = ivec_new()
-    let mut i = 0
-    while i < ivec_len(nodes) { let _seen = ivec_push(seen, 0); i += 1 }
-    if entry < 0 { return false }
-    let _entry = ivec_push(queue, entry)
-    ivec_set(seen, entry, 1)
-    i = 0
-    while i < ivec_len(queue) {
-        let id = ivec_get(queue, i)
-        if id == end { return true }
-        let mut edge = ivec_get(ivec_get(nodes, id), 3)
-        while edge > 0 {
-            let next = ivec_get(edges, edge - 1)
-            if ivec_get(seen, next) == 0 {
-                ivec_set(seen, next, 1)
-                let _next = ivec_push(queue, next)
-            }
-            edge = ivec_get(edges, edge)
-        }
-        i += 1
-    }
-    return false
-}
-
-fn begin_if_pattern(st: CompilerState, bindings: i64, selector: String, pos: i64,
-                    source: String, ty: i64) -> String {
-    let base = var_count(st)
-    let previous = begin_capture(st)
-    let moved: bool = register_pattern_bindings(st, bindings)
-    if moved { flow_value_use(st, pos, source, ty, 2) }
-    activate_pattern_bindings(st, bindings, base, false)
-    emit_pattern_bindings(st, bindings, selector)
-    return end_capture(st, previous)
-}
-
-fn destructuring_start(st: CompilerState) -> bool {
-    let next: i64 = peek_kind_at(st, 1)
-    return peek_kind(st) == 91 || peek_kind(st) == 46 || peek_kind(st) == 40 || next == 123 ||
-        next == 40 || next == 124 || next == 46 || at_kw(st, "move") ||
-        peek_kind(st) == 2 || peek_kind(st) == 3 || peek_kind(st) == 5 || peek_kind(st) == 45 ||
-        at_kw(st, "true") || at_kw(st, "false") || at_kw(st, "None")
-}
-
-// `let (a, b, c) = tuple` is a tuple projection, not a match on a sum type.
-// Lowering it here keeps the pattern engine focused on refutable matching and
-// gives every element its own field projection over a shared temporary.
-fn tuple_binding_start(st: CompilerState) -> bool {
-    if peek_kind(st) != 40 { return false }
-    let mut offset: i64 = 1
-    let mut count: i64 = 0
-    while true {
-        if peek_kind_at(st, offset) == 1 && str_eq(token_text(st, cur_pos(st) + offset), "mut") {
-            offset += 1
-        }
-        if peek_kind_at(st, offset) != 1 { return false }
-        offset += 1
-        count += 1
-        if peek_kind_at(st, offset) == 44 {
-            offset += 1
-            continue
-        }
-        break
-    }
-    if count < 2 { return false }
-    return peek_kind_at(st, offset) == 41 && peek_kind_at(st, offset + 1) == 61
-}
-
-fn tuple_binding_plan(st: CompilerState, ty: i64, names: i64, modes: i64, subject: String,
-                      sensitivity: i64) -> i64 {
-    let bindings: i64 = ivec_new()
-    let mut i: i64 = 0
-    while i < ivec_len(names) {
-        let binding: i64 = ivec_new()
-        let _position: i64 = ivec_push(binding, ivec_get(names, i))
-        let _type: i64 = ivec_push(binding, type_component(st, ty, i))
-        let _mode: i64 = ivec_push(binding, ivec_get(modes, i))
-        let values: i64 = svec_new()
-        let _value: i64 = svec_push(values, "(field " + subject + " _" + i64_text(i) + " " + i64_text(i) + ")")
-        let _values: i64 = ivec_push(binding, values)
-        let _sensitive = ivec_push(binding, if sensitivity > 0 { ivec_get(sensitivity, i) } else { sensitivity })
-        let _binding: i64 = ivec_push(bindings, binding)
-        i += 1
-    }
-    return bindings
 }
 
 fn parse_tuple_destructuring_let(st: CompilerState) {
@@ -4780,58 +3141,6 @@ fn parse_native_for(st: CompilerState, pos: i64, ty: i64, value: String, first: 
     emit_activation_loop_exit(st)
 }
 
-fn native_index_item(st: CompilerState, pos: i64, ty: i64, receiver: String, index: String) -> String {
-    if aggregate_kind(st, ty) == 20 {
-        return fixed_array_index(st, pos, ty, receiver, index)
-    }
-    return slice_expression(st, ty, "SLICE_BYTE", " " + receiver + " " + index)
-}
-
-fn emit_loop_binding(st: CompilerState, pos: i64, ty: i64, value: String) {
-    if str_eq(token_text(st, pos), "_") {
-        check_discard(st, pos, value, ty)
-        emit_stmt(st, "EXPR", "expr", " " + value)
-        return
-    }
-    let name: String = flow_reg_var(st, pos, ty, 0)
-    emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, ty) + " " + value)
-}
-
-fn emit_container_bindings(st: CompilerState, first: i64, second: i64, ty: i64, value: String) {
-    if second < 0 {
-        emit_loop_binding(st, first, ty, value)
-        return
-    }
-    let tuple: bool = aggregate_kind(st, ty) == 22
-    let fields: i64 = member_names(st, ty)
-    if !tuple && (!is_struct_type(st, ty) || svec_len(fields) != 2) {
-        report_error_at(st, first, "E0202", "loop destructuring requires a two-element tuple or two-field struct")
-        return
-    }
-    let item: String = temporary_value(st, ty, value)
-    let mut names: i64 = fields
-    if tuple {
-        names = svec_new()
-        let _first: i64 = svec_push(names, "_0")
-        let _second: i64 = svec_push(names, "_1")
-    } else {
-        check_named_type_access(st, first, ty)
-    }
-    let mut i: i64 = 0
-    while i < 2 {
-        let field: String = svec_get(names, i)
-        let entry: i64 = aggregate_entry(st, ty)
-        if !tuple && !same_package(st, token_package(st, first), token_package(st, ivec_get(entry, 0))) &&
-            !has_decl_flag(ivec_get(ivec_get(entry, 8), i), 16) {
-            report_error_at(st, first, "E0212", "cannot destructure private field `" + field + "`")
-        }
-        let mut binding: i64 = first
-        if i == 1 { binding = second }
-        emit_loop_binding(st, binding, type_component(st, ty, i), pattern_field(item, field, i))
-        i += 1
-    }
-}
-
 fn parse_container_for(st: CompilerState, pos: i64, ty: i64, value: String, first: i64, second: i64) {
     let owner: i64 = pointee_type(st, ty)
     let len: i64 = container_method(st, pos, value, owner, "iter_len")
@@ -4998,72 +3307,6 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, ty) + " " + init)
     emit_cleanup_place(st, binding)
     if using_slot && ty >= 0 { emit_using_cleanup(st, name_pos, binding) }
-}
-
-fn assignment_operator(kind: i64) -> i64 {
-    if kind == 18 { return 43 }
-    if kind == 19 { return 45 }
-    if kind == 258 { return 42 }
-    if kind == 259 { return 47 }
-    if kind == 260 { return 37 }
-    if kind == 261 { return 38 }
-    if kind == 262 { return 124 }
-    if kind == 263 { return 94 }
-    if kind == 264 { return 256 }
-    if kind == 265 { return 257 }
-    return 0
-}
-
-fn after_subscript(st: CompilerState, open: i64) -> i64 {
-    let mut depth: i64 = 1
-    let mut offset: i64 = open + 1
-    while depth > 0 {
-        let kind: i64 = peek_kind_at(st, offset)
-        if kind == 0 { return offset }
-        if kind == 91 { depth += 1 }
-        if kind == 93 { depth -= 1 }
-        offset += 1
-    }
-    return offset
-}
-
-fn assignment_kind(st: CompilerState) -> i64 {
-    let mut offset: i64 = 0
-    while peek_kind_at(st, offset) == 42 { offset += 1 }
-    if peek_kind_at(st, offset) != 1 {
-        return 0
-    }
-    offset += 1
-    while true {
-        if (peek_kind_at(st, offset) == 46 || peek_kind_at(st, offset) == PARAMETER_VALUE_DOT) &&
-            peek_kind_at(st, offset + 1) == 1 {
-            offset += 2
-        } else if peek_kind_at(st, offset) == 91 {
-            offset = after_subscript(st, offset)
-        } else { break }
-    }
-    let op: i64 = peek_kind_at(st, offset)
-    if op == 61 || assignment_operator(op) != 0 {
-        return op
-    }
-    return 0
-}
-
-// Keep RHS evaluation inside SET: KIR obtains the destination address first.
-// Only the old String snapshot precedes the assignment; concatenation still
-// happens after every RHS operand (including an early exit) completes.
-fn string_update_value(st: CompilerState, old: String, right: String) -> String {
-    let mode = read_state_cell(st.inline_mode)
-    write_state_cell(st.inline_mode, 1)
-    let capture = begin_capture(st)
-    let values = svec_new()
-    let _left = svec_push(values, old)
-    let _right = svec_push(values, temporary_value(st, 1, right))
-    set_last_ty(st, 1)
-    let result = string_concat_value(st, values)
-    let body = end_capture(st, capture)
-    write_state_cell(st.inline_mode, mode)
-    return "(with_expr str (mem none) " + kir_block(body, result) + ")"
 }
 
 fn parse_raw_assignment(st: CompilerState, op: i64) {
@@ -5602,37 +3845,6 @@ fn parse_while_let(st: CompilerState) {
     emit_activation_loop_exit(st)
 }
 
-fn check_discard(st: CompilerState, pos: i64, value: String, ty: i64) {
-    check_must_use(st, pos, value, ty)
-    let callee: i64 = lookup_fn(st, kir_direct_target(value))
-    if aggregate_kind(st, ty) == 5 || (callee >= 0 && function_annotation(st, callee, "must_use") != 0) {
-        record_must_use_site(st, pos)
-    }
-    if aggregate_kind(st, ty) == 5 {
-        let binding: i64 = operand_binding(st, value, false)
-        if binding >= 0 && !explicit_move(st, pos) {
-            flow_binding_event(st, binding, 6, pos)
-        } else {
-            report_error_at(st, pos, "E0711", "discarded unobserved Result")
-        }
-    } else if type_is_unique(st, ty) {
-        let binding: i64 = operand_binding(st, value, false)
-        if binding >= 0 && !explicit_move(st, pos) {
-            flow_binding_event(st, binding, 6, pos)
-        } else {
-            report_error_at(st, pos, "E0709", "discarded `@unique` resource")
-        }
-    }
-}
-
-fn flow_transfer_return(st: CompilerState, pos: i64, value: String, ty: i64) {
-    if aggregate_kind(st, ty) == 5 {
-        flow_value_use(st, pos, value, ty, 2)
-    } else {
-        flow_value_use(st, pos, value, ty, 8)
-    }
-}
-
 fn parse_block(st: CompilerState, allow_tail: bool) -> String {
     if !expect_kind(st, 123, "`{` to open a block") {
         set_last_ty(st, -1)
@@ -5672,20 +3884,6 @@ fn parse_block(st: CompilerState, allow_tail: bool) -> String {
     return tail
 }
 
-fn kir_block(body: String, tail: String) -> String {
-    if str_eq(tail, "") {
-        return "(block" + body + ")"
-    }
-    return "(block" + body + " (tail " + tail + "))"
-}
-
-fn kir_branch(body: String, tail: String) -> String {
-    if str_eq(body, "") && !str_eq(tail, "") {
-        return tail
-    }
-    return kir_block(body, tail)
-}
-
 fn parse_branch(st: CompilerState, parts: i64) {
     parse_typed_branch(st, parts, read_state_cell(st.expected_expr_ty), 1)
 }
@@ -5706,21 +3904,6 @@ fn parse_typed_branch(st: CompilerState, parts: i64, expected: i64, min_prec: i6
     write_state_cell(st.inline_mode, mode)
     write_state_cell(st.expected_expr_ty, old_expected)
     add_operand(parts, tail, body, get_last_ty(st))
-}
-
-fn branch_at(parts: i64, index: i64) -> String {
-    return kir_branch(svec_get(ivec_get(parts, 1), index), svec_get(ivec_get(parts, 0), index))
-}
-
-fn coerce_dyn_branch(st: CompilerState, parts: i64, index: i64, pos: i64, expected: i64) {
-    let values: i64 = ivec_get(parts, 0)
-    let types: i64 = ivec_get(parts, 2)
-    let tail: String = svec_get(values, index)
-    if !str_eq(tail, "") {
-        set_last_ty(st, ivec_get(types, index))
-        svec_set(values, index, coerce_value(st, pos, expected, tail, "branch result"))
-        ivec_set(types, index, get_last_ty(st))
-    }
 }
 
 fn parse_block_expr(st: CompilerState) -> String {
@@ -5798,133 +3981,6 @@ fn parse_scoped_expr(st: CompilerState, expected: i64) -> String {
         return value
     }
     return "(with_expr " + ty_to_kir(st, get_last_ty(st)) + " none " + kir_block(prelude, value) + ")"
-}
-
-fn builtin_scope_slot(name: String) -> i64 {
-    if str_eq(name, "io") { return 1 }
-    if str_eq(name, "clock") { return 2 }
-    if str_eq(name, "rng") { return 3 }
-    if str_eq(name, "fs") { return 4 }
-    if str_eq(name, "net") { return 5 }
-    if str_eq(name, "deadline") { return 6 }
-    if str_eq(name, "budget") { return 7 }
-    if str_eq(name, "trace") { return 8 }
-    if str_eq(name, "mem") { return 9 }
-    if str_eq(name, "task") { return 10 }
-    if str_eq(name, "err") { return 11 }
-    return 0
-}
-
-fn manager_scope(st: CompilerState, manager: String) -> i64 {
-    let binding: i64 = operand_binding(st, manager, true)
-    if binding >= read_state_cell(st.parameter_count) {
-        return ivec_get(st.var_depths, binding)
-    }
-    if binding < 0 {
-        return read_state_cell(st.scope_depth)
-    }
-    return 0
-}
-
-fn with_binding_length(st: CompilerState) -> i64 {
-    if peek_kind(st) != 1 { return 0 }
-    let mut offset: i64 = 1
-    while peek_kind_at(st, offset) == 46 && peek_kind_at(st, offset + 1) == 1 {
-        offset += 2
-    }
-    if peek_kind_at(st, offset) == 58 { return offset }
-    return 0
-}
-
-fn wrap_with_clause(clause: String, inner: String, result: String) -> String {
-    let mut prefix: String = ""
-    if str_starts_with(clause, "(ctx ") {
-        prefix = "none "
-    }
-    if str_starts_with(inner, "(block ") {
-        return "(with_expr " + result + " " + prefix + clause + " " + inner + ")"
-    }
-    if str_eq(result, "void") {
-        return "(with_expr void " + prefix + clause + " " + kir_block(" (expr " + inner + ")", "") + ")"
-    }
-    return "(with_expr " + result + " " + prefix + clause + " " + kir_block("", inner) + ")"
-}
-
-// Sentinel bit carried in `current_fn_flags` while parsing the body of a
-// `with (err: ...)` scope. The body is lowered into a separate helper, so
-// control flow may not escape it. Closures replace the flag set entirely,
-// which lets a `return` inside a nested closure still target that closure.
-const WITH_ERR_BOUNDARY_FLAG: i64 = 1073741824
-
-// The legacy on_trap scope retains its no-suspend contract. The typed
-// decide policy and isolate callbacks use the Wave 2 recovery ABI.
-const WITH_ERR_NO_SUSPEND_FLAG: i64 = 4096
-
-// `may_suspend` means "can switch the active Keel coroutine while the trap
-// frame is live". Blocking waits that park the native carrier in place
-// (`keel_sync_mutex_lock`, `keel_sync_sem_acquire`,
-// `keel_sync_completion_wait`) are not coroutine yields on that carrier and
-// are deliberately not listed here; the runtime still fatal-traps if a
-// coroutine suspends inside an active trap isolation boundary.
-fn is_suspend_primitive(name: String) -> bool {
-    return str_eq(name, "keel_coro_yield") || str_eq(name, "keel_io_reactor_sleep_ns") ||
-        str_eq(name, "keel_io_reactor_wait_fd") || str_eq(name, "keel_sync_chan_recv") ||
-        str_eq(name, "keel_sync_chan_send") || str_eq(name, "keel_sync_chan_reserve") ||
-        str_eq(name, "keel_vthread_chan_recv") ||
-        str_eq(name, "keel_vthread_chan_send") || str_eq(name, "keel_ffi_offload_blocking") ||
-        str_eq(name, "keel_vthread_offload_cpu") ||
-        str_eq(name, "keel_vthread_select") || str_eq(name, "keel_select_wait") ||
-        str_starts_with(name, "keel_abi_select_wait") ||
-        (str_starts_with(name, "keel_mpmc_chan_") && suspend_ends_with(name, "_wait")) ||
-        (str_starts_with(name, "keel_reactor_") && suspend_contains(name, "_wait"))
-}
-
-fn suspend_ends_with(s: String, suffix: String) -> bool {
-    if str_len(suffix) > str_len(s) { return false }
-    return str_eq(str_slice(s, str_len(s) - str_len(suffix), str_len(s)), suffix)
-}
-
-fn current_suspend_scope(st: CompilerState) -> i64 {
-    return read_state_cell(st.suspend_scope)
-}
-
-// Direct suspension points attribute to the function or closure currently
-// being parsed. Closures use distinct negative scope ids so a spawned task
-// may suspend without making the enclosing trap boundary look suspending.
-fn mark_suspend_root(st: CompilerState) {
-    let scope: i64 = current_suspend_scope(st)
-    if scope == -1 || contains_number(st.suspend_roots, scope) { return }
-    let _root: i64 = ivec_push(st.suspend_roots, scope)
-}
-
-fn record_suspend_edge(st: CompilerState, callee: i64) {
-    let scope: i64 = current_suspend_scope(st)
-    if scope == -1 || callee < 0 { return }
-    st.suspend_edges.push(SuspendEdge { caller: scope, callee: callee })
-}
-
-fn err_boundary_active(st: CompilerState) -> bool {
-    return has_decl_flag(read_state_cell(st.current_fn_flags), WITH_ERR_NO_SUSPEND_FLAG)
-}
-
-fn check_err_boundary_suspend(st: CompilerState, pos: i64, name: String) {
-    if !is_suspend_primitive(name) {
-        return
-    }
-    mark_suspend_root(st)
-    if err_boundary_active(st) {
-        report_error_at(st, pos, "E0220",
-            "`with (err: ...)` body cannot call suspendable operation `" + name +
-            "` because trap dispatch cannot cross a suspension point")
-    }
-}
-
-// Direct Keel calls are checked after every body has been parsed, so a helper
-// that reaches a suspension point transitively is still rejected.
-fn check_err_boundary_callee(st: CompilerState, pos: i64, name: String, callee: i64) {
-    record_suspend_edge(st, callee)
-    if callee < 0 || !err_boundary_active(st) { return }
-    st.suspend_sites.push(LegacySuspendSite { pos: pos, callee: callee, name: name })
 }
 
 fn parse_with(st: CompilerState) -> String {
@@ -6334,86 +4390,6 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
     return value
 }
 
-fn uses_branch_value(st: CompilerState) -> bool {
-    let kind: i64 = peek_kind(st)
-    if kind == 125 || kind == 46 || kind == TOK_QUESTION_DOT ||
-        kind == 22 || kind == 23 || kind == TOK_QUESTION_QUESTION || at_kw(st, "as") {
-        return true
-    }
-    let pos: i64 = cur_pos(st)
-    return binary_precedence(kind) > 0 && token_line(st, pos) == token_line(st, pos - 1)
-}
-
-fn infer_dot_enum(st: CompilerState, pos: i64, expected: i64, variant: String) -> i64 {
-    let kind: i64 = aggregate_kind(st, expected)
-    if kind == 3 {
-        return expected
-    }
-    if kind == 6 {
-        let members: i64 = member_types(st, expected)
-        let mut found: i64 = -1
-        let mut i: i64 = 0
-        while i < ivec_len(members) {
-            let member: i64 = ivec_get(members, i)
-            if aggregate_kind(st, member) == 3 && lookup_member(st, member, variant) >= 0 {
-                if found >= 0 {
-                    report_error_at(st, pos, "E0205", "ambiguous error variant `." + variant + "` in error union; qualify explicitly (e.g. `" + aggregate_name(st, found) + "." + variant + "`)")
-                    return -1
-                }
-                found = member
-            }
-            i += 1
-        }
-        if found < 0 {
-            report_error_at(st, pos, "E0201", "unknown error variant `." + variant + "` in error union")
-        }
-        return found
-    }
-    report_error_at(st, pos, "E0202", "variant `." + variant + "` requires an expected enum or error union type")
-    return -1
-}
-
-fn pattern_match_branch(arms: i64, index: i64, prefix: String, result_type: String, value_mode: bool) -> String {
-    let body: String = prefix + svec_get(ivec_get(arms, 1), index)
-    let tail: String = svec_get(ivec_get(arms, 0), index)
-    if !value_mode && !str_eq(tail, "") {
-        return "(with_expr void none " + kir_block(body + " (expr " + tail + ")", "") + ")"
-    }
-    if str_eq(body, "") && !str_eq(tail, "") { return tail }
-    return "(with_expr " + result_type + " none " + kir_block(body, tail) + ")"
-}
-
-fn lower_pattern_match(plans: i64, arms: i64, result_type: String, value_mode: bool) -> String {
-    let mut fallback: String = ""
-    let mut i: i64 = ivec_len(plans)
-    while i > 0 {
-        i -= 1
-        let plan: i64 = ivec_get(plans, i)
-        let selection: String = svec_get(plan, 0)
-        let matches: String = svec_get(plan, 1)
-        let bindings: String = svec_get(plan, 2)
-        let guard: String = svec_get(plan, 3)
-        let branch: String = pattern_match_branch(arms, i, bindings, result_type, value_mode)
-        let mut value: String = branch
-        if !str_eq(fallback, "") {
-            let mut condition: String = matches
-            if !str_eq(guard, "") {
-                let mut checked: String = guard
-                if !str_eq(bindings, "") {
-                    checked = "(with_expr bool none " + kir_block(bindings, guard) + ")"
-                }
-                condition = pattern_and(matches, checked)
-            }
-            value = "(ifexpr " + result_type + " " + condition + " " + branch + " " + fallback + ")"
-        }
-        fallback = value
-        if !str_eq(selection, "") {
-            fallback = "(with_expr " + result_type + " none " + kir_block(selection, value) + ")"
-        }
-    }
-    return fallback
-}
-
 fn parse_match(st: CompilerState, mode: i64) -> String {
     let pos: i64 = cur_pos(st)
     advance(st)
@@ -6579,77 +4555,6 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
         return ""
     }
     return value
-}
-
-fn validate_mem_operation(st: CompilerState, pos: i64, id: i64) -> void {
-    if raw_mem_operation(st, id) && read_state_cell(st.unsafe_depth) == 0 {
-        report_error_at(st, pos, "E0223", "reclaiming manager storage requires an unsafe block and no live allocations or aliases")
-    }
-}
-
-fn validate_extern_call(st: CompilerState, pos: i64, flags: i64, name: String) {
-    if !is_extern_c(flags) { return }
-    if read_state_cell(st.unsafe_depth) == 0 {
-        report_error_at(st, pos, "E0224", "calling extern C function `" + name + "` requires an unsafe block")
-    }
-}
-
-fn specialize_function(st: CompilerState, pos: i64, name: String, template: i64, args: i64, owner: i64) -> i64 {
-    let parameters: i64 = ivec_get(template, 1)
-    if ivec_len(parameters) != ivec_len(args) {
-        report_error_at(st, pos, "E0202", "incorrect number of type arguments for `" + name + "`")
-        return -1
-    }
-    if !require_generic_arguments(st, pos, parameters, args) {
-        return -1
-    }
-    let single = ivec_len(args) == 1
-    let argument = if single { ivec_get(args, 0) } else { -1 }
-    let mut memo = st.generic_exact_instances
-    let slot = (argument ^ (template >> 4)) & 127
-    if single {
-        if let Some(function) = gec_exact_instance(memo, slot, template, owner, argument, name) { return function }
-    }
-    let mangled: String = specialized_name(st, name, args)
-    let existing: i64 = lookup_fn(st, mangled)
-    if existing >= 0 {
-        if single {
-            while memo.len() <= slot {
-                memo.push(GenericExactEntry { template: -1, owner: -1, argument: -1, name: "", function: -1 })
-            }
-            let _saved = memo.set(slot, GenericExactEntry { template: template, owner: owner,
-                                                            argument: argument, name: name, function: existing })
-        }
-        return existing
-    }
-    record_trait_bounds(st, pos, parameters, args)
-    let depth: i64 = read_state_cell(st.fn_specialization_depth)
-    if depth == 128 {
-        report_error_at(st, pos, "E0202", "function specialization is recursively expanding")
-        return -1
-    }
-    let saved: i64 = cur_pos(st)
-    let old_parameters: i64 = read_state_cell(st.active_type_params)
-    let old_args: i64 = read_state_cell(st.active_type_args)
-    set_pos(st, ivec_get(template, 2))
-    write_state_cell(st.active_type_params, parameters)
-    write_state_cell(st.active_type_args, args)
-    let signature: i64 = read_signature(st, false, owner)
-    write_state_cell(st.active_type_params, old_parameters)
-    write_state_cell(st.active_type_args, old_args)
-    set_pos(st, saved)
-    if signature == 0 {
-        return -1
-    }
-    let saved_scope: i64 = read_state_cell(st.policy_scope)
-    write_state_cell(st.policy_scope, ivec_get(template, 7))
-    let specialized: i64 = register_signature(st, ivec_get(template, 0), mangled, signature, parameters, args, depth + 1, ivec_get(template, 6))
-    write_state_cell(st.policy_scope, saved_scope)
-    return specialized
-}
-
-fn protocol_place_method(name: String) -> bool {
-    return str_eq(name, "index_get") || str_eq(name, "index_set") || str_eq(name, "next")
 }
 
 fn emit_declaration(st: CompilerState, declaration: i64) {
@@ -6839,27 +4744,6 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
     write_state_cell(st.active_type_args, 0)
 }
 
-fn test_discovery_id(st: CompilerState, tests: i64, index: i64) -> String {
-    let display = ivec_get(tests, index * 2)
-    let body = ivec_get(tests, index * 2 + 1)
-    let symbol = if body < 0 { svec_get(st.fn_names, -1 - body) } else { token_text(st, display) }
-    return package_name(st, display) + "::" + symbol
-}
-
-fn discovered_test_function(st: CompilerState, tests: i64, index: i64) -> String {
-    let body = ivec_get(tests, index * 2 + 1)
-    if body < 0 { return kir_function_name(st, svec_get(st.fn_names, -1 - body)) }
-    return test_function_name(st, index)
-}
-
-fn test_function_name(st: CompilerState, index: i64) -> String {
-    let name: String = "__keel_test_" + i64_text(index)
-    if lookup_fn(st, name) >= 0 {
-        return "$" + name
-    }
-    return name
-}
-
 fn emit_test_declarations(st: CompilerState, tests: i64) {
     let running: bool = test_mode(st)
     let mut i: i64 = 0
@@ -6896,58 +4780,6 @@ fn emit_test_declarations(st: CompilerState, tests: i64) {
     }
 }
 
-// Test declaration names are kept as source text, including escapes.
-fn test_pass_literal(name: String) -> String {
-    let out: i64 = buf_new()
-    buf_push_str(out, "(str \"[PASS] ")
-    let mut i: i64 = 0
-    while i < str_len(name) {
-        let byte: i64 = str_at(name, i)
-        if byte == 34 || byte == 92 {
-            buf_push_byte(out, 92)
-        }
-        buf_push_byte(out, byte)
-        i += 1
-    }
-    buf_push_str(out, "\")")
-    return buf_as_str(out)
-}
-
-fn emit_test_main(st: CompilerState, tests: i64) {
-    emit_line(st, "FN main i64")
-    let mut i: i64 = 0
-    while i < ivec_len(tests) {
-        let name: String = token_text(st, ivec_get(tests, i))
-        let body = ivec_get(tests, i + 1)
-        let id = if body < 0 { -1 - body } else { -1 }
-        if id >= 0 && ivec_len(fn_param_types(st, id)) != 0 {
-            // Parameterized fuzz/bench entries remain discoverable for hosts
-            // that provide inputs; the zero-argument test runner cannot call them.
-            i += 2
-            continue
-        }
-        let call = "(call " + discovered_test_function(st, tests, i / 2) + ")"
-        let ret = if id >= 0 { fn_ret(st, id) } else { 3 }
-        if aggregate_kind(st, ret) == 5 {
-            let ok = ty_to_kir(st, type_component(st, ret, 0))
-            let err = ty_to_kir(st, type_component(st, ret, 1))
-            emit_line(st, "EXPR (match_expr void " + call + " (arm ok:_:" + ok +
-                " (void)) (arm err:_:" + err + " (call keel_trap (str \"annotated test returned Err\"))))")
-        } else {
-            emit_line(st, "EXPR " + call)
-        }
-        emit_line(st, "EXPR (call println " + test_pass_literal(name) + ")")
-        i += 2
-    }
-    emit_line(st, "RET (int 0)")
-    emit_line(st, "ENDFN")
-}
-
-fn branch_hint_start(st: CompilerState) -> bool {
-    return peek_kind(st) == 64 && peek_kind_at(st, 2) == 40 &&
-        expression_annotation(token_text(st, cur_pos(st) + 1))
-}
-
 fn parse_branch_hint(st: CompilerState) -> String {
     let pos: i64 = cur_pos(st)
     advance(st)
@@ -6958,67 +4790,6 @@ fn parse_branch_hint(st: CompilerState) -> String {
     let _bool: bool = require_type(st, pos, 2, get_last_ty(st), "branch hint")
     let _close: bool = expect_kind(st, 41, "`)` after branch hint")
     return "(" + name + " " + condition + ")"
-}
-
-fn format_template_operand(st: CompilerState, pos: i64, ty: i64, operands: i64) -> i64 {
-    return format_template_call(st, pos, ty, operands, "to_string")
-}
-
-// Renders a debug string for scalars, Strings, Option/Result payloads, and
-// user types with a derived `debug_str`. Returns "" when no rendering exists.
-fn debug_string_expr(st: CompilerState, pos: i64, ty: i64, value: String) -> String {
-    if is_numeric_type(ty) || ty == 2 || ty == 16 {
-        return "(FMT_SPEC \"\" \"\" " + value + " \"\")"
-    }
-    if ty == 1 { return "(FMT_SPEC \"\" \"?\" " + value + " \"\")" }
-    if ty == 5 || aggregate_kind(st, ty) == 4 {
-        let payload: i64 = option_payload_type(st, ty)
-        let name: String = new_temporary(st)
-        let inner: String = debug_string_expr(st, pos, payload, "(var " + name + ")")
-        if str_eq(inner, "") { return "" }
-        return "(match_expr str " + value + " (arm " + option_pattern(st, name, payload) +
-            " (bin ++ (str \"Some(\") (bin ++ " + inner + " (str \")\")))) (default (str \"None\")))"
-    }
-    if aggregate_kind(st, ty) == 5 {
-        let ok: i64 = type_component(st, ty, 0)
-        let err: i64 = type_component(st, ty, 1)
-        let ok_name: String = new_temporary(st)
-        let err_name: String = new_temporary(st)
-        let ok_inner: String = debug_string_expr(st, pos, ok, "(var " + ok_name + ")")
-        let err_inner: String = debug_string_expr(st, pos, err, "(var " + err_name + ")")
-        if str_eq(ok_inner, "") || str_eq(err_inner, "") { return "" }
-        return "(match_expr str " + value + " (arm ok:" + ok_name + ":" + ty_to_kir(st, ok) +
-            " (bin ++ (str \"Ok(\") (bin ++ " + ok_inner + " (str \")\")))) (arm err:" + err_name + ":" +
-            ty_to_kir(st, err) + " (bin ++ (str \"Err(\") (bin ++ " + err_inner + " (str \")\")))))"
-    }
-    let owner: i64 = pointee_type(st, ty)
-    let kind: i64 = aggregate_kind(st, owner)
-    if kind < 1 || kind > 3 { return "" }
-    let method: i64 = container_method(st, pos, value, owner, "debug_str")
-    if method < 0 || !has_receiver(st, method) || ivec_len(fn_param_types(st, method)) != 1 ||
-        fn_ret(st, method) != 1 || container_mut_receiver(st, method) {
-        return ""
-    }
-    let _ok: bool = validate_container_method(st, pos, method, "debug_str", owner, 1)
-    return container_call(st, method, value, "")
-}
-
-fn format_template_call(st: CompilerState, pos: i64, ty: i64, operands: i64, name: String) -> i64 {
-    let owner: i64 = pointee_type(st, ty)
-    let kind: i64 = aggregate_kind(st, owner)
-    if kind < 1 || kind > 3 { return ty }
-    let values: i64 = ivec_get(operands, 0)
-    let index: i64 = svec_len(values) - 1
-    let value: String = svec_get(values, index)
-    let method: i64 = container_method(st, pos, value, owner, name)
-    if method < 0 || !has_receiver(st, method) || ivec_len(fn_param_types(st, method)) != 1 ||
-        fn_ret(st, method) != 1 || container_mut_receiver(st, method) || receiver_moves(ivec_get(st.fn_moves, method), name) {
-        return ty
-    }
-    let _ok: bool = validate_container_method(st, pos, method, name, owner, 1)
-    svec_set(values, index, container_call(st, method, value, ""))
-    ivec_set(ivec_get(operands, 2), index, 1)
-    return 1
 }
 
 fn parse_template(st: CompilerState) -> String {
@@ -7370,122 +5141,6 @@ fn parse_builder_method(st: CompilerState, pos: i64, index: i64) -> String {
     return "(void)"
 }
 
-fn builder_assign(st: CompilerState, pos: i64, builder: i64, owner: i64, depth: i64, field: i64, value: String) {
-    if read_state_cell(st.scope_depth) != depth {
-        report_error_at(st, pos, "E0816",
-            "builder field `" + svec_get(member_names(st, owner), field) +
-            "` must be initialized in the builder's enclosing block")
-        return
-    }
-    let slot: i64 = meta_builder_local_find(st, builder, field)
-    if slot >= 0 {
-        let id: i64 = meta_binding_index(st, slot, 4)
-        let name: String = var_kir_name(st, id)
-        if meta_binding_index(st, slot, 6) == 0 {
-            emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, meta_field_type(st, owner, field)) + " " + value)
-            ivec_set(st.array_accessors, meta_binding_slot(st, slot, 6), 1)
-        } else {
-            emit_stmt(st, "SET", "set", " (var " + name + ") " + value)
-        }
-        ivec_set(st.array_accessors, meta_binding_slot(st, slot, 5), 1)
-        return
-    }
-    let name: String = "__keel_bld_" + i64_text(builder) + "_f" + i64_text(field)
-    emit_stmt(st, "LET", "let", " " + name + " " + ty_to_kir(st, meta_field_type(st, owner, field)) + " " + value)
-    let id: i64 = meta_reg_local(st, pos, name, meta_field_type(st, owner, field), 1)
-    meta_binding_push(st, 0, META_BUILDER_LOCAL, builder, field, id, 1)
-}
-
-fn builder_finish(st: CompilerState, pos: i64, builder: i64, owner: i64) -> String {
-    let names: i64 = member_names(st, owner)
-    let out: i64 = buf_new()
-    buf_push_str(out, "(struct " + aggregate_name(st, owner))
-    let missing: i64 = svec_new()
-    let mut i: i64 = 0
-    while i < svec_len(names) {
-        let slot: i64 = meta_builder_local_find(st, builder, i)
-        let mut initialized: bool = false
-        if slot >= 0 {
-            if meta_binding_index(st, slot, 5) != 0 { initialized = true }
-        }
-        if !initialized && str_eq(package_name(st, pos), "std.config") && meta_field_has_default(st, owner, i) {
-            let vm = comptime_vm(st)
-            let value = comptime_field_default(vm, owner, i, 0)
-            buf_push_str(out, " " + svec_get(names, i) + "=" + comptime_kir_value(st, pos, value.ty, value, 0))
-        } else if !initialized {
-            let name = if meta_field_is_pub(st, owner, i) || !meta_foreign_fields(st, pos, owner) {
-                svec_get(names, i)
-            } else { "<private field>" }
-            let _name: i64 = svec_push(missing, name)
-        } else {
-            let id: i64 = meta_binding_index(st, slot, 4)
-            buf_push_str(out, " " + svec_get(names, i) + "=(var " + var_kir_name(st, id) + ")")
-        }
-        i += 1
-    }
-    buf_push_str(out, ")")
-    if svec_len(missing) > 0 {
-        let mut detail: String = ""
-        let mut j: i64 = 0
-        while j < svec_len(missing) {
-            if j > 0 { detail = detail + ", " }
-            detail = detail + svec_get(missing, j)
-            j += 1
-        }
-        report_error_at(st, pos, "E0816", "builder.finish is missing field(s): " + detail)
-        set_last_ty(st, -1)
-        return "(void)"
-    }
-    set_last_ty(st, owner)
-    return buf_as_str(out)
-}
-
-fn parse_builder_decl(st: CompilerState, name_pos: i64, annotated: i64) {
-    advance(st)
-    if !expect_kind(st, 46, "`.` after meta") {
-        return
-    }
-    let member_pos: i64 = cur_pos(st)
-    if !expect_kind(st, 1, "builder after `meta.`") {
-        return
-    }
-    if !str_eq(token_text(st, member_pos), "builder") {
-        report_error_at(st, name_pos, "E0813", "unknown meta constructor")
-        return
-    }
-    let types: i64 = parse_meta_type_arguments(st)
-    let _open: bool = expect_kind(st, 40, "`(` after meta.builder")
-    let _close: bool = expect_kind(st, 41, "`)` after meta.builder")
-    if ivec_len(types) != 1 {
-        report_error_at(st, name_pos, "E0813", "meta.builder requires exactly one struct type")
-        return
-    }
-    let ty: i64 = ivec_get(types, 0)
-    if !meta_require_struct(st, name_pos, ty, "builder") { return }
-    if annotated >= 0 && annotated != ty {
-        report_error_at(st, name_pos, "E0202", "builder binding type does not match meta.builder")
-    }
-    meta_record_reflection(st, ty)
-    meta_binding_push(st, name_pos, META_BUILDER, name_pos, ty, read_state_cell(st.scope_depth), 0)
-    let names: i64 = member_names(st, ty)
-    let types: i64 = member_types(st, ty)
-    let mut i: i64 = 0
-    while i < svec_len(names) {
-        let zero: String = meta_zero_value(st, ivec_get(types, i), 0)
-        let local: String = "__keel_bld_" + i64_text(name_pos) + "_f" + i64_text(i)
-        let mut emitted: i64 = 0
-        if !str_eq(zero, "") {
-            emit_stmt(st, "LET", "let", " " + local + " " + ty_to_kir(st, ivec_get(types, i)) + " " + zero)
-            emitted = 1
-        }
-        let id: i64 = meta_reg_local(st, name_pos, local, ivec_get(types, i), 1)
-        let slot: i64 = meta_binding_push(st, 0, META_BUILDER_LOCAL, name_pos, i, id, 0)
-        ivec_set(st.array_accessors, meta_binding_slot(st, slot, 6), emitted)
-        i += 1
-    }
-    set_last_ty(st, ty)
-}
-
 fn parse_unrolled_body(st: CompilerState) {
     if !expect_kind(st, 123, "`{` after a comptime for binding") { return }
     let base: i64 = var_count(st)
@@ -7727,92 +5382,6 @@ fn parse_activation_return(st: CompilerState, state: i64, pos: i64) {
     emit_stmt(st, "SET", "set", activation_result_assignment(result, value))
     emit_stmt(st, "BREAK", "break", "")
     set_block_exit(st, true)
-}
-
-fn activation_result_assignment(result: IslandReturn, value: String) -> String {
-    if result.ty == TY_VOID { return " (var " + result.slot + ") (bool 1)" }
-    return " (var " + result.slot + ") (wrap some " + result.storage + " " + value + ")"
-}
-
-fn flow_activation_exit(st: CompilerState, state: i64, result: IslandReturn, pos: i64, reason: i64) {
-    flow_run_defers_for(st, result.defers, reason)
-    flow_exit_bindings(st, ivec_get(result.frame, 2), pos)
-    flow_link(st, flow_current(st), result.join)
-    flow_select(st, -1)
-    ivec_set(state, 6, 1)
-}
-
-fn emit_activation_loop_exit(st: CompilerState) {
-    let state = read_state_cell(st.island_return)
-    if state == 0 || ivec_get(state, 6) == 0 { return }
-    let result = island_return_state(state)
-    let slot = "(var " + result.slot + ")"
-    let condition = if result.ty == TY_VOID { slot } else {
-        "(match_expr bool " + slot + " (arm " + option_pattern(st, "_", result.ty) +
-            " (bool 1)) (default (bool 0)))"
-    }
-    emit_stmt(st, "IF", "if", " " + condition + " (block (break))")
-}
-
-fn lower_activation_try(st: CompilerState, state: i64, pos: i64, operand_pos: i64, operand: String,
-                        is_result: bool) -> String {
-    let ty = get_last_ty(st)
-    let activation = island_return_state(state)
-    let ret = activation.ty
-    let kind = if is_result { AGG_RESULT } else { AGG_OPTION }
-    if aggregate_kind(st, ty) != kind || aggregate_kind(st, ret) != kind {
-        report_error_at(st, pos, "E0205", "the operand and activation result must use the same Result or Option wrapper")
-        set_last_ty(st, -1)
-        return operand
-    }
-    let wrapped = ty_to_kir(st, ret)
-    let mut input = operand
-    let mut failure = "none"
-    let mut returned = "(wrap none " + wrapped + ")"
-    if is_result {
-        let err_ty = type_component(st, ty, 1)
-        let expected = type_component(st, ret, 1)
-        let facts = frontend_hir_type_facts(st, err_ty)
-        if !hir_modal_type_can_cross(facts) || (facts & HIR_MODAL_BUFFER) != 0 {
-            report_error_at(st, pos, "E0905", "the propagated error cannot cross the activation")
-        }
-        if !assignable(st, expected, err_ty) {
-            input = convert_try_result(st, pos, ty, expected, operand)
-        }
-        input = preserve_returning_cold_error(st, get_last_ty(st), input)
-        let err = type_component(st, get_last_ty(st), 1)
-        let name = if err == TY_VOID { "_" } else { new_temporary(st) }
-        let value = if err == TY_VOID { "(void)" } else { "(var " + name + ")" }
-        failure = "err:" + name + ":" + ty_to_kir(st, err)
-        returned = "(wrap err " + wrapped + " " + value + ")"
-        flow_value_use(st, operand_pos, operand, ty, 9)
-    }
-    let ok = type_component(st, ty, 0)
-    let ok_name = if ok == TY_VOID { "_" } else { new_temporary(st) }
-    let ok_value = if ok == TY_VOID { "(void)" } else { "(var " + ok_name + ")" }
-    let tag = if is_result { "ok" } else { "some" }
-    let success = flow_split(st, "")
-    let reason = if is_result { HIR_EXIT_ERROR } else { HIR_EXIT_NORMAL }
-    flow_activation_exit(st, state, activation, pos, reason)
-    flow_select(st, success)
-    set_last_ty(st, ok)
-    return "(match_expr " + ty_to_kir(st, ok) + " " + input +
-        " (arm " + tag + ":" + ok_name + ":" + ty_to_kir(st, ok) + " " + ok_value + ")" +
-        " (arm " + failure + " (block" + (if is_result { errdefer_statements(st, activation.defers, "(bool 1)") } else { "" }) +
-        " (set" + activation_result_assignment(activation, returned) + ") (break))))"
-}
-
-fn activation_buffer_crosses(st: CompilerState, facts: i64) -> bool {
-    return (facts & HIR_MODAL_BUFFER) == 0 ||
-        (read_state_cell(st.evacuated_from) != 0 && read_state_cell(st.evacuated_from) == read_state_cell(st.island_frame))
-}
-
-fn check_activation_result(st: CompilerState, pos: i64, ty: i64) {
-    if ty < 0 { return }
-    let facts = frontend_hir_type_facts(st, ty)
-    if !hir_modal_type_can_cross(facts) || !activation_buffer_crosses(st, facts) {
-        report_error_at(st, pos, "E0905", "activation result must be ModeCrossing; evacuate island-owned buffers")
-    }
 }
 
 fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiver: String,
