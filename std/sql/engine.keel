@@ -8,50 +8,64 @@ import file
 import wal
 import std.collections.{Vec}
 import std.mem.{ArenaMgr, ArenaRef, __alloc_state, __free_state}
-import std.sync.{CoMutex, Completion}
+// Use the runtime's portable OS mutex and condition variable. Waiting must
+// stay on the native thread so a transaction cannot migrate between calls.
+extern "C" fn keel_os_mutex_init(mutex: i64) -> bool
+extern "C" fn keel_os_mutex_destroy(mutex: i64) -> void
+extern "C" fn keel_os_mutex_lock(mutex: i64) -> void
+extern "C" fn keel_os_mutex_unlock(mutex: i64) -> void
+extern "C" fn keel_os_cond_init(cond: i64) -> bool
+extern "C" fn keel_os_cond_destroy(cond: i64) -> void
+extern "C" fn keel_os_cond_broadcast(cond: i64) -> void
+extern "C" fn keel_os_cond_wait(cond: i64, mutex: i64, deadline: u64) -> bool
 
-struct SqlWake {
-    completion: Completion,
-    refs: i64,
+// These slots accommodate the opaque platform layouts for pthread mutexes
+// and condition variables, and Windows critical sections and conditions.
+const SQL_SYNC_SLOT: i64 = 128
+
+struct SqlLock {
+    mutex: i64,
+    changed: i64,
 }
 
-impl SqlWake {
-    fn create() -> Result[SqlWake, SqlRuntimeErr] {
-        let refs = __alloc_state(8)
-        if refs == 0 { return Err(sql_oom()) }
-        let Some(completion) = Completion.try_create() else {
-            __free_state(refs)
-            return Err(sql_error("cannot initialize transaction wait"))
+impl SqlLock {
+    fn create() -> Result[SqlLock, SqlRuntimeErr] {
+        let mutex = __alloc_state(2 * SQL_SYNC_SLOT)
+        if mutex == 0 { return Err(sql_oom()) }
+        if !unsafe { keel_os_mutex_init(mutex) } {
+            __free_state(mutex)
+            return Err(sql_error("cannot initialize database lock"))
         }
-        unsafe { ptr_store[i64](refs, 0, 1) }
-        return Ok(SqlWake { completion: completion, refs: refs })
-    }
-
-    fn retain(self) -> void {
-        unsafe { ptr_store[i64](self.refs, 0, ptr_load[i64](self.refs, 0) + 1) }
-    }
-
-    fn release(self) -> void {
-        let refs = self.refs
-        let count = unsafe { ptr_load[i64](refs, 0) }
-        if count == 1 {
-            self.completion.destroy()
-            __free_state(refs)
-        } else {
-            unsafe { ptr_store[i64](refs, 0, count - 1) }
+        let changed = mutex + SQL_SYNC_SLOT
+        if !unsafe { keel_os_cond_init(changed) } {
+            unsafe { keel_os_mutex_destroy(mutex) }
+            __free_state(mutex)
+            return Err(sql_error("cannot initialize database lock"))
         }
+        return Ok(SqlLock { mutex: mutex, changed: changed })
     }
-}
 
-struct SqlLease {
-    owner: u64,
-    wake: SqlWake,
+    fn lock(self) -> void { unsafe { keel_os_mutex_lock(self.mutex) } }
+
+    fn unlock(self) -> void { unsafe { keel_os_mutex_unlock(self.mutex) } }
+
+    fn wait(self) -> void { let _ = unsafe { keel_os_cond_wait(self.changed, self.mutex, 0) } }
+
+    fn notify(self) -> void { unsafe { keel_os_cond_broadcast(self.changed) } }
+
+    fn destroy(self) -> void {
+        unsafe {
+            keel_os_cond_destroy(self.changed)
+            keel_os_mutex_destroy(self.mutex)
+        }
+        __free_state(self.mutex)
+    }
 }
 
 struct SqlState {
     refs: i64,
     closed: bool,
-    lease: Option[SqlLease],
+    owner: u64,
     epoch: u64,
     committed: Option[SqlSnapshot],
     pending: Option[SqlSnapshot],
@@ -60,7 +74,7 @@ struct SqlState {
 
 struct SqlConnection {
     address: i64,
-    lock: CoMutex,
+    lock: SqlLock,
 }
 
 impl SqlConnection {
@@ -68,9 +82,9 @@ impl SqlConnection {
         if path == "" || sql_byte(path, 0) == 0 { return Err(sql_error("database path is empty")) }
         let address = __alloc_state(sizeof[SqlState]())
         if address == 0 { return Err(sql_oom()) }
-        let Some(lock) = CoMutex.try_create() else {
+        let lock = SqlLock.create() catch error {
             __free_state(address)
-            return Err(sql_error("cannot initialize database lock"))
+            return Err(error)
         }
         let mut keep = false
         defer {
@@ -80,7 +94,7 @@ impl SqlConnection {
             }
         }
         let mut state = SqlState {
-            refs: 1, closed: false, lease: None, epoch: 0, committed: None, pending: None, journal: None,
+            refs: 1, closed: false, owner: 0, epoch: 0, committed: None, pending: None, journal: None,
         }
         if path == ":memory:" {
             state.committed = Some(try SqlSnapshot.create(0))
@@ -122,11 +136,8 @@ impl SqlConnection {
     fn close(self) -> void {
         self.lock.lock()
         let mut state = self.state()
-        if let Some(lease) = state.lease {
-            lease.wake.completion.complete()
-            lease.wake.release()
-            state.lease = None
-        }
+        state.owner = 0
+        self.lock.notify()
         if let Some(journal) = state.journal { sql_file_close(journal.file) }
         if let Some(pending) = state.pending { pending.destroy() }
         if let Some(committed) = state.committed { committed.destroy() }
@@ -143,16 +154,9 @@ impl SqlConnection {
         while true {
             let state = self.state()
             if state.closed { return Err(sql_error("database is closed")) }
-            if let Some(lease) = state.lease {
-                if lease.owner != caller {
-                    lease.wake.retain()
-                    self.lock.unlock()
-                    let status = lease.wake.completion.wait()
-                    self.lock.lock()
-                    lease.wake.release()
-                    status catch { return Err(sql_error("cannot wait for database transaction")) }
-                    continue
-                }
+            if state.owner != 0 && state.owner != caller {
+                self.lock.wait()
+                continue
             }
             try sql_check_journal(state)
             return Ok(state)
@@ -163,17 +167,16 @@ impl SqlConnection {
     fn transaction_locked(self, command: SqlCommand, caller: u64) -> Result[void, SqlRuntimeErr] {
         if command == SqlCommand.Begin {
             let mut state = try self.wait_for_lease(caller)
-            if let Some(_) = state.lease { return Err(sql_error("transaction already active")) }
+            if state.owner != 0 { return Err(sql_error("transaction already active")) }
             let Some(epoch) = state.epoch.checked_add(1) else { return Err(sql_error("transaction counter exhausted")) }
             state.epoch = epoch
-            state.lease = Some(SqlLease { owner: caller, wake: try SqlWake.create() })
+            state.owner = caller
             self.store(state)
             return Ok(void)
         }
         let mut state = self.state()
         if state.closed { return Err(sql_error("database is closed")) }
-        let Some(lease) = state.lease else { return Err(sql_error("no transaction owned by this thread")) }
-        if lease.owner != caller { return Err(sql_error("no transaction owned by this thread")) }
+        if state.owner == 0 || state.owner != caller { return Err(sql_error("no transaction owned by this thread")) }
         if command == SqlCommand.Commit {
             try sql_check_journal(state)
             if let Some(pending) = state.pending {
@@ -186,10 +189,9 @@ impl SqlConnection {
             pending.destroy()
         }
         state.pending = None
-        state.lease = None
+        state.owner = 0
         self.store(state)
-        lease.wake.completion.complete()
-        lease.wake.release()
+        self.lock.notify()
         return Ok(void)
     }
 
@@ -213,7 +215,7 @@ impl SqlConnection {
         if let Some(pending) = state.pending { return sql_mutate(pending, plan, bindings) }
         let Some(committed) = state.committed else { return Err(sql_error("database is closed")) }
         if let None = state.journal {
-            if let None = state.lease { return sql_mutate(committed, plan, bindings) }
+            if state.owner == 0 { return sql_mutate(committed, plan, bindings) }
         }
 
         let staged = try committed.copy()
@@ -222,7 +224,7 @@ impl SqlConnection {
         let affected = try sql_mutate(staged, plan, bindings)
         if affected == 0 && staged.tables.len() == committed.tables.len() { return Ok(0) }
         let mut updated = state
-        if let Some(_) = state.lease {
+        if state.owner != 0 {
             updated.pending = Some(staged)
         } else {
             try self.persist(state, staged)
@@ -251,7 +253,9 @@ struct SqlTicket {
 
 impl SqlTicket {
     fn acquire(self) -> Result[SqlConnection, SqlRuntimeErr] {
-        if !self.reference.try_borrow_read() { return Err(sql_error("database is closed")) }
+        while !self.reference.try_borrow_read() {
+            if !self.reference.is_valid() { return Err(sql_error("database is closed")) }
+        }
         defer self.reference.end_borrow_read()
         let address = builtin.lossy_to[i64](self.reference.address())
         let connection = unsafe { ptr_load[Option[SqlConnection]](address, 0) }
@@ -366,7 +370,7 @@ impl SqlPrepared {
         if self.plan.command == SqlCommand.Select {
             let visible = if db.pending == None { db.committed } else { db.pending }
             let Some(snapshot) = visible else { return Err(sql_error("database is closed")) }
-            let epoch: u64 = if db.lease == None { 0 } else { db.epoch }
+            let epoch: u64 = if db.owner == 0 { 0 } else { db.epoch }
             stmt.rows = Some(try sql_select(snapshot, self.plan, self.bindings, epoch))
             self.store(stmt)
             return Ok(0)
@@ -440,7 +444,7 @@ impl SqlPrepared {
 }
 
 fn sql_cursor_current(db: SqlState, rows: SqlRows) -> Result[void, SqlRuntimeErr] {
-    if rows.epoch != 0 && (db.lease == None || db.epoch != rows.epoch) {
+    if rows.epoch != 0 && (db.owner == 0 || db.epoch != rows.epoch) {
         return Err(sql_error("SELECT cursor's transaction has ended"))
     }
     return Ok(void)
