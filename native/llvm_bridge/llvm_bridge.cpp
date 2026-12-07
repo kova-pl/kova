@@ -32,6 +32,7 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Target/TargetMachine.h>
 #include <llvm/TargetParser/Host.h>
+#include <llvm/TargetParser/Triple.h>
 #include <llvm/AsmParser/SlotMapping.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/Object/Archive.h>
@@ -171,10 +172,16 @@ bool matches_split_dwarf(const llvm::Module& module, llvm::StringRef published_n
 
 void initialize_targets() {
     static const bool initialized = [] {
-        llvm::InitializeAllTargets();
-        llvm::InitializeAllTargetMCs();
-        llvm::InitializeAllAsmPrinters();
-        llvm::InitializeAllAsmParsers();
+        llvm::InitializeNativeTarget();
+        llvm::InitializeNativeTargetAsmPrinter();
+        llvm::InitializeNativeTargetAsmParser();
+#ifdef KEEL_LLVM_BRIDGE_HAS_WASM
+        LLVMInitializeWebAssemblyTargetInfo();
+        LLVMInitializeWebAssemblyTarget();
+        LLVMInitializeWebAssemblyTargetMC();
+        LLVMInitializeWebAssemblyAsmPrinter();
+        LLVMInitializeWebAssemblyAsmParser();
+#endif
         return true;
     }();
     (void)initialized;
@@ -563,14 +570,36 @@ bool host_compatible(const llvm::Triple& target) {
             target.getEnvironment() == host.getEnvironment());
 }
 
-Status create_layout_cgu(const char* requested, keel_llvm_bridge_cgu** out_cgu, Error* error) {
-    const auto triple = nonempty(requested) ? llvm::Triple::normalize(requested) : host_triple().str();
+Status resolve_layout(const char* requested, std::string& triple, std::string& layout, Error* error) {
+    triple = nonempty(requested) ? llvm::Triple::normalize(requested) : host_triple().str();
     const llvm::Triple target(triple);
     const keel_llvm_bridge_target_kind kind = target.isWasm()
         ? (target.isArch64Bit() ? KEEL_LLVM_BRIDGE_WASM64 : KEEL_LLVM_BRIDGE_WASM32)
         : KEEL_LLVM_BRIDGE_NATIVE;
     const keel_llvm_bridge_cgu_options options{{kind, triple.c_str()}, 0, 0, nullptr};
-    return keel_llvm_bridge_cgu_create(&options, out_cgu, error);
+    keel_llvm_bridge_cgu* handle = nullptr;
+    const auto status = keel_llvm_bridge_cgu_create(&options, &handle, error);
+    if (status == KEEL_LLVM_BRIDGE_OK) {
+        const std::unique_ptr<keel_llvm_bridge_cgu> cgu(handle);
+        triple = cgu->triple;
+        layout = cgu->data_layout;
+        return status;
+    }
+
+    // ABI inspection of supported native triples needs only a data layout.
+    if (status == KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET &&
+        (target.getArch() == llvm::Triple::aarch64 || target.getArch() == llvm::Triple::x86_64) &&
+        ((target.isMacOSX() && target.isOSBinFormatMachO()) ||
+         (target.isOSLinux() && target.isOSBinFormatELF()) ||
+         (target.isOSWindows() && target.isOSBinFormatCOFF()))) {
+        layout = target.computeDataLayout();
+        if (!layout.empty()) {
+            if (error)
+                error->message[0] = '\0';
+            return KEEL_LLVM_BRIDGE_OK;
+        }
+    }
+    return status;
 }
 
 Status invalid_assembly(const llvm::SMDiagnostic& diagnostic, Error* error) {
@@ -701,12 +730,11 @@ Status keel_llvm_bridge_canonical_layout_target(const char* triple, char* buf, s
     const auto status = call_bridge(nullptr, [&]() -> Status {
         if (!buf || !cap)
             return KEEL_LLVM_BRIDGE_INVALID_ARGUMENT;
-        keel_llvm_bridge_cgu* handle = nullptr;
-        if (const auto status = create_layout_cgu(triple, &handle, nullptr); status != KEEL_LLVM_BRIDGE_OK)
+        std::string resolved, data_layout;
+        if (const auto status = resolve_layout(triple, resolved, data_layout, nullptr); status != KEEL_LLVM_BRIDGE_OK)
             return status;
-        const std::unique_ptr<keel_llvm_bridge_cgu> cgu(handle);
-        const auto layout = cgu->machine->createDataLayout();
-        const auto description = cgu->triple + " " + std::to_string(layout.getPointerSize()) +
+        const llvm::DataLayout layout(data_layout);
+        const auto description = resolved + " " + std::to_string(layout.getPointerSize()) +
                                  (layout.isLittleEndian() ? " little" : " big");
         return copy_output(description, buf, cap, nullptr);
     });
@@ -727,23 +755,23 @@ Status keel_llvm_bridge_layout_query(const char* triple, const char* ir_decls, c
     return call_bridge(error, [&]() -> Status {
         if (!nonempty(type_name) || !out_size || !out_align || !out_field_offsets_json || !json_cap)
             return fail(error, KEEL_LLVM_BRIDGE_INVALID_ARGUMENT, "layout query requires a type and all outputs");
-        keel_llvm_bridge_cgu* handle = nullptr;
-        if (const auto status = create_layout_cgu(triple, &handle, error); status != KEEL_LLVM_BRIDGE_OK)
+        std::string resolved, data_layout;
+        if (const auto status = resolve_layout(triple, resolved, data_layout, error); status != KEEL_LLVM_BRIDGE_OK)
             return status;
-        const std::unique_ptr<keel_llvm_bridge_cgu> cgu(handle);
-        const auto layout = cgu->machine->createDataLayout();
+        const llvm::DataLayout layout(data_layout);
+        llvm::LLVMContext context;
         llvm::SMDiagnostic diagnostic;
         llvm::SlotMapping slots;
         const auto buffer = llvm::MemoryBuffer::getMemBuffer(ir_decls ? ir_decls : "", "<layout declarations>");
-        const auto module = llvm::parseAssembly(buffer->getMemBufferRef(), diagnostic, cgu->context, &slots,
-            [&](llvm::StringRef, llvm::StringRef) -> std::optional<std::string> { return cgu->data_layout; });
+        const auto module = llvm::parseAssembly(buffer->getMemBufferRef(), diagnostic, context, &slots,
+            [&](llvm::StringRef, llvm::StringRef) -> std::optional<std::string> { return data_layout; });
         if (!module)
             return invalid_assembly(diagnostic, error);
 
         const auto name = llvm::StringRef(type_name).trim();
         // parseType parses value types, so LLVM's result-only void needs
         // to be obtained directly from the context.
-        auto* type = name == "void" ? llvm::Type::getVoidTy(cgu->context)
+        auto* type = name == "void" ? llvm::Type::getVoidTy(context)
                                     : llvm::parseType(type_name, diagnostic, *module, &slots);
         if (!type)
             type = slots.NamedTypes.lookup(name);

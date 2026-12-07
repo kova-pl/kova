@@ -22,8 +22,9 @@ configuration until the root has discovered LLVM/LLD, created `keel_llvm_bridge`
 defined `_keel_backend_rsp`, `_keel_stage1_exe` and
 `_keel_public_exe` with their bootstrap commands, found Python3, and enabled CTest.
 It replaces LLVM/LLD entries in both the private and propagated static link
-lists, preserving other dependencies. No compiler source changes are required:
-the backend already initializes only native and WebAssembly targets.
+lists, preserving other dependencies. The bridge registers only the native
+and WebAssembly code generators. LLVM's target layouts still support ABI
+inspection of the other supported 64-bit native triples.
 
 ## Required toolchain
 

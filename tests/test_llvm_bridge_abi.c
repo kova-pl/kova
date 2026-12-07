@@ -632,6 +632,50 @@ static void test_link_validation(void)
 #endif
 }
 
+static void test_foreign_targets_and_layout_queries(void)
+{
+    const char *foreign_triples[] = {
+        "riscv64-unknown-linux-gnu",
+        "amdgcn-amd-amdhsa",
+        "nvptx64-nvidia-cuda",
+        "powerpc64le-unknown-linux-gnu",
+        "s390x-ibm-linux-gnu",
+        "hexagon-unknown-elf",
+#if defined(__aarch64__) || defined(_M_ARM64)
+        "x86_64-unknown-linux-gnu",
+#else
+        "aarch64-unknown-linux-gnu",
+#endif
+    };
+    const char *layout_triples[] = {
+        "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu",
+        "arm64-apple-darwin", "x86_64-pc-windows-msvc",
+    };
+    size_t i;
+
+    for (i = 0; i < sizeof(foreign_triples) / sizeof(foreign_triples[0]); ++i) {
+        const keel_llvm_bridge_cgu_options options = {
+            {KEEL_LLVM_BRIDGE_NATIVE, foreign_triples[i]}, 0, 1, NULL
+        };
+        keel_llvm_bridge_cgu *cgu = NULL;
+        STATUS(keel_llvm_bridge_cgu_create(&options, &cgu, &error),
+               KEEL_LLVM_BRIDGE_UNSUPPORTED_TARGET);
+        CHECK(cgu == NULL);
+    }
+
+    for (i = 0; i < sizeof(layout_triples) / sizeof(layout_triples[0]); ++i) {
+        char canonical[256], offsets[128];
+        uint64_t size, align;
+        CHECK(keel_llvm_bridge_canonical_layout_target(
+                  layout_triples[i], canonical, sizeof(canonical)) == KEEL_LLVM_BRIDGE_OK);
+        CHECK(strstr(canonical, " 8 little") != NULL);
+        STATUS(keel_llvm_bridge_layout_query(
+                   layout_triples[i], "%Pair = type { i8, [15 x i8], i64 }", "%Pair",
+                   &size, &align, offsets, sizeof(offsets), &error), KEEL_LLVM_BRIDGE_OK);
+        CHECK(size == 24 && align == 8 && strcmp(offsets, "[0,1,16]") == 0);
+    }
+}
+
 #if defined(KEEL_LLVM_BRIDGE_TEST_WASM) && !defined(_WIN32)
 static void test_worker_self_exec(const char *directory)
 {
@@ -720,9 +764,7 @@ int main(int argc, char **argv)
     test_wasm(argv[1], KEEL_LLVM_BRIDGE_WASM32, argv[2]);
     test_wasm(argv[1], KEEL_LLVM_BRIDGE_WASM64, argv[2]);
 #endif
-#ifdef KEEL_LLVM_BRIDGE_TEST_X86
-    test_x86_target();
-#endif
+    test_foreign_targets_and_layout_queries();
     test_link_validation();
 #if defined(KEEL_LLVM_BRIDGE_TEST_WASM) && !defined(_WIN32)
     test_worker_self_exec(argv[1]);
