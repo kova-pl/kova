@@ -60,6 +60,11 @@ The SDK is usable only when all of these agree:
 Changing the bridge's C ABI requires a new `abi_version`; changing only the
 implementation does not. Never silently substitute a different target or ABI.
 
+Executables that use bridge object emission or linking must handle
+`__internal_llvm_worker <request>` at their entry point. Pass the request path to
+`keel_llvm_bridge_worker_entry` and return its exit code. The bridge launches the
+same executable for each isolated LLVM or LLD operation.
+
 ## Stage-0 anchor
 
 `bootstrap.lock` and `bootstrap.lock.example` use schema version 1:

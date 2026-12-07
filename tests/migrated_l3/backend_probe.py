@@ -24,6 +24,17 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
         driver.write_text(driver.read_text(encoding="utf-8").replace(
             "\nfn main(", "\nfn compiler_main(", 1,
         ), encoding="utf-8")
+    else:
+        source += '\nextern "C" fn keel_llvm_bridge_worker_entry(request_path: String) -> i32\n'
+    # Self-linked probe executables call the bridge directly.
+    entry_signature = "\nfn main() -> i64 {"
+    if entry_signature not in source:
+        raise ValueError("the backend probe must declare fn main() -> i64")
+    source = source.replace(entry_signature, entry_signature + """
+    if (unsafe { keel_argc() }) == 3 && (unsafe { keel_argv(1) }) == "__internal_llvm_worker" {
+        return builtin.to[i64](unsafe { keel_llvm_bridge_worker_entry(keel_argv(2)) })
+    }
+""", 1)
     entry = stage1 / "backend-probe.keel"
     entry.write_text(source, encoding="utf-8")
     output = work / ("backend-probe" + compiler.suffix)

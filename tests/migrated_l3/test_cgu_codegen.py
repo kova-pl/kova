@@ -255,12 +255,12 @@ class CguCodegenTests(unittest.TestCase):
     def prepare(cls, directory, probe_harness):
         cls.suite = Path(directory).resolve()
         cls.env = dict(os.environ)
-        for name in ("KEEL_BRIDGE_WORKER_NO_CACHE", "KEEL_CGU_COUNT", "KEEL_CGU_JOBS",
-                     "KEEL_CORO_MODE", "KEEL_SANITIZE_MEM", "KEEL_TEST_CGU_COMPILER_DIGEST"):
+        for name in ("KOVA_LLVM_BRIDGE_WORKER_EXE", "KEEL_BRIDGE_WORKER_NO_CACHE",
+                     "KEEL_CGU_COUNT", "KEEL_CGU_JOBS", "KEEL_CORO_MODE",
+                     "KEEL_SANITIZE_MEM", "KEEL_TEST_CGU_COMPILER_DIGEST"):
             cls.env.pop(name, None)
         cls.env.update(
             KEEL_BACKEND_RSP=str(cls.backend_rsp),
-            KEEL_BRIDGE_WORKER_CACHE_DIR=str(cls.suite / "bridge-workers"),
             KEEL_CACHE_DIR=str(cls.suite / "cache"),
             KEEL_CGU_CACHE="1",
             KEEL_FRONTEND_CACHE="0",

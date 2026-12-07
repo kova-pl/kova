@@ -18,12 +18,13 @@ cache variable to the Release presets:
 
 The module immediately replaces stale `KEEL_LLVM_TARGETS` cache values, before
 the root maps components from a newly selected LLVM installation. It defers link
-configuration until the root has discovered LLVM/LLD, created `keel_llvm_bridge` and
-`keel_llvm_bridge_worker`, defined `_keel_backend_rsp`, `_keel_stage1_exe` and
+configuration until the root has discovered LLVM/LLD, created `keel_llvm_bridge`,
+defined `_keel_backend_rsp`, `_keel_stage1_exe` and
 `_keel_public_exe` with their bootstrap commands, found Python3, and enabled CTest.
 It replaces LLVM/LLD entries in both the private and propagated static link
-lists, preserving other dependencies. No compiler source changes are required:
-the backend already initializes only native and WebAssembly targets.
+lists, preserving other dependencies. The bridge registers only the native
+and WebAssembly code generators. LLVM's target layouts still support ABI
+inspection of the other supported 64-bit native triples.
 
 ## Required toolchain
 
@@ -72,7 +73,10 @@ caches and removes them afterward.
 The host owns the full acceptance run with its isolated toolchain/environment:
 
 ```sh
-cmake --preset macos-arm64-release
+cmake --preset macos-arm64-release -DKEEL_LLVM_RELEASE=ON \
+  -DLLVM_DIR="$LLVM_INSTALL/lib/cmake/llvm" -DLLD_DIR="$LLVM_INSTALL/lib/cmake/lld" \
+  -DKEEL_WASM_CLANG="$(brew --prefix llvm)/bin/clang" \
+  -DKEEL_WASM_AR="$(brew --prefix llvm)/bin/llvm-ar"
 cmake --build --preset macos-arm64-release
 ctest --preset macos-arm64-release --output-on-failure
 ```

@@ -6,6 +6,8 @@
 
 int main(int argc, char **argv) {
     uint32_t level;
+    if (argc == 3 && strcmp(argv[1], "__internal_llvm_worker") == 0)
+        return (int)keel_llvm_bridge_worker_entry(argv[2]);
     if (argc < 7 || strcmp(argv[5], "--") != 0 ||
         (strcmp(argv[4], "--opt=0") != 0 && strcmp(argv[4], "--opt=2") != 0 &&
          strcmp(argv[4], "--release") != 0)) {
