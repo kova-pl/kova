@@ -14,7 +14,6 @@ fn lil_c_type(m: LilLowerer, ty: String) -> Result[String, String] {
         if info.kind != "STRUCT_C" { return Err("foreign record lacks repr(c): " + ty) }
         return lil_type(m, ty)
     }
-    if ty == "$lil.path_view" && lil_win64_c_abi(m) { return Ok("ptr") }
     if str_starts_with(ty, "enum:") || str_starts_with(ty, "res:") || str_starts_with(ty, "opt:") ||
        str_starts_with(ty, "slice:") || str_starts_with(ty, "closure:") {
         return Err("foreign aggregate ABI requires an adapter for " + ty)
@@ -22,49 +21,31 @@ fn lil_c_type(m: LilLowerer, ty: String) -> Result[String, String] {
     return lil_type(m, ty)
 }
 
-fn lil_win64_c_abi(m: LilLowerer) -> bool {
-    let triple = m.options.target.triple
-    return str_starts_with(triple, "x86_64-") && contains(triple, "-windows-")
+enum LilCAbi { SysV, Aapcs64, Win64, Wasm }
+enum LilAbiPass { Direct, Sret, CallerCopy, Byval }
+
+fn lil_c_target(target: LilTarget) -> LilCAbi {
+    if target.kind != 1 { return LilCAbi.Wasm }
+    if str_starts_with(target.triple, "aarch64") || str_starts_with(target.triple, "arm64") {
+        return LilCAbi.Aapcs64
+    }
+    if contains(target.triple, "-windows-") { return LilCAbi.Win64 }
+    return LilCAbi.SysV
 }
 
-fn lil_win64_indirect_size(size: i64) -> bool {
-    return size > 8 || (size & (size - 1)) != 0
-}
-
-fn lil_foreign_indirect_record(m: LilLowerer, ty: String) -> Result[bool, String] {
-    if !str_starts_with(ty, "struct:") || !lil_win64_c_abi(m) { return Ok(false) }
-    let _llvm = try lil_c_type(m, ty)
-    return Ok(lil_win64_indirect_size((try lil_layout(m, ty, 0)).size))
-}
-
-fn lil_foreign_sret(m: LilLowerer, ty: String) -> Result[String, String] {
-    if !(try lil_foreign_indirect_record(m, ty)) { return Ok("") }
-    let layout = try lil_layout(m, ty, 0)
-    return Ok("ptr sret(" + (try lil_type(m, ty)) + ") align " + i64_text(layout.align))
-}
-
-fn lil_c_attr(m: LilLowerer, ty: String) -> String {
-    let bits = lil_integer_bits(m, ty)
-    if ty == "bool" { return "zeroext" }
-    if bits != 8 && bits != 16 { return "" }
-    let triple = m.options.target.triple
-    if m.options.target.kind == 1 && !contains(triple, "windows") &&
-       (str_starts_with(triple, "x86_64") || str_starts_with(triple, "arm64-apple") ||
-        str_starts_with(triple, "aarch64-apple")) {
+fn lil_c_attr(target: LilTarget, family: LilCAbi, ty: String, bits: i64) -> String {
+    let narrow_ext = family == LilCAbi.SysV || family == LilCAbi.Wasm ||
+                     (family == LilCAbi.Aapcs64 && contains(target.triple, "-apple-"))
+    if ty == "bool" { return if narrow_ext || family == LilCAbi.Win64 { "zeroext" } else { "" } }
+    if narrow_ext && (bits == 8 || bits == 16) {
         return if lil_unsigned(ty) { "zeroext" } else { "signext" }
     }
     return ""
 }
 
-fn lil_c_ret(m: LilLowerer, ty: String) -> Result[String, String] {
-    if try lil_foreign_indirect_record(m, ty) { return Ok("void") }
-    let attr = lil_c_attr(m, ty)
-    return Ok((if attr == "" { "" } else { attr + " " }) + (try lil_c_type(m, ty)))
-}
-
-fn lil_c_param(m: LilLowerer, ty: String) -> Result[String, String] {
-    let attr = lil_c_attr(m, ty)
-    return Ok((try lil_c_type(m, ty)) + (if attr == "" { "" } else { " " + attr }))
+fn lil_c_scalar_return(target: LilTarget, ty: String, llvm: String, bits: i64) -> String {
+    let attr = lil_c_attr(target, lil_c_target(target), ty, bits)
+    return (if attr == "" { "" } else { attr + " " }) + llvm
 }
 
 fn lil_foreign_symbol(m: LilLowerer, f: LilFunction) -> String {
@@ -106,8 +87,7 @@ fn lil_foreign_type(m: LilLowerer, f: LilFunction, index: i64, ty: String) -> St
     return ty
 }
 
-fn lil_foreign_argument(b: LilBody, f: LilFunction, index: i64, value: LilValue) -> Result[LilValue, String] {
-    let ty = lil_foreign_type(b.module, f, index, value.ty)
+fn lil_foreign_value(b: LilBody, f: LilFunction, value: LilValue, ty: String) -> Result[LilValue, String] {
     if lil_is_text(value.ty) {
         if lil_is_text(f.ty) { return lil_string_address(b, value) }
         return lil_as_cstr(b, value)
@@ -117,21 +97,7 @@ fn lil_foreign_argument(b: LilBody, f: LilFunction, index: i64, value: LilValue)
         let address = try lil_string_view(b, text)
         let length = try lil_extract(b, value, "usize", "1")
         let partial = try lil_insert(b, LilValue { ty: ty, ir: "zeroinitializer" }, address, "0")
-        let span = try lil_insert(b, partial, length, "1")
-        if lil_win64_c_abi(b.module) {
-            // Win64 passes the C path span through a caller-owned, aligned slot.
-            let slot = lil_raw_alloca(b, try lil_type(b.module, ty), 16)
-            try lil_store(b, LilPlace { ty: ty, ptr: slot, alignment: 16 }, span)
-            return Ok(LilValue { ty: "ptr:void", ir: slot })
-        }
-        return Ok(span)
-    }
-    if try lil_foreign_indirect_record(b.module, ty) {
-        // Win64 passes a pointer to a caller-owned, 16-byte-aligned copy.
-        let alignment = lil_max(16, lil_alignment(b.module, ty))
-        let slot = lil_raw_alloca(b, try lil_type(b.module, ty), alignment)
-        try lil_store(b, LilPlace { ty: ty, ptr: slot, alignment: alignment }, value)
-        return Ok(LilValue { ty: "ptr:void", ir: slot })
+        return lil_insert(b, partial, length, "1")
     }
     return lil_cast(b, value, ty)
 }
@@ -221,17 +187,16 @@ fn lil_foreign_declare(m: LilLowerer, f: LilFunction, name: String) -> Result[vo
         }
         return Ok(void)
     }
-    return lil_declare(m, lil_foreign_symbol(m, f), try lil_c_ret(m, lil_foreign_type(m, f, -1, f.ty)),
-                       try lil_signature(m, f, false, true), f.attrs)
+    return lil_foreign_prototype(m, f)
 }
 
-// C exports classify native register pieces and caller storage before emitting the wrapper.
+// Classification consumes the LLVM layout and returns the physical passing mode and register pieces.
 
 struct LilAbiPiece { llvm: String, offset: i64, size: i64 }
 struct LilAbiLeaf { llvm: String, offset: i64, size: i64, align: i64 }
-struct LilAbiArg { indirect: bool, byval: bool, text: bool, extend: String, layout: LilLayout }
+struct LilAbiArg { mode: LilAbiPass, extend: String, layout: LilLayout }
 
-fn lil_c_abi_leaves(m: LilLowerer, ty: String, offset: i64, leaves: Vec[LilAbiLeaf]) -> Result[void, String] {
+fn lil_c_abi_leaves(m: LilLowerer, ty: String, offset: i64, leaves: Vec[LilAbiLeaf], limit: i64) -> Result[void, String] {
     let metric = try lil_layout(m, ty, 0)
     if metric.size == 0 { return Ok(void) }
     if !str_starts_with(ty, "struct:") {
@@ -244,7 +209,10 @@ fn lil_c_abi_leaves(m: LilLowerer, ty: String, offset: i64, leaves: Vec[LilAbiLe
         let size = (try lil_layout(m, elem, 0)).size
         let count = try lil_nat(try lil_word(m, info.array, 3))
         if size == 0 { return Ok(void) }
-        for index in 0..count { try lil_c_abi_leaves(m, elem, offset + size * index, leaves) }
+        for index in 0..count {
+            try lil_c_abi_leaves(m, elem, offset + size * index, leaves, limit)
+            if leaves.len() >= limit { break }
+        }
         return Ok(void)
     }
     let mut cursor = info.node + 3
@@ -252,10 +220,12 @@ fn lil_c_abi_leaves(m: LilLowerer, ty: String, offset: i64, leaves: Vec[LilAbiLe
     while cursor < lil_next(m, info.node) {
         if lil_text(m, cursor) == "[" || lil_text(m, cursor) == "]" { cursor += 1; continue }
         let field = try lil_parameter(m, cursor, false)
-        let layout = try lil_layout(m, field.ty, 0)
+        let field_ty = lil_struct_field_type(ty, field)
+        let layout = try lil_layout(m, field_ty, 0)
         let align = lil_max(if info.packed { 1 } else { layout.align }, lil_field_alignment(m, ty, field.name))
         let pos = lil_aligned(consumed, align)
-        try lil_c_abi_leaves(m, field.ty, offset + pos, leaves)
+        try lil_c_abi_leaves(m, field_ty, offset + pos, leaves, limit)
+        if leaves.len() >= limit { break }
         consumed = pos + layout.size
         cursor = field.next
     }
@@ -271,79 +241,55 @@ fn lil_c_abi_regs(mut regs: Vec[i64], integer: i64, floating: i64) -> bool {
     return true
 }
 
-fn lil_c_abi_indirect(layout: LilLayout, pieces: Vec[LilAbiPiece], regs: Vec[i64],
-                     result: bool, sysv: bool, wasm: bool) -> LilAbiArg {
-    while !pieces.is_empty() { let _piece = pieces.pop() }
-    pieces.push(LilAbiPiece { llvm: "ptr", offset: 0, size: 0 })
-    if result && sysv { let _sret = lil_c_abi_regs(regs, 1, 0) }
-    return LilAbiArg { indirect: true, byval: !result && (sysv || wasm), text: false, extend: "", layout: layout }
+fn lil_c_regs() -> Vec[i64] {
+    let regs = Vec[i64].new()
+    regs.push(6)
+    regs.push(8)
+    return regs
 }
 
-fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: Vec[i64], pieces: Vec[LilAbiPiece]) -> Result[LilAbiArg, String] {
-    let triple = m.options.target.triple
-    let wasm = m.options.target.kind != 1
-    let arm = str_starts_with(triple, "aarch64") || str_starts_with(triple, "arm64")
-    let windows = contains(triple, "windows")
-    let sysv = !arm && !windows && !wasm
-    let layout = try lil_layout(m, ty, 0)
-    let mut abi = LilAbiArg { indirect: false, byval: false, text: lil_is_text(ty), extend: "", layout: layout }
-    if ty == "void" { return Ok(abi) }
-    let llvm = try lil_c_type(m, ty)
-    if !str_starts_with(ty, "struct:") {
-        if !wasm { abi.extend = lil_c_attr(m, ty) }
-        pieces.push(LilAbiPiece { llvm: llvm, offset: 0, size: layout.size })
-        if sysv && !result {
-            let _reg = if lil_float(ty) { lil_c_abi_regs(regs, 0, 1) }
-                       else { lil_c_abi_regs(regs, if lil_integer_bits(m, ty) == 128 { 2 } else { 1 }, 0) }
+fn lil_c_indirect(family: LilCAbi, result: bool) -> LilAbiPass {
+    if result { return LilAbiPass.Sret }
+    if family == LilCAbi.SysV || family == LilCAbi.Wasm { return LilAbiPass.Byval }
+    return LilAbiPass.CallerCopy
+}
+
+fn lil_c_piece(llvm: String, size: i64) -> LilAbiPiece {
+    return LilAbiPiece { llvm: llvm, offset: 0, size: size }
+}
+
+fn lil_c_aapcs_record(layout: LilLayout, llvm: String, result: bool,
+                      leaves: Vec[LilAbiLeaf], pieces: Vec[LilAbiPiece]) -> LilAbiPass {
+    // A homogeneous floating-point aggregate uses one FP register per member.
+    if !leaves.is_empty() && leaves.len() <= 4 {
+        let first = leaves.index_get(0)
+        let mut hfa = (first.llvm == "float" || first.llvm == "double") && first.size * leaves.len() == layout.size
+        let mut i = 0
+        for leaf in leaves {
+            hfa = hfa && leaf.llvm == first.llvm && leaf.offset == i * first.size
+            i += 1
         }
-        return Ok(abi)
+        if hfa {
+            let physical = if result { llvm } else { "[" + i64_text(leaves.len()) + " x " + first.llvm + "]" }
+            pieces.push(lil_c_piece(physical, layout.size))
+            return LilAbiPass.Direct
+        }
     }
-    if layout.size == 0 { return Ok(abi) }
-    if windows && !arm {
-        if lil_win64_indirect_size(layout.size) {
-            return Ok(lil_c_abi_indirect(layout, pieces, regs, result, sysv, wasm))
-        }
-        pieces.push(LilAbiPiece { llvm: "i" + i64_text(layout.size * 8), offset: 0, size: layout.size })
-        return Ok(abi)
+    if layout.size > 16 { return lil_c_indirect(LilCAbi.Aapcs64, result) }
+    if layout.size <= 8 {
+        let size = if result { layout.size } else { 8 }
+        pieces.push(lil_c_piece("i" + i64_text(size * 8), size))
+    } else {
+        pieces.push(lil_c_piece(if layout.align >= 16 { "i128" } else { "[2 x i64]" }, 16))
     }
-    if sysv && layout.size > 16 { return Ok(lil_c_abi_indirect(layout, pieces, regs, result, sysv, wasm)) }
-    if arm && layout.size > 32 { return Ok(lil_c_abi_indirect(layout, pieces, regs, result, sysv, wasm)) }
-    let leaves = Vec[LilAbiLeaf].new()
-    defer leaves.destroy()
-    try lil_c_abi_leaves(m, ty, 0, leaves)
-    if wasm {
-        if leaves.len() == 1 {
-            let leaf = leaves.index_get(0)
-            if leaf.offset == 0 && leaf.size == layout.size && leaf.llvm != "i128" {
-                pieces.push(LilAbiPiece { llvm: leaf.llvm, offset: 0, size: leaf.size })
-                return Ok(abi)
-            }
-        }
-        return Ok(lil_c_abi_indirect(layout, pieces, regs, result, sysv, wasm))
-    }
-    if arm {
-        if !leaves.is_empty() && leaves.len() <= 4 {
-            let first = leaves.index_get(0)
-            let mut hfa = (first.llvm == "float" || first.llvm == "double") && first.size * leaves.len() == layout.size
-            let mut i = 0
-            for leaf in leaves {
-                hfa = hfa && leaf.llvm == first.llvm && leaf.offset == i * first.size
-                i += 1
-            }
-            if hfa {
-                let physical = if result { llvm } else { "[" + i64_text(leaves.len()) + " x " + first.llvm + "]" }
-                pieces.push(LilAbiPiece { llvm: physical, offset: 0, size: layout.size })
-                return Ok(abi)
-            }
-        }
-        if layout.size > 16 { return Ok(lil_c_abi_indirect(layout, pieces, regs, result, sysv, wasm)) }
-        if layout.size <= 8 {
-            let size = if result { layout.size } else { 8 }
-            pieces.push(LilAbiPiece { llvm: "i" + i64_text(size * 8), offset: 0, size: size })
-        } else {
-            pieces.push(LilAbiPiece { llvm: if layout.align >= 16 { "i128" } else { "[2 x i64]" }, offset: 0, size: 16 })
-        }
-        return Ok(abi)
+    return LilAbiPass.Direct
+}
+
+fn lil_c_sysv_record(layout: LilLayout, result: bool, leaves: Vec[LilAbiLeaf],
+                     regs: Vec[i64], pieces: Vec[LilAbiPiece]) -> LilAbiPass {
+    // An unaligned member or an exhausted register class sends the whole record to memory.
+    for leaf in leaves {
+        if leaf.offset % leaf.align != 0 { return lil_c_indirect(LilCAbi.SysV, result) }
     }
     let mut byte = 0
     let mut integer = 0
@@ -352,19 +298,20 @@ fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: Vec[i64], pieces: Ve
         let mut ints = false
         let mut singles = 0
         let mut fp = ""
+        let mut end = byte
         for leaf in leaves {
             if leaf.offset >= byte + 8 || leaf.offset + leaf.size <= byte { continue }
-            if leaf.offset % leaf.align != 0 { return Ok(lil_c_abi_indirect(layout, pieces, regs, result, sysv, wasm)) }
+            end = lil_max(end, leaf.offset + leaf.size)
             if leaf.llvm == "float" || leaf.llvm == "double" {
                 fp = leaf.llvm
                 if leaf.llvm == "float" { singles += 1 }
             } else { ints = true }
         }
-        if ints || fp == "" {
-            let size = if layout.size - byte < 8 { layout.size - byte } else { 8 }
+        if ints {
+            let size = if end - byte < 8 { end - byte } else { 8 }
             pieces.push(LilAbiPiece { llvm: "i" + i64_text(size * 8), offset: byte, size: size })
             integer += 1
-        } else {
+        } else if fp != "" {
             let physical = if singles == 2 { "<2 x float>" } else { fp }
             pieces.push(LilAbiPiece { llvm: physical, offset: byte, size: if physical == "float" { 4 } else { 8 } })
             floating += 1
@@ -372,77 +319,337 @@ fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: Vec[i64], pieces: Ve
         byte += 8
     }
     if !result && !lil_c_abi_regs(regs, integer, floating) {
-        return Ok(lil_c_abi_indirect(layout, pieces, regs, result, sysv, wasm))
+        pieces.clear()
+        return LilAbiPass.Byval
+    }
+    return LilAbiPass.Direct
+}
+
+fn lil_c_abi(m: LilLowerer, ty: String, result: bool, regs: Vec[i64], pieces: Vec[LilAbiPiece]) -> Result[LilAbiArg, String] {
+    let family = lil_c_target(m.options.target)
+    let llvm = try lil_c_type(m, ty)
+    let word_size = lil_pointer_bits(m) / 8
+    let layout = if lil_is_text(ty) { LilLayout { size: word_size, align: word_size } }
+        else if ty == "$lil.path_view" { LilLayout { size: word_size * 2, align: word_size } }
+        else { try lil_layout(m, ty, 0) }
+    let mut abi = LilAbiArg { mode: LilAbiPass.Direct, extend: "", layout: layout }
+    if layout.size == 0 { return Ok(abi) }
+    // The scoped-read runtime adapter preserves its existing LLVM span signature.
+    if ty == "$lil.path_view" && family == LilCAbi.Win64 {
+        abi.mode = LilAbiPass.CallerCopy
+        return Ok(abi)
+    }
+    if !str_starts_with(ty, "struct:") {
+        let bits = lil_integer_bits(m, ty)
+        abi.extend = lil_c_attr(m.options.target, family, ty, bits)
+        pieces.push(lil_c_piece(llvm, layout.size))
+        if family == LilCAbi.SysV && !result {
+            let _reg = if lil_float(ty) { lil_c_abi_regs(regs, 0, 1) }
+                else { lil_c_abi_regs(regs, if bits == 128 || ty == "$lil.path_view" { 2 } else { 1 }, 0) }
+        }
+        return Ok(abi)
+    }
+    if family == LilCAbi.Win64 {
+        let size = layout.size
+        // COFF passes only power-of-two records of up to eight bytes in a register.
+        if size <= 8 && (size & (size - 1)) == 0 { pieces.push(lil_c_piece("i" + i64_text(size * 8), size)) }
+        else { abi.mode = lil_c_indirect(family, result) }
+        return Ok(abi)
+    }
+    if (family == LilCAbi.SysV && layout.size > 16) || (family == LilCAbi.Aapcs64 && layout.size > 32) {
+        abi.mode = lil_c_indirect(family, result)
+    } else {
+        let leaves = Vec[LilAbiLeaf].new()
+        defer leaves.destroy()
+        try lil_c_abi_leaves(m, ty, 0, leaves, if family == LilCAbi.Wasm { 2 } else { 32 })
+        if family == LilCAbi.Wasm {
+            abi.mode = lil_c_indirect(family, result)
+            if leaves.len() == 1 {
+                let leaf = leaves.index_get(0)
+                if leaf.offset == 0 && leaf.size == layout.size && leaf.llvm != "i128" {
+                    pieces.push(lil_c_piece(leaf.llvm, leaf.size))
+                    abi.mode = LilAbiPass.Direct
+                }
+            }
+        } else if family == LilCAbi.Aapcs64 {
+            abi.mode = lil_c_aapcs_record(layout, llvm, result, leaves, pieces)
+        } else { abi.mode = lil_c_sysv_record(layout, result, leaves, regs, pieces) }
+    }
+    if abi.mode == LilAbiPass.Sret && family == LilCAbi.SysV {
+        let _sret = lil_c_abi_regs(regs, 1, 0)
     }
     return Ok(abi)
 }
 
-fn lil_abi_temp(b: LilBody, abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> String {
+fn lil_c_ret_type(abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> String {
+    if abi.mode == LilAbiPass.Sret || pieces.is_empty() { return "void" }
+    if pieces.len() == 1 { return pieces.index_get(0).llvm }
+    let types = Vec[String].new()
+    defer types.destroy()
+    for piece in pieces { types.push(piece.llvm) }
+    return "{ " + lil_join(types, ", ") + " }"
+}
+
+fn lil_c_ret_ext(abi: LilAbiArg) -> String {
+    return if abi.extend == "" { "" } else { abi.extend + " " }
+}
+
+fn lil_c_sret(m: LilLowerer, ty: String, abi: LilAbiArg) -> Result[String, String] {
+    return Ok("ptr sret(" + (try lil_type(m, ty)) + ") align " + i64_text(abi.layout.align))
+}
+
+fn lil_c_arg_align(m: LilLowerer, abi: LilAbiArg) -> i64 {
+    let family = lil_c_target(m.options.target)
+    if family == LilCAbi.Win64 { return lil_max(16, abi.layout.align) }
+    if family == LilCAbi.SysV && abi.mode == LilAbiPass.Byval { return lil_max(8, abi.layout.align) }
+    return abi.layout.align
+}
+
+fn lil_c_indirect_param(m: LilLowerer, ty: String, abi: LilAbiArg, attrs: bool) -> Result[String, String] {
+    if !attrs || abi.mode != LilAbiPass.Byval { return Ok("ptr") }
+    return Ok("ptr byval(" + (try lil_type(m, ty)) + ") align " + i64_text(lil_c_arg_align(m, abi)))
+}
+
+fn lil_c_param(llvm: String, abi: LilAbiArg, attrs: bool) -> String {
+    return llvm + (if attrs && abi.extend != "" { " " + abi.extend } else { "" })
+}
+
+fn lil_abi_temp_size(abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> i64 {
     let mut size = abi.layout.size
     for piece in pieces { size = lil_max(size, piece.offset + piece.size) }
-    return lil_raw_alloca(b, "[" + i64_text(size) + " x i8]", lil_max(1, abi.layout.align))
+    return size
+}
+
+fn lil_abi_temp(b: LilBody, abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> String {
+    return lil_raw_alloca(b, "[" + i64_text(lil_abi_temp_size(abi, pieces)) + " x i8]", abi.layout.align)
+}
+
+fn lil_abi_pack(b: LilBody, value: LilValue, abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> Result[String, String] {
+    let slot = lil_abi_temp(b, abi, pieces)
+    let size = lil_abi_temp_size(abi, pieces)
+    lil_instruction(b, "store [" + i64_text(size) + " x i8] zeroinitializer, ptr " + slot + ", align 1")
+    try lil_store(b, LilPlace { ty: value.ty, ptr: slot, alignment: abi.layout.align }, value)
+    return Ok(slot)
+}
+
+fn lil_abi_read_piece(b: LilBody, slot: String, piece: LilAbiPiece) -> String {
+    let address = lil_byte_address(b, slot, piece.offset)
+    return lil_value(b, "", "load " + piece.llvm + ", ptr " + address + ", align 1").ir
+}
+
+fn lil_abi_write_piece(b: LilBody, slot: String, piece: LilAbiPiece, value: String) {
+    let address = lil_byte_address(b, slot, piece.offset)
+    lil_instruction(b, "store " + piece.llvm + " " + value + ", ptr " + address + ", align 1")
+}
+
+fn lil_foreign_signature(m: LilLowerer, f: LilFunction, returned: String, abi_ret: LilAbiArg,
+                         regs: Vec[i64], attrs: bool) -> Result[String, String] {
+    let signature = Vec[String].new()
+    let pieces = Vec[LilAbiPiece].new()
+    defer signature.destroy()
+    defer pieces.destroy()
+    if abi_ret.mode == LilAbiPass.Sret {
+        signature.push(if attrs { try lil_c_sret(m, returned, abi_ret) } else { "ptr" })
+    }
+    let mut index = 0
+    let mut at = lil_arg(m, f.header, 2)
+    while at >= 0 && at < lil_next(m, f.header) {
+        if lil_text(m, at) == "[" || lil_text(m, at) == "]" { at += 1; continue }
+        if lil_text(m, at) == "..." { signature.push("..."); break }
+        let param = try lil_parameter(m, at, true)
+        let ty = lil_foreign_type(m, f, index, param.ty)
+        pieces.clear()
+        let abi = try lil_c_abi(m, ty, false, regs, pieces)
+        if abi.mode == LilAbiPass.Direct {
+            for piece in pieces { signature.push(lil_c_param(piece.llvm, abi, attrs)) }
+        } else {
+            signature.push(try lil_c_indirect_param(m, ty, abi, attrs))
+        }
+        at = param.next
+        index += 1
+    }
+    return Ok(lil_join(signature, ", "))
+}
+
+fn lil_foreign_prototype(m: LilLowerer, f: LilFunction) -> Result[void, String] {
+    let regs = lil_c_regs()
+    let pieces = Vec[LilAbiPiece].new()
+    defer regs.destroy()
+    defer pieces.destroy()
+    let ty = lil_foreign_type(m, f, -1, f.ty)
+    let abi = try lil_c_abi(m, ty, true, regs, pieces)
+    return lil_declare(m, lil_foreign_symbol(m, f), lil_c_ret_ext(abi) + lil_c_ret_type(abi, pieces),
+                       try lil_foreign_signature(m, f, ty, abi, regs, true), f.attrs)
+}
+
+fn lil_foreign_pass(b: LilBody, value: LilValue, abi: LilAbiArg, pieces: Vec[LilAbiPiece],
+                    arguments: Vec[String]) -> Result[void, String] {
+    let llvm = try lil_type(b.module, value.ty)
+    if abi.mode != LilAbiPass.Direct {
+        let alignment = lil_c_arg_align(b.module, abi)
+        let slot = lil_raw_alloca(b, llvm, alignment)
+        try lil_store(b, LilPlace { ty: value.ty, ptr: slot, alignment: alignment }, value)
+        arguments.push((try lil_c_indirect_param(b.module, value.ty, abi, true)) + " " + slot)
+    } else if pieces.len() == 1 && pieces.index_get(0).llvm == llvm {
+        arguments.push(lil_c_param(llvm, abi, true) + " " + value.ir)
+    } else if !pieces.is_empty() {
+        let slot = try lil_abi_pack(b, value, abi, pieces)
+        for piece in pieces { arguments.push(piece.llvm + " " + lil_abi_read_piece(b, slot, piece)) }
+    }
+    return Ok(void)
+}
+
+fn lil_foreign_result(b: LilBody, ty: String, abi: LilAbiArg, pieces: Vec[LilAbiPiece],
+                      ret: String, call: String) -> Result[LilValue, String] {
+    if ret == "void" {
+        lil_instruction(b, call)
+        return Ok(LilValue { ty: ty, ir: "zeroinitializer" })
+    }
+    let value = lil_value(b, ty, call)
+    if ret == (try lil_type(b.module, ty)) { return Ok(value) }
+    let slot = lil_abi_temp(b, abi, pieces)
+    let mut index = 0
+    for piece in pieces {
+        let item = if pieces.len() == 1 { value.ir } else {
+            lil_value(b, "", "extractvalue " + ret + " " + value.ir + ", " + i64_text(index)).ir
+        }
+        lil_abi_write_piece(b, slot, piece, item)
+        index += 1
+    }
+    return lil_load(b, LilPlace { ty: ty, ptr: slot, alignment: abi.layout.align })
+}
+
+fn lil_foreign_call(b: LilBody, f: LilFunction, name: String, at: i64, musttail: bool) -> Result[LilValue, String] {
+    if lil_is_text_ffi(name) { return lil_text_ffi(b, name, at) }
+    let m = b.module
+    let regs = lil_c_regs()
+    let ret_parts = Vec[LilAbiPiece].new()
+    let pieces = Vec[LilAbiPiece].new()
+    let arguments = Vec[String].new()
+    defer regs.destroy()
+    defer ret_parts.destroy()
+    defer pieces.destroy()
+    defer arguments.destroy()
+    let returned = lil_foreign_type(m, f, -1, f.ty)
+    let abi_ret = try lil_c_abi(m, returned, true, regs, ret_parts)
+    let result: Option[LilPlace] = if abi_ret.mode == LilAbiPass.Sret {
+        let slot = lil_raw_alloca(b, try lil_type(m, returned), abi_ret.layout.align)
+        arguments.push((try lil_c_sret(m, returned, abi_ret)) + " " + slot)
+        Some(LilPlace { ty: returned, ptr: slot, alignment: abi_ret.layout.align })
+    } else { None }
+
+    let end = lil_next(m, at)
+    let mut p = lil_arg(m, f.header, 2)
+    let mut a = lil_arg(m, at, 1)
+    let mut index = 0
+    let mut prototype = ""
+    while p >= 0 && p < lil_next(m, f.header) {
+        if lil_text(m, p) == "[" || lil_text(m, p) == "]" { p += 1; continue }
+        if lil_text(m, p) == "..." {
+            let fixed_regs = lil_c_regs()
+            defer fixed_regs.destroy()
+            if abi_ret.mode == LilAbiPass.Sret && lil_c_target(m.options.target) == LilCAbi.SysV {
+                let _sret = lil_c_abi_regs(fixed_regs, 1, 0)
+            }
+            prototype = " (" + (try lil_foreign_signature(m, f, returned, abi_ret, fixed_regs, false)) + ")"
+            while a >= 0 && a < end {
+                let expr = try lil_expr(b, a)
+                if lil_dead(b) { return Ok(lil_void()) }
+                let value = try lil_c_vararg(b, expr)
+                pieces.clear()
+                let abi = try lil_c_abi(m, value.ty, false, regs, pieces)
+                try lil_foreign_pass(b, value, abi, pieces, arguments)
+                a = lil_next(m, a)
+            }
+            break
+        }
+        if a < 0 || a >= end { return Err("missing argument to " + name) }
+        let param = try lil_parameter(m, p, true)
+        let expr = try lil_expr(b, a)
+        if lil_dead(b) { return Ok(lil_void()) }
+        let v = if m.cleanup_push_compat && name == "keel_cleanup_push" && index == 2 &&
+                   str_starts_with(lil_type_key(expr.ty), "fnptr:") && param.ty == "i64" {
+            if str_starts_with(expr.ir, "@") { LilValue { ty: "i64", ir: "ptrtoint (ptr " + expr.ir + " to i64)" } }
+            else { try lil_cast(b, expr, "i64") }
+        } else {
+            lil_coerce(b, expr, param.ty) catch message { return Err("argument to " + name + ": " + message) }
+        }
+        let ty = lil_foreign_type(m, f, index, v.ty)
+        let value = try lil_foreign_value(b, f, v, ty)
+        pieces.clear()
+        let abi = try lil_c_abi(m, ty, false, regs, pieces)
+        try lil_foreign_pass(b, value, abi, pieces, arguments)
+        index += 1
+        p = param.next
+        a = lil_next(m, a)
+    }
+    if a >= 0 && a < end { return Err("too many arguments to " + name) }
+
+    let symbol = lil_foreign_symbol(m, f)
+    let args = lil_join(arguments, ", ")
+    if m.options.target.kind != 1 && f.wasm_math && lil_float(returned) {
+        if let Some(value) = try lil_wasm_math_call(b, symbol, returned, args, arguments.len()) { return Ok(value) }
+    }
+    let ret = lil_c_ret_type(abi_ret, ret_parts)
+    let call = (if musttail { "musttail " } else { "" }) + "call " + lil_c_ret_ext(abi_ret) + ret +
+               prototype + " " + lil_symbol(symbol) + "(" + args + ")"
+    if let Some(slot) = result {
+        lil_instruction(b, call)
+        return lil_load(b, slot)
+    }
+    let value = try lil_foreign_result(b, returned, abi_ret, ret_parts, ret, call)
+    if lil_is_text(f.ty) { return lil_from_cstr(b, value, f.ty) }
+    return lil_cast(b, value, f.ty)
 }
 
 fn lil_export_arg(b: LilBody, ty: String, abi: LilAbiArg, pieces: Vec[LilAbiPiece],
                   signature: Vec[String]) -> Result[LilValue, String] {
     let llvm = try lil_type(b.module, ty)
-    if pieces.is_empty() { return Ok(LilValue { ty: ty, ir: "zeroinitializer" }) }
-    let first = pieces.index_get(0)
     let base = "%arg" + i64_text(signature.len())
-    if abi.indirect {
-        let attrs = if !abi.byval { "" } else {
-            let minimum = if b.module.options.target.kind == 1 { 8 } else { 1 }
-            " byval(" + llvm + ") align " + i64_text(lil_max(abi.layout.align, minimum))
-        }
-        signature.push("ptr" + attrs + " " + base)
+    if abi.mode != LilAbiPass.Direct {
+        signature.push((try lil_c_indirect_param(b.module, ty, abi, true)) + " " + base)
         return lil_load(b, LilPlace { ty: ty, ptr: base, alignment: abi.layout.align })
     }
-    let attrs = if abi.extend == "" { "" } else { " " + abi.extend }
-    if abi.text {
+    if pieces.is_empty() { return Ok(LilValue { ty: ty, ir: "zeroinitializer" }) }
+    let first = pieces.index_get(0)
+    if lil_is_text(ty) {
         signature.push("ptr " + base)
         return lil_from_cstr(b, LilValue { ty: "ptr:u8", ir: base }, ty)
     }
     if pieces.len() == 1 && first.llvm == llvm {
-        signature.push(llvm + attrs + " " + base)
+        signature.push(lil_c_param(llvm, abi, true) + " " + base)
         return Ok(LilValue { ty: ty, ir: base })
     }
     let slot = lil_abi_temp(b, abi, pieces)
     for piece in pieces {
         let arg = "%arg" + i64_text(signature.len())
         signature.push(piece.llvm + " " + arg)
-        let address = lil_byte_address(b, slot, piece.offset)
-        lil_instruction(b, "store " + piece.llvm + " " + arg + ", ptr " + address + ", align 1")
+        lil_abi_write_piece(b, slot, piece, arg)
     }
     return lil_load(b, LilPlace { ty: ty, ptr: slot, alignment: abi.layout.align })
 }
 
 fn lil_export_ret(b: LilBody, value: LilValue, ret: String, abi: LilAbiArg, pieces: Vec[LilAbiPiece]) -> Result[void, String] {
     let m = b.module
-    if abi.indirect {
+    if abi.mode == LilAbiPass.Sret {
         try lil_store(b, LilPlace { ty: value.ty, ptr: "%result", alignment: abi.layout.align }, value)
         lil_terminate(b, "ret void")
-    } else if abi.text {
+    } else if lil_is_text(value.ty) {
         let address = try lil_slice_parts(b, value)
         lil_terminate(b, "ret ptr " + address.ptr)
     } else if pieces.is_empty() { lil_terminate(b, "ret void") }
     else if ret == (try lil_type(m, value.ty)) { lil_terminate(b, "ret " + ret + " " + value.ir) }
     else {
-        let slot = lil_abi_temp(b, abi, pieces)
-        let mut size = abi.layout.size
-        for piece in pieces { size = lil_max(size, piece.offset + piece.size) }
-        lil_instruction(b, "store [" + i64_text(size) + " x i8] zeroinitializer, ptr " + slot + ", align 1")
-        try lil_store(b, LilPlace { ty: value.ty, ptr: slot, alignment: abi.layout.align }, value)
+        let slot = try lil_abi_pack(b, value, abi, pieces)
         if pieces.len() == 1 {
-            let one = lil_value(b, "", "load " + ret + ", ptr " + slot + ", align 1")
-            lil_terminate(b, "ret " + ret + " " + one.ir)
+            lil_terminate(b, "ret " + ret + " " + lil_abi_read_piece(b, slot, pieces.index_get(0)))
         } else {
             let mut combined = "zeroinitializer"
             let mut index = 0
             for piece in pieces {
-                let address = lil_byte_address(b, slot, piece.offset)
-                let item = lil_value(b, "", "load " + piece.llvm + ", ptr " + address + ", align 1")
+                let item = lil_abi_read_piece(b, slot, piece)
                 combined = lil_value(b, "", "insertvalue " + ret + " " + combined + ", " +
-                                     piece.llvm + " " + item.ir + ", " + i64_text(index)).ir
+                                     piece.llvm + " " + item + ", " + i64_text(index)).ir
                 index += 1
             }
             lil_terminate(b, "ret " + ret + " " + combined)
@@ -455,9 +662,8 @@ fn lil_export(m: LilLowerer, f: LilFunction) -> Result[void, String] {
     if f.borrowed { return Err("borrowed receiver cannot be exported as a C function") }
     let signature = Vec[String].new()
     let args = Vec[String].new()
-    let ret_names = Vec[String].new()
     let ret_parts = Vec[LilAbiPiece].new()
-    let regs = Vec[i64].new()
+    let regs = lil_c_regs()
     let state = Vec[i64].new()
     let locals = Vec[LilBinding].new()
     let loops = Vec[LilLoop].new()
@@ -466,7 +672,6 @@ fn lil_export(m: LilLowerer, f: LilFunction) -> Result[void, String] {
     let allocas = buf_new()
     defer signature.destroy()
     defer args.destroy()
-    defer ret_names.destroy()
     defer ret_parts.destroy()
     defer regs.destroy()
     defer state.destroy()
@@ -476,17 +681,13 @@ fn lil_export(m: LilLowerer, f: LilFunction) -> Result[void, String] {
     defer { unsafe { keel_buf_free(out); keel_buf_free(allocas) } }
     state.push(0)
     state.push(-1)
-    regs.push(6)
-    regs.push(8)
     let b = LilBody { module: m, out: out, allocas: allocas, locals: locals, loops: loops,
                       cleanups: cleanups, state: state, ty: f.ty, scope: -1 }
     let abi_ret = try lil_c_abi(m, f.ty, true, regs, ret_parts)
-    if abi_ret.indirect {
-        signature.push("ptr sret(" + (try lil_type(m, f.ty)) + ") align " + i64_text(abi_ret.layout.align) + " %result")
+    if abi_ret.mode == LilAbiPass.Sret {
+        signature.push((try lil_c_sret(m, f.ty, abi_ret)) + " %result")
     }
-    for piece in ret_parts { ret_names.push(piece.llvm) }
-    let ret = if abi_ret.indirect || ret_names.is_empty() { "void" }
-              else if ret_names.len() == 1 { ret_names.index_get(0) } else { "{ " + lil_join(ret_names, ", ") + " }" }
+    let ret = lil_c_ret_type(abi_ret, ret_parts)
     let mut p = lil_arg(m, f.header, 2)
     while p >= 0 && p < lil_next(m, f.header) {
         if lil_text(m, p) == "[" || lil_text(m, p) == "]" { p += 1; continue }
@@ -503,8 +704,7 @@ fn lil_export(m: LilLowerer, f: LilFunction) -> Result[void, String] {
     try lil_export_ret(b, value, ret, abi_ret, ret_parts)
     let attrs = if m.options.target.kind != 1 { " \"wasm-export-name\"=" + lil_quote(f.export_name) } else { "" }
     let dll = if contains(m.options.target.triple, "windows") { "dllexport " } else { "" }
-    let extend = if abi_ret.extend == "" { "" } else { abi_ret.extend + " " }
-    lil_line(m.functions, "define " + dll + extend + ret + " " + lil_symbol(f.export_name) +
+    lil_line(m.functions, "define " + dll + lil_c_ret_ext(abi_ret) + ret + " " + lil_symbol(f.export_name) +
              "(" + lil_join(signature, ", ") + ") nounwind" + attrs + " {")
     lil_line(m.functions, "entry:")
     buf_push_str(m.functions, buf_as_str(allocas))

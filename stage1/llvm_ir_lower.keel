@@ -1466,23 +1466,16 @@ fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, Stri
     let m = b.module
     let name = try lil_word(m, at, 0)
     let f = m.symbols.get(name) ?? { return lil_call_runtime(b, name, at) }
-    if f.foreign && lil_is_text_ffi(name) {
-        return lil_text_ffi(b, name, at)
-    }
+    if f.foreign { return lil_foreign_call(b, f, name, at, musttail) }
     let arguments = Vec[String].new()
     defer arguments.destroy()
-    let sret = if f.foreign { try lil_foreign_sret(m, f.ty) } else { "" }
-    let result: Option[LilPlace] = if sret != "" { Some(try lil_alloca(b, f.ty)) } else { None }
-    if let Some(slot) = result { arguments.push(sret + " " + slot.ptr) }
     let mut p = lil_arg(m, f.header, 2)
     let mut a = lil_arg(m, at, 1)
     let end = lil_next(m, at)
     let mut argument_index = 0
-    let mut variadic = false
     while p >= 0 && p < lil_next(m, f.header) {
         if lil_text(m, p) == "[" || lil_text(m, p) == "]" { p += 1; continue }
-        if lil_text(m, p) == "..." && f.foreign { variadic = true; break }
-        let param = try lil_parameter(m, p, f.foreign || f.imported)
+        let param = try lil_parameter(m, p, f.imported)
         if a < 0 || a >= end { return Err("missing argument to " + name) }
         if argument_index == 0 && f.borrowed {
             let head = lil_head(m, a)
@@ -1509,87 +1502,47 @@ fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, Stri
         }
         let value = try lil_expr(b, a)
         if lil_dead(b) { return Ok(lil_void()) }
-        let v = if m.cleanup_push_compat && name == "keel_cleanup_push" && argument_index == 2 &&
-                   str_starts_with(lil_type_key(value.ty), "fnptr:") && param.ty == "i64" {
-            if str_starts_with(value.ir, "@") { LilValue { ty: "i64", ir: "ptrtoint (ptr " + value.ir + " to i64)" } }
-            else { try lil_cast(b, value, "i64") }
-        } else {
-            lil_coerce(b, value, param.ty) catch message { return Err("argument to " + name + ": " + message) }
-        }
-        if f.foreign {
-            let passed = try lil_foreign_argument(b, f, argument_index, v)
-            arguments.push((try lil_c_param(m, passed.ty)) + " " + passed.ir)
-        } else { arguments.push(try lil_call_argument(b, v)) }
+        let v = lil_coerce(b, value, param.ty) catch message { return Err("argument to " + name + ": " + message) }
+        arguments.push(try lil_call_argument(b, v))
         argument_index += 1
         p = param.next
         a = lil_next(m, a)
     }
-    if variadic {
-        while a >= 0 && a < end {
-            let v = try lil_expr(b, a)
-            let promoted = try lil_c_vararg(b, v)
-            arguments.push(try lil_typed(m, promoted))
-            a = lil_next(m, a)
-        }
-    }
     if a >= 0 && a < end { return Err("too many arguments to " + name) }
-    let returned = if f.foreign { lil_foreign_type(m, f, -1, f.ty) } else { f.ty }
-    let ty = if f.compact_result { try lil_compact_signature(m, returned) }
-        else if f.foreign { try lil_c_ret(m, returned) } else { try lil_type(m, returned) }
-    let prototype = if variadic { " (" + (try lil_signature(m, f, false, false)) + ")" } else { "" }
-    let symbol = if f.foreign { lil_foreign_symbol(m, f) } else { f.symbol }
-    if m.options.target.kind != 1 && f.wasm_math && lil_float(returned) {
-        if let Some(value) = try lil_wasm_math_call(b, symbol, returned, lil_join(arguments, ", "), arguments.len()) {
-            return Ok(value)
-        }
-    }
-    let call = (if musttail { "musttail " } else { "" }) + "call " + ty + prototype + " " + lil_symbol(symbol) +
+    let ty = if f.compact_result { try lil_compact_signature(m, f.ty) } else { try lil_type(m, f.ty) }
+    let call = (if musttail { "musttail " } else { "" }) + "call " + ty + " " + lil_symbol(f.symbol) +
                "(" + lil_join(arguments, ", ") + ")"
-    if let Some(slot) = result {
-        lil_instruction(b, call)
-        return lil_load(b, slot)
-    }
     if f.ty == "void" {
         lil_instruction(b, call)
         return Ok(lil_void())
     }
-    let value = lil_value(b, returned, call)
+    let value = lil_value(b, f.ty, call)
     if f.compact_result { return lil_expand_result(b, value, ty) }
-    if f.foreign && lil_is_text(f.ty) { return lil_from_cstr(b, value, f.ty) }
-    return lil_cast(b, value, f.ty)
+    return Ok(value)
 }
 
 fn lil_legacy_trap_parameter(f: LilFunction, index: i64) -> bool {
     return index < 3 && str_starts_with(f.symbol, "keel_fn_$evidence.legacy.decide.")
 }
 
-fn lil_signature(m: LilLowerer, f: LilFunction, names: bool, attrs: bool) -> Result[String, String] {
+fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, String] {
     let arguments = Vec[String].new()
     defer arguments.destroy()
     let mut at = lil_arg(m, f.header, 2)
     while at >= 0 && at < lil_next(m, f.header) {
         if lil_text(m, at) == "[" || lil_text(m, at) == "]" { at += 1; continue }
-        if lil_text(m, at) == "..." && f.foreign { arguments.push("..."); break }
-        let param = try lil_parameter(m, at, f.foreign || f.imported)
-        let ty = if f.foreign {
-            let abi_ty = lil_foreign_type(m, f, arguments.len(), param.ty)
-            if try lil_foreign_indirect_record(m, abi_ty) { "ptr" }
-            else if attrs { try lil_c_param(m, abi_ty) } else { try lil_c_type(m, abi_ty) }
-        } else if (arguments.is_empty() && f.borrowed) || lil_legacy_trap_parameter(f, arguments.len()) { "ptr" }
+        let param = try lil_parameter(m, at, f.imported)
+        let ty = if (arguments.is_empty() && f.borrowed) || lil_legacy_trap_parameter(f, arguments.len()) { "ptr" }
         else {
             let byval = try lil_wasm_byval(m, param.ty)
             if byval != "" { byval } else { try lil_type(m, param.ty) }
         }
-        let nonnull = if !f.foreign && str_starts_with(param.ty, "ref:") { " nonnull" } else { "" }
+        let nonnull = if str_starts_with(param.ty, "ref:") { " nonnull" } else { "" }
         let name = if names { " %" + lil_quote(param.name + "." + i64_text(arguments.len())) } else { "" }
         arguments.push(ty + nonnull + name)
         at = param.next
     }
-    let sret = if f.foreign { try lil_foreign_sret(m, f.ty) } else { "" }
-    let prefix = if sret == "" { "" } else {
-        (if attrs { sret } else { "ptr" }) + (if arguments.is_empty() { "" } else { ", " })
-    }
-    return Ok(prefix + lil_join(arguments, ", "))
+    return Ok(lil_join(arguments, ", "))
 }
 
 fn lil_operand(b: LilBody, at: i64, index: i64) -> Result[LilValue, String] {
@@ -1975,7 +1928,7 @@ fn lil_modal_field(b: LilBody, at: i64, allocation: i64) -> Result[LilValue, Str
         let pointer = try lil_allocation(b, value, lil_void())
         return lil_load(b, try lil_gep_field(b, pointer.ir, value.ty, field))
     }
-    let ret = try lil_c_ret(m, "bool")
+    let ret = lil_c_scalar_return(m.options.target, "bool", "i1", 1)
     try lil_declare(m, "keel_mem_has_scoped_arena", ret, "", "")
     let scoped = lil_label(b)
     let local = lil_label(b)
@@ -3286,7 +3239,7 @@ fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, co
     if f.foreign { return lil_foreign_declare(m, f, name) }
     let outside_shard = if let Some(shard) = m.shard { shard.definitions.get(name).is_none() } else { false }
     if f.imported || outside_shard {
-        return lil_declare(m, f.symbol, try lil_type(m, f.ty), try lil_signature(m, f, false, true), f.attrs)
+        return lil_declare(m, f.symbol, try lil_type(m, f.ty), try lil_signature(m, f, false), f.attrs)
     }
     let state = Vec[i64].new()
     let locals = Vec[LilBinding].new()
@@ -3318,7 +3271,7 @@ fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, co
                       compact_result: f.compact_result, array_slots: if reusable { Some(arrays) } else { None },
                       text_scratch: if reusable { Some(scratch) } else { None } }
     let attach = if scope < 0 { "" } else { " !dbg !" + i64_text(scope) }
-    let signature = try lil_signature(m, f, true, false)
+    let signature = try lil_signature(m, f, true)
     let ret = if f.compact_result { try lil_compact_signature(m, f.ty) } else { try lil_type(m, f.ty) }
     let mut p = lil_arg(m, f.header, 2)
     let mut n = 0
