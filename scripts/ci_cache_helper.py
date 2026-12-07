@@ -251,8 +251,13 @@ def compute_keys(root: Path, os_name: str, arch: str, build_type: str) -> dict:
 
 def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
     lock = bootstrap_lock.load_lock(root / "bootstrap.lock")
-    target_arch = "arm64" if keys["os"] == "macos" else keys["arch"]
-    digest = lock["artifacts"][f'{keys["os"]}-{target_arch}']["sha256"]
+    target = f'{keys["os"]}-{keys["arch"]}'
+    if target == "macos-aarch64":
+        target = "macos-arm64"
+    artifact = lock["artifacts"].get(target)
+    if artifact is None:
+        raise CacheError(f"bootstrap.lock has no Stage-0 SDK for {target}")
+    digest = artifact["sha256"]
     platform = f'{keys["os"]}-{keys["arch"]}-{keys["build_type"]}'
     host = hashlib.sha256(f"{digest}\n{toolchain}\n".encode()).hexdigest()[:24]
     # The compiler links some bundled Kova modules into its own image.

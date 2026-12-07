@@ -105,6 +105,11 @@ set(_keel_bridge_libs ${_keel_bridge_libs})
 
 
 class KeysTests(RepositoryFixture):
+    def test_unsupported_stage0_sdk_is_reported_as_a_cache_error(self):
+        keys = helper.compute_keys(self.root, "macos", "x86_64", "Release")
+        with self.assertRaisesRegex(helper.CacheError, "no Stage-0 SDK for macos-x86_64"):
+            helper.stage1_keys(self.root, keys, "llvm-23")
+
     def test_stage1_object_keys_track_codegen_inputs_without_the_linker_inputs(self):
         options = ("--stage1-toolchain", "llvm-23")
         self.write("std/bytes.keel", "package std.bytes\n")
