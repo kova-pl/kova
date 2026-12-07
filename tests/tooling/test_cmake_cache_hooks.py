@@ -88,6 +88,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         tests = self.registered_tests(default)
         self.assertIn("keelc_bootstrap_dependencies", tests)
         self.assertIn("keelc_ed25519_tests", tests)
+        self.assertIn("keelc_llvm_bridge_worker_cache", tests)
         self.assertIn("keelc_rt_wasm_json_tests", tests)
 
         cached = self.work / "cached"

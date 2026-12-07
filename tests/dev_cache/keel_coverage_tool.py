@@ -29,7 +29,8 @@ import tempfile
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/keelc")).resolve()
+KOVA_NAME = "kova.exe" if os.name == "nt" else "kova"
+KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release" / KOVA_NAME)).resolve()
 BUILD_LIB_DIR = KEELC_BIN.parent
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())

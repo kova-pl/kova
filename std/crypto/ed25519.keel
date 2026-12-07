@@ -1,29 +1,495 @@
-//! Native Ed25519 key derivation, signing, and verification (RFC 8032).
+//! Ed25519 key derivation, signing, and strict verification (RFC 8032).
 
 package std.crypto.ed25519
 
 import std.bytes.{Bytes, ByteBuffer}
 import std.crypto.{CryptoErr, random_bytes}
-import std.internal.rt.{keel_bytes_data, keel_bytes_commit, keel_crypto_wipe_buffer}
+import std.internal.rt.{keel_crypto_wipe_buffer}
 
 const SEED_BYTES: i64 = 32
 const PUBLIC_KEY_BYTES: i64 = 32
 const SIGNATURE_BYTES: i64 = 64
 
-extern "C" fn keel_ed25519_public_key_from_seed(out: *mut u8, seed: *u8) -> void
-extern "C" fn keel_ed25519_sign(out: *mut u8, seed: *u8, message: *u8, message_len: usize) -> void
-extern "C" fn keel_ed25519_verify(signature: *u8, public_key: *u8, message: *u8, message_len: usize) -> bool
+// FIPS 180-4 §4.2.3.
+fn sha512_constants() -> [80]u64 {
+    return [
+        0x428a2f98d728ae22, 0x7137449123ef65cd, 0xb5c0fbcfec4d3b2f, 0xe9b5dba58189dbbc,
+        0x3956c25bf348b538, 0x59f111f1b605d019, 0x923f82a4af194f9b, 0xab1c5ed5da6d8118,
+        0xd807aa98a3030242, 0x12835b0145706fbe, 0x243185be4ee4b28c, 0x550c7dc3d5ffb4e2,
+        0x72be5d74f27b896f, 0x80deb1fe3b1696b1, 0x9bdc06a725c71235, 0xc19bf174cf692694,
+        0xe49b69c19ef14ad2, 0xefbe4786384f25e3, 0x0fc19dc68b8cd5b5, 0x240ca1cc77ac9c65,
+        0x2de92c6f592b0275, 0x4a7484aa6ea6e483, 0x5cb0a9dcbd41fbd4, 0x76f988da831153b5,
+        0x983e5152ee66dfab, 0xa831c66d2db43210, 0xb00327c898fb213f, 0xbf597fc7beef0ee4,
+        0xc6e00bf33da88fc2, 0xd5a79147930aa725, 0x06ca6351e003826f, 0x142929670a0e6e70,
+        0x27b70a8546d22ffc, 0x2e1b21385c26c926, 0x4d2c6dfc5ac42aed, 0x53380d139d95b3df,
+        0x650a73548baf63de, 0x766a0abb3c77b2a8, 0x81c2c92e47edaee6, 0x92722c851482353b,
+        0xa2bfe8a14cf10364, 0xa81a664bbc423001, 0xc24b8b70d0f89791, 0xc76c51a30654be30,
+        0xd192e819d6ef5218, 0xd69906245565a910, 0xf40e35855771202a, 0x106aa07032bbd1b8,
+        0x19a4c116b8d2d0c8, 0x1e376c085141ab53, 0x2748774cdf8eeb99, 0x34b0bcb5e19b48a8,
+        0x391c0cb3c5c95a63, 0x4ed8aa4ae3418acb, 0x5b9cca4f7763e373, 0x682e6ff3d6b2b8a3,
+        0x748f82ee5defb2fc, 0x78a5636f43172f60, 0x84c87814a1f0ab72, 0x8cc702081a6439ec,
+        0x90befffa23631e28, 0xa4506cebde82bde9, 0xbef9a3f7b2c67915, 0xc67178f2e372532b,
+        0xca273eceea26619c, 0xd186b8c721c0c207, 0xeada7dd6cde0eb1e, 0xf57d4f7fee6ed178,
+        0x06f067aa72176fba, 0x0a637dc5a2c898a6, 0x113f9804bef90dae, 0x1b710b35131c471b,
+        0x28db77f523047d84, 0x32caab7b40c72493, 0x3c9ebe0a15c9bebc, 0x431d67c49c100d4c,
+        0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
+    ]
+}
+
+struct Ed25519Sha512 {
+    state: [8]u64,
+    bits_high: u64,
+    bits_low: u64,
+    block: [128]u8,
+    used: i64,
+}
+
+fn sha512_rotr(word: u64, bits: u64) -> u64 {
+    return (word >> bits) | (word << (64 - bits))
+}
+
+impl Ed25519Sha512 {
+    fn new() -> Ed25519Sha512 {
+        return Ed25519Sha512 {
+            state: [
+                0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
+                0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
+            ],
+            bits_high: 0,
+            bits_low: 0,
+            block: [0; 128],
+            used: 0,
+        }
+    }
+
+    fn compress(mut self) -> void {
+        let mut words: [80]u64 = [0; 80]
+        for i in 0..16 {
+            let mut word: u64 = 0
+            for j in 0..8 { word = (word << 8) | builtin.to[u64](self.block[8 * i + j]) }
+            words[i] = word
+        }
+        for i in 16..80 {
+            let x = words[i - 15]
+            let y = words[i - 2]
+            let s0 = sha512_rotr(x, 1) ^ sha512_rotr(x, 8) ^ (x >> 7)
+            let s1 = sha512_rotr(y, 19) ^ sha512_rotr(y, 61) ^ (y >> 6)
+            words[i] = words[i - 16].wrapping_add(s0).wrapping_add(words[i - 7]).wrapping_add(s1)
+        }
+
+        let mut a = self.state[0]
+        let mut b = self.state[1]
+        let mut c = self.state[2]
+        let mut d = self.state[3]
+        let mut e = self.state[4]
+        let mut f = self.state[5]
+        let mut g = self.state[6]
+        let mut h = self.state[7]
+        let constants = sha512_constants()
+        for i in 0..80 {
+            let sum0 = sha512_rotr(a, 28) ^ sha512_rotr(a, 34) ^ sha512_rotr(a, 39)
+            let sum1 = sha512_rotr(e, 14) ^ sha512_rotr(e, 18) ^ sha512_rotr(e, 41)
+            let choice = (e & f) ^ (~e & g)
+            let majority = (a & b) ^ (a & c) ^ (b & c)
+            let t1 = h.wrapping_add(sum1).wrapping_add(choice).wrapping_add(constants[i]).wrapping_add(words[i])
+            let t2 = sum0.wrapping_add(majority)
+            h = g
+            g = f
+            f = e
+            e = d.wrapping_add(t1)
+            d = c
+            c = b
+            b = a
+            a = t1.wrapping_add(t2)
+        }
+        let state: [8]u64 = [a, b, c, d, e, f, g, h]
+        for i in 0..8 { self.state[i] = self.state[i].wrapping_add(state[i]) }
+        words = [0; 80]
+    }
+
+    fn count_bytes(mut self, length: i64) -> void {
+        let count = builtin.bitcast[u64](length)
+        let low = self.bits_low.wrapping_add(count << 3)
+        let carry: u64 = if low < self.bits_low { 1 } else { 0 }
+        self.bits_high = self.bits_high.wrapping_add(count >> 61).wrapping_add(carry)
+        self.bits_low = low
+    }
+
+    // Preload an RFC 8032 transcript prefix into a fresh hash.
+    fn prefix(mut self, first: [32]u8, second: Option[[32]u8]) -> void {
+        for i in 0..32 { self.block[i] = first[i] }
+        self.used = 32
+        if let Some(bytes) = second {
+            for i in 0..32 { self.block[32 + i] = bytes[i] }
+            self.used = 64
+        }
+        self.count_bytes(self.used)
+    }
+
+    fn update(mut self, input: ByteBuffer) -> void {
+        let length = input.len()
+        self.count_bytes(length)
+        let address = builtin.lossy_to[i64](builtin.addr(input.as_mut_ptr()))
+        let mut offset = 0
+        while offset < length {
+            let space = 128 - self.used
+            let remaining = length - offset
+            let take = if remaining < space { remaining } else { space }
+            for i in 0..take {
+                self.block[self.used + i] = unsafe { ptr_load[u8](address, offset + i) }
+            }
+            self.used += take
+            offset += take
+            if self.used == 128 {
+                self.compress()
+                self.used = 0
+            }
+        }
+    }
+
+    fn finish(mut self) -> [64]u8 {
+        self.block[self.used] = 0x80
+        self.used += 1
+        if self.used > 112 {
+            for i in self.used..128 { self.block[i] = 0 }
+            self.compress()
+            self.used = 0
+        }
+        for i in self.used..112 { self.block[i] = 0 }
+        for i in 0..8 {
+            let shift = builtin.lossy_to[u64](56 - 8 * i)
+            self.block[112 + i] = builtin.truncate[u8](self.bits_high >> shift)
+            self.block[120 + i] = builtin.truncate[u8](self.bits_low >> shift)
+        }
+        self.compress()
+
+        let mut digest: [64]u8 = [0; 64]
+        for i in 0..64 {
+            let shift = builtin.lossy_to[u64](56 - 8 * (i % 8))
+            digest[i] = builtin.truncate[u8](self.state[i / 8] >> shift)
+        }
+        self.block = [0; 128]
+        self.state = [0; 8]
+        return digest
+    }
+}
+
+// Canonical radix-2^16 field elements modulo 2^255 - 19.
+// The top limb has 15 bits and the folded products fit in 42 bits per limb.
+type Ed25519Field = [16]u64
+
+const FIELD_PRIME: [16]u64 = comptime [
+    0xffed, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
+    0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0x7fff,
+]
+const FIELD_ZERO: [16]u64 = comptime [0; 16]
+const FIELD_ONE: [16]u64 = comptime [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+fn field_subtract_prime(value: Ed25519Field) -> (Ed25519Field, u64) {
+    let mut result: Ed25519Field = [0; 16]
+    let mut borrow: u64 = 0
+    for i in 0..16 {
+        let word = value[i].wrapping_sub(FIELD_PRIME[i]).wrapping_sub(borrow)
+        result[i] = word & 0xffff
+        borrow = word >> 63
+    }
+    return (result, borrow)
+}
+
+fn field_select(a: Ed25519Field, b: Ed25519Field, mask: u64) -> Ed25519Field {
+    let mut result: Ed25519Field = [0; 16]
+    for i in 0..16 { result[i] = a[i] ^ ((a[i] ^ b[i]) & mask) }
+    return result
+}
+
+fn field_reduce(input: Ed25519Field) -> Ed25519Field {
+    let mut limbs = input
+    // Only limb zero can exceed its radix after a pass. A carry from bit
+    // 255 during the second pass leaves the upper limbs zero.
+    for pass in 0..3 {
+        for i in 0..15 {
+            limbs[i + 1] = limbs[i + 1].wrapping_add(limbs[i] >> 16)
+            limbs[i] &= 0xffff
+        }
+        limbs[0] = limbs[0].wrapping_add((limbs[15] >> 15).wrapping_mul(19))
+        limbs[15] &= 0x7fff
+    }
+    let (difference, borrow) = field_subtract_prime(limbs)
+    let zero: u64 = 0
+    return field_select(difference, limbs, zero.wrapping_sub(borrow))
+}
+
+fn field_add(a: Ed25519Field, b: Ed25519Field) -> Ed25519Field {
+    let mut limbs: Ed25519Field = [0; 16]
+    for i in 0..16 { limbs[i] = a[i].wrapping_add(b[i]) }
+    return field_reduce(limbs)
+}
+
+fn field_sub(a: Ed25519Field, b: Ed25519Field) -> Ed25519Field {
+    let mut limbs: Ed25519Field = [0; 16]
+    for i in 0..16 { limbs[i] = a[i].wrapping_add(FIELD_PRIME[i] << 1).wrapping_sub(b[i]) }
+    return field_reduce(limbs)
+}
+
+fn field_mul(a: Ed25519Field, b: Ed25519Field) -> Ed25519Field {
+    let mut product: [32]u64 = [0; 32]
+    for i in 0..16 {
+        for j in 0..16 {
+            product[i + j] = product[i + j].wrapping_add(a[i].wrapping_mul(b[j]))
+        }
+    }
+    // 2^256 = 38 mod p.
+    let mut limbs: Ed25519Field = [0; 16]
+    for i in 0..16 { limbs[i] = product[i].wrapping_add(product[i + 16].wrapping_mul(38)) }
+    return field_reduce(limbs)
+}
+
+fn field_equal(a: Ed25519Field, b: Ed25519Field) -> bool {
+    let mut difference: u64 = 0
+    for i in 0..16 { difference |= a[i] ^ b[i] }
+    return difference == 0
+}
+
+// Both exponents have all bits set above the supplied low byte.
+fn field_pow(base: Ed25519Field, bits: i64, low_byte: u64) -> Ed25519Field {
+    let mut value = FIELD_ONE
+    let mut i = bits
+    while i > 0 {
+        i -= 1
+        value = field_mul(value, value)
+        if i >= 8 || ((low_byte >> builtin.lossy_to[u64](i)) & 1) != 0 {
+            value = field_mul(value, base)
+        }
+    }
+    return value
+}
+
+type Ed25519Scalar = [8]u32
+
+const SCALAR_ORDER: [8]u32 = comptime [
+    0x5cf5d3ed, 0x5812631a, 0xa2f79cd6, 0x14def9de, 0, 0, 0, 0x10000000,
+]
+
+fn load_le32(bytes: [64]u8, offset: i64) -> u32 {
+    return builtin.to[u32](bytes[offset]) | (builtin.to[u32](bytes[offset + 1]) << 8) |
+        (builtin.to[u32](bytes[offset + 2]) << 16) | (builtin.to[u32](bytes[offset + 3]) << 24)
+}
+
+fn scalar_load(bytes: [64]u8, offset: i64) -> Ed25519Scalar {
+    let mut scalar: Ed25519Scalar = [0; 8]
+    for i in 0..8 { scalar[i] = load_le32(bytes, offset + 4 * i) }
+    return scalar
+}
+
+fn scalar_subtract_order(value: Ed25519Scalar) -> (Ed25519Scalar, u32) {
+    let mut difference: Ed25519Scalar = [0; 8]
+    let mut borrow: u64 = 0
+    for i in 0..8 {
+        let word = builtin.to[u64](value[i]).wrapping_sub(builtin.to[u64](SCALAR_ORDER[i])).wrapping_sub(borrow)
+        difference[i] = builtin.truncate[u32](word)
+        borrow = word >> 63
+    }
+    return (difference, builtin.truncate[u32](borrow))
+}
+
+// Fixed-schedule binary long division. Each intermediate remainder is below 2L.
+fn scalar_reduce(wide: [16]u32) -> Ed25519Scalar {
+    let mut value: Ed25519Scalar = [0; 8]
+    let mut i = 512
+    while i > 0 {
+        i -= 1
+        let mut carry = (wide[i / 32] >> builtin.lossy_to[u32](i % 32)) & 1
+        for j in 0..8 {
+            let next = value[j] >> 31
+            value[j] = (value[j] << 1) | carry
+            carry = next
+        }
+        let (difference, borrow) = scalar_subtract_order(value)
+        let zero: u32 = 0
+        let mask = zero.wrapping_sub(borrow)
+        for j in 0..8 { value[j] = difference[j] ^ ((difference[j] ^ value[j]) & mask) }
+    }
+    return value
+}
+
+fn scalar_from_digest(digest: [64]u8) -> Ed25519Scalar {
+    let mut wide: [16]u32 = [0; 16]
+    for i in 0..16 { wide[i] = load_le32(digest, 4 * i) }
+    let scalar = scalar_reduce(wide)
+    wide = [0; 16]
+    return scalar
+}
+
+fn scalar_muladd(a: Ed25519Scalar, b: Ed25519Scalar, addend: Ed25519Scalar) -> Ed25519Scalar {
+    let mut wide: [16]u32 = [0; 16]
+    for i in 0..8 { wide[i] = addend[i] }
+    for i in 0..8 {
+        let mut carry: u64 = 0
+        for j in 0..8 {
+            let product = builtin.to[u64](a[i]).wrapping_mul(builtin.to[u64](b[j]))
+            let word = product.wrapping_add(builtin.to[u64](wide[i + j])).wrapping_add(carry)
+            wide[i + j] = builtin.truncate[u32](word)
+            carry = word >> 32
+        }
+        wide[i + 8] = builtin.truncate[u32](carry)
+    }
+    let scalar = scalar_reduce(wide)
+    wide = [0; 16]
+    return scalar
+}
+
+// Extended Edwards coordinates satisfy x = X/Z, y = Y/Z and XY = ZT.
+struct Ed25519Point {
+    x: Ed25519Field,
+    y: Ed25519Field,
+    z: Ed25519Field,
+    t: Ed25519Field,
+}
+
+const CURVE_D: [16]u64 = comptime [
+    0x78a3, 0x1359, 0x4dca, 0x75eb, 0xd8ab, 0x4141, 0x0a4d, 0x0070,
+    0xe898, 0x7779, 0x4079, 0x8cc7, 0xfe73, 0x2b6f, 0x6cee, 0x5203,
+]
+const CURVE_2D: [16]u64 = comptime [
+    0xf159, 0x26b2, 0x9b94, 0xebd6, 0xb156, 0x8283, 0x149a, 0x00e0,
+    0xd130, 0xeef3, 0x80f2, 0x198e, 0xfce7, 0x56df, 0xd9dc, 0x2406,
+]
+const SQRT_MINUS_ONE: [16]u64 = comptime [
+    0xa0b0, 0x4a0e, 0x1b27, 0xc4ee, 0xe478, 0xad2f, 0x1806, 0x2f43,
+    0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83,
+]
+
+fn base_point() -> Ed25519Point {
+    return Ed25519Point {
+        x: [
+            0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
+            0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169,
+        ],
+        y: [
+            0x6658, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+            0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666, 0x6666,
+        ],
+        z: FIELD_ONE,
+        t: [
+            0xdda3, 0xa5b7, 0x8ab3, 0x6dde, 0x52f5, 0x7751, 0x9f80, 0x20f0,
+            0xe37d, 0x64ab, 0x4e8e, 0x66ea, 0x7665, 0xd78b, 0x5f0f, 0x6787,
+        ],
+    }
+}
+
+// Complete addition formula from RFC 8032 §5.1.4, including doubling.
+fn point_add(p: Ed25519Point, q: Ed25519Point) -> Ed25519Point {
+    let a = field_mul(field_sub(p.y, p.x), field_sub(q.y, q.x))
+    let b = field_mul(field_add(p.y, p.x), field_add(q.y, q.x))
+    let c = field_mul(field_mul(p.t, q.t), CURVE_2D)
+    let zz = field_mul(p.z, q.z)
+    let d = field_add(zz, zz)
+    let e = field_sub(b, a)
+    let f = field_sub(d, c)
+    let g = field_add(d, c)
+    let h = field_add(b, a)
+    return Ed25519Point { x: field_mul(e, f), y: field_mul(g, h), z: field_mul(f, g), t: field_mul(e, h) }
+}
+
+fn point_multiply(p: Ed25519Point, scalar: Ed25519Scalar) -> Ed25519Point {
+    let mut result = Ed25519Point { x: FIELD_ZERO, y: FIELD_ONE, z: FIELD_ONE, t: FIELD_ZERO }
+    // Compute both candidates for each bit. Scalar bits only affect masks.
+    let mut i = 256
+    while i > 0 {
+        i -= 1
+        let bit = (scalar[i / 32] >> builtin.lossy_to[u32](i % 32)) & 1
+        let zero: u64 = 0
+        let mask = zero.wrapping_sub(builtin.to[u64](bit))
+        let doubled = point_add(result, result)
+        let added = point_add(doubled, p)
+        result = Ed25519Point {
+            x: field_select(doubled.x, added.x, mask),
+            y: field_select(doubled.y, added.y, mask),
+            z: field_select(doubled.z, added.z, mask),
+            t: field_select(doubled.t, added.t, mask),
+        }
+    }
+    return result
+}
+
+fn point_encode(p: Ed25519Point) -> [32]u8 {
+    let inverse = field_pow(p.z, 255, 0xeb) // p - 2
+    let x = field_mul(p.x, inverse)
+    let y = field_mul(p.y, inverse)
+    let mut bytes: [32]u8 = [0; 32]
+    for i in 0..16 {
+        bytes[2 * i] = builtin.truncate[u8](y[i])
+        bytes[2 * i + 1] = builtin.truncate[u8](y[i] >> 8)
+    }
+    bytes[31] |= builtin.truncate[u8]((x[0] & 1) << 7)
+    return bytes
+}
+
+// Decoding and subgroup checks operate on public data.
+fn point_decode(bytes: [32]u8) -> Option[Ed25519Point] {
+    let sign = builtin.to[u64](bytes[31] >> 7)
+    let mut y: Ed25519Field = [0; 16]
+    for i in 0..16 { y[i] = builtin.to[u64](bytes[2 * i]) | (builtin.to[u64](bytes[2 * i + 1]) << 8) }
+    y[15] &= 0x7fff
+    let (_, borrow) = field_subtract_prime(y)
+    if borrow == 0 { return None }
+
+    let yy = field_mul(y, y)
+    let u = field_sub(yy, FIELD_ONE)
+    let v = field_add(field_mul(CURVE_D, yy), FIELD_ONE)
+    let xx = field_mul(field_pow(v, 255, 0xeb), u)
+    let mut x = field_pow(xx, 252, 0xfe) // (p + 3) / 8
+    if !field_equal(field_mul(field_mul(x, x), v), u) {
+        x = field_mul(x, SQRT_MINUS_ONE)
+        if !field_equal(field_mul(field_mul(x, x), v), u) { return None }
+    }
+    if sign != (x[0] & 1) {
+        if field_equal(x, FIELD_ZERO) { return None }
+        x = field_sub(FIELD_ZERO, x)
+    }
+    return Some(Ed25519Point { x: x, y: y, z: FIELD_ONE, t: field_mul(x, y) })
+}
+
+fn point_is_identity(p: Ed25519Point) -> bool {
+    return field_equal(p.x, FIELD_ZERO) && field_equal(p.y, p.z)
+}
+
+fn point_is_prime_order(p: Ed25519Point) -> bool {
+    return !point_is_identity(p) && point_is_identity(point_multiply(p, SCALAR_ORDER))
+}
+
+fn expand_seed(seed: ByteBuffer) -> [64]u8 {
+    let mut hash = Ed25519Sha512.new()
+    hash.update(seed)
+    let mut expanded = hash.finish()
+    expanded[0] &= 248
+    expanded[31] = (expanded[31] & 63) | 64
+    return expanded
+}
+
+fn hash_challenge(r: [32]u8, key: [32]u8, first: ByteBuffer, second: Option[ByteBuffer]) -> Ed25519Scalar {
+    let mut hash = Ed25519Sha512.new()
+    hash.prefix(r, Some(key))
+    hash.update(first)
+    if let Some(tail) = second { hash.update(tail) }
+    return scalar_from_digest(hash.finish())
+}
 
 // Derive a 32-byte public key from a secret 32-byte seed.
 // The caller owns the returned buffer.
 pub fn public_key_from_seed(seed: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
     if seed.len() != SEED_BYTES { return Err(CryptoErr.InvalidArgument) }
     let key = Bytes.owned_with_capacity(PUBLIC_KEY_BYTES) catch { return Err(CryptoErr.System) }
-    let out = key.runtime_handle()
-    unsafe {
-        keel_ed25519_public_key_from_seed(keel_bytes_data(out), keel_bytes_data(seed.runtime_handle()))
-        keel_bytes_commit(out, PUBLIC_KEY_BYTES)
-    }
+
+    let mut expanded = expand_seed(seed)
+    let mut secret = scalar_load(expanded, 0)
+    expanded = [0; 64]
+    let encoded = point_encode(point_multiply(base_point(), secret))
+    secret = [0; 8]
+
+    let address = builtin.lossy_to[i64](builtin.addr(key.as_mut_ptr()))
+    for i in 0..32 { unsafe { ptr_store[u8](address, i, encoded[i]) } }
+    key.set_len(PUBLIC_KEY_BYTES)
     return Ok(key)
 }
 
@@ -32,24 +498,76 @@ pub fn public_key_from_seed(seed: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
 pub fn sign(seed: ByteBuffer, message: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
     if seed.len() != SEED_BYTES { return Err(CryptoErr.InvalidArgument) }
     let signature = Bytes.owned_with_capacity(SIGNATURE_BYTES) catch { return Err(CryptoErr.System) }
-    let out = signature.runtime_handle()
-    let length = builtin.lossy_to[usize](message.len())
-    unsafe {
-        keel_ed25519_sign(keel_bytes_data(out), keel_bytes_data(seed.runtime_handle()),
-                          keel_bytes_data(message.runtime_handle()), length)
-        keel_bytes_commit(out, SIGNATURE_BYTES)
+
+    let mut expanded = expand_seed(seed)
+    let mut secret = scalar_load(expanded, 0)
+    let key = point_encode(point_multiply(base_point(), secret))
+
+    let mut prefix: [32]u8 = [0; 32]
+    for i in 0..32 { prefix[i] = expanded[32 + i] }
+    expanded = [0; 64]
+    let mut hash = Ed25519Sha512.new()
+    hash.prefix(prefix, None)
+    prefix = [0; 32]
+    hash.update(message)
+    let mut digest = hash.finish()
+    let mut nonce = scalar_from_digest(digest)
+    digest = [0; 64]
+    let r = point_encode(point_multiply(base_point(), nonce))
+
+    let challenge = hash_challenge(r, key, message, None)
+    let s = scalar_muladd(challenge, secret, nonce)
+    secret = [0; 8]
+    nonce = [0; 8]
+
+    let address = builtin.lossy_to[i64](builtin.addr(signature.as_mut_ptr()))
+    for i in 0..32 {
+        let word = s[i / 4] >> builtin.lossy_to[u32](8 * (i % 4))
+        unsafe {
+            ptr_store[u8](address, i, r[i])
+            ptr_store[u8](address, 32 + i, builtin.truncate[u8](word))
+        }
     }
+    signature.set_len(SIGNATURE_BYTES)
     return Ok(signature)
+}
+
+fn verify_message(public_key: ByteBuffer, first: ByteBuffer, second: Option[ByteBuffer], signature: ByteBuffer) -> bool {
+    if public_key.len() != PUBLIC_KEY_BYTES || signature.len() != SIGNATURE_BYTES { return false }
+
+    let key_address = builtin.lossy_to[i64](builtin.addr(public_key.as_mut_ptr()))
+    let sig_address = builtin.lossy_to[i64](builtin.addr(signature.as_mut_ptr()))
+    let mut key_bytes: [32]u8 = [0; 32]
+    let mut r_bytes: [32]u8 = [0; 32]
+    let mut sig_bytes: [64]u8 = [0; 64]
+    for i in 0..32 {
+        key_bytes[i] = unsafe { ptr_load[u8](key_address, i) }
+        r_bytes[i] = unsafe { ptr_load[u8](sig_address, i) }
+        sig_bytes[32 + i] = unsafe { ptr_load[u8](sig_address, 32 + i) }
+    }
+    let s = scalar_load(sig_bytes, 32)
+    let (_, borrow) = scalar_subtract_order(s)
+    if borrow == 0 { return false }
+    let a = point_decode(key_bytes) ?? { return false }
+    let r = point_decode(r_bytes) ?? { return false }
+    if !point_is_prime_order(a) || !point_is_prime_order(r) { return false }
+
+    // RFC 8032 §5.1.7 permits the uncofactored equation [S]B = R + [k]A.
+    let k = hash_challenge(r_bytes, key_bytes, first, second)
+    let left = point_multiply(base_point(), s)
+    let right = point_add(r, point_multiply(a, k))
+    return field_equal(field_mul(left.x, right.z), field_mul(right.x, left.z)) &&
+        field_equal(field_mul(left.y, right.z), field_mul(right.y, left.z))
 }
 
 // Return false for malformed keys or signatures and for signature mismatches.
 pub fn verify(public_key: ByteBuffer, message: ByteBuffer, signature: ByteBuffer) -> bool {
-    if public_key.len() != PUBLIC_KEY_BYTES || signature.len() != SIGNATURE_BYTES { return false }
-    let length = builtin.lossy_to[usize](message.len())
-    return unsafe {
-        keel_ed25519_verify(keel_bytes_data(signature.runtime_handle()), keel_bytes_data(public_key.runtime_handle()),
-                            keel_bytes_data(message.runtime_handle()), length)
-    }
+    return verify_message(public_key, message, None, signature)
+}
+
+// Verify a signature over first followed by second without concatenating them.
+pub fn verify_parts(public_key: ByteBuffer, first: ByteBuffer, second: ByteBuffer, signature: ByteBuffer) -> bool {
+    return verify_message(public_key, first, Some(second), signature)
 }
 
 // Copies alias the stored key material. Destroy the key pair once after all uses.

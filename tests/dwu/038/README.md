@@ -12,8 +12,8 @@ tests/dwu/038/run_tests.sh
 Compiler resolution is:
 
 1. `KEELC`, when set;
-2. `$ROOT/build/keelc`;
-3. `keelc` on `PATH`.
+2. `$ROOT/build/kova`;
+3. `kova` on `PATH`.
 
 The runner creates one private scratch directory, exports it as `TMPDIR`, and
 removes it on exit. It also fails if the acceptance run changes the worktree.

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 suite_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-keelc="${KEELC_BIN:-keelc}"
+keelc="${KEELC_BIN:-kova}"
 compiler="$(command -v -- "$keelc")" || {
     printf 'Keel compiler not found: %s\n' "$keelc" >&2
     exit 1

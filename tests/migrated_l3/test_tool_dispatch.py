@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Black-box migration of tests/test_tool_dispatch.cpp.
 
-Run as: python3 test_tool_dispatch.py /path/to/keelc [--stage0-compiler PATH]
+Run as: python3 test_tool_dispatch.py /path/to/kova [--stage0-compiler PATH]
 
 Each original routing assertion is exercised through the public keelc CLI. A
 test-local mock records argv[0], the exact forwarded argument vector, KEELC_BIN
@@ -129,7 +129,7 @@ def resolve_compiler():
         value = os.environ.get(name)
         if value:
             return Path(value).expanduser().resolve()
-    executable = "keelc.exe" if os.name == "nt" else "keelc"
+    executable = "kova.exe" if os.name == "nt" else "kova"
     for preset in BUILD_PRESETS:
         candidate = ROOT / "build" / preset / executable
         if candidate.is_file():

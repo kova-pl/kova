@@ -1,0 +1,403 @@
+//! Parser for the embedded SQL dialect. Schema lookup happens at execution.
+
+package std.sql
+
+import std.collections.{Vec}
+import std.encoding.{ByteString}
+import std.internal.rt.{keel_buf_new, keel_buf_free, keel_buf_push_byte, keel_buf_as_str}
+import std.text.{byte_at, byte_slice, to_lower}
+
+fn is_ident_start(ch: i64) -> bool {
+    return (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122) || ch == 95
+}
+
+fn is_ident_char(ch: i64) -> bool {
+    return is_ident_start(ch) || (ch >= 48 && ch <= 57)
+}
+
+fn sql_space(ch: i64) -> bool {
+    return ch == 32 || (ch >= 9 && ch <= 13)
+}
+
+pub struct SqlRuntimeErr {
+    pub message: String,
+}
+
+enum SqlCommand {
+    Create,
+    Insert,
+    Select,
+    Update,
+    Delete,
+    Begin,
+    Commit,
+    Rollback,
+}
+
+enum SqlColumnType {
+    Int,
+    Text,
+    Bool,
+}
+
+enum SqlComparison {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+enum SqlLiteral {
+    Null,
+    Int(i64),
+    Text(String),
+    Bool(bool),
+}
+
+enum SqlExpr {
+    Literal(SqlLiteral),
+    Parameter(i64),
+}
+
+struct SqlPart {
+    name: String,
+    column_type: SqlColumnType,
+    comparison: SqlComparison,
+    expr: SqlExpr,
+}
+
+fn sql_part(name: String) -> SqlPart {
+    return SqlPart {
+        name: name, column_type: SqlColumnType.Int, comparison: SqlComparison.Eq,
+        expr: SqlExpr.Literal(SqlLiteral.Null),
+    }
+}
+
+struct SqlPlan {
+    command: SqlCommand,
+    table: String,
+    fields: Vec[SqlPart],
+    filters: Vec[SqlPart],
+    parameters: Vec[i64],
+    order_by: String,
+    descending: bool,
+    if_not_exists: bool,
+    limit: i64,
+}
+
+fn sql_error(message: String) -> SqlRuntimeErr {
+    return SqlRuntimeErr { message: message }
+}
+
+fn sql_digit(ch: i64) -> bool { return ch >= 48 && ch <= 57 }
+
+fn sql_input_byte(source: ByteString, index: i64) -> i64 {
+    let Some(byte) = source.at(index) else { return -1 }
+    return builtin.to[i64](byte)
+}
+
+struct SqlParser {
+    source: String,
+    bytes: ByteString,
+    pos: []mut i64,
+    parameters: Vec[i64],
+    highest: []mut i64,
+}
+
+impl SqlParser {
+    fn peek(self) -> i64 { return sql_input_byte(self.bytes, self.pos[0]) }
+
+    fn skip_space(self) -> void {
+        while sql_space(self.peek()) { self.pos[0] += 1 }
+    }
+
+    fn token(self, ch: i64) -> bool {
+        self.skip_space()
+        if self.peek() != ch { return false }
+        self.pos[0] += 1
+        return true
+    }
+
+    fn keyword(self, lower: String) -> bool {
+        self.skip_space()
+        let start = self.pos[0]
+        let mut i = 0
+        while i < lower.len {
+            let ch = sql_input_byte(self.bytes, start + i)
+            let folded = if ch >= 65 && ch <= 90 { ch + 32 } else { ch }
+            if folded != byte_at(lower, i) { return false }
+            i += 1
+        }
+        if is_ident_char(sql_input_byte(self.bytes, start + i)) { return false }
+        self.pos[0] += i
+        return true
+    }
+
+    fn expect(self, ch: i64, error: String) -> Result[void, SqlRuntimeErr] {
+        if !self.token(ch) { return Err(sql_error(error)) }
+        return Ok(void)
+    }
+
+    fn expect_word(self, word: String, error: String) -> Result[void, SqlRuntimeErr] {
+        if !self.keyword(word) { return Err(sql_error(error)) }
+        return Ok(void)
+    }
+
+    fn name(self) -> Result[String, SqlRuntimeErr] {
+        self.skip_space()
+        let start = self.pos[0]
+        if !is_ident_start(self.peek()) { return Err(sql_error("expected SQL identifier")) }
+        self.pos[0] += 1
+        while is_ident_char(self.peek()) { self.pos[0] += 1 }
+        return Ok(to_lower(byte_slice(self.source, start, self.pos[0])))
+    }
+
+    fn digits(self, maximum: u64) -> Result[u64, SqlRuntimeErr] {
+        if !sql_digit(self.peek()) { return Err(sql_error("expected decimal digits")) }
+        let mut value: u64 = 0
+        while sql_digit(self.peek()) {
+            let digit = builtin.lossy_to[u64](self.peek() - 48)
+            if value > (maximum - digit) / 10 { return Err(sql_error("SQL integer is out of range")) }
+            value = value * 10 + digit
+            self.pos[0] += 1
+        }
+        if is_ident_char(self.peek()) { return Err(sql_error("invalid SQL number")) }
+        return Ok(value)
+    }
+
+    fn text(self) -> Result[SqlExpr, SqlRuntimeErr] {
+        let buffer = unsafe { keel_buf_new() }
+        if buffer == 0 { return Err(sql_error("out of memory")) }
+        defer { unsafe { keel_buf_free(buffer) } }
+        while true {
+            let ch = self.peek()
+            if ch <= 0 { return Err(sql_error("unterminated SQL text literal")) }
+            self.pos[0] += 1
+            if ch == 39 {
+                if self.peek() != 39 {
+                    let value = unsafe { keel_buf_as_str(buffer) } + ""
+                    return Ok(SqlExpr.Literal(SqlLiteral.Text(value)))
+                }
+                self.pos[0] += 1
+            }
+            unsafe { keel_buf_push_byte(buffer, ch) }
+        }
+        return Err(sql_error("unterminated SQL text literal"))
+    }
+
+    fn parameter(self, anonymous: bool) -> Result[SqlExpr, SqlRuntimeErr] {
+        let mut index: i64 = 0
+        if anonymous {
+            if self.highest[0] == 9223372036854775807 {
+                return Err(sql_error("SQL parameter index is out of range"))
+            }
+            index = self.highest[0] + 1
+        } else {
+            index = builtin.lossy_to[i64](try self.digits(9223372036854775807))
+            if index == 0 { return Err(sql_error("SQL parameter indexes start at 1")) }
+        }
+        if index > self.highest[0] { self.highest[0] = index }
+        let mut slot = 0
+        while slot < self.parameters.len() {
+            if self.parameters[slot] == index { return Ok(SqlExpr.Parameter(slot)) }
+            slot += 1
+        }
+        self.parameters.push(index)
+        return Ok(SqlExpr.Parameter(slot))
+    }
+
+    fn expression(self) -> Result[SqlExpr, SqlRuntimeErr] {
+        self.skip_space()
+        let ch = self.peek()
+        if ch == 63 || ch == 36 {
+            self.pos[0] += 1
+            return self.parameter(ch == 63)
+        }
+        if ch == 39 {
+            self.pos[0] += 1
+            return self.text()
+        }
+        if self.keyword("null") { return Ok(SqlExpr.Literal(SqlLiteral.Null)) }
+        if self.keyword("true") { return Ok(SqlExpr.Literal(SqlLiteral.Bool(true))) }
+        if self.keyword("false") { return Ok(SqlExpr.Literal(SqlLiteral.Bool(false))) }
+        let negative = ch == 45
+        if negative || ch == 43 { self.pos[0] += 1 }
+        let positive_max: u64 = 9223372036854775807
+        let magnitude = try self.digits(if negative { positive_max + 1 } else { positive_max })
+        let zero: u64 = 0
+        let bits = if negative { zero.wrapping_sub(magnitude) } else { magnitude }
+        return Ok(SqlExpr.Literal(SqlLiteral.Int(builtin.bitcast[i64](bits))))
+    }
+
+    fn comparison(self) -> Result[SqlComparison, SqlRuntimeErr] {
+        self.skip_space()
+        let op = self.peek()
+        let next = sql_input_byte(self.bytes, self.pos[0] + 1)
+        self.pos[0] += 1
+        if op == 61 { return Ok(SqlComparison.Eq) }
+        if op == 33 && next == 61 {
+            self.pos[0] += 1
+            return Ok(SqlComparison.Ne)
+        }
+        if op == 60 {
+            if next == 61 || next == 62 {
+                self.pos[0] += 1
+                return Ok(if next == 61 { SqlComparison.Le } else { SqlComparison.Ne })
+            }
+            return Ok(SqlComparison.Lt)
+        }
+        if op == 62 {
+            if next == 61 {
+                self.pos[0] += 1
+                return Ok(SqlComparison.Ge)
+            }
+            return Ok(SqlComparison.Gt)
+        }
+        return Err(sql_error("expected SQL comparison operator"))
+    }
+
+    fn names(self, fields: Vec[SqlPart]) -> Result[void, SqlRuntimeErr] {
+        while true {
+            fields.push(sql_part(try self.name()))
+            if !self.token(44) { return Ok(void) }
+        }
+        return Ok(void)
+    }
+
+    fn filters(self, filters: Vec[SqlPart]) -> Result[void, SqlRuntimeErr] {
+        if !self.keyword("where") { return Ok(void) }
+        while true {
+            let mut part = sql_part(try self.name())
+            part.comparison = try self.comparison()
+            part.expr = try self.expression()
+            filters.push(part)
+            if !self.keyword("and") { return Ok(void) }
+        }
+        return Ok(void)
+    }
+
+    fn create(self, mut plan: SqlPlan) -> Result[SqlPlan, SqlRuntimeErr] {
+        try self.expect_word("table", "expected TABLE after CREATE")
+        if self.keyword("if") {
+            try self.expect_word("not", "expected NOT after IF")
+            try self.expect_word("exists", "expected EXISTS after IF NOT")
+            plan.if_not_exists = true
+        }
+        plan.table = try self.name()
+        try self.expect(40, "expected column definitions")
+        while true {
+            let mut field = sql_part(try self.name())
+            if self.keyword("int") { field.column_type = SqlColumnType.Int }
+            else if self.keyword("text") { field.column_type = SqlColumnType.Text }
+            else if self.keyword("bool") { field.column_type = SqlColumnType.Bool }
+            else { return Err(sql_error("expected INT, TEXT, or BOOL")) }
+            let mut i = 0
+            while i < plan.fields.len() {
+                if plan.fields[i].name == field.name { return Err(sql_error("duplicate column name")) }
+                i += 1
+            }
+            plan.fields.push(field)
+            if !self.token(44) { break }
+        }
+        try self.expect(41, "expected ')' after column definitions")
+        return Ok(plan)
+    }
+
+    fn insert(self, mut plan: SqlPlan) -> Result[SqlPlan, SqlRuntimeErr] {
+        try self.expect_word("into", "expected INTO after INSERT")
+        plan.table = try self.name()
+        let named = self.token(40)
+        if named {
+            try self.names(plan.fields)
+            try self.expect(41, "expected ')' after columns")
+        }
+        try self.expect_word("values", "expected VALUES after INSERT target")
+        try self.expect(40, "expected '(' after VALUES")
+        let mut i = 0
+        while true {
+            if named && i >= plan.fields.len() { return Err(sql_error("too many INSERT values")) }
+            let mut field = if named { plan.fields[i] } else { sql_part("") }
+            field.expr = try self.expression()
+            if named { let _ = plan.fields.set(i, field) } else { plan.fields.push(field) }
+            i += 1
+            if !self.token(44) { break }
+        }
+        if i != plan.fields.len() { return Err(sql_error("too few INSERT values")) }
+        try self.expect(41, "expected ')' after INSERT values")
+        return Ok(plan)
+    }
+
+    fn select(self, mut plan: SqlPlan) -> Result[SqlPlan, SqlRuntimeErr] {
+        if !self.token(42) { try self.names(plan.fields) }
+        try self.expect_word("from", "expected FROM after SELECT columns")
+        plan.table = try self.name()
+        try self.filters(plan.filters)
+        if self.keyword("order") {
+            try self.expect_word("by", "expected BY after ORDER")
+            plan.order_by = try self.name()
+            plan.descending = self.keyword("desc")
+            if !plan.descending { self.keyword("asc") }
+        }
+        if self.keyword("limit") {
+            self.skip_space()
+            plan.limit = builtin.lossy_to[i64](try self.digits(9223372036854775807))
+        }
+        return Ok(plan)
+    }
+
+    fn update(self, mut plan: SqlPlan) -> Result[SqlPlan, SqlRuntimeErr] {
+        plan.table = try self.name()
+        try self.expect_word("set", "expected SET after UPDATE table")
+        while true {
+            let mut field = sql_part(try self.name())
+            try self.expect(61, "expected '=' in UPDATE")
+            field.expr = try self.expression()
+            plan.fields.push(field)
+            if !self.token(44) { break }
+        }
+        try self.filters(plan.filters)
+        return Ok(plan)
+    }
+
+    fn delete(self, mut plan: SqlPlan) -> Result[SqlPlan, SqlRuntimeErr] {
+        try self.expect_word("from", "expected FROM after DELETE")
+        plan.table = try self.name()
+        try self.filters(plan.filters)
+        return Ok(plan)
+    }
+}
+
+fn sql_parse(source: String) -> Result[SqlPlan, SqlRuntimeErr] {
+    let parser = SqlParser {
+        source: source, bytes: ByteString.from_str(source), pos: [0],
+        parameters: Vec[i64].new(), highest: [0],
+    }
+    let command = if parser.keyword("create") { SqlCommand.Create }
+        else if parser.keyword("insert") { SqlCommand.Insert }
+        else if parser.keyword("select") { SqlCommand.Select }
+        else if parser.keyword("update") { SqlCommand.Update }
+        else if parser.keyword("delete") { SqlCommand.Delete }
+        else if parser.keyword("begin") { SqlCommand.Begin }
+        else if parser.keyword("commit") { SqlCommand.Commit }
+        else if parser.keyword("rollback") { SqlCommand.Rollback }
+        else { return Err(sql_error("unsupported SQL statement")) }
+    let empty = SqlPlan {
+        command: command, table: "", fields: Vec[SqlPart].new(), filters: Vec[SqlPart].new(),
+        parameters: parser.parameters, order_by: "", descending: false, if_not_exists: false,
+        limit: 9223372036854775807,
+    }
+    let plan = match command {
+        SqlCommand.Create => try parser.create(empty),
+        SqlCommand.Insert => try parser.insert(empty),
+        SqlCommand.Select => try parser.select(empty),
+        SqlCommand.Update => try parser.update(empty),
+        SqlCommand.Delete => try parser.delete(empty),
+        _ => { parser.keyword("transaction"); empty },
+    }
+    parser.token(59)
+    parser.skip_space()
+    if parser.peek() > 0 { return Err(sql_error("unexpected SQL after statement")) }
+    return Ok(plan)
+}

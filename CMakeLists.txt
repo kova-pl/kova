@@ -419,7 +419,6 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_host_os.c
     src/runtime/rt_os_crypto.c
     src/runtime/rt_debug.c
-    src/runtime/rt_sql.c
 )
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
@@ -490,9 +489,14 @@ if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86
     target_sources(keel_rt PRIVATE "${_keel_rt_arch_object}" "${_keel_rt_atomic_object}")
     target_sources(keel_rt_sys PRIVATE "${_keel_rt_arch_object}" "${_keel_rt_atomic_object}")
 endif()
-add_library(keel_crypto_rt STATIC src/runtime/rt_ed25519.c)
+# Release packages, cached runtimes, and older compiler drivers carry this
+# archive name. Keep a symbol-free object so native librarians can produce it.
+set(_keel_crypto_compat_source "${CMAKE_CURRENT_BINARY_DIR}/keel_crypto_compat.c")
+file(GENERATE OUTPUT "${_keel_crypto_compat_source}"
+    CONTENT "typedef int keel_crypto_compat_translation_unit;\n")
+add_library(keel_crypto_rt STATIC "${_keel_crypto_compat_source}")
 keel_enable_warnings(keel_crypto_rt)
-foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt keel_crypto_rt)
+foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
     target_include_directories(${runtime_archive} PUBLIC include)
 endforeach()
 # Embedded LLD links generated executables directly, without the compiler
@@ -501,7 +505,7 @@ endforeach()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
     set(_keel_rt_atomic_flags -mno-outline-atomics)
 endif()
-foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects keel_crypto_rt)
+foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
     target_include_directories(${runtime_objects} PRIVATE include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_options(${runtime_objects} PRIVATE ${_keel_rt_atomic_flags})
@@ -970,9 +974,8 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
         COMMAND "$<TARGET_FILE:keelc-seed-boot>" "${KEEL_BOOTSTRAP_SEED}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
-                ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_backend_rsp}"
-                "$<TARGET_FILE:keel_crypto_rt>" ${_keel_seed_link_after}
-        DEPENDS keelc-seed-boot keel_crypto_rt "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}"
+                ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_backend_rsp}" ${_keel_seed_link_after}
+        DEPENDS keelc-seed-boot "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}"
         VERBATIM
         COMMENT "Materializing Stage-1 from portable LLVM bitcode"
     )
@@ -1265,11 +1268,17 @@ foreach(_fixture IN ITEMS wa55_pos_comptime_bitwise wb56_pos_comptime_composites
     set_tests_properties(keelc_${_fixture} PROPERTIES TIMEOUT 120)
 endforeach()
 
-foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo)
+foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo std_sql_real_demo std_sql_comprehensive)
     add_test(NAME keelc_${_fixture} COMMAND "${_keel_public_exe}" run
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}.keel")
     set_tests_properties(keelc_${_fixture} PROPERTIES TIMEOUT 120)
 endforeach()
+set_tests_properties(keelc_std_sql_real_demo keelc_std_sql_comprehensive
+    PROPERTIES ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
+add_test(NAME keelc_std_sql_compile_fail
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
+            "${_keel_public_exe}" sql-compile-fail)
+set_tests_properties(keelc_std_sql_compile_fail PROPERTIES TIMEOUT 120)
 foreach(_fixture IN ITEMS cmap frozen)
     add_test(NAME keelc_std_${_fixture}_publication COMMAND "${_keel_public_exe}" test
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/77/${_fixture}.keel")
@@ -1323,6 +1332,8 @@ endif()
 
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/std_crypto_ed25519.keel")
+set_tests_properties(keelc_std_crypto_ed25519 PROPERTIES
+    ENVIRONMENT "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
 
 add_test(NAME keelc_std_config_codecs
     COMMAND "${Python3_EXECUTABLE}"
@@ -1367,6 +1378,7 @@ set_tests_properties(keelc_bc04_migration PROPERTIES TIMEOUT 150
 # Generated fixtures keep the BC-04 rejection contract beside its CTest entry.
 # Check the diagnostic as well as the exit code so unrelated failures cannot pass.
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" [=[
+import json
 import pathlib
 import subprocess
 import sys
@@ -1399,13 +1411,26 @@ cases = [
     ("i128_underflow", "let x: i128 = -170141183460469231731687303715884105729", "out of range for i128"),
 ]
 with tempfile.TemporaryDirectory(prefix="keel-bc04-") as directory:
+    expected = {}
     for name, body, diagnostic in cases:
         source = pathlib.Path(directory) / (name + ".keel")
         declarations = body.startswith("fn ")
         source.write_text("package bc04.reject\n" + (body if declarations else "fn bad() { " + body + " }") + "\n")
-        result = subprocess.run([sys.argv[1], "check", str(source)], text=True, capture_output=True)
-        output = result.stdout + result.stderr
-        assert result.returncode == 1 and "E0202" in output and diagnostic in output, (name, result.returncode, output)
+        expected[source.name] = diagnostic
+    result = subprocess.run(
+        [sys.argv[1], "check", "--format=json", *(str(pathlib.Path(directory) / name) for name in expected)],
+        text=True, capture_output=True,
+    )
+    assert result.returncode == 1, (result.returncode, result.stdout, result.stderr)
+    report = json.loads(result.stdout)
+    targets = {pathlib.Path(target["path"]).name: target for target in report["targets"]}
+    assert report["checked"] == report["failed"] == len(expected) and targets.keys() == expected.keys(), report
+    for name, diagnostic in expected.items():
+        target = targets[name]
+        assert target["status"] == "fail" and any(
+            item["severity"] == "error" and item["code"] == "E0202" and diagnostic in item["message"]
+            for item in target["diagnostics"]
+        ), target
     source = pathlib.Path(directory) / "target_width.keel"
     source.write_text("fn byte(n: usize) {} fn bad() { byte(4294967296) }\n")
     result = subprocess.run([sys.argv[1], "check", str(source), "--target=wasm32-unknown-unknown"], text=True, capture_output=True)
@@ -1414,7 +1439,9 @@ with tempfile.TemporaryDirectory(prefix="keel-bc04-") as directory:
 ]=])
 add_test(NAME keelc_bc04_numeric_rejections COMMAND "${Python3_EXECUTABLE}"
     "${CMAKE_CURRENT_BINARY_DIR}/bc04_rejections.py" "${_keel_public_exe}")
-set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120)
+# These intentional failures cannot publish a check snapshot.
+set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120
+    ENVIRONMENT "KEEL_FRONTEND_CACHE=0")
 
 # Build the O0 Stage-2 compiler once so CTest can check its diagnostics and
 # codegen directly. verify_bootstrap.sh covers the full Stage-2/Stage-3 fixed point.
@@ -1656,6 +1683,8 @@ if(KEEL_NODE_EXECUTABLE)
                 add_test(NAME keelc_wasm_stdlib_tier2 COMMAND "${KEEL_NODE_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_stdlib_tier2.mjs"
                     "${CMAKE_CURRENT_BINARY_DIR}")
+                set_tests_properties(keelc_wasm_stdlib_tier2 PROPERTIES
+                    ENVIRONMENT "KEELC=${_keel_public_exe}")
             endif()
         endif()
         if(KEEL_HAS_RUNTIME_wasm64)
@@ -1804,54 +1833,9 @@ foreach(suite IN ITEMS frontend global_cache pipeline)
     set_tests_properties(keelc_${suite}_tests PROPERTIES ENVIRONMENT "KEELC=${_keel_public_exe}")
 endforeach()
 
-# These standalone probes compile runtime sources outside the shipped archives.
-if(NOT KEEL_PREBUILT_RUNTIME_DIR)
-add_library(keel_l3_ed25519_probe SHARED src/runtime/rt_ed25519.c)
-target_include_directories(keel_l3_ed25519_probe PRIVATE include)
-set_target_properties(keel_l3_ed25519_probe PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
-keel_enable_warnings(keel_l3_ed25519_probe)
-
-# The pinned migrations have standalone setup routines that compile their own
-# probes. Keep their assertions and supply the artifacts built by this toolchain.
-set(_keel_l3_native_runner "${CMAKE_CURRENT_BINARY_DIR}/run_l3_native_test.py")
-file(GENERATE OUTPUT "${_keel_l3_native_runner}" CONTENT [=[
-import ctypes
-import runpy
-import sys
-import unittest
-
-
-def run_ed25519(module, library):
-    class Ed25519Tests(module["Ed25519Tests"]):
-        @classmethod
-        def setUpClass(cls):
-            cls.native = ctypes.CDLL(library)
-            byte_pointer = module["BytePointer"]
-            size = ctypes.c_size_t
-            signatures = {
-                "public_key_from_seed": (None, [byte_pointer, byte_pointer]),
-                "sign": (None, [byte_pointer, byte_pointer, byte_pointer, size]),
-                "verify": (ctypes.c_bool, [byte_pointer, byte_pointer, byte_pointer, size]),
-                "verify_parts": (ctypes.c_bool, [byte_pointer, byte_pointer, byte_pointer, size,
-                                                byte_pointer, size]),
-            }
-            for name, (restype, argtypes) in signatures.items():
-                function = getattr(cls.native, f"keel_ed25519_{name}")
-                function.restype = restype
-                function.argtypes = argtypes
-
-    return unittest.defaultTestLoader.loadTestsFromTestCase(Ed25519Tests)
-
-
-script, library = sys.argv[1:]
-tests = run_ed25519(runpy.run_path(script), library)
-sys.exit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())
-]=])
-add_test(NAME keelc_ed25519_tests
-    COMMAND "${Python3_EXECUTABLE}" "${_keel_l3_native_runner}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_ed25519.py"
-            "$<TARGET_FILE:keel_l3_ed25519_probe>")
-endif()
+keel_add_migrated_l3_test(ed25519)
+set_tests_properties(keelc_ed25519_tests PROPERTIES
+    ENVIRONMENT "KEELC=${_keel_public_exe};KEEL_BACKEND_RSP=${_keel_backend_rsp}")
 
 if(WIN32 AND KEEL_OBSD_EXECUTABLE)
     add_test(NAME keelc_obsd_help COMMAND "${KEEL_OBSD_EXECUTABLE}" --help)
@@ -2027,7 +2011,6 @@ keel_add_runtime_test(core_mem)
 keel_add_runtime_test(mem_arena_obs)
 keel_add_runtime_test(mem_gc_reclaim)
 keel_add_runtime_test(debug)
-keel_add_runtime_test(sql)
 keel_add_runtime_test(collections)
 keel_add_runtime_test(obs_stub)
 target_link_libraries(keelc_rt_obs_stub_tests PRIVATE keel_rt_obs_stub)

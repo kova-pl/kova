@@ -151,17 +151,12 @@ typedef struct {
     int64_t values[KEEL_OBS_FIELD_COUNT];
 } keel_obs_scalars_t;
 
+/* The C runtime no longer exports a predicate VM ABI. Callers use the pure
+ * Kova implementation in `rt.obs.pred_vm`; the stub evaluates plans internally. */
+
 /* Wire structs use native little-endian layout on the supported targets. Computes
  * the frame CRC with the header's crc32 bytes treated as zero. */
 uint32_t keel_obs_wire_crc32(const keel_obs_wire_hdr_t *header, const void *payload);
-
-/* A source operand must have been defined by an earlier instruction. Only the
- * final instruction may return. The evaluator requires this verified plan and
- * receives scalar values by value, with no instruction that accesses host memory. */
-bool keel_obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
-                          uint64_t allowed_field_mask, uint64_t sensitive_mask);
-bool keel_obs_pred_eval(const keel_obs_pred_insn_t *plan, uint32_t count,
-                        keel_obs_scalars_t scalars);
 
 #define KEEL_OBS_MAX_POOL_BYTES (8u * 1024u * 1024u)
 #define KEEL_OBS_MAX_LEASE_KEYS 1024u
@@ -431,23 +426,6 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
                              const keel_obs_uds_identity_t *identity, uint32_t timeout_ms,
                              const void *request, size_t request_size,
                              void *reply, size_t reply_capacity);
-
-/* Append one newline-terminated audit record to a regular file on POSIX.
- * Lock across tail repair, append and sync of both file and parent directory.
- * On write or sync failure, try to restore the last complete record boundary
- * and report failure. Defer thread cancellation until the descriptors are
- * closed. Linux suppresses file-size signals on the calling thread during
- * write or truncate. Other POSIX platforms run each write or truncate in a
- * short-lived child with signals blocked and without invoking fork handlers.
- * Platforms without either mechanism report failure. The caller's signal
- * policy is preserved. */
-bool keel_obs_audit_append(const char *path, const char *record, size_t length);
-
-/* Install process-wide SIGINT and SIGTERM handlers during POSIX startup.
- * Returns 0 on success and -1 on failure. Once set by either signal, the
- * stop flag stays set for the process lifetime and can be read by any thread. */
-int keel_obs_install_stop_signals(void);
-bool keel_obs_stop_requested(void);
 
 #ifdef __cplusplus
 }

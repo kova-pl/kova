@@ -48,13 +48,13 @@ def compiler_path(requested: str | None) -> str:
         paths = (requested,)
     else:
         paths = (
-            str(REPO_ROOT / "build" / "keelc"),
-            "keelc",
+            str(REPO_ROOT / "build" / "kova"),
+            "kova",
         )
     for path in paths:
         if found := shutil.which(path):
             return str(Path(found).resolve())
-    raise AssertionError("keelc not found; set KEELC or pass --compiler")
+    raise AssertionError("kova not found; set KEELC or pass --compiler")
 
 
 def parse_args() -> argparse.Namespace:
@@ -62,7 +62,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--compiler",
         default=os.environ.get("KEELC"),
-        help="path to keelc; also read from KEELC; resolved from build/ or PATH when omitted",
+        help="path to kova; also read from KEELC; resolved from build/ or PATH when omitted",
     )
     parser.add_argument(
         "--scratch",

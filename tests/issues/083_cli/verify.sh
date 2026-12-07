@@ -3,15 +3,15 @@ set -euo pipefail
 
 fixtures=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$fixtures/../../.." && pwd)
-compiler=$(command -v "${1:-keelc}")
+compiler=$(command -v "${1:-kova}")
 scratch=$(mktemp -d "${TMPDIR:-/tmp}/keel-iss83.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 
 # The compiler searches its installed std first. Use this worktree's sources.
 mkdir "$scratch/bin"
-cp "$compiler" "$scratch/bin/keelc"
+cp "$compiler" "$scratch/bin/kova"
 cp -R "$root/std" "$scratch/std"
-keelc="$scratch/bin/keelc"
+keelc="$scratch/bin/kova"
 unset KEEL_COMPLETE MYAPP_CONFIG PORT
 
 expect_output() {

@@ -30,8 +30,8 @@ Run the suite:
 The runner resolves the compiler in this order:
 
 1. `KEELC` from the environment
-2. `$ROOT/build/keelc`
-3. `keelc` on `PATH`
+2. `$ROOT/build/kova`
+3. `kova` on `PATH`
 
 It forwards extra flags such as `--sanitize=mem`, checks the
 `*_noncopyable.keel` compile-fail fixtures for `E0713`, compiles every

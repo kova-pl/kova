@@ -2,7 +2,7 @@
 set -euo pipefail
 
 suite_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-keelc_bin=${KEELC_BIN:-keelc}
+keelc_bin=${KEELC_BIN:-kova}
 suite="$suite_dir/regex_test.keel"
 scratch=$(mktemp -d "$suite_dir/.regex-run.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT

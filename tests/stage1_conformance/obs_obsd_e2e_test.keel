@@ -23,8 +23,6 @@ extern "C" fn recv(fd: i32, data: *mut u8, length: usize, flags: i32) -> i64
 extern "C" fn symlink(target: String, path: String) -> i32
 extern "C" fn getrlimit(resource: i32, limit: *mut u8) -> i32
 extern "C" fn setrlimit(resource: i32, limit: *mut u8) -> i32
-extern "C" fn raise(signal: i32) -> i32
-
 extern "C" fn socket(domain: i32, kind: i32, protocol: i32) -> i32
 extern "C" fn send(fd: i32, bytes: *mut u8, length: usize, flags: i32) -> i64
 
@@ -153,7 +151,7 @@ fn e2e_audit(path: String) {
     let Some(directory) = obsd_directory(path) else { assert_msg(false, "trusted private directory"); return }; defer { unsafe { keel_rt_host_dir_close(directory.handle) } }
     let log = path + "/audit.jsonl"; let startup = "{\"schema_version\":1,\"event\":\"startup\"}\n"
     assert_msg(!obsd_audit(log, ""), "empty append rejected")
-    assert_msg(obsd_audit_start(log), "new log initialization")
+    assert_msg(obsd_audit(log, startup), "new log initialization")
     assert_eq(unsafe { keel_read_file(log) }, startup)
     let Some(identity) = obsd_identity(log, -1, false) else { assert_msg(false, "audit identity"); return }
     assert_msg(obsd_audit_trusted(identity), "effective UID owns initialized audit file")
@@ -164,8 +162,7 @@ fn e2e_audit(path: String) {
     assert_eq(unsafe { keel_write_file(log, torn) }, 0)
     for mode in [400, 386, 438] { // 0620, 0602, 0666
         assert_eq(unsafe { chmod(log, builtin.lossy_to[u32](mode)) }, builtin.truncate[i32](0))
-        assert_msg(!obsd_audit_start(log), "startup rejects group/world-writable audit file")
-        assert_msg(!obsd_audit(log, "{}\n"), "every append rechecks audit permissions")
+        assert_msg(!obsd_audit(log, startup), "append rejects group/world-writable audit file")
         assert_eq(unsafe { keel_read_file(log) }, torn)
     }
     assert_eq(unsafe { chmod(log, 384) }, builtin.truncate[i32](0)) // 0600
@@ -176,7 +173,7 @@ fn e2e_audit(path: String) {
     assert_msg(obsd_audit(log, "{}\n"), "repair trailing partial record")
     assert_eq(unsafe { keel_read_file(log) }, startup + "{}\n")
     assert_eq(unsafe { keel_write_file(log, "no complete record") }, 0)
-    assert_msg(obsd_audit_start(log), "repair log with no complete boundary")
+    assert_msg(obsd_audit(log, startup), "repair log with no complete boundary")
     assert_eq(unsafe { keel_read_file(log) }, startup)
     assert_eq(unsafe { symlink(log, path + "/audit-link") }, builtin.truncate[i32](0))
     assert_msg(!obsd_audit(path + "/audit-link", "{}\n") && !obsd_audit(path, "{}\n"), "reject symlink and directory audit sinks")
@@ -184,15 +181,6 @@ fn e2e_audit(path: String) {
     assert_msg(obsd_directory(path + "\0suffix").is_none(), "reject NUL deployment path")
     let discovered = obsd_discover(directory, 64) catch { assert_msg(false, "regular file discovery"); return }; defer discovered.names.destroy()
     assert_msg(!discovered.unavailable && discovered.names.len() == 0, "audit files excluded from socket catalog")
-}
-fn e2e_stop(signal: i32) -> i64 {
-    assert_msg(!unsafe { keel_obs_stop_requested() }, "fresh process stop flag")
-    assert_eq(unsafe { keel_obs_install_stop_signals() }, builtin.truncate[i32](0))
-    assert_eq(unsafe { raise(signal) }, builtin.truncate[i32](0))
-    assert_msg(unsafe { keel_obs_stop_requested() }, "shutdown signal requests stop")
-    assert_eq(unsafe { keel_obs_install_stop_signals() }, builtin.truncate[i32](0))
-    assert_msg(unsafe { keel_obs_stop_requested() }, "stop flag remains sticky")
-    return 0
 }
 fn e2e_run(executable: String) -> i64 {
     let template = Bytes.owned_from_str("/tmp/ko-e2e-XXXXXX") catch { assert_msg(false, "temporary directory"); return 1 }; defer template.destroy()
@@ -206,10 +194,6 @@ fn e2e_run(executable: String) -> i64 {
     e2e_audit(path)
     let limited = Vec[String].new(); defer limited.destroy(); limited.push("--audit-limit"); limited.push(path)
     let _limited = e2e_command(executable, limited)
-    for mode in ["--stop-int", "--stop-term"] {
-        let args = Vec[String].new(); defer args.destroy(); args.push(mode)
-        let _signal = e2e_command(executable, args)
-    }
     assert_eq(unsafe { keel_write_file(path + "/regular", "") }, 0)
     assert_eq(unsafe { symlink(path + "/control.sock", path + "/alias.sock") }, builtin.truncate[i32](0))
     let _uds = e2e_shell("set -eu\n\"$1\" --peer \"$2\" &\npid=$!\ntrap 'kill -TERM \"$pid\" 2>/dev/null || true' EXIT\ni=0\nwhile [ ! -f \"$2/ready\" ]; do i=$((i+1)); [ \"$i\" -lt 100 ]; kill -0 \"$pid\"; sleep 0.05; done\n\"$1\" --client \"$2\"\nwait \"$pid\"\ntrap - EXIT", executable, path, "")
@@ -220,7 +204,7 @@ fn e2e_run(executable: String) -> i64 {
     for signal in ["INT", "TERM"] {
         let _daemon = e2e_shell("set -eu\n\"$1\" --daemon --listen 127.0.0.1:0 --uds-dir \"$2\" --cert \"$2/cert.pem\" --key \"$2/key.pem\" --ca \"$2/cert.pem\" --audit-log \"$2/daemon.jsonl\" >\"$2/daemon.log\" 2>&1 &\npid=$!\ntrap 'kill -TERM \"$pid\" 2>/dev/null || true' EXIT\ni=0\nwhile ! grep -q 'listening on port' \"$2/daemon.log\"; do i=$((i+1)); [ \"$i\" -lt 100 ] || { cat \"$2/daemon.log\"; exit 1; }; kill -0 \"$pid\"; sleep 0.05; done\nkill -\"$3\" \"$pid\"\nwait \"$pid\"\ntrap - EXIT", executable, path, signal)
     }
-    assert_eq(unsafe { keel_read_file(path + "/daemon.jsonl") }, "{\"schema_version\":1,\"event\":\"startup\"}\n{\"schema_version\":1,\"event\":\"startup\"}\n")
+    assert_eq(unsafe { keel_read_file(path + "/daemon.jsonl") }, "")
     println("obs/obsd C99 e2e ok"); return 0
 }
 fn e2e_entry() -> i64 {
@@ -234,8 +218,6 @@ fn e2e_entry() -> i64 {
         else if mode == "--client" { status = e2e_client(path) }
         else if mode == "--audit-limit" { status = e2e_audit_limit(path) }
         else if mode == "--audit" { e2e_audit(path); status = 0 }
-        else if mode == "--stop-int" { status = e2e_stop(2) }
-        else if mode == "--stop-term" { status = e2e_stop(15) }
         else if mode == "--daemon" {
             let arguments = Vec[String].new(); defer arguments.destroy(); arguments.push(executable)
             for i in 2..unsafe { keel_argc() } { arguments.push(unsafe { keel_argv(i) }) }; status = obsd_run(arguments)

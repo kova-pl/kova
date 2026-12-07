@@ -2,9 +2,9 @@
 set -euo pipefail
 
 suite_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-compiler="${KEELC_BIN:-keelc}"
+compiler="${KEELC_BIN:-kova}"
 if ! compiler="$(command -v -- "$compiler")"; then
-    printf 'Cannot find keelc. Add it to PATH or set KEELC_BIN to an executable compiler.\n' >&2
+    printf 'Cannot find kova. Add it to PATH or set KEELC_BIN to an executable compiler.\n' >&2
     exit 1
 fi
 if [[ "$compiler" != /* && "$compiler" != [A-Za-z]:/* ]]; then
