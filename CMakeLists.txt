@@ -993,7 +993,7 @@ add_custom_command(
     # Installed Stage-0 compilers default to their packaged std and prefer KOVA_STD_DIR.
     COMMAND ${_keel_stage1_bootstrap_env}
             "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-            ${_keel_seed_worker_env} ${_keel_stage1_bootstrap_command}
+            "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env} ${_keel_stage1_bootstrap_command}
             build "stage1/keelc_s1.keel"
             -o "${_keel_stage1_exe}"
             --self-link
@@ -1025,6 +1025,40 @@ install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
 if(_keel_compiler_only)
     return()
 endif()
+
+# Bootstrap DAG: native C archives + bridge -> seed helper / Stage-0 -> the
+# Stage-1 executable in stage1-bin -> Kova objects -> kova_rt_core -> public kova.
+# Stage-1 compilation uses the bootstrap response file and skips kova_rt_core
+# even on incremental builds. Stage-2/3 and user programs find it beside keel_rt.
+# A cached Stage-1/runtime supplies only the upstream inputs to the same DAG.
+file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel")
+file(GLOB _kova_rt_subsystem_roots CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rt/*/c_abi_exports.keel")
+set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/rt")
+set(_kova_rt_target_args)
+if(_keel_musl_triple)
+    list(APPEND _kova_rt_target_args "--target=${_keel_musl_triple}")
+endif()
+set(_kova_rt_objects)
+foreach(piece IN ITEMS "${_kova_rt_root}/c_abi_exports.keel" ${_kova_rt_subsystem_roots})
+    file(RELATIVE_PATH piece_name "${_kova_rt_root}" "${piece}")
+    string(REPLACE "/" "_" piece_name "${piece_name}")
+    string(REGEX REPLACE "\\.keel$" "" piece_name "${piece_name}")
+    set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
+    add_custom_command(OUTPUT "${object}"
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/kova_rt"
+        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
+                --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}"
+        DEPENDS "${_keel_stage1_exe}" ${_kova_rt_sources}
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        COMMENT "Compiling Kova runtime object ${piece_name}"
+        VERBATIM)
+    list(APPEND _kova_rt_objects "${object}")
+endforeach()
+set_source_files_properties(${_kova_rt_objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
+add_library(kova_rt_core STATIC ${_kova_rt_objects})
+set_target_properties(kova_rt_core PROPERTIES LINKER_LANGUAGE C PREFIX "lib" SUFFIX ".a")
+add_dependencies(kova kova_rt_core)
+install(TARGETS kova_rt_core ARCHIVE DESTINATION lib)
 
 # Build the native daemon on all supported compiler hosts. Its trusted UDS
 # deployment mode is available where the POSIX obs transport is present.
