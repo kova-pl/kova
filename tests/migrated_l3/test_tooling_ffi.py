@@ -89,7 +89,7 @@ class ToolingFFI(unittest.TestCase):
         return self.bootstrap
 
     def test_public_cli_tools(self):
-        self.assertIn("kova 0.2.0 (stage1 self-hosted)", self.check("--version"))
+        self.assertIn("kova 0.4.5 (stage1 self-hosted)", self.check("--version"))
         project = self.root / "cli_project"
         self.write("cli_project/keel.mod", """{
     name: "cli_project",
@@ -528,6 +528,7 @@ fn main() -> i64 {
         )
         output = self.check("lsp", input=session)
         initialized, shut_down = lsp_responses(output)
+        self.assertEqual(initialized["result"]["serverInfo"], {"name": "keelc", "version": "0.4.5"})
         self.assertIs(initialized["result"]["capabilities"]["hoverProvider"], True)
         self.assertEqual(shut_down, {"jsonrpc": "2.0", "id": 2, "result": None})
 
