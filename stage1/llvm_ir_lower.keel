@@ -5310,22 +5310,36 @@ fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBacken
         // Leave room for the nested parser frames in unoptimized self-links.
         if options.self_link && !shared { args.push("/STACK:16777216") }
         args.push("/OPT:REF")
+        if options.opt_level > 0 { args.push("/OPT:ICF") }
         let search = split_vec(unsafe { keel_env_get("LIB") }, ";")
         defer search.destroy()
         for dir in search { if dir != "" { args.push("/libpath:" + dir) } }
     } else if format == "linux" {
-        if !shared {
-            args.push("-pie")
+        let static_sysroot = if shared { "" } else { unsafe { keel_env_get("KOVA_STATIC_TOOLCHAIN_SYSROOT") } }
+        if static_sysroot != "" {
+            args.push("-Bstatic")
+            args.push("--no-dynamic-linker")
             args.push("--eh-frame-hdr")
-            args.push("-dynamic-linker")
-            args.push(lil_linux_loader(target))
-            let crt = lil_linux_library(target, roots, "Scrt1.o")
-            if crt != "" { args.push(crt) }
+            args.push("--gc-sections")
+            args.push("-z")
+            args.push("stack-size=8388608")
+            if options.release_symbols { args.push("--build-id=sha1") }
+            args.push(path_join(static_sysroot, "crt1.o"))
+            args.push(path_join(static_sysroot, "crti.o"))
+        } else {
+            if !shared {
+                args.push("-pie")
+                args.push("--eh-frame-hdr")
+                args.push("-dynamic-linker")
+                args.push(lil_linux_loader(target))
+                let crt = lil_linux_library(target, roots, "Scrt1.o")
+                if crt != "" { args.push(crt) }
+            }
+            args.push("--gc-sections")
+            if options.release_symbols { args.push("--build-id=sha1") }
+            let crti = lil_linux_library(target, roots, "crti.o")
+            if crti != "" { args.push(crti) }
         }
-        args.push("--gc-sections")
-        if options.release_symbols { args.push("--build-id=sha1") }
-        let crti = lil_linux_library(target, roots, "crti.o")
-        if crti != "" { args.push(crti) }
     } else { return Err("unsupported native linker host " + format) }
     for object in objects { args.push(object) }
     if compact { args.push(libs.compact) }
@@ -5351,8 +5365,15 @@ fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBacken
         args.push("kernel32.lib")
         args.push("ws2_32.lib")
     } else {
-        if shared { args.push("-lpthread") }
-        lil_append_linux_libraries(args, target, roots)
+        let static_sysroot = if shared { "" } else { unsafe { keel_env_get("KOVA_STATIC_TOOLCHAIN_SYSROOT") } }
+        if static_sysroot != "" {
+            args.push("-L" + static_sysroot)
+            args.push("-lc")
+            args.push(path_join(static_sysroot, "crtn.o"))
+        } else {
+            if shared { args.push("-lpthread") }
+            lil_append_linux_libraries(args, target, roots)
+        }
     }
     return Ok(void)
 }
