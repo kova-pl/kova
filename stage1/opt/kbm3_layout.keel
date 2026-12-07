@@ -1,0 +1,361 @@
+//! KBM3 v1: a 32-byte header, sorted u64 hashes, 16-byte symbol records,
+//! and a NUL-terminated name pool. All wire integers are little-endian.
+
+package stage1.opt.kbm3_layout
+
+import std.bytes.{Bytes, ByteBuffer}
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.text.{byte_at}
+
+const HEADER: i64 = 32
+const RECORD: i64 = 16
+pub const MAX_IMAGE_BYTES: i64 = 4294967295
+const MAP_THRESHOLD: i64 = 65536
+
+extern "C" fn keel_cap_require(bit: u64) -> bool
+extern "C" fn fopen(path: String, mode: String) -> *mut u8
+extern "C" fn fclose(file: *mut u8) -> i32
+extern "C" fn fileno(file: *mut u8) -> i32
+extern "C" fn fseeko(file: *mut u8, offset: i64, whence: i32) -> i32
+extern "C" fn ftello(file: *mut u8) -> i64
+extern "C" fn fread(dst: *mut u8, size: usize, count: usize, file: *mut u8) -> usize
+extern "C" fn mmap(addr: *mut u8, length: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut u8
+extern "C" fn munmap(addr: *mut u8, length: usize) -> i32
+
+pub enum Kbm3Error {
+    OpenFailed,
+    ReadFailed,
+    OutOfMemory,
+    Truncated,
+    BadMagic,
+    BadVersion,
+    BadEndian,
+    Misaligned,
+    CorruptLayout,
+    InvalidName,
+    DuplicateName,
+    TooLarge,
+}
+
+pub enum ImageReadMode {
+    ShortLived,
+    Mapped,
+}
+
+// An immutable native file mapping or a private read buffer. File publishers
+// must use atomic replacement and keep mapped inodes immutable until closed.
+@unique
+pub struct FrozenImage {
+    address: i64,
+    size: i64,
+    buffer: Option[ByteBuffer],
+}
+
+impl FrozenImage {
+    pub fn open(path: String, mode: ImageReadMode) -> Result[FrozenImage, Kbm3Error] {
+        // KEEL_CAP_FS_READ. Check before calling host I/O directly.
+        if image_contains_nul(path) || !unsafe { keel_cap_require(1) } {
+            return Err(Kbm3Error.OpenFailed)
+        }
+        let file = unsafe { fopen(path, "rb") }
+        if builtin.addr(file) == 0 { return Err(Kbm3Error.OpenFailed) }
+        defer { let _ = unsafe { fclose(file) } }
+        if unsafe { fseeko(file, 0, 2) } != 0 { return Err(Kbm3Error.ReadFailed) } // SEEK_END
+        let size = unsafe { ftello(file) }
+        if size < 0 { return Err(Kbm3Error.ReadFailed) }
+        if size > MAX_IMAGE_BYTES { return Err(Kbm3Error.TooLarge) }
+        let force_map = match mode {
+            .Mapped => true,
+            .ShortLived => false,
+        }
+        if size != 0 && (force_map || size >= MAP_THRESHOLD) {
+            let fd = unsafe { fileno(file) }
+            // PROT_READ and MAP_PRIVATE, with no requested address.
+            let pointer = unsafe { mmap(ptr.from_addr[*mut u8](0), builtin.lossy_to[usize](size), 1, 2, fd, 0) }
+            let address = builtin.lossy_to[i64](builtin.addr(pointer))
+            if address == -1 { return Err(Kbm3Error.ReadFailed) }
+            return Ok(FrozenImage { address: address, size: size, buffer: None })
+        }
+
+        if unsafe { fseeko(file, 0, 0) } != 0 { return Err(Kbm3Error.ReadFailed) } // SEEK_SET
+        let buffer = Bytes.owned_with_capacity(size) catch { return Err(Kbm3Error.OutOfMemory) }
+        let length = builtin.lossy_to[usize](size)
+        if length != 0 && unsafe { fread(buffer.as_mut_ptr(), 1, length, file) } != length {
+            buffer.destroy()
+            return Err(Kbm3Error.ReadFailed)
+        }
+        buffer.set_len(size)
+        let address = builtin.lossy_to[i64](builtin.addr(buffer.as_mut_ptr()))
+        return Ok(FrozenImage { address: address, size: size, buffer: Some(buffer) })
+    }
+
+    pub fn close(move self) {
+        let FrozenImage { address: address, size: size, buffer: buffer } = move self
+        match buffer {
+            Some(bytes) => bytes.destroy(),
+            None => {
+                let _ = unsafe { munmap(ptr.from_addr[*mut u8](builtin.lossy_to[usize](address)), builtin.lossy_to[usize](size)) }
+            },
+        }
+    }
+
+    pub fn len(self) -> i64 { return self.size }
+
+    pub fn mapped(self) -> bool {
+        return match self.buffer { Some(_) => false, None => true }
+    }
+
+    pub fn byte(self, offset: i64) -> u8 {
+        assert_msg(offset >= 0 && offset < self.size, "frozen image byte out of bounds")
+        return unsafe { ptr_load[u8](self.address, offset) }
+    }
+
+    // Fixed-width loads are used on the little-endian native compiler hosts.
+    pub fn u32_at(self, offset: i64) -> u32 {
+        assert_msg(offset >= 0 && offset % 4 == 0 && offset <= self.size - 4, "invalid u32 image offset")
+        return unsafe { ptr_load[u32](self.address + offset, 0) }
+    }
+
+    pub fn u64_at(self, offset: i64) -> u64 {
+        assert_msg(offset >= 0 && offset % 8 == 0 && offset <= self.size - 8, "invalid u64 image offset")
+        return unsafe { ptr_load[u64](self.address + offset, 0) }
+    }
+
+    pub fn matches(self, offset: i64, text: String) -> bool {
+        if offset < 0 || offset > self.size || text.len > self.size - offset { return false }
+        let mut i = 0
+        while i < text.len {
+            if builtin.to[i64](unsafe { ptr_load[u8](self.address + offset, i) }) != byte_at(text, i) { return false }
+            i += 1
+        }
+        return true
+    }
+
+    fn validate_module(self) -> Result[i64, Kbm3Error] {
+        if self.len() < HEADER { return Err(Kbm3Error.Truncated) }
+        if self.u32_at(0) != 0x334d424b { return Err(Kbm3Error.BadMagic) }
+        if self.u32_at(4) != 1 { return Err(Kbm3Error.BadVersion) }
+        if self.u32_at(8) != 0x01020304 { return Err(Kbm3Error.BadEndian) }
+        let count = builtin.to[i64](self.u32_at(12))
+        let hashes = builtin.to[i64](self.u32_at(16))
+        let records = builtin.to[i64](self.u32_at(20))
+        let strings = builtin.to[i64](self.u32_at(24))
+        let total = builtin.to[i64](self.u32_at(28))
+        if total > self.len() { return Err(Kbm3Error.Truncated) }
+        if (hashes | records | strings | total) % 8 != 0 { return Err(Kbm3Error.Misaligned) }
+        if total != self.len() || hashes != HEADER || records != hashes + count * 8 ||
+            strings != records + count * RECORD || strings > total {
+            return Err(Kbm3Error.CorruptLayout)
+        }
+
+        let mut previous_hash: u64 = 0
+        let mut i = 0
+        while i < count {
+            let hash = self.u64_at(hashes + i * 8)
+            let record = records + i * RECORD
+            let start = builtin.to[i64](self.u32_at(record))
+            let length = builtin.to[i64](self.u32_at(record + 4))
+            let pool_size = total - strings
+            if hash < previous_hash || start >= pool_size || length == 0 || length >= pool_size - start {
+                return Err(Kbm3Error.CorruptLayout)
+            }
+            if self.byte(strings + start + length) != 0 { return Err(Kbm3Error.CorruptLayout) }
+            previous_hash = hash
+            i += 1
+        }
+        return Ok(count)
+    }
+}
+
+pub struct Kbm3Export {
+    pub name: String,
+    pub type_handle: u32,
+    pub abi_flags: u32,
+}
+
+pub struct Kbm3Symbol {
+    pub type_handle: u32,
+    pub abi_flags: u32,
+}
+
+@unique
+pub struct Kbm3View {
+    image: FrozenImage,
+    count: i64,
+    records: i64,
+    strings: i64,
+}
+
+impl Kbm3View {
+    pub fn open(path: String, mode: ImageReadMode) -> Result[Kbm3View, Kbm3Error] {
+        let image = try FrozenImage.open(path, mode)
+        let count = image.validate_module() catch error { image.close(); return Err(error) }
+        return Ok(Kbm3View {
+            image: move image, count: count, records: HEADER + count * 8, strings: HEADER + count * 24,
+        })
+    }
+
+    pub fn close(move self) { self.image.close() }
+
+    pub fn mapped(self) -> bool { return self.image.mapped() }
+    pub fn symbol_count(self) -> i64 { return self.count }
+
+    pub fn lookup(self, name: String) -> Option[Kbm3Symbol] {
+        return self.lookup_hashed(kbm3_name_hash(name), name)
+    }
+
+    // Callers may reuse a name hash across imported modules.
+    pub fn lookup_hashed(self, hash: u64, name: String) -> Option[Kbm3Symbol] {
+        let mut lo = 0
+        let mut hi = self.count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if self.image.u64_at(HEADER + mid * 8) < hash { lo = mid + 1 }
+            else { hi = mid }
+        }
+        while lo < self.count && self.image.u64_at(HEADER + lo * 8) == hash {
+            let record = self.records + lo * RECORD
+            let start = self.strings + builtin.to[i64](self.image.u32_at(record))
+            let length = builtin.to[i64](self.image.u32_at(record + 4))
+            if length == name.len && self.image.matches(start, name) {
+                return Some(Kbm3Symbol {
+                    type_handle: self.image.u32_at(record + 8),
+                    abi_flags: self.image.u32_at(record + 12),
+                })
+            }
+            lo += 1
+        }
+        return None
+    }
+}
+
+// F-02 uses the first eight bytes of SHA-256 interpreted little-endian.
+pub fn kbm3_name_hash(name: String) -> u64 {
+    let hex = sha256_hex(name)
+    let mut hash: u64 = 0
+    let mut i = 7
+    while i >= 0 {
+        let hi = kbm3_hex_digit(byte_at(hex, i * 2))
+        let lo = kbm3_hex_digit(byte_at(hex, i * 2 + 1))
+        hash = (hash << 8) | builtin.lossy_to[u64](hi * 16 + lo)
+        i -= 1
+    }
+    return hash
+}
+
+fn kbm3_hex_digit(byte: i64) -> i64 { return if byte <= 57 { byte - 48 } else { byte - 87 } }
+
+struct HashedExport {
+    hash: u64,
+    symbol: Kbm3Export,
+}
+
+fn export_less(left: HashedExport, right: HashedExport) -> bool {
+    if left.hash != right.hash { return left.hash < right.hash }
+    return kbm3_text_less(left.symbol.name, right.symbol.name)
+}
+
+pub fn kbm3_text_less(left: String, right: String) -> bool {
+    let mut i = 0
+    while i < left.len && i < right.len {
+        let a = byte_at(left, i)
+        let b = byte_at(right, i)
+        if a != b { return a < b }
+        i += 1
+    }
+    return left.len < right.len
+}
+
+pub fn image_align8(size: i64) -> i64 { return (size + 7) & -8 }
+
+pub fn image_buffer(size: i64) -> Result[ByteBuffer, Kbm3Error] {
+    if size < 0 || size > MAX_IMAGE_BYTES { return Err(Kbm3Error.TooLarge) }
+    let buffer = Bytes.owned_with_capacity(size) catch { return Err(Kbm3Error.OutOfMemory) }
+    buffer.set_len(size)
+    return Ok(buffer)
+}
+
+// Internal wire writers use aligned, pre-sized buffers.
+pub fn image_put32(buffer: ByteBuffer, offset: i64, value: i64) {
+    assert_msg(offset >= 0 && offset % 4 == 0 && offset <= buffer.len() - 4, "invalid u32 image offset")
+    let address = builtin.lossy_to[i64](builtin.addr(buffer.as_mut_ptr()))
+    unsafe { ptr_store[u32](address + offset, 0, builtin.lossy_to[u32](value)) }
+}
+
+pub fn image_put64(buffer: ByteBuffer, offset: i64, value: u64) {
+    assert_msg(offset >= 0 && offset % 8 == 0 && offset <= buffer.len() - 8, "invalid u64 image offset")
+    let address = builtin.lossy_to[i64](builtin.addr(buffer.as_mut_ptr()))
+    unsafe { ptr_store[u64](address + offset, 0, value) }
+}
+
+pub fn image_put_text(buffer: ByteBuffer, offset: i64, text: String) {
+    assert_msg(offset >= 0 && offset <= buffer.len() && text.len <= buffer.len() - offset, "invalid image text range")
+    let address = builtin.lossy_to[i64](builtin.addr(buffer.as_mut_ptr()))
+    let mut i = 0
+    while i < text.len {
+        unsafe { ptr_store[u8](address + offset, i, builtin.lossy_to[u8](byte_at(text, i))) }
+        i += 1
+    }
+}
+
+pub fn image_contains_nul(text: String) -> bool {
+    let mut i = 0
+    while i < text.len {
+        if byte_at(text, i) == 0 { return true }
+        i += 1
+    }
+    return false
+}
+
+pub fn encode_kbm3(exports: Vec[Kbm3Export]) -> Result[ByteBuffer, Kbm3Error] {
+    let count = exports.len()
+    if count > (MAX_IMAGE_BYTES - HEADER) / (8 + RECORD) { return Err(Kbm3Error.TooLarge) }
+    let records = HEADER + count * 8
+    let strings = records + count * RECORD
+    let Some(sorted) = Vec[HashedExport].try_owned_with_capacity(count) else { return Err(Kbm3Error.OutOfMemory) }
+    defer sorted.destroy()
+    let mut total = strings
+    let mut i = 0
+    while i < count {
+        let symbol = exports.index_get(i)
+        if symbol.name.len == 0 || image_contains_nul(symbol.name) { return Err(Kbm3Error.InvalidName) }
+        if symbol.name.len >= MAX_IMAGE_BYTES - total { return Err(Kbm3Error.TooLarge) }
+        total += symbol.name.len + 1
+        sorted.push(HashedExport { hash: kbm3_name_hash(symbol.name), symbol: symbol })
+        i += 1
+    }
+    sorted.sort_by(export_less)
+    i = 1
+    while i < count {
+        if sorted.index_get(i - 1).symbol.name == sorted.index_get(i).symbol.name { return Err(Kbm3Error.DuplicateName) }
+        i += 1
+    }
+
+    total = image_align8(total)
+    let buffer = try image_buffer(total)
+    image_put32(buffer, 0, 0x334d424b)
+    image_put32(buffer, 4, 1)
+    image_put32(buffer, 8, 0x01020304)
+    image_put32(buffer, 12, count)
+    image_put32(buffer, 16, HEADER)
+    image_put32(buffer, 20, records)
+    image_put32(buffer, 24, strings)
+    image_put32(buffer, 28, total)
+    i = 0
+    let mut cursor = strings
+    while i < count {
+        let entry = sorted.index_get(i)
+        let symbol = entry.symbol
+        let record = records + i * RECORD
+        image_put64(buffer, HEADER + i * 8, entry.hash)
+        image_put32(buffer, record, cursor - strings)
+        image_put32(buffer, record + 4, symbol.name.len)
+        image_put32(buffer, record + 8, builtin.to[i64](symbol.type_handle))
+        image_put32(buffer, record + 12, builtin.to[i64](symbol.abi_flags))
+        image_put_text(buffer, cursor, symbol.name)
+        cursor += symbol.name.len + 1
+        i += 1
+    }
+    return Ok(buffer)
+}

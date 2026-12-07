@@ -1,0 +1,109 @@
+package compiler_opt_kbm3_tests
+
+import stage1.opt.kbm3_layout.{
+    ImageReadMode, Kbm3Error, Kbm3Export, Kbm3View, encode_kbm3, image_put32,
+    image_put64, kbm3_name_hash,
+}
+import std.bytes.{ByteBuffer}
+import std.collections.{Vec}
+import std.fs.{OsFs}
+
+fn kbm3_fixture() -> Result[ByteBuffer, Kbm3Error] {
+    let exports = Vec[Kbm3Export].new()
+    defer exports.destroy()
+    exports.push(Kbm3Export { name: "pkg00_sym_0000", type_handle: 0, abi_flags: 2056 })
+    exports.push(Kbm3Export { name: "pkg00_sym_0001", type_handle: 1, abi_flags: 2056 })
+    return encode_kbm3(exports)
+}
+
+@test("KBM3 F-02 golden layout, buffered and mapped lookup")
+fn kbm3_golden_and_lookup() {
+    let bytes = kbm3_fixture() catch { assert_msg(false, "encode fixture"); return }
+    defer bytes.destroy()
+    assert_eq(bytes.len(), 112)
+    assert_eq(kbm3_name_hash("pkg00_sym_0000"), 0xbbb86a4682712a2b)
+    assert_eq(bytes.at(32) ?? 0, 0x8f)
+    assert_eq(bytes.at(39) ?? 0, 0x38)
+    assert_eq(bytes.at(56) ?? 0, 1)
+
+    let fs = OsFs.open(".") catch { assert_msg(false, "open test root"); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert_msg(false, "create test directory"); return }
+    defer { fs.remove(dir) catch {} }
+    let path = dir + "/module.kbm3"
+    defer { fs.remove(path) catch {} }
+    fs.write_bytes_atomic(path, bytes) catch { assert_msg(false, "publish binary module"); return }
+
+    let mapped = Kbm3View.open(path, ImageReadMode.Mapped) catch { assert_msg(false, "map golden module"); return }
+    defer mapped.close()
+    let buffered = Kbm3View.open(path, ImageReadMode.ShortLived) catch { assert_msg(false, "read golden module"); return }
+    defer buffered.close()
+    assert_msg(mapped.mapped() && !buffered.mapped(), "select the requested read strategy")
+    assert_eq(mapped.symbol_count(), 2)
+    let Some(first) = mapped.lookup("pkg00_sym_0000") else { assert_msg(false, "mapped lookup"); return }
+    let Some(second) = buffered.lookup("pkg00_sym_0001") else { assert_msg(false, "buffered lookup"); return }
+    assert_eq(first.type_handle, 0)
+    assert_eq(second.type_handle, 1)
+    assert_eq(second.abi_flags, 2056)
+    match mapped.lookup_hashed(kbm3_name_hash("pkg00_sym_0001"), "pkg00_sym_0000") {
+        Some(_) => assert_msg(false, "verify the name even when its hash matches a slot"),
+        None => {},
+    }
+
+    // Publishing a new inode leaves the old mapping readable.
+    image_put32(bytes, 56, 9)
+    fs.write_bytes_atomic(path, bytes) catch { assert_msg(false, "replace module"); return }
+    let newer = Kbm3View.open(path, ImageReadMode.Mapped) catch { assert_msg(false, "mount replacement"); return }
+    defer newer.close()
+    let Some(old) = mapped.lookup("pkg00_sym_0001") else { assert_msg(false, "old mapping"); return }
+    let Some(replacement) = newer.lookup("pkg00_sym_0001") else { assert_msg(false, "new mapping"); return }
+    assert_eq(old.type_handle, 1)
+    assert_eq(replacement.type_handle, 9)
+}
+
+fn kbm3_must_reject(fs: OsFs, path: String, bytes: ByteBuffer, expected: Kbm3Error) {
+    fs.write_bytes_atomic(path, bytes) catch { assert_msg(false, "publish corrupt binary"); return }
+    let view = Kbm3View.open(path, ImageReadMode.Mapped) catch error {
+        assert_eq(error, expected)
+        return
+    }
+    view.close()
+    assert_msg(false, "accepted corrupt KBM3")
+}
+
+@test("KBM3 rejects bad magic, version, endian, alignment and corrupt sections")
+fn kbm3_rejects_corruption() {
+    let bytes = kbm3_fixture() catch { assert_msg(false, "encode fixture"); return }
+    defer bytes.destroy()
+    let fs = OsFs.open(".") catch { assert_msg(false, "open test root"); return }
+    defer fs.destroy()
+    let dir = fs.temp_dir() catch { assert_msg(false, "create test directory"); return }
+    defer { fs.remove(dir) catch {} }
+    let path = dir + "/corrupt.kbm3"
+    defer { fs.remove(path) catch {} }
+
+    image_put32(bytes, 0, 0)
+    kbm3_must_reject(fs, path, bytes, Kbm3Error.BadMagic)
+    image_put32(bytes, 0, 0x334d424b)
+    image_put32(bytes, 4, 2)
+    kbm3_must_reject(fs, path, bytes, Kbm3Error.BadVersion)
+    image_put32(bytes, 4, 1)
+    image_put32(bytes, 8, 0x04030201)
+    kbm3_must_reject(fs, path, bytes, Kbm3Error.BadEndian)
+    image_put32(bytes, 8, 0x01020304)
+    image_put32(bytes, 20, 49)
+    kbm3_must_reject(fs, path, bytes, Kbm3Error.Misaligned)
+    image_put32(bytes, 20, 40)
+    kbm3_must_reject(fs, path, bytes, Kbm3Error.CorruptLayout)
+    image_put32(bytes, 20, 48)
+    image_put32(bytes, 48, 4294967295)
+    kbm3_must_reject(fs, path, bytes, Kbm3Error.CorruptLayout)
+    image_put32(bytes, 48, 0)
+    bytes.set(94, 1) catch { assert_msg(false, "corrupt the first terminator"); return }
+    kbm3_must_reject(fs, path, bytes, Kbm3Error.CorruptLayout)
+    bytes.set(94, 0) catch { assert_msg(false, "restore the terminator"); return }
+    image_put64(bytes, 40, 1)
+    kbm3_must_reject(fs, path, bytes, Kbm3Error.CorruptLayout)
+    bytes.set_len(111)
+    kbm3_must_reject(fs, path, bytes, Kbm3Error.Truncated)
+}
