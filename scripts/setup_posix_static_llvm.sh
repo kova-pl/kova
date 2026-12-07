@@ -317,6 +317,7 @@ if [[ "$OS_KIND" == "linux" ]]; then
         -DCMAKE_RANLIB="$HOST_RANLIB" \
         -DCMAKE_INSTALL_PREFIX="$SDK_DIR" \
         -DLLVM_ENABLE_RUNTIMES="libunwind;libcxxabi;libcxx" \
+        -DLLVM_INCLUDE_TESTS=OFF \
         -DLIBUNWIND_ENABLE_SHARED=OFF \
         -DLIBUNWIND_ENABLE_STATIC=ON \
         -DLIBUNWIND_USE_COMPILER_RT=ON \
@@ -355,6 +356,7 @@ else
         -DCMAKE_CXX_COMPILER="$HOST_CXX" \
         -DCMAKE_INSTALL_PREFIX="$SDK_DIR" \
         -DLLVM_ENABLE_RUNTIMES="libcxxabi;libcxx" \
+        -DLLVM_INCLUDE_TESTS=OFF \
         -DLIBCXXABI_USE_LLVM_UNWINDER=OFF \
         -DLIBCXXABI_ENABLE_SHARED=OFF \
         -DLIBCXXABI_ENABLE_STATIC=ON \

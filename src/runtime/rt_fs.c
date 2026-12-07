@@ -29,11 +29,11 @@ struct open_how {
 #define RESOLVE_NO_SYMLINKS 0x04ULL
 #define RESOLVE_BENEATH     0x08ULL
 #endif
+#include <sys/random.h>
+#include <sys/syscall.h>
 #ifndef SYS_openat2
 #define SYS_openat2 437
 #endif
-#include <sys/random.h>
-#include <sys/syscall.h>
 #elif defined(__APPLE__)
 #include <sys/param.h>
 #endif
