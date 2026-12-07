@@ -34,7 +34,8 @@ function Get-InstallDefault([string]$Name, [string]$Default) {
 if (-not $Version) { $Version = Get-InstallDefault 'VERSION' 'v0.2.0' }
 if (-not $Prefix) { $Prefix = Get-InstallDefault 'PREFIX' (Join-Path $HOME '.local') }
 if (-not $AssetDir) { $AssetDir = Get-InstallDefault 'ASSET_DIR' }
-$repo = Get-InstallDefault 'REPO' 'jihuayu/keel'
+$defaultRepo = 'kova-pl/kova'
+$repo = Get-InstallDefault 'REPO' $defaultRepo
 $component = '(0|[1-9][0-9]*)'
 $tagPattern = "v$component\.$component\.$component"
 $previewPattern = "\A$tagPattern-preview\.[1-9][0-9]*\z"
@@ -193,7 +194,7 @@ try {
     # Local assets and current remote releases must provide a manifest. Only the
     # source repository's pre-manifest stable tags may use checksum-only installs.
     $manifestRequired = $true
-    if (-not $AssetDir -and -not $rolling -and $repo -ieq 'jihuayu/keel' -and
+    if (-not $AssetDir -and -not $rolling -and $repo -ieq $defaultRepo -and
         @('v0.1.0', 'v0.2.0') -ccontains $Version) {
         $manifestRequired = $false
     }
