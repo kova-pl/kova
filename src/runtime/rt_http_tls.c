@@ -569,10 +569,6 @@ int64_t keel_http_wire_buffer_capacity(int64_t handle) {
     return wire ? (int64_t)wire->capacity : 0;
 }
 
-int32_t keel_http_wire_empty(const char* frame) {
-    return !frame || !*frame;
-}
-
 void keel_http_wire_timeouts(int64_t handle, uint64_t header_ns, uint64_t idle_ns) {
     http_wire_t* wire = wire_handle(handle);
     if (!wire) return;
@@ -1307,7 +1303,7 @@ const char* keel_http_wire_tail(const char* text, int64_t start) {
     return text + start;
 }
 
-const char* keel_http_wire_slice(const char* text, int64_t start, int64_t end) {
+static const char* http_wire_slice(const char* text, int64_t start, int64_t end) {
     size_t size = (size_t)(end - start);
     if (size == SIZE_MAX || (!keel_mem_has_scoped_arena() && !keel_rt_audit_allow_alloc())) return NULL;
     char* result = keel_rt_alloc_cstr(size);
@@ -1315,15 +1311,6 @@ const char* keel_http_wire_slice(const char* text, int64_t start, int64_t end) {
     memcpy(result, text + start, size);
     result[size] = '\0';
     return result;
-}
-
-int64_t keel_http_wire_octet(const char* text, int64_t offset) {
-    return (unsigned char)text[offset];
-}
-
-int64_t keel_http_wire_find_octet(const char* text, int64_t start, int64_t end, int32_t octet) {
-    const char* found = memchr(text + start, octet, (size_t)(end - start));
-    return found ? found - text : -1;
 }
 
 int32_t keel_http_wire_copy_chunk(int64_t buffer, int64_t at, const char* text, int64_t start, int64_t size) {
@@ -1337,7 +1324,7 @@ int32_t keel_http_wire_copy_chunk(int64_t buffer, int64_t at, const char* text, 
 const char* keel_http_wire_chunk_text(int64_t buffer, int64_t bytes) {
     if (bytes == 0) return "";
     if (bytes < 0 || bytes > keel_bytes_capacity(buffer)) return NULL;
-    return keel_http_wire_slice(keel_bytes_data(buffer), 0, bytes);
+    return http_wire_slice(keel_bytes_data(buffer), 0, bytes);
 }
 
 int64_t keel_http_chunk_encode(const char* data, int64_t bytes, char* out, int64_t capacity) {

@@ -8,8 +8,6 @@ import std.text
 import std.internal.rt
 
 extern "C" fn strspn(s: String, accept: String) -> i64
-extern "C" fn keel_http_slice(s: String, start: i64, end: i64) -> String
-extern "C" fn keel_http_field_value_valid(value: String) -> i32
 extern "C" fn keel_http_header_kind(headers: String, start: i64, colon: i64, end: i64) -> i32
 extern "C" fn keel_http_conn_send_response(handle: i64, status: i64, status_text: String, content_type: String, body: String, keep_alive: i32) -> i64
 extern "C" fn keel_http_wire_open(fd: i64, tls: i64, host: String) -> i64
@@ -27,15 +25,11 @@ extern "C" fn keel_http_wire_tail(text: String, start: i64) -> String
 extern "C" fn keel_http_wire_flags(handle: i64) -> i64
 extern "C" fn keel_http_wire_set_flags(handle: i64, flags: i64) -> void
 extern "C" fn keel_http_wire_opened(handle: i64) -> i32
-extern "C" fn keel_http_wire_empty(frame: String) -> i32
 extern "C" fn keel_http_wire_error(handle: i64) -> i32
 extern "C" fn keel_http_wire_timeouts(handle: i64, header_ns: u64, idle_ns: u64) -> void
 extern "C" fn keel_http_wire_disconnect(handle: i64) -> void
 extern "C" fn keel_http_wire_destroy(handle: i64) -> void
 
-extern "C" fn keel_http_wire_slice(text: String, start: i64, end: i64) -> String
-extern "C" fn keel_http_wire_octet(text: String, offset: i64) -> i64
-extern "C" fn keel_http_wire_find_octet(text: String, start: i64, end: i64, octet: i32) -> i64
 extern "C" fn keel_http_wire_copy_chunk(buffer: i64, at: i64, text: String, start: i64, size: i64) -> i32
 extern "C" fn keel_http_wire_chunk_text(buffer: i64, bytes: i64) -> String
 
@@ -51,6 +45,32 @@ extern "C" fn keel_http_wire_open_peer(peer: i64, tls: i64) -> i64
 extern "C" fn keel_http_wire_claim(handle: i64) -> i32
 extern "C" fn keel_http_wire_can_keep_alive(handle: i64) -> i32
 extern "C" fn keel_http_wire_complete(handle: i64) -> i32
+
+fn http_wire_octet(text: String, offset: i64) -> i64 {
+    if offset < 0 || offset >= byte_len(text) {
+        return -1
+    }
+    return http_byte(text, offset)
+}
+
+fn http_wire_find_octet(text: String, start: i64, end: i64, octet: i32) -> i64 {
+    let size = byte_len(text)
+    if start < 0 || end < start || end > size {
+        return -1
+    }
+    let mut offset = start
+    while offset < end {
+        if http_wire_octet(text, offset) == builtin.to[i64](octet) {
+            return offset
+        }
+        offset += 1
+    }
+    return -1
+}
+
+fn http_wire_empty(frame: String) -> bool {
+    return byte_len(frame) == 0
+}
 
 pub enum HttpErr {
     Malformed,
@@ -212,7 +232,7 @@ fn tcp_chunk_bytes() -> i64 { return 4096 }
 fn max_message_bytes() -> i64 { return max_head_bytes() + max_body_bytes() }
 
 fn http_slice(s: String, start: i64, end: i64) -> String {
-    return unsafe { keel_http_slice(s, start, end) }
+    return byte_slice(s, start, end)
 }
 
 fn http_byte(s: String, index: i64) -> i64 {
@@ -227,7 +247,16 @@ fn is_token(s: String) -> bool {
 }
 
 fn is_field_value(s: String) -> bool {
-    return unsafe { keel_http_field_value_valid(s) } != 0
+    let size = byte_len(s)
+    let mut index = 0
+    while index < size {
+        let ch = http_byte(s, index)
+        if (ch < 32 && ch != 9) || ch == 127 {
+            return false
+        }
+        index += 1
+    }
+    return true
 }
 
 fn trim_ows(s: String) -> String {
@@ -418,15 +447,15 @@ fn inspect_headers(headers: String) -> Result[HeaderFields, HttpErr] {
     let size = byte_len(headers)
     let mut offset = 0
     while offset < size {
-        let lf = unsafe { keel_http_wire_find_octet(headers, offset, size, 10) }
+        let lf = http_wire_find_octet(headers, offset, size, 10)
         let mut end = size
         if lf >= 0 {
-            if lf == offset || unsafe { keel_http_wire_octet(headers, lf - 1) } != 13 || lf + 1 == size {
+            if lf == offset || http_wire_octet(headers, lf - 1) != 13 || lf + 1 == size {
                 return Err(HttpErr.Malformed)
             }
             end = lf - 1
         }
-        let colon = unsafe { keel_http_wire_find_octet(headers, offset, end, 58) }
+        let colon = http_wire_find_octet(headers, offset, end, 58)
         if colon <= offset { return Err(HttpErr.Malformed) }
         // The runtime validates the line and classifies fields without copying it.
         let kind = unsafe { keel_http_header_kind(headers, offset, colon, end) }

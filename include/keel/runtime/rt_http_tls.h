@@ -31,7 +31,6 @@ int64_t keel_http_wire_flags(int64_t handle);
 void keel_http_wire_set_flags(int64_t handle, int64_t flags);
 int32_t keel_http_wire_error(int64_t handle);
 int32_t keel_http_wire_opened(int64_t handle);
-int32_t keel_http_wire_empty(const char* frame);
 
 /* Keep-alive gates. wait_readable parks the connection without borrowing a
  * read buffer or allocating request memory. It returns 1 when bytes are
@@ -96,9 +95,6 @@ int32_t keel_http_wire_complete(int64_t wire);
 
 /* Counted primitives for the Keel chunk parser. The caller validates the
  * offsets against the original String length before making these calls. */
-const char* keel_http_wire_slice(const char* text, int64_t start, int64_t end);
-int64_t keel_http_wire_octet(const char* text, int64_t offset);
-int64_t keel_http_wire_find_octet(const char* text, int64_t start, int64_t end, int32_t octet);
 int32_t keel_http_wire_copy_chunk(int64_t buffer, int64_t at, const char* text, int64_t start, int64_t size);
 const char* keel_http_wire_chunk_text(int64_t buffer, int64_t bytes);
 
