@@ -45,7 +45,7 @@ def trial(
 ) -> list[float]:
     workspace = directory / "app"
     cache = directory / "global-cache"
-    output = directory / "bench"
+    output = directory / ("bench.exe" if os.name == "nt" else "bench")
     files, _ = write_workspace(workspace, packages)
     env = {
         **os.environ,
