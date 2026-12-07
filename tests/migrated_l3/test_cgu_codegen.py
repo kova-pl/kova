@@ -5,7 +5,9 @@ The Keel probe passes raw KIR to Stage-1 and reads the backend timings.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
+import io
 import json
 import os
 from pathlib import Path
@@ -310,15 +312,15 @@ def llvm_assembler(build_dir):
 
 class CguCodegenTests(unittest.TestCase):
     @classmethod
-    def setUpClass(cls):
-        directory = tempfile.TemporaryDirectory(prefix="keel-cgu-")
-        cls.addClassCleanup(directory.cleanup)
-        cls.suite = Path(directory.name).resolve()
+    def prepare(cls, directory):
+        cls.suite = Path(directory).resolve()
         cls.env = dict(os.environ)
-        for name in ("KEEL_CGU_COUNT", "KEEL_CORO_MODE", "KEEL_SANITIZE_MEM", "KEEL_TEST_CGU_COMPILER_DIGEST"):
+        for name in ("KEEL_BRIDGE_WORKER_NO_CACHE", "KEEL_CGU_COUNT", "KEEL_CORO_MODE",
+                     "KEEL_SANITIZE_MEM", "KEEL_TEST_CGU_COMPILER_DIGEST"):
             cls.env.pop(name, None)
         cls.env.update(
             KEEL_BACKEND_RSP=str(cls.backend_rsp),
+            KEEL_BRIDGE_WORKER_CACHE_DIR=str(cls.suite / "bridge-workers"),
             KEEL_CACHE_DIR=str(cls.suite / "cache"),
             KEEL_CGU_CACHE="1",
             KEEL_FRONTEND_CACHE="0",
@@ -327,7 +329,9 @@ class CguCodegenTests(unittest.TestCase):
             TMP=str(cls.suite),
             TEMP=str(cls.suite),
         )
-        cls.probe = build_probe(cls.compiler, cls.suite, PROBE, env=cls.env)
+        # The probe is built once and never rebuilt. Skip cold sharding of the
+        # self-hosted compiler here, while leaving it enabled for the cases.
+        cls.probe = build_probe(cls.compiler, cls.suite, PROBE, env=dict(cls.env, KEEL_CGU_COUNT="1"))
         result = invoke(cls.probe, "compiler-digest", cwd=cls.suite, env=cls.env)
         digest = result.stdout.decode("ascii").strip()
         if result.returncode != 0 or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
@@ -616,7 +620,7 @@ CTX_SLOT other "widget-fp" "widget.slot"
         changed_single, _, _ = self.build(mutated, "mutated-single", extra=self.work / "mutated-single.o")
         self.one_miss(changed, total)
         if sys.platform == "win32":
-            # Each emission extracts and launches a statically linked worker.
+            # Worker startup contributes to the Windows codegen time.
             self.assertLess(changed["llvm_codegen_us"], cold["llvm_codegen_us"], (changed, cold))
         else:
             self.assertLessEqual(changed["llvm_codegen_us"], 180_000, changed)
@@ -731,6 +735,33 @@ CTX_SLOT other "widget-fp" "widget.slot"
         pass
 
 
+class CaseOutput(io.StringIO):
+    def writeln(self, line=""):
+        self.write(line + "\n")
+
+
+def run_case(case):
+    result = unittest.TextTestResult(CaseOutput(), descriptions=True, verbosity=2)
+    return case.run(result)
+
+
+def run_cases(result):
+    with tempfile.TemporaryDirectory(prefix="keel-cgu-") as directory:
+        CguCodegenTests.prepare(directory)
+        cases = unittest.defaultTestLoader.loadTestsFromTestCase(CguCodegenTests)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            # Report in unittest order, with independent results for subtests and skips.
+            for case_result in pool.map(run_case, cases):
+                result.stream.write(case_result.stream.getvalue())
+                result.stream.flush()
+                result.testsRun += case_result.testsRun
+                result.errors.extend(case_result.errors)
+                result.failures.extend(case_result.failures)
+                result.skipped.extend(case_result.skipped)
+                result.expectedFailures.extend(case_result.expectedFailures)
+                result.unexpectedSuccesses.extend(case_result.unexpectedSuccesses)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", type=Path)
@@ -747,4 +778,5 @@ if __name__ == "__main__":
     if assembler is None:
         parser.error("LLVM verification requires llvm-as. Supply --llvm-as if LLVM is off PATH.")
     CguCodegenTests.assembler = Path(assembler).resolve()
-    unittest.main(argv=[sys.argv[0]], verbosity=2)
+    result = unittest.TextTestRunner(verbosity=2).run(run_cases)
+    sys.exit(0 if result.wasSuccessful() else 1)
