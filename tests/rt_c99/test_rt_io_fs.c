@@ -200,7 +200,17 @@ static void tcp_accept_and_receive(void* arg) {
     keel_carrier_set_switch_observer(signal_first_park, &test->receiving); const char* text = keel_tcp_recv_str(test->server, 128); CHECK(text_equals(text, "ready")); free((char*)text);
 }
 static void tcp_write_transfer(void* arg) {
-    tcp_transfer_t* test = arg; keel_carrier_set_switch_observer(signal_first_park, &test->sending); CHECK(keel_tcp_send_str(test->client, test->payload) == (int64_t)test->payload_size);
+    tcp_transfer_t* test = arg;
+    keel_carrier_set_switch_observer(signal_first_park, &test->sending);
+    // Use bounded sends so a single Winsock request cannot queue the transfer.
+    const size_t burst = 64 * 1024;
+    for (size_t sent = 0; sent < test->payload_size;) {
+        size_t remaining = test->payload_size - sent;
+        size_t size = remaining < burst ? remaining : burst;
+        CHECK(keel_tcp_send_bytes(test->client, test->payload + sent, (int64_t)size) == (int64_t)size);
+        sent += size;
+    }
+    keel_carrier_set_switch_observer(NULL, NULL);
 }
 static void tcp_read_transfer(void* arg) {
     tcp_transfer_t* test = arg; size_t received = 0, largest = 0;
@@ -216,13 +226,16 @@ static void tcp_read_transfer(void* arg) {
 static void test_socket_reactor(size_t workers) {
     tcp_transfer_t state = {
         .listener = keel_tcp_listen_loopback(0), .client = -1, .server = -1,
+#if defined(_WIN32)
+        .payload_size = 16 * 1024 * 1024,
+#else
         .payload_size = 2 * 1024 * 1024,
+#endif
     }; CHECK(state.listener >= 0);
 #if !defined(_WIN32)
     CHECK((fcntl((int)state.listener, F_GETFL) & O_NONBLOCK) != 0);
 #else
-    // Winsock sizes the peer's receive window during the handshake. Bound it
-    // before connecting so loopback cannot absorb the whole write.
+    // Bound the listener's receive window before the handshake.
     const int receive_buffer = 64 * 1024;
     CHECK(setsockopt((test_socket_t)state.listener, SOL_SOCKET, SO_RCVBUF,
                      (const char*)&receive_buffer, sizeof(receive_buffer)) == 0);
@@ -233,6 +246,10 @@ static void test_socket_reactor(size_t workers) {
     CHECK(ws_spawned(sched, tcp_accept_and_receive, &state) && signal_take(&state.accepting, 2 * SECOND_NS)); state.client = keel_tcp_connect_loopback(port);
     CHECK(state.client >= 0 &&
           signal_take(&state.receiving, 2 * SECOND_NS)); CHECK(keel_tcp_send_str(state.client, "ready") == 5); CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5)));
+#if defined(_WIN32)
+    CHECK(setsockopt((test_socket_t)state.server, SOL_SOCKET, SO_RCVBUF,
+                     (const char*)&receive_buffer, sizeof(receive_buffer)) == 0);
+#endif
     const int socket_buffer = 16 * 1024; CHECK(setsockopt((test_socket_t)state.client, SOL_SOCKET, SO_SNDBUF, (const char*)&socket_buffer, sizeof(socket_buffer)) == 0);
     CHECK(ws_spawned(sched, tcp_write_transfer, &state) && signal_take(&state.sending, 2 * SECOND_NS)); CHECK(ws_spawned(sched, tcp_read_transfer, &state));
     CHECK(keel_ws_sched_wait_idle(sched, deadline_after(5))); keel_tcp_close(state.server); keel_tcp_close(state.client); keel_tcp_close(state.listener); keel_ws_sched_destroy(sched);
