@@ -138,6 +138,7 @@ class WorkflowContractTests(unittest.TestCase):
             "--latest=false",
             "--generate-notes",
             "nightly-metadata/$tag/manifest.json",
+            "release/SHA256SUMS.txt",
         ):
             self.assertIn(token, text)
         if data is not None:
