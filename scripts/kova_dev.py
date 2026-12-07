@@ -1187,8 +1187,11 @@ def build_step(
     )
 
     if compiler_slot is not None and runtime_slot is not None and not configure and not force:
-        issues = {"compiler": slot_integrity(compiler_slot),
-                  "runtime": slot_integrity(runtime_slot)}
+        try:
+            issues = {"compiler": slot_integrity(compiler_slot),
+                      "runtime": slot_integrity(runtime_slot)}
+        except OSError as error:
+            issues = {"compiler": str(error), "runtime": str(error)}
         if issues["compiler"] is not None or issues["runtime"] is not None:
             summary["repair"] = "; ".join(
                 value for value in issues.values() if value
@@ -1208,7 +1211,7 @@ def build_step(
                 restore_slot(runtime_slot, build_dir)
                 write_receipt(root, build_dir, keys)
                 ok, detail = compiler_version(compiler_slot_binary(compiler_slot, target))
-            except DevCacheError as error:
+            except (DevCacheError, OSError) as error:
                 ok, detail = False, str(error)
             if ok:
                 summary["restored"] = True
