@@ -1,0 +1,1138 @@
+package keelc_stage1
+
+import opt.generic_gec.{GenericExactEntry}
+import host_frontend_cache
+import runtime_abi
+import hir_modal
+import snapshot_forms
+import std.collections.{Vec}
+import rt_pkg_policy.{is_rt_package_name}
+
+// Expression parsers use -1 after a diagnostic. Type lookup also still
+// uses this legacy sentinel for failed resolution; migrating those callers
+// requires a separate parser/generic change. -2 is an unresolved open type,
+// and values <= -3 belong to deferred numeric literals.
+const TY_ERROR: i64 = -1
+
+// CompilerState is passed by value. A cell shares its one-element storage
+// across copies so the cursor, flags, and replaceable handles remain mutable.
+struct StateCell {
+    storage: i64,
+}
+
+struct SuspendEdge {
+    caller: i64,
+    callee: i64,
+}
+
+struct LegacySuspendSite {
+    pos: i64,
+    callee: i64,
+    name: String,
+}
+
+struct AnalysisSite {
+    kind: i64,
+    first: i64,
+    last: i64,
+    callee: i64,
+    call_effects: i64,
+    term: String,
+}
+
+struct LazyImport {
+    module: i64,
+    path: String,
+    binding: String,
+    item: String,
+}
+
+struct ContextSlot {
+    id: i64,
+    fingerprint: String,
+    canonical: String,
+}
+
+struct CompilerState {
+    // A singleton also records a completed read of an empty stdin stream.
+    stdin_source: i64,
+    tok_kinds: i64,
+    lazy_import_positions: i64,
+    lazy_imports: Vec[LazyImport],
+    explicit_import_indexes: i64,
+    explicit_import_names: i64,
+    modal_packages: i64,
+    arena_context: StateCell,
+    island_frame: StateCell,
+    isolate_base: StateCell,
+    isolate_alias_names: i64,
+    isolate_alias_modules: i64,
+    annotation_import_names: i64,
+    annotation_import_packages: i64,
+    annotation_import_modules: i64,
+    isolate_trap_ty: StateCell,
+    typed_error_evidence: StateCell,
+    task_evidence: StateCell,
+    stack_address_used: StateCell,
+    stack_word_layouts: i64,
+    island_memory: StateCell,
+    island_return: StateCell,
+    island_header_used: StateCell,
+    island_evacuation_used: StateCell,
+    arena_evacuation_frame: StateCell,
+    island_values: i64,
+    island_origins: i64,
+    var_island_origins: i64,
+    evacuated_from: StateCell,
+    var_evacuation: i64,
+    projection_place: StateCell,
+    projection_view: StateCell,
+    receiver_loans: StateCell,
+    // 0 outside a tracked expression, 1 while parsing it, 2 after a sensitive read.
+    expression_sensitivity: StateCell,
+    sensitive_tuple: StateCell,
+    tok_texts: i64,
+    tok_files: i64,
+    tok_lines: i64,
+    tok_cols: i64,
+    tok_offsets: i64,
+    module_starts: i64,
+    module_packages: i64,
+    bundled_layout_modules: i64,
+    package_fingerprints: i64,
+    module_package_attributes: i64,
+    structured_output: StateCell,
+    check_only: StateCell,
+    json_diagnostics: StateCell,
+    syntax_dump: StateCell,
+    snapshot_files: i64,
+    source_files: i64,
+    analysis_site_index: StateCell,
+    analysis_sites: Vec[AnalysisSite],
+    emit_kir_locs: StateCell,
+    emit_cgu_sources: bool,
+    kir_stmt_pos: StateCell,
+    snapshot_file_records: i64,
+    snapshot_impls: i64,
+    snapshot_references: i64,
+    snapshot_reference_strings: i64,
+    snapshot_ref_seen: i64,
+    snapshot_ref_target_counts: i64,
+    snapshot_ref_target_hits: i64,
+    snapshot_locals: i64,
+    snapshot_local_strings: i64,
+    snapshot_local_seen: i64,
+    must_use_sites: i64,
+    deprecated_sites: i64,
+    deprecated_names: i64,
+    overlay_handle: StateCell,
+    snapshot_schema: StateCell,
+    snapshot_body_buffer: StateCell,
+    snapshot_body_forms: Vec[SnapshotInstruction],
+    snapshot_body_inside: StateCell,
+    snapshot_body_complete: StateCell,
+    emit_lints: StateCell,
+    bare_anyerror_sites: i64,
+    diagnostic_strings: i64,
+    diagnostic_spans: i64,
+
+    annotations: i64,
+    schema_applications: i64,
+    checked_applications: StateCell,
+    comptime_constants: i64,
+    comptime_signatures: i64,
+    comptime_nodes: i64,
+    comptime_bytes: StateCell,
+    pending_struct_defaults: i64,
+    struct_defaults_sealed: StateCell,
+    policy_scope: StateCell,
+    export_symbols: i64,
+    annotation_name_pass: StateCell,
+    target_config: i64,
+    diagnostic_context: StateCell,
+    diagnostic_origin: StateCell,
+    suppress_diagnostics: StateCell,
+    pattern_runtime: i64,
+    builtin_methods: StateCell,
+    select_runtime: StateCell,
+    select_handler: StateCell,
+    array_accessors: i64,
+    array_writers: i64,
+    pending_dyn_types: StateCell,
+    dyn_contracts: i64,
+    dyn_vtables: i64,
+    dyn_boxes: i64,
+    trait_conflicts: i64,
+    const_deduction_pos: StateCell,
+    slice_subject_lengths: i64,
+    pattern_unreachable_types: i64,
+    guard_depth: StateCell,
+    unsafe_depth: StateCell,
+    template_depth: StateCell,
+
+    fn_index: i64,
+    fn_names: i64,
+    fn_rets: i64,
+    fn_param_types: i64,
+    fn_receivers: i64,
+    fn_positions: i64,
+    fn_extern_redeclarations: i64,
+    fn_flags: i64,
+    fn_effect_params: i64,
+    checking_effect_argument: StateCell,
+    fn_moves: i64,
+    fn_param_mut: i64,
+    var_names: i64,
+    var_types: i64,
+    var_is_mut: i64,
+    var_sensitive: i64, // 0 for public, -1 for opaque, otherwise per-element tuple sensitivity
+    var_kir_names: i64,
+    var_type_parameters: i64,
+    var_positions: i64,
+    var_using_records: i64,
+    var_cleanup_places: i64,
+    cleanup_addressing: StateCell,
+    cleanup_runtime: StateCell,
+    cold_error_guards: StateCell,
+    island_pin_cleanup: StateCell,
+    error_cleanup_used: StateCell,
+    unwind_defers: StateCell,
+    var_depths: i64,
+    var_managers: i64,
+    var_arena_depths: i64,
+
+    aggregate_index: i64,
+    trait_index: i64,
+    trait_shadow_names: i64,
+    type_alias_index: i64,
+    aggregate_template_index: i64,
+    function_template_index: i64,
+    trait_impl_index: i64,
+    aggregates: i64,
+    structural_types: StateCell,
+    structural_type_count: StateCell,
+    type_reach_marks: i64,
+    type_reach_generation: StateCell,
+    aggregate_templates: i64,
+    type_aliases: i64,
+    fn_template_names: i64,
+    fn_templates: i64,
+    declarations: i64,
+    trait_implementations: i64,
+    pending_trait_bounds: i64,
+    numeric_nodes: i64,
+    equality_types: i64,
+    context_keys: i64,
+    imported_keys: i64,
+    imported_impls: i64,
+    metadata_type_names: i64,
+    context_key_types: i64,
+    context_slots: Vec[ContextSlot],
+    context_dispatch_types: i64,
+    closure_structs: i64,
+    closure_functions: i64,
+    suspend_edges: Vec[SuspendEdge],
+    suspend_roots: i64,
+    suspend_sites: Vec[LegacySuspendSite],
+    evacuate_roots: i64,
+
+    pos: StateCell,
+    err_count: StateCell,
+    var_count: StateCell,
+    last_expr_ty: StateCell,
+    expected_expr_ty: StateCell,
+    return_ty: StateCell,
+    loop_depth: StateCell,
+    block_exits: StateCell,
+    move_flow: StateCell,
+    scope_depth: StateCell,
+    parameter_count: StateCell,
+    current_fn_flags: StateCell,
+    current_fn_id: StateCell,
+    bmeta_contracts: StateCell,
+    bmeta_contract_hashes: i64,
+    frontend_sources: i64,
+    frontend_runtime_bodies: i64,
+    frontend_caching: StateCell,
+    ambient_manager_depth: StateCell,
+    placed_refs: StateCell,
+    placement_depths: StateCell,
+
+    kir_buf: StateCell,
+    next_temporary: StateCell,
+    inline_mode: StateCell,
+    active_type_params: StateCell,
+    active_type_args: StateCell,
+    active_trait: StateCell,
+    active_impl: StateCell,
+    active_impl_owner: StateCell,
+    suspend_scope: StateCell,
+    closure_captures: StateCell,
+    closure_base: StateCell,
+    closure_return_ty: StateCell,
+    next_closure: StateCell,
+    aggregate_specialization_depth: StateCell,
+    fn_specialization_depth: StateCell,
+    generic_exact_instances: Vec[GenericExactEntry],
+    alias_request: StateCell,
+    running_tests: bool,
+}
+
+fn new_state_cell(value: i64) -> StateCell {
+    let storage: i64 = ivec_new()
+    let _initial: i64 = ivec_push(storage, value)
+    return StateCell { storage: storage }
+}
+
+fn read_state_cell(cell: StateCell) -> i64 {
+    return ivec_get(cell.storage, 0)
+}
+
+fn write_state_cell(cell: StateCell, value: i64) {
+    ivec_set(cell.storage, 0, value)
+}
+
+// Keel's collections module declares the runtime hash privately. The
+// compiler uses the same FNV-1a algorithm without redeclaring that symbol.
+fn sym_index_hash(key: String) -> i64 {
+    let length = str_len(key)
+    let mut hash: u64 = 14695981039346656037
+    let mut i = 0
+    while i < length {
+        let byte = unsafe { keel_str_byte_at_known(key, length, i) }
+        hash = (hash ^ byte.bitcast[u64]()).wrapping_mul(1099511628211)
+        i += 1
+    }
+    return hash.bitcast[i64]()
+}
+
+// Deterministic open-addressed indexes. Header layout:
+// [capacity, used, indexed_source_count, slots, keys, values, pattern_count].
+// Slots store key_number + 1 so zero remains the empty marker.
+fn sym_index_fill(index: i64, count: i64) {
+    let slots: i64 = ivec_get(index, 3)
+    let mut i: i64 = ivec_len(slots)
+    while i < count {
+        let _slot: i64 = ivec_push(slots, 0)
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(slots) {
+        ivec_set(slots, i, 0)
+        i += 1
+    }
+}
+
+fn sym_index_new() -> i64 {
+    let index: i64 = ivec_new()
+    let slots: i64 = ivec_new()
+    let _capacity: i64 = ivec_push(index, 16)
+    let _used: i64 = ivec_push(index, 0)
+    let _indexed: i64 = ivec_push(index, 0)
+    let _slots: i64 = ivec_push(index, slots)
+    let _keys: i64 = ivec_push(index, svec_new())
+    let _values: i64 = ivec_push(index, ivec_new())
+    let _patterns: i64 = ivec_push(index, 0)
+    sym_index_fill(index, 16)
+    return index
+}
+
+fn sym_index_rehash(index: i64, capacity: i64) {
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let mut i: i64 = ivec_len(slots)
+    while i < capacity {
+        let _slot: i64 = ivec_push(slots, 0)
+        i += 1
+    }
+    i = 0
+    while i < capacity {
+        ivec_set(slots, i, 0)
+        i += 1
+    }
+    let mask: i64 = capacity - 1
+    i = 0
+    while i < svec_len(keys) {
+        let hash: i64 = sym_index_hash(svec_get(keys, i))
+        let mut slot: i64 = hash & mask
+        while ivec_get(slots, slot) != 0 {
+            slot = (slot + 1) & mask
+        }
+        ivec_set(slots, slot, i + 1)
+        i += 1
+    }
+    ivec_set(index, 0, capacity)
+}
+
+fn sym_index_insert(index: i64, key: String, value: i64) {
+    let capacity: i64 = ivec_get(index, 0)
+    let used: i64 = ivec_get(index, 1)
+    if (used + 1) * 100 >= capacity * 65 {
+        sym_index_rehash(index, capacity * 2)
+    }
+    let cap: i64 = ivec_get(index, 0)
+    let mask: i64 = cap - 1
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let values: i64 = ivec_get(index, 5)
+    let hash: i64 = sym_index_hash(key)
+    let mut slot: i64 = hash & mask
+    while true {
+        let dense: i64 = ivec_get(slots, slot)
+        if dense == 0 {
+            let next: i64 = svec_len(keys)
+            let _key: i64 = svec_push(keys, key)
+            let _value: i64 = ivec_push(values, value)
+            ivec_set(slots, slot, next + 1)
+            ivec_set(index, 1, used + 1)
+            return
+        }
+        if str_eq(svec_get(keys, dense - 1), key) {
+            return
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+fn sym_index_find(index: i64, key: String) -> i64 {
+    let capacity: i64 = ivec_get(index, 0)
+    let mask: i64 = capacity - 1
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let values: i64 = ivec_get(index, 5)
+    let hash: i64 = sym_index_hash(key)
+    let mut slot: i64 = hash & mask
+    while true {
+        let dense: i64 = ivec_get(slots, slot)
+        if dense == 0 {
+            return -1
+        }
+        if str_eq(svec_get(keys, dense - 1), key) {
+            return ivec_get(values, dense - 1)
+        }
+        slot = (slot + 1) & mask
+    }
+    return -1
+}
+
+fn pair_index_new() -> i64 {
+    let index: i64 = ivec_new()
+    let slots: i64 = ivec_new()
+    let _capacity: i64 = ivec_push(index, 16)
+    let _used: i64 = ivec_push(index, 0)
+    let _indexed: i64 = ivec_push(index, 0)
+    let _slots: i64 = ivec_push(index, slots)
+    let _keys: i64 = ivec_push(index, ivec_new())
+    let _values: i64 = ivec_push(index, ivec_new())
+    let _patterns: i64 = ivec_push(index, 0)
+    sym_index_fill(index, 16)
+    return index
+}
+
+fn pair_index_hash(first: i64, second: i64) -> i64 {
+    // Handles may carry the high address bit. Mix their complete bit patterns
+    // with unsigned wrapping arithmetic, without signed overflow or narrowing.
+    let mut bits = first.bitcast[u64]().wrapping_mul(1000003).wrapping_add(second.bitcast[u64]())
+    bits = (bits ^ (bits >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    bits = (bits ^ (bits >> 27)).wrapping_mul(0x94d049bb133111eb)
+    return (bits ^ (bits >> 31)).bitcast[i64]()
+}
+
+fn pair_index_rehash(index: i64, capacity: i64) {
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let mut i: i64 = ivec_len(slots)
+    while i < capacity {
+        let _slot: i64 = ivec_push(slots, 0)
+        i += 1
+    }
+    i = 0
+    while i < capacity {
+        ivec_set(slots, i, 0)
+        i += 1
+    }
+    let mask: i64 = capacity - 1
+    i = 0
+    while i < ivec_len(keys) {
+        let hash: i64 = pair_index_hash(ivec_get(keys, i), ivec_get(keys, i + 1))
+        let mut slot: i64 = hash & mask
+        while ivec_get(slots, slot) != 0 {
+            slot = (slot + 1) & mask
+        }
+        ivec_set(slots, slot, i / 2 + 1)
+        i += 2
+    }
+    ivec_set(index, 0, capacity)
+}
+
+fn pair_index_insert(index: i64, first: i64, second: i64, value: i64) {
+    let capacity: i64 = ivec_get(index, 0)
+    let used: i64 = ivec_get(index, 1)
+    if (used + 1) * 100 >= capacity * 65 {
+        pair_index_rehash(index, capacity * 2)
+    }
+    let cap: i64 = ivec_get(index, 0)
+    let mask: i64 = cap - 1
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let values: i64 = ivec_get(index, 5)
+    let hash: i64 = pair_index_hash(first, second)
+    let mut slot: i64 = hash & mask
+    while true {
+        let dense: i64 = ivec_get(slots, slot)
+        if dense == 0 {
+            let next: i64 = ivec_len(keys) / 2
+            let _first: i64 = ivec_push(keys, first)
+            let _second: i64 = ivec_push(keys, second)
+            let _value: i64 = ivec_push(values, value)
+            ivec_set(slots, slot, next + 1)
+            ivec_set(index, 1, used + 1)
+            return
+        }
+        if ivec_get(keys, (dense - 1) * 2) == first &&
+            ivec_get(keys, (dense - 1) * 2 + 1) == second {
+            return
+        }
+        slot = (slot + 1) & mask
+    }
+}
+
+fn pair_index_find(index: i64, first: i64, second: i64) -> i64 {
+    let capacity: i64 = ivec_get(index, 0)
+    let mask: i64 = capacity - 1
+    let slots: i64 = ivec_get(index, 3)
+    let keys: i64 = ivec_get(index, 4)
+    let values: i64 = ivec_get(index, 5)
+    let hash: i64 = pair_index_hash(first, second)
+    let mut slot: i64 = hash & mask
+    while true {
+        let dense: i64 = ivec_get(slots, slot)
+        if dense == 0 {
+            return 0
+        }
+        if ivec_get(keys, (dense - 1) * 2) == first &&
+            ivec_get(keys, (dense - 1) * 2 + 1) == second {
+            return ivec_get(values, dense - 1)
+        }
+        slot = (slot + 1) & mask
+    }
+    return 0
+}
+
+fn st_new(running_tests: bool) -> CompilerState {
+    let mode = unsafe { keel_env_get("KEEL_KIR_LOCS") }
+    let kir_locs = if mode == "1" { 1 } else { 0 }
+    return CompilerState {
+        tok_kinds: ivec_new(),
+        lazy_import_positions: ivec_new(),
+        lazy_imports: Vec[LazyImport].new(),
+        explicit_import_indexes: ivec_new(),
+        explicit_import_names: svec_new(),
+        modal_packages: ivec_new(),
+        arena_context: new_state_cell(0),
+        island_frame: new_state_cell(0),
+        isolate_base: new_state_cell(-1),
+        isolate_alias_names: svec_new(),
+        isolate_alias_modules: ivec_new(),
+        annotation_import_names: svec_new(),
+        annotation_import_packages: svec_new(),
+        annotation_import_modules: ivec_new(),
+        isolate_trap_ty: new_state_cell(-1),
+        typed_error_evidence: new_state_cell(0),
+        task_evidence: new_state_cell(0),
+        stack_address_used: new_state_cell(0),
+        stack_word_layouts: ivec_new(),
+        island_memory: new_state_cell(0),
+        island_return: new_state_cell(0),
+        island_header_used: new_state_cell(0),
+        island_evacuation_used: new_state_cell(0),
+        arena_evacuation_frame: new_state_cell(0),
+        island_values: svec_new(),
+        island_origins: ivec_new(),
+        var_island_origins: ivec_new(),
+        evacuated_from: new_state_cell(0),
+        var_evacuation: ivec_new(),
+        projection_place: new_state_cell(0),
+        projection_view: new_state_cell(HIR_REF_NONE),
+        receiver_loans: new_state_cell(0),
+        expression_sensitivity: new_state_cell(0),
+        sensitive_tuple: new_state_cell(0),
+        stdin_source: svec_new(),
+        tok_texts: svec_new(),
+        tok_files: svec_new(),
+        tok_lines: ivec_new(),
+        tok_cols: ivec_new(),
+        tok_offsets: ivec_new(),
+        module_starts: ivec_new(),
+        module_packages: svec_new(),
+        bundled_layout_modules: ivec_new(),
+        package_fingerprints: svec_new(),
+        module_package_attributes: ivec_new(),
+        structured_output: new_state_cell(0),
+        check_only: new_state_cell(0),
+        json_diagnostics: new_state_cell(0),
+        syntax_dump: new_state_cell(0),
+        snapshot_files: svec_new(),
+        source_files: svec_new(),
+        analysis_site_index: new_state_cell(0),
+        analysis_sites: Vec[AnalysisSite].new(),
+        emit_kir_locs: new_state_cell(kir_locs),
+        emit_cgu_sources: mode == "2",
+        kir_stmt_pos: new_state_cell(-1),
+        snapshot_file_records: ivec_new(),
+        snapshot_impls: ivec_new(),
+        snapshot_references: ivec_new(),
+        snapshot_reference_strings: svec_new(),
+        snapshot_ref_seen: sym_index_new(),
+        snapshot_ref_target_counts: sym_index_new(),
+        snapshot_ref_target_hits: ivec_new(),
+        snapshot_locals: ivec_new(),
+        snapshot_local_strings: svec_new(),
+        snapshot_local_seen: pair_index_new(),
+        must_use_sites: ivec_new(),
+        deprecated_sites: ivec_new(),
+        deprecated_names: svec_new(),
+        overlay_handle: new_state_cell(0),
+        snapshot_schema: new_state_cell(1),
+        snapshot_body_buffer: new_state_cell(0),
+        snapshot_body_forms: Vec[SnapshotInstruction].new(),
+        snapshot_body_inside: new_state_cell(0),
+        snapshot_body_complete: new_state_cell(0),
+        emit_lints: new_state_cell(1),
+        bare_anyerror_sites: ivec_new(),
+        diagnostic_strings: svec_new(),
+        diagnostic_spans: ivec_new(),
+        annotations: ivec_new(),
+        schema_applications: ivec_new(),
+        checked_applications: new_state_cell(0),
+        comptime_constants: ivec_new(),
+        comptime_signatures: ivec_new(),
+        comptime_nodes: ivec_new(),
+        comptime_bytes: new_state_cell(0),
+        pending_struct_defaults: ivec_new(),
+        struct_defaults_sealed: new_state_cell(0),
+        policy_scope: new_state_cell(0),
+        export_symbols: svec_new(),
+        annotation_name_pass: new_state_cell(0),
+        target_config: svec_new(),
+        diagnostic_context: new_state_cell(0),
+        diagnostic_origin: new_state_cell(-1),
+        suppress_diagnostics: new_state_cell(0),
+        pattern_runtime: svec_new(),
+        builtin_methods: new_state_cell(0),
+        select_runtime: new_state_cell(0),
+        select_handler: new_state_cell(0),
+        array_accessors: ivec_new(),
+        array_writers: ivec_new(),
+        pending_dyn_types: new_state_cell(ivec_new()),
+        dyn_contracts: ivec_new(),
+        dyn_vtables: ivec_new(),
+        dyn_boxes: ivec_new(),
+        trait_conflicts: ivec_new(),
+        const_deduction_pos: new_state_cell(-1),
+        slice_subject_lengths: svec_new(),
+        pattern_unreachable_types: ivec_new(),
+        guard_depth: new_state_cell(0),
+        unsafe_depth: new_state_cell(0),
+        template_depth: new_state_cell(0),
+        fn_index: sym_index_new(),
+        fn_names: svec_new(),
+        fn_rets: ivec_new(),
+        fn_param_types: ivec_new(),
+        fn_receivers: ivec_new(),
+        fn_positions: ivec_new(),
+        fn_extern_redeclarations: ivec_new(),
+        fn_flags: ivec_new(),
+        fn_effect_params: ivec_new(),
+        checking_effect_argument: new_state_cell(0),
+        fn_moves: ivec_new(),
+        fn_param_mut: ivec_new(),
+        var_names: svec_new(),
+        var_types: ivec_new(),
+        var_is_mut: ivec_new(),
+        var_sensitive: ivec_new(),
+        var_kir_names: svec_new(),
+        var_type_parameters: ivec_new(),
+        var_positions: ivec_new(),
+        var_using_records: svec_new(),
+        var_cleanup_places: svec_new(),
+        cleanup_addressing: new_state_cell(0),
+        cleanup_runtime: new_state_cell(0),
+        cold_error_guards: new_state_cell(0),
+        island_pin_cleanup: new_state_cell(0),
+        error_cleanup_used: new_state_cell(0),
+        unwind_defers: new_state_cell(0),
+        var_depths: ivec_new(),
+        var_managers: ivec_new(),
+        var_arena_depths: ivec_new(),
+        aggregate_index: sym_index_new(),
+        trait_index: sym_index_new(),
+        trait_shadow_names: svec_new(),
+        type_alias_index: sym_index_new(),
+        aggregate_template_index: sym_index_new(),
+        function_template_index: sym_index_new(),
+        trait_impl_index: pair_index_new(),
+        aggregates: ivec_new(),
+        structural_types: new_state_cell(0),
+        structural_type_count: new_state_cell(0),
+        type_reach_marks: ivec_new(),
+        type_reach_generation: new_state_cell(0),
+        aggregate_templates: ivec_new(),
+        type_aliases: ivec_new(),
+        fn_template_names: svec_new(),
+        fn_templates: ivec_new(),
+        declarations: ivec_new(),
+        trait_implementations: ivec_new(),
+        pending_trait_bounds: ivec_new(),
+        numeric_nodes: ivec_new(),
+        equality_types: ivec_new(),
+        context_keys: ivec_new(),
+        imported_keys: ivec_new(),
+        imported_impls: ivec_new(),
+        metadata_type_names: svec_new(),
+        context_key_types: ivec_new(),
+        context_slots: Vec[ContextSlot].new(),
+        context_dispatch_types: ivec_new(),
+        closure_structs: svec_new(),
+        closure_functions: svec_new(),
+        suspend_edges: Vec[SuspendEdge].new(),
+        suspend_roots: ivec_new(),
+        suspend_sites: Vec[LegacySuspendSite].new(),
+        evacuate_roots: ivec_new(),
+        pos: new_state_cell(0),
+        err_count: new_state_cell(0),
+        var_count: new_state_cell(0),
+        last_expr_ty: new_state_cell(0),
+        expected_expr_ty: new_state_cell(-1),
+        return_ty: new_state_cell(3),
+        loop_depth: new_state_cell(0),
+        block_exits: new_state_cell(0),
+        move_flow: new_state_cell(0),
+        scope_depth: new_state_cell(0),
+        parameter_count: new_state_cell(0),
+        current_fn_flags: new_state_cell(0),
+        current_fn_id: new_state_cell(-1),
+        bmeta_contracts: new_state_cell(0),
+        bmeta_contract_hashes: svec_new(),
+        frontend_sources: svec_new(),
+        frontend_runtime_bodies: ivec_new(),
+        frontend_caching: new_state_cell(0),
+        ambient_manager_depth: new_state_cell(0),
+        placed_refs: new_state_cell(0),
+        placement_depths: new_state_cell(0),
+        kir_buf: new_state_cell(buf_new()),
+        next_temporary: new_state_cell(0),
+        inline_mode: new_state_cell(0),
+        active_type_params: new_state_cell(0),
+        active_type_args: new_state_cell(0),
+        active_trait: new_state_cell(-1),
+        active_impl: new_state_cell(0),
+        active_impl_owner: new_state_cell(-1),
+        suspend_scope: new_state_cell(-1),
+        closure_captures: new_state_cell(0),
+        closure_base: new_state_cell(0),
+        closure_return_ty: new_state_cell(0),
+        next_closure: new_state_cell(0),
+        aggregate_specialization_depth: new_state_cell(0),
+        fn_specialization_depth: new_state_cell(0),
+        generic_exact_instances: Vec[GenericExactEntry].new(),
+        alias_request: new_state_cell(-1),
+        running_tests: running_tests,
+    }
+}
+
+fn emit_line(st: CompilerState, s: String) {
+    record_snapshot_body_chunk(st, s)
+    buf_push_str(read_state_cell(st.kir_buf), s)
+    buf_push_byte(read_state_cell(st.kir_buf), 10)
+}
+
+fn inline_statements(st: CompilerState) -> bool {
+    return read_state_cell(st.inline_mode) != 0
+}
+
+fn emit_stmt(st: CompilerState, directive: String, form: String, args: String) {
+    if inline_statements(st) {
+        buf_push_str(read_state_cell(st.kir_buf), " (" + form + args + ")")
+    } else {
+        emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
+        emit_line(st, directive + args)
+    }
+}
+
+fn emit_control(st: CompilerState, directive: String, inline_form: String) {
+    if inline_statements(st) {
+        buf_push_str(read_state_cell(st.kir_buf), inline_form)
+    } else {
+        emit_kir_location(st, read_state_cell(st.kir_stmt_pos))
+        emit_line(st, directive)
+    }
+}
+
+fn kir_comment_quote(value: String) -> String {
+    let out: i64 = buf_new()
+    buf_push_byte(out, 34)
+    let mut i: i64 = 0
+    while i < str_len(value) {
+        let byte: i64 = str_at(value, i)
+        if byte == 34 || byte == 92 {
+            buf_push_byte(out, 92)
+        }
+        buf_push_byte(out, byte)
+        i += 1
+    }
+    buf_push_byte(out, 34)
+    return buf_as_str(out)
+}
+
+fn kir_source_file_id(st: CompilerState, file: String) -> i64 {
+    let mut i: i64 = 0
+    while i < svec_len(st.source_files) {
+        if str_eq(svec_get(st.source_files, i), file) {
+            return i
+        }
+        i += 1
+    }
+    let id: i64 = svec_len(st.source_files)
+    let _file: i64 = svec_push(st.source_files, file)
+    return id
+}
+
+// Emitted only when the Wave B KIR reader can skip `;` comment lines. The
+// default stays byte-identical for the v0.1 bootstrap fixed point.
+fn emit_kir_location(st: CompilerState, pos: i64) {
+    emit_kir_source_location(st, pos, false)
+}
+
+fn emit_kir_source_location(st: CompilerState, pos: i64, is_pub: bool) {
+    if read_state_cell(st.emit_kir_locs) != 1 || pos < 0 || inline_statements(st) { return }
+    let file: String = svec_get(st.tok_files, pos)
+    let known: i64 = svec_len(st.source_files)
+    let id: i64 = kir_source_file_id(st, file)
+    if id == known {
+        emit_line(st, "; @file " + i64_text(id) + " " + kir_comment_quote(file))
+    }
+    emit_line(st, "; @loc " + i64_text(id) + " " + i64_text(token_line(st, pos)) +
+        " " + i64_text(ivec_get(st.tok_cols, pos)) + (if is_pub { " pub" } else { "" }))
+}
+
+fn block_exits(st: CompilerState) -> bool {
+    return read_state_cell(st.block_exits) != 0
+}
+
+fn set_block_exit(st: CompilerState, exits: bool) {
+    if exits {
+        write_state_cell(st.block_exits, 1)
+    } else {
+        write_state_cell(st.block_exits, 0)
+    }
+}
+
+fn cur_pos(st: CompilerState) -> i64 {
+    return read_state_cell(st.pos)
+}
+
+fn set_pos(st: CompilerState, p: i64) {
+    write_state_cell(st.pos, p)
+}
+
+fn peek_kind(st: CompilerState) -> i64 {
+    return ivec_get(st.tok_kinds, cur_pos(st))
+}
+
+fn peek_kind_at(st: CompilerState, offset: i64) -> i64 {
+    return ivec_get(st.tok_kinds, cur_pos(st) + offset)
+}
+
+fn peek_text(st: CompilerState) -> String {
+    return token_text(st, cur_pos(st))
+}
+
+fn token_text(st: CompilerState, pos: i64) -> String {
+    return svec_get(st.tok_texts, pos)
+}
+
+fn token_line(st: CompilerState, pos: i64) -> i64 {
+    return ivec_get(st.tok_lines, pos)
+}
+
+fn token_package(st: CompilerState, pos: i64) -> i64 {
+    let mut first: i64 = 0
+    let mut end: i64 = ivec_len(st.module_starts)
+    while first < end {
+        let mid: i64 = first + (end - first) / 2
+        if ivec_get(st.module_starts, mid) <= pos {
+            first = mid + 1
+        } else {
+            end = mid
+        }
+    }
+    return first - 1
+}
+
+fn snapshot_file_record(st: CompilerState, file: String) -> i64 {
+    let mut i: i64 = 0
+    while i < svec_len(st.snapshot_files) {
+        if str_eq(svec_get(st.snapshot_files, i), file) {
+            return ivec_get(st.snapshot_file_records, i)
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn token_offset(st: CompilerState, pos: i64) -> i64 {
+    let record: i64 = snapshot_file_record(st, svec_get(st.tok_files, pos))
+    if record == 0 { return 0 }
+    let line: i64 = token_line(st, pos)
+    let lines: i64 = ivec_get(record, 2)
+    if line < 1 || line > ivec_len(lines) { return 0 }
+    return ivec_get(lines, line - 1) + ivec_get(st.tok_cols, pos) - 1
+}
+
+fn modal_package(st: CompilerState, pos: i64) -> bool {
+    let module = token_package(st, pos)
+    let mut i = 0
+    while i < ivec_len(st.modal_packages) {
+        if same_package(st, module, ivec_get(st.modal_packages, i)) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn same_package(st: CompilerState, left: i64, right: i64) -> bool {
+    return left == right || str_eq(svec_get(st.module_packages, left), svec_get(st.module_packages, right))
+}
+
+// Declaration flags share one representation across the parser and metadata.
+// 1=repr(c), 4=unique, 8=view, 16=pub,
+// 32=pure, 64=no_alloc, 128=no_suspend, 256=domain_entry.
+fn has_decl_flag(flags: i64, flag: i64) -> bool {
+    return (flags / flag) % 2 == 1
+}
+
+fn add_decl_flag(flags: i64, flag: i64) -> i64 {
+    if has_decl_flag(flags, flag) {
+        return flags
+    }
+    return flags + flag
+}
+
+const DECL_EFFECTS_OF: i64 = 8192
+
+const DECL_CACHE_INVARIANT: i64 = 16384
+
+// Legacy metadata stores only unconditional effects. Source declarations
+// retain the dependent contract and its original guarantees.
+fn effect_mask(flags: i64) -> i64 {
+    return if has_decl_flag(flags, DECL_EFFECTS_OF) { 0 } else { declared_effect_mask(flags) }
+}
+
+fn declared_effect_mask(flags: i64) -> i64 {
+    let mut mask: i64 = 0
+    if has_decl_flag(flags, 128) { mask += 1 }
+    if has_decl_flag(flags, 64) { mask += 2 }
+    if has_decl_flag(flags, 32) { mask += 4 }
+    return mask
+}
+
+fn effect_flags(mask: i64) -> i64 {
+    let mut flags: i64 = 0
+    if has_decl_flag(mask, 4) { flags += 32 }
+    if has_decl_flag(mask, 2) { flags += 64 }
+    if has_decl_flag(mask, 1) { flags += 128 }
+    return flags
+}
+
+fn effect_superset(source: i64, destination: i64) -> bool {
+    return (!has_decl_flag(destination, 1) || has_decl_flag(source, 1)) &&
+        (!has_decl_flag(destination, 2) || has_decl_flag(source, 2)) &&
+        (!has_decl_flag(destination, 4) || has_decl_flag(source, 4))
+}
+
+fn check_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
+    if read_state_cell(st.guard_depth) > 0 && !has_decl_flag(callee, 1) {
+        report_error_at(st, pos, "E0845", "match guard cannot call suspendable function `" + name + "`")
+    }
+    let caller: i64 = declared_effect_mask(read_state_cell(st.current_fn_flags))
+    if read_state_cell(st.template_depth) > 0 && !effect_superset(callee, caller) {
+        report_error_at(st, pos, "E0834", "template hole violates the enclosing function effects")
+        return
+    }
+    if has_decl_flag(caller, 1) && !has_decl_flag(callee, 1) {
+        report_error_at(st, pos, "E0220", "`@no_suspend` function cannot call `" + name + "` without `@no_suspend`")
+    }
+    if has_decl_flag(caller, 2) && !has_decl_flag(callee, 2) {
+        report_error_at(st, pos, "E0219", "`@no_alloc` function cannot call `" + name + "` without `@no_alloc`")
+    }
+    if has_decl_flag(caller, 4) && !has_decl_flag(callee, 4) {
+        report_error_at(st, pos, "E0209", "`@pure` function cannot call `" + name + "` without `@pure`")
+    }
+}
+
+fn check_no_alloc(st: CompilerState, pos: i64, operation: String) {
+    let flags = read_state_cell(st.current_fn_flags)
+    let no_alloc = has_decl_flag(flags, 64)
+    let runtime_no_suspend = has_decl_flag(flags, 128) && pos >= 0 &&
+        is_rt_package_name(package_name(st, pos))
+    if no_alloc || runtime_no_suspend {
+        let mut code: String = "E0219"
+        if read_state_cell(st.template_depth) > 0 { code = "E0834" }
+        let contract = if no_alloc { "`@no_alloc`" } else { "runtime `@no_suspend`" }
+        report_error_at(st, pos, code, contract + " function cannot " + operation)
+    }
+}
+
+fn check_decl_access(st: CompilerState, use_pos: i64, decl_pos: i64, flags: i64, kind: String, action: String) {
+    if decl_pos < 0 || has_decl_flag(flags, 16) {
+        return
+    }
+    let owner: i64 = token_package(st, decl_pos)
+    if !same_package(st, token_package(st, use_pos), owner) {
+        report_error_at(st, use_pos, "E0211", "cannot " + action + " private " + kind + " `" + token_text(st, decl_pos) + "` from package `" + svec_get(st.module_packages, owner) + "`")
+    }
+}
+
+fn check_type_decl_access(st: CompilerState, pos: i64, decl_pos: i64, flags: i64, kind: String) {
+    let request: i64 = read_state_cell(st.alias_request)
+    check_decl_access(st, pos, decl_pos, flags, kind, "use")
+    if request >= 0 && !same_package(st, token_package(st, pos), token_package(st, request)) {
+        check_decl_access(st, request, decl_pos, flags, kind, "use")
+    }
+}
+
+fn advance(st: CompilerState) {
+    if peek_kind(st) != 0 {
+        set_pos(st, cur_pos(st) + 1)
+    }
+}
+
+fn at_kw(st: CompilerState, kw: String) -> bool {
+    return peek_kind(st) == 1 && str_eq(peek_text(st), kw)
+}
+
+fn consume_kw(st: CompilerState, kw: String) -> bool {
+    if at_kw(st, kw) {
+        advance(st)
+        return true
+    }
+    return false
+}
+
+fn consume_kind(st: CompilerState, k: i64) -> bool {
+    if peek_kind(st) == k {
+        advance(st)
+        return true
+    }
+    return false
+}
+
+fn error_count(st: CompilerState) -> i64 {
+    return read_state_cell(st.err_count)
+}
+
+fn report_error(st: CompilerState, code: String, file: String, line: i64, col: i64, msg: String) {
+    save_error(st, code, file, line, col, 1, msg)
+}
+
+fn save_error(st: CompilerState, code: String, file: String, line: i64, col: i64, length: i64, msg: String) {
+    if read_state_cell(st.suppress_diagnostics) != 0 { return }
+    save_diagnostic(st, "error", code, file, line, col, length, msg)
+    write_state_cell(st.err_count, error_count(st) + 1)
+}
+
+fn save_diagnostic(st: CompilerState, severity: String, code: String, file: String,
+                   line: i64, col: i64, length: i64, msg: String) {
+    if let Some(diagnosed) = context.get(HFC_CHECK_DIAGNOSTIC) { diagnosed.set(0, true) }
+    if read_state_cell(st.json_diagnostics) == 0 {
+        unsafe { keel_eprintln(file + ":" + i64_text(line) + ":" + i64_text(col) + ": " + severity + "[" + code + "]: " + msg) }
+    } else {
+        let _file: i64 = svec_push(st.diagnostic_strings, file)
+        let _code: i64 = svec_push(st.diagnostic_strings, code)
+        let _message: i64 = svec_push(st.diagnostic_strings, msg)
+        let _severity: i64 = svec_push(st.diagnostic_strings, severity)
+        let _line: i64 = ivec_push(st.diagnostic_spans, line)
+        let _col: i64 = ivec_push(st.diagnostic_spans, col)
+        let _length: i64 = ivec_push(st.diagnostic_spans, length)
+    }
+}
+
+fn report_error_at(st: CompilerState, pos: i64, code: String, msg: String) {
+    let diagnostic_kind: i64 = read_state_cell(st.diagnostic_context)
+    let origin: i64 = read_state_cell(st.diagnostic_origin)
+    let mut diagnostic: String = code
+    let mut location: i64 = pos
+    if read_state_cell(st.checking_effect_argument) != 0 &&
+        (str_eq(code, "E0209") || str_eq(code, "E0219") || str_eq(code, "E0220") || str_eq(code, "E0886")) {
+        diagnostic = "E0914"
+    }
+    if diagnostic_kind == 1 { diagnostic = "E0820" }
+    if diagnostic_kind == 2 { diagnostic = "E0821" }
+    if diagnostic_kind == 3 && !str_eq(code, "E0810") { diagnostic = "E0803" }
+    if diagnostic_kind == 4 { diagnostic = "E0844" }
+    if diagnostic_kind != 0 && origin >= 0 { location = origin }
+    let mut length: i64 = str_len(token_text(st, location))
+    if ivec_get(st.tok_kinds, location) == 3 { length += 2 }
+    save_error(st, diagnostic, svec_get(st.tok_files, location), token_line(st, location), ivec_get(st.tok_cols, location), length, msg)
+}
+
+fn skip_braced_body(st: CompilerState) -> bool {
+    if !expect_kind(st, 123, "`{` to open a body") {
+        return false
+    }
+    let mut depth: i64 = 1
+    while depth > 0 && peek_kind(st) != 0 {
+        let kind: i64 = peek_kind(st)
+        if kind == 123 {
+            depth += 1
+        } else if kind == 125 {
+            depth -= 1
+        }
+        advance(st)
+    }
+    if depth != 0 {
+        report_error_at(st, cur_pos(st), "E0101", "expected `}` to close the body")
+        return false
+    }
+    return true
+}
+
+fn expect_kind(st: CompilerState, kind: i64, what: String) -> bool {
+    if consume_kind(st, kind) {
+        return true
+    }
+    report_error_at(st, cur_pos(st), "E0101", "expected " + what)
+    return false
+}
+
+fn set_last_ty(st: CompilerState, ty: i64) {
+    if read_state_cell(st.evacuated_from) != 0 { write_state_cell(st.evacuated_from, 0) }
+    if read_state_cell(st.projection_place) != 0 { write_state_cell(st.projection_place, 0) }
+    if read_state_cell(st.projection_view) != HIR_REF_NONE { write_state_cell(st.projection_view, HIR_REF_NONE) }
+    write_state_cell(st.last_expr_ty, ty)
+}
+
+fn get_last_ty(st: CompilerState) -> i64 {
+    return read_state_cell(st.last_expr_ty)
+}
+
+fn fn_param_types(st: CompilerState, id: i64) -> i64 {
+    return ivec_get(st.fn_param_types, id)
+}
+
+fn var_count(st: CompilerState) -> i64 {
+    return read_state_cell(st.var_count)
+}
+
+fn package_name(st: CompilerState, pos: i64) -> String {
+    return svec_get(st.module_packages, token_package(st, pos))
+}
+
+// A capture is observed only once it is attached to a finalized form.
+fn record_snapshot_body_chunk(st: CompilerState, text: String) {
+    let buffer = read_state_cell(st.snapshot_body_buffer)
+    if buffer != 0 && buffer == read_state_cell(st.kir_buf) {
+        let inside = snapshot_append_forms(st.snapshot_body_forms, text, read_state_cell(st.snapshot_body_inside) != 0)
+        write_state_cell(st.snapshot_body_inside, if inside { 1 } else { 0 })
+    }
+}
