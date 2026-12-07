@@ -1,6 +1,11 @@
 """Verify the cache wiring and fresh bootstrap gates in GitHub Actions."""
 
+import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
+import tempfile
 import unittest
 
 try:
@@ -30,7 +35,10 @@ class WorkflowCacheTests(unittest.TestCase):
     def assert_cache_layers(self, steps, layers):
         by_id = {step["id"]: step for step in steps if "id" in step}
         build = next(step for step in steps if step.get("name") == "Configure and build")
-        test = next(step for step in steps if step.get("run", "").startswith("ctest "))
+        handoff = next(step for step in steps if step.get("name") in (
+            "Pack the CTest inputs", "Test the public Stage-1 compiler and native libraries",
+        ))
+        is_ci = handoff["name"] == "Pack the CTest inputs"
         keys = by_id["cache-keys"]
         self.assertIn('ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH"', keys["run"])
         self.assertIn("--build-type Release --github-output", keys["run"])
@@ -65,10 +73,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertLess(steps.index(verify), steps.index(build))
                 self.assertLess(steps.index(build), steps.index(stage))
                 save = self.assert_cache_save(steps, path, key, stage)
-                if layer == "compiler":
-                    self.assertLess(steps.index(test), steps.index(stage))
-                else:
-                    self.assertLess(steps.index(save), steps.index(test))
+                self.assertLess(steps.index(save), steps.index(handoff))
 
         cas = by_id["cache-cas"]
         self.assertEqual(cas["uses"], "actions/cache/restore@v5")
@@ -79,11 +84,16 @@ class WorkflowCacheTests(unittest.TestCase):
         })
         self.assertLess(steps.index(cas), steps.index(build))
         prune = by_id["prune-cas"]
-        self.assertIn('ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" --max-mb 480',
-                      prune["run"])
+        budget = '"${CAS_MAX_MB:-480}"' if is_ci else "480"
+        self.assertIn('ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" '
+                      f'--max-mb {budget}', prune["run"])
         self.assertEqual(prune["if"], "steps.cache-cas.outputs.cache-hit != 'true'")
-        self.assertLess(steps.index(test), steps.index(prune))
-        self.assert_cache_save(steps, CAS_DIR, cas["with"]["key"], prune)
+        save = self.assert_cache_save(steps, CAS_DIR, cas["with"]["key"], prune)
+        self.assertLess(steps.index(build), steps.index(prune))
+        if is_ci:
+            self.assertLess(steps.index(save), steps.index(handoff))
+        else:
+            self.assertLess(steps.index(handoff), steps.index(prune))
 
     def assert_cache_save(self, steps, path, key, preparer):
         save = next(step for step in steps if step.get("uses") == "actions/cache/save@v5"
@@ -94,8 +104,7 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertLess(steps.index(preparer), steps.index(save))
         return save
 
-    def assert_windows_sdk_key(self, workflow):
-        steps = workflow["jobs"]["windows-x64"]["steps"]
+    def assert_windows_sdk_key(self, steps):
         sdk = next(step for step in steps if step.get("id") == "llvm-cache")
         self.assertEqual(sdk["uses"], "actions/cache/restore@v5")
         self.assertEqual(sdk["with"]["key"], WINDOWS_LLVM_KEY)
@@ -106,7 +115,8 @@ class WorkflowCacheTests(unittest.TestCase):
             jobs = load_workflow(WORKFLOWS / f"{workflow}.yml")["jobs"]
             for platform in (linux, "macos-arm64", "windows-x64"):
                 with self.subTest(workflow=workflow, platform=platform):
-                    steps = jobs[platform]["steps"]
+                    build_job = f"{platform}-build" if workflow == "ci" else platform
+                    steps = jobs[build_job]["steps"]
                     launcher = "sccache" if platform == "windows-x64" else "ccache"
                     cache = next(s for s in steps if s.get("name") == "Restore the C/C++ object cache")
                     config = next(s for s in steps if s.get("name") == f"Configure {launcher}")
@@ -128,7 +138,9 @@ class WorkflowCacheTests(unittest.TestCase):
     def test_ci_preserves_gates_and_wires_all_platforms(self):
         workflow = load_workflow(WORKFLOWS / "ci.yml")
         self.assertEqual(workflow["on"]["merge_group"]["types"], ["checks_requested"])
-        self.assert_windows_sdk_key(workflow)
+        jobs = workflow["jobs"]
+        self.assert_windows_sdk_key(jobs["windows-x64-build"]["steps"])
+        self.assert_windows_sdk_key(jobs["windows-x64-tests"]["steps"])
         platforms = {
             "linux-x64": ("linux", "x86_64"),
             "macos-arm64": ("macos", "aarch64"),
@@ -136,38 +148,119 @@ class WorkflowCacheTests(unittest.TestCase):
         }
         for name, (os_name, arch) in platforms.items():
             with self.subTest(platform=name):
-                job = workflow["jobs"][name]
+                job = jobs[f"{name}-build"]
                 self.assertEqual((job["env"]["CACHE_OS"], job["env"]["CACHE_ARCH"]),
                                  (os_name, arch))
                 steps = job["steps"]
-                self.assert_cache_layers(steps, ("bridge", "runtime", "compiler"))
+                self.assert_cache_layers(steps, ("compiler",))
                 build = next(step for step in steps if step.get("name") == "Configure and build")
-                self.assertIn("-DKEEL_PREBUILT_LLVM_BRIDGE=", build["run"])
-                self.assertIn("ci_enable_cxx.cmake", build["run"])
+                self.assertNotIn("-DKEEL_PREBUILT_LLVM_BRIDGE=", build["run"])
+                self.assertNotIn("-DKEEL_PREBUILT_RUNTIME_DIR=", build["run"])
                 self.assertIn("-DKEEL_PREBUILT_STAGE1_COMPILER=", build["run"])
                 if os_name == "linux":
                     self.assertIn("-DKEEL_NATIVE_SANITIZER_TESTS=ON", build["run"])
-                    self.assertNotIn("-DKEEL_PREBUILT_RUNTIME_DIR=", build["run"])
-                    cold = next(step for step in steps if
+                    cold_job = jobs["linux-x64-cold-seed"]
+                    self.assertNotIn("needs", cold_job)
+                    cold = next(step for step in cold_job["steps"] if
                                 step.get("name") == "Verify cold-seed bootstrap fixed point")
                     self.assertRegex(cold["run"], r"-DKEEL_PREBUILT_STAGE1_COMPILER=\s")
                     self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", cold["run"])
                     self.assertIn("verify_bootstrap.sh", cold["run"])
                     self.assertEqual(cold["env"]["KEEL_CGU_CACHE"], "0")
-                else:
-                    self.assertIn("-DKEEL_PREBUILT_RUNTIME_DIR=", build["run"])
                 if os_name != "windows":
-                    discovery = next(step for step in steps if
+                    extra_steps = jobs[f"{name}-extras"]["steps"]
+                    discovery = next(step for step in extra_steps if
                                      step.get("name") == "Run discovered pure-Kova test suites")
-                    self.assertIn(f"python3 scripts/discover_kova_tests.py "
-                                  f"--compiler build/{name}-release/kova --parallel 4",
+                    self.assertIn('python3 scripts/discover_kova_tests.py '
+                                  '--compiler "$BUILD_DIR/kova" --parallel 4',
                                   discovery["run"])
+                    self.assertTrue(any("verify_stage1_parity.sh" in step.get("run", "")
+                                        and "--gate=all" in step["run"] for step in extra_steps))
+
+    def test_platform_shards_consume_one_build_and_save_separate_cas_snapshots(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        for platform in ("linux-x64", "macos-arm64", "windows-x64"):
+            with self.subTest(platform=platform):
+                build_id = f"{platform}-build"
+                build = jobs[build_id]
+                shards = jobs[f"{platform}-tests"]
+                self.assertEqual(shards["strategy"], {
+                    "fail-fast": False, "matrix": {"shard": [1, 2, 3]},
+                })
+                consumers = [shards]
+                if platform != "windows-x64":
+                    consumers.append(jobs[f"{platform}-extras"])
+                upload = next(step for step in build["steps"] if "upload-artifact" in step.get("uses", ""))
+                self.assertEqual(upload["with"]["name"], "${{ github.job }}-ctest")
+                for job in consumers:
+                    self.assertEqual(job["needs"], build_id)
+                    self.assertEqual(job["runs-on"], build["runs-on"])
+                    self.assertEqual(job["env"]["BUILD_JOB"], build_id)
+                    self.assertEqual(job["env"]["BUILD_DIR"], build["env"]["BUILD_DIR"])
+                    self.assertEqual(job["env"]["CAS_MAX_MB"], "192")
+                    steps = job["steps"]
+                    download = next(step for step in steps if "download-artifact" in step.get("uses", ""))
+                    self.assertEqual(download["with"]["name"], "${{ env.BUILD_JOB }}-ctest")
+                    restore = next(step for step in steps if step.get("id") == "cache-cas")
+                    self.assertEqual(restore["uses"], "actions/cache/restore@v5")
+                    self.assertEqual(restore["with"]["path"], CAS_DIR)
+                    self.assertIn("env.CAS_SHARD_PREFIX", restore["with"]["restore-keys"])
+                    self.assertIn("needs[env.BUILD_JOB].outputs.cas-prefix",
+                                  restore["with"]["restore-keys"])
+                    self.assertEqual(restore["with"]["key"],
+                                     "${{ env.CAS_SHARD_PREFIX }}${{ github.sha }}")
+                    prune = next(step for step in steps if step.get("id") == "prune-cas")
+                    self.assert_cache_save(steps, CAS_DIR, restore["with"]["key"], prune)
+
+    @unittest.skipUnless(shutil.which("ctest") and shutil.which("bash"), "requires CTest and Bash")
+    def test_shards_cover_the_ctest_inventory_once(self):
+        workflow = load_workflow(WORKFLOWS / "ci.yml")
+        job = workflow["jobs"]["linux-x64-tests"]
+        step = next(step for step in job["steps"]
+                    if step.get("name") == "Test the public Stage-1 compiler and native libraries")
+        names = [f"test_{index}" for index in range(8)]
+        names.insert(2, "keelc_cgu_codegen_tests")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            build = root / "build" / "linux-x64-release"
+            build.mkdir(parents=True)
+            ctest = Path(shutil.which("ctest")).as_posix()
+            (build / "CTestTestfile.cmake").write_text(
+                "".join(f'add_test({name} "{ctest}" --version)\n' for name in names),
+                encoding="utf-8",
+            )
+            (root / "CMakePresets.json").write_text(json.dumps({
+                "version": 4,
+                "configurePresets": [{
+                    "name": "linux-x64-release", "generator": "Ninja",
+                    "binaryDir": "${sourceDir}/build/linux-x64-release",
+                }],
+                "testPresets": [{
+                    "name": "linux-x64-release", "configurePreset": "linux-x64-release",
+                }],
+            }), encoding="utf-8")
+            executed = []
+            for shard in job["strategy"]["matrix"]["shard"]:
+                with self.subTest(shard=shard):
+                    result = subprocess.run(
+                        ["bash", "-e", "-c", 'ctest() { command ctest "$@" --show-only=json-v1; }\n'
+                         + step["run"]],
+                        cwd=root, env={**os.environ, "BUILD_DIR": "build/linux-x64-release",
+                                       "SHARD": str(shard)},
+                        text=True, capture_output=True, check=True,
+                    )
+                    selected = [test["name"] for test in json.loads(result.stdout)["tests"]]
+                    self.assertTrue(selected)
+                    if shard == 1:
+                        self.assertEqual(selected, ["keelc_cgu_codegen_tests"])
+                    executed.extend(selected)
+            self.assertCountEqual(executed, names)
 
     def test_nightly_keeps_bootstrap_fresh_on_all_platforms(self):
         workflow = load_workflow(WORKFLOWS / "nightly.yml")
         self.assertEqual(workflow["on"]["schedule"], [{"cron": "0 18 * * *"}])
-        self.assert_windows_sdk_key(workflow)
         jobs = workflow["jobs"]
+        self.assert_windows_sdk_key(jobs["windows-x64"]["steps"])
         self.assertEqual({entry["cache-arch"] for entry in
                           jobs["linux"]["strategy"]["matrix"]["include"]},
                          {"x86_64", "aarch64"})

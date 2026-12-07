@@ -153,6 +153,28 @@ class WorkflowContractTests(unittest.TestCase):
     def test_required_checks_match_workflow_job_names(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         loc = (ROOT / ".github/workflows/cpp-loc-guard.yml").read_text()
+        ci_workflow = load_yaml_text(ci)
+        if ci_workflow is not None:
+            jobs = ci_workflow["jobs"]
+            required = set()
+            for platform, extra in {
+                "linux-x64": {"linux-x64-extras", "linux-x64-cold-seed"},
+                "macos-arm64": {"macos-arm64-extras"},
+                "windows-x64": set(),
+            }.items():
+                gate = jobs[platform]
+                self.assertEqual(gate["if"], "always()")
+                self.assertEqual(set(gate["needs"]), {f"{platform}-build", f"{platform}-tests"} | extra)
+                self.assertNotIn("strategy", gate)
+                required.add(gate.get("name", platform))
+            prebuilt = jobs["prebuilt-suites"]
+            for runner in prebuilt["strategy"]["matrix"]["runner"]:
+                required.add(f"{prebuilt.get('name', 'prebuilt-suites')} ({runner})")
+            guard = load_yaml_text(loc)["jobs"]["cpp-loc-guard"]
+            required.add(guard.get("name", "cpp-loc-guard"))
+            self.assertEqual(required, set(merge_queue.REQUIRED_CHECKS))
+            return
+
         self.assertIn("  linux-x64:", ci)
         self.assertIn("  macos-arm64:", ci)
         self.assertIn("  windows-x64:", ci)

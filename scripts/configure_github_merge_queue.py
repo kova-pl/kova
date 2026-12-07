@@ -16,6 +16,7 @@ RULE_TYPES = (
     "deletion",
     "non_fast_forward",
 )
+# The platform summary jobs keep these contexts stable across build and test changes.
 REQUIRED_CHECKS = (
     "linux-x64",
     "macos-arm64",
