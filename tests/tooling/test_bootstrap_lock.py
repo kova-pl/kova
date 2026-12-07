@@ -167,6 +167,12 @@ class TreeHashTests(RepositoryFixture):
         changed = lock.cache_keys(self.root)
         self.assertNotEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
 
+    def test_executable_bit_honors_core_filemode(self):
+        baseline = lock.cache_keys(self.root)
+        git(self.root, "config", "core.filemode", "false")
+        os.chmod(self.root / "src/runtime/runtime.c", 0o755)
+        self.assertEqual(baseline["runtime_cache_key"], lock.cache_keys(self.root)["runtime_cache_key"])
+
     def test_ignored_scope_files_do_not_affect_keys(self):
         (self.root / ".gitignore").write_text("src/runtime/*.o\n")
         git(self.root, "add", ".gitignore")
@@ -236,6 +242,21 @@ class ReceiptTests(RepositoryFixture):
         self.assertFalse(result["rebuild_compiler"])
         self.assertFalse(result["rebuild_runtime"])
         self.assertEqual(result["reason"], "cache receipt and worktree match")
+        receipt = json.loads(receipt_path.read_text())
+        self.assertEqual(
+            set(receipt),
+            {"schema_version", "compiler_cache_key", "runtime_cache_key"},
+        )
+
+    def test_receipt_remains_valid_after_unrelated_commit(self):
+        receipt_path = self.root / "receipt.json"
+        lock.write_receipt(self.root, receipt_path)
+        self.write("docs/unrelated.md", "new commit\n")
+        git(self.root, "add", "docs/unrelated.md")
+        git(self.root, "commit", "-q", "-m", "unrelated")
+        result = lock.compare_receipt(self.root, json.loads(receipt_path.read_text()))
+        self.assertFalse(result["rebuild_compiler"])
+        self.assertFalse(result["rebuild_runtime"])
 
     def test_should_rebuild_cli_outputs_both_booleans(self):
         receipt = self.root / "receipt.json"

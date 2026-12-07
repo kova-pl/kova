@@ -20,13 +20,11 @@ HASH_SCHEMA = "kee/bootstrap-tree-v1"
 TARGETS = ("linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64")
 SHA256_RE = re.compile(r"[0-9a-f]{64}")
 VERSION_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.+-]+)?")
-REVISION_RE = re.compile(r"[0-9a-f]{40,64}")
+REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 TREE_SCOPES = {
     "compiler": ("stage1", "native/llvm_bridge", "bootstrap.lock"),
     "runtime": ("src/runtime", "include/keel/runtime"),
 }
-EXCLUDED_NAMES = {".DS_Store"}
-EXCLUDED_DIRS = {"__pycache__", ".cache"}
 
 
 class BootstrapError(ValueError):
@@ -96,6 +94,7 @@ def current_entries(root: Path) -> dict[str, tuple[str, bytes]]:
     index = index_entries(root)
     dirty = dirty_paths(root)
     untracked = set(git_paths(root, "ls-files", "-z", "--others", "--exclude-standard"))
+    honor_filemode = filemode_enabled(root)
     entries: dict[str, tuple[str, bytes]] = {}
     for path in sorted(set(index) | untracked):
         absolute = root / path
@@ -106,10 +105,20 @@ def current_entries(root: Path) -> dict[str, tuple[str, bytes]]:
         if info.st_mode & 0o170000 == 0o040000:
             continue
         if path in dirty or path in untracked:
-            entries[path] = worktree_digest(root, path)
+            base_mode = index[path][0] if path in index else "100644"
+            entries[path] = worktree_digest(root, path, base_mode, honor_filemode)
         else:
             entries[path] = index[path]
     return entries
+
+
+def filemode_enabled(root: Path) -> bool:
+    result = run_git(
+        root, "config", "--type=bool", "--get", "core.filemode", check=False,
+    )
+    if result.returncode != 0:
+        return True
+    return result.stdout.strip().decode() != "false"
 
 
 def index_entries(root: Path) -> dict[str, tuple[str, bytes]]:
@@ -140,12 +149,20 @@ def dirty_paths(root: Path) -> set[str]:
     return paths
 
 
-def worktree_digest(root: Path, path: str) -> tuple[str, bytes]:
+def worktree_digest(
+    root: Path,
+    path: str,
+    base_mode: str,
+    honor_filemode: bool,
+) -> tuple[str, bytes]:
     absolute = root / path
     if absolute.is_symlink():
         target = os.readlink(absolute).encode("utf-8", "surrogateescape")
-        return "120000", git_content_digest(root, path, target)
-    mode = "100755" if os.access(absolute, os.X_OK) else "100644"
+        return "120000", git_content_digest(root, target)
+    if honor_filemode:
+        mode = "100755" if os.access(absolute, os.X_OK) else "100644"
+    else:
+        mode = base_mode
     return mode, git_worktree_digest(root, path)
 
 
@@ -161,8 +178,8 @@ def git_worktree_digest(root: Path, path: str) -> bytes:
     return bytes.fromhex(object_id.decode())
 
 
-def git_content_digest(root: Path, path: str, content: bytes) -> bytes:
-    result = run_git(root, "hash-object", f"--path={path}", "--stdin", input=content)
+def git_content_digest(root: Path, content: bytes) -> bytes:
+    result = run_git(root, "hash-object", "--no-filters", "--stdin", input=content)
     object_id = result.stdout.strip()
     if len(object_id) not in {40, 64}:
         raise BootstrapError("git hash-object returned an invalid content object id")
@@ -284,10 +301,10 @@ def cache_keys(root: Path, *, revision_name: str = "HEAD") -> dict:
 def compare_receipt(root: Path, receipt: dict) -> dict:
     if not isinstance(receipt, dict):
         raise BootstrapError("cache receipt must be a JSON object")
-    required = {"compiler_cache_key", "runtime_cache_key", "revision"}
+    required = {"compiler_cache_key", "runtime_cache_key"}
     if not required <= set(receipt):
         raise BootstrapError(f"cache receipt must contain {sorted(required)}")
-    current = cache_keys(root, revision_name=receipt.get("revision") or "HEAD")
+    current = cache_keys(root)
     reasons = []
     compiler = receipt["compiler_cache_key"] != current["compiler_cache_key"]
     runtime = receipt["runtime_cache_key"] != current["runtime_cache_key"]
@@ -307,7 +324,12 @@ def compare_receipt(root: Path, receipt: dict) -> dict:
 
 
 def write_receipt(root: Path, path: Path) -> dict:
-    receipt = cache_keys(root)
+    keys = cache_keys(root)
+    receipt = {
+        "schema_version": SCHEMA_VERSION,
+        "compiler_cache_key": keys["compiler_cache_key"],
+        "runtime_cache_key": keys["runtime_cache_key"],
+    }
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.tmp")
     temporary.write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")
