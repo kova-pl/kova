@@ -629,22 +629,28 @@ fn fetch_checkout(state: FetchState, dep: ManifestDependency, source: FetchGitSo
         args.push("-C"); args.push(checkout); args.push("checkout"); args.push("--quiet"); args.push("--detach"); args.push("FETCH_HEAD"); args.push("--")
         let _checkout = try fetch_git(args); ""
     }
-    let tree = BuildCacheFs.open(checkout) catch { return Err("cannot open Git checkout") }; defer tree.destroy()
-    let raw = try fetch_read_text(tree, ".git/HEAD", 128); let mut end = raw.len
+    let raw = {
+        let tree = BuildCacheFs.open(checkout) catch { return Err("cannot open Git checkout") }
+        defer tree.destroy()
+        try fetch_read_text(tree, ".git/HEAD", 128)
+    }
+    let mut end = raw.len
     while end > 0 && (build_text_at(raw, end - 1) == 10 || build_text_at(raw, end - 1) == 13) { end -= 1 }
     let head = build_text_slice(raw, 0, end)
     if !fetch_commit_id(head) { return Err("Git did not resolve a commit") }
     match pin { Some(entry) => { if entry.git_revision != head { return Err("Git did not resolve the pinned commit") } },
         None => { if source.selector == "rev" && !build_text_starts(head, source.ref) { return Err("Git did not resolve the requested commit") } } }
     fetch_remove_tree(state.cache, fs, handle, staging + "/checkout/.git", 0)
-    if tree.exists(".git") { return Err("cannot remove Git metadata") }
+    if fs.exists(staging + "/checkout/.git") { return Err("cannot remove Git metadata") }
     let real = try fetch_real_package(checkout); let hash = try fetch_tree_digest(real, true)
     match pin { Some(entry) => { if hash != entry.hash { return Err("Git digest mismatch for " + dep.package) } }, None => {} }
     let target = fetch_cache_path(state, dep, hash, head)
     if state.global { let hex = build_text_slice(hash, 7, hash.len); fs.mkdir_all("p/" + build_text_slice(hex, 0, 2)) catch { return Err("cannot create package shard") }
         try fetch_seal_package(real) }
     if unsafe { keel_fs_os_rename(handle, staging + "/checkout", target) } != 0 {
-        let cached = try fetch_real_package(state.cache + "/" + target)
+        let destination = state.cache + "/" + target
+        if !fetch_path_exists(destination) { return Err("cannot publish Git package: " + destination) }
+        let cached = try fetch_real_package(destination)
         if try fetch_tree_digest(cached, true) != hash { return Err("Git cache collision for " + dep.package) }
     } else if state.global { try fetch_seal_package(state.cache + "/" + target) }
     return Ok(FetchCheckout { root: state.cache + "/" + target, revision: head, hash: hash })
