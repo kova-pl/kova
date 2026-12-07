@@ -154,6 +154,28 @@ class ManifestTests(unittest.TestCase):
                          archive_name(legacy, "linux-aarch64", "keel"))
         self.assertEqual(manifest["artifacts"]["linux-aarch64"]["sha256"],
                          records[archive_name(legacy, "linux-aarch64", "keel")])
+    def test_nightly_manifest_accepts_semver_dated_and_rolling_tags(self):
+        nightly = "v0.4.4-nightly.20261205"
+        self.reset(nightly)
+        for release_tag in (nightly, "nightly-20261205", "nightly"):
+            with self.subTest(release_tag=release_tag):
+                result = self.publish(version=nightly, release_tag=release_tag,
+                                      channel="nightly")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                manifest = json.loads((self.directory / "manifest.json").read_text())
+                self.assertEqual(manifest["channel"], "nightly")
+                self.assertEqual(manifest["version"], nightly)
+                self.assertEqual(manifest["release_tag"], release_tag)
+                self.assertEqual(
+                    manifest["artifacts"]["linux-x86_64"]["url"],
+                    f"https://github.com/{REPOSITORY}/releases/download/{release_tag}/"
+                    f"kova-{nightly}-linux-x86_64.tar.gz",
+                )
+        other_date = "nightly-20261206"
+        result = self.publish(version=nightly, release_tag=other_date,
+                              channel="nightly")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not match version", result.stderr)
     def test_invalid_bundles_never_write_a_manifest(self):
         def rejected(error, *, options=None, mutate=None, **publish):
             self.reset(**(options or {}))

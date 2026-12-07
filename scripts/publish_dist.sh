@@ -3,7 +3,7 @@ set -euo pipefail
 export LC_ALL=C
 
 usage() {
-    echo 'Usage: publish_dist.sh [--check|--check-legacy] [--legacy-bundle] <owner/repo> <stable|preview> <version> <source-commit> <artifact-dir>'
+    echo 'Usage: publish_dist.sh [--check|--check-legacy] [--legacy-bundle] <owner/repo> <stable|preview|nightly> <version> <source-commit> <artifact-dir>'
 }
 
 if [[ ${1-} == -h || ${1-} == --help ]]; then
@@ -18,10 +18,12 @@ kova/kova.exe executable required by setup-kova before writing manifest.json.
 SHA256SUMS.txt has one sorted record per archive:
   <lowercase SHA-256><two ASCII spaces><archive basename><LF>
 
-Stable versions are vX.Y.Z. Preview versions are vX.Y.Z-preview.N. The
-version argument may also use the release/vX.Y.Z tag spelling; it is
-normalized to the semantic vX.Y.Z version and preserves release/vX.Y.Z as
-the manifest tag. Set RELEASE_TAG (or KOVA_RELEASE_TAG/KEEL_RELEASE_TAG) to
+Stable versions are vX.Y.Z. Preview versions are vX.Y.Z-preview.N. Nightly
+versions are vX.Y.Z-nightly.YYYYMMDD. The version argument may also use the
+release/vX.Y.Z tag spelling; it is normalized to the semantic vX.Y.Z version
+and preserves release/vX.Y.Z as the manifest tag. Nightly manifests accept
+the semantic version tag, the dated nightly-YYYYMMDD tag, or the rolling
+nightly tag. Set RELEASE_TAG (or KOVA_RELEASE_TAG/KEEL_RELEASE_TAG) to
 override the exact Git tag explicitly.
 
 The four archive names and canonical Kova target identifiers are:
@@ -35,7 +37,7 @@ manifest.json is UTF-8 JSON with schema_version 1 and these required fields:
   release_tag     exact Git tag, either vX.Y.Z or release/vX.Y.Z
   source_commit   full lowercase Git commit ID
   published_at    UTC timestamp in YYYY-MM-DDTHH:MM:SSZ form
-  channel         "stable" or "preview"
+  channel         "stable", "preview", or "nightly"
   repository      distribution repository in owner/name form
   artifacts       object keyed by the four canonical target identifiers
 
@@ -84,10 +86,12 @@ artifact_dir=$(cd -- "$5" && pwd -P)
 component='(0|[1-9][0-9]*)'
 stable_pattern="v$component\\.$component\\.$component"
 preview_pattern="$stable_pattern-preview\\.[1-9][0-9]*"
+nightly_pattern="$stable_pattern-nightly\\.[0-9]{8}"
 legacy_pattern='v[0-9]+\.[0-9]+\.[0-9]+([-+][A-Za-z0-9.+-]+)?'
 case "$channel" in
     stable) version_pattern=$stable_pattern ;;
     preview) version_pattern=$preview_pattern ;;
+    nightly) version_pattern=$nightly_pattern ;;
     *) usage >&2; exit 2 ;;
 esac
 if (( legacy_version )); then
@@ -125,15 +129,38 @@ if [[ -z "$release_tag" ]]; then
         release_tag=$version
     fi
 fi
-tag_version=${release_tag#release/}
-tag_version=v${tag_version#v}
-if [[ "$tag_version" != "$version" ]]; then
-    echo "error: release tag $release_tag does not identify version $version" >&2
-    exit 1
-fi
-if [[ "$release_tag" != "$version" && "$release_tag" != "release/$version" ]]; then
-    echo "error: release tag must be $version or release/$version" >&2
-    exit 1
+if [[ "$channel" == nightly ]]; then
+    nightly_date=${version##*-nightly.}
+    case "$release_tag" in
+        nightly) ;;
+        nightly-[0-9]*)
+            if [[ ! "$release_tag" =~ ^nightly-([0-9]{8})$ ||
+                  "${BASH_REMATCH[1]}" != "$nightly_date" ]]; then
+                echo "error: dated nightly tag $release_tag does not match version $version" >&2
+                exit 1
+            fi
+            ;;
+        *)
+            tag_version=${release_tag#release/}
+            tag_version=v${tag_version#v}
+            if [[ "$tag_version" != "$version" ||
+                  ( "$release_tag" != "$version" && "$release_tag" != "release/$version" ) ]]; then
+                echo "error: release tag $release_tag does not identify version $version" >&2
+                exit 1
+            fi
+            ;;
+    esac
+else
+    tag_version=${release_tag#release/}
+    tag_version=v${tag_version#v}
+    if [[ "$tag_version" != "$version" ]]; then
+        echo "error: release tag $release_tag does not identify version $version" >&2
+        exit 1
+    fi
+    if [[ "$release_tag" != "$version" && "$release_tag" != "release/$version" ]]; then
+        echo "error: release tag must be $version or release/$version" >&2
+        exit 1
+    fi
 fi
 
 checksums="$artifact_dir/SHA256SUMS.txt"
