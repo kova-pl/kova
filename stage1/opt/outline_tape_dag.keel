@@ -1,0 +1,614 @@
+package stage1.opt.outline_tape_dag
+
+import std.collections.{Vec}
+import std.text.scan.{byte_address, byte_len, byte_slice}
+
+const LF: i64 = 10
+const CR: i64 = 13
+const DOUBLE_QUOTE: i64 = 34
+const SINGLE_QUOTE: i64 = 39
+const OPEN_PAREN: i64 = 40
+const CLOSE_PAREN: i64 = 41
+const STAR: i64 = 42
+const DOT: i64 = 46
+const SLASH: i64 = 47
+const SEMICOLON: i64 = 59
+const AT_SIGN: i64 = 64
+const OPEN_BRACKET: i64 = 91
+const BACKSLASH: i64 = 92
+const CLOSE_BRACKET: i64 = 93
+const OPEN_BRACE: i64 = 123
+const CLOSE_BRACE: i64 = 125
+
+pub struct OutlineSpan {
+    pub start: i64,
+    pub end: i64,
+}
+
+// The tape stores opening delimiters with their half-open byte ranges.
+// Top-level comments and literals also have entries so header scans can skip
+// them. "marker" is the opening ASCII byte. "after" is the index of
+// the first entry outside this range.
+pub struct StructuralSpan {
+    pub span: OutlineSpan,
+    pub marker: i64,
+    pub after: i64,
+}
+
+pub enum OutlineError {
+    UnterminatedComment(i64),
+    UnterminatedLiteral(i64),
+    UnexpectedDelimiter(i64),
+    UnclosedDelimiter(i64),
+    MissingBody(i64),
+}
+
+struct SourceBytes {
+    address: i64,
+    len: i64,
+}
+
+impl SourceBytes {
+    fn at(self, offset: i64) -> i64 {
+        if offset < 0 || offset >= self.len { return -1 }
+        return builtin.to[i64](unsafe { ptr_load[u8](self.address, offset) })
+    }
+
+    fn hash_span(self, span: OutlineSpan) -> u64 {
+        let mut hash: u64 = 0xcbf29ce484222325
+        for offset in span.start..span.end {
+            hash = (hash ^ builtin.lossy_to[u64](self.at(offset))).wrapping_mul(1099511628211)
+        }
+        return hash
+    }
+}
+
+fn is_line_break(byte: i64) -> bool { return byte == LF || byte == CR }
+fn is_letter(byte: i64) -> bool {
+    return (byte >= 65 && byte <= 90) || (byte >= 97 && byte <= 122) || byte == 95
+}
+fn is_word(byte: i64) -> bool { return is_letter(byte) || (byte >= 48 && byte <= 57) }
+
+fn comment_end(source: SourceBytes, start: i64) -> Result[i64, OutlineError] {
+    let mut offset = start + 2
+    if source.at(start + 1) == SLASH {
+        while offset < source.len && !is_line_break(source.at(offset)) { offset += 1 }
+        return Ok(offset)
+    }
+    let mut depth = 1
+    while offset < source.len {
+        let byte = source.at(offset)
+        if byte == SLASH && source.at(offset + 1) == STAR {
+            depth += 1
+            offset += 2
+        } else if byte == STAR && source.at(offset + 1) == SLASH {
+            depth -= 1
+            offset += 2
+            if depth == 0 { return Ok(offset) }
+        } else {
+            offset += 1
+        }
+    }
+    return Err(OutlineError.UnterminatedComment(start))
+}
+
+// The lexer recognizes f, sql, cmd and log immediately before a quote.
+// Match those bytes in place and require a boundary before the tag.
+fn template_quote(source: SourceBytes, quote: i64) -> bool {
+    let last = source.at(quote - 1)
+    if last == 102 { return !is_word(source.at(quote - 2)) }
+    if is_word(source.at(quote - 4)) { return false }
+    let first = source.at(quote - 3)
+    let middle = source.at(quote - 2)
+    return (first == 115 && middle == 113 && last == 108) ||
+        (first == 99 && middle == 109 && last == 100) ||
+        (first == 108 && middle == 111 && last == 103)
+}
+
+// In template text, doubled braces and escaped bytes are literal. A single
+// opening brace switches back to code until the interpolation closes.
+fn literal_boundary(source: SourceBytes, offset: i64, quote: i64, template: bool,
+                    start: i64) -> Result[i64, OutlineError] {
+    let mut pos = offset
+    while pos < source.len && !is_line_break(source.at(pos)) {
+        let byte = source.at(pos)
+        let next = source.at(pos + 1)
+        if byte == quote { return Ok(pos) }
+        if byte == BACKSLASH && next >= 0 && !is_line_break(next) {
+            pos += 2
+        } else if template && (byte == OPEN_BRACE || byte == CLOSE_BRACE) && byte == next {
+            pos += 2
+        } else if template && byte == OPEN_BRACE {
+            return Ok(pos)
+        } else {
+            pos += 1
+        }
+    }
+    return Err(OutlineError.UnterminatedLiteral(start))
+}
+
+struct ScanFrame {
+    open: i64,
+    close: i64,
+    entry: i64 = -1,
+    interpolation: bool = false,
+}
+
+fn add_span(tape: Vec[StructuralSpan], start: i64, end: i64, marker: i64) -> i64 {
+    let index = tape.len()
+    tape.push(StructuralSpan {
+        span: OutlineSpan { start: start, end: end },
+        marker: marker, after: index + 1,
+    })
+    return index
+}
+
+fn finish_span(tape: Vec[StructuralSpan], frame: ScanFrame, end: i64, marker: i64) {
+    if frame.entry >= 0 {
+        let _saved = tape.set(frame.entry, StructuralSpan {
+            span: OutlineSpan { start: frame.open, end: end },
+            marker: marker, after: tape.len(),
+        })
+    }
+}
+
+fn fill_tape(source: SourceBytes, tape: Vec[StructuralSpan]) -> Result[void, OutlineError] {
+    let frames = Vec[ScanFrame].new()
+    defer frames.destroy()
+    let mut pos = 0
+    let mut templates = 0
+    let mut template_text = false
+    while pos < source.len {
+        if template_text {
+            let frame = frames.index_get(frames.len() - 1)
+            pos = try literal_boundary(source, pos, DOUBLE_QUOTE, true, frame.open)
+            if source.at(pos) == OPEN_BRACE {
+                frames.push(ScanFrame { open: pos, close: CLOSE_BRACE, interpolation: true })
+            } else {
+                let _closed = frames.pop()
+                finish_span(tape, frame, pos + 1, DOUBLE_QUOTE)
+                templates -= 1
+            }
+            template_text = false
+            pos += 1
+            continue
+        }
+
+        let byte = source.at(pos)
+        if byte == SLASH && (source.at(pos + 1) == SLASH || source.at(pos + 1) == STAR) {
+            let end = try comment_end(source, pos)
+            if frames.is_empty() { let _entry = add_span(tape, pos, end, byte) }
+            pos = end
+            continue
+        }
+        if byte == DOUBLE_QUOTE || byte == SINGLE_QUOTE {
+            if byte == DOUBLE_QUOTE && template_quote(source, pos) {
+                let entry = if frames.is_empty() { add_span(tape, pos, 0, byte) } else { -1 }
+                frames.push(ScanFrame { open: pos, close: byte, entry: entry })
+                templates += 1
+                template_text = true
+                pos += 1
+            } else {
+                let end = (try literal_boundary(source, pos + 1, byte, false, pos)) + 1
+                if frames.is_empty() { let _entry = add_span(tape, pos, end, byte) }
+                pos = end
+            }
+            continue
+        }
+        let close = if byte == OPEN_PAREN { CLOSE_PAREN }
+                    else if byte == OPEN_BRACKET { CLOSE_BRACKET }
+                    else if byte == OPEN_BRACE { CLOSE_BRACE }
+                    else { -1 }
+        if close >= 0 {
+            let entry = if templates == 0 { add_span(tape, pos, 0, byte) } else { -1 }
+            frames.push(ScanFrame { open: pos, close: close, entry: entry })
+        } else if byte == CLOSE_PAREN || byte == CLOSE_BRACKET || byte == CLOSE_BRACE {
+            let Some(frame) = frames.pop() else { return Err(OutlineError.UnexpectedDelimiter(pos)) }
+            if frame.close != byte { return Err(OutlineError.UnexpectedDelimiter(pos)) }
+            finish_span(tape, frame, pos + 1, source.at(frame.open))
+            template_text = frame.interpolation
+        } else if templates > 0 && is_line_break(byte) {
+            return Err(OutlineError.UnterminatedLiteral(pos))
+        }
+        pos += 1
+    }
+    if let Some(frame) = frames.pop() { return Err(OutlineError.UnclosedDelimiter(frame.open)) }
+    return Ok(void)
+}
+
+pub enum OutlineDeclKind {
+    Function,
+    ExternFunction,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    TypeAlias,
+    Constant,
+    Binding,
+    Test,
+    Bench,
+}
+
+pub struct OutlineBody {
+    pub span: OutlineSpan,
+    pub hash: u64,
+}
+
+pub struct OutlineDeclaration {
+    pub kind: OutlineDeclKind,
+    pub name: Option[OutlineSpan],
+    pub header: OutlineSpan,
+    // Raw FNV-1a fingerprints, including whitespace, for change detection.
+    // A semantic outline must also inspect the members of aggregates and impls.
+    pub header_hash: u64,
+    pub body: Option[OutlineBody],
+}
+
+pub struct SourceOutline {
+    pub tape: Vec[StructuralSpan],
+    pub declarations: Vec[OutlineDeclaration],
+}
+
+impl SourceOutline {
+    pub fn destroy(self) {
+        let SourceOutline { tape, declarations } = self
+        tape.destroy()
+        declarations.destroy()
+    }
+}
+
+const IDENTIFIER: i64 = 256
+const EOF: i64 = -1
+
+struct HeaderToken {
+    tag: i64,
+    span: OutlineSpan,
+    new_line: bool,
+}
+
+struct HeaderCursor {
+    source: SourceBytes,
+    tape: Vec[StructuralSpan],
+    pos: i64 = 0,
+    entry: i64 = 0,
+}
+
+impl HeaderCursor {
+    fn next(mut self) -> HeaderToken {
+        let mut new_line = false
+        while self.pos < self.source.len {
+            let start = self.pos
+            let byte = self.source.at(start)
+            if let Some(mark) = self.tape.get(self.entry) {
+                if mark.span.start == start {
+                    self.entry = mark.after
+                    self.pos = mark.span.end
+                    if mark.marker != SLASH { return HeaderToken { tag: byte, span: mark.span, new_line: new_line } }
+                    for offset in start..self.pos {
+                        if is_line_break(self.source.at(offset)) {
+                            new_line = true
+                            break
+                        }
+                    }
+                    continue
+                }
+            }
+            self.pos += 1
+            if byte <= 32 {
+                new_line = new_line || is_line_break(byte)
+                continue
+            }
+            let mut tag = byte
+            if is_letter(byte) {
+                tag = IDENTIFIER
+                while is_word(self.source.at(self.pos)) { self.pos += 1 }
+            }
+            return HeaderToken {
+                tag: tag, span: OutlineSpan { start: start, end: self.pos }, new_line: new_line,
+            }
+        }
+        return HeaderToken {
+            tag: EOF, span: OutlineSpan { start: self.pos, end: self.pos }, new_line: new_line,
+        }
+    }
+}
+
+fn token_word(text: String, token: HeaderToken) -> String {
+    if token.tag != IDENTIFIER { return "" }
+    return byte_slice(text, token.span.start, token.span.end)
+}
+
+struct DeclarationHead {
+    kind: OutlineDeclKind,
+    name: Option[OutlineSpan],
+    has_body: bool,
+    start: i64,
+    rest: HeaderCursor,
+}
+
+fn declaration_head(text: String, input: HeaderCursor) -> Option[DeclarationHead] {
+    let mut cursor = input
+    let mut token = cursor.next()
+    let start = token.span.start
+    while token.tag == AT_SIGN {
+        if cursor.next().tag != IDENTIFIER { return None }
+        token = cursor.next()
+        if token.tag == OPEN_PAREN { token = cursor.next() }
+    }
+    let mut word = token_word(text, token)
+    if word == "pub" { word = token_word(text, cursor.next()) }
+    let external = word == "extern"
+    if external {
+        if cursor.next().tag != DOUBLE_QUOTE { return None }
+        word = token_word(text, cursor.next())
+    }
+    if word == "comptime" { word = token_word(text, cursor.next()) }
+    let kind = if word == "fn" {
+        if external { OutlineDeclKind.ExternFunction } else { OutlineDeclKind.Function }
+    } else if word == "struct" { OutlineDeclKind.Struct }
+    else if word == "enum" { OutlineDeclKind.Enum }
+    else if word == "trait" { OutlineDeclKind.Trait }
+    else if word == "impl" { OutlineDeclKind.Impl }
+    else if word == "type" { OutlineDeclKind.TypeAlias }
+    else if word == "let" { OutlineDeclKind.Binding }
+    else if word == "const" { OutlineDeclKind.Constant }
+    else if word == "test" { OutlineDeclKind.Test }
+    else if word == "bench" { OutlineDeclKind.Bench }
+    else { return None }
+    let mut name: Option[OutlineSpan] = None
+    if word != "impl" {
+        let mut label = cursor.next()
+        if word == "let" && token_word(text, label) == "mut" { label = cursor.next() }
+        if word == "test" || word == "bench" {
+            if label.tag != DOUBLE_QUOTE { return None }
+            name = Some(label.span)
+        } else if label.tag == IDENTIFIER {
+            name = Some(label.span)
+        } else if word != "let" && word != "const" {
+            return None
+        }
+    }
+    if word == "fn" {
+        let mut probe = cursor
+        let next = probe.next().tag
+        if next != OPEN_PAREN && next != OPEN_BRACKET { return None }
+    }
+    return Some(DeclarationHead {
+        kind: kind, name: name,
+        has_body: !external && word != "type" && word != "let" && word != "const",
+        start: start, rest: cursor,
+    })
+}
+
+// The module preamble is dependency metadata. Skip whole import selections
+// and alias names so identifiers in a path cannot look like declarations.
+fn module_directive_end(text: String, start: HeaderCursor) -> Option[HeaderCursor] {
+    let mut cursor = start
+    let mut word = token_word(text, cursor.next())
+    if word == "lazy" { word = token_word(text, cursor.next()) }
+    if word != "package" && word != "import" { return None }
+    if cursor.next().tag != IDENTIFIER { return None }
+    let mut lookahead = cursor
+    let mut next = lookahead.next()
+    while next.tag == DOT {
+        next = lookahead.next()
+        cursor = lookahead
+        if next.tag == OPEN_BRACE {
+            next = lookahead.next()
+            break
+        }
+        next = lookahead.next()
+    }
+    if word == "import" && token_word(text, next) == "as" {
+        let _alias = lookahead.next()
+        cursor = lookahead
+    }
+    return Some(cursor)
+}
+
+fn fill_declarations(text: String, source: SourceBytes, tape: Vec[StructuralSpan],
+                     declarations: Vec[OutlineDeclaration]) -> Result[void, OutlineError] {
+    let mut cursor = HeaderCursor { source: source, tape: tape }
+    while cursor.pos < source.len {
+        if let Some(end) = module_directive_end(text, cursor) {
+            cursor = end
+            continue
+        }
+        let Some(head) = declaration_head(text, cursor) else {
+            let _skipped = cursor.next()
+            continue
+        }
+        cursor = head.rest
+        let mut end = cursor.pos
+        let mut body: Option[OutlineBody] = None
+        while true {
+            let mut probe = cursor
+            let token = probe.next()
+            if token.tag == EOF || token.tag == SEMICOLON ||
+                (token.new_line && declaration_head(text, cursor).is_some()) {
+                break
+            }
+            cursor = probe
+            if head.has_body && token.tag == OPEN_BRACE {
+                end = token.span.start
+                body = Some(OutlineBody { span: token.span, hash: source.hash_span(token.span) })
+                break
+            }
+            end = token.span.end
+        }
+        if head.has_body && body.is_none() { return Err(OutlineError.MissingBody(head.start)) }
+        let header = OutlineSpan { start: head.start, end: end }
+        declarations.push(OutlineDeclaration {
+            kind: head.kind, name: head.name, header: header,
+            header_hash: source.hash_span(header), body: body,
+        })
+    }
+    return Ok(void)
+}
+
+// Scan a source snapshot without allocating body tokens. The tape performs
+// one scalar byte pass, and header extraction jumps whole nested groups.
+pub fn outline_source(text: String) -> Result[SourceOutline, OutlineError] {
+    let source = SourceBytes { address: byte_address(text), len: byte_len(text) }
+    let tape = Vec[StructuralSpan].new()
+    fill_tape(source, tape) catch error {
+        tape.destroy()
+        return Err(error)
+    }
+    let declarations = Vec[OutlineDeclaration].new()
+    fill_declarations(text, source, tape, declarations) catch error {
+        declarations.destroy()
+        tape.destroy()
+        return Err(error)
+    }
+    return Ok(SourceOutline { tape: tape, declarations: declarations })
+}
+
+pub struct OutlineImport {
+    pub importer: i64,
+    pub imported: i64,
+}
+
+pub enum OutlineStage {
+    PublishOutline,
+    CheckAndCodegen,
+}
+
+pub struct OutlineJob {
+    pub package_index: i64,
+    pub stage: OutlineStage,
+}
+
+pub enum OutlineDagError {
+    InvalidPackage(i64),
+    Cycle,
+    JobNotRunning,
+}
+
+const WAITING: i64 = 0
+const RUNNING: i64 = 1
+const COMPLETED: i64 = 2
+
+// A coordinator owns the schedule and serializes calls. Workers may execute
+// issued jobs concurrently. Completing PublishOutline records publication of
+// the interface artifact and releases importers without waiting for bodies.
+pub struct OutlineDag {
+    dependents: Vec[Vec[i64]],
+    remaining: Vec[i64],
+    outlines: Vec[i64],
+    bodies: Vec[i64],
+    ready_outlines: Vec[i64],
+    ready_bodies: Vec[i64],
+    next_outline: i64 = 0,
+    next_body: i64 = 0,
+    finished_bodies: i64 = 0,
+}
+
+fn release_importers(dependents: Vec[i64], remaining: Vec[i64], ready: Vec[i64]) {
+    for importer in dependents {
+        let count = remaining.index_get(importer) - 1
+        let _saved = remaining.set(importer, count)
+        if count == 0 { ready.push(importer) }
+    }
+}
+
+impl OutlineDag {
+    pub fn take_ready(mut self) -> Option[OutlineJob] {
+        if let Some(package_index) = self.ready_outlines.get(self.next_outline) {
+            self.next_outline += 1
+            let _started = self.outlines.set(package_index, RUNNING)
+            return Some(OutlineJob { package_index: package_index, stage: OutlineStage.PublishOutline })
+        }
+        if let Some(package_index) = self.ready_bodies.get(self.next_body) {
+            self.next_body += 1
+            let _started = self.bodies.set(package_index, RUNNING)
+            return Some(OutlineJob { package_index: package_index, stage: OutlineStage.CheckAndCodegen })
+        }
+        return None
+    }
+
+    pub fn complete(mut self, job: OutlineJob) -> Result[void, OutlineDagError] {
+        let index = job.package_index
+        let stages = match job.stage {
+            OutlineStage.PublishOutline => self.outlines,
+            OutlineStage.CheckAndCodegen => self.bodies,
+        }
+        if stages.get(index) != Some(RUNNING) { return Err(OutlineDagError.JobNotRunning) }
+        let _completed = stages.set(index, COMPLETED)
+        match job.stage {
+            OutlineStage.PublishOutline => {
+                release_importers(self.dependents.index_get(index), self.remaining, self.ready_outlines)
+                self.ready_bodies.push(index)
+            },
+            OutlineStage.CheckAndCodegen => { self.finished_bodies += 1 },
+        }
+        return Ok(void)
+    }
+
+    pub fn is_complete(self) -> bool { return self.finished_bodies == self.bodies.len() }
+
+    pub fn destroy(self) {
+        let dependents = self.dependents
+        let remaining = self.remaining
+        let outlines = self.outlines
+        let bodies = self.bodies
+        let ready_outlines = self.ready_outlines
+        let ready_bodies = self.ready_bodies
+        for importers in dependents { importers.destroy() }
+        dependents.destroy()
+        remaining.destroy()
+        outlines.destroy()
+        bodies.destroy()
+        ready_outlines.destroy()
+        ready_bodies.destroy()
+    }
+}
+
+// Package IDs are zero-based. An importer waits for its dependencies'
+// published outlines before publishing its own outline.
+pub fn plan_outline_dag(package_count: i64, imports: Vec[OutlineImport]) -> Result[OutlineDag, OutlineDagError] {
+    if package_count < 0 { return Err(OutlineDagError.InvalidPackage(package_count)) }
+    for edge in imports {
+        if edge.importer < 0 || edge.importer >= package_count { return Err(OutlineDagError.InvalidPackage(edge.importer)) }
+        if edge.imported < 0 || edge.imported >= package_count { return Err(OutlineDagError.InvalidPackage(edge.imported)) }
+    }
+    let dag = OutlineDag {
+        dependents: Vec[Vec[i64]].with_capacity(package_count),
+        remaining: Vec[i64].with_capacity(package_count),
+        outlines: Vec[i64].with_capacity(package_count),
+        bodies: Vec[i64].with_capacity(package_count),
+        ready_outlines: Vec[i64].with_capacity(package_count),
+        ready_bodies: Vec[i64].with_capacity(package_count),
+    }
+    for _index in 0..package_count {
+        dag.dependents.push(Vec[i64].new())
+        dag.remaining.push(0)
+        dag.outlines.push(WAITING)
+        dag.bodies.push(WAITING)
+    }
+    for edge in imports {
+        let importers = dag.dependents.index_get(edge.imported)
+        importers.push(edge.importer)
+        let _counted = dag.remaining.set(edge.importer, dag.remaining.index_get(edge.importer) + 1)
+    }
+    for index in 0..package_count {
+        if dag.remaining.index_get(index) == 0 { dag.ready_outlines.push(index) }
+    }
+
+    // Diagnose cycles before any work can be issued.
+    let remaining = dag.remaining.clone()
+    defer remaining.destroy()
+    let queue = dag.ready_outlines.clone()
+    defer queue.destroy()
+    let mut visited = 0
+    while let Some(index) = queue.get(visited) {
+        release_importers(dag.dependents.index_get(index), remaining, queue)
+        visited += 1
+    }
+    if visited != package_count {
+        dag.destroy()
+        return Err(OutlineDagError.Cycle)
+    }
+    return Ok(dag)
+}
