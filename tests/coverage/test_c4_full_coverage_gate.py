@@ -23,6 +23,7 @@ import re
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -36,6 +37,20 @@ TARGET_TRIPLE = subprocess.check_output([str(LLVM23_BIN / "clang-23"), "-dumpmac
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 MAX_PROBES = 32768
+
+
+def coverage_link_archives(library_dir=BUILD_LIB_DIR, platform=None):
+    """Return runtime archives that resolve cross-references on ELF linkers."""
+    runtime = (library_dir / "libkeel_rt.a").resolve()
+    core = runtime.with_name("libkova_rt_core.a")
+    archives = [runtime]
+    if core.is_file():
+        archives.append(core.resolve())
+    platform = sys.platform if platform is None else platform
+    if len(archives) > 1 and platform.startswith("linux"):
+        return ["-Wl,--start-group", *(str(path) for path in archives), "-Wl,--end-group"]
+    return [str(path) for path in archives]
+
 
 PURE_LLVM23_COV_RT_IR = f"""\
 target triple = "{TARGET_TRIPLE}"
@@ -532,7 +547,7 @@ pub fn main() -> i32 {{
                         clang23,
                         str(inst_obj_p),
                         str(cov_rt_o),
-                        str(BUILD_LIB_DIR / "libkeel_rt.a"),
+                        *coverage_link_archives(),
                         str(BUILD_LIB_DIR / "libkeel_crypto_rt.a"),
                         str(BUILD_LIB_DIR / "libkeel_common.a"),
                         "-lm",
