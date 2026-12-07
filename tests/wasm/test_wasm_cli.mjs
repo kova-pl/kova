@@ -124,7 +124,24 @@ async function standalonePruning(compiler, work, t) {
   const small = join(work, "size.wasm")
   build(compiler, input, small, work, [targetArg, "--opt=s"])
   assert.ok(WebAssembly.validate(await readFile(small)))
+  const trimmed = join(work, "min-size-no-bridge.wasm")
+  build(compiler, input, trimmed, work, [targetArg, "-Oz", "--wasm-bridge=none"])
+  const trimmedBytes = await readFile(trimmed)
+  assert.ok(trimmedBytes.length < bytes.length - 512,
+    `bridge-free module is ${trimmedBytes.length} bytes; full module is ${bytes.length}`)
+  const trimmedModule = await WebAssembly.compile(trimmedBytes)
+  const exported = WebAssembly.Module.exports(trimmedModule).map(item => item.name)
+  assert.ok(exported.includes("keel_fn_main"))
+  for (const bridge of ["alloc_bytes", "free_bytes", "wake", "step", "register_waker",
+                        "last_trap_kind", "last_trap_message"])
+    assert.ok(!exported.includes(`keel_wasm_${bridge}`), `${bridge} remains exported`)
+  assert.equal((await WebAssembly.instantiate(trimmedModule)).exports.keel_fn_main(), 42n)
+  const layered = join(work, "min-size-layered")
+  build(compiler, input, layered, work, [targetArg, "-Oz", "--wasm-bridge=none", "--wasm-chunks=layered"])
+  const mapping = JSON.parse(await readFile(join(layered, "importmap.json")))
+  assert.ok(WebAssembly.validate(await readFile(join(layered, mapping.imports[mapping.entry]))))
   t.diagnostic(`-Oz standalone raw/gzip bytes: ${bytes.length}/${gzip}`)
+  t.diagnostic(`bridge-free -Oz raw/gzip bytes: ${trimmedBytes.length}/${gzipSync(trimmedBytes).length}`)
 }
 
 async function mutableIsland(compiler, work) {
