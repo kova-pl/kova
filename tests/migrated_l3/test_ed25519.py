@@ -1,22 +1,14 @@
-"""Ed25519 assertions migrated from tests/test_ed25519.cpp.
+"""RFC 8032 vectors and strict rejection tests for std.crypto.ed25519."""
 
-The std_crypto_ed25519.keel fixture's raw byte and verification checks also
-apply here. Its ByteBuffer allocation and error handling, KeyPair ownership
-after seed.clear(), malformed buffer lengths, InvalidArgument from sign, and
-generate_keypair behavior have no equivalent in the fixed-size C API.
-"""
-
-import ctypes
 import os
 from pathlib import Path
-import shlex
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-BytePointer = ctypes.POINTER(ctypes.c_uint8)
 SEED_ONE = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
 KEY_ONE = bytes.fromhex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
 SEED_TWO = bytes.fromhex("4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb")
@@ -110,55 +102,54 @@ RFC_VECTORS = (
 )
 
 
-def buffer(data):
-    return (ctypes.c_uint8 * len(data)).from_buffer_copy(data)
-
-
 class Ed25519Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        compiler = os.environ.get("KEELC") or shutil.which("kova")
+        if not compiler:
+            raise RuntimeError("Set KEELC to the Kova compiler or put kova on PATH")
         work = TemporaryDirectory(prefix="keel-ed25519-")
         cls.addClassCleanup(work.cleanup)
-        library = Path(work.name) / "ed25519"
+        directory = Path(work.name)
+        cls.harness = directory / ("ed25519.exe" if os.name == "nt" else "ed25519")
+        env = {
+            **os.environ,
+            "KEEL_STD_DIR": str(ROOT / "std"),
+            "KEEL_CACHE_DIR": str(directory / "cache"),
+            "KEEL_GLOBAL_CACHE": "0",
+        }
         subprocess.run(
-            [
-                *shlex.split(os.environ.get("CC", "cc")),
-                "-std=c99", "-pedantic-errors", "-O2", "-shared", "-fPIC",
-                "-I", ROOT / "include", ROOT / "src/runtime/rt_ed25519.c", "-o", library,
-            ],
+            [compiler, "build", ROOT / "tests/fixtures/ed25519_harness.keel",
+             "--release", "-o", cls.harness],
             check=True,
-            timeout=60,
+            env=env,
+            timeout=120,
         )
-        cls.native = ctypes.CDLL(str(library))
-        cls.native.keel_ed25519_public_key_from_seed.argtypes = [BytePointer, BytePointer]
-        cls.native.keel_ed25519_public_key_from_seed.restype = None
-        cls.native.keel_ed25519_sign.argtypes = [BytePointer, BytePointer, BytePointer, ctypes.c_size_t]
-        cls.native.keel_ed25519_sign.restype = None
-        cls.native.keel_ed25519_verify.argtypes = [BytePointer, BytePointer, BytePointer, ctypes.c_size_t]
-        cls.native.keel_ed25519_verify.restype = ctypes.c_bool
-        cls.native.keel_ed25519_verify_parts.argtypes = [
-            BytePointer, BytePointer, BytePointer, ctypes.c_size_t, BytePointer, ctypes.c_size_t,
-        ]
-        cls.native.keel_ed25519_verify_parts.restype = ctypes.c_bool
+
+    def invoke(self, operation, *inputs):
+        result = subprocess.run(
+            [self.harness, operation, *(data.hex() for data in inputs)],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return result.stdout.strip()
 
     def public_key(self, seed):
         self.assertEqual(len(seed), 32)
-        key = (ctypes.c_uint8 * 32)()
-        self.native.keel_ed25519_public_key_from_seed(key, buffer(seed))
-        return bytes(key)
+        return bytes.fromhex(self.invoke("key", seed))
 
     def sign(self, seed, message):
         self.assertEqual(len(seed), 32)
-        signature = (ctypes.c_uint8 * 64)()
-        data = buffer(message) if message else None
-        self.native.keel_ed25519_sign(signature, buffer(seed), data, len(message))
-        return bytes(signature)
+        return bytes.fromhex(self.invoke("sign", seed, message))
 
     def verify(self, signature, key, message):
         self.assertEqual(len(signature), 64)
         self.assertEqual(len(key), 32)
-        data = buffer(message) if message else None
-        return self.native.keel_ed25519_verify(buffer(signature), buffer(key), data, len(message))
+        result = self.invoke("verify", key, message, signature)
+        self.assertIn(result, ("valid", "invalid"))
+        return result == "valid"
 
     def test_rfc_vectors(self):
         for name, length, seed, expected_key, message, expected_signature in RFC_VECTORS:
@@ -168,14 +159,10 @@ class Ed25519Tests(unittest.TestCase):
                 self.assertEqual(self.sign(seed, message), expected_signature, "signature differs")
                 self.assertTrue(self.verify(expected_signature, expected_key, message), "verification failed")
 
-                data = buffer(message) if message else None
                 split = length // 2
-                # Keep the original pointer at offset zero for TEST 2's empty first span.
-                tail = ctypes.cast(ctypes.byref(data, split), BytePointer) if message else None
-                self.assertTrue(
-                    self.native.keel_ed25519_verify_parts(
-                        buffer(expected_signature), buffer(expected_key), data, split, tail, length - split,
-                    ),
+                self.assertEqual(
+                    self.invoke("verify_parts", expected_key, message[:split], expected_signature, message[split:]),
+                    "valid",
                     "split-message verification failed",
                 )
 

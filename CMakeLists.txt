@@ -1682,54 +1682,9 @@ foreach(suite IN ITEMS frontend global_cache pipeline)
     set_tests_properties(keelc_${suite}_tests PROPERTIES ENVIRONMENT "KEELC=${_keel_public_exe}")
 endforeach()
 
-# These standalone probes compile runtime sources outside the shipped archives.
-if(NOT KEEL_PREBUILT_RUNTIME_DIR)
-add_library(keel_l3_ed25519_probe SHARED src/runtime/rt_ed25519.c)
-target_include_directories(keel_l3_ed25519_probe PRIVATE include)
-set_target_properties(keel_l3_ed25519_probe PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
-keel_enable_warnings(keel_l3_ed25519_probe)
-
-# The pinned migrations have standalone setup routines that compile their own
-# probes. Keep their assertions and supply the artifacts built by this toolchain.
-set(_keel_l3_native_runner "${CMAKE_CURRENT_BINARY_DIR}/run_l3_native_test.py")
-file(GENERATE OUTPUT "${_keel_l3_native_runner}" CONTENT [=[
-import ctypes
-import runpy
-import sys
-import unittest
-
-
-def run_ed25519(module, library):
-    class Ed25519Tests(module["Ed25519Tests"]):
-        @classmethod
-        def setUpClass(cls):
-            cls.native = ctypes.CDLL(library)
-            byte_pointer = module["BytePointer"]
-            size = ctypes.c_size_t
-            signatures = {
-                "public_key_from_seed": (None, [byte_pointer, byte_pointer]),
-                "sign": (None, [byte_pointer, byte_pointer, byte_pointer, size]),
-                "verify": (ctypes.c_bool, [byte_pointer, byte_pointer, byte_pointer, size]),
-                "verify_parts": (ctypes.c_bool, [byte_pointer, byte_pointer, byte_pointer, size,
-                                                byte_pointer, size]),
-            }
-            for name, (restype, argtypes) in signatures.items():
-                function = getattr(cls.native, f"keel_ed25519_{name}")
-                function.restype = restype
-                function.argtypes = argtypes
-
-    return unittest.defaultTestLoader.loadTestsFromTestCase(Ed25519Tests)
-
-
-script, library = sys.argv[1:]
-tests = run_ed25519(runpy.run_path(script), library)
-sys.exit(not unittest.TextTestRunner(verbosity=2).run(tests).wasSuccessful())
-]=])
-add_test(NAME keelc_ed25519_tests
-    COMMAND "${Python3_EXECUTABLE}" "${_keel_l3_native_runner}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_ed25519.py"
-            "$<TARGET_FILE:keel_l3_ed25519_probe>")
-endif()
+keel_add_migrated_l3_test(ed25519)
+set_tests_properties(keelc_ed25519_tests PROPERTIES
+    ENVIRONMENT "KEELC=${_keel_public_exe};KEEL_BACKEND_RSP=${_keel_backend_rsp}")
 
 if(WIN32 AND KEEL_OBSD_EXECUTABLE)
     add_test(NAME keelc_obsd_help COMMAND "${KEEL_OBSD_EXECUTABLE}" --help)

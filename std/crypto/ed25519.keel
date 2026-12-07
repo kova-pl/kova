@@ -36,7 +36,7 @@ fn sha512_constants() -> [80]u64 {
     ]
 }
 
-struct Sha512 {
+struct Ed25519Sha512 {
     state: [8]u64,
     bits_high: u64,
     bits_low: u64,
@@ -48,9 +48,9 @@ fn sha512_rotr(word: u64, bits: u64) -> u64 {
     return (word >> bits) | (word << (64 - bits))
 }
 
-impl Sha512 {
-    fn new() -> Sha512 {
-        return Sha512 {
+impl Ed25519Sha512 {
+    fn new() -> Ed25519Sha512 {
+        return Ed25519Sha512 {
             state: [
                 0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1,
                 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179,
@@ -176,7 +176,7 @@ impl Sha512 {
 
 // Canonical radix-2^16 field elements modulo 2^255 - 19.
 // The top limb has 15 bits and the folded products fit in 42 bits per limb.
-type Field = [16]u64
+type Ed25519Field = [16]u64
 
 const FIELD_PRIME: [16]u64 = comptime [
     0xffed, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0xffff,
@@ -185,8 +185,8 @@ const FIELD_PRIME: [16]u64 = comptime [
 const FIELD_ZERO: [16]u64 = comptime [0; 16]
 const FIELD_ONE: [16]u64 = comptime [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
 
-fn field_subtract_prime(value: Field) -> (Field, u64) {
-    let mut result: Field = [0; 16]
+fn field_subtract_prime(value: Ed25519Field) -> (Ed25519Field, u64) {
+    let mut result: Ed25519Field = [0; 16]
     let mut borrow: u64 = 0
     for i in 0..16 {
         let word = value[i].wrapping_sub(FIELD_PRIME[i]).wrapping_sub(borrow)
@@ -196,13 +196,13 @@ fn field_subtract_prime(value: Field) -> (Field, u64) {
     return (result, borrow)
 }
 
-fn field_select(a: Field, b: Field, mask: u64) -> Field {
-    let mut result: Field = [0; 16]
+fn field_select(a: Ed25519Field, b: Ed25519Field, mask: u64) -> Ed25519Field {
+    let mut result: Ed25519Field = [0; 16]
     for i in 0..16 { result[i] = a[i] ^ ((a[i] ^ b[i]) & mask) }
     return result
 }
 
-fn field_reduce(input: Field) -> Field {
+fn field_reduce(input: Ed25519Field) -> Ed25519Field {
     let mut limbs = input
     // Only limb zero can exceed its radix after a pass. A carry from bit
     // 255 during the second pass leaves the upper limbs zero.
@@ -219,19 +219,19 @@ fn field_reduce(input: Field) -> Field {
     return field_select(difference, limbs, zero.wrapping_sub(borrow))
 }
 
-fn field_add(a: Field, b: Field) -> Field {
-    let mut limbs: Field = [0; 16]
+fn field_add(a: Ed25519Field, b: Ed25519Field) -> Ed25519Field {
+    let mut limbs: Ed25519Field = [0; 16]
     for i in 0..16 { limbs[i] = a[i].wrapping_add(b[i]) }
     return field_reduce(limbs)
 }
 
-fn field_sub(a: Field, b: Field) -> Field {
-    let mut limbs: Field = [0; 16]
+fn field_sub(a: Ed25519Field, b: Ed25519Field) -> Ed25519Field {
+    let mut limbs: Ed25519Field = [0; 16]
     for i in 0..16 { limbs[i] = a[i].wrapping_add(FIELD_PRIME[i] << 1).wrapping_sub(b[i]) }
     return field_reduce(limbs)
 }
 
-fn field_mul(a: Field, b: Field) -> Field {
+fn field_mul(a: Ed25519Field, b: Ed25519Field) -> Ed25519Field {
     let mut product: [32]u64 = [0; 32]
     for i in 0..16 {
         for j in 0..16 {
@@ -239,19 +239,19 @@ fn field_mul(a: Field, b: Field) -> Field {
         }
     }
     // 2^256 = 38 mod p.
-    let mut limbs: Field = [0; 16]
+    let mut limbs: Ed25519Field = [0; 16]
     for i in 0..16 { limbs[i] = product[i].wrapping_add(product[i + 16].wrapping_mul(38)) }
     return field_reduce(limbs)
 }
 
-fn field_equal(a: Field, b: Field) -> bool {
+fn field_equal(a: Ed25519Field, b: Ed25519Field) -> bool {
     let mut difference: u64 = 0
     for i in 0..16 { difference |= a[i] ^ b[i] }
     return difference == 0
 }
 
 // Both exponents have all bits set above the supplied low byte.
-fn field_pow(base: Field, bits: i64, low_byte: u64) -> Field {
+fn field_pow(base: Ed25519Field, bits: i64, low_byte: u64) -> Ed25519Field {
     let mut value = FIELD_ONE
     let mut i = bits
     while i > 0 {
@@ -264,7 +264,7 @@ fn field_pow(base: Field, bits: i64, low_byte: u64) -> Field {
     return value
 }
 
-type Scalar = [8]u32
+type Ed25519Scalar = [8]u32
 
 const SCALAR_ORDER: [8]u32 = comptime [
     0x5cf5d3ed, 0x5812631a, 0xa2f79cd6, 0x14def9de, 0, 0, 0, 0x10000000,
@@ -275,14 +275,14 @@ fn load_le32(bytes: [64]u8, offset: i64) -> u32 {
         (builtin.to[u32](bytes[offset + 2]) << 16) | (builtin.to[u32](bytes[offset + 3]) << 24)
 }
 
-fn scalar_load(bytes: [64]u8, offset: i64) -> Scalar {
-    let mut scalar: Scalar = [0; 8]
+fn scalar_load(bytes: [64]u8, offset: i64) -> Ed25519Scalar {
+    let mut scalar: Ed25519Scalar = [0; 8]
     for i in 0..8 { scalar[i] = load_le32(bytes, offset + 4 * i) }
     return scalar
 }
 
-fn scalar_subtract_order(value: Scalar) -> (Scalar, u32) {
-    let mut difference: Scalar = [0; 8]
+fn scalar_subtract_order(value: Ed25519Scalar) -> (Ed25519Scalar, u32) {
+    let mut difference: Ed25519Scalar = [0; 8]
     let mut borrow: u64 = 0
     for i in 0..8 {
         let word = builtin.to[u64](value[i]).wrapping_sub(builtin.to[u64](SCALAR_ORDER[i])).wrapping_sub(borrow)
@@ -293,8 +293,8 @@ fn scalar_subtract_order(value: Scalar) -> (Scalar, u32) {
 }
 
 // Fixed-schedule binary long division. Each intermediate remainder is below 2L.
-fn scalar_reduce(wide: [16]u32) -> Scalar {
-    let mut value: Scalar = [0; 8]
+fn scalar_reduce(wide: [16]u32) -> Ed25519Scalar {
+    let mut value: Ed25519Scalar = [0; 8]
     let mut i = 512
     while i > 0 {
         i -= 1
@@ -312,7 +312,7 @@ fn scalar_reduce(wide: [16]u32) -> Scalar {
     return value
 }
 
-fn scalar_from_digest(digest: [64]u8) -> Scalar {
+fn scalar_from_digest(digest: [64]u8) -> Ed25519Scalar {
     let mut wide: [16]u32 = [0; 16]
     for i in 0..16 { wide[i] = load_le32(digest, 4 * i) }
     let scalar = scalar_reduce(wide)
@@ -320,7 +320,7 @@ fn scalar_from_digest(digest: [64]u8) -> Scalar {
     return scalar
 }
 
-fn scalar_muladd(a: Scalar, b: Scalar, addend: Scalar) -> Scalar {
+fn scalar_muladd(a: Ed25519Scalar, b: Ed25519Scalar, addend: Ed25519Scalar) -> Ed25519Scalar {
     let mut wide: [16]u32 = [0; 16]
     for i in 0..8 { wide[i] = addend[i] }
     for i in 0..8 {
@@ -339,11 +339,11 @@ fn scalar_muladd(a: Scalar, b: Scalar, addend: Scalar) -> Scalar {
 }
 
 // Extended Edwards coordinates satisfy x = X/Z, y = Y/Z and XY = ZT.
-struct Point {
-    x: Field,
-    y: Field,
-    z: Field,
-    t: Field,
+struct Ed25519Point {
+    x: Ed25519Field,
+    y: Ed25519Field,
+    z: Ed25519Field,
+    t: Ed25519Field,
 }
 
 const CURVE_D: [16]u64 = comptime [
@@ -359,8 +359,8 @@ const SQRT_MINUS_ONE: [16]u64 = comptime [
     0xd7a7, 0x3dfb, 0x0099, 0x2b4d, 0xdf0b, 0x4fc1, 0x2480, 0x2b83,
 ]
 
-fn base_point() -> Point {
-    return Point {
+fn base_point() -> Ed25519Point {
+    return Ed25519Point {
         x: [
             0xd51a, 0x8f25, 0x2d60, 0xc956, 0xa7b2, 0x9525, 0xc760, 0x692c,
             0xdc5c, 0xfdd6, 0xe231, 0xc0a4, 0x53fe, 0xcd6e, 0x36d3, 0x2169,
@@ -378,7 +378,7 @@ fn base_point() -> Point {
 }
 
 // Complete addition formula from RFC 8032 §5.1.4, including doubling.
-fn point_add(p: Point, q: Point) -> Point {
+fn point_add(p: Ed25519Point, q: Ed25519Point) -> Ed25519Point {
     let a = field_mul(field_sub(p.y, p.x), field_sub(q.y, q.x))
     let b = field_mul(field_add(p.y, p.x), field_add(q.y, q.x))
     let c = field_mul(field_mul(p.t, q.t), CURVE_2D)
@@ -388,11 +388,11 @@ fn point_add(p: Point, q: Point) -> Point {
     let f = field_sub(d, c)
     let g = field_add(d, c)
     let h = field_add(b, a)
-    return Point { x: field_mul(e, f), y: field_mul(g, h), z: field_mul(f, g), t: field_mul(e, h) }
+    return Ed25519Point { x: field_mul(e, f), y: field_mul(g, h), z: field_mul(f, g), t: field_mul(e, h) }
 }
 
-fn point_multiply(p: Point, scalar: Scalar) -> Point {
-    let mut result = Point { x: FIELD_ZERO, y: FIELD_ONE, z: FIELD_ONE, t: FIELD_ZERO }
+fn point_multiply(p: Ed25519Point, scalar: Ed25519Scalar) -> Ed25519Point {
+    let mut result = Ed25519Point { x: FIELD_ZERO, y: FIELD_ONE, z: FIELD_ONE, t: FIELD_ZERO }
     // Compute both candidates for each bit. Scalar bits only affect masks.
     let mut i = 256
     while i > 0 {
@@ -402,7 +402,7 @@ fn point_multiply(p: Point, scalar: Scalar) -> Point {
         let mask = zero.wrapping_sub(builtin.to[u64](bit))
         let doubled = point_add(result, result)
         let added = point_add(doubled, p)
-        result = Point {
+        result = Ed25519Point {
             x: field_select(doubled.x, added.x, mask),
             y: field_select(doubled.y, added.y, mask),
             z: field_select(doubled.z, added.z, mask),
@@ -412,7 +412,7 @@ fn point_multiply(p: Point, scalar: Scalar) -> Point {
     return result
 }
 
-fn point_encode(p: Point) -> [32]u8 {
+fn point_encode(p: Ed25519Point) -> [32]u8 {
     let inverse = field_pow(p.z, 255, 0xeb) // p - 2
     let x = field_mul(p.x, inverse)
     let y = field_mul(p.y, inverse)
@@ -426,9 +426,9 @@ fn point_encode(p: Point) -> [32]u8 {
 }
 
 // Decoding and subgroup checks operate on public data.
-fn point_decode(bytes: [32]u8) -> Option[Point] {
+fn point_decode(bytes: [32]u8) -> Option[Ed25519Point] {
     let sign = builtin.to[u64](bytes[31] >> 7)
-    let mut y: Field = [0; 16]
+    let mut y: Ed25519Field = [0; 16]
     for i in 0..16 { y[i] = builtin.to[u64](bytes[2 * i]) | (builtin.to[u64](bytes[2 * i + 1]) << 8) }
     y[15] &= 0x7fff
     let (_, borrow) = field_subtract_prime(y)
@@ -447,19 +447,19 @@ fn point_decode(bytes: [32]u8) -> Option[Point] {
         if field_equal(x, FIELD_ZERO) { return None }
         x = field_sub(FIELD_ZERO, x)
     }
-    return Some(Point { x: x, y: y, z: FIELD_ONE, t: field_mul(x, y) })
+    return Some(Ed25519Point { x: x, y: y, z: FIELD_ONE, t: field_mul(x, y) })
 }
 
-fn point_is_identity(p: Point) -> bool {
+fn point_is_identity(p: Ed25519Point) -> bool {
     return field_equal(p.x, FIELD_ZERO) && field_equal(p.y, p.z)
 }
 
-fn point_is_prime_order(p: Point) -> bool {
+fn point_is_prime_order(p: Ed25519Point) -> bool {
     return !point_is_identity(p) && point_is_identity(point_multiply(p, SCALAR_ORDER))
 }
 
 fn expand_seed(seed: ByteBuffer) -> [64]u8 {
-    let mut hash = Sha512.new()
+    let mut hash = Ed25519Sha512.new()
     hash.update(seed)
     let mut expanded = hash.finish()
     expanded[0] &= 248
@@ -467,8 +467,8 @@ fn expand_seed(seed: ByteBuffer) -> [64]u8 {
     return expanded
 }
 
-fn hash_challenge(r: [32]u8, key: [32]u8, first: ByteBuffer, second: Option[ByteBuffer]) -> Scalar {
-    let mut hash = Sha512.new()
+fn hash_challenge(r: [32]u8, key: [32]u8, first: ByteBuffer, second: Option[ByteBuffer]) -> Ed25519Scalar {
+    let mut hash = Ed25519Sha512.new()
     hash.prefix(r, Some(key))
     hash.update(first)
     if let Some(tail) = second { hash.update(tail) }
@@ -506,7 +506,7 @@ pub fn sign(seed: ByteBuffer, message: ByteBuffer) -> Result[ByteBuffer, CryptoE
     let mut prefix: [32]u8 = [0; 32]
     for i in 0..32 { prefix[i] = expanded[32 + i] }
     expanded = [0; 64]
-    let mut hash = Sha512.new()
+    let mut hash = Ed25519Sha512.new()
     hash.prefix(prefix, None)
     prefix = [0; 32]
     hash.update(message)
