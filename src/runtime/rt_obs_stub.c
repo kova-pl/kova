@@ -104,41 +104,15 @@ _Static_assert(sizeof(keel_obs_read_state_t) == sizeof(uint32_t), "read window s
 _Static_assert(offsetof(keel_obs_read_page_t, count) + sizeof(uint32_t) ==
                KEEL_OBS_READ_PAGE_WIRE_PREFIX, "read window wire prefix layout");
 
-typedef struct {
-    _Alignas(64) _Atomic uint32_t reading_plan;
-    _Atomic uint32_t exhausted;
-    /* One publication for the drop count (upper half) and head (lower half).
-     * Both counters are bounded by the uint32_t attempt budget per lease. */
-    _Atomic uint64_t published;
-    _Atomic uint32_t tail;
-    uint32_t attempts;
-    uint32_t page_units;
-} obs_worker_t;
-
-typedef struct {
-    uint8_t key[16];
-    uint64_t expires;
-} obs_key_t;
-
+/* Kova owns the state prefix. The PAL uses the ABI config, ring allocation
+ * fields and the platform-specific transport state at the end. */
 struct keel_obs_stub {
     keel_obs_config_t config;
-    uint64_t next_snapshot;
-    _Atomic uint32_t active_site;
-    _Atomic uint64_t disabled_gen;
-    uint64_t expires;
-    uint64_t next_admit;
-    uint64_t cooldown_until;
-    uint64_t probe_until;
-    keel_obs_breaker_state_t state;
-    uint32_t used_keys;
-    uint32_t count;
-    uint32_t projection;
-    keel_obs_pred_insn_t plan[KEEL_OBS_PRED_MAX];
-    obs_key_t keys[KEEL_OBS_MAX_LEASE_KEYS];
+    uint8_t runtime_state[25336 - sizeof(keel_obs_config_t)];
     size_t ring_bytes;
     uint32_t rings_live;
     keel_obs_event_rec_t *rings;
-    obs_worker_t *workers;
+    uintptr_t workers;
 #if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
     struct obs_windows_transport *windows_transport;
 #endif
@@ -149,47 +123,12 @@ struct keel_obs_stub {
 #endif
 };
 
-/* Kova borrows these native layouts. In particular, worker gates are
- * 32-bit lock-free cells and each worker remains on its own cache line. */
-#define OBS_OFFSET(type, member, bytes) _Static_assert(offsetof(type, member) == bytes, #member)
-OBS_OFFSET(keel_obs_config_t, worker_count, 72);
-OBS_OFFSET(keel_obs_config_t, ring_capacity, 76);
-OBS_OFFSET(keel_obs_config_t, attempts_per_worker, 80);
-OBS_OFFSET(keel_obs_config_t, page_units_per_worker, 84);
-OBS_OFFSET(keel_obs_config_t, probe_units, 88);
-OBS_OFFSET(keel_obs_config_t, soft_pressure, 92);
-OBS_OFFSET(keel_obs_config_t, hard_pressure, 96);
-OBS_OFFSET(keel_obs_config_t, max_ttl_ns, 104);
-OBS_OFFSET(keel_obs_config_t, budget_window_ns, 112);
-OBS_OFFSET(keel_obs_config_t, cooldown_ns, 120);
-OBS_OFFSET(keel_obs_config_t, probe_window_ns, 128);
-OBS_OFFSET(keel_obs_config_t, snapshot, 160);
-OBS_OFFSET(keel_obs_stub_t, next_snapshot, 176);
-OBS_OFFSET(keel_obs_stub_t, active_site, 184);
-OBS_OFFSET(keel_obs_stub_t, disabled_gen, 192);
-OBS_OFFSET(keel_obs_stub_t, expires, 200);
-OBS_OFFSET(keel_obs_stub_t, next_admit, 208);
-OBS_OFFSET(keel_obs_stub_t, cooldown_until, 216);
-OBS_OFFSET(keel_obs_stub_t, probe_until, 224);
-OBS_OFFSET(keel_obs_stub_t, state, 232);
-OBS_OFFSET(keel_obs_stub_t, used_keys, 236);
-OBS_OFFSET(keel_obs_stub_t, count, 240);
-OBS_OFFSET(keel_obs_stub_t, projection, 244);
-OBS_OFFSET(keel_obs_stub_t, plan, 248);
-OBS_OFFSET(keel_obs_stub_t, keys, 760);
-OBS_OFFSET(keel_obs_stub_t, rings_live, 25344);
-OBS_OFFSET(keel_obs_stub_t, rings, 25352);
-OBS_OFFSET(keel_obs_stub_t, workers, 25360);
-OBS_OFFSET(obs_worker_t, exhausted, 4);
-OBS_OFFSET(obs_worker_t, published, 8);
-OBS_OFFSET(obs_worker_t, tail, 16);
-OBS_OFFSET(obs_worker_t, attempts, 20);
-OBS_OFFSET(obs_worker_t, page_units, 24);
-OBS_OFFSET(keel_obs_snapshot_req_t, generation, 80);
-_Static_assert(sizeof(keel_obs_payload_t) == 1568, "native payload layout");
-_Static_assert(sizeof(obs_worker_t) == 64, "worker stride");
-_Static_assert(sizeof(obs_key_t) == 24, "ledger key stride");
-#undef OBS_OFFSET
+_Static_assert(sizeof(keel_obs_config_t) == 176 && offsetof(keel_obs_config_t, snapshot) == 160,
+               "native config layout");
+_Static_assert(offsetof(keel_obs_stub_t, rings) == 25352 && offsetof(keel_obs_stub_t, workers) == 25360,
+               "native allocation layout");
+_Static_assert(offsetof(keel_obs_snapshot_req_t, generation) == 80 && sizeof(keel_obs_payload_t) == 1568,
+               "native payload layout");
 
 #if !defined(_WIN32)
 static uint64_t obs_monotonic_now(void) {
@@ -226,68 +165,24 @@ static uint64_t deadline(uint64_t now, uint64_t duration) {
     return duration > UINT64_MAX - now ? UINT64_MAX : now + duration;
 }
 
-keel_obs_stub_t *keel_obs_init(const keel_obs_config_t *config) {
-    if (!config)
-        return NULL;
-    const uint32_t cap = config->ring_capacity;
-    const uint32_t workers = config->worker_count;
-    size_t pool = config->pool_bytes ? config->pool_bytes : KEEL_OBS_MAX_POOL_BYTES;
-    const keel_obs_auth_t zero_auth = {0};
-    if (!workers || !cap || (cap & (cap - 1)) || !config->attempts_per_worker ||
-        !config->page_units_per_worker || config->probe_units < 2 ||
-        config->probe_units / 2 > config->attempts_per_worker ||
-        config->probe_units - config->probe_units / 2 > config->page_units_per_worker ||
-        !config->soft_pressure || config->hard_pressure <= config->soft_pressure ||
-        !config->budget_window_ns || !config->cooldown_ns || !config->probe_window_ns ||
-        config->max_ttl_ns < config->probe_window_ns ||
-        memcmp(config->auth.token, zero_auth.token, KEEL_OBS_TOKEN_BYTES) == 0 ||
-        memcmp(config->auth.build_id, zero_auth.build_id, KEEL_OBS_BUILD_ID_BYTES) == 0 ||
-        pool > KEEL_OBS_MAX_POOL_BYTES || pool < sizeof(keel_obs_stub_t))
-        return NULL;
-    const size_t overhead = sizeof(keel_obs_stub_t) + _Alignof(obs_worker_t) - 1;
-    if (pool < overhead || cap > pool / sizeof(keel_obs_event_rec_t))
-        return NULL;
-    const size_t slice = sizeof(obs_worker_t) + cap * sizeof(keel_obs_event_rec_t);
-    if (workers > (pool - overhead) / slice)
-        return NULL;
-    const size_t ring_bytes =
-        ((size_t)workers * cap * sizeof(keel_obs_event_rec_t) + 4095) & ~(size_t)4095;
-    /* Worker publication flags must remain valid between leases. */
-    keel_obs_stub_t *stub = calloc(1, overhead + workers * sizeof(obs_worker_t));
-    if (!stub)
-        return NULL;
-
-    stub->config = *config;
-    stub->ring_bytes = ring_bytes;
-#if !defined(_WIN32)
-    /* Reserve the ring budget once without touching pages. Admission only
-     * faults in already-reserved pages and reclaim releases them with madvise. */
-    stub->rings = mmap(NULL, stub->ring_bytes, PROT_READ | PROT_WRITE,
-                       MAP_PRIVATE | OBS_MAP_ANON, -1, 0);
-    if (stub->rings == MAP_FAILED) {
-        free(stub);
-        return NULL;
-    }
-    stub->listener = -1;
-    stub->peer_uid = config->peer_uid_configured ? (uid_t)config->peer_uid : geteuid();
-#endif
-    const uintptr_t mask = _Alignof(obs_worker_t) - 1;
-    const size_t padding = (-(uintptr_t)(stub + 1)) & mask;
-    stub->workers = (void *)((unsigned char *)(stub + 1) + padding);
-    atomic_init(&stub->active_site, 0);
-    atomic_init(&stub->disabled_gen, 0);
-    for (uint32_t i = 0; i < workers; ++i) {
-        obs_worker_t *w = &stub->workers[i];
-        atomic_init(&w->reading_plan, false);
-        atomic_init(&w->exhausted, false);
-        atomic_init(&w->published, 0);
-        atomic_init(&w->tail, 0);
-    }
-    return stub;
+size_t keel_obs_pal_size(void) {
+    return sizeof(keel_obs_stub_t);
 }
 
-void keel_obs_destroy(keel_obs_stub_t *stub) {
-    if (!stub) return;
+bool keel_obs_pal_initialize(keel_obs_stub_t *stub) {
+#if !defined(_WIN32)
+    stub->rings = mmap(NULL, stub->ring_bytes, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | OBS_MAP_ANON, -1, 0);
+    if (stub->rings == MAP_FAILED) return false;
+    stub->listener = -1;
+    stub->peer_uid = stub->config.peer_uid_configured ? (uid_t)stub->config.peer_uid : geteuid();
+#else
+    (void)stub;
+#endif
+    return true;
+}
+
+void keel_obs_pal_destroy(keel_obs_stub_t *stub) {
 #if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
     keel_obs_windows_stop(stub);
 #endif
@@ -296,11 +191,10 @@ void keel_obs_destroy(keel_obs_stub_t *stub) {
         close(stub->listener);
         unlink(stub->socket_path);
     }
-    if (stub->rings) munmap(stub->rings, stub->ring_bytes);
+    munmap(stub->rings, stub->ring_bytes);
 #else
     free(stub->rings);
 #endif
-    free(stub);
 }
 
 const keel_obs_tier0_site_t *keel_obs_pal_sites(void) {
@@ -327,12 +221,6 @@ void keel_obs_pal_reclaim(keel_obs_stub_t *stub) {
     free(stub->rings);
     stub->rings = NULL;
 #endif
-}
-
-keel_obs_status_t keel_obs_pal_snapshot(keel_obs_stub_t *stub, uint16_t opcode, uint64_t id,
-                                     uint32_t generation, uint8_t *body, uint32_t *len) {
-    return stub->config.snapshot(stub->config.snapshot_ctx, opcode, id, generation,
-                                 stub->config.auth.build_id, body, len);
 }
 
 uint32_t keel_obs_request_admission(keel_obs_stub_t *stub, uint16_t opcode,

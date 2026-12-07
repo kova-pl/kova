@@ -2,7 +2,8 @@
 package rt.obs.native_ledger
 
 import rt.atomic.{atomic_load_u64, atomic_store_u64}
-import rt.obs.native_event_ring.{EXPIRES, PLAN_COUNT, PROJECTION, PLAN, READ_DONE,
+import rt.obs.native_event_ring.{EXPIRES, PLAN_COUNT, PROJECTION, PLAN, WORKERS, WORKER_BYTES,
+    WORKER_COUNT, RING_CAPACITY, READ_DONE,
     native_copy, native_now, active_site, publish_site, worker_count, worker_address, workers_quiescent,
     worker_exhausted, worker_page_units, set_worker_page_units, reset_worker, ring_drops, read_native_ring}
 import rt.obs.pred_vm.{verify_native_plan}
@@ -27,7 +28,10 @@ const PROBE_UNTIL: i64 = 224
 const BREAKER: i64 = 232
 const USED_KEYS: i64 = 236
 const KEYS: i64 = 760
+const RING_BYTES: i64 = 25336
 const RINGS_LIVE: i64 = 25344
+const CONFIG_BYTES: usize = 176
+const POOL_LIMIT: u64 = 8 * 1024 * 1024
 
 pub const OBS_OK: u32 = 0
 const PARTIAL: u32 = 1
@@ -62,13 +66,85 @@ const WINDOW_PREFIX: u32 = 28
 extern "C" fn keel_obs_pal_sites() -> i64
 extern "C" fn keel_obs_pal_warm(stub: i64) -> bool
 extern "C" fn keel_obs_pal_reclaim(stub: i64) -> void
-extern "C" fn keel_obs_pal_snapshot(stub: i64, opcode: u16, id: u64, generation: u32,
-    body: i64, length: i64) -> u32
+extern "C" fn keel_obs_pal_size() -> usize
+extern "C" fn keel_obs_pal_initialize(stub: i64) -> bool
+extern "C" fn keel_obs_pal_destroy(stub: i64) -> void
+extern "C" fn calloc(count: usize, bytes: usize) -> *mut u8
+extern "C" fn free(memory: *mut u8) -> void
+
+@repr(.c)
+struct SnapshotBinding {
+    call: extern "C" fn(*mut void, u16, u64, u32, *const u8, *mut u8, *mut u32) -> u32,
+    context: *mut void,
+}
 
 fn read_u32(address: i64) -> u32 { return unsafe { ptr_load[u32](address, 0) } }
 fn read_u64(address: i64) -> u64 { return unsafe { ptr_load[u64](address, 0) } }
 fn write_u32(address: i64, value: u32) -> void { unsafe { ptr_store[u32](address, 0, value) } }
 fn write_u64(address: i64, value: u64) -> void { unsafe { ptr_store[u64](address, 0, value) } }
+
+fn any_auth_byte(address: i64) -> bool {
+    return (read_u64(address) | read_u64(address + 8) | read_u64(address + 16) | read_u64(address + 24)) != 0
+}
+
+pub fn native_init(config: i64) -> *mut u8 {
+    let null = unsafe { ptr.from_addr[*mut u8](0) }
+    if config == 0 { return null }
+    let capacity = read_u32(config + RING_CAPACITY)
+    let workers = read_u32(config + WORKER_COUNT)
+    let attempts = read_u32(config + ATTEMPTS_PER_WORKER)
+    let pages = read_u32(config + PAGES_PER_WORKER)
+    let probe = read_u32(config + PROBE_UNITS)
+    let soft = read_u32(config + SOFT_PRESSURE)
+    let configured_pool = read_u64(config + 64)
+    let pool = if configured_pool == 0 { POOL_LIMIT } else { configured_pool }
+    let state_bytes = builtin.to[u64](unsafe { keel_obs_pal_size() })
+    let overhead = state_bytes + 63
+    if workers == 0 || capacity == 0 || (capacity & (capacity - 1)) != 0 || attempts == 0 ||
+        pages == 0 || probe < 2 || probe / 2 > attempts || probe - probe / 2 > pages ||
+        soft == 0 || read_u32(config + HARD_PRESSURE) <= soft ||
+        read_u64(config + BUDGET_WINDOW) == 0 || read_u64(config + COOLDOWN) == 0 ||
+        read_u64(config + PROBE_WINDOW) == 0 || read_u64(config + MAX_TTL) < read_u64(config + PROBE_WINDOW) ||
+        !any_auth_byte(config) || !any_auth_byte(config + 32) || pool > POOL_LIMIT || pool < overhead {
+        return null
+    }
+    let worker_ring_bytes = builtin.to[u64](capacity) * 64
+    if builtin.to[u64](workers) > (pool - overhead) / (64 + worker_ring_bytes) { return null }
+
+    let ring_bytes = (builtin.to[u64](workers) * worker_ring_bytes + 4095) & (~(4095 as u64))
+    let memory = unsafe { calloc(1, builtin.lossy_to[usize](overhead + builtin.to[u64](workers) * builtin.lossy_to[u64](WORKER_BYTES))) }
+    let address = builtin.addr(memory)
+    if address == 0 { return null }
+    let stub = builtin.lossy_to[i64](address)
+    native_copy(stub, config, CONFIG_BYTES)
+    write_u64(stub + RING_BYTES, ring_bytes)
+    // All-zero atomic cells start unpublished. Keep each worker cache line aligned.
+    let worker_base = (builtin.to[u64](address) + overhead) & (~(63 as u64))
+    write_u64(stub + WORKERS, worker_base)
+    if !unsafe { keel_obs_pal_initialize(stub) } {
+        unsafe { free(memory) }
+        return null
+    }
+    return memory
+}
+
+pub fn native_destroy(memory: *mut u8) -> void {
+    let address = builtin.addr(memory)
+    if address != 0 {
+        unsafe {
+            keel_obs_pal_destroy(builtin.lossy_to[i64](address))
+            free(memory)
+        }
+    }
+}
+
+fn call_snapshot(stub: i64, opcode: u16, id: u64, generation: u32, body: i64, out: i64) -> u32 {
+    let binding = unsafe { ptr_load[SnapshotBinding](stub + SNAPSHOT_CALLBACK, 0) }
+    let callback = binding.call
+    return unsafe { callback(binding.context, opcode, id, generation,
+        ptr.from_addr[*const u8](builtin.lossy_to[usize](stub)),
+        ptr.from_addr[*mut u8](builtin.lossy_to[usize](body)), ptr.from_addr[*mut u32](builtin.lossy_to[usize](out))) }
+}
 
 pub fn native_deadline(now: u64, duration: u64) -> u64 {
     return if duration > MAX_U64 - now { MAX_U64 } else { now + duration }
@@ -273,7 +349,7 @@ fn snapshot(stub: i64, opcode: u16, body: i64, input: u32, out: i64) -> u32 {
         let worker = worker_address(stub, builtin.lossy_to[u32](i))
         set_worker_page_units(worker, worker_page_units(worker) - charge)
     }
-    let result = unsafe { keel_obs_pal_snapshot(stub, opcode, id, generation, body, out) }
+    let result = call_snapshot(stub, opcode, id, generation, body, out)
     if native_now(stub) < read_u64(stub + EXPIRES) { return result }
     write_u32(out, 0)
     publish_site(stub, 0)
@@ -303,7 +379,7 @@ pub fn native_request(stub: i64, opcode: u16, body: i64, out: i64) -> NativeResp
         let state = read_u32(stub + BREAKER)
         if read_u64(stub + SNAPSHOT_CALLBACK) != 0 && state == CLOSED && now >= read_u64(stub + NEXT_SNAPSHOT) {
             write_u64(stub + NEXT_SNAPSHOT, native_deadline(now, read_u64(stub + BUDGET_WINDOW)))
-            return status(unsafe { keel_obs_pal_snapshot(stub, opcode, 0, 0, body, out) })
+            return status(call_snapshot(stub, opcode, 0, 0, body, out))
         }
         write_u64(body, read_u64(stub + COOLDOWN_UNTIL))
         write_u64(body + 8, atomic_load_u64(builtin.lossy_to[usize](stub + DISABLED_GEN), .Relaxed))
