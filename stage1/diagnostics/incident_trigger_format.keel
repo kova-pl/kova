@@ -1,0 +1,909 @@
+//! Incident trigger sealing, export results, snapshots, and replay fixtures.
+package stage1.diagnostics.incident_trigger_model
+
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr, decode}
+import incident_trigger_types
+import incident_trigger_eval
+
+impl IncidentTriggerEngine {
+    pub fn begin_post_window(self, session_id: i64, session_epoch: i64) -> StepReceipt {
+        let intent_start = self.intents.len()
+        let idx = self.find_session_index(session_id)
+        if idx < 0 {
+            return StepReceipt {
+                outcome: StepOutcome.RejectedStaleSession,
+                session_id: session_id,
+                session_epoch: session_epoch,
+                state: SessionState.Expired,
+                export_state: ExportState.NotQueued,
+                degraded_mask: 0,
+                hit_count: 0,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+        let mut s = self.sessions.index_get(idx)
+        if s.session_epoch != session_epoch {
+            return StepReceipt {
+                outcome: StepOutcome.RejectedStaleSession,
+                session_id: session_id,
+                session_epoch: session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+        if s.state != SessionState.Triggered {
+            return StepReceipt {
+                outcome: StepOutcome.AlreadyTerminal,
+                session_id: s.session_id,
+                session_epoch: s.session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+        if s.is_fatal || s.post_deadline_ns <= s.trigger_time_ns {
+            let seal_reason = if s.is_fatal { "fatal_immediate_seal" } else { "zero_post_window" }
+            s = self.enter_sealing(s, s.trigger_time_ns, seal_reason)
+        } else {
+            s.state = SessionState.CollectingPost
+            self.emit_intent(
+                IntentKind.StartPostWindow,
+                s.session_id,
+                s.session_epoch,
+                s.fingerprint,
+                "collecting_post_window",
+                s.trigger_time_ns,
+                s.post_deadline_ns,
+            )
+        }
+        let mut sessions = self.sessions
+        sessions.index_set(idx, s)
+        return StepReceipt {
+            outcome: StepOutcome.Accepted,
+            session_id: s.session_id,
+            session_epoch: s.session_epoch,
+            state: s.state,
+            export_state: s.export_state,
+            degraded_mask: s.degraded_mask,
+            hit_count: s.hit_count,
+            intent_start_index: intent_start,
+            intent_count: self.intents.len() - intent_start,
+        }
+    }
+
+    pub fn on_post_event(
+        self,
+        session_id: i64,
+        session_epoch: i64,
+        sample: LocalEventSample,
+    ) -> StepReceipt {
+        let intent_start = self.intents.len()
+        if sample.timestamp_ns > self.clock.now_ns() {
+            let _ok = self.on_tick(sample.timestamp_ns)
+        }
+
+        let idx = self.find_session_index(session_id)
+        if idx < 0 {
+            let mut c = self.counters.index_get(0)
+            c.late_events_ignored += 1
+            let mut counters = self.counters
+            counters.index_set(0, c)
+            return StepReceipt {
+                outcome: StepOutcome.RejectedStaleSession,
+                session_id: session_id,
+                session_epoch: session_epoch,
+                state: SessionState.Expired,
+                export_state: ExportState.NotQueued,
+                degraded_mask: 0,
+                hit_count: 0,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+
+        let mut s = self.sessions.index_get(idx)
+        if s.session_epoch != session_epoch {
+            let mut c = self.counters.index_get(0)
+            c.late_events_ignored += 1
+            let mut counters = self.counters
+            counters.index_set(0, c)
+            return StepReceipt {
+                outcome: StepOutcome.RejectedStaleSession,
+                session_id: session_id,
+                session_epoch: session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+
+        if s.state != SessionState.CollectingPost {
+            let mut c = self.counters.index_get(0)
+            c.late_events_ignored += 1
+            let mut counters = self.counters
+            counters.index_set(0, c)
+            return StepReceipt {
+                outcome: StepOutcome.IgnoredLateEvent,
+                session_id: s.session_id,
+                session_epoch: s.session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+
+        if !self.meter.charge_eval(1) {
+            s.degraded_mask = add_flag(s.degraded_mask, DEGRADED_POST_WINDOW_TRUNCATED)
+            s = self.enter_sealing(s, self.clock.now_ns(), "post_work_quota_truncated")
+            let mut sessions = self.sessions
+            sessions.index_set(idx, s)
+            return StepReceipt {
+                outcome: StepOutcome.RejectedWorkQuota,
+                session_id: s.session_id,
+                session_epoch: s.session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: self.intents.len() - intent_start,
+            }
+        }
+
+        let mut c = self.counters.index_get(0)
+        if sample.timestamp_ns < s.last_event_ts_ns || sample.seq_last < sample.seq_first ||
+        (sample.seq_first <= s.highest_seq && sample.seq_first != 0) {
+            s.degraded_mask = add_flag(s.degraded_mask, DEGRADED_OUT_OF_ORDER_INPUT)
+            c.out_of_order_events += 1
+            self.emit_intent(
+                IntentKind.DegradeSession,
+                s.session_id,
+                s.session_epoch,
+                s.fingerprint,
+                "out_of_order_post_event",
+                s.degraded_mask,
+                sample.timestamp_ns,
+            )
+        } else {
+            s.last_event_ts_ns = sample.timestamp_ns
+        }
+        if sample.seq_last > s.highest_seq {
+            s.highest_seq = sample.seq_last
+        }
+
+        let base_bytes = if sample.base_bytes > 0 { sample.base_bytes } else { 0 }
+        let detail_bytes = if sample.detail_bytes > 0 { sample.detail_bytes } else { 0 }
+
+        // Storm degradation order (Doc 04 §3):
+        // Step 1: Drop detail_bytes above detail_drop_threshold_bytes while retaining base summary.
+        // Step 2: Truncate post-window early when base_bytes or held_refs hit session/global hard caps.
+        let ref_Blocked = s.held_refs + 1 > self.policy.max_held_refs_per_session ||
+        c.held_refs_total + 1 > self.policy.max_held_refs_total
+        let base_Blocked = s.captured_bytes + base_bytes > self.policy.max_captured_bytes_per_session ||
+        c.captured_bytes_total + base_bytes > self.policy.max_captured_bytes_total
+
+        if ref_Blocked || base_Blocked {
+            s.degraded_mask = add_flag(s.degraded_mask, DEGRADED_POST_WINDOW_TRUNCATED)
+            if ref_Blocked {
+                s.degraded_mask = add_flag(s.degraded_mask, DEGRADED_REF_QUOTA_EXHAUSTED)
+            }
+            if base_Blocked {
+                s.degraded_mask = add_flag(s.degraded_mask, DEGRADED_BYTE_BUDGET_EXHAUSTED)
+            }
+            let mut counters = self.counters
+            counters.index_set(0, c)
+            self.emit_intent(
+                IntentKind.DegradeSession,
+                s.session_id,
+                s.session_epoch,
+                s.fingerprint,
+                "post_window_truncated_by_quota",
+                s.degraded_mask,
+                s.captured_bytes,
+            )
+            s = self.enter_sealing(s, self.clock.now_ns(), "post_quota_exhausted")
+            let mut sessions = self.sessions
+            sessions.index_set(idx, s)
+            return StepReceipt {
+                outcome: if base_Blocked { StepOutcome.RejectedByteQuota } else { StepOutcome.RejectedSessionQuota },
+                session_id: s.session_id,
+                session_epoch: s.session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: self.intents.len() - intent_start,
+            }
+        }
+
+        let can_keep_detail = detail_bytes == 0 || (
+            s.captured_bytes + base_bytes + detail_bytes <= self.policy.detail_drop_threshold_bytes &&
+            s.captured_bytes + base_bytes + detail_bytes <= self.policy.max_captured_bytes_per_session &&
+            c.captured_bytes_total + base_bytes + detail_bytes <= self.policy.max_captured_bytes_total
+        )
+        let kept_detail = if can_keep_detail { detail_bytes } else { 0 }
+        if !can_keep_detail && detail_bytes > 0 {
+            s.dropped_detail_bytes += detail_bytes
+            s.degraded_mask = add_flag(s.degraded_mask, DEGRADED_DETAIL_PAYLOAD_DROPPED)
+            self.emit_intent(
+                IntentKind.DegradeSession,
+                s.session_id,
+                s.session_epoch,
+                s.fingerprint,
+                "detail_payload_dropped",
+                s.degraded_mask,
+                detail_bytes,
+            )
+        }
+
+        let accepted_bytes = base_bytes + kept_detail
+        s.post_event_count += 1
+        s.held_refs += 1
+        s.captured_bytes += accepted_bytes
+        if sample.timestamp_ns > s.actual_post_end_ns {
+            s.actual_post_end_ns = sample.timestamp_ns
+        }
+        c.held_refs_total += 1
+        c.captured_bytes_total += accepted_bytes
+        let mut counters = self.counters
+        counters.index_set(0, c)
+
+        self.emit_intent(
+            IntentKind.AppendPostEvidence,
+            s.session_id,
+            s.session_epoch,
+            s.fingerprint,
+            if can_keep_detail { "post_full" } else { "post_summary_only" },
+            accepted_bytes,
+            sample.evidence_ref as i64,
+        )
+
+        let mut sessions = self.sessions
+        sessions.index_set(idx, s)
+        return StepReceipt {
+            outcome: StepOutcome.Accepted,
+            session_id: s.session_id,
+            session_epoch: s.session_epoch,
+            state: s.state,
+            export_state: s.export_state,
+            degraded_mask: s.degraded_mask,
+            hit_count: s.hit_count,
+            intent_start_index: intent_start,
+            intent_count: self.intents.len() - intent_start,
+        }
+    }
+
+    pub fn complete_seal(self, session_id: i64, session_epoch: i64) -> StepReceipt {
+        let intent_start = self.intents.len()
+        let idx = self.find_session_index(session_id)
+        if idx < 0 {
+            return StepReceipt {
+                outcome: StepOutcome.RejectedStaleSession,
+                session_id: session_id,
+                session_epoch: session_epoch,
+                state: SessionState.Expired,
+                export_state: ExportState.NotQueued,
+                degraded_mask: 0,
+                hit_count: 0,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+        let mut s = self.sessions.index_get(idx)
+        if s.session_epoch != session_epoch {
+            return StepReceipt {
+                outcome: StepOutcome.RejectedStaleSession,
+                session_id: session_id,
+                session_epoch: session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+
+        // Idempotent when already Ready or Degraded; loses cleanly if Cancelled/Expired won race.
+        if s.state == SessionState.Ready || s.state == SessionState.Degraded {
+            return StepReceipt {
+                outcome: StepOutcome.AlreadyTerminal,
+                session_id: s.session_id,
+                session_epoch: s.session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+        if s.state == SessionState.Cancelled || s.state == SessionState.Expired || s.state == SessionState.Armed {
+            return StepReceipt {
+                outcome: StepOutcome.AlreadyTerminal,
+                session_id: s.session_id,
+                session_epoch: s.session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+
+        if s.state == SessionState.CollectingPost {
+            if self.clock.now_ns() < s.post_deadline_ns {
+                s.degraded_mask = add_flag(s.degraded_mask, DEGRADED_POST_WINDOW_TRUNCATED)
+            }
+            s = self.enter_sealing(s, self.clock.now_ns(), "explicit_early_seal")
+        }
+
+        // Critical invariant: zero captured events may NEVER masquerade as complete `Ready` capture!
+        if s.pre_event_count + s.post_event_count == 0 {
+            s.degraded_mask = add_flag(s.degraded_mask, DEGRADED_NO_EVENTS_AVAILABLE)
+            self.emit_intent(
+                IntentKind.DegradeSession,
+                s.session_id,
+                s.session_epoch,
+                s.fingerprint,
+                "no_events_available",
+                s.degraded_mask,
+                0,
+            )
+        }
+
+        s.state = if s.degraded_mask == DEGRADED_NONE {
+            SessionState.Ready
+        } else {
+            SessionState.Degraded
+        }
+        s.export_state = ExportState.Queued
+        s.export_attempts = 1
+
+        // Free active session concurrency slot while keeping held_refs pinned until export finishes/fails.
+        let mut c = self.counters.index_get(0)
+        if c.active_sessions > 0 {
+            c.active_sessions -= 1
+        }
+        let mut counters = self.counters
+        counters.index_set(0, c)
+
+        self.emit_intent(
+            IntentKind.FinalizeSeal,
+            s.session_id,
+            s.session_epoch,
+            s.fingerprint,
+            session_state_name(s.state),
+            s.degraded_mask,
+            s.pre_event_count + s.post_event_count,
+        )
+        self.emit_intent(
+            IntentKind.QueueExport,
+            s.session_id,
+            s.session_epoch,
+            s.fingerprint,
+            "export_queued",
+            s.export_attempts,
+            s.captured_bytes,
+        )
+
+        let mut sessions = self.sessions
+        sessions.index_set(idx, s)
+        return StepReceipt {
+            outcome: StepOutcome.Accepted,
+            session_id: s.session_id,
+            session_epoch: s.session_epoch,
+            state: s.state,
+            export_state: s.export_state,
+            degraded_mask: s.degraded_mask,
+            hit_count: s.hit_count,
+            intent_start_index: intent_start,
+            intent_count: self.intents.len() - intent_start,
+        }
+    }
+
+    pub fn cancel_session(self, session_id: i64, session_epoch: i64) -> StepReceipt {
+        let intent_start = self.intents.len()
+        let idx = self.find_session_index(session_id)
+        if idx < 0 {
+            return StepReceipt {
+                outcome: StepOutcome.RejectedStaleSession,
+                session_id: session_id,
+                session_epoch: session_epoch,
+                state: SessionState.Cancelled,
+                export_state: ExportState.NotQueued,
+                degraded_mask: 0,
+                hit_count: 0,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+        let mut s = self.sessions.index_get(idx)
+        if s.session_epoch != session_epoch {
+            return StepReceipt {
+                outcome: StepOutcome.RejectedStaleSession,
+                session_id: session_id,
+                session_epoch: session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+
+        // Idempotent if already terminal; sealed sessions (`Ready` / `Degraded`) are never overwritten by late cancel.
+        if session_is_terminal(s.state) {
+            return StepReceipt {
+                outcome: StepOutcome.AlreadyTerminal,
+                session_id: s.session_id,
+                session_epoch: s.session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+
+        s.state = SessionState.Cancelled
+        s.export_state = ExportState.NotQueued
+        s = self.release_session_held_resources(s, true)
+        self.emit_intent(
+            IntentKind.FinalizeSeal,
+            s.session_id,
+            s.session_epoch,
+            s.fingerprint,
+            "cancelled",
+            s.degraded_mask,
+            0,
+        )
+        let mut sessions = self.sessions
+        sessions.index_set(idx, s)
+        return StepReceipt {
+            outcome: StepOutcome.Accepted,
+            session_id: s.session_id,
+            session_epoch: s.session_epoch,
+            state: s.state,
+            export_state: s.export_state,
+            degraded_mask: s.degraded_mask,
+            hit_count: s.hit_count,
+            intent_start_index: intent_start,
+            intent_count: self.intents.len() - intent_start,
+        }
+    }
+
+    // Export result updates ONLY `export_state`, never rewriting capture `state` (`Ready` / `Degraded`),
+    // and enforces `max_export_retries` without infinite retry loops.
+    pub fn on_export_result(
+        self,
+        session_id: i64,
+        session_epoch: i64,
+        success: bool,
+    ) -> StepReceipt {
+        let intent_start = self.intents.len()
+        let idx = self.find_session_index(session_id)
+        if idx < 0 {
+            return StepReceipt {
+                outcome: StepOutcome.RejectedStaleSession,
+                session_id: session_id,
+                session_epoch: session_epoch,
+                state: SessionState.Expired,
+                export_state: ExportState.NotQueued,
+                degraded_mask: 0,
+                hit_count: 0,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+        let mut s = self.sessions.index_get(idx)
+        if s.session_epoch != session_epoch {
+            return StepReceipt {
+                outcome: StepOutcome.RejectedStaleSession,
+                session_id: session_id,
+                session_epoch: session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+        if s.export_state != ExportState.Queued {
+            return StepReceipt {
+                outcome: StepOutcome.AlreadyTerminal,
+                session_id: s.session_id,
+                session_epoch: s.session_epoch,
+                state: s.state,
+                export_state: s.export_state,
+                degraded_mask: s.degraded_mask,
+                hit_count: s.hit_count,
+                intent_start_index: intent_start,
+                intent_count: 0,
+            }
+        }
+
+        if success {
+            s.export_state = ExportState.Exported
+            s = self.release_session_held_resources(s, false)
+            self.emit_intent(
+                IntentKind.MarkExported,
+                s.session_id,
+                s.session_epoch,
+                s.fingerprint,
+                "export_succeeded",
+                s.export_attempts,
+                0,
+            )
+        } else if s.export_attempts <= self.policy.max_export_retries {
+            s.export_attempts += 1
+            s.export_state = ExportState.Queued
+            self.emit_intent(
+                IntentKind.QueueExport,
+                s.session_id,
+                s.session_epoch,
+                s.fingerprint,
+                "export_retry_queued",
+                s.export_attempts,
+                self.policy.max_export_retries,
+            )
+        } else {
+            s.export_state = ExportState.Failed
+            s = self.release_session_held_resources(s, false)
+            self.emit_intent(
+                IntentKind.MarkExportFailed,
+                s.session_id,
+                s.session_epoch,
+                s.fingerprint,
+                "export_retries_exhausted",
+                s.export_attempts,
+                0,
+            )
+        }
+
+        let mut sessions = self.sessions
+        sessions.index_set(idx, s)
+        return StepReceipt {
+            outcome: StepOutcome.Accepted,
+            session_id: s.session_id,
+            session_epoch: s.session_epoch,
+            state: s.state,
+            export_state: s.export_state,
+            degraded_mask: s.degraded_mask,
+            hit_count: s.hit_count,
+            intent_start_index: intent_start,
+            intent_count: self.intents.len() - intent_start,
+        }
+    }
+
+    pub fn on_instance_shutdown(self) -> i64 {
+        let mut c = self.counters.index_get(0)
+        if c.shutting_down {
+            return 0
+        }
+        c.shutting_down = true
+        let mut counters = self.counters
+        counters.index_set(0, c)
+
+        let mut affected = 0
+        let mut i = 0
+        while i < self.sessions.len() {
+            let mut s = self.sessions.index_get(i)
+            if s.state == SessionState.Armed {
+                s.state = SessionState.Cancelled
+                s = self.release_session_held_resources(s, true)
+                let mut sessions = self.sessions
+                sessions.index_set(i, s)
+                affected += 1
+            } else if s.state == SessionState.Triggered || s.state == SessionState.CollectingPost ||
+            s.state == SessionState.Sealing {
+                s.degraded_mask = add_flag(s.degraded_mask, DEGRADED_INSTANCE_SHUTDOWN)
+                if s.state == SessionState.CollectingPost {
+                    s.degraded_mask = add_flag(s.degraded_mask, DEGRADED_POST_WINDOW_TRUNCATED)
+                }
+                let mut sessions = self.sessions
+                sessions.index_set(i, s)
+                let _sealed = self.complete_seal(s.session_id, s.session_epoch)
+                affected += 1
+            }
+            i += 1
+        }
+        return affected
+    }
+
+    // Deterministic JSON summary of full engine state + receipts for replay equivalence hashing.
+    pub fn snapshot_json(self) -> String {
+        let c = self.counters.index_get(0)
+        let mut b = JsonBuilder.create()
+        defer b.close()
+        b.begin_object()
+        b.field_str("schema", TRIGGER_MODEL_SCHEMA)
+        b.field_i64("clock_ns", self.clock.now_ns())
+        b.field_i64("active_sessions", c.active_sessions)
+        b.field_i64("held_refs_total", c.held_refs_total)
+        b.field_i64("captured_bytes_total", c.captured_bytes_total)
+        b.field_i64("window_requests_used", c.window_requests_used)
+        b.field_i64("seal_requests_used", c.seal_requests_used)
+        b.field_i64("cooldown_evictions", c.cooldown_evictions)
+        b.field_i64("late_events_ignored", c.late_events_ignored)
+        b.field_i64("out_of_order_events", c.out_of_order_events)
+        b.field_i64("rejected_triggers", c.rejected_triggers)
+        b.field_i64("coalesced_triggers", c.coalesced_triggers)
+        b.field_i64("work_units_used", self.meter.used_units())
+        b.field_i64("work_units_denied", self.meter.denied_charges())
+
+        b.begin_field_array("sessions")
+        let mut i = 0
+        while i < self.sessions.len() {
+            let s = self.sessions.index_get(i)
+            b.begin_object()
+            b.field_i64("session_id", s.session_id)
+            b.field_i64("session_epoch", s.session_epoch)
+            b.field_str("state", session_state_name(s.state))
+            b.field_str("export_state", export_state_name(s.export_state))
+            b.field_str("source", trigger_source_name(s.source))
+            b.field_i64("fingerprint", s.fingerprint as i64)
+            b.field_i64("hit_count", s.hit_count)
+            b.field_i64("first_seen_ns", s.first_seen_ns)
+            b.field_i64("last_seen_ns", s.last_seen_ns)
+            b.field_i64("req_pre_start_ns", s.req_pre_start_ns)
+            b.field_i64("actual_pre_start_ns", s.actual_pre_start_ns)
+            b.field_i64("missing_pre_ns", s.missing_pre_ns)
+            b.field_i64("post_deadline_ns", s.post_deadline_ns)
+            b.field_i64("actual_post_end_ns", s.actual_post_end_ns)
+            b.field_i64("pre_event_count", s.pre_event_count)
+            b.field_i64("post_event_count", s.post_event_count)
+            b.field_i64("held_refs", s.held_refs)
+            b.field_i64("captured_bytes", s.captured_bytes)
+            b.field_i64("dropped_detail_bytes", s.dropped_detail_bytes)
+            b.field_i64("degraded_mask", s.degraded_mask)
+            let reasons = degraded_reasons_list(s.degraded_mask)
+            defer reasons.destroy()
+            b.begin_field_array("degraded_reasons")
+            let mut r = 0
+            while r < reasons.len() {
+                b.elem_str(reasons.index_get(r))
+                r += 1
+            }
+            b.end_array()
+            b.field_i64("export_attempts", s.export_attempts)
+            b.end_object()
+            i += 1
+        }
+        b.end_array()
+
+        b.begin_field_array("cooldowns")
+        let mut j = 0
+        while j < self.cooldowns.len() {
+            let cd = self.cooldowns.index_get(j)
+            b.begin_object()
+            b.field_i64("fingerprint", cd.fingerprint as i64)
+            b.field_i64("first_seen_ns", cd.first_seen_ns)
+            b.field_i64("last_seen_ns", cd.last_seen_ns)
+            b.field_i64("cooldown_until_ns", cd.cooldown_until_ns)
+            b.field_i64("total_hits", cd.total_hits)
+            b.field_i64("coalesced_hits", cd.coalesced_hits)
+            b.end_object()
+            j += 1
+        }
+        b.end_array()
+
+        b.field_i64("intent_count", self.intents.len())
+        b.end_object()
+        return b.finish()
+    }
+
+    pub fn snapshot_digest(self) -> String {
+        return sha256_hex(self.snapshot_json())
+    }
+}
+
+
+// Replayable fixture scenario representation for conformance & JSON corpus tests.
+pub struct ReplayAction {
+    pub op: String,
+    pub timestamp_ns: i64,
+    pub event_id: u64,
+    pub producer_id: i64,
+    pub seq_first: u64,
+    pub seq_last: u64,
+    pub fingerprint: u64,
+    pub matched: bool,
+    pub is_fatal: bool,
+    pub pre_ns: i64,
+    pub post_ns: i64,
+    pub base_bytes: i64,
+    pub detail_bytes: i64,
+    pub session_id: i64,
+    pub session_epoch: i64,
+    pub success: bool,
+    pub initial_hits: i64,
+}
+
+impl ReplayAction {
+    pub fn tick(ts_ns: i64) -> ReplayAction {
+        return ReplayAction {
+            op: "tick",
+            timestamp_ns: ts_ns,
+            event_id: 0,
+            producer_id: 1,
+            seq_first: 0,
+            seq_last: 0,
+            fingerprint: 0,
+            matched: false,
+            is_fatal: false,
+            pre_ns: 0,
+            post_ns: 0,
+            base_bytes: 0,
+            detail_bytes: 0,
+            session_id: 0,
+            session_epoch: 0,
+            success: false,
+            initial_hits: 1,
+        }
+    }
+}
+
+fn read_replay_action(cursor: JsonCursor) -> Result[ReplayAction, JsonDecodeErr] {
+    try cursor.expect_object_start()
+    let mut act = ReplayAction.tick(0)
+    while true {
+        let key = (try cursor.next_object_field()) ?? { break }
+        if key == "op" {
+            act.op = try cursor.read_string()
+        } else if key == "timestamp_ns" {
+            act.timestamp_ns = try cursor.read_i64()
+        } else if key == "event_id" {
+            act.event_id = (try cursor.read_i64()) as u64
+        } else if key == "producer_id" {
+            act.producer_id = try cursor.read_i64()
+        } else if key == "seq_first" {
+            act.seq_first = (try cursor.read_i64()) as u64
+        } else if key == "seq_last" {
+            act.seq_last = (try cursor.read_i64()) as u64
+        } else if key == "fingerprint" {
+            act.fingerprint = (try cursor.read_i64()) as u64
+        } else if key == "matched" {
+            act.matched = try cursor.read_bool()
+        } else if key == "is_fatal" {
+            act.is_fatal = try cursor.read_bool()
+        } else if key == "pre_ns" {
+            act.pre_ns = try cursor.read_i64()
+        } else if key == "post_ns" {
+            act.post_ns = try cursor.read_i64()
+        } else if key == "base_bytes" {
+            act.base_bytes = try cursor.read_i64()
+        } else if key == "detail_bytes" {
+            act.detail_bytes = try cursor.read_i64()
+        } else if key == "session_id" {
+            act.session_id = try cursor.read_i64()
+        } else if key == "session_epoch" {
+            act.session_epoch = try cursor.read_i64()
+        } else if key == "success" {
+            act.success = try cursor.read_bool()
+        } else if key == "initial_hits" {
+            act.initial_hits = try cursor.read_i64()
+        } else {
+            try cursor.skip_value()
+        }
+    }
+    return Ok(act)
+}
+
+pub fn execute_replay_actions(engine: IncidentTriggerEngine, actions: Vec[ReplayAction]) -> String {
+    let mut i = 0
+    while i < actions.len() {
+        let a = actions.index_get(i)
+        if a.op == "seed_event" {
+            engine.source.push_event(LocalEventSample {
+                event_id: a.event_id,
+                producer_id: a.producer_id,
+                seq_first: a.seq_first,
+                seq_last: a.seq_last,
+                generation: 1,
+                clock_domain: 1,
+                timestamp_ns: a.timestamp_ns,
+                evidence_ref: (5000 as u64) + a.event_id,
+                base_bytes: a.base_bytes,
+                detail_bytes: a.detail_bytes,
+            })
+        } else if a.op == "retained_floor" {
+            engine.source.set_retained_floor_ns(a.timestamp_ns)
+        } else if a.op == "seed_gap" {
+            engine.source.record_gap(DroppedSeqInterval {
+                producer_id: a.producer_id,
+                start_seq: a.seq_first,
+                end_seq: a.seq_last,
+                window_start_ns: a.pre_ns,
+                window_end_ns: a.post_ns,
+            })
+        } else if a.op == "arm" {
+            let _r = engine.arm_session(a.fingerprint, TriggerSourceKind.UserRequest, 1)
+        } else if a.op == "trigger" {
+            let _r = engine.on_trigger(TriggerSignal {
+                event_id: a.event_id,
+                producer_id: a.producer_id,
+                seq_first: a.seq_first,
+                seq_last: a.seq_last,
+                generation: 1,
+                timestamp_ns: a.timestamp_ns,
+                evidence_ref: (9000 as u64) + a.event_id,
+                base_bytes: a.base_bytes,
+                detail_bytes: a.detail_bytes,
+                matched: a.matched,
+                fingerprint: a.fingerprint,
+                rule_version: 1,
+                source: if a.is_fatal { TriggerSourceKind.FatalSignal } else { TriggerSourceKind.ErrorCode },
+                requested_pre_ns: a.pre_ns,
+                requested_post_ns: a.post_ns,
+                is_fatal: a.is_fatal,
+                initial_hit_count: a.initial_hits,
+            })
+        } else if a.op == "post_event" {
+            let _r = engine.on_post_event(
+                a.session_id,
+                a.session_epoch,
+                LocalEventSample {
+                    event_id: a.event_id,
+                    producer_id: a.producer_id,
+                    seq_first: a.seq_first,
+                    seq_last: a.seq_last,
+                    generation: 1,
+                    clock_domain: 1,
+                    timestamp_ns: a.timestamp_ns,
+                    evidence_ref: (7000 as u64) + a.event_id,
+                    base_bytes: a.base_bytes,
+                    detail_bytes: a.detail_bytes,
+                },
+            )
+        } else if a.op == "tick" {
+            let _ok = engine.on_tick(a.timestamp_ns)
+        } else if a.op == "seal" {
+            let _r = engine.complete_seal(a.session_id, a.session_epoch)
+        } else if a.op == "cancel" {
+            let _r = engine.cancel_session(a.session_id, a.session_epoch)
+        } else if a.op == "export_result" {
+            let _r = engine.on_export_result(a.session_id, a.session_epoch, a.success)
+        } else if a.op == "shutdown" {
+            let _n = engine.on_instance_shutdown()
+        }
+        i += 1
+    }
+    return engine.snapshot_json()
+}
+
+pub fn decode_replay_actions_json(json_text: String) -> Result[Vec[ReplayAction], JsonDecodeErr] {
+    return decode[Vec[ReplayAction]](json_text, |cursor: JsonCursor| -> Result[
+        Vec[ReplayAction],
+        JsonDecodeErr
+    ] {
+        try cursor.expect_array_start()
+        let list = Vec[ReplayAction].create()
+        while try cursor.next_array_elem() {
+            list.push(try read_replay_action(cursor))
+        }
+        return Ok(list)
+    },
+    )
+}
