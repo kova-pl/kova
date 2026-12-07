@@ -1,0 +1,142 @@
+package stage1.opt.modal_escape
+
+import std.collections.{HashMap, Vec}
+
+pub enum ModalOp {
+    AllocArenaObj,
+    FieldStore,
+    FieldLoad,
+    AliasCopy,
+    CallNoCapture,
+    CallOpaqueEscape,
+    StoreOuterRegion,
+    SuspendPoint,
+    CallMaySuspend,
+    ReturnScalar,
+    ReturnArenaPtr,
+}
+
+pub const MODAL_ESCAPE_RETURN: i64 = 1
+pub const MODAL_ESCAPE_OUTER: i64 = 2
+pub const MODAL_ESCAPE_OPAQUE: i64 = 4
+pub const MODAL_ESCAPE_SUSPEND: i64 = 8
+pub const MODAL_ESCAPE_STACK_BUDGET: i64 = 16
+pub const MODAL_MAX_SSA_BYTES: i64 = 64
+pub const MODAL_MAX_STACK_BYTES: i64 = 1024
+
+pub enum ModalLowering {
+    ScalarizeToSsa,
+    PromoteToStackAlloca,
+    KeepHeapArena,
+}
+
+pub struct ModalInst {
+    pub op: ModalOp,
+    pub dst: i64 = -1,
+    pub src: i64 = -1,
+    pub byte_size: i64 = 0,
+    pub fixed_scalar_fields: bool = true,
+    // Set when a noncapturing call or field operation needs a physical address.
+    pub requires_address: bool = false,
+}
+
+pub struct ModalAllocation {
+    pub value: i64,
+    pub definition: i64,
+    pub last_use: i64,
+    pub escape_bits: i64,
+    pub lowering: ModalLowering,
+    requires_address: bool = false,
+    suspension_at_definition: i64,
+}
+
+pub struct ModalReport {
+    pub allocations: Vec[ModalAllocation],
+    pub scalarized_count: i64,
+    pub stack_alloca_count: i64,
+    pub kept_heap_arena_count: i64,
+    pub can_elide_arena_scope: bool,
+}
+
+impl ModalReport {
+    pub fn destroy(self) {
+        self.allocations.destroy()
+    }
+}
+
+fn escape_at(op: ModalOp) -> i64 {
+    return match op {
+        ModalOp.ReturnArenaPtr => MODAL_ESCAPE_RETURN,
+        ModalOp.StoreOuterRegion => MODAL_ESCAPE_OUTER,
+        ModalOp.CallOpaqueEscape => MODAL_ESCAPE_OPAQUE,
+        _ => 0,
+    }
+}
+
+// The input is an ordered, single-definition modal HIR trace. A caller with
+// control flow must account for every possible use and suspension in the trace.
+pub fn analyze_modal_escape(instructions: Vec[ModalInst]) -> ModalReport {
+    let aliases = HashMap[i64, i64].new()
+    defer aliases.destroy()
+    let allocations = Vec[ModalAllocation].new()
+    let mut suspension = 0
+    let mut i = 0
+    while i < instructions.len() {
+        let inst = instructions.index_get(i)
+        if inst.op == ModalOp.SuspendPoint || inst.op == ModalOp.CallMaySuspend {
+            suspension += 1
+        }
+
+        if inst.op == ModalOp.AllocArenaObj {
+            let _inserted = aliases.insert(inst.dst, allocations.len())
+            let invalid_size = inst.byte_size < 0 || inst.byte_size > MODAL_MAX_STACK_BYTES
+            allocations.push(ModalAllocation {
+                value: inst.dst, definition: i, last_use: i,
+                escape_bits: if invalid_size { MODAL_ESCAPE_STACK_BUDGET } else { 0 },
+                lowering: ModalLowering.KeepHeapArena,
+                suspension_at_definition: suspension,
+            })
+        } else if inst.src >= 0 && inst.op != ModalOp.ReturnScalar && inst.op != ModalOp.SuspendPoint {
+            if let Some(slot) = aliases.get(inst.src) {
+                let mut allocation = allocations.index_get(slot)
+                allocation.last_use = i
+                allocation.escape_bits = allocation.escape_bits | escape_at(inst.op)
+                if suspension != allocation.suspension_at_definition {
+                    allocation.escape_bits = allocation.escape_bits | MODAL_ESCAPE_SUSPEND
+                }
+                allocation.requires_address = allocation.requires_address || inst.requires_address
+                let _updated = allocations.set(slot, allocation)
+                if inst.op == ModalOp.AliasCopy {
+                    let _inserted = aliases.insert(inst.dst, slot)
+                }
+            }
+        }
+        i += 1
+    }
+
+    let mut scalarized = 0
+    let mut stack = 0
+    let mut heap = 0
+    i = 0
+    while i < allocations.len() {
+        let mut allocation = allocations.index_get(i)
+        let definition = instructions.index_get(allocation.definition)
+        if allocation.escape_bits != 0 {
+            heap += 1
+        } else if definition.fixed_scalar_fields && definition.byte_size <= MODAL_MAX_SSA_BYTES &&
+                  !allocation.requires_address {
+            allocation.lowering = ModalLowering.ScalarizeToSsa
+            scalarized += 1
+        } else {
+            allocation.lowering = ModalLowering.PromoteToStackAlloca
+            stack += 1
+        }
+        let _updated = allocations.set(i, allocation)
+        i += 1
+    }
+
+    return ModalReport {
+        allocations: allocations, scalarized_count: scalarized, stack_alloca_count: stack,
+        kept_heap_arena_count: heap, can_elide_arena_scope: allocations.len() > 0 && heap == 0,
+    }
+}

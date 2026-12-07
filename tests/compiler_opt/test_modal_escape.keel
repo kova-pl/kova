@@ -1,0 +1,68 @@
+package compiler_opt
+
+import stage1.opt.modal_escape.{
+    analyze_modal_escape, ModalInst, ModalLowering, ModalOp,
+    MODAL_ESCAPE_OPAQUE, MODAL_ESCAPE_OUTER, MODAL_ESCAPE_RETURN,
+    MODAL_ESCAPE_STACK_BUDGET, MODAL_ESCAPE_SUSPEND,
+}
+import std.collections.{Vec}
+
+@test("modal_escape_selects_scalar_and_stack_lowerings")
+fn modal_escape_selects_scalar_and_stack_lowerings() {
+    let instructions = Vec[ModalInst].new()
+    defer instructions.destroy()
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1000000, byte_size: 64 })
+    instructions.push(ModalInst { op: ModalOp.FieldStore, src: 1000000 })
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 2, byte_size: 1024 })
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 3, byte_size: 4 })
+    instructions.push(ModalInst { op: ModalOp.CallNoCapture, src: 3, requires_address: true })
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 4, byte_size: 4, fixed_scalar_fields: false })
+    instructions.push(ModalInst { op: ModalOp.SuspendPoint })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+    assert_eq(report.scalarized_count, 1)
+    assert_eq(report.stack_alloca_count, 3)
+    assert_eq(report.kept_heap_arena_count, 0)
+    assert(report.can_elide_arena_scope)
+    assert(report.allocations.index_get(0).lowering == ModalLowering.ScalarizeToSsa)
+    assert(report.allocations.index_get(1).lowering == ModalLowering.PromoteToStackAlloca)
+}
+
+@test("modal_escape_tracks_transitive_aliases_and_all_escape_sinks")
+fn modal_escape_tracks_transitive_aliases_and_all_escape_sinks() {
+    let instructions = Vec[ModalInst].new()
+    defer instructions.destroy()
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 1, byte_size: 32 })
+    instructions.push(ModalInst { op: ModalOp.AliasCopy, dst: 2, src: 1 })
+    instructions.push(ModalInst { op: ModalOp.AliasCopy, dst: 3, src: 2 })
+    instructions.push(ModalInst { op: ModalOp.CallOpaqueEscape, src: 3 })
+    instructions.push(ModalInst { op: ModalOp.SuspendPoint })
+    instructions.push(ModalInst { op: ModalOp.StoreOuterRegion, src: 2 })
+    instructions.push(ModalInst { op: ModalOp.ReturnArenaPtr, src: 3 })
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 4, byte_size: 1025 })
+    instructions.push(ModalInst { op: ModalOp.AllocArenaObj, dst: 5, byte_size: 8 })
+    instructions.push(ModalInst { op: ModalOp.CallMaySuspend, src: 5 })
+
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+    let escaped = report.allocations.index_get(0)
+    assert_eq(escaped.last_use, 6)
+    assert_eq(escaped.escape_bits,
+        MODAL_ESCAPE_OPAQUE | MODAL_ESCAPE_OUTER | MODAL_ESCAPE_RETURN | MODAL_ESCAPE_SUSPEND)
+    assert(escaped.lowering == ModalLowering.KeepHeapArena)
+    assert_eq(report.allocations.index_get(1).escape_bits, MODAL_ESCAPE_STACK_BUDGET)
+    assert_eq(report.allocations.index_get(2).escape_bits, MODAL_ESCAPE_SUSPEND)
+    assert_eq(report.kept_heap_arena_count, 3)
+    assert(!report.can_elide_arena_scope)
+}
+
+@test("modal_escape_requires_an_allocation_to_elide_the_scope")
+fn modal_escape_requires_an_allocation_to_elide_the_scope() {
+    let instructions = Vec[ModalInst].new()
+    defer instructions.destroy()
+    let report = analyze_modal_escape(instructions)
+    defer report.destroy()
+    assert_eq(report.allocations.len(), 0)
+    assert(!report.can_elide_arena_scope)
+}
