@@ -202,12 +202,25 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertLess(compile_index, diagnostics_index)
 
                 swap = steps[swap_index]["run"]
-                self.assertIn("/proc/meminfo", swap)
-                self.assertIn("-lt 12582912 && ! -e /swapfile", swap)
-                self.assertIn("fallocate -l 16G /swapfile || sudo dd", swap)
-                self.assertIn("swapon /swapfile", swap)
+                setup, swapon, verification = swap.partition('sudo swapon "$swapfile"\n')
+                self.assertTrue(swapon)
+                self.assertIn("swapfile=/kova-swapfile", setup.splitlines())
+                self.assertNotRegex(swap, r"!\s+-e\s+/swapfile\b")
+                self.assertIn('"$swap_total" -lt 12582912', setup)
+                self.assertIn("/proc/swaps", setup)
+                self.assertRegex(
+                    verification,
+                    r'(?m)^swap_total_after=.*SwapTotal:.* /proc/meminfo.*\n'
+                    r'free -h\nswapon --show\n'
+                    r'if \[\[ "\$swap_total_after" -lt 12582912 \]\]; then\n'
+                    r'(?: +.*\n)*? +exit 1$',
+                )
                 self.assertEqual(steps[compile_index]["env"]["KEEL_CGU_JOBS"], "1")
-                self.assertEqual(steps[diagnostics_index]["if"], "failure()")
+                diagnostics = steps[diagnostics_index]
+                self.assertEqual(diagnostics["if"], "failure()")
+                commands = diagnostics["run"].splitlines()
+                self.assertIn("swapon --show || true", commands)
+                self.assertIn("cat /sys/fs/cgroup/memory.events 2>/dev/null || true", commands)
 
     def test_linux_summary_has_all_dependencies_and_checks_for_skip(self):
         gate = self.jobs["linux-x64"]
