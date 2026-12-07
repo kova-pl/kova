@@ -1157,6 +1157,8 @@ foreach(_fixture IN ITEMS std_json_typed_demo std_sync_col_demo std_sql_real_dem
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/${_fixture}.keel")
     set_tests_properties(keelc_${_fixture} PROPERTIES TIMEOUT 120)
 endforeach()
+set_tests_properties(keelc_std_sql_real_demo keelc_std_sql_comprehensive
+    PROPERTIES ENVIRONMENT "KEEL_SOURCE_ROOT=${CMAKE_CURRENT_SOURCE_DIR}")
 add_test(NAME keelc_std_sql_compile_fail
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
             "${_keel_public_exe}" sql-compile-fail)
