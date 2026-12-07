@@ -20,6 +20,37 @@ RUNTIME_ARCHIVES = (
     "keel_crypto_rt",
     "keel_rt_obs_stub",
 )
+FAKE_KOVA = """\
+#!@@PYTHON@@
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+arguments = sys.argv[1:]
+if arguments[:1] != ["build"] or "--emit-obj" not in arguments:
+    sys.stderr.write(f"fake kova: unsupported invocation: {arguments}\\n")
+    sys.exit(2)
+try:
+    output = Path(arguments[arguments.index("-o") + 1])
+except (ValueError, IndexError):
+    sys.stderr.write("fake kova: --emit-obj requires -o <path>\\n")
+    sys.exit(2)
+compiler = os.environ.get("CC") or shutil.which("cc")
+if compiler is None:
+    sys.stderr.write("fake kova: host C compiler not found\\n")
+    sys.exit(2)
+with tempfile.TemporaryDirectory() as directory:
+    source = Path(directory) / "fake_kova.c"
+    symbol = "".join(
+        character if character.isalnum() else "_" for character in output.stem
+    )
+    source.write_text(f"int fake_kova_{symbol};\\n", encoding="utf-8")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run([compiler, "-c", str(source), "-o", str(output)], check=True)
+"""
 
 
 class CMakeCacheHooksTests(unittest.TestCase):
@@ -50,6 +81,13 @@ class CMakeCacheHooksTests(unittest.TestCase):
             "cmake", "--preset", self.release_preset, "-B", build, *options,
             succeeds=succeeds, env=env,
         )
+
+    def fake_compiler(self, directory):
+        suffix = ".exe" if os.name == "nt" else ""
+        compiler = directory / f"compiler{suffix}"
+        compiler.write_text(FAKE_KOVA.replace("@@PYTHON@@", sys.executable))
+        compiler.chmod(0o755)
+        return compiler
 
     def registered_tests(self, build):
         result = self.command(
@@ -92,9 +130,10 @@ class CMakeCacheHooksTests(unittest.TestCase):
         self.assertIn("keelc_rt_wasm_json_tests", tests)
 
         cached = self.work / "cached"
+        compiler = self.fake_compiler(self.work)
         self.configure(
             cached,
-            f"-DKEEL_PREBUILT_STAGE1_COMPILER={sys.executable}",
+            f"-DKEEL_PREBUILT_STAGE1_COMPILER={compiler}",
             f"-DKEEL_BOOTSTRAP_SEED={self.work / 'missing-seed.bc'}",
         )
         self.assertEqual(self.registered_tests(cached), tests)
@@ -103,8 +142,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         cache = self.work / "cache"
         cache.mkdir()
         suffix = ".exe" if os.name == "nt" else ""
-        compiler = cache / f"compiler{suffix}"
-        shutil.copy2(sys.executable, compiler)
+        compiler = self.fake_compiler(cache)
         for archive in (*RUNTIME_ARCHIVES, "keel_llvm_bridge", "keel_rt_wasip2"):
             (cache / f"lib{archive}.a").write_bytes(b"!<arch>\n")
         launchers = self.work / "launchers"
@@ -150,6 +188,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
         for archive in RUNTIME_ARCHIVES:
             candidates = (build / f"lib{archive}.a", build / f"{archive}.lib")
             self.assertTrue(any(path.is_file() for path in candidates), f"{archive} was not copied")
+        self.assertTrue((build / "libkova_rt_core.a").is_file())
         self.assertEqual((build / "libkeel_rt_wasip2.a").read_bytes(), b"!<arch>\n")
         self.assertTrue((build / "keel_backend_libs.rsp").is_file())
 
