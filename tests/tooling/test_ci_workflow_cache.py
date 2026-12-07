@@ -15,6 +15,7 @@ except ImportError:
 
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
+DRAFT_PR_GUARD = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
 WINDOWS_LLVM_KEY = "windows-2022-x64-llvm-23.1.6-prebuilt-mt-v1"
 CACHE_DIR = "${{ runner.temp }}/kova-ci-cache"
 CAS_DIR = "${{ runner.temp }}/kova-ci-cas"
@@ -34,13 +35,29 @@ class WorkflowCacheTests(unittest.TestCase):
 
     def test_ci_jobs_skip_draft_pull_requests(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
-        guard = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
         for name, job in jobs.items():
             with self.subTest(job=name):
-                expected = f"always() && ({guard})" if name in (
+                expected = f"always() && ({DRAFT_PR_GUARD})" if name in (
                     "linux-x64", "macos-arm64", "windows-x64",
-                ) else guard
+                ) else DRAFT_PR_GUARD
                 self.assertEqual(job.get("if"), expected)
+
+    def test_release_smoke_runs_for_ready_main_pull_requests_and_manual_dispatch(self):
+        workflow = load_workflow(WORKFLOWS / "release-smoke.yml")
+        self.assertEqual(set(workflow["on"]), {"pull_request", "workflow_dispatch"})
+        self.assertEqual(workflow["on"]["pull_request"], {
+            "branches": ["main"],
+            "types": ["opened", "reopened", "synchronize", "ready_for_review"],
+            "paths": [
+                "scripts/install.sh",
+                "scripts/install.ps1",
+                "tests/test_install_scripts.py",
+                ".github/workflows/release-smoke.yml",
+            ],
+        })
+        for name, job in workflow["jobs"].items():
+            with self.subTest(job=name):
+                self.assertEqual(job.get("if"), DRAFT_PR_GUARD)
 
     def assert_cache_layers(self, steps, layers):
         by_id = {step["id"]: step for step in steps if "id" in step}
