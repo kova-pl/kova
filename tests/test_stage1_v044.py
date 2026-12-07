@@ -27,7 +27,7 @@ def invoke(compiler, args, cwd, *, source=None, env=None, status=0):
 
 
 def backend_libraries(response):
-    lines = iter(response.read_text().splitlines())
+    lines = iter(response.read_text(encoding="utf-8").splitlines())
     for line in lines:
         if line == "-rpath":
             yield "--link-lib=-Wl,-rpath," + next(lines)
