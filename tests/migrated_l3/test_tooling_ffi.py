@@ -210,6 +210,8 @@ fn main() -> i64 { return sum_bytes("abc") }
 """)
         ir = self.check("check", string_index, "--emit-llvm", "-O0")
         self.assertNotIn("@keel_str_byte_at", ir)
+        self.assertIn("call i64 @keel.foreign.abi.keel_str_byte_len(", ir)
+        self.assertNotIn("call i64 @keel_str_byte_len(", ir)
         for fragment in ("@keel_str_byte_len", "memory(argmem: read)", "nounwind", "willreturn"):
             self.assertIn(fragment, ir)
 

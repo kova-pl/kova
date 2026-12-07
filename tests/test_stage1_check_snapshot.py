@@ -30,7 +30,7 @@ def snapshots(harness, entry):
         [harness, entry], capture_output=True, text=True,
         env={**os.environ, "KEEL_KIR_LOCS": "1"}, timeout=30,
     )
-    assert result.returncode == 0, (result.stdout, result.stderr)
+    assert result.returncode == 0, (f"{result.returncode:#x}", result.stdout, result.stderr)
     full, full_lints, check, check_lints = map(json.loads, result.stdout.splitlines())
     assert "check_only" not in full and "check_only" not in full_lints
     for snapshot in (full, full_lints, check, check_lints):

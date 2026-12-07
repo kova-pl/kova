@@ -405,7 +405,8 @@ def check_warm_edit_latency(project):
     request = {"entry": str(entry), "project_root": str(project), "output": str(output)}
 
     def measure():
-        edited.write_text(module(17, 17))
+        # Overlay offsets are measured in LF source bytes.
+        edited.write_text(module(17, 17), newline="\n")
         samples = []
         with analysis_worker() as send:
             for index in range(41):
@@ -418,7 +419,7 @@ def check_warm_edit_latency(project):
                 assert response["ok"] and response["id"] == index, response
                 if index:
                     samples.append(elapsed)
-            edited.write_text(module(17, 140))
+            edited.write_text(module(17, 140), newline="\n")
             assert output.read_bytes() == export(entry, project / "clean.json")
             assert len(json.loads(output.read_bytes())["packages"]) == 50
             # Closing stdin also exits successfully.

@@ -90,13 +90,14 @@ class FrontendCase(unittest.TestCase):
     def invoke(self, args, *, input_text=None, cwd=None, timeout=300, env=None):
         result = subprocess.run(
             [str(compiler()), *[str(arg) for arg in args]],
-            input=input_text,
-            text=True,
+            input=None if input_text is None else input_text.encode("utf-8"),
             capture_output=True,
             cwd=cwd or self.root,
             env=env or self.env,
             timeout=timeout,
         )
+        result.stdout = result.stdout.decode("utf-8").replace("\r\n", "\n")
+        result.stderr = result.stderr.decode("utf-8").replace("\r\n", "\n")
         return result
 
     def source(self, name: str, text: str) -> Path:
@@ -807,7 +808,7 @@ class FmtCliTests(FrontendCase):
         pending = write(project / "src/pending.keel", "fn pending()->i64{return 6}")
         check = self.invoke(["fmt", "--check", project])
         self.assertEqual(check.returncode, 1, check.stderr)
-        self.assertIn(str(pending), check.stdout)
+        self.assertIn(pending.as_posix(), check.stdout)
         self.assertEqual(read(pending), "fn pending()->i64{return 6}")
         missing = self.invoke(["fmt", project / "missing.keel"])
         self.assertEqual(missing.returncode, 2)
@@ -1006,9 +1007,15 @@ class LazyImportTests(FrontendCase):
         self.assertNotEqual(widget_attr.group(1), item_fingerprint)
         llvm = self.invoke(["check", str(identity), "--emit-llvm"], cwd=ROOT)
         self.assertEqual(llvm.returncode, 0, llvm.stderr)
+        type_ids = []
         for name in ("Item", "Widget"):
             meta = re.search(rf"@keel_type_meta_{name} = internal constant .* i64 (-?\d+)", llvm.stdout)
             self.assertIsNotNone(meta, llvm.stdout)
+            type_ids.append(int(meta.group(1)))
+        self.assertNotEqual(*type_ids)
+        request_id = keys[0]["id"]
+        signed_id = request_id if request_id < 2**63 else request_id - 2**64
+        self.assertIn(f"call ptr @keel_ctx_get(i64 {signed_id})", llvm.stdout)
 
         width = fixtures / "rfc2_width.keel"
         for target, present, absent, value in (
