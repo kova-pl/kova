@@ -30,6 +30,8 @@ else()
     project(keelc VERSION 0.2.0 LANGUAGES C CXX)
 endif()
 
+include(cmake/kova_cache.cmake)
+
 option(KEEL_BOOTSTRAP_FROM_SEED
     "Bootstrap Stage-1 from bootstrap/stage1_seed.bc via the LLVM bridge"
     ON)
@@ -206,21 +208,6 @@ set(_keel_wasm_json_sources src/runtime/rt_wasm_json.c)
 set(_keel_wasm_debug_sources src/runtime/rt_wasm_debug.c)
 set(_keel_wasm_loader_source src/runtime/rt_wasm_loader.c)
 
-add_library(keel_rt_core_objects OBJECT
-    ${_keel_wasm_micro_sources}
-    ${_keel_wasm_gc_sources}
-    ${_keel_wasm_collections_sources}
-    ${_keel_wasm_bytes_sources}
-    ${_keel_wasm_err_sources}
-    ${_keel_wasm_debug_sources}
-    src/runtime/rt_mem_legacy.c
-    src/runtime/rt_types_legacy.c
-)
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$")
-    target_sources(keel_rt_core_objects PRIVATE
-        ${_keel_wasm_json_sources} ${_keel_wasm_loader_source})
-endif()
-
 # Use a target-capable Clang independently of the host C/C++ compiler.
 find_program(KEEL_WASM_CLANG NAMES clang clang-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
 find_program(KEEL_WASM_AR NAMES llvm-ar llvm-ar-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
@@ -256,7 +243,10 @@ function(keel_add_wasm_archive name)
     set(_keel_wasm_archives "${_keel_wasm_archives};${archive}" PARENT_SCOPE)
 endfunction()
 
-if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
+if(KEEL_PREBUILT_RUNTIME_DIR)
+    keel_import_runtime_archives()
+    keel_stage_cached_wasm_archives(_keel_wasm_archives)
+elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/runtime/*.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/*.h")
@@ -317,6 +307,29 @@ if(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     endforeach()
 endif()
 add_custom_target(keel_rt_wasm DEPENDS ${_keel_wasm_archives})
+
+if(KEEL_PREBUILT_RUNTIME_DIR)
+    set(_keel_runtime_link_scope INTERFACE)
+    if(KEEL_NATIVE_SANITIZER_TESTS OR KEEL_RUNTIME_SANITIZER)
+        message(FATAL_ERROR "Runtime sanitizer tests require source builds without KEEL_PREBUILT_RUNTIME_DIR")
+    endif()
+else()
+set(_keel_runtime_link_scope PUBLIC)
+add_library(keel_rt_core_objects OBJECT
+    ${_keel_wasm_micro_sources}
+    ${_keel_wasm_gc_sources}
+    ${_keel_wasm_collections_sources}
+    ${_keel_wasm_bytes_sources}
+    ${_keel_wasm_err_sources}
+    ${_keel_wasm_debug_sources}
+    src/runtime/rt_mem_legacy.c
+    src/runtime/rt_types_legacy.c
+)
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$")
+    target_sources(keel_rt_core_objects PRIVATE
+        ${_keel_wasm_json_sources} ${_keel_wasm_loader_source})
+endif()
+
 add_library(keel_rt_sys_objects OBJECT
     src/runtime/keel_rt.c
     src/runtime/rt_core.c
@@ -443,28 +456,11 @@ foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_r
         endif()
     endif()
 endforeach()
-if(MSVC)
-    # C++ callers of the native runtime must allow traps to unwind through C linkage.
-    foreach(runtime_archive IN ITEMS keel_rt_sys keel_rt)
-        target_compile_options(${runtime_archive} INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc->")
-    endforeach()
-else()
+if(NOT MSVC)
     foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
         target_compile_options(${runtime_objects} PRIVATE -fexceptions)
     endforeach()
 endif()
-if(WIN32)
-    set(_keel_rt_system_libraries ws2_32)
-else()
-    find_package(Threads REQUIRED)
-    set(_keel_rt_system_libraries Threads::Threads ${CMAKE_DL_LIBS})
-    target_link_libraries(keel_rt_sys_objects PRIVATE Threads::Threads)
-    target_link_libraries(keel_rt_core_objects PRIVATE Threads::Threads)
-    target_link_libraries(keel_rt_compact_objects PRIVATE Threads::Threads)
-endif()
-target_link_libraries(keel_rt_sys PUBLIC ${_keel_rt_system_libraries})
-target_link_libraries(keel_rt PUBLIC ${_keel_rt_system_libraries})
-
 add_library(keel_rt_obs_stub STATIC src/runtime/rt_obs_stub.c)
 target_include_directories(keel_rt_obs_stub PUBLIC include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -473,6 +469,26 @@ if(UNIX)
     target_compile_options(keel_rt_obs_stub PRIVATE
         -Os -ffunction-sections -fdata-sections -fvisibility=hidden ${_keel_rt_atomic_flags})
 endif()
+endif()
+
+if(WIN32)
+    set(_keel_rt_system_libraries ws2_32)
+else()
+    find_package(Threads REQUIRED)
+    set(_keel_rt_system_libraries Threads::Threads ${CMAKE_DL_LIBS})
+    if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+        target_link_libraries(keel_rt_sys_objects PRIVATE Threads::Threads)
+        target_link_libraries(keel_rt_core_objects PRIVATE Threads::Threads)
+        target_link_libraries(keel_rt_compact_objects PRIVATE Threads::Threads)
+    endif()
+endif()
+foreach(runtime_archive IN ITEMS keel_rt_sys keel_rt)
+    target_link_libraries(${runtime_archive} ${_keel_runtime_link_scope} ${_keel_rt_system_libraries})
+    if(MSVC)
+        # C++ callers of the native runtime must allow traps to unwind through C linkage.
+        target_compile_options(${runtime_archive} INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc->")
+    endif()
+endforeach()
 
 # LLVM/LLD are used through the native bridge.
 separate_arguments(LLVM_DEFINITIONS_LIST NATIVE_COMMAND ${LLVM_DEFINITIONS})
@@ -1611,6 +1627,8 @@ foreach(suite IN ITEMS frontend global_cache pipeline)
     set_tests_properties(keelc_${suite}_tests PROPERTIES ENVIRONMENT "KEELC=${_keel_public_exe}")
 endforeach()
 
+# These standalone probes compile runtime sources outside the shipped archives.
+if(NOT KEEL_PREBUILT_RUNTIME_DIR)
 add_library(keel_l3_ed25519_probe SHARED src/runtime/rt_ed25519.c)
 target_include_directories(keel_l3_ed25519_probe PRIVATE include)
 set_target_properties(keel_l3_ed25519_probe PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
@@ -1656,6 +1674,7 @@ add_test(NAME keelc_ed25519_tests
     COMMAND "${Python3_EXECUTABLE}" "${_keel_l3_native_runner}"
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_ed25519.py"
             "$<TARGET_FILE:keel_l3_ed25519_probe>")
+endif()
 
 if(WIN32 AND KEEL_OBSD_EXECUTABLE)
     add_test(NAME keelc_obsd_help COMMAND "${KEEL_OBSD_EXECUTABLE}" --help)
@@ -1727,10 +1746,12 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_build.py" "${_keel_public_exe}")
 endif()
 
-add_executable(keelc_rt_wasm_json_tests tests/test_rt_wasm_json.c src/runtime/rt_wasm_json.c)
-target_include_directories(keelc_rt_wasm_json_tests PRIVATE include)
-keel_enable_warnings(keelc_rt_wasm_json_tests)
-add_test(NAME keelc_rt_wasm_json_tests COMMAND keelc_rt_wasm_json_tests)
+if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+    add_executable(keelc_rt_wasm_json_tests tests/test_rt_wasm_json.c src/runtime/rt_wasm_json.c)
+    target_include_directories(keelc_rt_wasm_json_tests PRIVATE include)
+    keel_enable_warnings(keelc_rt_wasm_json_tests)
+    add_test(NAME keelc_rt_wasm_json_tests COMMAND keelc_rt_wasm_json_tests)
+endif()
 
 # MSVC enables the runtime headers' C11 atomics in its C11 mode.
 set(_keel_runtime_test_c_standard 99)
