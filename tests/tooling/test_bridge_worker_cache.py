@@ -36,14 +36,14 @@ def main(probe, worker):
 
         def check_worker(cache):
             cached = cache / worker_name
-            assert list(cache.iterdir()) == [cached]
+            assert {entry.name for entry in cache.iterdir()} == {worker_name, f"{worker_name}.lock"}
             assert cached.stat().st_size == worker.stat().st_size
             if os.name != "nt":
                 assert cached.stat().st_mode & 0o777 == 0o755
             return cached
 
-        cache = root / "direct cache"
-        global_cache = root / "global cache"
+        cache = root / "direct % cache"
+        global_cache = root / "global % cache"
         explicit = dict(KEEL_BRIDGE_WORKER_CACHE_DIR=str(cache), KEEL_GLOBAL_CACHE_DIR=str(global_cache))
         emit("cold", explicit)
         cached = check_worker(cache)

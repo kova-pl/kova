@@ -42,7 +42,6 @@
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/Compression.h>
 #include <llvm/Support/JSON.h>
-#include <llvm/Support/LockFileManager.h>
 #include <llvm/Transforms/Coroutines/CoroCleanup.h>
 #include <llvm/Transforms/Coroutines/CoroEarly.h>
 #include <llvm/Transforms/Coroutines/CoroElide.h>
@@ -61,6 +60,7 @@
 #include <exception>
 #include <initializer_list>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -369,24 +369,27 @@ std::string cached_worker() {
     if (ready())
         return program;
 
-    // Recheck under the lock so simultaneous cold starts write one image.
-    llvm::LockFileManager lock(program);
-    auto locked = lock.tryLock();
-    if (!locked) {
-        llvm::consumeError(locked.takeError());
-        return ready() ? program : std::string();
-    }
-    if (!*locked)
-        (void)lock.waitForUnlockFor(std::chrono::seconds(30));
+    // Advisory file locks can be process-wide. Keep the lock file for future
+    // writers so everyone locks the same inode, and serialize local callers.
+    static std::mutex cache_mutex;
+    const std::lock_guard guard(cache_mutex);
     if (ready())
         return program;
-    if (!*locked)
+    int lock_fd;
+    if (fs::openFileForWrite(program + ".lock", lock_fd, fs::CD_OpenAlways, fs::OF_None, 0600))
+        return ready() ? program : std::string();
+    const llvm::scope_exit unlock([&] { (void)llvm::sys::Process::SafelyCloseFileDescriptor(lock_fd); });
+    const auto lock_error = fs::tryLockFile(lock_fd, std::chrono::seconds(30));
+    if (ready())
+        return program;
+    if (lock_error)
         return {};
 
-    llvm::SmallString<128> temp;
+    llvm::SmallString<16> nonce;
+    fs::createUniquePath("%%%%%%%%%%%%%%%%", nonce, /*MakeAbsolute=*/false);
+    const auto temp = (stem + "." + llvm::Twine(llvm::sys::Process::getProcessId()) + "." + nonce + ".tmp").str();
     int fd;
-    if (fs::createUniqueFile(stem + "." + llvm::Twine(llvm::sys::Process::getProcessId()) +
-                             ".%%%%%%%%%%%%%%%%.tmp", fd, temp, fs::OF_None, fs::owner_read | fs::owner_write))
+    if (fs::openFileForWrite(temp, fd, fs::CD_CreateNew, fs::OF_None, 0600))
         return {};
     const llvm::scope_exit cleanup([&] { (void)fs::remove(temp); });
     ObjectOutput image(fd);
@@ -399,12 +402,10 @@ std::string cached_worker() {
         return {};
 #ifdef _WIN32
     std::wstring source, target;
-    if (llvm::ConvertUTF8toWide(temp, source) && llvm::ConvertUTF8toWide(program, target) &&
-        ::MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING))
-        return program;
+    if (llvm::ConvertUTF8toWide(temp, source) && llvm::ConvertUTF8toWide(program, target))
+        (void)::MoveFileExW(source.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING);
 #else
-    if (!fs::rename(temp, program))
-        return program;
+    (void)fs::rename(temp, program);
 #endif
     return ready() ? program : std::string();
 }
