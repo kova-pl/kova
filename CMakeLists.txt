@@ -882,6 +882,10 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     if(WIN32)
         # The portable seed can refer to observation symbols before COFF stripping.
         target_link_libraries(keelc-seed-boot PRIVATE keel_rt_obs_stub)
+        if(MSVC)
+            # This helper also runs LLVM codegen for the portable seed.
+            target_link_options(keelc-seed-boot PRIVATE /STACK:8388608)
+        endif()
     endif()
     keel_enable_warnings(keelc-seed-boot)
     keel_apply_host_link_options(keelc-seed-boot)
