@@ -1071,7 +1071,8 @@ add_test(NAME keelc_stage1_golden_sentinels
             "${_keel_public_exe}")
 set_tests_properties(keelc_stage1_golden_sentinels PROPERTIES TIMEOUT 600)
 
-foreach(_fixture IN ITEMS v1_p0_hir_selfcheck kir_post_emit_verify_test diag_type_name_stdin_test obs_agent_stream_test)
+foreach(_fixture IN ITEMS v1_p0_hir_selfcheck kir_post_emit_verify_test diag_type_name_stdin_test obs_agent_stream_test
+        win64_path_view_test)
     add_test(NAME keelc_stage1_${_fixture}
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_v044.py"
                 "${_keel_public_exe}" "${_fixture}.keel")
