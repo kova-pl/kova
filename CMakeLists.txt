@@ -656,15 +656,18 @@ keel_enable_warnings(keel_llvm_bridge_worker)
 set(_keel_bridge_embed_script "${CMAKE_CURRENT_BINARY_DIR}/embed-llvm-bridge-worker.py")
 file(CONFIGURE OUTPUT "${_keel_bridge_embed_script}" CONTENT [=[
 from binascii import hexlify
+from hashlib import sha256
 from pathlib import Path
 from sys import argv
 
 worker = Path(argv[1])
 size = worker.stat().st_size
+digest = sha256()
 with worker.open("rb") as source, Path(argv[2]).open("wb") as output:
     # Fixed-width rows keep each string initializer within C compiler limits.
     output.write(b"#include <stddef.h>\nstatic const char image[][2049] = {\n")
     for row in iter(lambda: source.read(2048), b""):
+        digest.update(row)
         output.write(b"    (\n")
         for offset in range(0, len(row), 128):
             escaped = hexlify(row[offset:offset + 128], b":").replace(b":", b"\\x")
@@ -672,6 +675,8 @@ with worker.open("rb") as source, Path(argv[2]).open("wb") as output:
         output.write(b"    ),\n")
     output.write(f"""\
 }};
+const char *keel_llvm_bridge_worker_digest(void) {{ return "{digest.hexdigest()}"; }}
+size_t keel_llvm_bridge_worker_size(void) {{ return {size}; }}
 void keel_llvm_bridge_write_worker_image(void *output, void (*write)(void *, const char *, size_t))
 {{
     size_t remaining = {size};
@@ -1077,6 +1082,11 @@ int main(int argc, char** argv) {
     add_test(NAME keelc_llvm_bridge_abi_tests
         COMMAND keelc_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}"
             "${_keel_bridge_wasm64_bitcode}" ${_keel_macos_sdk})
+    if(TARGET keel_llvm_bridge_worker)
+        add_test(NAME keelc_llvm_bridge_worker_cache
+            COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_bridge_worker_cache.py"
+                "$<TARGET_FILE:keelc_llvm_bridge_abi_tests>" "$<TARGET_FILE:keel_llvm_bridge_worker>")
+    endif()
 endif()
 
 set(_keel_bootstrap_dependency_test
