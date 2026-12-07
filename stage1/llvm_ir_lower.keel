@@ -8,7 +8,8 @@ import llvm_kir_parse
 import llvm_ir_analysis
 import llvm_ir_stackless
 import std.fmt.{fmt_u64}
-import std.bytes.{Bytes}
+import std.mem.{ArenaMgr}
+import std.bytes.{Bytes, BytesErr}
 import std.crypto.{blake3_hex}
 import std.path.components.{PathView}
 import std.collections.{Vec, HashMap}
@@ -5508,8 +5509,24 @@ fn lil_resolve_shard(backend: LilBackend, nodes: Vec[LilKirNode], parsed: LkpMod
             definitions.insert(parsed.functions.index_get(symbol.function_id).signature.name, true)
         }
     }
-    try lil_build_shard(backend, LilShardSelection { definitions: definitions, defines_vtables: shard.defines_vtables },
-        nodes, parsed, options, kind, target, object)
+    // The parsed KIR and link inputs live across shards, but the lowering
+    // tables and textual LLVM IR only need to survive one object emission.
+    let scratch = ArenaMgr.create(9223372036854775807)
+    let no_error: Option[Result[Bytes, BytesErr]] = None
+    let emitted = with (mem: scratch) {
+        match lil_build_shard(backend, LilShardSelection { definitions: definitions, defines_vtables: shard.defines_vtables },
+                              nodes, parsed, options, kind, target, object) {
+            Ok(_) => no_error,
+            Err(message) => Some(Bytes.owned_from_str(message)),
+        }
+    }
+    scratch.destroy()
+    if let Some(error) = emitted {
+        let copy = error catch { return Err("cannot retain CGU codegen error") }
+        defer copy.destroy()
+        let message = copy.to_str() catch { return Err("cannot read CGU codegen error") }
+        return Err(message)
+    }
     let path = if let Some(access) = ops { try access.publish(cache.root, key, object, options.split_dwarf_output) } else { object }
     return Ok(LilShardObject { path: path, hit: false })
 }
