@@ -105,7 +105,7 @@ mode of every file in the configured slices:
 
 The working-tree overlay includes staged, unstaged, added, deleted, renamed,
 symlink and executable-bit changes. Ignored artifacts (including build outputs
-and object files) are excluded. The revision identity is not hashed, so a commit
+and object files) are excluded. The revision identity is not part of a cache key, so a commit
 that only touches docs, tests or scripts reuses both native caches.
 
 Example:
@@ -119,7 +119,7 @@ python3 scripts/bootstrap_lock.py should-rebuild \
 
 `should-rebuild` returns JSON with `rebuild_compiler`, `rebuild_runtime` and a
 human-readable `reason`. A missing receipt rebuilds both. The receipt records
-only the two cache keys and the Git revision; it never records the host path.
+only the two cache keys; it never records the host path or unrelated content.
 
 CI sequence:
 
