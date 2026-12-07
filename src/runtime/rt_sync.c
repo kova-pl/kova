@@ -381,7 +381,7 @@ static keel_wait_outcome_t sync_interrupted_locked(const sync_limits_t* limits, 
     return KEEL_WAIT_PENDING;
 }
 
-static keel_wait_outcome_t sync_interrupted(const sync_limits_t* limits, size_t* arm) {
+keel_wait_outcome_t keel_sync_interrupted(const sync_limits_t* limits, size_t* arm) {
     bool check_cancel = sync_has_cancel(limits);
     if (check_cancel) {
         sync_ensure_init();
@@ -402,7 +402,7 @@ static keel_wait_outcome_t sync_try_apply(sync_waiter_t* waiter, size_t* arm) {
 /* Check interruption before committing the resource predicate. */
 static keel_wait_outcome_t sync_try_commit(sync_waiter_t* waiter,
                                           const sync_limits_t* limits, size_t* arm) {
-    keel_wait_outcome_t outcome = sync_interrupted(limits, arm);
+    keel_wait_outcome_t outcome = keel_sync_interrupted(limits, arm);
     return outcome == KEEL_WAIT_PENDING ? sync_try_apply(waiter, arm) : outcome;
 }
 
@@ -444,7 +444,7 @@ static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool* retire
     keel_wait_op_t* op = waiter->node->op;
     keel_carrier_waker_t notification = {0};
     size_t arm = KEEL_WAIT_NO_ARM;
-    keel_wait_outcome_t outcome = sync_interrupted(sync_op_limits(op), &arm);
+    keel_wait_outcome_t outcome = keel_sync_interrupted(sync_op_limits(op), &arm);
     keel_wait_gate_lock(&op->gate);
     if (op->outcome == KEEL_WAIT_PENDING) {
         if (outcome == KEEL_WAIT_PENDING) outcome = sync_try_apply(waiter, &arm);
@@ -875,7 +875,7 @@ static bool chan_try_direct_send(keel_mpmc_chan_t* ch, int64_t value) {
         keel_wait_op_t* op = waiter->node->op;
 
         size_t interrupted_arm = KEEL_WAIT_NO_ARM;
-        if (sync_interrupted(sync_op_limits(op), &interrupted_arm) != KEEL_WAIT_PENDING) continue;
+        if (keel_sync_interrupted(sync_op_limits(op), &interrupted_arm) != KEEL_WAIT_PENDING) continue;
 
         keel_wait_gate_lock(&op->gate);
         if (op->outcome != KEEL_WAIT_PENDING) {
@@ -918,7 +918,7 @@ static keel_wait_outcome_t channel_try_commit(sync_waiter_t* waiter,
     if (ch->capacity && !ch->permits) {
         /* Buffered transfers never need source.gate on the hot path. A waiter
          * that loses this attempt registers and re-checks under the gate. */
-        keel_wait_outcome_t outcome = sync_interrupted(limits, arm);
+        keel_wait_outcome_t outcome = keel_sync_interrupted(limits, arm);
         if (outcome != KEEL_WAIT_PENDING) return outcome;
         if (transfer->send && chan_try_direct_send(ch, transfer->value)) {
             *arm = waiter->arm;
@@ -1294,7 +1294,7 @@ static bool select_waiter(sync_waiter_t* waiter, const keel_select_arm_t* arm, s
     }
 }
 
-static keel_wait_outcome_t select_probe(const keel_select_arm_t* arm, size_t index,
+keel_wait_outcome_t keel_sync_select_probe(const keel_select_arm_t* arm, size_t index,
                                         const sync_limits_t* limits, size_t* winner) {
     channel_transfer_t transfer;
     sync_waiter_t waiter;
@@ -1308,142 +1308,30 @@ static keel_wait_outcome_t select_probe(const keel_select_arm_t* arm, size_t ind
     return KEEL_WAIT_CLOSED;
 }
 
-/* The language ABI supplies probe order, including zero ticks and the
- * explicit arm for an already interrupted scope. */
-static keel_wait_outcome_t select_ordered_probe(const keel_select_arm_t* arms, size_t count,
-                                                  int64_t origin, int64_t deadline_ns, const sync_limits_t* limits,
-                                                  size_t* winner) {
-    uint64_t shield_deadline = keel_task_shield_state().deadline_ns;
-    if (shield_deadline && keel_monotonic_now_ns() >= shield_deadline) return KEEL_WAIT_TIMED_OUT;
-    bool canceled = keel_task_exec_canceled(limits->task) || keel_cancel_is_canceled(limits->cancel);
-    int64_t deadline = limits->cancel ? limits->cancel->deadline_ns : 0;
-    keel_wait_outcome_t interruption = canceled ? KEEL_WAIT_CANCELED
-        : deadline > 0 && (uint64_t)deadline <= keel_monotonic_now_ns()
-            ? KEEL_WAIT_TIMED_OUT : KEEL_WAIT_PENDING;
-    if (interruption != KEEL_WAIT_PENDING && limits->cancel_arm == KEEL_WAIT_NO_ARM) {
-        return interruption;
-    }
-    if (deadline_ns > 0 && keel_monotonic_now_ns() >= (uint64_t)deadline_ns) {
-        if (canceled) *winner = limits->cancel_arm;
-        return canceled ? KEEL_WAIT_CANCELED : KEEL_WAIT_TIMED_OUT;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        if (i == limits->cancel_arm && interruption != KEEL_WAIT_PENDING) {
-            *winner = i;
-            return interruption;
-        }
-        if (arms[i].kind == KEEL_SELECT_DEADLINE && arms[i].as.deadline_ns <= origin) {
-            *winner = i;
-            return KEEL_WAIT_TIMED_OUT;
-        }
-        keel_wait_outcome_t outcome = select_probe(&arms[i], i, NULL, winner);
-        if (outcome != KEEL_WAIT_PENDING) return outcome;
-    }
-    return KEEL_WAIT_PENDING;
+/* The carrier keeps stack ownership of limits, the wait op, and the
+ * registrations. Kova plans the selection before any arm is published. */
+typedef int32_t (*sync_select_plan_fn)(const keel_select_arm_t*, size_t, int64_t, int64_t,
+                                       sync_limits_t*, size_t*, bool);
+
+_Static_assert(sizeof(keel_select_arm_t) == 24 && offsetof(keel_select_arm_t, as) == 8, "select arm layout");
+_Static_assert(sizeof(sync_limits_t) == 64 && offsetof(sync_limits_t, arms) == 48, "select limits layout");
+_Static_assert(offsetof(keel_cancel_state_t, deadline_ns) == 8, "cancel deadline offset");
+
+uint64_t keel_sync_shield_deadline(void) { return keel_task_shield_state().deadline_ns; }
+
+void* keel_sync_select_entropy(void) {
+    static KEEL_THREAD_LOCAL struct { uint64_t random; uint32_t rotation; } state;
+    return &state;
 }
 
-static uint64_t select_random(void) {
-    static KEEL_THREAD_LOCAL uint64_t state;
-    uint64_t x = state;
-    if (!x) x = (uintptr_t)&state | UINT64_C(1);
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    state = x;
-    return x * UINT64_C(2685821657736338717);
-}
-
-/* Spread the first probe across arms without a global cursor. */
-static KEEL_THREAD_LOCAL uint32_t select_rotation;
-
-static size_t select_gcd(size_t a, size_t b) {
-    while (b) {
-        size_t remainder = a % b;
-        a = b;
-        b = remainder;
-    }
-    return a;
-}
-
-static keel_wait_outcome_t select_random_probe(const keel_select_arm_t* arms, size_t count,
-                                                 const sync_limits_t* limits, size_t* winner) {
-    keel_wait_outcome_t outcome = sync_interrupted(limits, winner);
-    if (outcome != KEEL_WAIT_PENDING || count == 0) return outcome;
-    if (count == 1) return select_probe(arms, 0, limits, winner);
-
-    size_t order[16];
-    if (count <= sizeof(order) / sizeof(order[0])) {
-        size_t first = select_rotation++ % count;
-        outcome = select_probe(&arms[first], first, limits, winner);
-        if (outcome != KEEL_WAIT_PENDING) return outcome;
-        size_t remaining_count = 0;
-        for (size_t i = 0; i < count; ++i) {
-            if (i != first) order[remaining_count++] = i;
-        }
-        /* Draw one arm at a time from the remaining Fisher-Yates pool. */
-        for (size_t remaining = remaining_count; remaining; --remaining) {
-            size_t draw = remaining > 1 ? select_random() % remaining : 0;
-            size_t index = order[draw];
-            outcome = select_probe(&arms[index], index, limits, winner);
-            if (outcome != KEEL_WAIT_PENDING) return outcome;
-            order[draw] = order[remaining - 1];
-        }
-    } else {
-        /* Walk a full cycle for large selections using constant storage. */
-        size_t index = select_rotation++ % count;
-        size_t stride;
-        do {
-            stride = 1 + select_random() % (count - 1);
-        } while (select_gcd(stride, count) != 1);
-        for (size_t i = 0; i < count; ++i) {
-            outcome = select_probe(&arms[index], index, limits, winner);
-            if (outcome != KEEL_WAIT_PENDING) return outcome;
-            index = index >= count - stride ? index - (count - stride) : index + stride;
-        }
-    }
-    return KEEL_WAIT_PENDING;
-}
-
-keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
-                                   keel_cancel_state_t* cancel, int64_t deadline_ns,
-                                   size_t* winner) {
-    size_t winning_arm = KEEL_WAIT_NO_ARM;
-    if (winner) *winner = winning_arm;
-    bool ordered = count && arms[0].kind == KEEL_SELECT_ABI_ORDERED;
-    int64_t origin = ordered ? arms[0].as.deadline_ns : 0;
-    if (ordered) {
-        ++arms;
-        --count;
-    }
+keel_wait_status_t keel_sync_select_park(const keel_select_arm_t* arms, size_t count,
+                                        keel_cancel_state_t* cancel, int64_t deadline_ns, size_t* winner,
+                                        bool ordered, int64_t origin, sync_select_plan_fn plan) {
     if (count > SIZE_MAX / sizeof(select_registration_t)) return KEEL_SYNC_WAIT_CLOSED;
-
+    size_t winning_arm = KEEL_WAIT_NO_ARM;
     sync_limits_t limits = sync_limits(cancel, deadline_ns);
-    if (ordered) limits.deadline = keel_task_shield_state().deadline_ns;
-    for (size_t i = 0; i < count; ++i) {
-        if (arms[i].kind == KEEL_SELECT_DEADLINE) {
-            sync_add_deadline(&limits, arms[i].as.deadline_ns, i);
-        } else if (arms[i].kind == KEEL_SELECT_CANCEL) {
-            if (ordered) {
-                if (limits.cancel_arm == KEEL_WAIT_NO_ARM) {
-                    limits.cancel_arm = i;
-                    if (cancel) sync_add_deadline(&limits, cancel->deadline_ns, i);
-                }
-            } else if (arms[i].as.cancel) {
-                limits.arms = arms;
-                limits.count = count;
-                sync_add_deadline(&limits, arms[i].as.cancel->deadline_ns, i);
-            }
-        }
-    }
-    if (ordered) {
-        sync_add_deadline(&limits, deadline_ns, KEEL_WAIT_NO_ARM);
-        if (cancel && limits.cancel_arm == KEEL_WAIT_NO_ARM) {
-            sync_add_deadline(&limits, cancel->deadline_ns, KEEL_WAIT_NO_ARM);
-        }
-    }
-    keel_wait_outcome_t outcome = ordered
-        ? select_ordered_probe(arms, count, origin, deadline_ns, &limits, &winning_arm)
-        : select_random_probe(arms, count, &limits, &winning_arm);
+    keel_wait_outcome_t outcome = (keel_wait_outcome_t)plan(arms, count, origin, deadline_ns,
+                                                          &limits, &winning_arm, ordered);
     if (outcome != KEEL_WAIT_PENDING) {
         if (winner) *winner = winning_arm;
         return (keel_wait_status_t)outcome;
@@ -1482,7 +1370,7 @@ keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
     }
 
     /* This also resolves an interrupted selection with no resource arms. */
-    outcome = sync_interrupted(&limits, &winning_arm);
+    outcome = keel_sync_interrupted(&limits, &winning_arm);
     if (outcome != KEEL_WAIT_PENDING) {
         keel_wait_op_try_complete(request.op, outcome, winning_arm, 0);
     } else {
