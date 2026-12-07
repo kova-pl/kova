@@ -5,7 +5,7 @@ Run with python3 tests/migrated_l3/test_obsd_mtls.py [keel-obsd].
 By default keelc and libkeel_rt_obs_stub.a come from the daemon's build directory.
 
 The daemon CLI does not expose the listener's rejected counter. The tests
-check individual TLS alerts during catalog exchanges and audit exclusion.
+check TLS alerts when available, server-side verification failures, and audit exclusion.
 The keelc CLI requires a client certificate and key for HTTPS. Its empty
 exit-1 response cannot distinguish unavailable from denied.
 
@@ -33,7 +33,7 @@ import time
 import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext, suppress
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -546,7 +546,7 @@ class ObsdMtlsTests(unittest.TestCase):
         if file_limit is not None:
             command = [sys.executable, "-c", LIMIT_FILE_SIZE, str(file_limit), *command]
         process = Child(command, self.work, self.work / f"{audit.name}.stderr",
-                        env={"KEEL_OBS_DEBUG": "1", **os.environ})
+                        env={**os.environ, "KEEL_OBS_DEBUG": "1"})
         if os.environ.get("KEEL_OBS_DEBUG") == "1":
             self.addCleanup(lambda: print(f"keel-obsd {process.details()}", file=sys.stderr))
         self.addCleanup(process.close)
@@ -724,9 +724,10 @@ class ObsdMtlsTests(unittest.TestCase):
     def test_certificates_are_rejected_before_dispatch(self):
         self.start_target(self.uds, "alpha.sock", 0x11)
         audit = self.work / "tls.jsonl"
-        port = self.start_daemon(audit)
+        port, daemon = self.launch_daemon(audit)
         self.json_response(self.obs(port, "overview", "--max-tokens", "8192"), "ok")
         baseline = audit.read_bytes()
+        stderr_offset = daemon.stderr.stat().st_size
 
         request = catalog_request(2, 8192).encode()
         for certificate, alert in (
@@ -736,17 +737,25 @@ class ObsdMtlsTests(unittest.TestCase):
         ):
             with self.subTest(certificate=certificate):
                 context = self.certs.context(certificate)
-                with self.assertRaises(ssl.SSLError) as rejected:
+                # A fast server close can hide the alert from the TLS client.
+                with self.assertRaises(
+                    (ssl.SSLError, BrokenPipeError, ConnectionResetError)
+                ) as rejected:
                     with tls_client(port, context) as tls:
-                        # The peer can close after sending its alert and before
-                        # the write. Still read to require the alert itself.
-                        with suppress(BrokenPipeError, ConnectionResetError):
-                            tls.sendall(request)
+                        tls.sendall(request)
                         receive_frame(tls)
-                self.assertNotIsInstance(rejected.exception, ssl.SSLCertVerificationError)
-                self.assertTrue((rejected.exception.reason or "").endswith(alert), rejected.exception)
+                error = rejected.exception
+                if isinstance(error, ssl.SSLError) and not isinstance(error, ssl.SSLEOFError):
+                    self.assertNotIsInstance(error, ssl.SSLCertVerificationError)
+                    self.assertTrue((error.reason or "").endswith(alert), error)
         # The serial listener must have finished all three rejected exchanges.
         self.json_response(self.obs(port, "overview", "--max-tokens", "8192"), "ok")
+        rejections = re.findall(
+            rb"(?m)^\[obs\] TLS accept failed with status (-?\d+)$",
+            daemon.stderr.read_bytes()[stderr_offset:],
+        )
+        # KEEL_TLS_VERIFICATION_FAILED for each rejected certificate exchange.
+        self.assertEqual(rejections, [b"-3"] * 3, daemon.details())
         log = audit.read_bytes()
         self.assertTrue(log.startswith(baseline))
         records = audit_records(log[len(baseline):])
