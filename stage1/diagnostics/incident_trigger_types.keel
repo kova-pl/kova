@@ -1,0 +1,919 @@
+//! Incident trigger model types, budgets, clocks, sources, and session state.
+package stage1.diagnostics.incident_trigger_model
+
+import std.collections.{Vec}
+import std.crypto.{sha256_hex}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr, decode}
+
+pub const TRIGGER_MODEL_SCHEMA: String = "kov.incident-trigger-model.v1"
+
+// Degraded bitmask flags. Any non-zero mask forces terminal state `Degraded` instead of `Ready`.
+pub const DEGRADED_NONE: i64 = 0
+pub const DEGRADED_PRE_WINDOW_INSUFFICIENT: i64 = 1
+pub const DEGRADED_NO_EVENTS_AVAILABLE: i64 = 2
+pub const DEGRADED_POST_WINDOW_TRUNCATED: i64 = 4
+pub const DEGRADED_POST_WINDOW_TIMEOUT: i64 = 8
+pub const DEGRADED_INSTANCE_SHUTDOWN: i64 = 16
+pub const DEGRADED_BYTE_BUDGET_EXHAUSTED: i64 = 32
+pub const DEGRADED_REF_QUOTA_EXHAUSTED: i64 = 64
+pub const DEGRADED_DETAIL_PAYLOAD_DROPPED: i64 = 128
+pub const DEGRADED_OUT_OF_ORDER_INPUT: i64 = 256
+
+pub const DEFAULT_MAX_HIT_COUNT: i64 = 9000000000000000000
+
+pub fn degraded_none() -> i64 { return DEGRADED_NONE }
+pub fn degraded_pre_window_insufficient() -> i64 { return DEGRADED_PRE_WINDOW_INSUFFICIENT }
+pub fn degraded_no_events_available() -> i64 { return DEGRADED_NO_EVENTS_AVAILABLE }
+pub fn degraded_post_window_truncated() -> i64 { return DEGRADED_POST_WINDOW_TRUNCATED }
+pub fn degraded_post_window_timeout() -> i64 { return DEGRADED_POST_WINDOW_TIMEOUT }
+pub fn degraded_instance_shutdown() -> i64 { return DEGRADED_INSTANCE_SHUTDOWN }
+pub fn degraded_byte_budget_exhausted() -> i64 { return DEGRADED_BYTE_BUDGET_EXHAUSTED }
+pub fn degraded_ref_quota_exhausted() -> i64 { return DEGRADED_REF_QUOTA_EXHAUSTED }
+pub fn degraded_detail_payload_dropped() -> i64 { return DEGRADED_DETAIL_PAYLOAD_DROPPED }
+pub fn degraded_out_of_order_input() -> i64 { return DEGRADED_OUT_OF_ORDER_INPUT }
+
+pub enum TriggerSourceKind {
+    UserRequest,
+    ErrorCode,
+    SlowCall,
+    LongWait,
+    CleanupTimeout,
+    RegionGrowth,
+    OldEpochRetained,
+    FatalSignal,
+}
+
+pub fn trigger_source_name(kind: TriggerSourceKind) -> String {
+    return match kind {
+        TriggerSourceKind.UserRequest => "user_request",
+        TriggerSourceKind.ErrorCode => "error_code",
+        TriggerSourceKind.SlowCall => "slow_call",
+        TriggerSourceKind.LongWait => "long_wait",
+        TriggerSourceKind.CleanupTimeout => "cleanup_timeout",
+        TriggerSourceKind.RegionGrowth => "region_growth",
+        TriggerSourceKind.OldEpochRetained => "old_epoch_retained",
+        TriggerSourceKind.FatalSignal => "fatal_signal",
+    }
+}
+
+pub fn trigger_source_from_name(name: String) -> TriggerSourceKind {
+    if name == "user_request" { return TriggerSourceKind.UserRequest }
+    if name == "slow_call" { return TriggerSourceKind.SlowCall }
+    if name == "long_wait" { return TriggerSourceKind.LongWait }
+    if name == "cleanup_timeout" { return TriggerSourceKind.CleanupTimeout }
+    if name == "region_growth" { return TriggerSourceKind.RegionGrowth }
+    if name == "old_epoch_retained" { return TriggerSourceKind.OldEpochRetained }
+    if name == "fatal_signal" { return TriggerSourceKind.FatalSignal }
+    return TriggerSourceKind.ErrorCode
+}
+
+pub enum SessionState {
+    Armed,
+    Triggered,
+    CollectingPost,
+    Sealing,
+    Ready,
+    Degraded,
+    Cancelled,
+    Expired,
+}
+
+pub fn session_state_name(state: SessionState) -> String {
+    return match state {
+        SessionState.Armed => "armed",
+        SessionState.Triggered => "triggered",
+        SessionState.CollectingPost => "collecting_post",
+        SessionState.Sealing => "sealing",
+        SessionState.Ready => "ready",
+        SessionState.Degraded => "degraded",
+        SessionState.Cancelled => "cancelled",
+        SessionState.Expired => "expired",
+    }
+}
+
+pub fn session_is_active_slot(state: SessionState) -> bool {
+    return match state {
+        SessionState.Armed => true,
+        SessionState.Triggered => true,
+        SessionState.CollectingPost => true,
+        SessionState.Sealing => true,
+        _ => false,
+    }
+}
+
+pub fn session_is_terminal(state: SessionState) -> bool {
+    return !session_is_active_slot(state)
+}
+
+// Export lifecycle is strictly separated from capture session state (Doc 04 §3).
+pub enum ExportState {
+    NotQueued,
+    Queued,
+    Exported,
+    Failed,
+}
+
+pub fn export_state_name(state: ExportState) -> String {
+    return match state {
+        ExportState.NotQueued => "not_queued",
+        ExportState.Queued => "queued",
+        ExportState.Exported => "exported",
+        ExportState.Failed => "failed",
+    }
+}
+
+pub enum StepOutcome {
+    Accepted,
+    CoalescedActive,
+    CoalescedCooldown,
+    DuplicateIdempotent,
+    IgnoredUnmatched,
+    IgnoredLateEvent,
+    AlreadyTerminal,
+    RejectedSessionQuota,
+    RejectedWindowQuota,
+    RejectedSealQuota,
+    RejectedByteQuota,
+    RejectedWorkQuota,
+    RejectedShuttingDown,
+    RejectedStaleSession,
+    RejectedInvalidInput,
+}
+
+pub fn step_outcome_name(outcome: StepOutcome) -> String {
+    return match outcome {
+        StepOutcome.Accepted => "accepted",
+        StepOutcome.CoalescedActive => "coalesced_active",
+        StepOutcome.CoalescedCooldown => "coalesced_cooldown",
+        StepOutcome.DuplicateIdempotent => "duplicate_idempotent",
+        StepOutcome.IgnoredUnmatched => "ignored_unmatched",
+        StepOutcome.IgnoredLateEvent => "ignored_late_event",
+        StepOutcome.AlreadyTerminal => "already_terminal",
+        StepOutcome.RejectedSessionQuota => "rejected_session_quota",
+        StepOutcome.RejectedWindowQuota => "rejected_window_quota",
+        StepOutcome.RejectedSealQuota => "rejected_seal_quota",
+        StepOutcome.RejectedByteQuota => "rejected_byte_quota",
+        StepOutcome.RejectedWorkQuota => "rejected_work_quota",
+        StepOutcome.RejectedShuttingDown => "rejected_shutting_down",
+        StepOutcome.RejectedStaleSession => "rejected_stale_session",
+        StepOutcome.RejectedInvalidInput => "rejected_invalid_input",
+    }
+}
+
+pub enum IntentKind {
+    ArmSession,
+    EnterTriggered,
+    FreezePreWindow,
+    StartPostWindow,
+    AppendPostEvidence,
+    CoalesceHit,
+    DegradeSession,
+    RequestSeal,
+    FinalizeSeal,
+    QueueExport,
+    MarkExported,
+    MarkExportFailed,
+    ReleaseRefs,
+    RejectTrigger,
+}
+
+pub fn intent_kind_name(kind: IntentKind) -> String {
+    return match kind {
+        IntentKind.ArmSession => "arm_session",
+        IntentKind.EnterTriggered => "enter_triggered",
+        IntentKind.FreezePreWindow => "freeze_pre_window",
+        IntentKind.StartPostWindow => "start_post_window",
+        IntentKind.AppendPostEvidence => "append_post_evidence",
+        IntentKind.CoalesceHit => "coalesce_hit",
+        IntentKind.DegradeSession => "degrade_session",
+        IntentKind.RequestSeal => "request_seal",
+        IntentKind.FinalizeSeal => "finalize_seal",
+        IntentKind.QueueExport => "queue_export",
+        IntentKind.MarkExported => "mark_exported",
+        IntentKind.MarkExportFailed => "mark_export_failed",
+        IntentKind.ReleaseRefs => "release_refs",
+        IntentKind.RejectTrigger => "reject_trigger",
+    }
+}
+
+pub struct TriggerIntent {
+    pub kind: IntentKind,
+    pub timestamp_ns: i64,
+    pub session_id: i64,
+    pub session_epoch: i64,
+    pub fingerprint: u64,
+    pub detail: String,
+    pub primary_value: i64,
+    pub secondary_value: i64,
+}
+
+pub struct BudgetPolicy {
+    pub max_concurrent_sessions: i64,
+    pub max_held_refs_total: i64,
+    pub max_held_refs_per_session: i64,
+    pub max_window_requests: i64,
+    pub max_seal_requests: i64,
+    pub max_captured_bytes_total: i64,
+    pub max_captured_bytes_per_session: i64,
+    pub detail_drop_threshold_bytes: i64,
+    pub max_cooldown_entries: i64,
+    pub cooldown_duration_ns: i64,
+    pub armed_ttl_ns: i64,
+    pub seal_timeout_ns: i64,
+    pub max_export_retries: i64,
+    pub max_work_units: i64,
+    pub max_hit_count: i64,
+    pub max_dedup_history: i64,
+    pub auto_advance_triggered: bool,
+}
+
+impl BudgetPolicy {
+    pub fn defaults() -> BudgetPolicy {
+        return BudgetPolicy {
+            max_concurrent_sessions: 4,
+            max_held_refs_total: 64,
+            max_held_refs_per_session: 32,
+            max_window_requests: 32,
+            max_seal_requests: 32,
+            max_captured_bytes_total: 262144,
+            max_captured_bytes_per_session: 65536,
+            detail_drop_threshold_bytes: 32768,
+            max_cooldown_entries: 16,
+            cooldown_duration_ns: 5000000000,
+            armed_ttl_ns: 10000000000,
+            seal_timeout_ns: 2000000000,
+            max_export_retries: 2,
+            max_work_units: 10000,
+            max_hit_count: DEFAULT_MAX_HIT_COUNT,
+            max_dedup_history: 64,
+            auto_advance_triggered: true,
+        }
+    }
+}
+
+struct ClockCell {
+    now_ns: i64,
+    clock_domain: i64,
+}
+
+// Monotonic virtual clock; never sleeps or queries host wall/monotonic time.
+pub struct VirtualClock {
+    cell: Vec[ClockCell],
+}
+
+impl VirtualClock {
+    pub fn create(initial_ns: i64, clock_domain: i64) -> VirtualClock {
+        let cell = Vec[ClockCell].with_capacity(1)
+        let start = if initial_ns >= 0 { initial_ns } else { 0 }
+        cell.push(ClockCell { now_ns: start, clock_domain: clock_domain })
+        return VirtualClock { cell: cell }
+    }
+
+    pub fn now_ns(self) -> i64 {
+        return self.cell.index_get(0).now_ns
+    }
+
+    pub fn clock_domain(self) -> i64 {
+        return self.cell.index_get(0).clock_domain
+    }
+
+    pub fn advance_to(self, target_ns: i64) -> bool {
+        let mut cur = self.cell.index_get(0)
+        if target_ns < cur.now_ns {
+            return false
+        }
+        cur.now_ns = target_ns
+        let mut cells = self.cell
+        cells.index_set(0, cur)
+        return true
+    }
+
+    pub fn advance_by(self, delta_ns: i64) -> bool {
+        if delta_ns < 0 {
+            return false
+        }
+        return self.advance_to(self.now_ns() + delta_ns)
+    }
+
+    pub fn destroy(self) -> void {
+        self.cell.destroy()
+    }
+}
+
+struct MeterCell {
+    max_units: i64,
+    used_units: i64,
+    eval_charges: i64,
+    coalesce_charges: i64,
+    window_charges: i64,
+    seal_charges: i64,
+    denied_charges: i64,
+}
+
+// Abstract work-unit meter; deterministic unit accounting without hardware nanosecond claims.
+pub struct BudgetMeter {
+    cell: Vec[MeterCell],
+}
+
+impl BudgetMeter {
+    pub fn create(max_units: i64) -> BudgetMeter {
+        let cell = Vec[MeterCell].with_capacity(1)
+        cell.push(MeterCell {
+            max_units: if max_units >= 0 { max_units } else { 0 },
+            used_units: 0,
+            eval_charges: 0,
+            coalesce_charges: 0,
+            window_charges: 0,
+            seal_charges: 0,
+            denied_charges: 0,
+        })
+        return BudgetMeter { cell: cell }
+    }
+
+    pub fn used_units(self) -> i64 {
+        return self.cell.index_get(0).used_units
+    }
+
+    pub fn remaining_units(self) -> i64 {
+        let c = self.cell.index_get(0)
+        return c.max_units - c.used_units
+    }
+
+    pub fn denied_charges(self) -> i64 {
+        return self.cell.index_get(0).denied_charges
+    }
+
+    fn charge_kind(self, units: i64, kind: i64) -> bool {
+        let cost = if units > 0 { units } else { 0 }
+        let mut c = self.cell.index_get(0)
+        let mut cells = self.cell
+        if c.used_units + cost > c.max_units {
+            c.denied_charges += 1
+            cells.index_set(0, c)
+            return false
+        }
+        c.used_units += cost
+        if kind == 0 {
+            c.eval_charges += cost
+        } else if kind == 1 {
+            c.coalesce_charges += cost
+        } else if kind == 2 {
+            c.window_charges += cost
+        } else {
+            c.seal_charges += cost
+        }
+        cells.index_set(0, c)
+        return true
+    }
+
+    pub fn charge_eval(self, units: i64) -> bool {
+        return self.charge_kind(units, 0)
+    }
+
+    pub fn charge_coalesce(self, units: i64) -> bool {
+        return self.charge_kind(units, 1)
+    }
+
+    pub fn charge_window(self, units: i64) -> bool {
+        return self.charge_kind(units, 2)
+    }
+
+    pub fn charge_seal(self, units: i64) -> bool {
+        return self.charge_kind(units, 3)
+    }
+
+    pub fn destroy(self) -> void {
+        self.cell.destroy()
+    }
+}
+
+// Local test-port sample; intentionally decoupled from KOV-295 physical ring layout.
+pub struct LocalEventSample {
+    pub event_id: u64,
+    pub producer_id: i64,
+    pub seq_first: u64,
+    pub seq_last: u64,
+    pub generation: u64,
+    pub clock_domain: i64,
+    pub timestamp_ns: i64,
+    pub evidence_ref: u64,
+    pub base_bytes: i64,
+    pub detail_bytes: i64,
+}
+
+pub struct DroppedSeqInterval {
+    pub producer_id: i64,
+    pub start_seq: u64,
+    pub end_seq: u64,
+    pub window_start_ns: i64,
+    pub window_end_ns: i64,
+}
+
+pub struct PreWindowSlice {
+    pub req_start_ns: i64,
+    pub req_end_ns: i64,
+    pub actual_start_ns: i64,
+    pub actual_end_ns: i64,
+    pub earliest_retained_ns: i64,
+    pub has_history: bool,
+    pub event_count: i64,
+    pub held_refs: i64,
+    pub base_bytes: i64,
+    pub detail_bytes: i64,
+    pub seq_first: u64,
+    pub seq_last: u64,
+    pub dropped_intervals: i64,
+    pub dropped_events: u64,
+    pub missing_pre_ns: i64,
+    pub truncated_by_cap: bool,
+}
+
+struct EventSourceMeta {
+    earliest_retained_ns: i64,
+    has_retained_floor: bool,
+}
+
+// Injected deterministic event source for pre-window queries and gap simulation.
+pub struct FakeEventSource {
+    events: Vec[LocalEventSample],
+    gaps: Vec[DroppedSeqInterval],
+    meta: Vec[EventSourceMeta],
+}
+
+impl FakeEventSource {
+    pub fn create() -> FakeEventSource {
+        let metadata = Vec[EventSourceMeta].with_capacity(1)
+        metadata.push(EventSourceMeta { earliest_retained_ns: 0, has_retained_floor: false })
+        return FakeEventSource {
+            events: Vec[LocalEventSample].create(),
+            gaps: Vec[DroppedSeqInterval].create(),
+            meta: metadata,
+        }
+    }
+
+    pub fn set_retained_floor_ns(self, floor_ns: i64) -> void {
+        let mut m = self.meta.index_get(0)
+        m.earliest_retained_ns = floor_ns
+        m.has_retained_floor = true
+        let mut metadata = self.meta
+        metadata.index_set(0, m)
+    }
+
+    pub fn push_event(self, sample: LocalEventSample) -> void {
+        self.events.push(sample)
+    }
+
+    pub fn record_gap(self, gap: DroppedSeqInterval) -> void {
+        self.gaps.push(gap)
+    }
+
+    pub fn event_count(self) -> i64 {
+        return self.events.len()
+    }
+
+    pub fn query_pre_window(
+        self,
+        req_start_ns: i64,
+        req_end_ns: i64,
+        max_refs: i64,
+        max_bytes: i64,
+        drop_detail_above_bytes: i64,
+    ) -> PreWindowSlice {
+        let m = self.meta.index_get(0)
+        let mut count = 0
+        let mut refs = 0
+        let mut base_sum = 0
+        let mut detail_sum = 0
+        let mut actual_start = req_end_ns
+        let mut actual_end = req_start_ns
+        let mut seq_first: u64 = 0
+        let mut seq_last: u64 = 0
+        let mut truncated = false
+        let mut earliest_seen = req_end_ns
+        let mut any_retained = false
+
+        let mut i = 0
+        while i < self.events.len() {
+            let ev = self.events.index_get(i)
+            let above_floor = !m.has_retained_floor || ev.timestamp_ns >= m.earliest_retained_ns
+            if above_floor {
+                if !any_retained || ev.timestamp_ns < earliest_seen {
+                    earliest_seen = ev.timestamp_ns
+                    any_retained = true
+                }
+                if ev.timestamp_ns >= req_start_ns && ev.timestamp_ns <= req_end_ns {
+                    let b = if ev.base_bytes > 0 { ev.base_bytes } else { 0 }
+                    let d = if ev.detail_bytes > 0 { ev.detail_bytes } else { 0 }
+                    let keep_detail = (base_sum + detail_sum + b + d) <= drop_detail_above_bytes
+                    let add_detail = if keep_detail { d } else { 0 }
+                    let add_total = b + add_detail
+                    if refs + 1 <= max_refs && base_sum + detail_sum + add_total <= max_bytes {
+                        if count == 0 || ev.timestamp_ns < actual_start {
+                            actual_start = ev.timestamp_ns
+                        }
+                        if count == 0 || ev.timestamp_ns > actual_end {
+                            actual_end = ev.timestamp_ns
+                        }
+                        if count == 0 || ev.seq_first < seq_first {
+                            seq_first = ev.seq_first
+                        }
+                        if count == 0 || ev.seq_last > seq_last {
+                            seq_last = ev.seq_last
+                        }
+                        count += 1
+                        refs += 1
+                        base_sum += b
+                        detail_sum += add_detail
+                    } else {
+                        truncated = true
+                    }
+                }
+            }
+            i += 1
+        }
+
+        let effective_floor = if m.has_retained_floor {
+            m.earliest_retained_ns
+        } else if any_retained {
+            earliest_seen
+        } else {
+            req_end_ns
+        }
+
+        let mut gap_count = 0
+        let mut gap_events: u64 = 0
+        let mut g = 0
+        while g < self.gaps.len() {
+            let gap = self.gaps.index_get(g)
+            if gap.window_end_ns >= req_start_ns && gap.window_start_ns <= req_end_ns {
+                gap_count += 1
+                if gap.end_seq >= gap.start_seq {
+                    gap_events += (gap.end_seq - gap.start_seq) + 1
+                }
+            }
+            g += 1
+        }
+
+        let mut missing_ns = 0
+        if count == 0 {
+            missing_ns = if req_end_ns > req_start_ns { req_end_ns - req_start_ns } else { 0 }
+        } else if effective_floor > req_start_ns {
+            let clamped = if effective_floor < req_end_ns { effective_floor } else { req_end_ns }
+            missing_ns = clamped - req_start_ns
+            if actual_start < clamped {
+                actual_start = clamped
+            }
+        } else if actual_start > req_start_ns && m.has_retained_floor {
+            missing_ns = 0
+        }
+
+        return PreWindowSlice {
+            req_start_ns: req_start_ns,
+            req_end_ns: req_end_ns,
+            actual_start_ns: if count > 0 { actual_start } else { req_end_ns },
+            actual_end_ns: if count > 0 { actual_end } else { req_end_ns },
+            earliest_retained_ns: effective_floor,
+            has_history: count > 0,
+            event_count: count,
+            held_refs: refs,
+            base_bytes: base_sum,
+            detail_bytes: detail_sum,
+            seq_first: seq_first,
+            seq_last: seq_last,
+            dropped_intervals: gap_count,
+            dropped_events: gap_events,
+            missing_pre_ns: missing_ns,
+            truncated_by_cap: truncated,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let FakeEventSource { events, gaps, meta: metadata, .. } = move self
+        events.destroy()
+        gaps.destroy()
+        metadata.destroy()
+    }
+}
+
+pub struct TriggerSignal {
+    pub event_id: u64,
+    pub producer_id: i64,
+    pub seq_first: u64,
+    pub seq_last: u64,
+    pub generation: u64,
+    pub timestamp_ns: i64,
+    pub evidence_ref: u64,
+    pub base_bytes: i64,
+    pub detail_bytes: i64,
+    pub matched: bool,
+    pub fingerprint: u64,
+    pub rule_version: i64,
+    pub source: TriggerSourceKind,
+    pub requested_pre_ns: i64,
+    pub requested_post_ns: i64,
+    pub is_fatal: bool,
+    pub initial_hit_count: i64,
+}
+
+impl TriggerSignal {
+    pub fn matched_default(
+        event_id: u64,
+        timestamp_ns: i64,
+        fingerprint: u64,
+        pre_ns: i64,
+        post_ns: i64,
+    ) -> TriggerSignal {
+        return TriggerSignal {
+            event_id: event_id,
+            producer_id: 1,
+            seq_first: event_id,
+            seq_last: event_id,
+            generation: 1,
+            timestamp_ns: timestamp_ns,
+            evidence_ref: (1000 as u64) + event_id,
+            base_bytes: 256,
+            detail_bytes: 512,
+            matched: true,
+            fingerprint: fingerprint,
+            rule_version: 1,
+            source: TriggerSourceKind.ErrorCode,
+            requested_pre_ns: pre_ns,
+            requested_post_ns: post_ns,
+            is_fatal: false,
+            initial_hit_count: 1,
+        }
+    }
+}
+
+pub struct CooldownEntry {
+    pub fingerprint: u64,
+    pub first_seen_ns: i64,
+    pub last_seen_ns: i64,
+    pub cooldown_until_ns: i64,
+    pub total_hits: i64,
+    pub coalesced_hits: i64,
+    pub last_session_id: i64,
+}
+
+pub struct IncidentSession {
+    pub session_id: i64,
+    pub session_epoch: i64,
+    pub state: SessionState,
+    pub export_state: ExportState,
+    pub source: TriggerSourceKind,
+    pub fingerprint: u64,
+    pub rule_version: i64,
+    pub is_fatal: bool,
+    pub armed_at_ns: i64,
+    pub armed_expire_ns: i64,
+    pub trigger_time_ns: i64,
+    pub first_seen_ns: i64,
+    pub last_seen_ns: i64,
+    pub hit_count: i64,
+    pub req_pre_start_ns: i64,
+    pub req_pre_end_ns: i64,
+    pub actual_pre_start_ns: i64,
+    pub actual_pre_end_ns: i64,
+    pub missing_pre_ns: i64,
+    pub req_post_end_ns: i64,
+    pub post_deadline_ns: i64,
+    pub actual_post_end_ns: i64,
+    pub seal_deadline_ns: i64,
+    pub pre_event_count: i64,
+    pub post_event_count: i64,
+    pub dropped_seq_intervals: i64,
+    pub dropped_seq_events: u64,
+    pub held_refs: i64,
+    pub captured_bytes: i64,
+    pub dropped_detail_bytes: i64,
+    pub degraded_mask: i64,
+    pub export_attempts: i64,
+    pub last_event_ts_ns: i64,
+    pub highest_seq: u64,
+}
+
+pub struct StepReceipt {
+    pub outcome: StepOutcome,
+    pub session_id: i64,
+    pub session_epoch: i64,
+    pub state: SessionState,
+    pub export_state: ExportState,
+    pub degraded_mask: i64,
+    pub hit_count: i64,
+    pub intent_start_index: i64,
+    pub intent_count: i64,
+}
+
+struct DedupKey {
+    producer_id: i64,
+    event_id: u64,
+}
+
+struct ProducerSeqTrack {
+    producer_id: i64,
+    high_seq: u64,
+}
+
+struct EngineCounters {
+    next_session_id: i64,
+    next_session_epoch: i64,
+    active_sessions: i64,
+    held_refs_total: i64,
+    captured_bytes_total: i64,
+    window_requests_used: i64,
+    seal_requests_used: i64,
+    cooldown_evictions: i64,
+    late_events_ignored: i64,
+    out_of_order_events: i64,
+    rejected_triggers: i64,
+    coalesced_triggers: i64,
+    last_ingested_ts_ns: i64,
+    has_ingested_ts: bool,
+    shutting_down: bool,
+    dedup_cursor: i64,
+}
+
+fn saturating_add_hits(current: i64, delta: i64, cap: i64) -> i64 {
+    let add = if delta > 0 { delta } else { 0 }
+    if current >= cap {
+        return cap
+    }
+    if add >= cap - current {
+        return cap
+    }
+    return current + add
+}
+
+fn has_flag(mask: i64, flag: i64) -> bool {
+    return ((mask / flag) % 2) == 1
+}
+
+fn add_flag(mask: i64, flag: i64) -> i64 {
+    if has_flag(mask, flag) {
+        return mask
+    }
+    return mask + flag
+}
+
+pub fn degraded_reasons_list(mask: i64) -> Vec[String] {
+    let out = Vec[String].create()
+    if has_flag(mask, DEGRADED_PRE_WINDOW_INSUFFICIENT) {
+        out.push("pre_window_insufficient")
+    }
+    if has_flag(mask, DEGRADED_NO_EVENTS_AVAILABLE) {
+        out.push("no_events_available")
+    }
+    if has_flag(mask, DEGRADED_POST_WINDOW_TRUNCATED) {
+        out.push("post_window_truncated")
+    }
+    if has_flag(mask, DEGRADED_POST_WINDOW_TIMEOUT) {
+        out.push("post_window_timeout")
+    }
+    if has_flag(mask, DEGRADED_INSTANCE_SHUTDOWN) {
+        out.push("instance_shutdown")
+    }
+    if has_flag(mask, DEGRADED_BYTE_BUDGET_EXHAUSTED) {
+        out.push("byte_budget_exhausted")
+    }
+    if has_flag(mask, DEGRADED_REF_QUOTA_EXHAUSTED) {
+        out.push("ref_quota_exhausted")
+    }
+    if has_flag(mask, DEGRADED_DETAIL_PAYLOAD_DROPPED) {
+        out.push("detail_payload_dropped")
+    }
+    if has_flag(mask, DEGRADED_OUT_OF_ORDER_INPUT) {
+        out.push("out_of_order_input")
+    }
+    return out
+}
+
+pub struct IncidentTriggerEngine {
+    policy: BudgetPolicy,
+    clock: VirtualClock,
+    meter: BudgetMeter,
+    source: FakeEventSource,
+    sessions: Vec[IncidentSession],
+    cooldowns: Vec[CooldownEntry],
+    intents: Vec[TriggerIntent],
+    dedup: Vec[DedupKey],
+    producers: Vec[ProducerSeqTrack],
+    counters: Vec[EngineCounters],
+}
+
+impl IncidentTriggerEngine {
+    pub fn create(
+        policy: BudgetPolicy,
+        clock: VirtualClock,
+        meter: BudgetMeter,
+        source: FakeEventSource,
+    ) -> IncidentTriggerEngine {
+        let counters = Vec[EngineCounters].with_capacity(1)
+        counters.push(EngineCounters {
+            next_session_id: 1,
+            next_session_epoch: 100,
+            active_sessions: 0,
+            held_refs_total: 0,
+            captured_bytes_total: 0,
+            window_requests_used: 0,
+            seal_requests_used: 0,
+            cooldown_evictions: 0,
+            late_events_ignored: 0,
+            out_of_order_events: 0,
+            rejected_triggers: 0,
+            coalesced_triggers: 0,
+            last_ingested_ts_ns: 0,
+            has_ingested_ts: false,
+            shutting_down: false,
+            dedup_cursor: 0,
+        })
+        return IncidentTriggerEngine {
+            policy: policy,
+            clock: clock,
+            meter: meter,
+            source: source,
+            sessions: Vec[IncidentSession].create(),
+            cooldowns: Vec[CooldownEntry].create(),
+            intents: Vec[TriggerIntent].create(),
+            dedup: Vec[DedupKey].create(),
+            producers: Vec[ProducerSeqTrack].create(),
+            counters: counters,
+        }
+    }
+
+    pub fn destroy(self) -> void {
+        let IncidentTriggerEngine {
+            sessions, cooldowns, intents, dedup, producers, counters,
+            ..
+        } = move self
+        sessions.destroy()
+        cooldowns.destroy()
+        intents.destroy()
+        dedup.destroy()
+        producers.destroy()
+        counters.destroy()
+    }
+
+    pub fn session_count(self) -> i64 {
+        return self.sessions.len()
+    }
+
+    pub fn active_session_count(self) -> i64 {
+        return self.counters.index_get(0).active_sessions
+    }
+
+    pub fn held_refs_total(self) -> i64 {
+        return self.counters.index_get(0).held_refs_total
+    }
+
+    pub fn captured_bytes_total(self) -> i64 {
+        return self.counters.index_get(0).captured_bytes_total
+    }
+
+    pub fn cooldown_count(self) -> i64 {
+        return self.cooldowns.len()
+    }
+
+    pub fn cooldown_evictions(self) -> i64 {
+        return self.counters.index_get(0).cooldown_evictions
+    }
+
+    pub fn late_events_ignored(self) -> i64 {
+        return self.counters.index_get(0).late_events_ignored
+    }
+
+    pub fn out_of_order_events(self) -> i64 {
+        return self.counters.index_get(0).out_of_order_events
+    }
+
+    pub fn rejected_triggers(self) -> i64 {
+        return self.counters.index_get(0).rejected_triggers
+    }
+
+    pub fn coalesced_triggers(self) -> i64 {
+        return self.counters.index_get(0).coalesced_triggers
+    }
+
+    pub fn intent_count(self) -> i64 {
+        return self.intents.len()
+    }
+
+    pub fn intent_at(self, index: i64) -> TriggerIntent {
+        return self.intents.index_get(index)
+    }
+
+    pub fn get_session(self, session_id: i64) -> Option[IncidentSession] {
+        let idx = self.find_session_index(session_id)
+        if idx < 0 {
+            return None
+        }
+        return Some(self.sessions.index_get(idx))
+    }
+
+    pub fn get_cooldown(self, fingerprint: u64) -> Option[CooldownEntry] {
+        let idx = self.find_cooldown_index(fingerprint)
+        if idx < 0 {
+            return None
+        }
+        return Some(self.cooldowns.index_get(idx))
+    }
+}
