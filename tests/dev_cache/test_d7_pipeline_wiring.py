@@ -24,6 +24,8 @@ DEV_CACHE_MODULES = [
     "lean_disk_gc.keel",
     "blast_canary.keel",
     "pipeline_bridge.keel",
+    "cas_gc_quota.keel",
+    "cas_singleflight.keel",
 ]
 
 
