@@ -40,6 +40,26 @@ REQUIRED_FACADES = {
 }
 
 
+def prebuilt_suite_steps(workflow_text):
+    lines = workflow_text.splitlines()
+    job_start = lines.index("  prebuilt-suites:")
+    job_end = next(
+        index
+        for index in range(job_start + 1, len(lines))
+        if lines[index].startswith("  ") and not lines[index].startswith("    ")
+    )
+    steps_start = lines.index("    steps:", job_start, job_end)
+    step_starts = [
+        index
+        for index in range(steps_start + 1, job_end)
+        if lines[index].startswith("      - ")
+    ]
+    return [
+        "\n".join(lines[start:end])
+        for start, end in zip(step_starts, step_starts[1:] + [job_end])
+    ]
+
+
 class Stage1BoundaryTests(unittest.TestCase):
     def run_audit(self, root, *, json_output=True):
         command = [sys.executable, str(SCRIPT), "--root", str(root)]
@@ -87,6 +107,34 @@ class Stage1BoundaryTests(unittest.TestCase):
         self.assertEqual(report["layering_violations"], [])
         missing = REQUIRED_FACADES - set(report["facades"])
         self.assertEqual(missing, set(), f"missing detected facades: {sorted(missing)}")
+
+    def test_ci_prebuilt_suites_runs_boundary_linter_and_tests(self):
+        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
+            encoding="utf-8"
+        )
+        steps = prebuilt_suite_steps(workflow)
+        matches = [
+            step
+            for step in steps
+            if "python3 -B scripts/audit_stage1_boundaries.py" in step
+            and "python3 -B -m unittest -v tests/tooling/test_stage1_boundaries.py"
+            in step
+        ]
+
+        self.assertEqual(len(matches), 1, matches)
+        step = matches[0]
+        self.assertIn("- name: Enforce Stage-1 architecture boundaries", step)
+        self.assertFalse(
+            any(
+                line.strip() == "continue-on-error: true"
+                for line in step.splitlines()
+            )
+        )
+        step_names = [candidate.splitlines()[0].strip() for candidate in steps]
+        self.assertLess(
+            step_names.index("- name: Enforce Stage-1 architecture boundaries"),
+            step_names.index("- name: Install prebuilt Kova"),
+        )
 
     def test_nested_block_comments_and_literals_hide_imports(self):
         root = self.temporary_repo()
