@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import runpy
@@ -39,25 +40,190 @@ REQUIRED_FACADES = {
     "keelc_s1",
 }
 
+BOUNDARY_STEP_NAME = "Enforce Stage-1 architecture boundaries"
+AUDIT_COMMAND = "python3 -B scripts/audit_stage1_boundaries.py"
+UNIT_TEST_COMMAND = (
+    "python3 -B -m unittest -v tests/tooling/test_stage1_boundaries.py"
+)
+
+
+@dataclass(frozen=True)
+class WorkflowStep:
+    text: str
+    entry: str
+    keys: dict[str, str]
+    run_lines: tuple[str, ...]
+
 
 def prebuilt_suite_steps(workflow_text):
     lines = workflow_text.splitlines()
-    job_start = lines.index("  prebuilt-suites:")
+    try:
+        job_start = lines.index("  prebuilt-suites:")
+    except ValueError as error:
+        raise ValueError("prebuilt-suites job not found") from error
+    job_indent = len(lines[job_start]) - len(lines[job_start].lstrip())
     job_end = next(
-        index
-        for index in range(job_start + 1, len(lines))
-        if lines[index].startswith("  ") and not lines[index].startswith("    ")
+        (
+            index
+            for index in range(job_start + 1, len(lines))
+            if lines[index].strip()
+            and len(lines[index]) - len(lines[index].lstrip()) <= job_indent
+        ),
+        len(lines),
     )
-    steps_start = lines.index("    steps:", job_start, job_end)
+    try:
+        steps_start = next(
+            index
+            for index in range(job_start + 1, job_end)
+            if lines[index].strip() == "steps:"
+            and len(lines[index]) - len(lines[index].lstrip()) == job_indent + 2
+        )
+    except StopIteration as error:
+        raise ValueError("prebuilt-suites steps block not found") from error
+    step_indent = job_indent + 4
     step_starts = [
         index
         for index in range(steps_start + 1, job_end)
-        if lines[index].startswith("      - ")
+        if (
+            len(lines[index]) - len(lines[index].lstrip()) == step_indent
+            and (
+                lines[index].lstrip() == "-"
+                or lines[index].lstrip().startswith("- ")
+            )
+        )
     ]
+    if not step_starts:
+        raise ValueError("prebuilt-suites has no steps")
+    step_ends = step_starts[1:] + [job_end]
     return [
-        "\n".join(lines[start:end])
-        for start, end in zip(step_starts, step_starts[1:] + [job_end])
+        parse_prebuilt_suite_step(lines[start:end], step_indent)
+        for start, end in zip(step_starts, step_ends)
     ]
+
+
+def parse_prebuilt_suite_step(step_lines, step_indent):
+    text = "\n".join(step_lines)
+    first_line = step_lines[0].strip()
+    entry = first_line[1:].strip()
+    key_indent = step_indent + 2
+    keys = {}
+    if entry and not entry.startswith("&"):
+        key, separator, value = entry.partition(":")
+        if separator:
+            keys[key.strip()] = value.strip()
+
+    for line in step_lines[1:]:
+        if not line.strip():
+            continue
+        if len(line) - len(line.lstrip()) != key_indent:
+            continue
+        key, separator, value = line.strip().partition(":")
+        if separator and key.strip() and not key.strip().startswith("#"):
+            keys[key.strip()] = value.strip()
+
+    run_lines = ()
+    for index, line in enumerate(step_lines):
+        if not line.strip():
+            continue
+        if len(line) - len(line.lstrip()) != key_indent:
+            continue
+        key, separator, value = line.strip().partition(":")
+        if not separator or key.strip() != "run":
+            continue
+        value = value.strip()
+        if value not in {"", "|", "|-", "|+", ">", ">-", ">+"}:
+            run_lines = (value,)
+            break
+        block = []
+        for block_line in step_lines[index + 1 :]:
+            if block_line.strip():
+                block_indent = len(block_line) - len(block_line.lstrip())
+                if block_indent <= key_indent:
+                    break
+            block.append(block_line.strip())
+        run_lines = tuple(block)
+        break
+
+    return WorkflowStep(
+        text=text,
+        entry=entry,
+        keys=keys,
+        run_lines=run_lines,
+    )
+
+
+def boundary_step_contract_errors(workflow_text):
+    steps = prebuilt_suite_steps(workflow_text)
+    errors = []
+    boundary_indices = [
+        index
+        for index, step in enumerate(steps)
+        if step.keys.get("name") == BOUNDARY_STEP_NAME
+    ]
+    if len(boundary_indices) != 1:
+        return [
+            f"expected exactly one {BOUNDARY_STEP_NAME!r} step, "
+            f"found {len(boundary_indices)}"
+        ]
+    boundary_index = boundary_indices[0]
+    boundary_step = steps[boundary_index]
+
+    checkout_indices = [
+        index
+        for index, step in enumerate(steps)
+        if step.entry == "&checkout"
+        and step.keys.get("uses") == "actions/checkout@v6"
+    ]
+    if len(checkout_indices) != 1:
+        errors.append(
+            "expected exactly one checkout step anchored with &checkout and "
+            "using actions/checkout@v6"
+        )
+    elif boundary_index != checkout_indices[0] + 1:
+        errors.append(
+            f"{BOUNDARY_STEP_NAME!r} must immediately follow the checkout step"
+        )
+
+    setup_kova_indices = [
+        index
+        for index, step in enumerate(steps)
+        if step.keys.get("id") == "setup-kova"
+    ]
+    if len(setup_kova_indices) != 1:
+        errors.append("expected exactly one setup-kova step")
+    elif boundary_index >= setup_kova_indices[0]:
+        errors.append(f"{BOUNDARY_STEP_NAME!r} must precede setup-kova")
+
+    if "if" in boundary_step.keys:
+        errors.append(
+            f"{BOUNDARY_STEP_NAME!r} must not have a step-level if: guard"
+        )
+    continue_on_error = boundary_step.keys.get("continue-on-error")
+    if (
+        continue_on_error is not None
+        and continue_on_error.strip().lower() == "true"
+    ):
+        errors.append(
+            f"{BOUNDARY_STEP_NAME!r} must not set continue-on-error: true"
+        )
+
+    executable_lines = [
+        line
+        for line in boundary_step.run_lines
+        if line and not line.startswith("#")
+    ]
+    if AUDIT_COMMAND not in executable_lines:
+        errors.append(f"missing exact executable line: {AUDIT_COMMAND}")
+    if UNIT_TEST_COMMAND not in executable_lines:
+        errors.append(f"missing exact executable line: {UNIT_TEST_COMMAND}")
+    if AUDIT_COMMAND in executable_lines and UNIT_TEST_COMMAND in executable_lines:
+        if executable_lines.index(AUDIT_COMMAND) > executable_lines.index(
+            UNIT_TEST_COMMAND
+        ):
+            errors.append(
+                "audit command must appear before the boundary unit-test command"
+            )
+    return errors
 
 
 class Stage1BoundaryTests(unittest.TestCase):
@@ -112,29 +278,46 @@ class Stage1BoundaryTests(unittest.TestCase):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text(
             encoding="utf-8"
         )
-        steps = prebuilt_suite_steps(workflow)
-        matches = [
-            step
-            for step in steps
-            if "python3 -B scripts/audit_stage1_boundaries.py" in step
-            and "python3 -B -m unittest -v tests/tooling/test_stage1_boundaries.py"
-            in step
-        ]
+        self.assertEqual(boundary_step_contract_errors(workflow), [])
 
-        self.assertEqual(len(matches), 1, matches)
-        step = matches[0]
-        self.assertIn("- name: Enforce Stage-1 architecture boundaries", step)
-        self.assertFalse(
-            any(
-                line.strip() == "continue-on-error: true"
-                for line in step.splitlines()
+    def test_ci_boundary_step_rejects_commented_command_and_false_guard(self):
+        workflow = """\
+jobs:
+  prebuilt-suites:
+    steps:
+      - &checkout
+        uses: actions/checkout@v6
+      - name: Enforce Stage-1 architecture boundaries
+        run: |
+          python3 -B scripts/audit_stage1_boundaries.py
+          python3 -B -m unittest -v tests/tooling/test_stage1_boundaries.py
+      - name: Install prebuilt Kova
+        id: setup-kova
+        uses: kova-pl/setup-kova@main
+  next-job:
+    steps: []
+"""
+        self.assertEqual(boundary_step_contract_errors(workflow), [])
+
+        with self.subTest("commented audit command"):
+            commented = workflow.replace(
+                f"          {AUDIT_COMMAND}\n",
+                f"          # {AUDIT_COMMAND}\n",
             )
-        )
-        step_names = [candidate.splitlines()[0].strip() for candidate in steps]
-        self.assertLess(
-            step_names.index("- name: Enforce Stage-1 architecture boundaries"),
-            step_names.index("- name: Install prebuilt Kova"),
-        )
+            self.assertIn(
+                f"missing exact executable line: {AUDIT_COMMAND}",
+                boundary_step_contract_errors(commented),
+            )
+
+        with self.subTest("step-level if guard"):
+            guarded = workflow.replace(
+                f"      - name: {BOUNDARY_STEP_NAME}\n",
+                f"      - name: {BOUNDARY_STEP_NAME}\n        if: false\n",
+            )
+            self.assertIn(
+                f"{BOUNDARY_STEP_NAME!r} must not have a step-level if: guard",
+                boundary_step_contract_errors(guarded),
+            )
 
     def test_nested_block_comments_and_literals_hide_imports(self):
         root = self.temporary_repo()
