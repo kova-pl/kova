@@ -112,6 +112,9 @@ def check_contract(ir, triple, family):
     lines = ir.splitlines()
     require_line([line for line in lines if line.startswith("target triple")],
                  r'target triple = "' + triple_pattern + '"', triple)
+    mangling = {"darwin": "o", "win64": "w"}.get(family, "e")
+    require_line([line for line in lines if line.startswith("target datalayout")],
+                 rf'target datalayout = "e-m:{mangling}-[\w:.-]+"', triple)
     value = r" %(?:v\d+|arg\d+|result)"
     for case, (result, args) in contracts(family).items():
         related = [line for line in lines
