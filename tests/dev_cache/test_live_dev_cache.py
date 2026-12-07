@@ -59,6 +59,27 @@ class LiveDevCache(unittest.TestCase):
                                KEEL_NOOP_FASTPATH="0", KEEL_DEBUG_FRONTEND="1")
         self.assertNotIn("whole-program frontend cache hit", ordinary.stderr)
 
+    def test_frontend_reloads_a_framed_comptime_result(self):
+        self.source.write_text("comptime fn value() -> i64 { return 13 }\n"
+                               "const ANSWER = comptime value()\nfn main() -> i64 { return ANSWER }\n")
+        output = self.work / ("program.exe" if os.name == "nt" else "program")
+        cmd = ("build", self.source.name, "--compiler-dev=lean-disk", "-o", str(output))
+        env = {"KEEL_NOOP_FASTPATH": "0", "KEEL_DEBUG_FRONTEND": "1"}
+        self.invoke(*cmd, **env)
+        frame, = (self.work / "frontend" / "frontend-v1" / "kir").glob("*/*.kir")
+        before = frame.read_bytes()
+        self.assertEqual(int.from_bytes(before[8:16], "little"), 2)
+        self.assertEqual(int.from_bytes(before[16:24], "little"), len(before) - 24)
+        warm = self.invoke(*cmd, **env)
+        self.assertIn("verified cached comptime frame", warm.stderr)
+        self.assertIn("whole-program frontend cache hit", warm.stderr)
+        self.assertEqual(subprocess.run([output], check=False).returncode, 13)
+
+        frame.write_bytes(before[:8] + (3).to_bytes(8, "little") + before[16:])
+        recovered = self.invoke(*cmd, **env)
+        self.assertNotIn("whole-program frontend cache hit", recovered.stderr)
+        self.assertEqual(frame.read_bytes(), before)
+
     def test_concurrent_wasm_builds_publish_each_chunk_once(self):
         app = self.work / "app"
         shutil.copytree(ROOT / "tests/wasm/fixtures/layered", app)
