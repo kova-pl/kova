@@ -438,24 +438,25 @@ bool keel_mem_pc_lookup(uint32_t id, uint64_t out[KEEL_MEM_PC_DEPTH]) {
 
 #if defined(__wasm__)
 #define KEEL_THREAD_LOCAL KEEL_WASM_TLS
-#elif defined(_WIN32)
-#include <malloc.h>
-#else
+#elif !defined(_WIN32)
 #include <sys/mman.h>
 #endif
 
 #if !defined(__wasm__)
-static void* keel_aligned_alloc(size_t alignment, size_t size) {
+static void* keel_allocate_chunk_pages(size_t size) {
 #if defined(_WIN32)
-    return _aligned_malloc(size, alignment);
+    /* Reservations are aligned to the Windows allocation granularity (64 KiB).
+     * Avoid committing a second chunk's worth of heap alignment padding. */
+    _Static_assert(KEEL_CHUNK_SIZE == 65536, "Windows chunk alignment");
+    return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
 #else
-    return aligned_alloc(alignment, size);
+    return aligned_alloc(KEEL_CHUNK_SIZE, size);
 #endif
 }
 
-static void keel_aligned_free(void* ptr) {
+static void keel_release_chunk_pages(void* ptr) {
 #if defined(_WIN32)
-    _aligned_free(ptr);
+    VirtualFree(ptr, 0, MEM_RELEASE);
 #else
     free(ptr);
 #endif
@@ -518,13 +519,13 @@ static void quarantine_chunk(chunk_record_t* entry) {
     void* base = entry->base;
     keel_mem_detach_chunk(entry);
     if (!protect_quarantined_chunk(base, true)) {
-        keel_aligned_free(base);
+        keel_release_chunk_pages(base);
         return;
     }
     void* evicted = quarantined_chunks[quarantine_next];
     if (evicted) {
         if (!protect_quarantined_chunk(evicted, false)) abort();
-        keel_aligned_free(evicted);
+        keel_release_chunk_pages(evicted);
     }
     quarantined_chunks[quarantine_next] = base;
     quarantine_next = (quarantine_next + 1) % KEEL_CHUNK_QUARANTINE_CAP;
@@ -657,7 +658,7 @@ void keel_mem_delete_chunk(chunk_record_t* entry) {
 #if defined(__wasm__)
     keel_wasm_release_pages(base, pages);
 #else
-    keel_aligned_free(base);
+    keel_release_chunk_pages(base);
 #endif
 }
 
@@ -669,7 +670,7 @@ static chunk_record_t* allocate_chunk(keel_chunk_pool_t* pool, size_t size) {
     entry->pages = size / KEEL_CHUNK_SIZE;
     entry->base = keel_wasm_acquire_pages(entry->pages);
 #else
-    entry->base = keel_aligned_alloc(KEEL_CHUNK_SIZE, size);
+    entry->base = keel_allocate_chunk_pages(size);
 #endif
     if (!entry->base) {
         free(entry);
