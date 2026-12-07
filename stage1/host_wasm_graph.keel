@@ -1,0 +1,1111 @@
+//! Wasm trace graph construction, split-plan parsing, and validation.
+package keelc_stage1
+
+import runtime_abi
+import host_artifact_cache
+import host_platform
+import host_project_build
+import host_platform_services
+import driver_stdio
+import build_cas
+import build_dag
+import build_fetch
+import build_options
+import bmeta
+import lexer
+import state
+import kinds
+import fmt_rules
+import std.bytes.{Bytes}
+import std.collections.{Vec, HashMap}
+import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex_bytes_buf}
+import std.fmt.{fmt_u64}
+import std.json.{JsonCursor, JsonBuilder}
+import std.mem.{ArenaMgr, malloc, free}
+import std.text.{split_vec, replace_all, find_byte_offset}
+
+pub struct HwsTraceCall { pub callee: i64, pub boundary: bool, pub line: i64 }
+pub struct HwsTraceFunction {
+    pub id: i64, pub name: String, pub package: String, pub file: String, pub line: i64,
+    pub raw_bytes: i64, pub no_suspend: bool, pub calls: Vec[HwsTraceCall], pub is_pub: bool, pub layer: i64,
+}
+pub struct HwsTracePackage { pub name: String, pub layer: i64, pub raw_bytes: i64, pub gzip: Option[i64] }
+pub struct HwsTraceImport { pub file: String, pub source: String, pub target: String, pub is_lazy: bool }
+pub struct HwsTraceSymbols {
+    pub build_id: String, pub entry: String, pub monolithic: i64, pub eager_std: i64,
+    pub packages: Vec[HwsTracePackage], pub functions: Vec[HwsTraceFunction], pub imports: Vec[HwsTraceImport],
+    pub source_hashes: Vec[HpsJsonField], pub target: String,
+    pub monolithic_gzip: Option[i64], pub loader_gzip: Option[i64],
+}
+
+fn hws_new_trace(target: String) -> HwsTraceSymbols {
+    return HwsTraceSymbols {
+        build_id: "", entry: "", monolithic: 0, eager_std: 0, packages: Vec[HwsTracePackage].new(),
+        functions: Vec[HwsTraceFunction].new(), imports: Vec[HwsTraceImport].new(), source_hashes: Vec[HpsJsonField].new(),
+        target: target, monolithic_gzip: None, loader_gzip: None,
+    }
+}
+
+pub fn hws_destroy_trace_symbols(trace: HwsTraceSymbols) {
+    for function in trace.functions { function.calls.destroy() }
+    let packages = trace.packages
+    let functions = trace.functions
+    let imports = trace.imports
+    let hashes = trace.source_hashes
+    packages.destroy()
+    functions.destroy()
+    imports.destroy()
+    hashes.destroy()
+}
+
+fn hws_trace_package(raw: String) -> Result[HwsTracePackage, String] {
+    let fields = try hws_fields(raw)
+    defer fields.destroy()
+    return Ok(HwsTracePackage {
+        name: try hws_text(fields, "name"), layer: try hws_layer(hws_get(fields, "layer")),
+        raw_bytes: try hws_uint(fields, "raw_bytes", HWS_MAX_BYTES),
+        gzip: try hws_optional_uint(fields, "gzip_bytes", HWS_MAX_BYTES),
+    })
+}
+
+fn hws_trace_call(raw: String) -> Result[HwsTraceCall, String] {
+    let fields = try hws_fields(raw)
+    defer fields.destroy()
+    return Ok(HwsTraceCall {
+        callee: try hws_uint(fields, "callee_fn_id", HWS_LIMIT), boundary: try hws_bool(fields, "suspendable_boundary"),
+        line: try hws_uint(fields, "line", HWS_LIMIT),
+    })
+}
+
+fn hws_trace_function(raw: String) -> Result[HwsTraceFunction, String] {
+    let fields = try hws_fields(raw)
+    defer fields.destroy()
+    let calls = Vec[HwsTraceCall].new()
+    let mut complete = false
+    defer { if !complete { calls.destroy() } }
+    let records = try hws_items(hws_get(fields, "calls"))
+    defer records.destroy()
+    let aliases = hws_get(fields, "static_callees")
+    let selected = if aliases == "" { records.clone() } else { try hws_items(aliases) }
+    defer selected.destroy()
+    for record in selected { calls.push(try hws_trace_call(record)) }
+    let no_suspend = try hws_bool(fields, "no_suspend")
+    let function = HwsTraceFunction {
+        id: try hws_uint(fields, "fn_id", HWS_LIMIT), name: try hws_text(fields, "name"),
+        package: try hws_text(fields, "package"), file: try hws_text(fields, "file"),
+        line: try hws_uint(fields, "line", HWS_LIMIT), raw_bytes: try hws_uint(fields, "raw_bytes", HWS_MAX_BYTES),
+        no_suspend: if hws_get(fields, "is_no_suspend") == "" { no_suspend } else { try hws_bool(fields, "is_no_suspend") },
+        calls: calls, is_pub: if hws_get(fields, "is_pub") == "" { false } else { try hws_bool(fields, "is_pub") },
+        layer: if hws_get(fields, "layer") == "" { 2 } else { try hws_layer(hws_get(fields, "layer")) },
+    }
+    complete = true
+    return Ok(function)
+}
+
+fn hws_trace_import(raw: String) -> Result[HwsTraceImport, String] {
+    let fields = try hws_fields(raw)
+    defer fields.destroy()
+    return Ok(HwsTraceImport {
+        file: try hws_text(fields, "file"), source: try hws_text(fields, "source_package"),
+        target: try hws_text(fields, "target_package"), is_lazy: try hws_bool(fields, "is_lazy"),
+    })
+}
+
+pub fn hws_parse_trace_symbols(raw: String) -> Result[HwsTraceSymbols, String] {
+    let fields = try hws_fields(raw)
+    defer fields.destroy()
+    if (try hws_text(fields, "schema")) != "keel.wasm-trace-symbols.v1" { return Err("unexpected WASM JSON schema") }
+    let mut symbols = hws_new_trace(if hws_get(fields, "target") == "" { "" } else { try hws_text(fields, "target") })
+    let mut complete = false
+    defer { if !complete { hws_destroy_trace_symbols(symbols) } }
+    symbols.build_id = try hws_text(fields, "build_id")
+    symbols.entry = try hws_text(fields, "entry")
+    symbols.monolithic = try hws_uint(fields, "monolithic_app_bytes", HWS_MAX_BYTES)
+    symbols.eager_std = try hws_uint(fields, "eager_std_bytes", HWS_MAX_BYTES)
+    symbols.monolithic_gzip = try hws_optional_uint(fields, "monolithic_wasm_gzip_bytes", HWS_MAX_BYTES)
+    symbols.loader_gzip = try hws_optional_uint(fields, "layered_loader_gzip_bytes", HWS_MAX_BYTES)
+    let packages = try hws_items(hws_get(fields, "packages"))
+    defer packages.destroy()
+    for record in packages { symbols.packages.push(try hws_trace_package(record)) }
+    let functions = try hws_items(hws_get(fields, "functions"))
+    defer functions.destroy()
+    for record in functions { symbols.functions.push(try hws_trace_function(record)) }
+    let imports = try hws_items(hws_get(fields, "imports"))
+    defer imports.destroy()
+    for record in imports { symbols.imports.push(try hws_trace_import(record)) }
+    let hashes = try hws_fields(hws_get(fields, "source_hashes"))
+    defer hashes.destroy()
+    for field in hashes { symbols.source_hashes.push(hws_field(field.key, try hws_string(field.value))) }
+    complete = true
+    return Ok(symbols)
+}
+
+fn hws_option_field(key: String, number: Option[i64]) -> String {
+    let Some(value) = number else { return "" }
+    return "," + hws_quote(key) + ":" + i64_text(value)
+}
+
+fn hws_trace_package_json(package: HwsTracePackage) -> String {
+    return "{\"name\":" + hws_quote(package.name) + ",\"layer\":" + hws_quote(hws_layer_name(package.layer)) +
+        ",\"raw_bytes\":" + i64_text(package.raw_bytes) + hws_option_field("gzip_bytes", package.gzip) + "}"
+}
+
+fn hws_trace_function_json(function: HwsTraceFunction) -> String {
+    let calls = Vec[String].new()
+    defer calls.destroy()
+    for site in function.calls {
+        calls.push("{\"callee_fn_id\":" + i64_text(site.callee) + ",\"suspendable_boundary\":" +
+            bmeta_bool(site.boundary) + ",\"line\":" + i64_text(site.line) + "}")
+    }
+    let call_json = hws_raw_array(calls)
+    return "{\"fn_id\":" + i64_text(function.id) + ",\"name\":" + hws_quote(function.name) +
+        ",\"package\":" + hws_quote(function.package) + ",\"file\":" + hws_quote(function.file) +
+        ",\"line\":" + i64_text(function.line) + ",\"raw_bytes\":" + i64_text(function.raw_bytes) +
+        ",\"no_suspend\":" + bmeta_bool(function.no_suspend) + ",\"calls\":" + call_json +
+        ",\"is_no_suspend\":" + bmeta_bool(function.no_suspend) + ",\"static_callees\":" + call_json +
+        ",\"is_pub\":" + bmeta_bool(function.is_pub) + ",\"layer\":" + hws_quote(hws_layer_name(function.layer)) + "}"
+}
+
+pub fn hws_trace_symbols_json(symbols: HwsTraceSymbols) -> String {
+    let packages = Vec[String].new()
+    let functions = Vec[String].new()
+    let imports = Vec[String].new()
+    let hashes = Vec[HpsJsonField].new()
+    defer packages.destroy()
+    defer functions.destroy()
+    defer imports.destroy()
+    defer hashes.destroy()
+    for package in symbols.packages { packages.push(hws_trace_package_json(package)) }
+    for function in symbols.functions { functions.push(hws_trace_function_json(function)) }
+    for site in symbols.imports {
+        imports.push("{\"file\":" + hws_quote(site.file) + ",\"source_package\":" + hws_quote(site.source) +
+            ",\"target_package\":" + hws_quote(site.target) + ",\"is_lazy\":" + bmeta_bool(site.is_lazy) + "}")
+    }
+    for hash in symbols.source_hashes { hashes.push(hws_field(hash.key, hws_quote(hash.value))) }
+    hashes.sort_by(|a: HpsJsonField, b: HpsJsonField| { return build_less(a.key, b.key) })
+    return "{\"schema\":\"keel.wasm-trace-symbols.v1\",\"build_id\":" + hws_quote(symbols.build_id) +
+        ",\"entry\":" + hws_quote(symbols.entry) + ",\"monolithic_app_bytes\":" + i64_text(symbols.monolithic) +
+        ",\"eager_std_bytes\":" + i64_text(symbols.eager_std) + ",\"packages\":" + hws_raw_array(packages) +
+        ",\"functions\":" + hws_raw_array(functions) + ",\"imports\":" + hws_raw_array(imports) +
+        ",\"source_hashes\":" + hws_object(hashes) + ",\"target\":" + hws_quote(symbols.target) +
+        hws_option_field("monolithic_wasm_gzip_bytes", symbols.monolithic_gzip) +
+        hws_option_field("layered_loader_gzip_bytes", symbols.loader_gzip) + "}\n"
+}
+
+pub fn hws_trace_fingerprint(mut symbols: HwsTraceSymbols, artifact: String) -> String {
+    symbols.build_id = ""
+    return blake3_hex(hws_trace_symbols_json(symbols) + artifact)
+}
+
+pub struct HwsRewrite { pub file: String, pub target: String, pub make_lazy: bool }
+pub struct HwsGroup { pub name: String, pub members: Vec[String] }
+pub struct HwsSplitPlan {
+    pub build_id: String, pub entry: String, pub lazy_packages: Vec[String], pub eager_packages: Vec[String],
+    pub groups: Vec[HwsGroup], pub prefetch: Vec[HwsGroup], pub rewrites: Vec[HwsRewrite], pub rationale: String,
+}
+
+fn hws_new_split_plan(build_id: String, entry: String) -> HwsSplitPlan {
+    return HwsSplitPlan {
+        build_id: build_id, entry: entry, lazy_packages: Vec[String].new(), eager_packages: Vec[String].new(),
+        groups: Vec[HwsGroup].new(), prefetch: Vec[HwsGroup].new(), rewrites: Vec[HwsRewrite].new(), rationale: "",
+    }
+}
+
+pub fn hws_destroy_split_plan(plan: HwsSplitPlan) {
+    for group in plan.groups { group.members.destroy() }
+    for hint in plan.prefetch { hint.members.destroy() }
+    let lazy_packages = plan.lazy_packages
+    let eager_packages = plan.eager_packages
+    let groups = plan.groups
+    let prefetch = plan.prefetch
+    let rewrites = plan.rewrites
+    lazy_packages.destroy()
+    eager_packages.destroy()
+    groups.destroy()
+    prefetch.destroy()
+    rewrites.destroy()
+}
+
+fn hws_parse_groups(raw: String, groups: Vec[HwsGroup]) -> Result[void, String] {
+    let fields = try hws_fields(raw)
+    defer fields.destroy()
+    for field in fields { groups.push(HwsGroup { name: field.key, members: try hws_strings(field.value) }) }
+    return Ok(void)
+}
+
+fn hws_parse_rewrite(raw: String) -> Result[HwsRewrite, String] {
+    let fields = try hws_fields(raw)
+    defer fields.destroy()
+    return Ok(HwsRewrite {
+        file: try hws_text(fields, "file"), target: try hws_text(fields, "target_package"),
+        make_lazy: try hws_bool(fields, "make_lazy"),
+    })
+}
+
+pub fn hws_parse_split_plan(raw: String) -> Result[HwsSplitPlan, String] {
+    let fields = try hws_fields(raw)
+    defer fields.destroy()
+    if (try hws_text(fields, "schema")) != "keel.wasm-split-plan.v1" { return Err("unexpected WASM JSON schema") }
+    let mut plan = hws_new_split_plan(try hws_text(fields, "build_id"), try hws_text(fields, "entry"))
+    let mut complete = false
+    defer { if !complete { hws_destroy_split_plan(plan) } }
+    let lazy_packages = try hws_strings(hws_get(fields, "lazy_packages"))
+    defer lazy_packages.destroy()
+    for name in lazy_packages { plan.lazy_packages.push(name) }
+    let eager_packages = try hws_strings(hws_get(fields, "eager_packages"))
+    defer eager_packages.destroy()
+    for name in eager_packages { plan.eager_packages.push(name) }
+    try hws_parse_groups(hws_get(fields, "package_groups"), plan.groups)
+    try hws_parse_groups(hws_get(fields, "prefetch_hints"), plan.prefetch)
+    let rewrites = try hws_items(hws_get(fields, "rewrite_imports"))
+    defer rewrites.destroy()
+    for row in rewrites { plan.rewrites.push(try hws_parse_rewrite(row)) }
+    plan.rationale = try hws_text(fields, "rationale")
+    complete = true
+    return Ok(plan)
+}
+
+fn hws_groups_json(groups: Vec[HwsGroup]) -> String {
+    let fields = Vec[HpsJsonField].new()
+    defer fields.destroy()
+    for group in groups { fields.push(hws_field(group.name, hps_json_array(group.members))) }
+    fields.sort_by(|a: HpsJsonField, b: HpsJsonField| { return build_less(a.key, b.key) })
+    return hws_object(fields)
+}
+
+pub fn hws_split_plan_json(plan: HwsSplitPlan) -> String {
+    let rewrites = Vec[String].new()
+    defer rewrites.destroy()
+    for rewrite in plan.rewrites {
+        rewrites.push("{\"file\":" + hws_quote(rewrite.file) + ",\"target_package\":" + hws_quote(rewrite.target) +
+            ",\"make_lazy\":" + bmeta_bool(rewrite.make_lazy) + "}")
+    }
+    return "{\"schema\":\"keel.wasm-split-plan.v1\",\"build_id\":" + hws_quote(plan.build_id) +
+        ",\"entry\":" + hws_quote(plan.entry) + ",\"lazy_packages\":" + hps_json_array(plan.lazy_packages) +
+        ",\"eager_packages\":" + hps_json_array(plan.eager_packages) + ",\"package_groups\":" + hws_groups_json(plan.groups) +
+        ",\"prefetch_hints\":" + hws_groups_json(plan.prefetch) + ",\"rewrite_imports\":" + hws_raw_array(rewrites) +
+        ",\"rationale\":" + hws_quote(plan.rationale) + "}\n"
+}
+
+pub struct HwsSplitError {
+    pub code: String, pub package: String, pub file: String, pub line: i64, pub message: String, pub hint: String,
+}
+pub struct HwsSavings {
+    pub monolith_gzip: i64, pub overhead_gzip: i64, pub deferred_gzip: i64, pub delta: i64,
+    pub recommendation: String, pub reason: String,
+}
+pub struct HwsValidation {
+    pub errors: Vec[HwsSplitError], pub first_load: Vec[String],
+    pub before: i64, pub after: i64, pub savings: HwsSavings,
+}
+
+fn hws_new_validation() -> HwsValidation {
+    return HwsValidation {
+        errors: Vec[HwsSplitError].new(), first_load: Vec[String].new(), before: 0, after: 0,
+        savings: HwsSavings { monolith_gzip: 0, overhead_gzip: 0, deferred_gzip: 0, delta: 0,
+            recommendation: "keep_monolith", reason: "" },
+    }
+}
+
+pub fn hws_destroy_validation(validation: HwsValidation) {
+    let errors = validation.errors
+    let first_load = validation.first_load
+    errors.destroy()
+    first_load.destroy()
+}
+
+fn hws_error(result: HwsValidation, code: String, package: String, file: String, line: i64, message: String, hint: String) {
+    result.errors.push(HwsSplitError { code: code, package: package, file: file, line: line, message: message, hint: hint })
+}
+
+fn hws_savings_json(savings: HwsSavings) -> String {
+    return ",\"estimated_monolith_wasm_gzip_bytes\":" + i64_text(savings.monolith_gzip) +
+        ",\"estimated_layered_overhead_gzip_bytes\":" + i64_text(savings.overhead_gzip) +
+        ",\"estimated_cold_deferred_bytes\":" + i64_text(savings.deferred_gzip) +
+        ",\"estimated_first_load_delta_bytes\":" + i64_text(savings.delta) +
+        ",\"net_savings_positive\":" + bmeta_bool(savings.delta < 0) +
+        ",\"recommendation\":" + hws_quote(savings.recommendation) +
+        ",\"recommendation_reason\":" + hws_quote(savings.reason) + ",\"warnings\":" +
+        (if savings.delta >= 0 && savings.reason != "" { "[" + hws_quote(savings.reason) + "]" } else { "[]" })
+}
+
+fn hws_percent(bytes: i64, total: i64) -> f64 {
+    return if total == 0 { 0.0 } else { 100.0 * (builtin.lossy_to[f64](bytes) / builtin.lossy_to[f64](total)) }
+}
+
+fn hws_f64_json(value: f64) -> String {
+    let mut builder = JsonBuilder.create()
+    defer builder.close()
+    builder.begin_array()
+    builder.elem_f64(value)
+    builder.end_array()
+    let array = builder.finish()
+    return build_text_slice(array, 1, array.len - 1)
+}
+
+pub fn hws_validation_json(result: HwsValidation) -> String {
+    let errors = Vec[String].new()
+    defer errors.destroy()
+    for error in result.errors {
+        errors.push("{\"code\":" + hws_quote(error.code) + ",\"package\":" + hws_quote(error.package) +
+            ",\"file\":" + hws_quote(error.file) + ",\"line\":" + i64_text(error.line) +
+            ",\"message\":" + hws_quote(error.message) + ",\"hint\":" + hws_quote(error.hint) + "}")
+    }
+    let saved = result.before - result.after
+    let valid = result.errors.is_empty()
+    return "{\"ok\":" + bmeta_bool(valid) + ",\"errors\":" + hws_raw_array(errors) +
+        ",\"before_first_load_bytes\":" + i64_text(result.before) +
+        ",\"after_first_load_bytes\":" + i64_text(result.after) +
+        ",\"saved_bytes\":" + i64_text(if valid { saved } else { 0 }) +
+        ",\"saved_pct\":" + hws_f64_json(if valid { hws_percent(saved, result.before) } else { 0.0 }) +
+        hws_savings_json(result.savings) + "}\n"
+}
+
+fn hws_static_layer(package: HwsTracePackage) -> i64 {
+    if build_text_starts(package.name, "keel_rt_") { return 0 }
+    if hws_is_standard(package.name) { return 1 }
+    return package.layer
+}
+
+fn hws_add_bytes(a: i64, b: i64) -> Result[i64, String] {
+    if a < 0 || b < 0 || b > HWS_MAX_BYTES - a { return Err("WASM byte total exceeds int64 range") }
+    return Ok(a + b)
+}
+
+fn hws_link_key(file: String, target: String) -> String {
+    return i64_text(file.len) + ":" + file + target
+}
+
+struct HwsTraceIndex {
+    packages: HashMap[String, HwsTracePackage], functions: HashMap[i64, HwsTraceFunction],
+    names: Vec[String], function_ids: Vec[i64], owners: HashMap[String, String],
+    incoming: HashMap[String, Vec[HwsTraceImport]], baseline: Vec[String], routes: Vec[String],
+    function_bytes: i64, package_bytes: i64,
+}
+
+fn hws_destroy_trace_index(index: HwsTraceIndex) {
+    for name in index.names {
+        let Some(sites) = index.incoming.get(name) else { continue }
+        sites.destroy()
+    }
+    let packages = index.packages
+    let functions = index.functions
+    let names = index.names
+    let function_ids = index.function_ids
+    let owners = index.owners
+    let incoming = index.incoming
+    let baseline = index.baseline
+    let routes = index.routes
+    packages.destroy()
+    functions.destroy()
+    names.destroy()
+    function_ids.destroy()
+    owners.destroy()
+    incoming.destroy()
+    baseline.destroy()
+    routes.destroy()
+}
+
+fn hws_expand(roots: Vec[String], deps: HashMap[String, Vec[String]], groups: HashMap[String, Vec[String]],
+    selected: Vec[String]) {
+    let pending = roots.clone()
+    defer pending.destroy()
+    let seen = HashMap[String, bool].new()
+    defer seen.destroy()
+    while !pending.is_empty() {
+        let name = pending.pop() ?? { "" }
+        if seen.contains(name) { continue }
+        seen.insert(name, true)
+        selected.push(name)
+        if let Some(direct) = deps.get(name) { for dep in direct { pending.push(dep) } }
+        if let Some(peers) = groups.get(name) { for peer in peers { pending.push(peer) } }
+    }
+}
+
+fn hws_trace_graph(symbols: HwsTraceSymbols, roots: Vec[String], index: HwsTraceIndex) -> Result[void, String] {
+    let deps = HashMap[String, Vec[String]].new()
+    let groups = HashMap[String, Vec[String]].new()
+    defer deps.destroy()
+    defer groups.destroy()
+    for name in index.names { deps.insert(name, Vec[String].new()) }
+    defer {
+        for name in index.names { if let Some(list) = deps.get(name) { list.destroy() } }
+    }
+    for site in symbols.imports {
+        let Some(incoming) = index.incoming.get(site.target) else { return Err("unknown package in trace import") }
+        let Some(direct) = deps.get(site.source) else { return Err("unknown package in trace import") }
+        incoming.push(site)
+        if site.is_lazy { hpb_unique(index.routes, site.target) }
+        else { direct.push(site.target) }
+        if site.file == "" { continue }
+        if !hws_project_source(site.file) { return Err("trace import path must be a project-relative .keel file") }
+        let key = hws_link_key(site.file, site.target)
+        if (index.owners.get(key) ?? { site.source }) != site.source { return Err("ambiguous trace import owner") }
+        index.owners.insert(key, site.source)
+    }
+    index.routes.sort_by(|a: String, b: String| { return build_less(a, b) })
+    hws_expand(roots, deps, groups, index.baseline)
+    return Ok(void)
+}
+
+fn hws_trace_index(symbols: HwsTraceSymbols) -> Result[HwsTraceIndex, String] {
+    if symbols.build_id == "" { return Err("missing trace symbols build_id") }
+    let mut index = HwsTraceIndex {
+        packages: HashMap[String, HwsTracePackage].new(), functions: HashMap[i64, HwsTraceFunction].new(),
+        names: Vec[String].new(), function_ids: Vec[i64].new(), owners: HashMap[String, String].new(),
+        incoming: HashMap[String, Vec[HwsTraceImport]].new(), baseline: Vec[String].new(), routes: Vec[String].new(),
+        function_bytes: 0, package_bytes: 0,
+    }
+    let mut complete = false
+    defer { if !complete { hws_destroy_trace_index(index) } }
+    let roots = Vec[String].new()
+    defer roots.destroy()
+    roots.push(symbols.entry)
+    for package in symbols.packages {
+        if package.name == "" || package.layer < 0 || package.layer > 3 || index.packages.contains(package.name) {
+            return Err("invalid or duplicate trace package")
+        }
+        index.packages.insert(package.name, package)
+        index.names.push(package.name)
+        index.incoming.insert(package.name, Vec[HwsTraceImport].new())
+        index.package_bytes = try hws_add_bytes(index.package_bytes, package.raw_bytes)
+        if hws_static_layer(package) == 0 || package.name == HWS_STD_CORE { roots.push(package.name) }
+    }
+    let Some(entry) = index.packages.get(symbols.entry) else { return Err("missing or immutable trace entry") }
+    if hws_static_layer(entry) < 2 { return Err("missing or immutable trace entry") }
+    for function in symbols.functions {
+        if function.id == HWS_LIMIT || !index.packages.contains(function.package) || index.functions.contains(function.id) {
+            return Err("invalid or duplicate trace function")
+        }
+        index.functions.insert(function.id, function)
+        index.function_ids.push(function.id)
+        index.function_bytes = try hws_add_bytes(index.function_bytes, function.raw_bytes)
+    }
+    for function in symbols.functions {
+        for call in function.calls {
+            if !index.functions.contains(call.callee) { return Err("unknown static callee function id") }
+        }
+    }
+    index.names.sort_by(|a: String, b: String| { return build_less(a, b) })
+    index.function_ids.sort_by(|a: i64, b: i64| { return a < b })
+    try hws_trace_graph(symbols, roots, index)
+    for hash in symbols.source_hashes {
+        if !hws_project_source(hash.key) || !hws_digest(hash.value) { return Err("invalid trace source fingerprint") }
+    }
+    let _total = try hws_add_bytes(symbols.monolithic, symbols.eager_std)
+    complete = true
+    return Ok(index)
+}
+
+struct HwsConstraint {
+    caller: String, caller_file: String, caller_line: i64, target: String, file: String, line: i64,
+}
+
+fn hws_constraints(index: HwsTraceIndex) -> Vec[HwsConstraint] {
+    let constraints = Vec[HwsConstraint].new()
+    for id in index.function_ids {
+        let Some(root) = index.functions.get(id) else { continue }
+        if !root.no_suspend { continue }
+        let pending = Vec[i64].new()
+        let cuts = Vec[HwsConstraint].new()
+        let seen = HashMap[i64, bool].new()
+        defer pending.destroy()
+        defer cuts.destroy()
+        defer seen.destroy()
+        pending.push(id)
+        while !pending.is_empty() {
+            let next = pending.pop() ?? { -1 }
+            if seen.contains(next) { continue }
+            seen.insert(next, true)
+            let Some(caller) = index.functions.get(next) else { continue }
+            for call in caller.calls {
+                if call.boundary { continue }
+                pending.push(call.callee)
+                let Some(callee) = index.functions.get(call.callee) else { continue }
+                if caller.package == callee.package { continue }
+                cuts.push(HwsConstraint {
+                    caller: root.name, caller_file: root.file, caller_line: root.line, target: callee.package,
+                    file: caller.file, line: if call.line != 0 { call.line } else { caller.line },
+                })
+            }
+        }
+        cuts.sort_by(|a: HwsConstraint, b: HwsConstraint| {
+            if a.target != b.target { return build_less(a.target, b.target) }
+            if a.file != b.file { return build_less(a.file, b.file) }
+            return a.line < b.line
+        })
+        let mut last = HwsConstraint { caller: "", caller_file: "", caller_line: 0, target: "", file: "", line: -1 }
+        for cut in cuts {
+            if cut.target != last.target || cut.file != last.file || cut.line != last.line { constraints.push(cut) }
+            last = cut
+        }
+    }
+    return constraints
+}
+
+fn hws_known(index: HwsTraceIndex, report: HwsValidation, name: String, file: String) -> bool {
+    if index.packages.contains(name) { return true }
+    hws_error(report, "E_SPLIT_UNKNOWN_PKG", name, file, 0, "Unknown WASM package", "Use a package from the trace symbols.")
+    return false
+}
+
+fn hws_mutable(index: HwsTraceIndex, report: HwsValidation, name: String, file: String) {
+    let Some(package) = index.packages.get(name) else { return }
+    if hws_static_layer(package) >= 2 { return }
+    hws_error(report, "E_SPLIT_IMMUTABLE", name, file, 0, "Static WASM package cannot change layers or import mode",
+        "Keep the published static chunk intact and defer its consumers.")
+}
+
+fn hws_estimated_gzip(raw: i64) -> i64 { return raw / 2 + raw % 2 }
+
+fn hws_trace_gzip(index: HwsTraceIndex, name: String) -> i64 {
+    let Some(package) = index.packages.get(name) else { return 0 }
+    return package.gzip ?? { hws_estimated_gzip(package.raw_bytes) }
+}
+
+fn hws_estimate_savings(symbols: HwsTraceSymbols, index: HwsTraceIndex, first_load: Vec[String],
+    lazy_packages: Vec[String], before: i64) -> Result[HwsSavings, String] {
+    let monolith = symbols.monolithic_gzip ?? { hws_estimated_gzip(before) }
+    let mut deferred = 0
+    let mut overhead = 0
+    let mut baseline_gzip = 0
+    for name in index.baseline {
+        let bytes = hws_trace_gzip(index, name)
+        baseline_gzip = try hws_add_bytes(baseline_gzip, bytes)
+        if !hpb_contains(first_load, name) { deferred = try hws_add_bytes(deferred, bytes) }
+        if hpb_contains(lazy_packages, name) && !hpb_contains(index.routes, name) {
+            overhead = try hws_add_bytes(overhead, 256)
+        }
+    }
+    for name in first_load {
+        if !hpb_contains(index.baseline, name) { overhead = try hws_add_bytes(overhead, hws_trace_gzip(index, name)) }
+    }
+    let already_layered = !index.routes.is_empty()
+    if !already_layered {
+        if baseline_gzip > monolith { overhead = try hws_add_bytes(overhead, baseline_gzip - monolith) }
+        overhead = try hws_add_bytes(overhead, symbols.loader_gzip ?? { 3000 })
+    }
+    let delta = overhead - deferred
+    let recommendation = if delta < 0 { "split" } else if already_layered { "keep_monolith" } else { "keep_standalone" }
+    let reason = if delta < 0 { "Deferred gzip bytes exceed the estimated first-load overhead." }
+        else if deferred == 0 { "The plan defers no first-load bytes." }
+        else { "Deferred gzip bytes do not exceed the estimated first-load overhead." }
+    return Ok(HwsSavings { monolith_gzip: monolith, overhead_gzip: overhead, deferred_gzip: deferred,
+        delta: delta, recommendation: recommendation, reason: reason })
+}
+
+fn hws_validate_modes(plan: HwsSplitPlan, entry: String, index: HwsTraceIndex, report: HwsValidation,
+    lazy_packages: Vec[String], eager_packages: Vec[String], groups: HashMap[String, Vec[String]],
+    rewrites: HashMap[String, bool]) {
+    for name in lazy_packages {
+        if !hws_known(index, report, name, "") { continue }
+        hws_mutable(index, report, name, "")
+        if name == entry { hws_error(report, "E_SPLIT_ENTRY", name, "", 0, "The entry package cannot be lazy", "Keep the entry on the first load.") }
+        if hpb_contains(eager_packages, name) { hws_error(report, "E_SPLIT_MODE", name, "", 0, "Package is both lazy and eager", "Choose one load mode.") }
+    }
+    for name in eager_packages { let _known = hws_known(index, report, name, "") }
+    for group in plan.groups {
+        if group.name == "" || group.members.is_empty() {
+            hws_error(report, "E_SPLIT_GROUP", "", "", 0, "A co-fetch group needs an ID and a package", "Name and populate the group.")
+        }
+        for name in group.members {
+            if !hws_known(index, report, name, "") { continue }
+            hws_mutable(index, report, name, "")
+            if groups.contains(name) {
+                hws_error(report, "E_SPLIT_GROUP", name, "", 0, "Package appears in multiple group positions",
+                    "Include each package in at most one co-fetch group.")
+            } else { groups.insert(name, group.members) }
+        }
+    }
+    for hint in plan.prefetch {
+        if hint.name == "" { hws_error(report, "E_SPLIT_PREFETCH", "", "", 0, "Empty prefetch route", "Use a route or interaction name.") }
+        for name in hint.members { let _known = hws_known(index, report, name, "") }
+    }
+    for edit in plan.rewrites {
+        if !hws_known(index, report, edit.target, edit.file) { continue }
+        let key = hws_link_key(edit.file, edit.target)
+        let owner = index.owners.get(key) ?? { "" }
+        if !hws_project_source(edit.file) || owner == "" {
+            hws_error(report, "E_SPLIT_IMPORT", edit.target, edit.file, 0, "No recorded import at this source path",
+                "Use a project-relative import site from the trace symbols.")
+            continue
+        }
+        hws_mutable(index, report, owner, edit.file)
+        hws_mutable(index, report, edit.target, edit.file)
+        if edit.make_lazy != hpb_contains(lazy_packages, edit.target) {
+            hws_error(report, "E_SPLIT_MODE", edit.target, edit.file, 0, "Import rewrite conflicts with its package load mode",
+                "Match make_lazy to lazy_packages.")
+        }
+        if rewrites.contains(key) {
+            hws_error(report, "E_SPLIT_IMPORT", edit.target, edit.file, 0, "Duplicate import rewrite",
+                "Specify only one rewrite per file and target package.")
+        } else { rewrites.insert(key, edit.make_lazy) }
+    }
+}
+
+fn hws_projected_layer(index: HwsTraceIndex, entry: String, lazy_packages: Vec[String], name: String) -> i64 {
+    let Some(package) = index.packages.get(name) else { return 2 }
+    let layer = hws_static_layer(package)
+    if layer < 2 { return layer }
+    return if name == entry || hpb_contains(lazy_packages, name) { 3 } else { 2 }
+}
+
+fn hws_validate_graph(symbols: HwsTraceSymbols, index: HwsTraceIndex, report: HwsValidation,
+    lazy_packages: Vec[String], rewrites: HashMap[String, bool], deps: HashMap[String, Vec[String]]) {
+    for name in index.names { deps.insert(name, Vec[String].new()) }
+    for site in symbols.imports {
+        let is_lazy = rewrites.get(hws_link_key(site.file, site.target)) ?? { site.is_lazy }
+        if is_lazy {
+            hws_mutable(index, report, site.source, site.file)
+            hws_mutable(index, report, site.target, site.file)
+        }
+        if is_lazy != hpb_contains(lazy_packages, site.target) {
+            hws_error(report, "E_SPLIT_IMPORT", site.target, site.file, 0, "Import mode disagrees with the split plan",
+                "Account for all incoming imports of this route in rewrite_imports.")
+        }
+        if !is_lazy {
+            if let Some(direct) = deps.get(site.source) { hpb_unique(direct, site.target) }
+        }
+    }
+    let waiting = HashMap[String, i64].new()
+    let dependents = HashMap[String, Vec[String]].new()
+    let ready = Vec[String].new()
+    defer waiting.destroy()
+    defer dependents.destroy()
+    defer ready.destroy()
+    for name in index.names { dependents.insert(name, Vec[String].new()) }
+    defer {
+        for name in index.names { if let Some(pending) = dependents.get(name) { pending.destroy() } }
+    }
+    for name in index.names {
+        let Some(direct) = deps.get(name) else { continue }
+        let layer = hws_projected_layer(index, symbols.entry, lazy_packages, name)
+        let base = if layer == 0 || name == HWS_STD_CORE { HWS_RUNTIME } else { HWS_STD_CORE }
+        if name != base && deps.contains(base) { hpb_unique(direct, base) }
+        direct.sort_by(|a: String, b: String| { return build_less(a, b) })
+        waiting.insert(name, direct.len())
+        if direct.is_empty() { ready.push(name) }
+        for dep in direct {
+            if let Some(pending) = dependents.get(dep) { pending.push(name) }
+        }
+    }
+    let mut at = 0
+    while at < ready.len() {
+        let name = ready.index_get(at)
+        at += 1
+        let Some(pending) = dependents.get(name) else { continue }
+        for dependent in pending {
+            let count = (waiting.get(dependent) ?? { 0 }) - 1
+            waiting.insert(dependent, count)
+            if count == 0 { ready.push(dependent) }
+        }
+    }
+    if ready.len() != index.names.len() {
+        hws_error(report, "E_SPLIT_CYCLE", "", "", 0, "Eager WASM imports contain a cycle", "Break the cycle at a safe lazy import boundary.")
+    }
+    for name in index.names {
+        let Some(direct) = deps.get(name) else { continue }
+        let layer = hws_projected_layer(index, symbols.entry, lazy_packages, name)
+        for dep in direct {
+            let dep_layer = hws_projected_layer(index, symbols.entry, lazy_packages, dep)
+            if dep_layer > layer || dep_layer == 3 {
+                hws_error(report, "E_SPLIT_LAYER", dep, "", 0, "Invalid eager WASM dependency from " + name,
+                    "Preserve the RFC-0002 eager dependency order.")
+            }
+        }
+    }
+}
+
+fn hws_check_plan(plan: HwsSplitPlan, symbols: HwsTraceSymbols, index: HwsTraceIndex, constraints: Vec[HwsConstraint]) -> Result[HwsValidation, String] {
+    let mut report = hws_new_validation()
+    let mut complete = false
+    defer { if !complete { hws_destroy_validation(report) } }
+    report.before = try hws_add_bytes(symbols.monolithic, symbols.eager_std)
+    if plan.build_id != symbols.build_id {
+        hws_error(report, "E_SPLIT_BUILD_ID", "", "", 0, "Split plan and compiler metadata identify different builds",
+            "Analyze a trace from the current build.")
+    }
+    if plan.entry != symbols.entry {
+        let _known = hws_known(index, report, plan.entry, "")
+        hws_error(report, "E_SPLIT_ENTRY", plan.entry, "", 0, "Split plan must preserve the build entry", "Use the entry recorded in the trace symbols.")
+    }
+    let lazy_packages = hws_sorted_unique(plan.lazy_packages)
+    let eager_packages = hws_sorted_unique(plan.eager_packages)
+    let groups = HashMap[String, Vec[String]].new()
+    let rewrites = HashMap[String, bool].new()
+    let deps = HashMap[String, Vec[String]].new()
+    defer lazy_packages.destroy()
+    defer eager_packages.destroy()
+    defer groups.destroy()
+    defer rewrites.destroy()
+    defer deps.destroy()
+    defer { for name in index.names { if let Some(direct) = deps.get(name) { direct.destroy() } } }
+    hws_validate_modes(plan, symbols.entry, index, report, lazy_packages, eager_packages, groups, rewrites)
+    hws_validate_graph(symbols, index, report, lazy_packages, rewrites, deps)
+    for cut in constraints {
+        if !hpb_contains(lazy_packages, cut.target) { continue }
+        hws_error(report, "E0920", cut.target, cut.file, cut.line, "@no_suspend function " + cut.caller + " can reach this lazy import",
+            "Keep the dependency eager or introduce a compiler-proven suspendable boundary.")
+    }
+    if report.errors.is_empty() {
+        let roots = eager_packages.clone()
+        defer roots.destroy()
+        roots.push(symbols.entry)
+        for hint in plan.prefetch {
+            if hint.name == symbols.entry { for name in hint.members { roots.push(name) } }
+        }
+        for name in index.names {
+            if hws_projected_layer(index, symbols.entry, lazy_packages, name) == 0 || name == HWS_STD_CORE { roots.push(name) }
+        }
+        hws_expand(roots, deps, groups, report.first_load)
+        for name in report.first_load {
+            if let Some(package) = index.packages.get(name) { report.after = try hws_add_bytes(report.after, package.raw_bytes) }
+        }
+        report.savings = try hws_estimate_savings(symbols, index, report.first_load, lazy_packages, report.before)
+    }
+    complete = true
+    return Ok(report)
+}
+
+pub fn hws_validate_split_plan(plan: HwsSplitPlan, symbols: HwsTraceSymbols) -> HwsValidation {
+    let checked = hws_validate_split(plan, symbols) catch reason {
+        let report = hws_new_validation()
+        hws_error(report, "E_SPLIT_SYMBOLS", "", "", 0, reason, "Regenerate the trace symbols.")
+        return report
+    }
+    return checked
+}
+
+fn hws_validate_split(plan: HwsSplitPlan, symbols: HwsTraceSymbols) -> Result[HwsValidation, String] {
+    let index = try hws_trace_index(symbols)
+    defer hws_destroy_trace_index(index)
+    let constraints = hws_constraints(index)
+    defer constraints.destroy()
+    return hws_check_plan(plan, symbols, index, constraints)
+}
+
+struct HwsPhase { name: String, start: f64, end: f64 }
+struct HwsHit { id: i64, order: i64, time: f64, phase: String, caller: i64, count: u64, phase_index: Option[i64] }
+struct HwsRuntimeTrace { id: String, phases: Vec[HwsPhase], hits: Vec[HwsHit] }
+
+fn hws_destroy_runtime_trace(trace: HwsRuntimeTrace) {
+    let phases = trace.phases
+    let hits = trace.hits
+    phases.destroy()
+    hits.destroy()
+}
+
+fn hws_f64(fields: Vec[HpsJsonField], key: String) -> Result[f64, String] {
+    let cursor = JsonCursor.create(hws_get(fields, key))
+    let value = cursor.read_f64() catch { return Err(key + ": invalid WASM JSON number") }
+    cursor.expect_eof() catch { return Err(key + ": invalid WASM JSON number") }
+    return Ok(value)
+}
+
+fn hws_phase(raw: String) -> Result[HwsPhase, String] {
+    let fields = try hws_fields(raw)
+    defer fields.destroy()
+    return Ok(HwsPhase { name: try hws_text(fields, "name"), start: try hws_f64(fields, "start_ms"), end: try hws_f64(fields, "end_ms") })
+}
+
+fn hws_hit(raw: String) -> Result[HwsHit, String] {
+    let fields = try hws_fields(raw)
+    defer fields.destroy()
+    let count = hps_unsigned(hws_get(fields, "hit_count")) ?? { return Err("hit_count: invalid WASM JSON number") }
+    return Ok(HwsHit {
+        id: try hws_uint(fields, "fn_id", HWS_LIMIT), order: try hws_uint(fields, "first_call_order", HWS_MAX_BYTES),
+        time: try hws_f64(fields, "first_call_ms"), phase: try hws_text(fields, "phase"),
+        caller: try hws_uint(fields, "caller_fn_id", HWS_LIMIT), count: count,
+        phase_index: try hws_optional_uint(fields, "phase_index", HWS_LIMIT),
+    })
+}
+
+fn hws_runtime_trace(raw: String) -> Result[HwsRuntimeTrace, String] {
+    let fields = try hws_fields(raw)
+    defer fields.destroy()
+    if (try hws_text(fields, "schema")) != "keel.wasm-trace.v1" { return Err("unexpected WASM JSON schema") }
+    let trace = HwsRuntimeTrace { id: try hws_text(fields, "build_id"), phases: Vec[HwsPhase].new(), hits: Vec[HwsHit].new() }
+    let mut complete = false
+    defer { if !complete { hws_destroy_runtime_trace(trace) } }
+    let phases = try hws_items(hws_get(fields, "phases"))
+    let hits = try hws_items(hws_get(fields, "hits"))
+    defer phases.destroy()
+    defer hits.destroy()
+    for row in phases { trace.phases.push(try hws_phase(row)) }
+    for row in hits { trace.hits.push(try hws_hit(row)) }
+    if trace.phases.is_empty() || trace.hits.len() != (try hws_uint(fields, "total_unique_functions", HWS_MAX_BYTES)) {
+        return Err("missing trace phases or inconsistent function count")
+    }
+    trace.hits.sort_by(|a: HwsHit, b: HwsHit| { return a.order < b.order })
+    complete = true
+    return Ok(trace)
+}
+
+struct HwsTouch { hit: HwsHit, phase: i64 }
+
+fn hws_first_touches(trace: HwsRuntimeTrace, index: HwsTraceIndex, touches: HashMap[i64, HwsTouch],
+    package_phase: HashMap[String, i64]) -> Result[void, String] {
+    let mut end = 0.0
+    let last_phase = HashMap[String, i64].new()
+    let next_same = HashMap[i64, i64].new()
+    defer last_phase.destroy()
+    defer next_same.destroy()
+    let mut i = 0
+    for phase in trace.phases {
+        if phase.name == "" || phase.start < end || phase.end < phase.start { return Err("invalid trace phase interval") }
+        end = phase.end
+        if let Some(last) = last_phase.insert(phase.name, i) { next_same.insert(last, i) }
+        i += 1
+    }
+    let mut phase_index = 0
+    let mut previous = 0.0
+    i = 0
+    for hit in trace.hits {
+        let Some(function) = index.functions.get(hit.id) else { return Err("invalid first-touch event") }
+        if hit.time < previous || hit.order != i || hit.count == 0 || touches.contains(hit.id) ||
+            (hit.caller != HWS_LIMIT && !index.functions.contains(hit.caller)) {
+            return Err("invalid first-touch event")
+        }
+        if let Some(explicit) = hit.phase_index {
+            if explicit < phase_index { return Err("first-touch phase indices are out of order") }
+            phase_index = explicit
+        } else {
+            while phase_index < trace.phases.len() {
+                let phase = trace.phases.index_get(phase_index)
+                if phase.name == hit.phase && hit.time <= phase.end { break }
+                phase_index += 1
+            }
+        }
+        if phase_index >= trace.phases.len() { return Err("invalid first-touch phase") }
+        let phase = trace.phases.index_get(phase_index)
+        if hit.phase != phase.name || hit.time < phase.start || hit.time > phase.end { return Err("invalid first-touch phase") }
+        if hit.phase_index.is_none() {
+            if let Some(next) = next_same.get(phase_index) {
+                if trace.phases.index_get(next).start <= hit.time { return Err("ambiguous legacy first-touch phase; record phase_index") }
+            }
+        }
+        touches.insert(hit.id, HwsTouch { hit: hit, phase: phase_index })
+        if !package_phase.contains(function.package) { package_phase.insert(function.package, phase_index) }
+        previous = hit.time
+        i += 1
+    }
+    return Ok(void)
+}
+
+fn hws_boot_package(phases: HashMap[String, i64], entry: String, name: String) -> bool {
+    return name == entry || (phases.get(name) ?? { -1 }) == 0
+}
+
+fn hws_populate_plan(mut plan: HwsSplitPlan, symbols: HwsTraceSymbols, index: HwsTraceIndex, constraints: Vec[HwsConstraint],
+    phases: HashMap[String, i64]) -> Result[HwsValidation, String] {
+    for name in index.routes { plan.lazy_packages.push(name) }
+    let mut validated = try hws_check_plan(plan, symbols, index, constraints)
+    let mut complete = false
+    defer { if !complete { hws_destroy_validation(validated) } }
+    if !validated.errors.is_empty() { return Err("invalid baseline WASM layout: " + validated.errors.index_get(0).message) }
+    for name in index.names {
+        let Some(package) = index.packages.get(name) else { continue }
+        if hws_boot_package(phases, symbols.entry, name) || hws_static_layer(package) < 2 ||
+            hpb_contains(index.routes, name) || !hpb_contains(validated.first_load, name) { continue }
+        let Some(sites) = index.incoming.get(name) else { continue }
+        let files = Vec[String].new()
+        defer files.destroy()
+        let mut boot_site = false
+        for site in sites {
+            if hws_boot_package(phases, symbols.entry, site.source) { boot_site = true }
+            hpb_unique(files, site.file)
+        }
+        if !boot_site { continue }
+        files.sort_by(|a: String, b: String| { return build_less(a, b) })
+        plan.lazy_packages.push(name)
+        for file in files { plan.rewrites.push(HwsRewrite { file: file, target: name, make_lazy: true }) }
+        let candidate = try hws_check_plan(plan, symbols, index, constraints)
+        let mut acceptable = candidate.errors.is_empty() && candidate.after < validated.after
+        for loaded in validated.first_load {
+            if hws_boot_package(phases, symbols.entry, loaded) && !hpb_contains(candidate.first_load, loaded) { acceptable = false; break }
+        }
+        if acceptable {
+            hws_destroy_validation(validated)
+            validated = candidate
+        } else {
+            hws_destroy_validation(candidate)
+            let _name = plan.lazy_packages.pop()
+            for file in files { let _rewrite = plan.rewrites.pop() }
+        }
+    }
+    plan.lazy_packages.sort_by(|a: String, b: String| { return build_less(a, b) })
+    complete = true
+    return Ok(validated)
+}
+
+fn hws_class(phase: i64) -> String {
+    return if phase < 0 { "cold_never_called" } else if phase == 0 { "boot_hot" } else { "deferred_by_phase" }
+}
+
+fn hws_hit_json(hit: HwsHit) -> String {
+    return "{\"fn_id\":" + i64_text(hit.id) + ",\"first_call_order\":" + i64_text(hit.order) +
+        ",\"first_call_ms\":" + hws_f64_json(hit.time) + ",\"phase\":" + hws_quote(hit.phase) +
+        ",\"caller_fn_id\":" + i64_text(hit.caller) + ",\"hit_count\":" + fmt_u64(hit.count) +
+        hws_option_field("phase_index", hit.phase_index) + "}"
+}
+
+fn hws_constraint_json(cut: HwsConstraint) -> String {
+    return "{\"caller_fn\":" + hws_quote(cut.caller) + ",\"caller_file\":" + hws_quote(cut.caller_file) +
+        ",\"caller_line\":" + i64_text(cut.caller_line) + ",\"callee_package\":" + hws_quote(cut.target) +
+        ",\"cut_file\":" + hws_quote(cut.file) + ",\"cut_line\":" + i64_text(cut.line) + "}"
+}
+
+struct HwsPartitions {
+    total: i64, counts: HashMap[String, i64], phases: Vec[String], rows: Vec[String],
+}
+
+fn hws_partitions(total: i64) -> HwsPartitions {
+    return HwsPartitions { total: total, counts: HashMap[String, i64].new(), phases: Vec[String].new(), rows: Vec[String].new() }
+}
+
+fn hws_destroy_partitions(partitions: HwsPartitions) {
+    let counts = partitions.counts
+    let phases = partitions.phases
+    let rows = partitions.rows
+    counts.destroy()
+    phases.destroy()
+    rows.destroy()
+}
+
+fn hws_add_count(counts: HashMap[String, i64], name: String, size: i64) {
+    counts.insert(name, (counts.get(name) ?? { 0 }) + size)
+}
+
+fn hws_partition(partitions: HwsPartitions, phase: i64, name: String, size: i64) {
+    let key = if phase <= 0 { hws_class(phase) } else { ":" + name }
+    hws_add_count(partitions.counts, key, size)
+    if phase > 0 { hpb_unique(partitions.phases, name) }
+}
+
+fn hws_measure_json(raw: i64, total: i64) -> String {
+    return "{\"raw_bytes\":" + i64_text(raw) + ",\"pct\":" + hws_f64_json(hws_percent(raw, total)) + "}"
+}
+
+fn hws_partition_json(partitions: HwsPartitions, boot: String, cold: String, deferred: String) -> String {
+    let names = Vec[HpsJsonField].new()
+    defer names.destroy()
+    partitions.phases.sort_by(|a: String, b: String| { return build_less(a, b) })
+    for phase in partitions.phases {
+        names.push(hws_field(phase, hws_measure_json(partitions.counts.get(":" + phase) ?? { 0 }, partitions.total)))
+    }
+    return hws_quote(boot) + ":" + hws_measure_json(partitions.counts.get("boot_hot") ?? { 0 }, partitions.total) +
+        "," + hws_quote(cold) + ":" + hws_measure_json(partitions.counts.get("cold_never_called") ?? { 0 }, partitions.total) +
+        "," + hws_quote(deferred) + ":" + hws_object(names)
+}
+
+fn hws_function_partitions(index: HwsTraceIndex, touches: HashMap[i64, HwsTouch], partitions: HwsPartitions) {
+    for id in index.function_ids {
+        let Some(function) = index.functions.get(id) else { continue }
+        let touch = touches.get(id) ?? {
+            HwsTouch { phase: -1, hit: HwsHit { id: id, order: 0, time: 0.0, phase: "", caller: HWS_LIMIT, count: 0, phase_index: None } }
+        }
+        hws_partition(partitions, touch.phase, touch.hit.phase, function.raw_bytes)
+        partitions.rows.push("{\"classification\":" + hws_quote(hws_class(touch.phase)) +
+            ",\"symbol\":" + hws_trace_function_json(function) + ",\"first_touch\":" + hws_hit_json(touch.hit) +
+            ",\"pct\":" + hws_f64_json(hws_percent(function.raw_bytes, partitions.total)) + "}")
+    }
+}
+
+fn hws_package_partitions(index: HwsTraceIndex, trace: HwsRuntimeTrace, phases: HashMap[String, i64],
+    plan: HwsSplitPlan, validated: HwsValidation, partitions: HwsPartitions) {
+    for name in index.names {
+        let Some(package) = index.packages.get(name) else { continue }
+        let phase = phases.get(name) ?? { -1 }
+        let phase_name = if phase < 0 { "" } else { trace.phases.index_get(phase).name }
+        let layer = hws_static_layer(package)
+        let mut deferred = false
+        if phase != 0 && !hpb_contains(validated.first_load, name) && (layer == 1 || layer == 2) &&
+            !hpb_contains(plan.lazy_packages, name) {
+            if let Some(sites) = index.incoming.get(name) {
+                deferred = !sites.is_empty()
+                for site in sites {
+                    if hws_boot_package(phases, plan.entry, site.source) || hpb_contains(validated.first_load, site.source) {
+                        deferred = false
+                        break
+                    }
+                }
+            }
+        }
+        hws_partition(partitions, phase, phase_name, package.raw_bytes)
+        partitions.rows.push("{\"symbol\":" + hws_trace_package_json(package) + ",\"classification\":" +
+            hws_quote(hws_class(phase)) + ",\"phase\":" + hws_quote(phase_name) +
+            ",\"pct\":" + hws_f64_json(hws_percent(package.raw_bytes, partitions.total)) +
+            ",\"immutable_static\":" + bmeta_bool(layer < 2) + ",\"deferred_dependency\":" + bmeta_bool(deferred) + "}")
+    }
+}
+
+pub struct HwsProfile { pub report: String, pub plan: String, pub symbols: String }
+
+pub fn hws_analyze_trace(symbols: HwsTraceSymbols, raw_trace: String) -> Result[HwsProfile, String] {
+    let index = try hws_trace_index(symbols)
+    defer hws_destroy_trace_index(index)
+    let trace = try hws_runtime_trace(raw_trace)
+    defer hws_destroy_runtime_trace(trace)
+    if trace.id != symbols.build_id { return Err("trace and symbols build_id mismatch") }
+    let touches = HashMap[i64, HwsTouch].new()
+    let package_phase = HashMap[String, i64].new()
+    defer touches.destroy()
+    defer package_phase.destroy()
+    try hws_first_touches(trace, index, touches, package_phase)
+    let constraints = hws_constraints(index)
+    defer constraints.destroy()
+    let mut plan = hws_new_split_plan(symbols.build_id, symbols.entry)
+    defer hws_destroy_split_plan(plan)
+    let validation = try hws_populate_plan(plan, symbols, index, constraints, package_phase)
+    defer hws_destroy_validation(validation)
+    plan.rationale = if validation.savings.delta < 0 { "Defer unobserved boot imports at validated route boundaries." } else { validation.savings.reason }
+    let functions = hws_partitions(index.function_bytes)
+    let packages = hws_partitions(index.package_bytes)
+    defer hws_destroy_partitions(functions)
+    defer hws_destroy_partitions(packages)
+    hws_function_partitions(index, touches, functions)
+    hws_package_partitions(index, trace, package_phase, plan, validation, packages)
+    let phases = Vec[String].new()
+    let cuts = Vec[String].new()
+    defer phases.destroy()
+    defer cuts.destroy()
+    for phase in trace.phases {
+        phases.push("{\"name\":" + hws_quote(phase.name) + ",\"start_ms\":" +
+            hws_f64_json(phase.start) + ",\"end_ms\":" + hws_f64_json(phase.end) + "}")
+    }
+    for cut in constraints { cuts.push(hws_constraint_json(cut)) }
+    let plan_json = hws_split_plan_json(plan)
+    let validation_json = hws_validation_json(validation)
+    let report = "{\"schema\":\"keel.wasm-profile-report.v1\",\"build_id\":" + hws_quote(symbols.build_id) +
+        ",\"entry\":" + hws_quote(symbols.entry) + ",\"phases\":" + hws_raw_array(phases) +
+        ",\"total_function_bytes\":" + i64_text(index.function_bytes) + ",\"total_package_bytes\":" + i64_text(index.package_bytes) +
+        "," + hws_partition_json(functions, "boot_hot", "cold_never_called", "deferred_by_phase") +
+        "," + hws_partition_json(packages, "boot_hot_packages", "cold_never_called_packages", "deferred_packages_by_phase") +
+        ",\"functions\":" + hws_raw_array(functions.rows) + ",\"packages\":" + hws_raw_array(packages.rows) +
+        ",\"no_suspend_constraints\":" + hws_raw_array(cuts) + ",\"recommended_plan\":" +
+        build_text_slice(plan_json, 0, plan_json.len - 1) + ",\"validation\":" +
+        build_text_slice(validation_json, 0, validation_json.len - 1) + hws_savings_json(validation.savings) + "}\n"
+    return Ok(HwsProfile { report: report, plan: plan_json, symbols: hws_trace_symbols_json(symbols) })
+}
+
+fn hws_read(path: String) -> Result[String, String] {
+    let text = driver_tool_read(hps_canonical(path)) catch { return Err("cannot read `" + path + "`") }
+    return Ok(text)
+}
+
+pub fn hws_analyze_trace_files(trace_path: String, symbols_path: String, output: String, plan_output: String) -> Result[i64, String] {
+    let symbols = try hws_parse_trace_symbols(try hws_read(symbols_path))
+    defer hws_destroy_trace_symbols(symbols)
+    let report = try hws_analyze_trace(symbols, try hws_read(trace_path))
+    if plan_output != "" {
+        if !hps_atomic_write(plan_output + ".symbols.json", report.symbols) || !hps_atomic_write(plan_output, report.plan) {
+            return Err("cannot write split plan and symbol snapshot `" + plan_output + "`")
+        }
+    }
+    if output == "" {
+        let _written = stage1_stdout(report.report)
+    } else if !hps_atomic_write(output, report.report) {
+        return Err("cannot write trace report `" + output + "`")
+    }
+    return Ok(0)
+}
