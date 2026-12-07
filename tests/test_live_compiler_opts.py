@@ -4,6 +4,7 @@ import json
 import os
 import platform
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -79,7 +80,7 @@ pub fn eprintln(message: String) { unsafe { keel_eprintln(message) } }
         env = {"KEEL_STD_DIR": str(std), "KOVA_STD_DIR": str(std)}
         ir = self.kova("check", self.source, "--emit-llvm", "--opt=0", env=env)
         declaration = next(line for line in ir.splitlines()
-                           if line.startswith("define ") and "@keel_fn_eprintln(" in line)
+                           if line.startswith("define ") and '@"keel_fn_$export.std.io.eprintln"(' in line)
         attributes = declaration.split("#", 1)[1].split()[0]
         self.assertRegex(ir, rf"attributes #{attributes} = .*\bnoinline\b")
         self.assertNotIn("keel_fn_unrelated", ir)
@@ -149,6 +150,63 @@ fn main() {
         self.assertEqual(edited["cgu_misses"], 1)
         updated = subprocess.run([output], check=True, capture_output=True, text=True, timeout=30)
         self.assertEqual(updated.stdout, result.stdout.replace("result=", "sum="))
+
+    def test_funnel_shift_intrinsics_and_rotation_results(self):
+        self.source.write_text("""
+fn left32(x: u32, k: u32) -> u32 { return builtin.rotl(x, k) }
+fn right64(x: u64, k: u64) -> u64 { return x.rotr(k) }
+fn left64(x: u64, k: u64) -> u64 { return (x << k) | (x >> (64 - k)) }
+fn right32(x: u32, k: u32) -> u32 { return (x >> k) | (x << (32 - k)) }
+fn fixed32(x: u32) -> u32 { return (x << 4) | (x >> 28) }
+fn cast32(x: u32, k: i64) -> u32 { return (x >> (k as u32)) | (x << ((32 - k) as u32)) }
+fn signed(x: i64, k: i64) -> i64 { return (x << k) | (x >> (64 - k)) }
+comptime fn constant_rotate() -> u32 { return builtin.rotr(0x80000001 as u32, 33) }
+const ROTATED = comptime constant_rotate()
+fn main() {
+    assert_eq(left32(0x80000001, 32), 0x80000001)
+    assert_eq(right64(0x8000000000000001, 65), 0xc000000000000000)
+    assert_eq(left64(0x8000000000000001, 1), 3)
+    assert_eq(right32(0x80000001, 1), 0xc0000000)
+    assert_eq(fixed32(0x80000001), 24)
+    assert_eq(cast32(0x80000001, 4294967297), 0xc0000000)
+    assert_eq(ROTATED, 0xc0000000)
+}
+""")
+        ir = self.kova("check", self.source, "--emit-llvm", "--opt=0")
+        for direction in ("fshl", "fshr"):
+            for width in (32, 64):
+                intrinsic = rf"@llvm\.{direction}\.i{width}\("
+                self.assertEqual(len(re.findall(rf"(?m)^declare i{width} {intrinsic}", ir)), 1)
+                self.assertRegex(ir, rf"call i{width} {intrinsic}")
+        signed = re.search(r"^define [^\n]* @keel_fn_signed\(.*?^}", ir, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(signed)
+        self.assertIn("ashr", signed[0].split("@keel_fn_signed(", 1)[1])
+        output = self.root / ("app.exe" if platform.system() == "Windows" else "app")
+        self.kova("build", self.source, "--release", "-o", output)
+        subprocess.run([output], check=True, timeout=30)
+
+    def test_shift_or_still_traps_at_zero_width_and_narrowing_overflow(self):
+        self.source.write_text("""
+extern "C" fn keel_argc() -> i64
+@inline(.never)
+fn direct(x: u64, k: u64) -> u64 { return (x << k) | (x >> (64 - k)) }
+@inline(.never)
+fn narrow(x: u32, k: i64) -> u32 { return (x >> (k as u32)) | (x << ((32 - k) as u32)) }
+fn main() {
+    let argc = unsafe { keel_argc() }
+    if argc == 1 { assert_eq(direct(42, 0), 0) }
+    else if argc == 2 { assert_eq(direct(42, 64), 0) }
+    else { assert_eq(narrow(42, -9223372036854775807), 0) }
+}
+""")
+        output = self.root / ("app.exe" if platform.system() == "Windows" else "app")
+        self.kova("build", self.source, "--release", "-o", output)
+        for args, diagnostic in (([], "shift count out of bounds"),
+                                 (["width"], "shift count out of bounds"),
+                                 (["narrow", "overflow"], "arithmetic overflow")):
+            trapped = subprocess.run([output, *args], capture_output=True, text=True, timeout=30)
+            self.assertNotEqual(trapped.returncode, 0)
+            self.assertIn(diagnostic, trapped.stderr)
 
 
 if __name__ == "__main__":

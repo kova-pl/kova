@@ -979,6 +979,7 @@ fn lil_signed_max(bits: i64) -> String {
 }
 
 fn lil_intop(b: LilBody, name: String, a: LilValue, c: LilValue) -> Result[LilValue, String] {
+    if name == "rotl" || name == "rotr" { return lil_rotate(b, name == "rotl", a, c) }
     let m = b.module
     let sep = lil_find(name, 95, 0)
     if sep < 0 || a.ty != c.ty || lil_integer_bits(m, a.ty) == 0 { return Err("invalid integer operation " + name) }
@@ -1012,6 +1013,102 @@ fn lil_intop(b: LilBody, name: String, a: LilValue, c: LilValue) -> Result[LilVa
                               LilValue { ty: a.ty, ir: lil_signed_max(bits) })
     }
     return lil_select(b, overflow, limit, value)
+}
+
+fn lil_rotate(b: LilBody, left: bool, value: LilValue, count: LilValue) -> Result[LilValue, String] {
+    if (value.ty != "u32" && value.ty != "u64") || count.ty != value.ty {
+        return Err("rotate requires matching u32 or u64 operands")
+    }
+    let ty = try lil_type(b.module, value.ty)
+    let intrinsic = (if left { "llvm.fshl." } else { "llvm.fshr." }) + ty
+    try lil_declare(b.module, intrinsic, ty, ty + ", " + ty + ", " + ty, "")
+    return Ok(lil_value(b, value.ty, "call " + ty + " @" + intrinsic + "(" +
+        ty + " " + value.ir + ", " + ty + " " + value.ir + ", " + ty + " " + count.ir + ")"))
+}
+
+fn lil_rotate_atom_type(b: LilBody, node: i64) -> String {
+    let m = b.module
+    let head = lil_head(m, node)
+    if head == "var" {
+        let name = lil_word(m, node, 0) catch { return "" }
+        let place = lil_local(b, name) catch { return "" }
+        return place.ty
+    }
+    if head == "scalar" { return lil_type_arg(m, node, 0) catch { "" } }
+    if head == "int" { return "i64" }
+    return ""
+}
+
+fn lil_rotate_same_atom(m: LilLowerer, a: i64, b: i64) -> bool {
+    let head = lil_head(m, a)
+    if head != lil_head(m, b) { return false }
+    if head != "var" && head != "scalar" && head != "int" { return false }
+    let first = lil_word(m, a, 0) catch { return false }
+    let second = lil_word(m, b, 0) catch { return false }
+    if first != second { return false }
+    if head != "scalar" { return true }
+    let lhs = lil_word(m, a, 1) catch { return false }
+    return lhs == (lil_word(m, b, 1) catch { "" })
+}
+
+fn lil_rotate_literal(m: LilLowerer, node: i64) -> Option[i64] {
+    let head = lil_head(m, node)
+    if head != "scalar" && head != "int" { return None }
+    let word = lil_word(m, node, if head == "scalar" { 1 } else { 0 }) catch { return None }
+    let digits = lil_integer(word) catch { return None }
+    return parse_i64(digits)
+}
+
+fn lil_rotate_idiom(b: LilBody, at: i64) -> Result[Option[LilValue], String] {
+    let m = b.module
+    let first = try lil_required(m, at, 1)
+    let second = try lil_required(m, at, 2)
+    if lil_head(m, first) != "bin" || lil_head(m, second) != "bin" { return Ok(None) }
+    let shift = try lil_word(m, first, 0)
+    if shift != "<<" && shift != ">>" { return Ok(None) }
+    if (try lil_word(m, second, 0)) != (if shift == "<<" { ">>" } else { "<<" }) { return Ok(None) }
+    let source = try lil_required(m, first, 1)
+    if !lil_rotate_same_atom(m, source, try lil_required(m, second, 1)) { return Ok(None) }
+    let ty = lil_rotate_atom_type(b, source)
+    if ty != "u32" && ty != "u64" { return Ok(None) }
+    let width = lil_integer_bits(m, ty)
+    let count = try lil_required(m, first, 2)
+    let complement = try lil_required(m, second, 2)
+    let mut amount = count
+    let mut difference = complement
+    if lil_head(m, count) == "cast" && lil_head(m, complement) == "cast" {
+        if (try lil_type_arg(m, count, 0)) != ty || (try lil_type_arg(m, complement, 0)) != ty { return Ok(None) }
+        amount = try lil_required(m, count, 1)
+        difference = try lil_required(m, complement, 1)
+    }
+    let amount_ty = lil_rotate_atom_type(b, amount)
+    let amount_bits = lil_integer_bits(m, amount_ty)
+    if amount_bits == 0 { return Ok(None) }
+    let literal = lil_rotate_literal(m, amount)
+    let fixed = if let Some(n) = literal { n > 0 && n < width } else { false }
+    if lil_head(m, difference) == "bin" {
+        if (try lil_word(m, difference, 0)) != "-" ||
+           lil_rotate_literal(m, try lil_required(m, difference, 1)) != Some(width) ||
+           !lil_rotate_same_atom(m, amount, try lil_required(m, difference, 2)) { return Ok(None) }
+    } else {
+        if !fixed || lil_rotate_literal(m, difference) != Some(width - (literal ?? 0)) { return Ok(None) }
+    }
+    let value = try lil_expr(b, source)
+    let k = try lil_expr(b, count)
+    if amount_bits > width {
+        // The truncated count can be in range while the original checked
+        // subtraction overflows. Keep both checks in source evaluation order.
+        let bound = LilValue { ty: ty, ir: i64_text(width) }
+        try lil_trap_if(b, try lil_compare(b, "uge", k, bound), 0, "shift count out of bounds")
+        let opposite = try lil_expr(b, complement)
+        try lil_trap_if(b, try lil_compare(b, "uge", opposite, bound), 0, "shift count out of bounds")
+    } else if !fixed {
+        // Unsigned (k - 1) tests 1 <= k < W with one comparison.
+        let one_less = lil_value(b, ty, "sub " + (try lil_typed(m, k)) + ", 1")
+        let outside = try lil_compare(b, "uge", one_less, LilValue { ty: ty, ir: i64_text(width - 1) })
+        try lil_trap_if(b, outside, 0, "shift count out of bounds")
+    }
+    return Ok(Some(try lil_rotate(b, shift == "<<", value, k)))
 }
 
 struct LilLayout { size: i64, align: i64 }
@@ -2191,6 +2288,9 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
     if head == "un" { return lil_unary(b, at) }
     if head == "bin" || head == "intop" {
         let op = try lil_word(m, at, 0)
+        if head == "bin" && op == "|" {
+            if let Some(rotated) = try lil_rotate_idiom(b, at) { return Ok(rotated) }
+        }
         let a = try lil_operand(b, at, 1)
         if lil_dead(b) { return Ok(lil_void()) }
         if op == "&&" || op == "||" { return lil_logic(b, at, op, a) }
