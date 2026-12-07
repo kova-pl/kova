@@ -12,7 +12,9 @@ import re
 import shlex
 import shutil
 import stat
+import subprocess
 import sys
+import time
 from typing import Iterable
 
 
@@ -994,6 +996,89 @@ def command_restore(args: argparse.Namespace) -> int:
     return 0
 
 
+def cache_stats_root(command: list[str]) -> str:
+    for index, argument in enumerate(command[:-1]):
+        if argument == "--global-cache-dir":
+            return command[index + 1]
+    for argument in command:
+        if argument.startswith("--global-cache-dir="):
+            return argument.partition("=")[2]
+    root = os.environ.get("KEEL_CACHE_DIR") or os.environ.get("KEEL_GLOBAL_CACHE_DIR")
+    if root:
+        return root
+    if os.name == "nt":
+        if local := os.environ.get("LOCALAPPDATA"):
+            return str(Path(local) / "keel" / "cache")
+    else:
+        if sys.platform.startswith("linux") and (xdg := os.environ.get("XDG_CACHE_HOME")):
+            return str(Path(xdg) / "keel")
+        if home := os.environ.get("HOME"):
+            return str(Path(home) / ".cache" / "keel")
+    return str(Path(os.environ.get("TMPDIR") or "/tmp") / "keel-cache")
+
+
+def command_cache_stats(args: argparse.Namespace) -> int:
+    command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+    if not command:
+        raise CacheError("cache-stats requires a build command")
+    if os.environ.get("KOVA_CACHE_STATS") != "1":
+        return subprocess.run(command).returncode
+
+    producer = command[0]
+    if Path(producer).stem.startswith("python") and len(command) > 1 and command[1].endswith(".py"):
+        producer = command[1]
+    stats = {
+        "action": args.action,
+        "artifact": args.artifact,
+        "producer": producer,
+        "cache_root": cache_stats_root(command),
+        "frontend_hits": 0,
+        "frontend_misses": 0,
+        "cgu_reused": 0,
+        "cgu_emitted": 0,
+        "link_ms": 0,
+    }
+    start = time.perf_counter_ns()
+    if args.action == "compile":
+        result = subprocess.run([*command, "--timings", "--format=json"], stdout=subprocess.PIPE)
+        timings = None
+        for line in result.stdout.splitlines(keepends=True):
+            if line.startswith(b'{"project_resolve_us":'):
+                timings = json.loads(line)
+            elif result.returncode == 0 and line.startswith(b'{"file":') and (
+                json.loads(line).get("diagnostics") == []
+            ):
+                continue
+            else:
+                sys.stdout.buffer.write(line)
+        sys.stdout.buffer.flush()
+        if timings is not None:
+            whole = timings["frontend_whole_hits"]
+            patch = timings["frontend_patch_hits"]
+            enabled = os.environ.get("KEEL_FRONTEND_CACHE", "1") not in ("0", "false", "off")
+            enabled = enabled and os.environ.get("KEEL_NO_CACHE") != "1"
+            # Fall back to one frontend miss when no saved program or patch
+            # supplied KIR. Package counters describe work within a patch.
+            stats.update(
+                frontend_hits=whole + patch + timings["frontend_package_hits"],
+                frontend_misses=timings["frontend_package_misses"] + int(enabled and whole + patch == 0),
+                cgu_reused=timings["cgu_hits"],
+                cgu_emitted=timings["cgu_misses"],
+                link_ms=timings["lld_link_us"] / 1000,
+            )
+        else:
+            # Older bootstrap compilers may not emit a timings record.
+            stats.update(frontend_hits=None, frontend_misses=None, cgu_reused=None,
+                         cgu_emitted=None, link_ms=None)
+    else:
+        result = subprocess.run(command)
+        stats["link_ms"] = round((time.perf_counter_ns() - start) / 1_000_000, 3)
+        stats["prelink_hit"] = args.prelink_hit
+    if result.returncode == 0:
+        print("KOVA_CACHE_STATS " + json.dumps(stats, separators=(",", ":")))
+    return result.returncode
+
+
 def parse_max_mb(value: str) -> int:
     try:
         number = int(value)
@@ -1032,6 +1117,12 @@ def build_parser() -> argparse.ArgumentParser:
     restore.add_argument("--build-dir", type=Path)
     restore.add_argument("--github-output", action="store_true")
 
+    stats = subparsers.add_parser("cache-stats", help="run a Stage-1 build action with optional metrics")
+    stats.add_argument("--action", choices=("compile", "link"), required=True)
+    stats.add_argument("--artifact", required=True)
+    stats.add_argument("--prelink-hit", action="store_true")
+    stats.add_argument("argv", nargs=argparse.REMAINDER)
+
     prune = subparsers.add_parser("prune-cas", help="evict least-recently-used CAS files")
     prune.add_argument("--cas-dir", type=Path, required=True)
     prune.add_argument("--max-mb", type=parse_max_mb, default=512)
@@ -1044,6 +1135,7 @@ def main(argv: list[str] | None = None) -> int:
         "keys": command_keys,
         "stage": command_stage,
         "restore": command_restore,
+        "cache-stats": command_cache_stats,
         "prune-cas": command_prune,
     }
     return handlers[args.command](args)

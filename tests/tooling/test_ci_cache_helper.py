@@ -321,6 +321,30 @@ lazy import std . bytes . { Bytes as Buffer }
         self.assertIn("compiler_action_key=", output.getvalue())
 
 
+class CacheStatsTests(unittest.TestCase):
+    def test_prelink_hit_reports_link_time_and_leaves_the_command_unchanged(self):
+        command = [
+            sys.executable, str(ROOT / "scripts/ci_cache_helper.py"), "cache-stats",
+            "--action", "link", "--artifact", "kova", "--prelink-hit", "--",
+            sys.executable, "-c", "print('linked')",
+        ]
+        env = {**os.environ, "KOVA_CACHE_STATS": "1", "KEEL_CACHE_DIR": "",
+               "KEEL_GLOBAL_CACHE_DIR": "isolated cache"}
+        result = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+        output, summary = result.stdout.splitlines()
+        self.assertEqual(output, "linked")
+        self.assertTrue(summary.startswith("KOVA_CACHE_STATS "))
+        stats = json.loads(summary.partition(" ")[2])
+        self.assertEqual(stats["cache_root"], "isolated cache")
+        self.assertEqual(stats["producer"], sys.executable)
+        self.assertTrue(stats["prelink_hit"])
+        self.assertEqual(stats["cgu_reused"], 0)
+        self.assertGreater(stats["link_ms"], 0)
+        result = subprocess.run(command, env={**env, "KOVA_CACHE_STATS": "0"},
+                                capture_output=True, text=True, check=True)
+        self.assertEqual(result.stdout, "linked\n")
+
+
 class ArtifactFixture(RepositoryFixture):
     def setUp(self) -> None:
         super().setUp()

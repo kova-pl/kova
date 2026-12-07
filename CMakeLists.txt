@@ -997,9 +997,12 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
     set(_keel_stage1_compile_deps ${_keel_bootstrap_source_deps} ${_keel_stage1_bundled_sources}
         "${CMAKE_CURRENT_LIST_FILE}")
+    set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
 
     function(keel_link_stage1 output name)
-        cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE" "" "COMPILE;PREPARE;DEPENDS" ${ARGN})
+        cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE" "" "ENV;COMPILE;PREPARE;DEPENDS" ${ARGN})
+        set(stats "${Python3_EXECUTABLE}" "${_keel_ci_cache_helper}" cache-stats --artifact "${name}")
+        set(prelink "")
         get_filename_component(directory "${output}" DIRECTORY)
         if(STAGE1_CGU_ARCHIVE)
             set(filename "${name}.a")
@@ -1017,6 +1020,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             set(link_objects "${object}")
         endif()
         if(KEEL_PREBUILT_STAGE1_OBJECTS AND EXISTS "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
+            set(prelink --prelink-hit)
             set(input "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
             add_custom_command(OUTPUT "${object}"
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
@@ -1033,9 +1037,10 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             add_custom_command(OUTPUT "${object}"
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
                 ${prepare}
-                COMMAND ${STAGE1_COMPILE} -o "${temporary}" "--keep-obj=${object}"
+                COMMAND ${_keel_stage1_bootstrap_env} ${STAGE1_ENV}
+                    ${stats} --action compile -- ${STAGE1_COMPILE} -o "${temporary}" "--keep-obj=${object}"
                 COMMAND "${CMAKE_COMMAND}" -E rm -f "${temporary}"
-                DEPENDS ${_keel_stage1_compile_deps} ${STAGE1_DEPENDS}
+                DEPENDS ${_keel_stage1_compile_deps} ${STAGE1_DEPENDS} "${_keel_ci_cache_helper}"
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 JOB_POOL keel_stage1_compile
                 VERBATIM
@@ -1046,10 +1051,12 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             set(compact "$<$<NOT:$<CONFIG:Debug>>:$<TARGET_FILE:keel_rt_compact>>")
         endif()
         add_custom_command(OUTPUT "${output}"
-            COMMAND "$<TARGET_FILE:keelc-seed-boot>" --link-object "${output}"
+            COMMAND ${_keel_stage1_bootstrap_env} ${stats} --action link ${prelink} --
+                "$<TARGET_FILE:keelc-seed-boot>" --link-object "${output}"
                 ${_keel_seed_link_before} ${link_objects} ${compact} "@${_keel_backend_rsp}"
                 "$<TARGET_FILE:keel_crypto_rt>" "${_keel_seed_link_after}"
             DEPENDS "${object}" keelc-seed-boot "${_keel_backend_rsp}" keel_rt_compact keel_crypto_rt
+                "${_keel_ci_cache_helper}"
             COMMAND_EXPAND_LISTS
             VERBATIM
             COMMENT "Linking Stage-1 executable ${name}")
@@ -1079,9 +1086,10 @@ else()
 endif()
 if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED
-        COMPILE ${_keel_stage1_bootstrap_env}
+        ENV
             "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
-            ${_keel_seed_worker_env} ${_keel_stage1_bootstrap_command} build stage1/keelc_s1.keel
+            ${_keel_seed_worker_env}
+        COMPILE ${_keel_stage1_bootstrap_command} build stage1/keelc_s1.keel
             --self-link "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}")
 else()
@@ -1403,12 +1411,12 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests CGU_ARCHIVE
         PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
             "${_keel_stage1_test_dir}/sources" ${_keel_stage1_test_fixtures}
-        COMPILE ${_keel_stage1_bootstrap_env}
+        ENV
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
             "KEEL_INSTALLED_ROOT=${_keel_stage1_test_dir}/sources"
             "KEEL_STD_DIR=${_keel_stage1_test_dir}/sources/std"
             "KOVA_STD_DIR=${_keel_stage1_test_dir}/sources/std"
-            "${_keel_public_exe}" build "${_keel_stage1_test_dir}/sources/stage1/stage1_test_harness.keel"
+        COMPILE "${_keel_public_exe}" build "${_keel_stage1_test_dir}/sources/stage1/stage1_test_harness.keel"
             --self-link --opt=0
         DEPENDS kova "${_keel_stage1_exe}" tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures})
 else()
@@ -1665,9 +1673,9 @@ set(_keel_scalar_stage2_dir "${CMAKE_CURRENT_BINARY_DIR}/scalar-diagnostics")
 set(_keel_scalar_stage2 "${_keel_scalar_stage2_dir}/keelc-stage2${CMAKE_EXECUTABLE_SUFFIX}")
 if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_scalar_stage2}" keelc-stage2 CGU_ARCHIVE
-        COMPILE ${_keel_stage1_bootstrap_env}
+        ENV
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
-            "${_keel_public_exe}" build stage1/keelc_s1.keel
+        COMPILE "${_keel_public_exe}" build stage1/keelc_s1.keel
             --self-link --opt=0
         DEPENDS kova "${_keel_stage1_exe}")
 else()
