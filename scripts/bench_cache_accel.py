@@ -86,7 +86,7 @@ def trial(
             if initial_binary != restored_binary:
                 raise SystemExit("the link cache did not restore the original executable bytes")
             verify_unused(compiler, directory, workspace, output, env, leaf, edited_source, unused)
-        elif (cache / "std-kbm3").exists() or (cache / "link-actions-v1").exists():
+        elif (cache / "std-kbm3").exists() or any(cache.glob("link-actions-*")):
             raise SystemExit("KEEL_CACHE_ACCEL=0 published accelerated cache entries")
 
     print(

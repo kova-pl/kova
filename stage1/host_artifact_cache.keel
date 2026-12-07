@@ -292,7 +292,9 @@ fn hac_link_seed(action: LilLinkAction, os: String, compiler: String, objects: V
         if hfc_strings_have(action.objects, arg) {
             // Mach-O line tables may embed the absolute paths of input
             // objects. Keep their spelling in the key for debug links.
-            flags.push(if os == "macos" && action.opt_level == 0 { hfc_canonical(arg) } else { "<object>" })
+            flags.push(if os == "macos" && action.opt_level == 0 && !action.discard_object_paths {
+                hfc_canonical(arg)
+            } else { "<object>" })
         } else if arg == "-syslibroot" || arg == "-rpath" || arg == "-dynamic-linker" {
             i += 1
             let value = action.args.get(i) ?? { return Err("missing linker flag value") }
@@ -367,7 +369,6 @@ fn hac_closed_link_key(action: LilLinkAction, compiler: String, objects: Vec[Str
         if hfc_canonical(path) != "" { return Err("linker search has a new candidate") }
     }
     for path in deps.files {
-        if hfc_strings_have(action.objects, path) { continue }
         let resolved = hfc_canonical(path)
         let before = try hca_file_stamp(resolved)
         if started > 0 && (before.mtime_ns >= started || before.ctime_ns >= started) {
@@ -455,7 +456,7 @@ pub fn hac_cached_link(action: LilLinkAction, link: fn(Vec[String]) -> Result[vo
     let override = if action.global_cache_dir != "" { action.global_cache_dir } else { context.get(LIL_CACHE_OVERRIDE) ?? "" }
     let cache = build_cas_open(hac_global_cache_root(override)) catch { return link(action.args) }
     defer build_cas_close(cache)
-    let slot = build_cache_path("link-actions-v1", seed)
+    let slot = build_cache_path("link-actions-v2", seed)
     let old = cache.fs.read_to_string(slot, HAC_INDEX_LIMIT) catch { "" }
     if old != "" {
         if let Ok(_) = hac_try_link_hit(cache, old, action, compiler, objects, flags) {
@@ -480,12 +481,18 @@ pub fn hac_cached_link(action: LilLinkAction, link: fn(Vec[String]) -> Result[vo
     let started = unsafe { keel_wall_now_ns() }
     try link(args)
 
-    let deps = HacLinkDependencies { files: Vec[String].new(), missing: Vec[String].new() }
-    let files = deps.files
-    let missing = deps.missing
+    let reported = Vec[String].new()
+    let files = Vec[String].new()
+    let missing = Vec[String].new()
+    defer reported.destroy()
     defer files.destroy()
     defer missing.destroy()
-    hac_link_report(report, os, deps) catch { return Ok(void) }
+    hac_link_report(report, os, HacLinkDependencies { files: reported, missing: missing }) catch { return Ok(void) }
+    if reported.len() == 0 { return Ok(void) }
+    for path in reported {
+        if !hfc_strings_have(action.objects, path) { files.push(path) }
+    }
+    let deps = HacLinkDependencies { files: files, missing: missing }
     objects.clear()
     flags.clear()
     let current = hac_link_seed(action, os, compiler, objects, flags) catch { return Ok(void) }
