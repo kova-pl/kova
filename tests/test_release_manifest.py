@@ -170,6 +170,44 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(manifest["artifacts"]["linux-aarch64"]["sha256"],
                          records[archive_name(rc, "linux-aarch64")])
 
+    def test_optional_split_debug_sidecars_preserve_four_target_manifest(self):
+        self.reset()
+        debug_root = f"kova-{VERSION}-linux-x86_64-debug"
+        debug_tar = self.directory / f"{debug_root}.tar.gz"
+        with tarfile.open(debug_tar, "w:gz") as pkg:
+            payload = b"ELF-DEBUG-SYMBOLS"
+            info = tarfile.TarInfo(f"{debug_root}/bin/kova.debug")
+            info.size = len(payload)
+            info.mode = 0o644
+            pkg.addfile(info, io.BytesIO(payload))
+        win_debug_root = f"kova-{VERSION}-windows-x86_64-debug"
+        win_debug_zip = self.directory / f"{win_debug_root}.zip"
+        with zipfile.ZipFile(win_debug_zip, "w", compression=zipfile.ZIP_DEFLATED) as pkg:
+            pkg.writestr(f"{win_debug_root}/bin/kova.pdb", b"PDB-SYMBOLS")
+        records = refresh_checksums(self.directory)
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = json.loads((self.directory / "manifest.json").read_text())
+        self.assertEqual(sorted(manifest["artifacts"].keys()), sorted(TARGETS.keys()))
+        self.assertIn(debug_tar.name, records)
+        self.assertIn(win_debug_zip.name, records)
+
+    def test_forbidden_non_whitelist_members_rejected_in_sdk_archives(self):
+        for bad_member in (
+            "{root}/lib/libLLVM.dylib",
+            "{root}/lib/libzstd.so.1",
+            "{root}/bin/vcruntime140.dll",
+            "{root}/bin/kova.pdb",
+            "{root}/lib/libkeel_llvm_bridge.a",
+            "{root}/lib/runtime.bc",
+            "{root}/bootstrap/boot_from_kir.c",
+        ):
+            with self.subTest(member=bad_member):
+                self.reset(extra={bad_member: b"forbidden"})
+                result = self.publish()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("forbidden non-whitelist member", result.stderr)
+
     def test_invalid_bundles_and_legacy_binaries_never_write_a_manifest(self):
         def rejected(error, *, options=None, mutate=None, **publish):
             self.reset(**(options or {}))
@@ -244,6 +282,106 @@ class LayoutTests(unittest.TestCase):
         self.assertNotIn("keel-bundle-", text)
         self.assertNotIn("legacy-release", text)
         self.assertNotIn("--clobber", text)
+
+    @unittest.skipUnless(shutil.which("bash") and shutil.which("node"), "bash and node are required")
+    def test_packager_strips_elf_emits_split_debug_sidecar_and_enforces_65mib_budget(self):
+        if os.name == "nt":
+            self.skipTest("POSIX packager test")
+        cc = shutil.which("clang-22") or shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            self.skipTest("C compiler required for ELF split-debuginfo test")
+        with tempfile.TemporaryDirectory(prefix="kova-s5-pkg-") as tmp:
+            root = Path(tmp)
+            for d in ("std/sync", "x", "include", "editors/vscode", "scripts"):
+                (root / d).mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / "scripts/package_release.sh", root / "scripts/package_release.sh")
+            (root / "LICENSE").write_text("MIT\n", encoding="utf-8")
+            (root / "README.md").write_text("Kova\n", encoding="utf-8")
+            (root / "std/sync/sync.keel").write_text("package std.sync\n", encoding="utf-8")
+            (root / "include/kova.h").write_text("#pragma once\n", encoding="utf-8")
+            (root / "editors/vscode/test_lsp_stdio.mjs").write_text("process.exit(0);\n", encoding="utf-8")
+            build = root / "build"
+            build.mkdir()
+            c_src = root / "fake_kova.c"
+            c_src.write_text(
+                '#include <stdio.h>\n'
+                '#include <stdlib.h>\n'
+                '#include <string.h>\n'
+                '#include <sys/stat.h>\n'
+                'int kova_debug_marker_fn(int x) { return x + 42; }\n'
+                'int main(int argc, char **argv) {\n'
+                '  if (argc > 1 && strcmp(argv[1], "--version") == 0) {\n'
+                '    puts("kova 0.4.4 (stage1 self-hosted)");\n'
+                '    return 0;\n'
+                '  }\n'
+                '  if (argc > 2 && strcmp(argv[1], "init") == 0) {\n'
+                '    char buf[512];\n'
+                '    mkdir(argv[2], 0755);\n'
+                '    snprintf(buf, sizeof(buf), "%s/src", argv[2]);\n'
+                '    mkdir(buf, 0755);\n'
+                '    return 0;\n'
+                '  }\n'
+                '  if (argc > 1 && strcmp(argv[1], "check") == 0) {\n'
+                '    char exe[1024];\n'
+                '    realpath(argv[0], exe);\n'
+                '    char *slash = strrchr(exe, \'/\'); if (slash) *slash = 0;\n'
+                '    slash = strrchr(exe, \'/\'); if (slash) *slash = 0;\n'
+                r'    printf("{\"schema_version\":1,\"diagnostics\":[],\"files\":[{\"path\":\"%s/std/sync/sync.keel\"}]}\n", exe);' + "\n"
+                '    return 0;\n'
+                '  }\n'
+                '  return kova_debug_marker_fn(0) - 42;\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            subprocess.run([cc, "-g", "-O1", str(c_src), "-o", str(build / "kova")], check=True)
+            unstripped_size = (build / "kova").stat().st_size
+            for rt in ("libkeel_rt.a", "libkeel_crypto_rt.a"):
+                (build / rt).write_bytes(b"!<arch>\n")
+
+            dist = root / "dist"
+            env_base = {k: v for k, v in os.environ.items() if k != "BASH_ENV"}
+            env_base.update({"KOVA_DIST_DIR": str(dist), "KOVA_SKIP_SYSROOT_STUBS": "1"})
+
+            # 1) Hard size budget failure check
+            res_over = subprocess.run(
+                ["bash", str(root / "scripts/package_release.sh"), str(build), "0.4.4"],
+                env={**env_base, "KOVA_MAX_ARCHIVE_MIB": "0.0001"},
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(res_over.returncode, 0)
+            self.assertIn("exceeds hard budget", res_over.stderr)
+
+            # 2) Successful Split Debuginfo packaging + Top-10 Size Report
+            res_ok = subprocess.run(
+                ["bash", str(root / "scripts/package_release.sh"), str(build), "0.4.4"],
+                env=env_base, capture_output=True, text=True,
+            )
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+            self.assertIn("[SDK Size Report]", res_ok.stdout)
+            main_tars = [p for p in dist.glob("kova-v0.4.4-*.tar.gz") if not p.name.endswith("-debug.tar.gz")]
+            debug_tars = list(dist.glob("kova-v0.4.4-*-debug.tar.gz"))
+            self.assertEqual(len(main_tars), 1)
+            if os.uname().sysname == "Linux":
+                self.assertEqual(len(debug_tars), 1)
+                sums = (dist / "SHA256SUMS.txt").read_text(encoding="utf-8")
+                self.assertIn(main_tars[0].name, sums)
+                self.assertIn(debug_tars[0].name, sums)
+                unpack = root / "inspect"
+                unpack.mkdir()
+                with tarfile.open(main_tars[0], "r:gz") as tf:
+                    tf.extractall(unpack)
+                with tarfile.open(debug_tars[0], "r:gz") as tf:
+                    tf.extractall(unpack)
+                stripped_kova = next(unpack.glob("kova-v0.4.4-*/bin/kova"))
+                debug_kova = next(unpack.glob("kova-v0.4.4-*-debug/bin/kova.debug"))
+                self.assertLess(stripped_kova.stat().st_size, unstripped_size)
+                self.assertGreater(debug_kova.stat().st_size, 0)
+                if shutil.which("readelf"):
+                    sections = subprocess.check_output(["readelf", "-S", str(stripped_kova)], text=True)
+                    self.assertIn(".gnu_debuglink", sections)
+                    self.assertNotIn(".debug_info", sections)
+                    dbg_sections = subprocess.check_output(["readelf", "-S", str(debug_kova)], text=True)
+                    self.assertIn(".debug_info", dbg_sections)
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_plan_accepts_tags_and_rejects_dispatch_commit_mismatch(self):
@@ -523,6 +661,28 @@ class PublicationTests(unittest.TestCase):
         self.publish(error="incomplete published bundle")
         self.seed_release(REPOSITORY, VERSION, {"manifest.json": "sha256:" + "0" * 64}, draft=True)
         self.publish(error="conflicting assets")
+
+    def test_publication_uploads_split_debug_sidecars_while_matching_four_target_manifest(self):
+        debug_root = f"kova-{VERSION}-linux-x86_64-debug"
+        debug_tar = self.bundle / f"{debug_root}.tar.gz"
+        with tarfile.open(debug_tar, "w:gz") as pkg:
+            payload = b"DEBUG-SIDECAR"
+            info = tarfile.TarInfo(f"{debug_root}/bin/kova.debug")
+            info.size = len(payload)
+            info.mode = 0o644
+            pkg.addfile(info, io.BytesIO(payload))
+        refresh_checksums(self.bundle)
+        for repo in (REPOSITORY, "example/kova-src"):
+            for tag in (VERSION, self.alias):
+                environment = dict(os.environ, SOURCE_DATE_EPOCH=EPOCH, RELEASE_TAG=tag)
+                environment.pop("BASH_ENV", None)
+                subprocess.run([str(ROOT / "scripts/publish_dist.sh"), "--check",
+                                repo, "stable", VERSION, COMMIT, str(self.bundle)],
+                               check=True, capture_output=True, env=environment)
+                self.manifests[repo.lower(), tag] = (self.bundle / "manifest.json").read_bytes()
+        writes = self.publish(tag=VERSION)
+        self.assertEqual(len(writes), 2)
+        self.assertIn(debug_tar.name, self.asset_digests(REPOSITORY, VERSION))
 
     def test_downloaded_bundle_conflicts_prevent_all_remote_writes(self):
         victim = self.bundle / archive_name(VERSION, "linux-x86_64")

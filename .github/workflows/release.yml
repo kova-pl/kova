@@ -280,6 +280,7 @@ jobs:
           if-no-files-found: error
           path: |
             ${{ env.KOVA_DIST_DIR }}/kova-v*-${{ matrix.target }}.tar.gz
+            ${{ env.KOVA_DIST_DIR }}/kova-v*-${{ matrix.target }}-debug.tar.gz
             ${{ env.KOVA_DIST_DIR }}/SHA256SUMS.txt
 
   macos-arm64:
@@ -386,6 +387,7 @@ jobs:
           if-no-files-found: error
           path: |
             ${{ env.KOVA_DIST_DIR }}/kova-v*-macos-arm64.tar.gz
+            ${{ env.KOVA_DIST_DIR }}/kova-v*-macos-arm64-debug.tar.gz
             ${{ env.KOVA_DIST_DIR }}/SHA256SUMS.txt
 
   windows-x64:
@@ -521,6 +523,7 @@ jobs:
           if-no-files-found: error
           path: |
             ${{ env.KOVA_DIST_DIR }}/kova-v*-windows-x86_64.zip
+            ${{ env.KOVA_DIST_DIR }}/kova-v*-windows-x86_64-debug.zip
             ${{ env.KOVA_DIST_DIR }}/SHA256SUMS.txt
 
   verify-bundle:
@@ -572,6 +575,20 @@ jobs:
             }
             cp -- "$directory/$archive" "release/$archive"
             printf '%s  %s\n' "$hash" "$archive" >> "release/SHA256SUMS.txt"
+            debug_archive="kova-$RELEASE_VERSION-$target-debug.$extension"
+            if [[ -f "$directory/$debug_archive" ]]; then
+              debug_hash=$(awk -v archive="$debug_archive" '
+                length($1) != 64 || $1 !~ /^[a-f0-9]+$/ || $2 !~ /^[A-Za-z0-9._+-]+$/ ||
+                  $0 != $1 "  " $2 || seen[$2]++ { exit 1 }
+                $2 == archive { count++; digest = $1 }
+                END { if (count != 1) exit 1; print digest }
+              ' "$directory/SHA256SUMS.txt") || {
+                echo "::error::Invalid checksum record for $debug_archive"
+                exit 1
+              }
+              cp -- "$directory/$debug_archive" "release/$debug_archive"
+              printf '%s  %s\n' "$debug_hash" "$debug_archive" >> "release/SHA256SUMS.txt"
+            fi
           done
           sort -k 2,2 -o "release/SHA256SUMS.txt" "release/SHA256SUMS.txt"
           export KOVA_SOURCE_ROOT="$GITHUB_WORKSPACE"
@@ -691,7 +708,7 @@ jobs:
             ' "$directory/manifest.json" >/dev/null ||
               fail "Downloaded kova bundle has an unexpected version, tag, or commit."
             expected_archives=$(cd "$directory" && sha256sum kova-v*.tar.gz kova-v*.zip |
-              jq -Rn '[inputs | split("  ") | {name: .[1], digest: ("sha256:" + .[0])}]')
+              jq -Rn '[inputs | split("  ") | select((.[1] | test("-debug\\.(tar\\.gz|zip)$")) | not) | {name: .[1], digest: ("sha256:" + .[0])}]')
             jq -e --argjson expected "$expected_archives" '
               [.artifacts[] | {name: .filename, digest: ("sha256:" + .sha256)}]
               | sort_by(.name) == ($expected | sort_by(.name))

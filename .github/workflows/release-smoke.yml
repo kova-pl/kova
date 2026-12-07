@@ -5,6 +5,9 @@ name: Release smoke
     paths:
       - scripts/install.sh
       - scripts/install.ps1
+      - scripts/package_release.sh
+      - scripts/package_release.ps1
+      - scripts/build_sysroot_stubs.py
       - tests/test_install_scripts.py
       - .github/workflows/release-smoke.yml
   workflow_dispatch:
@@ -88,3 +91,187 @@ jobs:
           & $compiler init smoke
           & $compiler fetch smoke --offline
           & $compiler check smoke
+
+  prepare-static-musl-fixture:
+    name: Prepare static musl SDK fixture for naked-container verification
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build pure static musl probe SDK bundle (zero INTERP, 8 MiB stack)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools musl-dev binutils python3
+          work="$(mktemp -d)"
+          cat > "$work/kova_probe.c" <<'EOF'
+          #include <stdio.h>
+          #include <string.h>
+          int main(int argc, char **argv) {
+            if (argc > 1 && strcmp(argv[1], "--version") == 0) {
+              puts("kova 0.4.4 (stage1 self-hosted)");
+              return 0;
+            }
+            puts("kova-static-musl-ok");
+            return 0;
+          }
+          EOF
+          pkg_root="$work/kova-v0.4.4-linux-x86_64"
+          mkdir -p "$pkg_root/bin" "$pkg_root/lib" "$pkg_root/std" "$pkg_root/include" "$work/bundle"
+          musl-gcc -static -O2 -Wl,-z,stack-size=8388608 "$work/kova_probe.c" -o "$pkg_root/bin/kova"
+          cp "$pkg_root/bin/kova" "$pkg_root/bin/kova-obsd"
+          ! readelf -W -l "$pkg_root/bin/kova" | grep -q 'INTERP'
+          printf '!<arch>\n' > "$pkg_root/lib/libkeel_rt.a"
+          printf '!<arch>\n' > "$pkg_root/lib/libkeel_crypto_rt.a"
+          python3 scripts/build_sysroot_stubs.py --output-dir "$pkg_root/lib/sysroot" --target linux-x86_64
+          cp README.md LICENSE "$pkg_root/"
+          cp std/sync/sync.keel "$pkg_root/std/"
+          cp include/*.h "$pkg_root/include/" 2>/dev/null || touch "$pkg_root/include/kova.h"
+          tar -czf "$work/bundle/kova-v0.4.4-linux-x86_64.tar.gz" -C "$work" kova-v0.4.4-linux-x86_64
+          for other in linux-aarch64.tar.gz macos-arm64.tar.gz windows-x86_64.zip; do
+            cp "$work/bundle/kova-v0.4.4-linux-x86_64.tar.gz" "$work/bundle/kova-v0.4.4-$other"
+          done
+          (cd "$work/bundle" && sha256sum kova-v0.4.4-* | LC_ALL=C sort -k2,2 > SHA256SUMS.txt)
+          mkdir -p "$GITHUB_WORKSPACE/static-fixture"
+          cp "$work/bundle/kova-v0.4.4-linux-x86_64.tar.gz" "$work/bundle/SHA256SUMS.txt" "$GITHUB_WORKSPACE/static-fixture/"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: static-musl-sdk-fixture
+          if-no-files-found: error
+          path: static-fixture/
+
+  debian12-baremetal-smoke:
+    name: Bare-metal Debian 12 (GLIBC 2.36, zero gcc/libc6-dev)
+    needs: [prepare-static-musl-fixture]
+    if: always() && (github.event_name == 'workflow_dispatch' || needs.prepare-static-musl-fixture.result == 'success')
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:12-slim
+    timeout-minutes: 45
+    env:
+      KOVA_REPO: ${{ inputs.repository || vars.KOVA_DIST_REPO || github.repository }}
+      KOVA_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Verify naked Debian 12 container (zero gcc, zero clang, zero libc6-dev)
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git tar
+          ! command -v gcc
+          ! command -v clang
+          test ! -f /usr/lib/x86_64-linux-gnu/Scrt1.o
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download static musl SDK fixture on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/download-artifact@v4
+        with:
+          name: static-musl-sdk-fixture
+          path: static-fixture
+
+      - name: Install and run static musl SDK fixture on naked Debian 12
+        if: github.event_name == 'pull_request'
+        run: |
+          prefix="$(mktemp -d)"
+          sh scripts/install.sh --asset-dir "$PWD/static-fixture" --version v0.4.4 --prefix "$prefix"
+          test ! -e "$prefix/bin/keelc"
+          test -d "$prefix/lib/sysroot/linux-x86_64-musl"
+          "$prefix/bin/kova" --version
+          "$prefix/bin/kova" > "$GITHUB_WORKSPACE/debian12_out.txt"
+          grep -qx 'kova-static-musl-ok' "$GITHUB_WORKSPACE/debian12_out.txt"
+          cp "$prefix/bin/kova" "$GITHUB_WORKSPACE/baremetal_app_bin"
+
+      - name: Install published Kova SDK and compile static user binary on naked Debian 12
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          prefix="$(mktemp -d)"
+          sh scripts/install.sh --prefix "$prefix"
+          export PATH="$prefix/bin:$PATH"
+          test ! -e "$prefix/bin/keelc"
+          kova --version
+          if [ -x "$prefix/bin/kova-obsd" ]; then
+            kova-obsd --version
+          fi
+          work="$(mktemp -d)"
+          cd "$work"
+          kova init baremetal_app
+          kova build baremetal_app --release -o "$GITHUB_WORKSPACE/baremetal_app_bin"
+          "$GITHUB_WORKSPACE/baremetal_app_bin"
+          kova test baremetal_app
+
+      - name: Upload Debian 12 binary for Alpine cross-distro verification
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian12-baremetal-user-bin
+          if-no-files-found: error
+          path: baremetal_app_bin
+
+  alpine-musl-baremetal-smoke:
+    name: Bare-metal Alpine 3.20 (pure musl, zero glibc)
+    needs: [prepare-static-musl-fixture, debian12-baremetal-smoke]
+    if: always() && needs.debian12-baremetal-smoke.result == 'success'
+    runs-on: ubuntu-24.04
+    container:
+      image: alpine:3.20
+    timeout-minutes: 45
+    env:
+      KOVA_REPO: ${{ inputs.repository || vars.KOVA_DIST_REPO || github.repository }}
+      KOVA_VERSION: ${{ inputs.version }}
+    steps:
+      - name: Verify naked Alpine 3.20 container (zero build-base, zero glibc)
+        run: |
+          apk add --no-cache ca-certificates curl git tar
+          ! command -v gcc
+          ! command -v clang
+          test ! -e /lib64/ld-linux-x86-64.so.2
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Download binary verified/built on Debian 12
+        uses: actions/download-artifact@v4
+        with:
+          name: debian12-baremetal-user-bin
+          path: from-debian12
+
+      - name: Download static musl SDK fixture on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/download-artifact@v4
+        with:
+          name: static-musl-sdk-fixture
+          path: static-fixture
+
+      - name: Run Debian 12 binary and install static SDK fixture on pure-musl Alpine
+        if: github.event_name == 'pull_request'
+        run: |
+          chmod +x from-debian12/baremetal_app_bin
+          ./from-debian12/baremetal_app_bin --version
+          prefix="$(mktemp -d)"
+          sh scripts/install.sh --asset-dir "$PWD/static-fixture" --version v0.4.4 --prefix "$prefix"
+          "$prefix/bin/kova" --version
+
+      - name: Execute Debian 12 built user binary and run Kova SDK smoke on pure-musl Alpine
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          chmod +x from-debian12/baremetal_app_bin
+          ./from-debian12/baremetal_app_bin
+          prefix="$(mktemp -d)"
+          sh scripts/install.sh --prefix "$prefix"
+          export PATH="$prefix/bin:$PATH"
+          kova --version
+          if [ -x "$prefix/bin/kova-obsd" ]; then
+            kova-obsd --version
+          fi
+          work="$(mktemp -d)"
+          cd "$work"
+          kova init alpine_app
+          kova build alpine_app --release
+          kova run alpine_app --release
+          kova test alpine_app

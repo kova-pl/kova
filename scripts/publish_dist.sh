@@ -169,6 +169,10 @@ expected = {
     f"kova-v{version_number}-{target}.{extension}": target
     for target, (extension, _) in targets.items()
 }
+optional_debug = {
+    f"kova-v{version_number}-{target}-debug.{extension}": target
+    for target, (extension, _) in targets.items()
+}
 
 
 def sha256(path):
@@ -190,9 +194,10 @@ with checksums.open(encoding="ascii", newline="") as stream:
             raise ValueError(f"duplicate checksum for {name}")
         records[name] = digest
 
-if set(records) != set(expected):
-    missing = sorted(set(expected) - set(records))
-    extra = sorted(set(records) - set(expected))
+allowed_records = set(expected) | set(optional_debug)
+missing = sorted(set(expected) - set(records))
+extra = sorted(set(records) - allowed_records)
+if missing or extra:
     raise ValueError(f"checksum asset set mismatch: missing={missing} extra={extra}")
 if list(records) != sorted(records):
     raise ValueError("checksum records must be sorted by archive basename")
@@ -201,8 +206,8 @@ archives = sorted(
     path.name for path in artifact_dir.iterdir()
     if path.is_file() and path.name.endswith((".tar.gz", ".zip"))
 )
-if archives != sorted(expected):
-    raise ValueError(f"artifact asset set mismatch: expected={sorted(expected)} found={archives}")
+if archives != sorted(records):
+    raise ValueError(f"artifact asset set mismatch: expected={sorted(records)} found={archives}")
 
 
 def normalized_member(name):
@@ -328,6 +333,11 @@ def validate_archive(path, target, extension):
             parts = PurePosixPath(name).parts
             if parts[0] != root:
                 raise ValueError(f"archive member is outside {root}/: {name!r}")
+            leaf_lower = parts[-1].lower()
+            if ("llvm_bridge" in leaf_lower or "bootstrap" in parts[1:]
+                    or leaf_lower.endswith((".dylib", ".so", ".dll", ".pdb", ".bc"))
+                    or ".so." in leaf_lower):
+                raise ValueError(f"archive contains forbidden non-whitelist member: {name!r}")
             if len(parts) == 3 and parts[1] == "bin":
                 leaf = parts[2]
                 if leaf not in (f"kova{suffix}", f"kova-obsd{suffix}"):
@@ -357,6 +367,40 @@ def validate_archive(path, target, extension):
                 raise ValueError(f"archive is missing {root}/{directory}/")
 
 
+def validate_debug_archive(path, target, extension):
+    root = path.name[: -len(f".{extension}")]
+    files = set()
+    if extension == "zip":
+        with zipfile.ZipFile(path) as package:
+            for item in package.infolist():
+                parts = normalized_member(item.filename)
+                if parts is None or is_apple_double(target, parts):
+                    continue
+                if parts[0] != root:
+                    raise ValueError(f"debug archive member is outside {root}/: {item.filename!r}")
+                if not item.is_dir():
+                    files.add("/".join(parts))
+            bad_member = package.testzip()
+            if bad_member is not None:
+                raise ValueError(f"ZIP member failed data or CRC check: {bad_member!r}")
+    else:
+        with tarfile.open(path, "r:gz") as package:
+            verify_tar_stream(path, package.encoding, package.errors)
+            for item in package.getmembers():
+                parts = normalized_member(item.name)
+                if parts is None or is_apple_double(target, parts):
+                    continue
+                if parts[0] != root:
+                    raise ValueError(f"debug archive member is outside {root}/: {item.name!r}")
+                if item.isdir():
+                    continue
+                if not item.isfile():
+                    raise ValueError(f"unsupported debug archive member type: {item.name!r}")
+                files.add("/".join(parts))
+    if not any(name.startswith(f"{root}/bin/") for name in files):
+        raise ValueError(f"debug archive is missing {root}/bin/ debug payload")
+
+
 for name, target in expected.items():
     path = artifact_dir / name
     if path.is_symlink() or not path.is_file():
@@ -365,6 +409,17 @@ for name, target in expected.items():
         raise ValueError(f"SHA-256 mismatch for {name}")
     extension, _ = targets[target]
     validate_archive(path, target, extension)
+
+for name, target in optional_debug.items():
+    if name not in records:
+        continue
+    path = artifact_dir / name
+    if path.is_symlink() or not path.is_file():
+        raise ValueError(f"missing regular debug archive: {name}")
+    if sha256(path) != records[name]:
+        raise ValueError(f"SHA-256 mismatch for {name}")
+    extension, _ = targets[target]
+    validate_debug_archive(path, target, extension)
 
 source_root = os.environ.get("KOVA_SOURCE_ROOT")
 if source_root:
