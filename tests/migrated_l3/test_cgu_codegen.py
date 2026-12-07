@@ -604,11 +604,16 @@ CTX_SLOT other "widget-fp" "widget.slot"
     def test_retained_self_link_archive_uses_the_cgu_cache(self):
         self.env.update(KEEL_KEEP_SELF_LINK_ARCHIVE="1", KEEL_CACHE_DIR="")
         helpers = "".join(f"fn helper{i}() -> i64 {{ return {i} }}\n" for i in range(8))
-        source = self.write("retained.keel", helpers + "fn main() -> i64 { print_i64(helper7()); return 0 }\n")
-        output = self.work / ("retained.exe" if sys.platform == "win32" else "retained")
-        archive = self.work / "retained.a"
+        program = helpers + "fn main() -> i64 { print_i64(helper7()); return 0 }\n"
+        exe = "retained.exe" if sys.platform == "win32" else "retained"
         hashes = []
-        for expected_hits in (0, 2):
+        for checkout, expected_hits, answer in (("cold", 0, 7), ("relocated", 2, 7), ("edited", 1, 17)):
+            directory = self.work / checkout
+            directory.mkdir()
+            source = directory / "retained.keel"
+            source.write_text(program.replace("return 7 }", f"return {answer} }}"), encoding="utf-8")
+            output = directory / exe
+            archive = directory / "retained.a"
             result = self.command(self.compiler, "build", source, "--opt=0", "--self-link",
                                   f"--keep-obj={archive}", "-o", output, "--timings", "--json",
                                   cgu_count=2)
@@ -617,9 +622,9 @@ CTX_SLOT other "widget-fp" "widget.slot"
             with archive.open("rb") as stream:
                 self.assertEqual(stream.read(8), b"!<arch>\n")
             hashes.append(hashlib.sha256(archive.read_bytes()).hexdigest())
-            self.assertEqual(self.run_binary(output), (0, b"7\n"))
-            archive.unlink()
-        self.assertEqual(*hashes)
+            self.assertEqual(self.run_binary(output), (0, f"{answer}\n".encode()))
+        self.assertEqual(hashes[0], hashes[1])
+        self.assertNotEqual(hashes[0], hashes[2])
 
     @unittest.skipUnless(sys.platform == "win32", "COFF resolves undefined symbols before dead stripping")
     def test_coff_auto_cgu_recovers_dead_optional_reference(self):
