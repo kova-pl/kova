@@ -48,6 +48,22 @@ static inline bool socket_wait(keel_socket_t fd, unsigned events) {
                                 keel_cancel_current(), 0) == KEEL_IO_OK;
 }
 
+static inline bool socket_retry(keel_socket_t fd, unsigned events, int error) {
+    return socket_interrupted(error) || (socket_would_block(error) && socket_wait(fd, events));
+}
+
+static inline int64_t socket_send_once(keel_socket_t fd, const char* data, int length,
+                                       const struct sockaddr* address, keel_socklen_t address_length,
+                                       bool check_cancel) {
+    do {
+        if (check_cancel && keel_cancel_is_canceled(keel_cancel_current())) return -1;
+        int64_t count = address ? sendto(fd, data, length, KEEL_SEND_FLAGS, address, address_length)
+                                : send(fd, data, length, KEEL_SEND_FLAGS);
+        if (count >= 0) return count;
+    } while (socket_retry(fd, KEEL_REACTOR_WRITE, socket_error()));
+    return -1;
+}
+
 static inline bool socket_set_option(keel_socket_t fd, int level, int option) {
     const int enabled = 1;
     return setsockopt(fd, level, option, (const char*)&enabled, sizeof(enabled)) == 0;
