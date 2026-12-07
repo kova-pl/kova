@@ -29,6 +29,8 @@ programs with suspension contracts or native vthread spawning use the existing
 whole-module path. The self-host fixed-point check exercises that path. The
 release-cache regression exercises `-O2` and `-O3` with fresh caches, warm object
 hits, a private-body edit, and an output comparison with the CGU cache disabled.
+Release function origins travel inside their KIR function segments. This keeps
+the frontend package patch path available when an edit changes only a body.
 
 ## Reproduce the import audit
 
@@ -48,3 +50,41 @@ The baseline reaches `link_action_input`, `input_discovery_index`,
 `kbm3_layout`, `sema_used_symbols_cutoff`, and `std_kbm3_bundle`. In addition to
 the eight call sites above, the new closure reaches `c3_cas_quota_audit`,
 `s0_perf_baseline`, `chunk_kview`, `lean_disk_gc`, and `pass_fingerprint`.
+
+## macOS arm64 benchmark
+
+Measured on an Apple M2 Max running macOS 27.0.1 and LLVM 23.1.6. Both `kova`
+executables were built in Release configuration using the pinned v0.4.3 Stage-0.
+The table compares `80dfd76a` with `dc797ca0`. It reports the median of three
+alternating runs with isolated frontend and artifact caches per workload. Cold
+means an empty build cache. Warm repeats the same command with the output
+present. Edit changes one private return value in the leaf package.
+
+| Workload | Phase | Wall ms before → after | Peak RSS MiB before → after | Disk writes MiB before → after |
+| --- | --- | ---: | ---: | ---: |
+| 20 packages, release | Cold | 1167.7 → 1305.9 | 354.3 → 295.3 | 1.27 → 1.49 |
+| 20 packages, release | Warm | 26.1 → 26.4 | 24.5 → 24.6 | 0.00 → 0.00 |
+| 20 packages, release | Private edit | 923.6 → 551.7 | 243.9 → 180.1 | 1.00 → 0.73 |
+| 50 packages, release | Cold | 2393.4 → 2467.2 | 740.6 → 621.8 | 2.88 → 3.31 |
+| 50 packages, release | Warm | 26.0 → 26.3 | 24.7 → 24.8 | 0.00 → 0.00 |
+| 50 packages, release | Private edit | 1856.3 → 1064.3 | 477.9 → 339.4 | 2.25 → 1.72 |
+| 20 packages, debug | Cold | 1268.0 → 1299.3 | 299.3 → 299.6 | 3.28 → 3.28 |
+| 20 packages, debug | Warm | 26.5 → 25.0 | 24.5 → 24.6 | 0.00 → 0.00 |
+| 20 packages, debug | Private edit | 464.1 → 470.9 | 185.2 → 185.2 | 0.89 → 0.89 |
+| 20 packages, `kova test` | Cold build and run | 1231.5 → 1254.4 | 176.6 → 176.8 | 2.36 → 2.36 |
+
+RSS and physical disk writes are attributed to the `kova` process by Darwin.
+Disk-write totals exclude separately attributed linker and codegen worker I/O.
+Wall time includes subprocesses. The normal warm build takes the existing no-op
+path on both revisions. With that path disabled, the release regression observes
+four warm CGU hits. Every measured candidate release edit gets one frontend
+package patch, three CGU hits, and one CGU miss.
+
+Release private edits took 40% less wall time with 20 packages and 43% less with
+50. Cold release builds used about 16% less peak RSS and took 12% and 3% longer,
+respectively. Cold release writes increased as the build populated the object cache.
+
+```sh
+python3 scripts/bench_core_presearch.py "$baseline_build/kova" "$wired_build/kova" \
+  --baseline-root "$baseline_checkout" --repeat 3 --output "$benchmark_json"
+```
