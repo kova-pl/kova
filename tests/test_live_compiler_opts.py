@@ -1,5 +1,6 @@
 """Exercise optimization modules through the public compiler driver."""
 
+import os
 import platform
 from pathlib import Path
 import subprocess
@@ -18,9 +19,9 @@ class CompilerOpts(unittest.TestCase):
         self.root = Path(scratch.name)
         self.source = self.root / "main.keel"
 
-    def kova(self, *args):
+    def kova(self, *args, env=None):
         result = subprocess.run([KOVA, *args], cwd=self.root, capture_output=True,
-                                text=True, timeout=120)
+                                text=True, timeout=120, env=env)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout
 
@@ -53,6 +54,28 @@ fn main() {
         subprocess.run([output], check=True, timeout=30)
         self.source.write_text(source.replace("WORD_BYTES", "4"))
         self.kova("check", self.source, "--target=wasm32-unknown-unknown")
+
+    def test_outline_projects_implicit_prelude_with_attributes(self):
+        std = self.root / "std"
+        prelude = std / "io" / "io.keel"
+        prelude.parent.mkdir(parents=True)
+        prelude.write_text("""
+package std.io
+import std.unused_dependency
+extern "C" fn keel_eprintln(message: String)
+fn unrelated() { let braces = "{eprintln}" }
+@inline(.never)
+@no_suspend
+pub fn eprintln(message: String) { unsafe { keel_eprintln(message) } }
+""")
+        self.source.write_text('fn main() { eprintln("outline prelude") }\n')
+        env = {**os.environ, "KEEL_STD_DIR": str(std), "KOVA_STD_DIR": str(std)}
+        ir = self.kova("check", self.source, "--emit-llvm", "--opt=0", env=env)
+        declaration = next(line for line in ir.splitlines()
+                           if line.startswith("define ") and "@keel_fn_eprintln(" in line)
+        attributes = declaration.split("#", 1)[1].split()[0]
+        self.assertRegex(ir, rf"attributes #{attributes} = .*\bnoinline\b")
+        self.assertNotIn("keel_fn_unrelated", ir)
 
 
 if __name__ == "__main__":
