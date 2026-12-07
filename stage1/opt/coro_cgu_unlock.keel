@@ -70,6 +70,70 @@ pub fn adaptive_coro_shard_count(functions: i64, workers: i64) -> i64 {
     return if requested < 2 { 2 } else if requested > cap { cap } else { requested }
 }
 
+pub fn coro_cgu_bucket(symbol: u64, count: i64) -> i64 {
+    let unit = FnPartitionUnit {
+        symbol_hash_lo: builtin.bitcast[i64](symbol),
+        decl_ordinal: 0, hot_callee_cluster: -1, ir_cost_weight: 0,
+    }
+    return r20_assign_cgu_bucket(unit, count, PARTITION_VER_SYMBOL_BUCKET)
+}
+
+fn coro_affinity_root(mut parents: Vec[i64], index: i64) -> i64 {
+    let mut root = index
+    while parents.index_get(root) != root {
+        let grandparent = parents.index_get(parents.index_get(root))
+        parents.index_set(root, grandparent)
+        root = grandparent
+    }
+    return root
+}
+
+// Coroutine splitting needs complete bodies of the reachable callees.
+// Merge overlapping closures and choose stable representatives by symbol ID.
+// A spawn owner is tied to its trampoline without following unrelated calls
+// made by the owner. Unconstrained functions retain their ordinary affinity.
+pub struct CoroSpawnEdge { pub owner: i64, pub trampoline: i64 }
+
+pub fn coro_body_affinity(symbols: Vec[u64], calls: Vec[Vec[i64]], roots: Vec[i64],
+                          spawns: Vec[CoroSpawnEdge]) -> Vec[i64] {
+    let parents = Vec[i64].with_capacity(symbols.len())
+    let mut active = Vec[bool].with_capacity(symbols.len())
+    let pending = roots.clone()
+    defer { parents.destroy(); active.destroy(); pending.destroy() }
+    for i in 0..symbols.len() { parents.push(i); active.push(false) }
+    for spawn in spawns {
+        coro_affinity_join(parents, symbols, spawn.owner, spawn.trampoline)
+        active.index_set(spawn.owner, true)
+        pending.push(spawn.trampoline)
+    }
+    let mut visited = Vec[bool].with_capacity(symbols.len())
+    defer visited.destroy()
+    for _i in 0..symbols.len() { visited.push(false) }
+    while let Some(caller) = pending.pop() {
+        if visited.index_get(caller) { continue }
+        visited.index_set(caller, true)
+        active.index_set(caller, true)
+        for callee in calls.index_get(caller) {
+            coro_affinity_join(parents, symbols, caller, callee)
+            pending.push(callee)
+        }
+    }
+    let result = Vec[i64].with_capacity(symbols.len())
+    for i in 0..symbols.len() {
+        result.push(if active.index_get(i) { coro_affinity_root(parents, i) } else { -1 })
+    }
+    return result
+}
+
+fn coro_affinity_join(mut parents: Vec[i64], symbols: Vec[u64], a: i64, b: i64) {
+    let left = coro_affinity_root(parents, a)
+    let right = coro_affinity_root(parents, b)
+    if left != right {
+        if symbols.index_get(left) <= symbols.index_get(right) { parents.index_set(right, left) }
+        else { parents.index_set(left, right) }
+    }
+}
+
 struct ReverseCall {
     caller: i64,
     next: i64,
@@ -192,11 +256,7 @@ pub fn plan_coro_cgus(signatures: Vec[CoroSignature], call_edges: Vec[CoroCall],
     }
     for index in 0..functions.len() {
         let signature = functions.index_get(index)
-        let unit = FnPartitionUnit {
-            symbol_hash_lo: builtin.bitcast[i64](signature.id),
-            decl_ordinal: index, hot_callee_cluster: -1, ir_cost_weight: 0,
-        }
-        let shard = r20_assign_cgu_bucket(unit, count, PARTITION_VER_SYMBOL_BUCKET)
+        let shard = coro_cgu_bucket(signature.id, count)
         assignment.push(shard)
         shards.index_get(shard).functions.push(ColoredSignature {
             signature: signature, may_suspend: colors.index_get(index),
