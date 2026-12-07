@@ -7,16 +7,26 @@
 #endif
 
 #if defined(__wasm__)
+#if !defined(__wasm_bulk_memory__)
 static void copy_forward(uint8_t* to, const uint8_t* from, size_t len) {
     for (size_t i = 0; i < len; ++i) to[i] = from[i];
 }
+#endif
 
+/* Clang lowers these builtins to Wasm instructions with bulk memory enabled. */
 KEEL_WASM_ABI void* memcpy(void* dst, const void* src, size_t len) {
+#if defined(__wasm_bulk_memory__)
+    __builtin_memcpy(dst, src, len);
+#else
     copy_forward(dst, src, len);
+#endif
     return dst;
 }
 
 KEEL_WASM_ABI void* memmove(void* dst, const void* src, size_t len) {
+#if defined(__wasm_bulk_memory__)
+    __builtin_memmove(dst, src, len);
+#else
     uint8_t* to = dst;
     const uint8_t* from = src;
     if ((uintptr_t)to <= (uintptr_t)from) {
@@ -27,12 +37,17 @@ KEEL_WASM_ABI void* memmove(void* dst, const void* src, size_t len) {
             to[len] = from[len];
         }
     }
+#endif
     return dst;
 }
 
 KEEL_WASM_ABI void* memset(void* dst, int value, size_t len) {
+#if defined(__wasm_bulk_memory__)
+    __builtin_memset(dst, value, len);
+#else
     uint8_t* to = dst;
     for (size_t i = 0; i < len; ++i) to[i] = (uint8_t)value;
+#endif
     return dst;
 }
 
