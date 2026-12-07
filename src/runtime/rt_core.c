@@ -16,7 +16,7 @@
 #include <inttypes.h>
 #include <stdarg.h>
 #if defined(_WIN32)
-#include <windows.h>
+#include "rt_windows_utf8.h"
 #endif
 #endif
 
@@ -991,8 +991,17 @@ uint64_t keel_test_seed_from_environment(uint64_t seed) {
 }
 
 static FILE* open_env_output(const char* name, const char* mode) {
+#if defined(_WIN32)
+    wchar_t* path = host_wide_env(name);
+    wchar_t* wide_mode = host_wide(mode);
+    FILE* stream = path && *path && wide_mode ? _wfopen(path, wide_mode) : NULL;
+    free(wide_mode);
+    free(path);
+    return stream;
+#else
     const char* path = getenv(name);
     return path && *path ? fopen(path, mode) : NULL;
+#endif
 }
 
 void keel_rt_ephemeral_probe_hit(const int64_t* values, uint32_t count, uint32_t limit) {

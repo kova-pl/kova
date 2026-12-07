@@ -11,6 +11,7 @@ import driver_doc
 import driver_c_bindgen
 import driver_lsp
 import runtime_abi
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import std.json.{JsonBuilder}
 import std.process.{env_get}
@@ -18,6 +19,16 @@ import std.text.{split_vec, replace_all, starts_with}
 
 extern "C" fn keel_rt_host_setenv(name: String, value: String) -> i32
 extern "C" fn keel_rt_host_unsetenv(name: String) -> i32
+extern "C" fn keel_rt_host_getenv(name: String, found: *mut i64) -> String
+
+fn driver_env_get(name: String) -> Option[String] {
+    if host_os() != "windows" { return env_get(name) }
+    let slot = Bytes.with_capacity(8) catch { return None }
+    defer slot.destroy()
+    let found = unsafe { builtin.ptr_cast[*mut i64](slot.as_mut_ptr()) }
+    let value = unsafe { keel_rt_host_getenv(name, found) }
+    return if unsafe { *found } != 0 { Some(value) } else { None }
+}
 
 fn driver_env_write(name: String, value: Option[String]) -> bool {
     return match value {
@@ -29,7 +40,7 @@ fn driver_env_write(name: String, value: Option[String]) -> bool {
 struct DriverSavedEnv { name: String, value: Option[String], }
 
 fn driver_env_set(saved: Vec[DriverSavedEnv], name: String, value: String) -> Result[void, String] {
-    saved.push(DriverSavedEnv { name: name, value: env_get(name) })
+    saved.push(DriverSavedEnv { name: name, value: driver_env_get(name) })
     if !driver_env_write(name, Some(value)) { return Err("cannot set " + name) }
     return Ok(void)
 }
@@ -50,10 +61,10 @@ fn driver_env_restore(saved: Vec[DriverSavedEnv]) {
 
 fn driver_prepare_environment(mut plan: DriverCommandPlan, saved: Vec[DriverSavedEnv]) -> Result[DriverCommandPlan, String] {
     for suffix in ["KIR_LOCS", "SANITIZE_MEM", "SIM_ENABLED", "SIM_SHRINK", "SANITIZE_QUARANTINE", "SIM_SEED", "TRACK_ALLOC"] {
-        let value = match env_get("KOVA_" + suffix) { Some(text) => Some(text), None => env_get("KEEL_" + suffix) }
+        let value = match driver_env_get("KOVA_" + suffix) { Some(text) => Some(text), None => driver_env_get("KEEL_" + suffix) }
         if value.is_some() { try driver_env_set_compat(saved, suffix, value ?? { "" }) }
     }
-    let mut mode = driver_option(plan, "--coro-mode") ?? { env_get("KOVA_CORO_MODE") ?? { env_get("KEEL_CORO_MODE") ?? { "auto" } } }
+    let mut mode = driver_option(plan, "--coro-mode") ?? { driver_env_get("KOVA_CORO_MODE") ?? { driver_env_get("KEEL_CORO_MODE") ?? { "auto" } } }
     if mode != "stackful" && mode != "stackless" { mode = "auto" }
     if !driver_has_option(plan, "--coro-mode") { plan.options.push(DriverOption { name: "--coro-mode", value: mode }) }
     try driver_env_set_compat(saved, "CORO_MODE", mode)
@@ -332,8 +343,8 @@ fn driver_external_available(command: String, compiler: String) -> bool {
     let beside = path_join(path_dirname(replace_all(compiler, "\\", "/")), name)
     if compiler != "" && canonical_file(compiler) != "" && (canonical_file(beside + suffix) != "" || canonical_file(beside) != "") { return true }
     for key in ["KOVA_TOOL_PATH", "PATH"] {
-        let value = if key == "KOVA_TOOL_PATH" { env_get(key) ?? { env_get("KEEL_TOOL_PATH") ?? { "" } } }
-            else { env_get(key) ?? { "" } }
+        let value = if key == "KOVA_TOOL_PATH" { driver_env_get(key) ?? { driver_env_get("KEEL_TOOL_PATH") ?? { "" } } }
+            else { driver_env_get(key) ?? { "" } }
         if value == "" { continue }
         let separator = if suffix == ".exe" { ";" } else { ":" }
         let paths = split_vec(if key == "KOVA_TOOL_PATH" { replace_all(value, ";", separator) } else { value }, separator)
@@ -374,7 +385,7 @@ pub fn driver_main_with_compiler(argv: Vec[String], services: DriverServices,
     let saved = Vec[DriverSavedEnv].new(); defer driver_env_restore(saved)
     // Host tool dispatch still reads the legacy variable. Mirror the preferred
     // path for the duration of this call, including built-in host commands.
-    let tool_path = env_get("KOVA_TOOL_PATH")
+    let tool_path = driver_env_get("KOVA_TOOL_PATH")
     if plan.action != "help" && plan.action != "version" && tool_path.is_some() {
         driver_env_set(saved, "KEEL_TOOL_PATH", tool_path ?? { "" }) catch error {
             return driver_main_error(plan, services, error, DRIVER_USAGE)

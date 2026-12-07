@@ -54,6 +54,7 @@ C_PROBE = r"""#define _POSIX_C_SOURCE 200809L
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_coro.h"
 #include "keel/runtime/rt_fs.h"
+#include "keel/runtime/rt_host_os.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_mem.h"
 #include "keel/runtime/rt_sim.h"
@@ -890,6 +891,29 @@ static void test_stage1_cli_helpers(void) {
 #endif
     CHECK(strcmp(keel_env_get(name), "") == 0);
     CHECK(strcmp(keel_env_get(NULL), "") == 0);
+#if defined(_WIN32)
+    const char* unicode_name = "KEEL_WAVE1_TEST_\xe9\x9b\xaa";
+    const char* unicode_value = "value with caf\xc3\xa9 and \xe9\x9b\xaa";
+    CHECK(keel_rt_host_setenv(unicode_name, unicode_value) == 0);
+    const char* saved = keel_env_get(unicode_name);
+    CHECK(strcmp(saved, unicode_value) == 0);
+    CHECK(keel_rt_host_setenv(name, "legacy-consumer") == 0);
+    CHECK(strcmp(keel_env_get(name), "legacy-consumer") == 0);
+    const char* legacy = getenv(name);
+    CHECK(legacy && strcmp(legacy, "legacy-consumer") == 0);
+    CHECK(strcmp(saved, unicode_value) == 0);
+    CHECK(keel_rt_host_unsetenv(name) == 0 && getenv(name) == NULL);
+
+    int64_t found;
+    CHECK(keel_rt_host_setenv(unicode_name, "") == 0);
+    CHECK(strcmp(keel_rt_host_getenv(unicode_name, &found), "") == 0 && found);
+    CHECK(keel_rt_host_unsetenv(unicode_name) == 0);
+    CHECK(strcmp(keel_rt_host_getenv(unicode_name, &found), "") == 0 && !found);
+
+    const char* path = keel_make_temp_dir("keel-\xe9\x9b\xaa-");
+    CHECK(strstr(path, "/keel-\xe9\x9b\xaa-") != NULL && keel_remove_dir(path) == 0);
+    free((void*)path);
+#endif
 }
 #ifdef _WIN32
 typedef BY_HANDLE_FILE_INFORMATION DirectoryInfo;

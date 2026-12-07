@@ -66,6 +66,9 @@ int keel_rt_host_audit_open(int directory, const char *name);
 int keel_rt_host_audit_write(const char *path, const char *record, int64_t length);
 int keel_rt_host_unlink(const char *path);
 
+/* Optional found flag distinguishes an empty value from an absent variable.
+ * Windows returns immutable UTF-8 storage. POSIX borrows from getenv. */
+const char *keel_rt_host_getenv(const char *key, int64_t *found);
 int keel_rt_host_setenv(const char *key, const char *value);
 int keel_rt_host_unsetenv(const char *key);
 /* The environment vector is borrowed until the next environment mutation. */
