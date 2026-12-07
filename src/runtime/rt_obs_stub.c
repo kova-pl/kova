@@ -672,18 +672,16 @@ typedef struct {
 _Static_assert(offsetof(obs_frame_t, body) == sizeof(keel_obs_wire_hdr_t),
                "contiguous frame");
 
-static bool obs_wire_version_valid(const keel_obs_wire_hdr_t *hdr) {
-    return hdr->magic == KEEL_OBS_WIRE_MAGIC && hdr->version == KEEL_OBS_WIRE_VERSION;
-}
+bool keel_obs_wire_version_valid(const keel_obs_wire_hdr_t *hdr);
+bool keel_obs_wire_request_fields_valid(const keel_obs_wire_hdr_t *hdr);
+bool keel_obs_wire_client_request_valid(const keel_obs_wire_hdr_t *hdr, const void *payload, size_t size);
+bool keel_obs_wire_client_reply_valid(const keel_obs_wire_hdr_t *request, const keel_obs_wire_hdr_t *reply,
+                                      size_t capacity);
+size_t keel_obs_wire_finish_reply(keel_obs_wire_hdr_t *hdr, const void *payload, uint32_t admission);
 
-static bool obs_lease_admission_requested(const keel_obs_wire_hdr_t *hdr) {
-    return hdr->opcode == KEEL_OBS_OP_OPEN_LEASE && hdr->flags == KEEL_OBS_WIRE_LEASE_ADMISSION;
-}
-
-static bool obs_request_fields_valid(const keel_obs_wire_hdr_t *hdr) {
-    return !hdr->status && (!hdr->flags || obs_lease_admission_requested(hdr)) &&
-           hdr->payload_len <= KEEL_OBS_WIRE_MAX_PAYLOAD;
-}
+/* The Windows PAL includes the same framing checks as the UDS listener. */
+#define obs_wire_version_valid keel_obs_wire_version_valid
+#define obs_request_fields_valid keel_obs_wire_request_fields_valid
 
 static size_t obs_reply(keel_obs_stub_t *stub, obs_frame_t *frame, bool valid) {
     keel_obs_wire_hdr_t *hdr = &frame->hdr;
@@ -694,9 +692,7 @@ static size_t obs_reply(keel_obs_stub_t *stub, obs_frame_t *frame, bool valid) {
         hdr->status = KEEL_OBS_BAD_REQUEST;
         hdr->payload_len = 0;
     }
-    hdr->flags = obs_lease_admission_requested(hdr) ? admission : 0;
-    hdr->crc32 = keel_obs_wire_crc32(hdr, &frame->body);
-    return sizeof(*hdr) + hdr->payload_len;
+    return keel_obs_wire_finish_reply(hdr, &frame->body, admission);
 }
 
 #if !defined(_WIN32)
@@ -996,12 +992,6 @@ static bool uds_transfer(int fd, const void *request, void *reply, size_t len,
     return true;
 }
 
-static bool uds_wire_header_valid(const keel_obs_wire_hdr_t *hdr) {
-    return obs_wire_version_valid(hdr) &&
-           hdr->opcode >= KEEL_OBS_OP_GET_MANIFEST && hdr->opcode <= KEEL_OBS_OP_POLL_RING &&
-           hdr->status <= KEEL_OBS_BREAKER_OPEN && hdr->payload_len <= KEEL_OBS_WIRE_MAX_PAYLOAD;
-}
-
 static int uds_open_socket(void) {
 #if defined(__linux__)
     return socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -1023,9 +1013,8 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
         return 0;
     const uint64_t expires = deadline(now, (uint64_t)timeout_ms * 1000000);
     memcpy(&tx, request, sizeof(tx));
-    if (!uds_wire_header_valid(&tx) || !obs_request_fields_valid(&tx) ||
-        tx.payload_len != request_size - sizeof(tx) ||
-        tx.crc32 != keel_obs_wire_crc32(&tx, (const unsigned char *)request + sizeof(tx)) ||
+    if (!keel_obs_wire_client_request_valid(&tx, (const unsigned char *)request + sizeof(tx),
+                                            request_size - sizeof(tx)) ||
         !uds_identity_matches(directory_fd, name, identity) || obs_monotonic_now() >= expires)
         return 0;
     int fd = uds_open_socket();
@@ -1039,11 +1028,7 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
         uds_identity_matches(directory_fd, name, identity) &&
         uds_transfer(fd, request, NULL, request_size, expires) &&
         uds_transfer(fd, NULL, &rx, sizeof(rx), expires) &&
-        uds_wire_header_valid(&rx) && rx.opcode == tx.opcode && rx.request_id == tx.request_id &&
-        rx.payload_len <= reply_capacity - sizeof(rx) &&
-        ((tx.flags == KEEL_OBS_WIRE_LEASE_ADMISSION && rx.status == KEEL_OBS_OK)
-            ? (rx.flags == KEEL_OBS_WIRE_LEASE_FRESH || rx.flags == KEEL_OBS_WIRE_LEASE_REPLAYED)
-            : rx.flags == 0) &&
+        keel_obs_wire_client_reply_valid(&tx, &rx, reply_capacity - sizeof(rx)) &&
         uds_transfer(fd, NULL, body, rx.payload_len, expires) &&
         rx.crc32 == keel_obs_wire_crc32(&rx, body) &&
         uds_identity_matches(directory_fd, name, identity) && obs_monotonic_now() < expires) {

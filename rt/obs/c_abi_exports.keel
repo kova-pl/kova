@@ -1,6 +1,10 @@
 // Register predicate VM for the native observation lease plan.
 package rt.obs.c_abi_exports
 
+
+import rt.obs.wire.{NativeWireHeader, NATIVE_HEADER_BYTES, LEASE_FRESH, LEASE_REPLAYED,
+    native_wire_version_valid, native_lease_admission_requested, native_request_fields_valid, native_client_header_valid}
+
 // Opcode numbers and instruction layout match rt_obs_stub.h.
 const NOP: u8 = 0
 const LOAD_FIELD: u8 = 1
@@ -73,4 +77,49 @@ fn obs_pred_eval(plan: *const NativePredInsn, count: u32, scalars: *const i64) -
         registers[builtin.to[i64](insn.dst & 15)] = value
     }
     return false
+}
+
+extern "C" fn keel_obs_wire_crc32(header: *const NativeWireHeader, payload: *const u8) -> u32
+
+@export("keel_obs_wire_version_valid")
+fn wire_version_valid(header: *const NativeWireHeader) -> bool {
+    return native_wire_version_valid(unsafe { *header })
+}
+
+@export("keel_obs_wire_request_fields_valid")
+fn wire_request_fields_valid(header: *const NativeWireHeader) -> bool {
+    return native_request_fields_valid(unsafe { *header })
+}
+
+@export("keel_obs_wire_client_request_valid")
+fn wire_client_request_valid(header: *const NativeWireHeader, payload: *const u8, size: usize) -> bool {
+    let tx = unsafe { *header }
+    return native_client_header_valid(tx) && native_request_fields_valid(tx) &&
+        builtin.to[usize](tx.payload_len) == size && tx.crc32 == unsafe { keel_obs_wire_crc32(header, payload) }
+}
+
+@export("keel_obs_wire_client_reply_valid")
+fn wire_client_reply_valid(request: *const NativeWireHeader, reply: *const NativeWireHeader, capacity: usize) -> bool {
+    let tx = unsafe { *request }
+    let rx = unsafe { *reply }
+    if !native_client_header_valid(rx) || rx.opcode != tx.opcode || rx.request_id != tx.request_id ||
+        builtin.to[usize](rx.payload_len) > capacity {
+        return false
+    }
+    if native_lease_admission_requested(tx) && rx.status == 0 {
+        return rx.flags == LEASE_FRESH || rx.flags == LEASE_REPLAYED
+    }
+    return rx.flags == 0
+}
+
+@export("keel_obs_wire_finish_reply")
+fn wire_finish_reply(header: *mut NativeWireHeader, payload: *const u8, admission: u32) -> usize {
+    let mut reply = unsafe { *header }
+    reply.flags = if native_lease_admission_requested(reply) { admission } else { 0 }
+    unsafe {
+        *header = reply
+        reply.crc32 = keel_obs_wire_crc32(builtin.ptr_cast[*const NativeWireHeader](header), payload)
+        *header = reply
+    }
+    return NATIVE_HEADER_BYTES + builtin.to[usize](reply.payload_len)
 }
