@@ -1079,7 +1079,7 @@ fn hfc_restore_loaded(session: HfcSession, entry: HfcEntry) {
 }
 
 fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcScope,
-                    restore_build: bool) -> Result[HfcSession, String] {
+                    restore_build: bool, exact_sources: bool) -> Result[HfcSession, String] {
     let services = scope.services
     let cache = build_cas_global_root(unsafe { keel_env_get("KEEL_CACHE_DIR") }, hfc_os())
     let normalized_cache = if hfc_os() == "windows" { replace_all(cache, "\\", "/") } else { cache }
@@ -1116,6 +1116,9 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
         cache_options = cache_options + f"\npass_stamp={pipeline_frontend_pass_stamp(option_id, deps_id)}"
         hfc_debug("frontend pass fingerprint active")
     }
+    // Reuse only entries produced by a full load when a caller needs the
+    // exact source closure. Patch entries carry the previous loaded IDs.
+    if exact_sources { cache_options = cache_options + "\nexact_sources=1" }
     session.state_key = cacheable_environment_fingerprint("frontend", [compiler, cache_options, dependencies])
     session.key = hfc_entry_key(session.state_key, inputs.files)
 
@@ -1136,7 +1139,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     } else if fs.is_file(manifest_path) {
         hfc_debug("invalid frontend snapshot or manifest; rebuilding")
         session.invalidations += 1
-    } else if previous != "" && previous != session.key {
+    } else if !exact_sources && previous != "" && previous != session.key {
         let prior = hfc_read_entry(session, previous)
         if let Ok(entry) = prior {
             let patchable = hfc_prepare_patches(session, entry) catch file {
@@ -1162,7 +1165,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     return Ok(session)
 }
 
-fn hfc_begin(project: i64, options_key: String, restore_build: bool, entry_path: String) -> i64 {
+fn hfc_begin(project: i64, options_key: String, restore_build: bool, entry_path: String, exact_sources: bool) -> i64 {
     host_frontend_end()
     let Some(scope) = context.get(HFC_SCOPE) else { return 0 }
     if project == 0 { return 0 }
@@ -1176,7 +1179,7 @@ fn hfc_begin(project: i64, options_key: String, restore_build: bool, entry_path:
         } else { "" }
     if root == "" { return 0 }
     if restore_build { hno_begin_project(project, root) }
-    let session = hfc_open_session(project, root, options_key, scope, restore_build) catch error {
+    let session = hfc_open_session(project, root, options_key, scope, restore_build, exact_sources) catch error {
         if let Some(capture) = context.get(HNO_CAPTURE) { hno_abort(capture, error) }
         hfc_debug(error)
         return 0
@@ -1186,11 +1189,15 @@ fn hfc_begin(project: i64, options_key: String, restore_build: bool, entry_path:
 }
 
 pub fn host_frontend_begin(project: i64, options_key: String) -> i64 {
-    return hfc_begin(project, options_key, true, "")
+    return hfc_begin(project, options_key, true, "", false)
+}
+
+pub fn host_frontend_begin_exact(project: i64, options_key: String) -> i64 {
+    return hfc_begin(project, options_key, true, "", true)
 }
 
 pub fn host_frontend_check(project: i64, path: String, options_key: String, check: fn() -> (String, bool)) -> String {
-    if hfc_begin(project, options_key, false, path) == 0 { return check().0 }
+    if hfc_begin(project, options_key, false, path, false) == 0 { return check().0 }
     defer host_frontend_end()
     let session = hfc_session() ?? { return check().0 }
     let fs = session.fs
