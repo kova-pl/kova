@@ -31,6 +31,8 @@ set(KOVA_PREBUILT_COMPILER "" CACHE FILEPATH "Optional prebuilt Stage-1 Kova com
 set(KEEL_PREBUILT_LLVM_BRIDGE "" CACHE FILEPATH
     "Optional host bridge archive with multicall worker support")
 include(cmake/kova_cache.cmake)
+option(KEEL_CACHE_STAGE1_OBJECTS "Separate native Stage-1 compilation and linking" OFF)
+set(KEEL_PREBUILT_STAGE1_OBJECTS "" CACHE PATH "Directory of verified Stage-1 link objects")
 
 if(KOVA_PREBUILT_COMPILER AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     if(KOVA_BOOTSTRAP AND NOT KOVA_BOOTSTRAP STREQUAL KOVA_PREBUILT_COMPILER)
@@ -38,7 +40,7 @@ if(KOVA_PREBUILT_COMPILER AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     endif()
     set(KOVA_BOOTSTRAP "${KOVA_PREBUILT_COMPILER}")
     set(KEEL_BOOTSTRAP_FROM_SEED OFF)
-    if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
+    if(NOT KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_CACHE_STAGE1_OBJECTS)
         get_filename_component(_keel_prebuilt_dir "${KOVA_PREBUILT_COMPILER}" DIRECTORY)
         if(EXISTS "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
             set(KEEL_BOOTSTRAP_BACKEND_RSP "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
@@ -56,6 +58,10 @@ else()
 endif()
 
 keel_enable_compiler_cache()
+if(KEEL_CACHE_STAGE1_OBJECTS AND (KEEL_BOOTSTRAP_BACKEND_RSP OR
+   KEEL_PREBUILT_STAGE1_COMPILER OR KOVA_STATIC_TOOLCHAIN))
+    message(FATAL_ERROR "Stage-1 object caching requires the local dynamic-toolchain link rules")
+endif()
 
 option(KEEL_BOOTSTRAP_FROM_SEED
     "Bootstrap Stage-1 from bootstrap/stage1_seed.bc via the LLVM bridge"
@@ -835,7 +841,8 @@ if(DEFINED ENV{KEEL_GLOBAL_CACHE_DIR})
     string(REPLACE ";" "\\;" _keel_global_cache_dir "$ENV{KEEL_GLOBAL_CACHE_DIR}")
     list(APPEND _keel_stage1_bootstrap_env "KEEL_GLOBAL_CACHE_DIR=${_keel_global_cache_dir}")
 endif()
-if(KEEL_PREBUILT_STAGE1_COMPILER OR (KOVA_PREBUILT_COMPILER AND NOT KEEL_BOOTSTRAP_BACKEND_RSP))
+if(KEEL_CACHE_STAGE1_OBJECTS OR KEEL_PREBUILT_STAGE1_COMPILER OR
+   (KOVA_PREBUILT_COMPILER AND NOT KEEL_BOOTSTRAP_BACKEND_RSP))
     # Use this build's compact and crypto archives alongside the new bridge.
     list(APPEND _keel_stage1_bootstrap_env "KEEL_RT_LIB=$<TARGET_FILE:keel_rt>")
 endif()
@@ -919,11 +926,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
     )
 endif()
 
-if(KEEL_PREBUILT_STAGE1_COMPILER)
-    keel_stage_cached_file("${KEEL_PREBUILT_STAGE1_COMPILER}" "${_keel_stage1_exe}")
-else()
-if(KEEL_BOOTSTRAP_FROM_SEED)
-    set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
+if(KEEL_CACHE_STAGE1_OBJECTS OR (KEEL_BOOTSTRAP_FROM_SEED AND NOT KEEL_PREBUILT_STAGE1_COMPILER))
     set(_keel_seed_link_before "")
     set(_keel_seed_link_after "")
     if(APPLE)
@@ -972,6 +975,65 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
             list(APPEND _keel_seed_link_after "-L${_keel_seed_crt_dir}" -ldl -lc "${_keel_crtn.o}")
         endif()
     endif()
+endif()
+
+if(KEEL_CACHE_STAGE1_OBJECTS)
+    # The harness and scalar compiler can run together once kova is linked.
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=2)
+    file(GLOB_RECURSE _keel_stage1_bundled_sources CONFIGURE_DEPENDS
+        "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
+    set(_keel_stage1_compile_deps ${_keel_bootstrap_source_deps} ${_keel_stage1_bundled_sources}
+        "${CMAKE_CURRENT_LIST_FILE}")
+
+    function(keel_link_stage1 output name)
+        cmake_parse_arguments(STAGE1 "OPTIMIZED" "" "COMPILE;PREPARE;DEPENDS" ${ARGN})
+        get_filename_component(directory "${output}" DIRECTORY)
+        set(object "${directory}/${name}.o")
+        if(KEEL_PREBUILT_STAGE1_OBJECTS AND EXISTS "${KEEL_PREBUILT_STAGE1_OBJECTS}/${name}.o")
+            set(input "${KEEL_PREBUILT_STAGE1_OBJECTS}/${name}.o")
+            add_custom_command(OUTPUT "${object}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+                COMMAND "${CMAKE_COMMAND}" -E copy "${input}" "${object}"
+                DEPENDS "${input}"
+                VERBATIM
+                COMMENT "Restoring Stage-1 object ${name}")
+        else()
+            set(prepare "")
+            if(STAGE1_PREPARE)
+                set(prepare COMMAND ${STAGE1_PREPARE})
+            endif()
+            set(temporary "${directory}/compile-${name}${CMAKE_EXECUTABLE_SUFFIX}")
+            add_custom_command(OUTPUT "${object}"
+                COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
+                ${prepare}
+                COMMAND ${STAGE1_COMPILE} -o "${temporary}" "--keep-obj=${object}"
+                COMMAND "${CMAKE_COMMAND}" -E rm -f "${temporary}"
+                DEPENDS ${_keel_stage1_compile_deps} ${STAGE1_DEPENDS}
+                WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+                JOB_POOL keel_stage1_compile
+                VERBATIM
+                COMMENT "Compiling Stage-1 object ${name}")
+        endif()
+        set(compact "")
+        if(STAGE1_OPTIMIZED)
+            set(compact "$<$<NOT:$<CONFIG:Debug>>:$<TARGET_FILE:keel_rt_compact>>")
+        endif()
+        add_custom_command(OUTPUT "${output}"
+            COMMAND "$<TARGET_FILE:keelc-seed-boot>" --link-object "${output}"
+                ${_keel_seed_link_before} "${object}" ${compact} "@${_keel_backend_rsp}"
+                "$<TARGET_FILE:keel_crypto_rt>" ${_keel_seed_link_after}
+            DEPENDS "${object}" keelc-seed-boot "${_keel_backend_rsp}" keel_rt_compact keel_crypto_rt
+            COMMAND_EXPAND_LISTS
+            VERBATIM
+            COMMENT "Linking Stage-1 executable ${name}")
+    endfunction()
+endif()
+
+if(KEEL_PREBUILT_STAGE1_COMPILER)
+    keel_stage_cached_file("${KEEL_PREBUILT_STAGE1_COMPILER}" "${_keel_stage1_exe}")
+else()
+if(KEEL_BOOTSTRAP_FROM_SEED)
+    set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
     add_custom_command(
         OUTPUT "${_keel_seed_exe}"
         BYPRODUCTS "${_keel_seed_obj}"
@@ -987,6 +1049,14 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
 else()
     set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted kova")
 endif()
+if(KEEL_CACHE_STAGE1_OBJECTS)
+    keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED
+        COMPILE ${_keel_stage1_bootstrap_env}
+            "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            ${_keel_seed_worker_env} ${_keel_stage1_bootstrap_command} build stage1/keelc_s1.keel
+            --self-link "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+        DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}")
+else()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_stage1_dir}"
@@ -1005,6 +1075,7 @@ add_custom_command(
     VERBATIM
     COMMENT "${_keel_stage1_bootstrap_message}"
 )
+endif()
 endif()
 # Keep the tracked output in a subdirectory so the Ninja phony target can
 # share the public executable's basename without generating legacy aliases.
@@ -1208,8 +1279,10 @@ add_test(NAME keelc_analysis_worker
 set_tests_properties(keelc_analysis_worker PROPERTIES RUN_SERIAL TRUE)
 
 # The snapshot, codegen and white-box fixtures share one self-linked compiler build.
-# Serialize it with the scalar diagnostics compiler to bound peak build RAM.
-set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=1)
+if(NOT KEEL_CACHE_STAGE1_OBJECTS)
+    # Bound peak RAM for ordinary local builds.
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=1)
+endif()
 set(_keel_stage1_test_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-test-harness")
 set(_keel_stage1_test_exe "${_keel_stage1_test_dir}/stage1-tests${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_stage1_test_fixtures
@@ -1219,6 +1292,18 @@ set(_keel_stage1_test_fixtures
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/cgu_codegen_probe.keel")
 file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
+if(KEEL_CACHE_STAGE1_OBJECTS)
+    keel_link_stage1("${_keel_stage1_test_exe}" stage1-tests
+        PREPARE "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
+            "${_keel_stage1_test_dir}/sources" ${_keel_stage1_test_fixtures}
+        COMPILE ${_keel_stage1_bootstrap_env}
+            "KEEL_INSTALLED_ROOT=${_keel_stage1_test_dir}/sources"
+            "KEEL_STD_DIR=${_keel_stage1_test_dir}/sources/std"
+            "KOVA_STD_DIR=${_keel_stage1_test_dir}/sources/std"
+            "${_keel_public_exe}" build "${_keel_stage1_test_dir}/sources/stage1/stage1_test_harness.keel"
+            --self-link --opt=0
+        DEPENDS kova "${_keel_stage1_exe}" tests/stage_stage1_test_harness.py ${_keel_stage1_test_fixtures})
+else()
 add_custom_command(
     OUTPUT "${_keel_stage1_test_exe}"
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage_stage1_test_harness.py"
@@ -1236,6 +1321,7 @@ add_custom_command(
     VERBATIM
     COMMENT "Building shared Stage-1 test harness"
 )
+endif()
 add_custom_target(keelc_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}")
 
 add_test(NAME keelc_stage1_check_snapshot
@@ -1455,6 +1541,12 @@ set_tests_properties(keelc_bc04_numeric_rejections PROPERTIES TIMEOUT 120
 # codegen directly. verify_bootstrap.sh covers the full Stage-2/Stage-3 fixed point.
 set(_keel_scalar_stage2_dir "${CMAKE_CURRENT_BINARY_DIR}/scalar-diagnostics")
 set(_keel_scalar_stage2 "${_keel_scalar_stage2_dir}/keelc-stage2${CMAKE_EXECUTABLE_SUFFIX}")
+if(KEEL_CACHE_STAGE1_OBJECTS)
+    keel_link_stage1("${_keel_scalar_stage2}" keelc-stage2
+        COMPILE ${_keel_stage1_bootstrap_env} "${_keel_public_exe}" build stage1/keelc_s1.keel
+            --self-link --opt=0
+        DEPENDS kova "${_keel_stage1_exe}")
+else()
 add_custom_command(
     OUTPUT "${_keel_scalar_stage2}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_scalar_stage2_dir}"
@@ -1468,6 +1560,7 @@ add_custom_command(
     VERBATIM
     COMMENT "Building the O0 Stage-2 compiler for scalar diagnostics"
 )
+endif()
 add_custom_target(keelc_scalar_diagnostics_stage2 ALL DEPENDS "${_keel_scalar_stage2}")
 
 # Exercise String arguments across the instruction-selector fallback boundary.
