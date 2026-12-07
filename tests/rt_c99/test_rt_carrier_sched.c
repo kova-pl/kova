@@ -189,6 +189,29 @@ static void test_wait_arbitration(void) {
     keel_wait_op_destroy(&op);
 }
 
+static void scoped_task(void* arg) {
+    const uint64_t type = 42;
+    CHECK(keel_ctx_get(type) == NULL);
+    keel_ctx_push(type, arg);
+    keel_coro_yield();
+    CHECK(keel_ctx_get(type) == arg);
+    keel_ctx_pop(type);
+    CHECK(keel_ctx_get(type) == NULL);
+}
+
+static void test_carrier_scope_reuse(void) {
+    keel_local_sched_t* local = keel_local_sched_create(0);
+    CHECK(local);
+    unsigned values[2] = {1, 2};
+    for (size_t wave = 0; wave < 2; ++wave) {
+        SPAWN(local, local, scoped_task, &values[0]);
+        SPAWN(local, local, scoped_task, &values[1]);
+        CHECK(IDLE(local, local, 5));
+    }
+    CHECK(keel_local_sched_stack_stats(local).pool_reused >= 2);
+    keel_local_sched_destroy(local);
+}
+
 static void test_stack_pool(void) {
     keel_stack_pool_t pool; CHECK(keel_stack_pool_init(&pool, 2, 1)); keel_stack_t* stack = keel_stack_acquire(&pool); CHECK(stack != NULL);
     keel_machine_ctx_t machine = {0}; keel_stack_prepare(stack, &machine);
@@ -1191,7 +1214,7 @@ static void test_shrink_revisits_faults_after_reducing_steps(void) {
 
 int main(void) {
     void (*const tests[])(void) = {
-        test_stack_pool, test_slab_stack_scale, test_systemstack,
+        test_stack_pool, test_carrier_scope_reuse, test_slab_stack_scale, test_systemstack,
         test_sim_chaos_replay, test_decision_log_shrinking, test_shrink_revisits_faults_after_reducing_steps,
         test_raw_carrier_smoke, test_wait_arbitration, test_scheduler_deadlines,
         test_deadline_not_starved_by_yield, test_recycled_stack_fp_state, test_recycled_fiber_lifetime,
