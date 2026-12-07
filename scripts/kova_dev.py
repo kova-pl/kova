@@ -1337,13 +1337,13 @@ def attach_cas(summary: dict, cache_dir: Path, *, refresh: bool = False) -> dict
             size = files = None
     if size is None or files is None:
         size, files = directory_size(cas)
-        try:
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            stats_path.write_bytes(canonical_json({
-                "path": str(cas), "bytes": size, "files": files,
-            }))
-        except OSError:
-            pass
+        if cache_dir.is_dir():
+            try:
+                stats_path.write_bytes(canonical_json({
+                    "path": str(cas), "bytes": size, "files": files,
+                }))
+            except OSError:
+                pass
     summary["cas"] = {"path": str(cas), "bytes": size, "files": files}
     return summary
 
