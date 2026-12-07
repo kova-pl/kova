@@ -49,6 +49,7 @@ extern char** environ;
 #elif defined(__linux__)
 #include <link.h>
 #include <limits.h>
+#include <sys/auxv.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 extern const unsigned char __ehdr_start[];
@@ -331,64 +332,107 @@ static void discover_images(void) {
     }
 }
 #elif defined(__linux__)
-static uint32_t linux_discovered;
-
-static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data) {
-    (void)info_size;
-    (void)data;
-    if (linux_discovered >= KEEL_DEBUG_DISCOVERY_IMAGES) return 1;
+static bool publish_elf_image(const ElfW(Phdr)* phdr, size_t phnum, uintptr_t slide,
+                              const char* name, bool main) {
     uint64_t low = UINT64_MAX;
     uint64_t high = 0;
     char build_id[KEEL_DEBUG_IMAGE_BUILD_ID_SIZE] = {0};
-    for (unsigned index = 0; index < info->dlpi_phnum; ++index) {
-        const ElfW(Phdr)* header = &info->dlpi_phdr[index];
+    for (size_t index = 0; index < phnum; ++index) {
+        const ElfW(Phdr)* header = &phdr[index];
         if (header->p_type == PT_LOAD) {
-            const uint64_t start = (uint64_t)info->dlpi_addr + header->p_vaddr;
+            const uint64_t start = slide + header->p_vaddr;
             const uint64_t end = start + header->p_memsz;
             if (start < low) low = start;
             if (end > high) high = end;
         } else if (header->p_type == PT_NOTE) {
-            const uint8_t* note = (const uint8_t*)info->dlpi_addr + header->p_vaddr;
-            const uint8_t* end = note + header->p_memsz;
-            while (note + sizeof(ElfW(Nhdr)) <= end) {
-                const ElfW(Nhdr)* header_note = (const ElfW(Nhdr)*)note;
-                const size_t name_size = ((size_t)header_note->n_namesz + 3u) & ~3u;
-                const size_t desc_size = ((size_t)header_note->n_descsz + 3u) & ~3u;
-                const uint8_t* name = note + sizeof(*header_note);
-                const uint8_t* desc = name + name_size;
-                if (name + name_size + desc_size > end) break;
-                if (header_note->n_type == 3 /* NT_GNU_BUILD_ID */ && header_note->n_namesz == 4 &&
-                    memcmp(name, "GNU", 3) == 0 &&
-                    header_note->n_descsz <= (sizeof(build_id) - 1) / 2) {
-                    hex_bytes(build_id, sizeof(build_id), desc, header_note->n_descsz);
+            const uint8_t* note = (const uint8_t*)(slide + header->p_vaddr);
+            size_t remaining = header->p_filesz;
+            while (remaining >= sizeof(ElfW(Nhdr))) {
+                ElfW(Nhdr) header_note;
+                memcpy(&header_note, note, sizeof(header_note));
+                note += sizeof(header_note);
+                remaining -= sizeof(header_note);
+                const uint64_t name_size = ((uint64_t)header_note.n_namesz + 3) & ~UINT64_C(3);
+                const uint64_t desc_size = ((uint64_t)header_note.n_descsz + 3) & ~UINT64_C(3);
+                if (name_size > remaining || desc_size > remaining - name_size) break;
+                if (header_note.n_type == NT_GNU_BUILD_ID && header_note.n_namesz == 4 &&
+                    memcmp(note, "GNU", 4) == 0 &&
+                    header_note.n_descsz <= (sizeof(build_id) - 1) / 2) {
+                    hex_bytes(build_id, sizeof(build_id), note + name_size, header_note.n_descsz);
                 }
-                note = desc + desc_size;
+                note += name_size + desc_size;
+                remaining -= name_size + desc_size;
             }
         }
     }
-    if (low == UINT64_MAX || high <= low) return 0;
+    if (low == UINT64_MAX || high <= low) return false;
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
-    char path[PATH_MAX] = {0};
+    char path[PATH_MAX];
 #else
-    char path[KEEL_DEBUG_IMAGE_NAME_SIZE] = {0};
+    char path[KEEL_DEBUG_IMAGE_NAME_SIZE];
 #endif
-    const char* name = info->dlpi_name;
-    if (!name || !*name) {
+    if (main) {
         const ssize_t length = readlink("/proc/self/exe", path, sizeof(path) - 1);
-        if (length > 0) path[length] = '\0';
-        name = path;
+        if (length > 0) {
+            path[length] = '\0';
+            name = path;
+        } else {
+            name = "<main>";
+        }
     }
-    name = name && *name ? name : "<main>";
 #if !defined(KEEL_WASM_MINIMAL) && !defined(KEEL_RT_COMPACT)
     name = discovery_image_name(name);
 #endif
-    (void)publish_image(name, low, high - low, info->dlpi_addr, build_id,
-                        info->dlpi_name && *info->dlpi_name ? 0 : KEEL_DEBUG_IMAGE_MAIN);
-    ++linux_discovered;
+    return publish_image(name, low, high - low, slide, build_id,
+                         main ? KEEL_DEBUG_IMAGE_MAIN : 0) != 0;
+}
+
+typedef struct {
+    const ElfW(Phdr)* main_phdr;
+    uint32_t count;
+    bool main_registered;
+} elf_discovery_t;
+
+static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data) {
+    (void)info_size;
+    elf_discovery_t* discovery = data;
+    const bool main = !info->dlpi_name || !*info->dlpi_name;
+    /* musl can report the executable with a nonempty name. Let the auxv
+     * fallback register it once with the main-image flag. */
+    if (!main && info->dlpi_phdr == discovery->main_phdr) return 0;
+    const uint32_t limit = KEEL_DEBUG_DISCOVERY_IMAGES - (!main && !discovery->main_registered);
+    if (discovery->count >= limit) return 1;
+    if (publish_elf_image(info->dlpi_phdr, info->dlpi_phnum, info->dlpi_addr, info->dlpi_name, main)) {
+        ++discovery->count;
+        discovery->main_registered |= main;
+    }
     return 0;
 }
 
-static void discover_images(void) { (void)dl_iterate_phdr(discover_phdr, NULL); }
+static void discover_images(void) {
+    const uintptr_t phdr_addr = getauxval(AT_PHDR);
+    const ElfW(Phdr)* phdr = (const ElfW(Phdr)*)phdr_addr;
+    elf_discovery_t discovery = { .main_phdr = phdr };
+    (void)dl_iterate_phdr(discover_phdr, &discovery);
+    if (discovery.main_registered || !phdr || getauxval(AT_PHENT) != sizeof(*phdr)) return;
+
+    const size_t phnum = getauxval(AT_PHNUM);
+    for (size_t index = 0; index < phnum; ++index) {
+        if (phdr[index].p_type != PT_PHDR) continue;
+        (void)publish_elf_image(phdr, phnum, phdr_addr - phdr[index].p_vaddr, NULL, true);
+        return;
+    }
+
+    /* A static ELF may omit PT_PHDR. Use the PT_LOAD that maps its ELF header. */
+    const ElfW(Ehdr)* ehdr = (const ElfW(Ehdr)*)__ehdr_start;
+    const uintptr_t base = (uintptr_t)ehdr;
+    if (phdr_addr - base != ehdr->e_phoff) return;
+    for (size_t index = 0; index < phnum; ++index) {
+        if (phdr[index].p_type != PT_LOAD || phdr[index].p_offset != 0) continue;
+        (void)publish_elf_image(phdr, phnum, base - phdr[index].p_vaddr, NULL, true);
+        return;
+    }
+}
 #elif defined(_WIN32)
 static INIT_ONCE image_discovery_once = INIT_ONCE_STATIC_INIT;
 
@@ -1247,6 +1291,9 @@ size_t keel_debug_symbolize_frame(const keel_crash_packet_t* packet, size_t fram
 #if !defined(_WIN32)
     char offline[512];
 #endif
+#if defined(__linux__)
+    keel_debug_image_record_t loaded;
+#endif
     if (image && pc >= packet->module_base && pc - packet->module_base < image->mapped_size) {
         module = module_name(image->path);
         offset = pc - packet->module_base;
@@ -1264,6 +1311,19 @@ size_t keel_debug_symbolize_frame(const keel_crash_packet_t* packet, size_t fram
             module = module_name(info.dli_fname);
             offset = pc - (uintptr_t)info.dli_fbase;
             symbol = info.dli_sname;
+#if defined(__linux__)
+        } else {
+            const uint64_t address = pc - 1;
+            ensure_images_discovered();
+            const uint32_t count = published_image_count();
+            for (uint32_t index = 0; index < count; ++index) {
+                if (!copy_image_record(&loaded, &image_slots[index])) continue;
+                if (address < loaded.base_addr || address - loaded.base_addr >= loaded.size) continue;
+                module = module_name(loaded.name);
+                offset = pc - loaded.base_addr;
+                break;
+            }
+#endif
         }
     }
 #endif

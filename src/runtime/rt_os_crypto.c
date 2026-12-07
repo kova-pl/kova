@@ -26,7 +26,9 @@
 typedef SOCKET signal_fd_t;
 #define SIGNAL_INVALID INVALID_SOCKET
 #else
+#if !defined(KEEL_CRYPTO_STATIC_OPENSSL)
 #include <dlfcn.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -858,9 +860,7 @@ fail:
     return KEEL_CRYPTO_SYSTEM;
 }
 
-/* OpenSSL 3's default provider supplies the AEAD and HMAC primitives. Loading
- * only absolute paths mirrors the existing TLS adapter, without requiring
- * OpenSSL headers or additional link flags for the runtime archive. */
+/* OpenSSL 3 ABI shared by the dynamic and static crypto bindings. */
 typedef struct evp_cipher_st EVP_CIPHER;
 typedef struct evp_cipher_ctx_st EVP_CIPHER_CTX;
 typedef struct ossl_lib_ctx_st OSSL_LIB_CTX;
@@ -889,6 +889,18 @@ static struct {
     bool ready;
 } crypto;
 
+#if defined(KEEL_CRYPTO_STATIC_OPENSSL)
+#define CRYPTO_DECLARE(result, name, args) extern result name args;
+CRYPTO_SYMBOLS(CRYPTO_DECLARE)
+#undef CRYPTO_DECLARE
+
+static void crypto_initialize(void) {
+#define CRYPTO_BIND(result, name, args) crypto.name = name;
+    CRYPTO_SYMBOLS(CRYPTO_BIND)
+#undef CRYPTO_BIND
+    crypto.ready = crypto.OPENSSL_version_major() == 3;
+}
+#else
 #if defined(_WIN32)
 typedef HMODULE crypto_module_t;
 typedef FARPROC crypto_symbol_t;
@@ -978,6 +990,7 @@ static void crypto_initialize(void) {
     }
 #endif
 }
+#endif
 
 #if defined(_WIN32)
 static INIT_ONCE crypto_once = INIT_ONCE_STATIC_INIT;
