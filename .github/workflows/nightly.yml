@@ -155,8 +155,26 @@ jobs:
         shell: bash
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
+          NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'cmake/**', 'scripts/gen_backend_rsp.py') }}
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --github-output
+          # The native artifacts depend on the installed compiler and LLVM/LLD.
+          case "$CACHE_OS" in
+            linux) toolchain=$(dpkg-query -W clang-23 llvm-23-dev liblld-23-dev g++-12) ;;
+            macos)
+              llvm_prefix=$(brew --prefix llvm)
+              lld_prefix=$(brew --prefix lld)
+              toolchain=$(
+                "$llvm_prefix/bin/llvm-config" --version &&
+                "$lld_prefix/bin/ld64.lld" --version &&
+                xcrun --show-sdk-version &&
+                cc --version
+              )
+              ;;
+            windows) toolchain="llvm-23.1.6-prebuilt-mt-v1/${VCToolsVersion:-}/${WindowsSDKVersion:-}" ;;
+          esac
+          native_inputs=$(printf '%s\n' "$toolchain" "$NATIVE_CONFIG_HASH" | git hash-object --stdin)
+          printf 'native_inputs=%s\n' "$native_inputs" >> "$GITHUB_OUTPUT"
           printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
 
       - &cache-bridge
@@ -165,7 +183,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-cache/bridge
-          key: ${{ steps.cache-keys.outputs.bridge_action_key }}
+          key: &bridge-action-key ${{ steps.cache-keys.outputs.bridge_action_key }}-${{ steps.cache-keys.outputs.native_inputs }}
 
       - &cache-runtime
         name: Restore cached runtime archives
@@ -173,7 +191,7 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-cache/runtime
-          key: ${{ steps.cache-keys.outputs.runtime_action_key }}
+          key: &runtime-action-key ${{ steps.cache-keys.outputs.runtime_action_key }}-${{ steps.cache-keys.outputs.native_inputs }}
 
       - &cache-cas
         name: Restore cached compiler CAS
@@ -189,7 +207,7 @@ jobs:
         id: restore-bridge
         shell: bash
         env:
-          CACHE_KEY: ${{ steps.cache-keys.outputs.bridge_action_key }}
+          CACHE_KEY: *bridge-action-key
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer bridge \
             --cache-dir "$RUNNER_TEMP/kova-ci-cache/bridge" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/bridge" \
@@ -200,7 +218,7 @@ jobs:
         id: restore-runtime
         shell: bash
         env:
-          CACHE_KEY: ${{ steps.cache-keys.outputs.runtime_action_key }}
+          CACHE_KEY: *runtime-action-key
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer runtime \
             --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/runtime" \
@@ -250,7 +268,7 @@ jobs:
         shell: bash
         continue-on-error: true
         env:
-          CACHE_KEY: ${{ steps.cache-keys.outputs.bridge_action_key }}
+          CACHE_KEY: *bridge-action-key
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer bridge \
             --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/bridge" \
@@ -263,7 +281,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/kova-ci-cache/bridge
-          key: ${{ steps.cache-keys.outputs.bridge_action_key }}
+          key: *bridge-action-key
 
       - &stage-runtime
         name: Stage runtime archives for caching
@@ -272,7 +290,7 @@ jobs:
         shell: bash
         continue-on-error: true
         env:
-          CACHE_KEY: ${{ steps.cache-keys.outputs.runtime_action_key }}
+          CACHE_KEY: *runtime-action-key
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer runtime \
             --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime" \
@@ -285,7 +303,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/kova-ci-cache/runtime
-          key: ${{ steps.cache-keys.outputs.runtime_action_key }}
+          key: *runtime-action-key
 
       - name: Test the public Stage-1 compiler and native libraries
         run: ctest --test-dir "$BUILD_DIR" --output-on-failure

@@ -49,6 +49,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(restore["with"]["path"], path)
                 key = restore["with"]["key"]
                 self.assertIn(f"steps.cache-keys.outputs.{layer}_action_key", key)
+                self.assertIn("steps.cache-keys.outputs.native_inputs", key)
                 self.assertIn(f"ci_cache_helper.py restore --layer {layer}", verify["run"])
                 self.assertIn("--github-output", verify["run"])
                 self.assertEqual(verify["env"]["CACHE_KEY"], key)
