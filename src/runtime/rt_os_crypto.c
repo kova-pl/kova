@@ -938,7 +938,8 @@ static void crypto_initialize(void) {
     const wchar_t* arch_name = L"libcrypto-3.dll";
 #endif
     wchar_t app[MAX_PATH], system[MAX_PATH];
-    const wchar_t* dirs[] = { NULL, NULL, L"C:\\Program Files\\OpenSSL-Win64\\bin",
+    const wchar_t* dirs[] = { NULL, NULL, L"C:\\Program Files\\OpenSSL\\bin",
+                             L"C:\\Program Files\\OpenSSL-Win64\\bin",
                              L"C:\\Program Files\\OpenSSL-Win32\\bin" };
     DWORD count = GetModuleFileNameW(NULL, app, MAX_PATH);
     if (count && count < MAX_PATH) {
