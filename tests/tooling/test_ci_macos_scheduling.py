@@ -168,14 +168,18 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
     def test_macos_build_folds_prebuilt_smoke_suite_before_expensive_steps(self):
         steps = self.jobs["macos-arm64-build"]["steps"]
         names = [step.get("name") for step in steps]
+        setup = steps[names.index("Install prebuilt Kova")]
+        prepare = steps[names.index("Locate the prebuilt SDK")]
         smoke = steps[names.index("Run prebuilt compiler smoke suites")]
         prebuilt_smoke = next(
             step for step in self.jobs["prebuilt-suites"]["steps"]
             if step.get("name") == "Run prebuilt compiler smoke suites"
         )
-        self.assertEqual(smoke, prebuilt_smoke)
-        self.assertEqual(smoke["if"], "steps.prebuilt.outcome == 'success'")
-        self.assertNotIn("continue-on-error", smoke)
+        for step in (setup, prepare, smoke):
+            self.assertNotIn("continue-on-error", step)
+            self.assertNotIn("if", step)
+        self.assertEqual(smoke["env"], prebuilt_smoke["env"])
+        self.assertEqual(smoke["run"], prebuilt_smoke["run"])
         self.assertLess(names.index("Install prebuilt Kova"), names.index(smoke["name"]))
         self.assertLess(names.index("Locate the prebuilt SDK"), names.index(smoke["name"]))
         self.assertLess(names.index(smoke["name"]), names.index("Install build tools and LLVM"))
