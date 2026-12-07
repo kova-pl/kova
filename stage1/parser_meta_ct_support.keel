@@ -1,0 +1,725 @@
+package keelc_stage1
+
+import host_frontend_cache
+import runtime_abi
+import state
+import annotations
+import annotation_effects
+import aggregates
+import generics
+import scalar_literals
+import move_flow
+import templates
+import comptime_vm
+import target_layout
+import native_isolate
+import const_generics
+import dyn_traits
+import std.collections.{HashMap, HashSet, Vec}
+
+import parser_migration
+import parser_modal_context
+import parser_imports
+
+fn snapshot_reference_location_key(file: String, offset: i64) -> String {
+    return file + "\n" + i64_text(offset)
+}
+
+fn record_reference(st: CompilerState, use_pos: i64, name: String, target_pos: i64,
+                    target_name: String, target_kind: String, ty: i64) {
+    if use_pos < 0 { return }
+    // JSON diagnostics also verify the resolved recovery variant for E1902.
+    if read_state_cell(st.structured_output) == 0 &&
+        (read_state_cell(st.json_diagnostics) == 0 || !str_eq(target_kind, "variant") ||
+            !str_eq(target_name, "IsolateTask")) { return }
+    let offset: i64 = token_offset(st, use_pos)
+    let file: String = svec_get(st.tok_files, use_pos)
+    let key = snapshot_reference_location_key(file, offset) + "\n" + name
+    if sym_index_find(st.snapshot_ref_seen, key) >= 0 { return }
+    sym_index_insert(st.snapshot_ref_seen, key, 0)
+    let mut target_file: String = ""
+    let mut target_offset: i64 = 0
+    let mut target_line: i64 = 0
+    let mut target_col: i64 = 0
+    if target_pos >= 0 {
+        target_file = svec_get(st.tok_files, target_pos)
+        target_offset = token_offset(st, target_pos)
+        target_line = token_line(st, target_pos)
+        target_col = ivec_get(st.tok_cols, target_pos)
+    }
+    let _offset: i64 = ivec_push(st.snapshot_references, offset)
+    let _length: i64 = ivec_push(st.snapshot_references, str_len(token_text(st, use_pos)))
+    let _line: i64 = ivec_push(st.snapshot_references, token_line(st, use_pos))
+    let _col: i64 = ivec_push(st.snapshot_references, ivec_get(st.tok_cols, use_pos))
+    let _target_offset: i64 = ivec_push(st.snapshot_references, target_offset)
+    let _target_line: i64 = ivec_push(st.snapshot_references, target_line)
+    let _target_col: i64 = ivec_push(st.snapshot_references, target_col)
+    let _type: i64 = ivec_push(st.snapshot_references, ty)
+    let _name: i64 = svec_push(st.snapshot_reference_strings, name)
+    let _file: i64 = svec_push(st.snapshot_reference_strings, file)
+    let _target_file: i64 = svec_push(st.snapshot_reference_strings, target_file)
+    let _target_name: i64 = svec_push(st.snapshot_reference_strings, target_name)
+    let _target_kind: i64 = svec_push(st.snapshot_reference_strings, target_kind)
+
+    let target_key = snapshot_reference_location_key(target_file, target_offset)
+    let slot = sym_index_find(st.snapshot_ref_target_counts, target_key)
+    if slot < 0 {
+        let previous_len = ivec_len(st.snapshot_ref_target_hits)
+        let appended = ivec_push(st.snapshot_ref_target_hits, 1)
+        let length_after = ivec_len(st.snapshot_ref_target_hits)
+        if length_after == previous_len + 1 {
+            sym_index_insert(st.snapshot_ref_target_counts, target_key, appended)
+        }
+    } else {
+        ivec_set(st.snapshot_ref_target_hits, slot, ivec_get(st.snapshot_ref_target_hits, slot) + 1)
+    }
+}
+
+fn record_type_reference_span(st: CompilerState, start: i64, end: i64) {
+    if read_state_cell(st.structured_output) == 0 { return }
+    let mut i: i64 = start
+    while i < end {
+        if ivec_get(st.tok_kinds, i) == 1 {
+            let name: String = token_text(st, i)
+            let ty: i64 = lookup_aggregate(st, name)
+            if ty >= 0 {
+                let kind: i64 = aggregate_kind(st, ty)
+                let mut target_kind: String = "struct"
+                if kind == 3 { target_kind = "enum" }
+                if kind == 7 { target_kind = "trait" }
+                record_reference(st, i, name, ivec_get(aggregate_entry(st, ty), 0), name, target_kind, ty)
+            } else {
+                let alias: i64 = lookup_type_alias(st, name)
+                if alias != 0 {
+                    record_reference(st, i, name, ivec_get(alias, 0), name, "type",
+                        ivec_get(alias, 5))
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn parse_struct_field_shorthand(st: CompilerState, pos: i64, field: String, field_ty: i64) -> String {
+    let id: i64 = lookup_var(st, field)
+    if id < 0 {
+        report_error_at(st, pos, "E0202", "cannot use field shorthand `" + field +
+            "` without a variable named `" + field + "`; write `" + field + ": value` instead")
+        set_last_ty(st, field_ty)
+        return "(int 0)"
+    }
+    record_closure_capture(st, id)
+    flow_binding_event(st, id, 1, pos)
+    if ivec_get(st.var_sensitive, id) != 0 { mark_sensitive_expression(st) }
+    record_reference(st, pos, field, ivec_get(st.var_positions, id), field, "local", var_type(st, id))
+    set_last_ty(st, modal_var_type(st, pos, id))
+    return var_kir_value(st, id)
+}
+
+// Mark a resolved value projection so definition checking uses its receiver
+// type and bounds without falling back to type-parameter associated access.
+const PARAMETER_VALUE_DOT: i64 = 272
+
+// Phase 1a numeric conversions use existing KIR casts and guarded branches.
+// `as` remains a separate compatibility path for the bootstrap compiler.
+fn is_numeric_conversion(name: String) -> bool {
+    return name == "to" || name == "lossy_to" || name == "try_to" ||
+        name == "narrow" || name == "truncate" || name == "bitcast"
+}
+
+fn is_pointer_conversion(name: String) -> bool {
+    return name == "ptr_cast" || name == "addr"
+}
+
+fn is_integer_operation(name: String) -> bool {
+    return str_eq(name, "wrapping_add") || str_eq(name, "wrapping_sub") || str_eq(name, "wrapping_mul") ||
+        str_eq(name, "checked_add") || str_eq(name, "checked_sub") || str_eq(name, "checked_mul") ||
+        str_eq(name, "saturating_add") || str_eq(name, "saturating_sub") || str_eq(name, "saturating_mul") ||
+        is_rotate_operation(name)
+}
+
+fn is_rotate_operation(name: String) -> bool { return name == "rotl" || name == "rotr" }
+
+fn std_io_eprintln_name() -> String {
+    return lazy_import_call_name("std.io", "eprintln")
+}
+
+// Derives load std.fmt without a source import. Its private helpers must not
+// occupy user-visible global names; `$` cannot occur in a source identifier.
+// Use the same identity for declarations, recursive calls and function values.
+fn std_fmt_private_name(name: String) -> String {
+    return "$private.std.fmt." + name
+}
+
+
+fn has_builtin_call_fallback(name: String, type_args: i64) -> bool {
+    return str_eq(name, "assert") || str_eq(name, "assert_msg") || is_integer_operation(name) ||
+        (type_args == 0 && str_eq(name, "assert_eq"))
+}
+
+fn collect_shadowed_builtins(table: i64, names: i64) {
+    let mut i = 0
+    while i < svec_len(table) {
+        let name = svec_get(table, i)
+        if (has_builtin_call_fallback(name, 0) || is_numeric_conversion(name) || is_pointer_conversion(name) || str_eq(name, "freeze")) &&
+            find_member_name(names, name) < 0 {
+            let _name = svec_push(names, name)
+        }
+        i += 1
+    }
+}
+
+fn record_closure_capture(st: CompilerState, id: i64) {
+    let captures: i64 = read_state_cell(st.closure_captures)
+    if captures != 0 && id >= 0 && id < read_state_cell(st.closure_base) && !contains_number(captures, id) {
+        let _capture: i64 = ivec_push(captures, id)
+    }
+}
+
+fn mark_sensitive_expression(st: CompilerState) {
+    if read_state_cell(st.expression_sensitivity) == 1 { write_state_cell(st.expression_sensitivity, 2) }
+}
+
+fn is_ordering(kind: i64) -> bool {
+    return kind == 60 || kind == 62 || kind == 13 || kind == 14
+}
+
+fn binary_precedence(kind: i64) -> i64 {
+    if kind == 22 || kind == 23 || kind == TOK_QUESTION_QUESTION { return 1 }
+    if kind == 16 { return 2 }
+    if kind == 15 { return 3 }
+    if kind == 11 || kind == 12 || is_ordering(kind) { return 4 }
+    if kind == 124 { return 5 }
+    if kind == 94 { return 6 }
+    if kind == 38 { return 7 }
+    if kind == 256 || kind == 257 { return 8 }
+    if kind == 43 || kind == 45 || kind == 17 { return 9 }
+    if kind == 42 || kind == 47 || kind == 37 { return 10 }
+    return 0
+}
+
+fn parse_mutability(st: CompilerState) -> i64 {
+    if consume_kw(st, "mut") {
+        return 1
+    }
+    return 0
+}
+
+fn effect_branch(parts: i64, index: i64) -> String {
+    let body: String = svec_get(ivec_get(parts, 1), index)
+    let tail: String = svec_get(ivec_get(parts, 0), index)
+    if str_eq(tail, "") {
+        return "(block" + body + ")"
+    }
+    return "(block" + body + " (expr " + tail + "))"
+}
+
+// Register every signature before checking bodies so forward calls work
+// across files. Generic declarations record source offsets for later substitution.
+fn collect_signature(st: CompilerState, external: bool, owner: i64, flags: i64) -> bool {
+    let name_pos: i64 = cur_pos(st)
+    let mut name: String = peek_text(st)
+    if !expect_kind(st, 1, "a function name") {
+        return false
+    }
+    if read_state_cell(st.active_impl) != 0 {
+        name = trait_impl_method_name(st, read_state_cell(st.active_trait), owner, name)
+        if lookup_fn(st, name) >= 0 {
+            report_error_at(st, name_pos, "E0724", "duplicate trait method implementation")
+            return false
+        }
+    } else if owner >= 0 {
+        name = method_name(st, owner, name)
+    } else if !is_extern_c(flags) && str_eq(package_name(st, name_pos), "std.io") && str_eq(name, "eprintln") {
+        name = std_io_eprintln_name()
+    } else if !is_extern_c(flags) && !has_decl_flag(flags, 16) &&
+        str_eq(package_name(st, name_pos), "std.fmt") {
+        name = std_fmt_private_name(name)
+    }
+    if peek_kind(st) == 91 {
+        let parameters: i64 = parse_type_parameters(st, true)
+        if annotation_named(st, function_subject(st, name_pos), "export") != 0 {
+            report_error_at(st, name_pos, "E0817", "export requires a concrete C ABI function")
+            return false
+        }
+        if external || str_eq(name, "main") {
+            report_error_at(st, name_pos, "E0202", "this function cannot have type parameters")
+            return false
+        }
+        return collect_function_template(st, name_pos, name, parameters, owner, -1, 0, flags)
+    }
+    let signature: i64 = read_signature(st, external, owner)
+    if signature == 0 {
+        return false
+    }
+    if read_state_cell(st.frontend_caching) != 0 && !external && owner == -1 &&
+        !has_decl_flag(flags, 1024) {
+        let start = ivec_get(signature, 7)
+        let projection = if (flags == 0 || flags == 16) && !str_eq(name, "main") &&
+            !str_starts_with(name, "keel_") && frontend_scalar_signature(signature) { name_pos } else { -1 }
+        let _name = ivec_push(st.frontend_runtime_bodies, projection)
+        let _start = ivec_push(st.frontend_runtime_bodies, ivec_get(st.tok_offsets, start))
+        let _end = ivec_push(st.frontend_runtime_bodies, ivec_get(st.tok_offsets, cur_pos(st) - 1) + 1)
+    }
+    if is_extern_c(flags) { adapt_c_signature(st, name_pos, signature) }
+    let _id: i64 = register_signature(st, name_pos, name, signature, 0, 0, 0, flags)
+    return true
+}
+
+fn thin_callback_type(st: CompilerState, pos: i64, ty: i64) -> i64 {
+    if aggregate_kind(st, ty) != 12 || c_function_pointer(st, ty) { return ty }
+    let parts: i64 = member_types(st, ty)
+    let params: i64 = ivec_new()
+    let mut i: i64 = 2
+    while i < ivec_len(parts) {
+        let _param: i64 = ivec_push(params, ivec_get(parts, i))
+        i += 1
+    }
+    return function_type(st, pos, params, ivec_get(parts, 0), function_effects(st, ty) + 8)
+}
+
+fn adapt_c_signature(st: CompilerState, pos: i64, signature: i64) {
+    let params: i64 = ivec_get(signature, 0)
+    let mut i: i64 = 0
+    while i < ivec_len(params) {
+        ivec_set(params, i, thin_callback_type(st, pos, ivec_get(params, i)))
+        i += 1
+    }
+    ivec_set(signature, 6, thin_callback_type(st, pos, ivec_get(signature, 6)))
+}
+
+fn read_signature(st: CompilerState, external: bool, owner: i64) -> i64 {
+    let name_pos: i64 = cur_pos(st) - 1
+    if !expect_kind(st, 40, "`(` before parameters") {
+        return 0
+    }
+    let param_types: i64 = ivec_new()
+    let mut receiver: i64 = 0
+    let param_positions: i64 = ivec_new()
+    let param_mut: i64 = ivec_new()
+    let param_moves: i64 = ivec_new()
+    let type_positions: i64 = ivec_new()
+    let type_ends: i64 = ivec_new()
+    while peek_kind(st) != 41 && peek_kind(st) != 0 {
+        let moved: bool = consume_kw(st, "move")
+        let is_mut: i64 = parse_mutability(st)
+        let pos: i64 = cur_pos(st)
+        if !expect_kind(st, 1, "a parameter name") {
+            return 0
+        }
+        let mut ty: i64 = owner
+        let mut type_pos: i64 = -1
+        if str_eq(token_text(st, pos), "self") && owner != -1 && ivec_len(param_types) == 0 {
+            receiver = 1
+            if consume_kind(st, 58) {
+                type_pos = cur_pos(st)
+                ty = parse_type(st)
+                record_type_reference_span(st, type_pos, cur_pos(st))
+                let _same: bool = require_type(st, pos, owner, ty, "method receiver")
+            }
+        } else {
+            if !expect_kind(st, 58, "`:` after the parameter name") {
+                return 0
+            }
+            type_pos = cur_pos(st)
+            ty = parse_type(st)
+            record_type_reference_span(st, type_pos, cur_pos(st))
+        }
+        if ty == 3 {
+            report_error_at(st, pos, "E0202", "parameter `" + token_text(st, pos) + "` cannot have type void")
+        }
+        let _ty: i64 = ivec_push(param_types, ty)
+        let _pos: i64 = ivec_push(param_positions, pos)
+        let _mut: i64 = ivec_push(param_mut, is_mut)
+        let mut move_flag: i64 = 0
+        if moved { move_flag = 1 }
+        let _move: i64 = ivec_push(param_moves, move_flag)
+        let _type_pos: i64 = ivec_push(type_positions, type_pos)
+        let _end: i64 = ivec_push(type_ends, cur_pos(st))
+        if !consume_kind(st, 44) {
+            break
+        }
+    }
+    let close: i64 = cur_pos(st)
+    if !expect_kind(st, 41, "`)` after parameters") {
+        return 0
+    }
+    let mut ret_ty: i64 = 3
+    let mut return_pos: i64 = -1
+    let arrow: bool = consume_kind(st, 10)
+    if arrow || starts_arrowless_return(st, close, external) {
+        return_pos = cur_pos(st)
+        if !arrow {
+            report_error_at(st, return_pos, "E0701", "insert `->` before the explicit return type")
+        }
+        ret_ty = parse_type(st)
+        record_type_reference_span(st, return_pos, cur_pos(st))
+    }
+    let return_end: i64 = cur_pos(st)
+    let mut start: i64 = -1
+    if !external {
+        start = cur_pos(st)
+        if !skip_braced_body(st) {
+            return 0
+        }
+    }
+    let signature: i64 = ivec_new()
+    let _types: i64 = ivec_push(signature, param_types)
+    let _positions: i64 = ivec_push(signature, param_positions)
+    let _mut: i64 = ivec_push(signature, param_mut)
+    let _receiver: i64 = ivec_push(signature, receiver)
+    let _type_pos: i64 = ivec_push(signature, type_positions)
+    let _return_pos: i64 = ivec_push(signature, return_pos)
+    let _ret: i64 = ivec_push(signature, ret_ty)
+    let _start: i64 = ivec_push(signature, start)
+    let _ends: i64 = ivec_push(signature, type_ends)
+    let _return_end: i64 = ivec_push(signature, return_end)
+    let _owner: i64 = ivec_push(signature, owner)
+    let _moves: i64 = ivec_push(signature, param_moves)
+    let _generic: i64 = ivec_push(signature, 0)
+    let _name: i64 = ivec_push(signature, name_pos)
+    let _effect_param = ivec_push(signature, 0)
+    return signature
+}
+
+fn parameter_value_binding(st: CompilerState, positions: i64, locals: Vec[GenericBodyBinding], name: String) -> bool {
+    let mut i = 0
+    while i < ivec_len(positions) {
+        if token_text(st, ivec_get(positions, i)) == name { return true }
+        i += 1
+    }
+    i = 0
+    while i < locals.len() {
+        if token_text(st, locals.index_get(i).pos) == name { return true }
+        i += 1
+    }
+    return false
+}
+
+// Resolve a brace literal head using the same value-before-type order as parse_primary.
+fn parameter_brace_literal(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding], open: i64, start: i64) -> bool {
+    let mut type_pos = open - 1
+    if ivec_get(st.tok_kinds, type_pos) == 93 {
+        let mut brackets = 1
+        while type_pos > start && brackets > 0 {
+            type_pos -= 1
+            let token = ivec_get(st.tok_kinds, type_pos)
+            if token == 93 { brackets += 1 }
+            if token == 91 { brackets -= 1 }
+        }
+        type_pos -= 1
+    }
+    let name = token_text(st, type_pos)
+    // Like parse_primary, resolve active values before aggregate types
+    // and resolve Self through the enclosing method's owner.
+    let signature_owner = ivec_get(signature, 10)
+    let owner = if signature_owner == -2 { read_state_cell(st.active_impl_owner) }
+        else { signature_owner }
+    let previous = ivec_get(st.tok_kinds, type_pos - 1)
+    let standalone = previous != 46 && previous != TOK_QUESTION_DOT && previous != 266
+    return previous != TOK_ARROW && ivec_get(st.tok_kinds, type_pos) == 1 &&
+        (name != "Self" || standalone) &&
+        !parameter_value_binding(st, ivec_get(signature, 1), locals, name) &&
+        (lookup_aggregate(st, name) >= 0 || lookup_aggregate_template(st, name) != 0 ||
+         lookup_type_alias(st, name) != 0 ||
+         (name == "Self" && is_struct_type(st, owner)))
+}
+
+// Find the conditional body without treating braces in the subject as its
+// opener. Delimited operands and named struct literals belong to the subject.
+fn parameter_binding_body(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding], start: i64, end: i64) -> i64 {
+    let mut depth = 0
+    let mut subject = false
+    let mut i = start
+    while i < end {
+        let kind = ivec_get(st.tok_kinds, i)
+        if depth == 0 && kind == 61 { subject = true }
+        if depth == 0 && subject && kind == 123 {
+            let literal = parameter_brace_literal(st, signature, locals, i, start)
+            if !literal && ivec_get(st.tok_kinds, i - 1) != 61 { return i }
+        }
+        if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
+        if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
+        i += 1
+    }
+    return end
+}
+
+// Skip a let initializer without exposing its binding to expressions within it.
+fn parameter_local_end(st: CompilerState, signature: i64, locals: Vec[GenericBodyBinding], binding: i64, end: i64) -> i64 {
+    let mut depth = 0
+    let mut initializer = -1
+    let mut bodies = 0
+    let mut i = binding + 1
+    while i < end {
+        let kind = ivec_get(st.tok_kinds, i)
+        if depth == 0 {
+            if initializer < 0 && kind == 61 { initializer = i + 1 }
+            if initializer >= 0 && i >= initializer {
+                let name = token_text(st, i)
+                let previous = ivec_get(st.tok_kinds, i - 1)
+                let head = token_text(st, i - 1)
+                // Control heads and closure signatures can end in an operand
+                // before their body. Literal braces do not consume that body.
+                if (kind == TOK_IDENT && (name == "if" || name == "while" ||
+                    name == "for" || name == "match" || name == "select" || name == "with" ||
+                    (name == "else" && token_text(st, i + 1) != "if"))) ||
+                    ((kind == 124 || kind == 16) && previous != TOK_CATCH &&
+                    (i == initializer || head == "move" ||
+                    previous == 61 || binary_precedence(previous) > 0)) {
+                    bodies += 1
+                }
+            }
+            if initializer >= 0 && i > initializer {
+                let name = token_text(st, i)
+                let previous = ivec_get(st.tok_kinds, i - 1)
+                let head = token_text(st, i - 1)
+                if kind == 59 || kind == 125 || (kind == TOK_IDENT &&
+                    (name == "return" || name == "break" || name == "continue" ||
+                     (name == "let" && head != "if" && head != "while"))) {
+                    return i
+                }
+                if kind == 123 && !parameter_brace_literal(st, signature, locals, i, initializer) {
+                    let unary_prefix = previous == 33 || previous == 45 || previous == 126 ||
+                        previous == 38 || previous == 42 || (previous == TOK_IDENT &&
+                        (head == "move" || head == "new" || head == "try" ||
+                         head == "await" || head == "spawn"))
+                    if !unary_prefix && bodies > 0 { bodies -= 1 }
+                    else if !unary_prefix && previous != 61 && previous != 124 && previous != 16 &&
+                        head != "unsafe" && head != "comptime" && head != "loop" &&
+                        ivec_get(st.tok_kinds, i - 2) != TOK_CATCH &&
+                        binary_precedence(previous) == 0 { return i }
+                }
+                // A new statement follows a completed operand. Keep expression
+                // continuations, conditional heads and else branches together.
+                let complete = (previous >= TOK_IDENT && previous <= TOK_CHAR) ||
+                    previous == 41 || previous == 93 || previous == 125 ||
+                    previous == TOK_TEMPLATE_END || previous == 63
+                let continues = kind == 123 || kind == 40 || kind == 91 || kind == 46 ||
+                    kind == PARAMETER_VALUE_DOT || kind == TOK_QUESTION_DOT || kind == 266 || kind == 61 || kind == 63 ||
+                    binary_precedence(kind) > 0 || (kind == TOK_IDENT && (name == "else" || name == "as"))
+                let prefix = previous == TOK_IDENT &&
+                    (head == "if" || head == "while" || head == "for" || head == "let" ||
+                    head == "mut" || head == "move" || head == "else" || head == "match" ||
+                    head == "try" || head == "await" || head == "spawn")
+                if complete && !continues && !prefix &&
+                    (kind == TOK_IDENT || token_line(st, i) != token_line(st, i - 1)) {
+                    return i
+                }
+            }
+        }
+        if kind == 40 || kind == 91 || kind == 123 { depth += 1 }
+        if kind == 41 || kind == 93 || kind == 125 { depth -= 1 }
+        i += 1
+    }
+    return end
+}
+
+// Canonicalize a resolved type-parameter separator for the legacy generic
+// definition checker. Keep token spelling and source coordinates unchanged.
+// Value bindings retain a dot and are resolved by ordinary member analysis.
+fn normalize_parameter_access(st: CompilerState, parameters: i64, signature: i64, end: i64) {
+    let positions = ivec_get(signature, 1)
+    let start = ivec_get(signature, 7)
+    let locals = Vec[GenericBodyBinding].new()
+    let local_starts = ivec_new()
+    let conditional_bodies = ivec_new()
+    let mut depth = 0
+    let mut i = start
+    while i + 2 < end {
+        let kind = ivec_get(st.tok_kinds, i)
+        let name = token_text(st, i)
+        let mut local = 0
+        while local < ivec_len(local_starts) {
+            if ivec_get(local_starts, local) == i {
+                locals.push(GenericBodyBinding { pos: ivec_get(local_starts, local + 1), type_pos: -1, depth: depth })
+            }
+            local += 2
+        }
+        if kind == 123 {
+            depth += 1
+            let mut j = 0
+            while j < ivec_len(conditional_bodies) {
+                if ivec_get(conditional_bodies, j) == i {
+                    locals.push(GenericBodyBinding { pos: ivec_get(conditional_bodies, j + 1), type_pos: -1, depth: depth })
+                }
+                j += 2
+            }
+        } else if kind == 125 {
+            depth -= 1
+            while locals.len() > 0 && locals.index_get(locals.len() - 1).depth > depth {
+                let _binding = locals.pop()
+            }
+        } else if name == "let" {
+            let binding = if token_text(st, i + 1) == "mut" { i + 2 } else { i + 1 }
+            // Activate conditional bindings only at the branch opener, after
+            // the subject has been scanned, and expire them before else.
+            let head = token_text(st, i - 1)
+            if head == "if" || head == "while" {
+                let _body = ivec_push(conditional_bodies, parameter_binding_body(st, signature, locals, binding, end))
+                let _binding = ivec_push(conditional_bodies, binding)
+            } else {
+                // parse_let introduces the value only after its initializer.
+                let _start = ivec_push(local_starts, parameter_local_end(st, signature, locals, binding, end))
+                let _binding = ivec_push(local_starts, binding)
+            }
+        }
+        let parameter_index = type_parameter_index(st, parameters, name)
+        if parameter_index >= 0 && ivec_get(st.tok_kinds, i) == 1 && ivec_get(st.tok_kinds, i - 1) != 46 {
+            let parameter = ivec_get(parameters, parameter_index)
+            // A const parameter is a value, so N.lossy_to[...] stays a dot.
+            if const_parameter_type(st, parameter) >= 0 { i += 1; continue }
+            if parameter_value_binding(st, positions, locals, name) {
+                if ivec_get(st.tok_kinds, i + 1) == 46 {
+                    ivec_set(st.tok_kinds, i + 1, PARAMETER_VALUE_DOT)
+                }
+            } else {
+                let mut separator = i + 1
+                if ivec_get(st.tok_kinds, separator) == 91 {
+                    let mut depth = 1
+                    separator += 1
+                    while separator < end && depth > 0 {
+                        if ivec_get(st.tok_kinds, separator) == 91 { depth += 1 }
+                        if ivec_get(st.tok_kinds, separator) == 93 { depth -= 1 }
+                        separator += 1
+                    }
+                }
+                if ivec_get(st.tok_kinds, separator) == 46 {
+                    let member = token_text(st, separator + 1)
+                    if param_trait_bound(st, parameter, -1, member) == -1 {
+                        let code = if bounded_type_parameter(st, parameter) { "E0913" } else { "E0201" }
+                        report_error_at(st, i, code, "type parameter `" + name +
+                            "` has no declared bound for associated item `" + member + "`; `" + name +
+                            ".method(...)` and legacy `" + name + "::method(...)` require a matching trait bound")
+                    }
+                    ivec_set(st.tok_kinds, separator, 266)
+                } else if ivec_get(st.tok_kinds, separator) == 123 {
+                    report_error_at(st, i, "E0201", "type parameter `" + name +
+                        "` cannot be constructed with a struct literal")
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+fn collect_function_template(st: CompilerState, name_pos: i64, name: String, parameters: i64, owner: i64, impl_type: i64, impl_count: i64, flags: i64) -> bool {
+    let start: i64 = cur_pos(st)
+    write_state_cell(st.active_type_params, parameters)
+    write_state_cell(st.active_type_args, empty_type_arguments(parameters))
+    let signature: i64 = read_signature(st, false, owner)
+    write_state_cell(st.active_type_params, 0)
+    write_state_cell(st.active_type_args, 0)
+    if signature == 0 {
+        return false
+    }
+    if lookup_fn(st, name) >= 0 || lookup_function_template(st, name) != 0 {
+        report_error_at(st, name_pos, "E0200", "duplicate function definition `" + name + "`")
+        return false
+    }
+    normalize_parameter_access(st, parameters, signature, cur_pos(st))
+    ivec_set(signature, SIGNATURE_EFFECT_PARAM, declared_effect_parameter(st, name_pos, signature) + 1)
+    let template: i64 = ivec_new()
+    let _name: i64 = ivec_push(template, name_pos)
+    let _params: i64 = ivec_push(template, parameters)
+    let _start: i64 = ivec_push(template, start)
+    ivec_set(signature, 12, parameters)
+    let _signature: i64 = ivec_push(template, signature)
+    let _impl_type: i64 = ivec_push(template, impl_type)
+    let _impl_count: i64 = ivec_push(template, impl_count)
+    let _flags: i64 = ivec_push(template, flags)
+    let _scope: i64 = ivec_push(template, read_state_cell(st.policy_scope))
+    let _end = ivec_push(template, cur_pos(st))
+    let _register_name: i64 = svec_push(st.fn_template_names, name)
+    let _entry: i64 = ivec_push(st.fn_templates, template)
+    return true
+}
+
+fn register_signature(st: CompilerState, name_pos: i64, name: String, signature: i64, parameters: i64, args: i64, depth: i64, flags: i64) -> i64 {
+    check_error_manager_decide(st, read_state_cell(st.active_trait), name_pos, flags)
+    let effect_param = declared_effect_parameter(st, name_pos, signature)
+    ivec_set(signature, SIGNATURE_EFFECT_PARAM, effect_param + 1)
+    let param_types: i64 = ivec_get(signature, 0)
+    let start: i64 = ivec_get(signature, 7)
+    if str_eq(name, "main") && (start < 0 || ivec_len(param_types) != 0) {
+        report_error_at(st, name_pos, "E0202", "`main` must be defined with no parameters")
+    }
+    if lookup_fn(st, name) >= 0 || lookup_function_template(st, name) != 0 {
+        let existing: i64 = lookup_fn(st, name)
+        // C headers routinely repeat identical prototypes. Accept a repeated
+        // `extern "c"` declaration when the return and parameter types match and
+        // resolve it to the first registration instead of failing the whole
+        // program at the module merge boundary.
+        if existing >= 0 && is_extern_c(flags) &&
+            is_extern_c(ivec_get(st.fn_flags, existing)) &&
+            same_declared_signature(st, existing, signature) {
+            let _id = ivec_push(st.fn_extern_redeclarations, existing)
+            let _site = ivec_push(st.fn_extern_redeclarations, name_pos)
+            if has_decl_flag(flags, 16) {
+                ivec_set(st.fn_flags, existing,
+                    add_decl_flag(ivec_get(st.fn_flags, existing), 16))
+            }
+            return existing
+        }
+        report_error_at(st, name_pos, "E0200", "duplicate function definition `" + name + "`")
+        return -1
+    }
+    let id: i64 = reg_fn(st, name, ivec_get(signature, 6), param_types, name_pos, flags)
+    ivec_set(st.fn_effect_params, id, effect_param)
+    if has_decl_flag(flags, 1024) {
+        ivec_set(st.comptime_signatures, id, signature)
+    }
+    ivec_set(st.fn_receivers, id, ivec_get(signature, 3))
+    ivec_set(st.fn_moves, id, ivec_get(signature, 11))
+    ivec_set(st.fn_param_mut, id, ivec_get(signature, 2))
+    let declaration: i64 = ivec_new()
+    let _id: i64 = ivec_push(declaration, id)
+    let _signature: i64 = ivec_push(declaration, signature)
+    let _parameters: i64 = ivec_push(declaration, parameters)
+    let _args: i64 = ivec_push(declaration, args)
+    let _depth: i64 = ivec_push(declaration, depth)
+    let implementation: i64 = read_state_cell(st.active_impl)
+    let _impl: i64 = ivec_push(declaration, implementation)
+    let _policy: i64 = ivec_push(declaration, read_state_cell(st.policy_scope))
+    let _decl: i64 = ivec_push(st.declarations, declaration)
+    if implementation != 0 {
+        let _member: i64 = ivec_push(ivec_get(implementation, 3), declaration)
+    }
+    return id
+}
+
+fn same_declared_signature(st: CompilerState, existing: i64, signature: i64) -> bool {
+    if fn_ret(st, existing) != ivec_get(signature, 6) { return false }
+    let current: i64 = fn_param_types(st, existing)
+    let incoming: i64 = ivec_get(signature, 0)
+    if ivec_len(current) != ivec_len(incoming) { return false }
+    let mut i: i64 = 0
+    while i < ivec_len(current) {
+        if ivec_get(current, i) != ivec_get(incoming, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+fn trait_impl_method_name(st: CompilerState, trait_ty: i64, owner: i64, method: String) -> String {
+    return "$impl." + aggregate_name(st, trait_ty) + "." + type_name(st, owner) + "." + method
+}
+
+// Restrict signature patching to ordinary scalar ABI changes. Aggregate
+// layout, ownership and generated declarations still require full collection.
+fn frontend_scalar_signature(signature: i64) -> bool {
+    let params = ivec_get(signature, 0)
+    let mut i = 0
+    while i < ivec_len(params) {
+        let ty = ivec_get(params, i)
+        if !frontend_scalar_type(ty) || ivec_get(ivec_get(signature, 2), i) != 0 ||
+            ivec_get(ivec_get(signature, 11), i) != 0 { return false }
+        i += 1
+    }
+    let ret = ivec_get(signature, 6)
+    return ret == 3 || frontend_scalar_type(ret)
+}
+
+fn frontend_scalar_type(ty: i64) -> bool {
+    return is_integer_type(ty) || ty == 2 || ty == 4 || ty == 15 || ty == 16
+}
