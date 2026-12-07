@@ -86,6 +86,153 @@ class Stage1BoundaryTests(unittest.TestCase):
         missing = REQUIRED_FACADES - set(report["facades"])
         self.assertEqual(missing, set(), f"missing detected facades: {sorted(missing)}")
 
+    def test_nested_block_comments_and_literals_hide_imports(self):
+        root = self.temporary_repo()
+        self.write_module(
+            root,
+            "stage1/hidden_target.keel",
+            "fn hidden_target() -> i64 { return 0 }\n",
+        )
+        self.write_module(
+            root,
+            "stage1/scanner_safe.keel",
+            "/* outer\n"
+            "   /* inner */\n"
+            "   import hidden_target\n"
+            "*/\n"
+            "// import hidden_target\n"
+            "fn scanner_safe() -> i64 {\n"
+            '    let line = "import hidden_target"\n'
+            '    let escaped = "\\\" import hidden_target"\n'
+            '    let template = f"import hidden_target {line} /* import hidden_target */"\n'
+            "    let character = 'i'\n"
+            "    return 0\n"
+            "}\n",
+        )
+
+        result, report = self.audit_json(root)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(report["stage1_edges"], 0)
+        self.assertEqual(report["cycles"], [])
+
+    def test_lazy_indented_and_pub_import_cycle(self):
+        root = self.temporary_repo()
+        self.write_module(
+            root,
+            "stage1/lazy_cycle_a.keel",
+            "    lazy import lazy_cycle_b /* before dot */ . /* after dot */ { value }\n",
+        )
+        self.write_module(
+            root,
+            "stage1/lazy_cycle_b.keel",
+            "package lazy_cycle\npub import lazy_cycle_a\n",
+        )
+
+        result, report = self.audit_json(root)
+
+        self.assertEqual(result.returncode, 1)
+        paths = {tuple(cycle["path"]) for cycle in report["cycles"]}
+        self.assertIn(
+            ("lazy_cycle_a", "lazy_cycle_b", "lazy_cycle_a"),
+            paths,
+        )
+
+    def test_nested_directory_module_resolution_and_preference(self):
+        with self.subTest("nested module back-edge"):
+            root = self.temporary_repo()
+            self.write_module(root, "stage1/dev_cache/main.keel", "import feature_gate\n")
+            self.write_module(
+                root,
+                "stage1/dev_cache/feature_gate/feature_gate.keel",
+                "import dev_cache.main\n",
+            )
+
+            result, report = self.audit_json(root)
+
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(
+                {frozenset(cycle["scc"]) for cycle in report["cycles"]},
+                {frozenset({"dev_cache/main", "dev_cache/feature_gate/feature_gate"})},
+            )
+
+        with self.subTest("nested layout preferred over flat"):
+            root = self.temporary_repo()
+            self.write_module(root, "stage1/layout/use.keel", "import target\n")
+            self.write_module(
+                root,
+                "stage1/layout/target.keel",
+                "fn flat_target() -> i64 { return 0 }\n",
+            )
+            self.write_module(
+                root,
+                "stage1/layout/target/target.keel",
+                "import layout.use\n",
+            )
+
+            result, report = self.audit_json(root)
+
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(
+                {frozenset(cycle["scc"]) for cycle in report["cycles"]},
+                {frozenset({"layout/target/target", "layout/use"})},
+            )
+
+    def test_singleton_self_loop(self):
+        root = self.temporary_repo()
+        self.write_module(root, "stage1/self_loop.keel", "import self_loop\n")
+
+        result, report = self.audit_json(root)
+
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(
+            {
+                "scc": ["self_loop"],
+                "path": ["self_loop", "self_loop"],
+            },
+            report["cycles"],
+        )
+
+    def test_layering_entry_root_fallbacks(self):
+        root = self.temporary_repo()
+        self.write_module(root, "stage1/fallback_leaf.keel", "fn fallback_leaf() -> i64 { return 0 }\n")
+        self.write_module(root, "stage1/local/parser.keel", "fn parse() -> i64 { return 0 }\n")
+        self.write_module(root, "std/uses_leaf.keel", "import missing.fallback_leaf\n")
+        self.write_module(root, "std/uses_local.keel", "import local.parser\n")
+        self.write_module(
+            root,
+            "std/line_after_comment.keel",
+            "/* outer\n"
+            "   /* inner */\n"
+            "*/\n"
+            "\n"
+            "import stage1.local\n",
+        )
+        self.write_module(root, "rt/uses_leaf.keel", "import missing.fallback_leaf\n")
+
+        result, report = self.audit_json(root)
+
+        self.assertEqual(result.returncode, 1)
+        violations = {
+            (item["layer"], item["module"], item["import"])
+            for item in report["layering_violations"]
+        }
+        self.assertEqual(
+            violations,
+            {
+                ("std", "std/uses_leaf.keel", "missing.fallback_leaf"),
+                ("std", "std/uses_local.keel", "local.parser"),
+                ("std", "std/line_after_comment.keel", "stage1.local"),
+                ("rt", "rt/uses_leaf.keel", "missing.fallback_leaf"),
+            },
+        )
+        line_after_comment = next(
+            item
+            for item in report["layering_violations"]
+            if item["module"] == "std/line_after_comment.keel"
+        )
+        self.assertEqual(line_after_comment["line"], 5)
+
     def test_two_and_three_node_cycles(self):
         root = self.temporary_repo()
         self.write_module(

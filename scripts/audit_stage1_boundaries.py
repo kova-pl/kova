@@ -3,42 +3,238 @@
 
 import argparse
 from collections import deque
+from dataclasses import dataclass
 import json
 from pathlib import Path
-import re
 
 
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
-IMPORT = re.compile(r"^import[ \t]+([\w.]*\w)", re.MULTILINE)
-DECLARATION = re.compile(
-    r"^(?:pub(?:\s*\([^)]*\))?\s+)?(?:unsafe\s+)?(?:async\s+)?"
-    r"(?:fn|struct|enum|const|let|trait|impl|extern)\b",
-    re.MULTILINE,
-)
-NON_CODE = re.compile(r'//[^\n]*|/\*.*?\*/|f?"(?:\\.|[^"\\])*"', re.DOTALL)
-INTERPOLATION = re.compile(r"(?<!\{)\{([^{}]+)\}(?!\})")
 ENTRYPOINT_ROLE_SUFFIXES = ("s1", "vm")
+TEMPLATE_TAGS = frozenset({"f", "sql", "cmd", "log"})
+DECLARATION_KEYWORDS = frozenset(
+    {"fn", "struct", "enum", "const", "let", "trait", "impl", "extern"}
+)
+
+
+@dataclass(frozen=True)
+class Token:
+    text: str
+    line: int
+
+
+@dataclass(frozen=True)
+class ImportRecord:
+    name: str
+    line: int
+
+
+@dataclass(frozen=True)
+class SourceFacts:
+    imports: tuple
+    has_declarations: bool
 
 
 def read_text(path):
     return path.read_text(encoding="utf-8")
 
 
-def clean_code(text):
-    def mask(match):
-        token = match[0]
-        if token.startswith('f"'):
-            return " ".join(INTERPOLATION.findall(token)) + "\n" * token.count("\n")
-        return "\n" * token.count("\n") + " "
+def identifier_start(char):
+    return char == "_" or "A" <= char <= "Z" or "a" <= char <= "z"
 
-    return NON_CODE.sub(mask, text)
+
+def identifier_continue(char):
+    return identifier_start(char) or "0" <= char <= "9"
+
+
+def identifier(text):
+    return bool(text) and identifier_start(text[0]) and all(
+        identifier_continue(char) for char in text[1:]
+    )
+
+
+def advance_newline(text, index):
+    if text[index] == "\r" and index + 1 < len(text) and text[index + 1] == "\n":
+        return index + 2
+    return index + 1
+
+
+def skip_line_comment(text, index):
+    index += 2
+    while index < len(text) and text[index] not in "\r\n":
+        index += 1
+    return index
+
+
+def skip_block_comment(text, index, line):
+    depth = 1
+    index += 2
+    while index < len(text) and depth:
+        if text.startswith("/*", index):
+            depth += 1
+            index += 2
+        elif text.startswith("*/", index):
+            depth -= 1
+            index += 2
+        elif text[index] in "\r\n":
+            line += 1
+            index = advance_newline(text, index)
+        else:
+            index += 1
+    return index, line
+
+
+def skip_quoted(text, index, line, quote):
+    index += 1
+    while index < len(text) and text[index] not in "\r\n":
+        if text[index] == "\\":
+            index += 1
+            if index < len(text) and text[index] not in "\r\n":
+                index += 1
+        elif text[index] == quote:
+            return index + 1, line
+        else:
+            index += 1
+    return index, line
+
+
+def skip_template_hole(text, index, line):
+    closers = []
+    while index < len(text):
+        char = text[index]
+        if char in "\r\n":
+            return index, line
+        if char in "\"'":
+            index, line = skip_quoted(text, index, line, char)
+        elif text.startswith("//", index):
+            index = skip_line_comment(text, index)
+        elif text.startswith("/*", index):
+            index, line = skip_block_comment(text, index, line)
+        elif char in "([{":
+            closers.append({"(": ")", "[": "]", "{": "}"}[char])
+            index += 1
+        elif char in ")]}":
+            if not closers and char == "}":
+                return index + 1, line
+            if closers and char == closers[-1]:
+                closers.pop()
+            index += 1
+        elif char == ":" and not closers:
+            while index < len(text) and text[index] not in "\r\n}":
+                index += 1
+            if index < len(text) and text[index] == "}":
+                return index + 1, line
+            return index, line
+        else:
+            index += 1
+    return index, line
+
+
+def skip_template(text, index, line):
+    index += 1
+    while index < len(text):
+        char = text[index]
+        if char in "\r\n":
+            return index, line
+        if char == "\\":
+            index += 1
+            if index < len(text) and text[index] not in "\r\n":
+                index += 1
+        elif char == '"':
+            return index + 1, line
+        elif char in "{}" and index + 1 < len(text) and text[index + 1] == char:
+            index += 2
+        elif char == "{":
+            index, line = skip_template_hole(text, index + 1, line)
+        else:
+            index += 1
+    return index, line
+
+
+def scan_tokens(text):
+    tokens = []
+    index = 0
+    line = 1
+    while index < len(text):
+        char = text[index]
+        if char in " \t\f\v":
+            index += 1
+        elif char in "\r\n":
+            line += 1
+            index = advance_newline(text, index)
+        elif text.startswith("//", index):
+            index = skip_line_comment(text, index)
+        elif text.startswith("/*", index):
+            index, line = skip_block_comment(text, index, line)
+        elif char in "\"'":
+            index, line = skip_quoted(text, index, line, char)
+        elif identifier_start(char):
+            start = index
+            index += 1
+            while index < len(text) and identifier_continue(text[index]):
+                index += 1
+            word = text[start:index]
+            if index < len(text) and text[index] == '"' and word in TEMPLATE_TAGS:
+                index, line = skip_template(text, index, line)
+            else:
+                tokens.append(Token(word, line))
+        else:
+            if char in ".{}":
+                tokens.append(Token(char, line))
+            index += 1
+    return tuple(tokens)
+
+
+def parse_import(tokens, index):
+    if index >= len(tokens) or not identifier(tokens[index].text):
+        return None
+    parts = [tokens[index].text]
+    index += 1
+    while index < len(tokens) and tokens[index].text == ".":
+        if index + 1 >= len(tokens) or tokens[index + 1].text == "{":
+            return ".".join(parts), index
+        if not identifier(tokens[index + 1].text):
+            return ".".join(parts), index
+        parts.append(tokens[index + 1].text)
+        index += 2
+    return ".".join(parts), index
+
+
+def source_facts(text):
+    tokens = scan_tokens(text)
+    imports = []
+    depth = 0
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token.text == "{":
+            depth += 1
+        elif token.text == "}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and token.text == "import":
+            parsed = parse_import(tokens, index + 1)
+            if parsed:
+                name, end = parsed
+                imports.append(ImportRecord(name, token.line))
+                index = end
+                continue
+        index += 1
+
+    has_declarations = False
+    depth = 0
+    for token in tokens:
+        if token.text == "{":
+            depth += 1
+        elif token.text == "}":
+            depth = max(0, depth - 1)
+        elif depth == 0 and token.text in DECLARATION_KEYWORDS:
+            has_declarations = True
+            break
+    return SourceFacts(tuple(imports), has_declarations)
 
 
 def import_records(path):
-    code = clean_code(read_text(path))
-    for match in IMPORT.finditer(code):
-        line = code.count("\n", 0, match.start()) + 1
-        yield match[1], line
+    for record in source_facts(read_text(path)).imports:
+        yield record.name, record.line
 
 
 def keel_files(base):
@@ -49,16 +245,55 @@ def module_name(path, base):
     return path.relative_to(base).with_suffix("").as_posix()
 
 
-def resolve_stage1_import(source, name, root, stage1):
-    relative = name.replace(".", "/") + ".keel"
-    for base in (source.parent, stage1, root):
-        candidate = base / relative
+def first_module_path(candidates):
+    for candidate in candidates:
         if candidate.is_file():
-            try:
-                return module_name(candidate, stage1)
-            except ValueError:
-                return None
+            return candidate
     return None
+
+
+def module_candidates(base, parts):
+    flat = base.joinpath(*parts[:-1], parts[-1] + ".keel")
+    nested = base.joinpath(*parts, parts[-1] + ".keel")
+    return nested, flat
+
+
+def resolve_import(source, name, root):
+    parts = tuple(name.split("."))
+    if not parts or not all(identifier(part) for part in parts):
+        return None
+
+    stage1 = root / "stage1"
+    first = parts[0]
+    if first == "std" and len(parts) > 1:
+        return first_module_path(module_candidates(root / "std", parts[1:]))
+    if first == "rt" and len(parts) > 1:
+        return first_module_path(module_candidates(root / "rt", parts[1:]))
+    if first == "stage1" and len(parts) > 1:
+        return first_module_path(module_candidates(stage1, parts[1:]))
+    if first == "x" and len(parts) > 1:
+        return None
+
+    candidates = []
+    for base in (source.parent, stage1):
+        candidates.extend(module_candidates(base, parts))
+    candidates.append(stage1.joinpath(parts[-1] + ".keel"))
+    return first_module_path(dict.fromkeys(candidates))
+
+
+def module_in_stage1(path, root):
+    try:
+        path.relative_to(root / "stage1")
+    except ValueError:
+        return False
+    return True
+
+
+def resolve_stage1_import(source, name, root, stage1):
+    resolved = resolve_import(source, name, root)
+    if resolved is None or not module_in_stage1(resolved, root):
+        return None
+    return module_name(resolved, stage1)
 
 
 def stage1_graph(root):
@@ -66,15 +301,15 @@ def stage1_graph(root):
     paths = keel_files(stage1)
     modules = {module_name(path, stage1): path for path in paths}
     graph = {module: set() for module in modules}
-    code = {}
+    facts = {}
     for module, path in modules.items():
-        source = clean_code(read_text(path))
-        code[module] = source
-        for match in IMPORT.finditer(source):
-            target = resolve_stage1_import(path, match[1], root, stage1)
+        source = source_facts(read_text(path))
+        facts[module] = source
+        for record in source.imports:
+            target = resolve_stage1_import(path, record.name, root, stage1)
             if target in graph:
                 graph[module].add(target)
-    return modules, graph, code
+    return modules, graph, facts
 
 
 def strongly_connected_components(graph):
@@ -165,9 +400,9 @@ def shortest_path(graph, start, target):
     return None
 
 
-def facade_children(module, graph, code):
+def facade_children(module, graph, facts):
     dependencies = graph[module]
-    thin = not DECLARATION.search(code[module]) and len(dependencies) >= 2
+    thin = not facts[module].has_declarations and len(dependencies) >= 2
     children = set(dependencies) if thin else set()
 
     stem = Path(module).stem
@@ -189,10 +424,10 @@ def facade_children(module, graph, code):
     return children
 
 
-def detect_facades(graph, code):
+def detect_facades(graph, facts):
     facades = {}
     for module in sorted(graph):
-        children = facade_children(module, graph, code)
+        children = facade_children(module, graph, facts)
         if children:
             facades[module] = children
     return facades
@@ -220,17 +455,8 @@ def in_namespace(name, namespace):
 
 
 def resolves_to_stage1(source, name, root):
-    relative = name.replace(".", "/") + ".keel"
-    stage1 = root / "stage1"
-    for base in (source.parent, root, stage1):
-        candidate = base / relative
-        if candidate.is_file():
-            try:
-                candidate.relative_to(stage1)
-            except ValueError:
-                return False
-            return True
-    return False
+    resolved = resolve_import(source, name, root)
+    return resolved is not None and module_in_stage1(resolved, root)
 
 
 def layering_violations(root):
@@ -266,8 +492,9 @@ def layering_violations(root):
 
 
 def audit(root):
-    modules, graph, code = stage1_graph(root)
-    facades = detect_facades(graph, code)
+    root = root.resolve()
+    modules, graph, facts = stage1_graph(root)
+    facades = detect_facades(graph, facts)
     cycles = import_cycles(graph)
     inversions = facade_inversions(graph, facades)
     layering = layering_violations(root)
