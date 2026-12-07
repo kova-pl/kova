@@ -10,12 +10,12 @@ const CLOSED: usize = 192
 const CAPACITY_LIMIT: u64 = 9223372036854775807
 
 @repr(.c)
-struct Ring {
-    capacity: u64,
-    size: u64,
-    mask: u64,
-    slots: usize,
-    permits: bool,
+pub struct Ring {
+    pub capacity: u64,
+    pub size: u64,
+    pub mask: u64,
+    pub slots: usize,
+    pub permits: bool,
 }
 
 extern "C" fn keel_sync_channel_allocate(ring_size: u64) -> usize
@@ -23,7 +23,7 @@ extern "C" fn keel_sync_channel_lock(ch: usize)
 extern "C" fn keel_sync_channel_pump_unlock(ch: usize)
 extern "C" fn keel_sync_ring_cas(cursor: usize, old: u64, next: u64, mode: i32) -> bool
 
-fn ring(ch: usize) -> Ring {
+pub fn mpmc_ring(ch: usize) -> Ring {
     return unsafe { *ptr.from_addr[*const Ring](ch) }
 }
 
@@ -35,7 +35,7 @@ fn store_value(slot: usize, value: i64) {
     unsafe { ptr_store[i64](builtin.lossy_to[i64](slot), 1, value) }
 }
 
-fn closed(ch: usize, capacity: u64) -> bool {
+pub fn mpmc_closed(ch: usize, capacity: u64) -> bool {
     if capacity == 0 { return atomic_load_u32(ch + CLOSED, .Acquire) != 0 }
     return (atomic_load_u64(ch + ENQUEUE, .Acquire) & 1) != 0
 }
@@ -66,7 +66,7 @@ pub fn mpmc_create(capacity: u64, permits: bool) -> usize {
 // The low bit freezes producer admission. Already admitted slots remain
 // readable after close, including slots whose producers have yet to publish.
 pub fn mpmc_close(ch: usize) {
-    let r = ring(ch)
+    let r = mpmc_ring(ch)
     if r.permits { unsafe { keel_sync_channel_lock(ch) } }
     atomic_store_u32(ch + CLOSED, 1, .Release)
     if r.capacity != 0 {
@@ -87,7 +87,7 @@ pub fn mpmc_ring_count(ch: usize) -> u64 {
 }
 
 pub fn mpmc_publish(ch: usize, value: i64, permitted: bool) -> bool {
-    let r = ring(ch)
+    let r = mpmc_ring(ch)
     let cursor = ch + ENQUEUE
     let limit: u64 = if r.capacity == 0 { 1 } else { r.capacity }
     let mut head = atomic_load_u64(cursor, .Acquire)
@@ -139,14 +139,14 @@ fn pop(ch: usize, r: Ring, out: usize) -> Pop {
     return Pop { taken: false, position: position }
 }
 
-pub fn mpmc_pop(ch: usize, out: usize) -> bool { return pop(ch, ring(ch), out).taken }
+pub fn mpmc_pop(ch: usize, out: usize) -> bool { return pop(ch, mpmc_ring(ch), out).taken }
 
 // Returns the carrier's pending, completed or closed outcome.
 pub fn mpmc_apply(ch: usize, send: bool, reserve: bool, value: i64, out: usize, receiver: usize) -> i32 {
-    let r = ring(ch)
+    let r = mpmc_ring(ch)
     if r.permits {
         let reserved = unsafe { ptr_load[u64](builtin.lossy_to[i64](ch), 5) }
-        if send && !closed(ch, r.capacity) {
+        if send && !mpmc_closed(ch, r.capacity) {
             let used = mpmc_ring_count(ch) + reserved
             if reserve {
                 let limit: u64 = if r.capacity == 0 && receiver != 0 { 1 } else { r.capacity }
@@ -161,26 +161,26 @@ pub fn mpmc_apply(ch: usize, send: bool, reserve: bool, value: i64, out: usize, 
         }
         if !send {
             if pop(ch, r, out).taken { return 1 }
-            if !closed(ch, r.capacity) || reserved != 0 { return 0 }
+            if !mpmc_closed(ch, r.capacity) || reserved != 0 { return 0 }
         }
     } else if r.capacity != 0 {
         if send {
             if mpmc_publish(ch, value, false) { return 1 }
-            if !closed(ch, r.capacity) { return 0 }
+            if !mpmc_closed(ch, r.capacity) { return 0 }
         } else {
             let result = pop(ch, r, out)
             if result.taken { return 1 }
             let head = atomic_load_u64(ch + ENQUEUE, .Acquire)
             if (head & 1) == 0 || result.position < (head >> 1) { return 0 }
         }
-    } else if !closed(ch, r.capacity) { return 0 }
+    } else if !mpmc_closed(ch, r.capacity) { return 0 }
     return 4
 }
 
 // Claim both positions before the carrier hands a value to a parked receiver.
 // A racing pop falls back to publication through the admitted ring slot.
 pub fn mpmc_claim_direct(ch: usize, value: i64) -> i32 {
-    let r = ring(ch)
+    let r = mpmc_ring(ch)
     let enqueue = ch + ENQUEUE
     let dequeue = ch + DEQUEUE
     let head = atomic_load_u64(enqueue, .Acquire)
