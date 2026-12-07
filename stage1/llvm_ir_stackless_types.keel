@@ -1,0 +1,304 @@
+//! LLVM 23 stackless lowering: IR model types and shared LLVM text helpers.
+package keelc_stage1
+
+import std.bytes.{Bytes}
+import std.collections.{HashMap, Vec}
+import std.fmt.{Buf, fmt_hex_upper}
+import std.text.{byte_at, byte_len, byte_slice, contains}
+
+// Names of functions are decoded LLVM symbol names. Local operands and labels
+// use their LLVM spelling, including quotes where needed. All locals and
+// blocks must have explicit names (LLVM numbered slots depend on the CFG).
+pub struct LisValue {
+    pub ty: String,
+    pub operand: String,
+    pub attrs: String,
+}
+
+pub struct LisCall {
+    // Empty for an indirect call. Resolve direct callees through pointer casts.
+    pub callee: String,
+    pub args: Vec[LisValue],
+    pub result: String,
+    // A resolved native spawn trampoline, or empty for a dynamic target.
+    pub trampoline: String,
+    // Original LLVM spelling for calls that survive the transform.
+    pub text: String,
+}
+
+pub struct LisIncoming {
+    pub value: String,
+    pub block: String,
+}
+
+pub struct LisPhi {
+    pub result: String,
+    // Includes any fast-math flags before the type.
+    pub ty: String,
+    pub incoming: Vec[LisIncoming],
+}
+
+pub enum LisInst {
+    Raw(String),
+    Alloca(String),
+    Phi(LisPhi),
+    Call(LisCall),
+    // Invoke and callbr contribute edges to analysis and retain their CFG.
+    OtherCall(LisCall),
+    // LLVM operand without its type, or empty for void.
+    Return(String),
+}
+
+pub struct LisBlock {
+    pub label: String,
+    pub instructions: Vec[LisInst],
+}
+
+pub struct LisLayout {
+    pub size: i64,
+    pub align: i64,
+}
+
+pub struct LisFunction {
+    pub name: String,
+    pub ret: String,
+    pub params: Vec[LisValue],
+    // Empty blocks denote a declaration.
+    pub blocks: Vec[LisBlock],
+    // LLVM linkage/visibility before the calling convention. Expand inline
+    // function attributes from any #N group, and supply effects separately.
+    pub linkage: String,
+    pub cc: String,
+    pub attrs: String,
+    pub variadic: bool,
+    pub poll_export: Option[String],
+    // The driver may attach target import/export attributes to the poll ABI.
+    pub poll_linkage: String,
+    pub poll_attrs: String,
+    pub no_suspend: bool,
+    // Required for a non-void Wasm entry. Use the target's ABI allocation size.
+    pub result_layout: Option[LisLayout],
+}
+
+pub struct LisOptions {
+    pub word_bits: i64,
+    pub wasm: bool,
+    pub legacy_spawn: bool,
+    pub wasm_entry: bool,
+    pub compact_wasm: bool,
+    pub collect_frames: bool,
+}
+
+// A point is the 1-based frame-header value, or 0 in compact Wasm. Block and
+// instruction index identify the original site even when headers are omitted.
+pub struct LisSuspendSite {
+    pub origin: String,
+    pub block: String,
+    pub instruction: i64,
+    pub callee: String,
+    pub point: i64,
+}
+
+pub struct LisOutput {
+    pub ir: String,
+    pub suspend_sites: Vec[LisSuspendSite],
+}
+
+pub struct LisFrameEvidence {
+    pub symbol: String,
+    // Maximum constant allocation size after CoroSplit, with ABI padding.
+    pub frame_bytes: Option[u64],
+    pub stackful_fallback: bool,
+    pub generic_specialization: String,
+    // Points still present as constant frame-header updates after CoroSplit.
+    pub suspend_points: Vec[i64],
+}
+
+const LIS_SPAWN_NATIVE: String = "keel_vthread_spawn_native"
+const LIS_SPAWN_STACKLESS: String = "keel_vthread_spawn_stackless"
+const LIS_YIELD: String = "keel_coro_yield"
+const LIS_SLEEP: String = "keel_io_reactor_sleep_ns"
+const LIS_RECV: String = "keel_sync_chan_recv"
+const LIS_SEND: String = "keel_sync_chan_send"
+const LIS_CHUNK: String = "keel_wasm_require_chunk"
+const LIS_ORIGIN: String = "keel.coro.frame.origin"
+
+pub fn lis_coro_mode_enables_stackless(mode: String, opt_level: i64, release_opt: bool) -> bool {
+    if mode == "stackless" { return true }
+    if mode == "stackful" { return false }
+    if opt_level < 0 { return release_opt }
+    return opt_level >= 2
+}
+
+fn lis_name_byte(c: i64) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ||
+        c == 36 || c == 45 || c == 46 || c == 95
+}
+
+fn lis_escaped(s: String) -> String {
+    let mut out = Buf.new()
+    defer out.close()
+    let mut first = 0
+    for i in 0..byte_len(s) {
+        let c = byte_at(s, i)
+        if c < 32 || c >= 127 || c == 34 || c == 92 {
+            out.append(byte_slice(s, first, i))
+            out.append(if c < 16 { "\\0" + fmt_hex_upper(c) } else { "\\" + fmt_hex_upper(c) })
+            first = i + 1
+        }
+    }
+    out.append(byte_slice(s, first, byte_len(s)))
+    return out.finish()
+}
+
+fn lis_quote(s: String) -> String { return "\"" + lis_escaped(s) + "\"" }
+
+fn lis_global(name: String) -> String {
+    if byte_len(name) == 0 || (byte_at(name, 0) >= 48 && byte_at(name, 0) <= 57) {
+        return "@" + lis_quote(name)
+    }
+    for i in 0..byte_len(name) {
+        if !lis_name_byte(byte_at(name, i)) { return "@" + lis_quote(name) }
+    }
+    return "@" + name
+}
+
+fn lis_is_call(inst: LisInst) -> Option[LisCall] {
+    return match inst {
+        LisInst.Call(call) => Some(call),
+        LisInst.OtherCall(call) => Some(call),
+        _ => None,
+    }
+}
+
+// Scan LLVM names without matching quoted literals or comments. LLVM quotes
+// encode arbitrary bytes using \XX, including in symbol and attribute names.
+fn lis_hex(c: i64) -> i64 {
+    if c >= 48 && c <= 57 { return c - 48 }
+    if c >= 65 && c <= 70 { return c - 55 }
+    if c >= 97 && c <= 102 { return c - 87 }
+    return -1
+}
+
+fn lis_quote_end(text: String, start: i64) -> i64 {
+    let mut i = start + 1
+    while i < byte_len(text) {
+        let c = byte_at(text, i)
+        i += 1
+        if c == 34 { break }
+        if c == 92 { i += if byte_at(text, i) == 92 { 1 } else { 2 } }
+    }
+    return i
+}
+
+fn lis_unquote(text: String) -> String {
+    let end = byte_len(text) - 1
+    if !contains(text, "\\") { return byte_slice(text, 1, end) }
+    // Decode into a single buffer to preserve escaped UTF-8.
+    let bytes = Bytes.owned_with_capacity(end - 1) catch { return "" }
+    defer bytes.destroy()
+    let mut i = 1
+    while i < end {
+        let mut c = byte_at(text, i)
+        i += 1
+        if c == 92 {
+            let a = lis_hex(byte_at(text, i))
+            let b = lis_hex(byte_at(text, i + 1))
+            if a >= 0 && b >= 0 {
+                c = a * 16 + b
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        bytes.push_byte(builtin.truncate[u8](c)) catch { return "" }
+    }
+    return bytes.to_str() catch { "" }
+}
+
+struct LisName {
+    name: String,
+    end: i64,
+}
+
+fn lis_read_name(text: String, start: i64) -> LisName {
+    if byte_at(text, start) == 34 {
+        let end = lis_quote_end(text, start)
+        return LisName { name: lis_unquote(byte_slice(text, start, end)), end: end }
+    }
+    let mut end = start
+    while lis_name_byte(byte_at(text, end)) { end += 1 }
+    return LisName { name: byte_slice(text, start, end), end: end }
+}
+
+fn lis_find_sigil(text: String, sigil: i64, start: i64) -> i64 {
+    let mut i = start
+    let size = byte_len(text)
+    while i < size {
+        let c = byte_at(text, i)
+        if c == sigil { return i }
+        if c == 34 {
+            i = lis_quote_end(text, i)
+        } else if c == 59 {
+            while i < size && byte_at(text, i) != 10 { i += 1 }
+        } else {
+            i += 1
+        }
+    }
+    return -1
+}
+
+fn lis_space(text: String) -> String {
+    return if text == "" { "" } else { text + " " }
+}
+
+fn lis_args(args: Vec[LisValue], names: bool, attrs: bool) -> String {
+    let mut out = Buf.new()
+    defer out.close()
+    for i in 0..args.len() {
+        let value = args.index_get(i)
+        if i != 0 { out.append(", ") }
+        out.append(value.ty)
+        if attrs && value.attrs != "" { out.append(" " + value.attrs) }
+        if names && value.operand != "" { out.append(" " + value.operand) }
+    }
+    return out.finish()
+}
+
+fn lis_rhs(result: String) -> String {
+    return if result == "" { "" } else { result + " = " }
+}
+
+fn lis_line(mut out: Buf, line: String) { out.append("  " + line + "\n") }
+fn lis_label(mut out: Buf, label: String) { out.append(label + ":\n") }
+fn lis_branch(out: Buf, label: String) { lis_line(out, "br label %" + label) }
+
+fn lis_cond(out: Buf, cond: String, yes: String, no: String) {
+    lis_line(out, "br i1 " + cond + ", label %" + yes + ", label %" + no)
+}
+
+fn lis_slot(ty: String) -> String {
+    return if ty == "void" { "{ ptr }" } else { "{ ptr, " + ty + " }" }
+}
+
+fn lis_slot_gep(out: Buf, result: String, ty: String, slot: String, field: String) {
+    lis_line(out, result + " = getelementptr inbounds " + lis_slot(ty) +
+        ", ptr " + slot + ", i32 0, i32 " + field)
+}
+
+fn lis_with_args(first: String, added: String) -> String {
+    if first == "" { return added }
+    if added == "" { return first }
+    return first + ", " + added
+}
+
+fn lis_phi(mut out: Buf, phi: LisPhi, predecessor: HashMap[String, String]) {
+    out.append("  " + phi.result + " = phi " + phi.ty + " ")
+    for i in 0..phi.incoming.len() {
+        let item = phi.incoming.index_get(i)
+        if i != 0 { out.append(", ") }
+        let label = predecessor.get(item.block) ?? item.block
+        out.append("[ " + item.value + ", %" + label + " ]")
+    }
+    out.append("\n")
+}

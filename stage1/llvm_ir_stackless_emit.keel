@@ -1,0 +1,726 @@
+//! LLVM 23 stackless lowering: coroutine ramp, poll ABI, and assembly emission.
+package keelc_stage1
+
+import llvm_ir_stackless_types
+import llvm_ir_stackless_plan
+import std.collections.{HashMap, Vec}
+import std.fmt.{Buf, fmt_i64}
+import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, split_vec, starts_with, strip_prefix, trim_ascii}
+
+fn lis_add_declaration(mut out: Buf, plan: LisPlan, name: String, signature: String) {
+    if plan.symbols.contains(name) { return }
+    let args = find_byte_offset(signature, "(", 0) ?? byte_len(signature)
+    out.append("declare " + byte_slice(signature, 0, args) + " " + lis_global(name) +
+        byte_slice(signature, args, byte_len(signature)) + "\n")
+    plan.symbols.insert(name, true)
+}
+
+fn lis_declarations(mut out: Buf, plan: LisPlan, word: String) {
+    lis_add_declaration(out, plan, "llvm.coro.id", "token(i32, ptr, ptr, ptr)")
+    lis_add_declaration(out, plan, "llvm.coro.size." + word, word + "()")
+    lis_add_declaration(out, plan, "llvm.coro.begin", "ptr(token, ptr)")
+    lis_add_declaration(out, plan, "llvm.coro.suspend", "i8(token, i1)")
+    lis_add_declaration(out, plan, "llvm.coro.end", "void(ptr, i1, token)")
+    lis_add_declaration(out, plan, "keel_async_frame_alloc", "ptr(" + word + ")")
+    lis_add_declaration(out, plan, "keel_async_frame_free", "void(ptr, " + word + ")")
+    lis_add_declaration(out, plan, "keel_async_slab_alloc", "ptr(ptr, " + word + ")")
+    lis_add_declaration(out, plan, "keel_async_slab_free", "void(ptr, ptr, " + word + ")")
+    lis_add_declaration(out, plan, "keel_async_frame_push", "void(ptr, ptr, i32)")
+    lis_add_declaration(out, plan, "keel_async_frame_pop", "void(ptr)")
+    lis_add_declaration(out, plan, "keel_async_frame_set_point", "void(ptr, i32)")
+    lis_add_declaration(out, plan, "keel_sl_yield_arm", "i32()")
+    lis_add_declaration(out, plan, "keel_cancel_current", "ptr()")
+    lis_add_declaration(out, plan, "keel_sl_reactor_sleep_arm", "i32(i64, i64, i64, ptr)")
+    lis_add_declaration(out, plan, "keel_sl_reactor_sleep_poll", "i32(ptr)")
+    lis_add_declaration(out, plan, "keel_reactor_timer_release", "void(ptr)")
+    lis_add_declaration(out, plan, "keel_sl_chan_recv_try", "i32(i64, i64)")
+    lis_add_declaration(out, plan, "keel_sl_chan_recv_arm", "i32(i64, i64)")
+    lis_add_declaration(out, plan, "keel_sl_chan_send_try", "i32(i64, i64)")
+    lis_add_declaration(out, plan, "keel_sl_chan_send_arm", "i32(i64, i64)")
+    lis_add_declaration(out, plan, "keel_sl_last_status", "i64()")
+    lis_add_declaration(out, plan, "keel_sl_coro_step", "i32(ptr)")
+    lis_add_declaration(out, plan, "keel_sl_coro_destroy", "void(ptr)")
+    lis_add_declaration(out, plan, LIS_SPAWN_STACKLESS, "i64(i64, ptr, ptr)")
+}
+
+struct LisRamp {
+    prefix: String,
+    word: String,
+    explicit_slab: bool,
+    compact: bool,
+}
+
+fn lis_slab(ramp: LisRamp) -> String {
+    return if ramp.explicit_slab { "%" + ramp.prefix + "slab" } else { "null" }
+}
+
+fn lis_context(ramp: LisRamp) -> String {
+    return if ramp.explicit_slab { "%" + ramp.prefix + "context" } else { "null" }
+}
+
+fn lis_suspend(out: Buf, ramp: LisRamp, site: String, point: i64, resume: String, destroy: String, final: bool) {
+    if point != 0 {
+        lis_line(out, "call void @keel_async_frame_set_point(ptr %" + ramp.prefix + "header, i32 " +
+            fmt_i64(point) + ")")
+    }
+    let state = "%" + site + ".state"
+    lis_line(out, state + " = call i8 @llvm.coro.suspend(token none, i1 " +
+        (if final { "true" } else { "false" }) + ")")
+    lis_line(out, "switch i8 " + state + ", label %" + ramp.prefix + "suspend [")
+    lis_line(out, "  i8 0, label %" + resume)
+    lis_line(out, "  i8 1, label %" + destroy)
+    lis_line(out, "]")
+}
+
+fn lis_cancel(out: Buf, handle: String) {
+    lis_line(out, "call void @keel_sl_coro_destroy(ptr " + handle + ")")
+}
+
+fn lis_primitive_slots(out: Buf, call: LisCall, site: String) {
+    if call.callee == LIS_SLEEP { lis_line(out, "%" + site + ".timer = alloca ptr") }
+}
+
+fn lis_emit_sleep(out: Buf, ramp: LisRamp, call: LisCall, site: String, point: i64) -> Result[void, String] {
+    let count = call.args.len()
+    if count != 2 && count != 3 { return Err("invalid stackless primitive arguments for " + LIS_SLEEP) }
+    let arm = site + ".arm"
+    let wait = site + ".wait"
+    let poll = site + ".poll"
+    let destroy = site + ".cancel"
+    let cont = site + ".cont"
+    let temp = "%" + site
+    let timer = temp + ".timer"
+
+    lis_branch(out, arm)
+    lis_label(out, arm)
+    let cancel = if count == 3 { call.args.index_get(2).operand } else {
+        lis_line(out, temp + ".ambient = call ptr @keel_cancel_current()")
+        lis_line(out, temp + ".token = ptrtoint ptr " + temp + ".ambient to i64")
+        temp + ".token"
+    }
+    lis_line(out, temp + ".status = call i32 @keel_sl_reactor_sleep_arm(i64 " +
+        call.args.index_get(0).operand + ", i64 " + call.args.index_get(1).operand +
+        ", i64 " + cancel + ", ptr " + timer + ")")
+    lis_line(out, temp + ".pending = icmp eq i32 " + temp + ".status, 1")
+    lis_cond(out, temp + ".pending", wait, cont)
+
+    lis_label(out, wait)
+    lis_suspend(out, ramp, site, point, poll, destroy, false)
+    lis_label(out, poll)
+    lis_line(out, temp + ".polled = call i32 @keel_sl_reactor_sleep_poll(ptr " + timer + ")")
+    lis_line(out, temp + ".poll.pending = icmp eq i32 " + temp + ".polled, 1")
+    lis_cond(out, temp + ".poll.pending", wait, cont)
+    lis_label(out, destroy)
+    lis_line(out, temp + ".handle = load ptr, ptr " + timer)
+    lis_line(out, "call void @keel_reactor_timer_release(ptr " + temp + ".handle)")
+    lis_branch(out, ramp.prefix + "cleanup")
+
+    lis_label(out, cont)
+    if call.result != "" {
+        lis_line(out, temp + ".final = phi i32 [ " + temp + ".status, %" + arm +
+            " ], [ " + temp + ".polled, %" + poll + " ]")
+        lis_line(out, call.result + " = zext i32 " + temp + ".final to i64")
+    }
+    return Ok(void)
+}
+
+fn lis_emit_primitive(out: Buf, ramp: LisRamp, call: LisCall, site: String, point: i64) -> Result[void, String] {
+    let name = call.callee
+    let cont = site + ".cont"
+    let wait = site + ".wait"
+    let retry = site + ".retry"
+    let cleanup = ramp.prefix + "cleanup"
+    if name == LIS_SLEEP { return lis_emit_sleep(out, ramp, call, site, point) }
+    if name == LIS_YIELD {
+        if call.args.len() != 0 || call.result != "" { return Err("invalid stackless yield instruction") }
+        lis_line(out, "call i32 @keel_sl_yield_arm()")
+        lis_suspend(out, ramp, site, point, cont, cleanup, false)
+        lis_label(out, cont)
+        return Ok(void)
+    }
+    let count = if name == LIS_CHUNK { 1 } else { 2 }
+    if call.args.len() != count { return Err("invalid stackless primitive arguments for " + name) }
+    let arg0 = call.args.index_get(0).operand
+    if name == LIS_CHUNK {
+        if call.args.index_get(0).ty != "ptr" || call.result != "" {
+            return Err("invalid stackless chunk requirement instruction")
+        }
+        lis_branch(out, retry)
+        lis_label(out, retry)
+        lis_line(out, "%" + site + ".pending = call i32 @keel_wasm_request_chunk(ptr " + arg0 + ")")
+        lis_line(out, "%" + site + ".ready = icmp eq i32 %" + site + ".pending, 0")
+        lis_cond(out, "%" + site + ".ready", cont, wait)
+        lis_label(out, wait)
+        lis_suspend(out, ramp, site, point, retry, cleanup, false)
+        lis_label(out, cont)
+        return Ok(void)
+    }
+    let arg1 = call.args.index_get(1).operand
+    let operation = if name == LIS_RECV { "chan_recv" } else { "chan_send" }
+    let args = "i64 " + arg0 + ", i64 " + arg1
+    lis_line(out, "%" + site + ".status = call i32 @keel_sl_" + operation + "_try(" + args + ")")
+    lis_line(out, "%" + site + ".pending = icmp eq i32 %" + site + ".status, 1")
+    lis_cond(out, "%" + site + ".pending", site + ".arm", cont)
+    lis_label(out, site + ".arm")
+    lis_line(out, "%" + site + ".armed = call i32 @keel_sl_" + operation + "_arm(" + args + ")")
+    lis_line(out, "%" + site + ".armed.pending = icmp eq i32 %" + site + ".armed, 1")
+    lis_cond(out, "%" + site + ".armed.pending", wait, cont)
+    lis_label(out, wait)
+    lis_suspend(out, ramp, site, point, cont, cleanup, false)
+    lis_label(out, cont)
+    lis_line(out, lis_rhs(call.result) + "call i64 @keel_sl_last_status()")
+    return Ok(void)
+}
+
+fn lis_emit_await(out: Buf, plan: LisPlan, ramp: LisRamp, call: LisCall, index: i64,
+                  site: String, point: i64, poll: bool) {
+    let fnc = lis_function(plan, index)
+    let slot = "%" + site + ".slot"
+    let state = "%" + site + ".handle.slot"
+    let args = lis_args(call.args, true, false)
+    let ctx_args = "ptr " + lis_slab(ramp) + ", ptr " + lis_context(ramp)
+    let step = site + ".step"
+    let pending = site + ".pending"
+    let cancel = site + ".cancel"
+    let cont = site + ".cont"
+    if poll {
+        lis_slot_gep(out, state, fnc.ret, slot, "0")
+        lis_line(out, "store ptr null, ptr " + state)
+    } else {
+        let out_arg = if fnc.ret == "void" { "" } else { "ptr " + slot }
+        let call_args = lis_with_args(if plan.slab.index_get(index) { ctx_args } else { "" }, args)
+        let entry = lis_global(plan.clones.index_get(index))
+        lis_line(out, "%" + site + ".child = call " + lis_space(fnc.cc) + "ptr " + entry +
+            "(" + lis_with_args(call_args, out_arg) + ")")
+        lis_line(out, "store ptr %" + site + ".child, ptr " + state)
+    }
+    lis_branch(out, step)
+    lis_label(out, step)
+    let status = "%" + site + ".status"
+    if poll {
+        lis_line(out, status + " = call i32 " + lis_global(plan.polls.index_get(index)) +
+            "(" + lis_with_args(lis_with_args(ctx_args, args), "ptr " + slot) + ")")
+    } else {
+        lis_line(out, "%" + site + ".child.cur = load ptr, ptr " + state)
+        lis_line(out, status + " = call i32 @keel_sl_coro_step(ptr %" + site + ".child.cur)")
+    }
+    lis_line(out, "%" + site + ".ready = icmp eq i32 " + status + ", 0")
+    lis_cond(out, "%" + site + ".ready", cont, pending)
+    lis_label(out, pending)
+    lis_suspend(out, ramp, site, point, step, cancel, false)
+
+    lis_label(out, cancel)
+    lis_line(out, "%" + site + ".aborted = load ptr, ptr " + state)
+    lis_cancel(out, "%" + site + ".aborted")
+    lis_branch(out, ramp.prefix + "cleanup")
+
+    lis_label(out, cont)
+    if !poll {
+        lis_line(out, "%" + site + ".finished = load ptr, ptr " + state)
+        lis_cancel(out, "%" + site + ".finished")
+    }
+    if fnc.ret != "void" && call.result != "" {
+        let mut address = slot
+        if poll {
+            address = "%" + site + ".value"
+            lis_slot_gep(out, address, fnc.ret, slot, "1")
+        }
+        lis_line(out, call.result + " = load " + fnc.ret + ", ptr " + address)
+    }
+}
+
+fn lis_emit_await_slots(out: Buf, plan: LisPlan, index: i64, site: String, poll: bool) {
+    let ret = lis_function(plan, index).ret
+    if poll {
+        lis_line(out, "%" + site + ".slot = alloca " + lis_slot(ret))
+    } else {
+        lis_line(out, "%" + site + ".handle.slot = alloca ptr")
+        if ret != "void" { lis_line(out, "%" + site + ".slot = alloca " + ret) }
+    }
+}
+
+fn lis_clone_attrs(attrs: String) -> String {
+    let mut out = Buf.new()
+    defer out.close()
+    let mut i = 0
+    while i < byte_len(attrs) {
+        let start = i
+        let c = byte_at(attrs, i)
+        if c == 34 {
+            i = lis_quote_end(attrs, i)
+        } else if lis_name_byte(c) {
+            i = lis_read_name(attrs, i).end
+            let word = byte_slice(attrs, start, i)
+            if word == "optnone" || word == "noinline" { continue }
+        } else {
+            i += 1
+        }
+        out.append(byte_slice(attrs, start, i))
+    }
+    return trim_ascii(out.finish())
+}
+
+fn lis_plain_inst(out: Buf, plan: LisPlan, removed: HashMap[String, bool], fnc: LisFunction,
+                  inst: LisInst, predecessor: HashMap[String, String], clone: bool) -> Result[void, String] {
+    let mut text = lis_inst_text(inst)
+    match inst {
+        LisInst.Call(call) => {
+            let trampoline = lis_spawn_target(call, plan)
+            if trampoline != "" {
+                text = lis_rhs(call.result) + "call i64 @" + LIS_SPAWN_STACKLESS + "(i64 " +
+                    call.args.index_get(0).operand + ", ptr " + lis_global(trampoline) +
+                    ", ptr " + call.args.index_get(2).operand + ")"
+            }
+            if clone && starts_with(call.callee, "llvm.dbg.") { return Ok(void) }
+        },
+        LisInst.Phi(phi) => {
+            for i in 0..phi.incoming.len() {
+                let hit = lis_removed_reference(phi.incoming.index_get(i).value, removed)
+                if hit.is_some() { return Err("synchronous reference to suspendable function " + (hit ?? "")) }
+            }
+            lis_phi(out, phi, predecessor)
+            return Ok(void)
+        },
+        LisInst.Return(value) => {
+            text = if fnc.ret == "void" { "ret void" } else { "ret " + fnc.ret + " " + value }
+        },
+        _ => {},
+    }
+    let hit = lis_removed_reference(text, removed)
+    if hit.is_some() { return Err("synchronous reference to suspendable function " + (hit ?? "")) }
+    if !clone || !starts_with(trim_ascii(text), "#dbg_") {
+        lis_line(out, if clone { lis_strip_debug(text) } else { text })
+    }
+    return Ok(void)
+}
+
+fn lis_emit_original(mut out: Buf, plan: LisPlan, removed: HashMap[String, bool],
+                     fnc: LisFunction) -> Result[void, String] {
+    let defined = fnc.blocks.len() != 0
+    let mut args = lis_args(fnc.params, defined, true)
+    if fnc.variadic { args = lis_with_args(args, "...") }
+    out.append((if defined { "define " } else { "declare " }) + lis_space(fnc.linkage) +
+        lis_space(fnc.cc) + fnc.ret + " " + lis_global(fnc.name) + "(" + args + ")")
+    // LLVM function attributes precede the debug attachment.
+    let attrs = if fnc.attrs == "" { "" } else { " " + fnc.attrs }
+    let debug = find_byte_offset(attrs, " !dbg !", 0) ?? byte_len(attrs)
+    out.append(byte_slice(attrs, 0, debug))
+    match fnc.poll_export {
+        Some(symbol) => { out.append(" \"keel.may_suspend\"=" + lis_quote(symbol)) },
+        None => {},
+    }
+    if fnc.no_suspend { out.append(" \"keel.no_suspend\"") }
+    out.append(byte_slice(attrs, debug, byte_len(attrs)))
+    if !defined { out.append("\n"); return Ok(void) }
+    out.append(" {\n")
+    let identity = HashMap[String, String].new()
+    defer identity.destroy()
+    for b in 0..fnc.blocks.len() {
+        let block = fnc.blocks.index_get(b)
+        lis_label(out, block.label)
+        for i in 0..block.instructions.len() {
+            lis_plain_inst(out, plan, removed, fnc, block.instructions.index_get(i), identity, false) catch error {
+                return Err(error)
+            }
+        }
+    }
+    out.append("}\n\n")
+    return Ok(void)
+}
+
+fn lis_emit_prologue(out: Buf, ramp: LisRamp, name_global: String, entry: String) {
+    let p = ramp.prefix
+    if !ramp.compact { lis_line(out, "%" + p + "header = alloca { ptr, ptr, i32, i32 }") }
+    lis_line(out, "%" + p + "id = call token @llvm.coro.id(i32 0, ptr null, ptr null, ptr null)")
+    lis_line(out, "%" + p + "size = call " + ramp.word + " @llvm.coro.size." + ramp.word + "()")
+    let size = ramp.word + " %" + p + "size"
+    if ramp.explicit_slab && !ramp.compact {
+        lis_line(out, "%" + p + "current = icmp eq ptr " + lis_slab(ramp) + ", null")
+        lis_cond(out, "%" + p + "current", p + "alloc.current", p + "alloc.slab")
+        lis_label(out, p + "alloc.current")
+        lis_line(out, "%" + p + "current.mem = call ptr @keel_async_frame_alloc(" + size + ")")
+        lis_branch(out, p + "alloc.done")
+        lis_label(out, p + "alloc.slab")
+        lis_line(out, "%" + p + "slab.mem = call ptr @keel_async_slab_alloc(ptr " + lis_slab(ramp) + ", " + size + ")")
+        lis_branch(out, p + "alloc.done")
+        lis_label(out, p + "alloc.done")
+        lis_line(out, "%" + p + "memory = phi ptr [ %" + p + "current.mem, %" + p + "alloc.current ], " +
+            "[ %" + p + "slab.mem, %" + p + "alloc.slab ]")
+    } else {
+        lis_line(out, "%" + p + "memory = call ptr @keel_async_frame_alloc(" + size + ")")
+    }
+    lis_line(out, "%" + p + "handle = call ptr @llvm.coro.begin(token %" + p + "id, ptr %" + p + "memory)")
+    if !ramp.compact {
+        let mut header_size = "%" + p + "size"
+        if ramp.word != "i32" {
+            header_size = "%" + p + "header.size"
+            lis_line(out, header_size + " = trunc " + size + " to i32")
+        }
+        lis_line(out, "call void @keel_async_frame_push(ptr %" + p + "header, ptr " +
+            lis_global(name_global) + ", i32 " + header_size + ")")
+    }
+    lis_suspend(out, ramp, p + "initial", 0, entry, p + "cleanup", false)
+}
+
+fn lis_emit_epilogue(out: Buf, ramp: LisRamp) {
+    let p = ramp.prefix
+    let memory = "ptr %" + p + "memory"
+    let size = ramp.word + " %" + p + "size"
+    lis_label(out, p + "cleanup")
+    if !ramp.compact { lis_line(out, "call void @keel_async_frame_pop(ptr %" + p + "header)") }
+    if ramp.explicit_slab && !ramp.compact {
+        lis_cond(out, "%" + p + "current", p + "free.current", p + "free.slab")
+        lis_label(out, p + "free.current")
+        lis_line(out, "call void @keel_async_frame_free(" + memory + ", " + size + ")")
+        lis_branch(out, p + "suspend")
+        lis_label(out, p + "free.slab")
+        lis_line(out, "call void @keel_async_slab_free(ptr " + lis_slab(ramp) + ", " + memory + ", " + size + ")")
+    } else {
+        lis_line(out, "call void @keel_async_frame_free(" + memory + ", " + size + ")")
+    }
+    lis_branch(out, p + "suspend")
+
+    lis_label(out, p + "suspend")
+    lis_line(out, "call void @llvm.coro.end(ptr %" + p + "handle, i1 false, token none)")
+    lis_line(out, "ret ptr %" + p + "handle")
+
+    lis_label(out, p + "final")
+    lis_suspend(out, ramp, p + "final", 0, p + "final.dead", p + "cleanup", true)
+    lis_label(out, p + "final.dead")
+    lis_line(out, "unreachable")
+}
+
+fn lis_emit_clone(mut out: Buf, plan: LisPlan, removed: HashMap[String, bool], options: LisOptions,
+                  index: i64, name_global: String, sites: Vec[LisSuspendSite]) -> Result[void, String] {
+    let fnc = lis_function(plan, index)
+    let prefix = lis_prefix(fnc)
+    let ramp = LisRamp { prefix: prefix, word: "i" + fmt_i64(options.word_bits),
+        explicit_slab: plan.slab.index_get(index), compact: options.compact_wasm }
+    let mut params = lis_args(fnc.params, true, true)
+    if ramp.explicit_slab {
+        params = lis_with_args("ptr %" + prefix + "slab, ptr %" + prefix + "context", params)
+    }
+    if fnc.ret != "void" { params = lis_with_args(params, "ptr %" + prefix + "out") }
+    out.append("define internal " + lis_space(fnc.cc) + "ptr " + lis_global(plan.clones.index_get(index)) +
+        "(" + params + ") presplitcoroutine")
+    let debug = find_byte_offset(fnc.attrs, " !dbg !", 0) ?? byte_len(fnc.attrs)
+    let attrs = lis_clone_attrs(byte_slice(fnc.attrs, 0, debug))
+    if attrs != "" { out.append(" " + attrs) }
+    if fnc.no_suspend { out.append(" \"keel.no_suspend\"") }
+    if options.collect_frames { out.append(" " + lis_quote(LIS_ORIGIN) + "=" + lis_quote(fnc.name)) }
+    out.append(" {\n")
+    lis_label(out, prefix + "entry")
+
+    let entry = fnc.blocks.index_get(0)
+    let mut hoisted = 0
+    while hoisted < entry.instructions.len() {
+        match entry.instructions.index_get(hoisted) {
+            LisInst.Alloca(text) => { lis_line(out, lis_strip_debug(text)); hoisted += 1 },
+            _ => { break },
+        }
+    }
+
+    let predecessor = HashMap[String, String].new()
+    defer predecessor.destroy()
+    for b in 0..fnc.blocks.len() {
+        let block = fnc.blocks.index_get(b)
+        for i in 0..block.instructions.len() {
+            match block.instructions.index_get(i) {
+                LisInst.Call(call) => {
+                    let site = lis_site_key(prefix, b, i)
+                    match lis_rewrite(plan, call) {
+                        LisRewrite.Keep => { continue },
+                        LisRewrite.Primitive => { lis_primitive_slots(out, call, site) },
+                        LisRewrite.Poll(child) => { lis_emit_await_slots(out, plan, child, site, true) },
+                        LisRewrite.Nested(child) => { lis_emit_await_slots(out, plan, child, site, false) },
+                    }
+                    lis_check_call_operands(call, removed) catch error { return Err(error) }
+                    let _tail = predecessor.insert(block.label, site + ".cont")
+                },
+                _ => {},
+            }
+        }
+    }
+    lis_emit_prologue(out, ramp, name_global, entry.label)
+
+    let mut point = 0
+    for b in 0..fnc.blocks.len() {
+        let block = fnc.blocks.index_get(b)
+        lis_label(out, block.label)
+        for i in 0..block.instructions.len() {
+            if b == 0 && i < hoisted { continue }
+            let inst = block.instructions.index_get(i)
+            match inst {
+                LisInst.Call(call) => {
+                    let rewrite = lis_rewrite(plan, call)
+                    let site = lis_site_key(prefix, b, i)
+                    match rewrite {
+                        LisRewrite.Keep => {},
+                        LisRewrite.Primitive => {
+                            point += 1
+                            let marker = lis_record_site(sites, fnc.name, block.label, i, call.callee, ramp.compact, point)
+                            lis_emit_primitive(out, ramp, call, site, marker) catch error { return Err(error) }
+                            continue
+                        },
+                        LisRewrite.Poll(child) => {
+                            point += 1
+                            let marker = lis_record_site(sites, fnc.name, block.label, i, call.callee, ramp.compact, point)
+                            lis_emit_await(out, plan, ramp, call, child, site, marker, true)
+                            continue
+                        },
+                        LisRewrite.Nested(child) => {
+                            point += 1
+                            let marker = lis_record_site(sites, fnc.name, block.label, i, call.callee, ramp.compact, point)
+                            lis_emit_await(out, plan, ramp, call, child, site, marker, false)
+                            continue
+                        },
+                    }
+                },
+                LisInst.Return(value) => {
+                    if fnc.ret != "void" {
+                        let hit = lis_removed_reference(value, removed)
+                        if hit.is_some() { return Err("synchronous reference to suspendable function " + (hit ?? "")) }
+                        lis_line(out, "store " + fnc.ret + " " + value + ", ptr %" + prefix + "out")
+                    }
+                    lis_branch(out, prefix + "final")
+                    continue
+                },
+                _ => {},
+            }
+            lis_plain_inst(out, plan, removed, fnc, inst, predecessor, true) catch error { return Err(error) }
+        }
+    }
+    lis_emit_epilogue(out, ramp)
+    out.append("}\n\n")
+    return Ok(void)
+}
+
+fn lis_emit_poll(mut out: Buf, plan: LisPlan, index: i64, word: String) {
+    let fnc = lis_function(plan, index)
+    let symbol = lis_global(plan.polls.index_get(index))
+    let linkage = lis_space(fnc.poll_linkage)
+    let attrs = if fnc.poll_attrs == "" { " nounwind" } else { " nounwind " + fnc.poll_attrs }
+    if plan.clones.index_get(index) == "" {
+        let args = lis_args(fnc.params, false, true)
+        out.append("declare " + linkage + "i32 " + symbol + "(" +
+            lis_with_args(lis_with_args("ptr, ptr", args), "ptr") + ")" + attrs + "\n")
+        return
+    }
+    let prefix = lis_prefix(fnc)
+    let args = lis_args(fnc.params, true, true)
+    let params = "ptr %" + prefix + "slab, ptr %" + prefix + "context"
+    let slot = "%" + prefix + "slot"
+    let state = "%" + prefix + "slot.state"
+    let existing = "%" + prefix + "existing"
+    let fresh = "%" + prefix + "fresh"
+    let current = "%" + prefix + "current"
+    let sentinel = "inttoptr (" + word + " 1 to ptr)"
+    out.append("define " + linkage + "i32 " + symbol + "(" + lis_with_args(lis_with_args(params, args), "ptr " + slot) +
+        ")" + attrs + " {\n")
+    lis_label(out, prefix + "entry")
+    lis_slot_gep(out, state, fnc.ret, slot, "0")
+    lis_line(out, existing + " = load ptr, ptr " + state)
+    lis_line(out, "%" + prefix + "complete = icmp eq ptr " + existing + ", " + sentinel)
+    lis_cond(out, "%" + prefix + "complete", prefix + "completed", prefix + "unfinished")
+    lis_label(out, prefix + "completed")
+    lis_line(out, "ret i32 0")
+    lis_label(out, prefix + "unfinished")
+    lis_line(out, "%" + prefix + "empty = icmp eq ptr " + existing + ", null")
+    lis_cond(out, "%" + prefix + "empty", prefix + "start", prefix + "step")
+    lis_label(out, prefix + "start")
+    let mut invoke = lis_with_args(params, args)
+    if fnc.ret != "void" {
+        let result = "%" + prefix + "result"
+        lis_slot_gep(out, result, fnc.ret, slot, "1")
+        invoke = lis_with_args(invoke, "ptr " + result)
+    }
+    lis_line(out, fresh + " = call " + lis_space(fnc.cc) + "ptr " + lis_global(plan.clones.index_get(index)) +
+        "(" + invoke + ")")
+    lis_line(out, "store ptr " + fresh + ", ptr " + state)
+    lis_branch(out, prefix + "step")
+
+    lis_label(out, prefix + "step")
+    lis_line(out, current + " = phi ptr [ " + existing + ", %" + prefix + "unfinished ], [ " +
+        fresh + ", %" + prefix + "start ]")
+    lis_line(out, "%" + prefix + "status = call i32 @keel_sl_coro_step(ptr " + current + ")")
+    lis_line(out, "%" + prefix + "done = icmp eq i32 %" + prefix + "status, 0")
+    lis_cond(out, "%" + prefix + "done", prefix + "ready", prefix + "pending")
+    lis_label(out, prefix + "ready")
+    lis_cancel(out, current)
+    lis_line(out, "store ptr " + sentinel + ", ptr " + state)
+    lis_line(out, "ret i32 0")
+    lis_label(out, prefix + "pending")
+    lis_line(out, "ret i32 1")
+    out.append("}\n\n")
+}
+
+fn lis_wasm_constant(mut out: Buf, name: String, value: i64) {
+    out.append("define i32 " + lis_global(name) + "() \"wasm-export-name\"=" + lis_quote(name) +
+        " {\nentry:\n  ret i32 " + fmt_i64(value) + "\n}\n\n")
+}
+
+fn lis_align(size: i64, align: i64) -> i64 { return ((size + align - 1) / align) * align }
+
+fn lis_emit_wasm_entry(mut out: Buf, plan: LisPlan, index: i64, word: String, word_bytes: i64) -> Result[void, String] {
+    let fnc = lis_function(plan, index)
+    if fnc.params.len() != 0 { return Err("keel_sl_fn_main must have no function parameters") }
+    for name in ["keel_wasm_slot_alloc", "keel_wasm_result_kind", "keel_wasm_result_offset",
+                 "keel_wasm_result_size", "keel_wasm_start"] {
+        if plan.symbols.contains(name) { return Err("duplicate Wasm poll entry symbol " + name) }
+    }
+    let has_result = fnc.ret != "void"
+    let layout = if has_result {
+        fnc.result_layout ?? { return Err("Wasm poll entry requires target result size and alignment") }
+    } else { LisLayout { size: 0, align: 1 } }
+    if layout.size < 0 || layout.size > 4294967295 || layout.align < 1 ||
+        layout.align > 4294967296 || (layout.align & (layout.align - 1)) != 0 {
+        return Err("invalid target result layout for Wasm poll entry")
+    }
+    let align = if word_bytes > layout.align { word_bytes } else { layout.align }
+    let offset = if has_result { lis_align(word_bytes, layout.align) } else { 0 }
+    let size = lis_align((if has_result { offset + layout.size } else { word_bytes }), align)
+    if size > 4294967295 { return Err("Wasm poll slot exceeds the entry ABI size limit") }
+    let kind = if fnc.ret == "float" { 132 } else if fnc.ret == "double" { 164 } else {
+        parse_i64(strip_prefix(fnc.ret, "i") ?? "") ?? 0
+    }
+
+    lis_add_declaration(out, plan, "keel_wasm_aligned_alloc", "ptr(" + word + ", " + word + ")")
+    lis_add_declaration(out, plan, "keel_wasm_run", "void(ptr, ptr)")
+    lis_add_declaration(out, plan, "llvm.memset.p0.i64", "void(ptr, i8, i64, i1)")
+    out.append("define ptr @keel_wasm_slot_alloc() \"wasm-export-name\"=\"keel_wasm_slot_alloc\" {\n")
+    lis_label(out, "entry")
+    lis_line(out, "%slot = call ptr @keel_wasm_aligned_alloc(" + word + " " + fmt_i64(align) +
+        ", " + word + " " + fmt_i64(size) + ")")
+    lis_line(out, "%empty = icmp eq ptr %slot, null")
+    lis_cond(out, "%empty", "done", "zero")
+    lis_label(out, "zero")
+    lis_line(out, "call void @llvm.memset.p0.i64(ptr align " + fmt_i64(align) + " %slot, i8 0, i64 " +
+        fmt_i64(size) + ", i1 false)")
+    lis_branch(out, "done")
+    lis_label(out, "done")
+    lis_line(out, "ret ptr %slot")
+    out.append("}\n\n")
+    lis_wasm_constant(out, "keel_wasm_result_kind", kind)
+    lis_wasm_constant(out, "keel_wasm_result_offset", offset)
+    lis_wasm_constant(out, "keel_wasm_result_size", layout.size)
+    out.append("define void @keel_wasm_start(ptr %slot) \"wasm-export-name\"=\"keel_wasm_start\" {\n" +
+        "entry:\n  call void @keel_wasm_run(ptr " + lis_global(plan.polls.index_get(index)) +
+        ", ptr %slot)\n  ret void\n}\n\n")
+    return Ok(void)
+}
+
+fn lis_name_global(mut out: Buf, plan: LisPlan, original: String, sequence: i64) -> String {
+    let base = "__keel_sl_name_" + fmt_i64(sequence)
+    let mut symbol = base
+    let mut i = 0
+    while plan.symbols.contains(symbol) {
+        i += 1
+        symbol = base + "." + fmt_i64(i)
+    }
+    let _name = plan.symbols.insert(symbol, true)
+    out.append(lis_global(symbol) + " = private unnamed_addr constant [" + fmt_i64(byte_len(original) + 1) +
+        " x i8] c\"" + lis_escaped(original) + "\\00\"\n")
+    return symbol
+}
+
+// Preamble carries the target triple, data layout, types, globals and metadata.
+// Supply function declarations and definitions in functions so analysis sees
+// the whole call graph. Run CoroEarly, CoroSplit, CoroElide, and CoroCleanup
+// on the result before machine code emission even at -O0.
+pub fn lis_lower_module(preamble: String, functions: Vec[LisFunction], options: LisOptions) -> Result[LisOutput, String] {
+    if options.word_bits != 32 && options.word_bits != 64 { return Err("invalid stackless pointer width") }
+    if (options.compact_wasm || options.wasm_entry) && !options.wasm { return Err("Wasm stackless options require a Wasm target") }
+    let plan = lis_init_plan(functions, preamble)
+    defer lis_close_plan(plan)
+    let active = lis_plan_module(plan, options) catch error { return Err(error) }
+    let removed = HashMap[String, bool].new()
+    defer removed.destroy()
+    if plan.ordered.len() != 0 {
+        for i in 0..functions.len() {
+            if plan.effects.required.index_get(i) { let _removed = removed.insert(functions.index_get(i).name, true) }
+        }
+        let reference = lis_removed_reference(preamble, removed)
+        if reference.is_some() { return Err("synchronous reference to suspendable function " + (reference ?? "")) }
+    }
+
+    let mut out = Buf.new()
+    defer out.close()
+    let word = "i" + fmt_i64(options.word_bits)
+    out.append(preamble + "\n")
+    if active {
+        lis_declarations(out, plan, word)
+        if lis_needs_chunk_request(plan) { lis_add_declaration(out, plan, "keel_wasm_request_chunk", "i32(ptr)") }
+    }
+    for i in 0..functions.len() {
+        let fnc = functions.index_get(i)
+        if !removed.contains(fnc.name) {
+            lis_emit_original(out, plan, removed, fnc) catch error { return Err(error) }
+        }
+    }
+    for i in 0..functions.len() {
+        if plan.polls.index_get(i) == "" { continue }
+        lis_emit_poll(out, plan, i, word)
+        if options.wasm_entry && plan.polls.index_get(i) == "keel_sl_fn_main" && plan.clones.index_get(i) != "" {
+            lis_emit_wasm_entry(out, plan, i, word, options.word_bits / 8) catch error { return Err(error) }
+        }
+    }
+
+    let sites = Vec[LisSuspendSite].new()
+    for i in 0..plan.ordered.len() {
+        let index = plan.ordered.index_get(i)
+        let name = if options.compact_wasm { "" } else {
+            lis_name_global(out, plan, functions.index_get(index).name, i)
+        }
+        lis_emit_clone(out, plan, removed, options, index, name, sites) catch error {
+            sites.destroy()
+            return Err(error)
+        }
+    }
+    return Ok(LisOutput { ir: out.finish(), suspend_sites: sites })
+}
+
+pub fn lis_lower_assembly(ll: String, options: LisOptions, result_layout: Option[LisLayout]) -> Result[String, String] {
+    let functions = Vec[LisFunction].new()
+    defer lis_destroy_assembly(functions)
+    let mut preamble = Buf.new()
+    defer preamble.close()
+    let lines = split_vec(ll, "\n")
+    defer lines.destroy()
+    let mut i = 0
+    while i < lines.len() {
+        let line = lines.index_get(i)
+        i += 1
+        let defined = starts_with(line, "define ")
+        if !defined && !starts_with(line, "declare ") {
+            preamble.append(line + "\n")
+            continue
+        }
+        let function = try lis_assembly_function(line, defined, options.wasm_entry, result_layout)
+        if !defined { functions.push(function); continue }
+        let ret = function.ret
+        let blocks = function.blocks
+        while i < lines.len() && lines.index_get(i) != "}" {
+            let label = lines.index_get(i)
+            i += 1
+            if byte_at(label, byte_len(label) - 1) != 58 {
+                let partial = function.name
+                functions.push(function)
+                return Err("expected an LLVM block label in " + partial)
+            }
+            let instructions = Vec[LisInst].new()
+            blocks.push(LisBlock { label: byte_slice(label, 0, byte_len(label) - 1), instructions: instructions })
+            while i < lines.len() && starts_with(lines.index_get(i), "  ") {
+                instructions.push(lis_assembly_instruction(byte_slice(lines.index_get(i), 2, byte_len(lines.index_get(i))),
+                    ret))
+                i += 1
+            }
+        }
+        functions.push(function)
+        i += 1
+    }
+    let lowered = try lis_lower_module(preamble.finish(), functions, options)
+    let ir = lowered.ir
+    let sites = lowered.suspend_sites
+    sites.destroy()
+    return Ok(ir)
+}
