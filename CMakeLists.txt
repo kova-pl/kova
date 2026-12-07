@@ -1076,6 +1076,8 @@ endif()
 
 # Tests
 enable_testing()
+add_test(NAME keelc_rt_abi_parity_checker
+    COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_check_rt_abi_parity.py")
 if(TARGET keel_llvm_bridge)
     add_executable(keelc_llvm_bridge_abi_tests tests/test_llvm_bridge_abi.c)
     set_target_properties(keelc_llvm_bridge_abi_tests PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
