@@ -1,0 +1,688 @@
+package keelc_stage1
+
+import host_codegen_driver
+import host_codegen_backend
+import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
+import direct_wasm32.{direct_wasm32_object}
+import host_codegen_cache
+import llvm_ir_lower.{LIL_LIBC_MODE, LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
+import target_abi.{lil_c_native_data_layout}
+import host_project_build
+import host_obs_cli
+import host_hotpatch_uds
+import host_driver_tools
+import host_test_runner.{
+    TEST_IMAGE_ROOT_ENV, TestBatchDecision, TestBatchPlan, TestBatchStaging,
+    host_test_batch_probe, host_test_batch_plan, host_test_cached_image, host_test_image_path,
+    host_test_ensure_parent, host_test_host_enabled, host_test_record_image, host_test_stage_batch,
+}
+
+import host_platform_services
+
+import host_frontend_cache
+import opt.cacheable_env_key.{cacheable_environment_fingerprint}
+import host_noop_fastpath.{host_noop_build}
+
+import runtime_abi
+import state
+import lexer
+import loader
+import parser
+import patterns
+import annotation_effects
+import templates
+import comptime_vm
+import annotation_recipes
+import derive_json
+import wire_shape
+import inspect_wire
+import annotation_schema
+import aggregates
+import process
+import bmeta
+import value_equality
+import native_cleanup
+import native_evidence
+import stack_storage
+import native_isolate
+import native_select
+import const_generics
+import dyn_traits
+import sema_json
+import analysis_export
+import syntax
+import fmt_layout
+import kir_verify
+import driver_main
+import driver_cli
+import driver_check
+import driver_fmt_lint
+import driver_c_bindgen
+import driver_lsp
+import driver_lsp_semantic
+import driver_stdio
+import build_engine
+import build_fetch
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+import std.mem.{ArenaMgr}
+import std.text.{find_byte_offset, split_vec}
+
+extern "C" fn keel_buf_free(handle: i64)
+
+extern "C" fn keel_llvm_bridge_is_host_target(triple: String) -> i32
+
+extern "C" fn keel_llvm_bridge_worker_entry(request_path: String) -> i32
+
+extern "C" fn keel_rt_set_env(name: String, value: String)
+
+const STAGE1_WASM_SPLIT: Key[i64] = Key[i64] {}
+
+const STAGE1_BUILD_TIMINGS: Key[HostBuildTimings] = Key[HostBuildTimings] {}
+
+const STAGE1_DEPFILE_TARGETS: Key[Vec[String]] = Key[Vec[String]] {}
+
+fn stage1_frontend_overlays(project: i64) -> Vec[HostFrontendOverlay] {
+    let project_overlays = host_project_overlays(project)
+    defer project_overlays.destroy()
+    let overlays = Vec[HostFrontendOverlay].new()
+    for overlay in project_overlays {
+        overlays.push(HostFrontendOverlay { path: overlay.path, text: overlay.text })
+    }
+    return overlays
+}
+
+fn stage1_frontend[T](body: fn() -> T) -> T {
+    return host_frontend_scope(HostFrontendServices {
+        project_root: host_project_root, project_cache_dir: host_project_cache_dir, std_root: host_std_root,
+        overlays: stage1_frontend_overlays, native_source: host_project_native_source,
+        reset_loaded: host_reset_loaded_sources, record_loaded: host_record_loaded_source,
+    }, body)
+}
+
+fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, second: i64) {
+    let param_types: i64 = ivec_new()
+    let _first: i64 = ivec_push(param_types, first)
+    if second >= 0 {
+        let _second: i64 = ivec_push(param_types, second)
+    }
+    let _id: i64 = reg_fn(st, name, ret, param_types, -1, 0)
+}
+
+fn timing_mark(timings: i64, index: i64) {
+    let now: i64 = unsafe { keel_monotonic_now_ns() }
+    let previous: i64 = ivec_get(timings, 0)
+    ivec_set(timings, index, ivec_get(timings, index) + (now - previous) / 1000)
+    ivec_set(timings, 0, now)
+    if let Some(report) = context.get(STAGE1_BUILD_TIMINGS) {
+        host_build_timing_span(report, index, previous - ivec_get(timings, 11), now - previous)
+    }
+}
+
+fn backend_timing_span(timings: i64, start: i64) {
+    let now: i64 = unsafe { keel_monotonic_now_ns() }
+    if let Some(report) = context.get(STAGE1_BUILD_TIMINGS) {
+        host_build_timing_span(report, 6, start - ivec_get(timings, 11), now - start)
+    }
+    ivec_set(timings, 0, now)
+}
+
+fn timings_new() -> i64 {
+    let timings: i64 = ivec_new()
+    let mut i: i64 = 0
+    while i < 16 {
+        let _value: i64 = ivec_push(timings, 0)
+        i += 1
+    }
+    let now: i64 = unsafe { keel_monotonic_now_ns() }
+    ivec_set(timings, 0, now)
+    ivec_set(timings, 11, now)
+    return timings
+}
+
+fn capture_backend_timings(timings: i64, backend: LilBackend) {
+    if timings == 0 { return }
+    ivec_set(timings, 6, ivec_get(timings, 6) + lil_backend_last_timing_us(backend, 0))
+    ivec_set(timings, 7, ivec_get(timings, 7) + lil_backend_last_timing_us(backend, 1))
+    ivec_set(timings, 8, ivec_get(timings, 8) + lil_backend_last_timing_us(backend, 2))
+    ivec_set(timings, 9, ivec_get(timings, 9) + lil_backend_last_timing_us(backend, 3))
+    ivec_set(timings, 12, ivec_get(timings, 12) + lil_backend_last_timing_us(backend, 4))
+    ivec_set(timings, 13, ivec_get(timings, 13) + lil_backend_last_timing_us(backend, 5))
+    ivec_set(timings, 14, ivec_get(timings, 14) + lil_backend_last_timing_us(backend, 6))
+    ivec_set(timings, 15, ivec_get(timings, 15) + lil_backend_last_timing_us(backend, 7))
+}
+
+fn timing_value(timings: i64, index: i64) -> String {
+    return i64_text(ivec_get(timings, index))
+}
+
+fn print_timing_row(name: String, value: String) {
+    unsafe { keel_eprintln("  " + name + "  " + value) }
+}
+
+fn print_timings(timings: i64, json: bool) {
+    let deserialize_us: i64 = ivec_get(timings, 6)
+    let skipped: String = if ivec_get(timings, 15) > 0 && deserialize_us == 0 { "true" } else { "false" }
+    if json {
+        let millis: String = i64_text(deserialize_us / 1000) + "." +
+            str_slice(i64_text(1000 + deserialize_us % 1000), 1, 4)
+        println("{\"project_resolve_us\":" + timing_value(timings, 1) +
+            ",\"load_lex_us\":" + timing_value(timings, 2) +
+            ",\"parse_collect_us\":" + timing_value(timings, 3) +
+            ",\"comptime_us\":" + timing_value(timings, 4) +
+            ",\"sema_emit_kir_us\":" + timing_value(timings, 5) +
+            ",\"kir_deserialize_us\":" + timing_value(timings, 6) +
+            ",\"kir_deserialize_ms\":" + millis +
+            ",\"kir_materialization_skipped\":" + skipped +
+            ",\"kir_materialization_skips\":" + timing_value(timings, 15) +
+            ",\"llvm_lower_us\":" + timing_value(timings, 7) +
+            ",\"llvm_codegen_us\":" + timing_value(timings, 8) +
+            ",\"lld_link_us\":" + timing_value(timings, 9) +
+            ",\"cgu_total\":" + timing_value(timings, 12) +
+            ",\"cgu_hits\":" + timing_value(timings, 13) +
+            ",\"cgu_misses\":" + timing_value(timings, 14) +
+            ",\"frontend_whole_hits\":" + unsafe { host_frontend_stat("whole_hits") } +
+            ",\"frontend_patch_hits\":" + unsafe { host_frontend_stat("patch_hits") } +
+            ",\"frontend_package_hits\":" + unsafe { host_frontend_stat("package_hits") } +
+            ",\"frontend_package_misses\":" + unsafe { host_frontend_stat("package_misses") } +
+            ",\"frontend_invalidations\":" + unsafe { host_frontend_stat("invalidations") } +
+            ",\"total_us\":" + timing_value(timings, 10) + "}")
+        return
+    }
+    unsafe { keel_eprintln("keelc timings (microseconds)") }
+    print_timing_row("project_resolve ", timing_value(timings, 1))
+    print_timing_row("load_lex        ", timing_value(timings, 2))
+    print_timing_row("parse_collect   ", timing_value(timings, 3))
+    print_timing_row("comptime        ", timing_value(timings, 4))
+    print_timing_row("sema_emit_kir   ", timing_value(timings, 5))
+    print_timing_row("kir_deserialize ", timing_value(timings, 6))
+    print_timing_row("kir_materialization_skipped", skipped)
+    print_timing_row("llvm_lower      ", timing_value(timings, 7))
+    print_timing_row("llvm_codegen    ", timing_value(timings, 8))
+    print_timing_row("lld_link        ", timing_value(timings, 9))
+    print_timing_row("cgu_total       ", timing_value(timings, 12))
+    print_timing_row("cgu_hits        ", timing_value(timings, 13))
+    print_timing_row("cgu_misses      ", timing_value(timings, 14))
+    print_timing_row("frontend_hits   ", unsafe { host_frontend_stat("patch_hits") })
+    print_timing_row("frontend_whole  ", unsafe { host_frontend_stat("whole_hits") })
+    print_timing_row("frontend_pkg_hit", unsafe { host_frontend_stat("package_hits") })
+    print_timing_row("frontend_pkg_mis", unsafe { host_frontend_stat("package_misses") })
+    print_timing_row("total           ", timing_value(timings, 10))
+}
+
+fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_result_only: bool) -> String {
+    // Materialization keeps source anchors for verification and diagnostics.
+    write_state_cell(st.emit_kir_locs, 1)
+    if read_state_cell(st.structured_output) != 0 && read_state_cell(st.check_only) == 0 {
+        write_state_cell(st.snapshot_body_buffer, read_state_cell(st.kir_buf))
+    }
+    collect_lazy_imports(st)
+    register_builtin(st, "println", 3, 1, -1)
+    register_builtin(st, "print_str", 3, 1, -1)
+    register_builtin(st, "print_i64", 3, 0, -1)
+    register_builtin(st, "print_bool", 3, 2, -1)
+    register_builtin(st, "print_f64", 3, 4, -1)
+    register_template_types(st)
+    let declarations: i64 = st.declarations
+    let tests: i64 = ivec_new()
+    let mut i: i64 = 0
+    write_state_cell(st.annotation_name_pass, 1)
+    while i < ivec_len(starts) {
+        collect_aggregate_names(st, ivec_get(starts, i))
+        i += 1
+    }
+    if error_count(st) != 0 {
+        return ""
+    }
+    install_trap_types(st, starts)
+    enable_unwind_defers(st)
+    write_state_cell(st.annotation_name_pass, 0)
+    validate_package_annotations(st)
+    install_format_traits(st, starts)
+    i = 0
+    while i < ivec_len(starts) {
+        collect_trait_signatures(st, ivec_get(starts, i), true)
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(starts) {
+        collect_trait_signatures(st, ivec_get(starts, i), false)
+        i += 1
+    }
+    // Trait signatures can mention dyn types before their methods are collected.
+    validate_pending_dyn_types(st)
+    if error_count(st) != 0 {
+        return ""
+    }
+    i = 0
+    while i < ivec_len(starts) {
+        collect_signatures(st, ivec_get(starts, i), tests)
+        i += 1
+    }
+    if error_count(st) != 0 {
+        return ""
+    }
+    check_generic_definitions(st)
+    validate_pending_struct_defaults(st)
+    if error_count(st) != 0 {
+        return ""
+    }
+    if timings != 0 { timing_mark(timings, 3) }
+    fold_comptime_constants(st)
+    if timings != 0 { timing_mark(timings, 4) }
+    validate_schema_fields(st)
+    validate_schema_applications(st)
+    generate_recipes(st)
+    process_trait_impls(st, false)
+    if error_count(st) != 0 {
+        return ""
+    }
+    i = 0
+    while i < ivec_len(declarations) {
+        emit_declaration(st, ivec_get(declarations, i))
+        i += 1
+    }
+
+    // Built-in method lowering requests its helper module while function
+    // bodies are emitted; append those declarations before the tail loop.
+    install_builtin_support(st)
+    emit_test_declarations(st, tests)
+    while i < ivec_len(declarations) {
+        emit_declaration(st, ivec_get(declarations, i))
+        i += 1
+    }
+    if error_count(st) != 0 {
+        return ""
+    }
+    validate_schema_applications(st)
+    validate_trait_bounds(st)
+    validate_trait_conflicts(st)
+    validate_aggregate_layouts(st)
+    if error_count(st) == 0 { validate_modal_aggregate_layouts(st) }
+    if error_count(st) != 0 {
+        return ""
+    }
+    process_trait_impls(st, true)
+    emit_dyn_vtables(st)
+    i = 0
+    while i < svec_len(st.closure_functions) {
+        emit_line(st, svec_get(st.closure_functions, i))
+        i += 1
+    }
+    emit_value_equality_functions(st)
+    emit_context_dispatchers(st)
+    emit_isolate_runtime(st)
+    emit_cleanup_runtime(st)
+    emit_typed_evidence_runtime(st)
+    emit_stack_storage_runtime(st)
+    emit_fixed_array_accessors(st)
+    emit_fixed_array_writers(st)
+    let program: String = buf_as_str(read_state_cell(st.kir_buf))
+    write_state_cell(st.kir_buf, buf_new())
+    if read_state_cell(st.snapshot_body_buffer) != 0 {
+        write_state_cell(st.snapshot_body_buffer, read_state_cell(st.kir_buf))
+    }
+    emit_line(st, "KIR 2")
+    emit_aggregate_declarations(st)
+    if read_state_cell(st.island_header_used) != 0 {
+        emit_line(st, "STRUCT_C $island.header [ mode:i32 owner:u64 manager:i64 ]")
+    }
+    if read_state_cell(st.island_evacuation_used) != 0 && lookup_fn(st, "keel_mem_current") < 0 {
+        emit_line(st, "EXT keel_mem_current ptr_mut:void")
+    }
+    emit_dyn_contracts(st)
+    i = 0
+    while i < svec_len(st.closure_structs) {
+        emit_line(st, svec_get(st.closure_structs, i))
+        i += 1
+    }
+    let keys: i64 = ivec_new()
+    i = 0
+    while i < ivec_len(st.context_key_types) {
+        let ty: i64 = ivec_get(st.context_key_types, i)
+        let id = context_key_id(st, ty).bitcast[u64]()
+        let mut j: i64 = ivec_push(keys, ty)
+        while j > 0 && id < (context_key_id(st, ivec_get(keys, j - 1)).bitcast[u64]()) {
+            ivec_set(keys, j, ivec_get(keys, j - 1))
+            j -= 1
+        }
+        ivec_set(keys, j, ty)
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(keys) {
+        let ty: i64 = ivec_get(keys, i)
+        let id = context_key_id(st, ty)
+        let mut operand = unsigned_text(id.bitcast[u64]())
+        let mut j = 0
+        while j < st.context_slots.len() {
+            let slot = st.context_slots.index_get(j)
+            if slot.id == id {
+                operand = "$ctx." + operand
+                emit_line(st, "CTX_SLOT " + operand + " " + bmeta_quote(slot.fingerprint) +
+                    " " + bmeta_quote(slot.canonical))
+                break
+            }
+            j += 1
+        }
+        emit_line(st, "CTX_KEY " + operand + " " + ty_to_kir(st, type_component(st, ty, 0)))
+        i += 1
+    }
+    // Header helpers can precede the first user function. Give synthetic
+    // instructions an entry-source anchor before they inherit later locations.
+    emit_kir_location(st, 0)
+    emit_pattern_runtime(st)
+    emit_select_runtime(st)
+    // The program's finalized forms were already recorded before the header.
+    buf_push_str(read_state_cell(st.kir_buf), program)
+    if error_count(st) != 0 { return "" }
+    write_state_cell(st.snapshot_body_complete, 1)
+    if timings != 0 { timing_mark(timings, 5) }
+    let kir = buf_as_str(read_state_cell(st.kir_buf))
+    return if check_result_only { kir } else { kir_deduplicate_locations(kir) }
+}
+
+// ── CLI Driver ────────────────────────────────────────────────────────────────
+
+struct CliOptions {
+    input: String,
+    output: String,
+    depfile_path: String,
+    kir_path: String,
+    analysis_path: String,
+    analysis_filter: String,
+    object_path: String,
+    header_path: String,
+    global_cache_dir: String,
+    graph: String,
+    target: String,
+    backend: String,
+    wasm_bridge_full: bool,
+    wasm_chunks: String,
+    wasm_debug: bool,
+    wasm_trace: bool,
+    wasm_split_plan: String,
+    apply_plan: bool,
+    dry_run: bool,
+    obs_anchors: String,
+    verify_perf_lock: bool,
+    probe: String,
+    wasm_static_manifest: String,
+    wasm_base_url: String,
+    definitions: i64,
+    workspace: HpbWorkspaceScope,
+    libraries: i64,
+    opt_level: i64,
+    coro_mode: String,
+    release_symbols: String,
+    sanitize_mem: bool,
+    sanitize_quarantine: bool,
+    test_sim: bool,
+    test_seed: String,
+    test_shrink: bool,
+    track_alloc: String,
+    args_start: i64,
+    emit_obj: bool,
+    export_only: bool = false,
+    emit_bmeta: bool,
+    emit_llvm: bool,
+    emit_sema_json: bool,
+    json_diagnostics: bool,
+    timings: bool,
+    timings_json: bool,
+    timings_chrome: String,
+    verify_llvm: bool,
+    syntax_only: bool,
+    dump_ast: bool,
+    dump_ir: bool,
+    self_link: bool,
+    hotpatch: bool,
+    hotpatch_socket: String,
+    system_libs: bool,
+    shared: bool,
+    eject: bool,
+    help: bool,
+}
+
+fn flag(enabled: bool) -> i64 {
+    if enabled { return 1 }
+    return 0
+}
+
+fn default_cli_options(argc: i64) -> CliOptions {
+    return CliOptions {
+        input: "", output: "", depfile_path: "", kir_path: "", object_path: "", header_path: "",
+        analysis_path: "", analysis_filter: "",
+        global_cache_dir: "",
+        graph: "", target: "", backend: "llvm", wasm_bridge_full: false, wasm_chunks: "single", wasm_debug: false, wasm_trace: false, wasm_static_manifest: "", wasm_base_url: "", definitions: buf_new(), libraries: buf_new(),
+        wasm_split_plan: "", apply_plan: false, dry_run: false, workspace: HpbWorkspaceScope {},
+        obs_anchors: "", verify_perf_lock: false, probe: "",
+        opt_level: -1, coro_mode: "", release_symbols: "", sanitize_mem: false, sanitize_quarantine: false,
+        test_sim: false, test_seed: "", test_shrink: false, track_alloc: "",
+        args_start: argc, emit_obj: false, emit_bmeta: false, emit_llvm: false,
+        emit_sema_json: false, json_diagnostics: false, timings: false, timings_json: false,
+        timings_chrome: "", verify_llvm: false,
+        syntax_only: false, dump_ast: false,
+        dump_ir: false, self_link: false, hotpatch: false, hotpatch_socket: "", system_libs: false, shared: false, eject: false,
+        help: false,
+    }
+}
+
+fn frontend_cache_eligible(command: String, opts: CliOptions) -> bool {
+    return str_eq(command, "build") && frontend_cache_outputs_eligible(opts)
+}
+
+fn frontend_cache_outputs_eligible(opts: CliOptions) -> bool {
+    return str_eq(opts.wasm_chunks, "single") && !opts.wasm_trace && !opts.syntax_only && !opts.dump_ast &&
+        !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") &&
+        !opts.emit_sema_json && !opts.emit_bmeta && !opts.dump_ir && !opts.emit_llvm &&
+        str_eq(opts.analysis_path, "") &&
+        str_eq(opts.graph, "") && str_eq(opts.header_path, "")
+}
+
+fn wasm_target(target: String) -> bool {
+    return str_eq(target, "wasm32-unknown-unknown") || str_eq(target, "wasm64-unknown-unknown") ||
+        str_eq(target, "wasm32-wasip2") || str_eq(target, "wasm32-unknown-wasip2")
+}
+
+fn stage1_native_ir_check(command: String, opts: CliOptions) -> bool {
+    return command == "check" && opts.emit_llvm && opts.opt_level == 0 && lil_c_native_data_layout(opts.target) != ""
+}
+
+fn frontend_cache_options_key(command: String, opts: CliOptions, project: i64, input: String) -> String {
+    let root: String = unsafe { host_project_root(project) }
+    let entry: String = canonical_file(input)
+    let mut relative_entry: String = entry
+    if !str_eq(root, "") && !str_eq(entry, "") {
+        relative_entry = path_relative(root, entry)
+    }
+    return cacheable_environment_fingerprint("frontend-options", [
+        command, opts.target, buf_as_str(opts.definitions), i64_text(flag(opts.system_libs)),
+        i64_text(opts.opt_level), i64_text(flag(opts.shared)), opts.coro_mode,
+        unsafe { keel_env_get("KEEL_KIR_LOCS") }, unsafe { keel_env_get("KEEL_PREVIEWS") },
+        relative_entry,
+    ])
+}
+
+// Chunk IDs track public package contracts. Chunk object keys still include
+// the package sources so a private edit recompiles just its own chunk.
+
+fn wasm_package_contracts(st: CompilerState) -> String {
+    let seen = sym_index_new()
+    let out = buf_new()
+    let mut i = 0
+    while i < svec_len(st.module_packages) {
+        let name = svec_get(st.module_packages, i)
+        if !str_eq(name, "") && !str_starts_with(name, "std.") && sym_index_find(seen, name) < 0 {
+            sym_index_insert(seen, name, i)
+            let metadata = canonical_bmeta_with(st, i, 0, false)
+            let prefix = str_len("{\"version\":1,\"fingerprint\":\"")
+            let hash = str_slice(metadata, prefix, prefix + 64)
+            buf_push_str(out, "; @wasm-package " + name + " " + hash + "\n")
+        }
+        i += 1
+    }
+    return buf_as_str(out)
+}
+
+fn stage1_c_type(st: CompilerState, ty: i64) -> String {
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_ARRAY {
+        return "[" + i64_text(type_component(st, ty, 1)) + "]" + stage1_c_type(st, type_component(st, ty, 0))
+    }
+    if kind == AGG_RAW_POINTER {
+        let element = type_component(st, ty, 0)
+        let prefix = if raw_pointer_mutable(st, ty) { "*mut " } else { "*" }
+        return prefix + (if c_layout_type(st, element, true, false, 0) { stage1_c_type(st, element) } else { "void" })
+    }
+    return type_name(st, ty)
+}
+
+fn stage1_c_alignment(st: CompilerState, subject: i64) -> i64 {
+    let entry = annotation_named(st, subject, "align")
+    if entry == 0 { return 0 }
+    return annotation_small_integer(st, ivec_get(entry, 1))
+}
+
+fn stage1_emit_c_header(st: CompilerState, kir: String, output: String) -> Result[void, String] {
+    let records = Vec[CHeaderRecord].new()
+    let exports = Vec[CHeaderExport].new()
+    defer {
+        for record in records { record.fields.destroy() }
+        for export in exports { export.params.destroy() }
+        records.destroy()
+        exports.destroy()
+    }
+    let layout_types = ivec_new()
+    let seen = sym_index_new()
+    let record_types = ivec_new()
+    let mut ty = first_aggregate_type()
+    while ty < first_aggregate_type() + ivec_len(st.aggregates) {
+        if aggregate_kind(st, ty) == AGG_C_STRUCT {
+            let name = aggregate_name(st, ty)
+            let prefix = "\nSTRUCT_C " + name
+            if find_byte_offset(kir, prefix + " ", 0).is_some() || find_byte_offset(kir, prefix + "\n", 0).is_some() {
+                let _added = ivec_push(record_types, ty)
+                collect_layout_types(st, seen, layout_types, ty)
+            }
+        }
+        ty += 1
+    }
+    let layout = target_layout_open(st, layout_types)
+    for index in 0..ivec_len(record_types) {
+        let ty = ivec_get(record_types, index)
+        let entry = aggregate_entry(st, ty)
+        let field_entries = ivec_get(entry, 12)
+        let types = member_types(st, ty)
+        let names = member_names(st, ty)
+        let fields = Vec[CHeaderField].new()
+        for i in 0..ivec_len(types) {
+            let field_type = ivec_get(types, i)
+            let subject = ivec_get(ivec_get(field_entries, i), 0)
+            let mut alignment = stage1_c_alignment(st, subject)
+            if i == 0 {
+                let record_alignment = stage1_c_alignment(st, ivec_get(entry, 0) - 1)
+                if record_alignment > alignment { alignment = record_alignment }
+            }
+            if alignment > 1 {
+                let metrics = target_layout_get(st, layout, field_type)
+                if ivec_len(metrics) > 1 && alignment < ivec_get(metrics, 1) { alignment = 0 }
+            }
+            fields.push(CHeaderField {
+                name: svec_get(names, i), type_name: stage1_c_type(st, field_type), alignment: alignment,
+            })
+        }
+        records.push(CHeaderRecord { name: aggregate_name(st, ty), fields: fields, repr_c: true })
+    }
+    for i in 0..ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, i)
+        let id = ivec_get(declaration, 0)
+        let annotation = function_annotation(st, id, "export")
+        if annotation == 0 { continue }
+        let symbol = export_symbol(st, annotation, svec_get(st.fn_names, id))
+        if !pattern_keys_have(st.export_symbols, symbol) { continue }
+        let names = ivec_get(ivec_get(declaration, 1), 1)
+        let types = fn_param_types(st, id)
+        let params = Vec[CHeaderField].new()
+        for j in 0..ivec_len(types) {
+            params.push(CHeaderField {
+                name: token_text(st, ivec_get(names, j)), type_name: stage1_c_type(st, ivec_get(types, j)),
+            })
+        }
+        exports.push(CHeaderExport { symbol: symbol, result: stage1_c_type(st, fn_ret(st, id)), params: params })
+    }
+    let header = try hdd_emit_c_header(records, exports)
+    return driver_tool_write(output, header)
+}
+
+fn stage1_large_value_lints(st: CompilerState, path: String) -> String {
+    let parameters = ivec_new()
+    let types = ivec_new()
+    let seen = sym_index_new()
+    for i in 0..ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, i)
+        let id = ivec_get(declaration, 0)
+        let name = ivec_get(st.fn_positions, id)
+        if name < 0 || driver_graph_path(path_dirname(path), svec_get(st.tok_files, name)) != path { continue }
+        let signature = ivec_get(declaration, 1)
+        if ivec_get(signature, 7) < 0 { continue }
+        let positions = ivec_get(signature, 1)
+        let param_types = fn_param_types(st, id)
+        for index in 0..ivec_len(positions) {
+            let ty = ivec_get(param_types, index)
+            if !is_struct_type(st, ty) || parameter_use(ivec_get(signature, 11), index) == 2 { continue }
+            let _position = ivec_push(parameters, ivec_get(positions, index))
+            let _type = ivec_push(parameters, ty)
+            collect_layout_types(st, seen, types, ty)
+        }
+    }
+    if ivec_len(parameters) == 0 { return "[]" }
+    let layout = target_layout_open(st, types)
+    if layout.declarations == "" { return "[]" }
+    let lints = svec_new()
+    let mut index = 0
+    while index < ivec_len(parameters) {
+        let pos = ivec_get(parameters, index)
+        let ty = ivec_get(parameters, index + 1)
+        index += 2
+        let metrics = target_layout_get(st, layout, ty)
+        if ivec_len(metrics) == 0 || ivec_get(metrics, 0) < 64 { continue }
+        let bytes = ivec_get(metrics, 0)
+        let spelling = type_name(st, ty)
+        let message = "parameter `" + token_text(st, pos) + ": " + spelling + "` copies " + i64_text(bytes) +
+            " bytes by value; take `ref " + spelling + "`, `mut " + spelling + "`, or `move " + spelling + "`"
+        lint_push(st, lints, "W_LARGE_VALUE_COPY", "W1207", message, svec_get(st.tok_files, pos),
+            token_line(st, pos), ivec_get(st.tok_cols, pos), str_len(token_text(st, pos)), "", 0, 0, "")
+    }
+    return "[" + bmeta_join(lints, ",") + "]"
+}
+
+fn stage1_lint_snapshot(st: CompilerState, path: String) -> String {
+    let snapshot = semantic_snapshot(st, false)
+    return str_slice(snapshot, 0, str_len(snapshot) - 1) + ",\"large_value_lints\":" + stage1_large_value_lints(st, path) + "}"
+}
+
+fn stage1_analyze_snapshot(entry_path: String, overlay_handle: i64, include_lints: i64) -> String {
+    return stage1_analyze_project_snapshot(entry_path, 0, overlay_handle, include_lints)
+}
+
+fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_handle: i64, include_lints: i64) -> String {
+    let want_lints = include_lints % 2 != 0
+    let is_check_only = (include_lints / 2) % 2 != 0
+    let st: CompilerState = st_new(false)
+    write_state_cell(st.check_only, flag(is_check_only))
+    write_state_cell(st.structured_output, flag(!is_check_only || want_lints))
+    write_state_cell(st.json_diagnostics, 1)
+    write_state_cell(st.overlay_handle, overlay_handle)
+    write_state_cell(st.snapshot_schema, 2)
+    write_state_cell(st.emit_lints, flag(want_lints))
+    let starts: i64 = ivec_new()
+    if load_program(st, entry_path, starts, project) {
+        if error_count(st) == 0 {
+            let _kir: String = compile_program_to_kir(st, starts, 0, false)
+        }
+    }
+    if is_check_only { return semantic_check_snapshot(st, want_lints) }
+    if include_lints == 5 { return stage1_lint_snapshot(st, entry_path) }
+    return semantic_snapshot(st, false)
+}
