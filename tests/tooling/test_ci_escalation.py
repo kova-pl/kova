@@ -207,7 +207,11 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertIn("fallocate -l 16G /swapfile || sudo dd", swap)
                 self.assertIn("swapon /swapfile", swap)
                 self.assertEqual(steps[compile_index]["env"]["KEEL_CGU_JOBS"], "1")
-                self.assertEqual(steps[diagnostics_index]["if"], "failure()")
+                diagnostics = steps[diagnostics_index]
+                self.assertEqual(diagnostics["if"], "failure()")
+                commands = diagnostics["run"].splitlines()
+                self.assertIn("swapon --show || true", commands)
+                self.assertIn("cat /sys/fs/cgroup/memory.events 2>/dev/null || true", commands)
 
     def test_linux_summary_has_all_dependencies_and_checks_for_skip(self):
         gate = self.jobs["linux-x64"]

@@ -83,6 +83,8 @@ class NightlyLinuxOOMGuardTests(unittest.TestCase):
                 commands = report["run"].splitlines()
                 self.assertIn("free -h", commands)
                 self.assertIn("df -h /", commands)
+                self.assertIn("swapon --show || true", commands)
+                self.assertIn("cat /sys/fs/cgroup/memory.events 2>/dev/null || true", commands)
                 self.assertIn(
                     "sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 30 || true",
                     commands,
