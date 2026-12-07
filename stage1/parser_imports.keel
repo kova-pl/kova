@@ -1,0 +1,178 @@
+package keelc_stage1
+
+import runtime_abi
+import state
+import aggregates
+import generics
+
+import parser_migration
+
+// Import collection and lazy import resolution.
+fn collect_lazy_imports(st: CompilerState) {
+    let mut index = 0
+    while index < ivec_len(st.lazy_import_positions) {
+        let start = ivec_get(st.lazy_import_positions, index)
+        index += 1
+        let module = token_package(st, start)
+        if module < 0 || !str_eq(svec_get(st.tok_files, start),
+            svec_get(st.tok_files, ivec_get(st.module_starts, module))) { continue }
+        let mut at = start + 1
+        let mut leaf = token_text(st, at)
+        let mut path = leaf
+        at += 1
+        while ivec_get(st.tok_kinds, at) == 46 && ivec_get(st.tok_kinds, at + 1) == 1 {
+            leaf = token_text(st, at + 1)
+            path = path + "." + leaf
+            at += 2
+        }
+        if ivec_get(st.tok_kinds, at) == 46 && ivec_get(st.tok_kinds, at + 1) == 123 {
+            at += 2
+            while ivec_get(st.tok_kinds, at) == 1 {
+                let item = token_text(st, at)
+                let mut binding = item
+                at += 1
+                if str_eq(token_text(st, at), "as") {
+                    binding = token_text(st, at + 1)
+                    at += 2
+                }
+                st.lazy_imports.push(LazyImport { module: module, path: path, binding: binding, item: item })
+                if ivec_get(st.tok_kinds, at) != 44 { break }
+                at += 1
+            }
+        } else {
+            if str_eq(token_text(st, at), "as") { leaf = token_text(st, at + 1) }
+            st.lazy_imports.push(LazyImport { module: module, path: path, binding: leaf, item: "" })
+        }
+    }
+}
+
+fn lazy_import_call_name(path: String, item: String) -> String {
+    if str_eq(path, "std.io") && str_eq(item, "eprintln") {
+        return "$export.std.io.eprintln"
+    }
+    return item
+}
+
+// Index each module's import tokens once. Check shadowing against current
+// declarations and bindings, which can change during semantic analysis.
+fn explicit_import_binding(st: CompilerState, module: i64, root: String) -> String {
+    if module < 0 { return "" }
+    let mut index = ivec_get(st.explicit_import_indexes, module)
+    if index == 0 { index = index_explicit_imports(st, module) }
+    if index < 0 { return "" }
+    let imported = sym_index_find(index, root)
+    if imported < 0 { return "" }
+    if lookup_var(st, root) >= 0 { return "" }
+    let local = lookup_fn(st, root)
+    if local >= 0 && same_package(st, module, token_package(st, ivec_get(st.fn_positions, local))) {
+        return ""
+    }
+    let template = lookup_function_template(st, root)
+    if template != 0 && same_package(st, module, token_package(st, ivec_get(template, 0))) {
+        return ""
+    }
+    let aggregate = lookup_aggregate(st, root)
+    if aggregate >= 0 && same_package(st, module,
+        token_package(st, ivec_get(aggregate_entry(st, aggregate), 0))) { return "" }
+    let alias = lookup_type_alias(st, root)
+    if alias != 0 && same_package(st, module, token_package(st, ivec_get(alias, 0))) { return "" }
+    return svec_get(st.explicit_import_names, imported)
+}
+
+fn index_explicit_imports(st: CompilerState, module: i64) -> i64 {
+    let index = sym_index_new()
+    let mut end = ivec_len(st.tok_kinds)
+    if module + 1 < ivec_len(st.module_starts) {
+        end = ivec_get(st.module_starts, module + 1)
+    }
+    let mut at = ivec_get(st.module_starts, module)
+    let mut depth = 0
+    while at < end {
+        let kind = ivec_get(st.tok_kinds, at)
+        if kind == TOK_LBRACE {
+            depth += 1
+        } else if kind == TOK_RBRACE {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && kind == TOK_IDENT && str_eq(token_text(st, at), "import") {
+            index_import_items(st, index, at + 1, end)
+        }
+        at += 1
+    }
+    // Zero is unindexed, -1 is a module without explicit item bindings.
+    let cached = if ivec_get(index, 1) == 0 { -1 } else { index }
+    let indexes = st.explicit_import_indexes
+    let mut count = ivec_len(indexes)
+    while count <= module {
+        let _slot = ivec_push(indexes, 0)
+        count += 1
+    }
+    ivec_set(indexes, module, cached)
+    return cached
+}
+
+fn index_import_items(st: CompilerState, index: i64, at: i64, end: i64) {
+    if at >= end || ivec_get(st.tok_kinds, at) != TOK_IDENT { return }
+    let mut at = at
+    let mut path = token_text(st, at)
+    at += 1
+    while at + 1 < end && ivec_get(st.tok_kinds, at) == TOK_DOT &&
+        ivec_get(st.tok_kinds, at + 1) == TOK_IDENT {
+        path = path + "." + token_text(st, at + 1)
+        at += 2
+    }
+    if at + 1 >= end || ivec_get(st.tok_kinds, at) != TOK_DOT ||
+        ivec_get(st.tok_kinds, at + 1) != TOK_LBRACE {
+        return
+    }
+    at += 2
+    while at < end && ivec_get(st.tok_kinds, at) == TOK_IDENT {
+        let item = token_text(st, at)
+        at += 1
+        let mut binding = item
+        if at < end && str_eq(token_text(st, at), "as") {
+            if at + 1 >= end { return }
+            binding = token_text(st, at + 1)
+            at += 2
+        }
+        let imported = svec_push(st.explicit_import_names, lazy_import_call_name(path, item))
+        sym_index_insert(index, binding, imported)
+        if at >= end || ivec_get(st.tok_kinds, at) != TOK_COMMA { break }
+        at += 1
+    }
+}
+
+fn is_lazy_import_call(st: CompilerState, pos: i64, declaration: i64, name: String, receiver: i64) -> bool {
+    if st.lazy_imports.len() == 0 || declaration < 0 { return false }
+    let module = token_package(st, pos)
+    let owner = package_name(st, declaration)
+    if str_eq(owner, package_name(st, pos)) { return false }
+    let mut type_name = ""
+    let kind = aggregate_kind(st, receiver)
+    if kind >= AGG_STRUCT && kind <= AGG_ENUM &&
+        str_eq(package_name(st, ivec_get(aggregate_entry(st, receiver), 0)), owner) {
+        type_name = aggregate_base_name(st, receiver)
+    }
+    let mut i = 0
+    while i < st.lazy_imports.len() {
+        let record = st.lazy_imports.index_get(i)
+        if record.module == module && str_eq(record.path, owner) &&
+            (str_eq(record.item, "") || str_eq(record.item, name) || str_eq(record.item, type_name)) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn extern_abi(st: CompilerState) -> i64 {
+    let pos: i64 = cur_pos(st)
+    let abi: String = peek_text(st)
+    if consume_kind(st, 3) {
+        if str_eq(abi, "C") || str_eq(abi, "c") { return 1 }
+        if str_eq(abi, "keel") && metadata_declaration(st, pos) {
+            return 0
+        }
+    }
+    report_error_at(st, pos, "E0101", "expected the quoted C ABI after `extern`")
+    return -1
+}

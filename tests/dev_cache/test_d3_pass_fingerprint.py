@@ -29,7 +29,16 @@ def make_env() -> dict[str, str]:
 def scan_real_stage1_pass_digests(stage1_dir: Path, overrides: dict[str, bytes] | None = None) -> dict[str, str]:
     """Classify real `stage1/*.keel` sources into the 5 orthogonal PassDigest domains."""
     domains = {
-        "h_parse": ["lexer.keel", "parser.keel", "scalar_literals.keel"],
+        "h_parse": [
+            "lexer.keel",
+            "parser.keel",
+            "parser_migration.keel",
+            "parser_modal_context.keel",
+            "parser_imports.keel",
+            "parser_meta_ct.keel",
+            "parser_types_sigs.keel",
+            "scalar_literals.keel",
+        ],
         "h_sema": ["hir.keel", "hir_frontend.keel", "hir_modal.keel", "move_flow.keel", "generics.keel", "patterns.keel"],
         "h_comptime_mir": [
             "comptime_vm.keel",
