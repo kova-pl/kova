@@ -621,7 +621,7 @@ def _cas_category(relative: PurePosixPath) -> str:
         return "index_journal"
     if top == "cas" and (relative.name.endswith(".dwo") or relative.name.endswith(".digests")):
         return "prefetch_unpack"
-    if top in {"ac", "early", "link-actions-v2"} or parts[:2] in {
+    if top in {"ac", "early", "link-actions-v2", "macho-hotpatch-v1"} or parts[:2] in {
         ("frontend-v1", "entries"), ("frontend-v1", "kir"), ("frontend-v1", "bmeta"),
     }:
         return "index_journal"
@@ -659,11 +659,7 @@ def _cas_is_lock(relative: PurePosixPath) -> bool:
 
 def _cas_action_key(relative: PurePosixPath) -> str | None:
     parts = relative.parts
-    if len(parts) == 3 and parts[0] == "ac":
-        key = parts[2]
-        if SHA256_RE.fullmatch(key):
-            return key
-    if len(parts) == 3 and parts[0] == "link-actions-v2":
+    if len(parts) == 3 and parts[0] in {"ac", "link-actions-v2", "macho-hotpatch-v1"}:
         key = parts[2]
         if SHA256_RE.fullmatch(key):
             return key
@@ -746,6 +742,13 @@ def _read_action_references(path: Path, action_key: str | None = None) -> set[st
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return set()
+    if path.parent.parent.name == "macho-hotpatch-v1":
+        try:
+            record = json.loads(text)
+        except ValueError:
+            return set()
+        digest = record.get("object") if isinstance(record, dict) else None
+        return {digest} if isinstance(digest, str) and SHA256_RE.fullmatch(digest) else set()
     if action_key is not None and path.name.startswith("kir-") and path.name.endswith(".cgu"):
         lines = text.splitlines()
         if len(lines) < 2 or len(lines[0]) != 64:

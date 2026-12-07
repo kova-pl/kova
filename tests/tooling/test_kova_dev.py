@@ -1099,6 +1099,32 @@ class CacheGcTests(Fixture):
         self.assertFalse(binary.exists(), "linked binary leaves with its link action")
 
     @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
+    def test_hotpatch_baseline_and_object_follow_the_output_lease(self):
+        cas = self.cache / "cas"
+        digest = "1" * 64
+        blob = cas / "cas" / digest[:2] / digest
+        blob.parent.mkdir(parents=True, exist_ok=True)
+        blob.write_bytes(b"o" * (1024 * 1024))
+        key = "2" * 64
+        baseline = cas / "macho-hotpatch-v1" / key[:2] / key
+        baseline.parent.mkdir(parents=True, exist_ok=True)
+        baseline.write_text(json.dumps({"object": digest}), encoding="utf-8")
+        handle = self.hold_lock(cas / "locks" / key[:2] / f"{key}.lock")
+        try:
+            result = self.cli("cache-gc", "--max-mib", "1", "--json")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["status"], "budget_exceeded_pinned")
+            self.assertTrue(baseline.exists())
+            self.assertTrue(blob.exists())
+        finally:
+            self.release_lock(handle)
+        result = self.cli("cache-gc", "--max-mib", "1", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["status"], "ok")
+        self.assertFalse(baseline.exists())
+        self.assertFalse(blob.exists())
+
+    @unittest.skipIf(fcntl is None, "requires POSIX advisory locks")
     def test_cache_gc_preserves_active_lease_even_below_budget(self):
         entries = self.seed_cas()
         held = next(iter(entries.values()))

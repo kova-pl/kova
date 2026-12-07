@@ -176,7 +176,7 @@ leaders leave an unlocked `.lock` plus `.tmp` artifacts; a later sweep removes
 them once the lock age is older than one second.
 
 Eviction units are action roots, not individual files. Reclaiming an old
-`ac/`, `frontend-v1/entries/`, or `cas/kir-*.cgu` root removes every payload
+`ac/`, `frontend-v1/entries/`, `cas/kir-*.cgu`, or `macho-hotpatch-v1/` root removes every payload
 referenced only by that root, while shared blobs stay until their last root is
 gone. Retained action records therefore never point at a missing blob.
 
