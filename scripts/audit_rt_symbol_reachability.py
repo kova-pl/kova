@@ -42,6 +42,7 @@ IR_DEFINITION = re.compile(
     rf'|@(?:"({IDENT})"|({IDENT})(?![\w.$-]))[ \t]*=(?![ \t]*extern(?:al|_weak)\b))',
     re.M,
 )
+BITCODE_RUNTIME_PREFIX = re.compile(rb"keel_|kova_|kovar_")
 MAP_NAME = re.compile(r"[A-Za-z_.$][\w.$]*", re.ASCII)
 MACH_OBJECT = re.compile(r"^\s*\[\s*(\d+)\]\s+(.+)$")
 MACH_SYMBOL = re.compile(r"^\s*(0x[\da-f]+)\s+0x[\da-f]+\s+\[\s*(\d+)\]\s+(\S+)\s*$", re.I)
@@ -292,11 +293,15 @@ def fallback_seed(path, raw, candidates):
     groups = defaultdict(list)
     for name in candidates:
         encoded = name.encode()
-        groups[encoded[:4]].append(encoded)
+        if len(encoded) >= 10 and BITCODE_RUNTIME_PREFIX.match(encoded):
+            groups[encoded[:10]].append((encoded, name))
+        elif encoded in raw:
+            found.add(name)
     if groups:
-        prefixes = b"|".join(re.escape(prefix) for prefix in sorted(groups))
-        for match in re.finditer(rb"(?=(" + prefixes + rb"))", raw):
-            found.update(name.decode() for name in groups[match[1]] if raw.startswith(name, match.start()))
+        for match in BITCODE_RUNTIME_PREFIX.finditer(raw):
+            offset = match.start()
+            found.update(name for encoded, name in groups.get(raw[offset:offset + 10], ())
+                         if raw.startswith(encoded, offset))
     return found, "conservative_kir_and_bitcode_strings" if companion.is_file() else "conservative_bitcode_strings", path
 
 

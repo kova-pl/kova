@@ -115,14 +115,16 @@ class ReachabilityTests(AuditFixture):
             void keel_sched_import(void) {}
             void keel_sched_lowered(void) {}
             void keel_sched_unseen(void) {}
+            int cos;
+            int cosh;
         """)
-        self.write("bootstrap/seed.bc", b"BC\xc0\xdeother_namekeel_sched_loweredmore_names")
+        self.write("bootstrap/seed.bc", b"BC\xc0\xdeother_namekeel_sched_loweredmore_namescosh")
         self.write("bootstrap/seed.kir", "KIR 2\nEXT keel_sched_import void\n")
         with patch.object(audit, "nm_commands", return_value=[]):
             status, report = self.run_json()
         self.assertEqual(status, 0)
         self.assertEqual(report["seed_evidence"][0]["method"], "conservative_kir_and_bitcode_strings")
-        self.assertEqual(report["totals"], dict(zip(audit.BUCKETS, (2, 0, 0, 1))))
+        self.assertEqual(report["totals"], dict(zip(audit.BUCKETS, (4, 0, 0, 1))))
 
     def test_text_ir_ignores_seed_definitions_and_comments(self):
         self.write("src/runtime/rt_sched.c", """
