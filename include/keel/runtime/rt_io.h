@@ -92,30 +92,6 @@ bool keel_io_sim_post_cqe(keel_io_loop_t* loop, uint64_t id, keel_io_result_t re
 
 // Partial-transfer progress error (std.io.TransferErr)
 // Async IoEngine backed by Linux epoll / macOS kqueue / Windows watcher with shielded cleanup
-#if defined(_WIN32)
-typedef struct {
-    int fd;
-    void* tag;
-} keel_io_watch_entry_t;
-#endif
-
-typedef struct {
-    int epoll_fd;
-    uint64_t submitted_ops;
-    uint64_t shielded_closes;
-#if defined(_WIN32)
-    keel_io_watch_entry_t watches[32];
-    int watch_count;
-#endif
-} keel_io_engine_t;
-
-bool keel_io_engine_init(keel_io_engine_t* eng);
-void keel_io_engine_destroy(keel_io_engine_t* eng);
-bool keel_io_engine_watch_read(keel_io_engine_t* eng, int fd, void* tag);
-int keel_io_engine_poll(keel_io_engine_t* eng, void** ready_tags, int max_events, int timeout_ms);
-// Shielded close: succeeds even when caller's CancelState is already canceled
-keel_io_err_t keel_io_engine_close_shielded(keel_io_engine_t* eng, int* fd_slot);
-
 typedef struct keel_reactor keel_reactor_t;
 enum { KEEL_REACTOR_READ = 1, KEEL_REACTOR_WRITE = 2 };
 

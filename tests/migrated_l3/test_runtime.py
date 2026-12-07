@@ -747,38 +747,6 @@ static void test_rt_task_scope_cancel_and_supervisor(void) {
     keel_chunk_pool_release_64k(&pool, ch, false);
     keel_chunk_pool_destroy(&pool);
 }
-static void test_rt_io_engine(void) {
-    keel_io_engine_t eng;
-    CHECK(keel_io_engine_init(&eng));
-    int fds[2] = {-1, -1};
-#if defined(_WIN32)
-    CHECK(_pipe(fds, 256, _O_BINARY) == 0);
-#else
-    CHECK(pipe(fds) == 0);
-#endif
-    int tag_val = 42;
-    CHECK(keel_io_engine_watch_read(&eng, fds[0], &tag_val));
-    const char msg[] = "ping";
-#if defined(_WIN32)
-    CHECK(_write(fds[1], msg, 4) == 4);
-#else
-    CHECK(write(fds[1], msg, 4) == 4);
-#endif
-    void* ready[4] = {0};
-    CHECK(keel_io_engine_poll(&eng, ready, 4, 100) == 1 && ready[0] == &tag_val);
-#if defined(_WIN32)
-    CHECK(keel_io_engine_watch_read(&eng, fds[0], &tag_val));
-    CHECK(keel_io_engine_watch_read(&eng, fds[1], NULL));
-#endif
-    CHECK(keel_io_engine_close_shielded(&eng, &fds[0]) == KEEL_IO_OK && fds[0] == -1);
-#if defined(_WIN32)
-    CHECK(eng.watch_count == 1 && eng.watches[0].fd == fds[1]);
-#endif
-    CHECK(keel_io_engine_close_shielded(&eng, &fds[0]) == KEEL_IO_OK);
-    keel_io_engine_close_shielded(&eng, &fds[1]);
-    keel_io_engine_destroy(&eng);
-}
-
 static void test_rt_std_fs_path_mem_embed_sim_mount(void) {
     CHECK(keel_path_validate((keel_path_view_t){"../etc/passwd", 13}) == KEEL_IO_PERMISSION_DENIED);
     CHECK(keel_path_validate((keel_path_view_t){"/etc/passwd", 11}) == KEEL_IO_PERMISSION_DENIED);
@@ -1023,7 +991,6 @@ int64_t keel_test_runtime_cases(void) {
     test_rt_chunk_pool();
     test_rt_std_sync_primitives();
     test_rt_task_scope_cancel_and_supervisor();
-    test_rt_io_engine();
     test_rt_std_fs_path_mem_embed_sim_mount();
     test_rt_multithreaded_atomic_and_mutex();
     test_stage1_cli_helpers();

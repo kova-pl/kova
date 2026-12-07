@@ -38,145 +38,6 @@
 #include <unistd.h>
 #endif
 
-bool keel_io_engine_init(keel_io_engine_t* eng) {
-    memset(eng, 0, sizeof(*eng));
-#if defined(__linux__)
-    eng->epoll_fd = epoll_create1(EPOLL_CLOEXEC);
-    return eng->epoll_fd >= 0;
-#elif defined(__APPLE__) || defined(__FreeBSD__)
-    eng->epoll_fd = kqueue();
-    if (eng->epoll_fd >= 0) {
-        (void)fcntl(eng->epoll_fd, F_SETFD, FD_CLOEXEC);
-    }
-    return eng->epoll_fd >= 0;
-#elif defined(_WIN32)
-    eng->epoll_fd = 1;
-    eng->watch_count = 0;
-    return true;
-#else
-    eng->epoll_fd = -1;
-    return false;
-#endif
-}
-
-void keel_io_engine_destroy(keel_io_engine_t* eng) {
-    if (!eng) return;
-#if defined(_WIN32)
-    eng->epoll_fd = -1;
-    eng->watch_count = 0;
-#else
-    if (eng->epoll_fd >= 0) {
-        close(eng->epoll_fd);
-        eng->epoll_fd = -1;
-    }
-#endif
-}
-
-bool keel_io_engine_watch_read(keel_io_engine_t* eng, int fd, void* tag) {
-    if (!eng || eng->epoll_fd < 0 || fd < 0) return false;
-#if defined(__linux__)
-    struct epoll_event ev;
-    memset(&ev, 0, sizeof(ev));
-    ev.events = EPOLLIN;
-    ev.data.ptr = tag;
-    eng->submitted_ops++;
-    return epoll_ctl(eng->epoll_fd, EPOLL_CTL_ADD, fd, &ev) == 0;
-#elif defined(__APPLE__) || defined(__FreeBSD__)
-    struct kevent ev;
-    EV_SET(&ev, (uintptr_t)fd, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, tag);
-    eng->submitted_ops++;
-    return kevent(eng->epoll_fd, &ev, 1, NULL, 0, NULL) == 0;
-#elif defined(_WIN32)
-    if (eng->watch_count >= 32) return false;
-    eng->watches[eng->watch_count].fd = fd;
-    eng->watches[eng->watch_count].tag = tag;
-    eng->watch_count++;
-    eng->submitted_ops++;
-    return true;
-#else
-    (void)tag;
-    return false;
-#endif
-}
-
-int keel_io_engine_poll(keel_io_engine_t* eng, void** ready_tags, int max_events, int timeout_ms) {
-    if (!eng || eng->epoll_fd < 0 || max_events <= 0) return -1;
-#if defined(__linux__)
-    struct epoll_event evs[32];
-    int cap = max_events < 32 ? max_events : 32;
-    int n = epoll_wait(eng->epoll_fd, evs, cap, timeout_ms);
-    for (int i = 0; i < n; ++i) {
-        if (ready_tags) ready_tags[i] = evs[i].data.ptr;
-    }
-    return n;
-#elif defined(__APPLE__) || defined(__FreeBSD__)
-    struct kevent evs[32];
-    int cap = max_events < 32 ? max_events : 32;
-    struct timespec ts;
-    struct timespec* tsp = NULL;
-    if (timeout_ms >= 0) {
-        ts.tv_sec = timeout_ms / 1000;
-        ts.tv_nsec = (timeout_ms % 1000) * 1000000L;
-        tsp = &ts;
-    }
-    int n = kevent(eng->epoll_fd, NULL, 0, evs, cap, tsp);
-    for (int i = 0; i < n; ++i) {
-        if (ready_tags) ready_tags[i] = evs[i].udata;
-    }
-    return n;
-#elif defined(_WIN32)
-    int cap = max_events < 32 ? max_events : 32;
-    int elapsed = 0;
-    for (;;) {
-        int found = 0;
-        for (int i = 0; i < eng->watch_count && found < cap; ++i) {
-            int fd = eng->watches[i].fd;
-            HANDLE h = (HANDLE)_get_osfhandle(fd);
-            if (h != INVALID_HANDLE_VALUE) {
-                DWORD avail = 0;
-                if (PeekNamedPipe(h, NULL, 0, NULL, &avail, NULL)) {
-                    if (avail > 0) {
-                        if (ready_tags) ready_tags[found] = eng->watches[i].tag;
-                        found++;
-                    }
-                } else {
-                    if (ready_tags) ready_tags[found] = eng->watches[i].tag;
-                    found++;
-                }
-            }
-        }
-        if (found > 0 || timeout_ms == 0 || (timeout_ms > 0 && elapsed >= timeout_ms)) {
-            return found;
-        }
-        Sleep(1);
-        elapsed += 1;
-    }
-#else
-    (void)ready_tags;
-    (void)timeout_ms;
-    return -1;
-#endif
-}
-
-keel_io_err_t keel_io_engine_close_shielded(keel_io_engine_t* eng, int* fd_slot) {
-    if (!fd_slot || *fd_slot < 0) return KEEL_IO_OK;  // Idempotent close!
-#if defined(_WIN32)
-    if (eng) {
-        int remaining = 0;
-        for (int i = 0; i < eng->watch_count; ++i) {
-            if (eng->watches[i].fd != *fd_slot) eng->watches[remaining++] = eng->watches[i];
-        }
-        eng->watch_count = remaining;
-    }
-    _close(*fd_slot);
-#else
-    close(*fd_slot);
-#endif
-    *fd_slot = -1;
-    if (eng) eng->shielded_closes++;
-    return KEEL_IO_OK;
-}
-
 #define KEEL_SOCKET_READ_LIMIT (16 * 1024 * 1024)
 #define KEEL_UDP_PAYLOAD_LIMIT 65507
 
@@ -2483,7 +2344,7 @@ struct keel_io_loop {
     HANDLE port;
     linear_query_object_t query_object;
 #else
-    keel_io_engine_t poll;
+    int poll_fd;
 #if defined(__linux__)
     int control;
     linear_uring_t ring;
@@ -2712,11 +2573,13 @@ static void linear_backend_signal(keel_io_loop_t* loop) {
 }
 
 static bool linear_backend_init(keel_io_loop_t* loop) {
-    if (!keel_io_engine_init(&loop->poll)) return false;
+    loop->poll_fd = epoll_create1(EPOLL_CLOEXEC);
+    if (loop->poll_fd < 0) return false;
     loop->control = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-    if (loop->control < 0 || !keel_io_engine_watch_read(&loop->poll, loop->control, NULL)) {
+    struct epoll_event readable = {.events = EPOLLIN};
+    if (loop->control < 0 || epoll_ctl(loop->poll_fd, EPOLL_CTL_ADD, loop->control, &readable) < 0) {
         if (loop->control >= 0) close(loop->control);
-        keel_io_engine_destroy(&loop->poll);
+        close(loop->poll_fd);
         return false;
     }
     loop->backend = KEEL_IO_BACKEND_EPOLL;
@@ -2724,7 +2587,7 @@ static bool linear_backend_init(keel_io_loop_t* loop) {
      * kernel, sandbox, or required operations are unavailable. */
     const char* uring = getenv("KEEL_IO_URING");
     if (uring && strcmp(uring, "1") == 0 && linear_uring_init(&loop->ring)) {
-        if (keel_io_engine_watch_read(&loop->poll, loop->ring.fd, &loop->ring)) {
+        if (epoll_ctl(loop->poll_fd, EPOLL_CTL_ADD, loop->ring.fd, &readable) == 0) {
             loop->backend = KEEL_IO_BACKEND_IO_URING;
         } else {
             linear_uring_destroy(&loop->ring);
@@ -2736,7 +2599,7 @@ static bool linear_backend_init(keel_io_loop_t* loop) {
 static void linear_backend_destroy(keel_io_loop_t* loop) {
     if (loop->backend == KEEL_IO_BACKEND_IO_URING) linear_uring_destroy(&loop->ring);
     close(loop->control);
-    keel_io_engine_destroy(&loop->poll);
+    close(loop->poll_fd);
 }
 
 static bool linear_backend_submit(keel_inflight_io_t* io) {
@@ -2777,7 +2640,8 @@ static void linear_backend_driver(void* arg) {
         }
         if (loop->stopping && !loop->orphans.count && !loop->ring.pending_cancels) break;
         keel_os_mutex_unlock(&loop->gate);
-        int ready = keel_io_engine_poll(&loop->poll, NULL, 2, retry_cancel ? 10 : -1);
+        struct epoll_event events[2];
+        int ready = epoll_wait(loop->poll_fd, events, 2, retry_cancel ? 10 : -1);
         if (ready < 0 && errno != EINTR) keel_rt_fatal_trap("file I/O epoll wait failed");
         uint64_t counter;
         while (read(loop->control, &counter, sizeof(counter)) < 0 && errno == EINTR) {}
@@ -2892,34 +2756,41 @@ static int linear_kqueue_control(keel_io_loop_t* loop, uint16_t flags, uint32_t 
     do {
 #if defined(__APPLE__)
         struct kevent64_s control = {.filter = EVFILT_USER, .flags = flags, .fflags = fflags};
-        rc = kevent64(loop->poll.epoll_fd, &control, 1, NULL, 0, 0, NULL);
+        rc = kevent64(loop->poll_fd, &control, 1, NULL, 0, 0, NULL);
 #else
         struct kevent control;
         EV_SET(&control, 0, EVFILT_USER, flags, fflags, 0, NULL);
-        rc = kevent(loop->poll.epoll_fd, &control, 1, NULL, 0, NULL);
+        rc = kevent(loop->poll_fd, &control, 1, NULL, 0, NULL);
 #endif
     } while (rc < 0 && errno == EINTR);
     return rc;
 }
 
 static bool linear_backend_init(keel_io_loop_t* loop) {
-    if (!keel_io_engine_init(&loop->poll)) return false;
-    if (!loop->poll.epoll_fd) {
-        int fd = fcntl(loop->poll.epoll_fd, F_DUPFD_CLOEXEC, 1);
-        keel_io_engine_destroy(&loop->poll);
+#if defined(__APPLE__) || defined(__FreeBSD__)
+    loop->poll_fd = kqueue();
+    if (loop->poll_fd < 0) return false;
+    (void)fcntl(loop->poll_fd, F_SETFD, FD_CLOEXEC);
+    if (!loop->poll_fd) {
+        int fd = fcntl(loop->poll_fd, F_DUPFD_CLOEXEC, 1);
+        close(loop->poll_fd);
         if (fd < 0) return false;
-        loop->poll.epoll_fd = fd;
+        loop->poll_fd = fd;
     }
     if (linear_kqueue_control(loop, EV_ADD | EV_CLEAR, 0) < 0) {
-        keel_io_engine_destroy(&loop->poll);
+        close(loop->poll_fd);
         return false;
     }
     loop->backend = KEEL_IO_BACKEND_KQUEUE;
     return true;
+#else
+    (void)loop;
+    return false;
+#endif
 }
 
 static void linear_backend_destroy(keel_io_loop_t* loop) {
-    keel_io_engine_destroy(&loop->poll);
+    close(loop->poll_fd);
 }
 
 static void linear_backend_signal(keel_io_loop_t* loop);
@@ -2931,7 +2802,7 @@ static bool linear_backend_submit(keel_inflight_io_t* io) {
     io->aio.aio_buf = io->buf->data;
     io->aio.aio_nbytes = io->buf->size;
     io->aio.aio_sigevent.sigev_notify = SIGEV_KEVENT;
-    io->aio.aio_sigevent.sigev_signo = io->loop->poll.epoll_fd;
+    io->aio.aio_sigevent.sigev_signo = io->loop->poll_fd;
     io->aio.aio_sigevent.sigev_value.sival_ptr = (void*)(uintptr_t)io->id;
     if ((io->write ? aio_write(&io->aio) : aio_read(&io->aio)) == 0) return true;
     if (errno != EINVAL && errno != EAGAIN && errno != ENOSYS && errno != EOPNOTSUPP) return false;
@@ -2962,10 +2833,10 @@ static void linear_backend_driver(void* arg) {
         keel_os_mutex_unlock(&loop->gate);
 #if defined(__APPLE__)
         struct kevent64_s events[16];
-        int count = kevent64(loop->poll.epoll_fd, NULL, 0, events, 16, 0, NULL);
+        int count = kevent64(loop->poll_fd, NULL, 0, events, 16, 0, NULL);
 #else
         struct kevent events[16];
-        int count = kevent(loop->poll.epoll_fd, NULL, 0, events, 16, NULL);
+        int count = kevent(loop->poll_fd, NULL, 0, events, 16, NULL);
 #endif
         if (count < 0 && errno != EINTR) keel_rt_fatal_trap("file I/O kqueue wait failed");
         keel_os_mutex_lock(&loop->gate);
