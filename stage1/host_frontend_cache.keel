@@ -2,6 +2,9 @@ package keelc_stage1
 
 import build_cas
 import build_dag
+import host_cache_accel
+import stage1.opt.input_discovery_index.{input_stamp_equal}
+import stage1.opt.std_kbm3_bundle.{StdKbm3Export}
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
@@ -189,6 +192,7 @@ struct HfcInputs {
     dependencies: Vec[HfcFile],
     ids: HashMap[String, String],
     paths: HashMap[String, String],
+    snapshot: HcaInputSnapshot,
 }
 
 fn hfc_read_bytes(path: String, limit: i64) -> Result[Bytes, String] {
@@ -299,8 +303,12 @@ fn hfc_import_identifier(name: String) -> bool {
     return true
 }
 
+fn hfc_source_text_name(name: String) -> bool {
+    return ends_with(name, ".keel") || ends_with(name, ".kova")
+}
+
 fn hfc_source_name(name: String, bundled: bool) -> bool {
-    return ends_with(name, ".keel") || ends_with(name, ".bmeta") ||
+    return hfc_source_text_name(name) || ends_with(name, ".bmeta") ||
         (!bundled && name == "keel.mod")
 }
 
@@ -310,7 +318,8 @@ fn hfc_record_path(inputs: HfcInputs, path: String, id: String) {
 }
 
 fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String,
-            namespace: String, bundled: bool, aliased: bool, ancestors: HashSet[String]) -> Result[void, String] {
+            namespace: String, bundled: bool, aliased: bool, ancestors: HashSet[String],
+            frozen: Option[Vec[HfcFile]]) -> Result[void, String] {
     let entries = Vec[HfcDirEntry].new()
     defer entries.destroy()
     try hfc_directory(directory, entries)
@@ -331,7 +340,8 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
         let dir = item.kind == 4 || ((item.kind == 10 || item.kind == 2) && hfc_is_directory(target))
         if dir {
             if bundled && !hfc_import_identifier(name) { continue }
-            if !bundled && (name == ".git" || name == ".keel-cache" || name == "keel-out") { continue }
+            if !bundled && (name == ".git" || name == ".keel-cache" || name == ".kova-cache" ||
+                name == "keel-out") { continue }
         } else {
             if !hfc_source_name(name, bundled) { continue }
             if item.kind != 8 && !hfc_is_file(target) { continue }
@@ -345,21 +355,26 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
         }
         if dir {
             if !ancestors.contains(target) {
-                try hfc_walk(inputs, root, target, id, namespace, bundled, aliased || link, ancestors)
+                try hfc_walk(inputs, root, target, id, namespace, bundled, aliased || link, ancestors, frozen)
             }
         } else {
             let external = bundled || aliased || link
             let source_id = if external { namespace + id } else { id }
-            let record = HfcFile { id: source_id, path: target, digest: try hfc_file_digest(target) }
             hfc_record_path(inputs, target, source_id)
             // Windows' loader can retain a junction's lexical spelling.
             if target != hfc_join(root, id) { hfc_record_path(inputs, hfc_join(root, id), source_id) }
-            if external { inputs.dependencies.push(record) } else { inputs.files.push(record) }
+            if let Some(files) = frozen {
+                files.push(HfcFile { id: source_id, path: target, digest: "" })
+            } else {
+                let digest = try inputs.snapshot.digest(target, hfc_file_digest)
+                let record = HfcFile { id: source_id, path: target, digest: digest }
+                if external { inputs.dependencies.push(record) } else { inputs.files.push(record) }
+            }
             if ends_with(target, ".bmeta") {
                 let companion = build_str_slice(target, 0, target.len - 6) + ".comptime"
                 if hfc_is_file(companion) {
                     inputs.dependencies.push(HfcFile {
-                        id: source_id + "\0comptime", path: "", digest: try hfc_file_digest(companion),
+                        id: source_id + "\0comptime", path: "", digest: try inputs.snapshot.digest(companion, hfc_file_digest),
                     })
                 }
             }
@@ -373,8 +388,13 @@ fn hfc_extension_candidate(root: String) -> bool {
     defer entries.destroy()
     hfc_directory(root, entries) catch { return true }
     for item in entries {
-        if ends_with(item.name, ".keel") || ends_with(item.name, ".bmeta") { return true }
-        if hfc_import_identifier(item.name) && (item.kind == 4 || hfc_is_directory(hfc_join(root, item.name))) { return true }
+        if hfc_source_name(item.name, true) { return true }
+        if !hfc_import_identifier(item.name) { continue }
+        if item.kind == 4 { return true }
+        if item.kind == 10 || item.kind == 2 {
+            let target = hfc_canonical(hfc_join(root, item.name))
+            if target != "" && hfc_is_directory(target) { return true }
+        }
     }
     return false
 }
@@ -386,14 +406,63 @@ fn hfc_extension_root(roots: Vec[String], path: String, probe: bool) {
         (!probe || hfc_extension_candidate(root)) { roots.push(root) }
 }
 
-fn hfc_inputs_read(inputs: HfcInputs, root: String, services: HostFrontendServices, project: i64) -> Result[String, String] {
+fn hfc_frozen_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, files: Vec[HfcFile]) -> Result[String, String] {
+    let mut material = Buf.new()
+    defer material.close()
+    material.append("keel.frontend.std-stamps.v1\n")
+    hca_frame(material, root)
+    for file in files {
+        hca_std_stamp(material, file.id, try inputs.snapshot.observe(file.path))
+    }
+    let stamp = host_frontend_digest(material.finish())
+    let cached = hca_std_lookup(fs, stamp)
+    if cached != "" {
+        hfc_debug("std KBM3 bundle hit")
+        return Ok(cached)
+    }
+    let exports = Vec[StdKbm3Export].new()
+    defer exports.destroy()
+    for file in files {
+        let before = try inputs.snapshot.observe(file.path)
+        let digest = try inputs.snapshot.digest(file.path, hfc_file_digest)
+        if !input_stamp_equal(before, try hca_file_stamp(file.path)) {
+            return Err("stdlib changed while fingerprinting")
+        }
+        exports.push(StdKbm3Export { qualified_name: file.id, signature: digest })
+    }
+    return hca_std_store(fs, stamp, exports)
+}
+
+fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, ancestors: HashSet[String]) -> Result[void, String] {
+    if !inputs.snapshot.enabled {
+        return hfc_walk(inputs, root, root, "", "@stdlib/", true, false, ancestors, None)
+    }
+    let files = Vec[HfcFile].new()
+    defer files.destroy()
+    try hfc_walk(inputs, root, root, "", "@stdlib/", true, false, ancestors, Some(files))
+    let bundle = hfc_frozen_std(inputs, fs, root, files) catch error {
+        hfc_debug(error)
+        ""
+    }
+    if bundle != "" {
+        inputs.dependencies.push(HfcFile { id: "@stdlib", path: "", digest: bundle })
+    } else {
+        for file in files {
+            inputs.dependencies.push(HfcFile { id: file.id, path: file.path, digest: try hfc_file_digest(file.path) })
+        }
+    }
+    return Ok(void)
+}
+
+fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, services: HostFrontendServices,
+                   project: i64) -> Result[String, String] {
     let ancestors = HashSet[String].with_capacity(8)
     defer ancestors.destroy()
-    try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors)
+    try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors, None)
     if inputs.files.len() == 0 { return Err("frontend project has no source files") }
     inputs.files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
     let std_root = hfc_canonical(services.std_root())
-    if std_root != "" { try hfc_walk(inputs, std_root, std_root, "", "@stdlib/", true, false, ancestors) }
+    if std_root != "" { try hfc_read_std(inputs, fs, std_root, ancestors) }
 
     let roots = Vec[String].new()
     defer roots.destroy()
@@ -413,7 +482,7 @@ fn hfc_inputs_read(inputs: HfcInputs, root: String, services: HostFrontendServic
     for x_root in roots {
         let prefix = if contributing == 0 { "@x/" } else { "@x-" + build_i64_text(contributing) + "/" }
         let before = inputs.dependencies.len()
-        try hfc_walk(inputs, x_root, x_root, "", prefix, true, false, ancestors)
+        try hfc_walk(inputs, x_root, x_root, "", prefix, true, false, ancestors, None)
         if inputs.dependencies.len() != before { contributing += 1 }
     }
     let overlays = services.overlays(project)
@@ -446,6 +515,7 @@ struct HfcPackage {
     functions: Vec[String],
     imports: String,
     surface: String,
+    projection: String,
     bmeta: String,
     semantic: String,
     has_main: bool,
@@ -475,6 +545,7 @@ struct HfcSession {
     patches: Vec[HfcPatch],
     imports: HashMap[String, String],
     surfaces: HashMap[String, String],
+    projections: HashMap[String, String],
     displays: HashMap[String, String],
     mode: i64,
     next_patch: i64,
@@ -521,18 +592,21 @@ fn hfc_destroy_session(session: HfcSession) {
     let patches = session.patches
     let imports = session.imports
     let surfaces = session.surfaces
+    let projections = session.projections
     let displays = session.displays
     fs.destroy()
     files.destroy()
     dependencies.destroy()
     ids.destroy()
     paths.destroy()
+    inputs.snapshot.destroy()
     if let Some(entry) = base { hfc_destroy_entry(entry) }
     hfc_destroy_packages(pending)
     loaded.destroy()
     patches.destroy()
     imports.destroy()
     surfaces.destroy()
+    projections.destroy()
     displays.destroy()
 }
 
@@ -579,7 +653,7 @@ fn hfc_parse_package(json: String) -> Result[HfcPackage, String] {
     }
     return Ok(HfcPackage {
         name: name, files: files, functions: functions, imports: build_json_text(json, "imports"),
-        surface: surface, bmeta: bmeta, semantic: semantic, has_main: build_json_raw(json, "main") == "1",
+        surface: surface, projection: build_json_text(json, "projection"), bmeta: bmeta, semantic: semantic, has_main: build_json_raw(json, "main") == "1",
     })
 }
 
@@ -608,6 +682,7 @@ fn hfc_render_entry(key: String, digest: String, entry: HfcEntry) -> String {
         hfc_json_write_strings(writer, "files", pkg.files)
         writer.field_str("imports", pkg.imports)
         writer.field_str("surface", pkg.surface)
+        if pkg.projection != "" { writer.field_str("projection", pkg.projection) }
         writer.field_str("bmeta", pkg.bmeta)
         writer.field_str("semantic", pkg.semantic)
         hfc_json_write_strings(writer, "functions", pkg.functions)
@@ -775,12 +850,14 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let inputs = HfcInputs {
         files: Vec[HfcFile].new(), dependencies: Vec[HfcFile].new(),
         ids: HashMap[String, String].new(), paths: HashMap[String, String].new(),
+        snapshot: HcaInputSnapshot.create(hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") })),
     }
     let mut session = HfcSession {
         project: project, services: services, fs: fs, local: services.project_cache_dir(project),
         state_key: "", key: "", compiler: "", options: "", inputs: inputs,
         base: None, pending: Vec[HfcPackage].new(), loaded: Vec[String].new(), patches: Vec[HfcPatch].new(),
         imports: HashMap[String, String].new(), surfaces: HashMap[String, String].new(),
+        projections: HashMap[String, String].new(),
         displays: HashMap[String, String].new(), mode: 0, next_patch: 0,
         cacheable: true, shadowed_use: false, whole_hits: 0, patch_hits: 0, package_hits: 0,
         package_misses: 0, invalidations: 0,
@@ -788,7 +865,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let mut success = false
     defer { if !success { hfc_destroy_session(session) } }
     session.compiler = try hfc_cached_compiler_digest()
-    session.options = options_key + "\ndeps=" + (try hfc_inputs_read(inputs, root, services, project))
+    session.options = options_key + "\ndeps=" + (try hfc_inputs_read(inputs, fs, root, services, project))
     session.key = hfc_entry_key(session.compiler, session.options, inputs.files)
     session.state_key = host_frontend_digest(session.compiler + "\n" + session.options)
 
@@ -919,7 +996,12 @@ pub fn host_frontend_record_imports(path: String, display: String, imports: Stri
     }
 }
 
-pub fn host_frontend_record_surface(file: String, source: String, surface: String) {
+pub fn host_frontend_project_signatures() -> bool {
+    let Some(session) = hfc_session() else { return false }
+    return session.inputs.snapshot.enabled
+}
+
+pub fn host_frontend_record_surface(file: String, source: String, surface: String, shape: String, headers: String) {
     let Some(mut session) = hfc_session() else { return }
     if !session.cacheable { return }
     let Some(id) = session.inputs.ids.get(file) else { return }
@@ -933,6 +1015,9 @@ pub fn host_frontend_record_surface(file: String, source: String, surface: Strin
         }
     }
     let _surface = session.surfaces.insert(id, host_frontend_digest(surface))
+    if headers != "" {
+        let _projection = session.projections.insert(id, host_frontend_digest(shape) + "\n" + headers)
+    }
 }
 
 pub fn host_frontend_builtin_fallback(name: String) {
@@ -965,16 +1050,7 @@ fn hfc_package_file(session: HfcSession, display: String) -> String {
     return if found != "" { found } else { normalized }
 }
 
-fn hfc_store_package(session: HfcSession, name: String, files_json: String, functions_json: String,
-                     has_main: bool, body: String) -> Result[void, String] {
-    let displays = try hfc_json_strings(files_json)
-    defer displays.destroy()
-    let fingerprint = host_frontend_digest(body)
-    let envelope = "{\"version\":1,\"fingerprint\":\"" + fingerprint +
-        "\",\"semantic_fingerprint\":\"" + fingerprint + "\",\"summary\":" + body + "}"
-    let metadata = try build_bmeta_parse_json(envelope)
-    defer metadata.symbols.destroy()
-    if metadata.pkg != name { return Err("frontend package metadata name mismatch") }
+fn hfc_store_bmeta(session: HfcSession, metadata: BuildBmeta) -> Result[String, String] {
     let bytes = try build_bmeta_encode(metadata)
     defer bytes.destroy()
     if bytes.len() > HFC_BMETA_LIMIT { return Err("frontend metadata exceeds read limit") }
@@ -986,6 +1062,20 @@ fn hfc_store_package(session: HfcSession, name: String, files_json: String, func
     let previous = session.fs.read_bytes(path, bytes.len()) catch { build_bytes() }
     defer previous.destroy()
     if !previous.eq(bytes) { try session.fs.write_bytes_atomic(path, bytes) }
+    return Ok(digest)
+}
+
+fn hfc_store_package(session: HfcSession, name: String, files_json: String, functions_json: String,
+                     has_main: bool, body: String) -> Result[void, String] {
+    let displays = try hfc_json_strings(files_json)
+    defer displays.destroy()
+    let fingerprint = host_frontend_digest(body)
+    let envelope = "{\"version\":1,\"fingerprint\":\"" + fingerprint +
+        "\",\"semantic_fingerprint\":\"" + fingerprint + "\",\"summary\":" + body + "}"
+    let metadata = try build_bmeta_parse_json(envelope)
+    defer metadata.symbols.destroy()
+    if metadata.pkg != name { return Err("frontend package metadata name mismatch") }
+    let digest = try hfc_store_bmeta(session, metadata)
 
     let functions = try hfc_json_strings(functions_json)
     let files = Vec[String].new()
@@ -998,8 +1088,9 @@ fn hfc_store_package(session: HfcSession, name: String, files_json: String, func
         }
     }
     let imports = if files.len() == 1 { session.imports.get(files.index_get(0)) ?? "" } else { "" }
+    let projection = if files.len() == 1 { session.projections.get(files.index_get(0)) ?? "" } else { "" }
     session.pending.push(HfcPackage {
-        name: name, files: files, functions: functions, imports: imports, surface: surface,
+        name: name, files: files, functions: functions, imports: imports, surface: surface, projection: projection,
         bmeta: digest, semantic: metadata.semantic, has_main: has_main,
     })
     return Ok(void)
@@ -1148,7 +1239,18 @@ fn hfc_extern_matches(extern_line: String, definition: String) -> bool {
     return valid && expected == extern_line
 }
 
-fn hfc_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage, tokens: Vec[HfcToken]) -> Result[void, String] {
+fn hfc_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage, tokens: Vec[HfcToken], unused: HashSet[String]) -> Result[void, String] {
+    for block in base.segments {
+        if unused.len() == 0 { break }
+        if block.name != "" && hfc_strings_have(package.functions, block.name) { continue }
+        for i in block.start..block.end {
+            for j in 0..unused.len() {
+                if contains(base.lines.index_get(i), unused.iter_get(j)) {
+                    return Err("cached KIR refers to " + unused.iter_get(j))
+                }
+            }
+        }
+    }
     let directives = HashMap[String, i64].new()
     defer directives.destroy()
     for block in base.segments {
@@ -1191,7 +1293,9 @@ fn hfc_check_splice(base: HfcKir, fresh: HfcKir, package: HfcPackage, tokens: Ve
             return Err("single-package KIR introduced new function " + segment.name)
         }
         let original = base.segments.index_get(index)
-        if base.lines.index_get(original.start) != header { return Err("signature drift for " + segment.name) }
+        if base.lines.index_get(original.start) != header && !unused.contains(segment.name) {
+            return Err("signature drift for " + segment.name)
+        }
     }
     return Ok(void)
 }
@@ -1264,14 +1368,14 @@ fn hfc_append_replacement(out: i64, base: HfcKir, old: HfcKirSegment, fresh: Hfc
     }
 }
 
-fn hfc_splice(entry: HfcEntry, package: HfcPackage, text: String) -> Result[String, String] {
+fn hfc_splice(entry: HfcEntry, package: HfcPackage, text: String, unused: HashSet[String]) -> Result[String, String] {
     let base = try hfc_parse_kir(entry.kir)
     defer hfc_destroy_kir(base)
     let fresh = try hfc_parse_kir(text)
     defer hfc_destroy_kir(fresh)
     let tokens = Vec[HfcToken].new()
     defer tokens.destroy()
-    try hfc_check_splice(base, fresh, package, tokens)
+    try hfc_check_splice(base, fresh, package, tokens, unused)
 
     let old_closures = Vec[String].new()
     let new_closures = Vec[String].new()
@@ -1377,6 +1481,44 @@ fn hfc_patch_allowed(session: HfcSession, entry: HfcEntry) -> bool {
     return true
 }
 
+fn hfc_unused_changes(session: HfcSession, entry: HfcEntry, patch: HfcPatch, pkg: HfcPackage,
+                      unused: HashSet[String]) -> bool {
+    if !session.inputs.snapshot.enabled || session.patches.len() != 1 || pkg.projection == "" { return false }
+    let current = session.projections.get(patch.file.id) ?? { return false }
+    let before = split_vec(pkg.projection, "\n")
+    let after = split_vec(current, "\n")
+    defer before.destroy()
+    defer after.destroy()
+    if before.len() < 3 || before.len() != after.len() || before.index_get(0) != after.index_get(0) { return false }
+    for i in 1..before.len() {
+        let row = before.index_get(i)
+        if row == after.index_get(i) { continue }
+        let space = find_byte_offset(row, " ", 0) ?? { return false }
+        if space == 0 { return false }
+        let name = build_str_slice(row, 0, space)
+        if !starts_with(after.index_get(i), name + " ") || hfc_strings_have(entry.shadowed, name) { return false }
+        let _inserted = unused.insert(name)
+    }
+    if unused.len() == 0 { return false }
+    for dependency in session.inputs.dependencies {
+        if starts_with(dependency.id, "@overlay/") { return false }
+    }
+
+    // A spelling in any unchanged source may have resolved to this export,
+    // including an explicit import or a negative lookup before fallback.
+    // Metadata inputs and virtual sources can conceal such spellings.
+    for id in entry.loaded {
+        if id == patch.file.id { continue }
+        let path = session.inputs.paths.get(id) ?? { return false }
+        if !hfc_source_text_name(path) { return false }
+        let source = hfc_read_text(path, HFC_INPUT_LIMIT) catch { return false }
+        for i in 0..unused.len() {
+            if contains(source, unused.iter_get(i)) { return false }
+        }
+    }
+    return true
+}
+
 pub fn host_frontend_patch(kir: String, bmeta: String) -> i64 {
     let Some(mut session) = hfc_session() else { return 0 }
     if session.mode != 2 { return 0 }
@@ -1389,19 +1531,41 @@ pub fn host_frontend_patch(kir: String, bmeta: String) -> i64 {
         hfc_debug("patch: changed package imports changed, rebuilding")
         return 0
     }
-    if session.surfaces.get(patch.file.id) != Some(pkg.surface) {
+    let surface = session.surfaces.get(patch.file.id) ?? { return 0 }
+    let unused = HashSet[String].create()
+    defer unused.destroy()
+    let projected = surface != pkg.surface
+    if projected && !hfc_unused_changes(session, entry, patch, pkg, unused) {
         hfc_debug("patch: declarations changed, rebuilding")
         return 0
     }
     let updated = build_bmeta_parse_json(bmeta) catch { return 0 }
     defer updated.symbols.destroy()
-    if updated.pkg != pkg.name || updated.semantic != pkg.semantic {
+    if updated.pkg != pkg.name { return 0 }
+    if projected {
+        let bytes = session.fs.read_bytes(hfc_blob("bmeta", pkg.bmeta, ".bmeta"), HFC_BMETA_LIMIT) catch { return 0 }
+        defer bytes.destroy()
+        if hfc_binary_digest(bytes) != pkg.bmeta { return 0 }
+        let previous = build_bmeta_decode(bytes) catch { return 0 }
+        defer previous.symbols.destroy()
+        if !hca_exports_agree(previous, updated, unused) { return 0 }
+    } else if updated.semantic != pkg.semantic {
         hfc_debug("patch: changed package exports changed, rebuilding")
         return 0
     }
-    entry.kir = hfc_splice(entry, pkg, kir) catch error {
+    entry.kir = hfc_splice(entry, pkg, kir, unused) catch error {
         hfc_debug("patch: " + error)
         return 0
+    }
+    if projected {
+        let digest = hfc_store_bmeta(session, updated) catch { return 0 }
+        let mut refreshed = pkg
+        refreshed.surface = surface
+        refreshed.projection = session.projections.get(patch.file.id) ?? ""
+        refreshed.semantic = updated.semantic
+        refreshed.bmeta = digest
+        entry.packages.set(patch.package_index, refreshed)
+        hfc_debug("patch: unused signature changes cut off")
     }
     if session.next_patch + 1 < session.patches.len() {
         session.base = Some(entry)
@@ -1410,6 +1574,7 @@ pub fn host_frontend_patch(kir: String, bmeta: String) -> i64 {
         session.services.reset_loaded(session.project)
         session.imports.clear()
         session.surfaces.clear()
+        session.projections.clear()
         session.displays.clear()
         hfc_set_session(session)
         return 2
@@ -1443,6 +1608,7 @@ pub fn host_frontend_disable_patch() {
     session.loaded.clear()
     session.imports.clear()
     session.surfaces.clear()
+    session.projections.clear()
     session.displays.clear()
     session.patches.clear()
     session.next_patch = 0

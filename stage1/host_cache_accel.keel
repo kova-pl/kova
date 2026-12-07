@@ -1,0 +1,120 @@
+package keelc_stage1
+
+import build_cas
+import build_dag
+import runtime_abi
+import stage1.opt.input_discovery_index.{InputFileStamp, input_native_file_stamp}
+import stage1.opt.sema_used_symbols_cutoff.{sema_exports_agree}
+import stage1.opt.std_kbm3_bundle.{StdKbm3Export, encode_std_kbm3}
+import std.collections.{HashMap, HashSet, Vec}
+import std.crypto.{blake3_hex_bytes_buf}
+import std.fmt.{Buf}
+
+extern "C" fn keel_rt_host_file_size(path: String) -> i64
+extern "C" fn keel_rt_host_file_stamp(path: String) -> i64
+
+const HCA_STD_EPOCH: u64 = 1
+const HCA_STD_TARGET: String = "keel.frontend.std-inputs"
+const HCA_STD_LIMIT: i64 = 16777216
+
+pub fn hca_enabled(setting: String) -> bool { return setting != "0" }
+
+struct HcaInputSnapshot {
+    enabled: bool,
+    stamps: HashMap[String, InputFileStamp],
+    digests: HashMap[String, String],
+}
+
+impl HcaInputSnapshot {
+    fn create(enabled: bool) -> HcaInputSnapshot {
+        return HcaInputSnapshot {
+            enabled: enabled, stamps: HashMap[String, InputFileStamp].new(),
+            digests: HashMap[String, String].new(),
+        }
+    }
+
+    fn destroy(self) {
+        let stamps = self.stamps
+        let digests = self.digests
+        stamps.destroy()
+        digests.destroy()
+    }
+
+    fn observe(self, path: String) -> Result[InputFileStamp, String] {
+        if let Some(stamp) = self.stamps.get(path) { return Ok(stamp) }
+        let stamp = try hca_file_stamp(path)
+        let _saved = self.stamps.insert(path, stamp)
+        return Ok(stamp)
+    }
+
+    fn digest(self, path: String, read: fn(String) -> Result[String, String]) -> Result[String, String] {
+        if !self.enabled { return read(path) }
+        if let Some(digest) = self.digests.get(path) { return Ok(digest) }
+        let digest = try read(path)
+        let _saved = self.digests.insert(path, digest)
+        return Ok(digest)
+    }
+}
+
+@cfg(target_os: "macos", target_arch: "aarch64")
+fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] {
+    return input_native_file_stamp(path)
+}
+
+fn hca_portable_file_stamp(path: String) -> Result[InputFileStamp, String] {
+    let stamp = unsafe { keel_rt_host_file_stamp(path) }
+    if stamp <= 0 { return Err("cannot stamp frontend input " + path) }
+    return Ok(InputFileStamp {
+        target: path, device: 0, inode: 0, size: unsafe { keel_rt_host_file_size(path) },
+        mtime_ns: stamp, ctime_ns: 0,
+    })
+}
+
+@cfg(target_os: "macos", target_arch: "x86_64")
+fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] { return hca_portable_file_stamp(path) }
+
+@cfg(target_os: "linux")
+fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] { return hca_portable_file_stamp(path) }
+
+@cfg(target_os: "windows")
+fn hca_file_stamp(path: String) -> Result[InputFileStamp, String] { return hca_portable_file_stamp(path) }
+
+fn hca_frame(mut out: Buf, value: String) {
+    out.append(f"{value.len}:")
+    out.append(value)
+}
+
+fn hca_std_stamp(mut out: Buf, id: String, stamp: InputFileStamp) {
+    hca_frame(out, id)
+    hca_frame(out, stamp.target)
+    out.append(f"{stamp.device}/{stamp.inode}/{stamp.size}/{stamp.mtime_ns}/{stamp.ctime_ns}\n")
+}
+
+fn hca_std_blob(digest: String) -> String { return "cas/std-kbm3-" + digest + ".kbm3" }
+
+fn hca_std_lookup(fs: BuildCacheFs, stamp: String) -> String {
+    let digest = fs.read_to_string("std-kbm3/" + stamp, 64) catch { return "" }
+    if !build_digest_valid(digest) { return "" }
+    let bytes = fs.read_bytes(hca_std_blob(digest), HCA_STD_LIMIT) catch { return "" }
+    defer bytes.destroy()
+    return if blake3_hex_bytes_buf(bytes) == digest { digest } else { "" }
+}
+
+fn hca_std_store(fs: BuildCacheFs, stamp: String, inputs: Vec[StdKbm3Export]) -> Result[String, String] {
+    let bytes = encode_std_kbm3(HCA_STD_EPOCH, HCA_STD_TARGET,
+        builtin.lossy_to[u32](inputs.len()), inputs) catch { return Err("cannot encode std input bundle") }
+    defer bytes.destroy()
+    if bytes.len() > HCA_STD_LIMIT { return Err("std input bundle exceeds cache limit") }
+    let digest = blake3_hex_bytes_buf(bytes)
+    try fs.mkdir_all("cas")
+    try fs.mkdir_all("std-kbm3")
+    try fs.write_bytes_atomic(hca_std_blob(digest), bytes)
+    try fs.write_atomic("std-kbm3/" + stamp, digest)
+    return Ok(digest)
+}
+
+
+// Even an absent export may be semantically significant to a consumer.
+pub fn hca_exports_agree(previous: BuildBmeta, current: BuildBmeta, unused: HashSet[String]) -> bool {
+    return sema_exports_agree(previous, current, unused)
+}

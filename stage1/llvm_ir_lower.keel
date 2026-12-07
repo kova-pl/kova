@@ -4900,6 +4900,18 @@ pub struct LilCacheConfig {
     pub fingerprint: String = "",
 }
 
+// The adapter receives the final LLD argument vector. The callback consumes
+// any extra dependency-report arguments within the lifetime of this request.
+pub struct LilLinkAction {
+    pub target: String,
+    pub opt_level: i64,
+    pub output: String,
+    pub global_cache_dir: String,
+    pub objects: Vec[String],
+    pub args: Vec[String],
+    pub discard_object_paths: bool,
+}
+
 pub struct LilCacheServices {
     pub configure: fn(LilBackendOptions, LilTarget, u32) -> LilCacheConfig,
     pub object_path: fn(String, String) -> String,
@@ -4910,6 +4922,7 @@ pub struct LilCacheServices {
     pub manifest_key: fn(String, i64, bool, String) -> String,
     pub manifest_lookup: fn(String, String, i64, bool) -> Option[Vec[String]],
     pub manifest_store: fn(String, String, Vec[String]) -> Result[void, String],
+    pub link_action: Option[fn(LilLinkAction, fn(Vec[String]) -> Result[void, String]) -> Result[void, String]] = None,
 }
 
 pub const LIL_CACHE_SERVICES: Key[LilCacheServices] = Key[LilCacheServices] {}
@@ -5462,6 +5475,25 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
         try lil_native_inputs(args, objects, options, cgu.target, backend.roots, kind == 2, output)
     } else {
         try lil_wasm_inputs(args, objects, options, cgu.target, backend.roots, kind == 4)
+    }
+    if kind == 1 && !options.self_link && !options.release_symbols && options.keep_object == "" &&
+        options.split_dwarf_output == "" && !options.require_materialization {
+        if let Some(services) = context.get(LIL_CACHE_SERVICES) {
+            if let Some(link) = services.link_action {
+                let request = LilLinkAction {
+                    target: cgu.target.triple, opt_level: options.opt_level, output: output,
+                    global_cache_dir: options.global_cache_dir, objects: objects, args: args,
+                    // Run/test delete the single temporary object before
+                    // executing. Durable CGU and retained .o paths still
+                    // belong to the Mach-O debug map's identity.
+                    discard_object_paths: !options.retain_debug_object && objects.len() == 1 &&
+                        str_starts_with(path_basename(path_dirname(objects.index_get(0))), "keel-lil-"),
+                }
+                return link(request, |arguments: Vec[String]| {
+                    return lil_bridge_link(cgu, kind, output, arguments, storage)
+                })
+            }
+        }
     }
     return lil_bridge_link(cgu, kind, output, args, storage)
 }
