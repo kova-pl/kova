@@ -3,6 +3,7 @@ package rt.sync.c_abi_exports
 
 const PENDING: i32 = 0
 const READY: i32 = 1
+const CANCELED: i32 = 2
 const CLOSED: i32 = 4
 const LAGGED: i32 = 5
 // C layout offsets checked by rt_sync.c.
@@ -12,13 +13,15 @@ const VALUE_QUEUE_OFFSET: usize = 16
 const BROADCAST_QUEUE_OFFSET: usize = 136
 const MAX_VERSION: u64 = 18446744073709551615
 
+type Predicate = extern "C" fn(usize, usize, usize, usize, usize) -> i32
+
 extern "C" fn abort()
 extern "C" fn keel_sync_resource_lock(owner: usize) -> usize
 extern "C" fn keel_sync_resource_unlock(source: usize)
 extern "C" fn keel_sync_resource_publish(source: usize, owner: usize, waiters: usize)
 extern "C" fn keel_sync_wait_resource(
-    owner: usize, predicate: extern "C" fn(usize, usize, usize, usize) -> i32,
-    first: usize, second: usize, third: usize, cancel: *mut void, deadline: i64,
+    owner: usize, predicate: Predicate,
+    first: usize, second: usize, third: usize, cancel: *mut void, deadline: i64, fast: bool, lock_wait: bool, pin_data: bool,
 ) -> i32
 
 @repr(.c)
@@ -86,10 +89,10 @@ fn oneshot_close(ch: *mut Oneshot) {
 
 @export("keel_oneshot_i64_recv_wait")
 fn oneshot_recv_wait(ch: *mut Oneshot, out: *mut i64, cancel: *mut void, deadline: i64) -> i32 {
-    let apply: extern "C" fn(usize, usize, usize, usize) -> i32 = |owner: usize, slot: usize, _b: usize, _c: usize| {
+    let apply: Predicate = |owner: usize, slot: usize, _b: usize, _c: usize, _node: usize| {
         return oneshot_take(unsafe { ptr.from_addr[*mut Oneshot](owner) }, slot)
     }
-    return unsafe { keel_sync_wait_resource(builtin.addr(ch), apply, builtin.addr(out), 0, 0, cancel, deadline) }
+    return unsafe { keel_sync_wait_resource(builtin.addr(ch), apply, builtin.addr(out), 0, 0, cancel, deadline, false, false, builtin.addr(out) != 0) }
 }
 
 @export("keel_watch_i64_init")
@@ -132,12 +135,12 @@ fn watch_changed_wait(ch: *const Watch, cursor: *mut u64, out: *mut i64,
                      cancel: *mut void, deadline: i64) -> i32 {
     let seen = builtin.addr(cursor)
     if seen == 0 { return CLOSED }
-    let apply: extern "C" fn(usize, usize, usize, usize) -> i32 = |owner: usize, version: usize, slot: usize, _c: usize| {
+    let apply: Predicate = |owner: usize, version: usize, slot: usize, _c: usize, _node: usize| {
         return if unsafe { watch_take(ptr.from_addr[*const Watch](owner), ptr.from_addr[*mut u64](version), slot) } {
             READY
         } else { PENDING }
     }
-    return unsafe { keel_sync_wait_resource(builtin.addr(ch), apply, seen, builtin.addr(out), 0, cancel, deadline) }
+    return unsafe { keel_sync_wait_resource(builtin.addr(ch), apply, seen, builtin.addr(out), 0, cancel, deadline, false, false, true) }
 }
 
 @export("keel_broadcast_i64_init")
@@ -201,10 +204,212 @@ fn broadcast_recv_wait(ch: *const Broadcast, cursor: *mut u64, out: *mut i64, sk
                       cancel: *mut void, deadline: i64) -> i32 {
     let seen = builtin.addr(cursor)
     if seen == 0 { return CLOSED }
-    let apply: extern "C" fn(usize, usize, usize, usize) -> i32 = |owner: usize, version: usize, slot: usize, lost: usize| {
+    let apply: Predicate = |owner: usize, version: usize, slot: usize, lost: usize, _node: usize| {
         return unsafe { broadcast_take(ptr.from_addr[*const Broadcast](owner), ptr.from_addr[*mut u64](version), slot, lost) }
     }
     return unsafe {
-        keel_sync_wait_resource(builtin.addr(ch), apply, seen, builtin.addr(out), builtin.addr(skipped), cancel, deadline)
+        keel_sync_wait_resource(builtin.addr(ch), apply, seen, builtin.addr(out), builtin.addr(skipped), cancel, deadline, false, false, true)
     }
 }
+
+extern "C" fn keel_sync_resource_publish_one(source: usize, owner: usize, waiters: usize)
+extern "C" fn keel_sync_resource_preceded(owner: usize, node: usize, modes: u32) -> bool
+extern "C" fn keel_task_is_canceled() -> bool
+
+@export("keel_comutex_init")
+fn comutex_init(mutex: *mut bool) { unsafe { *mutex = false } }
+
+fn comutex_take(owner: usize) -> i32 {
+    unsafe {
+        let locked = ptr.from_addr[*mut bool](owner)
+        if *locked { return PENDING }
+        *locked = true
+        return READY
+    }
+}
+
+@export("keel_comutex_try_lock")
+fn comutex_try_lock(mutex: *mut bool) -> bool {
+    let owner = builtin.addr(mutex)
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    let status = comutex_take(owner)
+    unsafe { keel_sync_resource_unlock(source) }
+    return status == READY
+}
+
+@export("keel_comutex_lock")
+fn comutex_lock(mutex: *mut bool, cancel: *mut void, deadline: i64) -> i32 {
+    let apply: Predicate = |owner: usize, _a: usize, _b: usize, _c: usize, _node: usize| {
+        return comutex_take(owner)
+    }
+    return unsafe { keel_sync_wait_resource(builtin.addr(mutex), apply, 0, 0, 0, cancel, deadline, true, true, false) }
+}
+
+@export("keel_comutex_unlock")
+fn comutex_unlock(mutex: *mut bool) {
+    let owner = builtin.addr(mutex)
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    unsafe {
+        *mutex = false
+        keel_sync_resource_publish(source, owner, 0)
+    }
+}
+
+@repr(.c)
+struct Semaphore { permits: i64, waiters: WaitQueue }
+
+@export("keel_semaphore_init")
+fn semaphore_init(sem: *mut Semaphore, permits: i64) {
+    unsafe { *sem = Semaphore { permits: permits, waiters: empty_queue() } }
+}
+
+fn semaphore_take(owner: usize) -> i32 {
+    unsafe {
+        let permits = ptr.from_addr[*mut i64](owner)
+        if *permits <= 0 { return PENDING }
+        *permits = *permits - 1
+        return READY
+    }
+}
+
+@export("keel_semaphore_try_acquire")
+fn semaphore_try_acquire(sem: *mut Semaphore) -> bool {
+    let owner = builtin.addr(sem)
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    let status = semaphore_take(owner)
+    unsafe { keel_sync_resource_unlock(source) }
+    return status == READY
+}
+
+@export("keel_semaphore_acquire_wait")
+fn semaphore_acquire_wait(sem: *mut Semaphore, cancel: *mut void, deadline: i64) -> i32 {
+    let apply: Predicate = |owner: usize, _a: usize, _b: usize, _c: usize, _node: usize| {
+        return semaphore_take(owner)
+    }
+    return unsafe { keel_sync_wait_resource(builtin.addr(sem), apply, 0, 0, 0, cancel, deadline, true, false, false) }
+}
+
+@export("keel_semaphore_release")
+fn semaphore_release(sem: *mut Semaphore) {
+    let owner = builtin.addr(sem)
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    unsafe {
+        let permits = ptr.from_addr[*mut i64](owner)
+        if *permits == 9223372036854775807 { abort() }
+        *permits = *permits + 1
+        keel_sync_resource_publish_one(source, owner, owner + 8)
+    }
+}
+
+@repr(.c)
+struct UpgradableRwlock { readers: i32, has_upgrader: bool, writing: bool, poisoned: bool }
+
+const RW_READ: usize = 0
+const RW_WRITE: usize = 1
+const RW_UPGRADABLE: usize = 2
+const RW_UPGRADE: usize = 3
+const EXCLUSIVE_MODES: u32 = 10
+
+@export("keel_upgradable_rwlock_init")
+fn upgradable_rwlock_init(rw: *mut UpgradableRwlock) {
+    unsafe { *rw = UpgradableRwlock { readers: 0, has_upgrader: false, writing: false, poisoned: false } }
+}
+
+fn rw_take(owner: usize, mode: usize, node: usize) -> i32 {
+    unsafe {
+        let rw = ptr.from_addr[*mut UpgradableRwlock](owner)
+        let mut state = *rw
+        if state.poisoned || (mode == RW_UPGRADE && !state.has_upgrader) { return CLOSED }
+        if state.writing { return PENDING }
+        if mode == RW_READ {
+            if state.readers == 2147483647 || keel_sync_resource_preceded(owner, node, EXCLUSIVE_MODES) {
+                return PENDING
+            }
+            state.readers += 1
+        } else if mode == RW_UPGRADABLE {
+            if state.has_upgrader || keel_sync_resource_preceded(owner, node, EXCLUSIVE_MODES) {
+                return PENDING
+            }
+            state.has_upgrader = true
+        } else {
+            if state.readers != 0 || (mode == RW_WRITE && state.has_upgrader) { return PENDING }
+            state.has_upgrader = false
+            state.writing = true
+        }
+        *rw = state
+        return READY
+    }
+}
+
+fn rw_try(rw: *mut UpgradableRwlock, mode: usize) -> bool {
+    let owner = builtin.addr(rw)
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    let status = rw_take(owner, mode, 0)
+    unsafe { keel_sync_resource_unlock(source) }
+    return status == READY
+}
+
+fn rw_wait(rw: *mut UpgradableRwlock, mode: usize, cancel: *mut void, deadline: i64) -> i32 {
+    if unsafe { keel_task_is_canceled() } { return CANCELED }
+    let owner = builtin.addr(rw)
+    let apply: Predicate = |resource: usize, requested: usize, _b: usize, _c: usize, node: usize| {
+        return rw_take(resource, requested, node)
+    }
+    let status = unsafe { keel_sync_wait_resource(owner, apply, mode, 0, 0, cancel, deadline, false, true, true) }
+    // A canceled exclusive waiter may have been holding back readers.
+    if status != READY && (mode == RW_WRITE || mode == RW_UPGRADE) {
+        unsafe { keel_sync_resource_publish(keel_sync_resource_lock(owner), owner, 0) }
+    }
+    return status
+}
+
+fn rw_release(rw: *mut UpgradableRwlock, mode: usize) {
+    let owner = builtin.addr(rw)
+    let source = unsafe { keel_sync_resource_lock(owner) }
+    unsafe {
+        let mut state = *rw
+        if mode == RW_READ && state.readers > 0 { state.readers -= 1 }
+        if mode == RW_UPGRADABLE { state.has_upgrader = false }
+        if mode == RW_WRITE { state.writing = false }
+        *rw = state
+        keel_sync_resource_publish(source, owner, 0)
+    }
+}
+
+@export("keel_upgradable_rwlock_try_read")
+fn rw_try_read(rw: *mut UpgradableRwlock) -> bool { return rw_try(rw, RW_READ) }
+
+@export("keel_upgradable_rwlock_try_upgradable")
+fn rw_try_upgradable(rw: *mut UpgradableRwlock) -> bool { return rw_try(rw, RW_UPGRADABLE) }
+
+@export("keel_upgradable_rwlock_upgrade_to_write")
+fn rw_try_upgrade(rw: *mut UpgradableRwlock) -> bool { return rw_try(rw, RW_UPGRADE) }
+
+@export("keel_upgradable_rwlock_read_wait")
+fn rw_read_wait(rw: *mut UpgradableRwlock, cancel: *mut void, deadline: i64) -> i32 {
+    return rw_wait(rw, RW_READ, cancel, deadline)
+}
+
+@export("keel_upgradable_rwlock_write_wait")
+fn rw_write_wait(rw: *mut UpgradableRwlock, cancel: *mut void, deadline: i64) -> i32 {
+    return rw_wait(rw, RW_WRITE, cancel, deadline)
+}
+
+@export("keel_upgradable_rwlock_upgradable_wait")
+fn rw_upgradable_wait(rw: *mut UpgradableRwlock, cancel: *mut void, deadline: i64) -> i32 {
+    return rw_wait(rw, RW_UPGRADABLE, cancel, deadline)
+}
+
+@export("keel_upgradable_rwlock_upgrade_wait")
+fn rw_upgrade_wait(rw: *mut UpgradableRwlock, cancel: *mut void, deadline: i64) -> i32 {
+    return rw_wait(rw, RW_UPGRADE, cancel, deadline)
+}
+
+@export("keel_upgradable_rwlock_read_unlock")
+fn rw_read_unlock(rw: *mut UpgradableRwlock) { rw_release(rw, RW_READ) }
+
+@export("keel_upgradable_rwlock_upgradable_unlock")
+fn rw_upgradable_unlock(rw: *mut UpgradableRwlock) { rw_release(rw, RW_UPGRADABLE) }
+
+@export("keel_upgradable_rwlock_write_unlock")
+fn rw_write_unlock(rw: *mut UpgradableRwlock) { rw_release(rw, RW_WRITE) }

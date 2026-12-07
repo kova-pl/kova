@@ -302,7 +302,7 @@ typedef struct sync_waiter sync_waiter_t;
 /* Test readiness and commit under the resource lock and the operation gate.
  * A false return must leave the predicate and caller outputs untouched. */
 typedef bool (*sync_apply_fn)(sync_waiter_t*, keel_wait_outcome_t*);
-typedef int32_t (*sync_native_predicate_fn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t);
+typedef int32_t (*sync_native_predicate_fn)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
 struct sync_waiter {
     keel_carrier_wait_node_t* node;
     keel_carrier_wait_node_t embedded;
@@ -318,6 +318,7 @@ struct sync_waiter {
     atomic_size_t* parked_counter;
     sync_native_predicate_fn native_predicate;
     uintptr_t native_args[3];
+    uint16_t wait_kind;
 };
 
 static void sync_cancel(void* arg) {
@@ -427,13 +428,6 @@ static void sync_waiter_init(sync_waiter_t* w, sync_source_t* source, const void
     };
 }
 
-static bool sync_try_resource(const void* owner, sync_apply_fn apply) {
-    sync_waiter_t waiter;
-    size_t arm;
-    sync_waiter_init(&waiter, source_for(owner), owner, apply, NULL, KEEL_WAIT_NO_ARM);
-    return sync_probe(&waiter, NULL, &arm) == KEEL_WAIT_COMPLETED;
-}
-
 static void sync_waiter_bind_node(sync_waiter_t* w, keel_wait_op_t* op) {
     atomic_store_explicit(&w->node->done, 0, memory_order_relaxed);
     w->node->op = op;
@@ -531,12 +525,6 @@ typedef struct {
     channel_transfer_t transfer;
 } sync_frame_t;
 
-/* Only these resource predicates carry a wait edge. Determine the kind here
- * so immediate lock and channel operations need no observation argument. */
-static bool comutex_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome);
-static bool rw_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome);
-static bool channel_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome);
-
 /* Channel waits extend the scheduler snapshot wait kinds with wire value 6. */
 enum { KEEL_OBS_WAIT_CHANNEL = 6 };
 
@@ -547,10 +535,8 @@ static keel_wait_outcome_t sync_park(sync_waiter_t* waiter, const sync_request_t
     /* A retired waiter has published a terminal outcome with its done store.
      * Registration can complete the operation without ever needing to park. */
     if (atomic_load_explicit(&waiter->node->done, memory_order_acquire)) return request->op->outcome;
-    uint16_t wait_kind = 0;
-    if (waiter->apply == comutex_apply || waiter->apply == rw_apply) wait_kind = KEEL_OBS_WAIT_LOCK;
-    else if (waiter->apply == channel_apply) wait_kind = KEEL_OBS_WAIT_CHANNEL;
-    bool observed = wait_kind && keel_sched_obs_begin_resource_wait(wait_kind, waiter->owner);
+    bool observed = waiter->wait_kind &&
+        keel_sched_obs_begin_resource_wait(waiter->wait_kind, waiter->owner);
     keel_wait_outcome_t outcome = request->limits.uninterruptible
         ? keel_wait_op_park_uninterruptible(request->op)
         : keel_wait_op_park(request->op, request->limits.deadline);
@@ -599,6 +585,7 @@ static keel_wait_status_t sync_wait_blocking(sync_waiter_t* waiter, sync_limits_
     frame->waiter.retire = waiter->retire;
     frame->waiter.native_predicate = waiter->native_predicate;
     memcpy(frame->waiter.native_args, waiter->native_args, sizeof(waiter->native_args));
+    frame->waiter.wait_kind = waiter->wait_kind;
     if (transfer) {
         frame->transfer = *transfer;
         if (transfer->out) {
@@ -632,19 +619,6 @@ static keel_wait_status_t sync_wait(sync_source_t* source, const void* owner,
     sync_waiter_init(&waiter, source, owner, apply, data, KEEL_WAIT_NO_ARM);
     return sync_wait_blocking(&waiter, sync_limits(cancel, deadline), sync_register,
                               data != NULL, NULL);
-}
-
-static keel_wait_status_t sync_wait_fast(sync_source_t* source, const void* owner,
-                                         sync_apply_fn apply, keel_cancel_state_t* cancel,
-                                         int64_t deadline) {
-    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
-    sync_waiter_t waiter;
-    sync_waiter_init(&waiter, source, owner, apply, NULL, KEEL_WAIT_NO_ARM);
-    sync_limits_t limits = sync_limits(cancel, deadline);
-    size_t arm;
-    keel_wait_outcome_t outcome = sync_probe(&waiter, &limits, &arm);
-    return outcome != KEEL_WAIT_PENDING ? (keel_wait_status_t)outcome
-         : sync_wait_blocking(&waiter, limits, sync_register, false, NULL);
 }
 
 /* Bounded channels use Vyukov's lock-free MPMC ring. Each slot publishes its
@@ -1168,6 +1142,7 @@ static void channel_register(sync_waiter_t* waiter) {
 static void channel_waiter(sync_waiter_t* waiter, keel_mpmc_chan_t* ch,
                            channel_transfer_t* transfer, size_t arm) {
     sync_waiter_init(waiter, &ch->source, ch, channel_apply, transfer, arm);
+    waiter->wait_kind = KEEL_OBS_WAIT_CHANNEL;
     if (ch->permits && !ch->capacity) waiter->retire = channel_retire;
 }
 
@@ -1337,13 +1312,14 @@ static void sync_publish_unlock(sync_source_t* source, const void* owner,
  * and retirement, and calls them with the resource and operation gates held. */
 static bool sync_native_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
     *outcome = (keel_wait_outcome_t)waiter->native_predicate((uintptr_t)waiter->owner,
-        waiter->native_args[0], waiter->native_args[1], waiter->native_args[2]);
+        waiter->native_args[0], waiter->native_args[1], waiter->native_args[2], (uintptr_t)waiter->node);
     return *outcome != KEEL_WAIT_PENDING;
 }
 
 int32_t keel_sync_wait_resource(const void* resource, sync_native_predicate_fn predicate,
                                 uintptr_t first, uintptr_t second, uintptr_t third,
-                                keel_cancel_state_t* cancel, int64_t deadline) {
+                                keel_cancel_state_t* cancel, int64_t deadline,
+                                bool fast, bool lock_wait, bool pin_data) {
     if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
     sync_waiter_t waiter;
     sync_waiter_init(&waiter, source_for(resource), resource, sync_native_apply, NULL, KEEL_WAIT_NO_ARM);
@@ -1351,8 +1327,14 @@ int32_t keel_sync_wait_resource(const void* resource, sync_native_predicate_fn p
     waiter.native_args[0] = first;
     waiter.native_args[1] = second;
     waiter.native_args[2] = third;
-    return sync_wait_blocking(&waiter, sync_limits(cancel, deadline), sync_register,
-                              first || second || third, NULL);
+    waiter.wait_kind = lock_wait ? KEEL_OBS_WAIT_LOCK : 0;
+    sync_limits_t limits = sync_limits(cancel, deadline);
+    if (fast) {
+        size_t arm;
+        keel_wait_outcome_t outcome = sync_probe(&waiter, &limits, &arm);
+        if (outcome != KEEL_WAIT_PENDING) return outcome;
+    }
+    return sync_wait_blocking(&waiter, limits, sync_register, pin_data, NULL);
 }
 
 sync_source_t* keel_sync_resource_lock(const void* owner) {
@@ -1371,12 +1353,37 @@ void keel_sync_resource_publish(sync_source_t* source, const void* owner,
     else sync_pump_unlock(source, owner);
 }
 
+void keel_sync_resource_publish_one(sync_source_t* source, const void* owner,
+                                     keel_wait_queue_t* waiters) {
+    keel_wait_queue_t legacy = {0};
+    if (waiters->head) {
+        keel_wait_node_t* first = waiters->head;
+        wait_queue_unlink(waiters, first, NULL);
+        keel_wait_queue_push(&legacy, first);
+    }
+    sync_pump_unlock(source, owner);
+    keel_wait_queue_wake_one(&legacy);
+}
+
+bool keel_sync_resource_preceded(const void* owner, const keel_carrier_wait_node_t* stop,
+                                  uint32_t modes) {
+    for (const keel_carrier_wait_node_t* node = source_for(owner)->queue.head;
+         node && node != stop; node = node->next) {
+        const sync_waiter_t* waiter = node->owner_ctx;
+        if (waiter->owner == owner && waiter->apply == sync_native_apply &&
+            waiter->native_args[0] < 32 && (modes & (1u << waiter->native_args[0]))) return true;
+    }
+    return false;
+}
+
 /* Layout of the legacy channel records consumed by the Kova ABI. */
 _Static_assert(offsetof(keel_oneshot_i64_t, sent) == 8, "oneshot sent offset");
 _Static_assert(offsetof(keel_oneshot_i64_t, closed) == 9, "oneshot closed offset");
 _Static_assert(offsetof(keel_oneshot_i64_t, waiters) == 16, "oneshot queue offset");
 _Static_assert(offsetof(keel_watch_i64_t, waiters) == 16, "watch queue offset");
 _Static_assert(offsetof(keel_broadcast_i64_t, waiters) == 136, "broadcast queue offset");
+_Static_assert(offsetof(keel_semaphore_t, waiters) == 8, "semaphore queue offset");
+_Static_assert(sizeof(keel_upgradable_rwlock_t) == 8, "rwlock layout");
 
 void keel_completion_init(keel_completion_t* c) { memset(c, 0, sizeof(*c)); }
 
@@ -1675,194 +1682,6 @@ keel_wait_status_t keel_select_wait(const keel_select_arm_t* arms, size_t count,
     if (registrations != local) free(registrations);
     if (pin) keel_coro_unpin_freeze();
     return (keel_wait_status_t)outcome;
-}
-
-void keel_comutex_init(keel_comutex_t* mutex) { mutex->locked = false; }
-
-static bool comutex_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
-    (void)outcome;
-    keel_comutex_t* mutex = (keel_comutex_t*)waiter->owner;
-    if (mutex->locked) return false;
-    mutex->locked = true;
-    return true;
-}
-
-bool keel_comutex_try_lock(keel_comutex_t* mutex) {
-    return sync_try_resource(mutex, comutex_apply);
-}
-
-keel_wait_status_t keel_comutex_lock(keel_comutex_t* mutex, keel_cancel_state_t* cancel,
-                                   int64_t deadline_ns) {
-    return sync_wait_fast(source_for(mutex), mutex, comutex_apply, cancel, deadline_ns);
-}
-
-void keel_comutex_unlock(keel_comutex_t* mutex) {
-    sync_source_t* source = source_for(mutex);
-    keel_os_mutex_lock(&source->gate);
-    mutex->locked = false;
-    sync_pump_unlock(source, mutex);
-}
-
-void keel_semaphore_init(keel_semaphore_t* s, int64_t permits) {
-    memset(s, 0, sizeof(*s));
-    s->permits = permits;
-}
-
-static bool semaphore_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
-    (void)outcome;
-    keel_semaphore_t* semaphore = (keel_semaphore_t*)waiter->owner;
-    if (semaphore->permits <= 0) return false;
-    --semaphore->permits;
-    return true;
-}
-
-bool keel_semaphore_try_acquire(keel_semaphore_t* s) {
-    return sync_try_resource(s, semaphore_apply);
-}
-
-keel_wait_status_t keel_semaphore_acquire_wait(keel_semaphore_t* s, keel_cancel_state_t* cancel,
-                                              int64_t deadline_ns) {
-    return sync_wait_fast(source_for(s), s, semaphore_apply, cancel, deadline_ns);
-}
-
-void keel_semaphore_release(keel_semaphore_t* s) {
-    sync_source_t* source = source_for(s);
-    keel_os_mutex_lock(&source->gate);
-    if (s->permits == INT64_MAX) abort();
-    ++s->permits;
-    keel_wait_queue_t legacy = {0};
-    if (s->waiters.head) {
-        keel_wait_node_t* first = s->waiters.head;
-        wait_queue_unlink(&s->waiters, first, NULL);
-        keel_wait_queue_push(&legacy, first);
-    }
-    sync_pump_unlock(source, s);
-    keel_wait_queue_wake_one(&legacy);
-}
-
-typedef enum {
-    RW_READ,
-    RW_WRITE,
-    RW_UPGRADABLE,
-    RW_UPGRADE,
-} rw_acquire_t;
-
-void keel_upgradable_rwlock_init(keel_upgradable_rwlock_t* rw) { memset(rw, 0, sizeof(*rw)); }
-
-static bool rw_earlier_exclusive(const sync_source_t* source, const keel_upgradable_rwlock_t* rw,
-                                 const keel_carrier_wait_node_t* stop) {
-    for (const keel_carrier_wait_node_t* node = source->queue.head; node != stop; node = node->next) {
-        const sync_waiter_t* waiter = node->owner_ctx;
-        if (waiter->owner != rw) continue;
-        rw_acquire_t mode = *(const rw_acquire_t*)waiter->data;
-        if (mode == RW_WRITE || mode == RW_UPGRADE) return true;
-    }
-    return false;
-}
-
-static bool rw_take(keel_upgradable_rwlock_t* rw, rw_acquire_t mode, const sync_source_t* source,
-                    const keel_carrier_wait_node_t* node) {
-    if (rw->poisoned || rw->writing) return false;
-    switch (mode) {
-    case RW_READ:
-        if (rw->readers == INT32_MAX || rw_earlier_exclusive(source, rw, node)) return false;
-        ++rw->readers;
-        return true;
-    case RW_UPGRADABLE:
-        if (rw->has_upgrader || rw_earlier_exclusive(source, rw, node)) return false;
-        rw->has_upgrader = true;
-        return true;
-    case RW_WRITE:
-        if (rw->has_upgrader || rw->readers) return false;
-        rw->writing = true;
-        return true;
-    case RW_UPGRADE:
-        if (!rw->has_upgrader || rw->readers) return false;
-        rw->has_upgrader = false;
-        rw->writing = true;
-        return true;
-    }
-    return false;
-}
-
-static bool rw_try(keel_upgradable_rwlock_t* rw, rw_acquire_t mode) {
-    sync_source_t* source = source_for(rw);
-    keel_os_mutex_lock(&source->gate);
-    bool acquired = rw_take(rw, mode, source, NULL);
-    keel_os_mutex_unlock(&source->gate);
-    return acquired;
-}
-
-bool keel_upgradable_rwlock_try_read(keel_upgradable_rwlock_t* rw) { return rw_try(rw, RW_READ); }
-bool keel_upgradable_rwlock_try_upgradable(keel_upgradable_rwlock_t* rw) {
-    return rw_try(rw, RW_UPGRADABLE);
-}
-bool keel_upgradable_rwlock_upgrade_to_write(keel_upgradable_rwlock_t* rw) {
-    return rw_try(rw, RW_UPGRADE);
-}
-
-static bool rw_apply(sync_waiter_t* waiter, keel_wait_outcome_t* outcome) {
-    keel_upgradable_rwlock_t* rw = (keel_upgradable_rwlock_t*)waiter->owner;
-    rw_acquire_t mode = *(const rw_acquire_t*)waiter->data;
-    if (rw->poisoned || (mode == RW_UPGRADE && !rw->has_upgrader)) {
-        *outcome = KEEL_WAIT_CLOSED;
-        return true;
-    }
-    return rw_take(rw, mode, waiter->source, waiter->node);
-}
-
-static keel_wait_status_t rw_wait(keel_upgradable_rwlock_t* rw, rw_acquire_t mode,
-                                  keel_cancel_state_t* cancel, int64_t deadline_ns) {
-    if (keel_task_is_canceled()) return KEEL_SYNC_WAIT_CANCELED;
-    sync_source_t* source = source_for(rw);
-    keel_wait_status_t status = sync_wait(source, rw, rw_apply, &mode, cancel, deadline_ns);
-    if (status != KEEL_WAIT_OK && (mode == RW_WRITE || mode == RW_UPGRADE)) {
-        /* A canceled exclusive waiter may have been holding back readers. */
-        keel_os_mutex_lock(&source->gate);
-        sync_pump_unlock(source, rw);
-    }
-    return status;
-}
-
-keel_wait_status_t keel_upgradable_rwlock_read_wait(keel_upgradable_rwlock_t* rw,
-                                                  keel_cancel_state_t* cancel, int64_t deadline_ns) {
-    return rw_wait(rw, RW_READ, cancel, deadline_ns);
-}
-
-keel_wait_status_t keel_upgradable_rwlock_write_wait(keel_upgradable_rwlock_t* rw,
-                                                   keel_cancel_state_t* cancel, int64_t deadline_ns) {
-    return rw_wait(rw, RW_WRITE, cancel, deadline_ns);
-}
-
-keel_wait_status_t keel_upgradable_rwlock_upgradable_wait(keel_upgradable_rwlock_t* rw,
-                                                        keel_cancel_state_t* cancel, int64_t deadline_ns) {
-    return rw_wait(rw, RW_UPGRADABLE, cancel, deadline_ns);
-}
-
-keel_wait_status_t keel_upgradable_rwlock_upgrade_wait(keel_upgradable_rwlock_t* rw,
-                                                     keel_cancel_state_t* cancel, int64_t deadline_ns) {
-    return rw_wait(rw, RW_UPGRADE, cancel, deadline_ns);
-}
-
-void keel_upgradable_rwlock_read_unlock(keel_upgradable_rwlock_t* rw) {
-    sync_source_t* source = source_for(rw);
-    keel_os_mutex_lock(&source->gate);
-    if (rw->readers > 0) --rw->readers;
-    sync_pump_unlock(source, rw);
-}
-
-void keel_upgradable_rwlock_upgradable_unlock(keel_upgradable_rwlock_t* rw) {
-    sync_source_t* source = source_for(rw);
-    keel_os_mutex_lock(&source->gate);
-    rw->has_upgrader = false;
-    sync_pump_unlock(source, rw);
-}
-
-void keel_upgradable_rwlock_write_unlock(keel_upgradable_rwlock_t* rw) {
-    sync_source_t* source = source_for(rw);
-    keel_os_mutex_lock(&source->gate);
-    rw->writing = false;
-    sync_pump_unlock(source, rw);
 }
 
 enum { ONCE_IDLE, ONCE_RUNNING, ONCE_DONE };
