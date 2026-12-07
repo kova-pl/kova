@@ -45,6 +45,7 @@ AUDIT_COMMAND = "python3 -B scripts/audit_stage1_boundaries.py"
 UNIT_TEST_COMMAND = (
     "python3 -B -m unittest -v tests/tooling/test_stage1_boundaries.py"
 )
+EXECUTABLE_RUN_LINES = (AUDIT_COMMAND, UNIT_TEST_COMMAND)
 
 
 @dataclass(frozen=True)
@@ -212,17 +213,11 @@ def boundary_step_contract_errors(workflow_text):
         for line in boundary_step.run_lines
         if line and not line.startswith("#")
     ]
-    if AUDIT_COMMAND not in executable_lines:
-        errors.append(f"missing exact executable line: {AUDIT_COMMAND}")
-    if UNIT_TEST_COMMAND not in executable_lines:
-        errors.append(f"missing exact executable line: {UNIT_TEST_COMMAND}")
-    if AUDIT_COMMAND in executable_lines and UNIT_TEST_COMMAND in executable_lines:
-        if executable_lines.index(AUDIT_COMMAND) > executable_lines.index(
-            UNIT_TEST_COMMAND
-        ):
-            errors.append(
-                "audit command must appear before the boundary unit-test command"
-            )
+    if executable_lines != list(EXECUTABLE_RUN_LINES):
+        errors.append(
+            "boundary step executable run lines must be exactly "
+            f"{list(EXECUTABLE_RUN_LINES)!r}, got {executable_lines!r}"
+        )
     return errors
 
 
@@ -304,9 +299,31 @@ jobs:
                 f"          {AUDIT_COMMAND}\n",
                 f"          # {AUDIT_COMMAND}\n",
             )
-            self.assertIn(
-                f"missing exact executable line: {AUDIT_COMMAND}",
-                boundary_step_contract_errors(commented),
+            commented_errors = boundary_step_contract_errors(commented)
+            self.assertTrue(
+                any(
+                    "boundary step executable run lines must be exactly" in error
+                    for error in commented_errors
+                ),
+                commented_errors,
+            )
+
+        with self.subTest("shell-level if guard"):
+            shell_guarded = workflow.replace(
+                f"          {AUDIT_COMMAND}\n"
+                f"          {UNIT_TEST_COMMAND}\n",
+                "          if false; then\n"
+                f"            {AUDIT_COMMAND}\n"
+                f"            {UNIT_TEST_COMMAND}\n"
+                "          fi\n",
+            )
+            shell_guarded_errors = boundary_step_contract_errors(shell_guarded)
+            self.assertTrue(
+                any(
+                    "boundary step executable run lines must be exactly" in error
+                    for error in shell_guarded_errors
+                ),
+                shell_guarded_errors,
             )
 
         with self.subTest("step-level if guard"):
