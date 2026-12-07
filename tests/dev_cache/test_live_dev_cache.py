@@ -33,6 +33,13 @@ class LiveDevCache(unittest.TestCase):
         self.assertEqual(result.returncode, status, result.stdout + result.stderr)
         return result
 
+    def frontend_project(self, source):
+        project = self.work / "project"
+        (project / "src").mkdir(parents=True)
+        (project / "keel.mod").write_text('{name: "live_cache", version: "0.1.0", paths: ["src"]}\n')
+        (project / "src" / "main.keel").write_text("package live_cache\n" + source)
+        return str(project)
+
     def test_cli_mode_overrides_environment(self):
         result = self.invoke("check", self.source.name, status=2, KOVA_COMPILER_DEV="invalid")
         self.assertIn("invalid --compiler-dev mode", result.stderr)
@@ -52,22 +59,24 @@ class LiveDevCache(unittest.TestCase):
         self.assertTrue(timing["spans"])
 
     def test_frontend_reuses_the_dev_pass_fingerprint(self):
-        cmd = ("build", self.source.name, "--compiler-dev=fast", "-o", "program")
-        first = self.invoke(*cmd, KEEL_NOOP_FASTPATH="0", KEEL_DEBUG_FRONTEND="1")
+        project = self.frontend_project("fn main() -> i64 { return 0 }\n")
+        cmd = ("build", project, "-o", str(self.work / "program"))
+        env = {"KEEL_NOOP_FASTPATH": "0", "KEEL_FRONTEND_CACHE": "1", "KEEL_DEBUG_FRONTEND": "1"}
+        first = self.invoke(*cmd, "--compiler-dev=fast", **env)
         self.assertIn("frontend pass fingerprint active", first.stderr)
-        second = self.invoke(*cmd, KEEL_NOOP_FASTPATH="0", KEEL_DEBUG_FRONTEND="1")
+        second = self.invoke(*cmd, "--compiler-dev=fast", **env)
         self.assertIn("whole-program frontend cache hit", second.stderr)
-        ordinary = self.invoke("build", self.source.name, "-o", "program",
-                               KEEL_NOOP_FASTPATH="0", KEEL_DEBUG_FRONTEND="1")
+        ordinary = self.invoke(*cmd, **env)
         self.assertNotIn("whole-program frontend cache hit", ordinary.stderr)
 
     def test_frontend_reloads_a_framed_comptime_result(self):
-        self.source.write_text("comptime fn value() -> i64 { return 13 }\n"
-                               "const ANSWER = comptime value()\nfn main() -> i64 { return ANSWER }\n")
+        project = self.frontend_project("comptime fn value() -> i64 { return 13 }\n"
+                                       "const ANSWER = comptime value()\nfn main() -> i64 { return ANSWER }\n")
         output = self.work / ("program.exe" if os.name == "nt" else "program")
-        cmd = ("build", self.source.name, "--compiler-dev=lean-disk", "-o", str(output))
-        env = {"KEEL_NOOP_FASTPATH": "0", "KEEL_DEBUG_FRONTEND": "1"}
-        self.invoke(*cmd, **env)
+        cmd = ("build", project, "--compiler-dev=lean-disk", "-o", str(output))
+        env = {"KEEL_NOOP_FASTPATH": "0", "KEEL_FRONTEND_CACHE": "1", "KEEL_DEBUG_FRONTEND": "1"}
+        cold = self.invoke(*cmd, **env)
+        self.assertIn("frontend pass fingerprint active", cold.stderr)
         frame, = (self.work / "frontend" / "frontend-v1" / "kir").glob("*/*.kir")
         before = frame.read_bytes()
         self.assertEqual(int.from_bytes(before[8:16], "little"), 2)
@@ -77,7 +86,9 @@ class LiveDevCache(unittest.TestCase):
         self.assertIn("whole-program frontend cache hit", warm.stderr)
         self.assertEqual(subprocess.run([output], check=False).returncode, 13)
 
-        frame.write_bytes(before[:8] + (3).to_bytes(8, "little") + before[16:])
+        broken = frame.with_suffix(".replacement")
+        broken.write_bytes(before[:8] + (3).to_bytes(8, "little") + before[16:])
+        broken.replace(frame)
         recovered = self.invoke(*cmd, **env)
         self.assertNotIn("whole-program frontend cache hit", recovered.stderr)
         self.assertEqual(frame.read_bytes(), before)
