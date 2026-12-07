@@ -137,9 +137,10 @@ verify_sdk() {
     fi
     if [[ "$OS_KIND" == "linux" ]]; then
         local crt
-        for crt in crt1.o crti.o crtn.o libc.a libcompiler_rt.a; do
-            if [[ ! -f "$MUSL_DIR/lib/$crt" ]]; then
-                echo "error: musl sysroot at $MUSL_DIR is missing lib/$crt" >&2
+        for artifact in lib/crt1.o lib/crti.o lib/crtn.o lib/libc.a lib/libcompiler_rt.a \
+            lib/libz.a include/zlib.h include/zconf.h; do
+            if [[ ! -f "$MUSL_DIR/$artifact" ]]; then
+                echo "error: musl sysroot at $MUSL_DIR is missing $artifact" >&2
                 return 1
             fi
         done
@@ -273,6 +274,10 @@ tar -xzf "$WORK/zlib.tar.gz" -C "$WORK/zlib-src" --strip-components=1
     make -j"$JOBS" libz.a
     make install
 )
+if [[ "$OS_KIND" == "linux" ]]; then
+    cp "$SDK_DIR/lib/libz.a" "$MUSL_DIR/lib/"
+    cp "$SDK_DIR/include/zlib.h" "$SDK_DIR/include/zconf.h" "$MUSL_DIR/include/"
+fi
 
 fetch_tarball "https://github.com/facebook/zstd/releases/download/v${ZSTD_VERSION}/zstd-${ZSTD_VERSION}.tar.gz" "$WORK/zstd.tar.gz"
 mkdir -p "$WORK/zstd-src"

@@ -5281,16 +5281,23 @@ fn lil_has_dynamic_ffi_inputs(libraries: String) -> bool {
     return false
 }
 
-fn lil_resolve_linux_static_sysroot(options: LilBackendOptions, target: LilTarget, roots: LilRoots, shared: bool) -> String {
+fn lil_resolve_linux_static_sysroot(arch: String, roots: LilRoots, shared: bool, libraries: String,
+    native_sources: bool) -> String {
     let mode = (context.get(LIL_LIBC_MODE) ?? "")
     if shared || mode == "gnu" || mode == "system" { return "" }
     let explicit_env = unsafe { keel_env_get("KOVA_STATIC_TOOLCHAIN_SYSROOT") }
     if explicit_env != "" && lil_file_exists(path_join(explicit_env, "libc.a")) { return explicit_env }
-    if mode != "musl" && lil_has_dynamic_ffi_inputs(options.libraries) { return "" }
-    let subdir = "linux-" + lil_linux_arch(target) + "-musl"
+    if mode != "musl" && (native_sources || lil_has_dynamic_ffi_inputs(libraries)) { return "" }
+    let subdir = "linux-" + arch + "-musl"
     let bundled = lil_bundled_sysroot(roots, subdir)
     if bundled != "" && lil_file_exists(path_join(bundled, "libc.a")) { return bundled }
     return ""
+}
+
+pub fn host_native_musl_libdir(shared: bool) -> String {
+    if unsafe { keel_rt_host_os() } != "linux" { return "" }
+    // Native sources need the full SDK unless the caller explicitly requests musl.
+    return lil_resolve_linux_static_sysroot(unsafe { keel_rt_host_arch() }, host_llvm_default_roots(), shared, "", true)
 }
 
 fn lil_sdk_root(roots: LilRoots) -> String {
@@ -5881,7 +5888,7 @@ pub fn lil_native_inputs(args: Vec[String], objects: Vec[String], options: LilBa
                   unsafe { keel_env_get("KEEL_BENCH_BUILD") } != "1"
     let libs = try lil_find_native_runtime_libs(roots, compact)
     let static_sysroot = if format == "linux" && !shared {
-        lil_resolve_linux_static_sysroot(options, target, roots, shared)
+        lil_resolve_linux_static_sysroot(lil_linux_arch(target), roots, shared, options.libraries, false)
     } else { "" }
     if format == "linux" && !shared && (context.get(LIL_LIBC_MODE) ?? "") == "musl" && static_sysroot == "" {
         return Err("musl link requested but no musl sysroot was found")

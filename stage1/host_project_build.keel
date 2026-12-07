@@ -9,7 +9,7 @@ import std.workspace.governance.{workspace_relative_path, workspace_path_exclude
 import std.text.{split_vec}
 import runtime_abi
 import host_platform
-import llvm_ir_lower.{LilBackendOptions, host_link_kir, host_prelink_elf}
+import llvm_ir_lower.{LilBackendOptions, host_link_kir, host_native_musl_libdir, host_prelink_elf}
 import opt.package_prelink_plan.{PrelinkConfig, PrelinkObject, PrelinkPackage, plan_package_prelink}
 import build_engine
 import build_fetch
@@ -53,7 +53,7 @@ struct HpbDependencyState {
     sources: Vec[DependencySource], visiting: Vec[String],
     options: Vec[String], workspace: Option[HpbWorkspace],
 }
-struct HpbLink { objects: Vec[String], libraries: Vec[String], prelink: bool = false, }
+struct HpbLink { objects: Vec[String], libraries: Vec[String], prelink: bool = false, musl_libdir: String = "", }
 
 fn hpb_os() -> String { return unsafe { keel_rt_host_os() } }
 fn hpb_arch() -> String { return unsafe { keel_rt_host_arch() } }
@@ -1398,6 +1398,14 @@ fn hpb_runtime_include() -> String {
 fn hpb_cxx_libraries(tool: String, root: String, link: HpbLink) -> Result[void, String] {
     if hpb_os() == "macos" { return hpb_library(link, "c++") }
     if hpb_os() != "linux" { return Ok(void) }
+    if link.musl_libdir != "" {
+        for library in ["libc++.a", "libc++abi.a"] {
+            let path = path_join(link.musl_libdir, library)
+            if !hpb_is_file(path) { return Err("native C++ requires " + path) }
+            hpb_unique(link.libraries, path)
+        }
+        return Ok(void)
+    }
     let args = Vec[String].new()
     defer args.destroy()
     args.push(tool)
@@ -1439,7 +1447,17 @@ fn hpb_compile_c(source: String, flags: Vec[String], includes: Vec[String], root
             else { "dll" }
         args.push("-fms-runtime-lib=" + runtime)
     } else { args.push("-fPIC") }
-    if hpb_os() == "macos" {
+    if link.musl_libdir != "" {
+        let sysroot = path_dirname(link.musl_libdir)
+        args.push("--target=" + hpb_arch() + "-unknown-linux-musl")
+        args.push("--sysroot=" + sysroot)
+        if cxx {
+            args.push("-nostdinc++")
+            args.push("-isystem")
+            args.push(path_join(sysroot, "include/c++/v1"))
+            args.push("-D_LIBCPP_HAS_MUSL_LIBC=1")
+        }
+    } else if hpb_os() == "macos" {
         let min_version = hpb_env("MACOS_PROGRAM_MIN_VERSION")
         let deployment = unsafe { keel_env_get("MACOSX_DEPLOYMENT_TARGET") }
         args.push("-mmacosx-version-min=" +
@@ -1897,7 +1915,8 @@ fn hpb_compile_prerequisite(project: HpbProject, script: HpbScript, id: i64) -> 
 
     let output = path_join(try hpb_script_generated(project, script), step.output)
     try hpb_mkdir(path_dirname(output))
-    let link = hpb_new_link()
+    let mut link = hpb_new_link()
+    link.musl_libdir = host_native_musl_libdir(step.shared)
     defer hpb_link_destroy(link)
     try hpb_prepare_script(view, script, id, link)
     if project.manifest.links_native != "" { try hpb_library(link, project.manifest.links_native) }
@@ -2550,10 +2569,11 @@ fn hpb_status(result: Result[void, String]) -> i64 {
 }
 
 fn hpb_set_link(project: HpbProject, entry: HpbEntry, target: String, testing: bool,
-    libraries: String, cache: String, archive: bool, prelink: bool) -> Result[void, String] {
+    libraries: String, cache: String, archive: bool, shared: bool, prelink: bool) -> Result[void, String] {
     project.link_args.clear()
     let mut link = hpb_new_link()
     link.prelink = prelink && hpb_os() == "linux" && unsafe { keel_env_get("KOVA_COMPILER_DEV") } == "fast"
+    link.musl_libdir = host_native_musl_libdir(shared)
     defer hpb_link_destroy(link)
     try hpb_prepare(project, entry, target, testing, hpb_cache(project, cache), link)
     project.link_args.push(try hpb_link_text(link, libraries, archive))
@@ -2561,13 +2581,13 @@ fn hpb_set_link(project: HpbProject, entry: HpbEntry, target: String, testing: b
 }
 
 pub fn host_prepare_native_link(project: i64, index: i64, target: String, testing: i64,
-    libraries: String, cache: String, archive: i64, prelink: bool) -> i64 {
+    libraries: String, cache: String, archive: i64, shared: bool, prelink: bool) -> i64 {
     let selected = hpb_target(project, index)
     if selected.project == 0 { return hpb_status(Err("invalid project input")) }
     let p = hpb_get(selected.project)
     hpb_get(project).active.set(0, if selected.project == project { 0 } else { selected.project })
     return hpb_status(hpb_set_link(p, p.inputs.index_get(selected.index), target, testing != 0,
-        libraries, cache, archive != 0, prelink))
+        libraries, cache, archive != 0, shared, prelink))
 }
 
 pub fn host_native_link_args(project: i64) -> String {
