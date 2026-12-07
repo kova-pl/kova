@@ -1,0 +1,226 @@
+package coro_cgu_unlock
+
+import std.collections.{HashMap, Vec}
+import stage1.compile_baseline.cgu_partition.{
+    FnPartitionUnit, PARTITION_VER_SYMBOL_BUCKET, r20_assign_cgu_bucket
+}
+
+// IDs are stable symbol IDs for functions in the lowering graph.
+pub struct CoroSignature {
+    pub id: u64,
+    pub direct_suspend: bool,
+    pub body_hash: u64,
+}
+
+pub struct CoroCall {
+    pub caller: u64,
+    pub callee: u64,
+}
+
+pub struct ContextSlotUse {
+    pub function_id: u64,
+    pub key: u64,
+    pub type_hash: u64,
+}
+
+pub enum CoroPlanError {
+    DuplicateFunction(u64),
+    UnknownFunction(u64),
+    ContextSlotConflict(u64, u64, u64),
+}
+
+pub struct ColoredSignature {
+    pub signature: CoroSignature,
+    pub may_suspend: bool,
+}
+
+pub struct CoroImport {
+    pub caller: u64,
+    pub callee: u64,
+    pub may_suspend: bool,
+}
+
+pub struct CoroCgu {
+    pub key: u64,
+    pub functions: Vec[ColoredSignature],
+    pub imports: Vec[CoroImport],
+    pub contexts: Vec[ContextSlotUse],
+}
+
+pub struct CoroPlan {
+    pub shards: Vec[CoroCgu],
+}
+
+impl CoroPlan {
+    pub fn destroy(self) {
+        for shard in self.shards {
+            let CoroCgu { functions, imports, contexts, key: _ } = shard
+            functions.destroy()
+            imports.destroy()
+            contexts.destroy()
+        }
+        self.shards.destroy()
+    }
+}
+
+pub fn adaptive_coro_shard_count(functions: i64, workers: i64) -> i64 {
+    if functions < 16 { return 1 }
+    let cap = if workers < 2 { 4 } else if workers >= 8 { 16 } else { workers * 2 }
+    let requested = functions / 16
+    return if requested < 2 { 2 } else if requested > cap { cap } else { requested }
+}
+
+struct ReverseCall {
+    caller: i64,
+    next: i64,
+}
+
+// Reverse reachability computes the same fixed point as SCC coloring.
+// Seed directly suspending signatures and visit each caller at most once,
+// including every member of a recursive cycle that reaches a suspend.
+fn color_suspension(functions: Vec[CoroSignature], incoming: Vec[i64],
+                    edges: Vec[ReverseCall]) -> Vec[bool] {
+    let mut colors = Vec[bool].with_capacity(functions.len())
+    let pending = Vec[i64].with_capacity(functions.len())
+    defer pending.destroy()
+    for index in 0..functions.len() {
+        let seed = functions.index_get(index).direct_suspend
+        colors.push(seed)
+        if seed { pending.push(index) }
+    }
+    while let Some(callee) = pending.pop() {
+        let mut next = incoming.index_get(callee)
+        while next >= 0 {
+            let edge = edges.index_get(next)
+            if !colors.index_get(edge.caller) {
+                colors.index_set(edge.caller, true)
+                pending.push(edge.caller)
+            }
+            next = edge.next
+        }
+    }
+    return colors
+}
+
+fn coro_mix(hash: u64, value: u64) -> u64 {
+    let mixed = (value ^ (value >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    return (hash ^ mixed).wrapping_mul(0x94d049bb133111eb)
+}
+
+fn shard_key(shard: CoroCgu, shard_count: i64, ordinal: i64) -> u64 {
+    let mut hash: u64 = 0x9e3779b97f4a7c15
+    hash = coro_mix(hash, 1) // Coroutine partition schema version.
+    hash = coro_mix(hash, builtin.bitcast[u64](shard_count))
+    hash = coro_mix(hash, builtin.bitcast[u64](ordinal))
+    hash = coro_mix(hash, builtin.bitcast[u64](shard.functions.len()))
+    for member in shard.functions {
+        hash = coro_mix(hash, member.signature.id)
+        hash = coro_mix(hash, member.signature.body_hash)
+        let flags: u64 = (if member.signature.direct_suspend { 1 } else { 0 }) |
+            (if member.may_suspend { 2 } else { 0 })
+        hash = coro_mix(hash, flags)
+    }
+    hash = coro_mix(hash, builtin.bitcast[u64](shard.imports.len()))
+    for dependency in shard.imports {
+        hash = coro_mix(hash, dependency.caller)
+        hash = coro_mix(hash, dependency.callee)
+        hash = coro_mix(hash, if dependency.may_suspend { 1 } else { 0 })
+    }
+    hash = coro_mix(hash, builtin.bitcast[u64](shard.contexts.len()))
+    for slot in shard.contexts {
+        hash = coro_mix(hash, slot.function_id)
+        hash = coro_mix(hash, slot.key)
+        hash = coro_mix(hash, slot.type_hash)
+    }
+    return hash
+}
+
+// Each shard owns its members, imported suspension ABI and slot uses.
+// Canonical symbol order makes the plan independent of discovery order.
+pub fn plan_coro_cgus(signatures: Vec[CoroSignature], call_edges: Vec[CoroCall],
+                    slot_uses: Vec[ContextSlotUse], workers: i64) -> Result[CoroPlan, CoroPlanError] {
+    let functions = signatures.clone()
+    let calls = call_edges.clone()
+    let slots = slot_uses.clone()
+    defer { slots.destroy(); calls.destroy(); functions.destroy() }
+    functions.sort_by(|a: CoroSignature, b: CoroSignature| a.id < b.id)
+    calls.sort_by(|a: CoroCall, b: CoroCall| a.caller < b.caller || (a.caller == b.caller && a.callee < b.callee))
+    slots.sort_by(|a: ContextSlotUse, b: ContextSlotUse| {
+        if a.function_id != b.function_id { return a.function_id < b.function_id }
+        if a.key != b.key { return a.key < b.key }
+        return a.type_hash < b.type_hash
+    })
+
+    let indices = HashMap[u64, i64].new()
+    let slot_types = HashMap[u64, ContextSlotUse].new()
+    let mut incoming = Vec[i64].with_capacity(functions.len())
+    let edges = Vec[ReverseCall].with_capacity(calls.len())
+    defer { edges.destroy(); incoming.destroy(); slot_types.destroy(); indices.destroy() }
+    for index in 0..functions.len() {
+        let id = functions.index_get(index).id
+        if indices.insert(id, index).is_some() { return Err(CoroPlanError.DuplicateFunction(id)) }
+        incoming.push(-1)
+    }
+    for call in calls {
+        let caller = indices.get(call.caller) ?? { return Err(CoroPlanError.UnknownFunction(call.caller)) }
+        let callee = indices.get(call.callee) ?? { return Err(CoroPlanError.UnknownFunction(call.callee)) }
+        let next = incoming.index_get(callee)
+        incoming.index_set(callee, edges.len())
+        edges.push(ReverseCall { caller: caller, next: next })
+    }
+    for slot in slots {
+        if indices.get(slot.function_id).is_none() { return Err(CoroPlanError.UnknownFunction(slot.function_id)) }
+        if let Some(first) = slot_types.get(slot.key) {
+            if first.type_hash != slot.type_hash {
+                return Err(CoroPlanError.ContextSlotConflict(slot.key, first.function_id, slot.function_id))
+            }
+        } else {
+            let _inserted = slot_types.insert(slot.key, slot)
+        }
+    }
+
+    let colors = color_suspension(functions, incoming, edges)
+    let assignment = Vec[i64].with_capacity(functions.len())
+    defer { assignment.destroy(); colors.destroy() }
+    let count = adaptive_coro_shard_count(functions.len(), workers)
+    let mut shards = Vec[CoroCgu].with_capacity(count)
+    for index in 0..count {
+        shards.push(CoroCgu {
+            key: 0, functions: Vec[ColoredSignature].new(),
+            imports: Vec[CoroImport].new(), contexts: Vec[ContextSlotUse].new(),
+        })
+    }
+    for index in 0..functions.len() {
+        let signature = functions.index_get(index)
+        let unit = FnPartitionUnit {
+            symbol_hash_lo: builtin.bitcast[i64](signature.id),
+            decl_ordinal: index, hot_callee_cluster: -1, ir_cost_weight: 0,
+        }
+        let shard = r20_assign_cgu_bucket(unit, count, PARTITION_VER_SYMBOL_BUCKET)
+        assignment.push(shard)
+        shards.index_get(shard).functions.push(ColoredSignature {
+            signature: signature, may_suspend: colors.index_get(index),
+        })
+    }
+    for call in calls {
+        // All endpoints were checked before coloring.
+        let caller = indices.get(call.caller) ?? -1
+        let callee = indices.get(call.callee) ?? -1
+        let shard = assignment.index_get(caller)
+        if shard != assignment.index_get(callee) {
+            shards.index_get(shard).imports.push(CoroImport {
+                caller: call.caller, callee: call.callee, may_suspend: colors.index_get(callee),
+            })
+        }
+    }
+    for slot in slots {
+        let index = indices.get(slot.function_id) ?? -1
+        shards.index_get(assignment.index_get(index)).contexts.push(slot)
+    }
+    for ordinal in 0..count {
+        let mut shard = shards.index_get(ordinal)
+        shard.key = shard_key(shard, count, ordinal)
+        shards.index_set(ordinal, shard)
+    }
+    return Ok(CoroPlan { shards: shards })
+}

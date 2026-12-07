@@ -1,0 +1,131 @@
+package compiler_opt_tests
+
+import stage1.opt.coro_cgu_unlock.{
+    ContextSlotUse, CoroCall, CoroPlanError, CoroSignature, adaptive_coro_shard_count, plan_coro_cgus
+}
+import std.collections.{Vec}
+
+fn signatures(count: i64) -> Vec[CoroSignature] {
+    let list = Vec[CoroSignature].with_capacity(count)
+    for index in 0..count {
+        let id = builtin.bitcast[u64](index)
+        list.push(CoroSignature { id: id, direct_suspend: false, body_hash: id })
+    }
+    return list
+}
+
+@test("signature coloring reaches recursive callers across shards")
+fn suspend_coloring() {
+    let mut fns = signatures(64)
+    defer fns.destroy()
+    fns.index_set(3, CoroSignature { id: 3, direct_suspend: true, body_hash: 3 })
+    let calls = Vec[CoroCall].new()
+    defer calls.destroy()
+    calls.push(CoroCall { caller: 0, callee: 1 })
+    calls.push(CoroCall { caller: 1, callee: 2 })
+    calls.push(CoroCall { caller: 2, callee: 1 })
+    calls.push(CoroCall { caller: 2, callee: 3 })
+    calls.push(CoroCall { caller: 8, callee: 9 })
+    calls.push(CoroCall { caller: 9, callee: 8 })
+    calls.push(CoroCall { caller: 10, callee: 10 })
+    let slots = Vec[ContextSlotUse].new()
+    defer slots.destroy()
+    slots.push(ContextSlotUse { function_id: 1, key: 0, type_hash: 15 })
+    slots.push(ContextSlotUse { function_id: 2, key: 0, type_hash: 15 })
+
+    let plan = plan_coro_cgus(fns, calls, slots, 2) catch { assert(false); return }
+    defer plan.destroy()
+    assert_eq(plan.shards.len(), 4)
+    for shard in plan.shards {
+        for member in shard.functions {
+            assert_eq(member.may_suspend, member.signature.id < 4)
+        }
+        for dependency in shard.imports {
+            assert_eq(dependency.may_suspend, dependency.callee < 4)
+        }
+    }
+    let shard = plan.shards.index_get(2)
+    assert_eq(shard.contexts.index_get(0).type_hash, 15)
+    assert_eq(shard.imports.len(), 2)
+    assert_eq(shard.imports.index_get(0).callee, 1)
+    assert_eq(shard.imports.index_get(1).callee, 3)
+}
+
+@test("CGU partition and cache keys are deterministic with selective invalidation")
+fn partition_determinism() {
+    let mut fns = signatures(64)
+    defer fns.destroy()
+    let calls = Vec[CoroCall].new()
+    defer calls.destroy()
+    calls.push(CoroCall { caller: 0, callee: 1 })
+    calls.push(CoroCall { caller: 1, callee: 2 })
+    let slots = Vec[ContextSlotUse].new()
+    defer slots.destroy()
+    slots.push(ContextSlotUse { function_id: 32, key: 8, type_hash: 10 })
+    slots.push(ContextSlotUse { function_id: 1, key: 7, type_hash: 9 })
+
+    let baseline = plan_coro_cgus(fns, calls, slots, 2) catch { assert(false); return }
+    defer baseline.destroy()
+    fns.reverse()
+    calls.reverse()
+    slots.reverse()
+    let reordered = plan_coro_cgus(fns, calls, slots, 2) catch { assert(false); return }
+    defer reordered.destroy()
+    fns.reverse()
+    fns.index_set(9, CoroSignature { id: 9, direct_suspend: false, body_hash: 100 })
+    let edited = plan_coro_cgus(fns, calls, slots, 2) catch { assert(false); return }
+    defer edited.destroy()
+    fns.index_set(9, CoroSignature { id: 9, direct_suspend: false, body_hash: 9 })
+    fns.index_set(2, CoroSignature { id: 2, direct_suspend: true, body_hash: 2 })
+    let suspended = plan_coro_cgus(fns, calls, slots, 2) catch { assert(false); return }
+    defer suspended.destroy()
+    for shard in 0..4 {
+        let before = baseline.shards.index_get(shard)
+        let after = reordered.shards.index_get(shard)
+        assert_eq(before.key, after.key)
+        for member in 0..before.functions.len() {
+            assert_eq(before.functions.index_get(member).signature.id, after.functions.index_get(member).signature.id)
+        }
+        assert_eq(before.key != edited.shards.index_get(shard).key, shard == 1)
+        assert_eq(before.key != suspended.shards.index_get(shard).key, shard < 3)
+    }
+    assert_eq(adaptive_coro_shard_count(15, 8), 1)
+    assert_eq(adaptive_coro_shard_count(16, 2), 2)
+    assert_eq(adaptive_coro_shard_count(128, 2), 4)
+    assert_eq(adaptive_coro_shard_count(256, 8), 16)
+}
+
+@test("CGU planning rejects unknown endpoints and incompatible context slots")
+fn invalid_contracts() {
+    let fns = signatures(3)
+    defer fns.destroy()
+    let calls = Vec[CoroCall].new()
+    defer calls.destroy()
+    let slots = Vec[ContextSlotUse].new()
+    defer slots.destroy()
+    slots.push(ContextSlotUse { function_id: 2, key: 40, type_hash: 5 })
+    slots.push(ContextSlotUse { function_id: 1, key: 40, type_hash: 6 })
+    match plan_coro_cgus(fns, calls, slots, 2) {
+        Err(CoroPlanError.ContextSlotConflict(key, first, second)) => {
+            assert_eq(key, 40)
+            assert_eq(first, 1)
+            assert_eq(second, 2)
+        },
+        Ok(plan) => { plan.destroy(); assert(false) },
+        _ => assert(false),
+    }
+    slots.clear()
+    calls.push(CoroCall { caller: 2, callee: 99 })
+    match plan_coro_cgus(fns, calls, slots, 2) {
+        Err(CoroPlanError.UnknownFunction(id)) => assert_eq(id, 99),
+        Ok(plan) => { plan.destroy(); assert(false) },
+        _ => assert(false),
+    }
+    calls.clear()
+    fns.push(CoroSignature { id: 1, direct_suspend: false, body_hash: 0 })
+    match plan_coro_cgus(fns, calls, slots, 2) {
+        Err(CoroPlanError.DuplicateFunction(id)) => assert_eq(id, 1),
+        Ok(plan) => { plan.destroy(); assert(false) },
+        _ => assert(false),
+    }
+}
