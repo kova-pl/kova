@@ -1,0 +1,491 @@
+"""Zero-network coverage for scripts/kova_dev.py."""
+
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts/kova_dev.py"
+sys.path.insert(0, str(ROOT / "scripts"))
+import kova_dev
+
+
+def git(root: Path, *arguments: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", "-C", str(root), *arguments],
+        text=True, capture_output=True, check=True,
+    )
+
+
+def sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+FAKE_CMAKE = """\
+#!@@PYTHON@@
+from pathlib import Path
+import os
+import shutil
+import sys
+
+log = Path(os.environ["KOVA_TEST_LOG"])
+with log.open("a", encoding="utf-8") as stream:
+    stream.write(" ".join(sys.argv[1:]) + "\\n")
+
+if "--build" in sys.argv:
+    build = Path(sys.argv[sys.argv.index("--build") + 1])
+    suffix = ".exe" if os.name == "nt" else ""
+    (build / "stage1-bin").mkdir(parents=True, exist_ok=True)
+    compiler = build / f"stage1-bin/keelc{suffix}"
+    compiler.write_text("#!@@PYTHON@@\\nprint('Kova 9.9.9 test')\\n")
+    compiler.chmod(0o755)
+    for name in (f"keelc{suffix}", f"kova{suffix}", f"keelc-stage1{suffix}"):
+        shutil.copyfile(compiler, build / name)
+        (build / name).chmod(0o755)
+    (build / "keel_backend_libs.rsp").write_text("-lm\\n")
+    (build / f"keel-obsd{suffix}").write_text("obsd")
+    for name in ("libkeel_rt.a", "libkeel_rt_sys.a", "libkeel_rt_core.a",
+                 "libkeel_rt_compact.a", "libkeel_crypto_rt.a",
+                 "libkeel_rt_obs_stub.a", "libkeel_llvm_bridge.a"):
+        (build / name).write_bytes(b"!<arch>\\n")
+    (build / "CTestTestfile.cmake").write_text("# tests\\n")
+else:
+    build = Path(sys.argv[sys.argv.index("-B") + 1])
+    build.mkdir(parents=True, exist_ok=True)
+sys.exit(0)
+"""
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.root = self.work / "repo"
+        self.cache = self.work / "cache"
+        self.log = self.work / "commands.log"
+        self.log.write_text("")
+        self.root.mkdir()
+        git(self.root, "init", "-q")
+        git(self.root, "config", "user.name", "Tooling Test")
+        git(self.root, "config", "user.email", "tooling@example.invalid")
+
+        self.write("stage1/compiler.keel", "package compiler\n")
+        self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 1;\n")
+        self.write("native/llvm_bridge/llvm_bridge.h", "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
+        self.write("src/runtime/runtime.c", "int runtime = 1;\n")
+        self.write("include/keel/runtime/rt.h", "#define RT 1\n")
+        self.write("bootstrap.lock", json.dumps(self.lock_document()))
+        self.write("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n")
+        self.write("CMakePresets.json", json.dumps(self.presets()))
+        self.write("scripts/discover_kova_tests.py",
+                   "#!" + sys.executable + "\nimport os\n"
+                   "from pathlib import Path\nimport sys\n"
+                   "Path(os.environ['KOVA_TEST_LOG']).open('a').write("
+                   "'discover ' + ' '.join(sys.argv[1:]) + os.environ.get("
+                   "'KEEL_GLOBAL_CACHE_DIR', '') + '\\n')\n"
+                   "print('discovered ' + ' '.join(sys.argv[1:]))\n")
+        self.bin = self.work / "bin"
+        self.bin.mkdir()
+        self.cmake = self.write_bin(
+            "cmake", FAKE_CMAKE.replace("@@PYTHON@@", sys.executable)
+        )
+        self.write_bin("ctest", """\
+#!{python}
+import os
+from pathlib import Path
+import sys
+with Path(os.environ["KOVA_TEST_LOG"]).open("a") as stream:
+    stream.write("ctest " + " ".join(sys.argv[1:]) + "\\n")
+sys.exit(0)
+""".format(python=sys.executable))
+        git(self.root, "add", ".")
+        git(self.root, "commit", "-q", "-m", "fixture")
+
+    def write(self, relative: str, contents: str | bytes) -> Path:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(contents, str):
+            contents = contents.encode()
+        path.write_bytes(contents)
+        return path
+
+    def write_bin(self, name: str, contents: str) -> Path:
+        path = self.bin / name
+        path.write_text(contents)
+        path.chmod(0o755)
+        return path
+
+    def presets(self) -> dict:
+        host = kova_dev.host_preset()
+        return {
+            "version": 6,
+            "configurePresets": [
+                {"name": "base", "hidden": True, "generator": "Ninja",
+                 "binaryDir": "${sourceDir}/build/${presetName}",
+                 "cacheVariables": {"CMAKE_BUILD_TYPE": "Release"}},
+                {"name": host, "inherits": "base"},
+            ],
+            "buildPresets": [{"name": host, "configurePreset": host}],
+            "testPresets": [{"name": host, "configurePreset": host}],
+        }
+
+    def lock_document(self) -> dict:
+        target = kova_dev.host_target()
+        return {
+            "schema_version": 1,
+            "stage0_version": "v0.4.3",
+            "channel": "stable",
+            "native_abi_version": 1,
+            "artifacts": {
+                name: {
+                    "url": f"file://{(self.work / f'kova-{name}.tar.gz').as_posix()}",
+                    "sha256": "0" * 64,
+                }
+                for name in ("linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64")
+            },
+        }
+
+    def stage0_archive(self, *, tamper: bool = False) -> Path:
+        target = kova_dev.host_target()
+        archive = self.work / f"kova-{target}.tar.gz"
+        suffix = ".exe" if os.name == "nt" else ""
+        payload = f"#!{sys.executable}\nprint('Kova stage0 0.4.3')\n".encode()
+        with tarfile.open(archive, "w:gz") as package:
+            root = tarfile.TarInfo(f"kova-{target}")
+            root.type = tarfile.DIRTYPE
+            root.mode = 0o755
+            package.addfile(root)
+            binary = tarfile.TarInfo(f"kova-{target}/bin/keelc{suffix}")
+            binary.size = len(payload)
+            binary.mode = 0o755
+            package.addfile(binary, io.BytesIO(payload))
+            kova = tarfile.TarInfo(f"kova-{target}/bin/kova{suffix}")
+            kova.size = len(payload)
+            kova.mode = 0o755
+            package.addfile(kova, io.BytesIO(payload))
+        document = self.lock_document()
+        document["artifacts"][target]["sha256"] = (
+            "f" * 64 if tamper else sha256(archive)
+        )
+        self.write("bootstrap.lock", json.dumps(document))
+        git(self.root, "add", "bootstrap.lock")
+        git(self.root, "commit", "-q", "-m", "stage0 digest")
+        return archive
+
+    def environment(self) -> dict[str, str]:
+        environment = {
+            **os.environ,
+            "PATH": str(self.bin) + os.pathsep + os.environ.get("PATH", ""),
+            "KOVA_TEST_LOG": str(self.log),
+            "KOVA_DEV_CACHE_DIR": str(self.cache),
+            "KOVA_DEV_ALLOW_FILE_URLS": "1",
+        }
+        environment.pop("KEEL_GLOBAL_CACHE_DIR", None)
+        environment.pop("KOVA_STAGE0", None)
+        return environment
+
+    def cli(self, *arguments: str) -> subprocess.CompletedProcess:
+        command = [sys.executable, "-B", str(SCRIPT), "--root", str(self.root)]
+        command.extend(arguments)
+        return subprocess.run(
+            command, cwd=self.root, env=self.environment(),
+            text=True, capture_output=True, check=False,
+        )
+
+    def commands(self) -> list[str]:
+        return [line for line in self.log.read_text().splitlines() if line]
+
+    def clear_log(self) -> None:
+        self.log.write_text("")
+
+    def stage0_file(self) -> Path:
+        return self.work / f"kova-{kova_dev.host_target()}.tar.gz"
+
+
+class LockTests(unittest.TestCase):
+    def test_repository_lock_validates(self):
+        result = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "scripts/bootstrap_lock.py"),
+             "validate", "bootstrap.lock"],
+            cwd=ROOT, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads((ROOT / "bootstrap.lock").read_text())
+        self.assertEqual(document["stage0_version"], "v0.4.3")
+        for target in ("macos-arm64", "linux-x86_64", "linux-aarch64", "windows-x86_64"):
+            self.assertRegex(document["artifacts"][target]["sha256"], r"^[0-9a-f]{64}$")
+            self.assertTrue(document["artifacts"][target]["url"].startswith(
+                "https://github.com/kova-pl/kova/releases/download/v0.4.3/"
+            ))
+
+
+class Stage0Tests(Fixture):
+    def test_ensure_stage0_file_url_and_digest(self):
+        self.stage0_archive()
+        result = self.cli("ensure-stage0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("keelc=", result.stdout)
+        with patch.dict(os.environ, {"KOVA_DEV_ALLOW_FILE_URLS": "1"}):
+            lock = kova_dev.load_lock(self.root)
+        compiler = kova_dev.stage0_path(self.cache, lock, kova_dev.host_target())
+        self.assertIsNotNone(compiler)
+        self.assertTrue(compiler.is_file())
+
+    def test_ensure_stage0_rejects_tampered_digest(self):
+        self.stage0_archive(tamper=True)
+        result = self.cli("ensure-stage0")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("SHA-256 mismatch", result.stderr)
+        with patch.dict(os.environ, {"KOVA_DEV_ALLOW_FILE_URLS": "1"}):
+            lock = kova_dev.load_lock(self.root)
+        self.assertIsNone(kova_dev.stage0_path(self.cache, lock, kova_dev.host_target()))
+
+    def test_ensure_stage0_offline_miss(self):
+        result = self.cli("ensure-stage0", "--offline")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--offline", result.stderr)
+
+    def test_stage0_override(self):
+        compiler = self.write_bin("custom-keelc", "#!" + sys.executable + "\nprint('custom')\n")
+        environment = {**self.environment(), "KOVA_STAGE0": str(compiler)}
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "ensure-stage0"],
+            cwd=self.root, env=environment, text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(str(compiler), result.stdout)
+
+
+class StatusTests(Fixture):
+    def test_status_json_reports_misses_then_hits(self):
+        result = self.cli("status", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        document = json.loads(result.stdout)
+        for name in ("stage0", "native_sdk", "compiler", "runtime"):
+            self.assertEqual(document[name]["state"], "MISS")
+        self.assertIn("compiler_cache_key", document["keys"])
+        self.assertIn("runtime_cache_key", document["keys"])
+        self.assertIn("native_bridge_key", document["keys"])
+        self.assertEqual(document["global_cas"]["files"], 0)
+
+    def test_native_key_tracks_bridge_and_abi_not_stage1(self):
+        with patch.dict(os.environ, {"KOVA_DEV_ALLOW_FILE_URLS": "1"}):
+            lock = kova_dev.load_lock(self.root)
+        baseline = kova_dev.native_bridge_key(self.root, lock)
+        self.write("stage1/compiler.keel", "package compiler\n// changed\n")
+        self.assertEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
+        self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 2;\n")
+        self.assertNotEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
+
+
+class EnsureStage0Tests(Fixture):
+    def test_build_population_and_warm_hit(self):
+        self.stage0_archive()
+        result = self.cli("build", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.commands()), 2, self.commands())
+        summary = json.loads(result.stdout)
+        self.assertTrue(summary["cmake"])
+        self.assertEqual(summary["layers"]["compiler"], "MISS")
+        status = json.loads(self.cli("status", "--json").stdout)
+        for layer in ("stage0", "native_sdk", "compiler", "runtime"):
+            self.assertEqual(status[layer]["state"], "HIT", layer)
+
+        self.clear_log()
+        result = self.cli("build", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.commands(), [], "warm build must not invoke cmake")
+        summary = json.loads(result.stdout)
+        self.assertTrue(summary["fast"])
+        self.assertLess(summary["wall_ms"], 1000)
+        build = self.root / "build" / kova_dev.host_preset()
+        self.assertTrue((build / "stage1-bin/keelc").is_file())
+        self.assertTrue((build / "bootstrap-receipt.json").is_file())
+        receipt = json.loads((build / "bootstrap-receipt.json").read_text())
+        self.assertEqual(
+            receipt["compiler_cache_key"],
+            status["keys"]["compiler_cache_key"],
+        )
+        self.assertTrue(os.access(build / "keelc", os.X_OK))
+
+    def test_stage1_edit_keeps_other_keys_hit(self):
+        self.stage0_archive()
+        self.assertEqual(self.cli("build").returncode, 0)
+        baseline = json.loads(self.cli("status", "--json").stdout)
+        self.write("stage1/compiler.keel", "package compiler\n// compiler edit\n")
+        self.clear_log()
+        result = self.cli("build", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        status = json.loads(self.cli("status", "--json").stdout)
+        self.assertNotEqual(
+            baseline["keys"]["compiler_cache_key"], status["keys"]["compiler_cache_key"]
+        )
+        self.assertEqual(
+            baseline["keys"]["native_bridge_key"], status["keys"]["native_bridge_key"]
+        )
+        self.assertEqual(
+            baseline["keys"]["runtime_cache_key"], status["keys"]["runtime_cache_key"]
+        )
+        self.assertEqual(baseline["native_sdk"]["state"], "HIT")
+        self.assertEqual(baseline["runtime"]["state"], "HIT")
+        # The edited compiler key starts as a miss, then the build repopulates it.
+        self.assertEqual(summary["layers"]["compiler"], "MISS")
+        self.assertEqual(summary["layers"]["native_sdk"], "HIT")
+        self.assertEqual(summary["layers"]["runtime"], "HIT")
+        self.assertEqual(status["compiler"]["state"], "HIT")
+        self.assertEqual(status["native_sdk"]["state"], "HIT")
+        self.assertEqual(status["runtime"]["state"], "HIT")
+        command = " ".join(summary["command"])
+        self.assertIn("-DKEEL_PREBUILT_LLVM_BRIDGE=", command)
+        self.assertNotIn("-DKEEL_PREBUILT_LLVM_BRIDGE= ", command)
+        bridge = [
+            argument for argument in summary["command"]
+            if argument.startswith("-DKEEL_PREBUILT_LLVM_BRIDGE=")
+        ]
+        self.assertTrue(bridge and bridge[0].split("=", 1)[1])
+
+    def test_runtime_edit_keeps_compiler_hit(self):
+        self.stage0_archive()
+        self.assertEqual(self.cli("build").returncode, 0)
+        baseline = json.loads(self.cli("status", "--json").stdout)
+        self.write("src/runtime/runtime.c", "int runtime = 2;\n")
+        before = json.loads(self.cli("status", "--json").stdout)
+        self.clear_log()
+        result = self.cli("build", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = json.loads(self.cli("status", "--json").stdout)
+        self.assertEqual(
+            baseline["keys"]["compiler_cache_key"], status["keys"]["compiler_cache_key"]
+        )
+        self.assertNotEqual(
+            baseline["keys"]["runtime_cache_key"], status["keys"]["runtime_cache_key"]
+        )
+        self.assertEqual(before["runtime"]["state"], "MISS")
+        self.assertEqual(status["compiler"]["state"], "HIT")
+        self.assertEqual(status["native_sdk"]["state"], "HIT")
+        self.assertEqual(status["runtime"]["state"], "HIT")
+
+    def test_no_cache_skips_restore_and_population(self):
+        self.stage0_archive()
+        self.assertEqual(self.cli("build").returncode, 0)
+        status = json.loads(self.cli("status", "--json").stdout)
+        self.clear_log()
+        result = self.cli("build", "--json", "--no-cache")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.commands()), 2)
+        summary = json.loads(result.stdout)
+        self.assertFalse(summary["restored"])
+        self.assertEqual(summary["populated"], {})
+        after = json.loads(self.cli("status", "--json").stdout)
+        self.assertEqual(after["keys"], status["keys"])
+
+    def test_cold_seed_clears_prebuilt_options(self):
+        result = self.cli("build", "--dry-run", "--json", "--cold-seed")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", summary["command"])
+        for option in (
+            "-DKEEL_PREBUILT_KEELC=",
+            "-DKEEL_PREBUILT_STAGE1_COMPILER=",
+            "-DKEEL_PREBUILT_LLVM_BRIDGE=",
+            "-DKEEL_PREBUILT_RUNTIME_DIR=",
+        ):
+            self.assertIn(option, summary["command"])
+
+    def test_offline_without_stage0_fails_cleanly(self):
+        result = self.cli("build", "--offline")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("--offline", result.stderr)
+
+    def test_global_cache_and_ccache_export(self):
+        self.stage0_archive()
+        result = self.cli("build", "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        self.assertIn(str(self.cache / "cas"), summary["global_cache_dir"])
+        for name in ("sccache", "ccache"):
+            self.write_bin(name, "#!" + sys.executable + "\npass\n")
+        self.clear_log()
+        result = self.cli("build", "--json", "--no-cache")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summary = json.loads(result.stdout)
+        launcher = any(
+            "CMAKE_C_COMPILER_LAUNCHER=" in argument
+            and str(self.bin) in argument
+            for argument in summary["command"]
+        )
+        self.assertTrue(launcher, summary["command"])
+
+
+class TestCommandTests(Fixture):
+    def test_parallel_ctest_and_kova_discovery(self):
+        self.stage0_archive()
+        result = self.cli("test", "--parallel", "3", "--timeout", "42")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        commands = self.commands()
+        ctest = [line for line in commands if line.startswith("ctest")]
+        self.assertEqual(len(ctest), 1)
+        self.assertIn("--parallel 3", ctest[0])
+        self.assertIn("--timeout 42", ctest[0])
+        kova = [line for line in commands if line.startswith("discover ")]
+        self.assertEqual(len(kova), 1)
+        self.assertIn("--parallel 3", kova[0])
+        self.assertIn(str(self.cache / "cas"), kova[0])
+
+    def test_no_build_skips_cache_restore(self):
+        result = self.cli("test", "--no-build", "--suite", "ctest")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.commands()), 1)
+
+
+class CleanTests(Fixture):
+    def test_prune_oldest_slots(self):
+        keys = [f"{index:064x}" for index in range(1, 6)]
+        for index, key in enumerate(keys):
+            kova_dev.publish_slot(
+                self.cache, "compiler", key,
+                [(self.write(f"artifact-{index}.keel", "artifact"), "keelc")],
+            )
+            metadata = self.cache / "compiler" / key / kova_dev.METADATA
+            document = json.loads(metadata.read_text())
+            document["created"] = index
+            metadata.write_text(json.dumps(document))
+        result = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "clean", "--keep", "3",
+             "--cache-dir", str(self.cache)],
+            cwd=self.root, env=self.environment(),
+            text=True, capture_output=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        removed = json.loads(result.stdout)
+        self.assertEqual(sorted(removed["compiler"]), sorted(keys[:2]))
+        remaining = sorted(
+            path.name for path in (self.cache / "compiler").iterdir()
+            if not path.name.startswith(".")
+        )
+        self.assertEqual(remaining, sorted(keys[2:]))
+
+
+if __name__ == "__main__":
+    unittest.main()
