@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "keel/runtime/rt_debug.h"
+#include "rt_crc32.h"
 #include "keel/runtime/rt_internal.h"
 #include "rt_atomic.h"
 
@@ -259,7 +260,7 @@ static const char* discovery_image_name(const char* path) {
 }
 #endif
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
 static void hex_bytes(char* out, size_t size, const uint8_t* bytes, size_t count) {
     static const char digits[] = "0123456789abcdef";
     if (size == 0) return;
@@ -271,6 +272,9 @@ static void hex_bytes(char* out, size_t size, const uint8_t* bytes, size_t count
     out[used] = '\0';
 }
 
+#endif
+
+#if defined(__APPLE__)
 static void scan_macho_image(const struct mach_header* header, const char* path, uint32_t flags) {
     if (!header) return;
     const bool is64 = header->magic == MH_MAGIC_64;
@@ -319,17 +323,6 @@ static void discover_images(void) {
     }
 }
 #elif defined(__linux__)
-static void hex_bytes(char* out, size_t size, const uint8_t* bytes, size_t count) {
-    static const char digits[] = "0123456789abcdef";
-    if (size == 0) return;
-    size_t used = 0;
-    for (size_t index = 0; index < count && used + 2 < size; ++index) {
-        out[used++] = digits[bytes[index] >> 4];
-        out[used++] = digits[bytes[index] & 0x0f];
-    }
-    out[used] = '\0';
-}
-
 static uint32_t linux_discovered;
 
 static int discover_phdr(struct dl_phdr_info* info, size_t info_size, void* data) {
@@ -699,17 +692,6 @@ static uint64_t read_le(const uint8_t** src, size_t bytes) {
     return value;
 }
 
-static uint32_t checksum(const uint8_t* data, size_t size) {
-    uint32_t crc = UINT32_MAX;
-    while (size--) {
-        crc ^= *data++;
-        for (unsigned bit = 0; bit < 8; ++bit) {
-            crc = (crc >> 1) ^ (UINT32_C(0xedb88320) & (0u - (crc & 1u)));
-        }
-    }
-    return ~crc;
-}
-
 bool keel_debug_packet_encode(const keel_crash_packet_t* packet, uint8_t* wire, size_t size) {
     if (!valid_packet(packet) || !wire || size < KEEL_CRASH_PACKET_WIRE_SIZE) return false;
     memset(wire, 0, KEEL_CRASH_PACKET_WIRE_SIZE);
@@ -730,14 +712,14 @@ bool keel_debug_packet_encode(const keel_crash_packet_t* packet, uint8_t* wire, 
         write_le(&cursor, i < packet->frame_count ? packet->frames[i] : 0, 8);
     }
     write_le(&cursor, packet->module_base, 8);
-    write_le(&cursor, checksum(wire, (size_t)(cursor - wire)), 4);
+    write_le(&cursor, keel_crc32(wire, (size_t)(cursor - wire)), 4);
     return true;
 }
 
 bool keel_debug_packet_decode(keel_crash_packet_t* out, const uint8_t* wire, size_t size) {
     if (!out || !wire || size != KEEL_CRASH_PACKET_WIRE_SIZE) return false;
     const uint8_t* check = wire + size - 4;
-    if (read_le(&check, 4) != checksum(wire, size - 4)) return false;
+    if (read_le(&check, 4) != keel_crc32(wire, size - 4)) return false;
     const uint8_t* cursor = wire;
     keel_crash_packet_t packet = {0};
     packet.magic = (uint32_t)read_le(&cursor, 4);
@@ -822,7 +804,7 @@ bool keel_debug_packet_v2_encode(const keel_crash_packet_v2_t* packet, uint8_t* 
     if (!valid_packet_v2(packet) || !wire || size < KEEL_CRASH_PACKET_V2_WIRE_SIZE) return false;
     memset(wire, 0, KEEL_CRASH_PACKET_V2_WIRE_SIZE);
     uint8_t* cursor = encode_v2_payload(packet, wire, packet->magic, packet->version);
-    write_le(&cursor, checksum(wire, (size_t)(cursor - wire)), 4);
+    write_le(&cursor, keel_crc32(wire, (size_t)(cursor - wire)), 4);
     return true;
 }
 
@@ -877,7 +859,7 @@ static const uint8_t* decode_v2_payload(keel_crash_packet_v2_t* out, const uint8
 bool keel_debug_packet_v2_decode(keel_crash_packet_v2_t* out, const uint8_t* wire, size_t size) {
     if (!out || !wire || size != KEEL_CRASH_PACKET_V2_WIRE_SIZE) return false;
     const uint8_t* check = wire + size - 4;
-    if (read_le(&check, 4) != checksum(wire, size - 4)) return false;
+    if (read_le(&check, 4) != keel_crc32(wire, size - 4)) return false;
     return decode_v2_payload(out, wire, KEEL_CRASH_PACKET_MAGIC, KEEL_CRASH_PACKET_V2_VERSION)
            != NULL;
 }
@@ -897,7 +879,7 @@ bool keel_debug_fatal_trap_packet_encode(const keel_fatal_trap_packet_v1_t* pack
     write_le(&cursor, summary->cleanup_top_kind, 4);
     write_le(&cursor, summary->async_site_id, 8);
     write_le(&cursor, summary->flight_seq, 8);
-    write_le(&cursor, checksum(wire, (size_t)(cursor - wire)), 4);
+    write_le(&cursor, keel_crc32(wire, (size_t)(cursor - wire)), 4);
     return true;
 }
 
@@ -905,7 +887,7 @@ bool keel_debug_fatal_trap_packet_decode(keel_fatal_trap_packet_v1_t* out,
                                         const uint8_t* wire, size_t size) {
     if (!out || !wire || size != KEEL_FATAL_TRAP_PACKET_V1_WIRE_SIZE) return false;
     const uint8_t* check = wire + size - 4;
-    if (read_le(&check, 4) != checksum(wire, size - 4)) return false;
+    if (read_le(&check, 4) != keel_crc32(wire, size - 4)) return false;
     keel_fatal_trap_packet_v1_t packet;
     const uint8_t* cursor = decode_v2_payload(&packet.crash, wire, KEEL_FATAL_TRAP_MAGIC,
                                                KEEL_FATAL_TRAP_VERSION);

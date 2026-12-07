@@ -7,6 +7,7 @@
 #endif
 
 #include "keel/runtime/rt_sql.h"
+#include "rt_crc32.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -580,22 +581,6 @@ static int64_t signed_bits(uint64_t bits) {
     return INT64_MIN + (int64_t)(bits - (UINT64_C(1) << 63));
 }
 
-static uint32_t checksum(const unsigned char* data, size_t len) {
-    static const uint32_t nibble[] = {
-        0x00000000, 0x1db71064, 0x3b6e20c8, 0x26d930ac,
-        0x76dc4190, 0x6b6b51f4, 0x4db26158, 0x5005713c,
-        0xedb88320, 0xf00f9344, 0xd6d6a3e8, 0xcb61b38c,
-        0x9b64c2b0, 0x86d3d2d4, 0xa00ae278, 0xbdbdf21c,
-    };
-    uint32_t crc = UINT32_MAX;
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
-        crc = nibble[crc & 15] ^ (crc >> 4);
-        crc = nibble[crc & 15] ^ (crc >> 4);
-    }
-    return ~crc;
-}
-
 typedef struct {
     unsigned char* data;
     size_t len;
@@ -821,7 +806,7 @@ static bool wal_replay(Db* db, int64_t size, Buffer* latest) {
             fail("cannot read WAL header");
             return false;
         }
-        if (memcmp(header, "KSL1", 4) != 0 || checksum(header, 12) != get_le(header + 12, 4)) {
+        if (memcmp(header, "KSL1", 4) != 0 || keel_crc32(header, 12) != get_le(header + 12, 4)) {
             fail("invalid WAL header or checksum");
             return false;
         }
@@ -844,7 +829,7 @@ static bool wal_replay(Db* db, int64_t size, Buffer* latest) {
             fail("cannot read WAL snapshot");
             return false;
         }
-        if (memcmp(footer + 4, "DONE", 4) != 0 || checksum(data, latest->len) != get_le(footer, 4)) {
+        if (memcmp(footer + 4, "DONE", 4) != 0 || keel_crc32(data, latest->len) != get_le(footer, 4)) {
             fail("invalid WAL snapshot checksum");
             return false;
         }
@@ -889,9 +874,9 @@ static bool wal_append(Db* db, const Snapshot* state) {
     unsigned char header[WAL_HEADER_SIZE];
     memcpy(header, "KSL1", 4);
     put_le(header + 4, 8, payload.len);
-    put_le(header + 12, 4, checksum(header, 12));
+    put_le(header + 12, 4, keel_crc32(header, 12));
     unsigned char footer[WAL_FOOTER_SIZE];
-    put_le(footer, 4, checksum(payload.data, payload.len));
+    put_le(footer, 4, keel_crc32(payload.data, payload.len));
     memcpy(footer + 4, "DONE", 4);
 
     /* Flush the checked snapshot before appending its commit footer. A

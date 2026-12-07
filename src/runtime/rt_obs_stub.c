@@ -9,6 +9,7 @@
 #endif
 
 #include "keel/runtime/rt_obs_stub.h"
+#include "rt_crc32.h"
 #include "rt_atomic.h"
 
 #include <stdlib.h>
@@ -81,21 +82,12 @@ _Static_assert(offsetof(keel_obs_entity_snap_t, async_sites) == 52,
 _Static_assert(offsetof(keel_obs_entity_snap_t, async_sites) + sizeof(((keel_obs_entity_snap_t*)0)->async_sites)
                == KEEL_OBS_ENTITY_WIRE_BYTES, "entity snapshot wire size");
 
-static uint32_t crc_bytes(uint32_t crc, const unsigned char *bytes, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= bytes[i];
-        for (unsigned bit = 0; bit < 8; ++bit)
-            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
-    }
-    return crc;
-}
-
 uint32_t keel_obs_wire_crc32(const keel_obs_wire_hdr_t *header, const void *payload) {
     const uint32_t zero = 0;
-    uint32_t crc = crc_bytes(UINT32_MAX, (const unsigned char *)header,
-                             offsetof(keel_obs_wire_hdr_t, crc32));
-    crc = crc_bytes(crc, (const unsigned char *)&zero, sizeof(zero));
-    return ~crc_bytes(crc, payload, header->payload_len);
+    uint32_t crc = keel_crc32_update(UINT32_MAX, header,
+                                     offsetof(keel_obs_wire_hdr_t, crc32));
+    crc = keel_crc32_update(crc, &zero, sizeof(zero));
+    return ~keel_crc32_update(crc, payload, header->payload_len);
 }
 
 bool keel_obs_pred_verify(const keel_obs_pred_insn_t *plan, uint32_t count,
