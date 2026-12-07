@@ -173,6 +173,13 @@ static void test_elf_note_mapping(void) {
     elf_file_mapping_t note = {0x1010, 0x2010, 16, 16};
     require(keel_debug_elf_note_data(slide, &note, &load, true) == mapped + 16,
             "readable file-backed ELF note was skipped");
+    note.memsz = load.memsz - (note.vaddr - load.vaddr);
+    require(keel_debug_elf_note_data(slide, &note, &load, true) == mapped + 16,
+            "ELF note ending at the load's virtual boundary was skipped");
+    ++note.memsz;
+    require(!keel_debug_elf_note_data(slide, &note, &load, true),
+            "ELF note extended beyond the load's virtual range");
+    note.memsz = note.filesz;
     require(!keel_debug_elf_note_data(slide, &note, &load, false),
             "ELF note was accepted in an unreadable load");
     note.vaddr = 0x2020;

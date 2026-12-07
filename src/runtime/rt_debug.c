@@ -310,8 +310,12 @@ const uint8_t* keel_debug_elf_note_data(uintptr_t slide, const elf_file_mapping_
         vaddr > UINTPTR_MAX - slide)
         return NULL;
 
+    if (load->memsz > UINT64_MAX - load->vaddr ||
+        note->memsz > load->memsz - (vaddr - load->vaddr))
+        return NULL;
+
     const uintptr_t address = slide + (uintptr_t)vaddr;
-    if (note->filesz > UINTPTR_MAX - address) return NULL;
+    if (note->memsz > UINTPTR_MAX - address) return NULL;
     return (const uint8_t*)address;
 }
 
