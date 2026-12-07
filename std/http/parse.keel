@@ -5,7 +5,7 @@ package std.http
 import std.text
 import std.fmt
 import std.bytes.{Bytes}
-import std.internal.rt.{bytes_append_span, bytes_text, string_base}
+import std.internal.rt.{keel_buf_as_str, keel_buf_free, keel_buf_new, keel_buf_push_byte, string_base}
 import types
 import octets
 
@@ -403,7 +403,7 @@ pub fn decode_http_chunks(raw: String, offset: i64) -> Result[String, HttpErr] {
     let capacity = if size - offset < max_body_bytes() { size - offset } else { max_body_bytes() }
     let output = Bytes.with_capacity(capacity) catch { return Err(HttpErr.MessageTooLarge) }
     defer output.destroy()
-    let buffer = output.runtime_handle()
+    let destination = builtin.lossy_to[i64](builtin.addr(output.as_mut_ptr()))
     let mut pos = offset
     let mut total = 0
     while true {
@@ -413,19 +413,36 @@ pub fn decode_http_chunks(raw: String, offset: i64) -> Result[String, HttpErr] {
         if count == 0 {
             try http_check_trailers(address, pos, size)
             if total == 0 { return Ok("") }
-            let text = bytes_text(buffer, total)
-            if http_wire_empty(text) { return Err(HttpErr.MessageTooLarge) }
+            output.set_len(total)
+            let text = output.to_str() catch { return chunk_text(destination, total) }
             return Ok(text)
         }
         if count + 2 > size - pos { return Err(HttpErr.Incomplete) }
         if !scan_payload(address, pos, pos + count) { return Err(HttpErr.Malformed) }
-        if !bytes_append_span(buffer, raw, pos, pos + count) {
-            return Err(HttpErr.Malformed)
+        // The payload fits the buffer reserved for the bounded wire size.
+        let mut index = 0
+        while index < count {
+            unsafe { ptr_store[u8](destination, total + index, ptr_load[u8](address, pos + index)) }
+            index += 1
         }
         total += count
         pos += count + 2
     }
     return Err(HttpErr.Incomplete)
+}
+
+// The wire accepts non-NUL octets even when the decoded payload is not UTF-8.
+fn chunk_text(address: i64, size: i64) -> Result[String, HttpErr] {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut index = 0
+    while index < size {
+        unsafe { keel_buf_push_byte(buffer, scan_byte(address, index)) }
+        index += 1
+    }
+    let text = unsafe { keel_buf_as_str(buffer) }
+    if byte_len(text) != size { return Err(HttpErr.OutOfMemory) }
+    return Ok(text + "")
 }
 
 // Empty entries are skipped. The encoder appends the sole terminal chunk.
