@@ -1097,6 +1097,9 @@ foreach(_fixture IN ITEMS cmap frozen)
     set_tests_properties(keelc_std_${_fixture}_publication PROPERTIES TIMEOUT 120)
 endforeach()
 
+# These fixtures exercise library behavior. Avoid fingerprinting a large static
+# compiler for every invocation, especially in emulated Debug builds.
+set(_keel_library_conformance_env "KEEL_FRONTEND_CACHE=0;KEEL_CGU_CACHE=0")
 foreach(_fixture IN ITEMS
     rt_atomic_nosuspend
     rt_sys_posix
@@ -1116,7 +1119,8 @@ foreach(_fixture IN ITEMS
     get_filename_component(_name "${_fixture}" NAME)
     add_test(NAME keelc_${_name} COMMAND "${_keel_public_exe}" test
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/conformance/${_fixture}.keel")
-    set_tests_properties(keelc_${_name} PROPERTIES TIMEOUT 120)
+    set_tests_properties(keelc_${_name} PROPERTIES TIMEOUT 120
+        ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
 
 add_test(NAME keelc_std_crypto_ed25519 COMMAND "${_keel_public_exe}" run
@@ -1126,12 +1130,14 @@ add_test(NAME keelc_std_config_codecs
     COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/issues/075_codec_config/verify.py"
         --keelc "${_keel_public_exe}")
-set_tests_properties(keelc_std_config_codecs PROPERTIES TIMEOUT 120)
+set_tests_properties(keelc_std_config_codecs PROPERTIES TIMEOUT 120
+    ENVIRONMENT "${_keel_library_conformance_env}")
 
 foreach(_suite IN ITEMS codec security_fuzz)
     add_test(NAME keelc_std_compress_${_suite} COMMAND "${_keel_public_exe}" test
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/std_compress/compress_${_suite}_test.keel")
-    set_tests_properties(keelc_std_compress_${_suite} PROPERTIES TIMEOUT 240)
+    set_tests_properties(keelc_std_compress_${_suite} PROPERTIES TIMEOUT 240
+        ENVIRONMENT "${_keel_library_conformance_env}")
 endforeach()
 
 add_test(NAME keelc_issue071_err_tree COMMAND "${_keel_public_exe}" run
