@@ -18,6 +18,7 @@
 #else
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <time.h>
 #include <unistd.h>
 #endif
@@ -123,15 +124,21 @@ static void join_worker(worker_t* worker) {
 }
 
 static void sleep_us(long micros) {
-#ifdef _WIN32
     if (micros < 1000) {
+        /* Coarse sleep timers can stretch a fragmented request past the
+         * progress deadline before the fixture finishes sending it. */
         const uint64_t deadline = keel_monotonic_now_ns() + (uint64_t)micros * 1000;
         do {
+#ifdef _WIN32
             SwitchToThread();
+#else
+            sched_yield();
+#endif
         } while (keel_monotonic_now_ns() < deadline);
-    } else {
-        Sleep((DWORD)(micros / 1000));
+        return;
     }
+#ifdef _WIN32
+    Sleep((DWORD)(micros / 1000));
 #else
     struct timespec delay = {micros / 1000000, (micros % 1000000) * 1000};
     while (nanosleep(&delay, &delay) != 0) {
