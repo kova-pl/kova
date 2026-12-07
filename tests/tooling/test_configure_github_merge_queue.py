@@ -108,7 +108,9 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertIn("push", data["on"])
                 self.assertIn("pull_request", data["on"])
                 self.assertEqual(data["concurrency"], {
-                    "group": "${{ github.workflow }}-${{ github.ref }}",
+                    "group": "${{ github.workflow }}-${{ github.ref }}"
+                             "${{ github.event_name != 'pull_request' && "
+                             "format('-{0}-{1}', github.run_id, github.run_attempt) || '' }}",
                     "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
                 })
             self.assertIn("merge_group:\n    types: [checks_requested]", text)
