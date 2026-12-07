@@ -176,16 +176,18 @@ class KeysTests(RepositoryFixture):
         )
         self.assertEqual(
             keys["cas_action_key"],
-            "kova-cas-v1-macos-aarch64-"
+            "kova-cas-v2-macos-aarch64-Release-"
             + keys["compiler_cache_key"][:16]
             + "-"
-            + keys["runtime_cache_key"][:16],
+            + keys["runtime_cache_key"][:16]
+            + "-"
+            + keys["native_bridge_key"][:16],
         )
-        self.assertEqual(keys["cas_restore_prefix"], "kova-cas-v1-macos-aarch64-")
+        self.assertEqual(keys["cas_restore_prefix"], "kova-cas-v2-macos-aarch64-Release-")
 
         linux = self.keys("--os", "linux", "--arch", "x86_64", "--build-type", "Debug")
         self.assertIn("kova-compiler-v1-linux-x86_64-Debug-", linux["compiler_action_key"])
-        self.assertEqual(linux["cas_restore_prefix"], "kova-cas-v1-linux-x86_64-")
+        self.assertEqual(linux["cas_restore_prefix"], "kova-cas-v2-linux-x86_64-Debug-")
 
     def test_github_output_appends_when_environment_is_set(self):
         destination = self.root / "github-output"

@@ -36,7 +36,10 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertIn("--build-type Release --github-output", keys["run"])
         self.assertIn("runner.os == 'Windows' && 'python' || 'python3'", keys["run"])
         self.assertEqual(keys["env"]["KEEL_GLOBAL_CACHE_DIR"], CAS_DIR)
+        self.assertEqual(keys["env"]["KEEL_BRIDGE_WORKER_CACHE_DIR"],
+                         "${{ runner.temp }}/kova-ci-bridge-workers")
         self.assertIn("KEEL_GLOBAL_CACHE_DIR=%s", keys["run"])
+        self.assertIn("KEEL_BRIDGE_WORKER_CACHE_DIR=%s", keys["run"])
         self.assertIn("KEEL_CGU_CACHE=1", keys["run"])
         self.assertIn("$GITHUB_ENV", keys["run"])
 
@@ -76,7 +79,7 @@ class WorkflowCacheTests(unittest.TestCase):
         })
         self.assertLess(steps.index(cas), steps.index(build))
         prune = by_id["prune-cas"]
-        self.assertIn('ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" --max-mb 512',
+        self.assertIn('ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" --max-mb 480',
                       prune["run"])
         self.assertEqual(prune["if"], "steps.cache-cas.outputs.cache-hit != 'true'")
         self.assertLess(steps.index(test), steps.index(prune))
