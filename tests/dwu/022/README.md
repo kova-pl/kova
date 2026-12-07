@@ -73,7 +73,10 @@ caches and removes them afterward.
 The host owns the full acceptance run with its isolated toolchain/environment:
 
 ```sh
-cmake --preset macos-arm64-release
+cmake --preset macos-arm64-release -DKEEL_LLVM_RELEASE=ON \
+  -DLLVM_DIR="$LLVM_INSTALL/lib/cmake/llvm" -DLLD_DIR="$LLVM_INSTALL/lib/cmake/lld" \
+  -DKEEL_WASM_CLANG="$(brew --prefix llvm)/bin/clang" \
+  -DKEEL_WASM_AR="$(brew --prefix llvm)/bin/llvm-ar"
 cmake --build --preset macos-arm64-release
 ctest --preset macos-arm64-release --output-on-failure
 ```

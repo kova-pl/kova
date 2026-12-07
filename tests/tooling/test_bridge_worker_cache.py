@@ -21,9 +21,9 @@ class BridgeWorkerCacheTests(unittest.TestCase):
             artifacts = (Path(probe), Path(kova))
         probe, kova = (path.resolve(strict=True) for path in artifacts)
 
-        with tempfile.TemporaryDirectory(prefix="bridge worker café % ") as directory:
+        with tempfile.TemporaryDirectory(prefix="bridge worker % ") as directory:
             root = Path(directory).resolve()
-            temp = root / "temp"
+            temp = root / "temp café"
             temp.mkdir()
             cache = root / "legacy worker cache"
             cache.mkdir()
@@ -31,6 +31,7 @@ class BridgeWorkerCacheTests(unittest.TestCase):
             old_worker.write_bytes(b"old worker image")
             global_cache = root / "global cache"
             env = dict(os.environ, TMPDIR=str(temp), TMP=str(temp), TEMP=str(temp),
+                       KEEL_SOURCE_ROOT=str(Path(__file__).resolve().parents[2]),
                        KEEL_BRIDGE_WORKER_CACHE_DIR=str(cache),
                        KEEL_GLOBAL_CACHE_DIR=str(global_cache), KEEL_NO_CACHE="1")
             for key in ("KOVA_LLVM_BRIDGE_WORKER_EXE", "KEEL_BRIDGE_WORKER_NO_CACHE"):
@@ -51,14 +52,14 @@ class BridgeWorkerCacheTests(unittest.TestCase):
                 list(pool.map(emit, range(4)))
             self.assertFalse(global_cache.exists())
 
-            request = root / "missing request"
+            request = temp / "missing request"
             worker = subprocess.run([kova, "__internal_llvm_worker", request], env=env,
                                     capture_output=True, timeout=60)
             self.assertEqual(worker.returncode, 69, worker.stderr)
             self.assertIn(b"cannot read LLVM worker request", worker.stderr)
 
             source = root / "main.keel"
-            source.write_text("fn main() -> i32 { return 42 }\n", encoding="utf-8")
+            source.write_text("fn main() -> i64 { return 42 }\n", encoding="utf-8")
             output = root / ("hello.exe" if os.name == "nt" else "hello")
             subprocess.run([kova, "build", source.name, "--release", "-o", output.name],
                            cwd=root, env=env, check=True, timeout=60)
