@@ -4,7 +4,7 @@ import std.bytes.{Bytes}
 import std.collections.{HashMap, Vec}
 import std.text.scan.{byte_len}
 import state_schema_v1.{StateSnapshotKind, STATE_SCHEMA_HEADER_BYTES, state_schema_write_header, state_schema_open_header}
-import std.compress.{DecompressLimits, lz4_block_compress_bytes, lz4_block_decompress_into}
+import std.compress.{DecompressLimits, lz4_block_compress_into, lz4_block_decompress_into}
 
 const KBIR_MAGIC: u64 = 0x0000015249424b
 const KBIR_VERSION: u64 = 1
@@ -425,22 +425,25 @@ pub fn open_kbir_snapshot(data: Bytes) -> Result[KbirView, KbirError] {
 // The cache verifies the content address before calling the decoder.
 pub fn encode_compiler_snapshot(kind: StateSnapshotKind, text: String, limit: i64) -> Result[Bytes, KbirError] {
     if text.len == 0 || text.len > limit { return Err(KbirError.TooLarge) }
-    let input = Bytes.from_str(text) catch { return Err(KbirError.OutOfMemory) }
+    let input = Bytes.owned_from_str(text) catch { return Err(KbirError.OutOfMemory) }
     defer input.destroy()
-    let packed = lz4_block_compress_bytes(input) catch { return Err(KbirError.OutOfMemory) }
-    defer packed.destroy()
-    let out = Bytes.with_capacity(STATE_SCHEMA_HEADER_BYTES + packed.len()) catch { return Err(KbirError.OutOfMemory) }
+    let out = Bytes.owned_with_capacity(STATE_SCHEMA_HEADER_BYTES + text.len + text.len / 255 + 16) catch {
+        return Err(KbirError.OutOfMemory)
+    }
     let mut success = false
     defer { if !success { out.destroy() } }
-    state_schema_write_header(out, kind, text.len, packed.len()) catch { return Err(KbirError.InvalidLayout) }
-    out.append_bytes(packed) catch { return Err(KbirError.OutOfMemory) }
+    out.set_len(STATE_SCHEMA_HEADER_BYTES)
+    lz4_block_compress_into(out, input, 0, input.len()) catch { return Err(KbirError.OutOfMemory) }
+    state_schema_write_header(out, kind, text.len, out.len() - STATE_SCHEMA_HEADER_BYTES) catch {
+        return Err(KbirError.InvalidLayout)
+    }
     success = true
     return Ok(out)
 }
 
 pub fn open_compiler_snapshot(kind: StateSnapshotKind, data: Bytes, limit: i64) -> Result[String, KbirError] {
     let decoded = state_schema_open_header(data, kind, limit) catch { return Err(KbirError.InvalidLayout) }
-    let out = Bytes.with_capacity(decoded) catch { return Err(KbirError.OutOfMemory) }
+    let out = Bytes.owned_with_capacity(decoded) catch { return Err(KbirError.OutOfMemory) }
     defer out.destroy()
     lz4_block_decompress_into(out, data, STATE_SCHEMA_HEADER_BYTES, data.len(), 0, 0, 0,
         DecompressLimits.bounded(decoded)) catch { return Err(KbirError.InvalidLayout) }
