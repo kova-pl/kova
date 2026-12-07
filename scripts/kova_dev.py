@@ -823,15 +823,6 @@ def build_directory(root: Path, preset: str) -> Path:
     return path if path.is_absolute() else root / path
 
 
-def preset_build_type(root: Path, preset: str) -> str | None:
-    value = None
-    for record in preset_chain(root, preset):
-        variables = record.get("cacheVariables", {})
-        if isinstance(variables, dict) and "CMAKE_BUILD_TYPE" in variables:
-            value = str(variables["CMAKE_BUILD_TYPE"])
-    return value
-
-
 def export_environment(cache_dir: Path) -> dict[str, str]:
     environment = dict(os.environ)
     environment.setdefault("KEEL_GLOBAL_CACHE_DIR", str(global_cas_dir(cache_dir)))
