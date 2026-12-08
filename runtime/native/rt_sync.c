@@ -1854,3 +1854,11 @@ void keel_rwlock_mark_poisoned(keel_rwlock_t* rw) {
         rwlock_write_cleanup(rw, keel_trap_unwinding() ? KEEL_CLEANUP_TRAP : KEEL_CLEANUP_NORMAL);
     }
 }
+
+/* KOV-1318 (S1-5): Thin C-ABI hinge declarations delegated to pure-Kova rt.sync.wait_core. */
+extern void keel_wait_core_init(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id);
+extern int32_t keel_wait_core_park(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id, uint32_t hold_reason);
+extern int32_t keel_wait_core_wake(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id);
+extern int32_t keel_wait_core_cancel(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id);
+extern int32_t keel_wait_core_retire_late_io(void* slot, uint64_t op_id);
+extern int32_t keel_wait_cleanup_reserve_acquire(void* ledger, bool is_cleanup);

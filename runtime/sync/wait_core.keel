@@ -1,0 +1,192 @@
+//! KOV-1318 (S1-5): Pure-Kova production Wait Core (C-ABI hinge) & CleanupReserve admission bypass.
+//! Triple ABA-resistant identity `(resource_gen, wait_token, in_flight_op_id)`,
+//! linearized wake-before-park resolution, single terminal state settlement, and zero fast-path tax.
+
+package rt.sync.wait_core
+
+pub const WAIT_STATE_IDLE: i32 = 0
+pub const WAIT_STATE_PRE_WOKEN: i32 = 1
+pub const WAIT_STATE_PARKED: i32 = 2
+pub const WAIT_STATE_COMPLETED: i32 = 3
+pub const WAIT_STATE_TIMED_OUT: i32 = 4
+pub const WAIT_STATE_CANCELED: i32 = 5
+
+pub const ADMIT_OK: i32 = 0
+pub const ADMIT_OVERLOADED: i32 = 1
+pub const ADMIT_CLEANUP_RESERVE: i32 = 2
+
+@repr(.c)
+pub struct WaitIdentity {
+    pub resource_gen: u64,
+    pub wait_token: u64,
+    pub in_flight_op_id: u64,
+}
+
+@repr(.c)
+pub struct WaitSlotCore {
+    pub identity: WaitIdentity,
+    pub state: i32,
+    pub in_flight_refcount: i32,
+    pub permit_balance: i64,
+    pub hold_reason_code: u32,
+    pub event_ring_dropped: u32,
+}
+
+@repr(.c)
+pub struct CleanupReserveLedger {
+    pub normal_limit: i64,
+    pub normal_inflight: i64,
+    pub reserve_limit: i64,
+    pub reserve_inflight: i64,
+}
+
+@no_alloc
+@no_suspend
+pub fn wait_identity_matches(a: WaitIdentity, b: WaitIdentity) -> bool {
+    return a.resource_gen == b.resource_gen &&
+        a.wait_token == b.wait_token &&
+        a.in_flight_op_id == b.in_flight_op_id
+}
+
+@no_alloc
+@no_suspend
+pub fn wait_slot_init(slot_addr: i64, resource_gen: u64, wait_token: u64, op_id: u64) -> void {
+    if slot_addr == 0 { return }
+    unsafe {
+        ptr_store[WaitSlotCore](slot_addr, 0, WaitSlotCore {
+            identity: WaitIdentity {
+                resource_gen: resource_gen,
+                wait_token: wait_token,
+                in_flight_op_id: op_id,
+            },
+            state: WAIT_STATE_IDLE,
+            in_flight_refcount: 1,
+            permit_balance: 0,
+            hold_reason_code: 0,
+            event_ring_dropped: 0,
+        })
+    }
+}
+
+// Linearized park: resolves wake-before-park immediately without blocking.
+@no_alloc
+@no_suspend
+pub fn wait_slot_park(slot_addr: i64, expected: WaitIdentity, hold_reason_code: u32) -> i32 {
+    if slot_addr == 0 { return WAIT_STATE_CANCELED }
+    let cur = unsafe { ptr_load[WaitSlotCore](slot_addr, 0) }
+    if !wait_identity_matches(cur.identity, expected) {
+        return WAIT_STATE_CANCELED
+    }
+    if cur.state == WAIT_STATE_PRE_WOKEN {
+        unsafe {
+            ptr_store[WaitSlotCore](slot_addr, 0, WaitSlotCore {
+                identity: cur.identity,
+                state: WAIT_STATE_COMPLETED,
+                in_flight_refcount: cur.in_flight_refcount,
+                permit_balance: cur.permit_balance,
+                hold_reason_code: 0,
+                event_ring_dropped: cur.event_ring_dropped,
+            })
+        }
+        return WAIT_STATE_COMPLETED
+    }
+    if cur.state == WAIT_STATE_COMPLETED || cur.state == WAIT_STATE_TIMED_OUT || cur.state == WAIT_STATE_CANCELED {
+        return cur.state
+    }
+    unsafe {
+        ptr_store[WaitSlotCore](slot_addr, 0, WaitSlotCore {
+            identity: cur.identity,
+            state: WAIT_STATE_PARKED,
+            in_flight_refcount: cur.in_flight_refcount,
+            permit_balance: cur.permit_balance,
+            hold_reason_code: hold_reason_code,
+            event_ring_dropped: cur.event_ring_dropped,
+        })
+    }
+    return WAIT_STATE_PARKED
+}
+
+// Single terminal state settlement: stale `(resource_gen, wait_token, in_flight_op_id)` is ignored.
+@no_alloc
+@no_suspend
+pub fn wait_slot_settle(slot_addr: i64, expected: WaitIdentity, target_state: i32) -> i32 {
+    if slot_addr == 0 { return 0 }
+    let cur = unsafe { ptr_load[WaitSlotCore](slot_addr, 0) }
+    if !wait_identity_matches(cur.identity, expected) {
+        return 0
+    }
+    if cur.state == WAIT_STATE_COMPLETED || cur.state == WAIT_STATE_TIMED_OUT || cur.state == WAIT_STATE_CANCELED {
+        return 0
+    }
+    let next_state = if cur.state == WAIT_STATE_IDLE && target_state == WAIT_STATE_COMPLETED {
+        WAIT_STATE_PRE_WOKEN
+    } else {
+        target_state
+    }
+    let next_balance = if target_state == WAIT_STATE_COMPLETED { cur.permit_balance + 1 } else { cur.permit_balance }
+    unsafe {
+        ptr_store[WaitSlotCore](slot_addr, 0, WaitSlotCore {
+            identity: cur.identity,
+            state: next_state,
+            in_flight_refcount: cur.in_flight_refcount,
+            permit_balance: next_balance,
+            hold_reason_code: 0,
+            event_ring_dropped: cur.event_ring_dropped,
+        })
+    }
+    return 1
+}
+
+// Late in-flight I/O completion after cancel/reuse: silently retires refcount without waking new occupant.
+@no_alloc
+@no_suspend
+pub fn wait_slot_retire_late_io(slot_addr: i64, op_id: u64) -> i32 {
+    if slot_addr == 0 { return 0 }
+    let cur = unsafe { ptr_load[WaitSlotCore](slot_addr, 0) }
+    let next_rc = if cur.in_flight_refcount > 0 { cur.in_flight_refcount - 1 } else { 0 }
+    if cur.identity.in_flight_op_id == op_id {
+        unsafe {
+            ptr_store[WaitSlotCore](slot_addr, 0, WaitSlotCore {
+                identity: cur.identity,
+                state: cur.state,
+                in_flight_refcount: next_rc,
+                permit_balance: cur.permit_balance,
+                hold_reason_code: cur.hold_reason_code,
+                event_ring_dropped: cur.event_ring_dropped,
+            })
+        }
+    }
+    return if next_rc == 0 { 1 } else { 0 }
+}
+
+// CleanupReserve bypass: cancellation/drain/release tasks are admitted from dedicated reserve
+// even when normal admission is 100% overloaded.
+@no_alloc
+@no_suspend
+pub fn cleanup_reserve_admit(ledger_addr: i64, is_cleanup: bool) -> i32 {
+    if ledger_addr == 0 { return ADMIT_OVERLOADED }
+    let cur = unsafe { ptr_load[CleanupReserveLedger](ledger_addr, 0) }
+    if cur.normal_inflight < cur.normal_limit {
+        unsafe {
+            ptr_store[CleanupReserveLedger](ledger_addr, 0, CleanupReserveLedger {
+                normal_limit: cur.normal_limit,
+                normal_inflight: cur.normal_inflight + 1,
+                reserve_limit: cur.reserve_limit,
+                reserve_inflight: cur.reserve_inflight,
+            })
+        }
+        return ADMIT_OK
+    }
+    if is_cleanup && cur.reserve_inflight < cur.reserve_limit {
+        unsafe {
+            ptr_store[CleanupReserveLedger](ledger_addr, 0, CleanupReserveLedger {
+                normal_limit: cur.normal_limit,
+                normal_inflight: cur.normal_inflight,
+                reserve_limit: cur.reserve_limit,
+                reserve_inflight: cur.reserve_inflight + 1,
+            })
+        }
+        return ADMIT_CLEANUP_RESERVE
+    }
+    return ADMIT_OVERLOADED
+}

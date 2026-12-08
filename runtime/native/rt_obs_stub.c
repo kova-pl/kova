@@ -574,3 +574,209 @@ int keel_obs_serve_once(keel_obs_stub_t *stub) {
 #if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
 #include "obs_windows/transport.inc"
 #endif
+
+/* ============================================================================
+ * KOV-1314 (S1-1): Linux Out-of-Band MAP_SHARED Flight Ring & RO External CLI
+ * ============================================================================ */
+#if defined(__linux__)
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define KEEL_OBS_SHM_MAGIC 0x4B4F5653484D3031ULL /* "KOVSHM01" */
+#define KEEL_OBS_SHM_MIN_BYTES (4u * 1024u * 1024u)
+#define KEEL_OBS_SHM_MAX_BYTES (8u * 1024u * 1024u)
+#define KEEL_OBS_SHM_EVENT_SLOTS 4096u
+#define KEEL_OBS_RECOVERY_POSTMORTEM_SHM 1u
+#define KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT 2u
+#define KEEL_OBS_TRAP_ARITH_OVERFLOW 101u
+
+typedef struct keel_obs_shm_event64 {
+    uint64_t seq;
+    uint64_t mono_ns;
+    uint64_t task_id_gen;
+    uint64_t span_id;
+    uint32_t kind;
+    uint32_t site_id;
+    uint64_t arg0;
+    uint64_t arg1;
+    uint64_t arg2;
+} keel_obs_shm_event64_t;
+
+_Static_assert(sizeof(keel_obs_shm_event64_t) == 64, "OOB SHM event must be 64B");
+
+typedef struct keel_obs_shm_fatal_v1 {
+    uint32_t valid;
+    uint32_t trap_kind;
+    uint32_t site_id;
+    uint32_t restart_gen;
+    uint64_t mono_ns;
+    uint64_t task_id_gen;
+    uint64_t lhs_val;
+    uint64_t rhs_val;
+} keel_obs_shm_fatal_v1_t;
+
+typedef struct keel_obs_shm_header {
+    uint64_t magic;
+    uint32_t version;
+    uint32_t restart_gen;
+    uint32_t recovery_class;
+    uint32_t capacity_slots;
+    _Atomic uint64_t seqlock; /* odd = write in progress, even = committed */
+    _Atomic uint64_t write_cursor;
+    _Atomic uint64_t dropped_events;
+    keel_obs_shm_fatal_v1_t fatal_packet;
+    keel_obs_shm_event64_t ring[KEEL_OBS_SHM_EVENT_SLOTS];
+} keel_obs_shm_header_t;
+
+typedef struct keel_obs_shm_oob_handle {
+    keel_obs_shm_header_t* hdr;
+    size_t mapped_bytes;
+    int fd;
+    uint32_t recovery_class;
+    uint32_t is_shared_file;
+} keel_obs_shm_oob_handle_t;
+
+static int keel_obs_verify_private_dir(const char* dir_path) {
+    struct stat st;
+    if (!dir_path || lstat(dir_path, &st) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) return -1;
+    if (st.st_uid != geteuid()) return -1;
+    if ((st.st_mode & 0777u) != 0700u) return -1;
+    return 0;
+}
+
+int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
+                          const char* file_path, size_t requested_bytes,
+                          uint32_t restart_gen, int force_fallocate_fail) {
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    out->fd = -1;
+
+    size_t map_bytes = requested_bytes;
+    if (map_bytes < KEEL_OBS_SHM_MIN_BYTES) map_bytes = KEEL_OBS_SHM_MIN_BYTES;
+    if (map_bytes > KEEL_OBS_SHM_MAX_BYTES) map_bytes = KEEL_OBS_SHM_MAX_BYTES;
+    if (map_bytes < sizeof(keel_obs_shm_header_t)) map_bytes = sizeof(keel_obs_shm_header_t);
+
+    int fd = -1;
+    int shared_ok = 0;
+    if (dir_path && file_path && keel_obs_verify_private_dir(dir_path) == 0) {
+        fd = open(file_path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (fd >= 0) {
+            int falloc_rc = force_fallocate_fail ? ENOSPC : posix_fallocate(fd, 0, (off_t)map_bytes);
+            if (falloc_rc == 0) {
+                void* p = mmap(NULL, map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+                if (p != MAP_FAILED) {
+                    out->hdr = (keel_obs_shm_header_t*)p;
+                    out->mapped_bytes = map_bytes;
+                    out->fd = fd;
+                    out->recovery_class = KEEL_OBS_RECOVERY_POSTMORTEM_SHM;
+                    out->is_shared_file = 1u;
+                    shared_ok = 1;
+                }
+            }
+            if (!shared_ok) {
+                close(fd);
+                unlink(file_path);
+                fd = -1;
+            }
+        }
+    }
+
+    if (!shared_ok) {
+        /* Honest fallback to MAP_PRIVATE | MAP_ANON so K8s /dev/shm exhaustion never causes SIGBUS. */
+        void* p = mmap(NULL, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        if (p == MAP_FAILED) return -1;
+        out->hdr = (keel_obs_shm_header_t*)p;
+        out->mapped_bytes = map_bytes;
+        out->fd = -1;
+        out->recovery_class = KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT;
+        out->is_shared_file = 0u;
+    }
+
+    out->hdr->magic = KEEL_OBS_SHM_MAGIC;
+    out->hdr->version = 1u;
+    out->hdr->restart_gen = restart_gen;
+    out->hdr->recovery_class = out->recovery_class;
+    out->hdr->capacity_slots = KEEL_OBS_SHM_EVENT_SLOTS;
+    atomic_store_explicit(&out->hdr->seqlock, 0u, memory_order_release);
+    atomic_store_explicit(&out->hdr->write_cursor, 0u, memory_order_release);
+    atomic_store_explicit(&out->hdr->dropped_events, 0u, memory_order_release);
+    memset(&out->hdr->fatal_packet, 0, sizeof(out->hdr->fatal_packet));
+    return 0;
+}
+
+void keel_obs_shm_oob_publish_event(keel_obs_shm_oob_handle_t* h, const keel_obs_shm_event64_t* ev) {
+    if (!h || !h->hdr || !ev) return;
+    /* Host treats SHM as write-only output surface: never trust read-back offsets as pointers. */
+    uint64_t seq = atomic_load_explicit(&h->hdr->seqlock, memory_order_relaxed);
+    atomic_store_explicit(&h->hdr->seqlock, seq + 1u, memory_order_release);
+    uint64_t idx = atomic_fetch_add_explicit(&h->hdr->write_cursor, 1u, memory_order_relaxed);
+    keel_obs_shm_event64_t slot = *ev;
+    slot.seq = idx + 1u;
+    h->hdr->ring[idx % KEEL_OBS_SHM_EVENT_SLOTS] = slot;
+    atomic_store_explicit(&h->hdr->seqlock, seq + 2u, memory_order_release);
+}
+
+void keel_obs_shm_oob_record_fatal_trap(keel_obs_shm_oob_handle_t* h, uint32_t trap_kind,
+                                        uint32_t site_id, uint64_t mono_ns,
+                                        uint64_t task_id_gen, uint64_t lhs_val, uint64_t rhs_val) {
+    if (!h || !h->hdr) return;
+    uint64_t seq = atomic_load_explicit(&h->hdr->seqlock, memory_order_relaxed);
+    atomic_store_explicit(&h->hdr->seqlock, seq + 1u, memory_order_release);
+    h->hdr->fatal_packet.valid = 1u;
+    h->hdr->fatal_packet.trap_kind = trap_kind;
+    h->hdr->fatal_packet.site_id = site_id;
+    h->hdr->fatal_packet.restart_gen = h->hdr->restart_gen;
+    h->hdr->fatal_packet.mono_ns = mono_ns;
+    h->hdr->fatal_packet.task_id_gen = task_id_gen;
+    h->hdr->fatal_packet.lhs_val = lhs_val;
+    h->hdr->fatal_packet.rhs_val = rhs_val;
+    atomic_store_explicit(&h->hdr->seqlock, seq + 2u, memory_order_release);
+}
+
+int keel_obs_shm_oob_read_ro(const char* file_path, keel_obs_shm_fatal_v1_t* out_fatal,
+                             uint64_t* out_committed_count, uint32_t* out_restart_gen) {
+    if (!file_path) return -1;
+    int fd = open(file_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || (size_t)st.st_size < sizeof(keel_obs_shm_header_t)) {
+        close(fd);
+        return -1;
+    }
+    const void* p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+    close(fd);
+    if (p == MAP_FAILED) return -1;
+    const keel_obs_shm_header_t* hdr = (const keel_obs_shm_header_t*)p;
+    int ok = -1;
+    for (int tries = 0; tries < 8; ++tries) {
+        uint64_t s1 = atomic_load_explicit(&hdr->seqlock, memory_order_acquire);
+        if (s1 & 1u) continue; /* writer active; retry tear-free read */
+        if (hdr->magic != KEEL_OBS_SHM_MAGIC) break;
+        keel_obs_shm_fatal_v1_t fatal_copy = hdr->fatal_packet;
+        uint64_t count_copy = atomic_load_explicit(&hdr->write_cursor, memory_order_acquire);
+        uint32_t gen_copy = hdr->restart_gen;
+        uint64_t s2 = atomic_load_explicit(&hdr->seqlock, memory_order_acquire);
+        if (s1 == s2) {
+            if (out_fatal) *out_fatal = fatal_copy;
+            if (out_committed_count) *out_committed_count = count_copy;
+            if (out_restart_gen) *out_restart_gen = gen_copy;
+            ok = 0;
+            break;
+        }
+    }
+    munmap((void*)p, (size_t)st.st_size);
+    return ok;
+}
+
+void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h) {
+    if (!h) return;
+    if (h->hdr && h->mapped_bytes > 0) munmap(h->hdr, h->mapped_bytes);
+    if (h->fd >= 0) close(h->fd);
+    memset(h, 0, sizeof(*h));
+    h->fd = -1;
+}
+#endif

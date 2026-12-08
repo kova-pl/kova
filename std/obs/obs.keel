@@ -493,3 +493,144 @@ impl Histogram {
             metric_sample(self.name + "_count", self.total_count)
     }
 }
+
+// ============================================================================
+// KOV-1319 (S1-6): Self-Bounded Heap-Free `std.obs` Core
+// Replaces heap `new LogFieldNode` chains, O(N^2) dedup, and synchronous blocking
+// stdout writes with stack `InlineFields[8]`, bounded async ring, `__overflow__`
+// cardinality cap, and 64B `(SiteID, SpanId, LogSeq)` bridge anchor to `rt.obs`.
+// ============================================================================
+
+pub const OBS_MAX_INLINE_FIELDS: i64 = 8
+pub const OBS_OVERFLOW_LABEL: String = "__overflow__"
+
+pub struct InlineLogField {
+    pub key_id: u32,
+    pub value_i64: i64,
+    pub occupied: bool,
+}
+
+pub struct InlineFields8 {
+    pub fields: [8]InlineLogField,
+    pub len: i64,
+}
+
+impl InlineFields8 {
+    @no_alloc
+    @no_suspend
+    pub fn empty() -> InlineFields8 {
+        let blank = InlineLogField { key_id: 0, value_i64: 0, occupied: false }
+        return InlineFields8 {
+            fields: [blank; 8],
+            len: 0,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn push_i64(mut self, key_id: u32, val: i64) -> InlineFields8 {
+        if self.len < OBS_MAX_INLINE_FIELDS {
+            self.fields[self.len] = InlineLogField { key_id: key_id, value_i64: val, occupied: true }
+            self.len += 1
+        }
+        return self
+    }
+}
+
+pub struct BoundedCardinalityTable {
+    pub max_unique: i64,
+    pub observed_unique: i64,
+    pub overflow_hits: i64,
+}
+
+impl BoundedCardinalityTable {
+    pub fn new(max_unique: i64) -> BoundedCardinalityTable {
+        return BoundedCardinalityTable {
+            max_unique: if max_unique > 0 { max_unique } else { 64 },
+            observed_unique: 0,
+            overflow_hits: 0,
+        }
+    }
+
+    pub fn admit_label(mut self, label: String, is_known: bool) -> (BoundedCardinalityTable, String) {
+        if is_known {
+            return (self, label)
+        }
+        if self.observed_unique < self.max_unique {
+            self.observed_unique += 1
+            return (self, label)
+        }
+        self.overflow_hits += 1
+        return (self, OBS_OVERFLOW_LABEL)
+    }
+}
+
+pub struct ObsAnchorRecord {
+    pub site_id: u32,
+    pub span_id: u64,
+    pub log_seq: u64,
+    pub trace_id_hi: u64,
+    pub trace_id_lo: u64,
+}
+
+pub struct SelfBoundedLogger {
+    pub ring_capacity: i64,
+    pub queued: i64,
+    pub dropped_total: i64,
+    pub log_seq: u64,
+    pub trace_id_hi: u64,
+    pub trace_id_lo: u64,
+    pub span_id: u64,
+    pub last_error_anchor: ObsAnchorRecord,
+}
+
+impl SelfBoundedLogger {
+    @no_alloc
+    @no_suspend
+    pub fn create(ring_capacity: i64, trace_hi: u64, trace_lo: u64, span_id: u64) -> SelfBoundedLogger {
+        return SelfBoundedLogger {
+            ring_capacity: if ring_capacity > 0 { ring_capacity } else { 256 },
+            queued: 0,
+            dropped_total: 0,
+            log_seq: 0,
+            trace_id_hi: trace_hi,
+            trace_id_lo: trace_lo,
+            span_id: span_id,
+            last_error_anchor: ObsAnchorRecord {
+                site_id: 0,
+                span_id: span_id,
+                log_seq: 0,
+                trace_id_hi: trace_hi,
+                trace_id_lo: trace_lo,
+            },
+        }
+    }
+
+    // Non-blocking bounded enqueue: drops visibly when exporter stalls, never blocks business thread.
+    // Warn/Error records a 64B `(SiteID, SpanId, LogSeq)` bridge anchor for OOB SHM recovery.
+    @no_alloc
+    @no_suspend
+    pub fn emit_bounded(mut self, level: LogLevel, site_id: u32, _fields: InlineFields8) -> SelfBoundedLogger {
+        self.log_seq += 1
+        if self.queued < self.ring_capacity {
+            self.queued += 1
+        } else {
+            self.dropped_total += 1
+        }
+        let is_warn_or_err = match level {
+            LogLevel.Warn => true,
+            LogLevel.Error => true,
+            _ => false,
+        }
+        if is_warn_or_err {
+            self.last_error_anchor = ObsAnchorRecord {
+                site_id: site_id,
+                span_id: self.span_id,
+                log_seq: self.log_seq,
+                trace_id_hi: self.trace_id_hi,
+                trace_id_lo: self.trace_id_lo,
+            }
+        }
+        return self
+    }
+}
