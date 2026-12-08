@@ -1,0 +1,99 @@
+//! KOV-1317: `kova diff effects` & `Escape-Hatch Diff` for Swarm R1 review gating.
+//! Strictly separates public effect widening, private implementation changes, analysis coverage drops,
+//! and escape-hatch proliferation (`unsafe`, `wrapping_*`, `lossy_to`, fixed truncation, `let _ =` drops).
+
+package keelc_stage1.diagnostics
+
+import std.collections.{Vec}
+import std.text.{contains}
+
+pub struct FnEffectSnapshot {
+    pub symbol: String,
+    pub is_public: bool,
+    pub l1_effect_mask: i64,
+    pub l2_impl_hash: String,
+    pub l3_abi_class: String,
+    pub analysis_covered: bool,
+}
+
+pub struct EscapeHatchCounts {
+    pub unsafe_blocks: i64,
+    pub wrapping_ops: i64,
+    pub lossy_casts: i64,
+    pub fixed_truncations: i64,
+    pub discarded_results: i64,
+}
+
+pub struct EffectDiffSummary {
+    pub public_promise_widened: i64,
+    pub private_impl_changed: i64,
+    pub l3_abi_drifted: i64,
+    pub analysis_coverage_dropped: i64,
+    pub escape_hatch_delta: EscapeHatchCounts,
+}
+
+pub fn count_escape_hatches_in_source(source: String) -> EscapeHatchCounts {
+    let mut unsafe_blocks: i64 = 0
+    let mut wrapping_ops: i64 = 0
+    let mut lossy_casts: i64 = 0
+    let mut fixed_truncations: i64 = 0
+    let mut discarded_results: i64 = 0
+    if contains(source, "unsafe {") { unsafe_blocks += 1 }
+    if contains(source, "wrapping_") { wrapping_ops += 1 }
+    if contains(source, "builtin.lossy_to[") { lossy_casts += 1 }
+    if contains(source, "builtin.truncate[") { fixed_truncations += 1 }
+    if contains(source, "let _ =") { discarded_results += 1 }
+    return EscapeHatchCounts {
+        unsafe_blocks: unsafe_blocks,
+        wrapping_ops: wrapping_ops,
+        lossy_casts: lossy_casts,
+        fixed_truncations: fixed_truncations,
+        discarded_results: discarded_results,
+    }
+}
+
+pub fn compute_effect_diff(before: Vec[FnEffectSnapshot], after: Vec[FnEffectSnapshot],
+                           before_esc: EscapeHatchCounts, after_esc: EscapeHatchCounts) -> EffectDiffSummary {
+    let mut pub_widened: i64 = 0
+    let mut priv_changed: i64 = 0
+    let mut abi_drifted: i64 = 0
+    let mut cov_dropped: i64 = 0
+    let mut i: i64 = 0
+    while i < before.len() {
+        let b = before.index_get(i)
+        let mut j: i64 = 0
+        while j < after.len() {
+            let a = after.index_get(j)
+            if a.symbol == b.symbol {
+                if b.is_public && (b.l1_effect_mask & a.l1_effect_mask) != b.l1_effect_mask {
+                    pub_widened += 1
+                }
+                if b.l2_impl_hash != a.l2_impl_hash {
+                    priv_changed += 1
+                }
+                if b.is_public && b.l3_abi_class != a.l3_abi_class {
+                    abi_drifted += 1
+                }
+                if b.analysis_covered && !a.analysis_covered {
+                    cov_dropped += 1
+                }
+                break
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return EffectDiffSummary {
+        public_promise_widened: pub_widened,
+        private_impl_changed: priv_changed,
+        l3_abi_drifted: abi_drifted,
+        analysis_coverage_dropped: cov_dropped,
+        escape_hatch_delta: EscapeHatchCounts {
+            unsafe_blocks: after_esc.unsafe_blocks - before_esc.unsafe_blocks,
+            wrapping_ops: after_esc.wrapping_ops - before_esc.wrapping_ops,
+            lossy_casts: after_esc.lossy_casts - before_esc.lossy_casts,
+            fixed_truncations: after_esc.fixed_truncations - before_esc.fixed_truncations,
+            discarded_results: after_esc.discarded_results - before_esc.discarded_results,
+        },
+    }
+}

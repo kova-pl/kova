@@ -225,27 +225,68 @@ fn declared_callable_parameter(st: CompilerState, signature: i64, index: i64) ->
     return false
 }
 
+// KOV-1316: u16-compatible multi-callback bitmask for `@effects_of(cb1, cb2, ...)`
+// (bit `i` = `1 << i` marks parameter `i`, up to 16 parameters; 0 = none).
+fn effect_param_bit(index: i64) -> i64 {
+    if index < 0 || index >= 16 { return 0 }
+    return 1 << index
+}
+
+fn effect_param_selected(mask: i64, index: i64) -> bool {
+    if mask <= 0 || index < 0 || index >= 16 { return false }
+    return (mask & (1 << index)) != 0
+}
+
 fn declared_effect_parameter(st: CompilerState, name_pos: i64, signature: i64) -> i64 {
-    let entry = annotation_named(st, function_subject(st, name_pos), "effects_of")
-    if entry == 0 { return -1 }
-    let name = ivec_get(entry, 1)
+    let subject = function_subject(st, name_pos)
+    let records = annotations_at(st, subject)
     let positions = ivec_get(signature, 1)
-    if name + 1 == ivec_get(entry, 2) && ivec_get(st.tok_kinds, name) == TOK_IDENT {
-        let mut i = 0
-        while i < ivec_len(positions) {
-            if str_eq(token_text(st, ivec_get(positions, i)), token_text(st, name)) &&
-                declared_callable_parameter(st, signature, i) && ivec_get(ivec_get(signature, 2), i) == 0 {
-                return i
+    let mut mask: i64 = 0
+    let mut r = 0
+    while r < ivec_len(records) {
+        let entry = ivec_get(records, r)
+        if str_eq(annotation_name(entry), "effects_of") {
+            let start = ivec_get(entry, 1)
+            let end = ivec_get(entry, 2)
+            let mut pos = start
+            let mut found_any = false
+            while pos < end {
+                let kind = ivec_get(st.tok_kinds, pos)
+                if kind == TOK_COMMA {
+                    pos += 1
+                    continue
+                }
+                let mut matched = -1
+                if kind == TOK_IDENT {
+                    let mut i = 0
+                    while i < ivec_len(positions) {
+                        if str_eq(token_text(st, ivec_get(positions, i)), token_text(st, pos)) &&
+                            declared_callable_parameter(st, signature, i) && ivec_get(ivec_get(signature, 2), i) == 0 {
+                            matched = i
+                            break
+                        }
+                        i += 1
+                    }
+                }
+                if matched >= 0 && matched < 16 {
+                    mask = mask | effect_param_bit(matched)
+                    found_any = true
+                } else {
+                    report_error_at(st, pos, "E0914", "`@effects_of` requires the name of a callable parameter (index < 16)")
+                }
+                pos += 1
             }
-            i += 1
+            if !found_any {
+                report_error_at(st, ivec_get(entry, 0), "E0914", "`@effects_of` requires at least one callable parameter name")
+            }
         }
+        r += 1
     }
-    report_error_at(st, ivec_get(entry, 0), "E0914", "`@effects_of` requires the name of a callable parameter")
-    return -1
+    return mask
 }
 
 fn effect_parameter_index(st: CompilerState, id: i64) -> i64 {
-    return if id >= 0 { ivec_get(st.fn_effect_params, id) } else { -1 }
+    return if id >= 0 { ivec_get(st.fn_effect_params, id) } else { 0 }
 }
 
 fn call_effect_requirements(st: CompilerState) -> i64 {
@@ -255,11 +296,29 @@ fn call_effect_requirements(st: CompilerState) -> i64 {
 
 fn conditional_callback_effects(st: CompilerState, value: String, effects: i64) -> i64 {
     let id = read_state_cell(st.current_fn_id)
-    let source = effect_parameter_index(st, id)
-    if source >= 0 && current_suspend_scope(st) == id && operand_binding(st, value, false) == source {
-        return effects | declared_effect_mask(read_state_cell(st.current_fn_flags))
+    let mask = effect_parameter_index(st, id)
+    if mask != 0 && current_suspend_scope(st) == id {
+        let binding = operand_binding(st, value, false)
+        if effect_param_selected(mask, binding) {
+            return effects | declared_effect_mask(read_state_cell(st.current_fn_flags))
+        }
     }
     return effects
+}
+
+// KOV-1316: Anti-AppEnv god-object guard: `@composition_root` structs may only be
+// accepted by `main` or functions explicitly annotated with `@composition_root`.
+fn check_composition_root_leak(st: CompilerState, pos: i64, fn_name: String, fn_subject: i64, param_ty: i64) {
+    if str_eq(fn_name, "main") || annotation_named(st, fn_subject, "composition_root") != 0 {
+        return
+    }
+    if aggregate_kind(st, param_ty) == AGG_STRUCT {
+        let entry = aggregate_entry(st, param_ty)
+        if entry != 0 && annotation_named(st, ivec_get(entry, 0) - 1, "composition_root") != 0 {
+            report_error_at(st, pos, "E0806",
+                "`@composition_root` type cannot leak into non-root function `" + fn_name + "` (pass narrow capability handles instead)")
+        }
+    }
 }
 
 fn effect_callback_expectation(st: CompilerState, pos: i64, ty: i64, required: i64) -> i64 {

@@ -1,0 +1,67 @@
+//! KOV-1316: Offline versioned SiteID manifest & 16-byte BuildProfile optimization fingerprint.
+//! Rejects mismatched build profiles with `"Unknown"` instead of mis-symbolizing stale SiteIDs.
+
+package keelc_stage1.diagnostics
+
+import std.collections.{Vec}
+import std.fmt.{fmt_u64}
+
+pub struct BuildProfile16B {
+    pub version: u8,
+    pub opt_level: u8,
+    pub lto_mode: u8,
+    pub sanitizer_mask: u8,
+    pub build_id_fold32: u32,
+    pub site_table_hash: u64,
+}
+
+pub struct SiteMapEntry {
+    pub site_id: u32,
+    pub module_name: String,
+    pub function_name: String,
+    pub file_path: String,
+    pub line: u32,
+    pub opt_level: u8,
+}
+
+pub struct SiteMapManifest {
+    pub schema_version: u32,
+    pub profile: BuildProfile16B,
+    pub entries: Vec[SiteMapEntry],
+}
+
+pub fn build_profile_matches(a: BuildProfile16B, b: BuildProfile16B) -> bool {
+    return a.version == b.version &&
+        a.opt_level == b.opt_level &&
+        a.lto_mode == b.lto_mode &&
+        a.sanitizer_mask == b.sanitizer_mask &&
+        a.build_id_fold32 == b.build_id_fold32 &&
+        a.site_table_hash == b.site_table_hash
+}
+
+pub fn resolve_site_id_checked(manifest: SiteMapManifest, runtime_profile: BuildProfile16B, site_id: u32) -> String {
+    if !build_profile_matches(manifest.profile, runtime_profile) {
+        return "Unknown"
+    }
+    let mut i: i64 = 0
+    while i < manifest.entries.len() {
+        let e = manifest.entries.index_get(i)
+        if e.site_id == site_id {
+            return e.module_name + "::" + e.function_name + "@" + e.file_path + ":" + fmt_u64(builtin.to[u64](e.line))
+        }
+        i += 1
+    }
+    return "Unknown"
+}
+
+pub fn detect_mixed_opt_levels(manifest: SiteMapManifest) -> bool {
+    let mut i: i64 = 0
+    while i < manifest.entries.len() {
+        let e = manifest.entries.index_get(i)
+        if e.opt_level != manifest.profile.opt_level {
+            return true
+        }
+        i += 1
+    }
+    return false
+}

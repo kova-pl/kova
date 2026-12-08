@@ -1494,3 +1494,40 @@ size_t keel_debug_format_packet_v2(const keel_crash_packet_v2_t* packet, char* o
     }
     return used;
 }
+
+/* KOV-1316: 16-byte BuildProfile optimization fingerprint embedded into crash/obs headers
+ * so mixed -O0/-O2 builds and stale SiteID tables are deterministically detected offline. */
+typedef struct keel_build_profile_16b {
+    uint8_t version;          /* 1 */
+    uint8_t opt_level;        /* 0=-O0, 1=-O1, 2=-O2, 3=-O3, 4=-Os, 5=-Oz */
+    uint8_t lto_mode;         /* 0=none, 1=thin, 2=full */
+    uint8_t sanitizer_mask;   /* bit0=asan, bit1=ubsan, bit2=tsan, bit3=msan */
+    uint32_t build_id_fold32; /* FNV-1a fold of ELF NT_GNU_BUILD_ID / Mach-O LC_UUID */
+    uint64_t site_table_hash; /* 64-bit digest of offline SiteID manifest */
+} keel_build_profile_16b_t;
+
+_Static_assert(sizeof(keel_build_profile_16b_t) == 16, "BuildProfile must be exactly 16 bytes");
+
+static uint32_t keel_fnv1a_32_bytes(const uint8_t* data, size_t len) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint32_t)data[i];
+        h *= 16777619u;
+    }
+    return h;
+}
+
+void keel_debug_build_profile_fingerprint(uint8_t opt_level, uint8_t lto_mode,
+                                          uint8_t sanitizer_mask, const char* build_id_hex,
+                                          uint64_t site_table_hash,
+                                          keel_build_profile_16b_t* out_profile) {
+    if (!out_profile) return;
+    out_profile->version = 1u;
+    out_profile->opt_level = opt_level;
+    out_profile->lto_mode = lto_mode;
+    out_profile->sanitizer_mask = sanitizer_mask;
+    size_t id_len = build_id_hex ? strlen(build_id_hex) : 0u;
+    out_profile->build_id_fold32 =
+        id_len > 0 ? keel_fnv1a_32_bytes((const uint8_t*)build_id_hex, id_len) : 0u;
+    out_profile->site_table_hash = site_table_hash;
+}
