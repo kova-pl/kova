@@ -53,6 +53,8 @@ def transcript(result):
 
 
 def run(command, *, cwd, env=None, timeout=300):
+    if env is None:
+        env = fixture_environment()
     return subprocess.run(
         [str(item) for item in command],
         cwd=cwd,
@@ -758,7 +760,8 @@ def check_manifest_cli(compiler, work):
     assert specialization["coro_frame_bytes"] > 1024, specialization
 
     governance = run(
-        [compiler, "check", "--ci-governance", "--ack-all", "--json"], cwd=work)
+        [compiler, "check", "--ci-governance", "--ack-all", "--json"], cwd=work,
+        env=fixture_environment(work))
     assert governance.returncode == 1, transcript(governance)
     assert "E1901" in governance.stdout, transcript(governance)
 
