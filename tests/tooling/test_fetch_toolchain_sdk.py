@@ -1,9 +1,12 @@
 """Offline unit tests for the pinned toolchain SDK fetcher [KOV-1237]."""
 
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -182,18 +185,97 @@ class ExtractionTests(unittest.TestCase):
         )
         self.assertTrue((destination / "sdk-metadata.json").is_file())
 
-    def test_extraction_replaces_stale_destination(self):
-        archive, record = build_sdk_archive(self.root, "linux-x86_64")
+    def test_extraction_replaces_read_only_stale_destination(self):
+        target = "windows-x86_64"
+        archive, record = build_sdk_archive(self.root, target)
         destination = self.root / "stale-cache"
+        nested = destination / "old" / "nested"
+        nested.mkdir(parents=True)
+        stale = nested / "stale.txt"
+        stale.write_text("old", encoding="utf-8")
+        stale.chmod(stat.S_IREAD)
+        nested.chmod(0o500)
+        nested.parent.chmod(0o500)
+        old_backup = self.root / ".stale-cache.old"
+        old_backup.mkdir()
+
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            fetcher.extract_and_verify(
+                archive, destination, target, self.lock, record, shutil.which("zstd")
+            )
+
+        fetcher.validate_sdk(destination, target, self.lock, record)
+        self.assertFalse(stale.exists())
+        self.assertTrue(old_backup.is_dir())
+        self.assertEqual(list(self.root.glob(".stale-cache.old-*")), [])
+        self.assertEqual(stderr.getvalue(), "")
+
+    def test_locked_backup_does_not_prevent_github_env_export(self):
+        target = "windows-x86_64"
+        archive, record = build_sdk_archive(self.root, target)
+        self.lock["targets"][target] = record
+        destination = (self.root / "cache").resolve()
         destination.mkdir()
         (destination / "stale.txt").write_text("old", encoding="utf-8")
-        lock = dict(self.lock)
-        lock["targets"] = dict(self.lock["targets"])
-        lock["targets"]["linux-x86_64"] = record
-        fetcher.extract_and_verify(
-            archive, destination, "linux-x86_64", lock, record, shutil.which("zstd")
-        )
-        self.assertFalse((destination / "stale.txt").exists())
+        env = self.root / "github-env"
+        path = self.root / "github-path"
+        stderr = io.StringIO()
+        original_cleanup = fetcher._rmtree_force
+
+        def remove_tree(tree):
+            if tree.name.startswith(".cache.old-"):
+                raise PermissionError("SDK backup is locked")
+            original_cleanup(tree)
+
+        with (
+            patch.dict(os.environ, {"GITHUB_ENV": str(env), "GITHUB_PATH": str(path)}),
+            patch.object(fetcher, "load_lockfile", return_value=self.lock),
+            patch.object(
+                fetcher, "download_record", side_effect=lambda _, dest: shutil.copyfile(archive, dest)
+            ),
+            patch.object(fetcher, "_rmtree_force", side_effect=remove_tree),
+            redirect_stderr(stderr),
+        ):
+            result = fetcher.main(
+                ["--target", target, "--dest", str(destination), "--github-env"]
+            )
+
+        self.assertEqual(result, 0, stderr.getvalue())
+        fetcher.validate_sdk(destination, target, self.lock, record)
+        backup, = destination.parent.glob(".cache.old-*")
+        self.assertTrue((backup / "stale.txt").is_file())
+        self.assertIn(f"could not remove backup {backup}", stderr.getvalue())
+        self.assertIn("SDK backup is locked", stderr.getvalue())
+        env_text = env.read_text(encoding="utf-8")
+        self.assertIn(f"LLVM_ROOT={destination.as_posix()}\n", env_text)
+        self.assertIn(f"VCPKG_INSTALLED_DIR={destination.as_posix()}/vcpkg-installed\n", env_text)
+        self.assertEqual(path.read_text(encoding="utf-8").strip(), (destination / "bin").as_posix())
+
+    def test_failed_install_restores_stale_destination(self):
+        target = "windows-x86_64"
+        archive, record = build_sdk_archive(self.root, target)
+        destination = self.root / "cache"
+        destination.mkdir()
+        stale = destination / "stale.txt"
+        stale.write_text("old", encoding="utf-8")
+        replace = Path.replace
+
+        def fail_install(source, target_path):
+            if source.name == "package-root":
+                raise PermissionError("SDK install path is locked")
+            return replace(source, target_path)
+
+        with (
+            patch.object(Path, "replace", autospec=True, side_effect=fail_install),
+            self.assertRaisesRegex(fetcher.SdkError, "cannot install SDK.*install path is locked"),
+        ):
+            fetcher.extract_and_verify(
+                archive, destination, target, self.lock, record, shutil.which("zstd")
+            )
+
+        self.assertEqual(stale.read_text(encoding="utf-8"), "old")
+        self.assertEqual(list(self.root.glob(".cache.*")), [])
 
     def test_verify_only_accepts_verified_cache_and_rejects_corruption(self):
         archive, record = build_sdk_archive(self.root, "windows-x86_64")
@@ -243,8 +325,8 @@ class EnvironmentTests(unittest.TestCase):
         env, path = self.emit("linux-x86_64")
         self.assertIn("LLVM_ROOT=", env)
         self.assertIn("KOVA_STATIC_TOOLCHAIN=ON", env)
-        self.assertIn(f"KOVA_MUSL_SYSROOT={self.dest}/sysroot", env)
-        self.assertIn(f"KOVA_STATIC_TOOLCHAIN_SYSROOT={self.dest}/sysroot/lib", env)
+        self.assertIn(f"KOVA_MUSL_SYSROOT={self.dest.as_posix()}/sysroot", env)
+        self.assertIn(f"KOVA_STATIC_TOOLCHAIN_SYSROOT={self.dest.as_posix()}/sysroot/lib", env)
         self.assertEqual(path, "")
 
     def test_macos_environment_has_no_musl_sysroot(self):
@@ -258,7 +340,7 @@ class EnvironmentTests(unittest.TestCase):
         self.assertIn("VCPKG_INSTALLED_DIR=", env)
         self.assertNotIn("\\", env)
         self.assertNotIn("\\", path)
-        self.assertIn(f"{self.dest}/vcpkg-installed", env)
+        self.assertIn(f"{self.dest.as_posix()}/vcpkg-installed", env)
         self.assertTrue(path.strip().endswith("/sdk/bin"))
 
     def test_windows_environment_falls_back_without_vcpkg_toolchain(self):

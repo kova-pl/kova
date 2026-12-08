@@ -10,11 +10,14 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
+from uuid import uuid4
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -207,7 +210,9 @@ def download_record(record: dict, destination: Path) -> None:
             str(destination),
             record["url"],
         ]
-        completed = subprocess.run(command, text=True, errors="replace", check=False)
+        completed = subprocess.run(
+            command, text=True, encoding="utf-8", errors="replace", check=False
+        )
         if completed.returncode == 0:
             return
         destination.unlink(missing_ok=True)
@@ -248,6 +253,7 @@ def extract_archive(archive: Path, destination: Path, zstd: str) -> None:
                 stdout=stream,
                 stderr=subprocess.PIPE,
                 text=True,
+                encoding="utf-8",
                 errors="replace",
                 check=False,
             )
@@ -259,6 +265,7 @@ def extract_archive(archive: Path, destination: Path, zstd: str) -> None:
             [tar, "-x", "-f", str(decompressed), "-C", str(destination)],
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
             errors="replace",
             check=False,
         )
@@ -270,6 +277,46 @@ def extract_archive(archive: Path, destination: Path, zstd: str) -> None:
         decompressed.unlink(missing_ok=True)
 
 
+def _rmtree_force(path: Path) -> None:
+    """Remove an SDK tree, allowing for read-only entries and transient locks."""
+
+    def clear_read_only_and_retry(operation, filename, error):
+        if isinstance(error, FileNotFoundError):
+            return
+        if not isinstance(error, PermissionError):
+            raise error
+        entry = Path(filename)
+        # POSIX also requires write permission on the parent to remove an entry.
+        if os.name != "nt" and entry != path:
+            entry.parent.chmod(entry.parent.stat().st_mode | stat.S_IRWXU)
+        info = entry.lstat()
+        reparse_point = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        if not stat.S_ISLNK(info.st_mode) and not reparse_point:
+            entry.chmod(0o700 if stat.S_ISDIR(info.st_mode) else stat.S_IWRITE | stat.S_IREAD)
+        if operation in (os.unlink, os.rmdir):
+            operation(filename)
+        else:
+            # Retry the traversal after restoring access to a directory.
+            raise error
+
+    def legacy_onerror(operation, filename, exc_info):
+        clear_read_only_and_retry(operation, filename, exc_info[1])
+
+    for attempt in range(3):
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=clear_read_only_and_retry)
+            else:
+                shutil.rmtree(path, onerror=legacy_onerror)
+            return
+        except OSError as error:
+            if isinstance(error, FileNotFoundError) and not path.exists():
+                return
+            if attempt == 2:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
 def extract_and_verify(
     archive: Path,
     destination: Path,
@@ -278,11 +325,12 @@ def extract_and_verify(
     record: dict,
     zstd: str,
 ) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    staging = Path(
-        tempfile.mkdtemp(prefix=f".{destination.name}.", dir=destination.parent)
-    )
+    staging: Path | None = None
     try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(
+            tempfile.mkdtemp(prefix=f".{destination.name}.", dir=destination.parent)
+        )
         extract_archive(archive, staging, zstd)
         source = staging
         if not (source / "sdk-metadata.json").is_file():
@@ -298,23 +346,43 @@ def extract_and_verify(
         marker.write_text(record["sha256"] + "\n", encoding="utf-8")
         validate_sdk(source, target, lock, record)
 
-        replaced: Path | None = None
+        backup: Path | None = None
         if destination.exists():
-            replaced = destination.with_name(f".{destination.name}.old")
-            if replaced.exists():
-                shutil.rmtree(replaced)
-            destination.replace(replaced)
+            backup = destination.with_name(
+                f".{destination.name}.old-{os.getpid()}-{uuid4().hex[:8]}"
+            )
+            destination.replace(backup)
         try:
             source.replace(destination)
-        except OSError:
-            if replaced is not None and not destination.exists():
-                replaced.replace(destination)
+        except OSError as error:
+            if backup is not None and not destination.exists():
+                try:
+                    backup.replace(destination)
+                except OSError as restore_error:
+                    raise SdkError(
+                        f"cannot install SDK at {destination}: {error}; "
+                        f"could not restore previous SDK from {backup}: {restore_error}"
+                    ) from restore_error
             raise
-        if replaced is not None and replaced.exists():
-            shutil.rmtree(replaced)
+        if backup is not None:
+            try:
+                _rmtree_force(backup)
+            except OSError as error:
+                print(
+                    f"warning: installed SDK at {destination} but could not remove backup {backup}: {error}",
+                    file=sys.stderr,
+                )
+    except OSError as error:
+        raise SdkError(f"cannot install SDK at {destination}: {error}") from error
     finally:
-        if staging.exists():
-            shutil.rmtree(staging)
+        if staging is not None:
+            try:
+                _rmtree_force(staging)
+            except OSError as error:
+                print(
+                    f"warning: could not remove SDK staging directory {staging}: {error}",
+                    file=sys.stderr,
+                )
 
 
 def github_paths(args: argparse.Namespace) -> tuple[Path | None, Path | None]:
@@ -342,7 +410,8 @@ def emit_github_env(dest: Path, target: str, env_path: Path | None, path_file: P
     if env_path:
         with env_path.open("a", encoding="utf-8") as stream:
             for key, value in values:
-                stream.write(f"{key}={str(value).replace(os.sep, '/').replace('\\\\', '/')}\n")
+                normalized = str(value).replace("\\", "/")
+                stream.write(f"{key}={normalized}\n")
     if path_file and target == "windows-x86_64":
         with path_file.open("a", encoding="utf-8") as stream:
             value = str((dest / "bin").resolve()).replace(os.sep, "/").replace("\\", "/")
@@ -426,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.github_env:
             emit_github_env(dest, target, env_path, path_file)
         return 0
-    except SdkError as error:
+    except (SdkError, OSError) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
 
