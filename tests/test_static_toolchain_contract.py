@@ -254,20 +254,44 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
         self.assertNotIn("kova-ci-cache/runtime", workflow)
         self.assertNotIn("runtime_action_key", workflow)
 
-    def test_windows_vcpkg_fallback_precedes_llvm_discovery(self):
+    def test_windows_sdk_dependencies_are_pinned_before_llvm_discovery(self):
         cmake = self.cmake()
-        vcpkg = cmake.index("The pinned Windows SDK relocates vcpkg")
+        sdk = cmake.index("The pinned Windows SDK relocates vcpkg")
         llvm = cmake.index("find_package(LLVM REQUIRED CONFIG HINTS")
-        self.assertLess(vcpkg, llvm)
-        fallback = cmake[vcpkg:llvm]
-        self.assertIn('list(PREPEND CMAKE_PREFIX_PATH "${_keel_vcpkg_static_prefix}")', fallback)
-        self.assertIn('if(NOT ZLIB_ROOT)', fallback)
-        self.assertIn('"${_keel_vcpkg_static_prefix}"', fallback)
-        self.assertIn("if(NOT CMAKE_TOOLCHAIN_FILE)", fallback)
-        self.assertIn('if(NOT TARGET zstd::libzstd_static)', fallback)
-        self.assertIn("find_library(_keel_vcpkg_zstd zstd", fallback)
-        self.assertIn('if(NOT TARGET LibXml2::LibXml2)', fallback)
-        self.assertIn("find_library(_keel_vcpkg_libxml2 libxml2", fallback)
+        self.assertLess(sdk, llvm)
+        discovery = " ".join(cmake[sdk:llvm].split())
+        prefix = "${_keel_vcpkg_static_prefix}"
+        self.assertNotIn("CMAKE_TOOLCHAIN_FILE", discovery)
+        for snippet in (
+            "find_library(_keel_sdk_zlib NAMES libzs zlibstatic zlib",
+            "find_path(_keel_sdk_zlib_include NAMES zlib.h",
+            'set(ZLIB_LIBRARY "${_keel_sdk_zlib}" CACHE FILEPATH',
+            'set(ZLIB_INCLUDE_DIR "${_keel_sdk_zlib_include}" CACHE PATH',
+            f'set(ZLIB_ROOT "{prefix}")',
+            f'find_package(zstd CONFIG QUIET PATHS "{prefix}/share/zstd" "{prefix}/lib/cmake/zstd" NO_DEFAULT_PATH',
+            f'find_package(LibXml2 CONFIG QUIET PATHS "{prefix}/share/libxml2" "{prefix}/lib/cmake/libxml2" NO_DEFAULT_PATH',
+            "find_library(_keel_vcpkg_zstd NAMES zstd zstd_static",
+            "find_library(_keel_vcpkg_libxml2 NAMES libxml2 xml2",
+            "find_path(_keel_vcpkg_libxml2_include NAMES libxml/parser.h",
+            "_keel_require_sdk_target(ZLIB::ZLIB)",
+            "_keel_require_sdk_target(zstd::libzstd_static)",
+            "_keel_require_sdk_target(LibXml2::LibXml2)",
+            'file(REAL_PATH "${path}" resolved_path)',
+            'cmake_path(IS_PREFIX sdk_prefix "${resolved_path}" NORMALIZE in_sdk)',
+            'message(FATAL_ERROR "${source} points outside the Windows SDK',
+            f'NOT IS_DIRECTORY "{prefix}/lib") message(FATAL_ERROR',
+        ):
+            with self.subTest(snippet=snippet):
+                self.assertIn(snippet, discovery)
+        for result in (
+            "_keel_sdk_zlib", "_keel_sdk_zlib_include", "_keel_vcpkg_zstd",
+            "_keel_vcpkg_libxml2", "_keel_vcpkg_libxml2_include",
+        ):
+            with self.subTest(result=result):
+                self.assertRegex(
+                    discovery,
+                    rf"find_(?:library|path)\({result} [^)]*NO_DEFAULT_PATH [^)]*REQUIRED\)",
+                )
 
     def test_lockfile_and_fetcher_are_wired_across_workflows(self):
         lock = json.loads(TOOLCHAIN_SDK_LOCK.read_text(encoding="utf-8"))

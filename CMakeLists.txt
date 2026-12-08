@@ -206,41 +206,141 @@ elseif(WIN32)
     if(VCPKG_INSTALLED_DIR)
         file(TO_CMAKE_PATH "${VCPKG_INSTALLED_DIR}" _keel_vcpkg_installed_dir)
         set(_keel_vcpkg_static_prefix "${_keel_vcpkg_installed_dir}/x64-windows-static")
-    elseif(DEFINED ENV{LLVM_ROOT} AND EXISTS "$ENV{LLVM_ROOT}/vcpkg-installed/x64-windows-static/lib")
-        set(_keel_vcpkg_static_prefix "$ENV{LLVM_ROOT}/vcpkg-installed/x64-windows-static")
+    elseif(NOT "$ENV{LLVM_ROOT}" STREQUAL "")
+        file(TO_CMAKE_PATH "$ENV{LLVM_ROOT}" _keel_windows_llvm_root)
+        set(_keel_vcpkg_static_prefix "${_keel_windows_llvm_root}/vcpkg-installed/x64-windows-static")
     endif()
-    if(_keel_vcpkg_static_prefix AND EXISTS "${_keel_vcpkg_static_prefix}/lib")
+    if(KOVA_STATIC_TOOLCHAIN AND _keel_vcpkg_static_prefix AND
+       NOT IS_DIRECTORY "${_keel_vcpkg_static_prefix}/lib")
+        message(FATAL_ERROR "Windows static toolchain SDK is missing ${_keel_vcpkg_static_prefix}/lib")
+    endif()
+    if(_keel_vcpkg_static_prefix AND IS_DIRECTORY "${_keel_vcpkg_static_prefix}/lib")
+        function(_keel_require_sdk_path source path)
+            if(NOT IS_ABSOLUTE "${path}" OR NOT EXISTS "${path}")
+                message(FATAL_ERROR "${source} must reference an existing SDK path, got '${path}'")
+            endif()
+            file(REAL_PATH "${_keel_vcpkg_static_prefix}" sdk_prefix)
+            file(REAL_PATH "${path}" resolved_path)
+            if(CMAKE_HOST_WIN32)
+                string(TOLOWER "${sdk_prefix}" sdk_prefix)
+                string(TOLOWER "${resolved_path}" resolved_path)
+            endif()
+            cmake_path(IS_PREFIX sdk_prefix "${resolved_path}" NORMALIZE in_sdk)
+            if(NOT in_sdk)
+                message(FATAL_ERROR "${source} points outside the Windows SDK: '${path}'")
+            endif()
+        endfunction()
+
+        function(_keel_require_sdk_target target)
+            get_property(configurations TARGET "${target}" PROPERTY IMPORTED_CONFIGURATIONS)
+            set(location_properties IMPORTED_LOCATION IMPORTED_IMPLIB)
+            foreach(config IN ITEMS RELEASE NOCONFIG ${configurations})
+                string(TOUPPER "${config}" config)
+                list(APPEND location_properties "IMPORTED_LOCATION_${config}" "IMPORTED_IMPLIB_${config}")
+            endforeach()
+            list(REMOVE_DUPLICATES location_properties)
+            set(has_location FALSE)
+            foreach(property IN LISTS location_properties)
+                get_target_property(location "${target}" "${property}")
+                if(location)
+                    _keel_require_sdk_path("${target} ${property}" "${location}")
+                    set(has_location TRUE)
+                endif()
+            endforeach()
+            if(NOT has_location)
+                message(FATAL_ERROR "${target} has no imported library location in the Windows SDK")
+            endif()
+            get_target_property(includes "${target}" INTERFACE_INCLUDE_DIRECTORIES)
+            if(includes)
+                foreach(include_dir IN LISTS includes)
+                    _keel_require_sdk_path("${target} include directory" "${include_dir}")
+                endforeach()
+            endif()
+        endfunction()
+
         list(PREPEND CMAKE_PREFIX_PATH "${_keel_vcpkg_static_prefix}")
         set(ZLIB_USE_STATIC_LIBS ON)
-        if(NOT ZLIB_ROOT)
-            set(ZLIB_ROOT "${_keel_vcpkg_static_prefix}")
+        set(ZLIB_ROOT "${_keel_vcpkg_static_prefix}")
+        # A cached find result bypasses NO_DEFAULT_PATH, even after the SDK moves.
+        foreach(result IN ITEMS _keel_sdk_zlib _keel_sdk_zlib_include
+                                _keel_vcpkg_zstd _keel_vcpkg_libxml2 _keel_vcpkg_libxml2_include)
+            unset(${result} CACHE)
+            set(${result} "${result}-NOTFOUND")
+        endforeach()
+        find_library(_keel_sdk_zlib NAMES libzs zlibstatic zlib
+            PATHS "${_keel_vcpkg_static_prefix}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+        find_path(_keel_sdk_zlib_include NAMES zlib.h
+            PATHS "${_keel_vcpkg_static_prefix}/include" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+        _keel_require_sdk_path(ZLIB_LIBRARY "${_keel_sdk_zlib}")
+        _keel_require_sdk_path(ZLIB_INCLUDE_DIR "${_keel_sdk_zlib_include}")
+        unset(ZLIB_LIBRARY)
+        unset(ZLIB_INCLUDE_DIR)
+        set(ZLIB_LIBRARY "${_keel_sdk_zlib}" CACHE FILEPATH "Windows SDK zlib library" FORCE)
+        set(ZLIB_INCLUDE_DIR "${_keel_sdk_zlib_include}" CACHE PATH "Windows SDK zlib headers" FORCE)
+        # The vcpkg wrapper and FindZLIB also consult configuration-specific results.
+        unset(ZLIB_LIBRARY_RELEASE CACHE)
+        unset(ZLIB_LIBRARY_DEBUG CACHE)
+        set(ZLIB_LIBRARY_RELEASE "${_keel_sdk_zlib}")
+        set(ZLIB_LIBRARY_DEBUG "ZLIB_LIBRARY_DEBUG-NOTFOUND")
+        if(NOT TARGET ZLIB::ZLIB)
+            find_package(ZLIB MODULE REQUIRED)
         endif()
-        if(NOT CMAKE_TOOLCHAIN_FILE)
-            if(NOT TARGET zstd::libzstd_static)
-                find_package(zstd CONFIG QUIET)
-            endif()
-            if(NOT TARGET zstd::libzstd_static)
-                find_library(_keel_vcpkg_zstd zstd
-                    PATHS "${_keel_vcpkg_static_prefix}/lib" NO_DEFAULT_PATH REQUIRED)
-                add_library(zstd::libzstd_static UNKNOWN IMPORTED GLOBAL)
-                set_target_properties(zstd::libzstd_static PROPERTIES
-                    IMPORTED_LOCATION "${_keel_vcpkg_zstd}"
-                    INTERFACE_INCLUDE_DIRECTORIES "${_keel_vcpkg_static_prefix}/include")
-            endif()
-            if(NOT TARGET LibXml2::LibXml2)
-                find_package(LibXml2 CONFIG QUIET)
-            endif()
-            if(NOT TARGET LibXml2::LibXml2)
-                find_library(_keel_vcpkg_libxml2 libxml2
-                    PATHS "${_keel_vcpkg_static_prefix}/lib" NO_DEFAULT_PATH REQUIRED)
-                find_path(_keel_vcpkg_libxml2_include libxml/parser.h
-                    PATHS "${_keel_vcpkg_static_prefix}/include" NO_DEFAULT_PATH REQUIRED)
-                add_library(LibXml2::LibXml2 UNKNOWN IMPORTED GLOBAL)
-                set_target_properties(LibXml2::LibXml2 PROPERTIES
-                    IMPORTED_LOCATION "${_keel_vcpkg_libxml2}"
-                    INTERFACE_INCLUDE_DIRECTORIES "${_keel_vcpkg_libxml2_include}")
-            endif()
+        _keel_require_sdk_target(ZLIB::ZLIB)
+
+        if(NOT TARGET zstd::libzstd_static)
+            unset(zstd_DIR CACHE)
+            set(zstd_DIR "zstd_DIR-NOTFOUND")
+            find_package(zstd CONFIG QUIET
+                PATHS "${_keel_vcpkg_static_prefix}/share/zstd" "${_keel_vcpkg_static_prefix}/lib/cmake/zstd"
+                NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
         endif()
+        if(NOT TARGET zstd::libzstd_static)
+            find_library(_keel_vcpkg_zstd NAMES zstd zstd_static
+                PATHS "${_keel_vcpkg_static_prefix}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+            add_library(zstd::libzstd_static UNKNOWN IMPORTED GLOBAL)
+            set_target_properties(zstd::libzstd_static PROPERTIES
+                IMPORTED_LOCATION "${_keel_vcpkg_zstd}"
+                INTERFACE_INCLUDE_DIRECTORIES "${_keel_vcpkg_static_prefix}/include")
+        endif()
+        _keel_require_sdk_target(zstd::libzstd_static)
+
+        if(NOT TARGET LibXml2::LibXml2)
+            unset(LibXml2_DIR CACHE)
+            set(LibXml2_DIR "LibXml2_DIR-NOTFOUND")
+            unset(LIBXML2_LIBRARY CACHE)
+            set(LIBXML2_LIBRARY "LIBXML2_LIBRARY-NOTFOUND")
+            # If the LibXml2 config asks for ZLIB, use the pinned FindZLIB inputs.
+            set(_keel_prefer_config "${CMAKE_FIND_PACKAGE_PREFER_CONFIG}")
+            set(CMAKE_FIND_PACKAGE_PREFER_CONFIG OFF)
+            find_package(LibXml2 CONFIG QUIET
+                PATHS "${_keel_vcpkg_static_prefix}/share/libxml2" "${_keel_vcpkg_static_prefix}/lib/cmake/libxml2"
+                NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH)
+            set(CMAKE_FIND_PACKAGE_PREFER_CONFIG "${_keel_prefer_config}")
+        endif()
+        if(NOT TARGET LibXml2::LibXml2)
+            find_library(_keel_vcpkg_libxml2 NAMES libxml2 xml2
+                PATHS "${_keel_vcpkg_static_prefix}/lib" NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+            find_path(_keel_vcpkg_libxml2_include NAMES libxml/parser.h
+                PATHS "${_keel_vcpkg_static_prefix}/include" "${_keel_vcpkg_static_prefix}/include/libxml2"
+                NO_DEFAULT_PATH NO_CMAKE_FIND_ROOT_PATH REQUIRED)
+            unset(LIBXML2_LIBRARY)
+            unset(LIBXML2_INCLUDE_DIR)
+            set(LIBXML2_LIBRARY "${_keel_vcpkg_libxml2}" CACHE FILEPATH "Windows SDK libxml2 library" FORCE)
+            set(LIBXML2_INCLUDE_DIR "${_keel_vcpkg_libxml2_include}" CACHE PATH "Windows SDK libxml2 headers" FORCE)
+            add_library(LibXml2::LibXml2 UNKNOWN IMPORTED GLOBAL)
+            set_target_properties(LibXml2::LibXml2 PROPERTIES
+                IMPORTED_LOCATION "${LIBXML2_LIBRARY}"
+                INTERFACE_INCLUDE_DIRECTORIES "${LIBXML2_INCLUDE_DIR}")
+        endif()
+        _keel_require_sdk_target(LibXml2::LibXml2)
+
+        # LLVMConfig repeats these optional searches, including when LLD loads LLVM.
+        # The verified targets are already available, so suppress rediscovery.
+        set(_keel_windows_sdk_packages ZLIB zstd LibXml2)
+        foreach(package IN LISTS _keel_windows_sdk_packages)
+            set(_keel_disable_${package} "${CMAKE_DISABLE_FIND_PACKAGE_${package}}")
+            set(CMAKE_DISABLE_FIND_PACKAGE_${package} TRUE)
+        endforeach()
     endif()
 else()
     list(APPEND _keel_llvm_hints
@@ -264,6 +364,9 @@ if(LLVM_VERSION_MAJOR LESS 23)
 endif()
 # Prefer LLD from the selected LLVM SDK before looking at platform defaults.
 find_package(LLD REQUIRED CONFIG HINTS "${LLVM_CMAKE_DIR}/../lld" ${_keel_lld_hints})
+foreach(package IN LISTS _keel_windows_sdk_packages)
+    set(CMAKE_DISABLE_FIND_PACKAGE_${package} "${_keel_disable_${package}}")
+endforeach()
 
 # Static musl executables cannot load OpenSSL with dlopen. Locate the static
 # archives once before the runtime targets so the native crypto provider and
