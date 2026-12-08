@@ -1,0 +1,65 @@
+//! Experimental R3 (P-KOV-144 / KOV-1251, KOV-1253, KOV-1254):
+//! Orthogonal layout & bit-validity capability lattice + witness-gated backend facts.
+//! `@repr(.c)` alone NEVER grants `AnyBitPattern` or `NoUninitPadding`.
+
+package keelc_stage1
+
+import state
+import hir_cfg
+import std.collections.{Vec}
+
+const LAYOUT_CAP_BITWISE_COPY: i64 = 1
+const LAYOUT_CAP_ANY_BIT_PATTERN: i64 = 2
+const LAYOUT_CAP_NO_UNINIT_PADDING: i64 = 4
+const LAYOUT_CAP_LE_WIRE_SAFE: i64 = 8
+const LAYOUT_CAP_STABLE_BACKING: i64 = 16
+
+const LAYOUT_ERR_NOT_ANY_BIT_PATTERN: i64 = 1
+const LAYOUT_ERR_HAS_PADDING: i64 = 2
+const LAYOUT_ERR_MUTABLE_EXTERNAL_ALIAS: i64 = 3
+const LAYOUT_ERR_UNVERIFIED_SIMD_WITNESS: i64 = 4
+
+struct LayoutTypeFacts {
+    type_name: String,
+    size_bytes: i64,
+    align_bytes: i64,
+    is_repr_c: bool,
+    caps_mask: i64,
+}
+
+// Verify whether `frame.column[T](offset, count)` zero-copy mount is legal without per-element decode.
+fn layout_verify_zero_copy_mount(
+    diagnostics: Vec[HirDiagnostic],
+    tf: LayoutTypeFacts,
+    backing_immutable_owned: bool,
+    pos: i64,
+) -> bool {
+    if !backing_immutable_owned {
+        hir_diagnose(diagnostics, "E0948", pos, "zero-copy mount requires immutable owned or leased backing storage (mutable external mmap rejected)", "")
+        return false
+    }
+    if (tf.caps_mask & LAYOUT_CAP_ANY_BIT_PATTERN) == 0 {
+        hir_diagnose(diagnostics, "E0946", pos, "type `" + tf.type_name + "` is not `AnyBitPattern`; `@repr(.c)` does not authorize unchecked byte mount (validate discriminant/UTF-8 first)", "")
+        return false
+    }
+    if (tf.caps_mask & LAYOUT_CAP_NO_UNINIT_PADDING) == 0 {
+        hir_diagnose(diagnostics, "E0947", pos, "type `" + tf.type_name + "` contains padding bytes and cannot be raw-byte mounted or hashed directly", "")
+        return false
+    }
+    return true
+}
+
+// KOV-1254: Authorize LLVM `align` / `noalias` / vectorization facts ONLY when backed by static proof or checked runtime witness.
+fn layout_authorize_simd_witness(
+    diagnostics: Vec[HirDiagnostic],
+    has_range_witness: bool,
+    has_align_witness: bool,
+    has_disjoint_witness: bool,
+    pos: i64,
+) -> bool {
+    if !has_range_witness || !has_align_witness || !has_disjoint_witness {
+        hir_diagnose(diagnostics, "E0949", pos, "backend SIMD/noalias/align optimization requires proven or runtime-checked range, alignment, and disjointness witnesses", "")
+        return false
+    }
+    return true
+}

@@ -1,0 +1,83 @@
+//! Experimental R3 (P-KOV-144 / KOV-1251, KOV-1253):
+//! Zero-copy `ValidatedFrame` & 16-byte `StringView16` eliminating `std.bytes.wire.WireSliceView`'s
+//! double-copy (`seal_frame` + `slice_owned`), plus AoS -> SoA -> Dictionary/Constant progressive encodings.
+
+package std.bytes.wire
+
+import std.bytes.{Bytes}
+import std.collections.{Vec}
+
+pub enum FrameMountErr {
+    TruncatedFrame,
+    SlabNot64ByteAligned,
+    ColumnMisaligned,
+    ArithmeticOverflow,
+    OutOfBounds,
+    ExternalMutableAlias,
+    InvalidEnumDiscriminant,
+    InvalidUtf8,
+    InvalidDictionaryIndex,
+}
+
+// GooseDB 16-byte StringView descriptor (contrasted with Kova's 24-byte German String in `abi_verif_compact.keel`):
+// - `byte_len <= 12`: `prefix4` (4B) + `inline_or_ref` (8B inline tail), 0 heap chase!
+// - `byte_len > 12`:  `prefix4` (4B fast prefix filter/sort) + `(u32 buf_id, u32 byte_offset)` into frozen string slab!
+@repr(.c)
+@align(16)
+pub struct StringView16 {
+    pub byte_len: u32,
+    pub prefix4: u32,
+    pub lo_word: u32,
+    pub hi_word: u32,
+}
+
+// Consumes `move raw_bytes` so backing storage is guaranteed immutable and alive for all derived column views.
+@unique
+pub struct ValidatedFrame {
+    backing: Bytes,
+    slab_aligned_64: bool,
+    row_count: i64,
+}
+
+pub struct VerifiedI64Span {
+    pub byte_offset: i64,
+    pub count: i64,
+}
+
+pub fn checked_column_span(frame_len: i64, byte_offset: i64, count: i64, elem_size: i64, elem_align: i64) -> Result[VerifiedI64Span, FrameMountErr] {
+    if byte_offset < 0 || count < 0 || elem_size <= 0 { return Err(FrameMountErr.OutOfBounds) }
+    if elem_align > 1 && (byte_offset % elem_align) != 0 { return Err(FrameMountErr.ColumnMisaligned) }
+    let Some(byte_span) = count.checked_mul(elem_size) else { return Err(FrameMountErr.ArithmeticOverflow) }
+    let Some(end_offset) = byte_offset.checked_add(byte_span) else { return Err(FrameMountErr.ArithmeticOverflow) }
+    if end_offset > frame_len { return Err(FrameMountErr.OutOfBounds) }
+    return Ok(VerifiedI64Span { byte_offset: byte_offset, count: count })
+}
+
+// Progressive representation replacement under a single logical column interface (KOV-1253):
+pub trait LogicalIntColumn {
+    pub fn row_len(self) -> i64
+    pub fn value_at(self, row: i64) -> i64
+}
+
+pub struct ConstantIntColumn {
+    pub len: i64,
+    pub constant_val: i64,
+}
+
+impl LogicalIntColumn for ConstantIntColumn {
+    pub fn row_len(self) -> i64 { return self.len }
+    pub fn value_at(self, row: i64) -> i64 { return self.constant_val }
+}
+
+pub struct DictIntColumn {
+    pub codes: Vec[i64],
+    pub dictionary: Vec[i64],
+}
+
+impl LogicalIntColumn for DictIntColumn {
+    pub fn row_len(self) -> i64 { return self.codes.len() }
+    pub fn value_at(self, row: i64) -> i64 {
+        let code = self.codes.index_get(row)
+        return self.dictionary.index_get(code)
+    }
+}
