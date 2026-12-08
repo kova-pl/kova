@@ -96,6 +96,57 @@ class TargetAliasTests(unittest.TestCase):
                 self.assertEqual(fetcher.normalize_target(alias), target)
 
 
+class CliTests(unittest.TestCase):
+    def test_print_plan_resolves_alias_without_network(self):
+        completed = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--target", "linux-x64", "--print-plan"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        plan = json.loads(completed.stdout)
+        self.assertEqual(plan["target"], "linux-x86_64")
+        self.assertEqual(plan["tag"], "llvm-23.1.6-sdk-v1")
+        self.assertEqual(plan["bytes"], 64026913)
+
+    def test_verify_only_cli_accepts_full_layout_and_rejects_missing_artifact(self):
+        lock = fetcher.load_lockfile(LOCKFILE)
+        record = lock["targets"]["linux-x86_64"]
+        with tempfile.TemporaryDirectory() as temporary:
+            dest = Path(temporary) / "sdk"
+            dest.mkdir()
+            (dest / fetcher.MARKER).write_text(record["sha256"] + "\n", encoding="utf-8")
+            (dest / "sdk-metadata.json").write_text(
+                json.dumps({"tag": lock["tag"], "target": "linux-x86_64"}),
+                encoding="utf-8",
+            )
+            for artifact in record["required_artifacts"]:
+                path = dest / artifact
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b"stub")
+            (dest / "include" / "openssl").mkdir(parents=True)
+            (dest / "include" / "openssl" / "configuration.h").write_text(
+                "#define OPENSSL_THREADS 1\n", encoding="utf-8"
+            )
+            command = [
+                sys.executable,
+                "-B",
+                str(SCRIPT),
+                "--target",
+                "linux-x64",
+                "--dest",
+                str(dest),
+                "--verify-only",
+            ]
+            completed = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertEqual(completed.returncode, 0, completed.stderr)
+            (dest / record["required_artifacts"][0]).unlink()
+            completed = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertRegex(completed.stderr, "missing")
+
+
 class ExtractionTests(unittest.TestCase):
     def setUp(self):
         if shutil.which("zstd") is None:
