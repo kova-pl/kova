@@ -401,23 +401,39 @@ class WorkflowCacheTests(unittest.TestCase):
     def test_stage1_executable_cache_is_exact_and_limited_to_regular_builds(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
         key = "${{ steps.cache-keys.outputs.stage1_exe_action_key }}"
+        seed_key = "${{ steps.cache-keys.outputs.stage1_seed_exe_action_key }}"
         miss = "steps.restore-stage1-exe.outputs.hit != 'true'"
         for platform in ("linux-x64", "macos-arm64", "windows-x64"):
             with self.subTest(platform=platform):
                 steps = jobs[f"{platform}-build"]["steps"]
-                self.assert_cache_layers(steps, ("stage1-exe",))
                 by_id = {step["id"]: step for step in steps if "id" in step}
+                keys = by_id["cache-keys"]
                 cache = by_id["cache-stage1-exe"]
+                seed_cache = by_id["cache-stage1-seed-exe"]
                 verify = by_id["restore-stage1-exe"]
                 stage = by_id["stage-stage1-exe"]
                 build = next(step for step in steps if step.get("name") == "Configure and build")
                 abi = next(step for step in steps if step.get("name") == "Test LLVM bridge ABI")
                 summary = next(step for step in steps if step.get("name") == "Report cache hits")
-                self.assertEqual(cache["with"], {"path": f"{CACHE_DIR}/stage1-exe", "key": key})
+                self.assertIn("--stage1-seed-fallback", keys["run"])
+                for restore, expected_key in ((cache, key), (seed_cache, seed_key)):
+                    self.assertEqual(restore["uses"], "actions/cache/restore@v5")
+                    self.assertEqual(restore["with"], {
+                        "path": f"{CACHE_DIR}/stage1-exe", "key": expected_key,
+                    })
+                    self.assertIs(restore["continue-on-error"], True)
+                self.assertEqual(seed_cache["if"], "steps.cache-stage1-exe.outputs.cache-hit != 'true'")
+                self.assertLess(steps.index(keys), steps.index(cache))
+                self.assertLess(steps.index(cache), steps.index(seed_cache))
+                self.assertLess(steps.index(seed_cache), steps.index(verify))
                 self.assertLess(steps.index(verify), steps.index(by_id["setup-kova"]))
                 self.assertIn(miss, by_id["setup-kova"]["if"])
                 for step_id in ("cache-runtime-core", "restore-runtime-core"):
                     self.assertIn(miss, by_id[step_id]["if"])
+                for layer in ("stage1-objects", "stage1-harness"):
+                    for operation in ("cache", "restore"):
+                        self.assertEqual(by_id[f"{operation}-{layer}"]["if"],
+                                         "steps.cache-stage1-seed-exe.outputs.cache-hit != 'true' || " + miss)
                 self.assertEqual(
                     build["env"]["STAGE1_COMPILER"],
                     "${{ steps.restore-stage1-exe.outputs.stage1_compiler }}",
@@ -426,10 +442,22 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertIn(f"-DKEEL_PREBUILT_STAGE1_COMPILER={variable}", build["run"])
                 self.assertIn("stage1_exe=$STAGE1_EXE", summary["run"])
                 self.assertIn("'HIT' || 'MISS'", summary["env"]["STAGE1_EXE"])
+                self.assertIn("ci_cache_helper.py restore --layer stage1-exe", verify["run"])
+                self.assertIn("--github-output", verify["run"])
+                self.assertIn("steps.cache-stage1-seed-exe.outputs.cache-hit == 'true'", verify["env"]["CACHE_KEY"])
                 self.assertIn("--bridge-key", verify["run"])
+                self.assertEqual(stage["if"], miss)
                 self.assertEqual(stage["env"]["BRIDGE_KEY"], verify["env"]["BRIDGE_KEY"])
+                self.assertIn("ci_cache_helper.py stage --layer stage1-exe", stage["run"])
                 self.assertIn("--bridge-key", stage["run"])
-                save = self.assert_cache_save(steps, f"{CACHE_DIR}/stage1-exe", key, stage)
+                self.assertIn("steps.prebuilt.outcome == 'success'", stage["env"]["CACHE_KEY"])
+                self.assertIn("steps.restore-stage1-objects.outputs.hit == 'true'", stage["env"]["CACHE_KEY"])
+                for step in (verify, stage):
+                    for expected_key in (key, seed_key):
+                        self.assertIn(expected_key.removeprefix("${{ ").removesuffix(" }}"), step["env"]["CACHE_KEY"])
+                save = self.assert_cache_save(
+                    steps, f"{CACHE_DIR}/stage1-exe", "${{ steps.stage-stage1-exe.outputs.key }}", stage,
+                )
                 self.assertEqual(steps[steps.index(build) + 1:steps.index(save) + 1], [abi, stage, save])
                 self.assertIn("--no-tests=error -R '^keelc_llvm_bridge_abi_tests$'", abi["run"])
         self.assertNotIn("stage1-exe", str(jobs["linux-x64-cold-seed"]))

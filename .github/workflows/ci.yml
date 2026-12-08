@@ -268,7 +268,7 @@ jobs:
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py native-keys \
             --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --linkage "${CACHE_LINKAGE:-static}" \
-            --llvm-root "$LLVM_ROOT" --github-output --explain
+            --llvm-root "$LLVM_ROOT" --stage1-seed-fallback --github-output --explain
           printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
             "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
 
@@ -285,16 +285,27 @@ jobs:
         name: Restore cached Stage-1 executable bundle
         id: cache-stage1-exe
         uses: actions/cache/restore@v5
+        continue-on-error: true
         with:
-          path: ${{ runner.temp }}/kova-ci-cache/stage1-exe
-          key: &stage1-exe-key ${{ steps.cache-keys.outputs.stage1_exe_action_key }}
+          path: &stage1-exe-path ${{ runner.temp }}/kova-ci-cache/stage1-exe
+          key: ${{ steps.cache-keys.outputs.stage1_exe_action_key }}
+
+      - &cache-stage1-seed-exe
+        name: Restore cached seed-bootstrapped Stage-1 executable bundle
+        id: cache-stage1-seed-exe
+        if: steps.cache-stage1-exe.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v5
+        continue-on-error: true
+        with:
+          path: *stage1-exe-path
+          key: ${{ steps.cache-keys.outputs.stage1_seed_exe_action_key }}
 
       - &restore-stage1-exe
         name: Verify cached Stage-1 executable bundle
         id: restore-stage1-exe
         shell: bash
         env:
-          CACHE_KEY: *stage1-exe-key
+          CACHE_KEY: ${{ steps.cache-stage1-seed-exe.outputs.cache-hit == 'true' && steps.cache-keys.outputs.stage1_seed_exe_action_key || steps.cache-keys.outputs.stage1_exe_action_key }}
           BRIDGE_KEY: ${{ steps.cache-keys.outputs.bridge_shared_action_key }}
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer stage1-exe \
@@ -312,6 +323,8 @@ jobs:
       - &cache-stage1-objects
         name: Restore cached Stage-1 compiler objects
         id: cache-stage1-objects
+        # The test objects have pinned Stage-0 provenance.
+        if: &use-pinned-stage1-objects steps.cache-stage1-seed-exe.outputs.cache-hit != 'true' || steps.restore-stage1-exe.outputs.hit != 'true'
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-cache/stage1-objects
@@ -320,6 +333,7 @@ jobs:
       - &cache-stage1-harness
         name: Restore cached Stage-1 harness object
         id: cache-stage1-harness
+        if: *use-pinned-stage1-objects
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-cache/stage1-harness
@@ -346,6 +360,7 @@ jobs:
       - &restore-stage1-objects
         name: Verify cached Stage-1 compiler objects
         id: restore-stage1-objects
+        if: *use-pinned-stage1-objects
         shell: bash
         env:
           CACHE_KEY: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
@@ -357,6 +372,7 @@ jobs:
       - &restore-stage1-harness
         name: Verify cached Stage-1 harness object
         id: restore-stage1-harness
+        if: *use-pinned-stage1-objects
         shell: bash
         env:
           CACHE_KEY: ${{ steps.cache-keys.outputs.stage1_harness_action_key }}
@@ -454,17 +470,17 @@ jobs:
       - &stage-stage1-exe
         name: Stage verified Stage-1 executable bundle
         id: stage-stage1-exe
-        # A seed fallback has different codegen provenance from the pinned SDK.
-        if: steps.restore-stage1-exe.outputs.hit != 'true' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
+        if: steps.restore-stage1-exe.outputs.hit != 'true'
         shell: bash
         continue-on-error: true
         env:
-          CACHE_KEY: *stage1-exe-key
+          CACHE_KEY: ${{ (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true') && steps.cache-keys.outputs.stage1_exe_action_key || steps.cache-keys.outputs.stage1_seed_exe_action_key }}
           BRIDGE_KEY: ${{ steps.cache-keys.outputs.bridge_shared_action_key }}
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer stage1-exe \
             --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/stage1-exe" \
             --os "$CACHE_OS" --bridge-key "$BRIDGE_KEY" --key "$CACHE_KEY"
+          printf 'key=%s\n' "$CACHE_KEY" >> "$GITHUB_OUTPUT"
 
       - &save-stage1-exe
         name: Save Stage-1 executable bundle
@@ -472,8 +488,8 @@ jobs:
         uses: actions/cache/save@v5
         continue-on-error: true
         with:
-          path: ${{ runner.temp }}/kova-ci-cache/stage1-exe
-          key: *stage1-exe-key
+          path: *stage1-exe-path
+          key: ${{ steps.stage-stage1-exe.outputs.key }}
 
       - &save-objects
         name: Save the C/C++ object cache
@@ -672,6 +688,7 @@ jobs:
 
       - *cache-keys
       - *cache-stage1-exe
+      - *cache-stage1-seed-exe
       - *restore-stage1-exe
       - &cache-shared-bridge
         name: Restore cached shared LLVM bridge
@@ -866,6 +883,7 @@ jobs:
 
       - *cache-keys
       - *cache-stage1-exe
+      - *cache-stage1-seed-exe
       - *restore-stage1-exe
       - *cache-shared-bridge
       - *restore-shared-bridge
