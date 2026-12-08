@@ -4,15 +4,15 @@ The source test links ``keel_build`` and calls the size and timing helpers
 directly.  This migration uses the public compiler and its supported JSON
 reporting surfaces:
 
-* ``keelc wasm size <file|dir> --json`` for WASM artifacts and import maps;
-* ``keelc build ... --timings --json`` for phase, CGU and wall timing;
-* ``keelc build ... --timings --timings-chrome`` for Chrome trace output.
+* ``kova wasm size <file|dir> --json`` for WASM artifacts and import maps;
+* ``kova build ... --timings --json`` for phase, CGU and wall timing;
+* ``kova build ... --timings --timings-chrome`` for Chrome trace output.
 
-Run from the repository root after building keelc:
+Run from the repository root after building kova:
 
     python3 tests/migrated_l3/test_wasm_size_timings.py [compiler]
 
-The compiler argument may also be supplied through ``KEELC``.  Every case
+The compiler argument may also be supplied through ``KOVA``.  Every case
 uses a private temporary directory for project sources, caches and artifacts.
 Assertions below cite the corresponding source line.  Cases that require an
 internal C++ API with no CLI-observable equivalent are reported as coverage gaps.
@@ -119,8 +119,8 @@ COVERAGE_GAPS = (
 )
 
 
-def keelc_candidates():
-    override = os.environ.get("KEELC")
+def kova_candidates():
+    override = os.environ.get("KOVA")
     if override:
         yield Path(override)
     for name in ("kova", "kova.exe"):
@@ -135,14 +135,14 @@ def keelc_candidates():
     yield Path(shutil.which("kova") or "")
 
 
-def locate_keelc(explicit: Path | None = None) -> Path:
+def locate_kova(explicit: Path | None = None) -> Path:
     candidates = [explicit] if explicit else []
-    candidates.extend(keelc_candidates())
+    candidates.extend(kova_candidates())
     for candidate in candidates:
         if candidate and candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
     raise FileNotFoundError(
-        "kova was not found; pass the compiler path or set KEELC to the "
+        "kova was not found; pass the compiler path or set KOVA to the "
         "macos-arm64-release build output"
     )
 
@@ -172,7 +172,7 @@ def checked(compiler: Path, work: Path, *args: str, timeout: int = 300):
     result = run(compiler, work, *args, timeout=timeout)
     if result.returncode:
         raise AssertionError(
-            f"keelc {' '.join(args)} exited {result.returncode}\n"
+            f"kova {' '.join(args)} exited {result.returncode}\n"
             f"{result.stdout[-4000:]}{result.stderr[-8000:]}"
         )
     return result
@@ -662,7 +662,7 @@ class WasmSizeTimingsTests(unittest.TestCase):
     def setUpClass(cls):
         cls._directory = tempfile.TemporaryDirectory(prefix="keel-wasm-size-timings-")
         cls.work = Path(cls._directory.name)
-        cls.compiler = locate_keelc(getattr(cls, "compiler", None))
+        cls.compiler = locate_kova(getattr(cls, "compiler", None))
 
     @classmethod
     def tearDownClass(cls):
@@ -1183,7 +1183,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("compiler", nargs="?", type=Path)
     args, remaining = parser.parse_known_args()
-    WasmSizeTimingsTests.compiler = locate_keelc(args.compiler)
+    WasmSizeTimingsTests.compiler = locate_kova(args.compiler)
     for gap in COVERAGE_GAPS:
         print(f"Coverage gap: {gap}", file=sys.stderr)
     unittest.main(argv=[sys.argv[0], *remaining], verbosity=2)

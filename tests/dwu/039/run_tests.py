@@ -20,7 +20,7 @@ GRAPHEME_TEST = DATA / "auxiliary" / "GraphemeBreakTest.txt"
 NORMALIZATION_TEST = DATA / "NormalizationTest.txt"
 GENERATOR = ROOT / "std" / "unicode" / "text" / "generate_tables.py"
 TABLES = ROOT / "std" / "unicode" / "text" / "tables.keel"
-KEELC = os.environ.get("KEELC", "")
+KOVA = os.environ.get("KOVA", "")
 NFC_SHARD_ROWS = 1000
 
 
@@ -50,7 +50,7 @@ def keel_environment(temporary: Path) -> dict[str, str]:
 
 def run_keel(source: Path, temporary: Path, label: str, *options: str) -> None:
     completed = subprocess.run(
-        [KEELC, "run", str(source), *options],
+        [KOVA, "run", str(source), *options],
         cwd=ROOT,
         env=keel_environment(temporary),
         capture_output=True,
@@ -560,7 +560,7 @@ def test_private_helpers(temporary: Path) -> None:
     fixture = temporary / "private_helpers.keel"
     fixture.write_text(PRIVATE_HELPERS_SOURCE, encoding="utf-8")
     completed = subprocess.run(
-        [KEELC, "check", str(fixture)],
+        [KOVA, "check", str(fixture)],
         cwd=ROOT,
         env=keel_environment(temporary / "tmp"),
         capture_output=True,
@@ -580,11 +580,11 @@ def main(argv: list[str]) -> int:
     if argv:
         print(f"error: unexpected arguments: {' '.join(argv)}", file=sys.stderr)
         return 2
-    if not KEELC:
-        print("error: KEELC is not set; run through run_tests.sh", file=sys.stderr)
+    if not KOVA:
+        print("error: KOVA is not set; run through run_tests.sh", file=sys.stderr)
         return 2
-    if not Path(KEELC).is_file() or not os.access(KEELC, os.X_OK):
-        print(f"error: KEELC is not executable: {KEELC}", file=sys.stderr)
+    if not Path(KOVA).is_file() or not os.access(KOVA, os.X_OK):
+        print(f"error: KOVA is not executable: {KOVA}", file=sys.stderr)
         return 2
 
     before = git_status()

@@ -13,13 +13,13 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 CLANG23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent)) / "clang-23"
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 
 class TestKov336R2ReleaseObjCache(unittest.TestCase):
-    def test_r2_keelc_sanitize_mem_and_cross_worktree_clang23_object_parity(self) -> None:
+    def test_r2_kova_sanitize_mem_and_cross_worktree_clang23_object_parity(self) -> None:
         EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "compile_baseline"
@@ -39,13 +39,13 @@ class TestKov336R2ReleaseObjCache(unittest.TestCase):
 
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(pkg / "test_kov336_r2_release_obj_cache.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov336_r2_release_obj_cache.keel")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(r.returncode, 0, f"R2 keelc test failed:\n{r.stdout}\n{r.stderr}")
+            self.assertEqual(r.returncode, 0, f"R2 kova test failed:\n{r.stdout}\n{r.stderr}")
 
             # Verify two distinct worktrees produce bit-identical Release -O2 non-LTO objects
             # while preserving explicit observable string literals inside the module!

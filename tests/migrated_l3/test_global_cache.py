@@ -3,9 +3,9 @@
 
 The original drives the KIR C ABI directly, then inspects
 ``GlobalCacheLayout``, ``read_cgu_cache_index``, ``keel_backend_last_timing_us``
-and per-CGU artifact paths.  This suite keeps the public ``keelc build``
+and per-CGU artifact paths.  This suite keeps the public ``kova build``
 contract and uses the release build's ``--timings --json`` telemetry, the global
-cache directory, the generated executable, and ``keelc cache info`` where
+cache directory, the generated executable, and ``kova cache info`` where
 those observations are equivalent.
 
 Assertion map (tests/test_global_cache.cpp -> public CLI evidence):
@@ -48,7 +48,7 @@ Assertion map (tests/test_global_cache.cpp -> public CLI evidence):
           -> fixture environment in GlobalCacheCase
   76-77   explicit global-cache root
           -> every build passes a private ``--global-cache-dir`` and every
-             case runs ``keelc cache info --format=json`` to prove the root.
+             case runs ``kova cache info --format=json`` to prove the root.
 
 White-box assertions with no equivalent public observation are recorded in
 ``WHITE_BOX_GAPS``.  They are executable metadata, not skipped tests: the
@@ -147,7 +147,7 @@ WHITE_BOX_GAPS = (
 
 
 def compiler_candidates():
-    configured = os.environ.get("KEELC") or os.environ.get("KEELC_BIN")
+    configured = os.environ.get("KOVA") or os.environ.get("KOVA_BIN")
     if configured:
         yield Path(configured)
     for preset in BUILD_PRESETS:
@@ -167,7 +167,7 @@ def compiler() -> Path:
             return COMPILER
     raise AssertionError(
         "missing built compiler; run cmake --preset macos-arm64-release and "
-        "cmake --build --preset macos-arm64-release first, or set KEELC"
+        "cmake --build --preset macos-arm64-release first, or set KOVA"
     )
 
 

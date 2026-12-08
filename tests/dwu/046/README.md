@@ -15,5 +15,5 @@ The acceptance suite covers:
 - concurrent senders and receivers observing one identical FIFO order;
 - generic payloads and explicit storage teardown under `--sanitize=mem`.
 
-`run_tests.sh` resolves `keelc`, runs `fmt --check` and `check`, then executes
-the same acceptance program with regular and sanitized `keelc run`.
+`run_tests.sh` resolves `kova`, runs `fmt --check` and `check`, then executes
+the same acceptance program with regular and sanitized `kova run`.

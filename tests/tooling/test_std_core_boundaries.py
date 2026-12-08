@@ -131,7 +131,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         )
         self.write("x/yaml/yaml.keel", "package x.yaml\n")
         self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package keelc\nimport std.foo\n")
+        self.write("stage1/main.keel", "package kova\nimport std.foo\n")
 
         loaded = subprocess.run(
             [
@@ -165,7 +165,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.write("std/mem/mem.keel", "package std.mem\n")
         self.write("x/yaml/yaml.keel", "package x.yaml\n")
         self.write("rt/boot.keel", "package rt\nimport rt.mem\n")
-        self.write("stage1/main.keel", "package keelc\nimport std.text\n")
+        self.write("stage1/main.keel", "package kova\nimport std.text\n")
         result, report = self.audit_json()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertTrue(report["ok"])
@@ -181,7 +181,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.write_manifest()
         self.write("std/text/text.keel", "package std.text\n")
         self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package keelc\nimport std.text\n")
+        self.write("stage1/main.keel", "package kova\nimport std.text\n")
         result, report = self.audit_json()
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(report["roots"]["runtime"], "rt")
@@ -198,7 +198,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.write("std/text/text.keel", "package std.text\n")
         self.write("rt/boot.keel", "package rt\nimport std.text\n")
         self.write("runtime/live.keel", "package runtime\nimport std.text\n")
-        self.write("stage1/main.keel", "package keelc\nimport std.text\n")
+        self.write("stage1/main.keel", "package kova\nimport std.text\n")
         result, report = self.audit_json()
         self.assertNotEqual(result.returncode, 0)
         self.assert_violation(report, "runtime_root_coexistence")
@@ -217,7 +217,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.write("std/text/text.keel", "package std.text\n")
         self.write("x/yaml/yaml.keel", "package x.yaml\n")
         self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package keelc\nimport x.yaml\n")
+        self.write("stage1/main.keel", "package kova\nimport x.yaml\n")
         self.write("compiler/live.keel", "package compiler\nimport x.yaml\n")
         result, report = self.audit_json()
         self.assertNotEqual(result.returncode, 0)
@@ -236,7 +236,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.write_manifest()
         self.write("std/text/text.keel", "package std.text\n")
         self.write("runtime/boot.keel", "package rt\n")
-        self.write("compiler/main.keel", "package keelc\nimport std.text\n")
+        self.write("compiler/main.keel", "package kova\nimport std.text\n")
         (self.fixture / "rt").mkdir()
         (self.fixture / "stage1").mkdir()
         result, report = self.audit_json()
@@ -249,7 +249,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.write_manifest()
         self.write("std/foo/foo.keel", "package std.foo\nimport std.foo\n")
         self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package keelc\n")
+        self.write("stage1/main.keel", "package kova\n")
         self.replace_manifest(
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
@@ -274,7 +274,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
             "package std.foo.parser\nimport std.foo.parser\n",
         )
         self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package keelc\n")
+        self.write("stage1/main.keel", "package kova\n")
         self.replace_manifest(
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
@@ -300,7 +300,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         )
         self.write("std/foo/lexer.keel", "package std.foo.lexer\n")
         self.write("rt/boot.keel", "package rt\n")
-        self.write("stage1/main.keel", "package keelc\n")
+        self.write("stage1/main.keel", "package kova\n")
         self.replace_manifest(
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
@@ -344,7 +344,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.write_manifest()
         self.write("std/text/text.keel", "package std.text\n")
         self.write("x/yaml/yaml.keel", "package x.yaml\n")
-        self.write("compiler/main.keel", "package keelc\nimport x.yaml\n")
+        self.write("compiler/main.keel", "package kova\nimport x.yaml\n")
         result, report = self.audit_json()
         self.assertNotEqual(result.returncode, 0)
         self.assert_violation(report, "compiler_x_import")
@@ -357,7 +357,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
         self.write_manifest()
         self.write("std/text/text.keel", "package std.text\n")
         self.write("rt/boot.keel", "package rt\n")
-        self.write("compiler/main.keel", "package keelc\n")
+        self.write("compiler/main.keel", "package kova\n")
         self.replace_manifest(
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",

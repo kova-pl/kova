@@ -1,4 +1,4 @@
-"""L3 migration of tests/test_lint_check.cpp through the public keelc CLI."""
+"""L3 migration of tests/test_lint_check.cpp through the public kova CLI."""
 import argparse
 import json
 import os
@@ -292,9 +292,9 @@ class LintCheckMigrationTests(unittest.TestCase):
         result = self.run_check(probe, compiler=relocated, cwd=project, env=configured_env)
         self.assertEqual(result.returncode, 0, 'explicit std root must resolve and retain layout exemptions: ' + result.stdout + result.stderr)
         checkout = self.fixture / 'compiler-source'
-        self.write('compiler-source/CMakeLists.txt', 'project(keelc)\n')
-        self.write('compiler-source/compiler/runtime_abi.keel', 'package keelc_stage1\n')
-        entry = self.write('compiler-source/compiler/keelc_s1.keel', 'package bootstrap_root_test\nimport std.collections\npub fn main() {}\n')
+        self.write('compiler-source/CMakeLists.txt', 'project(kova)\n')
+        self.write('compiler-source/compiler/runtime_abi.keel', 'package kova_stage1\n')
+        entry = self.write('compiler-source/compiler/kova_s1.keel', 'package bootstrap_root_test\nimport std.collections\npub fn main() {}\n')
         shutil.copytree(configured, checkout / 'std')
         initial = self.run_check(entry, '--format=json', compiler=relocated, cwd=checkout, env=self.env(KEEL_STD_DIR=None))
         self.assertEqual(initial.returncode, 0, 'compiler checkout std must retain layout exemptions: ' + initial.stdout + initial.stderr)
@@ -444,7 +444,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         finding_id = find_warning(initial_document, 'W_TAIL_ALLOC_IN_LOOP')['finding_id']
         self.assertTrue(finding_id, 'initial tail finding must have an id')
         acked = self.run_lint(main, '--ack', finding_id, '--reason', 'reviewed safe', '--format=json')
-        self.assertEqual(acked.returncode, 0, f'keelc lint --ack must succeed: {acked.stderr}')
+        self.assertEqual(acked.returncode, 0, f'kova lint --ack must succeed: {acked.stderr}')
         acked_document = json.loads(acked.stdout)
         self.assertEqual(acked_document['acked_count'], 1, 'ack must report one acknowledged finding')
         self.assertEqual(acked_document['warning_count'], 0, 'acked findings must leave the default warning list')
@@ -667,8 +667,8 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertIsNotNone(finding, 'spaced fixture must report a large value finding')
         argv = finding['ack_argv']
         self.assertGreaterEqual(len(argv), 7, 'ai-context findings must expose a structured ack argv')
-        self.assertEqual(argv[0], 'keelc')
-        self.assertEqual(argv[1], 'lint', 'ack argv must start with `keelc lint`')
+        self.assertEqual(argv[0], 'kova')
+        self.assertEqual(argv[1], 'lint', 'ack argv must start with `kova lint`')
         file_argument = argv[2]
         self.assertIn('dir with spaces', file_argument, 'ack argv must keep the spaced path as one argument')
         self.assertEqual(argv[3], '--ack')
@@ -733,7 +733,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertEqual(document['failed'], 1, 'recursive JSON summary is inconsistent')
         routed = self.run_check('src/...', cwd=self.fixture)
         self.assertEqual(routed.returncode, 1)
-        self.assertIn('checked 2 target(s): 1 passed, 1 failed', routed.stdout, 'keelc check src/... must route through the multi-target check tool: ' + routed.stdout + routed.stderr)
+        self.assertIn('checked 2 target(s): 1 passed, 1 failed', routed.stdout, 'kova check src/... must route through the multi-target check tool: ' + routed.stdout + routed.stderr)
         after_separator = self.run_check('--', 'src/main.keel', 'src/nested/bad.keel', cwd=self.fixture)
         self.assertEqual(after_separator.returncode, 1)
         self.assertIn('checked 2 target(s): 1 passed, 1 failed', after_separator.stdout, 'check must keep routing multiple positionals after --: ' + after_separator.stdout + after_separator.stderr)
@@ -777,7 +777,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.write('tests/logic_test.keel', 'package demo.logic_test\npub fn check_logic() -> i64 { return 0 }\n')
         self.write('examples/sample.keel', 'package demo.sample\npub fn sample() -> i64 { return 1 }\n')
         normal = self.run_check(self.fixture, cwd=ROOT)
-        self.assertEqual(normal.returncode, 0, 'plain keelc check must only inspect the entry source')
+        self.assertEqual(normal.returncode, 0, 'plain kova check must only inspect the entry source')
         all_targets = self.run_check(self.fixture, '--all-targets', cwd=ROOT)
         self.assertEqual(all_targets.returncode, 1, '--all-targets must catch the unreferenced src/extra.keel error')
         self.assertIn('checked 5 target(s): 4 passed, 1 failed', all_targets.stdout, '--all-targets must discover bin, lib, tests, examples, and extra src files: ' + all_targets.stdout)
@@ -992,7 +992,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         result = self.run_cli(['lint', self.path('src/main.keel')], compiler=alias, cwd=self.fixture)
         self.assertEqual(result.returncode, 0, 'symlinked keel binary must still dispatch lint: ' + result.stdout + result.stderr)
 
-    @unittest.skip('blocked: test_check_stage1_result (C++ 1707-1738) registers a custom C ABI Stage-1 analyzer, supplies a SourceOverlay handle, and inspects a legacy/lite snapshot selected by analyzer flags; no public keelc CLI exposes these inputs or the resulting in-process snapshot fields.')
+    @unittest.skip('blocked: test_check_stage1_result (C++ 1707-1738) registers a custom C ABI Stage-1 analyzer, supplies a SourceOverlay handle, and inspects a legacy/lite snapshot selected by analyzer flags; no public kova CLI exposes these inputs or the resulting in-process snapshot fields.')
     def test_check_stage1_result(self):
         """Blocked in-process analyzer snapshot mapping (C++ 1707-1738)."""
 

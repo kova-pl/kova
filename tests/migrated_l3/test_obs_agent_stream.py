@@ -25,10 +25,10 @@ ROOT = Path(__file__).resolve().parents[2]
 STAGE1 = ROOT / "compiler"
 STD = ROOT / "std"
 # The acceptance preset writes build/macos-arm64-release/kova beside the
-# runtime archives.  Honor KEELC and other preset directories when present.
+# runtime archives.  Honor KOVA and other preset directories when present.
 DEFAULT_COMPILER = next(
     (path for path in (
-        Path(os.environ["KEELC"]) if os.environ.get("KEELC") else None,
+        Path(os.environ["KOVA"]) if os.environ.get("KOVA") else None,
         ROOT / "build" / "macos-arm64-release" / "kova",
         ROOT / "build" / "macos-arm64-debug" / "kova",
         ROOT / "build" / "kova",
@@ -279,7 +279,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "compiler", type=Path, nargs="?", default=DEFAULT_COMPILER,
-        help="public Stage-1 keelc",
+        help="public Stage-1 kova",
     )
     args = parser.parse_args()
     if not args.compiler.is_file() or not os.access(args.compiler, os.X_OK):

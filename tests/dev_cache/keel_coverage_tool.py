@@ -2,7 +2,7 @@
 """Zero-C/C++ Kovar `.keel` Source Function, Line & Decision-Branch Coverage Tool (`KIR 2` + LLVM 23 IR).
 
 How it works:
-1. Lowers `.keel` modules + converted `.keel` test suites via `keelc build --release-symbols=line-tables --emit-kir`
+1. Lowers `.keel` modules + converted `.keel` test suites via `kova build --release-symbols=line-tables --emit-kir`
    into `KIR 2` with exact `; @file <id> "<module>.keel"` and `; @loc <file_id> <line> <col>` provenance.
 2. Instruments every non-synthetic function (`FN`), every executable source line (`; @loc`), every structured
    `IF` / `ELSE` / `ENDIF` true & false branch (synthesizing implicit `ELSE` probes when absent), and every
@@ -30,8 +30,8 @@ import tempfile
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 KOVA_NAME = "kova.exe" if os.name == "nt" else "kova"
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release" / KOVA_NAME)).resolve()
-BUILD_LIB_DIR = KEELC_BIN.parent
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release" / KOVA_NAME)).resolve()
+BUILD_LIB_DIR = KOVA_BIN.parent
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
@@ -398,7 +398,7 @@ fn main() -> i64 {
     )
     executable = directory / "link_cov_test"
     # Optimize the driver to keep recursive lowering of instrumented branches within the native stack.
-    subprocess.run([str(KEELC_BIN), "build", "--self-link", "--opt=2", "-o", str(executable), str(source)],
+    subprocess.run([str(KOVA_BIN), "build", "--self-link", "--opt=2", "-o", str(executable), str(source)],
                    cwd=REPO_ROOT, env=env, check=True)
     return executable
 
@@ -416,7 +416,7 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
     with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="keel_cov_run_") as tmp:
         td = Path(tmp)
         env["KEEL_BACKEND_RSP"] = str(BUILD_LIB_DIR / "keel_backend_libs.rsp")
-        env["KOVA_LLVM_BRIDGE_WORKER_EXE"] = str(KEELC_BIN)
+        env["KOVA_LLVM_BRIDGE_WORKER_EXE"] = str(KOVA_BIN)
         linker = build_kir_test_linker(td, env)
         cov_rt_ll = td / "cov_rt.ll"
         cov_rt_o = td / "cov_rt.o"
@@ -436,7 +436,7 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
             kir_path = suite_dir / "raw.kir"
             subprocess.run(
                 [
-                    str(KEELC_BIN),
+                    str(KOVA_BIN),
                     "build",
                     "--opt=2",
                     "--release-symbols=line-tables",

@@ -14,7 +14,7 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 LOCKED_MAIN_SHA = "ffa00842cd1f8b085ea75c797a48b40ec6a33988"
@@ -64,14 +64,14 @@ def tree_rss_bytes(root_pid: int, snapshot: dict[int, tuple[int, int]]) -> int:
     return total
 
 
-def measure_real_keelc_trajectory(src_code: str, extra_args: list[str] | None = None) -> dict[str, int]:
+def measure_real_kova_trajectory(src_code: str, extra_args: list[str] | None = None) -> dict[str, int]:
     EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
         td = Path(tmp)
         src = td / "pkg.keel"
         out_bin = td / "pkg_bin"
         src.write_text(src_code, encoding="utf-8")
-        cmd = [str(KEELC_BIN), "build"] + (extra_args or []) + [str(src), "-o", str(out_bin)]
+        cmd = [str(KOVA_BIN), "build"] + (extra_args or []) + [str(src), "-o", str(out_bin)]
         env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT), PATH=f"{LLVM23_BIN}:{os.environ.get('PATH', '')}")
 
         t0 = time.monotonic_ns()
@@ -82,7 +82,7 @@ def measure_real_keelc_trajectory(src_code: str, extra_args: list[str] | None = 
             time.sleep(0.002)
         _, stderr_b = proc.communicate()
         wall_ns = time.monotonic_ns() - t0
-        assert proc.returncode == 0, f"keelc build failed: {stderr_b.decode(errors='replace')}"
+        assert proc.returncode == 0, f"kova build failed: {stderr_b.decode(errors='replace')}"
 
         st = out_bin.stat()
         return {
@@ -95,7 +95,7 @@ def measure_real_keelc_trajectory(src_code: str, extra_args: list[str] | None = 
 
 
 class TestKov320S0Baseline(unittest.TestCase):
-    def test_s0_keelc_sanitize_mem_and_real_corpus_receipt(self) -> None:
+    def test_s0_kova_sanitize_mem_and_real_corpus_receipt(self) -> None:
         EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "compile_baseline"
@@ -105,7 +105,7 @@ class TestKov320S0Baseline(unittest.TestCase):
 
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(pkg / "test_kov320_s0_baseline.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov320_s0_baseline.keel")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,
@@ -113,9 +113,9 @@ class TestKov320S0Baseline(unittest.TestCase):
             )
             self.assertEqual(r.returncode, 0, f"S0 unit test failed:\n{r.stdout}\n{r.stderr}")
 
-        # Measure real cold vs private-body vs generic instantiation trajectories on `keelc`
-        cold = measure_real_keelc_trajectory("package demo\npub fn main() -> i32 { return 0 }\n")
-        generic = measure_real_keelc_trajectory(
+        # Measure real cold vs private-body vs generic instantiation trajectories on `kova`
+        cold = measure_real_kova_trajectory("package demo\npub fn main() -> i32 { return 0 }\n")
+        generic = measure_real_kova_trajectory(
             "package demo\nfn id[T](x: T) -> T { return x }\npub fn main() -> i32 { return id[i32](0) }\n"
         )
         self.assertGreater(cold["wall_ns"], 0)

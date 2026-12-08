@@ -3,21 +3,21 @@ set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
 
-# Resolution order: explicit KEELC override, repository build, then PATH.
-if [ -z "${KEELC:-}" ]; then
+# Resolution order: explicit KOVA override, repository build, then PATH.
+if [ -z "${KOVA:-}" ]; then
     if [ -x "$ROOT/build/kova" ]; then
-        KEELC="$ROOT/build/kova"
+        KOVA="$ROOT/build/kova"
     elif command -v kova >/dev/null 2>&1; then
-        KEELC=$(command -v kova)
+        KOVA=$(command -v kova)
     else
-        printf 'error: kova not found; build ./build/kova, add it to PATH, or set KEELC\n' >&2
+        printf 'error: kova not found; build ./build/kova, add it to PATH, or set KOVA\n' >&2
         exit 1
     fi
-elif [ ! -x "$KEELC" ]; then
-    if command -v "$KEELC" >/dev/null 2>&1; then
-        KEELC=$(command -v "$KEELC")
+elif [ ! -x "$KOVA" ]; then
+    if command -v "$KOVA" >/dev/null 2>&1; then
+        KOVA=$(command -v "$KOVA")
     else
-        printf 'error: KEELC does not name an executable: %s\n' "$KEELC" >&2
+        printf 'error: KOVA does not name an executable: %s\n' "$KOVA" >&2
         exit 1
     fi
 fi
@@ -33,8 +33,8 @@ cd "$ROOT"
 
 for fixture in tests/dwu/004/*_test.keel; do
     printf '== %s\n' "$fixture"
-    TMPDIR="$BUILD_TMP" "$KEELC" check "$fixture"
-    TMPDIR="$BUILD_TMP" "$KEELC" run "$fixture"
+    TMPDIR="$BUILD_TMP" "$KOVA" check "$fixture"
+    TMPDIR="$BUILD_TMP" "$KOVA" run "$fixture"
 done
 
 printf 'dwu/004: all fixtures passed\n'

@@ -3,14 +3,14 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
 
-if [[ -n "${KEELC:-}" && -x "${KEELC}" ]]; then
-    COMPILER="${KEELC}"
+if [[ -n "${KOVA:-}" && -x "${KOVA}" ]]; then
+    COMPILER="${KOVA}"
 elif [[ -x "${ROOT}/build/kova" ]]; then
     COMPILER="${ROOT}/build/kova"
 elif command -v kova >/dev/null 2>&1; then
     COMPILER="$(command -v kova)"
 else
-    echo "error: kova not found (set KEELC or build ${ROOT}/build/kova)" >&2
+    echo "error: kova not found (set KOVA or build ${ROOT}/build/kova)" >&2
     exit 127
 fi
 

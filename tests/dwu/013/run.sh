@@ -4,8 +4,8 @@ set -eu
 root=$(CDPATH= cd -- "$(dirname "$0")/../../.." && pwd)
 if [ -n "${KEEL_BIN:-}" ]; then
     compiler=$KEEL_BIN
-elif [ -n "${KEELC:-}" ]; then
-    compiler=$KEELC
+elif [ -n "${KOVA:-}" ]; then
+    compiler=$KOVA
 else
     compiler="$root/build/kova"
     if [ ! -x "$compiler" ]; then

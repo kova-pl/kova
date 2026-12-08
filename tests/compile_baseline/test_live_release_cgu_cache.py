@@ -9,7 +9,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-COMPILER = Path(os.environ.get("KEELC_BIN", ROOT / "build/kova")).resolve()
+COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build/kova")).resolve()
 
 
 @unittest.skipIf(os.name == "nt", "release CGUs are disabled for COFF")

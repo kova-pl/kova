@@ -5,15 +5,15 @@ find_package(Python3 REQUIRED COMPONENTS Interpreter)
 find_program(OPENSSL_EXECUTABLE NAMES openssl
     HINTS /opt/homebrew/opt/openssl@3/bin /usr/local/opt/openssl@3/bin REQUIRED)
 
-set(KEELC_EXECUTABLE "" CACHE FILEPATH "Kova compiler with the host_obs_cli entry point")
+set(KOVA_EXECUTABLE "" CACHE FILEPATH "Kova compiler with the host_obs_cli entry point")
 set(KEEL_OBSD_EXECUTABLE "" CACHE FILEPATH "Pure-Kova keel-obsd executable")
-foreach(_binary IN ITEMS KEELC_EXECUTABLE KEEL_OBSD_EXECUTABLE)
+foreach(_binary IN ITEMS KOVA_EXECUTABLE KEEL_OBSD_EXECUTABLE)
     if(NOT IS_ABSOLUTE "${${_binary}}" OR NOT EXISTS "${${_binary}}" OR IS_DIRECTORY "${${_binary}}")
         message(FATAL_ERROR "Set ${_binary} to the absolute path to the Kova executable")
     endif()
 endforeach()
 
-set(_obs_args --keelc "${KEELC_EXECUTABLE}" --obsd "${KEEL_OBSD_EXECUTABLE}"
+set(_obs_args --kova "${KOVA_EXECUTABLE}" --obsd "${KEEL_OBSD_EXECUTABLE}"
     --openssl "${OPENSSL_EXECUTABLE}")
 add_test(NAME dwu054_loopback COMMAND "${Python3_EXECUTABLE}" -B
     "${CMAKE_CURRENT_LIST_DIR}/run_tests.py" ${_obs_args})

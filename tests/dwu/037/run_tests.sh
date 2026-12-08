@@ -4,8 +4,8 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
 
-if [[ -n "${KEELC:-}" ]]; then
-    compiler="$KEELC"
+if [[ -n "${KOVA:-}" ]]; then
+    compiler="$KOVA"
 elif [[ -x "$root/build/kova" ]]; then
     compiler="$root/build/kova"
 else

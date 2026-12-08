@@ -184,7 +184,7 @@ class TreeHashTests(RepositoryFixture):
     def test_build_artifacts_outside_scopes_do_not_change_keys(self):
         baseline = lock.cache_keys(self.root)
         cmake = self.write("build/CMakeCache.txt", "CMAKE_HOME_DIRECTORY=...\n")
-        object_file = self.write("build/CMakeFiles/keelc.dir/main.c.o", "binary\n")
+        object_file = self.write("build/CMakeFiles/kova.dir/main.c.o", "binary\n")
         os.utime(cmake, (1, 1))
         os.utime(object_file, (2, 2))
         self.assertEqual(baseline, lock.cache_keys(self.root))

@@ -307,7 +307,7 @@ class ManifestTests(unittest.TestCase):
         rejected("missing required files", options={"missing": ("{root}/LICENSE",)})
         rejected("libkeel_crypto_rt.a", options={"missing": ("{root}/lib/libkeel_crypto_rt.a",)})
         rejected("outside", options={"extra": {"kova": b"duplicate root executable"}})
-        rejected("legacy or disallowed binary in bin/", options={"extra": {"{root}/bin/keelc": b"legacy"}})
+        rejected("legacy or disallowed binary in bin/", options={"extra": {"{root}/bin/kova-copy": b"legacy"}})
         rejected("legacy or disallowed binary in bin/", options={"extra": {"{root}/bin/keel-obsd": b"legacy"}})
         rejected("legacy or disallowed binary in bin/", options={"extra": {"{root}/bin/kova-stage1": b"legacy"}})
         rejected("lacks execute bits", options={"non_executable": ("{root}/bin/kova",)})
@@ -330,7 +330,7 @@ class LayoutTests(unittest.TestCase):
         for source in (shell, powershell):
             for token in ("KOVA_DIST_DIR", "kova-v", "LICENSE", "stage1"):
                 self.assertIn(token, source)
-            for forbidden in ("keel-v", "keelc-stage1", "kova-stage1", "kovar-obsd"):
+            for forbidden in ("keel-v", "legacy-kova", "kova-stage1", "kovar-obsd"):
                 self.assertNotIn(forbidden, source)
         for token in ("bin/kova", "bin/kova-obsd", "sort -k2,2", "sha256sum --check --strict"):
             self.assertIn(token, shell)

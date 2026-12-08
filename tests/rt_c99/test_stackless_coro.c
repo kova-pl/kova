@@ -17,7 +17,7 @@
  * - Check both negative sleep statuses, then drain native work through
  *   manager destruction, then check completion, suspension and frame counters
  *   for 10,000 sleeping tasks. The scheduler owns the heap coroutine handles.
- * - With <keelc> <fixture> on POSIX, run the six demo modes, compare stdout and
+ * - With <kova> <fixture> on POSIX, run the six demo modes, compare stdout and
  *   check stackless stats. Run the four auto-mode fallbacks and inspect the
  *   nested child cleanup IR using the original embedded Keel sources.
  *
@@ -1130,7 +1130,7 @@ int main(int argc, char** argv) {
         test_conservative_fallback(argv[1]);
         test_nested_child_cleanup_ir(argv[1]);
     } else {
-        fprintf(stderr, "stackless e2e parity skipped: expected <keelc> <fixture>\n");
+        fprintf(stderr, "stackless e2e parity skipped: expected <kova> <fixture>\n");
     }
 #else
     (void)argc;

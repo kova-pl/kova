@@ -7,18 +7,18 @@ resolve_named_command() {
     command -v "$1" 2>/dev/null || true
 }
 
-resolve_keelc() {
-    if [ -n "${KEELC:-}" ]; then
-        if [ -x "$KEELC" ]; then
-            printf '%s\n' "$KEELC"
+resolve_kova() {
+    if [ -n "${KOVA:-}" ]; then
+        if [ -x "$KOVA" ]; then
+            printf '%s\n' "$KOVA"
             return 0
         fi
-        found=$(resolve_named_command "$KEELC")
+        found=$(resolve_named_command "$KOVA")
         if [ -n "$found" ] && [ -x "$found" ]; then
             printf '%s\n' "$found"
             return 0
         fi
-        printf 'KEELC is set but not executable: %s\n' "$KEELC" >&2
+        printf 'KOVA is set but not executable: %s\n' "$KOVA" >&2
         return 1
     fi
     if [ -x "$ROOT/build/kova" ]; then
@@ -30,11 +30,11 @@ resolve_keelc() {
         printf '%s\n' "$found"
         return 0
     fi
-    printf 'kova not found; set KEELC or build the compiler\n' >&2
+    printf 'kova not found; set KOVA or build the compiler\n' >&2
     return 127
 }
 
-KEELC=$(resolve_keelc)
+KOVA=$(resolve_kova)
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/dwu-035.XXXXXX")
 
 cleanup() {
@@ -46,7 +46,7 @@ trap cleanup EXIT HUP INT TERM
 cd "$ROOT"
 for source in tests/dwu/035/*_noncopyable.keel; do
     diagnostic="$TMP/$(basename "$source").stderr"
-    if "$KEELC" check "$source" >/dev/null 2>"$diagnostic"; then
+    if "$KOVA" check "$source" >/dev/null 2>"$diagnostic"; then
         printf 'expected a compile error for %s\n' "$source" >&2
         exit 1
     fi
@@ -58,5 +58,5 @@ for source in tests/dwu/035/*_noncopyable.keel; do
 done
 
 for test_file in tests/dwu/035/*_test.keel; do
-    TMPDIR="$TMP" "$KEELC" test "$test_file" "$@"
+    TMPDIR="$TMP" "$KOVA" test "$test_file" "$@"
 done

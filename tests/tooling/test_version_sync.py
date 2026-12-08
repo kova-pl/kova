@@ -22,7 +22,7 @@ class VersionSyncTests(unittest.TestCase):
 
     def test_cmake_stage1_and_lsp_versions_match(self) -> None:
         cmake_versions = re.findall(
-            r"project\(\s*keelc\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)\s+LANGUAGES\s+"
+            r"project\(\s*kova\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)\s+LANGUAGES\s+"
             r"(?:NONE|C|C\s+CXX)\)",
             self.read("CMakeLists.txt"),
         )
@@ -33,11 +33,11 @@ class VersionSyncTests(unittest.TestCase):
 
         stage1 = self.one_match(
             re.compile(r'fn\s+stage1_version\(\)\s*->\s*String\s*\{\s*return\s+"([^"]+)"\s*\}'),
-            "compiler/keelc_s1.keel",
+            "compiler/kova_s1.keel",
         )
         lsp = self.one_match(
             re.compile(
-                r'\\"serverInfo\\":\{\\"name\\":\\"keelc\\",\\"version\\":\\"([^\\"]+)\\"'
+                r'\\"serverInfo\\":\{\\"name\\":\\"kova\\",\\"version\\":\\"([^\\"]+)\\"'
             ),
             "compiler/driver_lsp.keel",
         )

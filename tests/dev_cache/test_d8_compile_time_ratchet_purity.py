@@ -12,7 +12,7 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
@@ -26,7 +26,7 @@ def make_env() -> dict[str, str]:
 
 
 class TestD8RatchetAndPurity(unittest.TestCase):
-    def test_keelc_d8_suite_passes_with_mem_sanitizer(self) -> None:
+    def test_kova_d8_suite_passes_with_mem_sanitizer(self) -> None:
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov922_keel_") as tmp:
             pkg_dir = Path(tmp)
@@ -35,7 +35,7 @@ class TestD8RatchetAndPurity(unittest.TestCase):
             test_dst = pkg_dir / "test_d8_compile_time_ratchet_purity.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d8_compile_time_ratchet_purity.keel", test_dst)
             proc = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(test_dst)],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
                 env=env,
                 text=True,

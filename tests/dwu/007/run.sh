@@ -4,14 +4,14 @@ set -euo pipefail
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
-if [[ -n "${KEELC:-}" ]]; then
-  compiler="$KEELC"
+if [[ -n "${KOVA:-}" ]]; then
+  compiler="$KOVA"
 elif [[ -x "$root/build/kova" ]]; then
   compiler="$root/build/kova"
 elif command -v kova >/dev/null 2>&1; then
   compiler="$(command -v kova)"
 else
-  echo "error: kova not found; set KEELC or build $root/build/kova" >&2
+  echo "error: kova not found; set KOVA or build $root/build/kova" >&2
   exit 1
 fi
 

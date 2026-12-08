@@ -15,7 +15,7 @@ import time
 
 BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted kova"
 COLD_BOOTSTRAP_MESSAGE = "Bootstrapping self-hosted kova from the Stage-1 seed"
-STAGE1_ENTRY = "compiler/keelc_s1.keel"
+STAGE1_ENTRY = "compiler/kova_s1.keel"
 
 
 def run(command: list[str], *, expect_failure: bool = False) -> str:
@@ -121,9 +121,9 @@ def main() -> None:
     parser.add_argument("--llvm-dir", default="")
     parser.add_argument("--lld-dir", default="")
     parser.add_argument("--osx-architectures", default="")
-    parser.add_argument("--prebuilt-keelc", "--bootstrap-keelc", type=Path, help="Already-built keelc for the probe")
+    parser.add_argument("--prebuilt-kova", "--bootstrap-kova", type=Path, help="Already-built kova for the probe")
     parser.add_argument("--prebuilt-backend-rsp", "--backend-rsp", type=Path,
-                        help="Backend response file beside keelc by default")
+                        help="Backend response file beside kova by default")
     parser.add_argument("--full-cold-bootstrap", action="store_true", help="Build the compiler from the LLVM bitcode seed")
     parser.add_argument("--jobs", type=positive_int, default=2, help="Parallel build jobs (default: 2)")
     args = parser.parse_args()
@@ -131,7 +131,7 @@ def main() -> None:
     source = args.source_dir.resolve()
     fast = False
     if not args.full_cold_bootstrap:
-        compiler = args.prebuilt_keelc
+        compiler = args.prebuilt_kova
         if compiler is None:
             missing = "no prebuilt compiler was specified"
         elif not compiler.is_file():

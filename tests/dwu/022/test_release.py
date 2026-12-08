@@ -65,7 +65,7 @@ class CMakePolicyTests(unittest.TestCase):
     def configure(self, body, *, release=False, preamble="", policy=True):
         include = f'include("{MODULE.as_posix()}")\n' if policy else ""
         (self.source / "CMakeLists.txt").write_text(
-            'cmake_minimum_required(VERSION 3.20)\nproject(keelc LANGUAGES C)\n'
+            'cmake_minimum_required(VERSION 3.20)\nproject(kova LANGUAGES C)\n'
             + preamble + include + body,
             encoding="utf-8",
         )
@@ -172,15 +172,15 @@ llvm_map_components_to_libnames(root_libraries core ${{KEEL_LLVM_TARGETS}})
 if(NOT KEEL_LLVM_TARGETS STREQUAL families)
     message(FATAL_ERROR "Release cache was not replaced before the root mapping")
 endif()
-add_executable(keelc-seed-boot bootstrap/boot_from_kir.c)
-target_link_libraries(keelc-seed-boot PRIVATE keel_llvm_bridge)
+add_executable(kova-seed-boot bootstrap/boot_from_kir.c)
+target_link_libraries(kova-seed-boot PRIVATE keel_llvm_bridge)
 set(_keel_backend_rsp "${{CMAKE_BINARY_DIR}}/keel_backend_libs.rsp")
 set(_keel_stage1_exe "${{CMAKE_BINARY_DIR}}/stage1-bin/kova${{CMAKE_EXECUTABLE_SUFFIX}}")
 file(GENERATE OUTPUT "${{CMAKE_BINARY_DIR}}/inputs-$<CONFIG>.rsp" CONTENT
     "\"$<TARGET_FILE:LLVM${{host}}CodeGen>\"\n\"$<TARGET_FILE:LLVMWebAssemblyCodeGen>\"\n\"$<TARGET_FILE:{stage1_library}>\"\n")
 add_custom_command(OUTPUT "${{_keel_backend_rsp}}"
     COMMAND "${{CMAKE_COMMAND}}" -E copy "${{CMAKE_BINARY_DIR}}/inputs-$<CONFIG>.rsp" "${{_keel_backend_rsp}}"
-    DEPENDS keelc-seed-boot "${{CMAKE_BINARY_DIR}}/inputs-$<CONFIG>.rsp" VERBATIM)
+    DEPENDS kova-seed-boot "${{CMAKE_BINARY_DIR}}/inputs-$<CONFIG>.rsp" VERBATIM)
 add_custom_target(backend-rsp DEPENDS "${{_keel_backend_rsp}}")
 add_executable(stage1-link stage1.c)
 if(MSVC)
@@ -220,7 +220,7 @@ cmake_language(DEFER CALL check_replacement)
     def check_map(self):
         return subprocess.run(
             ["ctest", "--test-dir", str(self.build), "-C", "Release",
-             "-R", "^keelc_llvm_release_link_map$", "--output-on-failure"],
+             "-R", "^kova_llvm_release_link_map$", "--output-on-failure"],
             capture_output=True, text=True)
 
     def test_release_replaces_stale_links_and_maps_published_stage1(self):

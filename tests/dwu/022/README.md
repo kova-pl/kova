@@ -13,7 +13,7 @@ integration owner must include the module from the root `CMakeLists.txt` after
 cache variable to the Release presets:
 
 ```json
-"CMAKE_PROJECT_keelc_INCLUDE": "${sourceDir}/cmake/llvm_release/targets.cmake"
+"CMAKE_PROJECT_kova_INCLUDE": "${sourceDir}/cmake/llvm_release/targets.cmake"
 ```
 
 The module immediately replaces stale `KEEL_LLVM_TARGETS` cache values, before

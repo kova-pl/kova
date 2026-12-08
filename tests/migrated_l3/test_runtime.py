@@ -1,4 +1,4 @@
-"""Run the migrated runtime cases through a keelc-built C99 ABI probe.
+"""Run the migrated runtime cases through a kova-built C99 ABI probe.
 
 Run with python3 tests/migrated_l3/test_runtime.py /path/to/kova.
 The cases exercise the C runtime ABI and assert the string and byte layouts.
@@ -1088,6 +1088,6 @@ pub fn build(mut b: Build) -> void {{
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("compiler", type=Path, help="path to the public keelc executable")
+    parser.add_argument("compiler", type=Path, help="path to the public kova executable")
     options = parser.parse_args()
     verify_runtime(options.compiler.resolve(strict=True))

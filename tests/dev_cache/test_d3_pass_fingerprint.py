@@ -13,7 +13,7 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
@@ -53,7 +53,7 @@ def scan_real_stage1_pass_digests(stage1_dir: Path, overrides: dict[str, bytes] 
             "derive_json.keel",
         ],
         "h_native_dbg": ["native_spawn.keel", "native_channel.keel", "native_cleanup.keel"],
-        "h_llvm23_rel": ["hir_kir.keel", "keelc_s1.keel"],
+        "h_llvm23_rel": ["hir_kir.keel", "kova_s1.keel"],
     }
     # Pure formatting / diagnostic / obs helpers are @cache_invariant wrt codegen output
     invariant_files = {"fmt.keel", "fmt_layout.keel", "fmt_rules.keel", "obs_client.keel"}
@@ -77,7 +77,7 @@ def scan_real_stage1_pass_digests(stage1_dir: Path, overrides: dict[str, bytes] 
 
 
 class TestD3PassFingerprintEarlyCutoff(unittest.TestCase):
-    def test_pure_kovar_keelc_pass_fingerprint_suite(self) -> None:
+    def test_pure_kovar_kova_pass_fingerprint_suite(self) -> None:
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov917_keel_") as tmp:
             pkg_dir = Path(tmp)
@@ -85,7 +85,7 @@ class TestD3PassFingerprintEarlyCutoff(unittest.TestCase):
             test_dst = pkg_dir / "test_pass_fingerprint_early_cutoff.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_pass_fingerprint_early_cutoff.keel", test_dst)
             proc = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(test_dst)],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
                 env=env,
                 text=True,

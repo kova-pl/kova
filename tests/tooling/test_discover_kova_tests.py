@@ -54,7 +54,7 @@ if sys.argv[1:] == ["resources", "status", "--json"]:
         sys.exit(127)
     print(json.dumps({{"schema": "kova.arg.status.v1", "test_jobs": {jobs!r}}}))
     sys.exit(0)
-if os.environ.get("KEELC") != sys.argv[0]:
+if os.environ.get("KOVA") != sys.argv[0]:
     sys.exit("nested tests must use the selected compiler")
 marker = {str(active) if active is not None else None!r}
 if marker is None:
@@ -216,7 +216,7 @@ class DiscoveryTests(Fixture):
             self.assertEqual(discover.main([
                 "--root", str(self.root), "--suite", "tests/conformance",
             ]), 2)
-        self.assertIn("no kova/keelc found", error.getvalue())
+        self.assertIn("no kova found", error.getvalue())
 
 
 class RunnerTests(Fixture):

@@ -12,7 +12,7 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
@@ -38,7 +38,7 @@ def make_env() -> dict[str, str]:
 
 
 class TestD7PipelineWiring(unittest.TestCase):
-    def test_keelc_d7_pipeline_suite_passes_with_mem_sanitizer(self) -> None:
+    def test_kova_d7_pipeline_suite_passes_with_mem_sanitizer(self) -> None:
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov921_keel_") as tmp:
             pkg_dir = Path(tmp)
@@ -47,7 +47,7 @@ class TestD7PipelineWiring(unittest.TestCase):
             test_dst = pkg_dir / "test_d7_pipeline_wiring.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d7_pipeline_wiring.keel", test_dst)
             proc = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(test_dst)],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(test_dst)],
                 cwd=str(pkg_dir),
                 env=env,
                 text=True,
@@ -67,7 +67,7 @@ class TestD7PipelineWiring(unittest.TestCase):
         release_driver_ir = """\
 target triple = "x86_64-pc-linux-gnu"
 
-define i64 @keelc_driver_dispatch_build(i64 %plan_key, i64 %opt_lvl) local_unnamed_addr nounwind {
+define i64 @kova_driver_dispatch_build(i64 %plan_key, i64 %opt_lvl) local_unnamed_addr nounwind {
 entry:
   %h1 = mul i64 %plan_key, 1099511628211
   %h2 = xor i64 %h1, %opt_lvl
@@ -87,7 +87,7 @@ entry:
   ret i64 %r
 }
 
-define i64 @keelc_driver_dispatch_build(i64 %plan_key, i64 %opt_lvl) local_unnamed_addr nounwind {
+define i64 @kova_driver_dispatch_build(i64 %plan_key, i64 %opt_lvl) local_unnamed_addr nounwind {
 entry:
   br i1 false, label %with_dev_cache, label %release_fast
 

@@ -13,12 +13,12 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 
 class TestKov748G01Config(unittest.TestCase):
-    def test_g01_toml_examples_and_keelc_sanitize_mem(self) -> None:
+    def test_g01_toml_examples_and_kova_sanitize_mem(self) -> None:
         u_cfg = tomllib.loads((REPO_ROOT / "contracts/arg-governor/g01_user_balanced.toml").read_text(encoding="utf-8"))
         p_cfg = tomllib.loads((REPO_ROOT / "contracts/arg-governor/g01_project_tighten.toml").read_text(encoding="utf-8"))
         self.assertEqual(u_cfg["schema_version"], 1)
@@ -35,7 +35,7 @@ class TestKov748G01Config(unittest.TestCase):
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov748_g01_config.keel", pkg / "test_kov748_g01_config.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(pkg / "test_kov748_g01_config.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov748_g01_config.keel")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

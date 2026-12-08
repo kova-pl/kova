@@ -105,9 +105,9 @@ RFC_VECTORS = (
 class Ed25519Tests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        compiler = os.environ.get("KEELC") or shutil.which("kova")
+        compiler = os.environ.get("KOVA") or shutil.which("kova")
         if not compiler:
-            raise RuntimeError("Set KEELC to the Kova compiler or put kova on PATH")
+            raise RuntimeError("Set KOVA to the Kova compiler or put kova on PATH")
         work = TemporaryDirectory(prefix="keel-ed25519-")
         cls.addClassCleanup(work.cleanup)
         directory = Path(work.name)

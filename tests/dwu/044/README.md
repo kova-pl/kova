@@ -22,7 +22,7 @@ Run the gate from the repository root:
 tests/dwu/044/run_tests.sh
 ```
 
-The runner resolves the compiler in this order: explicit `KEELC`, the
+The runner resolves the compiler in this order: explicit `KOVA`, the
 repository's `build/kova`, then `kova` on `PATH`. It keeps every compiler
 temporary under one `mktemp` directory and removes that directory on exit,
 including failure paths.

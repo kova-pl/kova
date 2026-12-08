@@ -19,17 +19,17 @@ resolve_compiler() {
     esac
 }
 
-if [ -n "${KEELC:-}" ]; then
-    if ! KEELC=$(resolve_compiler "$KEELC"); then
-        printf 'error: KEELC does not name an executable: %s\n' "$KEELC" >&2
+if [ -n "${KOVA:-}" ]; then
+    if ! KOVA=$(resolve_compiler "$KOVA"); then
+        printf 'error: KOVA does not name an executable: %s\n' "$KOVA" >&2
         exit 1
     fi
 elif [ -x "$ROOT/build/kova" ]; then
-    KEELC="$ROOT/build/kova"
-elif KEELC=$(command -v kova 2>/dev/null); then
+    KOVA="$ROOT/build/kova"
+elif KOVA=$(command -v kova 2>/dev/null); then
     :
 else
-    printf 'error: kova not found; build ./build/kova, add it to PATH, or set KEELC\n' >&2
+    printf 'error: kova not found; build ./build/kova, add it to PATH, or set KOVA\n' >&2
     exit 1
 fi
 
@@ -44,12 +44,12 @@ cd "$ROOT"
 
 for fixture in tests/dwu/044/*_test.keel; do
     printf '== %s\n' "$fixture"
-    TMPDIR="$BUILD_TMP" "$KEELC" check "$fixture"
-    TMPDIR="$BUILD_TMP" "$KEELC" run "$fixture"
+    TMPDIR="$BUILD_TMP" "$KOVA" check "$fixture"
+    TMPDIR="$BUILD_TMP" "$KOVA" run "$fixture"
 done
 
 reject_log="$BUILD_TMP/evacuable_gate_reject.log"
-if TMPDIR="$BUILD_TMP" "$KEELC" check tests/dwu/044/evacuable_gate_reject.keel \
+if TMPDIR="$BUILD_TMP" "$KOVA" check tests/dwu/044/evacuable_gate_reject.keel \
     >"$reject_log" 2>&1; then
     printf 'error: non-evacuable value was accepted by put_evacuated\n' >&2
     exit 1

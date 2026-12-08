@@ -22,8 +22,8 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
         shutil.copytree(ROOT / tree, source_root / tree)
     environment["KEEL_INSTALLED_ROOT"] = str(source_root)
     environment.setdefault("KEEL_STD_DIR", str(source_root / "std"))
-    if "import keelc_s1\n" in source:
-        driver = stage1 / "keelc_s1.keel"
+    if "import kova_s1\n" in source:
+        driver = stage1 / "kova_s1.keel"
         driver.write_text(driver.read_text(encoding="utf-8").replace(
             "\nfn main(", "\nfn compiler_main(", 1,
         ), encoding="utf-8")
@@ -52,7 +52,7 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
 
 
 PROBE_IMPORTS = """\
-package keelc_stage1
+package kova_stage1
 import runtime_abi
 import llvm_ir_lower
 import driver_stdio

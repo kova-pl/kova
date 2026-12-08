@@ -382,7 +382,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 abi = next(step for step in steps if step.get("name") == "Test LLVM bridge ABI")
                 self.assertIn("-DKOVA_STATIC_TOOLCHAIN=OFF -DKEEL_SHARED_LLVM_BRIDGE=ON", build["run"])
                 self.assertIn("-DKEEL_PREBUILT_LLVM_BRIDGE=", build["run"])
-                self.assertIn("--no-tests=error -R '^keelc_llvm_bridge_abi_tests$'", abi["run"])
+                self.assertIn("--no-tests=error -R '^kova_llvm_bridge_abi_tests$'", abi["run"])
                 self.assertEqual(by_id["cache-shared-bridge"]["with"]["key"], key)
                 self.assertEqual(steps.index(abi), steps.index(build) + 1)
                 self.assertGreater(steps.index(by_id["stage-shared-bridge"]), steps.index(abi))
@@ -460,7 +460,7 @@ class WorkflowCacheTests(unittest.TestCase):
                     steps, f"{CACHE_DIR}/stage1-exe", "${{ steps.stage-stage1-exe.outputs.key }}", stage,
                 )
                 self.assertEqual(steps[steps.index(build) + 1:steps.index(save) + 1], [abi, stage, save])
-                self.assertIn("--no-tests=error -R '^keelc_llvm_bridge_abi_tests$'", abi["run"])
+                self.assertIn("--no-tests=error -R '^kova_llvm_bridge_abi_tests$'", abi["run"])
         self.assertNotIn("stage1-exe", str(jobs["linux-x64-cold-seed"]))
         for workflow in ("nightly.yml", "release.yml"):
             self.assertNotIn("stage1-exe", (WORKFLOWS / workflow).read_text(encoding="utf-8"))
@@ -610,8 +610,8 @@ class WorkflowCacheTests(unittest.TestCase):
         step = next(step for step in job["steps"]
                     if step.get("name") == "Test the public Stage-1 compiler and native libraries")
         names = [f"test_{index}" for index in range(12)]
-        golden = ["keelc_stage1_golden_sentinels_1", "keelc_stage1_golden_sentinels_2"]
-        names.extend([*golden, "keelc_cgu_codegen_tests"])
+        golden = ["kova_stage1_golden_sentinels_1", "kova_stage1_golden_sentinels_2"]
+        names.extend([*golden, "kova_cgu_codegen_tests"])
         count = len(job["strategy"]["matrix"]["shard"])
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

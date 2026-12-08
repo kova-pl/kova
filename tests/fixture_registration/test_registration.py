@@ -24,7 +24,7 @@ class RegistrationTests(unittest.TestCase):
         self.source = Path(self.temporary.name) / "source with spaces"
         self.build = Path(self.temporary.name) / "build with spaces"
         self.source.mkdir()
-        self.compiler = self.source / "fake keelc"
+        self.compiler = self.source / "fake kova"
         self.compiler.write_text(
             "#!/usr/bin/env python3\n"
             "from pathlib import Path\n"
@@ -123,7 +123,7 @@ class RegistrationTests(unittest.TestCase):
         build = Path(self.temporary.name) / "standalone build"
         self.run_command(
             "cmake", "-S", MODULE.parent, "-B", build,
-            f"-DKEELC_BIN={expected_compiler.as_posix()}")
+            f"-DKOVA_BIN={expected_compiler.as_posix()}")
         listing = self.run_command("ctest", "--test-dir", build, "-N")
         self.assertIn("Total Tests: 4", listing)
         output = self.run_command("ctest", "--test-dir", build,

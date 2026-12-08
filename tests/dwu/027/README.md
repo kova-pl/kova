@@ -22,7 +22,7 @@ On Linux x86_64, use the corresponding `linux-x64-asan-ubsan` and
 and frame pointers. Configuration checks both C instrumentation and linking
 the selected sanitizer runtime; unsupported toolchains fail configuration.
 
-The build presets build `keelc_runtime_sanitizer_smoke`. Its dependency,
+The build presets build `kova_runtime_sanitizer_smoke`. Its dependency,
 `keel_rt_sanitizer`, recompiles the actual sources of `keel_rt_core_objects`
 and `keel_rt_sys_objects` with either `-fsanitize=address,undefined` or
 `-fsanitize=thread`. The archive propagates instrumentation to its caller and
@@ -47,7 +47,7 @@ runtime used by generated programs and the compiler's embedded linker,
 the Wasm archives, and the existing release/debug presets keep their normal
 configuration. Windows and Wasm sanitizer presets are not provided.
 Allocator-specific quarantine and RSS checks remain in the regular
-`keelc_rt_core_mem_tests` target.
+`kova_rt_core_mem_tests` target.
 
 The host's full release acceptance check remains:
 

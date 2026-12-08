@@ -20,7 +20,7 @@ from test_d5_lean_disk_gc import transient_stage1_file
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
@@ -76,7 +76,7 @@ class TestComprehensiveUnitAndE2EIntegration(unittest.TestCase):
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_full_unit_and_e2e_matrix.keel", dst)
 
             proc = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(dst)],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(dst)],
                 cwd=str(pkg_dir),
                 env=env,
                 text=True,
@@ -133,7 +133,7 @@ class TestComprehensiveUnitAndE2EIntegration(unittest.TestCase):
                 encoding="utf-8",
             )
             proc = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(tfile)],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(tfile)],
                 cwd=str(pkg_dir),
                 env=env,
                 text=True,

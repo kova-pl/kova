@@ -1,6 +1,6 @@
 # DWU-081: Windows mTLS execution gate
 
-`obsd_mtls_tests` runs DWU-054's native runtime probe and real TLS suite.
+`kova_obsd_windows_mtls_gate` runs DWU-054's native runtime probe and real TLS suite.
 It authenticates the shared C++ client, opens and closes a lease, and checks
 missing, untrusted, expired, wrong-CN, duplicate-CN and wrong-EKU credentials.
 It also checks token/build-ID denial, server identity verification, TLS version,
@@ -56,7 +56,7 @@ if(WIN32)
 endif()
 ```
 
-Use this include once. The existing UNIX-only `keelc_obsd_mtls_tests` tests
+Use this include once. The existing UNIX-only `kova_obsd_mtls_tests` tests
 the POSIX daemon; its Windows skip branch does not satisfy DWU-081.
 The shared CMake graph, presets, workflow and branch protection are outside
 this unit's exclusive write set and still require their owners' integration.
