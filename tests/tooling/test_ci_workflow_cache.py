@@ -213,6 +213,10 @@ class WorkflowCacheTests(unittest.TestCase):
                         for source in ("toolchain-sdk.lock.json", "sdk-metadata.json", ".kova-sdk-sha256",
                                        '"$CC" --version', '"$CXX" --version', "$VCToolsVersion"):
                             self.assertIn(source, fingerprint["run"])
+                        if platform != "windows-x64":
+                            tools = next(step for step in steps if step.get("name") == "Set up pinned Clang tools")
+                            for tool in ("llvm-ar", "llvm-objdump", "llvm-strip", "llvm-dwarfdump"):
+                                self.assertIn(tool, tools["run"])
 
         nightly_linux = next(step for step in nightly["linux"]["steps"]
                              if step.get("id") == "linux-llvm-cache")
