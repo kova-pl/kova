@@ -186,7 +186,7 @@ class DiscoveryTests(Fixture):
                 result = subprocess.run(
                     [
                         sys.executable, "-B", str(SCRIPT),
-                        "--root", str(self.root), "--list", "--shard", spec,
+                        "--root", str(self.root), "--list", f"--shard={spec}",
                     ],
                     text=True, capture_output=True, check=False,
                 )
