@@ -265,5 +265,43 @@ class CacheHitTests(unittest.TestCase):
         self.assertIn("KOVA_MUSL_SYSROOT=", env.read_text(encoding="utf-8"))
 
 
+class DownloadVerificationTests(unittest.TestCase):
+    def setUp(self):
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd CLI required")
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.archive, self.record = build_sdk_archive(self.root, "linux-x86_64")
+
+    def test_download_sha256_mismatch_fails_closed_and_deletes_archive(self):
+        bad = dict(self.record)
+        bad["sha256"] = "0" * 64
+        lock = fetcher.load_lockfile(LOCKFILE)
+        lock["targets"] = dict(lock["targets"])
+        lock["targets"]["linux-x86_64"] = bad
+        lockfile = self.root / "lock.json"
+        lockfile.write_text(json.dumps(lock), encoding="utf-8")
+        destination = self.root / "cache"
+        with patch.object(fetcher, "load_lockfile", return_value=lock), patch.object(
+            fetcher,
+            "download_record",
+            side_effect=lambda record, path: path.write_bytes(self.archive.read_bytes()),
+        ):
+            result = fetcher.main(
+                [
+                    "--target",
+                    "linux-x86_64",
+                    "--dest",
+                    str(destination),
+                    "--lockfile",
+                    str(lockfile),
+                ]
+            )
+        self.assertEqual(result, 1)
+        self.assertFalse(destination.exists())
+        self.assertEqual(list(self.root.glob("*.part")), [])
+
+
 if __name__ == "__main__":
     unittest.main()
