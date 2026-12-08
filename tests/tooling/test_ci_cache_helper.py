@@ -44,6 +44,16 @@ class RepositoryFixture(unittest.TestCase):
         self.write("runtime/abi/include/keel/runtime/rt.h", "#define RT 1\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document()))
         self.write("CMakeLists.txt", self.cmake_document())
+        self.write("CMakePresets.json", "{}\n")
+        self.write(
+            "toolchain-sdk.lock.json",
+            json.dumps({
+                "schema_version": 1,
+                "tag": "llvm-23.1.6-sdk-v1",
+                "llvm_version": "23.1.6",
+                "targets": {},
+            }),
+        )
         git(self.root, "add", ".")
         git(self.root, "commit", "-q", "-m", "fixture")
 
@@ -101,6 +111,36 @@ set(_keel_bridge_libs ${_keel_bridge_libs})
                 "--root", str(self.root),
                 "keys", "--os", "macos", "--arch", "aarch64",
                 "--json", *arguments,
+            ])
+        self.assertEqual(code, 0, error.getvalue())
+        return json.loads(output.getvalue())
+
+    def make_sdk(self, *, marker: str = "1" * 64, metadata: dict | None = None) -> Path:
+        sdk = self.root / "sdk"
+        sdk.mkdir(parents=True, exist_ok=True)
+        document = {
+            "tag": "llvm-23.1.6-sdk-v1",
+            "target": "macos-arm64",
+            "llvm_version": "23.1.6",
+        }
+        if metadata:
+            document.update(metadata)
+        self.write("sdk/sdk-metadata.json", json.dumps(document))
+        self.write("sdk/.kova-sdk-sha256", marker + "\n")
+        return sdk
+
+    def native_keys(
+        self, *arguments: str, environment: dict[str, str] | None = None,
+    ) -> dict:
+        isolated = {"PATH": os.environ.get("PATH", "")}
+        isolated.update(environment or {})
+        with patch.dict(os.environ, isolated, clear=True), \
+                redirect_stdout(io.StringIO()) as output, \
+                redirect_stderr(io.StringIO()) as error:
+            code = helper.main([
+                "--root", str(self.root),
+                "native-keys", "--os", "macos", "--arch", "aarch64",
+                "--build-type", "Release", "--json", *arguments,
             ])
         self.assertEqual(code, 0, error.getvalue())
         return json.loads(output.getvalue())
@@ -312,6 +352,14 @@ lazy import std . bytes . { Bytes as Buffer }
         self.assertIn("kova-compiler-v1-linux-x86_64-Debug-", linux["compiler_action_key"])
         self.assertEqual(linux["cas_restore_prefix"], "kova-cas-v2-linux-x86_64-Debug-")
 
+    def test_keys_linkage_changes_only_exact_native_keys(self):
+        static = self.keys("--stage1-toolchain", "llvm-23", "--linkage", "static")
+        default = self.keys("--stage1-toolchain", "llvm-23", "--linkage", "default")
+        self.assertEqual(static["compiler_cache_key"], default["compiler_cache_key"])
+        self.assertEqual(static["stage1_objects_action_key"], default["stage1_objects_action_key"])
+        self.assertNotEqual(static["bridge_action_key"], default["bridge_action_key"])
+        self.assertNotEqual(static["runtime_action_key"], default["runtime_action_key"])
+
     def test_github_output_appends_when_environment_is_set(self):
         destination = self.root / "github-output"
         destination.write_text("prior=value\n")
@@ -337,6 +385,267 @@ lazy import std . bytes . { Bytes as Buffer }
                 ])
         self.assertEqual(code, 0)
         self.assertIn("compiler_action_key=", output.getvalue())
+
+
+class NativeKeysTests(RepositoryFixture):
+    HOST_CLANG_SHA256 = "a" * 64
+
+    def environment(self, **changes: str) -> dict[str, str]:
+        environment = {
+            "HOST_CLANG_SHA256": self.HOST_CLANG_SHA256,
+            "HOST_CLANG_VERSION": "23.1.6",
+            "MACOSX_SDK_VERSION": "14.0",
+        }
+        environment.update(changes)
+        return environment
+
+    def test_keel_edits_leave_both_object_keys_identical(self):
+        sdk = self.make_sdk()
+        arguments = ("--llvm-root", str(sdk), "--linkage", "static")
+        environment = self.environment(KOVA_MUSL_SYSROOT="/sdk/sysroot")
+        baseline = self.native_keys(*arguments, environment=environment)
+        self.write("compiler/compiler.keel", "package compiler\n// changed\n")
+        self.write("compiler/another_module.keel", "package another\n")
+        changed = self.native_keys(*arguments, environment=environment)
+        for key in (
+            "object_restore_prefix",
+            "object_action_key",
+            "native_compat_digest",
+            "native_source_digest",
+            "native_inputs",
+            "stage1_toolchain",
+        ):
+            self.assertEqual(baseline[key], changed[key], key)
+        self.assertNotEqual(
+            baseline["stage1_objects_action_key"],
+            changed["stage1_objects_action_key"],
+        )
+
+    def test_native_edits_change_action_key_but_not_restore_prefix(self):
+        sdk = self.make_sdk()
+        arguments = ("--llvm-root", str(sdk), "--linkage", "static")
+        environment = self.environment()
+        baseline = self.native_keys(*arguments, environment=environment)
+        previous = baseline
+        for relative in (
+            "runtime/native/rt_carrier.c",
+            "runtime/abi/include/keel/runtime/cache_fixture.h",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
+            "bootstrap/boot_from_kir.c",
+            "tests/rt_c99/test_rt_carrier_sched.c",
+            "tests/test_llvm_bridge_abi.c",
+        ):
+            with self.subTest(relative=relative):
+                self.write(relative, f"/* {relative} changed */\n")
+                changed = self.native_keys(*arguments, environment=environment)
+                self.assertEqual(
+                    baseline["object_restore_prefix"],
+                    changed["object_restore_prefix"],
+                )
+                self.assertEqual(
+                    baseline["native_compat_digest"],
+                    changed["native_compat_digest"],
+                )
+                self.assertNotEqual(
+                    previous["object_action_key"], changed["object_action_key"]
+                )
+                self.assertNotEqual(
+                    previous["native_source_digest"], changed["native_source_digest"]
+                )
+                previous = changed
+
+    def test_compatibility_inputs_change_restore_prefix(self):
+        sdk = self.make_sdk()
+        arguments = ("--llvm-root", str(sdk), "--linkage", "static")
+        environment = self.environment(KOVA_MUSL_SYSROOT="/sdk/sysroot")
+        baseline = self.native_keys(*arguments, environment=environment)
+
+        default_linkage = self.native_keys(
+            "--llvm-root", str(sdk), "--linkage", "default",
+            environment=environment,
+        )
+        self.assertNotEqual(
+            baseline["object_restore_prefix"],
+            default_linkage["object_restore_prefix"],
+        )
+
+        compiler_changed = self.native_keys(
+            *arguments, environment=self.environment(
+                KOVA_MUSL_SYSROOT="/sdk/sysroot", HOST_CLANG_SHA256="b" * 64,
+            ),
+        )
+        self.assertNotEqual(
+            baseline["object_restore_prefix"],
+            compiler_changed["object_restore_prefix"],
+        )
+
+        musl_changed = self.native_keys(
+            *arguments, environment=self.environment(
+                KOVA_MUSL_SYSROOT="/different/sysroot",
+            ),
+        )
+        self.assertNotEqual(
+            baseline["object_restore_prefix"],
+            musl_changed["object_restore_prefix"],
+        )
+        no_musl = self.native_keys(*arguments, environment=self.environment())
+        self.assertNotEqual(
+            baseline["object_restore_prefix"],
+            no_musl["object_restore_prefix"],
+        )
+
+        previous = no_musl
+        self.make_sdk(metadata={"revision": "metadata-change"})
+        metadata_changed = self.native_keys(*arguments, environment=self.environment())
+        self.assertNotEqual(
+            previous["object_restore_prefix"],
+            metadata_changed["object_restore_prefix"],
+        )
+        previous = metadata_changed
+
+        self.make_sdk(marker="2" * 64, metadata={"revision": "metadata-change"})
+        marker_changed = self.native_keys(*arguments, environment=self.environment())
+        self.assertNotEqual(
+            previous["object_restore_prefix"],
+            marker_changed["object_restore_prefix"],
+        )
+        previous = marker_changed
+
+        self.write(
+            "toolchain-sdk.lock.json",
+            json.dumps({
+                "schema_version": 1,
+                "tag": "llvm-23.1.6-sdk-v2",
+                "llvm_version": "23.1.6",
+                "targets": {},
+            }),
+        )
+        lock_changed = self.native_keys(*arguments, environment=self.environment())
+        self.assertNotEqual(
+            previous["object_restore_prefix"],
+            lock_changed["object_restore_prefix"],
+        )
+        previous = lock_changed
+
+        self.write("CMakeLists.txt", self.cmake_document() + "# cache config\n")
+        config_changed = self.native_keys(*arguments, environment=self.environment())
+        self.assertNotEqual(
+            previous["object_restore_prefix"],
+            config_changed["object_restore_prefix"],
+        )
+        self.assertNotEqual(
+            previous["object_action_key"], config_changed["object_action_key"]
+        )
+
+    def test_exact_keys_include_native_inputs_and_linkage(self):
+        sdk = self.make_sdk()
+        environment = self.environment()
+        static = self.native_keys(
+            "--llvm-root", str(sdk), "--linkage", "static",
+            environment=environment,
+        )
+        default = self.native_keys(
+            "--llvm-root", str(sdk), "--linkage", "default",
+            environment=environment,
+        )
+        for keys in (static, default):
+            self.assertRegex(keys["native_inputs"], r"^[0-9a-f]{64}$")
+            self.assertRegex(keys["stage1_toolchain"], r"^[0-9a-f]{64}$")
+            self.assertEqual(keys["native_inputs"], keys["native_compat_digest"])
+            self.assertEqual(keys["stage1_toolchain"], keys["native_compat_digest"])
+            self.assertTrue(
+                keys["bridge_action_key"].endswith("-" + keys["native_inputs"])
+            )
+            self.assertTrue(
+                keys["runtime_action_key"].endswith("-" + keys["native_inputs"])
+            )
+        self.assertNotEqual(static["stage1_toolchain"], default["stage1_toolchain"])
+        self.assertNotEqual(static["native_inputs"], default["native_inputs"])
+        self.assertNotEqual(static["bridge_action_key"], default["bridge_action_key"])
+        self.assertNotEqual(static["runtime_action_key"], default["runtime_action_key"])
+
+        self.write("runtime/native/rt_carrier.c", "int carrier = 2;\n")
+        after_native_edit = self.native_keys(
+            "--llvm-root", str(sdk), "--linkage", "static",
+            environment=environment,
+        )
+        self.assertEqual(static["stage1_toolchain"], after_native_edit["stage1_toolchain"])
+        self.assertEqual(static["native_inputs"], after_native_edit["native_inputs"])
+        self.assertEqual(
+            static["bridge_action_key"], after_native_edit["bridge_action_key"]
+        )
+        self.assertNotEqual(
+            static["runtime_action_key"], after_native_edit["runtime_action_key"]
+        )
+
+    def test_explain_is_deterministic_and_names_cache_fields(self):
+        sdk = self.make_sdk()
+        environment = {"PATH": os.environ.get("PATH", ""), **self.environment()}
+        command = [
+            "--root", str(self.root),
+            "native-keys", "--os", "macos", "--arch", "aarch64",
+            "--build-type", "Release", "--linkage", "static",
+            "--llvm-root", str(sdk), "--explain",
+        ]
+
+        def run() -> str:
+            with patch.dict(os.environ, environment, clear=True), \
+                    redirect_stdout(io.StringIO()) as output, \
+                    redirect_stderr(io.StringIO()) as error:
+                code = helper.main(command)
+            self.assertEqual(code, 0, error.getvalue())
+            return output.getvalue()
+
+        baseline = run()
+        self.assertEqual(baseline, run())
+        for field in (
+            "mode=static",
+            "object_restore_prefix=",
+            "object_action_key=",
+            "bridge=",
+            "runtime=",
+            "native_compat_digest=",
+            "native_source_digest=",
+            "stage1_toolchain=",
+            "native_inputs=",
+        ):
+            self.assertIn(field, baseline)
+        self.assertNotIn(str(self.root), baseline)
+
+    def test_missing_sdk_metadata_fails_fast(self):
+        sdk = self.make_sdk()
+        (sdk / "sdk-metadata.json").unlink()
+        environment = {"PATH": os.environ.get("PATH", ""), **self.environment()}
+        with patch.dict(os.environ, environment, clear=True), \
+                redirect_stdout(io.StringIO()), \
+                redirect_stderr(io.StringIO()) as error:
+            code = helper.main([
+                "--root", str(self.root),
+                "native-keys", "--os", "macos", "--arch", "aarch64",
+                "--llvm-root", str(sdk), "--linkage", "static",
+            ])
+        self.assertNotEqual(code, 0)
+        self.assertIn("missing SDK metadata", error.getvalue())
+
+    def test_missing_sdk_marker_or_lockfile_fails_fast(self):
+        sdk = self.make_sdk()
+        environment = {"PATH": os.environ.get("PATH", ""), **self.environment()}
+        for relative in ("sdk/.kova-sdk-sha256", "toolchain-sdk.lock.json"):
+            with self.subTest(relative=relative):
+                path = self.root / relative
+                original = path.read_bytes()
+                path.unlink()
+                with patch.dict(os.environ, environment, clear=True), \
+                        redirect_stdout(io.StringIO()), \
+                        redirect_stderr(io.StringIO()) as error:
+                    code = helper.main([
+                        "--root", str(self.root),
+                        "native-keys", "--os", "macos", "--arch", "aarch64",
+                        "--llvm-root", str(sdk), "--linkage", "static",
+                    ])
+                self.assertNotEqual(code, 0)
+                self.assertIn("missing", error.getvalue())
+                path.write_bytes(original)
 
 
 class CacheStatsTests(unittest.TestCase):

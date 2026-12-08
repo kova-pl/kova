@@ -265,35 +265,22 @@ jobs:
         shell: bash
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
-          NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'scripts/gen_backend_rsp.py', 'compiler/**', 'runtime/abi/include/**') }}
         run: |
-          native_inputs=$(
-            {
-              printf '%s\n' "$NATIVE_CONFIG_HASH"
-              cat toolchain-sdk.lock.json "$LLVM_ROOT/sdk-metadata.json" "$LLVM_ROOT/.kova-sdk-sha256"
-              if [[ "$CACHE_OS" == windows ]]; then
-                printf '%s\n' "$VCToolsVersion" "$WindowsSDKVersion"
-              else
-                printf '%s\n' "$HOST_CLANG_SHA256"
-                "$CC" --version | sed -n '1p'
-                "$CXX" --version | sed -n '1p'
-                if [[ "$CACHE_OS" == macos ]]; then xcrun --show-sdk-version; fi
-              fi
-            } | git hash-object --stdin
-          )
-          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH" \
-            --stage1-toolchain "$native_inputs" --build-type Release --github-output
-          printf 'object_restore_prefix=kova-objects-v1-%s-%s-%s-\n' \
-            "$CACHE_OS" "$CACHE_ARCH" "$native_inputs" >> "$GITHUB_OUTPUT"
+          linkage=static
+          if [[ "$CACHE_OS" == windows ]]; then linkage=default; fi
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py native-keys \
+            --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --linkage "$linkage" \
+            --llvm-root "$LLVM_ROOT" --github-output --explain
           printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
             "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
 
       - &restore-objects
         name: Restore the C/C++ object cache
-        uses: actions/cache@v5
+        id: restore-objects
+        uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-objects
-          key: ${{ steps.cache-keys.outputs.object_restore_prefix }}${{ github.workflow }}-${{ github.sha }}
+          key: ${{ steps.cache-keys.outputs.object_action_key }}
           restore-keys: ${{ steps.cache-keys.outputs.object_restore_prefix }}
 
       - &configure-ccache
@@ -397,6 +384,19 @@ jobs:
             --cache-dir "$RUNNER_TEMP/kova-ci-cache/runtime-core" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/runtime-core" \
             --key "$CACHE_KEY" --github-output
 
+      - &cache-summary
+        name: Report cache hits
+        shell: bash
+        env:
+          MODE: ${{ steps.cache-keys.outputs.mode }}
+          OBJECT_ACTION_KEY: ${{ steps.cache-keys.outputs.object_action_key }}
+          BRIDGE_ACTION_KEY: ${{ steps.cache-keys.outputs.bridge_action_key }}
+          RUNTIME_ACTION_KEY: ${{ steps.cache-keys.outputs.runtime_action_key }}
+          OBJECT: ${{ steps.restore-objects.outputs.cache-hit == 'true' && 'HIT' || (steps.restore-objects.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
+          CAS: ${{ steps.cache-cas.outputs.cache-hit == 'true' && 'HIT' || (steps.cache-cas.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
+        run: |
+          echo "cache summary mode=$MODE object_action_key=$OBJECT_ACTION_KEY object=$OBJECT bridge=$BRIDGE_ACTION_KEY:BUILD runtime=$RUNTIME_ACTION_KEY:BUILD cas=$CAS"
+
       - name: Configure and build
         env:
           PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
@@ -423,6 +423,15 @@ jobs:
             -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
             -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build --preset linux-x64-release
+
+      - &save-objects
+        name: Save the C/C++ object cache
+        if: steps.restore-objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/kova-ci-objects
+          key: ${{ steps.cache-keys.outputs.object_action_key }}
 
       - &ccache-stats
         name: Report ccache statistics
@@ -656,6 +665,7 @@ jobs:
       - *restore-stage1-objects
       - *restore-stage1-harness
       - *restore-runtime-core
+      - *cache-summary
 
       - name: Configure and build
         env: &cached-build-env
@@ -679,6 +689,7 @@ jobs:
             -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build --preset macos-arm64-release
 
+      - *save-objects
       - *ccache-stats
       - *stage-stage1-objects
       - *save-stage1-objects
@@ -789,6 +800,7 @@ jobs:
       - *setup-build-bootstrap
       - *prepare-native-kova
       - *restore-runtime-core
+      - *cache-summary
       - name: Configure and build
         env: *cached-build-env
         run: |
@@ -813,6 +825,7 @@ jobs:
             -DKEEL_LLD_DRIVER_STATIC=OFF
           cmake --build --preset windows-x64-release
 
+      - *save-objects
       - name: Report sccache statistics
         run: sccache --show-stats
 
