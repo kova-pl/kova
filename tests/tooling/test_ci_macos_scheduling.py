@@ -292,12 +292,21 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         )
         self.assertNotIn("continue-on-error", test_step)
         self.assertIn("set -euo pipefail", test_step["run"])
+        self.assertIn(
+            'ctest --preset "$preset" -R "$cgu" || cgu_rc=$?',
+            test_step["run"],
+        )
+        self.assertIn(
+            'ctest --preset "$preset" --parallel 3 -E "$cgu" || rest_rc=$?',
+            test_step["run"],
+        )
 
-        calls = self.run_macos_ctest_step(test_step)
+        calls, result = self.run_macos_ctest_step(test_step)
+        self.assertEqual(result.returncode, 0)
         cgu = "^keelc_cgu_codegen_tests$"
         self.assertEqual(calls, [
             ["--preset", "macos-arm64-release", "-R", cgu],
-            ["--preset", "macos-arm64-release", "-E", cgu],
+            ["--preset", "macos-arm64-release", "--parallel", "3", "-E", cgu],
         ])
 
         non_cgu = ["alpha", "beta", "gamma", "delta", "epsilon"]
@@ -313,6 +322,22 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
                 self.assertTrue(names)
                 selected.extend(names)
             self.assertCountEqual(selected, tests)
+
+    def test_macos_ctest_step_runs_remaining_tests_after_cgu_failure(self):
+        steps = self.jobs["macos-arm64-build"]["steps"]
+        test_step = next(
+            step for step in steps
+            if step.get("name") == "Test the public Stage-1 compiler and native libraries"
+        )
+        calls, result = self.run_macos_ctest_step(test_step, cgu_exit=5)
+        self.assertEqual(result.returncode, 5)
+        self.assertEqual(calls, [
+            ["--preset", "macos-arm64-release", "-R", "^keelc_cgu_codegen_tests$"],
+            [
+                "--preset", "macos-arm64-release",
+                "--parallel", "3", "-E", "^keelc_cgu_codegen_tests$",
+            ],
+        ])
 
     def test_macos_later_tests_survive_ctest_failure(self):
         steps = self.jobs["macos-arm64-build"]["steps"]
@@ -416,17 +441,22 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertIn('if [[ "$result" != success ]]', gate_step["run"])
 
     @staticmethod
-    def run_macos_ctest_step(step):
+    def run_macos_ctest_step(step, *, cgu_exit=0, rest_exit=0):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             log = root / "ctest-calls"
             ctest = root / "ctest"
             ctest.write_text(
-                '#!/usr/bin/env bash\nprintf \'%s\\n\' "$*" >> "$CTEST_LOG"\n',
+                '#!/usr/bin/env bash\n'
+                'printf \'%s\\n\' "$*" >> "$CTEST_LOG"\n'
+                'case " $* " in\n'
+                '  *" -R "*) exit "$CGU_EXIT" ;;\n'
+                '  *" -E "*) exit "$REST_EXIT" ;;\n'
+                'esac\n',
                 encoding="utf-8",
             )
             ctest.chmod(0o755)
-            subprocess.run(
+            result = subprocess.run(
                 ["bash", "-euc", step["run"]],
                 cwd=ROOT,
                 env={
@@ -434,15 +464,18 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
                     "BUILD_DIR": "build/macos-arm64-release",
                     "CTEST_LOG": str(log),
                     "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                    "CGU_EXIT": str(cgu_exit),
+                    "REST_EXIT": str(rest_exit),
                 },
-                check=True,
+                check=False,
                 capture_output=True,
                 text=True,
             )
-            return [
+            calls = [
                 shlex.split(line)
                 for line in log.read_text(encoding="utf-8").splitlines()
             ]
+            return calls, result
 
     @staticmethod
     def select_ctest_tests(tests, command):
