@@ -167,6 +167,56 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
                     self.assertNotIn("restore-keys", restore)
 
 
+class StaticMuslRuntimeContractTests(unittest.TestCase):
+    def cmake(self):
+        return (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+
+    def test_static_musl_binds_crypto_into_keel_rt_and_crypto_archive(self):
+        cmake = self.cmake()
+        for archive in ("libssl.a", "libcrypto.a"):
+            self.assertEqual(cmake.count(f"find_file(_keel_static_{archive[3:-2]} {archive}"), 1)
+        self.assertIn(
+            "target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)",
+            cmake,
+        )
+        crypto = re.search(
+            r"if\(_keel_musl_triple\)\n"
+            r"    # Generated musl binaries link libkeel_rt\.a followed by\n"
+            r"(.*?)\nelse\(\)",
+            cmake,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(crypto)
+        self.assertIn('"${_keel_static_crypto}"', crypto.group(1))
+        self.assertIn("add_library(keel_crypto_rt STATIC IMPORTED GLOBAL)", crypto.group(1))
+        self.assertIn('"${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt', crypto.group(1))
+        self.assertIn(
+            'list(APPEND _keel_rt_system_libraries "${_keel_static_crypto}")',
+            cmake,
+        )
+        self.assertNotIn(
+            "target_sources(keelc_rt_os_crypto_tests PRIVATE src/runtime/rt_os_crypto.c)",
+            cmake,
+        )
+
+    def test_nightly_runtime_cache_hashes_native_configuration(self):
+        workflow = NIGHTLY_YML.read_text(encoding="utf-8")
+        native_hash = re.search(
+            r"NATIVE_CONFIG_HASH:\s*\${{ hashFiles\((.*?)\) }}", workflow
+        )
+        self.assertIsNotNone(native_hash)
+        entries = {item.strip().strip("'") for item in native_hash.group(1).split(",")}
+        for required in ("CMakeLists.txt", "scripts/setup_posix_static_llvm.sh"):
+            self.assertIn(required, entries)
+        self.assertIn("--github-output", workflow)
+        self.assertIn("runtime_action_key", workflow)
+
+    def test_release_workflow_does_not_restore_a_stale_runtime_cache(self):
+        workflow = RELEASE_YML.read_text(encoding="utf-8")
+        self.assertNotIn("kova-ci-cache/runtime", workflow)
+        self.assertNotIn("runtime_action_key", workflow)
+
+
 class GenBackendRspStaticTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
