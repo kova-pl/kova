@@ -190,3 +190,85 @@ pub fn cleanup_reserve_admit(ledger_addr: i64, is_cleanup: bool) -> i32 {
     }
     return ADMIT_OVERLOADED
 }
+
+
+// R-Holder (KOV-1318-ext): Single 64-byte cache-line exclusive lock/lease header co-locating
+// `state` (offset 0) and `owner_task_id_gen` (offset 8) in the SAME 64B cache line.
+// Fast-path invariant: uncontended acquire performs `state: 0 -> 1` FIRST with zero pre-CAS
+// `owner == self` branch; self-reentrant deadlock check (`owner_task_id_gen == self`) runs
+// ONLY in the `state != 0` contended slow path!
+pub const LOCK_ACQUIRE_FAST_OK: i32 = 1
+pub const LOCK_ACQUIRE_CONTENDED_WAIT: i32 = 0
+pub const LOCK_ACQUIRE_SELF_REENTRANT_DEADLOCK: i32 = -1
+pub const LOCK_ACQUIRE_CYCLE_DEADLOCK: i32 = -2
+
+@repr(.c)
+@align(64)
+pub struct ExclusiveLeaseHeader64 {
+    pub state: u32,
+    pub waiter_count: u32,
+    pub owner_task_id_gen: u64,
+    pub resource_id: u32,
+    pub acquire_site_id: u32,
+    pub resource_gen: u64,
+    pub wait_ticket_head: u64,
+    pub pad0: u64,
+    pub pad1: u64,
+    pub pad2: u64,
+}
+
+@repr(.c)
+pub struct DirectedWaitEdge {
+    pub waiter_task_id_gen: u64,
+    pub waiting_resource_id: u32,
+    pub wait_site_id: u32,
+    pub owner_task_id_gen: u64,
+}
+
+@no_alloc
+@no_suspend
+pub fn exclusive_lease_try_or_check_reentrant(
+    hdr_addr: i64,
+    self_task_id_gen: u64,
+    site_id: u32,
+) -> i32 {
+    if hdr_addr == 0 { return LOCK_ACQUIRE_SELF_REENTRANT_DEADLOCK }
+    let cur = unsafe { ptr_load[ExclusiveLeaseHeader64](hdr_addr, 0) }
+    // Uncontended fast path: check `state == 0` first (no pre-CAS `owner == self` load/branch).
+    if cur.state == 0 {
+        unsafe {
+            ptr_store[ExclusiveLeaseHeader64](hdr_addr, 0, ExclusiveLeaseHeader64 {
+                state: 1,
+                waiter_count: cur.waiter_count,
+                owner_task_id_gen: self_task_id_gen,
+                resource_id: cur.resource_id,
+                acquire_site_id: site_id,
+                resource_gen: cur.resource_gen,
+                wait_ticket_head: cur.wait_ticket_head,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            })
+        }
+        return LOCK_ACQUIRE_FAST_OK
+    }
+    // Contended slow path ONLY (`state != 0`): O(1) same-task self-reentrant deadlock detection.
+    if cur.owner_task_id_gen != 0 && cur.owner_task_id_gen == self_task_id_gen {
+        return LOCK_ACQUIRE_SELF_REENTRANT_DEADLOCK
+    }
+    unsafe {
+        ptr_store[ExclusiveLeaseHeader64](hdr_addr, 0, ExclusiveLeaseHeader64 {
+            state: 2,
+            waiter_count: cur.waiter_count + 1,
+            owner_task_id_gen: cur.owner_task_id_gen,
+            resource_id: cur.resource_id,
+            acquire_site_id: cur.acquire_site_id,
+            resource_gen: cur.resource_gen,
+            wait_ticket_head: self_task_id_gen,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        })
+    }
+    return LOCK_ACQUIRE_CONTENDED_WAIT
+}

@@ -180,6 +180,15 @@ keel_io_err_t keel_offload_pool_run(keel_offload_pool_t* pool, keel_blocking_fn_
  * pool. Raw threads and callers without an available pool run inline. */
 int64_t keel_ffi_offload_blocking(keel_blocking_fn_t fn, void* arg);
 
+
+/* W-Time (KOV-1318-ext / KOV-1323-ext): Tiered OS PAL non-zero minimum 1-tick timeout clamping. */
+int keel_pal_clamp_legacy_ms(uint64_t ns);
+void keel_pal_clamp_timespec_ns(uint64_t ns, int64_t* out_sec, int64_t* out_nsec);
+#if defined(__linux__)
+struct epoll_event;
+int keel_pal_epoll_wait_tiered(int epfd, struct epoll_event* events, int maxevents, uint64_t ns);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

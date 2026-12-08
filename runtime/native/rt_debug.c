@@ -1531,3 +1531,45 @@ void keel_debug_build_profile_fingerprint(uint8_t opt_level, uint8_t lto_mode,
         id_len > 0 ? keel_fnv1a_32_bytes((const uint8_t*)build_id_hex, id_len) : 0u;
     out_profile->site_table_hash = site_table_hash;
 }
+
+
+/* ClockCap / RngCap & @invariant (KOV-1316-ext / KOV-1323-ext / KOV-1325-ext):
+ * Zero-cost `@repr(.transparent)` capability hooks into `keel_sim_chaos_t` + SHM `FatalPacketV1`. */
+#include "keel/runtime/rt_obs_stub.h"
+
+uint64_t keel_sim_cap_clock_now_ns(uint64_t chaos_handle) {
+    if (chaos_handle == 0u) {
+        return keel_monotonic_now_ns();
+    }
+    keel_sim_chaos_t* chaos = (keel_sim_chaos_t*)(uintptr_t)chaos_handle;
+    chaos->dispatches += 1u;
+    uint64_t virtual_ns = 1000000000ULL + chaos->dispatches * 1000ULL;
+    keel_sim_chaos_trace(chaos, 0xC10CULL, chaos->dispatches, virtual_ns);
+    return virtual_ns;
+}
+
+uint64_t keel_sim_cap_rng_next_u64(uint64_t chaos_handle) {
+    if (chaos_handle == 0u) {
+        uint64_t t = keel_monotonic_now_ns();
+        t ^= t >> 30;
+        t *= 0xbf58476d1ce4e5b9ULL;
+        t ^= t >> 27;
+        t *= 0x94d049bb133111ebULL;
+        return t ^ (t >> 31);
+    }
+    keel_sim_chaos_t* chaos = (keel_sim_chaos_t*)(uintptr_t)chaos_handle;
+    uint64_t z = (chaos->rng_state += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    uint64_t val = z ^ (z >> 31);
+    keel_sim_chaos_trace(chaos, 0x524E47ULL, chaos->dispatches, val);
+    return val;
+}
+
+__attribute__((cold, noinline))
+void keel_sim_cap_invariant_fatal(uint32_t site_id, uint32_t build_id_fold32,
+                                  uint64_t chaos_seed, uint64_t transcript_hash,
+                                  uint64_t lhs_val, uint64_t rhs_val) {
+    keel_obs_record_global_invariant_fatal(site_id, build_id_fold32, chaos_seed,
+                                           transcript_hash, lhs_val, rhs_val);
+}

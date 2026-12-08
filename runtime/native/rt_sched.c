@@ -1,3 +1,4 @@
+#include "keel/runtime/rt_obs_stub.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_os_crypto.h"
@@ -1737,3 +1738,12 @@ extern int32_t keel_sched_unified_park_wait(void* core, void* wait_slot, uint64_
                                             uint64_t wait_token, uint64_t op_id, uint32_t hold_reason);
 extern int32_t keel_sched_unified_wake_wait(void* wait_slot, uint64_t resource_gen,
                                             uint64_t wait_token, uint64_t op_id);
+
+
+/* R-Spin (KOV-1315-ext): Work-stealing carrier single-writer 128B heartbeat counter update. */
+void keel_sched_carrier_hb128_step(keel_carrier_heartbeat_128b_t* slot, uint32_t site_id) {
+    if (!slot) return;
+    atomic_store_explicit(&slot->last_site_id, site_id, memory_order_relaxed);
+    uint64_t t = atomic_load_explicit(&slot->tasks_polled_total, memory_order_relaxed);
+    atomic_store_explicit(&slot->tasks_polled_total, t + 1u, memory_order_relaxed);
+}

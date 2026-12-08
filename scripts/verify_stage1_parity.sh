@@ -1198,6 +1198,7 @@ verify_v05_breaking_syntax() {
     verify run "$fixtures/v05_pos_wave2_obs_wait_envelope.keel" 0
     verify run "$fixtures/v05_pos_std_prod_primitives.keel" 0
     verify run "$fixtures/v05_pos_obs_p0_gates_linux.keel" 0
+    verify run "$fixtures/v05_pos_obs_effect_extensions.keel" 0
     verify run "$fixtures/v05_pos_server_ref_chaos_gates.keel" 0
     verify run "$fixtures/v05_pos_db_chaos_dst_gates.keel" 0
     verify run "$fixtures/v05_pos_vom_methods_frozen_slot_expect.keel" 0
@@ -1213,6 +1214,7 @@ verify_v05_breaking_syntax() {
     verify check "$fixtures/v05_neg_max_copy_bytes_e0956.keel" 1 E0956
     verify check "$fixtures/v05_neg_composition_root_leak_e0806.keel" 1 E0806
     verify check "$fixtures/v05_neg_vom_mut_method_e0930.keel" 1 E0930
+    verify check "$fixtures/v05_neg_sync_lock_guard_suspend_e0975.keel" 1 E0975
 }
 
 case "$gate" in

@@ -323,6 +323,32 @@ keel_wait_status_t keel_once_map_get_wait(keel_once_map_t* map, int64_t key, kee
                                         void* ctx, int64_t* out, keel_cancel_state_t* cancel,
                                         int64_t deadline_ns);
 
+
+/* R-Holder (KOV-1318-ext): Single 64-byte cache-line mutex/lease header co-locating
+ * `state` (offset 0) and `owner_task_id_gen` (offset 8) in the SAME 64B cache line.
+ * Uncontended CAS(0->1) runs FIRST with zero pre-CAS `owner == self` branch;
+ * O(1) self-reentrant deadlock check runs strictly in the `state != 0` slow path. */
+#define KEEL_HOLDER_LOCK_OK 1
+#define KEEL_HOLDER_LOCK_CONTENDED 0
+#define KEEL_HOLDER_LOCK_SELF_REENTRANT (-1)
+#define KEEL_HOLDER_LOCK_CYCLE_DEADLOCK (-2)
+
+typedef struct keel_mutex_holder64 {
+    _Alignas(64) _Atomic uint32_t state;
+    _Atomic uint32_t waiter_count;
+    _Atomic uint64_t owner_task_id_gen;
+    uint32_t resource_id;
+    uint32_t hold_site_id;
+    uint64_t resource_gen;
+    _Atomic uint64_t last_waiter_task_id_gen;
+    uint64_t pad[3];
+} keel_mutex_holder64_t;
+_Static_assert(sizeof(keel_mutex_holder64_t) == 64, "keel_mutex_holder64_t must fit in one 64B cache line");
+
+void keel_mutex_holder64_init(keel_mutex_holder64_t* m, uint32_t resource_id, uint64_t resource_gen);
+int32_t keel_mutex_holder64_try_or_contend(keel_mutex_holder64_t* m, uint64_t self_task_id_gen, uint32_t site_id);
+void keel_mutex_holder64_unlock(keel_mutex_holder64_t* m);
+
 #ifdef __cplusplus
 }
 #endif

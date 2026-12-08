@@ -17,6 +17,7 @@ pub enum MutexAcquireStatus {
     AcquiredPoisoned,
     EnqueuedContended,
     WaitQueueFull,
+    SelfReentrantDeadlock,
 }
 
 @repr(.c)
@@ -87,6 +88,7 @@ pub fn mutex_status_code(s: MutexAcquireStatus) -> u8 {
         MutexAcquireStatus.AcquiredPoisoned => 1 as u8,
         MutexAcquireStatus.EnqueuedContended => 2 as u8,
         MutexAcquireStatus.WaitQueueFull => 3 as u8,
+        MutexAcquireStatus.SelfReentrantDeadlock => 4 as u8,
     }
 }
 
@@ -149,6 +151,16 @@ pub fn mutex_lock_or_enqueue(
             ticket: empty_ticket,
             status_code: mutex_status_code(st),
             fast_path_taken: true,
+        }
+    }
+
+    // R-Holder slow-path-only O(1) self-reentrancy deadlock trap (0 fast-path branch tax).
+    if m.holder_task_id != (0 as u64) && m.holder_task_id == task_id {
+        return MutexAcquireOutcome {
+            mutex: m,
+            ticket: empty_ticket,
+            status_code: mutex_status_code(MutexAcquireStatus.SelfReentrantDeadlock),
+            fast_path_taken: false,
         }
     }
 

@@ -1,3 +1,6 @@
+#if !defined(_WIN32) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
 #if defined(_WIN32)
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -487,11 +490,63 @@ static void reactor_complete(reactor_wait_t* wait, keel_io_err_t result, reactor
     *wakes = wait;
 }
 
-#if defined(_WIN32) || defined(__linux__)
-static int reactor_timeout_ms(uint64_t ns) {
+int keel_pal_clamp_legacy_ms(uint64_t ns) {
     if (ns == UINT64_MAX) return -1;
-    uint64_t ms = ns / 1000000 + (ns % 1000000 != 0);
-    return ms > INT_MAX ? INT_MAX : (int)ms;
+    if (ns == 0u) return 0;
+    uint64_t ms = (ns / 1000000ULL) + ((ns % 1000000ULL) != 0ULL ? 1ULL : 0ULL);
+    if (ms < 1ULL) ms = 1ULL;
+    return ms > (uint64_t)INT_MAX ? INT_MAX : (int)ms;
+}
+
+void keel_pal_clamp_timespec_ns(uint64_t ns, int64_t* out_sec, int64_t* out_nsec) {
+    if (!out_sec || !out_nsec) return;
+    if (ns == 0u) {
+        *out_sec = 0;
+        *out_nsec = 0;
+        return;
+    }
+    uint64_t clamped = ns < 1ULL ? 1ULL : ns;
+    *out_sec = (int64_t)(clamped / 1000000000ULL);
+    *out_nsec = (int64_t)(clamped % 1000000000ULL);
+}
+
+#if defined(_WIN32)
+static int reactor_timeout_ms(uint64_t ns) {
+    return keel_pal_clamp_legacy_ms(ns);
+}
+#endif
+
+#if defined(__linux__)
+#include <sys/syscall.h>
+#ifndef SYS_epoll_pwait2
+#if defined(__x86_64__) || defined(__aarch64__)
+#define SYS_epoll_pwait2 441
+#endif
+#endif
+
+int keel_pal_epoll_wait_tiered(int epfd, struct epoll_event* events, int maxevents, uint64_t ns) {
+#if defined(SYS_epoll_pwait2)
+    static _Atomic int s_pwait2_state = 0; /* 0=probe, 1=supported, -1=fallback_ms */
+    int st = atomic_load_explicit(&s_pwait2_state, memory_order_relaxed);
+    if (st >= 0) {
+        struct timespec ts;
+        struct timespec* tsp = NULL;
+        if (ns != UINT64_MAX) {
+            int64_t sec = 0, nsec = 0;
+            keel_pal_clamp_timespec_ns(ns, &sec, &nsec);
+            ts.tv_sec = (time_t)sec;
+            ts.tv_nsec = (long)nsec;
+            tsp = &ts;
+        }
+        long rc = syscall(SYS_epoll_pwait2, epfd, events, maxevents, tsp, NULL, (size_t)8);
+        if (rc >= 0 || (errno != ENOSYS && errno != EPERM)) {
+            if (st == 0) atomic_store_explicit(&s_pwait2_state, 1, memory_order_relaxed);
+            return (int)rc;
+        }
+        atomic_store_explicit(&s_pwait2_state, -1, memory_order_relaxed);
+    }
+#endif
+    return epoll_wait(epfd, events, maxevents, keel_pal_clamp_legacy_ms(ns));
 }
 #endif
 
@@ -949,7 +1004,7 @@ static bool reactor_poll(reactor_shard_t* shard, uint64_t ns, reactor_wait_t** w
 #elif defined(__linux__)
     struct epoll_event events[64];
     keel_os_mutex_unlock(&shard->gate);
-    int ready = epoll_wait(shard->poll_fd, events, 64, reactor_timeout_ms(ns));
+    int ready = keel_pal_epoll_wait_tiered(shard->poll_fd, events, 64, ns);
     int error = errno;
     keel_os_mutex_lock(&shard->gate);
     if (shard->stopping) return false;

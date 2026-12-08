@@ -427,6 +427,195 @@ size_t keel_obs_uds_exchange(int directory_fd, const char *name,
                              const void *request, size_t request_size,
                              void *reply, size_t reply_capacity);
 
+
+/* ============================================================================
+ * v0.5.x Unified Observability Extensions (R-Boot, W-Err, R-Spin, R-Frag,
+ * R-Holder SHM Lock Edges, S-SubBucket & IncidentDigestV1 OOB Contract)
+ * ============================================================================ */
+#define KEEL_OBS_SHM_MAGIC 0x4B4F5653484D3031ULL /* "KOVSHM01" */
+#define KEEL_BOOT_CONTRACT_MAGIC_V1 0x4B4F56424F4F5431ULL /* "KOVBOOT1" */
+#define KEEL_OBS_RECOVERY_POSTMORTEM_SHM 1u
+#define KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT 2u
+#define KEEL_OBS_TRAP_ARITH_OVERFLOW 101u
+#define KEEL_OBS_TRAP_INVARIANT_VIOLATION 102u
+
+#define KEEL_BOOT_FLAG_DEGRADED_OPT_O0 (1u << 0)
+#define KEEL_BOOT_FLAG_MEM_QUOTA_INVERSION (1u << 1)
+#define KEEL_BOOT_FLAG_FD_RLIMIT_INVERSION (1u << 2)
+#define KEEL_BOOT_FLAG_CPU_QUOTA_SUBCORE (1u << 3)
+#define KEEL_BOOT_FLAG_FALLBACK_MAP_PRIVATE (1u << 4)
+
+#define KEEL_OBS_MAX_CARRIERS 16u
+#define KEEL_OBS_MAX_LOCK_EDGES 32u
+#define KEEL_OBS_SUB_BUCKETS 16u
+#define KEEL_OBS_SHM_EVENT_SLOTS 4096u
+
+/* W-Err (KOV-1319-ext): Fixed 16-byte SiteID[4] scalar breadcrumb ring. */
+typedef struct keel_err_breadcrumbs_16b {
+    uint32_t sites[4];
+} keel_err_breadcrumbs_16b_t;
+_Static_assert(sizeof(keel_err_breadcrumbs_16b_t) == 16, "W-Err SiteID[4] ring must be 16B");
+
+/* R-Boot (KOV-1314-ext): Exact 512-byte BootContractHeaderV1 for second-0 -O0 & quota self-check. */
+typedef struct keel_boot_contract_header_v1 {
+    uint64_t magic;
+    uint32_t header_bytes;
+    uint32_t boot_flags;
+    uint32_t pid;
+    uint32_t euid;
+    uint8_t opt_level;
+    uint8_t lto_mode;
+    uint8_t sanitizer_mask;
+    uint8_t recovery_class;
+    uint32_t build_id_fold32;
+    uint64_t site_table_hash;
+    uint64_t boot_mono_ns;
+    uint64_t shm_mapped_bytes;
+    int64_t cgroup_mem_max_bytes;
+    int64_t configured_mem_cap_bytes;
+    int64_t cgroup_cpu_quota_us;
+    int64_t cgroup_cpu_period_us;
+    uint32_t configured_carrier_threads;
+    uint32_t thp_enabled;
+    uint64_t rlimit_nofile_soft;
+    uint64_t required_min_fds;
+    uint8_t reserved_pad[512 - 112];
+} keel_boot_contract_header_v1_t;
+_Static_assert(sizeof(keel_boot_contract_header_v1_t) == 512, "BootContractHeaderV1 must be 512B");
+
+/* R-Spin (KOV-1315-ext): 128-byte dual-cache-line isolated CarrierHeartbeatSlot.
+ * Updated by owning Carrier via single-writer plain load+add + relaxed store (never lock xaddq). */
+typedef struct keel_carrier_heartbeat_128b {
+    _Alignas(128) _Atomic uint64_t running_since_mono_ns;
+    _Atomic uint64_t tasks_polled_total;
+    _Atomic uint64_t io_poll_zero_timeout_total;
+    _Atomic uint64_t io_poll_empty_wake_total;
+    _Atomic uint32_t last_site_id;
+    _Atomic uint32_t in_systemstack;
+    _Atomic uint32_t async_sites[4];
+    _Atomic uint32_t active_state;
+    uint32_t carrier_id;
+    uint8_t pad_to_128[128 - 64];
+} keel_carrier_heartbeat_128b_t;
+_Static_assert(sizeof(keel_carrier_heartbeat_128b_t) == 128, "CarrierHeartbeatSlot must be 128B");
+
+typedef struct keel_obs_shm_event64 {
+    uint64_t seq;
+    uint64_t mono_ns;
+    uint64_t task_id_gen;
+    uint64_t span_id;
+    uint32_t kind;
+    uint32_t site_id;
+    uint64_t arg0;
+    uint64_t arg1;
+    uint64_t arg2;
+} keel_obs_shm_event64_t;
+_Static_assert(sizeof(keel_obs_shm_event64_t) == 64, "OOB SHM event must be 64B");
+
+/* ClockCap/RngCap & @invariant enriched FatalPacketV1 */
+typedef struct keel_obs_shm_fatal_v1 {
+    uint32_t valid;
+    uint32_t trap_kind;
+    uint32_t site_id;
+    uint32_t restart_gen;
+    uint64_t mono_ns;
+    uint64_t task_id_gen;
+    uint64_t lhs_val;
+    uint64_t rhs_val;
+    uint32_t build_id_fold32;
+    uint32_t active_site_id;
+    uint64_t chaos_seed;
+    uint64_t transcript_hash;
+} keel_obs_shm_fatal_v1_t;
+
+/* R-Holder SHM directed wait/ownership edge for external PROT_READ deadlock cycle autopsy */
+typedef struct keel_obs_shm_lock_edge {
+    uint32_t valid;
+    uint32_t resource_id;
+    uint32_t hold_site_id;
+    uint32_t wait_site_id;
+    uint64_t owner_task_id_gen;
+    uint64_t waiter_task_id_gen;
+} keel_obs_shm_lock_edge_t;
+
+typedef struct keel_obs_shm_header {
+    keel_boot_contract_header_v1_t boot;
+    uint64_t magic;
+    uint32_t version;
+    uint32_t restart_gen;
+    uint32_t recovery_class;
+    uint32_t capacity_slots;
+    _Atomic uint64_t seqlock; /* odd = write in progress, even = committed */
+    _Atomic uint64_t write_cursor;
+    _Atomic uint64_t dropped_events;
+    /* R-Frag background allocator reconciliation */
+    _Atomic uint64_t allocator_active_bytes;
+    _Atomic uint64_t allocator_resident_bytes;
+    _Atomic uint64_t allocator_fragmentation_bytes;
+    /* S-SubBucket 16-slot off-heap accounting (128B) + unattributed gap */
+    uint64_t foreign_sub_buckets[KEEL_OBS_SUB_BUCKETS];
+    _Atomic uint64_t unattributed_offheap_gap_bytes;
+    /* Linux host pressure window */
+    uint32_t host_pressure_valid;
+    uint32_t psi_cpu_some_bps;
+    uint64_t ru_nivcsw_delta;
+    uint32_t carrier_count;
+    uint32_t lock_edge_count;
+    keel_obs_shm_fatal_v1_t fatal_packet;
+    keel_obs_shm_lock_edge_t lock_edges[KEEL_OBS_MAX_LOCK_EDGES];
+    _Alignas(128) keel_carrier_heartbeat_128b_t carriers[KEEL_OBS_MAX_CARRIERS];
+    keel_obs_shm_event64_t ring[KEEL_OBS_SHM_EVENT_SLOTS];
+} keel_obs_shm_header_t;
+
+int keel_obs_resolve_xdg_runtime_dir(char *out_dir, size_t cap);
+void keel_err_breadcrumbs_record_cold(keel_err_breadcrumbs_16b_t *ring, uint32_t *cursor, uint32_t site_id);
+void keel_obs_record_global_invariant_fatal(uint32_t active_site_id, uint32_t build_id_fold32,
+                                            uint64_t chaos_seed, uint64_t transcript_hash,
+                                            uint64_t lhs_val, uint64_t rhs_val);
+
+#if defined(__linux__)
+typedef struct keel_obs_shm_oob_handle {
+    keel_obs_shm_header_t* hdr;
+    size_t mapped_bytes;
+    int fd;
+    uint32_t recovery_class;
+    uint32_t is_shared_file;
+} keel_obs_shm_oob_handle_t;
+
+void keel_obs_populate_boot_contract_v1(keel_boot_contract_header_v1_t *boot,
+                                        uint8_t opt_level,
+                                        uint8_t recovery_class,
+                                        int is_shared_file,
+                                        size_t shm_mapped_bytes,
+                                        int64_t configured_mem_cap_bytes,
+                                        uint32_t configured_carriers,
+                                        uint64_t required_min_fds,
+                                        uint32_t build_id_fold32,
+                                        uint64_t site_table_hash,
+                                        int64_t override_cgroup_mem_max);
+int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
+                          const char* file_path, size_t requested_bytes,
+                          uint32_t restart_gen, int force_fallocate_fail);
+void keel_obs_shm_oob_publish_event(keel_obs_shm_oob_handle_t* h, const keel_obs_shm_event64_t* ev);
+void keel_obs_shm_oob_record_fatal_trap(keel_obs_shm_oob_handle_t* h, uint32_t trap_kind,
+                                        uint32_t site_id, uint64_t mono_ns,
+                                        uint64_t task_id_gen, uint64_t lhs_val, uint64_t rhs_val);
+void keel_obs_shm_oob_record_invariant_fatal(keel_obs_shm_oob_handle_t* h,
+                                             uint32_t active_site_id,
+                                             uint32_t build_id_fold32,
+                                             uint64_t chaos_seed,
+                                             uint64_t transcript_hash,
+                                             uint64_t lhs_val,
+                                             uint64_t rhs_val);
+void keel_obs_shm_oob_sample_allocator_frag(keel_obs_shm_oob_handle_t* h,
+                                            const uint64_t* thread_active_ledgers,
+                                            const uint64_t* thread_resident_ledgers,
+                                            size_t thread_count);
+int keel_obs_shm_oob_read_ro(const char* file_path, keel_obs_shm_fatal_v1_t* out_fatal,
+                             uint64_t* out_committed_count, uint32_t* out_restart_gen);
+void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h);
+#endif
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,19 +1,115 @@
-//! KOV-1323 (S2-1): Explicit FFI external memory accounting (`ForeignMemLease` & `OwnerResourceLedger`).
-//! Honestly exposes `unattributed_offheap_gap = proc_rss - managed_bytes - external_registered_bytes`
-//! without global `malloc` hijacking.
+//! KOV-1323 & S-SubBucket (KOV-1323-ext): Explicit FFI external memory accounting
+//! (`ForeignMemLease` & `OwnerResourceLedger`) with compile-time fixed 16-slot `sub_bucket: u8`
+//! (128B/ledger, 0 dynamic allocation, < 1ns update) and `unattributed_offheap_gap_bytes`.
+//! Exposes RocksDB-class internal cache imbalance (e.g., Filter starving Data) and FFI ghost memory.
 
 package std.mem
+
+pub const FOREIGN_SUB_BUCKET_COUNT: u8 = 16
+pub const SUB_BUCKET_DATA: u8 = 0
+pub const SUB_BUCKET_INDEX: u8 = 1
+pub const SUB_BUCKET_FILTER: u8 = 2
+pub const SUB_BUCKET_META: u8 = 3
+pub const SUB_BUCKET_WAL: u8 = 4
+pub const SUB_BUCKET_NET_RX: u8 = 5
+pub const SUB_BUCKET_NET_TX: u8 = 6
+pub const SUB_BUCKET_TLS: u8 = 7
+pub const SUB_BUCKET_FFI_ARROW: u8 = 8
+pub const SUB_BUCKET_FFI_COMPRESS: u8 = 9
+pub const SUB_BUCKET_SCRATCH: u8 = 10
+
+// Fixed 128-byte (16 x 8B) inline sub-bucket array avoiding heap allocation.
+@repr(.c)
+pub struct SubBucketBytes16 {
+    pub b0: i64,
+    pub b1: i64,
+    pub b2: i64,
+    pub b3: i64,
+    pub b4: i64,
+    pub b5: i64,
+    pub b6: i64,
+    pub b7: i64,
+    pub b8: i64,
+    pub b9: i64,
+    pub b10: i64,
+    pub b11: i64,
+    pub b12: i64,
+    pub b13: i64,
+    pub b14: i64,
+    pub b15: i64,
+}
 
 pub struct OwnerResourceLedger {
     pub owner_ledger_id: u32,
     pub managed_bytes: i64,
     pub external_registered_bytes: i64,
+    pub sub_buckets: SubBucketBytes16,
 }
 
 pub struct ForeignMemLease {
     pub owner_ledger_id: u32,
     pub registered_bytes: i64,
     pub tag_id: u32,
+    pub sub_bucket: u8,
+}
+
+@no_alloc
+@no_suspend
+fn sub_bucket_empty16() -> SubBucketBytes16 {
+    return SubBucketBytes16 {
+        b0: 0, b1: 0, b2: 0, b3: 0,
+        b4: 0, b5: 0, b6: 0, b7: 0,
+        b8: 0, b9: 0, b10: 0, b11: 0,
+        b12: 0, b13: 0, b14: 0, b15: 0,
+    }
+}
+
+@no_alloc
+@no_suspend
+fn sub_bucket_get16(s: SubBucketBytes16, idx: u8) -> i64 {
+    let slot = idx & 15
+    if slot == 0 { return s.b0 }
+    if slot == 1 { return s.b1 }
+    if slot == 2 { return s.b2 }
+    if slot == 3 { return s.b3 }
+    if slot == 4 { return s.b4 }
+    if slot == 5 { return s.b5 }
+    if slot == 6 { return s.b6 }
+    if slot == 7 { return s.b7 }
+    if slot == 8 { return s.b8 }
+    if slot == 9 { return s.b9 }
+    if slot == 10 { return s.b10 }
+    if slot == 11 { return s.b11 }
+    if slot == 12 { return s.b12 }
+    if slot == 13 { return s.b13 }
+    if slot == 14 { return s.b14 }
+    return s.b15
+}
+
+@no_alloc
+@no_suspend
+fn sub_bucket_add16(mut s: SubBucketBytes16, idx: u8, delta: i64) -> SubBucketBytes16 {
+    let slot = idx & 15
+    let cur = sub_bucket_get16(s, slot)
+    let raw_next = cur + delta
+    let next = if raw_next > 0 { raw_next } else { 0 }
+    if slot == 0 { s.b0 = next }
+    else if slot == 1 { s.b1 = next }
+    else if slot == 2 { s.b2 = next }
+    else if slot == 3 { s.b3 = next }
+    else if slot == 4 { s.b4 = next }
+    else if slot == 5 { s.b5 = next }
+    else if slot == 6 { s.b6 = next }
+    else if slot == 7 { s.b7 = next }
+    else if slot == 8 { s.b8 = next }
+    else if slot == 9 { s.b9 = next }
+    else if slot == 10 { s.b10 = next }
+    else if slot == 11 { s.b11 = next }
+    else if slot == 12 { s.b12 = next }
+    else if slot == 13 { s.b13 = next }
+    else if slot == 14 { s.b14 = next }
+    else { s.b15 = next }
+    return s
 }
 
 impl OwnerResourceLedger {
@@ -24,18 +120,28 @@ impl OwnerResourceLedger {
             owner_ledger_id: owner_ledger_id,
             managed_bytes: 0,
             external_registered_bytes: 0,
+            sub_buckets: sub_bucket_empty16(),
         }
     }
 
     @no_alloc
     @no_suspend
-    pub fn register_foreign(mut self, bytes: i64, tag_id: u32) -> (OwnerResourceLedger, ForeignMemLease) {
+    pub fn register_foreign(self, bytes: i64, tag_id: u32) -> (OwnerResourceLedger, ForeignMemLease) {
+        return self.register_foreign_sub_bucket(bytes, tag_id, SUB_BUCKET_DATA)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn register_foreign_sub_bucket(mut self, bytes: i64, tag_id: u32, sub_bucket: u8) -> (OwnerResourceLedger, ForeignMemLease) {
         let sz = if bytes > 0 { bytes } else { 0 }
+        let slot = sub_bucket & 15
         self.external_registered_bytes += sz
+        self.sub_buckets = sub_bucket_add16(self.sub_buckets, slot, sz)
         return (self, ForeignMemLease {
             owner_ledger_id: self.owner_ledger_id,
             registered_bytes: sz,
             tag_id: tag_id,
+            sub_bucket: slot,
         })
     }
 
@@ -45,14 +151,44 @@ impl OwnerResourceLedger {
         if lease.owner_ledger_id == self.owner_ledger_id && lease.registered_bytes > 0 {
             let next = self.external_registered_bytes - lease.registered_bytes
             self.external_registered_bytes = if next > 0 { next } else { 0 }
+            self.sub_buckets = sub_bucket_add16(self.sub_buckets, lease.sub_bucket, -lease.registered_bytes)
         }
         return self
     }
 
     @no_alloc
     @no_suspend
-    pub fn unattributed_offheap_gap(self, proc_rss_bytes: i64) -> i64 {
+    pub fn sub_bucket_bytes(self, sub_bucket: u8) -> i64 {
+        return sub_bucket_get16(self.sub_buckets, sub_bucket)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn dominant_sub_bucket(self) -> (u8, i64) {
+        let mut best_slot: u8 = 0
+        let mut best_bytes: i64 = 0
+        let mut idx: u8 = 0
+        while idx < 16 {
+            let b = sub_bucket_get16(self.sub_buckets, idx)
+            if b > best_bytes {
+                best_bytes = b
+                best_slot = idx
+            }
+            idx += 1
+        }
+        return (best_slot, best_bytes)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn unattributed_offheap_gap_bytes(self, proc_rss_bytes: i64) -> i64 {
         let gap = proc_rss_bytes - self.managed_bytes - self.external_registered_bytes
         return if gap > 0 { gap } else { 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn unattributed_offheap_gap(self, proc_rss_bytes: i64) -> i64 {
+        return self.unattributed_offheap_gap_bytes(proc_rss_bytes)
     }
 }

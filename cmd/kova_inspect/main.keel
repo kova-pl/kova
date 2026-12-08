@@ -1,0 +1,122 @@
+//! S-Digest & Wave A.5 (KOV-1314-ext / KOV-1326-ext): `cmd/kova_inspect` read-only external
+//! postmortem inspector emitting canonical `IncidentDigestV1` JSON with explicit
+//! `completeness_contract` to block AI triage Agents from hallucinating root causes on torn/partial SHM.
+
+package cmd.kova_inspect
+
+import std.fmt.{fmt_i64}
+
+pub const VERDICT_UNKNOWN_INCOMPLETE: String = "unknown"
+pub const VERDICT_DEADLOCK_CYCLE: String = "deadlock_cycle_detected"
+pub const VERDICT_SELF_REENTRANT_DEADLOCK: String = "self_reentrant_deadlock"
+pub const VERDICT_SUB_5MS_EMPTY_SPIN_LIVELOCK: String = "sub_5ms_empty_spin_livelock"
+pub const VERDICT_REACTOR_STALL_OVER_5MS: String = "reactor_stall_over_5ms"
+pub const VERDICT_HOST_CPU_THROTTLED: String = "host_cpu_throttled"
+pub const VERDICT_INVARIANT_FATAL_PACKET: String = "invariant_fatal_violation"
+pub const VERDICT_HEALTHY_SNAPSHOT: String = "healthy_running_snapshot"
+
+pub struct CompletenessContractV1 {
+    pub seqlock_consistent: bool,
+    pub magic_verified: bool,
+    pub ring_overflow_gap_events: i64,
+    pub causal_window_intact: bool,
+    pub has_boot_contract_header: bool,
+    pub has_carrier_heartbeats: bool,
+    pub has_lock_owner_table: bool,
+    pub has_host_pressure_window: bool,
+    pub attribution_permitted: bool,
+}
+
+pub struct IncidentDigestV1 {
+    pub schema: String,
+    pub pid: i64,
+    pub restart_gen: i64,
+    pub opt_level: i64,
+    pub boot_flags: i64,
+    pub completeness: CompletenessContractV1,
+    pub verdict: String,
+    pub primary_site_id: i64,
+    pub deadlock_cycle_len: i64,
+    pub empty_spin_polls: i64,
+    pub allocator_frag_bytes: i64,
+    pub unattributed_offheap_gap_bytes: i64,
+}
+
+@no_alloc
+@no_suspend
+pub fn evaluate_completeness_contract(
+    seqlock_consistent: bool,
+    magic_verified: bool,
+    ring_gap_events: i64,
+    has_boot_hdr: bool,
+    has_heartbeats: bool,
+    has_lock_owners: bool,
+    has_host_pressure: bool,
+    decisive_channel_intact: bool,
+) -> CompletenessContractV1 {
+    let causal_intact = seqlock_consistent && magic_verified && decisive_channel_intact
+    let permitted = causal_intact && has_boot_hdr && (has_heartbeats || has_lock_owners)
+    return CompletenessContractV1 {
+        seqlock_consistent: seqlock_consistent,
+        magic_verified: magic_verified,
+        ring_overflow_gap_events: ring_gap_events,
+        causal_window_intact: causal_intact,
+        has_boot_contract_header: has_boot_hdr,
+        has_carrier_heartbeats: has_heartbeats,
+        has_lock_owner_table: has_lock_owners,
+        has_host_pressure_window: has_host_pressure,
+        attribution_permitted: permitted,
+    }
+}
+
+pub fn decide_incident_verdict(
+    comp: CompletenessContractV1,
+    fatal_invariant_valid: bool,
+    self_reentrant_detected: bool,
+    deadlock_cycle_len: i64,
+    empty_spin_polls: i64,
+    tasks_polled: i64,
+    stalled_over_5ms: bool,
+    host_throttled: bool,
+) -> String {
+    // Hard anti-hallucination gate: incomplete or torn SHM MUST return `unknown`.
+    if !comp.attribution_permitted {
+        return VERDICT_UNKNOWN_INCOMPLETE
+    }
+    if fatal_invariant_valid {
+        return VERDICT_INVARIANT_FATAL_PACKET
+    }
+    if self_reentrant_detected {
+        return VERDICT_SELF_REENTRANT_DEADLOCK
+    }
+    if deadlock_cycle_len >= 2 {
+        return VERDICT_DEADLOCK_CYCLE
+    }
+    if empty_spin_polls >= 64 && (tasks_polled == 0 || empty_spin_polls >= tasks_polled * 16) {
+        return VERDICT_SUB_5MS_EMPTY_SPIN_LIVELOCK
+    }
+    if stalled_over_5ms {
+        return if host_throttled { VERDICT_HOST_CPU_THROTTLED } else { VERDICT_REACTOR_STALL_OVER_5MS }
+    }
+    return VERDICT_HEALTHY_SNAPSHOT
+}
+
+pub fn format_incident_digest_v1_json(d: IncidentDigestV1) -> String {
+    let b_seq = if d.completeness.seqlock_consistent { "true" } else { "false" }
+    let b_intact = if d.completeness.causal_window_intact { "true" } else { "false" }
+    let b_perm = if d.completeness.attribution_permitted { "true" } else { "false" }
+    return "{\"schema\":\"kova.incident_digest.v1\",\"pid\":" + fmt_i64(d.pid) +
+        ",\"restart_gen\":" + fmt_i64(d.restart_gen) +
+        ",\"opt_level\":" + fmt_i64(d.opt_level) +
+        ",\"boot_flags\":" + fmt_i64(d.boot_flags) +
+        ",\"completeness_contract\":{\"seqlock_consistent\":" + b_seq +
+        ",\"ring_overflow_gap_events\":" + fmt_i64(d.completeness.ring_overflow_gap_events) +
+        ",\"causal_window_intact\":" + b_intact +
+        ",\"attribution_permitted\":" + b_perm + "}" +
+        ",\"verdict\":\"" + d.verdict +
+        "\",\"primary_site_id\":" + fmt_i64(d.primary_site_id) +
+        ",\"deadlock_cycle_len\":" + fmt_i64(d.deadlock_cycle_len) +
+        ",\"empty_spin_polls\":" + fmt_i64(d.empty_spin_polls) +
+        ",\"allocator_frag_bytes\":" + fmt_i64(d.allocator_frag_bytes) +
+        ",\"unattributed_offheap_gap_bytes\":" + fmt_i64(d.unattributed_offheap_gap_bytes) + "}"
+}

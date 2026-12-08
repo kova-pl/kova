@@ -1862,3 +1862,48 @@ extern int32_t keel_wait_core_wake(void* slot, uint64_t resource_gen, uint64_t w
 extern int32_t keel_wait_core_cancel(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id);
 extern int32_t keel_wait_core_retire_late_io(void* slot, uint64_t op_id);
 extern int32_t keel_wait_cleanup_reserve_acquire(void* ledger, bool is_cleanup);
+
+
+/* R-Holder (KOV-1318-ext): Same-64B-cache-line `owner_task_id_gen` with slow-path-only self-reentrancy check. */
+_Static_assert(offsetof(keel_mutex_holder64_t, state) == 0, "state must be at byte 0");
+_Static_assert(offsetof(keel_mutex_holder64_t, owner_task_id_gen) == 8, "owner_task_id_gen must share first 64B cache line");
+
+void keel_mutex_holder64_init(keel_mutex_holder64_t* m, uint32_t resource_id, uint64_t resource_gen) {
+    if (!m) return;
+    memset(m, 0, sizeof(*m));
+    m->resource_id = resource_id;
+    m->resource_gen = resource_gen;
+}
+
+__attribute__((cold, noinline))
+static int32_t keel_mutex_holder64_contended_slow(keel_mutex_holder64_t* m,
+                                                  uint64_t self_task_id_gen,
+                                                  uint32_t site_id) {
+    (void)site_id;
+    uint64_t owner = atomic_load_explicit(&m->owner_task_id_gen, memory_order_acquire);
+    if (owner != 0u && owner == self_task_id_gen) {
+        return KEEL_HOLDER_LOCK_SELF_REENTRANT;
+    }
+    atomic_fetch_add_explicit(&m->waiter_count, 1u, memory_order_relaxed);
+    atomic_store_explicit(&m->last_waiter_task_id_gen, self_task_id_gen, memory_order_release);
+    return KEEL_HOLDER_LOCK_CONTENDED;
+}
+
+int32_t keel_mutex_holder64_try_or_contend(keel_mutex_holder64_t* m,
+                                           uint64_t self_task_id_gen,
+                                           uint32_t site_id) {
+    uint32_t expected = 0u;
+    /* Uncontended fast path: CAS(0 -> 1) executes FIRST without reading/branching on owner_task_id_gen. */
+    if (__builtin_expect(atomic_compare_exchange_strong_explicit(
+            &m->state, &expected, 1u, memory_order_acquire, memory_order_relaxed), 1)) {
+        atomic_store_explicit(&m->owner_task_id_gen, self_task_id_gen, memory_order_relaxed);
+        m->hold_site_id = site_id;
+        return KEEL_HOLDER_LOCK_OK;
+    }
+    return keel_mutex_holder64_contended_slow(m, self_task_id_gen, site_id);
+}
+
+void keel_mutex_holder64_unlock(keel_mutex_holder64_t* m) {
+    atomic_store_explicit(&m->owner_task_id_gen, 0u, memory_order_relaxed);
+    atomic_store_explicit(&m->state, 0u, memory_order_release);
+}
