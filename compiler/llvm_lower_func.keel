@@ -14,9 +14,29 @@ fn lil_legacy_trap_parameter(f: LilFunction, index: i64) -> bool {
     return index < 3 && str_starts_with(f.symbol, "keel_fn_$evidence.legacy.decide.")
 }
 
+fn lil_dps_sret_attr(m: LilLowerer, ty: String, names: bool) -> Result[String, String] {
+    let llvm_ty = try lil_type(m, ty)
+    let align = i64_text(lil_alignment(m, ty))
+    let suffix = if names { " %__dps.out" } else { "" }
+    return Ok("ptr noalias nocapture writeonly sret(" + llvm_ty + ") align " + align + suffix)
+}
+
+fn lil_dps_sret_candidate(m: LilLowerer, f: LilFunction, uses: i64) -> Result[bool, String] {
+    if uses <= 0 || f.foreign || f.imported || f.export_name != "" || f.host_entry != "" ||
+       f.compact_result || contains(f.attrs, "keel.may_suspend") { return Ok(false) }
+    if !str_starts_with(f.ty, "struct:") && !str_starts_with(f.ty, "array:") &&
+       !str_starts_with(f.ty, "enum:") && !str_starts_with(f.ty, "opt:") &&
+       !str_starts_with(f.ty, "res:") { return Ok(false) }
+    let layout = try lil_layout(m, f.ty, 0)
+    return Ok(layout.size > 16)
+}
+
 fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, String] {
     let arguments = Vec[String].new()
     defer arguments.destroy()
+    if f.dps_sret {
+        arguments.push(try lil_dps_sret_attr(m, f.ty, names))
+    }
     let mut at = lil_arg(m, f.header, 2)
     while at >= 0 && at < lil_next(m, f.header) {
         if lil_text(m, at) == "[" || lil_text(m, at) == "]" { at += 1; continue }
@@ -247,6 +267,9 @@ fn lil_register_compact_results(m: LilLowerer) -> Result[void, String] {
         if try lil_compact_result_candidate(m, symbol, pair.value) {
             symbol.compact_result = true
             m.symbols.insert(pair.key, symbol)
+        } else if try lil_dps_sret_candidate(m, symbol, pair.value) {
+            symbol.dps_sret = true
+            m.symbols.insert(pair.key, symbol)
         }
     }
     return Ok(void)
@@ -276,7 +299,8 @@ fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, co
     if f.foreign { return lil_foreign_declare(m, f, name) }
     let outside_shard = if let Some(shard) = m.shard { shard.definitions.get(name).is_none() } else { false }
     if f.imported || outside_shard {
-        return lil_declare(m, f.symbol, try lil_type(m, f.ty), try lil_signature(m, f, false), f.attrs)
+        let decl_ret = if f.dps_sret { "void" } else { try lil_type(m, f.ty) }
+        return lil_declare(m, f.symbol, decl_ret, try lil_signature(m, f, false), f.attrs)
     }
     let state = Vec[i64].new()
     let locals = Vec[LilBinding].new()
@@ -305,11 +329,13 @@ fn lil_emit_function(mut m: LilLowerer, f: LilFunction, file: i64, line: i64, co
     state.push(file)
     let b = LilBody { module: m, out: out, allocas: allocas, locals: locals, loops: loops,
                       cleanups: cleanups, state: state, ty: f.ty, scope: scope, function_start: lil_next(m, f.header), function_end: f.stop,
-                      compact_result: f.compact_result, array_slots: if reusable { Some(arrays) } else { None },
+                      compact_result: f.compact_result,
+                      dps_out_ptr: if f.dps_sret { "%__dps.out" } else { "" },
+                      array_slots: if reusable { Some(arrays) } else { None },
                       text_scratch: if reusable { Some(scratch) } else { None } }
     let attach = if scope < 0 { "" } else { " !dbg !" + i64_text(scope) }
     let signature = try lil_signature(m, f, true)
-    let ret = if f.compact_result { try lil_compact_signature(m, f.ty) } else { try lil_type(m, f.ty) }
+    let ret = if f.dps_sret { "void" } else if f.compact_result { try lil_compact_signature(m, f.ty) } else { try lil_type(m, f.ty) }
     let mut p = lil_arg(m, f.header, 2)
     let mut n = 0
     while p >= 0 && p < lil_next(m, f.header) {

@@ -627,6 +627,61 @@ fn parsed_result_type(st: CompilerState, pos: i64, ok: i64, err: i64) -> i64 {
 
 // Each named @value declaration checks its own members. Layout validation
 // walks the same by-value edges and rejects any cycles between declarations.
+fn estimate_static_type_bytes(st: CompilerState, ty: i64, depth: i64) -> i64 {
+    if ty < 0 || depth > 8 { return 0 }
+    if ty == TY_VOID { return 0 }
+    if ty == TY_BOOL || ty == 6 || ty == 9 { return 1 }
+    if ty == 7 || ty == 10 { return 2 }
+    if ty == 8 || ty == 11 || ty == 15 || ty == 16 { return 4 }
+    if ty == 17 || ty == 18 { return 16 }
+    if ty == TY_STRING { return 24 }
+    if ty < first_aggregate_type() { return 8 }
+    let kind = aggregate_kind(st, ty)
+    if kind == AGG_REF || kind == AGG_RAW_POINTER { return 8 }
+    if kind == AGG_SLICE || kind == AGG_CLOSURE || kind == 7 { return 16 }
+    if kind == AGG_ARRAY {
+        let elem = estimate_static_type_bytes(st, type_component(st, ty, 0), depth + 1)
+        return elem * type_component(st, ty, 1)
+    }
+    if kind == AGG_OPTION {
+        return 8 + estimate_static_type_bytes(st, type_component(st, ty, 0), depth + 1)
+    }
+    if kind == AGG_RESULT {
+        let ok_sz = estimate_static_type_bytes(st, type_component(st, ty, 0), depth + 1)
+        let err_sz = estimate_static_type_bytes(st, type_component(st, ty, 1), depth + 1)
+        return 8 + (if ok_sz > err_sz { ok_sz } else { err_sz })
+    }
+    if kind == AGG_STRUCT || kind == AGG_C_STRUCT || kind == AGG_TUPLE {
+        let members = member_types(st, ty)
+        let mut sum: i64 = 0
+        let mut i: i64 = 0
+        while i < ivec_len(members) {
+            let fsz = estimate_static_type_bytes(st, ivec_get(members, i), depth + 1)
+            sum += fsz
+            i += 1
+        }
+        return sum
+    }
+    if kind == AGG_ENUM {
+        let variants = member_types(st, ty)
+        let mut max_v: i64 = 0
+        let mut i: i64 = 0
+        while i < ivec_len(variants) {
+            let payloads = ivec_get(variants, i)
+            let mut vsz: i64 = 0
+            let mut j: i64 = 0
+            while j < ivec_len(payloads) {
+                vsz += estimate_static_type_bytes(st, ivec_get(payloads, j), depth + 1)
+                j += 1
+            }
+            if vsz > max_v { max_v = vsz }
+            i += 1
+        }
+        return 8 + max_v
+    }
+    return 8
+}
+
 fn any_bit_pattern_safe_field(st: CompilerState, ty: i64) -> bool {
     if ty == TY_BOOL || ty == TY_STRING { return false }
     if is_numeric_type(ty) { return true }

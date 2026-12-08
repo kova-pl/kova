@@ -1388,7 +1388,7 @@ fn parse_storage_intrinsic(st: CompilerState, pos: i64, name: String, op: String
         }
         let _addr: i64 = ivec_push(params, 0)
         let _index: i64 = ivec_push(params, 0)
-        if str_eq(op, "PTR_STORE") {
+        if str_eq(op, "PTR_STORE") || str_eq(op, "PTR_STORE_VERIFIED") {
             let _item: i64 = ivec_push(params, ty)
             result = 3
         } else {
@@ -4344,16 +4344,28 @@ fn parse_if_pattern_branches(st: CompilerState, cond: String, mode: i64, binding
         if exhaustive {
             report_error_at(st, else_pos, "E0847", "unreachable else after irrefutable if let pattern")
         }
+        let outer_expected: i64 = read_state_cell(st.expected_expr_ty)
+        let then_ty: i64 = ivec_get(ivec_get(arms, 2), 0)
+        let then_has_tail: bool = !str_eq(svec_get(ivec_get(arms, 0), 0), "")
+        let else_expected: i64 = if outer_expected >= 0 {
+            outer_expected
+        } else if (mode == 1 || (mode == 2 && then_has_tail)) && is_numeric_type(then_ty) {
+            then_ty
+        } else {
+            outer_expected
+        }
         if at_kw(st, "if") && mode != 1 {
             let old_mode: i64 = read_state_cell(st.inline_mode)
             write_state_cell(st.inline_mode, 1)
+            write_state_cell(st.expected_expr_ty, else_expected)
             let previous: i64 = begin_capture(st)
             let tail: String = parse_if(st, mode)
             let body: String = end_capture(st, previous)
+            write_state_cell(st.expected_expr_ty, outer_expected)
             write_state_cell(st.inline_mode, old_mode)
             add_operand(arms, tail, body, get_last_ty(st))
         } else if peek_kind(st) == 123 || at_kw(st, "if") {
-            parse_branch(st, arms)
+            parse_typed_branch(st, arms, else_expected, 1)
         } else {
             report_error_at(st, cur_pos(st), "E0101", "expected a block or if after else")
             set_last_ty(st, -1)
@@ -4681,6 +4693,9 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         write_state_cell(st.expected_expr_ty, ret_ty)
         write_state_cell(st.fn_specialization_depth, ivec_get(declaration, 4))
         let saved_policy: i64 = read_state_cell(st.policy_scope)
+        let saved_copy_budget: i64 = read_state_cell(st.max_copy_budget)
+        let max_copy_ann: i64 = function_annotation(st, id, "max_copy_bytes")
+        write_state_cell(st.max_copy_budget, if max_copy_ann != 0 { annotation_first_int(st, max_copy_ann) } else { -1 })
         let subject: i64 = function_subject(st, ivec_get(st.fn_positions, id))
         write_state_cell(st.policy_scope, annotation_scope(st, subject, ivec_get(declaration, 6)))
         let mutable_receiver: bool = implementation != 0 && mutable_dyn_method(declaration_signature)
@@ -4727,6 +4742,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         let tail: String = parse_block(st, ret_ty != 3)
         write_state_cell(st.cleanup_addressing, old_cleanup_addressing)
         write_state_cell(st.suspend_scope, old_suspend_scope)
+        write_state_cell(st.max_copy_budget, saved_copy_budget)
         write_state_cell(st.policy_scope, saved_policy)
         flow_exit_bindings(st, 0, cur_pos(st) - 1)
         move_flow_finish(st)
@@ -5645,6 +5661,15 @@ fn parse_island_transfer(st: CompilerState, pos: i64, destination: i64, receiver
 }
 
 
+fn is_pure_projection_kir(expr: String) -> bool {
+    return str_starts_with(expr, "(var ") ||
+        str_starts_with(expr, "(scalar ") ||
+        str_starts_with(expr, "(int ") ||
+        str_starts_with(expr, "(bool ") ||
+        str_starts_with(expr, "(str ") ||
+        (str_starts_with(expr, "(field ") && !str_contains(expr, "(call "))
+}
+
 fn parse_bind_projection(st: CompilerState, pos: i64, type_args: i64) -> String {
     if type_args == 0 || ivec_len(type_args) != 1 {
         let _discard = collect_arguments(st, "bind", 0, 0, operand_list(), false)
@@ -5723,7 +5748,12 @@ fn parse_bind_projection(st: CompilerState, pos: i64, type_args: i64) -> String 
         } else {
             let _seen = ivec_push(seen, index)
             let coerced = coerce_value(st, value_pos, field_ty, value, "projected field `" + field + "`")
-            svec_set(ordered_vals, index, temporary_value(st, field_ty, coerced))
+            let projected_val = if is_pure_projection_kir(coerced) {
+                coerced
+            } else {
+                temporary_value(st, field_ty, coerced)
+            }
+            svec_set(ordered_vals, index, projected_val)
         }
         if !consume_kind(st, 44) {
             break

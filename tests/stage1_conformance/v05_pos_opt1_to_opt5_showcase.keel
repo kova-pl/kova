@@ -1,0 +1,95 @@
+package conformance.v05_pos_opt1_to_opt5_showcase
+
+import std.bytes.verified_frame.{StringView16, ValidatedFrame}
+import std.mem.{BudgetArenaMgr, SharedBuffer, BufferBuilder, alloc_typed_fast, __alloc_state, __free_state}
+
+struct HeavyTensorMeta {
+    dim0: i64,
+    dim1: i64,
+    dim2: i64,
+    dim3: i64,
+    stride0: i64,
+    stride1: i64,
+}
+
+struct TensorSummaryView {
+    rank_elems: i64,
+    leading_stride: i64,
+}
+
+// > 16B aggregate return lowered via Opt 1 Destination-Passing Style (`dps_sret`).
+fn build_heavy_meta(n: i64) -> HeavyTensorMeta {
+    return HeavyTensorMeta {
+        dim0: n,
+        dim1: n * 2,
+        dim2: 4,
+        dim3: 8,
+        stride0: 64,
+        stride1: 16,
+    }
+}
+
+// Small `@pure` struct consumer automatically receives Opt 2 `inlinehint` for SROA scalarization.
+@pure
+fn score_summary(v: TensorSummaryView) -> i64 {
+    return v.rank_elems + v.leading_stride
+}
+
+// Opt 1 `@max_copy_bytes(64)` permits explicit `move` + zero-copy `bind[T]` projections of 48B structs.
+@max_copy_bytes(64)
+fn run_showcase() -> i64 {
+    let meta = build_heavy_meta(5)
+    let view = bind[TensorSummaryView](
+        rank_elems: meta.dim0 + meta.dim1,
+        leading_stride: meta.stride0,
+    )
+    let s1 = score_summary(view)
+    let moved_meta = move meta
+
+    // Opt 1 Unique Storage Reuse (`into_unique_block_or_clone` reuses slab in-place when ref_count == 1).
+    let mut builder = BufferBuilder[i64].create(901, 7, 4, 64) catch _ { return -1 }
+    let _ = builder.write_next(10)
+    let _ = builder.write_next(20)
+    let _ = builder.write_next(30)
+    let _ = builder.write_next(40)
+    let blk = (move builder).finish() catch _ { return -2 }
+    let shared: SharedBuffer[i64] = (move blk).freeze() catch _ { return -3 }
+    let reused_blk = (move shared).into_unique_block_or_clone(902) catch _ { return -4 }
+    let mutated_blk = (move reused_blk).map_in_place(|x: i64| -> i64 { return x + 1 }) catch _ { return -5 }
+    let shared2 = (move mutated_blk).freeze() catch _ { return -6 }
+    let elem0 = shared2.get(0) catch _ { 0 }
+    let _ = (move shared2).release()
+
+    // Opt 3 Verified Frame invariant load + StringView16 prefix fast-reject.
+    let raw_col = __alloc_state(128)
+    let aligned_col = (raw_col + 63) & (-64)
+    unsafe { ptr_store_verified[i64](aligned_col, 0, 77) }
+    let frame = ValidatedFrame.validate(903, 64, 64, 1) catch _ {
+        __free_state(raw_col)
+        return -7
+    }
+    let verified_val = frame.read_element_verified[i64](aligned_col, 0, 0) catch _ { 0 }
+    __free_state(raw_col)
+    let sv = StringView16.from_str("kova")
+    let sv_bonus: i64 = if sv.is_inline() { 3 } else { 0 }
+
+    // Opt 4 Monomorphized `@inline(always)` 4-instruction word-cursor bump allocation.
+    let arena = BudgetArenaMgr.create(7, 4096)
+    defer arena.destroy()
+    let slot_addr = alloc_typed_fast[HeavyTensorMeta, BudgetArenaMgr](arena)
+    let alloc_ok: i64 = if slot_addr != 0 { 1 } else { 0 }
+
+    // Opt 5 Contextual range-checked integer literals (if/else branch propagation + shift LHS).
+    let flag_byte: u8 = 122
+    let ascii_folded = if flag_byte >= 97 && flag_byte <= 122 { flag_byte - 32 } else { 0 }
+    let shift_idx: i64 = 4
+    let bit_mask: u64 = 1 << shift_idx
+
+    return s1 + moved_meta.dim2 + elem0 + verified_val + sv_bonus + alloc_ok +
+        builtin.to[i64](ascii_folded) + builtin.lossy_to[i64](bit_mask)
+}
+
+fn main() -> i64 {
+    print_i64(run_showcase())
+    return 0
+}

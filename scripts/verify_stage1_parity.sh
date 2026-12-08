@@ -1192,6 +1192,7 @@ verify_v05_breaking_syntax() {
     verify run "$fixtures/v05_pos_bind_readonly_projection.keel" 0
     verify run "$fixtures/v05_pos_composable_island_blocks_evacuate.keel" 0
     verify run "$fixtures/v05_pos_verified_layout_and_entity_store.keel" 0
+    verify run "$fixtures/v05_pos_opt1_to_opt5_showcase.keel" 0
     verify check "$fixtures/v05_neg_bind_let_mut_e0930.keel" 1 E0930
     verify check "$fixtures/v05_neg_bind_escape_e0707.keel" 1 E0707
     verify check "$fixtures/v05_neg_bind_unique_target_e0935.keel" 1 E0935
@@ -1201,6 +1202,7 @@ verify_v05_breaking_syntax() {
     verify check "$fixtures/v05_neg_any_bit_pattern_bool_e0946.keel" 1 E0946
     verify check "$fixtures/v05_neg_lossy_as_cast_e0973.keel" 1 E0973
     verify check "$fixtures/v05_neg_bind_mut_forbidden_e0995.keel" 1 E0995
+    verify check "$fixtures/v05_neg_max_copy_bytes_e0956.keel" 1 E0956
 }
 
 case "$gate" in

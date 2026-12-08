@@ -60,7 +60,88 @@ impl[T] EntityStore[T] {
         return Ok(id.index)
     }
 
-    pub fn destroy(self) -> void {
+    @effects_of(reader)
+    pub fn read[R](self, id: EntityId, reader: fn(T) -> R) -> Result[R, LeaseErr] {
+        let idx = try self.validate_id(id)
+        let slot = self.slots.index_get(idx)
+        if slot.active_borrows < 0 {
+            return Err(LeaseErr.ReentrancyLeaseConflict)
+        }
+        let Some(val) = slot.value else {
+            return Err(LeaseErr.StaleOrInvalidEntity)
+        }
+        return Ok(reader(val))
+    }
+
+    @effects_of(modifier)
+    pub fn modify[R](mut self, id: EntityId, modifier: fn(T) -> (T, R)) -> Result[R, LeaseErr] {
+        let idx = try self.validate_id(id)
+        let slot = self.slots.index_get(idx)
+        if slot.active_borrows != 0 {
+            return Err(LeaseErr.ReentrancyLeaseConflict)
+        }
+        let Some(val) = slot.value else {
+            return Err(LeaseErr.StaleOrInvalidEntity)
+        }
+        let (next_val, out) = modifier(val)
+        let _ok = self.slots.set(idx, EntitySlot[T] {
+            generation: slot.generation,
+            occupied: true,
+            active_borrows: 0,
+            value: Some(next_val),
+        })
+        return Ok(out)
+    }
+
+    @effects_of(modifier)
+    pub fn modify_pair[R](mut self, left_id: EntityId, right_id: EntityId, modifier: fn(T, T) -> (T, T, R)) -> Result[R, LeaseErr] {
+        let left_idx = try self.validate_id(left_id)
+        let right_idx = try self.validate_id(right_id)
+        if left_idx == right_idx {
+            return Err(LeaseErr.SameEntityPairForbidden)
+        }
+        let left_slot = self.slots.index_get(left_idx)
+        let right_slot = self.slots.index_get(right_idx)
+        if left_slot.active_borrows != 0 || right_slot.active_borrows != 0 {
+            return Err(LeaseErr.ReentrancyLeaseConflict)
+        }
+        let Some(left_val) = left_slot.value else { return Err(LeaseErr.StaleOrInvalidEntity) }
+        let Some(right_val) = right_slot.value else { return Err(LeaseErr.StaleOrInvalidEntity) }
+        let (next_left, next_right, out) = modifier(left_val, right_val)
+        let _ok_l = self.slots.set(left_idx, EntitySlot[T] {
+            generation: left_slot.generation,
+            occupied: true,
+            active_borrows: 0,
+            value: Some(next_left),
+        })
+        let _ok_r = self.slots.set(right_idx, EntitySlot[T] {
+            generation: right_slot.generation,
+            occupied: true,
+            active_borrows: 0,
+            value: Some(next_right),
+        })
+        return Ok(out)
+    }
+
+    pub fn remove(mut self, id: EntityId) -> Result[T, LeaseErr] {
+        let idx = try self.validate_id(id)
+        let slot = self.slots.index_get(idx)
+        if slot.active_borrows != 0 {
+            return Err(LeaseErr.ReentrancyLeaseConflict)
+        }
+        let Some(val) = slot.value else {
+            return Err(LeaseErr.StaleOrInvalidEntity)
+        }
+        let _ok = self.slots.set(idx, EntitySlot[T] {
+            generation: slot.generation + 1,
+            occupied: false,
+            active_borrows: 0,
+            value: None,
+        })
+        return Ok(val)
+    }
+
+    pub fn destroy(move self) -> void {
         self.slots.destroy()
     }
 }

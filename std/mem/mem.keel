@@ -653,7 +653,13 @@ pub fn custom_mem_used(state: i64) -> i64 {
 }
 
 
+// Opt 4 hot-state layout: words [0..1] store pre-aligned 64B bump cursor & limit end
+// so `@inline(always)` `alloc_fast_64` executes in 4 instructions with zero division/vtable calls.
 struct BudgetArenaState {
+    fast_cursor: i64,
+    fast_end: i64,
+    fast_raw: i64,
+    fast_base: i64,
     backing: QuotaArenaMgr,
     pool_id: u32,
     reserved_bytes: i64,
@@ -665,13 +671,35 @@ pub struct BudgetArenaMgr {
     state: OpaqueHandle[BudgetArenaState],
 }
 
+@cold
+@inline(never)
+fn budget_arena_alloc_slow(raw_state: i64, size: i64, align: i64) -> i64 {
+    let cur = unsafe { ptr_load[BudgetArenaState](raw_state, 0) }
+    let fast_used = cur.fast_cursor - cur.fast_base
+    if fast_used + size > cur.backing.limit_bytes() {
+        return 0
+    }
+    return cur.backing.alloc_bytes(size, align)
+}
+
 impl BudgetArenaMgr {
     pub fn create(pool_id: u32, limit_bytes: i64) -> BudgetArenaMgr {
         let backing = QuotaArenaMgr.create(limit_bytes)
+        let slab_cap = if limit_bytes > 0 && limit_bytes <= 16777216 { limit_bytes } else { 0 }
+        let fast_raw = if slab_cap > 0 { __alloc_state(slab_cap + 64) } else { 0 }
+        let fast_base = if fast_raw == 0 {
+            0
+        } else {
+            (fast_raw + 63) & (-64)
+        }
+        let fast_end = if fast_base == 0 { 0 } else { fast_base + slab_cap }
         let raw = __alloc_state(sizeof[BudgetArenaState]())
-        mem_state_store(raw, 0)
         unsafe {
             ptr_store[BudgetArenaState](raw, 0, BudgetArenaState {
+                fast_cursor: fast_base,
+                fast_end: fast_end,
+                fast_raw: fast_raw,
+                fast_base: fast_base,
                 backing: backing,
                 pool_id: pool_id,
                 reserved_bytes: 0,
@@ -681,6 +709,22 @@ impl BudgetArenaMgr {
         return BudgetArenaMgr { state: OpaqueHandle[BudgetArenaState].from_raw(raw) }
     }
 
+    @inline(always)
+    @no_suspend
+    pub fn alloc_fast_64(self, size: i64, align: i64) -> i64 {
+        let raw = self.state.raw()
+        let cursor = mem_state_load(raw)
+        let end_addr = mem_state_load(raw + 8)
+        let mask = align - 1
+        let aligned = (cursor + mask) & (-align)
+        let next = aligned + size
+        if cursor != 0 && next <= end_addr {
+            mem_state_store(raw, next)
+            return aligned
+        }
+        return budget_arena_alloc_slow(raw, size, align)
+    }
+
     pub fn try_reserve(self, bytes: i64) -> bool {
         if bytes < 0 { return false }
         let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
@@ -688,6 +732,10 @@ impl BudgetArenaMgr {
         if next > cur.backing.limit_bytes() { return false }
         unsafe {
             ptr_store[BudgetArenaState](self.state.raw(), 0, BudgetArenaState {
+                fast_cursor: cur.fast_cursor,
+                fast_end: cur.fast_end,
+                fast_raw: cur.fast_raw,
+                fast_base: cur.fast_base,
                 backing: cur.backing,
                 pool_id: cur.pool_id,
                 reserved_bytes: next,
@@ -699,35 +747,56 @@ impl BudgetArenaMgr {
 
     pub fn destroy(self) -> void {
         let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        if cur.fast_raw != 0 { __free_state(cur.fast_raw) }
         cur.backing.destroy()
         __free_state(self.state.raw())
     }
 }
 
 impl MemManager for BudgetArenaMgr {
+    @inline(always)
     pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
-        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
-        return cur.backing.alloc_bytes(size, align)
+        let req_size = if size > 0 { size } else { 1 }
+        let req_align = if align > 0 { align } else { 1 }
+        if req_align <= 64 && (req_align & (req_align - 1)) == 0 {
+            return self.alloc_fast_64(req_size, req_align)
+        }
+        return budget_arena_alloc_slow(self.state.raw(), req_size, req_align)
     }
 
     pub fn reset(self) -> void {
-        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        let raw = self.state.raw()
+        let cur = unsafe { ptr_load[BudgetArenaState](raw, 0) }
+        mem_state_store(raw, cur.fast_base)
         unsafe { cur.backing.reset() }
     }
 
     pub fn used_bytes(self) -> i64 {
-        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
-        return cur.backing.used_bytes()
+        let raw = self.state.raw()
+        let cur = unsafe { ptr_load[BudgetArenaState](raw, 0) }
+        return (cur.fast_cursor - cur.fast_base) + cur.backing.used_bytes()
     }
 }
 
+// Pre-aligned 64B word-cursor hot state:
+//   [0]: next_slot_addr
+//   [1]: end_slot_addr
+//   [2]: slot_stride
 struct GenPool64State {
-    pool_id: u32,
+    next_slot_addr: i64,
+    end_slot_addr: i64,
     slot_stride: i64,
     slot_count: i64,
-    used_slots: i64,
+    aligned_base: i64,
     base_addr: i64,
     generations_addr: i64,
+    pool_id: u32,
+}
+
+@cold
+@inline(never)
+fn gen_pool64_exhausted() -> i64 {
+    return 0
 }
 
 // 64B-aligned generational slot pool lifting PoolMgr's 16B cap.
@@ -739,23 +808,41 @@ pub struct GenPool64Mgr {
 impl GenPool64Mgr {
     pub fn create(pool_id: u32, slot_size: i64, slot_count: i64) -> GenPool64Mgr {
         let mut stride = if slot_size < 64 { 64 } else { slot_size }
-        let rem = stride % 64
+        let rem = stride & 63
         if rem != 0 { stride = stride + (64 - rem) }
         let total = stride * slot_count + 64
         let raw_buf = if slot_count > 0 { __alloc_state(total) } else { 0 }
+        let aligned_base = if raw_buf == 0 { 0 } else { (raw_buf + 63) & (-64) }
+        let end_slot_addr = if aligned_base == 0 { 0 } else { aligned_base + stride * slot_count }
         let gens = if slot_count > 0 { __alloc_state(slot_count * 8) } else { 0 }
         let raw_state = __alloc_state(sizeof[GenPool64State]())
         unsafe {
             ptr_store[GenPool64State](raw_state, 0, GenPool64State {
-                pool_id: pool_id,
+                next_slot_addr: aligned_base,
+                end_slot_addr: end_slot_addr,
                 slot_stride: stride,
                 slot_count: slot_count,
-                used_slots: 0,
+                aligned_base: aligned_base,
                 base_addr: raw_buf,
                 generations_addr: gens,
+                pool_id: pool_id,
             })
         }
         return GenPool64Mgr { state: OpaqueHandle[GenPool64State].from_raw(raw_state) }
+    }
+
+    @inline(always)
+    @no_suspend
+    pub fn alloc_slot_fast(self, size: i64, align: i64) -> i64 {
+        let raw = self.state.raw()
+        let cursor = mem_state_load(raw)
+        let end_addr = mem_state_load(raw + 8)
+        let stride = mem_state_load(raw + 16)
+        if align <= 64 && size <= stride && cursor < end_addr {
+            mem_state_store(raw, cursor + stride)
+            return cursor
+        }
+        return gen_pool64_exhausted()
     }
 
     pub fn destroy(self) -> void {
@@ -767,44 +854,27 @@ impl GenPool64Mgr {
 }
 
 impl MemManager for GenPool64Mgr {
+    @inline(always)
     pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
-        let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
-        if align > 64 || size > st.slot_stride || st.used_slots >= st.slot_count {
-            return 0
-        }
-        let aligned_base = if st.base_addr % 64 == 0 { st.base_addr } else { st.base_addr + (64 - (st.base_addr % 64)) }
-        let addr = aligned_base + st.used_slots * st.slot_stride
-        unsafe {
-            ptr_store[GenPool64State](self.state.raw(), 0, GenPool64State {
-                pool_id: st.pool_id,
-                slot_stride: st.slot_stride,
-                slot_count: st.slot_count,
-                used_slots: st.used_slots + 1,
-                base_addr: st.base_addr,
-                generations_addr: st.generations_addr,
-            })
-        }
-        return addr
+        return self.alloc_slot_fast(if size > 0 { size } else { 1 }, if align > 0 { align } else { 1 })
     }
 
     pub fn reset(self) -> void {
-        let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
-        unsafe {
-            ptr_store[GenPool64State](self.state.raw(), 0, GenPool64State {
-                pool_id: st.pool_id,
-                slot_stride: st.slot_stride,
-                slot_count: st.slot_count,
-                used_slots: 0,
-                base_addr: st.base_addr,
-                generations_addr: st.generations_addr,
-            })
-        }
+        let raw = self.state.raw()
+        let st = unsafe { ptr_load[GenPool64State](raw, 0) }
+        mem_state_store(raw, st.aligned_base)
     }
 
     pub fn used_bytes(self) -> i64 {
         let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
-        return st.used_slots * st.slot_stride
+        return st.next_slot_addr - st.aligned_base
     }
+}
+
+// Monomorphized static fast-path bypassing `CustomMemState` `dyn MemManager` vtable dispatch.
+@inline(always)
+pub fn alloc_typed_fast[T, Mgr: MemManager](mgr: Mgr) -> i64 {
+    return mgr.alloc_bytes(sizeof[T](), alignof[T]())
 }
 
 // Contiguous hardware-aligned shared block slab helpers for `std/mem/blocks.keel`.
@@ -864,12 +934,20 @@ pub fn __block_slab_release(ctrl: i64) -> bool {
     return true
 }
 
+@inline(always)
 pub fn __block_slab_store[T](ctrl: i64, index: i64, value: T) -> void {
     let data = mem_state_load(ctrl + 8)
-    unsafe { ptr_store[T](data, index, value) }
+    unsafe { ptr_store_verified[T](data, index, value) }
 }
 
+@inline(always)
 pub fn __block_slab_load[T](ctrl: i64, index: i64) -> T {
     let data = mem_state_load(ctrl + 8)
-    return unsafe { ptr_load[T](data, index) }
+    return unsafe { ptr_load_verified[T](data, index) }
+}
+
+@inline(always)
+pub fn __block_slab_load_immutable[T](ctrl: i64, index: i64) -> T {
+    let data = mem_state_load(ctrl + 8)
+    return unsafe { ptr_load_verified_invariant[T](data, index) }
 }

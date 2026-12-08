@@ -126,6 +126,25 @@ impl[T] Block[T] {
         return Ok(())
     }
 
+    pub fn raw_data_addr(self) -> i64 {
+        return __block_slab_data_addr(self.ctrl_addr)
+    }
+
+    @effects_of(transform)
+    pub fn map_in_place(mut self, transform: fn(T) -> T) -> Result[Block[T], BlockErr] {
+        if self.active_leases != 0 {
+            (move self).destroy()
+            return Err(BlockErr.LiveLeaseConflict)
+        }
+        let mut i: i64 = 0
+        while i < self.len {
+            let cur = __block_slab_load[T](self.ctrl_addr, i)
+            __block_slab_store[T](self.ctrl_addr, i, transform(cur))
+            i += 1
+        }
+        return Ok(move self)
+    }
+
     pub fn freeze(move self) -> Result[SharedBuffer[T], BlockErr] {
         let Block {
             alloc_id: alloc_id,
@@ -167,9 +186,10 @@ impl[T] SharedBuffer[T] {
         return __block_slab_ref_count(self.ctrl_addr)
     }
 
+    @inline(always)
     pub fn get(self, index: i64) -> Result[T, BlockErr] {
         if index < 0 || index >= self.slice_len { return Err(BlockErr.OutOfBounds) }
-        return Ok(__block_slab_load[T](self.ctrl_addr, self.slice_offset + index))
+        return Ok(__block_slab_load_immutable[T](self.ctrl_addr, self.slice_offset + index))
     }
 
     pub fn retain(self) -> SharedBuffer[T] {
@@ -213,6 +233,30 @@ impl[T] SharedBuffer[T] {
             active_leases: 0,
             ctrl_addr: self.ctrl_addr,
         })
+    }
+
+    pub fn into_unique_block_or_clone(move self, new_alloc_id: u64) -> Result[Block[T], BlockErr] {
+        // MVS Storage Reuse fast-path: reuse physical aligned slab with 0 allocations when unique
+        if __block_slab_ref_count(self.ctrl_addr) == 1 && self.slice_offset == 0 {
+            return Ok(Block[T] {
+                alloc_id: self.alloc_id,
+                owner_pool_id: self.owner_pool_id,
+                alignment: self.alignment,
+                len: self.slice_len,
+                active_leases: 0,
+                ctrl_addr: self.ctrl_addr,
+            })
+        }
+        // Shared COW fallback: allocate fresh aligned slab and copy only the visible slice
+        let mut builder = try BufferBuilder[T].create(new_alloc_id, self.owner_pool_id, self.slice_len, self.alignment)
+        let mut i: i64 = 0
+        while i < self.slice_len {
+            let item = __block_slab_load[T](self.ctrl_addr, self.slice_offset + i)
+            try builder.write_next(item)
+            i += 1
+        }
+        let _released = __block_slab_release(self.ctrl_addr)
+        return (move builder).finish()
     }
 
     pub fn release(move self) -> bool {

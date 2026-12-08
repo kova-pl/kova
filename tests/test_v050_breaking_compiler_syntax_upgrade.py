@@ -249,5 +249,102 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertTrue(bridge["z3_smt_discharged"])
 
 
+    def test_opt1_mvs_dps_last_use_elision_storage_reuse_and_max_copy_bytes_e0956(self) -> None:
+        state_core = (ROOT / "compiler/state_core.keel").read_text()
+        annotations = (ROOT / "compiler/annotations.keel").read_text()
+        agg_helpers = (ROOT / "compiler/aggregates_helpers.keel").read_text()
+        move_flow = (ROOT / "compiler/move_flow.keel").read_text()
+        lower_func = (ROOT / "compiler/llvm_lower_func.keel").read_text()
+        lower_expr = (ROOT / "compiler/llvm_lower_expr.keel").read_text()
+        lower_stmt = (ROOT / "compiler/llvm_lower_stmt.keel").read_text()
+        blocks = (ROOT / "std/mem/blocks.keel").read_text()
+
+        # @max_copy_bytes(N) compile-time budget gate (E0956)
+        self.assertIn("max_copy_budget: StateCell", state_core)
+        self.assertIn("max_copy_bytes", annotations)
+        self.assertIn("fn estimate_static_type_bytes(", agg_helpers)
+        self.assertIn("E0956", move_flow)
+
+        # Destination-Passing Style (`dps_sret` > 16B) + in-place LET forwarding + Last-Use Move Elision
+        self.assertIn("fn lil_dps_sret_candidate(", lower_func)
+        self.assertIn("noalias nocapture writeonly sret(", lower_func)
+        self.assertIn("fn lil_direct_call_into(", lower_expr)
+        self.assertIn("fn lil_try_dps_or_last_use_let(", lower_stmt)
+        self.assertIn("b.dps_out_ptr", lower_stmt)
+
+        # Unique Storage Reuse on `Block[T]` and `SharedBuffer[T]`
+        self.assertIn("pub fn map_in_place(", blocks)
+        self.assertIn("pub fn into_unique_block_or_clone(", blocks)
+
+    def test_opt2_bind_lazy_field_projection_and_sroa_inlinehint(self) -> None:
+        parser = (ROOT / "compiler/parser.keel").read_text()
+        lower_expr = (ROOT / "compiler/llvm_lower_expr.keel").read_text()
+        ann_effects = (ROOT / "compiler/annotation_effects.keel").read_text()
+
+        self.assertIn("fn is_pure_projection_kir(", parser)
+        self.assertIn("fn lil_try_project_struct_field(", lower_expr)
+        self.assertIn("inlinehint", ann_effects)
+        self.assertIn("estimate_static_type_bytes", ann_effects)
+
+    def test_opt3_proof_guided_llvm_metadata_invariant_load_and_loop_vectorize(self) -> None:
+        lower_emit = (ROOT / "compiler/llvm_lower_emit.keel").read_text()
+        lower_agg = (ROOT / "compiler/llvm_lower_aggregate.keel").read_text()
+        lower_stmt = (ROOT / "compiler/llvm_lower_stmt.keel").read_text()
+        kir_verify = (ROOT / "compiler/kir_verify.keel").read_text()
+        verified_frame = (ROOT / "std/bytes/verified_frame.keel").read_text()
+        mem_src = (ROOT / "std/mem/mem.keel").read_text()
+
+        self.assertIn("fn lil_load_ext(", lower_emit)
+        self.assertIn("!invariant.load", lower_emit)
+        self.assertIn("getelementptr inbounds", lower_agg)
+        self.assertIn("PTR_LOAD_VERIFIED_INVARIANT", kir_verify)
+        self.assertIn("PTR_STORE_VERIFIED", kir_verify)
+        self.assertIn("llvm.loop.vectorize.enable", lower_stmt)
+        self.assertIn("pub fn read_element_verified[T](", verified_frame)
+        self.assertIn("ptr_load_verified_invariant[T]", verified_frame)
+        self.assertIn("pub fn __block_slab_load_immutable[T](", mem_src)
+
+    def test_opt4_monomorphized_inline_always_word_cursor_allocators(self) -> None:
+        mem_src = (ROOT / "std/mem/mem.keel").read_text()
+        self.assertIn("pub fn alloc_fast_64(", mem_src)
+        self.assertIn("fn budget_arena_alloc_slow(", mem_src)
+        self.assertIn("pub fn alloc_slot_fast(", mem_src)
+        self.assertIn("fn gen_pool64_exhausted(", mem_src)
+        self.assertIn("pub fn alloc_typed_fast[T, Mgr: MemManager](", mem_src)
+        self.assertGreaterEqual(mem_src.count("@inline(always)"), 7)
+
+    def test_opt5_contextual_integer_literal_inference_and_parser_denoising(self) -> None:
+        parser = (ROOT / "compiler/parser.keel").read_text()
+        lower_ops = (ROOT / "compiler/parser_lower_ops.keel").read_text()
+        self.assertIn("let else_expected: i64 =", parser)
+        self.assertIn("let shift_ctx_lhs: bool =", lower_ops)
+
+        import re
+        lit_cast_re = re.compile(
+            r"builtin\.(?:truncate|lossy_to)\[(?:u8|u16|u32|u64)\]\(\s*\d+\s*\)"
+        )
+        for rel in [
+            "std/csv/csv.keel",
+            "std/dotenv/dotenv.keel",
+            "std/json/project.keel",
+            "std/text/lexer.keel",
+            "x/toml/toml.keel",
+            "x/yaml/yaml.keel",
+        ]:
+            txt = (ROOT / rel).read_text()
+            self.assertEqual(
+                lit_cast_re.findall(txt),
+                [],
+                f"unexpected residual literal cast wrapper in {rel}",
+            )
+
+        conf_dir = ROOT / "tests/stage1_conformance"
+        self.assertTrue((conf_dir / "v05_pos_opt1_to_opt5_showcase.keel").is_file())
+        self.assertEqual((conf_dir / "v05_pos_opt1_to_opt5_showcase.stdout").read_text(), "281\n")
+        self.assertTrue((conf_dir / "v05_neg_max_copy_bytes_e0956.keel").is_file())
+        parity_sh = (ROOT / "scripts/verify_stage1_parity.sh").read_text()
+        self.assertIn("v05_pos_opt1_to_opt5_showcase.keel", parity_sh)
+        self.assertIn("v05_neg_max_copy_bytes_e0956.keel", parity_sh)
+
 if __name__ == "__main__":
     unittest.main()

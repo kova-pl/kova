@@ -508,12 +508,22 @@ fn lil_call_runtime(b: LilBody, name: String, at: i64) -> Result[LilValue, Strin
 }
 
 fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, String] {
+    return lil_direct_call_into(b, at, musttail, "")
+}
+
+fn lil_direct_call_into(b: LilBody, at: i64, musttail: bool, dps_dest: String) -> Result[LilValue, String] {
     let m = b.module
     let name = try lil_word(m, at, 0)
     let f = m.symbols.get(name) ?? { return lil_call_runtime(b, name, at) }
     if f.foreign { return lil_foreign_call(b, f, name, at, musttail) }
     let arguments = Vec[String].new()
     defer arguments.destroy()
+    let mut dps_slot = LilPlace { ty: f.ty, ptr: dps_dest, alignment: if f.dps_sret { lil_alignment(m, f.ty) } else { 1 } }
+    if f.dps_sret {
+        if dps_slot.ptr == "" { dps_slot = try lil_alloca(b, f.ty) }
+        arguments.push("ptr noalias nocapture writeonly sret(" + (try lil_type(m, f.ty)) +
+                       ") align " + i64_text(dps_slot.alignment) + " " + dps_slot.ptr)
+    }
     let mut p = lil_arg(m, f.header, 2)
     let mut a = lil_arg(m, at, 1)
     let end = lil_next(m, at)
@@ -554,6 +564,12 @@ fn lil_direct_call(b: LilBody, at: i64, musttail: bool) -> Result[LilValue, Stri
         a = lil_next(m, a)
     }
     if a >= 0 && a < end { return Err("too many arguments to " + name) }
+    if f.dps_sret {
+        let call = "call void " + lil_symbol(f.symbol) + "(" + lil_join(arguments, ", ") + ")"
+        lil_instruction(b, call)
+        if dps_dest != "" { return Ok(lil_void()) }
+        return lil_load(b, dps_slot)
+    }
     let ty = if f.compact_result { try lil_compact_signature(m, f.ty) } else { try lil_type(m, f.ty) }
     let call = (if musttail { "musttail " } else { "" }) + "call " + ty + " " + lil_symbol(f.symbol) +
                "(" + lil_join(arguments, ", ") + ")"
@@ -677,6 +693,46 @@ fn lil_unary(b: LilBody, at: i64) -> Result[LilValue, String] {
     return Err("invalid unary operator " + op)
 }
 
+fn lil_is_side_effect_free_kir(m: LilLowerer, node: i64) -> bool {
+    if node < 0 || node >= m.nodes.len() { return false }
+    if !m.nodes.index_get(node).form { return true }
+    let h = lil_head(m, node)
+    if h == "var" || h == "int" || h == "scalar" || h == "float" || h == "bool" || h == "str" || h == "sizeof" {
+        return true
+    }
+    if h == "field" {
+        return lil_is_side_effect_free_kir(m, lil_arg(m, node, 0))
+    }
+    return false
+}
+
+fn lil_try_project_struct_field(b: LilBody, struct_node: i64, wanted: String) -> Result[Option[LilValue], String] {
+    let m = b.module
+    let ty = "struct:" + (try lil_word(m, struct_node, 0))
+    let mut i = struct_node + 3
+    let end = lil_next(m, struct_node)
+    let mut all_others_pure = true
+    let mut target_expr = -1
+    let mut target_ty = ""
+    while i < end {
+        let key = lil_text(m, i)
+        if str_len(key) < 2 || str_at(key, str_len(key) - 1) != 61 || i + 1 >= end { return Ok(None) }
+        let fname = lil_slice(key, 0, str_len(key) - 1)
+        let val_node = i + 1
+        if fname == wanted {
+            let f = try lil_field(b, ty, fname, -1)
+            target_expr = val_node
+            target_ty = f.ty
+        } else if !lil_is_side_effect_free_kir(m, val_node) {
+            all_others_pure = false
+        }
+        i = lil_next(m, val_node)
+    }
+    if target_expr < 0 || !all_others_pure { return Ok(None) }
+    let raw = try lil_expr(b, target_expr)
+    return Ok(Some(try lil_coerce(b, raw, target_ty)))
+}
+
 fn lil_callable_result(ty: String) -> Result[String, String] {
     let text = lil_inner(lil_type_key(ty))
     let end = try lil_type_end(text, 0)
@@ -789,6 +845,11 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
         if m.options.optimized && m.options.target.kind == 1 && (source == "new" || source == "NEW") {
             return lil_modal_field(b, at, operand)
         }
+        if source == "struct" {
+            if let Some(projected) = try lil_try_project_struct_field(b, operand, try lil_word(m, at, 1)) {
+                return Ok(projected)
+            }
+        }
         let base = try lil_expr(b, operand)
         let ref = str_starts_with(base.ty, "ref:")
         let ty = if ref { lil_inner(base.ty) } else { base.ty }
@@ -844,7 +905,7 @@ fn lil_expr(b: LilBody, at: i64) -> Result[LilValue, String] {
     if head == "SLICE_BYTE" || head == "slice_byte" || head == "SLICE_INDEX" || head == "slice_index" {
         return lil_load(b, try lil_slice_access(b, at))
     }
-    if head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_STORE" {
+    if head == "ALIGNOF" || head == "TYPED_ALLOC" || head == "PTR_LOAD" || head == "PTR_LOAD_VERIFIED" || head == "PTR_LOAD_VERIFIED_INVARIANT" || head == "PTR_STORE" || head == "PTR_STORE_VERIFIED" {
         return lil_raw_memory(b, at, head)
     }
     if head == "NEW" || head == "new" || head == "NEW_IN" || head == "new_in" {
