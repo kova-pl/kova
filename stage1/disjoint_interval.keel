@@ -1,0 +1,53 @@
+//! Experimental R5 (P-KOV-129 / KOV-1153..1157):
+//! Bounded half-open `[lo, hi)` interval disjointness + `TaskScope` parallel partition permit checker.
+//! Zero SMT solver: statically checks constant intervals in O(1); dynamic partitions require
+//! checked `partition_mut` witness + parent lock + cancel-quiescence barrier.
+
+package keelc_stage1
+
+import state
+import hir_cfg
+import std.collections.{Vec}
+
+struct DisjointHalfOpenSpan {
+    backing_slot: i64,
+    lo: i64,
+    hi: i64,
+    known_const: bool,
+}
+
+fn disjoint_const_intervals(a: DisjointHalfOpenSpan, b: DisjointHalfOpenSpan) -> bool {
+    if a.backing_slot < 0 || b.backing_slot < 0 { return false }
+    if a.backing_slot != b.backing_slot { return true }
+    if !a.known_const || !b.known_const { return false }
+    if a.lo < 0 || b.lo < 0 || a.lo > a.hi || b.lo > b.hi { return false }
+    return a.hi <= b.lo || b.hi <= a.lo
+}
+
+fn disjoint_verify_scope_handoff(
+    diagnostics: Vec[HirDiagnostic],
+    has_overlapping_permits: bool,
+    parent_resized_during_scope: bool,
+    permit_escaped_scope: bool,
+    cancelled_worker_still_active_on_reclaim: bool,
+    pos: i64,
+) -> bool {
+    let mut ok = true
+    if has_overlapping_permits {
+        hir_diagnose(diagnostics, "E0950", pos, "overlapping mutable slice intervals cannot hold concurrent write permits", "")
+        ok = false
+    }
+    if parent_resized_during_scope {
+        hir_diagnose(diagnostics, "E0951", pos, "cannot resize or reallocate parent buffer while partition permits are live", "")
+        ok = false
+    }
+    if permit_escaped_scope {
+        hir_diagnose(diagnostics, "E0952", pos, "partition permit reference cannot escape `task.scope`", "")
+        ok = false
+    }
+    if cancelled_worker_still_active_on_reclaim {
+        hir_diagnose(diagnostics, "E0953", pos, "parent write permission cannot be restored until cancelled child tasks reach quiescence", "")
+        ok = false
+    }
+    return ok
+}

@@ -111,3 +111,60 @@ pub fn par_map_into[T, U](source: []T, output: []mut U, options: ParOptions,
         }
     })
 }
+
+// Experimental R5 (KOV-1156 / KOV-1157):
+// Zero-evacuation in-place parallel partition mutation for pre-allocated contiguous slices.
+// Eliminates `par_for_each_chunk`'s per-chunk `ArenaMgr.create` + post-visit `scratch.evacuate` copy loop,
+// while `__scope_workers` guarantees all workers (including cancelled paths) join before returning write ownership.
+pub struct PartitionRange {
+    pub part_index: i64,
+    pub start_offset: i64,
+    pub end_offset: i64,
+}
+
+pub fn validate_disjoint_ranges(total_len: i64, ranges: []PartitionRange) -> Result[void, ParErr] {
+    if total_len < 0 { return Err(ParErr.InvalidOptions) }
+    let mut i: i64 = 0
+    while i < ranges.len {
+        let r = ranges[i]
+        if r.start_offset < 0 || r.end_offset < r.start_offset || r.end_offset > total_len {
+            return Err(ParErr.InvalidOptions)
+        }
+        let mut j: i64 = 0
+        while j < i {
+            let p = ranges[j]
+            if !(r.end_offset <= p.start_offset || p.end_offset <= r.start_offset) {
+                return Err(ParErr.Overlap)
+            }
+            j += 1
+        }
+        i += 1
+    }
+    return Ok(void)
+}
+
+pub fn par_for_each_inplace[T](items: []mut T, workers_limit: i64, chunk_size: i64, visit: fn([]mut T) -> void) -> Result[void, ParErr] {
+    if chunk_size <= 0 || workers_limit <= 0 { return Err(ParErr.InvalidOptions) }
+    if items.len == 0 { return Ok(void) }
+    let count = 1 + (items.len - 1) / chunk_size
+    let workers = if workers_limit < count { workers_limit } else { count }
+    let next = __alloc_state(sizeof[i64]())
+    if next == 0 { return Err(ParErr.Spawn(SpawnErr.Overloaded)) }
+    defer __free_state(next)
+    unsafe { ptr_store[i64](next, 0, 0) }
+
+    let manager = TaskMgr.isolated(workers, 0)
+    defer manager.destroy()
+    __scope_workers(manager, workers, |children| {
+        while !is_canceled() {
+            let index = unsafe { keel_atomic_i64_fetch_add(next, 1, 0) }
+            if index < 0 || index >= count { return }
+            let start = index * chunk_size
+            let remaining = items.len - start
+            let end = start + (if chunk_size < remaining { chunk_size } else { remaining })
+            visit(items[start..end])
+        }
+        children.cancel()
+    }) catch error { return Err(ParErr.Spawn(error)) }
+    return Ok(void)
+}
