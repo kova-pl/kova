@@ -318,6 +318,55 @@ fn check_downgrade(pinned: bool) {
     }
 }
 
+
+fn check_vom_readonly_bind(conflict_kind: i64) {
+    let f = hir_fixture()
+    let hir = f.hir
+    let vec3 = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Vec3"))
+    let inv = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Inventory"))
+    let player_ty = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "Player"))
+    let view_ty = hir_add_type(hir.types, hir_type(HIR_TY_STRUCT, "PlayerData"))
+    hir_add_field(hir.types, vec3, HirField { name: "x", type_id: f.integer, span_pos: 200 })
+    hir_add_field(hir.types, player_ty, HirField { name: "position", type_id: vec3, span_pos: 201 })
+    hir_add_field(hir.types, player_ty, HirField { name: "inventory", type_id: inv, span_pos: 202 })
+    hir_add_field(hir.types, player_ty, HirField { name: "hp", type_id: f.integer, span_pos: 203 })
+    let func = fixture_function(f, "vom_bind_case", view_ty)
+    let player = hir_add_binding(func, HirBinding {
+        name: "player", type_id: player_ty, span_pos: 204, is_param: true, is_mut: true,
+    })
+    let data = hir_add_binding(func, HirBinding {
+        name: "data", type_id: view_ty, span_pos: 205, is_mut: conflict_kind == 1, is_virtual_bind: true,
+    })
+    let player_var = hir_var(hir, func, player, 206)
+    let bound_pos = fixture_field(hir, vec3, player_var, "position", HIR_PROJECTION_READ, 207)
+    let mut vbind = hir_expr(HIR_EXPR_VIRTUAL_BIND, view_ty, 208)
+    vbind.intrinsic = HIR_INTRINSIC_BIND
+    vbind.args.push(bound_pos)
+    vbind.args.push(fixture_literal(hir, f.integer, 42, 209))
+    fixture_let(hir, func.body, data, hir_add_expr(hir, vbind), "", 208)
+    if conflict_kind == 0 {
+        // Disjoint sibling mutation `player.hp = 90` is legal while `player.position` is bound
+        let hp_place = fixture_field(hir, f.integer, hir_var(hir, func, player, 210), "hp", HIR_PROJECTION_NONE, 210)
+        fixture_assign(hir, func.body, HIR_STMT_FIELD_ASSIGN, hp_place, fixture_literal(hir, f.integer, 90, 210), 210)
+        let issues = fixture_validate(hir, func)
+        require_valid(issues)
+    } else if conflict_kind == 2 {
+        // Conflicting descendant mutation `player.position.x = 1` -> E0931
+        let p_pos = fixture_field(hir, vec3, hir_var(hir, func, player, 211), "position", HIR_PROJECTION_NONE, 211)
+        let p_x = fixture_field(hir, f.integer, p_pos, "x", HIR_PROJECTION_NONE, 211)
+        fixture_assign(hir, func.body, HIR_STMT_FIELD_ASSIGN, p_x, fixture_literal(hir, f.integer, 1, 211), 211)
+        let issues = fixture_validate(hir, func)
+        require_only(issues, "E0931", 211)
+    } else if conflict_kind == 3 {
+        // Return escape `return data` -> E0933
+        let mut ret = hir_stmt(HIR_STMT_RETURN, 212)
+        ret.value = hir_var(hir, func, data, 212)
+        let _id = hir_add_stmt(hir, func.body, ret)
+        let issues = fixture_validate(hir, func)
+        require_only(issues, "E0933", 212)
+    }
+}
+
 fn check_projection(overlap: bool) {
     let f = hir_fixture()
     let hir = f.hir

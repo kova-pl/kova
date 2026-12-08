@@ -80,6 +80,7 @@ struct HirCfgScope {
 struct HirCfgLoan {
     binding: HirBindingId,
     expr: HirExprId,
+    init_expr_slot: i64 = -1,
 }
 
 struct HirCfg {
@@ -369,9 +370,29 @@ fn hir_cfg_expr(b: HirCfgBuilder, ctx: HirCfgContext, first: HirBlockId, id: Hir
 
 fn hir_cfg_init(b: HirCfgBuilder, current: HirBlockId, binding: HirBindingId, stmt: HirStmtId, value: HirExprId, pos: i64) {
     let mut loan = -1
-    if value.slot >= 0 && hir_cfg_projection(b, value) {
-        loan = b.cfg.loans.len()
-        b.cfg.loans.push(HirCfgLoan { binding: binding, expr: value })
+    if value.slot >= 0 {
+        let init_expr = b.hir.exprs.index_get(value.slot)
+        if init_expr.kind == HIR_EXPR_VIRTUAL_BIND {
+            if binding.slot >= 0 && b.func.bindings.index_get(binding.slot).is_mut {
+                hir_diagnose(b.diagnostics, "E0930", pos, "cannot declare `let mut` on read-only virtual `bind` object", "")
+            }
+            let mut k = 0
+            while k < init_expr.args.len() {
+                let slot_expr_id = init_expr.args.index_get(k)
+                if hir_cfg_projection(b, slot_expr_id) {
+                    if loan < 0 { loan = b.cfg.loans.len() }
+                    b.cfg.loans.push(HirCfgLoan {
+                        binding: binding, expr: slot_expr_id, init_expr_slot: value.slot,
+                    })
+                }
+                k += 1
+            }
+        } else if hir_cfg_projection(b, value) {
+            loan = b.cfg.loans.len()
+            b.cfg.loans.push(HirCfgLoan {
+                binding: binding, expr: value, init_expr_slot: value.slot,
+            })
+        }
     }
     hir_cfg_op(b.cfg, current, HirCfgOp {
         kind: HIR_CFG_INIT, pos: pos, binding: binding, stmt: stmt, expr: value, loan: loan,
@@ -638,8 +659,11 @@ struct HirCfgAnalysis {
 fn hir_cfg_projection(b: HirCfgBuilder, id: HirExprId) -> bool {
     let expr = b.hir.exprs.index_get(id.slot)
     let root = hir_place_root(b.hir, id)
-    return root.slot >= 0 && expr.projection != HIR_PROJECTION_NONE &&
-        b.func.bindings.index_get(root.slot).is_mut_self
+    if root.slot < 0 || expr.projection == HIR_PROJECTION_NONE {
+        return false
+    }
+    return b.func.bindings.index_get(root.slot).is_mut_self ||
+        expr.projection == HIR_PROJECTION_READ
 }
 
 fn hir_cfg_place_path(hir: HirModule, id: HirExprId, path: Vec[HirExprId]) {
@@ -679,28 +703,56 @@ fn hir_cfg_places_overlap(hir: HirModule, a: HirExprId, b: HirExprId) -> bool {
     return overlap
 }
 
-fn hir_cfg_check_overlap(a: HirCfgAnalysis, first: HirExprId, first_mode: i64, second: HirExprId, second_mode: i64, pos: i64) {
+fn hir_cfg_opaque_roots_may_alias(a: HirCfgAnalysis, first: HirBindingId, second: HirBindingId) -> bool {
+    if first.slot < 0 || second.slot < 0 || first.slot == second.slot {
+        return false
+    }
+    let lb = a.func.bindings.index_get(first.slot)
+    let rb = a.func.bindings.index_get(second.slot)
+    return lb.has_opaque_alias_risk && rb.has_opaque_alias_risk
+}
+
+fn hir_cfg_check_overlap(a: HirCfgAnalysis, loan_owner: HirBindingId, first: HirExprId, first_mode: i64, second: HirExprId, second_mode: i64, pos: i64, is_invalidation: bool) {
     if first_mode != HIR_PROJECTION_MUT && second_mode != HIR_PROJECTION_MUT {
+        return
+    }
+    let r1 = hir_place_root(a.hir, first)
+    let r2 = hir_place_root(a.hir, second)
+    let is_vom = loan_owner.slot >= 0 && a.func.bindings.index_get(loan_owner.slot).is_virtual_bind
+    if is_vom && hir_cfg_opaque_roots_may_alias(a, r1, r2) {
+        let origin = a.hir.exprs.index_get(first.slot)
+        hir_diagnose(a.diagnostics, "E0934", pos, "cannot prove non-aliasing between opaque reference roots while `bind` is active",
+            "active bind projection at " + i64_text(origin.span_pos))
         return
     }
     if hir_cfg_places_overlap(a.hir, first, second) {
         let origin = a.hir.exprs.index_get(first.slot)
-        hir_diagnose(a.diagnostics, "E0909", pos, "overlapping mut self field projections",
-            "conflicting projection at " + i64_text(origin.span_pos))
+        if is_vom {
+            let code = if is_invalidation { "E0932" } else { "E0931" }
+            let msg = if is_invalidation { "source invalidated while read-only `bind` projection is active" }
+                else { "conflicting mutation overlaps active read-only `bind` projection" }
+            hir_diagnose(a.diagnostics, code, pos, msg, "active bind projection at " + i64_text(origin.span_pos))
+        } else {
+            hir_diagnose(a.diagnostics, "E0909", pos, "overlapping mut self field projections",
+                "conflicting projection at " + i64_text(origin.span_pos))
+        }
     }
 }
 
-fn hir_cfg_check_projection(a: HirCfgAnalysis, state: i64, id: HirExprId, mode: i64, pos: i64) {
+fn hir_cfg_check_projection(a: HirCfgAnalysis, state: i64, id: HirExprId, mode: i64, pos: i64, is_invalidation: bool) {
     let root = hir_place_root(a.hir, id)
-    if root.slot < 0 || !a.func.bindings.index_get(root.slot).is_mut_self {
+    if root.slot < 0 {
         return
     }
     let mut i = 0
     while i < a.cfg.loans.len() {
         if ivec_get(state, a.func.bindings.len() + i) != 0 {
             let loan = a.cfg.loans.index_get(i)
-            let origin = a.hir.exprs.index_get(loan.expr.slot)
-            hir_cfg_check_overlap(a, loan.expr, origin.projection, id, mode, pos)
+            let is_vom = loan.binding.slot >= 0 && a.func.bindings.index_get(loan.binding.slot).is_virtual_bind
+            if is_vom || a.func.bindings.index_get(root.slot).is_mut_self {
+                let origin = a.hir.exprs.index_get(loan.expr.slot)
+                hir_cfg_check_overlap(a, loan.binding, loan.expr, origin.projection, id, mode, pos, is_invalidation)
+            }
         }
         i += 1
     }
@@ -716,7 +768,7 @@ fn hir_cfg_check_call_projections(a: HirCfgAnalysis, expr: HirExpr) {
             if expr.operand.slot >= 0 {
                 let receiver = a.hir.exprs.index_get(expr.operand.slot)
                 if receiver.projection != HIR_PROJECTION_NONE {
-                    hir_cfg_check_overlap(a, expr.operand, receiver.projection, arg_id, arg.projection, arg.span_pos)
+                    hir_cfg_check_overlap(a, HirBindingId { slot: -1 }, expr.operand, receiver.projection, arg_id, arg.projection, arg.span_pos, false)
                 }
             }
             let mut j = 0
@@ -724,7 +776,7 @@ fn hir_cfg_check_call_projections(a: HirCfgAnalysis, expr: HirExpr) {
                 let other_id = expr.args.index_get(j)
                 let other = a.hir.exprs.index_get(other_id.slot)
                 if other.projection != HIR_PROJECTION_NONE {
-                    hir_cfg_check_overlap(a, other_id, other.projection, arg_id, arg.projection, arg.span_pos)
+                    hir_cfg_check_overlap(a, HirBindingId { slot: -1 }, other_id, other.projection, arg_id, arg.projection, arg.span_pos, false)
                 }
                 j += 1
             }
@@ -742,10 +794,30 @@ fn hir_cfg_eval_transfer(a: HirCfgAnalysis, state: i64, op: HirCfgOp, report: bo
     let expr = a.hir.exprs.index_get(op.expr.slot)
     if report {
         if expr.projection != HIR_PROJECTION_NONE {
-            hir_cfg_check_projection(a, state, op.expr, expr.projection, op.pos)
+            hir_cfg_check_projection(a, state, op.expr, expr.projection, op.pos, false)
         }
         if expr.kind == HIR_EXPR_CALL || expr.kind == HIR_EXPR_METHOD_CALL {
             hir_cfg_check_call_projections(a, expr)
+            if expr.intrinsic == HIR_INTRINSIC_DESTROY && expr.operand.slot >= 0 {
+                hir_cfg_check_projection(a, state, expr.operand, HIR_PROJECTION_MUT, op.pos, true)
+            }
+            if expr.intrinsic == HIR_INTRINSIC_SPAWN {
+                let mut k = 0
+                while k < expr.args.len() {
+                    let arg_root = hir_place_root(a.hir, expr.args.index_get(k))
+                    if arg_root.slot >= 0 && a.func.bindings.index_get(arg_root.slot).is_virtual_bind {
+                        hir_diagnose(a.diagnostics, "E0933", op.pos, "virtual `bind` object cannot escape into spawned task", "")
+                    }
+                    k += 1
+                }
+            }
+        }
+        if op.use_kind == HIR_USE_MOVE {
+            let moved_root = hir_place_root(a.hir, op.expr)
+            if moved_root.slot >= 0 && a.func.bindings.index_get(moved_root.slot).is_virtual_bind {
+                hir_diagnose(a.diagnostics, "E0933", op.pos, "cannot move read-only virtual `bind` object; use explicit `materialize`", "")
+            }
+            hir_cfg_check_projection(a, state, op.expr, HIR_PROJECTION_MUT, op.pos, true)
         }
     }
     if report && expr.kind == HIR_EXPR_FIELD && op.use_kind == HIR_USE_MOVE &&
@@ -811,8 +883,10 @@ fn hir_cfg_transfer(a: HirCfgAnalysis, block: HirCfgBlock, state: i64, report: b
             ivec_set(state, op.binding.slot, after)
             let mut j = 0
             while j < a.cfg.loans.len() {
-                if a.cfg.loans.index_get(j).binding.slot == op.binding.slot {
-                    let active = if j == op.loan { 1 } else { 0 }
+                let ln = a.cfg.loans.index_get(j)
+                if ln.binding.slot == op.binding.slot {
+                    let active = if op.kind == HIR_CFG_INIT &&
+                        (j == op.loan || (op.expr.slot >= 0 && ln.init_expr_slot == op.expr.slot)) { 1 } else { 0 }
                     ivec_set(state, a.func.bindings.len() + j, active)
                 }
                 j += 1
@@ -834,7 +908,17 @@ fn hir_cfg_transfer(a: HirCfgAnalysis, block: HirCfgBlock, state: i64, report: b
                 }
             }
             if stmt.kind == HIR_STMT_ASSIGN || stmt.kind == HIR_STMT_FIELD_ASSIGN {
-                hir_cfg_check_projection(a, state, stmt.target, HIR_PROJECTION_MUT, op.pos)
+                let target_root = hir_place_root(a.hir, stmt.target)
+                if target_root.slot >= 0 && a.func.bindings.index_get(target_root.slot).is_virtual_bind {
+                    hir_diagnose(a.diagnostics, "E0930", op.pos, "cannot mutate or rebind read-only virtual `bind` object", "")
+                }
+                hir_cfg_check_projection(a, state, stmt.target, HIR_PROJECTION_MUT, op.pos, false)
+            }
+            if stmt.kind == HIR_STMT_RETURN && stmt.value.slot >= 0 {
+                let ret_root = hir_place_root(a.hir, stmt.value)
+                if ret_root.slot >= 0 && a.func.bindings.index_get(ret_root.slot).is_virtual_bind {
+                    hir_diagnose(a.diagnostics, "E0933", op.pos, "virtual `bind` object cannot escape function via `return`", "")
+                }
             }
         }
         i += 1

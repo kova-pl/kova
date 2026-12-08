@@ -1,0 +1,113 @@
+//! Experimental R1 (P-KOV-137 / KOV-1217..1221): Read-only Virtual Object Model (`bind[T]`)
+//! Semantic contract, canonical Place flattening, and non-contiguous call specialization rules.
+//! Pure Kova compiler module (zero C/Cxx additions).
+
+package keelc_stage1
+
+import state
+import hir_cfg
+import std.collections.{Vec}
+
+const VOM_SLOT_BOUND_PLACE: i64 = 1
+const VOM_SLOT_OWNED_VALUE: i64 = 2
+
+const VOM_CALL_SPECIALIZE_STATIC: i64 = 1
+const VOM_CALL_REJECT_MUT_OR_MOVE: i64 = 2
+const VOM_CALL_REJECT_OPAQUE_ABI: i64 = 3
+const VOM_CALL_REJECT_SHAPE_BUDGET: i64 = 4
+
+const VOM_MAX_LEAF_SLOTS: i64 = 8
+const VOM_MAX_SHAPES_PER_FN: i64 = 4
+
+struct VomFieldBinding {
+    field_name: String,
+    field_index: i64,
+    slot_kind: i64,
+    expr_id: HirExprId,
+    owns_cleanup: bool = false,
+}
+
+// Flatten nested virtual bind projections to their canonical source place so no
+// intermediate proxy descriptor or double indirection is ever materialized.
+fn vom_canonical_place(hir: HirModule, expr_id: HirExprId) -> HirExprId {
+    if expr_id.slot < 0 { return expr_id }
+    let expr = hir.exprs.index_get(expr_id.slot)
+    if expr.kind == HIR_EXPR_FIELD && expr.operand.slot >= 0 {
+        let base = hir.exprs.index_get(expr.operand.slot)
+        if base.kind == HIR_EXPR_VIRTUAL_BIND {
+            let mut i = 0
+            while i < base.arg_fields.len() && i < base.args.len() {
+                if base.arg_fields.index_get(i) == expr.number {
+                    return vom_canonical_place(hir, base.args.index_get(i))
+                }
+                i += 1
+            }
+        }
+    }
+    return expr_id
+}
+
+// Validate target nominal struct completeness, duplicates, and cross-package private fields (KOV-1217).
+fn vom_validate_target_fields(
+    diagnostics: Vec[HirDiagnostic],
+    target_type: HirType,
+    bindings: Vec[VomFieldBinding],
+    same_pkg: bool,
+    private_field_mask: i64,
+    pos: i64,
+) -> bool {
+    if target_type.kind != HIR_TY_STRUCT || target_type.is_unique {
+        hir_diagnose(diagnostics, "E0935", pos, "`bind[T]` target must be a non-`@unique` nominal struct", "")
+        return false
+    }
+    let mut ok = true
+    let mut seen_mask: i64 = 0
+    let mut i = 0
+    while i < bindings.len() {
+        let b = bindings.index_get(i)
+        if b.field_index < 0 || b.field_index >= target_type.fields.len() {
+            hir_diagnose(diagnostics, "E0935", pos, "unknown field `" + b.field_name + "` in `bind`", "")
+            ok = false
+        } else {
+            let bit: i64 = 1 << b.field_index
+            if (seen_mask & bit) != 0 {
+                hir_diagnose(diagnostics, "E0935", pos, "duplicate field `" + b.field_name + "` in `bind`", "")
+                ok = false
+            }
+            seen_mask = seen_mask | bit
+            if !same_pkg && (private_field_mask & bit) != 0 {
+                hir_diagnose(diagnostics, "E0935", pos, "cannot bind private field `" + b.field_name + "` across packages", "")
+                ok = false
+            }
+        }
+        i += 1
+    }
+    let expected_mask: i64 = (1 << target_type.fields.len()) - 1
+    if seen_mask != expected_mask {
+        hir_diagnose(diagnostics, "E0935", pos, "incomplete field initialization in `bind`", "")
+        ok = false
+    }
+    return ok
+}
+
+// Decide how a local call `callee(data)` consumes a non-contiguous virtual bind object (KOV-1226/1227).
+// Never silently materialize or copy-in/copy-out!
+fn vom_classify_call_abi(
+    param_is_mut: bool,
+    param_is_move: bool,
+    callee_is_local_static: bool,
+    callee_takes_whole_address_or_ffi: bool,
+    leaf_slot_count: i64,
+    existing_shapes_for_callee: i64,
+) -> i64 {
+    if param_is_mut || param_is_move {
+        return VOM_CALL_REJECT_MUT_OR_MOVE
+    }
+    if !callee_is_local_static || callee_takes_whole_address_or_ffi {
+        return VOM_CALL_REJECT_OPAQUE_ABI
+    }
+    if leaf_slot_count > VOM_MAX_LEAF_SLOTS || existing_shapes_for_callee >= VOM_MAX_SHAPES_PER_FN {
+        return VOM_CALL_REJECT_SHAPE_BUDGET
+    }
+    return VOM_CALL_SPECIALIZE_STATIC
+}
