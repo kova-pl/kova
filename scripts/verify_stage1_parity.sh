@@ -3,7 +3,7 @@ set -euo pipefail
 shopt -s nullglob
 
 usage() {
-    printf 'Usage: bash %s <build_dir> [--gate=step12|all|golden|v1|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries]\n' "${0##*/}"
+    printf 'Usage: bash %s <build_dir> [--gate=step12|all|golden|v1|v05|stage1-core|stage1-v02|s1-sound-ergo|cross-wave|we57|wf|mgr|struct-defaults|issue3|issue4|issue5|issue6|issue7|issue37|issue38|issue39|issue40|issue41|select|fmt|stdlib-batteries]\n' "${0##*/}"
 }
 
 if [[ ${1:-} == -h || ${1:-} == --help ]]; then
@@ -20,7 +20,7 @@ shift
 gate=step12
 for arg in "$@"; do
     case "$arg" in
-        --gate=step12|--gate=all|--gate=golden|--gate=v1|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
+        --gate=step12|--gate=all|--gate=golden|--gate=v1|--gate=v05|--gate=stage1-core|--gate=stage1-v02|--gate=s1-sound-ergo|--gate=cross-wave|--gate=we57|--gate=wf|--gate=mgr|--gate=struct-defaults|--gate=issue3|--gate=issue4|--gate=issue5|--gate=issue6|--gate=issue7|--gate=issue37|--gate=issue38|--gate=issue39|--gate=issue40|--gate=issue41|--gate=select|--gate=fmt|--gate=stdlib-batteries)
             gate=${arg#--gate=}
             ;;
         *) usage >&2; exit 2 ;;
@@ -267,8 +267,8 @@ verify_issue5() {
     verify check "$fixtures/core_i5_neg_value_mut_field.keel" 1 E0203
     verify check "$fixtures/core_i5_neg_value_float_eq.keel" 1 E0715
     verify run "$fixtures/core_i5_pos_view_local.keel" 0
-    verify check "$fixtures/core_i5_neg_view_new.keel" 1 E0712
-    verify check "$fixtures/core_i5_neg_view_escape.keel" 1 E0712
+    verify check "$fixtures/core_i5_neg_view_new.keel" 1 E0936
+    verify check "$fixtures/core_i5_neg_view_escape.keel" 1 E0936
     verify run "$fixtures/core_i5_pos_move_reinit.keel" 0
     verify check "$fixtures/core_i5_neg_move_straight.keel" 1 E0208
     verify check "$fixtures/core_i5_neg_move_branch.keel" 1 E0208
@@ -375,7 +375,7 @@ verify_issue37() {
     verify check "$fixtures/core_i37_neg_unique_leak.keel" 1 E0709
     verify check "$fixtures/core_i37_neg_result_copy.keel" 1 E0710
     verify check "$fixtures/core_i37_neg_result_discard.keel" 1 E0711
-    verify check "$fixtures/core_i37_neg_view_storage.keel" 1 E0712
+    verify check "$fixtures/core_i37_neg_view_storage.keel" 1 E0936
     verify check "$fixtures/core_i37_neg_unique_copy.keel" 1 E0713
     verify check "$fixtures/core_i37_neg_unique_new.keel" 1 E0714
     verify check "$fixtures/core_i37_neg_unique_equality.keel" 1 E0715
@@ -988,7 +988,7 @@ verify_stage1_v02() {
     verify_stage1_v02_case run wb56_pos_comptime_crc_table.keel
     verify_stage1_v02_case run wb56_pos_comptime_composites.keel
     verify_stage1_v02_case check wb56_neg_comptime_unique.keel E0811
-    verify_stage1_v02_case check wb56_neg_comptime_view.keel E0811
+    verify_stage1_v02_case check wb56_neg_comptime_view.keel E0936
     verify_stage1_v02_case check wb56_neg_comptime_new.keel E0812
     verify_stage1_v02_case check wb56_neg_comptime_ref.keel E0812
     verify_stage1_v02_case check wb56_neg_comptime_quota.keel E0813
@@ -1188,6 +1188,21 @@ report_summary() {
     ((failures == 0))
 }
 
+verify_v05_breaking_syntax() {
+    verify run "$fixtures/v05_pos_bind_readonly_projection.keel" 0
+    verify run "$fixtures/v05_pos_composable_island_blocks_evacuate.keel" 0
+    verify run "$fixtures/v05_pos_verified_layout_and_entity_store.keel" 0
+    verify check "$fixtures/v05_neg_bind_let_mut_e0930.keel" 1 E0930
+    verify check "$fixtures/v05_neg_bind_escape_e0707.keel" 1 E0707
+    verify check "$fixtures/v05_neg_bind_unique_target_e0935.keel" 1 E0935
+    verify check "$fixtures/v05_neg_view_struct_retired_e0936.keel" 1 E0936
+    verify check "$fixtures/v05_neg_freeze_pool_island_e0944.keel" 1 E0944
+    verify check "$fixtures/v05_neg_adopt_mismatched_mgr_e0944.keel" 1 E0944
+    verify check "$fixtures/v05_neg_any_bit_pattern_bool_e0946.keel" 1 E0946
+    verify check "$fixtures/v05_neg_lossy_as_cast_e0973.keel" 1 E0973
+    verify check "$fixtures/v05_neg_bind_mut_forbidden_e0995.keel" 1 E0995
+}
+
 case "$gate" in
     issue3) verify_issue3 ;;
     issue4) verify_issue4 ;;
@@ -1211,6 +1226,7 @@ case "$gate" in
     mgr) verify_mgr ;;
     stage1-core) verify_core ;;
     v1) verify_v1 ;;
+    v05) verify_v05_breaking_syntax ;;
 esac
 if [[ $gate != step12 && $gate != all ]]; then
     report_summary
@@ -1255,6 +1271,7 @@ if [[ $gate == all ]]; then
     verify_struct_field_defaults
     verify_wfix_d
     verify_v1
+    verify_v05_breaking_syntax
     verify check "$fixtures/rfc2_pos_lazy_type.keel" 0
     verify check "$fixtures/rfc2_neg_lazy_type.keel" 1 E0920
     verify run "$fixtures/rfc2_context_identity.keel" 0
@@ -1292,3 +1309,4 @@ verify run 'path with spaces/hello.keel' 0
 verify test 'path with spaces/test_suite_demo.keel' 0
 
 report_summary
+

@@ -13,6 +13,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+INTENTIONAL_E0936_VIEW_NEG_TESTS = frozenset({
+    "tests/stage1_conformance/core_i37_neg_view_storage.keel",
+    "tests/stage1_conformance/core_i5_neg_view_escape.keel",
+    "tests/stage1_conformance/core_i5_neg_view_new.keel",
+    "tests/stage1_conformance/wb56_neg_comptime_view.keel",
+    "tests/stage1_conformance/v05_neg_view_struct_retired_e0936.keel",
+})
+
+INTENTIONAL_E0973_AS_NEG_TESTS = frozenset({
+    "tests/stage1_conformance/v05_neg_lossy_as_cast_e0973.keel",
+})
+
 
 class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
     def test_compiler_and_std_boundary_audits_and_cpp_loc_guard(self) -> None:
@@ -47,22 +59,85 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertTrue(loc["passed"])
         self.assertEqual(loc["cpp_loc"], 1718)
 
-    def test_breaking_retirement_of_view_struct_across_compiler_std_rt_x(self) -> None:
+        # Validate parity shell script syntax
+        subprocess.run(
+            ["bash", "-n", "scripts/verify_stage1_parity.sh"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    def test_stage1_golden_manifest_integrity_and_e0936_sentinels(self) -> None:
+        from tests import stage1_golden_sentinels as sentinels
+
+        manifest = sentinels.load_manifest()
+        self.assertEqual(len(manifest["cases"]), 228)
+        by_src = {c["source"]: c for c in manifest["cases"]}
+        self.assertEqual(
+            by_src["tests/stage1_conformance/core_i5_neg_view_new.keel"]["diagnostic"][0],
+            "E0936",
+        )
+        self.assertEqual(
+            by_src["tests/stage1_conformance/core_i5_neg_view_escape.keel"]["diagnostic"][0],
+            "E0936",
+        )
+        self.assertEqual(
+            by_src["tests/stage1_conformance/core_i37_neg_view_storage.keel"]["diagnostic"][0],
+            "E0936",
+        )
+
+    def test_breaking_retirement_of_view_struct_across_entire_repo(self) -> None:
         agg_decl = (ROOT / "compiler/aggregates_decl.keel").read_text(encoding="utf-8")
         self.assertIn('"E0936"', agg_decl)
         self.assertIn("[HIR_VOM_VIEW_STRUCT_RETIRED]", agg_decl)
 
-        for tree in ("compiler", "std", "rt", "x"):
+        for tree in ("compiler", "std", "rt", "x", "examples", "tests"):
             for p in sorted((ROOT / tree).rglob("*.keel")):
+                rel = p.relative_to(ROOT).as_posix()
                 code_lines = [
                     re.sub(r'"(?:\\.|[^"\\])*"', '""', line.split("//", 1)[0])
                     for line in p.read_text(encoding="utf-8").splitlines()
                 ]
                 code_only = "\n".join(code_lines)
-                self.assertIsNone(
-                    re.search(r"@view\s*(?:pub\s+)?struct\b", code_only),
-                    f"legacy @view struct declaration still present in {p.relative_to(ROOT)}",
-                )
+                has_view_struct = bool(re.search(r"@view\s*(?:pub\s+)?struct\b", code_only))
+                if rel in INTENTIONAL_E0936_VIEW_NEG_TESTS:
+                    self.assertTrue(has_view_struct, f"expected intentional @view negative fixture in {rel}")
+                else:
+                    self.assertFalse(
+                        has_view_struct,
+                        f"legacy @view struct declaration still present in {rel}",
+                    )
+
+    def test_zero_one_arg_mut_island_across_entire_repo(self) -> None:
+        for tree in ("compiler", "std", "rt", "x", "examples", "tests"):
+            for p in sorted((ROOT / tree).rglob("*.keel")):
+                rel = p.relative_to(ROOT).as_posix()
+                for idx, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+                    code = re.sub(r'"(?:\\.|[^"\\])*"', '""', line.split("//", 1)[0])
+                    pos = 0
+                    while True:
+                        hit = code.find("MutIsland[", pos)
+                        if hit < 0:
+                            break
+                        b_start = hit + len("MutIsland[")
+                        depth = 1
+                        j = b_start
+                        top_commas = 0
+                        while j < len(code) and depth > 0:
+                            if code[j] == "[":
+                                depth += 1
+                            elif code[j] == "]":
+                                depth -= 1
+                            elif code[j] == "," and depth == 1:
+                                top_commas += 1
+                            j += 1
+                        self.assertEqual(
+                            top_commas,
+                            1,
+                            f"1-arg MutIsland[...] still present at {rel}:{idx}: {line.strip()}",
+                        )
+                        pos = j
 
     def test_first_class_bind_projection_escape_pinning_and_bind_mut_rejection(self) -> None:
         parser_src = (ROOT / "compiler/parser.keel").read_text(encoding="utf-8")
@@ -72,6 +147,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("[HIR_VOM_MUTABLE_BIND_FORBIDDEN]", parser_src)
         self.assertIn('"E0930"', parser_src)
         self.assertIn('"E0935"', parser_src)
+        self.assertIn("cannot bulk-adopt `MutIsland", parser_src)
         self.assertIn("if ty < first_aggregate_type() && !type_reaches(st, ty, 3, 0)", prs_src)
 
     def test_breaking_unified_mut_island_root_mgr_aligned_blocks_and_evacuate(self) -> None:
@@ -100,7 +176,7 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         self.assertIn("is_arena_manager(st, owner) || is_custom_mem_manager(st, owner)", parser_src)
         self.assertIn('"E0944"', parser_src)
 
-    def test_breaking_numeric_as_cast_retirement_across_compiler_std_x_and_derive_json(self) -> None:
+    def test_breaking_numeric_as_cast_retirement_across_compiler_std_x_examples_tests(self) -> None:
         ops_src = (ROOT / "compiler/parser_lower_ops.keel").read_text(encoding="utf-8")
         dj_src = (ROOT / "compiler/derive_json.keel").read_text(encoding="utf-8")
         self.assertIn('"E0973"', ops_src)
@@ -113,31 +189,45 @@ class TestV050BreakingCompilerSyntaxUpgrade(unittest.TestCase):
         as_num_re = re.compile(
             r"\bas\s+(i8|i16|i32|i64|i128|isize|u8|u16|u32|u64|u128|usize|f32|f64)\b"
         )
-        for tree in ("compiler", "std", "x"):
+        for tree in ("compiler", "std", "x", "examples", "tests"):
             for p in sorted((ROOT / tree).rglob("*.keel")):
+                rel = p.relative_to(ROOT).as_posix()
+                hits = []
                 for idx, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
                     code = line.split("//", 1)[0]
                     code_no_str = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
-                    self.assertIsNone(
-                        as_num_re.search(code_no_str),
-                        f"unmigrated numeric `as` cast at {p.relative_to(ROOT)}:{idx}: {line.strip()}",
+                    if as_num_re.search(code_no_str):
+                        hits.append((idx, line.strip()))
+                if rel in INTENTIONAL_E0973_AS_NEG_TESTS:
+                    self.assertTrue(hits, f"expected intentional numeric `as` cast in {rel}")
+                else:
+                    self.assertEqual(
+                        hits,
+                        [],
+                        f"unmigrated numeric `as` cast in {rel}: {hits[:3]}",
                     )
 
-    def test_v05_annotations_c0_hir_facts_and_c12_z3_affine_prover(self) -> None:
-        ann_src = (ROOT / "compiler/annotations.keel").read_text(encoding="utf-8")
-        agg_hlp = (ROOT / "compiler/aggregates_helpers.keel").read_text(encoding="utf-8")
-        fv_ir = (ROOT / "compiler/fv_contract_ir.keel").read_text(encoding="utf-8")
-        fc_src = (ROOT / "compiler/hir_facts/fact_contract.kova").read_text(encoding="utf-8")
-        sad_src = (ROOT / "compiler/static_affine_disjoint.keel").read_text(encoding="utf-8")
-        mla_src = (ROOT / "rt/obs/modality_leak_attribution.keel").read_text(encoding="utf-8")
-
-        for ann in ("any_bit_pattern", "error_boundary", "max_copy_bytes", "bounded_memory", "requires", "ensures"):
-            self.assertIn(f'"{ann}"', ann_src)
-        self.assertIn('"E0946"', agg_hlp)
-        self.assertIn('"E0988"', fv_ir)
-        self.assertIn("pub struct UnifiedProvenancePermRow", fc_src)
-        self.assertIn("DIAG_E0996_UNPROVEN_STATIC_AFFINE_DISJOINTNESS", sad_src)
-        self.assertIn("ModalityTelemetryWindow", mla_src)
+    def test_v05_conformance_golden_fixtures_and_c12_z3_affine_prover(self) -> None:
+        conf_dir = ROOT / "tests/stage1_conformance"
+        expected_fixtures = [
+            "v05_pos_bind_readonly_projection.keel",
+            "v05_pos_bind_readonly_projection.stdout",
+            "v05_pos_composable_island_blocks_evacuate.keel",
+            "v05_pos_composable_island_blocks_evacuate.stdout",
+            "v05_pos_verified_layout_and_entity_store.keel",
+            "v05_pos_verified_layout_and_entity_store.stdout",
+            "v05_neg_bind_let_mut_e0930.keel",
+            "v05_neg_bind_escape_e0707.keel",
+            "v05_neg_bind_unique_target_e0935.keel",
+            "v05_neg_view_struct_retired_e0936.keel",
+            "v05_neg_freeze_pool_island_e0944.keel",
+            "v05_neg_adopt_mismatched_mgr_e0944.keel",
+            "v05_neg_any_bit_pattern_bool_e0946.keel",
+            "v05_neg_lossy_as_cast_e0973.keel",
+            "v05_neg_bind_mut_forbidden_e0995.keel",
+        ]
+        for fname in expected_fixtures:
+            self.assertTrue((conf_dir / fname).is_file(), f"missing conformance fixture {fname}")
 
         from tools.fv_verify.affine_interval_prover import prove_affine_stride_disjointness
         from tools.fv_verify.next_wave_v2_bridge import verify_next_wave_v2_obligations

@@ -34,14 +34,14 @@ import rt.sync.{sync_lock_with_slowpath_obs, sync_unlock_to_trampoline}
 @no_alloc
 @no_suspend
 fn verify_mutex_fast_slow_poison_and_cancel_forwarding() -> bool {
-    let m0 = init_rt_mutex(55 as u64)
-    let ring0 = init_producer_ring_header(0 as u32, 16 as u32, 4096 as usize, 65536 as u64)
+    let m0 = init_rt_mutex(builtin.lossy_to[u64](55))
+    let ring0 = init_producer_ring_header(builtin.lossy_to[u32](0), builtin.lossy_to[u32](16), builtin.lossy_to[usize](4096), builtin.lossy_to[u64](65536))
 
     // 1. Uncontended fast path: acquires immediately with ZERO `obs_ring` writes!
-    let fast = sync_lock_with_slowpath_obs(m0, ring0, 10 as u64, 1 as u64, 0 as u16, 1000 as u64)
+    let fast = sync_lock_with_slowpath_obs(m0, ring0, builtin.lossy_to[u64](10), builtin.lossy_to[u64](1), builtin.lossy_to[u16](0), builtin.lossy_to[u64](1000))
     if fast.emitted_slow_event ||
-    fast.obs_ring.write_seq != (0 as u64) ||
-    fast.mutex.holder_task_id != (10 as u64) {
+    fast.obs_ring.write_seq != (builtin.lossy_to[u64](0)) ||
+    fast.mutex.holder_task_id != (builtin.lossy_to[u64](10)) {
         return false
     }
 
@@ -49,31 +49,31 @@ fn verify_mutex_fast_slow_poison_and_cancel_forwarding() -> bool {
     let slow_a = sync_lock_with_slowpath_obs(
         fast.mutex,
         fast.obs_ring,
-        20 as u64,
-        1 as u64,
-        0 as u16,
-        2000 as u64,
+        builtin.lossy_to[u64](20),
+        builtin.lossy_to[u64](1),
+        builtin.lossy_to[u16](0),
+        builtin.lossy_to[u64](2000),
     )
     if !slow_a.emitted_slow_event ||
-    slow_a.obs_ring.write_seq != (1 as u64) ||
+    slow_a.obs_ring.write_seq != (builtin.lossy_to[u64](1)) ||
     slow_a.last_event.op_code != event_op_code(SemanticEventOp.LockWaitBegin) {
         return false
     }
-    let acq_a = mutex_lock_or_enqueue(fast.mutex, 20 as u64, 1 as u64)
-    let acq_b = mutex_lock_or_enqueue(acq_a.mutex, 30 as u64, 1 as u64)
+    let acq_a = mutex_lock_or_enqueue(fast.mutex, builtin.lossy_to[u64](20), builtin.lossy_to[u64](1))
+    let acq_b = mutex_lock_or_enqueue(acq_a.mutex, builtin.lossy_to[u64](30), builtin.lossy_to[u64](1))
 
     // 3. Critical race: Owner `10` unlocks (`defer_claim_for_cancel_race = true` -> hands lock to `20`),
     //    AND `20` cancels before polling its wake slot!
     //    `mutex_cancel_waiter_or_forward` MUST detect `already_granted` and forward the lock to `30`!
     let unl1 = mutex_unlock_and_handoff(acq_b.mutex, true)
-    if !unl1.handed_off_to_waiter || unl1.woken_task_id != (20 as u64) {
+    if !unl1.handed_off_to_waiter || unl1.woken_task_id != (builtin.lossy_to[u64](20)) {
         return false
     }
     let fwd = mutex_cancel_waiter_or_forward(unl1.mutex, acq_a.ticket, false)
     if !fwd.handed_off_to_waiter ||
-    fwd.woken_task_id != (30 as u64) ||
-    fwd.mutex.holder_task_id != (30 as u64) ||
-    fwd.mutex.locked != (1 as u8) {
+    fwd.woken_task_id != (builtin.lossy_to[u64](30)) ||
+    fwd.mutex.holder_task_id != (builtin.lossy_to[u64](30)) ||
+    fwd.mutex.locked != (builtin.lossy_to[u8](1)) {
         return false
     }
 
@@ -81,58 +81,58 @@ fn verify_mutex_fast_slow_poison_and_cancel_forwarding() -> bool {
     //    observes `AcquiredPoisoned`, runs recovery commit, and subsequent acquirer sees `AcquiredClean`.
     let poisoned = mutex_trip_poison_on_abort(fwd.mutex)
     let unl2 = mutex_unlock_and_handoff(poisoned, false)
-    let acq_40 = mutex_lock_or_enqueue(unl2.mutex, 40 as u64, 1 as u64)
+    let acq_40 = mutex_lock_or_enqueue(unl2.mutex, builtin.lossy_to[u64](40), builtin.lossy_to[u64](1))
     if acq_40.status_code != mutex_status_code(MutexAcquireStatus.AcquiredPoisoned) {
         return false
     }
     let recovered = mutex_recover_poison_commit(acq_40.mutex)
     let unl3 = mutex_unlock_and_handoff(recovered, false)
-    let acq_50 = mutex_lock_or_enqueue(unl3.mutex, 50 as u64, 1 as u64)
+    let acq_50 = mutex_lock_or_enqueue(unl3.mutex, builtin.lossy_to[u64](50), builtin.lossy_to[u64](1))
     if acq_50.status_code != mutex_status_code(MutexAcquireStatus.AcquiredClean) {
         return false
     }
 
     // Trampoline bridge check when waiter is present.
-    let with_waiter = mutex_lock_or_enqueue(acq_50.mutex, 60 as u64, 1 as u64)
+    let with_waiter = mutex_lock_or_enqueue(acq_50.mutex, builtin.lossy_to[u64](60), builtin.lossy_to[u64](1))
     let tramp = sync_unlock_to_trampoline(with_waiter.mutex)
-    return tramp.active != (0 as u8) && tramp.task_id == (60 as u64)
+    return tramp.active != (builtin.lossy_to[u8](0)) && tramp.task_id == (builtin.lossy_to[u64](60))
 }
 
 @pure
 @no_alloc
 @no_suspend
 fn verify_semaphore_fifo_fairness_and_permit_forwarding() -> bool {
-    let s0 = init_rt_semaphore(88 as u64, 2 as u64, 4 as u64)
+    let s0 = init_rt_semaphore(builtin.lossy_to[u64](88), builtin.lossy_to[u64](2), builtin.lossy_to[u64](4))
 
     // Task 100 requests 3 permits (available = 2 -> queues at head).
-    let w1 = sem_acquire_or_enqueue(s0, 100 as u64, 1 as u64, 3 as u32)
+    let w1 = sem_acquire_or_enqueue(s0, builtin.lossy_to[u64](100), builtin.lossy_to[u64](1), builtin.lossy_to[u32](3))
     if w1.status_code != sem_status_code(SemAcquireStatus.EnqueuedWaiting) {
         return false
     }
 
     // Task 200 requests 1 permit: even though `available == 2 >= 1`, strict FIFO fairness
     // forbids barging ahead of Task 100!
-    let w2 = sem_acquire_or_enqueue(w1.sem, 200 as u64, 1 as u64, 1 as u32)
+    let w2 = sem_acquire_or_enqueue(w1.sem, builtin.lossy_to[u64](200), builtin.lossy_to[u64](1), builtin.lossy_to[u32](1))
     if w2.status_code != sem_status_code(SemAcquireStatus.EnqueuedWaiting) ||
-    w2.sem.available_permits != (2 as u64) {
+    w2.sem.available_permits != (builtin.lossy_to[u64](2)) {
         return false
     }
 
     // Release 1 permit (`available` becomes 3, `defer_claim_for_cancel_race = true`):
     // Task 100 (needing 3) is granted all 3 permits (`available == 0`).
-    let rel1 = sem_release_and_handoff(w2.sem, 1 as u32, true)
-    if rel1.woken_waiter_count != (1 as u32) ||
-    rel1.first_woken_task_id != (100 as u64) ||
-    rel1.sem.available_permits != (0 as u64) {
+    let rel1 = sem_release_and_handoff(w2.sem, builtin.lossy_to[u32](1), true)
+    if rel1.woken_waiter_count != (builtin.lossy_to[u32](1)) ||
+    rel1.first_woken_task_id != (builtin.lossy_to[u64](100)) ||
+    rel1.sem.available_permits != (builtin.lossy_to[u64](0)) {
         return false
     }
 
     // Now Task 100 times out concurrently with that grant!
     // `sem_cancel_waiter_or_forward` forwards all 3 permits -> wakes Task 200 (1 permit) AND leaves 2 permits free!
     let fwd = sem_cancel_waiter_or_forward(rel1.sem, w1.ticket, true)
-    return fwd.woken_waiter_count == (1 as u32) &&
-    fwd.first_woken_task_id == (200 as u64) &&
-    fwd.sem.available_permits == (2 as u64)
+    return fwd.woken_waiter_count == (builtin.lossy_to[u32](1)) &&
+    fwd.first_woken_task_id == (builtin.lossy_to[u64](200)) &&
+    fwd.sem.available_permits == (builtin.lossy_to[u64](2))
 }
 
 @pure
@@ -140,67 +140,67 @@ fn verify_semaphore_fifo_fairness_and_permit_forwarding() -> bool {
 @no_suspend
 fn verify_bounded_rendezvous_channel_and_oneshot() -> bool {
     // 1. Zero-buffer synchronous rendezvous (`capacity == 0`):
-    let rz0 = init_bounded_channel_4(1 as u64, 0 as u32)
-    let s_park = chan_send(rz0, 301 as u64, 1 as u64, 0xCAFE as u64)
+    let rz0 = init_bounded_channel_4(builtin.lossy_to[u64](1), builtin.lossy_to[u32](0))
+    let s_park = chan_send(rz0, builtin.lossy_to[u64](301), builtin.lossy_to[u64](1), builtin.lossy_to[u64](0xCAFE))
     if s_park.status_code != chan_status_code(ChanOpStatus.ParkedWaiting) {
         return false
     }
-    let r_pair = chan_recv(s_park.chan, 302 as u64, 1 as u64)
+    let r_pair = chan_recv(s_park.chan, builtin.lossy_to[u64](302), builtin.lossy_to[u64](1))
     if r_pair.status_code != chan_status_code(ChanOpStatus.CompletedImmediate) ||
-    r_pair.item_u64 != (0xCAFE as u64) ||
-    r_pair.woken_sender_task_id != (301 as u64) {
+    r_pair.item_u64 != (builtin.lossy_to[u64](0xCAFE)) ||
+    r_pair.woken_sender_task_id != (builtin.lossy_to[u64](301)) {
         return false
     }
 
     // 2. Bounded channel (`capacity == 2`) + close-drain semantics:
-    let bc0 = init_bounded_channel_4(2 as u64, 2 as u32)
-    let b1 = chan_send(bc0, 401 as u64, 1 as u64, 111 as u64)
-    let b2 = chan_send(b1.chan, 401 as u64, 1 as u64, 222 as u64)
+    let bc0 = init_bounded_channel_4(builtin.lossy_to[u64](2), builtin.lossy_to[u32](2))
+    let b1 = chan_send(bc0, builtin.lossy_to[u64](401), builtin.lossy_to[u64](1), builtin.lossy_to[u64](111))
+    let b2 = chan_send(b1.chan, builtin.lossy_to[u64](401), builtin.lossy_to[u64](1), builtin.lossy_to[u64](222))
     // 3rd send parks on full buffer (`333`).
-    let b3 = chan_send(b2.chan, 402 as u64, 1 as u64, 333 as u64)
+    let b3 = chan_send(b2.chan, builtin.lossy_to[u64](402), builtin.lossy_to[u64](1), builtin.lossy_to[u64](333))
     if b3.status_code != chan_status_code(ChanOpStatus.ParkedWaiting) {
         return false
     }
     // Receiver pops `111` -> automatically promotes parked sender `402`'s `333` into buffer and wakes `402`!
-    let pop1 = chan_recv(b3.chan, 501 as u64, 1 as u64)
-    if pop1.item_u64 != (111 as u64) || pop1.woken_sender_task_id != (402 as u64) {
+    let pop1 = chan_recv(b3.chan, builtin.lossy_to[u64](501), builtin.lossy_to[u64](1))
+    if pop1.item_u64 != (builtin.lossy_to[u64](111)) || pop1.woken_sender_task_id != (builtin.lossy_to[u64](402)) {
         return false
     }
     // Close channel while `222` and `333` are still buffered:
     // new sends fail with `ChannelClosed`, while receivers drain `222` and `333` before `ClosedAndDrained`!
     let closed = chan_close(pop1.chan)
-    let send_after_close = chan_send(closed.chan, 403 as u64, 1 as u64, 444 as u64)
+    let send_after_close = chan_send(closed.chan, builtin.lossy_to[u64](403), builtin.lossy_to[u64](1), builtin.lossy_to[u64](444))
     if send_after_close.status_code != chan_status_code(ChanOpStatus.ChannelClosed) {
         return false
     }
-    let pop2 = chan_recv(closed.chan, 501 as u64, 1 as u64)
-    let pop3 = chan_recv(pop2.chan, 501 as u64, 1 as u64)
-    let pop_eof = chan_recv(pop3.chan, 501 as u64, 1 as u64)
-    if pop2.item_u64 != (222 as u64) ||
-    pop3.item_u64 != (333 as u64) ||
+    let pop2 = chan_recv(closed.chan, builtin.lossy_to[u64](501), builtin.lossy_to[u64](1))
+    let pop3 = chan_recv(pop2.chan, builtin.lossy_to[u64](501), builtin.lossy_to[u64](1))
+    let pop_eof = chan_recv(pop3.chan, builtin.lossy_to[u64](501), builtin.lossy_to[u64](1))
+    if pop2.item_u64 != (builtin.lossy_to[u64](222)) ||
+    pop3.item_u64 != (builtin.lossy_to[u64](333)) ||
     pop_eof.status_code != chan_status_code(ChanOpStatus.ClosedAndDrained) {
         return false
     }
 
     // 3. `OneshotSlot`: retryable failure wakes waiters & allows retry; completion broadcasts & seals!
-    let os0 = init_oneshot_slot(9 as u64)
+    let os0 = init_oneshot_slot(builtin.lossy_to[u64](9))
     let os_w = oneshot_subscribe_waiter(
-        oneshot_subscribe_waiter(os0, 601 as u64, 1 as u64),
-        602 as u64,
-        1 as u64,
+        oneshot_subscribe_waiter(os0, builtin.lossy_to[u64](601), builtin.lossy_to[u64](1)),
+        builtin.lossy_to[u64](602),
+        builtin.lossy_to[u64](1),
     )
     let fail_retry = oneshot_fail_disposition(os_w, true)
     if !fail_retry.accepted ||
-    fail_retry.woken_waiter_count != (2 as u32) ||
+    fail_retry.woken_waiter_count != (builtin.lossy_to[u32](2)) ||
     fail_retry.slot.state_code != oneshot_state_code(OneshotState.FailedRetryable) {
         return false
     }
-    let os_w2 = oneshot_subscribe_waiter(fail_retry.slot, 603 as u64, 1 as u64)
-    let done = oneshot_complete_value(os_w2, 7777 as u64)
-    let dup = oneshot_complete_value(done.slot, 8888 as u64)
+    let os_w2 = oneshot_subscribe_waiter(fail_retry.slot, builtin.lossy_to[u64](603), builtin.lossy_to[u64](1))
+    let done = oneshot_complete_value(os_w2, builtin.lossy_to[u64](7777))
+    let dup = oneshot_complete_value(done.slot, builtin.lossy_to[u64](8888))
     return done.accepted &&
-    done.woken_waiter_count == (1 as u32) &&
-    done.slot.value_u64 == (7777 as u64) &&
+    done.woken_waiter_count == (builtin.lossy_to[u32](1)) &&
+    done.slot.value_u64 == (builtin.lossy_to[u64](7777)) &&
     !dup.accepted
 }
 
