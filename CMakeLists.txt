@@ -73,6 +73,7 @@ option(KEEL_BOOTSTRAP_FROM_SEED
     ON)
 option(KEEL_ENABLE_SLOW_BOOTSTRAP_TEST "Run the full cold-seed bootstrap dependency test" OFF)
 option(KEEL_LINUX_CI_TEST_SHARDS "Split the golden tests and apply Linux CI scheduling costs" OFF)
+option(KEEL_SPLIT_SLOW_CTESTS "Split heavy end-to-end CTest suites into parallel shards" OFF)
 option(KEEL_LLVM_RELEASE
     "Require static LLVM and LLD with only the host and WebAssembly target families for Release builds"
     OFF)
@@ -2366,7 +2367,15 @@ if(KEEL_NODE_EXECUTABLE)
             add_test(NAME keelc_direct_backend_tests COMMAND "${Python3_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_direct_backend.py"
                 "${_keel_public_exe}" "${KEEL_NODE_EXECUTABLE}")
-            keel_add_wasm_node_test(keelc_wasm_layered_node_tests layered)
+            if(KEEL_SPLIT_SLOW_CTESTS)
+                foreach(shard RANGE 1 3)
+                    keel_add_wasm_node_test(keelc_wasm_layered_node_tests_${shard} layered-${shard})
+                    set_tests_properties(keelc_wasm_layered_node_tests_${shard}
+                        PROPERTIES COST 24 PROCESSORS 1)
+                endforeach()
+            else()
+                keel_add_wasm_node_test(keelc_wasm_layered_node_tests layered)
+            endif()
             add_test(NAME keelc_wasm_ai_split_e2e_tests COMMAND "${KEEL_NODE_EXECUTABLE}"
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_ai_split_e2e.mjs" "${_keel_public_exe}")
             if(KEEL_HAS_RUNTIME_wasip2)
@@ -2388,6 +2397,18 @@ function(keel_add_migrated_l3_test suite)
     add_test(NAME keelc_${suite}_tests
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_${suite}.py"
                 ${ARGN})
+endfunction()
+
+function(keel_add_migrated_l3_shard suite shard count cost)
+    add_test(NAME keelc_${suite}_tests_${shard}
+        COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/run_unittest_shard.py"
+                --suite "${suite}" --compiler "${_keel_public_exe}"
+                --shard "${shard}/${count}")
+    set_tests_properties(keelc_${suite}_tests_${shard} PROPERTIES
+        COST ${cost}
+        PROCESSORS 1
+        ENVIRONMENT "KEEL_TEST_TMP_PARENT=${CMAKE_CURRENT_BINARY_DIR}/it")
 endfunction()
 
 function(keel_check_l3_llvm_tool result executable)
@@ -2514,10 +2535,23 @@ foreach(suite IN ITEMS dwarf_debug llvm_ir_contracts)
     keel_add_migrated_l3_test(${suite} "${_keel_public_exe}" --llvm-opt "${KEEL_L3_LLVM_OPT}")
 endforeach()
 
-foreach(suite IN ITEMS build_system doc_tool ephemeral_probe governance_cli lint_check llvm_perf
-                       obs_agent_stream obs_manifest_gov runtime wasm_size_timings wasm_split)
+set(_keel_parallel_migrated_l3_suites
+    build_system doc_tool ephemeral_probe governance_cli lint_check llvm_perf
+    obs_agent_stream obs_manifest_gov runtime wasm_size_timings wasm_split)
+if(KEEL_SPLIT_SLOW_CTESTS)
+    list(REMOVE_ITEM _keel_parallel_migrated_l3_suites build_system lint_check)
+endif()
+foreach(suite IN LISTS _keel_parallel_migrated_l3_suites)
     keel_add_migrated_l3_test(${suite} "${_keel_public_exe}")
 endforeach()
+if(KEEL_SPLIT_SLOW_CTESTS)
+    foreach(shard RANGE 1 4)
+        keel_add_migrated_l3_shard(lint_check ${shard} 4 58)
+    endforeach()
+    foreach(shard RANGE 1 3)
+        keel_add_migrated_l3_shard(build_system ${shard} 3 32)
+    endforeach()
+endif()
 
 foreach(suite IN ITEMS frontend global_cache pipeline)
     keel_add_migrated_l3_test(${suite})
@@ -2763,12 +2797,18 @@ set_tests_properties(keelc_stackless_coro_tests PROPERTIES TIMEOUT 180)
 if(KEEL_LINUX_CI_TEST_SHARDS)
     # Wall times rounded from CI run 47804971234. CTest starts heavier tests first.
     set_tests_properties(keelc_ephemeral_probe_tests PROPERTIES COST 270)
-    set_tests_properties(keelc_lint_check_tests PROPERTIES COST 230)
+    if(TEST keelc_lint_check_tests)
+        set_tests_properties(keelc_lint_check_tests PROPERTIES COST 230)
+    endif()
     set_tests_properties(keelc_global_cache_tests PROPERTIES COST 195)
     if(TEST keelc_build_system_native)
         set_tests_properties(keelc_build_system_native PROPERTIES COST 130)
     endif()
-    set_tests_properties(keelc_bootstrap_dependencies keelc_build_system_tests PROPERTIES COST 95)
+    if(TEST keelc_build_system_tests)
+        set_tests_properties(keelc_bootstrap_dependencies keelc_build_system_tests PROPERTIES COST 95)
+    else()
+        set_tests_properties(keelc_bootstrap_dependencies PROPERTIES COST 95)
+    endif()
     set_tests_properties(keelc_tooling_ffi_tests PROPERTIES COST 70)
     set_tests_properties(keelc_doc_tool_tests keelc_native_runtime_search PROPERTIES COST 55)
     if(TEST keelc_wasm_layered_node_tests)

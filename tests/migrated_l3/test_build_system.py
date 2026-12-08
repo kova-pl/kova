@@ -831,19 +831,42 @@ pub fn build(mut b: Build) -> void {
 
 
 class CacheCliTests(Case):
+    _seed_temporary: tempfile.TemporaryDirectory | None = None
+    _seed_cache: Path | None = None
+
     def seed_cache(self) -> Path:
-        """Populate a dedicated cache root using a public cache-producing path."""
-        source = self.work / "cache-source"
-        seed_env = {
-            **self.env,
-            "KEEL_GLOBAL_CACHE_DIR": str(source),
-            "KEEL_LOCAL_CACHE_DIR": str(self.work / "seed-local-cache"),
-        }
-        self.ok(["wasm", "pack-base", "--target=wasm32-unknown-unknown",
-                 f"--out={self.work / 'seed-output'}", "--include=keel_rt_core"], env=seed_env)
+        """Copy the one class-scoped seed into this test's private cache root."""
+        test_class = type(self)
+        if test_class._seed_cache is None:
+            if test_class._seed_temporary is None:
+                test_class._seed_temporary = tempfile.TemporaryDirectory(
+                    prefix="keel-build-cache-seed-"
+                )
+                test_class.addClassCleanup(test_class._seed_temporary.cleanup)
+            seed_root = Path(test_class._seed_temporary.name)
+            source = seed_root / "global-cache"
+            work = seed_root / "work"
+            work.mkdir()
+            seed_env = {
+                **self.env,
+                "KEEL_GLOBAL_CACHE_DIR": str(source),
+                "KEEL_LOCAL_CACHE_DIR": str(seed_root / "local-cache"),
+                "HOME": str(seed_root / "home"),
+                "XDG_CACHE_HOME": str(seed_root / "home" / ".cache"),
+            }
+            Path(seed_env["HOME"]).mkdir()
+            Path(seed_env["XDG_CACHE_HOME"]).mkdir(parents=True)
+            self.ok(
+                ["wasm", "pack-base", "--target=wasm32-unknown-unknown",
+                 f"--out={seed_root / 'seed-output'}", "--include=keel_rt_core"],
+                cwd=work,
+                env=seed_env,
+            )
+            test_class._seed_cache = source
+
         global_cache = self.work / "cache-layout"
         for directory in ("cas", "ac"):
-            shutil.copytree(source / directory, global_cache / directory)
+            shutil.copytree(test_class._seed_cache / directory, global_cache / directory)
         return global_cache
 
     def test_cache_info_reports_real_counts(self) -> None:

@@ -12,6 +12,25 @@ const fixtures = fileURLToPath(new URL("fixtures/", import.meta.url))
 const browserTarget = "wasm32-unknown-unknown"
 const decoder = new TextDecoder()
 const hash = bytes => createHash("sha256").update(bytes).digest("hex")
+const layeredGroups = {
+  "layered-1": ["layered", "stage1ComptimeLoop", "genericHomes"],
+  "layered-2": ["externalBase", "trappedWaker", "layeredBuffer"],
+  "layered-3": ["nestedSuspension", "selectiveLazyType", "entryResultLayouts"],
+}
+const layeredOriginalOrder = [
+  "layered", "externalBase", "nestedSuspension", "stage1ComptimeLoop",
+  "selectiveLazyType", "genericHomes", "entryResultLayouts", "trappedWaker",
+  "layeredBuffer",
+]
+const layeredUnion = Object.values(layeredGroups).flat()
+const layeredSelection = target === "layered"
+  ? [...layeredUnion].sort((left, right) =>
+      layeredOriginalOrder.indexOf(left) - layeredOriginalOrder.indexOf(right))
+  : layeredGroups[target]
+if (target.startsWith("layered-") && layeredSelection === undefined) {
+  console.error(`unknown layered selector: ${target}`)
+  process.exit(2)
+}
 
 function cli(compiler, args, cwd, env = {}) {
   const result = spawnSync(compiler, args, {
@@ -808,6 +827,52 @@ pub fn read() -> i64 {
   assert.equal(await loader.run(), 42n)
 }
 
+const LAYERED_SCENARIO_GROUPS = {
+  layered: {
+    run: (compiler, work, t, stage1) => layered(compiler, work, t),
+  },
+  externalBase: {
+    run: (compiler, work, t, stage1) => externalBase(compiler, work, t, stage1),
+    title: "immutable base across live application revisions",
+  },
+  nestedSuspension: {
+    run: (compiler, work, t, stage1) => nestedSuspension(compiler, work),
+  },
+  stage1ComptimeLoop: {
+    run: (compiler, work, t, stage1) => stage1ComptimeLoop(compiler, work),
+    title: "Stage-1 compile-time loop in a layered app",
+    requiresStage1: true,
+  },
+  selectiveLazyType: {
+    run: (compiler, work, t, stage1) => selectiveLazyType(compiler, work),
+  },
+  genericHomes: {
+    run: (compiler, work, t, stage1) => genericHomes(compiler, work, stage1),
+  },
+  entryResultLayouts: {
+    run: (compiler, work, t, stage1) => entryResultLayouts(compiler, work),
+  },
+  trappedWaker: {
+    run: (compiler, work, t, stage1) => trappedWaker(compiler, work, stage1),
+  },
+  layeredBuffer: {
+    run: (compiler, work, t, stage1) => layeredBuffer(compiler, work, stage1),
+    title: "byte buffer runtime links through a lazy chunk",
+  },
+}
+
+async function runLayeredSelection(compiler, work, t, stage1) {
+  for (const name of layeredSelection) {
+    const scenario = LAYERED_SCENARIO_GROUPS[name]
+    assert.ok(scenario, name)
+    if (scenario.requiresStage1 && !stage1) continue
+    if (scenario.title)
+      await t.test(scenario.title, subtest => scenario.run(compiler, work, subtest, stage1))
+    else
+      await scenario.run(compiler, work, t, stage1)
+  }
+}
+
 for (const compiler of compilers) {
   test(`${basename(compiler)} ${target}`, async t => {
     const wasm64Probe = Uint8Array.of(
@@ -824,18 +889,9 @@ for (const compiler of compilers) {
       const version = spawnSync(compiler, ["--version"], {cwd: work, encoding: "utf8"})
       assert.ifError(version.error)
       const stage1 = version.status === 0 && version.stdout.includes("(stage1 self-hosted)")
-      if (target === "layered") {
-        await layered(compiler, work, t)
-        await t.test("immutable base across live application revisions", async t => externalBase(compiler, work, t, stage1))
-        await nestedSuspension(compiler, work)
-        if (stage1)
-          await t.test("Stage-1 compile-time loop in a layered app", () => stage1ComptimeLoop(compiler, work))
-        await selectiveLazyType(compiler, work)
-        await genericHomes(compiler, work, stage1)
-        await entryResultLayouts(compiler, work)
-        await trappedWaker(compiler, work, stage1)
-        await t.test("byte buffer runtime links through a lazy chunk", () => layeredBuffer(compiler, work, stage1))
-      } else {
+      if (layeredSelection !== undefined)
+        await runLayeredSelection(compiler, work, t, stage1)
+      else {
         await standaloneBridge(compiler, work)
         await standalone(compiler, work, stage1)
         if (target === browserTarget) {
