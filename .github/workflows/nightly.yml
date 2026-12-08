@@ -182,7 +182,7 @@ jobs:
           echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
             | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 make perl xz-utils ccache \
+          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 make perl xz-utils zstd ccache \
             clang-23 lld-23 llvm-23 libclang-rt-23-dev
           echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
 
@@ -190,23 +190,19 @@ jobs:
         id: linux-llvm-cache
         uses: actions/cache/restore@v5
         with:
-          path: |
-            ${{ runner.temp }}/keel-llvm-static-sdk
-            ${{ runner.temp }}/keel-musl-sysroot
-          key: ${{ matrix.job }}-llvm-23.1.6-musl-static-v1-${{ hashFiles('scripts/setup_posix_static_llvm.sh') }}
+          path: ${{ runner.temp }}/kova-toolchain-sdk-${{ matrix.target }}
+          key: ${{ matrix.job }}-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
 
       - name: Build or verify static musl + pruned LLVM 23 SDK
         run: |
-          bash scripts/setup_posix_static_llvm.sh --target "$RELEASE_TARGET"
-          printf 'KOVA_STATIC_TOOLCHAIN_SYSROOT=%s/lib\n' "$RUNNER_TEMP/keel-musl-sysroot" >> "$GITHUB_ENV"
+          python3 scripts/fetch_toolchain_sdk.py --target "$RELEASE_TARGET" \
+            --dest "$RUNNER_TEMP/kova-toolchain-sdk-$RELEASE_TARGET" --github-env
 
       - name: Save static musl + pruned LLVM 23 SDK
         if: steps.linux-llvm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
-          path: |
-            ${{ runner.temp }}/keel-llvm-static-sdk
-            ${{ runner.temp }}/keel-musl-sysroot
+          path: ${{ runner.temp }}/kova-toolchain-sdk-${{ matrix.target }}
           key: ${{ steps.linux-llvm-cache.outputs.cache-primary-key }}
 
       - uses: actions/setup-node@v4
@@ -220,7 +216,7 @@ jobs:
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
           KEEL_BRIDGE_WORKER_CACHE_DIR: ${{ runner.temp }}/kova-ci-bridge-workers
-          NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'cmake/**', 'scripts/gen_backend_rsp.py', 'scripts/setup_posix_static_llvm.sh') }}
+          NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'cmake/**', 'scripts/gen_backend_rsp.py', 'toolchain-sdk.lock.json') }}
         run: |
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --github-output
           # The native artifacts depend on the installed compiler and LLVM/LLD.
@@ -554,7 +550,7 @@ jobs:
       - name: Install build tools and LLVM
         run: |
           test "$(uname -m)" = arm64
-          brew install cmake ninja llvm@23 openssl@3 ccache
+          brew install cmake ninja llvm@23 openssl@3 zstd ccache
           llvm_bin="$(brew --prefix llvm@23)/bin"
           test -x "$llvm_bin/clang" && test -x "$llvm_bin/clang++" || exit 1
           printf 'CC=%s/clang\nCXX=%s/clang++\n' "$llvm_bin" "$llvm_bin" >> "$GITHUB_ENV"
@@ -565,17 +561,17 @@ jobs:
         id: macos-llvm-cache
         uses: actions/cache/restore@v5
         with:
-          path: ${{ runner.temp }}/keel-llvm-static-sdk
-          key: macos-arm64-llvm-23.1.6-static-macos13-v1-${{ hashFiles('scripts/setup_posix_static_llvm.sh') }}
+          path: ${{ runner.temp }}/kova-toolchain-sdk-macos-arm64
+          key: macos-arm64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
 
       - name: Build or verify static pruned LLVM 23 SDK (macOS 13.0)
-        run: bash scripts/setup_posix_static_llvm.sh --target macos-arm64
+        run: python3 scripts/fetch_toolchain_sdk.py --target macos-arm64 --dest "$RUNNER_TEMP/kova-toolchain-sdk-macos-arm64" --github-env
 
       - name: Save static pruned LLVM 23 SDK (macOS 13.0)
         if: steps.macos-llvm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
-          path: ${{ runner.temp }}/keel-llvm-static-sdk
+          path: ${{ runner.temp }}/kova-toolchain-sdk-macos-arm64
           key: ${{ steps.macos-llvm-cache.outputs.cache-primary-key }}
 
       - uses: actions/setup-node@v4
@@ -690,22 +686,18 @@ jobs:
         id: llvm-cache
         uses: actions/cache/restore@v5
         with:
-          path: |
-            ${{ runner.temp }}/keel-llvm-sdk
-            ${{ runner.temp }}/keel-vcpkg-installed
-          key: windows-2022-x64-llvm-23.1.6-prebuilt-mt-v1
+          path: ${{ runner.temp }}/kova-toolchain-sdk-windows-x86_64
+          key: windows-x64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
 
       - name: Set up LLVM and LLD 23 with static dependencies
-        run: ./scripts/setup_windows_llvm.ps1
+        run: python scripts/fetch_toolchain_sdk.py --target windows-x86_64 --dest "$env:RUNNER_TEMP/kova-toolchain-sdk-windows-x86_64" --github-env
 
       - name: Save the LLVM SDK and static dependencies
         if: steps.llvm-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v5
         with:
-          path: |
-            ${{ runner.temp }}/keel-llvm-sdk
-            ${{ runner.temp }}/keel-vcpkg-installed
+          path: ${{ runner.temp }}/kova-toolchain-sdk-windows-x86_64
           key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
 
       - name: Install sccache
