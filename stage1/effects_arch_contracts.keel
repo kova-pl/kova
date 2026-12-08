@@ -1,0 +1,95 @@
+//! Experimental R9 & Formal Contract C9 (PSC 02 T2 + T8 + PSC-01/03):
+//! - KOV-1259 (PSC-03): 3-tier contract boundary (`E0985`) & hidden-FFI/IO layer isolation (`E0986`);
+//! - KOV-308 (T8): Minimal sound local scratch effect masking (`E0987`);
+//! - KOV-905 (RFC-0022): Contract clause purity hard error (`E0988`, avoiding `E0890` collision with `bmeta_decode.keel:660`).
+
+package keelc_stage1
+
+import state
+import hir_cfg
+import std.collections.{Vec}
+
+const CONTRACT_TIER_ENFORCED_EFFECT: i64 = 1
+const CONTRACT_TIER_VERIFIED_FACT: i64 = 2
+const CONTRACT_TIER_IGNORABLE_HINT: i64 = 3
+
+fn psc03_verify_tier_authorization(
+    diagnostics: Vec[HirDiagnostic],
+    contract_tier: i64,
+    has_proof_witness: bool,
+    requests_unsafe_or_alias_codegen_grant: bool,
+    pos: i64,
+) -> bool {
+    if requests_unsafe_or_alias_codegen_grant && (contract_tier == CONTRACT_TIER_IGNORABLE_HINT || !has_proof_witness) {
+        hir_diagnose(
+            diagnostics,
+            "E0985",
+            pos,
+            "optimization hints (`@inline`/`@likely`/`@cold`) or unproven claims cannot authorize backend memory, aliasing, or bounds assumptions",
+            "supply a Tier-2 verified witness (`ValidatedFrame`, `partition_mut`, or `TypedHIR` proof)",
+        )
+        return false
+    }
+    return true
+}
+
+fn psc03_verify_arch_layer_dependency(
+    diagnostics: Vec[HirDiagnostic],
+    layer_forbids_ambient_io_or_ffi: bool,
+    callee_has_hidden_ffi_or_callback_io: bool,
+    callee_name: String,
+    pos: i64,
+) -> bool {
+    if layer_forbids_ambient_io_or_ffi && callee_has_hidden_ffi_or_callback_io {
+        hir_diagnose(
+            diagnostics,
+            "E0986",
+            pos,
+            "architecture contract violation: restricted layer cannot invoke `" + callee_name + "` with hidden FFI or ambient I/O effect",
+            "inject capability explicitly at domain entry or keep core layer `@pure`",
+        )
+        return false
+    }
+    return true
+}
+
+fn t8_verify_local_effect_masking(
+    diagnostics: Vec[HirDiagnostic],
+    scratch_is_fresh_local: bool,
+    return_escapes_scratch_ref: bool,
+    has_cleanup_io_or_clock_read: bool,
+    caller_demands_no_alloc_no_trap_or_cse: bool,
+    pos: i64,
+) -> bool {
+    let can_mask_external_write = scratch_is_fresh_local && !return_escapes_scratch_ref && !has_cleanup_io_or_clock_read
+    if !can_mask_external_write || caller_demands_no_alloc_no_trap_or_cse {
+        hir_diagnose(
+            diagnostics,
+            "E0987",
+            pos,
+            "local scratch mutation masking (`NoExternalWrite`) does not prove `@no_alloc`, `@no_trap`, `@no_suspend`, or speculative CSE safety (or scratch reference escaped)",
+            "prove `@no_alloc` and trap-freedom independently before hoisting or entering `@no_alloc` scope",
+        )
+        return false
+    }
+    return true
+}
+
+fn rfc0022_verify_contract_clause_purity(
+    diagnostics: Vec[HirDiagnostic],
+    expr_is_pure_and_nosuspend: bool,
+    clause_name: String,
+    pos: i64,
+) -> bool {
+    if !expr_is_pure_and_nosuspend {
+        hir_diagnose(
+            diagnostics,
+            "E0988",
+            pos,
+            "formal contract clause `@" + clause_name + "` must be side-effect-free (`@pure` and `@no_suspend`)",
+            "use ghost mathematical `.view()` / `final(x)` projections instead of mutating or I/O calls",
+        )
+        return false
+    }
+    return true
+}
