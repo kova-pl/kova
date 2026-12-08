@@ -1,0 +1,131 @@
+//! Experimental R7 & Formal Contract C7 (PSC 02 T1 / KOV-1196, KOV-1203..1210):
+//! Syntax & Local Readability gates S01..S08 implemented as deterministic TypedHIR/lint checkers
+//! without bloating Kova's core surface grammar. Pure Kova module (zero C/Cxx additions).
+
+package keelc_stage1
+
+import state
+import hir_cfg
+import std.collections.{Vec}
+
+const S06_SUSPEND_NONE_PROVEN: i64 = 0
+const S06_SUSPEND_MAY_SUSPEND: i64 = 1
+const S06_SUSPEND_UNKNOWN_DYN: i64 = 2
+
+fn s02_verify_closed_error_catch(
+    diagnostics: Vec[HirDiagnostic],
+    is_closed_error_union: bool,
+    uses_anonymous_or_wildcard_catch: bool,
+    is_declared_error_boundary: bool,
+    pos: i64,
+) -> bool {
+    if is_closed_error_union && uses_anonymous_or_wildcard_catch && !is_declared_error_boundary {
+        hir_diagnose(
+            diagnostics,
+            "E0971",
+            pos,
+            "wildcard or anonymous `catch` on closed error union swallows newly added domain error variants and retry payloads",
+            "match each error variant explicitly or mark the outer presentation handler `@error_boundary`",
+        )
+        return false
+    }
+    return true
+}
+
+fn s03_verify_mandatory_context_key(
+    diagnostics: Vec[HirDiagnostic],
+    key_name: String,
+    key_is_mandatory: bool,
+    bound_in_enclosing_with_or_signature: bool,
+    pos: i64,
+) -> bool {
+    if key_is_mandatory && !bound_in_enclosing_with_or_signature {
+        hir_diagnose(
+            diagnostics,
+            "E0972",
+            pos,
+            "mandatory context key `" + key_name + "` required by callee `uses(" + key_name + ")` is not bound in scope",
+            "bind `" + key_name + "` via `with (" + key_name + ": value)` or declare `uses(" + key_name + ")` on caller",
+        )
+        return false
+    }
+    return true
+}
+
+fn s04_verify_numeric_conversion_spelling(
+    diagnostics: Vec[HirDiagnostic],
+    uses_legacy_as_operator: bool,
+    is_lossy_or_cross_sign: bool,
+    pos: i64,
+) -> bool {
+    if uses_legacy_as_operator && is_lossy_or_cross_sign {
+        hir_diagnose(
+            diagnostics,
+            "E0973",
+            pos,
+            "lossy or sign-changing `as` numeric conversion is forbidden",
+            "use `.try_to[T]()` for checked conversion, `builtin.truncate[T](x)` for truncation, or `builtin.bitcast[T](x)` for bit reinterpretation",
+        )
+        return false
+    }
+    return true
+}
+
+fn s06_verify_direct_async_critical_section(
+    diagnostics: Vec[HirDiagnostic],
+    holds_sync_lock_or_slot_lease: bool,
+    callee_suspend_class: i64,
+    callee_name: String,
+    pos: i64,
+) -> bool {
+    if holds_sync_lock_or_slot_lease && callee_suspend_class != S06_SUSPEND_NONE_PROVEN {
+        hir_diagnose(
+            diagnostics,
+            "E0975",
+            pos,
+            "cannot call potentially suspending function `" + callee_name + "` while holding synchronous lock or active slot lease",
+            "release the guard before the suspending call or constrain callee with `@no_suspend`",
+        )
+        return false
+    }
+    return true
+}
+
+fn s07_verify_result_option_destructuring(
+    diagnostics: Vec[HirDiagnostic],
+    is_result_of_option: bool,
+    silently_collapses_err_to_none: bool,
+    pos: i64,
+) -> bool {
+    if is_result_of_option && silently_collapses_err_to_none {
+        hir_diagnose(
+            diagnostics,
+            "E0976",
+            pos,
+            "collapsing `Result[Option[T], E]` into `None` erases real I/O or query error `E` as normal end-of-stream",
+            "use `while let Some(v) = try iter.next()` to propagate errors or exhaustive 3-arm `match` to handle `Err` explicitly",
+        )
+        return false
+    }
+    return true
+}
+
+fn s08_verify_generic_boundary_anchor(
+    diagnostics: Vec[HirDiagnostic],
+    is_handoff_boundary_without_value_witness: bool,
+    has_explicit_type_arg: bool,
+    fn_name: String,
+    pos: i64,
+) -> bool {
+    if is_handoff_boundary_without_value_witness && !has_explicit_type_arg {
+        hir_diagnose(
+            diagnostics,
+            "E0977",
+            pos,
+            "generic handoff boundary `" + fn_name + "` requires explicit type argument `[T]`",
+            "write `" + fn_name + "[TargetType](...)` so wire width and cross-worker contract are locally fixed",
+        )
+        return false
+    }
+    return true
+}
