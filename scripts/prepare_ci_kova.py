@@ -10,6 +10,13 @@ import subprocess
 import tempfile
 
 
+SEMVER_CORE = r"(?:0|[1-9][0-9]*)"
+PRERELEASE_ID = rf"(?:{SEMVER_CORE}|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)"
+RELEASE_VERSION = re.compile(
+    rf"{SEMVER_CORE}\.{SEMVER_CORE}\.{SEMVER_CORE}(?:-{PRERELEASE_ID}(?:\.{PRERELEASE_ID})*)?"
+)
+
+
 def main() -> None:
     setup_kova = Path(os.environ["SETUP_KOVA_PATH"])
     prefix = setup_kova.parent.parent if setup_kova.parent.name == "bin" else setup_kova.parent
@@ -18,7 +25,7 @@ def main() -> None:
         target = os.environ["SETUP_KOVA_TARGET"]
         digest = os.environ["SETUP_KOVA_DIGEST"]
         if (
-            not re.fullmatch(r"\d+\.\d+\.\d+", version)
+            not RELEASE_VERSION.fullmatch(version)
             or target not in {"linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64"}
             or not re.fullmatch(r"[0-9a-f]{64}", digest)
         ):
