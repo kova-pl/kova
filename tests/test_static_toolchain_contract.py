@@ -15,8 +15,11 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 SETUP_POSIX = ROOT / "scripts" / "setup_posix_static_llvm.sh"
 GEN_RSP = ROOT / "scripts" / "gen_backend_rsp.py"
+TOOLCHAIN_SDK_LOCK = ROOT / "toolchain-sdk.lock.json"
+FETCH_TOOLCHAIN_SDK = ROOT / "scripts" / "fetch_toolchain_sdk.py"
 RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
 NIGHTLY_YML = ROOT / ".github" / "workflows" / "nightly.yml"
+CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 class SetupPosixStaticLlvmTests(unittest.TestCase):
@@ -250,6 +253,21 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
         workflow = RELEASE_YML.read_text(encoding="utf-8")
         self.assertNotIn("kova-ci-cache/runtime", workflow)
         self.assertNotIn("runtime_action_key", workflow)
+
+    def test_windows_vcpkg_fallback_precedes_llvm_discovery(self):
+        cmake = self.cmake()
+        vcpkg = cmake.index("The pinned Windows SDK relocates vcpkg")
+        llvm = cmake.index("find_package(LLVM REQUIRED CONFIG HINTS")
+        self.assertLess(vcpkg, llvm)
+        fallback = cmake[vcpkg:llvm]
+        self.assertIn('list(PREPEND CMAKE_PREFIX_PATH "${_keel_vcpkg_static_prefix}")', fallback)
+        self.assertIn('if(NOT ZLIB_ROOT)', fallback)
+        self.assertIn('"${_keel_vcpkg_static_prefix}"', fallback)
+        self.assertIn("if(NOT CMAKE_TOOLCHAIN_FILE)", fallback)
+        self.assertIn('if(NOT TARGET zstd::libzstd_static)', fallback)
+        self.assertIn("find_library(_keel_vcpkg_zstd zstd", fallback)
+        self.assertIn('if(NOT TARGET LibXml2::LibXml2)', fallback)
+        self.assertIn("find_library(_keel_vcpkg_libxml2 libxml2", fallback)
 
 
 class GenBackendRspStaticTests(unittest.TestCase):

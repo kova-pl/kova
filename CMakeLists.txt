@@ -198,6 +198,49 @@ elseif(WIN32)
         "C:/msys64/clang64/lib/cmake/lld"
         "C:/msys64/ucrt64/lib/cmake/lld"
     )
+
+    # The pinned Windows SDK relocates vcpkg's static dependencies beside LLVM.
+    # LLVMConfig.cmake resolves ZLIB, zstd, and LibXml2 before importing its
+    # targets, so make those packages discoverable before find_package(LLVM).
+    set(_keel_vcpkg_static_prefix "")
+    if(VCPKG_INSTALLED_DIR)
+        set(_keel_vcpkg_static_prefix "${VCPKG_INSTALLED_DIR}/x64-windows-static")
+    elseif(DEFINED ENV{LLVM_ROOT} AND EXISTS "$ENV{LLVM_ROOT}/vcpkg-installed/x64-windows-static/lib")
+        set(_keel_vcpkg_static_prefix "$ENV{LLVM_ROOT}/vcpkg-installed/x64-windows-static")
+    endif()
+    if(_keel_vcpkg_static_prefix AND EXISTS "${_keel_vcpkg_static_prefix}/lib")
+        list(PREPEND CMAKE_PREFIX_PATH "${_keel_vcpkg_static_prefix}")
+        set(ZLIB_USE_STATIC_LIBS ON)
+        if(NOT ZLIB_ROOT)
+            set(ZLIB_ROOT "${_keel_vcpkg_static_prefix}")
+        endif()
+        if(NOT CMAKE_TOOLCHAIN_FILE)
+            if(NOT TARGET zstd::libzstd_static)
+                find_package(zstd CONFIG QUIET)
+            endif()
+            if(NOT TARGET zstd::libzstd_static)
+                find_library(_keel_vcpkg_zstd zstd
+                    PATHS "${_keel_vcpkg_static_prefix}/lib" NO_DEFAULT_PATH REQUIRED)
+                add_library(zstd::libzstd_static UNKNOWN IMPORTED GLOBAL)
+                set_target_properties(zstd::libzstd_static PROPERTIES
+                    IMPORTED_LOCATION "${_keel_vcpkg_zstd}"
+                    INTERFACE_INCLUDE_DIRECTORIES "${_keel_vcpkg_static_prefix}/include")
+            endif()
+            if(NOT TARGET LibXml2::LibXml2)
+                find_package(LibXml2 CONFIG QUIET)
+            endif()
+            if(NOT TARGET LibXml2::LibXml2)
+                find_library(_keel_vcpkg_libxml2 libxml2
+                    PATHS "${_keel_vcpkg_static_prefix}/lib" NO_DEFAULT_PATH REQUIRED)
+                find_path(_keel_vcpkg_libxml2_include libxml/parser.h
+                    PATHS "${_keel_vcpkg_static_prefix}/include" NO_DEFAULT_PATH REQUIRED)
+                add_library(LibXml2::LibXml2 UNKNOWN IMPORTED GLOBAL)
+                set_target_properties(LibXml2::LibXml2 PROPERTIES
+                    IMPORTED_LOCATION "${_keel_vcpkg_libxml2}"
+                    INTERFACE_INCLUDE_DIRECTORIES "${_keel_vcpkg_libxml2_include}")
+            endif()
+        endif()
+    endif()
 else()
     list(APPEND _keel_llvm_hints
         "/usr/lib/llvm-23/lib/cmake/llvm"
