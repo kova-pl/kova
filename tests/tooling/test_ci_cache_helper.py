@@ -423,7 +423,7 @@ class NativeKeysTests(RepositoryFixture):
         for path in (
             "compiler/compiler.keel", "compiler/asset.txt", "std/bytes.keel",
             "runtime/mem/arena.keel", "runtime/native/runtime.c", "runtime/mem/gc_pal.c",
-            "runtime/arch/atomic.ll", "runtime/abi/include/keel/runtime/rt_types.h",
+            "runtime/arch/atomic.ll", "runtime/abi/include/keel/runtime/rt.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_kir.c",
             "scripts/gen_backend_rsp.py", "cmake/host.cmake",
         ):
