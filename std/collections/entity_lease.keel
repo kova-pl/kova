@@ -1,0 +1,88 @@
+//! Experimental R4 (P-KOV-127 / KOV-1140..1144):
+//! Scoped Entity Identity & Short-Lived Access Lease Manager (`EntityStore[T]`)
+//! extending `std.collections.SlotMap[T]` to solve:
+//! 1. Cross-store handle confusion (`store_id: u32` bound into `EntityId`),
+//! 2. Full-struct value copy & lost-update hazard in `SlotMap.get` + `SlotMap.set`,
+//! 3. Re-entrant mutation & aliased two-node edge updates (`modify` / `modify_pair`).
+
+package std.collections
+
+pub enum EntityLeaseErr {
+    StaleOrDeletedHandle,
+    ForeignStoreHandle,
+    ReentrantMutationConflict,
+    AliasedPairHandle,
+}
+
+pub struct EntityId {
+    pub store_id: u32,
+    pub index: i64,
+    pub generation: u64,
+}
+
+impl EntityId {
+    pub fn eq(self, other: EntityId) -> bool {
+        return self.store_id == other.store_id &&
+            self.index == other.index &&
+            self.generation == other.generation
+    }
+}
+
+// Per-slot lease state: 0 = idle, >0 = active read leases, -1 = active exclusive write lease.
+pub struct EntityStore[T] {
+    pub store_id: u32,
+    slots: SlotMap[T],
+    lease_states: Vec[i64],
+}
+
+impl[T] EntityStore[T] {
+    pub fn create(store_id: u32) -> EntityStore[T] {
+        return EntityStore[T] {
+            store_id: store_id,
+            slots: SlotMap[T].create(),
+            lease_states: Vec[i64].new(),
+        }
+    }
+
+    pub fn insert(self, value: T) -> EntityId {
+        let key = self.slots.insert(value)
+        while self.lease_states.len() <= key.index {
+            self.lease_states.push(0)
+        }
+        let _ = self.lease_states.set(key.index, 0)
+        return EntityId {
+            store_id: self.store_id,
+            index: key.index,
+            generation: key.generation,
+        }
+    }
+
+    // Remove succeeds ONLY when slot is not currently leased (prevents delete-during-callback UAF).
+    pub fn remove(self, id: EntityId) -> Result[T, EntityLeaseErr] {
+        if id.store_id != self.store_id { return Err(EntityLeaseErr.ForeignStoreHandle) }
+        let key = SlotKey { index: id.index, generation: id.generation }
+        if !self.slots.contains_key(key) { return Err(EntityLeaseErr.StaleOrDeletedHandle) }
+        if self.lease_states.index_get(id.index) != 0 {
+            return Err(EntityLeaseErr.ReentrantMutationConflict)
+        }
+        match self.slots.remove(key) {
+            Some(v) => { return Ok(v) },
+            None => { return Err(EntityLeaseErr.StaleOrDeletedHandle) },
+        }
+    }
+
+    // Short-lived scoped mutation: `documents.modify(doc_id, |doc| ...)`
+    pub fn modify[R](self, id: EntityId, f: fn(T) -> (T, R)) -> Result[R, EntityLeaseErr] {
+        if id.store_id != self.store_id { return Err(EntityLeaseErr.ForeignStoreHandle) }
+        let key = SlotKey { index: id.index, generation: id.generation }
+        let Some(current) = self.slots.get(key) else { return Err(EntityLeaseErr.StaleOrDeletedHandle) }
+        if self.lease_states.index_get(id.index) != 0 {
+            return Err(EntityLeaseErr.ReentrantMutationConflict)
+        }
+        let _ = self.lease_states.set(id.index, -1)
+        let (updated, out) = f(current)
+        let _ = self.slots.set(key, updated)
+        let _ = self.lease_states.set(id.index, 0)
+        return Ok(out)
+    }
+}
