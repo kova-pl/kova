@@ -137,7 +137,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         self.assertIn("without thread support", guard_tail)
         self.assertIn("exit 1", guard_tail)
 
-    def test_linux_sdk_cache_keys_hash_setup_and_disable_restore_keys(self):
+    def test_sdk_cache_keys_hash_lockfile_and_disable_restore_keys(self):
         for workflow_path in (NIGHTLY_YML, RELEASE_YML):
             with self.subTest(workflow=workflow_path.name):
                 lines = workflow_path.read_text(encoding="utf-8").splitlines()
@@ -155,17 +155,17 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
                     step_text = "\n".join([line, *step])
                     if (
                         "uses: actions/cache/restore@v5" in step_text
-                        and "llvm-23.1.6-musl-static" in step_text
+                        and "toolchain-sdk-v1" in step_text
                     ):
                         restore_steps.append(step_text)
 
                 self.assertGreater(
                     len(restore_steps), 0,
-                    f"expected a musl-static restore step in {workflow_path.name}",
+                    f"expected a toolchain SDK restore step in {workflow_path.name}",
                 )
                 for restore in restore_steps:
                     self.assertIn(
-                        "hashFiles('scripts/setup_posix_static_llvm.sh')", restore
+                        "hashFiles('toolchain-sdk.lock.json')", restore
                     )
                     self.assertNotIn("restore-keys", restore)
 
@@ -244,7 +244,7 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
         )
         self.assertIsNotNone(native_hash)
         entries = {item.strip().strip("'") for item in native_hash.group(1).split(",")}
-        for required in ("CMakeLists.txt", "scripts/setup_posix_static_llvm.sh"):
+        for required in ("CMakeLists.txt", "toolchain-sdk.lock.json"):
             self.assertIn(required, entries)
         self.assertIn("--github-output", workflow)
         self.assertIn("runtime_action_key", workflow)
@@ -268,6 +268,62 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
         self.assertIn("find_library(_keel_vcpkg_zstd zstd", fallback)
         self.assertIn('if(NOT TARGET LibXml2::LibXml2)', fallback)
         self.assertIn("find_library(_keel_vcpkg_libxml2 libxml2", fallback)
+
+    def test_lockfile_and_fetcher_are_wired_across_workflows(self):
+        lock = json.loads(TOOLCHAIN_SDK_LOCK.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(lock["targets"]),
+            {"linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64"},
+        )
+        fetcher_text = FETCH_TOOLCHAIN_SDK.read_text(encoding="utf-8")
+        for snippet in (
+            "TARGET_ALIASES",
+            "linux-x64",
+            "linux-arm64",
+            "windows-x64",
+            "--verify-only",
+            "--github-env",
+            "OPENSSL_THREADS",
+            "VCPKG_INSTALLED_DIR",
+        ):
+            self.assertIn(snippet, fetcher_text)
+        for workflow_path in (CI_YML, NIGHTLY_YML, RELEASE_YML):
+            workflow = workflow_path.read_text(encoding="utf-8")
+            with self.subTest(workflow=workflow_path.name):
+                self.assertNotIn("setup_windows_llvm.ps1", workflow)
+        for workflow_path in (NIGHTLY_YML, RELEASE_YML):
+            workflow = workflow_path.read_text(encoding="utf-8")
+            with self.subTest(workflow=workflow_path.name):
+                self.assertIn(
+                    'scripts/fetch_toolchain_sdk.py --target "$RELEASE_TARGET"',
+                    workflow,
+                )
+                self.assertIn(
+                    "scripts/fetch_toolchain_sdk.py --target macos-arm64",
+                    workflow,
+                )
+                self.assertIn(
+                    "scripts/fetch_toolchain_sdk.py --target windows-x86_64",
+                    workflow,
+                )
+                self.assertIn("hashFiles('toolchain-sdk.lock.json')", workflow)
+                self.assertIn("zstd", workflow)
+
+    def test_ci_windows_jobs_consume_the_lockfile_sdk_cache(self):
+        workflow = CI_YML.read_text(encoding="utf-8")
+        for anchor in ("&windows-sdk", "&windows-tools"):
+            self.assertEqual(workflow.count(anchor), 1)
+        self.assertIn("- *windows-sdk", workflow)
+        self.assertIn("- *windows-tools", workflow)
+        self.assertNotIn("setup_windows_llvm.ps1", workflow)
+        self.assertIn(
+            "${{ runner.temp }}/kova-toolchain-sdk-windows-x86_64",
+            workflow,
+        )
+        self.assertIn(
+            "windows-x64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}",
+            workflow,
+        )
 
 
 class GenBackendRspStaticTests(unittest.TestCase):
@@ -360,8 +416,8 @@ class GenBackendRspStaticTests(unittest.TestCase):
     def test_release_workflow_enforces_four_platform_static_gates(self):
         workflow = RELEASE_YML.read_text(encoding="utf-8")
         for required_snippet in (
-            "setup_posix_static_llvm.sh --target \"$RELEASE_TARGET\"",
-            "setup_posix_static_llvm.sh --target macos-arm64",
+            "scripts/fetch_toolchain_sdk.py --target \"$RELEASE_TARGET\"",
+            "scripts/fetch_toolchain_sdk.py --target macos-arm64",
             "-DKOVA_STATIC_TOOLCHAIN=ON",
             "not a dynamic executable|statically linked",
             "GLIBC_|GLIBCXX_",
