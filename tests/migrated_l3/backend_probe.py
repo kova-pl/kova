@@ -5,6 +5,8 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from compiler_sidecar import stage_shared_bridge
+
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -45,6 +47,7 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
     )
     if result.returncode:
         raise AssertionError(result.stdout + result.stderr)
+    stage_shared_bridge(compiler, output)
     return output
 
 

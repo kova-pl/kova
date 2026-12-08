@@ -213,11 +213,13 @@ def shared_bridge_inputs(entries):
             raise ValueError(f"shared bridge consumer links LLVM or LLD directly: {entry}")
         if entry == "-rpath":
             next(arguments)
+        elif sys.platform.startswith("linux") and Path(entry).name == bridge_name:
+            result.extend(("--push-state", "--as-needed", entry, "--pop-state"))
         else:
             result.append(entry)
     if sys.platform == "darwin":
         # The bridge's response-file validation accepts @loader_path/ paths.
-        result.extend(("-rpath", "@loader_path/.", "-rpath", "@loader_path/.."))
+        result.extend(("-dead_strip_dylibs", "-rpath", "@loader_path/.", "-rpath", "@loader_path/.."))
     elif sys.platform != "win32":
         result.extend(("-rpath", "$ORIGIN", "-rpath", "$ORIGIN/.."))
     return result

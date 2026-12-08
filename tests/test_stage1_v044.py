@@ -10,6 +10,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from migrated_l3.compiler_sidecar import stage_shared_bridge
+
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/stage1_conformance"
@@ -55,6 +57,11 @@ def compiler_fixture(compiler, build, work, name):
             fromfile="expected", tofile="actual",
         ))
     else:
+        # The test command links and runs its harness in a temporary subdirectory.
+        if stage_shared_bridge(compiler, work / "program"):
+            env.update(TMPDIR=str(work), TEMP=str(work), TMP=str(work))
+            if os.name == "nt":
+                env["PATH"] = str(work) + os.pathsep + env.get("PATH", "")
         invoke(compiler, ["test", entry, "--opt=0", *backend_libraries(response)], stage1, env=env)
 
 

@@ -10,6 +10,9 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+
+from compiler_sidecar import stage_shared_bridge
+
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER = None
 BOOTSTRAP = None
@@ -233,6 +236,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         relocated = self.path('bin') / Path(COMPILER).name
         relocated.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(COMPILER, relocated)
+        stage_shared_bridge(Path(COMPILER), relocated)
         main = self.write('main.keel', 'package split_lint\n\nimport std.collections.{HashMap}\n\npub fn main() {\n    let mut counts = HashMap[String, i64].create()\n    let _inserted = counts.insert("a", 1)\n    println("ok")\n}\n')
         result = self.run_lint(main, '--format=json', compiler=relocated)
         self.assertEqual(result.returncode, 0, f'split stdlib lint must succeed: {result.stderr}')
@@ -263,6 +267,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         relocated = self.fixture / 'install/bin' / Path(COMPILER).name
         relocated.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(COMPILER, relocated)
+        stage_shared_bridge(Path(COMPILER), relocated)
 
         def verify(environment, executable):
             for package in ('os', 'task'):

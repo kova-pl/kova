@@ -63,6 +63,8 @@ import sys
 import tempfile
 import unittest
 
+from compiler_sidecar import stage_shared_bridge
+
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER = None
@@ -202,6 +204,7 @@ class ToolDispatchTests(unittest.TestCase):
         destination = Path(destination)
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source, destination)
+        stage_shared_bridge(source, destination)
         destination.chmod(destination.stat().st_mode | 0o111)
         return destination
 

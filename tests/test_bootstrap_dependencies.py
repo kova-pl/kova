@@ -154,10 +154,14 @@ def main() -> None:
         clone = workspace / "source"
         timed("copy", lambda: copy_source_tree(source, clone, fast=fast))
         if fast and (compiler.parent.parent / "std").is_dir():
+            from migrated_l3.compiler_sidecar import stage_shared_bridge
+
             # An installed stdlib takes precedence over the input's source tree.
             bin_dir = workspace / "bin"
             bin_dir.mkdir()
-            compiler = Path(shutil.copy2(compiler, bin_dir))
+            relocated = Path(shutil.copy2(compiler, bin_dir))
+            stage_shared_bridge(compiler, relocated)
+            compiler = relocated
         build = workspace / "build"
         configure = [args.cmake, "-S", str(clone), "-B", str(build), "-G", args.generator]
         cache_values = {

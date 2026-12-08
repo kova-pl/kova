@@ -55,7 +55,7 @@ if(KOVA_PREBUILT_COMPILER AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     endif()
     set(KOVA_BOOTSTRAP "${KOVA_PREBUILT_COMPILER}")
     set(KEEL_BOOTSTRAP_FROM_SEED OFF)
-    if(NOT KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_CACHE_STAGE1_OBJECTS)
+    if(NOT KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_CACHE_STAGE1_OBJECTS AND NOT KEEL_SHARED_LLVM_BRIDGE)
         get_filename_component(_keel_prebuilt_dir "${KOVA_PREBUILT_COMPILER}" DIRECTORY)
         if(EXISTS "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
             set(KEEL_BOOTSTRAP_BACKEND_RSP "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
@@ -1137,7 +1137,7 @@ else()
     if(KEEL_SHARED_LLVM_BRIDGE)
         keel_stage_shared_bridge(_keel_seed_dll "${_keel_seed_dir}")
     endif()
-    set(_keel_stage1_bootstrap_dep "${_keel_seed_exe}" ${_keel_seed_dll})
+    set(_keel_stage1_bootstrap_dep "${_keel_seed_exe}")
     # The checked-in seed predates multicall. Its bridge uses the boot helper
     # until the first compiler built from current sources can dispatch itself.
     set(_keel_seed_worker_env "KOVA_LLVM_BRIDGE_WORKER_EXE=$<TARGET_FILE:keelc-seed-boot>")
@@ -1429,7 +1429,7 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "$<TARGET_FILE:keelc-seed-boot>" "${KEEL_BOOTSTRAP_SEED}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
                 ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_backend_rsp}" "${_keel_seed_link_after}"
-        DEPENDS keelc-seed-boot "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}"
+        DEPENDS keelc-seed-boot "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
         VERBATIM
         COMMENT "Materializing Stage-1 from portable LLVM bitcode"
@@ -1445,7 +1445,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build compiler/keelc_s1.keel
             --self-link "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
-        DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}")
+        DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}" ${_keel_stage1_dll})
 else()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
@@ -1461,7 +1461,7 @@ add_custom_command(
             "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
-            ${_keel_prebuilt_backend_inputs}
+            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll}
     VERBATIM
     COMMENT "${_keel_stage1_bootstrap_message}"
 )
@@ -1571,7 +1571,7 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
                 COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Oz -ffreestanding
                     -mbulk-memory -msign-ext -mnontrapping-fptoint ${flags}
                     -c "${directory}/gc_exports.ll" -o "${directory}/gc_exports.o"
-                DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_kova_rt_sources}
+                DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_stage1_dll} ${_kova_rt_sources}
                     "${_kova_rt_source_manifest}" runtime/mem/emit_gc_wasm_ir.cmake
                 BYPRODUCTS "${directory}/gc_exports.ll"
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -1623,7 +1623,7 @@ else()
             COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
                     --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
             ${rewrite}
-            DEPENDS "${_keel_stage1_exe}" ${source_deps}
+            DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${source_deps}
             ${depfile_keyword}
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
             COMMENT "Compiling Kova runtime object ${piece_name}"
@@ -1650,7 +1650,7 @@ if(UNIX OR WIN32)
                 "--link-lib=$<TARGET_FILE:keel_rt_obs_stub>" ${_keel_obsd_tls_args} -o "${_keel_obsd_exe}"
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
-        DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_bootstrap_source_deps}
+        DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_stage1_dll} ${_keel_bootstrap_source_deps}
             keel_rt keel_rt_compact keel_crypto_rt keel_rt_obs_stub kova_rt_core ${_keel_static_tls_inputs}
         VERBATIM
         COMMENT "Building the pure-Kova kova-obsd"
