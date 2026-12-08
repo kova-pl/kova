@@ -1207,6 +1207,7 @@ verify_v05_breaking_syntax() {
     verify check "$fixtures/v05_neg_lossy_as_cast_e0973.keel" 1 E0973
     verify check "$fixtures/v05_neg_bind_mut_forbidden_e0995.keel" 1 E0995
     verify check "$fixtures/v05_neg_max_copy_bytes_e0956.keel" 1 E0956
+    verify check "$fixtures/v05_neg_composition_root_leak_e0806.keel" 1 E0806
 }
 
 case "$gate" in

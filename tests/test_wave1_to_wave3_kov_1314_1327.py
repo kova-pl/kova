@@ -20,6 +20,9 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
 
         self.assertIn("fn effect_param_selected(", ann_eff)
         self.assertIn("fn check_composition_root_leak(", ann_eff)
+        meta_sup = (ROOT / "compiler/parser_meta_ct_support.keel").read_text()
+        self.assertIn("check_composition_root_leak(st,", meta_sup)
+        self.assertNotIn("effect_param + 1", meta_sup)
         self.assertIn("Unknown != No", state_core)
         self.assertIn("Arena Bump forbidden", state_core)
         self.assertIn("pub struct BuildProfile16B", site_map)
