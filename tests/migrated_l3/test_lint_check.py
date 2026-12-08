@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 COMPILER = None
 BOOTSTRAP = None
@@ -45,6 +46,95 @@ SCOPED_TAIL = 'package scoped.{name}\n\npub fn build_batch(items: i64) -> String
 AI_CONTEXT_MAIN = 'package demo.ai\n\nimport std.math\nimport std.mem\n\nconst REQUEST: Key[i64] = Key[i64] {}\n\nstruct Small {\n    x: i64,\n}\n\nstruct BigPayload {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn compute(input: BigPayload) -> i64 {\n    let slot = context.get(REQUEST) ?? 0\n    let arena = ArenaMgr.create(4096)\n    defer arena.destroy()\n    with (mem: arena) {\n        let item = new Small { x: slot }\n        assert_eq(item.x, slot)\n    }\n    return helper(input)\n}\n\n@pure\nfn helper(payload: BigPayload) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
 LARGE_VALUE_MAIN = 'package demo.large\n\nstruct Huge {\n    a: i64,\n    b: i64,\n    c: i64,\n    d: i64,\n    e: i64,\n    f: i64,\n    g: i64,\n    h: i64,\n    i: i64,\n}\n\npub fn consume(payload: Huge) -> i64 {\n    return payload.a\n}\n\npub fn main() -> i64 {\n    return 0\n}\n'
 
+def cleanup_temp_directory(directory):
+    """Clean up a TemporaryDirectory, retrying transient Windows WinError 32 locks."""
+    if os.name != 'nt':
+        directory.cleanup()
+        return
+    delays = (0.05, 0.1, 0.2, 0.4, 0.5, 0.5, 0.5, 0.5)
+    for attempt in range(len(delays) + 1):
+        try:
+            directory.cleanup()
+            return
+        except PermissionError as error:
+            if getattr(error, 'winerror', None) != 32 or attempt == len(delays):
+                raise
+            time.sleep(delays[attempt])
+
+
+class CleanupTempDirectoryTests(unittest.TestCase):
+    """Verify bounded Windows WinError 32 retry behavior during tearDown cleanup."""
+
+    def test_retries_transient_winerror_32_on_windows(self):
+        attempts = 0
+
+        class StubDirectory:
+            def cleanup(self):
+                nonlocal attempts
+                attempts += 1
+                if attempts < 3:
+                    error = PermissionError('file in use')
+                    error.winerror = 32
+                    raise error
+
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(time, 'sleep') as sleep:
+            cleanup_temp_directory(StubDirectory())
+        self.assertEqual(attempts, 3)
+        self.assertEqual(sleep.call_count, 2)
+
+    def test_preserves_winerror_32_after_retries_exhaust(self):
+        attempts = 0
+        original = PermissionError('still locked')
+        original.winerror = 32
+
+        class StubDirectory:
+            def cleanup(self):
+                nonlocal attempts
+                attempts += 1
+                raise original
+
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(time, 'sleep') as sleep:
+            with self.assertRaises(PermissionError) as raised:
+                cleanup_temp_directory(StubDirectory())
+        self.assertIs(raised.exception, original)
+        self.assertEqual(attempts, 9)
+        self.assertEqual(sleep.call_count, 8)
+
+    def test_does_not_retry_other_permission_errors(self):
+        attempts = 0
+
+        class StubDirectory:
+            def cleanup(self):
+                nonlocal attempts
+                attempts += 1
+                error = PermissionError('access denied')
+                error.winerror = 5
+                raise error
+
+        with mock.patch.object(os, 'name', 'nt'), mock.patch.object(time, 'sleep') as sleep:
+            with self.assertRaises(PermissionError):
+                cleanup_temp_directory(StubDirectory())
+        self.assertEqual(attempts, 1)
+        sleep.assert_not_called()
+
+    def test_does_not_retry_on_posix(self):
+        attempts = 0
+
+        class StubDirectory:
+            def cleanup(self):
+                nonlocal attempts
+                attempts += 1
+                error = PermissionError('busy')
+                error.winerror = 32
+                raise error
+
+        with mock.patch.object(os, 'name', 'posix'), mock.patch.object(time, 'sleep') as sleep:
+            with self.assertRaises(PermissionError):
+                cleanup_temp_directory(StubDirectory())
+        self.assertEqual(attempts, 1)
+        sleep.assert_not_called()
+
+
 class LintCheckMigrationTests(unittest.TestCase):
     """Migrate test_lint_check.cpp assertions to observable subprocess contracts."""
 
@@ -63,7 +153,7 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.base_env['XDG_CACHE_HOME'] = str(self.home / '.cache')
 
     def tearDown(self):
-        self._directory.cleanup()
+        cleanup_temp_directory(self._directory)
 
     def env(self, **overrides):
         environment = dict(self.base_env)
