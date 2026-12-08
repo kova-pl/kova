@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -507,6 +508,17 @@ class WorkflowCacheTests(unittest.TestCase):
             with self.subTest(platform=platform):
                 self.assertTrue(any("verify_stage1_parity.sh" in step.get("run", "")
                                     and "--gate=all" in step["run"] for step in jobs[platform]["steps"]))
+
+    def test_nightly_publish_binds_manifest_jq_commit_argument(self):
+        steps = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]["publish"]["steps"]
+        publish = next(step for step in steps
+                       if step.get("name") == "Publish the dated, semver, and rolling nightly releases")
+        run = publish["run"]
+        self.assertIn('--arg commit "$SOURCE_COMMIT"', run)
+        self.assertIn(".source_commit == $commit", run)
+        for expression in re.findall(r"'([^']*)'", run, re.DOTALL):
+            with self.subTest(expression=expression):
+                self.assertNotIn("$SOURCE_COMMIT", expression)
 
     def test_platform_shards_consume_one_build_and_save_separate_cas_snapshots(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
