@@ -40,7 +40,8 @@ SHARED_BRIDGE_FILES = {
     "macos": ("libkeel_llvm_bridge.dylib",),
     "windows": ("keel_llvm_bridge.dll", "keel_llvm_bridge.lib"),
 }
-LAYERS = ("compiler", "runtime", "bridge", "bridge-shared", *EXACT_ARTIFACTS)
+LAYERS = ("compiler", "runtime", "bridge", "bridge-shared", "stage1-exe", *EXACT_ARTIFACTS)
+STAGE1_EXE_SCHEMA = "kova-stage1-v1"
 HARNESS_INPUTS = (
     "tests/stage_stage1_test_harness.py",
     "tests/stage1_conformance/stage1_test_harness.keel",
@@ -140,7 +141,7 @@ def atomic_json(path: Path, document: object) -> None:
 
 def tree_hash(
     root: Path, directories: Iterable[str], extra_files: Iterable[str],
-    *, suffixes: tuple[str, ...] = (),
+    *, suffixes: tuple[str, ...] = (), excluded_directories: tuple[str, ...] = (),
 ) -> str:
     files = []
     for directory in directories:
@@ -150,6 +151,11 @@ def tree_hash(
         if walk_root.is_symlink() or not walk_root.is_dir():
             raise CacheError(f"cache-key input must be a directory: {walk_root}")
         for directory_path, dirs, names in os.walk(walk_root, onerror=_raise_walk_error):
+            dirs[:] = [
+                name for name in dirs
+                if Path(directory_path, name).relative_to(root).as_posix()
+                not in excluded_directories
+            ]
             for name in dirs:
                 if Path(directory_path, name).is_symlink():
                     raise CacheError(
@@ -444,6 +450,7 @@ def compute_native_keys(
     linkage: str | None = None,
     llvm_root: Path | None = None,
     system_version: str | None = None,
+    stage1_bootstrap: str = "stage0",
     env: dict[str, str] | None = None,
     environment: dict[str, str] | None = None,
 ) -> dict:
@@ -500,7 +507,6 @@ def compute_native_keys(
     object_action_key = f"{restore_prefix}{source_digest}"
     native_inputs = compatible_digest
     result = compute_keys(root, os_name, arch, build_type)
-    result.update(stage1_keys(root, result, compatible_digest))
     result.update({
         "mode": mode,
         "linkage": mode,
@@ -523,6 +529,15 @@ def compute_native_keys(
         result["bridge_shared_action_key"] = (
             f"kova-bridge-shared-v1-{os_name}-{arch}-{build_type}-{digest}"
         )
+    result.update(stage1_keys(root, result, compatible_digest, executable_identity={
+        "compatibility": compatible_digest,
+        "bootstrap": stage1_bootstrap,
+        "crt": selected_environment.get("CMAKE_MSVC_RUNTIME_LIBRARY", ""),
+        "flags": {
+            name: selected_environment.get(name, "")
+            for name in ("CFLAGS", "CXXFLAGS", "LDFLAGS", "CL", "_CL_", "LINK", "_LINK_")
+        },
+    }))
     return result
 
 
@@ -547,6 +562,7 @@ def native_keys_explain(result: dict) -> str:
         f"native_compat_digest={result['native_compat_digest']} "
         f"native_source_digest={result['native_source_digest']} "
         f"stage1_toolchain={result['stage1_toolchain']} "
+        f"stage1_exe_action_key={result['stage1_exe_action_key']} "
         f"native_inputs={result['native_inputs']}"
     )
 
@@ -711,7 +727,9 @@ def compute_keys(root: Path, os_name: str, arch: str, build_type: str) -> dict:
     }
 
 
-def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
+def stage1_keys(
+    root: Path, keys: dict, toolchain: str, *, executable_identity: dict | None = None,
+) -> dict:
     lock = bootstrap_lock.load_lock(root / "bootstrap.lock")
     target = f'{keys["os"]}-{keys["arch"]}'
     if target == "macos-aarch64":
@@ -740,7 +758,7 @@ def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
     ).hexdigest()[:24]
     runtime_core = tree_hash(root, ("runtime",), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
-    return {
+    result = {
         "stage0_version": stage0_version,
         "stage0_digest": digest,
         "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{compiler}",
@@ -749,6 +767,35 @@ def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
         "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
         "stage1_cas_restore_prefix": cas_prefix,
     }
+    if executable_identity is not None:
+        bootstrap = executable_identity["bootstrap"]
+        if bootstrap == "stage0":
+            producer = {"stage0": digest, "imports": bootstrap_sources}
+        elif bootstrap == "seed":
+            regular_file(root / "bootstrap/stage1_seed.bc", "Stage-1 seed")
+            producer = {"seed": tree_hash(root, ("bootstrap",), ())}
+        else:
+            raise CacheError(f"unsupported Stage-1 bootstrap: {bootstrap}")
+        closure = {
+            "identity": executable_identity,
+            "bootstrap": producer,
+            "compiler": tree_hash(root, ("compiler",), (), excluded_directories=("compiler/tests",)),
+            "imports": sources,
+            "runtime_abi": tree_hash(root, ("runtime/abi/include", "runtime/arch"), ()),
+            # Includes the compact runtime, observation stub, static TLS and gc_pal.
+            "native_runtime": tree_hash(
+                root, ("runtime/native", "runtime/mem"), (),
+                suffixes=NATIVE_SOURCE_SUFFIXES,
+            ),
+            # The split link rule uses the seed helper even when Stage-0 produced kova.o.
+            "link_config": tree_hash(root, (), (
+                "bootstrap.lock", "bootstrap/boot_from_kir.c", "toolchain-sdk.lock.json",
+            )),
+            "bridge": keys.get("bridge_shared_action_key", keys["native_bridge_key"]),
+        }
+        fingerprint = digest_document(closure, STAGE1_EXE_SCHEMA)
+        result["stage1_exe_action_key"] = f"{STAGE1_EXE_SCHEMA}-{platform}-{fingerprint}"
+    return result
 
 
 def emit_outputs(result: dict, github_output: bool) -> None:
@@ -799,8 +846,33 @@ def executable_artifact(relative: str, source: Path) -> bool:
         bool(source.lstat().st_mode & 0o111)
         or relative.endswith(".exe")
         or relative == "kova-obsd"
+        or relative == "kova"
         or relative.startswith("stage1-bin/kova")
     )
+
+
+def stage1_exe_files(os_name: str, bridge_key: str) -> tuple[str, ...]:
+    compiler = "kova.exe" if os_name == "windows" else "kova"
+    return (compiler, *SHARED_BRIDGE_FILES[os_name]) if bridge_key else (compiler,)
+
+
+def probe_stage1_exe(directory: Path, compiler: str) -> None:
+    executable = directory.absolute() / compiler
+    for arguments, expected in (
+        (("--version",), 0),
+        (("__internal_llvm_worker", "missing-worker-request"), 69),
+    ):
+        try:
+            result = subprocess.run(
+                [str(executable), *arguments], cwd=directory,
+                capture_output=True, timeout=15, check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise CacheError(f"Stage-1 {arguments[0]} probe could not run: {type(error).__name__}") from error
+        if result.returncode != expected or (expected == 0 and not result.stdout.strip()):
+            raise CacheError(
+                f"Stage-1 {arguments[0]} probe failed (exit {result.returncode}, expected {expected})"
+            )
 
 
 def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str, Path]]:
@@ -968,7 +1040,10 @@ def quote_rsp_argument(argument: str, *, windows: bool = os.path.sep == "\\") ->
     return argument
 
 
-def stage_layer(layer: str, build_dir: Path, cache_dir: Path, key: str, os_name: str) -> dict:
+def stage_layer(
+    layer: str, build_dir: Path, cache_dir: Path, key: str, os_name: str | None,
+    *, bridge_key: str = "",
+) -> dict:
     build_dir = ensure_dir(build_dir, "build directory")
     if os_name is None:
         os_name = infer_stage_os(build_dir)
@@ -978,7 +1053,14 @@ def stage_layer(layer: str, build_dir: Path, cache_dir: Path, key: str, os_name:
     if cache_dir.exists() and (cache_dir.is_symlink() or not cache_dir.is_dir()):
         raise CacheError(f"cache directory must be a directory: {cache_dir}")
     cache_dir.mkdir(parents=True, exist_ok=True)
-    artifacts = layer_artifacts(layer, build_dir, os_name)
+    if layer == "stage1-exe":
+        compiler, *sidecars = stage1_exe_files(os_name, bridge_key)
+        artifacts = [
+            (compiler, exact_artifact(build_dir, f"stage1-bin/{compiler}", "Stage-1 compiler", required=True)),
+            *(layer_artifacts("bridge-shared", build_dir, os_name) if sidecars else []),
+        ]
+    else:
+        artifacts = layer_artifacts(layer, build_dir, os_name)
     remove_stale_cache_files(cache_dir, {relative for relative, _ in artifacts})
     files = []
     for relative, source in artifacts:
@@ -1007,6 +1089,11 @@ def stage_layer(layer: str, build_dir: Path, cache_dir: Path, key: str, os_name:
         "key": key,
         "files": files,
     }
+    if layer == "stage1-exe":
+        if {path.name for path in cache_dir.iterdir()} - {MANIFEST_NAME, compiler, *sidecars}:
+            raise CacheError("unexpected files in Stage-1 executable bundle")
+        manifest["bridge_key"] = bridge_key
+        probe_stage1_exe(cache_dir, compiler)
     atomic_json(cache_dir / MANIFEST_NAME, manifest)
     return manifest
 
@@ -1092,7 +1179,7 @@ def load_manifest(cache_dir: Path, key: str) -> dict:
         records[relative] = record
     if not records:
         raise CacheError("cache manifest contains no files")
-    return {"layer": layer, "files": records}
+    return {"layer": layer, "files": records, "bridge_key": document.get("bridge_key")}
 
 
 def expected_files(layer: str, files: dict[str, dict]) -> None:
@@ -1146,14 +1233,23 @@ def expected_files(layer: str, files: dict[str, dict]) -> None:
             raise CacheError(f"cache manifest has an unexpected {layer} file {relative}")
 
 
-def verify_cache(cache_dir: Path, key: str, layer: str) -> dict:
+def verify_cache(
+    cache_dir: Path, key: str, layer: str, *, os_name: str | None = None, bridge_key: str = "",
+) -> dict:
     cache_dir = ensure_dir(cache_dir, "cache directory")
     manifest = load_manifest(cache_dir, key)
     if manifest["layer"] != layer:
         raise CacheError(
             f"cache manifest layer {manifest['layer']!r} does not match requested {layer!r}"
         )
-    expected_files(layer, manifest["files"])
+    if layer == "stage1-exe":
+        names = set(stage1_exe_files(os_name or host_os(), bridge_key))
+        if manifest["bridge_key"] != bridge_key:
+            raise CacheError("Stage-1 bundle does not match the requested bridge identity")
+        if set(manifest["files"]) != names or {path.name for path in cache_dir.iterdir()} != names | {MANIFEST_NAME}:
+            raise CacheError("Stage-1 executable bundle has an unexpected file inventory")
+    else:
+        expected_files(layer, manifest["files"])
     for relative, record in manifest["files"].items():
         source = cache_dir / relative
         if source.is_symlink() or not source.is_file():
@@ -1210,11 +1306,15 @@ def restore_layer(
     build_dir: Path | None,
     *,
     windows: bool | None = None,
+    os_name: str | None = None,
+    bridge_key: str = "",
 ) -> dict:
-    manifest = verify_cache(cache_dir, key, layer)
+    manifest = verify_cache(cache_dir, key, layer, os_name=os_name, bridge_key=bridge_key)
     if dest_dir.exists() and (dest_dir.is_symlink() or not dest_dir.is_dir()):
         raise CacheError(f"destination must be a directory: {dest_dir}")
     dest_dir.mkdir(parents=True, exist_ok=True)
+    if layer == "stage1-exe" and {path.name for path in dest_dir.iterdir()} - manifest["files"].keys():
+        raise CacheError("unexpected files in Stage-1 executable destination")
     for relative, record in manifest["files"].items():
         source = cache_dir / relative
         destination = dest_dir / relative
@@ -1235,6 +1335,16 @@ def restore_layer(
             expand_backend(destination, build_dir, windows=windows)
 
     destination_root = dest_dir.absolute()
+    if layer == "stage1-exe":
+        compiler, *sidecars = stage1_exe_files(os_name or host_os(), bridge_key)
+        probe_stage1_exe(destination_root, compiler)
+        result = {"stage1_compiler": (destination_root / compiler).as_posix()}
+        if sidecars:
+            result["stage1_bridge_dir"] = destination_root.as_posix()
+            result["bridge_lib"] = (destination_root / sidecars[0]).as_posix()
+            if len(sidecars) == 2:
+                result["bridge_implib"] = (destination_root / sidecars[1]).as_posix()
+        return result
     if layer in STAGE1_OBJECTS:
         return {"stage1_objects_dir": destination_root.as_posix()}
     if layer == "runtime-core":
@@ -1349,6 +1459,7 @@ def command_native_keys(args: argparse.Namespace) -> int:
             linkage=args.linkage,
             llvm_root=args.llvm_root,
             system_version=args.system_llvm_version,
+            stage1_bootstrap=args.stage1_bootstrap,
         )
         outputs = result
         if args.github_output:
@@ -1373,7 +1484,10 @@ def command_native_keys(args: argparse.Namespace) -> int:
 
 def command_stage(args: argparse.Namespace) -> int:
     try:
-        manifest = stage_layer(args.layer, args.build_dir, args.cache_dir, args.key, args.os_name)
+        manifest = stage_layer(
+            args.layer, args.build_dir, args.cache_dir, args.key, args.os_name,
+            bridge_key=args.bridge_key,
+        )
         print(json.dumps({
             "layer": args.layer,
             "key": args.key,
@@ -1388,7 +1502,10 @@ def command_stage(args: argparse.Namespace) -> int:
 
 def command_restore(args: argparse.Namespace) -> int:
     try:
-        result = restore_layer(args.layer, args.cache_dir, args.dest_dir, args.key, args.build_dir)
+        result = restore_layer(
+            args.layer, args.cache_dir, args.dest_dir, args.key, args.build_dir,
+            os_name=args.os_name, bridge_key=args.bridge_key,
+        )
     except (OSError, CacheError) as error:
         print(f"::notice::CI cache miss ({args.layer}): {error}")
         emit_outputs({"hit": "false"}, args.github_output)
@@ -1520,6 +1637,7 @@ def build_parser() -> argparse.ArgumentParser:
     native.add_argument("--linkage", choices=("static", "default", "shared-bridge"))
     native.add_argument("--llvm-root", type=Path)
     native.add_argument("--system-llvm-version")
+    native.add_argument("--stage1-bootstrap", choices=("stage0", "seed"), default="stage0")
     native.add_argument("--github-output", action="store_true")
     native.add_argument("--json", action="store_true")
     native.add_argument("--explain", action="store_true")
@@ -1530,12 +1648,15 @@ def build_parser() -> argparse.ArgumentParser:
     stage.add_argument("--cache-dir", type=Path, required=True)
     stage.add_argument("--key", required=True)
     stage.add_argument("--os", dest="os_name", choices=OS_VALUES, default=None)
+    stage.add_argument("--bridge-key", default="", help="shared bridge identity for a Stage-1 executable bundle")
 
     restore = subparsers.add_parser("restore", help="verify and restore a cached layer")
     restore.add_argument("--layer", choices=LAYERS, required=True)
     restore.add_argument("--cache-dir", type=Path, required=True)
     restore.add_argument("--dest-dir", type=Path, required=True)
     restore.add_argument("--key", required=True)
+    restore.add_argument("--os", dest="os_name", choices=OS_VALUES)
+    restore.add_argument("--bridge-key", default="", help="expected shared bridge identity for a Stage-1 executable bundle")
     restore.add_argument("--build-dir", type=Path)
     restore.add_argument("--github-output", action="store_true")
 

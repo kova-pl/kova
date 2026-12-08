@@ -399,6 +399,73 @@ class NativeKeysTests(RepositoryFixture):
         environment.update(changes)
         return environment
 
+    def test_stage1_executable_key_tracks_the_compiler_and_host_link_closure(self):
+        sdk = self.make_sdk()
+        self.write(helper.STAGE1_ENTRY, "import compiler\nimport std.bytes\nimport rt.mem.arena\n")
+        self.write("std/bytes.keel", "package std.bytes\n")
+        self.write("runtime/mem/arena.keel", "package rt.mem.arena\n")
+
+        def key(*args, **changes):
+            return self.native_keys(
+                "--llvm-root", str(sdk), "--linkage", "shared-bridge", *args,
+                environment=self.environment(**changes),
+            )["stage1_exe_action_key"]
+
+        baseline = key()
+        self.assertRegex(baseline, "^kova-stage1-v1-macos-aarch64-Release-[0-9a-f]{64}$")
+        for path in (
+            "tests/runtime/test.c", "compiler/tests/fixture.keel", "std/user_only.keel",
+            "runtime/mem/user_only.keel", "docs/guide.md", "scripts/unrelated.py",
+        ):
+            with self.subTest(path=path):
+                self.write(path, "// unrelated edit\n")
+                self.assertEqual(key(), baseline)
+        for path in (
+            "compiler/compiler.keel", "compiler/asset.txt", "std/bytes.keel",
+            "runtime/mem/arena.keel", "runtime/native/runtime.c", "runtime/mem/gc_pal.c",
+            "runtime/arch/atomic.ll", "runtime/abi/include/keel/runtime/rt_types.h",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp", "bootstrap/boot_from_kir.c",
+            "scripts/gen_backend_rsp.py", "cmake/host.cmake",
+        ):
+            with self.subTest(path=path):
+                source = self.root / path
+                self.write(path, (source.read_text() if source.exists() else "") + "\n// closure edit\n")
+                changed = key()
+                self.assertNotEqual(changed, baseline)
+                baseline = changed
+        for args, changes in (
+            (("--linkage", "static"), {}),
+            (("--build-type", "Debug"), {}),
+            ((), {"CMAKE_OSX_DEPLOYMENT_TARGET": "13.0"}),
+            ((), {"CMAKE_MSVC_RUNTIME_LIBRARY": "MultiThreaded"}),
+            ((), {"CFLAGS": "-g"}),
+        ):
+            with self.subTest(args=args, changes=changes):
+                self.assertNotEqual(key(*args, **changes), baseline)
+        self.make_sdk(marker="2" * 64)
+        self.assertNotEqual(key(), baseline)
+
+    def test_stage1_executable_key_uses_the_selected_bootstrap(self):
+        sdk = self.make_sdk()
+        self.write("bootstrap/stage1_seed.bc", b"seed")
+
+        def key(bootstrap):
+            return self.native_keys(
+                "--llvm-root", str(sdk), "--stage1-bootstrap", bootstrap,
+                environment=self.environment(),
+            )["stage1_exe_action_key"]
+
+        stage0 = key("stage0")
+        seed = key("seed")
+        self.assertNotEqual(stage0, seed)
+        self.write("bootstrap/stage1_seed.bc", b"new seed")
+        self.assertNotEqual(key("seed"), seed)
+        self.assertEqual(key("stage0"), stage0)
+        lock = self.lock_document()
+        lock["artifacts"]["macos-arm64"]["sha256"] = "f" * 64
+        self.write("bootstrap.lock", json.dumps(lock))
+        self.assertNotEqual(key("stage0"), stage0)
+
     def test_shared_bridge_key_tracks_bridge_and_link_configuration(self):
         sdk = self.make_sdk()
         args = ("--llvm-root", str(sdk), "--linkage", "shared-bridge")
@@ -914,6 +981,115 @@ class RoundTripTests(ArtifactFixture):
             helper.BUILD_DIR_TOKEN,
             (self.cache / "keel_backend_libs.rsp").read_text(),
         )
+
+
+class Stage1ExecutableTests(ArtifactFixture):
+    def setUp(self):
+        super().setUp()
+        probe = patch.object(helper.subprocess, "run")
+        self.probe = probe.start()
+        self.addCleanup(probe.stop)
+        self.probe.side_effect = lambda args, **kwargs: subprocess.CompletedProcess(
+            args, 0 if args[1] == "--version" else 69, stdout=b"kova 0.4.5",
+        )
+
+    def stage(self, os_name, bridge_key):
+        compiler, *sidecars = helper.stage1_exe_files(os_name, bridge_key)
+        self.artifact(f"stage1-bin/{compiler}", b"compiler", executable=True)
+        for sidecar in sidecars:
+            self.artifact(sidecar, sidecar.encode())
+        self.artifact("libkeel_rt.a", b"runtime")
+        self.artifact("libkova_rt_core.a", b"runtime core")
+        self.artifact("std/io.keel", b"stdlib")
+        return helper.stage_layer(
+            "stage1-exe", self.build, self.cache, self.key, os_name, bridge_key=bridge_key,
+        )
+
+    def restore(self, os_name="macos", bridge_key="bridge-key"):
+        return helper.restore_layer(
+            "stage1-exe", self.cache, self.destination, self.key, None,
+            os_name=os_name, bridge_key=bridge_key,
+        )
+
+    def test_bundle_inventory_digests_and_probes_in_each_mode(self):
+        for os_name in helper.OS_VALUES:
+            for bridge_key in ("", "bridge-key"):
+                with self.subTest(os=os_name, bridge=bridge_key):
+                    shutil.rmtree(self.destination, ignore_errors=True)
+                    self.probe.reset_mock()
+                    manifest = self.stage(os_name, bridge_key)
+                    restored = self.restore(os_name, bridge_key)
+                    compiler, *sidecars = helper.stage1_exe_files(os_name, bridge_key)
+                    self.assertEqual(manifest["schema"], helper.MANIFEST_SCHEMA)
+                    self.assertEqual(manifest["key"], self.key)
+                    self.assertEqual(manifest["bridge_key"], bridge_key)
+                    self.assertEqual({p.name for p in self.cache.iterdir()}, {
+                        helper.MANIFEST_NAME, compiler, *sidecars,
+                    })
+                    self.assertEqual({p.name for p in self.destination.iterdir()}, {compiler, *sidecars})
+                    self.assertEqual(Path(restored["stage1_compiler"]), self.destination / compiler)
+                    if sidecars:
+                        self.assertEqual(Path(restored["bridge_lib"]), self.destination / sidecars[0])
+                        self.assertEqual(Path(restored["stage1_bridge_dir"]), self.destination)
+                        if len(sidecars) == 2:
+                            self.assertEqual(Path(restored["bridge_implib"]), self.destination / sidecars[1])
+                    for record in manifest["files"]:
+                        self.assertEqual(record["sha256"], helper.sha256_file(self.destination / record["path"]))
+                    self.assertEqual(self.probe.call_count, 4)
+                    for offset, directory in enumerate((self.cache, self.destination)):
+                        version, worker = self.probe.call_args_list[offset * 2:offset * 2 + 2]
+                        for call in (version, worker):
+                            self.assertEqual(call.kwargs["cwd"], directory)
+                            self.assertEqual(call.kwargs["timeout"], 15)
+                        self.assertEqual(version.args[0][1:], ["--version"])
+                        self.assertEqual(worker.args[0][1:], ["__internal_llvm_worker", "missing-worker-request"])
+
+    def test_restore_fails_closed_on_mismatch_corruption_and_missing_sidecars(self):
+        manifest = self.stage("macos", "bridge-key")
+        manifest_path = self.cache / helper.MANIFEST_NAME
+        for field in ("schema", "key", "bridge_key"):
+            with self.subTest(field=field):
+                helper.atomic_json(manifest_path, {**manifest, field: "wrong"})
+                with self.assertRaises(helper.CacheError):
+                    self.restore()
+        helper.atomic_json(manifest_path, manifest)
+        for name in ("kova", "libkeel_llvm_bridge.dylib"):
+            with self.subTest(file=name):
+                path = self.cache / name
+                contents = path.read_bytes()
+                path.write_bytes(b"x" * len(contents))
+                with self.assertRaisesRegex(helper.CacheError, "SHA-256"):
+                    self.restore()
+                path.write_bytes(contents)
+        (self.cache / "libkeel_rt.a").touch()
+        with self.assertRaisesRegex(helper.CacheError, "inventory"):
+            self.restore()
+        (self.cache / "libkeel_rt.a").unlink()
+        (self.cache / "libkeel_llvm_bridge.dylib").unlink()
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(helper.main([
+                "restore", "--layer", "stage1-exe", "--os", "macos",
+                "--bridge-key", "bridge-key", "--key", self.key,
+                "--cache-dir", str(self.cache), "--dest-dir", str(self.destination),
+            ]), 0)
+        self.assertIn("hit=false", output.getvalue())
+        self.assertNotIn("stage1_compiler=", output.getvalue())
+        self.assertFalse(self.destination.exists())
+
+    def test_failed_probe_prevents_staging_and_restoring(self):
+        self.probe.side_effect = subprocess.TimeoutExpired(["kova"], 15)
+        with self.assertRaisesRegex(helper.CacheError, "TimeoutExpired"):
+            self.stage("macos", "bridge-key")
+        self.assertFalse((self.cache / helper.MANIFEST_NAME).exists())
+        self.probe.side_effect = [
+            subprocess.CompletedProcess([], 0, stdout=b"kova 0.4.5"),
+            subprocess.CompletedProcess([], 69),
+            subprocess.CompletedProcess([], 0, stdout=b"kova 0.4.5"),
+            subprocess.CompletedProcess([], 1),
+        ]
+        self.stage("macos", "bridge-key")
+        with self.assertRaisesRegex(helper.CacheError, "exit 1, expected 69"):
+            self.restore()
 
 
 class VerificationTests(ArtifactFixture):
