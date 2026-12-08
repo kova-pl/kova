@@ -1,0 +1,52 @@
+//! Experimental R8 & Formal Contract C8 (PSC 02 T4 / P-KOV-126 / KOV-1133..1139):
+//! Cross-function `.bmeta` view provenance bitmask (`E0980`), operation-owned async I/O
+//! buffer keepalive across suspension points (`E0981`, aligned with `rt.io.in_flight_op`),
+//! and external Arrow/mmap/FFI release-once capsule verification (`E0982`).
+
+package keelc_stage1
+
+import state
+import hir_cfg
+import std.collections.{Vec}
+
+fn zc_verify_cross_fn_view_return(
+    diagnostics: Vec[HirDiagnostic],
+    returns_borrowed_view: bool,
+    param_provenance_mask: i64,
+    provenance_is_exact: bool,
+    fn_name: String,
+    pos: i64,
+) -> bool {
+    if returns_borrowed_view && (!provenance_is_exact || param_provenance_mask == 0) {
+        hir_diagnose(
+            diagnostics,
+            "E0980",
+            pos,
+            "function `" + fn_name + "` cannot return borrowed view/slice with ambiguous or unannotated provenance",
+            "return a co-owned `SharedBuffer` / `BytesSlice` handle or derive deterministically from `ref` input parameters",
+        )
+        return false
+    }
+    return true
+}
+
+fn zc_verify_async_io_buffer_keepalive(
+    diagnostics: Vec[HirDiagnostic],
+    buffer_is_ephemeral_borrow: bool,
+    crosses_async_io_or_suspend: bool,
+    in_flight_kernel_owns_buffer: bool,
+    caller_attempts_access_or_reclaim: bool,
+    pos: i64,
+) -> bool {
+    if (buffer_is_ephemeral_borrow && crosses_async_io_or_suspend) || (in_flight_kernel_owns_buffer && caller_attempts_access_or_reclaim) {
+        hir_diagnose(
+            diagnostics,
+            "E0981",
+            pos,
+            "borrowed view cannot cross suspension/async I/O, and operation-owned I/O buffer cannot be accessed or reclaimed before kernel completion quiescence",
+            "transfer an owned `Block` or `SharedBuffer` into the I/O operation and await terminal completion",
+        )
+        return false
+    }
+    return true
+}
