@@ -109,3 +109,88 @@ pub fn check_capability_grant(summary: FunctionFactSummary, already_committed_ef
     }
     return Ok(summary.consumer_can_start)
 }
+
+// --- Experimental R2 + PSC-02 (KOV-1146..1148, KOV-1250, KOV-1252, KOV-1258) ---
+// Unified 3-Axis Modality & Capability Fact Lattice (Storage x Access x Keepalive)
+
+pub enum StorageStrategyKind {
+    StackOrValue,
+    ArenaBulk,
+    PoolGenerational,
+    IndependentBlock,
+    LocalGcRealm,
+}
+
+pub enum AccessModalityKind {
+    OwnedUnique,
+    ExclusiveMut,
+    IslandScoped,
+    FrozenImmutable,
+}
+
+pub enum KeepaliveKind {
+    LexicalScope,
+    UniqueOwner,
+    CheckedLease,
+    SharedRefBlock,
+}
+
+pub enum ModalityAxiomViolation {
+    A1InvalidRegionOrForgedProvenance,
+    A2AliasedMutableAccess,
+    A3MutateOrThawSharedFrozen,
+    A4ReclaimWhileLeaseActive,
+    A5DoubleOrPartialUninitCleanup,
+}
+
+pub struct UnifiedStorageFact {
+    pub storage: StorageStrategyKind,
+    pub access: AccessModalityKind,
+    pub keepalive: KeepaliveKind,
+    pub alignment_bytes: u32,
+    pub initialized_prefix_len: u64,
+    pub total_capacity_len: u64,
+    pub active_leases: u32,
+    pub ref_count: u32,
+    pub coverage: FactCoverageStatus,
+}
+
+@pure
+@no_suspend
+pub fn verify_modality_combination(f: UnifiedStorageFact) -> Result[bool, ModalityAxiomViolation] {
+    match f.coverage {
+        .UnknownConservative => { return Err(ModalityAxiomViolation.A1InvalidRegionOrForgedProvenance) },
+        .CoveredExact => {},
+    }
+    // Axiom A2: SharedRefBlock cannot grant OwnedUnique or ExclusiveMut
+    let is_shared_block = match f.keepalive {
+        .SharedRefBlock => true,
+        _ => false,
+    }
+    let wants_mut = match f.access {
+        .OwnedUnique => true,
+        .ExclusiveMut => true,
+        _ => false,
+    }
+    if is_shared_block && wants_mut {
+        return Err(ModalityAxiomViolation.A2AliasedMutableAccess)
+    }
+    // Axiom A5: ArenaBulk or LocalGcRealm cannot delegate per-item UniqueOwner free
+    let bulk_or_gc = match f.storage {
+        .ArenaBulk => true,
+        .LocalGcRealm => true,
+        _ => false,
+    }
+    let unique_owner = match f.keepalive {
+        .UniqueOwner => true,
+        _ => false,
+    }
+    let owned_access = match f.access {
+        .OwnedUnique => true,
+        _ => false,
+    }
+    if bulk_or_gc && unique_owner && owned_access {
+        return Err(ModalityAxiomViolation.A5DoubleOrPartialUninitCleanup)
+    }
+    return Ok(true)
+}

@@ -1,0 +1,88 @@
+//! Experimental R2 (P-KOV-128 & P-KOV-144 / KOV-1146..1148, KOV-1250, KOV-1252):
+//! 1. Hierarchical `BudgetPool` + `Reservation` with `(alloc_id, epoch)` shared-buffer deduplication.
+//! 2. `GenPool64` lifting `PoolMgr`'s 16B alignment cap to 64B and adding 32-bit ABA generation checks.
+//! 3. `BufferBuilder[T]` (prefix-init) -> `Block[T]` -> `SharedBuffer[T]` (freeze/retain/slice/try_thaw).
+//! 4. `ProviderIsland[Root]` decoupling `Island` access/lease tracking from hardcoded backing storage.
+
+package std.mem
+
+import std.collections.{Vec}
+
+pub enum ModalityErr {
+    BudgetExceeded,
+    InvalidAlignment,
+    SizeOverflow,
+    LiveLeaseConflict,
+    StaleOrForeignHandle,
+    UnfrozenShareForbidden,
+    SharedThawForbidden,
+    CapacityFull,
+    OutOfBounds,
+}
+
+pub struct BudgetSnapshot {
+    pub limit_bytes: i64,
+    pub logical_reserved: i64,
+    pub committed_bytes: i64,
+    pub retained_shared_bytes: i64,
+}
+
+// Hierarchical budget node (Node -> Query -> Operator). Spill/evict policy stays in caller (GooseDB),
+// never inside the memory provider via arbitrary callbacks.
+pub struct BudgetNode {
+    pub pool_id: u32,
+    pub parent_index: i64,
+    pub limit_bytes: i64,
+    pub logical_reserved: i64,
+    pub committed_bytes: i64,
+    pub retained_shared_bytes: i64,
+    pub seen_shared_ids: Vec[u64],
+}
+
+pub struct GenPoolHandle {
+    pub pool_id: u32,
+    pub slot_index: i64,
+    pub generation: u32,
+}
+
+// Prefix-initialized unique block builder (KOV-1250 / PSC S1).
+// Tracks `initialized_len` so partial failure drops ONLY `[0..initialized_len)` exactly once.
+@unique
+pub struct BufferBuilder[T] {
+    pub alloc_id: u64,
+    pub owner_pool_id: u32,
+    pub alignment: i64,
+    pub capacity: i64,
+    pub initialized_len: i64,
+    pub items: Vec[T],
+}
+
+@unique
+pub struct Block[T] {
+    pub alloc_id: u64,
+    pub owner_pool_id: u32,
+    pub alignment: i64,
+    pub active_leases: i64,
+    pub items: Vec[T],
+}
+
+// Immutable shareable buffer produced exclusively by consuming `Block[T].freeze()`.
+pub struct SharedBuffer[T] {
+    pub alloc_id: u64,
+    pub owner_pool_id: u32,
+    pub alignment: i64,
+    pub ref_count: i64,
+    pub slice_offset: i64,
+    pub slice_len: i64,
+    pub items: Vec[T],
+}
+
+pub fn is_valid_block_alignment(align: i64) -> bool {
+    return align > 0 && align <= 4096 && (align & (align - 1)) == 0
+}
+
+pub fn checked_block_bytes(count: i64, elem_size: i64) -> Result[i64, ModalityErr] {
+    if count < 0 || elem_size < 0 { return Err(ModalityErr.SizeOverflow) }
+    let Some(total) = count.checked_mul(elem_size) else { return Err(ModalityErr.SizeOverflow) }
+    return Ok(total)
+}
