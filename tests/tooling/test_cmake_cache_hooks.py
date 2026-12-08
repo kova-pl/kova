@@ -306,7 +306,7 @@ int main(int argc, char **argv) {
         self.assertIn("keelc_obsd_help" if os.name == "nt" else "keelc_obs_client_cursor_tests", tests)
 
         graph = (build / "build.ninja").read_text(encoding="utf-8")
-        self.assertNotIn("/src/runtime/", graph.replace("\\", "/"))
+        self.assertNotIn("/runtime/native/", graph.replace("\\", "/"))
         self.assertNotIn("Materializing Stage-1", graph)
         self.assertIn("KEEL_GLOBAL_CACHE_DIR=", graph)
         self.assertIn(shared_cache.name, graph)

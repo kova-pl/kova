@@ -8,7 +8,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
 #endif
-#include "../../src/runtime/rt_mem_internal.h"
+#include "../../runtime/native/rt_mem_internal.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_internal.h"
 #if defined(__clang__)

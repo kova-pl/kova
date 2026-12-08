@@ -282,7 +282,7 @@ class StrictBackflowTests(BudgetCase):
         self.assertEqual(report["backflow"]["violations"], [])
 
     def test_strict_allows_only_c_header_suffixes_in_runtime_directories(self) -> None:
-        directories = ("runtime/abi/include/keel/runtime", "sdk/runtime", "src/runtime")
+        directories = ("runtime/abi/include/keel/runtime", "sdk/runtime", "runtime/native")
         for directory in directories:
             self.write(f"{directory}/rt_core.h", "#pragma once\n")
             self.write(f"{directory}/detail/runtime.INC", "int c_value;\n")
@@ -335,9 +335,9 @@ class StrictBackflowTests(BudgetCase):
             ("tests/legacy.cc", "tests-cpp-adjacent"),
             ("src/frontend/legacy.hxx", "retired-cpp-adjacent"),
             ("src/frontend/legacy.inc", "retired-cpp-adjacent"),
-            ("src/runtime/stray.cxx", "unexpected-cpp-adjacent"),
+            ("runtime/native/stray.cxx", "unexpected-cpp-adjacent"),
             ("stray.h", "unexpected-cpp-adjacent"),
-            ("src/runtime/stray.C", "unexpected-cpp"),
+            ("runtime/native/stray.C", "unexpected-cpp"),
         )
         for relative, kind in cases:
             with self.subTest(relative=relative):
@@ -352,7 +352,7 @@ class StrictBackflowTests(BudgetCase):
                 )
 
     def test_strict_rejects_unexpected_cpp_outside_bridge_or_shim(self) -> None:
-        self.write("src/runtime/accidental.cpp", "int value;\n")
+        self.write("runtime/native/accidental.cpp", "int value;\n")
         self.write("src/shim/sibling.cpp", "int allowed;\n")
         report = budget.build_report(self.root, mode="strict")
         self.assertFalse(report["passed"])

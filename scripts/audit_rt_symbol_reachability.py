@@ -14,7 +14,8 @@ from check_rt_abi_parity import ROOT, nm_definitions, normalize, object_format
 
 
 BUCKETS = ("seed_only", "shared", "production_only", "unreferenced_or_internal")
-PRODUCTION_TREES = ("compiler", "std", "rt", "tests")
+PRODUCTION_TREES = ("compiler", "std", "runtime", "tests")
+RUNTIME_TREES = ("runtime", "rt")
 IDENT = r"[A-Za-z_]\w*"
 COMMENTS = r"//[^\n]*|/\*[\s\S]*?\*/"
 QUOTED = r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`[^`]*`'''
@@ -139,7 +140,7 @@ def subsystem(name, path):
 
 def c_inventory(root):
     definitions = defaultdict(set)
-    for path in sorted((root / "src/runtime").glob("*.c")):
+    for path in sorted((root / "runtime/native").glob("*.c")):
         for name in c_symbols(read_text(path)):
             definitions[name].add(path.relative_to(root))
     return dict(definitions)
@@ -147,7 +148,12 @@ def c_inventory(root):
 
 def kova_exports(root):
     exports = set()
-    for path in sorted((root / "rt").rglob("c_abi_exports.keel")):
+    paths = {
+        path
+        for tree in RUNTIME_TREES
+        for path in (root / tree).rglob("c_abi_exports.keel")
+    }
+    for path in sorted(paths):
         source = mask_comments(read_text(path))
         exports.update(match["alias"] or match["name"] for match in KOVA_EXPORT.finditer(source))
         for match in KOVA_EXTERN.finditer(source):
@@ -341,7 +347,7 @@ def seed_references(args, root, candidates):
 def audit_reachability(args, root):
     definitions = c_inventory(root)
     if not definitions:
-        raise ValueError("no exported C runtime definitions found in src/runtime/*.c")
+        raise ValueError("no exported C runtime definitions found in runtime/native/*.c")
     exports = kova_exports(root)
     candidates = definitions.keys() | exports
     seed, evidence = seed_references(args, root, candidates)

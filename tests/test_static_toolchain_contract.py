@@ -175,14 +175,14 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
         return (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 
     def test_static_musl_keeps_os_runtime_independent_of_openssl(self):
-        os_crypto = (ROOT / "src" / "runtime" / "rt_os_crypto.c").read_text(
+        os_crypto = (ROOT / "runtime" / "native" / "rt_os_crypto.c").read_text(
             encoding="utf-8"
         )
         self.assertIn("keel_crypto_random_bytes", os_crypto)
         for binding in ("EVP_Q_mac", "EVP_CIPHER_fetch", "KEEL_CRYPTO_STATIC_OPENSSL"):
             self.assertNotIn(binding, os_crypto)
 
-        openssl = (ROOT / "src" / "runtime" / "rt_crypto_openssl.c").read_text(
+        openssl = (ROOT / "runtime" / "native" / "rt_crypto_openssl.c").read_text(
             encoding="utf-8"
         )
         for binding in ("EVP_Q_mac", "EVP_CIPHER_fetch", "KEEL_CRYPTO_STATIC_OPENSSL"):
@@ -198,7 +198,7 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
             re.DOTALL,
         )
         self.assertIsNotNone(runtime_sources)
-        for source in ("src/runtime/rt_os_crypto.c", "src/runtime/rt_crypto_openssl.c"):
+        for source in ("runtime/native/rt_os_crypto.c", "runtime/native/rt_crypto_openssl.c"):
             self.assertIn(source, runtime_sources.group(1))
         self.assertNotIn(
             "target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)",
@@ -213,7 +213,7 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
         )
         self.assertIsNotNone(static_binding)
         self.assertIn(
-            "set_property(SOURCE src/runtime/rt_crypto_openssl.c APPEND PROPERTY",
+            "set_property(SOURCE runtime/native/rt_crypto_openssl.c APPEND PROPERTY",
             static_binding.group(1),
         )
         self.assertIn("KEEL_CRYPTO_STATIC_OPENSSL", static_binding.group(1))
@@ -233,7 +233,7 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
             cmake,
         )
         self.assertNotIn(
-            "target_sources(keelc_rt_os_crypto_tests PRIVATE src/runtime/rt_os_crypto.c)",
+            "target_sources(keelc_rt_os_crypto_tests PRIVATE runtime/native/rt_os_crypto.c)",
             cmake,
         )
 

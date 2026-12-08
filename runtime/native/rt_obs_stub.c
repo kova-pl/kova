@@ -572,5 +572,5 @@ int keel_obs_serve_once(keel_obs_stub_t *stub) {
 #endif
 
 #if defined(_WIN32) || defined(KEEL_OBS_TEST_WINDOWS_TRANSPORT)
-#include "obs_windows/transport.inc"
+#include "runtime/native/obs_windows/transport.inc"
 #endif

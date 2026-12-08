@@ -1,7 +1,7 @@
 /* Native supplement for environments that prohibit TCP bind. Exercise the
  * production context and accepted-socket path, without mocking TLS or I/O. */
 #define KEEL_OBS_TEST_WINDOWS_TRANSPORT
-#include "../../../src/runtime/rt_obs_stub.c"
+#include "../../../runtime/native/rt_obs_stub.c"
 
 /* Expiry must stop even ready I/O inside a single OpenSSL call. Keep inbound
  * data queued and the outbound socket writable to exclude poll timeouts. */
