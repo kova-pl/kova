@@ -35,7 +35,7 @@ def sample_report():
         "provenance": {
             "git_head_sha": "1" * 40,
             "git_dirty": False,
-            "keelc_sha256": "2" * 64,
+            "kova_sha256": "2" * 64,
             "libkeel_rt_sha256": "3" * 64,
             "platform": "test",
             "cpu": "test",
@@ -63,15 +63,15 @@ class CLITest(unittest.TestCase):
         defaults = run.parse_args([])
         self.assertEqual((defaults.packages, defaults.rounds, defaults.warmup), (500, 3, 1))
         self.assertEqual(defaults.out_dir, run.SUITE)
-        self.assertIsNone(defaults.keelc)
+        self.assertIsNone(defaults.kova)
         self.assertFalse(defaults.verify_sync)
 
         args = run.parse_args([
-            "--keelc", "/tmp/keelc", "--packages", "40", "--rounds", "2",
+            "--kova", "/tmp/kova", "--packages", "40", "--rounds", "2",
             "--out-dir", "/tmp/b10", "--verify-sync",
         ])
         self.assertEqual((args.packages, args.rounds, args.warmup), (40, 2, 1))
-        self.assertEqual(args.keelc, Path("/tmp/keelc"))
+        self.assertEqual(args.kova, Path("/tmp/kova"))
         self.assertEqual(args.out_dir, Path("/tmp/b10"))
         self.assertTrue(args.verify_sync)
 
@@ -112,7 +112,7 @@ class ReportTest(unittest.TestCase):
     def test_verify_sync_cli(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            args = ["--verify-sync", "--out-dir", temporary, "--keelc", "/missing/keelc"]
+            args = ["--verify-sync", "--out-dir", temporary, "--kova", "/missing/kova"]
             with redirect_stderr(io.StringIO()), redirect_stdout(io.StringIO()):
                 self.assertEqual(run.main(args), 1)
                 run.publish(sample_report(), directory)

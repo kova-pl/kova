@@ -60,8 +60,6 @@ def compiler_candidates():
         candidates.extend((
             root / "build/kova",
             root / "build/macos-arm64-release/kova",
-            root / "build/keelc",
-            root / "build/macos-arm64-release/keelc",
         ))
     return tuple(candidates)
 
@@ -75,7 +73,7 @@ def positive_int(text):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keelc", type=Path, help="path to keelc with its companion runtime")
+    parser.add_argument("--kova", type=Path, help="path to kova with its companion runtime")
     parser.add_argument("--rounds", type=positive_int, default=3, help="measured rounds (default 3)")
     parser.add_argument("--smoke", action="store_true", help="smaller inputs and one measured round")
     parser.add_argument("--verify-sync", action="store_true", help="verify the existing report pair")
@@ -121,7 +119,7 @@ def compiler_paths(requested):
     candidates = compiler_candidates()
     compiler = requested or next((p for p in candidates if os.access(p, os.X_OK)), None)
     require(compiler is not None and compiler.is_file() and os.access(compiler, os.X_OK),
-            f"cannot find executable keelc: {compiler or ', '.join(map(str, candidates))}")
+            f"cannot find executable kova: {compiler or ', '.join(map(str, candidates))}")
     compiler = compiler.resolve()
     candidates = (compiler.parent.parent / "lib/libkeel_rt.a", compiler.with_name("libkeel_rt.a"))
     archive = next((path for path in candidates if path.is_file()), None)
@@ -167,7 +165,7 @@ def provenance(args, compiler, archive, compact_archive, env):
     return {
         "git_head_sha": value("git", "rev-parse", "HEAD"),
         "git_dirty": bool(value("git", "status", "--porcelain", "--untracked-files=normal")),
-        "keelc_sha256": sha256(compiler),
+        "kova_sha256": sha256(compiler),
         "libkeel_rt_sha256": sha256(archive),
         "libkeel_rt_compact_sha256": sha256(compact_archive) if compact_archive else None,
         "platform": platform.platform(),
@@ -467,7 +465,7 @@ def verify_sync(directory):
 def run(args):
     require(platform.system() == "Darwin" and platform.machine() == "arm64",
             "B7 requires native macOS arm64 and Darwin time(1)")
-    compiler, archive, compact_archive = compiler_paths(args.keelc)
+    compiler, archive, compact_archive = compiler_paths(args.kova)
     records, operations = (2000, 50000) if args.smoke else (50000, 1000000)
     sizes = {"json": records, **dict.fromkeys(PHASES, operations)}
     with tempfile.TemporaryDirectory(prefix="b7-bench-") as name:

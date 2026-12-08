@@ -35,7 +35,7 @@ Run the complete index, or a canonical-order subset, from the repository root:
 python3 benchmarks/run_all_suites.py --list
 python3 benchmarks/run_all_suites.py
 python3 benchmarks/run_all_suites.py --suites cross_lang,b7_json_string_cow
-python3 benchmarks/run_all_suites.py --keelc /path/to/keelc --rounds 3
+python3 benchmarks/run_all_suites.py --kova /path/to/kova --rounds 3
 ```
 
 The orchestrator never runs suites concurrently. It prints each suite's command,
@@ -80,7 +80,7 @@ This runs each selected suite's `--verify-sync` and independently checks that
 
 - Measure on an otherwise unloaded host. Do not run other benchmarks, builds, or
   parallel suite instances alongside a measured run.
-- Use the prebuilt `keelc` and runtime archives. Benchmark worktrees must not
+- Use the prebuilt `kova` and runtime archives. Benchmark worktrees must not
   rebuild the compiler or leave binary artifacts behind.
 - Keep workload inputs, iteration counts, warmup rounds, and deterministic
   checksums identical across languages. Any output or checksum mismatch fails

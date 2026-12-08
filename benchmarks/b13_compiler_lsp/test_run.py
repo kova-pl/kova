@@ -26,7 +26,7 @@ def sample_report():
     provenance = {
         "git_head_sha": "1" * 40,
         "git_dirty": False,
-        "keelc_sha256": "2" * 64,
+        "kova_sha256": "2" * 64,
         "libkeel_rt_sha256": "3" * 64,
         "platform": "test-platform",
         "cpu": "Test CPU",
@@ -37,10 +37,10 @@ def sample_report():
         "smoke": True,
         "timestamp_utc": "2026-01-01T00:00:00.000000+00:00",
         "toolchains": {
-            "keelc": {
-                "path": "/tmp/keelc",
+            "kova": {
+                "path": "/tmp/kova",
                 "sha256": "2" * 64,
-                "version": "keelc test",
+                "version": "kova test",
             },
             "libkeel_rt": {"path": "/tmp/libkeel_rt.a", "sha256": "3" * 64},
             "node": {"path": "/tmp/node", "version": "v-test"},
@@ -55,7 +55,7 @@ def sample_report():
         "workloads": {
             "a_self_hosted_compile": {
                 "description": "test",
-                "full_entry": "compiler/keelc_s1.keel",
+                "full_entry": "compiler/kova_s1.keel",
                 "smoke_entry": "compiler/tests/struct_handle_mutation.keel",
             },
             "b_workspace_queries": {
@@ -152,7 +152,7 @@ def sample_report():
 class CLITest(unittest.TestCase):
     def test_defaults(self):
         args = RUN.parse_args([])
-        self.assertIsNone(args.keelc)
+        self.assertIsNone(args.kova)
         self.assertEqual(args.packages, 500)
         self.assertEqual(args.rounds, 3)
         self.assertFalse(args.smoke)
@@ -162,8 +162,8 @@ class CLITest(unittest.TestCase):
     def test_explicit_flags(self):
         args = RUN.parse_args(
             [
-                "--keelc",
-                "/tmp/keelc",
+                "--kova",
+                "/tmp/kova",
                 "--packages",
                 "500",
                 "--rounds",
@@ -174,7 +174,7 @@ class CLITest(unittest.TestCase):
                 "/tmp/b13-out",
             ]
         )
-        self.assertEqual(args.keelc, Path("/tmp/keelc"))
+        self.assertEqual(args.kova, Path("/tmp/kova"))
         self.assertEqual(args.packages, 500)
         self.assertEqual(args.rounds, 5)
         self.assertTrue(args.smoke)
@@ -270,7 +270,7 @@ class WorkloadGenerationTest(unittest.TestCase):
     def test_full_compile_closure_excludes_unimported_probes(self):
         files = RUN.reachable_source_files(RUN.FULL_STAGE1_ENTRY)
         relative = {str(path.relative_to(RUN.ROOT)) for path in files}
-        self.assertIn("compiler/keelc_s1.keel", relative)
+        self.assertIn("compiler/kova_s1.keel", relative)
         self.assertIn("std/collections/collections.keel", relative)
         for probe in (
             "compiler/tests/generic_channel.keel",
@@ -393,7 +393,7 @@ class BackendPreflightTest(unittest.TestCase):
     def test_runtime_lookup_prefers_compiler_installed_layout(self):
         with tempfile.TemporaryDirectory() as temporary:
             build = Path(temporary) / "build"
-            compiler = build / "keelc"
+            compiler = build / "kova"
             compiler.parent.mkdir(parents=True)
             compiler.write_bytes(b"compiler")
             installed = build / "lib" / "libkeel_rt.a"
@@ -409,7 +409,7 @@ class BackendPreflightTest(unittest.TestCase):
     def test_backend_rsp_accepts_env_override(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            compiler = directory / "bin" / "keelc"
+            compiler = directory / "bin" / "kova"
             compiler.parent.mkdir(parents=True)
             compiler.write_bytes(b"compiler")
             runtime = directory / "lib" / "libkeel_rt.a"
@@ -432,7 +432,7 @@ class BackendPreflightTest(unittest.TestCase):
             directory = Path(temporary)
             root = directory / "repo"
             root.mkdir()
-            compiler = directory / "build" / "keelc"
+            compiler = directory / "build" / "kova"
             compiler.parent.mkdir(parents=True)
             compiler.write_bytes(b"compiler")
             runtime = directory / "runtime" / "libkeel_rt.a"

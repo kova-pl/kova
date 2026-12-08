@@ -32,7 +32,7 @@ def fixture():
         ]
     results[runner.B1][1]["elapsed_ns"] = 30
     return {
-        "provenance": {"git_head_sha": "a" * 40, "keelc_sha256": "b" * 64},
+        "provenance": {"git_head_sha": "a" * 40, "kova_sha256": "b" * 64},
         "toolchain": {
             "keel": {"stdlib_revision": "revision", "http_adapter": "native"},
             "host": {"cpu": "cpu", "logical_cpus": 1, "memory_bytes": 1024**3, "macos": "test", "os_build": "test"},
@@ -73,7 +73,7 @@ class ReportTests(unittest.TestCase):
         self.json.write_text(json.dumps(mismatched))
         self.verify(1, "different measurement runs")
 
-        for key in ("git_head_sha", "keelc_sha256"):
+        for key in ("git_head_sha", "kova_sha256"):
             mismatched = self.report | {"provenance": self.report["provenance"] | {key: "other"}}
             self.json.write_text(json.dumps(mismatched))
             self.verify(1, f"disagree on {key}")

@@ -13,7 +13,7 @@ Apple M2 Max · 12 logical CPUs · 64 GiB RAM · macOS 27.0.1 (26A434)
   "git_head_sha": "3f97e3d996696b72b2eec469cc3636362d74eec2",
   "git_dirty": false,
   "stdlib_tree_sha": "3b15183fe78f5b3704bc873853f0d4bc38785c7e",
-  "keelc_sha256": "b6b7ab278b03e33d9c7cade3cbf0518e5009bb125e3462ade168dc31dabe9fd5",
+  "kova_sha256": "b6b7ab278b03e33d9c7cade3cbf0518e5009bb125e3462ade168dc31dabe9fd5",
   "libkeel_rt_sha256": "d9391870464a776153b670148703e34864952e255ca55604ebca63efc1e74db1",
   "platform": "macOS-27.0.1-arm64-arm-64bit-Mach-O",
   "cpu": "Apple M2 Max",
@@ -23,7 +23,7 @@ Apple M2 Max · 12 logical CPUs · 64 GiB RAM · macOS 27.0.1 (26A434)
 }
 ```
 
-Report JSON SHA-256 `f2f87be250a2c59d9da9fb32e006995d4db3612a139b8f283b534b21ad1de607`
+Report JSON SHA-256 `88129409ac79e2fa3793111aa73711f6505caeff6edba18fb43515258c1aa441`
 
 ## B1 · Four-worker MPMC fan-in
 

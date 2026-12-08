@@ -5,8 +5,8 @@ calculates a wrapped preview, and `exporter` computes the report's CSV checksum.
 The browser records each function on its first call and reports the share of
 profiled function body bytes that the session has yet to touch.
 
-Run these four steps from a Keel checkout with Node.js and a built `keelc`.
-Set `KEELC` to the absolute path of your compiler before starting if it is
+Run these four steps from a Keel checkout with Node.js and a built `kova`.
+Set `KOVA` to the absolute path of your compiler before starting if it is
 outside your `PATH`.
 
 1. **Build the trace and eager layout.** Work from a copy so the plan can edit
@@ -14,15 +14,15 @@ outside your `PATH`.
 
    ```sh
    repo="$(git rev-parse --show-toplevel)"
-   KEELC="${KEELC:-$(command -v keelc)}"
+   KOVA="${KOVA:-$(command -v kova)}"
    demo="$repo/examples/wasm_split_demo"
    mkdir -p "$repo/build"
    work="$(mktemp -d "$repo/build/wasm-split-demo.XXXXXX")"
    cp -R "$demo/keel.mod" "$demo/src" "$work/"
    cd "$work"
    mkdir dist
-   "$KEELC" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-trace -o dist/trace.wasm
-   "$KEELC" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-chunks=layered -o dist/eager
+   "$KOVA" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-trace -o dist/trace.wasm
+   "$KOVA" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-chunks=layered -o dist/eager
    ```
 
 2. **Record browser interactions.** Start the local server in the background.
@@ -41,7 +41,7 @@ outside your `PATH`.
    exporter imports.
 
    ```sh
-   "$KEELC" wasm analyze-trace keel-wasm-trace.json \
+   "$KOVA" wasm analyze-trace keel-wasm-trace.json \
      --symbols dist/trace.wasm.symbols.json \
      --out wasm-profile-report.json --plan-out wasm-split-plan.json
    ```
@@ -52,7 +52,7 @@ outside your `PATH`.
    chunk sizes** to see startup and deferred chunks individually.
 
    ```sh
-   "$KEELC" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-chunks=layered \
+   "$KOVA" build src/main.keel --target=wasm32-unknown-unknown -Oz --wasm-chunks=layered \
      --wasm-split-plan=wasm-split-plan.json --apply-plan -o dist/split
    ```
 

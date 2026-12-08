@@ -159,9 +159,9 @@ python3 scripts/discover_kova_tests.py --filter 'tests/std_*/*.keel' --json
 ```
 
 `--check` validates suite metadata without launching a compiler. Normal runs
-invoke `kova test` or `keelc test` per suite, run up to `--parallel` suites at
+invoke `kova test` per suite, run up to `--parallel` suites at
 once, preserve deterministic report order, and print a clean pass/fail and
-timing summary. Nested tests can use `KEELC` to invoke the selected compiler.
+timing summary. Nested tests can use `KOVA_BIN` to invoke the selected compiler.
 The signal suite uses its existing Bash harness to link the C fixture.
 `--json` is suitable for CI artifact collection.
 

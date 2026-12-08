@@ -42,7 +42,7 @@ KEEL_TIMINGS = (
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keelc", type=Path, help="path to a prebuilt Keel compiler")
+    parser.add_argument("--kova", type=Path, help="path to a prebuilt Kova compiler")
     parser.add_argument("--packages", type=int, default=500, help="package count (default: 500)")
     parser.add_argument("--rounds", type=int, default=3, help="measured rounds (default: 3)")
     parser.add_argument("--smoke", action="store_true", help="20 packages, one round, zero warmups")
@@ -72,8 +72,6 @@ def compiler_candidates() -> tuple[Path, ...]:
         candidates.extend((
             root / "build/kova",
             root / "build/macos-arm64-release/kova",
-            root / "build/keelc",
-            root / "build/macos-arm64-release/keelc",
         ))
     return tuple(candidates)
 
@@ -84,15 +82,15 @@ def compiler_path(explicit: Path | None) -> Path:
         candidate = candidate.expanduser()
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
-    raise FileNotFoundError(f"Keel compiler unavailable ({explicit or 'pass --keelc'})")
+    raise FileNotFoundError(f"Keel compiler unavailable ({explicit or 'pass --kova'})")
 
 
-def runtime_archive(keelc: Path) -> Path:
-    for directory in (keelc.parent.parent / "lib", keelc.parent):
+def runtime_archive(kova: Path) -> Path:
+    for directory in (kova.parent.parent / "lib", kova.parent):
         archive = directory / "libkeel_rt.a"
         if archive.is_file():
             return archive
-    raise FileNotFoundError(f"libkeel_rt.a unavailable beside {keelc} or in its install prefix")
+    raise FileNotFoundError(f"libkeel_rt.a unavailable beside {kova} or in its install prefix")
 
 
 def sha256_file(path: Path) -> str:
@@ -150,8 +148,8 @@ def build_environment(temporary: Path) -> dict[str, str]:
     return env
 
 
-def toolchains(keelc: Path, work: Path, env: dict[str, str]) -> dict:
-    tools = {"keelc": str(keelc)}
+def toolchains(kova: Path, work: Path, env: dict[str, str]) -> dict:
+    tools = {"kova": str(kova)}
     for name in ("go", "cargo", "rustc"):
         path = shutil.which(name)
         if path is None:
@@ -260,7 +258,7 @@ def run_profile(
 
         executable = base / f"{source.name}-app"
         if profile == "keel":
-            args = [tools["keelc"]["path"], "build", str(source), "-o", str(executable),
+            args = [tools["kova"]["path"], "build", str(source), "-o", str(executable),
                     "--timings", "--format=json"]
         elif profile == "go":
             args = [tools["go"]["path"], "build", "-o", str(executable), "./cmd/app"]
@@ -288,7 +286,7 @@ def summarize(values: list[int | float]) -> dict:
     }
 
 
-def benchmark(keelc: Path, args: argparse.Namespace) -> dict:
+def benchmark(kova: Path, args: argparse.Namespace) -> dict:
     if sys.platform not in ("darwin", "linux"):
         raise ValueError("peak RSS measurement requires macOS or Linux")
     graph = generators.package_graph(args.packages)
@@ -299,8 +297,8 @@ def benchmark(keelc: Path, args: argparse.Namespace) -> dict:
         raise ValueError("the leaf edit must change the checksum")
     expected = dict.fromkeys(SCENARIOS, edited)
     expected["cold_build"] = original
-    archive = runtime_archive(keelc)
-    compiler_hash = sha256_file(keelc)
+    archive = runtime_archive(kova)
+    compiler_hash = sha256_file(kova)
     archive_hash = sha256_file(archive)
 
     data = {scenario: {profile: [] for profile in PROFILES} for scenario in SCENARIOS}
@@ -308,11 +306,11 @@ def benchmark(keelc: Path, args: argparse.Namespace) -> dict:
     with tempfile.TemporaryDirectory(prefix="b10-monorepo-") as temporary:
         work = Path(temporary).resolve()
         env = build_environment(work / "tmp")
-        tools = toolchains(keelc, work, env)
+        tools = toolchains(kova, work, env)
         provenance = {
             "git_head_sha": command(["git", "rev-parse", "HEAD"], cwd=ROOT).stdout.strip(),
             "git_dirty": bool(command(["git", "status", "--porcelain"], cwd=ROOT).stdout),
-            "keelc_sha256": compiler_hash,
+            "kova_sha256": compiler_hash,
             "libkeel_rt_sha256": archive_hash,
             "libkeel_rt_path": str(archive),
             **host_provenance(),
@@ -335,7 +333,7 @@ def benchmark(keelc: Path, args: argparse.Namespace) -> dict:
                     for scenario, values in samples.items():
                         data[scenario][profile].append(values)
 
-    if sha256_file(keelc) != compiler_hash or sha256_file(archive) != archive_hash:
+    if sha256_file(kova) != compiler_hash or sha256_file(archive) != archive_hash:
         raise ValueError("Keel compiler or runtime archive changed during benchmarking")
     metrics = {}
     verification = {}
@@ -516,7 +514,7 @@ def main(argv: list[str] | None = None) -> int:
             verify_sync(args.out_dir)
             print(f"B10 reports are in sync in {args.out_dir}")
             return 0
-        report = benchmark(compiler_path(args.keelc), args)
+        report = benchmark(compiler_path(args.kova), args)
         publish(report, args.out_dir)
     except (OSError, ValueError) as error:
         print(f"B10 {error}", file=sys.stderr)

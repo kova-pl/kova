@@ -35,7 +35,7 @@ SMOKE_PACKAGES = 30
 FULL_LSP_ITERATIONS = 50
 SMOKE_LSP_ITERATIONS = 10
 SECRET_BIAS_SYMBOLS_PER_PACKAGE = 10
-FULL_STAGE1_ENTRY = ROOT / "compiler" / "keelc_s1.keel"
+FULL_STAGE1_ENTRY = ROOT / "compiler" / "kova_s1.keel"
 SMOKE_STAGE1_ENTRY = ROOT / "compiler" / "tests" / "struct_handle_mutation.keel"
 
 PHASES = (
@@ -118,26 +118,23 @@ def compiler_candidates() -> tuple[Path, ...]:
         candidates.extend((
             root / "build/kova",
             root / "build/macos-arm64-release/kova",
-            root / "build/keelc",
-            root / "build/macos-arm64-release/keelc",
         ))
     return tuple(candidates)
 
 
-def default_keelc() -> Path:
+def default_kova() -> Path:
     candidates = compiler_candidates()
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.resolve()
     raise FileNotFoundError(
-        "keelc not found; pass --keelc, set KOVA_BIN, or build it under "
-        "build/kova, build/macos-arm64-release/kova, build/keelc, or "
-        "build/macos-arm64-release/keelc"
+        "kova not found; pass --kova, set KOVA_BIN, or build it under "
+        "build/kova or build/macos-arm64-release/kova"
     )
 
 
-def runtime_archive(keelc: Path) -> Path:
-    compiler_dir = keelc.resolve().parent
+def runtime_archive(kova: Path) -> Path:
+    compiler_dir = kova.resolve().parent
     candidates = (
         compiler_dir / "lib" / "libkeel_rt.a",
         compiler_dir / "libkeel_rt.a",
@@ -148,12 +145,12 @@ def runtime_archive(keelc: Path) -> Path:
         if candidate.is_file():
             return candidate
     raise FileNotFoundError(
-        f"libkeel_rt.a not found beside {keelc}, in its build parent, "
+        f"libkeel_rt.a not found beside {kova}, in its build parent, "
         "or in the packaged lib/ directory"
     )
 
 
-def backend_response_file(keelc: Path, runtime: Path | None = None) -> Path:
+def backend_response_file(kova: Path, runtime: Path | None = None) -> Path:
     configured = os.environ.get("KEEL_BACKEND_RSP")
     if configured:
         path = Path(configured).expanduser().resolve()
@@ -161,8 +158,8 @@ def backend_response_file(keelc: Path, runtime: Path | None = None) -> Path:
         require(path.stat().st_size > 0, f"KEEL_BACKEND_RSP is empty: {path}")
         return path
 
-    runtime = runtime or runtime_archive(keelc)
-    compiler_dir = keelc.resolve().parent
+    runtime = runtime or runtime_archive(kova)
+    compiler_dir = kova.resolve().parent
     candidates = (
         compiler_dir / BACKEND_RSP_NAME,
         compiler_dir.parent / BACKEND_RSP_NAME,
@@ -173,7 +170,7 @@ def backend_response_file(keelc: Path, runtime: Path | None = None) -> Path:
             return candidate.resolve()
     raise FileNotFoundError(
         f"self-link preflight failed: {BACKEND_RSP_NAME} was not found. "
-        "This benchmark requires a source build of keelc or KEEL_BACKEND_RSP "
+        "This benchmark requires a source build of kova or KEEL_BACKEND_RSP "
         "pointing at the matching response file; standalone release tarballs "
         "omit the self-link inputs."
     )
@@ -280,23 +277,23 @@ def run_process_group(
     return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
 
 
-def toolchain_provenance(keelc: Path) -> tuple[dict, Path]:
-    runtime = runtime_archive(keelc)
+def toolchain_provenance(kova: Path) -> tuple[dict, Path]:
+    runtime = runtime_archive(kova)
     node = shutil.which("node")
     require(node is not None, "node is required to run lsp_bench.mjs")
     try:
-        keelc_version = command_text([str(keelc), "--version"])
+        kova_version = command_text([str(kova), "--version"])
     except (OSError, subprocess.SubprocessError, ValueError):
-        keelc_version = "version command unavailable"
+        kova_version = "version command unavailable"
     try:
         node_version = command_text([node, "--version"])
     except (OSError, subprocess.SubprocessError, ValueError):
         node_version = "version command unavailable"
     return {
-        "keelc": {
-            "path": str(keelc),
-            "sha256": sha256_file(keelc),
-            "version": keelc_version,
+        "kova": {
+            "path": str(kova),
+            "sha256": sha256_file(kova),
+            "version": kova_version,
         },
         "libkeel_rt": {
             "path": str(runtime),
@@ -592,10 +589,10 @@ def parse_timings(stdout: str) -> dict[str, int]:
             continue
         timings = {}
         for phase in PHASES:
-            require(phase in candidate, f"keelc timing JSON omitted {phase}")
+            require(phase in candidate, f"kova timing JSON omitted {phase}")
             timings[phase] = int(candidate[phase])
         return timings
-    raise ValueError("keelc did not emit --timings JSON")
+    raise ValueError("kova did not emit --timings JSON")
 
 
 def parse_peak_rss(stderr: str) -> int:
@@ -605,20 +602,20 @@ def parse_peak_rss(stderr: str) -> int:
 
 
 def compile_stage1_once(
-    keelc: Path,
+    kova: Path,
     work: Path,
     source: Path,
     round_dir: Path,
     backend_rsp: Path,
 ) -> dict:
     round_dir.mkdir(parents=True, exist_ok=True)
-    executable = round_dir / "keelc-stage1"
+    executable = round_dir / "kova-stage1"
     kir = round_dir / "stage1.kir"
     object_file = round_dir / "stage1.o"
     command = [
         str(DARWIN_TIME),
         "-l",
-        str(keelc),
+        str(kova),
         "build",
         str(source),
         "-o",
@@ -666,7 +663,7 @@ def compile_stage1_once(
 
 
 def measure_stage1(
-    keelc: Path,
+    kova: Path,
     work: Path,
     *,
     smoke: bool,
@@ -690,7 +687,7 @@ def measure_stage1(
         label = "warmup" if index < 0 else f"round {index + 1}"
         print(f"A self-hosted compile {label}", file=sys.stderr, flush=True)
         sample = compile_stage1_once(
-            keelc,
+            kova,
             work,
             source,
             compile_root / f"{'warmup' if index < 0 else f'round-{index + 1}'}",
@@ -737,7 +734,7 @@ def measure_stage1(
 
 
 def run_lsp_bench(
-    keelc: Path,
+    kova: Path,
     workspace: Path,
     target: Path,
     definition_target: Path,
@@ -753,8 +750,8 @@ def run_lsp_bench(
     command = [
         node,
         str(LSP_BENCH),
-        "--keelc",
-        str(keelc),
+        "--kova",
+        str(kova),
         "--workspace",
         str(workspace),
         "--file",
@@ -834,7 +831,7 @@ def lsp_metric_rows(result: dict) -> list[dict]:
 
 
 def run_agent_query(
-    keelc: Path,
+    kova: Path,
     workspace: Path,
     work: Path,
     args: list[str],
@@ -843,7 +840,7 @@ def run_agent_query(
     warmup: int,
     validator,
 ) -> dict:
-    command = [str(keelc), "check", str(workspace), *args]
+    command = [str(kova), "check", str(workspace), *args]
     environment = benchmark_environment(work, work / "agent-query-cache")
     samples: list[dict] = []
     for index in range(-warmup, rounds):
@@ -914,7 +911,7 @@ def validate_sema_json(payload: object) -> None:
 
 
 def measure_workspace_queries(
-    keelc: Path,
+    kova: Path,
     work: Path,
     *,
     packages: int,
@@ -937,7 +934,7 @@ def measure_workspace_queries(
             "LSP probe function missing from definition package")
 
     lsp_result = run_lsp_bench(
-        keelc,
+        kova,
         workspace,
         target,
         definition_target,
@@ -950,7 +947,7 @@ def measure_workspace_queries(
     lsp_rows = lsp_metric_rows(lsp_result)
     agent_rows = [
         run_agent_query(
-            keelc,
+            kova,
             workspace,
             work,
             ["--json"],
@@ -959,7 +956,7 @@ def measure_workspace_queries(
             validator=validate_check_json,
         ),
         run_agent_query(
-            keelc,
+            kova,
             workspace,
             work,
             ["--emit-sema-json"],
@@ -985,7 +982,7 @@ def measure_workspace_queries(
 
 
 def provenance(
-    keelc: Path,
+    kova: Path,
     runtime: Path,
     toolchains: dict,
     *,
@@ -996,7 +993,7 @@ def provenance(
     return {
         "git_head_sha": git_value("rev-parse", "HEAD"),
         "git_dirty": bool(git_value("status", "--porcelain", "--untracked-files=normal")),
-        "keelc_sha256": sha256_file(keelc),
+        "kova_sha256": sha256_file(kova),
         "libkeel_rt_sha256": sha256_file(runtime),
         "platform": platform.platform(),
         "cpu": cpu_name(),
@@ -1011,7 +1008,7 @@ def provenance(
 
 
 def execution_report(
-    keelc: Path,
+    kova: Path,
     *,
     packages: int,
     rounds: int,
@@ -1019,13 +1016,13 @@ def execution_report(
     smoke: bool,
 ) -> dict:
     require(DARWIN_TIME.is_file(), f"missing Darwin time(1): {DARWIN_TIME}")
-    toolchains, runtime = toolchain_provenance(keelc)
-    backend_rsp = backend_response_file(keelc, runtime)
+    toolchains, runtime = toolchain_provenance(kova)
+    backend_rsp = backend_response_file(kova, runtime)
     lsp_iterations = SMOKE_LSP_ITERATIONS if smoke else FULL_LSP_ITERATIONS
     with tempfile.TemporaryDirectory(prefix="b13-compiler-lsp-") as temporary:
         work = Path(temporary)
         stage1_row, stage1_verification = measure_stage1(
-            keelc,
+            kova,
             work,
             smoke=smoke,
             rounds=rounds,
@@ -1033,7 +1030,7 @@ def execution_report(
             backend_rsp=backend_rsp,
         )
         lsp_rows, agent_rows, workspace_details = measure_workspace_queries(
-            keelc,
+            kova,
             work,
             packages=packages,
             rounds=rounds,
@@ -1044,7 +1041,7 @@ def execution_report(
         "schema_version": "1.0",
         "suite": SUITE_NAME,
         "provenance": provenance(
-            keelc,
+            kova,
             runtime,
             toolchains,
             rounds=rounds,
@@ -1059,7 +1056,7 @@ def execution_report(
                 "smoke_entry": str(SMOKE_STAGE1_ENTRY.relative_to(ROOT)),
             },
             "b_workspace_queries": {
-                "description": "Persistent keelc lsp stdio latency and CLI agent JSON queries",
+                "description": "Persistent kova lsp stdio latency and CLI agent JSON queries",
                 **workspace_details,
             },
         },
@@ -1095,7 +1092,7 @@ def render_markdown(report: dict, json_sha256: str) -> str:
         f"{meta['warmup']} warmup and {meta['rounds']} measured rounds. "
         "Tables show medians of per-round measurements unless noted.",
         "",
-        f"- Compiler: `{meta['toolchains']['keelc']['version']}`",
+        f"- Compiler: `{meta['toolchains']['kova']['version']}`",
         f"- LSP/CLI workspace: `{workspace['packages']}` packages · "
         f"`{workspace['workspace_files']}` files · `{workspace['workspace_sloc']:,}` SLOC",
         "",
@@ -1302,7 +1299,7 @@ def package_count(value: str) -> int:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keelc", type=Path, help="path to keelc")
+    parser.add_argument("--kova", type=Path, help="path to kova")
     parser.add_argument(
         "--packages",
         type=package_count,
@@ -1340,20 +1337,20 @@ def main(argv: list[str] | None = None) -> int:
         verify_sync(out_dir)
         print(f"B13 reports are in sync in {out_dir}")
         return 0
-    keelc = (args.keelc or default_keelc()).resolve()
-    require(keelc.is_file() and os.access(keelc, os.X_OK), f"keelc not found: {keelc}")
+    kova = (args.kova or default_kova()).resolve()
+    require(kova.is_file() and os.access(kova, os.X_OK), f"kova not found: {kova}")
     rounds = 1 if args.smoke else args.rounds
     warmup = 0 if args.smoke else 1
     packages = SMOKE_PACKAGES if args.smoke else args.packages
     require(packages >= 2, "--packages must be >= 2")
     print(
         f"B13 suite: rounds={rounds} warmup={warmup} smoke={args.smoke} "
-        f"packages={packages} keelc={keelc}",
+        f"packages={packages} kova={kova}",
         file=sys.stderr,
         flush=True,
     )
     report = execution_report(
-        keelc,
+        kova,
         packages=packages,
         rounds=rounds,
         warmup=warmup,

@@ -21,7 +21,7 @@ def provenance():
     return {
         "git_head_sha": "a" * 40,
         "git_dirty": False,
-        "keelc_sha256": "b" * 64,
+        "kova_sha256": "b" * 64,
         "libkeel_rt_sha256": "c" * 64,
         "platform": "test-platform",
         "cpu": "test-cpu",
@@ -209,13 +209,13 @@ class ArtifactTests(unittest.TestCase):
             library_dir = prefix / "lib"
             compiler_dir.mkdir()
             library_dir.mkdir()
-            keelc = compiler_dir / "keelc"
-            keelc.write_bytes(b"compiler")
+            kova = compiler_dir / "kova"
+            kova.write_bytes(b"compiler")
             adjacent = compiler_dir / "libkeel_rt.a"
             installed = library_dir / "libkeel_rt.a"
             adjacent.write_bytes(b"adjacent")
             installed.write_bytes(b"installed")
-            self.assertEqual(run.runtime_archive(keelc), installed.resolve())
+            self.assertEqual(run.runtime_archive(kova), installed.resolve())
 
 
 class DeltaTests(unittest.TestCase):

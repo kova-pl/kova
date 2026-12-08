@@ -26,7 +26,7 @@ def report_fixture():
         "provenance": {
             "git_head_sha": "a" * 40,
             "git_dirty": False,
-            "keelc_sha256": "c" * 64,
+            "kova_sha256": "c" * 64,
             "libkeel_rt_sha256": "d" * 64,
             "platform": "macOS-arm64",
             "cpu": "Apple M2 Max",
@@ -47,15 +47,15 @@ def report_fixture():
 class CliTests(unittest.TestCase):
     def test_defaults(self):
         args = run.parse_args([])
-        self.assertIsNone(args.keelc)
+        self.assertIsNone(args.kova)
         self.assertEqual(args.rounds, 3)
         self.assertEqual(args.out_dir, run.SUITE)
         self.assertFalse(args.smoke)
         self.assertFalse(args.verify_sync)
 
     def test_explicit_options_and_smoke_override(self):
-        args = run.parse_args(["--keelc", "/tmp/keelc", "--out-dir", "out", "--rounds", "5"])
-        self.assertEqual(args.keelc, Path("/tmp/keelc"))
+        args = run.parse_args(["--kova", "/tmp/kova", "--out-dir", "out", "--rounds", "5"])
+        self.assertEqual(args.kova, Path("/tmp/kova"))
         self.assertEqual(args.out_dir, Path("out"))
         self.assertEqual(args.rounds, 5)
         self.assertEqual(run.parse_args(["--rounds", "8", "--smoke"]).rounds, 1)
@@ -69,7 +69,7 @@ class CliTests(unittest.TestCase):
     def test_compiler_paths_find_packaged_compact_runtime(self):
         with tempfile.TemporaryDirectory() as temp:
             package = Path(temp)
-            compiler = package / "bin/keelc"
+            compiler = package / "bin/kova"
             compiler.parent.mkdir()
             compiler.write_bytes(b"compiler")
             compiler.chmod(0o755)

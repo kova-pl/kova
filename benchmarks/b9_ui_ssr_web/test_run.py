@@ -45,7 +45,7 @@ def fixture():
     refresh = {"20": {"profiles": {"keel_path0": {"pooled": run.refresh_latencies([1, 3, 7])}}}}
     return {
         "schema_version": "1.0", "suite": run.SUITE.name,
-        "provenance": {"git_head_sha": "a" * 40, "git_dirty": False, "keelc_sha256": "b" * 64,
+        "provenance": {"git_head_sha": "a" * 40, "git_dirty": False, "kova_sha256": "b" * 64,
                        "libkeel_rt_sha256": "c" * 64, "platform": "Darwin", "cpu": "arm64",
                        "logical_cpus": 12, "memory_bytes": 2**35, "rounds": 1, "warmup": 1, "smoke": True,
                        "timestamp_utc": "2026-11-28T00:00:00+00:00", "toolchains": {"node": {"version": "v26"}}},
@@ -58,15 +58,15 @@ class CliTest(unittest.TestCase):
         args = run.parse_args([])
         self.assertEqual(args.rounds, 3)
         self.assertEqual(args.out_dir, run.SUITE)
-        self.assertIsNone(args.keelc)
+        self.assertIsNone(args.kova)
         self.assertFalse(args.smoke)
         self.assertFalse(args.verify_sync)
 
     def test_flags(self):
-        args = run.parse_args(["--rounds", "4", "--keelc", "/tmp/keelc",
+        args = run.parse_args(["--rounds", "4", "--kova", "/tmp/kova",
                                "--out-dir", "/tmp/b9", "--smoke", "--verify-sync"])
         self.assertEqual(args.rounds, 4)
-        self.assertEqual(args.keelc, Path("/tmp/keelc"))
+        self.assertEqual(args.kova, Path("/tmp/kova"))
         self.assertEqual(args.out_dir, Path("/tmp/b9"))
         self.assertTrue(args.smoke)
         self.assertTrue(args.verify_sync)
@@ -90,7 +90,7 @@ class ReportTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             run.publish_reports(fixture(), Path(temp))
             with redirect_stdout(io.StringIO()):
-                self.assertEqual(run.main(["--verify-sync", "--out-dir", temp, "--keelc", "/absent"]), 0)
+                self.assertEqual(run.main(["--verify-sync", "--out-dir", temp, "--kova", "/absent"]), 0)
             self.assertEqual(sorted(os.listdir(temp)), ["results.json", "results.md"])
 
     def test_verify_sync_rejects_missing_and_stale_reports(self):

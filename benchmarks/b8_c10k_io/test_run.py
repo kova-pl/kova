@@ -18,14 +18,14 @@ class CliTest(unittest.TestCase):
         defaults = run.parse_args([])
         self.assertEqual(defaults.rounds, 3)
         self.assertEqual(defaults.out_dir, run.SUITE)
-        self.assertIsNone(defaults.keelc)
+        self.assertIsNone(defaults.kova)
         self.assertFalse(defaults.smoke)
         self.assertFalse(defaults.verify_sync)
         args = run.parse_args([
-            "--keelc", "/tmp/keelc", "--rounds", "9", "--smoke",
+            "--kova", "/tmp/kova", "--rounds", "9", "--smoke",
             "--verify-sync", "--out-dir", "/tmp/b8",
         ])
-        self.assertEqual(args.keelc, Path("/tmp/keelc"))
+        self.assertEqual(args.kova, Path("/tmp/kova"))
         self.assertEqual(args.out_dir, Path("/tmp/b8"))
         self.assertEqual(args.rounds, 1)
         self.assertTrue(args.smoke)
@@ -53,7 +53,7 @@ class ProvenanceTest(unittest.TestCase):
     def test_compiler_artifacts_include_present_compact_runtime(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
-            binary = root / "bin/keelc"
+            binary = root / "bin/kova"
             runtime = root / "lib/libkeel_rt.a"
             compact = root / "lib/libkeel_rt_compact.a"
             binary.parent.mkdir(parents=True)
@@ -71,7 +71,7 @@ class ProvenanceTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             source = root / "source"
-            compiler = source / "build/keelc"
+            compiler = source / "build/kova"
             runtime = source / "build/libkeel_rt.a"
             compact = source / "build/libkeel_rt_compact.a"
             compiler.parent.mkdir(parents=True)
@@ -84,7 +84,7 @@ class ProvenanceTest(unittest.TestCase):
                 work, compiler, runtime, compact,
             )
             self.assertEqual(toolchain, work / "toolchain")
-            self.assertEqual(isolated, toolchain / "bin/keelc")
+            self.assertEqual(isolated, toolchain / "bin/kova")
             self.assertEqual(isolated_runtime, toolchain / "lib/libkeel_rt.a")
             self.assertEqual(isolated_compact, toolchain / "lib/libkeel_rt_compact.a")
             self.assertEqual(isolated.read_bytes(), b"compiler")
@@ -144,7 +144,7 @@ class ReportTest(unittest.TestCase):
         self.report = {
             "schema_version": "1.0",
             "suite": run.SUITE.name,
-            "provenance": {"git_head_sha": "abc", "keelc_sha256": "123", "rounds": 1, "warmup": 1},
+            "provenance": {"git_head_sha": "abc", "kova_sha256": "123", "rounds": 1, "warmup": 1},
             "configuration": {
                 "measured_connection_counts": [128], "skipped_connection_counts": [512],
                 "nofile": {"max_supported_connections": 256},

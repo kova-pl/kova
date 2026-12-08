@@ -2,7 +2,7 @@
 
 W11 starts from `80dfd76a`. The census covers the 63 tracked Keel sources in
 `stage1/arg_governor`, `stage1/compile_baseline`, `stage1/dev_cache`, and
-`stage1/opt`. The import closure from `stage1/keelc_s1.keel` grew from **5/63**
+`stage1/opt`. The import closure from `stage1/kova_s1.keel` grew from **5/63**
 to **18/63**. Eight newly reachable modules have calls from the live compiler.
 That brings the census with live invocation evidence from **5/63** to
 **13/63**. The other five newly reachable modules are transitive imports of
@@ -38,7 +38,7 @@ the frontend package patch path available when an edit changes only a body.
 ## Reproduce the import audit
 
 Use the tracked sources and import edges from each revision. Starting at
-`stage1/keelc_s1.keel`, resolve local imports in the source directory and then
+`stage1/kova_s1.keel`, resolve local imports in the source directory and then
 under `stage1`. Count the marked files in the four census directories.
 
 ```sh

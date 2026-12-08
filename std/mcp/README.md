@@ -2,14 +2,14 @@
 
 Build the standalone `keel-mcp` tool and put it on `KOVA_TOOL_PATH`. It uses the
 compiler's existing external-command dispatcher. Create its workspace snapshot
-with `keelc check --emit-sema-json`.
+with `kova check --emit-sema-json`.
 
 ```sh
 export KOVA_STD_DIR="$PWD/std"
 mcp_tools=$(mktemp -d)
-keelc build std/mcp/cli.keel -o "$mcp_tools/keel-mcp"
-keelc check tests/mcp/fixtures/model.keel --emit-sema-json > "$mcp_tools/model.json"
-KOVA_TOOL_PATH="$mcp_tools" keelc mcp --snapshot "$mcp_tools/model.json" \
+kova build std/mcp/cli.keel -o "$mcp_tools/keel-mcp"
+kova check tests/mcp/fixtures/model.keel --emit-sema-json > "$mcp_tools/model.json"
+KOVA_TOOL_PATH="$mcp_tools" kova mcp --snapshot "$mcp_tools/model.json" \
   --source model.keel tests/mcp/fixtures/model.keel \
   --eval 'k.hir.callGraph("root", "both", 1)'
 ```
@@ -33,4 +33,4 @@ function-level bind and read facts, with fallback availability reported as
 starting a session with the new snapshot.
 
 To link the protocol, HIR, and REPL tests as one image and verify cold and warm
-runs, execute `python3 tests/mcp/verify_batch.py /path/to/keelc`.
+runs, execute `python3 tests/mcp/verify_batch.py /path/to/kova`.
