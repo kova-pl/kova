@@ -169,6 +169,64 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertEqual(sdk["uses"], "actions/cache/restore@v5")
         self.assertEqual(sdk["with"]["key"], WINDOWS_SDK_KEY)
 
+    def test_ci_uses_pinned_sdks_in_every_native_job(self):
+        path = WORKFLOWS / "ci.yml"
+        workflow_text = path.read_text(encoding="utf-8")
+        self.assertNotIn("apt.llvm.org", workflow_text)
+        self.assertNotIn("/usr/lib/llvm-23", workflow_text)
+        self.assertNotRegex(workflow_text, r"brew (?:install|--prefix) [^\n]*\b(?:llvm|lld)\b")
+
+        jobs = load_workflow(path)["jobs"]
+        nightly = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]
+        targets = {
+            "linux-x86_64": ("linux-x64", ("build", "tests", "extras", "cold-seed")),
+            "macos-arm64": ("macos-arm64", ("build",)),
+            "windows-x86_64": ("windows-x64", ("build", "tests")),
+        }
+        for target, (platform, suffixes) in targets.items():
+            cache_prefix = "linux-x64" if platform == "linux-x64" else target
+            cache_path = "${{ runner.temp }}/kova-toolchain-sdk-" + target
+            cache_key = cache_prefix + "-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}"
+            for suffix in suffixes:
+                with self.subTest(target=target, job=suffix):
+                    steps = jobs[f"{platform}-{suffix}"]["steps"]
+                    restore = next(step for step in steps if step.get("id") == "llvm-cache")
+                    self.assertEqual(restore["uses"], "actions/cache/restore@v5")
+                    self.assertEqual(restore["with"], {"path": cache_path, "key": cache_key})
+                    fetch = next(step for step in steps
+                                 if "scripts/fetch_toolchain_sdk.py" in step.get("run", ""))
+                    temp = "$env:RUNNER_TEMP" if platform == "windows-x64" else "$RUNNER_TEMP"
+                    self.assertIn(f'--target {target} --dest "{temp}/kova-toolchain-sdk-{target}" '
+                                  "--github-env", fetch["run"])
+                    self.assertNotIn("if", fetch)
+                    self.assertLess(steps.index(restore), steps.index(fetch))
+                    if (platform, suffix) != ("windows-x64", "tests"):
+                        save = next(step for step in steps
+                                    if step.get("uses") == "actions/cache/save@v5"
+                                    and step["with"]["path"] == cache_path)
+                        self.assertEqual(save["with"]["key"], "${{ steps.llvm-cache.outputs.cache-primary-key }}")
+                        self.assertEqual(save["if"], "steps.llvm-cache.outputs.cache-hit != 'true'")
+                        self.assertLess(steps.index(fetch), steps.index(save))
+                    if suffix == "build":
+                        fingerprint = next(step for step in steps if step.get("id") == "cache-keys")
+                        self.assertLess(steps.index(fetch), steps.index(fingerprint))
+                        for source in ("toolchain-sdk.lock.json", "sdk-metadata.json", ".kova-sdk-sha256",
+                                       '"$CC" --version', '"$CXX" --version', "$VCToolsVersion"):
+                            self.assertIn(source, fingerprint["run"])
+                        if platform != "windows-x64":
+                            tools = next(step for step in steps if step.get("name") == "Set up pinned Clang tools")
+                            for tool in ("llvm-ar", "llvm-objdump", "llvm-strip", "llvm-dwarfdump"):
+                                self.assertIn(tool, tools["run"])
+
+        nightly_linux = next(step for step in nightly["linux"]["steps"]
+                             if step.get("id") == "linux-llvm-cache")
+        linux_matrix = next(entry for entry in nightly["linux"]["strategy"]["matrix"]["include"]
+                            if entry["target"] == "linux-x86_64")
+        ci_linux = next(step for step in jobs["linux-x64-build"]["steps"]
+                        if step.get("id") == "llvm-cache")
+        self.assertEqual(nightly_linux["with"]["key"].replace("${{ matrix.job }}", linux_matrix["job"]),
+                         ci_linux["with"]["key"])
+
     def test_native_object_caches_roll_across_revisions(self):
         prefix = "${{ steps.cache-keys.outputs.object_restore_prefix }}"
         for workflow, linux in (("ci", "linux-x64"), ("nightly", "linux")):
@@ -222,7 +280,12 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertIn("-DKEEL_RUNTIME_CORE_PRODUCER_KEY=", build["run"])
                 self.assertEqual(build["env"]["KEEL_CACHE_DIR"], "")
                 self.assertEqual(build["env"]["KOVA_CACHE_STATS"], "1")
+                if os_name != "windows":
+                    self.assertIn("-DKOVA_STATIC_TOOLCHAIN=ON", build["run"])
+                    self.assertIn('-DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm"', build["run"])
+                    self.assertIn('-DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"', build["run"])
                 if os_name == "linux":
+                    self.assertIn('-DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT"', build["run"])
                     self.assertIn("-DKEEL_NATIVE_SANITIZER_TESTS=ON", build["run"])
                     self.assertIn("-DKEEL_LINUX_CI_TEST_SHARDS=ON", build["run"])
                     extras = jobs["linux-x64-extras"]
@@ -243,6 +306,7 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertFalse(any("verify_stage1_parity.sh" in step.get("run", "")
                                          for step in extras["steps"]))
                 if os_name == "macos":
+                    self.assertIn("-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0", build["run"])
                     discovery = next(step for step in steps if
                                      step.get("name") == "Run discovered pure-Kova test suites")
                     self.assertEqual(
@@ -261,6 +325,12 @@ class WorkflowCacheTests(unittest.TestCase):
         step = next(step for step in gate["steps"] if "COLD_SEED_RESULT" in step.get("env", {}))
         self.assertEqual(step["env"]["COLD_SEED_RESULT"], "${{ needs.linux-x64-cold-seed.result }}")
         self.assertIn("false:skipped|true:success", step["run"])
+        ci_cold = next(step for step in ci["jobs"][name]["steps"]
+                       if step.get("name") == "Verify cold-seed bootstrap fixed point")
+        self.assertIn("-DKOVA_STATIC_TOOLCHAIN=ON", ci_cold["run"])
+        self.assertIn('-DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT"', ci_cold["run"])
+        self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", ci_cold["run"])
+        self.assertIn("verify_bootstrap.sh", ci_cold["run"])
 
         self.assertEqual(set(nightly["on"]), {"schedule", "workflow_dispatch"})
         self.assertIn("0 18 * * *", {entry["cron"] for entry in nightly["on"]["schedule"]})
@@ -320,8 +390,11 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertEqual(job["env"]["BUILD_DIR"], build["env"]["BUILD_DIR"])
                     self.assertEqual(job["env"]["CAS_MAX_MB"], "192")
                     if platform == "linux-x64":
-                        for compiler in ("CC", "CXX"):
-                            self.assertEqual(job["env"][compiler], build["env"][compiler])
+                        for variable in ("HOST_CLANG_VERSION", "HOST_CLANG_SHA256"):
+                            self.assertEqual(job["env"][variable], build["env"][variable])
+                        setup = "Set up pinned Clang tools"
+                        self.assertEqual(next(step for step in job["steps"] if step.get("name") == setup),
+                                         next(step for step in build["steps"] if step.get("name") == setup))
                     steps = job["steps"]
                     download = next(step for step in steps if "download-artifact" in step.get("uses", ""))
                     self.assertEqual(download["with"]["name"], "${{ env.BUILD_JOB }}-ctest")
