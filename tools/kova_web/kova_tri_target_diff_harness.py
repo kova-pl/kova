@@ -144,7 +144,7 @@ def _compiler() -> pathlib.Path:
         raise FileNotFoundError(f"KOVA_COMPILER is not executable: {configured}")
     build = REPO_ROOT / "build"
     for directory in (build / "macos-arm64-release", *sorted(build.glob("*-release")), build):
-        for name in ("kova", "keelc", "kova.exe", "keelc.exe"):
+        for name in ("kova", "kova.exe"):
             binary = directory / name
             if binary.is_file() and os.access(binary, os.X_OK):
                 return binary

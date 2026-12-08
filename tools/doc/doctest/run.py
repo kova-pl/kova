@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run documentation examples with an existing Stage-1 keelc."""
+"""Run documentation examples with an existing Stage-1 kova."""
 
 import argparse
 import json
@@ -218,17 +218,17 @@ def compiler_path(requested):
         paths = [requested]
     else:
         repo = Path(__file__).resolve().parents[3]
-        paths = [repo / "build/keelc", "keelc"]
+        paths = [repo / "build/kova", "kova"]
     for path in paths:
         if executable := shutil.which(path):
             return str(Path(executable).resolve())
-    raise ValueError("keelc not found; set KEELC or pass --compiler")
+    raise ValueError("kova not found; set KOVA or pass --compiler")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("paths", nargs="*", type=Path, default=[Path(".")])
-    parser.add_argument("--compiler", default=os.environ.get("KEELC"))
+    parser.add_argument("--compiler", default=os.environ.get("KOVA"))
     parser.add_argument("--package-root", type=Path, help="package containing keel.mod for external Markdown")
     parser.add_argument("--json", action="store_true", help="emit a JSON report")
     parser.add_argument("--timeout", type=float, default=30, help="seconds allowed per subprocess")

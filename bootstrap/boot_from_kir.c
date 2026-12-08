@@ -12,7 +12,7 @@ static int link_object(const char *output, int argc, char **argv) {
     };
     keel_llvm_bridge_error error = {{0}};
     if (keel_llvm_bridge_link_native(&link, &error) != KEEL_LLVM_BRIDGE_OK) {
-        fprintf(stderr, "keelc-seed-boot: %s\n", error.message);
+        fprintf(stderr, "kova-seed-boot: %s\n", error.message);
         return 1;
     }
     return 0;
@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
         status = keel_llvm_bridge_cgu_emit_object(cgu, argv[3], NULL, &error);
     keel_llvm_bridge_cgu_destroy(cgu);
     if (status != KEEL_LLVM_BRIDGE_OK) {
-        fprintf(stderr, "keelc-seed-boot: %s\n", error.message);
+        fprintf(stderr, "kova-seed-boot: %s\n", error.message);
         return 1;
     }
     return link_object(argv[2], argc - 6, argv + 6);

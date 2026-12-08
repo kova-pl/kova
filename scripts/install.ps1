@@ -239,7 +239,7 @@ try {
     }
     $binDir = Join-Path $package 'bin'
     foreach ($legacy in Get-ChildItem -LiteralPath $binDir -Force -ErrorAction SilentlyContinue) {
-        if ($legacy.Name -match '^(?:keelc|keel-obsd)') {
+        if ($legacy.Name -match '^keel-obsd') {
             throw "Archive contains legacy compatibility binary $($legacy.Name)."
         }
     }

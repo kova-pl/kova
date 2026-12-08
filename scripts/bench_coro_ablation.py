@@ -87,18 +87,18 @@ def digest(path):
     return hasher.hexdigest()
 
 
-def find_keelc(explicit):
+def find_kova(explicit):
     candidates = [explicit] if explicit else [
-        os.environ.get("KEELC"), ROOT / "build/macos-arm64-release/keelc",
-        ROOT / "build/keelc", "keelc",
+        os.environ.get("KOVA"), ROOT / "build/macos-arm64-release/kova",
+        ROOT / "build/kova", "kova",
     ]
     for candidate in candidates:
         if candidate and (path := shutil.which(candidate)):
             return Path(path).resolve()
-    raise ValueError("build keelc or point --keelc at an executable compiler")
+    raise ValueError("build kova or point --kova at an executable compiler")
 
 
-def build_servers(keelc, work, env, workers):
+def build_servers(kova, work, env, workers):
     for source in SERVER_SOURCES:
         shutil.copyfile(source, work / source.name)
     (work / "std").symlink_to(ROOT / "std", target_is_directory=True)
@@ -108,7 +108,7 @@ def build_servers(keelc, work, env, workers):
     for mode in dict.fromkeys(mode for mode, _ in PROFILES.values()):
         binary = work / ("server-" + mode)
         subprocess.run(
-            [keelc, "build", work / "native.keel", "-O3", f"--coro-mode={mode}", "-o", binary],
+            [kova, "build", work / "native.keel", "-O3", f"--coro-mode={mode}", "-o", binary],
             cwd=work, env=env, check=True, timeout=180, stdout=sys.stderr,
         )
         binaries[mode] = binary
@@ -306,13 +306,13 @@ def run_case(args, case, binary, work, env, source_offset):
     return row
 
 
-def provenance(keelc):
+def provenance(kova):
     return {
         "git_head_sha": git("rev-parse", "HEAD"),
         "git_dirty": bool(git("status", "--porcelain")),
         "stdlib_tree_sha": git("rev-parse", "HEAD:std"),
-        "keelc": str(keelc),
-        "keelc_sha256": digest(keelc),
+        "kova": str(kova),
+        "kova_sha256": digest(kova),
         "os": platform.system(),
         "kernel": platform.release(),
         "architecture": platform.machine(),
@@ -374,7 +374,7 @@ def main(argv=None):
     parser.add_argument("--requests-per-conn", type=positive_int, default=8, help="measured requests on each connection (default: 8)")
     parser.add_argument("--timeout", type=positive_int, default=10, help="seconds allowed per connection or exchange (default: 10)")
     parser.add_argument("--reclaim-watermark", type=int, default=8, help="Tier 2 stack pool reclaim watermark (default: 8)")
-    parser.add_argument("--keelc", help="compiler path (also reads KEELC or searches local builds and PATH)")
+    parser.add_argument("--kova", help="compiler path (also reads KOVA or searches local builds and PATH)")
     parser.add_argument("--dry-run", action="store_true", help="print the matrix without building or opening sockets")
     parser.add_argument("--json", type=Path, help="write a JSON report")
     parser.add_argument("--md", type=Path, help="write a Markdown report")
@@ -400,14 +400,14 @@ def main(argv=None):
     }
     try:
         if not args.dry_run:
-            keelc = find_keelc(args.keelc)
-            report["provenance"] = provenance(keelc)
+            kova = find_kova(args.kova)
+            report["provenance"] = provenance(kova)
             with tempfile.TemporaryDirectory(prefix="keel-coro-ablation-") as tmp:
                 work = Path(tmp)
                 env = {key: value for key, value in os.environ.items() if key not in RUNTIME_FLAGS}
                 env.update(LC_ALL="C", TMPDIR=tmp, KEEL_GLOBAL_CACHE_DIR=str(work / "cas"),
                            KEEL_LOCAL_CACHE_DIR=str(work / "cache"))
-                binaries = build_servers(keelc, work, env, args.workers)
+                binaries = build_servers(kova, work, env, args.workers)
                 # Keep indexing Linux aliases across cases so sockets in TIME_WAIT
                 # from earlier profiles cannot exhaust the same source ports.
                 source_offset = 0
@@ -417,7 +417,7 @@ def main(argv=None):
                         args, case, binaries[case["coro_mode"]], work, env, source_offset,
                     ))
                     source_offset += case["connections"]
-            if digest(keelc) != report["provenance"]["keelc_sha256"] or git("rev-parse", "HEAD") != report["provenance"]["git_head_sha"]:
+            if digest(kova) != report["provenance"]["kova_sha256"] or git("rev-parse", "HEAD") != report["provenance"]["git_head_sha"]:
                 raise ValueError("compiler or HEAD changed during the sweep")
         json_text = json.dumps(report, indent=2, allow_nan=False) + "\n"
         md_text = markdown(report)

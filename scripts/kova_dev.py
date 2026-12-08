@@ -376,8 +376,8 @@ def slot_records(path: Path) -> list[dict]:
 
 def is_executable_artifact(relative: str) -> bool:
     return PurePosixPath(relative).name in {
-        "keelc", "keelc.exe", "kova", "kova.exe", "keelc-stage1",
-        "keelc-stage1.exe", "kova-obsd", "kova-obsd.exe",
+        "kova", "kova.exe", "kova-stage1",
+        "kova-stage1.exe", "kova-obsd", "kova-obsd.exe",
     }
 
 
@@ -1127,11 +1127,11 @@ def stage0_directory(cache_dir: Path, lock: dict, target: str) -> Path:
     return cache_dir / "stage0" / lock["stage0_version"] / target
 
 
-def locate_keelc(directory: Path) -> Path | None:
+def locate_kova(directory: Path) -> Path | None:
     candidates = []
     for root, _, names in os.walk(directory):
         for name in names:
-            if name in {"keelc", "keelc.exe"}:
+            if name in {"kova", "kova.exe"}:
                 candidates.append(Path(root) / name)
     if not candidates:
         return None
@@ -1150,7 +1150,7 @@ def stage0_path(
         if not path.is_file():
             raise DevCacheError(f"KOVA_STAGE0 does not point to a file: {path}")
         return path.resolve()
-    compiler = locate_keelc(stage0_directory(cache_dir, lock, target))
+    compiler = locate_kova(stage0_directory(cache_dir, lock, target))
     return compiler.resolve() if compiler is not None else None
 
 
@@ -1158,7 +1158,7 @@ def stage0_binaries(compiler: Path) -> tuple[Path, Path]:
     suffix = ".exe" if compiler.suffix == ".exe" else ""
     kova = compiler.with_name(f"kova{suffix}")
     if not kova.is_file():
-        alias = compiler.with_name(f"keelc-stage1{suffix}")
+        alias = compiler.with_name(f"kova-stage1{suffix}")
         kova = alias if alias.is_file() else compiler
     return compiler, kova
 
@@ -1167,7 +1167,7 @@ def expected_stage0(cache_dir: Path, lock: dict, target: str) -> Path:
     """Predict the public release layout without downloading anything."""
     directory = stage0_directory(cache_dir, lock, target)
     suffix = ".exe" if target == "windows-x86_64" else ""
-    return directory / f"bin/keelc{suffix}"
+    return directory / f"bin/kova{suffix}"
 
 
 def download(url: str, destination: Path) -> None:
@@ -1283,10 +1283,10 @@ def ensure_stage0(
         staging = work / "root"
         extracted.rename(staging)
         shutil.copyfile(archive, staging / archive.name)
-        compiler = locate_keelc(staging)
+        compiler = locate_kova(staging)
         if compiler is None:
             raise DevCacheError(
-                f"stage0 archive for {target} contains no keelc binary"
+                f"stage0 archive for {target} contains no kova binary"
             )
         if os.name != "nt":
             compiler.chmod(compiler.stat().st_mode | 0o111)
@@ -1298,7 +1298,7 @@ def ensure_stage0(
         staging.rename(directory)
     compiler = stage0_path(cache_dir, lock, target)
     if compiler is None:
-        raise DevCacheError(f"cannot resolve stage0 keelc for {target}")
+        raise DevCacheError(f"cannot resolve stage0 kova for {target}")
     if not quiet:
         print(f"stage0: {compiler}", file=sys.stderr)
     return compiler
@@ -2162,8 +2162,8 @@ def main(argv: list[str] | None = None) -> int:
             compiler = ensure_stage0(
                 cache_dir, lock, host_target(), offline=arguments.offline
             )
-            keelc, kova = stage0_binaries(compiler)
-            print(f"keelc={keelc}")
+            compiler, kova = stage0_binaries(compiler)
+            print(f"compiler={compiler}")
             print(f"kova={kova}")
             return 0
         if arguments.command == "build":

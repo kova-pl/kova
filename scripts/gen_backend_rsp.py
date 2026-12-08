@@ -320,7 +320,7 @@ def main():
                         help="Optional musl sysroot prefix on Linux")
     args = parser.parse_args()
     build_dir = args.build_dir.resolve()
-    target = "keelc-seed-boot"
+    target = "kova-seed-boot"
     search_dirs = []
     for raw_dir in args.llvm_lib_dir:
         for part in raw_dir.split(";"):

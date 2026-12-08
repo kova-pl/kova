@@ -9,7 +9,7 @@ compiler/KIR ABI version are separate contracts.
 The shared build owner can add `add_subdirectory(sdk/runtime)` after defining
 the native runtime object targets and enabling testing. Alternatively, configure
 the existing project with
-`-DCMAKE_PROJECT_keelc_INCLUDE=/absolute/path/to/sdk/runtime/register.cmake`.
+`-DCMAKE_PROJECT_kova_INCLUDE=/absolute/path/to/sdk/runtime/register.cmake`.
 The latter defers SDK registration until the runtime and test infrastructure
 exist. If another project hook is already in use, include `register.cmake` from
 that hook instead of replacing it. The unmodified root presets do not register

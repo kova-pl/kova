@@ -66,8 +66,8 @@ MANIFEST = """{
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("keelc_pos", nargs="?", help="path to keelc")
-    parser.add_argument("--keelc", help="path to keelc")
+    parser.add_argument("kova_pos", nargs="?", help="path to kova")
+    parser.add_argument("--kova", help="path to kova")
     parser.add_argument("--packages", type=int, default=50, help="package count (default: 50)")
     parser.add_argument("--keep-dir", action="store_true", help="keep the generated workspace")
     parser.add_argument("--repeat", type=int, default=1, help="build repetitions (default: 1)")
@@ -94,9 +94,9 @@ def parse_args() -> argparse.Namespace:
         ),
     )
     args = parser.parse_args()
-    args.keelc = args.keelc or args.keelc_pos
-    if not args.keelc:
-        parser.error("provide --keelc <path> (or a positional keelc path)")
+    args.kova = args.kova or args.kova_pos
+    if not args.kova:
+        parser.error("provide --kova <path> (or a positional kova path)")
     if args.packages < 2:
         parser.error("--packages must be >= 2")
     if args.max_wall_ms is not None and args.max_wall_ms <= 0:
@@ -284,7 +284,7 @@ def write_workspace(root: Path, package_count: int) -> tuple[list[Path], int]:
 
 
 def run_build(
-    keelc: str,
+    kova: str,
     workspace: Path,
     output: Path,
     cache_dir: Path,
@@ -293,7 +293,7 @@ def run_build(
     extra_args: list[str] | None = None,
 ) -> tuple[float, dict[str, int]]:
     command = [
-        keelc,
+        kova,
         "build",
         str(workspace),
         "-o",
@@ -313,7 +313,7 @@ def run_build(
         sys.stderr.write(completed.stdout)
         sys.stderr.write(completed.stderr)
         raise SystemExit(
-            f"keelc build failed with exit {completed.returncode} "
+            f"kova build failed with exit {completed.returncode} "
             f"({' '.join(command)})"
         )
     timings: dict[str, int] = {}
@@ -329,14 +329,14 @@ def run_build(
             timings = {phase: int(candidate.get(phase, 0)) for phase in PHASES}
             break
     if not timings:
-        raise SystemExit("keelc did not emit --timings JSON")
+        raise SystemExit("kova did not emit --timings JSON")
     return wall_ms, timings
 
 
 def median_build(
-    keelc: str, workspace: Path, output: Path, cache_dir: Path, repeat: int
+    kova: str, workspace: Path, output: Path, cache_dir: Path, repeat: int
 ) -> tuple[float, dict[str, int]]:
-    runs = [run_build(keelc, workspace, output, cache_dir) for _ in range(repeat)]
+    runs = [run_build(kova, workspace, output, cache_dir) for _ in range(repeat)]
     if repeat == 1:
         return runs[0]
     walls = [wall for wall, _ in runs]
@@ -347,13 +347,13 @@ def median_build(
 
 
 def first_and_warm_build(
-    keelc: str, workspace: Path, output: Path, cache_dir: Path, repeat: int
+    kova: str, workspace: Path, output: Path, cache_dir: Path, repeat: int
 ) -> tuple[tuple[float, dict[str, int]], tuple[float, dict[str, int]] | None]:
     """Keep the first build separate so cache transitions are never averaged away."""
-    first = run_build(keelc, workspace, output, cache_dir)
+    first = run_build(kova, workspace, output, cache_dir)
     if repeat <= 1:
         return first, None
-    warm_runs = [run_build(keelc, workspace, output, cache_dir) for _ in range(repeat - 1)]
+    warm_runs = [run_build(kova, workspace, output, cache_dir) for _ in range(repeat - 1)]
     warm = (
         statistics.median(wall for wall, _ in warm_runs),
         {phase: int(statistics.median(run[phase] for _, run in warm_runs)) for phase in PHASES},
@@ -381,7 +381,7 @@ def assert_frontend(tag: str, timings: dict[str, int], *, whole: int = 0, patch:
         )
 
 
-def cache_self_test(keelc: str, packages: int = 12) -> list[str]:
+def cache_self_test(kova: str, packages: int = 12) -> list[str]:
     """Prove patch reuse, invalidation and cross-worktree reuse.
 
     Every scenario finishes by rebuilding the same sources with the frontend
@@ -400,7 +400,7 @@ def cache_self_test(keelc: str, packages: int = 12) -> list[str]:
         counter = 0
 
         def build(tag: str, *, cache_dir: Path | None = None, env_extra: dict[str, str] | None = None,
-                  keelc_path: str | None = None, collect_kir: bool = False):
+                  kova_path: str | None = None, collect_kir: bool = False):
             nonlocal counter
             name = None
             extra_args = []
@@ -409,7 +409,7 @@ def cache_self_test(keelc: str, packages: int = 12) -> list[str]:
                 name = f"kir-{counter:02d}.kir"
                 extra_args.append(f"--emit-kir={workspace / name}")
             _, timings = run_build(
-                keelc_path or keelc, workspace, output, cache_dir or cache,
+                kova_path or kova, workspace, output, cache_dir or cache,
                 env_extra=env_extra, extra_args=extra_args,
             )
             kir_path = workspace / name if name else None
@@ -502,7 +502,7 @@ def cache_self_test(keelc: str, packages: int = 12) -> list[str]:
 
         # (c) compiler option change: a different optimization level is a
         # different cache key and must never reuse the Debug entry.
-        _, oe_timings = run_build_option(keelc, workspace, output, cache)
+        _, oe_timings = run_build_option(kova, workspace, output, cache)
         if oe_timings["frontend_whole_hits"] != 0 or oe_timings["frontend_patch_hits"] != 0:
             raise SystemExit(
                 "option edit: -O2 reused a Debug frontend entry "
@@ -511,19 +511,19 @@ def cache_self_test(keelc: str, packages: int = 12) -> list[str]:
             )
         notes.append("option edit: -O2 did not reuse the Debug frontend entry")
 
-        # (d) compiler binary change: mutate a copy of keelc so its content
+        # (d) compiler binary change: mutate a copy of kova so its content
         # digest differs, then confirm the shared cache is not reused.
-        mutated = mutate_compiler(keelc)
+        mutated = mutate_compiler(kova)
         if mutated is None:
             notes.append("compiler edit: skipped (cannot mutate a signed executable here)")
         else:
             try:
-                first, _ = build("compiler edit", keelc_path=mutated)
+                first, _ = build("compiler edit", kova_path=mutated)
                 if first["frontend_whole_hits"] != 0 or first["frontend_patch_hits"] != 0:
                     raise SystemExit(
                         "compiler edit: a changed compiler reused the previous frontend entry"
                     )
-                second, _ = build("compiler edit again", keelc_path=mutated)
+                second, _ = build("compiler edit again", kova_path=mutated)
                 if second["frontend_whole_hits"] != 1:
                     raise SystemExit(
                         "compiler edit: the new compiler did not populate its own entry"
@@ -538,7 +538,7 @@ def cache_self_test(keelc: str, packages: int = 12) -> list[str]:
         shutil.copy2(workspace / "keel.mod", mirror / "keel.mod")
         mirror_output = mirror / "bin" / "app"
         mirror_output.parent.mkdir(parents=True, exist_ok=True)
-        _, mirror_timings = run_build(keelc, mirror, mirror_output, cache)
+        _, mirror_timings = run_build(kova, mirror, mirror_output, cache)
         if mirror_timings["frontend_whole_hits"] != 1:
             raise SystemExit(
                 "multi-worktree: second directory did not reuse the shared cache "
@@ -551,15 +551,15 @@ def cache_self_test(keelc: str, packages: int = 12) -> list[str]:
             shutil.rmtree(directory, ignore_errors=True)
 
 
-def run_build_option(keelc: str, workspace: Path, output: Path, cache_dir: Path):
+def run_build_option(kova: str, workspace: Path, output: Path, cache_dir: Path):
     """Build once at -O2 to prove the Debug entry is not reused."""
-    return run_build(keelc, workspace, output, cache_dir, extra_args=["-O2"])
+    return run_build(kova, workspace, output, cache_dir, extra_args=["-O2"])
 
 
-def bundled_invalidation_test(keelc: str, packages: int = 4) -> list[str]:
+def bundled_invalidation_test(kova: str, packages: int = 4) -> list[str]:
     """Prove bundled package changes invalidate the frontend cache.
 
-    Run a relocated copy of keelc and edit packages outside the project tree
+    Run a relocated copy of kova and edit packages outside the project tree
     in the synthetic install prefix.
     """
     prefix = Path(tempfile.mkdtemp(prefix="keel-cache-prefix-"))
@@ -567,16 +567,16 @@ def bundled_invalidation_test(keelc: str, packages: int = 4) -> list[str]:
     cache = Path(tempfile.mkdtemp(prefix="keel-cache-bundled-shared-"))
     notes: list[str] = []
     try:
-        binary = prefix / "bin" / Path(keelc).name
+        binary = prefix / "bin" / Path(kova).name
         binary.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(keelc, binary)
+        shutil.copy2(kova, binary)
         binary.chmod(binary.stat().st_mode | 0o111)
         namespaces = ("std", "x")
         for namespace in namespaces:
             (prefix / namespace).mkdir()
             (prefix / namespace / "dummy.keel").write_text("// bundled placeholder\n", encoding="utf-8")
         probe = subprocess.run([str(binary), "--version"], capture_output=True, text=True)
-        if probe.returncode != 0 or not probe.stdout.startswith("keelc "):
+        if probe.returncode != 0 or not probe.stdout.startswith("kova "):
             return ["bundled edit: skipped (relocated compiler copy cannot run here)"]
 
         write_workspace(workspace, packages)
@@ -608,7 +608,7 @@ def bundled_invalidation_test(keelc: str, packages: int = 4) -> list[str]:
             shutil.rmtree(directory, ignore_errors=True)
 
 
-def bundled_symlink_invalidation_test(keelc: str) -> list[str]:
+def bundled_symlink_invalidation_test(kova: str) -> list[str]:
     """Check ancestor package mounts alongside an unrelated ancestor x directory."""
     with tempfile.TemporaryDirectory(prefix="keel-cache-x-link-") as directory:
         root = Path(directory)
@@ -645,7 +645,7 @@ def bundled_symlink_invalidation_test(keelc: str) -> list[str]:
         output = workspace / ("probe.exe" if os.name == "nt" else "probe")
 
         def build() -> dict[str, int]:
-            return run_build(keelc, workspace, output, root / "cache")[1]
+            return run_build(kova, workspace, output, root / "cache")[1]
 
         build()
         if build()["frontend_whole_hits"] != 1:
@@ -694,7 +694,7 @@ def bundled_symlink_invalidation_test(keelc: str) -> list[str]:
         return ["bundled symlink: ancestor mounts, source edits, retargets and unrelated directories verified"]
 
 
-def import_resolution_cache_test(keelc: str) -> list[str]:
+def import_resolution_cache_test(kova: str) -> list[str]:
     """Check cache behavior when aliases and bundled roots change import resolution."""
     with tempfile.TemporaryDirectory(prefix="keel-cache-imports-") as directory:
         root = Path(directory)
@@ -720,7 +720,7 @@ def import_resolution_cache_test(keelc: str) -> list[str]:
         def check_build(tag: str, workspace: Path, cache: Path, expected: str, *, whole: int = 0,
                         env_extra: dict[str, str] | None = None) -> None:
             output = workspace / ("probe.exe" if os.name == "nt" else "probe")
-            _, timings = run_build(keelc, workspace, output, cache, env_extra=env_extra)
+            _, timings = run_build(kova, workspace, output, cache, env_extra=env_extra)
             if (timings["frontend_whole_hits"], timings["frontend_patch_hits"]) != (whole, 0):
                 raise SystemExit(f"{tag}: expected {whole} whole and 0 patch hits ({timings})")
             actual = subprocess.check_output([str(output)], text=True).strip()
@@ -807,13 +807,13 @@ def import_resolution_cache_test(keelc: str) -> list[str]:
         return notes
 
 
-def mutate_compiler(keelc: str) -> str | None:
-    """Return a runnable copy of `keelc` with different bytes, or None."""
+def mutate_compiler(kova: str) -> str | None:
+    """Return a runnable copy of `kova` with different bytes, or None."""
     installer = shutil.which("install_name_tool")
     signer = shutil.which("codesign")
     if not installer or not signer:
         return None
-    source = Path(keelc).resolve()
+    source = Path(kova).resolve()
     directory = Path(tempfile.mkdtemp(prefix="keel-mutated-"))
     target = directory / source.name
     shutil.copy2(source, target)
@@ -826,7 +826,7 @@ def mutate_compiler(keelc: str) -> str | None:
         shutil.rmtree(directory, ignore_errors=True)
         return None
     probe = subprocess.run([str(target), "--version"], capture_output=True, text=True)
-    if probe.returncode != 0 or not probe.stdout.startswith("keelc "):
+    if probe.returncode != 0 or not probe.stdout.startswith("kova "):
         shutil.rmtree(directory, ignore_errors=True)
         return None
     return str(target)
@@ -851,9 +851,9 @@ def markdown_table(cold, leaf, root, worktree2) -> str:
 
 def main() -> int:
     args = parse_args()
-    keelc = str(Path(args.keelc).resolve())
-    if not Path(keelc).is_file():
-        raise SystemExit(f"keelc not found: {keelc}")
+    kova = str(Path(args.kova).resolve())
+    if not Path(kova).is_file():
+        raise SystemExit(f"kova not found: {kova}")
 
     workspace = Path(tempfile.mkdtemp(prefix="keel-monorepo-"))
     workspace2 = Path(tempfile.mkdtemp(prefix="keel-monorepo-worktree2-"))
@@ -863,7 +863,7 @@ def main() -> int:
         output = workspace / "bin" / "app"
         output.parent.mkdir(parents=True, exist_ok=True)
 
-        cold = median_build(keelc, workspace, output, cache, args.repeat)
+        cold = median_build(kova, workspace, output, cache, args.repeat)
 
         leaf_file = files[0]
         leaf_text = leaf_file.read_text(encoding="utf-8")
@@ -871,7 +871,7 @@ def main() -> int:
             raise SystemExit("leaf private-body marker missing")
         leaf_file.write_text(leaf_text.replace("return 3", "return 4", 1), encoding="utf-8")
         leaf_result, leaf_warm = first_and_warm_build(
-            keelc, workspace, output, cache, args.repeat
+            kova, workspace, output, cache, args.repeat
         )
 
         root_file = files[-1]
@@ -886,7 +886,7 @@ def main() -> int:
         )
         root_file.write_text(root_text.replace(marker, exported + marker, 1), encoding="utf-8")
         root_result, root_warm = first_and_warm_build(
-            keelc, workspace, output, cache, args.repeat
+            kova, workspace, output, cache, args.repeat
         )
 
         shutil.copytree(workspace / "src", workspace2 / "src")
@@ -894,7 +894,7 @@ def main() -> int:
         output2 = workspace2 / "bin" / "app"
         output2.parent.mkdir(parents=True, exist_ok=True)
         worktree2, worktree2_warm = first_and_warm_build(
-            keelc, workspace2, output2, cache, args.repeat
+            kova, workspace2, output2, cache, args.repeat
         )
 
         print(
@@ -962,10 +962,10 @@ def main() -> int:
 
         if args.verify_cache:
             print()
-            notes = cache_self_test(keelc)
-            notes += bundled_invalidation_test(keelc)
-            notes += bundled_symlink_invalidation_test(keelc)
-            notes += import_resolution_cache_test(keelc)
+            notes = cache_self_test(kova)
+            notes += bundled_invalidation_test(kova)
+            notes += bundled_symlink_invalidation_test(kova)
+            notes += import_resolution_cache_test(kova)
             for note in notes:
                 print(f"[cache-self-test] {note}")
             print("[cache-self-test] all scenarios passed")

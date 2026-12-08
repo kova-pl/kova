@@ -174,7 +174,7 @@ class Actions:
         document = self.document
         span = diagnostic.span
         payload = diagnostic.payload
-        if payload.get("source", "keelc") != "keelc":
+        if payload.get("source", "kova") != "kova":
             return None
 
         def fix(title, edit, preferred=True):

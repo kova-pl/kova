@@ -235,7 +235,7 @@ class SelfTests(unittest.TestCase):
         audit_symbols(
             "0000 T main\n0001 W keel::sema::TypePool::get()\n0002 t keel::sema::Json::at()\n"
             "         U keel::sema::Checker::run()\n         w keel::comptime::evaluate()",
-            "keelc-stage2",
+            "kova-stage2",
         )
 
     def test_forbidden_archive_with_no_extracted_members(self):
@@ -280,10 +280,10 @@ class SelfTests(unittest.TestCase):
                 self.audit(response)
 
     def test_stripped_symbol_table(self):
-        for symbols in ("", "keelc: no symbols", "         U external\n",
+        for symbols in ("", "kova: no symbols", "         U external\n",
                         "0000000100000000 T __mh_execute_header\n"):
             with self.subTest(symbols=symbols), self.assertRaisesRegex(AuditError, "no defined symbols"):
-                audit_symbols(symbols, "keelc-stage2")
+                audit_symbols(symbols, "kova-stage2")
 
     def test_forbidden_defined_symbols(self):
         names = (
@@ -295,7 +295,7 @@ class SelfTests(unittest.TestCase):
         for kind in "TtWwDdRrSs":
             for name in names:
                 with self.subTest(kind=kind, name=name), self.assertRaisesRegex(AuditError, "forbidden"):
-                    audit_symbols(f"0001 {kind} non-virtual thunk to {name}", "keelc-stage2")
+                    audit_symbols(f"0001 {kind} non-virtual thunk to {name}", "kova-stage2")
 
 
 def main():
