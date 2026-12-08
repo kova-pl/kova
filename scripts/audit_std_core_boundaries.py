@@ -21,11 +21,8 @@ DEFAULT_MANIFEST = Path("contracts/std_core_manifest.json")
 PACKAGE_TREES = ("std", "x")
 TIERS = frozenset({"core", "extract_r09", "extract_r10", "optional_sdk"})
 
-IMPORT_RE = re.compile(
-    r"(?m)^[ \t]*import[ \t]+(?P<package>(?:std|x)\.[A-Za-z_][A-Za-z0-9_]*)"
-)
-OPAQUE_IMPORT_RE = re.compile(
-    r"(?m)^[ \t]*import[ \t]+std\.internal\.opaque\b"
+IDENTIFIER_RE = re.compile(
+    r"^[A-Za-z_][A-Za-z0-9_]*$"
 )
 
 
@@ -124,12 +121,152 @@ def mask_keel_source(source: str) -> str:
     return "".join(masked)
 
 
-def read_masked(path: Path) -> str:
-    return mask_keel_source(path.read_text(encoding="utf-8"))
-
-
 def keel_files(root: Path) -> list[Path]:
     return sorted(root.rglob("*.keel")) if root.is_dir() else []
+
+
+def locate_source_roots(
+    root: Path, candidates: tuple[str, ...]
+) -> tuple[list[str], list[Path], bool]:
+    """Find populated source roots and expose legacy/new coexistence."""
+
+    populated = []
+    for name in candidates:
+        files = keel_files(root / name)
+        if files:
+            populated.append((name, files))
+    names = [name for name, _files in populated]
+    files = [path for _name, paths in populated for path in paths]
+    return names, files, len(names) > 1
+
+
+def tokenize_keel_source(source: str) -> list[str]:
+    """Tokenize masked Keel source into identifiers and punctuation."""
+
+    masked = mask_keel_source(source)
+    identifier = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+    tokens = []
+    index = 0
+    while index < len(masked):
+        char = masked[index]
+        if char.isspace():
+            index += 1
+            continue
+        if char.isascii() and (char.isalpha() or char == "_"):
+            match = identifier.match(masked, index)
+            if match is None:
+                index += 1
+                continue
+            tokens.append(match.group(0))
+            index = match.end()
+            continue
+        tokens.append(char)
+        index += 1
+    return tokens
+
+
+def _parse_import_path(tokens: list[str], index: int) -> tuple[str | None, int]:
+    if index >= len(tokens) or IDENTIFIER_RE.fullmatch(tokens[index]) is None:
+        return None, index
+    parts = [tokens[index]]
+    index += 1
+    while (
+        index + 1 < len(tokens)
+        and tokens[index] == "."
+        and IDENTIFIER_RE.fullmatch(tokens[index + 1]) is not None
+    ):
+        parts.append(tokens[index + 1])
+        index += 2
+    return ".".join(parts), index
+
+
+def _skip_braced_import_items(tokens: list[str], index: int) -> int:
+    if index >= len(tokens) or tokens[index] != "{":
+        return index
+    depth = 0
+    while index < len(tokens):
+        if tokens[index] == "{":
+            depth += 1
+        elif tokens[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return index + 1
+        index += 1
+    return index
+
+
+def _parse_import_at(tokens: list[str], index: int) -> tuple[str | None, int]:
+    if tokens[index] == "lazy":
+        if index + 1 >= len(tokens) or tokens[index + 1] != "import":
+            return None, index
+        index += 1
+    if index >= len(tokens) or tokens[index] != "import":
+        return None, index
+    module, index = _parse_import_path(tokens, index + 1)
+    if module is None:
+        return None, index
+    if (
+        index + 1 < len(tokens)
+        and tokens[index] == "as"
+        and IDENTIFIER_RE.fullmatch(tokens[index + 1]) is not None
+    ):
+        index += 2
+    elif index + 1 < len(tokens) and tokens[index] == "." and tokens[index + 1] == "{":
+        index = _skip_braced_import_items(tokens, index + 1)
+    elif index < len(tokens) and tokens[index] == "{":
+        index = _skip_braced_import_items(tokens, index)
+    while index < len(tokens) and tokens[index] == ";":
+        index += 1
+    return module, index
+
+
+def keel_imports(source: str) -> list[str]:
+    """Return fully qualified module paths from top-level import statements."""
+
+    tokens = tokenize_keel_source(source)
+    modules = []
+    depth = 0
+    delimiter_depth = 0
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token in {"(", "["}:
+            delimiter_depth += 1
+            index += 1
+            continue
+        if token in {")", "]"}:
+            delimiter_depth = max(0, delimiter_depth - 1)
+            index += 1
+            continue
+        if token == "{":
+            depth += 1
+            index += 1
+            continue
+        if token == "}":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        if depth == 0 and delimiter_depth == 0 and token in {"import", "lazy"}:
+            module, end = _parse_import_at(tokens, index)
+            if module is not None:
+                modules.append(module)
+                index = max(end, index + 1)
+                continue
+        index += 1
+    return modules
+
+
+def imported_packages(path: Path) -> list[str]:
+    packages = []
+    for module in keel_imports(path.read_text(encoding="utf-8")):
+        parts = module.split(".")
+        if parts[0] in PACKAGE_TREES and len(parts) > 1:
+            packages.append(f"{parts[0]}.{parts[1]}")
+    return packages
+
+
+def has_opaque_import(path: Path) -> bool:
+    return "std.internal.opaque" in keel_imports(path.read_text(encoding="utf-8"))
 
 
 def discover_packages(repo_root: Path, tree: str) -> set[str]:
@@ -154,12 +291,20 @@ def package_for_file(path: Path, repo_root: Path, tree: str) -> str:
     return f"{tree}.{rel.parts[0]}"
 
 
-def imported_packages(path: Path) -> list[str]:
-    return [match.group("package") for match in IMPORT_RE.finditer(read_masked(path))]
-
-
-def has_opaque_import(path: Path) -> bool:
-    return bool(OPAQUE_IMPORT_RE.search(read_masked(path)))
+def resolved_module_path(repo_root: Path, module: str) -> Path | None:
+    parts = module.split(".")
+    if len(parts) < 2 or parts[0] not in PACKAGE_TREES:
+        return None
+    tree = parts[0]
+    relative = Path(*parts[1:])
+    candidates = (
+        repo_root / tree / relative / f"{parts[-1]}.keel",
+        repo_root / tree / relative.with_suffix(".keel"),
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    return None
 
 
 def package_graph(repo_root: Path, packages: set[str]) -> dict[str, set[str]]:
@@ -169,8 +314,17 @@ def package_graph(repo_root: Path, packages: set[str]) -> dict[str, set[str]]:
             source = package_for_file(path, repo_root, tree)
             if source not in edges:
                 continue
-            for imported in imported_packages(path):
-                if imported in packages and imported != source:
+            for module in keel_imports(path.read_text(encoding="utf-8")):
+                parts = module.split(".")
+                if parts[0] not in PACKAGE_TREES or len(parts) < 2:
+                    continue
+                imported = f"{parts[0]}.{parts[1]}"
+                if imported not in packages:
+                    continue
+                target = resolved_module_path(repo_root, module)
+                if target is not None and target == path.resolve():
+                    edges[source].add(source)
+                elif imported != source:
                     edges[source].add(imported)
     return edges
 
@@ -330,20 +484,26 @@ def audit(root: Path, manifest_path: Path) -> dict:
             )
         )
 
-    runtime_root = None
-    for name in ("rt", "runtime"):
-        if (root / name).is_dir():
-            runtime_root = root / name
-            break
-    if runtime_root is None:
+    runtime_names, runtime_files, runtime_coexist = locate_source_roots(
+        root, ("rt", "runtime")
+    )
+    if not runtime_names:
         violations.append(Violation("runtime_root_missing", "neither rt/ nor runtime/ exists"))
-        runtime_files: list[Path] = []
         runtime_imports = []
         runtime_ok = False
         runtime_name = None
     else:
-        runtime_name = runtime_root.name
-        runtime_files = keel_files(runtime_root)
+        runtime_name = runtime_names[0]
+        runtime_ok = True
+        if runtime_coexist:
+            runtime_ok = False
+            violations.append(
+                Violation(
+                    "runtime_root_coexistence",
+                    "both rt/ and runtime/ contain .keel files; "
+                    "legacy and new runtime roots must not coexist",
+                )
+            )
         runtime_imports = []
         for path in runtime_files:
             for imported in imported_packages(path):
@@ -361,22 +521,28 @@ def audit(root: Path, manifest_path: Path) -> dict:
                         imported=imported,
                     )
                 )
-        runtime_ok = not runtime_imports
+        runtime_ok = runtime_ok and not runtime_imports
 
-    compiler_root = None
-    for name in ("compiler", "stage1"):
-        if (root / name).is_dir():
-            compiler_root = root / name
-            break
-    if compiler_root is None:
+    compiler_names, compiler_files, compiler_coexist = locate_source_roots(
+        root, ("compiler", "stage1")
+    )
+    if not compiler_names:
         violations.append(Violation("compiler_root_missing", "neither compiler/ nor stage1/ exists"))
-        compiler_files: list[Path] = []
         compiler_imports = []
         compiler_ok = False
         compiler_name = None
     else:
-        compiler_name = compiler_root.name
-        compiler_files = keel_files(compiler_root)
+        compiler_name = compiler_names[0]
+        compiler_ok = True
+        if compiler_coexist:
+            compiler_ok = False
+            violations.append(
+                Violation(
+                    "compiler_root_coexistence",
+                    "both compiler/ and stage1/ contain .keel files; "
+                    "legacy and new compiler roots must not coexist",
+                )
+            )
         compiler_imports = []
         for path in compiler_files:
             for imported in imported_packages(path):
@@ -395,7 +561,7 @@ def audit(root: Path, manifest_path: Path) -> dict:
                             imported=imported,
                         )
                     )
-        compiler_ok = not compiler_imports
+        compiler_ok = compiler_ok and not compiler_imports
 
     allowed_opaque = opaque_allowlist(manifest) if manifest else {}
     allowed_opaque_files = {
@@ -405,10 +571,10 @@ def audit(root: Path, manifest_path: Path) -> dict:
     scan_trees = [
         (tree, root / tree) for tree in PACKAGE_TREES if (root / tree).is_dir()
     ]
-    if compiler_root is not None:
-        scan_trees.append((compiler_name, compiler_root))
-    if runtime_root is not None:
-        scan_trees.append((runtime_name, runtime_root))
+    for name in compiler_names:
+        scan_trees.append((name, root / name))
+    for name in runtime_names:
+        scan_trees.append((name, root / name))
     for tree_name, tree_root in scan_trees:
         for path in keel_files(tree_root):
             if not has_opaque_import(path):
@@ -518,6 +684,8 @@ def audit(root: Path, manifest_path: Path) -> dict:
             "packages": list(PACKAGE_TREES),
             "runtime": runtime_name,
             "compiler": compiler_name,
+            "runtime_dirs": runtime_names,
+            "compiler_dirs": compiler_names,
         },
         "manifest": relative_posix(manifest_path, root),
         "inventory": {

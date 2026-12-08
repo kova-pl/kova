@@ -324,11 +324,17 @@ serialized uniformly so every package has the same shape.
 
 `scripts/audit_std_core_boundaries.py` is Python 3 standard-library only. It:
 
-1. auto-detects `compiler/` before `stage1/` and `rt/` before `runtime/`;
+1. auto-detects populated `compiler/`/`stage1/` and `rt/`/`runtime/` roots;
+   empty legacy directories are ignored, and if both legacy and new roots are
+   populated, both are scanned and a transition-coexistence violation fails
+   the gate;
 2. classifies every top-level directory and root `.keel` module in `std/` and
    `x/`;
-3. parses import headers while masking comments and quoted strings, ignoring
-   same-package imports for SCC computation;
+3. tokenizes top-level import statements after masking line comments, nested
+   block comments, and quoted strings, including `lazy import`, aliases,
+   grouped items, multi-line imports, and whitespace around dots; ordinary
+   same-package imports are not package edges, but a module resolved back to
+   its own source file is preserved as a package self-edge for SCC detection;
 4. detects package-level SCCs with Tarjan's algorithm and compares them to the
    explicit allowlist by member set;
 5. checks runtime imports of `std.*`/`x.*`, compiler imports of `x.*`, and
@@ -344,12 +350,16 @@ the same PR without weakening the gate.
 ## Acceptance and Verification
 
 - `python3 scripts/audit_std_core_boundaries.py --json` exits 0 on the live
-  tree and reports 56 packages, 224 `std` Keel files, 2 `x` Keel files, roots
-  `rt`/`stage1`, and exactly the two recorded SCCs.
+  tree and reports 56 packages, 224 `std` Keel files, 2 `x` Keel files, the
+  populated runtime/compiler roots (currently `rt`/`stage1`), and exactly the
+  two recorded SCCs.
 - `python3 -m unittest tests/tooling/test_std_core_boundaries.py -v` covers the
   live pass and five fail-closed fixtures: unclassified package, runtime
   `std.text` import, compiler `x.yaml` import, new opaque import, and new SCC.
-  It also covers the `stage1/` -> `compiler/` rename fallback.
+  It also covers the `stage1/` -> `compiler/` and `rt/` -> `runtime/`
+  transitions, populated legacy/new coexistence failures, empty legacy
+  directory handling, `lazy`/multi-line/comment-masked imports, and a
+  singleton self-import ratchet failure.
 - The ADR contains no host-specific absolute paths or local environment
   identifiers. The manifest and auditor contain repository-relative paths only.
 
