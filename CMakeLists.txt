@@ -445,12 +445,15 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_fs.c
     src/runtime/rt_host_os.c
     src/runtime/rt_os_crypto.c
+    src/runtime/rt_crypto_openssl.c
     src/runtime/rt_debug.c
 )
 if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
-    # The static-musl runtime must bind OpenSSL symbols at link time; dlopen is
-    # unavailable in these generated executables.
-    target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)
+    # The static-musl crypto unit must bind OpenSSL symbols at link time;
+    # dlopen is unavailable in these generated executables. Keep the OS and
+    # CSPRNG unit independent so non-crypto targets never extract OpenSSL.
+    set_property(SOURCE src/runtime/rt_crypto_openssl.c APPEND PROPERTY
+        COMPILE_DEFINITIONS KEEL_CRYPTO_STATIC_OPENSSL)
 endif()
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.

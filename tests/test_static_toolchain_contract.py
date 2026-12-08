@@ -171,14 +171,49 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
     def cmake(self):
         return (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 
+    def test_static_musl_keeps_os_runtime_independent_of_openssl(self):
+        os_crypto = (ROOT / "src" / "runtime" / "rt_os_crypto.c").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("keel_crypto_random_bytes", os_crypto)
+        for binding in ("EVP_Q_mac", "EVP_CIPHER_fetch", "KEEL_CRYPTO_STATIC_OPENSSL"):
+            self.assertNotIn(binding, os_crypto)
+
+        openssl = (ROOT / "src" / "runtime" / "rt_crypto_openssl.c").read_text(
+            encoding="utf-8"
+        )
+        for binding in ("EVP_Q_mac", "EVP_CIPHER_fetch", "KEEL_CRYPTO_STATIC_OPENSSL"):
+            self.assertIn(binding, openssl)
+
     def test_static_musl_binds_crypto_into_keel_rt_and_crypto_archive(self):
         cmake = self.cmake()
         for archive in ("libssl.a", "libcrypto.a"):
             self.assertEqual(cmake.count(f"find_file(_keel_static_{archive[3:-2]} {archive}"), 1)
-        self.assertIn(
+        runtime_sources = re.search(
+            r"add_library\(keel_rt_sys_objects OBJECT\n(.*?)\n\)",
+            cmake,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(runtime_sources)
+        for source in ("src/runtime/rt_os_crypto.c", "src/runtime/rt_crypto_openssl.c"):
+            self.assertIn(source, runtime_sources.group(1))
+        self.assertNotIn(
             "target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)",
             cmake,
         )
+        static_binding = re.search(
+            r"if\(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR\)\n"
+            r"    # The static-musl crypto unit.*?\n"
+            r"(.*?)\nendif\(\)",
+            cmake,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(static_binding)
+        self.assertIn(
+            "set_property(SOURCE src/runtime/rt_crypto_openssl.c APPEND PROPERTY",
+            static_binding.group(1),
+        )
+        self.assertIn("KEEL_CRYPTO_STATIC_OPENSSL", static_binding.group(1))
         crypto = re.search(
             r"if\(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR\)\n"
             r"    # Generated musl binaries link libkeel_rt\.a followed by\n"
