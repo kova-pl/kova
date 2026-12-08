@@ -156,14 +156,29 @@ class CMakeCacheHooksTests(unittest.TestCase):
         self.assertIn("keelc_llvm_bridge_worker_cache", tests)
         self.assertIn("keelc_rt_wasm_json_tests", tests)
 
-        cached = self.work / "cached"
         compiler = self.fake_compiler(self.work)
-        self.configure(
-            cached,
-            f"-DKEEL_PREBUILT_STAGE1_COMPILER={compiler}",
-            f"-DKEEL_BOOTSTRAP_SEED={self.work / 'missing-seed.bc'}",
-        )
-        self.assertEqual(self.registered_tests(cached), tests)
+        suffix = ".exe" if os.name == "nt" else ""
+        for split_objects in ("ON", "OFF"):
+            with self.subTest(split_objects=split_objects):
+                cached = self.work / split_objects
+                self.configure(
+                    cached,
+                    f"-DKEEL_PREBUILT_STAGE1_COMPILER={compiler}",
+                    f"-DKEEL_BOOTSTRAP_SEED={self.work / 'missing-seed.bc'}",
+                    f"-DKEEL_CACHE_STAGE1_OBJECTS={split_objects}",
+                )
+                self.assertEqual(self.registered_tests(cached), tests)
+                stage1 = self.command(
+                    "ninja", "-C", cached, "-t", "commands", f"stage1-bin/kova{suffix}",
+                ).stdout
+                self.assertRegex(stage1, r"-E copy .*stage1-bin[/\\]kova")
+                self.assertNotIn("compiler/keelc_s1.keel", stage1)
+                self.assertNotIn("--link-object", stage1)
+                public = self.command("ninja", "-C", cached, "-t", "commands", "kova").stdout
+                self.assertIn("gen_backend_rsp.py", public)
+                self.assertIn("runtime/native/keel_rt.c", public.replace("\\", "/"))
+                self.assertIn("libkova_rt_core.a", public)
+                self.assertNotIn("--link-object", public)
 
     def test_stage1_runtime_core_link_dependencies(self):
         suffix = ".exe" if os.name == "nt" else ""

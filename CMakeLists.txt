@@ -76,7 +76,7 @@ if(_keel_compiler_only)
 endif()
 
 keel_enable_compiler_cache()
-if(KEEL_CACHE_STAGE1_OBJECTS AND (KEEL_BOOTSTRAP_BACKEND_RSP OR KEEL_PREBUILT_STAGE1_COMPILER))
+if(KEEL_CACHE_STAGE1_OBJECTS AND KEEL_BOOTSTRAP_BACKEND_RSP)
     message(FATAL_ERROR "Stage-1 object caching requires the local toolchain link rules")
 endif()
 
@@ -1122,6 +1122,8 @@ set(_keel_seed_exe "${_keel_seed_dir}/keelc-seed${CMAKE_EXECUTABLE_SUFFIX}")
 
 if(KEEL_PREBUILT_STAGE1_COMPILER)
     message(STATUS "Using cached Stage-1 compiler: ${KEEL_PREBUILT_STAGE1_COMPILER}")
+    list(APPEND _keel_stage1_bootstrap_env
+        "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std")
 elseif(KOVA_BOOTSTRAP)
     if(NOT EXISTS "${KOVA_BOOTSTRAP}")
         message(FATAL_ERROR "KOVA_BOOTSTRAP does not point to an existing file: ${KOVA_BOOTSTRAP}")
@@ -1258,7 +1260,7 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         # gen_backend_rsp.py reads the generated link line. It only needs the
         # linker inputs to exist when Stage-1 itself is already available.
         set_property(TARGET keelc-seed-boot PROPERTY EXCLUDE_FROM_ALL TRUE)
-        set(_keel_backend_link_deps keel_llvm_bridge keel_rt keel_rt_obs_stub
+        set(_keel_backend_link_deps keel_llvm_bridge keel_rt keel_rt_obs_stub ${_keel_static_tls_target}
             "${CMAKE_CURRENT_BINARY_DIR}/CMakeCache.txt" "${CMAKE_CURRENT_LIST_FILE}")
     else()
         set(_keel_backend_link_deps keelc-seed-boot)
@@ -1653,7 +1655,8 @@ else()
             COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build "${piece}"
                     --emit-obj --export-only --release ${_kova_rt_target_args} -o "${object}" ${depfile_arg}
             ${rewrite}
-            DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${source_deps}
+            DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs}
+                ${_keel_stage1_dll} ${source_deps}
             ${depfile_keyword}
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
             COMMENT "Compiling Kova runtime object ${piece_name}"
@@ -1818,7 +1821,6 @@ set(_keel_self_hosted_compiler_deps kova "${_keel_stage1_exe}")
 set(_keel_stage1_test_source_deps ${_keel_bootstrap_source_deps} ${_keel_stage1_test_bundled_sources})
 set(_keel_stage2_source_deps ${_keel_bootstrap_source_deps})
 set(_keel_stage1_test_rewrite)
-set(_keel_stage1_test_std_override)
 set(_keel_stage2_rewrite)
 if(KOVA_USE_EXACT_DEPFILE)
     set(_keel_self_hosted_compiler_deps "${_keel_public_exe}")
@@ -1829,7 +1831,6 @@ if(KOVA_USE_EXACT_DEPFILE)
     set(_keel_stage2_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
         ${_keel_stage_source_membership_args}
         "${_keel_scalar_stage2}.d" "${_keel_scalar_stage2}")
-    set(_keel_stage1_test_std_override "KOVA_STD_DIR=${_keel_stage1_test_sources}/std")
     set(_keel_stage1_test_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
         ${_keel_stage_source_membership_args}
         "${_keel_stage1_test_exe}.d" "${_keel_stage1_test_exe}"
@@ -1857,7 +1858,7 @@ add_custom_command(
         "${_keel_stage1_test_sources}" ${_keel_stage1_test_fixtures}
     COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=2"
         "KEEL_INSTALLED_ROOT=${_keel_stage1_test_sources}"
-        "KEEL_STD_DIR=${_keel_stage1_test_sources}/std" ${_keel_stage1_test_std_override}
+        "KEEL_STD_DIR=${_keel_stage1_test_sources}/std" "KOVA_STD_DIR=${_keel_stage1_test_sources}/std"
         "${_keel_public_exe}" build "${_keel_stage1_test_entry}"
         -o "${_keel_stage1_test_exe}" --self-link --opt=0 ${depfile_arg}
     ${_keel_stage1_test_rewrite}
