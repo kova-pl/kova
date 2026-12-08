@@ -22,7 +22,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[2]
-STAGE1 = ROOT / "stage1"
+STAGE1 = ROOT / "compiler"
 STD = ROOT / "std"
 # The acceptance preset writes build/macos-arm64-release/kova beside the
 # runtime archives.  Honor KEELC and other preset directories when present.

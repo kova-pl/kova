@@ -35,8 +35,8 @@ SMOKE_PACKAGES = 30
 FULL_LSP_ITERATIONS = 50
 SMOKE_LSP_ITERATIONS = 10
 SECRET_BIAS_SYMBOLS_PER_PACKAGE = 10
-FULL_STAGE1_ENTRY = ROOT / "stage1" / "keelc_s1.keel"
-SMOKE_STAGE1_ENTRY = ROOT / "stage1" / "tests" / "struct_handle_mutation.keel"
+FULL_STAGE1_ENTRY = ROOT / "compiler" / "keelc_s1.keel"
+SMOKE_STAGE1_ENTRY = ROOT / "compiler" / "tests" / "struct_handle_mutation.keel"
 
 PHASES = (
     "project_resolve_us",
@@ -674,7 +674,11 @@ def measure_stage1(
     warmup: int,
     backend_rsp: Path,
 ) -> tuple[dict, dict]:
-    all_stage1 = sorted((ROOT / "stage1").rglob("*.keel"))
+    all_stage1 = sorted(
+        path
+        for path in (ROOT / "compiler").rglob("*.keel")
+        if "tests" not in path.relative_to(ROOT / "compiler").parts
+    )
     stage1_sloc = source_sloc(all_stage1)
     require(stage1_sloc > 0, "stage1 contains no SLOC")
     source = SMOKE_STAGE1_ENTRY if smoke else FULL_STAGE1_ENTRY
@@ -1098,7 +1102,7 @@ def render_markdown(report: dict, json_sha256: str) -> str:
         "## Workload A · Self-hosted Stage-1 compile",
         "",
         f"`stage1_sloc` is the exact non-blank, non-comment inventory of all "
-        f"`stage1/**/*.keel` files: **{stage1['stage1_sloc']:,}** across "
+        f"`compiler/**/*.keel` files: **{stage1['stage1_sloc']:,}** across "
         f"{stage1['stage1_file_count']} files. Measured entry "
         f"`{stage1['source']}` compiles a **{stage1['compiled_sloc']:,}** SLOC "
         "source closure, including reachable bundled imports.",

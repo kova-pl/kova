@@ -34,7 +34,7 @@ class TestKov760G13Status(unittest.TestCase):
                 "g08_test_runner_adapter.keel",
                 "g13_status_explain.keel",
             ):
-                shutil.copy2(REPO_ROOT / "stage1/arg_governor" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov760_g13_status.keel", pkg / "test_kov760_g13_status.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(

@@ -46,7 +46,7 @@ class TestKov749G02Discovery(unittest.TestCase):
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
             for name in ("g00_baseline_contract.keel", "g01_config_policy.keel", "g02_broker_discovery.keel"):
-                shutil.copy2(REPO_ROOT / "stage1/arg_governor" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov749_g02_discovery.keel", pkg / "test_kov749_g02_discovery.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(

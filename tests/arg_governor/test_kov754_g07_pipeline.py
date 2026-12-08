@@ -31,7 +31,7 @@ class TestKov754G07Pipeline(unittest.TestCase):
                 "g06_recoverable_wal.keel",
                 "g07_compiler_pipeline_adapter.keel",
             ):
-                shutil.copy2(REPO_ROOT / "stage1/arg_governor" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov754_g07_pipeline.keel", pkg / "test_kov754_g07_pipeline.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(

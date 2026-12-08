@@ -43,7 +43,7 @@ class TestD7PipelineWiring(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov921_keel_") as tmp:
             pkg_dir = Path(tmp)
             for mod in DEV_CACHE_MODULES:
-                shutil.copy2(REPO_ROOT / "stage1/dev_cache" / mod, pkg_dir / mod)
+                shutil.copy2(REPO_ROOT / "compiler/dev_cache" / mod, pkg_dir / mod)
             test_dst = pkg_dir / "test_d7_pipeline_wiring.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d7_pipeline_wiring.keel", test_dst)
             proc = subprocess.run(
@@ -127,14 +127,14 @@ release_fast:
             self.assertNotIn("dev_cache", nm_out)
 
     def test_stage1_mainline_hooks_present_and_clean(self) -> None:
-        cli_src = (REPO_ROOT / "stage1/driver_cli.keel").read_text(encoding="utf-8")
-        main_src = (REPO_ROOT / "stage1/driver_main.keel").read_text(encoding="utf-8")
+        cli_src = (REPO_ROOT / "compiler/driver_cli.keel").read_text(encoding="utf-8")
+        main_src = (REPO_ROOT / "compiler/driver_main.keel").read_text(encoding="utf-8")
         bmeta_src = "\n".join(
             path.read_text(encoding="utf-8")
-            for path in sorted((REPO_ROOT / "stage1").glob("bmeta*.keel"))
+            for path in sorted((REPO_ROOT / "compiler").glob("bmeta*.keel"))
         )
-        engine_src = (REPO_ROOT / "stage1/build_engine.keel").read_text(encoding="utf-8")
-        cas_src = (REPO_ROOT / "stage1/build_cas.keel").read_text(encoding="utf-8")
+        engine_src = (REPO_ROOT / "compiler/build_engine.keel").read_text(encoding="utf-8")
+        cas_src = (REPO_ROOT / "compiler/build_cas.keel").read_text(encoding="utf-8")
 
         self.assertIn("--compiler-dev", cli_src)
         self.assertIn("--dev-cache-max-bytes", cli_src)

@@ -91,7 +91,7 @@ class TestD9SplitDwarfAndHotPatchLink(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov923_keel_") as tmp:
             pkg_dir = Path(tmp)
             for mod in D9_DEPS:
-                shutil.copy2(REPO_ROOT / "stage1/dev_cache" / mod, pkg_dir / mod)
+                shutil.copy2(REPO_ROOT / "compiler/dev_cache" / mod, pkg_dir / mod)
             test_dst = pkg_dir / "test_d9_split_dwarf_incremental_link.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d9_split_dwarf_incremental_link.keel", test_dst)
             proc = subprocess.run(

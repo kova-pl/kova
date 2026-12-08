@@ -34,7 +34,7 @@ class TestC3NativeFastCacheE2E(unittest.TestCase):
             pkg = Path(tmp) / "coverage"
             pkg.mkdir()
             for name in ("region_contract.keel", "llvm23_instrprof_covmap.keel", "native_fast_counter_cache.keel"):
-                shutil.copy2(REPO_ROOT / "stage1" / "coverage" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler" / "coverage" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c3_native_fast_cache.keel", pkg / "test_c3_native_fast_cache.keel")
 
             env = os.environ.copy()
@@ -65,7 +65,7 @@ class TestC3NativeFastCacheE2E(unittest.TestCase):
             pkg = tmp_path / "bench_pkg"
             pkg.mkdir()
             for name in ("region_contract.keel", "llvm23_instrprof_covmap.keel", "native_fast_counter_cache.keel"):
-                shutil.copy2(REPO_ROOT / "stage1" / "coverage" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler" / "coverage" / name, pkg / name)
 
             push_lines = "\n".join(
                 f"    let s{idx} = Vec[i64].new(); s{idx}.push({c0}); s{idx}.push({c1});"

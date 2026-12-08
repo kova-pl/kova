@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""D3 (KOV-917): Real `stage1/*.keel` 5D PassDigest Extraction & Early-Cutoff Firewall Suite."""
+"""D3 (KOV-917): Real `compiler/*.keel` 5D PassDigest Extraction & Early-Cutoff Firewall Suite."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ def make_env() -> dict[str, str]:
 
 
 def scan_real_stage1_pass_digests(stage1_dir: Path, overrides: dict[str, bytes] | None = None) -> dict[str, str]:
-    """Classify real `stage1/*.keel` sources into the 5 orthogonal PassDigest domains."""
+    """Classify real `compiler/*.keel` sources into the 5 orthogonal PassDigest domains."""
     domains = {
         "h_parse": [
             "lexer.keel",
@@ -81,7 +81,7 @@ class TestD3PassFingerprintEarlyCutoff(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov917_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copy2(REPO_ROOT / "stage1/dev_cache/pass_fingerprint.keel", pkg_dir / "pass_fingerprint.keel")
+            shutil.copy2(REPO_ROOT / "compiler/dev_cache/pass_fingerprint.keel", pkg_dir / "pass_fingerprint.keel")
             test_dst = pkg_dir / "test_pass_fingerprint_early_cutoff.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_pass_fingerprint_early_cutoff.keel", test_dst)
             proc = subprocess.run(
@@ -97,7 +97,7 @@ class TestD3PassFingerprintEarlyCutoff(unittest.TestCase):
             self.assertIn("[PASS] d3_misused_cache_invariant_on_codegen_emitter_rejected", proc.stdout)
 
     def test_real_stage1_5d_digests_and_early_cutoff_rates(self) -> None:
-        s1 = REPO_ROOT / "stage1"
+        s1 = REPO_ROOT / "compiler"
         d_base = scan_real_stage1_pass_digests(s1)
         # 1. Editing fmt.keel (@cache_invariant) changes 0 of the 5 PassDigests
         d_fmt = scan_real_stage1_pass_digests(s1, overrides={"fmt.keel": b"// tweaked diagnostic spacing\n"})

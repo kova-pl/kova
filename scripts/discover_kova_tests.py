@@ -325,7 +325,7 @@ def run_all(
         staged = {}
         for family in ("dev_cache", "compile_baseline"):
             family_suites = [suite for suite in suites if suite.parent == root / "tests" / family]
-            modules = root / "stage1" / family
+            modules = root / "compiler" / family
             if family_suites and modules.is_dir():
                 # Match the sibling-import layout of the Python harnesses.
                 sources = Path(temporary) / family

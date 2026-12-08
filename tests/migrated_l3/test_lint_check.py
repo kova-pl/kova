@@ -197,8 +197,8 @@ class LintCheckMigrationTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, 'explicit std root must resolve and retain layout exemptions: ' + result.stdout + result.stderr)
         checkout = self.fixture / 'compiler-source'
         self.write('compiler-source/CMakeLists.txt', 'project(keelc)\n')
-        self.write('compiler-source/stage1/runtime_abi.keel', 'package keelc_stage1\n')
-        entry = self.write('compiler-source/stage1/keelc_s1.keel', 'package bootstrap_root_test\nimport std.collections\npub fn main() {}\n')
+        self.write('compiler-source/compiler/runtime_abi.keel', 'package keelc_stage1\n')
+        entry = self.write('compiler-source/compiler/keelc_s1.keel', 'package bootstrap_root_test\nimport std.collections\npub fn main() {}\n')
         shutil.copytree(configured, checkout / 'std')
         initial = self.run_check(entry, '--format=json', compiler=relocated, cwd=checkout, env=self.env(KEEL_STD_DIR=None))
         self.assertEqual(initial.returncode, 0, 'compiler checkout std must retain layout exemptions: ' + initial.stdout + initial.stderr)

@@ -23,7 +23,7 @@ class TestKov758G11Windows(unittest.TestCase):
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
             for name in ("g00_baseline_contract.keel", "g01_config_policy.keel", "g11_windows_job_ecoqos.keel"):
-                shutil.copy2(REPO_ROOT / "stage1/arg_governor" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov758_g11_windows.keel", pkg / "test_kov758_g11_windows.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(

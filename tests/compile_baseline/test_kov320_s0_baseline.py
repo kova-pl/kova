@@ -100,7 +100,7 @@ class TestKov320S0Baseline(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "compile_baseline"
             pkg.mkdir()
-            shutil.copy2(REPO_ROOT / "stage1/compile_baseline/s0_perf_baseline.keel", pkg / "s0_perf_baseline.keel")
+            shutil.copy2(REPO_ROOT / "compiler/compile_baseline/s0_perf_baseline.keel", pkg / "s0_perf_baseline.keel")
             shutil.copy2(REPO_ROOT / "tests/compile_baseline/test_kov320_s0_baseline.keel", pkg / "test_kov320_s0_baseline.keel")
 
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))

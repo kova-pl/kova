@@ -25,7 +25,7 @@ class TestVerificationConformance(unittest.TestCase):
         fixtures.append(root / "tests" / "fv_kova_corpus" / "verified_algorithms.kova")
         with tempfile.TemporaryDirectory(prefix="keel-fv-") as scratch:
             source_dir = Path(scratch)
-            for module in (root / "stage1").glob("*.keel"):
+            for module in (root / "compiler").glob("*.keel"):
                 shutil.copy2(module, source_dir / module.name)
             for fixture in fixtures:
                 with self.subTest(fixture=fixture.name):

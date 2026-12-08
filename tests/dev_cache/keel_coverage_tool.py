@@ -6,7 +6,7 @@ How it works:
    into `KIR 2` with exact `; @file <id> "<module>.keel"` and `; @loc <file_id> <line> <col>` provenance.
 2. Instruments every non-synthetic function (`FN`), every executable source line (`; @loc`), every structured
    `IF` / `ELSE` / `ENDIF` true & false branch (synthesizing implicit `ELSE` probes when absent), and every
-   lowered `(ifexpr void <cond> (block <then>) (block <else>))` true & false branch in `stage1/dev_cache/*.keel`.
+   lowered `(ifexpr void <cond> (block <then>) (block <else>))` true & false branch in `compiler/dev_cache/*.keel`.
 3. Compiles instrumented `KIR 2` via the self-hosted backend and links with a pure LLVM 23 IR counter table
    (`cov_rt.ll` -> `clang-23 -x ir`, 0 lines of C/C++), accumulating hardware execution counts across all test suites.
 4. Also runs `clang-23 -x ir --coverage` + `llvm-cov-23 gcov -f -b` on the LLVM IR emission to cross-check
@@ -405,7 +405,7 @@ fn main() -> i64 {
 
 def collect_coverage(verbose: bool = True) -> dict[str, object]:
     env = make_env()
-    mod_files = sorted((REPO_ROOT / "stage1/dev_cache").glob("*.keel"))
+    mod_files = sorted((REPO_ROOT / "compiler/dev_cache").glob("*.keel"))
     target_modules = {m.name for m in mod_files}
     test_files = sorted((REPO_ROOT / "tests/dev_cache").glob("*.keel"))
 
@@ -466,7 +466,7 @@ def collect_coverage(verbose: bool = True) -> dict[str, object]:
             assert dump_file.exists(), f"missing coverage dump in {suite_dir}"
             reg.merge_binary_dump(dump_file.read_bytes())
 
-        # Step 2: Also check statically declared `fn` definitions in `stage1/dev_cache/*.keel` so dead/uncalled functions NEVER hide!
+        # Step 2: Also check statically declared `fn` definitions in `compiler/dev_cache/*.keel` so dead/uncalled functions NEVER hide!
         declared_fns_by_mod: dict[str, set[str]] = {}
         fn_decl_lines: dict[tuple[str, str], int] = {}
         for m in mod_files:

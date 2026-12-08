@@ -31,7 +31,7 @@ class TestKov336R2ReleaseObjCache(unittest.TestCase):
                 "r1_llvm_cgu_lifecycle.keel",
                 "r2_release_nonlto_cache.keel",
             ):
-                shutil.copy2(REPO_ROOT / "stage1/compile_baseline" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/compile_baseline" / name, pkg / name)
             shutil.copy2(
                 REPO_ROOT / "tests/compile_baseline/test_kov336_r2_release_obj_cache.keel",
                 pkg / "test_kov336_r2_release_obj_cache.keel",

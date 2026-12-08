@@ -32,7 +32,7 @@ class TestKov755G08TestRunner(unittest.TestCase):
                 "g07_compiler_pipeline_adapter.keel",
                 "g08_test_runner_adapter.keel",
             ):
-                shutil.copy2(REPO_ROOT / "stage1/arg_governor" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov755_g08_test_runner.keel", pkg / "test_kov755_g08_test_runner.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(

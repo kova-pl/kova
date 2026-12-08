@@ -55,8 +55,8 @@ def sample_report():
         "workloads": {
             "a_self_hosted_compile": {
                 "description": "test",
-                "full_entry": "stage1/keelc_s1.keel",
-                "smoke_entry": "stage1/tests/struct_handle_mutation.keel",
+                "full_entry": "compiler/keelc_s1.keel",
+                "smoke_entry": "compiler/tests/struct_handle_mutation.keel",
             },
             "b_workspace_queries": {
                 "description": "test",
@@ -85,7 +85,7 @@ def sample_report():
             "a_self_hosted_compile": [
                 {
                     "profile": "release-self-link",
-                    "source": "stage1/tests/struct_handle_mutation.keel",
+                    "source": "compiler/tests/struct_handle_mutation.keel",
                     "smoke_source": True,
                     "stage1_sloc": 36097,
                     "stage1_file_count": 51,
@@ -263,24 +263,24 @@ class WorkloadGenerationTest(unittest.TestCase):
             )
             self.assertEqual(RUN.source_sloc([path]), 3)
         self.assertEqual(
-            RUN.source_sloc(sorted((RUN.ROOT / "stage1").rglob("*.keel"))),
+            RUN.source_sloc(sorted((RUN.ROOT / "compiler").rglob("*.keel"))),
             36097,
         )
 
     def test_full_compile_closure_excludes_unimported_probes(self):
         files = RUN.reachable_source_files(RUN.FULL_STAGE1_ENTRY)
         relative = {str(path.relative_to(RUN.ROOT)) for path in files}
-        self.assertIn("stage1/keelc_s1.keel", relative)
+        self.assertIn("compiler/keelc_s1.keel", relative)
         self.assertIn("std/collections/collections.keel", relative)
         for probe in (
-            "stage1/tests/generic_channel.keel",
-            "stage1/tests/native_spawn.keel",
-            "stage1/tests/struct_handle_mutation.keel",
+            "compiler/tests/generic_channel.keel",
+            "compiler/tests/native_spawn.keel",
+            "compiler/tests/struct_handle_mutation.keel",
         ):
             self.assertNotIn(probe, relative)
         stage1_files = [
             path for path in files
-            if path.is_relative_to(RUN.ROOT / "stage1")
+            if path.is_relative_to(RUN.ROOT / "compiler")
         ]
         self.assertEqual(RUN.source_sloc(stage1_files), 35947)
         self.assertGreater(RUN.source_sloc(files), RUN.source_sloc(stage1_files))

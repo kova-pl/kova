@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """C2 (KOV-929): Real Pure-Kovar -> LLVM 23 (`opt-23`, `clang-23 -x ir`, `llvm-profdata-23`, `llvm-cov-23`) E2E Test.
 
-Compiles and runs a pure-Kovar generator program that invokes `stage1/coverage/llvm23_instrprof_covmap.keel`
+Compiles and runs a pure-Kovar generator program that invokes `compiler/coverage/llvm23_instrprof_covmap.keel`
 to emit a complete LLVM 23 IR module (with `__llvm_covfun`, `__llvm_covmap`, `@llvm.instrprof.increment`,
 and zero-C runtime counter dumper), executes the instrumented native binary on the host, merges via
 `llvm-profdata-23`, and verifies `llvm-cov-23 show --show-branches=count` + `llvm-cov-23 export --format=lcov`.
@@ -31,7 +31,7 @@ class TestC2Llvm23InstrProfE2E(unittest.TestCase):
             pkg = Path(tmp) / "coverage"
             pkg.mkdir()
             for name in ("region_contract.keel", "llvm23_instrprof_covmap.keel"):
-                shutil.copy2(REPO_ROOT / "stage1" / "coverage" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler" / "coverage" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c2_llvm23_instrprof.keel", pkg / "test_c2_llvm23_instrprof.keel")
 
             env = os.environ.copy()
@@ -65,7 +65,7 @@ class TestC2Llvm23InstrProfE2E(unittest.TestCase):
             gen_dir = tmp_path / "gen_pkg"
             gen_dir.mkdir()
             for name in ("region_contract.keel", "llvm23_instrprof_covmap.keel"):
-                shutil.copy2(REPO_ROOT / "stage1" / "coverage" / name, gen_dir / name)
+                shutil.copy2(REPO_ROOT / "compiler" / "coverage" / name, gen_dir / name)
 
             escaped_src = str(src_keel)
             (gen_dir / "main.keel").write_text(

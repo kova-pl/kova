@@ -218,7 +218,7 @@ class TestKov333ActionFingerprint(unittest.TestCase):
             self.assertEqual(list(cas.actions_dir.glob("*.json")), [])
 
     def test_pure_kova_hygiene_and_zero_cxx_overlap(self) -> None:
-        kova_src = (REPO_ROOT / "stage1" / "build_action_fingerprint.kova").read_text(encoding="utf-8")
+        kova_src = (REPO_ROOT / "compiler" / "build_action_fingerprint.kova").read_text(encoding="utf-8")
         self.assertIsNone(re.search(r"\+\+|\borelse\b|catch\s*\||::|\bgen\b", kova_src))
         diff_files = subprocess.check_output(
             ["git", "diff", "--name-only", "origin/main"],
@@ -230,10 +230,10 @@ class TestKov333ActionFingerprint(unittest.TestCase):
             self.assertNotIn(
                 f,
                 {
-                    "stage1/kinds.keel",
-                    "stage1/lexer.keel",
-                    "stage1/parser.keel",
-                    "stage1/fmt_rules.keel",
+                    "compiler/kinds.keel",
+                    "compiler/lexer.keel",
+                    "compiler/parser.keel",
+                    "compiler/fmt_rules.keel",
                     "tests/stage1_conformance/syntax_unification_retired_diagnostics_test.keel",
                 },
             )

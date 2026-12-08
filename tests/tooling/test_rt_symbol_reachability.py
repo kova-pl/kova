@@ -79,7 +79,7 @@ class ReachabilityTests(AuditFixture):
             }
         """)
         self.write("tests/runtime/symbols.keel", "fn test() -> void { let read = epoch }")
-        self.write("stage1/lowering.keel", 'const CALL: String = "call void @borrow_ref("')
+        self.write("compiler/lowering.keel", 'const CALL: String = "call void @borrow_ref("')
         seed = self.write("seed.txt", """
             _keel_rt_sched_seed U
             U kova_rt_sched_shared

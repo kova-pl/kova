@@ -5,7 +5,7 @@ from pathlib import Path
 class TestCpaC0Registry(unittest.TestCase):
     def test_registry_covers_five_domains_and_rejects_orphan_requires(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        mod = (root / "stage1/cpa_registry.keel").read_text(encoding="utf-8")
+        mod = (root / "compiler/cpa_registry.keel").read_text(encoding="utf-8")
         for d in (
             "CPA_DOM_PERMISSION",
             "CPA_DOM_REGION_FOREST",

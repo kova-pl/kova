@@ -47,7 +47,7 @@ class TestWebC1PortableProfile(unittest.TestCase):
         self.assertEqual(code_native_ssg, "KWEB0008")
 
     def test_zero_cpp_files_in_web_c1_module(self) -> None:
-        kova_file = ROOT / "stage1" / "web" / "portable_profile.kova"
+        kova_file = ROOT / "compiler" / "web" / "portable_profile.kova"
         self.assertTrue(kova_file.is_file())
         web_c1_verify.verify_kova_syntax_hygiene(kova_file)
         corpus = json.loads((ROOT / "contracts" / "web" / "fixtures" / "conformance_corpus.v1.json").read_text())

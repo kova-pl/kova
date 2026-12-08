@@ -28,7 +28,7 @@ class TestKov756G09Macos(unittest.TestCase):
                 "g03_pressure_sampler.keel",
                 "g09_macos_qos_adapter.keel",
             ):
-                shutil.copy2(REPO_ROOT / "stage1/arg_governor" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov756_g09_macos.keel", pkg / "test_kov756_g09_macos.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(

@@ -5,12 +5,12 @@ persistent editor/agent query paths used on a large workspace.
 
 ## Workload A · Self-hosted Stage-1 compile
 
-The driver counts non-blank, non-comment SLOC in every `stage1/**/*.keel`
+The driver counts non-blank, non-comment SLOC in every `compiler/**/*.keel`
 file. Full mode then compiles the complete self-hosted compiler entry,
-`stage1/keelc_s1.keel`, into a temporary directory for each measured round:
+`compiler/keelc_s1.keel`, into a temporary directory for each measured round:
 
 ```sh
-keelc build stage1/keelc_s1.keel \
+keelc build compiler/keelc_s1.keel \
   -o <tmp>/keelc-stage1 \
   --emit-kir=<tmp>/stage1.kir \
   --keep-obj=<tmp>/stage1.o \
@@ -22,7 +22,7 @@ throughput in source LOC/s, peak RSS, KIR/object/binary sizes and checksums,
 and the compiler's `load_lex_us`, `parse_collect_us`, `sema_emit_kir_us`,
 `llvm_lower_us`, `llvm_codegen_us`, and `lld_link_us` phases.
 
-`stage1_sloc` remains a complete inventory of every `stage1/**/*.keel` file.
+`stage1_sloc` remains a complete inventory of every `compiler/**/*.keel` file.
 `compiled_sloc` follows the transitive import closure from the measured entry,
 including bundled imports such as `std.collections`, and excludes standalone
 probe files that the full compiler never imports.
@@ -35,7 +35,7 @@ Runtime archive lookup follows the compiler's installed/adjacent order before
 checking the packaged `../lib` layout, and fails clearly when neither exists.
 
 `--smoke` compiles the small Stage-1 probe entry
-`stage1/tests/struct_handle_mutation.keel` instead of the full compiler. This
+`compiler/tests/struct_handle_mutation.keel` instead of the full compiler. This
 keeps smoke verification fast while exercising the same command, telemetry,
 object, KIR, self-link, and RSS paths. The report always includes the exact
 full `stage1_sloc`; throughput is computed against each entry's reachable
@@ -104,7 +104,7 @@ from the parsed JSON and byte digest, and compares the entire Markdown bytes.
 
 ## Fairness and hygiene
 
-- The full compiler is compiled from the same checked-in `stage1/` tree in
+- The full compiler is compiled from the same checked-in `compiler/` tree in
   every measured round; no compiler rebuild is performed by the benchmark.
 - Frontend and backend caches are isolated per invocation under the temporary
   workspace so a prior round cannot be presented as fresh compile work.

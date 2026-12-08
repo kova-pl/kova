@@ -11,7 +11,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 CORPUS_PATH = ROOT / "contracts" / "web" / "fixtures" / "conformance_corpus.v1.json"
-KOVA_MOD_PATH = ROOT / "stage1" / "web" / "portable_profile.kova"
+KOVA_MOD_PATH = ROOT / "compiler" / "web" / "portable_profile.kova"
 
 SUPPORTED_NODES_ALL = {
     "ConstScalar",

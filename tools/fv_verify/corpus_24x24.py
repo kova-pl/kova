@@ -12,34 +12,34 @@ def build_24x24_corpus() -> dict[str, Any]:
     """Build full 24 positive + 24 negative stratified cases across 6 verification domains with zero family leakage."""
     positives = [
         # Scalar permissions & bounds (6) — pilot/holdout split strictly by family
-        ("FV-P-01", "fam_ref_subtype", "pilot", "scalar", "stage1/hir_modal.keel", "hir_ref_subtype", "kernel_checked"),
-        ("FV-P-02", "fam_ref_subtype", "pilot", "scalar", "stage1/hir_modal.keel", "hir_ref_subtype:no_esc_mut", "kernel_checked"),
-        ("FV-P-03", "fam_adapt_ref", "holdout", "scalar", "stage1/hir_modal.keel", "hir_adapt_ref:owned_none", "kernel_checked"),
-        ("FV-P-04", "fam_adapt_ref", "holdout", "scalar", "stage1/hir_modal.keel", "hir_adapt_ref:frozen_mut", "kernel_checked"),
-        ("FV-P-05", "fam_isolate_downgrades", "holdout", "scalar", "stage1/hir_modal.keel", "hir_isolate_downgrades", "smt_verdict"),
-        ("FV-P-06", "fam_type_can_cross", "holdout", "scalar", "stage1/hir_modal.keel", "hir_modal_type_can_cross", "smt_verdict"),
+        ("FV-P-01", "fam_ref_subtype", "pilot", "scalar", "compiler/hir_modal.keel", "hir_ref_subtype", "kernel_checked"),
+        ("FV-P-02", "fam_ref_subtype", "pilot", "scalar", "compiler/hir_modal.keel", "hir_ref_subtype:no_esc_mut", "kernel_checked"),
+        ("FV-P-03", "fam_adapt_ref", "holdout", "scalar", "compiler/hir_modal.keel", "hir_adapt_ref:owned_none", "kernel_checked"),
+        ("FV-P-04", "fam_adapt_ref", "holdout", "scalar", "compiler/hir_modal.keel", "hir_adapt_ref:frozen_mut", "kernel_checked"),
+        ("FV-P-05", "fam_isolate_downgrades", "holdout", "scalar", "compiler/hir_modal.keel", "hir_isolate_downgrades", "smt_verdict"),
+        ("FV-P-06", "fam_type_can_cross", "holdout", "scalar", "compiler/hir_modal.keel", "hir_modal_type_can_cross", "smt_verdict"),
         # Machine arithmetic & semantics (4)
-        ("FV-P-07", "fam_machine_add", "pilot", "scalar", "stage1/fv_semantics.keel", "fv_eval_machine_add:in_range", "smt_verdict"),
-        ("FV-P-08", "fam_machine_add", "pilot", "scalar", "stage1/fv_semantics.keel", "fv_eval_machine_add:checked_trap", "smt_verdict"),
-        ("FV-P-09", "fam_machine_add", "pilot", "scalar", "stage1/fv_semantics.keel", "fv_eval_machine_add:checked_err", "smt_verdict"),
-        ("FV-P-10", "fam_machine_add", "pilot", "scalar", "stage1/fv_semantics.keel", "fv_eval_machine_add:saturating", "smt_verdict"),
+        ("FV-P-07", "fam_machine_add", "pilot", "scalar", "compiler/fv_semantics.keel", "fv_eval_machine_add:in_range", "smt_verdict"),
+        ("FV-P-08", "fam_machine_add", "pilot", "scalar", "compiler/fv_semantics.keel", "fv_eval_machine_add:checked_trap", "smt_verdict"),
+        ("FV-P-09", "fam_machine_add", "pilot", "scalar", "compiler/fv_semantics.keel", "fv_eval_machine_add:checked_err", "smt_verdict"),
+        ("FV-P-10", "fam_machine_add", "pilot", "scalar", "compiler/fv_semantics.keel", "fv_eval_machine_add:saturating", "smt_verdict"),
         # Region forest & induction (4)
-        ("FV-P-11", "fam_forest_ctor", "pilot", "region", "stage1/hir_modal.keel", "push_island_preserves_valid_forest", "kernel_checked"),
-        ("FV-P-12", "fam_forest_query", "holdout", "region", "stage1/hir_modal.keel", "hir_modal_outlives:self_refl", "bounded_oracle"),
-        ("FV-P-13", "fam_forest_query", "holdout", "region", "stage1/hir_modal.keel", "hir_modal_outlives:root_sentinel", "bounded_oracle"),
-        ("FV-P-14", "fam_forest_query", "holdout", "region", "stage1/hir_modal.keel", "hir_modal_outlives:ancestor_chain", "bounded_oracle"),
+        ("FV-P-11", "fam_forest_ctor", "pilot", "region", "compiler/hir_modal.keel", "push_island_preserves_valid_forest", "kernel_checked"),
+        ("FV-P-12", "fam_forest_query", "holdout", "region", "compiler/hir_modal.keel", "hir_modal_outlives:self_refl", "bounded_oracle"),
+        ("FV-P-13", "fam_forest_query", "holdout", "region", "compiler/hir_modal.keel", "hir_modal_outlives:root_sentinel", "bounded_oracle"),
+        ("FV-P-14", "fam_forest_query", "holdout", "region", "compiler/hir_modal.keel", "hir_modal_outlives:ancestor_chain", "bounded_oracle"),
         # CFG cleanup trace (4)
-        ("FV-P-15", "fam_cfg_unwind", "pilot", "cleanup", "stage1/hir_cfg.keel", "hir_cfg_unwind:normal_skip_errdefer", "checkable_certificate"),
-        ("FV-P-16", "fam_cfg_unwind", "pilot", "cleanup", "stage1/hir_cfg.keel", "hir_cfg_unwind:error_run_errdefer", "checkable_certificate"),
-        ("FV-P-17", "fam_cfg_unwind", "pilot", "cleanup", "stage1/hir_cfg.keel", "hir_cfg_unwind:disarmed_skip", "checkable_certificate"),
-        ("FV-P-18", "fam_cfg_unwind", "pilot", "cleanup", "stage1/hir_cfg.keel", "hir_cfg_unwind:sibling_isolation", "checkable_certificate"),
+        ("FV-P-15", "fam_cfg_unwind", "pilot", "cleanup", "compiler/hir_cfg.keel", "hir_cfg_unwind:normal_skip_errdefer", "checkable_certificate"),
+        ("FV-P-16", "fam_cfg_unwind", "pilot", "cleanup", "compiler/hir_cfg.keel", "hir_cfg_unwind:error_run_errdefer", "checkable_certificate"),
+        ("FV-P-17", "fam_cfg_unwind", "pilot", "cleanup", "compiler/hir_cfg.keel", "hir_cfg_unwind:disarmed_skip", "checkable_certificate"),
+        ("FV-P-18", "fam_cfg_unwind", "pilot", "cleanup", "compiler/hir_cfg.keel", "hir_cfg_unwind:sibling_isolation", "checkable_certificate"),
         # Ownership cert, VCGen & bmeta (6)
-        ("FV-P-19", "fam_own_cert", "pilot", "ownership", "stage1/fv_spec_model.keel", "ownership_join_sound", "kernel_checked"),
-        ("FV-P-20", "fam_own_cert", "pilot", "ownership", "stage1/fv_spec_model.keel", "ownership_loop_fixpoint_cert", "checkable_certificate"),
-        ("FV-P-21", "fam_vcgen_core", "holdout", "ir", "stage1/fv_lowering.keel", "core_if_wp_sound", "kernel_checked"),
-        ("FV-P-22", "fam_vcgen_core", "holdout", "ir", "stage1/fv_lowering.keel", "core_assign_wp_sound", "kernel_checked"),
-        ("FV-P-23", "fam_bmeta_reuse", "holdout", "bmeta", "stage1/fv_bmeta.keel", "fv_bmeta_summary_reusable", "checkable_certificate"),
-        ("FV-P-24", "fam_tv_bv64", "holdout", "ir", "stage1/fv_lowering.keel", "guarded_add_nsw_bv64", "smt_verdict"),
+        ("FV-P-19", "fam_own_cert", "pilot", "ownership", "compiler/fv_spec_model.keel", "ownership_join_sound", "kernel_checked"),
+        ("FV-P-20", "fam_own_cert", "pilot", "ownership", "compiler/fv_spec_model.keel", "ownership_loop_fixpoint_cert", "checkable_certificate"),
+        ("FV-P-21", "fam_vcgen_core", "holdout", "ir", "compiler/fv_lowering.keel", "core_if_wp_sound", "kernel_checked"),
+        ("FV-P-22", "fam_vcgen_core", "holdout", "ir", "compiler/fv_lowering.keel", "core_assign_wp_sound", "kernel_checked"),
+        ("FV-P-23", "fam_bmeta_reuse", "holdout", "bmeta", "compiler/fv_bmeta.keel", "fv_bmeta_summary_reusable", "checkable_certificate"),
+        ("FV-P-24", "fam_tv_bv64", "holdout", "ir", "compiler/fv_lowering.keel", "guarded_add_nsw_bv64", "smt_verdict"),
     ]
 
     negatives = [

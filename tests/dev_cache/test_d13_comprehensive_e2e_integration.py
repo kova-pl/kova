@@ -70,7 +70,7 @@ class TestComprehensiveUnitAndE2EIntegration(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov_full_matrix_") as tmp:
             pkg_dir = Path(tmp)
-            for mod in sorted((REPO_ROOT / "stage1/dev_cache").glob("*.keel")):
+            for mod in sorted((REPO_ROOT / "compiler/dev_cache").glob("*.keel")):
                 shutil.copy2(mod, pkg_dir / mod.name)
             dst = pkg_dir / "test_full_unit_and_e2e_matrix.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_full_unit_and_e2e_matrix.keel", dst)
@@ -124,7 +124,7 @@ class TestComprehensiveUnitAndE2EIntegration(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov_sha_bounds_") as tmp:
             pkg_dir = Path(tmp)
             for mod in ("pass_fingerprint.keel", "chunk_kview.keel", "lean_disk_gc.keel", "lazy_dwarf_link.keel", "macho_adhoc_codesign.keel"):
-                shutil.copy2(REPO_ROOT / "stage1/dev_cache" / mod, pkg_dir / mod)
+                shutil.copy2(REPO_ROOT / "compiler/dev_cache" / mod, pkg_dir / mod)
             tfile = pkg_dir / "test_sha_bounds.keel"
             tfile.write_text(
                 "package dev_cache\nimport macho_adhoc_codesign\nimport std.collections.{Vec}\n"

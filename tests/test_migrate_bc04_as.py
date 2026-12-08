@@ -12,7 +12,7 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-STATE_SOURCES = tuple(sorted((ROOT / 'stage1').glob('state*.keel')))
+STATE_SOURCES = tuple(sorted((ROOT / 'compiler').glob('state*.keel')))
 SCRIPT = ROOT / 'scripts/migrate_bc04_as.py'
 SPEC = importlib.util.spec_from_file_location('migrate_bc04_as', SCRIPT)
 MIGRATION = importlib.util.module_from_spec(SPEC)
@@ -299,7 +299,7 @@ class MigrationTests(unittest.TestCase):
         functions = []
         for name in ('sym_index_hash', 'pair_index_hash'):
             functions.append(re.search(r'fn ' + name + r'\([^\n]*\n.*?\n}', source, re.S).group())
-        abi = (ROOT / 'stage1/runtime_abi.keel').read_text(encoding='utf-8')
+        abi = (ROOT / 'compiler/runtime_abi.keel').read_text(encoding='utf-8')
         functions.append(re.search(r'fn str_len\([^\n]*\n.*?\n}', abi, re.S).group())
         mask = (1 << 64) - 1
 
