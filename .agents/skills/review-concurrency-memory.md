@@ -16,9 +16,9 @@ From the repo root, set `base` to the review base and `b` to a configured single
 ```sh
 git diff "$base" HEAD -- runtime/abi/include/keel/runtime runtime/native src/codegen std/internal/rt
 rg -n 'sync_notify|memory_order_|sync_retire' runtime/native/rt_sync.c
-cmake --build "$b" --target keelc_rt_sync_tests keelc_rt_carrier_sched_tests keelc_rt_core_mem_tests
+cmake --build "$b" --target kova_rt_sync_tests kova_rt_carrier_sched_tests kova_rt_core_mem_tests
 ctest --test-dir "$b" --output-on-failure --no-tests=error \
-  -R '^keelc_rt_(sync|carrier_sched|core_mem)_tests$'
+  -R '^kova_rt_(sync|carrier_sched|core_mem)_tests$'
 ```
 
 ## EXIT_CHECKLIST

@@ -56,7 +56,7 @@ def positive_rounds(value):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keelc", type=Path, help="path to a prebuilt native keelc")
+    parser.add_argument("--kova", type=Path, help="path to a prebuilt native kova")
     parser.add_argument("--rounds", type=positive_rounds, default=3)
     parser.add_argument("--smoke", action="store_true", help="run one measured round at reduced widths")
     parser.add_argument("--verify-sync", action="store_true", help="verify the existing JSON and Markdown pair")
@@ -183,8 +183,6 @@ def compiler_candidates():
         candidates.extend((
             root / "build/kova",
             root / "build/macos-arm64-release/kova",
-            root / "build/keelc",
-            root / "build/macos-arm64-release/keelc",
         ))
     return tuple(candidates)
 
@@ -203,12 +201,12 @@ def compiler_artifacts(explicit):
                         ) if archive.is_file()
                     ), None)
                     return compiler, runtime.resolve(), compact.resolve() if compact else None
-    raise ValueError("a prebuilt keelc and libkeel_rt.a are required (set --keelc to select a compiler)")
+    raise ValueError("a prebuilt kova and libkeel_rt.a are required (set --kova to select a compiler)")
 
 
 def isolate_toolchain(work, compiler, runtime, compact):
     root = work / "toolchain"
-    binary = root / "bin/keelc"
+    binary = root / "bin/kova"
     runtime_copy = root / "lib" / runtime.name
     compact_copy = root / "lib" / compact.name if compact else None
     binary.parent.mkdir(parents=True)
@@ -289,7 +287,7 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
     return {
         "git_head_sha": head,
         "git_dirty": bool(value("git", "-C", ROOT, "status", "--porcelain")),
-        "keelc_sha256": sha256(compiler),
+        "kova_sha256": sha256(compiler),
         "libkeel_rt_sha256": sha256(runtime),
         "libkeel_rt_compact_sha256": sha256(compact) if compact else None,
         "stdlib": {
@@ -312,7 +310,7 @@ def provenance(args, source_compiler, source_runtime, source_compact, compiler, 
         "timestamp_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "load_average_start": list(os.getloadavg()),
         "toolchains": {
-            "keelc": {
+            "kova": {
                 "path": str(source_compiler),
                 "executed_path": str(compiler),
                 "runtime_archive": str(source_runtime),
@@ -605,7 +603,7 @@ def verify_sync(directory):
 def run(args):
     require(platform.system() == "Darwin" and platform.machine() == "arm64",
             "measurements require native macOS arm64")
-    source_compiler, source_runtime, source_compact = compiler_artifacts(args.keelc)
+    source_compiler, source_runtime, source_compact = compiler_artifacts(args.kova)
     nofile = descriptor_budget()
     requested = SMOKE_WIDTHS if args.smoke else WIDTHS
     widths = [width for width in requested if width <= nofile["max_supported_connections"]]

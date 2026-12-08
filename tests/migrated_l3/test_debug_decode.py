@@ -1,7 +1,7 @@
 """Migrate tests/test_debug_decode.cpp to public CLI/C-ABI entry points.
 
 Standalone:
-    python3 -B tests/migrated_l3/test_debug_decode.py <keelc> [--backend-rsp PATH]
+    python3 -B tests/migrated_l3/test_debug_decode.py <kova> [--backend-rsp PATH]
 
 Assertion map (native -> Python):
   parse_report(40-52)                       -> report() used by all decode tests

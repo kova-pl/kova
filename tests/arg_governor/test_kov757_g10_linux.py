@@ -13,12 +13,12 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 
 class TestKov757G10Linux(unittest.TestCase):
-    def test_g10_linux_cgroup_probe_and_keelc_sanitize_mem(self) -> None:
+    def test_g10_linux_cgroup_probe_and_kova_sanitize_mem(self) -> None:
         if sys.platform == "linux":
             self.assertTrue(Path("/proc/self/cgroup").exists())
 
@@ -36,7 +36,7 @@ class TestKov757G10Linux(unittest.TestCase):
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov757_g10_linux.keel", pkg / "test_kov757_g10_linux.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(pkg / "test_kov757_g10_linux.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov757_g10_linux.keel")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

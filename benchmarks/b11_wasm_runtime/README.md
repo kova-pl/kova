@@ -17,7 +17,7 @@ one measured round and reduces B to `100` iterations and C to `20_000`.
 
 ## Profiles and targets
 
-- Keel: `keelc build ... --target=wasm32-wasip2 --wasm-chunks=single -O3|-Oz`
+- Keel: `kova build ... --target=wasm32-wasip2 --wasm-chunks=single -O3|-Oz`
 - Rust: `rustc --target wasm32-wasip1 -C opt-level=3|z -C strip=symbols`
 - Native JS: `js/compute.mjs`, executed by the same V8 host
 
@@ -26,14 +26,14 @@ freestanding `rt_wasm_math.c` symbols used by Workload C. Both WASM profiles
 produce standalone modules with no host imports.
 
 Runtime provenance resolves `libkeel_rt_wasip2.a` (or `libkeel_rt.a`) both
-beside `keelc` and in the packaged `../lib` directory, matching the compiler's
+beside `kova` and in the packaged `../lib` directory, matching the compiler's
 archive search.
 
 ## Run
 
 ```sh
 python3 benchmarks/b11_wasm_runtime/run.py \
-  --keelc ./build/macos-arm64-release/kova \
+  --kova ./build/macos-arm64-release/kova \
   --smoke --out-dir /tmp/bench-smoke-b11
 
 python3 benchmarks/b11_wasm_runtime/run.py \

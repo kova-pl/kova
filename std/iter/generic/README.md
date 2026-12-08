@@ -102,5 +102,5 @@ See `iterator_contract.kova` for the reference surface and
 ## Tests
 
 Run `tests/dwu/004/run_tests.sh` to check and execute every DWU 004 fixture.
-The runner uses an explicit `KEELC` override first, then `./build/keelc`, then
-`keelc` from `PATH`. It exits immediately when no compiler can be resolved.
+The runner uses an explicit `KOVA` override first, then `./build/kova`, then
+`kova` from `PATH`. It exits immediately when no compiler can be resolved.

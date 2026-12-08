@@ -31,7 +31,9 @@ class GateTests(unittest.TestCase):
         self.command("cmake", "-S", self.root, "-B", self.build)
 
     def test_real_standalone_registration(self):
-        self.command("cmake", "-S", Path(__file__).parent, "-B", self.build)
+        self.command("cmake", "-S", Path(__file__).parent, "-B", self.build,
+                     f"-DKOVA_EXECUTABLE={sys.executable}",
+                     f"-DKEEL_OBSD_EXECUTABLE={sys.executable}")
         listing = self.command("ctest", "--test-dir", self.build, "-C", "Release", "--show-only=json-v1")
         tests = json.loads(listing)["tests"]
         gate.check_inventory(tests, require_windows=sys.platform == "win32")
@@ -62,7 +64,9 @@ class GateTests(unittest.TestCase):
             'cmake_minimum_required(VERSION 3.23)\n'
             'project(parent LANGUAGES C CXX)\nenable_testing()\n'
             f'include("{module}")\n', encoding="utf-8")
-        self.command("cmake", "-S", self.root, "-B", self.build)
+        self.command("cmake", "-S", self.root, "-B", self.build,
+                     f"-DKOVA_EXECUTABLE={sys.executable}",
+                     f"-DKEEL_OBSD_EXECUTABLE={sys.executable}")
         listing = self.command("ctest", "--test-dir", self.build, "-C", "Release", "--show-only=json-v1")
         gate.check_inventory(json.loads(listing)["tests"])
 

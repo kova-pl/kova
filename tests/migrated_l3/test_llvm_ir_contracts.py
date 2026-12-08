@@ -1,6 +1,6 @@
 """Black-box counterparts to the assertions in test_llvm_ir_contracts.cpp.
 
-Run with the built keelc and, optionally, --llvm-opt pointing to LLVM's opt.
+Run with the built kova and, optionally, --llvm-opt pointing to LLVM's opt.
 The coverage gaps below identify assertions that need the internal helpers.
 """
 

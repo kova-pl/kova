@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Black-box migration of tests/test_doc_tool.cpp through the public keelc CLI.
+"""Black-box migration of tests/test_doc_tool.cpp through the public kova CLI.
 
 Each test owns its temporary fixture package and cache directories so the
 module can run in parallel with the native suite.
@@ -681,10 +681,10 @@ if __name__ == "__main__":
     parser.add_argument(
         "compiler",
         type=Path,
-        help="public keelc executable",
+        help="public kova executable",
     )
     args = parser.parse_args()
     DocToolTests.compiler = args.compiler.resolve()
     if not DocToolTests.compiler.is_file():
-        parser.error(f"keelc executable does not exist: {DocToolTests.compiler}")
+        parser.error(f"kova executable does not exist: {DocToolTests.compiler}")
     unittest.main(argv=[sys.argv[0]], verbosity=2)

@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 SUITE = Path(__file__).resolve().parent
 ROOT = SUITE.parent.parent
 WORK = ROOT / "build/wave-prod-bench"
-KEEL = ROOT / "build/macos-arm64-release/keelc"
+KEEL = ROOT / "build/macos-arm64-release/kova"
 BASE_STDLIB = "b30d50693d7bbc4113b3f8dc5d0576cb340fa377"
 DARWIN_TIME = "/usr/bin/time"
 
@@ -111,7 +111,7 @@ def runtime_archive():
 
 
 def artifact_identity():
-    return {"keelc_sha256": sha256(KEEL), "libkeel_rt_sha256": sha256(runtime_archive())}
+    return {"kova_sha256": sha256(KEEL), "libkeel_rt_sha256": sha256(runtime_archive())}
 
 
 def toolchain():
@@ -139,7 +139,7 @@ def toolchain():
     if native_http:
         http_sources = "\n".join(p.read_text() for p in sorted((WORK / "std/http").glob("*.keel")))
         require("pub struct HttpKeepAliveConn" in http_sources, "runtime supports HTTP framing but the std snapshot lacks HttpKeepAliveConn")
-    # Pre-Wave-2 keelc rejects --version. Keep the exact executable and archive
+    # Pre-Wave-2 kova rejects --version. Keep the exact executable and archive
     # digests as identifiers even when a later compiler also reports a version.
     probe = subprocess.run([KEEL, "--version"], cwd=WORK, capture_output=True, text=True, timeout=10)
     version = probe.stdout.strip() if probe.returncode == 0 else "version command unavailable"
@@ -712,7 +712,7 @@ def verify_sync(directory):
     require(isinstance(meta, dict) and match, "reports lack shared provenance metadata")
     md_meta = json.loads(match[1])
     require(isinstance(md_meta, dict), "invalid Markdown provenance metadata")
-    for key in ("git_head_sha", "keelc_sha256"):
+    for key in ("git_head_sha", "kova_sha256"):
         require(isinstance(meta.get(key), str) and meta[key] and meta[key] == md_meta.get(key),
                 f"reports disagree on {key}")
     require(match[2] == hashlib.sha256(json_data).hexdigest(),
@@ -744,7 +744,7 @@ def run(rounds, warmup, b3_conns, include_wasm):
                 "git_head_sha": meta["repo_revision_at_start"],
                 "git_dirty": meta["git_dirty"],
                 "stdlib_tree_sha": meta["stdlib_tree_sha"],
-                "keelc_sha256": meta["keel"]["keelc_sha256"],
+                "kova_sha256": meta["keel"]["kova_sha256"],
                 "libkeel_rt_sha256": meta["keel"]["libkeel_rt_sha256"],
                 "platform": platform.platform(),
                 "cpu": meta["host"]["cpu"],

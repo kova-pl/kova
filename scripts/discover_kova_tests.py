@@ -198,13 +198,11 @@ def resolve_compiler(root: Path, compiler: str | None) -> Path | None:
         return path
     for candidate in (
         root / "build" / "kova",
-        root / "build" / "keelc",
         root / "build" / "kova.exe",
-        root / "build" / "keelc.exe",
     ):
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate.absolute()
-    for name in ("kova", "keelc"):
+    for name in ("kova",):
         executable = shutil.which(name)
         if executable:
             return Path(executable).absolute()
@@ -222,11 +220,11 @@ def run_suite(
     started = time.monotonic()
     relative = suite.relative_to(root)
     command = [str(compiler), "test", str(source or relative)]
-    env = {**os.environ, "KEELC": str(compiler)}
+    env = {**os.environ, "KOVA": str(compiler)}
     if relative.as_posix() == "tests/std_units/signal/signal_test.keel":
         # The signal harness compiles and links the native process fixture.
         command = ["bash", str(suite.with_name("run_tests.sh"))]
-        env["KEELC_BIN"] = str(compiler)
+        env["KOVA_BIN"] = str(compiler)
     try:
         result = subprocess.run(
             command,
@@ -412,7 +410,7 @@ def command_list(args: argparse.Namespace) -> int:
 def command_run(args: argparse.Namespace) -> int:
     compiler = None if args.check else resolve_compiler(args.root, args.compiler)
     if compiler is None and not args.check:
-        print("discover_kova_tests: no kova/keelc found; pass --compiler", file=sys.stderr)
+        print("discover_kova_tests: no kova found; pass --compiler", file=sys.stderr)
         return 2
     started = time.monotonic()
     try:
@@ -503,7 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="test suite directory; may be repeated to override the default roots",
     )
     parser.add_argument("--list", action="store_true", help="list discovered suites")
-    parser.add_argument("--compiler", help="kova/keelc executable")
+    parser.add_argument("--compiler", help="kova executable")
     parser.add_argument(
         "--parallel", type=positive_int,
         help="cap local workers within the shared kova resources budget (also capped by KOVA_MAX_JOBS)",

@@ -38,7 +38,7 @@ class RepositoryFixture(unittest.TestCase):
         git(self.root, "config", "user.email", "cache@example.invalid")
         self.write("compiler/compiler.keel", "package compiler\n")
         self.write(helper.STAGE1_ENTRY, "package compiler\nimport compiler\nimport std.bytes\n")
-        self.write(helper.HARNESS_INPUTS[1], "package harness\nimport keelc_s1\n")
+        self.write(helper.HARNESS_INPUTS[1], "package harness\nimport kova_s1\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
         self.write("runtime/native/runtime.c", "int runtime = 1;\n")
         self.write("runtime/abi/include/keel/runtime/rt.h", "#define RT 1\n")
@@ -88,9 +88,9 @@ class RepositoryFixture(unittest.TestCase):
         return """\
 cmake_minimum_required(VERSION 3.20)
 if(KEEL_PREBUILT_LLVM_BRIDGE)
-    project(keelc VERSION 0.2.0 LANGUAGES C)
+    project(kova VERSION 0.2.0 LANGUAGES C)
 else()
-    project(keelc VERSION 0.2.0 LANGUAGES C CXX)
+    project(kova VERSION 0.2.0 LANGUAGES C CXX)
 endif()
 set(_keel_bridge_libs bridge)
 if(KEEL_PREBUILT_LLVM_BRIDGE)
@@ -874,7 +874,7 @@ class RoundTripTests(ArtifactFixture):
                 for relative in paths:
                     self.assertEqual((self.destination / Path(relative).name).read_bytes(), relative.encode())
         self.assertCountEqual((path.name for path in self.destination.iterdir()),
-                              ("kova.o", "keelc-stage2.a", "stage1-tests.a"))
+                              ("kova.o", "kova-stage2.a", "stage1-tests.a"))
 
     def test_posix_layers_round_trip(self):
         for layer in ("bridge", "runtime", "compiler"):

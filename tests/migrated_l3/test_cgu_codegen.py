@@ -1,6 +1,6 @@
 """Black-box migration of tests/test_cgu_codegen.cpp.
 
-Run with the build's public keelc and, optionally, its linker response file.
+Run with the build's public kova and, optionally, its linker response file.
 Pass --probe-harness to reuse the build's Stage-1 test executable. The Keel
 probe passes raw KIR to Stage-1 and reads the backend timings.
 """

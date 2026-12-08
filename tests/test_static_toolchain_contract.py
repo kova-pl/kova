@@ -228,21 +228,17 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
             cmake,
         )
         self.assertNotIn(
-            "target_sources(keelc_rt_os_crypto_tests PRIVATE runtime/native/rt_os_crypto.c)",
+            "target_sources(kova_rt_os_crypto_tests PRIVATE runtime/native/rt_os_crypto.c)",
             cmake,
         )
 
     def test_nightly_runtime_cache_hashes_native_configuration(self):
         workflow = NIGHTLY_YML.read_text(encoding="utf-8")
-        native_hash = re.search(
-            r"NATIVE_CONFIG_HASH:\s*\${{ hashFiles\((.*?)\) }}", workflow
-        )
-        self.assertIsNotNone(native_hash)
-        entries = {item.strip().strip("'") for item in native_hash.group(1).split(",")}
-        for required in ("CMakeLists.txt", "toolchain-sdk.lock.json"):
-            self.assertIn(required, entries)
+        self.assertIn("scripts/ci_cache_helper.py native-keys", workflow)
+        self.assertIn("--llvm-root", workflow)
         self.assertIn("--github-output", workflow)
         self.assertIn("runtime_action_key", workflow)
+        self.assertNotIn("NATIVE_CONFIG_HASH:", workflow)
 
     def test_release_workflow_does_not_restore_a_stale_runtime_cache(self):
         workflow = RELEASE_YML.read_text(encoding="utf-8")
@@ -419,7 +415,7 @@ class GenBackendRspStaticTests(unittest.TestCase):
         self.build = self.root / "build"
         self.sdk_lib = self.root / "sdk" / "lib"
         self.musl_lib = self.root / "musl" / "lib"
-        (self.build / "CMakeFiles" / "keelc-seed-boot.dir").mkdir(parents=True)
+        (self.build / "CMakeFiles" / "kova-seed-boot.dir").mkdir(parents=True)
         self.sdk_lib.mkdir(parents=True)
         self.musl_lib.mkdir(parents=True)
         for archive in (
@@ -432,11 +428,11 @@ class GenBackendRspStaticTests(unittest.TestCase):
         (self.build / "libkeel_rt.a").write_bytes(b"!<arch>\n")
 
     def write_link_txt(self, extra):
-        link_txt = self.build / "CMakeFiles" / "keelc-seed-boot.dir" / "link.txt"
+        link_txt = self.build / "CMakeFiles" / "kova-seed-boot.dir" / "link.txt"
         link_txt.write_text(
             f"/usr/bin/clang -static -Wl,-z,stack-size=8388608 -nostdlib++ "
-            f"CMakeFiles/keelc-seed-boot.dir/bootstrap/boot_from_kir.c.o "
-            f"-o keelc-seed-boot libkeel_llvm_bridge.a libkeel_rt.a "
+            f"CMakeFiles/kova-seed-boot.dir/bootstrap/boot_from_kir.c.o "
+            f"-o kova-seed-boot libkeel_llvm_bridge.a libkeel_rt.a "
             f"{self.sdk_lib}/liblldELF.a {self.sdk_lib}/libLLVMCore.a {extra}\n",
             encoding="utf-8",
         )

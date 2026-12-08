@@ -16,12 +16,12 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 
 class TestKov762G15Acceptance(unittest.TestCase):
-    def test_g15_16_worktree_broker_contention_and_full_keelc_sanitize_mem(self) -> None:
+    def test_g15_16_worktree_broker_contention_and_full_kova_sanitize_mem(self) -> None:
         gate_doc = json.loads((REPO_ROOT / "contracts/arg-governor/g15_platform_gate.json").read_text(encoding="utf-8"))
         self.assertEqual(gate_doc["platforms"]["macos"]["default_rollout_stage"], "gated_pending_native_macos_runner")
         self.assertEqual(gate_doc["platforms"]["windows"]["default_rollout_stage"], "gated_pending_native_windows_runner")
@@ -99,7 +99,7 @@ class TestKov762G15Acceptance(unittest.TestCase):
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov762_g15_acceptance.keel", pkg / "test_kov762_g15_acceptance.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(pkg / "test_kov762_g15_acceptance.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov762_g15_acceptance.keel")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

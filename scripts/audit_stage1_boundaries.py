@@ -10,7 +10,7 @@ from pathlib import Path
 
 COMPILER_ROOT = "compiler"
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
-ENTRYPOINT_FACADES = frozenset({"keelc_s1"})
+ENTRYPOINT_FACADES = frozenset({"kova_s1"})
 ENTRYPOINT_ROLE_SUFFIXES = ("s1", "vm")
 TEMPLATE_TAGS = frozenset({"f", "sql", "cmd", "log"})
 DECLARATION_KEYWORDS = frozenset(

@@ -2,12 +2,12 @@
 set -euo pipefail
 
 suite_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-keelc=${KEELC_BIN:-${1:-}}
-if [[ -z "$keelc" ]]; then
-    keelc="$suite_dir/../../../build/kova"
+kova=${KOVA_BIN:-${1:-}}
+if [[ -z "$kova" ]]; then
+    kova="$suite_dir/../../../build/kova"
 fi
-if ! command -v "$keelc" >/dev/null; then
-    printf 'Keel compiler not found: %s\n' "$keelc" >&2
+if ! command -v "$kova" >/dev/null; then
+    printf 'Keel compiler not found: %s\n' "$kova" >&2
     exit 1
 fi
 
@@ -23,7 +23,7 @@ trap 'rm -rf -- "$scratch_dir"' EXIT
 
 total=0
 for test_file in "${test_files[@]}"; do
-    if output=$(TMPDIR="$scratch_dir" KEEL_CACHE_DIR="$scratch_dir/cache" "$keelc" test "$test_file"); then
+    if output=$(TMPDIR="$scratch_dir" KEEL_CACHE_DIR="$scratch_dir/cache" "$kova" test "$test_file"); then
         printf '%s\n' "$output"
     else
         status=$?

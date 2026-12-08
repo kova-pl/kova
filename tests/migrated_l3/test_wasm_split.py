@@ -1,6 +1,6 @@
 """Black-box migration of tests/test_wasm_split.cpp.
 
-Run with the build's public Stage-1 keelc:
+Run with the build's public Stage-1 kova:
     python3 tests/migrated_l3/test_wasm_split.py /path/to/kova
 
 Each case owns a fresh temporary project, cache, trace, symbol table and plan
@@ -172,7 +172,7 @@ class CompilerTestCase(unittest.TestCase):
 
     def setUp(self):
         if self.compiler is None:
-            self.fail("a public keelc path is required")
+            self.fail("a public kova path is required")
         self._temporary = tempfile.TemporaryDirectory(prefix="keel-migrated-wasm-split-")
         self.work = Path(self._temporary.name).resolve()
         self.project = self.work / "project"
@@ -918,7 +918,7 @@ class CodecAndLockGaps(unittest.TestCase):
 
 
 def compiler_from_environment():
-    for value in (os.environ.get("KEELC"), os.environ.get("KEELC_BIN")):
+    for value in (os.environ.get("KOVA"), os.environ.get("KOVA_BIN")):
         if value:
             return value
     root = Path(__file__).resolve().parents[2]
@@ -941,7 +941,7 @@ def load_compiler(argv):
     args = parser.parse_args(argv)
     compiler = args.compiler or compiler_from_environment()
     if compiler is None:
-        parser.error("pass the build's public kova path or set KEELC")
+        parser.error("pass the build's public kova path or set KOVA")
     compiler = Path(compiler).resolve()
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         parser.error(f"kova is not executable: {compiler}")

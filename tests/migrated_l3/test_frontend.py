@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""Black-box migration of tests/test_frontend.cpp through the public ``keelc`` CLI.
+"""Black-box migration of tests/test_frontend.cpp through the public ``kova`` CLI.
 
 The original C++ test inspected Stage-0 lexer tokens, AST nodes and parser
 diagnostics directly.  This migration keeps every observable distinction that
 can be made through the current compiler entry point:
 
-* formatter output and idempotence via ``keelc fmt``;
-* syntax diagnostics, source positions and recovery via ``keelc check``;
-* expression shape via ``keelc check --syntax-only --dump-ast``;
+* formatter output and idempotence via ``kova fmt``;
+* syntax diagnostics, source positions and recovery via ``kova check``;
+* expression shape via ``kova check --syntax-only --dump-ast``;
 * fixture pass/fail behavior and the Stage-1 lazy-import/context/width paths;
 * formatter CLI exit statuses, recursive behavior, ``--check`` and ``--diff``.
 
@@ -43,12 +43,12 @@ def compiler() -> Path:
     global COMPILER
     if COMPILER is not None:
         return COMPILER
-    override = os.environ.get("KEELC")
+    override = os.environ.get("KOVA")
     candidates = [Path(override)] if override else []
     candidates += [
         BUILD / "kova",
         BUILD / "stage1-bin" / "kova",
-        BUILD / "keelc-seed-boot",
+        BUILD / "kova-seed-boot",
     ]
     for candidate in candidates:
         if candidate.is_file() and os.access(candidate, os.X_OK):

@@ -19,7 +19,7 @@ Ed25519 key derivation, signing, and strict verification now run in Kova. Stream
 
 Clean CMake Release build on macOS arm64 with LLVM and LLD 23.1.6, using the checked-in bitcode via `KEEL_BOOTSTRAP_SEED`. The RFC suite also passed with the checksum-verified `v0.4.3` Stage-0 release from `bootstrap.lock`.
 
-- `keelc_std_crypto_ed25519`, `keelc_ed25519_tests`, and `keelc_relocated_crypto_tests` passed. The migrated suite retained all five RFC 8032 §7.1 vectors, split-message verification, and the original rejection cases. The same suite passed with Stage 2.
+- `kova_std_crypto_ed25519`, `kova_ed25519_tests`, and `kova_relocated_crypto_tests` passed. The migrated suite retained all five RFC 8032 §7.1 vectors, split-message verification, and the original rejection cases. The same suite passed with Stage 2.
 - `tests/tooling/test_cmake_cache_hooks.py` passed all four tests. The parity assertion accounts for the worker test that CMake registers only for a freshly built compiler.
 - OpenSSL matched all derived keys and deterministic signatures across 26 lengths from 1 to 4,097 bytes, including SHA-512 padding boundaries. Kova also verified each signature with whole and split messages.
 - Wasm32 passed RFC 8032 TEST 2 in Node with zero module imports. Native execution was verified on macOS arm64. Linux and Windows linking were untested.

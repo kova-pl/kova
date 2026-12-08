@@ -216,14 +216,14 @@ class CguCodegenCtestSchedulingTests(unittest.TestCase):
     def test_cgu_codegen_is_run_serial_outside_linux_shard_costs(self):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         shard_cost = (
-            "    set_tests_properties(keelc_cgu_codegen_tests "
+            "    set_tests_properties(kova_cgu_codegen_tests "
             "PROPERTIES COST 25 PROCESSORS 4)\n"
         )
         run_serial = (
-            "if(TEST keelc_cgu_codegen_tests)\n"
+            "if(TEST kova_cgu_codegen_tests)\n"
             "    # test_parallel_cache_and_execution asserts an incremental codegen\n"
             "    # wall-clock budget and needs exclusive runner CPUs under ctest --parallel.\n"
-            "    set_tests_properties(keelc_cgu_codegen_tests "
+            "    set_tests_properties(kova_cgu_codegen_tests "
             "PROPERTIES RUN_SERIAL TRUE)\n"
             "endif()\n"
         )
@@ -261,7 +261,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertEqual(prepare["if"], "steps.setup-kova.outcome == 'success'")
         self.assertNotIn("continue-on-error", smoke)
         self.assertNotIn("if", smoke)
-        for name in ("KOVA", "KEELC", "KEELC_BIN"):
+        for name in ("KOVA", "KOVA_BIN"):
             self.assertIn("steps.prebuilt.outputs.kova ||", smoke["env"][name])
             self.assertIn("env.BUILD_DIR", smoke["env"][name])
         self.assertEqual(smoke["env"]["KEEL_SOURCE_ROOT"], "${{ github.workspace }}")
@@ -315,7 +315,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
 
         calls, result = self.run_macos_ctest_step(test_step)
         self.assertEqual(result.returncode, 0)
-        cgu = "^keelc_cgu_codegen_tests$"
+        cgu = "^kova_cgu_codegen_tests$"
         self.assertEqual(calls, [
             ["--preset", "macos-arm64-release", "-R", cgu],
             ["--preset", "macos-arm64-release", "--parallel", "3", "-E", cgu],
@@ -325,7 +325,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         for cgu_index in range(len(non_cgu) + 1):
             tests = (
                 non_cgu[:cgu_index]
-                + ["keelc_cgu_codegen_tests"]
+                + ["kova_cgu_codegen_tests"]
                 + non_cgu[cgu_index:]
             )
             selected = []
@@ -344,10 +344,10 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         calls, result = self.run_macos_ctest_step(test_step, cgu_exit=5)
         self.assertEqual(result.returncode, 5)
         self.assertEqual(calls, [
-            ["--preset", "macos-arm64-release", "-R", "^keelc_cgu_codegen_tests$"],
+            ["--preset", "macos-arm64-release", "-R", "^kova_cgu_codegen_tests$"],
             [
                 "--preset", "macos-arm64-release",
-                "--parallel", "3", "-E", "^keelc_cgu_codegen_tests$",
+                "--parallel", "3", "-E", "^kova_cgu_codegen_tests$",
             ],
         ])
 

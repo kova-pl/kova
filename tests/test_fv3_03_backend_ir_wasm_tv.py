@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 
 from tools.fv_verify.backend_ir_wasm_tv import verify_abs_diff_artifacts, verify_three_way_backend_equivalence
-from tools.fv_verify.compiler import find_keelc
+from tools.fv_verify.compiler import find_kova
 
 
 class TestFv3BackendIrWasmTv(unittest.TestCase):
@@ -22,7 +22,7 @@ class TestFv3BackendIrWasmTv(unittest.TestCase):
 
     def test_compiler_emitted_llvm_and_wasm_match_wrapping_abs_diff(self) -> None:
         repo = Path(__file__).resolve().parents[1]
-        compiler = find_keelc(repo)
+        compiler = find_kova(repo)
         with tempfile.TemporaryDirectory(prefix="keel-fv-backend-") as directory:
             work = Path(directory)
             source = work / "abs_diff.keel"

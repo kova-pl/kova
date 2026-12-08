@@ -10,7 +10,7 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/cmake/dwu_tests/register.cmake")
 Alternatively, `add_subdirectory(cmake/dwu_tests)` registers the same tests.
 Use exactly one entry point. The root edit is outside this DWU's write set.
 The module uses the existing `_keel_public_exe`, or an explicit
-`KEEL_DWU_COMPILER`, and passes that exact compiler through `KEELC` to every
+`KEEL_DWU_COMPILER`, and passes that exact compiler through `KOVA` to every
 registered suite. Python and Bash are required; missing dependencies fail
 configure.
 

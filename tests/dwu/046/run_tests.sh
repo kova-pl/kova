@@ -4,16 +4,16 @@ set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
 
 resolve_compiler() {
-    if [ -n "${KEELC:-}" ]; then
-        if [ -x "$KEELC" ]; then
-            printf '%s\n' "$KEELC"
+    if [ -n "${KOVA:-}" ]; then
+        if [ -x "$KOVA" ]; then
+            printf '%s\n' "$KOVA"
             return 0
         fi
-        if command -v "$KEELC" >/dev/null 2>&1; then
-            command -v "$KEELC"
+        if command -v "$KOVA" >/dev/null 2>&1; then
+            command -v "$KOVA"
             return 0
         fi
-        printf 'error: KEELC does not name an executable: %s\n' "$KEELC" >&2
+        printf 'error: KOVA does not name an executable: %s\n' "$KOVA" >&2
         return 1
     fi
 
@@ -26,12 +26,12 @@ resolve_compiler() {
         return 0
     fi
 
-    printf 'error: kova not found; set KEELC, build %s, or add kova to PATH\n' \
+    printf 'error: kova not found; set KOVA, build %s, or add kova to PATH\n' \
         "$ROOT/build/kova" >&2
     return 1
 }
 
-KEELC=$(resolve_compiler)
+KOVA=$(resolve_compiler)
 BUILD_TMP=$(mktemp -d "${TMPDIR:-/tmp}/keel-dwu-046.XXXXXX")
 
 cleanup() {
@@ -48,18 +48,18 @@ export TMPDIR="$BUILD_TMP"
 SOURCE=std/sync/broadcast/broadcast.keel
 TEST=tests/dwu/046/broadcast_test.keel
 
-"$KEELC" fmt --check "$SOURCE" "$TEST"
-"$KEELC" check "$SOURCE"
-"$KEELC" check "$TEST"
+"$KOVA" fmt --check "$SOURCE" "$TEST"
+"$KOVA" check "$SOURCE"
+"$KOVA" check "$TEST"
 
-regular=$("$KEELC" run "$TEST")
+regular=$("$KOVA" run "$TEST")
 printf '%s\n' "$regular"
 if [ "$regular" != "DWU 046 broadcast PASS" ]; then
     printf 'error: unexpected regular-run output\n' >&2
     exit 1
 fi
 
-sanitized=$("$KEELC" run "$TEST" --sanitize=mem)
+sanitized=$("$KOVA" run "$TEST" --sanitize=mem)
 printf '%s\n' "$sanitized"
 if [ "$sanitized" != "DWU 046 broadcast PASS" ]; then
     printf 'error: unexpected sanitized-run output\n' >&2

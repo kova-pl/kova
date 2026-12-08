@@ -30,7 +30,7 @@ CACHE_KEY_SCHEMA = "kova-ci-cache-key-v1"
 NATIVE_KEY_SCHEMA = "kova-native-cache-key-v1"
 NATIVE_OBJECT_PREFIX = "kova-objects-v2"
 STAGE1_OBJECTS = {
-    "stage1-objects": ("stage1-bin/kova.o", "scalar-diagnostics/keelc-stage2.a"),
+    "stage1-objects": ("stage1-bin/kova.o", "scalar-diagnostics/kova-stage2.a"),
     "stage1-harness": ("stage1-test-harness/stage1-tests.a",),
 }
 RUNTIME_CORE_FILES = ("libkova_rt_core.a", "kova_rt_core.inputs")
@@ -49,7 +49,7 @@ HARNESS_INPUTS = (
     "tests/stage1_conformance/diag_type_name_stdin_test.keel",
     "tests/migrated_l3/cgu_codegen_probe.keel",
 )
-STAGE1_ENTRY = "compiler/keelc_s1.keel"
+STAGE1_ENTRY = "compiler/kova_s1.keel"
 SOURCE_EXTENSIONS = (".keel", ".bmeta", ".kova")
 IMPORT_PATH = re.compile(r"\bimport\s+([a-zA-Z_]\w*(?:\s*\.\s*[a-zA-Z_]\w*)*)")
 SOURCE_TRIVIA = re.compile(r"""//[^\r\n]*|/\*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'""")
@@ -746,7 +746,7 @@ def stage1_keys(
     host = hashlib.sha256(f"{digest}\n{toolchain}\n".encode()).hexdigest()[:24]
     entry = Path(STAGE1_ENTRY)
     sources = stage1_import_hash(root, entry)
-    # kova.o is produced by the pinned SDK and keelc-stage2.a by the compiler
+    # kova.o is produced by the pinned SDK and kova-stage2.a by the compiler
     # from this checkout. v0.4.3 treated rt.* and stage1.* as relative imports.
     stage0_version = lock["stage0_version"].removeprefix("v")
     bootstrap_sources = stage1_import_hash(root, entry, legacy=True) if stage0_version == "0.4.3" else sources

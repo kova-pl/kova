@@ -53,6 +53,6 @@
 | 共享入口路径 | 指定串行单一写者 | 受保护在途/原责任工单 | 门禁验证命令 |
 | :--- | :--- | :--- | :--- |
 | `CMakeLists.txt`, `runtime/native/*.c`, `src/obs/*.cpp`, `src/driver/obs_tool.cpp` | Swarm 宿主统一集成切换单 | 保留 `KOV-175`、`KOV-176` 在途工作与 `KOV-328` 原安全核验发布责任 | `ctest --test-dir build --output-on-failure` |
-| `std/mem/**`, `compiler/mem_modal/**` | `KOV-293 -> KOV-402` 串行写者 | 保护 `KOV-293`（密封 `MemManager`）、`KOV-175`、`KOV-176` | `keel_verify . --sema compiler/keelc_s1.keel compiler` |
+| `std/mem/**`, `compiler/mem_modal/**` | `KOV-293 -> KOV-402` 串行写者 | 保护 `KOV-293`（密封 `MemManager`）、`KOV-175`、`KOV-176` | `keel_verify . --sema compiler/kova_s1.keel compiler` |
 | `runtime/mem/**`, `runtime/coro/**`, `runtime/sched/**` | `KOV-632 -> KOV-631 -> KOV-633`（泳道 `lane/rt-subsystems-v052`） | 对齐 `KOV-295` 语义事件账本与 `KOV-328` 在线回收静默约束 | `keel_verify . --test-sema tests/conformance/rt_mem_arena_frozen_slot.keel` |
 | `compiler/diagnostics/obs_readonly_router.keel`, `compiler/diagnostics/live_provider_adapter.keel` | `KOV-396 -> KOV-407` 串行写者 | 保护 `KOV-396`、`KOV-400` 只读路由边界 | `keel_verify . --test-sema tests/conformance/mem_v051_support_matrix.keel` |

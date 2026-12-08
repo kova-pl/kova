@@ -90,7 +90,7 @@ class LspClient extends EventEmitter {
             this.child.once('close', (code, signal) => {
                 this.status = {code, signal};
                 if (!this.stopping || this.pending.size > 0) {
-                    this.fail(new Error(`keelc lsp exited (${signal ?? code})`));
+                    this.fail(new Error(`kova lsp exited (${signal ?? code})`));
                 }
                 resolve(this.status);
             });
@@ -116,7 +116,7 @@ class LspClient extends EventEmitter {
 
     request(method, params, timeoutMs = this.timeoutMs) {
         if (this.failure || this.status) {
-            return Promise.reject(this.failure ?? new Error('keelc lsp has stopped'));
+            return Promise.reject(this.failure ?? new Error('kova lsp has stopped'));
         }
         const id = this.nextId++;
         return new Promise((resolve, reject) => {
@@ -318,7 +318,7 @@ async function measureQuery(client, method, params, iterations, validate) {
     return summarize(samples);
 }
 
-async function runSession({keelc, workspace, filePath, definitionFile, prefix, iterations, timeoutMs}) {
+async function runSession({kova, workspace, filePath, definitionFile, prefix, iterations, timeoutMs}) {
     const rootUri = pathToFileURL(fs.realpathSync(workspace)).href;
     const fileUri = pathToFileURL(fs.realpathSync(filePath)).href;
     const definitionUri = pathToFileURL(fs.realpathSync(definitionFile)).href;
@@ -329,13 +329,13 @@ async function runSession({keelc, workspace, filePath, definitionFile, prefix, i
     let client;
     const started = performance.now();
     try {
-        client = new LspClient(keelc, {cwd: workspace, timeoutMs});
+        client = new LspClient(kova, {cwd: workspace, timeoutMs});
         const initialized = await client.initialize({
             rootUri,
             workspaceFolders: [{name: path.basename(workspace), uri: rootUri}],
         });
         const initializeMs = performance.now() - started;
-        assert.equal(initialized.serverInfo?.name, 'keelc');
+        assert.equal(initialized.serverInfo?.name, 'kova');
         assert.equal(initialized.capabilities?.positionEncoding, 'utf-16');
         assert.equal(initialized.capabilities?.completionProvider?.resolveProvider, false);
         assert.equal(initialized.capabilities?.definitionProvider, true);
@@ -427,7 +427,7 @@ async function runSession({keelc, workspace, filePath, definitionFile, prefix, i
         if (client) {
             const status = await client.stop();
             if (client.failure) throw client.failure;
-            assert.deepEqual(status, {code: 0, signal: null}, 'keelc lsp did not exit cleanly');
+            assert.deepEqual(status, {code: 0, signal: null}, 'kova lsp did not exit cleanly');
         }
     }
     return diagnostics[0];
@@ -443,7 +443,7 @@ function collectQuery(sessions, key) {
 
 async function main() {
     const options = parseArgs(process.argv.slice(2));
-    const keelc = path.resolve(required(options, 'keelc'));
+    const kova = path.resolve(required(options, 'kova'));
     const workspace = path.resolve(required(options, 'workspace'));
     const filePath = path.resolve(required(options, 'file'));
     const definitionFile = path.resolve(required(options, 'definition-file'));
@@ -452,7 +452,7 @@ async function main() {
     const warmupSessions = integerOption(options, 'warmup-sessions', 0, {minimum: 0});
     const iterations = integerOption(options, 'iterations', 20, {minimum: 1});
     const timeoutMs = integerOption(options, 'timeout-ms', 300000, {minimum: 1000});
-    assert.ok(fs.statSync(keelc).isFile(), `keelc is not a file: ${keelc}`);
+    assert.ok(fs.statSync(kova).isFile(), `kova is not a file: ${kova}`);
     assert.ok(fs.statSync(workspace).isDirectory(), `workspace is not a directory: ${workspace}`);
     assert.ok(fs.statSync(filePath).isFile(), `benchmark file is not a file: ${filePath}`);
     assert.ok(fs.statSync(definitionFile).isFile(),
@@ -460,13 +460,13 @@ async function main() {
 
     for (let index = 0; index < warmupSessions; ++index) {
         await runSession({
-            keelc, workspace, filePath, definitionFile, prefix, iterations: 1, timeoutMs,
+            kova, workspace, filePath, definitionFile, prefix, iterations: 1, timeoutMs,
         });
     }
     const measured = [];
     for (let index = 0; index < sessions; ++index) {
         measured.push(await runSession({
-            keelc, workspace, filePath, definitionFile, prefix, iterations, timeoutMs,
+            kova, workspace, filePath, definitionFile, prefix, iterations, timeoutMs,
         }));
     }
 

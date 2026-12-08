@@ -1,4 +1,4 @@
-# Loaded by CMAKE_PROJECT_keelc_INCLUDE in the sanitizer presets. Defer until
+# Loaded by CMAKE_PROJECT_kova_INCLUDE in the sanitizer presets. Defer until
 # the native runtime object targets and CTest have been configured.
 include_guard(GLOBAL)
 
@@ -53,11 +53,11 @@ function(keel_add_sanitizer_runtime)
     target_link_options(keel_rt_sanitizer INTERFACE "-fsanitize=${KEEL_RUNTIME_SANITIZER}")
     target_link_libraries(keel_rt_sanitizer PUBLIC ${_keel_rt_system_libraries})
 
-    add_executable(keelc_runtime_sanitizer_smoke "${CMAKE_SOURCE_DIR}/tests/dwu/027/runtime_smoke.c")
-    target_compile_definitions(keelc_runtime_sanitizer_smoke PRIVATE ${expect_sanitizer})
-    target_link_libraries(keelc_runtime_sanitizer_smoke PRIVATE keel_rt_sanitizer)
-    add_test(NAME keelc_runtime_sanitizer_smoke COMMAND keelc_runtime_sanitizer_smoke)
-    set_tests_properties(keelc_runtime_sanitizer_smoke PROPERTIES
+    add_executable(kova_runtime_sanitizer_smoke "${CMAKE_SOURCE_DIR}/tests/dwu/027/runtime_smoke.c")
+    target_compile_definitions(kova_runtime_sanitizer_smoke PRIVATE ${expect_sanitizer})
+    target_link_libraries(kova_runtime_sanitizer_smoke PRIVATE keel_rt_sanitizer)
+    add_test(NAME kova_runtime_sanitizer_smoke COMMAND kova_runtime_sanitizer_smoke)
+    set_tests_properties(kova_runtime_sanitizer_smoke PROPERTIES
         LABELS "runtime;sanitizer;dwu-027"
         TIMEOUT 30
         ENVIRONMENT "${sanitizer_environment}")

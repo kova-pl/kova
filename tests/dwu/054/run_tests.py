@@ -441,7 +441,7 @@ def default_openssl():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keelc", required=True, type=executable)
+    parser.add_argument("--kova", required=True, type=executable)
     parser.add_argument("--obsd", required=True, type=executable)
     parser.add_argument("--openssl", default=default_openssl(), type=executable)
     parser.add_argument("--require-windows", action="store_true")
@@ -449,7 +449,7 @@ def main():
     if args.require_windows and sys.platform != "win32":
         parser.error("Windows acceptance requires native Windows execution")
     with temporary_root("kodwu-") as directory:
-        run(Path(directory), args.keelc, args.obsd, args.openssl)
+        run(Path(directory), args.kova, args.obsd, args.openssl)
     print("obsd_mtls_tests: authenticated control and rejection checks passed", flush=True)
 
 

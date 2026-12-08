@@ -12,12 +12,12 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 
 class TestKov759G12Jobserver(unittest.TestCase):
-    def test_g12_fifo_token_conservation_and_keelc_sanitize_mem(self) -> None:
+    def test_g12_fifo_token_conservation_and_kova_sanitize_mem(self) -> None:
         EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             fifo_path = Path(tmp) / "gmake_jobserver.fifo"
@@ -52,7 +52,7 @@ class TestKov759G12Jobserver(unittest.TestCase):
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov759_g12_jobserver.keel", pkg / "test_kov759_g12_jobserver.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(pkg / "test_kov759_g12_jobserver.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov759_g12_jobserver.keel")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

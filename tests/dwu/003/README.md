@@ -19,9 +19,7 @@ dwu-003 path components PASS
 ```
 
 The compiler defaults to the repository-relative `build/kova`, falls back to
-`kova` on `PATH`, and can be overridden with `KOVA_BIN` or `KEELC`.
-The harness also maps the retired one-letter compiler override used by older
-shared launchers onto `KOVA_BIN`, so existing invocations keep working.
+`kova` on `PATH`, and can be overridden with `KOVA_BIN`.
 
 ## Vector Coverage
 

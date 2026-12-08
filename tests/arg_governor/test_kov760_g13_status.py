@@ -12,12 +12,12 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 
 class TestKov760G13Status(unittest.TestCase):
-    def test_g13_keelc_sanitize_mem(self) -> None:
+    def test_g13_kova_sanitize_mem(self) -> None:
         EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "arg_governor"
@@ -38,7 +38,7 @@ class TestKov760G13Status(unittest.TestCase):
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov760_g13_status.keel", pkg / "test_kov760_g13_status.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(pkg / "test_kov760_g13_status.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_kov760_g13_status.keel")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,

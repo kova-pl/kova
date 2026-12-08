@@ -2,11 +2,11 @@
 set -eu
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/../../.." && pwd)
-if [ -z "${KEELC:-}" ]; then
+if [ -z "${KOVA:-}" ]; then
     if [ -x "$ROOT/build/kova" ]; then
-        KEELC="$ROOT/build/kova"
+        KOVA="$ROOT/build/kova"
     else
-        KEELC=kova
+        KOVA=kova
     fi
 fi
 TMP=$(mktemp -d "${TMPDIR:-/tmp}/dwu-005.XXXXXX")
@@ -18,4 +18,4 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 cd "$ROOT"
-TMPDIR="$TMP" "$KEELC" test tests/dwu/005/deflate_test.keel "$@"
+TMPDIR="$TMP" "$KOVA" test tests/dwu/005/deflate_test.keel "$@"

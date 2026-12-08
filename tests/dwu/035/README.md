@@ -29,7 +29,7 @@ Run the suite:
 
 The runner resolves the compiler in this order:
 
-1. `KEELC` from the environment
+1. `KOVA` from the environment
 2. `$ROOT/build/kova`
 3. `kova` on `PATH`
 

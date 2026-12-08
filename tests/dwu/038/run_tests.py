@@ -54,15 +54,15 @@ def compiler_path(requested: str | None) -> str:
     for path in paths:
         if found := shutil.which(path):
             return str(Path(found).resolve())
-    raise AssertionError("kova not found; set KEELC or pass --compiler")
+    raise AssertionError("kova not found; set KOVA or pass --compiler")
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--compiler",
-        default=os.environ.get("KEELC"),
-        help="path to kova; also read from KEELC; resolved from build/ or PATH when omitted",
+        default=os.environ.get("KOVA"),
+        help="path to kova; also read from KOVA; resolved from build/ or PATH when omitted",
     )
     parser.add_argument(
         "--scratch",

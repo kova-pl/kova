@@ -139,9 +139,6 @@ try {
     New-Item -ItemType Directory -Path $clean | Out-Null
 
     $compiler = Join-Path $unpacked "$name/bin/kova.exe"
-    if (Test-Path -LiteralPath (Join-Path $unpacked "$name/bin/keelc.exe")) {
-        throw 'Package archive must not contain legacy bin/keelc.exe.'
-    }
     if (Test-Path -LiteralPath (Join-Path $unpacked "$name/bin/keel-obsd.exe")) {
         throw 'Package archive must not contain legacy bin/keel-obsd.exe.'
     }

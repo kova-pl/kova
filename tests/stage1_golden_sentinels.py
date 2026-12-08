@@ -337,14 +337,14 @@ def shard_number(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("keelc", type=Path, help="public Stage-1 compiler")
+    parser.add_argument("kova", type=Path, help="public Stage-1 compiler")
     parser.add_argument("--jobs", type=positive_jobs,
                         default=os.environ.get("KEEL_SENTINEL_JOBS", str(min(4, os.cpu_count() or 1))),
                         help="subprocess workers (defaults to KEEL_SENTINEL_JOBS or up to 4 CPUs)")
     parser.add_argument("--shard", type=shard_number, default=(1, 1),
                         help="run this one-based index/count slice of the golden cases")
     args = parser.parse_args()
-    compiler = args.keelc.resolve()
+    compiler = args.kova.resolve()
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         parser.error(f"missing compiler executable: {compiler}")
     try:

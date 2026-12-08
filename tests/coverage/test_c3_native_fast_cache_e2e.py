@@ -13,7 +13,7 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 
@@ -28,7 +28,7 @@ def _worker_write_shard(args: tuple[str, int]) -> str:
 
 
 class TestC3NativeFastCacheE2E(unittest.TestCase):
-    def test_keelc_sanitize_mem_unit_suite(self) -> None:
+    def test_kova_sanitize_mem_unit_suite(self) -> None:
         EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "coverage"
@@ -40,7 +40,7 @@ class TestC3NativeFastCacheE2E(unittest.TestCase):
             env = os.environ.copy()
             env["TMPDIR"] = str(EXEC_TMP_ROOT)
             res = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(pkg / "test_c3_native_fast_cache.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_c3_native_fast_cache.keel")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,
@@ -104,7 +104,7 @@ pub fn main() -> i32 {{
             env = os.environ.copy()
             env["TMPDIR"] = str(EXEC_TMP_ROOT)
             exe = tmp_path / "fast_eval_bin"
-            subprocess.run([str(KEELC_BIN), "build", str(pkg / "main.keel"), "-o", str(exe)], cwd=pkg, env=env, check=True)
+            subprocess.run([str(KOVA_BIN), "build", str(pkg / "main.keel"), "-o", str(exe)], cwd=pkg, env=env, check=True)
 
             out = subprocess.run([str(exe)], capture_output=True, text=True, check=True).stdout
             merged, elapsed = out.splitlines()

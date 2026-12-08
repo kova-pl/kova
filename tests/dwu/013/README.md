@@ -11,7 +11,7 @@ tests/dwu/013/run.sh
 
 The runner format-checks the new sources, compiles each test binary in a fresh
 temporary directory, runs it from the repository root, and removes the
-temporary directory on exit. Set `KEEL_BIN` or `KEELC` to override the default
+temporary directory on exit. Set `KEEL_BIN` or `KOVA` to override the default
 compiler path.
 
 Expected final line:

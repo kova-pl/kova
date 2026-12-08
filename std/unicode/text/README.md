@@ -103,8 +103,8 @@ Run the acceptance gate from any working directory:
 bash tests/dwu/039/run_tests.sh
 ```
 
-The runner resolves the compiler in this order: explicit `KEELC`, the
-checkout's `build/keelc`, then `keelc` from `PATH`.
+The runner resolves the compiler in this order: explicit `KOVA`, the
+checkout's `build/kova`, then `kova` from `PATH`.
 
 The gate verifies:
 

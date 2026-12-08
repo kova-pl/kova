@@ -3,8 +3,8 @@ set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../../.." && pwd)"
-if [[ -n "${KEELC:-}" ]]; then
-    compiler="$(command -v "$KEELC")"
+if [[ -n "${KOVA:-}" ]]; then
+    compiler="$(command -v "$KOVA")"
 elif [[ -x "$root/build/kova" ]]; then
     compiler="$root/build/kova"
 elif command -v kova >/dev/null 2>&1; then
@@ -12,7 +12,7 @@ elif command -v kova >/dev/null 2>&1; then
 elif [[ -x "$HOME/code/keel/build/kova" ]]; then
     compiler="$HOME/code/keel/build/kova"
 else
-    echo 'kova not found; build it or set KEELC' >&2
+    echo 'kova not found; build it or set KOVA' >&2
     exit 1
 fi
 compiler="$(cd "$(dirname "$compiler")" && pwd)/$(basename "$compiler")"

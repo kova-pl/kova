@@ -23,7 +23,7 @@ def sample_report():
     provenance = {
         "git_head_sha": "1" * 40,
         "git_dirty": False,
-        "keelc_sha256": "2" * 64,
+        "kova_sha256": "2" * 64,
         "libkeel_rt_sha256": "3" * 64,
         "platform": "test-platform",
         "cpu": "Test CPU",
@@ -34,7 +34,7 @@ def sample_report():
         "smoke": True,
         "timestamp_utc": "2026-01-01T00:00:00.000000+00:00",
         "toolchains": {
-            "keelc": {"version": "keelc test", "target": RUN.KEEL_TARGET},
+            "kova": {"version": "kova test", "target": RUN.KEEL_TARGET},
             "node": {"version": "v-test", "v8": "v8-test"},
             "rustc": {"version": "rustc test", "target": RUN.RUST_TARGET},
             "wasmtime": {"available": False, "status": "skipped"},
@@ -110,14 +110,14 @@ class CLITest(unittest.TestCase):
         self.assertEqual(args.rounds, 3)
         self.assertFalse(args.smoke)
         self.assertFalse(args.verify_sync)
-        self.assertIsNone(args.keelc)
+        self.assertIsNone(args.kova)
         self.assertIsNone(args.out_dir)
 
     def test_explicit_flags(self):
         args = RUN.parse_args(
             [
-                "--keelc",
-                "/tmp/keelc",
+                "--kova",
+                "/tmp/kova",
                 "--rounds",
                 "5",
                 "--smoke",
@@ -126,7 +126,7 @@ class CLITest(unittest.TestCase):
                 "/tmp/b11-out",
             ]
         )
-        self.assertEqual(args.keelc, Path("/tmp/keelc"))
+        self.assertEqual(args.kova, Path("/tmp/kova"))
         self.assertEqual(args.rounds, 5)
         self.assertTrue(args.smoke)
         self.assertTrue(args.verify_sync)
@@ -244,45 +244,45 @@ class RuntimeArchiveTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             compiler_dir = Path(temporary) / "build"
             compiler_dir.mkdir()
-            keelc = compiler_dir / "keelc"
-            keelc.touch()
+            kova = compiler_dir / "kova"
+            kova.touch()
             adjacent = compiler_dir / "libkeel_rt_wasip2.a"
             adjacent.touch()
             (compiler_dir.parent / "lib").mkdir()
             (compiler_dir.parent / "lib" / "libkeel_rt_wasip2.a").touch()
-            self.assertEqual(RUN.wasm_runtime_archive(keelc), adjacent.resolve())
+            self.assertEqual(RUN.wasm_runtime_archive(kova), adjacent.resolve())
 
     def test_finds_packaged_lib_wasip2_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
             package = Path(temporary) / "package"
             compiler_dir = package / "bin"
             compiler_dir.mkdir(parents=True)
-            keelc = compiler_dir / "keelc"
-            keelc.touch()
+            kova = compiler_dir / "kova"
+            kova.touch()
             packaged = package / "lib" / "libkeel_rt_wasip2.a"
             packaged.parent.mkdir()
             packaged.touch()
-            self.assertEqual(RUN.wasm_runtime_archive(keelc), packaged.resolve())
+            self.assertEqual(RUN.wasm_runtime_archive(kova), packaged.resolve())
 
     def test_falls_back_to_native_runtime_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
             compiler_dir = Path(temporary) / "build"
             compiler_dir.mkdir()
-            keelc = compiler_dir / "keelc"
-            keelc.touch()
+            kova = compiler_dir / "kova"
+            kova.touch()
             adjacent = compiler_dir / "libkeel_rt.a"
             adjacent.touch()
-            self.assertEqual(RUN.wasm_runtime_archive(keelc), adjacent.resolve())
+            self.assertEqual(RUN.wasm_runtime_archive(kova), adjacent.resolve())
 
     def test_ignores_unrelated_math_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
             compiler_dir = Path(temporary) / "build"
             compiler_dir.mkdir()
-            keelc = compiler_dir / "keelc"
-            keelc.touch()
+            kova = compiler_dir / "kova"
+            kova.touch()
             (compiler_dir / "libkeel_rt_math_wasm32.a").touch()
             with self.assertRaises(FileNotFoundError):
-                RUN.wasm_runtime_archive(keelc)
+                RUN.wasm_runtime_archive(kova)
 
 
 class FairnessTest(unittest.TestCase):

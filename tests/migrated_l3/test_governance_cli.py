@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Black-box migration of tests/test_governance_cli.cpp.
 
-Run with the public keelc from the build tree. The fixture is a private Git
+Run with the public kova from the build tree. The fixture is a private Git
 worktree; every CLI result captures stdout and stderr separately.
 """
 
@@ -113,7 +113,7 @@ def assert_finding(result, label):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("compiler", type=Path, help="public keelc from the build tree")
+    parser.add_argument("compiler", type=Path, help="public kova from the build tree")
     args = parser.parse_args()
     compiler = args.compiler.resolve()
     if not compiler.is_file():

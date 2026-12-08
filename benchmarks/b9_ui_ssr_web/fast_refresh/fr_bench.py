@@ -279,7 +279,7 @@ def saves(next_message, leaf, source, verify, packages, rounds, warmup, iteratio
         for _ in range(iterations):
             edit += 1
             data = source(packages - 1, edit)
-            # Vary the save phase relative to keelc ui dev's fixed 40 ms poll.
+            # Vary the save phase relative to kova ui dev's fixed 40 ms poll.
             time.sleep((edit * 17 % 40) / 1000)
             start = time.perf_counter_ns()
             staging.write_text(data)
@@ -295,7 +295,7 @@ def saves(next_message, leaf, source, verify, packages, rounds, warmup, iteratio
     return measurements, checksums
 
 
-def run_refresh(keelc, node, work, env, rounds, warmup, smoke):
+def run_refresh(kova, node, work, env, rounds, warmup, smoke):
     results = {}
     package_counts = (20, 50) if smoke else (50, 200)
     iterations = 3 if smoke else 20
@@ -306,7 +306,7 @@ def run_refresh(keelc, node, work, env, rounds, warmup, smoke):
         node_workspace = root / "node"
         keel_src = make_workspace(keel_workspace, packages, "keel")
         node_src = make_workspace(node_workspace, packages, "node")
-        with agent([keelc, "ui", "dev", keel_workspace, "--port", "0", "--agent-stream"], root, env) as next_message:
+        with agent([kova, "ui", "dev", keel_workspace, "--port", "0", "--agent-stream"], root, env) as next_message:
             _, ready = next_message()
             require(ready.get("event") == "dev_ready" and ready.get("generation") == 0,
                     f"Keel dev failed to start: {ready}")

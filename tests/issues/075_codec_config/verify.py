@@ -7,9 +7,9 @@ Supports two modes:
    `@no_alloc` heap/string-slice bans, `@view` non-escaping invariants, `comptime if`
    integer-equality constraints, global symbol collision freedom against `std/`,
    and write-scope hygiene.
-2. Full Stage-1 `keelc` compilation & runtime execution (`python3 verify.py --keelc /path/to/kova`):
-   Runs all static checks plus `keelc check`, `keelc inspect wire-shape --json`,
-   and `keelc test` across both KOV-75 test suites.
+2. Full Stage-1 `kova` compilation & runtime execution (`python3 verify.py --kova /path/to/kova`):
+   Runs all static checks plus `kova check`, `kova inspect wire-shape --json`,
+   and `kova test` across both KOV-75 test suites.
 """
 
 from __future__ import annotations
@@ -284,30 +284,30 @@ def verify_static_invariants() -> None:
     assert not missing_pure, f"Required `@pure` entrypoints missing `@pure`: {sorted(missing_pure)}"
 
 
-def verify_with_keelc(keelc: Path) -> None:
+def verify_with_kova(kova: Path) -> None:
     env = os.environ.copy()
     for test_file in [FIXTURES / "csv_dotenv_test.keel", FIXTURES / "toml_yaml_config_test.keel"]:
-        subprocess.run([str(keelc), "check", str(test_file)], cwd=ROOT, env=env, check=True)
+        subprocess.run([str(kova), "check", str(test_file)], cwd=ROOT, env=env, check=True)
         wire_out = subprocess.run(
-            [str(keelc), "inspect", "wire-shape", str(test_file), "--json"],
+            [str(kova), "inspect", "wire-shape", str(test_file), "--json"],
             cwd=ROOT, env=env, check=True, text=True, stdout=subprocess.PIPE,
         ).stdout
         parsed = json.loads(wire_out)
         assert parsed["kind"] == "wire-shape"
-        subprocess.run([str(keelc), "test", str(test_file)], cwd=ROOT, env=env, check=True)
+        subprocess.run([str(kova), "test", str(test_file)], cwd=ROOT, env=env, check=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keelc", type=Path, default=None, help="Path to built Stage-1 keelc binary")
+    parser.add_argument("--kova", type=Path, default=None, help="Path to built Stage-1 kova binary")
     args = parser.parse_args()
 
     verify_static_invariants()
     print("[PASS] KOV-75 static Stage-1 lexer/comptime/@pure/@no_alloc/@view/symbol-isolation checks")
 
-    if args.keelc is not None:
-        verify_with_keelc(args.keelc)
-        print("[PASS] KOV-75 keelc check + wire-shape + runtime test suites")
+    if args.kova is not None:
+        verify_with_kova(args.kova)
+        print("[PASS] KOV-75 kova check + wire-shape + runtime test suites")
     return 0
 
 

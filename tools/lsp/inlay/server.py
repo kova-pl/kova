@@ -371,15 +371,15 @@ def serve(server, stream, output, transport):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compiler", default=os.environ.get("KEELC"), help="path to a Stage-1 keelc")
+    parser.add_argument("--compiler", default=os.environ.get("KOVA"), help="path to a Stage-1 kova")
     parser.add_argument("--transport", choices=("auto", "stdio", "lines"), default="auto")
     args = parser.parse_args()
     if args.compiler is None:
-        local = Path(__file__).resolve().parents[3] / "build" / "keelc"
-        reference = Path.home() / "code" / "keel" / "build" / "keelc"
+        local = Path(__file__).resolve().parents[3] / "build" / "kova"
+        reference = Path.home() / "code" / "keel" / "build" / "kova"
         args.compiler = next(
             (str(path) for path in (local, reference) if os.access(path, os.X_OK)),
-            "keelc",
+            "kova",
         )
     compiler = shutil.which(args.compiler)
     if compiler is None:

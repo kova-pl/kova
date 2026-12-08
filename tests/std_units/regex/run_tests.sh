@@ -2,14 +2,14 @@
 set -euo pipefail
 
 suite_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-keelc_bin=${KEELC_BIN:-kova}
+kova_bin=${KOVA_BIN:-kova}
 suite="$suite_dir/regex_test.keel"
 scratch=$(mktemp -d "$suite_dir/.regex-run.XXXXXXXX")
 trap 'rm -rf -- "$scratch"' EXIT
 
 # Keep compiler scratch files and caches inside the suite's directory.
 TMPDIR="$scratch" KEEL_CACHE_DIR="$scratch/cache" KEEL_GLOBAL_CACHE_DIR="$scratch/cache" \
-    "$keelc_bin" test "$suite" | tee "$scratch/results"
+    "$kova_bin" test "$suite" | tee "$scratch/results"
 
 expected=$(awk '/^@test\(/ { count++ } END { print count + 0 }' "$suite")
 awk -v expected="$expected" '

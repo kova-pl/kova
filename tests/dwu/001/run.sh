@@ -23,9 +23,9 @@ resolve_compiler() {
     printf '%s\n' "$found"
 }
 
-if [[ -n "${KEELC:-}" ]]; then
-    if ! compiler="$(resolve_compiler "$KEELC")"; then
-        echo "error: KEELC is not an executable compiler: $KEELC" >&2
+if [[ -n "${KOVA:-}" ]]; then
+    if ! compiler="$(resolve_compiler "$KOVA")"; then
+        echo "error: KOVA is not an executable compiler: $KOVA" >&2
         exit 1
     fi
 else
@@ -53,7 +53,7 @@ else
     done
     if [[ -z "$compiler" ]]; then
         echo "error: no checkout kova found under $root/build" >&2
-        echo "build the compiler or set KEELC to an executable compiler" >&2
+        echo "build the compiler or set KOVA to an executable compiler" >&2
         exit 1
     fi
 fi

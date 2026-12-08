@@ -9,7 +9,7 @@ python3 benchmarks/b7_json_string_cow/run.py --verify-sync --out-dir /tmp/bench-
 python3 -m unittest benchmarks/b7_json_string_cow/test_run.py
 ```
 
-Use `--keelc PATH` to select a compiler. The driver otherwise checks `KOVA_BIN`, then `build/kova`, `build/macos-arm64-release/kova`, `build/keelc`, and `build/macos-arm64-release/keelc` relative to the repository. Set `KOVA_ROOT` or `KEEL_ROOT` to add an alternate checkout's build directories. The default report directory is this suite. Smoke mode uses one measured round and smaller inputs. Each workload and profile gets one warmup process, and the driver runs measurements serially.
+Use `--kova PATH` to select a compiler. The driver otherwise checks `KOVA_BIN`, then `build/kova` and `build/macos-arm64-release/kova` relative to the repository. Set `KOVA_ROOT` or `KEEL_ROOT` to add an alternate checkout's build directories. The default report directory is this suite. Smoke mode uses one measured round and smaller inputs. Each workload and profile gets one warmup process, and the driver runs measurements serially.
 
 ## A. JSON parse, transform, and serialize
 

@@ -1,13 +1,13 @@
 # Keel inlay hints
 
 Run the standalone language server with Python 3.10 or later and a Stage-1
-`keelc` that supports `check --emit-sema-json --emit-analysis=<path>`.
+`kova` that supports `check --emit-sema-json --emit-analysis=<path>`.
 
 ```sh
-python3 tools/lsp/inlay/server.py --transport stdio --compiler /path/to/keelc
+python3 tools/lsp/inlay/server.py --transport stdio --compiler /path/to/kova
 ```
 
-The compiler can also be selected through `KEELC`. The server checks the local
+The compiler can also be selected through `KOVA`. The server checks the local
 build, the reference checkout under `~/code/keel`, and `PATH` by default.
 `--transport lines` accepts one JSON-RPC message per line. The default transport
 detects line-delimited input and LSP `Content-Length` framing.

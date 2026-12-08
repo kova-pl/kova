@@ -1,6 +1,6 @@
 # DWU-021: installed C runtime SDK probe
 
-The test `keelc_runtime_sdk_installed` installs only the `RuntimeSDK` component
+The test `kova_runtime_sdk_installed` installs only the `RuntimeSDK` component
 into a private temporary prefix, relocates it to a path containing a space, and
 builds a separate strict C11 consumer using only the installed CMake package.
 Its runtime checks remain enabled in Release builds.
@@ -16,7 +16,7 @@ Three fresh consumer configurations must fail with a pairing diagnostic after
 changing the umbrella header, changing the archive, or removing `rt_types.h`.
 The harness removes its temporary installation and consumer builds on exit.
 
-`keelc_runtime_sdk_pairing` exercises build-time header snapshots, changed build
+`kova_runtime_sdk_pairing` exercises build-time header snapshots, changed build
 artifacts, configuration-specific archive postfixes, custom include/library
 directories, and relocation with Ninja and Ninja Multi-Config. Its small object
 fixtures test packaging; the installed C probe above tests the real runtime.
@@ -30,10 +30,10 @@ DWU write set, the hook provides an isolated verification command:
 
 ```sh
 cmake --preset macos-arm64-release -B /tmp/keel-dwu021 \
-  -DCMAKE_PROJECT_keelc_INCLUDE="$PWD/sdk/runtime/register.cmake"
+  -DCMAKE_PROJECT_kova_INCLUDE="$PWD/sdk/runtime/register.cmake"
 cmake --build /tmp/keel-dwu021 --target keel_runtime_sdk
 ctest --test-dir /tmp/keel-dwu021 \
-  -R '^keelc_runtime_sdk_(installed|pairing)$' --output-on-failure --no-tests=error
+  -R '^kova_runtime_sdk_(installed|pairing)$' --output-on-failure --no-tests=error
 ```
 
 After shared build integration, the host runs its full acceptance command:

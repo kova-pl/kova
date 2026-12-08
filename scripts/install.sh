@@ -266,7 +266,7 @@ tar -xzf "$tmp/$archive" -C "$tmp/unpacked"
 package="$tmp/unpacked/$name"
 [ -f "$package/bin/kova" ] && [ ! -L "$package/bin/kova" ] && has_exec_mode "$package/bin/kova" ||
     fail "archive does not contain executable bin/kova"
-for legacy in "$package"/bin/keelc* "$package"/bin/keel-obsd*; do
+for legacy in "$package"/bin/keel-obsd*; do
     if entry_exists "$legacy"; then
         fail "archive contains legacy compatibility binary ${legacy##*/}"
     fi

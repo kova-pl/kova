@@ -1,17 +1,17 @@
 # B13 · Self-hosted compiler throughput and workspace LSP latency
 
-Dedicated benchmark for the Stage-1 self-hosted `keelc` compiler and the
+Dedicated benchmark for the Stage-1 self-hosted `kova` compiler and the
 persistent editor/agent query paths used on a large workspace.
 
 ## Workload A · Self-hosted Stage-1 compile
 
 The driver counts non-blank, non-comment SLOC in every `compiler/**/*.keel`
 file. Full mode then compiles the complete self-hosted compiler entry,
-`compiler/keelc_s1.keel`, into a temporary directory for each measured round:
+`compiler/kova_s1.keel`, into a temporary directory for each measured round:
 
 ```sh
-keelc build compiler/keelc_s1.keel \
-  -o <tmp>/keelc-stage1 \
+kova build compiler/kova_s1.keel \
+  -o <tmp>/kova-stage1 \
   --emit-kir=<tmp>/stage1.kir \
   --keep-obj=<tmp>/stage1.o \
   --release --self-link --timings --format=json
@@ -56,7 +56,7 @@ reaches the server's 300-result cap after at most 30 files, before the
 
 `lsp_bench.mjs` is a self-contained Node.js stdio client with no npm
 dependencies. It mirrors the JSON-RPC framing used by
-`editors/vscode/test_lsp_stdio.mjs`, starts one persistent `keelc lsp` process
+`editors/vscode/test_lsp_stdio.mjs`, starts one persistent `kova lsp` process
 per session, and measures:
 
 - `initialize` handshake latency
@@ -73,8 +73,8 @@ The Python driver also runs two agent-facing CLI queries against the same
 generated workspace:
 
 ```sh
-keelc check <workspace> --json
-keelc check <workspace> --emit-sema-json
+kova check <workspace> --json
+kova check <workspace> --emit-sema-json
 ```
 
 Both record wall time, JSON byte size, and a SHA-256 digest. JSON output is
@@ -84,7 +84,7 @@ parsed and checked for a successful, non-empty result before it is accepted.
 
 ```sh
 python3 benchmarks/b13_compiler_lsp/run.py \
-  --keelc ./build/macos-arm64-release/kova \
+  --kova ./build/macos-arm64-release/kova \
   --smoke --out-dir /tmp/bench-smoke-b13
 
 python3 benchmarks/b13_compiler_lsp/run.py \
@@ -94,9 +94,8 @@ python3 -m unittest benchmarks/b13_compiler_lsp/test_run.py
 ```
 
 Full mode defaults to `--packages 500` and `--rounds 3` with one warmup
-round. `--keelc` defaults to `KOVA_BIN`, then `<repo>/build/kova`,
-`<repo>/build/macos-arm64-release/kova`, `<repo>/build/keelc`, and
-`<repo>/build/macos-arm64-release/keelc`, plus any `KOVA_ROOT` or
+round. `--kova` defaults to `KOVA_BIN`, then `<repo>/build/kova`,
+`<repo>/build/macos-arm64-release/kova`, plus any `KOVA_ROOT` or
 `KEEL_ROOT` checkout. `--out-dir` defaults to this folder.
 `--verify-sync` checks the JSON SHA-256 embedded in `results.md` against the
 exact bytes of `results.json`, regenerates the full Markdown deterministically

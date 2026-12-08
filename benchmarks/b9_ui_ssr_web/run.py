@@ -64,8 +64,6 @@ def compiler_candidates():
         candidates.extend((
             root / "build/kova",
             root / "build/macos-arm64-release/kova",
-            root / "build/keelc",
-            root / "build/macos-arm64-release/keelc",
         ))
     return tuple(candidates)
 
@@ -79,7 +77,7 @@ def positive_int(value):
 
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--keelc", type=Path, help="path to prebuilt keelc (default: auto-detect)")
+    parser.add_argument("--kova", type=Path, help="path to prebuilt kova (default: auto-detect)")
     parser.add_argument("--rounds", type=positive_int, default=3, help="measured rounds (default: 3)")
     parser.add_argument("--smoke", action="store_true", help="run one measured round with reduced iterations")
     parser.add_argument("--verify-sync", action="store_true", help="verify the existing report pair and exit")
@@ -118,17 +116,17 @@ def file_sha(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
-def find_keelc(explicit):
+def find_kova(explicit):
     candidates = compiler_candidates()
     if explicit is None:
         explicit = next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
     require(explicit is not None and explicit.is_file() and os.access(explicit, os.X_OK),
-            f"no executable prebuilt keelc found ({explicit or 'use --keelc'})")
+            f"no executable prebuilt kova found ({explicit or 'use --kova'})")
     return explicit.resolve()
 
 
-def find_tools(keelc):
-    tools = {"keelc": keelc}
+def find_tools(kova):
+    tools = {"kova": kova}
     for name in ("clang++", "go", "rustc", "node"):
         path = shutil.which(name)
         require(path is not None, f"missing toolchain executable {name}")
@@ -140,12 +138,12 @@ def find_tools(keelc):
     return tools
 
 
-def prebuilt_inputs(keelc):
-    compiler_dir = keelc.parent
+def prebuilt_inputs(kova):
+    compiler_dir = kova.parent
     archive = next((path for path in (compiler_dir.parent / "lib/libkeel_rt.a",
                                      compiler_dir / "libkeel_rt.a") if path.is_file()), None)
-    require(archive is not None, f"libkeel_rt.a is missing beside {keelc}")
-    inputs = {"keelc": keelc, "libkeel_rt": archive}
+    require(archive is not None, f"libkeel_rt.a is missing beside {kova}")
+    inputs = {"kova": kova, "libkeel_rt": archive}
     directories = (compiler_dir, compiler_dir.parent / "lib", *build_directories())
     for directory in directories:
         libraries = {name: directory / f"{name}.a" for name in ("libkeel_view_backend", "libkeel_common")}
@@ -334,7 +332,7 @@ def run_ssr(tools, inputs, work, env, rounds, warmup, smoke):
 def run_browser(tools, work, env, table, rounds, warmup, smoke):
     browser = SUITE / "browser"
     wasm = work / "handler.wasm"
-    command([tools["keelc"], "build", browser / "handler.keel", "--release", "--target=wasm32-unknown-unknown",
+    command([tools["kova"], "build", browser / "handler.keel", "--release", "--target=wasm32-unknown-unknown",
              "--wasm-chunks=single", "-Oz", "-o", wasm], cwd=work, env=env, timeout=120)
     rows = 200 if smoke else SSR_ROWS
     stdout, _ = command([tools["node"], browser / "cdp_bench.mjs", tools["chrome"], work / "chrome-profile",
@@ -505,16 +503,16 @@ def run(args):
     from fast_refresh.fr_bench import run_refresh
 
     rounds, warmup = (1 if args.smoke else args.rounds), 1
-    keelc = find_keelc(args.keelc)
-    tools = find_tools(keelc)
-    inputs = prebuilt_inputs(keelc)
+    kova = find_kova(args.kova)
+    tools = find_tools(kova)
+    inputs = prebuilt_inputs(kova)
     with tempfile.TemporaryDirectory(prefix="b9-ui-ssr-web-") as temporary:
         work = Path(temporary)
         env = benchmark_env(work)
         meta = provenance(tools, inputs, work, env, rounds, warmup, args.smoke)
         ssr, keyed_table = run_ssr(tools, inputs, work, env, rounds, warmup, args.smoke)
         browser = run_browser(tools, work, env, keyed_table, rounds, warmup, args.smoke)
-        refresh = summarize_refresh(run_refresh(keelc, tools["node"], work, env, rounds, warmup, args.smoke))
+        refresh = summarize_refresh(run_refresh(kova, tools["node"], work, env, rounds, warmup, args.smoke))
         require(value("git", "rev-parse", "HEAD") == meta["git_head_sha"], "Git HEAD changed during measurement")
         require(source_sha() == meta["suite_sources_sha256"], "benchmark sources changed during measurement")
         for name, path in inputs.items():

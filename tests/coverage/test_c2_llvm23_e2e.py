@@ -18,14 +18,14 @@ import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-KEELC_BIN = Path(os.environ.get("KEELC_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
+KOVA_BIN = Path(os.environ.get("KOVA_BIN", REPO_ROOT / "build/macos-arm64-release/kova")).resolve()
 LLVM23_BIN = Path(os.environ.get("LLVM23_BIN", Path(shutil.which("clang-23") or "clang-23").parent))
 TARGET_TRIPLE = subprocess.check_output([str(LLVM23_BIN / "clang-23"), "-dumpmachine"], text=True).strip()
 EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 
 class TestC2Llvm23InstrProfE2E(unittest.TestCase):
-    def test_keelc_sanitize_mem_unit_suite(self) -> None:
+    def test_kova_sanitize_mem_unit_suite(self) -> None:
         EXEC_TMP_ROOT.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "coverage"
@@ -37,7 +37,7 @@ class TestC2Llvm23InstrProfE2E(unittest.TestCase):
             env = os.environ.copy()
             env["TMPDIR"] = str(EXEC_TMP_ROOT)
             res = subprocess.run(
-                [str(KEELC_BIN), "test", "--sanitize=mem", str(pkg / "test_c2_llvm23_instrprof.keel")],
+                [str(KOVA_BIN), "test", "--sanitize=mem", str(pkg / "test_c2_llvm23_instrprof.keel")],
                 cwd=pkg,
                 env=env,
                 capture_output=True,
@@ -131,7 +131,7 @@ pub fn main() -> i32 {{
             env["TMPDIR"] = str(EXEC_TMP_ROOT)
             gen_bin = tmp_path / "cov_ir_gen"
             b_res = subprocess.run(
-                [str(KEELC_BIN), "build", str(gen_dir / "main.keel"), "-o", str(gen_bin)],
+                [str(KOVA_BIN), "build", str(gen_dir / "main.keel"), "-o", str(gen_bin)],
                 cwd=gen_dir,
                 env=env,
                 capture_output=True,

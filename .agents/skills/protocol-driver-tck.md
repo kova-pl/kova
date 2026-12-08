@@ -14,14 +14,14 @@ Changing transport, HTTP/TLS, or SQL state and verifying the driver contract.
 From the repo root, set `b` to the worker's configured build directory.
 
 ```sh
-cmake --build "$b" --target keelc_rt_net_tls_tests keelc_rt_http_tls_tests keelc_rt_sql_tests
+cmake --build "$b" --target kova_rt_net_tls_tests kova_rt_http_tls_tests kova_rt_sql_tests
 (
   tmp=$(mktemp -d /tmp/keel-protocol.XXXXXX) || exit
   trap 'cmake -E rm -r "$tmp"' EXIT
   TMPDIR="$tmp" ctest --test-dir "$b" --output-on-failure --no-tests=error \
-    -R '^keelc_rt_(net_tls|http_tls|sql)_tests$'
+    -R '^kova_rt_(net_tls|http_tls|sql)_tests$'
 )
-cmake --build "$b" --target keelc
+cmake --build "$b" --target kova
 bash scripts/verify_stage1_parity.sh "$b" --gate=stdlib-batteries
 ```
 

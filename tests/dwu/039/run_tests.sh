@@ -20,20 +20,20 @@ resolve_compiler() {
     return 1
 }
 
-if [[ -n "${KEELC:-}" ]]; then
-    if ! KEELC="$(resolve_compiler "$KEELC")"; then
-        printf 'error: KEELC does not name an executable: %s\n' "$KEELC" >&2
+if [[ -n "${KOVA:-}" ]]; then
+    if ! KOVA="$(resolve_compiler "$KOVA")"; then
+        printf 'error: KOVA does not name an executable: %s\n' "$KOVA" >&2
         exit 1
     fi
-elif KEELC="$(resolve_compiler "$ROOT/build/kova")"; then
+elif KOVA="$(resolve_compiler "$ROOT/build/kova")"; then
     :
-elif KEELC="$(resolve_compiler kova)"; then
+elif KOVA="$(resolve_compiler kova)"; then
     :
 else
-    printf 'error: kova not found; set KEELC, build ./build/kova, or add kova to PATH\n' >&2
+    printf 'error: kova not found; set KOVA, build ./build/kova, or add kova to PATH\n' >&2
     exit 1
 fi
 
-export KEELC
+export KOVA
 export PYTHONDONTWRITEBYTECODE=1
 exec python3 -B "$SCRIPT_DIR/run_tests.py" "$@"

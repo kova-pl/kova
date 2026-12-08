@@ -120,7 +120,7 @@ class InstallerCases:
     def assert_installed(self):
         self.assertTrue((self.prefix / self.compiler).is_file())
         self.assertTrue((self.prefix / self.companion).is_file())
-        self.assertFalse(list((self.prefix / "bin").glob("keelc*")))
+        self.assertFalse((self.prefix / "bin" / "kova-stage1").exists())
         self.assertFalse(list((self.prefix / "bin").glob("keel-obsd*")))
         self.assertEqual((self.prefix / "lib/libkeel_rt.a").read_bytes(), b"new runtime")
         self.assertTrue((self.prefix / "include/keel/runtime.h").is_file())
@@ -162,14 +162,13 @@ class InstallerCases:
         self.invoke()
         self.assert_installed()
 
-    def test_archive_with_legacy_keelc_or_keel_obsd_is_rejected(self):
+    def test_archive_with_legacy_keel_obsd_is_rejected(self):
         suffix = ".exe" if self.target == "windows-x86_64" else ""
-        for legacy_bin in (f"bin/keelc{suffix}", f"bin/keel-obsd{suffix}"):
-            with self.subTest(legacy_bin=legacy_bin):
-                write_release(self.assets, STABLE, self.target, extra_files={legacy_bin: b"legacy"})
-                original = self.seed_install()
-                self.invoke(error="legacy compatibility binary")
-                self.assert_preserved(original)
+        legacy_bin = f"bin/keel-obsd{suffix}"
+        write_release(self.assets, STABLE, self.target, extra_files={legacy_bin: b"legacy"})
+        original = self.seed_install()
+        self.invoke(error="legacy compatibility binary")
+        self.assert_preserved(original)
 
     def test_explicit_preview_tag_overrides_environment(self):
         write_release(self.assets, PREVIEW, self.target)

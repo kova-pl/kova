@@ -19,6 +19,6 @@ Run the suite with a temporary build directory:
 ./tests/dwu/005/run_tests.sh
 ```
 
-The runner honors `KEELC`, forwards extra flags such as `--sanitize=mem` to
+The runner honors `KOVA`, forwards extra flags such as `--sanitize=mem` to
 `kova test`, defaults to `build/kova` (falling back to `kova` on `PATH`),
 and removes its temporary directory on exit.

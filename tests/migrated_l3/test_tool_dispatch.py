@@ -3,8 +3,8 @@
 
 Run as: python3 test_tool_dispatch.py /path/to/kova [--stage0-compiler PATH]
 
-Each original routing assertion is exercised through the public keelc CLI. A
-test-local mock records argv[0], the exact forwarded argument vector, KEELC_BIN
+Each original routing assertion is exercised through the public kova CLI. A
+test-local mock records argv[0], the exact forwarded argument vector, KOVA_BIN
 and its exit status, so a successful status alone never stands in for the
 destination or for argument boundaries.
 
@@ -22,11 +22,11 @@ Assertion map (original check -> migrated observable):
 3. `external_tool_executable_name("demo") == "keel-demo"` -> a `demo` dispatch
    launches the mock installed only under that derived filename.
 4. `test_tool_path_discovery`: status 37; argv0 is the KEEL_TOOL_PATH mock;
-   argv is `--flag`, `two words`, `--help`; KEELC_BIN is the compiler.
+   argv is `--flag`, `two words`, `--help`; KOVA_BIN is the compiler.
 5. `test_tool_path_lists`: status 0; argv0 is the tool mock; argv contains the
    exact `list-<index>` argument; both ':' and ';' tool-path separators work.
 6. `test_sibling_discovery`: status 23; argv0 is the sibling mock; argv is
-   `from-sibling`; KEELC_BIN is the copied compiler, proving sibling precedence
+   `from-sibling`; KOVA_BIN is the copied compiler, proving sibling precedence
    over both KEEL_TOOL_PATH and PATH.
 7. `test_path_discovery`: status 11; argv0 is the PATH mock; argv is
    `from-path`.
@@ -94,7 +94,7 @@ if not record:
 payload = {
     "argv0": os.environ.get("KEEL_MOCK_ARGV0", sys.argv[0]),
     "args": sys.argv[1:],
-    "keelc_bin": os.environ.get("KEELC_BIN", "<unset>"),
+    "kova_bin": os.environ.get("KOVA_BIN", "<unset>"),
 }
 try:
     with open(record, "w", encoding="utf-8") as output:
@@ -127,7 +127,7 @@ POSIX_ONLY = unittest.skipUnless(
 def resolve_compiler():
     if COMPILER is not None:
         return Path(COMPILER).expanduser().resolve()
-    for name in ("KEELC", "KEELC_BIN"):
+    for name in ("KOVA", "KOVA_BIN"):
         value = os.environ.get(name)
         if value:
             return Path(value).expanduser().resolve()
@@ -150,8 +150,8 @@ class ToolDispatchTests(unittest.TestCase):
         compiler = resolve_compiler()
         if compiler is None:
             raise RuntimeError(
-                "tool dispatch tests require the public keelc path; pass it as the "
-                "first argument, set KEELC, or configure build/macos-arm64-release"
+                "tool dispatch tests require the public kova path; pass it as the "
+                "first argument, set KOVA, or configure build/macos-arm64-release"
             )
         if not compiler.is_file():
             raise RuntimeError(f"compiler does not exist: {compiler}")
@@ -175,7 +175,7 @@ class ToolDispatchTests(unittest.TestCase):
         self.base_env = dict(os.environ)
         for name in (
             "KEEL_TOOL_PATH",
-            "KEELC_BIN",
+            "KOVA_BIN",
             "KEEL_TOOL_DISPATCH_ACTIVE",
             "KEEL_TOOL_DISPATCH_RECORD",
             "KEEL_TOOL_DISPATCH_EXIT",
@@ -253,10 +253,10 @@ class ToolDispatchTests(unittest.TestCase):
             self.fail(f"invalid mock record {path}: {error}\n{message}")
         if not isinstance(record, dict):
             self.fail(f"mock record is not an object: {record!r}\n{message}")
-        self.assertEqual(set(record), {"argv0", "args", "keelc_bin"}, message)
+        self.assertEqual(set(record), {"argv0", "args", "kova_bin"}, message)
         self.assertIsInstance(record["argv0"], str, message)
         self.assertIsInstance(record["args"], list, message)
-        self.assertIsInstance(record["keelc_bin"], str, message)
+        self.assertIsInstance(record["kova_bin"], str, message)
         for argument in record["args"]:
             self.assertIsInstance(argument, str, message)
         return record
@@ -269,15 +269,15 @@ class ToolDispatchTests(unittest.TestCase):
         )
 
     def assert_routed(self, result, record_path, executable, arguments, status,
-                      expected_keelc=None):
+                      expected_kova=None):
         message = f"dispatch {result.args}"
         self.assertEqual(result.returncode, status, self.transcript(result))
         record = self.read_record(record_path, result)
         self.assert_same_path(record["argv0"], executable, f"{message}: destination")
         self.assertEqual(record["args"], list(arguments), f"{message}: forwarded argv")
         self.assert_same_path(
-            record["keelc_bin"], expected_keelc or self.compiler,
-            f"{message}: KEELC_BIN",
+            record["kova_bin"], expected_kova or self.compiler,
+            f"{message}: KOVA_BIN",
         )
 
     def assert_failure(self, result, status, fragments, record_path=None):
@@ -381,7 +381,7 @@ class ToolDispatchTests(unittest.TestCase):
         result = self.run_cli(["demo", "from-sibling"], env=env, compiler=compiler_copy)
         self.assert_routed(
             result, record_path, sibling_mock, ["from-sibling"], 23,
-            expected_keelc=compiler_copy,
+            expected_kova=compiler_copy,
         )
 
     @POSIX_ONLY
@@ -503,7 +503,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "compiler", type=Path, nargs="?",
-        help="self-hosted keelc from the build tree",
+        help="self-hosted kova from the build tree",
     )
     parser.add_argument(
         "--stage0-compiler", type=Path,

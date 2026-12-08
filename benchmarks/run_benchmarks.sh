@@ -8,7 +8,7 @@ fi
 
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 compiler_dir=$(cd -- "${1:-$root/build/macos-arm64-release}" && pwd -P)
-compiler="$compiler_dir/keelc"
+compiler="$compiler_dir/kova"
 if [[ ! -x "$compiler" ]]; then
     printf 'Keel compiler missing or not executable: %s\n' "$compiler" >&2
     exit 1
