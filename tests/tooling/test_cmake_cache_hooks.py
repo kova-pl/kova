@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
 import shutil
 import subprocess
 import sys
@@ -109,6 +110,30 @@ class CMakeCacheHooksTests(unittest.TestCase):
                     self.assertEqual(presets[regular["inherits"]]["execution"], expected)
         for option in ("--list-presets=all", "--list-presets=test"):
             self.assertEqual(self.command("cmake", option).stderr, "")
+
+    def test_windows_runtime_and_seed_link_system_libraries(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        runtime = re.search(
+            r"if\(WIN32\)\n    set\(_keel_rt_system_libraries ([^)]*)\)", cmake
+        )
+        self.assertIsNotNone(runtime)
+        for library in ("ws2_32", "bcrypt", "synchronization"):
+            self.assertIn(library, runtime.group(1).split())
+
+        seed = re.search(
+            r'set\(_keel_seed_link_before ""\).*?'
+            r"    elseif\(WIN32\)(.*?)\n    else\(\)",
+            cmake,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(seed)
+        seed_libraries = re.search(
+            r"list\(APPEND _keel_seed_link_after(.*?)\)", seed.group(1), re.DOTALL
+        )
+        self.assertIsNotNone(seed_libraries)
+        entries = seed_libraries.group(1).split()
+        for library in ("ws2_32.lib", "bcrypt.lib", "synchronization.lib"):
+            self.assertIn(library, entries)
 
     def test_runtime_cache_rejects_missing_directory_and_archive(self):
         cache = self.work / "runtime"

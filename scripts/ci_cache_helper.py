@@ -35,7 +35,12 @@ STAGE1_OBJECTS = {
 }
 RUNTIME_CORE_FILES = ("libkova_rt_core.a", "kova_rt_core.inputs")
 EXACT_ARTIFACTS = {**STAGE1_OBJECTS, "runtime-core": RUNTIME_CORE_FILES}
-LAYERS = ("compiler", "runtime", "bridge", *EXACT_ARTIFACTS)
+SHARED_BRIDGE_FILES = {
+    "linux": ("libkeel_llvm_bridge.so",),
+    "macos": ("libkeel_llvm_bridge.dylib",),
+    "windows": ("keel_llvm_bridge.dll", "keel_llvm_bridge.lib"),
+}
+LAYERS = ("compiler", "runtime", "bridge", "bridge-shared", *EXACT_ARTIFACTS)
 HARNESS_INPUTS = (
     "tests/stage_stage1_test_harness.py",
     "tests/stage1_conformance/stage1_test_harness.keel",
@@ -425,7 +430,7 @@ def native_linkage(
     if linkage is None:
         static = environment.get("KOVA_STATIC_TOOLCHAIN", "").strip().lower()
         linkage = "static" if static in {"1", "on", "true", "yes"} else "default"
-    if linkage not in {"static", "default"}:
+    if linkage not in {"static", "default", "shared-bridge"}:
         raise CacheError(f"unsupported --linkage value: {linkage}")
     return linkage
 
@@ -480,6 +485,11 @@ def compute_native_keys(
         ),
         "build_config": native_config_digest(root),
     }
+    if mode == "shared-bridge":
+        compatibility["msvc_runtime"] = selected_environment.get("CMAKE_MSVC_RUNTIME_LIBRARY", "")
+        compatibility["build_flags"] = {
+            name: selected_environment.get(name, "") for name in ("CFLAGS", "CXXFLAGS", "LDFLAGS")
+        }
     compatible_digest = digest_document(
         compatibility, f"{NATIVE_KEY_SCHEMA}/compat"
     )
@@ -503,6 +513,16 @@ def compute_native_keys(
         "bridge_action_key": f'{result["bridge_action_key"]}-{native_inputs}',
         "runtime_action_key": f'{result["runtime_action_key"]}-{native_inputs}',
     })
+    if mode == "shared-bridge":
+        lockfile = regular_file(root / "toolchain-sdk.lock.json", "toolchain SDK lockfile")
+        digest = digest_document({
+            "bridge": result["native_bridge_key"],
+            "compatibility": compatible_digest,
+            "sdk_lock": sha256_file(lockfile),
+        }, "kova-bridge-shared-v1")
+        result["bridge_shared_action_key"] = (
+            f"kova-bridge-shared-v1-{os_name}-{arch}-{build_type}-{digest}"
+        )
     return result
 
 
@@ -517,11 +537,12 @@ def native_keys(
 
 
 def native_keys_explain(result: dict) -> str:
+    bridge_key = result.get("bridge_shared_action_key", result["bridge_action_key"])
     return (
         f"mode={result['mode']} "
         f"object_restore_prefix={result['object_restore_prefix']} "
         f"object_action_key={result['object_action_key']} "
-        f"bridge={result['bridge_action_key']} "
+        f"bridge={bridge_key} "
         f"runtime={result['runtime_action_key']} "
         f"native_compat_digest={result['native_compat_digest']} "
         f"native_source_digest={result['native_source_digest']} "
@@ -815,6 +836,12 @@ def layer_artifacts(layer: str, build_dir: Path, os_name: str) -> list[tuple[str
             (BACKEND_FILE, exact_artifact(build_dir, BACKEND_FILE, BACKEND_FILE, required=True)),
         ]
 
+    if layer == "bridge-shared":
+        return [
+            (name, exact_artifact(build_dir, name, "shared bridge artifact", required=True))
+            for name in SHARED_BRIDGE_FILES[os_name]
+        ]
+
     if layer == "runtime":
         located = []
         native_names = set()
@@ -1086,6 +1113,10 @@ def expected_files(layer: str, files: dict[str, dict]) -> None:
         if library not in files:
             raise CacheError("cache manifest is missing the bridge library")
         expected = {BACKEND_FILE, library}
+    elif layer == "bridge-shared":
+        if not any(set(files) == set(names) for names in SHARED_BRIDGE_FILES.values()):
+            raise CacheError("cache manifest does not contain a complete shared bridge bundle")
+        return
     elif layer == "runtime":
         windows = any(name.endswith(".lib") for name in files)
         expected = {
@@ -1213,6 +1244,14 @@ def restore_layer(
             relative for relative in manifest["files"] if Path(relative).name != BACKEND_FILE
         )
         return {"bridge_lib": str(destination_root / library)}
+    if layer == "bridge-shared":
+        library, *implibs = next(
+            names for names in SHARED_BRIDGE_FILES.values() if names[0] in manifest["files"]
+        )
+        result = {"bridge_lib": (destination_root / library).as_posix()}
+        if implibs:
+            result["bridge_implib"] = (destination_root / implibs[0]).as_posix()
+        return result
     if layer == "runtime":
         return {"runtime_dir": str(destination_root)}
     compiler_name = (
@@ -1478,7 +1517,7 @@ def build_parser() -> argparse.ArgumentParser:
     native.add_argument("--os", dest="os_name", choices=OS_VALUES, required=True)
     native.add_argument("--arch", choices=ARCH_VALUES, required=True)
     native.add_argument("--build-type", default="Release")
-    native.add_argument("--linkage", choices=("static", "default"))
+    native.add_argument("--linkage", choices=("static", "default", "shared-bridge"))
     native.add_argument("--llvm-root", type=Path)
     native.add_argument("--system-llvm-version")
     native.add_argument("--github-output", action="store_true")

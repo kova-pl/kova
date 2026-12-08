@@ -121,7 +121,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertIn(f"ci_cache_helper.py stage --layer {layer}", stage["run"])
                 self.assertEqual(stage["env"]["CACHE_KEY"], key)
                 condition = f"steps.restore-{layer}.outputs.hit != 'true'"
-                if is_ci:
+                if is_ci and layer != "bridge-shared":
                     self.assertTrue(stage["if"].startswith(condition + " && "))
                     self.assertIn("steps.prebuilt.outcome == 'success'", stage["if"])
                 else:
@@ -250,7 +250,7 @@ class WorkflowCacheTests(unittest.TestCase):
                             if entry["target"] == "linux-x86_64")
         ci_linux = next(step for step in jobs["linux-x64-build"]["steps"]
                         if step.get("id") == "llvm-cache")
-        self.assertEqual(nightly_linux["with"]["key"].replace("${{ matrix.job }}", linux_matrix["job"]),
+        self.assertEqual(nightly_linux["with"]["key"].replace("${{ env.SDK_CACHE_PLATFORM }}", linux_matrix["job"]),
                          ci_linux["with"]["key"])
 
     def test_native_object_caches_roll_across_revisions(self):
@@ -320,7 +320,6 @@ class WorkflowCacheTests(unittest.TestCase):
                 steps = job["steps"]
                 self.assert_cache_layers(steps, ("stage1-objects", "stage1-harness", "runtime-core"))
                 build = next(step for step in steps if step.get("name") == "Configure and build")
-                self.assertNotIn("-DKEEL_PREBUILT_LLVM_BRIDGE=", build["run"])
                 self.assertNotIn("-DKEEL_PREBUILT_RUNTIME_DIR=", build["run"])
                 self.assertIn("-DKEEL_CACHE_STAGE1_OBJECTS=ON", build["run"])
                 self.assertIn("-DKEEL_PREBUILT_STAGE1_OBJECTS=", build["run"])
@@ -329,10 +328,12 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(build["env"]["KEEL_CACHE_DIR"], "")
                 self.assertEqual(build["env"]["KOVA_CACHE_STATS"], "1")
                 if os_name != "windows":
-                    self.assertIn("-DKOVA_STATIC_TOOLCHAIN=ON", build["run"])
                     self.assertIn('-DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm"', build["run"])
                     self.assertIn('-DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"', build["run"])
                 if os_name == "linux":
+                    self.assertNotIn("-DKEEL_PREBUILT_LLVM_BRIDGE=", build["run"])
+                    self.assertNotIn("-DKEEL_SHARED_LLVM_BRIDGE=ON", build["run"])
+                    self.assertIn("-DKOVA_STATIC_TOOLCHAIN=ON", build["run"])
                     self.assertIn('-DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT"', build["run"])
                     self.assertIn("-DKEEL_NATIVE_SANITIZER_TESTS=ON", build["run"])
                     self.assertIn("-DKEEL_LINUX_CI_TEST_SHARDS=ON", build["run"])
@@ -354,7 +355,8 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertFalse(any("verify_stage1_parity.sh" in step.get("run", "")
                                          for step in extras["steps"]))
                 if os_name == "macos":
-                    self.assertIn("-DCMAKE_OSX_DEPLOYMENT_TARGET=13.0", build["run"])
+                    self.assertEqual(job["env"]["CMAKE_OSX_DEPLOYMENT_TARGET"], "13.0")
+                    self.assertIn("-DCMAKE_OSX_DEPLOYMENT_TARGET=$CMAKE_OSX_DEPLOYMENT_TARGET", build["run"])
                     discovery = next(step for step in steps if
                                      step.get("name") == "Run discovered pure-Kova test suites")
                     self.assertEqual(
@@ -362,6 +364,27 @@ class WorkflowCacheTests(unittest.TestCase):
                         'python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" '
                         "--force-parallel --parallel 3 --timeout 300",
                     )
+
+    def test_ci_saves_shared_bridge_only_after_its_abi_test(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        key = "${{ steps.cache-keys.outputs.bridge_shared_action_key }}"
+        for platform in ("macos-arm64", "windows-x64"):
+            with self.subTest(platform=platform):
+                job = jobs[f"{platform}-build"]
+                self.assertEqual(job["env"]["CACHE_LINKAGE"], "shared-bridge")
+                steps = job["steps"]
+                self.assert_cache_layers(steps, ("bridge-shared",))
+                by_id = {step["id"]: step for step in steps if "id" in step}
+                build = next(step for step in steps if step.get("name") == "Configure and build")
+                abi = next(step for step in steps if step.get("name") == "Test shared LLVM bridge ABI")
+                self.assertIn("-DKOVA_STATIC_TOOLCHAIN=OFF -DKEEL_SHARED_LLVM_BRIDGE=ON", build["run"])
+                self.assertIn("-DKEEL_PREBUILT_LLVM_BRIDGE=", build["run"])
+                self.assertIn("--no-tests=error -R '^keelc_llvm_bridge_abi_tests$'", abi["run"])
+                self.assertEqual(by_id["cache-shared-bridge"]["with"]["key"], key)
+                self.assertEqual(steps.index(abi), steps.index(build) + 1)
+                self.assertEqual(steps.index(by_id["stage-shared-bridge"]), steps.index(abi) + 1)
+                if platform == "windows-x64":
+                    self.assertIn("-DKEEL_PREBUILT_LLVM_BRIDGE_IMPLIB=$env:BRIDGE_IMPLIB", build["run"])
 
     def test_cold_seed_gates_ci_and_remains_scheduled_nightly(self):
         name = "linux-x64-cold-seed"
@@ -391,6 +414,7 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertRegex(cold["run"], r"-DKOVA_PREBUILT_COMPILER=\s")
         self.assertRegex(cold["run"], r"-DKEEL_PREBUILT_STAGE1_COMPILER=\s")
         self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", cold["run"])
+        self.assertIn("-DKOVA_STATIC_TOOLCHAIN=ON -DKEEL_SHARED_LLVM_BRIDGE=OFF", cold["run"])
         self.assertIn("verify_bootstrap.sh", cold["run"])
         self.assertEqual(cold["env"], {
             "KEEL_NO_CACHE": "1",

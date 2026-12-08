@@ -8,6 +8,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from compiler_sidecar import stage_shared_bridge
+
 
 def dependency_path(path):
     if sys.platform == "darwin":
@@ -26,6 +28,7 @@ def check_archive_precedence(root, compiler, std, fixture, archives):
         directory.mkdir()
 
     relocated = Path(shutil.copy2(compiler, bin_dir))
+    stage_shared_bridge(compiler, relocated)
     shutil.copytree(std, root / "std")
     source = Path(shutil.copy2(fixture, root))
     names = ("libkeel_rt.a", "libkeel_crypto_rt.a", "libkeel_rt_compact.a")

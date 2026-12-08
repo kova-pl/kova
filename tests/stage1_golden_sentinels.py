@@ -146,6 +146,8 @@ pub fn read_probe(probe: ExtensionProbe) -> i64 { return probe.value }
 
 
 def stage_bundled_compiler(compiler, destination):
+    from migrated_l3.compiler_sidecar import stage_shared_bridge
+
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as staging:
         staged = Path(staging) / destination.name
@@ -154,6 +156,7 @@ def stage_bundled_compiler(compiler, destination):
             output.flush()
             os.fsync(output.fileno())
         shutil.copymode(compiler, staged)
+        stage_shared_bridge(compiler, destination)
         os.replace(staged, destination)
 
 

@@ -73,6 +73,7 @@ def write_bootstrap_probe(probe: Path, compiler: Path) -> None:
     probe.write_text(
         f"""from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
 
@@ -86,7 +87,7 @@ if result.returncode:
     sys.exit(result.returncode)
 
 output = Path(sys.argv[4])
-output.write_bytes(b"bootstrap dependency probe\\n")
+shutil.copyfile({str(compiler)!r}, output)
 output.chmod(0o755)
 with Path(__file__).with_suffix(".log").open("ab") as log:
     log.write(b"invoked\\n")
@@ -154,10 +155,14 @@ def main() -> None:
         clone = workspace / "source"
         timed("copy", lambda: copy_source_tree(source, clone, fast=fast))
         if fast and (compiler.parent.parent / "std").is_dir():
+            from migrated_l3.compiler_sidecar import stage_shared_bridge
+
             # An installed stdlib takes precedence over the input's source tree.
             bin_dir = workspace / "bin"
             bin_dir.mkdir()
-            compiler = Path(shutil.copy2(compiler, bin_dir))
+            relocated = Path(shutil.copy2(compiler, bin_dir))
+            stage_shared_bridge(compiler, relocated)
+            compiler = relocated
         build = workspace / "build"
         configure = [args.cmake, "-S", str(clone), "-B", str(build), "-G", args.generator]
         cache_values = {
@@ -207,6 +212,10 @@ def main() -> None:
                     raise AssertionError(f"{message}: expected {runs} probe invocations, got {actual_runs}\n{output}")
 
         check_build("cold build should invoke Stage-1 bootstrap", invoked=True, runs=1)
+        if fast:
+            version = run([str(stage1_output), "--version"])
+            if not version.strip():
+                raise AssertionError("built compiler did not report a version")
 
         vec = clone / "std/collections/vec.keel"
         append_marker(vec, "bootstrap dependency regression marker", output=stage1_output)

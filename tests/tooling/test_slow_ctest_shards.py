@@ -34,10 +34,12 @@ def discover_tests(path: Path) -> list[unittest.TestCase]:
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
+    sys.path.insert(0, str(path.parent))
     try:
         spec.loader.exec_module(module)
         return flatten(unittest.defaultTestLoader.loadTestsFromModule(module))
     finally:
+        sys.path.pop(0)
         if previous is None:
             sys.modules.pop(module_name, None)
         else:

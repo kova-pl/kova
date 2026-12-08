@@ -399,6 +399,37 @@ class NativeKeysTests(RepositoryFixture):
         environment.update(changes)
         return environment
 
+    def test_shared_bridge_key_tracks_bridge_and_link_configuration(self):
+        sdk = self.make_sdk()
+        args = ("--llvm-root", str(sdk), "--linkage", "shared-bridge")
+        environment = self.environment(CMAKE_OSX_DEPLOYMENT_TARGET="13.0")
+
+        def key():
+            return self.native_keys(*args, environment=environment)["bridge_shared_action_key"]
+
+        baseline = key()
+        self.assertRegex(baseline, "^kova-bridge-shared-v1-macos-aarch64-Release-[0-9a-f]{64}$")
+        self.write("runtime/native/runtime.c", "int runtime = 2;\n")
+        self.assertEqual(key(), baseline)
+        for path in (
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
+            "compiler/backend/llvm/bridge/llvm_bridge.h",
+            "cmake/KeelSharedLlvmBridge.cmake",
+            "cmake/keel_llvm_bridge.def",
+            "cmake/keel_llvm_bridge.exports",
+            "cmake/keel_llvm_bridge.map",
+        ):
+            with self.subTest(path=path):
+                self.write(path, "new bridge input\n")
+                changed = key()
+                self.assertNotEqual(changed, baseline)
+                baseline = changed
+        environment["CMAKE_OSX_DEPLOYMENT_TARGET"] = "14.0"
+        self.assertNotEqual(key(), baseline)
+        baseline = key()
+        environment["CMAKE_MSVC_RUNTIME_LIBRARY"] = "MultiThreaded"
+        self.assertNotEqual(key(), baseline)
+
     def test_keel_edits_leave_both_object_keys_identical(self):
         sdk = self.make_sdk()
         arguments = ("--llvm-root", str(sdk), "--linkage", "static")
@@ -727,6 +758,24 @@ class ArtifactFixture(RepositoryFixture):
 
 
 class RoundTripTests(ArtifactFixture):
+    def test_shared_bridge_bundles_round_trip(self):
+        platforms = (
+            ("macos", "libkeel_llvm_bridge.dylib", None),
+            ("linux", "libkeel_llvm_bridge.so", None),
+            ("windows", "keel_llvm_bridge.dll", "keel_llvm_bridge.lib"),
+        )
+        for os_name, library, implib in platforms:
+            with self.subTest(os_name=os_name):
+                self.artifact(library, b"shared bridge")
+                expected = {"bridge_lib": (self.destination / library).as_posix()}
+                if implib:
+                    self.artifact(implib, b"import library")
+                    expected["bridge_implib"] = (self.destination / implib).as_posix()
+                self.assertEqual(self.stage_restore("bridge-shared", os_name), expected)
+                self.assertEqual((self.destination / library).read_bytes(), b"shared bridge")
+                if implib:
+                    self.assertEqual((self.destination / implib).read_bytes(), b"import library")
+
     def test_runtime_core_archive_and_inputs_round_trip(self):
         # CMake uses the .a name on Windows as well as on POSIX.
         archive, inputs = helper.RUNTIME_CORE_FILES
@@ -868,6 +917,18 @@ class RoundTripTests(ArtifactFixture):
 
 
 class VerificationTests(ArtifactFixture):
+    def test_incomplete_windows_shared_bridge_bundle_is_rejected(self):
+        self.artifact("keel_llvm_bridge.dll", b"shared bridge")
+        with self.assertRaisesRegex(helper.CacheError, "keel_llvm_bridge.lib"):
+            helper.stage_layer("bridge-shared", self.build, self.cache, self.key, "windows")
+        self.artifact("keel_llvm_bridge.lib", b"import library")
+        manifest = helper.stage_layer("bridge-shared", self.build, self.cache, self.key, "windows")
+        manifest["files"].pop()
+        helper.atomic_json(self.cache / helper.MANIFEST_NAME, manifest)
+        with self.assertRaisesRegex(helper.CacheError, "complete shared bridge bundle"):
+            helper.restore_layer("bridge-shared", self.cache, self.destination, self.key, None)
+        self.assertFalse(self.destination.exists())
+
     def test_tampered_file_is_a_clean_miss(self):
         self.make_layer("bridge", "linux")
         helper.stage_layer("bridge", self.build, self.cache, self.key, "linux")
