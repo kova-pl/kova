@@ -71,6 +71,9 @@ elseif(KEEL_PREBUILT_LLVM_BRIDGE AND NOT _keel_prebuilt_shared_bridge AND NOT KE
 else()
     project(keelc VERSION 0.4.5 LANGUAGES C CXX)
 endif()
+if(_keel_compiler_only)
+    include(cmake/KeelSharedLlvmBridge.cmake)
+endif()
 
 keel_enable_compiler_cache()
 if(KEEL_CACHE_STAGE1_OBJECTS AND (KEEL_BOOTSTRAP_BACKEND_RSP OR KEEL_PREBUILT_STAGE1_COMPILER))
@@ -1152,7 +1155,29 @@ set(_keel_stage1_exe "${_keel_stage1_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_alias "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${_keel_public_alias}")
 set(_keel_public_copy_dep "${_keel_stage1_exe}")
-if(KEEL_SHARED_LLVM_BRIDGE AND NOT _keel_compiler_only)
+set(_keel_compiler_only_bridge_install "")
+if(_keel_compiler_only)
+    keel_find_prebuilt_shared_bridge_runtime(
+        _keel_compiler_only_bridge_source ${_keel_prebuilt_backend_inputs})
+    if(_keel_compiler_only_bridge_source)
+        get_filename_component(
+            _keel_compiler_only_bridge_name "${_keel_compiler_only_bridge_source}" NAME)
+        get_filename_component(_keel_public_dir "${_keel_public_exe}" DIRECTORY)
+        set(_keel_compiler_only_bridge_dirs
+            "${CMAKE_CURRENT_BINARY_DIR}" "${_keel_stage1_dir}" "${_keel_public_dir}")
+        list(REMOVE_DUPLICATES _keel_compiler_only_bridge_dirs)
+        set(_keel_compiler_only_bridge_files "")
+        foreach(directory IN LISTS _keel_compiler_only_bridge_dirs)
+            keel_stage_prebuilt_shared_bridge(
+                bridge_file "${_keel_compiler_only_bridge_source}" "${directory}")
+            list(APPEND _keel_compiler_only_bridge_files "${bridge_file}")
+        endforeach()
+        set(_keel_compiler_only_bridge_install
+            "${_keel_stage1_dir}/${_keel_compiler_only_bridge_name}")
+        add_custom_target(keel_stage_compiler_only_shared_bridge
+            DEPENDS ${_keel_compiler_only_bridge_files})
+    endif()
+elseif(KEEL_SHARED_LLVM_BRIDGE)
     keel_stage_shared_bridge(_keel_stage1_dll "${_keel_stage1_dir}")
 endif()
 if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
@@ -1481,13 +1506,18 @@ add_custom_target(kova ALL
     DEPENDS "${_keel_public_copy_dep}" ${_keel_stage1_dll} ${_keel_public_dll}
     VERBATIM
 )
+if(TARGET keel_stage_compiler_only_shared_bridge)
+    add_dependencies(kova keel_stage_compiler_only_shared_bridge)
+endif()
 if(KEEL_PREBUILT_STAGE1_COMPILER)
     add_custom_target(keel_stage1_backend DEPENDS "${_keel_backend_rsp}" ${_keel_prebuilt_backend_inputs})
     add_dependencies(keel_stage1_backend keel_rt keel_rt_compact keel_crypto_rt keel_rt_obs_stub keel_rt_wasm)
     add_dependencies(kova keel_stage1_backend)
 endif()
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
-if(KEEL_SHARED_LLVM_BRIDGE AND TARGET keel_llvm_bridge)
+if(_keel_compiler_only_bridge_install)
+    install(FILES "${_keel_compiler_only_bridge_install}" DESTINATION bin)
+elseif(KEEL_SHARED_LLVM_BRIDGE AND TARGET keel_llvm_bridge)
     install(FILES "$<TARGET_FILE:keel_llvm_bridge>" DESTINATION bin)
 endif()
 

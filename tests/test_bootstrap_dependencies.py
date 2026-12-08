@@ -73,6 +73,7 @@ def write_bootstrap_probe(probe: Path, compiler: Path) -> None:
     probe.write_text(
         f"""from pathlib import Path
 import os
+import shutil
 import subprocess
 import sys
 
@@ -86,7 +87,7 @@ if result.returncode:
     sys.exit(result.returncode)
 
 output = Path(sys.argv[4])
-output.write_bytes(b"bootstrap dependency probe\\n")
+shutil.copyfile({str(compiler)!r}, output)
 output.chmod(0o755)
 with Path(__file__).with_suffix(".log").open("ab") as log:
     log.write(b"invoked\\n")
@@ -211,6 +212,10 @@ def main() -> None:
                     raise AssertionError(f"{message}: expected {runs} probe invocations, got {actual_runs}\n{output}")
 
         check_build("cold build should invoke Stage-1 bootstrap", invoked=True, runs=1)
+        if fast:
+            version = run([str(stage1_output), "--version"])
+            if not version.strip():
+                raise AssertionError("built compiler did not report a version")
 
         vec = clone / "std/collections/vec.keel"
         append_marker(vec, "bootstrap dependency regression marker", output=stage1_output)
