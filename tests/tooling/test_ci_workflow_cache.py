@@ -642,6 +642,24 @@ class WorkflowCacheTests(unittest.TestCase):
             run,
         )
 
+    def test_nightly_setup_kova_skips_incompatible_linux_static_lock(self):
+        jobs = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]
+        gate = (
+            "runner.os != 'Linux' || "
+            "steps.stage0.outputs.linux_static_compatible == 'true'"
+        )
+        for name in ("linux", "macos-arm64", "windows-x64"):
+            with self.subTest(job=name):
+                steps = jobs[name]["steps"]
+                by_id = {step["id"]: step for step in steps if "id" in step}
+                setup = by_id["setup-kova"]
+                prebuilt = by_id["prebuilt"]
+                self.assertEqual(setup["if"], gate)
+                self.assertIn("scripts/prepare_ci_kova.py", prebuilt["run"])
+                self.assertEqual(prebuilt["if"], "steps.setup-kova.outcome == 'success'")
+                self.assertLess(steps.index(by_id["stage0"]), steps.index(setup))
+                self.assertLess(steps.index(setup), steps.index(prebuilt))
+
     def assert_nightly_bootstrap(self, job_name, preset, shell, shell_setup):
         jobs = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]
         build = next(step for step in jobs[job_name]["steps"] if step.get("name") == "Configure and build")
