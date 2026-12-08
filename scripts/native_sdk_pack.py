@@ -21,7 +21,7 @@ from typing import Iterable
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BRIDGE_SOURCE = Path("native/llvm_bridge")
+BRIDGE_SOURCE = Path("compiler/backend/llvm/bridge")
 BRIDGE_HEADER = "llvm_bridge.h"
 BACKEND_FILE = "keel_backend_libs.rsp"
 MANIFEST_FILE = "manifest.json"

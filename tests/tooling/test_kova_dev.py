@@ -90,8 +90,8 @@ class Fixture(unittest.TestCase):
         git(self.root, "config", "user.email", "tooling@example.invalid")
 
         self.write("compiler/compiler.keel", "package compiler\n")
-        self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 1;\n")
-        self.write("native/llvm_bridge/llvm_bridge.h", "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.h", "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
         self.write("src/runtime/runtime.c", "int runtime = 1;\n")
         self.write("include/keel/runtime/rt.h", "#define RT 1\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document()))
@@ -385,7 +385,7 @@ class StatusTests(Fixture):
         baseline = kova_dev.native_bridge_key(self.root, lock)
         self.write("compiler/compiler.keel", "package compiler\n// changed\n")
         self.assertEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
-        self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 2;\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 2;\n")
         self.assertNotEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
 
     def test_native_key_includes_public_bridge_header(self):

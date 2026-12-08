@@ -191,8 +191,8 @@ def cache_keys(root: Path) -> dict:
 
 
 def native_bridge_key(root: Path, lock: dict) -> str:
-    """Content hash over native/llvm_bridge plus the lock's native ABI."""
-    bridge = root / "native/llvm_bridge"
+    """Content hash over compiler/backend/llvm/bridge plus the lock's native ABI."""
+    bridge = root / "compiler/backend/llvm/bridge"
     if not bridge.is_dir():
         raise DevCacheError(f"missing native bridge directory: {bridge}")
     entries: list[list[str]] = []

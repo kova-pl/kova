@@ -8,7 +8,7 @@ Kova uses two independent native artifacts and a fixed Stage-0 anchor:
 
 1. **Stage 0** is always the compiler described by the checked-in `bootstrap.lock`.
 2. **Plan A** publishes the LLVM bridge as the prebuilt `kova-native-sdk`, so
-   `native/llvm_bridge/` can be consumed by Rust, Zig and Kova workflows without
+   `compiler/backend/llvm/bridge/` can be consumed by Rust, Zig and Kova workflows without
    rebuilding LLVM or its static dependencies.
 3. **Stage 1** is built from `stage1/` with the fixed Stage-0 compiler and the
    selected native SDK.
@@ -105,7 +105,7 @@ mode of every file in the configured slices:
 
 | Cache | Inputs | Rebuild consequence |
 | --- | --- | --- |
-| `compiler_cache_key` | `stage1/`, `native/llvm_bridge/`, `bootstrap.lock` | rebuild compiler stages when changed |
+| `compiler_cache_key` | `compiler/`, `compiler/backend/llvm/bridge/`, `bootstrap.lock` | rebuild compiler stages when changed |
 | `runtime_cache_key` | `src/runtime/`, `include/keel/runtime/` | rebuild `libkeel_rt` when changed |
 
 The working-tree overlay includes staged, unstaged, added, deleted, renamed,

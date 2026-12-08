@@ -16,9 +16,9 @@ SPEC = importlib.util.spec_from_file_location("check_cpp_loc_guard", SCRIPT)
 GUARD = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GUARD)
 
-HEADER = "native/llvm_bridge/llvm_bridge.h"
-SOURCE = "native/llvm_bridge/emit.cpp"
-PRIVATE_HEADER = "native/llvm_bridge/detail/emit.hpp"
+HEADER = "compiler/backend/llvm/bridge/llvm_bridge.h"
+SOURCE = "compiler/backend/llvm/bridge/emit.cpp"
+PRIVATE_HEADER = "compiler/backend/llvm/bridge/detail/emit.hpp"
 
 
 class GuardTests(unittest.TestCase):
@@ -99,7 +99,7 @@ class CacheKeyTests(GuardTests):
 
     def test_adding_moving_or_removing_bridge_input_changes_key(self):
         baseline = self.key()
-        extra = self.write("native/llvm_bridge/link.cc", b"")
+        extra = self.write("compiler/backend/llvm/bridge/link.cc", b"")
         with_extra = self.key()
         self.assertNotEqual(baseline, with_extra)
         moved = extra.rename(extra.with_suffix(".cpp"))

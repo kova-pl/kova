@@ -3,7 +3,7 @@
 
 Modes:
   --report       Print per-directory .cpp/.hpp counts and line totals.
-  --check-bridge Enforce the 2,500-line native/llvm_bridge budget and reject
+  --check-bridge Enforce the 2,500-line compiler/backend/llvm/bridge budget and reject
                  bridge references to retired source trees.
   --strict       Apply the final retirement rules across the selected root.
 
@@ -30,7 +30,7 @@ from check_cpp_loc_guard import is_cmake_build_tree
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BRIDGE_DIR = Path("native/llvm_bridge")
+BRIDGE_DIR = Path("compiler/backend/llvm/bridge")
 BRIDGE_LIMIT = 2500
 REPORT_SUFFIXES = frozenset({".cpp", ".hpp"})
 CPP_SUFFIXES = REPORT_SUFFIXES | frozenset({
@@ -53,9 +53,9 @@ RETIRED_SOURCE_TREES = (
     "src/driver", "src/obs",
 )
 
-# native/llvm_bridge is the one retained C++ directory. The roadmap's thin
+# compiler/backend/llvm/bridge is the one retained C++ directory. The roadmap's thin
 # LLVM/LLD shim is a single exact file; sibling files never inherit it.
-STRICT_CPP_DIRECTORY = "native/llvm_bridge"
+STRICT_CPP_DIRECTORY = "compiler/backend/llvm/bridge"
 STRICT_CPP_ALLOWLIST = (
     {
         "path": "src/shim/llvm_lld_shim.cpp",

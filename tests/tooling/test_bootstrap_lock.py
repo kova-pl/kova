@@ -37,8 +37,8 @@ class RepositoryFixture(unittest.TestCase):
         git(self.root, "config", "user.email", "tooling@example.invalid")
         self.write("compiler/noise.keel", "package noise\n")
         self.write("compiler/compiler.keel", "package compiler\n")
-        self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 1;\n")
-        self.write("native/llvm_bridge/llvm_bridge.h", "#define ABI 1\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.h", "#define ABI 1\n")
         self.write("src/runtime/runtime.c", "int runtime = 1;\n")
         self.write("include/keel/runtime/rt.h", "#define RT 1\n")
         self.write("docs/unrelated.md", "unrelated\n")
@@ -150,13 +150,13 @@ class TreeHashTests(RepositoryFixture):
 
     def test_symlink_worktree_change_is_reflected(self):
         baseline = lock.cache_keys(self.root)
-        target = self.root / "native/llvm_bridge/llvm_bridge.cpp"
+        target = self.root / "compiler/backend/llvm/bridge/llvm_bridge.cpp"
         target.unlink()
         target.symlink_to(self.root / "compiler/compiler.keel")
         changed = lock.cache_keys(self.root)
         self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
         self.assertIn(
-            "native/llvm_bridge/llvm_bridge.cpp",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             " ".join(changed["compiler_reasons"]),
         )
 

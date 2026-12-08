@@ -19,7 +19,7 @@ import stat
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BRIDGE_DIR = Path("native/llvm_bridge")
+BRIDGE_DIR = Path("compiler/backend/llvm/bridge")
 ABI_HEADER = BRIDGE_DIR / "llvm_bridge.h"
 ABI_DEFINE = re.compile(
     rb"[ \t]*#[ \t]*define[ \t]+KEEL_LLVM_BRIDGE_ABI_VERSION[ \t]+([0-9]+)[ \t]*(?://.*)?"

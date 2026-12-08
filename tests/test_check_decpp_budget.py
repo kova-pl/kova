@@ -22,8 +22,8 @@ class BudgetCase(unittest.TestCase):
         self._temporary = TemporaryDirectory()
         self.addCleanup(self._temporary.cleanup)
         self.root = Path(self._temporary.name)
-        self.write("native/llvm_bridge/llvm_bridge.h", "#pragma once\n")
-        self.write("native/llvm_bridge/llvm_bridge.cpp", '#include "llvm_bridge.h"\n')
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.h", "#pragma once\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", '#include "llvm_bridge.h"\n')
 
     def write(self, relative: str, content: str | bytes) -> Path:
         path = self.root / relative
@@ -98,8 +98,8 @@ class ReportTests(BudgetCase):
         self.assertEqual(report["error"]["type"], "invalid_input")
 
     def test_missing_bridge_directory_is_an_input_error_for_bridge_mode(self) -> None:
-        bridge = self.root / "native" / "llvm_bridge"
-        bridge.rename(self.root / "native" / "renamed")
+        bridge = self.root / "compiler" / "backend" / "llvm" / "bridge"
+        bridge.rename(self.root / "compiler" / "backend" / "llvm" / "renamed")
         with self.assertRaisesRegex(budget.BudgetInputError, "budget directory is missing"):
             budget.check_bridge(self.root)
 
@@ -118,7 +118,7 @@ class BridgeBudgetTests(BudgetCase):
     def test_bridge_line_limit_exact_boundary(self) -> None:
         for loc, expected in ((2499, True), (2500, True), (2501, False)):
             with self.subTest(loc=loc):
-                self.write("native/llvm_bridge/llvm_bridge.cpp", "// unit\n" * loc)
+                self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "// unit\n" * loc)
                 bridge = budget.check_bridge(self.root)
                 header_lines = 1
                 self.assertEqual(bridge["cpp_lines"], header_lines + loc)
@@ -129,15 +129,15 @@ class BridgeBudgetTests(BudgetCase):
                     self.assertEqual(bridge["violations"][-1]["kind"], "bridge-budget")
 
     def test_bridge_counts_empty_blank_crlf_and_unterminated_final_line(self) -> None:
-        self.write("native/llvm_bridge/llvm_bridge.h", b"")
-        self.write("native/llvm_bridge/llvm_bridge.cpp", b"int a;\r\n\r\nint b;")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.h", b"")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", b"int a;\r\n\r\nint b;")
         bridge = budget.check_bridge(self.root)
         self.assertEqual(bridge["cpp_lines"], 3)
         self.assertEqual(bridge["nonempty_lines"], 2)
 
     def test_markdown_and_non_cpp_files_are_not_counted(self) -> None:
-        self.write("native/llvm_bridge/RESPONSIBILITY_LEDGER.md", "doc\n" * 3000)
-        self.write("native/llvm_bridge/notes.txt", "text\n" * 3000)
+        self.write("compiler/backend/llvm/bridge/RESPONSIBILITY_LEDGER.md", "doc\n" * 3000)
+        self.write("compiler/backend/llvm/bridge/notes.txt", "text\n" * 3000)
         bridge = budget.check_bridge(self.root)
         self.assertLessEqual(bridge["cpp_lines"], 2500)
         self.assertTrue(bridge["passed"])
@@ -145,7 +145,7 @@ class BridgeBudgetTests(BudgetCase):
 
     def test_bridge_references_ignore_comments_and_literals(self) -> None:
         self.write(
-            "native/llvm_bridge/llvm_bridge.cpp",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             '#include "llvm_bridge.h"\n'
             '#include "keel/codegen/kir_backend.h"\n'
             '#include "../../src/frontend/ast.hpp"\n'
@@ -163,7 +163,7 @@ class BridgeBudgetTests(BudgetCase):
 
     def test_bridge_splices_references_and_preserves_physical_line_numbers(self) -> None:
         self.write(
-            "native/llvm_bridge/llvm_bridge.cpp",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             "// ignored reference \\\n"
             "#include <keel/sema/types.hpp>\n"
             "#inc\\\r\n"
@@ -188,7 +188,7 @@ class BridgeBudgetTests(BudgetCase):
 
     def test_bridge_normalizes_reference_paths_for_matching(self) -> None:
         self.write(
-            "native/llvm_bridge/llvm_bridge.cpp",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             '#include "../../include/keel/./frontend/ast.hpp"\n'
             '#import "../../include\\keel//temp/../sema/type.hpp"\n'
             '#include "../../include/keel/frontend/../runtime/rt_core.h"\n'
@@ -207,7 +207,7 @@ class BridgeBudgetTests(BudgetCase):
 
     def test_bridge_ignores_import_examples_in_other_directives(self) -> None:
         self.write(
-            "native/llvm_bridge/llvm_bridge.cpp",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             '#define EXAMPLE "import <keel/frontend/ast.hpp>;"\n'
             "#define import <keel/frontend/ast.hpp>\n"
             '#include/**/"llvm_bridge.h"\n',
@@ -220,7 +220,7 @@ class BridgeBudgetTests(BudgetCase):
         for tree in ("frontend", "sema", "ir", "comptime", "build", "driver", "obs"):
             with self.subTest(tree=tree):
                 self.write(
-                    "native/llvm_bridge/llvm_bridge.cpp",
+                    "compiler/backend/llvm/bridge/llvm_bridge.cpp",
                     f'#include "../../src/{tree}/header.hpp"\n',
                 )
                 bridge = budget.check_bridge(self.root)
@@ -229,7 +229,7 @@ class BridgeBudgetTests(BudgetCase):
 
     def test_bridge_rejects_cxx20_imports_of_retired_trees(self) -> None:
         self.write(
-            "native/llvm_bridge/llvm_bridge.cpp",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             'import "../../src/driver/driver.hpp";\n'
             'import <keel/sema/type.hpp>;\n'
             'import "../../src/driver_extra/driver.hpp";\n',
@@ -243,7 +243,7 @@ class BridgeBudgetTests(BudgetCase):
 
     def test_bridge_reference_tree_match_is_case_sensitive(self) -> None:
         self.write(
-            "native/llvm_bridge/llvm_bridge.cpp",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             '#include "../../SRC/frontend/ast.hpp"\n'
             '#include "../../src/Frontend/ast.hpp"\n',
         )
@@ -252,13 +252,13 @@ class BridgeBudgetTests(BudgetCase):
         self.assertTrue(bridge["passed"])
 
     def test_bridge_scope_is_exact(self) -> None:
-        self.write("native/llvm_bridge_extra/copy.cpp", "// unit\n" * 2600)
+        self.write("compiler/backend/llvm/bridge_extra/copy.cpp", "// unit\n" * 2600)
         bridge = budget.check_bridge(self.root)
         self.assertTrue(bridge["passed"])
 
     def test_sibling_of_retired_reference_does_not_match(self) -> None:
         self.write(
-            "native/llvm_bridge/llvm_bridge.cpp",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             '#include "../../src/frontend_extra/ast.hpp"\n',
         )
         bridge = budget.check_bridge(self.root)
@@ -266,7 +266,7 @@ class BridgeBudgetTests(BudgetCase):
         self.assertEqual(bridge["violations"], [])
 
     def test_bridge_cli_entrypoint(self) -> None:
-        self.write("native/llvm_bridge/llvm_bridge.cpp", "// unit\n" * 2501)
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "// unit\n" * 2501)
         result = self.run_cli("--root", str(self.root), "--check-bridge")
         self.assertEqual(result.returncode, 1)
         report = json.loads(result.stdout)
@@ -309,7 +309,7 @@ class StrictBackflowTests(BudgetCase):
     def test_strict_rejects_cpp_and_hpp_in_each_retired_tree(self) -> None:
         for tree in ("frontend", "sema", "ir", "comptime", "build", "driver", "obs"):
             with self.subTest(tree=tree):
-                self.write("native/llvm_bridge/llvm_bridge.cpp", '#include "llvm_bridge.h"\n')
+                self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", '#include "llvm_bridge.h"\n')
                 for sibling in ("frontend", "sema", "ir", "comptime", "build", "driver", "obs"):
                     for suffix in ("cpp", "hpp"):
                         (self.root / "src" / sibling / f"new.{suffix}").unlink(missing_ok=True)

@@ -2,7 +2,7 @@
 """Build or restore a self-contained LLVM bridge ar archive on macOS and Linux.
 
 Pass the compiler command as a JSON array. It runs from a read-only snapshot
-root containing native/llvm_bridge, with {output} replaced by a private
+root containing compiler/backend/llvm/bridge, with {output} replaced by a private
 artifact path. Use paths relative to that root for bridge inputs and absolute
 paths for files outside the snapshot. The command template is hashed along
 with the supplied target, toolchain identities and effective build options.

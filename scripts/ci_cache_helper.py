@@ -211,7 +211,7 @@ def bridge_section(path: Path) -> str:
 
 
 def native_bridge_key(root: Path) -> str:
-    bridge_digest = tree_hash(root, ("native/llvm_bridge",), ())
+    bridge_digest = tree_hash(root, ("compiler/backend/llvm/bridge",), ())
     lock = root / "bootstrap.lock"
     abi = lock_abi_version(lock)
     if abi is not None:
