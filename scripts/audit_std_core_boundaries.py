@@ -266,7 +266,11 @@ def imported_packages(path: Path) -> list[str]:
 
 
 def has_opaque_import(path: Path) -> bool:
-    return "std.internal.opaque" in keel_imports(path.read_text(encoding="utf-8"))
+    return any(
+        module in ("std.internal.opaque", "internal.opaque")
+        or module.startswith(("std.internal.opaque.", "internal.opaque."))
+        for module in keel_imports(path.read_text(encoding="utf-8"))
+    )
 
 
 def discover_packages(repo_root: Path, tree: str) -> set[str]:

@@ -355,7 +355,8 @@ class StdCoreBoundaryTests(unittest.TestCase):
     def test_new_internal_opaque_import_fails(self):
         self.write_manifest()
         self.write("std/text/text.keel", "package std.text\n")
-        self.write("std/foo/foo.keel", "package std.foo\nimport std.internal.opaque\n")
+        self.write("rt/boot.keel", "package rt\n")
+        self.write("compiler/main.keel", "package keelc\n")
         self.replace_manifest(
             lambda manifest: manifest["packages"].__setitem__(
                 "std.foo",
@@ -367,13 +368,23 @@ class StdCoreBoundaryTests(unittest.TestCase):
                 },
             )
         )
-        result, report = self.audit_json()
-        self.assertNotEqual(result.returncode, 0)
-        self.assert_violation(report, "internal_opaque_import")
-        self.assertEqual(
-            report["checks"]["internal_opaque"]["imports"],
-            [{"path": "std/foo/foo.keel", "package": "std.foo"}],
-        )
+        for statement in (
+            "import std.internal.opaque",
+            "import internal.opaque",
+            "import std.internal.opaque.secret",
+            "lazy import std.internal.opaque.secret",
+            "import internal.opaque.secret",
+            "lazy import internal.opaque.secret",
+        ):
+            with self.subTest(statement=statement):
+                self.write("std/foo/foo.keel", f"package std.foo\n{statement}\n")
+                result, report = self.audit_json()
+                self.assertNotEqual(result.returncode, 0)
+                self.assert_violation(report, "internal_opaque_import")
+                self.assertEqual(
+                    report["checks"]["internal_opaque"]["imports"],
+                    [{"path": "std/foo/foo.keel", "package": "std.foo"}],
+                )
 
     def test_new_scc_cycle_fails(self):
         self.write_manifest()
