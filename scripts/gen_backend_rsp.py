@@ -196,9 +196,38 @@ def enforce_static_entries(entries, search_dirs):
     return filtered
 
 
-def host_libraries(compiler, msvc_runtime, *, static_toolchain=False, search_dirs=()):
+def shared_bridge_inputs(entries):
+    bridge_name = {
+        "darwin": "libkeel_llvm_bridge.dylib",
+        "win32": "keel_llvm_bridge.lib",
+    }.get(sys.platform, "libkeel_llvm_bridge.so")
+    if not any(Path(entry).name == bridge_name for entry in entries):
+        raise ValueError(f"shared bridge link is missing {bridge_name}")
+    result = []
+    arguments = iter(entries)
+    for entry in arguments:
+        if not entry.startswith("-") and re.match(
+            r"(?:lib)?(?:LLVM|lld).*\.(?:a|lib|dylib|dll|so(?:\.\d+)*)$",
+            Path(entry).name, re.IGNORECASE,
+        ):
+            raise ValueError(f"shared bridge consumer links LLVM or LLD directly: {entry}")
+        if entry == "-rpath":
+            next(arguments)
+        else:
+            result.append(entry)
+    if sys.platform == "darwin":
+        # The bridge's response-file validation accepts @loader_path/ paths.
+        result.extend(("-rpath", "@loader_path/.", "-rpath", "@loader_path/.."))
+    elif sys.platform != "win32":
+        result.extend(("-rpath", "$ORIGIN", "-rpath", "$ORIGIN/.."))
+    return result
+
+
+def host_libraries(compiler, msvc_runtime, *, static_toolchain=False, shared_bridge=False, search_dirs=()):
     # Direct LLD calls need the host C++ runtime normally added by the compiler driver.
     if sys.platform == "darwin":
+        if shared_bridge:
+            return []
         if static_toolchain:
             libs = []
             for archive in ("libc++.a", "libc++abi.a"):
@@ -220,7 +249,8 @@ def host_libraries(compiler, msvc_runtime, *, static_toolchain=False, search_dir
         }.get(msvc_runtime, "msvcprt.lib")
         # Retain the COFF symbol table on self-linked compilers for the Stage-0 audit.
         # Older bootstrap compilers also need the stack reserve for Stage-1.
-        return ["/debug:dwarf", "/Brepro", "/STACK:33554432", crt]
+        flags = ["/debug:dwarf", "/Brepro", "/STACK:33554432"]
+        return flags if shared_bridge else [*flags, crt]
     if static_toolchain:
         libs = []
         libcxx = find_static_archive("libc++.a", search_dirs, compiler)
@@ -253,7 +283,10 @@ def host_libraries(compiler, msvc_runtime, *, static_toolchain=False, search_dir
 
     libraries = []
     # Static LLVM can call outlined ARM64 atomic helpers from libgcc.a.
-    for library in ("libstdc++.so", "libgcc.a", "libgcc_s.so.1"):
+    runtime_libraries = ("libgcc.a", "libgcc_s.so.1")
+    if not shared_bridge:
+        runtime_libraries = ("libstdc++.so", *runtime_libraries)
+    for library in runtime_libraries:
         path = subprocess.check_output([compiler, f"-print-file-name={library}"], text=True).strip()
         if not Path(path).is_file():
             raise ValueError(f"{compiler} could not locate {library}")
@@ -274,8 +307,11 @@ def main():
     parser.add_argument("build_dir", type=Path, nargs="?", default=Path("build"))
     parser.add_argument("compiler", nargs="?", default=os.environ.get("CC", "cc"))
     parser.add_argument("--msvc-runtime", default="")
-    parser.add_argument("--static-toolchain", action="store_true",
+    linkage = parser.add_mutually_exclusive_group()
+    linkage.add_argument("--static-toolchain", action="store_true",
                         help="Emit purely static archive inputs without shared runtime dependencies")
+    linkage.add_argument("--shared-bridge", action="store_true",
+                        help="Require the shared LLVM bridge and emit relative runtime search paths")
     parser.add_argument("--llvm-lib-dir", action="append", default=[],
                         help="Additional library directories for static LLVM/C++/compression archives")
     parser.add_argument("--musl-sysroot", default="",
@@ -302,10 +338,12 @@ def main():
             raise ValueError(f"no native link inputs for {target} in {build_dir}")
         if args.static_toolchain and sys.platform != "win32":
             entries = enforce_static_entries(entries, search_dirs)
+        elif args.shared_bridge:
+            entries = shared_bridge_inputs(entries)
         # Link order and repeated archives can be significant for static linking.
         extra_libs = host_libraries(
             args.compiler, args.msvc_runtime,
-            static_toolchain=args.static_toolchain, search_dirs=search_dirs,
+            static_toolchain=args.static_toolchain, shared_bridge=args.shared_bridge, search_dirs=search_dirs,
         )
         entries.extend(lib for lib in extra_libs if lib not in entries)
         rsp = build_dir / "keel_backend_libs.rsp"

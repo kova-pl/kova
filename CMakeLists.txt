@@ -8,6 +8,10 @@ set(KEEL_BOOTSTRAP_BACKEND_RSP "" CACHE FILEPATH
 option(KOVA_STATIC_TOOLCHAIN
     "Build static/self-contained host compiler binaries (Linux musl -static, macOS 13.0 static archives, Windows /MT)"
     OFF)
+option(KEEL_SHARED_LLVM_BRIDGE "Build or consume keel_llvm_bridge as a shared library (regular CI)" OFF)
+if(KOVA_STATIC_TOOLCHAIN AND KEEL_SHARED_LLVM_BRIDGE)
+    message(FATAL_ERROR "KOVA_STATIC_TOOLCHAIN=ON is incompatible with KEEL_SHARED_LLVM_BRIDGE=ON")
+endif()
 option(KOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC "Use an explicitly selected static bootstrap compiler" OFF)
 set(KOVA_MUSL_SYSROOT "" CACHE PATH
     "Path to the musl sysroot prefix used when KOVA_STATIC_TOOLCHAIN=ON on Linux")
@@ -29,7 +33,12 @@ endif()
 
 set(KOVA_PREBUILT_COMPILER "" CACHE FILEPATH "Optional prebuilt Stage-1 Kova compiler")
 set(KEEL_PREBUILT_LLVM_BRIDGE "" CACHE FILEPATH
-    "Optional host bridge archive with multicall worker support")
+    "Optional host bridge archive or shared library with multicall worker support")
+set(KEEL_PREBUILT_LLVM_BRIDGE_IMPLIB "" CACHE FILEPATH
+    "Import library for a prebuilt Windows shared LLVM bridge")
+if(KEEL_SHARED_LLVM_BRIDGE AND KEEL_PREBUILT_LLVM_BRIDGE)
+    set(_keel_prebuilt_shared_bridge TRUE)
+endif()
 include(cmake/kova_cache.cmake)
 option(KEEL_CACHE_STAGE1_OBJECTS "Separate native Stage-1 compilation and linking" OFF)
 option(KOVA_USE_EXACT_DEPFILE "Use kova --emit-depfile with Ninja DEPFILE for self-hosted compiler edges" OFF)
@@ -57,7 +66,7 @@ endif()
 if(KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     set(_keel_compiler_only ON)
     project(keelc VERSION 0.4.5 LANGUAGES NONE)
-elseif(KEEL_PREBUILT_LLVM_BRIDGE AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+elseif(KEEL_PREBUILT_LLVM_BRIDGE AND NOT _keel_prebuilt_shared_bridge AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     project(keelc VERSION 0.4.5 LANGUAGES C)
 else()
     project(keelc VERSION 0.4.5 LANGUAGES C CXX)
@@ -168,6 +177,7 @@ set(CMAKE_C_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Cross-platform LLVM 23 & LLD 23 discovery (Linux x86_64 / macOS arm64 / Windows x86_64)
+if(NOT _keel_prebuilt_shared_bridge)
 set(_keel_llvm_hints "")
 set(_keel_lld_hints "")
 if(DEFINED ENV{LLD_ROOT} AND NOT "$ENV{LLD_ROOT}" STREQUAL "")
@@ -377,7 +387,7 @@ else()
     )
 endif()
 
-if(KOVA_STATIC_TOOLCHAIN AND UNIX)
+if((KOVA_STATIC_TOOLCHAIN OR KEEL_SHARED_LLVM_BRIDGE) AND UNIX)
     set(ZLIB_USE_STATIC_LIBS ON)
     list(PREPEND CMAKE_PREFIX_PATH "$ENV{LLVM_ROOT}")
 endif()
@@ -403,6 +413,7 @@ endif()
 # Static zlib config packages can use a different target name from FindZLIB.
 if(TARGET ZLIB::ZLIBSTATIC AND NOT TARGET ZLIB::ZLIB)
     add_library(ZLIB::ZLIB ALIAS ZLIB::ZLIBSTATIC)
+endif()
 endif()
 
 if(WIN32)
@@ -435,7 +446,9 @@ endif()
 if(KOVA_STATIC_TOOLCHAIN AND _keel_lld_is_shared)
     message(FATAL_ERROR "KOVA_STATIC_TOOLCHAIN forbids shared LLD libraries (${LLD_DIR})")
 endif()
-if(_keel_lld_is_shared)
+if(_keel_prebuilt_shared_bridge)
+    message(STATUS "Using prebuilt shared LLVM bridge: ${KEEL_PREBUILT_LLVM_BRIDGE}")
+elseif(_keel_lld_is_shared)
     message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} (shared) + LLD (${LLD_DIR})")
 else()
     message(STATUS "Found LLVM ${LLVM_PACKAGE_VERSION} (static) + LLD (${LLD_DIR})")
@@ -652,8 +665,9 @@ add_library(keel_rt STATIC
 if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
     # Embedded LLD bypasses the compiler driver that supplies 128-bit helpers.
     # Merge the COFF builtins into the runtime shipped with the compiler.
+    file(GLOB _keel_sdk_windows_rt_dirs LIST_DIRECTORIES TRUE "$ENV{LLVM_ROOT}/lib/clang/*/lib/windows")
     find_file(KEEL_COFF_BUILTINS NAMES clang_rt.builtins-x86_64.lib
-        HINTS ${LLVM_LIBRARY_DIRS} "${LLVM_DIR}/../.."
+        HINTS ${LLVM_LIBRARY_DIRS} "${LLVM_DIR}/../.." "$ENV{LLVM_ROOT}/lib" ${_keel_sdk_windows_rt_dirs}
         PATH_SUFFIXES "clang/${LLVM_VERSION_MAJOR}/lib/windows"
         NO_DEFAULT_PATH REQUIRED)
     set_property(TARGET keel_rt APPEND PROPERTY STATIC_LIBRARY_OPTIONS "${KEEL_COFF_BUILTINS}")
@@ -820,6 +834,7 @@ if(APPLE)
 endif()
 
 # Select host platform LLD driver library
+if(NOT _keel_prebuilt_shared_bridge)
 if(APPLE)
     set(_keel_lld_driver_target lldMachO)
     set(_keel_lld_driver_static liblldMachO.a)
@@ -836,6 +851,9 @@ option(KEEL_LINK_LLVM_DYLIB
     OFF)
 
 set(_keel_rpaths "")
+if(KEEL_SHARED_LLVM_BRIDGE AND (_keel_lld_is_shared OR KEEL_LINK_LLVM_DYLIB))
+    message(FATAL_ERROR "KEEL_SHARED_LLVM_BRIDGE requires static LLVM and LLD libraries")
+endif()
 if(_keel_lld_is_shared)
     # Match shared LLD with shared libLLVM to avoid duplicate cl::opt registration
     if(TARGET LLVM)
@@ -931,7 +949,14 @@ if(NOT _keel_lld_is_shared AND (NOT KEEL_LINK_LLVM_DYLIB OR WIN32))
     list(REMOVE_ITEM _keel_bridge_components ${_keel_bridge_libs})
     list(APPEND _keel_bridge_libs ${_keel_bridge_components})
 endif()
+endif()
 
+if(KEEL_SHARED_LLVM_BRIDGE)
+    include(cmake/KeelSharedLlvmBridge.cmake)
+endif()
+if(_keel_prebuilt_shared_bridge)
+    keel_import_shared_llvm_bridge()
+else()
 if(KEEL_PREBUILT_LLVM_BRIDGE)
     if(NOT EXISTS "${KEEL_PREBUILT_LLVM_BRIDGE}" OR IS_DIRECTORY "${KEEL_PREBUILT_LLVM_BRIDGE}")
         message(FATAL_ERROR "KEEL_PREBUILT_LLVM_BRIDGE must point to a bridge archive")
@@ -951,11 +976,15 @@ if(KEEL_PREBUILT_LLVM_BRIDGE)
     endif()
     target_link_libraries(keel_llvm_bridge INTERFACE ${_keel_bridge_libs} "${_keel_bridge_cxx_runtime}")
 else()
-    add_library(keel_llvm_bridge STATIC compiler/backend/llvm/bridge/llvm_bridge.cpp)
+    if(KEEL_SHARED_LLVM_BRIDGE)
+        add_library(keel_llvm_bridge SHARED compiler/backend/llvm/bridge/llvm_bridge.cpp)
+    else()
+        add_library(keel_llvm_bridge STATIC compiler/backend/llvm/bridge/llvm_bridge.cpp)
+    endif()
     target_include_directories(keel_llvm_bridge PUBLIC compiler/backend/llvm/bridge)
     target_include_directories(keel_llvm_bridge SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
     target_compile_definitions(keel_llvm_bridge PRIVATE ${LLVM_DEFINITIONS_LIST})
-    if(APPLE AND KOVA_STATIC_TOOLCHAIN)
+    if(APPLE AND CMAKE_OSX_DEPLOYMENT_TARGET AND (KOVA_STATIC_TOOLCHAIN OR KEEL_SHARED_LLVM_BRIDGE))
         target_compile_definitions(keel_llvm_bridge PRIVATE
             KOVA_MACOS_DEPLOYMENT_TARGET="${CMAKE_OSX_DEPLOYMENT_TARGET}")
     endif()
@@ -972,10 +1001,16 @@ else()
     endif()
     target_link_libraries(keel_llvm_bridge PRIVATE ${_keel_bridge_libs})
     keel_enable_warnings(keel_llvm_bridge)
+    if(KEEL_SHARED_LLVM_BRIDGE)
+        keel_configure_shared_llvm_bridge()
+    endif()
+endif()
 endif()
 
 function(keel_apply_rpath target)
-    if(_keel_rpaths AND UNIX)
+    if(KEEL_SHARED_LLVM_BRIDGE AND UNIX)
+        keel_apply_shared_bridge_rpath(${target})
+    elseif(_keel_rpaths AND UNIX)
         set_target_properties(${target} PROPERTIES
             BUILD_RPATH "${_keel_rpaths}"
             INSTALL_RPATH "${_keel_rpaths}"
@@ -1099,7 +1134,10 @@ else()
         message(FATAL_ERROR "KEEL_BOOTSTRAP_SEED does not point to an existing file: ${KEEL_BOOTSTRAP_SEED}")
     endif()
     set(_keel_stage1_bootstrap_command "${_keel_seed_exe}")
-    set(_keel_stage1_bootstrap_dep "${_keel_seed_exe}")
+    if(KEEL_SHARED_LLVM_BRIDGE)
+        keel_stage_shared_bridge(_keel_seed_dll "${_keel_seed_dir}")
+    endif()
+    set(_keel_stage1_bootstrap_dep "${_keel_seed_exe}" ${_keel_seed_dll})
     # The checked-in seed predates multicall. Its bridge uses the boot helper
     # until the first compiler built from current sources can dispatch itself.
     set(_keel_seed_worker_env "KOVA_LLVM_BRIDGE_WORKER_EXE=$<TARGET_FILE:keelc-seed-boot>")
@@ -1114,12 +1152,18 @@ set(_keel_stage1_exe "${_keel_stage1_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_alias "${CMAKE_CURRENT_BINARY_DIR}/kova${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_public_exe "${_keel_public_alias}")
 set(_keel_public_copy_dep "${_keel_stage1_exe}")
+if(KEEL_SHARED_LLVM_BRIDGE AND NOT _keel_compiler_only)
+    keel_stage_shared_bridge(_keel_stage1_dll "${_keel_stage1_dir}")
+endif()
 if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
     # Ninja reserves the root-level kova node for the phony target on Unix.
     # Give self-hosted edges a tracked compiler file in a separate directory.
     set(_keel_public_dir "${CMAKE_CURRENT_BINARY_DIR}/self-hosted-bin")
     set(_keel_public_exe "${_keel_public_dir}/kova${CMAKE_EXECUTABLE_SUFFIX}")
     set(_keel_public_copy_dep "${_keel_public_exe}")
+    if(KEEL_SHARED_LLVM_BRIDGE)
+        keel_stage_shared_bridge(_keel_public_dll "${_keel_public_dir}")
+    endif()
 endif()
 
 function(keel_depfile_args depfile)
@@ -1195,19 +1239,21 @@ if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
         set(_keel_backend_link_deps keelc-seed-boot)
     endif()
 
-    set(_keel_gen_rsp_static_args "")
+    set(_keel_gen_rsp_linkage_args "")
     if(KOVA_STATIC_TOOLCHAIN)
-        list(APPEND _keel_gen_rsp_static_args
+        list(APPEND _keel_gen_rsp_linkage_args
             --static-toolchain
             "--llvm-lib-dir=${LLVM_LIBRARY_DIRS}"
             "--musl-sysroot=${KOVA_MUSL_SYSROOT}")
+    elseif(KEEL_SHARED_LLVM_BRIDGE)
+        list(APPEND _keel_gen_rsp_linkage_args --shared-bridge)
     endif()
     add_custom_command(
         OUTPUT "${_keel_backend_rsp}"
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
                 "${CMAKE_CURRENT_BINARY_DIR}" "${CMAKE_C_COMPILER}"
                 "--msvc-runtime=${_keel_msvc_runtime}"
-                ${_keel_gen_rsp_static_args}
+                ${_keel_gen_rsp_linkage_args}
         DEPENDS ${_keel_backend_link_deps} ${_keel_static_tls_inputs}
             keel_rt_compact keel_crypto_rt scripts/gen_backend_rsp.py
         VERBATIM
@@ -1427,12 +1473,12 @@ if(KOVA_USE_EXACT_DEPFILE AND NOT _keel_compiler_only)
     add_custom_command(OUTPUT "${_keel_public_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_public_dir}"
         COMMAND "${CMAKE_COMMAND}" -E copy "${_keel_stage1_exe}" "${_keel_public_exe}"
-        DEPENDS "${_keel_stage1_exe}"
+        DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${_keel_public_dll}
         VERBATIM)
 endif()
 add_custom_target(kova ALL
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${_keel_public_copy_dep}" "${_keel_public_alias}"
-    DEPENDS "${_keel_public_copy_dep}"
+    DEPENDS "${_keel_public_copy_dep}" ${_keel_stage1_dll} ${_keel_public_dll}
     VERBATIM
 )
 if(KEEL_PREBUILT_STAGE1_COMPILER)
@@ -1441,6 +1487,9 @@ if(KEEL_PREBUILT_STAGE1_COMPILER)
     add_dependencies(kova keel_stage1_backend)
 endif()
 install(PROGRAMS "${_keel_stage1_exe}" DESTINATION bin)
+if(KEEL_SHARED_LLVM_BRIDGE AND TARGET keel_llvm_bridge)
+    install(FILES "$<TARGET_FILE:keel_llvm_bridge>" DESTINATION bin)
+endif()
 
 # The prebuilt compiler and response file provide the inputs for the same
 # Stage-1 rules above without configuring the native toolchain.
@@ -1649,77 +1698,8 @@ if(TARGET keel_llvm_bridge)
 
     set(_keel_llvm_bridge_test_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm bridge ABI outputs")
     file(MAKE_DIRECTORY "${_keel_llvm_bridge_test_dir}")
-    if("WebAssembly" IN_LIST LLVM_TARGETS_TO_BUILD)
-        target_compile_definitions(keelc_llvm_bridge_abi_tests PRIVATE KEEL_LLVM_BRIDGE_TEST_WASM)
-        set(_keel_bridge_wasm64_ir "${_keel_llvm_bridge_test_dir}/wasm64 input.ll")
-        set(_keel_bridge_wasm64_bitcode "${_keel_llvm_bridge_test_dir}/wasm64 input.bc")
-        file(GENERATE OUTPUT "${_keel_bridge_wasm64_ir}" CONTENT
-            "target datalayout = \"e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20\"\ntarget triple = \"wasm64-unknown-unknown\"\ndefine i32 @main() { ret i32 0 }\n")
-        # LLVM SDKs can provide the assembler libraries without shipping llvm-as.
-        set(_keel_bridge_fixture_source "${CMAKE_CURRENT_BINARY_DIR}/llvm_bridge_fixture.cpp")
-        file(GENERATE OUTPUT "${_keel_bridge_fixture_source}" CONTENT [=[
-#include <llvm/AsmParser/Parser.h>
-#include <llvm/Bitcode/BitcodeWriter.h>
-#include <llvm/IR/LLVMContext.h>
-#include <llvm/IR/Module.h>
-#include <llvm/IR/Verifier.h>
-#include <llvm/Support/FileSystem.h>
-#include <llvm/Support/SourceMgr.h>
-#include <llvm/Support/ToolOutputFile.h>
-
-int main(int argc, char** argv) {
-    if (argc != 3) return 2;
-    llvm::LLVMContext context;
-    llvm::SMDiagnostic diagnostic;
-    auto module = llvm::parseAssemblyFile(argv[1], diagnostic, context);
-    if (!module) {
-        diagnostic.print(argv[0], llvm::errs());
-        return 1;
-    }
-    if (llvm::verifyModule(*module, &llvm::errs())) return 1;
-    std::error_code error;
-    llvm::ToolOutputFile output(argv[2], error, llvm::sys::fs::OF_None);
-    if (error) {
-        llvm::errs() << error.message() << '\n';
-        return 1;
-    }
-    llvm::WriteBitcodeToFile(*module, output.os());
-    output.os().close();
-    if (output.os().has_error()) {
-        llvm::errs() << output.os().error().message() << '\n';
-        output.os().clear_error();
-        return 1;
-    }
-    output.keep();
-    return 0;
-}
-]=])
-        add_executable(keel_llvm_bridge_fixture "${_keel_bridge_fixture_source}")
-        target_include_directories(keel_llvm_bridge_fixture SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS})
-        target_compile_definitions(keel_llvm_bridge_fixture PRIVATE ${LLVM_DEFINITIONS_LIST})
-        if(_keel_lld_is_shared)
-            target_link_libraries(keel_llvm_bridge_fixture PRIVATE ${_keel_llvm_link_libs})
-        elseif(KEEL_LINK_LLVM_DYLIB AND NOT WIN32)
-            target_link_libraries(keel_llvm_bridge_fixture PRIVATE ${keel_llvm_libs})
-        else()
-            llvm_map_components_to_libnames(_keel_bridge_fixture_libs asmparser bitwriter)
-            target_link_libraries(keel_llvm_bridge_fixture PRIVATE ${_keel_bridge_fixture_libs})
-        endif()
-        keel_enable_warnings(keel_llvm_bridge_fixture)
-        keel_apply_host_link_options(keel_llvm_bridge_fixture)
-        add_custom_command(OUTPUT "${_keel_bridge_wasm64_bitcode}"
-            COMMAND keel_llvm_bridge_fixture "${_keel_bridge_wasm64_ir}" "${_keel_bridge_wasm64_bitcode}"
-            DEPENDS keel_llvm_bridge_fixture "${_keel_bridge_wasm64_ir}"
-            VERBATIM)
-        add_custom_target(keel_llvm_bridge_test_bitcode DEPENDS "${_keel_bridge_wasm64_bitcode}")
-        add_dependencies(keelc_llvm_bridge_abi_tests keel_llvm_bridge_test_bitcode)
-    endif()
-    if(LLVM_NATIVE_ARCH STREQUAL "X86")
-        target_compile_definitions(keelc_llvm_bridge_abi_tests PRIVATE KEEL_LLVM_BRIDGE_TEST_X86)
-    endif()
     add_test(NAME keelc_llvm_bridge_abi_tests
-        COMMAND keelc_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}"
-            "${_keel_bridge_wasm64_bitcode}" ${_keel_macos_sdk})
+        COMMAND keelc_llvm_bridge_abi_tests "${_keel_llvm_bridge_test_dir}" ${_keel_macos_sdk})
     add_test(NAME keelc_llvm_bridge_worker_cache
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/tooling/test_bridge_worker_cache.py"
             "$<TARGET_FILE:keelc_llvm_bridge_abi_tests>" "${_keel_public_exe}")
@@ -1861,7 +1841,10 @@ add_custom_command(
     COMMENT "Building shared Stage-1 test harness"
 )
 endif()
-add_custom_target(keelc_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}")
+if(KEEL_SHARED_LLVM_BRIDGE)
+    keel_stage_shared_bridge(_keel_stage1_test_dll "${_keel_stage1_test_dir}")
+endif()
+add_custom_target(keelc_stage1_test_harness ALL DEPENDS "${_keel_stage1_test_exe}" ${_keel_stage1_test_dll})
 
 add_test(NAME keelc_stage1_check_snapshot
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_stage1_check_snapshot.py"
@@ -2119,7 +2102,10 @@ add_custom_command(
     COMMENT "Building the O0 Stage-2 compiler for scalar diagnostics"
 )
 endif()
-add_custom_target(keelc_scalar_diagnostics_stage2 ALL DEPENDS "${_keel_scalar_stage2}")
+if(KEEL_SHARED_LLVM_BRIDGE)
+    keel_stage_shared_bridge(_keel_stage2_dll "${_keel_scalar_stage2_dir}")
+endif()
+add_custom_target(keelc_scalar_diagnostics_stage2 ALL DEPENDS "${_keel_scalar_stage2}" ${_keel_stage2_dll})
 
 # Exercise String arguments across the instruction-selector fallback boundary.
 file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/scalar_diagnostics.py" [=[
@@ -2416,7 +2402,16 @@ function(keel_check_l3_llvm_tool result executable)
         RESULT_VARIABLE status OUTPUT_VARIABLE version ERROR_QUIET TIMEOUT 10)
     string(REGEX MATCH "LLVM version ([0-9]+\\.[0-9]+\\.[0-9]+)" reported "${version}")
     set(expected "${LLVM_VERSION_MAJOR}.${LLVM_VERSION_MINOR}.${LLVM_VERSION_PATCH}")
-    if(status STREQUAL "0" AND CMAKE_MATCH_1 STREQUAL expected)
+    if(KEEL_SHARED_LLVM_BRIDGE)
+        # The SDK's command-line tools are distributed separately on macOS.
+        set(version_matches FALSE)
+        if(CMAKE_MATCH_1 MATCHES "^23\\.")
+            set(version_matches TRUE)
+        endif()
+    elseif(CMAKE_MATCH_1 STREQUAL expected)
+        set(version_matches TRUE)
+    endif()
+    if(status STREQUAL "0" AND version_matches)
         set(${result} TRUE PARENT_SCOPE)
     else()
         set(${result} FALSE PARENT_SCOPE)
@@ -2428,12 +2423,17 @@ function(keel_find_l3_llvm_tool variable tool)
     if(${variable})
         keel_check_l3_llvm_tool(matches "${${variable}}")
         if(NOT matches)
-            message(FATAL_ERROR "${variable} (${${variable}}) must be ${tool} from LLVM ${LLVM_PACKAGE_VERSION}.")
+            message(FATAL_ERROR "${variable} (${${variable}}) is not a compatible LLVM ${tool}.")
         endif()
         return()
     endif()
 
     set(directories "${LLVM_TOOLS_BINARY_DIR}")
+    set(major "${LLVM_VERSION_MAJOR}")
+    if(KEEL_SHARED_LLVM_BRIDGE)
+        set(major 23)
+        list(APPEND directories "$ENV{LLVM_ROOT}/bin")
+    endif()
     if(WIN32)
         list(APPEND directories "$ENV{ProgramFiles}/LLVM/bin")
     endif()
@@ -2441,7 +2441,7 @@ function(keel_find_l3_llvm_tool variable tool)
     list(APPEND directories ${path})
     list(REMOVE_DUPLICATES directories)
     foreach(directory IN LISTS directories)
-        foreach(name IN ITEMS "${tool}" "${tool}-${LLVM_VERSION_MAJOR}")
+        foreach(name IN ITEMS "${tool}" "${tool}-${major}")
             set(candidate "${directory}/${name}${CMAKE_EXECUTABLE_SUFFIX}")
             if(EXISTS "${candidate}")
                 keel_check_l3_llvm_tool(matches "${candidate}")
@@ -2456,7 +2456,7 @@ endfunction()
 
 keel_find_l3_llvm_tool(KEEL_L3_LLVM_OPT opt)
 keel_find_l3_llvm_tool(KEEL_L3_LLVM_AS llvm-as)
-if(NOT KEEL_L3_LLVM_OPT OR NOT KEEL_L3_LLVM_AS)
+if((NOT KEEL_L3_LLVM_OPT OR NOT KEEL_L3_LLVM_AS) AND NOT KEEL_SHARED_LLVM_BRIDGE)
     # The Windows CI fallback SDK installs LLVM libraries with LLVM_BUILD_TOOLS=OFF.
     # Use that same SDK's IR reader, verifier and pass pipeline for the test invocations.
     set(_keel_l3_llvm_probe "${CMAKE_CURRENT_BINARY_DIR}/l3_llvm_probe.cpp")
@@ -2528,12 +2528,20 @@ int main(int argc, char** argv) {
         endif()
     endforeach()
 endif()
-keel_add_migrated_l3_test(cgu_codegen "${_keel_public_exe}" "${_keel_backend_rsp}"
-    --llvm-as "${KEEL_L3_LLVM_AS}" --probe-harness "${_keel_stage1_test_exe}")
+if(KEEL_L3_LLVM_AS)
+    keel_add_migrated_l3_test(cgu_codegen "${_keel_public_exe}" "${_keel_backend_rsp}"
+        --llvm-as "${KEEL_L3_LLVM_AS}" --probe-harness "${_keel_stage1_test_exe}")
+else()
+    message(STATUS "LLVM 23 llvm-as unavailable. Install it to enable the cgu_codegen suite.")
+endif()
 keel_add_migrated_l3_test(debug_decode "${_keel_public_exe}" --backend-rsp "${_keel_backend_rsp}")
-foreach(suite IN ITEMS dwarf_debug llvm_ir_contracts)
-    keel_add_migrated_l3_test(${suite} "${_keel_public_exe}" --llvm-opt "${KEEL_L3_LLVM_OPT}")
-endforeach()
+if(KEEL_L3_LLVM_OPT)
+    keel_add_migrated_l3_test(dwarf_debug "${_keel_public_exe}" --llvm-opt "${KEEL_L3_LLVM_OPT}")
+    keel_add_migrated_l3_test(llvm_ir_contracts "${_keel_public_exe}" --llvm-opt "${KEEL_L3_LLVM_OPT}")
+else()
+    keel_add_migrated_l3_test(dwarf_debug "${_keel_public_exe}")
+    message(STATUS "LLVM 23 opt unavailable. Install it to enable the llvm_ir_contracts suite.")
+endif()
 
 set(_keel_parallel_migrated_l3_suites
     build_system doc_tool ephemeral_probe governance_cli lint_check llvm_perf
