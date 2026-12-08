@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 
 
+COMPILER_ROOT = "compiler"
 DEFAULT_ROOT = Path(__file__).resolve().parents[1]
 ENTRYPOINT_FACADES = frozenset({"keelc_s1"})
 ENTRYPOINT_ROLE_SUFFIXES = ("s1", "vm")
@@ -284,7 +285,7 @@ def resolve_import(source, name, root):
     if not parts or not all(identifier(part) for part in parts):
         return None
 
-    stage1 = root / "stage1"
+    stage1 = root / COMPILER_ROOT
     first = parts[0]
     if first == "std" and len(parts) > 1:
         return first_module_path(module_candidates(root / "std", parts[1:]))
@@ -300,7 +301,7 @@ def resolve_import(source, name, root):
 
 def module_in_stage1(path, root):
     try:
-        path.relative_to(root / "stage1")
+        path.relative_to(root / COMPILER_ROOT)
     except ValueError:
         return False
     return True
@@ -314,7 +315,7 @@ def resolve_stage1_import(source, name, root, stage1):
 
 
 def stage1_graph(root):
-    stage1 = root / "stage1"
+    stage1 = root / COMPILER_ROOT
     paths = keel_files(stage1)
     modules = {module_name(path, stage1): path for path in paths}
     graph = {module: set() for module in modules}

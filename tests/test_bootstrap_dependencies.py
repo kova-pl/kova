@@ -15,7 +15,7 @@ import time
 
 BOOTSTRAP_MESSAGE = "Bootstrapping the self-hosted kova"
 COLD_BOOTSTRAP_MESSAGE = "Bootstrapping self-hosted kova from the Stage-1 seed"
-STAGE1_ENTRY = "stage1/keelc_s1.keel"
+STAGE1_ENTRY = "compiler/keelc_s1.keel"
 
 
 def run(command: list[str], *, expect_failure: bool = False) -> str:
@@ -33,7 +33,7 @@ def run(command: list[str], *, expect_failure: bool = False) -> str:
 
 def copy_source_tree(source: Path, clone: Path, *, fast: bool) -> None:
     # The prebuilt backend configuration only needs the Stage-1 project inputs.
-    fast_roots = {"CMakeLists.txt", "cmake", "rt", "scripts", "stage1", "std", "x"}
+    fast_roots = {"CMakeLists.txt", "cmake", "compiler", "rt", "scripts", "std", "x"}
 
     def ignored(directory: str, names: list[str]) -> set[str]:
         excluded = {".git", ".cache", "__pycache__"}
@@ -172,9 +172,9 @@ def main() -> None:
         append_marker(vec, "bootstrap dependency regression marker", output=stage1_output)
         check_build("changing std/collections/vec.keel should rebuild Stage-1", invoked=True, runs=2)
 
-        stage1_test = clone / "stage1/tests/native_spawn.keel"
+        stage1_test = clone / "compiler/tests/native_spawn.keel"
         append_marker(stage1_test, "bootstrap test-source regression marker", output=stage1_output)
-        check_build("changing stage1/tests should leave Stage-1 up to date", invoked=False, runs=2)
+        check_build("changing compiler/tests should leave Stage-1 up to date", invoked=False, runs=2)
 
         vec.unlink()
         deleted_build = run(build_command, expect_failure=True)

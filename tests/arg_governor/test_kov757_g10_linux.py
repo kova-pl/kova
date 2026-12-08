@@ -32,7 +32,7 @@ class TestKov757G10Linux(unittest.TestCase):
                 "g03_pressure_sampler.keel",
                 "g10_linux_cgroup_psi.keel",
             ):
-                shutil.copy2(REPO_ROOT / "stage1/arg_governor" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov757_g10_linux.keel", pkg / "test_kov757_g10_linux.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(

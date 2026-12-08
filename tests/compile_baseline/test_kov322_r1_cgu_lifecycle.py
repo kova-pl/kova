@@ -24,7 +24,7 @@ class TestKov322R1CguLifecycle(unittest.TestCase):
             pkg = Path(tmp) / "compile_baseline"
             pkg.mkdir()
             for name in ("s0_perf_baseline.keel", "r1_llvm_cgu_lifecycle.keel"):
-                shutil.copy2(REPO_ROOT / "stage1/compile_baseline" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/compile_baseline" / name, pkg / name)
             shutil.copy2(
                 REPO_ROOT / "tests/compile_baseline/test_kov322_r1_cgu_lifecycle.keel",
                 pkg / "test_kov322_r1_cgu_lifecycle.keel",

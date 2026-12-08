@@ -36,7 +36,7 @@ class EscalationTests(unittest.TestCase):
         for path in (
             "bootstrap/SEED_MANIFEST.txt",
             "bootstrap/nested/seed.bc",
-            "stage1/target_abi.keel",
+            "compiler/target_abi.keel",
             "scripts/ci_cache_helper.py",
             "scripts/check_rt_abi_parity.py",
             "CMakeLists.txt",
@@ -49,15 +49,15 @@ class EscalationTests(unittest.TestCase):
     def test_ordinary_paths_and_near_matches(self):
         self.assertEqual(match_paths([
             "std/http/wire.keel",
-            "stage1/parser.keel",
+            "compiler/parser.keel",
             "docs/README.md",
             "tests/tooling/test_ci_cache_helper.py",
             "bootstrap-old/seed.bc",
             "cmake-tools/config.cmake",
             "vendor/CMakeLists.txt",
-            "stage1/target_abi.keel.bak",
+            "compiler/target_abi.keel.bak",
         ]), [])
-        result = self.run_cli("std/http/wire.keel", "stage1/parser.keel")
+        result = self.run_cli("std/http/wire.keel", "compiler/parser.keel")
         self.assertEqual(json.loads(result.stdout), {
             "cold_seed": False, "matched_paths": [], "reason": None,
         })

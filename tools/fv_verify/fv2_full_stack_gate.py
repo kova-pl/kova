@@ -35,7 +35,7 @@ def run_full_stack_fv_signoff(repo_root: Path) -> dict[str, Any]:
     cpp_touched = native_paths(changed_files)
     scope_changes = [
         path for path in changed_files
-        if not path.startswith(("stage1/", "std/contracts/", "tests/", "tools/fv_verify/"))
+        if not path.startswith(("compiler/", "std/contracts/", "tests/", "tools/fv_verify/"))
     ]
     all_lean_ok = len(lean_files) >= 14 and all(audit["accepted"] for audit in lean_audits)
     kova_ok = (

@@ -356,7 +356,7 @@ class RunnerTests(Fixture):
             self.assertIn("assertion failed", report["summary"]["failures"][0]["stderr"])
 
     def test_dev_cache_suite_runs_with_sibling_modules(self):
-        self.write("stage1/dev_cache/helper.keel", "package dev_cache\n")
+        self.write("compiler/dev_cache/helper.keel", "package dev_cache\n")
         compiler = self.write("build/kova", f"""#!{sys.executable}
 from pathlib import Path
 import sys

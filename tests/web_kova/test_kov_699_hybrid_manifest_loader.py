@@ -228,7 +228,7 @@ process.stdout.write(JSON.stringify({{
             self.assertEqual(res["abiMismatchCode"], "KWC5_ABI_MISMATCH")
 
     def test_pure_kova_hygiene(self) -> None:
-        kova_src = (REPO_ROOT / "stage1" / "web" / "hybrid_manifest.kova").read_text(encoding="utf-8")
+        kova_src = (REPO_ROOT / "compiler" / "web" / "hybrid_manifest.kova").read_text(encoding="utf-8")
         self.assertIsNone(re.search(r"\+\+|\borelse\b|catch\s*\||::|\bgen\b", kova_src))
 
 

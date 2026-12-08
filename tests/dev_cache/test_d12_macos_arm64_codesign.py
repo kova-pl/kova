@@ -181,7 +181,7 @@ class TestD12MacosArm64CodeSign(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov927_keel_") as tmp:
             pkg_dir = Path(tmp)
             for mod in D12_DEPS:
-                shutil.copy2(REPO_ROOT / "stage1/dev_cache" / mod, pkg_dir / mod)
+                shutil.copy2(REPO_ROOT / "compiler/dev_cache" / mod, pkg_dir / mod)
             test_dst = pkg_dir / "test_d12_macos_arm64_codesign.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d12_macos_arm64_codesign.keel", test_dst)
             proc = subprocess.run(
@@ -323,7 +323,7 @@ class TestD12MacosArm64CodeSign(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov927_cdhash_") as tmp:
             pkg_dir = Path(tmp)
             for mod in D12_DEPS:
-                shutil.copy2(REPO_ROOT / "stage1/dev_cache" / mod, pkg_dir / mod)
+                shutil.copy2(REPO_ROOT / "compiler/dev_cache" / mod, pkg_dir / mod)
             parity_keel = pkg_dir / "test_cdhash_parity.keel"
             parity_keel.write_text(
                 f"""package dev_cache

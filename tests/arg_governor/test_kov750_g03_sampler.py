@@ -39,7 +39,7 @@ class TestKov750G03Sampler(unittest.TestCase):
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
             for name in ("g00_baseline_contract.keel", "g03_pressure_sampler.keel"):
-                shutil.copy2(REPO_ROOT / "stage1/arg_governor" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov750_g03_sampler.keel", pkg / "test_kov750_g03_sampler.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
-"""C4 (KOV-931): LCOV Cross-Verification with `llvm-cov-23` + Self-Hosting Coverage Gate (`stage1/coverage/*.keel`).
+"""C4 (KOV-931): LCOV Cross-Verification with `llvm-cov-23` + Self-Hosting Coverage Gate (`compiler/coverage/*.keel`).
 
 Verifies:
-1. Zero C/C++ files across `stage1/coverage/**` and `tests/coverage/**`.
+1. Zero C/C++ files across `compiler/coverage/**` and `tests/coverage/**`.
 2. `keelc test --sanitize=mem` passes across ALL 4 coverage test suites (`C1`–`C4`).
 3. 1-to-1 LCOV parity: pure-Kovar `cov_export_lcov_info` produces identical `FNDA:`, `DA:`, and `BRDA:`
    records to official LLVM 23 `llvm-cov-23 export --format=lcov` on the same instrumented program.
 4. Self-Coverage Gate (`KIR 2` + pure LLVM 23 IR hardware counters): measures exact Function, Line,
-   and Decision-Branch coverage across ALL 4 `stage1/coverage/*.keel` modules and enforces:
+   and Decision-Branch coverage across ALL 4 `compiler/coverage/*.keel` modules and enforces:
    - Function coverage == 100.0%
    - Executable line coverage >= 98.0%
    - Decision-branch coverage >= 95.0%
@@ -353,7 +353,7 @@ class TestC4FullCoverageGate(unittest.TestCase):
     def test_1_zero_c_cpp_and_c4_sanitize_mem(self) -> None:
         forbidden = [
             p
-            for root in (REPO_ROOT / "stage1" / "coverage", REPO_ROOT / "tests" / "coverage")
+            for root in (REPO_ROOT / "compiler" / "coverage", REPO_ROOT / "tests" / "coverage")
             for p in root.rglob("*")
             if p.suffix in {".c", ".h", ".cpp", ".hpp", ".cc"}
         ]
@@ -362,7 +362,7 @@ class TestC4FullCoverageGate(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "coverage"
             pkg.mkdir()
-            for m in (REPO_ROOT / "stage1" / "coverage").glob("*.keel"):
+            for m in (REPO_ROOT / "compiler" / "coverage").glob("*.keel"):
                 shutil.copy2(m, pkg / m.name)
             shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c4_lcov_lsp_e2e.keel", pkg / "test_c4_lcov_lsp_e2e.keel")
 
@@ -391,7 +391,7 @@ class TestC4FullCoverageGate(unittest.TestCase):
             )
             pkg = td / "pkg"
             pkg.mkdir()
-            for m in (REPO_ROOT / "stage1" / "coverage").glob("*.keel"):
+            for m in (REPO_ROOT / "compiler" / "coverage").glob("*.keel"):
                 shutil.copy2(m, pkg / m.name)
 
             (pkg / "main.keel").write_text(
@@ -501,7 +501,7 @@ pub fn main() -> i32 {{
 
     def test_3_self_hosting_coverage_gate_all_4_modules(self) -> None:
         env = self._env()
-        mod_files = sorted((REPO_ROOT / "stage1" / "coverage").glob("*.keel"))
+        mod_files = sorted((REPO_ROOT / "compiler" / "coverage").glob("*.keel"))
         target_modules = {m.name for m in mod_files}
         test_files = sorted((REPO_ROOT / "tests" / "coverage").glob("*.keel"))
         self.assertEqual(len(mod_files), 4)

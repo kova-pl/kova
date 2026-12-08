@@ -664,8 +664,8 @@ verify_runtime() {
     verify run "$runtime/vthread_demo.keel" 0
     verify_stage1 run "$runtime/std_runtime_demo.keel" 0
     verify run "$runtime/legacy_spawn_arena.keel" 0
-    verify run "$root_dir/stage1/tests/native_spawn.keel" 0
-    verify run "$root_dir/stage1/tests/generic_channel.keel" 0
+    verify run "$root_dir/compiler/tests/native_spawn.keel" 0
+    verify run "$root_dir/compiler/tests/generic_channel.keel" 0
     mkdir -- external
     cp -- "$fixtures/pos_context_mem.keel" external/context.keel
     verify run external/context.keel 0

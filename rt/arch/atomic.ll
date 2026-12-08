@@ -1,4 +1,4 @@
-; Native implementations of the intrinsics reserved by stage1/rt_atomic_intrinsics.keel.
+; Native implementations of the intrinsics reserved by compiler/rt_atomic_intrinsics.keel.
 
 define hidden i32 @__kovar_llvm_atomic_load_u32_relaxed(i64 %addr) alwaysinline nounwind {
 entry:

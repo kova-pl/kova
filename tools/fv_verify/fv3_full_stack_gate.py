@@ -8,10 +8,10 @@ from tools.fv_verify.repo_audit import changed_paths
 from tools.fv_verify.std_autoharness import run_bv64_autoharness_on_std_math
 
 FUNDAMENTAL_SYNTAX_FILES = frozenset({
-    "stage1/lexer.keel",
-    "stage1/parser.keel",
-    "stage1/syntax.keel",
-    "stage1/annotations.keel",
+    "compiler/lexer.keel",
+    "compiler/parser.keel",
+    "compiler/syntax.keel",
+    "compiler/annotations.keel",
 })
 
 

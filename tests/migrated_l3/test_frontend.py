@@ -439,7 +439,7 @@ fn receive(channel: i64) -> i64 {
 
     def test_formatter_corpus_and_asi(self) -> None:
         # test_formatter_corpus_and_asi: return/newline ASI boundary, nested
-        # template escapes/comments survive, and every examples/std/stage1
+        # template escapes/comments survive, and every examples/std/compiler
         # source formats idempotently.
         source = (
             '//! module documentation\n'
@@ -458,7 +458,7 @@ fn receive(channel: i64) -> i64 {
         self.assertEqual(self.fmt(formatted), formatted)
         failures = []
         count = 0
-        for directory in ("examples", "std", "stage1"):
+        for directory in ("examples", "std", "compiler"):
             for path in sorted((ROOT / directory).rglob("*.keel")):
                 count += 1
                 once = self.fmt(read(path))

@@ -12,12 +12,12 @@ from tools.fv_verify.hir_extractor_v2 import extract_stage1_unit_v2
 from tools.fv_verify.lean4_replay_checker import replay_lean4_file
 
 DEFAULT_TARGETS = [
-    ("stage1/hir_modal.keel", "hir_ref_subtype"),
-    ("stage1/hir_modal.keel", "hir_adapt_ref"),
-    ("stage1/hir_modal.keel", "hir_isolate_downgrades"),
-    ("stage1/hir_modal.keel", "hir_modal_type_can_cross"),
-    ("stage1/hir_modal.keel", "hir_modal_outlives"),
-    ("stage1/hir_cfg.keel", "hir_cfg_unwind"),
+    ("compiler/hir_modal.keel", "hir_ref_subtype"),
+    ("compiler/hir_modal.keel", "hir_adapt_ref"),
+    ("compiler/hir_modal.keel", "hir_isolate_downgrades"),
+    ("compiler/hir_modal.keel", "hir_modal_type_can_cross"),
+    ("compiler/hir_modal.keel", "hir_modal_outlives"),
+    ("compiler/hir_cfg.keel", "hir_cfg_unwind"),
 ]
 
 LEAN_THEOREMS = [

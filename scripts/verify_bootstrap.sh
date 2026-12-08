@@ -176,7 +176,7 @@ export KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp"
 cd "$WORK_DIR"
 
 hello="$ROOT_DIR/examples/hello.keel"
-source="stage1/keelc_s1.keel"
+source="compiler/keelc_s1.keel"
 
 # Keep Stage-2 and Stage-3 at the same optimization level as the Stage-1 seed
 # produced by CMake. Release/RelWithDebInfo seeds are built with --release.

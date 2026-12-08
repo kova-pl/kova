@@ -18,7 +18,7 @@ EXEC_TMP_ROOT = Path(tempfile.gettempdir())
 
 class TestC1RegionContract(unittest.TestCase):
     def test_zero_c_cpp_purity(self) -> None:
-        cov_dir = REPO_ROOT / "stage1" / "coverage"
+        cov_dir = REPO_ROOT / "compiler" / "coverage"
         test_dir = REPO_ROOT / "tests" / "coverage"
         forbidden = [
             p
@@ -33,7 +33,7 @@ class TestC1RegionContract(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg_dir = Path(tmp) / "coverage"
             pkg_dir.mkdir()
-            shutil.copy2(REPO_ROOT / "stage1" / "coverage" / "region_contract.keel", pkg_dir / "region_contract.keel")
+            shutil.copy2(REPO_ROOT / "compiler" / "coverage" / "region_contract.keel", pkg_dir / "region_contract.keel")
             shutil.copy2(REPO_ROOT / "tests" / "coverage" / "test_c1_region_contract.keel", pkg_dir / "test_c1_region_contract.keel")
 
             env = os.environ.copy()

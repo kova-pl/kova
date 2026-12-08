@@ -23,7 +23,7 @@ class TestKov335C3CasQuota(unittest.TestCase):
             pkg = Path(tmp) / "compile_baseline"
             pkg.mkdir()
             for name in ("s0_perf_baseline.keel", "s1_bounded_emit_buf.keel", "c3_cas_quota_audit.keel"):
-                shutil.copy2(REPO_ROOT / "stage1/compile_baseline" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/compile_baseline" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests/compile_baseline/test_kov335_c3_cas_quota.keel", pkg / "test_kov335_c3_cas_quota.keel")
 
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))

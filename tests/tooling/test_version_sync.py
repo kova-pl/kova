@@ -33,13 +33,13 @@ class VersionSyncTests(unittest.TestCase):
 
         stage1 = self.one_match(
             re.compile(r'fn\s+stage1_version\(\)\s*->\s*String\s*\{\s*return\s+"([^"]+)"\s*\}'),
-            "stage1/keelc_s1.keel",
+            "compiler/keelc_s1.keel",
         )
         lsp = self.one_match(
             re.compile(
                 r'\\"serverInfo\\":\{\\"name\\":\\"keelc\\",\\"version\\":\\"([^\\"]+)\\"'
             ),
-            "stage1/driver_lsp.keel",
+            "compiler/driver_lsp.keel",
         )
         self.assertEqual(stage1, version, "stage1_version() disagrees with CMakeLists.txt")
         self.assertEqual(lsp, version, "LSP serverInfo.version disagrees with CMakeLists.txt")

@@ -8,8 +8,8 @@ from tools.fv_verify.lean4_replay_checker import replay_lean4_file
 class TestCpaC1Permissions(unittest.TestCase):
     def test_lean4_kernel_proofs_and_mutation_rejection(self) -> None:
         root = Path(__file__).resolve().parents[1]
-        u_sub = extract_stage1_unit_v2(root, "stage1/hir_modal.keel", "hir_ref_subtype")
-        u_adp = extract_stage1_unit_v2(root, "stage1/hir_modal.keel", "hir_adapt_ref")
+        u_sub = extract_stage1_unit_v2(root, "compiler/hir_modal.keel", "hir_ref_subtype")
+        u_adp = extract_stage1_unit_v2(root, "compiler/hir_modal.keel", "hir_adapt_ref")
         self.assertTrue(u_sub.coverage_complete)
         self.assertTrue(u_adp.coverage_complete)
 

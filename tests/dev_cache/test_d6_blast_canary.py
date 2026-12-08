@@ -33,7 +33,7 @@ class TestD6BlastDiffAndShadowCanary(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov920_full_pkg_") as tmp:
             pkg_dir = Path(tmp)
-            for mod_file in (REPO_ROOT / "stage1/dev_cache").glob("*.keel"):
+            for mod_file in (REPO_ROOT / "compiler/dev_cache").glob("*.keel"):
                 shutil.copy2(mod_file, pkg_dir / mod_file.name)
             test_files = sorted((REPO_ROOT / "tests/dev_cache").glob("*.keel"))
             self.assertGreaterEqual(len(test_files), 6)
@@ -96,7 +96,7 @@ class TestD6BlastDiffAndShadowCanary(unittest.TestCase):
                 if cached_obj != clean_obj:
                     quarantine_dir[action_id] = {
                         "reason": "GHOST_CACHE_MISMATCH",
-                        "culprit": "stage1/emit_helper.keel:rogue_invariant_fn",
+                        "culprit": "compiler/emit_helper.keel:rogue_invariant_fn",
                     }
         preempt_ms = (time.perf_counter_ns() - t0) / 1e6
         self.assertTrue(yielded)

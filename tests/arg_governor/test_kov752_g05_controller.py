@@ -29,7 +29,7 @@ class TestKov752G05Controller(unittest.TestCase):
                 "g04_whole_profile_ledger.keel",
                 "g05_feedback_controller.keel",
             ):
-                shutil.copy2(REPO_ROOT / "stage1/arg_governor" / name, pkg / name)
+                shutil.copy2(REPO_ROOT / "compiler/arg_governor" / name, pkg / name)
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov752_g05_controller.keel", pkg / "test_kov752_g05_controller.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(

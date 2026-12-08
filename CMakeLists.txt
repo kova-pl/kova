@@ -837,8 +837,8 @@ endfunction()
 endif()
 
 # Stage-1 compiler bootstrap
-file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/stage1/*.keel")
-list(FILTER _keel_stage1_sources EXCLUDE REGEX "/stage1/tests/")
+file(GLOB_RECURSE _keel_stage1_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/compiler/*.keel")
+list(FILTER _keel_stage1_sources EXCLUDE REGEX "/compiler/tests/")
 file(GLOB_RECURSE _keel_std_sources CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/std/*.keel")
 # A removed source drops out of DEPENDS, so track changes to the list itself.
 set(_keel_std_source_manifest "${CMAKE_CURRENT_BINARY_DIR}/keel_std_sources.txt")
@@ -1226,7 +1226,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         ENV
             "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
-        COMPILE ${_keel_stage1_bootstrap_command} build stage1/keelc_s1.keel
+        COMPILE ${_keel_stage1_bootstrap_command} build compiler/keelc_s1.keel
             --self-link "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}")
 else()
@@ -1237,7 +1237,7 @@ add_custom_command(
     COMMAND ${_keel_stage1_bootstrap_env}
             "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env} ${_keel_stage1_bootstrap_command}
-            build "stage1/keelc_s1.keel"
+            build "compiler/keelc_s1.keel"
             -o "${_keel_stage1_exe}"
             --self-link
             # Keep Debug bootstrap builds at -O0 and optimize all other configurations.
@@ -1426,7 +1426,7 @@ if(UNIX OR WIN32)
     add_custom_command(
         OUTPUT "${_keel_obsd_exe}"
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_obsd_dir}"
-        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build stage1/obsd_main.keel
+        COMMAND ${_keel_stage1_bootstrap_env} "${_keel_stage1_exe}" build compiler/obsd_main.keel
                 "--link-lib=$<TARGET_FILE:keel_rt_obs_stub>" ${_keel_obsd_tls_args} -o "${_keel_obsd_exe}"
                 "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
@@ -1632,7 +1632,7 @@ set(_keel_stage1_test_fixtures
 file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
 set(_keel_stage1_test_sources "${_keel_stage1_test_dir}/sources")
-set(_keel_stage1_test_entry "${_keel_stage1_test_sources}/stage1/stage1_test_harness.keel")
+set(_keel_stage1_test_entry "${_keel_stage1_test_sources}/compiler/stage1_test_harness.keel")
 set(_keel_self_hosted_compiler_deps kova "${_keel_stage1_exe}")
 set(_keel_stage1_test_source_deps ${_keel_bootstrap_source_deps} ${_keel_stage1_test_bundled_sources})
 set(_keel_stage2_source_deps ${_keel_bootstrap_source_deps})
@@ -1643,7 +1643,7 @@ if(KOVA_USE_EXACT_DEPFILE)
     set(_keel_self_hosted_compiler_deps "${_keel_public_exe}")
     # The original harness entry is among the fixture dependencies.
     set(_keel_stage1_test_source_deps "${_keel_rewrite_depfile}")
-    set(_keel_stage2_source_deps "${CMAKE_CURRENT_SOURCE_DIR}/stage1/keelc_s1.keel"
+    set(_keel_stage2_source_deps "${CMAKE_CURRENT_SOURCE_DIR}/compiler/keelc_s1.keel"
         "${_keel_rewrite_depfile}")
     set(_keel_stage2_rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
         ${_keel_stage_source_membership_args}
@@ -1927,7 +1927,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     keel_link_stage1("${_keel_scalar_stage2}" keelc-stage2 CGU_ARCHIVE LINK_RUNTIME_CORE
         ENV
             "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=2" "KEEL_CGU_JOBS=1"
-        COMPILE "${_keel_public_exe}" build stage1/keelc_s1.keel
+        COMPILE "${_keel_public_exe}" build compiler/keelc_s1.keel
             --self-link --opt=0
         DEPENDS ${_keel_self_hosted_compiler_deps})
 else()
@@ -1936,7 +1936,7 @@ add_custom_command(
     OUTPUT "${_keel_scalar_stage2}"
     COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_scalar_stage2_dir}"
     COMMAND ${_keel_stage1_bootstrap_env} "KEEL_CGU_COUNT=2"
-        "${_keel_public_exe}" build stage1/keelc_s1.keel
+        "${_keel_public_exe}" build compiler/keelc_s1.keel
         -o "${_keel_scalar_stage2}" --self-link --opt=0 ${depfile_arg}
     ${_keel_stage2_rewrite}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"

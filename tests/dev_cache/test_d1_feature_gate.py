@@ -31,7 +31,7 @@ class TestD1FeatureGateZeroOverhead(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov916_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copy2(REPO_ROOT / "stage1/dev_cache/feature_gate.keel", pkg_dir / "feature_gate.keel")
+            shutil.copy2(REPO_ROOT / "compiler/dev_cache/feature_gate.keel", pkg_dir / "feature_gate.keel")
             test_dst = pkg_dir / "test_feature_gate_zero_overhead.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_feature_gate_zero_overhead.keel", test_dst)
             proc = subprocess.run(

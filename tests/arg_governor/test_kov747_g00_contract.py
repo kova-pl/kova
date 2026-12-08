@@ -30,7 +30,7 @@ class TestKov747G00Contract(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=EXEC_TMP_ROOT) as tmp:
             pkg = Path(tmp) / "arg_governor"
             pkg.mkdir()
-            shutil.copy2(REPO_ROOT / "stage1/arg_governor/g00_baseline_contract.keel", pkg / "g00_baseline_contract.keel")
+            shutil.copy2(REPO_ROOT / "compiler/arg_governor/g00_baseline_contract.keel", pkg / "g00_baseline_contract.keel")
             shutil.copy2(REPO_ROOT / "tests/arg_governor/test_kov747_g00_contract.keel", pkg / "test_kov747_g00_contract.keel")
             env = dict(os.environ, TMPDIR=str(EXEC_TMP_ROOT))
             r = subprocess.run(
