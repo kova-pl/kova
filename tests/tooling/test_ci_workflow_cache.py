@@ -585,12 +585,62 @@ class WorkflowCacheTests(unittest.TestCase):
                 stage0, setup, prebuilt = (by_id[key] for key in ("stage0", "setup-kova", "prebuilt"))
                 self.assertIn('Path("bootstrap.lock")', stage0["run"])
                 self.assertIn('print("version=" + lock["stage0_version"].removeprefix("v"))', stage0["run"])
+                self.assertIn('bool(lock.get("linux_static_bootstrap_compatible", False))',
+                              stage0["run"])
                 self.assertIn('>> "$GITHUB_OUTPUT"', stage0["run"])
                 self.assertEqual(setup["with"]["version"], "${{ steps.stage0.outputs.version }}")
                 build = next(step for step in steps if step.get("name") == "Configure and build")
                 indexes = [steps.index(step) for step in (stage0, setup, prebuilt, build)]
                 self.assertEqual(indexes, sorted(indexes))
                 self.assertEqual(build["env"]["PREBUILT_KOVA"], "${{ steps.prebuilt.outputs.kova }}")
+                if name == "linux":
+                    self.assertEqual(
+                        build["env"]["LINUX_STATIC_COMPATIBLE"],
+                        "${{ steps.stage0.outputs.linux_static_compatible }}",
+                    )
+                    self.assertEqual(
+                        build["env"]["STAGE0_VERSION"],
+                        "${{ steps.stage0.outputs.version }}",
+                    )
+
+    def test_nightly_linux_static_bootstrap_contract(self):
+        jobs = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]
+        steps = jobs["linux"]["steps"]
+        stage0 = next(step for step in steps if step.get("id") == "stage0")
+        build = next(step for step in steps if step.get("name") == "Configure and build")
+        run = build["run"]
+        self.assertIn(
+            'print("linux_static_compatible=" +',
+            stage0["run"],
+        )
+        self.assertIn(
+            'bool(lock.get("linux_static_bootstrap_compatible", False))',
+            stage0["run"],
+        )
+        self.assertEqual(
+            build["env"]["LINUX_STATIC_COMPATIBLE"],
+            "${{ steps.stage0.outputs.linux_static_compatible }}",
+        )
+        self.assertIn(
+            '[[ "$LINUX_STATIC_COMPATIBLE" == "true" && -n "$PREBUILT_KOVA" ]]',
+            run,
+        )
+        self.assertIn("-DKEEL_CACHE_STAGE1_OBJECTS=ON", run)
+        self.assertIn("-DKEEL_PREBUILT_STAGE1_OBJECTS=", run)
+        self.assertIn("-DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON", run)
+        self.assertRegex(
+            run,
+            r'timeout 30 "\$BUILD_DIR/kova" __internal_llvm_worker '
+            r'"\$BUILD_DIR/\.nightly-missing-worker-probe"',
+        )
+        self.assertIn('[[ "$probe_status" -eq 69 ]]', run)
+        self.assertIn("Bootstrap path: seed-gated", run)
+        self.assertIn("Bootstrap path: seed-fallback", run)
+        self.assertIn("Skipping prebuilt Linux static bootstrap for stage0", run)
+        self.assertIn(
+            "-DKEEL_BOOTSTRAP_FROM_SEED=ON -DKOVA_PREBUILT_COMPILER= -DKEEL_CACHE_STAGE1_OBJECTS=OFF",
+            run,
+        )
 
     def assert_nightly_bootstrap(self, job_name, preset, shell, shell_setup):
         jobs = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]
@@ -657,8 +707,6 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(result.stdout.count(warning), int("prebuilt:" in failures))
 
                 prebuilt_args = [f"-DKOVA_PREBUILT_COMPILER={compiler}"]
-                if job_name == "linux":
-                    prebuilt_args.append("-DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON")
                 seed_args = ["-DKEEL_BOOTSTRAP_FROM_SEED=ON", "-DKOVA_PREBUILT_COMPILER="]
                 common_args = []
                 for call, args, existed in calls:
@@ -682,10 +730,346 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(common_args[0], common_args[-1])
 
     @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_nightly_linux_static_bootstrap_gate_and_worker_probe(self):
+        jobs = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]
+        build = next(
+            step for step in jobs["linux"]["steps"]
+            if step.get("name") == "Configure and build"
+        )
+        prebuilt_calls = ("prebuilt:configure", "prebuilt:build")
+        seed_calls = ("seed:configure", "seed:build")
+        cases = (
+            (
+                "admitted",
+                "true",
+                True,
+                "",
+                "",
+                prebuilt_calls,
+                ("prebuilt",),
+                0,
+                None,
+                False,
+            ),
+            (
+                "prebuilt-configure-fallback",
+                "true",
+                True,
+                "prebuilt:configure",
+                "",
+                ("prebuilt:configure", *seed_calls),
+                ("seed",),
+                0,
+                "build failed",
+                False,
+            ),
+            (
+                "prebuilt-build-fallback",
+                "true",
+                True,
+                "prebuilt:build",
+                "",
+                (*prebuilt_calls, *seed_calls),
+                ("seed",),
+                0,
+                "build failed",
+                False,
+            ),
+            (
+                "prebuilt-probe-fallback",
+                "true",
+                True,
+                "",
+                "prebuilt",
+                (*prebuilt_calls, *seed_calls),
+                ("prebuilt", "seed"),
+                0,
+                "worker self-exec probe failed",
+                False,
+            ),
+            (
+                "incompatible-prebuilt",
+                "false",
+                True,
+                "",
+                "",
+                seed_calls,
+                ("seed",),
+                0,
+                None,
+                True,
+            ),
+            (
+                "compatible-without-prebuilt",
+                "true",
+                False,
+                "",
+                "",
+                seed_calls,
+                ("seed",),
+                0,
+                None,
+                False,
+            ),
+            (
+                "fallback-seed-build-failure",
+                "true",
+                True,
+                "seed:build",
+                "prebuilt",
+                (*prebuilt_calls, *seed_calls),
+                ("prebuilt",),
+                1,
+                "worker self-exec probe failed",
+                False,
+            ),
+            (
+                "fallback-seed-probe-failure",
+                "true",
+                True,
+                "",
+                "prebuilt seed",
+                (*prebuilt_calls, *seed_calls),
+                ("prebuilt", "seed"),
+                1,
+                "worker self-exec probe failed",
+                False,
+            ),
+            (
+                "incompatible-seed-configure-failure",
+                "false",
+                True,
+                "seed:configure",
+                "",
+                ("seed:configure",),
+                (),
+                1,
+                None,
+                True,
+            ),
+            (
+                "incompatible-seed-build-failure",
+                "false",
+                True,
+                "seed:build",
+                "",
+                seed_calls,
+                (),
+                1,
+                None,
+                True,
+            ),
+            (
+                "incompatible-seed-probe-failure",
+                "false",
+                True,
+                "",
+                "seed",
+                seed_calls,
+                ("seed",),
+                1,
+                None,
+                True,
+            ),
+        )
+        for (
+            label,
+            compatible,
+            prebuilt,
+            failures,
+            probe_failures,
+            expected_calls,
+            expected_probes,
+            exit_code,
+            warning_reason,
+            notice_expected,
+        ) in cases:
+            with self.subTest(
+                case=label,
+                compatible=compatible,
+                prebuilt=prebuilt,
+                failures=failures,
+                probe_failures=probe_failures,
+            ), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                build_dir = root / "build dir"
+                calls_path = root / "calls.jsonl"
+                probes_path = root / "probes.jsonl"
+                fake_cmake = root / "cmake.py"
+                fake_kova = root / "fake_kova.py"
+                fake_cmake.write_text(dedent('''\
+                    import json, os, sys
+                    from pathlib import Path
+
+                    args = sys.argv[1:]
+                    build_dir = Path(os.environ["BUILD_DIR"])
+                    mode_file = build_dir / "mode"
+                    existed = build_dir.exists()
+                    if args[0] == "--preset":
+                        mode = "seed" if "-DKEEL_BOOTSTRAP_FROM_SEED=ON" in args else "prebuilt"
+                        stage = "configure"
+                        build_dir.mkdir(exist_ok=True)
+                        mode_file.write_text(mode)
+                    else:
+                        mode = mode_file.read_text()
+                        stage = "build"
+                        kova = build_dir / "kova"
+                        kova.write_text(
+                            '#!/bin/sh\\n'
+                            'exec "$TEST_PYTHON" "$TEST_KOVA" "$@"\\n'
+                        )
+                        kova.chmod(0o755)
+                    call = f"{mode}:{stage}"
+                    with Path(os.environ["TEST_CALLS"]).open("a") as log:
+                        print(json.dumps([call, args, existed]), file=log)
+                    sys.exit(int(call in os.environ["TEST_FAILURES"].split()))
+                '''), encoding="utf-8")
+                fake_kova.write_text(dedent('''\
+                    import json, os, sys
+                    from pathlib import Path
+
+                    build_dir = Path(os.environ["BUILD_DIR"])
+                    mode = (build_dir / "mode").read_text()
+                    request = Path(sys.argv[2])
+                    with Path(os.environ["TEST_PROBES"]).open("a") as log:
+                        print(json.dumps([
+                            mode, sys.argv[1], str(request), request.exists(),
+                        ]), file=log)
+                    if mode in os.environ["TEST_PROBE_FAILURES"].split():
+                        print("synthetic worker failure: " + mode, file=sys.stderr)
+                        sys.exit(7)
+                    sys.exit(69)
+                '''), encoding="utf-8")
+                compiler = str(root / "sdk dir/bin/kova") if prebuilt else ""
+                env = {
+                    **os.environ,
+                    "TEST_PYTHON": sys.executable,
+                    "TEST_CMAKE": str(fake_cmake),
+                    "TEST_KOVA": str(fake_kova),
+                    "TEST_CALLS": str(calls_path),
+                    "TEST_PROBES": str(probes_path),
+                    "TEST_FAILURES": failures,
+                    "TEST_PROBE_FAILURES": probe_failures,
+                    "BUILD_DIR": str(build_dir),
+                    "PREBUILT_KOVA": compiler,
+                    "LINUX_STATIC_COMPATIBLE": compatible,
+                    "STAGE0_VERSION": "0.4.3",
+                    "BRIDGE_LIB": str(root / "cache dir/bridge.a") if prebuilt else "",
+                    "RUNTIME_DIR": str(root / "cache dir/runtime") if prebuilt else "",
+                    "GITHUB_WORKSPACE": tmp,
+                    "KOVA_MUSL_SYSROOT": str(root / "musl sysroot"),
+                    "LLVM_ROOT": str(root / "llvm sdk"),
+                }
+                script = root / "build.sh"
+                script.write_text(
+                    'timeout() { shift; "$@"; }\n'
+                    'cmake() { "$TEST_PYTHON" "$TEST_CMAKE" "$@"; }\n'
+                    + build["run"],
+                    encoding="utf-8",
+                )
+                result = subprocess.run(
+                    ["bash", "-e", "-o", "pipefail", str(script)],
+                    cwd=root,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, exit_code, output)
+
+                calls = [
+                    json.loads(line)
+                    for line in calls_path.read_text().splitlines()
+                ]
+                self.assertEqual(
+                    tuple(call for call, _, _ in calls),
+                    expected_calls,
+                )
+                prebuilt_args = (
+                    "-DKEEL_CACHE_STAGE1_OBJECTS=ON",
+                    "-DKEEL_PREBUILT_STAGE1_OBJECTS=",
+                    f"-DKOVA_PREBUILT_COMPILER={compiler}",
+                    "-DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON",
+                )
+                seed_args = (
+                    "-DKEEL_BOOTSTRAP_FROM_SEED=ON",
+                    "-DKOVA_PREBUILT_COMPILER=",
+                    "-DKEEL_CACHE_STAGE1_OBJECTS=OFF",
+                )
+                for call, args, existed in calls:
+                    if call.endswith(":build"):
+                        self.assertEqual(args, ["--build", str(build_dir)])
+                        continue
+                    self.assertFalse(existed, call)
+                    self.assertEqual(
+                        args[:4],
+                        ["--preset", "linux-x64-release", "-B", str(build_dir)],
+                    )
+                    expected_args = prebuilt_args if call.startswith("prebuilt:") else seed_args
+                    for argument in expected_args:
+                        self.assertIn(argument, args, call)
+
+                probes = [
+                    json.loads(line)
+                    for line in probes_path.read_text().splitlines()
+                ] if probes_path.exists() else []
+                self.assertEqual(tuple(probe[0] for probe in probes), expected_probes)
+                for mode, command, request, existed in probes:
+                    self.assertIn(mode, {"prebuilt", "seed"})
+                    self.assertEqual(command, "__internal_llvm_worker")
+                    self.assertEqual(
+                        Path(request),
+                        build_dir / ".nightly-missing-worker-probe",
+                    )
+                    self.assertFalse(existed)
+
+                self.assertIn("Bootstrap path:", result.stdout)
+                if warning_reason is None:
+                    self.assertNotIn("::warning::Prebuilt Kova bootstrap", result.stdout)
+                else:
+                    warning = (
+                        f"::warning::Prebuilt Kova bootstrap ({compiler}) failed "
+                        f"({warning_reason}); cleaning build dir and falling back to "
+                        "KEEL_BOOTSTRAP_FROM_SEED=ON"
+                    )
+                    self.assertEqual(result.stdout.count(warning), 1)
+                notice = (
+                    "::notice::Skipping prebuilt Linux static bootstrap for stage0 v0.4.3 "
+                    "(linux_static_bootstrap_compatible=false); building cleanly from "
+                    "KEEL_BOOTSTRAP_FROM_SEED=ON"
+                )
+                if notice_expected:
+                    self.assertEqual(result.stdout.count(notice), 1)
+                else:
+                    self.assertNotIn(notice, result.stdout)
+                if label == "admitted":
+                    self.assertIn("Bootstrap path: prebuilt selected", result.stdout)
+                elif warning_reason is not None:
+                    self.assertIn("Bootstrap path: seed-fallback", result.stdout)
+                else:
+                    self.assertIn("Bootstrap path: seed-gated", result.stdout)
+                if exit_code == 0:
+                    self.assertIn(
+                        "Stage-1 worker self-exec probe passed (exit 69).",
+                        result.stdout,
+                    )
+                for mode in expected_probes:
+                    if mode in probe_failures.split():
+                        self.assertIn(
+                            f"synthetic worker failure: {mode}",
+                            result.stdout,
+                        )
+                        self.assertIn(
+                            "expected exit 69, got 7",
+                            result.stdout,
+                        )
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
     def test_nightly_posix_bootstrap_fallback(self):
-        for name, preset in (("linux", "linux-x64-release"), ("macos-arm64", "macos-arm64-release")):
-            self.assert_nightly_bootstrap(name, preset, ["bash", "-e", "-o", "pipefail"],
-                                          'cmake() { "$TEST_PYTHON" "$TEST_CMAKE" "$@"; }\n')
+        self.assert_nightly_bootstrap(
+            "macos-arm64", "macos-arm64-release", ["bash", "-e", "-o", "pipefail"],
+            'cmake() { "$TEST_PYTHON" "$TEST_CMAKE" "$@"; }\n',
+        )
 
     @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
     def test_nightly_windows_bootstrap_fallback(self):

@@ -162,6 +162,7 @@ jobs:
 
           lock = json.loads(Path("bootstrap.lock").read_text(encoding="utf-8"))
           print("version=" + lock["stage0_version"].removeprefix("v"))
+          print("linux_static_compatible=" + str(bool(lock.get("linux_static_bootstrap_compatible", False))).lower())
           PY
 
       - &setup-kova
@@ -294,6 +295,8 @@ jobs:
       - name: Configure and build
         env: &nightly-build-env
           PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
+          LINUX_STATIC_COMPATIBLE: ${{ steps.stage0.outputs.linux_static_compatible }}
+          STAGE0_VERSION: ${{ steps.stage0.outputs.version }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
           BRIDGE_LIB: ${{ steps.restore-bridge.outputs.bridge_lib }}
           RUNTIME_DIR: ${{ steps.restore-runtime.outputs.runtime_dir }}
@@ -323,14 +326,54 @@ jobs:
             cmake --preset linux-x64-release -B "$BUILD_DIR" "${cache_args[@]}" "$@" &&
               cmake --build "$BUILD_DIR"
           }
-          if [[ -n "$PREBUILT_KOVA" ]]; then
-            if build_nightly "-DKOVA_PREBUILT_COMPILER=$PREBUILT_KOVA" -DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON; then
-              exit 0
+          probe_stage1_worker() {
+            local stderr_file="$BUILD_DIR/.nightly-worker-probe.stderr"
+            local probe_status=0
+            rm -rf -- "$BUILD_DIR/.nightly-missing-worker-probe"
+            : > "$stderr_file"
+            timeout 30 "$BUILD_DIR/kova" __internal_llvm_worker "$BUILD_DIR/.nightly-missing-worker-probe" \
+              >/dev/null 2>"$stderr_file" || probe_status=$?
+            if [[ "$probe_status" -eq 69 ]]; then
+              echo "Stage-1 worker self-exec probe passed (exit 69)."
+              rm -f "$stderr_file"
+              return 0
             fi
-            echo "::warning::Prebuilt Kova bootstrap ($PREBUILT_KOVA) failed; cleaning build dir and falling back to KEEL_BOOTSTRAP_FROM_SEED=ON"
+            echo "Stage-1 worker self-exec probe failed: expected exit 69, got $probe_status."
+            echo "Stage-1 worker self-exec stderr:"
+            if [[ -s "$stderr_file" ]]; then
+              sed -n '1,20p' "$stderr_file"
+            else
+              echo "(no stderr)"
+            fi
+            rm -f "$stderr_file"
+            return 1
+          }
+          if [[ "$LINUX_STATIC_COMPATIBLE" == "true" && -n "$PREBUILT_KOVA" ]]; then
+            echo "Bootstrap path: prebuilt (linux_static_bootstrap_compatible=true; trying $PREBUILT_KOVA)"
+            if build_nightly \
+              -DKEEL_CACHE_STAGE1_OBJECTS=ON \
+              -DKEEL_PREBUILT_STAGE1_OBJECTS= \
+              "-DKOVA_PREBUILT_COMPILER=$PREBUILT_KOVA" \
+              -DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON; then
+              if probe_stage1_worker; then
+                echo "Bootstrap path: prebuilt selected (build and Stage-1 worker self-exec probe passed)"
+                exit 0
+              fi
+              failure_reason="worker self-exec probe failed"
+            else
+              failure_reason="build failed"
+            fi
+            echo "Bootstrap path: seed-fallback (prebuilt attempt failed: $failure_reason)"
+            echo "::warning::Prebuilt Kova bootstrap ($PREBUILT_KOVA) failed ($failure_reason); cleaning build dir and falling back to KEEL_BOOTSTRAP_FROM_SEED=ON"
             rm -rf "$BUILD_DIR"
+          elif [[ "$LINUX_STATIC_COMPATIBLE" != "true" ]]; then
+            echo "Bootstrap path: seed-gated (linux_static_bootstrap_compatible=false; prebuilt Kova not attempted)"
+            echo "::notice::Skipping prebuilt Linux static bootstrap for stage0 v${STAGE0_VERSION} (linux_static_bootstrap_compatible=false); building cleanly from KEEL_BOOTSTRAP_FROM_SEED=ON"
+          else
+            echo "Bootstrap path: seed-gated (linux_static_bootstrap_compatible=true but no prebuilt Kova was resolved)"
           fi
-          build_nightly -DKEEL_BOOTSTRAP_FROM_SEED=ON -DKOVA_PREBUILT_COMPILER=
+          build_nightly -DKEEL_BOOTSTRAP_FROM_SEED=ON -DKOVA_PREBUILT_COMPILER= -DKEEL_CACHE_STAGE1_OBJECTS=OFF
+          probe_stage1_worker
 
       - &save-objects
         name: Save the C/C++ object cache
