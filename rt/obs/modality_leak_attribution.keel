@@ -1,0 +1,49 @@
+//! R12 / C12: Per-Modality Zero-Overhead Memory Leak Attribution & Online Circuit Breaker (KOV-109, KOV-1149..1152).
+//! Uses modality-native aggregate counters (0 bytes per-object header in Release) and trips Budget quarantine
+//! before OOM. Unbounded cyclic graph without WeakId or Budget quota fails compile check E0997.
+
+package rt_obs_modality_leak
+
+pub const DIAG_E0997_UNBOUNDED_STRONG_CYCLE_WITHOUT_WEAK_OR_BUDGET: i32 = 997
+
+pub const MODALITY_ARENA: i32 = 1
+pub const MODALITY_ENTITY_POOL: i32 = 2
+pub const MODALITY_SHARED_BUFFER: i32 = 3
+pub const MODALITY_LOCAL_GC: i32 = 4
+
+pub const CIRCUIT_HEALTHY: i32 = 0
+pub const CIRCUIT_WARN_SLOPE: i32 = 1
+pub const CIRCUIT_QUARANTINED_STOP_LOSS: i32 = 2
+
+pub struct ModalityTelemetryWindow {
+    pub modality_kind: i32,
+    pub subsystem_tag_id: u32,
+    pub arena_unreset_epochs: u32,
+    pub pool_stale_lease_epochs: u32,
+    pub budget_used_bytes: i64,
+    pub budget_hard_cap_bytes: i64,
+    pub monotonic_growth_windows: u32,
+}
+
+pub fn evaluate_modality_leak_circuit(w: ModalityTelemetryWindow) -> i32 {
+    if w.budget_hard_cap_bytes > 0 && w.budget_used_bytes >= w.budget_hard_cap_bytes {
+        return CIRCUIT_QUARANTINED_STOP_LOSS
+    }
+    if w.modality_kind == MODALITY_ARENA && w.arena_unreset_epochs >= 8 {
+        return CIRCUIT_QUARANTINED_STOP_LOSS
+    }
+    if w.modality_kind == MODALITY_ENTITY_POOL && w.pool_stale_lease_epochs >= 16 {
+        return CIRCUIT_QUARANTINED_STOP_LOSS
+    }
+    if w.monotonic_growth_windows >= 6 {
+        return CIRCUIT_WARN_SLOPE
+    }
+    return CIRCUIT_HEALTHY
+}
+
+pub fn check_bounded_graph_cycle_contract(has_strong_cycle: bool, has_weak_back_edge: bool, has_budget_cap: bool) -> i32 {
+    if has_strong_cycle && !has_weak_back_edge && !has_budget_cap {
+        return DIAG_E0997_UNBOUNDED_STRONG_CYCLE_WITHOUT_WEAK_OR_BUDGET
+    }
+    return 0
+}

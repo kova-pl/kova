@@ -1,0 +1,88 @@
+//! C3 & C8 Verified Columnar Layout (`StringView16`, `ValidatedFrame`) & `ExternalBufferCapsule` (at-most-once FFI/mmap release).
+
+package std.bytes
+
+pub enum FrameVerifyErr {
+    TruncatedHeader,
+    MisalignedPayload,
+    OutOfBoundsColumn,
+    MutableExternalMappingForbidden,
+    CapsuleAlreadyReleased,
+}
+
+// German-style 16-byte string view: 4B len + 4B inline prefix + 8B payload/offset token.
+pub struct StringView16 {
+    pub length: u32,
+    pub prefix4: u32,
+    pub block_id_or_inline8: u64,
+}
+
+// Validated immutable frame handle carrying proven range, alignment, and keepalive witnesses.
+pub struct ValidatedFrame {
+    pub alloc_id: u64,
+    pub byte_len: usize,
+    pub base_alignment: usize,
+    pub schema_version: u32,
+}
+
+impl ValidatedFrame {
+    pub fn validate(alloc_id: u64, byte_len: usize, base_alignment: usize, schema_version: u32) -> Result[ValidatedFrame, FrameVerifyErr] {
+        if byte_len < 16 { return Err(FrameVerifyErr.TruncatedHeader) }
+        if base_alignment < 8 || (base_alignment & (base_alignment - 1)) != 0 {
+            return Err(FrameVerifyErr.MisalignedPayload)
+        }
+        return Ok(ValidatedFrame {
+            alloc_id: alloc_id,
+            byte_len: byte_len,
+            base_alignment: base_alignment,
+            schema_version: schema_version,
+        })
+    }
+
+    pub fn verify_column_window(self, byte_offset: usize, elem_count: usize, elem_size: usize, elem_align: usize) -> Result[usize, FrameVerifyErr] {
+        if elem_align == 0 || self.base_alignment < elem_align || (byte_offset % elem_align) != 0 {
+            return Err(FrameVerifyErr.MisalignedPayload)
+        }
+        let Some(span_bytes) = elem_count.checked_mul(elem_size) else {
+            return Err(FrameVerifyErr.OutOfBoundsColumn)
+        }
+        let Some(end_offset) = byte_offset.checked_add(span_bytes) else {
+            return Err(FrameVerifyErr.OutOfBoundsColumn)
+        }
+        if end_offset > self.byte_len {
+            return Err(FrameVerifyErr.OutOfBoundsColumn)
+        }
+        return Ok(span_bytes)
+    }
+}
+
+pub const EXT_CAPSULE_ACTIVE: i32 = 1
+pub const EXT_CAPSULE_RELEASED: i32 = 2
+
+// Single TCB wrapper for Arrow C Stream / sealed read-only mmap buffers (KOV-1138 / E0982).
+pub struct ExternalBufferCapsule {
+    pub release_cookie: u64,
+    pub byte_len: usize,
+    pub state: i32,
+}
+
+impl ExternalBufferCapsule {
+    pub fn import_immutable(release_cookie: u64, byte_len: usize, is_writable_shared_mmap: bool) -> Result[ExternalBufferCapsule, FrameVerifyErr] {
+        if is_writable_shared_mmap {
+            return Err(FrameVerifyErr.MutableExternalMappingForbidden)
+        }
+        return Ok(ExternalBufferCapsule {
+            release_cookie: release_cookie,
+            byte_len: byte_len,
+            state: EXT_CAPSULE_ACTIVE,
+        })
+    }
+
+    pub fn release_once(mut self) -> Result[bool, FrameVerifyErr] {
+        if self.state != EXT_CAPSULE_ACTIVE {
+            return Err(FrameVerifyErr.CapsuleAlreadyReleased)
+        }
+        self.state = EXT_CAPSULE_RELEASED
+        return Ok(true)
+    }
+}

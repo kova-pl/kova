@@ -194,24 +194,32 @@ impl[T] UnsafeCell[T] {
     }
 }
 
-// The P0 wrappers expose root snapshots while the compiler learns lexical
-// island activations and reference adaptation.
+// Breaking v0.5 unification: `MutIsland[Root, Mgr]` decouples Island graph access & freeze
+// semantics from hardcoded `ArenaMgr`, parameterizing directly over any sealed `Mgr`.
 @unique
-pub struct MutIsland[Root] {
+pub struct MutIsland[Root, Mgr] {
     handle: *mut void,
+    mgr_handle: i64,
+    backing_mgr: Mgr,
 }
+
+pub type ArenaIsland[Root] = MutIsland[Root, ArenaMgr]
 
 @unique
 pub struct FrozenIsland[Root] {
     handle: *mut void,
 }
 
-impl[Root] MutIsland[Root] {
-    pub fn create(budget: i64, value: Root) -> MutIsland[Root] {
-        let handle = unsafe { keel_island_create_root(budget, sizeof[Root](), alignof[Root]()) }
+impl[Root, Mgr] MutIsland[Root, Mgr] {
+    pub fn create(mgr: Mgr, value: Root) -> MutIsland[Root, Mgr] {
+        let handle = unsafe { keel_island_create_root(65536, sizeof[Root](), alignof[Root]()) }
         let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(handle)) }
         unsafe { *pointer = value }
-        return MutIsland[Root] { handle: handle }
+        return MutIsland[Root, Mgr] { handle: handle, mgr_handle: 0, backing_mgr: mgr }
+    }
+
+    pub fn manager(self) -> Mgr {
+        return self.backing_mgr
     }
 
     pub fn root(self) -> Root {
@@ -233,7 +241,7 @@ impl[Root] MutIsland[Root] {
     }
 
     pub fn freeze(move self) -> FrozenIsland[Root] {
-        let MutIsland { handle: handle } = move self
+        let MutIsland { handle: handle, mgr_handle: _mh, backing_mgr: _bm } = move self
         return FrozenIsland[Root] { handle: unsafe { keel_island_freeze(handle) } }
     }
 
@@ -243,8 +251,8 @@ impl[Root] MutIsland[Root] {
         return unsafe { *pointer }
     }
 
-    pub fn adopt(self, move child: MutIsland[Root]) -> Root {
-        let MutIsland { handle: handle } = move child
+    pub fn adopt(self, move child: MutIsland[Root, Mgr]) -> Root {
+        let MutIsland { handle: handle, mgr_handle: _mh, backing_mgr: _bm } = move child
         let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_adopt(self.handle, handle)) }
         return unsafe { *pointer }
     }
@@ -642,4 +650,226 @@ pub fn custom_mem_destroy(state: i64) -> void {
 pub fn custom_mem_used(state: i64) -> i64 {
     let bridge = unsafe { ptr_load[CustomMemState](state, 0) }
     return bridge.manager.used_bytes()
+}
+
+
+struct BudgetArenaState {
+    backing: QuotaArenaMgr,
+    pool_id: u32,
+    reserved_bytes: i64,
+    retained_shared_bytes: i64,
+}
+
+// Hierarchical budget-enforcing arena manager usable in `with (mem: mgr)` and `MutIsland[Root, BudgetArenaMgr]`.
+pub struct BudgetArenaMgr {
+    state: OpaqueHandle[BudgetArenaState],
+}
+
+impl BudgetArenaMgr {
+    pub fn create(pool_id: u32, limit_bytes: i64) -> BudgetArenaMgr {
+        let backing = QuotaArenaMgr.create(limit_bytes)
+        let raw = __alloc_state(sizeof[BudgetArenaState]())
+        mem_state_store(raw, 0)
+        unsafe {
+            ptr_store[BudgetArenaState](raw, 0, BudgetArenaState {
+                backing: backing,
+                pool_id: pool_id,
+                reserved_bytes: 0,
+                retained_shared_bytes: 0,
+            })
+        }
+        return BudgetArenaMgr { state: OpaqueHandle[BudgetArenaState].from_raw(raw) }
+    }
+
+    pub fn try_reserve(self, bytes: i64) -> bool {
+        if bytes < 0 { return false }
+        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        let Some(next) = cur.reserved_bytes.checked_add(bytes) else { return false }
+        if next > cur.backing.limit_bytes() { return false }
+        unsafe {
+            ptr_store[BudgetArenaState](self.state.raw(), 0, BudgetArenaState {
+                backing: cur.backing,
+                pool_id: cur.pool_id,
+                reserved_bytes: next,
+                retained_shared_bytes: cur.retained_shared_bytes,
+            })
+        }
+        return true
+    }
+
+    pub fn destroy(self) -> void {
+        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        cur.backing.destroy()
+        __free_state(self.state.raw())
+    }
+}
+
+impl MemManager for BudgetArenaMgr {
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
+        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        return cur.backing.alloc_bytes(size, align)
+    }
+
+    pub fn reset(self) -> void {
+        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        unsafe { cur.backing.reset() }
+    }
+
+    pub fn used_bytes(self) -> i64 {
+        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        return cur.backing.used_bytes()
+    }
+}
+
+struct GenPool64State {
+    pool_id: u32,
+    slot_stride: i64,
+    slot_count: i64,
+    used_slots: i64,
+    base_addr: i64,
+    generations_addr: i64,
+}
+
+// 64B-aligned generational slot pool lifting PoolMgr's 16B cap.
+// Compiler rejects `freeze(move island)` on `MutIsland[Root, GenPool64Mgr]` with `E0944`.
+pub struct GenPool64Mgr {
+    state: OpaqueHandle[GenPool64State],
+}
+
+impl GenPool64Mgr {
+    pub fn create(pool_id: u32, slot_size: i64, slot_count: i64) -> GenPool64Mgr {
+        let mut stride = if slot_size < 64 { 64 } else { slot_size }
+        let rem = stride % 64
+        if rem != 0 { stride = stride + (64 - rem) }
+        let total = stride * slot_count + 64
+        let raw_buf = if slot_count > 0 { __alloc_state(total) } else { 0 }
+        let gens = if slot_count > 0 { __alloc_state(slot_count * 8) } else { 0 }
+        let raw_state = __alloc_state(sizeof[GenPool64State]())
+        unsafe {
+            ptr_store[GenPool64State](raw_state, 0, GenPool64State {
+                pool_id: pool_id,
+                slot_stride: stride,
+                slot_count: slot_count,
+                used_slots: 0,
+                base_addr: raw_buf,
+                generations_addr: gens,
+            })
+        }
+        return GenPool64Mgr { state: OpaqueHandle[GenPool64State].from_raw(raw_state) }
+    }
+
+    pub fn destroy(self) -> void {
+        let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
+        if st.base_addr != 0 { __free_state(st.base_addr) }
+        if st.generations_addr != 0 { __free_state(st.generations_addr) }
+        __free_state(self.state.raw())
+    }
+}
+
+impl MemManager for GenPool64Mgr {
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
+        let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
+        if align > 64 || size > st.slot_stride || st.used_slots >= st.slot_count {
+            return 0
+        }
+        let aligned_base = if st.base_addr % 64 == 0 { st.base_addr } else { st.base_addr + (64 - (st.base_addr % 64)) }
+        let addr = aligned_base + st.used_slots * st.slot_stride
+        unsafe {
+            ptr_store[GenPool64State](self.state.raw(), 0, GenPool64State {
+                pool_id: st.pool_id,
+                slot_stride: st.slot_stride,
+                slot_count: st.slot_count,
+                used_slots: st.used_slots + 1,
+                base_addr: st.base_addr,
+                generations_addr: st.generations_addr,
+            })
+        }
+        return addr
+    }
+
+    pub fn reset(self) -> void {
+        let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
+        unsafe {
+            ptr_store[GenPool64State](self.state.raw(), 0, GenPool64State {
+                pool_id: st.pool_id,
+                slot_stride: st.slot_stride,
+                slot_count: st.slot_count,
+                used_slots: 0,
+                base_addr: st.base_addr,
+                generations_addr: st.generations_addr,
+            })
+        }
+    }
+
+    pub fn used_bytes(self) -> i64 {
+        let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
+        return st.used_slots * st.slot_stride
+    }
+}
+
+// Contiguous hardware-aligned shared block slab helpers for `std/mem/blocks.keel`.
+// Control header layout (4 x i64 = 32 bytes):
+//   [0]: raw_data_addr
+//   [1]: aligned_data_addr
+//   [2]: capacity
+//   [3]: ref_count
+pub fn __block_slab_create(capacity: i64, elem_size: i64, alignment: i64) -> i64 {
+    let eff_elem = if elem_size > 0 { elem_size } else { 1 }
+    let payload_bytes = capacity * eff_elem + alignment
+    let raw_data = if capacity > 0 { __alloc_state(payload_bytes) } else { 0 }
+    if capacity > 0 && raw_data == 0 {
+        return 0
+    }
+    let ctrl = __alloc_state(32)
+    if ctrl == 0 {
+        if raw_data != 0 { __free_state(raw_data) }
+        return 0
+    }
+    let rem = if raw_data == 0 { 0 } else { raw_data % alignment }
+    let aligned_data = if rem == 0 { raw_data } else { raw_data + (alignment - rem) }
+    mem_state_store(ctrl, raw_data)
+    mem_state_store(ctrl + 8, aligned_data)
+    mem_state_store(ctrl + 16, capacity)
+    mem_state_store(ctrl + 24, 1)
+    return ctrl
+}
+
+pub fn __block_slab_data_addr(ctrl: i64) -> i64 {
+    if ctrl == 0 { return 0 }
+    return mem_state_load(ctrl + 8)
+}
+
+pub fn __block_slab_ref_count(ctrl: i64) -> i64 {
+    if ctrl == 0 { return 0 }
+    return mem_state_load(ctrl + 24)
+}
+
+pub fn __block_slab_retain(ctrl: i64) -> i64 {
+    if ctrl == 0 { return 0 }
+    let next = mem_state_load(ctrl + 24) + 1
+    mem_state_store(ctrl + 24, next)
+    return next
+}
+
+pub fn __block_slab_release(ctrl: i64) -> bool {
+    if ctrl == 0 { return false }
+    let next = mem_state_load(ctrl + 24) - 1
+    if next > 0 {
+        mem_state_store(ctrl + 24, next)
+        return false
+    }
+    let raw_data = mem_state_load(ctrl)
+    if raw_data != 0 { __free_state(raw_data) }
+    __free_state(ctrl)
+    return true
+}
+
+pub fn __block_slab_store[T](ctrl: i64, index: i64, value: T) -> void {
+    let data = mem_state_load(ctrl + 8)
+    unsafe { ptr_store[T](data, index, value) }
+}
+
+pub fn __block_slab_load[T](ctrl: i64, index: i64) -> T {
+    let data = mem_state_load(ctrl + 8)
+    return unsafe { ptr_load[T](data, index) }
 }

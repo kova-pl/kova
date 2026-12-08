@@ -232,6 +232,17 @@ fn parse_primary(st: CompilerState) -> String {
                 lookup_type_alias(st, name) != 0 ||
                 lookup_function_template(st, name) != 0
         }
+        if !compiler_builtin && var_id < 0 && str_eq(name, "bind") && at_kw(st, "mut") {
+            advance(st)
+            if peek_kind(st) == 91 { skip_type_arguments(st) }
+            if consume_kind(st, 40) {
+                let _discard = collect_arguments(st, "bind", 0, 0, operand_list(), false)
+            }
+            report_error_at(st, pos, "E0995",
+                "[HIR_VOM_MUTABLE_BIND_FORBIDDEN] mutable virtual projection `bind mut[T]` is permanently rejected; repair: mutate entities via `store.modify(id, |mut e| ...)` or `store.modify_pair(...)`")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
         if peek_kind(st) == 91 && generic_suffix {
             let parameters: i64 = if compiler_builtin { 0 } else { named_generic_parameters(st, name) }
             type_args = parse_parameter_arguments(st, parameters, 0)
@@ -1224,6 +1235,10 @@ fn parse_call(st: CompilerState, pos: i64, name: String, type_args: i64, importe
     if str_eq(name, "sizeof") {
         return parse_sizeof(st, pos, type_args)
     }
+    if str_eq(name, "bind") && (compiler_builtin || (lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0)) {
+        if !compiler_builtin { note_builtin_call_fallback(st, name) }
+        return parse_bind_projection(st, pos, type_args)
+    }
     if is_pointer_conversion(name) && (compiler_builtin ||
         (lookup_fn(st, name) < 0 && lookup_function_template(st, name) == 0)) {
         if !compiler_builtin { note_builtin_call_fallback(st, name) }
@@ -2168,7 +2183,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         }
     }
     if instance {
-        if explicit == 0 && str_eq(name, "evacuate") && is_arena_manager(st, owner) {
+        if explicit == 0 && str_eq(name, "evacuate") && (is_arena_manager(st, owner) || is_custom_mem_manager(st, owner)) {
             return parse_evacuation(st, pos, receiver, true)
         }
         let builtin: String = parse_builtin_method(st, pos, receiver_ty, receiver, name, explicit)
@@ -3227,6 +3242,11 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     if !expect_kind(st, 61, "`=` in a variable declaration") {
         return
     }
+    if is_mut != 0 && peek_kind(st) == 1 && str_eq(peek_text(st), "bind") && peek_kind_at(st, 1) == 91 {
+        report_error_at(st, name_pos, "E0930",
+            "[HIR_VOM_READONLY_PROJECTION] read-only `bind[T]` projection cannot be bound to `let mut`; repair: use immutable `let " +
+            token_text(st, name_pos) + " = bind[...](...)`")
+    }
     if peek_kind(st) == 1 && str_eq(peek_text(st), "meta") && peek_kind_at(st, 1) == 46 &&
         str_eq(token_text(st, cur_pos(st) + 2), "builder") && !using_slot {
         parse_builder_decl(st, name_pos, ty)
@@ -4073,7 +4093,11 @@ fn parse_with(st: CompilerState) -> String {
                         report_error_at(st, pos, "E0732", "duplicate context binding `mem`")
                     }
                     let _seen: i64 = ivec_push(seen, 9)
-                    write_state_cell(st.arena_evacuation_frame, 0)
+                    let custom_binding = operand_binding(st, raw, false)
+                    arena_evacuation = ivec_new()
+                    let _custom_dst = ivec_push(arena_evacuation, evacuation_destination())
+                    let _custom_own = ivec_push(arena_evacuation, if custom_binding >= 0 { ivec_get(st.var_positions, custom_binding) } else { -1 })
+                    write_state_cell(st.arena_evacuation_frame, arena_evacuation)
                     write_state_cell(st.arena_context, 0)
                     write_state_cell(st.island_memory, 0)
                     write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
@@ -4124,7 +4148,11 @@ fn parse_with(st: CompilerState) -> String {
                 let _value: i64 = svec_push(values, raw)
                 let _id: i64 = ivec_push(ids, ty)
                 write_state_cell(st.arena_context, 0)
-                write_state_cell(st.arena_evacuation_frame, 0)
+                let custom_binding = operand_binding(st, raw, false)
+                arena_evacuation = ivec_new()
+                let _custom_dst = ivec_push(arena_evacuation, evacuation_destination())
+                let _custom_own = ivec_push(arena_evacuation, if custom_binding >= 0 { ivec_get(st.var_positions, custom_binding) } else { -1 })
+                write_state_cell(st.arena_evacuation_frame, arena_evacuation)
                 write_state_cell(st.island_memory, 0)
                 write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
             } else {
@@ -5428,11 +5456,18 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     ivec_set(st.var_island_origins, base, frame)
     let handle = new_temporary(st)
     let ticket = new_temporary(st)
+    let island_args = aggregate_arguments(st, receiver_ty)
+    let custom_backed = ivec_len(island_args) > 1 && !is_arena_manager(st, ivec_get(island_args, 1))
     let mut manager = "none"
     if writable {
-        write_state_cell(st.island_header_used, 1)
-        let header = stack_reinterpret(st, pos, "island_header", "(var " + handle + ")", "ref:struct:$island.header")
-        manager = island_arena_operand(st, "(field " + header + " manager 2)")
+        if custom_backed {
+            let mgr_field = lookup_member(st, receiver_ty, "mgr_handle")
+            manager = "(field " + receiver + " mgr_handle " + i64_text(mgr_field) + ")"
+        } else {
+            write_state_cell(st.island_header_used, 1)
+            let header = stack_reinterpret(st, pos, "island_header", "(var " + handle + ")", "ref:struct:$island.header")
+            manager = island_arena_operand(st, "(field " + header + " manager 2)")
+        }
     }
     let prior_loop = read_state_cell(st.loop_depth)
     let prior_return = read_state_cell(st.island_return)
@@ -5525,13 +5560,25 @@ fn parse_island_freeze(st: CompilerState, pos: i64) -> String {
     let source = get_last_ty(st)
     let _close = expect_kind(st, TOK_RPAREN, "`)` after freeze operand")
     if !declaration_in_package(st, source, "std.mem", "MutIsland") {
-        report_error_at(st, source_pos, "E0902", "freeze requires a MutIsland")
+        report_error_at(st, source_pos, "E0902", "freeze requires a MutIsland[Root, Mgr]")
+    } else {
+        let island_args = aggregate_arguments(st, source)
+        if ivec_len(island_args) > 1 {
+            let mgr_name = aggregate_base_name(st, ivec_get(island_args, 1))
+            if str_eq(mgr_name, "PoolMgr") || str_eq(mgr_name, "GenPool64Mgr") {
+                report_error_at(st, source_pos, "E0944",
+                    "[HIR_MEM_MODALITY_MATRIX] cannot bulk-freeze slot-reclaimable `MutIsland[Root, " +
+                    mgr_name + "]`; repair: back freezable object graphs with `ArenaMgr`, `QuotaArenaMgr`, or `BudgetArenaMgr`")
+            }
+        }
     }
     if error_count(st) != start_errors {
         set_last_ty(st, -1)
         return "(void)"
     }
-    let result = instantiate_aggregate(st, pos, "FrozenIsland", aggregate_arguments(st, source))
+    let freeze_root_args = ivec_new()
+    let _root_arg = ivec_push(freeze_root_args, ivec_get(aggregate_arguments(st, source), 0))
+    let result = instantiate_aggregate(st, pos, "FrozenIsland", freeze_root_args)
     if result < 0 {
         set_last_ty(st, -1)
         return "(void)"
@@ -5580,4 +5627,118 @@ fn parse_island_transfer(st: CompilerState, pos: i64, destination: i64, receiver
         hir_kir_island_handle(source_value, lookup_member(st, source, "handle")))
     set_last_ty(st, result)
     return stack_reinterpret(st, pos, "island_transfer", call, ty_to_kir(st, result))
+}
+
+
+fn parse_bind_projection(st: CompilerState, pos: i64, type_args: i64) -> String {
+    if type_args == 0 || ivec_len(type_args) != 1 {
+        let _discard = collect_arguments(st, "bind", 0, 0, operand_list(), false)
+        report_error_at(st, pos, "E0935",
+            "[HIR_VOM_TARGET_ADMISSION] `bind[T](...)` requires exactly one concrete struct target type; repair: write `bind[TargetStruct](field: expr, ...)`")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let ty: i64 = ivec_get(type_args, 0)
+    if !is_struct_type(st, ty) || type_is_unique(st, ty) {
+        let _discard = collect_arguments(st, "bind", 0, 0, operand_list(), false)
+        report_error_at(st, pos, "E0935",
+            "[HIR_VOM_TARGET_ADMISSION] `bind[T]` target `" + type_name(st, ty) +
+            "` must be a non-`@unique` struct; repair: project into a plain value/DTO struct")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let name: String = aggregate_name(st, ty)
+    let decl_pos: i64 = ivec_get(aggregate_entry(st, ty), 0)
+    let owner: i64 = token_package(st, decl_pos)
+    if !same_package(st, token_package(st, pos), owner) {
+        if annotation_named(st, decl_pos - 1, "invariant") != 0 {
+            report_error_at(st, pos, "E0935",
+                "[HIR_VOM_INVARIANT_SEAL] cannot `bind[" + name + "]` across package boundaries because `" +
+                name + "` carries an `@invariant` seal; repair: construct via `" + name + "`'s public constructor")
+        }
+        let flags: i64 = ivec_get(aggregate_entry(st, ty), 8)
+        let mut fi: i64 = 0
+        while fi < ivec_len(flags) {
+            if !has_decl_flag(ivec_get(flags, fi), 16) {
+                let priv_field: String = svec_get(member_names(st, ty), fi)
+                report_error_at(st, pos, "E0935",
+                    "[HIR_VOM_PRIVATE_FIELD] cannot `bind[" + name + "]` with private field `" + priv_field +
+                    "` outside package `" + svec_get(st.module_packages, owner) + "`")
+                break
+            }
+            fi += 1
+        }
+    }
+    let seen: i64 = ivec_new()
+    let names: i64 = member_names(st, ty)
+    let types: i64 = member_types(st, ty)
+    let ordered_vals: i64 = svec_new()
+    let mut init_i: i64 = 0
+    while init_i < svec_len(names) {
+        let _empty = svec_push(ordered_vals, "")
+        init_i += 1
+    }
+    let preludes = buf_new()
+    while peek_kind(st) != 41 && peek_kind(st) != 0 {
+        let field_pos: i64 = cur_pos(st)
+        let field: String = peek_text(st)
+        if !expect_kind(st, 1, "a projected field name in `bind[T](...)`") {
+            break
+        }
+        let index: i64 = lookup_member(st, ty, field)
+        let mut field_ty: i64 = -1
+        if index >= 0 {
+            field_ty = ivec_get(types, index)
+        }
+        let mut value_pos: i64 = cur_pos(st)
+        let mut value: String = ""
+        if consume_kind(st, 58) {
+            value_pos = cur_pos(st)
+            let previous: i64 = begin_capture(st)
+            value = parse_expected(st, field_ty)
+            flow_value_use(st, value_pos, value, get_last_ty(st), 8)
+            buf_push_str(preludes, end_capture(st, previous))
+        } else {
+            value = parse_struct_field_shorthand(st, field_pos, field, field_ty)
+        }
+        if index < 0 {
+            report_error_at(st, field_pos, "E0201", "unknown projected field `" + field + "` on `" + name + "`")
+        } else if contains_number(seen, index) {
+            report_error_at(st, field_pos, "E0200", "duplicate projected field `" + field + "` in `bind[" + name + "]`")
+        } else {
+            let _seen = ivec_push(seen, index)
+            let coerced = coerce_value(st, value_pos, field_ty, value, "projected field `" + field + "`")
+            svec_set(ordered_vals, index, temporary_value(st, field_ty, coerced))
+        }
+        if !consume_kind(st, 44) {
+            break
+        }
+    }
+    let _close = expect_kind(st, 41, "`)` after `bind[T](...)` fields")
+    let out = buf_new()
+    buf_push_str(out, "(struct " + name)
+    let mut k: i64 = 0
+    while k < svec_len(names) {
+        let fname: String = svec_get(names, k)
+        let fval: String = svec_get(ordered_vals, k)
+        if str_eq(fval, "") {
+            report_error_at(st, pos, "E0202", "missing required projected field `" + fname + "` in `bind[" + name + "]`")
+            buf_push_str(out, " " + fname + "=(void)")
+        } else {
+            buf_push_str(out, " " + fname + "=" + fval)
+        }
+        k += 1
+    }
+    buf_push_str(out, ")")
+    let pre_str = buf_as_str(preludes)
+    let struct_expr = buf_as_str(out)
+    let final_kir = if str_eq(pre_str, "") {
+        struct_expr
+    } else {
+        "(with_expr " + ty_to_kir(st, ty) + " (mem none) " + kir_block(pre_str, struct_expr) + ")"
+    }
+    // Pin projection to current lexical scope depth so illegal escape triggers placement error (E0933/E0712)
+    remember_placement(st, final_kir, read_state_cell(st.scope_depth))
+    set_last_ty(st, ty)
+    return final_kir
 }
