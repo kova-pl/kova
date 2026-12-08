@@ -1,0 +1,235 @@
+"""Offline unit tests for the pinned toolchain SDK fetcher [KOV-1237]."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / "scripts" / "fetch_toolchain_sdk.py"
+LOCKFILE = ROOT / "toolchain-sdk.lock.json"
+sys.path.insert(0, str(ROOT / "scripts"))
+import fetch_toolchain_sdk as fetcher
+
+
+def build_sdk_archive(directory: Path, target: str, *, nested: bool = True) -> tuple[Path, dict]:
+    lock = json.loads(LOCKFILE.read_text(encoding="utf-8"))
+    record = dict(lock["targets"][target])
+    staging = directory / "sdk"
+    staging.mkdir(parents=True)
+    (staging / "sdk-metadata.json").write_text(
+        json.dumps({"tag": lock["tag"], "target": target}),
+        encoding="utf-8",
+    )
+    for artifact in record["required_artifacts"]:
+        path = staging / artifact
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"fixture")
+    (staging / "include" / "openssl").mkdir(parents=True)
+    (staging / "include" / "openssl" / "configuration.h").write_text(
+        "#define OPENSSL_THREADS 1\n", encoding="utf-8",
+    )
+    payload = directory / "fixture.tar"
+    with tarfile.open(payload, "w") as archive:
+        archive.add(staging, arcname="package-root" if nested else ".")
+    archive = directory / "fixture.tar.zst"
+    with archive.open("wb") as stream:
+        subprocess.run(
+            ["zstd", "-q", "-c", str(payload)],
+            stdout=stream,
+            check=True,
+        )
+    record["url"] = archive.resolve().as_uri()
+    record["sha256"] = fetcher.sha256_file(archive)
+    record["bytes"] = archive.stat().st_size
+    record["archive"] = archive.name
+    return archive, record
+
+
+class LockfileTests(unittest.TestCase):
+    def test_lockfile_is_valid_for_all_immutable_targets(self):
+        lock = fetcher.load_lockfile(LOCKFILE)
+        self.assertEqual(lock["schema_version"], 1)
+        self.assertEqual(lock["repo"], "kova-pl/kova-toolchain")
+        self.assertEqual(lock["tag"], "llvm-23.1.6-sdk-v1")
+        self.assertEqual(lock["llvm_version"], "23.1.6")
+        self.assertEqual(
+            set(lock["targets"]),
+            {"linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64"},
+        )
+        for target, record in lock["targets"].items():
+            with self.subTest(target=target):
+                self.assertRegex(record["sha256"], r"^[0-9a-f]{64}$")
+                self.assertEqual(
+                    record["url"],
+                    "https://github.com/kova-pl/kova-toolchain/releases/download/"
+                    f"{lock['tag']}/{record['archive']}",
+                )
+                self.assertGreater(record["bytes"], 0)
+                self.assertTrue(record["required_artifacts"])
+
+    def test_macos_record_uses_manifest_size(self):
+        lock = fetcher.load_lockfile(LOCKFILE)
+        self.assertEqual(lock["targets"]["macos-arm64"]["bytes"], 50190223)
+
+
+class TargetAliasTests(unittest.TestCase):
+    def test_target_aliases_normalize_to_release_names(self):
+        expected = {
+            "linux-x64": "linux-x86_64",
+            "linux-x86_64": "linux-x86_64",
+            "linux-arm64": "linux-aarch64",
+            "linux-aarch64": "linux-aarch64",
+            "macos-arm64": "macos-arm64",
+            "windows-x64": "windows-x86_64",
+            "windows-x86_64": "windows-x86_64",
+        }
+        for alias, target in expected.items():
+            with self.subTest(alias=alias):
+                self.assertEqual(fetcher.normalize_target(alias), target)
+
+
+class ExtractionTests(unittest.TestCase):
+    def setUp(self):
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd CLI required")
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.lock = fetcher.load_lockfile(LOCKFILE)
+
+    def test_local_archive_extracts_and_verifies(self):
+        archive, record = build_sdk_archive(self.root, "linux-x86_64")
+        destination = self.root / "cache"
+        lock = dict(self.lock)
+        lock["targets"] = dict(self.lock["targets"])
+        lock["targets"]["linux-x86_64"] = record
+        fetcher.extract_and_verify(
+            archive, destination, "linux-x86_64", lock, record, shutil.which("zstd")
+        )
+        fetcher.validate_sdk(destination, "linux-x86_64", lock, record)
+        self.assertEqual(
+            (destination / fetcher.MARKER).read_text(encoding="utf-8").strip(),
+            record["sha256"],
+        )
+
+    def test_verify_only_accepts_verified_cache_and_rejects_corruption(self):
+        archive, record = build_sdk_archive(self.root, "windows-x86_64")
+        destination = self.root / "cache"
+        lock = dict(self.lock)
+        lock["targets"] = dict(self.lock["targets"])
+        lock["targets"]["windows-x86_64"] = record
+        fetcher.extract_and_verify(
+            archive, destination, "windows-x86_64", lock, record, shutil.which("zstd")
+        )
+        command = [
+            sys.executable,
+            "-B",
+            str(SCRIPT),
+            "--target",
+            "windows-x64",
+            "--dest",
+            str(destination),
+            "--verify-only",
+            "--lockfile",
+            str(self.root / "lock.json"),
+        ]
+        lockfile = self.root / "lock.json"
+        lockfile.write_text(json.dumps(lock), encoding="utf-8")
+        fetcher.validate_sdk(destination, "windows-x86_64", lock, record)
+        (destination / record["required_artifacts"][0]).unlink()
+        with self.assertRaisesRegex(fetcher.SdkError, "missing"):
+            fetcher.validate_sdk(destination, "windows-x86_64", lock, record)
+
+
+class EnvironmentTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.dest = self.root / "sdk"
+        self.dest.mkdir()
+
+    def emit(self, target: str) -> tuple[str, str]:
+        env = self.root / f"{target}.env"
+        path = self.root / f"{target}.path"
+        with patch.dict(os.environ, {"VCPKG_INSTALLATION_ROOT": str(self.root / "vcpkg")}):
+            fetcher.emit_github_env(self.dest, target, env, path)
+        return env.read_text(encoding="utf-8"), path.read_text(encoding="utf-8") if path.exists() else ""
+
+    def test_linux_environment_points_at_static_sysroot(self):
+        env, path = self.emit("linux-x86_64")
+        self.assertIn("LLVM_ROOT=", env)
+        self.assertIn("KOVA_STATIC_TOOLCHAIN=ON", env)
+        self.assertIn(f"KOVA_MUSL_SYSROOT={self.dest}/sysroot", env)
+        self.assertIn(f"KOVA_STATIC_TOOLCHAIN_SYSROOT={self.dest}/sysroot/lib", env)
+        self.assertEqual(path, "")
+
+    def test_macos_environment_has_no_musl_sysroot(self):
+        env, _ = self.emit("macos-arm64")
+        self.assertIn("LLVM_ROOT=", env)
+        self.assertIn("KOVA_STATIC_TOOLCHAIN=ON", env)
+        self.assertNotIn("KOVA_MUSL_SYSROOT", env)
+
+    def test_windows_environment_uses_forward_slashes_and_path(self):
+        env, path = self.emit("windows-x86_64")
+        self.assertIn("VCPKG_INSTALLED_DIR=", env)
+        self.assertNotIn("\\", env)
+        self.assertNotIn("\\", path)
+        self.assertIn(f"{self.dest}/vcpkg-installed", env)
+
+
+class CacheHitTests(unittest.TestCase):
+    def setUp(self):
+        if shutil.which("zstd") is None:
+            self.skipTest("zstd CLI required")
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.archive, self.record = build_sdk_archive(self.root, "linux-x86_64")
+        self.lock = fetcher.load_lockfile(LOCKFILE)
+        self.lock["targets"] = dict(self.lock["targets"])
+        self.lock["targets"]["linux-x86_64"] = self.record
+        self.dest = self.root / "cache"
+        fetcher.extract_and_verify(
+            self.archive, self.dest, "linux-x86_64", self.lock, self.record, shutil.which("zstd")
+        )
+
+    def test_cache_hit_emits_environment_without_download(self):
+        env = self.root / "github-env"
+        path = self.root / "github-path"
+        env.touch()
+        path.touch()
+        with patch.dict(
+            os.environ,
+            {"GITHUB_ENV": str(env), "GITHUB_PATH": str(path)},
+            clear=False,
+        ), patch.object(fetcher, "download_record") as download:
+            lockfile = self.root / "lock.json"
+            lockfile.write_text(json.dumps(self.lock), encoding="utf-8")
+            with patch.object(fetcher, "load_lockfile", return_value=self.lock):
+                result = fetcher.main(
+                    [
+                        "--target",
+                        "linux-x64",
+                        "--dest",
+                        str(self.dest),
+                        "--lockfile",
+                        str(lockfile),
+                        "--github-env",
+                    ]
+                )
+        self.assertEqual(result, 0)
+        download.assert_not_called()
+        self.assertIn("KOVA_MUSL_SYSROOT=", env.read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()
