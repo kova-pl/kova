@@ -162,7 +162,7 @@ def source_sha():
                    and path.name != "results.md" and path.is_file())
     paths.extend(sorted((ROOT / "src/view_backend").glob("*.[ch]*")))
     paths.extend(sorted((ROOT / "include/keel/view_backend").glob("*.hpp")))
-    paths.extend([LOADER, ROOT / "include/keel/runtime/rt_types.h", ROOT / "include/keel/common/sha256.hpp"])
+    paths.extend([LOADER, ROOT / "runtime/abi/include/keel/runtime/rt_types.h", ROOT / "include/keel/common/sha256.hpp"])
     for path in paths:
         digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
         digest.update(bytes.fromhex(file_sha(path)))

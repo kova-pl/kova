@@ -8,7 +8,7 @@ Starting revision `55492472`; measured after `8c23d7dd` on
 | Inventory | Before | After | Change |
 | --- | ---: | ---: | ---: |
 | `src/runtime/rt_obs_stub.c` | 1,428 | 1,225 | −203 |
-| `include/keel/runtime/rt_obs_stub.h` | 456 | 434 | −22 |
+| `runtime/abi/include/keel/runtime/rt_obs_stub.h` | 456 | 434 | −22 |
 | `src/runtime/rt_host_os.c` | 842 | 843 | +1 |
 | **All C sources** | **33,199** | **32,997** | **−202** |
 | Private headers and includes | 1,006 | 1,006 | 0 |

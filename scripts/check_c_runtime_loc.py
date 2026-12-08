@@ -18,7 +18,7 @@ def main():
     groups = (
         ("C sources", "src/runtime", {".c"}),
         ("Private headers and includes", "src/runtime", {".h", ".inc"}),
-        ("Public headers", "include/keel/runtime", {".h"}),
+        ("Public headers", "runtime/abi/include/keel/runtime", {".h"}),
     )
     total = 0
     for label, directory, suffixes in groups:

@@ -41,7 +41,7 @@ class RepositoryFixture(unittest.TestCase):
         self.write(helper.HARNESS_INPUTS[1], "package harness\nimport keelc_s1\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
         self.write("src/runtime/runtime.c", "int runtime = 1;\n")
-        self.write("include/keel/runtime/rt.h", "#define RT 1\n")
+        self.write("runtime/abi/include/keel/runtime/rt.h", "#define RT 1\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document()))
         self.write("CMakeLists.txt", self.cmake_document())
         git(self.root, "add", ".")

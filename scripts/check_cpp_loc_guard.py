@@ -34,7 +34,7 @@ EXCLUDED_ROOT_DIRECTORIES = (
     ".cache", ".git", "benchmarks", "build", "cmake-build-*", "generated",
     "tests", "third_party", "vendor",
 )
-C_HEADER_DIRECTORIES = ("include/keel/runtime", "sdk/runtime", "src/runtime")
+C_HEADER_DIRECTORIES = ("runtime/abi/include/keel/runtime", "sdk/runtime", "src/runtime")
 C_HEADER_SUFFIXES = (".h", ".inc")
 
 

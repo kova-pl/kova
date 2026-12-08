@@ -19,7 +19,7 @@ def exercise(args, root, generator):
     shutil.copytree(repository / "sdk/runtime", source / "sdk/runtime")
     headers = [Path("sdk/runtime/include/keel/runtime_sdk.h")]
     for name in ("rt_alloc.h", "rt_mem.h", "rt_types.h", "rt_collections.h"):
-        relative = Path("include/keel/runtime") / name
+        relative = Path("runtime/abi/include/keel/runtime") / name
         destination = source / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(repository / relative, destination)
@@ -108,7 +108,9 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive.txt"
     # replaced after linking; hashing the installed copies would bless them.
     build_archive = next(path for path in (build / "sdk/runtime").rglob("*keel_runtime_sdk.*")
                          if path.suffix in (".a", ".lib"))
-    for artifact in (build_archive, build / "sdk/runtime/Release/include/keel/runtime_sdk.h"):
+    for artifact in (build_archive,
+                     next(path for path in (build / "sdk/runtime").rglob("include/keel/runtime_sdk.h")
+                          if path.parent.parent.name == "Release")):
         original = artifact.read_bytes()
         try:
             artifact.write_bytes(original + b"\n/* changed build artifact */\n")

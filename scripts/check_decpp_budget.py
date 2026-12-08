@@ -63,7 +63,7 @@ STRICT_CPP_ALLOWLIST = (
     },
 )
 # Match check_cpp_loc_guard.py's C header exception by directory and final suffix.
-C_HEADER_DIRECTORIES = ("include/keel/runtime", "sdk/runtime", "src/runtime")
+C_HEADER_DIRECTORIES = ("runtime/abi/include/keel/runtime", "sdk/runtime", "src/runtime")
 C_HEADER_SUFFIXES = (".h", ".inc")
 
 # --strict treats these as primary C++ files. Other recognized C and C++

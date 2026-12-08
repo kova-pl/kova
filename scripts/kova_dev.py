@@ -211,9 +211,9 @@ def native_bridge_key(root: Path, lock: dict) -> str:
                 raise DevCacheError(f"unsupported native bridge input: {path}")
 
     visit(bridge)
-    header = root / "include/keel/runtime/llvm_bridge.h"
+    header = root / "runtime/abi/include/keel/runtime/llvm_bridge.h"
     if header.is_file() and not header.is_relative_to(bridge):
-        entries.append(["include/keel/runtime/llvm_bridge.h", digest_file(header)])
+        entries.append(["runtime/abi/include/keel/runtime/llvm_bridge.h", digest_file(header)])
     document = {
         "schema": "kova/native-bridge-key-v1",
         "abi_version": lock["native_abi_version"],

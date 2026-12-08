@@ -102,7 +102,7 @@ class PackTests(Fixture):
             self.assertEqual(record["sha256"], hashlib.sha256(data).hexdigest())
 
     def test_public_header_copy_takes_precedence(self):
-        self.write("include/keel/runtime/llvm_bridge.h", HEADER)
+        self.write("runtime/abi/include/keel/runtime/llvm_bridge.h", HEADER)
         with (self.root / "compiler/backend/llvm/bridge/llvm_bridge.h").open("w") as stream:
             stream.write(HEADER.replace("7", "8"))
         manifest = self.pack()
@@ -159,7 +159,7 @@ class PackTests(Fixture):
 
     def test_public_header_without_bridge_copy_is_packaged(self):
         (self.root / "compiler/backend/llvm/bridge/llvm_bridge.h").unlink()
-        self.write("include/keel/runtime/llvm_bridge.h", HEADER)
+        self.write("runtime/abi/include/keel/runtime/llvm_bridge.h", HEADER)
         manifest = self.pack()
         self.assertEqual(manifest["abi_version"], 7)
         self.assertIn("include/keel/runtime/llvm_bridge.h", self.members())

@@ -40,7 +40,7 @@ class RepositoryFixture(unittest.TestCase):
         self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
         self.write("compiler/backend/llvm/bridge/llvm_bridge.h", "#define ABI 1\n")
         self.write("src/runtime/runtime.c", "int runtime = 1;\n")
-        self.write("include/keel/runtime/rt.h", "#define RT 1\n")
+        self.write("runtime/abi/include/keel/runtime/rt.h", "#define RT 1\n")
         self.write("docs/unrelated.md", "unrelated\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document()))
         git(self.root, "add", ".")
@@ -121,7 +121,7 @@ class TreeHashTests(RepositoryFixture):
         self.assertNotEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
         self.assertEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
         self.write("src/runtime/runtime.c", "int runtime = 1;\n")
-        self.write("include/keel/runtime/rt.h", "#define RT 2\n")
+        self.write("runtime/abi/include/keel/runtime/rt.h", "#define RT 2\n")
         changed = lock.cache_keys(self.root)
         self.assertNotEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
 

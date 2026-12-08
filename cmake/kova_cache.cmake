@@ -61,7 +61,7 @@ function(keel_import_runtime_archives)
         add_library(${target} STATIC IMPORTED GLOBAL)
         set_target_properties(${target} PROPERTIES
             IMPORTED_LOCATION "${destination}"
-            INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/include")
+            INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include")
     endforeach()
     add_custom_target(keel_prebuilt_runtime ALL DEPENDS ${staged})
     foreach(target IN LISTS imported)

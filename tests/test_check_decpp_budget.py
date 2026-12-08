@@ -282,7 +282,7 @@ class StrictBackflowTests(BudgetCase):
         self.assertEqual(report["backflow"]["violations"], [])
 
     def test_strict_allows_only_c_header_suffixes_in_runtime_directories(self) -> None:
-        directories = ("include/keel/runtime", "sdk/runtime", "src/runtime")
+        directories = ("runtime/abi/include/keel/runtime", "sdk/runtime", "src/runtime")
         for directory in directories:
             self.write(f"{directory}/rt_core.h", "#pragma once\n")
             self.write(f"{directory}/detail/runtime.INC", "int c_value;\n")

@@ -63,7 +63,7 @@ from the starting revision `1091cec1` and after the Stage-1 migration.
 | Runtime path or inventory | Before | After | Change |
 | --- | ---: | ---: | ---: |
 | `src/runtime/rt_obs_stub.c` | 1,428 | 1,428 | 0 |
-| `include/keel/runtime/rt_obs_stub.h` | 456 | 456 | 0 |
+| `runtime/abi/include/keel/runtime/rt_obs_stub.h` | 456 | 456 | 0 |
 | All C sources | 32,959 | 32,959 | 0 |
 | Private headers and includes | 1,006 | 1,006 | 0 |
 | Public headers | 5,035 | 5,035 | 0 |
@@ -94,7 +94,7 @@ Counts come from `python3 scripts/check_c_runtime_loc.py`.
 | Runtime path or inventory | Before | After | Change |
 | --- | ---: | ---: | ---: |
 | `src/runtime/rt_obs_stub.c` | 1,428 | 1,225 | −203 |
-| `include/keel/runtime/rt_obs_stub.h` | 456 | 434 | −22 |
+| `runtime/abi/include/keel/runtime/rt_obs_stub.h` | 456 | 434 | −22 |
 | `src/runtime/rt_host_os.c` | 842 | 843 | +1 |
 | **All C sources** | **33,199** | **32,997** | **−202** |
 | Private headers and includes | 1,006 | 1,006 | 0 |

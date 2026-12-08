@@ -38,7 +38,7 @@ unrelated worktree edits do not invalidate a compiler cache or runtime cache.
 ```text
 kova-native-<abi>-<target>/
   manifest.json
-  include/llvm_bridge.h              # or include/keel/runtime/llvm_bridge.h
+  include/llvm_bridge.h              # or runtime/abi/include/keel/runtime/llvm_bridge.h
   include/llvm_bridge/...            # optional private bridge headers
   lib/libkeel_llvm_bridge.a
   keel_backend_libs.rsp
@@ -106,7 +106,7 @@ mode of every file in the configured slices:
 | Cache | Inputs | Rebuild consequence |
 | --- | --- | --- |
 | `compiler_cache_key` | `compiler/`, `compiler/backend/llvm/bridge/`, `bootstrap.lock` | rebuild compiler stages when changed |
-| `runtime_cache_key` | `src/runtime/`, `include/keel/runtime/` | rebuild `libkeel_rt` when changed |
+| `runtime_cache_key` | `src/runtime/`, `runtime/abi/include/keel/runtime/` | rebuild `libkeel_rt` when changed |
 
 The working-tree overlay includes staged, unstaged, added, deleted, renamed,
 symlink and executable-bit changes. Ignored artifacts (including build outputs

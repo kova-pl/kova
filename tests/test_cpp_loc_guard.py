@@ -160,7 +160,7 @@ class LocReportTests(GuardTests):
         self.write("build-unified/CMakeCache.txt", b"")
 
         for path in (
-            "src/main.c", "src/runtime/transport.inc", "include/keel/runtime/rt_core.h",
+            "src/main.c", "src/runtime/transport.inc", "runtime/abi/include/keel/runtime/rt_core.h",
             "sdk/runtime/include/abi.h", "tests/probe.cpp", "benchmarks/bench.hpp",
             "build/generated.cxx", "cmake-build-debug/generated.hpp", "generated/config.h",
             "build-unified/CMakeFiles/generated.cpp",
@@ -174,7 +174,7 @@ class LocReportTests(GuardTests):
         self.assertTrue(report["passed"])
         self.assertIn("cmake-build-*", report["exclusions"]["root_directories"])
         self.assertIn("tests", report["exclusions"]["root_directories"])
-        self.assertIn("include/keel/runtime", report["exclusions"]["c_header_directories"])
+        self.assertIn("runtime/abi/include/keel/runtime", report["exclusions"]["c_header_directories"])
 
     def test_cli_gate_below_at_and_above_limit(self):
         self.write(HEADER, b"// bridge ABI\n")

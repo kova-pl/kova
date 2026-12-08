@@ -485,7 +485,7 @@ function(keel_compile_wasm_objects result triple directory)
                 -std=c11 -ffreestanding -fno-builtin -Oz
                 -ffunction-sections -fdata-sections -fvisibility=hidden -DKEEL_WASM_MINIMAL=1
                 -mbulk-memory -msign-ext -mnontrapping-fptoint ${pack_FLAGS}
-                "-I${CMAKE_CURRENT_SOURCE_DIR}/include" -c "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
+                "-I${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include" -c "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
                 -o "${object}"
             DEPENDS "${source}" ${_keel_runtime_headers} ${pack_EXTRA_DEPENDS} VERBATIM)
         list(APPEND objects "${object}")
@@ -508,7 +508,7 @@ if(KEEL_PREBUILT_RUNTIME_DIR)
     keel_stage_cached_wasm_archives(_keel_wasm_archives)
 elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/runtime/*.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include/keel/runtime/*.h"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/*.h")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c" "int keel_wasm_probe;\n")
     set(pic_flags -fPIC -DKEEL_WASM_LAYERED=1)
@@ -708,7 +708,7 @@ if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_library(keel_crypto_rt STATIC IMPORTED GLOBAL)
     set_target_properties(keel_crypto_rt PROPERTIES
         IMPORTED_LOCATION "${_keel_crypto_archive}"
-        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include")
     add_dependencies(keel_crypto_rt keel_crypto_rt_stage)
 elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
     # Non-musl packages and older compiler drivers carry this archive name.
@@ -720,7 +720,7 @@ elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
     keel_enable_warnings(keel_crypto_rt)
 endif()
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
-    target_include_directories(${runtime_archive} PUBLIC include)
+    target_include_directories(${runtime_archive} PUBLIC runtime/abi/include)
 endforeach()
 # Embedded LLD links generated executables directly, without the compiler
 # driver's builtins archive. Generate inline atomics for the Linux arm64
@@ -729,7 +729,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarc
     set(_keel_rt_atomic_flags -mno-outline-atomics)
 endif()
 foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
-    target_include_directories(${runtime_objects} PRIVATE include)
+    target_include_directories(${runtime_objects} PRIVATE runtime/abi/include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_options(${runtime_objects} PRIVATE ${_keel_rt_atomic_flags})
     if(MSVC)
@@ -768,7 +768,7 @@ add_library(keel_rt_obs_stub STATIC src/runtime/rt_obs_stub.c)
 if(WIN32)
     target_sources(keel_rt_obs_stub PRIVATE src/runtime/rt_obs_uds_windows.c)
 endif()
-target_include_directories(keel_rt_obs_stub PUBLIC include)
+target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
 keel_enable_warnings(keel_rt_obs_stub)
 if(UNIX)
@@ -1154,7 +1154,7 @@ if(NOT _keel_compiler_only AND _keel_musl_triple)
     configure_file("${_keel_static_ssl_dir}/../share/licenses/OpenSSL.txt" OpenSSL-LICENSE.txt COPYONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/OpenSSL-LICENSE.txt" DESTINATION share/licenses)
     add_library(keel_rt_tls_static STATIC src/runtime/rt_tls_dyn.c)
-    target_include_directories(keel_rt_tls_static PRIVATE include)
+    target_include_directories(keel_rt_tls_static PRIVATE runtime/abi/include)
     target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE KEEL_TLS_STATIC_OPENSSL)
     target_compile_options(keel_rt_tls_static PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
         ${_keel_rt_atomic_flags})
@@ -1624,7 +1624,7 @@ endif()
 install(DIRECTORY std/ DESTINATION std)
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.keel")
 install(DIRECTORY rt/ DESTINATION rt FILES_MATCHING PATTERN "*.keel" PATTERN "*.def")
-install(DIRECTORY include/keel/runtime DESTINATION include/keel)
+install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
 install(FILES bootstrap/stage1_seed.bc bootstrap/stage1_seed.kir bootstrap/SEED_MANIFEST.txt
     DESTINATION bootstrap)
 
@@ -2291,7 +2291,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
     if(_keel_rt_native_leaf_objects)
         target_sources(keel_rt_native_sanitizers PRIVATE ${_keel_rt_native_leaf_objects})
     endif()
-    target_include_directories(keel_rt_native_sanitizers PUBLIC include)
+    target_include_directories(keel_rt_native_sanitizers PUBLIC runtime/abi/include)
     target_compile_options(keel_rt_native_sanitizers PUBLIC
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
     target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
@@ -2596,7 +2596,7 @@ endif()
 
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_executable(keelc_rt_wasm_json_tests tests/test_rt_wasm_json.c src/runtime/rt_wasm_json.c)
-    target_include_directories(keelc_rt_wasm_json_tests PRIVATE include)
+    target_include_directories(keelc_rt_wasm_json_tests PRIVATE runtime/abi/include)
     keel_enable_warnings(keelc_rt_wasm_json_tests)
     add_test(NAME keelc_rt_wasm_json_tests COMMAND keelc_rt_wasm_json_tests)
 endif()

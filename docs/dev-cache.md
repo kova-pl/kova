@@ -7,7 +7,7 @@ works on macOS, Linux and Windows.
 
 The cache is content based, not commit based. Editing docs, tests, or scripts
 does not invalidate it. Editing `stage1/` invalidates only the compiler layer;
-editing `src/runtime/` or `include/keel/runtime/` invalidates only the runtime
+editing `src/runtime/` or `runtime/abi/include/keel/runtime/` invalidates only the runtime
 layer; editing `compiler/backend/llvm/bridge/` invalidates only the native SDK layer.
 
 ## Layers
@@ -17,7 +17,7 @@ layer; editing `compiler/backend/llvm/bridge/` invalidates only the native SDK l
 | `stage0` | `bootstrap.lock` target and SHA-256 | Verified `v0.4.3` `keelc` and `kova` |
 | `native_sdk` | `compiler/backend/llvm/bridge/` and `native_abi_version` | `libkeel_llvm_bridge.a`/`.lib`, `keel_backend_libs.rsp`, `manifest.json` |
 | `compiler` | `compiler/`, `compiler/backend/llvm/bridge/`, `bootstrap.lock` | `stage1-bin/keelc`, `keelc`, `kova`, `keelc-stage1`, `keel_backend_libs.rsp`, `keel-obsd` |
-| `runtime` | `src/runtime/` and `include/keel/runtime/` | `libkeel_rt*.a`/`keel_rt*.lib`, `libkeel_rt_obs_stub.a`, Wasm runtime packs |
+| `runtime` | `src/runtime/` and `runtime/abi/include/keel/runtime/` | `libkeel_rt*.a`/`keel_rt*.lib`, `libkeel_rt_obs_stub.a`, Wasm runtime packs |
 
 `KEEL_GLOBAL_CACHE_DIR` is a fifth, frontend-level cache: the Stage-1
 frontend, artifact, and CGU CAS. `build` and `test` always export it (unless

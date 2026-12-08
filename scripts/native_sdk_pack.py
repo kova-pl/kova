@@ -92,7 +92,7 @@ def safe_relative_path(value: str) -> str:
 
 
 def source_bridge_header(root: Path) -> Path:
-    candidate = root / "include/keel/runtime/llvm_bridge.h"
+    candidate = root / "runtime/abi/include/keel/runtime/llvm_bridge.h"
     if candidate.exists():
         return regular_file(candidate, "LLVM bridge header")
     return regular_file(root / BRIDGE_SOURCE / BRIDGE_HEADER, "LLVM bridge header")
@@ -172,7 +172,7 @@ def manifest_files(
         root, build_dir, bridge_lib=bridge_lib, backend_rsp=backend_rsp
     )
     entries: list[tuple[str, Path]] = []
-    if header.parent == root / "include/keel/runtime":
+    if header.parent == root / "runtime/abi/include/keel/runtime":
         entries.append(("include/keel/runtime/llvm_bridge.h", header))
     else:
         entries.append(("include/llvm_bridge.h", header))
@@ -331,7 +331,7 @@ def pack(
     )
     header_name = (
         "include/keel/runtime/llvm_bridge.h"
-        if header.parent == root / "include/keel/runtime"
+        if header.parent == root / "runtime/abi/include/keel/runtime"
         else "include/llvm_bridge.h"
     )
     source_map: dict[str, Path] = {}
