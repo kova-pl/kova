@@ -1,4 +1,4 @@
-"""Tests for path-based cold-seed escalation and its CI gate."""
+"""Tests for CI lane routing, cold-seed escalation and required checks."""
 
 import json
 import os
@@ -37,6 +37,7 @@ class EscalationTests(unittest.TestCase):
             "bootstrap/SEED_MANIFEST.txt",
             "bootstrap/nested/seed.bc",
             "compiler/target_abi.keel",
+            "stage1/target_abi.keel",
             "scripts/ci_cache_helper.py",
             "scripts/check_rt_abi_parity.py",
             "CMakeLists.txt",
@@ -85,6 +86,76 @@ class EscalationTests(unittest.TestCase):
             self.assertEqual(output.read_text(),
                              'cold_seed=true\nmatched_paths=["bootstrap/seed\\ncold_seed=false"]\n')
 
+    def assert_lane(self, result, lane, *, cold_seed=False, matched=()):
+        decision = json.loads(result.stdout)
+        self.assertEqual(decision["lane"], lane)
+        self.assertIs(decision["run_linux"], lane != "lightweight")
+        self.assertIs(decision["run_macos"], lane == "full")
+        self.assertIs(decision["run_windows"], lane == "full")
+        self.assertIs(decision["cold_seed"], cold_seed)
+        self.assertEqual(decision["matched_paths"], list(matched))
+        return decision
+
+    def test_non_pr_events_always_run_full_platforms(self):
+        for event in ("merge_group", "push", "workflow_dispatch", "future_event"):
+            for paths, cold in (
+                (["docs/guide.md"], ()),
+                (["compiler/parser.keel"], ()),
+                (["scripts/setup_posix_static_llvm.sh"], ()),
+                (["stage1/target_abi.keel", "compiler/target_abi.keel"],
+                 ("compiler/target_abi.keel", "stage1/target_abi.keel")),
+            ):
+                with self.subTest(event=event, paths=paths):
+                    self.assert_lane(self.run_cli("--event-name", event, *paths),
+                                     "full", cold_seed=bool(cold), matched=cold)
+            for fallback in ([], ["--fallback-escalate"]):
+                with self.subTest(event=event, fallback=fallback):
+                    self.assert_lane(self.run_cli("--event-name", event, "--git-diff", "..HEAD", *fallback),
+                                     "full", cold_seed=bool(fallback))
+
+    def test_pr_lightweight_allowlist_and_github_outputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "output"
+            result = self.run_cli(
+                "--event-name", "pull_request", "--github-output", str(output),
+                "docs/guide.md", "contracts/v1/schema.json", "README.md", "CHANGELOG.md",
+                "LICENSE-MIT", "CONTRIBUTING.md", "SECURITY.md", "scripts/audit_stage1_boundaries.py",
+                "tests/tooling/test_std_core_boundaries.py", "tests/tooling/test_stage1_boundaries.py",
+            )
+            self.assert_lane(result, "lightweight")
+            self.assertEqual(output.read_text(),
+                             "cold_seed=false\nmatched_paths=[]\nlane=lightweight\n"
+                             "run_linux=false\nrun_macos=false\nrun_windows=false\n")
+
+    def test_pr_classified_code_uses_fast_linux(self):
+        for path in (
+            "compiler/parser.keel", "std/http/wire.keel", "x/main.keel", "rt/mem/main.keel",
+            "runtime/main.keel", "tests/new_test.py", "scripts/helper.py", "benchmarks/test.keel",
+            "scripts/audit_nested/ignored.py", "scripts/audit_inputs.json", "std/LICENSE.txt",
+        ):
+            with self.subTest(path=path):
+                self.assert_lane(self.run_cli("--event-name", "pull_request", "docs/guide.md", path),
+                                 "fast_linux")
+
+    def test_pr_sensitive_or_unclassified_paths_use_full(self):
+        for path in (
+            ".github/workflows/ci.yml", ".github/CODEOWNERS", "CMakeLists.txt", "CMakePresets.json",
+            "cmake/sdk.cmake", "bootstrap/seed.bc", "toolchain-sdk.lock.json",
+            "scripts/fetch_toolchain_sdk.py", "scripts/setup_sdk.sh", "scripts/ci_escalation.py",
+            "scripts/gen_backend_rsp.py", "scripts/native_sdk_pack.py", "scripts/verify_bootstrap.sh",
+            "scripts/check_rt_abi_parity.py", "sdk/linux.lock", "native/llvm_bridge.cpp", "include/abi.h",
+            "src/runtime/sys.c", "runtime/native/core.keel", "runtime/abi/core.keel", "runtime/sys/io.keel",
+            "runtime/arch/arm64.keel", "rt/sys/io.keel", "rt/arch/arm64.keel", "compiler/backend/main.keel",
+            "compiler/target_abi.keel", "stage1/target_abi.keel", "compiler/target_layout.keel",
+            "compiler/host_macho_hotpatch.keel", "compiler/host_platform_macos.keel", "compiler/platform_io.keel",
+            "editors/vscode/package.json", "unclassified/root-file",
+        ):
+            with self.subTest(path=path):
+                matched = match_paths([path])
+                self.assert_lane(self.run_cli(
+                    "--event-name", "pull_request", "docs/guide.md", "std/io.keel", path,
+                ), "full", cold_seed=bool(matched), matched=matched)
+
     def test_git_diff_includes_rename_source_and_paths_with_spaces(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
@@ -98,6 +169,22 @@ class EscalationTests(unittest.TestCase):
             result = self.run_cli("--git-diff", "HEAD~1..HEAD", cwd=repo)
             self.assertEqual(json.loads(result.stdout)["matched_paths"],
                              ["bootstrap/seed", "bootstrap/seed extra"])
+
+    def test_pr_platform_rename_checks_both_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            self.init_repo(repo)
+            (repo / "docs").mkdir()
+            (repo / "compiler").mkdir()
+            (repo / "compiler/target_layout.keel").write_text("layout\n")
+            self.commit(repo)
+            self.git(repo, "mv", "compiler/target_layout.keel", "docs/layout.md")
+            self.commit(repo)
+            for diff in ("HEAD~1..HEAD", "HEAD..HEAD~1"):
+                with self.subTest(diff=diff):
+                    self.assert_lane(self.run_cli(
+                        "--event-name", "pull_request", "--git-diff", diff, cwd=repo,
+                    ), "full")
 
     def test_empty_zero_and_shallow_diff_bases(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -127,6 +214,26 @@ class EscalationTests(unittest.TestCase):
             result = self.run_cli("--git-diff", f"{base}..missing-head", "--fallback-escalate", cwd=repo)
             self.assertTrue(json.loads(result.stdout)["cold_seed"])
             self.assertIn("could not compare Git commits", result.stderr)
+
+    def test_pr_missing_diff_requires_cold_seed_even_without_fallback_flag(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            self.init_repo(repo)
+            (repo / "README.md").write_text("base\n")
+            self.commit(repo)
+            for source in (
+                (), ("--git-diff", "..HEAD"), ("--git-diff", f"{'0' * 40}..HEAD"),
+                ("--git-diff", "missing-base..HEAD"), ("--git-diff", "HEAD..missing-head"),
+                ("--paths-file", str(repo / "missing-paths")),
+            ):
+                for flags in ([], ["--fallback-escalate"]):
+                    with self.subTest(source=source, flags=flags):
+                        result = self.run_cli("--event-name", "pull_request", *flags, *source, cwd=repo)
+                        decision = self.assert_lane(result, "full", cold_seed=True)
+                        self.assertTrue(decision["reason"])
+                        self.assertIn(decision["reason"], result.stderr)
+            result = self.run_cli("--event-name", "pull_request", "--git-diff", "HEAD..HEAD", cwd=repo)
+            self.assertIsNone(self.assert_lane(result, "full")["reason"])
 
     @staticmethod
     def git(repo, *args):
@@ -159,14 +266,18 @@ class WorkflowContractTests(unittest.TestCase):
     def test_ci_classifies_and_conditionally_runs_the_cold_seed_job(self):
         classifier = self.jobs["ci-escalation"]
         cold = self.jobs["linux-x64-cold-seed"]
-        condition = "${{ needs.ci-escalation.outputs.cold_seed == 'true' }}"
-        output = "${{ steps.classify.outputs.cold_seed }}"
+        condition = ("(github.event_name != 'pull_request' || !github.event.pull_request.draft) "
+                     "&& needs.ci-escalation.outputs.cold_seed == 'true'")
+        outputs = {key: f"${{{{ steps.classify.outputs.{key} }}}}" for key in (
+            "cold_seed", "lane", "run_linux", "run_macos", "run_windows",
+        )}
         if yaml is None:
-            self.assertIn(f"cold_seed: {output}", classifier)
+            for key, output in outputs.items():
+                self.assertIn(f"{key}: {output}", classifier)
             self.assertIn("    needs: ci-escalation\n", cold)
             self.assertIn(f"    if: {condition}\n", cold)
         else:
-            self.assertEqual(classifier["outputs"]["cold_seed"], output)
+            self.assertEqual(classifier["outputs"], outputs)
             self.assertEqual(cold["needs"], "ci-escalation")
             self.assertEqual(cold["if"], condition)
             classify = next(step for step in classifier["steps"] if step.get("id") == "classify")
@@ -178,7 +289,8 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertEqual(verify["run"], nightly_verify["run"])
             cold = verify["run"]
 
-        self.assertIn('python3 scripts/ci_escalation.py --github-output "$GITHUB_OUTPUT"', classifier)
+        self.assertIn('python3 scripts/ci_escalation.py --event-name "$GITHUB_EVENT_NAME" '
+                      '--github-output "$GITHUB_OUTPUT"', classifier)
         self.assertRegex(classifier, r"pull_request\|merge_group\).*--fallback-escalate")
         self.assertIn("-DCMAKE_C_COMPILER_LAUNCHER=ccache", cold)
         self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", cold)
@@ -222,48 +334,124 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertIn("swapon --show || true", commands)
                 self.assertIn("cat /sys/fs/cgroup/memory.events 2>/dev/null || true", commands)
 
-    def test_linux_summary_has_all_dependencies_and_checks_for_skip(self):
-        gate = self.jobs["linux-x64"]
-        required = {"linux-x64-build", "linux-x64-tests", "linux-x64-extras",
-                    "ci-escalation", "linux-x64-cold-seed"}
-        if yaml is None:
-            needs = re.search(r"(?m)^    needs: \[(.+)\]$", gate)
-            self.assertIsNotNone(needs)
-            self.assertEqual(set(needs[1].split(", ")), required)
-            self.assertIn("    if: always()", gate)
-            self.assertIn("needs.linux-x64-cold-seed.result", gate)
-            self.assertIn("needs.ci-escalation.outputs.cold_seed", gate)
-            run = gate.split("        run: |\n", 1)[1].split("\n\n", 1)[0]
-        else:
-            self.assertEqual(set(gate["needs"]), required)
-            self.assertIn("always()", gate["if"])
-            env = gate["steps"][0]["env"]
-            self.assertEqual(env["COLD_SEED_RESULT"], "${{ needs.linux-x64-cold-seed.result }}")
-            self.assertEqual(env["COLD_SEED_REQUIRED"], "${{ needs.ci-escalation.outputs.cold_seed }}")
-            for job in required - {"linux-x64-cold-seed"}:
-                self.assertIn(f"needs.{job}.result", env["REQUIRED_RESULTS"])
-            run = gate["steps"][0]["run"]
-        self.assertIn("false:skipped|true:success", run)
+    @staticmethod
+    def run_gate(run, **env):
+        return subprocess.run(["bash", "-euc", run], env={**os.environ, **env},
+                              capture_output=True, text=True)
 
-        bash = shutil.which("bash")
-        if bash:
-            for cold_required, result, other, passes in (
-                ("false", "skipped", "success", True),
-                ("true", "success", "success", True),
-                ("true", "failure", "success", False),
-                ("true", "cancelled", "success", False),
-                ("true", "skipped", "success", False),
-                ("false", "skipped", "failure", False),
-                ("", "skipped", "success", False),
-            ):
-                with self.subTest(cold_required=cold_required, result=result, other=other):
-                    check = subprocess.run([bash, "-euc", textwrap.dedent(run)], env={
-                        **os.environ,
-                        "REQUIRED_RESULTS": f"build=success tests={other} extras=success escalation=success",
-                        "COLD_SEED_REQUIRED": cold_required,
-                        "COLD_SEED_RESULT": result,
-                    }, capture_output=True, text=True)
-                    self.assertEqual(check.returncode == 0, passes, check.stdout + check.stderr)
+    def test_platform_summaries_require_the_selected_results(self):
+        linux = self.jobs["linux-x64"]
+        for suffix, upstream in (
+            ("linux", ("build", "tests", "extras")),
+            ("macos", ("build",)),
+            ("windows", ("build", "tests")),
+        ):
+            platform = f"{suffix}-{'arm64' if suffix == 'macos' else 'x64'}"
+            gate = self.jobs[platform]
+            needs = {"ci-escalation", *(f"{platform}-{job}" for job in upstream)}
+            if suffix == "linux":
+                needs.add("linux-x64-cold-seed")
+            mappings = {
+                "ESCALATION_RESULT": "${{ needs.ci-escalation.result }}",
+                "LANE": "${{ needs.ci-escalation.outputs.lane }}",
+                "RUN_PLATFORM": f"${{{{ needs.ci-escalation.outputs.run_{suffix} }}}}",
+                "PLATFORM_RESULTS": " ".join(
+                    f"{job}=${{{{ needs.{platform}-{job}.result }}}}" for job in upstream
+                ),
+            }
+            if yaml is None:
+                self.assertEqual(set(re.search(r"(?m)^    needs: \[(.+)\]$", gate)[1].split(", ")), needs)
+                self.assertIn("    if: always()\n", gate)
+                self.assertIn("    runs-on: ubuntu-24.04\n", gate)
+                flattened = re.sub(r"\s+", " ", gate.replace(">-", ""))
+                for name, value in mappings.items():
+                    self.assertIn(f"{name}: {value}", flattened)
+                self.assertIn("run: *check-platform-results" if suffix != "linux"
+                              else "run: &check-platform-results |", gate)
+                run = textwrap.dedent(linux.split("run: &check-platform-results |\n", 1)[1]
+                                     .split("\n\n", 1)[0])
+            else:
+                self.assertEqual(set(gate["needs"]), needs)
+                self.assertEqual(gate["if"], "always()")
+                self.assertEqual(gate["runs-on"], "ubuntu-24.04")
+                step = gate["steps"][0]
+                self.assertEqual(step["env"], mappings)
+                self.assertNotIn("continue-on-error", step)
+                self.assertNotIn("if", step)
+                run = step["run"]
+
+            def check(passes, results, *, event="merge_group", lane="full", required="true",
+                      escalation="success"):
+                result = self.run_gate(
+                    run, GITHUB_JOB=platform, GITHUB_EVENT_NAME=event, LANE=lane, RUN_PLATFORM=required,
+                    ESCALATION_RESULT=escalation,
+                    PLATFORM_RESULTS=" ".join(f"{job}={status}" for job, status in results.items()),
+                )
+                self.assertEqual(result.returncode == 0, passes, result.stdout + result.stderr)
+                if passes and required == "false":
+                    self.assertIn("Platform skipped on pull_request fast/lightweight lane; "
+                                  "enforced on merge_group", result.stdout)
+
+            with self.subTest(platform=platform):
+                success = dict.fromkeys(upstream, "success")
+                skipped = dict.fromkeys(upstream, "skipped")
+                check(True, success)
+                check(True, skipped, event="pull_request", lane="lightweight", required="false")
+                check(suffix != "linux", skipped, event="pull_request", lane="fast_linux", required="false")
+                check(False, skipped, lane="lightweight", required="false")
+                check(False, skipped, event="pull_request", lane="full", required="false")
+                check(False, success, required="")
+                check(False, {})
+                for status in ("failure", "cancelled", "skipped", ""):
+                    check(False, success, escalation=status)
+                    check(False, skipped, event="pull_request", lane="lightweight",
+                          required="false", escalation=status)
+                    for job in upstream:
+                        check(False, {**success, job: status})
+                for job in upstream:
+                    for status in ("success", "failure", "cancelled", ""):
+                        check(False, {**skipped, job: status}, event="pull_request",
+                              lane="lightweight", required="false")
+
+    def test_linux_summary_requires_cold_seed_success_or_expected_skip(self):
+        gate = self.jobs["linux-x64"]
+        mappings = {
+            "COLD_SEED_RESULT": "${{ needs.linux-x64-cold-seed.result }}",
+            "COLD_SEED_REQUIRED": "${{ needs.ci-escalation.outputs.cold_seed }}",
+        }
+        if yaml is None:
+            step = gate.split("      - name: Require any requested cold-seed verification\n", 1)[1]
+            for name, value in mappings.items():
+                self.assertIn(f"{name}: {value}", step)
+            run = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        else:
+            step = gate["steps"][1]
+            self.assertEqual(step["env"], mappings)
+            self.assertNotIn("if", step)
+            self.assertNotIn("continue-on-error", step)
+            run = step["run"]
+        for required in ("true", "false", ""):
+            for status in ("success", "failure", "cancelled", "skipped", ""):
+                with self.subTest(required=required, status=status):
+                    result = self.run_gate(run, COLD_SEED_REQUIRED=required, COLD_SEED_RESULT=status)
+                    expected = (required, status) in (("true", "success"), ("false", "skipped"))
+                    self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+
+    def test_prebuilt_suites_runs_tooling_tests_independent_of_lane(self):
+        prebuilt = self.jobs["prebuilt-suites"]
+        if yaml is None:
+            self.assertNotRegex(prebuilt, r"(?m)^    (if|needs):")
+            run = prebuilt.split("      - name: Test CI routing and std core boundaries\n", 1)[1]
+        else:
+            self.assertNotIn("if", prebuilt)
+            self.assertNotIn("needs", prebuilt)
+            step = next(step for step in prebuilt["steps"]
+                        if step.get("name") == "Test CI routing and std core boundaries")
+            self.assertNotIn("if", step)
+            run = step["run"]
+        self.assertIn("tests/tooling/test_ci_escalation.py", run)
+        self.assertIn("-f tests/tooling/test_std_core_boundaries.py", run)
+        self.assertIn('python3 -B -m unittest -v "${tests[@]}"', run)
 
     def test_merge_queue_check_names_stay_intact(self):
         self.assertEqual(REQUIRED_CHECKS, (

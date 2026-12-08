@@ -14,8 +14,8 @@ from unittest.mock import patch
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
-HEADER = Path("native/llvm_bridge/llvm_bridge.h")
-SOURCE = Path("native/llvm_bridge/emit.cpp")
+HEADER = Path("compiler/backend/llvm/bridge/llvm_bridge.h")
+SOURCE = Path("compiler/backend/llvm/bridge/emit.cpp")
 ARTIFACT = (
     b"!<arch>\nbridge.o/       0           0     0     644     26        `\n"
     b"fake LLVM bridge artifact\n"
@@ -51,7 +51,7 @@ def archive_source(source):
     size = f"{len(contents):<10}".encode("ascii")
     return header + size + b"`\\n" + contents + b"\\n" * (len(contents) % 2)
 
-source = Path("native/llvm_bridge/emit.cpp")
+source = Path("compiler/backend/llvm/bridge/emit.cpp")
 assert source.is_file()
 checkout = Path(__file__).resolve().parent
 live_source = checkout / source

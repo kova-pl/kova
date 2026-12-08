@@ -43,7 +43,7 @@ class AuditFixture(unittest.TestCase):
 
 class ReachabilityTests(AuditFixture):
     def test_all_buckets_and_kova_exports(self):
-        self.write("src/runtime/rt_sched.c", """
+        self.write("runtime/native/rt_sched.c", """
             void keel_rt_sched_seed(void) {}
             unsigned kova_rt_sched_shared(unsigned n, void (*callback)(int)) { return n; }
             extern void keel_sched_new(void) {}
@@ -52,13 +52,13 @@ class ReachabilityTests(AuditFixture):
             static void keel_sched_static(void) {}
             /* void keel_sched_commented(void) {} */
         """)
-        self.write("src/runtime/rt_mem_arena.c", """
+        self.write("runtime/native/rt_mem_arena.c", """
             int epoch;
             extern struct arena *keel_mem_imported;
             struct arena;
             KEEL_WASM_ABI void borrow_ref(void) {}
         """)
-        self.write("rt/sched/c_abi_exports.keel", """
+        self.write("runtime/sched/c_abi_exports.keel", """
             @export(symbol: "keel_sched_new")
             fn sched_new() -> void {}
             pub extern "C" fn kova_rt_sched_shared(n: i32) -> i32 { return n }
@@ -66,7 +66,7 @@ class ReachabilityTests(AuditFixture):
             // @export("commented")
             // fn commented() {}
         """)
-        self.write("rt/c_abi_exports.keel", '@export("keel_obs_wire_crc32")\nfn crc() -> u32 { 0 }\n')
+        self.write("runtime/c_abi_exports.keel", '@export("keel_obs_wire_crc32")\nfn crc() -> u32 { 0 }\n')
         self.write("std/sync/use.keel", """
             extern "C" fn keel_rt_sched_seed() -> void
             extern "C" fn keel_sched_idle() -> void
@@ -111,7 +111,7 @@ class ReachabilityTests(AuditFixture):
             self.assertEqual(self.run_json("--seed-symbols-file", seed), (0, report))
 
     def test_pinned_bitcode_falls_back_to_kir_and_lowered_symbol_strings(self):
-        self.write("src/runtime/rt_sched.c", """
+        self.write("runtime/native/rt_sched.c", """
             void keel_sched_import(void) {}
             void keel_sched_lowered(void) {}
             void keel_sched_unseen(void) {}
@@ -127,7 +127,7 @@ class ReachabilityTests(AuditFixture):
         self.assertEqual(report["totals"], dict(zip(audit.BUCKETS, (4, 0, 0, 1))))
 
     def test_text_ir_ignores_seed_definitions_and_comments(self):
-        self.write("src/runtime/rt_sched.c", """
+        self.write("runtime/native/rt_sched.c", """
             void keel_sched_seed(void) {}
             void keel_sched_defined(void) {}
             void keel_sched_comment(void) {}
@@ -148,7 +148,7 @@ class ReachabilityTests(AuditFixture):
         self.assertEqual(report["symbols"]["keel_sched_comment"]["bucket"], "unreferenced_or_internal")
 
     def test_binary_inputs_use_undefined_symbols_instead_of_scanning_keel(self):
-        self.write("src/runtime/rt_sched.c", """
+        self.write("runtime/native/rt_sched.c", """
             void keel_sched_both(void) {}
             void keel_sched_source_only(void) {}
             void keel_sched_weak(void) {}

@@ -5,7 +5,7 @@ A change needs a native runtime primitive, stdlib FFI, or a shim for an apparent
 ## INVARIANTS & FORBIDDEN_ANTIPATTERNS
 
 - `keel_rt` is a CMake target for the native archive. The runtime headers use C linkage for `keel_*` functions.
-- Start with `include/keel/runtime/rt_types.h` for strings and buffers and `include/keel/runtime/rt_io.h` for TCP and I/O. Follow declarations into `src/runtime/` and existing Keel bindings such as `std/internal/rt/rt.keel`.
+- Start with `runtime/abi/include/keel/runtime/rt_types.h` for strings and buffers and `runtime/abi/include/keel/runtime/rt_io.h` for TCP and I/O. Follow declarations into `runtime/native/` and existing Keel bindings such as `std/internal/rt/rt.keel`.
 - Match argument types, ownership, error sentinels and target support at an existing call site. Reuse the binding when it carries the same contract. Add a shim only where an actual representation or ownership boundary requires one.
 - Count added and deleted lines against the task budget. Keep renames, formatting and repeated forwarding functions out of a scoped change.
 
@@ -14,7 +14,7 @@ A change needs a native runtime primitive, stdlib FFI, or a shim for an apparent
 From the repo root, with `b` set to the configured build directory.
 
 ```sh
-rg -n '\bkeel_(buf_new|buf_free|str_value_cstr)\b' include/keel/runtime src/runtime std stage1 tests
+rg -n '\bkeel_(buf_new|buf_free|str_value_cstr)\b' runtime/abi/include/keel/runtime runtime/native std compiler tests
 rg -n 'add_library\(keel_rt|rt_types_core\.c|rt_types_legacy\.c' CMakeLists.txt
 cmake --build "$b" --target keel_rt
 nm -g "$b/libkeel_rt.a" | rg ' [TW] _?keel_(buf_new|buf_free|str_value_cstr)$'

@@ -290,7 +290,11 @@ def resolve_import(source, name, root):
     if first == "std" and len(parts) > 1:
         return first_module_path(module_candidates(root / "std", parts[1:]))
     if first == "rt" and len(parts) > 1:
-        return first_module_path(module_candidates(root / "rt", parts[1:]))
+        for directory in (root / "runtime", root / "rt"):
+            resolved = first_module_path(module_candidates(directory, parts[1:]))
+            if resolved is not None:
+                return resolved
+        return None
     if first == "stage1" and len(parts) > 1:
         return first_module_path(stage1_import_candidates(source, parts, stage1))
     if first == "x" and len(parts) > 1:
@@ -482,8 +486,7 @@ def resolves_to_stage1(source, name, root):
 
 def layering_violations(root):
     violations = []
-    for layer in ("std", "rt"):
-        base = root / layer
+    for layer, base in (("std", root / "std"), ("rt", root / "runtime"), ("rt", root / "rt")):
         for path in keel_files(base):
             for name, line in import_records(path):
                 reason = None

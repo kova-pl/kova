@@ -152,7 +152,7 @@ class DepfileEmissionTest(unittest.TestCase):
         self.output = self.work / "program.o"
         self.build(entry, "--emit-obj")
         self.assertTrue(self.output.is_file())
-        self.assert_rule(self.output, entry, ROOT / "rt/arch.keel")
+        self.assert_rule(self.output, entry, ROOT / "runtime/arch.keel")
 
     def test_spaces_hash_and_dollar_are_escaped(self):
         entry = self.write("source #$ dir/main.keel", "import leaf.{value}\n"

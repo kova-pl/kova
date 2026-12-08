@@ -90,10 +90,10 @@ class Fixture(unittest.TestCase):
         git(self.root, "config", "user.email", "tooling@example.invalid")
 
         self.write("compiler/compiler.keel", "package compiler\n")
-        self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 1;\n")
-        self.write("native/llvm_bridge/llvm_bridge.h", "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
-        self.write("src/runtime/runtime.c", "int runtime = 1;\n")
-        self.write("include/keel/runtime/rt.h", "#define RT 1\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.h", "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n")
+        self.write("runtime/native/runtime.c", "int runtime = 1;\n")
+        self.write("runtime/abi/include/keel/runtime/rt.h", "#define RT 1\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document()))
         self.write("CMakeLists.txt", "cmake_minimum_required(VERSION 3.20)\n")
         self.write("CMakePresets.json", json.dumps(self.presets()))
@@ -385,14 +385,14 @@ class StatusTests(Fixture):
         baseline = kova_dev.native_bridge_key(self.root, lock)
         self.write("compiler/compiler.keel", "package compiler\n// changed\n")
         self.assertEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
-        self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 2;\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 2;\n")
         self.assertNotEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
 
     def test_native_key_includes_public_bridge_header(self):
         lock = kova_dev.load_lock(self.root)
         baseline = kova_dev.native_bridge_key(self.root, lock)
         self.write(
-            "include/keel/runtime/llvm_bridge.h",
+            "runtime/abi/include/keel/runtime/llvm_bridge.h",
             "#define KEEL_LLVM_BRIDGE_ABI_VERSION 1\n// public\n",
         )
         self.assertNotEqual(baseline, kova_dev.native_bridge_key(self.root, lock))
@@ -474,7 +474,7 @@ class EnsureStage0Tests(Fixture):
         self.stage0_archive()
         self.assertEqual(self.cli("build").returncode, 0)
         baseline = json.loads(self.cli("status", "--json").stdout)
-        self.write("src/runtime/runtime.c", "int runtime = 2;\n")
+        self.write("runtime/native/runtime.c", "int runtime = 2;\n")
         before = json.loads(self.cli("status", "--json").stdout)
         self.clear_log()
         result = self.cli("build", "--json")
@@ -657,7 +657,7 @@ set(KEEL_PREBUILT_STAGE1_COMPILER "" CACHE FILEPATH "stage1")
     def test_partial_runtime_build_reuses_cached_stage1(self):
         self.stage0_archive()
         self.assertEqual(self.cli("build").returncode, 0)
-        self.write("src/runtime/runtime.c", "int runtime = 2;\n")
+        self.write("runtime/native/runtime.c", "int runtime = 2;\n")
         self.clear_log()
         result = self.cli("build", "--json")
         self.assertEqual(result.returncode, 0, result.stderr)

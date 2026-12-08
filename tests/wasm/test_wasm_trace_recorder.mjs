@@ -79,9 +79,9 @@ EXPORT void overflow(void) {
 }
 `)
     const args = ["--target=wasm32-unknown-unknown", "-std=c11", "-ffreestanding", "-fno-builtin",
-      "-Oz", "-Wall", "-Wextra", "-Werror", "-I" + join(root, "include")]
+      "-Oz", "-Wall", "-Wextra", "-Werror", "-I" + join(root, "runtime/abi/include")]
     const clang = wasmClang()
-    const sources = [harness, join(root, "src/runtime/rt_wasm_trace.c")]
+    const sources = [harness, join(root, "runtime/native/rt_wasm_trace.c")]
     const objects = sources.map((source, index) => {
       const object = join(work, `trace-${index}.o`)
       run(clang, [...args, "-c", source, "-o", object])

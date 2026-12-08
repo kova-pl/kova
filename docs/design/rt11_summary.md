@@ -7,9 +7,9 @@ Starting revision `55492472`; measured after `8c23d7dd` on
 
 | Inventory | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| `src/runtime/rt_obs_stub.c` | 1,428 | 1,225 | −203 |
-| `include/keel/runtime/rt_obs_stub.h` | 456 | 434 | −22 |
-| `src/runtime/rt_host_os.c` | 842 | 843 | +1 |
+| `runtime/native/rt_obs_stub.c` | 1,428 | 1,225 | −203 |
+| `runtime/abi/include/keel/runtime/rt_obs_stub.h` | 456 | 434 | −22 |
+| `runtime/native/rt_host_os.c` | 842 | 843 | +1 |
 | **All C sources** | **33,199** | **32,997** | **−202** |
 | Private headers and includes | 1,006 | 1,006 | 0 |
 | Public headers | 5,042 | 5,020 | −22 |
@@ -32,7 +32,7 @@ Starting revision `55492472`; measured after `8c23d7dd` on
 
 `bootstrap/stage1_seed.bc` still imports `keel_obs_uds_identify`,
 `keel_obs_uds_exchange`, and `keel_rt_host_audit_write`. The first two remain
-in `rt_obs_stub.c`; the audit writer remains for `stage1/host_obs_cli.keel`.
+in `rt_obs_stub.c`; the audit writer remains for `compiler/host_obs_cli.keel`.
 
 The residual C observation engine remains because B12, the mTLS fixture, the C
 runtime tests, the Windows transport, and the pinned UDS client still call it:

@@ -45,6 +45,7 @@ class RewriteKovaDepfileTests(unittest.TestCase):
         staged_inputs += [
             staged / "compiler" / "loader.keel",
             staged / "compiler" / "diagnostics" / "diagnostic_playbook.keel",
+            staged / "runtime" / "mem.keel",
             staged / "std" / "mem" / "mem.keel",
         ]
         inputs = " ".join(self.subject.escape_path(path) for path in staged_inputs)
@@ -66,6 +67,7 @@ class RewriteKovaDepfileTests(unittest.TestCase):
         for expected in (
             "compiler/loader.keel",
             "compiler/diagnostics/diagnostic_playbook.keel",
+            "runtime/mem.keel",
             "std/mem/mem.keel",
         ):
             target = Path(ROOT / expected).resolve()
@@ -83,6 +85,7 @@ class RewriteKovaDepfileTests(unittest.TestCase):
         harness = HARNESS.read_text(encoding="utf-8")
         cmake = CMAKE.read_text(encoding="utf-8")
         self.assertIn('shutil.copytree(ROOT / "compiler", root / "compiler")', harness)
+        self.assertIn('for tree in ("std", "runtime", "x")', harness)
         self.assertIn('sources = root / "compiler"', harness)
         self.assertIn(
             '"${_keel_stage1_test_sources}/compiler/stage1_test_harness.keel"',

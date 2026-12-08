@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Classify changed repository paths for the cold-seed CI gate."""
+"""Select the CI lane and cold-seed gate for a GitHub event."""
 
 import argparse
 import json
@@ -11,12 +11,30 @@ import sys
 
 HIGH_RISK_FILES = frozenset({
     "compiler/target_abi.keel",
+    "stage1/target_abi.keel",
     "scripts/ci_cache_helper.py",
     "scripts/check_rt_abi_parity.py",
     "CMakeLists.txt",
     "CMakePresets.json",
 })
 HIGH_RISK_DIRECTORIES = ("bootstrap/", "cmake/")
+
+FULL_LANE_FILES = frozenset({
+    "toolchain-sdk.lock.json", "scripts/fetch_toolchain_sdk.py",
+    "scripts/gen_backend_rsp.py", "scripts/native_sdk_pack.py", "scripts/verify_bootstrap.sh",
+    "compiler/target_layout.keel", "compiler/host_macho_hotpatch.keel",
+})
+FULL_LANE_PREFIXES = (
+    ".github/", "scripts/setup_", "scripts/ci_", "sdk/",
+    "native/", "include/", "src/runtime/", "runtime/native/", "runtime/abi/",
+    "runtime/sys/", "runtime/arch/", "rt/sys/", "rt/arch/", "compiler/backend/",
+    "compiler/host_platform", "compiler/platform_", "editors/",
+)
+LIGHTWEIGHT_FILES = frozenset({
+    "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
+    "tests/tooling/test_std_core_boundaries.py", "tests/tooling/test_stage1_boundaries.py",
+})
+FAST_LINUX_DIRECTORIES = ("compiler/", "std/", "x/", "rt/", "runtime/", "tests/", "scripts/", "benchmarks/")
 
 
 class MissingBase(ValueError):
@@ -28,6 +46,27 @@ def match_paths(paths):
         path for path in paths
         if path in HIGH_RISK_FILES or path.startswith(HIGH_RISK_DIRECTORIES)
     })
+
+
+def is_lightweight(path):
+    directory, _, name = path.rpartition("/")
+    return (
+        path in LIGHTWEIGHT_FILES or path.startswith(("docs/", "contracts/"))
+        or (path.startswith("LICENSE") and "/" not in path)
+        or (directory == "scripts" and name.startswith("audit_") and name.endswith(".py"))
+    )
+
+
+def select_lane(event_name, paths, matched, diff_available):
+    if event_name != "pull_request" or not diff_available:
+        return "full"
+    if matched or any(path in FULL_LANE_FILES or path.startswith(FULL_LANE_PREFIXES) for path in paths):
+        return "full"
+    if paths and all(is_lightweight(path) for path in paths):
+        return "lightweight"
+    if paths and all(is_lightweight(path) or path.startswith(FAST_LINUX_DIRECTORIES) for path in paths):
+        return "fast_linux"
+    return "full"
 
 
 def git_paths(base, head):
@@ -61,6 +100,7 @@ def main(argv=None):
     source.add_argument("--paths-file", type=Path, help="read one repository path per line")
     source.add_argument("--git-diff", metavar="BASE..HEAD", help="compare two Git commits")
     parser.add_argument("paths", nargs="*", help="changed repository paths")
+    parser.add_argument("--event-name", help="GitHub event name for CI lane routing")
     parser.add_argument("--fallback-escalate", action="store_true",
                         help="require cold-seed if the Git diff is unavailable")
     parser.add_argument("--github-output", type=Path, help="append GitHub Actions outputs")
@@ -82,24 +122,46 @@ def main(argv=None):
             detail = (os.fsdecode(exc.stderr).strip()
                       if isinstance(exc, subprocess.CalledProcessError) and exc.stderr else str(exc))
             reason = f"could not compare Git commits: {detail}"
-            if not args.fallback_escalate:
+            if args.event_name is None and not args.fallback_escalate:
                 parser.exit(1, f"{reason}\n")
             paths = []
     elif args.paths_file is not None:
-        paths = args.paths_file.read_text(encoding="utf-8", errors="surrogateescape").split("\n")
+        try:
+            paths = args.paths_file.read_text(encoding="utf-8", errors="surrogateescape").split("\n")
+        except OSError as exc:
+            if args.event_name is None:
+                raise
+            paths, reason = [], f"could not read changed paths: {exc}"
     else:
         paths = args.paths
+        if args.event_name is not None and not paths:
+            reason = "no changed path source was supplied"
 
+    paths = [path for path in paths if path]
     matched = match_paths(paths)
-    cold_seed = bool(matched) or (reason is not None and args.fallback_escalate)
-    outputs = f"cold_seed={str(cold_seed).lower()}\nmatched_paths={json.dumps(matched)}\n"
+    cold_seed = bool(matched) or (
+        reason is not None and (args.fallback_escalate or args.event_name == "pull_request")
+    )
+    decision = {"cold_seed": cold_seed, "matched_paths": matched}
+    if args.event_name is not None:
+        lane = select_lane(args.event_name, paths, matched, reason is None)
+        decision.update(
+            lane=lane,
+            run_linux=lane != "lightweight",
+            run_macos=lane == "full",
+            run_windows=lane == "full",
+        )
+    outputs = "".join(
+        f"{key}={value if isinstance(value, str) else json.dumps(value)}\n"
+        for key, value in decision.items()
+    )
     if reason is not None:
         print(f"CI escalation fallback (cold_seed={str(cold_seed).lower()}): {reason}", file=sys.stderr)
     if args.github_output is not None:
         with args.github_output.open("a", encoding="utf-8") as handle:
             handle.write(outputs)
     if args.json:
-        print(json.dumps({"cold_seed": cold_seed, "matched_paths": matched, "reason": reason}))
+        print(json.dumps({**decision, "reason": reason}))
     else:
         print(outputs, end="")
     return 0

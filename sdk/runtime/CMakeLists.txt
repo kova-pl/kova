@@ -28,7 +28,7 @@ set_target_properties(keel_runtime_sdk PROPERTIES
 target_compile_features(keel_runtime_sdk PUBLIC c_std_11)
 target_include_directories(keel_runtime_sdk PUBLIC
     $<BUILD_INTERFACE:${_keel_sdk_source}/include>
-    $<BUILD_INTERFACE:${_keel_sdk_root}/include>
+    $<BUILD_INTERFACE:${_keel_sdk_root}/runtime/abi/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 if(WIN32)
     target_link_libraries(keel_runtime_sdk PUBLIC ws2_32)

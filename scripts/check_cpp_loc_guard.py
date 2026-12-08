@@ -19,7 +19,7 @@ import stat
 
 
 ROOT = Path(__file__).resolve().parents[1]
-BRIDGE_DIR = Path("native/llvm_bridge")
+BRIDGE_DIR = Path("compiler/backend/llvm/bridge")
 ABI_HEADER = BRIDGE_DIR / "llvm_bridge.h"
 ABI_DEFINE = re.compile(
     rb"[ \t]*#[ \t]*define[ \t]+KEEL_LLVM_BRIDGE_ABI_VERSION[ \t]+([0-9]+)[ \t]*(?://.*)?"
@@ -34,7 +34,7 @@ EXCLUDED_ROOT_DIRECTORIES = (
     ".cache", ".git", "benchmarks", "build", "cmake-build-*", "generated",
     "tests", "third_party", "vendor",
 )
-C_HEADER_DIRECTORIES = ("include/keel/runtime", "sdk/runtime", "src/runtime")
+C_HEADER_DIRECTORIES = ("runtime/abi/include/keel/runtime", "sdk/runtime", "runtime/native")
 C_HEADER_SUFFIXES = (".h", ".inc")
 
 

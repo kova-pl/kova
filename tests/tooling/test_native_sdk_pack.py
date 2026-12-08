@@ -37,8 +37,8 @@ class Fixture(unittest.TestCase):
         self.root = Path(directory.name)
         self.build = self.root / "build"
         self.build.mkdir()
-        self.write("native/llvm_bridge/llvm_bridge.h", HEADER)
-        self.write("native/llvm_bridge/detail/abi.hpp", "#pragma once\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.h", HEADER)
+        self.write("compiler/backend/llvm/bridge/detail/abi.hpp", "#pragma once\n")
         self.library = self.write("build/libkeel_llvm_bridge.a", b"!<arch>\nbridge")
         self.response = self.write("build/keel_backend_libs.rsp", "-lc++\n")
         self.out = self.root / "dist" / "native-sdk.tar.gz"
@@ -102,8 +102,8 @@ class PackTests(Fixture):
             self.assertEqual(record["sha256"], hashlib.sha256(data).hexdigest())
 
     def test_public_header_copy_takes_precedence(self):
-        self.write("include/keel/runtime/llvm_bridge.h", HEADER)
-        with (self.root / "native/llvm_bridge/llvm_bridge.h").open("w") as stream:
+        self.write("runtime/abi/include/keel/runtime/llvm_bridge.h", HEADER)
+        with (self.root / "compiler/backend/llvm/bridge/llvm_bridge.h").open("w") as stream:
             stream.write(HEADER.replace("7", "8"))
         manifest = self.pack()
         contents = self.members()
@@ -117,13 +117,13 @@ class PackTests(Fixture):
         first = self.out.read_bytes()
         other_root = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: __import__("shutil").rmtree(other_root))
-        for path in ("native/llvm_bridge/llvm_bridge.h", "native/llvm_bridge/detail/abi.hpp"):
+        for path in ("compiler/backend/llvm/bridge/llvm_bridge.h", "compiler/backend/llvm/bridge/detail/abi.hpp"):
             (other_root / path).parent.mkdir(parents=True, exist_ok=True)
             (other_root / path).write_bytes((self.root / path).read_bytes())
         (other_root / "build").mkdir()
         (other_root / "build/libkeel_llvm_bridge.a").write_bytes(self.library.read_bytes())
         (other_root / "build/keel_backend_libs.rsp").write_bytes(self.response.read_bytes())
-        os.utime(other_root / "native/llvm_bridge/llvm_bridge.h", (1, 1))
+        os.utime(other_root / "compiler/backend/llvm/bridge/llvm_bridge.h", (1, 1))
         second_out = other_root / "second.tar.gz"
         sdk.pack(
             root=other_root, build_dir=other_root / "build", target="macos-arm64",
@@ -149,7 +149,7 @@ class PackTests(Fixture):
         self.assertIn("lib/keel_llvm_bridge.lib", self.members())
 
     def test_manifest_symlink_is_rejected(self):
-        header = self.root / "native/llvm_bridge/llvm_bridge.h"
+        header = self.root / "compiler/backend/llvm/bridge/llvm_bridge.h"
         target = self.root / "other.h"
         target.write_text(HEADER)
         header.unlink()
@@ -158,8 +158,8 @@ class PackTests(Fixture):
             self.pack()
 
     def test_public_header_without_bridge_copy_is_packaged(self):
-        (self.root / "native/llvm_bridge/llvm_bridge.h").unlink()
-        self.write("include/keel/runtime/llvm_bridge.h", HEADER)
+        (self.root / "compiler/backend/llvm/bridge/llvm_bridge.h").unlink()
+        self.write("runtime/abi/include/keel/runtime/llvm_bridge.h", HEADER)
         manifest = self.pack()
         self.assertEqual(manifest["abi_version"], 7)
         self.assertIn("include/keel/runtime/llvm_bridge.h", self.members())

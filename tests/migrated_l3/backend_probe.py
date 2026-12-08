@@ -16,7 +16,7 @@ def build_probe(compiler, work, source, *, env=None, opt=0):
     source_root = work / "source"
     stage1 = source_root / "stage1"
     shutil.copytree(ROOT / "compiler", stage1)
-    for tree in ("std", "rt", "x"):
+    for tree in ("std", "runtime", "x"):
         shutil.copytree(ROOT / tree, source_root / tree)
     environment["KEEL_INSTALLED_ROOT"] = str(source_root)
     environment.setdefault("KEEL_STD_DIR", str(source_root / "std"))
