@@ -6,18 +6,18 @@ and C runtime on every worktree. It is a Python 3 standard-library CLI and
 works on macOS, Linux and Windows.
 
 The cache is content based, not commit based. Editing docs, tests, or scripts
-does not invalidate it. Editing `stage1/` invalidates only the compiler layer;
-editing `src/runtime/` or `include/keel/runtime/` invalidates only the runtime
-layer; editing `native/llvm_bridge/` invalidates only the native SDK layer.
+does not invalidate it. Editing `compiler/` invalidates only the compiler layer;
+editing `runtime/native/` or `runtime/abi/include/keel/runtime/` invalidates only the runtime
+layer; editing `compiler/backend/llvm/bridge/` invalidates only the native SDK layer.
 
 ## Layers
 
 | Layer | Key inputs | Cached artifacts |
 | --- | --- | --- |
 | `stage0` | `bootstrap.lock` target and SHA-256 | Verified `v0.4.3` `keelc` and `kova` |
-| `native_sdk` | `native/llvm_bridge/` and `native_abi_version` | `libkeel_llvm_bridge.a`/`.lib`, `keel_backend_libs.rsp`, `manifest.json` |
-| `compiler` | `stage1/`, `native/llvm_bridge/`, `bootstrap.lock` | `stage1-bin/keelc`, `keelc`, `kova`, `keelc-stage1`, `keel_backend_libs.rsp`, `keel-obsd` |
-| `runtime` | `src/runtime/` and `include/keel/runtime/` | `libkeel_rt*.a`/`keel_rt*.lib`, `libkeel_rt_obs_stub.a`, Wasm runtime packs |
+| `native_sdk` | `compiler/backend/llvm/bridge/` and `native_abi_version` | `libkeel_llvm_bridge.a`/`.lib`, `keel_backend_libs.rsp`, `manifest.json` |
+| `compiler` | `compiler/`, `compiler/backend/llvm/bridge/`, `bootstrap.lock` | `stage1-bin/keelc`, `keelc`, `kova`, `keelc-stage1`, `keel_backend_libs.rsp`, `keel-obsd` |
+| `runtime` | `runtime/native/` and `runtime/abi/include/keel/runtime/` | `libkeel_rt*.a`/`keel_rt*.lib`, `libkeel_rt_obs_stub.a`, Wasm runtime packs |
 
 `KEEL_GLOBAL_CACHE_DIR` is a fifth, frontend-level cache: the Stage-1
 frontend, artifact, and CGU CAS. `build` and `test` always export it (unless
@@ -75,8 +75,8 @@ a missing `CTestTestfile.cmake` triggers one configure so CTest can be run.
 On a partial hit, `build` passes the cached Stage-0 compiler and the cached
 LLVM bridge, and (when the merged CMake hooks support it) the cached runtime
 archive directory. CMake then skips the corresponding native compilation.
-With the cache hooks merged, changing only `stage1/` skips bridge and runtime
-compilation, and changing only `src/runtime/` skips Stage 1. Before those hooks
+With the cache hooks merged, changing only `compiler/` skips bridge and runtime
+compilation, and changing only `runtime/native/` skips Stage 1. Before those hooks
 land, the driver still passes a cached compiler and bridge, but CMake may
 recompile the remaining C sources.
 

@@ -1,5 +1,5 @@
 /* Native and freestanding Wasm operations used by the Kova local collector. */
-#include "../../src/runtime/rt_mem_internal.h"
+#include "../../runtime/native/rt_mem_internal.h"
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_perf_counters.h"
 #endif

@@ -19,14 +19,17 @@ def exercise(args, root, generator):
     shutil.copytree(repository / "sdk/runtime", source / "sdk/runtime")
     headers = [Path("sdk/runtime/include/keel/runtime_sdk.h")]
     for name in ("rt_alloc.h", "rt_mem.h", "rt_types.h", "rt_collections.h"):
-        relative = Path("include/keel/runtime") / name
+        relative = Path("runtime/abi/include/keel/runtime") / name
         destination = source / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(repository / relative, destination)
         headers.append(relative)
-    # Only package generation is under test here. The installed C probe tests
-    # the real runtime objects separately, including layouts and ownership.
+    # The installed C probe covers the real runtime objects and ABI descriptor.
+    # Use stub sources here to test packaging independently of the ABI.
     (source / "empty.c").write_text("typedef int packaging_fixture;\n")
+    (source / "sdk/runtime/abi.c").write_text(
+        '#include "keel/runtime_sdk.h"\ntypedef int packaging_sdk_fixture;\n'
+    )
     (source / "CMakeLists.txt").write_text("""
 cmake_minimum_required(VERSION 3.23)
 project(pairing_regression LANGUAGES C)
@@ -34,6 +37,8 @@ enable_testing()
 add_library(keel_rt_core_objects OBJECT empty.c)
 add_library(keel_rt_sys_objects OBJECT empty.c)
 add_subdirectory(sdk/runtime)
+file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive-$<CONFIG>.txt"
+    CONTENT "$<TARGET_FILE:keel_runtime_sdk>")
 """)
     build = root / "build"
     configure = [args.cmake, "-S", str(source), "-B", str(build), "-G", generator,
@@ -106,9 +111,9 @@ file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archive.txt"
 
     # Installing must preserve the expected digests even if build outputs were
     # replaced after linking; hashing the installed copies would bless them.
-    build_archive = next(path for path in (build / "sdk/runtime").rglob("*keel_runtime_sdk.*")
-                         if path.suffix in (".a", ".lib"))
-    for artifact in (build_archive, build / "sdk/runtime/Release/include/keel/runtime_sdk.h"):
+    build_archive = Path((build / "archive-Release.txt").read_text())
+    release_header = build / "sdk/runtime/Release/include/keel/runtime_sdk.h"
+    for artifact in (build_archive, release_header):
         original = artifact.read_bytes()
         try:
             artifact.write_bytes(original + b"\n/* changed build artifact */\n")

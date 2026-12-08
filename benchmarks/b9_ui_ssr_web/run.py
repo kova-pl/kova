@@ -162,7 +162,7 @@ def source_sha():
                    and path.name != "results.md" and path.is_file())
     paths.extend(sorted((ROOT / "src/view_backend").glob("*.[ch]*")))
     paths.extend(sorted((ROOT / "include/keel/view_backend").glob("*.hpp")))
-    paths.extend([LOADER, ROOT / "include/keel/runtime/rt_types.h", ROOT / "include/keel/common/sha256.hpp"])
+    paths.extend([LOADER, ROOT / "runtime/abi/include/keel/runtime/rt_types.h", ROOT / "include/keel/common/sha256.hpp"])
     for path in paths:
         digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
         digest.update(bytes.fromhex(file_sha(path)))
@@ -259,7 +259,7 @@ def build_ssr(tools, inputs, work, env):
         backend = [inputs["libkeel_view_backend"], inputs["libkeel_common"]]
     else:
         backend = sorted((ROOT / "src/view_backend").glob("*.cpp"))
-    command([tools["clang++"], "-std=c++20", "-O3", "-DNDEBUG", "-I", ROOT / "include",
+    command([tools["clang++"], "-std=c++20", "-O3", "-DNDEBUG", "-I", ROOT / "runtime/abi/include",
              sources / "keel_ssr_bench.cpp", *backend, "-o", work / "keel-ssr"],
             cwd=work, env=env, timeout=120)
     command([tools["go"], "build", "-trimpath", "-o", work / "go-ssr", sources / "go_ssr.go"],

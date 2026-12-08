@@ -46,7 +46,7 @@ function(keel_add_sanitizer_runtime)
             "$<TARGET_PROPERTY:${objects},COMPILE_OPTIONS>")
     endforeach()
     set_target_properties(keel_rt_sanitizer PROPERTIES POSITION_INDEPENDENT_CODE ON)
-    target_include_directories(keel_rt_sanitizer PUBLIC "${CMAKE_SOURCE_DIR}/include")
+    target_include_directories(keel_rt_sanitizer PUBLIC "${CMAKE_SOURCE_DIR}/runtime/abi/include")
     target_compile_options(keel_rt_sanitizer PUBLIC
         "-fsanitize=${KEEL_RUNTIME_SANITIZER}" -fno-omit-frame-pointer -g)
     target_compile_options(keel_rt_sanitizer PRIVATE -fno-sanitize-recover=all)

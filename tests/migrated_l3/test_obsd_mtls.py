@@ -520,7 +520,7 @@ class ObsdMtlsTests(unittest.TestCase):
         source.write_text(TARGET_SOURCE, encoding="ascii")
         cls.target_binary = shared / "target"
         result = run(
-            [*cc, "-std=c11", "-Wall", "-Wextra", "-I", ROOT / "include",
+            [*cc, "-std=c11", "-Wall", "-Wextra", "-I", ROOT / "runtime/abi/include",
              source, *libraries, "-o", cls.target_binary],
             shared, timeout=30,
         )

@@ -28,5 +28,25 @@ class Stage1ImportResolutionTests(unittest.TestCase):
         self.assertIn('resolve_logical_stage1_import(st, relative, ".bmeta")', resolution)
 
 
+class RuntimeImportResolutionTests(unittest.TestCase):
+    def test_logical_runtime_probes_runtime_before_legacy_rt(self):
+        source = LOADER.read_text(encoding="utf-8")
+        helper = source.split("fn resolve_logical_runtime_import", 1)[1].split(
+            "\n}\n", 1
+        )[0]
+        self.assertIn('path_join(path_join(source, "runtime"), logical', helper)
+        self.assertIn('path_join(path_join(source, "rt"), logical', helper)
+        self.assertLess(
+            helper.index('path_join(source, "runtime")'),
+            helper.index('path_join(source, "rt")'),
+        )
+
+    def test_logical_runtime_probes_source_and_metadata(self):
+        source = LOADER.read_text(encoding="utf-8")
+        resolution = source.split("if str_eq(first, \"std\") || rt_package", 1)[1]
+        self.assertIn('resolve_logical_runtime_import(st, relative, ".keel")', resolution)
+        self.assertIn('resolve_logical_runtime_import(st, relative, ".bmeta")', resolution)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -37,10 +37,10 @@ class RepositoryFixture(unittest.TestCase):
         git(self.root, "config", "user.email", "tooling@example.invalid")
         self.write("compiler/noise.keel", "package noise\n")
         self.write("compiler/compiler.keel", "package compiler\n")
-        self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 1;\n")
-        self.write("native/llvm_bridge/llvm_bridge.h", "#define ABI 1\n")
-        self.write("src/runtime/runtime.c", "int runtime = 1;\n")
-        self.write("include/keel/runtime/rt.h", "#define RT 1\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.cpp", "int bridge = 1;\n")
+        self.write("compiler/backend/llvm/bridge/llvm_bridge.h", "#define ABI 1\n")
+        self.write("runtime/native/runtime.c", "int runtime = 1;\n")
+        self.write("runtime/abi/include/keel/runtime/rt.h", "#define RT 1\n")
         self.write("docs/unrelated.md", "unrelated\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document()))
         git(self.root, "add", ".")
@@ -103,11 +103,11 @@ class TreeHashTests(RepositoryFixture):
         self.assertEqual(baseline["runtime_cache_key"], lock.cache_keys(self.root)["runtime_cache_key"])
 
     def test_clean_crlf_checkout_uses_git_filter_rules(self):
-        self.write(".gitattributes", "src/runtime/*.c text eol=crlf\n")
+        self.write(".gitattributes", "runtime/native/*.c text eol=crlf\n")
         git(self.root, "add", ".gitattributes")
         git(self.root, "commit", "-q", "-m", "crlf input")
-        self.write("src/runtime/runtime.c", "int unix = 2;\r\n")
-        git(self.root, "add", "--renormalize", "src/runtime/runtime.c")
+        self.write("runtime/native/runtime.c", "int unix = 2;\r\n")
+        git(self.root, "add", "--renormalize", "runtime/native/runtime.c")
         git(self.root, "commit", "-q", "-m", "runtime source")
         baseline = lock.cache_keys(self.root)
         self.assertEqual(baseline["runtime_reasons"], [])
@@ -116,12 +116,12 @@ class TreeHashTests(RepositoryFixture):
 
     def test_runtime_hash_ignores_compiler_but_tracks_header_and_source(self):
         baseline = lock.cache_keys(self.root)
-        self.write("src/runtime/runtime.c", "int runtime = 2;\n")
+        self.write("runtime/native/runtime.c", "int runtime = 2;\n")
         changed = lock.cache_keys(self.root)
         self.assertNotEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
         self.assertEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
-        self.write("src/runtime/runtime.c", "int runtime = 1;\n")
-        self.write("include/keel/runtime/rt.h", "#define RT 2\n")
+        self.write("runtime/native/runtime.c", "int runtime = 1;\n")
+        self.write("runtime/abi/include/keel/runtime/rt.h", "#define RT 2\n")
         changed = lock.cache_keys(self.root)
         self.assertNotEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
 
@@ -133,11 +133,11 @@ class TreeHashTests(RepositoryFixture):
 
     def test_deleted_and_added_files_are_reflected(self):
         baseline = lock.cache_keys(self.root)
-        (self.root / "src/runtime/runtime.c").unlink()
+        (self.root / "runtime/native/runtime.c").unlink()
         deleted = lock.cache_keys(self.root)
         self.assertNotEqual(baseline["runtime_cache_key"], deleted["runtime_cache_key"])
         self.assertIn("deleted in the worktree", " ".join(deleted["runtime_reasons"]))
-        self.write("src/runtime/new.c", "int added;\n")
+        self.write("runtime/native/new.c", "int added;\n")
         self.assertNotEqual(deleted["runtime_cache_key"], lock.cache_keys(self.root)["runtime_cache_key"])
 
     def test_deletion_in_scoped_clean_tree_changes_only_scope(self):
@@ -150,19 +150,19 @@ class TreeHashTests(RepositoryFixture):
 
     def test_symlink_worktree_change_is_reflected(self):
         baseline = lock.cache_keys(self.root)
-        target = self.root / "native/llvm_bridge/llvm_bridge.cpp"
+        target = self.root / "compiler/backend/llvm/bridge/llvm_bridge.cpp"
         target.unlink()
         target.symlink_to(self.root / "compiler/compiler.keel")
         changed = lock.cache_keys(self.root)
         self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
         self.assertIn(
-            "native/llvm_bridge/llvm_bridge.cpp",
+            "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             " ".join(changed["compiler_reasons"]),
         )
 
     def test_executable_bit_is_reflected(self):
         baseline = lock.cache_keys(self.root)
-        target = self.root / "src/runtime/runtime.c"
+        target = self.root / "runtime/native/runtime.c"
         os.chmod(target, 0o755)
         changed = lock.cache_keys(self.root)
         self.assertNotEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
@@ -170,15 +170,15 @@ class TreeHashTests(RepositoryFixture):
     def test_executable_bit_honors_core_filemode(self):
         baseline = lock.cache_keys(self.root)
         git(self.root, "config", "core.filemode", "false")
-        os.chmod(self.root / "src/runtime/runtime.c", 0o755)
+        os.chmod(self.root / "runtime/native/runtime.c", 0o755)
         self.assertEqual(baseline["runtime_cache_key"], lock.cache_keys(self.root)["runtime_cache_key"])
 
     def test_ignored_scope_files_do_not_affect_keys(self):
-        (self.root / ".gitignore").write_text("src/runtime/*.o\n")
+        (self.root / ".gitignore").write_text("runtime/native/*.o\n")
         git(self.root, "add", ".gitignore")
         git(self.root, "commit", "-q", "-m", "ignore objects")
         baseline = lock.cache_keys(self.root)
-        self.write("src/runtime/output.o", "object bytes\n")
+        self.write("runtime/native/output.o", "object bytes\n")
         self.assertEqual(baseline["runtime_cache_key"], lock.cache_keys(self.root)["runtime_cache_key"])
 
     def test_build_artifacts_outside_scopes_do_not_change_keys(self):
@@ -226,7 +226,7 @@ class ReceiptTests(RepositoryFixture):
         changes = [
             ("docs/unrelated.md", "changed\n", False, False),
             ("compiler/compiler.keel", "package compiler\n// changed\n", True, False),
-            ("src/runtime/runtime.c", "int runtime = 2;\n", False, True),
+            ("runtime/native/runtime.c", "int runtime = 2;\n", False, True),
         ]
         for relative, contents, compiler, runtime in changes:
             with self.subTest(relative=relative):
@@ -236,7 +236,7 @@ class ReceiptTests(RepositoryFixture):
                 self.assertEqual(result["rebuild_compiler"], compiler)
                 self.assertEqual(result["rebuild_runtime"], runtime)
                 self.assertTrue(result["reason"])
-        self.write("src/runtime/runtime.c", "int runtime = 1;\n")
+        self.write("runtime/native/runtime.c", "int runtime = 1;\n")
         lock.write_receipt(self.root, receipt_path)
         result = lock.compare_receipt(self.root, json.loads(receipt_path.read_text()))
         self.assertFalse(result["rebuild_compiler"])

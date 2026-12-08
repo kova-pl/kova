@@ -306,7 +306,7 @@ int main(int argc, char **argv) {
         self.assertIn("keelc_obsd_help" if os.name == "nt" else "keelc_obs_client_cursor_tests", tests)
 
         graph = (build / "build.ninja").read_text(encoding="utf-8")
-        self.assertNotIn("/src/runtime/", graph.replace("\\", "/"))
+        self.assertNotIn("/runtime/native/", graph.replace("\\", "/"))
         self.assertNotIn("Materializing Stage-1", graph)
         self.assertIn("KEEL_GLOBAL_CACHE_DIR=", graph)
         self.assertIn(shared_cache.name, graph)
@@ -337,7 +337,7 @@ int main(int argc, char **argv) {
             (runtime / f"lib{archive}.a").write_bytes(b"!<arch>\n")
         bridge = runtime / "libkeel_llvm_bridge.a"
         bridge.write_bytes(b"!<arch>\n")
-        probe = source / "rt/cache_probe.keel"
+        probe = source / "runtime/cache_probe.keel"
         probe.write_text("package rt.cache_probe\n", encoding="utf-8")
 
         def configure(build, producer="producer", *options):
@@ -375,7 +375,7 @@ int main(int argc, char **argv) {
         configure(build, "producer", option)
         self.command("cmake", "--build", build, "--target", "kova")
 
-        added = source / "rt/cache_added.keel"
+        added = source / "runtime/cache_added.keel"
         added.write_text("package rt.cache_added\n", encoding="utf-8")
         assert_recompiled()
         added.unlink()

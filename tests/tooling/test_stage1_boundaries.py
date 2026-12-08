@@ -458,7 +458,7 @@ jobs:
             "\n"
             "import stage1.local\n",
         )
-        self.write_module(root, "rt/uses_leaf.keel", "import missing.fallback_leaf\n")
+        self.write_module(root, "runtime/uses_leaf.keel", "import missing.fallback_leaf\n")
 
         result, report = self.audit_json(root)
 
@@ -473,7 +473,7 @@ jobs:
                 ("std", "std/uses_leaf.keel", "missing.fallback_leaf"),
                 ("std", "std/uses_local.keel", "local.parser"),
                 ("std", "std/line_after_comment.keel", "stage1.local"),
-                ("rt", "rt/uses_leaf.keel", "missing.fallback_leaf"),
+                ("rt", "runtime/uses_leaf.keel", "missing.fallback_leaf"),
             },
         )
         line_after_comment = next(
@@ -633,12 +633,12 @@ jobs:
             )
             rt_nested = self.write_module(
                 root,
-                "rt/mounted_rt/mounted_rt.keel",
+                "runtime/mounted_rt/mounted_rt.keel",
                 "fn mounted_rt() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "rt/mounted_rt.keel",
+                "runtime/mounted_rt.keel",
                 "fn flat_rt() -> i64 { return 0 }\n",
             )
 
@@ -659,7 +659,7 @@ jobs:
             )
             rt_flat = self.write_module(
                 root,
-                "rt/flat_rt.keel",
+                "runtime/flat_rt.keel",
                 "fn flat_rt_only() -> i64 { return 0 }\n",
             )
 
@@ -822,8 +822,8 @@ jobs:
         )
         self.write_module(root, "std/uses_rt.keel", "import rt.mem\n")
         self.write_module(root, "std/uses_stage1.keel", "import stage1.compiler\n")
-        self.write_module(root, "rt/uses_rt.keel", "import rt.mem\n")
-        self.write_module(root, "rt/uses_stage1.keel", "import stage1.compiler\n")
+        self.write_module(root, "runtime/uses_rt.keel", "import rt.mem\n")
+        self.write_module(root, "runtime/uses_stage1.keel", "import stage1.compiler\n")
 
         result, report = self.audit_json(root)
 
@@ -838,7 +838,7 @@ jobs:
             {
                 ("std", "std/uses_rt.keel", "rt.mem"),
                 ("std", "std/uses_stage1.keel", "stage1.compiler"),
-                ("rt", "rt/uses_stage1.keel", "stage1.compiler"),
+                ("rt", "runtime/uses_stage1.keel", "stage1.compiler"),
             },
         )
 

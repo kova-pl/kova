@@ -14,7 +14,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 
 
-INCLUDE_DIR = Path(__file__).resolve().parents[2] / "include"
+INCLUDE_DIR = Path(__file__).resolve().parents[2] / "runtime/abi/include"
 SUCCESS = "All keel runtime tests passed!"
 
 KEEL_MAIN = """\

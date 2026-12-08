@@ -453,20 +453,20 @@ endfunction()
 
 # 0. runtime: Share source lists between the native core and WASM packs.
 set(_keel_wasm_micro_sources
-    src/runtime/rt_wasm_core.c
-    src/runtime/rt_wasm_waker.c
-    src/runtime/rt_mem_arena.c
-    src/runtime/rt_mem_island.c
-    src/runtime/rt_types_core.c
-    src/runtime/rt_stackless.c
+    runtime/native/rt_wasm_core.c
+    runtime/native/rt_wasm_waker.c
+    runtime/native/rt_mem_arena.c
+    runtime/native/rt_mem_island.c
+    runtime/native/rt_types_core.c
+    runtime/native/rt_stackless.c
 )
-set(_keel_wasm_gc_sources rt/mem/gc_pal.c)
-set(_keel_wasm_collections_sources src/runtime/rt_collections.c)
-set(_keel_wasm_bytes_sources src/runtime/rt_bytes.c)
-set(_keel_wasm_err_sources src/runtime/rt_err_cold.c)
-set(_keel_wasm_json_sources src/runtime/rt_wasm_json.c)
-set(_keel_wasm_debug_sources src/runtime/rt_wasm_debug.c)
-set(_keel_wasm_loader_source src/runtime/rt_wasm_loader.c)
+set(_keel_wasm_gc_sources runtime/mem/gc_pal.c)
+set(_keel_wasm_collections_sources runtime/native/rt_collections.c)
+set(_keel_wasm_bytes_sources runtime/native/rt_bytes.c)
+set(_keel_wasm_err_sources runtime/native/rt_err_cold.c)
+set(_keel_wasm_json_sources runtime/native/rt_wasm_json.c)
+set(_keel_wasm_debug_sources runtime/native/rt_wasm_debug.c)
+set(_keel_wasm_loader_source runtime/native/rt_wasm_loader.c)
 
 # Use a target-capable Clang independently of the host C/C++ compiler.
 find_program(KEEL_WASM_CLANG NAMES clang clang-23 HINTS "${LLVM_TOOLS_BINARY_DIR}")
@@ -485,7 +485,7 @@ function(keel_compile_wasm_objects result triple directory)
                 -std=c11 -ffreestanding -fno-builtin -Oz
                 -ffunction-sections -fdata-sections -fvisibility=hidden -DKEEL_WASM_MINIMAL=1
                 -mbulk-memory -msign-ext -mnontrapping-fptoint ${pack_FLAGS}
-                "-I${CMAKE_CURRENT_SOURCE_DIR}/include" -c "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
+                "-I${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include" -c "${CMAKE_CURRENT_SOURCE_DIR}/${source}"
                 -o "${object}"
             DEPENDS "${source}" ${_keel_runtime_headers} ${pack_EXTRA_DEPENDS} VERBATIM)
         list(APPEND objects "${object}")
@@ -508,8 +508,8 @@ if(KEEL_PREBUILT_RUNTIME_DIR)
     keel_stage_cached_wasm_archives(_keel_wasm_archives)
 elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
     file(GLOB _keel_runtime_headers CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/include/keel/runtime/*.h"
-        "${CMAKE_CURRENT_SOURCE_DIR}/src/runtime/*.h")
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include/keel/runtime/*.h"
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/native/*.h")
     file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/keel-wasm-probe.c" "int keel_wasm_probe;\n")
     set(pic_flags -fPIC -DKEEL_WASM_LAYERED=1)
     foreach(arch IN ITEMS wasm32 wasm64 wasip2)
@@ -530,7 +530,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}")
         if(arch STREQUAL "wasip2")
             keel_compile_wasm_objects(objects "${triple}" "${directory}"
-                SOURCES src/runtime/rt_wasip2.c EXTRA_DEPENDS src/runtime/rt_wasm_math.c)
+                SOURCES runtime/native/rt_wasip2.c EXTRA_DEPENDS runtime/native/rt_wasm_math.c)
             keel_add_wasm_archive(wasip2 ${objects})
             continue()
         endif()
@@ -556,10 +556,10 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             endif()
         endforeach()
         keel_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
-            SOURCES src/runtime/rt_wasm_math.c)
+            SOURCES runtime/native/rt_wasm_math.c)
         keel_add_wasm_archive("math_${arch}" ${math_objects})
         keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
-            SOURCES src/runtime/rt_wasm_math.c FLAGS ${pic_flags})
+            SOURCES runtime/native/rt_wasm_math.c FLAGS ${pic_flags})
         keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
         # The existing layered compiler loads this single archive and expects
@@ -568,7 +568,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             SOURCES ${_keel_wasm_debug_sources} FLAGS ${pic_flags} -DKEEL_WASM_BACKTRACE_ONLY=1)
         keel_add_wasm_archive("core_${arch}" ${compat_objects} ${backtrace})
         keel_compile_wasm_objects(trace "${triple}" "${directory}/standalone"
-            SOURCES src/runtime/rt_wasm_trace.c)
+            SOURCES runtime/native/rt_wasm_trace.c)
         keel_add_wasm_archive("trace_${arch}" ${trace})
     endforeach()
 endif()
@@ -588,8 +588,8 @@ add_library(keel_rt_core_objects OBJECT
     ${_keel_wasm_bytes_sources}
     ${_keel_wasm_err_sources}
     ${_keel_wasm_debug_sources}
-    src/runtime/rt_mem_legacy.c
-    src/runtime/rt_types_legacy.c
+    runtime/native/rt_mem_legacy.c
+    runtime/native/rt_types_legacy.c
 )
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$")
     target_sources(keel_rt_core_objects PRIVATE
@@ -597,46 +597,46 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^wasm(32|64)$")
 endif()
 
 add_library(keel_rt_sys_objects OBJECT
-    src/runtime/keel_rt.c
-    src/runtime/rt_core.c
-    src/runtime/rt_coro.c
-    src/runtime/rt_carrier.c
-    src/runtime/rt_stack.c
-    src/runtime/rt_sched.c
-    src/runtime/rt_sync.c
-    src/runtime/rt_keel_abi.c
-    src/runtime/rt_keel_dispatch.c
-    src/runtime/rt_io.c
-    src/runtime/rt_net_public.c
-    src/runtime/rt_tls_dyn.c
-    src/runtime/rt_http_tls.c
-    src/runtime/rt_fs.c
-    src/runtime/rt_host_os.c
-    src/runtime/rt_os_crypto.c
-    src/runtime/rt_crypto_openssl.c
-    src/runtime/rt_debug.c
+    runtime/native/keel_rt.c
+    runtime/native/rt_core.c
+    runtime/native/rt_coro.c
+    runtime/native/rt_carrier.c
+    runtime/native/rt_stack.c
+    runtime/native/rt_sched.c
+    runtime/native/rt_sync.c
+    runtime/native/rt_keel_abi.c
+    runtime/native/rt_keel_dispatch.c
+    runtime/native/rt_io.c
+    runtime/native/rt_net_public.c
+    runtime/native/rt_tls_dyn.c
+    runtime/native/rt_http_tls.c
+    runtime/native/rt_fs.c
+    runtime/native/rt_host_os.c
+    runtime/native/rt_os_crypto.c
+    runtime/native/rt_crypto_openssl.c
+    runtime/native/rt_debug.c
 )
 if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     # The static-musl crypto unit must bind OpenSSL symbols at link time;
     # dlopen is unavailable in these generated executables. Keep the OS and
     # CSPRNG unit independent so non-crypto targets never extract OpenSSL.
-    set_property(SOURCE src/runtime/rt_crypto_openssl.c APPEND PROPERTY
+    set_property(SOURCE runtime/native/rt_crypto_openssl.c APPEND PROPERTY
         COMPILE_DEFINITIONS KEEL_CRYPTO_STATIC_OPENSSL)
 endif()
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
 add_library(keel_rt_compact_objects OBJECT
-    src/runtime/keel_rt.c src/runtime/rt_debug.c src/runtime/rt_host_os.c)
+    runtime/native/keel_rt.c runtime/native/rt_debug.c runtime/native/rt_host_os.c)
 if(MSVC)
-    set_source_files_properties(src/runtime/rt_host_os.c PROPERTIES COMPILE_OPTIONS "/W3")
+    set_source_files_properties(runtime/native/rt_host_os.c PROPERTIES COMPILE_OPTIONS "/W3")
 else()
-    set_source_files_properties(src/runtime/rt_host_os.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
+    set_source_files_properties(runtime/native/rt_host_os.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
 endif()
 target_compile_definitions(keel_rt_compact_objects PRIVATE KEEL_RT_COMPACT=1)
-set_property(SOURCE src/runtime/rt_host_os.c APPEND PROPERTY COMPILE_DEFINITIONS
+set_property(SOURCE runtime/native/rt_host_os.c APPEND PROPERTY COMPILE_DEFINITIONS
     "KEEL_RT_BUILD_DIRECTORY=\"${CMAKE_CURRENT_BINARY_DIR}\"")
 if(WIN32)
-    set_property(SOURCE src/runtime/rt_host_os.c APPEND PROPERTY COMPILE_DEFINITIONS
+    set_property(SOURCE runtime/native/rt_host_os.c APPEND PROPERTY COMPILE_DEFINITIONS
         "KEEL_WIN_CRT=\"${_keel_msvc_runtime}\"")
 endif()
 add_library(keel_rt_compact STATIC $<TARGET_OBJECTS:keel_rt_compact_objects>)
@@ -654,7 +654,7 @@ if(MSVC AND CMAKE_C_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
         PATH_SUFFIXES "clang/${LLVM_VERSION_MAJOR}/lib/windows"
         NO_DEFAULT_PATH REQUIRED)
     set_property(TARGET keel_rt APPEND PROPERTY STATIC_LIBRARY_OPTIONS "${KEEL_COFF_BUILTINS}")
-    set_property(SOURCE src/runtime/rt_core.c APPEND PROPERTY OBJECT_DEPENDS "${KEEL_COFF_BUILTINS}")
+    set_property(SOURCE runtime/native/rt_core.c APPEND PROPERTY OBJECT_DEPENDS "${KEEL_COFF_BUILTINS}")
 endif()
 if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86_64)$")
     set(_keel_rt_leaf_flags)
@@ -675,7 +675,7 @@ if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
         list(APPEND _keel_rt_leaf_flags -mno-outline-atomics)
     endif()
-    set(_keel_rt_arch_dir "${CMAKE_CURRENT_SOURCE_DIR}/rt/arch")
+    set(_keel_rt_arch_dir "${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch")
     set(_keel_rt_arch_object "${CMAKE_CURRENT_BINARY_DIR}/keel_rt_arch.o")
     set(_keel_rt_atomic_object "${CMAKE_CURRENT_BINARY_DIR}/keel_rt_atomic.o")
     add_custom_command(OUTPUT "${_keel_rt_arch_object}"
@@ -708,7 +708,7 @@ if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     add_library(keel_crypto_rt STATIC IMPORTED GLOBAL)
     set_target_properties(keel_crypto_rt PROPERTIES
         IMPORTED_LOCATION "${_keel_crypto_archive}"
-        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/include")
+        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include")
     add_dependencies(keel_crypto_rt keel_crypto_rt_stage)
 elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
     # Non-musl packages and older compiler drivers carry this archive name.
@@ -720,7 +720,7 @@ elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
     keel_enable_warnings(keel_crypto_rt)
 endif()
 foreach(runtime_archive IN ITEMS keel_rt_core keel_rt_sys keel_rt)
-    target_include_directories(${runtime_archive} PUBLIC include)
+    target_include_directories(${runtime_archive} PUBLIC runtime/abi/include)
 endforeach()
 # Embedded LLD links generated executables directly, without the compiler
 # driver's builtins archive. Generate inline atomics for the Linux arm64
@@ -729,7 +729,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarc
     set(_keel_rt_atomic_flags -mno-outline-atomics)
 endif()
 foreach(runtime_objects IN ITEMS keel_rt_core_objects keel_rt_sys_objects keel_rt_compact_objects)
-    target_include_directories(${runtime_objects} PRIVATE include)
+    target_include_directories(${runtime_objects} PRIVATE runtime/abi/include)
     set_target_properties(${runtime_objects} PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_options(${runtime_objects} PRIVATE ${_keel_rt_atomic_flags})
     if(MSVC)
@@ -764,11 +764,11 @@ if(NOT MSVC)
         target_compile_options(${runtime_objects} PRIVATE -fexceptions)
     endforeach()
 endif()
-add_library(keel_rt_obs_stub STATIC src/runtime/rt_obs_stub.c)
+add_library(keel_rt_obs_stub STATIC runtime/native/rt_obs_stub.c)
 if(WIN32)
-    target_sources(keel_rt_obs_stub PRIVATE src/runtime/rt_obs_uds_windows.c)
+    target_sources(keel_rt_obs_stub PRIVATE runtime/native/rt_obs_uds_windows.c)
 endif()
-target_include_directories(keel_rt_obs_stub PUBLIC include)
+target_include_directories(keel_rt_obs_stub PUBLIC runtime/abi/include)
 set_target_properties(keel_rt_obs_stub PROPERTIES POSITION_INDEPENDENT_CODE ON)
 keel_enable_warnings(keel_rt_obs_stub)
 if(UNIX)
@@ -936,7 +936,7 @@ if(KEEL_PREBUILT_LLVM_BRIDGE)
     add_library(keel_llvm_bridge STATIC IMPORTED)
     set_target_properties(keel_llvm_bridge PROPERTIES
         IMPORTED_LOCATION "${KEEL_PREBUILT_LLVM_BRIDGE}"
-        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/native/llvm_bridge")
+        INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/compiler/backend/llvm/bridge")
     if(UNIX AND KOVA_STATIC_TOOLCHAIN)
         set(_keel_bridge_cxx_runtime "")
     elseif(APPLE)
@@ -948,8 +948,8 @@ if(KEEL_PREBUILT_LLVM_BRIDGE)
     endif()
     target_link_libraries(keel_llvm_bridge INTERFACE ${_keel_bridge_libs} "${_keel_bridge_cxx_runtime}")
 else()
-    add_library(keel_llvm_bridge STATIC native/llvm_bridge/llvm_bridge.cpp)
-    target_include_directories(keel_llvm_bridge PUBLIC native/llvm_bridge)
+    add_library(keel_llvm_bridge STATIC compiler/backend/llvm/bridge/llvm_bridge.cpp)
+    target_include_directories(keel_llvm_bridge PUBLIC compiler/backend/llvm/bridge)
     target_include_directories(keel_llvm_bridge SYSTEM PRIVATE ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS})
     target_compile_definitions(keel_llvm_bridge PRIVATE ${LLVM_DEFINITIONS_LIST})
     if(APPLE AND KOVA_STATIC_TOOLCHAIN)
@@ -1153,8 +1153,8 @@ if(NOT _keel_compiler_only AND _keel_musl_triple)
     get_filename_component(_keel_static_ssl_dir "${_keel_static_ssl}" DIRECTORY)
     configure_file("${_keel_static_ssl_dir}/../share/licenses/OpenSSL.txt" OpenSSL-LICENSE.txt COPYONLY)
     install(FILES "${CMAKE_CURRENT_BINARY_DIR}/OpenSSL-LICENSE.txt" DESTINATION share/licenses)
-    add_library(keel_rt_tls_static STATIC src/runtime/rt_tls_dyn.c)
-    target_include_directories(keel_rt_tls_static PRIVATE include)
+    add_library(keel_rt_tls_static STATIC runtime/native/rt_tls_dyn.c)
+    target_include_directories(keel_rt_tls_static PRIVATE runtime/abi/include)
     target_compile_definitions(keel_rt_tls_static PRIVATE _GNU_SOURCE KEEL_TLS_STATIC_OPENSSL)
     target_compile_options(keel_rt_tls_static PRIVATE -ffunction-sections -fdata-sections -fvisibility=hidden
         ${_keel_rt_atomic_flags})
@@ -1269,7 +1269,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     # The harness and scalar compiler can run together once kova is linked.
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=2)
     file(GLOB_RECURSE _keel_stage1_bundled_sources CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
     set(_keel_stage1_compile_deps ${_keel_bootstrap_source_deps} ${_keel_stage1_bundled_sources}
         "${CMAKE_CURRENT_LIST_FILE}")
     set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
@@ -1451,8 +1451,8 @@ endif()
 # even on incremental builds. Stage-2/3 and user programs find it beside keel_rt.
 # A cached Stage-1/runtime supplies only the upstream inputs to the same DAG.
 file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
-    "rt/*.keel" "rt/*.kova" "rt/*.bmeta" "rt/*.comptime")
-file(GLOB _kova_rt_subsystem_roots CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rt/*/c_abi_exports.keel")
+    "runtime/*.keel" "runtime/*.kova" "runtime/*.bmeta" "runtime/*.comptime")
+file(GLOB _kova_rt_subsystem_roots CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.keel")
 # Exact depfiles name only the current import closure. Put a deterministic
 # source-membership hash in each edge's command line so additions and removals
 # invalidate it without relying on filesystem timestamp resolution.
@@ -1468,7 +1468,7 @@ if(KOVA_USE_EXACT_DEPFILE)
     set(_keel_stage_source_membership_args
         --membership-hash "${_keel_stage_source_membership_hash}")
 endif()
-set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/rt")
+set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/runtime")
 set(_kova_rt_target_args)
 if(_keel_musl_triple)
     list(APPEND _kova_rt_target_args "--target=${_keel_musl_triple}")
@@ -1512,15 +1512,15 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
                 COMMAND ${_keel_stage1_bootstrap_env} "${CMAKE_COMMAND}"
                     "-Dcompiler=${_keel_stage1_exe}"
-                    "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/rt/mem/gc_exports.keel"
+                    "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/gc_exports.keel"
                     "-Dtriple=${triple}" "-Dlayered=${layered}"
                     "-Doutput=${directory}/gc_exports.ll"
-                    -P "${CMAKE_CURRENT_SOURCE_DIR}/rt/mem/emit_gc_wasm_ir.cmake"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/emit_gc_wasm_ir.cmake"
                 COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Oz -ffreestanding
                     -mbulk-memory -msign-ext -mnontrapping-fptoint ${flags}
                     -c "${directory}/gc_exports.ll" -o "${directory}/gc_exports.o"
                 DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_kova_rt_sources}
-                    "${_kova_rt_source_manifest}" rt/mem/emit_gc_wasm_ir.cmake
+                    "${_kova_rt_source_manifest}" runtime/mem/emit_gc_wasm_ir.cmake
                 BYPRODUCTS "${directory}/gc_exports.ll"
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 VERBATIM)
@@ -1623,8 +1623,8 @@ if(_keel_wasm_archives)
 endif()
 install(DIRECTORY std/ DESTINATION std)
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.keel")
-install(DIRECTORY rt/ DESTINATION rt FILES_MATCHING PATTERN "*.keel" PATTERN "*.def")
-install(DIRECTORY include/keel/runtime DESTINATION include/keel)
+install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.keel" PATTERN "*.def")
+install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
 install(FILES bootstrap/stage1_seed.bc bootstrap/stage1_seed.kir bootstrap/SEED_MANIFEST.txt
     DESTINATION bootstrap)
 
@@ -1798,7 +1798,7 @@ set(_keel_stage1_test_fixtures
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/diag_type_name_stdin_test.keel"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/cgu_codegen_probe.keel")
 file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
 set(_keel_stage1_test_sources "${_keel_stage1_test_dir}/sources")
 set(_keel_stage1_test_entry "${_keel_stage1_test_sources}/compiler/stage1_test_harness.keel")
 set(_keel_self_hosted_compiler_deps kova "${_keel_stage1_exe}")
@@ -2291,7 +2291,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
     if(_keel_rt_native_leaf_objects)
         target_sources(keel_rt_native_sanitizers PRIVATE ${_keel_rt_native_leaf_objects})
     endif()
-    target_include_directories(keel_rt_native_sanitizers PUBLIC include)
+    target_include_directories(keel_rt_native_sanitizers PUBLIC runtime/abi/include)
     target_compile_options(keel_rt_native_sanitizers PUBLIC
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
     target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
@@ -2595,8 +2595,8 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
-    add_executable(keelc_rt_wasm_json_tests tests/test_rt_wasm_json.c src/runtime/rt_wasm_json.c)
-    target_include_directories(keelc_rt_wasm_json_tests PRIVATE include)
+    add_executable(keelc_rt_wasm_json_tests tests/test_rt_wasm_json.c runtime/native/rt_wasm_json.c)
+    target_include_directories(keelc_rt_wasm_json_tests PRIVATE runtime/abi/include)
     keel_enable_warnings(keelc_rt_wasm_json_tests)
     add_test(NAME keelc_rt_wasm_json_tests COMMAND keelc_rt_wasm_json_tests)
 endif()

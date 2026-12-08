@@ -525,7 +525,7 @@ test("Tier 2 WebAssembly stdlib", async t => {
   await t.test("freestanding binary64 math and stripped object budget", async t => {
     const stripped = join(work, "rt_wasm_math.stripped.o")
     const wasmPath = join(work, "math.wasm")
-    run(clang, [...wasmFlags, "-c", join(root, "src/runtime/rt_wasm_math.c"), "-o", mathObject], work)
+    run(clang, [...wasmFlags, "-c", join(root, "runtime/native/rt_wasm_math.c"), "-o", mathObject], work)
     run(strip, ["--strip-all", "-o", stripped, mathObject], work)
     const size = gzipSync(await readFile(stripped), {level: 9}).length
     t.diagnostic(`stripped rt_wasm_math.o gzip size is ${size} bytes`)
@@ -537,8 +537,8 @@ test("Tier 2 WebAssembly stdlib", async t => {
   await t.test("canonical WASIp2 clock, randomness and allocator ABI", async () => {
     const wasiObject = join(work, "rt_wasip2.o")
     const wasmPath = join(work, "wasi-shim.wasm")
-    run(clang, [...wasmFlags, `-I${join(root, "include")}`, "-c",
-      join(root, "src/runtime/rt_wasip2.c"), "-o", wasiObject], work)
+    run(clang, [...wasmFlags, `-I${join(root, "runtime/abi/include")}`, "-c",
+      join(root, "runtime/native/rt_wasip2.c"), "-o", wasiObject], work)
     const exports = ["keel_monotonic_now_ns", "keel_wall_now_ns", "keel_crypto_random_buffer",
       "keel_bytes_create_owned", "keel_bytes_destroy", "keel_bytes_len", "keel_bytes_data"]
     const linkArgs = ["--no-entry", ...exports.map(name => `--export=${name}`), wasiObject,

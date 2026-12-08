@@ -2,7 +2,7 @@
 
 ## 1. 无循环白名单配方与实例级累计配额
 
-`stage1/diagnostics/diagnostic_playbook.keel` 以 100% 纯 Kovar 实现三套确定性无循环初诊配方：
+`compiler/diagnostics/diagnostic_playbook.keel` 以 100% 纯 Kovar 实现三套确定性无循环初诊配方：
 
 1. `SlowWaitTriage`：联动 `KOV-392 / KOV-393` 等待链与 `KOV-397` 标量 `watch-next` 捕获。
 2. `PostCancelRetentionTriage`：联动 `KOV-394` `why_retained` 与 `KOV-399` 事故窗口引用。
@@ -13,7 +13,7 @@
 
 ## 2. Swarm 交接去重与运行时最终否决权
 
-`stage1/diagnostics/swarm_diagnostic_adapter.keel` 负责生成去重交接事件并校验授权：
+`compiler/diagnostics/swarm_diagnostic_adapter.keel` 负责生成去重交接事件并校验授权：
 
 - 按 `(process_incarnation, incident_id, revision)` 三元组幂等去重，抑制告警风暴。
 - 严格隔离确定性观测事实 ID（`observed_fact_ids`）与后续候选建议（`next_step_candidates`），LLM 推断永不混入观测事实层。

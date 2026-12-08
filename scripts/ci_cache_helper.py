@@ -211,7 +211,7 @@ def bridge_section(path: Path) -> str:
 
 
 def native_bridge_key(root: Path) -> str:
-    bridge_digest = tree_hash(root, ("native/llvm_bridge",), ())
+    bridge_digest = tree_hash(root, ("compiler/backend/llvm/bridge",), ())
     lock = root / "bootstrap.lock"
     abi = lock_abi_version(lock)
     if abi is not None:
@@ -238,6 +238,15 @@ def import_candidates(
         flat = relative.with_suffix(extension)
         nested = relative / (leaf + extension)
         if namespace == "std" or (namespace == "rt" and not legacy):
+            if namespace == "rt" and not legacy:
+                logical = Path(*parts[1:])
+                logical_flat = logical.with_suffix(extension)
+                logical_nested = logical / (leaf + extension)
+                yield Path("runtime") / logical_nested
+                yield Path("runtime") / logical_flat
+                yield nested
+                yield flat
+                continue
             yield nested
             yield flat
         elif namespace == "x" and len(parts) > 1:
@@ -403,7 +412,7 @@ def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
     harness = hashlib.sha256(
         f"{tree_hash(root, (), (staging,))}\n{harness_sources}\n".encode()
     ).hexdigest()[:24]
-    runtime_core = tree_hash(root, ("rt",), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
+    runtime_core = tree_hash(root, ("runtime",), (), suffixes=(*SOURCE_EXTENSIONS, ".comptime"))
     cas_prefix = f"kova-stage1-cas-v3-{platform}-{host}-"
     return {
         "stage0_version": stage0_version,

@@ -5,14 +5,14 @@
 - **主干合流基线 SHA**：`8bea5cd6179acd7510cce291e7e3dad055606f1b`（已完成去 C++ 前端迁移与新语法切换，零未声明脏输入）
 - **纯 Kovar 运行时底座泳道**：`lane/rt-subsystems-v052`（叠加以 `KOV-525`–`KOV-527`、`KOV-295`、`KOV-396`–`KOV-400` 及本泳道 `KOV-632`/`KOV-631`/`KOV-633`）
 - **工具链 / ABI 纪元**：`LLVM 23` · `kovar-rt-pure-v052-epoch1` · 能力回执契约 `kov.runtime-capabilities.v1` · 查询结果信封 `kov.runtime-result.v1`
-- **可执行裁决与探针入口**：`stage1/diagnostics/mem_support_matrix.keel`（测试门禁：`tests/conformance/mem_v051_support_matrix.keel`）
+- **可执行裁决与探针入口**：`compiler/diagnostics/mem_support_matrix.keel`（测试门禁：`tests/conformance/mem_v051_support_matrix.keel`）
 
 | 链路阶段 | 状态裁决 | 权威实现模块 | 上游阻塞工单 | 真实覆盖与边界说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `source -> Stage-1 Sema/KIR` | `supported` | `stage1/loader.keel`, `stage1/rt_pkg_policy.keel`, `stage1/annotation_effects.keel` | 无 | 已强制 `@no_suspend` / `@no_alloc` 静态检查与 `rt.*` 单向依赖门禁（`E0925`）。 |
+| `source -> Stage-1 Sema/KIR` | `supported` | `compiler/loader.keel`, `compiler/rt_pkg_policy.keel`, `compiler/annotation_effects.keel` | 无 | 已强制 `@no_suspend` / `@no_alloc` 静态检查与 `rt.*` 单向依赖门禁（`E0925`）。 |
 | `TypedHIR / CFG 事实表` | `guarded` | 待 `KOV-324` / `KOV-108` 落地 | `KOV-324`, `KOV-108`, `KOV-293` | 严禁把旧 `main` 审计或手工 C 夹具冒充当前编译器事实表；`M1`–`M3` 及无栈跨挂起借用根待 `KOV-324` 合流后接线。 |
-| `纯 Kovar Runtime 核` | `supported` | `rt/mem.keel`, `rt/coro.keel`, `rt/sched.keel`, `rt/obs/ledger.keel` | 无 | 分块 Arena、非递归 Frozen 岛 DAG、域外 `FrozenVersionSlot` / `FrozenLease`、双载体退场静默门禁已在 Linux `x86_64` 真机验证；旧 `src/runtime/*.c` 在切换前保持零改动共存。 |
-| `CLI / MCP 内存诊断查询` | `guarded` | `stage1/diagnostics/mem_support_matrix.keel`, `stage1/diagnostics/live_provider_adapter.keel` | `KOV-407`, `KOV-324` | `M0` 已提供进程内真实可执行的只读摘要探针与契约回执；CLI/MCP 远端在线挂接由 `KOV-407` 单一写者完成。 |
+| `纯 Kovar Runtime 核` | `supported` | `runtime/mem.keel`, `runtime/coro.keel`, `runtime/sched.keel`, `runtime/obs/ledger.keel` | 无 | 分块 Arena、非递归 Frozen 岛 DAG、域外 `FrozenVersionSlot` / `FrozenLease`、双载体退场静默门禁已在 Linux `x86_64` 真机验证；旧 `runtime/native/*.c` 在切换前保持零改动共存。 |
+| `CLI / MCP 内存诊断查询` | `guarded` | `compiler/diagnostics/mem_support_matrix.keel`, `compiler/diagnostics/live_provider_adapter.keel` | `KOV-407`, `KOV-324` | `M0` 已提供进程内真实可执行的只读摘要探针与契约回执；CLI/MCP 远端在线挂接由 `KOV-407` 单一写者完成。 |
 
 ## 2. 四目标 × 载体后端 × Profile 支持矩阵（对齐 KOV-280 / KOV-386 / KOV-421）
 
@@ -52,7 +52,7 @@
 
 | 共享入口路径 | 指定串行单一写者 | 受保护在途/原责任工单 | 门禁验证命令 |
 | :--- | :--- | :--- | :--- |
-| `CMakeLists.txt`, `src/runtime/*.c`, `src/obs/*.cpp`, `src/driver/obs_tool.cpp` | Swarm 宿主统一集成切换单 | 保留 `KOV-175`、`KOV-176` 在途工作与 `KOV-328` 原安全核验发布责任 | `ctest --test-dir build --output-on-failure` |
-| `std/mem/**`, `stage1/mem_modal/**` | `KOV-293 -> KOV-402` 串行写者 | 保护 `KOV-293`（密封 `MemManager`）、`KOV-175`、`KOV-176` | `keel_verify . --sema stage1/keelc_s1.keel stage1` |
-| `rt/mem/**`, `rt/coro/**`, `rt/sched/**` | `KOV-632 -> KOV-631 -> KOV-633`（泳道 `lane/rt-subsystems-v052`） | 对齐 `KOV-295` 语义事件账本与 `KOV-328` 在线回收静默约束 | `keel_verify . --test-sema tests/conformance/rt_mem_arena_frozen_slot.keel` |
-| `stage1/diagnostics/obs_readonly_router.keel`, `stage1/diagnostics/live_provider_adapter.keel` | `KOV-396 -> KOV-407` 串行写者 | 保护 `KOV-396`、`KOV-400` 只读路由边界 | `keel_verify . --test-sema tests/conformance/mem_v051_support_matrix.keel` |
+| `CMakeLists.txt`, `runtime/native/*.c`, `src/obs/*.cpp`, `src/driver/obs_tool.cpp` | Swarm 宿主统一集成切换单 | 保留 `KOV-175`、`KOV-176` 在途工作与 `KOV-328` 原安全核验发布责任 | `ctest --test-dir build --output-on-failure` |
+| `std/mem/**`, `compiler/mem_modal/**` | `KOV-293 -> KOV-402` 串行写者 | 保护 `KOV-293`（密封 `MemManager`）、`KOV-175`、`KOV-176` | `keel_verify . --sema compiler/keelc_s1.keel compiler` |
+| `runtime/mem/**`, `runtime/coro/**`, `runtime/sched/**` | `KOV-632 -> KOV-631 -> KOV-633`（泳道 `lane/rt-subsystems-v052`） | 对齐 `KOV-295` 语义事件账本与 `KOV-328` 在线回收静默约束 | `keel_verify . --test-sema tests/conformance/rt_mem_arena_frozen_slot.keel` |
+| `compiler/diagnostics/obs_readonly_router.keel`, `compiler/diagnostics/live_provider_adapter.keel` | `KOV-396 -> KOV-407` 串行写者 | 保护 `KOV-396`、`KOV-400` 只读路由边界 | `keel_verify . --test-sema tests/conformance/mem_v051_support_matrix.keel` |

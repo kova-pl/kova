@@ -16,9 +16,9 @@ def main():
 
     root = Path(__file__).resolve().parent.parent
     groups = (
-        ("C sources", "src/runtime", {".c"}),
-        ("Private headers and includes", "src/runtime", {".h", ".inc"}),
-        ("Public headers", "include/keel/runtime", {".h"}),
+        ("C sources", "runtime/native", {".c"}),
+        ("Private headers and includes", "runtime/native", {".h", ".inc"}),
+        ("Public headers", "runtime/abi/include/keel/runtime", {".h"}),
     )
     total = 0
     for label, directory, suffixes in groups:

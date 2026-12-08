@@ -642,7 +642,7 @@ static keel_wait_status_t sync_wait(sync_source_t* source, const void* owner,
                               data != NULL, NULL);
 }
 
-/* The fixed prefix is shared with rt/sync/mpmc.keel on 64-bit native targets. */
+/* The fixed prefix is shared with runtime/sync/mpmc.keel on 64-bit native targets. */
 typedef struct {
     _Alignas(64) atomic_size_t seq;
     int64_t value;
