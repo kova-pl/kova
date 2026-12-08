@@ -5,7 +5,9 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
+from textwrap import dedent
 import unittest
 
 try:
@@ -334,8 +336,13 @@ class WorkflowCacheTests(unittest.TestCase):
 
         self.assertEqual(set(nightly["on"]), {"schedule", "workflow_dispatch"})
         self.assertIn("0 18 * * *", {entry["cron"] for entry in nightly["on"]["schedule"]})
-        cold = next(step for step in nightly["jobs"][name]["steps"]
+        cold_steps = nightly["jobs"][name]["steps"]
+        self.assertTrue({"stage0", "setup-kova", "prebuilt"}.isdisjoint(
+            step.get("id") for step in cold_steps
+        ))
+        cold = next(step for step in cold_steps
                     if step.get("name") == "Verify cold-seed bootstrap fixed point")
+        self.assertRegex(cold["run"], r"-DKOVA_PREBUILT_COMPILER=\s")
         self.assertRegex(cold["run"], r"-DKEEL_PREBUILT_STAGE1_COMPILER=\s")
         self.assertIn("-DKEEL_BOOTSTRAP_FROM_SEED=ON", cold["run"])
         self.assertIn("verify_bootstrap.sh", cold["run"])
@@ -522,6 +529,124 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertEqual(step["env"]["KEEL_NO_CACHE"], "1")
                     for flag in ("KEEL_CACHE_ACCEL", "KEEL_FRONTEND_CACHE", "KEEL_CGU_CACHE"):
                         self.assertEqual(step["env"][flag], "0")
+
+    def test_nightly_installs_stage0_from_bootstrap_lock(self):
+        jobs = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]
+        for name in ("linux", "macos-arm64", "windows-x64"):
+            with self.subTest(job=name):
+                steps = jobs[name]["steps"]
+                by_id = {step["id"]: step for step in steps if "id" in step}
+                stage0, setup, prebuilt = (by_id[key] for key in ("stage0", "setup-kova", "prebuilt"))
+                self.assertIn('Path("bootstrap.lock")', stage0["run"])
+                self.assertIn('print("version=" + lock["stage0_version"].removeprefix("v"))', stage0["run"])
+                self.assertIn('>> "$GITHUB_OUTPUT"', stage0["run"])
+                self.assertEqual(setup["with"]["version"], "${{ steps.stage0.outputs.version }}")
+                build = next(step for step in steps if step.get("name") == "Configure and build")
+                indexes = [steps.index(step) for step in (stage0, setup, prebuilt, build)]
+                self.assertEqual(indexes, sorted(indexes))
+                self.assertEqual(build["env"]["PREBUILT_KOVA"], "${{ steps.prebuilt.outputs.kova }}")
+
+    def assert_nightly_bootstrap(self, job_name, preset, shell, shell_setup):
+        jobs = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]
+        build = next(step for step in jobs[job_name]["steps"] if step.get("name") == "Configure and build")
+        for prebuilt, failures, expected_calls, exit_code in (
+            (True, "", ("prebuilt:configure", "prebuilt:build"), 0),
+            (False, "", ("seed:configure", "seed:build"), 0),
+            (True, "prebuilt:configure", ("prebuilt:configure", "seed:configure", "seed:build"), 0),
+            (True, "prebuilt:build", ("prebuilt:configure", "prebuilt:build", "seed:configure", "seed:build"), 0),
+            (True, "prebuilt:configure seed:configure", ("prebuilt:configure", "seed:configure"), 1),
+            (True, "prebuilt:configure seed:build", ("prebuilt:configure", "seed:configure", "seed:build"), 1),
+        ):
+            with self.subTest(job=job_name, prebuilt=prebuilt, failures=failures), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                build_dir = root / "build dir"
+                calls_path = root / "calls.jsonl"
+                fake_cmake = root / "cmake.py"
+                fake_cmake.write_text(dedent('''\
+                    import json, os, sys
+                    from pathlib import Path
+
+                    args = sys.argv[1:]
+                    build_dir = Path(os.environ["BUILD_DIR"])
+                    mode_file = build_dir / "mode"
+                    existed = build_dir.exists()
+                    if args[0] == "--preset":
+                        mode = "seed" if "-DKEEL_BOOTSTRAP_FROM_SEED=ON" in args else "prebuilt"
+                        stage = "configure"
+                        build_dir.mkdir(exist_ok=True)
+                        mode_file.write_text(mode)
+                    else:
+                        mode = mode_file.read_text()
+                        stage = "build"
+                    call = f"{mode}:{stage}"
+                    with Path(os.environ["TEST_CALLS"]).open("a") as log:
+                        print(json.dumps([call, args, existed]), file=log)
+                    sys.exit(int(call in os.environ["TEST_FAILURES"].split()))
+                '''), encoding="utf-8")
+                compiler = str(root / "sdk dir/bin/kova") if prebuilt else ""
+                env = {
+                    **os.environ,
+                    "TEST_PYTHON": sys.executable,
+                    "TEST_CMAKE": str(fake_cmake),
+                    "TEST_CALLS": str(calls_path),
+                    "TEST_FAILURES": failures,
+                    "BUILD_DIR": str(build_dir),
+                    "PREBUILT_KOVA": compiler,
+                    "BRIDGE_LIB": str(root / "cache dir/bridge.a") if prebuilt else "",
+                    "RUNTIME_DIR": str(root / "cache dir/runtime") if prebuilt else "",
+                    "GITHUB_WORKSPACE": tmp,
+                    "KOVA_MUSL_SYSROOT": str(root / "musl sysroot"),
+                    "LLVM_ROOT": str(root / "llvm sdk"),
+                    "KEEL_VCPKG_TOOLCHAIN": str(root / "vcpkg sdk/toolchain.cmake"),
+                    "VCPKG_INSTALLED_DIR": str(root / "vcpkg sdk"),
+                }
+                script = root / ("build.ps1" if job_name == "windows-x64" else "build.sh")
+                script.write_text(shell_setup + build["run"], encoding="utf-8")
+                result = subprocess.run([*shell, str(script)], cwd=root, env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, exit_code, result.stdout + result.stderr)
+                calls = [json.loads(line) for line in calls_path.read_text().splitlines()]
+                self.assertEqual(tuple(call for call, _, _ in calls), expected_calls)
+                warning = (f"::warning::Prebuilt Kova bootstrap ({compiler}) failed; cleaning build dir "
+                           "and falling back to KEEL_BOOTSTRAP_FROM_SEED=ON")
+                self.assertEqual(result.stdout.count(warning), int("prebuilt:" in failures))
+
+                prebuilt_args = [f"-DKOVA_PREBUILT_COMPILER={compiler}"]
+                if job_name == "linux":
+                    prebuilt_args.append("-DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON")
+                seed_args = ["-DKEEL_BOOTSTRAP_FROM_SEED=ON", "-DKOVA_PREBUILT_COMPILER="]
+                common_args = []
+                for call, args, existed in calls:
+                    if call.endswith(":build"):
+                        self.assertEqual(args, ["--build", str(build_dir)])
+                        continue
+                    self.assertFalse(existed, call)
+                    self.assertEqual(args[:4], ["--preset", preset, "-B", str(build_dir)])
+                    bootstrap_args = [arg for arg in args if arg.startswith((
+                        "-DKOVA_PREBUILT_COMPILER=", "-DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=",
+                        "-DKEEL_BOOTSTRAP_FROM_SEED=",
+                    ))]
+                    self.assertCountEqual(bootstrap_args, prebuilt_args if call.startswith("prebuilt:") else seed_args)
+                    common_args.append([arg for arg in args if arg not in bootstrap_args])
+                    for setting in ("-DKOVA_STATIC_TOOLCHAIN=ON", f'-DLLVM_DIR={env["LLVM_ROOT"]}/lib/cmake/llvm',
+                                    f'-DLLD_DIR={env["LLVM_ROOT"]}/lib/cmake/lld'):
+                        self.assertIn(setting, args)
+                    if prebuilt:
+                        self.assertIn(f'-DKEEL_PREBUILT_LLVM_BRIDGE={env["BRIDGE_LIB"]}', args)
+                        self.assertIn(f'-DKEEL_PREBUILT_RUNTIME_DIR={env["RUNTIME_DIR"]}', args)
+                self.assertEqual(common_args[0], common_args[-1])
+
+    @unittest.skipUnless(shutil.which("bash"), "requires Bash")
+    def test_nightly_posix_bootstrap_fallback(self):
+        for name, preset in (("linux", "linux-x64-release"), ("macos-arm64", "macos-arm64-release")):
+            self.assert_nightly_bootstrap(name, preset, ["bash", "-e", "-o", "pipefail"],
+                                          'cmake() { "$TEST_PYTHON" "$TEST_CMAKE" "$@"; }\n')
+
+    @unittest.skipUnless(shutil.which("pwsh"), "requires PowerShell")
+    def test_nightly_windows_bootstrap_fallback(self):
+        self.assert_nightly_bootstrap(
+            "windows-x64", "windows-x64-release", ["pwsh", "-NoProfile", "-File"],
+            "$ErrorActionPreference = 'Stop'\nfunction cmake { & $env:TEST_PYTHON $env:TEST_CMAKE @args }\n",
+        )
 
 
 if __name__ == "__main__":

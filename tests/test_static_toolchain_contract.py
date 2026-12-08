@@ -200,10 +200,6 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
         self.assertIsNotNone(runtime_sources)
         for source in ("runtime/native/rt_os_crypto.c", "runtime/native/rt_crypto_openssl.c"):
             self.assertIn(source, runtime_sources.group(1))
-        self.assertNotIn(
-            "target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)",
-            cmake,
-        )
         static_binding = re.search(
             r"if\(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR\)\n"
             r"    # The static-musl crypto unit.*?\n"
@@ -213,10 +209,9 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
         )
         self.assertIsNotNone(static_binding)
         self.assertIn(
-            "set_property(SOURCE runtime/native/rt_crypto_openssl.c APPEND PROPERTY",
+            "target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)",
             static_binding.group(1),
         )
-        self.assertIn("KEEL_CRYPTO_STATIC_OPENSSL", static_binding.group(1))
         crypto = re.search(
             r"if\(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR\)\n"
             r"    # Generated musl binaries link libkeel_rt\.a followed by\n"
