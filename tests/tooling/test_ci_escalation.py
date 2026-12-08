@@ -127,17 +127,20 @@ class EscalationTests(unittest.TestCase):
                              "cold_seed=false\nmatched_paths=[]\nlane=lightweight\n"
                              "run_linux=false\nrun_macos=false\nrun_windows=false\n")
 
-    def test_pr_classified_code_uses_fast_linux(self):
+    def test_pr_code_and_unclassified_paths_use_fast_linux(self):
         for path in (
             "compiler/parser.keel", "std/http/wire.keel", "x/main.keel", "rt/mem/main.keel",
             "runtime/main.keel", "tests/new_test.py", "scripts/helper.py", "benchmarks/test.keel",
             "scripts/audit_nested/ignored.py", "scripts/audit_inputs.json", "std/LICENSE.txt",
+            "runtime/native/rt_carrier.c", ".github/workflows/ci.yml", "CMakeLists.txt",
+            "bootstrap/stage1_seed.bc", "unclassified/root-file",
         ):
             with self.subTest(path=path):
+                matched = match_paths([path])
                 self.assert_lane(self.run_cli("--event-name", "pull_request", "docs/guide.md", path),
-                                 "fast_linux")
+                                 "fast_linux", cold_seed=bool(matched), matched=matched)
 
-    def test_pr_sensitive_or_unclassified_paths_use_full(self):
+    def test_pr_previous_full_lane_paths_use_fast_linux(self):
         for path in (
             ".github/workflows/ci.yml", ".github/CODEOWNERS", "CMakeLists.txt", "CMakePresets.json",
             "cmake/sdk.cmake", "bootstrap/seed.bc", "toolchain-sdk.lock.json",
@@ -154,7 +157,7 @@ class EscalationTests(unittest.TestCase):
                 matched = match_paths([path])
                 self.assert_lane(self.run_cli(
                     "--event-name", "pull_request", "docs/guide.md", "std/io.keel", path,
-                ), "full", cold_seed=bool(matched), matched=matched)
+                ), "fast_linux", cold_seed=bool(matched), matched=matched)
 
     def test_git_diff_includes_rename_source_and_paths_with_spaces(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -184,7 +187,7 @@ class EscalationTests(unittest.TestCase):
                 with self.subTest(diff=diff):
                     self.assert_lane(self.run_cli(
                         "--event-name", "pull_request", "--git-diff", diff, cwd=repo,
-                    ), "full")
+                    ), "fast_linux")
 
     def test_empty_zero_and_shallow_diff_bases(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -229,11 +232,11 @@ class EscalationTests(unittest.TestCase):
                 for flags in ([], ["--fallback-escalate"]):
                     with self.subTest(source=source, flags=flags):
                         result = self.run_cli("--event-name", "pull_request", *flags, *source, cwd=repo)
-                        decision = self.assert_lane(result, "full", cold_seed=True)
+                        decision = self.assert_lane(result, "fast_linux", cold_seed=True)
                         self.assertTrue(decision["reason"])
                         self.assertIn(decision["reason"], result.stderr)
             result = self.run_cli("--event-name", "pull_request", "--git-diff", "HEAD..HEAD", cwd=repo)
-            self.assertIsNone(self.assert_lane(result, "full")["reason"])
+            self.assertIsNone(self.assert_lane(result, "fast_linux")["reason"])
 
     @staticmethod
     def git(repo, *args):
