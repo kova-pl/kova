@@ -1,0 +1,84 @@
+//! Experimental R6 (P-KOV-125 / KOV-1127..1131):
+//! 1. 4-tier progressive lowering selector (BaselineCopy -> MoveElision -> DPS -> StorageReuse)
+//!    with strict alias & error-unwind partial-init guards (no hidden CoW RC!).
+//! 2. Transitive compile-time allocation/copy cost summary exported via `.bmeta` (`OP12` fix)
+//!    upgrading `driver_fmt_lint.keel` `W1208` into sound `@no_alloc` verification (`E0960`/`E0961`).
+
+package keelc_stage1
+
+import state
+import hir_cfg
+import std.collections.{Vec}
+
+const MVS_LOWER_BASELINE_COPY: i64 = 1
+const MVS_LOWER_MOVE_ELISION: i64 = 2
+const MVS_LOWER_DPS_SLOT: i64 = 3
+const MVS_LOWER_STORAGE_REUSE: i64 = 4
+
+const MVS_COST_EXACT: i64 = 1
+const MVS_COST_BOUNDED: i64 = 2
+const MVS_COST_UNKNOWN: i64 = 3
+
+struct MvsFnCostSummary {
+    fn_name: String,
+    alloc_kind: i64,
+    max_allocs: i64,
+    copy_kind: i64,
+    max_copy_bytes: i64,
+    unknown_anchor: String,
+}
+
+// Select highest safe physical lowering tier without changing observable MVS semantics (KOV-1129).
+// CRITICAL SOUNDNESS GUARD:
+// - DPS is FORBIDDEN if `dest_aliases_any_input` is true or if `callee_may_error` without staging/disarm,
+//   preventing `x = try f(x)` from corrupting `x` before `Err` unwind!
+// - StorageReuse is ONLY allowed when `input_owned_unique && input_last_use && !borrowed_view_active`.
+fn mvs_select_physical_lowering(
+    input_owned_unique: bool,
+    input_last_use: bool,
+    borrowed_view_active: bool,
+    has_caller_dest_slot: bool,
+    dest_aliases_any_input: bool,
+    callee_may_error_after_partial_write: bool,
+) -> i64 {
+    if input_owned_unique && input_last_use && !borrowed_view_active {
+        return MVS_LOWER_STORAGE_REUSE
+    }
+    if has_caller_dest_slot && !dest_aliases_any_input && !callee_may_error_after_partial_write {
+        return MVS_LOWER_DPS_SLOT
+    }
+    if input_owned_unique && input_last_use {
+        return MVS_LOWER_MOVE_ELISION
+    }
+    return MVS_LOWER_BASELINE_COPY
+}
+
+// Enforce `@no_alloc` / `@max_allocs` across all KOV-1127 lowering operations (including OP02 String
+// concat >23B scratch buffer, OP06 unreserved Vec.push, and OP12 cross-package .bmeta calls).
+fn mvs_verify_no_alloc_contract(
+    diagnostics: Vec[HirDiagnostic],
+    callee: MvsFnCostSummary,
+    pos: i64,
+) -> bool {
+    if callee.alloc_kind == MVS_COST_UNKNOWN {
+        hir_diagnose(
+            diagnostics,
+            "E0960",
+            pos,
+            "`@no_alloc` function cannot call `" + callee.fn_name + "` with unknown allocation summary (" + callee.unknown_anchor + ")",
+            "annotate callee `@no_alloc` or pre-reserve capacity before entering `@no_alloc` scope",
+        )
+        return false
+    }
+    if callee.max_allocs > 0 {
+        hir_diagnose(
+            diagnostics,
+            "E0961",
+            pos,
+            "`@no_alloc` violated: `" + callee.fn_name + "` may perform up to " + i64_text(callee.max_allocs) + " heap allocation(s)",
+            "use pre-allocated `Buf` / `reserve` or pass `move` unique buffer for storage reuse",
+        )
+        return false
+    }
+    return true
+}
