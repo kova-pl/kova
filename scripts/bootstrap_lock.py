@@ -22,7 +22,7 @@ SHA256_RE = re.compile(r"[0-9a-f]{64}")
 VERSION_RE = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.+-]+)?")
 REVISION_RE = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
 TREE_SCOPES = {
-    "compiler": ("stage1", "native/llvm_bridge", "bootstrap.lock"),
+    "compiler": ("compiler", "native/llvm_bridge", "bootstrap.lock"),
     # Wasm runtime packs include the platform shim and generated GC from rt/mem.
     "runtime": ("src/runtime", "include/keel/runtime", "rt/mem"),
 }

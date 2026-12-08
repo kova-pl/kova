@@ -10,7 +10,7 @@ import sys
 
 
 HIGH_RISK_FILES = frozenset({
-    "stage1/target_abi.keel",
+    "compiler/target_abi.keel",
     "scripts/ci_cache_helper.py",
     "scripts/check_rt_abi_parity.py",
     "CMakeLists.txt",

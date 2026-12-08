@@ -37,7 +37,7 @@ def rewrite_depfile(depfile, output, staged=None, fixtures=()):
 
     prefix = escape_path(staged.resolve()) + "/"
     checkout = escape_path(ROOT) + "/"
-    copied_fixtures = {escape_path(Path("stage1") / path.name): escape_path(path)
+    copied_fixtures = {escape_path(Path("compiler") / path.name): escape_path(path)
                        for path in fixtures}
     prerequisites = set()
     for path in PREREQUISITE.findall(inputs):

@@ -14,7 +14,7 @@ from check_rt_abi_parity import ROOT, nm_definitions, normalize, object_format
 
 
 BUCKETS = ("seed_only", "shared", "production_only", "unreferenced_or_internal")
-PRODUCTION_TREES = ("stage1", "std", "rt", "tests")
+PRODUCTION_TREES = ("compiler", "std", "rt", "tests")
 IDENT = r"[A-Za-z_]\w*"
 COMMENTS = r"//[^\n]*|/\*[\s\S]*?\*/"
 QUOTED = r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`[^`]*`'''
@@ -190,7 +190,7 @@ def production_source_references(root, candidates):
         for literal, symbol in tokens.findall(read_text(root / path)):
             if symbol in candidates:
                 found.add(symbol)
-            elif literal and path.parts[0] == "stage1":
+            elif literal and path.parts[0] == "compiler":
                 # Stage-1 also emits runtime references as LLVM IR strings.
                 # Keep exact symbol literals such as the llvm_ir_stackless constants.
                 if literal[1:-1] in candidates:

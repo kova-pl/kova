@@ -41,7 +41,7 @@ HARNESS_INPUTS = (
     "tests/stage1_conformance/diag_type_name_stdin_test.keel",
     "tests/migrated_l3/cgu_codegen_probe.keel",
 )
-STAGE1_ENTRY = "stage1/keelc_s1.keel"
+STAGE1_ENTRY = "compiler/keelc_s1.keel"
 SOURCE_EXTENSIONS = (".keel", ".bmeta", ".kova")
 IMPORT_PATH = re.compile(r"\bimport\s+([a-zA-Z_]\w*(?:\s*\.\s*[a-zA-Z_]\w*)*)")
 SOURCE_TRIVIA = re.compile(r"""//[^\r\n]*|/\*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'""")
@@ -283,7 +283,7 @@ def without_source_trivia(source: str) -> str:
 def stage1_import_hash(
     root: Path, entry: Path, fixtures: Iterable[str] = (), *, legacy: bool = False,
 ) -> str:
-    # The harness copies fixtures over stage1/ before invoking the loader.
+    # The harness copies fixtures over compiler/ before invoking the loader.
     overlay = {entry.parent / Path(name).name: Path(name) for name in fixtures}
     candidate_files = {}
     loaded = {}
@@ -398,7 +398,7 @@ def stage1_keys(root: Path, keys: dict, toolchain: str) -> dict:
     ).hexdigest()[:24]
     staging, harness_entry, *fixtures = HARNESS_INPUTS
     harness_sources = stage1_import_hash(
-        root, Path("stage1") / Path(harness_entry).name, (harness_entry, *fixtures),
+        root, Path("compiler") / Path(harness_entry).name, (harness_entry, *fixtures),
     )
     harness = hashlib.sha256(
         f"{tree_hash(root, (), (staging,))}\n{harness_sources}\n".encode()

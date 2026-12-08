@@ -340,12 +340,12 @@ jobs:
         root = self.temporary_repo()
         self.write_module(
             root,
-            "stage1/hidden_target.keel",
+            "compiler/hidden_target.keel",
             "fn hidden_target() -> i64 { return 0 }\n",
         )
         self.write_module(
             root,
-            "stage1/scanner_safe.keel",
+            "compiler/scanner_safe.keel",
             "/* outer\n"
             "   /* inner */\n"
             "   import hidden_target\n"
@@ -370,12 +370,12 @@ jobs:
         root = self.temporary_repo()
         self.write_module(
             root,
-            "stage1/lazy_cycle_a.keel",
+            "compiler/lazy_cycle_a.keel",
             "    lazy import lazy_cycle_b /* before dot */ . /* after dot */ { value }\n",
         )
         self.write_module(
             root,
-            "stage1/lazy_cycle_b.keel",
+            "compiler/lazy_cycle_b.keel",
             "package lazy_cycle\npub import lazy_cycle_a\n",
         )
 
@@ -391,10 +391,10 @@ jobs:
     def test_nested_directory_module_resolution_and_preference(self):
         with self.subTest("nested module back-edge"):
             root = self.temporary_repo()
-            self.write_module(root, "stage1/dev_cache/main.keel", "import feature_gate\n")
+            self.write_module(root, "compiler/dev_cache/main.keel", "import feature_gate\n")
             self.write_module(
                 root,
-                "stage1/dev_cache/feature_gate/feature_gate.keel",
+                "compiler/dev_cache/feature_gate/feature_gate.keel",
                 "import dev_cache.main\n",
             )
 
@@ -408,15 +408,15 @@ jobs:
 
         with self.subTest("flat layout preferred over nested"):
             root = self.temporary_repo()
-            self.write_module(root, "stage1/layout/use.keel", "import target\n")
+            self.write_module(root, "compiler/layout/use.keel", "import target\n")
             self.write_module(
                 root,
-                "stage1/layout/target.keel",
+                "compiler/layout/target.keel",
                 "import layout.use\n",
             )
             self.write_module(
                 root,
-                "stage1/layout/target/target.keel",
+                "compiler/layout/target/target.keel",
                 "fn nested_target() -> i64 { return 0 }\n",
             )
 
@@ -430,7 +430,7 @@ jobs:
 
     def test_singleton_self_loop(self):
         root = self.temporary_repo()
-        self.write_module(root, "stage1/self_loop.keel", "import self_loop\n")
+        self.write_module(root, "compiler/self_loop.keel", "import self_loop\n")
 
         result, report = self.audit_json(root)
 
@@ -445,8 +445,8 @@ jobs:
 
     def test_layering_entry_root_fallbacks(self):
         root = self.temporary_repo()
-        self.write_module(root, "stage1/fallback_leaf.keel", "fn fallback_leaf() -> i64 { return 0 }\n")
-        self.write_module(root, "stage1/local/parser.keel", "fn parse() -> i64 { return 0 }\n")
+        self.write_module(root, "compiler/fallback_leaf.keel", "fn fallback_leaf() -> i64 { return 0 }\n")
+        self.write_module(root, "compiler/local/parser.keel", "fn parse() -> i64 { return 0 }\n")
         self.write_module(root, "std/uses_leaf.keel", "import missing.fallback_leaf\n")
         self.write_module(root, "std/uses_local.keel", "import local.parser\n")
         self.write_module(
@@ -487,13 +487,13 @@ jobs:
         root = self.temporary_repo()
         self.write_module(
             root,
-            "stage1/cycle_two_a.keel",
+            "compiler/cycle_two_a.keel",
             '// import cycle_two_ignored\nimport cycle_two_b\n',
         )
-        self.write_module(root, "stage1/cycle_two_b.keel", "import stage1.cycle_two_a\n")
-        self.write_module(root, "stage1/cycle_three_a.keel", "import cycle_three_b\n")
-        self.write_module(root, "stage1/cycle_three_b.keel", "import cycle_three_c\n")
-        self.write_module(root, "stage1/cycle_three_c.keel", "import stage1.cycle_three_a\n")
+        self.write_module(root, "compiler/cycle_two_b.keel", "import stage1.cycle_two_a\n")
+        self.write_module(root, "compiler/cycle_three_a.keel", "import cycle_three_b\n")
+        self.write_module(root, "compiler/cycle_three_b.keel", "import cycle_three_c\n")
+        self.write_module(root, "compiler/cycle_three_c.keel", "import stage1.cycle_three_a\n")
 
         result, report = self.audit_json(root)
 
@@ -508,10 +508,10 @@ jobs:
 
     def test_direct_and_transitive_facade_inversions(self):
         root = self.temporary_repo()
-        self.write_module(root, "stage1/foo.keel", "import foo_sub\nimport foo_a\n")
-        self.write_module(root, "stage1/foo_sub.keel", "import foo\n")
-        self.write_module(root, "stage1/foo_a.keel", "import helper\n")
-        self.write_module(root, "stage1/helper.keel", "import foo\n")
+        self.write_module(root, "compiler/foo.keel", "import foo_sub\nimport foo_a\n")
+        self.write_module(root, "compiler/foo_sub.keel", "import foo\n")
+        self.write_module(root, "compiler/foo_a.keel", "import helper\n")
+        self.write_module(root, "compiler/helper.keel", "import foo\n")
 
         result, report = self.audit_json(root)
 
@@ -529,19 +529,19 @@ jobs:
         root = self.temporary_repo()
         source = self.write_module(
             root,
-            "stage1/candidate_consumer.keel",
+            "compiler/candidate_consumer.keel",
             "fn consume() -> i64 { return 0 }\n",
         )
 
         with self.subTest("relative flat preferred over nested"):
             flat = self.write_module(
                 root,
-                "stage1/relative_flat.keel",
+                "compiler/relative_flat.keel",
                 "fn relative_flat() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "stage1/relative_flat/relative_flat.keel",
+                "compiler/relative_flat/relative_flat.keel",
                 "fn nested_relative_flat() -> i64 { return 0 }\n",
             )
             self.assertEqual(resolve_import(source, "relative_flat", root), flat)
@@ -549,7 +549,7 @@ jobs:
         with self.subTest("relative nested fallback"):
             nested = self.write_module(
                 root,
-                "stage1/relative_nested/relative_nested.keel",
+                "compiler/relative_nested/relative_nested.keel",
                 "fn relative_nested() -> i64 { return 0 }\n",
             )
             self.assertEqual(resolve_import(source, "relative_nested", root), nested)
@@ -557,12 +557,12 @@ jobs:
         with self.subTest("relative entry-root leaf before nested"):
             leaf = self.write_module(
                 root,
-                "stage1/entry_leaf.keel",
+                "compiler/entry_leaf.keel",
                 "fn entry_leaf() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "stage1/missing_relative/entry_leaf/entry_leaf.keel",
+                "compiler/missing_relative/entry_leaf/entry_leaf.keel",
                 "fn nested_entry_leaf() -> i64 { return 0 }\n",
             )
             self.assertEqual(
@@ -570,29 +570,29 @@ jobs:
                 leaf,
             )
 
-        with self.subTest("explicit stage1 flat preferred over nested"):
+        with self.subTest("explicit logical stage1 flat preferred over nested"):
             flat = self.write_module(
                 root,
-                "stage1/explicit_flat.keel",
+                "compiler/explicit_flat.keel",
                 "fn explicit_flat() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "stage1/explicit_flat/explicit_flat.keel",
+                "compiler/explicit_flat/explicit_flat.keel",
                 "fn nested_explicit_flat() -> i64 { return 0 }\n",
             )
             self.assertEqual(resolve_import(source, "stage1.explicit_flat", root), flat)
 
-        with self.subTest("explicit stage1 nested fallback retains stage1 prefix"):
+        with self.subTest("explicit logical stage1 nested fallback retains stage1 prefix"):
             self.write_module(
                 root,
-                "stage1/explicit_nested/explicit_nested.keel",
+                "compiler/explicit_nested/explicit_nested.keel",
                 "fn explicit_nested() -> i64 { return 0 }\n",
             )
             self.assertIsNone(resolve_import(source, "stage1.explicit_nested", root))
             retained = self.write_module(
                 root,
-                "stage1/stage1/explicit_nested.keel",
+                "compiler/stage1/explicit_nested.keel",
                 "fn retained_explicit_nested() -> i64 { return 0 }\n",
             )
             self.assertEqual(
@@ -600,15 +600,15 @@ jobs:
                 retained,
             )
 
-        with self.subTest("explicit stage1 entry-root leaf before nested"):
+        with self.subTest("explicit logical stage1 entry-root leaf before nested"):
             leaf = self.write_module(
                 root,
-                "stage1/explicit_entry_leaf.keel",
+                "compiler/explicit_entry_leaf.keel",
                 "fn explicit_entry_leaf() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "stage1/explicit_missing/explicit_entry_leaf/explicit_entry_leaf.keel",
+                "compiler/explicit_missing/explicit_entry_leaf/explicit_entry_leaf.keel",
                 "fn nested_explicit_entry_leaf() -> i64 { return 0 }\n",
             )
             self.assertEqual(
@@ -676,15 +676,15 @@ jobs:
         root = self.temporary_repo()
         self.write_module(
             root,
-            "stage1/keelc_s1.keel",
+            "compiler/keelc_s1.keel",
             "import driver_main\n"
             "import keelc_s1_check\n"
             "\n"
             "fn main() -> i64 { return 0 }\n",
         )
-        self.write_module(root, "stage1/driver_main.keel", "import keelc_s1\n")
-        self.write_module(root, "stage1/keelc_s1_check.keel", "import helper\n")
-        self.write_module(root, "stage1/helper.keel", "import keelc_s1\n")
+        self.write_module(root, "compiler/driver_main.keel", "import keelc_s1\n")
+        self.write_module(root, "compiler/keelc_s1_check.keel", "import helper\n")
+        self.write_module(root, "compiler/helper.keel", "import keelc_s1\n")
 
         result, report = self.audit_json(root)
 
@@ -708,9 +708,9 @@ jobs:
 
     def test_thin_non_prefix_facade_inversion(self):
         root = self.temporary_repo()
-        self.write_module(root, "stage1/facade.keel", "import alpha\nimport beta\n")
-        self.write_module(root, "stage1/alpha.keel", "import facade\n")
-        self.write_module(root, "stage1/beta.keel", "fn beta() -> i64 { return 0 }\n")
+        self.write_module(root, "compiler/facade.keel", "import alpha\nimport beta\n")
+        self.write_module(root, "compiler/alpha.keel", "import facade\n")
+        self.write_module(root, "compiler/beta.keel", "fn beta() -> i64 { return 0 }\n")
 
         result, report = self.audit_json(root)
 
@@ -736,15 +736,15 @@ jobs:
         )
         with self.subTest("clean"):
             root = self.temporary_repo()
-            self.write_module(root, "stage1/parser.keel", parser_source)
+            self.write_module(root, "compiler/parser.keel", parser_source)
             self.write_module(
                 root,
-                "stage1/parser_core.keel",
+                "compiler/parser_core.keel",
                 "fn parse_core() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "stage1/parser_helper.keel",
+                "compiler/parser_helper.keel",
                 "fn parse_helper() -> i64 { return 0 }\n",
             )
 
@@ -756,15 +756,15 @@ jobs:
 
         with self.subTest("inverted"):
             root = self.temporary_repo()
-            self.write_module(root, "stage1/parser.keel", parser_source)
+            self.write_module(root, "compiler/parser.keel", parser_source)
             self.write_module(
                 root,
-                "stage1/parser_core.keel",
+                "compiler/parser_core.keel",
                 "fn parse_core() -> i64 { return 0 }\n",
             )
             self.write_module(
                 root,
-                "stage1/parser_helper.keel",
+                "compiler/parser_helper.keel",
                 "import parser\nfn parse_helper() -> i64 { return 0 }\n",
             )
 
@@ -784,7 +784,7 @@ jobs:
         root = self.temporary_repo()
         self.write_module(
             root,
-            "stage1/parser.keel",
+            "compiler/parser.keel",
             "import parser_core\n"
             "import parser_sub\n"
             "\n"
@@ -792,11 +792,11 @@ jobs:
         )
         self.write_module(
             root,
-            "stage1/parser_core.keel",
+            "compiler/parser_core.keel",
             "fn parse_core() -> i64 { return 0 }\n",
         )
-        self.write_module(root, "stage1/parser_sub.keel", "import helper\n")
-        self.write_module(root, "stage1/helper.keel", "import parser\n")
+        self.write_module(root, "compiler/parser_sub.keel", "import helper\n")
+        self.write_module(root, "compiler/helper.keel", "import parser\n")
 
         result, report = self.audit_json(root)
 
@@ -812,7 +812,7 @@ jobs:
 
     def test_repository_layering_violations(self):
         root = self.temporary_repo()
-        self.write_module(root, "stage1/compiler.keel", "fn compile() -> i64 { return 0 }\n")
+        self.write_module(root, "compiler/compiler.keel", "fn compile() -> i64 { return 0 }\n")
         self.write_module(root, "std/local/parser.keel", "fn parse() -> i64 { return 0 }\n")
         self.write_module(root, "std/local/use_parser.keel", "import parser\n")
         self.write_module(

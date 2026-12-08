@@ -36,7 +36,7 @@ class RepositoryFixture(unittest.TestCase):
         git(self.root, "init", "-q")
         git(self.root, "config", "user.name", "Cache Test")
         git(self.root, "config", "user.email", "cache@example.invalid")
-        self.write("stage1/compiler.keel", "package compiler\n")
+        self.write("compiler/compiler.keel", "package compiler\n")
         self.write(helper.STAGE1_ENTRY, "package compiler\nimport compiler\nimport std.bytes\n")
         self.write(helper.HARNESS_INPUTS[1], "package harness\nimport keelc_s1\n")
         self.write("native/llvm_bridge/llvm_bridge.cpp", "int bridge = 1;\n")
@@ -129,7 +129,7 @@ class KeysTests(RepositoryFixture):
         self.assertEqual(baseline["stage1_objects_action_key"], harness["stage1_objects_action_key"])
         self.assertNotEqual(baseline["stage1_harness_action_key"], harness["stage1_harness_action_key"])
 
-        for source in ("std/bytes.keel", "stage1/compiler.keel"):
+        for source in ("std/bytes.keel", "compiler/compiler.keel"):
             with self.subTest(source=source):
                 self.write(source, "package changed\n")
                 changed = self.keys(*options)
@@ -152,7 +152,7 @@ class KeysTests(RepositoryFixture):
 
     def test_stage1_keys_follow_transitive_imports_and_shadowing(self):
         options = ("--stage1-toolchain", "llvm-23")
-        self.write("stage1/compiler.keel", """\
+        self.write("compiler/compiler.keel", """\
 package compiler
 /* An outer comment /* import std.http.wire */ import std.sql.engine */
 lazy import std . bytes . { Bytes as Buffer }
@@ -162,7 +162,7 @@ lazy import std . bytes . { Bytes as Buffer }
         self.write("std/sql/engine.keel", "package std.sql.engine\n")
         self.write("std/http/wire.keel", "package std.http.wire\n")
         baseline = self.keys(*options)
-        for source in ("std/sql/engine.keel", "std/http/wire.keel", "stage1/unused.keel"):
+        for source in ("std/sql/engine.keel", "std/http/wire.keel", "compiler/unused.keel"):
             self.write(source, "package changed\n")
             changed = self.keys(*options)
             for key in ("stage1_objects_action_key", "stage1_harness_action_key", "stage1_cas_action_key"):
@@ -195,7 +195,7 @@ lazy import std . bytes . { Bytes as Buffer }
         baseline = self.keys(*options)
         # The current loader resolves the qualified module from the source
         # root first. The pinned loader searches relative to the importer.
-        shadow = self.write("stage1/stage1/compiler.keel", (self.root / "stage1/compiler.keel").read_bytes())
+        shadow = self.write("compiler/stage1/compiler.keel", (self.root / "compiler/compiler.keel").read_bytes())
         shadowed = self.keys(*options)
         self.assertNotEqual(baseline["stage1_objects_action_key"], shadowed["stage1_objects_action_key"])
         shadow.unlink()
@@ -225,7 +225,7 @@ lazy import std . bytes . { Bytes as Buffer }
         for arguments in (("--stage1-toolchain", "llvm-24"), (*options, "--build-type", "Debug"),
                           (*options, "--os", "linux", "--arch", "x86_64")):
             self.assertNotEqual(baseline["runtime_core_action_key"], self.keys(*arguments)["runtime_core_action_key"])
-        self.write("stage1/compiler.keel", "package compiler\n// producer edit\n")
+        self.write("compiler/compiler.keel", "package compiler\n// producer edit\n")
         self.assertNotEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
 
     def test_json_keys_are_deterministic_and_scope_isolated(self):
@@ -245,13 +245,13 @@ lazy import std . bytes . { Bytes as Buffer }
         self.assertEqual(baseline["native_bridge_key"], changed["native_bridge_key"])
 
         self.write("src/runtime/runtime.c", "int runtime = 1;\n")
-        self.write("stage1/compiler.keel", "package compiler\n// changed\n")
+        self.write("compiler/compiler.keel", "package compiler\n// changed\n")
         changed = self.keys()
         self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
         self.assertEqual(baseline["runtime_cache_key"], changed["runtime_cache_key"])
         self.assertEqual(baseline["native_bridge_key"], changed["native_bridge_key"])
 
-        self.write("stage1/compiler.keel", "package compiler\n")
+        self.write("compiler/compiler.keel", "package compiler\n")
         self.write("bootstrap.lock", json.dumps(self.lock_document(native_abi_version=2)))
         changed = self.keys()
         self.assertNotEqual(baseline["compiler_cache_key"], changed["compiler_cache_key"])
