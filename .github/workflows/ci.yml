@@ -99,7 +99,7 @@ jobs:
       - name: Run prebuilt compiler smoke suites
         if: steps.prebuilt.outcome == 'success'
         shell: bash
-        env: &prebuilt-smoke-env
+        env:
           KOVA: ${{ steps.prebuilt.outputs.kova }}
           KEELC: ${{ steps.prebuilt.outputs.kova }}
           KEELC_BIN: ${{ steps.prebuilt.outputs.kova }}
@@ -281,6 +281,26 @@ jobs:
           key: ${{ steps.cache-keys.outputs.object_action_key }}
           restore-keys: ${{ steps.cache-keys.outputs.object_restore_prefix }}
 
+      - &cache-stage1-exe
+        name: Restore cached Stage-1 executable bundle
+        id: cache-stage1-exe
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/stage1-exe
+          key: &stage1-exe-key ${{ steps.cache-keys.outputs.stage1_exe_action_key }}
+
+      - &restore-stage1-exe
+        name: Verify cached Stage-1 executable bundle
+        id: restore-stage1-exe
+        shell: bash
+        env:
+          CACHE_KEY: *stage1-exe-key
+          BRIDGE_KEY: ${{ steps.cache-keys.outputs.bridge_shared_action_key }}
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer stage1-exe \
+            --cache-dir "$RUNNER_TEMP/kova-ci-cache/stage1-exe" --dest-dir "$RUNNER_TEMP/kova-ci-inputs/stage1-exe" \
+            --os "$CACHE_OS" --bridge-key "$BRIDGE_KEY" --key "$CACHE_KEY" --github-output
+
       - &configure-ccache
         name: Configure ccache
         env:
@@ -308,6 +328,7 @@ jobs:
       - &cache-runtime-core
         name: Restore cached Kova runtime archive
         id: cache-runtime-core
+        if: steps.restore-stage1-exe.outputs.hit != 'true'
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-cache/runtime-core
@@ -347,7 +368,7 @@ jobs:
       - &setup-build-bootstrap
         name: Install prebuilt Kova
         id: setup-kova
-        if: steps.restore-stage1-objects.outputs.hit != 'true'
+        if: steps.restore-stage1-exe.outputs.hit != 'true' && steps.restore-stage1-objects.outputs.hit != 'true'
         uses: kova-pl/setup-kova@main
         continue-on-error: true
         with:
@@ -373,7 +394,7 @@ jobs:
       - &restore-runtime-core
         name: Verify cached Kova runtime archive
         id: restore-runtime-core
-        if: steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true'
+        if: steps.restore-stage1-exe.outputs.hit != 'true' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
         shell: bash
         env:
           CACHE_KEY: ${{ steps.cache-keys.outputs.runtime_core_action_key }}
@@ -392,12 +413,14 @@ jobs:
           RUNTIME_ACTION_KEY: ${{ steps.cache-keys.outputs.runtime_action_key }}
           OBJECT: ${{ steps.restore-objects.outputs.cache-hit == 'true' && 'HIT' || (steps.restore-objects.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
           CAS: ${{ steps.cache-cas.outputs.cache-hit == 'true' && 'HIT' || (steps.cache-cas.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
+          STAGE1_EXE: ${{ steps.restore-stage1-exe.outputs.hit == 'true' && 'HIT' || 'MISS' }}
         run: |
-          echo "cache summary mode=$MODE object_action_key=$OBJECT_ACTION_KEY object=$OBJECT bridge=$BRIDGE_ACTION_KEY runtime=$RUNTIME_ACTION_KEY:BUILD cas=$CAS"
+          echo "cache summary mode=$MODE object_action_key=$OBJECT_ACTION_KEY object=$OBJECT bridge=$BRIDGE_ACTION_KEY runtime=$RUNTIME_ACTION_KEY:BUILD cas=$CAS stage1_exe=$STAGE1_EXE"
 
       - name: Configure and build
         env:
           PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
+          STAGE1_COMPILER: ${{ steps.restore-stage1-exe.outputs.stage1_compiler }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
           STAGE1_OBJECTS: ${{ runner.temp }}/kova-ci-inputs/compiler
           RUNTIME_CORE_DIR: ${{ steps.restore-runtime-core.outputs.runtime_core_dir }}
@@ -408,6 +431,7 @@ jobs:
         run: |
           # The tests exercise source-built bridge and runtime targets on every run.
           cmake --preset linux-x64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
+            "-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER" \
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$STAGE1_OBJECTS" \
             "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$RUNTIME_CORE_DIR" \
             "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$RUNTIME_CORE_PRODUCER" \
@@ -421,6 +445,35 @@ jobs:
             -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
             -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build --preset linux-x64-release
+
+      - &test-stage1-exe-abi
+        name: Test LLVM bridge ABI
+        shell: bash
+        run: ctest --test-dir "$BUILD_DIR" --no-tests=error -R '^keelc_llvm_bridge_abi_tests$' --output-on-failure
+
+      - &stage-stage1-exe
+        name: Stage verified Stage-1 executable bundle
+        id: stage-stage1-exe
+        # A seed fallback has different codegen provenance from the pinned SDK.
+        if: steps.restore-stage1-exe.outputs.hit != 'true' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
+        shell: bash
+        continue-on-error: true
+        env:
+          CACHE_KEY: *stage1-exe-key
+          BRIDGE_KEY: ${{ steps.cache-keys.outputs.bridge_shared_action_key }}
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer stage1-exe \
+            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/stage1-exe" \
+            --os "$CACHE_OS" --bridge-key "$BRIDGE_KEY" --key "$CACHE_KEY"
+
+      - &save-stage1-exe
+        name: Save Stage-1 executable bundle
+        if: steps.stage-stage1-exe.outcome == 'success'
+        uses: actions/cache/save@v5
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/stage1-exe
+          key: *stage1-exe-key
 
       - &save-objects
         name: Save the C/C++ object cache
@@ -484,7 +537,7 @@ jobs:
       - &stage-runtime-core
         name: Stage the Kova runtime archive
         id: stage-runtime-core
-        if: steps.restore-runtime-core.outputs.hit != 'true' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
+        if: steps.restore-runtime-core.outputs.hit != 'true' && steps.restore-stage1-exe.outputs.hit != 'true' && (steps.prebuilt.outcome == 'success' || steps.restore-stage1-objects.outputs.hit == 'true')
         continue-on-error: true
         shell: bash
         env:
@@ -584,44 +637,6 @@ jobs:
     steps:
       - *checkout
 
-      - name: Read the pinned prebuilt SDK
-        id: stage0
-        shell: bash
-        run: |
-          python3 - <<'PY' >> "$GITHUB_OUTPUT"
-          import json
-          from pathlib import Path
-
-          lock = json.loads(Path("bootstrap.lock").read_text(encoding="utf-8"))
-          print("version=" + lock["stage0_version"].removeprefix("v"))
-          print("digest=" + lock["artifacts"]["macos-arm64"]["sha256"])
-          PY
-
-      - name: Install prebuilt Kova
-        id: setup-kova
-        uses: kova-pl/setup-kova@main
-        with:
-          version: ${{ steps.stage0.outputs.version }}
-          token: ${{ github.token }}
-
-      - name: Locate the prebuilt SDK
-        id: prebuilt
-        shell: bash
-        env:
-          SETUP_KOVA_PATH: ${{ steps.setup-kova.outputs.kova-path }}
-          SETUP_KOVA_VERSION: ${{ steps.setup-kova.outputs.version }}
-          SETUP_KOVA_TARGET: ${{ steps.setup-kova.outputs.target }}
-          SETUP_KOVA_DIGEST: ${{ steps.setup-kova.outputs.digest }}
-          EXPECTED_DIGEST: ${{ steps.stage0.outputs.digest }}
-        run: |
-          test "$SETUP_KOVA_DIGEST" = "$EXPECTED_DIGEST"
-          python3 scripts/prepare_ci_kova.py
-
-      - name: Run prebuilt compiler smoke suites
-        shell: bash
-        env: *prebuilt-smoke-env
-        run: *prebuilt-smoke-command
-
       - name: Install macOS build dependencies
         run: |
           test "$(uname -m)" = arm64
@@ -656,9 +671,12 @@ jobs:
       - *node
 
       - *cache-keys
+      - *cache-stage1-exe
+      - *restore-stage1-exe
       - &cache-shared-bridge
         name: Restore cached shared LLVM bridge
         id: cache-shared-bridge
+        if: steps.restore-stage1-exe.outputs.hit != 'true'
         uses: actions/cache/restore@v5
         with:
           path: ${{ runner.temp }}/kova-ci-cache/bridge-shared
@@ -667,6 +685,7 @@ jobs:
       - &restore-shared-bridge
         name: Verify cached shared LLVM bridge
         id: restore-shared-bridge
+        if: steps.restore-stage1-exe.outputs.hit != 'true'
         shell: bash
         env:
           CACHE_KEY: *shared-bridge-key
@@ -683,22 +702,26 @@ jobs:
       - *cache-cas
       - *restore-stage1-objects
       - *restore-stage1-harness
+      - *setup-build-bootstrap
+      - *prepare-native-kova
       - *restore-runtime-core
       - *cache-summary
 
       - name: Configure and build
         env: &cached-build-env
           PREBUILT_KOVA: ${{ steps.prebuilt.outputs.kova }}
+          STAGE1_COMPILER: ${{ steps.restore-stage1-exe.outputs.stage1_compiler }}
           KEEL_STD_DIR: ${{ github.workspace }}/std
           STAGE1_OBJECTS: ${{ runner.temp }}/kova-ci-inputs/compiler
           RUNTIME_CORE_DIR: ${{ steps.restore-runtime-core.outputs.runtime_core_dir }}
           RUNTIME_CORE_PRODUCER: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
-          BRIDGE_LIB: ${{ steps.restore-shared-bridge.outputs.bridge_lib }}
-          BRIDGE_IMPLIB: ${{ steps.restore-shared-bridge.outputs.bridge_implib }}
+          BRIDGE_LIB: ${{ steps.restore-stage1-exe.outputs.bridge_lib || steps.restore-shared-bridge.outputs.bridge_lib }}
+          BRIDGE_IMPLIB: ${{ steps.restore-stage1-exe.outputs.bridge_implib || steps.restore-shared-bridge.outputs.bridge_implib }}
           KEEL_CACHE_DIR: ''
           KOVA_CACHE_STATS: '1'
         run: |
           cmake --preset macos-arm64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
+            "-DKEEL_PREBUILT_STAGE1_COMPILER=$STAGE1_COMPILER" \
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$STAGE1_OBJECTS" -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
             "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$RUNTIME_CORE_DIR" \
             "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$RUNTIME_CORE_PRODUCER" \
@@ -711,15 +734,14 @@ jobs:
             -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build --preset macos-arm64-release
 
-      - &test-shared-bridge
-        name: Test shared LLVM bridge ABI
-        shell: bash
-        run: ctest --test-dir "$BUILD_DIR" --no-tests=error -R '^keelc_llvm_bridge_abi_tests$' --output-on-failure
+      - *test-stage1-exe-abi
+      - *stage-stage1-exe
+      - *save-stage1-exe
 
       - &stage-shared-bridge
         name: Stage shared LLVM bridge for caching
         id: stage-shared-bridge
-        if: steps.restore-shared-bridge.outputs.hit != 'true'
+        if: steps.restore-shared-bridge.outputs.hit != 'true' && steps.restore-stage1-exe.outputs.hit != 'true'
         shell: bash
         env:
           CACHE_KEY: *shared-bridge-key
@@ -747,6 +769,14 @@ jobs:
       - *save-runtime-core
       - *prune-cas
       - *save-cas
+
+      - name: Run compiler smoke suites
+        shell: bash
+        env:
+          KOVA: &macos-smoke-compiler ${{ steps.prebuilt.outputs.kova || format('{0}/{1}/kova', github.workspace, env.BUILD_DIR) }}
+          KEELC: *macos-smoke-compiler
+          KEELC_BIN: *macos-smoke-compiler
+        run: *prebuilt-smoke-command
 
       - name: Configure isolated test compiler cache
         id: test-cas
@@ -834,6 +864,8 @@ jobs:
           disable_annotations: true
 
       - *cache-keys
+      - *cache-stage1-exe
+      - *restore-stage1-exe
       - *cache-shared-bridge
       - *restore-shared-bridge
       - *restore-objects
@@ -859,6 +891,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           # Prefer the vcpkg zstd config, which exports zstd::libzstd_static.
           cmake --preset windows-x64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON `
+            "-DKEEL_PREBUILT_STAGE1_COMPILER=$env:STAGE1_COMPILER" `
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$env:STAGE1_OBJECTS" `
             "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$env:RUNTIME_CORE_DIR" `
             "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$env:RUNTIME_CORE_PRODUCER" `
@@ -879,7 +912,9 @@ jobs:
             -DKEEL_LLD_DRIVER_STATIC=OFF
           cmake --build --preset windows-x64-release
 
-      - *test-shared-bridge
+      - *test-stage1-exe-abi
+      - *stage-stage1-exe
+      - *save-stage1-exe
       - *stage-shared-bridge
       - *save-shared-bridge
 

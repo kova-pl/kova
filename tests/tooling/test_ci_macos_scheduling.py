@@ -247,29 +247,31 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertNotIn("macos-15", self.text.split("  prebuilt-suites:\n", 1)[1]
                          .split("\n  linux-x64-build:\n", 1)[0])
 
-    def test_macos_build_folds_prebuilt_smoke_suite_before_expensive_steps(self):
+    def test_macos_build_runs_smoke_suite_with_or_without_stage0(self):
         steps = self.jobs["macos-arm64-build"]["steps"]
         names = [step.get("name") for step in steps]
         setup = steps[names.index("Install prebuilt Kova")]
         prepare = steps[names.index("Locate the prebuilt SDK")]
-        smoke = steps[names.index("Run prebuilt compiler smoke suites")]
+        smoke = steps[names.index("Run compiler smoke suites")]
         prebuilt_smoke = next(
             step for step in self.jobs["prebuilt-suites"]["steps"]
             if step.get("name") == "Run prebuilt compiler smoke suites"
         )
-        for step in (setup, prepare, smoke):
-            self.assertNotIn("continue-on-error", step)
-            self.assertNotIn("if", step)
-        self.assertEqual(smoke["env"], prebuilt_smoke["env"])
+        self.assertIn("steps.restore-stage1-exe.outputs.hit != 'true'", setup["if"])
+        self.assertEqual(prepare["if"], "steps.setup-kova.outcome == 'success'")
+        self.assertNotIn("continue-on-error", smoke)
+        self.assertNotIn("if", smoke)
+        for name in ("KOVA", "KEELC", "KEELC_BIN"):
+            self.assertIn("steps.prebuilt.outputs.kova ||", smoke["env"][name])
+            self.assertIn("env.BUILD_DIR", smoke["env"][name])
         self.assertEqual(smoke["run"], prebuilt_smoke["run"])
         self.assertLess(names.index("Install prebuilt Kova"), names.index(smoke["name"]))
         self.assertLess(names.index("Locate the prebuilt SDK"), names.index(smoke["name"]))
-        self.assertLess(names.index(smoke["name"]), names.index("Install macOS build dependencies"))
         tools = steps[names.index("Install macOS build dependencies")]
         self.assertIn("xcrun --sdk macosx --show-sdk-path", tools["run"])
         self.assertIn("SDKROOT=", tools["run"])
-        self.assertLess(names.index(smoke["name"]), names.index("Configure and build"))
-        self.assertEqual(names.count("Run prebuilt compiler smoke suites"), 1)
+        self.assertLess(names.index("Configure and build"), names.index(smoke["name"]))
+        self.assertEqual(names.count(smoke["name"]), 1)
 
     def test_macos_runner_allocation_is_one_build_plus_two_shards(self):
         macos_jobs = {

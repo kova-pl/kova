@@ -106,9 +106,10 @@ class WorkflowCacheTests(unittest.TestCase):
 
         for layer in layers:
             with self.subTest(layer=layer):
-                restore = by_id[f"cache-{layer}"]
-                verify = by_id[f"restore-{layer}"]
-                stage = by_id[f"stage-{layer}"]
+                step_layer = "shared-bridge" if layer == "bridge-shared" else layer
+                restore = by_id[f"cache-{step_layer}"]
+                verify = by_id[f"restore-{step_layer}"]
+                stage = by_id[f"stage-{step_layer}"]
                 path = f"{CACHE_DIR}/{layer}"
                 self.assertEqual(restore["uses"], "actions/cache/restore@v5")
                 self.assertEqual(restore["with"]["path"], path)
@@ -120,10 +121,11 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(verify["env"]["CACHE_KEY"], key)
                 self.assertIn(f"ci_cache_helper.py stage --layer {layer}", stage["run"])
                 self.assertEqual(stage["env"]["CACHE_KEY"], key)
-                condition = f"steps.restore-{layer}.outputs.hit != 'true'"
-                if is_ci and layer != "bridge-shared":
+                condition = f"steps.restore-{step_layer}.outputs.hit != 'true'"
+                if is_ci:
                     self.assertTrue(stage["if"].startswith(condition + " && "))
-                    self.assertIn("steps.prebuilt.outcome == 'success'", stage["if"])
+                    if layer != "bridge-shared":
+                        self.assertIn("steps.prebuilt.outcome == 'success'", stage["if"])
                 else:
                     self.assertEqual(stage["if"], condition)
                 self.assertLess(steps.index(keys), steps.index(restore))
@@ -376,15 +378,63 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assert_cache_layers(steps, ("bridge-shared",))
                 by_id = {step["id"]: step for step in steps if "id" in step}
                 build = next(step for step in steps if step.get("name") == "Configure and build")
-                abi = next(step for step in steps if step.get("name") == "Test shared LLVM bridge ABI")
+                abi = next(step for step in steps if step.get("name") == "Test LLVM bridge ABI")
                 self.assertIn("-DKOVA_STATIC_TOOLCHAIN=OFF -DKEEL_SHARED_LLVM_BRIDGE=ON", build["run"])
                 self.assertIn("-DKEEL_PREBUILT_LLVM_BRIDGE=", build["run"])
                 self.assertIn("--no-tests=error -R '^keelc_llvm_bridge_abi_tests$'", abi["run"])
                 self.assertEqual(by_id["cache-shared-bridge"]["with"]["key"], key)
                 self.assertEqual(steps.index(abi), steps.index(build) + 1)
-                self.assertEqual(steps.index(by_id["stage-shared-bridge"]), steps.index(abi) + 1)
+                self.assertGreater(steps.index(by_id["stage-shared-bridge"]), steps.index(abi))
+                for step_id in ("cache-shared-bridge", "restore-shared-bridge"):
+                    self.assertEqual(by_id[step_id]["if"], "steps.restore-stage1-exe.outputs.hit != 'true'")
+                self.assertEqual(
+                    build["env"]["BRIDGE_LIB"],
+                    "${{ steps.restore-stage1-exe.outputs.bridge_lib || steps.restore-shared-bridge.outputs.bridge_lib }}",
+                )
                 if platform == "windows-x64":
                     self.assertIn("-DKEEL_PREBUILT_LLVM_BRIDGE_IMPLIB=$env:BRIDGE_IMPLIB", build["run"])
+                    self.assertEqual(
+                        build["env"]["BRIDGE_IMPLIB"],
+                        "${{ steps.restore-stage1-exe.outputs.bridge_implib || steps.restore-shared-bridge.outputs.bridge_implib }}",
+                    )
+
+    def test_stage1_executable_cache_is_exact_and_limited_to_regular_builds(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        key = "${{ steps.cache-keys.outputs.stage1_exe_action_key }}"
+        miss = "steps.restore-stage1-exe.outputs.hit != 'true'"
+        for platform in ("linux-x64", "macos-arm64", "windows-x64"):
+            with self.subTest(platform=platform):
+                steps = jobs[f"{platform}-build"]["steps"]
+                self.assert_cache_layers(steps, ("stage1-exe",))
+                by_id = {step["id"]: step for step in steps if "id" in step}
+                cache = by_id["cache-stage1-exe"]
+                verify = by_id["restore-stage1-exe"]
+                stage = by_id["stage-stage1-exe"]
+                build = next(step for step in steps if step.get("name") == "Configure and build")
+                abi = next(step for step in steps if step.get("name") == "Test LLVM bridge ABI")
+                summary = next(step for step in steps if step.get("name") == "Report cache hits")
+                self.assertEqual(cache["with"], {"path": f"{CACHE_DIR}/stage1-exe", "key": key})
+                self.assertLess(steps.index(verify), steps.index(by_id["setup-kova"]))
+                self.assertIn(miss, by_id["setup-kova"]["if"])
+                for step_id in ("cache-runtime-core", "restore-runtime-core"):
+                    self.assertIn(miss, by_id[step_id]["if"])
+                self.assertEqual(
+                    build["env"]["STAGE1_COMPILER"],
+                    "${{ steps.restore-stage1-exe.outputs.stage1_compiler }}",
+                )
+                variable = "$env:STAGE1_COMPILER" if platform == "windows-x64" else "$STAGE1_COMPILER"
+                self.assertIn(f"-DKEEL_PREBUILT_STAGE1_COMPILER={variable}", build["run"])
+                self.assertIn("stage1_exe=$STAGE1_EXE", summary["run"])
+                self.assertIn("'HIT' || 'MISS'", summary["env"]["STAGE1_EXE"])
+                self.assertIn("--bridge-key", verify["run"])
+                self.assertEqual(stage["env"]["BRIDGE_KEY"], verify["env"]["BRIDGE_KEY"])
+                self.assertIn("--bridge-key", stage["run"])
+                save = self.assert_cache_save(steps, f"{CACHE_DIR}/stage1-exe", key, stage)
+                self.assertEqual(steps[steps.index(build) + 1:steps.index(save) + 1], [abi, stage, save])
+                self.assertIn("--no-tests=error -R '^keelc_llvm_bridge_abi_tests$'", abi["run"])
+        self.assertNotIn("stage1-exe", str(jobs["linux-x64-cold-seed"]))
+        for workflow in ("nightly.yml", "release.yml"):
+            self.assertNotIn("stage1-exe", (WORKFLOWS / workflow).read_text(encoding="utf-8"))
 
     def test_cold_seed_gates_ci_and_remains_scheduled_nightly(self):
         name = "linux-x64-cold-seed"
