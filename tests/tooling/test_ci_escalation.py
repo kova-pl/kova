@@ -286,7 +286,10 @@ class WorkflowContractTests(unittest.TestCase):
             nightly = workflow_jobs("nightly.yml")["linux-x64-cold-seed"]
             nightly_verify = next(s for s in nightly["steps"] if s.get("name") == verify["name"])
             self.assertEqual(verify["env"], {**nightly_verify["env"], "KEEL_CGU_JOBS": "1"})
-            self.assertEqual(verify["run"], nightly_verify["run"])
+            for script in (verify["run"], nightly_verify["run"]):
+                self.assertIn("-DKOVA_PREBUILT_COMPILER= -DKEEL_PREBUILT_STAGE1_COMPILER=", script)
+                self.assertIn("-DKEEL_PREBUILT_LLVM_BRIDGE= -DKEEL_BOOTSTRAP_FROM_SEED=ON", script)
+                self.assertIn('bash scripts/verify_bootstrap.sh "$cold_build"', script)
             cold = verify["run"]
 
         self.assertIn('python3 scripts/ci_escalation.py --event-name "$GITHUB_EVENT_NAME" '

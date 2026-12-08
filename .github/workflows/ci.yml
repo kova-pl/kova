@@ -129,8 +129,8 @@ jobs:
       BUILD_DIR: build/linux-x64-release
       CACHE_OS: linux
       CACHE_ARCH: x86_64
-      CC: /usr/lib/llvm-23/bin/clang-23
-      CXX: /usr/bin/clang++-23
+      HOST_CLANG_VERSION: &linux-clang-version '23.1.6'
+      HOST_CLANG_SHA256: &linux-clang-sha256 59e14234f145927f982b50627e8bafaf2fca50151b7d973d6a0b40796ddcfe9a
     defaults:
       run:
         shell: bash
@@ -176,18 +176,84 @@ jobs:
           fi
 
       - &linux-tools
-        name: Install build tools and LLVM 23
+        name: Install Ubuntu build dependencies
         run: |
-          set -o pipefail
-          curl --fail --silent --show-error --location --retry 3 \
-            https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo tee /usr/share/keyrings/apt.llvm.org.asc > /dev/null
-          echo 'deb [signed-by=/usr/share/keyrings/apt.llvm.org.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' \
-            | sudo tee /etc/apt/sources.list.d/llvm-23.list > /dev/null
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build python3 g++-12 ccache \
-            clang-23 libclang-rt-23-dev lld-23 llvm-23-dev liblld-23-dev libpolly-23-dev
-          echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ ccache zstd
+
+      - &linux-sdk
+        name: Restore the pinned Linux toolchain SDK
+        id: llvm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-toolchain-sdk-linux-x86_64
+          key: linux-x64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
+
+      - &fetch-linux-sdk
+        name: Fetch or verify the pinned Linux toolchain SDK
+        run: python3 scripts/fetch_toolchain_sdk.py --target linux-x86_64 --dest "$RUNNER_TEMP/kova-toolchain-sdk-linux-x86_64" --github-env
+
+      - &save-linux-sdk
+        name: Save the pinned Linux toolchain SDK
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/kova-toolchain-sdk-linux-x86_64
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+
+      - &restore-host-clang
+        name: Restore pinned Clang tools
+        id: host-clang-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-host-clang
+          key: kova-host-clang-v1-${{ runner.os }}-${{ runner.arch }}-${{ env.HOST_CLANG_SHA256 }}
+
+      - &setup-host-clang
+        name: Set up pinned Clang tools
+        run: |
+          # The SDK ships LLVM libraries and LLD. Its libc++ needs a newer Clang
+          # than Ubuntu's, and Apple's Clang cannot build the Wasm runtime.
+          host="$RUNNER_TEMP/kova-host-clang"
+          if [[ ! -x "$host/bin/clang" ]]; then
+            case "$RUNNER_OS" in
+              Linux) platform=Linux-X64 ;;
+              macOS) platform=macOS-ARM64 ;;
+            esac
+            asset="LLVM-$HOST_CLANG_VERSION-$platform"
+            archive="$RUNNER_TEMP/$asset.tar.zst"
+            curl -fsSL --retry 3 -o "$archive" \
+              "https://github.com/llvm/llvm-project/releases/download/llvmorg-$HOST_CLANG_VERSION/$asset.tar.zst"
+            printf '%s  %s\n' "$HOST_CLANG_SHA256" "$archive" | shasum -a 256 -c -
+            mkdir -p "$host"
+            zstd --long=30 -dc "$archive" | tar -xf - -C "$host" --strip-components=1 \
+              "$asset"/bin/{clang,clang++,clang-23,llvm-ar,llvm-ranlib} "$asset/lib/clang"
+            rm "$archive"
+          fi
+          "$host/bin/clang" --version
+          printf 'CC=%s/bin/clang\nCXX=%s/bin/clang++\n' "$host" "$host" >> "$GITHUB_ENV"
+          printf '%s/bin\n%s/bin\n' "$host" "$LLVM_ROOT" >> "$GITHUB_PATH"
+
+      - &save-host-clang
+        name: Save pinned Clang tools
+        if: steps.host-clang-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/kova-host-clang
+          key: ${{ steps.host-clang-cache.outputs.cache-primary-key }}
+
+      - &linux-clang-runtime
+        name: Install the SDK's musl compiler runtime for Clang
+        run: |
+          # Upstream Clang uses a per-target resource directory for compiler-rt.
+          builtins=$("$CC" --target=x86_64-unknown-linux-musl --rtlib=compiler-rt -print-libgcc-file-name)
+          runtime_dir=$(dirname "$builtins")
+          mkdir -p "$runtime_dir"
+          cp "$KOVA_MUSL_SYSROOT/lib/linux/libclang_rt.builtins-x86_64.a" "$builtins"
+          cp "$KOVA_MUSL_SYSROOT/lib/linux/clang_rt.crtbegin-x86_64.o" "$runtime_dir/clang_rt.crtbegin.o"
+          cp "$KOVA_MUSL_SYSROOT/lib/linux/clang_rt.crtend-x86_64.o" "$runtime_dir/clang_rt.crtend.o"
 
       - &node
         uses: actions/setup-node@v4
@@ -200,24 +266,23 @@ jobs:
         shell: bash
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
-          NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'cmake/**', 'scripts/gen_backend_rsp.py', 'compiler/**') }}
+          NATIVE_CONFIG_HASH: ${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'cmake/**', 'scripts/gen_backend_rsp.py', 'compiler/**') }}
         run: |
-          # The native artifacts depend on the installed compiler and LLVM/LLD.
-          case "$CACHE_OS" in
-            linux) toolchain=$(dpkg-query -W clang-23 llvm-23-dev liblld-23-dev g++-12) ;;
-            macos)
-              llvm_prefix=$(brew --prefix llvm)
-              lld_prefix=$(brew --prefix lld)
-              toolchain=$(
-                "$llvm_prefix/bin/llvm-config" --version &&
-                "$lld_prefix/bin/ld64.lld" --version &&
-                xcrun --show-sdk-version &&
-                cc --version
-              )
-              ;;
-            windows) toolchain="llvm-23.1.6-prebuilt-mt-v1/${VCToolsVersion:-}/${WindowsSDKVersion:-}" ;;
-          esac
-          native_inputs=$(printf '%s\n' "$toolchain" "$NATIVE_CONFIG_HASH" | git hash-object --stdin)
+          native_inputs=$(
+            {
+              printf '%s\n' "$NATIVE_CONFIG_HASH"
+              cat toolchain-sdk.lock.json "$LLVM_ROOT/sdk-metadata.json" "$LLVM_ROOT/.kova-sdk-sha256"
+              case "$CACHE_OS" in
+                linux|macos)
+                  printf '%s\n' "$HOST_CLANG_SHA256"
+                  "$CC" --version | sed -n '1p'
+                  "$CXX" --version | sed -n '1p'
+                  if [[ "$CACHE_OS" == macos ]]; then xcrun --show-sdk-version; fi
+                  ;;
+                windows) printf '%s\n' "$VCToolsVersion" "$WindowsSDKVersion" ;;
+              esac
+            } | git hash-object --stdin
+          )
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH" \
             --stage1-toolchain "$native_inputs" --build-type Release --github-output
           printf 'object_restore_prefix=kova-objects-v1-%s-%s-%s-\n' \
@@ -352,10 +417,12 @@ jobs:
             "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$RUNTIME_CORE_PRODUCER" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
+            -DKOVA_STATIC_TOOLCHAIN=ON -DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT" \
+            -DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON \
             -DKEEL_NATIVE_SANITIZER_TESTS=ON \
             -DKEEL_LINUX_CI_TEST_SHARDS=ON \
-            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
-            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
+            -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
+            -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build --preset linux-x64-release
 
       - &ccache-stats
@@ -501,6 +568,8 @@ jobs:
       BUILD_DIR: build/macos-arm64-release
       CACHE_OS: macos
       CACHE_ARCH: aarch64
+      HOST_CLANG_VERSION: '23.1.5'
+      HOST_CLANG_SHA256: 503de30ef90311e0b143623801b19af2250adac6d69faed65ad0051170202e3b
     defaults:
       run:
         shell: bash
@@ -545,17 +614,33 @@ jobs:
         env: *prebuilt-smoke-env
         run: *prebuilt-smoke-command
 
-      - name: Install build tools and LLVM
+      - name: Install macOS build dependencies
         run: |
           test "$(uname -m)" = arm64
-          brew install cmake ninja llvm lld openssl@3 ccache
+          brew install openssl@3 ccache
           echo "$(brew --prefix openssl@3)/bin" >> "$GITHUB_PATH"
-          llvm_version=$("$(brew --prefix llvm)/bin/llvm-config" --version)
-          echo "LLVM $llvm_version"
-          if (( ${llvm_version%%.*} < 23 )); then
-            echo '::error::LLVM 23 or newer is required.'
-            exit 1
-          fi
+
+      - name: Restore the pinned macOS toolchain SDK
+        id: llvm-cache
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-toolchain-sdk-macos-arm64
+          key: macos-arm64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
+
+      - name: Fetch or verify the pinned macOS toolchain SDK
+        run: python3 scripts/fetch_toolchain_sdk.py --target macos-arm64 --dest "$RUNNER_TEMP/kova-toolchain-sdk-macos-arm64" --github-env
+
+      - name: Save the pinned macOS toolchain SDK
+        if: steps.llvm-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/kova-toolchain-sdk-macos-arm64
+          key: ${{ steps.llvm-cache.outputs.cache-primary-key }}
+
+      - *restore-host-clang
+      - *setup-host-clang
+      - *save-host-clang
 
       - *node
 
@@ -585,7 +670,10 @@ jobs:
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$STAGE1_OBJECTS" -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
             "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$RUNTIME_CORE_DIR" \
             "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$RUNTIME_CORE_PRODUCER" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DKOVA_STATIC_TOOLCHAIN=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
+            -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build --preset macos-arm64-release
 
       - *ccache-stats
@@ -750,14 +838,21 @@ jobs:
       BUILD_JOB: linux-x64-build
       CAS_SHARD_PREFIX: kova-cas-tests-v2-linux-x64-${{ matrix.shard }}-
       CAS_MAX_MB: '192'
-      CC: /usr/lib/llvm-23/bin/clang-23
-      CXX: /usr/bin/clang++-23
+      HOST_CLANG_VERSION: *linux-clang-version
+      HOST_CLANG_SHA256: *linux-clang-sha256
     defaults:
       run:
         shell: bash
     steps:
       - *checkout
       - *linux-tools
+      - *linux-sdk
+      - *fetch-linux-sdk
+      - *save-linux-sdk
+      - *restore-host-clang
+      - *setup-host-clang
+      - *save-host-clang
+      - *linux-clang-runtime
       - *node
       - &download-tests
         name: Download the CTest inputs
@@ -833,14 +928,21 @@ jobs:
       BUILD_JOB: linux-x64-build
       CAS_SHARD_PREFIX: kova-cas-tests-v1-linux-x64-extras-${{ matrix.shard }}-
       CAS_MAX_MB: '192'
-      CC: /usr/lib/llvm-23/bin/clang-23
-      CXX: /usr/bin/clang++-23
+      HOST_CLANG_VERSION: *linux-clang-version
+      HOST_CLANG_SHA256: *linux-clang-sha256
     defaults:
       run:
         shell: bash
     steps:
       - *checkout
       - *linux-tools
+      - *linux-sdk
+      - *fetch-linux-sdk
+      - *save-linux-sdk
+      - *restore-host-clang
+      - *setup-host-clang
+      - *save-host-clang
+      - *linux-clang-runtime
       - *node
       - *download-tests
       - *unpack-tests
@@ -888,8 +990,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
-      CC: /usr/lib/llvm-23/bin/clang-23
-      CXX: /usr/bin/clang++-23
+      HOST_CLANG_VERSION: *linux-clang-version
+      HOST_CLANG_SHA256: *linux-clang-sha256
     defaults:
       run:
         shell: bash
@@ -897,6 +999,13 @@ jobs:
       - *checkout
       - *linux-swap
       - *linux-tools
+      - *linux-sdk
+      - *fetch-linux-sdk
+      - *save-linux-sdk
+      - *restore-host-clang
+      - *setup-host-clang
+      - *save-host-clang
+      - *linux-clang-runtime
 
       - name: Cache the cold-seed C and C++ objects
         uses: actions/cache@v5
@@ -920,8 +1029,9 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKOVA_PREBUILT_COMPILER= -DKEEL_PREBUILT_STAGE1_COMPILER= \
             -DKEEL_PREBUILT_LLVM_BRIDGE= -DKEEL_BOOTSTRAP_FROM_SEED=ON \
-            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
-            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
+            -DKOVA_STATIC_TOOLCHAIN=ON -DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT" \
+            -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
+            -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           bash scripts/verify_bootstrap.sh "$cold_build"
 
       - *linux-oom-diagnostics

@@ -64,9 +64,8 @@ else()
 endif()
 
 keel_enable_compiler_cache()
-if(KEEL_CACHE_STAGE1_OBJECTS AND (KEEL_BOOTSTRAP_BACKEND_RSP OR
-   KEEL_PREBUILT_STAGE1_COMPILER OR KOVA_STATIC_TOOLCHAIN))
-    message(FATAL_ERROR "Stage-1 object caching requires the local dynamic-toolchain link rules")
+if(KEEL_CACHE_STAGE1_OBJECTS AND (KEEL_BOOTSTRAP_BACKEND_RSP OR KEEL_PREBUILT_STAGE1_COMPILER))
+    message(FATAL_ERROR "Stage-1 object caching requires the local toolchain link rules")
 endif()
 
 option(KEEL_BOOTSTRAP_FROM_SEED
