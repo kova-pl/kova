@@ -15,3 +15,9 @@
 ## 2. 层级预算 `BudgetNode` 与 `AllocationGroupId` 去重（KOV-1252）
 
 - `reserve(bytes) -> Result[Reservation, BudgetErr]` 沿父链原子预扣；未提交退栈由 `Drop` 100% 退回；`SharedBuffer` 跨子域/跨任务共享按 `AllocationGroupId` 在最近公共祖先只计 `1x` 物理字节。
+
+## 4. Stage-1 编译器前端语法与表面写法落地（`2b040768`）
+
+1. **作用域挂载与全模态 `.evacuate()`**：`with (mem: mgr) { let x = new T { ... }; mgr.evacuate(dto) }` 在 `stage1/parser.keel` 中从仅支持 `ArenaMgr` 扩展至所有受封 `MemManager`（`QuotaArenaMgr`、`PoolMgr`、`PolicyMgr`、`BudgetArenaMgr`、`GenPool64Mgr`）。
+2. **`Island` 与 `MemManager` 参数化解耦**：`ProviderIsland[Root, Mgr].create(mgr, root)` 在 `stage1/hir_frontend.keel` 与 `stage1/parser.keel` 中接入词法激活 `island.with_mut(|root: ref mut Root| -> R { ... })` 与 `with_ref`；对槽位回收型池（`PoolMgr` / `GenPool64Mgr`）调用 `freeze(move island)` 在编译期直接报 **`E0944`**，而对整域回收型管理器（`ArenaMgr` / `QuotaArenaMgr` / `BudgetArenaMgr`）允许 O(1) 晋升为 `FrozenIsland[Root]`。
+3. **`PSC S1` 块与共享缓冲语法**：`using let mut b = try BufferBuilder[T].create(...)` -> `try b.write_next(v)` -> `let blk = try b.finish()` -> `let shared = try blk.freeze()`，`SharedBuffer[T]` 在 `stage1/hir_frontend.keel` 中登记为 `ModeCrossing` 值句柄，可零复制跨出 `with_mut` / `with_ref` 边界。
