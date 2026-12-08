@@ -2602,6 +2602,12 @@ if(KEEL_LINUX_CI_TEST_SHARDS)
     set_tests_properties(keelc_cgu_codegen_tests PROPERTIES COST 25 PROCESSORS 4)
 endif()
 
+if(TEST keelc_cgu_codegen_tests)
+    # test_parallel_cache_and_execution asserts an incremental codegen
+    # wall-clock budget and needs exclusive runner CPUs under ctest --parallel.
+    set_tests_properties(keelc_cgu_codegen_tests PROPERTIES RUN_SERIAL TRUE)
+endif()
+
 if(UNIX)
     # Keep generated test sources and their relative imports in the build tree.
     set(_keel_import_test_tmp "${CMAKE_CURRENT_BINARY_DIR}/import-test-tmp")
