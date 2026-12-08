@@ -1,0 +1,98 @@
+package conformance.v05_pos_vom_methods_frozen_slot_expect
+
+import std.bytes.shared_bridge.{PageLease, SuspendFrameCancelLedger}
+import std.mem.frozen_version_slot.{FrozenVersionSlot}
+
+struct AccountRecord {
+    id: i64,
+    balance: i64,
+    fee_bps: i64,
+}
+
+struct AccountReadView {
+    id: i64,
+    net_balance: i64,
+}
+
+impl AccountReadView {
+    fn score(self) -> i64 {
+        return self.id + self.net_balance
+    }
+}
+
+trait ReadScorable {
+    fn trait_score(self) -> i64
+}
+
+impl ReadScorable for AccountReadView {
+    fn trait_score(self) -> i64 {
+        return self.score()
+    }
+}
+
+fn eval_generic_readonly[V: ReadScorable](v: V) -> i64 {
+    return v.trait_score()
+}
+
+@must_use("probe result must be observed or explicitly expected")
+fn must_use_probe(x: i64) -> i64 {
+    return x + 1
+}
+
+@expect(must_use, reason = "intentional discard in @expect fulfillment conformance test")
+fn exercise_fulfilled_expect() -> void {
+    must_use_probe(10)
+}
+
+fn main() -> i64 {
+    exercise_fulfilled_expect()
+
+    let acc = AccountRecord { id: 7, balance: 100, fee_bps: 5 }
+    let id = acc.id
+    let view = bind[AccountReadView](
+        id,
+        net_balance: acc.balance - acc.fee_bps,
+    )
+    let vom_score = view.score() + eval_generic_readonly[AccountReadView](view)
+
+    let slot = FrozenVersionSlot[i64].create(1, 128, 10, 64) catch _ { return -1 }
+    let lease_v1 = slot.acquire_lease() catch _ {
+        (move slot).release_slot_owner()
+        return -2
+    }
+    let _e2 = slot.try_admit_and_publish(20, 64) catch _ {
+        (move lease_v1).release()
+        (move slot).release_slot_owner()
+        return -3
+    }
+    let backpressured: i64 = match slot.try_admit_and_publish(30, 32) {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+    let lease_v2 = slot.acquire_lease() catch _ {
+        (move lease_v1).release()
+        (move slot).release_slot_owner()
+        return -4
+    }
+    let _closed = slot.close()
+    let v1_val = lease_v1.get()
+    let v2_val = lease_v2.get()
+    (move lease_v1).release()
+    (move lease_v2).release()
+    (move slot).release_slot_owner()
+
+    let p0 = PageLease.map_readonly_checked(99, 4096, 4096, false) catch _ { return -5 }
+    let p1 = p0.request_cancel().mark_external_access_ended()
+    let (_p2, unmap_res) = p1.finalize_unmap_once()
+    let page_ok: i64 = match unmap_res { Ok(v) => if v { 1 } else { 0 }, Err(_) => 0 }
+
+    let f0 = SuspendFrameCancelLedger.new(12, true)
+    let (f1, _stale) = f0.on_late_io_completion(11)
+    let (f2, _matched) = f1.on_late_io_completion(12)
+    let f3 = f2.run_cleanup_with_resuspend()
+    let (_f4, freed) = f3.try_reclaim_frame()
+    let frame_ok: i64 = if freed { 1 } else { 0 }
+
+    print_i64(vom_score + v1_val + v2_val + backpressured + page_ok + frame_ok)
+    return 0
+}

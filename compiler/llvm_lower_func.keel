@@ -9,6 +9,7 @@ import std.collections.{Vec, HashMap}
 import std.text.{contains}
 import compile_baseline.s1_bounded_emit_buf.{s1_emit_append_native, s1_emit_reuse_native}
 import opt.compiler_pgo_layout.{compiler_layout_rank}
+import opt.mvs_llvm_attrs.{mvs_borrowed_mut_self_llvm_ty, mvs_ref_param_llvm_attrs}
 
 fn lil_legacy_trap_parameter(f: LilFunction, index: i64) -> bool {
     return index < 3 && str_starts_with(f.symbol, "keel_fn_$evidence.legacy.decide.")
@@ -41,14 +42,18 @@ fn lil_signature(m: LilLowerer, f: LilFunction, names: bool) -> Result[String, S
     while at >= 0 && at < lil_next(m, f.header) {
         if lil_text(m, at) == "[" || lil_text(m, at) == "]" { at += 1; continue }
         let param = try lil_parameter(m, at, f.imported)
-        let ty = if (arguments.is_empty() && f.borrowed) || lil_legacy_trap_parameter(f, arguments.len()) { "ptr" }
-        else {
+        let is_mut_self_ptr = arguments.is_empty() && f.borrowed
+        let ty = if is_mut_self_ptr {
+            mvs_borrowed_mut_self_llvm_ty(lil_alignment(m, param.ty))
+        } else if lil_legacy_trap_parameter(f, arguments.len()) {
+            "ptr"
+        } else {
             let byval = try lil_wasm_byval(m, param.ty)
             if byval != "" { byval } else { try lil_type(m, param.ty) }
         }
-        let nonnull = if str_starts_with(param.ty, "ref:") { " nonnull" } else { "" }
+        let ref_attrs = if is_mut_self_ptr { "" } else { mvs_ref_param_llvm_attrs(param.ty, f.attrs) }
         let name = if names { " %" + lil_quote(param.name + "." + i64_text(arguments.len())) } else { "" }
-        arguments.push(ty + nonnull + name)
+        arguments.push(ty + ref_attrs + name)
         at = param.next
     }
     return Ok(lil_join(arguments, ", "))

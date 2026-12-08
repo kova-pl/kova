@@ -1200,6 +1200,7 @@ verify_v05_breaking_syntax() {
     verify run "$fixtures/v05_pos_obs_p0_gates_linux.keel" 0
     verify run "$fixtures/v05_pos_server_ref_chaos_gates.keel" 0
     verify run "$fixtures/v05_pos_db_chaos_dst_gates.keel" 0
+    verify run "$fixtures/v05_pos_vom_methods_frozen_slot_expect.keel" 0
     verify check "$fixtures/v05_neg_bind_let_mut_e0930.keel" 1 E0930
     verify check "$fixtures/v05_neg_bind_escape_e0707.keel" 1 E0707
     verify check "$fixtures/v05_neg_bind_unique_target_e0935.keel" 1 E0935
@@ -1211,6 +1212,7 @@ verify_v05_breaking_syntax() {
     verify check "$fixtures/v05_neg_bind_mut_forbidden_e0995.keel" 1 E0995
     verify check "$fixtures/v05_neg_max_copy_bytes_e0956.keel" 1 E0956
     verify check "$fixtures/v05_neg_composition_root_leak_e0806.keel" 1 E0806
+    verify check "$fixtures/v05_neg_vom_mut_method_e0930.keel" 1 E0930
 }
 
 case "$gate" in

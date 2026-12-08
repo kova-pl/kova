@@ -96,17 +96,75 @@ fn annotation_scope(st: CompilerState, subject: i64, parent: i64) -> i64 {
     return scope
 }
 
+fn known_policy_rule(rule: String) -> bool {
+    return str_eq(rule, "must_use") || str_eq(rule, "deprecated") ||
+        str_eq(rule, "unfulfilled_expect") || str_eq(rule, "unused_variable") ||
+        str_eq(rule, "unused_import") || str_eq(rule, "unused_mut") ||
+        str_eq(rule, "dead_code") || str_eq(rule, "unreachable_code") ||
+        str_eq(rule, "shadowed_binding") || str_eq(rule, "unclosed_resource") ||
+        str_eq(rule, "bare_anyerror_erasure")
+}
+
+fn register_expect_annotation(st: CompilerState, entry: i64, rule: String) {
+    let mut i: i64 = 0
+    while i < ivec_len(st.expect_entries) {
+        if ivec_get(st.expect_entries, i) == entry { return }
+        i += 1
+    }
+    let _e = ivec_push(st.expect_entries, entry)
+    let _r = svec_push(st.expect_rules, rule)
+    let _f = ivec_push(st.expect_fulfilled, 0)
+}
+
+fn fulfill_expect_in_records(st: CompilerState, records: i64, rule: String) -> bool {
+    let mut i: i64 = 0
+    while i < ivec_len(records) {
+        let entry = ivec_get(records, i)
+        if str_eq(annotation_name(entry), "expect") && str_eq(annotation_policy_rule(st, entry), rule) {
+            let mut j: i64 = 0
+            while j < ivec_len(st.expect_entries) {
+                if ivec_get(st.expect_entries, j) == entry {
+                    ivec_set(st.expect_fulfilled, j, 1)
+                    return true
+                }
+                j += 1
+            }
+            register_expect_annotation(st, entry, rule)
+            ivec_set(st.expect_fulfilled, ivec_len(st.expect_fulfilled) - 1, 1)
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+fn fulfill_active_expect(st: CompilerState, pos: i64, rule: String) -> bool {
+    let mut scope = read_state_cell(st.policy_scope)
+    while scope != 0 {
+        if fulfill_expect_in_records(st, ivec_get(scope, 0), rule) { return true }
+        scope = ivec_get(scope, 1)
+    }
+    let module = token_package(st, pos)
+    let package_token = ivec_get(st.module_package_attributes, module)
+    return fulfill_expect_in_records(st, annotations_at(st, package_token), rule)
+}
+
 fn policy_in_records(st: CompilerState, records: i64, rule: String) -> i64 {
     let mut i = 0
     let mut result = POLICY_NONE
     while i < ivec_len(records) {
         let annotation = ivec_get(records, i)
         let name = annotation_name(annotation)
-        if (str_eq(name, "allow") || str_eq(name, "deny") || str_eq(name, "forbid")) &&
+        if (str_eq(name, "allow") || str_eq(name, "expect") || str_eq(name, "deny") || str_eq(name, "forbid")) &&
             str_eq(annotation_policy_rule(st, annotation), rule) {
             if str_eq(name, "forbid") { return POLICY_FORBID }
-            result = POLICY_ALLOW
-            if str_eq(name, "deny") { result = POLICY_DENY }
+            if str_eq(name, "expect") {
+                result = POLICY_EXPECT
+            } else if str_eq(name, "deny") {
+                result = POLICY_DENY
+            } else {
+                result = POLICY_ALLOW
+            }
         }
         i += 1
     }
@@ -134,17 +192,20 @@ fn validate_annotation_policy(st: CompilerState, records: i64, entry: i64, name:
     let rule = annotation_policy_rule(st, entry)
     if hard_diagnostic_name(rule) {
         report_error_at(st, pos, "E0807", "policy cannot govern hard language error " + rule)
-    } else if !str_eq(rule, "must_use") && !str_eq(rule, "deprecated") {
+    } else if !known_policy_rule(rule) {
         report_error_at(st, pos, "E0808", "unknown policy rule `" + rule + "`")
-    } else if str_eq(name, "allow") {
+    } else if str_eq(name, "allow") || str_eq(name, "expect") {
         let texts = annotation_arguments(st, entry)
         let reason = annotation_argument_named(st, texts, "reason")
         if !annotation_string_argument(st, reason) || annotation_blank(token_text(st, ivec_get(reason, 1))) {
-            report_error_at(st, pos, "E0805", "`@allow` requires a nonblank reason")
+            report_error_at(st, pos, "E0805", "`@" + name + "` requires a nonblank reason")
         }
         if effective_policy(st, pos, rule) == POLICY_FORBID ||
             policy_in_records(st, records, rule) == POLICY_FORBID {
-            report_error_at(st, pos, "E0806", "cannot allow forbidden rule `" + rule + "`")
+            report_error_at(st, pos, "E0806", "cannot " + name + " forbidden rule `" + rule + "`")
+        }
+        if str_eq(name, "expect") {
+            register_expect_annotation(st, entry, rule)
         }
     }
 }
@@ -174,6 +235,10 @@ fn validate_policy_arguments(st: CompilerState, entry: i64, name: String) {
 
 fn warn_policy(st: CompilerState, pos: i64, rule: String, message: String) {
     let policy = effective_policy(st, pos, rule)
+    if policy == POLICY_EXPECT {
+        let _ok = fulfill_active_expect(st, pos, rule)
+        return
+    }
     if policy >= POLICY_DENY {
         report_error_at(st, pos, "E0809", message)
     } else if policy != POLICY_ALLOW {

@@ -2277,6 +2277,12 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         report_error_at(st, pos, "E0845", "match guard cannot use a mutable receiver")
     }
     let mut place_call: bool = false
+    if instance && id >= 0 && is_bind_local_kir(st, receiver) &&
+        (container_mut_receiver(st, id) || receiver_moves(ivec_get(st.fn_moves, id), name)) {
+        report_error_at(st, pos, "E0930",
+            "[HIR_VOM_MUT_METHOD_FORBIDDEN] cannot call mutating or consuming method `" + name +
+            "` on read-only `bind[T]` virtual object; repair: call read-only methods or mutate the underlying owner")
+    }
     if instance && id >= 0 && container_mut_receiver(st, id) && is_struct_type(st, pointee_type(st, receiver_ty)) {
         let receiver_expr: String = svec_get(ivec_get(operands, 0), 0)
         check_mut_self_receiver(st, pos, name, receiver_expr, receiver_ty)
@@ -2486,6 +2492,11 @@ fn capture_borrowed_argument(st: CompilerState, pos: i64, operands: i64, expecte
     let borrowed = consume_kw(st, "mut")
     capture_call_operand(st, operands, expected, defer_numbers, index, effect_param)
     if !borrowed { return }
+    if is_bind_local_kir(st, svec_get(ivec_get(operands, 0), index)) {
+        report_error_at(st, pos, "E0930",
+            "[HIR_VOM_MUT_ARG_FORBIDDEN] cannot borrow read-only `bind[T]` virtual object as `mut` argument")
+        return
+    }
     let place = read_state_cell(st.projection_place)
     let prelude = svec_get(ivec_get(operands, 1), index)
     if place == 0 || !str_eq(prelude, "") {
@@ -2591,6 +2602,10 @@ fn parse_unary(st: CompilerState) -> String {
             report_error_at(st, pos, "E0845", "match guard cannot move a value")
         }
         let operand: String = parse_unary(st)
+        if is_bind_local_kir(st, operand) {
+            report_error_at(st, pos, "E0930",
+                "[HIR_VOM_MOVE_FORBIDDEN] read-only `bind[T]` virtual object cannot be consumed with `move`")
+        }
         flow_move_operand(st, pos, operand)
         return operand
     }
@@ -3242,7 +3257,8 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     if !expect_kind(st, 61, "`=` in a variable declaration") {
         return
     }
-    if is_mut != 0 && peek_kind(st) == 1 && str_eq(peek_text(st), "bind") && peek_kind_at(st, 1) == 91 {
+    let is_bind_rhs: bool = peek_kind(st) == 1 && str_eq(peek_text(st), "bind") && peek_kind_at(st, 1) == 91
+    if is_mut != 0 && is_bind_rhs {
         report_error_at(st, name_pos, "E0930",
             "[HIR_VOM_READONLY_PROJECTION] read-only `bind[T]` projection cannot be bound to `let mut`; repair: use immutable `let " +
             token_text(st, name_pos) + " = bind[...](...)`")
@@ -3313,6 +3329,9 @@ fn parse_let(st: CompilerState, using_slot: bool) {
     let origin = island_value_origin(st, ty, init)
     let name = reg_var(st, name_pos, ty, is_mut)
     let binding = var_count(st) - 1
+    if is_bind_rhs {
+        let _bl = svec_push(st.bind_locals, var_kir_value(st, binding))
+    }
     ivec_set(st.var_sensitive, binding, sensitivity)
     ivec_set(st.var_island_origins, binding, origin)
     flow_binding_event(st, binding, if using_slot { 11 } else { 3 }, name_pos)
@@ -5709,13 +5728,17 @@ fn parse_bind_projection(st: CompilerState, pos: i64, type_args: i64) -> String 
             fi += 1
         }
     }
+    // KOV-1228: Record LSP symbol reference on `bind[TargetStruct]` for hover & go-to-definition.
+    record_reference(st, pos, name, decl_pos, name, "struct", ty)
     let seen: i64 = ivec_new()
     let names: i64 = member_names(st, ty)
     let types: i64 = member_types(st, ty)
     let ordered_vals: i64 = svec_new()
+    let ordered_kinds: i64 = svec_new()
     let mut init_i: i64 = 0
     while init_i < svec_len(names) {
         let _empty = svec_push(ordered_vals, "")
+        let _ekind = svec_push(ordered_kinds, "owned")
         init_i += 1
     }
     let preludes = buf_new()
@@ -5748,12 +5771,14 @@ fn parse_bind_projection(st: CompilerState, pos: i64, type_args: i64) -> String 
         } else {
             let _seen = ivec_push(seen, index)
             let coerced = coerce_value(st, value_pos, field_ty, value, "projected field `" + field + "`")
-            let projected_val = if is_pure_projection_kir(coerced) {
+            let is_bound_place = is_pure_projection_kir(coerced)
+            let projected_val = if is_bound_place {
                 coerced
             } else {
                 temporary_value(st, field_ty, coerced)
             }
             svec_set(ordered_vals, index, projected_val)
+            svec_set(ordered_kinds, index, if is_bound_place { "bound" } else { "owned" })
         }
         if !consume_kind(st, 44) {
             break
@@ -5782,7 +5807,22 @@ fn parse_bind_projection(st: CompilerState, pos: i64, type_args: i64) -> String 
     } else {
         "(with_expr " + ty_to_kir(st, ty) + " (mem none) " + kir_block(pre_str, struct_expr) + ")"
     }
-    // Pin projection to current lexical scope depth so illegal escape triggers placement error (E0933/E0712)
+    // KOV-1228: Emit structured `.sema.json` VOM permission & field provenance fact (`Bound` vs `Owned`).
+    let fact_fields = svec_new()
+    let mut fk: i64 = 0
+    while fk < svec_len(names) {
+        let _ff = svec_push(fact_fields, "{\"name\":\"" + svec_get(names, fk) +
+            "\",\"source_kind\":\"" + svec_get(ordered_kinds, fk) + "\"}")
+        fk += 1
+    }
+    let bind_fact = "{\"target_type\":\"" + name +
+        "\",\"file\":\"" + svec_get(st.tok_files, pos) +
+        "\",\"line\":" + i64_text(token_line(st, pos)) +
+        ",\"col\":" + i64_text(ivec_get(st.tok_cols, pos)) +
+        ",\"readonly\":true,\"scope_depth\":" + i64_text(read_state_cell(st.scope_depth)) +
+        ",\"fields\":[" + bmeta_join(fact_fields, ",") + "]}"
+    let _recorded_fact = svec_push(st.bind_sites, bind_fact)
+    // Pin projection to current lexical scope depth so illegal escape triggers placement error (E0707)
     remember_placement(st, final_kir, read_state_cell(st.scope_depth))
     set_last_ty(st, ty)
     return final_kir

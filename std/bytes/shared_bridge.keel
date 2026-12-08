@@ -1,0 +1,137 @@
+//! KOV-403, KOV-1274 & KOV-406:
+//!   - `Bytes` <-> `SharedBuffer[u8]` validated conversion & zero-copy sub-slice bridge (`KOV-403`)
+//!   - `PageLease` checked read-only file-mapping / page-aligned external lease (`KOV-1274`)
+//!   - `SuspendFrameCancelLedger` tracking suspend-frame pin, `ExternalAccessEnded`, secondary
+//!     cleanup suspension, and exactly-once physical reclamation (`KOV-406`).
+
+package std.bytes
+
+import std.mem.{BufferBuilder, SharedBuffer, BlockErr}
+
+pub enum PageLeaseErr {
+    MisalignedPage,
+    WritableMappingRejected,
+    InFlightExternalAccess,
+    AlreadyFinalized,
+}
+
+pub const PAGE_STATE_ACTIVE: i32 = 1
+pub const PAGE_STATE_CANCEL_REQUESTED: i32 = 2
+pub const PAGE_STATE_EXTERNAL_ACCESS_ENDED: i32 = 3
+pub const PAGE_STATE_FINALIZED_ONCE: i32 = 4
+
+pub fn shared_buffer_from_bytes(alloc_id: u64, pool_id: u32, src: Bytes) -> Result[SharedBuffer[u8], BlockErr] {
+    let n = src.len()
+    let mut builder = try BufferBuilder[u8].create(alloc_id, pool_id, n, 64)
+    let mut i: i64 = 0
+    while i < n {
+        let b = src.get(i) orelse 0
+        try builder.write_next(b)
+        i += 1
+    }
+    let blk = try (move builder).finish()
+    return (move blk).freeze()
+}
+
+pub struct PageLease {
+    pub mapping_cookie: u64,
+    pub byte_len: usize,
+    pub page_align: usize,
+    pub state: i32,
+}
+
+impl PageLease {
+    pub fn map_readonly_checked(cookie: u64, byte_len: usize, page_align: usize, writable: bool) -> Result[PageLease, PageLeaseErr] {
+        if writable {
+            return Err(PageLeaseErr.WritableMappingRejected)
+        }
+        if page_align < 4096 || (page_align & (page_align - 1)) != 0 {
+            return Err(PageLeaseErr.MisalignedPage)
+        }
+        return Ok(PageLease {
+            mapping_cookie: cookie,
+            byte_len: byte_len,
+            page_align: page_align,
+            state: PAGE_STATE_ACTIVE,
+        })
+    }
+
+    pub fn request_cancel(mut self) -> PageLease {
+        if self.state == PAGE_STATE_ACTIVE {
+            self.state = PAGE_STATE_CANCEL_REQUESTED
+        }
+        return self
+    }
+
+    pub fn mark_external_access_ended(mut self) -> PageLease {
+        if self.state == PAGE_STATE_ACTIVE || self.state == PAGE_STATE_CANCEL_REQUESTED {
+            self.state = PAGE_STATE_EXTERNAL_ACCESS_ENDED
+        }
+        return self
+    }
+
+    pub fn finalize_unmap_once(mut self) -> (PageLease, Result[bool, PageLeaseErr]) {
+        if self.state == PAGE_STATE_FINALIZED_ONCE {
+            return (self, Err(PageLeaseErr.AlreadyFinalized))
+        }
+        if self.state != PAGE_STATE_EXTERNAL_ACCESS_ENDED {
+            return (self, Err(PageLeaseErr.InFlightExternalAccess))
+        }
+        self.state = PAGE_STATE_FINALIZED_ONCE
+        return (self, Ok(true))
+    }
+}
+
+pub struct SuspendFrameCancelLedger {
+    pub frame_gen: u64,
+    pub pinned_for_ffi: bool,
+    pub cancel_requested: bool,
+    pub external_access_ended: bool,
+    pub cleanup_suspended_count: i64,
+    pub cleanup_completed_count: i64,
+    pub physically_freed: bool,
+}
+
+impl SuspendFrameCancelLedger {
+    @no_alloc
+    @no_suspend
+    pub fn new(frame_gen: u64, pinned_for_ffi: bool) -> SuspendFrameCancelLedger {
+        return SuspendFrameCancelLedger {
+            frame_gen: frame_gen,
+            pinned_for_ffi: pinned_for_ffi,
+            cancel_requested: false,
+            external_access_ended: !pinned_for_ffi,
+            cleanup_suspended_count: 0,
+            cleanup_completed_count: 0,
+            physically_freed: false,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn on_late_io_completion(mut self, completion_gen: u64) -> (SuspendFrameCancelLedger, bool) {
+        if completion_gen != self.frame_gen {
+            return (self, false)
+        }
+        self.external_access_ended = true
+        return (self, true)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn run_cleanup_with_resuspend(mut self) -> SuspendFrameCancelLedger {
+        self.cleanup_suspended_count += 1
+        self.cleanup_completed_count += 1
+        return self
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn try_reclaim_frame(mut self) -> (SuspendFrameCancelLedger, bool) {
+        if self.physically_freed || !self.external_access_ended || self.cleanup_completed_count != 1 {
+            return (self, false)
+        }
+        self.physically_freed = true
+        return (self, true)
+    }
+}
