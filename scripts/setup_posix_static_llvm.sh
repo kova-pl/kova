@@ -234,7 +234,8 @@ if [[ "$OS_KIND" == "linux" ]]; then
     elif [[ -d "/usr/include/asm" ]]; then
         cp -rfL "/usr/include/asm" "$MUSL_DIR/include/"
     fi
-    DEP_LINK_FLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=none -static"
+    DEP_COMMON_LINK_FLAGS="-fuse-ld=lld --rtlib=compiler-rt --unwindlib=none"
+    DEP_LINK_FLAGS="${DEP_COMMON_LINK_FLAGS} -static"
     DEP_CFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
     DEP_CXXFLAGS="--target=${MUSL_TRIPLE} --sysroot=${MUSL_DIR} -O3 -fPIC"
 
@@ -245,12 +246,19 @@ if [[ "$OS_KIND" == "linux" ]]; then
     tar -xzf "$WORK/openssl.tar.gz" -C "$WORK/openssl-src" --strip-components=1
     openssl_target=linux-x86_64
     if [[ "$ARCH" == "aarch64" ]]; then openssl_target=linux-aarch64; fi
+    # OpenSSL's Configure disables threads whenever LDFLAGS contains -static.
+    # no-shared already selects static archives; keep the link-only flag out
+    # of the library build so concurrent TLS handshakes remain thread-safe.
     (
         cd "$WORK/openssl-src"
         CC="$HOST_CC" AR="$HOST_AR" RANLIB="$HOST_RANLIB" \
-            CFLAGS="$DEP_CFLAGS" LDFLAGS="$DEP_LINK_FLAGS" \
+            CFLAGS="$DEP_CFLAGS" LDFLAGS="$DEP_COMMON_LINK_FLAGS" \
             perl ./Configure "$openssl_target" --prefix="$SDK_DIR" --openssldir=/etc/ssl \
-                no-shared no-module no-dso no-tests no-apps
+                threads no-shared no-module no-dso no-tests no-apps
+        if ! grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+OPENSSL_THREADS([[:space:]]|$)' include/openssl/configuration.h; then
+            echo "error: static OpenSSL was configured without thread support" >&2
+            exit 1
+        fi
         make -j"$JOBS" build_libs
         cp libssl.a libcrypto.a "$SDK_DIR/lib/"
         cp LICENSE.txt "$SDK_DIR/share/licenses/OpenSSL.txt"

@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SETUP_POSIX = ROOT / "scripts" / "setup_posix_static_llvm.sh"
 GEN_RSP = ROOT / "scripts" / "gen_backend_rsp.py"
 RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
+NIGHTLY_YML = ROOT / ".github" / "workflows" / "nightly.yml"
 
 
 class SetupPosixStaticLlvmTests(unittest.TestCase):
@@ -84,6 +86,85 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
             )
             self.assertNotEqual(bad_musl.returncode, 0)
             self.assertIn("forbidden shared library", bad_musl.stderr)
+
+    def test_openssl_configure_keeps_static_link_flags_separate_and_thread_safe(self):
+        script = SETUP_POSIX.read_text(encoding="utf-8")
+        common_flags = re.search(
+            r'^[ \t]*DEP_COMMON_LINK_FLAGS="([^"]*)"$', script, re.MULTILINE
+        )
+        self.assertIsNotNone(common_flags)
+        self.assertIn("-fuse-ld=lld", common_flags.group(1))
+        self.assertIn("--rtlib=compiler-rt", common_flags.group(1))
+        self.assertIn("--unwindlib=none", common_flags.group(1))
+        self.assertNotIn("-static", common_flags.group(1))
+
+        link_flags = re.search(
+            r'^[ \t]*DEP_LINK_FLAGS="([^"]*)"$', script, re.MULTILINE
+        )
+        self.assertIsNotNone(link_flags)
+        self.assertIn("${DEP_COMMON_LINK_FLAGS}", link_flags.group(1))
+        self.assertIn("-static", link_flags.group(1))
+
+        openssl = re.search(
+            r'CFLAGS="\$DEP_CFLAGS" LDFLAGS="\$DEP_COMMON_LINK_FLAGS" \\\n'
+            r'\s*perl \./Configure "\$openssl_target".*?no-apps',
+            script,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(openssl)
+        configure = openssl.group(0)
+        self.assertNotIn("-static", configure)
+        for arg in ("threads", "no-shared", "no-module", "no-dso"):
+            self.assertIn(arg, configure)
+
+        config_lines = script.splitlines()
+        thread_guard = next(
+            (
+                index for index, line in enumerate(config_lines)
+                if (
+                    "if ! grep -Eq '^[[:space:]]*#[[:space:]]*define[[:space:]]+"
+                    "OPENSSL_THREADS([[:space:]]|$)' include/openssl/configuration.h"
+                    in line
+                )
+            ),
+            None,
+        )
+        self.assertIsNotNone(thread_guard)
+        guard_tail = "\n".join(config_lines[thread_guard + 1:thread_guard + 3])
+        self.assertIn("without thread support", guard_tail)
+        self.assertIn("exit 1", guard_tail)
+
+    def test_linux_sdk_cache_keys_hash_setup_and_disable_restore_keys(self):
+        for workflow_path in (NIGHTLY_YML, RELEASE_YML):
+            with self.subTest(workflow=workflow_path.name):
+                lines = workflow_path.read_text(encoding="utf-8").splitlines()
+                restore_steps = []
+                for index, line in enumerate(lines):
+                    match = re.match(r"^(\s*)- (?:name|uses):", line)
+                    if not match:
+                        continue
+                    step_indent = len(match.group(1))
+                    step = []
+                    for step_line in lines[index + 1:]:
+                        if step_line.strip() and len(step_line) - len(step_line.lstrip()) <= step_indent:
+                            break
+                        step.append(step_line)
+                    step_text = "\n".join([line, *step])
+                    if (
+                        "uses: actions/cache/restore@v5" in step_text
+                        and "llvm-23.1.6-musl-static" in step_text
+                    ):
+                        restore_steps.append(step_text)
+
+                self.assertGreater(
+                    len(restore_steps), 0,
+                    f"expected a musl-static restore step in {workflow_path.name}",
+                )
+                for restore in restore_steps:
+                    self.assertIn(
+                        "hashFiles('scripts/setup_posix_static_llvm.sh')", restore
+                    )
+                    self.assertNotIn("restore-keys", restore)
 
 
 class GenBackendRspStaticTests(unittest.TestCase):
