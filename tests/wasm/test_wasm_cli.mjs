@@ -827,31 +827,43 @@ pub fn read() -> i64 {
   assert.equal(await loader.run(), 42n)
 }
 
-const layeredScenarios = {
-  layered: {run: layered},
+const LAYERED_SCENARIO_GROUPS = {
+  layered: {
+    run: (compiler, work, t, stage1) => layered(compiler, work, t),
+  },
   externalBase: {
-    run: externalBase,
+    run: (compiler, work, t, stage1) => externalBase(compiler, work, t, stage1),
     title: "immutable base across live application revisions",
   },
-  nestedSuspension: {run: nestedSuspension},
+  nestedSuspension: {
+    run: (compiler, work, t, stage1) => nestedSuspension(compiler, work),
+  },
   stage1ComptimeLoop: {
-    run: stage1ComptimeLoop,
+    run: (compiler, work, t, stage1) => stage1ComptimeLoop(compiler, work),
     title: "Stage-1 compile-time loop in a layered app",
     requiresStage1: true,
   },
-  selectiveLazyType: {run: selectiveLazyType},
-  genericHomes: {run: genericHomes},
-  entryResultLayouts: {run: entryResultLayouts},
-  trappedWaker: {run: trappedWaker},
+  selectiveLazyType: {
+    run: (compiler, work, t, stage1) => selectiveLazyType(compiler, work),
+  },
+  genericHomes: {
+    run: (compiler, work, t, stage1) => genericHomes(compiler, work, stage1),
+  },
+  entryResultLayouts: {
+    run: (compiler, work, t, stage1) => entryResultLayouts(compiler, work),
+  },
+  trappedWaker: {
+    run: (compiler, work, t, stage1) => trappedWaker(compiler, work, stage1),
+  },
   layeredBuffer: {
-    run: layeredBuffer,
+    run: (compiler, work, t, stage1) => layeredBuffer(compiler, work, stage1),
     title: "byte buffer runtime links through a lazy chunk",
   },
 }
 
 async function runLayeredSelection(compiler, work, t, stage1) {
   for (const name of layeredSelection) {
-    const scenario = layeredScenarios[name]
+    const scenario = LAYERED_SCENARIO_GROUPS[name]
     assert.ok(scenario, name)
     if (scenario.requiresStage1 && !stage1) continue
     if (scenario.title)
