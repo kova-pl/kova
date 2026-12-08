@@ -321,7 +321,7 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
             workflow,
         )
         self.assertIn(
-            "windows-x64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}",
+            "windows-x86_64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}",
             workflow,
         )
 
