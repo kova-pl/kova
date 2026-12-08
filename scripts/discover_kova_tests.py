@@ -47,7 +47,22 @@ class JobBudget:
     source: str
 
 
-def select_job_budget(root: Path, compiler: Path, requested: int | None, suites: int) -> JobBudget:
+def select_job_budget(
+    root: Path,
+    compiler: Path,
+    requested: int | None,
+    suites: int,
+    force_parallel: bool = False,
+) -> JobBudget:
+    try:
+        cap = int(os.environ.get("KOVA_MAX_JOBS", ""))
+    except ValueError:
+        cap = 0
+    if force_parallel and requested is not None:
+        workers = min(requested, suites)
+        if cap > 0:
+            workers = min(workers, cap)
+        return JobBudget(workers, workers, "forced-parallel")
     slots, source = 1, "conservative-fallback"
     try:
         result = subprocess.run(
@@ -61,10 +76,6 @@ def select_job_budget(root: Path, compiler: Path, requested: int | None, suites:
                 slots, source = jobs, "kova-resources"
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
-    try:
-        cap = int(os.environ.get("KOVA_MAX_JOBS", ""))
-    except ValueError:
-        cap = 0
     if cap > 0:
         slots = min(slots, cap)
     return JobBudget(min(slots, requested or slots, suites), slots, source)
@@ -167,6 +178,14 @@ def discover(
                 continue
             found.add(path.absolute())
     return sorted(found, key=lambda path: path.relative_to(resolved_root).as_posix())
+
+
+def shard_suites(suites: list[Path], shard: tuple[int, int] | None) -> list[Path]:
+    """Return one deterministic round-robin partition of sorted suites."""
+    if shard is None:
+        return suites
+    index, total = shard
+    return suites[index - 1::total]
 
 
 def resolve_compiler(root: Path, compiler: str | None) -> Path | None:
@@ -371,7 +390,10 @@ def render_text(summary: dict, results: list[dict]) -> str:
 
 def command_list(args: argparse.Namespace) -> int:
     try:
-        suites = discover(args.root, args.suites, filter_glob=args.filter)
+        suites = shard_suites(
+            discover(args.root, args.suites, filter_glob=args.filter),
+            args.shard,
+        )
         if args.json:
             print(json.dumps({
                 "schema_version": 1,
@@ -394,15 +416,28 @@ def command_run(args: argparse.Namespace) -> int:
         return 2
     started = time.monotonic()
     try:
-        suites = discover(args.root, args.suites, filter_glob=args.filter)
-        if not suites:
+        discovered = discover(args.root, args.suites, filter_glob=args.filter)
+        if not discovered:
             print("discover_kova_tests: no pure-Kova test suites matched", file=sys.stderr)
             return 2
+        suites = shard_suites(discovered, args.shard)
         budget = None
         if args.check:
             results = [check_suite(args.root, suite) for suite in suites]
+        elif not suites:
+            results = []
         else:
-            budget = select_job_budget(args.root, compiler, args.parallel, len(suites))
+            force_parallel = (
+                args.force_parallel
+                or os.environ.get("KOVA_TEST_FORCE_PARALLEL") == "1"
+            )
+            budget = select_job_budget(
+                args.root,
+                compiler,
+                args.parallel,
+                len(suites),
+                force_parallel=force_parallel,
+            )
             results = run_all(
                 args.root, suites, compiler,
                 parallel=budget.workers,
@@ -445,6 +480,19 @@ def positive_float(value: str) -> float:
     return number
 
 
+def shard_spec(value: str) -> tuple[int, int]:
+    try:
+        index_text, total_text = value.split("/")
+        index, total = int(index_text), int(total_text)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(
+            "must be <index>/<total> with positive integers"
+        ) from error
+    if index < 1 or index > total:
+        raise argparse.ArgumentTypeError("must satisfy 1 <= index <= total")
+    return index, total
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -465,6 +513,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--timeout", type=positive_float, help="per-suite timeout in seconds")
     parser.add_argument("--check", action="store_true",
                         help="validate suites without invoking a compiler")
+    parser.add_argument(
+        "--shard", type=shard_spec, metavar="INDEX/TOTAL",
+        help="run only shard INDEX (1-based) of TOTAL deterministic partitions",
+    )
+    parser.add_argument(
+        "--force-parallel", action="store_true",
+        help="override kova test_jobs when --parallel is given "
+             "(also enabled by KOVA_TEST_FORCE_PARALLEL=1)",
+    )
     return parser
 
 

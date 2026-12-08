@@ -139,6 +139,61 @@ class DiscoveryTests(Fixture):
         self.assertEqual(document["schema_version"], 1)
         self.assertEqual(document["files"][0], "tests/conformance/alpha.keel")
 
+    def test_shards_are_disjoint_and_cover_the_sorted_list(self):
+        all_suites = discover.discover(self.root, self.suites)
+        expected = [suite.relative_to(self.root).as_posix() for suite in all_suites]
+        for total in range(1, 7):
+            with self.subTest(total=total):
+                shards = []
+                for index in range(1, total + 1):
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(discover.main([
+                            "--root", str(self.root),
+                            "--suite", "tests/conformance",
+                            "--suite", "tests/std_utils",
+                            "--suite", "tests/dev_cache",
+                            "--list", "--shard", f"{index}/{total}",
+                        ]), 0)
+                    shards.append(output.getvalue().splitlines())
+                self.assertEqual(
+                    sorted(path for shard in shards for path in shard),
+                    expected,
+                )
+                overlaps = {
+                    path for index, shard in enumerate(shards)
+                    for path in shard
+                    if any(path in other for other in shards[index + 1:])
+                }
+                self.assertFalse(overlaps)
+                if total > len(expected):
+                    self.assertTrue(any(not shard for shard in shards))
+
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(discover.main([
+                "--root", str(self.root),
+                "--suite", "tests/conformance",
+                "--list", "--shard", "2/2", "--json",
+            ]), 0)
+        document = json.loads(output.getvalue())
+        self.assertEqual(
+            document["files"],
+            ["tests/conformance/nested/deep.keel"],
+        )
+
+    def test_shard_rejects_malformed_or_out_of_range_specs(self):
+        for spec in ("0/2", "3/2", "1/0", "-1/2", "1/2/3", "x/2", "1/x"):
+            with self.subTest(spec=spec):
+                result = subprocess.run(
+                    [
+                        sys.executable, "-B", str(SCRIPT),
+                        "--root", str(self.root), "--list", "--shard", spec,
+                    ],
+                    text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("argument --shard", result.stderr)
+                self.assertIn("must", result.stderr)
+
     def test_compiler_resolution_prefers_build_then_path(self):
         build = self.fake_compiler()
         self.assertEqual(discover.resolve_compiler(self.root, None), build)
@@ -178,6 +233,55 @@ class RunnerTests(Fixture):
         with patch.dict(os.environ, KOVA_MAX_JOBS="20"):
             budget = discover.select_job_budget(self.root, self.fake_compiler(), 8, 8)
         self.assertEqual(budget, discover.JobBudget(1, 1, "conservative-fallback"))
+
+    def test_force_parallel_overrides_governor_and_honors_max_jobs(self):
+        compiler = self.fake_compiler(jobs=1)
+        with patch.dict(os.environ, KOVA_MAX_JOBS=""):
+            budget = discover.select_job_budget(
+                self.root, compiler, 4, 8, force_parallel=True,
+            )
+        self.assertEqual(budget, discover.JobBudget(4, 4, "forced-parallel"))
+        with patch.dict(os.environ, KOVA_MAX_JOBS="2"):
+            budget = discover.select_job_budget(
+                self.root, compiler, 4, 8, force_parallel=True,
+            )
+        self.assertEqual(budget, discover.JobBudget(2, 2, "forced-parallel"))
+
+    def test_force_parallel_environment_and_flag_are_recorded(self):
+        compiler = self.fake_compiler(jobs=1)
+        for argument, environment in (
+            (None, "1"),
+            ("--force-parallel", "1"),
+        ):
+            with self.subTest(argument=argument):
+                argv = [
+                    "--root", str(self.root), "--suite", "tests/conformance",
+                    "--compiler", str(compiler), "--parallel", "4", "--json",
+                ]
+                if argument:
+                    argv.append(argument)
+                with patch.dict(
+                    os.environ,
+                    {"KOVA_TEST_FORCE_PARALLEL": environment, "KOVA_MAX_JOBS": "2"},
+                ), redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(discover.main(argv), 0)
+                budget = json.loads(output.getvalue())["summary"]["job_budget"]
+                self.assertEqual(budget, {
+                    "workers": 2,
+                    "shared_slots": 2,
+                    "source": "forced-parallel",
+                })
+
+    def test_empty_shard_runs_cleanly(self):
+        compiler = self.fake_compiler(jobs=1)
+        with redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(discover.main([
+                "--root", str(self.root), "--suite", "tests/conformance",
+                "--compiler", str(compiler), "--shard", "6/6", "--json",
+            ]), 0)
+        document = json.loads(output.getvalue())
+        self.assertEqual(document["summary"]["suites"], 0)
+        self.assertEqual(document["results"], [])
 
     @unittest.skipIf(os.name == "nt", "fixture requires executable shebangs")
     def test_independent_runners_share_slots_even_with_different_temp_roots(self):
