@@ -279,7 +279,6 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
             'file(REAL_PATH "${path}" resolved_path)',
             'cmake_path(IS_PREFIX sdk_prefix "${resolved_path}" NORMALIZE in_sdk)',
             'message(FATAL_ERROR "${source} points outside the Windows SDK',
-            f'NOT IS_DIRECTORY "{prefix}/lib") message(FATAL_ERROR',
         ):
             with self.subTest(snippet=snippet):
                 self.assertIn(snippet, discovery)
@@ -292,6 +291,73 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
                     discovery,
                     rf"find_(?:library|path)\({result} [^)]*NO_DEFAULT_PATH [^)]*REQUIRED\)",
                 )
+
+    @unittest.skipUnless(shutil.which("cmake"), "cmake is unavailable")
+    def test_windows_static_sdk_prefix_fails_closed(self):
+        cmake = self.cmake()
+        start = cmake.index("    # The pinned Windows SDK relocates vcpkg")
+        end = cmake.index("    if(_keel_vcpkg_static_prefix AND IS_DIRECTORY", start)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "sdk with spaces"
+            bundled = sdk / "vcpkg-installed"
+            explicit = sdk / "custom-vcpkg"
+            external = root / "sdk with spaces-host"
+            missing = root / "incomplete-sdk"
+            triplet = "x64-windows-static"
+            for installed in (bundled, explicit, external):
+                (installed / triplet / "lib").mkdir(parents=True)
+            (missing / "vcpkg-installed" / triplet).mkdir(parents=True)
+
+            script = root / "check-prefix.cmake"
+            script.write_text(
+                "cmake_minimum_required(VERSION 3.20)\n" + cmake[start:end]
+                + 'if(_keel_vcpkg_static_prefix)\n'
+                + '    file(REAL_PATH "${_keel_vcpkg_static_prefix}" selected_prefix)\n'
+                + '    message(STATUS "selected=${selected_prefix}")\n'
+                + 'endif()\n',
+                encoding="utf-8",
+            )
+            outside_error = "VCPKG_INSTALLED_DIR points outside the Windows SDK"
+            missing_lib_error = "Windows static toolchain SDK is missing"
+            missing_root_error = "Windows static toolchain requires VCPKG_INSTALLED_DIR or LLVM_ROOT"
+            cases = [
+                ("bundled", sdk, "", bundled),
+                ("normalized explicit", sdk, bundled / ".." / explicit.name, explicit),
+                ("explicit only", "", explicit, explicit),
+                ("external sibling", sdk, external, outside_error),
+                ("missing bundled lib", missing, "", missing_lib_error),
+                ("missing explicit lib", sdk, explicit / triplet, missing_lib_error),
+                ("missing root", "", "", missing_root_error),
+            ]
+            if os.name != "nt":
+                linked = sdk / "linked-vcpkg"
+                linked.symlink_to(external, target_is_directory=True)
+                cases.append(("external symlink", sdk, linked, outside_error))
+                linked_sdk = root / "linked-sdk"
+                linked_sdk.mkdir()
+                (linked_sdk / "vcpkg-installed").symlink_to(external, target_is_directory=True)
+                cases.append((
+                    "external fallback", linked_sdk, "", "vcpkg prefix points outside the Windows SDK",
+                ))
+
+            for name, llvm_root, installed, expected in cases:
+                with self.subTest(name=name):
+                    result = subprocess.run(
+                        [
+                            "cmake", "-DKOVA_STATIC_TOOLCHAIN=ON",
+                            f"-DVCPKG_INSTALLED_DIR={installed}", "-P", str(script),
+                        ],
+                        env={**os.environ, "LLVM_ROOT": str(llvm_root)},
+                        capture_output=True, text=True, check=False,
+                    )
+                    if isinstance(expected, Path):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        selected = result.stdout.strip().removeprefix("-- selected=")
+                        self.assertEqual(Path(selected), (expected / triplet).resolve())
+                    else:
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn(expected, " ".join(result.stderr.split()))
 
     def test_lockfile_and_fetcher_are_wired_across_workflows(self):
         lock = json.loads(TOOLCHAIN_SDK_LOCK.read_text(encoding="utf-8"))
