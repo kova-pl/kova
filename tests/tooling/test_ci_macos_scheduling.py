@@ -280,6 +280,9 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         self.assertLess(names.index("Install prebuilt Kova"), names.index(smoke["name"]))
         self.assertLess(names.index("Locate the prebuilt SDK"), names.index(smoke["name"]))
         self.assertLess(names.index(smoke["name"]), names.index("Install macOS build dependencies"))
+        tools = steps[names.index("Install macOS build dependencies")]
+        self.assertIn("xcrun --sdk macosx --show-sdk-path", tools["run"])
+        self.assertIn("SDKROOT=", tools["run"])
         self.assertLess(names.index(smoke["name"]), names.index("Configure and build"))
         self.assertEqual(names.count("Run prebuilt compiler smoke suites"), 1)
 
