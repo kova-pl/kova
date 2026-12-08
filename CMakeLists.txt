@@ -92,16 +92,20 @@ if(KOVA_STATIC_TOOLCHAIN)
             if(NOT EXISTS "${KOVA_MUSL_SYSROOT}/lib/libc.a" OR NOT EXISTS "${KOVA_MUSL_SYSROOT}/lib/crt1.o")
                 message(FATAL_ERROR "KOVA_MUSL_SYSROOT=${KOVA_MUSL_SYSROOT} is missing lib/libc.a or lib/crt1.o")
             endif()
-            add_compile_options("--target=${_keel_musl_triple}" "--sysroot=${KOVA_MUSL_SYSROOT}")
-            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>
+            set(_keel_musl_compile_options
+                "--target=${_keel_musl_triple}" "--sysroot=${KOVA_MUSL_SYSROOT}"
+                $<$<COMPILE_LANGUAGE:CXX>:-nostdinc++>
                 $<$<COMPILE_LANGUAGE:CXX>:-isystem>
                 $<$<COMPILE_LANGUAGE:CXX>:${KOVA_MUSL_SYSROOT}/include/c++/v1>
                 $<$<COMPILE_LANGUAGE:CXX>:-D_LIBCPP_HAS_MUSL_LIBC=1>)
-            add_link_options("--target=${_keel_musl_triple}" "--sysroot=${KOVA_MUSL_SYSROOT}")
         else()
             message(FATAL_ERROR "KOVA_STATIC_TOOLCHAIN requires KOVA_MUSL_SYSROOT on Linux")
         endif()
-        add_link_options(-fuse-ld=lld --rtlib=compiler-rt --unwindlib=none -static -Wl,-z,stack-size=8388608)
+        set(_keel_musl_link_options
+            "--target=${_keel_musl_triple}" "--sysroot=${KOVA_MUSL_SYSROOT}"
+            -fuse-ld=lld --rtlib=compiler-rt --unwindlib=none -static -Wl,-z,stack-size=8388608)
+        add_compile_options(${_keel_musl_compile_options})
+        add_link_options(${_keel_musl_link_options})
     endif()
 endif()
 
@@ -620,8 +624,7 @@ if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     # The static-musl crypto unit must bind OpenSSL symbols at link time;
     # dlopen is unavailable in these generated executables. Keep the OS and
     # CSPRNG unit independent so non-crypto targets never extract OpenSSL.
-    set_property(SOURCE runtime/native/rt_crypto_openssl.c APPEND PROPERTY
-        COMPILE_DEFINITIONS KEEL_CRYPTO_STATIC_OPENSSL)
+    target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)
 endif()
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
@@ -2295,7 +2298,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
     target_compile_options(keel_rt_native_sanitizers PUBLIC
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
     target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
-    target_link_libraries(keel_rt_native_sanitizers PUBLIC ${_keel_rt_system_libraries})
+    target_link_libraries(keel_rt_native_sanitizers PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
     # Reuse the migrated C probe with the instrumented runtime archive.
     set(_keel_runtime_probe_script "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_runtime.py")
     set(_keel_runtime_probe_source "${CMAKE_CURRENT_BINARY_DIR}/runtime_native_sanitizers.c")
@@ -2316,6 +2319,18 @@ Path(sys.argv[2]).write_text(
         DEPENDS "${_keel_runtime_probe_generator}" "${_keel_runtime_probe_script}"
         VERBATIM)
     add_executable(keelc_runtime_native_sanitizers "${_keel_runtime_probe_source}")
+    if(_keel_musl_triple)
+        # Clang's Linux sanitizer runtimes require a dynamically linked glibc executable.
+        # The Kova core archive and freestanding leaf objects use the native calling convention.
+        foreach(target IN ITEMS keel_rt_native_sanitizers keelc_runtime_native_sanitizers)
+            get_target_property(compile_options ${target} COMPILE_OPTIONS)
+            get_target_property(link_options ${target} LINK_OPTIONS)
+            list(REMOVE_ITEM compile_options ${_keel_musl_compile_options})
+            list(REMOVE_ITEM link_options ${_keel_musl_link_options})
+            set_target_properties(${target} PROPERTIES
+                COMPILE_OPTIONS "${compile_options}" LINK_OPTIONS "${link_options}")
+        endforeach()
+    endif()
     target_link_libraries(keelc_runtime_native_sanitizers PRIVATE
         keel_rt_native_sanitizers kova_rt_core keel_rt_native_sanitizers)
     add_test(NAME keelc_runtime_native_sanitizers COMMAND keelc_runtime_native_sanitizers)
