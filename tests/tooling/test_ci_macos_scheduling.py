@@ -29,21 +29,6 @@ def load_workflow(name: str):
     return text, yaml.safe_load(text)
 
 
-def shell_continued_command(run: str, command: str) -> str:
-    lines = run.splitlines()
-    for index, line in enumerate(lines):
-        if not line.strip().startswith(command):
-            continue
-        block = [line]
-        while block[-1].rstrip().endswith("\\"):
-            index += 1
-            if index == len(lines):
-                raise AssertionError(f"unterminated shell command: {command}")
-            block.append(lines[index])
-        return "\n".join(block)
-    raise AssertionError(f"shell command not found: {command}")
-
-
 def run_record(identifier: int, status: str) -> dict[str, object]:
     return {
         "id": identifier,
@@ -606,22 +591,6 @@ class NightlyWorkflowSchedulingTests(unittest.TestCase):
             configure["env"]["PREBUILT_KOVA"],
             "${{ steps.prebuilt.outputs.kova }}",
         )
-        conditional_arg = (
-            'if [[ -n "$PREBUILT_KOVA" ]]; then\n'
-            '  cache_args+=("-DKOVA_PREBUILT_COMPILER=$PREBUILT_KOVA")\n'
-            'fi'
-        )
-        self.assertIn(conditional_arg, configure["run"])
-        self.assertLess(
-            configure["run"].index(conditional_arg),
-            configure["run"].index("cmake --preset macos-arm64-release"),
-        )
-        self.assertEqual(configure["run"].count("-DKOVA_PREBUILT_COMPILER="), 1)
-        configure_command = shell_continued_command(
-            configure["run"], "cmake --preset macos-arm64-release "
-        )
-        self.assertIn('"${cache_args[@]}"', configure_command)
-
         verification_steps = [
             step for step in steps
             if step.get("name") == "Verify public compiler bootstrap fixed point"

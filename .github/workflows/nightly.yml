@@ -151,13 +151,26 @@ jobs:
             fi
           fi
 
+      - &read-stage0
+        name: Read the pinned Kova version
+        id: stage0
+        shell: bash
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+
+          lock = json.loads(Path("bootstrap.lock").read_text(encoding="utf-8"))
+          print("version=" + lock["stage0_version"].removeprefix("v"))
+          PY
+
       - &setup-kova
         name: Install prebuilt Kova
         id: setup-kova
         uses: kova-pl/setup-kova@main
         continue-on-error: true
         with:
-          version: '0.4.3'
+          version: ${{ steps.stage0.outputs.version }}
           token: ${{ github.token }}
 
       - &prepare-native-kova
@@ -323,7 +336,15 @@ jobs:
           KEEL_FRONTEND_CACHE: '0'
           KEEL_CGU_CACHE: '0'
         run: |
-          cache_args=()
+          set -euo pipefail
+          cache_args=(
+            -DKEEL_PREBUILT_STAGE1_COMPILER=
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            -DKOVA_STATIC_TOOLCHAIN=ON
+            "-DKOVA_MUSL_SYSROOT=$KOVA_MUSL_SYSROOT"
+            "-DLLVM_DIR=$LLVM_ROOT/lib/cmake/llvm"
+            "-DLLD_DIR=$LLVM_ROOT/lib/cmake/lld"
+          )
           if [[ -n "$BRIDGE_LIB" ]]; then
             cache_args+=("-DKEEL_PREBUILT_LLVM_BRIDGE=$BRIDGE_LIB"
               "-DCMAKE_PROJECT_keelc_INCLUDE=$GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake")
@@ -331,14 +352,18 @@ jobs:
           if [[ -n "$RUNTIME_DIR" ]]; then
             cache_args+=("-DKEEL_PREBUILT_RUNTIME_DIR=$RUNTIME_DIR")
           fi
-          cmake --preset linux-x64-release -B "$BUILD_DIR" "${cache_args[@]}" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DKEEL_PREBUILT_STAGE1_COMPILER= \
-            -DKOVA_STATIC_TOOLCHAIN=ON \
-            -DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT" \
-            -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
-            -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
-          cmake --build "$BUILD_DIR"
+          build_nightly() {
+            cmake --preset linux-x64-release -B "$BUILD_DIR" "${cache_args[@]}" "$@" &&
+              cmake --build "$BUILD_DIR"
+          }
+          if [[ -n "$PREBUILT_KOVA" ]]; then
+            if build_nightly "-DKOVA_PREBUILT_COMPILER=$PREBUILT_KOVA" -DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON; then
+              exit 0
+            fi
+            echo "::warning::Prebuilt Kova bootstrap ($PREBUILT_KOVA) failed; cleaning build dir and falling back to KEEL_BOOTSTRAP_FROM_SEED=ON"
+            rm -rf "$BUILD_DIR"
+          fi
+          build_nightly -DKEEL_BOOTSTRAP_FROM_SEED=ON -DKOVA_PREBUILT_COMPILER=
 
       - &ccache-stats
         name: Report ccache statistics
@@ -543,6 +568,8 @@ jobs:
           ref: ${{ needs.plan.outputs.source-commit }}
           persist-credentials: false
 
+      - *read-stage0
+
       - *setup-kova
 
       - *prepare-native-kova
@@ -591,7 +618,15 @@ jobs:
       - name: Configure and build
         env: *nightly-build-env
         run: |
-          cache_args=()
+          set -euo pipefail
+          cache_args=(
+            -DKEEL_PREBUILT_STAGE1_COMPILER=
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+            -DKOVA_STATIC_TOOLCHAIN=ON
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
+            "-DLLVM_DIR=$LLVM_ROOT/lib/cmake/llvm"
+            "-DLLD_DIR=$LLVM_ROOT/lib/cmake/lld"
+          )
           if [[ -n "$BRIDGE_LIB" ]]; then
             cache_args+=("-DKEEL_PREBUILT_LLVM_BRIDGE=$BRIDGE_LIB"
               "-DCMAKE_PROJECT_keelc_INCLUDE=$GITHUB_WORKSPACE/cmake/ci_enable_cxx.cmake")
@@ -599,17 +634,18 @@ jobs:
           if [[ -n "$RUNTIME_DIR" ]]; then
             cache_args+=("-DKEEL_PREBUILT_RUNTIME_DIR=$RUNTIME_DIR")
           fi
+          build_nightly() {
+            cmake --preset macos-arm64-release -B "$BUILD_DIR" "${cache_args[@]}" "$@" &&
+              cmake --build "$BUILD_DIR"
+          }
           if [[ -n "$PREBUILT_KOVA" ]]; then
-            cache_args+=("-DKOVA_PREBUILT_COMPILER=$PREBUILT_KOVA")
+            if build_nightly "-DKOVA_PREBUILT_COMPILER=$PREBUILT_KOVA"; then
+              exit 0
+            fi
+            echo "::warning::Prebuilt Kova bootstrap ($PREBUILT_KOVA) failed; cleaning build dir and falling back to KEEL_BOOTSTRAP_FROM_SEED=ON"
+            rm -rf "$BUILD_DIR"
           fi
-          cmake --preset macos-arm64-release -B "$BUILD_DIR" "${cache_args[@]}" \
-            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DKEEL_PREBUILT_STAGE1_COMPILER= \
-            -DKOVA_STATIC_TOOLCHAIN=ON \
-            -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
-            -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
-            -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
-          cmake --build "$BUILD_DIR"
+          build_nightly -DKEEL_BOOTSTRAP_FROM_SEED=ON -DKOVA_PREBUILT_COMPILER=
 
       - *ccache-stats
       - *stage-bridge
@@ -678,6 +714,8 @@ jobs:
         with:
           arch: x64
 
+      - *read-stage0
+
       - *setup-kova
 
       - *prepare-native-kova
@@ -733,20 +771,33 @@ jobs:
           if ($env:RUNTIME_DIR) {
             $cacheArgs += "-DKEEL_PREBUILT_RUNTIME_DIR=$env:RUNTIME_DIR"
           }
-          cmake --preset windows-x64-release -B $env:BUILD_DIR @cacheArgs `
-            -DKEEL_PREBUILT_STAGE1_COMPILER= `
-            -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
-            -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
-            "-DKOVA_PREBUILT_COMPILER=$env:PREBUILT_KOVA" `
-            -DKOVA_STATIC_TOOLCHAIN=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
-            "-DCMAKE_TOOLCHAIN_FILE=$env:KEEL_VCPKG_TOOLCHAIN" `
-            "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" `
-            -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_MANIFEST_MODE=OFF `
-            -DCMAKE_FIND_PACKAGE_PREFER_CONFIG=ON `
-            "-DLLVM_DIR=$env:LLVM_ROOT/lib/cmake/llvm" `
-            "-DLLD_DIR=$env:LLVM_ROOT/lib/cmake/lld" `
-            -DKEEL_LLD_DRIVER_STATIC=OFF
-          cmake --build $env:BUILD_DIR
+          function Invoke-NightlyBuild([string[]] $BootstrapArgs) {
+            cmake --preset windows-x64-release -B $env:BUILD_DIR @cacheArgs @BootstrapArgs `
+              -DKEEL_PREBUILT_STAGE1_COMPILER= `
+              -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
+              -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
+              -DKOVA_STATIC_TOOLCHAIN=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+              "-DCMAKE_TOOLCHAIN_FILE=$env:KEEL_VCPKG_TOOLCHAIN" `
+              "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" `
+              -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_MANIFEST_MODE=OFF `
+              -DCMAKE_FIND_PACKAGE_PREFER_CONFIG=ON `
+              "-DLLVM_DIR=$env:LLVM_ROOT/lib/cmake/llvm" `
+              "-DLLD_DIR=$env:LLVM_ROOT/lib/cmake/lld" `
+              -DKEEL_LLD_DRIVER_STATIC=OFF
+            cmake --build $env:BUILD_DIR
+          }
+          if ($env:PREBUILT_KOVA) {
+            try {
+              Invoke-NightlyBuild -BootstrapArgs @("-DKOVA_PREBUILT_COMPILER=$env:PREBUILT_KOVA")
+              return
+            } catch [System.Management.Automation.NativeCommandExitException] {
+              Write-Host "::warning::Prebuilt Kova bootstrap ($env:PREBUILT_KOVA) failed; cleaning build dir and falling back to KEEL_BOOTSTRAP_FROM_SEED=ON"
+              if (Test-Path -LiteralPath $env:BUILD_DIR) {
+                Remove-Item -Recurse -Force -LiteralPath $env:BUILD_DIR
+              }
+            }
+          }
+          Invoke-NightlyBuild -BootstrapArgs @('-DKEEL_BOOTSTRAP_FROM_SEED=ON', '-DKOVA_PREBUILT_COMPILER=')
 
       - name: Report sccache statistics
         run: sccache --show-stats
