@@ -212,10 +212,10 @@ def download_record(record: dict, destination: Path) -> None:
             return
         destination.unlink(missing_ok=True)
     try:
-        with urllib.request.urlopen(record["url"], timeout=30) as response:
-            with destination.open("wb") as stream:
+        with destination.open("wb") as stream:
+            with urllib.request.urlopen(record["url"], timeout=30) as response:
                 shutil.copyfileobj(response, stream)
-    except (OSError, urllib.error.URLError) as error:
+    except (OSError, ValueError, urllib.error.URLError) as error:
         destination.unlink(missing_ok=True)
         raise SdkError(f"cannot download {record['url']}: {error}") from error
 
@@ -233,6 +233,9 @@ def find_zstd() -> str | None:
 
 def extract_archive(archive: Path, destination: Path, zstd: str) -> None:
     destination.mkdir(parents=True, exist_ok=True)
+    tar = shutil.which("tar")
+    if not tar:
+        raise SdkError("tar is required to extract the SDK")
     descriptor, decompressed_name = tempfile.mkstemp(
         prefix="kova-sdk-", suffix=".tar", dir=destination.parent
     )
@@ -253,7 +256,7 @@ def extract_archive(archive: Path, destination: Path, zstd: str) -> None:
                 f"zstd failed for {archive.name}: {completed.stderr.strip()}"
             )
         completed = subprocess.run(
-            ["tar", "-xf", str(decompressed), "-C", str(destination)],
+            [tar, "-x", "-f", str(decompressed), "-C", str(destination)],
             stderr=subprocess.PIPE,
             text=True,
             errors="replace",
@@ -340,7 +343,7 @@ def emit_github_env(dest: Path, target: str, env_path: Path | None, path_file: P
         with env_path.open("a", encoding="utf-8") as stream:
             for key, value in values:
                 stream.write(f"{key}={str(value).replace(os.sep, '/').replace('\\\\', '/')}\n")
-    if path_file and target == "windows-x86_64" and (dest / "bin").is_dir():
+    if path_file and target == "windows-x86_64":
         with path_file.open("a", encoding="utf-8") as stream:
             value = str((dest / "bin").resolve()).replace(os.sep, "/").replace("\\", "/")
             stream.write(f"{value}\n")

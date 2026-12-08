@@ -120,6 +120,30 @@ class ExtractionTests(unittest.TestCase):
             record["sha256"],
         )
 
+    def test_archive_without_a_packaged_root_extracts_to_destination(self):
+        archive, record = build_sdk_archive(self.root, "macos-arm64", nested=False)
+        destination = self.root / "rootless-cache"
+        lock = dict(self.lock)
+        lock["targets"] = dict(self.lock["targets"])
+        lock["targets"]["macos-arm64"] = record
+        fetcher.extract_and_verify(
+            archive, destination, "macos-arm64", lock, record, shutil.which("zstd")
+        )
+        self.assertTrue((destination / "sdk-metadata.json").is_file())
+
+    def test_extraction_replaces_stale_destination(self):
+        archive, record = build_sdk_archive(self.root, "linux-x86_64")
+        destination = self.root / "stale-cache"
+        destination.mkdir()
+        (destination / "stale.txt").write_text("old", encoding="utf-8")
+        lock = dict(self.lock)
+        lock["targets"] = dict(self.lock["targets"])
+        lock["targets"]["linux-x86_64"] = record
+        fetcher.extract_and_verify(
+            archive, destination, "linux-x86_64", lock, record, shutil.which("zstd")
+        )
+        self.assertFalse((destination / "stale.txt").exists())
+
     def test_verify_only_accepts_verified_cache_and_rejects_corruption(self):
         archive, record = build_sdk_archive(self.root, "windows-x86_64")
         destination = self.root / "cache"
@@ -184,6 +208,16 @@ class EnvironmentTests(unittest.TestCase):
         self.assertNotIn("\\", env)
         self.assertNotIn("\\", path)
         self.assertIn(f"{self.dest}/vcpkg-installed", env)
+        self.assertTrue(path.strip().endswith("/sdk/bin"))
+
+    def test_windows_environment_falls_back_without_vcpkg_toolchain(self):
+        env = self.root / "windows.env"
+        path = self.root / "windows.path"
+        with patch.dict(os.environ, {"VCPKG_INSTALLATION_ROOT": ""}):
+            fetcher.emit_github_env(self.dest, "windows-x86_64", env, path)
+        text = env.read_text(encoding="utf-8")
+        self.assertIn("VCPKG_INSTALLED_DIR=", text)
+        self.assertNotIn("KEEL_VCPKG_TOOLCHAIN=", text)
 
 
 class CacheHitTests(unittest.TestCase):
