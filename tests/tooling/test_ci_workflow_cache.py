@@ -228,7 +228,7 @@ class WorkflowCacheTests(unittest.TestCase):
                                   "--github-env", fetch["run"])
                     self.assertNotIn("if", fetch)
                     self.assertLess(steps.index(restore), steps.index(fetch))
-                    if (platform, suffix) != ("windows-x64", "tests"):
+                    if suffix in ("build", "cold-seed"):
                         save = next(step for step in steps
                                     if step.get("uses") == "actions/cache/save@v5"
                                     and step["with"]["path"] == cache_path)
@@ -345,9 +345,6 @@ class WorkflowCacheTests(unittest.TestCase):
                         "fail-fast": False,
                         "matrix": {"shard": [1, 2]},
                     })
-                    self.assertEqual(extras["env"]["CAS_SHARD_PREFIX"],
-                                     "kova-cas-tests-v1-linux-x64-extras-"
-                                     "${{ matrix.shard }}-")
                     discovery = next(step for step in extras["steps"] if
                                      step.get("name") == "Run discovered pure-Kova test suites")
                     self.assertEqual(
@@ -520,17 +517,12 @@ class WorkflowCacheTests(unittest.TestCase):
             with self.subTest(expression=expression):
                 self.assertNotIn("$SOURCE_COMMIT", expression)
 
-    def test_platform_shards_consume_one_build_and_save_separate_cas_snapshots(self):
+    def test_platform_shards_consume_one_build_and_only_restore_caches(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
         expected = {
             "linux-x64": 6,
             "windows-x64": 3,
         }
-        prefixes = {
-            "linux-x64": "kova-cas-tests-v2-linux-x64-${{ matrix.shard }}-",
-            "windows-x64": "kova-cas-tests-v1-windows-x64-${{ matrix.shard }}-",
-        }
-        extras_prefix = "kova-cas-tests-v1-linux-x64-extras-${{ matrix.shard }}-"
         for platform, count in expected.items():
             with self.subTest(platform=platform):
                 build_id = f"{platform}-build"
@@ -539,14 +531,12 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(shards["strategy"], {
                     "fail-fast": False, "matrix": {"shard": list(range(1, count + 1))},
                 })
-                self.assertEqual(shards["env"]["CAS_SHARD_PREFIX"], prefixes[platform])
                 consumers = [shards]
                 if platform == "linux-x64":
                     extras = jobs[f"{platform}-extras"]
                     self.assertEqual(extras["strategy"], {
                         "fail-fast": False, "matrix": {"shard": [1, 2]},
                     })
-                    self.assertEqual(extras["env"]["CAS_SHARD_PREFIX"], extras_prefix)
                     consumers.append(extras)
                 upload = next(step for step in build["steps"] if "upload-artifact" in step.get("uses", ""))
                 self.assertEqual(upload["with"]["name"], "${{ github.job }}-ctest")
@@ -555,7 +545,6 @@ class WorkflowCacheTests(unittest.TestCase):
                     self.assertEqual(job["runs-on"], build["runs-on"])
                     self.assertEqual(job["env"]["BUILD_JOB"], build_id)
                     self.assertEqual(job["env"]["BUILD_DIR"], build["env"]["BUILD_DIR"])
-                    self.assertEqual(job["env"]["CAS_MAX_MB"], "192")
                     if platform == "linux-x64":
                         for variable in ("HOST_CLANG_VERSION", "HOST_CLANG_SHA256"):
                             self.assertEqual(job["env"][variable], build["env"][variable])
@@ -565,16 +554,21 @@ class WorkflowCacheTests(unittest.TestCase):
                     steps = job["steps"]
                     download = next(step for step in steps if "download-artifact" in step.get("uses", ""))
                     self.assertEqual(download["with"]["name"], "${{ env.BUILD_JOB }}-ctest")
-                    restore = next(step for step in steps if step.get("id") == "cache-cas")
+                    configure = next(step for step in steps
+                                     if step.get("name") == "Configure the compiler cache")
+                    self.assertEqual(configure["env"]["KEEL_GLOBAL_CACHE_DIR"], CAS_DIR)
+                    self.assertIn('mkdir -p "$KEEL_GLOBAL_CACHE_DIR"', configure["run"])
+                    restore = next(step for step in steps
+                                   if step.get("name") == "Restore the build's compiler CAS")
                     self.assertEqual(restore["uses"], "actions/cache/restore@v5")
-                    self.assertEqual(restore["with"]["path"], CAS_DIR)
-                    self.assertIn("env.CAS_SHARD_PREFIX", restore["with"]["restore-keys"])
-                    self.assertIn("needs[env.BUILD_JOB].outputs.cas-prefix",
-                                  restore["with"]["restore-keys"])
-                    self.assertEqual(restore["with"]["key"],
-                                     "${{ env.CAS_SHARD_PREFIX }}${{ github.sha }}")
-                    prune = next(step for step in steps if step.get("id") == "prune-cas")
-                    self.assert_cache_save(steps, CAS_DIR, restore["with"]["key"], prune)
+                    self.assertEqual(restore["with"], {
+                        "path": CAS_DIR,
+                        "key": "${{ needs[env.BUILD_JOB].outputs.cas-key }}",
+                        "restore-keys": "${{ needs[env.BUILD_JOB].outputs.cas-prefix }}",
+                    })
+                    self.assertFalse(any(step.get("uses", "").startswith("actions/cache/save@")
+                                         for step in steps))
+                    self.assertFalse(any(step.get("id") == "prune-cas" for step in steps))
 
         macos = jobs["macos-arm64-build"]
         self.assertEqual(macos["runs-on"], "macos-15")
