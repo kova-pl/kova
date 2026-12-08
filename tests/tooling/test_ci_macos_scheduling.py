@@ -227,6 +227,27 @@ class MacosAdmissionTests(unittest.TestCase):
         self.assertTrue(any("bounded wait expired after 10s" in line for line in logs))
 
 
+class CguCodegenCtestSchedulingTests(unittest.TestCase):
+    def test_cgu_codegen_is_run_serial_outside_linux_shard_costs(self):
+        cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        shard_cost = (
+            "    set_tests_properties(keelc_cgu_codegen_tests "
+            "PROPERTIES COST 25 PROCESSORS 4)\n"
+        )
+        run_serial = (
+            "if(TEST keelc_cgu_codegen_tests)\n"
+            "    # test_parallel_cache_and_execution asserts an incremental codegen\n"
+            "    # wall-clock budget and needs exclusive runner CPUs under ctest --parallel.\n"
+            "    set_tests_properties(keelc_cgu_codegen_tests "
+            "PROPERTIES RUN_SERIAL TRUE)\n"
+            "endif()\n"
+        )
+        self.assertEqual(cmake.count(shard_cost), 1)
+        self.assertEqual(cmake.count(run_serial), 1)
+        shard_close = cmake.index("endif()\n", cmake.index(shard_cost))
+        self.assertLess(shard_close, cmake.index(run_serial))
+
+
 @unittest.skipIf(yaml is None, "PyYAML is required to validate workflow jobs")
 class CiWorkflowSchedulingTests(unittest.TestCase):
     @classmethod
