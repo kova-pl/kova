@@ -458,7 +458,7 @@ add_library(keel_rt_compact_objects OBJECT
     src/runtime/keel_rt.c src/runtime/rt_debug.c src/runtime/rt_host_os.c)
 if(MSVC)
     set_source_files_properties(src/runtime/rt_host_os.c PROPERTIES COMPILE_OPTIONS "/W3")
-elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
+else()
     set_source_files_properties(src/runtime/rt_host_os.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
 endif()
 target_compile_definitions(keel_rt_compact_objects PRIVATE KEEL_RT_COMPACT=1)
