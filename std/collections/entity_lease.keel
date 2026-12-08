@@ -1,9 +1,5 @@
-//! Experimental R4 (P-KOV-127 / KOV-1140..1144):
+//! Formal Contract C4 (P-KOV-127 / KOV-1140..1144):
 //! Scoped Entity Identity & Short-Lived Access Lease Manager (`EntityStore[T]`)
-//! extending `std.collections.SlotMap[T]` to solve:
-//! 1. Cross-store handle confusion (`store_id: u32` bound into `EntityId`),
-//! 2. Full-struct value copy & lost-update hazard in `SlotMap.get` + `SlotMap.set`,
-//! 3. Re-entrant mutation & aliased two-node edge updates (`modify` / `modify_pair`).
 
 package std.collections
 
@@ -28,7 +24,6 @@ impl EntityId {
     }
 }
 
-// Per-slot lease state: 0 = idle, >0 = active read leases, -1 = active exclusive write lease.
 pub struct EntityStore[T] {
     pub store_id: u32,
     slots: SlotMap[T],
@@ -57,7 +52,6 @@ impl[T] EntityStore[T] {
         }
     }
 
-    // Remove succeeds ONLY when slot is not currently leased (prevents delete-during-callback UAF).
     pub fn remove(self, id: EntityId) -> Result[T, EntityLeaseErr] {
         if id.store_id != self.store_id { return Err(EntityLeaseErr.ForeignStoreHandle) }
         let key = SlotKey { index: id.index, generation: id.generation }
@@ -71,7 +65,20 @@ impl[T] EntityStore[T] {
         }
     }
 
-    // Short-lived scoped mutation: `documents.modify(doc_id, |doc| ...)`
+    pub fn read[R](self, id: EntityId, f: fn(ref T) -> R) -> Result[R, EntityLeaseErr] {
+        if id.store_id != self.store_id { return Err(EntityLeaseErr.ForeignStoreHandle) }
+        let key = SlotKey { index: id.index, generation: id.generation }
+        let Some(current) = self.slots.get(key) else { return Err(EntityLeaseErr.StaleOrDeletedHandle) }
+        let st = self.lease_states.index_get(id.index)
+        if st < 0 { return Err(EntityLeaseErr.ReentrantMutationConflict) }
+        let _ = self.lease_states.set(id.index, st + 1)
+        defer {
+            let cur = self.lease_states.index_get(id.index)
+            let _ = self.lease_states.set(id.index, cur - 1)
+        }
+        return Ok(f(current))
+    }
+
     pub fn modify[R](self, id: EntityId, f: fn(T) -> (T, R)) -> Result[R, EntityLeaseErr] {
         if id.store_id != self.store_id { return Err(EntityLeaseErr.ForeignStoreHandle) }
         let key = SlotKey { index: id.index, generation: id.generation }
@@ -80,9 +87,35 @@ impl[T] EntityStore[T] {
             return Err(EntityLeaseErr.ReentrantMutationConflict)
         }
         let _ = self.lease_states.set(id.index, -1)
+        defer { let _ = self.lease_states.set(id.index, 0) }
         let (updated, out) = f(current)
         let _ = self.slots.set(key, updated)
-        let _ = self.lease_states.set(id.index, 0)
+        return Ok(out)
+    }
+
+    pub fn modify_pair[R](self, id_a: EntityId, id_b: EntityId, f: fn(T, T) -> (T, T, R)) -> Result[R, EntityLeaseErr] {
+        if id_a.store_id != self.store_id || id_b.store_id != self.store_id {
+            return Err(EntityLeaseErr.ForeignStoreHandle)
+        }
+        if id_a.index == id_b.index { return Err(EntityLeaseErr.AliasedPairHandle) }
+        let key_a = SlotKey { index: id_a.index, generation: id_a.generation }
+        let key_b = SlotKey { index: id_b.index, generation: id_b.generation }
+        let Some(val_a) = self.slots.get(key_a) else { return Err(EntityLeaseErr.StaleOrDeletedHandle) }
+        let Some(val_b) = self.slots.get(key_b) else { return Err(EntityLeaseErr.StaleOrDeletedHandle) }
+        if self.lease_states.index_get(id_a.index) != 0 || self.lease_states.index_get(id_b.index) != 0 {
+            return Err(EntityLeaseErr.ReentrantMutationConflict)
+        }
+        let first_idx = if id_a.index < id_b.index { id_a.index } else { id_b.index }
+        let second_idx = if id_a.index < id_b.index { id_b.index } else { id_a.index }
+        let _ = self.lease_states.set(first_idx, -1)
+        let _ = self.lease_states.set(second_idx, -1)
+        defer {
+            let _ = self.lease_states.set(second_idx, 0)
+            let _ = self.lease_states.set(first_idx, 0)
+        }
+        let (next_a, next_b, out) = f(val_a, val_b)
+        let _ = self.slots.set(key_a, next_a)
+        let _ = self.slots.set(key_b, next_b)
         return Ok(out)
     }
 }
