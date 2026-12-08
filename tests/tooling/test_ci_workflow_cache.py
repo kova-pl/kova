@@ -75,8 +75,8 @@ class WorkflowCacheTests(unittest.TestCase):
         handoff = next(step for step in steps if step.get("name") in (
             "Pack the CTest inputs", "Test the public Stage-1 compiler and native libraries",
         ))
-        is_ci = handoff["name"] == "Pack the CTest inputs"
         keys = by_id["cache-keys"]
+        is_ci = '--stage1-toolchain "$native_inputs"' in keys["run"]
         self.assertIn('ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH"', keys["run"])
         self.assertIn("--build-type Release --github-output", keys["run"])
         self.assertIn("runner.os == 'Windows' && 'python' || 'python3'", keys["run"])
@@ -96,7 +96,6 @@ class WorkflowCacheTests(unittest.TestCase):
                 key = restore["with"]["key"]
                 self.assertIn(f"steps.cache-keys.outputs.{layer.replace('-', '_')}_action_key", key)
                 if is_ci:
-                    self.assertIn('--stage1-toolchain "$native_inputs"', keys["run"])
                     self.assertNotIn("runtime_action_key", key)
                 else:
                     self.assertIn("steps.cache-keys.outputs.native_inputs", key)
@@ -214,15 +213,31 @@ class WorkflowCacheTests(unittest.TestCase):
                 if os_name == "linux":
                     self.assertIn("-DKEEL_NATIVE_SANITIZER_TESTS=ON", build["run"])
                     self.assertIn("-DKEEL_LINUX_CI_TEST_SHARDS=ON", build["run"])
-                if os_name != "windows":
-                    extra_steps = jobs[f"{name}-extras"]["steps"]
-                    discovery = next(step for step in extra_steps if
+                    extras = jobs["linux-x64-extras"]
+                    self.assertEqual(extras["strategy"], {
+                        "fail-fast": False,
+                        "matrix": {"shard": [1, 2]},
+                    })
+                    self.assertEqual(extras["env"]["CAS_SHARD_PREFIX"],
+                                     "kova-cas-tests-v1-linux-x64-extras-"
+                                     "${{ matrix.shard }}-")
+                    discovery = next(step for step in extras["steps"] if
                                      step.get("name") == "Run discovered pure-Kova test suites")
-                    self.assertIn('python3 scripts/discover_kova_tests.py '
-                                  '--compiler "$BUILD_DIR/kova" --parallel 4',
-                                  discovery["run"])
+                    self.assertEqual(
+                        discovery["run"],
+                        'python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" '
+                        '--parallel 4 --shard "${{ matrix.shard }}/2" --timeout 300',
+                    )
                     self.assertFalse(any("verify_stage1_parity.sh" in step.get("run", "")
-                                         for step in extra_steps))
+                                         for step in extras["steps"]))
+                if os_name == "macos":
+                    discovery = next(step for step in steps if
+                                     step.get("name") == "Run discovered pure-Kova test suites")
+                    self.assertEqual(
+                        discovery["run"],
+                        'python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" '
+                        "--force-parallel --parallel 3 --timeout 300",
+                    )
 
     def test_cold_seed_gates_ci_and_remains_scheduled_nightly(self):
         name = "linux-x64-cold-seed"
@@ -258,18 +273,32 @@ class WorkflowCacheTests(unittest.TestCase):
 
     def test_platform_shards_consume_one_build_and_save_separate_cas_snapshots(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
-        for platform in ("linux-x64", "macos-arm64", "windows-x64"):
+        expected = {
+            "linux-x64": 6,
+            "windows-x64": 3,
+        }
+        prefixes = {
+            "linux-x64": "kova-cas-tests-v2-linux-x64-${{ matrix.shard }}-",
+            "windows-x64": "kova-cas-tests-v1-windows-x64-${{ matrix.shard }}-",
+        }
+        extras_prefix = "kova-cas-tests-v1-linux-x64-extras-${{ matrix.shard }}-"
+        for platform, count in expected.items():
             with self.subTest(platform=platform):
                 build_id = f"{platform}-build"
                 build = jobs[build_id]
                 shards = jobs[f"{platform}-tests"]
-                count = 6 if platform == "linux-x64" else 3
                 self.assertEqual(shards["strategy"], {
                     "fail-fast": False, "matrix": {"shard": list(range(1, count + 1))},
                 })
+                self.assertEqual(shards["env"]["CAS_SHARD_PREFIX"], prefixes[platform])
                 consumers = [shards]
-                if platform != "windows-x64":
-                    consumers.append(jobs[f"{platform}-extras"])
+                if platform == "linux-x64":
+                    extras = jobs[f"{platform}-extras"]
+                    self.assertEqual(extras["strategy"], {
+                        "fail-fast": False, "matrix": {"shard": [1, 2]},
+                    })
+                    self.assertEqual(extras["env"]["CAS_SHARD_PREFIX"], extras_prefix)
+                    consumers.append(extras)
                 upload = next(step for step in build["steps"] if "upload-artifact" in step.get("uses", ""))
                 self.assertEqual(upload["with"]["name"], "${{ github.job }}-ctest")
                 for job in consumers:
@@ -294,6 +323,21 @@ class WorkflowCacheTests(unittest.TestCase):
                                      "${{ env.CAS_SHARD_PREFIX }}${{ github.sha }}")
                     prune = next(step for step in steps if step.get("id") == "prune-cas")
                     self.assert_cache_save(steps, CAS_DIR, restore["with"]["key"], prune)
+
+        macos = jobs["macos-arm64-build"]
+        self.assertEqual(macos["runs-on"], "macos-15")
+        self.assertNotIn("strategy", macos)
+        self.assertNotIn("macos-arm64-tests", jobs)
+        self.assertNotIn("macos-arm64-extras", jobs)
+        self.assertFalse(any("upload-artifact" in step.get("uses", "")
+                             for step in macos["steps"]))
+        discovery = next(step for step in macos["steps"]
+                         if step.get("name") == "Run discovered pure-Kova test suites")
+        self.assertEqual(
+            discovery["run"],
+            'python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" '
+            "--force-parallel --parallel 3 --timeout 300",
+        )
 
     def test_windows_ctest_archive_uses_workspace_as_current_directory(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
