@@ -1,0 +1,407 @@
+package keelc_stage1
+
+import host_frontend_cache
+import runtime_abi
+import state
+import annotations
+import annotation_effects
+import aggregates
+import generics
+import scalar_literals
+import move_flow
+import templates
+import comptime_vm
+import target_layout
+import native_isolate
+import const_generics
+import dyn_traits
+import std.collections.{HashMap, HashSet, Vec}
+
+import parser_migration
+import parser_modal_context
+import parser_imports
+
+import parser_meta_ct_support
+import parser_meta_ct_traits
+
+fn collect_signatures(st: CompilerState, start: i64, tests: i64) {
+    let body_start = ivec_len(st.frontend_runtime_bodies)
+    set_pos(st, start)
+    while peek_kind(st) != 0 {
+        if !consume_kind(st, 59) {
+            if !collect_declaration(st, tests) {
+                return
+            }
+        }
+    }
+    if read_state_cell(st.frontend_caching) == 0 { return }
+    let module = token_package(st, start)
+    if module < 0 || module * 2 >= svec_len(st.frontend_sources) { return }
+    let source = svec_get(st.frontend_sources, module * 2)
+    if str_eq(source, "") { return }
+    let surface = buf_new()
+    let project_signatures = unsafe { host_frontend_project_signatures() }
+    let shape = buf_new()
+    let headers = buf_new()
+    let mut cursor = 0
+    let mut i = body_start
+    while i < ivec_len(st.frontend_runtime_bodies) {
+        let position = ivec_get(st.frontend_runtime_bodies, i)
+        let first = ivec_get(st.frontend_runtime_bodies, i + 1)
+        buf_push_str(surface, str_slice(source, cursor, first))
+        buf_push_str(surface, "{}")
+        let mut shape_end = first
+        if project_signatures && position >= 0 {
+            let name = token_text(st, position)
+            shape_end = ivec_get(st.tok_offsets, position) + str_len(name)
+            let header = str_slice(source, shape_end, first)
+            buf_push_str(headers, name + " " + (unsafe { host_frontend_digest(header) }) + "\n")
+        }
+        if project_signatures {
+            buf_push_str(shape, str_slice(source, cursor, shape_end))
+            buf_push_str(shape, "{}")
+        }
+        cursor = ivec_get(st.frontend_runtime_bodies, i + 2)
+        i += 3
+    }
+    let tail = str_slice(source, cursor, str_len(source))
+    buf_push_str(surface, tail)
+    if project_signatures { buf_push_str(shape, tail) }
+    unsafe { host_frontend_record_surface(svec_get(st.frontend_sources, module * 2 + 1),
+        source, buf_as_str(surface), buf_as_str(shape), buf_as_str(headers)) }
+}
+
+fn collect_declaration(st: CompilerState, tests: i64) -> bool {
+    let annotations: i64 = parse_declaration_annotations(st, "")
+    if annotations < 0 {
+        return false
+    }
+    if cfg_inactive(annotations) {
+        skip_inactive_declaration(st)
+        return true
+    }
+    if consume_kw(st, "struct") {
+        return parse_aggregate_decl(st)
+    }
+    if consume_kw(st, "enum") {
+        return parse_aggregate_decl(st)
+    }
+    if consume_kw(st, "trait") {
+        advance(st)
+        while peek_kind(st) != 123 && peek_kind(st) != 0 { advance(st) }
+        return skip_braced_body(st)
+    }
+    if consume_kw(st, "type") {
+        return collect_type_alias(st)
+    }
+    if at_kw(st, "impl") {
+        let start: i64 = cur_pos(st)
+        let saved: i64 = read_state_cell(st.policy_scope)
+        write_state_cell(st.policy_scope, annotation_scope(st, cur_pos(st), saved))
+        advance(st)
+        let valid: bool = collect_impl(st)
+        write_state_cell(st.policy_scope, saved)
+        if valid && read_state_cell(st.structured_output) != 0 {
+            let _start: i64 = ivec_push(st.snapshot_impls, start)
+            let _end: i64 = ivec_push(st.snapshot_impls, cur_pos(st))
+            let _flags: i64 = ivec_push(st.snapshot_impls, annotations)
+        }
+        return valid
+    }
+    if consume_kw(st, "test") {
+        return collect_test_declaration(st, tests)
+    }
+    if at_kw(st, "let") && str_eq(token_text(st, cur_pos(st) + 1), "mut") {
+        report_error_at(st, cur_pos(st), "E0213", "module-level mutable globals are forbidden")
+        return false
+    }
+    if consume_kw(st, "const") {
+        return collect_comptime_constant(st, annotations)
+    }
+    if consume_kw(st, "let") {
+        return collect_context_key(st, annotations)
+    }
+    let subject = cur_pos(st)
+    let external: bool = consume_kw(st, "extern")
+    let mut abi: i64 = 0
+    if external {
+        abi = extern_abi(st)
+        if abi < 0 { return false }
+    }
+    let mut flags: i64 = comptime_function_prefix(st, annotations)
+    if abi == 1 { flags = add_decl_flag(flags, 2048) }
+    if !consume_kw(st, "fn") {
+        report_error_at(st, cur_pos(st), "E0101", "expected a top-level declaration")
+        return false
+    }
+    let name_pos = cur_pos(st)
+    let valid = collect_signature(st, external, -1, flags)
+    if valid { collect_function_discovery(st, tests, subject, name_pos, external) }
+    return valid
+}
+
+fn collect_type_alias(st: CompilerState) -> bool {
+    let alias: i64 = lookup_type_alias(st, peek_text(st))
+    if !expect_kind(st, 1, "a type alias name") {
+        return false
+    }
+    let parameters: i64 = parse_type_parameters(st, true)
+    if !expect_kind(st, 61, "`=` before the alias target") {
+        return false
+    }
+    let errors: i64 = error_count(st)
+    write_state_cell(st.active_type_params, parameters)
+    write_state_cell(st.active_type_args, empty_type_arguments(parameters))
+    let type_start: i64 = cur_pos(st)
+    let target: i64 = parse_type(st)
+    record_type_reference_span(st, type_start, cur_pos(st))
+    ivec_set(alias, 5, target)
+    ivec_set(alias, 6, cur_pos(st))
+    write_state_cell(st.active_type_args, 0)
+    write_state_cell(st.active_type_params, 0)
+    return error_count(st) == errors
+}
+
+fn collect_function_discovery(st: CompilerState, tests: i64, subject: i64, name_pos: i64, external: bool) {
+    let records = annotations_at(st, subject)
+    let mut i = 0
+    while i < ivec_len(records) {
+        let entry = ivec_get(records, i)
+        if discovery_annotation(annotation_name(entry)) {
+            let id = lookup_fn(st, token_text(st, name_pos))
+            if external || id < 0 {
+                report_error_at(st, name_pos, "E0801", "test discovery requires an ordinary concrete function body")
+                return
+            }
+            let start = ivec_get(entry, 1)
+            let display = if start < ivec_get(entry, 2) && ivec_get(st.tok_kinds, start) == 3 { start } else { name_pos }
+            let _display = ivec_push(tests, display)
+            // Negative body slots refer to existing functions; positive slots
+            // retain the legacy quoted-block representation.
+            let _function = ivec_push(tests, -1 - id)
+        }
+        i += 1
+    }
+}
+
+fn collect_test_declaration(st: CompilerState, tests: i64) -> bool {
+    let name_pos: i64 = cur_pos(st)
+    if !expect_kind(st, 3, "a quoted test name") {
+        return false
+    }
+    let start: i64 = cur_pos(st)
+    if !skip_braced_body(st) {
+        return false
+    }
+    let _name: i64 = ivec_push(tests, name_pos)
+    let _start: i64 = ivec_push(tests, start)
+    return true
+}
+
+// ── std.meta / comptime for / meta.builder lowering ─────────────────────────
+
+fn parse_meta_type_arguments(st: CompilerState) -> i64 {
+    let types: i64 = ivec_new()
+    if !expect_kind(st, 91, "`[` before a meta type argument") { return types }
+    while peek_kind(st) != 93 && peek_kind(st) != 0 {
+        let type_pos: i64 = cur_pos(st)
+        let ty: i64 = parse_type(st)
+        record_type_reference_span(st, type_pos, cur_pos(st))
+        let _ty: i64 = ivec_push(types, ty)
+        if !consume_kind(st, 44) { break }
+    }
+    let _close: bool = expect_kind(st, 93, "`]` after meta type arguments")
+    return types
+}
+
+fn parse_meta_string_argument(st: CompilerState) -> String {
+    let pos: i64 = cur_pos(st)
+    if !expect_kind(st, 3, "a string metacompute argument") { return "" }
+    return token_text(st, pos)
+}
+
+fn parse_meta_primary(st: CompilerState, pos: i64, qualified: bool) -> String {
+    let member_pos: i64 = cur_pos(st)
+    if !expect_kind(st, 1, "a meta member after `meta.`") {
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let member: String = token_text(st, member_pos)
+    if is_meta_fields(member) {
+        let source = read_meta_fields(st, pos, qualified || str_eq(member, "fields_of"), true)
+        if source >= 0 {
+            report_error_at(st, pos, "E0813", "meta.fields is only valid in a comptime for source")
+        }
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    if str_eq(package_name(st, pos), "std.config") &&
+        (str_eq(member, "config_decode") || str_eq(member, "config_encode")) {
+        let types = parse_meta_type_arguments(st)
+        let ty = ivec_get(types, 0)
+        let read = str_eq(member, "config_decode")
+        let decoder = wire_decoder(st, ty)
+        let method = if read { if str_eq(decoder, "") { "from_json" } else { decoder } } else { "to_json" }
+        return parse_wire_codec_call(st, pos, ty, method, read)
+    }
+    if wire_direction(member) != 0 {
+        let _type = read_wire_shape_type(st, pos, true)
+        report_error_at(st, pos, "E0813", "wire shapes require a comptime expression or loop")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    let types: i64 = parse_meta_type_arguments(st)
+    if meta_is_layout_query(member) {
+        let metric = meta_read_layout_query(st, pos, member, types, true)
+        set_last_ty(st, if metric >= 0 { 0 } else { -1 })
+        return if metric >= 0 { "(int " + i64_text(metric) + ")" } else { "(void)" }
+    }
+    if str_eq(member, "type_name") {
+        if ivec_len(types) != 1 {
+            report_error_at(st, pos, "E0815", "meta.type_name requires exactly one type argument")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        let _close: bool = expect_kind(st, 40, "`(` after meta.type_name") &&
+            expect_kind(st, 41, "`)` after meta.type_name")
+        let ty: i64 = ivec_get(types, 0)
+        if ty < 0 {
+            report_error_at(st, pos, "E0815", "meta.type_name requires a concrete type")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        if !meta_require_concrete(st, pos, ty, "type_name") {
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        meta_record_reflection(st, ty)
+        set_last_ty(st, 1)
+        return kir_string(type_name(st, ty))
+    }
+    if str_eq(member, "attr") {
+        if ivec_len(types) != 2 {
+            report_error_at(st, pos, "E0815", "meta.attr requires a type and an annotation type")
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        let _close: bool = expect_kind(st, 40, "`(` after meta.attr") &&
+            expect_kind(st, 41, "`)` after meta.attr")
+        let owner: i64 = ivec_get(types, 0)
+        let attribute: i64 = ivec_get(types, 1)
+        if !meta_require_struct(st, pos, owner, "attr") || attribute < 0 {
+            set_last_ty(st, -1)
+            return "(void)"
+        }
+        meta_record_reflection(st, owner)
+        let subject: i64 = ivec_get(aggregate_entry(st, owner), 0) - 1
+        let option: i64 = option_type(st, pos, attribute)
+        set_last_ty(st, option)
+        return meta_attribute_value(st, pos, attribute, subject)
+    }
+    if str_eq(member, "variants") {
+        report_error_at(st, pos, "E0813", "meta." + member + " is only valid in a `comptime for` source")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    if str_eq(member, "builder") {
+        report_error_at(st, pos, "E0813", "meta.builder must be bound with `let mut b = meta.builder[T]()`")
+        set_last_ty(st, -1)
+        return "(void)"
+    }
+    report_error_at(st, pos, "E0815", "unknown meta member `" + member + "`")
+    set_last_ty(st, -1)
+    return "(void)"
+}
+
+fn parse_ct_int_atom(st: CompilerState) -> i64 {
+    let pos: i64 = cur_pos(st)
+    if consume_kind(st, 45) {
+        return -parse_ct_int_atom(st)
+    }
+    if consume_kind(st, 40) {
+        let value: i64 = parse_ct_int_expression(st)
+        let _close: bool = expect_kind(st, 41, "`)` after a constant bound")
+        return value
+    }
+    if peek_kind(st) == 2 {
+        advance(st)
+        let _checked: String = checked_integer_literal_text(st, pos, 14, false, "E0813")
+        return const_decimal_bits(token_text(st, pos))
+    }
+    let prefix = meta_prefix_length(st, pos)
+    if prefix > 0 && str_eq(package_name(st, pos), "std.config") {
+        set_pos(st, pos + prefix)
+        let member = peek_text(st)
+        let _member = expect_kind(st, TOK_IDENT, "a config type query")
+        let ty = read_wire_shape_type(st, pos, true)
+        if str_eq(member, "config_kind") { return wire_config_kind(st, ty) }
+        if str_eq(member, "config_env_conflicts") { return wire_config_env_conflicts(st, ty) }
+        if str_eq(member, "config_root_decoder") { return wire_config_root_decoder(st, ty) }
+        if str_eq(member, "config_has_codec") {
+            return flag(wire_has_codec(st, ty, true))
+        }
+        if str_eq(member, "config_can_encode") {
+            return flag(wire_has_codec(st, ty, false))
+        }
+        report_error_at(st, pos, "E0815", "unknown compile-time config query")
+        return 0
+    }
+    if peek_kind(st) == 1 {
+        let name: String = peek_text(st)
+        advance(st)
+        let meta_index: i64 = meta_binding_find(st, name)
+        if meta_index >= 0 {
+            let kind = meta_binding_index(st, meta_index, 1)
+            if kind == META_INT { return meta_binding_index(st, meta_index, 2) }
+            if (kind == META_WIRE_FIELD || kind == META_WIRE_VARIANT) && consume_kind(st, TOK_DOT) {
+                let member = peek_text(st)
+                let _member = expect_kind(st, TOK_IDENT, "a compile-time wire descriptor property")
+                let vm = comptime_vm(st)
+                let value = wire_descriptor_value(vm, pos, meta_binding_index(st, meta_index, 2),
+                    meta_binding_index(st, meta_index, 3), meta_binding_index(st, meta_index, 5), member, 0)
+                if value.ty == TY_BOOL || is_integer_type(value.ty) { return value.bits }
+            }
+        }
+        let params: i64 = read_state_cell(st.active_type_params)
+        let parameter: i64 = type_parameter_index(st, params, name)
+        if parameter >= 0 {
+            let argument: i64 = ivec_get(read_state_cell(st.active_type_args), parameter)
+            if type_component(st, argument, 0) >= 0 { return type_component(st, argument, 1) }
+        }
+        let constant: i64 = comptime_constant_named(st, name)
+        if constant != 0 {
+            let value: ComptimeValue = comptime_load(ivec_get(constant, 5))
+            if is_integer_type(value.ty) { return value.bits }
+        }
+    }
+    report_error_at(st, pos, "E0813", "comptime for range bounds must be compile-time integers")
+    return 0
+}
+
+fn parse_ct_int_expression(st: CompilerState) -> i64 {
+    let mut value: i64 = parse_ct_int_term(st)
+    while true {
+        let op: i64 = peek_kind(st)
+        if op != 43 && op != 45 { break }
+        advance(st)
+        let right: i64 = parse_ct_int_term(st)
+        if op == 43 { value = value + right }
+        else { value = value - right }
+    }
+    return value
+}
+
+fn parse_ct_int_term(st: CompilerState) -> i64 {
+    let mut value: i64 = parse_ct_int_atom(st)
+    while true {
+        let op: i64 = peek_kind(st)
+        if op != 42 && op != 47 && op != 37 { break }
+        advance(st)
+        let right: i64 = parse_ct_int_atom(st)
+        if op == 42 { value = value * right }
+        else if op == 47 && right != 0 { value = value / right }
+        else if op == 37 && right != 0 { value = value % right }
+        else { report_error_at(st, cur_pos(st), "E0813", "invalid comptime for range arithmetic") }
+    }
+    return value
+}

@@ -1,0 +1,425 @@
+//! Schema constants, identity/capability types, enum codecs, and parser bounds.
+package stage1.obs_runtime_contract
+
+import std.collections.{Vec}
+import std.text.scan.{byte_len}
+
+pub const CAPABILITY_RECEIPT_SCHEMA_V1: String = "kov.runtime-capabilities.v1"
+pub const RUNTIME_RESULT_SCHEMA_V1: String = "kov.runtime-result.v1"
+pub const LEGACY_OBS_MANIFEST_SCHEMA_V1: String = "keel.obs-manifest.v1"
+pub const BASELINE_COMMIT_SHA: String = "8bea5cd6179acd7510cce291e7e3dad055606f1b"
+
+pub const WIRE_OP_GET_MANIFEST: i64 = 1
+pub const WIRE_OP_OVERVIEW: i64 = 2
+pub const WIRE_OP_OPEN_LEASE: i64 = 3
+pub const WIRE_OP_DRILL_DOWN: i64 = 4
+pub const WIRE_OP_CAUSAL_SLICE: i64 = 5
+pub const WIRE_OP_CLOSE_LEASE: i64 = 6
+pub const WIRE_OP_POLL_RING: i64 = 7
+
+pub fn capability_receipt_schema_v1() -> String {
+    return CAPABILITY_RECEIPT_SCHEMA_V1
+}
+
+pub fn runtime_result_schema_v1() -> String {
+    return RUNTIME_RESULT_SCHEMA_V1
+}
+
+pub fn baseline_commit_sha() -> String {
+    return BASELINE_COMMIT_SHA
+}
+
+pub fn wire_op_get_manifest() -> i64 {
+    return WIRE_OP_GET_MANIFEST
+}
+
+pub fn wire_op_overview() -> i64 {
+    return WIRE_OP_OVERVIEW
+}
+
+pub fn wire_op_drill_down() -> i64 {
+    return WIRE_OP_DRILL_DOWN
+}
+
+pub fn wire_op_causal_slice() -> i64 {
+    return WIRE_OP_CAUSAL_SLICE
+}
+
+pub enum EntityKind {
+    Task,
+    Scope,
+    Mutex,
+    Permit,
+    Channel,
+    IoOp,
+    Manager,
+    Island,
+    Timer,
+    FfiCall,
+    CodeEpoch,
+    CaptureSession,
+    Incident,
+}
+
+pub fn entity_kind_name(kind: EntityKind) -> String {
+    return match kind {
+        EntityKind.Task => "task",
+        EntityKind.Scope => "scope",
+        EntityKind.Mutex => "mutex",
+        EntityKind.Permit => "permit",
+        EntityKind.Channel => "channel",
+        EntityKind.IoOp => "io_op",
+        EntityKind.Manager => "manager",
+        EntityKind.Island => "island",
+        EntityKind.Timer => "timer",
+        EntityKind.FfiCall => "ffi_call",
+        EntityKind.CodeEpoch => "code_epoch",
+        EntityKind.CaptureSession => "capture_session",
+        EntityKind.Incident => "incident",
+    }
+}
+
+pub fn parse_entity_kind(name: String) -> Option[EntityKind] {
+    if name == "task" { return Some(EntityKind.Task) }
+    if name == "scope" { return Some(EntityKind.Scope) }
+    if name == "mutex" { return Some(EntityKind.Mutex) }
+    if name == "permit" { return Some(EntityKind.Permit) }
+    if name == "channel" { return Some(EntityKind.Channel) }
+    if name == "io_op" { return Some(EntityKind.IoOp) }
+    if name == "manager" { return Some(EntityKind.Manager) }
+    if name == "island" { return Some(EntityKind.Island) }
+    if name == "timer" { return Some(EntityKind.Timer) }
+    if name == "ffi_call" { return Some(EntityKind.FfiCall) }
+    if name == "code_epoch" { return Some(EntityKind.CodeEpoch) }
+    if name == "capture_session" { return Some(EntityKind.CaptureSession) }
+    if name == "incident" { return Some(EntityKind.Incident) }
+    return None
+}
+
+pub struct EntityRef {
+    pub process_incarnation: String,
+    pub kind: EntityKind,
+    pub local_id: i64,
+    pub generation: i64,
+}
+
+impl EntityRef {
+    pub fn is_well_formed(self) -> bool {
+        return byte_len(self.process_incarnation) > 0 && self.local_id > 0 && self.generation > 0
+    }
+
+    pub fn same_slot(self, other: EntityRef) -> bool {
+        return self.process_incarnation == other.process_incarnation &&
+        entity_kind_name(self.kind) == entity_kind_name(other.kind) &&
+        self.local_id == other.local_id
+    }
+
+    pub fn matches_exact(self, other: EntityRef) -> bool {
+        return self.same_slot(other) && self.generation == other.generation
+    }
+}
+
+pub enum IdentityCheckOutcome {
+    Matched,
+    InvalidIdentity,
+    BuildMismatch,
+    EpochMismatch,
+    IncarnationMismatch,
+    StaleGeneration,
+}
+
+pub fn identity_check_name(outcome: IdentityCheckOutcome) -> String {
+    return match outcome {
+        IdentityCheckOutcome.Matched => "matched",
+        IdentityCheckOutcome.InvalidIdentity => "invalid_identity",
+        IdentityCheckOutcome.BuildMismatch => "build_mismatch",
+        IdentityCheckOutcome.EpochMismatch => "epoch_mismatch",
+        IdentityCheckOutcome.IncarnationMismatch => "incarnation_mismatch",
+        IdentityCheckOutcome.StaleGeneration => "stale_generation",
+    }
+}
+
+pub fn verify_entity_identity(
+    expected_build_id: String,
+    actual_build_id: String,
+    expected_epoch: String,
+    actual_epoch: String,
+    expected_ref: EntityRef,
+    observed_ref: EntityRef,
+) -> IdentityCheckOutcome {
+    if !expected_ref.is_well_formed() || !observed_ref.is_well_formed() {
+        return IdentityCheckOutcome.InvalidIdentity
+    }
+    if byte_len(expected_build_id) == 0 || expected_build_id != actual_build_id {
+        return IdentityCheckOutcome.BuildMismatch
+    }
+    if byte_len(expected_epoch) > 0 && expected_epoch != actual_epoch {
+        return IdentityCheckOutcome.EpochMismatch
+    }
+    if expected_ref.process_incarnation != observed_ref.process_incarnation {
+        return IdentityCheckOutcome.IncarnationMismatch
+    }
+    if entity_kind_name(expected_ref.kind) != entity_kind_name(observed_ref.kind) ||
+    expected_ref.local_id != observed_ref.local_id {
+        return IdentityCheckOutcome.InvalidIdentity
+    }
+    if expected_ref.generation != observed_ref.generation {
+        return IdentityCheckOutcome.StaleGeneration
+    }
+    return IdentityCheckOutcome.Matched
+}
+
+pub enum ImplementationStage {
+    DesignOnly,
+    CodeExists,
+    ExecutableProbed,
+    ProductionSupported,
+}
+
+pub fn implementation_stage_name(stage: ImplementationStage) -> String {
+    return match stage {
+        ImplementationStage.DesignOnly => "design_only",
+        ImplementationStage.CodeExists => "code_exists",
+        ImplementationStage.ExecutableProbed => "executable_probed",
+        ImplementationStage.ProductionSupported => "production_supported",
+    }
+}
+
+pub fn parse_implementation_stage(name: String) -> Option[ImplementationStage] {
+    if name == "design_only" { return Some(ImplementationStage.DesignOnly) }
+    if name == "code_exists" { return Some(ImplementationStage.CodeExists) }
+    if name == "executable_probed" { return Some(ImplementationStage.ExecutableProbed) }
+    if name == "production_supported" { return Some(ImplementationStage.ProductionSupported) }
+    return None
+}
+
+pub enum AvailabilityState {
+    Available,
+    Partial,
+    Unsupported,
+    NotTested,
+}
+
+pub fn availability_state_name(state: AvailabilityState) -> String {
+    return match state {
+        AvailabilityState.Available => "available",
+        AvailabilityState.Partial => "partial",
+        AvailabilityState.Unsupported => "unsupported",
+        AvailabilityState.NotTested => "not-tested",
+    }
+}
+
+pub fn parse_availability_state(name: String) -> Option[AvailabilityState] {
+    if name == "available" { return Some(AvailabilityState.Available) }
+    if name == "partial" { return Some(AvailabilityState.Partial) }
+    if name == "unsupported" { return Some(AvailabilityState.Unsupported) }
+    if name == "not-tested" { return Some(AvailabilityState.NotTested) }
+    return None
+}
+
+pub enum AdoptionState {
+    DefaultEnabled,
+    Controlled,
+    Deferred,
+    Rejected,
+}
+
+pub fn adoption_state_name(state: AdoptionState) -> String {
+    return match state {
+        AdoptionState.DefaultEnabled => "default",
+        AdoptionState.Controlled => "controlled",
+        AdoptionState.Deferred => "deferred",
+        AdoptionState.Rejected => "rejected",
+    }
+}
+
+pub fn parse_adoption_state(name: String) -> Option[AdoptionState] {
+    if name == "default" { return Some(AdoptionState.DefaultEnabled) }
+    if name == "controlled" { return Some(AdoptionState.Controlled) }
+    if name == "deferred" { return Some(AdoptionState.Deferred) }
+    if name == "rejected" { return Some(AdoptionState.Rejected) }
+    return None
+}
+
+pub enum BuildProfile {
+    Minimal,
+    Production,
+}
+
+pub fn build_profile_name(profile: BuildProfile) -> String {
+    return match profile {
+        BuildProfile.Minimal => "minimal",
+        BuildProfile.Production => "production",
+    }
+}
+
+pub fn parse_build_profile(name: String) -> Option[BuildProfile] {
+    if name == "minimal" { return Some(BuildProfile.Minimal) }
+    if name == "production" { return Some(BuildProfile.Production) }
+    return None
+}
+
+pub struct CodeEpochRef {
+    pub epoch_id: String,
+    pub authority: String,
+    pub available: bool,
+}
+
+pub struct ProviderCapability {
+    pub kind: String,
+    pub version: i64,
+    pub stage: ImplementationStage,
+    pub availability: AvailabilityState,
+    pub adoption: AdoptionState,
+    pub has_registered_provider: bool,
+    pub has_executable_probe: bool,
+    pub probe_entry: String,
+    pub reason: String,
+    pub fields: Vec[String],
+}
+
+impl ProviderCapability {
+    pub fn destroy(self) -> void {
+        self.fields.destroy()
+    }
+}
+
+pub struct RuntimeCapabilityReceipt {
+    pub schema: String,
+    pub min_compatible_schema: String,
+    pub required_features: Vec[String],
+    pub baseline_commit: String,
+    pub process_incarnation: String,
+    pub build_id: String,
+    pub code_epochs: Vec[CodeEpochRef],
+    pub target_os: String,
+    pub target_arch: String,
+    pub runtime_abi: String,
+    pub build_profile: BuildProfile,
+    pub inspectable_enabled: bool,
+    pub providers: Vec[ProviderCapability],
+    pub capture_site_manifest: String,
+    pub projection_manifest_state: String,
+    pub max_sessions: i64,
+    pub max_pred_insns: i64,
+    pub max_page_bytes: i64,
+    pub max_work_units: i64,
+    pub history_recording: bool,
+    pub history_available_window: String,
+    pub history_loss_reason: String,
+    pub symbols_digest: String,
+    pub source_map_digest: String,
+    pub symbols_available: bool,
+}
+
+impl RuntimeCapabilityReceipt {
+    pub fn destroy(self) -> void {
+        let RuntimeCapabilityReceipt { required_features, code_epochs, providers, .. } = move self
+        required_features.destroy()
+        code_epochs.destroy()
+        let mut i = 0
+        while i < providers.len() {
+            providers.index_get(i).destroy()
+            i += 1
+        }
+        providers.destroy()
+    }
+}
+
+pub enum CaptureScope {
+    PerShard,
+    SingleEntity,
+    OfflineBundle,
+    ProcessLocal,
+}
+
+pub fn capture_scope_name(scope: CaptureScope) -> String {
+    return match scope {
+        CaptureScope.PerShard => "per_shard",
+        CaptureScope.SingleEntity => "single_entity",
+        CaptureScope.OfflineBundle => "offline_bundle",
+        CaptureScope.ProcessLocal => "process_local",
+    }
+}
+
+pub fn parse_capture_scope(name: String) -> Option[CaptureScope] {
+    if name == "per_shard" { return Some(CaptureScope.PerShard) }
+    if name == "single_entity" { return Some(CaptureScope.SingleEntity) }
+    if name == "offline_bundle" { return Some(CaptureScope.OfflineBundle) }
+    if name == "process_local" { return Some(CaptureScope.ProcessLocal) }
+    return None
+}
+
+pub enum CaptureConsistency {
+    BestEffort,
+    EntityConsistent,
+    PointInTimeOffline,
+}
+
+pub fn capture_consistency_name(c: CaptureConsistency) -> String {
+    return match c {
+        CaptureConsistency.BestEffort => "best_effort",
+        CaptureConsistency.EntityConsistent => "entity_consistent",
+        CaptureConsistency.PointInTimeOffline => "point_in_time_offline",
+    }
+}
+
+pub fn parse_capture_consistency(name: String) -> Option[CaptureConsistency] {
+    if name == "best_effort" { return Some(CaptureConsistency.BestEffort) }
+    if name == "entity_consistent" { return Some(CaptureConsistency.EntityConsistent) }
+    if name == "point_in_time_offline" { return Some(CaptureConsistency.PointInTimeOffline) }
+    return None
+}
+
+pub enum CaptureLifecycle {
+    Requested,
+    Admitted,
+    Collecting,
+    Sealed,
+    Expired,
+}
+
+pub fn capture_lifecycle_name(lc: CaptureLifecycle) -> String {
+    return match lc {
+        CaptureLifecycle.Requested => "requested",
+        CaptureLifecycle.Admitted => "admitted",
+        CaptureLifecycle.Collecting => "collecting",
+        CaptureLifecycle.Sealed => "sealed",
+        CaptureLifecycle.Expired => "expired",
+    }
+}
+
+pub fn parse_capture_lifecycle(name: String) -> Option[CaptureLifecycle] {
+    if name == "requested" { return Some(CaptureLifecycle.Requested) }
+    if name == "admitted" { return Some(CaptureLifecycle.Admitted) }
+    if name == "collecting" { return Some(CaptureLifecycle.Collecting) }
+    if name == "sealed" { return Some(CaptureLifecycle.Sealed) }
+    if name == "expired" { return Some(CaptureLifecycle.Expired) }
+    return None
+}
+
+pub struct ContractParseBudget {
+    pub max_input_bytes: i64,
+    pub max_nesting_depth: i64,
+    pub max_list_items: i64,
+    pub max_work_units: i64,
+}
+
+impl ContractParseBudget {
+    pub fn default_v1() -> ContractParseBudget {
+        return ContractParseBudget {
+            max_input_bytes: 65536,
+            max_nesting_depth: 12,
+            max_list_items: 128,
+            max_work_units: 8192,
+        }
+    }
+}
+
+pub fn is_supported_feature_v1(feature: String) -> bool {
+    return feature == "entity_ref_v1" ||
+    feature == "per_shard_scope_v1" ||
+    feature == "bounded_cursor_v1" ||
+    feature == "typed_evidence_v1" ||
+    feature == "legacy_wire_v1_map"
+}
