@@ -458,6 +458,11 @@ class NativeKeysTests(RepositoryFixture):
         stage0 = key("stage0")
         seed = key("seed")
         self.assertNotEqual(stage0, seed)
+        both = self.native_keys(
+            "--llvm-root", str(sdk), "--stage1-seed-fallback", environment=self.environment(),
+        )
+        self.assertEqual(both["stage1_exe_action_key"], stage0)
+        self.assertEqual(both["stage1_seed_exe_action_key"], seed)
         self.write("bootstrap/stage1_seed.bc", b"new seed")
         self.assertNotEqual(key("seed"), seed)
         self.assertEqual(key("stage0"), stage0)

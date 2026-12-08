@@ -451,6 +451,7 @@ def compute_native_keys(
     llvm_root: Path | None = None,
     system_version: str | None = None,
     stage1_bootstrap: str = "stage0",
+    stage1_seed_fallback: bool = False,
     env: dict[str, str] | None = None,
     environment: dict[str, str] | None = None,
 ) -> dict:
@@ -529,15 +530,17 @@ def compute_native_keys(
         result["bridge_shared_action_key"] = (
             f"kova-bridge-shared-v1-{os_name}-{arch}-{build_type}-{digest}"
         )
-    result.update(stage1_keys(root, result, compatible_digest, executable_identity={
-        "compatibility": compatible_digest,
-        "bootstrap": stage1_bootstrap,
-        "crt": selected_environment.get("CMAKE_MSVC_RUNTIME_LIBRARY", ""),
-        "flags": {
-            name: selected_environment.get(name, "")
-            for name in ("CFLAGS", "CXXFLAGS", "LDFLAGS", "CL", "_CL_", "LINK", "_LINK_")
+    result.update(stage1_keys(
+        root, result, compatible_digest, bootstrap=stage1_bootstrap,
+        seed_fallback=stage1_seed_fallback, executable_identity={
+            "compatibility": compatible_digest,
+            "crt": selected_environment.get("CMAKE_MSVC_RUNTIME_LIBRARY", ""),
+            "flags": {
+                name: selected_environment.get(name, "")
+                for name in ("CFLAGS", "CXXFLAGS", "LDFLAGS", "CL", "_CL_", "LINK", "_LINK_")
+            },
         },
-    }))
+    ))
     return result
 
 
@@ -729,6 +732,7 @@ def compute_keys(root: Path, os_name: str, arch: str, build_type: str) -> dict:
 
 def stage1_keys(
     root: Path, keys: dict, toolchain: str, *, executable_identity: dict | None = None,
+    bootstrap: str = "stage0", seed_fallback: bool = False,
 ) -> dict:
     lock = bootstrap_lock.load_lock(root / "bootstrap.lock")
     target = f'{keys["os"]}-{keys["arch"]}'
@@ -768,17 +772,9 @@ def stage1_keys(
         "stage1_cas_restore_prefix": cas_prefix,
     }
     if executable_identity is not None:
-        bootstrap = executable_identity["bootstrap"]
-        if bootstrap == "stage0":
-            producer = {"stage0": digest, "imports": bootstrap_sources}
-        elif bootstrap == "seed":
-            regular_file(root / "bootstrap/stage1_seed.bc", "Stage-1 seed")
-            producer = {"seed": tree_hash(root, ("bootstrap",), ())}
-        else:
+        if bootstrap not in {"stage0", "seed"}:
             raise CacheError(f"unsupported Stage-1 bootstrap: {bootstrap}")
         closure = {
-            "identity": executable_identity,
-            "bootstrap": producer,
             "compiler": tree_hash(root, ("compiler",), (), excluded_directories=("compiler/tests",)),
             "imports": sources,
             "runtime_abi": tree_hash(root, ("runtime/abi/include", "runtime/arch"), ()),
@@ -793,8 +789,28 @@ def stage1_keys(
             )),
             "bridge": keys.get("bridge_shared_action_key", keys["native_bridge_key"]),
         }
-        fingerprint = digest_document(closure, STAGE1_EXE_SCHEMA)
-        result["stage1_exe_action_key"] = f"{STAGE1_EXE_SCHEMA}-{platform}-{fingerprint}"
+
+        def executable_key(producer: dict, mode: str) -> str:
+            identity = {**executable_identity, "bootstrap": mode}
+            fingerprint = digest_document({
+                **closure, "identity": identity, "bootstrap": producer,
+            }, STAGE1_EXE_SCHEMA)
+            return f"{STAGE1_EXE_SCHEMA}-{platform}-{fingerprint}"
+
+        if bootstrap == "stage0":
+            result["stage1_exe_action_key"] = executable_key(
+                {"stage0": digest, "imports": bootstrap_sources}, "stage0",
+            )
+        if bootstrap == "seed" or seed_fallback:
+            regular_file(root / "bootstrap/stage1_seed.bc", "Stage-1 seed")
+            # The pinned bitcode has the legacy loader even after the Stage-0 pin moves.
+            legacy_sources = bootstrap_sources if stage0_version == "0.4.3" else stage1_import_hash(root, entry, legacy=True)
+            seed_key = executable_key({
+                "seed": tree_hash(root, ("bootstrap",), ()), "imports": legacy_sources,
+            }, "seed")
+            result["stage1_seed_exe_action_key"] = seed_key
+            if bootstrap == "seed":
+                result["stage1_exe_action_key"] = seed_key
     return result
 
 
@@ -1460,6 +1476,7 @@ def command_native_keys(args: argparse.Namespace) -> int:
             llvm_root=args.llvm_root,
             system_version=args.system_llvm_version,
             stage1_bootstrap=args.stage1_bootstrap,
+            stage1_seed_fallback=args.stage1_seed_fallback,
         )
         outputs = result
         if args.github_output:
@@ -1638,6 +1655,7 @@ def build_parser() -> argparse.ArgumentParser:
     native.add_argument("--llvm-root", type=Path)
     native.add_argument("--system-llvm-version")
     native.add_argument("--stage1-bootstrap", choices=("stage0", "seed"), default="stage0")
+    native.add_argument("--stage1-seed-fallback", action="store_true", help="also key a seed-bootstrapped Stage-1 executable")
     native.add_argument("--github-output", action="store_true")
     native.add_argument("--json", action="store_true")
     native.add_argument("--explain", action="store_true")
