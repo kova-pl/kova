@@ -44,6 +44,22 @@ class RuntimeLayoutTests(unittest.TestCase):
         bundled = source.split("fn resolve_bundled_path", 1)[1].split("\n}\n", 1)[0]
         self.assertIn("resolve_logical_runtime_import(st, suffix", bundled)
 
+    def test_native_build_resolves_installed_and_source_runtime_headers(self):
+        source = (ROOT / "compiler/host_project_build_link.keel").read_text(
+            encoding="utf-8"
+        )
+        lookup = source.split("fn hpb_runtime_include()", 1)[1].split("\n}\n", 1)[0]
+        self.assertIn('let header = "keel/runtime/rt_types.h"', lookup)
+        installed, checkout = lookup.split("let source = host_source_root()", 1)
+        self.assertIn("let installed = host_installed_root()", installed)
+        self.assertIn('let include = path_join(installed, "include")', installed)
+        self.assertIn("if hpb_is_file(path_join(include, header)) { return include }", installed)
+        self.assertIn('let include = path_join(source, "runtime/abi/include")', checkout)
+        source_check = checkout.index("if hpb_is_file(path_join(include, header)) { return include }")
+        legacy_path = checkout.index('let legacy = path_join(source, "include")')
+        self.assertLess(source_check, legacy_path)
+        self.assertIn('if hpb_is_file(path_join(legacy, header)) { legacy } else { "" }', checkout)
+
     def test_build_ci_and_loc_guard_reference_new_paths(self):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
         guard = (ROOT / "scripts" / "check_cpp_loc_guard.py").read_text(
