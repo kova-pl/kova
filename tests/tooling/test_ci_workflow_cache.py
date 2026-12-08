@@ -16,7 +16,7 @@ except ImportError:
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 DRAFT_PR_GUARD = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
-WINDOWS_LLVM_KEY = "windows-2022-x64-llvm-23.1.6-prebuilt-mt-v1"
+WINDOWS_SDK_KEY = "windows-x86_64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}"
 CACHE_DIR = "${{ runner.temp }}/kova-ci-cache"
 CAS_DIR = "${{ runner.temp }}/kova-ci-cas"
 OBJECT_DIR = "${{ runner.temp }}/kova-ci-objects"
@@ -167,7 +167,7 @@ class WorkflowCacheTests(unittest.TestCase):
     def assert_windows_sdk_key(self, steps):
         sdk = next(step for step in steps if step.get("id") == "llvm-cache")
         self.assertEqual(sdk["uses"], "actions/cache/restore@v5")
-        self.assertEqual(sdk["with"]["key"], WINDOWS_LLVM_KEY)
+        self.assertEqual(sdk["with"]["key"], WINDOWS_SDK_KEY)
 
     def test_native_object_caches_roll_across_revisions(self):
         prefix = "${{ steps.cache-keys.outputs.object_restore_prefix }}"
