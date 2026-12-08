@@ -352,6 +352,14 @@ lazy import std . bytes . { Bytes as Buffer }
         self.assertIn("kova-compiler-v1-linux-x86_64-Debug-", linux["compiler_action_key"])
         self.assertEqual(linux["cas_restore_prefix"], "kova-cas-v2-linux-x86_64-Debug-")
 
+    def test_keys_linkage_changes_only_exact_native_keys(self):
+        static = self.keys("--stage1-toolchain", "llvm-23", "--linkage", "static")
+        default = self.keys("--stage1-toolchain", "llvm-23", "--linkage", "default")
+        self.assertEqual(static["compiler_cache_key"], default["compiler_cache_key"])
+        self.assertEqual(static["stage1_objects_action_key"], default["stage1_objects_action_key"])
+        self.assertNotEqual(static["bridge_action_key"], default["bridge_action_key"])
+        self.assertNotEqual(static["runtime_action_key"], default["runtime_action_key"])
+
     def test_github_output_appends_when_environment_is_set(self):
         destination = self.root / "github-output"
         destination.write_text("prior=value\n")
@@ -421,7 +429,7 @@ class NativeKeysTests(RepositoryFixture):
         previous = baseline
         for relative in (
             "runtime/native/rt_carrier.c",
-            "runtime/abi/include/keel/runtime/rt_types.h",
+            "runtime/abi/include/keel/runtime/cache_fixture.h",
             "compiler/backend/llvm/bridge/llvm_bridge.cpp",
             "bootstrap/boot_from_kir.c",
             "tests/rt_c99/test_rt_carrier_sched.c",
@@ -543,6 +551,8 @@ class NativeKeysTests(RepositoryFixture):
         for keys in (static, default):
             self.assertRegex(keys["native_inputs"], r"^[0-9a-f]{64}$")
             self.assertRegex(keys["stage1_toolchain"], r"^[0-9a-f]{64}$")
+            self.assertEqual(keys["native_inputs"], keys["native_compat_digest"])
+            self.assertEqual(keys["stage1_toolchain"], keys["native_compat_digest"])
             self.assertTrue(
                 keys["bridge_action_key"].endswith("-" + keys["native_inputs"])
             )
@@ -560,7 +570,13 @@ class NativeKeysTests(RepositoryFixture):
             environment=environment,
         )
         self.assertEqual(static["stage1_toolchain"], after_native_edit["stage1_toolchain"])
-        self.assertNotEqual(static["native_inputs"], after_native_edit["native_inputs"])
+        self.assertEqual(static["native_inputs"], after_native_edit["native_inputs"])
+        self.assertEqual(
+            static["bridge_action_key"], after_native_edit["bridge_action_key"]
+        )
+        self.assertNotEqual(
+            static["runtime_action_key"], after_native_edit["runtime_action_key"]
+        )
 
     def test_explain_is_deterministic_and_names_cache_fields(self):
         sdk = self.make_sdk()

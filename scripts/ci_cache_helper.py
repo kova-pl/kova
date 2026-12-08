@@ -344,7 +344,9 @@ def system_llvm_version(
         return explicit
     if version := environment.get("LLVM_VERSION"):
         return version
-    llvm_config = environment.get("LLVM_CONFIG") or shutil.which("llvm-config")
+    llvm_config = environment.get("LLVM_CONFIG") or shutil.which(
+        "llvm-config", path=environment.get("PATH", "")
+    )
     if llvm_config:
         version = command_version(llvm_config, environment)
         if not version.startswith(("unavailable", "exit", "invalid", "empty")):
@@ -434,10 +436,11 @@ def compute_native_keys(
     arch: str,
     build_type: str,
     *,
-    linkage: str | None = "default",
+    linkage: str | None = None,
     llvm_root: Path | None = None,
     system_version: str | None = None,
     env: dict[str, str] | None = None,
+    environment: dict[str, str] | None = None,
 ) -> dict:
     if os_name not in OS_VALUES:
         raise CacheError(f"unsupported --os value: {os_name}")
@@ -445,14 +448,23 @@ def compute_native_keys(
         raise CacheError(f"unsupported --arch value: {arch}")
     if not build_type or "/" in build_type or "\\" in build_type:
         raise CacheError(f"invalid --build-type value: {build_type!r}")
-    environment = dict(os.environ if env is None else env)
-    mode = native_linkage(linkage, environment)
+    if env is not None and environment is not None:
+        raise CacheError("specify only one of env or environment")
+    selected_environment = env if env is not None else environment
+    selected_environment = dict(
+        os.environ if selected_environment is None else selected_environment
+    )
+    mode = native_linkage(linkage, selected_environment)
     sdk_root = Path(llvm_root) if llvm_root is not None else None
-    if sdk_root is None and environment.get("LLVM_ROOT"):
-        sdk_root = Path(environment["LLVM_ROOT"])
+    if (
+        sdk_root is None
+        and system_version is None
+        and selected_environment.get("LLVM_ROOT")
+    ):
+        sdk_root = Path(selected_environment["LLVM_ROOT"])
     musl_sysroot = ""
     if mode == "static":
-        musl_sysroot = environment.get("KOVA_MUSL_SYSROOT", "").strip()
+        musl_sysroot = selected_environment.get("KOVA_MUSL_SYSROOT", "").strip()
         if musl_sysroot:
             musl_sysroot = musl_sysroot.replace("\\", "/")
     compatibility = {
@@ -462,8 +474,10 @@ def compute_native_keys(
         "build_type": build_type,
         "linkage": mode,
         "musl_sysroot": musl_sysroot,
-        "host": native_host_identity(os_name, environment),
-        "sdk": native_sdk_identity(root, sdk_root, environment, system_version),
+        "host": native_host_identity(os_name, selected_environment),
+        "sdk": native_sdk_identity(
+            root, sdk_root, selected_environment, system_version
+        ),
         "build_config": native_config_digest(root),
     }
     compatible_digest = digest_document(
@@ -474,10 +488,7 @@ def compute_native_keys(
         f"{NATIVE_OBJECT_PREFIX}-{os_name}-{arch}-{compatible_digest}-"
     )
     object_action_key = f"{restore_prefix}{source_digest}"
-    native_inputs = digest_document(
-        {"compat": compatible_digest, "source": source_digest},
-        f"{NATIVE_KEY_SCHEMA}/inputs",
-    )
+    native_inputs = compatible_digest
     result = compute_keys(root, os_name, arch, build_type)
     result.update(stage1_keys(root, result, compatible_digest))
     result.update({
@@ -495,9 +506,19 @@ def compute_native_keys(
     return result
 
 
+def native_keys(
+    root: Path,
+    os_name: str,
+    arch: str,
+    build_type: str,
+    **kwargs: object,
+) -> dict:
+    return compute_native_keys(root, os_name, arch, build_type, **kwargs)
+
+
 def native_keys_explain(result: dict) -> str:
     return (
-        f"native-keys mode={result['mode']} "
+        f"mode={result['mode']} "
         f"object_restore_prefix={result['object_restore_prefix']} "
         f"object_action_key={result['object_action_key']} "
         f"bridge={result['bridge_action_key']} "
@@ -1293,13 +1314,18 @@ def command_native_keys(args: argparse.Namespace) -> int:
         outputs = result
         if args.github_output:
             emit_outputs(outputs, True)
+            if args.explain:
+                print(native_keys_explain(result))
         elif args.json:
             print(json.dumps(outputs, sort_keys=True, indent=2))
+            if args.explain:
+                print(native_keys_explain(result), file=sys.stderr)
         else:
-            for key, value in outputs.items():
-                print(f"{key}={value}")
-        if args.explain:
-            print(native_keys_explain(result))
+            if args.explain:
+                print(native_keys_explain(result))
+            else:
+                for key, value in outputs.items():
+                    print(f"{key}={value}")
         return 0
     except (OSError, CacheError, bootstrap_lock.BootstrapError) as error:
         print(f"ci_cache_helper: {error}", file=sys.stderr)

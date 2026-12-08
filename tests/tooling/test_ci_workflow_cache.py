@@ -90,10 +90,15 @@ class WorkflowCacheTests(unittest.TestCase):
             "Pack the CTest inputs", "Test the public Stage-1 compiler and native libraries",
         ))
         keys = by_id["cache-keys"]
-        is_ci = '--stage1-toolchain "$native_inputs"' in keys["run"]
-        self.assertIn('ci_cache_helper.py keys --os "$CACHE_OS" --arch "$CACHE_ARCH"', keys["run"])
-        self.assertIn("--build-type Release --github-output", keys["run"])
+        is_ci = any("cache-stage1-objects" == step.get("id") for step in steps)
+        self.assertIn('ci_cache_helper.py native-keys', keys["run"])
+        self.assertIn('--os "$CACHE_OS" --arch "$CACHE_ARCH"', keys["run"])
+        self.assertIn("--build-type Release", keys["run"])
+        self.assertIn('--llvm-root "$LLVM_ROOT"', keys["run"])
+        self.assertIn("--github-output --explain", keys["run"])
         self.assertIn("runner.os == 'Windows' && 'python' || 'python3'", keys["run"])
+        self.assertNotIn("NATIVE_CONFIG_HASH", keys["run"])
+        self.assertNotIn("NATIVE_CONFIG_HASH", keys.get("env", {}))
         self.assertEqual(keys["env"]["KEEL_GLOBAL_CACHE_DIR"], CAS_DIR)
         self.assertIn("KEEL_GLOBAL_CACHE_DIR=%s", keys["run"])
         self.assertIn("KEEL_CGU_CACHE=1", keys["run"])
@@ -109,10 +114,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 self.assertEqual(restore["with"]["path"], path)
                 key = restore["with"]["key"]
                 self.assertIn(f"steps.cache-keys.outputs.{layer.replace('-', '_')}_action_key", key)
-                if is_ci:
-                    self.assertNotIn("runtime_action_key", key)
-                else:
-                    self.assertIn("steps.cache-keys.outputs.native_inputs", key)
+                self.assertNotIn("native_inputs", key)
                 self.assertIn(f"ci_cache_helper.py restore --layer {layer}", verify["run"])
                 self.assertIn("--github-output", verify["run"])
                 self.assertEqual(verify["env"]["CACHE_KEY"], key)
@@ -139,7 +141,11 @@ class WorkflowCacheTests(unittest.TestCase):
             "key": "${{ steps.cache-keys.outputs." + prefix + "cas_action_key }}",
             "restore-keys": "${{ steps.cache-keys.outputs." + prefix + "cas_restore_prefix }}",
         })
-        self.assertLess(steps.index(cas), steps.index(build))
+        if is_ci:
+            self.assertLess(steps.index(cas), steps.index(build))
+        else:
+            self.assertLess(steps.index(build), steps.index(cas))
+            self.assertLess(steps.index(cas), steps.index(handoff))
         prune = by_id["prune-cas"]
         budget = '"${CAS_MAX_MB:-768}"' if is_ci else "480"
         self.assertIn('ci_cache_helper.py prune-cas --cas-dir "$KEEL_GLOBAL_CACHE_DIR" '
@@ -152,6 +158,17 @@ class WorkflowCacheTests(unittest.TestCase):
             self.assertLess(steps.index(save), steps.index(handoff))
         else:
             self.assertLess(steps.index(handoff), steps.index(prune))
+        summary = next(step for step in steps if step.get("name") == "Report cache hits")
+        self.assertIn("mode=$MODE", summary["run"])
+        self.assertIn("object_action_key=$OBJECT_ACTION_KEY", summary["run"])
+        self.assertIn("bridge=$BRIDGE_ACTION_KEY", summary["run"])
+        self.assertIn("runtime=$RUNTIME_ACTION_KEY", summary["run"])
+        if is_ci:
+            self.assertLess(steps.index(cas), steps.index(summary))
+            self.assertLess(steps.index(summary), steps.index(build))
+        else:
+            self.assertLess(steps.index(cas), steps.index(summary))
+            self.assertLess(steps.index(summary), steps.index(handoff))
 
     def assert_cache_save(self, steps, path, key, preparer, *, bootstrap_provenance=False):
         save = next(step for step in steps if step.get("uses") == "actions/cache/save@v5"
@@ -179,7 +196,13 @@ class WorkflowCacheTests(unittest.TestCase):
         self.assertNotRegex(workflow_text, r"brew (?:install|--prefix) [^\n]*\b(?:llvm|lld)\b")
 
         jobs = load_workflow(path)["jobs"]
-        nightly = load_workflow(WORKFLOWS / "nightly.yml")["jobs"]
+        nightly_path = WORKFLOWS / "nightly.yml"
+        nightly_text = nightly_path.read_text(encoding="utf-8")
+        nightly = load_workflow(nightly_path)["jobs"]
+        self.assertIn("ci_cache_helper.py native-keys", nightly_text)
+        self.assertNotIn("dpkg-query", nightly_text)
+        self.assertNotIn("llvm-23.1.6-prebuilt-mt-v1", nightly_text)
+        self.assertNotIn("brew --prefix llvm@23)/bin/llvm-config", nightly_text)
         targets = {
             "linux-x86_64": ("linux-x64", ("build", "tests", "extras", "cold-seed")),
             "macos-arm64": ("macos-arm64", ("build",)),
@@ -212,9 +235,10 @@ class WorkflowCacheTests(unittest.TestCase):
                     if suffix == "build":
                         fingerprint = next(step for step in steps if step.get("id") == "cache-keys")
                         self.assertLess(steps.index(fetch), steps.index(fingerprint))
-                        for source in ("toolchain-sdk.lock.json", "sdk-metadata.json", ".kova-sdk-sha256",
-                                       '"$CC" --version', '"$CXX" --version', "$VCToolsVersion"):
-                            self.assertIn(source, fingerprint["run"])
+                        self.assertIn("ci_cache_helper.py native-keys", fingerprint["run"])
+                        self.assertIn('--llvm-root "$LLVM_ROOT"', fingerprint["run"])
+                        self.assertIn("--linkage", fingerprint["run"])
+                        self.assertNotIn("NATIVE_CONFIG_HASH", fingerprint["run"])
                         if platform != "windows-x64":
                             tools = next(step for step in steps if step.get("name") == "Set up pinned Clang tools")
                             for tool in ("llvm-ar", "llvm-objdump", "llvm-strip", "llvm-dwarfdump"):
@@ -239,19 +263,41 @@ class WorkflowCacheTests(unittest.TestCase):
                     steps = jobs[build_job]["steps"]
                     launcher = "sccache" if platform == "windows-x64" else "ccache"
                     cache = next(s for s in steps if s.get("name") == "Restore the C/C++ object cache")
+                    save = next(s for s in steps if s.get("name") == "Save the C/C++ object cache")
                     config = next(s for s in steps if s.get("name") == f"Configure {launcher}")
                     build = next(s for s in steps if s.get("name") == "Configure and build")
+                    handoff = next(s for s in steps if s.get("name") in (
+                        "Pack the CTest inputs",
+                        "Test the public Stage-1 compiler and native libraries",
+                    ))
                     keys = next(s for s in steps if s.get("id") == "cache-keys")
-                    self.assertIn('"$CACHE_OS" "$CACHE_ARCH" "$native_inputs"', keys["run"])
-                    self.assertEqual(cache["uses"], "actions/cache@v5")
+                    self.assertIn("ci_cache_helper.py native-keys", keys["run"])
+                    self.assertIn("--explain", keys["run"])
+                    self.assertEqual(cache["uses"], "actions/cache/restore@v5")
+                    self.assertEqual(cache["id"], "restore-objects")
                     self.assertEqual(cache["with"]["path"], OBJECT_DIR)
+                    self.assertEqual(
+                        cache["with"]["key"],
+                        "${{ steps.cache-keys.outputs.object_action_key }}",
+                    )
                     self.assertEqual(cache["with"]["restore-keys"], prefix)
-                    revision = "github.sha" if workflow == "ci" else "needs.plan.outputs.source-commit"
-                    self.assertEqual(cache["with"]["key"], prefix + "${{ github.workflow }}-"
-                                     + "${{ " + revision + " }}")
+                    self.assertEqual(save["uses"], "actions/cache/save@v5")
+                    self.assertEqual(save["with"]["path"], OBJECT_DIR)
+                    self.assertEqual(save["with"]["key"], cache["with"]["key"])
+                    self.assertEqual(
+                        save["if"], "steps.restore-objects.outputs.cache-hit != 'true'"
+                    )
+                    self.assertIs(save["continue-on-error"], True)
                     self.assertEqual(config["env"][f"{launcher.upper()}_DIR"], OBJECT_DIR)
                     self.assertLess(steps.index(cache), steps.index(config))
                     self.assertLess(steps.index(config), steps.index(build))
+                    self.assertLess(steps.index(build), steps.index(save))
+                    self.assertLess(steps.index(save), steps.index(handoff))
+                    self.assertFalse(any(
+                        step.get("uses") == "actions/cache@v5"
+                        and step.get("with", {}).get("path") == OBJECT_DIR
+                        for step in steps
+                    ))
                     for lang in ("C", "CXX"):
                         self.assertIn(f"-DCMAKE_{lang}_COMPILER_LAUNCHER={launcher}", build["run"])
 
