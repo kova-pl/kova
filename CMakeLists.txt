@@ -447,7 +447,7 @@ add_library(keel_rt_sys_objects OBJECT
     src/runtime/rt_os_crypto.c
     src/runtime/rt_debug.c
 )
-if(_keel_musl_triple)
+if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     # The static-musl runtime must bind OpenSSL symbols at link time; dlopen is
     # unavailable in these generated executables.
     target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)
@@ -458,7 +458,7 @@ add_library(keel_rt_compact_objects OBJECT
     src/runtime/keel_rt.c src/runtime/rt_debug.c src/runtime/rt_host_os.c)
 if(MSVC)
     set_source_files_properties(src/runtime/rt_host_os.c PROPERTIES COMPILE_OPTIONS "/W3")
-else()
+elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
     set_source_files_properties(src/runtime/rt_host_os.c PROPERTIES COMPILE_OPTIONS "-Wall;-Wextra;-Werror")
 endif()
 target_compile_definitions(keel_rt_compact_objects PRIVATE KEEL_RT_COMPACT=1)
@@ -522,7 +522,7 @@ if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86
     target_sources(keel_rt PRIVATE ${_keel_rt_native_leaf_objects})
     target_sources(keel_rt_sys PRIVATE ${_keel_rt_native_leaf_objects})
 endif()
-if(_keel_musl_triple)
+if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     # Generated musl binaries link libkeel_rt.a followed by
     # libkeel_crypto_rt.a. Export the SDK's libcrypto archive under that name
     # so OpenSSL objects are pulled only when a user program references them.
@@ -539,7 +539,7 @@ if(_keel_musl_triple)
         IMPORTED_LOCATION "${_keel_crypto_archive}"
         INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/include")
     add_dependencies(keel_crypto_rt keel_crypto_rt_stage)
-else()
+elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
     # Non-musl packages and older compiler drivers carry this archive name.
     # Keep a symbol-free object so native librarians can produce it.
     set(_keel_crypto_compat_source "${CMAKE_CURRENT_BINARY_DIR}/keel_crypto_compat.c")

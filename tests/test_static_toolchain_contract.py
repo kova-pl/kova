@@ -180,9 +180,9 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
             cmake,
         )
         crypto = re.search(
-            r"if\(_keel_musl_triple\)\n"
+            r"if\(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR\)\n"
             r"    # Generated musl binaries link libkeel_rt\.a followed by\n"
-            r"(.*?)\nelse\(\)",
+            r"(.*?)\nelseif\(NOT KEEL_PREBUILT_RUNTIME_DIR\)",
             cmake,
             re.DOTALL,
         )
