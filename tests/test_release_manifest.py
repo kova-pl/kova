@@ -250,6 +250,28 @@ class ManifestTests(unittest.TestCase):
         self.assertIn(debug_tar.name, records)
         self.assertIn(win_debug_zip.name, records)
 
+    def test_linux_sdk_archive_allows_only_named_openssl_licenses(self):
+        make_bundle(self.directory)
+        target = "linux-aarch64"
+        licenses = {
+            "{root}/share/licenses/OpenSSL-LICENSE.txt": b"OpenSSL license",
+            "{root}/share/licenses/OpenSSL.txt": b"OpenSSL license",
+        }
+        write_archive(self.directory, VERSION, target, extra=licenses)
+        refresh_checksums(self.directory)
+        result = self.publish()
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+        licenses["{root}/share/licenses/rogue.bin"] = b"forbidden"
+        write_archive(self.directory, VERSION, target, extra=licenses)
+        refresh_checksums(self.directory)
+        result = self.publish()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(
+            "forbidden non-whitelist member: "
+            f"'kova-{VERSION}-{target}/share/licenses/rogue.bin'", result.stderr,
+        )
+
     def test_forbidden_non_whitelist_members_rejected_in_sdk_archives(self):
         for bad_member in (
             "{root}/lib/libLLVM.dylib",
