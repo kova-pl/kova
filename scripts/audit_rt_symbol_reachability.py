@@ -15,7 +15,6 @@ from check_rt_abi_parity import ROOT, nm_definitions, normalize, object_format
 
 BUCKETS = ("seed_only", "shared", "production_only", "unreferenced_or_internal")
 PRODUCTION_TREES = ("compiler", "std", "runtime", "tests")
-RUNTIME_TREES = ("runtime", "rt")
 IDENT = r"[A-Za-z_]\w*"
 COMMENTS = r"//[^\n]*|/\*[\s\S]*?\*/"
 QUOTED = r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])*'|`[^`]*`'''
@@ -148,12 +147,7 @@ def c_inventory(root):
 
 def kova_exports(root):
     exports = set()
-    paths = {
-        path
-        for tree in RUNTIME_TREES
-        for path in (root / tree).rglob("c_abi_exports.keel")
-    }
-    for path in sorted(paths):
+    for path in sorted((root / "runtime").rglob("c_abi_exports.keel")):
         source = mask_comments(read_text(path))
         exports.update(match["alias"] or match["name"] for match in KOVA_EXPORT.finditer(source))
         for match in KOVA_EXTERN.finditer(source):

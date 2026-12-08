@@ -38,7 +38,7 @@ Sanitizer findings terminate the test with a failure; none are suppressed.
 
 For instrumentation evidence, inspect `compile_commands.json` in each build
 directory, and build with `--verbose` to inspect the final link command.
-The `rt_bytes.c.o` member under `CMakeFiles/keel_rt_sanitizer.dir/src/runtime/`
+The `rt_bytes.c.o` member under `CMakeFiles/keel_rt_sanitizer.dir/runtime/native/`
 must reference `__asan_*` and `__ubsan_*` symbols in the ASan+UBSan build, or
 `__tsan_*` symbols in the TSan build (`nm -u` can show these references).
 

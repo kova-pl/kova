@@ -83,12 +83,15 @@ try {
         & python (Join-Path $root 'scripts/build_sysroot_stubs.py') --output-dir (Join-Path $lib 'sysroot') --target windows-x86_64
         if ($LASTEXITCODE -ne 0) { throw "Failed to populate Windows sysroot stubs ($LASTEXITCODE)." }
     }
-    foreach ($asset in @('std', 'x', 'include', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
+    foreach ($asset in @('std', 'x', 'README.md', 'LICENSE', 'LICENSE-APACHE', 'LICENSE-MIT')) {
         $assetPath = Join-Path $root $asset
         if (Test-Path -LiteralPath $assetPath) {
             Copy-Item -LiteralPath $assetPath -Destination $package -Recurse
         }
     }
+    $include = Join-Path $package 'include'
+    New-Item -ItemType Directory -Force -Path $include | Out-Null
+    Copy-Item -LiteralPath (Join-Path $root 'runtime/abi/include/keel') -Destination $include -Recurse
 
     $forbidden = Get-ChildItem -LiteralPath $package -Recurse -File | Where-Object {
         $_.Extension -in @('.dll', '.pdb', '.so', '.dylib', '.bc') -or $_.Name -like '*llvm_bridge*'

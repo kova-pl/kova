@@ -625,7 +625,7 @@ def _cas_category(relative: PurePosixPath) -> str:
         return "index_journal"
     if top == "p":
         return "shared_persistent"
-    if top == "rt":
+    if top in {"rt", "runtime"}:
         return "runtime_old_code"
     if top in {"toolchain", "toolchains", "toolchain-pin", "toolchain_pin"}:
         return "toolchain_pin"

@@ -5,7 +5,7 @@ Reconciling a merge or rebase that touches Keel headers, source membership or te
 ## INVARIANTS & FORBIDDEN_ANTIPATTERNS
 
 - Resolve in the integration worktree. Compare both sides and the base before selecting a contract. Check each proposed resolution against the assigned `write_set`; surface any needed out-of-scope edit before proceeding.
-- Settle the header contract first, especially C linkage, type layout and ownership in `include/keel/runtime/`. Reconcile definitions and native/generated callers next. Then reconcile CMake source membership, link dependencies and test registration. Preserve both parents' independent changes.
+- Settle the header contract first, especially C linkage, type layout and ownership in `runtime/abi/include/keel/runtime/`. Reconcile definitions and native/generated callers next. Then reconcile CMake source membership, link dependencies and test registration. Preserve both parents' independent changes.
 - Keep `keel_rt`'s core/sys object composition and the separate Wasm archive wiring coherent. Compare presets when the conflict affects configuration. Stage only reviewed paths within `write_set`.
 
 ## CANONICAL_COMMANDS

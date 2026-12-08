@@ -105,7 +105,9 @@ if [[ -d "$build/sysroot" ]]; then
 elif [[ "${KOVA_SKIP_SYSROOT_STUBS:-0}" != "1" ]] && { [[ "$target" == macos-arm64 ]] || [[ -n "${KOVA_MUSL_SYSROOT:-}" ]] || [[ -d "/usr/lib/${arch}-linux-musl" ]]; }; then
     python3 "$root/scripts/build_sysroot_stubs.py" --output-dir "$package/lib/sysroot" --target "$target"
 fi
-cp -R "$root/std" "$root/x" "$root/include" "$package/"
+cp -R "$root/std" "$root/x" "$package/"
+mkdir -p "$package/include"
+cp -R "$root/runtime/abi/include/keel" "$package/include/"
 for asset in README.md LICENSE LICENSE-APACHE LICENSE-MIT; do
     [[ -f "$root/$asset" ]] && cp "$root/$asset" "$package/"
 done

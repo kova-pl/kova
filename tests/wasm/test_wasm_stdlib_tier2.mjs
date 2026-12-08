@@ -537,7 +537,7 @@ test("Tier 2 WebAssembly stdlib", async t => {
   await t.test("canonical WASIp2 clock, randomness and allocator ABI", async () => {
     const wasiObject = join(work, "rt_wasip2.o")
     const wasmPath = join(work, "wasi-shim.wasm")
-    run(clang, [...wasmFlags, `-I${join(root, "include")}`, "-c",
+    run(clang, [...wasmFlags, `-I${join(root, "runtime/abi/include")}`, "-c",
       join(root, "runtime/native/rt_wasip2.c"), "-o", wasiObject], work)
     const exports = ["keel_monotonic_now_ns", "keel_wall_now_ns", "keel_crypto_random_buffer",
       "keel_bytes_create_owned", "keel_bytes_destroy", "keel_bytes_len", "keel_bytes_data"]

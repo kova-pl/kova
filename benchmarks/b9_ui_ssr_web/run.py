@@ -259,7 +259,7 @@ def build_ssr(tools, inputs, work, env):
         backend = [inputs["libkeel_view_backend"], inputs["libkeel_common"]]
     else:
         backend = sorted((ROOT / "src/view_backend").glob("*.cpp"))
-    command([tools["clang++"], "-std=c++20", "-O3", "-DNDEBUG", "-I", ROOT / "include",
+    command([tools["clang++"], "-std=c++20", "-O3", "-DNDEBUG", "-I", ROOT / "runtime/abi/include",
              sources / "keel_ssr_bench.cpp", *backend, "-o", work / "keel-ssr"],
             cwd=work, env=env, timeout=120)
     command([tools["go"], "build", "-trimpath", "-o", work / "go-ssr", sources / "go_ssr.go"],

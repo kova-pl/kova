@@ -4,9 +4,9 @@ Editing a C runtime entry point, C++ caller, generated call, or native runtime l
 
 ## INVARIANTS & FORBIDDEN_ANTIPATTERNS
 
-- C11 runtime sources live in `src/runtime/`. C++23 callers use the C-linkage declarations under `include/keel/runtime/`. Check compiler-facing declarations in `include/keel/runtime/rt_keel_abi.h` and lowering in `src/codegen/llvm_backend.cpp` when generated code calls the entry.
+- C11 runtime sources live in `runtime/native/`. C++23 callers use the C-linkage declarations under `runtime/abi/include/keel/runtime/`. Check compiler-facing declarations in `runtime/abi/include/keel/runtime/rt_keel_abi.h` and lowering in `src/codegen/llvm_backend.cpp` when generated code calls the entry.
 - `keel_rt` already includes the `keel_rt_core_objects` and `keel_rt_sys_objects`. Check the intended consumer before adding another archive with overlapping objects. `keel_rt_wasm` builds separate Wasm archives.
-- Match widths, alignment, layout, calling convention and pointer lifetimes across all declarations. The `keel_str_value_*` compiler entry points in `include/keel/runtime/rt_types.h` use explicit addresses. Keep C-string scratch storage live through the call and preserve the owner of borrowed island values.
+- Match widths, alignment, layout, calling convention and pointer lifetimes across all declarations. The `keel_str_value_*` compiler entry points in `runtime/abi/include/keel/runtime/rt_types.h` use explicit addresses. Keep C-string scratch storage live through the call and preserve the owner of borrowed island values.
 - Keep C++ exceptions within C++ and pair handles or allocations with their owning runtime's release API.
 
 ## CANONICAL_COMMANDS

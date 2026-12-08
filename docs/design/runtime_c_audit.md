@@ -8,7 +8,7 @@ Run `python3 scripts/check_c_runtime_loc.py` from the repository root for the pe
 
 ## How to check callers
 
-Build the native, compact, observation and Wasm archives, then collect their external definitions with `llvm-nm --defined-only --extern-only --print-file-name`. Check candidate names against all tracked paths with `git grep -w <symbol>`. Include the undefined symbol list from `llvm-nm --undefined-only bootstrap/stage1_seed.bc` and the textual seed in that review. Search `stage1/` for both specific symbol names and lowering code that constructs symbol families. Check platform branches and public headers before treating a missing local archive symbol as dead.
+Build the native, compact, observation and Wasm archives, then collect their external definitions with `llvm-nm --defined-only --extern-only --print-file-name`. Check candidate names against all tracked paths with `git grep -w <symbol>`. Include the undefined symbol list from `llvm-nm --undefined-only bootstrap/stage1_seed.bc` and the textual seed in that review. Search `compiler/` for both specific symbol names and lowering code that constructs symbol families. Check platform branches and public headers before treating a missing local archive symbol as dead.
 
 | Area | RT-1 decision |
 | --- | --- |
@@ -26,14 +26,14 @@ with `--max-lines 39591`.
 
 | Runtime path or inventory | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| `src/runtime/rt_mem_legacy.c` | 541 | 272 | −269 |
-| `src/runtime/rt_types_legacy.c` | 365 | 132 | −233 |
-| `src/runtime/rt_obs_stub.c` | 1,436 | 1,428 | −8 |
-| `src/runtime/rt_collections.c` | 333 | 281 | −52 |
-| `src/runtime/rt_io.c` | 3,300 | 3,049 | −251 |
-| `src/runtime/rt_debug.c` | 1,354 | 1,354 | 0 |
-| `src/runtime/rt_mem_arena.c` | 1,432 | 1,431 | −1 |
-| `src/runtime/rt_types_core.c` | 663 | 674 | +11 |
+| `runtime/native/rt_mem_legacy.c` | 541 | 272 | −269 |
+| `runtime/native/rt_types_legacy.c` | 365 | 132 | −233 |
+| `runtime/native/rt_obs_stub.c` | 1,436 | 1,428 | −8 |
+| `runtime/native/rt_collections.c` | 333 | 281 | −52 |
+| `runtime/native/rt_io.c` | 3,300 | 3,049 | −251 |
+| `runtime/native/rt_debug.c` | 1,354 | 1,354 | 0 |
+| `runtime/native/rt_mem_arena.c` | 1,432 | 1,431 | −1 |
+| `runtime/native/rt_types_core.c` | 663 | 674 | +11 |
 | **All C sources** | **34,382** | **33,579** | **−803** |
 | Private headers and includes | 1,003 | 977 | −26 |
 | Public headers | 5,233 | 5,035 | −198 |
@@ -50,9 +50,9 @@ with `--max-lines 39591`.
 
 | Stage-1 call sites | Kova migration |
 | --- | --- |
-| `stage1/obs_client.keel` `obs_encode_frame`, `obs_decode_frame`, and `obs_client_ring_slice` | Start with header fields and validation from `rt.obs.wire`. Share ring-window accounting with `rt.obs.event_ring` and the existing `stage1/obs_capture_adapter.keel` integration. Keep the CRC, legacy reply decoding and lease replay behavior covered by the wire fixtures. |
-| `stage1/obs_client.keel` `obs_uds_identify` and `obs_uds_exchange`, plus `stage1/host_obs_cli.keel` `hoc_unix_exchange` | Move framing and the deadline loop onto `rt.io.reactor` and `rt.sys` after providing directory-relative connect and peer-identity primitives with the current Darwin and Linux behavior. Preserve the pinned directory, pre/post identity checks and cancellation cleanup. |
-| `stage1/host_obs_cli.keel` `hoc_connect` and `stage1/obs_mtls.keel` `obs_mtls_accept_fd` | Replace the one-worker C scope used for deadlines with `rt.io.reactor` and `rt.io.in_flight_op` as the socket backends gain equivalent cancellation and completion ownership. Keep the existing TLS authentication and deadline fixtures as gates. |
+| `compiler/obs_client.keel` `obs_encode_frame`, `obs_decode_frame`, and `obs_client_ring_slice` | Start with header fields and validation from `rt.obs.wire`. Share ring-window accounting with `rt.obs.event_ring` and the existing `compiler/obs_capture_adapter.keel` integration. Keep the CRC, legacy reply decoding and lease replay behavior covered by the wire fixtures. |
+| `compiler/obs_client.keel` `obs_uds_identify` and `obs_uds_exchange`, plus `compiler/host_obs_cli.keel` `hoc_unix_exchange` | Move framing and the deadline loop onto `rt.io.reactor` and `rt.sys` after providing directory-relative connect and peer-identity primitives with the current Darwin and Linux behavior. Preserve the pinned directory, pre/post identity checks and cancellation cleanup. |
+| `compiler/host_obs_cli.keel` `hoc_connect` and `compiler/obs_mtls.keel` `obs_mtls_accept_fd` | Replace the one-worker C scope used for deadlines with `rt.io.reactor` and `rt.io.in_flight_op` as the socket backends gain equivalent cancellation and completion ownership. Keep the existing TLS authentication and deadline fixtures as gates. |
 | `stage1/state.keel`, `stage1/lexer.keel` and `stage1/parser.keel` callers of the `stage1/runtime_abi.keel` vector wrappers | Start with one bounded scratch table. Move its arena ownership through `rt.mem.arena` and its operations to `std.collections.Vec`. Check handle aliasing, cleanup and OOM behavior before applying the change to other tables. Removing the old C entry points requires a separate seed refresh. |
 
 ## RT-7
@@ -62,7 +62,7 @@ from the starting revision `1091cec1` and after the Stage-1 migration.
 
 | Runtime path or inventory | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| `src/runtime/rt_obs_stub.c` | 1,428 | 1,428 | 0 |
+| `runtime/native/rt_obs_stub.c` | 1,428 | 1,428 | 0 |
 | `runtime/abi/include/keel/runtime/rt_obs_stub.h` | 456 | 456 | 0 |
 | All C sources | 32,959 | 32,959 | 0 |
 | Private headers and includes | 1,006 | 1,006 | 0 |
@@ -93,9 +93,9 @@ Counts come from `python3 scripts/check_c_runtime_loc.py`.
 
 | Runtime path or inventory | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| `src/runtime/rt_obs_stub.c` | 1,428 | 1,225 | −203 |
+| `runtime/native/rt_obs_stub.c` | 1,428 | 1,225 | −203 |
 | `runtime/abi/include/keel/runtime/rt_obs_stub.h` | 456 | 434 | −22 |
-| `src/runtime/rt_host_os.c` | 842 | 843 | +1 |
+| `runtime/native/rt_host_os.c` | 842 | 843 | +1 |
 | **All C sources** | **33,199** | **32,997** | **−202** |
 | Private headers and includes | 1,006 | 1,006 | 0 |
 | Public headers | 5,042 | 5,020 | −22 |
@@ -106,9 +106,9 @@ Counts come from `python3 scripts/check_c_runtime_loc.py`.
 | Daemon audit | `stage1/obs_audit.keel` now owns the durable append path: `flock`, `lseek`, `pread`, `ftruncate`, append-only `write`, file and directory `fsync`, incomplete-tail repair, and failure rollback all use `rt.sys.posix`. `stage1/obsd_main.keel` passes the checked directory and file descriptors to `obs_audit_append_fd`; `stage1/obs_server.keel` no longer exposes a C-backed audit helper. `keel_rt_host_audit_open` adds `O_APPEND` so the append fd is kernel-serialized after the lock is acquired. |
 | Daemon shutdown | The daemon uses `keel_signal_watch_shutdown` and `keel_signal_wait_current` instead of the retired C stop flag. The exported `keel_obs_install_stop_signals` and `keel_obs_stop_requested` interfaces and their POSIX signal handler are deleted. |
 | Predicate VM | The exported `keel_obs_pred_verify` and `keel_obs_pred_eval` ABI is retired; `rt.obs.pred_vm` remains the public evaluator. The observation stub keeps private `obs_pred_verify` and `obs_pred_eval` helpers because the still-live C `keel_obs_emit` path evaluates plans internally. The C-only predicate tests are deleted. |
-| Audit tests | The C-only audit append, torn-tail, file-size-limit, fork, signal, and shutdown tests are deleted. Keel audit coverage now runs through `stage1/obs_audit.keel` and the obsd end-to-end fixture, including empty appends, permission rejection, symlink and directory rejection, torn-tail repair, and no-complete-record repair. |
-| Residual C engine | `keel_obs_wire_crc32`, `keel_obs_init`, `keel_obs_destroy`, `keel_obs_worker_tick`, `keel_obs_emit`, `keel_obs_health`, `keel_obs_request`, `keel_obs_listen`, `keel_obs_serve_once`, `keel_obs_uds_identify`, and `keel_obs_uds_exchange` remain. The B12 observation bridge, the mTLS test fixture, `tests/rt_c99/test_rt_obs_stub.c`, the Windows transport, and the pinned UDS calls in `stage1/obs_client.keel` still call them. Moving the UDS framing onto `rt.io.reactor` and `rt.sys` remains an RT-3 follow-up because the corresponding cancellation and peer-identity primitives are not yet available. |
-| Legacy files | `src/runtime/rt_mem_legacy.c` (272 lines) and `src/runtime/rt_types_legacy.c` (134 lines) were re-audited and retained. Their remaining exports still have seed, Stage-1, stdlib, runtime, or test callers. |
+| Audit tests | The C-only audit append, torn-tail, file-size-limit, fork, signal, and shutdown tests are deleted. Keel audit coverage now runs through `compiler/obs_audit.keel` and the obsd end-to-end fixture, including empty appends, permission rejection, symlink and directory rejection, torn-tail repair, and no-complete-record repair. |
+| Residual C engine | `keel_obs_wire_crc32`, `keel_obs_init`, `keel_obs_destroy`, `keel_obs_worker_tick`, `keel_obs_emit`, `keel_obs_health`, `keel_obs_request`, `keel_obs_listen`, `keel_obs_serve_once`, `keel_obs_uds_identify`, and `keel_obs_uds_exchange` remain. The B12 observation bridge, the mTLS test fixture, `tests/rt_c99/test_rt_obs_stub.c`, the Windows transport, and the pinned UDS calls in `compiler/obs_client.keel` still call them. Moving the UDS framing onto `rt.io.reactor` and `rt.sys` remains an RT-3 follow-up because the corresponding cancellation and peer-identity primitives are not yet available. |
+| Legacy files | `runtime/native/rt_mem_legacy.c` (272 lines) and `runtime/native/rt_types_legacy.c` (134 lines) were re-audited and retained. Their remaining exports still have seed, Stage-1, stdlib, runtime, or test callers. |
 
 The Stage-0 seed still imports `keel_obs_uds_identify`,
 `keel_obs_uds_exchange`, and `keel_rt_host_audit_write`. Those entry points

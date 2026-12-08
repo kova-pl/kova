@@ -10,7 +10,7 @@ Kova uses two independent native artifacts and a fixed Stage-0 anchor:
 2. **Plan A** publishes the LLVM bridge as the prebuilt `kova-native-sdk`, so
    `compiler/backend/llvm/bridge/` can be consumed by Rust, Zig and Kova workflows without
    rebuilding LLVM or its static dependencies.
-3. **Stage 1** is built from `stage1/` with the fixed Stage-0 compiler and the
+3. **Stage 1** is built from `compiler/` with the fixed Stage-0 compiler and the
    selected native SDK.
 4. **Stage 2** is the final compiler, built by Stage 1 from the same sources.
 
@@ -106,7 +106,7 @@ mode of every file in the configured slices:
 | Cache | Inputs | Rebuild consequence |
 | --- | --- | --- |
 | `compiler_cache_key` | `compiler/`, `compiler/backend/llvm/bridge/`, `bootstrap.lock` | rebuild compiler stages when changed |
-| `runtime_cache_key` | `src/runtime/`, `runtime/abi/include/keel/runtime/` | rebuild `libkeel_rt` when changed |
+| `runtime_cache_key` | `runtime/native/`, `runtime/abi/include/keel/runtime/` | rebuild `libkeel_rt` when changed |
 
 The working-tree overlay includes staged, unstaged, added, deleted, renamed,
 symlink and executable-bit changes. Ignored artifacts (including build outputs
@@ -138,7 +138,7 @@ CI sequence:
    new receipt.
 
 The runtime cache must never depend on a compiler cache key and vice versa.
-Changing only `src/runtime/` must not rebuild Stage 1 or the bridge.
+Changing only `runtime/native/` must not rebuild Stage 1 or the bridge.
 
 ## Kova test discovery
 
@@ -169,7 +169,7 @@ The signal suite uses its existing Bash harness to link the C fixture.
 
 The bootstrap work intentionally ships as tooling, tests and documentation
 only. It does not edit `CMakeLists.txt`, workflows, `stage1/` or
-`src/runtime/`. A follow-up integration change can consume the lock and cache
+`runtime/native/`. A follow-up integration change can consume the lock and cache
 outputs without reworking these contracts.
 
 ## Verification

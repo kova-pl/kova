@@ -675,7 +675,7 @@ if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64)$")
         list(APPEND _keel_rt_leaf_flags -mno-outline-atomics)
     endif()
-    set(_keel_rt_arch_dir "${CMAKE_CURRENT_SOURCE_DIR}/rt/arch")
+    set(_keel_rt_arch_dir "${CMAKE_CURRENT_SOURCE_DIR}/runtime/arch")
     set(_keel_rt_arch_object "${CMAKE_CURRENT_BINARY_DIR}/keel_rt_arch.o")
     set(_keel_rt_atomic_object "${CMAKE_CURRENT_BINARY_DIR}/keel_rt_atomic.o")
     add_custom_command(OUTPUT "${_keel_rt_arch_object}"
@@ -1269,7 +1269,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     # The harness and scalar compiler can run together once kova is linked.
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=2)
     file(GLOB_RECURSE _keel_stage1_bundled_sources CONFIGURE_DEPENDS
-        "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
+        "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
     set(_keel_stage1_compile_deps ${_keel_bootstrap_source_deps} ${_keel_stage1_bundled_sources}
         "${CMAKE_CURRENT_LIST_FILE}")
     set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
@@ -1451,8 +1451,8 @@ endif()
 # even on incremental builds. Stage-2/3 and user programs find it beside keel_rt.
 # A cached Stage-1/runtime supplies only the upstream inputs to the same DAG.
 file(GLOB_RECURSE _kova_rt_sources CONFIGURE_DEPENDS
-    "rt/*.keel" "rt/*.kova" "rt/*.bmeta" "rt/*.comptime")
-file(GLOB _kova_rt_subsystem_roots CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/rt/*/c_abi_exports.keel")
+    "runtime/*.keel" "runtime/*.kova" "runtime/*.bmeta" "runtime/*.comptime")
+file(GLOB _kova_rt_subsystem_roots CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*/c_abi_exports.keel")
 # Exact depfiles name only the current import closure. Put a deterministic
 # source-membership hash in each edge's command line so additions and removals
 # invalidate it without relying on filesystem timestamp resolution.
@@ -1468,7 +1468,7 @@ if(KOVA_USE_EXACT_DEPFILE)
     set(_keel_stage_source_membership_args
         --membership-hash "${_keel_stage_source_membership_hash}")
 endif()
-set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/rt")
+set(_kova_rt_root "${CMAKE_CURRENT_SOURCE_DIR}/runtime")
 set(_kova_rt_target_args)
 if(_keel_musl_triple)
     list(APPEND _kova_rt_target_args "--target=${_keel_musl_triple}")
@@ -1512,15 +1512,15 @@ if(NOT KEEL_PREBUILT_RUNTIME_DIR)
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
                 COMMAND ${_keel_stage1_bootstrap_env} "${CMAKE_COMMAND}"
                     "-Dcompiler=${_keel_stage1_exe}"
-                    "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/rt/mem/gc_exports.keel"
+                    "-Dsource=${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/gc_exports.keel"
                     "-Dtriple=${triple}" "-Dlayered=${layered}"
                     "-Doutput=${directory}/gc_exports.ll"
-                    -P "${CMAKE_CURRENT_SOURCE_DIR}/rt/mem/emit_gc_wasm_ir.cmake"
+                    -P "${CMAKE_CURRENT_SOURCE_DIR}/runtime/mem/emit_gc_wasm_ir.cmake"
                 COMMAND "${KEEL_WASM_CLANG}" "--target=${triple}" -Oz -ffreestanding
                     -mbulk-memory -msign-ext -mnontrapping-fptoint ${flags}
                     -c "${directory}/gc_exports.ll" -o "${directory}/gc_exports.o"
                 DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" ${_kova_rt_sources}
-                    "${_kova_rt_source_manifest}" rt/mem/emit_gc_wasm_ir.cmake
+                    "${_kova_rt_source_manifest}" runtime/mem/emit_gc_wasm_ir.cmake
                 BYPRODUCTS "${directory}/gc_exports.ll"
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 VERBATIM)
@@ -1623,7 +1623,7 @@ if(_keel_wasm_archives)
 endif()
 install(DIRECTORY std/ DESTINATION std)
 install(DIRECTORY x/ DESTINATION x FILES_MATCHING PATTERN "*.keel")
-install(DIRECTORY rt/ DESTINATION rt FILES_MATCHING PATTERN "*.keel" PATTERN "*.def")
+install(DIRECTORY runtime/ DESTINATION runtime FILES_MATCHING PATTERN "*.keel" PATTERN "*.def")
 install(DIRECTORY runtime/abi/include/keel/runtime DESTINATION include/keel)
 install(FILES bootstrap/stage1_seed.bc bootstrap/stage1_seed.kir bootstrap/SEED_MANIFEST.txt
     DESTINATION bootstrap)
@@ -1798,7 +1798,7 @@ set(_keel_stage1_test_fixtures
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/diag_type_name_stdin_test.keel"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/cgu_codegen_probe.keel")
 file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
-    "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
+    "${CMAKE_CURRENT_SOURCE_DIR}/runtime/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
 set(_keel_stage1_test_sources "${_keel_stage1_test_dir}/sources")
 set(_keel_stage1_test_entry "${_keel_stage1_test_sources}/compiler/stage1_test_harness.keel")
 set(_keel_self_hosted_compiler_deps kova "${_keel_stage1_exe}")

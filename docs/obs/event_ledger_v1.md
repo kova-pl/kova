@@ -2,7 +2,7 @@
 
 ## 1. 唯一下沉底座与去 C 边界
 
-`rt/obs/{events,event_ring,ledger}.keel` 是 Kovar 运行时语义事件与 owner 资源账本的**唯一纯 Kovar 生产者底座**：
+`runtime/obs/{events,event_ring,ledger}.keel` 是 Kovar 运行时语义事件与 owner 资源账本的**唯一纯 Kovar 生产者底座**：
 
 - 100% 运行在顶层 `rt.obs.*` 包内，所有数据结构均声明 `@repr(.c)`，所有热路径函数均受 `@no_alloc @no_suspend` 静态门禁约束（`E0219` 禁止隐式堆分配、`E0925` 禁止反向导入 `std.*` / `stage1.*`）。
 - 零 `.c` / `.cpp` 实现代码；不锁外部采集器、不做同步磁盘/网络 I/O。

@@ -37,7 +37,7 @@ def write_archive(directory, version, target, *, missing=(), extra=None, non_exe
         f"{root}/lib/libkeel_rt.a": b"runtime",
         f"{root}/lib/libkeel_crypto_rt.a": b"crypto",
         f"{root}/std/sync/sync.keel": b"package std.sync\n",
-        f"{root}/include/kova.h": b"#pragma once\n",
+        f"{root}/include/keel/runtime_sdk.h": b"#pragma once\n",
         f"{root}/README.md": b"Kova\n",
         f"{root}/LICENSE": b"license\n",
     }
@@ -350,13 +350,13 @@ class LayoutTests(unittest.TestCase):
             self.skipTest("C compiler required for ELF split-debuginfo test")
         with tempfile.TemporaryDirectory(prefix="kova-s5-pkg-") as tmp:
             root = Path(tmp)
-            for d in ("std/sync", "x", "include", "editors/vscode", "scripts"):
+            for d in ("std/sync", "x", "runtime/abi/include/keel", "editors/vscode", "scripts"):
                 (root / d).mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / "scripts/package_release.sh", root / "scripts/package_release.sh")
             (root / "LICENSE").write_text("MIT\n", encoding="utf-8")
             (root / "README.md").write_text("Kova\n", encoding="utf-8")
             (root / "std/sync/sync.keel").write_text("package std.sync\n", encoding="utf-8")
-            (root / "include/kova.h").write_text("#pragma once\n", encoding="utf-8")
+            (root / "runtime/abi/include/keel/runtime_sdk.h").write_text("#pragma once\n", encoding="utf-8")
             (root / "editors/vscode/test_lsp_stdio.mjs").write_text("process.exit(0);\n", encoding="utf-8")
             build = root / "build"
             build.mkdir()

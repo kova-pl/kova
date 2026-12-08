@@ -203,7 +203,7 @@ lazy import std . bytes . { Bytes as Buffer }
 
     def test_runtime_core_key_tracks_sources_producer_and_target(self):
         options = ("--stage1-toolchain", "llvm-23")
-        self.write("rt/c_abi_exports.keel", "package rt\n")
+        self.write("runtime/c_abi_exports.keel", "package rt\n")
         baseline = self.keys(*options)
         self.write("runtime/native/runtime.c", "int runtime = 2;\n")
         self.assertEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
@@ -214,11 +214,11 @@ lazy import std . bytes . { Bytes as Buffer }
         self.assertEqual(baseline["runtime_core_action_key"], with_platform["runtime_core_action_key"])
         platform.unlink()
 
-        added = self.write("rt/sync/c_abi_exports.keel", "package rt.sync\n")
+        added = self.write("runtime/sync/c_abi_exports.keel", "package rt.sync\n")
         with_source = self.keys(*options)
         self.assertNotEqual(baseline["runtime_core_action_key"], with_source["runtime_core_action_key"])
         self.assertEqual(baseline["stage1_objects_action_key"], with_source["stage1_objects_action_key"])
-        self.write("rt/sync/c_abi_exports.keel", "package rt.sync\n// edit\n")
+        self.write("runtime/sync/c_abi_exports.keel", "package rt.sync\n// edit\n")
         self.assertNotEqual(with_source["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
         added.unlink()
         self.assertEqual(baseline["runtime_core_action_key"], self.keys(*options)["runtime_core_action_key"])
