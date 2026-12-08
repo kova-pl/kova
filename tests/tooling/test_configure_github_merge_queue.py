@@ -185,19 +185,20 @@ class WorkflowContractTests(unittest.TestCase):
             jobs = ci_workflow["jobs"]
             required = []
             for platform, extra in {
-                "linux-x64": {"linux-x64-extras", "ci-escalation", "linux-x64-cold-seed"},
+                "linux-x64": {"linux-x64-tests", "linux-x64-extras", "linux-x64-cold-seed"},
                 "macos-arm64": set(),
-                "windows-x64": set(),
+                "windows-x64": {"windows-x64-tests"},
             }.items():
                 gate = jobs[platform]
-                self.assertEqual(gate["if"], "always() && "
-                                 "(github.event_name != 'pull_request' || !github.event.pull_request.draft)")
-                self.assertEqual(set(gate["needs"]), {f"{platform}-build", f"{platform}-tests"} | extra)
+                self.assertEqual(gate["if"], "always()")
+                self.assertEqual(set(gate["needs"]), {f"{platform}-build", "ci-escalation"} | extra)
                 self.assertNotIn("strategy", gate)
                 required.append(gate.get("name", platform))
             cold_seed = jobs["linux-x64-cold-seed"]
             self.assertEqual(cold_seed["needs"], "ci-escalation")
-            self.assertEqual(cold_seed["if"], "${{ needs.ci-escalation.outputs.cold_seed == 'true' }}")
+            self.assertEqual(cold_seed["if"],
+                             "(github.event_name != 'pull_request' || !github.event.pull_request.draft) "
+                             "&& needs.ci-escalation.outputs.cold_seed == 'true'")
             prebuilt = jobs["prebuilt-suites"]
             self.assertEqual(prebuilt["strategy"]["matrix"]["runner"], ["ubuntu-24.04"])
             for runner in prebuilt["strategy"]["matrix"]["runner"]:

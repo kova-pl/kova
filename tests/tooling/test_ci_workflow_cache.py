@@ -16,7 +16,7 @@ except ImportError:
 
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 DRAFT_PR_GUARD = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
-WINDOWS_LLVM_KEY = "windows-2022-x64-llvm-23.1.6-prebuilt-mt-v1"
+WINDOWS_SDK_KEY = "windows-x86_64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}"
 CACHE_DIR = "${{ runner.temp }}/kova-ci-cache"
 CAS_DIR = "${{ runner.temp }}/kova-ci-cas"
 OBJECT_DIR = "${{ runner.temp }}/kova-ci-objects"
@@ -33,19 +33,31 @@ class WorkflowCacheTests(unittest.TestCase):
             with self.subTest(workflow=path.name):
                 self.assertIsInstance(load_workflow(path)["jobs"], dict)
 
-    def test_ci_jobs_skip_draft_pull_requests(self):
+    def test_ci_routes_platform_jobs_and_skips_draft_builds(self):
         jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
-        for name, job in jobs.items():
-            with self.subTest(job=name):
-                if name == "linux-x64-cold-seed":
-                    # Skipping the classifier also skips its dependent cold-seed job.
-                    self.assertEqual(job["needs"], "ci-escalation")
-                    expected = "${{ needs.ci-escalation.outputs.cold_seed == 'true' }}"
-                elif name in ("linux-x64", "macos-arm64", "windows-x64"):
-                    expected = f"always() && ({DRAFT_PR_GUARD})"
-                else:
-                    expected = DRAFT_PR_GUARD
-                self.assertEqual(job.get("if"), expected)
+        for platform, output, followups in (
+            ("linux-x64", "run_linux", ("tests", "extras")),
+            ("macos-arm64", "run_macos", ()),
+            ("windows-x64", "run_windows", ("tests",)),
+        ):
+            with self.subTest(platform=platform):
+                selected = f"needs.ci-escalation.outputs.{output} == 'true'"
+                build_name = f"{platform}-build"
+                build = jobs[build_name]
+                self.assertEqual(build["if"], f"({DRAFT_PR_GUARD}) && {selected}")
+                self.assertEqual(build["needs"], ["ci-escalation"])
+                for followup in followups:
+                    job = jobs[f"{platform}-{followup}"]
+                    self.assertEqual(job["if"], selected)
+                    self.assertEqual(job["needs"], ["ci-escalation", build_name])
+                self.assertEqual(jobs[platform]["if"], "always()")
+
+        cold = jobs["linux-x64-cold-seed"]
+        self.assertEqual(cold["needs"], "ci-escalation")
+        self.assertEqual(cold["if"],
+                         f"({DRAFT_PR_GUARD}) && needs.ci-escalation.outputs.cold_seed == 'true'")
+        for job in ("ci-escalation", "prebuilt-suites"):
+            self.assertNotIn("if", jobs[job])
 
     def test_release_smoke_runs_for_ready_main_pull_requests_and_manual_dispatch(self):
         workflow = load_workflow(WORKFLOWS / "release-smoke.yml")
@@ -155,7 +167,7 @@ class WorkflowCacheTests(unittest.TestCase):
     def assert_windows_sdk_key(self, steps):
         sdk = next(step for step in steps if step.get("id") == "llvm-cache")
         self.assertEqual(sdk["uses"], "actions/cache/restore@v5")
-        self.assertEqual(sdk["with"]["key"], WINDOWS_LLVM_KEY)
+        self.assertEqual(sdk["with"]["key"], WINDOWS_SDK_KEY)
 
     def test_native_object_caches_roll_across_revisions(self):
         prefix = "${{ steps.cache-keys.outputs.object_restore_prefix }}"
@@ -246,7 +258,7 @@ class WorkflowCacheTests(unittest.TestCase):
         gate = ci["jobs"]["linux-x64"]
         self.assertIn("ci-escalation", gate["needs"])
         self.assertIn(name, gate["needs"])
-        step = gate["steps"][0]
+        step = next(step for step in gate["steps"] if "COLD_SEED_RESULT" in step.get("env", {}))
         self.assertEqual(step["env"]["COLD_SEED_RESULT"], "${{ needs.linux-x64-cold-seed.result }}")
         self.assertIn("false:skipped|true:success", step["run"])
 
@@ -302,7 +314,7 @@ class WorkflowCacheTests(unittest.TestCase):
                 upload = next(step for step in build["steps"] if "upload-artifact" in step.get("uses", ""))
                 self.assertEqual(upload["with"]["name"], "${{ github.job }}-ctest")
                 for job in consumers:
-                    self.assertEqual(job["needs"], build_id)
+                    self.assertEqual(job["needs"], ["ci-escalation", build_id])
                     self.assertEqual(job["runs-on"], build["runs-on"])
                     self.assertEqual(job["env"]["BUILD_JOB"], build_id)
                     self.assertEqual(job["env"]["BUILD_DIR"], build["env"]["BUILD_DIR"])
