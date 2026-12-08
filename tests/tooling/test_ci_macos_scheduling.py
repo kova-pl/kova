@@ -264,6 +264,7 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
         for name in ("KOVA", "KEELC", "KEELC_BIN"):
             self.assertIn("steps.prebuilt.outputs.kova ||", smoke["env"][name])
             self.assertIn("env.BUILD_DIR", smoke["env"][name])
+        self.assertEqual(smoke["env"]["KEEL_SOURCE_ROOT"], "${{ github.workspace }}")
         self.assertEqual(smoke["run"], prebuilt_smoke["run"])
         self.assertLess(names.index("Install prebuilt Kova"), names.index(smoke["name"]))
         self.assertLess(names.index("Locate the prebuilt SDK"), names.index(smoke["name"]))
