@@ -1,0 +1,80 @@
+//! KOV-1323 (S2-1): User-space connection/disk-quota `PermitPool` with 100% permit conservation
+//! and bounded hold-duration histogram buckets.
+
+package std.sync
+
+pub const HOLD_REASON_PERMIT_EXHAUSTED: u32 = 4002
+
+pub enum PermitErr {
+    Exhausted(u32),
+    InvalidRelease,
+}
+
+pub struct PermitLease {
+    pub pool_id: u32,
+    pub acquired_mono_ns: u64,
+    pub permits: i64,
+}
+
+pub struct PermitPool {
+    pub pool_id: u32,
+    pub total_permits: i64,
+    pub available_permits: i64,
+    pub wait_rejections: i64,
+    pub bucket_le_1ms: i64,
+    pub bucket_le_10ms: i64,
+    pub bucket_gt_10ms: i64,
+}
+
+impl PermitPool {
+    @no_alloc
+    @no_suspend
+    pub fn create(pool_id: u32, total_permits: i64) -> PermitPool {
+        let cap = if total_permits > 0 { total_permits } else { 1 }
+        return PermitPool {
+            pool_id: pool_id,
+            total_permits: cap,
+            available_permits: cap,
+            wait_rejections: 0,
+            bucket_le_1ms: 0,
+            bucket_le_10ms: 0,
+            bucket_gt_10ms: 0,
+        }
+    }
+
+    @must_use("permit acquisition must be checked to avoid unbounded concurrency")
+    @no_alloc
+    @no_suspend
+    pub fn try_acquire(mut self, count: i64, now_mono_ns: u64) -> (PermitPool, Result[PermitLease, PermitErr]) {
+        let req = if count > 0 { count } else { 1 }
+        if self.available_permits < req {
+            self.wait_rejections += 1
+            return (self, Err(PermitErr.Exhausted(HOLD_REASON_PERMIT_EXHAUSTED)))
+        }
+        self.available_permits -= req
+        return (self, Ok(PermitLease {
+            pool_id: self.pool_id,
+            acquired_mono_ns: now_mono_ns,
+            permits: req,
+        }))
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn release(mut self, lease: PermitLease, now_mono_ns: u64) -> (PermitPool, Result[i64, PermitErr]) {
+        if lease.pool_id != self.pool_id || lease.permits <= 0 ||
+            self.available_permits + lease.permits > self.total_permits {
+            return (self, Err(PermitErr.InvalidRelease))
+        }
+        self.available_permits += lease.permits
+        let held_ns = if now_mono_ns > lease.acquired_mono_ns { now_mono_ns - lease.acquired_mono_ns } else { 0 }
+        if held_ns <= 1000000 {
+            self.bucket_le_1ms += 1
+        } else if held_ns <= 10000000 {
+            self.bucket_le_10ms += 1
+        } else {
+            self.bucket_gt_10ms += 1
+        }
+        return (self, Ok(self.available_permits))
+    }
+}

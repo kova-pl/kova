@@ -1,0 +1,58 @@
+//! KOV-1323 (S2-1): Explicit FFI external memory accounting (`ForeignMemLease` & `OwnerResourceLedger`).
+//! Honestly exposes `unattributed_offheap_gap = proc_rss - managed_bytes - external_registered_bytes`
+//! without global `malloc` hijacking.
+
+package std.mem
+
+pub struct OwnerResourceLedger {
+    pub owner_ledger_id: u32,
+    pub managed_bytes: i64,
+    pub external_registered_bytes: i64,
+}
+
+pub struct ForeignMemLease {
+    pub owner_ledger_id: u32,
+    pub registered_bytes: i64,
+    pub tag_id: u32,
+}
+
+impl OwnerResourceLedger {
+    @no_alloc
+    @no_suspend
+    pub fn create(owner_ledger_id: u32) -> OwnerResourceLedger {
+        return OwnerResourceLedger {
+            owner_ledger_id: owner_ledger_id,
+            managed_bytes: 0,
+            external_registered_bytes: 0,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn register_foreign(mut self, bytes: i64, tag_id: u32) -> (OwnerResourceLedger, ForeignMemLease) {
+        let sz = if bytes > 0 { bytes } else { 0 }
+        self.external_registered_bytes += sz
+        return (self, ForeignMemLease {
+            owner_ledger_id: self.owner_ledger_id,
+            registered_bytes: sz,
+            tag_id: tag_id,
+        })
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn release_foreign(mut self, lease: ForeignMemLease) -> OwnerResourceLedger {
+        if lease.owner_ledger_id == self.owner_ledger_id && lease.registered_bytes > 0 {
+            let next = self.external_registered_bytes - lease.registered_bytes
+            self.external_registered_bytes = if next > 0 { next } else { 0 }
+        }
+        return self
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn unattributed_offheap_gap(self, proc_rss_bytes: i64) -> i64 {
+        let gap = proc_rss_bytes - self.managed_bytes - self.external_registered_bytes
+        return if gap > 0 { gap } else { 0 }
+    }
+}

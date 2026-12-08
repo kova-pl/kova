@@ -1,0 +1,129 @@
+#!/usr/bin/env python3
+"""Verification suite for Wave 1 (KOV-1316, KOV-1317), Wave 2 (KOV-1314, KOV-1315, KOV-1318, KOV-1319),
+and Wave 3 (KOV-1323, KOV-1327) landed on feat/v050-breaking-compiler-syntax-upgrade."""
+
+from __future__ import annotations
+
+import pathlib
+import subprocess
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
+    def test_wave1_kov_1316_multi_cb_effects_build_profile_and_composition_root(self) -> None:
+        ann_eff = (ROOT / "compiler/annotation_effects.keel").read_text()
+        state_core = (ROOT / "compiler/state_core.keel").read_text()
+        site_map = (ROOT / "compiler/diagnostics/site_map_manifest.keel").read_text()
+        rt_debug = (ROOT / "runtime/native/rt_debug.c").read_text()
+
+        self.assertIn("fn effect_param_selected(", ann_eff)
+        self.assertIn("fn check_composition_root_leak(", ann_eff)
+        self.assertIn("Unknown != No", state_core)
+        self.assertIn("Arena Bump forbidden", state_core)
+        self.assertIn("pub struct BuildProfile16B", site_map)
+        self.assertIn("pub fn resolve_site_id_checked(", site_map)
+        self.assertIn("keel_build_profile_16b_t", rt_debug)
+        self.assertIn("_Static_assert(sizeof(keel_build_profile_16b_t) == 16", rt_debug)
+
+    def test_wave1_kov_1317_three_layer_bmeta_and_effect_diff(self) -> None:
+        bmeta_emit = (ROOT / "compiler/bmeta_emit.keel").read_text()
+        bmeta_manifest = (ROOT / "compiler/bmeta_manifest.keel").read_text()
+        cache_store = (ROOT / "compiler/host_artifact_cache_store.keel").read_text()
+        effect_diff = (ROOT / "compiler/diagnostics/effect_diff_cli.keel").read_text()
+
+        self.assertIn("l3_abi_anchored_to_l1", bmeta_emit)
+        self.assertIn("l1_public_contract", bmeta_manifest)
+        self.assertIn("l2_private_impl_summary", bmeta_manifest)
+        self.assertIn("l3_entry_abi", bmeta_manifest)
+        self.assertIn("pub fn bmeta_needs_downstream_abi_rebuild(", cache_store)
+        self.assertIn("pub struct EscapeHatchCounts", effect_diff)
+        self.assertIn("pub fn compute_effect_diff(", effect_diff)
+
+    def test_wave2_kov_1314_1315_1318_1319_runtime_and_std_obs(self) -> None:
+        obs_stub = (ROOT / "runtime/native/rt_obs_stub.c").read_text()
+        rt_sl = (ROOT / "runtime/native/rt_stackless.c").read_text()
+        host_sampler = (ROOT / "runtime/obs/host_sampler_linux.keel").read_text()
+        wait_core = (ROOT / "runtime/sync/wait_core.keel").read_text()
+        sync_abi = (ROOT / "runtime/sync/c_abi_exports.keel").read_text()
+        task_env = (ROOT / "runtime/obs/task_envelope.keel").read_text()
+        wasm_core = (ROOT / "runtime/native/rt_wasm_core.c").read_text()
+        std_obs = (ROOT / "std/obs/obs.keel").read_text()
+
+        # KOV-1314
+        self.assertIn("posix_fallocate", obs_stub)
+        self.assertIn("KEEL_OBS_RECOVERY_RUNNING_SNAPSHOT", obs_stub)
+        self.assertIn("keel_obs_shm_oob_read_ro", obs_stub)
+        self.assertIn("KEEL_OBS_TRAP_ARITH_OVERFLOW", obs_stub)
+
+        # KOV-1315 (including E0925 zero-std check on runtime/obs/host_sampler_linux.keel)
+        self.assertIn("keel_sl_heartbeat_flatten_sites", rt_sl)
+        self.assertIn("keel_sl_watchdog_classify", rt_sl)
+        self.assertNotIn("import std.", host_sampler)
+        self.assertIn("pub fn classify_worker_stall(", host_sampler)
+
+        # KOV-1318
+        self.assertIn("pub struct WaitIdentity", wait_core)
+        self.assertIn("pub fn cleanup_reserve_admit(", wait_core)
+        self.assertIn('@export("keel_wait_core_park")', sync_abi)
+        self.assertIn('@export("keel_wait_cleanup_reserve_acquire")', sync_abi)
+
+        # KOV-1319
+        self.assertIn("pub struct TaskEnvelope64", task_env)
+        self.assertIn("KEEL_WASM_MINIMAL", wasm_core)
+        self.assertIn("KEEL_TASK_ENVELOPE_BYTES 0u", wasm_core)
+        self.assertIn("pub struct InlineFields8", std_obs)
+        self.assertIn("OBS_OVERFLOW_LABEL", std_obs)
+        self.assertIn("pub struct SelfBoundedLogger", std_obs)
+
+    def test_wave3_kov_1323_std_primitives_and_kov_1327_unified_sched(self) -> None:
+        byte_ch = (ROOT / "std/sync/byte_channel.keel").read_text()
+        permit_pool = (ROOT / "std/sync/permit_pool.keel").read_text()
+        foreign_lease = (ROOT / "std/mem/foreign_lease.keel").read_text()
+        progress = (ROOT / "std/diag/progress.keel").read_text()
+        sched_core = (ROOT / "runtime/sched/core.keel").read_text()
+        sched_abi = (ROOT / "runtime/sched/c_abi_exports.keel").read_text()
+        rt_sched = (ROOT / "runtime/native/rt_sched.c").read_text()
+
+        self.assertIn("pub struct ByteBoundedChannel[T]", byte_ch)
+        self.assertIn("@must_use", byte_ch)
+        self.assertIn("pub struct PermitPool", permit_pool)
+        self.assertIn("pub fn unattributed_offheap_gap(", foreign_lease)
+        self.assertIn("pub struct ProgressProvider", progress)
+        self.assertIn("pub struct ConnCap", progress)
+        self.assertIn("pub struct SharedRetryBudget", progress)
+        self.assertIn("pub struct UnifiedSchedCore", sched_core)
+        self.assertNotIn("import std.", sched_core)
+        self.assertIn('@export("keel_sched_unified_submit")', sched_abi)
+        self.assertIn("keel_sched_unified_submit", rt_sched)
+
+    def test_gcc_compiles_all_modified_c_runtime_units_cleanly(self) -> None:
+        c_units = [
+            "runtime/native/rt_debug.c",
+            "runtime/native/rt_obs_stub.c",
+            "runtime/native/rt_stackless.c",
+            "runtime/native/rt_sync.c",
+            "runtime/native/rt_sched.c",
+            "runtime/native/rt_wasm_core.c",
+        ]
+        for unit in c_units:
+            out_obj = f"/tmp/check_{pathlib.Path(unit).stem}.o"
+            try:
+                proc = subprocess.run(
+                    [
+                        "gcc", "-std=c11", "-Wall", "-Wextra", "-Wno-unused-parameter",
+                        "-I", "runtime/abi/include", "-I", "runtime/native",
+                        "-c", unit, "-o", out_obj,
+                    ],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(proc.returncode, 0, f"gcc failed on {unit}: {proc.stderr}")
+            finally:
+                pathlib.Path(out_obj).unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

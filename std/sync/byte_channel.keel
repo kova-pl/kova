@@ -1,0 +1,88 @@
+//! KOV-1323 (S2-1): Byte-quota bounded async channel (`ByteBoundedChannel[T]`).
+//! Prevents unbounded snapshot/message heap OOM; every send/try_send is `@must_use`
+//! and carries upstream `HoldReason` codes without copying `TaskEnvelope` on uncontended fast paths.
+
+package std.sync
+
+import std.collections.{Vec}
+
+pub const HOLD_REASON_BYTE_QUOTA_FULL: u32 = 4001
+
+pub enum ByteChanErr {
+    OverByteQuota(u32),
+    Closed,
+    Empty,
+    InvalidReservation,
+}
+
+pub struct ByteReservation {
+    pub bytes: i64,
+    pub hold_reason: u32,
+}
+
+pub struct ByteBoundedChannel[T] {
+    pub byte_limit: i64,
+    pub used_bytes: i64,
+    pub closed: bool,
+    pub high_water_bytes: i64,
+    items: Vec[T],
+    item_sizes: Vec[i64],
+}
+
+impl[T] ByteBoundedChannel[T] {
+    pub fn create(byte_limit: i64) -> ByteBoundedChannel[T] {
+        return ByteBoundedChannel[T] {
+            byte_limit: if byte_limit > 0 { byte_limit } else { 65536 },
+            used_bytes: 0,
+            closed: false,
+            high_water_bytes: 0,
+            items: Vec[T].new(),
+            item_sizes: Vec[i64].new(),
+        }
+    }
+
+    @must_use("byte quota reservation must be checked to enforce upstream backpressure")
+    pub fn try_reserve_bytes(self, payload_bytes: i64) -> Result[ByteReservation, ByteChanErr] {
+        if self.closed { return Err(ByteChanErr.Closed) }
+        let req = if payload_bytes > 0 { payload_bytes } else { 1 }
+        if self.used_bytes + req > self.byte_limit {
+            return Err(ByteChanErr.OverByteQuota(HOLD_REASON_BYTE_QUOTA_FULL))
+        }
+        return Ok(ByteReservation { bytes: req, hold_reason: 0 })
+    }
+
+    @must_use("channel send result must be handled; do not silently drop backpressure")
+    pub fn try_send_reserved(mut self, res: ByteReservation, value: T) -> Result[i64, ByteChanErr] {
+        if self.closed { return Err(ByteChanErr.Closed) }
+        if res.bytes <= 0 || self.used_bytes + res.bytes > self.byte_limit {
+            return Err(ByteChanErr.OverByteQuota(HOLD_REASON_BYTE_QUOTA_FULL))
+        }
+        self.items.push(value)
+        self.item_sizes.push(res.bytes)
+        self.used_bytes += res.bytes
+        if self.used_bytes > self.high_water_bytes {
+            self.high_water_bytes = self.used_bytes
+        }
+        return Ok(self.used_bytes)
+    }
+
+    pub fn try_recv(mut self) -> Result[T, ByteChanErr] {
+        if self.items.len() == 0 {
+            if self.closed { return Err(ByteChanErr.Closed) }
+            return Err(ByteChanErr.Empty)
+        }
+        let Some(val) = self.items.pop() else { return Err(ByteChanErr.Empty) }
+        let Some(sz) = self.item_sizes.pop() else { return Err(ByteChanErr.Empty) }
+        self.used_bytes -= sz
+        return Ok(val)
+    }
+
+    pub fn close(mut self) -> void {
+        self.closed = true
+    }
+
+    pub fn destroy(move self) -> void {
+        self.items.destroy()
+        self.item_sizes.destroy()
+    }
+}

@@ -1,0 +1,41 @@
+package conformance.v05_pos_std_prod_primitives
+
+import std.sync.byte_channel.{ByteBoundedChannel}
+import std.sync.permit_pool.{PermitPool}
+import std.mem.foreign_lease.{OwnerResourceLedger}
+import std.diag.progress.{ProgressProvider, ConnCap, SharedRetryBudget, BoundedSpanLinks4}
+
+fn forward_with_narrow_cap(cap: ConnCap) -> i64 {
+    return builtin.lossy_to[i64](cap.conn_id)
+}
+
+fn main() -> i64 {
+    let mut ch = ByteBoundedChannel[i64].create(64)
+    defer (move ch).destroy()
+    let res = ch.try_reserve_bytes(32) catch _ { return -1 }
+    let _used = ch.try_send_reserved(res, 25) catch _ { return -2 }
+    let got = ch.try_recv() catch _ { return -3 }
+
+    let pool0 = PermitPool.create(1, 2)
+    let (pool1, lease_res) = pool0.try_acquire(1, 1000)
+    let lease = lease_res catch _ { return -4 }
+    let (pool2, _avail) = pool1.release(lease, 500000)
+
+    let ledger0 = OwnerResourceLedger.create(7)
+    let (ledger1, flease) = ledger0.register_foreign(1000, 1)
+    let gap = ledger1.unattributed_offheap_gap(1500)
+    let _ledger2 = ledger1.release_foreign(flease)
+
+    let pp0 = ProgressProvider.create(3)
+    let (_pp1, snap) = pp0.observe(1, 0, 0)
+    let b0 = SharedRetryBudget.create(1)
+    let (b1, ok1) = b0.try_debit()
+    let (_b2, ok2) = b1.try_debit()
+    let links = BoundedSpanLinks4.empty().link_parent(10).link_parent(20)
+    let cap_v = forward_with_narrow_cap(ConnCap { conn_id: 5 })
+
+    let bonus: i64 = (if !snap.circuit_tripped { 1 } else { 0 }) +
+        (if ok1 && !ok2 { 1 } else { 0 }) + links.count + pool2.bucket_le_1ms
+    print_i64(got + gap + cap_v + bonus)
+    return 0
+}

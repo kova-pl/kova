@@ -1727,3 +1727,13 @@ void keel_os_sched_destroy(keel_os_sched_t* sched) {
 keel_task_stats_t keel_os_sched_stats(keel_os_sched_t* sched) {
     return sched ? admission_stats(&sched->admission) : (keel_task_stats_t){0};
 }
+
+/* KOV-1327 (S3-1): Thin C-ABI hinge declarations into unified pure-Kova rt.sched.core. */
+extern void keel_sched_unified_init(void* core, void* queue_buf, int64_t queue_cap, void* cleanup_ledger);
+extern int32_t keel_sched_unified_submit(void* core, uint64_t task_id_gen, uint64_t entry_or_frame_ptr,
+                                         uint8_t mode, uint8_t is_cleanup, uint32_t site_id);
+extern int32_t keel_sched_unified_poll_next(void* core, void* out_desc);
+extern int32_t keel_sched_unified_park_wait(void* core, void* wait_slot, uint64_t resource_gen,
+                                            uint64_t wait_token, uint64_t op_id, uint32_t hold_reason);
+extern int32_t keel_sched_unified_wake_wait(void* wait_slot, uint64_t resource_gen,
+                                            uint64_t wait_token, uint64_t op_id);

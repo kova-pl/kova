@@ -1,0 +1,118 @@
+//! KOV-1323 (S2-1): Monotonic background debt sentinel (`ProgressProvider`),
+//! narrow `@repr(.transparent)` capability handles (`ConnCap`, `TxCap`),
+//! and cross-boundary causal propagation with shared `RetryBudget` & bounded `N:1` `SpanLink`.
+
+package std.diag
+
+pub struct ProgressSnapshot {
+    pub oldest_active_age_ns: u64,
+    pub pending_work: i64,
+    pub stall_streak: i64,
+    pub circuit_tripped: bool,
+}
+
+pub struct ProgressProvider {
+    pub max_stall_streak: i64,
+    pub last_completed_seq: u64,
+    pub stall_streak: i64,
+    pub pending_work: i64,
+    pub oldest_active_age_ns: u64,
+}
+
+impl ProgressProvider {
+    @no_alloc
+    @no_suspend
+    pub fn create(max_stall_streak: i64) -> ProgressProvider {
+        return ProgressProvider {
+            max_stall_streak: if max_stall_streak > 0 { max_stall_streak } else { 5 },
+            last_completed_seq: 0,
+            stall_streak: 0,
+            pending_work: 0,
+            oldest_active_age_ns: 0,
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn observe(mut self, completed_seq: u64, pending_work: i64, oldest_age_ns: u64) -> (ProgressProvider, ProgressSnapshot) {
+        if completed_seq > self.last_completed_seq || pending_work == 0 {
+            self.last_completed_seq = completed_seq
+            self.stall_streak = 0
+        } else {
+            self.stall_streak += 1
+        }
+        self.pending_work = pending_work
+        self.oldest_active_age_ns = oldest_age_ns
+        let tripped = self.stall_streak >= self.max_stall_streak
+        return (self, ProgressSnapshot {
+            oldest_active_age_ns: oldest_age_ns,
+            pending_work: pending_work,
+            stall_streak: self.stall_streak,
+            circuit_tripped: tripped,
+        })
+    }
+}
+
+// Explicit narrow capability handles replacing god-object AppEnv parameters.
+@repr(.transparent)
+pub struct ConnCap {
+    pub conn_id: u64,
+}
+
+@repr(.transparent)
+pub struct TxCap {
+    pub tx_id: u64,
+}
+
+// Shared retry budget token (fanout debits the same budget; never amplifies retries).
+pub struct SharedRetryBudget {
+    pub remaining: i64,
+    pub spent: i64,
+}
+
+impl SharedRetryBudget {
+    @no_alloc
+    @no_suspend
+    pub fn create(limit: i64) -> SharedRetryBudget {
+        return SharedRetryBudget { remaining: if limit > 0 { limit } else { 0 }, spent: 0 }
+    }
+
+    @must_use("retry budget debit must be checked before retrying")
+    @no_alloc
+    @no_suspend
+    pub fn try_debit(mut self) -> (SharedRetryBudget, bool) {
+        if self.remaining <= 0 {
+            return (self, false)
+        }
+        self.remaining -= 1
+        self.spent += 1
+        return (self, true)
+    }
+}
+
+// Bounded N:1 batch SpanLink collector (capped at 4 parent links to guarantee constant memory).
+pub struct BoundedSpanLinks4 {
+    pub parent_spans: [4]u64,
+    pub count: i64,
+    pub overflowed: i64,
+}
+
+impl BoundedSpanLinks4 {
+    @no_alloc
+    @no_suspend
+    pub fn empty() -> BoundedSpanLinks4 {
+        return BoundedSpanLinks4 { parent_spans: [0; 4], count: 0, overflowed: 0 }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn link_parent(mut self, span_id: u64) -> BoundedSpanLinks4 {
+        if self.count < 4 {
+            self.parent_spans[self.count] = span_id
+            self.count += 1
+        } else {
+            self.overflowed += 1
+        }
+        return self
+    }
+}
