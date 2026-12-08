@@ -233,7 +233,12 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         self.assertIn('set(source_deps "${piece}" "${_keel_rewrite_depfile}")', runtime)
         self.assertIn("${_kova_rt_source_membership_args}", runtime)
         self.assertIn("${rewrite}", runtime)
-        self.assertIn('DEPENDS "${_keel_stage1_exe}" ${_keel_stage1_dll} ${source_deps}', runtime)
+        runtime_depends = " ".join(runtime.split())
+        self.assertIn(
+            'DEPENDS "${_keel_stage1_exe}" "${_keel_backend_rsp}" '
+            '${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll} ${source_deps}',
+            runtime_depends,
+        )
         self.assertIn("${depfile_arg}", runtime)
         self.assertIn("${depfile_keyword}", runtime)
 
