@@ -1,4 +1,4 @@
-"""Tests for path-based cold-seed escalation and its CI gate."""
+"""Tests for CI lane routing, cold-seed escalation and required checks."""
 
 import json
 import os
@@ -37,6 +37,7 @@ class EscalationTests(unittest.TestCase):
             "bootstrap/SEED_MANIFEST.txt",
             "bootstrap/nested/seed.bc",
             "compiler/target_abi.keel",
+            "stage1/target_abi.keel",
             "scripts/ci_cache_helper.py",
             "scripts/check_rt_abi_parity.py",
             "CMakeLists.txt",
@@ -85,6 +86,76 @@ class EscalationTests(unittest.TestCase):
             self.assertEqual(output.read_text(),
                              'cold_seed=true\nmatched_paths=["bootstrap/seed\\ncold_seed=false"]\n')
 
+    def assert_lane(self, result, lane, *, cold_seed=False, matched=()):
+        decision = json.loads(result.stdout)
+        self.assertEqual(decision["lane"], lane)
+        self.assertIs(decision["run_linux"], lane != "lightweight")
+        self.assertIs(decision["run_macos"], lane == "full")
+        self.assertIs(decision["run_windows"], lane == "full")
+        self.assertIs(decision["cold_seed"], cold_seed)
+        self.assertEqual(decision["matched_paths"], list(matched))
+        return decision
+
+    def test_non_pr_events_always_run_full_platforms(self):
+        for event in ("merge_group", "push", "workflow_dispatch", "future_event"):
+            for paths, cold in (
+                (["docs/guide.md"], ()),
+                (["compiler/parser.keel"], ()),
+                (["scripts/setup_posix_static_llvm.sh"], ()),
+                (["stage1/target_abi.keel", "compiler/target_abi.keel"],
+                 ("compiler/target_abi.keel", "stage1/target_abi.keel")),
+            ):
+                with self.subTest(event=event, paths=paths):
+                    self.assert_lane(self.run_cli("--event-name", event, *paths),
+                                     "full", cold_seed=bool(cold), matched=cold)
+            for fallback in ([], ["--fallback-escalate"]):
+                with self.subTest(event=event, fallback=fallback):
+                    self.assert_lane(self.run_cli("--event-name", event, "--git-diff", "..HEAD", *fallback),
+                                     "full", cold_seed=bool(fallback))
+
+    def test_pr_lightweight_allowlist_and_github_outputs(self):
+        with tempfile.TemporaryDirectory() as temp:
+            output = Path(temp) / "output"
+            result = self.run_cli(
+                "--event-name", "pull_request", "--github-output", str(output),
+                "docs/guide.md", "contracts/v1/schema.json", "README.md", "CHANGELOG.md",
+                "LICENSE-MIT", "CONTRIBUTING.md", "SECURITY.md", "scripts/audit_stage1_boundaries.py",
+                "tests/tooling/test_std_core_boundaries.py", "tests/tooling/test_stage1_boundaries.py",
+            )
+            self.assert_lane(result, "lightweight")
+            self.assertEqual(output.read_text(),
+                             "cold_seed=false\nmatched_paths=[]\nlane=lightweight\n"
+                             "run_linux=false\nrun_macos=false\nrun_windows=false\n")
+
+    def test_pr_classified_code_uses_fast_linux(self):
+        for path in (
+            "compiler/parser.keel", "std/http/wire.keel", "x/main.keel", "rt/mem/main.keel",
+            "runtime/main.keel", "tests/new_test.py", "scripts/helper.py", "benchmarks/test.keel",
+            "scripts/audit_nested/ignored.py", "scripts/audit_inputs.json", "std/LICENSE.txt",
+        ):
+            with self.subTest(path=path):
+                self.assert_lane(self.run_cli("--event-name", "pull_request", "docs/guide.md", path),
+                                 "fast_linux")
+
+    def test_pr_sensitive_or_unclassified_paths_use_full(self):
+        for path in (
+            ".github/workflows/ci.yml", ".github/CODEOWNERS", "CMakeLists.txt", "CMakePresets.json",
+            "cmake/sdk.cmake", "bootstrap/seed.bc", "toolchain-sdk.lock.json",
+            "scripts/fetch_toolchain_sdk.py", "scripts/setup_sdk.sh", "scripts/ci_escalation.py",
+            "scripts/gen_backend_rsp.py", "scripts/native_sdk_pack.py", "scripts/verify_bootstrap.sh",
+            "scripts/check_rt_abi_parity.py", "sdk/linux.lock", "native/llvm_bridge.cpp", "include/abi.h",
+            "src/runtime/sys.c", "runtime/native/core.keel", "runtime/abi/core.keel", "runtime/sys/io.keel",
+            "runtime/arch/arm64.keel", "rt/sys/io.keel", "rt/arch/arm64.keel", "compiler/backend/main.keel",
+            "compiler/target_abi.keel", "stage1/target_abi.keel", "compiler/target_layout.keel",
+            "compiler/host_macho_hotpatch.keel", "compiler/host_platform_macos.keel", "compiler/platform_io.keel",
+            "editors/vscode/package.json", "unclassified/root-file",
+        ):
+            with self.subTest(path=path):
+                matched = match_paths([path])
+                self.assert_lane(self.run_cli(
+                    "--event-name", "pull_request", "docs/guide.md", "std/io.keel", path,
+                ), "full", cold_seed=bool(matched), matched=matched)
+
     def test_git_diff_includes_rename_source_and_paths_with_spaces(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp)
@@ -98,6 +169,22 @@ class EscalationTests(unittest.TestCase):
             result = self.run_cli("--git-diff", "HEAD~1..HEAD", cwd=repo)
             self.assertEqual(json.loads(result.stdout)["matched_paths"],
                              ["bootstrap/seed", "bootstrap/seed extra"])
+
+    def test_pr_platform_rename_checks_both_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            self.init_repo(repo)
+            (repo / "docs").mkdir()
+            (repo / "compiler").mkdir()
+            (repo / "compiler/target_layout.keel").write_text("layout\n")
+            self.commit(repo)
+            self.git(repo, "mv", "compiler/target_layout.keel", "docs/layout.md")
+            self.commit(repo)
+            for diff in ("HEAD~1..HEAD", "HEAD..HEAD~1"):
+                with self.subTest(diff=diff):
+                    self.assert_lane(self.run_cli(
+                        "--event-name", "pull_request", "--git-diff", diff, cwd=repo,
+                    ), "full")
 
     def test_empty_zero_and_shallow_diff_bases(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -127,6 +214,26 @@ class EscalationTests(unittest.TestCase):
             result = self.run_cli("--git-diff", f"{base}..missing-head", "--fallback-escalate", cwd=repo)
             self.assertTrue(json.loads(result.stdout)["cold_seed"])
             self.assertIn("could not compare Git commits", result.stderr)
+
+    def test_pr_missing_diff_requires_cold_seed_even_without_fallback_flag(self):
+        with tempfile.TemporaryDirectory() as temp:
+            repo = Path(temp)
+            self.init_repo(repo)
+            (repo / "README.md").write_text("base\n")
+            self.commit(repo)
+            for source in (
+                (), ("--git-diff", "..HEAD"), ("--git-diff", f"{'0' * 40}..HEAD"),
+                ("--git-diff", "missing-base..HEAD"), ("--git-diff", "HEAD..missing-head"),
+                ("--paths-file", str(repo / "missing-paths")),
+            ):
+                for flags in ([], ["--fallback-escalate"]):
+                    with self.subTest(source=source, flags=flags):
+                        result = self.run_cli("--event-name", "pull_request", *flags, *source, cwd=repo)
+                        decision = self.assert_lane(result, "full", cold_seed=True)
+                        self.assertTrue(decision["reason"])
+                        self.assertIn(decision["reason"], result.stderr)
+            result = self.run_cli("--event-name", "pull_request", "--git-diff", "HEAD..HEAD", cwd=repo)
+            self.assertIsNone(self.assert_lane(result, "full")["reason"])
 
     @staticmethod
     def git(repo, *args):
