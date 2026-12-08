@@ -442,24 +442,20 @@ class CiWorkflowSchedulingTests(unittest.TestCase):
 
     def test_macos_required_gate_waits_for_build_job(self):
         gate = self.jobs["macos-arm64"]
-        self.assertEqual(gate["needs"], ["macos-arm64-build"])
+        self.assertEqual(gate["needs"], ["ci-escalation", "macos-arm64-build"])
         self.assertEqual(gate.get("name", "macos-arm64"), "macos-arm64")
         self.assertEqual(gate["runs-on"], "ubuntu-24.04")
-        self.assertEqual(
-            gate["if"],
-            "always() && (github.event_name != 'pull_request' "
-            "|| !github.event.pull_request.draft)",
-        )
+        self.assertEqual(gate["if"], "always()")
         gate_step = next(
             step for step in gate["steps"]
-            if step.get("name") == "Require every platform job to pass"
+            if step.get("name") == "Require every platform job to match the CI decision"
         )
         self.assertNotIn("if", gate_step)
         self.assertNotIn("continue-on-error", gate_step)
         self.assertEqual(
-            gate_step["env"]["RESULTS"], "${{ join(needs.*.result, ' ') }}"
+            gate_step["env"]["PLATFORM_RESULTS"], "build=${{ needs.macos-arm64-build.result }}"
         )
-        self.assertIn('if [[ "$result" != success ]]', gate_step["run"])
+        self.assertIn('if [[ "$result" != *="$expected" ]]', gate_step["run"])
 
     @staticmethod
     def run_macos_ctest_step(step, *, cgu_exit=0, rest_exit=0):

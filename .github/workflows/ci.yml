@@ -20,11 +20,14 @@ concurrency:
 
 jobs:
   ci-escalation:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       cold_seed: ${{ steps.classify.outputs.cold_seed }}
+      lane: ${{ steps.classify.outputs.lane }}
+      run_linux: ${{ steps.classify.outputs.run_linux }}
+      run_macos: ${{ steps.classify.outputs.run_macos }}
+      run_windows: ${{ steps.classify.outputs.run_windows }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -45,10 +48,9 @@ jobs:
             pull_request|merge_group) set -- --git-diff "$DIFF_BASE..$GITHUB_SHA" --fallback-escalate ;;
             push) set -- --git-diff "$DIFF_BASE..$GITHUB_SHA" ;;
           esac
-          python3 scripts/ci_escalation.py --github-output "$GITHUB_OUTPUT" "$@"
+          python3 scripts/ci_escalation.py --event-name "$GITHUB_EVENT_NAME" --github-output "$GITHUB_OUTPUT" "$@"
 
   prebuilt-suites:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     strategy:
       fail-fast: false
       matrix:
@@ -65,6 +67,15 @@ jobs:
         run: |
           python3 -B scripts/audit_stage1_boundaries.py
           python3 -B -m unittest -v tests/tooling/test_stage1_boundaries.py
+
+      - name: Test CI routing and std core boundaries
+        shell: bash
+        run: |
+          tests=(tests/tooling/test_ci_escalation.py)
+          if [[ -f tests/tooling/test_std_core_boundaries.py ]]; then
+            tests+=(tests/tooling/test_std_core_boundaries.py)
+          fi
+          python3 -B -m unittest -v "${tests[@]}"
 
       - name: Install prebuilt Kova
         id: setup-kova
@@ -107,7 +118,8 @@ jobs:
             tests/web_kova/test_web_c1_portable_profile.py
 
   linux-x64-build:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: [ci-escalation]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.ci-escalation.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
@@ -478,7 +490,8 @@ jobs:
           sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 30 || true
 
   macos-arm64-build:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: [ci-escalation]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.ci-escalation.outputs.run_macos == 'true'
     runs-on: macos-15
     timeout-minutes: 120
     outputs:
@@ -619,7 +632,8 @@ jobs:
         run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"
 
   windows-x64-build:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    needs: [ci-escalation]
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.ci-escalation.outputs.run_windows == 'true'
     runs-on: windows-2022
     timeout-minutes: 120
     outputs:
@@ -723,8 +737,8 @@ jobs:
       - *upload-tests
 
   linux-x64-tests:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    needs: linux-x64-build
+    needs: [ci-escalation, linux-x64-build]
+    if: needs.ci-escalation.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -806,8 +820,8 @@ jobs:
           key: *test-cas-key
 
   linux-x64-extras:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    needs: linux-x64-build
+    needs: [ci-escalation, linux-x64-build]
+    if: needs.ci-escalation.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -870,7 +884,7 @@ jobs:
 
   linux-x64-cold-seed:
     needs: ci-escalation
-    if: ${{ needs.ci-escalation.outputs.cold_seed == 'true' }}
+    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.ci-escalation.outputs.cold_seed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -914,28 +928,52 @@ jobs:
 
   linux-x64:
     needs: [linux-x64-build, linux-x64-tests, linux-x64-extras, ci-escalation, linux-x64-cold-seed]
-    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - name: Require Linux build, tests and any requested cold-seed verification
+      - name: Require every platform job to match the CI decision
         shell: bash
         env:
-          REQUIRED_RESULTS: >-
+          ESCALATION_RESULT: ${{ needs.ci-escalation.result }}
+          LANE: ${{ needs.ci-escalation.outputs.lane }}
+          RUN_PLATFORM: ${{ needs.ci-escalation.outputs.run_linux }}
+          PLATFORM_RESULTS: >-
             build=${{ needs.linux-x64-build.result }}
             tests=${{ needs.linux-x64-tests.result }}
             extras=${{ needs.linux-x64-extras.result }}
-            escalation=${{ needs.ci-escalation.result }}
-          COLD_SEED_REQUIRED: ${{ needs.ci-escalation.outputs.cold_seed }}
-          COLD_SEED_RESULT: ${{ needs.linux-x64-cold-seed.result }}
-        run: |
-          read -r -a results <<< "$REQUIRED_RESULTS"
+        run: &check-platform-results |
+          if [[ "$ESCALATION_RESULT" != success ]]; then
+            echo "::error::CI escalation reported $ESCALATION_RESULT"
+            exit 1
+          fi
+          case "$RUN_PLATFORM:$GITHUB_EVENT_NAME:$LANE:$GITHUB_JOB" in
+            true:*) expected=success ;;
+            false:pull_request:lightweight:*|false:pull_request:fast_linux:macos-arm64|false:pull_request:fast_linux:windows-x64)
+              expected=skipped ;;
+            *)
+              echo "::error::Invalid platform decision run=$RUN_PLATFORM, event=$GITHUB_EVENT_NAME, lane=$LANE"
+              exit 1
+              ;;
+          esac
+          read -r -a results <<< "$PLATFORM_RESULTS"
+          (( ${#results[@]} > 0 ))
           for result in "${results[@]}"; do
-            if [[ "$result" != *=success ]]; then
-              echo "::error::A required Linux job reported $result"
+            if [[ "$result" != *="$expected" ]]; then
+              echo "::error::Platform job reported $result (expected $expected)"
               exit 1
             fi
           done
+          if [[ "$expected" == skipped ]]; then
+            echo "Platform skipped on pull_request fast/lightweight lane; enforced on merge_group"
+          fi
+
+      - name: Require any requested cold-seed verification
+        shell: bash
+        env:
+          COLD_SEED_REQUIRED: ${{ needs.ci-escalation.outputs.cold_seed }}
+          COLD_SEED_RESULT: ${{ needs.linux-x64-cold-seed.result }}
+        run: |
           case "$COLD_SEED_REQUIRED:$COLD_SEED_RESULT" in
             false:skipped|true:success) ;;
             *)
@@ -945,29 +983,23 @@ jobs:
           esac
 
   macos-arm64:
-    needs: [macos-arm64-build]
-    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    needs: [ci-escalation, macos-arm64-build]
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - &platform-gate
-        name: Require every platform job to pass
+      - name: Require every platform job to match the CI decision
         shell: bash
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          read -r -a results <<< "$RESULTS"
-          (( ${#results[@]} > 0 ))
-          for result in "${results[@]}"; do
-            if [[ "$result" != success ]]; then
-              echo "::error::A required platform job reported $result"
-              exit 1
-            fi
-          done
+          ESCALATION_RESULT: ${{ needs.ci-escalation.result }}
+          LANE: ${{ needs.ci-escalation.outputs.lane }}
+          RUN_PLATFORM: ${{ needs.ci-escalation.outputs.run_macos }}
+          PLATFORM_RESULTS: build=${{ needs.macos-arm64-build.result }}
+        run: *check-platform-results
 
   windows-x64-tests:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    needs: windows-x64-build
+    needs: [ci-escalation, windows-x64-build]
+    if: needs.ci-escalation.outputs.run_windows == 'true'
     runs-on: windows-2022
     timeout-minutes: 120
     strategy:
@@ -1007,9 +1039,18 @@ jobs:
       - *save-test-cas
 
   windows-x64:
-    needs: [windows-x64-build, windows-x64-tests]
-    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
+    needs: [ci-escalation, windows-x64-build, windows-x64-tests]
+    if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
-      - *platform-gate
+      - name: Require every platform job to match the CI decision
+        shell: bash
+        env:
+          ESCALATION_RESULT: ${{ needs.ci-escalation.result }}
+          LANE: ${{ needs.ci-escalation.outputs.lane }}
+          RUN_PLATFORM: ${{ needs.ci-escalation.outputs.run_windows }}
+          PLATFORM_RESULTS: >-
+            build=${{ needs.windows-x64-build.result }}
+            tests=${{ needs.windows-x64-tests.result }}
+        run: *check-platform-results
