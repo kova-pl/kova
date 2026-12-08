@@ -15,8 +15,11 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 SETUP_POSIX = ROOT / "scripts" / "setup_posix_static_llvm.sh"
 GEN_RSP = ROOT / "scripts" / "gen_backend_rsp.py"
+TOOLCHAIN_SDK_LOCK = ROOT / "toolchain-sdk.lock.json"
+FETCH_TOOLCHAIN_SDK = ROOT / "scripts" / "fetch_toolchain_sdk.py"
 RELEASE_YML = ROOT / ".github" / "workflows" / "release.yml"
 NIGHTLY_YML = ROOT / ".github" / "workflows" / "nightly.yml"
+CI_YML = ROOT / ".github" / "workflows" / "ci.yml"
 
 
 class SetupPosixStaticLlvmTests(unittest.TestCase):
@@ -134,7 +137,7 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         self.assertIn("without thread support", guard_tail)
         self.assertIn("exit 1", guard_tail)
 
-    def test_linux_sdk_cache_keys_hash_setup_and_disable_restore_keys(self):
+    def test_sdk_cache_keys_hash_lockfile_and_disable_restore_keys(self):
         for workflow_path in (NIGHTLY_YML, RELEASE_YML):
             with self.subTest(workflow=workflow_path.name):
                 lines = workflow_path.read_text(encoding="utf-8").splitlines()
@@ -152,17 +155,17 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
                     step_text = "\n".join([line, *step])
                     if (
                         "uses: actions/cache/restore@v5" in step_text
-                        and "llvm-23.1.6-musl-static" in step_text
+                        and "toolchain-sdk-v1" in step_text
                     ):
                         restore_steps.append(step_text)
 
                 self.assertGreater(
                     len(restore_steps), 0,
-                    f"expected a musl-static restore step in {workflow_path.name}",
+                    f"expected a toolchain SDK restore step in {workflow_path.name}",
                 )
                 for restore in restore_steps:
                     self.assertIn(
-                        "hashFiles('scripts/setup_posix_static_llvm.sh')", restore
+                        "hashFiles('toolchain-sdk.lock.json')", restore
                     )
                     self.assertNotIn("restore-keys", restore)
 
@@ -241,7 +244,7 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
         )
         self.assertIsNotNone(native_hash)
         entries = {item.strip().strip("'") for item in native_hash.group(1).split(",")}
-        for required in ("CMakeLists.txt", "scripts/setup_posix_static_llvm.sh"):
+        for required in ("CMakeLists.txt", "toolchain-sdk.lock.json"):
             self.assertIn(required, entries)
         self.assertIn("--github-output", workflow)
         self.assertIn("runtime_action_key", workflow)
@@ -250,6 +253,167 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
         workflow = RELEASE_YML.read_text(encoding="utf-8")
         self.assertNotIn("kova-ci-cache/runtime", workflow)
         self.assertNotIn("runtime_action_key", workflow)
+
+    def test_windows_sdk_dependencies_are_pinned_before_llvm_discovery(self):
+        cmake = self.cmake()
+        sdk = cmake.index("The pinned Windows SDK relocates vcpkg")
+        llvm = cmake.index("find_package(LLVM REQUIRED CONFIG HINTS")
+        self.assertLess(sdk, llvm)
+        discovery = " ".join(cmake[sdk:llvm].split())
+        prefix = "${_keel_vcpkg_static_prefix}"
+        self.assertNotIn("CMAKE_TOOLCHAIN_FILE", discovery)
+        for snippet in (
+            "find_library(_keel_sdk_zlib NAMES libzs zlibstatic zlib",
+            "find_path(_keel_sdk_zlib_include NAMES zlib.h",
+            'set(ZLIB_LIBRARY "${_keel_sdk_zlib}" CACHE FILEPATH',
+            'set(ZLIB_INCLUDE_DIR "${_keel_sdk_zlib_include}" CACHE PATH',
+            f'set(ZLIB_ROOT "{prefix}")',
+            f'find_package(zstd CONFIG QUIET PATHS "{prefix}/share/zstd" "{prefix}/lib/cmake/zstd" NO_DEFAULT_PATH',
+            f'find_package(LibXml2 CONFIG QUIET PATHS "{prefix}/share/libxml2" "{prefix}/lib/cmake/libxml2" NO_DEFAULT_PATH',
+            "find_library(_keel_vcpkg_zstd NAMES zstd zstd_static",
+            "find_library(_keel_vcpkg_libxml2 NAMES libxml2 xml2",
+            "find_path(_keel_vcpkg_libxml2_include NAMES libxml/parser.h",
+            "_keel_require_sdk_target(ZLIB::ZLIB)",
+            "_keel_require_sdk_target(zstd::libzstd_static)",
+            "_keel_require_sdk_target(LibXml2::LibXml2)",
+            'file(REAL_PATH "${path}" resolved_path)',
+            'cmake_path(IS_PREFIX sdk_prefix "${resolved_path}" NORMALIZE in_sdk)',
+            'message(FATAL_ERROR "${source} points outside the Windows SDK',
+        ):
+            with self.subTest(snippet=snippet):
+                self.assertIn(snippet, discovery)
+        for result in (
+            "_keel_sdk_zlib", "_keel_sdk_zlib_include", "_keel_vcpkg_zstd",
+            "_keel_vcpkg_libxml2", "_keel_vcpkg_libxml2_include",
+        ):
+            with self.subTest(result=result):
+                self.assertRegex(
+                    discovery,
+                    rf"find_(?:library|path)\({result} [^)]*NO_DEFAULT_PATH [^)]*REQUIRED\)",
+                )
+
+    @unittest.skipUnless(shutil.which("cmake"), "cmake is unavailable")
+    def test_windows_static_sdk_prefix_fails_closed(self):
+        cmake = self.cmake()
+        start = cmake.index("    # The pinned Windows SDK relocates vcpkg")
+        end = cmake.index("    if(_keel_vcpkg_static_prefix AND IS_DIRECTORY", start)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sdk = root / "sdk with spaces"
+            bundled = sdk / "vcpkg-installed"
+            explicit = sdk / "custom-vcpkg"
+            external = root / "sdk with spaces-host"
+            missing = root / "incomplete-sdk"
+            triplet = "x64-windows-static"
+            for installed in (bundled, explicit, external):
+                (installed / triplet / "lib").mkdir(parents=True)
+            (missing / "vcpkg-installed" / triplet).mkdir(parents=True)
+
+            script = root / "check-prefix.cmake"
+            script.write_text(
+                "cmake_minimum_required(VERSION 3.20)\n" + cmake[start:end]
+                + 'if(_keel_vcpkg_static_prefix)\n'
+                + '    file(REAL_PATH "${_keel_vcpkg_static_prefix}" selected_prefix)\n'
+                + '    message(STATUS "selected=${selected_prefix}")\n'
+                + 'endif()\n',
+                encoding="utf-8",
+            )
+            outside_error = "VCPKG_INSTALLED_DIR points outside the Windows SDK"
+            missing_lib_error = "Windows static toolchain SDK is missing"
+            missing_root_error = "Windows static toolchain requires VCPKG_INSTALLED_DIR or LLVM_ROOT"
+            cases = [
+                ("bundled", sdk, "", bundled),
+                ("normalized explicit", sdk, bundled / ".." / explicit.name, explicit),
+                ("explicit only", "", explicit, explicit),
+                ("external sibling", sdk, external, outside_error),
+                ("missing bundled lib", missing, "", missing_lib_error),
+                ("missing explicit lib", sdk, explicit / triplet, missing_lib_error),
+                ("missing root", "", "", missing_root_error),
+            ]
+            if os.name != "nt":
+                linked = sdk / "linked-vcpkg"
+                linked.symlink_to(external, target_is_directory=True)
+                cases.append(("external symlink", sdk, linked, outside_error))
+                linked_sdk = root / "linked-sdk"
+                linked_sdk.mkdir()
+                (linked_sdk / "vcpkg-installed").symlink_to(external, target_is_directory=True)
+                cases.append((
+                    "external fallback", linked_sdk, "", "vcpkg prefix points outside the Windows SDK",
+                ))
+
+            for name, llvm_root, installed, expected in cases:
+                with self.subTest(name=name):
+                    result = subprocess.run(
+                        [
+                            "cmake", "-DKOVA_STATIC_TOOLCHAIN=ON",
+                            f"-DVCPKG_INSTALLED_DIR={installed}", "-P", str(script),
+                        ],
+                        env={**os.environ, "LLVM_ROOT": str(llvm_root)},
+                        capture_output=True, text=True, check=False,
+                    )
+                    if isinstance(expected, Path):
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        selected = result.stdout.strip().removeprefix("-- selected=")
+                        self.assertEqual(Path(selected), (expected / triplet).resolve())
+                    else:
+                        self.assertNotEqual(result.returncode, 0, result.stdout)
+                        self.assertIn(expected, " ".join(result.stderr.split()))
+
+    def test_lockfile_and_fetcher_are_wired_across_workflows(self):
+        lock = json.loads(TOOLCHAIN_SDK_LOCK.read_text(encoding="utf-8"))
+        self.assertEqual(
+            set(lock["targets"]),
+            {"linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64"},
+        )
+        fetcher_text = FETCH_TOOLCHAIN_SDK.read_text(encoding="utf-8")
+        for snippet in (
+            "TARGET_ALIASES",
+            "linux-x64",
+            "linux-arm64",
+            "windows-x64",
+            "--verify-only",
+            "--github-env",
+            "OPENSSL_THREADS",
+            "VCPKG_INSTALLED_DIR",
+        ):
+            self.assertIn(snippet, fetcher_text)
+        for workflow_path in (CI_YML, NIGHTLY_YML, RELEASE_YML):
+            workflow = workflow_path.read_text(encoding="utf-8")
+            with self.subTest(workflow=workflow_path.name):
+                self.assertNotIn("setup_windows_llvm.ps1", workflow)
+        for workflow_path in (NIGHTLY_YML, RELEASE_YML):
+            workflow = workflow_path.read_text(encoding="utf-8")
+            with self.subTest(workflow=workflow_path.name):
+                self.assertIn(
+                    'scripts/fetch_toolchain_sdk.py --target "$RELEASE_TARGET"',
+                    workflow,
+                )
+                self.assertIn(
+                    "scripts/fetch_toolchain_sdk.py --target macos-arm64",
+                    workflow,
+                )
+                self.assertIn(
+                    "scripts/fetch_toolchain_sdk.py --target windows-x86_64",
+                    workflow,
+                )
+                self.assertIn("hashFiles('toolchain-sdk.lock.json')", workflow)
+                self.assertIn("zstd", workflow)
+
+    def test_ci_windows_jobs_consume_the_lockfile_sdk_cache(self):
+        workflow = CI_YML.read_text(encoding="utf-8")
+        for anchor in ("&windows-sdk", "&windows-tools"):
+            self.assertEqual(workflow.count(anchor), 1)
+        self.assertIn("- *windows-sdk", workflow)
+        self.assertIn("- *windows-tools", workflow)
+        self.assertNotIn("setup_windows_llvm.ps1", workflow)
+        self.assertIn(
+            "${{ runner.temp }}/kova-toolchain-sdk-windows-x86_64",
+            workflow,
+        )
+        self.assertIn(
+            "windows-x86_64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}",
+            workflow,
+        )
 
 
 class GenBackendRspStaticTests(unittest.TestCase):
@@ -342,8 +506,8 @@ class GenBackendRspStaticTests(unittest.TestCase):
     def test_release_workflow_enforces_four_platform_static_gates(self):
         workflow = RELEASE_YML.read_text(encoding="utf-8")
         for required_snippet in (
-            "setup_posix_static_llvm.sh --target \"$RELEASE_TARGET\"",
-            "setup_posix_static_llvm.sh --target macos-arm64",
+            "scripts/fetch_toolchain_sdk.py --target \"$RELEASE_TARGET\"",
+            "scripts/fetch_toolchain_sdk.py --target macos-arm64",
             "-DKOVA_STATIC_TOOLCHAIN=ON",
             "not a dynamic executable|statically linked",
             "GLIBC_|GLIBCXX_",

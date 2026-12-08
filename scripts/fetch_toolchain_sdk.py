@@ -1,0 +1,504 @@
+#!/usr/bin/env python3
+"""Fetch, verify, and expose a pinned kova-toolchain SDK release."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from uuid import uuid4
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_LOCKFILE = ROOT / "toolchain-sdk.lock.json"
+MARKER = ".kova-sdk-sha256"
+TARGET_ALIASES = {
+    "linux-x86_64": "linux-x86_64",
+    "linux-x64": "linux-x86_64",
+    "linux-aarch64": "linux-aarch64",
+    "linux-arm64": "linux-aarch64",
+    "macos-arm64": "macos-arm64",
+    "windows-x86_64": "windows-x86_64",
+    "windows-x64": "windows-x86_64",
+}
+SHA256_LENGTH = 64
+
+
+class SdkError(Exception):
+    """Raised when the SDK lockfile, archive, or extracted tree is invalid."""
+
+
+def normalize_target(value: str) -> str:
+    target = TARGET_ALIASES.get(value)
+    if target is None:
+        raise SdkError(
+            f"unsupported target {value!r}; expected one of "
+            + ", ".join(sorted(TARGET_ALIASES))
+        )
+    return target
+
+
+def load_lockfile(path: Path) -> dict:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise SdkError(f"cannot read lockfile {path}: {error}") from error
+    if not isinstance(document, dict):
+        raise SdkError("lockfile must be a JSON object")
+    for key in ("schema_version", "repo", "tag", "llvm_version", "targets"):
+        if key not in document:
+            raise SdkError(f"lockfile is missing {key}")
+    if document["schema_version"] != 1:
+        raise SdkError("lockfile schema_version must be 1")
+    if document["repo"] != "kova-pl/kova-toolchain":
+        raise SdkError("lockfile repo must be kova-pl/kova-toolchain")
+    targets = document["targets"]
+    if not isinstance(targets, dict):
+        raise SdkError("lockfile targets must be an object")
+    expected = {"linux-x86_64", "linux-aarch64", "macos-arm64", "windows-x86_64"}
+    if set(targets) != expected:
+        raise SdkError(f"lockfile targets must be {sorted(expected)}")
+    for target, record in targets.items():
+        validate_target_record(target, record, document["tag"])
+    return document
+
+
+def validate_target_record(target: str, record: object, tag: str) -> None:
+    if not isinstance(record, dict):
+        raise SdkError(f"target {target} must be an object")
+    for key in ("archive", "url", "sha256", "bytes", "required_artifacts"):
+        if key not in record:
+            raise SdkError(f"target {target} is missing {key}")
+    archive = record["archive"]
+    url = record["url"]
+    sha256 = record["sha256"]
+    size = record["bytes"]
+    artifacts = record["required_artifacts"]
+    if not isinstance(archive, str) or not archive:
+        raise SdkError(f"target {target} archive must be a nonempty string")
+    expected_url = (
+        "https://github.com/kova-pl/kova-toolchain/releases/download/"
+        f"{tag}/{archive}"
+    )
+    if url != expected_url:
+        raise SdkError(f"target {target} URL must be {expected_url}")
+    if not isinstance(sha256, str) or len(sha256) != SHA256_LENGTH:
+        raise SdkError(f"target {target} sha256 must be 64 hex characters")
+    try:
+        int(sha256, 16)
+    except ValueError as error:
+        raise SdkError(f"target {target} sha256 must be 64 hex characters") from error
+    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+        raise SdkError(f"target {target} bytes must be a positive integer")
+    if not isinstance(artifacts, list) or not artifacts:
+        raise SdkError(f"target {target} required_artifacts must be a nonempty list")
+    for artifact in artifacts:
+        if not isinstance(artifact, str) or not artifact:
+            raise SdkError(f"target {target} has an invalid required artifact")
+        relative = Path(artifact)
+        if relative.is_absolute() or ".." in relative.parts:
+            raise SdkError(f"target {target} has an unsafe required artifact {artifact!r}")
+
+
+def resolve_destination(target: str, value: str | None) -> Path:
+    if value:
+        return Path(value).expanduser().resolve()
+    root = os.environ.get("RUNNER_TEMP") or tempfile.gettempdir()
+    return (Path(root) / f"kova-toolchain-sdk-{target}").resolve()
+
+
+def sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def metadata_target(document: dict) -> str | None:
+    value = document.get("target")
+    if isinstance(value, str):
+        return value
+    versions = document.get("versions")
+    if isinstance(versions, dict) and isinstance(versions.get("target"), str):
+        return versions["target"]
+    return None
+
+
+def validate_sdk(dest: Path, target: str, lock: dict, record: dict) -> None:
+    marker = dest / MARKER
+    try:
+        recorded = marker.read_text(encoding="utf-8").strip()
+    except OSError as error:
+        raise SdkError(f"SDK at {dest} has no valid {MARKER}: {error}") from error
+    if recorded != record["sha256"]:
+        raise SdkError(
+            f"SDK marker at {dest} does not match lockfile sha256 "
+            f"({recorded!r} != {record['sha256']!r})"
+        )
+    metadata_path = dest / "sdk-metadata.json"
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise SdkError(f"SDK at {dest} has no valid sdk-metadata.json: {error}") from error
+    if not isinstance(metadata, dict):
+        raise SdkError("sdk-metadata.json must be an object")
+    if metadata.get("tag") != lock["tag"]:
+        raise SdkError(
+            f"sdk-metadata.json tag {metadata.get('tag')!r} does not match {lock['tag']!r}"
+        )
+    actual_target = metadata_target(metadata)
+    if actual_target != target:
+        raise SdkError(
+            f"sdk-metadata.json target {actual_target!r} does not match {target!r}"
+        )
+    for artifact in record["required_artifacts"]:
+        path = dest / artifact
+        if not path.is_file():
+            raise SdkError(f"SDK at {dest} is missing {artifact}")
+    if target.startswith("linux-") and not has_openssl_threads(
+        dest / "include" / "openssl" / "configuration.h"
+    ):
+        raise SdkError(f"SDK at {dest} lacks OPENSSL_THREADS")
+
+
+def has_openssl_threads(path: Path) -> bool:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if "OPENSSL_THREADS" not in stripped:
+            continue
+        words = re.findall(r"[\w#]+", stripped)
+        for index, word in enumerate(words):
+            if word in {"#define", "define"} and index + 1 < len(words):
+                if words[index + 1] == "OPENSSL_THREADS":
+                    return True
+    return False
+
+
+def download_record(record: dict, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    curl = shutil.which("curl.exe") if os.name == "nt" else shutil.which("curl")
+    if curl:
+        command = [
+            curl,
+            "--fail",
+            "--silent",
+            "--show-error",
+            "--location",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "30",
+            "--max-time",
+            "900",
+            "--output",
+            str(destination),
+            record["url"],
+        ]
+        completed = subprocess.run(
+            command, text=True, encoding="utf-8", errors="replace", check=False
+        )
+        if completed.returncode == 0:
+            return
+        destination.unlink(missing_ok=True)
+    try:
+        with destination.open("wb") as stream:
+            with urllib.request.urlopen(record["url"], timeout=30) as response:
+                shutil.copyfileobj(response, stream)
+    except (OSError, ValueError, urllib.error.URLError) as error:
+        destination.unlink(missing_ok=True)
+        raise SdkError(f"cannot download {record['url']}: {error}") from error
+
+
+def find_zstd() -> str | None:
+    for name in ("zstd.exe", "zstd"):
+        executable = shutil.which(name)
+        if executable:
+            return executable
+    for candidate in (Path("/opt/homebrew/bin/zstd"), Path("/usr/local/bin/zstd")):
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def extract_archive(archive: Path, destination: Path, zstd: str) -> None:
+    destination.mkdir(parents=True, exist_ok=True)
+    tar = shutil.which("tar")
+    if not tar:
+        raise SdkError("tar is required to extract the SDK")
+    descriptor, decompressed_name = tempfile.mkstemp(
+        prefix="kova-sdk-", suffix=".tar", dir=destination.parent
+    )
+    os.close(descriptor)
+    decompressed = Path(decompressed_name)
+    try:
+        with decompressed.open("wb") as stream:
+            completed = subprocess.run(
+                [zstd, "-d", "-c", str(archive)],
+                stdout=stream,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+        if completed.returncode != 0:
+            raise SdkError(
+                f"zstd failed for {archive.name}: {completed.stderr.strip()}"
+            )
+        completed = subprocess.run(
+            [tar, "-x", "-f", str(decompressed), "-C", str(destination)],
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        if completed.returncode != 0:
+            raise SdkError(
+                f"tar failed for {archive.name}: {completed.stderr.strip()}"
+            )
+    finally:
+        decompressed.unlink(missing_ok=True)
+
+
+def _rmtree_force(path: Path) -> None:
+    """Remove an SDK tree, allowing for read-only entries and transient locks."""
+
+    def clear_read_only_and_retry(operation, filename, error):
+        if isinstance(error, FileNotFoundError):
+            return
+        if not isinstance(error, PermissionError):
+            raise error
+        entry = Path(filename)
+        # POSIX also requires write permission on the parent to remove an entry.
+        if os.name != "nt" and entry != path:
+            entry.parent.chmod(entry.parent.stat().st_mode | stat.S_IRWXU)
+        info = entry.lstat()
+        reparse_point = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        if not stat.S_ISLNK(info.st_mode) and not reparse_point:
+            entry.chmod(0o700 if stat.S_ISDIR(info.st_mode) else stat.S_IWRITE | stat.S_IREAD)
+        if operation in (os.unlink, os.rmdir):
+            operation(filename)
+        else:
+            # Retry the traversal after restoring access to a directory.
+            raise error
+
+    def legacy_onerror(operation, filename, exc_info):
+        clear_read_only_and_retry(operation, filename, exc_info[1])
+
+    for attempt in range(3):
+        try:
+            if sys.version_info >= (3, 12):
+                shutil.rmtree(path, onexc=clear_read_only_and_retry)
+            else:
+                shutil.rmtree(path, onerror=legacy_onerror)
+            return
+        except OSError as error:
+            if isinstance(error, FileNotFoundError) and not path.exists():
+                return
+            if attempt == 2:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def extract_and_verify(
+    archive: Path,
+    destination: Path,
+    target: str,
+    lock: dict,
+    record: dict,
+    zstd: str,
+) -> None:
+    staging: Path | None = None
+    try:
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staging = Path(
+            tempfile.mkdtemp(prefix=f".{destination.name}.", dir=destination.parent)
+        )
+        extract_archive(archive, staging, zstd)
+        source = staging
+        if not (source / "sdk-metadata.json").is_file():
+            candidates = [
+                path
+                for path in source.iterdir()
+                if path.is_dir() and (path / "sdk-metadata.json").is_file()
+            ]
+            if len(candidates) != 1:
+                raise SdkError("archive must contain an SDK root with sdk-metadata.json")
+            source = candidates[0]
+        marker = source / MARKER
+        marker.write_text(record["sha256"] + "\n", encoding="utf-8")
+        validate_sdk(source, target, lock, record)
+
+        backup: Path | None = None
+        if destination.exists():
+            backup = destination.with_name(
+                f".{destination.name}.old-{os.getpid()}-{uuid4().hex[:8]}"
+            )
+            destination.replace(backup)
+        try:
+            source.replace(destination)
+        except OSError as error:
+            if backup is not None and not destination.exists():
+                try:
+                    backup.replace(destination)
+                except OSError as restore_error:
+                    raise SdkError(
+                        f"cannot install SDK at {destination}: {error}; "
+                        f"could not restore previous SDK from {backup}: {restore_error}"
+                    ) from restore_error
+            raise
+        if backup is not None:
+            try:
+                _rmtree_force(backup)
+            except OSError as error:
+                print(
+                    f"warning: installed SDK at {destination} but could not remove backup {backup}: {error}",
+                    file=sys.stderr,
+                )
+    except OSError as error:
+        raise SdkError(f"cannot install SDK at {destination}: {error}") from error
+    finally:
+        if staging is not None:
+            try:
+                _rmtree_force(staging)
+            except OSError as error:
+                print(
+                    f"warning: could not remove SDK staging directory {staging}: {error}",
+                    file=sys.stderr,
+                )
+
+
+def github_paths(args: argparse.Namespace) -> tuple[Path | None, Path | None]:
+    if not args.github_env:
+        return None, None
+    env_path = Path(os.environ["GITHUB_ENV"]) if os.environ.get("GITHUB_ENV") else None
+    path_file = Path(os.environ["GITHUB_PATH"]) if os.environ.get("GITHUB_PATH") else None
+    if env_path is None:
+        raise SdkError("--github-env requires GITHUB_ENV")
+    return env_path, path_file
+
+
+def emit_github_env(dest: Path, target: str, env_path: Path | None, path_file: Path | None) -> None:
+    values = [("LLVM_ROOT", dest), ("KOVA_STATIC_TOOLCHAIN", "ON")]
+    if target.startswith("linux-"):
+        values.append(("KOVA_MUSL_SYSROOT", dest / "sysroot"))
+        values.append(("KOVA_STATIC_TOOLCHAIN_SYSROOT", dest / "sysroot" / "lib"))
+    if target == "windows-x86_64":
+        values.append(("VCPKG_INSTALLED_DIR", dest / "vcpkg-installed"))
+        installation_root = os.environ.get("VCPKG_INSTALLATION_ROOT")
+        if installation_root:
+            toolchain = Path(installation_root) / "scripts" / "buildsystems" / "vcpkg.cmake"
+            if toolchain.is_file():
+                values.append(("KEEL_VCPKG_TOOLCHAIN", toolchain))
+    if env_path:
+        with env_path.open("a", encoding="utf-8") as stream:
+            for key, value in values:
+                normalized = str(value).replace("\\", "/")
+                stream.write(f"{key}={normalized}\n")
+    if path_file and target == "windows-x86_64":
+        with path_file.open("a", encoding="utf-8") as stream:
+            value = str((dest / "bin").resolve()).replace(os.sep, "/").replace("\\", "/")
+            stream.write(f"{value}\n")
+
+
+def print_plan(target: str, dest: Path, lock: dict, record: dict) -> None:
+    plan = {
+        "target": target,
+        "dest": str(dest),
+        "tag": lock["tag"],
+        "llvm_version": lock["llvm_version"],
+        "archive": record["archive"],
+        "url": record["url"],
+        "sha256": record["sha256"],
+        "bytes": record["bytes"],
+        "required_artifacts": record["required_artifacts"],
+        "marker": str(dest / MARKER),
+        "metadata": str(dest / "sdk-metadata.json"),
+    }
+    print(json.dumps(plan, indent=2, sort_keys=True))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--target", required=True, choices=sorted(TARGET_ALIASES))
+    parser.add_argument("--dest")
+    parser.add_argument("--lockfile", type=Path, default=DEFAULT_LOCKFILE)
+    parser.add_argument("--verify-only", action="store_true")
+    parser.add_argument("--github-env", action="store_true")
+    parser.add_argument("--print-plan", action="store_true")
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        target = normalize_target(args.target)
+        lock = load_lockfile(args.lockfile)
+        record = lock["targets"][target]
+        dest = resolve_destination(target, args.dest)
+        if args.print_plan:
+            print_plan(target, dest, lock, record)
+            return 0
+        env_path, path_file = github_paths(args)
+        if args.verify_only:
+            validate_sdk(dest, target, lock, record)
+            if args.github_env:
+                emit_github_env(dest, target, env_path, path_file)
+            print(f"verified {target} SDK at {dest}", file=sys.stderr)
+            return 0
+
+        try:
+            validate_sdk(dest, target, lock, record)
+        except SdkError:
+            zstd = find_zstd()
+            if not zstd:
+                raise SdkError("zstd is required to extract the SDK")
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            fd, archive_name = tempfile.mkstemp(
+                prefix=f".{record['archive']}.", suffix=".part", dir=dest.parent
+            )
+            archive = Path(archive_name)
+            try:
+                os.close(fd)
+                download_record(record, archive)
+                if archive.stat().st_size != record["bytes"]:
+                    raise SdkError(
+                        f"archive size mismatch for {record['archive']}: "
+                        f"{archive.stat().st_size} != {record['bytes']}"
+                    )
+                actual_sha = sha256_file(archive)
+                if actual_sha != record["sha256"]:
+                    raise SdkError(
+                        f"archive SHA-256 mismatch for {record['archive']}: "
+                        f"{actual_sha} != {record['sha256']}"
+                    )
+                extract_and_verify(archive, dest, target, lock, record, zstd)
+            finally:
+                archive.unlink(missing_ok=True)
+        if args.github_env:
+            emit_github_env(dest, target, env_path, path_file)
+        return 0
+    except (SdkError, OSError) as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
