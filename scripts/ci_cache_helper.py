@@ -27,6 +27,8 @@ BUILD_DIR_TOKEN = "@KOVA_BUILD_DIR@"
 MANIFEST_NAME = "cache-manifest.json"
 MANIFEST_SCHEMA = "kova-ci-cache-v1"
 CACHE_KEY_SCHEMA = "kova-ci-cache-key-v1"
+NATIVE_KEY_SCHEMA = "kova-native-cache-key-v1"
+NATIVE_OBJECT_PREFIX = "kova-objects-v2"
 STAGE1_OBJECTS = {
     "stage1-objects": ("stage1-bin/kova.o", "scalar-diagnostics/keelc-stage2.a"),
     "stage1-harness": ("stage1-test-harness/stage1-tests.a",),
@@ -48,6 +50,30 @@ SOURCE_TRIVIA = re.compile(r"""//[^\r\n]*|/\*|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S
 COMMENT_DELIMITER = re.compile(r"/\*|\*/")
 OS_VALUES = ("linux", "macos", "windows")
 ARCH_VALUES = ("x86_64", "aarch64")
+NATIVE_SOURCE_ROOTS = (
+    "compiler",
+    "runtime",
+    "bootstrap",
+    "tests",
+    "benchmarks",
+    "sdk",
+)
+NATIVE_SOURCE_SUFFIXES = (
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".h",
+    ".hh",
+    ".hpp",
+    ".hxx",
+    ".inc",
+    ".m",
+    ".mm",
+    ".S",
+    ".s",
+    ".asm",
+)
 
 RUNTIME_BASES = (
     "keel_rt",
@@ -223,6 +249,264 @@ def native_bridge_key(root: Path) -> str:
     digest.update(bridge_digest.encode("ascii") + b"\n")
     digest.update(configuration)
     return digest.hexdigest()
+
+
+def digest_document(document: object, domain: str) -> str:
+    payload = json.dumps(
+        document, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("utf-8")
+    return hashlib.sha256(domain.encode("utf-8") + b"\n" + payload).hexdigest()
+
+
+def command_version(command: str, environment: dict[str, str]) -> str:
+    try:
+        arguments = shlex.split(command, posix=os.name != "nt")
+    except ValueError:
+        return "invalid-command"
+    if not arguments:
+        return "empty-command"
+    try:
+        result = subprocess.run(
+            [*arguments, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            env=environment,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"unavailable: {type(error).__name__}"
+    for line in result.stdout.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    if result.returncode != 0:
+        return f"exit {result.returncode}"
+    return "unavailable"
+
+
+def native_host_identity(os_name: str, environment: dict[str, str]) -> dict[str, str]:
+    identity = {
+        "cc": environment.get("CC", ""),
+        "cxx": environment.get("CXX", ""),
+        "host_clang_sha256": environment.get("HOST_CLANG_SHA256", ""),
+        "host_clang_version": environment.get("HOST_CLANG_VERSION", ""),
+        "vctools_version": environment.get("VCToolsVersion", ""),
+        "windows_sdk_version": environment.get("WindowsSDKVersion", ""),
+        "macos_deployment_target": (
+            environment.get("CMAKE_OSX_DEPLOYMENT_TARGET")
+            or environment.get("MACOSX_DEPLOYMENT_TARGET")
+            or ""
+        ),
+        "cc_version": (
+            command_version(environment["CC"], environment)
+            if environment.get("CC")
+            else ""
+        ),
+        "cxx_version": (
+            command_version(environment["CXX"], environment)
+            if environment.get("CXX")
+            else ""
+        ),
+        "macos_sdk_version": "",
+    }
+    if os_name == "macos":
+        sdk_version = (
+            environment.get("MACOSX_SDK_VERSION")
+            or environment.get("SDK_VERSION")
+            or ""
+        )
+        if not sdk_version:
+            try:
+                result = subprocess.run(
+                    ["xcrun", "--show-sdk-version"],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=15,
+                    env=environment,
+                    check=False,
+                )
+                sdk_version = result.stdout.strip()
+            except (OSError, subprocess.SubprocessError):
+                sdk_version = ""
+        identity["macos_sdk_version"] = sdk_version or "unavailable"
+    return identity
+
+
+def system_llvm_version(
+    environment: dict[str, str], explicit: str | None,
+) -> str:
+    if explicit:
+        return explicit
+    if version := environment.get("LLVM_VERSION"):
+        return version
+    llvm_config = environment.get("LLVM_CONFIG") or shutil.which("llvm-config")
+    if llvm_config:
+        version = command_version(llvm_config, environment)
+        if not version.startswith(("unavailable", "exit", "invalid", "empty")):
+            return version
+    if compiler := environment.get("CC"):
+        version = command_version(compiler, environment)
+        if not version.startswith(("unavailable", "exit", "invalid", "empty")):
+            return version
+    return "unknown"
+
+
+def native_sdk_identity(
+    root: Path,
+    llvm_root: Path | None,
+    environment: dict[str, str],
+    explicit_system_version: str | None,
+) -> dict[str, str]:
+    if llvm_root is None:
+        return {
+            "kind": "system-llvm",
+            "version": system_llvm_version(environment, explicit_system_version),
+        }
+    sdk_root = ensure_dir(Path(llvm_root), "LLVM SDK root")
+    lockfile = regular_file(
+        root / "toolchain-sdk.lock.json", "toolchain SDK lockfile"
+    )
+    metadata_path = regular_file(
+        sdk_root / "sdk-metadata.json", "SDK metadata"
+    )
+    marker_path = regular_file(
+        sdk_root / ".kova-sdk-sha256", "SDK marker"
+    )
+    try:
+        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise CacheError(f"cannot read {metadata_path}: {error}") from error
+    if not isinstance(metadata, dict):
+        raise CacheError(f"{metadata_path} must contain a JSON object")
+    try:
+        marker = marker_path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError) as error:
+        raise CacheError(f"cannot read {marker_path}: {error}") from error
+    if not marker:
+        raise CacheError(f"{marker_path} is empty")
+    return {
+        "kind": "pinned-sdk",
+        "lock_sha256": sha256_file(lockfile),
+        "metadata_sha256": sha256_file(metadata_path),
+        "marker": marker,
+        "tag": str(metadata.get("tag", "")),
+        "target": str(metadata.get("target", "")),
+        "llvm_version": str(metadata.get("llvm_version", "")),
+    }
+
+
+def native_config_digest(root: Path) -> str:
+    return tree_hash(
+        root,
+        ("cmake",),
+        ("CMakeLists.txt", "CMakePresets.json", "scripts/gen_backend_rsp.py"),
+    )
+
+
+def native_source_digest(root: Path) -> str:
+    return tree_hash(
+        root,
+        NATIVE_SOURCE_ROOTS,
+        (),
+        suffixes=NATIVE_SOURCE_SUFFIXES,
+    )
+
+
+def native_linkage(
+    linkage: str | None, environment: dict[str, str],
+) -> str:
+    if linkage is None:
+        static = environment.get("KOVA_STATIC_TOOLCHAIN", "").strip().lower()
+        linkage = "static" if static in {"1", "on", "true", "yes"} else "default"
+    if linkage not in {"static", "default"}:
+        raise CacheError(f"unsupported --linkage value: {linkage}")
+    return linkage
+
+
+def compute_native_keys(
+    root: Path,
+    os_name: str,
+    arch: str,
+    build_type: str,
+    *,
+    linkage: str | None = "default",
+    llvm_root: Path | None = None,
+    system_version: str | None = None,
+    env: dict[str, str] | None = None,
+) -> dict:
+    if os_name not in OS_VALUES:
+        raise CacheError(f"unsupported --os value: {os_name}")
+    if arch not in ARCH_VALUES:
+        raise CacheError(f"unsupported --arch value: {arch}")
+    if not build_type or "/" in build_type or "\\" in build_type:
+        raise CacheError(f"invalid --build-type value: {build_type!r}")
+    environment = dict(os.environ if env is None else env)
+    mode = native_linkage(linkage, environment)
+    sdk_root = Path(llvm_root) if llvm_root is not None else None
+    if sdk_root is None and environment.get("LLVM_ROOT"):
+        sdk_root = Path(environment["LLVM_ROOT"])
+    musl_sysroot = ""
+    if mode == "static":
+        musl_sysroot = environment.get("KOVA_MUSL_SYSROOT", "").strip()
+        if musl_sysroot:
+            musl_sysroot = musl_sysroot.replace("\\", "/")
+    compatibility = {
+        "schema": NATIVE_KEY_SCHEMA,
+        "os": os_name,
+        "arch": arch,
+        "build_type": build_type,
+        "linkage": mode,
+        "musl_sysroot": musl_sysroot,
+        "host": native_host_identity(os_name, environment),
+        "sdk": native_sdk_identity(root, sdk_root, environment, system_version),
+        "build_config": native_config_digest(root),
+    }
+    compatible_digest = digest_document(
+        compatibility, f"{NATIVE_KEY_SCHEMA}/compat"
+    )
+    source_digest = native_source_digest(root)
+    restore_prefix = (
+        f"{NATIVE_OBJECT_PREFIX}-{os_name}-{arch}-{compatible_digest}-"
+    )
+    object_action_key = f"{restore_prefix}{source_digest}"
+    native_inputs = digest_document(
+        {"compat": compatible_digest, "source": source_digest},
+        f"{NATIVE_KEY_SCHEMA}/inputs",
+    )
+    result = compute_keys(root, os_name, arch, build_type)
+    result.update(stage1_keys(root, result, compatible_digest))
+    result.update({
+        "mode": mode,
+        "linkage": mode,
+        "object_restore_prefix": restore_prefix,
+        "object_action_key": object_action_key,
+        "native_compat_digest": compatible_digest,
+        "native_source_digest": source_digest,
+        "stage1_toolchain": compatible_digest,
+        "native_inputs": native_inputs,
+        "bridge_action_key": f'{result["bridge_action_key"]}-{native_inputs}',
+        "runtime_action_key": f'{result["runtime_action_key"]}-{native_inputs}',
+    })
+    return result
+
+
+def native_keys_explain(result: dict) -> str:
+    return (
+        f"native-keys mode={result['mode']} "
+        f"object_restore_prefix={result['object_restore_prefix']} "
+        f"object_action_key={result['object_action_key']} "
+        f"bridge={result['bridge_action_key']} "
+        f"runtime={result['runtime_action_key']} "
+        f"native_compat_digest={result['native_compat_digest']} "
+        f"native_source_digest={result['native_source_digest']} "
+        f"stage1_toolchain={result['stage1_toolchain']} "
+        f"native_inputs={result['native_inputs']}"
+    )
 
 
 def import_candidates(
@@ -973,6 +1257,13 @@ def command_keys(args: argparse.Namespace) -> int:
         result = compute_keys(args.root, args.os_name, args.arch, args.build_type)
         if args.stage1_toolchain is not None:
             result.update(stage1_keys(args.root, result, args.stage1_toolchain))
+        suffix = args.native_inputs
+        if args.linkage is not None:
+            result["mode"] = args.linkage
+            suffix = suffix or args.linkage
+        if suffix:
+            result["bridge_action_key"] = f'{result["bridge_action_key"]}-{suffix}'
+            result["runtime_action_key"] = f'{result["runtime_action_key"]}-{suffix}'
         outputs = result
         if args.github_output:
             emit_outputs(outputs, True)
@@ -982,6 +1273,33 @@ def command_keys(args: argparse.Namespace) -> int:
             return 0
         for key, value in outputs.items():
             print(f"{key}={value}")
+        return 0
+    except (OSError, CacheError, bootstrap_lock.BootstrapError) as error:
+        print(f"ci_cache_helper: {error}", file=sys.stderr)
+        return 1
+
+
+def command_native_keys(args: argparse.Namespace) -> int:
+    try:
+        result = compute_native_keys(
+            args.root,
+            args.os_name,
+            args.arch,
+            args.build_type,
+            linkage=args.linkage,
+            llvm_root=args.llvm_root,
+            system_version=args.system_llvm_version,
+        )
+        outputs = result
+        if args.github_output:
+            emit_outputs(outputs, True)
+        elif args.json:
+            print(json.dumps(outputs, sort_keys=True, indent=2))
+        else:
+            for key, value in outputs.items():
+                print(f"{key}={value}")
+        if args.explain:
+            print(native_keys_explain(result))
         return 0
     except (OSError, CacheError, bootstrap_lock.BootstrapError) as error:
         print(f"ci_cache_helper: {error}", file=sys.stderr)
@@ -1122,8 +1440,24 @@ def build_parser() -> argparse.ArgumentParser:
     keys.add_argument("--arch", choices=ARCH_VALUES, required=True)
     keys.add_argument("--build-type", default="Release")
     keys.add_argument("--stage1-toolchain", help="native toolchain fingerprint for Stage-1 object caches")
+    keys.add_argument("--linkage", choices=("static", "default"))
+    keys.add_argument("--native-inputs", help="native compatibility/source digest for exact keys")
     keys.add_argument("--github-output", action="store_true")
     keys.add_argument("--json", action="store_true")
+
+    native = subparsers.add_parser(
+        "native-keys",
+        help="compute native object and exact keys from the configured toolchain",
+    )
+    native.add_argument("--os", dest="os_name", choices=OS_VALUES, required=True)
+    native.add_argument("--arch", choices=ARCH_VALUES, required=True)
+    native.add_argument("--build-type", default="Release")
+    native.add_argument("--linkage", choices=("static", "default"))
+    native.add_argument("--llvm-root", type=Path)
+    native.add_argument("--system-llvm-version")
+    native.add_argument("--github-output", action="store_true")
+    native.add_argument("--json", action="store_true")
+    native.add_argument("--explain", action="store_true")
 
     stage = subparsers.add_parser("stage", help="copy layer artifacts into a cache directory")
     stage.add_argument("--layer", choices=LAYERS, required=True)
@@ -1156,6 +1490,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     handlers = {
         "keys": command_keys,
+        "native-keys": command_native_keys,
         "stage": command_stage,
         "restore": command_restore,
         "cache-stats": command_cache_stats,
