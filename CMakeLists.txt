@@ -1632,7 +1632,7 @@ set(_keel_stage1_test_fixtures
 file(GLOB_RECURSE _keel_stage1_test_bundled_sources CONFIGURE_DEPENDS
     "${CMAKE_CURRENT_SOURCE_DIR}/rt/*.keel" "${CMAKE_CURRENT_SOURCE_DIR}/x/*.keel")
 set(_keel_stage1_test_sources "${_keel_stage1_test_dir}/sources")
-set(_keel_stage1_test_entry "${_keel_stage1_test_sources}/stage1/stage1_test_harness.keel")
+set(_keel_stage1_test_entry "${_keel_stage1_test_sources}/compiler/stage1_test_harness.keel")
 set(_keel_self_hosted_compiler_deps kova "${_keel_stage1_exe}")
 set(_keel_stage1_test_source_deps ${_keel_bootstrap_source_deps} ${_keel_stage1_test_bundled_sources})
 set(_keel_stage2_source_deps ${_keel_bootstrap_source_deps})

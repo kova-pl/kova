@@ -1,0 +1,32 @@
+"""Contract checks for logical stage1 imports after the compiler tree move."""
+
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+LOADER = ROOT / "compiler" / "loader.keel"
+
+
+class Stage1ImportResolutionTests(unittest.TestCase):
+    def test_logical_stage1_probes_compiler_before_legacy_stage1(self):
+        source = LOADER.read_text(encoding="utf-8")
+        helper = source.split("fn resolve_logical_stage1_import", 1)[1].split(
+            "\n}\n", 1
+        )[0]
+        self.assertIn('path_join(source, "compiler")', helper)
+        self.assertIn('path_join(source, "stage1")', helper)
+        self.assertLess(
+            helper.index('path_join(source, "compiler")'),
+            helper.index('path_join(source, "stage1")'),
+        )
+
+    def test_logical_stage1_probes_source_and_metadata(self):
+        source = LOADER.read_text(encoding="utf-8")
+        resolution = source.split('if str_eq(first, "stage1")', 1)[1]
+        self.assertIn('resolve_logical_stage1_import(st, relative, ".keel")', resolution)
+        self.assertIn('resolve_logical_stage1_import(st, relative, ".bmeta")', resolution)
+
+
+if __name__ == "__main__":
+    unittest.main()
