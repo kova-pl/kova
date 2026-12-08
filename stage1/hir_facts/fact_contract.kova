@@ -109,3 +109,161 @@ pub fn check_capability_grant(summary: FunctionFactSummary, already_committed_ef
     }
     return Ok(summary.consumer_can_start)
 }
+
+
+// ============================================================================
+// PSC-02 / KOV-1258 & PSC-06 / KOV-1307: Unified 7-Dimension Semantic Fact
+// Extension Contract (v2) & Cross-Feature Conflict Arbitration Rules (X1..X6)
+// ============================================================================
+
+pub enum ExtendedFactDiagCode {
+    Kfct0006SameIslandMutNeverImpliesNoalias,
+    Kfct0007UnknownFactForbidsOptimizationGrant,
+    Kfct0008BmetaCostSchemaVersionMismatch,
+    X1ActiveBindBlocksStorageReuseAndAliasedDps,
+    X2DerivedBindCannotEscapeNonEscapingMutClosure,
+    X3BindOverValidatedFrameInheritsFrozenKeepalive,
+    X4FrozenSharedBufferForbidsPartitionMut,
+    X5SimdRequiresLayoutDisjointAndTrapFreeWitnesses,
+    X6ActiveEntitySlotLeaseCannotCrossTaskScope,
+}
+
+pub struct TypeCapabilityFlagsV2 {
+    pub bitwise_copy: bool,
+    pub any_bit_pattern: bool,
+    pub no_uninit_padding: bool,
+    pub evacuable: bool,
+    pub send_across_task: bool,
+    pub is_unique_linear: bool,
+    pub has_invariant_seal: bool,
+}
+
+pub enum StorageStrategyKind {
+    StackOrValue,
+    ArenaBulk,
+    PoolGenerational,
+    IndependentBlock,
+    IslandHeap,
+    MmapPinned,
+    UnknownProvenance,
+}
+
+pub enum AccessModalityKind {
+    OwnedUnique,
+    ExclusiveMut,
+    IslandScoped,
+    FrozenImmutable,
+}
+
+pub enum KeepaliveKind {
+    LexicalScope,
+    UniqueOwner,
+    CheckedSlotLease,
+    SharedFrozenBlock,
+    TaskScopePermit,
+}
+
+pub struct CanonicalPlaceIntervalFact {
+    pub root_local_key: String,
+    pub flattened_path: Vec[String],
+    pub init_expr_slot: u32,
+    pub has_const_interval: bool,
+    pub interval_lo: u64,
+    pub interval_hi: u64,
+    pub active_readonly_bind_loans: u32,
+    pub parent_buffer_locked: bool,
+}
+
+pub struct LayoutWitnessFact {
+    pub size_bytes: u64,
+    pub align_bytes: u32,
+    pub is_repr_c: bool,
+    pub has_range_witness: bool,
+    pub has_align_witness: bool,
+    pub has_bit_validity_witness: bool,
+    pub has_immutable_keepalive_witness: bool,
+}
+
+pub enum StaticBoundKind {
+    ExactBound,
+    UpperBounded,
+    UnknownBound,
+}
+
+pub struct FnEffectCostFact {
+    pub bmeta_schema_version: u32 = 2,
+    pub alloc_kind: StaticBoundKind,
+    pub max_allocs: u32,
+    pub copy_kind: StaticBoundKind,
+    pub max_copy_bytes: u64,
+    pub may_suspend: bool,
+    pub non_escaping_mut_closure_mask: u64,
+    pub unknown_anchor_symbol: String,
+}
+
+pub struct PrefixCleanupQuiescenceFact {
+    pub initialized_prefix_len: u64,
+    pub total_capacity_len: u64,
+    pub frozen_irreversible: bool,
+    pub cleanup_runs_on_normal: bool,
+    pub cleanup_runs_on_error_or_cancel: bool,
+    pub quiescence_required_before_parent_restore: bool,
+}
+
+@pure
+@no_suspend
+pub fn arbitrate_noalias_and_simd_grant(
+    access: AccessModalityKind,
+    layout: LayoutWitnessFact,
+    has_disjoint_interval_proof: bool,
+    trap_free_loop_body: bool,
+    coverage: FactCoverageStatus,
+) -> Result[bool, ExtendedFactDiagCode] {
+    let cov_unknown = match coverage {
+        .CoveredExact => false,
+        .UnknownConservative => true,
+    }
+    if cov_unknown {
+        return Err(ExtendedFactDiagCode.Kfct0007UnknownFactForbidsOptimizationGrant)
+    }
+    let is_same_island_mut = match access {
+        .IslandScoped => true,
+        _ => false,
+    }
+    if is_same_island_mut && !has_disjoint_interval_proof {
+        return Err(ExtendedFactDiagCode.Kfct0006SameIslandMutNeverImpliesNoalias)
+    }
+    if !layout.has_range_witness || !layout.has_align_witness || !has_disjoint_interval_proof || !trap_free_loop_body {
+        return Err(ExtendedFactDiagCode.X5SimdRequiresLayoutDisjointAndTrapFreeWitnesses)
+    }
+    return Ok(true)
+}
+
+@pure
+@no_suspend
+pub fn arbitrate_cross_feature_conflicts(
+    active_bind_loans_on_source: u32,
+    requests_storage_reuse_or_aliased_dps: bool,
+    derived_bind_escapes_mut_closure: bool,
+    keepalive: KeepaliveKind,
+    requests_partition_mut: bool,
+    active_entity_slot_lease_crosses_task: bool,
+) -> Result[bool, ExtendedFactDiagCode] {
+    if active_bind_loans_on_source > 0 && requests_storage_reuse_or_aliased_dps {
+        return Err(ExtendedFactDiagCode.X1ActiveBindBlocksStorageReuseAndAliasedDps)
+    }
+    if derived_bind_escapes_mut_closure {
+        return Err(ExtendedFactDiagCode.X2DerivedBindCannotEscapeNonEscapingMutClosure)
+    }
+    let is_shared_frozen = match keepalive {
+        .SharedFrozenBlock => true,
+        _ => false,
+    }
+    if is_shared_frozen && requests_partition_mut {
+        return Err(ExtendedFactDiagCode.X4FrozenSharedBufferForbidsPartitionMut)
+    }
+    if active_entity_slot_lease_crosses_task {
+        return Err(ExtendedFactDiagCode.X6ActiveEntitySlotLeaseCannotCrossTaskScope)
+    }
+    return Ok(true)
+}
