@@ -151,6 +151,7 @@ class LintCheckMigrationTests(unittest.TestCase):
             directory.mkdir(parents=True, exist_ok=True)
         self.base_env = dict(os.environ)
         self.base_env.pop('KEEL_STD_DIR', None)
+        self.base_env['KEEL_SOURCE_ROOT'] = str(ROOT)
         self.base_env['HOME'] = str(self.home)
         self.base_env['TMPDIR'] = str(self.tmp)
         self.base_env['XDG_CACHE_HOME'] = str(self.home / '.cache')
