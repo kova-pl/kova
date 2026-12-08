@@ -342,7 +342,7 @@ def validate_lock(document: object) -> None:
     if not isinstance(document, dict):
         raise BootstrapError("bootstrap.lock must be a JSON object")
     required = {"schema_version", "stage0_version", "channel", "native_abi_version", "artifacts"}
-    optional = {"source_repository", "release_tag", "commit"}
+    optional = {"source_repository", "release_tag", "commit", "linux_static_bootstrap_compatible"}
     if set(document) - required - optional:
         raise BootstrapError(f"unknown bootstrap.lock fields: {sorted(set(document) - required - optional)}")
     missing = required - set(document)
@@ -376,6 +376,10 @@ def validate_lock(document: object) -> None:
         raise BootstrapError("release_tag must be a string")
     if "source_repository" in document and not isinstance(document["source_repository"], str):
         raise BootstrapError("source_repository must be a string")
+    if "linux_static_bootstrap_compatible" in document and not isinstance(
+        document["linux_static_bootstrap_compatible"], bool
+    ):
+        raise BootstrapError("linux_static_bootstrap_compatible must be a boolean")
 
 
 def load_lock(path: Path) -> dict:

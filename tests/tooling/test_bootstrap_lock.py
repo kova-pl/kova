@@ -343,6 +343,21 @@ class LockValidationTests(unittest.TestCase):
                 with self.assertRaises(lock.BootstrapError):
                     self.validate(document)
 
+    def test_linux_static_bootstrap_compatible_is_optional_boolean(self):
+        baseline = RepositoryFixture.lock_document()
+        self.assertFalse(baseline.get("linux_static_bootstrap_compatible", False))
+        for value in (True, False):
+            with self.subTest(value=value):
+                document = json.loads(json.dumps(baseline))
+                document["linux_static_bootstrap_compatible"] = value
+                self.validate(document)
+        for value in (1, 0, "true", None, []):
+            with self.subTest(value=value):
+                document = json.loads(json.dumps(baseline))
+                document["linux_static_bootstrap_compatible"] = value
+                with self.assertRaisesRegex(lock.BootstrapError, "must be a boolean"):
+                    self.validate(document)
+
     def test_validate_cli_matches_version_and_abi(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "bootstrap.lock"
