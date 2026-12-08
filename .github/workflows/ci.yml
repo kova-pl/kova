@@ -266,10 +266,8 @@ jobs:
         env:
           KEEL_GLOBAL_CACHE_DIR: ${{ runner.temp }}/kova-ci-cas
         run: |
-          linkage=static
-          if [[ "$CACHE_OS" == windows ]]; then linkage=default; fi
           ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py native-keys \
-            --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --linkage "$linkage" \
+            --os "$CACHE_OS" --arch "$CACHE_ARCH" --build-type Release --linkage "${CACHE_LINKAGE:-static}" \
             --llvm-root "$LLVM_ROOT" --github-output --explain
           printf 'KEEL_GLOBAL_CACHE_DIR=%s\nKEEL_CGU_CACHE=1\n' \
             "$KEEL_GLOBAL_CACHE_DIR" >> "$GITHUB_ENV"
@@ -390,12 +388,12 @@ jobs:
         env:
           MODE: ${{ steps.cache-keys.outputs.mode }}
           OBJECT_ACTION_KEY: ${{ steps.cache-keys.outputs.object_action_key }}
-          BRIDGE_ACTION_KEY: ${{ steps.cache-keys.outputs.bridge_action_key }}
+          BRIDGE_ACTION_KEY: ${{ steps.cache-keys.outputs.bridge_shared_action_key || steps.cache-keys.outputs.bridge_action_key }}
           RUNTIME_ACTION_KEY: ${{ steps.cache-keys.outputs.runtime_action_key }}
           OBJECT: ${{ steps.restore-objects.outputs.cache-hit == 'true' && 'HIT' || (steps.restore-objects.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
           CAS: ${{ steps.cache-cas.outputs.cache-hit == 'true' && 'HIT' || (steps.cache-cas.outputs.cache-matched-key != '' && 'PREFIX' || 'MISS') }}
         run: |
-          echo "cache summary mode=$MODE object_action_key=$OBJECT_ACTION_KEY object=$OBJECT bridge=$BRIDGE_ACTION_KEY:BUILD runtime=$RUNTIME_ACTION_KEY:BUILD cas=$CAS"
+          echo "cache summary mode=$MODE object_action_key=$OBJECT_ACTION_KEY object=$OBJECT bridge=$BRIDGE_ACTION_KEY runtime=$RUNTIME_ACTION_KEY:BUILD cas=$CAS"
 
       - name: Configure and build
         env:
@@ -576,6 +574,8 @@ jobs:
       BUILD_DIR: build/macos-arm64-release
       CACHE_OS: macos
       CACHE_ARCH: aarch64
+      CACHE_LINKAGE: shared-bridge
+      CMAKE_OSX_DEPLOYMENT_TARGET: '13.0'
       HOST_CLANG_VERSION: '23.1.5'
       HOST_CLANG_SHA256: 503de30ef90311e0b143623801b19af2250adac6d69faed65ad0051170202e3b
     defaults:
@@ -656,6 +656,25 @@ jobs:
       - *node
 
       - *cache-keys
+      - &cache-shared-bridge
+        name: Restore cached shared LLVM bridge
+        id: cache-shared-bridge
+        uses: actions/cache/restore@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/bridge-shared
+          key: &shared-bridge-key ${{ steps.cache-keys.outputs.bridge_shared_action_key }}
+
+      - &restore-shared-bridge
+        name: Verify cached shared LLVM bridge
+        id: restore-shared-bridge
+        shell: bash
+        env:
+          CACHE_KEY: *shared-bridge-key
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py restore --layer bridge-shared \
+            --cache-dir "$RUNNER_TEMP/kova-ci-cache/bridge-shared" \
+            --dest-dir "$RUNNER_TEMP/kova-ci-inputs/bridge-shared" --key "$CACHE_KEY" --github-output
+
       - *restore-objects
       - *configure-ccache
       - *cache-stage1-objects
@@ -674,20 +693,49 @@ jobs:
           STAGE1_OBJECTS: ${{ runner.temp }}/kova-ci-inputs/compiler
           RUNTIME_CORE_DIR: ${{ steps.restore-runtime-core.outputs.runtime_core_dir }}
           RUNTIME_CORE_PRODUCER: ${{ steps.cache-keys.outputs.stage1_objects_action_key }}
+          BRIDGE_LIB: ${{ steps.restore-shared-bridge.outputs.bridge_lib }}
+          BRIDGE_IMPLIB: ${{ steps.restore-shared-bridge.outputs.bridge_implib }}
           KEEL_CACHE_DIR: ''
           KOVA_CACHE_STATS: '1'
         run: |
-          # The tests exercise source-built bridge and runtime targets on every run.
           cmake --preset macos-arm64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON \
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$STAGE1_OBJECTS" -DKOVA_PREBUILT_COMPILER="$PREBUILT_KOVA" \
             "-DKEEL_PREBUILT_RUNTIME_CORE_DIR=$RUNTIME_CORE_DIR" \
             "-DKEEL_RUNTIME_CORE_PRODUCER_KEY=$RUNTIME_CORE_PRODUCER" \
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
-            -DKOVA_STATIC_TOOLCHAIN=ON -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0 \
+            -DKOVA_STATIC_TOOLCHAIN=OFF -DKEEL_SHARED_LLVM_BRIDGE=ON \
+            "-DCMAKE_OSX_DEPLOYMENT_TARGET=$CMAKE_OSX_DEPLOYMENT_TARGET" \
+            "-DKEEL_PREBUILT_LLVM_BRIDGE=$BRIDGE_LIB" \
             -DKEEL_SPLIT_SLOW_CTESTS=ON \
             -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
             -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           cmake --build --preset macos-arm64-release
+
+      - &test-shared-bridge
+        name: Test shared LLVM bridge ABI
+        shell: bash
+        run: ctest --test-dir "$BUILD_DIR" --no-tests=error -R '^keelc_llvm_bridge_abi_tests$' --output-on-failure
+
+      - &stage-shared-bridge
+        name: Stage shared LLVM bridge for caching
+        id: stage-shared-bridge
+        if: steps.restore-shared-bridge.outputs.hit != 'true'
+        shell: bash
+        env:
+          CACHE_KEY: *shared-bridge-key
+        run: |
+          ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/ci_cache_helper.py stage --layer bridge-shared \
+            --build-dir "$GITHUB_WORKSPACE/$BUILD_DIR" --cache-dir "$RUNNER_TEMP/kova-ci-cache/bridge-shared" \
+            --os "$CACHE_OS" --key "$CACHE_KEY"
+
+      - &save-shared-bridge
+        name: Save shared LLVM bridge cache
+        if: steps.stage-shared-bridge.outcome == 'success'
+        continue-on-error: true
+        uses: actions/cache/save@v5
+        with:
+          path: ${{ runner.temp }}/kova-ci-cache/bridge-shared
+          key: *shared-bridge-key
 
       - *save-objects
       - *ccache-stats
@@ -745,6 +793,8 @@ jobs:
       BUILD_DIR: build/windows-x64-release
       CACHE_OS: windows
       CACHE_ARCH: x86_64
+      CACHE_LINKAGE: shared-bridge
+      CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
     defaults:
       run:
         shell: pwsh
@@ -784,6 +834,8 @@ jobs:
           disable_annotations: true
 
       - *cache-keys
+      - *cache-shared-bridge
+      - *restore-shared-bridge
       - *restore-objects
       - name: Configure sccache
         env:
@@ -805,7 +857,6 @@ jobs:
         env: *cached-build-env
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          # The tests exercise source-built bridge and runtime targets on every run.
           # Prefer the vcpkg zstd config, which exports zstd::libzstd_static.
           cmake --preset windows-x64-release -DKEEL_CACHE_STAGE1_OBJECTS=ON `
             "-DKEEL_PREBUILT_STAGE1_OBJECTS=$env:STAGE1_OBJECTS" `
@@ -814,7 +865,10 @@ jobs:
             -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
             -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
             "-DKOVA_PREBUILT_COMPILER=$env:PREBUILT_KOVA" `
-            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+            -DKOVA_STATIC_TOOLCHAIN=OFF -DKEEL_SHARED_LLVM_BRIDGE=ON `
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY=$env:CMAKE_MSVC_RUNTIME_LIBRARY" `
+            "-DKEEL_PREBUILT_LLVM_BRIDGE=$env:BRIDGE_LIB" `
+            "-DKEEL_PREBUILT_LLVM_BRIDGE_IMPLIB=$env:BRIDGE_IMPLIB" `
             "-DCMAKE_TOOLCHAIN_FILE=$env:KEEL_VCPKG_TOOLCHAIN" `
             "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" `
             "-DVCPKG_TARGET_TRIPLET=x64-windows-static" -DVCPKG_MANIFEST_MODE=OFF `
@@ -824,6 +878,10 @@ jobs:
             -DKEEL_SPLIT_SLOW_CTESTS=ON `
             -DKEEL_LLD_DRIVER_STATIC=OFF
           cmake --build --preset windows-x64-release
+
+      - *test-shared-bridge
+      - *stage-shared-bridge
+      - *save-shared-bridge
 
       - *save-objects
       - name: Report sccache statistics

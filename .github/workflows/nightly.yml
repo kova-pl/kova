@@ -100,6 +100,7 @@ jobs:
       CACHE_ARCH: ${{ matrix.cache-arch }}
       RELEASE_VERSION: ${{ needs.plan.outputs.version }}
       RELEASE_TARGET: ${{ matrix.target }}
+      SDK_CACHE_PLATFORM: ${{ matrix.job }}
       CC: /usr/lib/llvm-23/bin/clang-23
       CXX: /usr/bin/clang++-23
       KEEL_CGU_JOBS: "1"
@@ -201,23 +202,26 @@ jobs:
             clang-23 lld-23 llvm-23 libclang-rt-23-dev
           echo '/usr/lib/llvm-23/bin' >> "$GITHUB_PATH"
 
-      - name: Restore static musl + pruned LLVM 23 SDK
+      - &restore-linux-sdk
+        name: Restore static musl + pruned LLVM 23 SDK
         id: linux-llvm-cache
         uses: actions/cache/restore@v5
         with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-${{ matrix.target }}
-          key: ${{ matrix.job }}-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
+          path: ${{ runner.temp }}/kova-toolchain-sdk-${{ env.RELEASE_TARGET }}
+          key: ${{ env.SDK_CACHE_PLATFORM }}-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}
 
-      - name: Build or verify static musl + pruned LLVM 23 SDK
+      - &fetch-linux-sdk
+        name: Build or verify static musl + pruned LLVM 23 SDK
         run: |
           python3 scripts/fetch_toolchain_sdk.py --target "$RELEASE_TARGET" \
             --dest "$RUNNER_TEMP/kova-toolchain-sdk-$RELEASE_TARGET" --github-env
 
-      - name: Save static musl + pruned LLVM 23 SDK
+      - &save-linux-sdk
+        name: Save static musl + pruned LLVM 23 SDK
         if: steps.linux-llvm-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v5
         with:
-          path: ${{ runner.temp }}/kova-toolchain-sdk-${{ matrix.target }}
+          path: ${{ runner.temp }}/kova-toolchain-sdk-${{ env.RELEASE_TARGET }}
           key: ${{ steps.linux-llvm-cache.outputs.cache-primary-key }}
 
       - uses: actions/setup-node@v4
@@ -311,7 +315,7 @@ jobs:
           cache_args=(
             -DKEEL_PREBUILT_STAGE1_COMPILER=
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-            -DKOVA_STATIC_TOOLCHAIN=ON
+            -DKOVA_STATIC_TOOLCHAIN=ON -DKEEL_SHARED_LLVM_BRIDGE=OFF
             "-DKOVA_MUSL_SYSROOT=$KOVA_MUSL_SYSROOT"
             "-DLLVM_DIR=$LLVM_ROOT/lib/cmake/llvm"
             "-DLLD_DIR=$LLVM_ROOT/lib/cmake/lld"
@@ -530,6 +534,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
+      RELEASE_TARGET: linux-x86_64
+      SDK_CACHE_PLATFORM: linux-x64
       CC: /usr/lib/llvm-23/bin/clang-23
       CXX: /usr/bin/clang++-23
       KEEL_CGU_JOBS: "1"
@@ -543,10 +549,9 @@ jobs:
 
       - *install-linux-tools
 
-      - name: Install native LLVM development packages
-        run: |
-          sudo apt-get install -y --no-install-recommends g++-12 \
-            llvm-23-dev liblld-23-dev libpolly-23-dev
+      - *restore-linux-sdk
+      - *fetch-linux-sdk
+      - *save-linux-sdk
 
       - name: Cache the cold-seed C and C++ objects
         uses: actions/cache@v5
@@ -565,8 +570,10 @@ jobs:
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DKOVA_PREBUILT_COMPILER= -DKEEL_PREBUILT_STAGE1_COMPILER= \
             -DKEEL_PREBUILT_LLVM_BRIDGE= -DKEEL_BOOTSTRAP_FROM_SEED=ON \
-            -DLLVM_DIR=/usr/lib/llvm-23/lib/cmake/llvm \
-            -DLLD_DIR=/usr/lib/llvm-23/lib/cmake/lld
+            -DKOVA_STATIC_TOOLCHAIN=ON -DKEEL_SHARED_LLVM_BRIDGE=OFF \
+            -DKOVA_MUSL_SYSROOT="$KOVA_MUSL_SYSROOT" \
+            -DLLVM_DIR="$LLVM_ROOT/lib/cmake/llvm" \
+            -DLLD_DIR="$LLVM_ROOT/lib/cmake/lld"
           bash scripts/verify_bootstrap.sh "$cold_build"
 
       - *report-linux-oom
@@ -664,7 +671,7 @@ jobs:
           cache_args=(
             -DKEEL_PREBUILT_STAGE1_COMPILER=
             -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
-            -DKOVA_STATIC_TOOLCHAIN=ON
+            -DKOVA_STATIC_TOOLCHAIN=ON -DKEEL_SHARED_LLVM_BRIDGE=OFF
             -DCMAKE_OSX_DEPLOYMENT_TARGET=13.0
             "-DLLVM_DIR=$LLVM_ROOT/lib/cmake/llvm"
             "-DLLD_DIR=$LLVM_ROOT/lib/cmake/lld"
@@ -819,7 +826,7 @@ jobs:
               -DKEEL_PREBUILT_STAGE1_COMPILER= `
               -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl `
               -DCMAKE_C_COMPILER_LAUNCHER=sccache -DCMAKE_CXX_COMPILER_LAUNCHER=sccache `
-              -DKOVA_STATIC_TOOLCHAIN=ON -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
+              -DKOVA_STATIC_TOOLCHAIN=ON -DKEEL_SHARED_LLVM_BRIDGE=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded `
               "-DCMAKE_TOOLCHAIN_FILE=$env:KEEL_VCPKG_TOOLCHAIN" `
               "-DVCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" `
               -DVCPKG_TARGET_TRIPLET=x64-windows-static -DVCPKG_MANIFEST_MODE=OFF `
