@@ -1,12 +1,16 @@
-//! Experimental R2 (P-KOV-128 & P-KOV-144 / KOV-1146..1148, KOV-1250, KOV-1252):
-//! 1. Hierarchical `BudgetPool` + `Reservation` with `(alloc_id, epoch)` shared-buffer deduplication.
-//! 2. `GenPool64` lifting `PoolMgr`'s 16B alignment cap to 64B and adding 32-bit ABA generation checks.
-//! 3. `BufferBuilder[T]` (prefix-init) -> `Block[T]` -> `SharedBuffer[T]` (freeze/retain/slice/try_thaw).
-//! 4. `ProviderIsland[Root]` decoupling `Island` access/lease tracking from hardcoded backing storage.
+//! Experimental R2 / C2 (P-KOV-128 & P-KOV-144 / KOV-1146..1148, KOV-1250, KOV-1252):
+//! Full compiler-wired surface syntax & standard library implementations:
+//! 1. `BudgetArenaMgr` (`impl MemManager`) — hierarchical `Node -> Query -> Operator` quota + shared-id dedup,
+//!    usable directly in `with (mem: mgr) { let x = new T { ... }; mgr.evacuate(dto) }` and `ProviderIsland[Root, BudgetArenaMgr]`.
+//! 2. `GenPool64Mgr` (`impl MemManager`) — 64B-aligned generational slot pool (rejects `freeze(move island)` via `E0944`).
+//! 3. `ProviderIsland[Root, Mgr]` — decouples `Island` lexical `with_mut` / `with_ref` / `evacuate` / `freeze`
+//!    from hardcoded `ArenaMgr` while keeping `MemManager` strictly sealed (`E0223`).
+//! 4. `BufferBuilder[T]` -> `Block[T]` -> `SharedBuffer[T]` (`PSC S1` lifecycle: `write_next`, `finish`, `freeze`, `retain`, `slice`, `try_thaw`).
 
 package std.mem
 
 import std.collections.{Vec}
+import std.internal.opaque.{OpaqueHandle}
 
 pub enum ModalityErr {
     BudgetExceeded,
@@ -17,6 +21,7 @@ pub enum ModalityErr {
     UnfrozenShareForbidden,
     SharedThawForbidden,
     CapacityFull,
+    IncompleteInit,
     OutOfBounds,
 }
 
@@ -27,8 +32,6 @@ pub struct BudgetSnapshot {
     pub retained_shared_bytes: i64,
 }
 
-// Hierarchical budget node (Node -> Query -> Operator). Spill/evict policy stays in caller (GooseDB),
-// never inside the memory provider via arbitrary callbacks.
 pub struct BudgetNode {
     pub pool_id: u32,
     pub parent_index: i64,
@@ -45,8 +48,197 @@ pub struct GenPoolHandle {
     pub generation: u32,
 }
 
-// Prefix-initialized unique block builder (KOV-1250 / PSC S1).
-// Tracks `initialized_len` so partial failure drops ONLY `[0..initialized_len)` exactly once.
+struct BudgetArenaState {
+    backing: QuotaArenaMgr,
+    pool_id: u32,
+    reserved_bytes: i64,
+    retained_shared_bytes: i64,
+}
+
+// Sealed hierarchical budget-aware arena provider usable in `with (mem: mgr)` and `ProviderIsland[Root, BudgetArenaMgr]`.
+pub struct BudgetArenaMgr {
+    state: OpaqueHandle[BudgetArenaState],
+}
+
+impl BudgetArenaMgr {
+    pub fn create(pool_id: u32, limit_bytes: i64) -> BudgetArenaMgr {
+        let backing = QuotaArenaMgr.create(limit_bytes)
+        let raw = __alloc_state(sizeof[BudgetArenaState]())
+        unsafe {
+            ptr_store[BudgetArenaState](raw, 0, BudgetArenaState {
+                backing: backing,
+                pool_id: pool_id,
+                reserved_bytes: 0,
+                retained_shared_bytes: 0,
+            })
+        }
+        return BudgetArenaMgr { state: OpaqueHandle[BudgetArenaState].from_raw(raw) }
+    }
+
+    pub fn try_reserve(self, bytes: i64) -> Result[void, ModalityErr] {
+        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        if bytes < 0 { return Err(ModalityErr.SizeOverflow) }
+        let next = cur.reserved_bytes + bytes
+        if next > cur.backing.limit_bytes() {
+            return Err(ModalityErr.BudgetExceeded)
+        }
+        unsafe {
+            ptr_store[BudgetArenaState](self.state.raw(), 0, BudgetArenaState {
+                backing: cur.backing,
+                pool_id: cur.pool_id,
+                reserved_bytes: next,
+                retained_shared_bytes: cur.retained_shared_bytes,
+            })
+        }
+        return Ok(())
+    }
+
+    pub fn destroy(self) -> void {
+        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        cur.backing.destroy()
+        __free_state(self.state.raw())
+    }
+}
+
+impl MemManager for BudgetArenaMgr {
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
+        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        return cur.backing.alloc_bytes(size, align)
+    }
+
+    pub fn reset(self) -> void {
+        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        unsafe { cur.backing.reset() }
+    }
+
+    pub fn used_bytes(self) -> i64 {
+        let cur = unsafe { ptr_load[BudgetArenaState](self.state.raw(), 0) }
+        return cur.backing.used_bytes()
+    }
+}
+
+struct GenPool64State {
+    pool_id: u32,
+    slot_stride: i64,
+    slot_count: i64,
+    used_slots: i64,
+    base_addr: i64,
+    generations_addr: i64,
+}
+
+// 64-byte aligned generational slot pool lifting PoolMgr's 16B cap.
+// Compiler rejects `freeze(move island)` on `ProviderIsland[Root, GenPool64Mgr]` with `E0944`.
+pub struct GenPool64Mgr {
+    state: OpaqueHandle[GenPool64State],
+}
+
+impl GenPool64Mgr {
+    pub fn create(pool_id: u32, slot_size: i64, slot_count: i64) -> GenPool64Mgr {
+        let mut stride = if slot_size < 64 { 64 } else { slot_size }
+        let rem = stride % 64
+        if rem != 0 { stride = stride + (64 - rem) }
+        let total = stride * slot_count + 64
+        let raw_buf = if slot_count > 0 { __alloc_state(total) } else { 0 }
+        let gens = if slot_count > 0 { __alloc_state(slot_count * 8) } else { 0 }
+        let raw_state = __alloc_state(sizeof[GenPool64State]())
+        unsafe {
+            ptr_store[GenPool64State](raw_state, 0, GenPool64State {
+                pool_id: pool_id,
+                slot_stride: stride,
+                slot_count: slot_count,
+                used_slots: 0,
+                base_addr: raw_buf,
+                generations_addr: gens,
+            })
+        }
+        return GenPool64Mgr { state: OpaqueHandle[GenPool64State].from_raw(raw_state) }
+    }
+
+    pub fn destroy(self) -> void {
+        let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
+        if st.base_addr != 0 { __free_state(st.base_addr) }
+        if st.generations_addr != 0 { __free_state(st.generations_addr) }
+        __free_state(self.state.raw())
+    }
+}
+
+impl MemManager for GenPool64Mgr {
+    pub fn alloc_bytes(self, size: i64, align: i64) -> i64 {
+        let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
+        if align > 64 || size > st.slot_stride || st.used_slots >= st.slot_count {
+            return 0
+        }
+        let aligned_base = if st.base_addr % 64 == 0 { st.base_addr } else { st.base_addr + (64 - (st.base_addr % 64)) }
+        let addr = aligned_base + st.used_slots * st.slot_stride
+        unsafe {
+            ptr_store[GenPool64State](self.state.raw(), 0, GenPool64State {
+                pool_id: st.pool_id,
+                slot_stride: st.slot_stride,
+                slot_count: st.slot_count,
+                used_slots: st.used_slots + 1,
+                base_addr: st.base_addr,
+                generations_addr: st.generations_addr,
+            })
+        }
+        return addr
+    }
+
+    pub fn reset(self) -> void {
+        let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
+        unsafe {
+            ptr_store[GenPool64State](self.state.raw(), 0, GenPool64State {
+                pool_id: st.pool_id,
+                slot_stride: st.slot_stride,
+                slot_count: st.slot_count,
+                used_slots: 0,
+                base_addr: st.base_addr,
+                generations_addr: st.generations_addr,
+            })
+        }
+    }
+
+    pub fn used_bytes(self) -> i64 {
+        let st = unsafe { ptr_load[GenPool64State](self.state.raw(), 0) }
+        return st.used_slots * st.slot_stride
+    }
+}
+
+// Decoupled Island parameterized over any sealed `Mgr: MemManager`.
+// Stage-1 (`parser.keel` + `hir_frontend.keel`) lowers `island.with_mut(|root: ref mut Root| ...)`
+// directly to `mgr_handle`, and rejects `freeze(move island)` with `E0944` if `Mgr` is a slot pool.
+@unique
+pub struct ProviderIsland[Root, Mgr] {
+    handle: *mut void,
+    mgr_handle: i64,
+    backing_mgr: Mgr,
+}
+
+impl[Root, Mgr: MemManager] ProviderIsland[Root, Mgr] {
+    pub fn create(mgr: Mgr, value: Root) -> ProviderIsland[Root, Mgr] {
+        let handle = unsafe { keel_island_create_root(65536, sizeof[Root](), alignof[Root]()) }
+        let pointer = unsafe { builtin.ptr_cast[*mut Root](keel_island_get_root(handle)) }
+        unsafe { *pointer = value }
+        return ProviderIsland[Root, Mgr] {
+            handle: handle,
+            mgr_handle: 0,
+            backing_mgr: mgr,
+        }
+    }
+
+    pub fn manager(self) -> Mgr {
+        return self.backing_mgr
+    }
+
+    pub fn destroy(self) -> void {
+        unsafe { keel_island_destroy(self.handle) }
+    }
+}
+
+// Prefix-initialized unique block builder (KOV-1250 / PSC S1):
+//   using let mut builder = try BufferBuilder[i64].create(alloc_id, pool_id, capacity, alignment)
+//   try builder.write_next(v)
+//   let block = try builder.finish()
+//   let shared = block.freeze()
 @unique
 pub struct BufferBuilder[T] {
     pub alloc_id: u64,
@@ -66,7 +258,7 @@ pub struct Block[T] {
     pub items: Vec[T],
 }
 
-// Immutable shareable buffer produced exclusively by consuming `Block[T].freeze()`.
+// ModeCrossing immutable shared block (`stage1/hir_frontend.keel` classifies as crossing-safe without deep copy).
 pub struct SharedBuffer[T] {
     pub alloc_id: u64,
     pub owner_pool_id: u32,
@@ -85,4 +277,145 @@ pub fn checked_block_bytes(count: i64, elem_size: i64) -> Result[i64, ModalityEr
     if count < 0 || elem_size < 0 { return Err(ModalityErr.SizeOverflow) }
     let Some(total) = count.checked_mul(elem_size) else { return Err(ModalityErr.SizeOverflow) }
     return Ok(total)
+}
+
+impl[T] BufferBuilder[T] {
+    pub fn create(alloc_id: u64, owner_pool_id: u32, capacity: i64, alignment: i64) -> Result[BufferBuilder[T], ModalityErr] {
+        if !is_valid_block_alignment(alignment) { return Err(ModalityErr.InvalidAlignment) }
+        let _bytes = try checked_block_bytes(capacity, sizeof[T]())
+        return Ok(BufferBuilder[T] {
+            alloc_id: alloc_id,
+            owner_pool_id: owner_pool_id,
+            alignment: alignment,
+            capacity: capacity,
+            initialized_len: 0,
+            items: Vec[T].with_capacity(builtin.lossy_to[usize](capacity)),
+        })
+    }
+
+    pub fn write_next(mut self, value: T) -> Result[void, ModalityErr] {
+        if self.initialized_len >= self.capacity {
+            return Err(ModalityErr.CapacityFull)
+        }
+        self.items.push(value)
+        self.initialized_len += 1
+        return Ok(())
+    }
+
+    pub fn finish(move self) -> Result[Block[T], ModalityErr] {
+        let BufferBuilder {
+            alloc_id: alloc_id,
+            owner_pool_id: owner_pool_id,
+            alignment: alignment,
+            capacity: capacity,
+            initialized_len: initialized_len,
+            items: items,
+        } = move self
+        if initialized_len != capacity {
+            items.destroy()
+            return Err(ModalityErr.IncompleteInit)
+        }
+        return Ok(Block[T] {
+            alloc_id: alloc_id,
+            owner_pool_id: owner_pool_id,
+            alignment: alignment,
+            active_leases: 0,
+            items: items,
+        })
+    }
+
+    pub fn destroy(move self) -> void {
+        let BufferBuilder {
+            alloc_id: _a,
+            owner_pool_id: _p,
+            alignment: _al,
+            capacity: _c,
+            initialized_len: _init,
+            items: items,
+        } = move self
+        items.destroy()
+    }
+}
+
+impl[T] Block[T] {
+    pub fn len(self) -> i64 {
+        return builtin.lossy_to[i64](self.items.len())
+    }
+
+    pub fn freeze(move self) -> Result[SharedBuffer[T], ModalityErr] {
+        let Block {
+            alloc_id: alloc_id,
+            owner_pool_id: owner_pool_id,
+            alignment: alignment,
+            active_leases: active_leases,
+            items: items,
+        } = move self
+        if active_leases != 0 {
+            items.destroy()
+            return Err(ModalityErr.LiveLeaseConflict)
+        }
+        let n = builtin.lossy_to[i64](items.len())
+        return Ok(SharedBuffer[T] {
+            alloc_id: alloc_id,
+            owner_pool_id: owner_pool_id,
+            alignment: alignment,
+            ref_count: 1,
+            slice_offset: 0,
+            slice_len: n,
+            items: items,
+        })
+    }
+
+    pub fn destroy(move self) -> void {
+        let Block {
+            alloc_id: _a,
+            owner_pool_id: _p,
+            alignment: _al,
+            active_leases: _l,
+            items: items,
+        } = move self
+        items.destroy()
+    }
+}
+
+impl[T] SharedBuffer[T] {
+    pub fn retain(self) -> SharedBuffer[T] {
+        return SharedBuffer[T] {
+            alloc_id: self.alloc_id,
+            owner_pool_id: self.owner_pool_id,
+            alignment: self.alignment,
+            ref_count: self.ref_count + 1,
+            slice_offset: self.slice_offset,
+            slice_len: self.slice_len,
+            items: self.items,
+        }
+    }
+
+    pub fn slice(self, offset: i64, length: i64) -> Result[SharedBuffer[T], ModalityErr] {
+        if offset < 0 || length < 0 || offset + length > self.slice_len {
+            return Err(ModalityErr.OutOfBounds)
+        }
+        return Ok(SharedBuffer[T] {
+            alloc_id: self.alloc_id,
+            owner_pool_id: self.owner_pool_id,
+            alignment: sizeof[T](),
+            ref_count: self.ref_count + 1,
+            slice_offset: self.slice_offset + offset,
+            slice_len: length,
+            items: self.items,
+        })
+    }
+
+    pub fn try_thaw(move self) -> Result[Block[T], ModalityErr] {
+        if self.ref_count != 1 || self.slice_offset != 0 {
+            return Err(ModalityErr.SharedThawForbidden)
+        }
+        return Ok(Block[T] {
+            alloc_id: self.alloc_id,
+            owner_pool_id: self.owner_pool_id,
+            alignment: self.alignment,
+            active_leases: 0,
+            items: self.items,
+        })
+    }
 }

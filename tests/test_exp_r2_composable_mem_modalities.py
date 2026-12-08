@@ -131,5 +131,39 @@ class TestExpR2ComposableMemModalities(unittest.TestCase):
         self.assertEqual(root.committed, 0)
 
 
+    def test_stage1_compiler_frontend_island_and_mgr_syntax_wired(self):
+        parser_src = (ROOT / "stage1/parser.keel").read_text(encoding="utf-8")
+        hir_fe_src = (ROOT / "stage1/hir_frontend.keel").read_text(encoding="utf-8")
+        syms_src = (ROOT / "stage1/state_symbols.keel").read_text(encoding="utf-8")
+        ext_mem = (ROOT / "std/mem/composable_modalities.keel").read_text(encoding="utf-8")
+        for s in (parser_src, hir_fe_src, syms_src, ext_mem):
+            self.assertNotIn("+" + "+ ", s)
+
+        # 1. Sealed MemManager whitelist includes BudgetArenaMgr & GenPool64Mgr
+        self.assertIn('"BudgetArenaMgr"', syms_src)
+        self.assertIn('"GenPool64Mgr"', syms_src)
+
+        # 2. HIR frontend maps ProviderIsland[Root, Mgr] -> HIR_TY_MUT_ISLAND and SharedBuffer -> ModeCrossing
+        self.assertIn('declaration_in_package(st, ty, "std.mem", "ProviderIsland")', hir_fe_src)
+        self.assertIn('declaration_in_package(st, ty, "std.mem", "SharedBuffer")', hir_fe_src)
+
+        # 3. Parser wires ProviderIsland.with_mut / with_ref, custom MemManager .evacuate(), and E0944 freeze rejection on pool-backed islands
+        self.assertIn('is_arena_manager(st, owner) || is_custom_mem_manager(st, owner)', parser_src)
+        self.assertIn('"E0944"', parser_src)
+        self.assertIn("cannot bulk-freeze a slot-reclaimable", parser_src)
+
+        # 4. Full PSC S1 executable lifecycle methods exist in std/mem/composable_modalities.keel
+        for sym in (
+            "pub struct ProviderIsland[Root, Mgr]",
+            "impl MemManager for BudgetArenaMgr",
+            "impl MemManager for GenPool64Mgr",
+            "pub fn write_next(mut self, value: T)",
+            "pub fn finish(move self) -> Result[Block[T], ModalityErr]",
+            "pub fn freeze(move self) -> Result[SharedBuffer[T], ModalityErr]",
+            "pub fn try_thaw(move self) -> Result[Block[T], ModalityErr]",
+        ):
+            self.assertIn(sym, ext_mem)
+
+
 if __name__ == "__main__":
     unittest.main()

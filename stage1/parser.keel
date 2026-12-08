@@ -2133,7 +2133,8 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         set_last_ty(st, -1)
         return "(void)"
     }
-    let mut_island = declaration_in_package(st, owner, "std.mem", "MutIsland")
+    let mut_island = declaration_in_package(st, owner, "std.mem", "MutIsland") ||
+        declaration_in_package(st, owner, "std.mem", "ProviderIsland")
     let frozen_island = declaration_in_package(st, owner, "std.mem", "FrozenIsland")
     let cell = declaration_in_package(st, owner, "std.mem", "UnsafeCell")
     if mut_island || frozen_island || cell {
@@ -2168,7 +2169,7 @@ fn parse_method_call_with_type_parameter(st: CompilerState, receiver_ty: i64, re
         }
     }
     if instance {
-        if explicit == 0 && str_eq(name, "evacuate") && is_arena_manager(st, owner) {
+        if explicit == 0 && str_eq(name, "evacuate") && (is_arena_manager(st, owner) || is_custom_mem_manager(st, owner)) {
             return parse_evacuation(st, pos, receiver, true)
         }
         let builtin: String = parse_builtin_method(st, pos, receiver_ty, receiver, name, explicit)
@@ -4073,7 +4074,11 @@ fn parse_with(st: CompilerState) -> String {
                         report_error_at(st, pos, "E0732", "duplicate context binding `mem`")
                     }
                     let _seen: i64 = ivec_push(seen, 9)
-                    write_state_cell(st.arena_evacuation_frame, 0)
+                    let custom_binding = operand_binding(st, raw, false)
+                    arena_evacuation = ivec_new()
+                    let _custom_dst = ivec_push(arena_evacuation, evacuation_destination())
+                    let _custom_own = ivec_push(arena_evacuation, if custom_binding >= 0 { ivec_get(st.var_positions, custom_binding) } else { -1 })
+                    write_state_cell(st.arena_evacuation_frame, arena_evacuation)
                     write_state_cell(st.arena_context, 0)
                     write_state_cell(st.island_memory, 0)
                     write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
@@ -4124,7 +4129,11 @@ fn parse_with(st: CompilerState) -> String {
                 let _value: i64 = svec_push(values, raw)
                 let _id: i64 = ivec_push(ids, ty)
                 write_state_cell(st.arena_context, 0)
-                write_state_cell(st.arena_evacuation_frame, 0)
+                let custom_binding = operand_binding(st, raw, false)
+                arena_evacuation = ivec_new()
+                let _custom_dst = ivec_push(arena_evacuation, evacuation_destination())
+                let _custom_own = ivec_push(arena_evacuation, if custom_binding >= 0 { ivec_get(st.var_positions, custom_binding) } else { -1 })
+                write_state_cell(st.arena_evacuation_frame, arena_evacuation)
                 write_state_cell(st.island_memory, 0)
                 write_state_cell(st.ambient_manager_depth, manager_scope(st, raw))
             } else {
@@ -5428,11 +5437,17 @@ fn parse_island_activation(st: CompilerState, pos: i64, receiver_ty: i64, receiv
     ivec_set(st.var_island_origins, base, frame)
     let handle = new_temporary(st)
     let ticket = new_temporary(st)
+    let provider_island = declaration_in_package(st, receiver_ty, "std.mem", "ProviderIsland")
     let mut manager = "none"
     if writable {
-        write_state_cell(st.island_header_used, 1)
-        let header = stack_reinterpret(st, pos, "island_header", "(var " + handle + ")", "ref:struct:$island.header")
-        manager = island_arena_operand(st, "(field " + header + " manager 2)")
+        if provider_island {
+            let mgr_field = lookup_member(st, receiver_ty, "mgr_handle")
+            manager = "(field " + receiver + " mgr_handle " + i64_text(mgr_field) + ")"
+        } else {
+            write_state_cell(st.island_header_used, 1)
+            let header = stack_reinterpret(st, pos, "island_header", "(var " + handle + ")", "ref:struct:$island.header")
+            manager = island_arena_operand(st, "(field " + header + " manager 2)")
+        }
     }
     let prior_loop = read_state_cell(st.loop_depth)
     let prior_return = read_state_cell(st.island_return)
@@ -5524,14 +5539,28 @@ fn parse_island_freeze(st: CompilerState, pos: i64) -> String {
     let value = parse_expected(st, -1)
     let source = get_last_ty(st)
     let _close = expect_kind(st, TOK_RPAREN, "`)` after freeze operand")
-    if !declaration_in_package(st, source, "std.mem", "MutIsland") {
-        report_error_at(st, source_pos, "E0902", "freeze requires a MutIsland")
+    let is_provider_island = declaration_in_package(st, source, "std.mem", "ProviderIsland")
+    if !declaration_in_package(st, source, "std.mem", "MutIsland") && !is_provider_island {
+        report_error_at(st, source_pos, "E0902", "freeze requires a MutIsland or bulk-capable ProviderIsland")
+    }
+    if is_provider_island {
+        let provider_args = aggregate_arguments(st, source)
+        if ivec_len(provider_args) > 1 {
+            let mgr_ty = ivec_get(provider_args, 1)
+            let mgr_name = aggregate_base_name(st, mgr_ty)
+            if str_eq(mgr_name, "PoolMgr") || str_eq(mgr_name, "GenPool64Mgr") {
+                report_error_at(st, source_pos, "E0944",
+                    "cannot bulk-freeze a slot-reclaimable `" + mgr_name + "` ProviderIsland; use ArenaMgr, QuotaArenaMgr, or BudgetArenaMgr")
+            }
+        }
     }
     if error_count(st) != start_errors {
         set_last_ty(st, -1)
         return "(void)"
     }
-    let result = instantiate_aggregate(st, pos, "FrozenIsland", aggregate_arguments(st, source))
+    let freeze_root_args = ivec_new()
+    let _root_arg = ivec_push(freeze_root_args, ivec_get(aggregate_arguments(st, source), 0))
+    let result = instantiate_aggregate(st, pos, "FrozenIsland", freeze_root_args)
     if result < 0 {
         set_last_ty(st, -1)
         return "(void)"
