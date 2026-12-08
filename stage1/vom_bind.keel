@@ -1,6 +1,6 @@
-//! Experimental R1 (P-KOV-137 / KOV-1217..1221): Read-only Virtual Object Model (`bind[T]`)
-//! Semantic contract, canonical Place flattening, and non-contiguous call specialization rules.
-//! Pure Kova compiler module (zero C/Cxx additions).
+//! Formal Contract C1 (P-KOV-137 / KOV-1216, KOV-1217..1221, KOV-1226, KOV-1227):
+//! Read-only Virtual Object Model (`bind[T]`) semantic contract, canonical Place flattening,
+//! `@invariant` / private-field seal checks, `.materialize()` loan release, and static shape specialization.
 
 package keelc_stage1
 
@@ -27,8 +27,6 @@ struct VomFieldBinding {
     owns_cleanup: bool = false,
 }
 
-// Flatten nested virtual bind projections to their canonical source place so no
-// intermediate proxy descriptor or double indirection is ever materialized.
 fn vom_canonical_place(hir: HirModule, expr_id: HirExprId) -> HirExprId {
     if expr_id.slot < 0 { return expr_id }
     let expr = hir.exprs.index_get(expr_id.slot)
@@ -47,17 +45,27 @@ fn vom_canonical_place(hir: HirModule, expr_id: HirExprId) -> HirExprId {
     return expr_id
 }
 
-// Validate target nominal struct completeness, duplicates, and cross-package private fields (KOV-1217).
 fn vom_validate_target_fields(
     diagnostics: Vec[HirDiagnostic],
     target_type: HirType,
     bindings: Vec[VomFieldBinding],
     same_pkg: bool,
     private_field_mask: i64,
+    has_type_invariant_seal: bool,
     pos: i64,
 ) -> bool {
     if target_type.kind != HIR_TY_STRUCT || target_type.is_unique {
         hir_diagnose(diagnostics, "E0935", pos, "`bind[T]` target must be a non-`@unique` nominal struct", "")
+        return false
+    }
+    if has_type_invariant_seal && !same_pkg {
+        hir_diagnose(
+            diagnostics,
+            "E0935",
+            pos,
+            "cannot construct `bind[" + target_type.name + "]` across package boundary because target declares `@invariant` seal",
+            "call the target type's validated constructor or view projection helper instead",
+        )
         return false
     }
     let mut ok = true
@@ -90,8 +98,6 @@ fn vom_validate_target_fields(
     return ok
 }
 
-// Decide how a local call `callee(data)` consumes a non-contiguous virtual bind object (KOV-1226/1227).
-// Never silently materialize or copy-in/copy-out!
 fn vom_classify_call_abi(
     param_is_mut: bool,
     param_is_move: bool,
