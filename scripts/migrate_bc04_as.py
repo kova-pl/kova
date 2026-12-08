@@ -491,7 +491,7 @@ def main(argv=None):
     parser.set_defaults(mode='check')
     parser.add_argument('--pointer-width', type=int, choices=(32, 64))
     parser.add_argument('paths', nargs='*', type=Path,
-                        default=sorted((ROOT / 'stage1').glob('state*.keel')))
+                        default=sorted((ROOT / 'compiler').glob('state*.keel')))
     args = parser.parse_args(argv)
     try:
         paths = set()
