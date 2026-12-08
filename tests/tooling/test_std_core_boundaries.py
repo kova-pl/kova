@@ -141,6 +141,7 @@ class StdCoreBoundaryTests(unittest.TestCase):
                     "import importlib.util, json, sys; "
                     "spec = importlib.util.spec_from_file_location('auditor', sys.argv[1]); "
                     "auditor = importlib.util.module_from_spec(spec); "
+                    "sys.modules[spec.name] = auditor; "
                     "spec.loader.exec_module(auditor); "
                     "print(json.dumps(auditor.imported_packages(__import__('pathlib').Path(sys.argv[2]))))"
                 ),
