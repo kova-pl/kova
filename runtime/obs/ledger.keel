@@ -162,14 +162,13 @@ pub fn account_pause_duration(ledger: OwnerResourceLedger, pause_ns: u64) -> Own
     return next
 }
 
-@pure
 @no_alloc
 @no_suspend
 pub fn update_quiescence_tracking(
     ledger: OwnerResourceLedger,
     cancel_draining: bool,
     cleanup_debt_items: u32,
-    external_borrows: u32,
+    local_borrows: u32,
     in_flight_io: u32,
     late_completion: bool,
     cleanup_completed: bool,
@@ -177,23 +176,19 @@ pub fn update_quiescence_tracking(
     let mut next = ledger
     next.cancel_draining = if cancel_draining { 1 as u8 } else { 0 as u8 }
     next.cleanup_debt_items = cleanup_debt_items
-    next.external_borrows_active = external_borrows
-    next.observed_foreign_borrows = 0
-    next.foreign_borrows_masked_quiescence = false
     next.in_flight_io_count = in_flight_io
     if late_completion {
         next.late_completions_observed = next.late_completions_observed + (1 as u32)
     }
     next.cleanup_completed = if cleanup_completed { 1 as u8 } else { 0 as u8 }
     let task_quiescent = cleanup_debt_items == (0 as u32)
-    let ok = is_l2_reclamation_permitted(
+    let locally_quiescent = is_l2_reclamation_permitted(
         task_quiescent,
         cleanup_completed,
-        external_borrows,
+        local_borrows,
         in_flight_io,
     )
-    next.quiescent_verified = if ok { 1 as u8 } else { 0 as u8 }
-    return next
+    return apply_foreign_borrow_snapshot(next, local_borrows, locally_quiescent)
 }
 
 @pure
@@ -212,17 +207,26 @@ pub fn local_external_borrows(ledger: OwnerResourceLedger) -> u32 {
 
 @no_alloc
 @no_suspend
-pub fn refresh_external_borrows(ledger: OwnerResourceLedger) -> OwnerResourceLedger {
+fn apply_foreign_borrow_snapshot(
+    ledger: OwnerResourceLedger,
+    local_borrows: u32,
+    locally_quiescent: bool,
+) -> OwnerResourceLedger {
     let mut next = ledger
-    let local = local_external_borrows(ledger)
     let foreign = unsafe { keel_foreign_borrow_count(ledger.owner_id, ledger.owner_gen) }
-    let room = 4294967295 - local
+    let room = 4294967295 - local_borrows
     next.observed_foreign_borrows = if foreign <= room { foreign } else { room }
-    next.external_borrows_active = local + next.observed_foreign_borrows
-    let locally_quiescent = ledger.quiescent_verified == 1 || ledger.foreign_borrows_masked_quiescence
+    next.external_borrows_active = local_borrows + next.observed_foreign_borrows
     next.foreign_borrows_masked_quiescence = locally_quiescent && foreign != 0
     next.quiescent_verified = if locally_quiescent && foreign == 0 { 1 } else { 0 }
     return next
+}
+
+@no_alloc
+@no_suspend
+pub fn refresh_external_borrows(ledger: OwnerResourceLedger) -> OwnerResourceLedger {
+    let locally_quiescent = ledger.quiescent_verified == 1 || ledger.foreign_borrows_masked_quiescence
+    return apply_foreign_borrow_snapshot(ledger, local_external_borrows(ledger), locally_quiescent)
 }
 
 @no_alloc
