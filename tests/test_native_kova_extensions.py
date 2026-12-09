@@ -245,6 +245,13 @@ def rejects_legacy_paths(compiler, env, work):
         invoke(compiler, env, unpacked, *command, status=None,
                diagnostic="unsupported file extension: expected .kova source")
 
+    unformatted = b"fn main()->i64{0}\n"
+    legacy.write_bytes(unformatted)
+    invoke(compiler, env, unpacked, "fmt", legacy.name, status=2,
+           diagnostic="unsupported file extension: expected .kova source")
+    assert legacy.read_bytes() == unformatted
+    assert invoke(compiler, env, unpacked, "fmt", "--stdin", stdin=unformatted) == b"fn main() -> i64 { 0 }\n"
+
     write(unpacked, "keel.mod", '.{ name: "legacy" }\n')
     invoke(compiler, env, unpacked, "build", status=None, diagnostic="no mod.kova found")
     invoke(compiler, env, unpacked, "fetch", status=None, diagnostic="no mod.kova found")
