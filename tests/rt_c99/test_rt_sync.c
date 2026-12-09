@@ -1031,7 +1031,7 @@ static void test_reserved_select_registration_order(void) {
         if (sender_first) sender = start_reserved_sender(&test);
         CHECK(2256, !keel_mpmc_chan_wait_op_arm_recv(channel, &recv_op, &second_node, &second_value, &status));
         if (!sender_first) sender = start_reserved_sender(&test);
-        keel_wait_gate_lock(&recv_op.gate); CHECK(2263, recv_op.outcome == KEEL_WAIT_PENDING); keel_wait_gate_unlock(&recv_op.gate); CHECK(2265, !test_load(&test.done));
+        keel_wait_gate_lock(&recv_op.gate); CHECK(2263, keel_wait_op_outcome(&recv_op) == KEEL_WAIT_PENDING); keel_wait_gate_unlock(&recv_op.gate); CHECK(2265, !test_load(&test.done));
         CHECK(2266, first == -1 && second_value == -1); keel_mpmc_chan_finish_permit(channel, true, 42);
         CHECK(2269, keel_wait_op_park(&recv_op, (uint64_t)after(5 * second)) == KEEL_WAIT_COMPLETED && ((first == 42 && second_value == -1) ||
               (first == -1 && second_value == 42)));

@@ -1,9 +1,41 @@
 // Linux: cc -std=c11 -pthread -Iruntime/abi/include -Iruntime/native runtime/obs/tests/flight_recorder_test.c
 #define _GNU_SOURCE
-#include "../flight_recorder.inc"
-
 #include <assert.h>
+#include <pthread.h>
 #include <signal.h>
+
+static unsigned recorder_lock_attempts;
+
+static int count_recorder_trylock(pthread_mutex_t* mutex) {
+    ++recorder_lock_attempts;
+    return pthread_mutex_trylock(mutex);
+}
+
+#define pthread_mutex_trylock count_recorder_trylock
+#include "../flight_recorder.inc"
+#undef pthread_mutex_trylock
+
+static void test_wait_recorder_lock(void) {
+    keel_obs_shm_oob_handle_t handle;
+    keel_wait_identity_t id = {7, 8, 9};
+    flight_publish_wait(KEEL_WAIT_OBS_PARK, id);
+    flight_publish_wait(KEEL_WAIT_OBS_IO_SUBMIT, id);
+    assert(recorder_lock_attempts == 0);
+
+    assert(keel_obs_shm_oob_open(&handle, NULL, NULL, 0, 41, 0) == 0);
+    flight_publish_wait(KEEL_WAIT_OBS_PARK, id);
+    flight_publish_wait(KEEL_WAIT_OBS_IO_SUBMIT, id);
+    assert(recorder_lock_attempts == 2);
+    keel_obs_shm_event64_t event;
+    assert(keel_flight_read_event(handle.hdr, 1, &event) && event.kind == KEEL_WAIT_OBS_PARK);
+    assert(keel_flight_read_event(handle.hdr, 2, &event) && event.kind == KEEL_WAIT_OBS_IO_SUBMIT);
+    assert(event.arg0 == 7 && event.arg1 == 8 && event.arg2 == 9);
+
+    keel_obs_shm_oob_close(&handle);
+    flight_publish_wait(KEEL_WAIT_OBS_PARK, id);
+    flight_publish_wait(KEEL_WAIT_OBS_IO_SUBMIT, id);
+    assert(recorder_lock_attempts == 2);
+}
 
 static void test_publication(const char* dir, const char* path) {
     keel_obs_shm_oob_handle_t handle;
@@ -115,6 +147,7 @@ static void test_process_recorder(const char* dir, const char* path) {
 }
 
 int main(void) {
+    test_wait_recorder_lock();
     test_watchdog_classification();
     char dir[] = "/tmp/keel-flight-test.XXXXXX";
     assert(mkdtemp(dir));

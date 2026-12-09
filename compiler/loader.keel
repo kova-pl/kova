@@ -16,6 +16,9 @@ import kinds
 import rt_pkg_policy.{is_rt_package_name, rt_import_violation_reason}
 import opt.outline_tape_dag.{OutlineDeclKind, outline_source}
 import std.text.scan.{byte_slice}
+import std.collections.{Vec}
+
+const KIR_SOURCE_MAPPINGS: Key[Vec[HacPathMapping]] = Key[Vec[HacPathMapping]] {}
 
 
 // Token streams are appended as files are discovered. The loader returns
@@ -361,6 +364,15 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
         source = eprintln_prelude_source(st, source, display, from_metadata != 0)
         if str_eq(source, "") { return false }
     }
+    if !from_stdin {
+        if let Some(mappings) = context.get(KIR_SOURCE_MAPPINGS) {
+            let virtual = hac_mapped_path(mappings, host_root_path(file))
+            let path = if str_starts_with(virtual, "@project/") { str_slice(virtual, 9, virtual.len) }
+                else if virtual != "" { virtual }
+                else { "@package/" + logical_name + "/" + path_basename(file) }
+            let _record = st.kir_source_paths.insert(display, path)
+        }
+    }
     let origin = if from_overlay != 0 { 0 } else { unsafe { host_source_origin(project, file) } }
     let snapshot = snapshot_source(st, display, source, logical_name, origin)
     lex_source(st, source, display)
@@ -538,15 +550,28 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
         return false
     }
 
+    // Diagnostics use the entry's directory. KIR source records use the
+    // project and toolchain roots so they can be reused from another checkout.
+    let root = if from_stdin { unsafe { keel_path_realpath(".") } } else { path_dirname(file) }
+    if read_state_cell(st.emit_kir_locs) != 1 {
+        return load_program_sources(st, file, starts, project, root, from_stdin)
+    }
+    let project_root = host_project_root(project)
+    let mappings = hac_source_mappings(project, if project_root == "" { root } else { project_root }, host_std_root())
+    defer mappings.destroy()
+    with (KIR_SOURCE_MAPPINGS: mappings) {
+        return load_program_sources(st, file, starts, project, root, from_stdin)
+    }
+}
+
+fn load_program_sources(st: CompilerState, file: String, starts: i64, project: i64,
+                         root: String, from_stdin: bool) -> bool {
     let loader = ivec_new()
     let _paths = ivec_push(loader, svec_new())
     let _loaded = ivec_push(loader, ivec_new())
     let _starts = ivec_push(loader, starts)
     let _project = ivec_push(loader, project)
     let _path_index = ivec_push(loader, sym_index_new())
-    // Keep the diagnostic identity virtual while resolving local imports
-    // from the invocation directory, including when stdin is a device alias.
-    let root = if from_stdin { unsafe { keel_path_realpath(".") } } else { path_dirname(file) }
     let leaf = path_relative(root, file)
     let logical_name = if from_stdin { "stdin" } else { source_module_name(leaf) }
     // A one-package patch only needs the changed package plus the packages it

@@ -16,7 +16,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
   const live = Object.create(null), rtEnv = Object.create(null), compiling = new Map()
   let next = page, limit = page, runtime
 
-  const host = bindHost(memory, stack, live, loadChunk, () => runtime, compile, source.prefetch)
+  const host = bindHost(memory, stack, live, loadChunk, () => runtime, compile, source.prefetch, rtEnv)
 
   function install(id, module) {
     const [size, ma, slots, ta] = layout(module)

@@ -2,6 +2,7 @@
 
 /* Private C11 contract shared by the runtime modules. Keep platform and
  * scheduler representations out of the compiler-facing ABI. */
+#include "keel/runtime/rt_wait_core.h"
 #include "keel/runtime/rt_coro.h"
 #include "keel/runtime/rt_core.h"
 #include "keel/runtime/rt_mem.h"
@@ -344,6 +345,20 @@ void keel_trap(const char* msg);
 uint64_t keel_test_seed_from_environment(uint64_t seed);
 void keel_rt_fatal_trap(const char* msg);
 
+#if defined(_MSC_VER)
+#define KEEL_WAIT_COFF_FALLBACK(name) \
+    __pragma(comment(linker, "/alternatename:" #name "=keel_sync_kova_archive_required"))
+KEEL_WAIT_COFF_FALLBACK(keel_wait_core_init)
+KEEL_WAIT_COFF_FALLBACK(keel_wait_core_state)
+KEEL_WAIT_COFF_FALLBACK(keel_wait_core_park)
+KEEL_WAIT_COFF_FALLBACK(keel_wait_core_settle)
+KEEL_WAIT_COFF_FALLBACK(keel_wait_core_cancel)
+KEEL_WAIT_COFF_FALLBACK(keel_wait_core_complete_io)
+KEEL_WAIT_COFF_FALLBACK(keel_wait_cleanup_reserve_acquire)
+KEEL_WAIT_COFF_FALLBACK(keel_wait_cleanup_reserve_release)
+#undef KEEL_WAIT_COFF_FALLBACK
+#endif
+
 /* Legacy rt_sync.h owns the unprefixed node/queue names and layouts.
  * Resource predicates and membership share the resource lock. Acquire it
  * before an op gate, order two distinct op gates by address, and reject a
@@ -363,7 +378,10 @@ typedef enum {
 
 typedef struct keel_wait_op {
     keel_wait_gate_t gate;
-    keel_wait_outcome_t outcome;
+    keel_wait_slot_core_t core;
+    uint64_t token;
+    /* Delivery-specific status, such as Closed or Lagged, for Completed. */
+    keel_wait_outcome_t completed_outcome;
     size_t winning_arm;
     uintptr_t result;
     keel_carrier_waker_t waker;
@@ -396,7 +414,22 @@ struct keel_carrier_wait_queue {
 bool keel_wait_op_init(keel_wait_op_t* op);
 void keel_wait_op_destroy(keel_wait_op_t* op);
 keel_wait_outcome_t keel_wait_op_park(keel_wait_op_t* op, uint64_t deadline_ns);
-keel_wait_outcome_t keel_wait_op_park_uninterruptible(keel_wait_op_t* op);
+keel_wait_outcome_t keel_wait_op_park_resource(keel_wait_op_t* op, uint64_t deadline_ns,
+                                                 bool interruptible, uint16_t kind,
+                                                 const void* resource);
+keel_wait_outcome_t keel_wait_op_outcome(keel_wait_op_t* op);
+bool keel_wait_op_begin_park(keel_wait_op_t* op);
+/* Cleanup callbacks must be bounded and runnable on the calling carrier.
+ * If their reserved slot is occupied or allocation fails, they run inline. */
+void keel_local_sched_run_cleanup(keel_local_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
+void keel_ws_sched_run_cleanup(keel_ws_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
+void keel_os_sched_run_cleanup(keel_os_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
+/* For callbacks that borrow caller storage or must finish under a caller lock.
+ * Runs synchronously with the current scheduler's reserve or a process reserve
+ * for callers outside a scheduler. A busy lane falls back to running directly. */
+void keel_sched_run_cleanup_inline(uint8_t lane, keel_coro_fn_t fn, void*);
+uint64_t keel_wait_next_token(void);
+void keel_wait_obs_emit(uint16_t kind, keel_wait_identity_t identity);
 /* Called with op->gate held. On success the caller owns the returned
  * notification and must wake and release it after dropping its locks. */
 keel_carrier_waker_t keel_wait_op_claim_locked(keel_wait_op_t* op, keel_wait_outcome_t outcome,
