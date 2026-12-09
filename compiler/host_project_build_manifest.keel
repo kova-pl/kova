@@ -6,7 +6,7 @@ import std.workspace.{ManifestDependency, BuildManifest, ManifestEntry, Workspac
     inherit_workspace_dependency, BuildOptionValue}
 import std.workspace.governance.{workspace_relative_path, workspace_path_excluded, workspace_path_segments,
     workspace_segment_matches, workspace_selects_package, workspace_host_build_allowed}
-import std.text.{split_vec}
+import std.text.{split_vec, replace_all}
 import runtime_abi
 import host_platform
 import llvm_ir_lower.{LilBackendOptions, host_link_kir, host_native_musl_libdir, host_prelink_elf}
@@ -27,7 +27,6 @@ const HPB_ARTIFACT_LIMIT: i64 = 268435456
 
 struct HpbOverlay {
     path: String, text: String, dependency: String, source: String,
-    forwarding: bool = false,
 }
 
 pub struct HostProjectOverlay { pub path: String, pub text: String, }
@@ -43,6 +42,8 @@ struct HpbProject {
     cache_dir: String, cache_owner: String, modern: bool,
     manifest: BuildManifest, dependencies: Vec[DependencySource], flags: Vec[ManifestEntry],
     inputs: Vec[HpbEntry], loaded: Vec[String], overlays: Vec[HpbOverlay],
+    dependency_aliases: Vec[ManifestEntry], dependency_entries: Vec[ManifestEntry],
+    dependency_dirs: HashSet[String],
     modules: Vec[HpbOverlay], analysis: Vec[HpbOverlay], link_args: Vec[String],
     scripts: Vec[HpbScript], children: Vec[i64], active: Vec[i64],
     compile: Option[fn(String, i64, String, i64) -> String],
@@ -480,21 +481,28 @@ fn hpb_overlay_index(overlays: Vec[HpbOverlay], path: String) -> i64 {
     return -1
 }
 
-fn hpb_mount(project: HpbProject, dependency: String, relative: String, source: String,
-    forwarding: String) -> Result[void, String] {
-    let path = hpb_weak_path(path_join(path_join(project.root, "src"), relative))
-    if hpb_is_file(path) { return Ok(void) }
+fn hpb_dependency_mount_root(project: HpbProject) -> String {
+    return path_join(project.root, ".kova-deps")
+}
+
+fn hpb_dependency_mount_dir(project: HpbProject, package_name: String) -> String {
+    // '@' cannot occur in a package path. Each identity occupies one directory.
+    return path_join(hpb_dependency_mount_root(project), replace_all(package_name, "/", "@"))
+}
+
+fn hpb_mount(project: HpbProject, dependency: String, path: String, source: String) -> Result[void, String] {
     let index = hpb_overlay_index(project.overlays, path)
     if index >= 0 {
-        if project.overlays.index_get(index).source != source { return Err("ambiguous dependency module " + relative) }
+        if project.overlays.index_get(index).source != source { return Err("ambiguous dependency module " + path) }
         return Ok(void)
     }
-    let text = if forwarding == "" { try hpb_read(source, HPB_FILE_LIMIT) } else { "import " + forwarding + "\n" }
-    project.overlays.push(HpbOverlay { path: path, text: text, dependency: dependency, source: source, forwarding: forwarding != "" })
+    let text = try hpb_read(source, HPB_FILE_LIMIT)
+    project.overlays.push(HpbOverlay { path: path, text: text, dependency: dependency, source: source })
+    project.dependency_dirs.insert(path_dirname(path))
     return Ok(void)
 }
 
-fn hpb_mount_tree(project: HpbProject, dep: DependencySource, source_root: String, relative: String,
+fn hpb_mount_tree(project: HpbProject, dep: DependencySource, mount: String, source_root: String, relative: String,
     depth: i64) -> Result[void, String] {
     if depth > 128 { return Err("dependency source directory nesting limit") }
     let dir = if relative == "" { source_root } else { path_join(source_root, relative) }
@@ -506,11 +514,11 @@ fn hpb_mount_tree(project: HpbProject, dep: DependencySource, source_root: Strin
         let child = if relative == "" { name } else { path_join(relative, name) }
         let path = path_join(source_root, child)
         if hpb_is_dir(path) && !hpb_is_link(path) {
-            try hpb_mount_tree(project, dep, source_root, child, depth + 1)
+            try hpb_mount_tree(project, dep, mount, source_root, child, depth + 1)
         } else if hpb_is_file(path) {
             if build_text_ends(name, ".keel") ||
                 (!dep.legacy_path_pin && build_text_ends(name, ".kova") && !hpb_std_reference_twin(path)) {
-                try hpb_mount(project, dep.root, path_join(dep.alias, child), path, "")
+                try hpb_mount(project, dep.root, path_join(mount, child), path)
             }
         }
         i += 1
@@ -519,8 +527,9 @@ fn hpb_mount_tree(project: HpbProject, dep: DependencySource, source_root: Strin
 }
 
 fn hpb_mount_dependency(project: HpbProject, dep: DependencySource) -> Result[void, String] {
+    let mount = hpb_dependency_mount_dir(project, dep.package)
     let source = path_join(dep.root, "src")
-    try hpb_mount_tree(project, dep, source, "", 0)
+    try hpb_mount_tree(project, dep, mount, source, "", 0)
     let candidates = Vec[String].new()
     defer candidates.destroy()
     let allow_kova = !dep.legacy_path_pin
@@ -532,10 +541,10 @@ fn hpb_mount_dependency(project: HpbProject, dep: DependencySource) -> Result[vo
     while i < candidates.len() {
         let path = candidates.index_get(i)
         if path != "" {
-            let leaf = if path_dirname(path) == source { path_stem(path) } else { "__keel_fetch_entry" }
-            let extension = if build_text_ends(path, ".kova") { ".kova" } else { ".keel" }
-            try hpb_mount(project, dep.root, path_join(dep.alias, leaf + extension), path, "")
-            try hpb_mount(project, dep.root, dep.alias + extension, path, dep.alias + "." + leaf)
+            let mounted = path_join(mount, if fetch_within(source, path) { path_relative(source, path) }
+                else { path_join("@entry", path_basename(path)) })
+            try hpb_mount(project, dep.root, mounted, path)
+            project.dependency_entries.push(ManifestEntry { name: dep.package, value: mounted })
             break
         }
         i += 1
@@ -552,6 +561,8 @@ fn hpb_new_project(root: String, manifest: BuildManifest,
         cache_dir: "", cache_owner: root, modern: false,
         manifest: manifest, dependencies: Vec[DependencySource].new(), flags: Vec[ManifestEntry].new(),
         inputs: Vec[HpbEntry].new(), loaded: Vec[String].new(), overlays: Vec[HpbOverlay].new(),
+        dependency_aliases: Vec[ManifestEntry].new(), dependency_entries: Vec[ManifestEntry].new(),
+        dependency_dirs: HashSet[String].create(),
         modules: Vec[HpbOverlay].new(), analysis: Vec[HpbOverlay].new(), link_args: Vec[String].new(),
         scripts: Vec[HpbScript].new(), children: Vec[i64].new(), active: active, compile: compile,
     }

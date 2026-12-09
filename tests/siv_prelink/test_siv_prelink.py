@@ -125,6 +125,8 @@ class SivPrelinkTests(unittest.TestCase):
 
     def test_modern_distinct_paths_compile_link_and_run(self):
         self.project(modern=True)
+        self.kova("fetch")
+        self.kova("fetch", "--offline")
         self.kova("build", "-o", self.program)
         self.command(self.program)
 
@@ -134,6 +136,41 @@ class SivPrelinkTests(unittest.TestCase):
                 self.project(modern=True, second=path)
                 result = self.kova("build", "-o", self.program, code=1)
                 self.assertIn("invalid dependency identity for `v2`", result.stderr)
+
+    def transitive_aliases(self, modern):
+        self.project(modern=modern)
+        manifest = "mod.kova" if modern else "keel.mod"
+        prefix = "Mod " if modern else ""
+        for parent, alias, package, version, import_path in (
+            ("left", "v1", "pkg", "1.0.0", "pkg"),
+            ("right", "v2", "pkg/v2", "2.0.0", "pkg.lib"),
+        ):
+            write(self.root / parent / manifest, prefix + f'''{{
+                name: "{parent}", version: "1.0.0",
+                deps: {{pkg: {{package: "{package}", version: "{version}", path: "../{alias}"}}}}
+            }}''')
+            write(self.root / parent / "src/lib.keel", f"package {parent}\nimport sub.reader\n")
+            write(self.root / parent / "src/sub/reader.keel",
+                  f"package {parent}.reader\nimport {import_path}.{{value_{alias}}}\n"
+                  f"pub fn from_{parent}() -> i64 {{ return value_{alias}() }}\n")
+        write(self.app / manifest, prefix + '''{
+            name: "app", version: "1.0.0",
+            deps: {left: {path: "../left"}, right: {path: "../right"}}
+        }''')
+        write(self.app / "src/main.keel", """package app
+import left.sub.reader.{from_left}
+import right.{from_right}
+fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
+""")
+        self.kova("fetch")
+        self.kova("build", "-o", self.program)
+        self.command(self.program)
+
+    def test_transitive_aliases_are_scoped_in_legacy_builds(self):
+        self.transitive_aliases(modern=False)
+
+    def test_transitive_aliases_are_scoped_in_modern_builds(self):
+        self.transitive_aliases(modern=True)
 
     def test_duplicate_strong_symbol_in_compiled_objects(self):
         self.project()
