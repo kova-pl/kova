@@ -226,6 +226,39 @@ class AtomicCacheTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertFalse(action.exists() or blob.exists())
 
+    def test_developer_gc_respects_compiler_publication_pin(self):
+        data = self.work / "payload"
+        data.write_bytes(b"blob awaiting its manifest")
+        ready = self.work / "published"
+        args = [sys.executable, ROOT / "scripts/kova_dev.py", "cache-gc", "--max-mib", "0", "--json"]
+        with subprocess.Popen([self.harness, "pin-blob", self.cache, data, ready], env=self.env,
+                              cwd=self.work, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, text=True) as publisher:
+            try:
+                deadline = time.monotonic() + 15
+                while not ready.is_file() and publisher.poll() is None and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertTrue(ready.is_file(), "compiler did not publish the pinned blob")
+                blob = self.cache / ready.read_text()
+                self.assertTrue(blob.is_file())
+                result = subprocess.run(args, env=self.env, cwd=self.work, text=True,
+                                        capture_output=True, timeout=120)
+                self.assertEqual(result.returncode, 75, (result.stdout, result.stderr))
+                self.assertEqual(json.loads(result.stdout), {"status": "busy", "lock": "gc.active"})
+                native = self.gc_result(0, 0, "--format", "json")
+                self.assertEqual(native.returncode, 75)
+                self.assertEqual(json.loads(native.stdout), {"status": "busy", "lock": "gc.active"})
+                self.assertTrue(blob.is_file())
+            finally:
+                stdout, stderr = publisher.communicate(input="release\n", timeout=15)
+                self.assertEqual(publisher.returncode, 0, (stdout, stderr))
+        if os.name == "nt":
+            self.gc(0, 0)  # Native GC can unlink sealed files on Windows.
+        else:
+            self.assertGreater(json.loads(self.invoke(args))["removed_files"], 0)
+        self.assertFalse(blob.exists())
+        self.assertTrue((self.cache / "gc.active").is_file() and (self.cache / "gc.lock").is_file())
+
     @unittest.skipUnless(sys.platform == "darwin", "requires macOS dyld interposition")
     def test_free_space_floor_rechecks_after_shared_payload_unlinks(self):
         shim = self.work / "cache_fs.dylib"
