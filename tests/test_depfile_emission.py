@@ -265,6 +265,14 @@ class DepfileEmissionTest(unittest.TestCase):
         self.assertIn("--emit-depfile is invalid for check", check.stderr)
         self.assertFalse(self.depfile.exists())
 
+    def test_invalid_cgu_count_fails_before_loading_the_input(self):
+        for count in ("0", "-1", "01", "65", "999", "9223372036854775808", "Auto"):
+            with self.subTest(count=count):
+                self.env["KEEL_CGU_COUNT"] = count
+                failed = self.build(self.work / "missing.keel", status=2)
+                self.assertIn("KEEL_CGU_COUNT must be an integer from 1 to 64 or auto", failed.stderr)
+                self.assertFalse(self.depfile.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

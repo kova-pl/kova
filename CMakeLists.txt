@@ -7,9 +7,9 @@ if(NOT "$ENV{KEEL_CGU_COUNT}" STREQUAL "")
     set(_keel_bootstrap_cgu_default "$ENV{KEEL_CGU_COUNT}")
 endif()
 set(KOVA_BOOTSTRAP_CGU_COUNT "${_keel_bootstrap_cgu_default}" CACHE STRING
-    "Compiler bootstrap CGU count (0/1 for one unit, or auto); defaults to KEEL_CGU_COUNT or 4")
-if(NOT KOVA_BOOTSTRAP_CGU_COUNT MATCHES "^([0-9]+|auto)$")
-    message(FATAL_ERROR "KOVA_BOOTSTRAP_CGU_COUNT must be a nonnegative integer or auto")
+    "Compiler bootstrap CGU count (1..64 or auto); defaults to KEEL_CGU_COUNT or 4")
+if(NOT KOVA_BOOTSTRAP_CGU_COUNT MATCHES "^(auto|[1-9]|[1-5][0-9]|6[0-4])$")
+    message(FATAL_ERROR "KOVA_BOOTSTRAP_CGU_COUNT must be an integer from 1 to 64 or auto")
 endif()
 set(KEEL_BOOTSTRAP_BACKEND_RSP "" CACHE FILEPATH
     "Prebuilt backend linker response file for a compiler-only build with KOVA_BOOTSTRAP")

@@ -228,7 +228,7 @@ add_custom_target(program ALL DEPENDS "${output}")
 
 
 class KovaDepfileConfigurationTest(unittest.TestCase):
-    def configure_repo(self, generator, *options, cgu_count=None):
+    def configure_repo(self, generator, *options, cgu_count=None, invalid_count=False):
         cmake = shutil.which("cmake")
         if not cmake:
             self.skipTest("cmake not available")
@@ -253,7 +253,12 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
                  *options],
                 env=env, capture_output=True, text=True, timeout=120,
             )
-            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            output = result.stdout + result.stderr
+            if invalid_count:
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn("KOVA_BOOTSTRAP_CGU_COUNT must be an integer from 1 to 64 or auto", output)
+                return
+            self.assertEqual(result.returncode, 0, output)
             return (work / "build" / "CMakeCache.txt").read_text(encoding="utf-8").splitlines()
 
     def test_ninja_defaults_to_exact_depfiles_and_four_cgus(self):
@@ -273,6 +278,17 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         cache = self.configure_repo(generator, "-DKOVA_BOOTSTRAP_CGU_COUNT=8", cgu_count="4")
         self.assertIn("KOVA_USE_EXACT_DEPFILE:BOOL=OFF", cache)
         self.assertIn("KOVA_BOOTSTRAP_CGU_COUNT:STRING=8", cache)
+
+    def test_bootstrap_cgu_count_rejects_invalid_values(self):
+        for count in ("0", "-1", "01", "65", "999", "9223372036854775808", "Auto"):
+            with self.subTest(count=count):
+                self.configure_repo("Ninja", cgu_count=count, invalid_count=True)
+
+    def test_bootstrap_cgu_count_accepts_endpoints_and_auto(self):
+        for count in ("1", "64", "auto"):
+            with self.subTest(count=count):
+                cache = self.configure_repo("Ninja", cgu_count=count)
+                self.assertIn(f"KOVA_BOOTSTRAP_CGU_COUNT:STRING={count}", cache)
 
     def test_exact_edges_keep_legacy_fallbacks(self):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")

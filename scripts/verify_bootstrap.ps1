@@ -46,13 +46,20 @@ function Build-Stage {
 
     $report = Invoke-CheckedNative $Compiler @('build', $compilerSource, '-o', $linkOutput,
         "--emit-kir=$Kir", "--keep-obj=$linkArchive", $optFlag, '--self-link', '--timings', '--format=json')
-    $timings = $report | Where-Object { $_ -match '^\{' } | ConvertFrom-Json |
-        Where-Object { $null -ne $_.cgu_total }
-    if ($null -eq $timings -or ($env:KEEL_CGU_COUNT -match '^[0-9]+$' -and
-            [long]$env:KEEL_CGU_COUNT -gt 1 -and $timings.cgu_total -ne [long]$env:KEEL_CGU_COUNT)) {
-        throw "Requested $env:KEEL_CGU_COUNT CGUs, emitted $($timings.cgu_total)."
+    $timings = @($report | Where-Object { $_ -match '^\{' } | ConvertFrom-Json |
+        Where-Object { $null -ne $_.cgu_total })
+    if ($timings.Count -ne 1) {
+        throw 'Expected one CGU timings record.'
     }
-    Write-Host "CGUs: $($timings.cgu_total), object cache hits: $($timings.cgu_hits)"
+    $total = $timings[0].cgu_total
+    $members = @(Invoke-CheckedNative $archiver $archiveListArgs).Count
+    # Single-object codegen reports zero sharded CGUs and retains one member.
+    # Explicit counts require exactly that many members. Auto may choose 1..64.
+    if ($members -ne [Math]::Max(1, $total) -or $members -lt 1 -or $members -gt 64 -or
+        ($cguCount -cne 'auto' -and $members -ne [int]$cguCount)) {
+        throw "Requested $cguCount CGUs, emitted $members archive members (cgu_total=$total)."
+    }
+    Write-Host "CGUs: $members, object cache hits: $($timings[0].cgu_hits)"
 }
 
 $rootDir = Split-Path -Parent $PSScriptRoot
@@ -75,14 +82,6 @@ $archive3 = Join-Path $BuildDir 'stage3.a'
 $compilerSource = Join-Path $rootDir 'compiler/kova_s1.keel'
 $hello = Join-Path $rootDir 'examples/hello.keel'
 
-Write-Host '[1/5] Build public kova (Stage-1)'
-Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'kova')
-Invoke-CheckedNative 'fc.exe' @('/b', $stage1, $alias)
-
-$workDir = Join-Path $BuildDir ('bootstrap-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $workDir | Out-Null
-$linkOutput = Join-Path $workDir 'kova.exe'
-$linkArchive = $archive3
 $optFlag = '--release'
 $cmakeCache = Join-Path $BuildDir 'CMakeCache.txt'
 $debugBuild = Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$' -Quiet
@@ -96,6 +95,25 @@ $cachedCount = Select-String -LiteralPath $cmakeCache -Pattern '^KOVA_BOOTSTRAP_
 $cguCount = if ($env:KEEL_CGU_COUNT) { $env:KEEL_CGU_COUNT }
     elseif ($cachedCount) { $cachedCount.Matches[0].Groups[1].Value }
     else { '4' }
+if ($cguCount -cnotmatch '\A(auto|[1-9]|[1-5][0-9]|6[0-4])\z') {
+    throw 'KEEL_CGU_COUNT must be an integer from 1 to 64 or auto.'
+}
+
+Write-Host '[1/5] Build public kova (Stage-1)'
+Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'kova')
+Invoke-CheckedNative 'fc.exe' @('/b', $stage1, $alias)
+
+$workDir = Join-Path $BuildDir ('bootstrap-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $workDir | Out-Null
+$linkOutput = Join-Path $workDir 'kova.exe'
+$linkArchive = $archive3
+$arCache = Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_AR:FILEPATH=(.+)$'
+$archiver = $arCache.Matches[0].Groups[1].Value
+$archiveListArgs = if ((Split-Path -Leaf $archiver) -match '^(llvm-)?lib(\.exe)?$') {
+    @('/nologo', '/list', $linkArchive)
+} else {
+    @('t', $linkArchive)
+}
 $settings = @{
     TMP = $workDir
     TEMP = $workDir

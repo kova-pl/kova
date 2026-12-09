@@ -174,6 +174,25 @@ fi
 exec 9>> "$BUILD_DIR/.verify-bootstrap.lock"
 python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
 
+# Keep Stage-2 and Stage-3 at the same optimization level as the Stage-1 seed
+# produced by CMake. Release/RelWithDebInfo seeds are built with --release.
+OPT_FLAG="--release"
+if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
+    build_type="$(sed -n 's/^CMAKE_BUILD_TYPE:STRING=//p' "$BUILD_DIR/CMakeCache.txt")"
+    if [[ "$build_type" == "Debug" ]]; then
+        OPT_FLAG="--opt=0"
+    fi
+    static_tc="$(sed -n 's/^KOVA_STATIC_TOOLCHAIN:BOOL=//p' "$BUILD_DIR/CMakeCache.txt")"
+    musl_root="$(sed -n 's/^KOVA_MUSL_SYSROOT:PATH=//p' "$BUILD_DIR/CMakeCache.txt")"
+    cgu_count="$(sed -n 's/^KOVA_BOOTSTRAP_CGU_COUNT:STRING=//p' "$BUILD_DIR/CMakeCache.txt")"
+fi
+OPT_FLAG="${2:-$OPT_FLAG}"
+cgu_count="${KEEL_CGU_COUNT:-${cgu_count:-4}}"
+if [[ ! "$cgu_count" =~ ^(auto|[1-9]|[1-5][0-9]|6[0-4])$ ]]; then
+    echo "KEEL_CGU_COUNT must be an integer from 1 to 64 or auto" >&2
+    exit 1
+fi
+
 echo "[1/5] Build public kova (Stage-1)"
 seed_publication "$ROOT_DIR/bootstrap" -- cmake --build "$BUILD_DIR" --target kova
 cmp "$BUILD_DIR/kova" "$BUILD_DIR/stage1-bin/kova"
@@ -187,24 +206,10 @@ cd "$WORK_DIR"
 
 hello="$ROOT_DIR/examples/hello.keel"
 source="compiler/kova_s1.keel"
-
-# Keep Stage-2 and Stage-3 at the same optimization level as the Stage-1 seed
-# produced by CMake. Release/RelWithDebInfo seeds are built with --release.
-OPT_FLAG="--release"
-if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
-    build_type="$(sed -n 's/^CMAKE_BUILD_TYPE:STRING=//p' "$BUILD_DIR/CMakeCache.txt")"
-    if [[ "$build_type" == "Debug" ]]; then
-        OPT_FLAG="--opt=0"
-    fi
-    static_tc="$(sed -n 's/^KOVA_STATIC_TOOLCHAIN:BOOL=//p' "$BUILD_DIR/CMakeCache.txt")"
-    musl_root="$(sed -n 's/^KOVA_MUSL_SYSROOT:PATH=//p' "$BUILD_DIR/CMakeCache.txt")"
-    if [[ "$static_tc" == "ON" && -n "$musl_root" && -d "$musl_root/lib" ]]; then
-        export KOVA_STATIC_TOOLCHAIN_SYSROOT="$musl_root/lib"
-    fi
-    cgu_count="$(sed -n 's/^KOVA_BOOTSTRAP_CGU_COUNT:STRING=//p' "$BUILD_DIR/CMakeCache.txt")"
+if [[ "${static_tc:-}" == "ON" && -n "$musl_root" && -d "$musl_root/lib" ]]; then
+    export KOVA_STATIC_TOOLCHAIN_SYSROOT="$musl_root/lib"
 fi
-OPT_FLAG="${2:-$OPT_FLAG}"
-export KEEL_CGU_COUNT="${KEEL_CGU_COUNT:-${cgu_count:-4}}"
+export KEEL_CGU_COUNT="$cgu_count"
 # Deeply nested expressions in an unoptimized compiler need the caller's
 # stack. A single worker still emits and compares every requested CGU.
 if [[ "$OPT_FLAG" == "--opt=0" || "${build_type:-}" == "Debug" ]]; then
@@ -236,18 +241,24 @@ build_stage() {
         --keep-obj="$link_archive" \
         "$OPT_FLAG" \
         --self-link --timings --format=json > "$report" 2>&1) || { tail -n 80 "$report"; return 1; }
-    python3 - "$report" "$KEEL_CGU_COUNT" <<'PYTHON'
+    python3 - "$report" "$KEEL_CGU_COUNT" "$link_archive" <<'PYTHON'
 import json
 from pathlib import Path
+import subprocess
 import sys
 
-report, requested = sys.argv[1:]
+report, requested, archive = sys.argv[1:]
 records = [json.loads(line) for line in Path(report).read_text().splitlines() if line.startswith("{")]
 timings, = [record for record in records if "cgu_total" in record]
 total = timings["cgu_total"]
-if requested.isdecimal() and int(requested) > 1 and total != int(requested):
-    sys.exit(f"requested {requested} CGUs, emitted {total}")
-print(f"CGUs: {total}, object cache hits: {timings['cgu_hits']}")
+members = len(subprocess.check_output(["ar", "t", archive], text=True).splitlines())
+# Single-object codegen reports zero sharded CGUs and retains one member.
+# Explicit counts require exactly that many members. Auto may choose 1..64.
+if members != max(1, total) or not 1 <= members <= 64 or (
+    requested != "auto" and members != int(requested)
+):
+    sys.exit(f"requested {requested} CGUs, emitted {members} archive members (cgu_total={total})")
+print(f"CGUs: {members}, object cache hits: {timings['cgu_hits']}")
 PYTHON
     mv -f -- "$WORK_DIR/bootstrap.kir" "$BUILD_DIR/$stage.kir"
     mv -f -- "$link_output" "$BUILD_DIR/kova-$stage"
