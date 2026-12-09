@@ -49,6 +49,7 @@ def write_project(root):
         "\n".join(f"import {package}" for package in packages)
         + "\nimport std.cas_fixture.{standard_value}\nimport x.cas_fixture.{extension_value}\n"
         + "fn main() -> i64 {\n"
+        + "    let unconsumed = 0\n"
         + "    let total = alpha_total() + beta_total() + gamma_total() + delta_total()\n"
         + '    assert_msg(total >= 112, "unexpected fixture result")\n'
         + "    return total + standard_value() + extension_value()\n}\n",
@@ -115,16 +116,21 @@ def cache_root_precedence(compiler, work, env, shared):
         env[name] = ""
 
 
+def cache_trace(result, root):
+    trace = [json.loads(line.removeprefix(TRACE_PREFIX)) for line in result.stderr.splitlines()
+             if line.startswith(TRACE_PREFIX)]
+    assert trace, result.stderr
+    assert all(row["cache_root"] == root for row in trace), trace
+    return trace
+
+
 def build(compiler, env, checkout, cwd, opt, locations, exit_code):
     output = checkout / f"program-{opt}"
     result = run(
         [compiler, "build", checkout, f"--opt={opt}", "-o", output], cwd,
         {**env, "KEEL_KIR_LOCS": locations},
     )
-    trace = [json.loads(line.removeprefix(TRACE_PREFIX)) for line in result.stderr.splitlines()
-             if line.startswith(TRACE_PREFIX)]
-    assert trace, result.stderr
-    assert all(row["cache_root"] == env["KOVA_CACHE_DIR"] for row in trace), trace
+    trace = cache_trace(result, env["KOVA_CACHE_DIR"])
     run([output], cwd, env, expected=exit_code)
     return trace
 
@@ -180,6 +186,16 @@ def test_cross_worktree(compiler, work):
     bmeta = [row for row in edited if row["layer"] == "bmeta"]
     assert sum(row["hits"] for row in bmeta) >= 3 and not any(row["misses"] for row in bmeta), edited
     assert len(set(shared.glob("cas/??/cgu-*.o")) - old_objects) == 1
+
+    # Check the same source closure in both checkouts after restoring the edit.
+    write(leaf, (first / "src/alpha/alpha.keel").read_text(encoding="utf-8"))
+    for checkout, binary, env, hits in (
+        (first, first_compiler, first_env, 0), (second, second_compiler, second_env, 1),
+    ):
+        report = run([binary, "check", "--format=json", checkout / "src/main.keel"], work, env)
+        trace = cache_trace(report, env["KOVA_CACHE_DIR"])
+        assert only_layer(trace, "frontend")["hits"] == hits, trace
+        assert "unconsumed" in report.stdout and f"{checkout.name}/src/main.keel" in report.stdout, report.stdout
 
 
 def main():

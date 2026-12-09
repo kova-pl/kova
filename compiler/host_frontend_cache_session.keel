@@ -18,7 +18,7 @@ import dev_cache.shm_zero_copy_comptime.{SHM_COMPTIME_FILE_HEADER, shm_encode_co
 import std.bytes.{Bytes}
 import std.collections.{HashMap, HashSet, Vec}
 import std.crypto.{blake3_hex, blake3_hex_bytes_buf, sha256_hex}
-import std.json.{JsonBuilder}
+import std.json.{JsonBuilder, JsonCursor, JsonDecodeErr}
 import std.fmt.{Buf}
 import runtime_abi
 import std.text.{contains, ends_with, find_byte_offset, replace_all, split_vec, starts_with}
@@ -492,10 +492,47 @@ pub fn host_frontend_begin_exact(project: i64, options_key: String) -> i64 {
     return hfc_begin(project, options_key, true, "", true)
 }
 
+// The check driver reads only the diagnostics and lints. Store their source
+// IDs and resolve them against the current checkout when serving the report.
+fn hfc_check_report(report: String, session: HfcSession, root: String, restore: bool) -> Result[String, JsonDecodeErr] {
+    let cursor = JsonCursor.create(report)
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    try cursor.expect_object_start()
+    json.begin_object()
+    while let Some(section) = (try cursor.next_object_field()) {
+        if section != "diagnostics" && section != "lints" { try cursor.skip_value(); continue }
+        try cursor.expect_array_start()
+        json.begin_field_array(section)
+        while try cursor.next_array_elem() {
+            try cursor.expect_object_start()
+            json.begin_object()
+            while let Some(field) = (try cursor.next_object_field()) {
+                if field != "file" { json.field_raw(field, try cursor.read_raw_value()); continue }
+                let file = try cursor.read_string()
+                let path = if file == "" { "" } else if restore {
+                    let source = session.inputs.paths.get(file) ?? { return Err(JsonDecodeErr.InvalidSyntax) }
+                    path_relative(root, source)
+                } else {
+                    let source = if starts_with(file, "/") || has_drive_root(file) { file } else { path_join(root, file) }
+                    session.inputs.ids.get(host_root_path(source)) ?? { return Err(JsonDecodeErr.InvalidSyntax) }
+                }
+                json.field_str(field, path)
+            }
+            json.end_object()
+        }
+        json.end_array()
+    }
+    try cursor.expect_eof()
+    json.end_object()
+    return Ok(json.finish())
+}
+
 pub fn host_frontend_check(project: i64, path: String, options_key: String, check: fn() -> (String, bool)) -> String {
     if hfc_begin(project, options_key, false, path, false) == 0 { return check().0 }
     defer host_frontend_end()
     let session = hfc_session() ?? { return check().0 }
+    let root = path_dirname(host_root_path(path))
     let fs = session.fs
     let slot = hfc_blob("checks", session.key, ".ref")
     if let Ok(digest) = fs.read_to_string(slot, 64) {
@@ -504,9 +541,14 @@ pub fn host_frontend_check(project: i64, path: String, options_key: String, chec
                 StateSnapshotKind.CheckReport, HFC_MANIFEST_LIMIT)
             if let Ok(report) = cached {
                 if starts_with(report, session.key) {
-                    hfc_debug("frontend check snapshot hit")
-                    build_cas_trace("frontend", session.cache_root, 1, 0, session.key, "check snapshot")
-                    return build_str_slice(report, session.key.len, report.len)
+                    let payload = build_str_slice(report, session.key.len, report.len)
+                    let restored = if payload == "ok" { Ok(payload) }
+                        else { hfc_check_report(payload, session, root, true) }
+                    if let Ok(replay) = restored {
+                        hfc_debug("frontend check snapshot hit")
+                        build_cas_trace("frontend", session.cache_root, 1, 0, session.key, "check snapshot")
+                        return replay
+                    }
                 }
             }
         }
@@ -517,7 +559,10 @@ pub fn host_frontend_check(project: i64, path: String, options_key: String, chec
     if checked {
         if let Some(current) = hfc_session() {
             if current.cacheable && current.loaded.len() > 0 {
-                hfc_publish_check(fs, slot, session.key + report) catch error { hfc_debug(error) }
+                let portable = if report == "ok" { Ok(report) } else { hfc_check_report(report, current, root, false) }
+                if let Ok(payload) = portable {
+                    hfc_publish_check(fs, slot, session.key + payload) catch error { hfc_debug(error) }
+                }
             }
         }
     }
