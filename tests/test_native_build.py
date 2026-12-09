@@ -740,7 +740,8 @@ def test_check_metadata_cache_key(work, env):
 
 
 def test_check_bmeta_companion_mutation(work, env):
-    harness = compiler.parent / "stage1-test-harness" / "stage1-tests"
+    harness = (Path(sys.argv[2]).resolve() if len(sys.argv) > 2
+               else compiler.parent / "stage1-test-harness" / "stage1-tests")
     assert harness.is_file(), f"build kova_stage1_test_harness before running this suite: {harness}"
     root = work / "bmeta-companion"
     producer = root / "producer" / "dependency.keel"

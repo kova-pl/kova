@@ -3094,7 +3094,8 @@ if(APPLE OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         "${_keel_std_crypto_ed25519}"
         "$<TARGET_FILE:keel_rt>" "$<TARGET_FILE:keel_crypto_rt>" "$<TARGET_FILE:keel_rt_compact>")
     add_test(NAME kova_build_system_native COMMAND "${Python3_EXECUTABLE}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_build.py" "${_keel_public_exe}")
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_build.py"
+        "${_keel_public_exe}" "${_keel_stage1_test_exe}")
 endif()
 
 if(NOT KEEL_PREBUILT_RUNTIME_DIR)
