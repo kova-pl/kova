@@ -194,14 +194,20 @@ fn hac_test_action(cache: BuildCas, input: String, bytes: Bytes) -> Result[void,
 fn hac_test_worker(root: String, worker: String, filename: String) -> Result[void, String] {
     let payload = try hfc_read_bytes(filename, HAC_ARTIFACT_LIMIT)
     defer payload.destroy()
-    for step in 0..24 {
-        let cache = build_cas_open(root) catch { continue }
+    let deadline = host_cache_gc_now() + 10
+    let mut step = 0
+    while step < 24 {
+        let cache = build_cas_open(root) catch {
+            if host_cache_gc_now() >= deadline { return Err("writer timed out acquiring a publication pin") }
+            continue
+        }
         defer build_cas_close(cache)
         if step == 0 { try hac_test_action(cache, "large-" + worker, payload) }
         let input = if step % 2 == 0 { f"overlap-{step}" } else { f"writer-{worker}-{step}" }
         let bytes = Bytes.from_str(input) catch { return Err("allocate payload") }
         defer bytes.destroy()
         try hac_test_action(cache, input, bytes)
+        step += 1
     }
     return Ok(void)
 }

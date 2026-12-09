@@ -266,7 +266,7 @@ class AtomicCacheTest(unittest.TestCase):
         output.write_bytes(b"isolated")
         self.assertEqual(blob.read_bytes(), b"cross-volume payload")
 
-    @unittest.skipIf(os.name == "nt", "requires SIGKILL")
+    @unittest.skipUnless(hasattr(os, "waitid"), "requires POSIX child stop notifications")
     def test_eight_writers_killed_in_staging_with_readers_and_gc(self):
         self.seed("sentinel", b"sentinel")
         rng = random.Random(1375)
@@ -274,7 +274,8 @@ class AtomicCacheTest(unittest.TestCase):
         collectors = []
         observed = []
         errors = []
-        high, low = 12 << 20, 8 << 20
+        # Allow two fresh 4 MiB crash orphans and at least one live large blob.
+        high, low = 20 << 20, 14 << 20
 
         def monitor():
             try:
@@ -315,12 +316,15 @@ class AtomicCacheTest(unittest.TestCase):
                 for pid, path in candidates:
                     try:
                         os.kill(pid, signal.SIGSTOP)
+                        event = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+                        if event.si_code != os.CLD_STOPPED:
+                            continue
                         if path.is_file():
                             os.kill(pid, signal.SIGKILL)
                             killed.add(pid)
                             break
                         os.kill(pid, signal.SIGCONT)
-                    except ProcessLookupError:
+                    except (ProcessLookupError, ChildProcessError):
                         continue
                 if all(child.poll() is not None for child in children.values()):
                     break
@@ -339,7 +343,12 @@ class AtomicCacheTest(unittest.TestCase):
         self.assertFalse(errors, errors)
         self.assertTrue(observed and collectors)
         self.assertGreater(int(self.run_harness("audit")), 0)
+        orphaned = list(temporary.glob("*.tmp"))
+        self.assertEqual({int(path.name.split(".")[1]) for path in orphaned}, killed)
+        for path in orphaned:
+            set_mtime(path, time.time() - 10)
         self.gc(high, low, "--tmp-max-age", "0s")
+        self.assertFalse(list(temporary.glob("*.tmp")))
         self.assertGreater(int(self.run_harness("audit")), 0)
 
 
