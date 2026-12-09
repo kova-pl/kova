@@ -17,6 +17,7 @@ import shutil
 import socket
 import ssl
 import stat
+import string
 import subprocess
 import sys
 import tempfile
@@ -328,14 +329,43 @@ class _DeadlineRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     https_request = ftp_request = http_request
 
-    def redirect_request(self, request, response, code, message, headers, new_url):
-        # urllib drains the redirect response before opening the next request.
+    def http_error_302(self, request, fp, code, message, headers):
+        # Keep urllib's URL validation and redirect limits, then release the
+        # old connection before opening the next hop.
         try:
-            self.socket_timeout()
-        except OSError:
-            response.close()
-            raise
-        return super().redirect_request(request, response, code, message, headers, new_url)
+            location = headers.get("Location", headers.get("URI"))
+            if location is None:
+                return None
+
+            parts = urllib.parse.urlparse(location)
+            if parts.scheme not in ("http", "https", "ftp", ""):
+                raise urllib.error.HTTPError(
+                    location, code, f"{message} - Redirection to url '{location}' is not allowed", headers, fp
+                )
+            if not parts.path and parts.netloc:
+                parts = parts._replace(path="/")
+            # HTTP headers decode as ISO-8859-1. Quote the original bytes.
+            location = urllib.parse.quote(
+                urllib.parse.urlunparse(parts), encoding="iso-8859-1", safe=string.punctuation
+            )
+            new_url = urllib.parse.urljoin(request.full_url, location)
+            redirected = self.redirect_request(request, fp, code, message, headers, new_url)
+            if redirected is None:
+                return None
+
+            visited = getattr(request, "redirect_dict", None)
+            if visited is None:
+                visited = request.redirect_dict = {}
+            elif visited.get(new_url, 0) >= self.max_repeats or len(visited) >= self.max_redirections:
+                raise urllib.error.HTTPError(request.full_url, code, self.inf_msg + message, headers, fp)
+            redirected.redirect_dict = visited
+            visited[new_url] = visited.get(new_url, 0) + 1
+        finally:
+            fp.close()
+
+        return self.parent.open(redirected, timeout=request.timeout)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 def download_record(

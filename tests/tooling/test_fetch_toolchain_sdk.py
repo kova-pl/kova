@@ -573,6 +573,21 @@ class ReleaseDownloadTests(unittest.TestCase):
         self.addCleanup(server.shutdown)
         return f"http://127.0.0.1:{server.server_port}"
 
+    def _send_stalled_redirect(self, handler, status, location, peer_closed):
+        connection = handler.connection
+        connection.settimeout(2)
+        connection.sendall(
+            f"HTTP/1.1 {status}\r\nLocation: {location}\r\nContent-Length: 100\r\n\r\nx".encode("ascii")
+        )
+        try:
+            if connection.recv(1):
+                return
+        except ConnectionResetError:
+            pass
+        except TimeoutError:
+            return
+        peer_closed.set()
+
     def test_bearer_header_is_scoped_to_the_initial_github_request(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(
             os.environ, {"GH_TOKEN": "test-gh-token", "GITHUB_TOKEN": "test-fallback-token"}, clear=True
@@ -787,6 +802,60 @@ class ReleaseDownloadTests(unittest.TestCase):
         ])
         self.assertTrue(all(response.closed for response in responses))
         sleep.assert_called_once_with(1)
+
+    def test_redirect_closes_stalled_body_before_opening_next_hop(self):
+        requests = []
+        peer_closed = threading.Event()
+
+        def handle_get(handler):
+            requests.append(handler.path)
+            if handler.path == "/release":
+                self._send_stalled_redirect(handler, "302 Found", "/asset", peer_closed)
+            elif peer_closed.wait(0.5):
+                handler.connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nasset")
+
+        url = f"{self._serve_http(handle_get)}/release"
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(
+            os.environ, {"no_proxy": "127.0.0.1"}, clear=True
+        ), patch.object(fetcher.time, "sleep") as sleep:
+            destination = Path(temporary) / "asset"
+            fetcher.download_record({"url": url}, destination, attempt_timeout=0.75)
+            self.assertEqual(destination.read_bytes(), b"asset")
+
+        self.assertEqual(requests, ["/release", "/asset"])
+        self.assertTrue(peer_closed.is_set())
+        sleep.assert_not_called()
+
+    def test_redirect_limits_close_responses_with_stalled_bodies(self):
+        for repeat, limit in (
+            (True, urllib.request.HTTPRedirectHandler.max_repeats),
+            (False, urllib.request.HTTPRedirectHandler.max_redirections),
+        ):
+            with self.subTest(repeat=repeat):
+                closures = []
+
+                def handle_get(handler):
+                    if len(closures) > limit:
+                        handler.connection.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                        return
+                    peer_closed = threading.Event()
+                    closures.append(peer_closed)
+                    location = handler.path if repeat else f"/{len(closures)}"
+                    self._send_stalled_redirect(handler, "308 Permanent Redirect", location, peer_closed)
+
+                url = f"{self._serve_http(handle_get)}/0"
+                with tempfile.TemporaryDirectory() as temporary, patch.dict(
+                    os.environ, {"no_proxy": "127.0.0.1"}, clear=True
+                ), patch.object(fetcher.time, "sleep") as sleep:
+                    destination = Path(temporary) / "asset"
+                    with self.assertRaisesRegex(fetcher.SdkError, "infinite loop"):
+                        fetcher.download_record({"url": url}, destination, attempt_timeout=1.5)
+                    self.assertFalse(destination.exists())
+
+                self.assertEqual(len(closures), limit + 1)
+                for peer_closed in closures:
+                    self.assertTrue(peer_closed.wait(1))
+                sleep.assert_not_called()
 
     def test_every_expired_attempt_fails_with_a_clear_timeout_message(self):
         url = "https://github.com/asset"
