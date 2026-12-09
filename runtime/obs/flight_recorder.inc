@@ -2,6 +2,7 @@
 // applications. The transport archive builds a weak copy for standalone users.
 #include "flight_recorder.h"
 #include "log_export.h"
+#include "keel/runtime/rt_wait_core.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -35,6 +36,7 @@ static pthread_mutex_t flight_lock = PTHREAD_MUTEX_INITIALIZER;
 static atomic_flag flight_fatal_busy = ATOMIC_FLAG_INIT;
 static flight_writer_t* flight_writers;
 static flight_writer_t* flight_active;
+static atomic_bool flight_events_enabled;
 static flight_writer_t* process_flight_writer;
 static keel_obs_shm_oob_handle_t process_flight;
 static pid_t process_flight_pid;
@@ -278,6 +280,7 @@ int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
     writer->next = flight_writers;
     flight_writers = writer;
     flight_active = writer;
+    atomic_store_explicit(&flight_events_enabled, true, memory_order_relaxed);
     if (out == &process_flight) process_flight_writer = writer;
     flight_release_fatal();
     pthread_mutex_unlock(&flight_lock);
@@ -342,8 +345,31 @@ void keel_obs_shm_oob_publish_event(keel_obs_shm_oob_handle_t* h, const keel_obs
     pthread_mutex_unlock(&flight_lock);
 }
 
+static inline bool flight_try_event(void) {
+    /* The relaxed read is a hint. Only flight_lock protects the writer and
+     * its lifetime. Disabled recording needs only a plain machine load. */
+    return atomic_load_explicit(&flight_events_enabled, memory_order_relaxed) &&
+           pthread_mutex_trylock(&flight_lock) == 0;
+}
+
+static inline void flight_publish_wait(uint16_t kind, keel_wait_identity_t id) {
+    if (!flight_try_event()) return;
+    if (flight_active) {
+        const keel_obs_shm_event64_t event = {
+            .mono_ns = flight_monotonic_now(), .kind = kind,
+            .arg0 = id.resource_gen, .arg1 = id.wait_token, .arg2 = id.in_flight_op_id,
+        };
+        if (flight_active->cursor >= KEEL_OBS_SHM_EVENT_SLOTS) {
+            keel_obs_shm_header_t* hdr = flight_active->handle->hdr;
+            atomic_fetch_add_explicit(&hdr->dropped_events, 1u, memory_order_relaxed);
+        }
+        flight_publish_event(flight_active, &event);
+    }
+    pthread_mutex_unlock(&flight_lock);
+}
+
 void keel_obs_record_err_site(uint32_t site_id) {
-    if (pthread_mutex_trylock(&flight_lock) != 0) return;
+    if (!flight_try_event()) return;
     if (flight_active) {
         const keel_obs_shm_event64_t event = {
             .mono_ns = flight_monotonic_now(), .kind = KEEL_FLIGHT_ERR_BREADCRUMB, .site_id = site_id,
@@ -354,7 +380,7 @@ void keel_obs_record_err_site(uint32_t site_id) {
 }
 
 void keel_obs_flight_log_anchor(const keel_obs_log_anchor_t* anchor) {
-    if (pthread_mutex_trylock(&flight_lock) != 0) return;
+    if (!flight_try_event()) return;
     if (flight_active) {
         const keel_obs_shm_event64_t event = {
             .mono_ns = anchor->mono_ns, .task_id_gen = anchor->task_id_gen, .span_id = anchor->span_id,
@@ -474,7 +500,10 @@ void keel_obs_shm_oob_close(keel_obs_shm_oob_handle_t* h) {
     if (writer) {
         *link = writer->next;
         if (process_flight_writer == writer) process_flight_writer = NULL;
-        if (flight_active == writer) flight_active = process_flight_writer;
+        if (flight_active == writer) {
+            flight_active = process_flight_writer;
+            atomic_store_explicit(&flight_events_enabled, flight_active != NULL, memory_order_relaxed);
+        }
     }
     flight_release_fatal();
     if (writer) {

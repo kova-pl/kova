@@ -1,8 +1,12 @@
 package kova_stage1
 import std.internal.rt
 import build_dag
+import driver_stdio
+import runtime_abi
 import std.collections.{Vec}
 import std.bytes.{Bytes}
+import std.text.{replace_all, split_vec, starts_with}
+import std.json.{JsonBuilder}
 extern "C" fn keel_env_get(name: String) -> String
 // No process-local index: independently opened caches share the global CAS.
 // Runtime filesystem capabilities supply confined, binary-safe atomic I/O.
@@ -29,25 +33,109 @@ pub fn build_cas_open(root: String) -> Result[BuildCas, String] {
 }
 
 pub fn build_cas_close(cache: BuildCas) { cache.fs.destroy() }
-// Match the native root precedence. An explicit root keeps tests isolated.
+pub struct BuildCasRoot { pub path: String, pub source: String, pub configured: String, }
+
+const BUILD_CAS_ROOT_VARIABLES: [3]String = ["KOVA_CACHE_DIR", "KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR"]
+
+fn build_cas_has_explicit_root() -> bool {
+    for name in BUILD_CAS_ROOT_VARIABLES {
+        if unsafe { keel_env_get(name) } != "" { return true }
+    }
+    return false
+}
+
+fn build_cas_is_unc(path: String) -> bool {
+    return starts_with(path, "//") && !starts_with(path, "///")
+}
+
+fn build_cas_normalize_path(path: String) -> String {
+    if path == "" { return "" }
+    let clean = replace_all(path, "\\", "/")
+    let drive = has_drive_root(clean)
+    let unc = build_cas_is_unc(clean)
+    let absolute = starts_with(clean, "/") || drive
+    let parts = split_vec(if drive { str_slice(clean, 3, clean.len) } else { clean }, "/")
+    defer parts.destroy()
+    let stack = Vec[String].new()
+    defer stack.destroy()
+    // A UNC root includes both the server and share components.
+    let minimum = if unc { 2 } else { 0 }
+    for part in parts {
+        if part == "." || part == "" { continue }
+        if part == ".." {
+            if stack.len() > minimum && stack.index_get(stack.len() - 1) != ".." {
+                let _removed = stack.pop()
+                continue
+            }
+            if absolute { continue }
+        }
+        stack.push(part)
+    }
+    let mut result = if drive { str_slice(clean, 0, 3) } else if unc { "//" } else if absolute { "/" } else { "" }
+    for part in stack { result = if result == "" { part } else { path_join(result, part) } }
+    return if result == "" { "." } else { result }
+}
+
+fn build_cas_root(path: String, source: String) -> BuildCasRoot {
+    let normalized = if unsafe { keel_rt_host_os() } == "windows" || starts_with(path, "\\\\") {
+        replace_all(path, "\\", "/")
+    } else { path }
+    let absolute = if str_starts_with(normalized, "/") || has_drive_root(normalized) { normalized }
+        else { path_join(host_root_path("."), normalized) }
+    // A missing or unreachable share has no local ancestor to canonicalize.
+    let resolved = if build_cas_is_unc(absolute) { build_cas_normalize_path(absolute) } else { host_weak_path(absolute) }
+    return BuildCasRoot { path: resolved, source: source, configured: absolute }
+}
+
+pub fn build_cas_resolve_root(override: String, host_os: String) -> BuildCasRoot {
+    let unset = BuildCasRoot { path: "", source: "", configured: "" }
+    let explicit = if override == "" { unset } else { build_cas_root(override, "explicit") }
+    let mut selected = unset
+    for name in BUILD_CAS_ROOT_VARIABLES {
+        let value = unsafe { keel_env_get(name) }
+        if value == "" { continue }
+        let candidate = build_cas_root(value, name)
+        if selected.path == "" { selected = candidate }
+        else if selected.path != candidate.path {
+            let winner = if explicit.path == "" { selected.source + "='" + selected.path + "'" }
+                else { "explicit cache root '" + explicit.path + "'" }
+            let _written = stage1_stderr("warning: conflicting cache roots " + selected.source + "='" +
+                selected.path + "' and " + name + "='" + candidate.path + "'. Using " + winner + "\n")
+        }
+    }
+    if explicit.path != "" { return explicit }
+    if selected.path != "" { return selected }
+    let home_name = if host_os == "windows" && unsafe { keel_env_get("HOME") } == "" { "USERPROFILE" } else { "HOME" }
+    let home = unsafe { keel_env_get(home_name) }
+    if home != "" { return build_cas_root(home + "/.cache/kova", home_name) }
+    let temporary = unsafe { keel_env_get("TMPDIR") }
+    let fallback = if temporary != "" { temporary } else if host_os == "windows" { "." } else { "/tmp" }
+    return build_cas_root(fallback + "/kova-cache", "fallback")
+}
 
 pub fn build_cas_global_root(override: String, host_os: String) -> String {
-    if !build_str_eq(override, "") { return override }
-    let configured = unsafe { keel_env_get("KEEL_GLOBAL_CACHE_DIR") }
-    if !build_str_eq(configured, "") { return configured }
-    if build_str_eq(host_os, "windows") { let local = unsafe { keel_env_get("LOCALAPPDATA") }
-        if !build_str_eq(local, "") { return local + "/keel/cache" }
-    } else {
-        // XDG_CACHE_HOME is used on Linux, but not on macOS.
-        if build_str_eq(host_os, "linux") { let xdg = unsafe { keel_env_get("XDG_CACHE_HOME") }
-            if !build_str_eq(xdg, "") { return xdg + "/keel" }
-        }
-        let home_dir = unsafe { keel_env_get("HOME") }
-        if !build_str_eq(home_dir, "") { return home_dir + "/.cache/keel" }
-    }
-    let temporary = unsafe { keel_env_get("TMPDIR") }
-    return (if build_str_eq(temporary, "") { "/tmp" } else { temporary }) + "/keel-cache"
+    return build_cas_resolve_root(override, host_os).path
 }
+fn build_cas_trace_enabled() -> bool {
+    let configured = unsafe { keel_env_get("KOVA_CACHE_TRACE") }
+    return if configured != "" { configured == "1" } else { unsafe { keel_env_get("KEEL_CACHE_TRACE") == "1" } }
+}
+
+fn build_cas_trace(layer: String, root: String, hits: i64, misses: i64, key: String, hint: String) {
+    if !build_cas_trace_enabled() { return }
+    let mut json = JsonBuilder.create()
+    defer json.close()
+    json.begin_object()
+    json.field_str("layer", layer)
+    json.field_str("cache_root", root)
+    json.field_i64("hits", hits)
+    json.field_i64("misses", misses)
+    json.field_str("key", key)
+    if hint != "" { json.field_str("hint", hint) }
+    json.end_object()
+    let _written = stage1_stderr("[cache-trace] " + json.finish() + "\n")
+}
+
 fn build_cas_path(digest: String) -> String { return "cas/" + build_str_slice(digest, 0, 2) + "/" + digest }
 fn build_cache_path(area: String, key: String) -> String { return area + "/" + build_str_slice(key, 0, 2) + "/" + key }
 

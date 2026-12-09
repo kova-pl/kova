@@ -1,54 +1,1243 @@
-//! IEEE floating-point helpers, exact decimals, and deterministic randomness.
+//! Allocation-free binary32, binary64 and integer math.
 
 package std.math
 
-import std.collections.{VecDeque}
-import std.contracts.math.{requires, ensures, loop_invariant, decreases, proves, assumes, complexity, trusted}
-import std.fmt.{fmt_i64}
-import std.internal.rt.{keel_str_slice_cstr}
+import std.contracts.math.{requires, ensures, loop_invariant, decreases, proves, complexity}
 
-extern "C" fn copysign(magnitude: f64, sign: f64) -> f64
-extern "C" fn fabs(value: f64) -> f64
-extern "C" fn fmin(a: f64, b: f64) -> f64
-extern "C" fn fmax(a: f64, b: f64) -> f64
-extern "C" fn memcpy(dst: ref FloatBits, src: ref FloatValue, bytes: i64) -> ref FloatBits
-pub extern "C" fn sqrt(value: f64) -> f64
-pub extern "C" fn floor(value: f64) -> f64
-pub extern "C" fn ceil(value: f64) -> f64
-pub extern "C" fn round(value: f64) -> f64
-pub extern "C" fn pow(base: f64, exponent: f64) -> f64
-pub extern "C" fn sin(value: f64) -> f64
-pub extern "C" fn cos(value: f64) -> f64
-pub extern "C" fn tan(value: f64) -> f64
-pub extern "C" fn exp(value: f64) -> f64
-pub extern "C" fn log(value: f64) -> f64
+// LLVM lowers the elementary operations it supports directly. Other entries
+// resolve to platform libm or the freestanding Wasm math runtime.
+// Private intrinsic names keep user declarations of C libm symbols distinct.
+@pure
+@no_alloc
+extern "C" fn keel_math_fabs(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn keel_math_sqrt(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn keel_math_floor(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn keel_math_ceil(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn keel_math_round(x: f64) -> f64
+@pure
+@no_alloc
+pub extern "C" fn sqrt(x: f64) -> f64
+@pure
+@no_alloc
+pub extern "C" fn floor(x: f64) -> f64
+@pure
+@no_alloc
+pub extern "C" fn ceil(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn keel_math_trunc(x: f64) -> f64
+@pure
+@no_alloc
+pub extern "C" fn round(x: f64) -> f64
+@pure
+@no_alloc
+pub extern "C" fn sin(x: f64) -> f64
+@pure
+@no_alloc
+pub extern "C" fn cos(x: f64) -> f64
+@pure
+@no_alloc
+pub extern "C" fn tan(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn asin(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn acos(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn atan(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn sinh(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn cosh(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn tanh(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn asinh(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn acosh(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn atanh(x: f64) -> f64
+@pure
+@no_alloc
+pub extern "C" fn exp(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn exp2(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn expm1(x: f64) -> f64
+@pure
+@no_alloc
+pub extern "C" fn log(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn log2(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn log10(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn log1p(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn cbrt(x: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn keel_math_copysign(x: f64, y: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn keel_math_fminimum(x: f64, y: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn keel_math_fmaximum(x: f64, y: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn keel_math_fmin(x: f64, y: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn keel_math_fmax(x: f64, y: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn atan2(x: f64, y: f64) -> f64
+@pure
+@no_alloc
+pub extern "C" fn pow(x: f64, y: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn hypot(x: f64, y: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn fmod(x: f64, y: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn keel_math_fma(x: f64, y: f64, z: f64) -> f64
+@pure
+@no_alloc
+extern "C" fn scalbn(value: f64, exponent: i32) -> f64
 
-pub const PI: f64 = 3.14159265358979323846
-pub const E: f64 = 2.71828182845904523536
+@pure
+@no_alloc
+extern "C" fn keel_math_fabsf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn keel_math_sqrtf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn keel_math_floorf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn keel_math_ceilf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn keel_math_truncf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn keel_math_roundf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn sinf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn cosf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn tanf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn asinf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn acosf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn atanf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn sinhf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn coshf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn tanhf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn asinhf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn acoshf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn atanhf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn expf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn exp2f(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn expm1f(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn logf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn log2f(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn log10f(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn log1pf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn cbrtf(x: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn keel_math_copysignf(x: f32, y: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn keel_math_fminimumf(x: f32, y: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn keel_math_fmaximumf(x: f32, y: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn keel_math_fminf(x: f32, y: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn keel_math_fmaxf(x: f32, y: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn atan2f(x: f32, y: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn powf(x: f32, y: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn hypotf(x: f32, y: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn fmodf(x: f32, y: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn keel_math_fmaf(x: f32, y: f32, z: f32) -> f32
+@pure
+@no_alloc
+extern "C" fn scalbnf(value: f32, exponent: i32) -> f32
 
-struct FloatValue {
-    value: f64,
+pub const PI: f64 = 3.14159265358979323846264338327950288
+pub const TAU: f64 = 6.28318530717958647692528676655900576
+pub const FRAC_PI_2: f64 = 1.57079632679489661923132169163975144
+pub const FRAC_PI_4: f64 = 0.78539816339744830961566084581987572
+pub const E: f64 = 2.71828182845904523536028747135266250
+pub const LN_2: f64 = 0.69314718055994530941723212145817657
+pub const LN_10: f64 = 2.30258509299404568401799145468436421
+pub const SQRT_2: f64 = 1.41421356237309504880168872420969808
+pub const EPSILON: f64 = 2.220446049250313e-16
+pub const INFINITY_BITS: u64 = 0x7ff0000000000000
+pub const NEG_INFINITY_BITS: u64 = 0xfff0000000000000
+pub const NAN_BITS: u64 = 0x7ff8000000000000
+
+pub const PI_F32: f32 = 3.14159265358979323846264338327950288
+pub const TAU_F32: f32 = 6.28318530717958647692528676655900576
+pub const FRAC_PI_2_F32: f32 = 1.57079632679489661923132169163975144
+pub const FRAC_PI_4_F32: f32 = 0.78539816339744830961566084581987572
+pub const E_F32: f32 = 2.71828182845904523536028747135266250
+pub const LN_2_F32: f32 = 0.69314718055994530941723212145817657
+pub const LN_10_F32: f32 = 2.30258509299404568401799145468436421
+pub const SQRT_2_F32: f32 = 1.41421356237309504880168872420969808
+pub const EPSILON_F32: f32 = 1.1920928955078125e-7
+pub const INFINITY_BITS_F32: u32 = 0x7f800000
+pub const NEG_INFINITY_BITS_F32: u32 = 0xff800000
+pub const NAN_BITS_F32: u32 = 0x7fc00000
+
+pub enum FpCategory {
+    Zero,
+    Subnormal,
+    Normal,
+    Infinite,
+    NaN,
 }
 
-struct FloatBits {
-    value: u64,
+// Import FloatMath to use the same method names for f32 and f64.
+pub trait FloatMath {
+    type Bits
+    type Decomposed
+    // Preserves the entire IEEE representation, including NaN payloads.
+    @pure
+    @no_alloc
+    fn to_bits(self) -> Self.Bits
+    @pure
+    @no_alloc
+    fn from_bits(bits: Self.Bits) -> Self
+    @pure
+    @no_alloc
+    fn infinity() -> Self
+    @pure
+    @no_alloc
+    fn neg_infinity() -> Self
+    @pure
+    @no_alloc
+    fn nan() -> Self
+    @pure
+    @no_alloc
+    fn classify(self) -> FpCategory
+    @pure
+    @no_alloc
+    fn is_sign_negative(self) -> bool
+    @pure
+    @no_alloc
+    fn is_sign_positive(self) -> bool
+    @pure
+    @no_alloc
+    fn is_nan(self) -> bool
+    @pure
+    @no_alloc
+    fn is_infinite(self) -> bool
+    @pure
+    @no_alloc
+    fn is_finite(self) -> bool
+    @pure
+    @no_alloc
+    fn is_normal(self) -> bool
+    @pure
+    @no_alloc
+    fn is_subnormal(self) -> bool
+    // Implements IEEE totalOrder, returning -1, 0 or 1.
+    @pure
+    @no_alloc
+    fn total_cmp(self, other: Self) -> i64
+    @pure
+    @no_alloc
+    fn sqrt(self) -> Self
+    @pure
+    @no_alloc
+    fn floor(self) -> Self
+    @pure
+    @no_alloc
+    fn ceil(self) -> Self
+    @pure
+    @no_alloc
+    fn trunc(self) -> Self
+    @pure
+    @no_alloc
+    fn round(self) -> Self
+    @pure
+    @no_alloc
+    fn sin(self) -> Self
+    @pure
+    @no_alloc
+    fn cos(self) -> Self
+    @pure
+    @no_alloc
+    fn tan(self) -> Self
+    @pure
+    @no_alloc
+    fn asin(self) -> Self
+    @pure
+    @no_alloc
+    fn acos(self) -> Self
+    @pure
+    @no_alloc
+    fn atan(self) -> Self
+    @pure
+    @no_alloc
+    fn sinh(self) -> Self
+    @pure
+    @no_alloc
+    fn cosh(self) -> Self
+    @pure
+    @no_alloc
+    fn tanh(self) -> Self
+    @pure
+    @no_alloc
+    fn asinh(self) -> Self
+    @pure
+    @no_alloc
+    fn acosh(self) -> Self
+    @pure
+    @no_alloc
+    fn atanh(self) -> Self
+    @pure
+    @no_alloc
+    fn exp(self) -> Self
+    @pure
+    @no_alloc
+    fn exp2(self) -> Self
+    @pure
+    @no_alloc
+    fn expm1(self) -> Self
+    @pure
+    @no_alloc
+    fn log2(self) -> Self
+    @pure
+    @no_alloc
+    fn log10(self) -> Self
+    @pure
+    @no_alloc
+    fn log1p(self) -> Self
+    @pure
+    @no_alloc
+    fn cbrt(self) -> Self
+    @pure
+    @no_alloc
+    fn copysign(self, sign: Self) -> Self
+    @pure
+    @no_alloc
+    fn atan2(self, x: Self) -> Self
+    @pure
+    @no_alloc
+    fn pow(self, exponent: Self) -> Self
+    @pure
+    @no_alloc
+    fn hypot(self, other: Self) -> Self
+    @pure
+    @no_alloc
+    fn fmod(self, other: Self) -> Self
+    @pure
+    @no_alloc
+    fn fma(self, multiplier: Self, addend: Self) -> Self
+    @pure
+    @no_alloc
+    fn abs(self) -> Self
+    @pure
+    @no_alloc
+    fn ln(self) -> Self
+    @pure
+    @no_alloc
+    fn log(self) -> Self
+    @pure
+    @no_alloc
+    fn powf(self, exponent: Self) -> Self
+    @pure
+    @no_alloc
+    fn ldexp(self, exponent: i32) -> Self
+    @pure
+    @no_alloc
+    fn scalbn(self, exponent: i32) -> Self
+    // Propagates NaN and orders negative zero before positive zero.
+    @pure
+    @no_alloc
+    fn min(self, other: Self) -> Self
+    // Returns the numeric operand when exactly one operand is NaN.
+    @pure
+    @no_alloc
+    fn min_num(self, other: Self) -> Self
+    // Propagates NaN and orders negative zero before positive zero.
+    @pure
+    @no_alloc
+    fn max(self, other: Self) -> Self
+    // Returns the numeric operand when exactly one operand is NaN.
+    @pure
+    @no_alloc
+    fn max_num(self, other: Self) -> Self
+    // Returns the fraction and base-two exponent. Zero, infinity and NaN get exponent zero.
+    @pure
+    @no_alloc
+    fn frexp(self) -> Self.Decomposed
+    @pure
+    @no_alloc
+    fn next_up(self) -> Self
+    @pure
+    @no_alloc
+    fn next_down(self) -> Self
+    // Steps one representable value toward the target, preserving the target's sign on equality.
+    @pure
+    @no_alloc
+    fn nextafter(self, other: Self) -> Self
+    @pure
+    @no_alloc
+    fn signum(self) -> Self
+    @pure
+    @no_alloc
+    fn rem_euclid(self, other: Self) -> Self
+    @pure
+    @no_alloc
+    fn div_euclid(self, other: Self) -> Self
+    // Requires ordered bounds. A NaN input propagates.
+    @pure
+    @no_alloc
+    fn clamp(self, lower: Self, upper: Self) -> Self
+    @pure
+    @no_alloc
+    fn lerp(self, other: Self, t: Self) -> Self
+    // Computes the arithmetic mean without overflowing for finite operands.
+    @pure
+    @no_alloc
+    fn midpoint(self, other: Self) -> Self
+    // Uses nonnegative relative and absolute tolerances. Infinities are close only to themselves.
+    @pure
+    @no_alloc
+    fn is_close(self, other: Self, rel_tol: Self, abs_tol: Self) -> bool
 }
 
-@trusted(reason: "8-byte IEEE-754 f64->u64 representation memcpy")
-@assumes(fact: "sizeof(FloatValue) == 8 && sizeof(FloatBits) == 8 && non_overlapping_slots")
-fn float_bits(value: f64) -> u64 {
-    // Both structs have exactly one aligned 64-bit field. Copy the
-    // representation so NaN class and payload can participate in ordering.
-    let source = new FloatValue { value: value }
-    let target = new FloatBits { value: 0 }
-    let bits = unsafe { memcpy(target, source, 8) }
-    return bits.value
+impl FloatMath for f64 {
+    type Bits = u64
+    type Decomposed = (f64, i32)
+
+    @pure
+    @no_alloc
+    pub fn to_bits(self) -> u64 { return builtin.bitcast[u64](self) }
+
+    @pure
+    @no_alloc
+    pub fn from_bits(bits: u64) -> f64 { return builtin.bitcast[f64](bits) }
+
+    @pure
+    @no_alloc
+    pub fn infinity() -> f64 { return f64.from_bits(INFINITY_BITS) }
+
+    @pure
+    @no_alloc
+    pub fn neg_infinity() -> f64 { return f64.from_bits(NEG_INFINITY_BITS) }
+
+    @pure
+    @no_alloc
+    pub fn nan() -> f64 { return f64.from_bits(NAN_BITS) }
+
+    @pure
+    @no_alloc
+    pub fn classify(self) -> FpCategory {
+        let magnitude = self.to_bits() & 0x7fffffffffffffff
+        if magnitude < 0x0010000000000000 {
+            return if magnitude == 0 { FpCategory.Zero } else { FpCategory.Subnormal }
+        }
+        if magnitude < INFINITY_BITS { return FpCategory.Normal }
+        return if magnitude == INFINITY_BITS { FpCategory.Infinite } else { FpCategory.NaN }
+    }
+
+    @pure
+    @no_alloc
+    pub fn is_sign_negative(self) -> bool { return (self.to_bits() & 0x8000000000000000) != 0 }
+
+    @pure
+    @no_alloc
+    pub fn is_sign_positive(self) -> bool { return !self.is_sign_negative() }
+
+    @pure
+    @no_alloc
+    pub fn is_nan(self) -> bool { return (self.to_bits() & 0x7fffffffffffffff) > INFINITY_BITS }
+
+    @pure
+    @no_alloc
+    pub fn is_infinite(self) -> bool { return (self.to_bits() & 0x7fffffffffffffff) == INFINITY_BITS }
+
+    @pure
+    @no_alloc
+    pub fn is_finite(self) -> bool { return (self.to_bits() & 0x7fffffffffffffff) < INFINITY_BITS }
+
+    @pure
+    @no_alloc
+    pub fn is_normal(self) -> bool {
+        let magnitude = self.to_bits() & 0x7fffffffffffffff
+        return magnitude >= 0x0010000000000000 && magnitude < INFINITY_BITS
+    }
+
+    @pure
+    @no_alloc
+    pub fn is_subnormal(self) -> bool {
+        let magnitude = self.to_bits() & 0x7fffffffffffffff
+        return magnitude != 0 && magnitude < 0x0010000000000000
+    }
+
+    @pure
+    @no_alloc
+    pub fn total_cmp(self, other: f64) -> i64 {
+        let a = self.to_bits()
+        let b = other.to_bits()
+        if a == b { return 0 }
+        if self.is_sign_negative() != other.is_sign_negative() {
+            return if self.is_sign_negative() { -1 } else { 1 }
+        }
+        return if (a < b) != self.is_sign_negative() { -1 } else { 1 }
+    }
+
+    @pure
+    @no_alloc
+    pub fn sqrt(self) -> f64 { return unsafe { keel_math_sqrt(self) } }
+
+    @pure
+    @no_alloc
+    pub fn floor(self) -> f64 { return unsafe { keel_math_floor(self) } }
+
+    @pure
+    @no_alloc
+    pub fn ceil(self) -> f64 { return unsafe { keel_math_ceil(self) } }
+
+    @pure
+    @no_alloc
+    pub fn trunc(self) -> f64 { return unsafe { keel_math_trunc(self) } }
+
+    @pure
+    @no_alloc
+    pub fn round(self) -> f64 { return unsafe { keel_math_round(self) } }
+
+    @pure
+    @no_alloc
+    pub fn sin(self) -> f64 { return unsafe { sin(self) } }
+
+    @pure
+    @no_alloc
+    pub fn cos(self) -> f64 { return unsafe { cos(self) } }
+
+    @pure
+    @no_alloc
+    pub fn tan(self) -> f64 { return unsafe { tan(self) } }
+
+    @pure
+    @no_alloc
+    pub fn asin(self) -> f64 { return unsafe { asin(self) } }
+
+    @pure
+    @no_alloc
+    pub fn acos(self) -> f64 { return unsafe { acos(self) } }
+
+    @pure
+    @no_alloc
+    pub fn atan(self) -> f64 { return unsafe { atan(self) } }
+
+    @pure
+    @no_alloc
+    pub fn sinh(self) -> f64 { return unsafe { sinh(self) } }
+
+    @pure
+    @no_alloc
+    pub fn cosh(self) -> f64 { return unsafe { cosh(self) } }
+
+    @pure
+    @no_alloc
+    pub fn tanh(self) -> f64 { return unsafe { tanh(self) } }
+
+    @pure
+    @no_alloc
+    pub fn asinh(self) -> f64 { return unsafe { asinh(self) } }
+
+    @pure
+    @no_alloc
+    pub fn acosh(self) -> f64 { return unsafe { acosh(self) } }
+
+    @pure
+    @no_alloc
+    pub fn atanh(self) -> f64 { return unsafe { atanh(self) } }
+
+    @pure
+    @no_alloc
+    pub fn exp(self) -> f64 { return unsafe { exp(self) } }
+
+    @pure
+    @no_alloc
+    pub fn exp2(self) -> f64 { return unsafe { exp2(self) } }
+
+    @pure
+    @no_alloc
+    pub fn expm1(self) -> f64 { return unsafe { expm1(self) } }
+
+    @pure
+    @no_alloc
+    pub fn log2(self) -> f64 { return unsafe { log2(self) } }
+
+    @pure
+    @no_alloc
+    pub fn log10(self) -> f64 { return unsafe { log10(self) } }
+
+    @pure
+    @no_alloc
+    pub fn log1p(self) -> f64 { return unsafe { log1p(self) } }
+
+    @pure
+    @no_alloc
+    pub fn cbrt(self) -> f64 { return unsafe { cbrt(self) } }
+
+    @pure
+    @no_alloc
+    pub fn copysign(self, sign: f64) -> f64 { return unsafe { keel_math_copysign(self, sign) } }
+
+    @pure
+    @no_alloc
+    pub fn atan2(self, x: f64) -> f64 { return unsafe { atan2(self, x) } }
+
+    @pure
+    @no_alloc
+    pub fn pow(self, exponent: f64) -> f64 { return unsafe { pow(self, exponent) } }
+
+    @pure
+    @no_alloc
+    pub fn hypot(self, other: f64) -> f64 { return unsafe { hypot(self, other) } }
+
+    @pure
+    @no_alloc
+    pub fn fmod(self, other: f64) -> f64 { return unsafe { fmod(self, other) } }
+
+    @pure
+    @no_alloc
+    pub fn fma(self, multiplier: f64, addend: f64) -> f64 { return unsafe { keel_math_fma(self, multiplier, addend) } }
+
+    @pure
+    @no_alloc
+    pub fn abs(self) -> f64 { return unsafe { keel_math_fabs(self) } }
+
+    @pure
+    @no_alloc
+    pub fn ln(self) -> f64 { return unsafe { log(self) } }
+
+    @pure
+    @no_alloc
+    pub fn log(self) -> f64 { return unsafe { log(self) } }
+
+    @pure
+    @no_alloc
+    pub fn powf(self, exponent: f64) -> f64 { return unsafe { pow(self, exponent) } }
+
+    @pure
+    @no_alloc
+    pub fn ldexp(self, exponent: i32) -> f64 { return unsafe { scalbn(self, exponent) } }
+
+    @pure
+    @no_alloc
+    pub fn scalbn(self, exponent: i32) -> f64 { return unsafe { scalbn(self, exponent) } }
+
+    @pure
+    @no_alloc
+    pub fn min(self, other: f64) -> f64 { return unsafe { keel_math_fminimum(self, other) } }
+
+    @pure
+    @no_alloc
+    pub fn min_num(self, other: f64) -> f64 {
+        if self.is_nan() { return other }
+        if other.is_nan() { return self }
+        if self == 0.0 && other == 0.0 { return self.min(other) }
+        return unsafe { keel_math_fmin(self, other) }
+    }
+
+    @pure
+    @no_alloc
+    pub fn max(self, other: f64) -> f64 { return unsafe { keel_math_fmaximum(self, other) } }
+
+    @pure
+    @no_alloc
+    pub fn max_num(self, other: f64) -> f64 {
+        if self.is_nan() { return other }
+        if other.is_nan() { return self }
+        if self == 0.0 && other == 0.0 { return self.max(other) }
+        return unsafe { keel_math_fmax(self, other) }
+    }
+
+    @pure
+    @no_alloc
+    pub fn frexp(self) -> (f64, i32) {
+        let magnitude = self.to_bits() & 0x7fffffffffffffff
+        if magnitude == 0 || magnitude >= INFINITY_BITS { return (self, 0) }
+        let subnormal = magnitude < 0x0010000000000000
+        let normalized = if subnormal { self * 4503599627370496.0 } else { self }
+        let bits = normalized.to_bits()
+        let exponent = builtin.lossy_to[i32]((bits & 0x7fffffffffffffff) >> 52) - 1022
+        let fraction = f64.from_bits((bits & 0x800fffffffffffff) | 0x3fe0000000000000)
+        return (fraction, if subnormal { exponent - 52 } else { exponent })
+    }
+
+    @pure
+    @no_alloc
+    pub fn next_up(self) -> f64 {
+        let bits = self.to_bits()
+        if self.is_nan() || bits == INFINITY_BITS { return self }
+        if self == 0.0 { return f64.from_bits(1) }
+        return f64.from_bits(if self.is_sign_negative() { bits - 1 } else { bits + 1 })
+    }
+
+    @pure
+    @no_alloc
+    pub fn next_down(self) -> f64 {
+        let bits = self.to_bits()
+        if self.is_nan() || bits == NEG_INFINITY_BITS { return self }
+        if self == 0.0 { return f64.from_bits(0x8000000000000000 | 1) }
+        return f64.from_bits(if self.is_sign_negative() { bits + 1 } else { bits - 1 })
+    }
+
+    @pure
+    @no_alloc
+    pub fn nextafter(self, other: f64) -> f64 {
+        if self.is_nan() { return self }
+        if other.is_nan() || self == other { return other }
+        return if self < other { self.next_up() } else { self.next_down() }
+    }
+
+    @pure
+    @no_alloc
+    pub fn signum(self) -> f64 { return if self.is_nan() { self } else if self.is_sign_negative() { -1.0 } else { 1.0 } }
+
+    @pure
+    @no_alloc
+    pub fn rem_euclid(self, other: f64) -> f64 {
+        let remainder = self.fmod(other)
+        if remainder == 0.0 { return 0.0 }
+        return if remainder < 0.0 { remainder + other.abs() } else { remainder }
+    }
+
+    @pure
+    @no_alloc
+    pub fn div_euclid(self, other: f64) -> f64 {
+        let quotient = (self / other).trunc()
+        if self.fmod(other) < 0.0 {
+            return if other > 0.0 { quotient - 1.0 } else { quotient + 1.0 }
+        }
+        return quotient
+    }
+
+    @pure
+    @no_alloc
+    pub fn clamp(self, lower: f64, upper: f64) -> f64 {
+        assert_eq(if lower <= upper { 1 } else { 0 }, 1)
+        return self.max(lower).min(upper)
+    }
+
+    @pure
+    @no_alloc
+    pub fn lerp(self, other: f64, t: f64) -> f64 {
+        if t == 0.0 { return self }
+        if t == 1.0 { return other }
+        if self == other && t.is_finite() { return self }
+        if self.is_sign_negative() != other.is_sign_negative() {
+            return (1.0 - t) * self + t * other
+        }
+        let value = self + t * (other - self)
+        return if (t > 1.0) == (other > self) { value.max(other) } else { value.min(other) }
+    }
+
+    @pure
+    @no_alloc
+    pub fn midpoint(self, other: f64) -> f64 {
+        let a = self.abs()
+        let b = other.abs()
+        if a <= 8.988465674311579e307 && b <= 8.988465674311579e307 { return (self + other) * 0.5 }
+        if a < 4.450147717014403e-308 { return self + other * 0.5 }
+        if b < 4.450147717014403e-308 { return self * 0.5 + other }
+        return self * 0.5 + other * 0.5
+    }
+
+    @pure
+    @no_alloc
+    pub fn is_close(self, other: f64, rel_tol: f64, abs_tol: f64) -> bool {
+        if !(rel_tol >= 0.0 && abs_tol >= 0.0) { return false }
+        if self == other { return true }
+        if !self.is_finite() || !other.is_finite() { return false }
+        let delta = (self - other).abs()
+        if delta <= abs_tol { return true }
+        let scale = self.abs().max(other.abs())
+        return if delta.is_infinite() { (self / scale - other / scale).abs() <= rel_tol }
+            else { delta <= rel_tol * scale }
+    }
 }
 
-pub fn abs_f64(value: f64) -> f64 {
-    return unsafe { fabs(value) }
+impl FloatMath for f32 {
+    type Bits = u32
+    type Decomposed = (f32, i32)
+
+    @pure
+    @no_alloc
+    pub fn to_bits(self) -> u32 { return builtin.bitcast[u32](self) }
+
+    @pure
+    @no_alloc
+    pub fn from_bits(bits: u32) -> f32 { return builtin.bitcast[f32](bits) }
+
+    @pure
+    @no_alloc
+    pub fn infinity() -> f32 { return f32.from_bits(INFINITY_BITS_F32) }
+
+    @pure
+    @no_alloc
+    pub fn neg_infinity() -> f32 { return f32.from_bits(NEG_INFINITY_BITS_F32) }
+
+    @pure
+    @no_alloc
+    pub fn nan() -> f32 { return f32.from_bits(NAN_BITS_F32) }
+
+    @pure
+    @no_alloc
+    pub fn classify(self) -> FpCategory {
+        let magnitude = self.to_bits() & 0x7fffffff
+        if magnitude < 0x00800000 {
+            return if magnitude == 0 { FpCategory.Zero } else { FpCategory.Subnormal }
+        }
+        if magnitude < INFINITY_BITS_F32 { return FpCategory.Normal }
+        return if magnitude == INFINITY_BITS_F32 { FpCategory.Infinite } else { FpCategory.NaN }
+    }
+
+    @pure
+    @no_alloc
+    pub fn is_sign_negative(self) -> bool { return (self.to_bits() & 0x80000000) != 0 }
+
+    @pure
+    @no_alloc
+    pub fn is_sign_positive(self) -> bool { return !self.is_sign_negative() }
+
+    @pure
+    @no_alloc
+    pub fn is_nan(self) -> bool { return (self.to_bits() & 0x7fffffff) > INFINITY_BITS_F32 }
+
+    @pure
+    @no_alloc
+    pub fn is_infinite(self) -> bool { return (self.to_bits() & 0x7fffffff) == INFINITY_BITS_F32 }
+
+    @pure
+    @no_alloc
+    pub fn is_finite(self) -> bool { return (self.to_bits() & 0x7fffffff) < INFINITY_BITS_F32 }
+
+    @pure
+    @no_alloc
+    pub fn is_normal(self) -> bool {
+        let magnitude = self.to_bits() & 0x7fffffff
+        return magnitude >= 0x00800000 && magnitude < INFINITY_BITS_F32
+    }
+
+    @pure
+    @no_alloc
+    pub fn is_subnormal(self) -> bool {
+        let magnitude = self.to_bits() & 0x7fffffff
+        return magnitude != 0 && magnitude < 0x00800000
+    }
+
+    @pure
+    @no_alloc
+    pub fn total_cmp(self, other: f32) -> i64 {
+        let a = self.to_bits()
+        let b = other.to_bits()
+        if a == b { return 0 }
+        if self.is_sign_negative() != other.is_sign_negative() {
+            return if self.is_sign_negative() { -1 } else { 1 }
+        }
+        return if (a < b) != self.is_sign_negative() { -1 } else { 1 }
+    }
+
+    @pure
+    @no_alloc
+    pub fn sqrt(self) -> f32 { return unsafe { keel_math_sqrtf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn floor(self) -> f32 { return unsafe { keel_math_floorf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn ceil(self) -> f32 { return unsafe { keel_math_ceilf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn trunc(self) -> f32 { return unsafe { keel_math_truncf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn round(self) -> f32 { return unsafe { keel_math_roundf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn sin(self) -> f32 { return unsafe { sinf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn cos(self) -> f32 { return unsafe { cosf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn tan(self) -> f32 { return unsafe { tanf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn asin(self) -> f32 { return unsafe { asinf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn acos(self) -> f32 { return unsafe { acosf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn atan(self) -> f32 { return unsafe { atanf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn sinh(self) -> f32 { return unsafe { sinhf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn cosh(self) -> f32 { return unsafe { coshf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn tanh(self) -> f32 { return unsafe { tanhf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn asinh(self) -> f32 { return unsafe { asinhf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn acosh(self) -> f32 { return unsafe { acoshf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn atanh(self) -> f32 { return unsafe { atanhf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn exp(self) -> f32 { return unsafe { expf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn exp2(self) -> f32 { return unsafe { exp2f(self) } }
+
+    @pure
+    @no_alloc
+    pub fn expm1(self) -> f32 { return unsafe { expm1f(self) } }
+
+    @pure
+    @no_alloc
+    pub fn log2(self) -> f32 { return unsafe { log2f(self) } }
+
+    @pure
+    @no_alloc
+    pub fn log10(self) -> f32 { return unsafe { log10f(self) } }
+
+    @pure
+    @no_alloc
+    pub fn log1p(self) -> f32 { return unsafe { log1pf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn cbrt(self) -> f32 { return unsafe { cbrtf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn copysign(self, sign: f32) -> f32 { return unsafe { keel_math_copysignf(self, sign) } }
+
+    @pure
+    @no_alloc
+    pub fn atan2(self, x: f32) -> f32 { return unsafe { atan2f(self, x) } }
+
+    @pure
+    @no_alloc
+    pub fn pow(self, exponent: f32) -> f32 { return unsafe { powf(self, exponent) } }
+
+    @pure
+    @no_alloc
+    pub fn hypot(self, other: f32) -> f32 { return unsafe { hypotf(self, other) } }
+
+    @pure
+    @no_alloc
+    pub fn fmod(self, other: f32) -> f32 { return unsafe { fmodf(self, other) } }
+
+    @pure
+    @no_alloc
+    pub fn fma(self, multiplier: f32, addend: f32) -> f32 { return unsafe { keel_math_fmaf(self, multiplier, addend) } }
+
+    @pure
+    @no_alloc
+    pub fn abs(self) -> f32 { return unsafe { keel_math_fabsf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn ln(self) -> f32 { return unsafe { logf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn log(self) -> f32 { return unsafe { logf(self) } }
+
+    @pure
+    @no_alloc
+    pub fn powf(self, exponent: f32) -> f32 { return unsafe { powf(self, exponent) } }
+
+    @pure
+    @no_alloc
+    pub fn ldexp(self, exponent: i32) -> f32 { return unsafe { scalbnf(self, exponent) } }
+
+    @pure
+    @no_alloc
+    pub fn scalbn(self, exponent: i32) -> f32 { return unsafe { scalbnf(self, exponent) } }
+
+    @pure
+    @no_alloc
+    pub fn min(self, other: f32) -> f32 { return unsafe { keel_math_fminimumf(self, other) } }
+
+    @pure
+    @no_alloc
+    pub fn min_num(self, other: f32) -> f32 {
+        if self.is_nan() { return other }
+        if other.is_nan() { return self }
+        if self == 0.0 && other == 0.0 { return self.min(other) }
+        return unsafe { keel_math_fminf(self, other) }
+    }
+
+    @pure
+    @no_alloc
+    pub fn max(self, other: f32) -> f32 { return unsafe { keel_math_fmaximumf(self, other) } }
+
+    @pure
+    @no_alloc
+    pub fn max_num(self, other: f32) -> f32 {
+        if self.is_nan() { return other }
+        if other.is_nan() { return self }
+        if self == 0.0 && other == 0.0 { return self.max(other) }
+        return unsafe { keel_math_fmaxf(self, other) }
+    }
+
+    @pure
+    @no_alloc
+    pub fn frexp(self) -> (f32, i32) {
+        let magnitude = self.to_bits() & 0x7fffffff
+        if magnitude == 0 || magnitude >= INFINITY_BITS_F32 { return (self, 0) }
+        let subnormal = magnitude < 0x00800000
+        let normalized = if subnormal { self * 8388608.0 } else { self }
+        let bits = normalized.to_bits()
+        let exponent = builtin.lossy_to[i32]((bits & 0x7fffffff) >> 23) - 126
+        let fraction = f32.from_bits((bits & 0x807fffff) | 0x3f000000)
+        return (fraction, if subnormal { exponent - 23 } else { exponent })
+    }
+
+    @pure
+    @no_alloc
+    pub fn next_up(self) -> f32 {
+        let bits = self.to_bits()
+        if self.is_nan() || bits == INFINITY_BITS_F32 { return self }
+        if self == 0.0 { return f32.from_bits(1) }
+        return f32.from_bits(if self.is_sign_negative() { bits - 1 } else { bits + 1 })
+    }
+
+    @pure
+    @no_alloc
+    pub fn next_down(self) -> f32 {
+        let bits = self.to_bits()
+        if self.is_nan() || bits == NEG_INFINITY_BITS_F32 { return self }
+        if self == 0.0 { return f32.from_bits(0x80000000 | 1) }
+        return f32.from_bits(if self.is_sign_negative() { bits + 1 } else { bits - 1 })
+    }
+
+    @pure
+    @no_alloc
+    pub fn nextafter(self, other: f32) -> f32 {
+        if self.is_nan() { return self }
+        if other.is_nan() || self == other { return other }
+        return if self < other { self.next_up() } else { self.next_down() }
+    }
+
+    @pure
+    @no_alloc
+    pub fn signum(self) -> f32 { return if self.is_nan() { self } else if self.is_sign_negative() { -1.0 } else { 1.0 } }
+
+    @pure
+    @no_alloc
+    pub fn rem_euclid(self, other: f32) -> f32 {
+        let remainder = self.fmod(other)
+        if remainder == 0.0 { return 0.0 }
+        return if remainder < 0.0 { remainder + other.abs() } else { remainder }
+    }
+
+    @pure
+    @no_alloc
+    pub fn div_euclid(self, other: f32) -> f32 {
+        let quotient = (self / other).trunc()
+        if self.fmod(other) < 0.0 {
+            return if other > 0.0 { quotient - 1.0 } else { quotient + 1.0 }
+        }
+        return quotient
+    }
+
+    @pure
+    @no_alloc
+    pub fn clamp(self, lower: f32, upper: f32) -> f32 {
+        assert_eq(if lower <= upper { 1 } else { 0 }, 1)
+        return self.max(lower).min(upper)
+    }
+
+    @pure
+    @no_alloc
+    pub fn lerp(self, other: f32, t: f32) -> f32 {
+        if t == 0.0 { return self }
+        if t == 1.0 { return other }
+        if self == other && t.is_finite() { return self }
+        if self.is_sign_negative() != other.is_sign_negative() {
+            return (1.0 - t) * self + t * other
+        }
+        let value = self + t * (other - self)
+        return if (t > 1.0) == (other > self) { value.max(other) } else { value.min(other) }
+    }
+
+    @pure
+    @no_alloc
+    pub fn midpoint(self, other: f32) -> f32 {
+        let a = self.abs()
+        let b = other.abs()
+        if a <= 1.7014117331926443e38 && b <= 1.7014117331926443e38 { return (self + other) * 0.5 }
+        if a < 2.350988701644575e-38 { return self + other * 0.5 }
+        if b < 2.350988701644575e-38 { return self * 0.5 + other }
+        return self * 0.5 + other * 0.5
+    }
+
+    @pure
+    @no_alloc
+    pub fn is_close(self, other: f32, rel_tol: f32, abs_tol: f32) -> bool {
+        if !(rel_tol >= 0.0 && abs_tol >= 0.0) { return false }
+        if self == other { return true }
+        if !self.is_finite() || !other.is_finite() { return false }
+        let delta = (self - other).abs()
+        if delta <= abs_tol { return true }
+        let scale = self.abs().max(other.abs())
+        return if delta.is_infinite() { (self / scale - other / scale).abs() <= rel_tol }
+            else { delta <= rel_tol * scale }
+    }
 }
 
+// Compatibility with existing math and verification callers.
+@pure
+@no_alloc
+pub fn abs_f64(value: f64) -> f64 { return value.abs() }
+
+@pure
+@no_alloc
+pub fn min_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() { return a }
+    if b.is_nan() { return b }
+    return a.min(b)
+}
+
+@pure
+@no_alloc
+pub fn max_f64(a: f64, b: f64) -> f64 {
+    if a.is_nan() { return a }
+    if b.is_nan() { return b }
+    return a.max(b)
+}
+
+@pure
+@no_alloc
+pub fn is_nan(value: f64) -> bool { return value.is_nan() }
+
+@pure
+@no_alloc
+pub fn is_inf(value: f64) -> bool { return value.is_infinite() }
+
+@pure
+@no_alloc
+pub fn total_cmp_f64(a: f64, b: f64) -> i64 { return a.total_cmp(b) }
+
+@pure
+@no_alloc
 @ensures(expr: "result >= 0")
 @ensures(expr: "(value == -9223372036854775807 - 1 ==> result == 9223372036854775807) && (value > -9223372036854775807 - 1 && value < 0 ==> result == -value) && (value >= 0 ==> result == value)")
 @proves(fact: "std.math.abs_i64: saturates_int64_min_without_signed_overflow")
@@ -59,6 +1248,8 @@ pub fn abs_i64(value: i64) -> i64 {
     return if value < 0 { -value } else { value }
 }
 
+@pure
+@no_alloc
 @ensures(expr: "result <= a && result <= b && (result == a || result == b)")
 @proves(fact: "std.math.min_i64: exact_greatest_lower_bound")
 @complexity(steps: "O(1)", max_allocs: 0)
@@ -66,6 +1257,8 @@ pub fn min_i64(a: i64, b: i64) -> i64 {
     return if a < b { a } else { b }
 }
 
+@pure
+@no_alloc
 @ensures(expr: "result >= a && result >= b && (result == a || result == b)")
 @proves(fact: "std.math.max_i64: exact_least_upper_bound")
 @complexity(steps: "O(1)", max_allocs: 0)
@@ -73,75 +1266,8 @@ pub fn max_i64(a: i64, b: i64) -> i64 {
     return if a > b { a } else { b }
 }
 
-pub fn is_nan(value: f64) -> bool {
-    return value != value
-}
-
-pub fn is_inf(value: f64) -> bool {
-    return !is_nan(value) && is_nan(value - value)
-}
-
-fn is_negative_f64(value: f64) -> bool {
-    return unsafe { copysign(1.0, value) } < 0.0
-}
-
-// Implements IEEE 754 totalOrder, including signed zeros and the sign, quiet
-// bit, and payload of NaNs. Return values are -1, 0, and 1.
-pub fn total_cmp_f64(a: f64, b: f64) -> i64 {
-    if a < b {
-        return -1
-    }
-    if a > b {
-        return 1
-    }
-    let a_negative = is_negative_f64(a)
-    let b_negative = is_negative_f64(b)
-    if a_negative != b_negative {
-        return if a_negative { -1 } else { 1 }
-    }
-    let a_nan = is_nan(a)
-    let b_nan = is_nan(b)
-    if a_nan && b_nan {
-        let a_bits = float_bits(a)
-        let b_bits = float_bits(b)
-        if a_bits == b_bits {
-            return 0
-        }
-        return if (a_bits < b_bits) != a_negative { -1 } else { 1 }
-    }
-    if a_nan != b_nan {
-        return if a_nan == a_negative { -1 } else { 1 }
-    }
-    return 0
-}
-
-pub fn min_f64(a: f64, b: f64) -> f64 {
-    if is_nan(a) {
-        return a
-    }
-    if is_nan(b) {
-        return b
-    }
-    // Preserve -0.0 when either zero is negative, including on native libm.
-    if a == 0.0 && b == 0.0 {
-        return if is_negative_f64(a) { a } else { b }
-    }
-    return unsafe { fmin(a, b) }
-}
-
-pub fn max_f64(a: f64, b: f64) -> f64 {
-    if is_nan(a) {
-        return a
-    }
-    if is_nan(b) {
-        return b
-    }
-    if a == 0.0 && b == 0.0 {
-        return if is_negative_f64(a) { b } else { a }
-    }
-    return unsafe { fmax(a, b) }
-}
-
+@pure
+@no_alloc
 @requires(expr: "lower <= upper")
 @ensures(expr: "result >= lower && result <= upper")
 @ensures(expr: "(value < lower ==> result == lower) && (value > upper ==> result == upper) && (value >= lower && value <= upper ==> result == value)")
@@ -183,276 +1309,265 @@ pub fn gcd_i64(a: i64, b: i64) -> u64 {
     return x
 }
 
-pub enum MathErr {
-    InvalidDecimal,
-    InvalidScale,
-    Overflow,
+// Integer abs saturates at i64.MAX. Use checked_abs to detect the single
+// unrepresentable result or unsigned_abs to obtain the exact magnitude.
+@pure
+@no_alloc
+pub fn abs(value: i64) -> i64 { return saturating_abs(value) }
+
+@pure
+@no_alloc
+pub fn saturating_abs(value: i64) -> i64 { return abs_i64(value) }
+
+@pure
+@no_alloc
+pub fn checked_abs(value: i64) -> Option[i64] {
+    if value == -9223372036854775807 - 1 { return None }
+    return Some(abs_i64(value))
 }
 
-// Represents scaled / 10^scale. Keep trailing zeroes, including after
-// arithmetic. Scales are nonnegative.
-pub struct Decimal {
-    pub scaled: i64,
-    pub scale: i64,
+@pure
+@no_alloc
+pub fn unsigned_abs(value: i64) -> u64 { return unsigned_magnitude(value) }
+
+@pure
+@no_alloc
+pub fn min(a: i64, b: i64) -> i64 { return min_i64(a, b) }
+
+@pure
+@no_alloc
+pub fn max(a: i64, b: i64) -> i64 { return max_i64(a, b) }
+
+@pure
+@no_alloc
+pub fn clamp(value: i64, lower: i64, upper: i64) -> i64 {
+    return clamp_i64(value, lower, upper)
 }
 
-fn decimal_byte(s: String, i: i64) -> i64 {
-    return unsafe { keel_str_byte_at(s, i) }
+@pure
+@no_alloc
+pub fn gcd(a: i64, b: i64) -> u64 { return gcd_i64(a, b) }
+
+// An exact nonnegative least common multiple, or None if it exceeds u64.MAX.
+@pure
+@no_alloc
+pub fn lcm(a: i64, b: i64) -> Option[u64] {
+    if a == 0 || b == 0 { return Some(0) }
+    let x = unsigned_abs(a) / gcd(a, b)
+    let y = unsigned_abs(b)
+    let limit: u64 = 0xffffffffffffffff
+    if x > limit / y { return None }
+    return Some(x * y)
 }
 
-fn decimal_narrow(value: i128, scale: i64) -> Result[Decimal, MathErr] {
-    if value < (-builtin.to[i128](9223372036854775807) - 1) || value > builtin.to[i128](9223372036854775807) {
-        return Err(MathErr.Overflow)
-    }
-    return Ok(Decimal { scaled: builtin.truncate[i64](value), scale: scale })
+// Base-two logarithm rounded down. Zero has no integer logarithm.
+@pure
+@no_alloc
+pub fn ilog2(value: u64) -> Option[u32] {
+    if value == 0 { return None }
+    return Some(63 - value.leading_zeros())
 }
 
-fn decimal_rescale(value: i64, places: i64) -> Result[i128, MathErr] {
-    if value == 0 {
-        return Ok(0)
+// Integer square root rounded down. Newton iteration starts above the root
+// so the quotient and estimate both fit easily in u64.
+@pure
+@no_alloc
+pub fn isqrt(value: u64) -> u64 {
+    if value < 2 { return value }
+    let width = 64 - value.leading_zeros()
+    let mut estimate: u64 = 1 << builtin.to[u64]((width + 1) / 2)
+    let mut next = (estimate + value / estimate) / 2
+    while next < estimate {
+        estimate = next
+        next = (estimate + value / estimate) / 2
     }
-    // A nonzero coefficient shifted by 20 places already exceeds the
-    // result range, even after cancellation by any i64 coefficient.
-    if places > 19 {
-        return Err(MathErr.Overflow)
-    }
-    let mut scaled = builtin.to[i128](value)
-    let mut i = 0
-    while i < places {
-        // An i64 coefficient times 10^19 still fits in i128.
-        scaled = scaled.wrapping_mul(10)
-        i += 1
-    }
-    return Ok(scaled)
+    return estimate
 }
 
-impl Decimal {
-    // Fixed-point digits with an optional sign and an optional fraction.
-    // A decimal point requires digits on both sides.
-    pub fn parse(s: String) -> Result[Decimal, MathErr] {
-        let len = unsafe { keel_str_byte_len(s) }
-        let first = decimal_byte(s, 0)
-        let negative = first == 45
-        let mut i = if negative || first == 43 { 1 } else { 0 }
-        let start = i
-        let mut fraction_start = -1
-        let mut value: i128 = 0
-        let limit = if negative { builtin.to[i128](9223372036854775807) + 1 } else { builtin.to[i128](9223372036854775807) }
-        while i < len {
-            let ch = decimal_byte(s, i)
-            if ch == 46 && fraction_start == -1 && i > start {
-                fraction_start = i + 1
-            } else {
-                if ch < 48 || ch > 57 {
-                    return Err(MathErr.InvalidDecimal)
-                }
-                // The previous digit left value bounded by the i64 magnitude.
-                value = value.wrapping_mul(10) + builtin.to[i128](ch - 48)
-                if value > limit {
-                    return Err(MathErr.Overflow)
-                }
-            }
-            i += 1
-        }
-        if len == start || fraction_start == len {
-            return Err(MathErr.InvalidDecimal)
-        }
-        let scale = if fraction_start >= 0 { len - fraction_start } else { 0 }
-        return decimal_narrow(if negative { -value } else { value }, scale)
-    }
-
-    fn combine(self, other: Decimal, subtract: bool) -> Result[Decimal, MathErr] {
-        if self.scale < 0 || other.scale < 0 {
-            return Err(MathErr.InvalidScale)
-        }
-        let scale = if self.scale > other.scale { self.scale } else { other.scale }
-        let lhs = try decimal_rescale(self.scaled, scale - self.scale)
-        let rhs = try decimal_rescale(other.scaled, scale - other.scale)
-        return decimal_narrow(if subtract { lhs - rhs } else { lhs + rhs }, scale)
-    }
-
-    pub fn add(self, other: Decimal) -> Result[Decimal, MathErr] {
-        return self.combine(other, false)
-    }
-
-    pub fn sub(self, other: Decimal) -> Result[Decimal, MathErr] {
-        return self.combine(other, true)
-    }
-
-    pub fn mul(self, other: Decimal) -> Result[Decimal, MathErr] {
-        if self.scale < 0 || other.scale < 0 {
-            return Err(MathErr.InvalidScale)
-        }
-        if other.scale > 9223372036854775807 - self.scale {
-            return Err(MathErr.Overflow)
-        }
-        // The product of two i64 coefficients fits in i128.
-        let product = builtin.to[i128](self.scaled).wrapping_mul(builtin.to[i128](other.scaled))
-        return decimal_narrow(product, self.scale + other.scale)
-    }
-
-    pub fn format(self) -> String {
-        assert_eq(if self.scale >= 0 { 1 } else { 0 }, 1)
-        if self.scale == 0 {
-            return fmt_i64(self.scaled)
-        }
-        let text = fmt_i64(self.scaled)
-        let sign_width = if self.scaled < 0 { 1 } else { 0 }
-        let sign = if self.scaled < 0 { "-" } else { "" }
-        let len = unsafe { keel_str_byte_len(text) }
-        let split = len - self.scale
-        if split > sign_width {
-            let left = unsafe { keel_str_slice_cstr(text, 0, split) }
-            let right = unsafe { keel_str_slice_cstr(text, split, len) }
-            return left + "." + right
-        }
-        let digits = unsafe { keel_str_slice_cstr(text, sign_width, len) }
-        let mut prefix = sign + "0."
-        let mut zeros = sign_width - split
-        while zeros > 0 {
-            prefix = prefix + "0"
-            zeros -= 1
-        }
-        return prefix + digits
-    }
+@pure
+@no_alloc
+fn require_representable_quotient(a: i64, b: i64) -> void {
+    assert_eq(if b != 0 && (b != -1 || a != -9223372036854775807 - 1) { 1 } else { 0 }, 1)
 }
 
-struct ChaChaLane {
-    a: u32,
-    b: u32,
-    c: u32,
-    d: u32,
+// Rounds toward positive infinity. A zero divisor or an unrepresentable
+// quotient traps, as with div_euclid.
+@pure
+@no_alloc
+pub fn div_ceil(a: i64, b: i64) -> i64 {
+    require_representable_quotient(a, b)
+    let q = a / b
+    let r = a % b
+    return if r != 0 && (r > 0) == (b > 0) { q + 1 } else { q }
 }
 
-struct ChaChaBlock {
-    row0: ChaChaLane,
-    row1: ChaChaLane,
-    row2: ChaChaLane,
-    row3: ChaChaLane,
+@pure
+@no_alloc
+pub fn div_euclid(a: i64, b: i64) -> i64 {
+    require_representable_quotient(a, b)
+    let q = a / b
+    if a % b >= 0 { return q }
+    return if b > 0 { q - 1 } else { q + 1 }
 }
 
-fn chacha_lane(a: u32, b: u32, c: u32, d: u32) -> ChaChaLane {
-    return ChaChaLane { a: a, b: b, c: c, d: d }
+// Returns a nonnegative remainder. A zero divisor traps. The remainder for
+// i64.MIN divided by -1 is exactly zero.
+@pure
+@no_alloc
+pub fn rem_euclid(a: i64, b: i64) -> i64 {
+    assert_eq(if b != 0 { 1 } else { 0 }, 1)
+    if b == -1 { return 0 }
+    let r = a % b
+    if r >= 0 { return r }
+    return if b > 0 { r + b } else { r - b }
 }
 
-fn chacha_rotl(word: u32, bits: u32) -> u32 {
-    return (word << bits) | (word >> (builtin.truncate[u32](32) - bits))
+// The signed mean rounded toward zero. The common bits and halved differing
+// bits give a floor average without evaluating a + b.
+@pure
+@no_alloc
+pub fn midpoint(a: i64, b: i64) -> i64 {
+    let diff = a ^ b
+    let floor_average = (a & b) + (diff >> 1)
+    return if floor_average < 0 && (diff & 1) != 0 { floor_average + 1 } else { floor_average }
 }
 
-fn chacha_quarter(mut a: u32, mut b: u32, mut c: u32, mut d: u32) -> ChaChaLane {
-    a = a.wrapping_add(b)
-    d = chacha_rotl(d ^ a, 16)
-    c = c.wrapping_add(d)
-    b = chacha_rotl(b ^ c, 12)
-    a = a.wrapping_add(b)
-    d = chacha_rotl(d ^ a, 8)
-    c = c.wrapping_add(d)
-    b = chacha_rotl(b ^ c, 7)
-    return chacha_lane(a, b, c, d)
+// Bit operations support signed and unsigned 32- and 64-bit integers.
+// Zero has the full width in leading and trailing zeros.
+pub trait BitOps {
+    @pure
+    @no_alloc
+    fn leading_zeros(self) -> u32
+    @pure
+    @no_alloc
+    fn trailing_zeros(self) -> u32
+    @pure
+    @no_alloc
+    fn count_ones(self) -> u32
+    @pure
+    @no_alloc
+    fn reverse_bits(self) -> Self
+    @pure
+    @no_alloc
+    fn swap_bytes(self) -> Self
 }
 
-fn chacha_double_round(block: ChaChaBlock) -> ChaChaBlock {
-    let r0 = block.row0
-    let r1 = block.row1
-    let r2 = block.row2
-    let r3 = block.row3
-    let col0 = chacha_quarter(r0.a, r1.a, r2.a, r3.a)
-    let col1 = chacha_quarter(r0.b, r1.b, r2.b, r3.b)
-    let col2 = chacha_quarter(r0.c, r1.c, r2.c, r3.c)
-    let col3 = chacha_quarter(r0.d, r1.d, r2.d, r3.d)
+@pure
+@no_alloc
+extern "C" fn keel_math_ctlz32(value: u32) -> u32
+@pure
+@no_alloc
+extern "C" fn keel_math_cttz32(value: u32) -> u32
+@pure
+@no_alloc
+extern "C" fn keel_math_ctpop32(value: u32) -> u32
+@pure
+@no_alloc
+extern "C" fn keel_math_bitreverse32(value: u32) -> u32
+@pure
+@no_alloc
+extern "C" fn keel_math_bswap32(value: u32) -> u32
 
-    let diag0 = chacha_quarter(col0.a, col1.b, col2.c, col3.d)
-    let diag1 = chacha_quarter(col1.a, col2.b, col3.c, col0.d)
-    let diag2 = chacha_quarter(col2.a, col3.b, col0.c, col1.d)
-    let diag3 = chacha_quarter(col3.a, col0.b, col1.c, col2.d)
-    return ChaChaBlock {
-        row0: chacha_lane(diag0.a, diag1.a, diag2.a, diag3.a),
-        row1: chacha_lane(diag3.b, diag0.b, diag1.b, diag2.b),
-        row2: chacha_lane(diag2.c, diag3.c, diag0.c, diag1.c),
-        row3: chacha_lane(diag1.d, diag2.d, diag3.d, diag0.d),
-    }
+impl BitOps for u32 {
+    @pure
+    @no_alloc
+    pub fn leading_zeros(self) -> u32 { return unsafe { keel_math_ctlz32(self) } }
+
+    @pure
+    @no_alloc
+    pub fn trailing_zeros(self) -> u32 { return unsafe { keel_math_cttz32(self) } }
+
+    @pure
+    @no_alloc
+    pub fn count_ones(self) -> u32 { return unsafe { keel_math_ctpop32(self) } }
+
+    @pure
+    @no_alloc
+    pub fn reverse_bits(self) -> u32 { return unsafe { keel_math_bitreverse32(self) } }
+
+    @pure
+    @no_alloc
+    pub fn swap_bytes(self) -> u32 { return unsafe { keel_math_bswap32(self) } }
 }
 
-fn chacha_output_lane(queue: VecDeque, initial: ChaChaLane, output: ChaChaLane) -> void {
-    let mut pending = queue
-    pending.push_back(builtin.to[i64](initial.a.wrapping_add(output.a)))
-    pending.push_back(builtin.to[i64](initial.b.wrapping_add(output.b)))
-    pending.push_back(builtin.to[i64](initial.c.wrapping_add(output.c)))
-    pending.push_back(builtin.to[i64](initial.d.wrapping_add(output.d)))
+impl BitOps for i32 {
+    @pure
+    @no_alloc
+    pub fn leading_zeros(self) -> u32 { return builtin.bitcast[u32](self).leading_zeros() }
+
+    @pure
+    @no_alloc
+    pub fn trailing_zeros(self) -> u32 { return builtin.bitcast[u32](self).trailing_zeros() }
+
+    @pure
+    @no_alloc
+    pub fn count_ones(self) -> u32 { return builtin.bitcast[u32](self).count_ones() }
+
+    @pure
+    @no_alloc
+    pub fn reverse_bits(self) -> i32 { return builtin.bitcast[i32](builtin.bitcast[u32](self).reverse_bits()) }
+
+    @pure
+    @no_alloc
+    pub fn swap_bytes(self) -> i32 { return builtin.bitcast[i32](builtin.bitcast[u32](self).swap_bytes()) }
 }
 
-// ChaCha with four double rounds, a 64-bit block counter and a zero nonce.
-// Key words and output are in little-endian stream order. Each stream has
-// one owner. Destroy it once when finished.
-pub struct ChaCha8 {
-    key_low: ChaChaLane,
-    key_high: ChaChaLane,
-    pending: VecDeque,
+@pure
+@no_alloc
+extern "C" fn keel_math_ctlz64(value: u64) -> u64
+@pure
+@no_alloc
+extern "C" fn keel_math_cttz64(value: u64) -> u64
+@pure
+@no_alloc
+extern "C" fn keel_math_ctpop64(value: u64) -> u64
+@pure
+@no_alloc
+extern "C" fn keel_math_bitreverse64(value: u64) -> u64
+@pure
+@no_alloc
+extern "C" fn keel_math_bswap64(value: u64) -> u64
+
+impl BitOps for u64 {
+    @pure
+    @no_alloc
+    pub fn leading_zeros(self) -> u32 { return builtin.truncate[u32](unsafe { keel_math_ctlz64(self) }) }
+
+    @pure
+    @no_alloc
+    pub fn trailing_zeros(self) -> u32 { return builtin.truncate[u32](unsafe { keel_math_cttz64(self) }) }
+
+    @pure
+    @no_alloc
+    pub fn count_ones(self) -> u32 { return builtin.truncate[u32](unsafe { keel_math_ctpop64(self) }) }
+
+    @pure
+    @no_alloc
+    pub fn reverse_bits(self) -> u64 { return unsafe { keel_math_bitreverse64(self) } }
+
+    @pure
+    @no_alloc
+    pub fn swap_bytes(self) -> u64 { return unsafe { keel_math_bswap64(self) } }
 }
 
-impl ChaCha8 {
-    pub fn from_seed(s0: u32, s1: u32, s2: u32, s3: u32, s4: u32, s5: u32, s6: u32, s7: u32) -> ChaCha8 {
-        let mut pending = VecDeque.create()
-        pending.push_back(0)
-        return ChaCha8 {
-            key_low: chacha_lane(s0, s1, s2, s3),
-            key_high: chacha_lane(s4, s5, s6, s7),
-            pending: pending,
-        }
-    }
+impl BitOps for i64 {
+    @pure
+    @no_alloc
+    pub fn leading_zeros(self) -> u32 { return builtin.bitcast[u64](self).leading_zeros() }
 
-    fn refill(self) -> void {
-        // The counter is the last word in the deque, after the output words.
-        let mut pending = self.pending
-        let counter = builtin.bitcast[u64](pending.pop_front() ?? 0)
-        let initial = ChaChaBlock {
-            row0: chacha_lane(0x61707865, 0x3320646e, 0x79622d32, 0x6b206574),
-            row1: self.key_low,
-            row2: self.key_high,
-            row3: chacha_lane(builtin.truncate[u32](counter), builtin.truncate[u32](counter >> 32), 0, 0),
-        }
-        let mut output = initial
-        let mut round = 0
-        while round < 4 {
-            output = chacha_double_round(output)
-            round += 1
-        }
-        chacha_output_lane(pending, initial.row0, output.row0)
-        chacha_output_lane(pending, initial.row1, output.row1)
-        chacha_output_lane(pending, initial.row2, output.row2)
-        chacha_output_lane(pending, initial.row3, output.row3)
-        pending.push_back(builtin.bitcast[i64](counter.wrapping_add(1)))
-    }
+    @pure
+    @no_alloc
+    pub fn trailing_zeros(self) -> u32 { return builtin.bitcast[u64](self).trailing_zeros() }
 
-    pub fn next_u32(mut self) -> u32 {
-        let mut pending = self.pending
-        if pending.len() == 1 {
-            self.refill()
-        }
-        return builtin.truncate[u32](pending.pop_front() ?? 0)
-    }
+    @pure
+    @no_alloc
+    pub fn count_ones(self) -> u32 { return builtin.bitcast[u64](self).count_ones() }
 
-    pub fn next_u64(mut self) -> u64 {
-        let low = builtin.to[u64](self.next_u32())
-        let high = builtin.to[u64](self.next_u32())
-        return low | (high << 32)
-    }
+    @pure
+    @no_alloc
+    pub fn reverse_bits(self) -> i64 { return builtin.bitcast[i64](builtin.bitcast[u64](self).reverse_bits()) }
 
-    // Uniform for positive bounds. An invalid bound traps before reading
-    // the stream. Rejection sampling removes modulo bias.
-    pub fn next_range(mut self, bound: i64) -> i64 {
-        assert_eq(if bound > 0 { 1 } else { 0 }, 1)
-        let n = builtin.bitcast[u64](bound)
-        let zero: u64 = 0
-        let threshold = zero.wrapping_sub(n) % n
-        let mut value = self.next_u64()
-        while value < threshold {
-            value = self.next_u64()
-        }
-        return builtin.bitcast[i64](value % n)
-    }
-
-    pub fn destroy(self) -> void {
-        self.pending.destroy()
-    }
+    @pure
+    @no_alloc
+    pub fn swap_bytes(self) -> i64 { return builtin.bitcast[i64](builtin.bitcast[u64](self).swap_bytes()) }
 }

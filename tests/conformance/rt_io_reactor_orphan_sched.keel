@@ -32,12 +32,12 @@ import rt.io.{
 }
 import rt.obs.event_ring.{init_producer_ring_header}
 import rt.obs.events.{SemanticEventOp, event_op_code}
-import rt.obs.ledger.{can_reclaim_canceled_region, init_owner_ledger}
+import rt.obs.ledger.{can_reclaim_canceled_region, init_owner_ledger, refresh_external_borrows}
 import rt.sched.chase_lev.{deque_pop_bottom, deque_push_bottom, init_chase_lev_deque_8}
 import rt.sched.timer_wheel.{init_timer_wheel_4, wheel_register_timer}
 import rt.sched.worker.{init_worker_park_state, worker_commit_park, worker_prepare_park}
+import std.mem.foreign_lease.{ForeignMemoryLedger}
 
-@pure
 @no_alloc
 @no_suspend
 fn verify_orphan_buffer_quiescence_prevents_uaf(cleanup_debt: u32) -> bool {
@@ -156,7 +156,6 @@ fn verify_orphan_buffer_quiescence_prevents_uaf(cleanup_debt: u32) -> bool {
     fin2.canceled_region_reclaimable == (cleanup_debt == 0)
 }
 
-@pure
 @no_alloc
 @no_suspend
 fn verify_normal_completion_and_reactor_sched_wakeup_loop() -> bool {
@@ -281,6 +280,40 @@ fn test_kov_743_normal_completion_and_reactor_sched_wakeup_loop() {
         verify_normal_completion_and_reactor_sched_wakeup_loop(),
         "Reactor timeout derivation, generational batch ingestion, Chase-Lev routing, or peer worker wakeup failed",
     )
+}
+
+@test("kov_1323 live foreign borrow blocks quiescence after final I/O completion")
+fn test_final_io_completion_with_live_foreign_borrow() {
+    let owner = init_owner_ledger(702, 1, 9902, 1000)
+    let foreign = ForeignMemoryLedger.from_runtime(owner)
+    defer foreign.destroy()
+    let ring = init_producer_ring_header(0, 16, 4096, 65536)
+    let sub = io_submit_and_track(
+        init_in_flight_op_table(), owner, ring,
+        12, 1048576, 4096, 2097152, 301, 1, owner.region_id, 0, 1100,
+    )
+    let canceled = io_cancel_to_orphan_quiescence(sub.table, sub.ledger, sub.obs_ring, sub.handle, true, 0, 1200)
+    assert_eq(canceled.ledger.in_flight_io_count, 1)
+
+    // This registration happens after the I/O ledger snapshot was taken.
+    let (_, lease) = foreign.register_foreign(128, 1300)
+    assert_eq(foreign.runtime_ledger().external_borrows_active, 1)
+    let finished = io_complete_and_wake_sched(
+        canceled.table, canceled.ledger, canceled.obs_ring, sub.handle, 0, 0, 1400,
+    )
+    let ledger = finished.op_outcome.ledger
+    assert(finished.op_outcome.was_orphaned_late_completion)
+    assert_eq(ledger.in_flight_io_count, 0)
+    assert_msg(ledger.quiescent_verified == 0, "final I/O completion verified quiescence with a live foreign borrow")
+    assert_eq(ledger.external_borrows_active, 1)
+    assert(!finished.op_outcome.region_now_quiescent)
+    assert(!can_reclaim_canceled_region(ledger))
+
+    let _ = foreign.release_foreign(lease)
+    assert(can_reclaim_canceled_region(ledger))
+    let settled = refresh_external_borrows(ledger)
+    assert_eq(settled.external_borrows_active, 0)
+    assert_eq(settled.quiescent_verified, 1)
 }
 
 @test("kov_743_linux_reactor_handle_guards")
