@@ -22,7 +22,7 @@ def run(*args, expected=0, env=None, cwd=None, timeout=240):
     return result
 
 
-def harness(compiler, work):
+def harness(compiler, work, opt):
     launch = ()
     if os.name == "posix":
         import resource
@@ -42,7 +42,7 @@ def harness(compiler, work):
                KEEL_STD_DIR=str(sources / "std"), KOVA_STD_DIR=str(sources / "std"),
                KEEL_CGU_COUNT="2", KEEL_CGU_JOBS="1")
     exe = work / ("verifier.exe" if os.name == "nt" else "verifier")
-    run(*launch, compiler, "build", sources / "compiler" / "harness.keel", "--self-link", "--opt=0", "-o", exe,
+    run(*launch, compiler, "build", sources / "compiler" / "harness.keel", "--self-link", f"-O{opt}", "-o", exe,
         env=env, timeout=1100)
     run(exe, HERE)
 
@@ -58,8 +58,8 @@ def noop_verifier_gate(compiler, work, env, opt):
                KEEL_LOCAL_CACHE_DIR="", KOVA_LOCAL_CACHE_DIR="", CI="")
     args = (compiler, "build", ".", f"-O{opt}", "--timings", "--format=json", "-o", "program")
 
-    def timings(setting, ci="", *flags):
-        result = run(*args, *flags, cwd=project, env=dict(env, KEEL_VERIFY_MIDEND=setting, CI=ci))
+    def timings(setting, ci=""):
+        result = run(*args, cwd=project, env=dict(env, KEEL_VERIFY_MIDEND=setting, CI=ci))
         return json.loads(result.stdout.splitlines()[-1])
 
     timings("0")
@@ -97,6 +97,7 @@ def cached_callee(compiler, work, env, opt, scalar_view):
     assert "package patch candidate: leaf" in result.stderr, result.stderr
     assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
     result = run(*args, cwd=project, env=env, expected=1)
+    assert "whole-program frontend cache hit" in result.stderr, result.stderr
     assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
 
 
@@ -136,7 +137,7 @@ if __name__ == "__main__":
     command, compiler = sys.argv[1:]
     with tempfile.TemporaryDirectory(prefix="keel-coro-verifier-") as directory:
         work = Path(directory)
-        if command == "harness":
-            harness(compiler, work)
+        if command == "harness" or command == "harness_2":
+            harness(compiler, work, "2" if command == "harness_2" else "0")
         else:
             public(compiler, work, command)
