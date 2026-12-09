@@ -1494,9 +1494,14 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core
     endif()
 endif()
 
-if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
+if(KEEL_CACHE_STAGE1_OBJECTS)
     # The harness and scalar compiler can run together once kova is linked.
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=2)
+else()
+    # Bound peak RAM for ordinary local builds.
+    set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=1)
+endif()
+if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
     set(_keel_stage1_compile_deps ${_keel_bootstrap_source_deps} ${_kova_rt_sources} ${_keel_extension_sources}
         "${CMAKE_CURRENT_LIST_FILE}")
     set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
@@ -2036,10 +2041,6 @@ foreach(suite IN ITEMS depfile_emission cmake_depfile_incremental)
 endforeach()
 
 # The snapshot, codegen and white-box fixtures share one self-linked compiler build.
-if(NOT KEEL_CACHE_STAGE1_OBJECTS)
-    # Bound peak RAM for ordinary local builds.
-    set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=1)
-endif()
 set(_keel_stage1_test_dir "${CMAKE_CURRENT_BINARY_DIR}/stage1-test-harness")
 set(_keel_stage1_test_exe "${_keel_stage1_test_dir}/stage1-tests${CMAKE_EXECUTABLE_SUFFIX}")
 set(_keel_stage1_test_fixtures)
