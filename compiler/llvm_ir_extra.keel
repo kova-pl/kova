@@ -189,9 +189,9 @@ struct LieLinkage {
     standard_imports: HashSet[String],
     standard: bool,
     archives: Vec[String],
+    support_archive: String,
     has_archives: bool,
     whole_archive: bool,
-    support_archive: String,
 }
 
 fn lie_read_map(raw: String, out: HashMap[String, String]) {
@@ -219,8 +219,8 @@ fn lie_linkage(raw: String) -> Result[LieLinkage, String] {
         imports: HashMap[String, String].new(), effects: HashMap[String, bool].new(), exports: HashSet[String].create(),
         standard_imports: HashSet[String].create(), standard: hws_get(fields, "standard") == "true",
         archives: Vec[String].new(), has_archives: starts_with(trim_ascii(hws_get(fields, "archives")), "["),
-        whole_archive: hws_get(fields, "whole_archive") == "true",
-        support_archive: hps_json_string(hws_get(fields, "support_archive")) ?? "" }
+        support_archive: hps_json_string(hws_get(fields, "support_archive")) ?? "",
+        whole_archive: hws_get(fields, "whole_archive") == "true" }
     lie_read_map(hws_get(fields, "owners"), linkage.owners)
     lie_read_map(hws_get(fields, "lazy"), linkage.lazy)
     lie_read_map(hws_get(fields, "imports"), linkage.imports)
@@ -555,7 +555,7 @@ pub fn lie_link_chunk(kir: String, target: String, opt: i64, debug: bool,
         lower.line_tables = debug || opt <= 0
         let ll = try lie_lower(parsed, kir, lower)
         let chunk = try lie_chunk_ir(ll, linkage, lower)
-        try lie_emit(cgu, try lie_wasm_context_ir(chunk), object, options, storage)
+        try lie_emit(cgu, chunk, object, options, storage)
         args.push(object)
     }
     if linkage.has_archives {
@@ -753,7 +753,7 @@ fn lie_trace_inputs(args: Vec[String], object: String, options: LilBackendOption
     let micro = lie_wasm_archive(roots, "libkeel_rt_micro" + suffix)
     let core = if micro != "" { micro } else { lie_wasm_archive(roots, "libkeel_rt_core" + suffix) }
     if micro != "" {
-        for pack in ["gc", "collections", "bytes", "err", "json", "debug"] {
+        for pack in ["gc", "collections", "bytes", "err", "json", "debug", "task"] {
             let archive = lie_wasm_archive(roots, "libkeel_rt_" + pack + suffix)
             if archive != "" { args.push(archive) }
         }
@@ -807,7 +807,7 @@ pub fn lie_link_trace(kir: String, target: String, opt: i64, debug: bool, object
     let original = try lie_lower(parsed, kir, lower)
     lie_trace_calls(original, ids, calls)
     let stackless = try lie_standalone_stackless(original, parsed, lower, opt, true)
-    let baseline_ir = try lie_split_coroutines(try lie_wasm_context_ir(stackless), options, false)
+    let baseline_ir = try lie_split_coroutines(stackless, options, false)
     try lie_emit(cgu, baseline_ir, object, options, storage)
     try lie_trace_sizes(object, ids, sizes)
     try lil_bridge_link(cgu, 3, baseline, args, storage)
@@ -846,11 +846,12 @@ pub fn lie_link_trace(kir: String, target: String, opt: i64, debug: bool, object
     return Ok(result.finish())
 }
 
-fn lie_native_object_options(object: String, opt: i64, self_link: bool, symbols: bool,
-                             libraries: String) -> LilBackendOptions {
-    let split = if opt <= 0 && host_os() == "linux" { object + ".dwo" } else { "" }
-    return LilBackendOptions { opt_level: opt, self_link: self_link, release_symbols: symbols,
-        libraries: libraries, split_dwarf_name: split, split_dwarf_output: split }
+fn lie_native_object_options(object: String, mut options: LilBackendOptions) -> LilBackendOptions {
+    if options.opt_level <= 0 && host_os() == "linux" {
+        options.split_dwarf_name = object + ".dwo"
+        options.split_dwarf_output = options.split_dwarf_name
+    }
+    return options
 }
 
 fn lie_symbol_tool(name: String, fallback: String, arguments: []String) -> Result[void, String] {
@@ -897,8 +898,7 @@ fn lie_native_link(cgu: LilCgu, object: String, output: String, options: LilBack
     return Ok(void)
 }
 
-pub fn lie_link_object(object: String, output: String, libraries: String) -> Result[void, String] {
-    let options = LilBackendOptions { libraries: libraries }
+pub fn lie_link_object(object: String, output: String, options: LilBackendOptions) -> Result[void, String] {
     let storage = Vec[Bytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, true, storage)
@@ -940,11 +940,13 @@ fn lie_observed_evidence(parsed: LkpModule, ll: String) -> String {
     return result.finish()
 }
 
-pub fn lie_link_observed(kir: String, output: String, object: String, opt: i64,
-                         self_link: bool, symbols: bool, libraries: String) -> Result[String, String] {
+pub fn lie_link_observed(kir: String, output: String, object: String,
+                         mut options: LilBackendOptions) -> Result[String, String] {
     let parsed = try lkp_parse_kir(kir)
     defer lkp_free_module(parsed)
-    let options = lie_native_object_options(object, opt, self_link, symbols && (opt == 2 || opt == 3), libraries)
+    let opt = options.opt_level
+    options.release_symbols = options.release_symbols && (opt == 2 || opt == 3)
+    options = lie_native_object_options(object, options)
     if options.release_symbols && host_os() == "windows" {
         return Err("release line-table sidecars require a Mach-O or ELF executable")
     }
@@ -1160,7 +1162,7 @@ pub fn lie_compile_probe(kir: String, object: String, raw: String) -> Result[voi
 
     let parsed = try lkp_parse_kir(kir)
     defer lkp_free_module(parsed)
-    let options = lie_native_object_options(object, 0, false, false, "")
+    let options = lie_native_object_options(object, LilBackendOptions {})
     let storage = Vec[Bytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, true, storage)
@@ -1172,119 +1174,4 @@ pub fn lie_compile_probe(kir: String, object: String, raw: String) -> Result[voi
     let symbol = hps_json_string(hws_get(request, "symbol")) ?? ""
     let instrumented = try lie_instrument_probe(prepared, symbol, fields, predicate, captures, max_hits)
     return lie_emit(cgu, instrumented, object, options, storage)
-}
-
-// The common lowerer emits native scope calls. Layered and trace Wasm use
-// cleanup nodes owned by the current activation, as required by the Wasm ABI.
-const LIE_CONTEXT_NODE: String = "{ ptr, { i64, ptr }, { ptr, ptr }, { ptr, ptr, ptr, i32, i32 } }"
-
-fn lie_wasm_context_count(lines: Vec[String], start: i64) -> i64 {
-    let mut i = start
-    let mut count = 0
-    while i < lines.len() && lines.index_get(i) != "}" {
-        if let Some(call) = lis_direct_text_call(trim_ascii(lines.index_get(i))) {
-            if call.name == "keel_ctx_push" { count += 1 }
-        }
-        i += 1
-    }
-    return count
-}
-
-fn lie_wasm_context_ptr(mut out: Buf, name: String, node: String, indices: String) {
-    out.append("  " + name + " = getelementptr inbounds " + LIE_CONTEXT_NODE +
-        ", ptr " + node + ", i32 0, " + indices + "\n")
-}
-
-fn lie_wasm_context_push(mut out: Buf, args: Vec[String], suffix: String, node: String, debug: String) {
-    let previous = "%lie.ctx.previous." + suffix
-    out.append("  " + previous + " = load ptr, ptr %lie.ctx.head\n")
-    out.append("  store ptr " + previous + ", ptr " + node + "\n")
-    out.append("  store ptr " + node + ", ptr %lie.ctx.head\n")
-    let key = "%lie.ctx.key." + suffix
-    let value = "%lie.ctx.value." + suffix
-    let entry = "%lie.ctx.entry." + suffix
-    let frame = "%lie.ctx.frame." + suffix
-    let cleanup = "%lie.ctx.cleanup." + suffix
-    lie_wasm_context_ptr(out, key, node, "i32 1, i32 0")
-    lie_wasm_context_ptr(out, value, node, "i32 1, i32 1")
-    lie_wasm_context_ptr(out, entry, node, "i32 1")
-    lie_wasm_context_ptr(out, frame, node, "i32 2")
-    lie_wasm_context_ptr(out, cleanup, node, "i32 3")
-    out.append("  store " + args.index_get(0) + ", ptr " + key + "\n")
-    out.append("  store " + args.index_get(1) + ", ptr " + value + "\n")
-    out.append("  call void @keel_evidence_ctx_push(ptr " + frame +
-        ", ptr " + cleanup + ", ptr " + entry + ")" + debug + "\n")
-}
-
-fn lie_wasm_context_pop(mut out: Buf, suffix: String, debug: String) {
-    let node = "%lie.ctx.active." + suffix
-    let previous = "%lie.ctx.previous." + suffix
-    let frame = "%lie.ctx.frame." + suffix
-    let cleanup = "%lie.ctx.cleanup." + suffix
-    out.append("  " + node + " = load ptr, ptr %lie.ctx.head\n")
-    out.append("  " + previous + " = load ptr, ptr " + node + "\n")
-    lie_wasm_context_ptr(out, frame, node, "i32 2")
-    lie_wasm_context_ptr(out, cleanup, node, "i32 3")
-    out.append("  call void @keel_evidence_ctx_pop(ptr " + frame + ", ptr " + cleanup + ")" + debug + "\n")
-    out.append("  store ptr " + previous + ", ptr %lie.ctx.head\n")
-}
-
-fn lie_wasm_context_ir(ll: String) -> Result[String, String] {
-    if !contains(ll, "call void @keel_ctx_") { return Ok(ll) }
-    let lines = split_vec(ll, "\n")
-    defer lines.destroy()
-    let mut out = Buf.new()
-    defer out.close()
-    let mut pushes = 0
-    let mut site = 0
-    let mut slot = 0
-    let mut rewritten = false
-    let mut declare_push = true
-    let mut declare_pop = true
-    for i in 0..lines.len() {
-        let line = lines.index_get(i)
-        if starts_with(line, "declare ") {
-            let name = lie_header_symbol(line).name
-            if name == "keel_evidence_ctx_push" { declare_push = false }
-            if name == "keel_evidence_ctx_pop" { declare_pop = false }
-        } else if starts_with(line, "define ") {
-            pushes = lie_wasm_context_count(lines, i + 1)
-            if pushes > 0 { slot = 0 }
-        } else if pushes > 0 {
-            let text = trim_ascii(line)
-            if text == "" || !starts_with(line, "  ") { out.append(line + "\n"); continue }
-            out.append("  %lie.ctx.head = alloca ptr\n  store ptr null, ptr %lie.ctx.head\n")
-            for j in 0..pushes {
-                out.append("  %lie.ctx.slot." + fmt_i64(j) + " = alloca " + LIE_CONTEXT_NODE + "\n")
-            }
-            pushes = 0
-        }
-        if starts_with(line, "  ") {
-            let text = trim_ascii(line)
-            if let Some(call) = lis_direct_text_call(text) {
-                if call.name == "keel_ctx_push" || call.name == "keel_ctx_pop" {
-                    let dbg = byte_slice(text, find_byte_offset(text, ", !dbg !", call.end) ?? byte_len(text), byte_len(text))
-                    let suffix = fmt_i64(site)
-                    if call.name == "keel_ctx_push" {
-                        let args = lis_call_args_text(text, call.end)
-                        defer args.destroy()
-                        if args.len() != 2 { return Err("invalid Wasm context push") }
-                        lie_wasm_context_push(out, args, suffix, "%lie.ctx.slot." + fmt_i64(slot), dbg)
-                        slot += 1
-                    } else {
-                        lie_wasm_context_pop(out, suffix, dbg)
-                    }
-                    site += 1
-                    rewritten = true
-                    continue
-                }
-            }
-        }
-        out.append(line + "\n")
-    }
-    if rewritten {
-        if declare_push { out.append("declare void @keel_evidence_ctx_push(ptr, ptr, ptr)\n") }
-        if declare_pop { out.append("declare void @keel_evidence_ctx_pop(ptr, ptr)\n") }
-    }
-    return Ok(out.finish())
 }

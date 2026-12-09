@@ -90,7 +90,7 @@ fn hno_write_manifest(fs: BuildCacheFs, slot: String, header: String, link: HnoL
     return fs.write_atomic(slot, text)
 }
 
-fn hno_publish(capture: HnoCapture, local: String, slot: String, key: String) -> Result[void, String] {
+fn hno_publish(frontend: Option[HfcScope], capture: HnoCapture, local: String, slot: String, key: String) -> Result[void, String] {
     let link = capture.link.get(0) ?? { return Ok(void) }
     if capture.project.is_empty() || !hno_unchanged_file(link.output, false) { return Ok(void) }
     let mut rows = Buf.new()
@@ -107,7 +107,7 @@ fn hno_publish(capture: HnoCapture, local: String, slot: String, key: String) ->
         if hfc_canonical(entry.key) != entry.value { return Err("path changed during build " + entry.key) }
         rows.append(f"A\t{hno_encode_path(capture.cwd, entry.key)}\t{entry.value}\n")
     }
-    let compiler = try hfc_cached_compiler_digest()
+    let compiler = try hfc_cached_compiler_digest(frontend)
     let fs = try build_cache_directory(local)
     defer fs.destroy()
     return hno_write_manifest(fs, slot, key + "\t" + compiler, link, rows.finish())
@@ -209,7 +209,7 @@ fn hno_eligible(plan: DriverCommandPlan) -> bool {
     return true
 }
 
-fn hno_request_key(plan: DriverCommandPlan, cwd: String, input: String) -> Result[String, String] {
+fn hno_request_key(frontend: Option[HfcScope], plan: DriverCommandPlan, cwd: String, input: String) -> Result[String, String] {
     let mut out = Buf.new()
     defer out.close()
     out.append("keel.noop.v1\n")
@@ -218,7 +218,7 @@ fn hno_request_key(plan: DriverCommandPlan, cwd: String, input: String) -> Resul
     let stamp = try hca_file_stamp(compiler)
     // The local memo can use a native change time to detect replacement.
     if stamp.ctime_ns != 0 { hca_std_stamp(out, compiler, stamp) }
-    else { hca_frame(out, try hfc_cached_compiler_digest()) }
+    else { hca_frame(out, try hfc_cached_compiler_digest(frontend)) }
     hca_frame(out, input)
     hca_frame(out, plan.output)
     hca_frame(out, hpb_host_target())
@@ -276,20 +276,21 @@ fn hno_timings(plan: DriverCommandPlan, started: i64, restored: bool) -> i64 {
     return host_finish_build_timings(report, "", 1, elapsed, true, 0, 0, 0, 0, 0, 0)
 }
 
-pub fn host_noop_build(plan: DriverCommandPlan, build: fn() -> i64) -> i64 {
-    if !hno_eligible(plan) { return build() }
+pub fn host_noop_build(frontend: Option[HfcScope], plan: DriverCommandPlan, build: fn(Option[HfcScope]) -> i64) -> i64 {
+    let Some(mut scope) = frontend else { return build(None) }
+    if !hno_eligible(plan) { return build(frontend) }
     let started = unsafe { keel_monotonic_now_ns() }
     let wall = unsafe { keel_wall_now_ns() }
-    if wall <= 0 { return build() }
+    if wall <= 0 { return build(frontend) }
     let cwd = hfc_canonical(".")
-    if cwd == "" { return build() }
+    if cwd == "" { return build(frontend) }
     let input = hfc_canonical(plan.inputs.get(0) ?? { "." })
-    if input == "" { return build() }
+    if input == "" { return build(frontend) }
     let start = if hfc_is_directory(input) { input } else { path_dirname(input) }
-    let location = hpb_discover(start) catch { return build() }
+    let location = hpb_discover(start) catch { return build(frontend) }
     let local = hpb_weak_path(hpb_absolute(cwd, hac_local_cache_root(
         if location.root == "" { start } else { location.root }, "")))
-    let key = hno_request_key(plan, cwd, input) catch { return build() }
+    let key = hno_request_key(frontend, plan, cwd, input) catch { return build(frontend) }
     let slot = build_cache_path("noop-builds-v1", key)
     let root = hac_global_cache_root(driver_option(plan, "--global-cache-dir") ?? { "" })
     if let Ok(fs) = BuildCacheFs.open(local) {
@@ -317,13 +318,11 @@ pub fn host_noop_build(plan: DriverCommandPlan, build: fn() -> i64) -> i64 {
         cwd: cwd, start: if host_os() == "windows" { wall / 100 + 116444736000000000 } else { wall },
         project: project, output: output, files: files, dirs: dirs, aliases: aliases, link: link,
     }
-    hno_manifest_paths(capture, start) catch { return build() }
-    with (HNO_CAPTURE: capture) {
-        let result = build()
-        if result == 0 {
-            let active = context.get(HNO_CAPTURE) ?? { return result }
-            hno_publish(active, local, slot, key) catch error { hfc_debug("no-op cache skipped: " + error) }
-        }
-        return result
+    hno_manifest_paths(capture, start) catch { return build(frontend) }
+    scope.capture = Some(capture)
+    let result = build(Some(scope))
+    if result == 0 {
+        hno_publish(frontend, capture, local, slot, key) catch error { hfc_debug("no-op cache skipped: " + error) }
     }
+    return result
 }

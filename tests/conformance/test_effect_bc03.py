@@ -80,6 +80,7 @@ class EffectPolarity(unittest.TestCase):
                     "submission_time -> export_log_submit",
                 ],
             },
+            "task_local_negative": {"E0209": ["Local.get"]},
         }
         for fixture, expected in expectations.items():
             with self.subTest(fixture=fixture):

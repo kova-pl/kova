@@ -18,8 +18,14 @@ import opt.outline_tape_dag.{OutlineDeclKind, outline_source}
 import std.text.scan.{byte_slice}
 import std.collections.{Vec}
 
-const KIR_SOURCE_MAPPINGS: Key[Vec[HacPathMapping]] = Key[Vec[HacPathMapping]] {}
-
+struct ProgramLoader {
+    paths: i64,
+    loaded: i64,
+    starts: i64,
+    project: i64,
+    path_index: i64,
+    source_mappings: Option[Vec[HacPathMapping]],
+}
 
 // Token streams are appended as files are discovered. The loader returns
 // their declaration offsets in DFS post-order, with one EOF per module.
@@ -297,7 +303,7 @@ fn snapshot_source(st: CompilerState, file: String, source: String, package_name
 
 // Paths and completion marks share an index. A path
 // without a completion mark is on the active DFS stack.
-fn load_module(st: CompilerState, loader: i64, root: String, file: String, logical_name: String) -> bool {
+fn load_module(st: CompilerState, loader: ProgramLoader, root: String, file: String, logical_name: String) -> bool {
     return load_module_exports(st, loader, root, file, logical_name, false)
 }
 
@@ -320,21 +326,21 @@ fn distribution_effect_module(file: String, package_name: String, entry: bool) -
         str_starts_with(file, path_join(distribution, "x") + "/")
 }
 
-fn load_module_exports(st: CompilerState, loader: i64, root: String, file: String,
+fn load_module_exports(st: CompilerState, loader: ProgramLoader, root: String, file: String,
                        logical_name: String, eprintln_only: bool) -> bool {
-    let paths = ivec_get(loader, 0)
-    let loaded = ivec_get(loader, 1)
-    let starts = ivec_get(loader, 2)
-    let project = ivec_get(loader, 3)
+    let paths = loader.paths
+    let loaded = loader.loaded
+    let starts = loader.starts
+    let project = loader.project
     if host_legacy_pin_blocks_source(project, file) {
         report_error(st, "E0151", file, 1, 1, "Kova source is excluded by the dependency's legacy lockfile pin")
         return false
     }
-    let path_index = ivec_get(loader, 4)
+    let path_index = loader.path_index
     let from_stdin = standard_input_path(file)
     if !from_stdin {
         host_record_loaded_source(project, file)
-        host_frontend_note_loaded(project, file)
+        host_frontend_note_loaded(st.frontend, project, file)
     }
     let id = svec_push(paths, file)
     let _mark = ivec_push(loaded, 0)
@@ -348,8 +354,8 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
     if from_stdin {
         source = buffered_standard_input(st)
         from_overlay = 1
-    } else if unsafe { host_frontend_mode() } == 2 {
-        source = unsafe { host_frontend_bmeta(file) }
+    } else if unsafe { host_frontend_mode(st.frontend) } == 2 {
+        source = unsafe { host_frontend_bmeta(st.frontend, file) }
         if !str_eq(source, "") {
             from_metadata = 1
         }
@@ -370,7 +376,7 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
     }
     if from_metadata != 0 || source_has_extension(file, ".bmeta") {
         let before = error_count(st)
-        let imports = if from_metadata != 0 { unsafe { host_frontend_imports(file) } } else { "" }
+        let imports = if from_metadata != 0 { unsafe { host_frontend_imports(st.frontend, file) } } else { "" }
         source = bmeta_module_source(st, source, display, logical_name, imports)
         if str_eq(source, "") {
             if error_count(st) == before {
@@ -384,7 +390,7 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
         if str_eq(source, "") { return false }
     }
     if !from_stdin {
-        if let Some(mappings) = context.get(KIR_SOURCE_MAPPINGS) {
+        if let Some(mappings) = loader.source_mappings {
             let virtual = hac_mapped_path(mappings, host_root_path(file))
             let path = if virtual != "" { virtual }
                 else { "@package/" + logical_name + "/" + path_basename(file) }
@@ -523,7 +529,7 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
             }
         } else {
             if read_state_cell(st.frontend_caching) != 0 {
-                host_frontend_record_dependency(file, resolved)
+                host_frontend_record_dependency(st.frontend, file, resolved)
             }
             let previous = find_indexed_loaded_path(path_index, paths, resolved)
             if previous < 0 {
@@ -545,7 +551,7 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
     if read_state_cell(st.frontend_caching) != 0 {
         let imports = str_slice(source, ivec_get(st.tok_offsets, import_start),
                                 ivec_get(st.tok_offsets, cur_pos(st)))
-        unsafe { host_frontend_record_imports(file, display, imports) }
+        unsafe { host_frontend_record_imports(st.frontend, file, display, imports) }
     }
     ivec_set(loaded, id, 1)
     return true
@@ -555,10 +561,10 @@ fn load_module_exports(st: CompilerState, loader: i64, root: String, file: Strin
 // modules are pulled in lazily by `load_module` and served from KBM2 metadata,
 // which keeps the work proportional to the changed package's import closure
 // instead of the whole repository.
-fn cache_patch_entry(st: CompilerState, loader: i64, root: String, entry: String,
+fn cache_patch_entry(st: CompilerState, loader: ProgramLoader, root: String, entry: String,
                      logical_name: String) -> bool {
-    let changed = unsafe { host_frontend_patch_file() }
-    let changed_package = unsafe { host_frontend_changed_package() }
+    let changed = unsafe { host_frontend_patch_file(st.frontend) }
+    let changed_package = unsafe { host_frontend_changed_package(st.frontend) }
     if str_eq(changed, "") || str_eq(changed_package, "") {
         return load_module(st, loader, root, entry, logical_name)
     }
@@ -577,24 +583,20 @@ fn load_program(st: CompilerState, entry: String, starts: i64, project: i64) -> 
     // project and toolchain roots so they can be reused from another checkout.
     let root = if from_stdin { unsafe { keel_path_realpath(".") } } else { path_dirname(file) }
     if read_state_cell(st.emit_kir_locs) != 1 {
-        return load_program_sources(st, file, starts, project, root, from_stdin)
+        return load_program_sources(st, file, starts, project, root, from_stdin, None)
     }
     let project_root = host_project_root(project)
     let mappings = hac_source_mappings(project, if project_root == "" { root } else { project_root }, host_std_root())
     defer mappings.destroy()
-    with (KIR_SOURCE_MAPPINGS: mappings) {
-        return load_program_sources(st, file, starts, project, root, from_stdin)
-    }
+    return load_program_sources(st, file, starts, project, root, from_stdin, Some(mappings))
 }
 
 fn load_program_sources(st: CompilerState, file: String, starts: i64, project: i64,
-                         root: String, from_stdin: bool) -> bool {
-    let loader = ivec_new()
-    let _paths = ivec_push(loader, svec_new())
-    let _loaded = ivec_push(loader, ivec_new())
-    let _starts = ivec_push(loader, starts)
-    let _project = ivec_push(loader, project)
-    let _path_index = ivec_push(loader, sym_index_new())
+                         root: String, from_stdin: bool, mappings: Option[Vec[HacPathMapping]]) -> bool {
+    let loader = ProgramLoader {
+        paths: svec_new(), loaded: ivec_new(), starts: starts, project: project,
+        path_index: sym_index_new(), source_mappings: mappings,
+    }
     let leaf = path_relative(root, file)
     let logical_name = if from_stdin { "stdin" } else { source_module_name(leaf) }
     // A one-package patch only needs the changed package plus the packages it
@@ -604,11 +606,11 @@ fn load_program_sources(st: CompilerState, file: String, starts: i64, project: i
         write_state_cell(st.frontend_caching, 0)
         if !load_module(st, loader, root, file, logical_name) { return false }
     }
-    if !from_stdin && unsafe { host_frontend_mode() } == 2 &&
+    if !from_stdin && unsafe { host_frontend_mode(st.frontend) } == 2 &&
         !cache_patch_entry(st, loader, root, file, logical_name) {
         return false
     }
-    if !from_stdin && unsafe { host_frontend_mode() } != 2 &&
+    if !from_stdin && unsafe { host_frontend_mode(st.frontend) } != 2 &&
         !load_module(st, loader, root, file, logical_name) {
         return false
     }
@@ -635,7 +637,7 @@ fn load_program_sources(st: CompilerState, file: String, starts: i64, project: i
     return true
 }
 
-fn load_derive_module(st: CompilerState, loader: i64, root: String, token: i64, recipe: String,
+fn load_derive_module(st: CompilerState, loader: ProgramLoader, root: String, token: i64, recipe: String,
                       relative: String, leaf: String, logical: String) -> bool {
     let path: String = resolve_bundled_source(st, root, relative, leaf)
     if str_eq(path, "") {
@@ -645,16 +647,16 @@ fn load_derive_module(st: CompilerState, loader: i64, root: String, token: i64, 
     return load_implicit_path(st, loader, root, path, logical)
 }
 
-fn load_implicit_module(st: CompilerState, loader: i64, root: String, relative: String,
+fn load_implicit_module(st: CompilerState, loader: ProgramLoader, root: String, relative: String,
                         leaf: String, logical: String) -> bool {
     let path: String = resolve_bundled_source(st, root, relative, leaf)
     if str_eq(path, "") { return false }
-    if find_indexed_loaded_path(ivec_get(loader, 4), ivec_get(loader, 0), path) >= 0 { return true }
+    if find_indexed_loaded_path(loader.path_index, loader.paths, path) >= 0 { return true }
     return load_module_exports(st, loader, root, path, logical, true)
 }
 
-fn load_implicit_path(st: CompilerState, loader: i64, root: String, path: String, logical: String) -> bool {
-    if find_indexed_loaded_path(ivec_get(loader, 4), ivec_get(loader, 0), path) >= 0 { return true }
+fn load_implicit_path(st: CompilerState, loader: ProgramLoader, root: String, path: String, logical: String) -> bool {
+    if find_indexed_loaded_path(loader.path_index, loader.paths, path) >= 0 { return true }
     return load_module(st, loader, root, path, logical)
 }
 

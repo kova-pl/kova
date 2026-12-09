@@ -478,7 +478,8 @@ KEEL_WASM_ABI void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_clea
     wasm_remove_scope(cleanup);
 }
 
-KEEL_WASM_ABI const void* keel_ctx_get(uint64_t type_id) {
+/* The compiler admits built-in manager slots and its private evidence sites. */
+KEEL_WASM_ABI const void* keel_scope_get(uint64_t type_id) {
     for (keel_cleanup_node_t* node = keel_wasm_cleanup_chain; node; node = node->prev) {
         if (node->fn != wasm_ctx_scope_end) continue;
         const keel_evidence_frame_t* frame = node->ctx;
@@ -489,7 +490,7 @@ KEEL_WASM_ABI const void* keel_ctx_get(uint64_t type_id) {
 }
 
 KEEL_WASM_ABI int64_t keel_wasm_stack_address(uint64_t type_id) {
-    const void* address = keel_ctx_get(type_id);
+    const void* address = keel_scope_get(type_id);
     if (!address) keel_trap(KEEL_RT_TRAP_TEXT("missing Wasm stack evidence"));
     return (int64_t)(uintptr_t)address;
 }

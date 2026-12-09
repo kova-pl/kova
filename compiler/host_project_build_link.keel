@@ -386,7 +386,7 @@ fn hpb_x_dependency(manifest: BuildManifest) -> bool {
     return false
 }
 
-fn hpb_package(root: String, file: String, workspace: Option[HpbWorkspace], definitions: String,
+fn hpb_package(root: String, file: String, workspace: Option[HpbWorkspace], definitions: String, libc_mode: String,
     compile: Option[fn(String, i64, String, i64) -> String]) -> Result[i64, String] {
     let parsed = if file == "" { FetchManifest { manifest: manifest_new(), git_sources: Vec[FetchGitSource].new() } }
         else { try hpb_manifest(root, file, workspace) }
@@ -394,6 +394,7 @@ fn hpb_package(root: String, file: String, workspace: Option[HpbWorkspace], defi
     let mut project = hpb_project_cache(hpb_new_project(root, parsed.manifest, compile), workspace)
     let mut success = false
     defer { if !success { hpb_destroy(project) } }
+    project.libc_mode = libc_mode
     project.x_dependency = hpb_x_dependency(parsed.manifest)
     hpb_flags(definitions, project.flags)
     try hpb_load_dependencies(root, file, parsed, workspace, project.dependencies)
@@ -616,7 +617,7 @@ fn hpb_open_workspace(workspace: HpbWorkspace, scope: HpbWorkspaceScope, command
     let mut i = 0
     while i < roots.len() {
         let root = roots.index_get(i)
-        projects.push(try hpb_package(root, hpb_manifest_file(root), Some(workspace), definitions, compile))
+        projects.push(try hpb_package(root, hpb_manifest_file(root), Some(workspace), definitions, scope.libc_mode, compile))
         i += 1
     }
     let order = try hpb_order_workspace(workspace, roots, projects)
@@ -672,7 +673,7 @@ fn hpb_resolve(input: String, command: String, target: String, eject: bool, help
         }
         if file == "" { return Err("select a package inside the workspace") }
     }
-    let handle = try hpb_package(location.root, file, workspace, definitions, compile)
+    let handle = try hpb_package(location.root, file, workspace, definitions, scope.libc_mode, compile)
     hpb_select_entry(handle, if directory { "" } else { path }, command, target, eject, help) catch error {
         host_close_project(handle)
         return Err(error)
@@ -699,7 +700,7 @@ fn host_open_analysis_project(entry: String, root: String, target: String) -> Re
     if root == "" { return host_resolve_project(entry, "check", target, 0, 0, 0, "") }
     let workspace = try hpb_find_workspace(root)
     defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
-    let handle = try hpb_package(root, hpb_manifest_file(root), workspace, "", None)
+    let handle = try hpb_package(root, hpb_manifest_file(root), workspace, "", "", None)
     let project = hpb_get(handle)
     project.inputs.push(HpbEntry { source: entry, step: -1 })
     return Ok(handle)
@@ -1099,7 +1100,7 @@ fn hpb_set_link(project: HpbProject, entry: HpbEntry, target: String, testing: b
     project.link_args.clear()
     let mut link = hpb_new_link()
     link.prelink = prelink && hpb_os() == "linux" && unsafe { keel_env_get("KOVA_COMPILER_DEV") } == "fast"
-    link.musl_libdir = host_native_musl_libdir(shared)
+    link.musl_libdir = host_native_musl_libdir(shared, project.libc_mode)
     defer hpb_link_destroy(link)
     try hpb_prepare(project, entry, target, testing, hpb_cache(project, cache), link)
     project.link_args.push(try hpb_link_text(link, libraries, archive))

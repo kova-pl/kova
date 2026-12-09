@@ -194,13 +194,15 @@ static void test_wait_arbitration(void) {
 }
 
 static void scoped_task(void* arg) {
-    const uint64_t type = 42;
-    CHECK(keel_ctx_get(type) == NULL);
-    keel_ctx_push(type, arg);
+    const uint64_t type = 8;
+    keel_ctx_evidence_t entry = {type, arg};
+    keel_evidence_binding_t binding;
+    CHECK(keel_evidence_manager_get(type) == NULL);
+    keel_evidence_ctx_push(&binding.frame, &binding.cleanup, &entry);
     keel_coro_yield();
-    CHECK(keel_ctx_get(type) == arg);
-    keel_ctx_pop(type);
-    CHECK(keel_ctx_get(type) == NULL);
+    CHECK(keel_evidence_manager_get(type) == arg);
+    keel_evidence_ctx_pop(&binding.frame, &binding.cleanup);
+    CHECK(keel_evidence_manager_get(type) == NULL);
 }
 
 static void test_carrier_scope_reuse(void) {
