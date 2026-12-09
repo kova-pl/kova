@@ -5,6 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = ROOT / ".github/workflows/release.yml"
 NIGHTLY_WORKFLOW = ROOT / ".github/workflows/nightly.yml"
+NIGHTLY_YEAR_BOUNDARY_STAMPS = ("19000101", "190001010000", "20991231", "209912312359")
 VERSION = "v0.4.4"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 REPOSITORY = "kova-pl/kova"
@@ -172,8 +173,8 @@ class ManifestTests(unittest.TestCase):
                          records[archive_name(rc, "linux-aarch64")])
 
     def test_nightly_manifest_accepts_semver_dated_and_rolling_tags(self):
-        for nightly in ("v0.4.4-nightly.20261205", "v0.4.4-nightly.202612091435"):
-            stamp = nightly.rsplit(".", 1)[1]
+        for stamp in ("20261205", "202612091435", *NIGHTLY_YEAR_BOUNDARY_STAMPS):
+            nightly = f"{VERSION}-nightly.{stamp}"
             self.reset(nightly)
             for release_tag in (nightly, f"nightly-{stamp}", "nightly"):
                 with self.subTest(nightly=nightly, release_tag=release_tag):
@@ -223,7 +224,7 @@ class ManifestTests(unittest.TestCase):
                 self.assertEqual(list(self.directory.iterdir()), [])
 
     def test_nightly_manifests_share_assets_across_three_tags(self):
-        for stamp in ("20261205", "202612091435", "202402292359"):
+        for stamp in ("20261205", "202612091435", "202402292359", *NIGHTLY_YEAR_BOUNDARY_STAMPS):
             nightly = f"v0.4.4-nightly.{stamp}"
             with self.subTest(stamp=stamp):
                 self.reset(nightly)
@@ -399,7 +400,7 @@ class LayoutTests(unittest.TestCase):
                 values[key] = value
             return result, values
 
-        for stamp in ("20261209", "202612091435", "202402292359"):
+        for stamp in ("20261209", "202612091435", "202402292359", *NIGHTLY_YEAR_BOUNDARY_STAMPS):
             with self.subTest(stamp=stamp):
                 result, values = resolve(stamp)
                 self.assertEqual(result.returncode, 0, result.stderr)
