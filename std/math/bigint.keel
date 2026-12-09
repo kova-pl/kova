@@ -628,3 +628,259 @@ impl BigInt {
 
     pub fn bit_not(self) -> BigInt { return self.bit_xor(BigInt.from_i64(-1)) }
 }
+
+// The public modulus determines every scratch length and the multiplication
+// path. For an odd modulus, inverse is -modulus[0]^-1 modulo 2^32.
+struct ModularScratch {
+    words: BigUint,
+    accumulator: BigUint,
+    candidate: BigUint,
+    inverse: u32,
+}
+
+impl ModularScratch {
+    fn create(modulus: BigUint) -> ModularScratch {
+        let n = modulus.count
+        let low = modulus.word(0)
+        if (low & 1) == 0 {
+            return ModularScratch {
+                words: BigUint.with_len(n + 1),
+                accumulator: BigUint.with_len(n),
+                candidate: BigUint.with_len(n),
+                inverse: 0,
+            }
+        }
+        let two: u32 = 2
+        let mut inverse: u32 = 1
+        let mut i = 0
+        while i < 5 {
+            inverse = inverse.wrapping_mul(two.wrapping_sub(low.wrapping_mul(inverse)))
+            i += 1
+        }
+        return ModularScratch {
+            words: BigUint.with_len(2 * n + 1),
+            accumulator: BigUint.zero(),
+            candidate: BigUint.zero(),
+            inverse: (~inverse).wrapping_add(1),
+        }
+    }
+
+    fn release(self) -> void {
+        self.words.release()
+        self.accumulator.release()
+        self.candidate.release()
+    }
+}
+
+fn ct_mask(bit: u32) -> u32 {
+    let zero: u32 = 0
+    return zero.wrapping_sub(bit)
+}
+
+// The operands and result of a ladder step retain exactly modulus.count
+// limbs. Keep all flags and carry propagation in arithmetic.
+fn ct_swap(a: BigUint, b: BigUint, mask: u32) -> (BigUint, BigUint) {
+    let mut left = a
+    let mut right = b
+    let mut i = 0
+    while i < a.count {
+        let x = left.word(i)
+        let y = right.word(i)
+        let difference = (x ^ y) & mask
+        left.put(i, x ^ difference)
+        right.put(i, y ^ difference)
+        i += 1
+    }
+    return (left, right)
+}
+
+impl BigUint {
+    // Public base and modulus. The exponent is a caller-padded, fixed-width,
+    // little-endian slice of 32-bit words. Its length is public and every bit
+    // takes the same ladder steps, including leading zeros. After the ladder,
+    // normalization exposes the length of the returned public residue.
+    pub fn mod_pow_ct(self, exponent: []u32, modulus: BigUint) -> Result[BigUint, BigIntErr] {
+        if modulus.is_zero() { return Err(BigIntErr.DivisionByZero) }
+        if modulus.eq(BigUint.one()) { return Ok(BigUint.zero()) }
+
+        let scratch = ModularScratch.create(modulus)
+        defer { scratch.release() }
+        let n = modulus.count
+        let mut r0 = BigUint.with_len(n)
+        let mut r1 = BigUint.with_len(n)
+        if scratch.inverse != 0 {
+            let radix = BigUint.one().shl(32 * n)
+            defer { radix.release() }
+            let shifted = self.shl(32 * n)
+            defer { shifted.release() }
+            r0.load_fixed(try radix.mod(modulus))
+            r1.load_fixed(try shifted.mod(modulus))
+        } else {
+            r0.put(0, 1)
+            r1.load_fixed(try self.mod(modulus))
+        }
+
+        let mut i = exponent.len
+        while i > 0 {
+            i -= 1
+            let word = exponent[i]
+            let mut bit: u32 = 32
+            while bit > 0 {
+                bit -= 1
+                let mask = ct_mask((word >> bit) & 1)
+                let (left, right) = ct_swap(r0, r1, mask)
+                r0 = left
+                r1 = right
+                r1.ct_product(r0, r1, modulus, scratch)
+                r0.ct_product(r0, r0, modulus, scratch)
+                let (next0, next1) = ct_swap(r0, r1, mask)
+                r0 = next0
+                r1 = next1
+            }
+        }
+        r1.release()
+        if scratch.inverse != 0 { r0.ct_product(r0, BigUint.one(), modulus, scratch) }
+        return Ok(r0.normalize())
+    }
+
+    fn load_fixed(mut self, value: BigUint) -> void {
+        let mut i = 0
+        while i < self.count {
+            self.put(i, value.word(i))
+            i += 1
+        }
+        value.release()
+    }
+
+    fn clear_fixed(mut self) -> void {
+        let mut i = 0
+        while i < self.count {
+            self.put(i, 0)
+            i += 1
+        }
+    }
+
+    fn ct_product(mut self, a: BigUint, b: BigUint, modulus: BigUint, scratch: ModularScratch) -> void {
+        if scratch.inverse != 0 {
+            self.montgomery_product(a, b, modulus, scratch)
+        } else {
+            self.even_mod_product(a, b, modulus, scratch)
+        }
+    }
+
+    // input[offset..offset+n+1] is below 2*modulus. Compute the difference,
+    // then select it only if the subtraction did not borrow.
+    fn ct_reduce(mut self, input: BigUint, offset: i64, modulus: BigUint) -> void {
+        let n = modulus.count
+        let mut borrow: u64 = 0
+        let mut i = 0
+        while i < n {
+            let difference = builtin.to[u64](input.word(offset + i))
+                .wrapping_sub(builtin.to[u64](modulus.word(i)).wrapping_add(borrow))
+            self.put(i, builtin.truncate[u32](difference))
+            borrow = difference >> 63
+            i += 1
+        }
+        let high = builtin.to[u64](input.word(offset + n)).wrapping_sub(borrow)
+        let keep_input = ct_mask(builtin.truncate[u32](high >> 63))
+        i = 0
+        while i < n {
+            let original = input.word(offset + i)
+            let reduced = self.word(i)
+            self.put(i, reduced ^ ((original ^ reduced) & keep_input))
+            i += 1
+        }
+    }
+
+    // Compute a*b/R modulo an odd modulus, R = 2^(32*n). Write the result
+    // only after reading the operands so an output can alias either operand.
+    fn montgomery_product(mut self, a: BigUint, b: BigUint, modulus: BigUint, scratch: ModularScratch) -> void {
+        let n = modulus.count
+        let mut words = scratch.words
+        words.clear_fixed()
+        let mut i = 0
+        while i < n {
+            let factor = builtin.to[u64](a.word(i))
+            let carry = words.accumulate_product(i, factor, b, n)
+            words.put(i + n, builtin.truncate[u32](carry))
+            i += 1
+        }
+
+        i = 0
+        while i < n {
+            let factor = builtin.to[u64](words.word(i).wrapping_mul(scratch.inverse))
+            let mut carry = words.accumulate_product(i, factor, modulus, n)
+            let mut j = i + n
+            while j <= 2 * n {
+                let sum = builtin.to[u64](words.word(j)).wrapping_add(carry)
+                words.put(j, builtin.truncate[u32](sum))
+                carry = sum >> 32
+                j += 1
+            }
+            i += 1
+        }
+        self.ct_reduce(words, n, modulus)
+    }
+
+    fn accumulate_product(mut self, offset: i64, factor: u64, b: BigUint, count: i64) -> u64 {
+        let mut carry: u64 = 0
+        let mut i = 0
+        while i < count {
+            let sum = factor.wrapping_mul(builtin.to[u64](b.word(i)))
+                .wrapping_add(builtin.to[u64](self.word(offset + i))).wrapping_add(carry)
+            self.put(offset + i, builtin.truncate[u32](sum))
+            carry = sum >> 32
+            i += 1
+        }
+        return carry
+    }
+
+    // Even moduli use fixed-width double-and-add with the same masked select.
+    fn even_mod_product(mut self, a: BigUint, b: BigUint, modulus: BigUint, scratch: ModularScratch) -> void {
+        let n = modulus.count
+        let mut accumulator = scratch.accumulator
+        let mut candidate = scratch.candidate
+        accumulator.clear_fixed()
+        let mut bit = 32 * n
+        while bit > 0 {
+            bit -= 1
+            accumulator.ct_add_mod(accumulator, accumulator, modulus, scratch.words)
+            candidate.ct_add_mod(accumulator, a, modulus, scratch.words)
+            let mask = ct_mask(b.bit(bit))
+            let mut i = 0
+            while i < n {
+                let current = accumulator.word(i)
+                accumulator.put(i, current ^ ((candidate.word(i) ^ current) & mask))
+                i += 1
+            }
+        }
+        let mut i = 0
+        while i < n {
+            self.put(i, accumulator.word(i))
+            i += 1
+        }
+    }
+
+    fn ct_add_mod(mut self, a: BigUint, b: BigUint, modulus: BigUint, scratch: BigUint) -> void {
+        let n = modulus.count
+        let mut words = scratch
+        let mut carry: u64 = 0
+        let mut i = 0
+        while i < n {
+            let sum = builtin.to[u64](a.word(i)).wrapping_add(builtin.to[u64](b.word(i))).wrapping_add(carry)
+            words.put(i, builtin.truncate[u32](sum))
+            carry = sum >> 32
+            i += 1
+        }
+        words.put(n, builtin.truncate[u32](carry))
+        self.ct_reduce(words, 0, modulus)
+    }
+}
+
+impl BigInt {
+    pub fn mod_pow_ct(self, exponent: []u32, modulus: BigInt) -> Result[BigInt, BigIntErr] {
+        let base = try self.mod_magnitude(modulus.magnitude)
+        defer { base.release() }
+        return Ok(signed(try base.mod_pow_ct(exponent, modulus.magnitude), false))
+    }
+}
