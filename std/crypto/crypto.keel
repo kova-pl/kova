@@ -521,13 +521,6 @@ pub fn ct_eq(a: String, b: String) -> bool {
     return difference == 0
 }
 
-fn crypto_byte(text: String, index: i64) -> i64 {
-    if index < 0 || index >= text.len {
-        return -1
-    }
-    return unsafe { keel_str_byte_at(text, index) }
-}
-
 pub struct SecretBytes {
     value: ByteString,
 }
@@ -707,35 +700,72 @@ pub fn open(key: ByteBuffer, nonce: ByteBuffer, aad: ByteBuffer, ciphertext_with
     return chacha20_poly1305(0, key, nonce, aad, ciphertext_with_tag)
 }
 
-extern "C" fn keel_crypto_jwt_signature(input: String, length: i64, secret: String, secret_len: i64, out: i64) -> i32
-extern "C" fn keel_crypto_jwt_verify_signature(token: String, token_len: i64, input_len: i64, secret: String, secret_len: i64) -> i32
-extern "C" fn keel_crypto_jwt_find_dot(text: String, length: i64, start: i64) -> i64
-extern "C" fn keel_crypto_jwt_base64url(encode: i32, text: String, length: i64, start: i64, end: i64, out: i64) -> i32
-extern "C" fn keel_crypto_jwt_compare_date(raw: String, length: i64, now: i64) -> i32
-
-fn jwt_byte(text: String, index: i64) -> i64 {
-    return crypto_byte(text, index)
+// Translate the RFC 4648 alphabet and delegate the binary conversion and
+// canonical pad-bit validation to std.encoding.
+fn jwt_base64url_encode(input: ByteString) -> Result[String, CryptoErr] {
+    let padded = base64_encode_bytes(input)
+    let view = ByteString.from_str(padded)
+    let buffer = try crypto_buffer(view.len())
+    defer buffer.destroy()
+    for i in 0..view.len() {
+        let byte = view.at(i) ?? 0
+        if byte == 61 { break }
+        let symbol: u8 = if byte == 43 { 45 } else if byte == 47 { 95 } else { byte }
+        buffer.push_byte(symbol) catch { return Err(CryptoErr.System) }
+    }
+    let text = buffer.to_str() catch { return Err(CryptoErr.System) }
+    return Ok(text)
 }
 
-fn jwt_base64url_text(encode: i32, text: String, start: i64, end: i64) -> Result[String, CryptoErr] {
-    let count = end - start
-    if encode != 0 && count > 6917529027641081855 { return Err(CryptoErr.InvalidArgument) }
-    let capacity = if encode != 0 {
-        count / 3 * 4 + (if count % 3 == 0 { 0 } else { count % 3 + 1 })
-    } else {
-        count / 4 * 3 + count % 4 * 3 / 4
+fn jwt_base64url_decode(input: String) -> Result[String, CryptoErr] {
+    let view = ByteString.from_str(input)
+    let length = view.len()
+    if length % 4 == 1 || length > 9223372036854775804 { return Err(CryptoErr.InvalidToken) }
+    let padded = (length + 3) / 4 * 4
+    let buffer = try crypto_buffer(padded)
+    defer buffer.destroy()
+    for i in 0..length {
+        let byte = view.at(i) ?? 0
+        let symbol: u8 = match byte {
+            45 => 43,
+            95 => 47,
+            43 => { return Err(CryptoErr.InvalidToken) },
+            47 => { return Err(CryptoErr.InvalidToken) },
+            61 => { return Err(CryptoErr.InvalidToken) },
+            _ => byte,
+        }
+        buffer.push_byte(symbol) catch { return Err(CryptoErr.System) }
     }
-    let bytes = try crypto_buffer(capacity)
-    defer bytes.destroy()
-    let status = unsafe { keel_crypto_jwt_base64url(encode, text, text.len, start, end, bytes.runtime_handle()) }
-    if status != 0 { return Err(CryptoErr.InvalidToken) }
-    let utf8 = bytes.to_str() catch { return Err(CryptoErr.InvalidToken) }
-    return Ok(utf8)
+    for i in length..padded {
+        buffer.push_byte(61) catch { return Err(CryptoErr.System) }
+    }
+    let text = buffer.to_str() catch { return Err(CryptoErr.InvalidToken) }
+    let decoded = base64_decode(text) catch { return Err(CryptoErr.InvalidToken) }
+    return Ok(decoded.as_text() ?? { return Err(CryptoErr.InvalidToken) })
+}
+
+fn jwt_find_dot(input: String, start: i64) -> i64 {
+    let view = ByteString.from_str(input)
+    for i in start..view.len() {
+        if view.at(i) == Some(46) { return i }
+    }
+    return -1
+}
+
+fn jwt_signature(input: String, secret: String) -> Result[String, CryptoErr] {
+    let digest = hmac_sha256(ByteString.from_str(secret), ByteString.from_str(input))
+    let words = hash_block(digest, zero_hash_words())
+    let buffer = try crypto_buffer(32)
+    defer buffer.destroy()
+    for i in 0..32 {
+        buffer.push_byte(digest_byte(words, i)) catch { return Err(CryptoErr.System) }
+    }
+    return jwt_base64url_encode(ByteString.from_bytes(buffer))
 }
 
 fn jwt_validate_object(json: String) -> Result[void, CryptoErr] {
     let root = json_get_path(json, "$") catch { return Err(CryptoErr.InvalidToken) }
-    if jwt_byte(root.raw(), 0) != 123 { return Err(CryptoErr.InvalidToken) }
+    if ByteString.from_str(root.raw()).at(0) != Some(123) { return Err(CryptoErr.InvalidToken) }
     return Ok(void)
 }
 
@@ -760,14 +790,90 @@ fn jwt_validate_header(header: String) -> Result[void, CryptoErr] {
     return Ok(void)
 }
 
+fn jwt_digit(byte: u8) -> bool {
+    return byte >= 48 && byte <= 57
+}
+
+// Compare a JSON number to a positive Unix second without rounding through f64.
+fn jwt_compare_date(raw: String, now: i64) -> Result[i64, CryptoErr] {
+    let text = ByteString.from_str(raw)
+    let length = text.len()
+    let negative = text.at(0) == Some(45)
+    let start = if negative { 1 } else { 0 }
+    let mut at = start
+    while jwt_digit(text.at(at) ?? 0) { at += 1 }
+    let whole = at - start
+    if whole == 0 || (whole > 1 && text.at(start) == Some(48)) {
+        return Err(CryptoErr.InvalidToken)
+    }
+    if text.at(at) == Some(46) {
+        at += 1
+        let fraction = at
+        while jwt_digit(text.at(at) ?? 0) { at += 1 }
+        if fraction == at { return Err(CryptoErr.InvalidToken) }
+    }
+    let mantissa_end = at
+    let mut exponent = 0
+    let marker = text.at(at)
+    if marker == Some(101) || marker == Some(69) {
+        at += 1
+        let down = text.at(at) == Some(45)
+        if down || text.at(at) == Some(43) { at += 1 }
+        if !jwt_digit(text.at(at) ?? 0) { return Err(CryptoErr.InvalidToken) }
+        // An exponent beyond the input length plus all Unix-second digits
+        // cannot change the ordering.
+        let limit = if length > 9223372036854775787 { 9223372036854775807 } else { length + 20 }
+        while jwt_digit(text.at(at) ?? 0) {
+            let digit = builtin.to[i64](text.at(at) ?? 0) - 48
+            exponent = if exponent > (limit - digit) / 10 { limit } else { exponent * 10 + digit }
+            at += 1
+        }
+        if down { exponent = -exponent }
+    }
+    if at != length { return Err(CryptoErr.InvalidToken) }
+    if negative { return Ok(-1) }
+
+    let mut first = start
+    let mut places = whole
+    while first < mantissa_end {
+        let byte = text.at(first) ?? 0
+        if byte == 48 { places -= 1 } else if byte != 46 { break }
+        first += 1
+    }
+    if first == mantissa_end { return Ok(-1) }
+    let Some(decimal_places) = places.checked_add(exponent) else {
+        return Ok(if exponent > 0 { 1 } else { -1 })
+    }
+
+    let mut divisor = 1
+    let mut digits = 1
+    while now / divisor >= 10 {
+        divisor *= 10
+        digits += 1
+    }
+    if decimal_places != digits { return Ok(if decimal_places < digits { -1 } else { 1 }) }
+    while divisor > 0 {
+        if first < mantissa_end && text.at(first) == Some(46) { first += 1 }
+        let digit = if first < mantissa_end { builtin.to[i64](text.at(first) ?? 0) - 48 } else { 0 }
+        let expected = now / divisor % 10
+        if digit != expected { return Ok(if digit < expected { -1 } else { 1 }) }
+        first += 1
+        divisor /= 10
+    }
+    while first < mantissa_end {
+        let byte = text.at(first) ?? 0
+        if byte != 48 && byte != 46 { return Ok(1) }
+        first += 1
+    }
+    return Ok(0)
+}
+
 fn jwt_check_date(payload: String, path: String, now: i64, expiration: bool) -> Result[void, CryptoErr] {
     let claim = json_get_path(payload, path) catch err {
         if err.reason == "field not found" { return Ok(void) }
         return Err(CryptoErr.InvalidToken)
     }
-    let raw = claim.raw()
-    let ordering = unsafe { keel_crypto_jwt_compare_date(raw, raw.len, now) }
-    if ordering == 2 { return Err(CryptoErr.InvalidToken) }
+    let ordering = try jwt_compare_date(claim.raw(), now)
     if expiration && ordering <= 0 { return Err(CryptoErr.Expired) }
     if !expiration && ordering > 0 { return Err(CryptoErr.NotYetValid) }
     return Ok(void)
@@ -777,30 +883,26 @@ fn jwt_check_date(payload: String, path: String, now: i64, expiration: bool) -> 
 pub fn jwt_sign_hs256(payload_json: String, secret: String) -> Result[String, CryptoErr] {
     if secret.len == 0 { return Err(CryptoErr.InvalidArgument) }
     try jwt_validate_object(payload_json)
-    let encoded = try jwt_base64url_text(1, payload_json, 0, payload_json.len)
+    let encoded = try jwt_base64url_encode(ByteString.from_str(payload_json))
     let input = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." + encoded
-    let buffer = try crypto_buffer(43)
-    defer buffer.destroy()
-    let status = unsafe { keel_crypto_jwt_signature(input, input.len, secret, secret.len, buffer.runtime_handle()) }
-    if status != 0 { return Err(crypto_err(status)) }
-    let signature = buffer.to_str() catch { return Err(CryptoErr.System) }
+    let signature = try jwt_signature(input, secret)
     return Ok(input + "." + signature)
 }
 
 pub fn jwt_verify_hs256(token: String, secret: String, now_unix_secs: i64) -> Result[String, CryptoErr] {
     if secret.len == 0 { return Err(CryptoErr.InvalidArgument) }
-    let length = token.len
-    let first = unsafe { keel_crypto_jwt_find_dot(token, length, 0) }
+    let first = jwt_find_dot(token, 0)
     if first < 0 { return Err(CryptoErr.InvalidToken) }
-    let second = unsafe { keel_crypto_jwt_find_dot(token, length, first + 1) }
+    let second = jwt_find_dot(token, first + 1)
     if second < 0 { return Err(CryptoErr.InvalidToken) }
 
-    let header = try jwt_base64url_text(0, token, 0, first)
+    let header = try jwt_base64url_decode(token[0..first])
     try jwt_validate_header(header)
-    let status = unsafe { keel_crypto_jwt_verify_signature(token, length, second, secret, secret.len) }
-    if status != 0 { return Err(crypto_err(status)) }
+    if second == 0 || token.len - second != 44 { return Err(CryptoErr.AuthenticationFailed) }
+    let expected = try jwt_signature(token[0..second], secret)
+    if !ct_eq(expected, token[second + 1..token.len]) { return Err(CryptoErr.AuthenticationFailed) }
 
-    let payload = try jwt_base64url_text(0, token, first + 1, second)
+    let payload = try jwt_base64url_decode(token[first + 1..second])
     try jwt_validate_object(payload)
     if now_unix_secs > 0 {
         try jwt_check_date(payload, "$.exp", now_unix_secs, true)
