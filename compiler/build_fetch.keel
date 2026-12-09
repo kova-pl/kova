@@ -41,7 +41,9 @@ impl BuildCacheFs {
 pub struct FetchOptions { update: bool, offline: bool, }
 pub struct FetchGitSource { group: String, alias: String, url: String, selector: String, ref: String, }
 pub struct FetchManifest { manifest: BuildManifest, git_sources: Vec[FetchGitSource], }
-pub struct DependencySource { root: String, alias: String, package: String, manifest: BuildManifest, }
+pub struct DependencySource {
+    root: String, alias: String, package: String, manifest: BuildManifest, legacy_path_pin: bool,
+}
 
 fn fetch_clean(text: String) -> bool {
     let mut i = 0
@@ -192,15 +194,21 @@ fn fetch_legacy_references_only(dir: String, depth: i64) -> Result[bool, String]
 }
 
 fn fetch_package_digest(root: String, git: bool, legacy_path: bool) -> Result[String, String] {
+    let (hash, _) = try fetch_package_digest_sources(root, git, legacy_path)
+    return Ok(hash)
+}
+
+fn fetch_package_digest_sources(root: String, git: bool, legacy_path: bool) -> Result[(String, bool), String] {
     let real = try fetch_package_root(root, true); let fs = BuildCacheFs.open(real) catch { return Err("cannot open dependency tree") }; defer fs.destroy()
     let parent = path_dirname(real); let leaf = path_basename(real)
     let handle = unsafe { keel_fs_os_open(parent) }
     if handle == 0 { return Err("cannot enumerate dependency tree") }; defer { unsafe { keel_fs_os_destroy(handle) } }
     let files = Vec[String].new(); defer files.destroy(); try fetch_collect(real, fs, handle, leaf, ".", git, legacy_path, files, 0)
-    let mut has_manifest = false; let mut f = 0
+    let mut has_manifest = false; let mut includes_kova = false; let mut f = 0
     while f < files.len() {
         let file = files.index_get(f)
         if file == "keel.mod" || file == "mod.kova" { has_manifest = true }
+        if build_text_ends(file, ".kova") { includes_kova = true }
         f += 1
     }
     if !has_manifest { return Err("cannot enumerate package manifest") }
@@ -219,7 +227,7 @@ fn fetch_package_digest(root: String, git: bool, legacy_path: bool) -> Result[St
         framed.append_bytes(contents) catch { contents.destroy(); return Err("dependency digest exceeds memory") }
         contents.destroy(); i += 1
     }
-    return Ok("blake3-" + build_blake3_bytes(framed))
+    return Ok(("blake3-" + build_blake3_bytes(framed), includes_kova))
 }
 
 fn fetch_string(r: ManifestReader) -> Result[String, String] {
@@ -712,6 +720,7 @@ fn fetch_resolve_one(state: FetchState, declaring: String, git_root: String, dep
     let mut entry = fetch_lock_entry_new(); let mut owned = true; defer { if owned { fetch_lock_entry_destroy(entry) } }
     entry.name = dep.package; entry.lazy = dep.lazy; let empty_options = entry.options; empty_options.destroy(); entry.options = fetch_options_copy(dep.options)
     let mut source = ""; let mut nested_git = git_root; let mut pin: Option[FetchLockEntry] = None
+    let mut legacy_path_pin = false
     if dep.path != "" {
         source = try fetch_join(declaring, dep.path)
         if git_root != "" && !fetch_within(git_root, source) { return Err("path dependency escapes its Git checkout: " + dep.path) }
@@ -719,18 +728,18 @@ fn fetch_resolve_one(state: FetchState, declaring: String, git_root: String, dep
         let relative = if !state.modern { dep.path } else if state.root == source { "." } else { path_relative(state.root, source) }
         entry.url = "path:" + (try fetch_normal_path(relative))
         pin = try fetch_pin(state, dep, entry.url)
-        entry.hash = try fetch_package_digest(source, false, false)
+        let (hash, includes_kova) = try fetch_package_digest_sources(source, false, false)
+        entry.hash = hash
         if state.options.offline {
             let Some(locked) = pin else { return Err("offline path dependency has no lockfile pin: " + dep.alias) }
-            if locked.hash != entry.hash {
-                // Historical pins omitted Kova files. Check even directories the digest skips.
-                if state.modern || hpb_manifest_file(source) == "mod.kova" ||
-                    locked.hash != (try fetch_package_digest(source, false, true)) ||
-                    !(try fetch_legacy_references_only(source, 0)) {
-                    return Err("offline path dependency does not match " + (if state.modern { "kova.lock" } else { "keel.lock" }) + ": " + dep.alias)
-                }
-                entry.hash = locked.hash
+            let matches_full = locked.hash == hash
+            // A matching digest with zero Kova inputs also provides no authority to load Kova code.
+            legacy_path_pin = !state.modern && (!matches_full || !includes_kova) && hpb_manifest_file(source) != "mod.kova"
+            if (!matches_full && (!legacy_path_pin || locked.hash != (try fetch_package_digest(source, false, true)))) ||
+                (legacy_path_pin && !(try fetch_legacy_references_only(source, 0))) {
+                return Err("offline path dependency does not match " + (if state.modern { "kova.lock" } else { "keel.lock" }) + ": " + dep.alias)
             }
+            entry.hash = locked.hash
         }
     } else if dep.git != "" {
         let Some(selection) = fetch_source_for(selections, group, dep.alias) else { return Err("missing Git source selection") }
@@ -747,7 +756,7 @@ fn fetch_resolve_one(state: FetchState, declaring: String, git_root: String, dep
     if dep.hash != "" && dep.hash != entry.hash { return Err("manifest digest mismatch for " + dep.alias) }
     let parsed = match state.load_manifest {
         Some(load) => try load(source),
-        None => if hpb_manifest_file(source) == "mod.kova" { try hpb_manifest(source, "mod.kova", None) }
+        None => if !legacy_path_pin && hpb_manifest_file(source) == "mod.kova" { try hpb_manifest(source, "mod.kova", None) }
             else { try fetch_read_manifest(source) },
     }
     let package = parsed.manifest; let nested_sources = parsed.git_sources
@@ -769,7 +778,8 @@ fn fetch_resolve_one(state: FetchState, declaring: String, git_root: String, dep
     }
     i = 0
     while i < state.visiting.len() { if state.visiting.index_get(i) == source { return Err("cyclic dependency at " + source) }; i += 1 }
-    state.sources.push(DependencySource { root: source, alias: dep.alias, package: package.name, manifest: package }); package_owned = false
+    state.sources.push(DependencySource { root: source, alias: dep.alias, package: package.name, manifest: package,
+        legacy_path_pin: legacy_path_pin }); package_owned = false
     if selected < 0 {
         let index = state.result.entries.len(); state.result.entries.push(entry); state.selected.push(source); owned = false
         let dependencies = try fetch_visit(state, source, package, nested_sources, nested_git)

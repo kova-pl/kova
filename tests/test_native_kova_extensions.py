@@ -247,26 +247,29 @@ pub fn total() -> i64 {
 
 
 def legacy_path_pin(compiler, env, work):
-    root = work / "legacy-pin"
-    app = root / "app"
-    write(app, "keel.mod", '.{ name: "oldapp", deps: .{ olddep: .{ path: "../olddep" } } }\n')
-    write(app, "src/main.keel", """package oldapp
+    app = work / "legacy-pin"
+    dep = app / "src/physical"
+    write(app, "keel.mod", '.{ name: "oldapp", deps: .{ olddep: .{ path: "src/physical" } } }\n')
+    main = write(app, "src/main.keel", """package oldapp
 import olddep.lib.{value}
 fn main() -> i64 { value() - 7 }
 """)
-    write(root, "olddep/keel.mod", '.{ name: "olddep" }\n')
-    write(root, "olddep/src/lib.keel", "package olddep.lib\npub fn value() -> i64 { 7 }\n")
-    reference = write(root, "olddep/src/lib.kova", "// Reference-only Kova surface\ninvalid reference\n")
-    # The v1 legacy digest covers keel.mod and lib.keel, even with lib.kova present.
+    write(dep, "keel.mod", '.{ name: "olddep" }\n')
+    write(dep, "src/lib.keel", "package olddep.lib\npub fn value() -> i64 { 7 }\n")
+    reference = write(dep, "src/lib.kova", "// Reference-only Kova surface\ninvalid reference\n")
+    # The v1 legacy digest covers keel.mod and lib.keel.
     lock = write(app, "keel.lock", """{
   "lock_version": 1,
   "packages": [
-    {"name":"olddep","vers":"0.1.0","hash":"blake3-8705ab000f082b1b7a8343d706bc0c608c4ec43a45b0d5bb829475de953fd29b","url":"path:../olddep","lazy":false,"capabilities":[],"options":{},"deps":{}}
+    {"name":"olddep","vers":"0.1.0","hash":"blake3-8705ab000f082b1b7a8343d706bc0c608c4ec43a45b0d5bb829475de953fd29b","url":"path:src/physical","lazy":false,"capabilities":[],"options":{},"deps":{}}
   ]
 }
 """)
     original = read(lock)
     invoke(compiler, env, app, "fetch", "--offline")
+    invoke(compiler, env, app, "build")
+    # Resolving through the real dependency directory must also select lib.keel.
+    main.write_text(read(main).replace("import olddep.lib", "import physical.src.lib"), encoding="utf-8")
     invoke(compiler, env, app, "build")
     assert read(lock) == original
 
@@ -277,8 +280,13 @@ fn main() -> i64 { value() - 7 }
     invoke(compiler, env, app, "build", status=1, diagnostic=mismatch)
     reference.write_text(inert, encoding="utf-8")
 
-    added = write(root, "olddep/src/.keel-cache/extra.kova",
+    added = write(dep, "src/.keel-cache/extra.kova",
                   "// Reference-only Kova surface\npackage olddep.extra\npub fn extra() -> i64 { 1 }\n")
+    invoke(compiler, env, app, "fetch", "--offline", status=1, diagnostic=mismatch)
+    invoke(compiler, env, app, "build", status=1, diagnostic=mismatch)
+
+    # With only the excluded source present, both digest modes produce the same hash.
+    reference.unlink()
     invoke(compiler, env, app, "fetch", "--offline", status=1, diagnostic=mismatch)
     invoke(compiler, env, app, "build", status=1, diagnostic=mismatch)
     assert read(lock) == original
