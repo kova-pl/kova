@@ -73,8 +73,11 @@ class Fingerprints(unittest.TestCase):
         public = "    pub number: i64,\n"
         private = "    private_storage: STORAGE,\n"
         source = SOURCE.replace(public + private, private + public)
-        old = self.emit()["bmeta_layers"]
-        new = self.emit(source_text=source)["bmeta_layers"]
+        before = self.emit()
+        after = self.emit(source_text=source)
+        self.assertEqual(before["structs"][0]["layout_fingerprint"], after["structs"][0]["layout_fingerprint"])
+        old = before["bmeta_layers"]
+        new = after["bmeta_layers"]
         self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
         self.assertNotEqual(old["l3_entry_abi"], new["l3_entry_abi"])
 
