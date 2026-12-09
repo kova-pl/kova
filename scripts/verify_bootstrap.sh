@@ -173,6 +173,7 @@ WORK_DIR="$(mktemp -d "$BUILD_DIR/bootstrap.XXXXXXXX")"
 trap 'rm -rf -- "$WORK_DIR"' EXIT
 export TMPDIR="$WORK_DIR"
 export KEEL_BACKEND_RSP="$BUILD_DIR/keel_backend_libs.rsp"
+export KEEL_SOURCE_ROOT="$ROOT_DIR" KOVA_STD_DIR="$ROOT_DIR/std" KEEL_STD_DIR="$ROOT_DIR/std"
 cd "$WORK_DIR"
 
 hello="$ROOT_DIR/examples/hello.keel"
@@ -191,10 +192,13 @@ if [[ -f "$BUILD_DIR/CMakeCache.txt" ]]; then
     if [[ "$static_tc" == "ON" && -n "$musl_root" && -d "$musl_root/lib" ]]; then
         export KOVA_STATIC_TOOLCHAIN_SYSROOT="$musl_root/lib"
     fi
+    cgu_count="$(sed -n 's/^KOVA_BOOTSTRAP_CGU_COUNT:STRING=//p' "$BUILD_DIR/CMakeCache.txt")"
 fi
+OPT_FLAG="${2:-$OPT_FLAG}"
+export KEEL_CGU_COUNT="${KEEL_CGU_COUNT:-${cgu_count:-4}}"
 
 echo "[2/5] Functional check of public kova"
-"$BUILD_DIR/kova" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$'
+"$BUILD_DIR/kova" --version | grep -E '^kova [0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)? \(stage1 self-hosted\)$'
 "$BUILD_DIR/kova" check "$hello" --emit-sema-json | python3 -c '
 import json, sys
 snapshot = json.load(sys.stdin)
@@ -204,25 +208,40 @@ assert any(symbol["kind"] == "fn" and symbol["name"] == "main" for symbol in sna
 test "$("$BUILD_DIR/kova" run "$hello")" = "Hello, World!"
 
 # Mach-O signatures include the executable basename, and Debug maps record
-# the absolute object path. Link both stages through the same paths and leave
-# the final object at the linked path for the debugger.
+# the absolute archive path. Link both stages through the same paths and leave
+# the final archive at the linked path for the debugger.
 link_output="$WORK_DIR/kova"
-link_object="$BUILD_DIR/stage3.o"
+link_archive="$BUILD_DIR/stage3.a"
 build_stage() {
     local compiler="$1" stage="$2"
-    (cd "$ROOT_DIR" && "$compiler" build "$source" \
+    local report="$WORK_DIR/$stage.jsonl"
+    (cd "$ROOT_DIR" && KEEL_KEEP_SELF_LINK_ARCHIVE=1 KEEL_CGU_CACHE=0 KEEL_FRONTEND_CACHE=0 \
+        "$compiler" build "$source" \
         -o "$link_output" \
         --emit-kir="$WORK_DIR/bootstrap.kir" \
-        --keep-obj="$link_object" \
+        --keep-obj="$link_archive" \
         "$OPT_FLAG" \
-        --self-link)
+        --self-link --timings --format=json > "$report") || { tail -n 80 "$report"; return 1; }
+    python3 - "$report" "$KEEL_CGU_COUNT" <<'PYTHON'
+import json
+from pathlib import Path
+import sys
+
+report, requested = sys.argv[1:]
+records = [json.loads(line) for line in Path(report).read_text().splitlines() if line.startswith("{")]
+timings, = [record for record in records if "cgu_total" in record]
+total = timings["cgu_total"]
+if requested.isdecimal() and int(requested) > 1 and total != int(requested):
+    sys.exit(f"requested {requested} CGUs, emitted {total}")
+print(f"CGUs: {total}, object cache hits: {timings['cgu_hits']}")
+PYTHON
     mv -f -- "$WORK_DIR/bootstrap.kir" "$BUILD_DIR/$stage.kir"
     mv -f -- "$link_output" "$BUILD_DIR/kova-$stage"
 }
 
 echo "[3/5] public kova (Stage-1) -> kova-stage2"
 build_stage "$BUILD_DIR/kova" stage2
-mv -f -- "$link_object" "$BUILD_DIR/stage2.o"
+mv -f -- "$link_archive" "$BUILD_DIR/stage2.a"
 
 echo "[4/5] kova-stage2 -> kova-stage3"
 build_stage "$BUILD_DIR/kova-stage2" stage3
@@ -235,8 +254,8 @@ else
     SHA256_CMD=(shasum -a 256)
 fi
 "${SHA256_CMD[@]}" "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir" \
-    "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o" "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
+    "$BUILD_DIR/stage2.a" "$BUILD_DIR/stage3.a" "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
 cmp "$BUILD_DIR/stage2.kir" "$BUILD_DIR/stage3.kir"
-cmp "$BUILD_DIR/stage2.o" "$BUILD_DIR/stage3.o"
+cmp "$BUILD_DIR/stage2.a" "$BUILD_DIR/stage3.a"
 cmp "$BUILD_DIR/kova-stage2" "$BUILD_DIR/kova-stage3"
-echo "Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, objects, and executables are byte-identical"
+echo "Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, object archives, and executables are byte-identical"

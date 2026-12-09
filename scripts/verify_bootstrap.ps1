@@ -1,7 +1,9 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [string] $BuildDir
+    [string] $BuildDir,
+    [ValidateSet('0', '2', '3')]
+    [string] $Optimization
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,6 +41,20 @@ function Assert-FixedPoint {
     Invoke-CheckedNative 'fc.exe' @('/b', $Stage2File, $Stage3File)
 }
 
+function Build-Stage {
+    param([string] $Compiler, [string] $Kir)
+
+    $report = Invoke-CheckedNative $Compiler @('build', $compilerSource, '-o', $linkOutput,
+        "--emit-kir=$Kir", "--keep-obj=$linkArchive", $optFlag, '--self-link', '--timings', '--format=json')
+    $timings = $report | Where-Object { $_ -match '^\{' } | ConvertFrom-Json |
+        Where-Object { $null -ne $_.cgu_total }
+    if ($null -eq $timings -or ($env:KEEL_CGU_COUNT -match '^[0-9]+$' -and
+            [long]$env:KEEL_CGU_COUNT -gt 1 -and $timings.cgu_total -ne [long]$env:KEEL_CGU_COUNT)) {
+        throw "Requested $env:KEEL_CGU_COUNT CGUs, emitted $($timings.cgu_total)."
+    }
+    Write-Host "CGUs: $($timings.cgu_total), object cache hits: $($timings.cgu_hits)"
+}
+
 $rootDir = Split-Path -Parent $PSScriptRoot
 if (-not $BuildDir) {
     $BuildDir = Join-Path $rootDir 'build/windows-x64-release'
@@ -54,8 +70,8 @@ $stage2 = Join-Path $BuildDir 'kova-stage2.exe'
 $stage3 = Join-Path $BuildDir 'kova-stage3.exe'
 $kir2 = Join-Path $BuildDir 'stage2.kir'
 $kir3 = Join-Path $BuildDir 'stage3.kir'
-$obj2 = Join-Path $BuildDir 'stage2.o'
-$obj3 = Join-Path $BuildDir 'stage3.o'
+$archive2 = Join-Path $BuildDir 'stage2.a'
+$archive3 = Join-Path $BuildDir 'stage3.a'
 $compilerSource = Join-Path $rootDir 'compiler/kova_s1.keel'
 $hello = Join-Path $rootDir 'examples/hello.keel'
 
@@ -66,20 +82,37 @@ Invoke-CheckedNative 'fc.exe' @('/b', $stage1, $alias)
 $workDir = Join-Path $BuildDir ('bootstrap-' + [guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $workDir | Out-Null
 $linkOutput = Join-Path $workDir 'kova.exe'
-$linkObject = Join-Path $workDir 'kova.o'
+$linkArchive = $archive3
 $optFlag = '--release'
-if (Select-String -LiteralPath (Join-Path $BuildDir 'CMakeCache.txt') -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$') {
+$cmakeCache = Join-Path $BuildDir 'CMakeCache.txt'
+if ($Optimization) {
+    $optFlag = "--opt=$Optimization"
+}
+elseif (Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$') {
     $optFlag = '--opt=0'
 }
-$priorTmp = $env:TMP
-$priorTemp = $env:TEMP
-$env:TMP = $workDir
-$env:TEMP = $workDir
+$cachedCount = Select-String -LiteralPath $cmakeCache -Pattern '^KOVA_BOOTSTRAP_CGU_COUNT:STRING=(.+)$'
+$cguCount = if ($env:KEEL_CGU_COUNT) { $env:KEEL_CGU_COUNT }
+    elseif ($cachedCount) { $cachedCount.Matches[0].Groups[1].Value }
+    else { '4' }
+$settings = @{
+    TMP = $workDir
+    TEMP = $workDir
+    KEEL_CGU_COUNT = $cguCount
+    KEEL_KEEP_SELF_LINK_ARCHIVE = '1'
+    KEEL_CGU_CACHE = '0'
+    KEEL_FRONTEND_CACHE = '0'
+}
+$priorSettings = @{}
+foreach ($name in $settings.Keys) {
+    $priorSettings[$name] = [Environment]::GetEnvironmentVariable($name)
+    [Environment]::SetEnvironmentVariable($name, $settings[$name])
+}
 Push-Location -LiteralPath $workDir
 try {
     Write-Host '[2/5] Functional check of public kova'
     $version = Invoke-CheckedNative $stage1 @('--version')
-    if ($version -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
+    if ($version -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)? \(stage1 self-hosted\)$') {
         throw "Unexpected version from the public compiler: $version"
     }
     Write-Host $version
@@ -91,28 +124,26 @@ try {
     Assert-Hello $stage1 $hello
 
     Write-Host '[3/5] public kova (Stage-1) -> kova-stage2'
-    Invoke-CheckedNative $stage1 @('build', $compilerSource, '-o', $linkOutput,
-        "--emit-kir=$kir2", "--keep-obj=$linkObject", $optFlag, '--self-link')
+    Build-Stage $stage1 $kir2
     Move-Item -LiteralPath $linkOutput -Destination $stage2 -Force
-    Move-Item -LiteralPath $linkObject -Destination $obj2 -Force
+    Move-Item -LiteralPath $linkArchive -Destination $archive2 -Force
 
     Write-Host '[4/5] kova-stage2 -> kova-stage3'
-    Invoke-CheckedNative $stage2 @('build', $compilerSource, '-o', $linkOutput,
-        "--emit-kir=$kir3", "--keep-obj=$linkObject", $optFlag, '--self-link')
+    Build-Stage $stage2 $kir3
     Move-Item -LiteralPath $linkOutput -Destination $stage3 -Force
-    Move-Item -LiteralPath $linkObject -Destination $obj3 -Force
     Assert-Hello $stage3 $hello
 
     Write-Host '[5/5] Fixed-point SHA-256 and byte comparison'
     Assert-FixedPoint $kir2 $kir3
-    Assert-FixedPoint $obj2 $obj3
+    Assert-FixedPoint $archive2 $archive3
     Assert-FixedPoint $stage2 $stage3
 }
 finally {
     Pop-Location
-    $env:TMP = $priorTmp
-    $env:TEMP = $priorTemp
+    foreach ($name in $priorSettings.Keys) {
+        [Environment]::SetEnvironmentVariable($name, $priorSettings[$name])
+    }
     Remove-Item -LiteralPath $workDir -Recurse -Force
 }
 
-Write-Host 'Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, objects, and executables are byte-identical'
+Write-Host 'Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, object archives, and executables are byte-identical'

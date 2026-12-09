@@ -234,8 +234,8 @@ seed_publication "$ROOT_DIR/bootstrap"
 echo "[1/5] Verifying the Stage-1 -> Stage-2 == Stage-3 fixed point..."
 bash "$ROOT_DIR/scripts/verify_bootstrap.sh" "$BUILD_DIR"
 
-if [[ ! -f "$BUILD_DIR/stage2.kir" || ! -f "$BUILD_DIR/stage2.o" ]]; then
-    echo "error: expected $BUILD_DIR/stage2.kir and $BUILD_DIR/stage2.o from verify_bootstrap.sh" >&2
+if [[ ! -f "$BUILD_DIR/stage2.kir" || ! -f "$BUILD_DIR/stage2.a" ]]; then
+    echo "error: expected $BUILD_DIR/stage2.kir and $BUILD_DIR/stage2.a from verify_bootstrap.sh" >&2
     exit 1
 fi
 
