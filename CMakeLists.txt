@@ -1968,7 +1968,7 @@ endforeach()
 keel_source_path(_keel_task_local_test "${CMAKE_CURRENT_SOURCE_DIR}/tests/stage1_conformance/task_local_test")
 foreach(_opt IN ITEMS 0 3)
     add_test(NAME kova_task_local_O${_opt}
-        COMMAND "${_keel_public_exe}" run --opt=${_opt} "${_keel_task_local_test}")
+        COMMAND "${_keel_public_exe}" test --opt=${_opt} "${_keel_task_local_test}")
     set_tests_properties(kova_task_local_O${_opt} PROPERTIES TIMEOUT 120)
 endforeach()
 

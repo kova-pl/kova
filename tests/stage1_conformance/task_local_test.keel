@@ -1,7 +1,7 @@
 import std.err.{isolate}
 import std.obs.{Logger, LogFields, LogLevel, with_log_fields}
 import std.sync.{Completion}
-import std.task.{Local, TaskMgr, cancel_current, deadline, is_cancelled, request_id, scope, trace_id}
+import std.task.{Local, LocalValue, TaskMgr, cancel_current, deadline, is_cancelled, request_id, scope, trace_id}
 import std.time.{MonoInstant}
 import std.text.{contains}
 
@@ -13,6 +13,7 @@ fn fail(slot: Local[i64]) -> Result[i64, i64] {
     return Err(slot.get_or(-1))
 }
 
+@test("lexical task-local bindings restore on return, error, and trap")
 fn lexical() -> void {
     let slot = Local[i64].create()
     let other = Local[i64].create()
@@ -43,6 +44,7 @@ fn lexical() -> void {
     assert_msg(slot.get().is_none(), "outer binding restored")
 }
 
+@test("parallel siblings inherit independent snapshots and scoped cancellation")
 fn parallel() -> void {
     let slot = request_id()
     let ready = Completion.create()
@@ -83,6 +85,7 @@ fn parallel() -> void {
     assert_msg(!is_cancelled(), "sibling cancellation stays in the child")
 }
 
+@test("a snapshot survives the parent's binding")
 fn deferred_start() -> void {
     let slot = request_id()
     let mgr = TaskMgr.local(1)
@@ -96,6 +99,7 @@ fn deferred_start() -> void {
     assert_msg(mgr.join(0), "deferred child joined")
 }
 
+@test("logging includes scoped trace and typed fields")
 fn logging() -> void {
     let logger = Logger.create(LogLevel.Info)
     let ambient = LogFields.empty().str("request", "scoped").int("status", 7).bool_val("cached", true)
@@ -111,10 +115,23 @@ fn logging() -> void {
     assert_msg(!contains(logger.info_line("unscoped", LogFields.empty()), "\"request\""), "logging scope restored")
 }
 
-fn main() -> i64 {
-    lexical()
-    parallel()
-    deferred_start()
-    logging()
-    return 0
+struct Language {
+    tag: String,
+}
+
+impl LocalValue for Language {
+    fn encode_local(self) -> String { return self.tag }
+    fn decode_local(value: String) -> Language { return Language { tag: value } }
+}
+
+@test("task locals preserve unsigned bounds and support user codecs")
+fn typed_values() -> void {
+    let bits = Local[u64].create()
+    let maximum: u64 = 18446744073709551615
+    assert_msg(bits.with(maximum, || { return bits.get_or(0) }) == maximum, "unsigned value round-trips")
+    let language = Local[Language].create()
+    let current = language.with(Language { tag: "en-GB" }, || {
+        return language.get_or(Language { tag: "en" })
+    })
+    assert_msg(current.tag == "en-GB" && language.get().is_none(), "custom immutable value round-trips")
 }
