@@ -76,7 +76,7 @@ package dep
 pub trait Measure { fn measure(self) -> i64 }
 pub enum Choice { Number(i64) }
 pub struct Value { pub number: i64 }
-impl Measure for Value { fn measure(self) -> i64 { return self.number } }
+impl Measure for Value { pub fn measure(self) -> i64 { return self.number } }
 """)
         source = """\
 @qualified_imports
@@ -189,11 +189,12 @@ fn main() { print_i64(a.parse() + a_b.parse() + a.b_c() + a_b.c()) }
 @qualified_imports
 package a
 struct Hidden { data: i32 }
-@invariant(true)
-pub struct T { secret: Hidden, pub value: i64 }
-@invariant(true)
+@invariant(self.value > 0)
+pub struct T { secret: Hidden, pad: i64, pub value: i64 }
+@invariant(self.value > 0)
 pub struct Sealed { pub value: i64 }
-pub fn checked(value: i64) -> T { return T { secret: Hidden { data: 1 }, value: value } }
+pub fn checked(value: i64) -> T { return T { secret: Hidden { data: 1 }, pad: 0, value: value } }
+pub fn checked_forward(value: i64) -> T { return checked(value) }
 """, object_file=True)
         b = self.package_artifact("b", """\
 @qualified_imports
