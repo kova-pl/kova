@@ -19,6 +19,29 @@ fn outer(ok: bool) -> Result[i64, i64] {
     return Ok(value)
 }
 
+fn tail_origin() -> Result[i64, i64] {
+    Err(23)
+}
+
+fn propagate_tail() -> Result[i64, i64] {
+    let value = tail_origin()?
+    Ok(value)
+}
+
+fn propagate_closure_tail(block_body: bool) -> Result[i64, i64] {
+    let block = || -> Result[i64, i64] { Err(29) }
+    let expression = || -> Result[i64, i64] Err(31)
+    if block_body { return Ok(block()?) }
+    Ok(expression()?)
+}
+
+fn assert_two_new_sites(previous: u32) {
+    let propagation = unsafe { keel_obs_err_breadcrumb_at(0) }
+    let origin = unsafe { keel_obs_err_breadcrumb_at(1) }
+    assert_msg(propagation != 0 && origin != 0 && propagation != origin, "tail and caller record distinct sites")
+    assert_eq(unsafe { keel_obs_err_breadcrumb_at(2) }, previous)
+}
+
 @test("err_propagation_records_only_errors")
 fn test_propagation_records_only_errors() {
     let success = outer(true) catch { assert_msg(false, "unexpected error"); return }
@@ -41,4 +64,22 @@ fn test_propagation_records_only_errors() {
     assert_eq(unsafe { keel_obs_err_breadcrumb_at(1) }, middle_site)
     assert_eq(unsafe { keel_obs_err_breadcrumb_at(2) }, origin_site)
     assert_eq(unsafe { keel_obs_err_breadcrumb_at(3) }, 0)
+}
+
+@test("err_tail_origins_record_in_functions_and_closures")
+fn test_tail_origins() {
+    let before_function = unsafe { keel_obs_err_breadcrumb_at(0) }
+    let Err(function_error) = propagate_tail() else { assert_msg(false, "expected function error"); return }
+    assert_eq(function_error, 23)
+    assert_two_new_sites(before_function)
+
+    let before_block = unsafe { keel_obs_err_breadcrumb_at(0) }
+    let Err(block_error) = propagate_closure_tail(true) else { assert_msg(false, "expected block closure error"); return }
+    assert_eq(block_error, 29)
+    assert_two_new_sites(before_block)
+
+    let before_expression = unsafe { keel_obs_err_breadcrumb_at(0) }
+    let Err(expression_error) = propagate_closure_tail(false) else { assert_msg(false, "expected expression closure error"); return }
+    assert_eq(expression_error, 31)
+    assert_two_new_sites(before_expression)
 }
