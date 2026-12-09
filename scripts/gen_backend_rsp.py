@@ -219,8 +219,14 @@ def validate_static_response(response):
     def reject(entry):
         raise ValueError(f"static toolchain mode forbids shared backend input {entry!r} in {response}")
 
-    for entry in arguments(response, set()):
+    entries = iter(arguments(response, set()))
+    for entry in entries:
+        if entry == "-l":
+            entry += next(entries, "")
         if shared_input.search(entry) or entry in {"-Bdynamic", "-dy", "-call_shared"}:
+            reject(entry)
+        # Backend libraries must name archives explicitly: -l lookup can select a shared library.
+        if re.match(r"-l(?:LLVM|LLD|keel_llvm_bridge$)", entry, re.IGNORECASE):
             reject(entry)
         if entry.startswith("-"):
             continue

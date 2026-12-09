@@ -303,6 +303,37 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 rsp.write_text(f'"{self.work / "libkeel_llvm_bridge.a"}"\n', encoding="utf-8")
                 self.configure(build, *options, f"-D{mode}=ON")
 
+    def test_static_response_rejects_backend_library_flags(self):
+        script = ROOT / "scripts/gen_backend_rsp.py"
+        rsp = self.work / "backend.rsp"
+        nested = self.work / "nested backend.rsp"
+        for flag in (
+            "-lLLVM", "-lLLVM-23", "-lLLVMCore", "-lLLD", "-llldELF",
+            "-lkeel_llvm_bridge", "-l LLVM", "-l keel_llvm_bridge",
+            "-l:libLLVM.so.23", "-l:libkeel_llvm_bridge.dylib",
+            "-l:backend.dll", "-l:backend.tbd",
+        ):
+            for indirect in (False, True):
+                with self.subTest(flag=flag, indirect=indirect):
+                    nested.write_text(flag + "\n", encoding="utf-8")
+                    rsp.write_text(f'"@{nested}"\n' if indirect else flag + "\n", encoding="utf-8")
+                    result = self.command(
+                        sys.executable, script, "--validate-static-response", rsp, succeeds=False,
+                    )
+                    self.assertIn("forbids shared backend input", result.stderr)
+                    self.assertIn(flag.split()[-1], result.stderr)
+
+    def test_static_response_allows_system_and_archive_library_flags(self):
+        script = ROOT / "scripts/gen_backend_rsp.py"
+        rsp = self.work / "backend.rsp"
+        rsp.write_text(
+            "-lSystem -lm -lpthread -ldl -lz -lzstd -lcurses -lncurses "
+            "-lc++ -lstdc++ -lrt -lc -l m "
+            "-l:libLLVM.a -l:libLLD.a -l:libkeel_llvm_bridge.a -l :libLLVM.a\n",
+            encoding="utf-8",
+        )
+        self.command(sys.executable, script, "--validate-static-response", rsp)
+
     def build_cached_compiler_fixture(self):
         source = self.work / "compiler fixture"
         source.mkdir()
