@@ -632,6 +632,9 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_http_tls.c
     runtime/native/rt_fs.c
     runtime/native/rt_host_os.c
+    # Keep these shims in a separate archive member for installed bootstrap
+    # compilers that link their own compact host runtime.
+    runtime/native/rt_host_cache.c
     runtime/native/rt_os_crypto.c
     runtime/native/rt_crypto_openssl.c
     runtime/native/rt_debug.c
@@ -645,7 +648,8 @@ endif()
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
 add_library(keel_rt_compact_objects OBJECT
-    runtime/native/keel_rt.c runtime/native/rt_debug.c runtime/native/rt_host_os.c)
+    runtime/native/keel_rt.c runtime/native/rt_debug.c runtime/native/rt_host_os.c
+    runtime/native/rt_host_cache.c)
 if(MSVC)
     set_source_files_properties(runtime/native/rt_host_os.c PROPERTIES COMPILE_OPTIONS "/W3")
 else()
