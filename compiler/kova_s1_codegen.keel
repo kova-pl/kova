@@ -76,18 +76,18 @@ fn stage1_check_target(input: String, project: i64, opts: CliOptions) -> i64 {
         let diagnosed = Vec[bool].with_capacity(1)
         defer diagnosed.destroy()
         diagnosed.push(false)
-        return with (HFC_CHECK_DIAGNOSTIC: diagnosed) {
-            let kir = compile_input(input, project, false, opts, 0, 0, 0, true)
-            if kir == "" { ("failed", false) }
-            else { ("ok", !diagnosed.index_get(0)) }
-        }
+        let mut check_options = opts
+        check_options.check_diagnostics = Some(diagnosed)
+        let kir = compile_input(input, project, false, check_options, 0, 0, 0, true)
+        return if kir == "" { ("failed", false) } else { ("ok", !diagnosed.index_get(0)) }
     })
     return if status == "ok" { 0 } else { 1 }
 }
 
 fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions, timings: i64,
                  cache_open: i64, patch_diagnostics: i64, check_result_only: bool) -> String {
-    let st: CompilerState = st_new(testing)
+    let mut st: CompilerState = st_new(testing)
+    st.check_diagnostics = opts.check_diagnostics
     let retain_locations = read_state_cell(st.emit_kir_locs) != 0
     let patching = cache_open != 0 && unsafe { host_frontend_mode() } == 2
     write_state_cell(st.frontend_caching, cache_open)
@@ -128,7 +128,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         return if error_count(st) == 0 && kir != "" { "checked" } else { "" }
     }
     if error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
-        if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version()) { kir = "" }
+        if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { kir = "" }
     }
     let _width: i64 = unsafe { host_set_pointer_width(previous_width) }
     let emit_success_json = opts.json_diagnostics && str_eq(opts.probe, "") &&
@@ -527,6 +527,11 @@ fn stage1_analyzer_available() -> i64 {
 
 @export(symbol: "keel_stage1_check_analysis")
 fn stage1_check_analysis(input: String, project: i64, target: String, filter: String, path: String) -> String {
+    return stage1_check_analysis_with_sink(input, project, target, filter, path, None)
+}
+
+fn stage1_check_analysis_with_sink(input: String, project: i64, target: String, filter: String,
+    path: String, sink: Option[fn(String) -> i64]) -> String {
     let mut triple = target
     let st = st_new(false)
     write_state_cell(st.json_diagnostics, 1)
@@ -555,7 +560,7 @@ fn stage1_check_analysis(input: String, project: i64, target: String, filter: St
         }
         let kir = compile_program_to_kir(st, starts, 0, false, None)
         if error_count(st) == 0 && !str_eq(kir, "") {
-            emitted = emit_analysis(st, kir, path, filter, stage1_version())
+            emitted = emit_analysis(st, kir, path, filter, stage1_version(), sink)
         }
     }
     let _width = unsafe { host_set_pointer_width(previous_width) }
