@@ -50,7 +50,7 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         rt_sl = (ROOT / "runtime/native/rt_stackless.c").read_text()
         host_sampler = (ROOT / "runtime/obs/host_sampler_linux.keel").read_text()
         wait_core = (ROOT / "runtime/sync/wait_core.keel").read_text()
-        sync_abi = (ROOT / "runtime/sync/c_abi_exports.keel").read_text()
+        wait_abi = (ROOT / "runtime/sync/wait_core_exports.keel").read_text()
         task_env = (ROOT / "runtime/obs/task_envelope.keel").read_text()
         wasm_core = (ROOT / "runtime/native/rt_wasm_core.c").read_text()
         std_obs = (ROOT / "std/obs/obs.keel").read_text()
@@ -70,8 +70,8 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         # KOV-1318
         self.assertIn("pub struct WaitIdentity", wait_core)
         self.assertIn("pub fn cleanup_reserve_admit(", wait_core)
-        self.assertIn('@export("keel_wait_core_park")', sync_abi)
-        self.assertIn('@export("keel_wait_cleanup_reserve_acquire")', sync_abi)
+        self.assertIn('@export("keel_wait_core_park")', wait_abi)
+        self.assertIn('@export("keel_wait_cleanup_reserve_acquire")', wait_abi)
 
         # KOV-1319
         self.assertIn("pub struct TaskEnvelope64", task_env)
