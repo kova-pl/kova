@@ -49,25 +49,33 @@ def harness(compiler, work, opt):
 
 def noop_verifier_gate(compiler, work, env, opt):
     project = work / "noop"
-    (project / "src").mkdir(parents=True)
-    (project / "keel.mod").write_text('.{ name: "noop_gate", }\n', encoding="utf-8")
+    leaf = project / "src" / "leaf"
+    leaf.mkdir(parents=True)
+    (leaf / "leaf.keel").write_text("package leaf\npub fn value() -> i64 { return 0 }\n", encoding="utf-8")
+    (project / "keel.mod").write_text(
+        '{name: "noop_gate", version: "0.1.0", keel: "0.2.0", paths: ["src", "keel.mod"]}\n',
+        encoding="utf-8")
     (project / "src" / "main.keel").write_text(
-        "package noop_gate\npub fn main() -> i64 { return 0 }\n", encoding="utf-8")
+        "package noop_gate\nimport leaf\npub fn main() -> i64 { return value() }\n", encoding="utf-8")
+    cache = str(work / "noop-cache")
     env = dict(env, KEEL_CACHE_ACCEL="1", KEEL_FRONTEND_CACHE="1", KEEL_NOOP_FASTPATH="1",
-               KEEL_NO_CACHE="0", KEEL_GLOBAL_CACHE_DIR=str(work / "noop-cache"),
-               KEEL_LOCAL_CACHE_DIR="", KOVA_LOCAL_CACHE_DIR="", CI="")
-    args = (compiler, "build", ".", f"-O{opt}", "--timings", "--format=json", "-o", "program")
+               KEEL_CGU_CACHE="1", KEEL_CGU_COUNT="", KEEL_NO_CACHE="0", KEEL_CACHE_DIR=cache,
+               KEEL_GLOBAL_CACHE_DIR=cache, KEEL_LOCAL_CACHE_DIR="", KOVA_LOCAL_CACHE_DIR="",
+               KEEL_DEBUG_FRONTEND="1", CI="")
+    exe = project / ("program.exe" if os.name == "nt" else "program")
+    args = (compiler, "build", ".", f"-O{opt}", "--timings", "--format=json", "-o", exe)
 
     def timings(setting, ci=""):
         result = run(*args, cwd=project, env=dict(env, KEEL_VERIFY_MIDEND=setting, CI=ci))
-        return json.loads(result.stdout.splitlines()[-1])
+        return json.loads(result.stdout.splitlines()[-1]), result.stderr
 
     timings("0")
-    assert timings("0").get("noop_fastpath") is True
-    assert not timings("1").get("noop_fastpath")
-    assert not timings("", "true").get("noop_fastpath")
+    hit, diagnostics = timings("0")
+    assert hit.get("noop_fastpath") is True, (hit, diagnostics)
+    assert not timings("1")[0].get("noop_fastpath"), "explicit verifier request used the no-op cache"
+    assert not timings("", "true")[0].get("noop_fastpath"), "CI verifier used the no-op cache"
     if opt == "0":
-        assert not timings("").get("noop_fastpath")
+        assert not timings("")[0].get("noop_fastpath"), "debug verifier used the no-op cache"
 
 
 def cached_callee(compiler, work, env, opt, scalar_view):
