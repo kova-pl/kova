@@ -94,6 +94,58 @@ KEEL_WASM_ABI __uint128_t __multi3(__uint128_t lhs, __uint128_t rhs) {
         (uint64_t)(lhs >> 64) * b + a * (uint64_t)(rhs >> 64);
     return ((__uint128_t)high << 64) | (carry << 32) | (uint32_t)low;
 }
+
+/* Variable i128 shifts and unsigned division also need freestanding Wasm
+ * support. Use limb shifts so LLVM does not generate a call to the same shim. */
+KEEL_WASM_ABI __uint128_t __ashlti3(__uint128_t value, int count) {
+    if (count == 0) return value;
+    const uint64_t lo = (uint64_t)value;
+    const uint64_t hi = (uint64_t)(value >> 64);
+    if (count >= 64) return (__uint128_t)(lo << (count - 64)) << 64;
+    return ((__uint128_t)((hi << count) | (lo >> (64 - count))) << 64) | (lo << count);
+}
+
+KEEL_WASM_ABI __uint128_t __lshrti3(__uint128_t value, int count) {
+    if (count == 0) return value;
+    const uint64_t lo = (uint64_t)value;
+    const uint64_t hi = (uint64_t)(value >> 64);
+    if (count >= 64) return hi >> (count - 64);
+    return ((__uint128_t)(hi >> count) << 64) | (lo >> count) | (hi << (64 - count));
+}
+
+static int wasm_u128_clz(__uint128_t value) {
+    const uint64_t hi = (uint64_t)(value >> 64);
+    return hi ? __builtin_clzll(hi) : 64 + __builtin_clzll((uint64_t)value);
+}
+
+static __uint128_t wasm_u128_divmod(__uint128_t value, __uint128_t divisor, __uint128_t* remainder) {
+    if (!divisor) __builtin_trap();
+    __uint128_t quotient = 0;
+    if (value >= divisor) {
+        int shift = wasm_u128_clz(divisor) - wasm_u128_clz(value);
+        divisor = __ashlti3(divisor, shift);
+        for (; shift >= 0; --shift, divisor >>= 1) {
+            quotient <<= 1;
+            if (value >= divisor) {
+                value -= divisor;
+                quotient |= 1;
+            }
+        }
+    }
+    *remainder = value;
+    return quotient;
+}
+
+KEEL_WASM_ABI __uint128_t __udivti3(__uint128_t value, __uint128_t divisor) {
+    __uint128_t remainder;
+    return wasm_u128_divmod(value, divisor, &remainder);
+}
+
+KEEL_WASM_ABI __uint128_t __umodti3(__uint128_t value, __uint128_t divisor) {
+    __uint128_t remainder;
+    (void)wasm_u128_divmod(value, divisor, &remainder);
+    return remainder;
+}
 #endif
 
 enum { WASM_PAGE_SIZE = 65536 };
