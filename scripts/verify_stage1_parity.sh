@@ -782,7 +782,7 @@ verify_x_dependency() {
     local project="$work_dir/x-alias" dependency="$work_dir/x-dependency"
     mkdir -p "$project/src" "$dependency/src"
     cat > "$project/mod.kova" <<'KEEL'
-{name: "x_alias", version: "0.1.0", deps: {x: {package: "x_dependency", path: "../x-dependency"}}}
+Mod {name: "x_alias", version: "0.1.0", deps: {x: {package: "x_dependency", path: "../x-dependency"}}}
 KEEL
     printf 'Mod {name: "x_dependency", version: "0.1.0"}\n' > "$dependency/mod.kova"
     cat > "$dependency/src/lib.kova" <<'KEEL'
