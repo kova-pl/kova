@@ -197,8 +197,15 @@ void keel_cancel_init_shielded(keel_cancel_state_t* cs, int64_t own_deadline_ns)
     cs->shielded = true;
 }
 
-static void cancel_trigger(keel_cancel_state_t* cs, keel_exec_rec_t* task) {
-    if (!cs) return;
+typedef struct {
+    keel_cancel_state_t* state;
+    keel_exec_rec_t* task;
+} cancel_dispatch_t;
+
+static void cancel_propagate(void* arg) {
+    const cancel_dispatch_t* dispatch = arg;
+    keel_cancel_state_t* cs = dispatch->state;
+    keel_exec_rec_t* task = dispatch->task;
     sync_ensure_init();
     keel_os_mutex_lock(&cancel_gate);
     bool first = !cs->canceled;
@@ -235,6 +242,12 @@ static void cancel_trigger(keel_cancel_state_t* cs, keel_exec_rec_t* task) {
         keel_os_mutex_unlock(&cancel_gate);
     }
     keel_wait_queue_wake_all(&legacy_waiters);
+}
+
+static void cancel_trigger(keel_cancel_state_t* cs, keel_exec_rec_t* task) {
+    if (!cs) return;
+    cancel_dispatch_t dispatch = {cs, task};
+    keel_sched_run_cleanup_inline(KEEL_CLEANUP_CANCEL_PROPAGATION, cancel_propagate, &dispatch);
 }
 
 void keel_cancel_trigger(keel_cancel_state_t* cs) { cancel_trigger(cs, NULL); }
@@ -468,13 +481,13 @@ static keel_carrier_waker_t sync_claim_ready(sync_waiter_t* waiter, bool* retire
     size_t arm = KEEL_WAIT_NO_ARM;
     keel_wait_outcome_t outcome = keel_sync_interrupted(sync_op_limits(op), &arm);
     keel_wait_gate_lock(&op->gate);
-    if (op->outcome == KEEL_WAIT_PENDING) {
+    if (keel_wait_op_outcome(op) == KEEL_WAIT_PENDING) {
         if (outcome == KEEL_WAIT_PENDING) outcome = sync_try_apply(waiter, &arm);
         if (outcome != KEEL_WAIT_PENDING) {
             notification = keel_wait_op_claim_locked(op, outcome, arm, 0);
         }
     }
-    *retired = op->outcome != KEEL_WAIT_PENDING;
+    *retired = keel_wait_op_outcome(op) != KEEL_WAIT_PENDING;
     keel_wait_gate_unlock(&op->gate);
     return notification;
 }
@@ -565,16 +578,10 @@ void keel_sched_obs_end_resource_wait(void);
 static keel_wait_outcome_t sync_park(sync_waiter_t* waiter, const sync_request_t* request) {
     /* A retired waiter has published a terminal outcome with its done store.
      * Registration can complete the operation without ever needing to park. */
-    if (atomic_load_explicit(&waiter->node->done, memory_order_acquire)) return request->op->outcome;
-    bool observed = waiter->wait_kind &&
-        keel_sched_obs_begin_resource_wait(waiter->wait_kind, waiter->owner);
-    keel_wait_outcome_t outcome = request->limits.uninterruptible
-        ? keel_wait_op_park_uninterruptible(request->op)
-        : keel_wait_op_park(request->op, request->limits.deadline);
-    /* A wake can complete the operation before the carrier switches out.
-     * In that case the scheduler's READY callback never runs. */
-    if (observed) keel_sched_obs_end_resource_wait();
-    return outcome;
+    if (atomic_load_explicit(&waiter->node->done, memory_order_acquire)) return keel_wait_op_outcome(request->op);
+    return keel_wait_op_park_resource(request->op, request->limits.deadline,
+                                        !request->limits.uninterruptible, waiter->wait_kind,
+                                        waiter->owner);
 }
 
 static keel_wait_outcome_t sync_run_wait(sync_waiter_t* waiter, sync_request_t* request,
@@ -837,8 +844,8 @@ bool keel_sync_channel_pair(sync_waiter_t* waiter, sync_waiter_t* peer,
     keel_wait_gate_lock(&first->gate);
     if (second) keel_wait_gate_lock(&second->gate);
 
-    bool stale = other->outcome != KEEL_WAIT_PENDING;
-    bool matched = !stale && (!actor || actor->outcome == KEEL_WAIT_PENDING);
+    bool stale = keel_wait_op_outcome(other) != KEEL_WAIT_PENDING;
+    bool matched = !stale && (!actor || keel_wait_op_outcome(actor) == KEEL_WAIT_PENDING);
     if (matched) {
         if (out) *out = value;
         wakes[0] = actor ? keel_wait_op_claim_locked(actor, KEEL_WAIT_COMPLETED, waiter->arm, 0)
@@ -857,7 +864,7 @@ int32_t keel_sync_channel_direct_commit(keel_mpmc_chan_t* ch, sync_waiter_t* wai
     size_t interrupted_arm = KEEL_WAIT_NO_ARM;
     if (keel_sync_interrupted(sync_op_limits(op), &interrupted_arm) != KEEL_WAIT_PENDING) return -1;
     keel_wait_gate_lock(&op->gate);
-    if (op->outcome != KEEL_WAIT_PENDING) {
+    if (keel_wait_op_outcome(op) != KEEL_WAIT_PENDING) {
         keel_wait_gate_unlock(&op->gate);
         sync_retire(waiter);
         return -1;
@@ -1874,15 +1881,6 @@ void keel_rwlock_mark_poisoned(keel_rwlock_t* rw) {
         rwlock_write_cleanup(rw, keel_trap_unwinding() ? KEEL_CLEANUP_TRAP : KEEL_CLEANUP_NORMAL);
     }
 }
-
-/* KOV-1318 (S1-5): Thin C-ABI hinge declarations delegated to pure-Kova rt.sync.wait_core. */
-extern void keel_wait_core_init(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id);
-extern int32_t keel_wait_core_park(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id, uint32_t hold_reason);
-extern int32_t keel_wait_core_wake(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id);
-extern int32_t keel_wait_core_cancel(void* slot, uint64_t resource_gen, uint64_t wait_token, uint64_t op_id);
-extern int32_t keel_wait_core_retire_late_io(void* slot, uint64_t op_id);
-extern int32_t keel_wait_cleanup_reserve_acquire(void* ledger, bool is_cleanup);
-
 
 /* R-Holder (KOV-1318-ext): Same-64B-cache-line `owner_task_id_gen` with slow-path-only self-reentrancy check. */
 _Static_assert(offsetof(keel_mutex_holder64_t, state) == 0, "state must be at byte 0");
