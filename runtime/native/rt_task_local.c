@@ -36,7 +36,7 @@ KEEL_WASM_ABI bool keel_task_is_cancelled(void) {
     return keel_task_is_canceled();
 }
 
-static _Atomic int64_t next_id = 5; /* std.task reserves IDs 1 through 4. */
+static _Atomic int64_t next_id = 7; /* std.task reserves IDs 1 through 6. */
 
 KEEL_WASM_ABI int64_t keel_task_local_create(void) {
     int64_t id = atomic_fetch_add_explicit(&next_id, 1, memory_order_relaxed);
