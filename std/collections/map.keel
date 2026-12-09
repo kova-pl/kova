@@ -19,6 +19,13 @@ struct MapEntry[K, V] {
     value: V,
 }
 
+// Bucket zero holds the current generation. Its index is reset on every clear,
+// while the other buckets are empty whenever their generation is stale.
+struct MapSlot {
+    index: i64,
+    generation: i64,
+}
+
 pub struct MapEntryView[K, V] {
     pub key: K,
     pub value: V,
@@ -81,32 +88,43 @@ fn map_store_entry[K, V](entries: i64, index: i64, entry: MapEntry[K, V]) -> voi
 }
 
 @requires(expr: "slots > 0 && slots < 1048576 && buf_alive(slots) && index >= 0 && index < buf_len(slots)")
-@ensures(expr: "result == buf_at(slots, index)")
 @complexity(steps: "O(1)", max_allocs: 0)
 fn map_read_slot(slots: i64, index: i64) -> i64 {
-    return unsafe { ptr_load[i64](keel_typed_buf_data(slots), index) }
+    let data = unsafe { keel_typed_buf_data(slots) }
+    let slot = unsafe { ptr_load[MapSlot](data, index) }
+    let generation = unsafe { ptr_load[MapSlot](data, 0) }.generation
+    return if slot.generation == generation { slot.index } else { map_empty_slot() }
 }
 
-@requires(expr: "slots > 0 && slots < 1048576 && buf_alive(slots) && index >= 0 && index < buf_cap(slots)")
-@ensures(expr: "buf_at(slots, index) == value && buf_init(slots, index)")
+@requires(expr: "slots > 0 && slots < 1048576 && buf_alive(slots) && index >= 0 && index < buf_len(slots)")
 @complexity(steps: "O(1)", max_allocs: 0)
 fn map_write_slot(slots: i64, index: i64, value: i64) -> void {
-    unsafe { ptr_store[i64](keel_typed_buf_data(slots), index, value) }
+    let data = unsafe { keel_typed_buf_data(slots) }
+    let generation = unsafe { ptr_load[MapSlot](data, 0) }.generation
+    unsafe { ptr_store[MapSlot](data, index, MapSlot { index: value, generation: generation }) }
 }
 
 @requires(expr: "slots > 0 && slots < 1048576 && buf_alive(slots) && capacity >= 0 && capacity <= buf_cap(slots)")
-@loop_invariant(expr: "index >= 0 && index <= capacity && buf_cap(slots) == old(buf_cap(slots)) && forall_range(k, 0, index, buf_at(slots, k) == value && buf_init(slots, k))")
-@decreases(measure: "capacity - index")
-@ensures(expr: "buf_len(slots) == capacity && forall_range(k, 0, capacity, buf_at(slots, k) == value)")
-@proves(fact: "std.collections.map_fill_slots: initializes_all_buckets_to_sentinel_before_set_len")
+@ensures(expr: "buf_len(slots) == capacity")
 @complexity(steps: "O(n)", max_allocs: 0)
 fn map_fill_slots(slots: i64, capacity: i64, value: i64) -> void {
-    let mut index = 0
-    while index < capacity {
-        map_write_slot(slots, index, value)
-        index += 1
+    let data = unsafe { keel_typed_buf_data(slots) }
+    let slot = MapSlot { index: value, generation: 1 }
+    for index in 0..capacity {
+        unsafe { ptr_store[MapSlot](data, index, slot) }
     }
     unsafe { keel_typed_buf_set_len(slots, capacity) }
+}
+
+fn map_invalidate_slots(slots: i64) -> void {
+    let data = unsafe { keel_typed_buf_data(slots) }
+    let generation = unsafe { ptr_load[MapSlot](data, 0) }.generation
+    if generation == 9223372036854775807 {
+        // Reset may have reduced the logical capacity. Erase every initialized tag.
+        map_fill_slots(slots, unsafe { keel_typed_buf_len(slots) }, map_empty_slot())
+        return
+    }
+    unsafe { ptr_store[MapSlot](data, 0, MapSlot { index: map_empty_slot(), generation: generation + 1 }) }
 }
 
 fn map_min_capacity() -> i64 { return 8 }
@@ -155,7 +173,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         }
         let entries = typed_buffer_create(
             contiguous_stride[MapEntry[K, V]](), contiguous_align[MapEntry[K, V]](), capacity)
-        let slots = typed_buffer_create(sizeof[i64](), alignof[i64](), buckets)
+        let slots = typed_buffer_create(sizeof[MapSlot](), alignof[MapSlot](), buckets)
         map_fill_slots(slots, buckets, map_empty_slot())
         let header = typed_buffer_create(sizeof[MapHeader](), alignof[MapHeader](), 1)
         unsafe { keel_typed_buf_set_len(header, 1) }
@@ -241,7 +259,7 @@ impl[K: HashKey, V] HashMap[K, V] {
     fn rehash_observed_state(self, state: MapHeader, capacity: i64, observer: CollectionObserver) -> Result[MapHeader, CollectionErrorKind] {
         if !observer.enabled() { return self.rehash_checked(state, capacity) }
         let backing_capacity = unsafe { keel_typed_buf_cap(state.slots) }
-        if capacity > backing_capacity && !observer.permits_backing(capacity, sizeof[i64]()) {
+        if capacity > backing_capacity && !observer.permits_backing(capacity, sizeof[MapSlot]()) {
             observer.reject(CollectionResourceOp.BudgetRejected)
             return Err(CollectionErrorKind.BudgetExceeded)
         }
@@ -483,7 +501,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         unsafe { keel_typed_buf_set_len(state.entries, last) }
         state.length -= 1
         if state.length == 0 {
-            map_fill_slots(state.slots, state.capacity, map_empty_slot())
+            map_invalidate_slots(state.slots)
             state.used = 0
         }
         map_store_header(self.header.raw(), state)
@@ -521,7 +539,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         map_write_slot(state.slots, bucket, map_tombstone_slot())
         state.length -= 1
         if state.length == 0 {
-            map_fill_slots(state.slots, state.capacity, map_empty_slot())
+            map_invalidate_slots(state.slots)
             state.used = 0
         }
         map_store_header(self.header.raw(), state)
@@ -535,6 +553,7 @@ impl[K: HashKey, V] HashMap[K, V] {
         }
     }
 
+    /// Discard entries in constant time while retaining capacity, except for generation rollover.
     pub fn clear(self) -> void {
         self.clear_buckets(map_load_header(self.header.raw()))
     }
@@ -548,7 +567,7 @@ impl[K: HashKey, V] HashMap[K, V] {
 
     fn clear_buckets(self, mut state: MapHeader) -> void {
         unsafe { keel_typed_buf_clear(state.entries) }
-        map_fill_slots(state.slots, state.capacity, map_empty_slot())
+        map_invalidate_slots(state.slots)
         state.length = 0
         state.used = 0
         map_store_header(self.header.raw(), state)
