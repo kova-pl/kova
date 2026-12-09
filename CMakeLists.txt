@@ -1409,7 +1409,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
     set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
 
     function(keel_link_stage1 output name)
-        cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE;LINK_RUNTIME_CORE" "STAGED_SOURCES"
+        cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE;BOOTSTRAP_OBJECT;LINK_RUNTIME_CORE" "STAGED_SOURCES"
             "ENV;COMPILE;PREPARE;DEPENDS" ${ARGN})
         set(stats "${Python3_EXECUTABLE}" "${_keel_ci_cache_helper}" cache-stats --artifact "${name}")
         set(prelink "")
@@ -1428,6 +1428,13 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             set(filename "${name}.o")
             set(object "${directory}/${filename}")
             set(link_objects "${object}")
+        endif()
+        set(link_mode "")
+        if(STAGE1_BOOTSTRAP_OBJECT)
+            # Preserve the cache artifact name. The checked-in seed and older
+            # SDKs emit a single object even when archive retention is requested.
+            # Select whole-archive linking from the actual output format.
+            set(link_mode --bootstrap-link-input "${object}")
         endif()
         if(KEEL_PREBUILT_STAGE1_OBJECTS AND EXISTS "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
             set(prelink --prelink-hit)
@@ -1476,6 +1483,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
                 ${depfile_keyword}
                 WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
                 JOB_POOL keel_stage1_compile
+                COMMAND_EXPAND_LISTS
                 VERBATIM
                 COMMENT "Compiling Stage-1 object ${name}")
         endif()
@@ -1495,7 +1503,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             set(runtime_core_dep kova_rt_core)
         endif()
         add_custom_command(OUTPUT "${output}"
-            COMMAND ${_keel_stage1_bootstrap_env} ${stats} --action link ${prelink} --
+            COMMAND ${_keel_stage1_bootstrap_env} ${stats} --action link ${prelink} ${link_mode} --
                 "$<TARGET_FILE:kova-seed-boot>" --link-object "${output}"
                 ${_keel_seed_link_before} ${link_objects} ${compact} "@${_keel_backend_rsp}"
                 ${runtime_core_args} "$<TARGET_FILE:keel_crypto_rt>" "${_keel_seed_link_after}"
@@ -1529,9 +1537,11 @@ else()
     set(_keel_stage1_bootstrap_message "Bootstrapping the self-hosted kova")
 endif()
 if(KEEL_CACHE_STAGE1_OBJECTS)
-    keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED
+    keel_link_stage1("${_keel_stage1_exe}" kova OPTIMIZED BOOTSTRAP_OBJECT
         ENV
             "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
+            "KEEL_KEEP_SELF_LINK_ARCHIVE=1" "KEEL_CGU_COUNT=${KOVA_BOOTSTRAP_CGU_COUNT}"
+            "$<$<CONFIG:Debug>:KEEL_CGU_JOBS=1>"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_stage1_entry}"
             --self-link "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"

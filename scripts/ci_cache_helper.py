@@ -1561,6 +1561,21 @@ def command_cache_stats(args: argparse.Namespace) -> int:
     command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
     if not command:
         raise CacheError("cache-stats requires a build command")
+    if (link_input := args.bootstrap_link_input) is not None:
+        with Path(link_input).open("rb") as stream:
+            archive = stream.read(8) == b"!<arch>\n"
+        if archive:
+            index = command.index(link_input)
+            if sys.platform == "darwin":
+                flags = ["-force_load", link_input]
+            elif os.name == "nt":
+                flags = [f"/WHOLEARCHIVE:{link_input}"]
+            else:
+                flags = ["--whole-archive", link_input, "--no-whole-archive"]
+            command[index:index + 1] = flags
+            print("Stage-1 link input is a retained CGU archive", flush=True)
+        else:
+            print("Stage-1 link input is a legacy single object", flush=True)
     if os.environ.get("KOVA_CACHE_STATS") != "1":
         return subprocess.run(command).returncode
 
@@ -1682,6 +1697,7 @@ def build_parser() -> argparse.ArgumentParser:
     stats.add_argument("--action", choices=("compile", "link"), required=True)
     stats.add_argument("--artifact", required=True)
     stats.add_argument("--prelink-hit", action="store_true")
+    stats.add_argument("--bootstrap-link-input", help="whole-load this input if the bootstrap emitted an archive")
     stats.add_argument("argv", nargs=argparse.REMAINDER)
 
     prune = subparsers.add_parser("prune-cas", help="evict least-recently-used CAS files")
