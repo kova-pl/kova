@@ -185,6 +185,8 @@ int64_t keel_str_byte_at_known(const char* s, int64_t len, int64_t idx);
  * data pointer are the client's responsibility. */
 uint32_t keel_typed_buf_version(int64_t handle);
 void keel_typed_buf_check_version(int64_t handle, uint32_t expected);
+/* Reject alias writes before touching elements; does not allocate or suspend. */
+void keel_typed_buf_check_unpinned(int64_t handle);
 void keel_typed_buf_iter_begin(int64_t handle);
 void keel_typed_buf_iter_end(int64_t handle);
 

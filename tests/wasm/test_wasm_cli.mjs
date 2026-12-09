@@ -97,9 +97,9 @@ fn main() -> i64 {
     let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
-    unsafe { *data = 42 as u8 }
+    unsafe { *data = ${stage1 ? "builtin.truncate[u8](42)" : "42 as u8"} }
     bytes.set_len(1)
-    return (bytes.at(0) ${stage1 ? "??" : "orelse"} 0 as u8) as i64
+    return (bytes.at(0) ${stage1 ? "?? builtin.truncate[u8](0)" : "orelse 0 as u8"}) as i64
 }
 `)
   build(compiler, bufferSource, bufferOutput, work, [`--target=${target}`, "--wasm-chunks=single"])
@@ -166,11 +166,13 @@ async function standalonePruning(compiler, work, t) {
 async function mutableIsland(compiler, work) {
   const source = join(work, "island.keel")
   const output = join(work, "island.wasm")
-  await writeFile(source, `import std.mem.{MutIsland}
+  await writeFile(source, `import std.mem.{ArenaMgr, MutIsland}
 struct Box { value: i64 }
 
 fn main() -> i64 {
-    let island = MutIsland[Box].create(65536, Box { value: 19 })
+    let arena = ArenaMgr.create(65536)
+    defer arena.destroy()
+    let island = MutIsland[Box, ArenaMgr].create(arena, Box { value: 19 })
     let result = island.with_mut(|box: ref mut Box| -> i64 {
         box.value += 23
         box.value
@@ -199,7 +201,27 @@ async function wasip2Stdout(compiler, work) {
     assert.equal(checked.status, 0, checked.stderr)
     assert.match(checked.stdout, /^target triple = "wasm32-unknown-wasip2"$/m)
   }
-  const bytes = await readFile(output)
+  await verifyWasip2Stdout(await readFile(output), "WASI stdout\n")
+}
+
+async function wasip2StructuredLogs(compiler, work) {
+  const source = join(work, "structured-log.keel")
+  const output = join(work, "structured-log.wasm")
+  await writeFile(source, String.raw`
+import std.obs.{Logger, LogFields, LogLevel}
+
+fn main() -> i64 {
+    let fields = LogFields.empty().str("route", "a \"quote\"\nnext").int("offset", -9223372036854775807 - 1)
+    Logger.create(LogLevel.Info).warn("request failed", fields.bool_val("retry", false))
+    return 42
+}
+`)
+  build(compiler, source, output, work, ["--target=wasm32-wasip2", "--wasm-chunks=single"])
+  const line = String.raw`[W] request failed "retry"=false "offset"=-9223372036854775808 "route"="a \"quote\"\x0anext"`
+  await verifyWasip2Stdout(await readFile(output), line + "\n")
+}
+
+async function verifyWasip2Stdout(bytes, expected) {
   assert.ok(WebAssembly.validate(bytes))
   const module = await WebAssembly.compile(bytes)
   const stdout = "wasi:cli/stdout@0.2.0"
@@ -233,7 +255,7 @@ async function wasip2Stdout(compiler, work) {
   })
   memory = exports.memory
   assert.equal(exports.keel_fn_main(), 42n)
-  assert.equal(text, "WASI stdout\n")
+  assert.equal(text, expected)
   assert.deepEqual(closed, [7])
   fail = true
   assert.throws(exports.keel_fn_main, WebAssembly.RuntimeError)
@@ -516,14 +538,16 @@ async function nestedSuspension(compiler, work) {
   const input = join(work, "main.keel")
   await writeFile(input, [
     "package nested_app",
-    "import std.mem.{LocalGcMgr, MutIsland}",
+    "import std.mem.{ArenaMgr, LocalGcMgr, MutIsland}",
     "lazy import first",
     "struct Box { value: i64 }",
     "fn main() -> i64 {",
     "    let mut gc = LocalGcMgr.create(65536)",
     "    defer gc.destroy()",
     "    gc.collect()",
-    "    let island = MutIsland[Box].create(65536, Box { value: 1 })",
+    "    let arena = ArenaMgr.create(65536)",
+    "    defer arena.destroy()",
+    "    let island = MutIsland[Box, ArenaMgr].create(arena, Box { value: 1 })",
     "    island.destroy()",
     "    return first.mount() + 1",
     "}",
@@ -691,7 +715,7 @@ async function entryResultLayouts(compiler, work) {
   const cases = [
     ["void", "let _value = layout_dep.value()", undefined],
     ["bool", "return layout_dep.value() == 42", true],
-    ["i32", "return (0 - layout_dep.value()) as i32", -42],
+    ["i32", "return builtin.truncate[i32](0 - layout_dep.value())", -42],
     ["Big", "return Big { a: layout_dep.value(), b: -7, c: 85 }", [42n, -7n, 85n]],
   ]
   for (const [type, body, expected] of cases) {
@@ -805,9 +829,9 @@ pub fn read() -> i64 {
     let bytes = Bytes.owned_with_capacity(1) catch { return 0 }
     defer bytes.destroy()
     let data = bytes.as_mut_ptr()
-    unsafe { *data = 42 as u8 }
+    unsafe { *data = ${stage1 ? "builtin.truncate[u8](42)" : "42 as u8"} }
     bytes.set_len(1)
-    return (bytes.at(0) ${stage1 ? "??" : "orelse"} 0 as u8) as i64
+    return (bytes.at(0) ${stage1 ? "?? builtin.truncate[u8](0)" : "orelse 0 as u8"}) as i64
 }
 `)
   build(compiler, source, output, work, [`--target=${browserTarget}`, "--wasm-chunks=layered"])
@@ -954,6 +978,10 @@ for (const compiler of compilers) {
     }
     const work = await mkdtemp(join(process.cwd(), "wasm-cli-"))
     try {
+      if (target === "wasip2-structured-logs") {
+        await wasip2StructuredLogs(compiler, work)
+        return
+      }
       const version = spawnSync(compiler, ["--version"], {cwd: work, encoding: "utf8"})
       assert.ifError(version.error)
       const stage1 = version.status === 0 && version.stdout.includes("(stage1 self-hosted)")

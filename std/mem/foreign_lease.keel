@@ -1,9 +1,33 @@
-//! KOV-1323 & S-SubBucket (KOV-1323-ext): Explicit FFI external memory accounting
-//! (`ForeignMemLease` & `OwnerResourceLedger`) with compile-time fixed 16-slot `sub_bucket: u8`
-//! (128B/ledger, 0 dynamic allocation, < 1ns update) and `unattributed_offheap_gap_bytes`.
-//! Exposes RocksDB-class internal cache imbalance (e.g., Filter starving Data) and FFI ghost memory.
+//! Explicit FFI memory accounting with fixed-size per-owner sub-buckets.
 
 package std.mem
+
+import std.internal.rt.{keel_resource_next_incarnation}
+
+import rt.obs.ledger.{
+    OwnerResourceLedger,
+    compute_unattributed_offheap_gap_bytes,
+    init_owner_ledger,
+    local_external_borrows,
+    refresh_external_borrows,
+}
+
+@no_suspend
+extern "C" fn keel_foreign_borrow_acquire(owner_id: u64, owner_gen: u64, limit: u32) -> bool
+@no_suspend
+extern "C" fn keel_foreign_borrow_release(owner_id: u64, owner_gen: u64) -> void
+
+@no_alloc
+@no_suspend
+pub extern "C" fn keel_sync_resource_lock(owner: usize) -> usize
+@no_alloc
+@no_suspend
+pub extern "C" fn keel_sync_resource_unlock(source: usize) -> void
+
+@no_suspend
+pub extern "C" fn malloc(size: i64) -> i64
+@no_suspend
+pub extern "C" fn free(address: i64) -> void
 
 pub const FOREIGN_SUB_BUCKET_COUNT: u8 = 16
 pub const SUB_BUCKET_DATA: u8 = 0
@@ -39,18 +63,50 @@ pub struct SubBucketBytes16 {
     pub b15: i64,
 }
 
-pub struct OwnerResourceLedger {
+pub struct ForeignMemoryLedger {
     pub owner_ledger_id: u32,
     pub managed_bytes: i64,
     pub external_registered_bytes: i64,
     pub sub_buckets: SubBucketBytes16,
+    runtime_owner: OwnerResourceLedger,
+    state: i64,
+    incarnation: u64,
 }
 
+struct ForeignState {
+    external_registered_bytes: i64,
+    sub_buckets: SubBucketBytes16,
+    foreign_leases: u32,
+    claims: i64,
+}
+
+// A lease accounts for a registration. The FFI caller owns the actual memory.
+@must_use("release the foreign memory registration")
 pub struct ForeignMemLease {
-    pub owner_ledger_id: u32,
-    pub registered_bytes: i64,
-    pub tag_id: u32,
-    pub sub_bucket: u8,
+    owner: i64,
+    owner_incarnation: u64,
+    registered_bytes: i64,
+    tag_id: u32,
+    sub_bucket: u8,
+    claim: i64,
+    claim_incarnation: u64,
+}
+
+struct ForeignClaim {
+    next: i64,
+    incarnation: u64,
+}
+
+impl ForeignMemLease {
+    pub fn byte_count(self) -> i64 { return self.registered_bytes }
+    pub fn tag(self) -> u32 { return self.tag_id }
+    pub fn bucket(self) -> u8 { return self.sub_bucket }
+
+    @no_alloc
+    @no_suspend
+    pub fn belongs_to(self, ledger: ForeignMemoryLedger) -> bool {
+        return self.owner == ledger.state && self.owner_incarnation == ledger.incarnation
+    }
 }
 
 @no_alloc
@@ -112,49 +168,116 @@ fn sub_bucket_add16(mut s: SubBucketBytes16, idx: u8, delta: i64) -> SubBucketBy
     return s
 }
 
+// Value accounting for owners that need inline, allocation-free balances.
+// Thread the returned value through updates. Up to 32 nonempty entries are live at once.
+pub struct ForeignLedgerValue {
+    pub owner_ledger_id: u32,
+    pub managed_bytes: i64,
+    pub external_registered_bytes: i64,
+    pub sub_buckets: SubBucketBytes16,
+    runtime_owner: OwnerResourceLedger,
+    foreign_leases: u32,
+    incarnation: u64,
+    claims: [32]InlineForeignClaim,
+}
+
+struct InlineForeignClaim {
+    incarnation: u64,
+    bytes: i64,
+    bucket: u8,
+}
+
+pub struct ForeignLedgerEntry {
+    pub owner_ledger_id: u32,
+    pub registered_bytes: i64,
+    pub tag_id: u32,
+    pub sub_bucket: u8,
+    owner_incarnation: u64,
+    claim_incarnation: u64,
+    claim_slot: i64,
+}
+
 impl OwnerResourceLedger {
     @no_alloc
     @no_suspend
-    pub fn create(owner_ledger_id: u32) -> OwnerResourceLedger {
-        return OwnerResourceLedger {
+    pub fn create(owner_ledger_id: u32) -> ForeignLedgerValue {
+        return ForeignLedgerValue.create(owner_ledger_id)
+    }
+}
+
+impl ForeignLedgerValue {
+    @no_alloc
+    @no_suspend
+    pub fn create(owner_ledger_id: u32) -> ForeignLedgerValue {
+        let incarnation = unsafe { keel_resource_next_incarnation() }
+        return ForeignLedgerValue {
             owner_ledger_id: owner_ledger_id,
             managed_bytes: 0,
             external_registered_bytes: 0,
             sub_buckets: sub_bucket_empty16(),
+            runtime_owner: init_owner_ledger(builtin.lossy_to[u64](owner_ledger_id), incarnation, 0, 0),
+            foreign_leases: 0,
+            incarnation: incarnation,
+            claims: [InlineForeignClaim { incarnation: 0, bytes: 0, bucket: 0 }; 32],
         }
     }
 
     @no_alloc
     @no_suspend
-    pub fn register_foreign(self, bytes: i64, tag_id: u32) -> (OwnerResourceLedger, ForeignMemLease) {
+    pub fn register_foreign(self, bytes: i64, tag_id: u32) -> (ForeignLedgerValue, ForeignLedgerEntry) {
         let mut ledger = self
         return ledger.register_foreign_sub_bucket(bytes, tag_id, SUB_BUCKET_DATA)
     }
 
     @no_alloc
     @no_suspend
-    pub fn register_foreign_sub_bucket(mut self, bytes: i64, tag_id: u32, sub_bucket: u8) -> (OwnerResourceLedger, ForeignMemLease) {
+    pub fn register_foreign_sub_bucket(mut self, bytes: i64, tag_id: u32, sub_bucket: u8) -> (ForeignLedgerValue, ForeignLedgerEntry) {
         let sz = if bytes > 0 { bytes } else { 0 }
         let slot = sub_bucket & 15
+        let mut claim_slot: i64 = 0
+        let mut claim_incarnation: u64 = 0
+        assert_msg(sz <= 9223372036854775807 - self.external_registered_bytes, "foreign byte accounting overflow")
+        if sz != 0 {
+            assert_msg(self.foreign_leases < 32, "too many inline foreign leases")
+            while self.claims[claim_slot].incarnation != 0 { claim_slot += 1 }
+            claim_incarnation = unsafe { keel_resource_next_incarnation() }
+            self.claims[claim_slot] = InlineForeignClaim { incarnation: claim_incarnation, bytes: sz, bucket: slot }
+            self.foreign_leases += 1
+        }
         self.external_registered_bytes += sz
         self.sub_buckets = sub_bucket_add16(self.sub_buckets, slot, sz)
-        return (self, ForeignMemLease {
+        return (self, ForeignLedgerEntry {
             owner_ledger_id: self.owner_ledger_id,
             registered_bytes: sz,
             tag_id: tag_id,
             sub_bucket: slot,
+            owner_incarnation: self.incarnation,
+            claim_incarnation: claim_incarnation,
+            claim_slot: claim_slot,
         })
     }
 
     @no_alloc
     @no_suspend
-    pub fn release_foreign(mut self, lease: ForeignMemLease) -> OwnerResourceLedger {
-        if lease.owner_ledger_id == self.owner_ledger_id && lease.registered_bytes > 0 {
-            let next = self.external_registered_bytes - lease.registered_bytes
-            self.external_registered_bytes = if next > 0 { next } else { 0 }
-            self.sub_buckets = sub_bucket_add16(self.sub_buckets, lease.sub_bucket, -lease.registered_bytes)
+    pub fn release_foreign(self, lease: ForeignLedgerEntry) -> ForeignLedgerValue {
+        if lease.owner_ledger_id != self.owner_ledger_id || lease.owner_incarnation != self.incarnation ||
+            lease.claim_incarnation == 0 {
+            return self
         }
-        return self
+        let claim = self.claims[lease.claim_slot]
+        if claim.incarnation != lease.claim_incarnation { return self }
+        let mut ledger = self
+        ledger.claims[lease.claim_slot] = InlineForeignClaim { incarnation: 0, bytes: 0, bucket: 0 }
+        ledger.foreign_leases -= 1
+        ledger.external_registered_bytes -= claim.bytes
+        ledger.sub_buckets = sub_bucket_add16(ledger.sub_buckets, claim.bucket, -claim.bytes)
+        return ledger
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn runtime_ledger(self) -> OwnerResourceLedger {
+        return foreign_runtime_balance(self.runtime_owner, self.foreign_leases)
     }
 
     @no_alloc
@@ -166,25 +289,13 @@ impl OwnerResourceLedger {
     @no_alloc
     @no_suspend
     pub fn dominant_sub_bucket(self) -> (u8, i64) {
-        let mut best_slot: u8 = 0
-        let mut best_bytes: i64 = 0
-        let mut idx: u8 = 0
-        while idx < 16 {
-            let b = sub_bucket_get16(self.sub_buckets, idx)
-            if b > best_bytes {
-                best_bytes = b
-                best_slot = idx
-            }
-            idx += 1
-        }
-        return (best_slot, best_bytes)
+        return dominant_foreign_bucket(self.sub_buckets)
     }
 
     @no_alloc
     @no_suspend
     pub fn unattributed_offheap_gap_bytes(self, proc_rss_bytes: i64) -> i64 {
-        let gap = proc_rss_bytes - self.managed_bytes - self.external_registered_bytes
-        return if gap > 0 { gap } else { 0 }
+        return foreign_rss_gap(proc_rss_bytes, self.managed_bytes, self.external_registered_bytes)
     }
 
     @no_alloc
@@ -192,4 +303,196 @@ impl OwnerResourceLedger {
     pub fn unattributed_offheap_gap(self, proc_rss_bytes: i64) -> i64 {
         return self.unattributed_offheap_gap_bytes(proc_rss_bytes)
     }
+}
+
+impl ForeignMemoryLedger {
+    pub fn create(owner_ledger_id: u32) -> ForeignMemoryLedger {
+        return ForeignMemoryLedger.from_runtime(init_owner_ledger(
+            builtin.lossy_to[u64](owner_ledger_id), unsafe { keel_resource_next_incarnation() }, 0, 0,
+        ))
+    }
+
+    pub fn from_runtime(owner: OwnerResourceLedger) -> ForeignMemoryLedger {
+        let managed = if owner.committed_bytes > 9223372036854775807 { 9223372036854775807 }
+            else { builtin.lossy_to[i64](owner.committed_bytes) }
+        let state = unsafe { malloc(sizeof[ForeignState]()) }
+        assert_msg(state != 0, "foreign ledger allocation failed")
+        let buckets = sub_bucket_empty16()
+        unsafe {
+            ptr_store[ForeignState](state, 0, ForeignState {
+                external_registered_bytes: 0, sub_buckets: buckets, foreign_leases: 0,
+                claims: 0,
+            })
+        }
+        return ForeignMemoryLedger {
+            owner_ledger_id: builtin.lossy_to[u32](owner.owner_id),
+            managed_bytes: managed,
+            external_registered_bytes: 0,
+            sub_buckets: buckets,
+            runtime_owner: owner,
+            state: state,
+            incarnation: unsafe { keel_resource_next_incarnation() },
+        }
+    }
+
+    @no_alloc
+    @no_suspend
+    fn read_state(self) -> ForeignState {
+        let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
+        let state = unsafe { ptr_load[ForeignState](self.state, 0) }
+        unsafe { keel_sync_resource_unlock(gate) }
+        return state
+    }
+
+    fn with_snapshot(self, state: ForeignState) -> ForeignMemoryLedger {
+        return ForeignMemoryLedger {
+            owner_ledger_id: self.owner_ledger_id, managed_bytes: self.managed_bytes,
+            external_registered_bytes: state.external_registered_bytes, sub_buckets: state.sub_buckets,
+            runtime_owner: self.runtime_owner, state: self.state, incarnation: self.incarnation,
+        }
+    }
+
+    pub fn snapshot(self) -> ForeignMemoryLedger {
+        return self.with_snapshot(self.read_state())
+    }
+
+    // The runtime ledger tracks borrows as a count. Its foreign accounting
+    // view supplies the byte total separately for RSS reconciliation.
+    @no_alloc
+    @no_suspend
+    pub fn runtime_ledger(self) -> OwnerResourceLedger {
+        return refresh_external_borrows(self.runtime_owner)
+    }
+
+    pub fn register_foreign(self, bytes: i64, tag_id: u32) -> (ForeignMemoryLedger, ForeignMemLease) {
+        return self.register_foreign_sub_bucket(bytes, tag_id, SUB_BUCKET_DATA)
+    }
+
+    pub fn register_foreign_sub_bucket(self, bytes: i64, tag_id: u32, sub_bucket: u8) -> (ForeignMemoryLedger, ForeignMemLease) {
+        let size = if bytes > 0 { bytes } else { 0 }
+        let slot = sub_bucket & 15
+        let claim = if size != 0 { unsafe { malloc(sizeof[ForeignClaim]()) } } else { 0 }
+        assert_msg(size == 0 || claim != 0, "foreign registration allocation failed")
+        let incarnation = if claim != 0 { unsafe { keel_resource_next_incarnation() } } else { 0 }
+        let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
+        let mut state = unsafe { ptr_load[ForeignState](self.state, 0) }
+        if claim != 0 {
+            assert_msg(size <= 9223372036854775807 - state.external_registered_bytes, "foreign byte accounting overflow")
+            let limit = 4294967295 - local_external_borrows(self.runtime_owner)
+            let acquired = unsafe {
+                keel_foreign_borrow_acquire(self.runtime_owner.owner_id, self.runtime_owner.owner_gen, limit)
+            }
+            assert_msg(acquired, "foreign owner borrow registration failed")
+            unsafe { ptr_store[ForeignClaim](claim, 0, ForeignClaim { next: state.claims, incarnation: incarnation }) }
+            state.claims = claim
+            state.foreign_leases += 1
+            state.external_registered_bytes += size
+            state.sub_buckets = sub_bucket_add16(state.sub_buckets, slot, size)
+            unsafe { ptr_store[ForeignState](self.state, 0, state) }
+        }
+        unsafe { keel_sync_resource_unlock(gate) }
+        return (self.with_snapshot(state), ForeignMemLease {
+            owner: self.state, owner_incarnation: self.incarnation, registered_bytes: size, tag_id: tag_id,
+            sub_bucket: slot, claim: claim, claim_incarnation: incarnation,
+        })
+    }
+
+    pub fn release_foreign(self, lease: ForeignMemLease) -> ForeignMemoryLedger {
+        if lease.claim == 0 || !lease.belongs_to(self) { return self.snapshot() }
+        let gate = unsafe { keel_sync_resource_lock(builtin.lossy_to[usize](self.state)) }
+        let mut state = unsafe { ptr_load[ForeignState](self.state, 0) }
+        let mut previous: i64 = 0
+        let mut address = state.claims
+        while address != 0 {
+            let claim = unsafe { ptr_load[ForeignClaim](address, 0) }
+            if address == lease.claim && claim.incarnation == lease.claim_incarnation {
+                if previous == 0 {
+                    state.claims = claim.next
+                } else {
+                    let mut prior = unsafe { ptr_load[ForeignClaim](previous, 0) }
+                    prior.next = claim.next
+                    unsafe { ptr_store[ForeignClaim](previous, 0, prior) }
+                }
+                state.foreign_leases -= 1
+                state.external_registered_bytes -= lease.registered_bytes
+                state.sub_buckets = sub_bucket_add16(state.sub_buckets, lease.sub_bucket, -lease.registered_bytes)
+                unsafe {
+                    ptr_store[ForeignState](self.state, 0, state)
+                    keel_foreign_borrow_release(self.runtime_owner.owner_id, self.runtime_owner.owner_gen)
+                    keel_sync_resource_unlock(gate)
+                }
+                unsafe { free(address) }
+                return self.with_snapshot(state)
+            }
+            previous = address
+            address = claim.next
+        }
+        unsafe { keel_sync_resource_unlock(gate) }
+        return self.with_snapshot(state)
+    }
+
+    // Destroy after the owner has joined all users and released their leases.
+    pub fn destroy(self) {
+        assert_msg(self.read_state().foreign_leases == 0, "foreign ledger has unreleased registrations")
+        unsafe { free(self.state) }
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn sub_bucket_bytes(self, sub_bucket: u8) -> i64 {
+        return sub_bucket_get16(self.read_state().sub_buckets, sub_bucket)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn dominant_sub_bucket(self) -> (u8, i64) {
+        return dominant_foreign_bucket(self.read_state().sub_buckets)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn unattributed_offheap_gap_bytes(self, proc_rss_bytes: i64) -> i64 {
+        return foreign_rss_gap(proc_rss_bytes, self.managed_bytes, self.read_state().external_registered_bytes)
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn unattributed_offheap_gap(self, proc_rss_bytes: i64) -> i64 {
+        return self.unattributed_offheap_gap_bytes(proc_rss_bytes)
+    }
+}
+
+
+@no_alloc
+@no_suspend
+fn foreign_runtime_balance(mut owner: OwnerResourceLedger, foreign_leases: u32) -> OwnerResourceLedger {
+    owner.external_borrows_active += foreign_leases
+    if foreign_leases != 0 { owner.quiescent_verified = 0 }
+    return owner
+}
+
+@no_alloc
+@no_suspend
+fn dominant_foreign_bucket(buckets: SubBucketBytes16) -> (u8, i64) {
+    let mut best_slot: u8 = 0
+    let mut best_bytes: i64 = 0
+    let mut slot: u8 = 0
+    while slot < FOREIGN_SUB_BUCKET_COUNT {
+        let bytes = sub_bucket_get16(buckets, slot)
+        if bytes > best_bytes {
+            best_bytes = bytes
+            best_slot = slot
+        }
+        slot += 1
+    }
+    return (best_slot, best_bytes)
+}
+
+@no_alloc
+@no_suspend
+fn foreign_rss_gap(proc_rss_bytes: i64, managed_bytes: i64, registered_bytes: i64) -> i64 {
+    let rss = if proc_rss_bytes > 0 { builtin.lossy_to[u64](proc_rss_bytes) } else { 0 }
+    let managed = if managed_bytes > 0 { builtin.lossy_to[u64](managed_bytes) } else { 0 }
+    let registered = if registered_bytes > 0 { builtin.lossy_to[u64](registered_bytes) } else { 0 }
+    return builtin.lossy_to[i64](compute_unattributed_offheap_gap_bytes(rss, managed, 0, registered))
 }

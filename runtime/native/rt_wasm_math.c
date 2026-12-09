@@ -49,14 +49,15 @@ static double_parts renormalize(double a, double b) {
     return (double_parts){hi, b - (hi - a)};
 }
 
-double sqrt(double x) { return __builtin_sqrt(x); }
-double floor(double x) { return __builtin_floor(x); }
-double ceil(double x) { return __builtin_ceil(x); }
+/* Public C fallbacks yield to definitions supplied by the application. */
+__attribute__((weak)) double sqrt(double x) { return __builtin_sqrt(x); }
+__attribute__((weak)) double floor(double x) { return __builtin_floor(x); }
+__attribute__((weak)) double ceil(double x) { return __builtin_ceil(x); }
 double trunc(double x) { return __builtin_trunc(x); }
 double fabs(double x) { return __builtin_fabs(x); }
 double copysign(double x, double y) { return __builtin_copysign(x, y); }
 
-double round(double x) {
+__attribute__((weak)) double round(double x) {
     const double magnitude = __builtin_fabs(x);
     const double integer = __builtin_floor(magnitude);
     return __builtin_copysign(integer + (magnitude - integer >= 0.5), x);
@@ -360,7 +361,7 @@ static inline __attribute__((always_inline)) double exp_correction(double r) {
 }
 
 static double exp_minus_one_small(double x) {
-    if (x < 0x1p-54) return x;
+    if (__builtin_fabs(x) < 0x1p-54) return x;
     /* Halve the argument to stay in the exponential kernel's interval. */
     const double t = x * 0.5 + exp_correction(x * 0.5);
     return t * (2.0 + t);
@@ -504,3 +505,238 @@ double tanh(double x) {
     const double t = a <= 0.25 ? exp_minus_one_small(2.0 * a) : exp(2.0 * a) - 1.0;
     return __builtin_copysign(t / (t + 2.0), x);
 }
+
+double expm1(double x) {
+    if (x == 0.0) return x;
+    if (__builtin_fabs(x) <= 0.5) return exp_minus_one_small(x);
+    return exp(x) - 1.0;
+}
+
+double log1p(double x) {
+    if (__builtin_fabs(x) < 0x1p-54 || x == INF) return x;
+    const double sum = 1.0 + x;
+    if (!(sum > 0.0)) return log(sum);
+
+    /* Restore the part of 1+x lost to rounding. Near zero, use twice
+     * atanh(x/(2+x)) to avoid cancellation in the logarithm kernel. */
+    if (__builtin_fabs(x) <= 0.25) {
+        const double t = x / (2.0 + x), square = t * t;
+        double term = t, result = t;
+        for (int n = 3; n <= 19; n += 2) {
+            term *= square;
+            result += term / n;
+        }
+        return 2.0 * result;
+    }
+    const double error = __builtin_fabs(x) > 1.0 ? 1.0 - (sum - x) : x - (sum - 1.0);
+    if (sum == 1.0) return x;
+    return log(sum) + error / sum;
+}
+
+double asinh(double x) {
+    const double a = __builtin_fabs(x);
+    if (a < 0x1p-28) return x;
+    const double result = a >= 0x1p28 ? log(a) + ln2.hi
+        : log1p(a + a * (a / (1.0 + __builtin_sqrt(1.0 + a * a))));
+    return __builtin_copysign(result, x);
+}
+
+static double acosh_in_domain(double x) {
+    if (x >= 0x1p28) return log(x) + ln2.hi;
+    const double d = x - 1.0;
+    return log1p(d + __builtin_sqrt(d * (x + 1.0)));
+}
+
+double acosh(double x) {
+    if (!(x >= 1.0)) return NAN_VALUE;
+    return acosh_in_domain(x);
+}
+
+float acoshf(float x) {
+    if (!(x >= 1.0f)) return (float)NAN_VALUE;
+    return (float)acosh_in_domain(x);
+}
+
+double atanh(double x) {
+    const double a = __builtin_fabs(x);
+    if (a < 0x1p-28) return x;
+    return __builtin_copysign(0.5 * log1p((2.0 * a) / (1.0 - a)), x);
+}
+
+double scalbn(double x, int exponent) {
+    if (exponent > 1023) {
+        x *= 0x1p1023;
+        exponent -= 1023;
+        if (exponent > 1023) {
+            x *= 0x1p1023;
+            exponent -= 1023;
+            if (exponent > 1023) exponent = 1023;
+        }
+    } else if (exponent < -1022) {
+        /* Leave room for subnormal rounding in the final multiply. */
+        x *= 0x1p-969;
+        exponent += 969;
+        if (exponent < -1022) {
+            x *= 0x1p-969;
+            exponent += 969;
+            if (exponent < -1022) exponent = -1022;
+        }
+    }
+    return x * power_of_two(exponent);
+}
+
+/* LLVM may legalize minnum/maxnum to these functions on Wasm. */
+double fmin(double x, double y) {
+    if (x != x) return y;
+    if (y != y) return x;
+    if (x == 0.0 && y == 0.0) return from_bits(as_bits(x) | as_bits(y));
+    return x < y ? x : y;
+}
+
+double fmax(double x, double y) {
+    if (x != x) return y;
+    if (y != y) return x;
+    if (x == 0.0 && y == 0.0) return from_bits(as_bits(x) & as_bits(y));
+    return x > y ? x : y;
+}
+
+/* LLVM handles binary32 sqrt, floor, ceil, trunc, abs and copysign directly.
+ * For operations that can call the runtime, widen inputs exactly and round
+ * the result back to binary32. */
+#define FLOAT_UNARY(name) float name##f(float x) { return (float)name(x); }
+#define FLOAT_BINARY(name) float name##f(float x, float y) { return (float)name(x, y); }
+FLOAT_UNARY(round)
+FLOAT_UNARY(sin)
+FLOAT_UNARY(cos)
+FLOAT_UNARY(tan)
+FLOAT_UNARY(asin)
+FLOAT_UNARY(acos)
+FLOAT_UNARY(atan)
+FLOAT_UNARY(sinh)
+FLOAT_UNARY(cosh)
+FLOAT_UNARY(tanh)
+FLOAT_UNARY(asinh)
+FLOAT_UNARY(atanh)
+FLOAT_UNARY(exp)
+FLOAT_UNARY(exp2)
+FLOAT_UNARY(expm1)
+FLOAT_UNARY(log)
+FLOAT_UNARY(log2)
+FLOAT_UNARY(log10)
+FLOAT_UNARY(log1p)
+FLOAT_UNARY(cbrt)
+FLOAT_BINARY(atan2)
+FLOAT_BINARY(pow)
+FLOAT_BINARY(hypot)
+FLOAT_BINARY(fmod)
+FLOAT_BINARY(fmin)
+FLOAT_BINARY(fmax)
+#undef FLOAT_UNARY
+#undef FLOAT_BINARY
+
+float scalbnf(float x, int exponent) { return (float)scalbn(x, exponent); }
+
+/* Wasm lacks fused multiply-add. Keep the exact product in two words,
+ * align the addend with a sticky bit, and round once to the output format. */
+typedef struct { uint64_t hi, lo; } math_words;
+
+static math_words product_words(uint64_t x, uint64_t y) {
+    const uint64_t low = (uint64_t)(uint32_t)x * (uint32_t)y;
+    const uint64_t middle = (x >> 32) * (uint32_t)y + (y >> 32) * (uint32_t)x + (low >> 32);
+    return (math_words){(x >> 32) * (y >> 32) + (middle >> 32), (middle << 32) | (uint32_t)low};
+}
+
+static math_words shift_left_words(math_words x, unsigned shift) {
+    if (shift == 0) return x;
+    if (shift >= 64) return (math_words){x.lo << (shift - 64), 0};
+    return (math_words){(x.hi << shift) | (x.lo >> (64 - shift)), x.lo << shift};
+}
+
+static math_words shift_right_sticky(math_words x, unsigned shift) {
+    if (shift == 0) return x;
+    if (shift >= 128) return (math_words){0, (x.hi | x.lo) != 0};
+    if (shift >= 64) {
+        const unsigned tail = shift - 64;
+        const uint64_t lost = tail == 0 ? 0 : x.hi << (64 - tail);
+        return (math_words){0, (x.hi >> tail) | ((lost | x.lo) != 0)};
+    }
+    return (math_words){x.hi >> shift,
+        (x.hi << (64 - shift)) | (x.lo >> shift) | ((x.lo << (64 - shift)) != 0)};
+}
+
+/* The bit at index 126 has weight 2^exponent. Output is represented
+ * as a binary64 value exactly, even when rounding to binary32. */
+static double round_fused(math_words x, int exponent, int precision, int min_exp, int max_exp) {
+    if ((x.hi | x.lo) == 0) return 0.0;
+    if (x.hi >> 63) {
+        x = shift_right_sticky(x, 1);
+        exponent++;
+    } else {
+        const unsigned shift = x.hi ? (unsigned)__builtin_clzll(x.hi) - 1
+                                   : 63 + (unsigned)__builtin_clzll(x.lo);
+        x = shift_left_words(x, shift);
+        exponent -= (int)shift;
+    }
+    if (exponent > max_exp) return INF;
+    if (exponent < min_exp - precision) return 0.0;
+
+    const int floor_exp = exponent < min_exp ? min_exp : exponent;
+    const unsigned shift = (unsigned)(127 - precision + floor_exp - exponent);
+    const uint64_t extended = shift_right_sticky(x, shift - 2).lo;
+    const uint64_t fraction = (extended >> 2) + ((extended & 3) == 3 || (extended & 7) == 6);
+    if (exponent == max_exp && fraction == (UINT64_C(1) << precision)) return INF;
+    return scalbn((double)fraction, floor_exp - (precision - 1));
+}
+
+static double fused(double x, double y, double z, int precision, int min_exp, int max_exp) {
+    const double ax = __builtin_fabs(x), ay = __builtin_fabs(y), az = __builtin_fabs(z);
+    if (!(ax < INF) || !(ay < INF) || ax == 0.0 || ay == 0.0) return x * y + z;
+    if (!(az < INF)) return z;
+
+    const normalized_double nx = normalize(ax), ny = normalize(ay);
+    const uint64_t mx = (as_bits(nx.mantissa) & (HIDDEN_BIT - 1)) | HIDDEN_BIT;
+    const uint64_t my = (as_bits(ny.mantissa) & (HIDDEN_BIT - 1)) | HIDDEN_BIT;
+    math_words product = product_words(mx, my);
+    const unsigned product_shift = product.hi >> 41 ? 21 : 22;
+    product = shift_left_words(product, product_shift);
+    int exponent = nx.exponent + ny.exponent + (22 - (int)product_shift);
+    uint64_t sign = (as_bits(x) ^ as_bits(y)) >> 63;
+
+    if (az != 0.0) {
+        const normalized_double nz = normalize(az);
+        const uint64_t mz = (as_bits(nz.mantissa) & (HIDDEN_BIT - 1)) | HIDDEN_BIT;
+        math_words addend = {mz << 10, 0};
+        const uint64_t addend_sign = as_bits(z) >> 63;
+        if (nz.exponent > exponent) {
+            const math_words small = shift_right_sticky(product, (unsigned)(nz.exponent - exponent));
+            product = addend;
+            addend = small;
+            exponent = nz.exponent;
+            sign = addend_sign;
+        } else {
+            addend = shift_right_sticky(addend, (unsigned)(exponent - nz.exponent));
+        }
+
+        if ((as_bits(x) ^ as_bits(y) ^ as_bits(z)) >> 63) {
+            if (product.hi < addend.hi || (product.hi == addend.hi && product.lo < addend.lo)) {
+                const math_words larger = addend;
+                addend = product;
+                product = larger;
+                sign ^= 1;
+            }
+            product.hi -= addend.hi + (product.lo < addend.lo);
+            product.lo -= addend.lo;
+            if ((product.hi | product.lo) == 0) return 0.0;
+        } else {
+            const uint64_t lo = product.lo + addend.lo;
+            product.hi += addend.hi + (lo < product.lo);
+            product.lo = lo;
+        }
+    }
+
+    const double magnitude = round_fused(product, exponent, precision, min_exp, max_exp);
+    return sign ? -magnitude : magnitude;
+}
+
+double fma(double x, double y, double z) { return fused(x, y, z, 53, -1022, 1023); }
+float fmaf(float x, float y, float z) { return (float)fused(x, y, z, 24, -126, 127); }

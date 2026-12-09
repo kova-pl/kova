@@ -1,0 +1,135 @@
+package tests.conformance.std_obs_self_bounded
+
+import rt.obs.task_envelope.{
+    TaskEnvelope64, current_task_envelope, set_current_task_trace,
+    task_envelope_empty, task_envelope_spawn_child,
+    bind_retry_budget, debit_retry_budget, clear_retry_budget,
+}
+import std.io.{Reactor}
+import std.task.{TaskMgr}
+
+import std.obs.{
+    LogFields, LogLevel, Logger, InlineFields8, SelfBoundedLogger, BoundedCardinalityTable,
+    poll_log, dropped_logs, set_log_manual_polling,
+}
+
+@test("task envelope fits one cache line and shares the retry quota address")
+fn test_task_envelope_layout() {
+    assert(sizeof[TaskEnvelope64]() == 64)
+    let mut parent = task_envelope_empty()
+    parent.retry_budget_ptr = 37
+    parent.trace_id_lo = 21
+    let child = task_envelope_spawn_child(parent, 3, 15)
+    assert(child.retry_budget_ptr == 37)
+    assert(child.trace_id_lo == 21)
+    assert(child.span_id == 15)
+}
+
+@test("child trace context survives suspension and stays task local")
+fn test_task_trace_inheritance() {
+    let previous = current_task_envelope()
+    if !set_current_task_trace(23, 47, 59) { return }
+    defer { let _ = set_current_task_trace(previous.trace_id_hi, previous.trace_id_lo, previous.span_id) }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    mgr.spawn(move || {
+        let initial = current_task_envelope()
+        assert(initial.trace_id_hi == 23 && initial.trace_id_lo == 47 && initial.span_id == 59)
+        assert(set_current_task_trace(41, 72, 111))
+        reactor.sleep_ns(1000000) catch { assert(false) }
+        let resumed = current_task_envelope()
+        assert(resumed.trace_id_hi == 41 && resumed.trace_id_lo == 72 && resumed.span_id == 111)
+    }) catch { assert(false) }
+    assert(mgr.join(0))
+    assert(current_task_envelope().span_id == 59)
+}
+
+
+fn clear_export() -> void {
+    set_log_manual_polling(true)
+    while poll_log().is_some() {}
+}
+
+@test("bounded export owns bytes and joins records to the current task")
+fn test_bounded_export() {
+    clear_export()
+    defer set_log_manual_polling(false)
+    let previous = current_task_envelope()
+    assert(set_current_task_trace(123, 456, 789))
+    defer { let _ = set_current_task_trace(previous.trace_id_hi, previous.trace_id_lo, previous.span_id) }
+    let mut fields = LogFields.empty()
+    let mut i = 0
+    while i < 8 {
+        fields = fields.int("same", i)
+        i += 1
+    }
+    Logger.create(LogLevel.Warn).emit_at(LogLevel.Error, 815, "ready", fields)
+    let Some(record) = poll_log() else { assert(false); return }
+    assert(record.anchor.site_id == 815)
+    assert(record.anchor.trace_id_hi == 123 && record.anchor.trace_id_lo == 456)
+    assert(record.anchor.span_id == 789 && record.anchor.task_id_gen != 0)
+    assert(record.field_count == 1 && record.fields[0].number == 7)
+    assert(record.fields[0].key.len == 4)
+    assert(record.message.len == 5 && record.message.bytes[0] == 114)
+    assert(poll_log().is_none())
+}
+
+@test("a full export queue drops payloads and still returns a warning anchor")
+fn test_export_queue_full() {
+    clear_export()
+    defer set_log_manual_polling(false)
+    let before = dropped_logs()
+    let fields = InlineFields8.empty().push_i64(12, 321)
+    let mut logger = SelfBoundedLogger.create(2, 11, 22, 33)
+    logger = logger.emit_bounded(LogLevel.Info, 4, fields)
+    logger = logger.emit_bounded(LogLevel.Warn, 5, fields)
+    logger = logger.emit_bounded(LogLevel.Error, 6, fields)
+    assert(logger.queued == 2 && logger.dropped_total == 1)
+    assert(dropped_logs() == before.wrapping_add(1))
+    assert(logger.last_error_anchor.site_id == 6)
+    let Some(first) = poll_log() else { assert(false); return }
+    let Some(second) = poll_log() else { assert(false); return }
+    assert(first.anchor.site_id == 4 && second.anchor.site_id == 5)
+    assert(second.anchor.log_seq < logger.last_error_anchor.log_seq)
+    assert(first.fields[0].key_id == 12 && first.fields[0].number == 321)
+    assert(poll_log().is_none())
+}
+
+@test("label folding keeps known labels and caps admission")
+fn test_cardinality_budget() {
+    let table = BoundedCardinalityTable.new(2)
+    let (one, a) = table.fold_label("a")
+    assert(a == "a")
+    let (two, b) = one.fold_label("b")
+    assert(b == "b")
+    let (capped, c) = two.fold_label("c")
+    assert(c == "__overflow__" && capped.overflow_hits == 1)
+    let (repeated, a_again) = capped.fold_label("a")
+    assert(a_again == "a" && repeated.observed_unique == 2)
+}
+
+@test("default native logger delivers warnings and errors without polling")
+fn test_default_log_delivery() {
+    let logger = Logger.create(LogLevel.Warn)
+    logger.warn_msg("obs-default-warn-delivered")
+    logger.error_msg("obs-default-error-delivered")
+}
+
+@test("retry budget binding is shared with a spawned task")
+fn test_retry_budget_binding() {
+    assert(bind_retry_budget(2))
+    defer clear_retry_budget()
+    let address = current_task_envelope().retry_budget_ptr
+    assert(address != 0)
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    mgr.spawn(move || {
+        assert(current_task_envelope().retry_budget_ptr == address)
+        assert(debit_retry_budget())
+    }) catch { assert(false) }
+    assert(mgr.join(0))
+    assert(debit_retry_budget())
+    assert(!debit_retry_budget())
+}

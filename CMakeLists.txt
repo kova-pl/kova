@@ -573,7 +573,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         if(arch STREQUAL "wasip2")
             keel_compile_wasm_objects(objects "${triple}" "${directory}"
                 SOURCES runtime/native/rt_wasip2.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
-                EXTRA_DEPENDS runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_headers})
+                EXTRA_DEPENDS runtime/native/rt_wasm_math.c runtime/obs/log_export.h ${_keel_wasm_crypto_headers})
             keel_add_wasm_archive(wasip2 ${objects})
             continue()
         endif()
@@ -2479,6 +2479,7 @@ if(KEEL_NODE_EXECUTABLE)
                 "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_ai_split_e2e.mjs" "${_keel_public_exe}")
             if(KEEL_HAS_RUNTIME_wasip2)
                 keel_add_wasm_node_test(kova_wasip2_node_tests wasm32-wasip2)
+                keel_add_wasm_node_test(kova_wasip2_structured_log_tests wasip2-structured-logs)
                 add_test(NAME kova_wasm_stdlib_tier2 COMMAND "${KEEL_NODE_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tests/wasm/test_wasm_stdlib_tier2.mjs"
                     "${CMAKE_CURRENT_BINARY_DIR}")
