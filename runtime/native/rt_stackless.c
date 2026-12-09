@@ -88,8 +88,6 @@ uint64_t* keel_stackless_owner_id_slot(void) {
 static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t carrier_heartbeat;
 #if defined(__linux__)
 #include "../obs/flight_recorder.h"
-#pragma weak keel_obs_flight_attach
-#pragma weak keel_obs_flight_detach
 static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t* shared_heartbeat;
 static KEEL_THREAD_LOCAL keel_flight_carrier_state_t* shared_heartbeat_state;
 static KEEL_THREAD_LOCAL unsigned heartbeat_users;
@@ -104,7 +102,7 @@ keel_carrier_heartbeat_128b_t* keel_carrier_hb128_current(void) {
 
 void keel_heartbeat_attach(void) {
 #if defined(__linux__)
-    if (heartbeat_users++ == 0 && keel_obs_flight_attach)
+    if (heartbeat_users++ == 0)
         shared_heartbeat = keel_obs_flight_attach(&shared_heartbeat_state);
 #endif
 }

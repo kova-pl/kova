@@ -121,12 +121,12 @@ static void* flight_watchdog_main(void* arg) {
     keel_flight_watchdog_t* watchdog = (void*)((char*)hdr + sizeof(*hdr));
     struct rusage previous = {0};
     bool have_previous = false;
-    uint64_t last_tick = obs_monotonic_now();
+    uint64_t last_tick = flight_monotonic_now();
     uint64_t last_sample = 0;
     for (;;) {
         struct timespec delay = {0, 8000000};
         while (nanosleep(&delay, &delay) != 0 && errno == EINTR) {}
-        uint64_t now = obs_monotonic_now();
+        uint64_t now = flight_monotonic_now();
         for (unsigned i = 0; i < KEEL_OBS_MAX_CARRIERS; ++i) {
             keel_heartbeat_snapshot_t hb;
             uint64_t seq;

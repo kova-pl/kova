@@ -20,6 +20,15 @@
 #include <string.h>
 #include <time.h>
 
+#if defined(__linux__)
+#include "../obs/flight_recorder.inc"
+
+__attribute__((constructor))
+static void carrier_flight_init(void) {
+    keel_obs_flight_start();
+}
+#endif
+
 #define NS_PER_SEC UINT64_C(1000000000)
 #define NS_PER_MS UINT64_C(1000000)
 #define WORKER_STACK_BYTES (8u * 1024u * 1024u)

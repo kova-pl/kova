@@ -21,6 +21,7 @@ enum {
 };
 
 void keel_obs_flight_start(void);
+void keel_obs_record_err_site(uint32_t site_id);
 
 typedef struct {
     _Atomic uint64_t sequence;

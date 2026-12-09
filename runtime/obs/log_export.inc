@@ -1,8 +1,4 @@
 // Native producer/consumer queue for log payloads. Only scalar anchors can enter SHM.
-#if defined(__linux__)
-#pragma weak keel_obs_flight_log_anchor
-#endif
-
 static keel_obs_log_record_t log_queue[KEEL_LOG_EXPORT_CAPACITY];
 static atomic_flag log_queue_claim = ATOMIC_FLAG_INIT;
 static _Atomic uint64_t log_sequence;
@@ -36,7 +32,7 @@ keel_obs_log_submit_t keel_obs_log_submit(keel_obs_log_record_t record, uint32_t
     }
     if (!depth) atomic_fetch_add_explicit(&log_dropped, 1u, memory_order_relaxed);
 #if defined(__linux__)
-    if (anchor->severity >= 2u && keel_obs_flight_log_anchor) keel_obs_flight_log_anchor(anchor);
+    if (anchor->severity >= 2u) keel_obs_flight_log_anchor(anchor);
 #endif
     return (keel_obs_log_submit_t){.anchor = *anchor, .depth = depth};
 }
