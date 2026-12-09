@@ -223,6 +223,7 @@ pub fn total() -> i64 {
     invoke(compiler, env, app, "check", main)
     legacy_path_pin(compiler, env, work)
     legacy_mod_dependency(compiler, env, work)
+    declared_x_precedence(compiler, env, work)
 
 
 def legacy_path_pin(compiler, env, work):
@@ -266,6 +267,23 @@ fn main() -> i64 { value() - 13 }
     invoke(compiler, env, app, "fetch", "--offline")
     invoke(compiler, env, app, "build")
     assert not (app / "kova.lock").exists()
+
+
+def declared_x_precedence(compiler, env, work):
+    root = work / "declared-x"
+    app = root / "app"
+    write(Path(env["KEEL_INSTALLED_ROOT"]), "x/foo.kova",
+          "package x.foo\npub fn bundled_value() -> i64 { 1 }\n")
+    write(app, "keel.mod", '.{ name: "x_user", deps: .{ x: .{ path: "../local-x" } } }\n')
+    write(root, "local-x/keel.mod", '.{ name: "x" }\n')
+    write(root, "local-x/src/foo.keel", "package x.foo\npub fn declared_value() -> i64 { 17 }\n")
+    main = write(app, "src/main.keel", """package x_user
+import x.foo.{declared_value}
+fn main() -> i64 { declared_value() - 17 }
+""")
+    invoke(compiler, env, app, "fetch")
+    invoke(compiler, env, app, "check", main)
+    check_lsp(compiler, env, app, main)
 
 
 def wasm(compiler, env, work):
