@@ -2372,7 +2372,9 @@ static void linear_backend_destroy(keel_io_loop_t* loop) {
 
 static bool linear_backend_submit(keel_inflight_io_t* io) {
     keel_io_loop_t* loop = io->loop;
-    if (!CreateIoCompletionPort(io->file, loop->port, 0, 0)) return false;
+    ULONG_PTR ticket = (ULONG_PTR)io->id;
+    if ((uint64_t)ticket != io->id ||
+        !CreateIoCompletionPort(io->file, loop->port, ticket, 0)) return false;
     io->overlapped.Offset = (DWORD)io->offset;
     io->overlapped.OffsetHigh = (DWORD)(io->offset >> 32);
     DWORD unused;
@@ -2409,8 +2411,12 @@ static void linear_backend_driver(void* arg) {
         if (!overlap && !ok) keel_rt_fatal_trap("file I/O completion port wait failed");
         keel_os_mutex_lock(&loop->gate);
         if (overlap) {
-            keel_inflight_io_t* io = CONTAINING_RECORD(overlap, keel_inflight_io_t, overlapped);
-            linear_io_complete(loop, io->id, linear_io_result(io, count, linear_win_error(error)));
+            /* The completion key belongs to this submission. Resolve it
+             * before using the overlapped address, which may have been reused. */
+            uint64_t id = (uint64_t)key;
+            keel_inflight_io_t* io = linear_io_find(loop, linear_io_slot(id));
+            if (io && io->id == id && overlap == &io->overlapped)
+                linear_io_complete(loop, id, linear_io_result(io, count, linear_win_error(error)));
         }
         bool drained = loop->stopping && !loop->orphans.count;
         keel_os_mutex_unlock(&loop->gate);
