@@ -113,6 +113,36 @@ fn main() {
 """)
         self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
 
+    def test_explicit_c_exports_share_the_external_namespace(self):
+        for name in ("a", "b"):
+            self.source(f"{name}.keel", f"""\
+@qualified_imports
+package {name}
+@export("same_external_name")
+pub fn parse() -> i64 {{ return 1 }}
+""")
+        self.source("main.keel", """\
+@qualified_imports
+package app
+import a
+import b
+fn main() { print_i64(a.parse() + b.parse()) }
+""")
+        self.kova("build", "main.keel", error="duplicate exported symbol `same_external_name`")
+        for name in ("a", "b"):
+            path = self.root / f"{name}.keel"
+            path.write_text(path.read_text().replace('@export("same_external_name")', "@export"))
+        self.kova("build", "main.keel", error="duplicate exported symbol `parse`")
+
+        for name, argument in (("a", "i32"), ("b", "i64")):
+            self.source(f"{name}.keel", f"""\
+@qualified_imports
+package {name}
+pub extern "c" fn external_parse(value: {argument}) -> i64
+""")
+        self.source("main.keel", "@qualified_imports\npackage app\nimport a\nimport b\nfn main() {}\n")
+        self.kova("check", "main.keel", error="duplicate function definition `external_parse`")
+
     def package_artifact(self, name, source, *, object_file=False):
         path = self.source(f"{name}.keel", source)
         summary = self.kova("check", path.name, "--emit-bmeta").stdout
