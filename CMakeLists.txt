@@ -2409,6 +2409,17 @@ Path(sys.argv[2]).write_text(
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 endif()
 
+add_test(NAME kova_native_extensions
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_kova_extensions.py"
+        "${_keel_public_exe}" native)
+set_tests_properties(kova_native_extensions PROPERTIES TIMEOUT 300)
+if(KEEL_HAS_RUNTIME_wasm32)
+    add_test(NAME kova_native_extensions_wasm
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_native_kova_extensions.py"
+            "${_keel_public_exe}" wasm)
+    set_tests_properties(kova_native_extensions_wasm PROPERTIES TIMEOUT 300)
+endif()
+
 find_program(KEEL_NODE_EXECUTABLE NAMES node nodejs)
 if(KEEL_NODE_EXECUTABLE)
     execute_process(COMMAND "${KEEL_NODE_EXECUTABLE}" -e

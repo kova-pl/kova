@@ -1,0 +1,189 @@
+"""Exercise native Kova project filenames through the public compiler."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from migrated_l3.test_tooling_ffi import lsp_frame, lsp_responses
+
+
+ROOT = Path(__file__).resolve().parents[1]
+WASM_TARGET = "--target=wasm32-unknown-unknown"
+
+
+def write(root, name, text):
+    path = root / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def read(path):
+    return path.read_text(encoding="utf-8")
+
+
+def stage_distribution(work):
+    distribution = work / "distribution"
+    for relative in sorted({path.relative_to(ROOT / "std").with_suffix(".kova")
+                            for path in (ROOT / "std").rglob("*")
+                            if path.suffix in {".keel", ".kova"} and path.is_file()}):
+        original = ROOT / "std" / relative
+        if not original.is_file():
+            original = original.with_suffix(".keel")
+        write(distribution / "std", relative, read(original))
+    write(distribution, "compiler/cutover_compiler.kova",
+          "package stage1.cutover_compiler\npub fn compiler_value() -> i64 { 11 }\n")
+    write(distribution, "std/cutover_std/cutover_std.kova",
+          "package std.cutover_std\npub fn std_value() -> i64 { 19 }\n")
+    write(distribution, "x/cutover_x.kova",
+          "package x.cutover_x\npub fn extension_value() -> i64 { 5 }\n")
+    write(distribution, "runtime/cutover_runtime.kova",
+          "package rt.cutover_runtime\npub fn runtime_value() -> i64 { 7 }\n")
+    return {
+        **os.environ,
+        "KEEL_SOURCE_ROOT": str(distribution),
+        "KEEL_INSTALLED_ROOT": str(distribution),
+        "KOVA_STD_DIR": str(distribution / "std"),
+        "KEEL_STD_DIR": str(distribution / "std"),
+        "KOVA_GLOBAL_CACHE_DIR": str(work / "global-cache"),
+        "KEEL_GLOBAL_CACHE_DIR": str(work / "global-cache"),
+    }
+
+
+def invoke(compiler, env, project, *args, status=0, stdin=None):
+    command = [compiler, *args]
+    result = subprocess.run(command, cwd=project, env=env, input=stdin,
+                            capture_output=True, timeout=180)
+    assert result.returncode == status, (command, result.returncode,
+                                         result.stdout.decode(), result.stderr.decode())
+    return result.stdout
+
+
+def assert_pure(root):
+    legacy = {".keel-cache", "keel-out", "keel.mod", "keel.lock", "keel.work"}
+    assert not [path for path in root.rglob("*") if path.suffix == ".keel" or path.name in legacy]
+
+
+def check_lsp(compiler, env, app, main):
+    text = read(main)
+    document = {"uri": main.as_uri()}
+    session = (
+        lsp_frame("initialize", request_id=1, params={})
+        + lsp_frame("initialized", params={})
+        + lsp_frame("textDocument/didOpen", params={"textDocument": {
+            **document, "version": 1, "languageId": "kova", "text": text,
+        }})
+        + lsp_frame("shutdown", request_id=2)
+        + lsp_frame("exit")
+    )
+    messages = lsp_responses(invoke(compiler, env, app, "lsp", stdin=session))
+    notifications = [m for m in messages if m.get("method") == "textDocument/publishDiagnostics"]
+    assert len(notifications) == 1, notifications
+    diagnostics = notifications[0]["params"]["diagnostics"]
+    assert not [item for item in diagnostics if item.get("severity") == 1], diagnostics
+
+
+def native(compiler, env, work):
+    app = work / "app"
+    package = write(app, "mod.kova", """import std.build.{Build}
+pub const mod_info: Mod = .{
+    name: "cutover",
+    deps: .{ answer: .{ path: "../answer" }, unused: .{ path: "../unused" } },
+}
+
+pub fn build(mut b: Build) -> void {
+    let exe = b.add_exe("cutover", b.path("src/main.kova"))
+    b.install_artifact(exe)
+}
+""")
+    write(work, "answer/mod.kova", 'Mod { name: "answer" }\n')
+    write(work, "answer/src/lib.kova", "package answer\npub fn dependency_value() -> i64 { 11 }\n")
+    write(work, "unused/mod.kova", 'Mod { name: "unused" }\n')
+    main = write(app, "src/main.kova", """package cutover
+import helper.{total}
+import answer.lib.{dependency_value}
+import std.text.{starts_with}
+
+fn main() -> i64 {
+    if starts_with("kova", "ko") && total() + dependency_value() == 53 { return 0 }
+    return 1
+}
+""")
+    write(app, "src/helper.kova", """package helper
+import stage1.cutover_compiler.{compiler_value}
+import std.cutover_std.{std_value}
+import x.cutover_x.{extension_value}
+import rt.cutover_runtime.{runtime_value}
+
+pub fn total() -> i64 {
+    return compiler_value() + std_value() + extension_value() + runtime_value()
+}
+""")
+    # Tidy must preserve manifest declarations outside the package record.
+    build_fn = read(package).split("pub fn build", 1)[1]
+    tidy = json.loads(invoke(compiler, env, app, "tidy", "--json"))
+    assert tidy["removed_deps"] == ["unused"], tidy
+    assert tidy["unresolved_imports"] == [], tidy
+    assert read(package).endswith("pub fn build" + build_fn)
+    lock = app / "kova.lock"
+    assert [entry["name"] for entry in json.loads(read(lock))["packages"]] == ["answer"]
+    invoke(compiler, env, app, "fetch", "--offline")
+    invoke(compiler, env, app, "fetch")
+    assert json.loads(read(lock))["packages"][0]["url"] == "path:../answer"
+    invoke(compiler, env, app, "tidy", "--check", "--json")
+
+    invoke(compiler, env, app, "build")
+    exe = app / "kova-out" / "bin" / ("cutover.exe" if os.name == "nt" else "cutover")
+    assert exe.is_file(), exe
+    subprocess.run([exe], cwd=app, check=True, timeout=30, capture_output=True)
+    invoke(compiler, env, app, "run")
+    assert (app / ".kova-cache" / "build_cfg.kova").is_file()
+    for area in (".kova-cache", "kova-out"):
+        write(app, f"{area}/excluded.kova", "invalid source that should never be checked\n")
+    single = json.loads(invoke(compiler, env, app, "check", main, "--format=json"))
+    assert single["checked"] == 1 and single["failed"] == 0, single
+    targets = json.loads(invoke(compiler, env, app, "check", "--all-targets", "--format=json"))
+    assert targets["checked"] == 2 and targets["failed"] == 0, targets
+    recursive = json.loads(invoke(compiler, env, app, "check", "./...", "--format=json"))
+    assert recursive["checked"] == 2 and recursive["failed"] == 0, recursive
+    check_lsp(compiler, env, app, main)
+
+    workspace = write(work, "kova.work", 'Workspace { members: ["app"] }\n')
+    invoke(compiler, env, work, "fetch", workspace.parent)
+    assert (work / "kova.lock").is_file()
+    assert_pure(work)
+
+    # In a mixed checkout the resolver must use the modern sibling.
+    write(app, "src/helper.keel", "invalid legacy source\n")
+    invoke(compiler, env, app, "check", main)
+
+
+def wasm(compiler, env, work):
+    app = work / "wasm"
+    write(app, "mod.kova", 'Mod { name: "wasm_cutover" }\n')
+    fixtures = ROOT / "tests/wasm/fixtures/layered/src"
+    for path in fixtures.iterdir():
+        if path.suffix in {".keel", ".kova"}:
+            write(app / "src", path.with_suffix(".kova").name, read(path))
+    flags = (WASM_TARGET, "--wasm-chunks=layered")
+    mapping = json.loads(invoke(compiler, env, app, "check", *flags))
+    assert mapping["entry"] in mapping["imports"], mapping
+    invoke(compiler, env, app, "build", *flags)
+    output = app / "kova-out" / "wasm"
+    mapping = json.loads(read(output / "importmap.json"))
+    entry = output / mapping["imports"][mapping["entry"]]
+    assert entry.read_bytes().startswith(b"\x00asm"), entry
+    assert (app / ".kova-cache" / "wasm").is_dir()
+    report = json.loads(invoke(compiler, env, app, "wasm", "size", output, "--json"))
+    assert report, report
+    assert_pure(work)
+
+
+if __name__ == "__main__":
+    with TemporaryDirectory(prefix="kova-native-extensions-") as directory:
+        work = Path(directory).resolve()
+        env = stage_distribution(work)
+        {"native": native, "wasm": wasm}[sys.argv[2]](Path(sys.argv[1]).resolve(), env, work)
