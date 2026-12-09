@@ -81,7 +81,7 @@ class TestD3PassFingerprintEarlyCutoff(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov917_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copy2(REPO_ROOT / "compiler/dev_cache/pass_fingerprint.keel", pkg_dir / "pass_fingerprint.keel")
+            (pkg_dir / "pass_fingerprint.keel").symlink_to(REPO_ROOT / "compiler/dev_cache/pass_fingerprint.keel")
             test_dst = pkg_dir / "test_pass_fingerprint_early_cutoff.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_pass_fingerprint_early_cutoff.keel", test_dst)
             proc = subprocess.run(
