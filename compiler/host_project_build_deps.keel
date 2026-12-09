@@ -14,12 +14,13 @@ import opt.package_prelink_plan.{PrelinkConfig, PrelinkObject, PrelinkPackage, p
 import build_engine
 import build_fetch
 import build_script
-import std.collections.{Vec, HashSet}
+import std.collections.{Vec, HashMap, HashSet}
 import std.bytes.{Bytes}
 import std.mem.{malloc, free}
 import std.internal.rt.{keel_buf_free}
 
 import host_project_build_manifest
+import host_project_native_ownership
 
 fn hpb_legacy_sources(root: String, parsed: FetchManifest, sources: Vec[DependencySource]) -> Result[void, String] {
     let lock = read_fetch_lock(path_join(root, "keel.lock")) catch error { return Err(error + "; run kova fetch") }
@@ -101,7 +102,8 @@ fn hpb_dependency_files(root: String, dir: String, git: bool, files: Vec[String]
         }
         if hpb_is_dir(path) { try hpb_dependency_files(root, relative, git, files, depth + 1) }
         else if !hpb_is_file(path) { return Err("non-regular dependency tree entry: " + path) }
-        else if git || name == "keel.mod" || name == "mod.kova" || build_text_ends(name, ".keel") || build_text_ends(name, ".kova") {
+        else if git || name == "keel.mod" || name == "mod.kova" || build_text_ends(name, ".keel") ||
+            build_text_ends(name, ".kova") || fetch_native_input(relative) || relative == "native/singletons" {
             files.push(relative)
         }
     }
@@ -219,7 +221,7 @@ fn hpb_visit_dependency(state: HpbDependencyState, declaring: String, domain: Bu
             if prior.alias == dep.alias && compatible { return Ok(void) }
         }
         if m.links_native != "" && prior.root != root && prior.manifest.links_native == m.links_native {
-            return Err("duplicate links_native owner: " + m.links_native)
+            return Err(fetch_native_conflict("links_native singleton", m.links_native, prior.package, m.name))
         }
         i += 1
     }
@@ -529,7 +531,12 @@ fn hpb_prepare_script(project: HpbProject, script: HpbScript, id: i64, link: Hpb
     while i < step.native_sources.len() {
         let native = step.native_sources.index_get(i)
         let path = hpb_input_path(project.root, generated, ScriptInput { path: native.path, producer: native.producer })
-        try hpb_compile_c(path, native.flags, includes, project.root, cache, scratch, link)
+        if fetch_native_input(path) {
+            if !hpb_is_file(path) { return Err("cannot open native link input " + path) }
+            link.objects.push(path)
+        } else {
+            try hpb_compile_c(path, native.flags, includes, project.root, cache, scratch, link)
+        }
         i += 1
     }
     return Ok(void)
@@ -670,6 +677,16 @@ fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: 
                 hpb_prelink_c_objects(project.manifest.name, target, cache, scratch, link.objects, first) catch {}
             }
         }
+        let native = path_join(root, "native")
+        let names = try hpb_list(native)
+        defer names.destroy()
+        for name in names {
+            let path = path_join(native, name)
+            if fetch_native_input(name) && manifest_path_valid(name, false, false) && hpb_is_file(path) {
+                if !hpb_native_target(target) { return Err("native inputs require the host target, got " + target) }
+                link.objects.push(path)
+            }
+        }
     }
     if project.manifest.links_native != "" { try hpb_library(link, project.manifest.links_native) }
     return Ok(void)
@@ -704,23 +721,20 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
     }
     let dag = build_dag_new()
     defer build_dag_destroy(dag)
-    let owners = Vec[String].new()
-    defer owners.destroy()
-    let own = project.manifest.links_native
-    if own != "" { owners.push(own) }
+    let domains = HashMap[String, String].new()
+    let artifacts = Vec[ManifestEntry].new()
+    defer { domains.destroy(); artifacts.destroy() }
+    try hpb_claim_domains(project, domains)
+    hpb_claim_artifacts(artifacts, project, link.objects, 0)
     let mut i = 0
     while i < roots.len() {
         let root = roots.index_get(i)
         let file = hpb_manifest_file(root)
         let manifest = try hpb_native_manifest(project, root, file)
-        let library = manifest.links_native
         let workspace = try hpb_find_workspace(root)
         defer { if let Some(w) = workspace { workspace_manifest_destroy(w.manifest) } }
         packages.push(hpb_project_cache(hpb_new_project(root, manifest, project.compile), workspace))
-        if library != "" {
-            if hpb_contains(owners, library) { return Err("duplicate links_native owner: " + library) }
-            owners.push(library)
-        }
+        try hpb_claim_domains(packages.index_get(i), domains)
         let _id = build_dag_add(dag, root)
         i += 1
     }
@@ -746,11 +760,13 @@ fn hpb_native_dependencies(project: HpbProject, target: String, cache: String, l
         let id = plan.order.index_get(i)
         if id != all {
             let child = packages.index_get(id)
+            let first = link.objects.len()
             try hpb_prepare_package(child, loaded, target, hpb_cache(child, cache), false, true, link)
+            hpb_claim_artifacts(artifacts, child, link.objects, first)
         }
         i += 1
     }
-    return Ok(void)
+    return hpb_check_native_symbols(artifacts)
 }
 
 fn hpb_native_manifest(project: HpbProject, root: String, file: String) -> Result[BuildManifest, String] {

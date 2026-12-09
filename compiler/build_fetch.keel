@@ -52,6 +52,12 @@ fn fetch_clean(text: String) -> bool {
     while i < text.len { let c = build_text_at(text, i); if c < 32 || c == 127 { return false }; i += 1 }
     return text != ""
 }
+fn fetch_native_archive(path: String) -> bool {
+    return build_text_ends(path, ".a") || build_text_ends(path, ".lib")
+}
+fn fetch_native_input(path: String) -> bool {
+    return fetch_native_archive(path) || build_text_ends(path, ".o") || build_text_ends(path, ".obj")
+}
 pub fn fetch_commit_id(text: String) -> bool { return text.len == 40 && manifest_lower_hex(text) }
 // Normalize before opening a capability. Parent components are permitted for
 // local workspace siblings, but may never climb above the filesystem root.
@@ -164,7 +170,8 @@ fn fetch_collect(root: String, fs: BuildCacheFs, handle: i64, leaf: String, dir:
                 if fs.is_dir(path) { try fetch_collect(root, fs, handle, leaf, path, git, legacy_path, files, depth + 1) }
                 else if !fs.is_file(path) { return Err("non-regular dependency entry: " + path) }
                 else if git || name == "keel.mod" || build_text_ends(name, ".keel") ||
-                    (!legacy_path && build_text_ends(name, ".kova")) { files.push(path) }
+                    (!legacy_path && (build_text_ends(name, ".kova") || fetch_native_input(path) ||
+                        path == "native/singletons")) { files.push(path) }
             } else {
                 let path = if dir == "." { name } else { dir + "/" + name }
                 if fetch_realpath(path_join(root, path)) == "" { return Err("invalid excluded dependency entry") }
@@ -196,21 +203,22 @@ fn fetch_legacy_references_only(dir: String, depth: i64) -> Result[bool, String]
 }
 
 fn fetch_package_digest(root: String, git: bool, legacy_path: bool) -> Result[String, String] {
-    let (hash, _) = try fetch_package_digest_sources(root, git, legacy_path)
+    let (hash, _, _) = try fetch_package_digest_sources(root, git, legacy_path)
     return Ok(hash)
 }
 
-fn fetch_package_digest_sources(root: String, git: bool, legacy_path: bool) -> Result[(String, bool), String] {
+fn fetch_package_digest_sources(root: String, git: bool, legacy_path: bool) -> Result[(String, bool, bool), String] {
     let real = try fetch_package_root(root, true); let fs = BuildCacheFs.open(real) catch { return Err("cannot open dependency tree") }; defer fs.destroy()
     let parent = path_dirname(real); let leaf = path_basename(real)
     let handle = unsafe { keel_fs_os_open(parent) }
     if handle == 0 { return Err("cannot enumerate dependency tree") }; defer { unsafe { keel_fs_os_destroy(handle) } }
     let files = Vec[String].new(); defer files.destroy(); try fetch_collect(real, fs, handle, leaf, ".", git, legacy_path, files, 0)
-    let mut has_manifest = false; let mut includes_kova = false; let mut f = 0
+    let mut has_manifest = false; let mut includes_kova = false; let mut includes_native = false; let mut f = 0
     while f < files.len() {
         let file = files.index_get(f)
         if file == "keel.mod" || file == "mod.kova" { has_manifest = true }
         if build_text_ends(file, ".kova") { includes_kova = true }
+        if fetch_native_input(file) || file == "native/singletons" { includes_native = true }
         f += 1
     }
     if !has_manifest { return Err("cannot enumerate package manifest") }
@@ -229,7 +237,7 @@ fn fetch_package_digest_sources(root: String, git: bool, legacy_path: bool) -> R
         framed.append_bytes(contents) catch { contents.destroy(); return Err("dependency digest exceeds memory") }
         contents.destroy(); i += 1
     }
-    return Ok(("blake3-" + build_blake3_bytes(framed), includes_kova))
+    return Ok(("blake3-" + build_blake3_bytes(framed), includes_kova, includes_native))
 }
 
 fn fetch_string(r: ManifestReader) -> Result[String, String] {
@@ -796,6 +804,12 @@ fn fetch_version_conflict(package: String, first: String, first_requester: Strin
         first + " requested by " + first_requester + " and " + second + " requested by " + second_requester
 }
 
+fn fetch_native_conflict(kind: String, name: String, left: String, right: String) -> String {
+    let first = if build_less(left, right) { left } else { right }
+    let second = if first == left { right } else { left }
+    return "native pre-link conflict: " + kind + " `" + name + "` claimed by packages `" + first + "` and `" + second + "`"
+}
+
 fn fetch_requester(manifest: BuildManifest, dep: ManifestDependency) -> String {
     let requested = if dep.version == "" { dep.alias } else { dep.alias + "@" + dep.version }
     return manifest.name + "@" + manifest.version + " (" + requested + ")"
@@ -814,14 +828,15 @@ fn fetch_resolve_one(state: FetchState, declaring: String, domain: BuildManifest
         let relative = if !state.modern { dep.path } else if state.root == source { "." } else { path_relative(state.root, source) }
         entry.url = "path:" + (try fetch_normal_path(relative))
         pin = try fetch_pin(state, dep, entry.url)
-        let (hash, includes_kova) = try fetch_package_digest_sources(source, false, false)
+        let (hash, includes_kova, includes_native) = try fetch_package_digest_sources(source, false, false)
         entry.hash = hash
         if state.options.offline {
             let Some(locked) = pin else { return Err("offline path dependency has no lockfile pin: " + dep.alias) }
             let matches_full = locked.hash == hash
             // A matching digest with zero Kova inputs also provides no authority to load Kova code.
             legacy_path_pin = !state.modern && (!matches_full || !includes_kova) && hpb_manifest_file(source) != "mod.kova"
-            if (!matches_full && (!legacy_path_pin || locked.hash != (try fetch_package_digest(source, false, true)))) ||
+            if (!matches_full && (!legacy_path_pin || includes_native ||
+                locked.hash != (try fetch_package_digest(source, false, true)))) ||
                 (legacy_path_pin && !(try fetch_legacy_references_only(source, 0))) {
                 return Err("offline path dependency does not match " + (if state.modern { "kova.lock" } else { "keel.lock" }) + ": " + dep.alias)
             }
@@ -897,10 +912,12 @@ fn fetch_visit_in_domain(state: FetchState, root: String, manifest: BuildManifes
     let deps = Vec[ManifestEntry].new(); let mut success = false; defer { if !success { deps.destroy() } }
     state.visiting.push(root); defer { let _root = state.visiting.pop() }
     // A native library may have only one package identity in the closure.
-    if manifest.links_native != "" { let fingerprint = manifest.fingerprint; let identity = manifest.name + "@" + manifest.version + f"#{fingerprint}"; let mut i = 0
+    if manifest.links_native != "" { let mut i = 0
         while i < state.links.len() { let owner = state.links.index_get(i)
-            if owner.name == manifest.links_native && owner.value != identity { return Err("duplicate links_native owner: " + manifest.links_native) }; i += 1 }
-        state.links.push(ManifestEntry { name: manifest.links_native, value: identity })
+            if owner.name == manifest.links_native && owner.value != manifest.name {
+                return Err(fetch_native_conflict("links_native singleton", manifest.links_native, owner.value, manifest.name))
+            }; i += 1 }
+        state.links.push(ManifestEntry { name: manifest.links_native, value: manifest.name })
     }
     let mut group = 0
     while group < 3 {
