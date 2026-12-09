@@ -253,18 +253,20 @@ fn lazy_call_binding(st: CompilerState, module: i64, root: String) -> String {
     return ""
 }
 
-fn check_lazy_call_effects(st: CompilerState, pos: i64, declaration: i64, name: String, effects: i64, receiver: i64) {
+fn check_lazy_call_effects(st: CompilerState, pos: i64, id: i64, name: String, effects: i64, receiver: i64) {
+    let declaration = ivec_get(st.fn_positions, id)
     if !is_lazy_import_call(st, pos, declaration, name, receiver) {
-        check_call_effects(st, pos, name, effects)
+        check_resolved_call_effects(st, pos, id, name, effects, false)
         return
     }
     mark_suspend_root(st)
+    note_body_effect(st, pos, "load " + name, BODY_EFFECT_IO | BODY_EFFECT_SUSPEND)
     let caller = read_state_cell(st.current_fn_flags)
     if has_decl_flag(caller, 128) || err_boundary_active(st) {
         report_error_at(st, pos, "E0920", "cannot call lazy-imported module inside @no_suspend function")
         return
     }
-    check_call_effects(st, pos, name, effects - effects % 2)
+    check_resolved_call_effects(st, pos, id, name, effects - effects % 2, true)
 }
 
 // Only the scalar survives lowering. Package and source coordinates are
@@ -387,7 +389,7 @@ fn cold_error_display(st: CompilerState, pos: i64, trait_ty: i64, source: i64, n
         receiver_moves(ivec_get(st.fn_moves, id), name) || container_mut_receiver(st, id) {
         return ""
     }
-    check_call_effects(st, pos, name, declared_effect_mask(flags))
+    check_resolved_call_effects(st, pos, id, name, declared_effect_mask(flags), false)
     check_err_boundary_callee(st, pos, name, id)
     return "(call " + svec_get(st.fn_names, id) + " " + binding + ")"
 }
@@ -420,12 +422,12 @@ fn cold_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, 
     if declaration_in_package(st, source, "std.err", "ErrReport") {
         let id = cold_error_site_method(st, target, "from_report")
         if id < 0 { return "" }
-        check_call_effects(st, pos, "from_report", declared_effect_mask(ivec_get(st.fn_flags, id)))
+        check_resolved_call_effects(st, pos, id, "from_report", declared_effect_mask(ivec_get(st.fn_flags, id)), false)
         return "(call " + svec_get(st.fn_names, id) + " " + binding + cold_error_site(st, pos) + ")"
     }
     let id = cold_error_site_method(st, target, "coded")
     if id < 0 { return "" }
-    check_call_effects(st, pos, "coded", declared_effect_mask(ivec_get(st.fn_flags, id)))
+    check_resolved_call_effects(st, pos, id, "coded", declared_effect_mask(ivec_get(st.fn_flags, id)), false)
     let fallback = "(str " + kir_quote(aggregate_base_name(st, source)) + ")"
     let trait_ty = trait_in_package(st, "ErrorDisplay", token_package(st, ivec_get(aggregate_entry(st, target), 0)))
     let code = cold_error_display(st, pos, trait_ty, source, "error_code", binding)
@@ -444,7 +446,7 @@ fn try_error_conversion(st: CompilerState, pos: i64, target: i64, source: i64, b
     let flags: i64 = ivec_get(st.fn_flags, id)
     if id >= 0 && !has_receiver(st, id) && has_decl_flag(flags, 16) && fn_ret(st, id) == target &&
         ivec_len(params) == 1 && ivec_get(params, 0) == source {
-        check_call_effects(st, pos, "from", declared_effect_mask(flags))
+        check_resolved_call_effects(st, pos, id, "from", declared_effect_mask(flags), false)
         return "(call " + from + " " + binding + ")"
     }
     let cold = cold_error_conversion(st, pos, target, source, binding)
@@ -881,6 +883,7 @@ fn check_err_boundary_suspend(st: CompilerState, pos: i64, name: String) {
         return
     }
     mark_suspend_root(st)
+    note_body_effect(st, pos, name, BODY_EFFECT_SUSPEND)
     if err_boundary_active(st) {
         report_error_at(st, pos, "E0220",
             "`with (err: ...)` body cannot call suspendable operation `" + name +

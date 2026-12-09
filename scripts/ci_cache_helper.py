@@ -753,6 +753,10 @@ def stage1_keys(
     compiler = hashlib.sha256(
         f'{keys["native_bridge_key"]}\n{sources}\n{bootstrap_sources}\n'.encode()
     ).hexdigest()[:24]
+    stage0_std_preparation = tree_hash(root, (), ("cmake/prepare_stage0_std.py",))
+    objects = hashlib.sha256(
+        f"{compiler}\n{stage0_std_preparation}\n".encode()
+    ).hexdigest()[:24]
     staging, harness_entry, *fixtures = HARNESS_INPUTS
     harness_sources = stage1_import_hash(
         root, Path("compiler") / Path(harness_entry).name, (harness_entry, *fixtures),
@@ -765,7 +769,7 @@ def stage1_keys(
     result = {
         "stage0_version": stage0_version,
         "stage0_digest": digest,
-        "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{compiler}",
+        "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{objects}",
         "stage1_harness_action_key": f"kova-stage1-harness-v2-{platform}-{host}-{compiler}-{harness}",
         "runtime_core_action_key": f"kova-runtime-core-v1-{platform}-{host}-{compiler}-{runtime_core[:24]}",
         "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
@@ -785,7 +789,8 @@ def stage1_keys(
             ),
             # The split link rule uses the seed helper even when Stage-0 produced kova.o.
             "link_config": tree_hash(root, (), (
-                "bootstrap.lock", "bootstrap/boot_from_kir.c", "toolchain-sdk.lock.json",
+                "bootstrap.lock", "bootstrap/boot_from_kir.c", "bootstrap/seed_wait_stubs.c",
+                "cmake/prepare_stage0_std.py", "toolchain-sdk.lock.json",
             )),
             "bridge": keys.get("bridge_shared_action_key", keys["native_bridge_key"]),
         }
@@ -1561,6 +1566,21 @@ def command_cache_stats(args: argparse.Namespace) -> int:
     command = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
     if not command:
         raise CacheError("cache-stats requires a build command")
+    if (link_input := args.bootstrap_link_input) is not None:
+        with Path(link_input).open("rb") as stream:
+            archive = stream.read(8) == b"!<arch>\n"
+        if archive:
+            index = command.index(link_input)
+            if sys.platform == "darwin":
+                flags = ["-force_load", link_input]
+            elif os.name == "nt":
+                flags = [f"/WHOLEARCHIVE:{link_input}"]
+            else:
+                flags = ["--whole-archive", link_input, "--no-whole-archive"]
+            command[index:index + 1] = flags
+            print("Stage-1 link input is a retained CGU archive", flush=True)
+        else:
+            print("Stage-1 link input is a legacy single object", flush=True)
     if os.environ.get("KOVA_CACHE_STATS") != "1":
         return subprocess.run(command).returncode
 
@@ -1682,6 +1702,7 @@ def build_parser() -> argparse.ArgumentParser:
     stats.add_argument("--action", choices=("compile", "link"), required=True)
     stats.add_argument("--artifact", required=True)
     stats.add_argument("--prelink-hit", action="store_true")
+    stats.add_argument("--bootstrap-link-input", help="whole-load this input if the bootstrap emitted an archive")
     stats.add_argument("argv", nargs=argparse.REMAINDER)
 
     prune = subparsers.add_parser("prune-cas", help="evict least-recently-used CAS files")

@@ -171,6 +171,23 @@ class KeysTests(RepositoryFixture):
         for key in ("stage1_exe_action_key", "stage1_objects_action_key"):
             self.assertNotEqual(baseline[key], changed[key])
 
+    def test_stage0_std_preparation_invalidates_both_stage1_cache_keys(self):
+        script = "cmake/prepare_stage0_std.py"
+        self.write(script, "PREPARATION_VERSION = 1\n")
+        keys = helper.compute_keys(self.root, "macos", "aarch64", "Release")
+        identity = {"compatibility": "fixture"}
+        baseline = helper.stage1_keys(
+            self.root, keys, "llvm-23", executable_identity=identity,
+        )
+
+        self.write(script, "PREPARATION_VERSION = 2\n")
+        changed = helper.stage1_keys(
+            self.root, keys, "llvm-23", executable_identity=identity,
+        )
+        for key in ("stage1_exe_action_key", "stage1_objects_action_key"):
+            with self.subTest(key=key):
+                self.assertNotEqual(baseline[key], changed[key])
+
     def test_stage1_object_keys_track_codegen_inputs_without_the_linker_inputs(self):
         options = ("--stage1-toolchain", "llvm-23")
         self.write("std/bytes.keel", "package std.bytes\n")

@@ -9,7 +9,7 @@ import std.text
 
 import rt.obs.log_export.{
     ExportLogRecord, ExportLogField, ExportLogText, LOG_EXPORT_CAPACITY, LOG_TEXT_CAPACITY,
-    empty_export_record, empty_export_text, export_log_submit, export_log_poll, export_log_dropped,
+    empty_export_record, empty_export_text, export_log_submit_bounded, export_log_poll, export_log_dropped,
     export_log_set_manual_polling,
 }
 
@@ -39,12 +39,14 @@ pub struct LogFields {
 }
 
 impl LogFields {
+    @pure
     @no_alloc
     pub fn empty() -> LogFields {
         let blank = TextLogField { key: "", value: LogValue.Bool(false) }
         return LogFields { entries: [blank; 8], size: 0 }
     }
 
+    @pure
     @no_alloc
     pub fn field(self, key: String, value: LogValue) -> LogFields {
         let mut next = self
@@ -63,19 +65,23 @@ impl LogFields {
         return next
     }
 
+    @pure
     pub fn str(self, key: String, val: String) -> LogFields {
         return self.field(key, LogValue.Text(val))
     }
 
+    @pure
     pub fn int(self, key: String, val: i64) -> LogFields {
         return self.field(key, LogValue.Int(val))
     }
 
+    @pure
     pub fn bool_val(self, key: String, val: bool) -> LogFields {
         return self.field(key, LogValue.Bool(val))
     }
 
     // Extra fields override matching keys without mutating either input.
+    @pure
     @no_alloc
     pub fn merge(self, extra: LogFields) -> LogFields {
         let mut next = self
@@ -146,6 +152,7 @@ fn scoped_log_fields(mut explicit: LogFields) -> LogFields {
     return explicit
 }
 
+@pure
 @no_alloc
 @no_suspend
 fn level_rank(level: LogLevel) -> i64 {
@@ -247,10 +254,12 @@ pub struct Logger {
 }
 
 impl Logger {
+    @pure
     pub fn create(minimum: LogLevel) -> Logger {
         return Logger { minimum: minimum, base_fields: LogFields.empty() }
     }
 
+    @pure
     @no_alloc
     pub fn enabled(self, level: LogLevel) -> bool {
         return level_rank(level) >= level_rank(self.minimum)
@@ -319,7 +328,7 @@ impl Logger {
             record.fields[index] = export_field(merged.entries[merged.size - index - 1])
             index += 1
         }
-        let _ = export_log_submit(record, LOG_EXPORT_CAPACITY)
+        let _ = export_log_submit_bounded(record, LOG_EXPORT_CAPACITY)
     }
 
     pub fn debug(self, msg: String, fields: LogFields) -> void {
@@ -608,6 +617,7 @@ pub struct InlineFields8 {
 }
 
 impl InlineFields8 {
+    @pure
     @no_alloc
     @no_suspend
     pub fn empty() -> InlineFields8 {
@@ -693,6 +703,7 @@ pub struct SelfBoundedLogger {
 }
 
 impl SelfBoundedLogger {
+    @pure
     @no_alloc
     @no_suspend
     pub fn create(ring_capacity: i64, trace_hi: u64, trace_lo: u64, span_id: u64) -> SelfBoundedLogger {
@@ -735,17 +746,17 @@ impl SelfBoundedLogger {
             }
             i += 1
         }
-        let (anchor, depth) = export_log_submit(record, builtin.lossy_to[u32](self.ring_capacity))
-        self.log_seq = anchor.log_seq
-        if depth > 0 {
-            self.queued = builtin.lossy_to[i64](depth)
+        let receipt = export_log_submit_bounded(record, builtin.lossy_to[u32](self.ring_capacity))
+        self.log_seq = receipt.log_seq
+        if receipt.depth > 0 {
+            self.queued = builtin.lossy_to[i64](receipt.depth)
         } else {
             self.dropped_total = self.dropped_total.wrapping_add(1)
         }
         if severity >= 2 {
             self.last_error_anchor = ObsAnchorRecord {
-                site_id: anchor.site_id, span_id: anchor.span_id, log_seq: anchor.log_seq,
-                trace_id_hi: anchor.trace_id_hi, trace_id_lo: anchor.trace_id_lo,
+                site_id: receipt.site_id, span_id: receipt.span_id, log_seq: receipt.log_seq,
+                trace_id_hi: receipt.trace_id_hi, trace_id_lo: receipt.trace_id_lo,
             }
         }
         return self

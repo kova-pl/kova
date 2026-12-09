@@ -1,7 +1,9 @@
 #Requires -Version 7.0
 [CmdletBinding()]
 param(
-    [string] $BuildDir
+    [string] $BuildDir,
+    [ValidateSet('0', '2', '3')]
+    [string] $Optimization
 )
 
 $ErrorActionPreference = 'Stop'
@@ -39,6 +41,45 @@ function Assert-FixedPoint {
     Invoke-CheckedNative 'fc.exe' @('/b', $Stage2File, $Stage3File)
 }
 
+function Build-Stage {
+    param([string] $Compiler, [string] $Kir)
+
+    $report = Invoke-CheckedNative $Compiler @('build', $compilerSource, '-o', $linkOutput,
+        "--emit-kir=$Kir", "--keep-obj=$linkArchive", $optFlag, '--self-link', '--timings', '--format=json')
+    $timings = @($report | Where-Object { $_ -match '^\{' } | ConvertFrom-Json |
+        Where-Object { $null -ne $_.cgu_total })
+    if ($timings.Count -ne 1) {
+        throw 'Expected one CGU timings record.'
+    }
+    $total = $timings[0].cgu_total
+    $members = @(Invoke-CheckedNative $archiver $archiveListArgs | Where-Object { $_ -cnotin @('__.SYMDEF', '__.SYMDEF SORTED', '__.SYMDEF_64', '__.SYMDEF_64 SORTED') }).Count
+    # Single-object codegen reports zero sharded CGUs and retains one member.
+    # Explicit counts require exactly that many members. Auto may choose 1..64.
+    if ($members -ne [Math]::Max(1, $total) -or $members -lt 1 -or $members -gt 64 -or
+        ($cguCount -cne 'auto' -and $members -ne [int]$cguCount)) {
+        throw "Requested $cguCount CGUs, emitted $members archive members (cgu_total=$total)."
+    }
+    Write-Host "CGUs: $members, object cache hits: $($timings[0].cgu_hits)"
+}
+
+function Enter-BuildLock {
+    param([string] $Path)
+
+    $busyCodes = if ($IsWindows) { 32, 33 } else { 11, 35 }
+    while ($true) {
+        try {
+            return [IO.File]::Open($Path, [IO.FileMode]::OpenOrCreate,
+                [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        }
+        catch [IO.IOException] {
+            if (($_.Exception.HResult -band 0xffff) -notin $busyCodes) {
+                throw
+            }
+            Start-Sleep -Milliseconds 200
+        }
+    }
+}
+
 $rootDir = Split-Path -Parent $PSScriptRoot
 if (-not $BuildDir) {
     $BuildDir = Join-Path $rootDir 'build/windows-x64-release'
@@ -48,71 +89,114 @@ if (-not $BuildDir) {
 }
 $BuildDir = (Resolve-Path -LiteralPath $BuildDir).ProviderPath
 
-$stage1 = Join-Path $BuildDir 'kova.exe'
-$alias = Join-Path $BuildDir 'stage1-bin/kova.exe'
-$stage2 = Join-Path $BuildDir 'kova-stage2.exe'
-$stage3 = Join-Path $BuildDir 'kova-stage3.exe'
-$kir2 = Join-Path $BuildDir 'stage2.kir'
-$kir3 = Join-Path $BuildDir 'stage3.kir'
-$obj2 = Join-Path $BuildDir 'stage2.o'
-$obj3 = Join-Path $BuildDir 'stage3.o'
-$compilerSource = Join-Path $rootDir 'compiler/kova_s1.keel'
-$hello = Join-Path $rootDir 'examples/hello.keel'
-
-Write-Host '[1/5] Build public kova (Stage-1)'
-Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'kova')
-Invoke-CheckedNative 'fc.exe' @('/b', $stage1, $alias)
-
-$workDir = Join-Path $BuildDir ('bootstrap-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $workDir | Out-Null
-$linkOutput = Join-Path $workDir 'kova.exe'
-$linkObject = Join-Path $workDir 'kova.o'
-$optFlag = '--release'
-if (Select-String -LiteralPath (Join-Path $BuildDir 'CMakeCache.txt') -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$') {
-    $optFlag = '--opt=0'
-}
-$priorTmp = $env:TMP
-$priorTemp = $env:TEMP
-$env:TMP = $workDir
-$env:TEMP = $workDir
-Push-Location -LiteralPath $workDir
+# Keep CMake, the two self-builds, and the fixed-point comparison under one lock.
+# Leave the lock file in place so waiters keep opening the same file.
+$buildLock = Enter-BuildLock (Join-Path $BuildDir '.verify-bootstrap.lock')
 try {
-    Write-Host '[2/5] Functional check of public kova'
-    $version = Invoke-CheckedNative $stage1 @('--version')
-    if ($version -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+ \(stage1 self-hosted\)$') {
-        throw "Unexpected version from the public compiler: $version"
+    $stage1 = Join-Path $BuildDir 'kova.exe'
+    $alias = Join-Path $BuildDir 'stage1-bin/kova.exe'
+    $stage2 = Join-Path $BuildDir 'kova-stage2.exe'
+    $stage3 = Join-Path $BuildDir 'kova-stage3.exe'
+    $kir2 = Join-Path $BuildDir 'stage2.kir'
+    $kir3 = Join-Path $BuildDir 'stage3.kir'
+    $archive2 = Join-Path $BuildDir 'stage2.a'
+    $archive3 = Join-Path $BuildDir 'stage3.a'
+    $compilerSource = Join-Path $rootDir 'compiler/kova_s1.keel'
+    $hello = Join-Path $rootDir 'examples/hello.keel'
+
+    $optFlag = '--release'
+    $cmakeCache = Join-Path $BuildDir 'CMakeCache.txt'
+    $debugBuild = Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_BUILD_TYPE:STRING=Debug$' -Quiet
+    if ($Optimization) {
+        $optFlag = "--opt=$Optimization"
     }
-    Write-Host $version
-    $snapshot = Invoke-CheckedNative $stage1 @('check', $hello, '--emit-sema-json') | ConvertFrom-Json
-    if ($snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0 -or
-        -not ($snapshot.symbols | Where-Object { $_.kind -ceq 'fn' -and $_.name -ceq 'main' })) {
-        throw 'The public compiler did not emit the expected semantic snapshot.'
+    elseif ($debugBuild) {
+        $optFlag = '--opt=0'
     }
-    Assert-Hello $stage1 $hello
+    $cachedCount = Select-String -LiteralPath $cmakeCache -Pattern '^KOVA_BOOTSTRAP_CGU_COUNT:STRING=(.+)$'
+    $cguCount = if ($env:KEEL_CGU_COUNT) { $env:KEEL_CGU_COUNT }
+        elseif ($cachedCount) { $cachedCount.Matches[0].Groups[1].Value }
+        else { '4' }
+    if ($cguCount -cnotmatch '\A(auto|[1-9]|[1-5][0-9]|6[0-4])\z') {
+        throw 'KEEL_CGU_COUNT must be an integer from 1 to 64 or auto.'
+    }
 
-    Write-Host '[3/5] public kova (Stage-1) -> kova-stage2'
-    Invoke-CheckedNative $stage1 @('build', $compilerSource, '-o', $linkOutput,
-        "--emit-kir=$kir2", "--keep-obj=$linkObject", $optFlag, '--self-link')
-    Move-Item -LiteralPath $linkOutput -Destination $stage2 -Force
-    Move-Item -LiteralPath $linkObject -Destination $obj2 -Force
+    Write-Host '[1/5] Build public kova (Stage-1)'
+    Invoke-CheckedNative 'cmake' @('--build', $BuildDir, '--target', 'kova')
+    Invoke-CheckedNative 'fc.exe' @('/b', $stage1, $alias)
 
-    Write-Host '[4/5] kova-stage2 -> kova-stage3'
-    Invoke-CheckedNative $stage2 @('build', $compilerSource, '-o', $linkOutput,
-        "--emit-kir=$kir3", "--keep-obj=$linkObject", $optFlag, '--self-link')
-    Move-Item -LiteralPath $linkOutput -Destination $stage3 -Force
-    Move-Item -LiteralPath $linkObject -Destination $obj3 -Force
-    Assert-Hello $stage3 $hello
+    $linkArchive = $archive3
+    $arCache = Select-String -LiteralPath $cmakeCache -Pattern '^CMAKE_AR:FILEPATH=(.+)$'
+    if (-not $arCache) {
+        throw 'CMake did not record an archiver for checking retained object archives.'
+    }
+    $archiver = $arCache.Matches[0].Groups[1].Value
+    $archiveListArgs = if ((Split-Path -Leaf $archiver) -match '^(llvm-)?lib(\.exe)?$') {
+        @('/nologo', '/list', $linkArchive)
+    } else {
+        @('t', $linkArchive)
+    }
+    $workDir = Join-Path $BuildDir ('bootstrap-' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $workDir | Out-Null
+    $linkOutput = Join-Path $workDir 'kova.exe'
+    $settings = @{
+        TMP = $workDir
+        TEMP = $workDir
+        KEEL_CGU_COUNT = $cguCount
+        KEEL_KEEP_SELF_LINK_ARCHIVE = '1'
+        KEEL_CGU_CACHE = '0'
+        KEEL_FRONTEND_CACHE = '0'
+    }
+    # Lowering with an unoptimized compiler can exceed the worker stack. Keep
+    # the requested CGU count and use the caller's stack by default.
+    if (($optFlag -eq '--opt=0' -or $debugBuild) -and -not $env:KEEL_CGU_JOBS) {
+        $settings.KEEL_CGU_JOBS = '1'
+    }
+    $priorSettings = @{}
+    foreach ($name in $settings.Keys) {
+        $priorSettings[$name] = [Environment]::GetEnvironmentVariable($name)
+        [Environment]::SetEnvironmentVariable($name, $settings[$name])
+    }
+    Push-Location -LiteralPath $workDir
+    try {
+        Write-Host '[2/5] Functional check of public kova'
+        $version = Invoke-CheckedNative $stage1 @('--version')
+        if ($version -cnotmatch '^kova [0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)? \(stage1 self-hosted\)$') {
+            throw "Unexpected version from the public compiler: $version"
+        }
+        Write-Host $version
+        $snapshot = Invoke-CheckedNative $stage1 @('check', $hello, '--emit-sema-json') | ConvertFrom-Json
+        if ($snapshot.schema_version -ne 1 -or $snapshot.diagnostics.Count -ne 0 -or
+            -not ($snapshot.symbols | Where-Object { $_.kind -ceq 'fn' -and $_.name -ceq 'main' })) {
+            throw 'The public compiler did not emit the expected semantic snapshot.'
+        }
+        Assert-Hello $stage1 $hello
 
-    Write-Host '[5/5] Fixed-point SHA-256 and byte comparison'
-    Assert-FixedPoint $kir2 $kir3
-    Assert-FixedPoint $obj2 $obj3
-    Assert-FixedPoint $stage2 $stage3
+        Write-Host '[3/5] public kova (Stage-1) -> kova-stage2'
+        Build-Stage $stage1 $kir2
+        Move-Item -LiteralPath $linkOutput -Destination $stage2 -Force
+        Move-Item -LiteralPath $linkArchive -Destination $archive2 -Force
+
+        Write-Host '[4/5] kova-stage2 -> kova-stage3'
+        Build-Stage $stage2 $kir3
+        Move-Item -LiteralPath $linkOutput -Destination $stage3 -Force
+        Assert-Hello $stage3 $hello
+
+        Write-Host '[5/5] Fixed-point SHA-256 and byte comparison'
+        Assert-FixedPoint $kir2 $kir3
+        Assert-FixedPoint $archive2 $archive3
+        Assert-FixedPoint $stage2 $stage3
+    }
+    finally {
+        Pop-Location
+        foreach ($name in $priorSettings.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $priorSettings[$name])
+        }
+        Remove-Item -LiteralPath $workDir -Recurse -Force
+    }
+
+    Write-Host 'Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, object archives, and executables are byte-identical'
 }
 finally {
-    Pop-Location
-    $env:TMP = $priorTmp
-    $env:TEMP = $priorTemp
-    Remove-Item -LiteralPath $workDir -Recurse -Force
+    $buildLock.Dispose()
 }
-
-Write-Host 'Bootstrap fixed point verified: Stage-2 and Stage-3 KIR, objects, and executables are byte-identical'

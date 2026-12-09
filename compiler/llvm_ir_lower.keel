@@ -294,6 +294,7 @@ fn lil_backend_status(status: i64, diagnostic: String) -> LilBackendResult {
 fn lil_backend_build(backend: LilBackend, kir: String, output: String,
                      options: LilBackendOptions, kind: u32) -> LilBackendResult {
     lil_reset(backend)
+    let configured = lil_configured_cgus() catch message { return lil_backend_status(1, message) }
     let target_kind = lil_target_kind(options.target)
     if output == "" || (kind <= 2 && target_kind != 1) || (kind >= 3 && target_kind == 1) {
         return lil_backend_status(1, "backend output path and target must match the link mode")
@@ -325,7 +326,7 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
 
     let coro = unsafe { keel_env_get("KEEL_CORO_MODE") }
     let release = lil_can_shard_release(options, kind, cgu.target)
-    let requested = lil_requested_cgus(options, kind, coro, cgu.target)
+    let requested = lil_requested_cgus(options, kind, coro, cgu.target, configured)
     let shardable = requested >= 0 && backend.hooks.transform.is_none()
     let services: Option[LilCacheServices] = if shardable && (options.opt_level == 0 || release) {
         backend.cache_services
@@ -392,20 +393,14 @@ fn lil_backend_build(backend: LilBackend, kir: String, output: String,
     let keep_single = options.keep_object != "" && !retain_archive
     let keep_debug = options.retain_debug_object && options.opt_level == 0 && !retain_archive
     let scratch = if keep_single || keep_debug { "" }
-                  else { unsafe { keel_make_temp_dir("keel-lil-") } }
+                  else { lil_object_scratch("keel-lil-", options) }
     let object = if keep_single { options.keep_object }
                  else if keep_debug { output + ".o" }
-                 else if scratch != "" { path_join(lil_normal_path(scratch), "module.o") } else { "" }
+                 else if scratch != "" { path_join(scratch, "module.o") } else { "" }
     if object == "" { return lil_backend_status(3, "cannot create LLVM object scratch directory") }
     defer {
         if scratch != "" {
-            let names = Vec[String].new()
-            hps_list_names(scratch, names) catch {}
-            for name in names {
-                let _file = unsafe { keel_remove_file(scratch + "/" + name) }
-            }
-            names.destroy()
-            let _dir = unsafe { keel_remove_dir(scratch) }
+            unsafe { keel_remove_file(object); keel_remove_dir(scratch) }
         }
     }
     if object == options.split_dwarf_output { return lil_backend_status(1, "object and split DWARF outputs must be distinct") }
