@@ -283,6 +283,24 @@ pub fn value() -> i64 {
                          env={**self.env, **options})
         self.assertRegex(kir.read_text(encoding="utf-8"), r"; @loc \d+ 4 \d+\nFN \$closure\.\d+ ")
 
+    def test_inline_body_keys_transitive_private_constants(self):
+        provider = """\
+package provider
+const PRIVATE_BASE: i64 = 10
+const PRIVATE_RESULT: i64 = PRIVATE_BASE + 1
+@inline(.always)
+pub fn value() -> i64 { return PRIVATE_RESULT }
+"""
+        self.write("src/provider.keel", provider)
+        self.write("src/client.keel", "package client\nimport provider.{value}\n"
+                   "pub fn result() -> i64 { return value() }\n")
+        self.write("src/main.keel", "import client.{result}\nfn main() -> i64 { return result() }\n")
+        self.assertEqual(self.counts(self.build()), (0, 3))
+        self.run_program(11)
+        self.write("src/provider.keel", provider.replace("= 10", "= 20"))
+        self.assertEqual(self.counts(self.build()), (1, 2))
+        self.assert_uncached_behavior(self.checkout, 21)
+
     def test_producer_content_and_runtime_header_abi_are_independent(self):
         self.graph()
         abi = {"RUNTIME_HEADER_ABI_SHA256": "a" * 64}
