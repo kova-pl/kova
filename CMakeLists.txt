@@ -1369,7 +1369,7 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
 
     function(keel_link_stage1 output name)
         cmake_parse_arguments(STAGE1 "OPTIMIZED;CGU_ARCHIVE;LINK_RUNTIME_CORE" "STAGED_SOURCES"
-            "ENV;COMPILE;PREPARE;DEPENDS" ${ARGN})
+            "ENV;COMPILE;PREPARE;LINK_INPUTS;DEPENDS" ${ARGN})
         set(stats "${Python3_EXECUTABLE}" "${_keel_ci_cache_helper}" cache-stats --artifact "${name}")
         set(prelink "")
         get_filename_component(directory "${output}" DIRECTORY)
@@ -1451,10 +1451,10 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
         add_custom_command(OUTPUT "${output}"
             COMMAND ${_keel_stage1_bootstrap_env} ${stats} --action link ${prelink} --
                 "$<TARGET_FILE:kova-seed-boot>" --link-object "${output}"
-                ${_keel_seed_link_before} ${link_objects} ${compact} "@${_keel_backend_rsp}"
+                ${_keel_seed_link_before} ${link_objects} ${compact} ${STAGE1_LINK_INPUTS} "@${_keel_backend_rsp}"
                 ${runtime_core_args} "$<TARGET_FILE:keel_crypto_rt>" "${_keel_seed_link_after}"
             DEPENDS "${object}" kova-seed-boot "${_keel_backend_rsp}" keel_rt_compact keel_crypto_rt
-                ${runtime_core_dep} "${_keel_ci_cache_helper}"
+                ${runtime_core_dep} ${STAGE1_LINK_INPUTS} "${_keel_ci_cache_helper}"
             COMMAND_EXPAND_LISTS
             VERBATIM
             COMMENT "Linking Stage-1 executable ${name}")
@@ -1464,10 +1464,14 @@ endif()
 if(KEEL_PREBUILT_STAGE1_COMPILER)
     keel_stage_cached_file("${KEEL_PREBUILT_STAGE1_COMPILER}" "${_keel_stage1_exe}")
 else()
-if(KEEL_BOOTSTRAP_FROM_SEED)
-    add_library(keel_seed_context_compat OBJECT bootstrap/seed_context_compat.c)
+if(NOT KEEL_BOOTSTRAP_BACKEND_RSP)
+    add_library(keel_seed_context_compat STATIC bootstrap/seed_context_compat.c)
     target_include_directories(keel_seed_context_compat PRIVATE runtime/abi/include)
     keel_enable_warnings(keel_seed_context_compat)
+    set(_keel_seed_context_lib "$<TARGET_FILE:keel_seed_context_compat>")
+    set(_keel_seed_context_option "--link-lib=${_keel_seed_context_lib}")
+endif()
+if(KEEL_BOOTSTRAP_FROM_SEED)
     set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
     add_custom_command(
         OUTPUT "${_keel_seed_exe}"
@@ -1475,9 +1479,9 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${KEEL_BOOTSTRAP_SEED}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
-                ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_context_compat>
+                ${_keel_seed_link_before} "${_keel_seed_obj}" "${_keel_seed_context_lib}"
                 "@${_keel_backend_rsp}" "${_keel_seed_link_after}"
-        DEPENDS kova-seed-boot $<TARGET_OBJECTS:keel_seed_context_compat> "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}" ${_keel_seed_dll}
+        DEPENDS kova-seed-boot "${_keel_seed_context_lib}" "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
         VERBATIM
         COMMENT "Materializing Stage-1 from portable LLVM bitcode"
@@ -1492,8 +1496,9 @@ if(KEEL_CACHE_STAGE1_OBJECTS)
             "KOVA_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std" "KEEL_STD_DIR=${CMAKE_CURRENT_SOURCE_DIR}/std"
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env}
         COMPILE ${_keel_stage1_bootstrap_command} build "${_keel_stage1_entry}"
-            --self-link "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
-        DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}" ${_keel_stage1_dll})
+            --self-link ${_keel_seed_context_option} "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
+        LINK_INPUTS ${_keel_seed_context_lib}
+        DEPENDS ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}" ${_keel_seed_context_lib} ${_keel_stage1_dll})
 else()
 add_custom_command(
     OUTPUT "${_keel_stage1_exe}"
@@ -1504,12 +1509,12 @@ add_custom_command(
             "KOVA_BOOTSTRAP_WITHOUT_RT_CORE=1" ${_keel_seed_worker_env} ${_keel_stage1_bootstrap_command}
             build "${_keel_stage1_entry}"
             -o "${_keel_stage1_exe}"
-            --self-link
+            --self-link ${_keel_seed_context_option}
             # Keep Debug bootstrap builds at -O0 and optimize all other configurations.
             "$<$<CONFIG:Debug>:--opt=0>$<$<NOT:$<CONFIG:Debug>>:--release>"
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     DEPENDS ${_keel_bootstrap_source_deps} ${_keel_stage1_bootstrap_dep} "${_keel_backend_rsp}"
-            ${_keel_prebuilt_backend_inputs} ${_keel_stage1_dll}
+            ${_keel_prebuilt_backend_inputs} ${_keel_seed_context_lib} ${_keel_stage1_dll}
     VERBATIM
     COMMENT "${_keel_stage1_bootstrap_message}"
 )
