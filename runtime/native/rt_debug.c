@@ -11,6 +11,12 @@
 #include <stdio.h>
 #include <string.h>
 
+#if defined(__linux__)
+#include "keel/runtime/rt_obs_stub.h"
+#pragma weak keel_obs_record_process_fatal
+#pragma weak keel_obs_record_global_invariant_fatal
+#endif
+
 #if defined(_WIN32)
 #include <intrin.h>
 #if !defined(KEEL_WASM_MINIMAL)
@@ -1159,6 +1165,10 @@ static uintptr_t interrupted_pc(const ucontext_t* context) {
 
 static void capture_signal(int sig, siginfo_t* info, void* context) {
     (void)info;
+#if defined(__linux__)
+    if (sig == SIGABRT && keel_obs_record_process_fatal)
+        keel_obs_record_process_fatal(KEEL_OBS_TRAP_SIGABRT, 0);
+#endif
     int fd = atomic_load_explicit(&crash_fd, memory_order_acquire);
     if (fd >= 0 && claim_crash_packet()) {
         keel_crash_packet_t base = {0};
@@ -1546,12 +1556,6 @@ bool keel_debug_build_profile_fingerprint_v2(uint8_t app_opt_level, uint8_t runt
 
 /* ClockCap / RngCap & @invariant (KOV-1316-ext / KOV-1323-ext / KOV-1325-ext):
  * Zero-cost `@repr(.transparent)` capability hooks into `keel_sim_chaos_t` + SHM `FatalPacketV1`. */
-#if defined(__linux__)
-#include "keel/runtime/rt_obs_stub.h"
-/* The standalone runtime can link without the optional Linux SHM provider. */
-#pragma weak keel_obs_record_global_invariant_fatal
-#endif
-
 uint64_t keel_sim_cap_clock_now_ns(uint64_t chaos_handle) {
     if (chaos_handle == 0u) {
         return keel_monotonic_now_ns();

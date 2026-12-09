@@ -361,7 +361,8 @@ pub fn hws_stage1_package_function(name: String) -> bool {
 }
 
 pub struct HwsBaseInputs {
-    pub target: String, pub abi: String, pub core: String, pub packages: HashMap[String, String], pub std_root: String,
+    pub target: String, pub abi: String, pub core: String, pub packages: HashMap[String, String],
+    pub math: String, pub std_root: String,
 }
 
 fn hws_archive(name: String, compiler_dir: String, runtime_dir: String) -> String {
@@ -392,10 +393,10 @@ pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String) ->
     let packages = HashMap[String, String].new()
     let mut complete = false
     defer { if !complete { packages.destroy() } }
-    let mut material = "keel-wasm-abi.v11\n" + target + "\n" +
+    let mut material = "keel-wasm-abi.v12\n" + target + "\n" +
         (if modular { "modular\n" } else { "legacy\n" }) + (try hws_file_digest(core))
     if modular {
-        for name in ["gc", "collections", "bytes", "err", "json", "debug"] {
+        for name in ["gc", "collections", "bytes", "err", "json", "debug", "task"] {
             let archive = hws_archive("libkeel_rt_" + name + "_" + arch + "_pic.a", compiler_dir, runtime_dir)
             if archive != "" {
                 material = material + name + (try hws_file_digest(archive))
@@ -403,8 +404,12 @@ pub fn hws_base_inputs(target: String, compiler: String, runtime_dir: String) ->
             }
         }
     }
+    // PIC application modules link their arithmetic helpers and crypto operators on demand.
+    let math = hws_archive("libkeel_rt_math_" + arch + "_pic.a", compiler_dir, runtime_dir)
+    if math != "" { material = material + "math" + (try hws_file_digest(math)) }
     complete = true
-    return Ok(HwsBaseInputs { target: target, abi: blake3_hex(material), core: core, packages: packages, std_root: host_std_root() })
+    return Ok(HwsBaseInputs { target: target, abi: blake3_hex(material), core: core, packages: packages,
+        math: math, std_root: host_std_root() })
 }
 
 fn hws_runtime_package(base: HwsBaseInputs, name: String) -> HwsPackage {
@@ -495,6 +500,7 @@ pub struct HwsTraceRequest {
     pub symbols: HwsTraceSymbols, pub scratch: String, pub baseline: String,
 }
 pub struct HwsBackend {
+    gc_queue: Option[HostCacheGcQueue] = None,
     pub runtime_dir: String,
     pub verify_sources: Option[fn(HwsVerifyRequest) -> String],
     pub infer_chunk_abi: Option[fn(HwsBuildRequest, HwsChunkPlan) -> Result[HwsAbiEvidence, String]],
@@ -650,6 +656,7 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
     let packs = Vec[String].new()
     defer packs.destroy()
     if base.packages.contains("debug") && request.wasm_debug { hpb_unique(packs, "keel_rt_debug") }
+    if base.packages.contains("task") && packages.contains("std.task") { hpb_unique(packs, "keel_rt_task") }
     if hws_get(snapshot, "references") != "" {
         let refs = try hws_items(hws_get(snapshot, "references"))
         defer refs.destroy()
@@ -690,6 +697,7 @@ fn hws_snapshot_packages(request: HwsBuildRequest, base: HwsBaseInputs, trace: H
         hws_set_field(package.sources, "@frontend", "stage1.v2", false)
         if request.wasm_debug { hws_set_field(package.sources, "@wasm-debug", "1", false) }
         for pack in packs { package.eager_imports.push(pack) }
+        if name == "std.crypto" && base.math == "" { return Err("missing WASM archive for " + name) }
         package.semantic_fingerprint = if let Some(hash) = contracts.get(name) {
             blake3_hex(base.abi + hash)
         } else { hws_chunk_key(base.abi, 0, package.sources, empty) }
@@ -739,11 +747,12 @@ fn hws_write_bytes(path: String, bytes: Bytes) -> Result[void, String] {
     return fs.write_bytes_atomic(file, bytes)
 }
 
-fn hws_link_cached(root: String, request: HwsLinkRequest, linker: fn(HwsLinkRequest) -> Result[Bytes, String]) -> Result[Bytes, String] {
+fn hws_link_cached(root: String, request: HwsLinkRequest, linker: fn(HwsLinkRequest) -> Result[Bytes, String],
+    queue: Option[HostCacheGcQueue]) -> Result[Bytes, String] {
     let name = request.chunk.package.name
     let cached = try hac_cached_wasm_chunk(hac_cache_layout(root), HacWasmChunk { name: name, key: request.chunk.key },
         HacCacheLock { acquire: hac_lock_file, release: hac_unlock_file },
-        |_chunk: HacWasmChunk| { return linker(request) })
+        |_chunk: HacWasmChunk| { return linker(request) }, queue)
     if unsafe { keel_env_get("KEEL_DEBUG_WASM_CACHE") } != "" {
         let _written = stage1_stderr("[wasm-cache] " + (if cached.hit { "hit " } else { "miss " }) + name + "\n")
     }
@@ -779,7 +788,8 @@ fn hws_emit_chunks(request: HwsBuildRequest, base: HwsBaseInputs, plan: HwsChunk
         let chunk = hws_chunk(plan, name)
         if chunk.external { continue }
         let cache = if chunk.layer == 3 { local } else { global_cache }
-        let bytes = try hws_link_cached(cache, HwsLinkRequest { build: request, base: base, plan: plan, chunk: chunk, scratch: scratch }, link)
+        let bytes = try hws_link_cached(cache, HwsLinkRequest { build: request, base: base, plan: plan, chunk: chunk, scratch: scratch },
+            link, backend.gc_queue)
         defer bytes.destroy()
         hws_write_bytes(path_join(destination, chunk.url), bytes) catch {
             return Err("cannot materialize WASM chunk `" + chunk.url + "`")
@@ -987,7 +997,7 @@ pub fn hws_pack_base(target: String, output: String, base_url: String, include: 
     runtime.push(HWS_RUNTIME)
     if include == "all" {
         for name in WASM_STD_PACKAGES { try hws_standard_package(base, name, packages, visiting) }
-        for name in ["gc", "debug"] { if base.packages.contains(name) { runtime.push("keel_rt_" + name) } }
+        for name in ["gc", "debug", "task"] { if base.packages.contains(name) { runtime.push("keel_rt_" + name) } }
     } else {
         let names = split_vec(include, ",")
         defer names.destroy()
@@ -996,7 +1006,7 @@ pub fn hws_pack_base(target: String, output: String, base_url: String, include: 
             i += 1
             if raw == "" && i == names.len() { break }
             let name = if raw == "core" { HWS_STD_CORE }
-                else if raw == "gc" || raw == "debug" { "keel_rt_" + raw }
+                else if raw == "gc" || raw == "debug" || raw == "task" { "keel_rt_" + raw }
                 else if hws_is_standard("std." + raw) { "std." + raw } else { raw }
             if hws_is_standard(name) { try hws_standard_package(base, name, packages, visiting) }
             else if name == HWS_RUNTIME || (hws_is_runtime(name) && base.packages.contains(build_text_slice(name, 8, name.len))) {

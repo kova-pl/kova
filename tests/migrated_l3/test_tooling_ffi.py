@@ -731,7 +731,7 @@ float next(const Foo *foo);
 //! Second paragraph.
 package tooling
 /// Request identifier.
-pub const REQUEST: Key[i64] = Key[i64] {}
+pub const REQUEST: i64 = 42
 /// Payload.
 pub struct Item { pub count: i64; hidden: bool }
 /// Task state.
@@ -816,7 +816,7 @@ fn blank_reason() {
         symbols = {symbol["qualified_name"]: symbol for symbol in snapshot["symbols"]}
         self.assertIs(symbols["tooling.private_check"]["is_pub"], False)
         self.assertEqual(symbols["tooling.legacy"]["type"], "fn(i64) -> i64")
-        self.assertEqual(symbols["tooling.REQUEST"]["type"], "Key[i64]")
+        self.assertEqual(symbols["tooling.REQUEST"]["type"], "i64")
 
         dependency = self.write("dependency.keel", "package dependency\n\nfn failed() -> i64 { missing }\n")
         consumer = self.write("dependent.keel", "package dependent\nimport dependency\nfn entry() {}\n")
@@ -910,7 +910,7 @@ fn check() -> i64 {
         symbols = {symbol["name"]: symbol for symbol in payload["symbols"]}
         self.assertIs(symbols["private_check"]["public"], False)
         self.assertEqual(symbols["legacy"]["type"], "fn(i64) -> i64")
-        self.assertIn("tooling.REQUEST", [key["name"] for key in payload["context_keys"]])
+        self.assertEqual(payload["context_keys"], [])
 
         dependency = self.write("dependency.keel", "package dependency\n\nfn failed() -> i64 { missing }\n")
         consumer = self.write("dependent.keel", "package dependent\nimport dependency\nfn entry() {}\n")

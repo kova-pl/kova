@@ -8,6 +8,7 @@ import std.bytes.{Bytes}
 import std.text.{find_byte_offset, replace_all, split_vec, starts_with}
 import std.crypto.{sha256_hex}
 import std.json.{JsonBuilder}
+import std.mem.{ArenaMgr}
 extern "C" fn keel_env_get(name: String) -> String
 // No process-local index: independently opened caches share the global CAS.
 // Runtime filesystem capabilities supply confined, binary-safe atomic I/O.
@@ -38,8 +39,21 @@ pub fn build_cas_open(root: String) -> Result[BuildCas, String] {
         fs.destroy()
         return Err("global cache is busy")
     }
-    host_cache_gc_queue(root)
     return Ok(BuildCas { fs: fs, pin: pin })
+}
+
+struct HostCacheGcQueue { arena: ArenaMgr, roots: Vec[String] }
+
+fn host_cache_gc_queue(queue: Option[HostCacheGcQueue], root: String) {
+    let active = queue ?? { return }
+    for path in active.roots { if path == root { return } }
+    with (mem: active.arena) { active.roots.push(root + "") }
+}
+
+fn build_cas_open_with_gc(root: String, queue: Option[HostCacheGcQueue]) -> Result[BuildCas, String] {
+    let cache = try build_cas_open(root)
+    host_cache_gc_queue(queue, root)
+    return Ok(cache)
 }
 
 const BUILD_CACHE_PIN: String = "gc.active"

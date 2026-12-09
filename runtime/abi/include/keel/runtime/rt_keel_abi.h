@@ -8,6 +8,15 @@
 extern "C" {
 #endif
 
+/* Task-local snapshots use addresses of Keel String values in ABI words.
+ * The runtime owns its copy until the binding and all inheriting tasks exit. */
+int64_t keel_task_local_create(void);
+int64_t keel_task_local_push(int64_t id, int64_t value_address);
+void keel_task_local_pop(int64_t binding);
+bool keel_task_local_get(int64_t id, int64_t out_address);
+uint64_t keel_task_deadline_ns(void);
+bool keel_task_is_cancelled(void);
+
 /* Opaque i64 handles. Creation returns zero on failure. Pass live handles of
  * the corresponding kind, and serialize destruction with all other calls.
  * Zero selects the default worker count or an unlimited task count. */

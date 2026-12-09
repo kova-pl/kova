@@ -70,13 +70,13 @@ pub struct HcdWasmTraceRequest {
 
 pub struct HcdObservedRequest {
     pub root: String, pub input: String, pub kir: String, pub output: String,
-    pub keep_object: String, pub opt_level: i64, pub libraries: String, pub self_link: bool,
+    pub keep_object: String, pub opt_level: i64, pub libraries: String, pub libc_mode: String, pub self_link: bool,
     pub verify_lock: bool, pub release_symbols: bool, pub snapshot: String,
 }
 
 pub struct HcdProbeRequest {
     pub root: String, pub cwd: String, pub input: String, pub kir: String, pub probe: String,
-    pub libraries: String, pub args_start: i64, pub testing: bool, pub sim: bool,
+    pub libraries: String, pub libc_mode: String, pub args_start: i64, pub testing: bool, pub sim: bool,
     pub seed: String, pub shrink: bool, pub track_alloc: String, pub quarantine: bool,
     pub snapshot: String, pub compiler: String, pub coro_mode: String,
 }
@@ -90,8 +90,7 @@ pub struct HcdProbeRequest {
 // hws_wasm_size directly. debug_decode accepts hdd_decode_crash_packet_json.
 // wasm_build forwards root unchanged and uses hcd_project_overlays to build
 // HwsBuildRequest. wasm_pack_base forwards the parsed options to hws_pack_base.
-// Install hac_observed_build and hac_run_probe for the native hooks. A2's
-// hac_with_backend installs the LLVM frame-evidence and probe operations.
+// Native hooks carry the LLVM frame-evidence and probe operations.
 pub struct HcdHooks {
     pub prepare_split: Option[fn(HcdSplitRequest) -> Result[HcdPreparedSplit, String]],
     pub frontend_overlay: Option[fn(i64, String, String)],
@@ -103,20 +102,6 @@ pub struct HcdHooks {
     pub wasm_size: Option[fn(String, String, bool, i64, Option[fn(Bytes) -> Option[i64]]) -> Result[String, String]],
     pub observed_build: Option[fn(HcdObservedRequest) -> Result[i64, String]],
     pub run_probe: Option[fn(HcdProbeRequest) -> i64],
-}
-
-const HCD_HOOKS: Key[HcdHooks] = Key[HcdHooks] {}
-
-pub fn hcd_default_hooks() -> HcdHooks {
-    return HcdHooks {
-        prepare_split: None, frontend_overlay: None, wasm_build: None, wasm_pack_base: None,
-        wasm_analyze_trace: None, debug_decode: None, gzip_size: None, wasm_size: None,
-        observed_build: None, run_probe: None,
-    }
-}
-
-pub fn hcd_with_hooks[T](hooks: HcdHooks, body: fn() -> T) -> T {
-    with (HCD_HOOKS: hooks) { return body() }
 }
 
 struct HcdProject {
@@ -332,7 +317,7 @@ pub fn hcd_wasm_base_inputs(target: String, runtime_dir: String) -> Result[HcdWa
     let mut complete = false
     defer { if !complete { archives.destroy() } }
     if modular {
-        for pack in ["gc", "collections", "bytes", "err", "json", "debug"] {
+        for pack in ["gc", "collections", "bytes", "err", "json", "debug", "task"] {
             let path = hcd_wasm_archive("libkeel_rt_" + pack + suffix + "_pic.a", compiler_dir, runtime_dir)
             if path == "" { continue }
             material = material + pack + (try hcd_file_digest(path))
@@ -356,12 +341,11 @@ fn hcd_usage(text: String, help: bool) -> i64 {
     return 2
 }
 
-pub fn hcd_prepare_wasm_split(handle: i64, input: String, frontend_project: i64,
+pub fn hcd_prepare_wasm_split(hooks: HcdHooks, handle: i64, input: String, frontend_project: i64,
     plan: String, target: String, apply: i64, dry_run: i64) -> i64 {
     if handle == 0 || hcd_project(handle).inputs != 1 {
         return hcd_error("WASM split plan requires exactly one application entry")
     }
-    let hooks = context.get(HCD_HOOKS) ?? { hcd_default_hooks() }
     let prepare = hooks.prepare_split ?? { return hcd_error("WASM split preparation is unavailable") }
     let publish = hooks.frontend_overlay
     if dry_run == 0 && publish.is_none() { return hcd_error("WASM frontend overlay adapter is unavailable") }
@@ -400,14 +384,13 @@ pub fn hcd_prepare_wasm_split(handle: i64, input: String, frontend_project: i64,
     return 0
 }
 
-fn hcd_wasm_build(request: HcdWasmRequest) -> i64 {
+fn hcd_wasm_build(hooks: HcdHooks, request: HcdWasmRequest) -> i64 {
     if request.kir == "" { return hcd_error("missing Stage-1 KIR for WASM") }
-    let hooks = context.get(HCD_HOOKS) ?? { hcd_default_hooks() }
     let build = hooks.wasm_build ?? { return hcd_error("WASM chunk linker is unavailable") }
     return build(request) catch error { hcd_error(error) }
 }
 
-pub fn hcd_wasm_chunks(handle: i64, input: String, target: String, opt: i64, output: String,
+pub fn hcd_wasm_chunks(hooks: HcdHooks, handle: i64, input: String, target: String, opt: i64, output: String,
     emit: i64, manifest: String, base_url: String, wasm_debug: i64, kir: String, snapshot: String) -> i64 {
     if target != HCD_WASM_TARGET {
         return hcd_usage("--wasm-chunks=layered requires wasm32-unknown-unknown and the check or build command", false)
@@ -415,25 +398,25 @@ pub fn hcd_wasm_chunks(handle: i64, input: String, target: String, opt: i64, out
     if base_url != "" && manifest == "" { return hcd_usage("--wasm-base-url requires a manifest", false) }
     if handle == 0 { return hcd_error("missing WASM codegen project") }
     let split = if let Some(session) = hcd_project(handle).split { session.handle } else { 0 }
-    return hcd_wasm_build(HcdWasmRequest {
+    return hcd_wasm_build(hooks, HcdWasmRequest {
         project: handle, root: hcd_project(handle).root, input: input, target: target, opt_level: opt, output: output,
         emit: emit != 0, manifest: manifest, base_url: base_url, wasm_debug: wasm_debug != 0,
         keep_object: "", trace: false, libraries: "", kir: kir, snapshot: snapshot, split: split,
     })
 }
 
-pub fn hcd_wasm_trace(handle: i64, input: String, target: String, opt: i64, output: String,
+pub fn hcd_wasm_trace(hooks: HcdHooks, handle: i64, input: String, target: String, opt: i64, output: String,
     keep_object: String, wasm_debug: i64, libraries: String, kir: String, snapshot: String) -> i64 {
     if handle == 0 { return hcd_error("missing WASM codegen project") }
-    return hcd_wasm_build(HcdWasmRequest {
+    return hcd_wasm_build(hooks, HcdWasmRequest {
         project: handle, root: hcd_project(handle).root, input: input, target: target, opt_level: opt, output: output,
         emit: true, manifest: "", base_url: "", wasm_debug: wasm_debug != 0,
         keep_object: keep_object, trace: true, libraries: libraries, kir: kir, snapshot: snapshot, split: 0,
     })
 }
 
-pub fn hcd_observed_build(handle: i64, input: String, kir: String, output: String, keep_object: String,
-    opt: i64, libraries: String, self_link: i64, anchors: String, verify_lock: i64,
+pub fn hcd_observed_build(hooks: HcdHooks, handle: i64, input: String, kir: String, output: String, keep_object: String,
+    opt: i64, libraries: String, libc_mode: String, self_link: i64, anchors: String, verify_lock: i64,
     release_symbols: i64, snapshot: String) -> i64 {
     if anchors == "service-boundaries" {
         return hcd_usage("--obs-anchors=service-boundaries is unsupported until Tier 2 probes are emitted", false)
@@ -441,11 +424,10 @@ pub fn hcd_observed_build(handle: i64, input: String, kir: String, output: Strin
     if anchors != "" && anchors != "explicit" {
         return hcd_usage("invalid --obs-anchors (expected explicit)", false)
     }
-    let hooks = context.get(HCD_HOOKS) ?? { hcd_default_hooks() }
     let build = hooks.observed_build ?? { return hcd_error("observed linking requires a frame-evidence adapter") }
     return build(HcdObservedRequest {
         root: hcd_project_root(handle, input), input: input, kir: kir, output: output,
-        keep_object: keep_object, opt_level: opt, libraries: libraries, self_link: self_link != 0,
+        keep_object: keep_object, opt_level: opt, libraries: libraries, libc_mode: libc_mode, self_link: self_link != 0,
         verify_lock: verify_lock != 0, release_symbols: release_symbols != 0, snapshot: snapshot,
     }) catch error { hcd_error(error) }
 }
@@ -459,7 +441,7 @@ pub fn hcd_link_observed_native(request: HcdObservedRequest) -> i64 {
     }
     return host_link_kir(request.kir, request.output, LilBackendOptions {
         opt_level: request.opt_level, keep_object: request.keep_object, self_link: request.self_link,
-        libraries: libraries, release_symbols: request.release_symbols, require_materialization: true,
+        libraries: libraries, libc_mode: request.libc_mode, release_symbols: request.release_symbols, require_materialization: true,
     }, false, false)
 }
 
@@ -470,17 +452,16 @@ fn hcd_probe_unavailable(reason: String) -> i64 {
     return 1
 }
 
-pub fn hcd_run_probe(handle: i64, input: String, kir: String, probe: String, libraries: String,
-    args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64,
+pub fn hcd_run_probe(hooks: HcdHooks, handle: i64, input: String, kir: String, probe: String, libraries: String,
+    libc_mode: String, args_start: i64, testing: i64, sim: i64, seed: String, shrink: i64,
     track_alloc: String, quarantine: i64, snapshot: String) -> i64 {
     if handle == 0 || hcd_project(handle).inputs != 1 {
         return hcd_probe_unavailable("specify a single probe fixture source file")
     }
-    let hooks = context.get(HCD_HOOKS) ?? { hcd_default_hooks() }
     let run = hooks.run_probe ?? { return hcd_probe_unavailable("ephemeral probe instrumentation is unavailable") }
     return run(HcdProbeRequest {
         root: hcd_project_root(handle, input), cwd: hcd_project(handle).cwd, input: input, kir: kir,
-        probe: probe, libraries: libraries, args_start: args_start, testing: testing != 0,
+        probe: probe, libraries: libraries, libc_mode: libc_mode, args_start: args_start, testing: testing != 0,
         sim: sim != 0, seed: seed, shrink: shrink != 0, track_alloc: track_alloc,
         quarantine: quarantine != 0, snapshot: snapshot, compiler: hcd_compiler_path(),
         coro_mode: hcd_selected_coro_mode(),
@@ -1039,9 +1020,8 @@ fn hcd_wasm_cli(args: Vec[String], hooks: HcdHooks) -> i64 {
     return hcd_usage(usage, args.len() == 3 && hcd_help(sub))
 }
 
-pub fn hcd_codegen_tool_args(args: Vec[String]) -> i64 {
+pub fn hcd_codegen_tool_args(hooks: HcdHooks, args: Vec[String]) -> i64 {
     let command = args.get(1) ?? { return 2 }
-    let hooks = context.get(HCD_HOOKS) ?? { hcd_default_hooks() }
     if command == "wasm" { return hcd_wasm_cli(args, hooks) }
     if command == "bench" { return hcd_bench_cli(args, false) }
     if command == "profile" { return hcd_bench_cli(args, true) }
@@ -1049,12 +1029,12 @@ pub fn hcd_codegen_tool_args(args: Vec[String]) -> i64 {
     return 2
 }
 
-pub fn hcd_codegen_tool(argc: i64) -> i64 {
+pub fn hcd_codegen_tool(hooks: HcdHooks, argc: i64) -> i64 {
     if argc < 2 || argc > unsafe { keel_argc() } { return 2 }
     let args = Vec[String].new()
     defer args.destroy()
     for i in 0..argc { args.push(unsafe { keel_argv(i) }) }
-    return hcd_codegen_tool_args(args)
+    return hcd_codegen_tool_args(hooks, args)
 }
 
 fn hcd_wasm_size_cli(args: Vec[String], hooks: HcdHooks) -> i64 {

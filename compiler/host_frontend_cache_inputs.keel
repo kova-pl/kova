@@ -38,13 +38,6 @@ pub struct HostFrontendServices {
     pub reset_loaded: fn(i64),
     pub record_loaded: fn(i64, String),
 }
-const HFC_ANALYSIS: Key[fn(String) -> i64] = Key[fn(String) -> i64] {}
-const HFC_CHECK_DIAGNOSTIC: Key[Vec[bool]] = Key[Vec[bool]] {}
-
-pub fn host_analysis_scope[T](sink: fn(String) -> i64, body: fn() -> T) -> T {
-    with (HFC_ANALYSIS: sink) { return body() }
-}
-
 pub fn host_frontend_digest(text: String) -> String { return blake3_hex(text) }
 pub fn host_content_sha256(text: String) -> String { return sha256_hex(text) }
 
@@ -106,7 +99,6 @@ fn hfc_run_write(path: String, text: String) -> Result[void, String] {
 }
 
 pub fn host_write_analysis(path: String, text: String) -> i64 {
-    if let Some(sink) = context.get(HFC_ANALYSIS) { return sink(text) }
     hfc_run_write(path, text) catch { return 1 }
     return 0
 }
@@ -143,6 +135,7 @@ const HFC_BMETA_LIMIT: i64 = 67108864
 struct HfcFile { id: String, path: String, digest: String, }
 struct HfcDirEntry { name: String, kind: i64, }
 struct HfcInputs {
+    capture: Option[HnoCapture],
     files: Vec[HfcFile],
     dependencies: Vec[HfcFile],
     ids: HashMap[String, String],
@@ -291,7 +284,7 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
             frozen: Option[Vec[HfcFile]]) -> Result[void, String] {
     let entries = Vec[HfcDirEntry].new()
     defer entries.destroy()
-    let capture = context.get(HNO_CAPTURE)
+    let capture = inputs.capture
     let before = if capture.is_some() { hca_directory_stamp(directory) } else { 0 }
     try hfc_directory(directory, entries)
     entries.sort_by(|a: HfcDirEntry, b: HfcDirEntry| { return build_less(a.name, b.name) })
@@ -353,7 +346,7 @@ fn hfc_walk(inputs: HfcInputs, root: String, directory: String, relative: String
             }
             if ends_with(target, ".bmeta") {
                 let companion = build_str_slice(target, 0, target.len - 6) + ".comptime"
-                hno_discover_path(companion)
+                hno_discover_path(capture, companion)
                 if hfc_is_file(companion) {
                     inputs.dependencies.push(HfcFile {
                         id: source_id + "\0comptime", path: "", digest: try hfc_input_digest(inputs, companion),
@@ -381,13 +374,13 @@ fn hfc_extension_candidate(root: String) -> bool {
     return false
 }
 
-fn hfc_extension_root(roots: Vec[String], path: String, probe: bool) {
+fn hfc_extension_root(recording: Option[HnoCapture], roots: Vec[String], path: String, probe: bool) {
     if path == "" { return }
-    hno_discover_path(path)
+    hno_discover_path(recording, path)
     let root = hfc_canonical(path)
     // A skipped ancestor x directory can later contribute an import.
     if probe && root != "" {
-        if let Some(capture) = context.get(HNO_CAPTURE) {
+        if let Some(capture) = recording {
             if !capture.project.is_empty() && hfc_is_directory(root) {
                 let entries = Vec[HfcDirEntry].new()
                 defer entries.destroy()
@@ -402,8 +395,8 @@ fn hfc_extension_root(roots: Vec[String], path: String, probe: bool) {
         (!probe || hfc_extension_candidate(root)) { roots.push(root) }
 }
 
-fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, ancestors: HashSet[String],
-                mappings: Vec[HacPathMapping]) -> Result[void, String] {
+fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root: String,
+                ancestors: HashSet[String], mappings: Vec[HacPathMapping]) -> Result[void, String] {
     let files = Vec[HfcFile].new()
     defer files.destroy()
     try hfc_walk(inputs, root, root, "", "@std/", true, false, ancestors, mappings, Some(files))
@@ -426,13 +419,13 @@ fn hfc_read_std(inputs: HfcInputs, fs: BuildCacheFs, root: String, ancestors: Ha
         let key = host_frontend_digest(material.finish())
         let cached = hca_std_lookup(fs, key)
         let bundle = if cached != "" { cached } else { hca_std_store(fs, key, exports) catch error { hfc_debug(error); "" } }
-        if bundle != "" { hno_note_std_bundle(bundle) }
+        if bundle != "" { hno_note_std_bundle(inputs.capture, cache_root, bundle) }
     }
     return Ok(void)
 }
 
-fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, services: HostFrontendServices,
-                   project: i64) -> Result[String, String] {
+fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, cache_root: String,
+                   services: HostFrontendServices, project: i64) -> Result[String, String] {
     let ancestors = HashSet[String].with_capacity(8)
     defer ancestors.destroy()
     let std_root = host_root_path(services.std_root())
@@ -441,18 +434,18 @@ fn hfc_inputs_read(inputs: HfcInputs, fs: BuildCacheFs, root: String, services: 
     try hfc_walk(inputs, root, root, "", "@project/", false, false, ancestors, mappings, None)
     if inputs.files.len() == 0 { return Err("frontend project has no source files") }
     inputs.files.sort_by(|a: HfcFile, b: HfcFile| { return build_less(a.id, b.id) })
-    if std_root != "" { try hfc_read_std(inputs, fs, std_root, ancestors, mappings) }
+    if std_root != "" { try hfc_read_std(inputs, fs, std_root, cache_root, ancestors, mappings) }
 
     let roots = Vec[String].new()
     defer roots.destroy()
     let source = host_source_root()
     let installed = host_installed_root()
-    if installed != "" { hfc_extension_root(roots, hfc_join(installed, "x"), false) }
-    if source != "" { hfc_extension_root(roots, hfc_join(source, "x"), false) }
-    hfc_extension_root(roots, hfc_join(root, "x"), false)
+    if installed != "" { hfc_extension_root(inputs.capture, roots, hfc_join(installed, "x"), false) }
+    if source != "" { hfc_extension_root(inputs.capture, roots, hfc_join(source, "x"), false) }
+    hfc_extension_root(inputs.capture, roots, hfc_join(root, "x"), false)
     let mut parent = hfc_dirname(root)
     while parent != root && parent != "." {
-        hfc_extension_root(roots, hfc_join(parent, "x"), true)
+        hfc_extension_root(inputs.capture, roots, hfc_join(parent, "x"), true)
         let next = hfc_dirname(parent)
         if parent == next { break }
         parent = next
@@ -543,8 +536,6 @@ struct HnoCapture {
     aliases: HashMap[String, String],
     link: Vec[HnoLink],
 }
-
-const HNO_CAPTURE: Key[HnoCapture] = Key[HnoCapture] {}
 
 fn hno_abort(capture: HnoCapture, reason: String) {
     if !capture.project.is_empty() { hfc_debug("no-op cache skipped: " + reason) }
@@ -643,8 +634,8 @@ fn hno_manifest_paths(capture: HnoCapture, start: String) -> Result[void, String
     }
 }
 
-fn hno_discover_search(path: String) {
-    let Some(capture) = context.get(HNO_CAPTURE) else { return }
+fn hno_discover_search(recording: Option[HnoCapture], path: String) {
+    let Some(capture) = recording else { return }
     if capture.project.is_empty() { return }
     let absolute = hpb_absolute(capture.cwd, path)
     let target = hfc_canonical(absolute)
@@ -666,8 +657,8 @@ fn hno_plain_package(capture: HnoCapture, root: String) -> Result[void, String] 
     return Ok(void)
 }
 
-fn hno_begin_project(project: i64, root: String) {
-    let Some(capture) = context.get(HNO_CAPTURE) else { return }
+fn hno_begin_project(recording: Option[HnoCapture], project: i64, root: String) {
+    let Some(capture) = recording else { return }
     if capture.project.len() != 1 || capture.project.index_get(0) != 0 { return }
     let explicit = capture.output.index_get(0)
     let requested = if explicit != "" { explicit } else { host_project_output(project) }
@@ -686,8 +677,8 @@ fn hno_begin_project(project: i64, root: String) {
     capture.project.set(0, project)
 }
 
-fn hno_discover_path(path: String) {
-    let Some(capture) = context.get(HNO_CAPTURE) else { return }
+fn hno_discover_path(recording: Option[HnoCapture], path: String) {
+    let Some(capture) = recording else { return }
     if capture.project.is_empty() { return }
     hno_track_path(capture, path) catch error { hno_abort(capture, error) }
 }
@@ -702,10 +693,9 @@ fn hno_discover_entry(capture: HnoCapture, path: String, target: String, file: b
     }
 }
 
-fn hno_note_std_bundle(digest: String) {
-    let Some(capture) = context.get(HNO_CAPTURE) else { return }
+fn hno_note_std_bundle(recording: Option[HnoCapture], root: String, digest: String) {
+    let Some(capture) = recording else { return }
     if capture.project.is_empty() { return }
-    let root = build_cas_global_root(context.get(LIL_CACHE_OVERRIDE) ?? "", hfc_os())
     let path = hfc_canonical(path_join(root, hca_std_blob(digest)))
     let stamp = hca_file_stamp(path) catch error { hno_abort(capture, error); return }
     let _ = capture.files.insert(path, stamp)

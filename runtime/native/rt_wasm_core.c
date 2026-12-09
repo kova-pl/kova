@@ -82,20 +82,6 @@ KEEL_WASM_ABI int strcmp(const char* lhs, const char* rhs) {
     return (unsigned char)*lhs - (unsigned char)*rhs;
 }
 
-#if defined(__SIZEOF_INT128__)
-/* LLVM lowers checked i64 multiplication to a wide multiply on Wasm.
- * Compute the low 128 bits with four 32x32 products and two cross terms. */
-KEEL_WASM_ABI __uint128_t __multi3(__uint128_t lhs, __uint128_t rhs) {
-    const uint64_t a = (uint64_t)lhs, b = (uint64_t)rhs;
-    const uint64_t low = (uint64_t)(uint32_t)a * (uint32_t)b;
-    const uint64_t middle = (a >> 32) * (uint32_t)b + (low >> 32);
-    const uint64_t carry = (uint64_t)(uint32_t)a * (b >> 32) + (uint32_t)middle;
-    const uint64_t high = (a >> 32) * (b >> 32) + (middle >> 32) + (carry >> 32) +
-        (uint64_t)(lhs >> 64) * b + a * (uint64_t)(rhs >> 64);
-    return ((__uint128_t)high << 64) | (carry << 32) | (uint32_t)low;
-}
-#endif
-
 enum { WASM_PAGE_SIZE = 65536 };
 _Static_assert(WASM_PAGE_SIZE == KEEL_CHUNK_SIZE, "a chunk must fit one WASM page");
 
@@ -492,7 +478,8 @@ KEEL_WASM_ABI void keel_evidence_ctx_pop(keel_evidence_frame_t* frame, keel_clea
     wasm_remove_scope(cleanup);
 }
 
-KEEL_WASM_ABI const void* keel_ctx_get(uint64_t type_id) {
+/* The compiler admits built-in manager slots and its private evidence sites. */
+KEEL_WASM_ABI const void* keel_scope_get(uint64_t type_id) {
     for (keel_cleanup_node_t* node = keel_wasm_cleanup_chain; node; node = node->prev) {
         if (node->fn != wasm_ctx_scope_end) continue;
         const keel_evidence_frame_t* frame = node->ctx;
@@ -503,7 +490,7 @@ KEEL_WASM_ABI const void* keel_ctx_get(uint64_t type_id) {
 }
 
 KEEL_WASM_ABI int64_t keel_wasm_stack_address(uint64_t type_id) {
-    const void* address = keel_ctx_get(type_id);
+    const void* address = keel_scope_get(type_id);
     if (!address) keel_trap(KEEL_RT_TRAP_TEXT("missing Wasm stack evidence"));
     return (int64_t)(uintptr_t)address;
 }
@@ -558,6 +545,12 @@ KEEL_WASM_ABI char* keel_rt_alloc_cstr(size_t len) {
 KEEL_WASM_ABI void* keel_wasm_alloc_bytes(size_t len) { return malloc(len ? len : 1); }
 
 KEEL_WASM_ABI void keel_wasm_free_bytes(void* ptr) { free(ptr); }
+
+#if defined(__wasm__) && !defined(__wasm_atomics__)
+/* Resource gates protect non-suspending operations on the event-loop thread. */
+KEEL_WASM_ABI uintptr_t keel_sync_resource_lock(uintptr_t owner) { return owner; }
+KEEL_WASM_ABI void keel_sync_resource_unlock(uintptr_t source) { (void)source; }
+#endif
 
 /* Minimal Wasm tasks carry no observation envelope. */
 #if defined(__wasm__)

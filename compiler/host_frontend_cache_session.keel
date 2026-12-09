@@ -26,50 +26,62 @@ import host_frontend_cache_inputs
 import host_frontend_cache_entry
 
 struct HfcScope {
+    capture: Option[HnoCapture] = None,
+    cache_override: String = "",
+    gc_queue: Option[HostCacheGcQueue] = None,
     services: HostFrontendServices,
     session: Vec[HfcSession],
-    pointer_width: Vec[i64],
+    compiler_digest: Vec[Bytes],
 }
-const HFC_SCOPE: Key[HfcScope] = Key[HfcScope] {}
-const HFC_COMPILER_DIGEST: Key[Vec[Bytes]] = Key[Vec[Bytes]] {}
 
-// Bind at compiler entry, including direct analysis and build-artifact entry
-// points. Nested invocations get a fresh cache and inherit the pointer width.
-pub fn host_frontend_scope[T](services: HostFrontendServices, body: fn() -> T) -> T {
+fn hfc_gc_queue(frontend: Option[HfcScope]) -> Option[HostCacheGcQueue] {
+    let scope = frontend ?? { return None }
+    return scope.gc_queue
+}
+// A compiler entry owns its cache session and retained digest.
+pub fn host_frontend_scope[T](services: HostFrontendServices, body: fn(HfcScope) -> T) -> T {
     let sessions = Vec[HfcSession].new()
-    let width = Vec[i64].new()
+    let compiler_digest = Vec[Bytes].new()
     defer sessions.destroy()
-    defer width.destroy()
-    width.push(host_pointer_width())
-    let scope = HfcScope {
-        services: services, session: sessions, pointer_width: width,
+    defer {
+        for digest in compiler_digest { digest.destroy() }
+        compiler_digest.destroy()
     }
-    with (HFC_SCOPE: scope) {
-        defer host_frontend_end()
-        if context.get(HFC_COMPILER_DIGEST).is_some() { return body() }
-        let digests = Vec[Bytes].with_capacity(1)
-        defer {
-            for digest in digests { digest.destroy() }
-            digests.destroy()
-        }
-        with (HFC_COMPILER_DIGEST: digests) { return body() }
+    let scope = HfcScope { services: services, session: sessions, compiler_digest: compiler_digest }
+    defer host_frontend_end(Some(scope))
+    return body(scope)
+}
+
+fn hfc_compiler_digest_for_stamp(fs: BuildCacheFs) -> Result[String, String] {
+    if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) { return hfc_compiler_digest() }
+    let path = hfc_canonical(unsafe { keel_rt_host_executable() })
+    let stamp = hca_file_stamp(path) catch { return hfc_compiler_digest() }
+    // The portable stamp has only a modification time. Use content hashing
+    // directly on hosts that cannot detect file replacement or restored mtimes.
+    if stamp.ctime_ns == 0 { return hfc_compiler_digest() }
+    let mut material = Buf.new()
+    defer material.close()
+    material.append("kova.compiler-content-digest.v1\n")
+    hca_std_stamp(material, path, stamp)
+    let slot = hfc_blob("compiler-digests", host_frontend_digest(material.finish()), ".ref")
+    let saved = fs.read_to_string(slot, 64) catch { "" }
+    if build_digest_valid(saved) { return Ok(saved) }
+    let digest = try hfc_compiler_digest()
+    if !input_stamp_equal(stamp, try hca_file_stamp(path)) {
+        return Err("compiler changed while fingerprinting")
     }
+    fs.mkdir_all(hfc_dirname(slot)) catch { return Ok(digest) }
+    fs.write_atomic(slot, digest) catch { return Ok(digest) }
+    return Ok(digest)
 }
 
-pub fn host_pointer_width() -> i64 {
-    let Some(scope) = context.get(HFC_SCOPE) else { return 64 }
-    return scope.pointer_width.index_get(0)
+fn hfc_cached_compiler_digest(frontend: Option[HfcScope]) -> Result[String, String] {
+    return hfc_scoped_compiler_digest(frontend, None)
 }
 
-pub fn host_set_pointer_width(width: i64) -> i64 {
-    let Some(scope) = context.get(HFC_SCOPE) else { return 64 }
-    let previous = scope.pointer_width.index_get(0)
-    scope.pointer_width.set(0, width)
-    return previous
-}
-
-fn hfc_cached_compiler_digest() -> Result[String, String] {
-    let digests = context.get(HFC_COMPILER_DIGEST) ?? { return hfc_compiler_digest() }
+fn hfc_scoped_compiler_digest(frontend: Option[HfcScope], fs: Option[BuildCacheFs]) -> Result[String, String] {
+    let scope = frontend ?? { return hfc_compiler_digest() }
+    let digests = scope.compiler_digest
     if let Some(digest) = digests.get(0) {
         return Ok(digest.to_str() catch { return Err("cannot read retained compiler digest") })
     }
@@ -268,19 +280,19 @@ fn hfc_write_state(session: HfcSession) {
     }
 }
 
-fn hfc_session() -> Option[HfcSession] {
-    let Some(scope) = context.get(HFC_SCOPE) else { return None }
+fn hfc_session(frontend: Option[HfcScope]) -> Option[HfcSession] {
+    let Some(scope) = frontend else { return None }
     return scope.session.get(0)
 }
 
-fn hfc_set_session(session: HfcSession) {
-    let Some(scope) = context.get(HFC_SCOPE) else { return }
+fn hfc_set_session(frontend: Option[HfcScope], session: HfcSession) {
+    let Some(scope) = frontend else { return }
     if scope.session.len() == 0 { scope.session.push(session) }
     else { scope.session.set(0, session) }
 }
 
-pub fn host_frontend_end() {
-    let Some(scope) = context.get(HFC_SCOPE) else { return }
+pub fn host_frontend_end(frontend: Option[HfcScope]) {
+    let Some(scope) = frontend else { return }
     if let Some(session) = scope.session.pop() { hfc_destroy_session(session) }
 }
 
@@ -365,12 +377,13 @@ fn hfc_restore_loaded(session: HfcSession, entry: HfcEntry) {
 fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcScope,
                     restore_build: bool, exact_sources: bool) -> Result[HfcSession, String] {
     let services = scope.services
-    let cache_root = build_cas_global_root(context.get(LIL_CACHE_OVERRIDE) ?? "", hfc_os())
+    let cache_root = build_cas_global_root(scope.cache_override, hfc_os())
     let fs = try build_cache_directory(cache_root)
     let interface_cas = ProjectionCas.open(cache_root, 0, 0) catch error {
         fs.destroy()
         return Err(error)
     }
+    host_cache_gc_queue(scope.gc_queue, cache_root)
     let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
     let comptime_frame = dev_mode == "lean-disk" || dev_mode == "canary"
     let local = services.project_cache_dir(project)
@@ -380,6 +393,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
         else { None }
     } else { None }
     let inputs = HfcInputs {
+        capture: scope.capture,
         files: Vec[HfcFile].new(), dependencies: Vec[HfcFile].new(),
         ids: HashMap[String, String].new(), paths: HashMap[String, String].new(),
         snapshot: HcaInputSnapshot.create(accelerated), memo: memo,
@@ -398,8 +412,8 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     }
     let mut success = false
     defer { if !success { hfc_destroy_session(session) } }
-    let compiler = try hfc_cached_compiler_digest()
-    let dependencies = try hfc_inputs_read(inputs, fs, root, services, project)
+    let compiler = try hfc_scoped_compiler_digest(Some(scope), Some(fs))
+    let dependencies = try hfc_inputs_read(inputs, fs, root, cache_root, services, project)
     let mut cache_options = options_key
     if comptime_frame { cache_options = cache_options + "\ncomptime_frame=v1" }
     if pipeline_dev_pass_keys(dev_mode) {
@@ -467,9 +481,9 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     return Ok(session)
 }
 
-fn hfc_begin(project: i64, options_key: String, restore_build: bool, entry_path: String, exact_sources: bool) -> i64 {
-    host_frontend_end()
-    let Some(scope) = context.get(HFC_SCOPE) else { return 0 }
+fn hfc_begin(frontend: Option[HfcScope], project: i64, options_key: String, restore_build: bool, entry_path: String, exact_sources: bool) -> i64 {
+    host_frontend_end(frontend)
+    let Some(scope) = frontend else { return 0 }
     if project == 0 { return 0 }
     let enabled = unsafe { keel_env_get("KEEL_FRONTEND_CACHE") }
     if enabled == "0" || enabled == "false" || unsafe { keel_env_get("KEEL_NO_CACHE") } == "1" { return 0 }
@@ -480,22 +494,22 @@ fn hfc_begin(project: i64, options_key: String, restore_build: bool, entry_path:
             if entry == "" { "" } else { hfc_dirname(entry) }
         } else { "" }
     if root == "" { return 0 }
-    if restore_build { hno_begin_project(project, root) }
+    if restore_build { hno_begin_project(scope.capture, project, root) }
     let session = hfc_open_session(project, root, options_key, scope, restore_build, exact_sources) catch error {
-        if let Some(capture) = context.get(HNO_CAPTURE) { hno_abort(capture, error) }
+        if let Some(capture) = scope.capture { hno_abort(capture, error) }
         hfc_debug(error)
         return 0
     }
-    hfc_set_session(session)
+    hfc_set_session(frontend, session)
     return 1
 }
 
-pub fn host_frontend_begin(project: i64, options_key: String) -> i64 {
-    return hfc_begin(project, options_key, true, "", false)
+pub fn host_frontend_begin(frontend: Option[HfcScope], project: i64, options_key: String) -> i64 {
+    return hfc_begin(frontend, project, options_key, true, "", false)
 }
 
-pub fn host_frontend_begin_exact(project: i64, options_key: String) -> i64 {
-    return hfc_begin(project, options_key, true, "", true)
+pub fn host_frontend_begin_exact(frontend: Option[HfcScope], project: i64, options_key: String) -> i64 {
+    return hfc_begin(frontend, project, options_key, true, "", true)
 }
 
 // The check driver reads only the diagnostics and lints. Store their source
@@ -535,10 +549,10 @@ fn hfc_check_report(report: String, session: HfcSession, root: String, restore: 
     return Ok(json.finish())
 }
 
-pub fn host_frontend_check(project: i64, path: String, options_key: String, check: fn() -> (String, bool)) -> String {
-    if hfc_begin(project, options_key, false, path, false) == 0 { return check().0 }
-    defer host_frontend_end()
-    let session = hfc_session() ?? { return check().0 }
+pub fn host_frontend_check(frontend: Option[HfcScope], project: i64, path: String, options_key: String, check: fn() -> (String, bool)) -> String {
+    if hfc_begin(frontend, project, options_key, false, path, false) == 0 { return check().0 }
+    defer host_frontend_end(frontend)
+    let session = hfc_session(frontend) ?? { return check().0 }
     let root = path_dirname(host_root_path(path))
     let fs = session.fs
     let slot = hfc_blob("checks", session.key, ".ref")
@@ -564,7 +578,7 @@ pub fn host_frontend_check(project: i64, path: String, options_key: String, chec
     build_cas_trace("frontend", session.cache_root, 0, 1, session.key, "check snapshot absent or invalid")
     let (report, checked) = check()
     if checked {
-        if let Some(current) = hfc_session() {
+        if let Some(current) = hfc_session(frontend) {
             if current.cacheable && current.loaded.len() > 0 {
                 if let Ok(payload) = hfc_check_report(report, current, root, false) {
                     hfc_publish_check(fs, slot, session.key + payload) catch error { hfc_debug(error) }
@@ -575,38 +589,38 @@ pub fn host_frontend_check(project: i64, path: String, options_key: String, chec
     return report
 }
 
-pub fn host_frontend_mode() -> i64 {
-    let Some(session) = hfc_session() else { return 0 }
+pub fn host_frontend_mode(frontend: Option[HfcScope]) -> i64 {
+    let Some(session) = hfc_session(frontend) else { return 0 }
     return session.mode
 }
 
-pub fn host_frontend_kir() -> String {
-    let Some(session) = hfc_session() else { return "" }
+pub fn host_frontend_kir(frontend: Option[HfcScope]) -> String {
+    let Some(session) = hfc_session(frontend) else { return "" }
     if session.mode != 1 { return "" }
     let Some(entry) = session.base else { return "" }
     return entry.kir
 }
 
-pub fn host_frontend_changed_package() -> String {
-    let Some(session) = hfc_session() else { return "" }
+pub fn host_frontend_changed_package(frontend: Option[HfcScope]) -> String {
+    let Some(session) = hfc_session(frontend) else { return "" }
     if session.mode != 2 { return "" }
     let Some(entry) = session.base else { return "" }
     return entry.packages.index_get(session.patches.index_get(session.next_patch).package_index).name
 }
 
-pub fn host_frontend_patch_file() -> String {
-    let Some(session) = hfc_session() else { return "" }
+pub fn host_frontend_patch_file(frontend: Option[HfcScope]) -> String {
+    let Some(session) = hfc_session(frontend) else { return "" }
     if session.mode != 2 { return "" }
     return session.patches.index_get(session.next_patch).file.path
 }
 
 // Call beside the project's loaded-source recorder, including metadata loads.
-pub fn host_frontend_note_loaded(project: i64, path: String) {
-    let Some(mut session) = hfc_session() else { return }
+pub fn host_frontend_note_loaded(frontend: Option[HfcScope], project: i64, path: String) {
+    let Some(mut session) = hfc_session(frontend) else { return }
     if session.project != project || session.mode == 1 { return }
     let Some(id) = session.inputs.ids.get(path) else {
         session.cacheable = false
-        hfc_set_session(session)
+        hfc_set_session(frontend, session)
         hfc_debug("source outside frontend fingerprint; disabling cache storage")
         return
     }
@@ -618,8 +632,8 @@ fn hfc_package_at(session: HfcSession, entry: HfcEntry, path: String) -> i64 {
     return hfc_package_index(entry, id)
 }
 
-pub fn host_frontend_bmeta(path: String) -> String {
-    let Some(mut session) = hfc_session() else { return "" }
+pub fn host_frontend_bmeta(frontend: Option[HfcScope], path: String) -> String {
+    let Some(mut session) = hfc_session(frontend) else { return "" }
     if session.mode != 2 { return "" }
     let Some(entry) = session.base else { return "" }
     let index = hfc_package_at(session, entry, path)
@@ -629,7 +643,7 @@ pub fn host_frontend_bmeta(path: String) -> String {
     let metadata = hfc_read_bmeta(session, pkg) catch error {
         hfc_debug("projection CAS miss for " + pkg.name + ": " + error)
         session.projection_failed = true
-        hfc_set_session(session)
+        hfc_set_session(frontend, session)
         return ""
     }
     defer metadata.symbols.destroy()
@@ -637,16 +651,16 @@ pub fn host_frontend_bmeta(path: String) -> String {
     return if metadata.payload != "" { metadata.payload } else { build_bmeta_json(metadata) }
 }
 
-pub fn host_frontend_imports(path: String) -> String {
-    let Some(session) = hfc_session() else { return "" }
+pub fn host_frontend_imports(frontend: Option[HfcScope], path: String) -> String {
+    let Some(session) = hfc_session(frontend) else { return "" }
     if session.mode != 2 { return "" }
     let Some(entry) = session.base else { return "" }
     let index = hfc_package_at(session, entry, path)
     return if index < 0 { "" } else { entry.packages.index_get(index).imports }
 }
 
-pub fn host_frontend_record_imports(path: String, display: String, imports: String) {
-    let Some(session) = hfc_session() else { return }
+pub fn host_frontend_record_imports(frontend: Option[HfcScope], path: String, display: String, imports: String) {
+    let Some(session) = hfc_session(frontend) else { return }
     if !session.cacheable { return }
     if let Some(id) = session.inputs.ids.get(path) {
         let _imports = session.imports.insert(id, imports)
@@ -654,8 +668,8 @@ pub fn host_frontend_record_imports(path: String, display: String, imports: Stri
     }
 }
 
-pub fn host_frontend_record_dependency(path: String, dependency: String) {
-    let Some(session) = hfc_session() else { return }
+pub fn host_frontend_record_dependency(frontend: Option[HfcScope], path: String, dependency: String) {
+    let Some(session) = hfc_session(frontend) else { return }
     if session.mode != 0 { return }
     let id = session.inputs.ids.get(path) ?? { return }
     let target = session.inputs.ids.get(dependency) ?? { return }
@@ -668,13 +682,13 @@ pub fn host_frontend_record_dependency(path: String, dependency: String) {
     }
 }
 
-pub fn host_frontend_project_signatures() -> bool {
-    let Some(session) = hfc_session() else { return false }
+pub fn host_frontend_project_signatures(frontend: Option[HfcScope]) -> bool {
+    let Some(session) = hfc_session(frontend) else { return false }
     return session.inputs.snapshot.enabled
 }
 
-pub fn host_frontend_record_surface(file: String, source: String, surface: String, shape: String, headers: String) {
-    let Some(mut session) = hfc_session() else { return }
+pub fn host_frontend_record_surface(frontend: Option[HfcScope], file: String, source: String, surface: String, shape: String, headers: String) {
+    let Some(mut session) = hfc_session(frontend) else { return }
     if !session.cacheable { return }
     let Some(id) = session.inputs.ids.get(file) else { return }
     if session.mode == 2 {
@@ -682,7 +696,7 @@ pub fn host_frontend_record_surface(file: String, source: String, surface: Strin
         if id == patch.file.id && host_content_sha256(source) != patch.file.digest {
             hfc_debug("patch: source changed after fingerprinting")
             session.cacheable = false
-            hfc_set_session(session)
+            hfc_set_session(frontend, session)
             return
         }
     }
@@ -692,13 +706,13 @@ pub fn host_frontend_record_surface(file: String, source: String, surface: Strin
     }
 }
 
-pub fn host_frontend_builtin_fallback(name: String) {
-    let Some(mut session) = hfc_session() else { return }
+pub fn host_frontend_builtin_fallback(frontend: Option[HfcScope], name: String) {
+    let Some(mut session) = hfc_session(frontend) else { return }
     if session.mode != 2 { return }
     let Some(entry) = session.base else { return }
     if hfc_strings_have(entry.shadowed, name) {
         session.shadowed_use = true
-        hfc_set_session(session)
+        hfc_set_session(frontend, session)
         hfc_debug("patch: program-wide declaration shadows builtin " + name)
     }
 }
@@ -795,9 +809,9 @@ fn hfc_store_package(session: HfcSession, name: String, files_json: String, func
     return Ok(void)
 }
 
-pub fn host_frontend_store_package(name: String, files: String, functions: String,
+pub fn host_frontend_store_package(frontend: Option[HfcScope], name: String, files: String, functions: String,
                                    has_main: i64, body: String) -> i64 {
-    let Some(session) = hfc_session() else { return 0 }
+    let Some(session) = hfc_session(frontend) else { return 0 }
     if !session.cacheable || session.mode != 0 || name == "" { return 0 }
     hfc_store_package(session, name, files, functions, has_main != 0, body) catch error {
         hfc_debug("store package " + name + " failed: " + error)
@@ -833,8 +847,8 @@ fn hfc_create_entry(session: HfcSession, kir: String, patchable: bool, shadowed_
     })
 }
 
-pub fn host_frontend_store(kir: String, patchable: i64, shadowed_builtins: String) -> i64 {
-    let Some(mut session) = hfc_session() else { return 0 }
+pub fn host_frontend_store(frontend: Option[HfcScope], kir: String, patchable: i64, shadowed_builtins: String) -> i64 {
+    let Some(mut session) = hfc_session(frontend) else { return 0 }
     if !session.cacheable || session.mode != 0 { return 0 }
     let entry = hfc_create_entry(session, kir, patchable != 0, shadowed_builtins) catch error {
         hfc_debug(error)
@@ -847,7 +861,7 @@ pub fn host_frontend_store(kir: String, patchable: i64, shadowed_builtins: Strin
     }
     session.base = Some(entry)
     session.mode = 1
-    hfc_set_session(session)
+    hfc_set_session(frontend, session)
     hfc_write_state(session)
     return 1
 }
@@ -902,8 +916,8 @@ fn hfc_unused_changes(session: HfcSession, entry: HfcEntry, patch: HfcPatch, pkg
     return true
 }
 
-pub fn host_frontend_patch(kir: String, bmeta: String) -> i64 {
-    let Some(mut session) = hfc_session() else { return 0 }
+pub fn host_frontend_patch(frontend: Option[HfcScope], kir: String, bmeta: String) -> i64 {
+    let Some(mut session) = hfc_session(frontend) else { return 0 }
     if session.mode != 2 { return 0 }
     let Some(mut entry) = session.base else { return 0 }
     if !hfc_patch_allowed(session, entry) { return 0 }
@@ -956,7 +970,7 @@ pub fn host_frontend_patch(kir: String, bmeta: String) -> i64 {
         session.surfaces.clear()
         session.projections.clear()
         session.displays.clear()
-        hfc_set_session(session)
+        hfc_set_session(frontend, session)
         return 2
     }
 
@@ -974,14 +988,14 @@ pub fn host_frontend_patch(kir: String, bmeta: String) -> i64 {
     session.mode = 1
     session.patch_hits = session.patches.len()
     session.package_hits = entry.packages.len() - session.patch_hits
-    hfc_set_session(session)
+    hfc_set_session(frontend, session)
     hfc_restore_loaded(session, entry)
     hfc_write_state(session)
     return 1
 }
 
-pub fn host_frontend_disable_patch() {
-    let Some(mut session) = hfc_session() else { return }
+pub fn host_frontend_disable_patch(frontend: Option[HfcScope]) {
+    let Some(mut session) = hfc_session(frontend) else { return }
     session.invalidations += 1
     session.mode = 0
     session.services.reset_loaded(session.project)
@@ -996,11 +1010,11 @@ pub fn host_frontend_disable_patch() {
     session.projection_failed = false
     if let Some(entry) = session.base { hfc_destroy_entry(entry) }
     session.base = None
-    hfc_set_session(session)
+    hfc_set_session(frontend, session)
 }
 
-pub fn host_frontend_stat(name: String) -> String {
-    let Some(session) = hfc_session() else { return "0" }
+pub fn host_frontend_stat(frontend: Option[HfcScope], name: String) -> String {
+    let Some(session) = hfc_session(frontend) else { return "0" }
     let value =
         if name == "whole_hits" { session.whole_hits }
         else if name == "patch_hits" { session.patch_hits }

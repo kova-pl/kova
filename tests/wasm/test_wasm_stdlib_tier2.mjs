@@ -439,15 +439,31 @@ async function verifyExhaustedWasiRandom(module) {
 
 const pureFixture = `
 import std.collections.{Vec}
+import std.decimal.{Decimal}
 import std.math.{sin, sqrt, pow, total_cmp_f64}
 import std.rand.{Rng}
 import std.time.{Duration, DateTime}
+
+fn decimal_formats_as(value: Decimal, expected: String) -> bool {
+    let text = value.to_str()
+    if text.len != expected.len { return false }
+    for index in 0..text.len {
+        if text.bytes[index] != expected[index] { return false }
+    }
+    return true
+}
 
 fn main() -> i64 {
     if unsafe { sqrt(81.0) } != 9.0 || unsafe { sin(0.0) } != 0.0 || unsafe { pow(2.0, 10.0) } != 1024.0 {
         return 1
     }
     if total_cmp_f64(-0.0, 0.0) != -1 { return 2 }
+    let decimal = Decimal.from_str("42.010") catch { return 3 }
+    let one = Decimal.from_str("1") catch { return 4 }
+    let product = decimal.checked_mul(one) catch { return 5 }
+    if !decimal_formats_as(product, "42.010") { return 6 }
+    let sum = product.checked_add(one) catch { return 7 }
+    if !decimal_formats_as(sum, "43.010") { return 8 }
     let mut rng = Rng.seeded(1)
     let items = Vec[i64].new()
     defer items.destroy()
