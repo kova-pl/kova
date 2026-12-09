@@ -89,7 +89,11 @@ pub fn value() -> i64 { return private_value() }
         self.write("src/client.keel", """\
 package client
 import provider.{value}
-pub fn result() -> i64 { return value() }
+pub fn result() -> i64 {
+    let mut total = value()
+    for i in 0..1 { total += i }
+    return total
+}
 """)
         imports = ["import client.{result}"]
         for i in range(24):
@@ -115,8 +119,12 @@ pub fn result() -> i64 { return value() }
         self.run_program(10)
 
         source = other / upstream.relative_to(self.checkout)
-        source.write_text(source.read_text().replace("return 10", "return 18"))
-        hits, misses = self.counts(self.build(other))
+        source.write_text(source.read_text().replace("return 10", """
+    let mut total = 17
+    for i in 0..1 { total += i + 1 }
+    return total
+"""))
+        hits, misses = self.counts(self.build(other, KEEL_FRONTEND_CACHE="0"))
         self.assertEqual((hits, misses), (26, 1))
         self.assertGreaterEqual(hits / (hits + misses), 0.95)
         self.assert_uncached_behavior(other, 18)
