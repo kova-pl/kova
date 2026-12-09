@@ -3,6 +3,7 @@
 #endif
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_conc.h"
+#include "keel/runtime/rt_types.h"
 #include "rt_sched_sync_internal.h"
 #include "rt_stackless_internal.h"
 #include "../obs/carrier_heartbeat.h"
@@ -19,6 +20,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <poll.h>
+#include <sched.h>
+#include <signal.h>
+#include <unistd.h>
+#endif
 
 #if defined(__linux__)
 #include "../obs/flight_recorder.inc"

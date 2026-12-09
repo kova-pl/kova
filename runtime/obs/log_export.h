@@ -54,6 +54,7 @@ _Static_assert(sizeof(keel_obs_log_submit_t) == 72, "log submission ABI");
 
 keel_obs_log_submit_t keel_obs_log_submit(keel_obs_log_record_t record, uint32_t limit);
 keel_obs_log_record_t keel_obs_log_poll(void);
+void keel_obs_log_set_manual_polling(bool manual);
 uint64_t keel_obs_log_dropped(void);
 
 #if defined(__linux__)
