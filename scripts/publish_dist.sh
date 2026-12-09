@@ -13,8 +13,8 @@ if [[ ${1-} == -h || ${1-} == --help ]]; then
 The artifact directory contains one Kova SDK archive for each of the four
 supported hosts and a merged SHA256SUMS.txt. The publisher validates the
 archive set, checksum parity, and single-track relocatable SDK layout
-(bin/kova, optional bin/kova-obsd, lib/*, core/*, std/*, include/*) before writing
-manifest.json.
+(bin/kova, optional bin/kova-obsd, lib/*, required core/obs/*, std/*,
+include/*) before writing manifest.json.
 
 SHA256SUMS.txt has one sorted record per archive:
   <lowercase SHA-256><two ASCII spaces><archive basename><LF>
@@ -346,6 +346,14 @@ def validate_archive(path, target, extension):
     compiler = f"{root}/bin/kova{suffix}"
     companion = f"{root}/bin/kova-obsd{suffix}"
     native_libraries = ("libkeel_rt.a", "libkeel_crypto_rt.a")
+    shared_core_modules = (
+        "core/obs/event_ring.keel",
+        "core/obs/events.keel",
+        "core/obs/incident_sink.keel",
+        "core/obs/ledger.keel",
+        "core/obs/log_anchor.keel",
+        "core/obs/log_export.keel",
+    )
 
     files = {}
     directories = set()
@@ -443,6 +451,7 @@ def validate_archive(path, target, extension):
         required = {
             compiler,
             *(f"{root}/lib/{library}" for library in native_libraries),
+            *(f"{root}/{module}" for module in shared_core_modules),
             f"{root}/README.md",
             f"{root}/LICENSE",
         }
@@ -454,7 +463,7 @@ def validate_archive(path, target, extension):
                 raise ValueError(f"archive compiler lacks execute bits: {compiler}")
             if companion in files and not files[companion][1].mode & 0o111:
                 raise ValueError(f"archive companion binary lacks execute bits: {companion}")
-        for directory in ("std", "include"):
+        for directory in ("core/obs", "std", "include"):
             prefix = f"{root}/{directory}/"
             if not any(name.startswith(prefix) for name in files):
                 raise ValueError(f"archive is missing {root}/{directory}/")

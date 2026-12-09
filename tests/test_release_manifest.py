@@ -16,6 +16,14 @@ TARGETS = {
     "macos-arm64": ("tar.gz", "aarch64-apple-darwin"),
     "windows-x86_64": ("zip", "x86_64-pc-windows-msvc"),
 }
+SHARED_CORE_MODULES = (
+    "core/obs/event_ring.keel",
+    "core/obs/events.keel",
+    "core/obs/incident_sink.keel",
+    "core/obs/ledger.keel",
+    "core/obs/log_anchor.keel",
+    "core/obs/log_export.keel",
+)
 
 
 def digest(payload):
@@ -38,12 +46,15 @@ def write_archive(directory, version, target, *, missing=(), extra=None, non_exe
         f"{root}/bin/kova-obsd{suffix}": companion,
         f"{root}/lib/libkeel_rt.a": b"runtime",
         f"{root}/lib/libkeel_crypto_rt.a": b"crypto",
-        f"{root}/core/obs/ledger.keel": b"package core.obs.ledger\n",
         f"{root}/std/sync/sync.keel": b"package std.sync\n",
         f"{root}/include/keel/runtime_sdk.h": b"#pragma once\n",
         f"{root}/README.md": b"Kova\n",
         f"{root}/LICENSE": b"license\n",
     }
+    files.update({
+        f"{root}/{module}": f"package {module.removesuffix('.keel').replace('/', '.')}\n".encode()
+        for module in SHARED_CORE_MODULES
+    })
     files.update({name.format(root=root): payload for name, payload in (extra or {}).items()})
     for name in missing:
         files.pop(name.format(root=root), None)
@@ -323,6 +334,18 @@ class ManifestTests(unittest.TestCase):
             "forbidden non-whitelist member: "
             f"'kova-{VERSION}-{target}/share/licenses/rogue.bin'", result.stderr,
         )
+
+    def test_archives_missing_shared_core_obs_sources_are_rejected(self):
+        for missing in (
+            tuple("{root}/" + module for module in SHARED_CORE_MODULES),
+            ("{root}/core/obs/ledger.keel",),
+        ):
+            with self.subTest(missing=missing):
+                self.reset(missing=missing)
+                result = self.publish()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("missing required files", result.stderr)
+                self.assertFalse((self.directory / "manifest.json").exists())
 
     def test_forbidden_non_whitelist_members_rejected_in_sdk_archives(self):
         for bad_member in (

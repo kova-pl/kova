@@ -339,6 +339,17 @@ fi
 [ -f "$package/lib/libkeel_rt.a" ] && [ ! -L "$package/lib/libkeel_rt.a" ] ||
     fail "archive does not contain lib/libkeel_rt.a"
 [ -d "$package/std" ] || fail "archive does not contain std/"
+for required in \
+    core/obs/event_ring.keel \
+    core/obs/events.keel \
+    core/obs/incident_sink.keel \
+    core/obs/ledger.keel \
+    core/obs/log_anchor.keel \
+    core/obs/log_export.keel
+do
+    [ -f "$package/$required" ] && [ ! -L "$package/$required" ] ||
+        fail "archive does not contain $required"
+done
 
 real_directory() {
     [ -d "$1" ] && [ ! -L "$1" ]
