@@ -1,4 +1,4 @@
-//! Generational slot maps.
+//! Generational slot maps aligned with COL-00, COL-01 & COL-14.
 
 package std.collections
 
@@ -23,7 +23,8 @@ impl SlotKey {
 }
 
 // A generational arena. Removed or cleared keys stay stale even after their
-// slots are reused because every reuse carries a new generation.
+// slots are reused because every reuse carries a new generation, and exhausted
+// generations retire permanently to 0 (`COL-14` / `KOV-404`).
 pub struct SlotMap[T] {
     values: Vec[T],
     generations: Vec[i64],
@@ -69,6 +70,28 @@ impl[T] SlotMap[T] {
     @complexity(steps: "O(1)", max_allocs: 0)
     pub fn capacity(self) -> i64 {
         return self.values.capacity()
+    }
+
+    /// COL-00 / COL-14: Explicit overflow-checked `reserve(additional)` guaranteeing
+    /// capacity for `additional` new insertions without exceeding 32-bit handle index range.
+    pub fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] {
+        if additional < 0 {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        let Reusable = self.free.len()
+        if additional <= Reusable {
+            return Ok(void)
+        }
+        let need_fresh = additional - Reusable
+        let cur_slots = self.values.len()
+        if cur_slots > 4294967296 - need_fresh {
+            return Err(CollectionErrorKind.CapacityExceeded)
+        }
+        let target = cur_slots + need_fresh
+        if !self.values.try_reserve(target) || !self.generations.try_reserve(target) || !self.occupied.try_reserve(target) || !self.free.try_reserve(target) {
+            return Err(CollectionErrorKind.AllocationFailed)
+        }
+        return Ok(void)
     }
 
     @no_suspend
@@ -127,6 +150,37 @@ impl[T] SlotMap[T] {
         }
     }
 
+    /// COL-00 / COL-14 `insert_reserved`: inserts into a free slot or pre-reserved
+    /// backing slot strictly without allocating (`max_allocs: 0`). Returns unconsumed
+    /// `value` if capacity or 32-bit handle space is full.
+    @no_suspend
+    pub fn insert_reserved(self, value: T) -> Result[SlotKey, CapacityRejected[T]] {
+        if let Some(reused) = self.free.pop() {
+            let _ = self.values.set(reused, value)
+            let _ = self.occupied.set(reused, 1)
+            store_word(self.state.raw(), 0, self.len() + 1)
+            return Ok(SlotKey {
+                index: reused,
+                generation: builtin.bitcast[u64](self.generations.index_get(reused)),
+            })
+        }
+        let index = self.values.len()
+        if index >= 4294967296 || index >= self.values.capacity() || index >= self.generations.capacity() || index >= self.occupied.capacity() {
+            return Err(CapacityRejected[T] {
+                kind: CollectionErrorKind.CapacityExceeded,
+                value: value,
+            })
+        }
+        self.values.push_reserved(value) catch {}
+        self.generations.push_reserved(1) catch {}
+        self.occupied.push_reserved(1) catch {}
+        store_word(self.state.raw(), 0, self.len() + 1)
+        return Ok(SlotKey {
+            index: index,
+            generation: 1,
+        })
+    }
+
     // Resolve a live index when walking an internal index-linked structure.
     // External handles should keep and check the generation they were issued.
     @no_suspend
@@ -135,6 +189,12 @@ impl[T] SlotMap[T] {
             return None
         }
         return Some(SlotKey { index: index, generation: builtin.bitcast[u64](self.generations.index_get(index)) })
+    }
+
+    /// COL-00 / COL-14 unified `contains` (alongside legacy `contains_key`).
+    @no_suspend
+    pub fn contains(self, key: SlotKey) -> bool {
+        return self.valid(key)
     }
 
     @no_suspend
@@ -152,6 +212,26 @@ impl[T] SlotMap[T] {
             return None
         }
         return Some(self.values.index_get(key.index))
+    }
+
+    /// COL-00 / COL-14 `replace`: replaces the value of a live handle while preserving
+    /// its slot index & generation identity (`generations` untouched), returning the
+    /// previous value on `Ok` or returning the unconsumed `value` with `InvalidHandle` on `Err`.
+    @no_suspend
+    @requires(expr: "self.values.handle > 0 && self.values.handle < 1048576 && buf_alive(self.values.handle) && self.occupied.handle > 0 && self.occupied.handle < 1048576 && buf_alive(self.occupied.handle) && self.generations.handle > 0 && self.generations.handle < 1048576 && buf_alive(self.generations.handle) && buf_len(self.occupied.handle) == buf_len(self.values.handle) && buf_len(self.generations.handle) == buf_len(self.values.handle) && self.values.handle != self.occupied.handle && self.values.handle != self.generations.handle")
+    @ensures(expr: "((key.index < 0 || key.index >= buf_len(self.values.handle)) ==> (!result.is_ok && result.err.value == value)) && (result.is_ok ==> (key.index >= 0 && key.index < buf_len(self.values.handle) && result.value == old(buf_at(self.values.handle, key.index)) && buf_at(self.values.handle, key.index) == value && buf_at(self.generations.handle, key.index) == old(buf_at(self.generations.handle, key.index))))")
+    @proves(fact: "std.collections.SlotMap.replace: preserves_handle_generation_identity_and_returns_old_owner_or_input")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn replace(self, key: SlotKey, value: T) -> Result[T, ReplaceRejected[T]] {
+        if !self.valid(key) {
+            return Err(ReplaceRejected[T] {
+                kind: CollectionErrorKind.InvalidHandle,
+                value: value,
+            })
+        }
+        let previous = self.values.index_get(key.index)
+        let _ = self.values.set(key.index, value)
+        return Ok(previous)
     }
 
     @no_suspend
@@ -197,6 +277,10 @@ impl[T] SlotMap[T] {
             index += 1
         }
         store_word(self.state.raw(), 0, 0)
+    }
+
+    pub fn release(self) -> void {
+        self.destroy()
     }
 
     pub fn destroy(self) -> void {
@@ -252,16 +336,27 @@ impl[Tag, T] TaggedSlotMap[Tag, T] {
     pub fn len(self) -> i64 { return self.slots.len() }
     pub fn is_empty(self) -> bool { return self.slots.is_empty() }
     pub fn capacity(self) -> i64 { return self.slots.capacity() }
+    pub fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] { return self.slots.reserve(additional) }
 
     pub fn insert(self, value: T) -> Handle[Tag] {
         let key = self.slots.insert(value)
         return Handle[Tag] { idx: builtin.truncate[u32](key.index), generation: builtin.truncate[u32](key.generation) }
     }
 
+    pub fn insert_reserved(self, value: T) -> Result[Handle[Tag], CapacityRejected[T]] {
+        return match self.slots.insert_reserved(value) {
+            Ok(key) => Ok(Handle[Tag] { idx: builtin.truncate[u32](key.index), generation: builtin.truncate[u32](key.generation) }),
+            Err(rej) => Err(rej),
+        }
+    }
+
+    pub fn contains(self, key: Handle[Tag]) -> bool { return self.slots.contains(key.slot_key()) }
     pub fn contains_key(self, key: Handle[Tag]) -> bool { return self.slots.contains_key(key.slot_key()) }
     pub fn get(self, key: Handle[Tag]) -> Option[T] { return self.slots.get(key.slot_key()) }
+    pub fn replace(self, key: Handle[Tag], value: T) -> Result[T, ReplaceRejected[T]] { return self.slots.replace(key.slot_key(), value) }
     pub fn set(self, key: Handle[Tag], value: T) -> bool { return self.slots.set(key.slot_key(), value) }
     pub fn remove(self, key: Handle[Tag]) -> Option[T] { return self.slots.remove(key.slot_key()) }
     pub fn clear(self) -> void { self.slots.clear() }
+    pub fn release(self) -> void { self.slots.release() }
     pub fn destroy(self) -> void { self.slots.destroy() }
 }

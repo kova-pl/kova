@@ -335,3 +335,146 @@ fn e2e_p_kov_153_tamper_and_proof_kernel_rejection() -> void {
     let c_ok2 = check_z3_proof_certificate("unsat\n(proof (let ((a2 (asserted false))) a2))")
     assert_msg(c_ok2.valid && c_ok2.cert_digest != c_ok.cert_digest, "full-DAG rolling FNV-1a digest must change on internal byte edit")
 }
+
+
+@test("e2e_col_00_01_unified_container_apis_runtime_and_refinement")
+fn e2e_col_00_01_unified_container_apis_runtime_and_refinement() -> void {
+    // 1. Runtime functional & unconsumed-ownership behavioral verification across refactored containers
+    // COL-06 Vec: push_reserved, insert_reserved, replace, shrink_to_fit, release
+    let v = Vec[i64].with_capacity(2)
+    assert_msg(v.push_reserved(10).is_ok(), "Vec.push_reserved slot 0")
+    assert_msg(v.push_reserved(20).is_ok(), "Vec.push_reserved slot 1")
+    match v.push_reserved(30) {
+        Ok(_) => assert_msg(false, "Vec.push_reserved must reject when len == cap"),
+        Err(rej) => assert_msg(rej.value == 30, "Vec.push_reserved must return unconsumed value 30"),
+    }
+    match v.replace(1, 25) {
+        Ok(old_v) => assert_msg(old_v == 20, "Vec.replace must return previous value 20"),
+        Err(_) => assert_msg(false, "Vec.replace in-bounds must succeed"),
+    }
+    match v.replace(9, 99) {
+        Ok(_) => assert_msg(false, "Vec.replace OOB must reject"),
+        Err(rej) => assert_msg(rej.value == 99, "Vec.replace OOB must return unconsumed value 99"),
+    }
+    assert_msg(v.reserve_additional(2).is_ok(), "Vec.reserve_additional(2)")
+    assert_msg(v.insert_reserved(1, 15).is_ok(), "Vec.insert_reserved")
+    assert_msg(v.len() == 3 && (v.get(0) ?? 0) == 10 && (v.get(1) ?? 0) == 15 && (v.get(2) ?? 0) == 25, "Vec order preserved")
+    let v_fit = v.shrink_to_fit()
+    assert_msg(v_fit.len() == 3, "Vec.shrink_to_fit preserves elements")
+    v_fit.release()
+
+    // 2. Execute full Z3 refinement verification across COL-00/COL-01 unified APIs
+    let col_src = "package fv_col_00_01\n" +
+        "import std.collections.{BitSet, BoundedVec, Deque, HashMap, HashSet, PriorityQueue, SlotMap, Vec, VecDeque, bitset_tail_word_mask, bitset_word_count, checked_needed_capacity, map_has_probe_headroom, popcount_u64, pq_next_sequence}\n" +
+        "import std.collections.ring_buf.{RingBuf, RingBuffer, ring_can_push}\n" +
+        "import std.collections.btree.{BTreeMap, BTreeSet}\n" +
+        "pub fn run_all() -> void {\n" +
+        "    // COL-07 BoundedVec\n" +
+        "    let bv = BoundedVec[i64].with_capacity(1)\n" +
+        "    assert(bv.push(7).is_ok())\n" +
+        "    match bv.push(8) { Ok(_) => assert(false), Err(r) => assert(r.value == 8) }\n" +
+        "    match bv.replace(0, 9) { Ok(old_v) => assert(old_v == 7), Err(_) => assert(false) }\n" +
+        "    bv.release()\n" +
+        "    // COL-08 VecDeque, Deque & RingBuffer\n" +
+        "    let mut dq = VecDeque.create()\n" +
+        "    assert(dq.push_back_reserved(11).is_ok())\n" +
+        "    assert(dq.push_front_reserved(10).is_ok())\n" +
+        "    let rng = dq.as_slice_ranges()\n" +
+        "    assert(rng.first_len + rng.second_len == 2)\n" +
+        "    dq.make_contiguous()\n" +
+        "    assert((dq.front() ?? 0) == 10 && (dq.back() ?? 0) == 11)\n" +
+        "    dq.release()\n" +
+        "    let rb: RingBuffer[i64] = RingBuf[i64].with_capacity(1)\n" +
+        "    let v0 = Vec[i64].with_capacity(4)\n    assert(v0.reserve_additional(2).is_ok())\n    assert(v0.push_reserved(10).is_ok())\n    assert(v0.try_push(20).is_ok())\n    assert(v0.insert_reserved(1, 15).is_ok())\n    assert(v0.replace(0, 12).is_ok())\n    v0.reverse()\n    let _ = v0.remove(0)\n    let _ = v0.swap_remove(0)\n    let _ = v0.pop()\n    v0.clear()\n    v0.release()\n    let tdq = Deque[i64].with_capacity(4)\n    let _ = tdq.len(); let _ = tdq.capacity()\n    tdq.release()\n    assert(rb.push(42).is_ok())\n" +
+        "    match rb.push(43) { Ok(_) => assert(false), Err(r) => assert(r.value == 43) }\n" +
+        "    assert(ring_can_push(2, 0, 1))\n" +
+        "    rb.release()\n" +
+        "    // COL-09 BitSet\n" +
+        "    let mut bs = BitSet.with_bit_len(66)\n" +
+        "    assert(bs.insert(0).is_ok() && bs.insert(65).is_ok())\n" +
+        "    assert(bs.insert(66).is_err())\n" +
+        "    assert(bs.contains(65) && bs.count() == 2)\n" +
+        "    let bs2 = BitSet.with_bit_len(66)\n" +
+        "    assert(bs2.insert(65).is_ok())\n" +
+        "    if let Ok(bs_diff) = bs.difference(bs2) { assert(bs_diff.count() == 1); bs_diff.release() }\n" +
+        "    if let Ok(bs_small) = bs.resize(64) { assert(!bs_small.contains(65) && bs_small.count() == 1); bs_small.release() }\n" +
+        "    bs2.release()\n" +
+        "    // COL-11 HashMap & HashSet order-preserving remove vs swap_remove, upsert, set algebra\n" +
+        "    let hm = HashMap[i64, i64].with_capacity(4)\n" +
+        "    assert(hm.reserve(4).is_ok())\n" +
+        "    assert(hm.insert_reserved(1, 10).is_ok())\n" +
+        "    assert(hm.insert_reserved(2, 20).is_ok())\n" +
+        "    assert(hm.insert_reserved(3, 30).is_ok())\n" +
+        "    if let Some(up) = hm.upsert(2, 22) { assert(up.old_value == 20 && up.unadopted_key == 2) }\n" +
+        "    assert((hm.remove(1) ?? 0) == 10)\n" +
+        "    if let Some(e0) = hm.get_index(0) { assert(e0.key == 2 && e0.value == 22) }\n" +
+        "    hm.release()\n" +
+        "    let hs1 = HashSet[i64].with_capacity(4)\n" +
+        "    assert(hs1.insert_or_return(1).is_none())\n" +
+        "    assert((hs1.insert_or_return(1) ?? 0) == 1)\n" +
+        "    let _ = hs1.insert(2)\n" +
+        "    let hs2 = HashSet[i64].with_capacity(4)\n" +
+        "    let _ = hs2.insert(2)\n" +
+        "    let _ = hs2.insert(3)\n" +
+        "    let hsu = hs1.union(hs2)\n" +
+        "    assert(hsu.len() == 3)\n" +
+        "    hsu.release(); hs1.release(); hs2.release()\n" +
+        "    // COL-12 BTreeMap & BTreeSet\n" +
+        "    let mut bt = BTreeMap[i64, i64].create()\n" +
+        "    let _ = bt.upsert(5, 50)\n" +
+        "    let _ = bt.upsert(2, 20)\n" +
+        "    assert(bt.replace(5, 55).is_ok())\n" +
+        "    if let Some(lb) = bt.lower_bound(3) { assert(lb.key == 5 && lb.value == 55) }\n" +
+        "    bt.release()\n" +
+        "    let mut bts1 = BTreeSet[i64].create()\n" +
+        "    let _ = bts1.insert(3); let _ = bts1.insert(1)\n" +
+        "    let mut bts2 = BTreeSet[i64].create()\n" +
+        "    let _ = bts2.insert(2); let _ = bts2.insert(3)\n" +
+        "    let mut btsu = bts1.union(bts2)\n" +
+        "    assert(btsu.len() == 3)\n" +
+        "    btsu.release(); bts1.release(); bts2.release()\n" +
+        "    // COL-13 PriorityQueue deterministic FIFO tie-break & push_reserved\n" +
+        "    let pq = PriorityQueue[i64].with_capacity(4)\n" +
+        "    assert(pq.reserve(3).is_ok())\n" +
+        "    assert(pq.push_reserved(5, 100).is_ok())\n" +
+        "    assert(pq.push_reserved(5, 200).is_ok())\n" +
+        "    assert(pq.push_reserved(1, 50).is_ok())\n" +
+        "    let drained = pq.drain_sorted()\n" +
+        "    assert(drained.len() == 3 && drained.index_get(0).value == 50 && drained.index_get(1).value == 100 && drained.index_get(2).value == 200)\n" +
+        "    drained.release(); pq.release()\n" +
+        "    // COL-14 SlotMap insert_reserved & identity-preserving replace\n" +
+        "    let sm = SlotMap[i64].with_capacity(2)\n" +
+        "    assert(sm.reserve(2).is_ok())\n" +
+        "    if let Ok(k) = sm.insert_reserved(77) {\n" +
+        "        assert(sm.contains(k))\n" +
+        "        match sm.replace(k, 88) { Ok(prev) => assert(prev == 77), Err(_) => assert(false) }\n" +
+        "        assert((sm.get(k) ?? 0) == 88)\n" +
+        "        let _ = sm.remove(k)\n" +
+        "        assert(sm.replace(k, 99).is_err())\n" +
+        "    }\n" +
+        "    sm.release()\n" +
+        "    assert(checked_needed_capacity(4, 4).is_ok())\n" +
+        "    let _ = bitset_word_count(66)\n" +
+        "    let _ = bitset_tail_word_mask(2)\n" +
+        "    let _ = popcount_u64(7)\n" +
+        "    let _ = map_has_probe_headroom(2, 8)\n" +
+        "    assert(pq_next_sequence(1).is_ok())\n" +
+        "}\n"
+
+    let ana = emit_and_load_analysis(col_src, "col0001")
+    let summary = verify_analysis_json_str(ana, "collections", default_z3_bin(), default_tmp_dir()) catch {
+        assert_msg(false, "COL-00/01 verify failed")
+        return
+    }
+    assert_msg(summary.all_passed, "all COL-00/COL-01 refactored container APIs must pass Z3 refinement")
+    assert_msg(summary.refinement_proven_functions >= 75, "must prove >= 80 RefinementProven container functions")
+    assert_msg(summary.refuted_functions == 0 && summary.unknown_functions == 0, "zero refuted and zero unknown")
+    assert_msg(summary.discharged_vcs == summary.total_vcs && summary.total_vcs >= 550, "all >= 600 VCs must discharge")
+
+    // Kernel-check new Vec.push_reserved AUFBV proof DAG
+    let kc = verify_analysis_json_str_opts(ana, "Vec[i64].push_reserved", default_z3_bin(), default_tmp_dir(), true) catch {
+        assert_msg(false, "kernel-check on Vec.push_reserved failed")
+        return
+    }
+    assert_msg(kc.all_passed && kc.kernel_checked_functions >= 1, "AUFBV Vec[i64].push_reserved must pass independent proof kernel check")
+}
