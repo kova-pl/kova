@@ -1022,15 +1022,21 @@ if(KEEL_SHARED_LLVM_BRIDGE)
         keel_select_shared_bridge_cxx_runtime()
     endif()
 endif()
-if(KEEL_SHARED_LLVM_BRIDGE AND _keel_development_config AND NOT KEEL_PREBUILT_LLVM_BRIDGE)
+if(_keel_development_config AND NOT _keel_compiler_only AND NOT _keel_prebuilt_shared_bridge)
     keel_toolchain_sdk_inputs(_keel_bridge_sdk_inputs ${_keel_bridge_libs} ${_keel_bridge_cxx_libs})
 endif()
 if(_keel_bridge_sdk_inputs)
     file(GLOB_RECURSE _keel_bridge_sources CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/compiler/backend/llvm/bridge/*")
-    set(_keel_bridge_filename "${CMAKE_SHARED_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
-    keel_toolchain_cache(llvm-bridge "${_keel_bridge_filename}" CXX
+    if(KEEL_SHARED_LLVM_BRIDGE)
+        set(_keel_bridge_filename "${CMAKE_SHARED_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
+    else()
+        set(_keel_bridge_filename "${CMAKE_STATIC_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_STATIC_LIBRARY_SUFFIX}")
+        set(_keel_bridge_cache_mode FINGERPRINT_ONLY)
+    endif()
+    keel_toolchain_cache(llvm-bridge "${_keel_bridge_filename}" CXX ${_keel_bridge_cache_mode}
         INPUTS ${_keel_bridge_sources} ${_keel_bridge_sdk_inputs} "${CMAKE_CURRENT_LIST_FILE}"
+            ${KEEL_PREBUILT_LLVM_BRIDGE}
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/KeelSharedLlvmBridge.cmake"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keel_llvm_bridge.exports"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keel_llvm_bridge.map"
@@ -1039,9 +1045,11 @@ if(_keel_bridge_sdk_inputs)
             "${LLVM_ENABLE_RTTI}" ${LLVM_TARGETS_TO_BUILD} ${_keel_bridge_libs} ${_keel_bridge_cxx_libs})
     if(_keel_llvm-bridge_cache_hit)
         get_filename_component(_keel_selected_bridge_dir "${_keel_llvm-bridge_cache_artifact}" DIRECTORY)
-    else()
+    elseif(KEEL_SHARED_LLVM_BRIDGE)
         set(_keel_selected_bridge_dir "${CMAKE_CURRENT_BINARY_DIR}/llvm-bridge/${_keel_llvm-bridge_cache_key}")
     endif()
+elseif(_keel_prebuilt_shared_bridge)
+    set(_keel_llvm-bridge_cache_key prebuilt-shared)
 endif()
 if(_keel_prebuilt_shared_bridge)
     keel_import_shared_llvm_bridge()
@@ -1508,6 +1516,17 @@ else()
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS keel_stage1_compile=1)
 endif()
 if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
+    if(KEEL_PREBUILT_STAGE1_OBJECTS)
+        file(GLOB _keel_restored_stage1_object LIST_DIRECTORIES FALSE CONFIGURE_DEPENDS
+            "${KEEL_PREBUILT_STAGE1_OBJECTS}/kova.o")
+        if(_keel_restored_stage1_object)
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_restored_stage1_object}")
+            file(SHA256 "${_keel_restored_stage1_object}" _keel_restored_stage1_digest)
+            set(_keel_restored_stage1_stamp "${CMAKE_CURRENT_BINARY_DIR}/stage1-object.sha256")
+            file(CONFIGURE OUTPUT "${_keel_restored_stage1_stamp}"
+                CONTENT "${_keel_restored_stage1_digest}\n" @ONLY)
+        endif()
+    endif()
     set(_keel_stage1_compile_deps ${_keel_bootstrap_source_deps} ${_kova_rt_sources} ${_keel_extension_sources}
         "${CMAKE_CURRENT_LIST_FILE}")
     set(_keel_ci_cache_helper "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py")
@@ -1547,15 +1566,23 @@ if(KEEL_CACHE_STAGE1_OBJECTS OR TARGET keel_bootstrap_wait_core)
             # Select whole-archive linking from the actual output format.
             set(link_mode --bootstrap-link-input "${object}")
         endif()
+        set(input_stamp "")
+        if(name STREQUAL "kova")
+            set(input "${_keel_restored_stage1_object}")
+            set(input_stamp "${_keel_restored_stage1_stamp}")
+        elseif(KEEL_PREBUILT_STAGE1_OBJECTS AND EXISTS "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
+            set(input "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
+        else()
+            set(input "")
+        endif()
         if(STAGE1_RELINK_OBJECT)
             set(prelink --prelink-hit)
-        elseif(KEEL_PREBUILT_STAGE1_OBJECTS AND EXISTS "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
+        elseif(input)
             set(prelink --prelink-hit)
-            set(input "${KEEL_PREBUILT_STAGE1_OBJECTS}/${filename}")
             add_custom_command(OUTPUT "${object}"
                 COMMAND "${CMAKE_COMMAND}" -E make_directory "${directory}"
                 COMMAND "${CMAKE_COMMAND}" -E copy "${input}" "${object}"
-                DEPENDS "${input}"
+                DEPENDS "${input}" ${input_stamp}
                 VERBATIM
                 COMMENT "Restoring Stage-1 object ${name}")
         else()
@@ -1870,35 +1897,46 @@ if(KEEL_PREBUILT_RUNTIME_CORE_DIR AND NOT CMAKE_CONFIGURATION_TYPES)
             set(_kova_rt_cached TRUE)
         endif()
     endif()
-elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR)
+elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR AND _keel_llvm-bridge_cache_key)
     # The C PAL and its ABI headers are inputs to the Kova objects even
     # though the native archive keeps their object files separately.
     file(GLOB_RECURSE _kova_rt_cache_sources CONFIGURE_DEPENDS
         "${_kova_rt_root}/*.c" "${_kova_rt_root}/*.h" "${_kova_rt_root}/*.inc"
         "${_kova_rt_root}/*.def" "${_kova_rt_root}/*.S" "${_kova_rt_root}/*.ll")
     if(KEEL_PREBUILT_STAGE1_COMPILER)
+        set(_kova_rt_producer_kind prebuilt-binary)
         set(_kova_rt_producer "${KEEL_PREBUILT_STAGE1_COMPILER}")
-    else()
-        set(_kova_rt_producer ${_keel_bootstrap_source_deps} ${_keel_extension_sources})
-        list(REMOVE_ITEM _kova_rt_producer "${_keel_std_source_manifest}")
-        if(KEEL_BOOTSTRAP_FROM_SEED)
-            list(APPEND _kova_rt_producer "${KEEL_BOOTSTRAP_SEED}"
-                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_kir.c"
-                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py")
-        else()
-            list(APPEND _kova_rt_producer "${KOVA_BOOTSTRAP}")
-        endif()
+    elseif(_keel_restored_stage1_object)
+        set(_kova_rt_producer_kind restored-object)
+        set(_kova_rt_producer "${_keel_restored_stage1_object}")
+    elseif(KEEL_BOOTSTRAP_FROM_SEED AND NOT KOVA_BOOTSTRAP)
+        # The local producer is content-addressed by its portable seed,
+        # compiler inputs and native link recipe. A user-supplied Stage-0
+        # may load additional inputs that this build cannot fingerprint.
+        set(_kova_rt_producer_kind portable-seed)
+        set(_kova_rt_producer "${KEEL_BOOTSTRAP_SEED}" ${_keel_stage1_sources} ${_keel_extension_sources}
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/prepare_stage0_std.py")
     endif()
-    keel_toolchain_cache(runtime-core libkova_rt_core.a C
-        INPUTS ${_kova_rt_cache_sources} ${_kova_rt_sources} ${_keel_std_sources}
-            ${_kova_rt_producer} "${CMAKE_CURRENT_LIST_FILE}"
-            ${KEEL_PREBUILT_LLVM_BRIDGE}
-        OPTIONS "${PROJECT_VERSION}" "${LLVM_PACKAGE_VERSION}" "${LLVM_DIR}" "${LLD_DIR}"
-            "${_keel_llvm-bridge_cache_key}" "${KOVA_BOOTSTRAP_CGU_COUNT}"
-            ${_kova_rt_sync_opt} ${_kova_rt_target_args})
-    if(_keel_runtime-core_cache_hit)
-        set(_kova_rt_cached TRUE)
-        set(_kova_rt_cached_archive "${_keel_runtime-core_cache_artifact}")
+    if(_kova_rt_producer AND "$ENV{KOVA_LLVM_BRIDGE_WORKER_EXE}" STREQUAL "")
+        # Verify local static SDK inputs again on publication. The shared
+        # bridge verifies its own inputs when published.
+        if(NOT KEEL_SHARED_LLVM_BRIDGE)
+            list(APPEND _kova_rt_producer ${_keel_bridge_sdk_inputs})
+        endif()
+        keel_toolchain_cache(runtime-core libkova_rt_core.a C
+            INPUTS ${_kova_rt_cache_sources} ${_kova_rt_sources} ${_keel_std_sources}
+                ${_kova_rt_producer} ${KEEL_PREBUILT_LLVM_BRIDGE} "${CMAKE_CURRENT_LIST_FILE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_kir.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/seed_wait_stubs.c"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/gen_backend_rsp.py"
+                "${CMAKE_CURRENT_SOURCE_DIR}/scripts/ci_cache_helper.py"
+            OPTIONS "${PROJECT_VERSION}" "${_kova_rt_producer_kind}" "${_keel_llvm-bridge_cache_key}"
+                "${KEEL_CACHE_STAGE1_OBJECTS}" "${KOVA_BOOTSTRAP_CGU_COUNT}"
+                ${_kova_rt_sync_opt} ${_kova_rt_target_args})
+        if(_keel_runtime-core_cache_hit)
+            set(_kova_rt_cached TRUE)
+            set(_kova_rt_cached_archive "${_keel_runtime-core_cache_artifact}")
+        endif()
     endif()
 endif()
 if(_kova_rt_cached)

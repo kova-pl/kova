@@ -87,7 +87,7 @@ function(keel_toolchain_sdk_inputs result)
 endfunction()
 
 function(keel_toolchain_cache kind filename language)
-    cmake_parse_arguments(CACHE "" "" "INPUTS;OPTIONS" ${ARGN})
+    cmake_parse_arguments(CACHE "FINGERPRINT_ONLY" "" "INPUTS;OPTIONS" ${ARGN})
     set(inputs ${CACHE_INPUTS} "${CMAKE_CURRENT_FUNCTION_LIST_FILE}" "${_keel_toolchain_cache_script}")
     list(REMOVE_DUPLICATES inputs)
     list(SORT inputs)
@@ -106,6 +106,8 @@ function(keel_toolchain_cache kind filename language)
             CMAKE_${language}_COMPILER_VERSION CMAKE_${language}_COMPILER_TARGET
             CMAKE_${language}_COMPILER_EXTERNAL_TOOLCHAIN CMAKE_${language}_STANDARD
             CMAKE_${language}_FLAGS CMAKE_${language}_FLAGS_${config}
+            CMAKE_${language}_STANDARD_LIBRARIES
+            CMAKE_EXE_LINKER_FLAGS CMAKE_EXE_LINKER_FLAGS_${config}
             CMAKE_LINKER CMAKE_SHARED_LINKER_FLAGS CMAKE_SHARED_LINKER_FLAGS_${config}
             CMAKE_AR CMAKE_RANLIB CMAKE_STATIC_LINKER_FLAGS CMAKE_STATIC_LINKER_FLAGS_${config}
             CMAKE_POSITION_INDEPENDENT_CODE CMAKE_INTERPROCEDURAL_OPTIMIZATION
@@ -138,6 +140,10 @@ function(keel_toolchain_cache kind filename language)
     string(JOIN "\n" input_fingerprint ${entries})
     string(APPEND fingerprint "${input_fingerprint}")
     string(SHA256 key "${fingerprint}")
+    set(_keel_${kind}_cache_key "${key}" PARENT_SCOPE)
+    if(CACHE_FINGERPRINT_ONLY)
+        return()
+    endif()
     set(entry "${KOVA_CACHE_DIR}/toolchains/${kind}/${key}")
     set(receipt "${entry}/metadata.json")
     set(artifact "${entry}/${filename}")
@@ -155,7 +161,6 @@ function(keel_toolchain_cache kind filename language)
     set(_keel_${kind}_cache_hit "${hit}" PARENT_SCOPE)
     set(_keel_${kind}_cache_artifact "${artifact}" PARENT_SCOPE)
     set(_keel_${kind}_cache_manifest "${manifest_file}" PARENT_SCOPE)
-    set(_keel_${kind}_cache_key "${key}" PARENT_SCOPE)
 endfunction()
 
 function(keel_publish_toolchain_cache target kind)
