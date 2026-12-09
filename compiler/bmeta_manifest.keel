@@ -221,8 +221,21 @@ fn bmeta_consts_extension(consts: i64) -> String {
     return ",\"consts\":[" + bmeta_join(consts, ",") + "]"
 }
 
-// Shared body renderer. Both the whole-program path and the per-package cache
-// manifest go through it so their recorded fingerprints cannot drift apart.
+fn bmeta_l1_contract(owner_name: String, aliases: i64, contracts: i64, enums: i64, traits: i64,
+                     method_contracts: i64, fn_contracts: i64, impls: i64, keys: i64, consts: i64) -> String {
+    let l1_public_json: String = "{\"package\":" + bmeta_quote(owner_name) +
+        ",\"aliases\":[" + bmeta_join(aliases, ",") +
+        "],\"structs\":[" + bmeta_join(contracts, ",") +
+        "],\"enums\":[" + bmeta_join(enums, ",") +
+        "],\"traits\":[" + bmeta_join(traits, ",") +
+        "],\"methods\":[" + bmeta_join(method_contracts, ",") +
+        "],\"fns\":[" + bmeta_join(fn_contracts, ",") +
+        "],\"impls\":[" + bmeta_join(impls, ",") +
+        "],\"keys\":[" + bmeta_join(keys, ",") + "]" + bmeta_consts_extension(consts) + "}"
+    return bmeta_fingerprint(l1_public_json)
+}
+
+// Shared body renderer for the whole-program and per-package manifests.
 fn bmeta_body(owner_name: String, aliases: i64, structs: i64, contracts: i64, enums: i64, traits: i64,
               methods: i64, functions: i64, method_contracts: i64, fn_contracts: i64,
               impls: i64, keys: i64, consts: i64, private_fns: i64, private_consts: i64,
@@ -234,16 +247,8 @@ fn bmeta_body(owner_name: String, aliases: i64, structs: i64, contracts: i64, en
     if svec_len(private_consts) > 0 {
         private_closure = private_closure + ",\"private_consts\":[" + bmeta_join(private_consts, ",") + "]"
     }
-    let l1_public_json: String = "{\"package\":" + bmeta_quote(owner_name) +
-        ",\"aliases\":[" + bmeta_join(aliases, ",") +
-        "],\"structs\":[" + bmeta_join(contracts, ",") +
-        "],\"enums\":[" + bmeta_join(enums, ",") +
-        "],\"traits\":[" + bmeta_join(traits, ",") +
-        "],\"methods\":[" + bmeta_join(method_contracts, ",") +
-        "],\"fns\":[" + bmeta_join(fn_contracts, ",") +
-        "],\"impls\":[" + bmeta_join(impls, ",") +
-        "],\"keys\":[" + bmeta_join(keys, ",") + "]" + bmeta_consts_extension(consts) + "}"
-    let l1_key: String = bmeta_fingerprint(l1_public_json)
+    let l1_key = bmeta_l1_contract(owner_name, aliases, contracts, enums, traits, method_contracts,
+        fn_contracts, impls, keys, consts)
     let l2_key: String = bmeta_fingerprint("[" + implementation_summary + "]")
     // Keep entry selection anchored to L1, with the target and complete
     // exported value layouts contributing independently of the bodies.
@@ -419,7 +424,8 @@ fn bmeta_cache_quoted(list: i64) -> String {
 // The host does the envelope framing, KBM2 encoding and cache writes: building
 // that JSON here copied every package summary three more times, which cost
 // well over a second on 500-package repositories.
-fn bmeta_cache_manifest(st: CompilerState) -> i64 {
+fn bmeta_cache_manifest(st: CompilerState, cgu_contracts: i64, store_frontend: bool) -> i64 {
+    let mut store = store_frontend
     let names = svec_new()
     let module_bucket = ivec_new()
     let aliases = ivec_new()
@@ -526,7 +532,7 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
                 if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
                     // A downstream body can fold this implementation. The
                     // header-only frontend cannot patch that dependency yet.
-                    return 0
+                    store = false
                 }
                 bmeta_index_function_body(st, body_indexes.index_get(bucket), declaration)
             }
@@ -544,7 +550,7 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
             bmeta_collect_function(st, owner, ivec_get(functions, bucket), ivec_get(methods, bucket),
                                    pos, ivec_get(template, 3), flags, template, false, ivec_get(layout_roots, bucket))
             if has_decl_flag(flags, 1024) && bmeta_is_export(st, owner, pos, flags) {
-                return 0
+                store = false
             }
             bmeta_index_template_body(st, body_indexes.index_get(bucket), i)
         }
@@ -613,6 +619,13 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
     i = 0
     while i < svec_len(names) {
         let name = svec_get(names, i)
+        if st.emit_cgu_sources {
+            let contract = bmeta_l1_contract(name, ivec_get(aliases, i), ivec_get(contracts, i),
+                ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
+                ivec_get(impls, i), ivec_get(keys, i), ivec_get(consts, i))
+            buf_push_str(cgu_contracts, "; cgu-contract " + kir_comment_quote(name) + " " + contract + "\n")
+        }
+        if !store { i += 1; continue }
         let implementation_summary = bmeta_body_summary(st, body_indexes.index_get(i))
         let body = bmeta_body(name, ivec_get(aliases, i), ivec_get(structs, i), ivec_get(contracts, i),
             ivec_get(enums, i), ivec_get(traits, i), ivec_get(methods, i), ivec_get(functions, i),
@@ -625,10 +638,10 @@ fn bmeta_cache_manifest(st: CompilerState) -> i64 {
             host_frontend_store_package(name, bmeta_cache_quoted(ivec_get(files, i)),
                 bmeta_cache_quoted(ivec_get(fn_names, i)), is_main, body)
         }
-        if stored == 0 { return 0 }
+        if stored == 0 { store = false }
         i += 1
     }
-    return 1
+    return flag(store)
 }
 
 // Metadata uses a JSON envelope. Decode its structure before selecting

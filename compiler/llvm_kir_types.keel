@@ -78,6 +78,12 @@ pub struct LkpGlobal {
     pub symbols: Vec[String],
 }
 
+pub struct LkpCguOrigin {
+    pub path: String = "",
+    pub package_name: String = "",
+    pub shared_body: String = "",
+}
+
 pub struct LkpFunc {
     pub signature: LkpSignature,
     pub is_extern: bool,
@@ -87,7 +93,7 @@ pub struct LkpFunc {
     pub source: String = "",
     pub location: LkpLocation = LkpLocation {},
     pub source_file: String = "",
-    pub cgu_source: String = "",
+    pub cgu_origin: LkpCguOrigin = LkpCguOrigin {},
     pub locations: Vec[LkpLocation],
     pub inline_mode: String = "",
     pub temperature: String = "",
@@ -136,6 +142,7 @@ pub struct LkpModule {
     pub instructions: Vec[LkpInst],
     pub globals: Vec[LkpGlobal],
     pub files: HashMap[i64, String],
+    pub cgu_contracts: HashMap[String, String],
     pub cleanup_push_compat: bool = false,
 }
 
@@ -186,7 +193,7 @@ struct LkpParser {
     cleanup_compat: Vec[bool],
     lines: Vec[LkpLine],
     comments: Vec[LkpLocation],
-    cgu_sources: HashMap[i64, String],
+    cgu_sources: HashMap[i64, LkpCguOrigin],
     source_cursor: Vec[i64],
     binding_counter: Vec[i64],
     assignments: Vec[String],
@@ -225,6 +232,7 @@ fn lkp_new_module() -> LkpModule {
         types: Vec[LkpType].new(), functions: Vec[LkpFunc].new(),
         blocks: Vec[LkpBlock].new(), instructions: Vec[LkpInst].new(),
         globals: Vec[LkpGlobal].new(), files: HashMap[i64, String].new(),
+        cgu_contracts: HashMap[String, String].new(),
     }
 }
 
@@ -286,6 +294,7 @@ pub fn lkp_free_module(module: LkpModule) {
     instructions.destroy()
     globals.destroy()
     files.destroy()
+    module.cgu_contracts.destroy()
 }
 
 pub fn lkp_parse_error(result: LkpParseResult) -> String {
@@ -447,7 +456,7 @@ pub fn lkp_hash_shard(text: String) -> u64 {
 }
 
 fn lkp_cgu_source(f: LkpFunc) -> String {
-    if f.cgu_source != "" { return f.cgu_source }
+    if f.cgu_origin.path != "" { return f.cgu_origin.path }
     return lkp_source_file_key(f.source_file)
 }
 
@@ -496,6 +505,80 @@ fn lkp_cgu_location(module: LkpModule, loc: LkpLocation, override_file: String) 
     let path = if override_file == "" { module.files.get(loc.file_id) ?? "" } else { override_file }
     let file = if path == "" { fmt_i64(loc.file_id) } else { lil_debug_path(path) }
     return file + " " + fmt_i64(loc.line) + " " + fmt_i64(loc.column) + "\n"
+}
+
+fn lkp_cgu_reference(inst: LkpInst) -> String {
+    let op = inst.opcode
+    if op == "call" { return inst.operands.index_get(0).text }
+    if op == "FN_ADDR" || op == "CLOSURE" || op == "SPAWN_CLOSURE" || op == "SCOPE_SPAWN_CLOSURE" {
+        return inst.operands.index_get(1).text
+    }
+    return ""
+}
+
+fn lkp_cgu_projected_declarations(module: LkpModule, assigned: Vec[i64], index: i64,
+                                  names: HashMap[String, i64], globals: String) -> String {
+    let referenced = HashSet[String].create()
+    let contracts = HashSet[String].create()
+    let declarations = Vec[String].new()
+    defer referenced.destroy()
+    defer contracts.destroy()
+    defer declarations.destroy()
+    for i in 0..module.functions.len() {
+        if assigned.index_get(i) != index { continue }
+        let f = module.functions.index_get(i)
+        let _defined = referenced.insert(f.signature.name)
+        for j in f.instruction_start..f.instruction_end {
+            let name = lkp_cgu_reference(module.instructions.index_get(j))
+            if name != "" { let _reference = referenced.insert(name) }
+        }
+    }
+    if index == 0 {
+        for global in module.globals {
+            if global.kind != "VTABLE" { continue }
+            for name in global.symbols { let _reference = referenced.insert(name) }
+        }
+    }
+    for name in referenced {
+        let Some(id) = names.get(name) else { continue }
+        let f = module.functions.index_get(id)
+        let origin = f.cgu_origin
+        let signature = lkp_signature_text(module, f) + " " + f.inline_mode + " " +
+            f.temperature + " " + f.suspension + " " + f.export_symbol +
+            (if f.is_extern { " extern" } else { "" }) + (if f.wasm_math_intrinsic { " wasm-math" } else { "" })
+        declarations.push(signature)
+        if let Some(contract) = module.cgu_contracts.get(origin.package_name) {
+            let _contract = contracts.insert("L1 " + origin.package_name + " " + contract)
+        }
+        if assigned.index_get(id) != index && origin.shared_body != "" {
+            declarations.push("L2 " + name + " " + origin.shared_body)
+        }
+    }
+    for contract in contracts { declarations.push(contract) }
+    declarations.sort_by(lkp_string_less)
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    unsafe { keel_buf_push_str(buffer, globals + "\n") }
+    for declaration in declarations { unsafe { keel_buf_push_str(buffer, declaration + "\n") } }
+    return lkp_buffer_text(buffer)
+}
+
+fn lkp_cgu_globals(text: String, names: HashMap[String, i64]) -> String {
+    let buffer = unsafe { keel_buf_new() }
+    defer { unsafe { keel_buf_free(buffer) } }
+    let mut start = 0
+    while start < byte_len(text) {
+        let end = find_byte_offset(text, "\n", start) ?? byte_len(text)
+        let row = byte_slice(text, start, end)
+        // Referenced function declarations and attributes are keyed above.
+        // Keep runtime compatibility declarations that have no parsed symbol.
+        let ext = if starts_with(row, "EXT ") { find_byte_offset(row, " ", 4) ?? byte_len(row) } else { 0 }
+        if !starts_with(row, "ATTR fn ") && (ext == 0 || !names.contains(byte_slice(row, 4, ext))) {
+            unsafe { keel_buf_push_str(buffer, row + "\n") }
+        }
+        start = end + 1
+    }
+    return lkp_buffer_text(buffer)
 }
 
 fn lkp_cgu_symbols(module: LkpModule, assigned: Vec[i64], index: i64, count: i64, options: LkpCguOptions) -> Vec[LkpShardSymbol] {
@@ -698,12 +781,23 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     }
     let declaration_text = lkp_buffer_text(buffer)
     let declarations = if options.release_nonlto { blake3_hex(declaration_text) + "\n" } else { declaration_text }
+    let projected = module.cgu_contracts.len() > 0 || per_module || consistent
+    let names = HashMap[String, i64].new()
+    defer names.destroy()
+    if projected {
+        for id in 0..module.functions.len() {
+            let _id = names.insert(module.functions.index_get(id).signature.name, id)
+        }
+    }
+    let globals = if projected { lkp_cgu_globals(module.global_text, names) } else { "" }
     i = 0
     while i < count {
         let identity = if per_module {
             (if i == 0 { "entry:" } else { "module:" }) + modules.index_get(i)
         } else { fmt_i64(i) + "/" + fmt_i64(count) }
-        let key_source = lkp_cgu_key_source(module, assigned, i, identity, declarations, options.release_nonlto)
+        let inputs = if projected { lkp_cgu_projected_declarations(module, assigned, i, names, globals) }
+            else { declarations }
+        let key_source = lkp_cgu_key_source(module, assigned, i, identity, inputs, options.release_nonlto)
         let mut key = ""
         if options.fingerprint != "" {
             let locs = if defined == 0 { "\nlocs=0\n" } else { "\nlocs=1\n" }
