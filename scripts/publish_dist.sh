@@ -13,7 +13,7 @@ if [[ ${1-} == -h || ${1-} == --help ]]; then
 The artifact directory contains one Kova SDK archive for each of the four
 supported hosts and a merged SHA256SUMS.txt. The publisher validates the
 archive set, checksum parity, and single-track relocatable SDK layout
-(bin/kova, optional bin/kova-obsd, lib/*, std/*, include/*) before writing
+(bin/kova, optional bin/kova-obsd, lib/*, core/*, std/*, include/*) before writing
 manifest.json.
 
 SHA256SUMS.txt has one sorted record per archive:
@@ -424,7 +424,7 @@ def validate_archive(path, target, extension):
                 pass
             elif len(parts) == 4 and parts[1:3] == ("share", "licenses") and parts[3] in {"OpenSSL-LICENSE.txt", "OpenSSL.txt"}:
                 pass
-            elif len(parts) >= 3 and parts[1] in {"std", "include", "x"}:
+            elif len(parts) >= 3 and parts[1] in {"core", "std", "include", "x"}:
                 pass
             elif len(parts) == 3 and parts[1] == "lib" and (
                 parts[2] in {"libkeel_rt.a", "libkeel_crypto_rt.a", "libkeel_rt_compact.a", "libkeel_rt_obs_stub.a", "libkova_rt_core.a"}

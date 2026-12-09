@@ -309,7 +309,7 @@ try {
         $new = Join-Path $transaction 'new'
         $old = Join-Path $transaction 'old'
         [IO.Directory]::CreateDirectory($new) | Out-Null
-        $directories = @('bin', 'lib', 'include', 'std', 'x')
+        $directories = @('bin', 'lib', 'include', 'core', 'std', 'x')
         $sharedDirectories = @('bin', 'lib', 'include')
         foreach ($directory in $directories) {
             $source = Get-Item -LiteralPath (Join-Path $package $directory) -Force -ErrorAction SilentlyContinue

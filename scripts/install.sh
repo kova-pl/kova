@@ -407,7 +407,7 @@ trap 'exit 1' HUP INT TERM
 transaction=$(mktemp -d "$prefix/.kova-install.XXXXXX")
 mkdir -- "$transaction/new" "$transaction/journal"
 
-for directory in bin lib include std x; do
+for directory in bin lib include core std x; do
     source="$package/$directory"
     [ -d "$source" ] || continue
     [ ! -L "$source" ] || fail "archive contains a symlink in place of $directory/"
@@ -420,7 +420,7 @@ for directory in bin lib include std x; do
     esac
 done
 
-for directory in bin lib include std x; do
+for directory in bin lib include core std x; do
     staged="$transaction/new/$directory"
     [ -d "$staged" ] || continue
     destination="$prefix/$directory"
