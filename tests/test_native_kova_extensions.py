@@ -45,7 +45,8 @@ def stage_distribution(work):
     write(distribution, "runtime/cutover_runtime.kova",
           "package rt.cutover_runtime\npub fn runtime_value() -> i64 { 7 }\n")
     return {
-        **os.environ,
+        **{key: value for key, value in os.environ.items()
+           if key not in {"KEEL_LOCAL_CACHE_DIR", "KOVA_LOCAL_CACHE_DIR"}},
         "KEEL_SOURCE_ROOT": str(distribution),
         "KEEL_INSTALLED_ROOT": str(distribution),
         "KOVA_STD_DIR": str(distribution / "std"),
@@ -102,7 +103,7 @@ pub fn build(mut b: Build) -> void {
 }
 """)
     write(work, "answer/mod.kova", 'Mod { name: "answer" }\n')
-    write(work, "answer/src/lib.kova", "package answer\npub fn dependency_value() -> i64 { 11 }\n")
+    write(work, "answer/src/lib.kova", "package answer.lib\npub fn dependency_value() -> i64 { 11 }\n")
     write(work, "unused/mod.kova", 'Mod { name: "unused" }\n')
     main = write(app, "src/main.kova", """package cutover
 import helper.{total}
