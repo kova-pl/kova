@@ -1,9 +1,12 @@
 package kova_verify
 
-import json_ast.{j_at, j_get, j_get_bool, j_get_int, json_parse_doc}
+import std.fmt.{fmt_i64}
+import std.fs.{path_join}
+import std.process.{Cmd, current_pid}
+import json_ast.{j_at, j_get, j_get_bool, j_get_int, j_get_str, json_parse_doc}
 import proof_kernel.{parse_z3_proof_transcript}
 import verifier_driver.{
-    default_tmp_dir, default_z3_bin, render_receipt_json, verify_analysis_json_str,
+    default_tmp_dir, default_z3_bin, fs_remove_any, fs_write_any, render_receipt_json, verify_analysis_json_str,
     verify_analysis_json_str_opts, verify_receipt_matches_analysis,
 }
 
@@ -45,14 +48,17 @@ fn e2e_zero_proved_denominators() -> void {
     assert_eq(none.excluded_functions, discovered)
 }
 
-@test("parsed solver proof evidence leaves kernel_checked false")
-fn e2e_solver_transcript_evidence() -> void {
-    let ana = "{\"schema\":\"keel.analysis.v1\",\"functions\":[{" +
+fn identity_analysis() -> String {
+    return "{\"schema\":\"keel.analysis.v1\",\"functions\":[{" +
         "\"qualified_name\":\"fixture_identity\",\"return_type_ref\":\"i64\"," +
         "\"params\":[{\"name\":\"x\",\"type_ref\":\"i64\"}]," +
         "\"annotations\":[{\"name\":\"ensures\",\"arguments\":[{\"source\":\"\\\"result == x\\\"\"}]}]," +
         "\"kir_body\":[[\"FN\",\"fixture_identity\",\"i64\",\"x:i64\"],[\"RET\",[\"var\",\"x\"]]]}]}"
-    let summary = verify_analysis_json_str_opts(ana, "fixture_identity", default_z3_bin(), default_tmp_dir(), true) catch {
+}
+
+@test("parsed solver proof evidence leaves kernel_checked false")
+fn e2e_solver_transcript_evidence() -> void {
+    let summary = verify_analysis_json_str_opts(identity_analysis(), "fixture_identity", default_z3_bin(), default_tmp_dir(), true) catch {
         assert_msg(false, "solver proof fixture verification failed")
         return
     }
@@ -69,6 +75,46 @@ fn e2e_solver_transcript_evidence() -> void {
     assert_msg(j_get_bool(receipt, report, "solver_proof_parsed"), "receipt must record parsed solver evidence")
     assert_msg(j_get(receipt, report, "kernel_checked") >= 0 && !j_get_bool(receipt, report, "kernel_checked"),
         "receipt must record that the proof was not independently replayed")
+}
+
+@test("unknown precondition feasibility is counted as unknown")
+fn e2e_unknown_precondition_feasibility() -> void {
+    let tmp = default_tmp_dir()
+    let solver = path_join(tmp, "kova_unknown_solver_" + fmt_i64(current_pid()) + ".sh")
+    defer fs_remove_any(solver)
+    // Return unknown for feasibility, even though the proof query returns unsat.
+    fs_write_any(solver, "#!/bin/sh\nprintf 'unknown\\nunsat\\n'\n") catch {
+        assert_msg(false, "could not write solver fixture")
+        return
+    }
+    let chmod = Cmd.new("chmod") catch {
+        assert_msg(false, "could not create chmod command")
+        return
+    }
+    let status = chmod.arg("u+x").arg(solver).status() catch { -1 }
+    if status != 0 {
+        assert_msg(false, "could not make solver fixture executable")
+        return
+    }
+
+    let summary = verify_analysis_json_str(identity_analysis(), "", solver, tmp) catch {
+        assert_msg(false, "inconclusive feasibility fixture verification failed")
+        return
+    }
+    assert_msg(!summary.all_passed, "an inconclusive feasibility check prevents verification")
+    assert_eq(summary.unknown_functions, 1)
+    assert_eq(summary.refuted_functions, 0)
+    assert_eq(summary.proved_functions, 0)
+    assert_eq(summary.discharged_vcs, 0)
+    let receipt = json_parse_doc(render_receipt_json(summary)) catch {
+        assert_msg(false, "receipt JSON could not be parsed")
+        return
+    }
+    let counts = j_get(receipt, receipt.root, "summary")
+    assert_eq(j_get_int(receipt, counts, "unknown_functions"), 1)
+    assert_eq(j_get_int(receipt, counts, "refuted_functions"), 0)
+    let report = j_at(receipt, j_get(receipt, receipt.root, "functions"), 0)
+    assert_eq(j_get_str(receipt, report, "verdict"), "UNKNOWN")
 }
 
 @test("a feasible observes-only function has no proof")
