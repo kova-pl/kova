@@ -787,18 +787,32 @@ struct BmetaSharedBody {
     symbol: String,
 }
 
-fn bmeta_index_body(st: CompilerState, names: i64, bodies: Vec[BmetaSharedBody],
-                    pos: i64, end: i64, symbol: String) -> i64 {
+struct BmetaBodyIndex {
+    names: i64,
+    bodies: Vec[BmetaSharedBody],
+    pending: i64,
+    seen: i64,
+}
+
+fn bmeta_body_index() -> BmetaBodyIndex {
+    return BmetaBodyIndex {
+        names: sym_index_new(), bodies: Vec[BmetaSharedBody].new(),
+        pending: ivec_new(), seen: pair_index_new(),
+    }
+}
+
+fn bmeta_index_body(st: CompilerState, index: BmetaBodyIndex, pos: i64,
+                    end: i64, symbol: String, shared: bool) {
     let name = token_text(st, pos)
-    let mut matches = sym_index_find(names, name)
+    let mut matches = sym_index_find(index.names, name)
     if matches < 0 {
         matches = ivec_new()
-        sym_index_insert(names, name, matches)
+        sym_index_insert(index.names, name, matches)
     }
-    let index = bodies.len()
-    bodies.push(BmetaSharedBody { pos: pos, end: end, symbol: symbol })
-    let _match = ivec_push(matches, index)
-    return index
+    let body = index.bodies.len()
+    index.bodies.push(BmetaSharedBody { pos: pos, end: end, symbol: symbol })
+    let _match = ivec_push(matches, body)
+    if shared { bmeta_queue_body(index, body) }
 }
 
 fn bmeta_shareable_body(st: CompilerState, pos: i64, flags: i64) -> bool {
@@ -807,31 +821,48 @@ fn bmeta_shareable_body(st: CompilerState, pos: i64, flags: i64) -> bool {
     return has_decl_flag(flags, 1024) || (inline != 0 && !str_eq(annotation_mode(st, inline), "never"))
 }
 
-fn bmeta_queue_body(todo: i64, seen: i64, index: i64) {
-    if pair_index_find(seen, index, 0) != 0 { return }
-    pair_index_insert(seen, index, 0, 1)
-    let _body = ivec_push(todo, index)
+fn bmeta_queue_body(index: BmetaBodyIndex, body: i64) {
+    if pair_index_find(index.seen, body, 0) != 0 { return }
+    pair_index_insert(index.seen, body, 0, 1)
+    let _body = ivec_push(index.pending, body)
 }
 
-fn bmeta_body_summary(st: CompilerState, owner: i64) -> String {
-    let names = sym_index_new()
-    let bodies = Vec[BmetaSharedBody].new()
-    defer bodies.destroy()
-    let pending = ivec_new()
-    let seen = pair_index_new()
+fn bmeta_index_function_body(st: CompilerState, index: BmetaBodyIndex, declaration: i64) {
+    let id = ivec_get(declaration, 0)
+    let end = bmeta_fn_body_end(st, ivec_get(declaration, 1))
+    if end >= 0 {
+        let pos = ivec_get(st.fn_positions, id)
+        let shared = bmeta_shareable_body(st, pos, ivec_get(st.fn_flags, id))
+        bmeta_index_body(st, index, pos, end, svec_get(st.fn_names, id), shared)
+    }
+}
+
+fn bmeta_index_template_body(st: CompilerState, index: BmetaBodyIndex, template_id: i64) {
+    let template = ivec_get(st.fn_templates, template_id)
+    let end = bmeta_fn_body_end(st, ivec_get(template, 3))
+    if end >= 0 {
+        let shared = has_decl_flag(ivec_get(template, 6), 16)
+        bmeta_index_body(st, index, ivec_get(template, 0), end, svec_get(st.fn_template_names, template_id), shared)
+    }
+}
+
+fn bmeta_index_const_body(st: CompilerState, index: BmetaBodyIndex, entry: i64) {
+    if !has_decl_flag(ivec_get(entry, 6), 16) {
+        let pos = ivec_get(entry, 0)
+        bmeta_index_body(st, index, pos, ivec_get(entry, 2), "$const." + token_text(st, pos), false)
+    }
+}
+
+fn bmeta_body_summary_for(st: CompilerState, owner: i64) -> String {
+    let index = bmeta_body_index()
+    defer index.bodies.destroy()
     let mut i = 0
     while i < ivec_len(st.declarations) {
         let declaration = ivec_get(st.declarations, i)
         let id = ivec_get(declaration, 0)
         let pos = ivec_get(st.fn_positions, id)
         if pos >= 0 && ivec_get(declaration, 4) == 0 && same_package(st, owner, token_package(st, pos)) {
-            let end = bmeta_fn_body_end(st, ivec_get(declaration, 1))
-            if end >= 0 {
-                let body = bmeta_index_body(st, names, bodies, pos, end, svec_get(st.fn_names, id))
-                if bmeta_shareable_body(st, pos, ivec_get(st.fn_flags, id)) {
-                    bmeta_queue_body(pending, seen, body)
-                }
-            }
+            bmeta_index_function_body(st, index, declaration)
         }
         i += 1
     }
@@ -840,13 +871,7 @@ fn bmeta_body_summary(st: CompilerState, owner: i64) -> String {
         let template = ivec_get(st.fn_templates, i)
         let pos = ivec_get(template, 0)
         if same_package(st, owner, token_package(st, pos)) {
-            let end = bmeta_fn_body_end(st, ivec_get(template, 3))
-            if end >= 0 {
-                let body = bmeta_index_body(st, names, bodies, pos, end, svec_get(st.fn_template_names, i))
-                if has_decl_flag(ivec_get(template, 6), 16) {
-                    bmeta_queue_body(pending, seen, body)
-                }
-            }
+            bmeta_index_template_body(st, index, i)
         }
         i += 1
     }
@@ -854,20 +879,24 @@ fn bmeta_body_summary(st: CompilerState, owner: i64) -> String {
     while i < ivec_len(st.comptime_constants) {
         let entry = ivec_get(st.comptime_constants, i)
         let pos = ivec_get(entry, 0)
-        if same_package(st, owner, token_package(st, pos)) && !has_decl_flag(ivec_get(entry, 6), 16) {
-            let _body = bmeta_index_body(st, names, bodies, pos, ivec_get(entry, 2), "$const." + token_text(st, pos))
+        if same_package(st, owner, token_package(st, pos)) {
+            bmeta_index_const_body(st, index, entry)
         }
         i += 1
     }
 
+    return bmeta_body_summary(st, index)
+}
+
+fn bmeta_body_summary(st: CompilerState, index: BmetaBodyIndex) -> String {
     // An importing unit can observe shareable bodies and the declarations
     // they reference. Follow identifiers conservatively for overloaded
     // methods and unresolved generic calls. Registered symbols distinguish
     // receivers and trait implementations when recording their digests.
     let summaries = svec_new()
-    i = 0
-    while i < ivec_len(pending) {
-        let body = bodies.index_get(ivec_get(pending, i))
+    let mut i = 0
+    while i < ivec_len(index.pending) {
+        let body = index.bodies.index_get(ivec_get(index.pending, i))
         let start = body.pos
         let end = body.end
         let digest = bmeta_fingerprint(source_tokens(st, start, end))
@@ -876,11 +905,11 @@ fn bmeta_body_summary(st: CompilerState, owner: i64) -> String {
         let mut pos = start + 1
         while pos < end {
             if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
-                let referenced = sym_index_find(names, token_text(st, pos))
+                let referenced = sym_index_find(index.names, token_text(st, pos))
                 if referenced >= 0 {
                     let mut j = 0
                     while j < ivec_len(referenced) {
-                        bmeta_queue_body(pending, seen, ivec_get(referenced, j))
+                        bmeta_queue_body(index, ivec_get(referenced, j))
                         j += 1
                     }
                 }

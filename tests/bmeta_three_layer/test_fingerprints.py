@@ -164,6 +164,42 @@ pub fn generic[T](value: T) -> T {
         self.assertNotEqual(old["l2_private_impl_summary"], new["l2_private_impl_summary"])
         self.assertEqual(old["l3_entry_abi"], new["l3_entry_abi"])
 
+    def cached_layers(self, source_text):
+        with tempfile.TemporaryDirectory() as directory:
+            project = Path(directory, "project")
+            (project / "src").mkdir(parents=True)
+            (project / "keel.mod").write_text('{name: "upstream", version: "0.1.0", paths: ["src"]}\n')
+            (project / "src" / "main.keel").write_text(source_text + "\nfn main() -> i64 { return generic(0) }\n")
+            cache = Path(directory, "cache")
+            result = subprocess.run(
+                [COMPILER, "build", project, "--emit-obj", "-o", Path(directory, "main.o")],
+                env={**os.environ, "KEEL_SOURCE_ROOT": str(ROOT), "KEEL_FRONTEND_CACHE": "1",
+                     "KEEL_NO_CACHE": "0", "KEEL_CACHE_DIR": str(cache)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            entries = list((cache / "frontend-v1" / "entries").glob("*/*.json"))
+            self.assertEqual(len(entries), 1, result.stderr)
+            manifest = json.loads(entries[0].read_text())
+            digest = next(pkg["bmeta"] for pkg in manifest["packages"] if pkg["name"] == "upstream")
+            blob = (cache / "cas" / digest[:2] / digest).read_bytes()
+            self.assertEqual(blob[:4], b"KBM2")
+            # The JSON payload precedes the 32-byte checksum in KBM2.
+            size = int.from_bytes(blob[16:20], "little")
+            return json.loads(blob[-32 - size:-32])["summary"]["bmeta_layers"]
+
+    def test_package_cache_l2_tracks_shared_generic_body(self):
+        before = SOURCE.replace("helper(1)", "1").replace("STORAGE", "i64").replace("INCREMENT", "1")
+        shared_edit = before.replace("let _number = 1", "let _number = 2")
+        private_edit = before.replace("return number + 1", "return number + 2")
+        old = self.cached_layers(before)
+        new = self.cached_layers(shared_edit)
+        self.assertNotEqual(old["l2_private_impl_summary"], new["l2_private_impl_summary"])
+        self.assertEqual(old, self.cached_layers(private_edit))
+        for text, layers in ((before, old), (shared_edit, new)):
+            self.assertEqual(layers, self.emit(source_text=text)["bmeta_layers"])
+
 
 if __name__ == "__main__":
     unittest.main()
