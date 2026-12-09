@@ -17,30 +17,18 @@ set(KEEL_BOOTSTRAP_BACKEND_RSP "" CACHE FILEPATH
 option(KOVA_STATIC_TOOLCHAIN
     "Build static/self-contained host compiler binaries (Linux musl -static, macOS 13.0 static archives, Windows /MT)"
     OFF)
-option(KOVA_STATIC_DIST "Keep distribution builds on the static bridge" OFF)
+option(KOVA_STATIC_DIST "Build with the static distribution toolchain" OFF)
+if(KOVA_STATIC_DIST)
+    set(KOVA_STATIC_TOOLCHAIN ON)
+endif()
 set(KEEL_SHARED_LLVM_BRIDGE AUTO CACHE STRING
     "Use a shared LLVM bridge (AUTO enables it for supported single-config development builds)")
 set_property(CACHE KEEL_SHARED_LLVM_BRIDGE PROPERTY STRINGS AUTO ON OFF)
-get_property(_keel_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
-set(_keel_build_type "${CMAKE_BUILD_TYPE}")
-if(NOT DEFINED CMAKE_BUILD_TYPE)
-    set(_keel_build_type "$ENV{CMAKE_BUILD_TYPE}")
-endif()
-string(TOUPPER "${_keel_build_type}" _keel_build_type)
-if(NOT _keel_multi_config AND _keel_build_type MATCHES "^(|DEBUG|RELWITHDEBINFO)$"
-   AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KOVA_STATIC_DIST)
-    set(_keel_development_config TRUE)
-endif()
 if(KEEL_SHARED_LLVM_BRIDGE STREQUAL "AUTO")
     set(_keel_auto_shared_bridge TRUE)
     set(KEEL_SHARED_LLVM_BRIDGE OFF)
-    if(CMAKE_HOST_SYSTEM_NAME MATCHES "^(Darwin|Linux)$" AND _keel_development_config
-       AND NOT KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_PREBUILT_LLVM_BRIDGE
-       AND NOT KOVA_PREBUILT_COMPILER AND NOT KEEL_LINK_LLVM_DYLIB)
-        set(KEEL_SHARED_LLVM_BRIDGE ON)
-    endif()
 endif()
-if(KEEL_SHARED_LLVM_BRIDGE AND (KOVA_STATIC_TOOLCHAIN OR KOVA_STATIC_DIST))
+if(KEEL_SHARED_LLVM_BRIDGE AND KOVA_STATIC_TOOLCHAIN)
     message(FATAL_ERROR "Static toolchain/distribution builds are incompatible with KEEL_SHARED_LLVM_BRIDGE=ON")
 endif()
 option(KOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC "Use an explicitly selected static bootstrap compiler" OFF)
@@ -106,6 +94,17 @@ elseif(KEEL_PREBUILT_LLVM_BRIDGE AND NOT _keel_prebuilt_shared_bridge AND NOT KE
     project(kova VERSION 0.4.5 LANGUAGES C)
 else()
     project(kova VERSION 0.4.5 LANGUAGES C CXX)
+endif()
+get_property(_keel_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+string(TOUPPER "${CMAKE_BUILD_TYPE}" _keel_build_type)
+if(NOT _keel_multi_config AND _keel_build_type MATCHES "^(|DEBUG|RELWITHDEBINFO)$"
+   AND NOT KOVA_STATIC_TOOLCHAIN AND NOT CMAKE_CROSSCOMPILING
+   AND CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux)$")
+    set(_keel_development_config TRUE)
+endif()
+if(_keel_auto_shared_bridge AND _keel_development_config AND NOT _keel_compiler_only
+   AND NOT KEEL_PREBUILT_LLVM_BRIDGE AND NOT KOVA_PREBUILT_COMPILER AND NOT KEEL_LINK_LLVM_DYLIB)
+    set(KEEL_SHARED_LLVM_BRIDGE ON)
 endif()
 if(_keel_compiler_only)
     include(cmake/KeelSharedLlvmBridge.cmake)
@@ -489,8 +488,7 @@ if(TARGET lldCommon)
         set(_keel_lld_is_shared TRUE)
     endif()
 endif()
-if(_keel_auto_shared_bridge AND KEEL_SHARED_LLVM_BRIDGE
-   AND (_keel_lld_is_shared OR NOT CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux)$"))
+if(_keel_auto_shared_bridge AND KEEL_SHARED_LLVM_BRIDGE AND _keel_lld_is_shared)
     set(KEEL_SHARED_LLVM_BRIDGE OFF)
     message(STATUS "Automatic shared LLVM bridge disabled for the selected toolchain")
 endif()
@@ -1021,9 +1019,7 @@ endif()
 if(KEEL_SHARED_LLVM_BRIDGE)
     include(cmake/KeelSharedLlvmBridge.cmake)
 endif()
-if(KEEL_SHARED_LLVM_BRIDGE AND UNIX AND NOT CMAKE_CONFIGURATION_TYPES
-   AND NOT CMAKE_CROSSCOMPILING AND NOT KEEL_PREBUILT_LLVM_BRIDGE
-   AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KOVA_STATIC_DIST)
+if(KEEL_SHARED_LLVM_BRIDGE AND _keel_development_config AND NOT KEEL_PREBUILT_LLVM_BRIDGE)
     file(GLOB_RECURSE _keel_bridge_sources CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/compiler/backend/llvm/bridge/*")
     set(_keel_bridge_filename "${CMAKE_SHARED_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
@@ -1821,8 +1817,7 @@ if(KEEL_PREBUILT_RUNTIME_CORE_DIR AND NOT CMAKE_CONFIGURATION_TYPES)
             set(_kova_rt_cached TRUE)
         endif()
     endif()
-elseif(_keel_development_config AND CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux)$"
-       AND NOT CMAKE_CROSSCOMPILING AND NOT KEEL_PREBUILT_RUNTIME_DIR)
+elseif(_keel_development_config AND NOT KEEL_PREBUILT_RUNTIME_DIR)
     # The C PAL and its ABI headers are inputs to the Kova objects even
     # though the native archive keeps their object files separately.
     file(GLOB_RECURSE _kova_rt_cache_sources CONFIGURE_DEPENDS

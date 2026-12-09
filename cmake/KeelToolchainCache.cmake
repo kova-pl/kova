@@ -1,8 +1,12 @@
 # Only local single-config builds use the automatic cache. Explicit prebuilt
 # inputs continue to use their existing validation and staging rules.
-set(KOVA_CACHE_DIR "$ENV{KOVA_CACHE_DIR}" CACHE PATH "Root of the Kova build cache")
+set(_keel_default_cache_dir "$ENV{KOVA_CACHE_DIR}")
+if(NOT _keel_default_cache_dir)
+    set(_keel_default_cache_dir "$ENV{HOME}/.cache/kova")
+endif()
+set(KOVA_CACHE_DIR "${_keel_default_cache_dir}" CACHE PATH "Root of the Kova build cache")
 if(NOT KOVA_CACHE_DIR)
-    set(KOVA_CACHE_DIR "$ENV{HOME}/.cache/kova")
+    set(KOVA_CACHE_DIR "${_keel_default_cache_dir}")
 endif()
 get_filename_component(KOVA_CACHE_DIR "${KOVA_CACHE_DIR}" ABSOLUTE BASE_DIR "${CMAKE_BINARY_DIR}")
 set(_keel_toolchain_cache_script "${CMAKE_CURRENT_LIST_DIR}/../scripts/toolchain_cache.py")
