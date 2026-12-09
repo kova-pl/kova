@@ -73,6 +73,7 @@ class EffectPolarity(unittest.TestCase):
                 "E0220": ["wait -> opaque_wait"],
             },
             "log_negative": {
+                "E0209": ["get"],
                 "E0219": ["render -> fmt_i64"],
                 "E0220": ["render_after_wait -> opaque_wait"],
                 "E0238": [
