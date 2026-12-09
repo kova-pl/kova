@@ -1475,8 +1475,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     if consume_kind(st, 10) {
         ret = parse_type(st)
     }
-    let id: i64 = read_state_cell(st.next_closure)
-    write_state_cell(st.next_closure, id + 1)
+    let id: i64 = next_closure_id(st)
 
     let base: i64 = var_count(st)
     let captures: i64 = ivec_new()
@@ -4712,6 +4711,8 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
             let package_name = svec_get(st.module_packages, token_package(st, pos))
             let display = svec_get(st.tok_files, pos)
             let file = st.kir_source_paths.get(display) ?? path_basename(display)
+            let scope = CguEmissionScope { symbol: kir_name, path: package_name + "/" + file, package_name: package_name }
+            st.cgu_emission_scopes.push(scope)
             // Keep the origin inside the function segment so the frontend
             // patch cache can splice it along with the edited body.
             let mut shared = ""
@@ -4719,9 +4720,9 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
                 let end = bmeta_fn_body_end(st, declaration_signature)
                 if end >= 0 { shared = bmeta_fingerprint(source_tokens(st, pos, end)) }
             }
-            emit_line(st, "; cgu-source " + kir_comment_quote(package_name + "/" + file) +
-                " " + kir_comment_quote(package_name) + " " + kir_comment_quote(shared))
+            emit_line(st, cgu_function_annotation(scope, shared))
         }
+        defer { if st.emit_cgu_sources { let _scope = st.cgu_emission_scopes.pop() } }
         set_pos(st, start)
         let implementation: i64 = ivec_get(declaration, 5)
         if implementation != 0 {
@@ -4813,7 +4814,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
                 let header: String = buf_as_str(signature)
                 emit_line(st, "ATTR fn " + kir_name + ".$place borrow_mut_self")
                 emit_line(st, "FN " + kir_name + ".$place" + str_slice(header, 3 + str_len(kir_name), str_len(header)))
-                emit_line(st, block)
+                emit_line(st, cgu_helper_annotation(st) + block)
                 emit_line(st, "ENDFN")
             }
             if has_outputs {
@@ -4822,7 +4823,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
                 emit_line(st, "FN " + kir_name + ".$mut" +
                     str_slice(header, 3 + str_len(kir_name), str_len(header)) + outputs)
                 let writeback = " (defer (block" + snapshot + "))"
-                emit_line(st, "EXPR (with_expr void none " + kir_block(setup + writeback + body, "") + ")")
+                emit_line(st, cgu_helper_annotation(st) + "EXPR (with_expr void none " + kir_block(setup + writeback + body, "") + ")")
                 emit_line(st, "ENDFN")
             }
         } else {

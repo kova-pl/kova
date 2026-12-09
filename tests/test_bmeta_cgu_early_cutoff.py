@@ -163,6 +163,22 @@ pub fn new_value() -> i64 { return Added { value: 99 }.value }
         self.assertEqual(self.counts(self.build()), (26, 1))
         self.run_program(10)
 
+    def test_private_closure_stays_with_its_module(self):
+        upstream, _ = self.graph()
+        client = self.checkout / "src/client.keel"
+        client.write_text(client.read_text(encoding="utf-8").replace("    let mut total = value()", """\
+    let starting = value()
+    let preserve = |extra: i64| -> i64 { return starting + extra }
+    let mut total = preserve(0)"""), encoding="utf-8")
+        self.assertEqual(self.counts(self.build()), (0, 27))
+        self.run_program(10)
+        upstream.write_text(upstream.read_text(encoding="utf-8").replace("return 10", """
+    let add_one = |value: i64| -> i64 { return value + 1 }
+    return add_one(17)
+"""), encoding="utf-8")
+        self.assertEqual(self.counts(self.build(KEEL_FRONTEND_CACHE="0")), (26, 1))
+        self.assert_uncached_behavior(self.checkout, 18)
+
     def test_only_referenced_shared_bodies_invalidate_callers(self):
         provider = """\
 package provider
