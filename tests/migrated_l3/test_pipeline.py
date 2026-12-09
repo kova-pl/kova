@@ -590,7 +590,7 @@ class EffectAndOwnershipTests(Case):
             self.assertIn(code, observed, (name, sorted(observed)))
 
     def test_wave1_effect_diagnostics_and_runtime(self) -> None:
-        for index, (code, program) in enumerate((('E0209', 'fn work() {}\n@pure\nfn wrapper() { work() }'), ('E0209', '@pure\nfn wrapper() { println("effect") }'), *[('E0209', f'@pure\nfn wrapper() {{ let read = context.{slot} }}') for slot in ('io', 'clock', 'rng', 'fs', 'net')], ('E0209', 'const ID: Key[i64] = Key[i64] {};\n@pure\nfn f() { let n = context.get(ID) }'), ('E0219', 'fn work() {}\n@no_alloc\nfn f() { work() }'), ('E0219', 'struct S { n: i64 };\n@no_alloc\nfn f() { let r = new S { n: 0 } }'), ('E0219', '@no_alloc\nfn f() { let x = "a" + "b" }'), ('E0220', 'fn work() {}\n@no_suspend\nfn f() { work() }'), ('E0220', 'extern "c" fn work();\n@no_suspend\nfn f() { unsafe { work() } }'), ('E0886', 'trait Work { fn work(self) };\n@no_suspend\nfn f(x: dyn Work) { x.work() }'), ('E0220', '@no_suspend\nfn f(work: fn()) { work() }'), ('E0729', 'fn work() {}; fn f() { let cb: @no_suspend fn() = work }'), ('E0729', 'fn work() {}; fn f(cb: @pure fn()) {}; fn outer() { f(work) }'), ('E0729', 'fn work() {}; fn f() -> @no_alloc fn() { return work }'), ('E0729', '@no_alloc\nfn fast() {}\nfn slow() {}\nfn f() { let mut cb: @no_alloc fn() = fast; cb = slow }'))):
+        for index, (code, program) in enumerate((('E0209', 'fn work() {}\n@pure\nfn wrapper() { work() }'), ('E0209', '@pure\nfn wrapper() { println("effect") }'), *[('E0209', f'@pure\nfn wrapper() {{ let read = context.{slot} }}') for slot in ('io', 'clock', 'rng', 'fs', 'net')], ('E0219', 'fn work() {}\n@no_alloc\nfn f() { work() }'), ('E0219', 'struct S { n: i64 };\n@no_alloc\nfn f() { let r = new S { n: 0 } }'), ('E0219', '@no_alloc\nfn f() { let x = "a" + "b" }'), ('E0220', 'fn work() {}\n@no_suspend\nfn f() { work() }'), ('E0220', 'extern "c" fn work();\n@no_suspend\nfn f() { unsafe { work() } }'), ('E0886', 'trait Work { fn work(self) };\n@no_suspend\nfn f(x: dyn Work) { x.work() }'), ('E0220', '@no_suspend\nfn f(work: fn()) { work() }'), ('E0729', 'fn work() {}; fn f() { let cb: @no_suspend fn() = work }'), ('E0729', 'fn work() {}; fn f(cb: @pure fn()) {}; fn outer() { f(work) }'), ('E0729', 'fn work() {}; fn f() -> @no_alloc fn() { return work }'), ('E0729', '@no_alloc\nfn fast() {}\nfn slow() {}\nfn f() { let mut cb: @no_alloc fn() = fast; cb = slow }'))):
             self.assert_codes(f'effect-{index}', program + '\n', code)
         source = self.source('effects.keel', '@pure\n@no_alloc\n@no_suspend\nfn plus(n: i64) -> i64 { return n + 1 }\n@no_suspend\nfn run(callback: @no_suspend fn(i64) -> i64) -> i64 { return callback(41) }\nfn main() -> i64 {\n    let callback: @no_suspend fn(i64) -> i64 = plus\n    let weaker: fn(i64) -> i64 = callback\n    assert_eq(run(plus), 42)\n    assert_eq(callback(2), 3)\n    assert_eq(weaker(10), 11)\n    println("effect contracts")\n    return 0\n}\n')
         run, _ = self.build_and_run(source)
@@ -634,7 +634,7 @@ class AdditionalContractTests(Case):
         self.assertIn('E0205', self.diagnostic_codes(source))
 
     def test_placement_and_context_diagnostic_matrix(self) -> None:
-        for index, (code, program) in enumerate((('E0730', 'fn f() { with (io: 1) {} }'), ('E0731', 'const ID: Key[i64] = Key[i64] {}; fn f() { with (ID: true) {} }'), ('E0732', 'const ID: Key[i64] = Key[i64] {}; fn f() { with (ID: 0, ID: 1) {} }'), ('E0733', 'fn f() { let id = 1; let x = context.get(id) }'), ('E0733', 'fn f() { let id = 1; with (id: 1) {} }'))):
+        for index, (code, program) in enumerate((('E0730', 'fn f() { with (io: 1) {} }'), ('E0733', 'const ID: Key[i64] = Key[i64] {}'), ('E0732', 'fn f() { with (budget: 0, budget: 1) {} }'), ('E0733', 'fn f() { let id = 1; let x = context.get(id) }'), ('E0733', 'fn f() { let id = 1; with (id: 1) {} }'))):
             path = self.source(f'placement-{index}.keel', program + '\n')
             self.assertIn(code, self.diagnostic_codes(path), program)
 
@@ -701,7 +701,7 @@ class AnnotationContractTests(Case):
 class MetadataContractTests(Case):
 
     def test_wave1_metadata_json_contract(self) -> None:
-        source = self.source('wave1-api.keel', 'package api\n@unique\npub struct Ticket { pub id: i64 }\npub struct Box { pub ticket: Ticket }\n@view\npub struct Window { pub id: i64 }\npub trait Source {\n    type Item;\n    @no_suspend\n    fn read(self) -> Self.Item\n}\nimpl Source for Box {\n    type Item = i64;\n    @no_suspend\n    fn read(self) -> i64 { return self.ticket.id }\n}\npub const Z: Key[i64] = Key[i64] {}\npub const A: Key[i64] = Key[i64] {}\n@pure\n@no_suspend\npub fn strong(callback: @no_alloc fn(i64) -> i64) -> i64 { return 1 }\npub fn weak() -> i64 { return 2 }\n')
+        source = self.source('wave1-api.keel', 'package api\n@unique\npub struct Ticket { pub id: i64 }\npub struct Box { pub ticket: Ticket }\n@view\npub struct Window { pub id: i64 }\npub trait Source {\n    type Item;\n    @no_suspend\n    fn read(self) -> Self.Item\n}\nimpl Source for Box {\n    type Item = i64;\n    @no_suspend\n    fn read(self) -> i64 { return self.ticket.id }\n}\npub const Z: i64 = 2\npub const A: i64 = 1\n@pure\n@no_suspend\npub fn strong(callback: @no_alloc fn(i64) -> i64) -> i64 { return 1 }\npub fn weak() -> i64 { return 2 }\n')
         original = self.bmeta(source)
         commented = self.source('wave1-api-comment.keel', '// comment\n' + read(source))
         self.assertEqual(self.bmeta(source), self.bmeta(commented))
@@ -721,10 +721,11 @@ class MetadataContractTests(Case):
         self.assertTrue(all((item['owner'] == 'api' for item in summary['structs'])))
         self.assertTrue(next((item for item in summary['structs'] if item['name'] == 'Ticket'))['unique'])
         self.assertTrue(next((item for item in summary['structs'] if item['name'] == 'Window'))['view'])
-        keys = summary['keys']
-        self.assertEqual([item['name'] for item in keys], ['A', 'Z'])
-        self.assertEqual(keys[0]['payload'], 'i64')
-        self.assertNotEqual(keys[0]['id'], keys[1]['id'])
+        self.assertEqual(summary['keys'], [])
+        self.assertEqual(
+            [(item['name'], item['value']) for item in summary['consts']],
+            [('A', '1'), ('Z', '2')],
+        )
 
     def test_annotation_metadata_and_consumer_defaults(self) -> None:
         source = self.source('producer.keel', 'package producer\n@align(32)\n@repr(.packed)\npub struct Aligned { hidden: u8, pub value: i64 }\n@annotation(targets: [.fn], repeatable: true)\npub struct Marker { name: String, retries: i64 = 3 }\n@deprecated(note: "old API", since: "1.0")\n@must_use("preserve answer")\npub comptime fn answer(n: i64) -> i64 { return n + 2 }\n')

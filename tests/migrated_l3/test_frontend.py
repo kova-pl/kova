@@ -526,8 +526,8 @@ fn receive(channel: i64) -> i64 {
         # parse; Stage-1 stops after the first, so each position gets an
         # isolated invocation and the multiplicity gap is recorded below.
         source = (
-            "\npub const ID: Key[i64] = Key[i64] {}\n"
-            "let OTHER: Key[i64] = Key[i64] {}\n"
+            "\npub const ID: i64 = 1\n"
+            "const OTHER: i64 = 2\n"
             "@unique\n"
             "struct Token { id: i64 }\n"
             "@domain_entry\n"
@@ -540,7 +540,7 @@ fn receive(channel: i64) -> i64 {
         result = self.invoke(["check", str(path), "--syntax-only", "--dump-ast"])
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("(const ID"), 1)
-        self.assertEqual(result.stdout.count("(let OTHER"), 1)
+        self.assertEqual(result.stdout.count("(const OTHER"), 1)
         self.assertEqual(result.stdout.count("(struct Token"), 1)
         self.assertEqual(result.stdout.count("(fn entry"), 1)
         self.assertEqual(result.stdout.count("(fn omitted"), 1)
@@ -554,7 +554,7 @@ fn receive(channel: i64) -> i64 {
         # isolated declarations to retain each migration code.
         for declaration, code, message in (
             ("@value\nstruct A {}\n", "E0700", "`@value` is retired; structs and enums are pure values by default"),
-            ("@context_value\nstruct B {}\n", "E0702", "`@context_value` is retired; use `Key[T]`"),
+            ("@context_value\nstruct B {}\n", "E0702", "`@context_value` is retired; pass a capability explicitly"),
             ("@may_suspend\nfn suspend() {}\n", "E0725", "`@may_suspend` is retired; ordinary functions are suspendable by default. Use `@no_suspend` to forbid suspension"),
         ):
             status, document = self.check_json(declaration)
@@ -975,46 +975,22 @@ class LazyImportTests(FrontendCase):
         self.assertEqual(len(lazy), 2, document["diagnostics"])
         self.assertEqual([item["line"] for item in lazy], [6, 9])
 
-    def test_context_identity_and_width(self) -> None:
-        # test_lazy_imports: semantic IDs use the defining package fingerprint;
-        # KIR records context-slot/type origins; bmeta keeps the full-width key;
-        # wasm32/wasm64 select cfg and usize evaluation.
+    def test_task_local_identity_and_width(self) -> None:
         fixtures = FIXTURES / "stage1_conformance"
         identity = fixtures / "rfc2_context_identity.keel"
-        bmeta = self.invoke(["check", str(identity), "--emit-bmeta"], cwd=ROOT)
-        self.assertEqual(bmeta.returncode, 0, bmeta.stderr)
-        document = json.loads(bmeta.stdout)
-        keys = document["summary"]["keys"]
-        self.assertEqual(len(keys), 1, keys)
-        self.assertEqual(keys[0]["name"], "REQUEST")
-        self.assertEqual(keys[0]["owner"], "rfc2_context_identity")
-        self.assertEqual(keys[0]["payload"], "Item")
-        kir = self.root / "identity.kir"
-        result = self.invoke(["check", str(identity), f"--emit-kir={kir}"], cwd=ROOT)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        text = read(kir)
-        slot = re.search(r'CTX_SLOT \$ctx\.(\d+) "([0-9a-f]+)" "rfc2_context_identity.REQUEST"', text)
-        self.assertIsNotNone(slot, text)
-        self.assertEqual(int(slot.group(1)), keys[0]["id"])
-        self.assertIn('"rfc2_context_identity.REQUEST"', text)
-        item_fingerprint = slot.group(2)
-        item_attr = re.search(r'ATTR struct Item package_fingerprint "([0-9a-f]+)"', text)
-        widget_attr = re.search(r'ATTR struct Widget package_fingerprint "([0-9a-f]+)"', text)
-        self.assertIsNotNone(item_attr, text)
-        self.assertIsNotNone(widget_attr, text)
-        self.assertEqual(item_attr.group(1), item_fingerprint)
-        self.assertNotEqual(widget_attr.group(1), item_fingerprint)
-        llvm = self.invoke(["check", str(identity), "--emit-llvm"], cwd=ROOT)
-        self.assertEqual(llvm.returncode, 0, llvm.stderr)
-        type_ids = []
-        for name in ("Item", "Widget"):
-            meta = re.search(rf"@keel_type_meta_{name} = internal constant .* i64 (-?\d+)", llvm.stdout)
-            self.assertIsNotNone(meta, llvm.stdout)
-            type_ids.append(int(meta.group(1)))
-        self.assertNotEqual(*type_ids)
-        request_id = keys[0]["id"]
-        signed_id = request_id if request_id < 2**63 else request_id - 2**64
-        self.assertIn(f"call ptr @keel_ctx_get(i64 {signed_id})", llvm.stdout)
+        for level in ("-O0", "-O3"):
+            run = self.invoke(["run", str(identity), level], cwd=ROOT)
+            self.assertEqual(run.returncode, 0, run.stderr)
+        with self.subTest(mode="metadata"):
+            result = self.invoke(["check", str(identity), "--emit-bmeta"], cwd=ROOT)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["summary"]["keys"], [])
+
+        removed = fixtures / "core_i6_neg_key_payload.keel"
+        for mode in ([], ["--syntax-only"]):
+            result = self.invoke(["check", str(removed), *mode], cwd=ROOT)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("dynamic context `Key[T]` and `context.get` were removed", result.stderr)
 
         width = fixtures / "rfc2_width.keel"
         for target, present, absent, value in (
