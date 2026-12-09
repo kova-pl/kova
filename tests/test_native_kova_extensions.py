@@ -105,6 +105,32 @@ def check_lsp(compiler, env, app, main, definition=None):
         }, response
 
 
+def rejects_legacy_lsp(compiler, env, work, legacy):
+    document = {"uri": legacy.as_uri()}
+    session = (
+        lsp_frame("initialize", request_id=1, params={})
+        + lsp_frame("initialized", params={})
+        + lsp_frame("textDocument/didOpen", params={"textDocument": {
+            **document, "version": 1, "languageId": "kova", "text": read(legacy),
+        }})
+        + lsp_frame("textDocument/formatting", request_id=2, params={
+            "textDocument": document, "options": {"tabSize": 4, "insertSpaces": True},
+        })
+        + lsp_frame("workspace/symbol", request_id=3, params={"query": "main"})
+        + lsp_frame("shutdown", request_id=4)
+        + lsp_frame("exit")
+    )
+    messages = list(lsp_responses(invoke(compiler, env, work, "lsp", stdin=session)))
+    published, = [m["params"] for m in messages if m.get("method") == "textDocument/publishDiagnostics"]
+    assert published["uri"] == document["uri"] and published["version"] == 1, published
+    diagnostic, = published["diagnostics"]
+    expected = "unsupported file extension: expected .kova source"
+    assert diagnostic["severity"] == 1 and expected in diagnostic["message"], diagnostic
+    responses = {m["id"]: m for m in messages if "id" in m}
+    assert responses[2]["error"]["code"] == -32602 and expected in responses[2]["error"]["message"], responses[2]
+    assert responses[3]["result"] == [], responses[3]
+
+
 def tidy_workspace_options(compiler, env, work):
     workspace = work / "tidy-workspace"
     app = workspace / "app"
@@ -251,6 +277,7 @@ def rejects_legacy_paths(compiler, env, work):
            diagnostic="unsupported file extension: expected .kova source")
     assert legacy.read_bytes() == unformatted
     assert invoke(compiler, env, unpacked, "fmt", "--stdin", stdin=unformatted) == b"fn main() -> i64 { 0 }\n"
+    rejects_legacy_lsp(compiler, env, unpacked, legacy)
 
     write(unpacked, "keel.mod", '.{ name: "legacy" }\n')
     invoke(compiler, env, unpacked, "build", status=None, diagnostic="no mod.kova found")
