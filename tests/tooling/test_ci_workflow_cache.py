@@ -20,6 +20,7 @@ except ImportError:
 WORKFLOWS = Path(__file__).resolve().parents[2] / ".github/workflows"
 DRAFT_PR_GUARD = "github.event_name != 'pull_request' || !github.event.pull_request.draft"
 MAIN_REF = "github.ref == 'refs/heads/main'"
+REGULAR_CI = "inputs.warm_only != true"
 WINDOWS_SDK_KEY = "windows-x86_64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}"
 CACHE_DIR = "${{ runner.temp }}/kova-ci-cache"
 CAS_DIR = "${{ runner.temp }}/kova-ci-cas"
@@ -60,20 +61,105 @@ class WorkflowCacheTests(unittest.TestCase):
                 selected = f"needs.ci-escalation.outputs.{output} == 'true'"
                 build_name = f"{platform}-build"
                 build = jobs[build_name]
-                self.assertEqual(build["if"], f"({DRAFT_PR_GUARD}) && {selected}")
-                self.assertEqual(build["needs"], ["ci-escalation"])
+                build_guard = f"({DRAFT_PR_GUARD}) && {selected}"
+                if platform == "macos-arm64":
+                    self.assertEqual(build["needs"], ["ci-escalation", "macos-warm-admission"])
+                    self.assertEqual(build["if"],
+                                     "always() && !cancelled() && needs.ci-escalation.result == 'success' && "
+                                     f"{build_guard} && ({REGULAR_CI} || "
+                                     "(needs.macos-warm-admission.result == 'success' && "
+                                     "needs.macos-warm-admission.outputs.admitted == 'true'))")
+                else:
+                    self.assertEqual(build["needs"], ["ci-escalation"])
+                    self.assertEqual(build["if"], build_guard)
                 for followup in followups:
                     job = jobs[f"{platform}-{followup}"]
-                    self.assertEqual(job["if"], selected)
+                    self.assertEqual(job["if"], f"{REGULAR_CI} && {selected}")
                     self.assertEqual(job["needs"], ["ci-escalation", build_name])
-                self.assertEqual(jobs[platform]["if"], "always()")
+                self.assertEqual(jobs[platform]["if"], f"always() && {REGULAR_CI}")
 
         cold = jobs["linux-x64-cold-seed"]
         self.assertEqual(cold["needs"], "ci-escalation")
         self.assertEqual(cold["if"],
-                         f"({DRAFT_PR_GUARD}) && needs.ci-escalation.outputs.cold_seed == 'true'")
-        for job in ("ci-escalation", "prebuilt-suites"):
-            self.assertNotIn("if", jobs[job])
+                         f"{REGULAR_CI} && ({DRAFT_PR_GUARD}) && needs.ci-escalation.outputs.cold_seed == 'true'")
+        self.assertNotIn("if", jobs["ci-escalation"])
+        self.assertEqual(jobs["prebuilt-suites"]["if"], REGULAR_CI)
+
+    def test_cache_warmer_calls_ci_on_main_for_build_inputs(self):
+        workflow = load_workflow(WORKFLOWS / "ci-cache-warm.yml")
+        ci = load_workflow(WORKFLOWS / "ci.yml")
+        self.assertEqual(ci["on"]["workflow_call"]["inputs"]["warm_only"], {
+            "description": "Build and save main-scoped CI caches without running tests",
+            "required": False,
+            "type": "boolean",
+            "default": False,
+        })
+        self.assertEqual(set(ci["on"]), {"pull_request", "merge_group", "workflow_dispatch", "workflow_call"})
+        self.assertEqual(workflow["name"], "CI Cache Warm")
+        self.assertEqual(set(workflow["on"]), {"push", "workflow_dispatch"})
+        push = workflow["on"]["push"]
+        self.assertEqual(push["branches"], ["main"])
+        self.assertLessEqual({
+            "CMakeLists.txt", "CMakePresets.json", "cmake/**", "compiler/**", "runtime/**",
+            "std/**", "sdk/**", "benchmarks/**", "bootstrap/**", "bootstrap.lock",
+            "toolchain-sdk.lock.json", "scripts/bootstrap_lock.py", "scripts/ci_cache_helper.py",
+            "scripts/ci_escalation.py", "scripts/fetch_toolchain_sdk.py", "scripts/gen_backend_rsp.py",
+            "scripts/prepare_ci_kova.py", "scripts/stage_stage1_exe.py", "scripts/ci_macos_admission.py",
+            "tests/stage_stage1_test_harness.py", "tests/stage1_conformance/stage1_test_harness.keel",
+            "tests/stage1_conformance/kir_post_emit_verify_test.keel",
+            "tests/stage1_conformance/diag_type_name_stdin_test.keel",
+            "tests/migrated_l3/cgu_codegen_probe.keel", "tests/rt_c99/http_frame.keel",
+            "tests/**/*.c", "tests/**/*.h", ".github/workflows/ci.yml", ".github/workflows/ci-cache-warm.yml",
+        }, set(push["paths"]))
+        self.assertEqual(workflow["concurrency"], {
+            "group": "ci-cache-warm-${{ github.ref }}",
+            "cancel-in-progress": True,
+        })
+        self.assertEqual(workflow["permissions"], {"actions": "read", "contents": "read"})
+        self.assertEqual(workflow["jobs"], {"warm": {
+            "if": MAIN_REF,
+            "uses": "./.github/workflows/ci.yml",
+            "with": {"warm_only": True},
+        }})
+
+    def test_only_the_mac_warmer_admission_job_reads_actions(self):
+        ci = load_workflow(WORKFLOWS / "ci.yml")
+        self.assertEqual(ci["permissions"], {"contents": "read"})
+        jobs = ci["jobs"]
+        self.assertEqual({name: job["permissions"] for name, job in jobs.items()
+                          if "permissions" in job}, {
+            "macos-warm-admission": {"actions": "read", "contents": "read"},
+        })
+        admission = jobs["macos-warm-admission"]
+        self.assertEqual(admission["runs-on"], "ubuntu-24.04")
+        self.assertEqual(admission["needs"], ["ci-escalation"])
+        self.assertEqual(admission["if"], "inputs.warm_only == true && needs.ci-escalation.outputs.run_macos == 'true'")
+        self.assertEqual(admission["outputs"], {"admitted": "${{ steps.admission.outputs.admitted }}"})
+        checkout, step = admission["steps"]
+        self.assertEqual(checkout["with"]["sparse-checkout"], "/scripts/ci_macos_admission.py")
+        self.assertEqual(step["id"], "admission")
+        self.assertEqual(step["env"], {
+            "GH_TOKEN": "${{ github.token }}",
+            "GITHUB_REPOSITORY": "${{ github.repository }}",
+            "MAX_WAIT_SECONDS": "600",
+            "POLL_INTERVAL_SECONDS": "45",
+        })
+        self.assertEqual(step["run"],
+                         'python3 scripts/ci_macos_admission.py --defer-on-busy --github-output "$GITHUB_OUTPUT"')
+
+    def test_cache_warmer_skips_inline_tests_and_test_artifacts(self):
+        jobs = load_workflow(WORKFLOWS / "ci.yml")["jobs"]
+        for platform in ("linux-x64", "windows-x64"):
+            steps = {step.get("name"): step for step in jobs[f"{platform}-build"]["steps"]}
+            for name in ("Pack the CTest inputs", "Upload the CTest inputs"):
+                self.assertEqual(steps[name]["if"], REGULAR_CI)
+        steps = {step.get("name"): step for step in jobs["macos-arm64-build"]["steps"]}
+        for name in ("Run compiler smoke suites", "Configure isolated test compiler cache",
+                     "Test the public Stage-1 compiler and native libraries",
+                     "Run discovered pure-Kova test suites", "Verify the VS Code LSP stdio client"):
+            with self.subTest(step=name):
+                self.assertIn(REGULAR_CI, steps[name]["if"])
+        self.assertNotIn("if", steps["Test LLVM bridge ABI"])
 
     def test_release_smoke_runs_for_ready_main_pull_requests_and_manual_dispatch(self):
         workflow = load_workflow(WORKFLOWS / "release-smoke.yml")

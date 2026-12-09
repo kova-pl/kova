@@ -7,6 +7,13 @@ name: CI
   merge_group:
     types: [checks_requested]
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      warm_only:
+        description: Build and save main-scoped CI caches without running tests
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -48,6 +55,7 @@ jobs:
           python3 scripts/ci_escalation.py --event-name "$GITHUB_EVENT_NAME" --github-output "$GITHUB_OUTPUT" "$@"
 
   prebuilt-suites:
+    if: inputs.warm_only != true
     strategy:
       fail-fast: false
       matrix:
@@ -590,6 +598,7 @@ jobs:
 
       - &pack-tests
         name: Pack the CTest inputs
+        if: inputs.warm_only != true
         shell: bash
         run: |
           workspace=$GITHUB_WORKSPACE
@@ -611,6 +620,7 @@ jobs:
 
       - &upload-tests
         name: Upload the CTest inputs
+        if: inputs.warm_only != true
         uses: actions/upload-artifact@v4
         with:
           name: ${{ github.job }}-ctest
@@ -630,9 +640,41 @@ jobs:
           cat /sys/fs/cgroup/memory.events 2>/dev/null || true
           sudo dmesg -T | grep -iE 'oom|killed process|out of memory' | tail -n 30 || true
 
-  macos-arm64-build:
+  macos-warm-admission:
     needs: [ci-escalation]
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.ci-escalation.outputs.run_macos == 'true'
+    if: inputs.warm_only == true && needs.ci-escalation.outputs.run_macos == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      admitted: ${{ steps.admission.outputs.admitted }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: /scripts/ci_macos_admission.py
+          sparse-checkout-cone-mode: false
+
+      - name: Wait for active CI runs to drain
+        id: admission
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          MAX_WAIT_SECONDS: '600'
+          POLL_INTERVAL_SECONDS: '45'
+        run: python3 scripts/ci_macos_admission.py --defer-on-busy --github-output "$GITHUB_OUTPUT"
+
+  macos-arm64-build:
+    needs: [ci-escalation, macos-warm-admission]
+    # The admission job is skipped during regular CI.
+    if: >-
+      always() && !cancelled() && needs.ci-escalation.result == 'success' &&
+      (github.event_name != 'pull_request' || !github.event.pull_request.draft) &&
+      needs.ci-escalation.outputs.run_macos == 'true' &&
+      (inputs.warm_only != true || (needs.macos-warm-admission.result == 'success' &&
+      needs.macos-warm-admission.outputs.admitted == 'true'))
     runs-on: macos-15
     timeout-minutes: 120
     outputs:
@@ -787,6 +829,7 @@ jobs:
       - *save-cas
 
       - name: Run compiler smoke suites
+        if: inputs.warm_only != true
         shell: bash
         env:
           KOVA: &macos-smoke-compiler ${{ steps.prebuilt.outputs.kova || format('{0}/{1}/kova', github.workspace, env.BUILD_DIR) }}
@@ -796,7 +839,7 @@ jobs:
 
       - name: Configure isolated test compiler cache
         id: test-cas
-        if: github.event_name != 'push'
+        if: inputs.warm_only != true && github.event_name != 'push'
         run: |
           cache_dir="$RUNNER_TEMP/kova-ci-macos-test-cas"
           rm -rf "$cache_dir"
@@ -805,7 +848,7 @@ jobs:
             "$cache_dir" >> "$GITHUB_ENV"
 
       - name: Test the public Stage-1 compiler and native libraries
-        if: ${{ !cancelled() && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
+        if: ${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
         run: |
           set -euo pipefail
           cgu='^kova_cgu_codegen_tests$'
@@ -820,11 +863,11 @@ jobs:
           exit "$rest_rc"
 
       - name: Run discovered pure-Kova test suites
-        if: ${{ !cancelled() && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
+        if: ${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
         run: python3 scripts/discover_kova_tests.py --compiler "$BUILD_DIR/kova" --force-parallel --parallel 3 --timeout 300
 
       - name: Verify the VS Code LSP stdio client
-        if: ${{ !cancelled() && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
+        if: ${{ !cancelled() && inputs.warm_only != true && github.event_name != 'push' && steps.test-cas.outcome == 'success' }}
         run: node editors/vscode/test_lsp_stdio.mjs "$BUILD_DIR/kova"
 
   windows-x64-build:
@@ -953,7 +996,7 @@ jobs:
 
   linux-x64-tests:
     needs: [ci-escalation, linux-x64-build]
-    if: needs.ci-escalation.outputs.run_linux == 'true'
+    if: inputs.warm_only != true && needs.ci-escalation.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -1026,7 +1069,7 @@ jobs:
 
   linux-x64-extras:
     needs: [ci-escalation, linux-x64-build]
-    if: needs.ci-escalation.outputs.run_linux == 'true'
+    if: inputs.warm_only != true && needs.ci-escalation.outputs.run_linux == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -1089,7 +1132,7 @@ jobs:
 
   linux-x64-cold-seed:
     needs: ci-escalation
-    if: (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.ci-escalation.outputs.cold_seed == 'true'
+    if: inputs.warm_only != true && (github.event_name != 'pull_request' || !github.event.pull_request.draft) && needs.ci-escalation.outputs.cold_seed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -1150,7 +1193,7 @@ jobs:
 
   linux-x64:
     needs: [linux-x64-build, linux-x64-tests, linux-x64-extras, ci-escalation, linux-x64-cold-seed]
-    if: always()
+    if: always() && inputs.warm_only != true
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -1206,7 +1249,7 @@ jobs:
 
   macos-arm64:
     needs: [ci-escalation, macos-arm64-build]
-    if: always()
+    if: always() && inputs.warm_only != true
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -1221,7 +1264,7 @@ jobs:
 
   windows-x64-tests:
     needs: [ci-escalation, windows-x64-build]
-    if: needs.ci-escalation.outputs.run_windows == 'true'
+    if: inputs.warm_only != true && needs.ci-escalation.outputs.run_windows == 'true'
     runs-on: windows-2022
     timeout-minutes: 120
     strategy:
@@ -1255,9 +1298,10 @@ jobs:
           else
             ctest --preset "$preset" -E "$cgu" -I "$((SHARD - 1)),,2"
           fi
+
   windows-x64:
     needs: [ci-escalation, windows-x64-build, windows-x64-tests]
-    if: always()
+    if: always() && inputs.warm_only != true
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:

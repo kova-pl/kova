@@ -121,7 +121,8 @@ class WorkflowContractTests(unittest.TestCase):
                     triggers["workflow_dispatch"] = None
                 else:
                     triggers["push"] = {"branches": ["main"]}
-                self.assertEqual(data["on"], triggers, name)
+                self.assertEqual({event: config for event, config in data["on"].items()
+                                  if event != "workflow_call"}, triggers, name)
                 self.assertEqual(data["concurrency"], {
                     "group": "${{ github.workflow }}-${{ github.ref }}"
                              "${{ github.event_name != 'pull_request' && "
@@ -195,13 +196,14 @@ class WorkflowContractTests(unittest.TestCase):
                 "windows-x64": {"windows-x64-tests"},
             }.items():
                 gate = jobs[platform]
-                self.assertEqual(gate["if"], "always()")
+                self.assertEqual(gate["if"], "always() && inputs.warm_only != true")
                 self.assertEqual(set(gate["needs"]), {f"{platform}-build", "ci-escalation"} | extra)
                 self.assertNotIn("strategy", gate)
                 required.append(gate.get("name", platform))
             cold_seed = jobs["linux-x64-cold-seed"]
             self.assertEqual(cold_seed["needs"], "ci-escalation")
             self.assertEqual(cold_seed["if"],
+                             "inputs.warm_only != true && "
                              "(github.event_name != 'pull_request' || !github.event.pull_request.draft) "
                              "&& needs.ci-escalation.outputs.cold_seed == 'true'")
             prebuilt = jobs["prebuilt-suites"]
