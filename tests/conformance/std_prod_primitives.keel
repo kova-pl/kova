@@ -21,7 +21,8 @@ import std.diag.progress.{
 import std.sync.byte_channel.{
     ByteBoundedChannel, ByteChanErr, HOLD_REASON_BYTE_QUOTA_FULL,
 }
-import std.sync.permit_pool.{PermitErr, PermitPool}
+import std.sync.permit_pool.{HOLD_REASON_PERMIT_EXHAUSTED, PermitErr, PermitPool}
+import std.task.{TaskMgr, TaskScope, monotonic_now_ns}
 
 fn verify_byte_quota_conservation() -> bool {
     let mut channel = ByteBoundedChannel[i64].create(64)
@@ -82,8 +83,80 @@ fn verify_byte_quota_conservation() -> bool {
         drained_state.closed
 }
 
+fn verify_permit_conservation_and_timeout() {
+    let pool = PermitPool.create(17, 2)
+    defer pool.destroy()
+    let (_, first) = pool.try_acquire(2, 1000)
+    let lease = first catch { assert(false); return }
+    let (_, exhausted) = pool.try_acquire(1, 3000)
+    match exhausted {
+        Err(PermitErr.Exhausted(code)) => assert_eq(code, HOLD_REASON_PERMIT_EXHAUSTED),
+        _ => assert(false),
+    }
+    let (_, timed) = pool.acquire_until(1, monotonic_now_ns() + 1000000)
+    match timed {
+        Err(PermitErr.TimedOut) => {},
+        _ => assert(false),
+    }
+    assert_eq(pool.snapshot().available_permits, 0)
+    let (_, returned) = pool.release(lease, 1001001)
+    assert_eq(returned catch { assert(false); return }, 2)
+    let (_, stale) = pool.release(lease, 2000000)
+    match stale {
+        Err(PermitErr.InvalidRelease) => {},
+        _ => assert(false),
+    }
+    let snapshot = pool.snapshot()
+    assert_eq(snapshot.available_permits, 2)
+    assert_eq(snapshot.live_leases, 0)
+    assert_eq(snapshot.rejected, 1)
+    assert_eq(snapshot.timed_out, 1)
+    assert_eq(snapshot.hold_buckets[1], 1)
+}
+
+fn verify_permit_concurrent_release() {
+    let pool = PermitPool.create(18, 4)
+    defer pool.destroy()
+    let manager = TaskMgr.isolated(4, 64)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    let scope = TaskScope.create(manager, deadline)
+    defer scope.destroy()
+    let (_, held) = pool.try_acquire(4, 0)
+    let initial = held catch { assert(false); return }
+    let mut index: i64 = 0
+    while index < 32 {
+        scope.spawn(move || {
+            let (_, acquired) = pool.acquire_until(1, deadline)
+            let lease = acquired catch { assert(false); return }
+            let (_, result) = pool.release(lease, lease.acquired_mono_ns)
+            let _ = result catch { assert(false); return }
+        }) catch { assert(false) }
+        index += 1
+    }
+    // Admission may race the release, including publication before a waiter parks.
+    let (_, returned) = pool.release(initial, 1800000000001)
+    let _ = returned catch { assert(false); return }
+    assert_eq(scope.join(), 0)
+    let snapshot = pool.snapshot()
+    assert_eq(snapshot.available_permits, 4)
+    assert_eq(snapshot.live_leases, 0)
+    assert_eq(snapshot.hold_buckets[0], 32)
+    assert_eq(snapshot.hold_buckets[7], 1)
+}
+
 @test("KOV-1323 byte quota conservation under reserve, drain, cancel, and close")
 fn test_byte_quota_conservation() {
     assert_msg(verify_byte_quota_conservation(), "byte quota conservation failed")
+}
+
+@test("KOV-1323 permit conservation, timeout, and bounded hold buckets")
+fn test_permit_conservation_timeout_and_buckets() {
+    verify_permit_conservation_and_timeout()
+}
+
+@test("KOV-1323 concurrent permit release accounting")
+fn test_permit_concurrent_release() {
+    verify_permit_concurrent_release()
 }
 
