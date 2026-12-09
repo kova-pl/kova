@@ -15,11 +15,12 @@
 
 package tests.conformance.std_prod_primitives
 
+import rt.obs.incident_sink.{init_pre_reserved_incident_sink}
 import rt.obs.ledger.{can_reclaim_canceled_region, init_owner_ledger}
 import std.mem.foreign_lease.{ForeignMemoryLedger, SUB_BUCKET_DATA, SUB_BUCKET_FFI_ARROW}
 
 import std.diag.progress.{
-    BoundedSpanLinks4, ConnCap, ProgressProvider, SharedRetryBudget, TxCap,
+    BoundedSpanLinks4, ConnCap, PROGRESS_INCIDENT_STALLED, ProgressIncident, ProgressProvider, SharedRetryBudget, TxCap,
 }
 import std.sync.byte_channel.{
     ByteBoundedChannel, ByteChanErr, HOLD_REASON_BYTE_QUOTA_FULL,
@@ -282,4 +283,39 @@ fn test_foreign_memory_ledger() {
     assert_eq(settled.sub_bucket_bytes(SUB_BUCKET_FFI_ARROW), 0)
     assert_eq(settled.unattributed_offheap_gap(4096), 2048)
     assert(can_reclaim_canceled_region(settled.runtime_ledger()))
+}
+
+@test("KOV-1323 monotonic progress trips and admits one incident per stall")
+fn test_progress_stall_incident() {
+    let provider = ProgressProvider.create(2)
+    let record_bytes = builtin.lossy_to[u64](sizeof[ProgressIncident]())
+    let sink = init_pre_reserved_incident_sink(0, record_bytes, record_bytes * 2, false, false)
+    let (started, progress, first) = provider.observe_with_sink(8, 3, 100, 120, sink, false)
+    assert(!progress.circuit_tripped && first.record == None)
+    assert_eq(progress.oldest_active_age_ns, 20)
+    let (stalled, waiting, second) = started.observe_with_sink(7, 3, 100, 130, first.sink, false)
+    assert_eq(waiting.stall_streak, 1)
+    let (tripped, blocked, incident) = stalled.observe_with_sink(8, 3, 100, 125, second.sink, false)
+    assert(blocked.tripped_now)
+    let Some(record) = incident.record else { assert(false); return }
+    assert_eq(record.reason, PROGRESS_INCIDENT_STALLED)
+    assert_eq(record.observed_mono_ns, 130)
+    assert_eq(record.last_completed_seq, 8)
+    assert_eq(record.oldest_active_age_ns, 30)
+    assert_eq(record.pending_work, 3)
+    assert_eq(record.stall_streak, 2)
+    assert_eq(incident.sink.hourly_bytes_used, record_bytes)
+
+    let (still_tripped, stable, quiet) = tripped.observe_with_sink(8, 3, 100, 150, incident.sink, false)
+    assert(stable.circuit_tripped && !stable.tripped_now && quiet.record == None)
+    let (idle, empty, idle_report) = still_tripped.observe_with_sink(0, 0, 100, 160, quiet.sink, false)
+    assert(!empty.circuit_tripped)
+    assert_eq(idle.last_completed_seq, 8)
+    assert_eq(empty.oldest_active_age_ns, 0)
+    let (waiting_again, started_again, idle_sink) = idle.observe_with_sink(7, 2, 160, 170, idle_report.sink, false)
+    assert_eq(started_again.stall_streak, 1)
+    let (_, second_trip, dropped) = waiting_again.observe_with_sink(7, 2, 160, 180, idle_sink.sink, true)
+    assert(second_trip.tripped_now && dropped.record == None)
+    assert_eq(dropped.sink.dropped_io_backpressure, 1)
+    assert_eq(dropped.sink.hourly_bytes_used, record_bytes)
 }

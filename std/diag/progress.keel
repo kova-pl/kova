@@ -4,11 +4,31 @@
 
 package std.diag
 
+import rt.obs.incident_sink.{PreReservedIncidentSink, admit_incident_bundle_sink}
+
+pub const PROGRESS_INCIDENT_STALLED: u64 = 1
+
 pub struct ProgressSnapshot {
     pub oldest_active_age_ns: u64,
     pub pending_work: i64,
     pub stall_streak: i64,
     pub circuit_tripped: bool,
+    pub tripped_now: bool,
+}
+
+@repr(.c)
+pub struct ProgressIncident {
+    pub reason: u64,
+    pub observed_mono_ns: u64,
+    pub last_completed_seq: u64,
+    pub oldest_active_age_ns: u64,
+    pub pending_work: i64,
+    pub stall_streak: i64,
+}
+
+pub struct ProgressIncidentReport {
+    pub sink: PreReservedIncidentSink,
+    pub record: Option[ProgressIncident],
 }
 
 pub struct ProgressProvider {
@@ -17,6 +37,7 @@ pub struct ProgressProvider {
     pub stall_streak: i64,
     pub pending_work: i64,
     pub oldest_active_age_ns: u64,
+    last_observed_mono_ns: u64,
 }
 
 impl ProgressProvider {
@@ -29,27 +50,67 @@ impl ProgressProvider {
             stall_streak: 0,
             pending_work: 0,
             oldest_active_age_ns: 0,
+            last_observed_mono_ns: 0,
         }
     }
 
     @no_alloc
     @no_suspend
     pub fn observe(mut self, completed_seq: u64, pending_work: i64, oldest_age_ns: u64) -> (ProgressProvider, ProgressSnapshot) {
-        if completed_seq > self.last_completed_seq || pending_work == 0 {
-            self.last_completed_seq = completed_seq
+        let was_tripped = self.stall_streak >= self.max_stall_streak
+        let advanced = completed_seq > self.last_completed_seq
+        if advanced { self.last_completed_seq = completed_seq }
+        if advanced || pending_work <= 0 {
             self.stall_streak = 0
-        } else {
+        } else if self.stall_streak < self.max_stall_streak {
             self.stall_streak += 1
         }
-        self.pending_work = pending_work
-        self.oldest_active_age_ns = oldest_age_ns
+        self.pending_work = if pending_work > 0 { pending_work } else { 0 }
+        self.oldest_active_age_ns = if pending_work > 0 { oldest_age_ns } else { 0 }
         let tripped = self.stall_streak >= self.max_stall_streak
         return (self, ProgressSnapshot {
-            oldest_active_age_ns: oldest_age_ns,
-            pending_work: pending_work,
+            oldest_active_age_ns: self.oldest_active_age_ns,
+            pending_work: self.pending_work,
             stall_streak: self.stall_streak,
             circuit_tripped: tripped,
+            tripped_now: tripped && !was_tripped,
         })
+    }
+
+    // Admits one structured record per stall episode. Return the updated sink
+    // and the admitted record to its owner for export.
+    @no_alloc
+    @no_suspend
+    pub fn observe_with_sink(
+        self,
+        completed_seq: u64,
+        pending_work: i64,
+        oldest_active_since_ns: u64,
+        observed_mono_ns: u64,
+        sink: PreReservedIncidentSink,
+        io_backpressured: bool,
+    ) -> (ProgressProvider, ProgressSnapshot, ProgressIncidentReport) {
+        let now = if observed_mono_ns > self.last_observed_mono_ns { observed_mono_ns }
+            else { self.last_observed_mono_ns }
+        let age = if now >= oldest_active_since_ns { now - oldest_active_since_ns } else { 0 }
+        let mut provider = self
+        provider.last_observed_mono_ns = now
+        let (next, snapshot) = provider.observe(completed_seq, pending_work, age)
+        if !snapshot.tripped_now {
+            return (next, snapshot, ProgressIncidentReport { sink: sink, record: None })
+        }
+        let admit = admit_incident_bundle_sink(sink, builtin.lossy_to[u64](sizeof[ProgressIncident]()), io_backpressured)
+        let record: Option[ProgressIncident] = if admit.admitted {
+            Some(ProgressIncident {
+                reason: PROGRESS_INCIDENT_STALLED,
+                observed_mono_ns: now,
+                last_completed_seq: next.last_completed_seq,
+                oldest_active_age_ns: snapshot.oldest_active_age_ns,
+                pending_work: snapshot.pending_work,
+                stall_streak: snapshot.stall_streak,
+            })
+        } else { None }
+        return (next, snapshot, ProgressIncidentReport { sink: admit.sink, record: record })
     }
 }
 
