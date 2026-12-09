@@ -186,6 +186,20 @@ fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
         self.kova("fetch")
         self.expect_prelink("strong symbol", "siv_archive_collision")
 
+    def test_duplicate_keel_prefixed_symbol_in_compiled_objects(self):
+        self.project()
+        for alias in ("v1", "v2"):
+            write(self.root / alias / "native/fixture.c", "int keel_custom_collision(void) { return 1; }")
+        self.kova("fetch")
+        self.expect_prelink("strong symbol", "keel_custom_collision")
+
+    def test_duplicate_kova_rt_prefixed_symbol_in_archives(self):
+        self.project()
+        for alias in ("v1", "v2"):
+            self.archive(alias, "int kova_rt_custom_collision(void) { return 1; }")
+        self.kova("fetch")
+        self.expect_prelink("strong symbol", "kova_rt_custom_collision")
+
     def test_weak_local_and_undefined_archive_symbols_are_ignored(self):
         self.project()
         self.main(native=True)
