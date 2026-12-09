@@ -13,8 +13,8 @@ ROOT = HERE.parents[1]
 FIXTURES = ROOT / "tests" / "conformance"
 
 
-def run(*args, expected=0, env=None, timeout=240):
-    result = subprocess.run(args, env=env, text=True, capture_output=True, timeout=timeout)
+def run(*args, expected=0, env=None, cwd=None, timeout=240):
+    result = subprocess.run(args, env=env, cwd=cwd, text=True, capture_output=True, timeout=timeout)
     if result.returncode != expected:
         tail = "\n".join((result.stdout + result.stderr).splitlines()[-80:])
         raise AssertionError(f"{args} exited with {result.returncode}\n{tail}")
@@ -32,6 +32,30 @@ def harness(compiler, work):
     run(compiler, "build", sources / "compiler" / "harness.keel", "--self-link", "--opt=0", "-o", exe,
         env=env, timeout=600)
     run(exe, HERE)
+
+
+def cached_callee(compiler, work, env):
+    project = work / "incremental"
+    (project / "src" / "leaf").mkdir(parents=True)
+    (project / "keel.mod").write_text('.{ name: "borrow_cache", }\n', encoding="utf-8")
+    (project / "src" / "main.keel").write_text(
+        "package borrow_cache\nimport leaf\nfn main() -> i64 {\n"
+        "    let data: [2]i64 = [41, 42]\n    let view = data[0..2]\n"
+        "    step()\n    return view[0]\n}\n", encoding="utf-8")
+    leaf = project / "src" / "leaf" / "leaf.keel"
+    prefix = 'package leaf\nextern "C" fn keel_coro_yield()\npub fn step() '
+    leaf.write_text(prefix + "{}\n", encoding="utf-8")
+    env = dict(env, KEEL_CACHE_ACCEL="1", KEEL_FRONTEND_CACHE="1", KEEL_NOOP_FASTPATH="0",
+               KEEL_NO_CACHE="0", KEEL_VERIFY_MIDEND="0", KEEL_DEBUG_FRONTEND="1")
+    exe = work / ("cached.exe" if os.name == "nt" else "cached")
+    args = (compiler, "build", project, "-O0", "-o", exe)
+    run(*args, cwd=project, env=env)
+    leaf.write_text(prefix + "{ unsafe { keel_coro_yield() } }\n", encoding="utf-8")
+    result = run(*args, cwd=project, env=env, expected=1)
+    assert "package patch candidate: leaf" in result.stderr, result.stderr
+    assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
+    result = run(*args, cwd=project, env=env, expected=1)
+    assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
 
 
 def public(compiler, work, opt):
@@ -55,6 +79,8 @@ def public(compiler, work, opt):
         source = FIXTURES / fixture
         result = run(compiler, "build", source, *flags, "-o", exe, expected=1, env=env)
         assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
+    if opt == "0":
+        cached_callee(compiler, work, env)
 
 
 if __name__ == "__main__":
