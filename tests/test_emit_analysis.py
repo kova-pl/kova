@@ -474,12 +474,13 @@ pub struct entrypoint {}
 
 pub struct Input { pub value: i64 }
 
+@effects_of(transform)
 pub fn apply[T](input: Input, transform: fn(i64) -> T) -> T {
     return transform(input.value)
 }
 """
     (temp / "operations.keel").write_text(operations_source, newline="\n")
-    check_declaration_annotation_layout(operations_source, "annotation")
+    check_declaration_annotation_layout(operations_source, "annotation", "effects_of")
     source = temp / "call_graph.keel"
     source.write_text("""package demo.calls
 import operations
