@@ -225,6 +225,39 @@ class AtomicCacheTest(unittest.TestCase):
         for index, files in enumerate(generations):
             self.assertEqual([path.exists() for path in files], [index >= 2] * 3, files)
 
+    def test_incomplete_generation_does_not_displace_complete_seeds(self):
+        complete = []
+        for index in range(4):
+            name = f"complete-{index}"
+            complete.extend(self.cache / path for path in self.run_harness("generation", name).splitlines())
+        incomplete = []
+        for suffix in ("manifest", ".digests", ".o", ".dwo"):
+            marker, manifest, obj = (
+                self.cache / path for path in self.run_harness("generation", suffix, "dwarf").splitlines())
+            damaged = (manifest if suffix == "manifest" else obj if suffix == ".o"
+                       else Path(str(obj) + suffix))
+            damaged.chmod(0o600)
+            damaged.write_bytes(b"corrupted")
+            incomplete.extend((marker, manifest, obj, Path(str(obj) + ".dwo")))
+        self.gc(0, 0)
+        self.assertTrue(all(path.is_file() for path in complete))
+        self.assertFalse(any(path.exists() for path in incomplete))
+
+    def test_registration_replaces_an_incomplete_seed(self):
+        marker, _, obj = (
+            self.cache / path for path in self.run_harness("generation", "old", "dwarf").splitlines())
+        new_marker, _, _ = (
+            self.cache / path for path in self.run_harness("generation", "new").splitlines())
+        original = rows(marker)
+        self.run_harness("register-generation", "old", "new")
+        self.assertEqual(rows(marker), original)
+        dwarf = Path(str(obj) + ".dwo")
+        if os.name == "nt":
+            dwarf.chmod(0o600)
+        dwarf.unlink()
+        self.run_harness("register-generation", "old", "new")
+        self.assertEqual(rows(marker), rows(new_marker))
+
     def test_frontend_manifest_keeps_its_snapshot_and_metadata(self):
         action, metadata = self.seed("metadata", b"frontend interface")
         if os.name == "nt":

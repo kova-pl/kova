@@ -191,8 +191,11 @@ pub fn hac_kir_key(fingerprint: String, count: i64, retain: bool, kir: String) -
     return blake3_hex(f"keel-kir-module-v1\n{fingerprint}\n{count}\n{hac_bit(retain)}\n" + blake3_hex(kir))
 }
 pub fn hac_read_index(path: String) -> Vec[String] {
+    let text = hfc_read_text(path, HAC_INDEX_LIMIT) catch { return Vec[String].new() }
+    return hac_parse_index(path, text)
+}
+fn hac_parse_index(path: String, text: String) -> Vec[String] {
     let digests = Vec[String].new()
-    let text = hfc_read_text(path, HAC_INDEX_LIMIT) catch { return digests }
     if text.len < 130 || text.len % 65 != 0 || build_text_at(text, 64) != 10 { return digests }
     let rows = str_slice(text, 65, text.len)
     if str_slice(text, 0, 64) != blake3_hex(path_basename(path) + rows) { return digests }
@@ -207,6 +210,33 @@ pub fn hac_read_index(path: String) -> Vec[String] {
         i += 65
     }
     return digests
+}
+
+fn hac_generation_payload_matches(fs: BuildCacheFs, path: String, digest: String, allow_empty: bool) -> bool {
+    let bytes = fs.read_bytes(path, HAC_FILE_LIMIT) catch { return false }
+    defer bytes.destroy()
+    return (allow_empty || !bytes.is_empty()) && blake3_hex_bytes_buf(bytes) == digest
+}
+
+fn hac_generation_complete(fs: BuildCacheFs, key: String) -> bool {
+    if !build_digest_valid(key) { return false }
+    let layout = HacCacheLayout { root: "" }
+    let manifest = hac_kir_manifest_path(layout, key)
+    let keys = hac_parse_index(manifest, fs.read_to_string(manifest, HAC_INDEX_LIMIT) catch { return false })
+    defer keys.destroy()
+    if keys.len() < 2 { return false }
+    for cgu in keys {
+        let object = hac_cgu_object_path(layout, cgu)
+        let index = object + ".digests"
+        let digests = hac_parse_index(index, fs.read_to_string(index, HAC_INDEX_LIMIT) catch { return false })
+        defer digests.destroy()
+        if digests.len() < 1 || digests.len() > 2 ||
+            !hac_generation_payload_matches(fs, object, digests.index_get(0), false) { return false }
+        if digests.len() == 2 && !hac_generation_payload_matches(fs, object + ".dwo", digests.index_get(1), true) {
+            return false
+        }
+    }
+    return true
 }
 pub fn hac_write_index(path: String, digests: Vec[String]) -> Result[void, String] {
     return hpb_write(path, try hac_render_index(path, digests))
