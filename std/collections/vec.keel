@@ -2,7 +2,16 @@
 
 package std.collections
 
+import std.contracts.collections.{spec_slice_range_valid}
+
 extern "C" fn keel_typed_buf_clone_owned(buffer: TypedBuffer) -> TypedBuffer
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_iter_begin(buffer: TypedBuffer) -> void
+@no_alloc
+@no_suspend
+extern "C" fn keel_typed_buf_iter_end(buffer: TypedBuffer) -> void
 
 // Elements live in one aligned contiguous allocation. Growth preserves all
 // initialized elements. With mem scoped to an arena, both the header and its
@@ -395,6 +404,45 @@ impl[T] Vec[T] {
         }
         self.destroy()
         return compact
+    }
+
+    /// Visit the live elements of a half-open range. The runtime iteration
+    /// pin rejects structural changes through any Vec alias during the visit.
+    pub fn for_each_range(self, start: i64, end: i64, visit: fn(T) -> void) -> Result[void, CollectionErrorKind] {
+        if !spec_slice_range_valid(self.len(), start, end) {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        unsafe { keel_typed_buf_iter_begin(self.handle) }
+        defer unsafe { keel_typed_buf_iter_end(self.handle) }
+        for index in start..end { visit(self.read(index)) }
+        return Ok(void)
+    }
+
+    /// Transform a half-open range in place under a mut receiver and the same
+    /// structural pin. As with other Vec writes, callers coordinate aliases.
+    pub fn for_each_range_mut(mut self, start: i64, end: i64, transform: fn(T) -> T) -> Result[void, CollectionErrorKind] {
+        if !spec_slice_range_valid(self.len(), start, end) {
+            return Err(CollectionErrorKind.IndexOutOfRange)
+        }
+        unsafe { keel_typed_buf_iter_begin(self.handle) }
+        defer unsafe { keel_typed_buf_iter_end(self.handle) }
+        for index in start..end { self.write(index, transform(self.read(index))) }
+        return Ok(void)
+    }
+
+    /// Consume the vector and hand off elements from last to first.
+    pub fn into_each(move self, visit: fn(T) -> void) {
+        while let Some(value) = self.pop() { visit(value) }
+        self.destroy()
+    }
+
+    @no_suspend
+    pub fn swap(self, first: i64, second: i64) -> bool {
+        if !self.contains_index(first) || !self.contains_index(second) { return false }
+        let saved = self.read(first)
+        self.write(first, self.read(second))
+        self.write(second, saved)
+        return true
     }
 
     pub fn filter(self, pred: fn(T) -> bool) -> Vec[T] {
