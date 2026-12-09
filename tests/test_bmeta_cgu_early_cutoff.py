@@ -223,6 +223,32 @@ fn main() -> i64 { return inline_client_value() + generic_client_value() + plain
         self.assertEqual(self.counts(self.build()), (1, 4))
         self.assert_uncached_behavior(self.checkout, 16)
 
+    def test_closure_location_tracks_its_own_source(self):
+        provider = """\
+package provider
+pub fn value() -> i64 {
+    let closure = |x: i64| -> i64 { return x + 1 }
+    return closure(9)
+}
+"""
+        self.write("src/provider.keel", provider)
+        sibling = "package sibling\npub fn other() -> i64 { return 1 }\n"
+        self.write("src/sibling.keel", sibling)
+        self.write("src/main.keel", "import provider.{value}\nimport sibling\n"
+                   "fn main() -> i64 { return value() }\n")
+        options = {"KEEL_KIR_LOCS": "3"}
+        self.assertEqual(self.counts(self.build(**options)), (0, 3))
+        self.write("src/sibling.keel", "\n" + sibling)
+        self.assertEqual(self.counts(self.build(**options)), (2, 1))
+
+        self.write("src/provider.keel", provider.replace("    let closure", "\n    let closure"))
+        self.assertEqual(self.counts(self.build(**options)), (2, 1))
+        self.run_program(10)
+        kir = self.work / "located.kir"
+        self.run_command(COMPILER, "build", ".", "--opt=0", "-o", self.output, f"--emit-kir={kir}",
+                         env={**self.env, **options})
+        self.assertRegex(kir.read_text(encoding="utf-8"), r"; @loc \d+ 4 \d+\nFN \$closure\.\d+ ")
+
     def test_producer_content_and_runtime_header_abi_are_independent(self):
         self.graph()
         abi = {"RUNTIME_HEADER_ABI_SHA256": "a" * 64}
