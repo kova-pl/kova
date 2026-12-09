@@ -1,0 +1,215 @@
+"""Native CGU cache regressions. Run with KOVA_BIN pointing at Stage-1."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+EXE = ".exe" if os.name == "nt" else ""
+COMPILER = Path(os.environ.get("KOVA_BIN", ROOT / "build" / f"kova{EXE}")).resolve()
+TRACE_PREFIX = "[cache-trace] "
+
+
+class BmetaCguEarlyCutoffTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.work = Path(temporary.name).resolve()
+        self.checkout = self.work / "checkout"
+        self.checkout.mkdir()
+        self.cache = self.work / "cache"
+        self.output = self.work / f"program{EXE}"
+        self.env = {
+            **os.environ,
+            "KEEL_SOURCE_ROOT": str(ROOT),
+            "KEEL_STD_DIR": str(ROOT / "std"),
+            "KOVA_STD_DIR": str(ROOT / "std"),
+            "KOVA_CACHE_DIR": str(self.cache),
+            "KOVA_CACHE_TRACE": "1",
+            "KEEL_NOOP_FASTPATH": "0",
+            "KEEL_NO_CACHE": "0",
+            "KEEL_FRONTEND_CACHE": "1",
+            "KEEL_CGU_CACHE": "1",
+            "KEEL_CGU_COUNT": "auto",
+            "KEEL_CGU_MODE": "auto",
+            "KEEL_CGU_JOBS": "1",
+        }
+        for name in ("KEEL_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR", "KEEL_INSTALLED_ROOT",
+                     "KEEL_KIR_LOCS", "KOVA_KIR_LOCS", "RUNTIME_HEADER_ABI_SHA256"):
+            self.env.pop(name, None)
+        self.assertTrue(COMPILER.is_file(), f"Set KOVA_BIN to Stage-1: {COMPILER}")
+        self.write("keel.mod", '{ name: "cutoff", paths: ["src"] }\n')
+
+    def write(self, relative, contents, checkout=None):
+        path = (checkout or self.checkout) / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(contents, encoding="utf-8")
+        return path
+
+    def run_command(self, *command, cwd=None, env=None, status=0):
+        result = subprocess.run(command, cwd=cwd or self.checkout, env=env or self.env,
+                                capture_output=True, text=True, timeout=120)
+        self.assertEqual(result.returncode, status, result.stdout + result.stderr)
+        return result
+
+    def build(self, checkout=None, compiler=COMPILER, opt="--opt=0", **overrides):
+        self.output.unlink(missing_ok=True)
+        return self.run_command(compiler, "build", ".", opt, "-o", self.output,
+                                cwd=checkout, env={**self.env, **overrides})
+
+    def counts(self, result):
+        traces = [json.loads(line.removeprefix(TRACE_PREFIX))
+                  for line in result.stderr.splitlines() if line.startswith(TRACE_PREFIX)]
+        cgus = [trace for trace in traces if trace["layer"] == "cgu"]
+        self.assertEqual(len(cgus), 1, result.stderr)
+        trace, = cgus
+        self.assertEqual(Path(trace["cache_root"]), self.cache)
+        return trace["hits"], trace["misses"]
+
+    def run_program(self, status):
+        return self.run_command(self.output, status=status).stdout
+
+    def assert_uncached_behavior(self, checkout, status, **options):
+        expected = self.run_program(status)
+        self.build(checkout, KEEL_FRONTEND_CACHE="0", KEEL_CGU_CACHE="0", **options)
+        self.assertEqual(self.run_program(status), expected)
+
+    def graph(self):
+        upstream = self.write("src/provider.keel", """\
+package provider
+fn private_value() -> i64 { return 10 }
+pub fn value() -> i64 { return private_value() }
+""")
+        self.write("src/client.keel", """\
+package client
+import provider.{value}
+pub fn result() -> i64 { return value() }
+""")
+        imports = ["import client.{result}"]
+        for i in range(24):
+            module = f"sibling_{i:02}"
+            self.write(f"src/{module}.keel",
+                       f"package {module}\npub fn sibling_value_{i}() -> i64 {{ return {i} }}\n")
+            imports.append(f"import {module}")
+        main = "\n".join(imports) + "\n\nfn main() -> i64 { return result() }\n"
+        self.write("src/main.keel", main)
+        return upstream, main
+
+    def test_cross_worktree_private_edit_and_sibling_addition(self):
+        upstream, main = self.graph()
+        self.run_command("git", "init", "-q")
+        self.run_command("git", "add", ".")
+        self.run_command("git", "-c", "user.name=Cache Test", "-c", "user.email=cache@example.test",
+                         "-c", "commit.gpgsign=false", "commit", "-qm", "Create cache fixture")
+        other = self.work / "other-checkout"
+        self.run_command("git", "worktree", "add", "-q", "--detach", other, "HEAD")
+
+        self.assertEqual(self.counts(self.build()), (0, 27))
+        self.assertEqual(self.counts(self.build(other, KEEL_CGU_MODE="per-module")), (27, 0))
+        self.run_program(10)
+
+        source = other / upstream.relative_to(self.checkout)
+        source.write_text(source.read_text().replace("return 10", "return 18"))
+        hits, misses = self.counts(self.build(other))
+        self.assertEqual((hits, misses), (26, 1))
+        self.assertGreaterEqual(hits / (hits + misses), 0.95)
+        self.assert_uncached_behavior(other, 18)
+
+        self.write("src/aaa_added.keel", "package aaa_added\npub fn new_value() -> i64 { return 99 }\n", other)
+        self.write("src/main.keel", "import aaa_added\n" + main, other)
+        self.assertEqual(self.counts(self.build(other)), (27, 1))
+        self.run_program(18)
+
+    def test_consistent_hash_preserves_other_buckets(self):
+        _, main = self.graph()
+        options = {"KEEL_CGU_MODE": "consistent-hash", "KEEL_CGU_COUNT": "8"}
+        self.assertEqual(self.counts(self.build(**options)), (0, 8))
+        self.write("src/aaa_added.keel", "package aaa_added\npub fn new_value() -> i64 { return 99 }\n")
+        self.write("src/main.keel", "import aaa_added\n" + main)
+        self.assertEqual(self.counts(self.build(**options)), (7, 1))
+        self.assert_uncached_behavior(self.checkout, 10, **options)
+
+    def test_only_referenced_shared_bodies_invalidate_callers(self):
+        provider = """\
+package provider
+@inline(.always)
+pub fn used() -> i64 { return 10 }
+@inline(.always)
+pub fn unused() -> i64 { return 20 }
+pub fn generic[T](value: T) -> T {
+    let _version = 30
+    return value
+}
+pub fn plain() -> i64 { return 1 }
+"""
+        self.write("src/provider.keel", provider)
+        for module, expression in (("inline_client", "used()"), ("generic_client", "generic(2)"),
+                                   ("plain_client", "plain()")):
+            symbol = expression.split("(")[0]
+            self.write(f"src/{module}.keel", f"package {module}\nimport provider.{{{symbol}}}\n"
+                       f"pub fn {module}_value() -> i64 {{ return {expression} }}\n")
+        self.write("src/main.keel", """\
+import inline_client.{inline_client_value}
+import generic_client.{generic_client_value}
+import plain_client.{plain_client_value}
+fn main() -> i64 { return inline_client_value() + generic_client_value() + plain_client_value() }
+""")
+        self.assertEqual(self.counts(self.build()), (0, 5))
+        for old, new, counts, status in (
+            ("return 20", "return 21", (4, 1), 13),
+            ("return 10", "return 11", (3, 2), 14),
+            ("_version = 30", "_version = 31", (3, 2), 14),
+            ("return 1 }", "return 3 }", (4, 1), 16),
+        ):
+            with self.subTest(edit=new):
+                provider = provider.replace(old, new)
+                self.write("src/provider.keel", provider)
+                self.assertEqual(self.counts(self.build()), counts)
+                self.run_program(status)
+        self.write("src/provider.keel", provider + "pub fn new_export() -> i64 { return 0 }\n")
+        self.assertEqual(self.counts(self.build()), (1, 4))
+        self.assert_uncached_behavior(self.checkout, 16)
+
+    def test_producer_content_and_runtime_header_abi_are_independent(self):
+        self.graph()
+        abi = {"RUNTIME_HEADER_ABI_SHA256": "a" * 64}
+        different_abi = {"RUNTIME_HEADER_ABI_SHA256": "b" * 64}
+        self.assertEqual(self.counts(self.build(**abi)), (0, 27))
+        self.assertEqual(self.counts(self.build(**different_abi)), (0, 27))
+        self.assertEqual(self.counts(self.build(**abi)), (27, 0))
+
+        producer = self.work / COMPILER.name
+        shutil.copy2(COMPILER, producer)
+        for pattern in ("libkeel_llvm_bridge.*", "keel_llvm_bridge.dll"):
+            for library in COMPILER.parent.glob(pattern):
+                shutil.copy2(library, self.work / library.name)
+        self.assertEqual(self.counts(self.build(compiler=producer, **abi)), (27, 0))
+        if sys.platform == "darwin":
+            self.run_command("codesign", "--force", "--sign", "-", "--identifier",
+                             "keel.cache.producer.test", producer)
+        else:
+            with producer.open("ab") as executable:
+                executable.write(b"CGU producer identity test\n")
+        self.assertNotEqual(producer.read_bytes(), COMPILER.read_bytes())
+        self.assertEqual(self.counts(self.build(compiler=producer, **abi)), (0, 27))
+        self.assertEqual(self.counts(self.build(compiler=producer, **abi)), (27, 0))
+        self.run_program(10)
+
+    @unittest.skipIf(os.name == "nt", "release CGUs are disabled for COFF")
+    def test_release_keeps_merged_cgus(self):
+        self.graph()
+        for opt in ("--opt=2", "--opt=3"):
+            with self.subTest(opt=opt):
+                self.assertEqual(self.counts(self.build(opt=opt)), (0, 4))
+                self.assertEqual(self.counts(self.build(opt=opt)), (4, 0))
+                self.run_program(10)
+
+
+if __name__ == "__main__":
+    unittest.main()
