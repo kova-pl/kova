@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 static int renamed_header;
@@ -29,9 +30,16 @@ static int cache_fsync(int fd) {
     return fsync(fd);
 }
 
+static int cache_fstatvfs(int fd, struct statvfs *info) {
+    int result = fstatvfs(fd, info);
+    if (result == 0 && getenv("KOVA_TEST_NO_SPACE_RECLAIMED")) info->f_bavail = 0;
+    return result;
+}
+
 #define INTERPOSE(replacement, original) \
     __attribute__((used, section("__DATA,__interpose"))) \
     static const void *const interpose_##original[2] = {replacement, original}
 
 INTERPOSE(cache_renameat, renameat);
 INTERPOSE(cache_fsync, fsync);
+INTERPOSE(cache_fstatvfs, fstatvfs);

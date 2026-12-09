@@ -215,6 +215,27 @@ class AtomicCacheTest(unittest.TestCase):
             time.sleep(0.01)
         self.assertFalse(action.exists() or blob.exists())
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS dyld interposition")
+    def test_free_space_floor_rechecks_after_shared_payload_unlinks(self):
+        shim = self.work / "cache_fs.dylib"
+        self.invoke(["cc", "-dynamiclib", ROOT / "tests/cache_publish_fault.c", "-o", shim])
+        entries = []
+        for index in range(3):
+            action, blob = self.seed(str(index), os.urandom(256 * 1024))
+            materialized = self.work / f"program-{index}"
+            self.run_harness("clone", blob.relative_to(self.cache).as_posix(), materialized)
+            entries.append((action, blob, materialized))
+        # Model a filesystem whose free blocks stay below the floor as blobs
+        # are unlinked. Even the first deletion exceeds the logical deficit.
+        completed = self.invoke([self.compiler, "cache", "gc", "--max-bytes", "2MiB",
+                                 "--target-bytes", "2MiB", "--min-free-bytes", "1"],
+                                env={**self.env, "DYLD_INSERT_LIBRARIES": str(shim),
+                                     "KOVA_TEST_NO_SPACE_RECLAIMED": "1"})
+        self.assertIn("gc complete", completed)
+        for action, blob, materialized in entries:
+            self.assertFalse(action.exists() or blob.exists())
+            self.assertEqual(materialized.stat().st_size, 256 * 1024)
+
     def test_four_newest_abi_generation_roots_keep_transitive_objects(self):
         generations = []
         for index in range(6):

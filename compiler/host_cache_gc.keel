@@ -204,6 +204,26 @@ fn host_cache_gc_pin_generations(fs: BuildCacheFs, entries: Vec[HostCacheEntry],
     return removed
 }
 
+fn host_cache_gc_remove_blob(fs: BuildCacheFs, entry: HostCacheEntry, files: HashMap[String, HostCacheEntry]) -> i64 {
+    if fs.remove(entry.path).is_err() { return 0 }
+    if host_cache_shard(entry.path, "cas") {
+        let header = build_cache_path(BUILD_CACHE_BLOB_HEADERS, path_basename(entry.path))
+        if let Some(info) = files.get(header) {
+            if fs.remove(header).is_ok() {
+                let _ = files.remove(header)
+                return entry.size + info.size
+            }
+        }
+    }
+    return entry.size
+}
+
+fn host_cache_gc_needs_free_space(fs: BuildCacheFs, floor: i64) -> bool {
+    if floor == 0 { return false }
+    let free = unsafe { keel_fs_os_cache_available(fs.handle) }
+    return free >= 0 && free < floor
+}
+
 fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEntry],
     options: HostCacheGcOptions, json: bool, opportunistic: bool) {
     let files = HashMap[String, HostCacheEntry].new()
@@ -230,12 +250,9 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEnt
         total += entry.size
         let _ = files.insert(entry.path, entry)
     }
-    let free = unsafe { keel_fs_os_cache_available(fs.handle) }
-    let deficit = if free >= 0 && free < options.free { options.free - free } else { 0 }
-    let pressure = total > options.high || deficit > 0
+    let mut needs_free_space = host_cache_gc_needs_free_space(fs, options.free)
+    let pressure = total > options.high || needs_free_space
     if opportunistic && !pressure { return }
-    let fit = if total > deficit { total - deficit } else { 0 }
-    let target = if fit < options.low { fit } else { options.low }
     entries.sort_by(|a: HostCacheEntry, b: HostCacheEntry| {
         return a.stamp < b.stamp || (a.stamp == b.stamp && driver_string_less(a.path, b.path))
     })
@@ -250,52 +267,44 @@ fn host_cache_gc_sweep(fs: BuildCacheFs, root: String, entries: Vec[HostCacheEnt
             forced: !valid || (cutoff != 0 && host_cache_gc_seconds(entry.stamp) < cutoff) })
         for path in refs { let _ = counts.insert(path, (counts.get(path) ?? 0) + 1) }
     }
-    let mut projected = total
     for entry in entries {
-        let blob = if host_cache_shard(entry.path, BUILD_CACHE_BLOB_HEADERS) {
-            build_cas_path(path_basename(entry.path))
-        } else if host_cache_gc_blob(entry.path) { entry.path } else { continue }
-        if (counts.get(blob) ?? 0) == 0 { projected -= entry.size }
+        if host_cache_gc_blob(entry.path) && (counts.get(entry.path) ?? 0) == 0 {
+            total -= host_cache_gc_remove_blob(fs, entry, files)
+        }
+        if host_cache_shard(entry.path, BUILD_CACHE_BLOB_HEADERS) && files.get(entry.path).is_some() &&
+            files.get(build_cas_path(path_basename(entry.path))).is_none() && fs.remove(entry.path).is_ok() {
+            total -= entry.size
+        }
     }
+    if needs_free_space { needs_free_space = host_cache_gc_needs_free_space(fs, options.free) }
     for slot in 0..actions.len() {
         if (counts.get(actions.index_get(slot).file.path) ?? 0) == 0 { host_cache_gc_enqueue(queue, actions, slot) }
     }
     while let Some(slot) = queue.pop() {
         let action = actions.index_get(slot)
-        if !action.forced && (!pressure || projected <= target) { break }
+        if !action.forced && !needs_free_space && (!pressure || total <= options.low) { break }
         if fs.remove(action.file.path).is_err() { continue }
         total -= action.file.size
-        projected -= action.file.size
+        // The last referencing manifest is now gone. Reclaim this action's
+        // unreferenced payloads before measuring available filesystem blocks.
         for path in action.refs {
             let remaining = (counts.get(path) ?? 1) - 1
             let _ = counts.insert(path, remaining)
             if remaining != 0 { continue }
             if let Some(next) = slots.get(path) { host_cache_gc_enqueue(queue, actions, next) }
             else if let Some(blob) = files.get(path) {
-                projected -= blob.size
-                if host_cache_shard(path, "cas") {
-                    let header = build_cache_path(BUILD_CACHE_BLOB_HEADERS, path_basename(path))
-                    if let Some(info) = files.get(header) { projected -= info.size }
-                }
+                total -= host_cache_gc_remove_blob(fs, blob, files)
             }
         }
+        if needs_free_space { needs_free_space = host_cache_gc_needs_free_space(fs, options.free) }
     }
-    // Unlink blobs only after every removed manifest has left the namespace.
+    if opportunistic { return }
     let mut cas = 0
     let mut ac = 0
     for entry in entries {
-        if host_cache_gc_blob(entry.path) && (counts.get(entry.path) ?? 0) == 0 &&
-            fs.remove(entry.path).is_ok() { total -= entry.size; continue }
-        if host_cache_shard(entry.path, "cas") { cas += 1 }
+        if host_cache_shard(entry.path, "cas") && fs.is_file(entry.path) { cas += 1 }
         if host_cache_shard(entry.path, "ac") && fs.is_file(entry.path) { ac += 1 }
     }
-    for entry in entries {
-        if host_cache_shard(entry.path, BUILD_CACHE_BLOB_HEADERS) &&
-            !fs.is_file(build_cas_path(path_basename(entry.path))) && fs.remove(entry.path).is_ok() {
-            total -= entry.size
-        }
-    }
-    if opportunistic { return }
     if json { host_cache_gc_audit(fs.handle, root, entries, counts, options.high, cas, ac) }
     else { println("gc complete: " + i64_text(total) + " B, " + i64_text(cas) + " CAS blobs, " + i64_text(ac) + " AC records") }
 }
