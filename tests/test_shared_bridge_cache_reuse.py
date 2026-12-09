@@ -83,26 +83,32 @@ class CacheTest(unittest.TestCase):
             self.skipTest("pass --integration with a static LLVM and LLD SDK")
         if sys.platform != "darwin" and not sys.platform.startswith("linux"):
             self.skipTest("automatic toolchain cache is a macOS/Linux feature")
-        source = self.root / "source"
+        source_a = self.root / "source-a"
+        source_b = self.root / "checkout" / "source-b"
         tracked = subprocess.check_output(["git", "-C", ROOT, "ls-files", "-z"]).split(b"\0")
-        for name in filter(None, tracked):
-            relative = Path(os.fsdecode(name))
-            destination = source / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(ROOT / relative, destination, follow_symlinks=False)
+        for source in (source_a, source_b):
+            for name in filter(None, tracked):
+                relative = Path(os.fsdecode(name))
+                destination = source / relative
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / relative, destination, follow_symlinks=False)
 
         cache = self.root / "cache"
         for variable in ("KOVA_CACHE_DIR", "KEEL_GLOBAL_CACHE_DIR", "KEEL_CACHE_DIR"):
             self.env[variable] = str(cache)
         build_a, build_b, changed = (self.root / name for name in ("build-a", "build-b", "changed"))
-        config = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Debug", *CMAKE_ARGS]
+        config = ["-G", "Ninja", "-DCMAKE_BUILD_TYPE=Debug", "-DKEEL_CACHE_STAGE1_OBJECTS=ON"]
 
-        def configure(build, name):
-            output = self.run_logged(name, "cmake", "-S", source, "-B", build, *config)
+        def configure(source, build, name, *options):
+            # Match the checkout-specific flags used by Swarm.
+            mappings = f"-ffile-prefix-map={source}=. -fdebug-prefix-map={source}/build=./build"
+            output = self.run_logged(name, "cmake", "-S", source, "-B", build, *config,
+                                     f"-DCMAKE_C_FLAGS={mappings}", f"-DCMAKE_CXX_FLAGS={mappings}",
+                                     *CMAKE_ARGS, *options)
             matches = re.findall(r"Kova toolchain cache (hit|miss) \(([^)]+)\): ([0-9a-f]{64})", output)
             return {kind: (status, key) for status, kind, key in matches}
 
-        cold = configure(build_a, "configure-a")
+        cold = configure(source_a, build_a, "configure-a")
         self.assertEqual({kind: status for kind, (status, _) in cold.items()},
                          {"llvm-bridge": "miss", "runtime-core": "miss"})
         self.run_logged("build-a", "cmake", "--build", build_a, "--target", "kova")
@@ -114,7 +120,7 @@ class CacheTest(unittest.TestCase):
             self.assertTrue(artifact.is_file())
             self.assertTrue(artifact.with_name("metadata.json").is_file())
 
-        warm = configure(build_b, "configure-b")
+        warm = configure(source_b, build_b, "configure-b")
         self.assertEqual(warm, {kind: ("hit", key) for kind, (_, key) in cold.items()})
         output = self.run_logged("build-b", "cmake", "--build", build_b, "--target", "kova")
         self.assertNotIn("llvm_bridge.cpp", output)
@@ -131,23 +137,41 @@ class CacheTest(unittest.TestCase):
         self.assertIn("@loader_path" if sys.platform == "darwin" else "$ORIGIN", output)
         self.run_logged("run-stage1", exe, "--version")
 
-        header = source / "compiler/backend/llvm/bridge/llvm_bridge.h"
+        restored = self.root / "restored-objects"
+        restored.mkdir()
+        restored_object = restored / "kova.o"
+        shutil.copy2(build_a / "stage1-bin/kova.o", restored_object)
+        prebuilt_option = f"-DKEEL_PREBUILT_STAGE1_OBJECTS={restored}"
+        prebuilt = configure(source_b, self.root / "build-restored", "configure-restored", prebuilt_option)
+        self.assertEqual(prebuilt["llvm-bridge"], warm["llvm-bridge"])
+        self.assertEqual(prebuilt["runtime-core"][0], "miss")
+        self.assertNotEqual(prebuilt["runtime-core"][1], warm["runtime-core"][1])
+        with restored_object.open("ab") as stream:
+            stream.write(b"changed object bytes")
+        replaced = configure(source_b, self.root / "build-restored", "configure-replaced", prebuilt_option)
+        self.assertEqual(replaced["llvm-bridge"], prebuilt["llvm-bridge"])
+        self.assertEqual(replaced["runtime-core"][0], "miss")
+        self.assertNotEqual(replaced["runtime-core"][1], prebuilt["runtime-core"][1])
+
+        header = source_b / "compiler/backend/llvm/bridge/llvm_bridge.h"
         header.touch()
-        self.assertEqual(configure(changed, "configure-touched"), warm)
+        self.assertEqual(configure(source_b, changed, "configure-touched"), warm)
         with header.open("a", encoding="utf-8") as stream:
             stream.write("\n/* Cache regression input. */\n")
-        updated = configure(changed, "configure-modified")
+        updated = configure(source_b, changed, "configure-modified")
         self.assertEqual(updated["llvm-bridge"][0], "miss")
         self.assertNotEqual(updated["llvm-bridge"][1], bridge_key)
+        self.assertEqual(updated["runtime-core"][0], "miss")
+        self.assertNotEqual(updated["runtime-core"][1], warm["runtime-core"][1])
         self.run_logged("build-modified", "cmake", "--build", changed, "--target", "kova-seed-boot")
         output = self.run_logged("rpaths-modified", *flags, changed / "kova-seed-boot")
         self.assertIn(str(changed / "llvm-bridge" / updated["llvm-bridge"][1]), output)
         self.assertNotIn(str(bridge_dir), output)
 
-        runtime_header = source / "runtime/abi/include/keel/runtime/rt_wait_core.h"
+        runtime_header = source_b / "runtime/abi/include/keel/runtime/rt_wait_core.h"
         with runtime_header.open("a", encoding="utf-8") as stream:
             stream.write("\n/* Runtime cache regression input. */\n")
-        runtime_changed = configure(changed, "configure-runtime-modified")
+        runtime_changed = configure(source_b, changed, "configure-runtime-modified")
         self.assertEqual(runtime_changed["llvm-bridge"], ("hit", updated["llvm-bridge"][1]))
         self.assertEqual(runtime_changed["runtime-core"][0], "miss")
         self.assertNotEqual(runtime_changed["runtime-core"][1], updated["runtime-core"][1])
