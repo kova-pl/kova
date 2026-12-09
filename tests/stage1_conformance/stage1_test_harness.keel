@@ -42,6 +42,39 @@ fn check_cache_source_mutation(scope: HfcScope, entry: String, dependency: Strin
     return 0
 }
 
+fn check_cache_bmeta_companion_mutation(scope: HfcScope, entry: String, companion: String) -> i64 {
+    let digest = Bytes.owned_from_str(host_frontend_digest("check-cache-bmeta-companion-mutation-fixture")) catch {
+        assert_msg(false, "cannot retain fixture compiler digest")
+        return 1
+    }
+    scope.compiler_digest.push(digest)
+    let mut opts = default_cli_options(0)
+    let frontend = Some(scope)
+    opts.frontend = frontend
+    let project = stage1_open_project(frontend, entry, "check", opts.target, 0, 0, 0, "", opts.workspace) catch error {
+        assert_msg(false, error)
+        return 1
+    }
+    defer { unsafe { host_close_project(project) } }
+    let asset = driver_tool_read(companion) catch error { assert_msg(false, error); return 1 }
+    let key = "check-cache-bmeta-companion-mutation"
+    let first = host_frontend_check(frontend, project, entry, key, true, || {
+        // This callback runs after fingerprinting and before the loader expands the companion.
+        driver_tool_write(companion, asset + "\n") catch error { assert_msg(false, error) }
+        let checked = stage1_check_source_snapshot(entry, opts, project)
+        driver_tool_write(companion, asset) catch error { assert_msg(false, error) }
+        assert_msg(checked.1, checked.0)
+        return checked
+    })
+    assert_msg(!first.hit, "expected a cold check")
+    let second = host_frontend_check(frontend, project, entry, key, true, || {
+        return stage1_check_source_snapshot(entry, opts, project)
+    })
+    assert_msg(!second.hit, "replayed success for metadata compiled from different companion bytes")
+    println(second.report)
+    return 0
+}
+
 fn main() -> i64 {
     let mode = unsafe { keel_argv(1) }
     if mode == "__internal_llvm_worker" && (unsafe { keel_argc() }) == 3 {
@@ -65,6 +98,15 @@ fn main() -> i64 {
         defer arena.destroy()
         return with (mem: arena) {
             stage1_frontend(|scope: HfcScope| { return check_cache_source_mutation(scope, entry, dependency) })
+        }
+    }
+    if mode == "check-cache-bmeta-mutation" && (unsafe { keel_argc() }) == 4 {
+        let entry = unsafe { keel_argv(2) }
+        let companion = unsafe { keel_argv(3) }
+        let arena = ArenaMgr.create(9223372036854775807)
+        defer arena.destroy()
+        return with (mem: arena) {
+            stage1_frontend(|scope: HfcScope| { return check_cache_bmeta_companion_mutation(scope, entry, companion) })
         }
     }
     if mode == "snapshot" && (unsafe { keel_argc() }) == 3 {

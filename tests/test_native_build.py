@@ -739,6 +739,46 @@ def test_check_metadata_cache_key(work, env):
     assert timing["check_cache_hits"] == 0, timing
 
 
+def test_check_bmeta_companion_mutation(work, env):
+    harness = compiler.parent / "stage1-test-harness" / "stage1-tests"
+    assert harness.is_file(), f"build kova_stage1_test_harness before running this suite: {harness}"
+    root = work / "bmeta-companion"
+    producer = root / "producer" / "dependency.keel"
+    consumer = root / "consumer" / "main.keel"
+    dependency = consumer.with_name("dependency.bmeta")
+    write(producer, """@qualified_imports
+package dependency
+const FACTOR = 7
+comptime fn scale(value: i64) -> i64 { return value * FACTOR }
+comptime fn helper(value: i64) -> i64 { return scale(value) }
+pub comptime fn answer(value: i64) -> i64 { return helper(value) }
+""")
+    write(consumer, """@qualified_imports
+package consumer
+import dependency
+fn main() -> i64 { return comptime dependency.answer(6) }
+""")
+    cache = work / "bmeta-companion-cache"
+    env = {**env, "KEEL_CACHE_DIR": str(cache), "KOVA_CACHE_GC_INTERVAL_SECONDS": "disabled"}
+    dependency.parent.mkdir(parents=True, exist_ok=True)
+    with dependency.open("w", encoding="utf-8") as output:
+        emitted = subprocess.run([str(compiler), "check", str(producer), "--emit-bmeta"],
+                                 cwd=work, env=env, text=True, stdout=output,
+                                 stderr=subprocess.PIPE, timeout=90)
+    assert emitted.returncode == 0, emitted.stderr
+    companion = dependency.with_suffix(".comptime")
+    assert companion.is_file(), companion
+
+    std = root / "std"
+    std.mkdir(parents=True, exist_ok=True)
+    harness_env = {**env, "KEEL_INSTALLED_ROOT": str(std.parent), "KOVA_STD_DIR": str(std),
+                   "KEEL_STD_DIR": str(std), "KOVA_CACHE_DIR": str(cache),
+                   "KEEL_NO_CACHE": "0", "KEEL_FRONTEND_CACHE": "1", "KEEL_DEBUG_FRONTEND": "1"}
+    checked = run([harness, "check-cache-bmeta-mutation", consumer, companion], work, harness_env)
+    assert "source differs from frontend fingerprint" in checked.stderr, checked.stderr
+    assert json.loads(checked.stdout)["diagnostics"] == [], checked.stdout
+
+
 def test_check_runtime_cache_key(work, env):
     distribution = work / "distribution"
     dependency = distribution / "runtime" / "cache_test.keel"
@@ -843,6 +883,7 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_check_diagnostic_parity(work, env)
     test_check_snapshot_cache(work, env)
     test_check_metadata_cache_key(work, env)
+    test_check_bmeta_companion_mutation(work, env)
     test_check_runtime_cache_key(work, env)
     test_check_distribution_shadow_cache_key(work, env)
     test_scc_package_planning(work, env)
