@@ -51,6 +51,21 @@ with tempfile.TemporaryDirectory() as directory:
     source.write_text(f"int fake_kova_{symbol};\\n", encoding="utf-8")
     output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([compiler, "-c", str(source), "-o", str(output)], check=True)
+if "--emit-depfile" in arguments:
+    depfile = Path(arguments[arguments.index("--emit-depfile") + 1])
+    depfile.parent.mkdir(parents=True, exist_ok=True)
+
+    def escape_path(path):
+        return "".join(
+            "\\\\" + character if character in " \\t#:\\\\" else
+            "$$" if character == "$" else character
+            for character in path.as_posix()
+        )
+
+    depfile.write_text(
+        f"{escape_path(output)}: {escape_path(Path(arguments[1]))}\\n",
+        encoding="utf-8",
+    )
 """
 
 
@@ -346,24 +361,94 @@ add_dependencies(compiler fixture_object)
 target_compile_definitions(compiler PRIVATE "FIXTURE_OBJECT=\\\"$<TARGET_OBJECTS:fixture_object>\\\"")
 ''', encoding="utf-8")
         (source / "object.c").write_text("int fixture_symbol;\n", encoding="utf-8")
-        (source / "compiler.c").write_text('''\
+        (source / "compiler.c").write_text(r'''
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
+
+static int make_parent_directories(const char *path) {
+    char *parent = malloc(strlen(path) + 1);
+    if (!parent) return 1;
+    strcpy(parent, path);
+    for (char *cursor = parent + 1; *cursor; ++cursor) {
+        if (*cursor != '/'
+#ifdef _WIN32
+            && *cursor != '\\'
+#endif
+        ) continue;
+#ifdef _WIN32
+        if (cursor == parent + 2 && parent[1] == ':') continue;
+#endif
+        char separator = *cursor;
+        *cursor = '\0';
+#ifdef _WIN32
+        int result = _mkdir(parent);
+#else
+        int result = mkdir(parent, 0777);
+#endif
+        *cursor = separator;
+        if (result != 0 && errno != EEXIST) {
+            free(parent);
+            return 1;
+        }
+    }
+    free(parent);
+    return 0;
+}
+
+static void escape_path(FILE *output, const char *path) {
+    for (const char *cursor = path; *cursor; ++cursor) {
+        char character = *cursor;
+#ifdef _WIN32
+        if (character == '\\') character = '/';
+        if (character == ':' && cursor == path + 1) {
+            fputc(character, output);
+            continue;
+        }
+#endif
+        if (strchr(" \t#:\\", character)) fputc('\\', output);
+        if (character == '$') fputc('$', output);
+        fputc(character, output);
+    }
+}
 
 int main(int argc, char **argv) {
     if (argc < 4 || strcmp(argv[1], "build") != 0) return 1;
+    const char *output_path = NULL;
+    const char *depfile_path = NULL;
     for (int i = 2; i + 1 < argc; ++i) {
-        if (strcmp(argv[i], "-o") != 0) continue;
-        FILE *input = fopen(FIXTURE_OBJECT, "rb");
-        FILE *output = fopen(argv[i + 1], "wb");
-        if (!input || !output) return 1;
-        int byte;
-        while ((byte = fgetc(input)) != EOF) {
-            if (fputc(byte, output) == EOF) return 1;
-        }
-        return ferror(input) || fclose(output) != 0;
+        if (strcmp(argv[i], "-o") == 0) output_path = argv[++i];
+        else if (strcmp(argv[i], "--emit-depfile") == 0) depfile_path = argv[++i];
     }
-    return 1;
+    if (!output_path || make_parent_directories(output_path)) return 1;
+    FILE *input = fopen(FIXTURE_OBJECT, "rb");
+    FILE *output = fopen(output_path, "wb");
+    if (!input || !output) return 1;
+    int byte;
+    while ((byte = fgetc(input)) != EOF) {
+        if (fputc(byte, output) == EOF) return 1;
+    }
+    int failed = ferror(input);
+    failed |= fclose(input) != 0;
+    failed |= fclose(output) != 0;
+    if (failed) return 1;
+    if (depfile_path) {
+        if (make_parent_directories(depfile_path)) return 1;
+        FILE *depfile = fopen(depfile_path, "wb");
+        if (!depfile) return 1;
+        escape_path(depfile, output_path);
+        fputs(": ", depfile);
+        escape_path(depfile, argv[2]);
+        fputc('\n', depfile);
+        failed = ferror(depfile);
+        failed |= fclose(depfile) != 0;
+    }
+    return failed;
 }
 ''', encoding="utf-8")
         build = self.work / "compiler build"
