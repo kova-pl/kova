@@ -778,6 +778,66 @@ pub fn sha512(input: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
     return sha512_family(input, 64)
 }
 
+extern "C" fn keel_rt_crypto_x25519_public(private_key: *mut u8, output: *mut u8) -> i32
+extern "C" fn keel_rt_crypto_x25519_shared(private_key: *mut u8, peer_public_key: *mut u8, output: *mut u8) -> i32
+extern "C" fn keel_rt_crypto_p256_public(private_key: *mut u8, output: *mut u8) -> i32
+extern "C" fn keel_rt_crypto_p256_sign(private_key: *mut u8, digest: *mut u8, output: *mut u8) -> i32
+extern "C" fn keel_rt_crypto_p256_verify(public_key: *mut u8, digest: *mut u8, signature: *mut u8) -> i32
+
+type CryptoPublicKeyOp = extern "C" fn(*mut u8, *mut u8) -> i32
+
+fn crypto_public_key(op: CryptoPublicKeyOp, private_key: ByteBuffer, length: i64) -> Result[ByteBuffer, CryptoErr] {
+    if private_key.len() != 32 { return Err(CryptoErr.InvalidArgument) }
+    let output = try crypto_buffer(length)
+    let status = unsafe { op(private_key.as_mut_ptr(), output.as_mut_ptr()) }
+    if status == 0 { output.set_len(length) }
+    return crypto_output(output, status)
+}
+
+/// Derives a raw X25519 public key from a 32-byte private key.
+pub fn x25519_public_key(private_key: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    return crypto_public_key(keel_rt_crypto_x25519_public, private_key, 32)
+}
+
+/// Returns the raw X25519 shared secret. Derive session keys with a KDF.
+pub fn x25519_shared_secret(private_key: ByteBuffer, peer_public_key: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    if private_key.len() != 32 || peer_public_key.len() != 32 { return Err(CryptoErr.InvalidArgument) }
+    let output = try crypto_buffer(32)
+    let status = unsafe {
+        keel_rt_crypto_x25519_shared(private_key.as_mut_ptr(), peer_public_key.as_mut_ptr(), output.as_mut_ptr())
+    }
+    if status == 0 { output.set_len(32) }
+    return crypto_output(output, status)
+}
+
+/// Returns the 65-byte uncompressed SEC 1 P-256 public key.
+pub fn p256_public_key(private_key: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    return crypto_public_key(keel_rt_crypto_p256_public, private_key, 65)
+}
+
+/// Signs a 32-byte SHA-256 digest. The signature is the 64-byte pair r || s.
+pub fn p256_sign_sha256(private_key: ByteBuffer, digest: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    if private_key.len() != 32 || digest.len() != 32 { return Err(CryptoErr.InvalidArgument) }
+    let output = try crypto_buffer(64)
+    let status = unsafe {
+        keel_rt_crypto_p256_sign(private_key.as_mut_ptr(), digest.as_mut_ptr(), output.as_mut_ptr())
+    }
+    if status == 0 { output.set_len(64) }
+    return crypto_output(output, status)
+}
+
+pub fn p256_verify_sha256(public_key: ByteBuffer, digest: ByteBuffer, signature: ByteBuffer) -> Result[bool, CryptoErr] {
+    if public_key.len() != 65 || digest.len() != 32 || signature.len() != 64 { return Err(CryptoErr.InvalidArgument) }
+    let status = unsafe {
+        keel_rt_crypto_p256_verify(public_key.as_mut_ptr(), digest.as_mut_ptr(), signature.as_mut_ptr())
+    }
+    return match status {
+        0 => Ok(true),
+        -4 => Ok(false),
+        _ => Err(crypto_err(status)),
+    }
+}
+
 // Translate the RFC 4648 alphabet and delegate the binary conversion and
 // canonical pad-bit validation to std.encoding.
 fn jwt_base64url_encode(input: ByteString) -> Result[String, CryptoErr] {

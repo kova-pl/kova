@@ -34,6 +34,20 @@ int32_t keel_rt_crypto_aes256_gcm(int32_t seal, const uint8_t* key,
 int32_t keel_rt_crypto_sha512(const uint8_t* input, size_t len, uint8_t* output, size_t output_len);
 void keel_rt_crypto_zeroize(uint8_t* data, size_t len);
 
+/* Native asymmetric operators use raw X25519 keys or P-256 scalars,
+ * uncompressed SEC 1 public keys, SHA-256 digests, and fixed r || s signatures. */
+int32_t keel_rt_crypto_x25519_public(const uint8_t private_key[32], uint8_t output[32]);
+int32_t keel_rt_crypto_x25519_shared(const uint8_t private_key[32],
+    const uint8_t peer_public_key[32], uint8_t output[32]);
+int32_t keel_rt_crypto_p256_public(const uint8_t private_key[32], uint8_t output[65]);
+int32_t keel_rt_crypto_p256_sign(const uint8_t private_key[32],
+    const uint8_t digest[32], uint8_t output[64]);
+int32_t keel_rt_crypto_p256_verify(const uint8_t public_key[65],
+    const uint8_t digest[32], const uint8_t signature[64]);
+
+/* Existing OS entropy source, independent of the static libcrypto backend. */
+int32_t keel_crypto_random_bytes(uint8_t* output, size_t len);
+
 #ifdef __cplusplus
 }
 #endif

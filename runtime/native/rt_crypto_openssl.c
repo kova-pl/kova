@@ -1,203 +1,34 @@
-#if defined(__linux__) && !defined(_GNU_SOURCE)
-#define _GNU_SOURCE
-#endif
-#if !defined(_WIN32) && !defined(_POSIX_C_SOURCE)
-#define _POSIX_C_SOURCE 200809L
-#endif
-#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
-#define _DARWIN_C_SOURCE
-#endif
-
+/* Compatibility entry points for native embedders and older std.crypto
+ * callers. Current Kova HKDF and JWT use the shared pure-Kova HMAC. */
 #include "keel/runtime/rt_os_crypto.h"
 #include "keel/runtime/rt_collections.h"
-#include "keel/runtime/rt_internal.h"
+#include "rt_crypto_provider.h"
 
 #include <inttypes.h>
 #include <limits.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-#if defined(_WIN32)
-#include <wchar.h>
-#else
-#if !defined(KEEL_CRYPTO_STATIC_OPENSSL)
-#include <dlfcn.h>
+#if defined(KEEL_HAS_STATIC_CRYPTO)
+#define OPENSSL_SUPPRESS_DEPRECATED
+#include <openssl/hmac.h>
 #endif
-#endif
-
-static void crypto_wipe(uint8_t* bytes, size_t len) {
-    volatile uint8_t* p = bytes;
-    while (len > 0) {
-        *p++ = 0;
-        --len;
-    }
-}
-
-/* OpenSSL 3 ABI shared by the dynamic and static crypto bindings. */
-typedef struct evp_cipher_st EVP_CIPHER;
-typedef struct evp_cipher_ctx_st EVP_CIPHER_CTX;
-typedef struct ossl_lib_ctx_st OSSL_LIB_CTX;
-typedef struct ossl_param_st OSSL_PARAM;
-
-#define CRYPTO_SYMBOLS(X) \
-    X(unsigned int, OPENSSL_version_major, (void)) \
-    X(int, CRYPTO_memcmp, (const void*, const void*, size_t)) \
-    X(unsigned char*, EVP_Q_mac, (OSSL_LIB_CTX*, const char*, const char*, const char*, \
-                                 const OSSL_PARAM*, const void*, size_t, const unsigned char*, \
-                                 size_t, unsigned char*, size_t, size_t*)) \
-    X(EVP_CIPHER*, EVP_CIPHER_fetch, (OSSL_LIB_CTX*, const char*, const char*)) \
-    X(void, EVP_CIPHER_free, (EVP_CIPHER*)) \
-    X(EVP_CIPHER_CTX*, EVP_CIPHER_CTX_new, (void)) \
-    X(void, EVP_CIPHER_CTX_free, (EVP_CIPHER_CTX*)) \
-    X(int, EVP_CipherInit_ex2, (EVP_CIPHER_CTX*, const EVP_CIPHER*, const unsigned char*, \
-                               const unsigned char*, int, const OSSL_PARAM*)) \
-    X(int, EVP_CipherUpdate, (EVP_CIPHER_CTX*, unsigned char*, int*, const unsigned char*, int)) \
-    X(int, EVP_CipherFinal_ex, (EVP_CIPHER_CTX*, unsigned char*, int*)) \
-    X(int, EVP_CIPHER_CTX_ctrl, (EVP_CIPHER_CTX*, int, int, void*))
-
-static struct {
-#define CRYPTO_DECLARE(result, name, args) result (*name) args;
-    CRYPTO_SYMBOLS(CRYPTO_DECLARE)
-#undef CRYPTO_DECLARE
-    bool ready;
-} crypto;
-
-#if defined(KEEL_CRYPTO_STATIC_OPENSSL)
-#define CRYPTO_DECLARE(result, name, args) extern result name args;
-CRYPTO_SYMBOLS(CRYPTO_DECLARE)
-#undef CRYPTO_DECLARE
-
-static void crypto_initialize(void) {
-#define CRYPTO_BIND(result, name, args) crypto.name = name;
-    CRYPTO_SYMBOLS(CRYPTO_BIND)
-#undef CRYPTO_BIND
-    crypto.ready = crypto.OPENSSL_version_major() == 3;
-}
-#else
-#if defined(_WIN32)
-typedef HMODULE crypto_module_t;
-typedef FARPROC crypto_symbol_t;
-#define crypto_symbol GetProcAddress
-#define crypto_unload FreeLibrary
-#else
-typedef void* crypto_module_t;
-typedef void* crypto_symbol_t;
-#define crypto_symbol dlsym
-#define crypto_unload dlclose
-#endif
-
-static bool crypto_load(crypto_module_t module) {
-    if (!module) return false;
-#define CRYPTO_LOAD(result, name, args) do { \
-        crypto_symbol_t symbol = crypto_symbol(module, #name); \
-        if (!symbol) goto fail; \
-        _Static_assert(sizeof(crypto.name) == sizeof(symbol), "OpenSSL dynamic symbol ABI"); \
-        memcpy(&crypto.name, &symbol, sizeof(symbol)); \
-    } while (0);
-    CRYPTO_SYMBOLS(CRYPTO_LOAD)
-#undef CRYPTO_LOAD
-    if (crypto.OPENSSL_version_major() == 3) {
-        crypto.ready = true;
-        return true;
-    }
-fail:
-    memset(&crypto, 0, sizeof(crypto));
-    crypto_unload(module);
-    return false;
-}
-
-static void crypto_initialize(void) {
-#if defined(_WIN32)
-#if defined(_M_ARM64) || defined(__aarch64__)
-    const wchar_t* arch_name = L"libcrypto-3-arm64.dll";
-#elif defined(_WIN64)
-    const wchar_t* arch_name = L"libcrypto-3-x64.dll";
-#else
-    const wchar_t* arch_name = L"libcrypto-3.dll";
-#endif
-    wchar_t app[MAX_PATH], system[MAX_PATH];
-    const wchar_t* dirs[] = { NULL, NULL, L"C:\\Program Files\\OpenSSL\\bin",
-                             L"C:\\Program Files\\OpenSSL-Win64\\bin",
-                             L"C:\\Program Files\\OpenSSL-Win32\\bin" };
-    DWORD count = GetModuleFileNameW(NULL, app, MAX_PATH);
-    if (count && count < MAX_PATH) {
-        wchar_t* end = wcsrchr(app, L'\\');
-        if (end) {
-            *end = L'\0';
-            dirs[0] = app;
-        }
-    }
-    count = GetSystemDirectoryW(system, MAX_PATH);
-    if (count && count < MAX_PATH) dirs[1] = system;
-    const wchar_t* names[] = {arch_name, L"libcrypto-3.dll"};
-    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
-        if (!dirs[i]) continue;
-        for (size_t j = 0; j < sizeof(names) / sizeof(names[0]); ++j) {
-            wchar_t path[2 * MAX_PATH];
-            int size = swprintf(path, sizeof(path) / sizeof(path[0]), L"%ls\\%ls", dirs[i], names[j]);
-            if (size > 0 && (size_t)size < sizeof(path) / sizeof(path[0]) &&
-                crypto_load(LoadLibraryExW(path, NULL,
-                             LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32))) return;
-        }
-    }
-#else
-#if defined(__APPLE__)
-    const char* name = "libcrypto.3.dylib";
-    const char* dirs[] = { "/opt/homebrew/opt/openssl@3/lib", "/usr/local/opt/openssl@3/lib",
-                           "/opt/local/libexec/openssl3/lib", "/usr/lib", "/usr/local/lib" };
-#else
-    const char* name = "libcrypto.so.3";
-    const char* dirs[] = {
-#if defined(__x86_64__)
-        "/usr/lib/x86_64-linux-gnu", "/lib/x86_64-linux-gnu",
-#elif defined(__aarch64__)
-        "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
-#endif
-        "/usr/lib64", "/lib64", "/usr/lib", "/lib", "/usr/local/lib", "/usr/local/lib64",
-    };
-#endif
-    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); ++i) {
-        char path[256];
-        int size = snprintf(path, sizeof(path), "%s/%s", dirs[i], name);
-        if (size > 0 && (size_t)size < sizeof(path) && crypto_load(dlopen(path, RTLD_NOW | RTLD_LOCAL))) return;
-    }
-#endif
-}
-#endif
-
-#if defined(_WIN32)
-static INIT_ONCE crypto_once = INIT_ONCE_STATIC_INIT;
-static BOOL CALLBACK init_crypto_once(PINIT_ONCE once, PVOID arg, PVOID* context) {
-    (void)once;
-    (void)arg;
-    (void)context;
-    crypto_initialize();
-    return TRUE;
-}
-#else
-static pthread_once_t crypto_once = PTHREAD_ONCE_INIT;
-#endif
-
-static bool crypto_ready(void) {
-#if defined(_WIN32)
-    InitOnceExecuteOnce(&crypto_once, init_crypto_once, NULL, NULL);
-#else
-    pthread_once(&crypto_once, crypto_initialize);
-#endif
-    return crypto.ready;
-}
 
 static int32_t crypto_hmac_sha256(const uint8_t* key, size_t key_len, const uint8_t* data,
                                   size_t len, uint8_t out[KEEL_SHA256_SIZE]) {
-    if (!crypto_ready()) return KEEL_CRYPTO_BACKEND;
+#if defined(KEEL_HAS_STATIC_CRYPTO)
+    if (key_len > INT_MAX) return KEEL_CRYPTO_INVALID;
     const uint8_t empty = 0;
-    size_t written = 0;
-    bool ok = crypto.EVP_Q_mac(NULL, "HMAC", "provider=default", "SHA256", NULL,
-                               key ? key : &empty, key_len, data ? data : &empty, len,
-                               out, KEEL_SHA256_SIZE, &written) && written == KEEL_SHA256_SIZE;
-    if (ok) return 0;
-    crypto_wipe(out, KEEL_SHA256_SIZE);
+    unsigned int written = 0;
+    if (HMAC(EVP_sha256(), key ? key : &empty, (int)key_len, data ? data : &empty,
+             len, out, &written) && written == KEEL_SHA256_SIZE) return 0;
+#else
+    (void)key;
+    (void)key_len;
+    (void)data;
+    (void)len;
+#endif
+    keel_rt_crypto_zeroize(out, KEEL_SHA256_SIZE);
     return KEEL_CRYPTO_BACKEND;
 }
 
@@ -211,33 +42,39 @@ int32_t keel_crypto_hkdf_sha256_extract(const uint8_t* salt, size_t salt_len,
 
 int32_t keel_crypto_hkdf_sha256_expand(const uint8_t* prk, size_t prk_len,
                                      const uint8_t* info, size_t info_len, uint8_t* out, size_t len) {
-    if (!prk || prk_len < KEEL_SHA256_SIZE || (!info && info_len) || (!out && len) ||
-        len > KEEL_HKDF_SHA256_MAX || info_len > SIZE_MAX - KEEL_SHA256_SIZE - 1) return KEEL_CRYPTO_INVALID;
+    if (!prk || prk_len < KEEL_SHA256_SIZE || prk_len > INT_MAX ||
+        (!info && info_len) || (!out && len) || len > KEEL_HKDF_SHA256_MAX)
+        return KEEL_CRYPTO_INVALID;
     if (!len) return 0;
-    uint8_t* input = malloc(KEEL_SHA256_SIZE + info_len + 1);
-    if (!input) return KEEL_CRYPTO_SYSTEM;
-    if (info_len) memcpy(input + KEEL_SHA256_SIZE, info, info_len);
-    size_t start = KEEL_SHA256_SIZE;
-    size_t at = 0;
-    unsigned counter = 1;
-    int32_t status = 0;
+#if defined(KEEL_HAS_STATIC_CRYPTO)
+    HMAC_CTX* ctx = HMAC_CTX_new();
     uint8_t block[KEEL_SHA256_SIZE];
-    while (at < len) {
-        input[KEEL_SHA256_SIZE + info_len] = (uint8_t)counter++;
-        status = crypto_hmac_sha256(prk, prk_len, input + start,
-                                    KEEL_SHA256_SIZE - start + info_len + 1, block);
-        if (status != 0) break;
-        size_t count = len - at < sizeof(block) ? len - at : sizeof(block);
-        memcpy(out + at, block, count);
-        memcpy(input, block, sizeof(block));
-        at += count;
-        start = 0;
+    size_t offset = 0;
+    uint8_t counter = 1;
+    int32_t status = 0;
+    while (offset < len) {
+        unsigned int written = 0;
+        if (!ctx || HMAC_Init_ex(ctx, prk, (int)prk_len, EVP_sha256(), NULL) != 1 ||
+            (offset && HMAC_Update(ctx, block, sizeof(block)) != 1) ||
+            (info_len && HMAC_Update(ctx, info, info_len) != 1) ||
+            HMAC_Update(ctx, &counter, 1) != 1 ||
+            HMAC_Final(ctx, block, &written) != 1 || written != sizeof(block)) {
+            status = KEEL_CRYPTO_BACKEND;
+            break;
+        }
+        size_t count = len - offset < sizeof(block) ? len - offset : sizeof(block);
+        for (size_t i = 0; i < count; ++i) out[offset + i] = block[i];
+        offset += count;
+        ++counter;
     }
-    crypto_wipe(block, sizeof(block));
-    if (status != 0) crypto_wipe(out, len);
-    crypto_wipe(input, KEEL_SHA256_SIZE);
-    free(input);
+    HMAC_CTX_free(ctx);
+    keel_rt_crypto_zeroize(block, sizeof(block));
+    if (status != 0) keel_rt_crypto_zeroize(out, len);
     return status;
+#else
+    keel_rt_crypto_zeroize(out, len);
+    return KEEL_CRYPTO_BACKEND;
+#endif
 }
 
 int32_t keel_crypto_hkdf_sha256(const uint8_t* salt, size_t salt_len,
@@ -246,76 +83,24 @@ int32_t keel_crypto_hkdf_sha256(const uint8_t* salt, size_t salt_len,
     uint8_t prk[KEEL_SHA256_SIZE];
     int32_t status = keel_crypto_hkdf_sha256_extract(salt, salt_len, ikm, ikm_len, prk);
     if (status == 0) status = keel_crypto_hkdf_sha256_expand(prk, sizeof(prk), info, info_len, out, len);
-    crypto_wipe(prk, sizeof(prk));
+    keel_rt_crypto_zeroize(prk, sizeof(prk));
     return status;
-}
-
-static bool crypto_cipher_update(EVP_CIPHER_CTX* ctx, uint8_t* out, const uint8_t* in, size_t len) {
-    while (len > 0) {
-        int chunk = len > INT_MAX / 2 ? INT_MAX / 2 : (int)len;
-        int written = 0;
-        if (crypto.EVP_CipherUpdate(ctx, out, &written, in, chunk) != 1) return false;
-        if (out) {
-            if (written != chunk) return false;
-            out += written;
-        }
-        in += chunk;
-        len -= (size_t)chunk;
-    }
-    return true;
-}
-
-static int32_t crypto_aead(bool seal, const uint8_t key[32], const uint8_t nonce[12],
-                           const uint8_t* aad, size_t aad_len, const uint8_t* in, size_t payload_len,
-                           uint8_t* out) {
-    enum { EVP_CTRL_AEAD_GET_TAG = 0x10, EVP_CTRL_AEAD_SET_TAG = 0x11 };
-    if (!key || !nonce || (!aad && aad_len) || (!in && payload_len) || (!out && payload_len) ||
-        payload_len > UINT64_C(0xffffffff) * 64) return KEEL_CRYPTO_INVALID;
-    if (!crypto_ready()) return KEEL_CRYPTO_BACKEND;
-    int32_t result = KEEL_CRYPTO_BACKEND;
-    EVP_CIPHER* cipher = crypto.EVP_CIPHER_fetch(NULL, "CHACHA20-POLY1305", "provider=default");
-    EVP_CIPHER_CTX* ctx = cipher ? crypto.EVP_CIPHER_CTX_new() : NULL;
-    if (!ctx || crypto.EVP_CipherInit_ex2(ctx, cipher, key, nonce, seal, NULL) != 1) goto done;
-    uint8_t tag[KEEL_POLY1305_TAG_SIZE];
-    if (!seal) {
-        memcpy(tag, in + payload_len, sizeof(tag));
-        if (crypto.EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_SET_TAG, sizeof(tag), tag) != 1) goto done;
-    }
-    if (!crypto_cipher_update(ctx, NULL, aad, aad_len) ||
-        !crypto_cipher_update(ctx, out, in, payload_len)) goto done;
-
-    uint8_t tail[KEEL_CHACHA20_KEY_SIZE];
-    int written = 0;
-    int ok = crypto.EVP_CipherFinal_ex(ctx, tail, &written);
-    crypto_wipe(tail, sizeof(tail));
-    if (!seal && ok != 1) {
-        result = KEEL_CRYPTO_AUTH;
-        goto done;
-    }
-    if (ok != 1 || written != 0) goto done;
-    if (seal && crypto.EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_AEAD_GET_TAG, sizeof(tag), out + payload_len) != 1)
-        goto done;
-    result = 0;
-
-done:
-    crypto.EVP_CIPHER_CTX_free(ctx);
-    crypto.EVP_CIPHER_free(cipher);
-    if (result != 0) crypto_wipe(out, payload_len + (seal ? KEEL_POLY1305_TAG_SIZE : 0));
-    return result;
 }
 
 int32_t keel_crypto_chacha20_poly1305_seal(const uint8_t key[32], const uint8_t nonce[12],
                                         const uint8_t* aad, size_t aad_len,
                                         const uint8_t* plain, size_t len, uint8_t* sealed) {
     if (!sealed || len > SIZE_MAX - KEEL_POLY1305_TAG_SIZE) return KEEL_CRYPTO_INVALID;
-    return crypto_aead(true, key, nonce, aad, aad_len, plain, len, sealed);
+    return keel_rt_crypto_chacha20_poly1305(1, key, nonce, aad, aad_len, plain, len,
+                                          sealed, len + KEEL_POLY1305_TAG_SIZE);
 }
 
 int32_t keel_crypto_chacha20_poly1305_open(const uint8_t key[32], const uint8_t nonce[12],
                                         const uint8_t* aad, size_t aad_len,
                                         const uint8_t* sealed, size_t len, uint8_t* plain) {
     if (!sealed || len < KEEL_POLY1305_TAG_SIZE) return KEEL_CRYPTO_INVALID;
-    return crypto_aead(false, key, nonce, aad, aad_len, sealed, len - KEEL_POLY1305_TAG_SIZE, plain);
+    return keel_rt_crypto_chacha20_poly1305(0, key, nonce, aad, aad_len, sealed, len,
+                                          plain, len - KEEL_POLY1305_TAG_SIZE);
 }
 
 static uint8_t* crypto_buffer(int64_t handle) { return (uint8_t*)keel_bytes_data(handle); }
@@ -323,7 +108,7 @@ static size_t crypto_size(int64_t handle) { return (size_t)keel_bytes_len(handle
 
 static void crypto_wipe_buffer(int64_t out) {
     if (!out) return;
-    crypto_wipe(crypto_buffer(out), crypto_size(out));
+    keel_rt_crypto_zeroize(crypto_buffer(out), crypto_size(out));
     keel_bytes_commit(out, 0);
 }
 
@@ -448,7 +233,7 @@ static int32_t jwt_signature(const char* input, int64_t input_len, const char* s
     if (status != 0) return status;
 
     jwt_base64url_encode(digest, sizeof(digest), signature);
-    crypto_wipe(digest, sizeof(digest));
+    keel_rt_crypto_zeroize(digest, sizeof(digest));
     return 0;
 }
 
@@ -461,6 +246,13 @@ int32_t keel_crypto_jwt_signature(const char* signing_input, int64_t input_len,
                          crypto_buffer(out)), JWT_HS256_SIGNATURE_LEN);
 }
 
+static bool jwt_signature_equal(const uint8_t* expected, const char* provided) {
+    unsigned diff = 0;
+    for (size_t i = 0; i < JWT_HS256_SIGNATURE_LEN; ++i)
+        diff |= expected[i] ^ (unsigned char)provided[i];
+    return diff == 0;
+}
+
 int32_t keel_crypto_jwt_verify_signature(const char* token, int64_t token_len, int64_t input_len,
                                          const char* secret, int64_t secret_len) {
     if (!token || input_len <= 0 || token_len <= input_len || (uint64_t)token_len > SIZE_MAX ||
@@ -468,9 +260,9 @@ int32_t keel_crypto_jwt_verify_signature(const char* token, int64_t token_len, i
         return KEEL_CRYPTO_AUTH;
     uint8_t expected[JWT_HS256_SIGNATURE_LEN];
     int32_t status = jwt_signature(token, input_len, secret, secret_len, expected);
-    if (status == 0 && crypto.CRYPTO_memcmp(expected, token + input_len + 1, sizeof(expected)) != 0)
+    if (status == 0 && !jwt_signature_equal(expected, token + input_len + 1))
         status = KEEL_CRYPTO_AUTH;
-    crypto_wipe(expected, sizeof(expected));
+    keel_rt_crypto_zeroize(expected, sizeof(expected));
     return status;
 }
 

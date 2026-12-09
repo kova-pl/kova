@@ -405,12 +405,26 @@ foreach(package IN LISTS _keel_windows_sdk_packages)
     set(CMAKE_DISABLE_FIND_PACKAGE_${package} "${_keel_disable_${package}}")
 endforeach()
 
-# Static musl executables cannot load OpenSSL with dlopen. Locate the static
-# archives once before the runtime targets so the native crypto provider and
-# the libkeel_crypto_rt.a handoff always describe the same SDK.
-if(NOT _keel_compiler_only AND _keel_musl_triple)
-    find_file(_keel_static_ssl libssl.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
-    find_file(_keel_static_crypto libcrypto.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+# Prefer the bundled libcrypto for the static musl toolchain. A host build
+# can use a separate static OpenSSL installation selected by OPENSSL_ROOT_DIR.
+if(NOT _keel_compiler_only)
+    if(_keel_musl_triple)
+        find_file(_keel_static_ssl libssl.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+        find_file(_keel_static_crypto libcrypto.a PATHS ${LLVM_LIBRARY_DIRS} NO_DEFAULT_PATH REQUIRED)
+        if(NOT KEEL_PREBUILT_RUNTIME_DIR)
+            find_path(_keel_crypto_includes openssl/evp.h HINTS ${LLVM_INCLUDE_DIRS} REQUIRED)
+        endif()
+    elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
+        set(OPENSSL_USE_STATIC_LIBS TRUE)
+        if(MSVC AND KOVA_STATIC_TOOLCHAIN)
+            set(OPENSSL_MSVC_STATIC_RT TRUE)
+        endif()
+        find_package(OpenSSL QUIET COMPONENTS Crypto)
+        if(OpenSSL_FOUND AND OPENSSL_CRYPTO_LIBRARY MATCHES "[.](a|lib)$")
+            set(_keel_static_crypto "${OPENSSL_CRYPTO_LIBRARY}")
+            set(_keel_crypto_includes "${OPENSSL_INCLUDE_DIR}")
+        endif()
+    endif()
 endif()
 
 # Static zlib config packages can use a different target name from FindZLIB.
@@ -558,7 +572,7 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
         set(directory "${CMAKE_CURRENT_BINARY_DIR}/${arch}")
         if(arch STREQUAL "wasip2")
             keel_compile_wasm_objects(objects "${triple}" "${directory}"
-                SOURCES runtime/native/rt_wasip2.c ${_keel_wasm_crypto_sources}
+                SOURCES runtime/native/rt_wasip2.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
                 EXTRA_DEPENDS runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_headers})
             keel_add_wasm_archive(wasip2 ${objects})
             continue()
@@ -585,11 +599,11 @@ elseif(KEEL_WASM_CLANG AND KEEL_WASM_AR)
             endif()
         endforeach()
         keel_compile_wasm_objects(math_objects "${triple}" "${directory}/standalone"
-            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources}
+            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
         keel_add_wasm_archive("math_${arch}" ${math_objects})
         keel_compile_wasm_objects(math_pic_objects "${triple}" "${directory}/pic"
-            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources} FLAGS ${pic_flags}
+            SOURCES runtime/native/rt_wasm_math.c ${_keel_wasm_crypto_sources} runtime/native/rt_crypto_provider.c FLAGS ${pic_flags}
             EXTRA_DEPENDS ${_keel_wasm_crypto_headers})
         keel_add_wasm_archive("math_${arch}_pic" ${math_pic_objects})
 
@@ -645,14 +659,13 @@ add_library(keel_rt_sys_objects OBJECT
     runtime/native/rt_host_os.c
     runtime/native/rt_os_crypto.c
     runtime/native/rt_crypto_openssl.c
+    runtime/native/rt_crypto_provider.c
     ${_keel_wasm_crypto_sources}
     runtime/native/rt_debug.c
 )
-if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
-    # The static-musl crypto unit must bind OpenSSL symbols at link time;
-    # dlopen is unavailable in these generated executables. Keep the OS and
-    # CSPRNG unit independent so non-crypto targets never extract OpenSSL.
-    target_compile_definitions(keel_rt_sys_objects PRIVATE KEEL_CRYPTO_STATIC_OPENSSL)
+if(_keel_static_crypto)
+    set_source_files_properties(runtime/native/rt_crypto_openssl.c runtime/native/rt_crypto_provider.c
+        PROPERTIES COMPILE_DEFINITIONS KEEL_HAS_STATIC_CRYPTO INCLUDE_DIRECTORIES "${_keel_crypto_includes}")
 endif()
 # Release executables can select these entry objects ahead of keel_rt.
 # The full runtime remains available to diagnostics clients and embedders.
@@ -725,10 +738,9 @@ if(KEEL_WASM_CLANG AND CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|AMD64|x86
     target_sources(keel_rt PRIVATE ${_keel_rt_native_leaf_objects})
     target_sources(keel_rt_sys PRIVATE ${_keel_rt_native_leaf_objects})
 endif()
-if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
-    # Generated musl binaries link libkeel_rt.a followed by
-    # libkeel_crypto_rt.a. Export the SDK's libcrypto archive under that name
-    # so OpenSSL objects are pulled only when a user program references them.
+if(_keel_static_crypto AND NOT KEEL_PREBUILT_RUNTIME_DIR)
+    # The native driver links libkeel_rt followed by libkeel_crypto_rt.
+    # Only callers of the libcrypto-backed operators pull in its objects.
     set(_keel_crypto_archive
         "${CMAKE_CURRENT_BINARY_DIR}/${CMAKE_STATIC_LIBRARY_PREFIX}keel_crypto_rt${CMAKE_STATIC_LIBRARY_SUFFIX}")
     add_custom_command(OUTPUT "${_keel_crypto_archive}"
@@ -743,8 +755,8 @@ if(_keel_musl_triple AND NOT KEEL_PREBUILT_RUNTIME_DIR)
         INTERFACE_INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/runtime/abi/include")
     add_dependencies(keel_crypto_rt keel_crypto_rt_stage)
 elseif(NOT KEEL_PREBUILT_RUNTIME_DIR)
-    # Non-musl packages and older compiler drivers carry this archive name.
-    # Keep a symbol-free object so native librarians can produce it.
+    # The driver expects this archive even when the static backend is absent.
+    # The portable operators and operating-system CSPRNG remain available.
     set(_keel_crypto_compat_source "${CMAKE_CURRENT_BINARY_DIR}/keel_crypto_compat.c")
     file(GENERATE OUTPUT "${_keel_crypto_compat_source}"
         CONTENT "typedef int keel_crypto_compat_translation_unit;\n")
@@ -816,9 +828,6 @@ else()
     set(_keel_rt_system_libraries Threads::Threads ${CMAKE_DL_LIBS})
     if(KOVA_STATIC_TOOLCHAIN AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         list(APPEND _keel_rt_system_libraries "${KOVA_MUSL_SYSROOT}/lib/libunwind.a")
-        if(_keel_musl_triple)
-            list(APPEND _keel_rt_system_libraries "${_keel_static_crypto}")
-        endif()
     endif()
     if(NOT KEEL_PREBUILT_RUNTIME_DIR)
         target_link_libraries(keel_rt_sys_objects PRIVATE Threads::Threads)
@@ -827,7 +836,8 @@ else()
     endif()
 endif()
 foreach(runtime_archive IN ITEMS keel_rt_sys keel_rt)
-    target_link_libraries(${runtime_archive} ${_keel_runtime_link_scope} ${_keel_rt_system_libraries})
+    target_link_libraries(${runtime_archive} ${_keel_runtime_link_scope}
+        ${_keel_rt_system_libraries} keel_crypto_rt)
     if(MSVC)
         # C++ callers of the native runtime must allow traps to unwind through C linkage.
         target_compile_options(${runtime_archive} INTERFACE "$<$<COMPILE_LANGUAGE:CXX>:/EHsc->")
@@ -2376,7 +2386,7 @@ if(KEEL_NATIVE_SANITIZER_TESTS)
     target_compile_options(keel_rt_native_sanitizers PUBLIC
         -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -fexceptions)
     target_link_options(keel_rt_native_sanitizers INTERFACE -fsanitize=address,undefined)
-    target_link_libraries(keel_rt_native_sanitizers PUBLIC Threads::Threads ${CMAKE_DL_LIBS})
+    target_link_libraries(keel_rt_native_sanitizers PUBLIC Threads::Threads ${CMAKE_DL_LIBS} keel_crypto_rt)
     # Reuse the migrated C probe with the instrumented runtime archive.
     set(_keel_runtime_probe_script "${CMAKE_CURRENT_SOURCE_DIR}/tests/migrated_l3/test_runtime.py")
     set(_keel_runtime_probe_source "${CMAKE_CURRENT_BINARY_DIR}/runtime_native_sanitizers.c")
