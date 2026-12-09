@@ -161,6 +161,15 @@ fi
 BUILD_DIR="$(cd "${1:-$ROOT_DIR/build}" && pwd -P)"
 source "$ROOT_DIR/scripts/extract_bootstrap_seed.sh"
 
+# Mach-O LLD leaves the executable stack size unset. The cold Debug parser
+# needs more than the macOS default, so raise the inherited soft limit.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    stack_kib="$(ulimit -Ss)"
+    if [[ "$stack_kib" != "unlimited" && "$stack_kib" -lt 32768 ]]; then
+        ulimit -Ss 32768
+    fi
+fi
+
 # Bash holds this lock across CMake and both self-builds.
 exec 9>> "$BUILD_DIR/.verify-bootstrap.lock"
 python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)'
@@ -221,7 +230,7 @@ build_stage() {
         --emit-kir="$WORK_DIR/bootstrap.kir" \
         --keep-obj="$link_archive" \
         "$OPT_FLAG" \
-        --self-link --timings --format=json > "$report") || { tail -n 80 "$report"; return 1; }
+        --self-link --timings --format=json > "$report" 2>&1) || { tail -n 80 "$report"; return 1; }
     python3 - "$report" "$KEEL_CGU_COUNT" <<'PYTHON'
 import json
 from pathlib import Path
