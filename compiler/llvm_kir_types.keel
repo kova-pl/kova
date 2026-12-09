@@ -516,32 +516,70 @@ fn lkp_cgu_reference(inst: LkpInst) -> String {
     return ""
 }
 
+struct LkpCguDeclaration {
+    name: String,
+    row: String,
+}
+
+fn lkp_cgu_type_dependencies(module: LkpModule, id: i64, visited: HashSet[i64], names: HashSet[String]) {
+    if id < 0 || !visited.insert(id) { return }
+    let ty = module.types.index_get(id)
+    if ty.kind == "struct" || ty.kind == "enum" || ty.kind == "trait" || ty.kind == "dyn" {
+        let _name = names.insert(ty.name)
+    }
+    lkp_cgu_type_dependencies(module, ty.first, visited, names)
+    lkp_cgu_type_dependencies(module, ty.second, visited, names)
+    lkp_cgu_type_dependencies(module, ty.array_element, visited, names)
+    for member in ty.members { lkp_cgu_type_dependencies(module, member, visited, names) }
+    for field in ty.fields { lkp_cgu_type_dependencies(module, field.type_id, visited, names) }
+    for signature in ty.cases {
+        lkp_cgu_type_dependencies(module, signature.result, visited, names)
+        for field in signature.params { lkp_cgu_type_dependencies(module, field.type_id, visited, names) }
+    }
+}
+
 fn lkp_cgu_projected_declarations(module: LkpModule, assigned: Vec[i64], index: i64,
-                                  names: HashMap[String, i64], globals: String) -> String {
+                                  names: HashMap[String, i64], globals: Vec[LkpCguDeclaration]) -> String {
     let referenced = HashSet[String].create()
     let contracts = HashSet[String].create()
+    let visited_types = HashSet[i64].create()
+    let type_names = HashSet[String].create()
     let declarations = Vec[String].new()
     defer referenced.destroy()
     defer contracts.destroy()
+    defer visited_types.destroy()
+    defer type_names.destroy()
     defer declarations.destroy()
     for i in 0..module.functions.len() {
         if assigned.index_get(i) != index { continue }
         let f = module.functions.index_get(i)
         let _defined = referenced.insert(f.signature.name)
         for j in f.instruction_start..f.instruction_end {
-            let name = lkp_cgu_reference(module.instructions.index_get(j))
+            let inst = module.instructions.index_get(j)
+            let name = lkp_cgu_reference(inst)
             if name != "" { let _reference = referenced.insert(name) }
+            lkp_cgu_type_dependencies(module, inst.type_id, visited_types, type_names)
+            for operand in inst.operands {
+                if operand.kind == "type" || operand.kind == "binding" {
+                    lkp_cgu_type_dependencies(module, operand.index, visited_types, type_names)
+                }
+            }
         }
     }
     if index == 0 {
         for global in module.globals {
             if global.kind != "VTABLE" { continue }
             for name in global.symbols { let _reference = referenced.insert(name) }
+            lkp_cgu_type_dependencies(module, global.type_id, visited_types, type_names)
         }
     }
     for name in referenced {
         let Some(id) = names.get(name) else { continue }
         let f = module.functions.index_get(id)
+        lkp_cgu_type_dependencies(module, f.signature.result, visited_types, type_names)
+        for field in f.signature.params {
+            lkp_cgu_type_dependencies(module, field.type_id, visited_types, type_names)
+        }
         let origin = f.cgu_origin
         let signature = lkp_signature_text(module, f) + " " + f.inline_mode + " " +
             f.temperature + " " + f.suspension + " " + f.export_symbol +
@@ -558,27 +596,41 @@ fn lkp_cgu_projected_declarations(module: LkpModule, assigned: Vec[i64], index: 
     declarations.sort_by(lkp_string_less)
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
-    unsafe { keel_buf_push_str(buffer, globals + "\n") }
+    for global in globals {
+        if global.name == "" || type_names.contains(global.name) {
+            unsafe { keel_buf_push_str(buffer, global.row + "\n") }
+        }
+    }
     for declaration in declarations { unsafe { keel_buf_push_str(buffer, declaration + "\n") } }
     return lkp_buffer_text(buffer)
 }
 
-fn lkp_cgu_globals(text: String, names: HashMap[String, i64]) -> String {
-    let buffer = unsafe { keel_buf_new() }
-    defer { unsafe { keel_buf_free(buffer) } }
+fn lkp_cgu_globals(text: String, names: HashMap[String, i64]) -> Vec[LkpCguDeclaration] {
+    let rows = Vec[LkpCguDeclaration].new()
     let mut start = 0
     while start < byte_len(text) {
         let end = find_byte_offset(text, "\n", start) ?? byte_len(text)
         let row = byte_slice(text, start, end)
         // Referenced function declarations and attributes are keyed above.
         // Keep runtime compatibility declarations that have no parsed symbol.
-        let ext = if starts_with(row, "EXT ") { find_byte_offset(row, " ", 4) ?? byte_len(row) } else { 0 }
-        if !starts_with(row, "ATTR fn ") && (ext == 0 || !names.contains(byte_slice(row, 4, ext))) {
-            unsafe { keel_buf_push_str(buffer, row + "\n") }
+        let c = lkp_cursor(LkpLine { text: row, number: 0 })
+        defer c.position.destroy()
+        let directive = lkp_word(c, "") catch { "" }
+        let mut owner = ""
+        if lkp_is_aggregate(directive) { owner = lkp_word(c, ":,") catch { "" } }
+        if directive == "ATTR" {
+            let subject = lkp_word(c, "") catch { "" }
+            if subject == "fn" { start = end + 1; continue }
+            if subject == "struct" || subject == "enum" || subject == "field" || subject == "trait" {
+                owner = lkp_word(c, "") catch { "" }
+            }
+        }
+        if directive != "EXT" || !names.contains(lkp_word(c, "") catch { "" }) {
+            rows.push(LkpCguDeclaration { name: owner, row: row })
         }
         start = end + 1
     }
-    return lkp_buffer_text(buffer)
+    return rows
 }
 
 fn lkp_cgu_symbols(module: LkpModule, assigned: Vec[i64], index: i64, count: i64, options: LkpCguOptions) -> Vec[LkpShardSymbol] {
@@ -789,7 +841,8 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
             let _id = names.insert(module.functions.index_get(id).signature.name, id)
         }
     }
-    let globals = if projected { lkp_cgu_globals(module.global_text, names) } else { "" }
+    let globals = if projected { lkp_cgu_globals(module.global_text, names) } else { Vec[LkpCguDeclaration].new() }
+    defer globals.destroy()
     i = 0
     while i < count {
         let identity = if per_module {

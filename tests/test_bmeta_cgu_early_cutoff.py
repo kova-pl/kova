@@ -125,7 +125,7 @@ pub fn result() -> i64 {
         source = other / upstream.relative_to(self.checkout)
         source.write_text(source.read_text().replace("return 10", """
     let mut total = 17
-    let values: [2]i64 = [0, 1]
+    let values: [3]i64 = [0, 0, 1]
     for i in values { total += i }
     return total
 """))
@@ -134,7 +134,11 @@ pub fn result() -> i64 {
         self.assertGreaterEqual(hits / (hits + misses), 0.95)
         self.assert_uncached_behavior(other, 18)
 
-        self.write("src/aaa_added.keel", "package aaa_added\npub fn new_value() -> i64 { return 99 }\n", other)
+        self.write("src/aaa_added.keel", """\
+package aaa_added
+pub struct Added { value: i64 }
+pub fn new_value() -> i64 { return Added { value: 99 }.value }
+""", other)
         self.write("src/main.keel", "import aaa_added\n" + main, other)
         self.assertEqual(self.counts(self.build(other)), (27, 1))
         self.run_program(18)
