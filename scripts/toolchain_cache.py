@@ -32,8 +32,11 @@ def check(artifact):
         raise ValueError(f"toolchain cache receipt mismatch: {metadata}")
 
 
-def check_inputs(manifest):
-    for entry in manifest.read_text(encoding="utf-8").splitlines():
+def check_inputs(manifest, key):
+    expected_key, *inputs = manifest.read_text(encoding="utf-8").splitlines()
+    if expected_key != key:
+        raise ValueError(f"toolchain cache key changed during build: {manifest}")
+    for entry in inputs:
         expected, filename = entry.split("\t", 1)
         if sha256(Path(filename)) != expected:
             raise ValueError(f"toolchain cache input changed during build: {filename}")
@@ -42,7 +45,7 @@ def check_inputs(manifest):
 def publish(artifact, source, manifest):
     entry = artifact.parent
     entry.parent.mkdir(parents=True, exist_ok=True)
-    check_inputs(manifest)
+    check_inputs(manifest, entry.name)
     if entry.exists():
         check(artifact)
         return
@@ -52,7 +55,7 @@ def publish(artifact, source, manifest):
         shutil.copy2(source, staged)
         metadata = receipt(staged, entry.name)
         (staging / "metadata.json").write_text(json.dumps(metadata) + "\n", encoding="utf-8")
-        check_inputs(manifest)
+        check_inputs(manifest, entry.name)
         try:
             staging.rename(entry)
         except OSError as error:

@@ -22,7 +22,7 @@ function(keel_stage_cached_file source destination)
     if(NOT source STREQUAL destination)
         add_custom_command(OUTPUT "${destination}"
             COMMAND "${CMAKE_COMMAND}" -E copy "${source}" "${destination}"
-            DEPENDS "${source}"
+            DEPENDS "${source}" ${ARGN}
             VERBATIM)
     endif()
 endfunction()

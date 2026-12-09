@@ -21,18 +21,20 @@ option(KOVA_STATIC_DIST "Keep distribution builds on the static bridge" OFF)
 set(KEEL_SHARED_LLVM_BRIDGE AUTO CACHE STRING
     "Use a shared LLVM bridge (AUTO enables it for supported single-config development builds)")
 set_property(CACHE KEEL_SHARED_LLVM_BRIDGE PROPERTY STRINGS AUTO ON OFF)
+get_property(_keel_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+set(_keel_build_type "${CMAKE_BUILD_TYPE}")
+if(NOT DEFINED CMAKE_BUILD_TYPE)
+    set(_keel_build_type "$ENV{CMAKE_BUILD_TYPE}")
+endif()
+string(TOUPPER "${_keel_build_type}" _keel_build_type)
+if(NOT _keel_multi_config AND _keel_build_type MATCHES "^(|DEBUG|RELWITHDEBINFO)$"
+   AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KOVA_STATIC_DIST)
+    set(_keel_development_config TRUE)
+endif()
 if(KEEL_SHARED_LLVM_BRIDGE STREQUAL "AUTO")
     set(_keel_auto_shared_bridge TRUE)
     set(KEEL_SHARED_LLVM_BRIDGE OFF)
-    get_property(_keel_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
-    set(_keel_build_type "${CMAKE_BUILD_TYPE}")
-    if(NOT DEFINED CMAKE_BUILD_TYPE)
-        set(_keel_build_type "$ENV{CMAKE_BUILD_TYPE}")
-    endif()
-    string(TOUPPER "${_keel_build_type}" _keel_build_type)
-    if(CMAKE_HOST_SYSTEM_NAME MATCHES "^(Darwin|Linux)$" AND NOT _keel_multi_config
-       AND _keel_build_type MATCHES "^(|DEBUG|RELWITHDEBINFO)$"
-       AND NOT KOVA_STATIC_TOOLCHAIN AND NOT KOVA_STATIC_DIST
+    if(CMAKE_HOST_SYSTEM_NAME MATCHES "^(Darwin|Linux)$" AND _keel_development_config
        AND NOT KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_PREBUILT_LLVM_BRIDGE
        AND NOT KOVA_PREBUILT_COMPILER AND NOT KEEL_LINK_LLVM_DYLIB)
         set(KEEL_SHARED_LLVM_BRIDGE ON)
@@ -1814,11 +1816,41 @@ if(KEEL_PREBUILT_RUNTIME_CORE_DIR AND NOT CMAKE_CONFIGURATION_TYPES)
             set(_kova_rt_cached TRUE)
         endif()
     endif()
+elseif(_keel_development_config AND CMAKE_SYSTEM_NAME MATCHES "^(Darwin|Linux)$"
+       AND NOT CMAKE_CROSSCOMPILING AND NOT KEEL_PREBUILT_RUNTIME_DIR)
+    # The C PAL and its ABI headers are inputs to the Kova objects even
+    # though the native archive keeps their object files separately.
+    file(GLOB_RECURSE _kova_rt_cache_sources CONFIGURE_DEPENDS
+        "${_kova_rt_root}/*.c" "${_kova_rt_root}/*.h" "${_kova_rt_root}/*.inc"
+        "${_kova_rt_root}/*.def" "${_kova_rt_root}/*.S" "${_kova_rt_root}/*.ll")
+    if(KEEL_PREBUILT_STAGE1_COMPILER)
+        set(_kova_rt_producer "${KEEL_PREBUILT_STAGE1_COMPILER}")
+    else()
+        set(_kova_rt_producer ${_keel_bootstrap_source_deps} ${_keel_extension_sources})
+        list(REMOVE_ITEM _kova_rt_producer "${_keel_std_source_manifest}")
+        if(KEEL_BOOTSTRAP_FROM_SEED)
+            list(APPEND _kova_rt_producer "${KEEL_BOOTSTRAP_SEED}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/bootstrap/boot_from_kir.c")
+        else()
+            list(APPEND _kova_rt_producer "${KOVA_BOOTSTRAP}")
+        endif()
+    endif()
+    keel_toolchain_cache(runtime-core libkova_rt_core.a C
+        INPUTS ${_kova_rt_cache_sources} ${_kova_rt_sources} ${_keel_std_sources}
+            ${_kova_rt_producer} "${CMAKE_CURRENT_LIST_FILE}"
+            ${KEEL_PREBUILT_LLVM_BRIDGE}
+        OPTIONS "${PROJECT_VERSION}" "${LLVM_PACKAGE_VERSION}" "${LLVM_DIR}" "${LLD_DIR}"
+            "${_keel_llvm-bridge_cache_key}" "${KOVA_BOOTSTRAP_CGU_COUNT}"
+            ${_kova_rt_sync_opt} ${_kova_rt_target_args})
+    if(_keel_runtime-core_cache_hit)
+        set(_kova_rt_cached TRUE)
+        set(_kova_rt_cached_archive "${_keel_runtime-core_cache_artifact}")
+    endif()
 endif()
 if(_kova_rt_cached)
     message(STATUS "Using cached Kova runtime archive")
     set(_kova_rt_archive "${CMAKE_CURRENT_BINARY_DIR}/libkova_rt_core.a")
-    keel_stage_cached_file("${_kova_rt_cached_archive}" "${_kova_rt_archive}")
+    keel_stage_cached_file("${_kova_rt_cached_archive}" "${_kova_rt_archive}" ${_keel_runtime-core_cache_manifest})
     add_custom_target(keel_restore_kova_rt_core DEPENDS "${_kova_rt_archive}")
     add_library(kova_rt_core STATIC IMPORTED GLOBAL)
     set_target_properties(kova_rt_core PROPERTIES IMPORTED_LOCATION "${_kova_rt_archive}")
@@ -1837,10 +1869,10 @@ else()
             set(runtime_opt ${_kova_rt_sync_opt})
         endif()
         set(object "${CMAKE_CURRENT_BINARY_DIR}/kova_rt/${piece_name}${CMAKE_C_OUTPUT_EXTENSION}")
-        set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}")
+        set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}" "${_keel_runtime-core_cache_manifest}")
         set(rewrite)
         if(KOVA_USE_EXACT_DEPFILE)
-            set(source_deps "${piece}" "${_keel_rewrite_depfile}")
+            set(source_deps "${piece}" "${_keel_rewrite_depfile}" "${_keel_runtime-core_cache_manifest}")
             set(rewrite COMMAND "${Python3_EXECUTABLE}" "${_keel_rewrite_depfile}"
                 ${_kova_rt_source_membership_args} "${object}.d" "${object}")
         endif()
@@ -1861,6 +1893,9 @@ else()
     set_source_files_properties(${_kova_rt_objects} PROPERTIES GENERATED TRUE EXTERNAL_OBJECT TRUE)
     add_library(kova_rt_core STATIC ${_kova_rt_objects})
     set_target_properties(kova_rt_core PROPERTIES LINKER_LANGUAGE C PREFIX "lib" SUFFIX ".a")
+    if(_keel_runtime-core_cache_artifact)
+        keel_publish_toolchain_cache(kova_rt_core runtime-core)
+    endif()
     install(TARGETS kova_rt_core ARCHIVE DESTINATION lib)
 endif()
 if(TARGET keel_bootstrap_wait_core)
