@@ -13,7 +13,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
   const {imports, preload, integrity} = source
   const memory = new wasm.Memory({initial: 1}), table = new wasm.Table({element: "anyfunc", initial: 1})
   const stack = new wasm.Global({value: "i32", mutable: true}, page)
-  const live = Object.create(null), rtEnv = Object.create(null), compiling = new Map()
+  const live = Object.create(null), rtEnv = Object.create(null), pending = new Map()
   let next = page, limit = page, runtime
 
   const host = bindHost(memory, stack, live, loadChunk, () => runtime, compile, source.prefetch, rtEnv)
@@ -38,21 +38,21 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
     ex.__wasm_call_ctors?.()
     live[id] = ex
     if (id.startsWith("keel:keel_rt_")) Object.assign(rtEnv, ex)
-    if (id.startsWith("keel:std.")) for (const name in ex)
-      if (/^keel_(bytes|collection|typed_buf|cold_err|json)_/.test(name) || name === "keel_buf_push_json_quoted")
-        rtEnv[name] = ex[name]
+    if (id.startsWith("keel:std.")) for (const key in ex)
+      if (/^keel_(bytes|collection|typed_buf|cold_err|json|buf_push_json)_/.test(key))
+        rtEnv[key] = ex[key]
     if (id.startsWith("keel:keel_rt_core@")) runtime = ex
   }
 
   async function compile(id) {
-    if (!compiling.has(id)) {
+    if (!pending.has(id)) {
       const url = imports[id]
       if (!url) throw Error("unknown chunk " + id)
-      compiling.set(id, wasm.compileStreaming(fetch(baseURL ? new URL(url, baseURL) : url, {integrity: integrity?.[id]})))
+      pending.set(id, wasm.compileStreaming(fetch(baseURL ? new URL(url, baseURL) : url, {integrity: integrity?.[id]})))
     }
-    const promise = compiling.get(id)
+    const promise = pending.get(id)
     return promise.catch(error => {
-      if (compiling.get(id) === promise) compiling.delete(id)
+      if (pending.get(id) === promise) pending.delete(id)
       throw error
     })
   }
@@ -64,7 +64,7 @@ export async function createLoader(source, {fetch = globalThis.fetch, baseURL, e
       const modules = await Promise.all(batch.map(compile))
       batch.forEach((dep, i) => {
         if (!live[dep]) install(dep, modules[i])
-        compiling.delete(dep)
+        pending.delete(dep)
       })
     }
     if (wakerId !== undefined) runtime.keel_wasm_wake(wakerId)
