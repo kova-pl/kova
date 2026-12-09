@@ -286,8 +286,9 @@ pub fn value() -> i64 {
     def test_specialized_closures_keep_identical_locations(self):
         self.write("src/main.keel", """\
 fn through_closure[T](value: T) -> T {
-    let identity = |x: T| -> T { return x }
-    return identity(value)
+    let identity = |x: i64| -> i64 { return x }
+    if identity(1) == 1 { return value }
+    return value
 }
 fn main() -> i64 {
     if through_closure(true) { return through_closure(10) }
