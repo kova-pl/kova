@@ -228,9 +228,54 @@ add_custom_target(program ALL DEPENDS "${output}")
 
 
 class KovaDepfileConfigurationTest(unittest.TestCase):
-    def test_opt_in_keeps_bootstrap_and_default_globs(self):
+    def configure_repo(self, generator, *options, cgu_count=None):
+        cmake = shutil.which("cmake")
+        if not cmake:
+            self.skipTest("cmake not available")
+        if generator.startswith("Ninja"):
+            tool = shutil.which(os.environ.get("KOVA_TEST_NINJA") or "ninja")
+        else:
+            tool = shutil.which("nmake" if os.name == "nt" else "make")
+        if not tool:
+            self.skipTest(f"build tool for {generator} not available")
+        with tempfile.TemporaryDirectory(prefix="kova configure ") as directory:
+            work = Path(directory)
+            rsp = work / "backend.rsp"
+            rsp.touch()
+            env = os.environ.copy()
+            env.pop("KEEL_CGU_COUNT", None)
+            if cgu_count is not None:
+                env["KEEL_CGU_COUNT"] = cgu_count
+            result = subprocess.run(
+                [cmake, "-S", ROOT, "-B", work / "build", "-G", generator,
+                 f"-DCMAKE_MAKE_PROGRAM={tool}", "-DKEEL_BOOTSTRAP_FROM_SEED=OFF",
+                 f"-DKOVA_BOOTSTRAP={sys.executable}", f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}",
+                 *options],
+                env=env, capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            return (work / "build" / "CMakeCache.txt").read_text(encoding="utf-8").splitlines()
+
+    def test_ninja_defaults_to_exact_depfiles_and_four_cgus(self):
+        for generator in ("Ninja", "Ninja Multi-Config"):
+            with self.subTest(generator=generator):
+                cache = self.configure_repo(generator)
+                self.assertIn("KOVA_USE_EXACT_DEPFILE:BOOL=ON", cache)
+                self.assertIn("KOVA_BOOTSTRAP_CGU_COUNT:STRING=4", cache)
+
+    def test_ninja_allows_opt_out_and_reads_cgu_environment(self):
+        cache = self.configure_repo("Ninja", "-DKOVA_USE_EXACT_DEPFILE=OFF", cgu_count="8")
+        self.assertIn("KOVA_USE_EXACT_DEPFILE:BOOL=OFF", cache)
+        self.assertIn("KOVA_BOOTSTRAP_CGU_COUNT:STRING=8", cache)
+
+    def test_makefiles_default_off_and_explicit_cgu_count_takes_precedence(self):
+        generator = "NMake Makefiles" if os.name == "nt" else "Unix Makefiles"
+        cache = self.configure_repo(generator, "-DKOVA_BOOTSTRAP_CGU_COUNT=8", cgu_count="4")
+        self.assertIn("KOVA_USE_EXACT_DEPFILE:BOOL=OFF", cache)
+        self.assertIn("KOVA_BOOTSTRAP_CGU_COUNT:STRING=8", cache)
+
+    def test_exact_edges_keep_legacy_fallbacks(self):
         cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
-        self.assertRegex(cmake, r'option\(KOVA_USE_EXACT_DEPFILE "[^"]+" OFF\)')
         self.assertIn('message(FATAL_ERROR "KOVA_USE_EXACT_DEPFILE requires a Ninja generator")', cmake)
         self.assertIn('set(depfile_arg --emit-depfile "${depfile}" PARENT_SCOPE)', cmake)
         self.assertIn('set(depfile_keyword DEPFILE "${depfile}" PARENT_SCOPE)', cmake)
@@ -246,14 +291,15 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
             "\nendif()", 1)[0]
         self.assertIn("if(KOVA_USE_EXACT_DEPFILE)", membership)
         self.assertIn("keel_source_membership_hash(_kova_rt_source_membership_hash", membership)
-        self.assertIn("keel_source_membership_hash(_keel_stage_source_membership_hash", membership)
+        self.assertIn("keel_source_membership_hash(_keel_stage_source_membership_hash", cmake)
         self.assertNotIn("file(WRITE", membership)
         self.assertNotIn(".source-membership", cmake)
 
         bootstrap = cmake.split('OUTPUT "${_keel_stage1_exe}"', 1)[1].split("endif()", 1)[0]
-        self.assertIn("${_keel_bootstrap_source_deps}", bootstrap)
-        self.assertNotIn("${depfile_arg}", bootstrap)
-        self.assertIn("if(KOVA_USE_EXACT_DEPFILE AND compiler STREQUAL _keel_public_exe)", cmake)
+        self.assertIn("${_keel_stage1_source_deps}", bootstrap)
+        self.assertIn("${_keel_bootstrap_depfile_arg}", bootstrap)
+        self.assertIn("${_keel_bootstrap_depfile_keyword}", bootstrap)
+        self.assertIn("set(_keel_stage1_source_deps ${_keel_bootstrap_source_deps})", cmake)
 
         runtime = cmake.split("foreach(piece IN ITEMS", 1)[1].split("endforeach()", 1)[0]
         self.assertIn('set(source_deps ${_kova_rt_sources} "${_kova_rt_source_manifest}")', runtime)
@@ -272,10 +318,10 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
         settings = cmake.split("set(_keel_stage1_test_source_deps", 1)[1].split(
             "if(KEEL_CACHE_STAGE1_OBJECTS)", 1)[0]
         default, exact = settings.split("if(KOVA_USE_EXACT_DEPFILE)")
-        self.assertIn("${_keel_bootstrap_source_deps} ${_keel_stage1_test_bundled_sources}", default)
+        self.assertIn("${_keel_bootstrap_source_deps} ${_kova_rt_sources} ${_keel_extension_sources}", default)
         self.assertIn("set(_keel_stage2_source_deps ${_keel_bootstrap_source_deps})", default)
         self.assertNotIn("${_keel_bootstrap_source_deps}", exact)
-        self.assertNotIn("${_keel_stage1_test_bundled_sources}", exact)
+        self.assertNotIn("${_kova_rt_sources}", exact)
         self.assertIn('set(_keel_self_hosted_compiler_deps "${_keel_public_exe}")', exact)
         self.assertIn('${_keel_stage_source_membership_args}', exact)
         self.assertNotIn("${_keel_stage_source_membership_dep}", cmake)
@@ -298,7 +344,7 @@ class KovaDepfileConfigurationTest(unittest.TestCase):
                 self.assertIn("${depfile_arg}", edge)
                 self.assertIn("${depfile_keyword}", edge)
                 self.assertNotIn("${_keel_bootstrap_source_deps}", edge)
-                self.assertNotIn("${_keel_stage1_test_bundled_sources}", edge)
+                self.assertNotIn("${_kova_rt_sources}", edge)
                 rewrite = "_keel_stage1_test_rewrite" if output == "_keel_stage1_test_exe" else "_keel_stage2_rewrite"
                 self.assertIn(f"${{{rewrite}}}", edge)
 
