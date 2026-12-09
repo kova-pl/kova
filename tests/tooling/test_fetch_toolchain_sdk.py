@@ -512,6 +512,27 @@ class HostToolsTests(unittest.TestCase):
 
 
 class ReleaseDownloadTests(unittest.TestCase):
+    class _FakeClock:
+        def __init__(self):
+            self.now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    class _TrickleResponse(io.BytesIO):
+        def __init__(self, payload, clock, delay_per_read):
+            super().__init__(payload)
+            self.headers = Message()
+            self.clock = clock
+            self.delay_per_read = delay_per_read
+
+        def read1(self, size):
+            self.clock.advance(self.delay_per_read)
+            return super().read1(size)
+
     def test_bearer_header_is_scoped_to_the_initial_github_request(self):
         with tempfile.TemporaryDirectory() as temporary, patch.dict(
             os.environ, {"GH_TOKEN": "test-gh-token", "GITHUB_TOKEN": "test-fallback-token"}, clear=True
@@ -551,6 +572,53 @@ class ReleaseDownloadTests(unittest.TestCase):
             dest = Path(temporary) / "asset"
             fetcher.download_record({"url": url}, dest)
             self.assertEqual(dest.read_bytes(), b"asset")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+
+    def test_wall_clock_deadline_cleans_up_and_retries_a_trickle_response(self):
+        url = "https://github.com/asset"
+        clock = self._FakeClock()
+        slow_response = self._TrickleResponse(b"partial", clock, delay_per_read=1.1)
+        success_response = io.BytesIO(b"asset")
+        success_response.headers = Message()
+        success_response.headers["Content-Length"] = "5"
+        destination = Path(tempfile.mkdtemp()) / "asset"
+        self.addCleanup(shutil.rmtree, destination.parent)
+        original_unlink = Path.unlink
+        removed = []
+
+        def recording_unlink(path, missing_ok=False):
+            removed.append(path)
+            return original_unlink(path, missing_ok=missing_ok)
+
+        with patch.object(fetcher.time, "monotonic", clock.monotonic), patch.object(
+            urllib.request, "urlopen", side_effect=[slow_response, success_response]
+        ), patch.object(fetcher.time, "sleep") as sleep, patch.object(
+            Path, "unlink", recording_unlink
+        ):
+            fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
+
+        self.assertEqual(destination.read_bytes(), b"asset")
+        self.assertIn(destination, removed)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1])
+
+    def test_every_expired_attempt_fails_with_a_clear_timeout_message(self):
+        url = "https://github.com/asset"
+        clock = self._FakeClock()
+        responses = [
+            self._TrickleResponse(b"partial", clock, delay_per_read=1.1)
+            for _ in range(4)
+        ]
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            fetcher.time, "monotonic", clock.monotonic
+        ), patch.object(urllib.request, "urlopen", side_effect=responses) as open_url, patch.object(
+            fetcher.time, "sleep"
+        ) as sleep:
+            destination = Path(temporary) / "asset"
+            with self.assertRaisesRegex(fetcher.SdkError, "wall-clock deadline"):
+                fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
+            self.assertFalse(destination.exists())
+
+        self.assertEqual(open_url.call_count, 4)
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
 
     def test_does_not_retry_a_missing_asset(self):

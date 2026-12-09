@@ -38,6 +38,9 @@ TARGET_ALIASES = {
     "windows-x64": "windows-x86_64",
 }
 SHA256_LENGTH = 64
+DOWNLOAD_ATTEMPT_TIMEOUT_SECONDS = 900.0
+DOWNLOAD_SOCKET_TIMEOUT_SECONDS = 30.0
+DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 
 
 class SdkError(Exception):
@@ -219,7 +222,12 @@ def has_openssl_threads(path: Path) -> bool:
     return False
 
 
-def download_record(record: dict, destination: Path) -> None:
+def download_record(
+    record: dict,
+    destination: Path,
+    *,
+    attempt_timeout: float = DOWNLOAD_ATTEMPT_TIMEOUT_SECONDS,
+) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     url = record["url"]
     request = urllib.request.Request(url)
@@ -230,9 +238,27 @@ def download_record(record: dict, destination: Path) -> None:
         request.add_unredirected_header("Authorization", f"Bearer {token}")
 
     for attempt in range(4):
+        deadline = time.monotonic() + attempt_timeout
         try:
-            with urllib.request.urlopen(request, timeout=30) as response, destination.open("wb") as stream:
-                shutil.copyfileobj(response, stream, length=1024 * 1024)
+            with urllib.request.urlopen(
+                request, timeout=min(DOWNLOAD_SOCKET_TIMEOUT_SECONDS, attempt_timeout)
+            ) as response, destination.open("wb") as stream:
+                read_chunk = getattr(response, "read1", response.read)
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"download attempt exceeded {attempt_timeout:g}-second "
+                            "wall-clock deadline"
+                        )
+                    chunk = read_chunk(DOWNLOAD_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    stream.write(chunk)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"download attempt exceeded {attempt_timeout:g}-second "
+                            "wall-clock deadline"
+                        )
                 content_length = response.headers.get("Content-Length")
                 if content_length and stream.tell() < int(content_length):
                     raise ConnectionError("incomplete HTTP response")
