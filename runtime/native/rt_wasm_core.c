@@ -608,18 +608,4 @@ keel_obs_log_record_t keel_obs_log_wasm_take(void) {
 }
 
 uint64_t keel_obs_log_wasm_dropped(void) { return wasm_log_dropped; }
-
-/* Only the WASIp2 logging path references the stdout adapter. */
-void keel_print_str(const char* text);
-void keel_obs_log_wasi_write(keel_obs_log_record_t record) {
-    const unsigned severity = record.anchor.severity < 4 ? record.anchor.severity : 3;
-    char line[sizeof(record.message.bytes) + 6] = {'[', "DIWE"[severity], ']', ' '};
-    size_t i = 0;
-    for (; i < record.message.len && i < sizeof(record.message.bytes); ++i) {
-        uint8_t byte = record.message.bytes[i];
-        line[i + 4] = byte < 32 ? ' ' : (char)byte;
-    }
-    line[i + 4] = '\n';
-    keel_print_str(line);
-}
 #endif

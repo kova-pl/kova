@@ -199,7 +199,27 @@ async function wasip2Stdout(compiler, work) {
     assert.equal(checked.status, 0, checked.stderr)
     assert.match(checked.stdout, /^target triple = "wasm32-unknown-wasip2"$/m)
   }
-  const bytes = await readFile(output)
+  await verifyWasip2Stdout(await readFile(output), "WASI stdout\n")
+}
+
+async function wasip2StructuredLogs(compiler, work) {
+  const source = join(work, "structured-log.keel")
+  const output = join(work, "structured-log.wasm")
+  await writeFile(source, String.raw`
+import std.obs.{Logger, LogFields, LogLevel}
+
+fn main() -> i64 {
+    let fields = LogFields.empty().str("route", "a \"quote\"\nnext").int("offset", -9223372036854775807 - 1)
+    Logger.create(LogLevel.Info).warn("request failed", fields.bool_val("retry", false))
+    return 42
+}
+`)
+  build(compiler, source, output, work, ["--target=wasm32-wasip2", "--wasm-chunks=single"])
+  const line = String.raw`[W] request failed "retry"=false "offset"=-9223372036854775808 "route"="a \"quote\"\x0anext"`
+  await verifyWasip2Stdout(await readFile(output), line + "\n")
+}
+
+async function verifyWasip2Stdout(bytes, expected) {
   assert.ok(WebAssembly.validate(bytes))
   const module = await WebAssembly.compile(bytes)
   const stdout = "wasi:cli/stdout@0.2.0"
@@ -233,7 +253,7 @@ async function wasip2Stdout(compiler, work) {
   })
   memory = exports.memory
   assert.equal(exports.keel_fn_main(), 42n)
-  assert.equal(text, "WASI stdout\n")
+  assert.equal(text, expected)
   assert.deepEqual(closed, [7])
   fail = true
   assert.throws(exports.keel_fn_main, WebAssembly.RuntimeError)
@@ -886,6 +906,10 @@ for (const compiler of compilers) {
     }
     const work = await mkdtemp(join(process.cwd(), "wasm-cli-"))
     try {
+      if (target === "wasip2-structured-logs") {
+        await wasip2StructuredLogs(compiler, work)
+        return
+      }
       const version = spawnSync(compiler, ["--version"], {cwd: work, encoding: "utf8"})
       assert.ifError(version.error)
       const stage1 = version.status === 0 && version.stdout.includes("(stage1 self-hosted)")
