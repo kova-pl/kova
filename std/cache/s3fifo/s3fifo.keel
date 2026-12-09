@@ -4,7 +4,7 @@ package std.collections
 
 import std.collections.{HashKey, HashMap, Vec, VecDeque}
 import std.sync.{SyncErr}
-import std.task.{is_canceled}
+import std.task.{__cache_callback_owner, is_canceled}
 import gate
 import flight
 
@@ -314,7 +314,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let hash = self.hash(key)
         if let Some(existing) = self.shard(hash).get(key) { return existing }
         let task = unsafe { keel_task_current_exec() }
-        let weight = with (CACHE_CALLBACK_TASK: task) { self.weigher(key, value) }
+        let weight = __cache_callback_owner().with(task, || { self.weigher(key, value) })
         return self.admit(key, hash, value, builtin.to[i64](weight), None) ?? value
     }
 
@@ -474,8 +474,6 @@ struct EvictionStep {
 }
 extern "C" fn keel_task_current_exec() -> i64
 
-const CACHE_CALLBACK_TASK: Key[i64] = Key[i64] {}
-
 enum CacheLookup[V] {
     Hit(V),
     ReentrantWait,
@@ -555,7 +553,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
         let task = unsafe { keel_task_current_exec() }
         // Scoped values may be inherited by spawned tasks. Only reject
         // nested waits on the task executing the callback.
-        let inside_callback = (context.get(CACHE_CALLBACK_TASK) ?? -1) == task
+        let inside_callback = __cache_callback_owner().get_or(-1) == task
         let Some(lookup) = shard.begin_flight(key, inside_callback) else { return Err(CacheLoadErr.Aborted) }
         return match lookup {
             CacheLookup.Hit(value) => Ok(value),
@@ -574,7 +572,7 @@ impl[K: HashKey, V] S3FifoCache[K, V] {
                 shard.finish_flight(key, flight, FlightOutcome[V].Error(error))
             }
         }
-        let outcome = with (CACHE_CALLBACK_TASK: task) { self.load_value(key, hash, flight, loader) }
+        let outcome = __cache_callback_owner().with(task, || { self.load_value(key, hash, flight, loader) })
         shard.finish_flight(key, flight, outcome)
         finished = true
         return outcome.result()

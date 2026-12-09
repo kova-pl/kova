@@ -408,8 +408,6 @@ extern "C" fn keel_cleanup_pop(node: i64) -> void
 extern "C" fn keel_coro_pin_freeze() -> void
 extern "C" fn keel_coro_unpin_freeze() -> void
 
-const TASK_SCOPE_CLEANUP: Key[i64] = Key[i64] {}
-
 fn unwind_scope(address: i64, reason: i32) -> void {
     let guard = unsafe { ptr_load[ScopeCleanup](address, 0) }
     // Destroy closes admission, cancels, and waits even during trap unwind.
@@ -420,22 +418,12 @@ fn unwind_scope(address: i64, reason: i32) -> void {
     __free_state(address)
 }
 
-fn unwind_scoped_task(reason: i32) -> void {
-    unwind_scope(context.get(TASK_SCOPE_CLEANUP) ?? 0, reason)
-}
-
 fn register_scope_cleanup(address: i64) -> void {
-    // Stage-0 has a thin pointer; Stage-1 adds a hidden environment
-    // argument that takes the place of the C callback's context argument.
-    // The cleanup node is unused until push. Use its first two words to
-    // recover the callable entry before the runtime initializes the node.
-    if sizeof[fn(i64, i32) -> void]() == sizeof[i64]() {
-        let entry: fn(i64, i32) -> void = unwind_scope
-        unsafe { ptr_store[fn(i64, i32) -> void](address, 0, entry) }
-    } else {
-        let entry: fn(i32) -> void = unwind_scoped_task
-        unsafe { ptr_store[fn(i32) -> void](address, 0, entry) }
+    let entry: extern "C" fn(i64, i32) -> void = |context_address: i64, reason: i32| {
+        unwind_scope(context_address, reason)
     }
+    // Temporarily use the cleanup node's first word for the C entry point.
+    unsafe { ptr_store[extern "C" fn(i64, i32) -> void](address, 0, entry) }
     let code = unsafe { ptr_load[i64](address, 0) }
     // KEEL_CLEANUP_KIND_TASK_SCOPE in rt_core.h.
     unsafe { keel_cleanup_push(address, 3, code, address) }
@@ -514,18 +502,15 @@ fn with_task_scope[T](mgr: TaskMgr, deadline_ns: i64, body: fn(TaskScope) -> T) 
             previous: 0, callback: 0, context_address: 0, kind: 0, armed: 0, scope: handle,
         })
     }
-    with (TASK_SCOPE_CLEANUP: guard) {
-        register_scope_cleanup(guard)
-        // Children can borrow addresses from the parent's stack until join.
-        unsafe { keel_coro_pin_freeze() }
-        let result = body(children)
-        unsafe {
-            keel_cleanup_pop(guard)
-            keel_vthread_scope_destroy(handle)
-            keel_coro_unpin_freeze()
-        }
-        __free_state(guard)
-        return Ok(move result)
+    register_scope_cleanup(guard)
+    // Children can borrow addresses from the parent's stack until join.
+    unsafe { keel_coro_pin_freeze() }
+    let result = body(children)
+    unsafe {
+        keel_cleanup_pop(guard)
+        keel_vthread_scope_destroy(handle)
+        keel_coro_unpin_freeze()
     }
-    return Err(SpawnErr.Other)
+    __free_state(guard)
+    return Ok(move result)
 }
