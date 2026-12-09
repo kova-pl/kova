@@ -221,6 +221,32 @@ pub fn total() -> i64 {
     write(std, "unicode/text/text.keel", read(std / unicode_source))
     write(std, unicode_source, "// Reference-only Kova surface\ninvalid reference\n")
     invoke(compiler, env, app, "check", main)
+    legacy_path_pin(compiler, env, work)
+
+
+def legacy_path_pin(compiler, env, work):
+    root = work / "legacy-pin"
+    app = root / "app"
+    write(app, "keel.mod", '.{ name: "oldapp", deps: .{ olddep: .{ path: "../olddep" } } }\n')
+    write(app, "src/main.keel", """package oldapp
+import olddep.lib.{value}
+fn main() -> i64 { value() - 7 }
+""")
+    write(root, "olddep/keel.mod", '.{ name: "olddep" }\n')
+    write(root, "olddep/src/lib.keel", "package olddep.lib\npub fn value() -> i64 { 7 }\n")
+    write(root, "olddep/src/lib.kova", "// Reference-only Kova surface\ninvalid reference\n")
+    # The v1 legacy digest covers keel.mod and lib.keel, even with lib.kova present.
+    lock = write(app, "keel.lock", """{
+  "lock_version": 1,
+  "packages": [
+    {"name":"olddep","vers":"0.1.0","hash":"blake3-8705ab000f082b1b7a8343d706bc0c608c4ec43a45b0d5bb829475de953fd29b","url":"path:../olddep","lazy":false,"capabilities":[],"options":{},"deps":{}}
+  ]
+}
+""")
+    original = read(lock)
+    invoke(compiler, env, app, "fetch", "--offline")
+    invoke(compiler, env, app, "build")
+    assert read(lock) == original
 
 
 def wasm(compiler, env, work):

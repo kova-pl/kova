@@ -141,7 +141,7 @@ pub fn fetch_git_ref(selector: String, ref: String) -> Result[String, String] {
     return Ok((if selector == "tag" { "refs/tags/" } else { "refs/remotes/origin/" }) + ref)
 }
 fn fetch_collect(root: String, fs: BuildCacheFs, handle: i64, leaf: String, dir: String, git: bool,
-    modern: bool, files: Vec[String], depth: i64) -> Result[void, String] {
+    legacy_path: bool, files: Vec[String], depth: i64) -> Result[void, String] {
     if depth > 128 { return Err("dependency directory nesting limit") }
     // Opening each directory first makes unreadable directories an error rather
     // than treating the legacy enumerator's empty result as an empty subtree.
@@ -152,14 +152,15 @@ fn fetch_collect(root: String, fs: BuildCacheFs, handle: i64, leaf: String, dir:
             let name = build_text_slice(names, start, i); start = i + 1
             if !fetch_clean(name) || build_text_contains(name, "/") || name == "." || name == ".." ||
                 (previous != "" && !build_less(previous, name)) { return Err("invalid dependency entry") }; previous = name
-            if git || (name != ".git" && name != ".keel-cache" && name != "keel-out" && name != "kova-out" && name != ".kova-cache") {
+            if git || (name != ".git" && name != ".keel-cache" && name != "keel-out" &&
+                (legacy_path || (name != "kova-out" && name != ".kova-cache"))) {
                 let path = if dir == "." { name } else { dir + "/" + name }
                 let full = path_join(root, path)
                 if fetch_realpath(full) != full { return Err("symbolic link in dependency tree: " + path) }
-                if fs.is_dir(path) { try fetch_collect(root, fs, handle, leaf, path, git, modern, files, depth + 1) }
+                if fs.is_dir(path) { try fetch_collect(root, fs, handle, leaf, path, git, legacy_path, files, depth + 1) }
                 else if !fs.is_file(path) { return Err("non-regular dependency entry: " + path) }
-                else if git || name == "keel.mod" || (modern && name == "mod.kova") ||
-                    build_text_ends(name, ".keel") || build_text_ends(name, ".kova") { files.push(path) }
+                else if git || name == "keel.mod" || build_text_ends(name, ".keel") ||
+                    (!legacy_path && build_text_ends(name, ".kova")) { files.push(path) }
             } else {
                 let path = if dir == "." { name } else { dir + "/" + name }
                 if fetch_realpath(path_join(root, path)) == "" { return Err("invalid excluded dependency entry") }
@@ -171,12 +172,12 @@ fn fetch_collect(root: String, fs: BuildCacheFs, handle: i64, leaf: String, dir:
 pub fn fetch_tree_digest(root: String, git: bool) -> Result[String, String] {
     return fetch_package_digest(root, git, false)
 }
-fn fetch_package_digest(root: String, git: bool, modern: bool) -> Result[String, String] {
+fn fetch_package_digest(root: String, git: bool, modern: bool, legacy_path: bool = false) -> Result[String, String] {
     let real = try fetch_package_root(root, modern); let fs = BuildCacheFs.open(real) catch { return Err("cannot open dependency tree") }; defer fs.destroy()
     let parent = path_dirname(real); let leaf = path_basename(real)
     let handle = unsafe { keel_fs_os_open(parent) }
     if handle == 0 { return Err("cannot enumerate dependency tree") }; defer { unsafe { keel_fs_os_destroy(handle) } }
-    let files = Vec[String].new(); defer files.destroy(); try fetch_collect(real, fs, handle, leaf, ".", git, modern, files, 0)
+    let files = Vec[String].new(); defer files.destroy(); try fetch_collect(real, fs, handle, leaf, ".", git, legacy_path, files, 0)
     let mut has_manifest = false; let mut f = 0
     while f < files.len() {
         let file = files.index_get(f)
@@ -702,7 +703,13 @@ fn fetch_resolve_one(state: FetchState, declaring: String, git_root: String, dep
         entry.hash = try fetch_package_digest(source, false, state.modern)
         if state.options.offline {
             let Some(locked) = pin else { return Err("offline path dependency has no lockfile pin: " + dep.alias) }
-            if locked.hash != entry.hash { return Err("offline path dependency does not match " + (if state.modern { "kova.lock" } else { "keel.lock" }) + ": " + dep.alias) }
+            if locked.hash != entry.hash {
+                // Older keel.lock pins did not include Kova sources in the path digest.
+                if state.modern || locked.hash != (try fetch_package_digest(source, false, false, legacy_path: true)) {
+                    return Err("offline path dependency does not match " + (if state.modern { "kova.lock" } else { "keel.lock" }) + ": " + dep.alias)
+                }
+                entry.hash = locked.hash
+            }
         }
     } else if dep.git != "" {
         let Some(selection) = fetch_source_for(selections, group, dep.alias) else { return Err("missing Git source selection") }
