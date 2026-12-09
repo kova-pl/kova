@@ -596,6 +596,35 @@ test("Tier 2 WebAssembly stdlib", async t => {
       assert.deepEqual(state.lengths, [10, 10, 8])
     })
   }
+  await t.test("Stage-1 ChaCha8 drains its final block before trapping", async () => {
+    const source = join(work, "chacha8-exhaustion.keel")
+    const rand = await readFile(join(root, "std/rand/rand.keel"), "utf8")
+    // Compile the unit test in std.rand so it can seed the private counter.
+    await writeFile(source, rand.replace("package std.rand\n", "package std.rand\n\nimport std.err.{isolate}\n") + `
+@test("ChaCha8 exhausts its 64-bit block counter")
+fn chacha8_exhaustion() {
+    let mut rng = ChaCha8.from_seed(0, 0, 0, 0, 0, 0, 0, 0)
+    rng.counter = 0xffffffffffffffff
+    let expected: [8]u64 = [
+        0x11bb2fcace0b8adf, 0x0744a6a98f97291f, 0x245af55f97ed8cc6, 0xef6a7e68d0657270,
+        0xa7b0e446ac7e59b3, 0x5a77f1b0c8493a9b, 0xcb9b6d6aebd7edc3, 0x14e0797a5176f238,
+    ]
+    for i in 0..8 {
+        assert_msg(rng.next_u64() == expected[i], "ChaCha8 final block word")
+    }
+    let drained = rng
+    let result = isolate(|| -> u32 {
+        let mut exhausted = drained
+        return exhausted.next_u32()
+    })
+    match result {
+        Ok(_) => assert_msg(false, "ChaCha8 reused the keystream after its final block"),
+        Err(trap) => assert_eq(trap.message, "ChaCha8 block counter exhausted"),
+    }
+}
+`)
+    run(stage1, ["test", source], work)
+  })
   await t.test("Stage-1 UUID and ULID on native and WASIp2", async () => {
     const fixtures = await mkdtemp(join(work, "fixtures-"))
     await writeFile(join(fixtures, "uuid.keel"), uuidFixture)
