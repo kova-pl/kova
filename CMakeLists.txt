@@ -1018,19 +1018,25 @@ endif()
 
 if(KEEL_SHARED_LLVM_BRIDGE)
     include(cmake/KeelSharedLlvmBridge.cmake)
+    if(NOT _keel_prebuilt_shared_bridge)
+        keel_select_shared_bridge_cxx_runtime()
+    endif()
 endif()
 if(KEEL_SHARED_LLVM_BRIDGE AND _keel_development_config AND NOT KEEL_PREBUILT_LLVM_BRIDGE)
+    keel_toolchain_sdk_inputs(_keel_bridge_sdk_inputs ${_keel_bridge_libs} ${_keel_bridge_cxx_libs})
+endif()
+if(_keel_bridge_sdk_inputs)
     file(GLOB_RECURSE _keel_bridge_sources CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/compiler/backend/llvm/bridge/*")
     set(_keel_bridge_filename "${CMAKE_SHARED_LIBRARY_PREFIX}keel_llvm_bridge${CMAKE_SHARED_LIBRARY_SUFFIX}")
     keel_toolchain_cache(llvm-bridge "${_keel_bridge_filename}" CXX
-        INPUTS ${_keel_bridge_sources} "${CMAKE_CURRENT_LIST_FILE}"
+        INPUTS ${_keel_bridge_sources} ${_keel_bridge_sdk_inputs} "${CMAKE_CURRENT_LIST_FILE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/KeelSharedLlvmBridge.cmake"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keel_llvm_bridge.exports"
             "${CMAKE_CURRENT_SOURCE_DIR}/cmake/keel_llvm_bridge.map"
         OPTIONS "${LLVM_PACKAGE_VERSION}" "${LLVM_DIR}" "${LLD_DIR}"
             ${LLVM_INCLUDE_DIRS} ${LLD_INCLUDE_DIRS} ${LLVM_DEFINITIONS_LIST}
-            "${LLVM_ENABLE_RTTI}" ${LLVM_TARGETS_TO_BUILD} ${_keel_bridge_libs})
+            "${LLVM_ENABLE_RTTI}" ${LLVM_TARGETS_TO_BUILD} ${_keel_bridge_libs} ${_keel_bridge_cxx_libs})
     if(_keel_llvm-bridge_cache_hit)
         get_filename_component(_keel_selected_bridge_dir "${_keel_llvm-bridge_cache_artifact}" DIRECTORY)
     else()
