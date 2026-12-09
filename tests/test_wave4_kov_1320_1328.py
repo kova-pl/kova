@@ -37,6 +37,7 @@ class TestWave4Kov1320To1328(unittest.TestCase):
         report = {
             "instruction_parity": True,
             "optimized": {"instruction_parity": True},
+            "linux_oob_shm_recovery_contract": True,
             "idle_rss_drift_bytes": {"off": 0, "default": 0},
             "wasm_l0_bytes": 8192,
         }
@@ -63,6 +64,22 @@ class TestWave4Kov1320To1328(unittest.TestCase):
                 ):
                     self.assertEqual(gate.main(), expected)
 
+    def test_kov_1322_step1_requires_all_linux_recovery_cases(self) -> None:
+        recovery = _load_module("p0_recovery", "benchmarks/b12_err_obs_overhead/p0_recovery.py")
+        cases = {
+            "abort": {"fatal": "SIGABRT"},
+            "overflow": {"fatal": "ArithmeticOverflow"},
+            "spin": {"classification": "reactor_stall_over_5ms"},
+            "enospc": {"recovery_class": "running_snapshot"},
+        }
+        self.assertTrue(recovery.linux_recovery_passed(dict(cases, platform="linux")))
+        self.assertFalse(recovery.linux_recovery_passed(dict(cases, platform="darwin")))
+        for case in cases:
+            with self.subTest(case=case):
+                partial = dict(cases, platform="linux")
+                del partial[case]
+                self.assertFalse(recovery.linux_recovery_passed(partial))
+
     def test_kov_1322_step1_p0_gates_harness(self) -> None:
         if sys.platform not in ("linux", "darwin"):
             self.skipTest("Step 1 recovery requires a POSIX host")
@@ -71,9 +88,11 @@ class TestWave4Kov1320To1328(unittest.TestCase):
         if not compiler.is_file() or not shutil.which("node"):
             self.skipTest("Step 1 measurement requires Stage-1 and Node")
         script = ROOT / "benchmarks/b12_err_obs_overhead/p0_step1_gate.py"
+        container = os.getenv("KOVA_P0_LINUX_CONTAINER")
+        linux_args = ["--linux-container", container] if container else []
         with tempfile.TemporaryFile(mode="w+") as output:
             result = subprocess.run(
-                [sys.executable, script, "--compiler", compiler.resolve(), "--runs", "5"],
+                [sys.executable, script, "--compiler", compiler.resolve(), "--runs", "5", *linux_args],
                 cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, text=True, timeout=300,
             )
             output.seek(0)
@@ -87,12 +106,16 @@ class TestWave4Kov1320To1328(unittest.TestCase):
         self.assertTrue(report["instruction_parity"])
         self.assertEqual(report["optimized"]["llvm_optimization_level"], 2)
         self.assertEqual(
-            report["passed"], report["optimized"]["instruction_parity"] and report["always_on_overhead_within_2pct"]
+            report["passed"],
+            report["optimized"]["instruction_parity"]
+            and report["always_on_overhead_within_2pct"]
+            and report["linux_oob_shm_recovery_contract"],
         )
         self.assertEqual(report["idle_rss_drift_bytes"], {"off": 0, "default": 0})
         self.assertLessEqual(report["wasm_l0_bytes"], 8192)
         self.assertFalse(report["wasm_l0_task_envelope_present"])
         self.assertEqual(report["oob_recovery"][sys.platform]["overflow"]["fatal"], "ArithmeticOverflow")
+        self.assertEqual(report["linux_oob_shm_recovery_contract"], sys.platform == "linux" or bool(container))
 
     def test_kov_1324_server_reference_and_kov_1325_goosedb_raftkv_chaos(self) -> None:
         srv = (ROOT / "examples/server_reference/main.keel").read_text()

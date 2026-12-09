@@ -16,7 +16,7 @@ import subprocess
 import tempfile
 import time
 
-from p0_recovery import ROOT, log_tail, logged, recover
+from p0_recovery import ROOT, linux_recovery_passed, log_tail, logged, recover
 
 WASM_L0_MAX_BYTES = 8192
 MAX_DEFAULT_OBS_OVERHEAD_PCT = 2.0
@@ -163,6 +163,7 @@ def gates_pass(report: dict) -> bool:
         report["instruction_parity"]
         and report["optimized"]["instruction_parity"]
         and report["always_on_overhead_within_2pct"]
+        and report["linux_oob_shm_recovery_contract"]
         and not any(report["idle_rss_drift_bytes"].values())
         and report["wasm_l0_bytes"] <= WASM_L0_MAX_BYTES
     )
@@ -224,6 +225,7 @@ def measure(compiler: Path, work: Path, args: argparse.Namespace) -> dict:
         "wasm_l0_task_envelope_present": False,
         "timing_status": timing_status,
         "oob_recovery": recovery,
+        "linux_oob_shm_recovery_contract": linux_recovery_passed(recovery.get("linux", {})),
     }
     return dict(report, passed=gates_pass(report))
 

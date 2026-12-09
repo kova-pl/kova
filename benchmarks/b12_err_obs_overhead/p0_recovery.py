@@ -38,6 +38,16 @@ def logged(
     return stdout.read_text() if output else None
 
 
+def linux_recovery_passed(report: dict) -> bool:
+    return (
+        report.get("platform") == "linux"
+        and report.get("abort", {}).get("fatal") == "SIGABRT"
+        and report.get("overflow", {}).get("fatal") == "ArithmeticOverflow"
+        and report.get("spin", {}).get("classification") in ("reactor_stall_over_5ms", "host_cpu_throttled")
+        and report.get("enospc", {}).get("recovery_class") == "running_snapshot"
+    )
+
+
 def recover(cc: str, work: Path) -> dict:
     linux = sys.platform == "linux"
     if not linux and sys.platform != "darwin":
