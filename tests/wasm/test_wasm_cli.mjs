@@ -573,7 +573,7 @@ async function nestedSuspension(compiler, work, stage1) {
     "package first",
     "lazy import second",
     "fn value() -> i64 { return 41 }",
-    "pub fn mount() -> i64 { return value() }",
+    `${stage1 ? "@io " : ""}pub fn mount() -> i64 { return value() }`,
   ].join("\n")
   await writeFile(first, routeSource)
   await writeFile(join(work, "second.keel"), "package second\npub fn resolve() -> i64 { return 40 }\n")
@@ -877,7 +877,7 @@ async function layeredCrypto(compiler, work) {
 import std.crypto.{CryptoErr, aes256_gcm_open, aes256_gcm_seal, random_bytes, sha512, zeroize}
 import std.encoding.{ByteString, hex_encode_bytes}
 
-pub fn entropy_status() -> i64 {
+@io pub fn entropy_status() -> i64 {
     let bytes = random_bytes(1) catch error {
         return if error == CryptoErr.BackendUnavailable { 1 } else { 2 }
     }
