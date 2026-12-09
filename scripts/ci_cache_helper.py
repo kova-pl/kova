@@ -753,6 +753,10 @@ def stage1_keys(
     compiler = hashlib.sha256(
         f'{keys["native_bridge_key"]}\n{sources}\n{bootstrap_sources}\n'.encode()
     ).hexdigest()[:24]
+    stage0_std_preparation = tree_hash(root, (), ("cmake/prepare_stage0_std.py",))
+    objects = hashlib.sha256(
+        f"{compiler}\n{stage0_std_preparation}\n".encode()
+    ).hexdigest()[:24]
     staging, harness_entry, *fixtures = HARNESS_INPUTS
     harness_sources = stage1_import_hash(
         root, Path("compiler") / Path(harness_entry).name, (harness_entry, *fixtures),
@@ -765,7 +769,7 @@ def stage1_keys(
     result = {
         "stage0_version": stage0_version,
         "stage0_digest": digest,
-        "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{compiler}",
+        "stage1_objects_action_key": f"kova-stage1-objects-v2-{platform}-{host}-{objects}",
         "stage1_harness_action_key": f"kova-stage1-harness-v2-{platform}-{host}-{compiler}-{harness}",
         "runtime_core_action_key": f"kova-runtime-core-v1-{platform}-{host}-{compiler}-{runtime_core[:24]}",
         "stage1_cas_action_key": f"{cas_prefix}{compiler}-{harness}",
