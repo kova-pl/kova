@@ -16,7 +16,7 @@ def main():
     # Qualified imports must resolve to the same compiler tree as the local
     # imports. Stage one complete source distribution for the shared build.
     shutil.copytree(ROOT / "compiler", root / "compiler")
-    for tree in ("std", "runtime", "x"):
+    for tree in ("std", "runtime", "x", "core"):
         shutil.copytree(ROOT / tree, root / tree)
     sources = root / "compiler"
     for fixture in fixtures:

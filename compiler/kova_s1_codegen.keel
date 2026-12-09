@@ -180,9 +180,8 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     if opts.header_path != "" && !opts.syntax_only && kir != "" {
         stage1_emit_c_header(st, kir, opts.header_path) catch error { cli_error(error); return "" }
     }
-    if cache_open != 0 && !str_eq(kir, "") {
-        let mode: i64 = unsafe { host_frontend_mode(opts.frontend) }
-        if mode == 2 {
+    if !opts.syntax_only && kir != "" {
+        if patching {
             let changed: String = unsafe { host_frontend_changed_package(opts.frontend) }
             let changed_meta: String = canonical_bmeta_for(st, changed)
             let patched = unsafe { host_frontend_patch(opts.frontend, kir, changed_meta) }
@@ -202,11 +201,14 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 println(diagnostic_envelope(in_path, 0, "[" + bmeta_join(diagnostics, ",") + "]"))
             }
             kir = unsafe { host_frontend_kir(opts.frontend) }
-        } else if mode == 0 {
+        } else if cache_open != 0 || st.emit_cgu_sources {
             let mut debug: i64 = 0
             if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") { debug = 1 }
             let started: i64 = unsafe { keel_monotonic_now_ns() }
-            let manifest_ok: i64 = bmeta_cache_manifest(st)
+            let contracts = buf_new()
+            defer { unsafe { keel_buf_free(contracts) } }
+            let manifest_ok = bmeta_cache_manifest(st, contracts, cache_open != 0)
+            if st.emit_cgu_sources { kir = kir + buf_as_str(contracts) }
             if debug != 0 {
                 unsafe { keel_eprintln("[frontend-cache] manifest " + i64_text((unsafe { keel_monotonic_now_ns() } - started) / 1000) + " us") }
             }
@@ -335,6 +337,12 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "1") }
     } else if release_cgus && opts.kir_path == "" && unsafe { keel_env_get("KEEL_KIR_LOCS") } == "" {
         unsafe { keel_rt_set_env("KEEL_KIR_LOCS", "2") }
+    }
+    if opts.opt_level == 0 && !opts.self_link && !wasm_target(opts.target) && opts.kir_path == "" {
+        let locs = unsafe { keel_env_get("KEEL_KIR_LOCS") }
+        if locs == "" || locs == "1" {
+            unsafe { keel_rt_set_env("KEEL_KIR_LOCS", if locs == "1" { "3" } else { "2" }) }
+        }
     }
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
     // backend resolves `auto` from the optimization level.

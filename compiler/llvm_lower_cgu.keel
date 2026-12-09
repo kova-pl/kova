@@ -274,6 +274,17 @@ fn lil_configured_cgus() -> Result[i64, String] {
     return Ok(if requested == 1 { -1 } else { requested })
 }
 
+fn lil_cgu_mode(options: LilBackendOptions, target_kind: u32, configured: i64) -> Result[String, String] {
+    let mode = unsafe { keel_env_get("KEEL_CGU_MODE") }
+    let native_debug = options.opt_level == 0 && target_kind == 1
+    if mode == "per-module" { return Ok(if native_debug { mode } else { "" }) }
+    if mode == "consistent-hash" { return Ok(mode) }
+    if mode != "" && mode != "auto" { return Err("KEEL_CGU_MODE must be auto, per-module or consistent-hash") }
+    return Ok(if native_debug && !options.self_link && configured == 0 {
+        "per-module"
+    } else { "" })
+}
+
 fn lil_requested_cgus(options: LilBackendOptions, kind: u32, coro: String, target: LilTarget, configured: i64) -> i64 {
     if options.macho_hotpatch || (options.keep_object != "" && !lil_retain_cgu_archive(options)) ||
        options.split_dwarf_name != "" || options.release_symbols || kind == 4 ||
@@ -476,8 +487,8 @@ fn lil_link_shard_batch(mut backend: LilBackend, nodes: Vec[LilKirNode], parsed:
             for work in batch { if work.lock != 0 { access.unlock(work.lock) } }
         }
     }
-    // The shard key includes its index. Claim in index order across builds
-    // so concurrent writers cannot deadlock, and publish on the caller.
+    // Claim in partition order across builds so concurrent writers cannot
+    // deadlock, and publish on the caller.
     for i in first..end {
         let shard = shards.index_get(i)
         let object = path_join(scratch, "module-" + i64_text(shard.index) + ".o")

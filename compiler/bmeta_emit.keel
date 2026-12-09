@@ -7,7 +7,7 @@ import state
 import aggregates
 import lexer
 import kinds
-import std.collections.{Vec}
+import std.collections.{HashSet, Vec}
 
 fn bmeta_hex_digit(value: i64) -> i64 {
     if value < 10 {
@@ -955,6 +955,79 @@ fn bmeta_body_summary_for(st: CompilerState, owner: i64) -> String {
     return bmeta_body_summary(st, index)
 }
 
+fn bmeta_codegen_body_index(st: CompilerState) -> BmetaBodyIndex {
+    let index = bmeta_body_index()
+    if !st.emit_cgu_sources { return index }
+    let mut i = 0
+    while i < ivec_len(st.declarations) {
+        let declaration = ivec_get(st.declarations, i)
+        let id = ivec_get(declaration, 0)
+        let pos = ivec_get(st.fn_positions, id)
+        let end = bmeta_fn_body_end(st, ivec_get(declaration, 1))
+        if pos >= 0 && end >= 0 && ivec_get(declaration, 4) == 0 {
+            bmeta_index_body(st, index, pos, end, svec_get(st.fn_names, id), false)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.fn_templates) {
+        let template = ivec_get(st.fn_templates, i)
+        let end = bmeta_fn_body_end(st, ivec_get(template, 3))
+        if end >= 0 {
+            bmeta_index_body(st, index, ivec_get(template, 0), end, svec_get(st.fn_template_names, i), false)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ivec_len(st.comptime_constants) {
+        let entry = ivec_get(st.comptime_constants, i)
+        let pos = ivec_get(entry, 0)
+        bmeta_index_body(st, index, pos, ivec_get(entry, 2), "$const." + token_text(st, pos), false)
+        i += 1
+    }
+    return index
+}
+
+fn bmeta_add_body_digest(st: CompilerState, body: BmetaSharedBody, summaries: i64) {
+    let digest = bmeta_fingerprint(source_tokens(st, body.pos, body.end))
+    let identity = package_name(st, body.pos) + ":" + body.symbol
+    bmeta_insert(summaries, bmeta_quote(identity + ":" + digest))
+}
+
+fn bmeta_shared_body_digest(st: CompilerState, index: BmetaBodyIndex, root: BmetaSharedBody) -> String {
+    let pending = Vec[BmetaSharedBody].new()
+    let seen = HashSet[i64].create()
+    defer pending.destroy()
+    defer seen.destroy()
+    let _root = seen.insert(root.pos)
+    pending.push(root)
+    let summaries = svec_new()
+    let mut i = 0
+    while i < pending.len() {
+        let body = pending.index_get(i)
+        bmeta_add_body_digest(st, body, summaries)
+        let mut pos = body.pos + 1
+        while pos < body.end {
+            if ivec_get(st.tok_kinds, pos) == TOK_IDENT {
+                let matches = sym_index_find(index.names, token_text(st, pos))
+                let mut j = 0
+                while matches >= 0 && j < ivec_len(matches) {
+                    let mut dependency = index.bodies.index_get(ivec_get(matches, j))
+                    // Specializations at the same declaration share a source body.
+                    if seen.insert(dependency.pos) {
+                        dependency.symbol = token_text(st, dependency.pos)
+                        pending.push(dependency)
+                    }
+                    j += 1
+                }
+            }
+            pos += 1
+        }
+        i += 1
+    }
+    return bmeta_fingerprint(bmeta_join(summaries, ","))
+}
+
 fn bmeta_body_summary(st: CompilerState, index: BmetaBodyIndex) -> String {
     // An importing unit can observe shareable bodies and the declarations
     // they reference. Follow identifiers conservatively for overloaded
@@ -966,9 +1039,7 @@ fn bmeta_body_summary(st: CompilerState, index: BmetaBodyIndex) -> String {
         let body = index.bodies.index_get(ivec_get(index.pending, i))
         let start = body.pos
         let end = body.end
-        let digest = bmeta_fingerprint(source_tokens(st, start, end))
-        let identity = package_name(st, start) + ":" + body.symbol
-        bmeta_insert(summaries, bmeta_quote(identity + ":" + digest))
+        bmeta_add_body_digest(st, body, summaries)
         let mut pos = start + 1
         while pos < end {
             if ivec_get(st.tok_kinds, pos) == TOK_IDENT {

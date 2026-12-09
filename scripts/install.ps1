@@ -281,7 +281,15 @@ try {
     $unpacked = Join-Path $work 'unpacked'
     Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
     $package = Join-Path $unpacked $name
-    foreach ($required in @('bin/kova.exe', 'lib/libkeel_rt.a')) {
+    $sharedCore = @(
+        'core/obs/event_ring.keel',
+        'core/obs/events.keel',
+        'core/obs/incident_sink.keel',
+        'core/obs/ledger.keel',
+        'core/obs/log_anchor.keel',
+        'core/obs/log_export.keel'
+    )
+    foreach ($required in @('bin/kova.exe', 'lib/libkeel_rt.a') + $sharedCore) {
         $entry = Get-Item -LiteralPath (Join-Path $package $required) -Force -ErrorAction SilentlyContinue
         if (-not $entry -or $entry.PSIsContainer -or $entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
             throw "Archive is missing $required."
@@ -309,7 +317,7 @@ try {
         $new = Join-Path $transaction 'new'
         $old = Join-Path $transaction 'old'
         [IO.Directory]::CreateDirectory($new) | Out-Null
-        $directories = @('bin', 'lib', 'include', 'std', 'x')
+        $directories = @('bin', 'lib', 'include', 'core', 'std', 'x')
         $sharedDirectories = @('bin', 'lib', 'include')
         foreach ($directory in $directories) {
             $source = Get-Item -LiteralPath (Join-Path $package $directory) -Force -ErrorAction SilentlyContinue

@@ -824,6 +824,9 @@ jobs:
         self.write_module(root, "std/uses_stage1.keel", "import stage1.compiler\n")
         self.write_module(root, "runtime/uses_rt.keel", "import rt.mem\n")
         self.write_module(root, "runtime/uses_stage1.keel", "import stage1.compiler\n")
+        self.write_module(root, "core/clean.keel", "import core.leaf\n")
+        self.write_module(root, "core/leaf.keel", "fn leaf() {}\n")
+        self.write_module(root, "core/uses_upper.keel", "import rt.mem\nimport std.mem\n")
 
         result, report = self.audit_json(root)
 
@@ -836,6 +839,8 @@ jobs:
         self.assertEqual(
             violations,
             {
+                ("core", "core/uses_upper.keel", "rt.mem"),
+                ("core", "core/uses_upper.keel", "std.mem"),
                 ("std", "std/uses_rt.keel", "rt.mem"),
                 ("std", "std/uses_stage1.keel", "stage1.compiler"),
                 ("rt", "runtime/uses_stage1.keel", "stage1.compiler"),

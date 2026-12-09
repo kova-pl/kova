@@ -281,6 +281,7 @@ class LintCheckMigrationTests(unittest.TestCase):
                     self.assertEqual(result.returncode, 0, f'std.{package} must resolve: {diagnostics}')
         installed_std = self.fixture / 'install/std'
         shutil.copytree(ROOT / 'std', installed_std)
+        shutil.copytree(ROOT / 'core', self.fixture / 'install/core')
         verify(self.env(KEEL_STD_DIR=''), relocated)
         shutil.rmtree(installed_std)
         configured = self.fixture / 'configured-std'

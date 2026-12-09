@@ -85,7 +85,7 @@ class RewriteKovaDepfileTests(unittest.TestCase):
         harness = HARNESS.read_text(encoding="utf-8")
         cmake = CMAKE.read_text(encoding="utf-8")
         self.assertIn('shutil.copytree(ROOT / "compiler", root / "compiler")', harness)
-        self.assertIn('for tree in ("std", "runtime", "x")', harness)
+        self.assertIn('for tree in ("std", "runtime", "x", "core")', harness)
         self.assertIn('sources = root / "compiler"', harness)
         self.assertIn(
             'set(_keel_stage1_test_entry "${_keel_stage1_test_sources}/compiler/${_keel_stage1_harness_name}")',

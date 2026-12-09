@@ -5,12 +5,14 @@ import build_cas
 import host_frontend_cache
 import host_platform
 import host_macho_hotpatch
+import build_dag
 import llvm_ir_lower
 import runtime_abi
 import dev_cache.lazy_dwarf_link.{lazy_dwarf_cgu_mode}
 import dev_cache.pipeline_bridge.{pipeline_dev_pass_keys, pipeline_backend_pass_stamp}
 import std.collections.{Vec}
 import std.process.{env_get}
+import std.text.{ends_with}
 
 pub fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: String, release: bool) -> Result[String, String] {
     let bytes = try hfc_read_bytes(object, HAC_FILE_LIMIT)
@@ -21,10 +23,38 @@ pub fn hcc_publish(layout: HacCacheLayout, key: String, object: String, dwo: Str
     return hac_cgu_store(layout, key, bytes, Some(debug), false)
 }
 
+pub fn hcc_runtime_header_abi() -> Result[String, String] {
+    let configured = unsafe { keel_env_get("RUNTIME_HEADER_ABI_SHA256") }
+    if configured != "" {
+        if !build_digest_valid(configured) { return Err("invalid RUNTIME_HEADER_ABI_SHA256") }
+        return Ok(configured)
+    }
+    let root = host_source_root()
+    if root == "" { return Err("cannot locate runtime ABI headers") }
+    let source = path_join(root, "runtime/abi/include/keel/runtime")
+    let directory = if hfc_is_directory(source) { source } else { path_join(root, "include/keel/runtime") }
+    let entries = Vec[HfcDirEntry].new()
+    defer entries.destroy()
+    try hfc_directory(directory, entries)
+    entries.sort_by(|a: HfcDirEntry, b: HfcDirEntry| { return build_less(a.name, b.name) })
+    let material = buf_new()
+    defer { unsafe { keel_buf_free(material) } }
+    for entry in entries {
+        if ends_with(entry.name, ".h") {
+            let digest = try hfc_file_digest(path_join(directory, entry.name))
+            buf_push_str(material, digest + "  " + entry.name + "\n")
+        }
+    }
+    let headers = buf_as_str(material)
+    if headers == "" { return Err("cannot fingerprint empty runtime ABI header tree") }
+    return Ok(host_content_sha256(headers))
+}
+
 fn hcc_configure(frontend: Option[HfcScope], options: LilBackendOptions, target: LilTarget, kind: u32) -> LilCacheConfig {
     let mode = unsafe { keel_env_get("KEEL_CGU_CACHE") }
     if mode == "0" || mode == "false" || mode == "off" { return LilCacheConfig {} }
     let compiler = hfc_cached_compiler_digest(frontend) catch { return LilCacheConfig {} }
+    let runtime_abi = hcc_runtime_header_abi() catch { return LilCacheConfig {} }
     let override = options.global_cache_dir
     let root = hac_cgu_cache_root(true, compiler, override)
     let dev_mode = unsafe { keel_env_get("KOVA_COMPILER_DEV") }
@@ -35,7 +65,7 @@ fn hcc_configure(frontend: Option[HfcScope], options: LilBackendOptions, target:
         f"bridge-23/pass={pipeline_backend_pass_stamp(options.opt_level != 0, options.opt_level)}"
     } else { "bridge-23" }
     let fingerprint = hac_codegen_fingerprint(HacCodegenKey {
-        compiler_digest: compiler, llvm_version: llvm,
+        compiler_digest: compiler, runtime_header_abi: runtime_abi, llvm_version: llvm,
         target: target.triple + "\n" + target.data_layout + "\nlink-kind=" + i64_text(builtin.to[i64](kind)) + "\n" + debug,
         opt_level: options.opt_level, release: options.opt_level != 0, verify: options.verify_llvm,
         coro_mode: unsafe { keel_env_get("KEEL_CORO_MODE") }, shared: kind == 2,
