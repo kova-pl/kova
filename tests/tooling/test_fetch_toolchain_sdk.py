@@ -39,10 +39,10 @@ def build_sdk_archive(directory: Path, target: str, *, nested: bool = True) -> t
         path = staging / artifact
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"fixture")
-    (staging / "include" / "openssl").mkdir(parents=True, exist_ok=True)
-    (staging / "include" / "openssl" / "configuration.h").write_text(
-        "#define OPENSSL_THREADS 1\n", encoding="utf-8",
-    )
+    if target.startswith("linux-"):
+        (staging / "include" / "openssl" / "target.h").write_text(
+            "#define OPENSSL_THREADS\n", encoding="utf-8",
+        )
     payload = directory / "fixture.tar"
     with tarfile.open(payload, "w") as archive:
         archive.add(staging, arcname="package-root" if nested else ".")
@@ -155,10 +155,8 @@ class CliTests(unittest.TestCase):
                 path = dest / artifact
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"stub")
-            (dest / "include" / "openssl").mkdir(parents=True, exist_ok=True)
-            (dest / "include" / "openssl" / "configuration.h").write_text(
-                "#define OPENSSL_THREADS 1\n", encoding="utf-8"
-            )
+            thread_header = dest / "include" / "openssl" / "target.h"
+            thread_header.write_text("#define OPENSSL_THREADS\n", encoding="utf-8")
             command = [
                 sys.executable,
                 "-B",
@@ -171,10 +169,35 @@ class CliTests(unittest.TestCase):
             ]
             completed = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertEqual(completed.returncode, 0, completed.stderr)
+            thread_header.write_text("// Threads disabled\n", encoding="utf-8")
+            completed = subprocess.run(command, capture_output=True, text=True, check=False)
+            self.assertNotEqual(completed.returncode, 0)
+            self.assertIn("lacks OPENSSL_THREADS in target.h", completed.stderr)
+            thread_header.write_text("#define OPENSSL_THREADS\n", encoding="utf-8")
             (dest / record["required_artifacts"][0]).unlink()
             completed = subprocess.run(command, capture_output=True, text=True, check=False)
             self.assertNotEqual(completed.returncode, 0)
             self.assertRegex(completed.stderr, "missing")
+
+    def test_legacy_linux_sdk_checks_openssl_configuration_header(self):
+        target = "linux-x86_64"
+        lock = {"tag": "legacy-sdk"}
+        record = {"required_artifacts": ["lib/libcrypto.a"], "sha256": "0" * 64}
+        with tempfile.TemporaryDirectory() as temporary:
+            dest = Path(temporary)
+            (dest / fetcher.MARKER).write_text(record["sha256"] + "\n", encoding="utf-8")
+            (dest / "sdk-metadata.json").write_text(
+                json.dumps({"tag": lock["tag"], "target": target}), encoding="utf-8",
+            )
+            (dest / "lib").mkdir()
+            (dest / "lib" / "libcrypto.a").touch()
+            configuration = dest / "include" / "openssl" / "configuration.h"
+            configuration.parent.mkdir(parents=True)
+            configuration.write_text("#define OPENSSL_THREADS 1\n", encoding="utf-8")
+            fetcher.validate_sdk(dest, target, lock, record)
+            configuration.unlink()
+            with self.assertRaisesRegex(fetcher.SdkError, "lacks OPENSSL_THREADS in configuration.h"):
+                fetcher.validate_sdk(dest, target, lock, record)
 
 
 class ExtractionTests(unittest.TestCase):

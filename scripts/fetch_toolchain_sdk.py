@@ -174,10 +174,12 @@ def validate_sdk(dest: Path, target: str, lock: dict, record: dict) -> None:
         path = dest / artifact
         if not path.is_file():
             raise SdkError(f"SDK at {dest} is missing {artifact}")
-    if target.startswith("linux-") and not has_openssl_threads(
-        dest / "include" / "openssl" / "configuration.h"
-    ):
-        raise SdkError(f"SDK at {dest} lacks OPENSSL_THREADS")
+    if target.startswith("linux-"):
+        # AWS-LC enables threading for Linux in its target header.
+        aws_lc = "share/licenses/AWS-LC.txt" in record["required_artifacts"]
+        thread_header = "target.h" if aws_lc else "configuration.h"
+        if not has_openssl_threads(dest / "include" / "openssl" / thread_header):
+            raise SdkError(f"SDK at {dest} lacks OPENSSL_THREADS in {thread_header}")
 
 
 def validate_marker(dest: Path, name: str, record: dict) -> None:
