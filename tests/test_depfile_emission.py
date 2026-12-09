@@ -16,7 +16,8 @@ OPAQUE_SOURCE = ROOT / "std/internal/opaque/opaque.keel"
 TEXT_SOURCES = (
     *(ROOT / "std/text" / f"{name}.keel" for name in ("text", "scan", "ops", "regex", "lexer")),
     *(ROOT / "std/collections" / f"{name}.keel"
-      for name in ("collections", "vec", "map", "deque_heap", "priority", "slotmap")),
+      for name in ("collections", "vec", "map", "deque_heap", "priority", "slotmap", "key", "resource", "slice")),
+    *(ROOT / "std/contracts" / f"{name}.keel" for name in ("collections", "math", "sim_caps")),
     ROOT / "std/internal/rt/rt.keel",
     OPAQUE_SOURCE,
 )
@@ -263,6 +264,14 @@ class DepfileEmissionTest(unittest.TestCase):
         check = self.invoke("check", entry, "--emit-depfile", self.depfile, status=2)
         self.assertIn("--emit-depfile is invalid for check", check.stderr)
         self.assertFalse(self.depfile.exists())
+
+    def test_invalid_cgu_count_fails_before_loading_the_input(self):
+        for count in ("0", "-1", "01", "65", "999", "9223372036854775808", "Auto"):
+            with self.subTest(count=count):
+                self.env["KEEL_CGU_COUNT"] = count
+                failed = self.build(self.work / "missing.keel", status=2)
+                self.assertIn("KEEL_CGU_COUNT must be an integer from 1 to 64 or auto", failed.stderr)
+                self.assertFalse(self.depfile.exists())
 
 
 if __name__ == "__main__":

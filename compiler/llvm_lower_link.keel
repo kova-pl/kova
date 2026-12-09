@@ -587,10 +587,19 @@ fn lil_native_sidecar_requested(options: LilBackendOptions, kind: u32) -> bool {
     return kind == 1 && options.opt_level > 0 && options.release_symbols
 }
 
-// CMake retains the O0 self-link inputs as a native archive for relinking.
+// The bootstrap can retain the self-link inputs as a native archive.
 fn lil_retain_cgu_archive(options: LilBackendOptions) -> bool {
-    return options.self_link && options.opt_level == 0 && options.keep_object != "" &&
+    return options.self_link && options.keep_object != "" &&
         unsafe { keel_env_get("KEEL_KEEP_SELF_LINK_ARCHIVE") } == "1"
+}
+
+fn lil_object_scratch(prefix: String, options: LilBackendOptions) -> String {
+    if lil_retain_cgu_archive(options) {
+        // The archive writer records the member paths, including directories.
+        let scratch = lil_normal_path(options.keep_object) + ".objects"
+        return if hps_create_directory(scratch) { scratch } else { "" }
+    }
+    return lil_normal_path(unsafe { keel_make_temp_dir(prefix) })
 }
 
 fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String, options: LilBackendOptions,
@@ -604,7 +613,18 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
         lil_append_inputs(args, options.libraries, "")
         return lil_archive(cgu, output, args, storage)
     }
-    if kind <= 2 {
+    let retain_archive = kind == 1 && lil_retain_cgu_archive(options)
+    let archive_debug_map = retain_archive && options.opt_level == 0 && unsafe { keel_rt_host_os() } == "macos"
+    if archive_debug_map {
+        // ld64 records the path of each debug input. Use the retained archive
+        // so the debug map refers to a durable path and deterministic members.
+        let input = Vec[String].new()
+        defer input.destroy()
+        input.push("-force_load")
+        input.push(options.keep_object)
+        try lil_native_inputs(args, input, options, cgu.target, backend.roots, false, output)
+        try lil_archive(cgu, options.keep_object, objects, storage)
+    } else if kind <= 2 {
         try lil_native_inputs(args, objects, options, cgu.target, backend.roots, kind == 2, output)
     } else {
         try lil_wasm_inputs(args, objects, options, cgu.target, backend.roots, kind == 4)
@@ -629,8 +649,11 @@ fn lil_link_objects(backend: LilBackend, cgu: LilCgu, kind: u32, output: String,
             }
         }
     }
-    try lil_bridge_link(cgu, kind, output, args, storage)
-    if kind == 1 && lil_retain_cgu_archive(options) {
+    lil_bridge_link(cgu, kind, output, args, storage) catch message {
+        if archive_debug_map { unsafe { keel_remove_file(options.keep_object) } }
+        return Err(message)
+    }
+    if retain_archive && !archive_debug_map {
         try lil_archive(cgu, options.keep_object, objects, storage)
     }
     return Ok(void)
