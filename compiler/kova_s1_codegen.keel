@@ -69,6 +69,10 @@ import std.mem.{ArenaMgr}
 import std.text.{find_byte_offset, split_vec}
 import kova_s1_frontend
 
+fn stage1_verify_lowering(opts: CliOptions, testing: bool) -> bool {
+    return testing || opts.verify_llvm || unsafe { keel_env_get("KEEL_VERIFY_MIDEND") } == "1"
+}
+
 fn stage1_check_target(input: String, project: i64, opts: CliOptions) -> i64 {
     let key = frontend_cache_options_key("check-target", opts, project, input)
     let identity = cacheable_environment_fingerprint("check-source", [key, input])
@@ -118,8 +122,11 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     // that can reach a cache or backend must satisfy the emitted contract.
     if !opts.syntax_only && error_count(st) == 0 && !str_eq(kir, "") {
         kir = kir_remove_unreachable(kir)
-        if !kir_verify_report(st, kir, in_path) { kir = "" }
-        else if !check_result_only && !retain_locations { kir = kir_strip_locations(kir) }
+        if stage1_verify_lowering(opts, testing) {
+            if !kir_verify_report_stage(st, kir, in_path, KIR_VERIFY_CLOSURES) ||
+                !kir_verify_report_stage(st, kir, in_path, KIR_VERIFY_CLEANUP) { kir = "" }
+        } else if !kir_verify_report(st, kir, in_path) { kir = "" }
+        if kir != "" && !check_result_only && !retain_locations { kir = kir_strip_locations(kir) }
     }
     // A status-only check verifies the emitted forms with their diagnostic
     // anchors. There is no consumer for a second, canonicalized KIR stream.
@@ -321,12 +328,13 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     // Forward the Tier 4 coroutine mode to the embedded LLVM backend. The
     // backend resolves `auto` from the optimization level.
     unsafe { keel_rt_set_env("KEEL_CORO_MODE", opts.coro_mode) }
-    if command == "check" && !standard_input_path(input) && frontend_cache_outputs_eligible(opts) &&
+    if command == "check" && !stage1_verify_lowering(opts, testing) &&
+        !standard_input_path(input) && frontend_cache_outputs_eligible(opts) &&
         !opts.timings && !opts.json_diagnostics && opts.kir_path == "" && opts.probe == "" {
         return stage1_check_target(input, project, opts)
     }
     let mut cache_open: i64 = 0
-    if !standard_input_path(input) && frontend_cache_eligible(command, opts) {
+    if !stage1_verify_lowering(opts, testing) && !standard_input_path(input) && frontend_cache_eligible(command, opts) {
         let key = frontend_cache_options_key(command, opts, project, input)
         cache_open = if opts.depfile_path == "" { host_frontend_begin(project, key) }
             else { host_frontend_begin_exact(project, key) }
