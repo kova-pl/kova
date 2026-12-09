@@ -276,6 +276,72 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.assertIn("Unexpanded generator expression in", result.stderr)
 
+    def test_prebuilt_backend_requires_defined_host_shims(self):
+        shims = (
+            "keel_host_clonefile", "keel_host_file_fileno", "keel_host_fsync",
+            "keel_host_hard_link", "keel_host_lstat_raw", "keel_host_pwrite", "keel_host_sha256",
+        )
+        # The legacy archive mentions every shim as an undefined symbol.
+        declarations = "".join(f"extern int {shim}(void);\n" for shim in shims)
+        calls = " + ".join(f"{shim}()" for shim in shims)
+        (self.work / "legacy.c").write_text(
+            declarations + f"int legacy(void) {{ return {calls}; }}\n", encoding="utf-8",
+        )
+        (self.work / "current.c").write_text(
+            "".join(f"int {shim}(void) {{ return 0; }}\n" for shim in shims), encoding="utf-8",
+        )
+        (self.work / "CMakeLists.txt").write_text(
+            'cmake_minimum_required(VERSION 3.20)\n'
+            'project(backend_fixture LANGUAGES C)\n'
+            'add_library(legacy STATIC legacy.c)\n'
+            'add_library(current STATIC current.c)\n'
+            'file(GENERATE OUTPUT "${CMAKE_BINARY_DIR}/archives.txt"\n'
+            '    CONTENT "$<TARGET_FILE:legacy>\\n$<TARGET_FILE:current>\\n")\n',
+            encoding="utf-8",
+        )
+        fixture = self.work / "archives"
+        self.command("cmake", "-S", self.work, "-B", fixture, "-G", "Ninja")
+        self.command("cmake", "--build", fixture)
+        legacy, current = (fixture / "archives.txt").read_text(encoding="utf-8").splitlines()
+
+        compiler = self.work / "bootstrap.py"
+        compiler.touch()
+        rsp = self.work / "keel_backend_libs.rsp"
+        hook = self.work / "capture-bootstrap.cmake"
+        hook.write_text(
+            'get_property(languages GLOBAL PROPERTY ENABLED_LANGUAGES)\n'
+            'file(WRITE "${CMAKE_BINARY_DIR}/bootstrap-mode.txt"\n'
+            '    "${_keel_compiler_only}\\n${KOVA_BOOTSTRAP}\\n${KEEL_BOOTSTRAP_FROM_SEED}\\n${languages}\\n")\n',
+            encoding="utf-8",
+        )
+        options = (
+            f"-DKOVA_PREBUILT_COMPILER={compiler.as_posix()}", "-DKEEL_BOOTSTRAP_FROM_SEED=ON",
+            f"-DCMAKE_PROJECT_kova_INCLUDE={hook.as_posix()}",
+        )
+        for archive, mode in ((legacy, ""), (current, "ON")):
+            with self.subTest(archive=archive):
+                rsp.write_text(f'"{archive}"\n', encoding="utf-8")
+                build = self.work / Path(archive).stem
+                result = self.configure(build, *options)
+                actual_mode, bootstrap, from_seed, languages = (
+                    (build / "bootstrap-mode.txt").read_text(encoding="utf-8").splitlines()
+                )
+                self.assertEqual(actual_mode, mode)
+                self.assertEqual(bootstrap, compiler.as_posix())
+                self.assertEqual(from_seed, "OFF")
+                if mode:
+                    self.assertEqual(languages, "NONE")
+                else:
+                    self.assertIn("C", languages.split(";"))
+                    self.assertIn("missing required keel_host_* shims", result.stdout)
+
+        rsp.write_text(f'"{legacy}"\n', encoding="utf-8")
+        result = self.configure(
+            self.work / "explicit-legacy", *options, f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}", succeeds=False,
+        )
+        self.assertIn("missing required keel_host_* shims", " ".join(result.stderr.split()))
+        self.assertIn("keel_host_hard_link", result.stderr)
+
     def build_cached_compiler_fixture(self):
         source = self.work / "compiler fixture"
         source.mkdir()
