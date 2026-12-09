@@ -7,9 +7,11 @@
 
 package std.collections.btree
 
-import std.contracts.math.{ensures, proves, complexity}
+import std.contracts.math.{requires, ensures, proves, complexity}
 
-import std.collections.{Vec}
+import std.collections.{
+    CollectionErrorKind, ReplaceRejected, UpsertReplaced, Vec,
+}
 import std.internal.rt.{keel_str_byte_at, keel_str_byte_len}
 
 @ensures(expr: "result == 3 && result >= 1")
@@ -40,6 +42,9 @@ impl BTreeKey for i64 {
 }
 
 impl BTreeKey for i32 {
+    @ensures(expr: "(self < other ==> result == -1) && (self > other ==> result == 1) && (self == other ==> result == 0)")
+    @proves(fact: "std.collections.btree.BTreeKey_i32.compare: strict_total_order_trichotomy")
+    @complexity(steps: "O(1)", max_allocs: 0)
     fn compare(self, other: i32) -> i64 {
         if self < other { return -1 }
         if self > other { return 1 }
@@ -83,6 +88,9 @@ impl BTreeKey for isize {
 }
 
 impl BTreeKey for bool {
+    @ensures(expr: "(self == other ==> result == 0) && (!self && other ==> result == -1) && (self && !other ==> result == 1)")
+    @proves(fact: "std.collections.btree.BTreeKey_bool.compare: strict_total_order_trichotomy")
+    @complexity(steps: "O(1)", max_allocs: 0)
     fn compare(self, other: bool) -> i64 {
         if self == other { return 0 }
         if !self { return -1 }
@@ -423,6 +431,61 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         self.insert_non_full(self.root(), key, value)
         self.set_len(self.len() + 1)
         return None
+    }
+
+    /// COL-01 / COL-12 `upsert`: updates an equal key in place while keeping the
+    /// original stored key and returning both `old_value` and `unadopted_key`, or
+    /// inserts `(key, value)` as a new ordered entry.
+    pub fn upsert(mut self, key: K, value: V) -> Option[UpsertReplaced[K, V]] {
+        let mut index = self.root()
+        while true {
+            let mut node = self.node_at(index)
+            let position = btree_lower_bound[K](node.keys, key)
+            if position < node.keys.len() && node.keys.index_get(position).compare(key) == 0 {
+                let previous = node.values.index_get(position)
+                node.values.index_set(position, value)
+                self.nodes.index_set(index, node)
+                return Some(UpsertReplaced[K, V] {
+                    unadopted_key: key,
+                    old_value: previous,
+                })
+            }
+            if node.leaf { break }
+            index = node.children.index_get(position)
+        }
+        let _ = self.insert(key, value)
+        return None
+    }
+
+    /// COL-00 / COL-12 `replace`: updates ONLY an already-existing key without node
+    /// splitting or allocation, returning `UpsertReplaced` on `Ok` or returning the
+    /// unconsumed `(key, value)` on `Err`.
+    pub fn replace(mut self, key: K, value: V) -> Result[UpsertReplaced[K, V], ReplaceRejected[BTreeEntryView[K, V]]] {
+        let mut index = self.root()
+        while true {
+            let mut node = self.node_at(index)
+            let position = btree_lower_bound[K](node.keys, key)
+            if position < node.keys.len() && node.keys.index_get(position).compare(key) == 0 {
+                let previous = node.values.index_get(position)
+                node.values.index_set(position, value)
+                self.nodes.index_set(index, node)
+                return Ok(UpsertReplaced[K, V] {
+                    unadopted_key: key,
+                    old_value: previous,
+                })
+            }
+            if node.leaf {
+                return Err(ReplaceRejected[BTreeEntryView[K, V]] {
+                    kind: CollectionErrorKind.IndexOutOfRange,
+                    value: BTreeEntryView[K, V] { key: key, value: value },
+                })
+            }
+            index = node.children.index_get(position)
+        }
+        return Err(ReplaceRejected[BTreeEntryView[K, V]] {
+            kind: CollectionErrorKind.IndexOutOfRange,
+            value: BTreeEntryView[K, V] { key: key, value: value },
+        })
     }
 
     pub fn get(self, key: K) -> Option[V] {
@@ -878,14 +941,22 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         return Some(self.maximum_entry(self.root()).value)
     }
 
-    pub fn min(self) -> Option[BTreeEntryView[K, V]] {
+    pub fn first(self) -> Option[BTreeEntryView[K, V]] {
         if self.is_empty() { return None }
         return Some(self.minimum_entry(self.root()))
     }
 
-    pub fn max(self) -> Option[BTreeEntryView[K, V]] {
+    pub fn last(self) -> Option[BTreeEntryView[K, V]] {
         if self.is_empty() { return None }
         return Some(self.maximum_entry(self.root()))
+    }
+
+    pub fn min(self) -> Option[BTreeEntryView[K, V]] {
+        return self.first()
+    }
+
+    pub fn max(self) -> Option[BTreeEntryView[K, V]] {
+        return self.last()
     }
 
     fn first_ge_from(self, node_index: i64, key: K) -> Option[BTreeEntryView[K, V]] {
@@ -921,6 +992,16 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
 
     pub fn first_ge(self, key: K) -> Option[BTreeEntryView[K, V]] {
         return self.first_ge_from(self.root(), key)
+    }
+
+    /// COL-01 / COL-12 canonical `lower_bound(key)` (first entry with `entry.key >= key`).
+    pub fn lower_bound(self, key: K) -> Option[BTreeEntryView[K, V]] {
+        return self.first_ge(key)
+    }
+
+    /// COL-12 `upper_bound(key)` (first entry with `entry.key > key`).
+    pub fn upper_bound(self, key: K) -> Option[BTreeEntryView[K, V]] {
+        return self.first_gt(key)
     }
 
     fn first_gt_from(self, node_index: i64, key: K) -> Option[BTreeEntryView[K, V]] {
@@ -1137,6 +1218,15 @@ impl[K: BTreeKey, V] BTreeMap[K, V] {
         state.destroy()
     }
 
+    /// COL-00 / COL-12 canonical `release` consuming map owner.
+    pub fn release(mut self) -> void {
+        self.dispose()
+    }
+
+    pub fn destroy(mut self) -> void {
+        self.dispose()
+    }
+
     fn height_at(self, node_index: i64) -> i64 {
         let node = self.node_at(node_index)
         if node.leaf {
@@ -1276,8 +1366,24 @@ impl[T: BTreeKey] BTreeSet[T] {
         }
     }
 
+    /// COL-01 / COL-12 `insert_or_return`: returns `Some(unconsumed_value)` when an
+    /// equal element is already present, or `None` when newly inserted.
+    pub fn insert_or_return(mut self, value: T) -> Option[T] {
+        return match self.map.upsert(value, true) {
+            Some(rep) => Some(rep.unadopted_key),
+            None => None,
+        }
+    }
+
     pub fn contains(self, value: T) -> bool {
         return self.map.contains(value)
+    }
+
+    pub fn remove_value(mut self, value: T) -> Option[T] {
+        return match self.map.remove_entry(value) {
+            Some(entry) => Some(entry.key),
+            None => None,
+        }
     }
 
     pub fn remove(mut self, value: T) -> bool {
@@ -1372,6 +1478,64 @@ impl[T: BTreeKey] BTreeSet[T] {
         return output
     }
 
+    pub fn lower_bound(self, value: T) -> Option[T] { return self.first_ge(value) }
+    pub fn upper_bound(self, value: T) -> Option[T] { return self.first_gt(value) }
+
+    /// COL-01 / COL-12 total-order set `union`: outputs strictly ascending unique keys
+    /// without mutating either input set.
+    pub fn union(self, other: BTreeSet[T]) -> BTreeSet[T] {
+        let mut out = BTreeSet[T].create()
+        let left_keys = self.keys()
+        let mut i = 0
+        while i < left_keys.len() {
+            let _ = out.insert(left_keys.index_get(i))
+            i += 1
+        }
+        left_keys.destroy()
+        let right_keys = other.keys()
+        let mut j = 0
+        while j < right_keys.len() {
+            let _ = out.insert(right_keys.index_get(j))
+            j += 1
+        }
+        right_keys.destroy()
+        return out
+    }
+
+    /// COL-01 / COL-12 total-order set `intersection`: outputs strictly ascending shared keys.
+    pub fn intersection(self, other: BTreeSet[T]) -> BTreeSet[T] {
+        let mut out = BTreeSet[T].create()
+        let left_keys = self.keys()
+        let mut i = 0
+        while i < left_keys.len() {
+            let item = left_keys.index_get(i)
+            if other.contains(item) {
+                let _ = out.insert(item)
+            }
+            i += 1
+        }
+        left_keys.destroy()
+        return out
+    }
+
+    /// COL-01 / COL-12 total-order set `difference`: outputs strictly ascending keys in `self \ other`.
+    pub fn difference(self, other: BTreeSet[T]) -> BTreeSet[T] {
+        let mut out = BTreeSet[T].create()
+        let left_keys = self.keys()
+        let mut i = 0
+        while i < left_keys.len() {
+            let item = left_keys.index_get(i)
+            if !other.contains(item) {
+                let _ = out.insert(item)
+            }
+            i += 1
+        }
+        left_keys.destroy()
+        return out
+    }
+
+    pub fn release(mut self) -> void { self.dispose() }
+    pub fn destroy(mut self) -> void { self.dispose() }
     pub fn validate(self) -> bool { return self.map.validate() }
     pub fn stats(self) -> BTreeStats { return self.map.stats() }
 }

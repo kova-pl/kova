@@ -558,7 +558,7 @@ fn eval_kir_block(ctx: VcCtx, block_node: i64, start_env: SymEnv, start_pc: Stri
             }
             pc = "false"
             last_val = r_out.val
-        } else if tag == "tail" {
+        } else if tag == "tail" || tag == "expr" {
             let t_out = eval_kir_expr(ctx, j_at(ctx.arena, item, 1), env, pc)
             env = t_out.env
             pc = t_out.continuing_pc
@@ -707,8 +707,16 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         let ncap_sym = "res_cap_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
         ctx.decls.push("(declare-const " + ncap_sym + " (_ BitVec 64))")
         ctx.assumptions.push("(and (bvsge " + ncap_sym + " (select " + cap_arr + " " + h + ")) (bvsge " + ncap_sym + " " + needed_cap + ") (bvsle " + ncap_sym + " (_ bv1048576 64)))")
-        sym_env_set(env, "__heap_cap", smt_array_expr("(store " + cap_arr + " " + h + " " + ncap_sym + ")", "arr_i64"))
-        return ExprOut { val: smt_bv_lit_decimal("1", meta_i64()), env: env, continuing_pc: pc }
+        if link_name == "typed_buffer_reserve" {
+            sym_env_set(env, "__heap_cap", smt_array_expr("(store " + cap_arr + " " + h + " " + ncap_sym + ")", "arr_i64"))
+            return ExprOut { val: smt_bv_lit_decimal("1", meta_i64()), env: env, continuing_pc: pc }
+        }
+        let ok_sym = "res_ok_" + fmt_i64(vc_next_id(ctx, CNT_SYM))
+        ctx.decls.push("(declare-const " + ok_sym + " Bool)")
+        let next_cap_expr = "(ite " + ok_sym + " " + ncap_sym + " (select " + cap_arr + " " + h + "))"
+        sym_env_set(env, "__heap_cap", smt_array_expr("(store " + cap_arr + " " + h + " " + next_cap_expr + ")", "arr_i64"))
+        let ret_expr = "(ite " + ok_sym + " (_ bv1 64) (_ bv0 64))"
+        return ExprOut { val: smt_bv_expr(ret_expr, meta_i64()), env: env, continuing_pc: pc }
     }
     if link_name == "keel_bytes_reserve" {
         vc_mark_heap(ctx)
@@ -867,7 +875,7 @@ fn eval_kir_call(ctx: VcCtx, expr_node: i64, start_env: SymEnv, start_pc: String
         let callee_effects = j_get(a, callee_node, "effects")
         let callee_kir = j_get(a, callee_node, "kir_body")
 
-        if ctx.inline_depth < 3 && !j_get_bool(a, callee_effects, "has_while") && j_kind(a, callee_kir) == J_ARR && j_len(a, callee_kir) > 0 && link_name != j_get_str(a, ctx.fn_node, "link_name") {
+        if ctx.inline_depth < 4 && !j_get_bool(a, callee_effects, "has_while") && j_kind(a, callee_kir) == J_ARR && j_len(a, callee_kir) > 0 && link_name != j_get_str(a, ctx.fn_node, "link_name") {
             let callee_env = sym_env_new()
             sym_env_set(callee_env, "__heap_len", SmtVal { expr: get_heap_expr(env, "__heap_len", "heap_len_0"), ty: "arr_i64", bits: 64, signed: true, is_bool: false, is_array: true })
             sym_env_set(callee_env, "__heap_cap", SmtVal { expr: get_heap_expr(env, "__heap_cap", "heap_cap_0"), ty: "arr_i64", bits: 64, signed: true, is_bool: false, is_array: true })
@@ -1057,6 +1065,9 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
             pc = po.continuing_pc
             bind_value_to_path(env, agg + ".value", po.val)
         } else if kind == "ok" {
+            let sp = if str_has_prefix(wrap_ty, "res:") { split_res_type_ref(wrap_ty) } else { Vec[String].create() }
+            let ok_ty = if sp.len() >= 2 { sp.index_get(0) } else { "i64" }
+            let err_ty = if sp.len() >= 2 { sp.index_get(1) } else { "i64" }
             sym_env_set(env, agg + ".is_ok", smt_bool(true))
             if j_len(a, node) > 3 {
                 let po = eval_kir_expr(ctx, j_at(a, node, 3), env, pc)
@@ -1064,19 +1075,22 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
                 pc = po.continuing_pc
                 bind_value_to_path(env, agg + ".value", po.val)
             } else {
-                sym_env_set(env, agg + ".value", smt_bv_zero(64, true))
+                let _d_ok = declare_fresh_value(ctx, env, agg + ".value", "ok_void", ok_ty, 1)
             }
-            sym_env_set(env, agg + ".err", smt_bv_zero(64, true))
+            let _d_err = declare_fresh_value(ctx, env, agg + ".err", "ok_unused_err", err_ty, 1)
         } else if kind == "err" {
+            let sp = if str_has_prefix(wrap_ty, "res:") { split_res_type_ref(wrap_ty) } else { Vec[String].create() }
+            let ok_ty = if sp.len() >= 2 { sp.index_get(0) } else { "i64" }
+            let err_ty = if sp.len() >= 2 { sp.index_get(1) } else { "i64" }
             sym_env_set(env, agg + ".is_ok", smt_bool(false))
-            sym_env_set(env, agg + ".value", smt_bv_zero(64, true))
+            let _d_val = declare_fresh_value(ctx, env, agg + ".value", "err_unused_val", ok_ty, 1)
             if j_len(a, node) > 3 {
                 let eo = eval_kir_expr(ctx, j_at(a, node, 3), env, pc)
                 env = eo.env
                 pc = eo.continuing_pc
                 bind_value_to_path(env, agg + ".err", eo.val)
             } else {
-                sym_env_set(env, agg + ".err", smt_bv_zero(64, true))
+                let _d_err = declare_fresh_value(ctx, env, agg + ".err", "err_void", err_ty, 1)
             }
         }
         let marker = SmtVal { expr: agg, ty: wrap_ty, bits: 0, signed: false, is_bool: false, is_array: false }
@@ -1322,29 +1336,30 @@ fn eval_kir_expr(ctx: VcCtx, node: i64, start_env: SymEnv, start_pc: String) -> 
         if eo.continuing_pc == "false" {
             return ExprOut { val: to.val, env: to.env, continuing_pc: to.continuing_pc }
         }
-        let merged_env = merge_two_envs(ctx, cb.expr, to.env, eo.env)
+        let out_pc = "(or " + to.continuing_pc + " " + eo.continuing_pc + ")"
+        let merged_env = merge_two_envs(ctx, to.continuing_pc, to.env, eo.env)
         if res_ty == "void" {
-            return ExprOut { val: smt_bv_zero(64, true), env: merged_env, continuing_pc: co.continuing_pc }
+            return ExprOut { val: smt_bv_zero(64, true), env: merged_env, continuing_pc: out_pc }
         }
         if to.val.is_bool && eo.val.is_bool {
-            return ExprOut { val: smt_bool_expr("(ite " + cb.expr + " " + to.val.expr + " " + eo.val.expr + ")"), env: merged_env, continuing_pc: co.continuing_pc }
+            return ExprOut { val: smt_bool_expr("(ite " + to.continuing_pc + " " + to.val.expr + " " + eo.val.expr + ")"), env: merged_env, continuing_pc: out_pc }
         }
         if to.val.bits > 0 && eo.val.bits > 0 {
             let pair = smt_align_pair(to.val, eo.val)
             let lv = pair.index_get(0)
             let rv = pair.index_get(1)
             let m = TypeMeta { canonical: lv.ty, bits: lv.bits, signed: lv.signed, is_bool: false, is_supported: true }
-            return ExprOut { val: smt_bv_expr("(ite " + cb.expr + " " + lv.expr + " " + rv.expr + ")", m), env: merged_env, continuing_pc: co.continuing_pc }
+            return ExprOut { val: smt_bv_expr("(ite " + to.continuing_pc + " " + lv.expr + " " + rv.expr + ")", m), env: merged_env, continuing_pc: out_pc }
         }
         let agg = "$agg." + fmt_i64(vc_next_id(ctx, CNT_AGG))
         let t_copy = sym_env_clone(to.env)
         let e_copy = sym_env_clone(eo.env)
         bind_value_to_path(t_copy, agg, to.val)
         bind_value_to_path(e_copy, agg, eo.val)
-        let merged_agg = merge_two_envs(ctx, cb.expr, t_copy, e_copy)
+        let merged_agg = merge_two_envs(ctx, to.continuing_pc, t_copy, e_copy)
         let marker = SmtVal { expr: agg, ty: res_ty, bits: 0, signed: false, is_bool: false, is_array: false }
         sym_env_set(merged_agg, agg, marker)
-        return ExprOut { val: marker, env: merged_agg, continuing_pc: co.continuing_pc }
+        return ExprOut { val: marker, env: merged_agg, continuing_pc: out_pc }
     }
     if tag == "match_expr" {
         let res_ty = j_str(a, j_at(a, node, 1))

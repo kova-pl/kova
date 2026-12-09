@@ -1,4 +1,10 @@
-//! Typed priority queues and min/max heaps.
+//! Typed priority queues and min/max heaps aligned with COL-00, COL-01 & COL-13.
+//!
+//! Guarantees deterministic FIFO tie-breaking for equal priorities via a
+//! strictly monotonic 64-bit insertion sequence counter (never heap-index
+//! comparison, which is unstable across sift swaps), explicit sequence
+//! exhaustion handling, zero-growth `push_reserved` returning unconsumed input,
+//! `drain_sorted`, and zero auto-shrinking on `pop`.
 
 package std.collections
 
@@ -7,10 +13,26 @@ pub struct PriorityItem[T] {
     pub value: T,
 }
 
+/// COL-13 pure monotonic sequence allocator: retires cleanly on `u64::MAX` exhaustion
+/// instead of silently wrapping and violating FIFO tie-breaking invariants.
+@no_suspend
+@ensures(expr: "(cur_seq == 18446744073709551615 ==> !result.is_ok) && (cur_seq < 18446744073709551615 ==> (result.is_ok && result.value == cur_seq + 1 && result.value > cur_seq))")
+@proves(fact: "std.collections.pq_next_sequence: strict_monotonic_fifo_sequence_without_wraparound")
+@complexity(steps: "O(1)", max_allocs: 0)
+pub fn pq_next_sequence(cur_seq: u64) -> Result[u64, CollectionErrorKind] {
+    if cur_seq == 18446744073709551615 {
+        return Err(CollectionErrorKind.SequenceExhausted)
+    }
+    return Ok(cur_seq + 1)
+}
+
 // A binary min-heap by default; create_max orders larger priorities first.
+// Equal priorities are always served in strict FIFO insertion order (`COL-13`).
 pub struct PriorityQueue[T] {
     priorities: Vec[i64],
+    sequences: Vec[u64],
     values: Vec[T],
+    seq_state: OpaqueHandle[WordStorageTag],
     max_first: bool,
 }
 
@@ -20,9 +42,13 @@ impl[T] PriorityQueue[T] {
     }
 
     pub fn with_capacity(cap: i64) -> PriorityQueue[T] {
+        let state = allocate_words(1)
+        store_word(state, 0, 0)
         return PriorityQueue[T] {
             priorities: Vec[i64].with_capacity(cap),
+            sequences: Vec[u64].with_capacity(cap),
             values: Vec[T].with_capacity(cap),
+            seq_state: OpaqueHandle[WordStorageTag].from_raw(state),
             max_first: false,
         }
     }
@@ -40,34 +66,55 @@ impl[T] PriorityQueue[T] {
         return self.values.len()
     }
 
+    @requires(expr: "self.values.handle > 0 && self.values.handle < 1048576 && buf_alive(self.values.handle)")
+    @ensures(expr: "result == buf_cap(self.values.handle)")
+    @complexity(steps: "O(1)", max_allocs: 0)
+    pub fn capacity(self) -> i64 {
+        return self.values.capacity()
+    }
+
     pub fn is_empty(self) -> bool {
         return self.values.is_empty()
     }
 
-    @requires(expr: "self.priorities.handle > 0 && self.priorities.handle < 1048576 && buf_alive(self.priorities.handle) && left >= 0 && left < buf_len(self.priorities.handle) && right >= 0 && right < buf_len(self.priorities.handle)")
-    @ensures(expr: "(buf_at(self.priorities.handle, left) == buf_at(self.priorities.handle, right) ==> result == (left < right)) && (buf_at(self.priorities.handle, left) != buf_at(self.priorities.handle, right) && self.max_first ==> result == (buf_at(self.priorities.handle, left) > buf_at(self.priorities.handle, right))) && (buf_at(self.priorities.handle, left) != buf_at(self.priorities.handle, right) && !self.max_first ==> result == (buf_at(self.priorities.handle, left) < buf_at(self.priorities.handle, right)))")
-    @proves(fact: "std.collections.PriorityQueue.before: deterministic_priority_and_index_tie_break")
+    /// COL-00 / COL-13: Explicit overflow-checked `reserve(additional)` across all
+    /// three synchronized backing arrays (`priorities`, `sequences`, `values`).
+    pub fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] {
+        try self.priorities.reserve_additional(additional)
+        try self.sequences.reserve_additional(additional)
+        try self.values.reserve_additional(additional)
+        return Ok(void)
+    }
+
+    @requires(expr: "self.priorities.handle > 0 && self.priorities.handle < 1048576 && buf_alive(self.priorities.handle) && self.sequences.handle > 0 && self.sequences.handle < 1048576 && buf_alive(self.sequences.handle) && buf_len(self.sequences.handle) == buf_len(self.priorities.handle) && left >= 0 && left < buf_len(self.priorities.handle) && right >= 0 && right < buf_len(self.priorities.handle)")
+    @requires(expr: "buf_at(self.sequences.handle, left) >= 0 && buf_at(self.sequences.handle, right) >= 0")
+    @ensures(expr: "(buf_at(self.priorities.handle, left) == buf_at(self.priorities.handle, right) ==> result == (buf_at(self.sequences.handle, left) < buf_at(self.sequences.handle, right))) && (buf_at(self.priorities.handle, left) != buf_at(self.priorities.handle, right) && self.max_first ==> result == (buf_at(self.priorities.handle, left) > buf_at(self.priorities.handle, right))) && (buf_at(self.priorities.handle, left) != buf_at(self.priorities.handle, right) && !self.max_first ==> result == (buf_at(self.priorities.handle, left) < buf_at(self.priorities.handle, right)))")
+    @proves(fact: "std.collections.PriorityQueue.before: deterministic_priority_and_monotonic_sequence_fifo_tie_break")
     @complexity(steps: "O(1)", max_allocs: 0)
     fn before(self, left: i64, right: i64) -> bool {
         let a = self.priorities.index_get(left)
         let b = self.priorities.index_get(right)
         if a == b {
-            return left < right
+            return self.sequences.index_get(left) < self.sequences.index_get(right)
         }
         return if self.max_first { a > b } else { a < b }
     }
 
-    @requires(expr: "self.priorities.handle > 0 && self.priorities.handle < 1048576 && buf_alive(self.priorities.handle) && self.values.handle > 0 && self.values.handle < 1048576 && buf_alive(self.values.handle) && self.priorities.handle != self.values.handle && buf_len(self.priorities.handle) == buf_len(self.values.handle) && left >= 0 && left < buf_len(self.values.handle) && right >= 0 && right < buf_len(self.values.handle)")
-    @ensures(expr: "buf_at(self.priorities.handle, left) == old(buf_at(self.priorities.handle, right)) && buf_at(self.priorities.handle, right) == old(buf_at(self.priorities.handle, left)) && buf_at(self.values.handle, left) == old(buf_at(self.values.handle, right)) && buf_at(self.values.handle, right) == old(buf_at(self.values.handle, left))")
-    @proves(fact: "std.collections.PriorityQueue.swap_entries: lockstep_priority_and_value_permutation")
+    @requires(expr: "self.priorities.handle > 0 && self.priorities.handle < 1048576 && buf_alive(self.priorities.handle) && self.sequences.handle > 0 && self.sequences.handle < 1048576 && buf_alive(self.sequences.handle) && self.values.handle > 0 && self.values.handle < 1048576 && buf_alive(self.values.handle) && self.priorities.handle != self.values.handle && self.priorities.handle != self.sequences.handle && self.sequences.handle != self.values.handle && buf_len(self.priorities.handle) == buf_len(self.values.handle) && buf_len(self.sequences.handle) == buf_len(self.values.handle) && left >= 0 && left < buf_len(self.values.handle) && right >= 0 && right < buf_len(self.values.handle)")
+    @ensures(expr: "buf_at(self.priorities.handle, left) == old(buf_at(self.priorities.handle, right)) && buf_at(self.priorities.handle, right) == old(buf_at(self.priorities.handle, left)) && buf_at(self.sequences.handle, left) == old(buf_at(self.sequences.handle, right)) && buf_at(self.sequences.handle, right) == old(buf_at(self.sequences.handle, left)) && buf_at(self.values.handle, left) == old(buf_at(self.values.handle, right)) && buf_at(self.values.handle, right) == old(buf_at(self.values.handle, left))")
+    @proves(fact: "std.collections.PriorityQueue.swap_entries: lockstep_priority_sequence_and_value_permutation")
     @complexity(steps: "O(1)", max_allocs: 0)
     fn swap_entries(self, left: i64, right: i64) -> void {
         let left_priority = self.priorities.index_get(left)
         let right_priority = self.priorities.index_get(right)
+        let left_seq = self.sequences.index_get(left)
+        let right_seq = self.sequences.index_get(right)
         let left_value = self.values.index_get(left)
         let right_value = self.values.index_get(right)
         let _ = self.priorities.set(left, right_priority)
         let _ = self.priorities.set(right, left_priority)
+        let _ = self.sequences.set(left, right_seq)
+        let _ = self.sequences.set(right, left_seq)
         let _ = self.values.set(left, right_value)
         let _ = self.values.set(right, left_value)
     }
@@ -107,10 +154,47 @@ impl[T] PriorityQueue[T] {
         }
     }
 
+    fn alloc_sequence(self) -> Result[u64, CollectionErrorKind] {
+        let cur = builtin.bitcast[u64](load_word(self.seq_state.raw(), 0))
+        let next = try pq_next_sequence(cur)
+        store_word(self.seq_state.raw(), 0, builtin.bitcast[i64](next))
+        return Ok(cur)
+    }
+
     pub fn push(self, priority: i64, value: T) -> void {
+        let seq = self.alloc_sequence() catch {
+            assert_msg(false, "PriorityQueue sequence counter exhausted")
+            return
+        }
         self.priorities.push(priority)
+        self.sequences.push(seq)
         self.values.push(value)
         self.sift_up(self.len() - 1)
+    }
+
+    /// COL-00 / COL-13 `push_reserved`: strictly prohibits container backing growth.
+    /// Returns unconsumed `PriorityItem[T]` on `CapacityExceeded` or `SequenceExhausted`.
+    pub fn push_reserved(self, priority: i64, value: T) -> Result[void, CapacityRejected[PriorityItem[T]]] {
+        let count = self.len()
+        if count >= self.priorities.capacity() || count >= self.sequences.capacity() || count >= self.values.capacity() {
+            return Err(CapacityRejected[PriorityItem[T]] {
+                kind: CollectionErrorKind.CapacityExceeded,
+                value: PriorityItem[T] { priority: priority, value: value },
+            })
+        }
+        let cur = builtin.bitcast[u64](load_word(self.seq_state.raw(), 0))
+        let Ok(next) = pq_next_sequence(cur) else {
+            return Err(CapacityRejected[PriorityItem[T]] {
+                kind: CollectionErrorKind.SequenceExhausted,
+                value: PriorityItem[T] { priority: priority, value: value },
+            })
+        }
+        store_word(self.seq_state.raw(), 0, builtin.bitcast[i64](next))
+        self.priorities.push_reserved(priority) catch {}
+        self.sequences.push_reserved(cur) catch {}
+        self.values.push_reserved(value) catch {}
+        self.sift_up(self.len() - 1)
+        return Ok(void)
     }
 
     pub fn peek(self) -> Option[PriorityItem[T]] {
@@ -123,6 +207,8 @@ impl[T] PriorityQueue[T] {
         })
     }
 
+    /// COL-13: `pop` preserves backing capacity (never auto-shrinks) and resets
+    /// the FIFO sequence counter to 0 when the queue becomes empty.
     pub fn pop(self) -> Option[PriorityItem[T]] {
         let count = self.len()
         if count == 0 {
@@ -135,23 +221,47 @@ impl[T] PriorityQueue[T] {
             self.swap_entries(0, last)
         }
         let _ = self.priorities.pop()
+        let _ = self.sequences.pop()
         let _ = self.values.pop()
         if self.len() > 0 {
             self.sift_down(0)
+        } else {
+            store_word(self.seq_state.raw(), 0, 0)
         }
         return Some(PriorityItem[T] { priority: priority, value: value })
     }
 
+    /// COL-01 / COL-13 `drain_sorted`: drains all items in deterministic priority
+    /// + FIFO tie-break order into a newly owned `Vec[PriorityItem[T]]`, leaving
+    /// the queue empty with its reserved capacity intact.
+    pub fn drain_sorted(self) -> Vec[PriorityItem[T]] {
+        let out = Vec[PriorityItem[T]].with_capacity(self.len())
+        while let Some(item) = self.pop() {
+            out.push(item)
+        }
+        return out
+    }
+
     pub fn clear(self) -> void {
         self.priorities.clear()
+        self.sequences.clear()
         self.values.clear()
+        store_word(self.seq_state.raw(), 0, 0)
+    }
+
+    pub fn release(self) -> void {
+        self.destroy()
     }
 
     pub fn destroy(self) -> void {
         let priorities = self.priorities
+        let sequences = self.sequences
         let values = self.values
+        let seq_state = self.seq_state.raw()
         priorities.destroy()
+        sequences.destroy()
         values.destroy()
+        unsafe { keel_collection_words_destroy(seq_state) }
     }
 }
 
@@ -169,13 +279,19 @@ impl[T] MinHeap[T] {
     }
 
     pub fn len(self) -> i64 { return self.inner.len() }
+    pub fn capacity(self) -> i64 { return self.inner.capacity() }
     pub fn is_empty(self) -> bool { return self.inner.is_empty() }
+    pub fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] { return self.inner.reserve(additional) }
     pub fn push(self, priority: i64, value: T) -> void { self.inner.push(priority, value) }
+    pub fn push_reserved(self, priority: i64, value: T) -> Result[void, CapacityRejected[PriorityItem[T]]] { return self.inner.push_reserved(priority, value) }
     pub fn peek(self) -> Option[PriorityItem[T]] { return self.inner.peek() }
     pub fn pop(self) -> Option[PriorityItem[T]] { return self.inner.pop() }
+    pub fn drain_sorted(self) -> Vec[PriorityItem[T]] { return self.inner.drain_sorted() }
     pub fn clear(self) -> void { self.inner.clear() }
+    pub fn release(self) -> void { self.inner.release() }
     pub fn destroy(self) -> void { self.inner.destroy() }
 }
+
 pub struct MaxHeap[T] {
     inner: PriorityQueue[T],
 }
@@ -192,11 +308,16 @@ impl[T] MaxHeap[T] {
     }
 
     pub fn len(self) -> i64 { return self.inner.len() }
+    pub fn capacity(self) -> i64 { return self.inner.capacity() }
     pub fn is_empty(self) -> bool { return self.inner.is_empty() }
+    pub fn reserve(self, additional: i64) -> Result[void, CollectionErrorKind] { return self.inner.reserve(additional) }
     pub fn push_max(self, priority: i64, value: T) -> void { self.inner.push(priority, value) }
     pub fn push(self, priority: i64, value: T) -> void { self.inner.push(priority, value) }
+    pub fn push_reserved(self, priority: i64, value: T) -> Result[void, CapacityRejected[PriorityItem[T]]] { return self.inner.push_reserved(priority, value) }
     pub fn peek(self) -> Option[PriorityItem[T]] { return self.inner.peek() }
     pub fn pop(self) -> Option[PriorityItem[T]] { return self.inner.pop() }
+    pub fn drain_sorted(self) -> Vec[PriorityItem[T]] { return self.inner.drain_sorted() }
     pub fn clear(self) -> void { self.inner.clear() }
+    pub fn release(self) -> void { self.inner.release() }
     pub fn destroy(self) -> void { self.inner.destroy() }
 }
