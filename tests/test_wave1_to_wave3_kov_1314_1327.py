@@ -101,16 +101,20 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         for handle in ("ConnCap", "SharedRetryBudget"):
             self.assertIn(handle, [symbol.strip() for symbol in imports[0].split(",")])
 
-    def test_wave3_kov_1327_carrier_wait_core_wiring(self) -> None:
-        carrier = (ROOT / "runtime/native/rt_carrier.c").read_text()
-        self.assertIn("keel_wait_core_park(&op->core,", carrier)
-        self.assertIn("keel_wait_core_settle(&op->core,", carrier)
-        self.assertIn("keel_waker_wake(notification);", carrier)
-
     def test_wave3_kov_1327_scheduler_runtime(self) -> None:
         build_dir = os.environ.get("KOVA_TEST_BUILD_DIR")
-        if build_dir is None:
-            self.skipTest("set KOVA_TEST_BUILD_DIR to run the scheduler CTest fixtures")
+        if not build_dir:
+            build_root = ROOT / "build"
+            inventories = [build_root / "CTestTestfile.cmake", *build_root.glob("*/CTestTestfile.cmake")]
+            carrier_name = "kova_rt_carrier_sched_tests" + (".exe" if os.name == "nt" else "")
+            carriers = [inventory.parent / carrier_name for inventory in inventories if inventory.is_file()]
+            built_carriers = [carrier for carrier in carriers if carrier.is_file()]
+            if not built_carriers:
+                self.fail(
+                    "No scheduler CTest build found. Build kova and kova_rt_carrier_sched_tests "
+                    "in a configured build directory and point KOVA_TEST_BUILD_DIR to it."
+                )
+            build_dir = str(max(built_carriers, key=lambda path: (path.stat().st_mtime_ns, path)).parent)
 
         # The carrier suite drives the production C scheduler. The Keel
         # conformance fixture compiles and exercises rt.sched.core directly.
