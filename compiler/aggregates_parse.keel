@@ -273,6 +273,24 @@ fn type_parameter_index(st: CompilerState, parameters: i64, name: String) -> i64
     return -1
 }
 
+fn parse_trait_bound(st: CompilerState, resolve: bool) -> (String, i64) {
+    let pos = cur_pos(st)
+    let name = peek_text(st)
+    if !expect_kind(st, TOK_IDENT, "a trait bound") { return (name, -1) }
+    let qualified = qualified_package(st, token_package(st, pos))
+    let mut resolved = if resolve { resolve_package_type_name(st, pos, name) } else { name }
+    let mut spelling = token_text(st, cur_pos(st) - 1)
+    let mut unresolved_qualifier = false
+    while consume_kind(st, TOK_DOT) {
+        spelling = peek_text(st)
+        if !expect_kind(st, TOK_IDENT, "a trait name") { return (spelling, -1) }
+        if qualified { unresolved_qualifier = true } else { resolved = spelling }
+    }
+    if peek_kind(st) == TOK_LBRACKET { skip_type_arguments(st) }
+    let trait_ty = if resolve && !unresolved_qualifier { lookup_trait(st, resolved) } else { -1 }
+    return (spelling, trait_ty)
+}
+
 fn parse_type_parameters(st: CompilerState, validate_bounds: bool) -> i64 {
     let parameters = ivec_new()
     if !consume_kind(st, TOK_LBRACKET) {
@@ -298,19 +316,10 @@ fn parse_type_parameters(st: CompilerState, validate_bounds: bool) -> i64 {
         } else if consume_kind(st, TOK_COLON) {
             let mut more = true
             while more {
-                let mut bound_pos = cur_pos(st)
-                if !expect_kind(st, TOK_IDENT, "a trait bound") {
-                    return parameters
-                }
-                while consume_kind(st, TOK_DOT) {
-                    bound_pos = cur_pos(st)
-                    let _part = expect_kind(st, TOK_IDENT, "a trait name")
-                }
+                let bound_pos = cur_pos(st)
+                let (_name, trait_ty) = parse_trait_bound(st, validate_bounds)
                 if validate_bounds {
-                    check_named_type_access(st, bound_pos, lookup_trait(st, token_text(st, bound_pos)))
-                }
-                if peek_kind(st) == TOK_LBRACKET {
-                    skip_type_arguments(st)
+                    check_named_type_access(st, bound_pos, trait_ty)
                 }
                 more = consume_kind(st, TOK_PLUS)
             }
@@ -350,16 +359,7 @@ fn validate_trait_bounds(st: CompilerState) {
         set_pos(st, ivec_get(check, 1))
         let mut more = true
         while more {
-            let mut name = peek_text(st)
-            advance(st)
-            while consume_kind(st, TOK_DOT) {
-                name = peek_text(st)
-                advance(st)
-            }
-            if peek_kind(st) == TOK_LBRACKET {
-                skip_type_arguments(st)
-            }
-            let trait_ty = lookup_trait(st, name)
+            let (name, trait_ty) = parse_trait_bound(st, true)
             if trait_ty < 0 || !implements_trait(st, trait_ty, owner) {
                 report_error_at(st, ivec_get(check, 0), "E0210", "type " + type_name(st, owner) + " does not implement trait `" + name + "`")
             }

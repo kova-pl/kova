@@ -114,6 +114,36 @@ fn main() {
 """)
         self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
 
+    def test_generic_trait_bounds_resolve_in_the_defining_file(self):
+        self.source("dep.keel", """\
+@qualified_imports
+package dep
+pub trait Bound { fn measure(self) -> i64 }
+pub struct Value { pub number: i64 }
+impl Bound for Value { pub fn measure(self) -> i64 { return self.number } }
+""")
+        self.source("helpers.keel", """\
+package app
+import dep as input
+import dep.{Bound as Measure}
+fn imported[T: input.Bound](value: T) -> i64 { return value.measure() }
+fn forward[T: Measure](value: T) -> i64 { return imported(value) }
+""")
+        self.source("main.keel", """\
+@qualified_imports
+package app
+import dep.{Value}
+trait Bound { fn local(self) -> i64 }
+struct Local { number: i64 }
+impl Bound for Local { fn local(self) -> i64 { return self.number } }
+fn id[T: Bound](value: T) -> T { return value }
+fn read[T: Bound](value: T) -> i64 { return value.local() }
+fn main() {
+    print_i64(read(id(Local { number: 20 })) + forward(Value { number: 22 }))
+}
+""")
+        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
+
     def test_explicit_c_exports_share_the_external_namespace(self):
         for name in ("a", "b"):
             self.source(f"{name}.keel", f"""\
