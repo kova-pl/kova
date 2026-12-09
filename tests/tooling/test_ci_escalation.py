@@ -286,6 +286,13 @@ def workflow_jobs(name):
 
 
 class WorkflowContractTests(unittest.TestCase):
+    DRAFT_PR_ENV = "${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}"
+    PLATFORM_JOBS = {
+        "linux-x64": ("build", "tests", "extras"),
+        "macos-arm64": ("build",),
+        "windows-x64": ("build", "tests"),
+    }
+
     @classmethod
     def setUpClass(cls):
         cls.jobs = workflow_jobs("ci.yml")
@@ -367,23 +374,26 @@ class WorkflowContractTests(unittest.TestCase):
 
     @staticmethod
     def run_gate(run, **env):
-        return subprocess.run(["bash", "-euc", run], env={**os.environ, **env},
+        return subprocess.run(["bash", "-euc", run], env={**os.environ, "IS_DRAFT_PR": "false", **env},
                               capture_output=True, text=True)
 
+    def platform_gate_script(self, platform):
+        if yaml is None:
+            linux = self.jobs["linux-x64"]
+            return textwrap.dedent(linux.split("run: &check-platform-results |\n", 1)[1]
+                                   .split("\n\n", 1)[0])
+        return self.jobs[platform]["steps"][0]["run"]
+
     def test_platform_summaries_require_the_selected_results(self):
-        linux = self.jobs["linux-x64"]
-        for suffix, upstream in (
-            ("linux", ("build", "tests", "extras")),
-            ("macos", ("build",)),
-            ("windows", ("build", "tests")),
-        ):
-            platform = f"{suffix}-{'arm64' if suffix == 'macos' else 'x64'}"
+        for platform, upstream in self.PLATFORM_JOBS.items():
+            suffix = platform.split("-", 1)[0]
             gate = self.jobs[platform]
             needs = {"ci-escalation", *(f"{platform}-{job}" for job in upstream)}
             if suffix == "linux":
                 needs.add("linux-x64-cold-seed")
             mappings = {
                 "ESCALATION_RESULT": "${{ needs.ci-escalation.result }}",
+                "IS_DRAFT_PR": self.DRAFT_PR_ENV,
                 "LANE": "${{ needs.ci-escalation.outputs.lane }}",
                 "RUN_PLATFORM": f"${{{{ needs.ci-escalation.outputs.run_{suffix} }}}}",
                 "PLATFORM_RESULTS": " ".join(
@@ -399,8 +409,6 @@ class WorkflowContractTests(unittest.TestCase):
                     self.assertIn(f"{name}: {value}", flattened)
                 self.assertIn("run: *check-platform-results" if suffix != "linux"
                               else "run: &check-platform-results |", gate)
-                run = textwrap.dedent(linux.split("run: &check-platform-results |\n", 1)[1]
-                                     .split("\n\n", 1)[0])
             else:
                 self.assertEqual(set(gate["needs"]), needs)
                 self.assertEqual(gate["if"], "always() && inputs.warm_only != true")
@@ -409,7 +417,7 @@ class WorkflowContractTests(unittest.TestCase):
                 self.assertEqual(step["env"], mappings)
                 self.assertNotIn("continue-on-error", step)
                 self.assertNotIn("if", step)
-                run = step["run"]
+            run = self.platform_gate_script(platform)
 
             def check(passes, results, *, event="merge_group", lane="full", required="true",
                       escalation="success"):
@@ -427,6 +435,8 @@ class WorkflowContractTests(unittest.TestCase):
                 success = dict.fromkeys(upstream, "success")
                 skipped = dict.fromkeys(upstream, "skipped")
                 check(True, success)
+                check(True, success, event="pull_request")
+                check(False, skipped, event="pull_request")
                 check(True, skipped, event="pull_request", lane="lightweight", required="false")
                 check(suffix != "linux", skipped, event="pull_request", lane="fast_linux", required="false")
                 check(False, skipped, lane="lightweight", required="false")
@@ -444,11 +454,33 @@ class WorkflowContractTests(unittest.TestCase):
                         check(False, {**skipped, job: status}, event="pull_request",
                               lane="lightweight", required="false")
 
+    def test_draft_pr_platform_summaries_require_skipped_jobs(self):
+        for platform, upstream in self.PLATFORM_JOBS.items():
+            run = self.platform_gate_script(platform)
+            for lane, required in (
+                ("full", "true"),
+                ("fast_linux", "true" if platform == "linux-x64" else "false"),
+                ("lightweight", "false"),
+            ):
+                for status, escalation in (
+                    ("skipped", "success"), ("skipped", "failure"), ("success", "success"),
+                    ("failure", "success"), ("cancelled", "success"),
+                ):
+                    with self.subTest(platform=platform, lane=lane, status=status, escalation=escalation):
+                        result = self.run_gate(
+                            run, GITHUB_JOB=platform, GITHUB_EVENT_NAME="pull_request", LANE=lane,
+                            RUN_PLATFORM=required, IS_DRAFT_PR="true", ESCALATION_RESULT=escalation,
+                            PLATFORM_RESULTS=" ".join(f"{job}={status}" for job in upstream),
+                        )
+                        expected = (status, escalation) == ("skipped", "success")
+                        self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+
     def test_linux_summary_requires_cold_seed_success_or_expected_skip(self):
         gate = self.jobs["linux-x64"]
         mappings = {
             "COLD_SEED_RESULT": "${{ needs.linux-x64-cold-seed.result }}",
             "COLD_SEED_REQUIRED": "${{ needs.ci-escalation.outputs.cold_seed }}",
+            "IS_DRAFT_PR": self.DRAFT_PR_ENV,
         }
         if yaml is None:
             step = gate.split("      - name: Require any requested cold-seed verification\n", 1)[1]
@@ -461,12 +493,16 @@ class WorkflowContractTests(unittest.TestCase):
             self.assertNotIn("if", step)
             self.assertNotIn("continue-on-error", step)
             run = step["run"]
-        for required in ("true", "false", ""):
-            for status in ("success", "failure", "cancelled", "skipped", ""):
-                with self.subTest(required=required, status=status):
-                    result = self.run_gate(run, COLD_SEED_REQUIRED=required, COLD_SEED_RESULT=status)
-                    expected = (required, status) in (("true", "success"), ("false", "skipped"))
-                    self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
+        for draft in ("true", "false"):
+            for required in ("true", "false", ""):
+                for status in ("success", "failure", "cancelled", "skipped", ""):
+                    with self.subTest(draft=draft, required=required, status=status):
+                        result = self.run_gate(run, IS_DRAFT_PR=draft, COLD_SEED_REQUIRED=required,
+                                               COLD_SEED_RESULT=status)
+                        expected = (required, status) in (
+                            ("true", "skipped" if draft == "true" else "success"), ("false", "skipped"),
+                        )
+                        self.assertEqual(result.returncode == 0, expected, result.stdout + result.stderr)
 
     def test_prebuilt_suites_runs_tooling_tests_independent_of_lane(self):
         prebuilt = self.jobs["prebuilt-suites"]
