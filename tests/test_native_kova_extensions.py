@@ -94,7 +94,7 @@ def check_lsp(compiler, env, app, main, definition=None):
             "textDocument": document, "position": {"line": line, "character": character},
         })
     session += lsp_frame("shutdown", request_id=3) + lsp_frame("exit")
-    messages = lsp_responses(invoke(compiler, env, app, "lsp", stdin=session))
+    messages = list(lsp_responses(invoke(compiler, env, app, "lsp", stdin=session)))
     notifications = [m for m in messages if m.get("method") == "textDocument/publishDiagnostics"]
     assert len(notifications) == 1, notifications
     diagnostics = notifications[0]["params"]["diagnostics"]
@@ -326,7 +326,7 @@ def check_workspace_root(compiler, env, work):
 def implicit_build_entry(compiler, env, work):
     app = work / "implicit-entry"
     write(app, "mod.kova", """Mod { name: "implicit_entry" }
-pub fn build(b: i64) -> i64 { 0 }
+pub fn build(b: i64) -> void {}
 """)
     write(app, "src/main.keel", "package implicit_entry\nfn main() -> i64 { 0 }\n")
     invoke(compiler, env, app, "build")
