@@ -113,7 +113,8 @@ def public(compiler, work, opt):
         *flags, "--verify-llvm", "-o", exe, env=env)
     run(exe)
     for fixture in ("coro_dual_entry_borrow_live.keel", "coro_dual_entry_arena_live.keel",
-                    "coro_dual_entry_view_live.keel"):
+                    "coro_dual_entry_view_live.keel", "coro_borrow_ifexpr.keel",
+                    "coro_borrow_catch_return.keel"):
         source = FIXTURES / fixture
         result = run(compiler, "build", source, *flags, "-o", exe, expected=1, env=env)
         assert "short-lived borrow or Arena view is live across a suspension point" in result.stderr, result.stderr
