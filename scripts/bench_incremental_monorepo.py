@@ -304,6 +304,8 @@ def run_build(
     command += extra_args or []
     started = time.perf_counter()
     environment = os.environ.copy()
+    # Keep warm builds on the path that reports frontend and CGU cache counters.
+    environment["KEEL_NOOP_FASTPATH"] = "0"
     environment["KEEL_CACHE_DIR"] = str(cache_dir)
     environment.pop("KEEL_GLOBAL_CACHE_DIR", None)
     environment.update(env_extra or {})
