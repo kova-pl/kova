@@ -192,9 +192,9 @@ def test_cross_worktree(compiler, work):
     for checkout, binary, env, hits in (
         (first, first_compiler, first_env, 0), (second, second_compiler, second_env, 1),
     ):
-        report = run([binary, "check", "--format=json", checkout / "src/main.keel"], work, env)
+        report = run([binary, "check", "--all-targets", "--format=json", checkout], work, env)
         trace = cache_trace(report, env["KOVA_CACHE_DIR"])
-        assert only_layer(trace, "frontend")["hits"] == hits, trace
+        assert len(trace) == 5 and all(row["layer"] == "frontend" and row["hits"] == hits for row in trace), trace
         assert "unconsumed" in report.stdout and f"{checkout.name}/src/main.keel" in report.stdout, report.stdout
 
 
