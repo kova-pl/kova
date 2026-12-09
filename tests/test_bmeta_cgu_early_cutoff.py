@@ -91,7 +91,8 @@ package client
 import provider.{value}
 pub fn result() -> i64 {
     let mut total = value()
-    for i in 0..1 { total += i }
+    let values: [2]i64 = [0, 0]
+    for i in values { total += i }
     return total
 }
 """)
@@ -121,7 +122,8 @@ pub fn result() -> i64 {
         source = other / upstream.relative_to(self.checkout)
         source.write_text(source.read_text().replace("return 10", """
     let mut total = 17
-    for i in 0..1 { total += i + 1 }
+    let values: [2]i64 = [0, 1]
+    for i in values { total += i }
     return total
 """))
         hits, misses = self.counts(self.build(other, KEEL_FRONTEND_CACHE="0"))
