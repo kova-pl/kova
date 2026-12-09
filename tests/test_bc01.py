@@ -185,6 +185,36 @@ fn main() { print_i64(a.parse() + a_b.parse() + a.b_c() + a_b.c()) }
         )
         self.assertEqual(result.stdout.strip(), "33")
 
+    def test_trait_methods_and_coherence_survive_metadata(self):
+        dep = self.package_artifact("dep", """\
+@qualified_imports
+package dep
+pub trait Measure {
+    fn measure(self) -> i64
+    fn offset(self) -> i64
+}
+pub struct Value { pub number: i64 }
+impl Measure for Value {
+    pub fn measure(self) -> i64 { return self.number }
+    pub fn offset(self) -> i64 { return 1 }
+}
+pub fn value() -> Value { return Value { number: 41 } }
+""", object_file=True)
+        self.assertEqual({record["trait"] for record in dep["methods"]}, {"dep.Measure"})
+        prelude = "@qualified_imports\npackage consumer\nimport dep\n"
+        self.source("main.keel", prelude + """\
+fn main() {
+    let value = dep.value()
+    print_i64(value.measure() + value.offset())
+}
+""")
+        self.kova("build", "main.keel", "--link-lib=dep.o", "-o", "consumer")
+        executable = self.root / ("consumer.exe" if os.name == "nt" else "consumer")
+        result = subprocess.run([executable], cwd=self.root, text=True, capture_output=True, timeout=30, check=True)
+        self.assertEqual(result.stdout.strip(), "42")
+        self.source("main.keel", prelude + "impl dep.Measure for dep.Value {}\n")
+        self.kova("check", "main.keel", error="trait or nominal receiver must be defined in the current package")
+
     def test_transparent_reexport_and_opaque_newtype(self):
         a = self.package_artifact("a", """\
 @qualified_imports
