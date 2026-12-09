@@ -2,7 +2,6 @@
 #define KEEL_OBS_FLIGHT_RECORDER_H
 
 #include "keel/runtime/rt_obs_stub.h"
-#include "keel/runtime/rt_wait_core.h"
 
 #if defined(__linux__)
 #include "carrier_heartbeat.h"

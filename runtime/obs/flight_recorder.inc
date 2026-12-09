@@ -2,6 +2,7 @@
 // applications. The transport archive builds a weak copy for standalone users.
 #include "flight_recorder.h"
 #include "log_export.h"
+#include "keel/runtime/rt_wait_core.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -325,8 +326,6 @@ static void flight_publish_event(flight_writer_t* writer, const keel_obs_shm_eve
     uint64_t idx = writer->cursor;
     if (idx == UINT64_MAX) return;
     writer->cursor = idx + 1u;
-    if (idx >= KEEL_OBS_SHM_EVENT_SLOTS)
-        atomic_fetch_add_explicit(&hdr->dropped_events, 1u, memory_order_relaxed);
     keel_obs_shm_event64_t* slot = &hdr->ring[idx % KEEL_OBS_SHM_EVENT_SLOTS];
     __atomic_store_n(&slot->seq, 0u, __ATOMIC_RELAXED);
     atomic_thread_fence(memory_order_release);
@@ -351,6 +350,10 @@ static inline void flight_publish_wait(uint16_t kind, keel_wait_identity_t id) {
             .mono_ns = flight_monotonic_now(), .kind = kind,
             .arg0 = id.resource_gen, .arg1 = id.wait_token, .arg2 = id.in_flight_op_id,
         };
+        if (flight_active->cursor >= KEEL_OBS_SHM_EVENT_SLOTS) {
+            keel_obs_shm_header_t* hdr = flight_active->handle->hdr;
+            atomic_fetch_add_explicit(&hdr->dropped_events, 1u, memory_order_relaxed);
+        }
         flight_publish_event(flight_active, &event);
     }
     pthread_mutex_unlock(&flight_lock);
