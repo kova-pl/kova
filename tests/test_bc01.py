@@ -24,10 +24,10 @@ class PackageConformance(unittest.TestCase):
         path.write_text(text, encoding="utf-8")
         return path
 
-    def kova(self, *args, error=None):
+    def kova(self, *args, error=None, stdout=subprocess.PIPE):
         result = subprocess.run(
             [KOVA, *args], cwd=self.root, env=ENV,
-            text=True, capture_output=True, timeout=120,
+            text=True, stdout=stdout, stderr=subprocess.PIPE, timeout=120,
         )
         if error is None:
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -176,13 +176,14 @@ pub extern "c" fn external_parse(value: {argument}) -> i64
 
     def package_artifact(self, name, source, *, object_file=False):
         path = self.source(f"{name}.keel", source)
-        summary = self.kova("check", path.name, "--emit-bmeta").stdout
-        record = json.loads(summary)["summary"]
+        entry = str(path.relative_to(self.root))
+        metadata = path.with_suffix(".bmeta")
+        with metadata.open("w", encoding="utf-8") as output:
+            self.kova("check", entry, "--emit-bmeta", stdout=output)
         if object_file:
-            self.kova("build", path.name, "--emit-obj", "-o", f"{name}.o")
-        self.source(f"{name}.bmeta", summary)
+            self.kova("build", entry, "--emit-obj", "-o", f"{name}.o")
         path.unlink()
-        return record
+        return json.loads(metadata.read_text(encoding="utf-8"))["summary"]
 
     def test_metadata_only_functions_link_without_name_collisions(self):
         a = self.package_artifact("a", """\
@@ -307,6 +308,33 @@ fn main() {
 }
 """)
         self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
+
+    def test_private_comptime_closure_survives_metadata(self):
+        helper_source = self.source("helpers.keel", """\
+package dep
+const FACTOR = 7
+comptime fn scale(value: i64) -> i64 { return value * FACTOR }
+comptime fn helper(value: i64) -> i64 { return scale(value) }
+comptime fn unused(value: i64) -> i64 { return value - 1 }
+""")
+        summary = self.package_artifact("dep", """\
+@qualified_imports
+package dep
+pub comptime fn answer(value: i64) -> i64 { return helper(value) }
+""")
+        helper_source.unlink()
+        self.assertNotIn("private_comptime_fns", summary)
+        companion = (self.root / "dep.comptime").read_text(encoding="utf-8")
+        _, payload = companion.split("\n", 1)
+        helpers = json.loads(payload)["summary"]["private_comptime_fns"]
+        self.assertEqual([record["name"] for record in helpers], ["helper", "scale"])
+        for record in helpers:
+            self.assertTrue(record["source"].startswith(f'comptime fn {record["name"]}('))
+        prelude = "@qualified_imports\npackage consumer\nimport dep\n"
+        self.source("main.keel", prelude + "fn main() { print_i64(comptime dep.answer(6)) }\n")
+        self.assertEqual(self.kova("run", "main.keel").stdout.strip(), "42")
+        self.source("main.keel", prelude + "fn main() { print_i64(comptime dep.helper(6)) }\n")
+        self.kova("check", "main.keel", error="E0211")
 
     def test_transparent_reexport_and_opaque_newtype(self):
         a = self.package_artifact("a", """\
