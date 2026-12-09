@@ -840,11 +840,12 @@ pub fn lie_link_trace(kir: String, target: String, opt: i64, debug: bool, object
     return Ok(result.finish())
 }
 
-fn lie_native_object_options(object: String, opt: i64, self_link: bool, symbols: bool,
-                             libraries: String) -> LilBackendOptions {
-    let split = if opt <= 0 && host_os() == "linux" { object + ".dwo" } else { "" }
-    return LilBackendOptions { opt_level: opt, self_link: self_link, release_symbols: symbols,
-        libraries: libraries, split_dwarf_name: split, split_dwarf_output: split }
+fn lie_native_object_options(object: String, mut options: LilBackendOptions) -> LilBackendOptions {
+    if options.opt_level <= 0 && host_os() == "linux" {
+        options.split_dwarf_name = object + ".dwo"
+        options.split_dwarf_output = options.split_dwarf_name
+    }
+    return options
 }
 
 fn lie_symbol_tool(name: String, fallback: String, arguments: []String) -> Result[void, String] {
@@ -891,8 +892,7 @@ fn lie_native_link(cgu: LilCgu, object: String, output: String, options: LilBack
     return Ok(void)
 }
 
-pub fn lie_link_object(object: String, output: String, libraries: String) -> Result[void, String] {
-    let options = LilBackendOptions { libraries: libraries }
+pub fn lie_link_object(object: String, output: String, options: LilBackendOptions) -> Result[void, String] {
     let storage = Vec[Bytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, true, storage)
@@ -934,11 +934,13 @@ fn lie_observed_evidence(parsed: LkpModule, ll: String) -> String {
     return result.finish()
 }
 
-pub fn lie_link_observed(kir: String, output: String, object: String, opt: i64,
-                         self_link: bool, symbols: bool, libraries: String) -> Result[String, String] {
+pub fn lie_link_observed(kir: String, output: String, object: String,
+                         mut options: LilBackendOptions) -> Result[String, String] {
     let parsed = try lkp_parse_kir(kir)
     defer lkp_free_module(parsed)
-    let options = lie_native_object_options(object, opt, self_link, symbols && (opt == 2 || opt == 3), libraries)
+    let opt = options.opt_level
+    options.release_symbols = options.release_symbols && (opt == 2 || opt == 3)
+    options = lie_native_object_options(object, options)
     if options.release_symbols && host_os() == "windows" {
         return Err("release line-table sidecars require a Mach-O or ELF executable")
     }
@@ -1154,7 +1156,7 @@ pub fn lie_compile_probe(kir: String, object: String, raw: String) -> Result[voi
 
     let parsed = try lkp_parse_kir(kir)
     defer lkp_free_module(parsed)
-    let options = lie_native_object_options(object, 0, false, false, "")
+    let options = lie_native_object_options(object, LilBackendOptions {})
     let storage = Vec[Bytes].new()
     defer lil_free_storage(storage)
     let cgu = try lil_cgu_open(options, true, storage)

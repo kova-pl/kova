@@ -198,6 +198,31 @@ class EphemeralProbeMigration(unittest.TestCase):
         self.work = Path(scratch.name)
         self.env = probe_env(self.work)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "musl is selected by the Linux linker")
+    def test_observed_and_probe_links_honor_explicit_musl(self):
+        source = make_fixture(self.work)
+        sysroot = self.work / "empty-sysroot"
+        sysroot.mkdir()
+        env = dict(self.env, KOVA_SYSROOT_DIR=str(sysroot), KOVA_STATIC_TOOLCHAIN_SYSROOT="")
+        expected = "musl link requested but no musl sysroot was found"
+
+        for opt in ("-O0", "-O3"):
+            with self.subTest(opt=opt):
+                result = run(
+                    [COMPILER, "build", source, "--obs-anchors=explicit", "--libc=musl",
+                     opt, "-o", self.work / "observed"],
+                    self.work, env,
+                )
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(expected.encode(), result.stderr)
+
+        result = probe("run", source, "at rfc6_p1_sensitive_anchors::observe capture {count}",
+                       self.work, env, "-O0", "--libc=musl")
+        self.assertEqual(result.returncode, 1, (result.stdout, result.stderr))
+        report = json_stdout(result)
+        self.assertEqual(report["status"], "unavailable", report)
+        self.assertIn(expected, report["data"]["reason"])
+
     def test_parser_admission(self):
         source = make_order_fixture(self.work)
         exact = ("at pkg::order::settle when qty > 100 && (!verified || status != -2) "
