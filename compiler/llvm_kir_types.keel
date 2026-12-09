@@ -158,6 +158,7 @@ pub struct LkpShard {
     pub symbols: Vec[LkpShardSymbol],
     pub defines_vtables: bool,
     pub lower_coroutines: bool = false,
+    pub module_partition: bool = false,
 }
 
 struct LkpLine {
@@ -372,6 +373,7 @@ pub struct LkpCguOptions {
     pub release_nonlto: bool = false,
     pub balance_bodies: bool = false,
     pub coro_groups: Option[Vec[i64]] = None,
+    pub mode: String = "",
 }
 
 pub fn lkp_coro_groups(module: LkpModule, legacy_spawn: bool) -> Option[Vec[i64]] {
@@ -444,8 +446,8 @@ pub fn lkp_hash_shard(text: String) -> u64 {
     return hash
 }
 
-fn lkp_cgu_source(f: LkpFunc, release: bool) -> String {
-    if release && f.cgu_source != "" { return f.cgu_source }
+fn lkp_cgu_source(f: LkpFunc) -> String {
+    if f.cgu_source != "" { return f.cgu_source }
     return lkp_source_file_key(f.source_file)
 }
 
@@ -522,12 +524,12 @@ fn lkp_cgu_symbols(module: LkpModule, assigned: Vec[i64], index: i64, count: i64
     return symbols
 }
 
-fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, count: i64,
+fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, identity: String,
                       declarations: String, release_nonlto: bool) -> String {
     let buffer = unsafe { keel_buf_new() }
     defer { unsafe { keel_buf_free(buffer) } }
     unsafe {
-        keel_buf_push_str(buffer, "shard=" + fmt_i64(index) + "/" + fmt_i64(count) + "\n")
+        keel_buf_push_str(buffer, "shard=" + identity + "\n")
         keel_buf_push_str(buffer, "package=" + module.package_name + "\n")
         keel_buf_push_str(buffer, declarations)
     }
@@ -555,6 +557,22 @@ fn lkp_cgu_key_source(module: LkpModule, assigned: Vec[i64], index: i64, count: 
     return lkp_buffer_text(buffer)
 }
 
+fn lkp_cgu_module_ids(files: HashSet[String], main: String, ids: HashMap[String, i64]) -> Vec[String] {
+    let ordered = Vec[String].new()
+    let siblings = Vec[String].new()
+    defer siblings.destroy()
+    for file in files {
+        if file != main { siblings.push(file) }
+    }
+    siblings.sort_by(lkp_string_less)
+    ordered.push(main)
+    for file in siblings {
+        let _id = ids.insert(file, ordered.len())
+        ordered.push(file)
+    }
+    return ordered
+}
+
 // max_cgus is the requested count. Zero selects backend heuristics, and one
 // disables sharding. A single returned shard also represents an unsharded build.
 pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptions) -> Vec[LkpShard] {
@@ -568,6 +586,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     let mut defined = 0
     let mut total_weight = 0
     let mut main_weight = 0
+    let mut main_source = ""
     while i < module.functions.len() {
         let f = module.functions.index_get(i)
         let name = f.signature.name
@@ -578,14 +597,25 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
                 total_weight += weight
                 if name == "main" { main_weight = weight }
             } else {
-                let source = lkp_cgu_source(f, options.release_nonlto)
-                if name != "main" && source != "" { let _added = files.insert(source) }
+                let source = lkp_cgu_source(f)
+                if name == "main" { main_source = source }
+                else if source != "" { let _added = files.insert(source) }
             }
         }
         i += 1
     }
+    let module_ids = HashMap[String, i64].new()
+    defer module_ids.destroy()
+    let affinity = files.len() >= 2
+    if main_source != "" { let _added = files.insert(main_source) }
+    let modules = lkp_cgu_module_ids(files, main_source, module_ids)
+    defer modules.destroy()
+    let per_module = options.mode == "per-module" && files.len() > 0
+    let consistent = options.mode == "consistent-hash"
     let mut count = 1
-    if max_cgus >= 0 && max_cgus != 1 && !options.optimize && !options.keep_object && !options.stackless &&
+    if per_module { count = modules.len() }
+    else if consistent && max_cgus >= 2 { count = max_cgus }
+    else if max_cgus >= 0 && max_cgus != 1 && !options.optimize && !options.keep_object && !options.stackless &&
         (!options.shared_library || max_cgus >= 2) && (!options.release_nonlto || defined >= 16) {
         let requested = if max_cgus >= 2 { max_cgus } else if defined >= 128 { 16 } else if defined >= 16 { defined / 8 } else { 1 }
         if defined > 1 { count = if requested < defined { requested } else { defined } }
@@ -598,7 +628,6 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
             if module.functions.index_get(j).signature.name == "main" { main_group = affinity.index_get(j); break }
         }
     }
-    let affinity = files.len() >= 2
     let bucket_weight = total_weight / count
     let mut bucket = 0
     let mut weight = main_weight
@@ -618,6 +647,16 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         let group = if let Some(affinity) = groups { affinity.index_get(i) } else { -1 }
         if name == "main" || (group >= 0 && group == main_group) { assigned.push(0) }
         else if f.is_extern { assigned.push(-1) }
+        else if per_module || consistent {
+            let owner = if group >= 0 { module.functions.index_get(group) } else { f }
+            let source = lkp_cgu_source(owner)
+            if source != "" && source == main_source { assigned.push(0) }
+            else if per_module { assigned.push(module_ids.get(source) ?? 0) }
+            else {
+                let seed = if source == "" { owner.signature.name } else { source }
+                assigned.push(r20_assign_hash_bucket(lkp_hash_shard(seed), count))
+            }
+        }
         else if group >= 0 {
             assigned.push(coro_cgu_bucket(lkp_hash_shard(module.functions.index_get(group).signature.name), count))
         }
@@ -635,7 +674,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
         }
         else {
             let mut seed = name
-            let source = lkp_cgu_source(f, options.release_nonlto)
+            let source = lkp_cgu_source(f)
             if source != "" {
                 seed = if affinity { "file:" + source } else { source + "::" + name }
             }
@@ -661,7 +700,10 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
     let declarations = if options.release_nonlto { blake3_hex(declaration_text) + "\n" } else { declaration_text }
     i = 0
     while i < count {
-        let key_source = lkp_cgu_key_source(module, assigned, i, count, declarations, options.release_nonlto)
+        let identity = if per_module {
+            (if i == 0 { "entry:" } else { "module:" }) + modules.index_get(i)
+        } else { fmt_i64(i) + "/" + fmt_i64(count) }
+        let key_source = lkp_cgu_key_source(module, assigned, i, identity, declarations, options.release_nonlto)
         let mut key = ""
         if options.fingerprint != "" {
             let locs = if defined == 0 { "\nlocs=0\n" } else { "\nlocs=1\n" }
@@ -672,6 +714,7 @@ pub fn lkp_partition_cgus(module: LkpModule, max_cgus: i64, options: LkpCguOptio
             index: i, count: count, defines_vtables: i == 0, key_source: key_source, key: key,
             symbols: lkp_cgu_symbols(module, assigned, i, count, options),
             lower_coroutines: groups.is_some(),
+            module_partition: per_module,
         })
         i += 1
     }
