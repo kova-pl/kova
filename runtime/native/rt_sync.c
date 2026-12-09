@@ -197,8 +197,15 @@ void keel_cancel_init_shielded(keel_cancel_state_t* cs, int64_t own_deadline_ns)
     cs->shielded = true;
 }
 
-static void cancel_trigger(keel_cancel_state_t* cs, keel_exec_rec_t* task) {
-    if (!cs) return;
+typedef struct {
+    keel_cancel_state_t* state;
+    keel_exec_rec_t* task;
+} cancel_dispatch_t;
+
+static void cancel_propagate(void* arg) {
+    const cancel_dispatch_t* dispatch = arg;
+    keel_cancel_state_t* cs = dispatch->state;
+    keel_exec_rec_t* task = dispatch->task;
     sync_ensure_init();
     keel_os_mutex_lock(&cancel_gate);
     bool first = !cs->canceled;
@@ -235,6 +242,12 @@ static void cancel_trigger(keel_cancel_state_t* cs, keel_exec_rec_t* task) {
         keel_os_mutex_unlock(&cancel_gate);
     }
     keel_wait_queue_wake_all(&legacy_waiters);
+}
+
+static void cancel_trigger(keel_cancel_state_t* cs, keel_exec_rec_t* task) {
+    if (!cs) return;
+    cancel_dispatch_t dispatch = {cs, task};
+    keel_sched_run_cleanup_inline(KEEL_CLEANUP_CANCEL_PROPAGATION, cancel_propagate, &dispatch);
 }
 
 void keel_cancel_trigger(keel_cancel_state_t* cs) { cancel_trigger(cs, NULL); }

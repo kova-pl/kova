@@ -1864,6 +1864,13 @@ keel_iobuf_t* keel_iobuf_alloc(size_t size) {
     return buf;
 }
 
+static void iobuf_release_storage(void* arg) {
+    keel_iobuf_t* buf = arg;
+    keel_allocator_t allocator = keel_system_allocator();
+    allocator.free(allocator.ctx, buf->data, buf->size, buf->alignment);
+    free(buf);
+}
+
 static bool iobuf_delete(keel_iobuf_t* buf, keel_iobuf_state_t expected) {
     keel_wait_gate_lock(&iobuf_gate);
     keel_iobuf_t** link = iobuf_link(buf);
@@ -1876,9 +1883,7 @@ static bool iobuf_delete(keel_iobuf_t* buf, keel_iobuf_state_t expected) {
     --iobuf_live;
     keel_wait_gate_unlock(&iobuf_gate);
 
-    keel_allocator_t allocator = keel_system_allocator();
-    allocator.free(allocator.ctx, buf->data, buf->size, buf->alignment);
-    free(buf);
+    keel_sched_run_cleanup_inline(KEEL_CLEANUP_RESOURCE_RELEASE, iobuf_release_storage, buf);
     return true;
 }
 
@@ -2042,9 +2047,16 @@ static void linear_io_reclaim(keel_io_loop_t* loop, size_t slot) {
     free(io);
 }
 
-/* The only path that releases the backend's buffer ownership. Called once
- * for the original operation and never for an async cancel acknowledgment. */
-static void linear_io_complete(keel_io_loop_t* loop, uint64_t id, keel_io_result_t result) {
+typedef struct {
+    keel_io_loop_t* loop;
+    uint64_t id;
+    keel_io_result_t result;
+} linear_io_delivery_t;
+
+static void linear_io_drain_completion(void* arg) {
+    const linear_io_delivery_t* delivery = arg;
+    keel_io_loop_t* loop = delivery->loop;
+    uint64_t id = delivery->id;
     size_t slot = linear_io_slot(id);
     keel_inflight_io_t* io = linear_io_find(loop, slot);
     if (!io) return;
@@ -2056,9 +2068,16 @@ static void linear_io_complete(keel_io_loop_t* loop, uint64_t id, keel_io_result
     if (action == KEEL_WAIT_IO_QUIESCED) {
         linear_io_reclaim(loop, slot);
     } else {
-        io->result = result;
+        io->result = delivery->result;
         keel_completion_complete(&io->done);
     }
+}
+
+/* Retire backend ownership under loop->gate before returning. Only original
+ * completions reach this path. Cancel acknowledgments retire no buffers. */
+static void linear_io_complete(keel_io_loop_t* loop, uint64_t id, keel_io_result_t result) {
+    linear_io_delivery_t delivery = {loop, id, result};
+    keel_sched_run_cleanup_inline(KEEL_CLEANUP_IO_DRAIN, linear_io_drain_completion, &delivery);
 }
 
 static keel_io_result_t linear_io_result(const keel_inflight_io_t* io, size_t count, keel_io_err_t error) {

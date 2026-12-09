@@ -209,6 +209,11 @@ static KEEL_THREAD_LOCAL keel_os_sched_t* current_os_mgr;
 static KEEL_THREAD_LOCAL ready_task_t* chaos_task;
 static KEEL_THREAD_LOCAL ready_task_t* obs_task;
 static KEEL_THREAD_LOCAL keel_sched_obs_worker_t* obs_running;
+static keel_cleanup_reserve_t foreign_cleanup_slots = {.lanes = {
+    [KEEL_CLEANUP_CANCEL_PROPAGATION] = {.limit = 1},
+    [KEEL_CLEANUP_IO_DRAIN] = {.limit = 1},
+    [KEEL_CLEANUP_RESOURCE_RELEASE] = {.limit = 1},
+}};
 
 /* The reactor owns these tasks until the batch reaches the injection queue.
  * Each queued task holds one in-flight publication reference to its scheduler. */
@@ -366,7 +371,7 @@ keel_sched_obs_summary_t keel_sched_obs_summary(const keel_sched_obs_worker_t* w
     return summary;
 }
 
-static ready_task_t* obs_current_task(void) {
+static ready_task_t* current_ready_task(void) {
     ready_task_t* task = obs_task;
     return task && keel_task_current_exec() == task->rec ? task : NULL;
 }
@@ -424,7 +429,7 @@ void keel_sched_obs_set_resource_wait_hook_for_test(void (*fn)(void*), void* arg
 }
 
 bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource) {
-    ready_task_t* task = obs_current_task();
+    ready_task_t* task = current_ready_task();
     if (!task || !task->obs_owner || !task->sched->obs_wait_key_ready) return false;
     const uint64_t id = obs_wait_id(task->sched->obs_wait_key, resource);
     keel_os_mutex_lock(&task->obs_owner->gate);
@@ -443,7 +448,7 @@ bool keel_sched_obs_begin_resource_wait(uint16_t wait_kind, const void* resource
 }
 
 void keel_sched_obs_end_resource_wait(void) {
-    ready_task_t* task = obs_current_task();
+    ready_task_t* task = current_ready_task();
     if (!task || !task->obs_owner) return;
     keel_os_mutex_lock(&task->obs_owner->gate);
     obs_clear_wait_target(task);
@@ -453,7 +458,7 @@ void keel_sched_obs_end_resource_wait(void) {
 void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
                               uint32_t wait_target_gen, uint32_t last_site_id,
                               uint64_t request_tag, const keel_async_frame_hdr_t* frame) {
-    ready_task_t* task = obs_current_task();
+    ready_task_t* task = current_ready_task();
     if (!task) return;
     atomic_store_explicit(&obs_running->last_site_id, last_site_id, memory_order_relaxed);
     keel_sched_obs_worker_t* owner = task->obs_owner;
@@ -560,6 +565,22 @@ static keel_spawn_err_t admission_acquire(admission_t* admission, uint8_t lane) 
 static void admission_release(admission_t* admission, uint8_t lane) {
     if (!keel_wait_cleanup_reserve_release(&admission->slots, lane))
         keel_rt_fatal_trap("scheduler admission release without a slot");
+}
+
+void keel_sched_run_cleanup_inline(uint8_t lane, keel_coro_fn_t fn, void* arg) {
+    ready_task_t* task = current_ready_task();
+    keel_cleanup_reserve_t* slots = &foreign_cleanup_slots;
+    if (task) slots = &task->sched->admission.slots;
+    else if (current_os_mgr) slots = &current_os_mgr->admission.slots;
+
+    /* A live task holds its scheduler through the callback. Backend threads
+     * have no task owner and use the process ledger. Cleanup must finish even
+     * when the scheduler is closing or another callback holds this lane. */
+    bool reserved = lane != KEEL_ADMISSION_NORMAL &&
+        keel_wait_cleanup_reserve_acquire(slots, lane) == KEEL_ADMIT_CLEANUP_RESERVE;
+    fn(arg);
+    if (reserved && !keel_wait_cleanup_reserve_release(slots, lane))
+        keel_rt_fatal_trap("scheduler cleanup release without a slot");
 }
 
 static void admission_accept(admission_t* admission) {

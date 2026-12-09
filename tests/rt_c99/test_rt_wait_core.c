@@ -311,44 +311,38 @@ typedef struct {
     keel_io_loop_t* loop;
     uint64_t orphan_id;
     keel_iobuf_t* to_release;
-    unsigned completed;
-    unsigned inline_runs;
+    bool waiter_done;
+    bool cleanup_done;
+    unsigned reserve_holders_done;
 } cleanup_chain_t;
 
-static void normal_task(void* context) {
+static void wait_for_cancel(void* context) {
     cleanup_chain_t* chain = context;
     CHECK(keel_semaphore_acquire_wait(&chain->semaphore, keel_cancel_source_token(&chain->cancel),
         (int64_t)deadline()) == KEEL_SYNC_WAIT_CANCELED);
-    ++chain->completed;
+    chain->waiter_done = true;
 }
 
-static void cancel_task(void* context) {
+static void run_production_cleanup(void* context) {
     cleanup_chain_t* chain = context;
+    CHECK(!chain->waiter_done && !chain->reserve_holders_done);
     keel_cancel_source_cancel(&chain->cancel);
-    ++chain->completed;
-}
-
-static void drain_task(void* context) {
-    cleanup_chain_t* chain = context;
     CHECK(keel_io_sim_post_cqe(chain->loop, chain->orphan_id, (keel_io_result_t){0, KEEL_IO_CANCELED}));
     CHECK(keel_io_reap_orphans(chain->loop) == 1);
-    ++chain->completed;
-}
-
-static void release_task(void* context) {
-    cleanup_chain_t* chain = context;
     CHECK(keel_io_orphan_count(chain->loop) == 0);
     CHECK(keel_iobuf_free(chain->to_release));
-    ++chain->completed;
+    chain->cleanup_done = true;
 }
 
-static void count_inline(void* context) {
-    ++((cleanup_chain_t*)context)->inline_runs;
+static void finish_reserve_holder(void* context) {
+    cleanup_chain_t* chain = context;
+    CHECK(chain->cleanup_done);
+    ++chain->reserve_holders_done;
 }
 
 static void cleanup_overload(void) {
     size_t live = keel_iobuf_live_count();
-    keel_local_sched_t* scheduler = keel_local_sched_create(1);
+    keel_local_sched_t* scheduler = keel_local_sched_create(2);
     CHECK(scheduler);
     for (unsigned pass = 0; pass < 2; ++pass) {
         cleanup_chain_t chain = {.loop = keel_io_loop_create_simulated(), .to_release = keel_iobuf_alloc(4)};
@@ -362,16 +356,19 @@ static void cleanup_overload(void) {
 
         keel_cancel_source_init(&chain.cancel);
         keel_semaphore_init(&chain.semaphore, 0);
-        CHECK(keel_local_sched_spawn(scheduler, normal_task, &chain) == KEEL_SPAWN_OK);
-        CHECK(keel_local_sched_spawn(scheduler, normal_task, &chain) == KEEL_SPAWN_OVERLOADED);
-        keel_local_sched_run_cleanup(scheduler, KEEL_CLEANUP_CANCEL_PROPAGATION, cancel_task, &chain);
-        keel_local_sched_run_cleanup(scheduler, KEEL_CLEANUP_IO_DRAIN, drain_task, &chain);
-        keel_local_sched_run_cleanup(scheduler, KEEL_CLEANUP_RESOURCE_RELEASE, release_task, &chain);
-        keel_local_sched_run_cleanup(scheduler, KEEL_CLEANUP_CANCEL_PROPAGATION, count_inline, &chain);
-        CHECK(keel_local_sched_stats(scheduler).active_tasks == 4 && chain.inline_runs == 1);
-        CHECK(keel_local_sched_spawn(scheduler, normal_task, &chain) == KEEL_SPAWN_OVERLOADED);
+        CHECK(keel_local_sched_spawn(scheduler, wait_for_cancel, &chain) == KEEL_SPAWN_OK);
+        CHECK(keel_local_sched_spawn(scheduler, run_production_cleanup, &chain) == KEEL_SPAWN_OK);
+        if (pass) {
+            /* Keep all three lanes occupied until the normal tasks dispatch. */
+            keel_local_sched_run_cleanup(scheduler, KEEL_CLEANUP_CANCEL_PROPAGATION, finish_reserve_holder, &chain);
+            keel_local_sched_run_cleanup(scheduler, KEEL_CLEANUP_IO_DRAIN, finish_reserve_holder, &chain);
+            keel_local_sched_run_cleanup(scheduler, KEEL_CLEANUP_RESOURCE_RELEASE, finish_reserve_holder, &chain);
+        }
+        CHECK(keel_local_sched_stats(scheduler).active_tasks == 2 + pass * 3);
+        CHECK(keel_local_sched_spawn(scheduler, wait_for_cancel, &chain) == KEEL_SPAWN_OVERLOADED);
         CHECK(keel_local_sched_wait_idle(scheduler, deadline()));
-        CHECK(chain.completed == 4 && keel_local_sched_stats(scheduler).active_tasks == 0);
+        CHECK(chain.waiter_done && chain.cleanup_done && chain.reserve_holders_done == pass * 3);
+        CHECK(keel_local_sched_stats(scheduler).active_tasks == 0);
         CHECK(keel_io_loop_destroy(chain.loop) && keel_iobuf_live_count() == live);
     }
     keel_local_sched_destroy(scheduler);

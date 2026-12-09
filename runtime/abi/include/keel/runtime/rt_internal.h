@@ -424,6 +424,10 @@ bool keel_wait_op_begin_park(keel_wait_op_t* op);
 void keel_local_sched_run_cleanup(keel_local_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
 void keel_ws_sched_run_cleanup(keel_ws_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
 void keel_os_sched_run_cleanup(keel_os_sched_t*, uint8_t lane, keel_coro_fn_t, void*);
+/* For callbacks that borrow caller storage or must finish under a caller lock.
+ * Runs synchronously with the current scheduler's reserve or a process reserve
+ * for callers outside a scheduler. A busy lane falls back to running directly. */
+void keel_sched_run_cleanup_inline(uint8_t lane, keel_coro_fn_t fn, void*);
 uint64_t keel_wait_next_token(void);
 void keel_wait_obs_emit(uint16_t kind, keel_wait_identity_t identity);
 /* Called with op->gate held. On success the caller owns the returned
