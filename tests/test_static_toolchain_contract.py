@@ -137,40 +137,6 @@ class SetupPosixStaticLlvmTests(unittest.TestCase):
         self.assertIn("without thread support", guard_tail)
         self.assertIn("exit 1", guard_tail)
 
-    def test_sdk_cache_keys_hash_lockfile_and_disable_restore_keys(self):
-        for workflow_path in (NIGHTLY_YML, RELEASE_YML):
-            with self.subTest(workflow=workflow_path.name):
-                lines = workflow_path.read_text(encoding="utf-8").splitlines()
-                restore_steps = []
-                for index, line in enumerate(lines):
-                    match = re.match(r"^(\s*)- (?:name|uses):", line)
-                    if not match:
-                        continue
-                    step_indent = len(match.group(1))
-                    step = []
-                    for step_line in lines[index + 1:]:
-                        if step_line.strip() and len(step_line) - len(step_line.lstrip()) <= step_indent:
-                            break
-                        step.append(step_line)
-                    step_text = "\n".join([line, *step])
-                    if (
-                        "uses: actions/cache/restore@v5" in step_text
-                        and "toolchain-sdk-v1" in step_text
-                    ):
-                        restore_steps.append(step_text)
-
-                self.assertGreater(
-                    len(restore_steps), 0,
-                    f"expected a toolchain SDK restore step in {workflow_path.name}",
-                )
-                for restore in restore_steps:
-                    self.assertIn(
-                        "hashFiles('toolchain-sdk.lock.json')", restore
-                    )
-                    self.assertNotIn("restore-keys", restore)
-
-
-class StaticMuslRuntimeContractTests(unittest.TestCase):
     def cmake(self):
         return (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
 
@@ -387,22 +353,16 @@ class StaticMuslRuntimeContractTests(unittest.TestCase):
                     "scripts/fetch_toolchain_sdk.py --target windows-x86_64",
                     workflow,
                 )
-                self.assertIn("hashFiles('toolchain-sdk.lock.json')", workflow)
+                self.assertNotIn("toolchain-sdk-v1", workflow)
                 self.assertIn("zstd", workflow)
 
-    def test_ci_windows_jobs_consume_the_lockfile_sdk_cache(self):
+    def test_ci_windows_jobs_fetch_the_lockfile_sdk(self):
         workflow = CI_YML.read_text(encoding="utf-8")
-        for anchor in ("&windows-sdk", "&windows-tools"):
-            self.assertEqual(workflow.count(anchor), 1)
-        self.assertIn("- *windows-sdk", workflow)
+        self.assertEqual(workflow.count("&windows-tools"), 1)
         self.assertIn("- *windows-tools", workflow)
         self.assertNotIn("setup_windows_llvm.ps1", workflow)
         self.assertIn(
-            "${{ runner.temp }}/kova-toolchain-sdk-windows-x86_64",
-            workflow,
-        )
-        self.assertIn(
-            "windows-x86_64-toolchain-sdk-v1-${{ hashFiles('toolchain-sdk.lock.json') }}",
+            '--target windows-x86_64 --dest "$env:RUNNER_TEMP/kova-toolchain-sdk-windows-x86_64"',
             workflow,
         )
 

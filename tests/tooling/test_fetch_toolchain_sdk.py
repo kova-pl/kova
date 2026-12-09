@@ -1,6 +1,7 @@
 """Offline unit tests for the pinned toolchain SDK fetcher [KOV-1237]."""
 
 from contextlib import redirect_stderr
+from email.message import Message
 import io
 import json
 import os
@@ -11,8 +12,11 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import urllib.error
+import urllib.request
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -81,6 +85,18 @@ class LockfileTests(unittest.TestCase):
     def test_macos_record_uses_manifest_size(self):
         lock = fetcher.load_lockfile(LOCKFILE)
         self.assertEqual(lock["targets"]["macos-arm64"]["bytes"], 50190223)
+
+    def test_host_tools_lock_pins_the_three_posix_targets(self):
+        lock = fetcher.load_lockfile(fetcher.HOST_TOOLS_LOCKFILE, host_tools=True)
+        self.assertEqual(lock["tag"], "llvm-23.1.6-host-tools-v1")
+        self.assertEqual(
+            {target: (record["llvm_version"], record["bytes"]) for target, record in lock["targets"].items()},
+            {
+                "linux-x86_64": ("23.1.6", 162532735),
+                "linux-aarch64": ("23.1.6", 174764511),
+                "macos-arm64": ("23.1.5", 111822862),
+            },
+        )
 
 
 class TargetAliasTests(unittest.TestCase):
@@ -327,13 +343,14 @@ class EnvironmentTests(unittest.TestCase):
         self.assertIn("KOVA_STATIC_TOOLCHAIN=ON", env)
         self.assertIn(f"KOVA_MUSL_SYSROOT={self.dest.as_posix()}/sysroot", env)
         self.assertIn(f"KOVA_STATIC_TOOLCHAIN_SYSROOT={self.dest.as_posix()}/sysroot/lib", env)
-        self.assertEqual(path, "")
+        self.assertEqual(path.strip(), (self.dest / "bin").resolve().as_posix())
 
     def test_macos_environment_has_no_musl_sysroot(self):
-        env, _ = self.emit("macos-arm64")
+        env, path = self.emit("macos-arm64")
         self.assertIn("LLVM_ROOT=", env)
         self.assertIn("KOVA_STATIC_TOOLCHAIN=ON", env)
         self.assertNotIn("KOVA_MUSL_SYSROOT", env)
+        self.assertEqual(path.strip(), (self.dest / "bin").resolve().as_posix())
 
     def test_windows_environment_uses_forward_slashes_and_path(self):
         env, path = self.emit("windows-x86_64")
@@ -434,6 +451,259 @@ class DownloadVerificationTests(unittest.TestCase):
         self.assertEqual(result, 1)
         self.assertFalse(destination.exists())
         self.assertEqual(list(self.root.glob("*.part")), [])
+
+
+class HostToolsTests(unittest.TestCase):
+    def test_print_plan_uses_platform_clang_version_and_a_separate_marker(self):
+        completed = subprocess.run(
+            [sys.executable, "-B", str(SCRIPT), "--host-tools", "--target", "macos-arm64", "--print-plan"],
+            capture_output=True, text=True, check=True,
+        )
+        plan = json.loads(completed.stdout)
+        self.assertEqual(plan["llvm_version"], "23.1.5")
+        self.assertTrue(plan["dest"].endswith("kova-host-tools-macos-arm64"))
+        self.assertTrue(plan["marker"].endswith(fetcher.HOST_TOOLS_MARKER))
+
+    @unittest.skipIf(os.name == "nt" or shutil.which("zstd") is None, "POSIX host tools and zstd required")
+    def test_install_flat_archive_with_relative_symlinks_and_export_compiler(self):
+        target = "linux-x86_64"
+        lock = fetcher.load_lockfile(fetcher.HOST_TOOLS_LOCKFILE, host_tools=True)
+        record = lock["targets"][target]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "payload"
+            for artifact in record["required_artifacts"]:
+                path = source / artifact
+                if artifact == "lib/clang":
+                    path.mkdir(parents=True)
+                else:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    if artifact == "bin/clang++":
+                        path.symlink_to("clang")
+                    else:
+                        path.touch(mode=0o755)
+            archive = root / "host-tools.tar.zst"
+            with tarfile.open(root / "host-tools.tar", "w") as tar:
+                tar.add(source, arcname=".")
+            subprocess.run(["zstd", "-q", str(root / "host-tools.tar"), "-o", str(archive)], check=True)
+            record.update(bytes=archive.stat().st_size, sha256=fetcher.sha256_file(archive), url=archive.as_uri())
+            dest = (root / "installed").resolve()
+            env_file = root / "env"
+            path_file = root / "path"
+            args = ["--host-tools", "--target", target, "--dest", str(dest), "--github-env"]
+            with patch.object(fetcher, "load_lockfile", return_value=lock), patch.dict(
+                os.environ, {"GITHUB_ENV": str(env_file), "GITHUB_PATH": str(path_file)}
+            ):
+                self.assertEqual(fetcher.main(args), 0)
+                self.assertEqual((dest / "bin/clang++").readlink(), Path("clang"))
+                self.assertEqual(
+                    env_file.read_text().splitlines(),
+                    [
+                        f"CC={dest}/bin/clang",
+                        f"CXX={dest}/bin/clang++",
+                        f"HOST_CLANG_SHA256={record['sha256']}",
+                        "HOST_CLANG_VERSION=23.1.6",
+                    ],
+                )
+                self.assertEqual(path_file.read_text().splitlines(), [str(dest / "bin")])
+                (dest / "bin/clang").unlink()
+                with redirect_stderr(io.StringIO()) as output:
+                    self.assertEqual(fetcher.main([*args, "--verify-only"]), 1)
+                self.assertIn("missing a usable bin/clang", output.getvalue())
+
+
+class ReleaseDownloadTests(unittest.TestCase):
+    class _FakeClock:
+        def __init__(self):
+            self.now = 0.0
+
+        def monotonic(self):
+            return self.now
+
+        def advance(self, seconds):
+            self.now += seconds
+
+    class _TrickleResponse(io.BytesIO):
+        def __init__(self, payload, clock, delay_per_read=0.0, delays=None):
+            super().__init__(payload)
+            self.headers = Message()
+            self.clock = clock
+            self.delay_per_read = delay_per_read
+            self.delays = list(delays or ())
+
+        def read1(self, size):
+            delay = self.delays.pop(0) if self.delays else self.delay_per_read
+            self.clock.advance(delay)
+            return super().read1(size)
+
+    class _SteppingClock:
+        def __init__(self, step):
+            self.now = 0.0
+            self.step = step
+
+        def monotonic(self):
+            now = self.now
+            self.now += self.step
+            return now
+
+    class _RecordingSocket:
+        def __init__(self):
+            self.timeouts = []
+
+        def settimeout(self, timeout):
+            self.timeouts.append(timeout)
+
+    class _SocketResponse(io.BytesIO):
+        def __init__(self, payload, *, fp_socket_path=True):
+            super().__init__(payload)
+            self.headers = Message()
+            self.socket = ReleaseDownloadTests._RecordingSocket()
+            if fp_socket_path:
+                self.fp = SimpleNamespace(
+                    raw=SimpleNamespace(_sock=self.socket)
+                )
+            else:
+                self.raw = SimpleNamespace(
+                    _fp=SimpleNamespace(
+                        fp=SimpleNamespace(raw=SimpleNamespace(_sock=self.socket))
+                    )
+                )
+
+    def test_bearer_header_is_scoped_to_the_initial_github_request(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(
+            os.environ, {"GH_TOKEN": "test-gh-token", "GITHUB_TOKEN": "test-fallback-token"}, clear=True
+        ):
+            for host, expected in (
+                ("github.com", "Bearer test-gh-token"),
+                ("api.github.com", "Bearer test-gh-token"),
+                ("github.com.example.com", None),
+                ("release-assets.githubusercontent.com", None),
+            ):
+                with self.subTest(host=host):
+                    response = io.BytesIO(b"asset")
+                    response.headers = Message()
+                    with patch.object(urllib.request, "urlopen", return_value=response) as open_url:
+                        url = f"https://{host}/asset"
+                        fetcher.download_record({"url": url}, Path(temporary) / "asset")
+                    request = open_url.call_args.args[0]
+                    self.assertEqual(request.get_header("Authorization"), expected)
+                    redirect_url = "https://release-assets.githubusercontent.com/signed-url"
+                    redirected = urllib.request.HTTPRedirectHandler().redirect_request(
+                        request, None, 302, "Found", Message(), redirect_url
+                    )
+                    self.assertFalse(redirected.has_header("Authorization"))
+
+    def test_retries_transient_statuses_and_network_errors_with_backoff(self):
+        url = "https://github.com/asset"
+        response = io.BytesIO(b"asset")
+        response.headers = Message()
+        failures = [
+            urllib.error.HTTPError(url, 429, "rate limited", {}, None),
+            urllib.error.HTTPError(url, 503, "unavailable", {}, None),
+            urllib.error.URLError("connection reset"),
+        ]
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            urllib.request, "urlopen", side_effect=[*failures, response]
+        ), patch.object(fetcher.time, "sleep") as sleep:
+            dest = Path(temporary) / "asset"
+            fetcher.download_record({"url": url}, dest)
+            self.assertEqual(dest.read_bytes(), b"asset")
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+
+    def test_wall_clock_deadline_cleans_up_and_retries_a_trickle_response(self):
+        url = "https://github.com/asset"
+        clock = self._FakeClock()
+        slow_response = self._TrickleResponse(b"partial", clock, delay_per_read=1.1)
+        success_response = io.BytesIO(b"asset")
+        success_response.headers = Message()
+        success_response.headers["Content-Length"] = "5"
+        destination = Path(tempfile.mkdtemp()) / "asset"
+        self.addCleanup(shutil.rmtree, destination.parent)
+        original_unlink = Path.unlink
+        removed = []
+
+        def recording_unlink(path, missing_ok=False):
+            removed.append(path)
+            return original_unlink(path, missing_ok=missing_ok)
+
+        with patch.object(fetcher.time, "monotonic", clock.monotonic), patch.object(
+            urllib.request, "urlopen", side_effect=[slow_response, success_response]
+        ), patch.object(fetcher.time, "sleep") as sleep, patch.object(
+            Path, "unlink", recording_unlink
+        ):
+            fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
+
+        self.assertEqual(destination.read_bytes(), b"asset")
+        self.assertIn(destination, removed)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1])
+
+    def test_deadline_expiry_on_final_eof_read_is_rejected_and_retried(self):
+        url = "https://github.com/asset"
+        clock = self._FakeClock()
+        slow_response = self._TrickleResponse(b"asset", clock, delays=(0.6, 0.6))
+        success_response = io.BytesIO(b"asset")
+        success_response.headers = Message()
+        success_response.headers["Content-Length"] = "5"
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            fetcher.time, "monotonic", clock.monotonic
+        ), patch.object(
+            urllib.request, "urlopen", side_effect=[slow_response, success_response]
+        ), patch.object(fetcher.time, "sleep") as sleep:
+            destination = Path(temporary) / "asset"
+            fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
+            self.assertEqual(destination.read_bytes(), b"asset")
+
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1])
+
+    def test_open_and_read_timeouts_are_capped_by_attempt_deadline(self):
+        url = "https://github.com/asset"
+        for fp_socket_path in (True, False):
+            with self.subTest(fp_socket_path=fp_socket_path):
+                clock = self._SteppingClock(step=0.2)
+                response = self._SocketResponse(b"asset", fp_socket_path=fp_socket_path)
+                with tempfile.TemporaryDirectory() as temporary, patch.object(
+                    fetcher.time, "monotonic", clock.monotonic
+                ), patch.object(urllib.request, "urlopen", return_value=response) as open_url:
+                    destination = Path(temporary) / "asset"
+                    fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
+
+                self.assertAlmostEqual(open_url.call_args.kwargs["timeout"], 0.8)
+                self.assertEqual(len(response.socket.timeouts), 2)
+                self.assertAlmostEqual(response.socket.timeouts[0], 0.6)
+                self.assertAlmostEqual(response.socket.timeouts[1], 0.2)
+
+    def test_every_expired_attempt_fails_with_a_clear_timeout_message(self):
+        url = "https://github.com/asset"
+        clock = self._FakeClock()
+        responses = [
+            self._TrickleResponse(b"partial", clock, delay_per_read=1.1)
+            for _ in range(4)
+        ]
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            fetcher.time, "monotonic", clock.monotonic
+        ), patch.object(urllib.request, "urlopen", side_effect=responses) as open_url, patch.object(
+            fetcher.time, "sleep"
+        ) as sleep:
+            destination = Path(temporary) / "asset"
+            with self.assertRaisesRegex(fetcher.SdkError, "wall-clock deadline"):
+                fetcher.download_record({"url": url}, destination, attempt_timeout=1.0)
+            self.assertFalse(destination.exists())
+
+        self.assertEqual(open_url.call_count, 4)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2, 4])
+
+    def test_does_not_retry_a_missing_asset(self):
+        url = "https://github.com/asset"
+        error = urllib.error.HTTPError(url, 404, "missing", {}, None)
+        with tempfile.TemporaryDirectory() as temporary, patch.object(
+            urllib.request, "urlopen", side_effect=error
+        ) as open_url:
+            dest = Path(temporary) / "asset"
+            with self.assertRaisesRegex(fetcher.SdkError, "404"):
+                fetcher.download_record({"url": url}, dest)
+            self.assertFalse(dest.exists())
+        open_url.assert_called_once()
 
 
 if __name__ == "__main__":

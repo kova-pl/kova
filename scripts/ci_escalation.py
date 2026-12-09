@@ -9,7 +9,8 @@ import subprocess
 import sys
 
 
-HIGH_RISK_FILES = frozenset({
+TOOLCHAIN_LOCKFILES = frozenset({"toolchain-sdk.lock.json", "toolchain-host-tools.lock.json"})
+HIGH_RISK_FILES = TOOLCHAIN_LOCKFILES | frozenset({
     "compiler/target_abi.keel",
     "stage1/target_abi.keel",
     "scripts/ci_cache_helper.py",
@@ -46,7 +47,7 @@ def is_lightweight(path):
 
 
 def select_lane(event_name, paths, matched, diff_available):
-    if event_name != "pull_request":
+    if event_name != "pull_request" or TOOLCHAIN_LOCKFILES.intersection(matched):
         return "full"
     if diff_available and paths and all(is_lightweight(path) for path in paths):
         return "lightweight"
