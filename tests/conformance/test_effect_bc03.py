@@ -92,6 +92,13 @@ class EffectPolarity(unittest.TestCase):
                     for trace in traces:
                         self.assertTrue(any(trace in message for message in messages), messages)
 
+    def test_unused_generic_contracts_before_metadata_emission(self):
+        result = self.invoke("generic_negative", "check", "--emit-bmeta")
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("emit -> println", result.stderr)
+        self.assertIn("emit_via_helper -> helper -> println", result.stderr)
+        self.assertEqual(result.stderr.count("[E0238]"), 2, result.stderr)
+
     def test_runtime(self):
         for fixture in ("state_o2", "scc_positive", "log_positive"):
             with self.subTest(fixture=fixture):

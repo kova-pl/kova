@@ -734,9 +734,9 @@ fn bundled_effect_declaration(st: CompilerState, pos: i64) -> bool {
     return pos >= 0 && contains_number(st.bundled_effect_modules, token_package(st, pos))
 }
 
-fn add_effect_node(st: CompilerState, id: i64, pos: i64, name: String) -> i64 {
+fn add_effect_node(st: CompilerState, flags: i64, pos: i64, name: String) -> i64 {
     st.effect_nodes.push(BodyEffectNode {
-        function_id: id, pos: pos, name: name, edges: Vec[BodyEffectEdge].new(), mask: 0,
+        flags: flags, pos: pos, name: name, edges: Vec[BodyEffectEdge].new(), mask: 0,
     })
     return st.effect_nodes.len()
 }
@@ -745,7 +745,7 @@ fn function_effect_node(st: CompilerState, id: i64) -> i64 {
     let existing = ivec_get(st.fn_effect_nodes, id)
     if existing != 0 { return existing }
     let pos = ivec_get(st.fn_positions, id)
-    let node = add_effect_node(st, id, pos, token_text(st, pos))
+    let node = add_effect_node(st, ivec_get(st.fn_flags, id), pos, token_text(st, pos))
     ivec_set(st.fn_effect_nodes, id, node)
     return node
 }
@@ -1013,13 +1013,14 @@ fn validate_body_effects(st: CompilerState) {
     }
     for index in 0..st.effect_nodes.len() {
         let node = st.effect_nodes.index_get(index)
-        if (node.mask & BODY_EFFECT_IO) == 0 || bundled_effect_declaration(st, node.pos) { continue }
+        if bundled_effect_declaration(st, node.pos) { continue }
+        if node.generic_definition { validate_generic_body_effects(st, node, index + 1) }
+        if (node.mask & BODY_EFFECT_IO) == 0 { continue }
         if node.pure_closure {
             report_error_at(st, node.pos, "E0209", "`@pure` closure may perform I/O: " +
                 effect_trace(st, index + 1, BODY_EFFECT_IO))
         }
-        if node.function_id < 0 { continue }
-        let flags = ivec_get(st.fn_flags, node.function_id)
+        let flags = node.flags
         if has_decl_flag(flags, DECL_IO) { continue }
         if node.trait_no_io {
             report_error_at(st, node.pos, "E0238", "method `" + node.name +
@@ -1030,6 +1031,22 @@ fn validate_body_effects(st: CompilerState) {
             report_error_at(st, node.pos, "E0238", "function `" + node.name +
                 "` requires `@io`: " + node.name + " -> " + io_trace)
         }
+    }
+}
+
+fn validate_generic_body_effects(st: CompilerState, node: BodyEffectNode, id: i64) {
+    let missing = node.mask & declared_effect_mask(node.flags)
+    if (missing & BODY_EFFECT_ALLOC) != 0 {
+        report_error_at(st, node.pos, "E0219", "`@no_alloc` violation: " +
+            node.name + " -> " + effect_trace(st, id, BODY_EFFECT_ALLOC))
+    }
+    if (missing & BODY_EFFECT_SUSPEND) != 0 {
+        report_error_at(st, node.pos, "E0220", "`@no_suspend` violation: " +
+            node.name + " -> " + effect_trace(st, id, BODY_EFFECT_SUSPEND))
+    }
+    if (missing & BODY_EFFECT_IMPURE) != 0 && (node.mask & BODY_EFFECT_IO) == 0 {
+        report_error_at(st, node.pos, "E0209", "`@pure` violation: " +
+            node.name + " -> " + effect_trace(st, id, BODY_EFFECT_IMPURE))
     }
 }
 
