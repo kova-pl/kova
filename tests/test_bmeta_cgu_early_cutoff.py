@@ -186,6 +186,7 @@ pub fn new_value() -> i64 { return Added { value: 99 }.value }
     def test_frontend_patch_preserves_scoped_closure_symbols(self):
         provider = """\
 package provider
+fn shifted(x: i64) -> i64 { return x }
 pub fn answer() -> i64 {
     let a = |x: i64| -> i64 { return x + 1 }
     let b = |x: i64| -> i64 { return x + 2 }
@@ -215,6 +216,21 @@ pub fn answer() -> i64 {
         self.run_program(14)
         _, clean = build(KEEL_FRONTEND_CACHE="0")
         self.assertEqual(warm, clean)
+
+        moved = provider.replace("    let a = |x: i64| -> i64 { return x + 1 }\n", "")
+        moved = moved.replace("fn shifted(x: i64) -> i64 { return x }", """\
+fn shifted(x: i64) -> i64 {
+    let a = |value: i64| -> i64 { return value + 1 }
+    return a(x)
+}
+""")
+        self.write("src/provider.keel", moved.replace("a(0)", "shifted(0)"))
+        timings, rebuilt = build()
+        self.assertEqual(timings["frontend_patch_hits"], 0)
+        self.assertEqual(timings["frontend_invalidations"], 1)
+        self.run_program(10)
+        _, clean = build(KEEL_FRONTEND_CACHE="0")
+        self.assertEqual(rebuilt, clean)
 
     def test_only_referenced_shared_bodies_invalidate_callers(self):
         provider = """\
