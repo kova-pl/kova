@@ -30,7 +30,19 @@ static void test_publication(const char* dir, const char* path) {
     keel_obs_shm_oob_close(&handle);
 }
 
+static void test_watchdog_classification(void) {
+    keel_flight_pressure_t pressure = {.available = 1, .nivcsw_delta = 10};
+    keel_heartbeat_snapshot_t hb = {.since = 1000000, .active = 1};
+    assert(flight_classify(hb, 6000000, 1000000, &pressure) == 2);
+    atomic_store(&pressure.cpu_some_bps, 1);
+    assert(flight_classify(hb, 6000000, 1000000, &pressure) == 3);
+    atomic_store(&pressure.cpu_some_bps, 0);
+    atomic_store(&pressure.cpu_full_bps, 1);
+    assert(flight_classify(hb, 6000000, 1000000, &pressure) == 3);
+}
+
 int main(void) {
+    test_watchdog_classification();
     char dir[] = "/tmp/keel-flight-test.XXXXXX";
     assert(mkdtemp(dir));
     char path[sizeof(dir) + 16];

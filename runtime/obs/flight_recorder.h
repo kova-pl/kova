@@ -40,6 +40,7 @@ typedef struct {
     _Atomic uint32_t cpu_some_bps;
     _Atomic uint32_t io_full_bps;
     _Atomic uint32_t available;
+    _Atomic uint32_t cpu_full_bps;
 } keel_flight_pressure_t;
 
 typedef struct {

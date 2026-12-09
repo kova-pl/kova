@@ -70,14 +70,16 @@ static void flight_sample_pressure(keel_flight_pressure_t* pressure, struct rusa
     char group[1100], buf[128], quota[32], memory[32];
     int64_t cpu_quota = -1, mem_max = -1;
     long long cpu_period = -1;
-    uint32_t cpu_some = 0, io_full = 0;
-    bool available = flight_read_cgroup_path(group, sizeof(group)) &&
+    uint32_t cpu_some = 0, cpu_full = 0, io_full = 0;
+    const bool have_group = flight_read_cgroup_path(group, sizeof(group));
+    const bool have_cpu_some = have_group && flight_read_psi(group, "cpu.pressure", "some", &cpu_some);
+    if (have_group) (void)flight_read_psi(group, "cpu.pressure", "full", &cpu_full);
+    bool available = have_cpu_some &&
         flight_read_cgroup_file(group, "cpu.max", buf, sizeof(buf)) &&
         sscanf(buf, "%31s %lld", quota, &cpu_period) == 2 && cpu_period > 0 &&
         flight_parse_limit(quota, &cpu_quota) &&
         flight_read_cgroup_file(group, "memory.max", buf, sizeof(buf)) &&
         sscanf(buf, "%31s", memory) == 1 && flight_parse_limit(memory, &mem_max) &&
-        flight_read_psi(group, "cpu.pressure", "some", &cpu_some) &&
         flight_read_psi(group, "io.pressure", "full", &io_full);
     struct rusage usage;
     bool have_usage = getrusage(RUSAGE_SELF, &usage) == 0;
@@ -100,6 +102,7 @@ static void flight_sample_pressure(keel_flight_pressure_t* pressure, struct rusa
     atomic_store_explicit(&pressure->majflt_delta, majflt, memory_order_relaxed);
     atomic_store_explicit(&pressure->minflt_delta, minflt, memory_order_relaxed);
     atomic_store_explicit(&pressure->cpu_some_bps, cpu_some, memory_order_relaxed);
+    atomic_store_explicit(&pressure->cpu_full_bps, cpu_full, memory_order_relaxed);
     atomic_store_explicit(&pressure->io_full_bps, io_full, memory_order_relaxed);
     atomic_store_explicit(&pressure->available, available && have_usage, memory_order_relaxed);
     atomic_store_explicit(&pressure->sequence, seq + 2u, memory_order_release);
@@ -110,9 +113,8 @@ static unsigned flight_classify(keel_heartbeat_snapshot_t hb, uint64_t now, uint
     if (now > last_tick && now - last_tick > 50000000u) return 4u;
     if (!hb.active) return 0u;
     if (!hb.since || now <= hb.since || now - hb.since < 5000000u) return 1u;
-    if (atomic_load_explicit(&pressure->available, memory_order_relaxed) &&
-        (atomic_load_explicit(&pressure->nivcsw_delta, memory_order_relaxed) ||
-         atomic_load_explicit(&pressure->cpu_some_bps, memory_order_relaxed) >= 500u)) return 3u;
+    if (atomic_load_explicit(&pressure->cpu_some_bps, memory_order_relaxed) ||
+        atomic_load_explicit(&pressure->cpu_full_bps, memory_order_relaxed)) return 3u;
     return 2u;
 }
 
