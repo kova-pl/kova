@@ -24,7 +24,8 @@ class Stage1ImportResolutionTests(unittest.TestCase):
     def test_logical_stage1_probes_source_and_metadata(self):
         source = LOADER.read_text(encoding="utf-8")
         resolution = source.split("fn resolve_module_import", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('for extension in [".kova", ".keel", ".bmeta"]', resolution)
+        self.assertIn('let extensions = [".kova", ".keel", ".bmeta"]', resolution)
+        self.assertIn("for extension in extensions", resolution)
         self.assertIn("resolve_logical_stage1_import(st, relative, extension)", resolution)
 
 
@@ -44,8 +45,42 @@ class RuntimeImportResolutionTests(unittest.TestCase):
     def test_logical_runtime_probes_source_and_metadata(self):
         source = LOADER.read_text(encoding="utf-8")
         resolution = source.split("fn resolve_module_import", 1)[1].split("\n}\n", 1)[0]
-        self.assertIn('for extension in [".kova", ".keel", ".bmeta"]', resolution)
+        self.assertIn('let extensions = [".kova", ".keel", ".bmeta"]', resolution)
+        self.assertIn("for extension in extensions", resolution)
         self.assertIn("resolve_logical_runtime_import(st, relative, extension)", resolution)
+
+
+class CoreImportResolutionTests(unittest.TestCase):
+    def setUp(self):
+        source = LOADER.read_text(encoding="utf-8")
+        self.resolution = source.split("fn resolve_module_import", 1)[1].split(
+            "\n}\n", 1
+        )[0]
+
+    def test_core_obs_imports_use_distribution_only(self):
+        self.assertIn('let core_obs = first == "core" &&', self.resolution)
+        self.assertIn('str_eq(name, "core.obs")', self.resolution)
+        self.assertIn('str_starts_with(name, "core.obs.")', self.resolution)
+        self.assertIn(
+            'if first == "std" || first == "rt" || core_obs || x_package {',
+            self.resolution,
+        )
+        self.assertNotIn('(first == "core" && name != first)', self.resolution)
+
+    def test_project_core_helpers_precede_distribution_lookup(self):
+        # `import core.helpers` from src/main.keel must first probe the
+        # project-local src/core/helpers.keel before the bundled core tree.
+        relative = self.resolution.index(
+            "resolve_relative_import(st, project, dir, root, relative, leaf, extension)"
+        )
+        bundled = self.resolution.index(
+            'if resolved == "" && first == "core" {'
+        )
+        self.assertLess(relative, bundled)
+        self.assertIn(
+            'resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")',
+            self.resolution[bundled:],
+        )
 
 
 if __name__ == "__main__":
