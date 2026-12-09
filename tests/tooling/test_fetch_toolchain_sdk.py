@@ -39,7 +39,7 @@ def build_sdk_archive(directory: Path, target: str, *, nested: bool = True) -> t
         path = staging / artifact
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"fixture")
-    (staging / "include" / "openssl").mkdir(parents=True)
+    (staging / "include" / "openssl").mkdir(parents=True, exist_ok=True)
     (staging / "include" / "openssl" / "configuration.h").write_text(
         "#define OPENSSL_THREADS 1\n", encoding="utf-8",
     )
@@ -65,7 +65,7 @@ class LockfileTests(unittest.TestCase):
         lock = fetcher.load_lockfile(LOCKFILE)
         self.assertEqual(lock["schema_version"], 1)
         self.assertEqual(lock["repo"], "kova-pl/kova-toolchain")
-        self.assertEqual(lock["tag"], "llvm-23.1.6-sdk-v1")
+        self.assertEqual(lock["tag"], "llvm-23.1.6-sdk-v2")
         self.assertEqual(lock["llvm_version"], "23.1.6")
         self.assertEqual(
             set(lock["targets"]),
@@ -80,11 +80,22 @@ class LockfileTests(unittest.TestCase):
                     f"{lock['tag']}/{record['archive']}",
                 )
                 self.assertGreater(record["bytes"], 0)
-                self.assertTrue(record["required_artifacts"])
+                aws_lc_artifacts = {
+                    "include/openssl/base.h",
+                    "include/openssl/service_indicator.h",
+                    "include/openssl/sha.h",
+                    "include/openssl/ssl.h",
+                    "share/licenses/AWS-LC.txt",
+                }
+                if target == "windows-x86_64":
+                    aws_lc_artifacts.update({"lib/crypto.lib", "lib/ssl.lib"})
+                else:
+                    aws_lc_artifacts.update({"lib/libcrypto.a", "lib/libssl.a"})
+                self.assertLessEqual(aws_lc_artifacts, set(record["required_artifacts"]))
 
     def test_macos_record_uses_manifest_size(self):
         lock = fetcher.load_lockfile(LOCKFILE)
-        self.assertEqual(lock["targets"]["macos-arm64"]["bytes"], 50190223)
+        self.assertEqual(lock["targets"]["macos-arm64"]["bytes"], 51973869)
 
     def test_host_tools_lock_pins_the_three_posix_targets(self):
         lock = fetcher.load_lockfile(fetcher.HOST_TOOLS_LOCKFILE, host_tools=True)
@@ -126,8 +137,8 @@ class CliTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         plan = json.loads(completed.stdout)
         self.assertEqual(plan["target"], "linux-x86_64")
-        self.assertEqual(plan["tag"], "llvm-23.1.6-sdk-v1")
-        self.assertEqual(plan["bytes"], 64026913)
+        self.assertEqual(plan["tag"], "llvm-23.1.6-sdk-v2")
+        self.assertEqual(plan["bytes"], 63058102)
 
     def test_verify_only_cli_accepts_full_layout_and_rejects_missing_artifact(self):
         lock = fetcher.load_lockfile(LOCKFILE)
@@ -144,7 +155,7 @@ class CliTests(unittest.TestCase):
                 path = dest / artifact
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"stub")
-            (dest / "include" / "openssl").mkdir(parents=True)
+            (dest / "include" / "openssl").mkdir(parents=True, exist_ok=True)
             (dest / "include" / "openssl" / "configuration.h").write_text(
                 "#define OPENSSL_THREADS 1\n", encoding="utf-8"
             )
