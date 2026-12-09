@@ -813,6 +813,11 @@ int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
     atomic_store_explicit(&out->hdr->allocator_fragmentation_bytes, 0u, memory_order_relaxed);
     atomic_store_explicit(&out->hdr->unattributed_offheap_gap_bytes, 0u, memory_order_relaxed);
     memset(&out->hdr->fatal_packet, 0, sizeof(out->hdr->fatal_packet));
+    keel_flight_watchdog_t* watchdog = (void*)((char*)out->hdr + sizeof(*out->hdr));
+    watchdog->magic = KEEL_FLIGHT_WATCHDOG_MAGIC;
+    out->hdr->carrier_count = KEEL_OBS_MAX_CARRIERS;
+    for (uint32_t i = 0; i < KEEL_OBS_MAX_CARRIERS; ++i)
+        out->hdr->carriers[i].carrier_id = i;
     __atomic_store_n(&out->hdr->magic, KEEL_OBS_SHM_MAGIC, __ATOMIC_RELEASE);
     pthread_mutex_lock(&flight_lock);
     g_keel_active_oob_shm = out;
@@ -820,6 +825,8 @@ int keel_obs_shm_oob_open(keel_obs_shm_oob_handle_t* out, const char* dir_path,
     pthread_mutex_unlock(&flight_lock);
     return 0;
 }
+
+#include "../obs/flight_watchdog.inc"
 
 static void flight_open_process(void) {
     const char* enabled = getenv("KEEL_OBS_FLIGHT_RECORDER");
@@ -833,11 +840,13 @@ static void flight_open_process(void) {
         if (n > 0 && (size_t)n < sizeof(path)) {
             (void)keel_obs_shm_oob_open(&process_flight, dir, path, KEEL_OBS_SHM_MIN_BYTES,
                                         (uint32_t)(now ^ (now >> 32)), 0);
+            if (process_flight.hdr) flight_start_watchdog(process_flight.hdr);
             return;
         }
     }
     (void)keel_obs_shm_oob_open(&process_flight, NULL, NULL, KEEL_OBS_SHM_MIN_BYTES,
                                 (uint32_t)(now ^ (now >> 32)), 0);
+    if (process_flight.hdr) flight_start_watchdog(process_flight.hdr);
 }
 
 void keel_obs_flight_start(void) {

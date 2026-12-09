@@ -5,6 +5,7 @@
 #include "keel/runtime/rt_conc.h"
 #include "rt_sched_sync_internal.h"
 #include "rt_stackless_internal.h"
+#include "../obs/carrier_heartbeat.h"
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_debug.h"
 #endif
@@ -301,8 +302,15 @@ bool keel_carrier_on_coro_stack(void) {
     return bound_rec && bound_rec->coroutine && bound_rec != systemstack_running;
 }
 
+static void* carrier_systemstack_invoke(void* (*fn)(void*), void* arg) {
+    uint32_t previous = keel_heartbeat_systemstack(1);
+    void* result = fn(arg);
+    (void)keel_heartbeat_systemstack(previous);
+    return result;
+}
+
 void* keel_carrier_call_on_native_stack(void* (*fn)(void*), void* arg) {
-    if (!keel_carrier_on_coro_stack()) return fn(arg);
+    if (!keel_carrier_on_coro_stack()) return carrier_systemstack_invoke(fn, arg);
     if (!native_scheduler || systemstack_pending) abort();
     keel_exec_rec_t* rec = bound_rec;
     systemstack_request_t request = {rec, fn, arg, NULL};
@@ -1129,7 +1137,7 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
          * terminates. A callback may create its own isolation boundary. */
         struct keel_isolation_frame* boundary = caller->isolation.isolation_top;
         caller->isolation.isolation_top = NULL;
-        request->result = request->fn(request->arg);
+        request->result = carrier_systemstack_invoke(request->fn, request->arg);
         caller->isolation.isolation_top = boundary;
         systemstack_running = previous_running;
         keel_stack_switch(scheduler, &caller->machine, false);

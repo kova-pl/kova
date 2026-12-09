@@ -1,4 +1,4 @@
-#include "keel/runtime/rt_obs_stub.h"
+#include "../obs/carrier_heartbeat.h"
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_perf_counters.h"
 #endif
@@ -80,9 +80,108 @@ uint64_t* keel_stackless_owner_id_slot(void) {
 
 /* A native carrier or reactor owns this slot for its entire thread lifetime. */
 static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t carrier_heartbeat;
+#if defined(__linux__)
+#include "../obs/flight_recorder.h"
+#pragma weak keel_obs_flight_attach
+#pragma weak keel_obs_flight_detach
+static KEEL_THREAD_LOCAL keel_carrier_heartbeat_128b_t* shared_heartbeat;
+static KEEL_THREAD_LOCAL keel_flight_carrier_state_t* shared_heartbeat_state;
+static KEEL_THREAD_LOCAL unsigned heartbeat_users;
+#endif
 
 keel_carrier_heartbeat_128b_t* keel_carrier_hb128_current(void) {
+#if defined(__linux__)
+    if (shared_heartbeat) return shared_heartbeat;
+#endif
     return &carrier_heartbeat;
+}
+
+void keel_heartbeat_attach(void) {
+#if defined(__linux__)
+    if (heartbeat_users++ == 0 && keel_obs_flight_attach)
+        shared_heartbeat = keel_obs_flight_attach(&shared_heartbeat_state);
+#endif
+}
+
+void keel_heartbeat_detach(void) {
+#if defined(__linux__)
+    if (--heartbeat_users == 0 && shared_heartbeat_state) {
+        keel_obs_flight_detach(shared_heartbeat_state);
+        shared_heartbeat_state = NULL;
+        shared_heartbeat = NULL;
+    }
+#endif
+}
+
+static void heartbeat_begin(void) {
+#if defined(__linux__)
+    if (shared_heartbeat_state) {
+        _Atomic uint64_t* seq = &shared_heartbeat_state->sequence;
+        atomic_store_explicit(seq, atomic_load_explicit(seq, memory_order_relaxed) + 1,
+                              memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+    }
+#endif
+}
+
+static void heartbeat_end(void) {
+#if defined(__linux__)
+    if (shared_heartbeat_state) {
+        _Atomic uint64_t* seq = &shared_heartbeat_state->sequence;
+        atomic_store_explicit(seq, atomic_load_explicit(seq, memory_order_relaxed) + 1,
+                              memory_order_release);
+    }
+#endif
+}
+
+static void heartbeat_store_sites(keel_carrier_heartbeat_128b_t* slot, uint32_t site,
+                                  const uint32_t* sites) {
+    atomic_store_explicit(&slot->last_site_id, site, memory_order_relaxed);
+    for (unsigned i = 0; i < 4; ++i)
+        atomic_store_explicit(&slot->async_sites[i], sites ? sites[i] : 0, memory_order_relaxed);
+}
+
+void keel_heartbeat_sites(uint32_t site, const uint32_t* sites) {
+    heartbeat_begin();
+    heartbeat_store_sites(keel_carrier_hb128_current(), site, sites);
+    heartbeat_end();
+}
+
+keel_heartbeat_snapshot_t keel_heartbeat_enter(uint64_t now, uint32_t site, const uint32_t* sites) {
+    keel_carrier_heartbeat_128b_t* slot = keel_carrier_hb128_current();
+    keel_heartbeat_snapshot_t previous = keel_heartbeat_load(slot);
+    heartbeat_begin();
+    heartbeat_store_sites(slot, site, sites);
+    atomic_store_explicit(&slot->in_systemstack, 0, memory_order_relaxed);
+    atomic_store_explicit(&slot->active_state, 1u, memory_order_relaxed);
+    atomic_store_explicit(&slot->running_since_mono_ns, now, memory_order_release);
+    heartbeat_end();
+    return previous;
+}
+
+void keel_heartbeat_leave(keel_heartbeat_snapshot_t previous) {
+    keel_carrier_heartbeat_128b_t* slot = keel_carrier_hb128_current();
+    heartbeat_begin();
+    if (previous.active)
+        heartbeat_store_sites(slot, previous.site, previous.sites);
+    atomic_store_explicit(&slot->in_systemstack, previous.systemstack, memory_order_relaxed);
+    atomic_store_explicit(&slot->active_state, previous.active, memory_order_relaxed);
+    atomic_store_explicit(&slot->running_since_mono_ns, previous.since, memory_order_release);
+    heartbeat_end();
+}
+
+uint32_t keel_heartbeat_systemstack(uint32_t entering) {
+    keel_carrier_heartbeat_128b_t* slot = keel_carrier_hb128_current();
+    uint32_t previous = atomic_load_explicit(&slot->in_systemstack, memory_order_relaxed);
+    heartbeat_begin();
+    atomic_store_explicit(&slot->in_systemstack, entering, memory_order_relaxed);
+    heartbeat_end();
+    return previous;
+}
+
+static void keel_sl_heartbeat_flatten_sites(const keel_async_frame_hdr_t* frame, uint32_t sites[4]) {
+    for (unsigned i = 0; i < 4 && frame; ++i, frame = frame->parent)
+        sites[i] = frame->suspend_point;
 }
 
 static KEEL_RT_ATOMIC(int64_t) g_sl_spawned;
@@ -183,7 +282,15 @@ void keel_async_frame_push(keel_async_frame_hdr_t* hdr, const char* fn_name, uin
 }
 
 void keel_async_frame_set_point(keel_async_frame_hdr_t* hdr, uint32_t point) {
-    if (hdr) hdr->suspend_point = point;
+    if (!hdr) return;
+    hdr->suspend_point = point;
+#if !defined(__wasm__)
+    if (sl_current_task) {
+        uint32_t sites[4] = {0};
+        keel_sl_heartbeat_flatten_sites(sl_current_task->frame_head, sites);
+        keel_heartbeat_sites(point, sites);
+    }
+#endif
 }
 
 void keel_async_frame_pop(keel_async_frame_hdr_t* hdr) {
@@ -387,12 +494,13 @@ static void task_run(keel_sl_task_t* task) {
     sl_last_status = task->last_status;
     const uint64_t started_ns = keel_monotonic_now_ns();
 
-    atomic_store_explicit(&carrier_heartbeat.last_site_id,
-                          task->frame_head ? task->frame_head->suspend_point : 0,
-                          memory_order_relaxed);
-    keel_carrier_hb128_record_task_polled(&carrier_heartbeat);
+    uint32_t sites[4] = {0};
+    keel_sl_heartbeat_flatten_sites(task->frame_head, sites);
+    keel_heartbeat_snapshot_t previous = keel_heartbeat_enter(started_ns, sites[0], sites);
+    keel_carrier_hb128_record_task_polled(keel_carrier_hb128_current());
     if (!task->handle) task->handle = task->entry(task->arg);
     bool done = !task->handle || keel_sl_coro_step(task->handle) == 0;
+    keel_heartbeat_leave(previous);
     keel_carrier_warn_stall(started_ns);
 
     if (done) {
@@ -427,6 +535,7 @@ static void task_run(keel_sl_task_t* task) {
 
 static void sl_worker_main(void* arg) {
     keel_sl_sched_t* sched = arg;
+    keel_heartbeat_attach();
     for (;;) {
         sl_lock(sched);
         move_due_timers(sched, keel_monotonic_now_ns());
@@ -436,9 +545,10 @@ static void sl_worker_main(void* arg) {
         }
         keel_sl_task_t* task = ready_pop(sched);
         sl_unlock(sched);
-        if (!task) return;
+        if (!task) break;
         task_run(task);
     }
+    keel_heartbeat_detach();
 }
 
 static keel_sl_sched_t* sched_create_common(size_t max_tasks, bool local) {
@@ -565,11 +675,13 @@ int32_t keel_sl_sched_wait_idle(keel_sl_sched_t* sched, int64_t deadline_ns) {
     if (!sched) return 0;
     const uint64_t deadline = deadline_ns > 0 ? (uint64_t)deadline_ns : 0;
     if (sched->local) {
+        keel_heartbeat_attach();
         for (;;) {
             sl_lock(sched);
             move_due_timers(sched, keel_monotonic_now_ns());
             if (sched->active == 0) {
                 sl_unlock(sched);
+                keel_heartbeat_detach();
                 return 1;
             }
             if (sched->ready_head) {
@@ -586,6 +698,7 @@ int32_t keel_sl_sched_wait_idle(keel_sl_sched_t* sched, int64_t deadline_ns) {
                 sl_lock(sched);
                 int32_t idle = sched->active == 0;
                 sl_unlock(sched);
+                keel_heartbeat_detach();
                 return idle;
             }
         }
@@ -842,67 +955,9 @@ KEEL_WASM_ABI void keel_sl_coro_destroy(void* handle) {
  * KOV-1315 (S1-2): Unified Heartbeat Slot, 4-Slot Scalar Async Site Flattening
  * & Signal-Free Watchdog Classifier (zero cross-process frame_head dereference)
  * ============================================================================ */
-typedef struct keel_sl_heartbeat_slot {
-    _Atomic uint64_t running_since_mono_ns;
-    _Atomic uint32_t last_site_id;
-    _Atomic uint32_t in_systemstack;
-    _Atomic uint32_t async_sites[4]; /* flattened top-4 logical SiteIDs by value */
-    _Atomic uint32_t active_state;   /* 0=idle, 1=running */
-    _Atomic uint32_t reserved;
-} keel_sl_heartbeat_slot_t;
-
-#define KEEL_WD_STATE_IDLE 0
-#define KEEL_WD_STATE_RUNNING 1
-#define KEEL_WD_STATE_STALLED_5MS 2
-#define KEEL_WD_STATE_HOST_PREEMPTED 3
-#define KEEL_WD_STATE_SAMPLER_STALLED 4
-
-void keel_sl_heartbeat_enter(keel_sl_heartbeat_slot_t* slot, uint64_t now_mono_ns,
-                             uint32_t site_id, uint32_t in_sysstack) {
-    if (!slot) return;
-    atomic_store_explicit(&slot->last_site_id, site_id, memory_order_relaxed);
-    atomic_store_explicit(&slot->in_systemstack, in_sysstack, memory_order_relaxed);
-    atomic_store_explicit(&slot->running_since_mono_ns, now_mono_ns, memory_order_release);
-    atomic_store_explicit(&slot->active_state, 1u, memory_order_release);
-}
-
-void keel_sl_heartbeat_flatten_sites(keel_sl_heartbeat_slot_t* slot,
-                                     uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
-    if (!slot) return;
-    atomic_store_explicit(&slot->async_sites[0], s0, memory_order_relaxed);
-    atomic_store_explicit(&slot->async_sites[1], s1, memory_order_relaxed);
-    atomic_store_explicit(&slot->async_sites[2], s2, memory_order_relaxed);
-    atomic_store_explicit(&slot->async_sites[3], s3, memory_order_release);
-}
-
-void keel_sl_heartbeat_exit(keel_sl_heartbeat_slot_t* slot) {
-    if (!slot) return;
-    atomic_store_explicit(&slot->active_state, 0u, memory_order_release);
-    atomic_store_explicit(&slot->running_since_mono_ns, 0u, memory_order_release);
-}
-
-int32_t keel_sl_watchdog_classify(const keel_sl_heartbeat_slot_t* slot, uint64_t now_mono_ns,
-                                  uint64_t last_sampler_tick_ns, uint64_t nivcsw_delta,
-                                  uint32_t psi_cpu_some_bps) {
-    if (!slot) return KEEL_WD_STATE_IDLE;
-    if (now_mono_ns > last_sampler_tick_ns && (now_mono_ns - last_sampler_tick_ns) > 50000000ULL) {
-        return KEEL_WD_STATE_SAMPLER_STALLED;
-    }
-    if (atomic_load_explicit(&slot->active_state, memory_order_acquire) == 0u) {
-        return KEEL_WD_STATE_IDLE;
-    }
-    uint64_t since = atomic_load_explicit(&slot->running_since_mono_ns, memory_order_acquire);
-    if (since > 0u && now_mono_ns > since && (now_mono_ns - since) >= 5000000ULL) {
-        /* Distinguish kernel CPU throttling/preemption ("fake Running") from user-space reactor stall. */
-        if (nivcsw_delta > 0u || psi_cpu_some_bps >= 500u) {
-            return KEEL_WD_STATE_HOST_PREEMPTED;
-        }
-        return KEEL_WD_STATE_STALLED_5MS;
-    }
-    return KEEL_WD_STATE_RUNNING;
-}
 /* R-Spin (KOV-1315-ext): 128B-isolated single-writer CarrierHeartbeatSlot operations.
  * Strictly avoids `atomic_fetch_add` (`lock xaddq`) and 64B adjacent-line false sharing. */
+#define KEEL_WD_STATE_RUNNING 1
 #define KEEL_WD_STATE_HIGH_EMPTY_SPIN 6
 #define KEEL_WD_STATE_CARRIER_LOAD_SKEW 7
 

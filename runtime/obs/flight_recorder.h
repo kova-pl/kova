@@ -4,6 +4,7 @@
 #include "keel/runtime/rt_obs_stub.h"
 
 #if defined(__linux__)
+#include "carrier_heartbeat.h"
 #include <fcntl.h>
 #include <stdatomic.h>
 #include <sys/mman.h>
@@ -16,6 +17,55 @@
 enum { KEEL_FLIGHT_ERR_BREADCRUMB = 0x100 };
 
 void keel_obs_flight_start(void);
+
+typedef struct {
+    _Atomic uint64_t sequence;
+    _Atomic uint32_t registered;
+    _Atomic uint64_t watchdog_sample;
+} keel_flight_carrier_state_t;
+
+typedef struct {
+    _Atomic uint64_t sequence;
+    _Atomic int64_t cpu_quota_us;
+    _Atomic int64_t cpu_period_us;
+    _Atomic int64_t mem_max_bytes;
+    _Atomic uint64_t nivcsw_delta;
+    _Atomic uint64_t majflt_delta;
+    _Atomic uint64_t minflt_delta;
+    _Atomic uint32_t cpu_some_bps;
+    _Atomic uint32_t io_full_bps;
+    _Atomic uint32_t available;
+} keel_flight_pressure_t;
+
+typedef struct {
+    uint64_t magic;
+    keel_flight_pressure_t pressure;
+    keel_flight_carrier_state_t carriers[KEEL_OBS_MAX_CARRIERS];
+} keel_flight_watchdog_t;
+
+#define KEEL_FLIGHT_WATCHDOG_MAGIC UINT64_C(0x4b4f565741544348)
+_Static_assert(sizeof(keel_obs_shm_header_t) + sizeof(keel_flight_watchdog_t) <=
+               KEEL_OBS_SHM_MIN_BYTES, "watchdog must fit the minimum flight mapping");
+
+static inline const keel_flight_watchdog_t* keel_flight_watchdog(const keel_obs_shm_header_t* hdr) {
+    return (const void*)((const char*)hdr + sizeof(*hdr));
+}
+
+keel_carrier_heartbeat_128b_t* keel_obs_flight_attach(keel_flight_carrier_state_t** state);
+void keel_obs_flight_detach(keel_flight_carrier_state_t* state);
+
+static inline bool keel_flight_read_heartbeat(const keel_obs_shm_header_t* hdr, unsigned i,
+                                            keel_heartbeat_snapshot_t* out, uint64_t* sequence) {
+    const keel_flight_carrier_state_t* state = &keel_flight_watchdog(hdr)->carriers[i];
+    uint64_t before = atomic_load_explicit(&state->sequence, memory_order_acquire);
+    if ((before & 1u) || atomic_load_explicit(&state->registered, memory_order_acquire) != 1u)
+        return false;
+    *out = keel_heartbeat_load(&hdr->carriers[i]);
+    atomic_thread_fence(memory_order_acquire);
+    *sequence = before;
+    return before == atomic_load_explicit(&state->sequence, memory_order_relaxed) &&
+           atomic_load_explicit(&state->registered, memory_order_relaxed) == 1u;
+}
 
 #define KEEL_FLIGHT_EVENT_FIELDS(field) \
     field(mono_ns); field(task_id_gen); field(span_id); field(kind); \

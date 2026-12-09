@@ -1,4 +1,4 @@
-#include "keel/runtime/rt_obs_stub.h"
+#include "../obs/carrier_heartbeat.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_os_crypto.h"
@@ -463,6 +463,7 @@ void keel_sched_obs_note_wait(uint16_t wait_kind, uint64_t wait_target_id,
         sites[depth++] = frame->suspend_point;
         frame = frame->parent;
     }
+    keel_heartbeat_sites(last_site_id, sites);
     keel_os_mutex_lock(&owner->gate);
     task->request_tag = request_tag;
     task->progress.wait_kind = wait_kind >= KEEL_OBS_WAIT_PARKED ? wait_kind : KEEL_OBS_WAIT_PARKED;
@@ -1141,6 +1142,7 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     const uint64_t now = keel_monotonic_now_ns();
     uint64_t dispatch = 0;
     uint32_t site = 0;
+    uint32_t sites[KEEL_OBS_ASYNC_SITES] = {0};
     if (owner) {
         keel_os_mutex_lock(&owner->gate);
         dispatch = ++slot->dispatch;
@@ -1148,6 +1150,7 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
         task->progress.since_mono_ns = now;
         task->progress.worker_id = running->worker_id;
         site = task->progress.last_site_id;
+        memcpy(sites, task->progress.async_sites, sizeof(sites));
         keel_os_mutex_unlock(&owner->gate);
     }
     ready_task_t* previous_obs_task = obs_task;
@@ -1156,8 +1159,10 @@ static void dispatch_task(ready_sched_t* sched, ws_worker_t* worker, ready_task_
     obs_running = running;
     atomic_store_explicit(&running->last_site_id, site, memory_order_relaxed);
     atomic_store_explicit(&running->running_since_mono_ns, now, memory_order_release);
+    keel_heartbeat_snapshot_t previous = keel_heartbeat_enter(now, site, sites);
     keel_sched_carrier_hb128_step(keel_carrier_hb128_current(), site);
     bool finished = keel_exec_dispatch(rec, machine);
+    keel_heartbeat_leave(previous);
     atomic_store_explicit(&running->running_since_mono_ns, 0, memory_order_release);
     keel_carrier_warn_stall(now);
     obs_task = previous_obs_task;
@@ -1359,6 +1364,7 @@ static void worker_main(void* arg) {
     keel_os_mutex_unlock(&sched->admission.gate);
     if (!prepared) return;
 
+    keel_heartbeat_attach();
     current_worker = worker;
     for (;;) {
         obs_boundary(&worker->obs);
@@ -1370,6 +1376,7 @@ static void worker_main(void* arg) {
     }
     keel_exec_cache_clear(&worker->fibers);
     current_worker = NULL;
+    keel_heartbeat_detach();
     keel_stack_leave_thread(converted);
 }
 
@@ -1591,6 +1598,7 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_n
     bool converted;
     if (!keel_stack_enter_thread(&machine, &converted)) return false;
     manager->draining = true;
+    keel_heartbeat_attach();
     keel_os_mutex_lock(&sched->admission.gate);
     for (;;) {
         obs_boundary(&manager->obs);
@@ -1629,6 +1637,7 @@ bool keel_local_sched_wait_idle(keel_local_sched_t* manager, uint64_t deadline_n
     keel_os_mutex_unlock(&sched->admission.gate);
     if (idle) idle = ready_sched_wait_wakes(sched, deadline_ns);
     manager->draining = false;
+    keel_heartbeat_detach();
     keel_stack_leave_thread(converted);
     return idle;
 }
