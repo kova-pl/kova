@@ -131,7 +131,7 @@ if (( nightly_manifests )) && [[ "$channel" != nightly ]]; then
 fi
 if [[ "$channel" == nightly ]]; then
     version_stamp=${version##*-nightly.}
-    if ! validation_error=$("${python[@]}" - "$version_stamp" <<'PY'
+    if ! "${python[@]}" - "$version_stamp" <<'PY'
 import datetime
 import re
 import sys
@@ -146,8 +146,7 @@ try:
 except ValueError:
     sys.exit("nightly version date stamp is not a valid UTC calendar date and time")
 PY
-    ); then
-        echo "error: $validation_error" >&2
+    then
         exit 2
     fi
 fi
