@@ -38,7 +38,7 @@ const keel_task_envelope_64b_t* keel_obs_task_envelope_current(void);
 bool keel_obs_task_trace_set(uint64_t trace_hi, uint64_t trace_lo, uint64_t span_id);
 
 #if !defined(__wasm__)
-keel_task_envelope_64b_t* keel_stackless_task_envelope(void);
+keel_task_envelope_64b_t* keel_task_envelope_swap(keel_task_envelope_64b_t* next);
 
 static inline void* keel_task_aligned_alloc(size_t size) {
 #if defined(_WIN32)

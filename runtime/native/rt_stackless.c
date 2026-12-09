@@ -76,10 +76,6 @@ struct keel_sl_task {
 static KEEL_THREAD_LOCAL keel_sl_task_t* sl_current_task;
 static KEEL_THREAD_LOCAL int64_t sl_last_status;
 
-keel_task_envelope_64b_t* keel_stackless_task_envelope(void) {
-    return sl_current_task ? &sl_current_task->envelope : NULL;
-}
-
 uint64_t* keel_stackless_owner_id_slot(void) {
     return sl_current_task ? &sl_current_task->envelope.task_id_gen : NULL;
 }
@@ -497,6 +493,7 @@ static void task_run(keel_sl_task_t* task) {
     keel_sl_task_t* previous_task = sl_current_task;
     int64_t previous_status = sl_last_status;
     sl_current_task = task;
+    keel_task_envelope_64b_t* previous_envelope = keel_task_envelope_swap(&task->envelope);
     sl_last_status = task->last_status;
     const uint64_t started_ns = keel_monotonic_now_ns();
 
@@ -514,12 +511,16 @@ static void task_run(keel_sl_task_t* task) {
             keel_sl_coro_destroy(task->handle);
             task->handle = NULL;
         }
+        keel_task_envelope_swap(previous_envelope);
         sl_current_task = previous_task;
         sl_last_status = previous_status;
         task_complete(task);
         return;
     }
 
+    keel_task_envelope_swap(previous_envelope);
+    sl_current_task = previous_task;
+    sl_last_status = previous_status;
     sl_lock(sched);
     if (task->rearm_ready) {
         task->rearm_ready = 0;
@@ -537,8 +538,6 @@ static void task_run(keel_sl_task_t* task) {
     }
     sl_signal(sched);
     sl_unlock(sched);
-    sl_current_task = previous_task;
-    sl_last_status = previous_status;
 }
 
 static void sl_worker_main(void* arg) {
@@ -607,10 +606,12 @@ static void task_destroy_idle(keel_sl_sched_t* sched, keel_sl_task_t* task, int 
     }
     keel_sl_task_t* previous = sl_current_task;
     sl_current_task = task;
+    keel_task_envelope_64b_t* previous_envelope = keel_task_envelope_swap(&task->envelope);
     if (task->handle) {
         keel_sl_coro_destroy(task->handle);
         task->handle = NULL;
     }
+    keel_task_envelope_swap(previous_envelope);
     sl_current_task = previous;
     keel_async_slab_destroy(&task->slab);
     keel_rt_atomic_sub(&g_sl_active, 1, memory_order_acq_rel);

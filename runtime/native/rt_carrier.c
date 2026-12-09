@@ -294,11 +294,16 @@ _Static_assert(offsetof(keel_machine_ctx_t, coro) == 0, "legacy coroutine view")
 
 static KEEL_THREAD_LOCAL keel_exec_rec_t* bound_rec;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t thread_envelope;
+static KEEL_THREAD_LOCAL keel_task_envelope_64b_t* active_envelope;
+
+keel_task_envelope_64b_t* keel_task_envelope_swap(keel_task_envelope_64b_t* next) {
+    keel_task_envelope_64b_t* previous = active_envelope;
+    active_envelope = next;
+    return previous;
+}
 
 static keel_task_envelope_64b_t* current_task_envelope(void) {
-    keel_task_envelope_64b_t* stackless = keel_stackless_task_envelope();
-    if (stackless) return stackless;
-    return bound_rec ? &bound_rec->envelope : &thread_envelope;
+    return active_envelope ? active_envelope : &thread_envelope;
 }
 
 const keel_task_envelope_64b_t* keel_obs_task_envelope_current(void) {
@@ -1015,7 +1020,9 @@ keel_exec_rec_t* keel_exec_create_thread(keel_coro_fn_t fn, void* arg) {
 void keel_exec_run_thread(keel_exec_rec_t* rec) {
     keel_exec_rec_t* root = bound_rec;
     bound_rec = rec;
+    keel_task_envelope_64b_t* previous_envelope = keel_task_envelope_swap(&rec->envelope);
     if (rec->machine.coro.fn) rec->machine.coro.fn(rec->machine.coro.arg);
+    keel_task_envelope_swap(previous_envelope);
     bound_rec = root;
     mark_done(rec);
 }
@@ -1153,6 +1160,7 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
     keel_machine_ctx_t* previous_native = native_scheduler;
     if (scheduler->native_stack) native_scheduler = scheduler;
     bound_rec = rec;
+    keel_task_envelope_64b_t* previous_envelope = keel_task_envelope_swap(&rec->envelope);
     keel_stack_switch(scheduler, &rec->machine, false);
     /* The native dispatcher services requests directly, including those
      * from a coroutine nested inside another local scheduler. Keep the
@@ -1173,6 +1181,7 @@ bool keel_exec_dispatch(keel_exec_rec_t* rec, keel_machine_ctx_t* scheduler) {
         keel_stack_switch(scheduler, &caller->machine, false);
     }
     native_scheduler = previous_native;
+    keel_task_envelope_swap(previous_envelope);
     bound_rec = root;
     if (rec->observer) rec->observer(rec->observer_arg, KEEL_SWITCH_AFTER_RETURN);
 
