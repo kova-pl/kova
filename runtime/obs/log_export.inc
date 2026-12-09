@@ -130,7 +130,9 @@ static void log_drain(void* arg) {
             if (result < 0 && errno == EINTR) continue;
             if (result <= 0 || !(ready.revents & POLLIN)) break;
             char notifications[64];
-            (void)read(log_wake[0], notifications, sizeof(notifications));
+            ssize_t consumed = read(log_wake[0], notifications, sizeof(notifications));
+            if (consumed < 0 && errno == EINTR) continue;
+            if (consumed <= 0) break;
 #endif
         }
     }
