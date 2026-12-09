@@ -574,6 +574,21 @@ double scalbn(double x, int exponent) {
     return x * power_of_two(exponent);
 }
 
+/* LLVM may legalize minnum/maxnum to these functions on Wasm. */
+double fmin(double x, double y) {
+    if (x != x) return y;
+    if (y != y) return x;
+    if (x == 0.0 && y == 0.0) return from_bits(as_bits(x) | as_bits(y));
+    return x < y ? x : y;
+}
+
+double fmax(double x, double y) {
+    if (x != x) return y;
+    if (y != y) return x;
+    if (x == 0.0 && y == 0.0) return from_bits(as_bits(x) & as_bits(y));
+    return x > y ? x : y;
+}
+
 /* Widen float inputs exactly and round the result back to binary32. */
 #define FLOAT_UNARY(name) float name##f(float x) { return (float)name(x); }
 #define FLOAT_BINARY(name) float name##f(float x, float y) { return (float)name(x, y); }
@@ -607,6 +622,8 @@ FLOAT_BINARY(atan2)
 FLOAT_BINARY(pow)
 FLOAT_BINARY(hypot)
 FLOAT_BINARY(fmod)
+FLOAT_BINARY(fmin)
+FLOAT_BINARY(fmax)
 FLOAT_BINARY(copysign)
 #undef FLOAT_UNARY
 #undef FLOAT_BINARY
