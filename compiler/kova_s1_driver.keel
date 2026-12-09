@@ -71,8 +71,9 @@ import std.text.{find_byte_offset, split_vec}
 import kova_s1_frontend
 import kova_s1_codegen
 
-fn stage1_compiler_options(plan: DriverCommandPlan) -> CliOptions {
+fn stage1_compiler_options(frontend: Option[HfcScope], plan: DriverCommandPlan) -> CliOptions {
     let mut opts = default_cli_options(plan.args_start)
+    opts.frontend = frontend
     if !plan.inputs.is_empty() { opts.input = plan.inputs.index_get(0) }
     if plan.output_specified { opts.output = plan.output }
     opts.depfile_path = driver_option(plan, "--emit-depfile") ?? { "" }
@@ -144,27 +145,27 @@ fn stage1_format_available() -> i64 {
     return 1
 }
 
-fn stage1_dispatch_compiler(plan: DriverCommandPlan) -> i64 {
+fn stage1_dispatch_compiler(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
     if plan.command == "check" {
         if driver_has_option(plan, "--watch") || driver_has_option(plan, "--watch-once") ||
             driver_has_option(plan, "--watch-cycles") || driver_has_option(plan, "--all-targets") || plan.inputs.len() > 1 {
-            return stage1_check_report(plan)
+            return stage1_check_report(frontend, plan)
         }
-        if plan.inputs.len() == 1 && driver_check_is_collection(plan.inputs.index_get(0)) { return stage1_check_report(plan) }
+        if plan.inputs.len() == 1 && driver_check_is_collection(plan.inputs.index_get(0)) { return stage1_check_report(frontend, plan) }
     }
     if plan.command == "test" && driver_has_option(plan, "--json") && !driver_has_option(plan, "--probe") {
         return stage1_special(plan)
     }
-    let opts = stage1_compiler_options(plan)
+    let opts = stage1_compiler_options(frontend, plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
-    return host_noop_build(plan, || { return stage1_compile_command(plan.command, opts) })
+    return host_noop_build(opts.frontend, plan, || { return stage1_compile_command(plan.command, opts) })
 }
 
 fn stage1_compile_command(command: String, mut opts: CliOptions) -> i64 {
     let report = host_begin_build_timings()
     defer host_close_build_timings(report)
     opts.build_timings = Some(report)
-    opts.backend_cache = Some(hcc_cache_services())
+    opts.backend_cache = Some(hcc_cache_services(opts.frontend))
     return stage1_compile_command_with_timings(command, opts, report)
 }
 
@@ -257,9 +258,9 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
             if timings != 0 {
                 let now: i64 = unsafe { keel_monotonic_now_ns() }
                 ivec_set(timings, 10, (now - ivec_get(timings, 11)) / 1000)
-                print_timings(timings, opts.json_diagnostics)
+                print_timings(opts.frontend, timings, opts.json_diagnostics)
             }
-            unsafe { host_frontend_end() }
+            unsafe { host_frontend_end(opts.frontend) }
             return batched
         }
     }
@@ -280,9 +281,9 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
             let timing_status: i64 = host_finish_build_timings(report, opts.timings_chrome, format,
                 ivec_get(timings, 10), false, ivec_get(timings, 6), ivec_get(timings, 7), ivec_get(timings, 8),
                 ivec_get(timings, 9), ivec_get(timings, 13), ivec_get(timings, 14))
-            if format == 0 { print_timings(timings, true) }
+            if format == 0 { print_timings(opts.frontend, timings, true) }
             if result == 0 { result = timing_status }
-        } else { print_timings(timings, opts.json_diagnostics) }
+        } else { print_timings(opts.frontend, timings, opts.json_diagnostics) }
     }
     if result == 0 && opts.depfile_path != "" {
         if depfile_targets.len() == 0 {
@@ -293,7 +294,7 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
             result = DRIVER_USAGE
         }
     }
-    unsafe { host_frontend_end() }
+    unsafe { host_frontend_end(opts.frontend) }
     return result
 }
 
@@ -416,8 +417,8 @@ fn host_test_execute_aggregate(opts: CliOptions, project: i64, plan: TestBatchPl
     return 0
 }
 
-fn stage1_check_report(plan: DriverCommandPlan) -> i64 {
-    let opts = stage1_compiler_options(plan)
+fn stage1_check_report(frontend: Option[HfcScope], plan: DriverCommandPlan) -> i64 {
+    let opts = stage1_compiler_options(frontend, plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
     if opts.target != "" && !wasm_target(opts.target) && !stage1_native_ir_check("check", opts) &&
        (unsafe { keel_llvm_bridge_is_host_target(opts.target) }) == 0 {
@@ -470,7 +471,7 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
         } else {
             let options = frontend_cache_options_key("check-report", opts, project, path)
             let identity = cacheable_environment_fingerprint("check-source", [options, path])
-            host_frontend_check(project, path, identity, check)
+            host_frontend_check(opts.frontend, project, path, identity, check)
         }
         snapshot.append_str(report) catch { return Err("cannot retain check snapshot") }
     }
@@ -479,7 +480,8 @@ fn stage1_check_source(path: String, opts: CliOptions) -> Result[String, String]
 }
 
 fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) -> (String, bool) {
-    let st = st_new(false)
+    let mut st = st_new(false)
+    st.frontend = opts.frontend
     configure_annotation_target_triple(st, opts.target)
     write_state_cell(st.check_only, 1)
     write_state_cell(st.structured_output, flag(!opts.syntax_only))
@@ -487,8 +489,6 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
     write_state_cell(st.snapshot_schema, 2)
     write_state_cell(st.emit_lints, flag(!opts.syntax_only))
     let starts = ivec_new()
-    let previous_width = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
-    defer { let _width = unsafe { host_set_pointer_width(previous_width) } }
     if load_program(st, path, starts, project) && error_count(st) == 0 {
         if opts.syntax_only { parse_program_syntax(st, starts, false) }
         else { let _kir = compile_program_to_kir(st, starts, 0, true, None) }
@@ -548,8 +548,8 @@ fn stage1_special(plan: DriverCommandPlan) -> i64 {
     return DRIVER_USAGE
 }
 
-fn stage1_compile_target(plan: DriverCommandPlan, project: i64, index: i64) -> i64 {
-    let opts = stage1_compiler_options(plan)
+fn stage1_compile_target(frontend: Option[HfcScope], plan: DriverCommandPlan, project: i64, index: i64) -> i64 {
+    let opts = stage1_compiler_options(frontend, plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
     return compile_target(plan.command, opts, project, index, 0)
 }
@@ -607,7 +607,7 @@ fn stage1_worker_analyze(request: HostAnalysisRequest) -> Result[HostAnalysisRes
     defer document.destroy()
     let path = if request.output == "" { request.entry } else { request.output }
     let sink = |text: String| -> i64 { document.push(text); return 0 }
-    let diagnostics = stage1_frontend(|| {
+    let diagnostics = stage1_frontend(|_frontend: HfcScope| {
         return stage1_check_analysis_with_sink(request.entry, project, request.target, request.filter, path, Some(sink))
     })
     return Ok(HostAnalysisResult { document: document.get(0) ?? { "" }, diagnostics: diagnostics })

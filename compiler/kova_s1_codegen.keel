@@ -72,7 +72,7 @@ import kova_s1_frontend
 fn stage1_check_target(input: String, project: i64, opts: CliOptions) -> i64 {
     let key = frontend_cache_options_key("check-target", opts, project, input)
     let identity = cacheable_environment_fingerprint("check-source", [key, input])
-    let status = host_frontend_check(project, input, identity, || {
+    let status = host_frontend_check(opts.frontend, project, input, identity, || {
         let diagnosed = Vec[bool].with_capacity(1)
         defer diagnosed.destroy()
         diagnosed.push(false)
@@ -88,8 +88,9 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                  cache_open: i64, patch_diagnostics: i64, check_result_only: bool) -> String {
     let mut st: CompilerState = st_new(testing)
     st.check_diagnostics = opts.check_diagnostics
+    st.frontend = opts.frontend
     let retain_locations = read_state_cell(st.emit_kir_locs) != 0
-    let patching = cache_open != 0 && unsafe { host_frontend_mode() } == 2
+    let patching = cache_open != 0 && unsafe { host_frontend_mode(opts.frontend) } == 2
     write_state_cell(st.frontend_caching, cache_open)
     configure_annotation_target_triple(st, opts.target)
     let starts: i64 = ivec_new()
@@ -102,7 +103,6 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     }
     if opts.json_diagnostics || patching { write_state_cell(st.json_diagnostics, 1) }
     if opts.dump_ast { write_state_cell(st.syntax_dump, 1) }
-    let previous_width: i64 = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut kir: String = ""
     if load_program(st, in_path, starts, project) {
         if timings != 0 { timing_mark(opts.build_timings, timings, 2) }
@@ -124,13 +124,11 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     // A status-only check verifies the emitted forms with their diagnostic
     // anchors. There is no consumer for a second, canonicalized KIR stream.
     if check_result_only {
-        let _width = unsafe { host_set_pointer_width(previous_width) }
         return if error_count(st) == 0 && kir != "" { "checked" } else { "" }
     }
     if error_count(st) == 0 && !str_eq(kir, "") && !str_eq(opts.analysis_path, "") {
         if !emit_analysis(st, kir, opts.analysis_path, opts.analysis_filter, stage1_version(), None) { kir = "" }
     }
-    let _width: i64 = unsafe { host_set_pointer_width(previous_width) }
     let emit_success_json = opts.json_diagnostics && str_eq(opts.probe, "") &&
         !(opts.timings && opts.timings_json)
     if patching && emit_success_json && error_count(st) == 0 && !str_eq(kir, "") {
@@ -153,7 +151,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") {
             unsafe { keel_eprintln("[frontend-cache] partial frontend failed " + diagnostic_json(st, in_path)) }
         }
-        unsafe { host_frontend_disable_patch() }
+        unsafe { host_frontend_disable_patch(opts.frontend) }
         return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false)
     }
     if opts.emit_sema_json {
@@ -166,13 +164,13 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
         stage1_emit_c_header(st, kir, opts.header_path) catch error { cli_error(error); return "" }
     }
     if cache_open != 0 && !str_eq(kir, "") {
-        let mode: i64 = unsafe { host_frontend_mode() }
+        let mode: i64 = unsafe { host_frontend_mode(opts.frontend) }
         if mode == 2 {
-            let changed: String = unsafe { host_frontend_changed_package() }
+            let changed: String = unsafe { host_frontend_changed_package(opts.frontend) }
             let changed_meta: String = canonical_bmeta_for(st, changed)
-            let patched = unsafe { host_frontend_patch(kir, changed_meta) }
+            let patched = unsafe { host_frontend_patch(opts.frontend, kir, changed_meta) }
             if patched == 0 {
-                unsafe { host_frontend_disable_patch() }
+                unsafe { host_frontend_disable_patch(opts.frontend) }
                 return compile_input(in_path, project, testing, opts, timings, cache_open, 0, false)
             }
             let mut diagnostics = patch_diagnostics
@@ -186,7 +184,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
             if emit_success_json {
                 println(diagnostic_envelope(in_path, 0, "[" + bmeta_join(diagnostics, ",") + "]"))
             }
-            kir = unsafe { host_frontend_kir() }
+            kir = unsafe { host_frontend_kir(opts.frontend) }
         } else if mode == 0 {
             let mut debug: i64 = 0
             if str_eq(unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") }, "1") { debug = 1 }
@@ -202,7 +200,7 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
                 let patchable = ivec_len(st.trait_implementations) == 0 &&
                     ivec_len(st.imported_impls) == 0 && st.lazy_imports.len() == 0
                 let shadowed_builtins = frontend_shadowed_builtins(st)
-                let _stored: i64 = unsafe { host_frontend_store(kir, flag(patchable), shadowed_builtins) }
+                let _stored: i64 = unsafe { host_frontend_store(opts.frontend, kir, flag(patchable), shadowed_builtins) }
             }
         }
     }
@@ -330,11 +328,11 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     let mut cache_open: i64 = 0
     if !standard_input_path(input) && frontend_cache_eligible(command, opts) {
         let key = frontend_cache_options_key(command, opts, project, input)
-        cache_open = if opts.depfile_path == "" { host_frontend_begin(project, key) }
-            else { host_frontend_begin_exact(project, key) }
+        cache_open = if opts.depfile_path == "" { host_frontend_begin(opts.frontend, project, key) }
+            else { host_frontend_begin_exact(opts.frontend, project, key) }
     }
-    let cache_mode = if cache_open != 0 { unsafe { host_frontend_mode() } } else { 0 }
-    let kir = if cache_mode == 1 { unsafe { host_frontend_kir() } }
+    let cache_mode = if cache_open != 0 { unsafe { host_frontend_mode(opts.frontend) } } else { 0 }
+    let kir = if cache_mode == 1 { unsafe { host_frontend_kir(opts.frontend) } }
         else { compile_input(input, project, testing, opts, timings, cache_open, 0, false) }
     if str_eq(kir, "") { return 1 }
     if opts.syntax_only { return 0 }
@@ -545,7 +543,6 @@ fn stage1_check_analysis_with_sink(input: String, project: i64, target: String, 
     configure_annotation_target_triple(st, triple)
     write_state_cell(st.analysis_site_index, sym_index_new())
     let starts = ivec_new()
-    let previous_width = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut emitted = false
     if load_program(st, input, starts, project) && error_count(st) == 0 {
         // The loader snapshots sources in the same order as the host records
@@ -563,7 +560,6 @@ fn stage1_check_analysis_with_sink(input: String, project: i64, target: String, 
             emitted = emit_analysis(st, kir, path, filter, stage1_version(), sink)
         }
     }
-    let _width = unsafe { host_set_pointer_width(previous_width) }
     if emitted { return "" }
     return diagnostic_json(st, input)
 }
@@ -572,7 +568,11 @@ fn stage1_check_analysis_with_sink(input: String, project: i64, target: String, 
 fn stage1_compile_build_artifact(input: String, project: i64, target: String, testing: i64) -> String {
     let mut opts = default_cli_options(0)
     opts.target = target
-    return stage1_frontend(|| { return compile_input(input, project, testing != 0, opts, 0, 0, 0, false) })
+    return stage1_frontend(|frontend: HfcScope| {
+        let mut options = opts
+        options.frontend = Some(frontend)
+        return compile_input(input, project, testing != 0, options, 0, 0, 0, false)
+    })
 }
 
 fn stage1_codegen_overlay_project(project: i64, path: String, text: String) {
@@ -594,12 +594,10 @@ fn stage1_verify_split_sources(request: HwsVerifyRequest) -> String {
     write_state_cell(st.structured_output, 1)
     write_state_cell(st.json_diagnostics, 1)
     let starts: i64 = ivec_new()
-    let previous_width: i64 = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut kir: String = ""
     if load_program(st, entry_path, starts, project) && error_count(st) == 0 {
         kir = compile_program_to_kir(st, starts, 0, false, None)
     }
-    let _width: i64 = unsafe { host_set_pointer_width(previous_width) }
     hir_modal_check_trap_decisions(st)
     if error_count(st) == 0 && !str_eq(kir, "") { return "" }
     let mut i: i64 = 0
