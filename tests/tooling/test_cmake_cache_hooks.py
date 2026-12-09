@@ -51,6 +51,21 @@ with tempfile.TemporaryDirectory() as directory:
     source.write_text(f"int fake_kova_{symbol};\\n", encoding="utf-8")
     output.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run([compiler, "-c", str(source), "-o", str(output)], check=True)
+if "--emit-depfile" in arguments:
+    depfile = Path(arguments[arguments.index("--emit-depfile") + 1])
+    depfile.parent.mkdir(parents=True, exist_ok=True)
+
+    def escape_path(path):
+        return "".join(
+            "\\\\" + character if character in " \\t#:\\\\" else
+            "$$" if character == "$" else character
+            for character in path.as_posix()
+        )
+
+    depfile.write_text(
+        f"{escape_path(output)}: {escape_path(Path(arguments[1]))}\\n",
+        encoding="utf-8",
+    )
 """
 
 
@@ -183,6 +198,12 @@ class CMakeCacheHooksTests(unittest.TestCase):
     def test_stage1_runtime_core_link_dependencies(self):
         suffix = ".exe" if os.name == "nt" else ""
         archive = "libkova_rt_core.a"
+        seed_context = "keel_seed_context_compat"
+        stage1_target = f"stage1-bin/kova{suffix}"
+        # macOS uses a private bootstrap to build the runtime before relinking Stage-1.
+        bootstrap_target = (
+            "stage1-bin/kova-bootstrap" if platform.system() == "Darwin" else stage1_target
+        )
         for cache_objects in ("ON", "OFF"):
             with self.subTest(cache_objects=cache_objects):
                 build = self.work / cache_objects
@@ -194,10 +215,18 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 rsp = (build / "keel_backend_libs.rsp").read_text(encoding="utf-8")
                 self.assertRegex(rsp.replace("\\", "/"), r"/libkeel_rt\.a|keel_rt\.lib")
                 self.assertNotIn(archive, rsp)
+                self.assertNotIn(seed_context, rsp)
                 bootstrap = self.command(
-                    "ninja", "-C", build, "-t", "commands", f"stage1-bin/kova{suffix}",
+                    "ninja", "-C", build, "-t", "commands", bootstrap_target,
                 ).stdout
                 self.assertNotIn(archive, bootstrap)
+                self.assertIn(seed_context, bootstrap.splitlines()[-1])
+                if platform.system() == "Darwin":
+                    stage1 = self.command(
+                        "ninja", "-C", build, "-t", "commands", stage1_target,
+                    ).stdout
+                    self.assertIn(archive, stage1.splitlines()[-1])
+                    self.assertIn(seed_context, stage1.splitlines()[-1])
                 for output in ("stage1-test-harness/stage1-tests", "scalar-diagnostics/kova-stage2"):
                     with self.subTest(output=output):
                         target = output + suffix
@@ -205,6 +234,7 @@ class CMakeCacheHooksTests(unittest.TestCase):
                         self.assertIn(f"\n    {archive}\n", query)
                         commands = self.command("ninja", "-C", build, "-t", "commands", target)
                         link = commands.stdout.splitlines()[-1].replace("\\", "/")
+                        self.assertNotIn(seed_context, link)
                         if cache_objects == "ON":
                             self.assertRegex(
                                 link, r"--link-object .*@.*keel_backend_libs\.rsp.*?/libkova_rt_core\.a",
@@ -276,6 +306,64 @@ class CMakeCacheHooksTests(unittest.TestCase):
         )
         self.assertIn("Unexpanded generator expression in", result.stderr)
 
+    def test_static_compiler_only_rejects_shared_backend_response(self):
+        rsp = self.work / "backend.rsp"
+        nested = self.work / "nested backend.rsp"
+        options = ["-DKEEL_BOOTSTRAP_FROM_SEED=OFF", f"-DKOVA_BOOTSTRAP={sys.executable}",
+                   f"-DKEEL_BOOTSTRAP_BACKEND_RSP={rsp}"]
+        if sys.platform.startswith("linux"):
+            sysroot = self.work / "musl"
+            (sysroot / "lib").mkdir(parents=True)
+            for name in ("libc.a", "crt1.o"):
+                (sysroot / "lib" / name).touch()
+            options.extend(("-DKOVA_BOOTSTRAP_ALLOW_PREBUILT_STATIC=ON", f"-DKOVA_MUSL_SYSROOT={sysroot}"))
+        for mode, library in (("KOVA_STATIC_DIST", "libkeel_llvm_bridge.dylib"),
+                              ("KOVA_STATIC_TOOLCHAIN", "libLLVM.so.23.1")):
+            with self.subTest(mode=mode):
+                entry = f'"{self.work / library}"\n'
+                if mode == "KOVA_STATIC_TOOLCHAIN":
+                    nested.write_text(entry, encoding="utf-8")
+                    entry = f'"@{nested}"\n'
+                rsp.write_text(entry, encoding="utf-8")
+                build = self.work / mode
+                result = self.configure(build, *options, f"-D{mode}=ON", succeeds=False)
+                self.assertIn("forbids shared backend input", result.stderr)
+                self.assertIn(library, result.stderr)
+
+                rsp.write_text(f'"{self.work / "libkeel_llvm_bridge.a"}"\n', encoding="utf-8")
+                self.configure(build, *options, f"-D{mode}=ON")
+
+    def test_static_response_rejects_backend_library_flags(self):
+        script = ROOT / "scripts/gen_backend_rsp.py"
+        rsp = self.work / "backend.rsp"
+        nested = self.work / "nested backend.rsp"
+        for flag in (
+            "-lLLVM", "-lLLVM-23", "-lLLVMCore", "-lLLD", "-llldELF",
+            "-lkeel_llvm_bridge", "-l LLVM", "-l keel_llvm_bridge",
+            "-l:libLLVM.so.23", "-l:libkeel_llvm_bridge.dylib",
+            "-l:backend.dll", "-l:backend.tbd",
+        ):
+            for indirect in (False, True):
+                with self.subTest(flag=flag, indirect=indirect):
+                    nested.write_text(flag + "\n", encoding="utf-8")
+                    rsp.write_text(f'"@{nested}"\n' if indirect else flag + "\n", encoding="utf-8")
+                    result = self.command(
+                        sys.executable, script, "--validate-static-response", rsp, succeeds=False,
+                    )
+                    self.assertIn("forbids shared backend input", result.stderr)
+                    self.assertIn(flag.split()[-1], result.stderr)
+
+    def test_static_response_allows_system_and_archive_library_flags(self):
+        script = ROOT / "scripts/gen_backend_rsp.py"
+        rsp = self.work / "backend.rsp"
+        rsp.write_text(
+            "-lSystem -lm -lpthread -ldl -lz -lzstd -lcurses -lncurses "
+            "-lc++ -lstdc++ -lrt -lc -l m "
+            "-l:libLLVM.a -l:libLLD.a -l:libkeel_llvm_bridge.a -l :libLLVM.a\n",
+            encoding="utf-8",
+        )
+        self.command(sys.executable, script, "--validate-static-response", rsp)
+
     def build_cached_compiler_fixture(self):
         source = self.work / "compiler fixture"
         source.mkdir()
@@ -288,24 +376,94 @@ add_dependencies(compiler fixture_object)
 target_compile_definitions(compiler PRIVATE "FIXTURE_OBJECT=\\\"$<TARGET_OBJECTS:fixture_object>\\\"")
 ''', encoding="utf-8")
         (source / "object.c").write_text("int fixture_symbol;\n", encoding="utf-8")
-        (source / "compiler.c").write_text('''\
+        (source / "compiler.c").write_text(r'''
+#include <errno.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
+
+static int make_parent_directories(const char *path) {
+    char *parent = malloc(strlen(path) + 1);
+    if (!parent) return 1;
+    strcpy(parent, path);
+    for (char *cursor = parent + 1; *cursor; ++cursor) {
+        if (*cursor != '/'
+#ifdef _WIN32
+            && *cursor != '\\'
+#endif
+        ) continue;
+#ifdef _WIN32
+        if (cursor == parent + 2 && parent[1] == ':') continue;
+#endif
+        char separator = *cursor;
+        *cursor = '\0';
+#ifdef _WIN32
+        int result = _mkdir(parent);
+#else
+        int result = mkdir(parent, 0777);
+#endif
+        *cursor = separator;
+        if (result != 0 && errno != EEXIST) {
+            free(parent);
+            return 1;
+        }
+    }
+    free(parent);
+    return 0;
+}
+
+static void escape_path(FILE *output, const char *path) {
+    for (const char *cursor = path; *cursor; ++cursor) {
+        char character = *cursor;
+#ifdef _WIN32
+        if (character == '\\') character = '/';
+        if (character == ':' && cursor == path + 1) {
+            fputc(character, output);
+            continue;
+        }
+#endif
+        if (strchr(" \t#:\\", character)) fputc('\\', output);
+        if (character == '$') fputc('$', output);
+        fputc(character, output);
+    }
+}
 
 int main(int argc, char **argv) {
     if (argc < 4 || strcmp(argv[1], "build") != 0) return 1;
+    const char *output_path = NULL;
+    const char *depfile_path = NULL;
     for (int i = 2; i + 1 < argc; ++i) {
-        if (strcmp(argv[i], "-o") != 0) continue;
-        FILE *input = fopen(FIXTURE_OBJECT, "rb");
-        FILE *output = fopen(argv[i + 1], "wb");
-        if (!input || !output) return 1;
-        int byte;
-        while ((byte = fgetc(input)) != EOF) {
-            if (fputc(byte, output) == EOF) return 1;
-        }
-        return ferror(input) || fclose(output) != 0;
+        if (strcmp(argv[i], "-o") == 0) output_path = argv[++i];
+        else if (strcmp(argv[i], "--emit-depfile") == 0) depfile_path = argv[++i];
     }
-    return 1;
+    if (!output_path || make_parent_directories(output_path)) return 1;
+    FILE *input = fopen(FIXTURE_OBJECT, "rb");
+    FILE *output = fopen(output_path, "wb");
+    if (!input || !output) return 1;
+    int byte;
+    while ((byte = fgetc(input)) != EOF) {
+        if (fputc(byte, output) == EOF) return 1;
+    }
+    int failed = ferror(input);
+    failed |= fclose(input) != 0;
+    failed |= fclose(output) != 0;
+    if (failed) return 1;
+    if (depfile_path) {
+        if (make_parent_directories(depfile_path)) return 1;
+        FILE *depfile = fopen(depfile_path, "wb");
+        if (!depfile) return 1;
+        escape_path(depfile, output_path);
+        fputs(": ", depfile);
+        escape_path(depfile, argv[2]);
+        fputc('\n', depfile);
+        failed = ferror(depfile);
+        failed |= fclose(depfile) != 0;
+    }
+    return failed;
 }
 ''', encoding="utf-8")
         build = self.work / "compiler build"

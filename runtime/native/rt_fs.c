@@ -1,6 +1,8 @@
 #include "keel/runtime/rt_fs.h"
 #include "keel/runtime/rt_internal.h"
 #include "keel/runtime/rt_types.h"
+#include "keel/runtime/rt_collections.h"
+#include "rt_crc32.h"
 
 #include <limits.h>
 #include <stdio.h>
@@ -15,7 +17,10 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 #if defined(__linux__)
 #if defined(__has_include) && __has_include(<linux/openat2.h>)
@@ -35,6 +40,8 @@ struct open_how {
 #define SYS_openat2 437
 #endif
 #elif defined(__APPLE__)
+#include <pthread.h>
+#include <sys/clonefile.h>
 #include <sys/param.h>
 #endif
 #endif
@@ -318,6 +325,7 @@ enum {
     OSFS_NT_RENAME_EX = 65,
     OSFS_NT_RENAME_REPLACE = 1,
     OSFS_NT_RENAME_POSIX = 2,
+    OSFS_NT_RENAME_READ_ONLY = 64,
     OSFS_NT_DELETE = 1,
     OSFS_NT_DELETE_POSIX = 2,
     OSFS_NT_DELETE_READ_ONLY = 16,
@@ -488,7 +496,7 @@ static keel_io_err_t osfs_open_file(keel_osfs_root_t* root, osfs_handle_t parent
     (void)relative;
     bool is_dir;
     ACCESS_MASK access = write ? FILE_WRITE_DATA | FILE_APPEND_DATA : FILE_READ_DATA;
-    if (exclusive) access |= DELETE;
+    if (exclusive) access |= DELETE | FILE_WRITE_ATTRIBUTES;
     ULONG sharing = exclusive ? FILE_SHARE_READ : FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     ULONG disposition = exclusive ? OSFS_NT_CREATE : (write ? OSFS_NT_OPEN_IF : OSFS_NT_OPEN);
     keel_io_err_t result = osfs_nt_child(root, parent, name, access, sharing, disposition,
@@ -581,7 +589,8 @@ static keel_io_err_t osfs_discard_temp(keel_osfs_root_t* root, osfs_handle_t fil
 }
 
 static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, osfs_handle_t parent,
-                                  const char* temp_name, char* relative, const char* name) {
+                                  const char* temp_name, char* relative, const char* name,
+                                  bool replace_read_only) {
     (void)relative;
     struct {
         union { BOOLEAN replace; ULONG flags; } mode;
@@ -596,6 +605,7 @@ static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, os
     rename_info.parent = temp_name ? NULL : parent;
     rename_info.name_bytes = (ULONG)((length - 1) * sizeof(wchar_t));
     rename_info.mode.flags = OSFS_NT_RENAME_REPLACE | OSFS_NT_RENAME_POSIX;
+    if (replace_read_only) rename_info.mode.flags |= OSFS_NT_RENAME_READ_ONLY;
     IO_STATUS_BLOCK io;
     NTSTATUS status = root->set_info(file, &io, &rename_info, sizeof(rename_info), OSFS_NT_RENAME_EX);
     if (status >= 0) return KEEL_IO_OK;
@@ -874,7 +884,9 @@ static keel_io_err_t osfs_discard_temp(keel_osfs_root_t* root, osfs_handle_t fil
 }
 
 static keel_io_err_t osfs_replace(keel_osfs_root_t* root, osfs_handle_t file, osfs_handle_t parent,
-                                  const char* temp_name, char* relative, const char* name) {
+                                  const char* temp_name, char* relative, const char* name,
+                                  bool replace_read_only) {
+    (void)replace_read_only;
     keel_io_err_t result = osfs_check_temp(root, file, parent, temp_name, relative, name);
     if (result != KEEL_IO_OK) return result;
     return renameat(parent, temp_name, parent, name) == 0 ? KEEL_IO_OK : osfs_error(errno);
@@ -975,8 +987,36 @@ static void osfs_walk_close(osfs_walk_t* walk) {
     free(walk->storage);
 }
 
-static keel_io_err_t osfs_walk(keel_osfs_t* fs, keel_path_view_t path, bool mkdir_all,
-                              osfs_walk_t* walk) {
+static keel_io_err_t osfs_flush_directory(osfs_handle_t directory) {
+#if defined(_WIN32)
+    HANDLE writable = ReOpenFile(directory, FILE_WRITE_DATA, OSFS_SHARE_DIRECTORY,
+                                 FILE_FLAG_BACKUP_SEMANTICS);
+    if (writable == INVALID_HANDLE_VALUE) return osfs_error(GetLastError());
+    keel_io_err_t result = osfs_flush(writable);
+    osfs_close(writable);
+    return result;
+#else
+    return osfs_flush(directory);
+#endif
+}
+
+static keel_io_err_t osfs_commit_cache_parent(osfs_handle_t directory) {
+    keel_io_err_t result = osfs_flush_directory(directory);
+#if defined(__APPLE__)
+    if (result == KEEL_IO_OK) {
+        // fsync orders the writes, F_FULLFSYNC also drains the device write cache.
+        int flushed;
+        do {
+            flushed = fcntl(directory, F_FULLFSYNC);
+        } while (flushed < 0 && errno == EINTR);
+        if (flushed < 0) result = osfs_error(errno);
+    }
+#endif
+    return result;
+}
+
+static keel_io_err_t osfs_walk_path(keel_osfs_t* fs, keel_path_view_t path, bool mkdir_all,
+                                   bool durable, osfs_walk_t* walk) {
     if (!fs || !fs->root) return KEEL_IO_CLOSED;
     walk->root = fs->root;
     walk->parent = fs->root->handle;
@@ -1002,6 +1042,14 @@ static keel_io_err_t osfs_walk(keel_osfs_t* fs, keel_path_view_t path, bool mkdi
         }
         if (slash) *slash = '/';
         if (result != KEEL_IO_OK) return result;
+        if (durable) {
+            // Persist each directory's binding, including newly created shards.
+            result = osfs_flush_directory(walk->parent);
+            if (result != KEEL_IO_OK) {
+                osfs_close(child);
+                return result;
+            }
+        }
 #if defined(_WIN32)
         walk->ancestors[walk->depth++] = child;
 #else
@@ -1012,6 +1060,11 @@ static keel_io_err_t osfs_walk(keel_osfs_t* fs, keel_path_view_t path, bool mkdi
         name = slash + 1;
     }
     return mkdir_all ? KEEL_IO_OK : KEEL_IO_INVALID_PATH;
+}
+
+static keel_io_err_t osfs_walk(keel_osfs_t* fs, keel_path_view_t path, bool mkdir_all,
+                               osfs_walk_t* walk) {
+    return osfs_walk_path(fs, path, mkdir_all, false, walk);
 }
 
 static keel_io_err_t osfs_open_read(keel_osfs_t* fs, keel_path_view_t path, osfs_handle_t* file) {
@@ -1223,7 +1276,7 @@ int64_t keel_fs_os_rename(int64_t fs, const char* from, const char* to) {
                               OSFS_NT_OPEN, OSFS_NT_OPEN_REPARSE, &file, &is_dir);
         if (result == KEEL_IO_OK) {
             result = osfs_replace(source_walk.root, file, target_walk.parent, NULL, NULL,
-                                  target_walk.leaf);
+                                  target_walk.leaf, false);
             osfs_close(file);
         }
 #else
@@ -1425,7 +1478,7 @@ static keel_io_err_t osfs_write_atomic(void* ctx, bool read_only, keel_path_view
         result = osfs_write_from(file, 0, data, len, &count);
         if (result == KEEL_IO_OK) result = osfs_flush(file);
         if (result == KEEL_IO_OK)
-            result = osfs_replace(walk.root, file, walk.parent, name, walk.storage, walk.leaf);
+            result = osfs_replace(walk.root, file, walk.parent, name, walk.storage, walk.leaf, false);
         if (result != KEEL_IO_OK) {
             keel_io_err_t discard = osfs_discard_temp(walk.root, file, walk.parent, name,
                                                        walk.storage, walk.leaf);
@@ -1435,6 +1488,336 @@ static keel_io_err_t osfs_write_atomic(void* ctx, bool read_only, keel_path_view
     }
     osfs_walk_close(&walk);
     return result;
+}
+
+int64_t keel_fs_cache_crc32(int64_t bytes_handle) {
+    if (!bytes_handle) return -1;
+    const uint8_t* data = (const uint8_t*)keel_bytes_data(bytes_handle);
+    int64_t len = keel_bytes_len(bytes_handle);
+    if (len < 0 || (len && !data) || (uint64_t)len > SIZE_MAX) return -1;
+    return (int64_t)keel_crc32(data, (size_t)len);
+}
+
+/* Commit staged contents before exposing them, then commit the target name
+ * before the caller can publish anything that references it. */
+int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* digest,
+                                 int64_t bytes_handle) {
+    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    if (!path || !digest || strlen(digest) != 64 ||
+        strspn(digest, "0123456789abcdef") != 64) return KEEL_IO_INVALID_PATH;
+    if (!bytes_handle) return KEEL_IO_OTHER;
+    const uint8_t* data = (const uint8_t*)keel_bytes_data(bytes_handle);
+    int64_t len = keel_bytes_len(bytes_handle);
+    if (len < 0 || (len && !data) || (uint64_t)len > SIZE_MAX) return KEEL_IO_OTHER;
+
+    keel_osfs_t* handle = (keel_osfs_t*)(intptr_t)fs;
+    osfs_walk_t stage = {0}, target = {0};
+    keel_io_err_t result = osfs_walk_path(handle, (keel_path_view_t){path, strlen(path)},
+                                         false, true, &target);
+    if (result == KEEL_IO_OK)
+        result = keel_osfs_mkdir_all(handle, (keel_path_view_t){"cas/v2/tmp", 10});
+    if (result == KEEL_IO_OK)
+        result = osfs_walk(handle, (keel_path_view_t){"cas/v2/tmp/stage", 16}, false, &stage);
+    if (result != KEEL_IO_OK) goto done;
+
+    unsigned long long pid, tid = 0;
+#if defined(_WIN32)
+    pid = GetCurrentProcessId();
+    tid = GetCurrentThreadId();
+#else
+    pid = (unsigned long long)getpid();
+#if defined(__APPLE__)
+    uint64_t thread_id = 0;
+    pthread_threadid_np(NULL, &thread_id);
+    tid = thread_id;
+#elif defined(__linux__)
+    tid = (unsigned long long)syscall(SYS_gettid);
+#endif
+#endif
+    char name[128];
+    osfs_handle_t file;
+    for (int attempt = 0; attempt < OSFS_TEMP_ATTEMPTS; ++attempt) {
+        uint64_t random;
+        if (!osfs_entropy(&random)) {
+            result = KEEL_IO_OTHER;
+            break;
+        }
+        snprintf(name, sizeof(name), "%s.%llu.%llu.%016llx.tmp", digest, pid, tid,
+                 (unsigned long long)random);
+        result = osfs_open_file(stage.root, stage.parent, name, NULL, true, true, &file);
+        if (result != KEEL_IO_WOULD_BLOCK) break;
+    }
+    if (result != KEEL_IO_OK) goto done;
+
+    size_t written = 0;
+    result = osfs_write_from(file, 0, data, (size_t)len, &written);
+#if defined(_WIN32)
+    if (result == KEEL_IO_OK) {
+        FILE_BASIC_INFO info = {0};
+        info.FileAttributes = FILE_ATTRIBUTE_READONLY;
+        if (!SetFileInformationByHandle(file, FileBasicInfo, &info, sizeof(info)))
+            result = osfs_error(GetLastError());
+    }
+    if (result == KEEL_IO_OK) result = osfs_flush(file);
+    if (result == KEEL_IO_OK)
+        result = osfs_replace(target.root, file, target.parent, NULL, NULL, target.leaf, true);
+    if (result != KEEL_IO_OK) {
+        FILE_BASIC_INFO info = {0};
+        info.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+        SetFileInformationByHandle(file, FileBasicInfo, &info, sizeof(info));
+        osfs_discard_temp(stage.root, file, stage.parent, name, stage.storage, stage.leaf);
+    }
+    osfs_close(file);
+#else
+    if (result == KEEL_IO_OK && fchmod(file, 0444) != 0) result = osfs_error(errno);
+    if (result == KEEL_IO_OK) result = osfs_flush(file);
+    if (result == KEEL_IO_OK)
+        result = osfs_check_temp(stage.root, file, stage.parent, name, stage.storage, stage.leaf);
+    if (result == KEEL_IO_OK)
+        result = osfs_check_parent(target.root, target.parent, target.storage, target.leaf);
+    if (result == KEEL_IO_OK && renameat(stage.parent, name, target.parent, target.leaf) != 0)
+        result = osfs_error(errno);
+    if (result != KEEL_IO_OK) unlinkat(stage.parent, name, 0);
+    if (close(file) != 0 && result == KEEL_IO_OK) result = osfs_error(errno);
+#endif
+    if (result == KEEL_IO_OK) result = osfs_commit_cache_parent(target.parent);
+
+done:
+    osfs_walk_close(&target);
+    osfs_walk_close(&stage);
+    return result;
+}
+
+int64_t keel_fs_os_cache_sync_parent(int64_t fs, const char* path) {
+    if (!path) return KEEL_IO_INVALID_PATH;
+    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    osfs_walk_t walk = {0};
+    keel_io_err_t result = osfs_walk_path((keel_osfs_t*)(intptr_t)fs,
+        (keel_path_view_t){path, strlen(path)}, false, true, &walk);
+    if (result == KEEL_IO_OK) result = osfs_commit_cache_parent(walk.parent);
+    osfs_walk_close(&walk);
+    return result;
+}
+
+static keel_io_err_t osfs_copy_file(osfs_handle_t source, osfs_handle_t target, uint64_t length) {
+    const size_t capacity = 65536;
+    uint8_t* buffer = malloc(capacity);
+    if (!buffer) return KEEL_IO_OTHER;
+    keel_io_err_t result = KEEL_IO_OK;
+    for (uint64_t offset = 0; offset < length;) {
+        size_t requested = length - offset < capacity ? (size_t)(length - offset) : capacity;
+        size_t count = 0;
+        result = osfs_read_into(source, offset, buffer, requested, &count);
+        if (result != KEEL_IO_OK || count != requested) {
+            if (result == KEEL_IO_OK) result = KEEL_IO_OTHER;
+            break;
+        }
+        count = 0;
+        result = osfs_write_from(target, offset, buffer, requested, &count);
+        if (result != KEEL_IO_OK) break;
+        offset += requested;
+    }
+    free(buffer);
+    return result;
+}
+
+int64_t keel_fs_os_materialize(int64_t from, const char* source, int64_t to, const char* path,
+                               int64_t limit, int64_t mode) {
+    if (!source || !path || limit < 0 || mode < 0 || mode > 0777 ||
+        !keel_cap_require(KEEL_CAP_FS_WRITE)) return -1;
+    osfs_handle_t input;
+    keel_io_err_t result = osfs_open_read((keel_osfs_t*)(intptr_t)from,
+        (keel_path_view_t){source, strlen(source)}, &input);
+    if (result != KEEL_IO_OK) return -1;
+    uint64_t size = 0;
+    bool cloned = false;
+    osfs_walk_t target = {0};
+    result = osfs_file_size(input, &size);
+    if (result != KEEL_IO_OK || size > (uint64_t)limit) {
+        result = KEEL_IO_LIMIT_EXCEEDED;
+        goto done;
+    }
+    result = osfs_walk((keel_osfs_t*)(intptr_t)to, (keel_path_view_t){path, strlen(path)}, false, &target);
+    if (result != KEEL_IO_OK) goto done;
+    result = osfs_target(target.root, target.parent, target.storage, target.leaf, false, false);
+    if (result != KEEL_IO_OK && result != KEEL_IO_NOT_FOUND) goto done;
+
+    osfs_handle_t temporary;
+    char name[OSFS_TEMP_FILE_CAPACITY];
+    for (int attempt = 0; attempt < OSFS_TEMP_ATTEMPTS; ++attempt) {
+        result = KEEL_IO_OTHER;
+        if (!osfs_temp_name(name, sizeof(name))) break;
+        if (!strcmp(name, target.leaf)) {
+            result = KEEL_IO_WOULD_BLOCK;
+            continue;
+        }
+#if !defined(_WIN32)
+        result = osfs_check_parent(target.root, target.parent, target.storage, target.leaf);
+        if (result != KEEL_IO_OK) break;
+#endif
+#if defined(__APPLE__)
+        /* fclonefileat is the descriptor-relative clonefile(2) variant. */
+        if (fclonefileat(input, target.parent, name, CLONE_NOFOLLOW) == 0) {
+            cloned = true;
+            result = osfs_open_file(target.root, target.parent, name, NULL, false, false, &temporary);
+            if (result != KEEL_IO_OK) unlinkat(target.parent, name, 0);
+            break;
+        }
+        int clone_error = errno;
+        if (clone_error == EEXIST) {
+            result = KEEL_IO_WOULD_BLOCK;
+            continue;
+        }
+        if (clone_error != EXDEV && clone_error != ENOTSUP && clone_error != EINVAL &&
+            clone_error != ENOSYS && clone_error != EOPNOTSUPP) {
+            result = osfs_error(clone_error);
+            break;
+        }
+#endif
+        result = osfs_open_file(target.root, target.parent, name, NULL, true, true, &temporary);
+        if (result != KEEL_IO_WOULD_BLOCK) break;
+    }
+    if (result != KEEL_IO_OK) goto done;
+
+    if (!cloned) result = osfs_copy_file(input, temporary, size);
+#if defined(_WIN32)
+    if (result == KEEL_IO_OK && !(mode & 0200)) {
+        FILE_BASIC_INFO info = {0};
+        info.FileAttributes = FILE_ATTRIBUTE_READONLY;
+        if (!SetFileInformationByHandle(temporary, FileBasicInfo, &info, sizeof(info)))
+            result = osfs_error(GetLastError());
+    }
+#else
+    if (result == KEEL_IO_OK && fchmod(temporary, (mode_t)mode) != 0) result = osfs_error(errno);
+#endif
+    if (result == KEEL_IO_OK)
+        result = osfs_replace(target.root, temporary, target.parent, name, target.storage, target.leaf, true);
+    if (result != KEEL_IO_OK)
+        osfs_discard_temp(target.root, temporary, target.parent, name, target.storage, target.leaf);
+    osfs_close(temporary);
+
+done:
+    osfs_walk_close(&target);
+    osfs_close(input);
+    return result == KEEL_IO_OK ? (int64_t)cloned : -1;
+}
+
+int64_t keel_fs_os_cache_lock(int64_t fs, const char* path, int64_t exclusive) {
+    if (!path || !keel_cap_require(KEEL_CAP_FS_WRITE)) return 0;
+    osfs_walk_t walk = {0};
+    keel_io_err_t result = osfs_walk((keel_osfs_t*)(intptr_t)fs,
+        (keel_path_view_t){path, strlen(path)}, false, &walk);
+    int64_t lock = 0;
+    if (result != KEEL_IO_OK) goto done;
+#if defined(_WIN32)
+    osfs_handle_t file;
+    bool directory;
+    result = osfs_nt_child(walk.root, walk.parent, walk.leaf, FILE_READ_DATA | FILE_WRITE_DATA,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, OSFS_NT_OPEN_IF, OSFS_NT_OPEN_REPARSE, &file, &directory);
+    if (result == KEEL_IO_OK) {
+        OVERLAPPED range = {0};
+        DWORD flags = LOCKFILE_FAIL_IMMEDIATELY | (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+        if (!directory && LockFileEx(file, flags, 0, MAXDWORD, MAXDWORD, &range))
+            lock = (int64_t)(intptr_t)file;
+        else osfs_close(file);
+    }
+#else
+    result = osfs_check_parent(walk.root, walk.parent, walk.storage, walk.leaf);
+    if (result != KEEL_IO_OK) goto done;
+    int file = openat(walk.parent, walk.leaf, O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK | O_CREAT | O_RDWR, 0600);
+    if (file >= 0) {
+        struct stat info;
+        int flags = (exclusive ? LOCK_EX : LOCK_SH) | LOCK_NB;
+        if (fstat(file, &info) == 0 && S_ISREG(info.st_mode) && flock(file, flags) == 0)
+            lock = (int64_t)file + 1;
+        else osfs_close(file);
+    }
+#endif
+
+done:
+    osfs_walk_close(&walk);
+    return lock;
+}
+
+#if defined(_WIN32)
+static bool osfs_cache_stale(osfs_handle_t file, int64_t debounce, FILETIME* now) {
+    FILETIME modified;
+    if (!GetFileTime(file, NULL, NULL, &modified)) return false;
+    GetSystemTimeAsFileTime(now);
+    uint64_t current = ((uint64_t)now->dwHighDateTime << 32) | now->dwLowDateTime;
+    uint64_t last = ((uint64_t)modified.dwHighDateTime << 32) | modified.dwLowDateTime;
+    return current > last && (current - last) / 10000000 > (uint64_t)debounce;
+}
+#else
+static bool osfs_cache_stale(const struct stat* info, int64_t debounce) {
+    time_t now = time(NULL);
+    return S_ISREG(info->st_mode) && now != (time_t)-1 &&
+           difftime(now, info->st_mtime) > (double)debounce;
+}
+#endif
+
+void keel_fs_os_cache_touch(int64_t fs, const char* path, int64_t debounce) {
+    if (!path || debounce < 0 || !keel_cap_require(KEEL_CAP_FS_WRITE)) return;
+    osfs_walk_t walk = {0};
+    keel_io_err_t result = osfs_walk((keel_osfs_t*)(intptr_t)fs,
+        (keel_path_view_t){path, strlen(path)}, false, &walk);
+    if (result != KEEL_IO_OK) goto done;
+#if defined(_WIN32)
+    osfs_handle_t file;
+    bool directory;
+    result = osfs_nt_child(walk.root, walk.parent, walk.leaf, FILE_READ_DATA | FILE_WRITE_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, OSFS_NT_OPEN,
+        OSFS_NT_OPEN_REPARSE, &file, &directory);
+    if (result == KEEL_IO_OK) {
+        FILETIME now;
+        if (!directory && osfs_cache_stale(file, debounce, &now)) {
+            // Lock a byte beyond the data so normal Windows reads can proceed.
+            OVERLAPPED range = {0};
+            range.OffsetHigh = 0x40000000;
+            if (LockFileEx(file, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                           0, 1, 0, &range) && osfs_cache_stale(file, debounce, &now)) {
+                SetFileTime(file, NULL, NULL, &now);
+            }
+        }
+        osfs_close(file);
+    }
+#else
+    struct stat info;
+    if (osfs_check_parent(walk.root, walk.parent, walk.storage, walk.leaf) == KEEL_IO_OK &&
+        fstatat(walk.parent, walk.leaf, &info, AT_SYMLINK_NOFOLLOW) == 0 &&
+        osfs_cache_stale(&info, debounce)) {
+        osfs_handle_t file;
+        result = osfs_open_file(walk.root, walk.parent, walk.leaf, walk.storage, false, false, &file);
+        if (result != KEEL_IO_OK) goto done;
+        // Check the opened inode under its lock and update that same inode.
+        if (flock(file, LOCK_EX | LOCK_NB) == 0 && fstat(file, &info) == 0 &&
+            osfs_cache_stale(&info, debounce)) {
+            struct timespec times[2] = {{0, UTIME_OMIT}, {0, UTIME_NOW}};
+            futimens(file, times);
+        }
+        osfs_close(file);
+    }
+#endif
+
+done:
+    osfs_walk_close(&walk);
+}
+
+int64_t keel_fs_os_cache_available(int64_t fs) {
+    keel_osfs_t* handle = (keel_osfs_t*)(intptr_t)fs;
+    if (!handle || !handle->root || !keel_cap_require(KEEL_CAP_FS_READ)) return -1;
+#if defined(_WIN32)
+    ULARGE_INTEGER length;
+    if (!GetDiskFreeSpaceExW(handle->root->canonical, &length, NULL, NULL)) return -1;
+    uint64_t available = length.QuadPart;
+#else
+    struct statvfs info;
+    if (fstatvfs(handle->root->handle, &info) != 0) return -1;
+    uint64_t block = info.f_frsize ? info.f_frsize : info.f_bsize;
+    if (block && info.f_bavail > (uint64_t)INT64_MAX / block) return INT64_MAX;
+    uint64_t available = (uint64_t)info.f_bavail * block;
+#endif
+    return available > INT64_MAX ? INT64_MAX : (int64_t)available;
 }
 
 static keel_io_err_t osfs_remove_file(void* ctx, bool read_only, keel_path_view_t path) {

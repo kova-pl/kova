@@ -147,7 +147,12 @@ def c_inventory(root):
 
 def kova_exports(root):
     exports = set()
-    for path in sorted((root / "runtime").rglob("c_abi_exports.keel")):
+    runtime = root / "runtime"
+    roots = list(runtime.rglob("c_abi_exports.keel"))
+    wait_core = runtime / "sync/wait_core_exports.keel"
+    if wait_core.is_file():
+        roots.append(wait_core)
+    for path in sorted(roots):
         source = mask_comments(read_text(path))
         exports.update(match["alias"] or match["name"] for match in KOVA_EXPORT.finditer(source))
         for match in KOVA_EXTERN.finditer(source):

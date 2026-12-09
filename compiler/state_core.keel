@@ -38,6 +38,31 @@ struct LegacySuspendSite {
     name: String,
 }
 
+struct BodyEffectEdge {
+    target: i64,
+    mask: i64,
+    pos: i64,
+    name: String,
+}
+
+struct BodyEffectNode {
+    flags: i64,
+    pos: i64,
+    name: String,
+    edges: Vec[BodyEffectEdge],
+    mask: i64,
+    pure_closure: bool = false,
+    trait_no_io: bool = false,
+    generic_definition: bool = false,
+}
+
+struct BodyEffectCheck {
+    edge: BodyEffectEdge,
+    required: i64,
+    template: bool,
+    callback: bool,
+}
+
 struct AnalysisSite {
     kind: i64,
     first: i64,
@@ -54,13 +79,16 @@ struct LazyImport {
     item: String,
 }
 
-struct ContextSlot {
-    id: i64,
-    fingerprint: String,
-    canonical: String,
-}
-
 struct CompilerState {
+    frontend: Option[HfcScope] = None,
+    check_diagnostics: Option[Vec[bool]] = None,
+    effect_nodes: Vec[BodyEffectNode],
+    effect_checks: Vec[BodyEffectCheck],
+    effect_scope: StateCell,
+    fn_effect_nodes: i64,
+    var_effect_nodes: i64,
+    callable_effect_index: i64,
+    bundled_effect_modules: i64,
     // A singleton also records a completed read of an empty stdin stream.
     stdin_source: i64,
     tok_kinds: i64,
@@ -238,13 +266,8 @@ struct CompilerState {
     pending_trait_bounds: i64,
     numeric_nodes: i64,
     equality_types: i64,
-    context_keys: i64,
-    imported_keys: i64,
     imported_impls: i64,
     metadata_type_names: i64,
-    context_key_types: i64,
-    context_slots: Vec[ContextSlot],
-    context_dispatch_types: i64,
     closure_structs: i64,
     closure_functions: i64,
     closure_function_positions: HashMap[i64, i64],
@@ -713,13 +736,8 @@ fn st_new(running_tests: bool) -> CompilerState {
         pending_trait_bounds: ivec_new(),
         numeric_nodes: ivec_new(),
         equality_types: ivec_new(),
-        context_keys: ivec_new(),
-        imported_keys: ivec_new(),
         imported_impls: ivec_new(),
         metadata_type_names: svec_new(),
-        context_key_types: ivec_new(),
-        context_slots: Vec[ContextSlot].new(),
-        context_dispatch_types: ivec_new(),
         closure_structs: svec_new(),
         closure_functions: svec_new(),
         closure_function_positions: HashMap[i64, i64].new(),
@@ -738,6 +756,13 @@ fn st_new(running_tests: bool) -> CompilerState {
         move_flow: new_state_cell(0),
         scope_depth: new_state_cell(0),
         parameter_count: new_state_cell(0),
+        effect_nodes: Vec[BodyEffectNode].new(),
+        effect_checks: Vec[BodyEffectCheck].new(),
+        effect_scope: new_state_cell(0),
+        fn_effect_nodes: ivec_new(),
+        var_effect_nodes: ivec_new(),
+        callable_effect_index: sym_index_new(),
+        bundled_effect_modules: ivec_new(),
         current_fn_flags: new_state_cell(0),
         current_fn_id: new_state_cell(-1),
         bmeta_contracts: new_state_cell(0),
@@ -955,6 +980,7 @@ const DECL_ANY_BIT_PATTERN: i64 = 32768
 const DECL_ERROR_BOUNDARY: i64 = 65536
 const DECL_BOUNDED_MEMORY: i64 = 131072
 const DECL_SYNC_LOCK_GUARD: i64 = 262144
+const DECL_IO: i64 = 524288
 
 // Legacy metadata stores only unconditional effects. Source declarations
 // retain the dependent contract and its original guarantees.
@@ -1028,6 +1054,11 @@ fn check_live_sync_lock_guards(st: CompilerState, pos: i64, callee_name: String)
 }
 
 fn check_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
+    note_body_effect(st, pos, name, 7 & ~callee)
+    validate_call_effects(st, pos, name, callee)
+}
+
+fn validate_call_effects(st: CompilerState, pos: i64, name: String, callee: i64) {
     if read_state_cell(st.guard_depth) > 0 && !has_decl_flag(callee, 1) {
         report_error_at(st, pos, "E0845", "match guard cannot call suspendable function `" + name + "`")
     }
@@ -1067,6 +1098,7 @@ fn is_bind_local_kir(st: CompilerState, expr: String) -> bool {
 }
 
 fn check_no_alloc(st: CompilerState, pos: i64, operation: String) {
+    note_body_effect(st, pos, operation, 2)
     let flags = read_state_cell(st.current_fn_flags)
     let no_alloc = has_decl_flag(flags, 64)
     let runtime_no_suspend = has_decl_flag(flags, 128) && pos >= 0 &&
@@ -1139,7 +1171,7 @@ fn save_error(st: CompilerState, code: String, file: String, line: i64, col: i64
 
 fn save_diagnostic(st: CompilerState, severity: String, code: String, file: String,
                    line: i64, col: i64, length: i64, msg: String) {
-    if let Some(diagnosed) = context.get(HFC_CHECK_DIAGNOSTIC) { diagnosed.set(0, true) }
+    if let Some(diagnosed) = st.check_diagnostics { diagnosed.set(0, true) }
     if read_state_cell(st.json_diagnostics) == 0 {
         unsafe { keel_eprintln(file + ":" + i64_text(line) + ":" + i64_text(col) + ": " + severity + "[" + code + "]: " + msg) }
     } else {

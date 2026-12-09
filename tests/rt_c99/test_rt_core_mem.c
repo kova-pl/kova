@@ -476,20 +476,21 @@ static void coroutine_scope_churn_task(void* arg) {
         keel_chunk_mgr_t* outer = keel_arena_create(400 * 1024); keel_chunk_mgr_t* inner = keel_arena_create(200 * 1024); keel_mem_push(outer); assert(keel_mem_has_scoped_arena() && keel_mem_scoped_arena() == outer);
         const char* outer_text = keel_str_concat("outer", " text"); assert(keel_chunk_validate((keel_managed_ref_t){(char*)outer_text, outer->generation})); keel_mem_push(inner);
         const char* inner_text = keel_str_concat("inner", " text"); assert(keel_mem_scoped_arena() == inner && keel_chunk_validate((keel_managed_ref_t){(char*)inner_text, inner->generation}));
-        keel_ctx_push(iteration % 7 + 1, inner_text); assert(keel_ctx_get(iteration % 7 + 1) == inner_text); keel_ctx_pop(iteration % 7 + 1);
-        assert(keel_ctx_get(iteration % 7 + 1) == NULL); keel_mem_pop(); assert(keel_mem_scoped_arena() == outer);
+        keel_evidence_binding_t binding;
+        keel_ctx_evidence_t entry = {(uint64_t)(iteration % 7) + 1, inner_text};
+        keel_evidence_ctx_push(&binding.frame, &binding.cleanup, &entry);
+        assert(keel_evidence_manager_get(entry.type_id) == inner_text);
+        keel_evidence_ctx_pop(&binding.frame, &binding.cleanup);
+        assert(keel_evidence_manager_get(entry.type_id) == NULL); keel_mem_pop(); assert(keel_mem_scoped_arena() == outer);
         keel_mem_pop(); assert(!keel_mem_has_scoped_arena()); keel_arena_destroy(inner); keel_arena_destroy(outer);
     }
-    // Exercise the dynamically spilled tiers beyond the inline capacities.
+    // Exercise nested memory scopes after repeated frame reuse.
     keel_chunk_mgr_t* arenas[12] = {0};
     for (size_t i = 0; i < ARRAY_COUNT(arenas); ++i) { keel_chunk_mgr_t* arena = keel_arena_create(KEEL_CHUNK_SIZE); keel_mem_push(arena); arenas[i] = arena; }
     assert(keel_mem_scoped_arena() == arenas[ARRAY_COUNT(arenas) - 1]);
     for (size_t i = ARRAY_COUNT(arenas); i > 0; --i) { assert(keel_mem_scoped_arena() == arenas[i - 1]); keel_mem_pop(); }
     assert(!keel_mem_has_scoped_arena());
     for (size_t i = 0; i < ARRAY_COUNT(arenas); ++i) keel_arena_destroy(arenas[i]);
-    for (uint64_t id = 1; id <= 20; ++id) keel_ctx_push(id, (const void*)id);
-    for (uint64_t id = 20; id > 0; --id) { assert(keel_ctx_get(id) == (const void*)id); keel_ctx_pop(id); }
-    assert(keel_ctx_get(1) == NULL);
 }
 
 static void test_coroutine_scoped_arena_churn(void) {
@@ -537,7 +538,7 @@ static void test_scoped_string_buffers(void) {
     assert(strcmp(expanded, "reused") == 0 && keel_chunk_mgr_stats(outer).used_bytes == before_free.used_bytes); uint64_t generation = outer->generation;
     keel_mem_pop(); keel_chunk_mgr_dispose(outer); assert(!keel_chunk_validate((keel_managed_ref_t){(char*)expanded, generation}) && checked_out_chunks() == baseline);
 }
-static const uint64_t context_key = 17;
+static const uint64_t context_slot = 8;
 static const uint64_t worker_timeout_ns = UINT64_C(10000000000);
 static bool same_thread(keel_os_thread_id_t a, keel_os_thread_id_t b) {
 #if defined(_WIN32)
@@ -550,18 +551,23 @@ typedef struct { TestSignal entered, leave; keel_os_thread_id_t id; } BlockedWor
 static void blocked_worker_init(BlockedWorker* worker) { signal_init(&worker->entered); signal_init(&worker->leave); }
 static void blocked_worker_destroy(BlockedWorker* worker) { signal_destroy(&worker->leave); signal_destroy(&worker->entered); }
 static void block_worker(void* arg) {
-    BlockedWorker* worker = arg; assert(!keel_ctx_get(context_key)); worker->id = keel_os_thread_id();
+    BlockedWorker* worker = arg; assert(!keel_evidence_manager_get(context_slot)); worker->id = keel_os_thread_id();
     signal_release(&worker->entered); assert(signal_acquire(&worker->leave, worker_timeout_ns));
 }
 typedef struct { keel_ws_sched_t* scheduler; BlockedWorker original_worker; TestSignal migrated; keel_os_thread_id_t from, to; } ContextMigration;
 static void migrate_context(void* arg) {
     ContextMigration* test = arg; keel_context_frame_t* original_frame = keel_current_frame(); keel_chunk_mgr_t* outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
-    keel_chunk_mgr_t* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); assert(outer && inner && !original_frame->mem_mgr && !keel_ctx_get(context_key)); int first = 1, second = 2;
-    keel_mem_push(outer); keel_ctx_push(context_key, &first); keel_mem_push(inner); keel_ctx_push(context_key, &second);
+    keel_chunk_mgr_t* inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); assert(outer && inner && !original_frame->mem_mgr && !keel_evidence_manager_get(context_slot)); int first = 1, second = 2;
+    keel_evidence_binding_t first_scope, second_scope;
+    keel_ctx_evidence_t first_entry = {context_slot, &first}, second_entry = {context_slot, &second};
+    keel_mem_push(outer);
+    keel_evidence_ctx_push(&first_scope.frame, &first_scope.cleanup, &first_entry);
+    keel_mem_push(inner);
+    keel_evidence_ctx_push(&second_scope.frame, &second_scope.cleanup, &second_entry);
     test->from = keel_os_thread_id(); assert(keel_ws_sched_spawn(test->scheduler, block_worker, &test->original_worker) == KEEL_SPAWN_OK); keel_coro_yield();
-    test->to = keel_os_thread_id(); assert(!same_thread(test->from, test->to) && keel_mem_current() == inner && keel_current_frame()->mem_mgr == inner && keel_ctx_get(context_key) == &second); keel_ctx_pop(context_key);
-    keel_mem_pop(); assert(keel_mem_current() == outer && keel_ctx_get(context_key) == &first); keel_mem_pop(); keel_ctx_pop(context_key);
-    assert(keel_current_frame() == original_frame && !keel_mem_has_scoped_arena() && !keel_ctx_get(context_key)); keel_chunk_mgr_dispose(inner); keel_chunk_mgr_dispose(outer); signal_release(&test->migrated);
+    test->to = keel_os_thread_id(); assert(!same_thread(test->from, test->to) && keel_mem_current() == inner && keel_current_frame()->mem_mgr == inner && keel_evidence_manager_get(context_slot) == &second); keel_evidence_ctx_pop(&second_scope.frame, &second_scope.cleanup);
+    keel_mem_pop(); assert(keel_mem_current() == outer && keel_evidence_manager_get(context_slot) == &first); keel_mem_pop(); keel_evidence_ctx_pop(&first_scope.frame, &first_scope.cleanup);
+    assert(keel_current_frame() == original_frame && !keel_mem_has_scoped_arena() && !keel_evidence_manager_get(context_slot)); keel_chunk_mgr_dispose(inner); keel_chunk_mgr_dispose(outer); signal_release(&test->migrated);
 }
 typedef struct { keel_chunk_mgr_t* arena; int* allocation; } InheritedArena;
 static void allocate_in_inherited_arena(void* arg) {
@@ -580,14 +586,19 @@ static void check_virtual_root_arena(void* arg) {
 }
 
 static void test_migrating_context(void) {
-    uint64_t baseline = checked_out_chunks(); int value = 1; keel_ctx_push(context_key, &value); keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
-    keel_mem_push(arena); keel_ws_sched_t* scheduler = keel_ws_sched_create(2, 4); assert(scheduler && arena && keel_mem_current() == arena && keel_ctx_get(context_key) == &value);
+    uint64_t baseline = checked_out_chunks();
+    int value = 1;
+    keel_evidence_binding_t scope;
+    keel_ctx_evidence_t entry = {context_slot, &value};
+    keel_evidence_ctx_push(&scope.frame, &scope.cleanup, &entry);
+    keel_chunk_mgr_t* arena = keel_chunk_mgr_create(KEEL_CHUNK_SIZE);
+    keel_mem_push(arena); keel_ws_sched_t* scheduler = keel_ws_sched_create(2, 4); assert(scheduler && arena && keel_mem_current() == arena && keel_evidence_manager_get(context_slot) == &value);
     BlockedWorker other_worker; blocked_worker_init(&other_worker); assert(keel_ws_sched_spawn(scheduler, block_worker, &other_worker) == KEEL_SPAWN_OK && signal_acquire(&other_worker.entered, worker_timeout_ns));
     ContextMigration migration = {0}; blocked_worker_init(&migration.original_worker); signal_init(&migration.migrated); migration.scheduler = scheduler;
     assert(keel_ws_sched_spawn(scheduler, migrate_context, &migration) == KEEL_SPAWN_OK && signal_acquire(&migration.original_worker.entered, worker_timeout_ns)); signal_release(&other_worker.leave);
     assert(signal_acquire(&migration.migrated, worker_timeout_ns) && same_thread(migration.from, migration.original_worker.id) && same_thread(migration.to, other_worker.id));
-    signal_release(&migration.original_worker.leave); keel_ws_sched_destroy(scheduler); assert(keel_mem_current() == arena && keel_ctx_get(context_key) == &value); keel_mem_pop();
-    keel_ctx_pop(context_key); keel_chunk_mgr_dispose(arena); keel_os_thread_t raw_thread = start_thread(check_os_root_arena, NULL); keel_os_thread_join(raw_thread);
+    signal_release(&migration.original_worker.leave); keel_ws_sched_destroy(scheduler); assert(keel_mem_current() == arena && keel_evidence_manager_get(context_slot) == &value); keel_mem_pop();
+    keel_evidence_ctx_pop(&scope.frame, &scope.cleanup); keel_chunk_mgr_dispose(arena); keel_os_thread_t raw_thread = start_thread(check_os_root_arena, NULL); keel_os_thread_join(raw_thread);
     assert(checked_out_chunks() == baseline); scheduler = keel_ws_sched_create(2, 4); assert(scheduler && keel_ws_sched_spawn(scheduler, check_virtual_root_arena, NULL) == KEEL_SPAWN_OK);
     keel_ws_sched_destroy(scheduler); assert(checked_out_chunks() == baseline + 1); keel_rt_domain_shutdown(); assert(checked_out_chunks() == baseline);
     signal_destroy(&migration.migrated); blocked_worker_destroy(&migration.original_worker); blocked_worker_destroy(&other_worker);
@@ -808,16 +819,26 @@ static int64_t isolate_handler(void* ctx, const char* kind, const char* msg, int
 static int64_t trap_boom(void* arg) { if (arg) ((TrapProbe*)arg)->ran_after_trap = false; keel_trap("boom"); if (arg) ((TrapProbe*)arg)->ran_after_trap = true; return 99; }
 static int64_t return_forty_two(void* arg) { (void)arg; return 42; }
 typedef struct { keel_chunk_mgr_t *outer, *inner; const int *outer_context, *inner_context; TrapProbe probe; } TrapScene;
-static int64_t push_scopes_then_trap(void* arg) { TrapScene* scene = arg; keel_mem_push(scene->inner); keel_ctx_push(context_key, scene->inner_context); return trap_boom(&scene->probe); }
+static int64_t push_scopes_then_trap(void* arg) {
+    TrapScene* scene = arg;
+    keel_evidence_binding_t scope;
+    keel_ctx_evidence_t entry = {context_slot, scene->inner_context};
+    keel_mem_push(scene->inner);
+    keel_evidence_ctx_push(&scope.frame, &scope.cleanup, &entry);
+    return trap_boom(&scene->probe);
+}
 
 static void test_trap_isolation(void) {
     int outer_value = 1, inner_value = 2; TrapScene scene = {.outer_context = &outer_value, .inner_context = &inner_value, .probe = empty_trap_probe};
     scene.outer = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); scene.inner = keel_chunk_mgr_create(KEEL_CHUNK_SIZE); assert(scene.outer && scene.inner); keel_mem_push(scene.outer);
-    keel_ctx_push(context_key, scene.outer_context); int64_t trapped = -1; const int64_t result = keel_rt_trap_try_call(push_scopes_then_trap, &scene, isolate_handler, &scene.probe, &trapped);
+    keel_evidence_binding_t scope;
+    keel_ctx_evidence_t entry = {context_slot, scene.outer_context};
+    keel_evidence_ctx_push(&scope.frame, &scope.cleanup, &entry);
+    int64_t trapped = -1; const int64_t result = keel_rt_trap_try_call(push_scopes_then_trap, &scene, isolate_handler, &scene.probe, &trapped);
     assert(result == 0 && trapped == 1); assert(!scene.probe.ran_after_trap && scene.probe.handler_calls == 1);
     assert(scene.probe.kind && strcmp(scene.probe.kind, "RuntimeTrap") == 0 && scene.probe.message && strcmp(scene.probe.message, "boom") == 0 && scene.probe.holding_lock == 0);
-    assert(strcmp(keel_rt_last_trap_message(), "boom") == 0); assert(keel_current_frame()->mem_mgr == scene.outer && keel_mem_current() == scene.outer && keel_ctx_get(context_key) == scene.outer_context);
-    keel_ctx_pop(context_key); keel_mem_pop(); assert(!keel_mem_has_scoped_arena() && !keel_ctx_get(context_key));
+    assert(strcmp(keel_rt_last_trap_message(), "boom") == 0); assert(keel_current_frame()->mem_mgr == scene.outer && keel_mem_current() == scene.outer && keel_evidence_manager_get(context_slot) == scene.outer_context);
+    keel_evidence_ctx_pop(&scope.frame, &scope.cleanup); keel_mem_pop(); assert(!keel_mem_has_scoped_arena() && !keel_evidence_manager_get(context_slot));
     trapped = -1; assert(keel_rt_trap_try_call(return_forty_two, NULL, isolate_handler, &scene.probe, &trapped) == 42 && trapped == 0); trapped = -1;
     assert(keel_rt_trap_try_call(trap_boom, NULL, NULL, NULL, &trapped) == 0 && trapped == 1 && strcmp(keel_rt_last_trap_message(), "boom") == 0);
     assert(keel_rt_trap_try_call(trap_boom, NULL, NULL, NULL, NULL) == 0); keel_chunk_mgr_dispose(scene.inner); keel_chunk_mgr_dispose(scene.outer);

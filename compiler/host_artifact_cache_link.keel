@@ -16,9 +16,8 @@ import host_frontend_cache
 import host_cache_accel
 import host_macho_hotpatch
 import std.fmt.{Buf}
-import llvm_ir_lower.{LilLinkAction, LIL_CACHE_OVERRIDE}
+import llvm_ir_lower.{LilLinkAction}
 import opt.input_discovery_index.{input_stamp_equal}
-import opt.thinlto_icf_cas.{materialize_thinlto_blob}
 import dev_cache.cas_singleflight.{cas_singleflight_resolve}
 import dev_cache.bundle_range_index.{BundleMemberSlice, r24_validate_member_slice, r24_within_amplification_cap_4x}
 import dev_cache.remote_cost_selector_kernel.{r23_read_range_or_recompute}
@@ -186,7 +185,7 @@ fn hac_link_report(path: String, os: String, deps: HacLinkDependencies) -> Resul
     }
     return Ok(void)
 }
-fn hac_link_seed(action: LilLinkAction, os: String, compiler: String, objects: Vec[String],
+fn hac_link_seed(recording: Option[HnoCapture], action: LilLinkAction, os: String, compiler: String, objects: Vec[String],
                  flags: Vec[String], content_key: bool) -> Result[String, String] {
     flags.push(path_basename(action.output))
     flags.push(os)
@@ -235,7 +234,7 @@ fn hac_link_seed(action: LilLinkAction, os: String, compiler: String, objects: V
                 let digest = hac_file_digest(hfc_canonical(value), false)
                 if digest == "" { return Err("cannot fingerprint dynamic loader") }
                 flags.push(digest)
-                hno_discover_path(value)
+                hno_discover_path(recording, value)
             }
         } else if os == "linux" && starts_with(arg, "-L") {
             let directory = str_slice(arg, 2, arg.len)
@@ -243,7 +242,7 @@ fn hac_link_seed(action: LilLinkAction, os: String, compiler: String, objects: V
             if stamp <= 0 { return Err("cannot fingerprint library search directory") }
             flags.push(arg)
             flags.push(f"{stamp}")
-            hno_discover_search(directory)
+            hno_discover_search(recording, directory)
         } else if arg == "-lSystem" || arg == "-dead_strip" || arg == "-no_deduplicate" || arg == "-pie" || arg == "--eh-frame-hdr" ||
                     arg == "-static" || arg == "-Bstatic" || arg == "--no-dynamic-linker" ||
                     arg == "--gc-sections" || arg == "--build-id" || arg == "-lgcc" || arg == "-ldl" ||
@@ -265,7 +264,7 @@ fn hac_link_seed(action: LilLinkAction, os: String, compiler: String, objects: V
         for dir in [sdk + "/usr/local/lib", sdk + "/usr/lib", "/usr/local/lib", "/usr/lib"] {
             for ext in [".tbd", ".dylib", ".a", ".so"] {
                 let path = dir + "/libSystem" + ext
-                hno_discover_path(path)
+                hno_discover_path(recording, path)
                 let resolved = hfc_canonical(path)
                 if resolved == "" { flags.push("") }
                 else if content_key { flags.push(hac_file_digest(resolved, false)) }
@@ -349,19 +348,54 @@ fn hac_read_mirror_link(digest: String, record: String) -> Option[Bytes] {
     return Some(bytes)
 }
 fn hac_restore_link(cache: BuildCas, digest: String, output: String, record: String) -> Result[void, String] {
-    let local = try build_cas_get(cache, digest)
-    let bytes = local ?? { hac_read_mirror_link(digest, record) ?? { return Err("missing linked executable") } }
+    if !build_digest_valid(digest) { return Err("invalid linked executable digest") }
+    let size = build_cli_uint(build_json_raw(record, "binary_size")) ?? { return Err("missing linked executable size") }
+    if size == 0 || size > builtin.lossy_to[u64](HAC_ARTIFACT_LIMIT) { return Err("invalid linked executable size") }
+    let expected = builtin.lossy_to[i64](size)
+    let existing = hac_file_digest(output, false) == digest && unsafe { keel_rt_host_executable_access(output) } == 0
+    if existing {
+        if let Some(bytes) = (try build_cas_get(cache, digest)) {
+            defer bytes.destroy()
+            if bytes.len() == expected { return Ok(void) }
+        }
+    } else if hac_deliver_cached_link(cache, digest, output, expected, "", false).is_ok() {
+        return Ok(void)
+    }
+    let bytes = hac_read_mirror_link(digest, record) ?? { return Err("missing linked executable") }
     defer bytes.destroy()
     let manifest = CachedLinkOutputManifest { has_unsigned_binary: !bytes.is_empty(),
         has_debug_sidecar: false, contains_traversal_or_symlink_escape: false }
     if !r27_can_satisfy_delivery(manifest, DELIVERY_BINARY_ONLY) { return Err("incomplete cached link output") }
-    if hac_file_digest(output, false) == digest && unsafe { keel_rt_host_executable_access(output) } == 0 {
-        return Ok(void)
-    }
-
-    return hac_deliver_link(output, bytes, false)
+    if existing { return Ok(void) }
+    return hac_deliver_link(output, bytes)
 }
-fn hac_deliver_link(output: String, bytes: Bytes, missing: bool) -> Result[void, String] {
+fn hac_deliver_cached_link(cache: BuildCas, digest: String, output: String, size: i64,
+    sha256: String, missing: bool) -> Result[void, String] {
+    if !build_digest_valid(digest) || size <= 0 || size > HAC_ARTIFACT_LIMIT { return Err("invalid cached executable") }
+    let parent = path_dirname(output)
+    let fs = try BuildCacheFs.open(parent)
+    defer fs.destroy()
+    let stage = try fs.temp_dir()
+    let file = path_join(stage, "program")
+    defer {
+        fs.remove(file) catch {}
+        let _removed = unsafe { keel_remove_dir(path_join(parent, stage)) }
+    }
+    if unsafe { keel_fs_os_materialize(cache.fs.handle, build_cas_path(digest), fs.handle, file, size, 493) } < 0 {
+        return Err("cannot materialize cached executable")
+    }
+    let bytes = try fs.read_bytes(file, size)
+    defer bytes.destroy()
+    if bytes.len() != size || !build_cache_blob_valid(cache.fs, digest, bytes) ||
+        (sha256 != "" && sha256_hex_bytes_buf(bytes) != sha256) { return Err("corrupt cached executable") }
+    cache.fs.touch_cache_hit(build_cas_path(digest))
+    if missing { return hac_restore_missing(fs, file, output) }
+    if unsafe { keel_fs_os_rename(fs.handle, file, path_basename(output)) } != 0 {
+        return Err("cannot deliver cached executable")
+    }
+    return Ok(void)
+}
+fn hac_deliver_link(output: String, bytes: Bytes) -> Result[void, String] {
     let parent = path_dirname(output)
     let fs = try BuildCacheFs.open(parent)
     defer fs.destroy()
@@ -373,7 +407,6 @@ fn hac_deliver_link(output: String, bytes: Bytes, missing: bool) -> Result[void,
     }
     try fs.write_bytes_atomic(file, bytes)
     try hpb_copy_mode(unsafe { keel_rt_host_executable() }, path_join(parent, file))
-    if missing { return hac_restore_missing(fs, file, output) }
     if unsafe { keel_fs_os_rename(fs.handle, file, path_basename(output)) } != 0 {
         return Err("cannot deliver cached executable")
     }
@@ -401,8 +434,8 @@ fn hac_restore_missing(fs: BuildCacheFs, file: String, output: String) -> Result
     }
     return Ok(void)
 }
-fn hno_record_link(action: LilLinkAction, deps: HacLinkDependencies, blob: String) -> Result[void, String] {
-    let Some(capture) = context.get(HNO_CAPTURE) else { return Ok(void) }
+fn hno_record_link(recording: Option[HnoCapture], action: LilLinkAction, deps: HacLinkDependencies, blob: String) -> Result[void, String] {
+    let Some(capture) = recording else { return Ok(void) }
     let project = capture.project.get(0) ?? { return Ok(void) }
     if project == 0 || !capture.link.is_empty() || capture.dirs.is_empty() {
         return Err("build did not produce one closed action")
@@ -448,7 +481,7 @@ fn hno_record_link(action: LilLinkAction, deps: HacLinkDependencies, blob: Strin
     })
     return Ok(void)
 }
-fn hac_try_link_hit(cache: BuildCas, record: String, action: LilLinkAction, compiler: String,
+fn hac_try_link_hit(recording: Option[HnoCapture], cache: BuildCas, record: String, action: LilLinkAction, compiler: String,
                     objects: Vec[String], flags: Vec[String]) -> Result[void, String] {
     let files = try hfc_json_strings(build_json_raw(record, "files"))
     defer files.destroy()
@@ -459,10 +492,10 @@ fn hac_try_link_hit(cache: BuildCas, record: String, action: LilLinkAction, comp
     if key != build_json_text(record, "key") { return Err("link input cache miss") }
     let blob = build_json_text(record, "binary")
     try hac_restore_link(cache, blob, action.output, record)
-    hno_record_link(action, deps, blob) catch error { hfc_debug("no-op cache skipped: " + error) }
+    hno_record_link(recording, action, deps, blob) catch error { hfc_debug("no-op cache skipped: " + error) }
     return Ok(void)
 }
-fn hac_store_link(cache: BuildCas, slot: String, key: String, action: LilLinkAction, elapsed_ms: i64,
+fn hac_store_link(recording: Option[HnoCapture], cache: BuildCas, slot: String, key: String, action: LilLinkAction, elapsed_ms: i64,
                   deps: HacLinkDependencies) -> Result[void, String] {
     let bytes = try hfc_read_bytes(action.output, HAC_ARTIFACT_LIMIT)
     defer bytes.destroy()
@@ -478,9 +511,8 @@ fn hac_store_link(cache: BuildCas, slot: String, key: String, action: LilLinkAct
     hfc_json_write_strings(writer, "files", deps.files)
     hfc_json_write_strings(writer, "missing", deps.missing)
     writer.end_object()
-    try cache.fs.mkdir_all(path_dirname(slot))
-    try cache.fs.write_atomic(slot, writer.finish())
-    hno_record_link(action, deps, digest) catch error { hfc_debug("no-op cache skipped: " + error) }
+    try build_publish_cache_text(cache, slot, writer.finish())
+    hno_record_link(recording, action, deps, digest) catch error { hfc_debug("no-op cache skipped: " + error) }
     return Ok(void)
 }
 @cfg(target_os: "macos", target_arch: "aarch64")
@@ -515,13 +547,12 @@ fn hac_hotpatch_store(cache: BuildCas, slot: String, plan: String, output: Strin
     hfc_json_write_strings(writer, "files", deps.files)
     hfc_json_write_strings(writer, "missing", deps.missing)
     writer.end_object()
-    try cache.fs.mkdir_all(path_dirname(slot))
-    return cache.fs.write_atomic(slot, writer.finish())
+    return build_publish_cache_text(cache, slot, writer.finish())
 }
 @cfg(target_os: "macos", target_arch: "aarch64")
 fn hac_hotpatch_try(cache: BuildCas, slot: String, plan: String, output: String,
     current: Bytes) -> Result[MhpResult, i64] {
-    let previous = cache.fs.read_to_string(slot, HAC_INDEX_LIMIT) catch { return Err(MHP_GEOMETRY) }
+    let previous = build_read_cache_text(cache, slot)
     if build_json_text(previous, "plan") != plan { return Err(MHP_GEOMETRY) }
     let files = hfc_json_strings(build_json_raw(previous, "files")) catch { return Err(MHP_GEOMETRY) }
     defer files.destroy()
@@ -532,13 +563,15 @@ fn hac_hotpatch_try(cache: BuildCas, slot: String, plan: String, output: String,
     if key != build_json_text(previous, "dependencies") { return Err(MHP_GEOMETRY) }
     let saved = build_cas_get(cache, build_json_text(previous, "object")) catch { return Err(MHP_GEOMETRY) }
     let Some(old) = saved else { return Err(MHP_GEOMETRY) }
+    cache.fs.touch_cache_hit(slot)
     defer old.destroy()
     let result = try mhp_update(output, build_json_text(previous, "output"), old, current)
     if result.pages != 0 { hac_hotpatch_store(cache, slot, plan, output, current, deps, key) catch {} }
     return Ok(result)
 }
 @cfg(target_os: "macos", target_arch: "aarch64")
-fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String]) -> Result[void, String] {
+fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String],
+    queue: Option[HostCacheGcQueue]) -> Result[void, String] {
     let started = unsafe { keel_monotonic_now_ns() }
     let absolute = hps_absolute(action.output)
     let parent = hfc_canonical(path_dirname(absolute))
@@ -549,10 +582,10 @@ fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[voi
     let flags = Vec[String].new()
     defer objects.destroy()
     defer flags.destroy()
-    let plan = hac_link_seed(action, "macos", mhp_stamp(compiler), objects, flags, false) catch {
+    let plan = hac_link_seed(None, action, "macos", mhp_stamp(compiler), objects, flags, false) catch {
         return link(action.args)
     }
-    let cache = build_cas_open(hac_global_cache_root(action.global_cache_dir)) catch { return link(action.args) }
+    let cache = build_cas_open_with_gc(hac_global_cache_root(action.global_cache_dir), queue) catch { return link(action.args) }
     defer build_cas_close(cache)
     let slot = build_cache_path("macho-hotpatch-v1", mhp_output_key(output))
     let object = action.objects.index_get(0)
@@ -609,20 +642,24 @@ fn hac_hotpatch_relink(cache: BuildCas, slot: String, plan: String, output: Stri
     return Ok(void)
 }
 @cfg(target_os: "macos", target_arch: "x86_64")
-fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String]) -> Result[void, String] {
+fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String],
+    _queue: Option[HostCacheGcQueue]) -> Result[void, String] {
     return link(action.args)
 }
 @cfg(target_os: "linux")
-fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String]) -> Result[void, String] {
+fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String],
+    _queue: Option[HostCacheGcQueue]) -> Result[void, String] {
     return link(action.args)
 }
 @cfg(target_os: "windows")
-fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String]) -> Result[void, String] {
+fn hac_macho_hotpatch(action: LilLinkAction, link: fn(Vec[String]) -> Result[void, String],
+    _queue: Option[HostCacheGcQueue]) -> Result[void, String] {
     return link(action.args)
 }
-pub fn hac_cached_link(request: LilLinkAction, link: fn(Vec[String]) -> Result[void, String]) -> Result[void, String] {
-    if request.macho_hotpatch { return hac_macho_hotpatch(request, link) }
-    if context.get(HFC_SCOPE).is_none() { return link(request.args) }
+pub fn hac_cached_link(frontend: Option[HfcScope], request: LilLinkAction, link: fn(Vec[String]) -> Result[void, String]) -> Result[void, String] {
+    if request.macho_hotpatch { return hac_macho_hotpatch(request, link, hfc_gc_queue(frontend)) }
+    let Some(scope) = frontend else { return link(request.args) }
+    let recording = scope.capture
     let os = host_os()
     let cgu_mode = unsafe { keel_env_get("KEEL_CGU_CACHE") }
     if !hca_enabled(unsafe { keel_env_get("KEEL_CACHE_ACCEL") }) ||
@@ -647,19 +684,20 @@ pub fn hac_cached_link(request: LilLinkAction, link: fn(Vec[String]) -> Result[v
         action.args = windows_args
         action.output = replace_all(request.output, "\\", "/")
     }
-    let compiler = hfc_cached_compiler_digest() catch { return link(action.args) }
+    let compiler = hfc_cached_compiler_digest(frontend) catch { return link(action.args) }
     let objects = Vec[String].new()
     let flags = Vec[String].new()
     defer objects.destroy()
     defer flags.destroy()
-    let seed = hac_link_seed(action, os, compiler, objects, flags, true) catch { return link(request.args) }
-    let override = if action.global_cache_dir != "" { action.global_cache_dir } else { context.get(LIL_CACHE_OVERRIDE) ?? "" }
-    let cache = build_cas_open(hac_global_cache_root(override)) catch { return link(action.args) }
+    let seed = hac_link_seed(recording, action, os, compiler, objects, flags, true) catch { return link(request.args) }
+    let override = action.global_cache_dir
+    let cache = build_cas_open_with_gc(hac_global_cache_root(override), scope.gc_queue) catch { return link(action.args) }
     defer build_cas_close(cache)
     let slot = build_cache_path("link-actions-v2", seed)
-    let old = cache.fs.read_to_string(slot, HAC_INDEX_LIMIT) catch { "" }
+    let old = build_read_cache_text(cache, slot)
     if old != "" {
-        if let Ok(_) = hac_try_link_hit(cache, old, action, compiler, objects, flags) {
+        if let Ok(_) = hac_try_link_hit(recording, cache, old, action, compiler, objects, flags) {
+            cache.fs.touch_cache_hit(slot)
             if unsafe { keel_env_get("KEEL_DEBUG_FRONTEND") } == "1" {
                 unsafe { keel_eprintln("[link-cache] closed link action hit") }
             }
@@ -718,9 +756,9 @@ pub fn hac_cached_link(request: LilLinkAction, link: fn(Vec[String]) -> Result[v
     let deps = HacLinkDependencies { files: files, missing: missing }
     objects.clear()
     flags.clear()
-    let current = hac_link_seed(action, os, compiler, objects, flags, true) catch { return Ok(void) }
+    let current = hac_link_seed(recording, action, os, compiler, objects, flags, true) catch { return Ok(void) }
     if current != seed { return Ok(void) }
     let key = hac_closed_link_key(action, compiler, objects, flags, deps, started) catch { return Ok(void) }
-    hac_store_link(cache, slot, key, action, link_wall_ms, deps) catch {}
+    hac_store_link(recording, cache, slot, key, action, link_wall_ms, deps) catch {}
     return Ok(void)
 }

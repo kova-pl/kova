@@ -289,7 +289,7 @@ verify_issue6() {
     verify check "$fixtures/core_i6_neg_pure.keel" 1 E0209
     verify check "$fixtures/core_i6_neg_function_effect.keel" 1 E0729
     verify check "$fixtures/core_i6_neg_domain_rebind.keel" 1 E0730
-    verify check "$fixtures/core_i6_neg_key_payload.keel" 1 E0731
+    verify check "$fixtures/core_i6_neg_key_payload.keel" 1 E0733
     verify check "$fixtures/core_i6_neg_key_duplicate.keel" 1 E0732
     verify check "$fixtures/core_i6_neg_key_lookup.keel" 1 E0733
     verify check "$fixtures/core_i6_neg_key_binding.keel" 1 E0733

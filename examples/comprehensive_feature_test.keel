@@ -1,7 +1,7 @@
 //! Keel v0.1 Comprehensive Integration Test:
 //! 1. Core syntax (fn, struct, enum, generics, match+guard, Option/Result/try/catch, defer, loops)
 //! 2. std.fs runtime (PathView traversal guard, MemFs write/read, read_only monotonic narrowing)
-//! 3. Context system (nested Key[T] shadow & restore, with(mem: arena) + new)
+//! 3. Task-local metadata and scoped arena allocation
 //! 4. Virtual dispatch (dyn Trait multi-slot vtable with stack & heap receivers)
 
 package examples.comprehensive_feature_test
@@ -10,14 +10,8 @@ import std.bytes.{ByteBuffer}
 import std.fs.capability.{FsError, OpenOptions}
 import std.fs.mem.{MemFs}
 import std.mem
+import std.task.{Local}
 import std.path.components.{PathView}
-
-// --- 2. Context value & Arena heap struct ---
-struct RequestCtx {
-    req_id: i64,
-}
-
-const REQUEST: Key[RequestCtx] = Key[RequestCtx] {}
 
 struct OrderItem {
     qty: i64,
@@ -86,13 +80,6 @@ fn measure(s: dyn Shape, k: i64) -> i64 {
     return s.area() + s.scaled_area(k)
 }
 
-fn read_req_id() -> i64 {
-    return match context.get(REQUEST) {
-        Some(c) => c.req_id,
-        None => -1,
-    }
-}
-
 fn check_memfs() -> Result[void, FsError] {
     let fs = try MemFs.create(1)
     defer fs.destroy()
@@ -150,16 +137,17 @@ fn main() -> i64 {
     // [B] std.fs: rooted paths, MemFs write/read, and read-only access
     check_memfs() catch { return 1 }
 
-    // [C] Context: nested Key[T] shadow & restore + with(mem: arena) + new
-    assert_eq(read_req_id(), -1)
-    with (REQUEST: RequestCtx { req_id: 101 }) {
-        assert_eq(read_req_id(), 101)
-        with (REQUEST: RequestCtx { req_id: 202 }) {
-            assert_eq(read_req_id(), 202)
-        }
-        assert_eq(read_req_id(), 101)
-    }
-    assert_eq(read_req_id(), -1)
+    // [C] Nested request metadata and scoped arena allocation.
+    let request = Local[i64].create()
+    assert_eq(request.get_or(-1), -1)
+    request.with(101, || {
+        assert_eq(request.get_or(-1), 101)
+        request.with(202, || {
+            assert_eq(request.get_or(-1), 202)
+        })
+        assert_eq(request.get_or(-1), 101)
+    })
+    assert_eq(request.get_or(-1), -1)
 
     let arena = ArenaMgr.create(4096)
     defer arena.destroy()
