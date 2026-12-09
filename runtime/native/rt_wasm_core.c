@@ -559,22 +559,22 @@ KEEL_WASM_ABI void* keel_wasm_alloc_bytes(size_t len) { return malloc(len ? len 
 
 KEEL_WASM_ABI void keel_wasm_free_bytes(void* ptr) { free(ptr); }
 
-/* KOV-1319 (S1-6): 64B TaskEnvelope folds to 0B under KEEL_WASM_MINIMAL to guard <= 8,192B Wasm L0. */
+/* Minimal Wasm tasks carry no observation envelope. */
+#if defined(__wasm__)
 #if defined(KEEL_WASM_MINIMAL)
 #define KEEL_TASK_ENVELOPE_BYTES 0u
 #else
-typedef struct keel_task_envelope_64b {
-    uint64_t task_id_gen;
-    uint64_t scope_id_gen;
-    uint64_t trace_id_hi;
-    uint64_t trace_id_lo;
-    uint64_t span_id;
-    uint64_t deadline_mono_ns;
-    uint64_t retry_budget_ptr;
-    uint32_t owner_ledger_id;
-    uint16_t workload_id;
-    uint16_t flags;
-} keel_task_envelope_64b_t;
-_Static_assert(sizeof(keel_task_envelope_64b_t) == 64, "TaskEnvelope must be exactly 64B");
-#define KEEL_TASK_ENVELOPE_BYTES 64u
+#include "../obs/task_envelope.h"
+#endif
+
+#if defined(KEEL_WASM_MINIMAL)
+typedef struct keel_task_envelope_64b keel_task_envelope_64b_t;
+#endif
+KEEL_WASM_ABI const keel_task_envelope_64b_t* keel_obs_task_envelope_current(void) { return NULL; }
+KEEL_WASM_ABI bool keel_obs_task_trace_set(uint64_t trace_hi, uint64_t trace_lo, uint64_t span_id) {
+    (void)trace_hi;
+    (void)trace_lo;
+    (void)span_id;
+    return false;
+}
 #endif

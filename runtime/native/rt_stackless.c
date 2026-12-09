@@ -8,11 +8,13 @@
 
 #if !defined(__wasm__)
 #include "rt_sched_sync_internal.h"
+#include "../obs/task_envelope.h"
 #include "keel/runtime/rt_keel_abi.h"
 #include "keel/runtime/rt_io.h"
 #include "keel/runtime/rt_sync.h"
 
 #include <stdlib.h>
+#include <string.h>
 
 #define KEEL_SL_READY 0
 #define KEEL_SL_RUNNING 1
@@ -52,7 +54,7 @@ struct keel_sl_task {
     void* handle;
     keel_async_slab_t slab;
     keel_async_frame_hdr_t* frame_head;
-    uint64_t owner_id;
+    keel_task_envelope_64b_t envelope;
     uint64_t sleep_deadline;
     uint64_t wake_ns;
     int64_t last_status;
@@ -74,8 +76,12 @@ struct keel_sl_task {
 static KEEL_THREAD_LOCAL keel_sl_task_t* sl_current_task;
 static KEEL_THREAD_LOCAL int64_t sl_last_status;
 
+keel_task_envelope_64b_t* keel_stackless_task_envelope(void) {
+    return sl_current_task ? &sl_current_task->envelope : NULL;
+}
+
 uint64_t* keel_stackless_owner_id_slot(void) {
-    return sl_current_task ? &sl_current_task->owner_id : NULL;
+    return sl_current_task ? &sl_current_task->envelope.task_id_gen : NULL;
 }
 
 /* A native carrier or reactor owns this slot for its entire thread lifetime. */
@@ -485,11 +491,13 @@ static void task_complete(keel_sl_task_t* task) {
     if (sched->active > 0) sched->active -= 1;
     if (sched->active == 0) sl_signal(sched);
     sl_unlock(sched);
-    free(task);
+    keel_task_aligned_free(task);
 }
 
 static void task_run(keel_sl_task_t* task) {
     keel_sl_sched_t* sched = task->sched;
+    keel_sl_task_t* previous_task = sl_current_task;
+    int64_t previous_status = sl_last_status;
     sl_current_task = task;
     sl_last_status = task->last_status;
     const uint64_t started_ns = keel_monotonic_now_ns();
@@ -508,7 +516,8 @@ static void task_run(keel_sl_task_t* task) {
             keel_sl_coro_destroy(task->handle);
             task->handle = NULL;
         }
-        sl_current_task = NULL;
+        sl_current_task = previous_task;
+        sl_last_status = previous_status;
         task_complete(task);
         return;
     }
@@ -530,7 +539,8 @@ static void task_run(keel_sl_task_t* task) {
     }
     sl_signal(sched);
     sl_unlock(sched);
-    sl_current_task = NULL;
+    sl_current_task = previous_task;
+    sl_last_status = previous_status;
 }
 
 static void sl_worker_main(void* arg) {
@@ -607,7 +617,7 @@ static void task_destroy_idle(keel_sl_sched_t* sched, keel_sl_task_t* task, int 
     keel_async_slab_destroy(&task->slab);
     keel_rt_atomic_sub(&g_sl_active, 1, memory_order_acq_rel);
     if (sched->active > 0) sched->active -= 1;
-    free(task);
+    keel_task_aligned_free(task);
 }
 
 void keel_sl_sched_destroy(keel_sl_sched_t* sched) {
@@ -642,8 +652,10 @@ void keel_sl_sched_destroy(keel_sl_sched_t* sched) {
 
 int32_t keel_sl_sched_spawn(keel_sl_sched_t* sched, keel_sl_entry_fn_t entry, void* arg) {
     if (!sched || !entry) return KEEL_SPAWN_SHUTTING_DOWN;
-    keel_sl_task_t* task = (keel_sl_task_t*)calloc(1, sizeof(*task));
+    keel_sl_task_t* task = keel_task_aligned_alloc(sizeof(*task));
     if (!task) return KEEL_SPAWN_OVERLOADED;
+    memset(task, 0, sizeof(*task));
+    task->envelope = keel_task_envelope_inherit(keel_obs_task_envelope_current());
     task->sched = sched;
     task->entry = entry;
     task->arg = arg;
@@ -653,12 +665,12 @@ int32_t keel_sl_sched_spawn(keel_sl_sched_t* sched, keel_sl_entry_fn_t entry, vo
     sl_lock(sched);
     if (sched->shutting_down) {
         sl_unlock(sched);
-        free(task);
+        keel_task_aligned_free(task);
         return KEEL_SPAWN_SHUTTING_DOWN;
     }
     if (sched->max_tasks && sched->active >= sched->max_tasks) {
         sl_unlock(sched);
-        free(task);
+        keel_task_aligned_free(task);
         return KEEL_SPAWN_OVERLOADED;
     }
     sched->active += 1;

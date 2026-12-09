@@ -6,6 +6,7 @@
 #include "rt_sched_sync_internal.h"
 #include "rt_stackless_internal.h"
 #include "../obs/carrier_heartbeat.h"
+#include "../obs/task_envelope.h"
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_debug.h"
 #endif
@@ -239,7 +240,7 @@ struct keel_exec_rec {
     keel_cancel_state_t shield_cancel;
     uint64_t episode_id;
     uint64_t deadline_ns;
-    uint64_t owner_id;
+    keel_task_envelope_64b_t envelope;
     keel_wake_target_t* episode;
     keel_context_frame_t root_frame;
     keel_context_frame_t* frame;
@@ -282,6 +283,25 @@ _Static_assert(offsetof(keel_exec_rec_t, machine) == 0, "legacy coroutine view")
 _Static_assert(offsetof(keel_machine_ctx_t, coro) == 0, "legacy coroutine view");
 
 static KEEL_THREAD_LOCAL keel_exec_rec_t* bound_rec;
+static KEEL_THREAD_LOCAL keel_task_envelope_64b_t thread_envelope;
+
+static keel_task_envelope_64b_t* current_task_envelope(void) {
+    keel_task_envelope_64b_t* stackless = keel_stackless_task_envelope();
+    if (stackless) return stackless;
+    return bound_rec ? &bound_rec->envelope : &thread_envelope;
+}
+
+const keel_task_envelope_64b_t* keel_obs_task_envelope_current(void) {
+    return current_task_envelope();
+}
+
+bool keel_obs_task_trace_set(uint64_t trace_hi, uint64_t trace_lo, uint64_t span_id) {
+    keel_task_envelope_64b_t* env = current_task_envelope();
+    env->trace_id_hi = trace_hi;
+    env->trace_id_lo = trace_lo;
+    env->span_id = span_id;
+    return true;
+}
 static KEEL_THREAD_LOCAL keel_context_frame_t thread_frame;
 static KEEL_THREAD_LOCAL keel_context_frame_t* thread_frame_current;
 
@@ -330,15 +350,16 @@ static keel_exec_rec_t* exec_alloc(bool coroutine, keel_exec_rec_t* rec) {
         rec->scopes = scopes;
         if (scopes) memset(scopes, 0, offsetof(keel_scope_stacks_t, legacy_mem));
     } else {
-        rec = calloc(1, sizeof(*rec));
+        rec = keel_task_aligned_alloc(sizeof(*rec));
         if (!rec) return NULL;
+        memset(rec, 0, sizeof(*rec));
         if (!keel_os_mutex_init(&rec->gate)) {
-            free(rec);
+            keel_task_aligned_free(rec);
             return NULL;
         }
         if (!coroutine && !keel_os_cond_init(&rec->thread_cond)) {
             keel_os_mutex_destroy(&rec->gate);
-            free(rec);
+            keel_task_aligned_free(rec);
             return NULL;
         }
     }
@@ -347,6 +368,7 @@ static keel_exec_rec_t* exec_alloc(bool coroutine, keel_exec_rec_t* rec) {
     rec->shield_cancel.shielded = true;
     atomic_init(&rec->park_target.available, true);
     rec->coroutine = coroutine;
+    rec->envelope = keel_task_envelope_inherit(current_task_envelope());
     rec->phase = coroutine ? KEEL_CARRIER_READY : KEEL_CARRIER_RUNNING;
     rec->frame = &rec->root_frame;
     return rec;
@@ -361,7 +383,7 @@ void keel_exec_release(keel_exec_rec_t* rec) {
     if (!rec->coroutine) keel_os_cond_destroy(&rec->thread_cond);
     keel_os_mutex_destroy(&rec->gate);
     free(rec->scopes);
-    free(rec);
+    keel_task_aligned_free(rec);
 }
 
 keel_scope_stacks_t* keel_carrier_scopes(keel_exec_rec_t* rec) {
@@ -422,9 +444,7 @@ keel_exec_rec_t* keel_task_current_exec(void) { return bound_rec; }
 
 uint64_t keel_carrier_current_owner_id(void) {
     static _Atomic uint64_t next_id = 1;
-    static KEEL_THREAD_LOCAL uint64_t thread_id;
-    uint64_t* id = keel_stackless_owner_id_slot();
-    if (!id) id = bound_rec ? &bound_rec->owner_id : &thread_id;
+    uint64_t* id = &current_task_envelope()->task_id_gen;
     /* Each task lease receives a fresh identity even when its record is reused. */
     if (*id == 0) *id = atomic_fetch_add_explicit(&next_id, 1, memory_order_relaxed);
     return *id;

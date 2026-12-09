@@ -1,0 +1,41 @@
+package tests.conformance.std_obs_self_bounded
+
+import rt.obs.task_envelope.{
+    TaskEnvelope64, current_task_envelope, set_current_task_trace,
+    task_envelope_empty, task_envelope_spawn_child,
+}
+import std.io.{Reactor}
+import std.task.{TaskMgr}
+
+@test("task envelope fits one cache line and shares the retry quota address")
+fn test_task_envelope_layout() {
+    assert(sizeof[TaskEnvelope64]() == 64)
+    let mut parent = task_envelope_empty()
+    parent.retry_budget_ptr = 37
+    parent.trace_id_lo = 21
+    let child = task_envelope_spawn_child(parent, 3, 15)
+    assert(child.retry_budget_ptr == 37)
+    assert(child.trace_id_lo == 21)
+    assert(child.span_id == 15)
+}
+
+@test("child trace context survives suspension and stays task local")
+fn test_task_trace_inheritance() {
+    let previous = current_task_envelope()
+    if !set_current_task_trace(23, 47, 59) { return }
+    defer { let _ = set_current_task_trace(previous.trace_id_hi, previous.trace_id_lo, previous.span_id) }
+    let reactor = Reactor.create()
+    defer reactor.destroy()
+    let mgr = TaskMgr.isolated(2, 0)
+    defer mgr.destroy()
+    mgr.spawn(move || {
+        let initial = current_task_envelope()
+        assert(initial.trace_id_hi == 23 && initial.trace_id_lo == 47 && initial.span_id == 59)
+        assert(set_current_task_trace(41, 72, 111))
+        reactor.sleep_ns(1000000) catch { assert(false) }
+        let resumed = current_task_envelope()
+        assert(resumed.trace_id_hi == 41 && resumed.trace_id_lo == 72 && resumed.span_id == 111)
+    }) catch { assert(false) }
+    assert(mgr.join(0))
+    assert(current_task_envelope().span_id == 59)
+}
