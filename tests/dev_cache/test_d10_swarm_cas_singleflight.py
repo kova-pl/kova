@@ -133,7 +133,7 @@ class TestD10SwarmCasSingleflight(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov924_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copy2(REPO_ROOT / "compiler/dev_cache/cas_singleflight.keel", pkg_dir / "cas_singleflight.keel")
+            (pkg_dir / "cas_singleflight.keel").symlink_to(REPO_ROOT / "compiler/dev_cache/cas_singleflight.keel")
             test_dst = pkg_dir / "test_d10_swarm_cas_singleflight.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_d10_swarm_cas_singleflight.keel", test_dst)
             proc = subprocess.run(

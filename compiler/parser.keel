@@ -1,7 +1,6 @@
 package kova_stage1
 
 import opt.generic_gec.{GenericExactEntry, gec_exact_instance}
-import llvm_kir_parse.{lkp_hash_shard}
 
 import host_frontend_cache
 
@@ -1465,8 +1464,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     if consume_kind(st, 10) {
         ret = parse_type(st)
     }
-    let id: i64 = read_state_cell(st.next_closure)
-    write_state_cell(st.next_closure, id + 1)
+    let id: i64 = next_closure_id(st)
 
     let base: i64 = var_count(st)
     let captures: i64 = ivec_new()
@@ -1589,7 +1587,7 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
     let signature: i64 = function_type(st, pos, params, ret, effects)
     let target: String = closure_function_name(id)
     if ivec_len(captures) == 0 {
-        save_closure_function(st, target, ret, buf_as_str(param_kir), body)
+        save_closure_function(st, pos, target, ret, buf_as_str(param_kir), body)
         set_last_ty(st, signature)
         if c_function_pointer(st, signature) {
             return remember_effect_callable(st, "(FN_ADDR " + ty_to_kir(st, signature) + " " + target + ")", -effect_scope)
@@ -1644,12 +1642,12 @@ fn parse_closure_with_policy(st: CompilerState, spawning: bool, isolating: bool)
         return "(void)"
     }
     if stack_only {
-        save_closure_function(st, target, ret, buf_as_str(capture_parameters) + buf_as_str(param_kir), body)
+        save_closure_function(st, pos, target, ret, buf_as_str(capture_parameters) + buf_as_str(param_kir), body)
         set_last_ty(st, intern_type(st, pos, 17, shape))
         return remember_effect_callable(st, captured, -effect_scope)
     }
     check_no_alloc(st, pos, "capture a closure environment")
-    save_closure_function(st, target, ret, " $environment:ref:struct:" + environment + buf_as_str(param_kir),
+    save_closure_function(st, pos, target, ret, " $environment:ref:struct:" + environment + buf_as_str(param_kir),
         buf_as_str(loads) + body)
     let value = remember_effect_callable(st, "(CLOSURE " + ty_to_kir(st, signature) + " " + target + " (new " + captured + "))", -effect_scope)
     if managed_depth > 0 {
@@ -4590,7 +4588,7 @@ fn parse_match(st: CompilerState, mode: i64) -> String {
     return value
 }
 
-fn emit_declaration(st: CompilerState, declaration: i64) {
+fn emit_declaration(st: CompilerState, declaration: i64, cgu_bodies: BmetaBodyIndex) {
     let id: i64 = ivec_get(declaration, 0)
     let declaration_signature: i64 = ivec_get(declaration, 1)
     let start: i64 = ivec_get(declaration_signature, 7)
@@ -4657,18 +4655,36 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
         emit_line(st, "; @specialization " + kir_name + " " + kir_quote(base + "[" + bmeta_join(args, ",") + "]"))
     }
     emit_kir_source_location(st, ivec_get(st.fn_positions, id), has_decl_flag(ivec_get(st.fn_flags, id), 16))
+    if start < 0 && is_extern_c(ivec_get(st.fn_flags, id)) {
+        emit_cgu_owner(st, "function", kir_name, ivec_get(st.fn_positions, id))
+    }
     emit_line(st, buf_as_str(signature))
     if start >= 0 {
+        let implementation: i64 = ivec_get(declaration, 5)
         if st.emit_cgu_sources {
             let pos = ivec_get(st.fn_positions, id)
             let package_name = svec_get(st.module_packages, token_package(st, pos))
-            let file = path_basename(svec_get(st.tok_files, pos))
+            let display = svec_get(st.tok_files, pos)
+            let file = st.kir_source_paths.get(display) ?? path_basename(display)
+            let scope = CguEmissionScope { symbol: kir_name, path: package_name + "/" + file, package_name: package_name }
+            st.cgu_emission_scopes.push(scope)
             // Keep the origin inside the function segment so the frontend
             // patch cache can splice it along with the edited body.
-            emit_line(st, "; cgu-source " + unsigned_text(lkp_hash_shard(package_name + "/" + file)))
+            let mut shared = ""
+            if ivec_len(generic_args) > 0 || bmeta_shareable_body(st, pos, ivec_get(st.fn_flags, id)) {
+                let end = bmeta_fn_body_end(st, declaration_signature)
+                if end >= 0 {
+                    shared = bmeta_shared_body_digest(st, cgu_bodies,
+                        BmetaSharedBody { pos: pos, end: end, symbol: kir_name })
+                }
+            }
+            emit_line(st, cgu_function_annotation(scope, shared))
+            if implementation != 0 {
+                emit_cgu_owner(st, "function", kir_name, ivec_get(implementation, 0))
+            }
         }
+        defer { if st.emit_cgu_sources { let _scope = st.cgu_emission_scopes.pop() } }
         set_pos(st, start)
-        let implementation: i64 = ivec_get(declaration, 5)
         if implementation != 0 {
             write_state_cell(st.active_impl, implementation)
             write_state_cell(st.active_trait, ivec_get(implementation, 1))
@@ -4773,7 +4789,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
                 let header: String = buf_as_str(signature)
                 emit_line(st, "ATTR fn " + kir_name + ".$place borrow_mut_self")
                 emit_line(st, "FN " + kir_name + ".$place" + str_slice(header, 3 + str_len(kir_name), str_len(header)))
-                emit_line(st, block)
+                emit_line(st, cgu_helper_annotation(st) + block)
                 emit_line(st, "ENDFN")
             }
             if has_outputs {
@@ -4782,7 +4798,7 @@ fn emit_declaration(st: CompilerState, declaration: i64) {
                 emit_line(st, "FN " + kir_name + ".$mut" +
                     str_slice(header, 3 + str_len(kir_name), str_len(header)) + outputs)
                 let writeback = " (defer (block" + snapshot + "))"
-                emit_line(st, "EXPR (with_expr void none " + kir_block(setup + writeback + body, "") + ")")
+                emit_line(st, cgu_helper_annotation(st) + "EXPR (with_expr void none " + kir_block(setup + writeback + body, "") + ")")
                 emit_line(st, "ENDFN")
             }
         } else {

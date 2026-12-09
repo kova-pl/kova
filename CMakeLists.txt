@@ -2169,7 +2169,7 @@ endif()
 if(_keel_test_ninja_exe)
     string(APPEND _keel_depfile_test_environment ";KOVA_TEST_NINJA=${_keel_test_ninja_exe}")
 endif()
-foreach(suite IN ITEMS depfile_emission cmake_depfile_incremental)
+foreach(suite IN ITEMS depfile_emission cmake_depfile_incremental bmeta_cgu_early_cutoff)
     add_test(NAME kova_${suite}
         COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_${suite}.py")
     set_tests_properties(kova_${suite} PROPERTIES

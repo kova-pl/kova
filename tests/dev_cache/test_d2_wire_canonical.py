@@ -76,7 +76,7 @@ class TestD2WireCanonicalContract(unittest.TestCase):
         env = make_env()
         with tempfile.TemporaryDirectory(dir=str(EXEC_TMP_ROOT), prefix="kov915_keel_") as tmp:
             pkg_dir = Path(tmp)
-            shutil.copy2(REPO_ROOT / "compiler/dev_cache/wire_canonical.keel", pkg_dir / "wire_canonical.keel")
+            (pkg_dir / "wire_canonical.keel").symlink_to(REPO_ROOT / "compiler/dev_cache/wire_canonical.keel")
             test_dst = pkg_dir / "test_wire_stability_ratchet.keel"
             shutil.copy2(REPO_ROOT / "tests/dev_cache/test_wire_stability_ratchet.keel", test_dst)
             proc = subprocess.run(
