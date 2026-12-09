@@ -3,6 +3,7 @@ package kova_stage1
 
 import llvm_ir_stackless_types
 import llvm_ir_stackless_plan
+import kir_verify_frame
 import std.collections.{HashMap, Vec}
 import std.fmt.{Buf, fmt_i64}
 import std.text.{byte_at, byte_len, byte_slice, find_byte_offset, parse_i64, split_vec, starts_with, strip_prefix, trim_ascii}
@@ -173,7 +174,7 @@ fn lis_emit_primitive(out: Buf, ramp: LisRamp, call: LisCall, site: String, poin
 }
 
 fn lis_emit_await(out: Buf, plan: LisPlan, ramp: LisRamp, call: LisCall, index: i64,
-                  site: String, point: i64, poll: bool) {
+                  site: String, point: i64, poll: bool, completed: HashMap[String, String]) {
     let fnc = lis_function(plan, index)
     let slot = "%" + site + ".slot"
     let state = "%" + site + ".handle.slot"
@@ -225,6 +226,7 @@ fn lis_emit_await(out: Buf, plan: LisPlan, ramp: LisRamp, call: LisCall, index: 
             address = "%" + site + ".value"
             lis_slot_gep(out, address, fnc.ret, slot, "1")
         }
+        let _ready = completed.insert(address, cont)
         lis_line(out, call.result + " = load " + fnc.ret + ", ptr " + address)
     }
 }
@@ -390,10 +392,14 @@ fn lis_emit_epilogue(out: Buf, ramp: LisRamp) {
     lis_line(out, "unreachable")
 }
 
-fn lis_emit_clone(mut out: Buf, plan: LisPlan, removed: HashMap[String, bool], options: LisOptions,
+fn lis_emit_clone(mut module_out: Buf, plan: LisPlan, removed: HashMap[String, bool], options: LisOptions,
                   index: i64, name_global: String, sites: Vec[LisSuspendSite]) -> Result[void, String] {
     let fnc = lis_function(plan, index)
     let prefix = lis_prefix(fnc)
+    let mut out = Buf.new()
+    defer out.close()
+    let completed = HashMap[String, String].new()
+    defer completed.destroy()
     let ramp = LisRamp { prefix: prefix, word: "i" + fmt_i64(options.word_bits),
         explicit_slab: plan.slab.index_get(index), compact: options.compact_wasm }
     let mut params = lis_args(fnc.params, true, true)
@@ -465,13 +471,13 @@ fn lis_emit_clone(mut out: Buf, plan: LisPlan, removed: HashMap[String, bool], o
                         LisRewrite.Poll(child) => {
                             point += 1
                             let marker = lis_record_site(sites, fnc.name, block.label, i, call.callee, ramp.compact, point)
-                            lis_emit_await(out, plan, ramp, call, child, site, marker, true)
+                            lis_emit_await(out, plan, ramp, call, child, site, marker, true, completed)
                             continue
                         },
                         LisRewrite.Nested(child) => {
                             point += 1
                             let marker = lis_record_site(sites, fnc.name, block.label, i, call.callee, ramp.compact, point)
-                            lis_emit_await(out, plan, ramp, call, child, site, marker, false)
+                            lis_emit_await(out, plan, ramp, call, child, site, marker, false, completed)
                             continue
                         },
                     }
@@ -492,6 +498,13 @@ fn lis_emit_clone(mut out: Buf, plan: LisPlan, removed: HashMap[String, bool], o
     }
     lis_emit_epilogue(out, ramp)
     out.append("}\n\n")
+    let assembly = out.finish()
+    let lines = split_vec(assembly, "\n")
+    defer lines.destroy()
+    kir_verify_frame(lines, prefix, completed, fnc.ret != "void") catch error {
+        return Err("KIR verifier after stackless coroutine legalization of " + fnc.name + ": " + error)
+    }
+    module_out.append(assembly)
     return Ok(void)
 }
 

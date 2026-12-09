@@ -1,0 +1,125 @@
+package kova_stage1
+
+import llvm_ir_stackless_types
+import std.collections.{HashMap, Vec}
+import std.text.{byte_len, byte_slice, find_byte_offset, starts_with, strip_prefix, trim_ascii}
+
+struct KirFrameBlock {
+    label: String,
+    lines: Vec[String],
+    successors: Vec[String],
+}
+
+fn kir_frame_block(label: String) -> KirFrameBlock {
+    return KirFrameBlock { label: label, lines: Vec[String].new(), successors: Vec[String].new() }
+}
+
+fn kir_frame_pointer(line: String, start: i64) -> String {
+    let operand = find_byte_offset(line, ", ptr %", start) ?? { return "" }
+    let name = lis_read_name(line, operand + 7)
+    return "%" + name.name
+}
+
+fn kir_frame_verify_slot(blocks: Vec[KirFrameBlock], ids: HashMap[String, i64], origin: String,
+                         slot: String, ready: String, result: bool) -> Result[void, String] {
+    // Visit paths that still lack a write. Reaching a write eliminates that
+    // path, so at joins a single unwritten predecessor is enough to fail.
+    let queue = Vec[i64].new()
+    let visited = HashMap[String, bool].new()
+    defer queue.destroy()
+    defer visited.destroy()
+    queue.push(0)
+    let _entry = visited.insert(blocks.index_get(0).label, true)
+    let mut cursor = 0
+    while cursor < queue.len() {
+        let block = blocks.index_get(queue.index_get(cursor))
+        cursor += 1
+        if block.label == ready { continue }
+        if result && block.label == origin + "final" {
+            return Err("uninitialized coroutine result slot " + slot + " at " + block.label)
+        }
+        let mut written = false
+        for line in block.lines {
+            if (starts_with(line, "store ") && kir_frame_pointer(line, 6) == slot) ||
+                (find_byte_offset(line, "call i32 @keel_sl_reactor_sleep_arm(", 0).is_some() &&
+                kir_frame_pointer(line, 0) == slot) {
+                written = true
+                break
+            }
+            let load = find_byte_offset(line, " = load ", 0)
+            if (load.is_some() && kir_frame_pointer(line, load ?? 0) == slot) ||
+                find_byte_offset(line, "@keel_sl_reactor_sleep_poll(ptr " + slot + ")", 0).is_some() {
+                return Err("uninitialized coroutine frame slot " + slot + " read in " + block.label)
+            }
+        }
+        if written { continue }
+        for target in block.successors {
+            if visited.contains(target) { continue }
+            let index = ids.get(target) ?? { return Err("unknown coroutine successor " + target) }
+            let _next = visited.insert(target, true)
+            queue.push(index)
+        }
+    }
+    return Ok(void)
+}
+
+// The emitted switched-resume CFG includes the initial, resume, destroy and
+// final edges. Result slots are written by the child on its completed edge.
+fn kir_verify_frame(lines: Vec[String], prefix: String, completed: HashMap[String, String],
+                    has_result: bool) -> Result[void, String] {
+    let blocks = Vec[KirFrameBlock].new()
+    let ids = HashMap[String, i64].new()
+    let slots = Vec[String].new()
+    defer {
+        for block in blocks {
+            let lines = block.lines
+            let successors = block.successors
+            lines.destroy()
+            successors.destroy()
+        }
+        blocks.destroy()
+        ids.destroy()
+        slots.destroy()
+    }
+    for line in lines {
+        let size = byte_len(line)
+        if size > 0 && !starts_with(line, " ") && byte_slice(line, size - 1, size) == ":" {
+            let label = byte_slice(line, 0, size - 1)
+            let _id = ids.insert(label, blocks.len())
+            blocks.push(kir_frame_block(label))
+            continue
+        }
+        if blocks.len() == 0 { continue }
+        let block = blocks.index_get(blocks.len() - 1)
+        let inst = trim_ascii(line)
+        block.lines.push(inst)
+        let address = strip_prefix(inst, "%" + prefix) ?? ""
+        if address != "" {
+            let assign = find_byte_offset(inst, " = ", 0) ?? -1
+            if assign >= 0 {
+                let slot = byte_slice(inst, 0, assign)
+                let rhs = byte_slice(inst, assign + 3, byte_len(inst))
+                if starts_with(rhs, "alloca ") || completed.contains(slot) ||
+                    (find_byte_offset(slot, ".handle.slot", 0).is_some() && starts_with(rhs, "getelementptr ")) {
+                    slots.push(slot)
+                }
+            }
+        }
+        // Only terminators contain a label operand. Switch cases are on
+        // separate lines in the coroutine emitter.
+        let mut target = find_byte_offset(inst, "label %", 0) ?? -1
+        while target >= 0 {
+            let name = lis_read_name(inst, target + 7)
+            block.successors.push(byte_slice(inst, target + 7, name.end))
+            target = find_byte_offset(inst, "label %", name.end) ?? -1
+        }
+    }
+    if blocks.len() == 0 { return Err("coroutine frame has no entry block") }
+    if has_result {
+        try kir_frame_verify_slot(blocks, ids, prefix, "%" + prefix + "out", "", true)
+    }
+    for slot in slots {
+        try kir_frame_verify_slot(blocks, ids, prefix, slot, completed.get(slot) ?? "", false)
+    }
+    return Ok(void)
+}
