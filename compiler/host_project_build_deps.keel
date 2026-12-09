@@ -127,6 +127,7 @@ fn hpb_dependency_digest(root: String, git: bool) -> Result[String, String] {
         let path = files.index_get(i)
         let data = fs.read_bytes(path, HPB_ARTIFACT_LIMIT) catch { return Err("cannot read dependency file " + path) }
         defer data.destroy()
+        if fetch_native_input(path) { try fetch_check_native_header(data, path) }
         let name_length = path.len
         let data_length = data.len()
         build_append_text(framed, f"{name_length}:" + path + f"{data_length}:")
@@ -501,6 +502,16 @@ fn hpb_execute(project: HpbProject, script: HpbScript, target: i64, skip: i64) -
     return Ok(void)
 }
 
+fn hpb_add_native_input(link: HpbLink, path: String) -> Result[void, String] {
+    let fs = try hpb_open_parent(path)
+    defer fs.destroy()
+    let header = fs.read_range(path_basename(path), 0, 8) catch { return Err("cannot read native link input: " + path) }
+    defer header.destroy()
+    try fetch_check_native_header(header, path)
+    link.objects.push(path)
+    return Ok(void)
+}
+
 fn hpb_prepare_script(project: HpbProject, script: HpbScript, id: i64, link: HpbLink) -> Result[void, String] {
     let step = script.graph.steps.index_get(id)
     let mut i = 0
@@ -533,8 +544,7 @@ fn hpb_prepare_script(project: HpbProject, script: HpbScript, id: i64, link: Hpb
         let native = step.native_sources.index_get(i)
         let path = hpb_input_path(project.root, generated, ScriptInput { path: native.path, producer: native.producer })
         if fetch_native_input(path) {
-            if !hpb_is_file(path) { return Err("cannot open native link input " + path) }
-            link.objects.push(path)
+            try hpb_add_native_input(link, path)
         } else {
             try hpb_compile_c(path, native.flags, includes, project.root, cache, scratch, link)
         }
@@ -685,7 +695,7 @@ fn hpb_prepare_package(project: HpbProject, loaded: Vec[ManifestEntry], target: 
             let path = path_join(native, name)
             if fetch_native_input(name) && manifest_path_valid(name, false, false) && hpb_is_file(path) {
                 if !hpb_native_target(target) { return Err("native inputs require the host target, got " + target) }
-                link.objects.push(path)
+                try hpb_add_native_input(link, path)
             }
         }
     }

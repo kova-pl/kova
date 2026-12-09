@@ -10,6 +10,7 @@ import std.workspace.{ManifestOption, ManifestDependency, BuildManifest, Manifes
 import runtime_abi.{keel_rt_host_os, keel_rt_host_realpath, has_drive_root, path_dirname, path_basename, path_join, path_relative}
 import build_options
 import build_dag
+import std.bytes.{Bytes}
 import std.collections.{Vec}
 import build_cas
 import std.process.{Cmd, env_or}
@@ -57,6 +58,14 @@ fn fetch_native_archive(path: String) -> bool {
 }
 fn fetch_native_input(path: String) -> bool {
     return fetch_native_archive(path) || build_text_ends(path, ".o") || build_text_ends(path, ".obj")
+}
+fn fetch_check_native_header(bytes: Bytes, path: String) -> Result[void, String] {
+    let magic = "!<thin>\n"
+    for i in 0..magic.len {
+        if (bytes.at(i) ?? 0) != builtin.lossy_to[u8](build_text_at(magic, i)) { return Ok(void) }
+    }
+    // Thin archives refer to member files outside their own hashed contents.
+    return Err("thin archives are not supported as native inputs: " + path)
 }
 pub fn fetch_commit_id(text: String) -> bool { return text.len == 40 && manifest_lower_hex(text) }
 // Normalize before opening a capability. Parent components are permitted for
@@ -232,10 +241,12 @@ fn fetch_package_digest_sources(root: String, git: bool, legacy_path: bool) -> R
     build_append_text(framed, if git { "keel.package.tree.v1" } else { "keel.fetch.path.v1" }); i = 0
     while i < files.len() { let path = files.index_get(i)
         let contents = fs.read_bytes(path, 1073741824) catch { return Err("cannot read dependency file: " + path) }
+        defer contents.destroy()
+        if fetch_native_input(path) { try fetch_check_native_header(contents, path) }
         let size = contents.len(); let len = path.len
         build_append_text(framed, f"{len}:" + path + f"{size}:")
-        framed.append_bytes(contents) catch { contents.destroy(); return Err("dependency digest exceeds memory") }
-        contents.destroy(); i += 1
+        framed.append_bytes(contents) catch { return Err("dependency digest exceeds memory") }
+        i += 1
     }
     return Ok(("blake3-" + build_blake3_bytes(framed), includes_kova, includes_native))
 }

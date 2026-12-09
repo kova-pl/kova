@@ -200,6 +200,21 @@ fn main() -> i64 { return if from_left() + from_right() == 42 { 0 } else { 1 } }
         self.kova("fetch")
         self.expect_prelink("strong symbol", "kova_rt_custom_collision")
 
+    def test_fetch_rejects_thin_archive(self):
+        self.project()
+        write(self.root / "v1/native/thin.a", "!<thin>\n")
+        result = self.kova("fetch", code=1)
+        self.assertIn("thin archives are not supported as native inputs: native/thin.a", result.stderr)
+        self.assertFalse((self.app / "keel.lock").exists())
+
+    def test_build_rejects_thin_archive_at_native_admission(self):
+        self.project(modern=True)
+        thin = self.root / "v1/native/thin.a"
+        write(thin, "!<thin>\n")
+        result = self.kova("build", "-o", self.program, code=1)
+        self.assertIn(f"thin archives are not supported as native inputs: {thin.as_posix()}", result.stderr)
+        self.assertFalse(self.program.exists())
+
     def test_weak_local_and_undefined_archive_symbols_are_ignored(self):
         self.project()
         self.main(native=True)
