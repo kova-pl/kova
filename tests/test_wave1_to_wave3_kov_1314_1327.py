@@ -4,6 +4,7 @@ and Wave 3 (KOV-1323, KOV-1327) landed on feat/v050-breaking-compiler-syntax-upg
 
 from __future__ import annotations
 
+import os
 import pathlib
 import re
 import subprocess
@@ -81,15 +82,12 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         self.assertIn("OBS_OVERFLOW_LABEL", std_obs)
         self.assertIn("pub struct SelfBoundedLogger", std_obs)
 
-    def test_wave3_kov_1323_std_primitives_and_kov_1327_unified_sched(self) -> None:
+    def test_wave3_kov_1323_std_primitives(self) -> None:
         byte_ch = (ROOT / "std/sync/byte_channel.keel").read_text()
         permit_pool = (ROOT / "std/sync/permit_pool.keel").read_text()
         foreign_lease = (ROOT / "std/mem/foreign_lease.keel").read_text()
         progress = (ROOT / "std/diag/progress.keel").read_text()
         narrow_cap = (ROOT / "std/diag/narrow_cap.keel").read_text()
-        sched_core = (ROOT / "runtime/sched/core.keel").read_text()
-        sched_abi = (ROOT / "runtime/sched/c_abi_exports.keel").read_text()
-        rt_sched = (ROOT / "runtime/native/rt_sched.c").read_text()
 
         self.assertIn("pub struct ByteBoundedChannel[T]", byte_ch)
         self.assertIn("@must_use", byte_ch)
@@ -102,10 +100,28 @@ class TestWave1ToWave3Kov1314To1327(unittest.TestCase):
         self.assertEqual(len(imports), 1)
         for handle in ("ConnCap", "SharedRetryBudget"):
             self.assertIn(handle, [symbol.strip() for symbol in imports[0].split(",")])
-        self.assertIn("pub struct UnifiedSchedCore", sched_core)
-        self.assertNotIn("import std.", sched_core)
-        self.assertIn('@export("keel_sched_unified_submit")', sched_abi)
-        self.assertIn("keel_sched_unified_submit", rt_sched)
+
+    def test_wave3_kov_1327_carrier_wait_core_wiring(self) -> None:
+        carrier = (ROOT / "runtime/native/rt_carrier.c").read_text()
+        self.assertIn("keel_wait_core_park(&op->core,", carrier)
+        self.assertIn("keel_wait_core_settle(&op->core,", carrier)
+        self.assertIn("keel_waker_wake(notification);", carrier)
+
+    def test_wave3_kov_1327_scheduler_runtime(self) -> None:
+        build_dir = os.environ.get("KOVA_TEST_BUILD_DIR")
+        if build_dir is None:
+            self.skipTest("set KOVA_TEST_BUILD_DIR to run the scheduler CTest fixtures")
+
+        # The carrier suite drives the production C scheduler. The Keel
+        # conformance fixture compiles and exercises rt.sched.core directly.
+        for name in ("kova_rt_carrier_sched_tests", "kova_rt_wait_core_races"):
+            with self.subTest(name=name):
+                proc = subprocess.run(
+                    ["ctest", "--test-dir", build_dir, "--output-on-failure",
+                     "--no-tests=error", "-R", f"^{name}$"],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_gcc_compiles_all_modified_c_runtime_units_cleanly(self) -> None:
         c_units = [
