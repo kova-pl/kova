@@ -38,6 +38,8 @@ def stage_distribution(work):
           "package stage1.cutover_compiler\npub fn compiler_value() -> i64 { 11 }\n")
     write(distribution, "std/cutover_std/cutover_std.kova",
           "package std.cutover_std\npub fn std_value() -> i64 { 19 }\n")
+    write(distribution, "core/cutover_core.kova",
+          "package core.cutover_core\npub fn core_value() -> i64 { 3 }\n")
     write(distribution, "x/cutover_x.kova",
           "package x.cutover_x\npub fn extension_value() -> i64 { 5 }\n")
     write(distribution, "runtime/cutover_runtime.kova",
@@ -108,18 +110,19 @@ import answer.lib.{dependency_value}
 import std.text.{starts_with}
 
 fn main() -> i64 {
-    if starts_with("kova", "ko") && total() + dependency_value() == 53 { return 0 }
+    if starts_with("kova", "ko") && total() + dependency_value() == 56 { return 0 }
     return 1
 }
 """)
     write(app, "src/helper.kova", """package helper
 import stage1.cutover_compiler.{compiler_value}
 import std.cutover_std.{std_value}
+import core.cutover_core.{core_value}
 import x.cutover_x.{extension_value}
 import rt.cutover_runtime.{runtime_value}
 
 pub fn total() -> i64 {
-    return compiler_value() + std_value() + extension_value() + runtime_value()
+    return compiler_value() + std_value() + core_value() + extension_value() + runtime_value()
 }
 """)
     # Tidy must preserve manifest declarations outside the package record.
