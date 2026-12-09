@@ -42,18 +42,31 @@ fn lsp_semantic_source(path: String, documents: Vec[LspDocument]) -> String {
 // Use the same candidate order as resolve_relative_import. The compiler
 // loader's overlay handle belongs to the legacy C++ host, so editor overlays
 // are resolved here before reading the filesystem.
-fn lsp_semantic_resolve(root: String, dir: String, relative: String,
-    leaf: String, documents: Vec[LspDocument]) -> String {
-    for extension in [".keel", ".bmeta"] {
+fn lsp_semantic_resolve(st: CompilerState, root: String, dir: String, first: String, name: String,
+    relative: String, leaf: String, documents: Vec[LspDocument]) -> String {
+    for extension in [".kova", ".keel", ".bmeta"] {
+        if first == "std" || first == "rt" || (first == "x" && name != first) {
+            let resolved = resolve_bundled_import(st, dir, relative, leaf, extension, "")
+            if resolved != "" { return resolved }
+            continue
+        }
+        if first == "stage1" && name != first {
+            let resolved = resolve_logical_stage1_import(st, relative, extension)
+            if resolved != "" { return resolved }
+        }
         let flat = relative + extension
         let nested = relative + "/" + leaf + extension
-        for candidate in [path_join(dir, flat), path_join(root, flat), path_join(root, leaf + extension),
-            path_join(dir, nested), path_join(root, nested)] {
+        for candidate in [path_join(dir, flat), path_join(stage1_import_root(dir, root), flat),
+            path_join(root, leaf + extension), path_join(dir, nested), path_join(root, nested)] {
             let path = lsp_normalized(candidate)
             for document in documents {
                 if lsp_path_for(document.uri) == path { return path }
             }
             if lsp_disk_source(path) { return path }
+        }
+        if name == "mem.mem" {
+            let resolved = resolve_bundled_import(st, dir, "std/mem", "mem", extension, "")
+            if resolved != "" { return resolved }
         }
     }
     return ""
@@ -184,16 +197,7 @@ fn lsp_semantic_load(st: CompilerState, loader: i64, root: String, file: String,
         }
         let next = cur_pos(st)
 
-        let mut resolved = ""
-        if first == "std" || (first == "x" && name != first) {
-            resolved = resolve_bundled_import(st, dir, relative, leaf, ".keel", "")
-            if resolved == "" { resolved = resolve_bundled_import(st, dir, relative, leaf, ".bmeta", "") }
-        } else {
-            resolved = lsp_semantic_resolve(root, dir, relative, leaf, documents)
-            if resolved == "" && name == "mem.mem" {
-                resolved = resolve_bundled_import(st, dir, "std/mem", "mem", ".keel", "")
-            }
-        }
+        let resolved = lsp_semantic_resolve(st, root, dir, first, name, relative, leaf, documents)
         if str_eq(resolved, "") {
             if !has_virtual_import(name) {
                 report_error_at(st, import_pos, "E0151", "cannot resolve imported module `" + name + "`")
@@ -271,7 +275,7 @@ fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
     let _index = ivec_push(loader, sym_index_new())
     let root = path_dirname(path)
     let leaf = path_basename(path)
-    let name = if ends_with(leaf, ".keel") { byte_slice(leaf, 0, byte_len(leaf) - 5) } else { leaf }
+    let name = source_module_name(leaf)
     if lsp_semantic_load(st, loader, root, path, name, documents, false) {
         if lsp_semantic_implicit_modules(st, loader, root, documents) && error_count(st) == 0 {
             let _kir = compile_program_to_kir(st, starts, 0, true)
@@ -320,7 +324,7 @@ fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, d
     let index = ivec_get(loader, 3)
     let call = unqualified_call_token(st, "eprintln")
     if call >= 0 {
-        let path = resolve_bundled_import(st, root, "std/io", "io", ".keel", "")
+        let path = resolve_bundled_source(st, root, "std/io", "io")
         if path == "" {
             report_error_at(st, call, "E0151", "`eprintln` requires the bundled std.io module")
             return false
@@ -332,7 +336,7 @@ fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, d
         let token = derive_recipe_token(st, recipe)
         if token < 0 { continue }
         let leaf = if recipe == "Json" { "json" } else { "fmt" }
-        let path = resolve_bundled_import(st, root, "std/" + leaf, leaf, ".keel", "")
+        let path = resolve_bundled_source(st, root, "std/" + leaf, leaf)
         if path == "" {
             report_error_at(st, token, "E0151", recipe + " derive requires the bundled std." + leaf + " module")
             return false
