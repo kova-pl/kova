@@ -348,7 +348,7 @@ pub fn hmac_sha256_hex(key: String, msg: String) -> String {
     return hmac_sha256_hex_bytes(ByteString.from_str(key), ByteString.from_str(msg))
 }
 
-pub fn hmac_sha256_hex_bytes(key: ByteString, msg: ByteString) -> String {
+fn hmac_sha256(key: ByteString, msg: ByteString) -> HashWords {
     let key_block = if key.len() > 64 {
         hash_block(sha256_finish(hash_iv(), key, 0), zero_hash_words())
     } else {
@@ -361,7 +361,11 @@ pub fn hmac_sha256_hex_bytes(key: ByteString, msg: ByteString) -> String {
     let mut final_block = hash_block(inner, zero_hash_words())
     final_block.w8 = 0x80000000
     final_block.w15 = 768 // (64-byte outer pad + 32-byte inner hash) * 8
-    return hash_hex(sha256_compress(outer_state, final_block), false)
+    return sha256_compress(outer_state, final_block)
+}
+
+pub fn hmac_sha256_hex_bytes(key: ByteString, msg: ByteString) -> String {
+    return hash_hex(hmac_sha256(key, msg), false)
 }
 
 pub fn hmac_sha256_hex_bytes_buf(key: ByteBuffer, msg: ByteBuffer) -> String {
@@ -558,8 +562,6 @@ pub enum CryptoErr {
 }
 
 extern "C" fn keel_crypto_random_buffer(out: i64) -> i32
-extern "C" fn keel_crypto_hkdf_extract_buffer(salt: i64, ikm: i64, out: i64) -> i32
-extern "C" fn keel_crypto_hkdf_expand_buffer(prk: i64, info: i64, out: i64) -> i32
 extern "C" fn keel_crypto_aead_buffer(encrypt: i32, key: i64, nonce: i64, aad: i64, input: i64, out: i64) -> i32
 
 fn crypto_err(status: i32) -> CryptoErr {
@@ -611,18 +613,69 @@ pub fn random_hex(byte_count: i64) -> Result[String, CryptoErr] {
     return Ok(output)
 }
 
-// RFC 5869, with an empty salt denoting HashLen zero bytes.
+// RFC 5869 HKDF using the shared SHA-256 and HMAC implementation.
+fn digest_byte(words: HashBlock, index: i64) -> u8 {
+    let shift = builtin.truncate[u32]((3 - index % 4) * 8)
+    return builtin.truncate[u8](words.word(index / 4) >> shift)
+}
+
+// An empty HMAC key pads to the same block as 32 zero bytes.
 pub fn hkdf_sha256_extract(salt: ByteBuffer, ikm: ByteBuffer) -> Result[ByteBuffer, CryptoErr] {
+    let words = hash_block(hmac_sha256(ByteString.from_bytes(salt), ByteString.from_bytes(ikm)), zero_hash_words())
     let prk = try crypto_buffer(32)
-    let status = unsafe { keel_crypto_hkdf_extract_buffer(salt.runtime_handle(), ikm.runtime_handle(), prk.runtime_handle()) }
-    return crypto_output(prk, status)
+    let address = builtin.lossy_to[i64](builtin.addr(prk.as_mut_ptr()))
+    for i in 0..32 {
+        unsafe { ptr_store[u8](address, i, digest_byte(words, i)) }
+    }
+    prk.set_len(32)
+    return Ok(prk)
 }
 
 pub fn hkdf_sha256_expand(prk: ByteBuffer, info: ByteBuffer, length: i64) -> Result[ByteBuffer, CryptoErr] {
-    if length < 0 || length > 8160 || prk.len() < 32 { return Err(CryptoErr.InvalidArgument) }
+    if length < 0 || length > 8160 || prk.len() < 32 || info.len() > 9223372036854775774 {
+        return Err(CryptoErr.InvalidArgument)
+    }
+    if length == 0 { return crypto_buffer(0) }
+
+    let info_len = info.len()
+    let scratch = try crypto_buffer(info_len + 33)
+    defer crypto_wipe_and_destroy(scratch)
     let output = try crypto_buffer(length)
-    let status = unsafe { keel_crypto_hkdf_expand_buffer(prk.runtime_handle(), info.runtime_handle(), output.runtime_handle()) }
-    return crypto_output(output, status)
+    let key = ByteString.from_bytes(prk)
+    let message = builtin.lossy_to[i64](builtin.addr(scratch.as_mut_ptr()))
+    let destination = builtin.lossy_to[i64](builtin.addr(output.as_mut_ptr()))
+
+    // T(1) has no preceding block. After that, keep info at offset 32
+    // and replace only the previous digest and the counter.
+    for i in 0..info_len {
+        unsafe { ptr_store[u8](message, i, info.at(i) ?? 0) }
+    }
+    scratch.set_len(info_len + 1)
+    let mut offset = 0
+    let mut counter = 1
+    while offset < length {
+        unsafe { ptr_store[u8](message, scratch.len() - 1, builtin.truncate[u8](counter)) }
+        let block = hash_block(hmac_sha256(key, ByteString.from_bytes(scratch)), zero_hash_words())
+        let count = if length - offset < 32 { length - offset } else { 32 }
+        for i in 0..count {
+            unsafe { ptr_store[u8](destination, offset + i, digest_byte(block, i)) }
+        }
+        offset += count
+        if offset < length {
+            if counter == 1 {
+                for i in 0..info_len {
+                    unsafe { ptr_store[u8](message, 32 + i, info.at(i) ?? 0) }
+                }
+                scratch.set_len(info_len + 33)
+            }
+            for i in 0..32 {
+                unsafe { ptr_store[u8](message, i, digest_byte(block, i)) }
+            }
+        }
+        counter += 1
+    }
+    output.set_len(length)
+    return Ok(output)
 }
 
 pub fn hkdf_sha256(salt: ByteBuffer, ikm: ByteBuffer, info: ByteBuffer, length: i64) -> Result[ByteBuffer, CryptoErr] {
