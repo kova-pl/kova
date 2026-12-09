@@ -7,6 +7,7 @@
 #include "rt_stackless_internal.h"
 #include "../obs/carrier_heartbeat.h"
 #include "../obs/task_envelope.h"
+#include "../obs/log_export.h"
 #if !defined(KEEL_WASM_MINIMAL)
 #include "keel/runtime/rt_debug.h"
 #endif
@@ -1291,3 +1292,5 @@ keel_carrier_phase_t keel_carrier_waker_phase(keel_carrier_waker_t waker) {
     keel_os_mutex_unlock(&rec->gate);
     return phase;
 }
+
+#include "../obs/log_export.inc"

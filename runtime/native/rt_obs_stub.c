@@ -41,6 +41,7 @@ void keel_obs_windows_stop(keel_obs_stub_t *stub);
 #endif
 #if defined(__linux__)
 #include "../obs/flight_recorder.h"
+#include "../obs/log_export.h"
 #include <stdio.h>
 #endif
 #include <unistd.h>
@@ -878,6 +879,20 @@ static void flight_publish_breadcrumb(uint32_t site_id) {
     if (g_keel_active_oob_shm) {
         const keel_obs_shm_event64_t event = {
             .mono_ns = obs_monotonic_now(), .kind = KEEL_FLIGHT_ERR_BREADCRUMB, .site_id = site_id,
+        };
+        flight_publish_event(g_keel_active_oob_shm->hdr, &event);
+    }
+    pthread_mutex_unlock(&flight_lock);
+}
+
+void keel_obs_flight_log_anchor(const keel_obs_log_anchor_t* anchor) {
+    if (pthread_mutex_trylock(&flight_lock) != 0) return;
+    if (g_keel_active_oob_shm) {
+        const keel_obs_shm_event64_t event = {
+            .mono_ns = anchor->mono_ns, .task_id_gen = anchor->task_id_gen, .span_id = anchor->span_id,
+            .kind = anchor->severity == 2u ? KEEL_FLIGHT_LOG_WARN : KEEL_FLIGHT_LOG_ERROR,
+            .site_id = anchor->site_id, .arg0 = anchor->log_seq,
+            .arg1 = anchor->trace_id_hi, .arg2 = anchor->trace_id_lo,
         };
         flight_publish_event(g_keel_active_oob_shm->hdr, &event);
     }

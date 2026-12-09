@@ -7,6 +7,11 @@ import rt.obs.task_envelope.{
 import std.io.{Reactor}
 import std.task.{TaskMgr}
 
+import std.obs.{
+    LogFields, LogLevel, Logger, InlineFields8, SelfBoundedLogger, BoundedCardinalityTable,
+    poll_log, dropped_logs,
+}
+
 @test("task envelope fits one cache line and shares the retry quota address")
 fn test_task_envelope_layout() {
     assert(sizeof[TaskEnvelope64]() == 64)
@@ -38,4 +43,65 @@ fn test_task_trace_inheritance() {
     }) catch { assert(false) }
     assert(mgr.join(0))
     assert(current_task_envelope().span_id == 59)
+}
+
+
+fn clear_export() -> void {
+    while poll_log().is_some() {}
+}
+
+@test("bounded export owns bytes and joins records to the current task")
+fn test_bounded_export() {
+    clear_export()
+    let previous = current_task_envelope()
+    assert(set_current_task_trace(123, 456, 789))
+    defer { let _ = set_current_task_trace(previous.trace_id_hi, previous.trace_id_lo, previous.span_id) }
+    let mut fields = LogFields.empty()
+    let mut i = 0
+    while i < 8 {
+        fields = fields.int("same", i)
+        i += 1
+    }
+    Logger.create(LogLevel.Warn).emit_at(LogLevel.Error, 815, "ready", fields)
+    let Some(record) = poll_log() else { assert(false); return }
+    assert(record.anchor.site_id == 815)
+    assert(record.anchor.trace_id_hi == 123 && record.anchor.trace_id_lo == 456)
+    assert(record.anchor.span_id == 789 && record.anchor.task_id_gen != 0)
+    assert(record.field_count == 1 && record.fields[0].number == 7)
+    assert(record.fields[0].key.len == 4)
+    assert(record.message.len == 5 && record.message.bytes[0] == 114)
+    assert(poll_log().is_none())
+}
+
+@test("a full export queue drops payloads and still returns a warning anchor")
+fn test_export_queue_full() {
+    clear_export()
+    let before = dropped_logs()
+    let fields = InlineFields8.empty().push_i64(12, 321)
+    let mut logger = SelfBoundedLogger.create(2, 11, 22, 33)
+    logger = logger.emit_bounded(LogLevel.Info, 4, fields)
+    logger = logger.emit_bounded(LogLevel.Warn, 5, fields)
+    logger = logger.emit_bounded(LogLevel.Error, 6, fields)
+    assert(logger.queued == 2 && logger.dropped_total == 1)
+    assert(dropped_logs() == before.wrapping_add(1))
+    assert(logger.last_error_anchor.site_id == 6)
+    let Some(first) = poll_log() else { assert(false); return }
+    let Some(second) = poll_log() else { assert(false); return }
+    assert(first.anchor.site_id == 4 && second.anchor.site_id == 5)
+    assert(second.anchor.log_seq < logger.last_error_anchor.log_seq)
+    assert(first.fields[0].key_id == 12 && first.fields[0].number == 321)
+    assert(poll_log().is_none())
+}
+
+@test("label folding keeps known labels and caps admission")
+fn test_cardinality_budget() {
+    let table = BoundedCardinalityTable.new(2)
+    let (one, a) = table.fold_label("a")
+    assert(a == "a")
+    let (two, b) = one.fold_label("b")
+    assert(b == "b")
+    let (capped, c) = two.fold_label("c")
+    assert(c == "__overflow__" && capped.overflow_hits == 1)
+    let (repeated, a_again) = capped.fold_label("a")
+    assert(a_again == "a" && repeated.observed_unique == 2)
 }

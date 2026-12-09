@@ -14,7 +14,11 @@
 #define KEEL_OBS_SHM_MIN_BYTES (4u * 1024u * 1024u)
 #define KEEL_OBS_SHM_MAX_BYTES (8u * 1024u * 1024u)
 
-enum { KEEL_FLIGHT_ERR_BREADCRUMB = 0x100 };
+enum {
+    KEEL_FLIGHT_ERR_BREADCRUMB = 0x100,
+    KEEL_FLIGHT_LOG_WARN,
+    KEEL_FLIGHT_LOG_ERROR,
+};
 
 void keel_obs_flight_start(void);
 
