@@ -123,6 +123,18 @@ class SivPrelinkTests(unittest.TestCase):
         self.kova("build", "-o", self.program)
         self.command(self.program)
 
+    def test_modern_distinct_paths_compile_link_and_run(self):
+        self.project(modern=True)
+        self.kova("build", "-o", self.program)
+        self.command(self.program)
+
+    def test_modern_rejects_invalid_package_paths(self):
+        for path in ("", "/pkg", "pkg/", "pkg//v2", "pkg/../v2", "pkg/./v2"):
+            with self.subTest(path=path):
+                self.project(modern=True, second=path)
+                result = self.kova("build", "-o", self.program, code=1)
+                self.assertIn("invalid dependency identity for `v2`", result.stderr)
+
     def test_duplicate_strong_symbol_in_compiled_objects(self):
         self.project()
         for alias in ("v1", "v2"):

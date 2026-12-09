@@ -5,8 +5,8 @@ import std.workspace.{ManifestOption, ManifestDependency, BuildManifest, Manifes
     manifest_advance, manifest_skip, manifest_take, manifest_expect, manifest_word, manifest_string,
     manifest_node, manifest_value, manifest_require, manifest_text, manifest_version, manifest_magnitude,
     manifest_uint, manifest_scalar, manifest_fingerprint_valid, manifest_lower_hex, manifest_hash,
-    manifest_http, build_manifest_destroy, manifest_package, manifest_end, manifest_name_valid,
-    manifest_name_checksum, BuildOptionValue}
+    manifest_http, build_manifest_destroy, manifest_package, manifest_end, manifest_package_path_valid,
+    BuildOptionValue}
 import runtime_abi.{keel_rt_host_os, keel_rt_host_realpath, has_drive_root, path_dirname, path_basename, path_join, path_relative}
 import build_options
 import build_dag
@@ -284,62 +284,10 @@ fn fetch_restore(deps: Vec[ManifestDependency], sources: Vec[FetchGitSource], gr
         }; i += 1
     }
 }
-fn fetch_package_name_valid(name: String) -> bool {
-    if name.len > 128 { return false }
-    let mut start = 0
-    let mut i = 0
-    while i <= name.len {
-        if i == name.len || build_text_at(name, i) == 47 {
-            if !manifest_name_valid(build_text_slice(name, start, i)) { return false }
-            start = i + 1
-        }
-        i += 1
-    }
-    return true
-}
-
-fn fetch_package_fingerprint(name: String, original: u64) -> u64 {
-    return if original == 0 { 0 } else { (original & 18446744069414584320) | manifest_name_checksum(name) }
-}
-
-// The shared manifest parser validates identifiers. Present the first path
-// component to it and restore the canonical identity after structural validation.
-fn fetch_stage_package_name(r: ManifestReader, record: ManifestNode, field: String) -> Result[String, String] {
-    let mut i = 0
-    let mut name_id = -1
-    let mut fingerprint_id = -1
-    while i < record.keys.len() {
-        let key = record.keys.index_get(i)
-        if key == field { name_id = record.children.index_get(i) }
-        if key == "fingerprint" { fingerprint_id = record.children.index_get(i) }
-        i += 1
-    }
-    if name_id < 0 { return Ok("") }
-    let mut name = r.nodes.index_get(name_id)
-    let path = name.text
-    if name.kind != 2 || !build_text_contains(path, "/") { return Ok("") }
-    if !fetch_package_name_valid(path) { return Err("invalid canonical package path " + path) }
-    let mut slash = 0
-    while build_text_at(path, slash) != 47 { slash += 1 }
-    name.text = build_text_slice(path, 0, slash)
-    r.nodes.set(name_id, name)
-    if fingerprint_id >= 0 {
-        let original = try manifest_uint(r, fingerprint_id)
-        if original != 0 && !manifest_fingerprint_valid(path, original) { return Err("fingerprint checksum mismatch for " + path) }
-        let mut fingerprint = r.nodes.index_get(fingerprint_id)
-        let value = fetch_package_fingerprint(name.text, original)
-        fingerprint.text = f"{value}"
-        r.nodes.set(fingerprint_id, fingerprint)
-    }
-    return Ok(path)
-}
-
 pub fn parse_fetch_manifest(text: String) -> Result[FetchManifest, String] {
     let r = manifest_reader(text, "keel.mod"); defer manifest_reader_destroy(r)
     let id = try fetch_value(r, 0); try manifest_end(r); let root = try manifest_require(r, id, 0, "package record")
     let sources = Vec[FetchGitSource].new(); let mut success = false; defer { if !success { sources.destroy() } }
-    let paths = Vec[ManifestEntry].new(); defer paths.destroy()
-    let package_path = try fetch_stage_package_name(r, root, "name")
     let mut g = 0
     while g < root.keys.len() {
         let group = root.keys.index_get(g)
@@ -347,8 +295,6 @@ pub fn parse_fetch_manifest(text: String) -> Result[FetchManifest, String] {
             let items = try manifest_require(r, root.children.index_get(g), 0, "dependencies record"); let mut d = 0
             while d < items.keys.len() {
                 let dep_id = items.children.index_get(d); let node = try manifest_require(r, dep_id, 0, "dependency record")
-                let path = try fetch_stage_package_name(r, node, "package")
-                if path != "" { paths.push(ManifestEntry { name: group + ":" + items.keys.index_get(d), value: path }) }
                 let mut git = -1; let mut selector = -1; let mut has_path = false; let mut j = 0
                 while j < node.keys.len() { let key = node.keys.index_get(j)
                     if key == "git" { git = j }; if key == "path" || key == "url" { has_path = true }
@@ -376,25 +322,7 @@ pub fn parse_fetch_manifest(text: String) -> Result[FetchManifest, String] {
             }
         }; g += 1
     }
-    let mut manifest = try manifest_package(r, id, 0)
-    if package_path != "" {
-        manifest.name = package_path
-        manifest.fingerprint = fetch_package_fingerprint(package_path, manifest.fingerprint)
-    }
-    for group in ["deps", "build_deps", "dev_deps"] {
-        let deps = if group == "deps" { manifest.deps } else if group == "build_deps" { manifest.build_deps } else { manifest.dev_deps }
-        for i in 0..deps.len() {
-            let mut dep = deps.index_get(i)
-            for path in paths {
-                if path.name == group + ":" + dep.alias {
-                    dep.package = path.value
-                    dep.fingerprint = fetch_package_fingerprint(path.value, dep.fingerprint)
-                    deps.set(i, dep)
-                    break
-                }
-            }
-        }
-    }
+    let manifest = try manifest_package(r, id, 0)
     fetch_restore(manifest.deps, sources, "deps"); fetch_restore(manifest.build_deps, sources, "build_deps"); fetch_restore(manifest.dev_deps, sources, "dev_deps")
     success = true; return Ok(FetchManifest { manifest: manifest, git_sources: sources })
 }
@@ -515,7 +443,7 @@ fn fetch_decode_entry(r: ManifestReader, id: i64) -> Result[FetchLockEntry, Stri
             }
         } else { return Err("unknown lock package field `" + key + "`") }; i += 1
     }
-    if !fetch_package_name_valid(entry.name) || !version || entry.hash == "" { return Err("package requires a valid name, version and BLAKE3 hash") }
+    if !manifest_package_path_valid(entry.name) || !version || entry.hash == "" { return Err("package requires a valid name, version and BLAKE3 hash") }
     if entry.fingerprint != 0 && !manifest_fingerprint_valid(entry.name, entry.fingerprint) { return Err("invalid package fingerprint") }
     entry = try fetch_lock_source(entry); fetch_sort_text(entry.capabilities); success = true; return Ok(entry)
 }
