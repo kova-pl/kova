@@ -259,6 +259,7 @@ pub fn total() -> i64 {
         rejects_legacy_paths(compiler, env, Path(directory).resolve())
     declared_x_precedence(compiler, env, work)
     implicit_build_entry(compiler, env, work)
+    rejects_legacy_build_roots(compiler, env, work)
 
 
 def rejects_legacy_paths(compiler, env, work):
@@ -329,6 +330,31 @@ pub fn build(b: i64) -> void {}
     invoke(compiler, env, app, "build")
     executable = app / "kova-out/bin" / ("implicit_entry.exe" if os.name == "nt" else "implicit_entry")
     assert executable.is_file(), executable
+
+
+def rejects_legacy_build_roots(compiler, env, work):
+    app = work / "legacy-build-roots"
+    manifest = 'Mod { name: "legacy_build_roots" }\n'
+    write(app, "mod.kova", manifest)
+    write(app, "src/main.keel", "package legacy_build_roots\nfn main() -> i64 { 0 }\n")
+    write(app, "build.kova", """import std.build.{Build}
+pub fn build(mut b: Build) -> void {
+    let exe = b.add_exe("legacy_build_roots", b.path("src/main.keel"))
+    b.install_artifact(exe)
+}
+""")
+    expected = "unsupported compile root extension: expected .kova source: "
+    invoke(compiler, env, app, "build", status=None, diagnostic=expected + "src/main.keel")
+
+    write(app, "build.kova", """import std.build.{Build}
+pub fn build(mut b: Build) -> void {
+    let files = b.add_write_files()
+    let generated = files.add("generated.keel", "fn main() -> i64 { 0 }")
+    let exe = b.add_exe("legacy_build_roots", generated)
+    b.install_artifact(exe)
+}
+""")
+    invoke(compiler, env, app, "build", status=None, diagnostic=expected + "generated.keel")
 
 
 def wasm(compiler, env, work):

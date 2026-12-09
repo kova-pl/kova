@@ -668,7 +668,11 @@ fn script_named(e: ScriptEvaluator, name: String) -> i64 {
     let id = script_add_step(e, "aggregate", name, "", false); e.result.targets.push(ScriptTarget { name: name, step: id }); return id
 }
 fn script_compile_kind(kind: String) -> bool { return kind == "exe" || kind == "lib" || kind == "test" || kind == "bench" }
-fn script_compile(e: ScriptEvaluator, kind: String, name: String, root: ScriptValue, target: String, optimize: String, shared: bool) -> i64 {
+fn script_compile(e: ScriptEvaluator, kind: String, name: String, root: ScriptValue, target: String,
+    optimize: String, shared: bool, offset: i64) -> Result[i64, String] {
+    if !build_text_ends(root.text, e.extension) {
+        return Err(script_diagnostic(e.script, offset, "unsupported compile root extension: expected .kova source: " + root.text))
+    }
     let suffix = if kind != "lib" { "" } else if !shared { ".a" } else if build_text_contains(target, "-macos-") { ".dylib" }
         else if build_text_contains(target, "-windows-") { ".dll" } else { ".so" }
     let id = script_add_step(e, kind, "compile:" + kind + ":" + name, e.cache + "/" + kind + "/" + name + suffix, false)
@@ -679,7 +683,7 @@ fn script_compile(e: ScriptEvaluator, kind: String, name: String, root: ScriptVa
         i = 0; while i < e.manifest.dev_deps.len() { let dep = e.manifest.dev_deps.index_get(i); script_entry(step.packages, dep.alias, dep.package); i += 1 }
     }
     if e.state.index_get(4) == -1 && (kind == "exe" || kind == "lib") { e.state.set(4, id); e.state.set(5, id) }
-    else if e.state.index_get(5) == -1 { e.state.set(5, id) }; return id
+    else if e.state.index_get(5) == -1 { e.state.set(5, id) }; return Ok(id)
 }
 fn script_install(e: ScriptEvaluator, path: ScriptValue, destination: String) -> i64 { let id = script_add_step(e, "install", "install:" + destination, destination, false)
     let mut step = e.result.steps.index_get(id); step.root = path.text; e.result.steps.set(id, step)
@@ -744,7 +748,8 @@ fn script_builder_call(e: ScriptEvaluator, n: BuildScriptNode, method: BuildScri
             return Ok(script_value(e, "step", "", id))
         }
         let kind = build_text_slice(name, 4, name.len)
-        return Ok(script_value(e, "step", "", script_compile(e, kind, label, root, target, optimize, linkage == "dynamic")))
+        let id = try script_compile(e, kind, label, root, target, optimize, linkage == "dynamic", n.offset)
+        return Ok(script_value(e, "step", "", id))
     }
     if name == "add_run_artifact" && args.len() == 1 && a.kind == "step" {
         let source = e.result.steps.index_get(a.number)
@@ -1014,7 +1019,7 @@ fn build_script_evaluate_mode(script: BuildScript, manifest: BuildManifest, targ
     if state.index_get(2) == 1 && result.steps.is_empty() {
         let root = if implicit_entry != "" { implicit_entry } else { "src/main" + e.extension }
         let source = result.values.index_get(script_value(e, "path", root, -1))
-        let id = script_compile(e, "exe", manifest.name, source, e.target, "", false)
+        let id = try script_compile(e, "exe", manifest.name, source, e.target, "", false, function.offset)
         let path = result.values.index_get(script_value(e, "path", result.steps.index_get(id).output, id)); let _install = script_install(e, path, e.output + "/bin/" + manifest.name)
     }
     try script_graph_validate(e)
