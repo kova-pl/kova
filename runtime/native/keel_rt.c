@@ -779,11 +779,6 @@ static void restore_legacy_mem(void* ctx, keel_cleanup_reason_t reason) {
     --current_scopes()->mem_depth;
 }
 
-static void restore_legacy_ctx(void* ctx, keel_cleanup_reason_t reason) {
-    restore_ctx(ctx, reason);
-    --current_scopes()->ctx_depth;
-}
-
 static void restore_legacy_err(void* ctx, keel_cleanup_reason_t reason) {
     restore_err(ctx, reason);
     --current_scopes()->err_depth;
@@ -988,33 +983,11 @@ char* keel_rt_alloc_cstr(size_t len) {
     return keel_chunk_mgr_alloc_bytes((keel_chunk_mgr_t*)arena, len + 1);
 }
 
-void keel_ctx_push(uint64_t type_id, const void* ptr) {
-    keel_scope_stacks_t* scopes = current_scopes();
-    if (scopes->ctx_depth == KEEL_SCOPE_CTX_MAX) keel_trap("context stack overflow");
-    keel_legacy_ctx_evidence_t* entry = &scopes->legacy_ctx[scopes->ctx_depth++];
-    entry->entry = (keel_ctx_evidence_t){type_id, ptr};
-    evidence_push(&scopes->ctx_top, &entry->binding.frame, &entry->binding.cleanup,
-                  &entry->entry, restore_legacy_ctx);
-}
-
-void keel_ctx_pop(uint64_t type_id) {
-    keel_scope_stacks_t* scopes = current_scopes();
-    if (!scopes->ctx_depth) return;
-    keel_legacy_ctx_evidence_t* entry = &scopes->legacy_ctx[scopes->ctx_depth - 1];
-    if (scopes->ctx_top == &entry->binding.frame && entry->entry.type_id == type_id) {
-        evidence_pop(&entry->binding.frame, &entry->binding.cleanup);
-    }
-}
-
 const void* keel_evidence_manager_get(uint64_t slot) {
     if (slot == 0 || slot > 11) return NULL;
-    return keel_ctx_get(slot);
-}
-
-const void* keel_ctx_get(uint64_t type_id) {
     for (keel_evidence_frame_t* frame = current_scopes()->ctx_top; frame; frame = frame->prev) {
         const keel_ctx_evidence_t* entry = frame->payload;
-        if (entry->type_id == type_id) return entry->value;
+        if (entry->type_id == slot) return entry->value;
     }
     return NULL;
 }

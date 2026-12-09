@@ -191,18 +191,12 @@ typedef struct keel_context_frame {
 /* The old push ABI has no caller-provided storage. Reserve its original
  * capacities with the execution, and use stack nodes for the new ABI. */
 #define KEEL_SCOPE_MEM_MAX 128
-#define KEEL_SCOPE_CTX_MAX 256
 #define KEEL_ERR_MGR_MAX 32
 
 typedef struct {
     keel_evidence_frame_t frame;
     keel_cleanup_node_t cleanup;
 } keel_evidence_binding_t;
-
-typedef struct {
-    keel_evidence_binding_t binding;
-    keel_ctx_evidence_t entry;
-} keel_legacy_ctx_evidence_t;
 
 typedef struct {
     keel_evidence_binding_t binding;
@@ -217,10 +211,8 @@ typedef struct {
     keel_evidence_frame_t* err_top;
     keel_evidence_frame_t* task_top;
     size_t mem_depth;
-    size_t ctx_depth;
     size_t err_depth;
     keel_evidence_binding_t legacy_mem[KEEL_SCOPE_MEM_MAX];
-    keel_legacy_ctx_evidence_t legacy_ctx[KEEL_SCOPE_CTX_MAX];
     keel_legacy_err_evidence_t legacy_err[KEEL_ERR_MGR_MAX];
 } keel_scope_stacks_t;
 

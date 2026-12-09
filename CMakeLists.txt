@@ -1465,6 +1465,9 @@ if(KEEL_PREBUILT_STAGE1_COMPILER)
     keel_stage_cached_file("${KEEL_PREBUILT_STAGE1_COMPILER}" "${_keel_stage1_exe}")
 else()
 if(KEEL_BOOTSTRAP_FROM_SEED)
+    add_library(keel_seed_context_compat OBJECT bootstrap/seed_context_compat.c)
+    target_include_directories(keel_seed_context_compat PRIVATE runtime/abi/include)
+    keel_enable_warnings(keel_seed_context_compat)
     set(_keel_seed_obj "${_keel_seed_dir}/seed.o")
     add_custom_command(
         OUTPUT "${_keel_seed_exe}"
@@ -1472,8 +1475,9 @@ if(KEEL_BOOTSTRAP_FROM_SEED)
         COMMAND "${CMAKE_COMMAND}" -E make_directory "${_keel_seed_dir}"
         COMMAND "$<TARGET_FILE:kova-seed-boot>" "${KEEL_BOOTSTRAP_SEED}" "${_keel_seed_exe}" "${_keel_seed_obj}"
                 --opt=0 --
-                ${_keel_seed_link_before} "${_keel_seed_obj}" "@${_keel_backend_rsp}" "${_keel_seed_link_after}"
-        DEPENDS kova-seed-boot "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}" ${_keel_seed_dll}
+                ${_keel_seed_link_before} "${_keel_seed_obj}" $<TARGET_OBJECTS:keel_seed_context_compat>
+                "@${_keel_backend_rsp}" "${_keel_seed_link_after}"
+        DEPENDS kova-seed-boot $<TARGET_OBJECTS:keel_seed_context_compat> "${KEEL_BOOTSTRAP_SEED}" "${_keel_backend_rsp}" ${_keel_seed_dll}
         COMMAND_EXPAND_LISTS
         VERBATIM
         COMMENT "Materializing Stage-1 from portable LLVM bitcode"
