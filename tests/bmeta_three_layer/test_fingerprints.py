@@ -138,6 +138,32 @@ pub fn accept(_item: *const Payload) {}
         source = SOURCE.replace("    let _number = helper(1)\n", "")
         self.assertEqual(self.emit(source_text=source), self.emit(increment="2", source_text=source))
 
+    def test_same_named_methods_on_different_receivers_change_l2_when_swapped(self):
+        source = """\
+package upstream
+struct A { number: i64 }
+struct B { number: i64 }
+
+impl A {
+    fn helper(self) -> i64 { return self.number + A_INCREMENT }
+}
+impl B {
+    fn helper(self) -> i64 { return self.number + B_INCREMENT }
+}
+
+pub fn generic[T](value: T) -> T {
+    let a = A { number: 0 }
+    let b = B { number: 0 }
+    let _sum = a.helper() + b.helper()
+    return value
+}
+"""
+        old = self.emit(source_text=source.replace("A_INCREMENT", "1").replace("B_INCREMENT", "2"))["bmeta_layers"]
+        new = self.emit(source_text=source.replace("A_INCREMENT", "2").replace("B_INCREMENT", "1"))["bmeta_layers"]
+        self.assertEqual(old["l1_public_contract"], new["l1_public_contract"])
+        self.assertNotEqual(old["l2_private_impl_summary"], new["l2_private_impl_summary"])
+        self.assertEqual(old["l3_entry_abi"], new["l3_entry_abi"])
+
 
 if __name__ == "__main__":
     unittest.main()
