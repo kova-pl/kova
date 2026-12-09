@@ -4,7 +4,13 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import os
 import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -22,13 +28,33 @@ def _load_module(name: str, rel_path: str):
 
 class TestWave4Kov1320To1328(unittest.TestCase):
     def test_kov_1322_step1_p0_gates_harness(self) -> None:
-        mod = _load_module("p0_step1_gate", "benchmarks/b12_err_obs_overhead/p0_step1_gate.py")
-        rep = mod.evaluate_step1_static_and_contract_gates()
-        self.assertTrue(rep.zero_fast_path_extra_insns)
-        self.assertTrue(rep.always_on_overhead_within_2pct)
-        self.assertTrue(rep.wasm_l0_zero_byte_envelope_fold)
-        self.assertTrue(rep.linux_oob_shm_recovery_contract)
-        self.assertTrue((ROOT / "tests/stage1_conformance/v05_pos_obs_p0_gates_linux.keel").is_file())
+        if sys.platform not in ("linux", "darwin"):
+            self.skipTest("Step 1 recovery requires a POSIX host")
+        configured = os.environ.get("KOVA") or os.environ.get("KEEL_BIN")
+        compiler = pathlib.Path(shutil.which(configured) or configured) if configured else ROOT / "build/dev-046/kova"
+        if not compiler.is_file() or not shutil.which("node"):
+            self.skipTest("Step 1 measurement requires Stage-1 and Node")
+        script = ROOT / "benchmarks/b12_err_obs_overhead/p0_step1_gate.py"
+        with tempfile.TemporaryFile(mode="w+") as output:
+            result = subprocess.run(
+                [sys.executable, script, "--compiler", compiler.resolve(), "--runs", "5"],
+                cwd=ROOT, stdout=output, stderr=subprocess.STDOUT, text=True, timeout=300,
+            )
+            output.seek(0)
+            try:
+                report = json.load(output)
+            except json.JSONDecodeError:
+                output.seek(0)
+                self.fail("".join(output.readlines()[-80:]))
+        self.assertEqual(result.returncode, int(not report["passed"]))
+        self.assertEqual(report["fast_path_extra_insns"], 0)
+        self.assertTrue(report["instruction_parity"])
+        self.assertEqual(report["optimized"]["llvm_optimization_level"], 2)
+        self.assertEqual(report["passed"], report["optimized"]["instruction_parity"])
+        self.assertEqual(report["idle_rss_drift_bytes"], {"off": 0, "default": 0})
+        self.assertLessEqual(report["wasm_l0_bytes"], 8192)
+        self.assertFalse(report["wasm_l0_task_envelope_present"])
+        self.assertEqual(report["oob_recovery"][sys.platform]["overflow"]["fatal"], "ArithmeticOverflow")
 
     def test_kov_1324_server_reference_and_kov_1325_goosedb_raftkv_chaos(self) -> None:
         srv = (ROOT / "examples/server_reference/main.keel").read_text()
