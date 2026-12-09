@@ -88,7 +88,13 @@ endfunction()
 
 function(keel_toolchain_cache kind filename language)
     cmake_parse_arguments(CACHE "FINGERPRINT_ONLY" "" "INPUTS;OPTIONS" ${ARGN})
-    set(inputs ${CACHE_INPUTS} "${CMAKE_CURRENT_FUNCTION_LIST_FILE}" "${_keel_toolchain_cache_script}")
+    set(inputs "")
+    foreach(input IN ITEMS ${CACHE_INPUTS} "${CMAKE_CURRENT_FUNCTION_LIST_FILE}" "${_keel_toolchain_cache_script}")
+        # A file can be reached through both LLVM's include directory and
+        # an SDK-relative libc++ include path. Ninja collapses ".." in both.
+        cmake_path(NORMAL_PATH input OUTPUT_VARIABLE normalized)
+        list(APPEND inputs "${normalized}")
+    endforeach()
     list(REMOVE_DUPLICATES inputs)
     list(SORT inputs)
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${inputs})
