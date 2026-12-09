@@ -634,6 +634,27 @@ def test_check_without_text_kir(work, env):
     assert run([*sema, *with_kir], work, env).stdout == snapshot
 
 
+def test_check_diagnostic_parity(work, env):
+    tests = Path(__file__).resolve().parent
+    fixtures = {
+        "stage1_conformance/neg_sema_type.keel": "E0202",
+        "stage1_conformance/core_i5_neg_move_defer.keel": "E0208",
+        "stage1_conformance/core_i6_neg_no_alloc.keel": "E0219",
+        "conformance/effect_bc03_callback_negative.keel": "E0238",
+        "stage1_conformance/v05_neg_bind_unique_target_e0935.keel": "E0935",
+        "stage1_conformance/core_i5_neg_view_escape.keel": "E0936",
+        "stage1_conformance/v05_neg_bind_mut_forbidden_e0995.keel": "E0995",
+    }
+    env = {**env, "KEEL_FRONTEND_CACHE": "0"}
+    for fixture, code in fixtures.items():
+        command = [compiler, "check", tests / fixture, "--json"]
+        checked = run(command, work, env, expect=1)
+        materialized = run([*command, f"--emit-kir={work / 'negative.kir'}"], work, env, expect=1)
+        assert (checked.stdout, checked.stderr) == (materialized.stdout, materialized.stderr), fixture
+        diagnostics = json.loads(checked.stdout)["diagnostics"]
+        assert any(item["severity"] == "error" and item["code"] == code for item in diagnostics), diagnostics
+
+
 def test_check_snapshot_cache(work, env):
     root = work / "check-snapshot"
     source = root / "main.keel"
@@ -769,6 +790,7 @@ with tempfile.TemporaryDirectory(prefix="keel-native-test-") as directory:
     test_package_patch_builtin_shadowing(work, env)
     test_package_patch_json_diagnostics(work, env)
     test_check_without_text_kir(work, env)
+    test_check_diagnostic_parity(work, env)
     test_check_snapshot_cache(work, env)
     test_check_metadata_cache_key(work, env)
     test_scc_package_planning(work, env)
