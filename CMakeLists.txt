@@ -49,6 +49,8 @@ set(KEEL_PREBUILT_STAGE1_OBJECTS "" CACHE PATH "Directory of verified Stage-1 li
 set(KEEL_PREBUILT_RUNTIME_CORE_DIR "" CACHE PATH "Directory of the verified Kova runtime archive")
 set(KEEL_RUNTIME_CORE_PRODUCER_KEY "" CACHE STRING "Cache key of the compiler producing the Kova runtime")
 
+set(_keel_backend_candidate "${KEEL_BOOTSTRAP_BACKEND_RSP}")
+set(_keel_prebuilt_backend_inputs "")
 if(KOVA_PREBUILT_COMPILER AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     if(KOVA_BOOTSTRAP AND NOT KOVA_BOOTSTRAP STREQUAL KOVA_PREBUILT_COMPILER)
         message(FATAL_ERROR "KOVA_PREBUILT_COMPILER and KOVA_BOOTSTRAP select different compilers")
@@ -58,8 +60,25 @@ if(KOVA_PREBUILT_COMPILER AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
     if(NOT KEEL_BOOTSTRAP_BACKEND_RSP AND NOT KEEL_CACHE_STAGE1_OBJECTS AND NOT KEEL_SHARED_LLVM_BRIDGE)
         get_filename_component(_keel_prebuilt_dir "${KOVA_PREBUILT_COMPILER}" DIRECTORY)
         if(EXISTS "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
-            set(KEEL_BOOTSTRAP_BACKEND_RSP "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
+            set(_keel_backend_candidate "${_keel_prebuilt_dir}/keel_backend_libs.rsp")
         endif()
+    endif()
+endif()
+
+if(_keel_backend_candidate)
+    include(cmake/KeelBootstrapBackend.cmake)
+    keel_read_bootstrap_backend("${_keel_backend_candidate}" _keel_prebuilt_backend_inputs _keel_backend_error)
+    if(NOT _keel_backend_error AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
+        keel_check_bootstrap_host_shims("${_keel_backend_candidate}" _keel_backend_error
+            ${_keel_prebuilt_backend_inputs})
+    endif()
+    if(NOT _keel_backend_error)
+        set(KEEL_BOOTSTRAP_BACKEND_RSP "${_keel_backend_candidate}")
+    elseif(KEEL_BOOTSTRAP_BACKEND_RSP)
+        message(FATAL_ERROR "${_keel_backend_error}")
+    else()
+        message(STATUS "${_keel_backend_error}. Building the native runtime with the prebuilt compiler.")
+        set(_keel_prebuilt_backend_inputs "")
     endif()
 endif()
 
@@ -1073,50 +1092,8 @@ list(JOIN _keel_std_sources "\n" _keel_std_source_list)
 file(CONFIGURE OUTPUT "${_keel_std_source_manifest}" CONTENT "@_keel_std_source_list@\n" @ONLY)
 set(_keel_bootstrap_source_deps ${_keel_stage1_sources} ${_keel_std_sources} "${_keel_std_source_manifest}")
 set(_keel_backend_rsp "${CMAKE_CURRENT_BINARY_DIR}/keel_backend_libs.rsp")
-set(_keel_prebuilt_backend_inputs "")
 if(KEEL_BOOTSTRAP_BACKEND_RSP)
-    if((NOT KOVA_BOOTSTRAP AND NOT KEEL_PREBUILT_STAGE1_COMPILER)
-       OR NOT EXISTS "${KEEL_BOOTSTRAP_BACKEND_RSP}"
-       OR IS_DIRECTORY "${KEEL_BOOTSTRAP_BACKEND_RSP}")
-        message(FATAL_ERROR
-            "KEEL_BOOTSTRAP_BACKEND_RSP requires an existing response file and KOVA_BOOTSTRAP or KEEL_PREBUILT_STAGE1_COMPILER")
-    endif()
     set(_keel_backend_rsp "${KEEL_BOOTSTRAP_BACKEND_RSP}")
-    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_keel_backend_rsp}")
-    file(STRINGS "${_keel_backend_rsp}" _keel_unexpanded_link_entries REGEX "\\$<" LIMIT_COUNT 1)
-    if(NOT "${_keel_unexpanded_link_entries}" STREQUAL "")
-        message(FATAL_ERROR "Unexpanded generator expression in ${_keel_backend_rsp}")
-    endif()
-    # The backend reads one optionally quoted linker argument per line.
-    file(STRINGS "${_keel_backend_rsp}" _keel_backend_entries ENCODING UTF-8)
-    set(_keel_skip_backend_entry OFF)
-    foreach(_entry IN LISTS _keel_backend_entries)
-        if(_entry STREQUAL "" OR _entry STREQUAL "\"\"")
-            continue()
-        endif()
-        if(_entry MATCHES "^\"")
-            separate_arguments(_argument UNIX_COMMAND "${_entry}")
-            list(GET _argument 0 _entry)
-        endif()
-        if(_keel_skip_backend_entry)
-            set(_keel_skip_backend_entry OFF)
-        elseif(_entry MATCHES "^(-l|-L|-F|--library-path|-rpath|-rpath-link|-framework|-weak_framework)$")
-            set(_keel_skip_backend_entry ON)
-        elseif(NOT _entry MATCHES "^-" AND NOT (WIN32 AND _entry MATCHES "^/[A-Za-z][A-Za-z0-9_-]*(:|$)"))
-            # Resolve relative paths from the bootstrap command's working directory.
-            get_filename_component(_path "${_entry}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
-            string(TOLOWER "${_entry}" _entry_lower)
-            # Keep file dependencies even when restored after configure. On Windows,
-            # a bare .lib name can come from the linker search path. Use an explicit
-            # path to track a local .lib that is absent at configure time.
-            if(NOT IS_DIRECTORY "${_path}" AND
-               (EXISTS "${_path}" OR _entry MATCHES "[/\\\\]" OR
-                (_entry_lower MATCHES "\\.(a|lib|o|obj|so(\\.[0-9]+)*|dylib|tbd|dll)$" AND
-                 NOT (WIN32 AND _entry_lower MATCHES "\\.lib$"))))
-                list(APPEND _keel_prebuilt_backend_inputs "${_path}")
-            endif()
-        endif()
-    endforeach()
 endif()
 set(_keel_stage1_bootstrap_env
     "${CMAKE_COMMAND}" -E env "KEEL_BACKEND_RSP=${_keel_backend_rsp}"
