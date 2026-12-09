@@ -5,7 +5,7 @@ import host_codegen_backend
 import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
-import llvm_ir_lower.{LIL_LIBC_MODE, LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
+import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
 import target_abi.{lil_c_native_data_layout}
 import host_project_build
 import host_obs_cli
@@ -86,7 +86,8 @@ fn stage1_compiler_options(plan: DriverCommandPlan) -> CliOptions {
     opts.target = driver_option(plan, "--target") ?? { "" }
     opts.backend = driver_option(plan, "--backend") ?? { "llvm" }
     opts.wasm_bridge_full = driver_option(plan, "--wasm-bridge") == Some("full")
-    opts.workspace = HpbWorkspaceScope { all: driver_has_option(plan, "--workspace"),
+    opts.libc_mode = driver_option(plan, "--libc") ?? ""
+    opts.workspace = HpbWorkspaceScope { libc_mode: opts.libc_mode, all: driver_has_option(plan, "--workspace"),
         packages: driver_option_lines(plan, "-p") + driver_option_lines(plan, "--package") }
     opts.wasm_chunks = driver_option(plan, "--wasm-chunks") ?? { "single" }
     opts.wasm_debug = driver_has_option(plan, "--wasm-debug")
@@ -156,17 +157,15 @@ fn stage1_dispatch_compiler(plan: DriverCommandPlan) -> i64 {
     }
     let opts = stage1_compiler_options(plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
-    with (LIL_LIBC_MODE: driver_option(plan, "--libc") ?? { "" }) {
-        return host_noop_build(plan, || { return stage1_compile_command(plan.command, opts) })
-    }
+    return host_noop_build(plan, || { return stage1_compile_command(plan.command, opts) })
 }
 
-fn stage1_compile_command(command: String, opts: CliOptions) -> i64 {
+fn stage1_compile_command(command: String, mut opts: CliOptions) -> i64 {
     let report = host_begin_build_timings()
     defer host_close_build_timings(report)
-    with (STAGE1_BUILD_TIMINGS: report, LIL_CACHE_SERVICES: hcc_cache_services(), LIL_CACHE_OVERRIDE: opts.global_cache_dir) {
-        return stage1_compile_command_with_timings(command, opts, report)
-    }
+    opts.build_timings = Some(report)
+    opts.backend_cache = Some(hcc_cache_services())
+    return stage1_compile_command_with_timings(command, opts, report)
 }
 
 fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, report: HostBuildTimings) -> i64 {
@@ -220,7 +219,7 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
         }
         return 1
     }
-    if timings != 0 { timing_mark(timings, 1) }
+    if timings != 0 { timing_mark(opts.build_timings, timings, 1) }
     defer host_close_project(project)
     let count = host_project_input_count(project)
     if opts.depfile_path != "" && count != 1 && !opts.help {
@@ -266,10 +265,11 @@ fn stage1_compile_command_with_timings(command: String, mut opts: CliOptions, re
     }
     let depfile_targets = Vec[String].new()
     defer depfile_targets.destroy()
-    let mut result = with (STAGE1_WASM_SPLIT: codegen_project, STAGE1_DEPFILE_TARGETS: depfile_targets) {
-        build_engine_execute_project(count, opts.analysis_path != "",
-            |index: i64| { return compile_target(command, opts, project, index, timings) }, stage1_stderr)
-    }
+    opts.wasm_split_project = codegen_project
+    opts.depfile_targets = Some(depfile_targets)
+    let build_options = opts
+    let mut result = build_engine_execute_project(count, opts.analysis_path != "",
+        |index: i64| { return compile_target(command, build_options, project, index, timings) }, stage1_stderr)
     let depfile_sources = if opts.depfile_path == "" { Vec[String].new() } else { host_loaded_sources(project) }
     defer depfile_sources.destroy()
     if timings != 0 {
@@ -357,7 +357,7 @@ fn host_test_execute_aggregate(opts: CliOptions, project: i64, plan: TestBatchPl
     let staged = host_test_stage_batch(host_project_cache_dir(project), paths, plan, sources, host_project_modern(project)) catch {
         return -1
     }
-    let libc = context.get(LIL_LIBC_MODE) ?? ""
+    let libc = opts.libc_mode
     let variant = host_test_batch_variant(opts, libc)
     let cached = host_test_cached_image(staged.root, staged.aggregate_path, variant)
     if cached != "" {
@@ -491,7 +491,7 @@ fn stage1_check_source_snapshot(path: String, opts: CliOptions, project: i64) ->
     defer { let _width = unsafe { host_set_pointer_width(previous_width) } }
     if load_program(st, path, starts, project) && error_count(st) == 0 {
         if opts.syntax_only { parse_program_syntax(st, starts, false) }
-        else { let _kir = compile_program_to_kir(st, starts, 0, true) }
+        else { let _kir = compile_program_to_kir(st, starts, 0, true, None) }
     }
     let report = semantic_check_snapshot(st, !opts.syntax_only)
     return (report, error_count(st) == 0)
@@ -551,9 +551,7 @@ fn stage1_special(plan: DriverCommandPlan) -> i64 {
 fn stage1_compile_target(plan: DriverCommandPlan, project: i64, index: i64) -> i64 {
     let opts = stage1_compiler_options(plan)
     defer { unsafe { keel_buf_free(opts.definitions); keel_buf_free(opts.libraries) } }
-    with (LIL_LIBC_MODE: driver_option(plan, "--libc") ?? { "" }) {
-        return compile_target(plan.command, opts, project, index, 0)
-    }
+    return compile_target(plan.command, opts, project, index, 0)
 }
 
 fn stage1_analysis(path: String) -> Result[String, String] {

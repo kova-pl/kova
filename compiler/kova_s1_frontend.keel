@@ -5,7 +5,7 @@ import host_codegen_backend
 import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
-import llvm_ir_lower.{LIL_LIBC_MODE, LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
+import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
 import target_abi.{lil_c_native_data_layout}
 import host_project_build
 import host_obs_cli
@@ -76,12 +76,6 @@ extern "C" fn keel_llvm_bridge_worker_entry(request_path: String) -> i32
 
 extern "C" fn keel_rt_set_env(name: String, value: String)
 
-const STAGE1_WASM_SPLIT: Key[i64] = Key[i64] {}
-
-const STAGE1_BUILD_TIMINGS: Key[HostBuildTimings] = Key[HostBuildTimings] {}
-
-const STAGE1_DEPFILE_TARGETS: Key[Vec[String]] = Key[Vec[String]] {}
-
 fn stage1_frontend_overlays(project: i64) -> Vec[HostFrontendOverlay] {
     let project_overlays = host_project_overlays(project)
     defer project_overlays.destroy()
@@ -109,19 +103,19 @@ fn register_builtin(st: CompilerState, name: String, ret: i64, first: i64, secon
     let _id: i64 = reg_fn(st, name, ret, param_types, -1, 0)
 }
 
-fn timing_mark(timings: i64, index: i64) {
+fn timing_mark(build_timings: Option[HostBuildTimings], timings: i64, index: i64) {
     let now: i64 = unsafe { keel_monotonic_now_ns() }
     let previous: i64 = ivec_get(timings, 0)
     ivec_set(timings, index, ivec_get(timings, index) + (now - previous) / 1000)
     ivec_set(timings, 0, now)
-    if let Some(report) = context.get(STAGE1_BUILD_TIMINGS) {
+    if let Some(report) = build_timings {
         host_build_timing_span(report, index, previous - ivec_get(timings, 11), now - previous)
     }
 }
 
-fn backend_timing_span(timings: i64, start: i64) {
+fn backend_timing_span(build_timings: Option[HostBuildTimings], timings: i64, start: i64) {
     let now: i64 = unsafe { keel_monotonic_now_ns() }
-    if let Some(report) = context.get(STAGE1_BUILD_TIMINGS) {
+    if let Some(report) = build_timings {
         host_build_timing_span(report, 6, start - ivec_get(timings, 11), now - start)
     }
     ivec_set(timings, 0, now)
@@ -210,7 +204,7 @@ fn print_timings(timings: i64, json: bool) {
     print_timing_row("total           ", timing_value(timings, 10))
 }
 
-fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_result_only: bool) -> String {
+fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_result_only: bool, build_timings: Option[HostBuildTimings]) -> String {
     // Materialization keeps source anchors for verification and diagnostics.
     write_state_cell(st.emit_kir_locs, 1)
     if read_state_cell(st.structured_output) != 0 && read_state_cell(st.check_only) == 0 {
@@ -267,9 +261,9 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_re
     if error_count(st) != 0 {
         return ""
     }
-    if timings != 0 { timing_mark(timings, 3) }
+    if timings != 0 { timing_mark(build_timings, timings, 3) }
     fold_comptime_constants(st)
-    if timings != 0 { timing_mark(timings, 4) }
+    if timings != 0 { timing_mark(build_timings, timings, 4) }
     validate_schema_fields(st)
     validate_schema_applications(st)
     generate_recipes(st)
@@ -377,7 +371,7 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_re
     buf_push_str(read_state_cell(st.kir_buf), program)
     if error_count(st) != 0 { return "" }
     write_state_cell(st.snapshot_body_complete, 1)
-    if timings != 0 { timing_mark(timings, 5) }
+    if timings != 0 { timing_mark(build_timings, timings, 5) }
     let kir = buf_as_str(read_state_cell(st.kir_buf))
     return if check_result_only { kir } else { kir_deduplicate_locations(kir) }
 }
@@ -385,6 +379,11 @@ fn compile_program_to_kir(st: CompilerState, starts: i64, timings: i64, check_re
 // ── CLI Driver ────────────────────────────────────────────────────────────────
 
 struct CliOptions {
+    build_timings: Option[HostBuildTimings] = None,
+    depfile_targets: Option[Vec[String]] = None,
+    wasm_split_project: i64 = 0,
+    libc_mode: String = "",
+    backend_cache: Option[LilCacheServices] = None,
     input: String,
     output: String,
     depfile_path: String,
@@ -679,7 +678,7 @@ fn stage1_analyze_project_snapshot(entry_path: String, project: i64, overlay_han
     let starts: i64 = ivec_new()
     if load_program(st, entry_path, starts, project) {
         if error_count(st) == 0 {
-            let _kir: String = compile_program_to_kir(st, starts, 0, false)
+            let _kir: String = compile_program_to_kir(st, starts, 0, false, None)
         }
     }
     if is_check_only { return semantic_check_snapshot(st, want_lints) }

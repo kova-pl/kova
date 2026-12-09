@@ -5,7 +5,7 @@ import host_codegen_backend
 import direct_aarch64.{DIRECT_AARCH64_LINUX, direct_aarch64_linux_target, direct_aarch64_object}
 import direct_wasm32.{direct_wasm32_object}
 import host_codegen_cache
-import llvm_ir_lower.{LIL_LIBC_MODE, LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
+import llvm_ir_lower.{LilBackendOptions, LilBackend, LilInspectOptions, lil_backend_destroy, lil_backend_emit_native_object, lil_backend_inspect_kir_target, lil_backend_last_timing_us, lil_backend_link_wasm_kir_ex}
 import target_abi.{lil_c_native_data_layout}
 import host_project_build
 import host_obs_cli
@@ -105,13 +105,13 @@ fn compile_input(in_path: String, project: i64, testing: bool, opts: CliOptions,
     let previous_width: i64 = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut kir: String = ""
     if load_program(st, in_path, starts, project) {
-        if timings != 0 { timing_mark(timings, 2) }
+        if timings != 0 { timing_mark(opts.build_timings, timings, 2) }
         if opts.syntax_only || opts.dump_ast {
             parse_program_syntax(st, starts, opts.dump_ast)
         }
         if error_count(st) == 0 {
             if opts.syntax_only { kir = "syntax checked" }
-            else { kir = compile_program_to_kir(st, starts, timings, check_result_only) }
+            else { kir = compile_program_to_kir(st, starts, timings, check_result_only, opts.build_timings) }
         }
     }
     // Analysis-only callers retain unreachable forms for lint warnings. KIR
@@ -264,7 +264,7 @@ fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String,
                     defer contents.destroy()
                     if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
                     direct_backend_note(opts, "direct (aarch64 ELF64)")
-                    if timings != 0 { backend_timing_span(timings, started) }
+                    if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
                     return 0
                 },
                 Err(reason) => { direct_backend_note(opts, "direct -> llvm (" + reason + ")") },
@@ -275,25 +275,27 @@ fn stage1_emit_native_object(opts: CliOptions, backend: LilBackend, kir: String,
     }
     if unsafe { host_create_output_directory(output) } != 0 { return 1 }
     let status = host_kir_status(lil_backend_emit_native_object(backend, kir, output, LilBackendOptions {
+        libc_mode: opts.libc_mode,
         target: opts.target, opt_level: opts.opt_level, verify_llvm: opts.verify_llvm,
         release_symbols: opts.release_symbols == "line-tables", export_only: opts.export_only,
     }))
     if timings != 0 {
-        backend_timing_span(timings, started)
+        backend_timing_span(opts.build_timings, timings, started)
         capture_backend_timings(timings, backend)
     }
     return status
 }
 
 fn compile_target(command: String, opts: CliOptions, project: i64, index: i64, timings: i64) -> i64 {
-    let backend = host_create_llvm_backend()
+    let mut backend = host_create_llvm_backend()
+    backend.cache_services = opts.backend_cache
     defer lil_backend_destroy(backend)
     return compile_target_with_backend(command, opts, project, index, timings, backend)
 }
 
 fn stage1_record_depfile_target(status: i64, opts: CliOptions, output: String) -> i64 {
     if status != 0 || opts.depfile_path == "" { return status }
-    if let Some(targets) = context.get(STAGE1_DEPFILE_TARGETS) {
+    if let Some(targets) = opts.depfile_targets {
         if targets.len() == 0 { targets.push(output) }
     }
     return status
@@ -349,7 +351,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     }
     let uses_codegen_project = opts.wasm_chunks == "layered" || opts.wasm_trace ||
         opts.obs_anchors != "" || opts.verify_perf_lock || opts.probe != ""
-    let split_project = context.get(STAGE1_WASM_SPLIT) ?? { 0 }
+    let split_project = opts.wasm_split_project
     let codegen_project = if uses_codegen_project && split_project == 0 {
         stage1_codegen_project(project)
     } else { split_project }
@@ -371,7 +373,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         } else { opts.output }
         let status: i64 = unsafe { hcd_wasm_chunks(hcb_hooks(), codegen_project, input, opts.target, opts.opt_level,
             output, flag(str_eq(command, "build")), opts.wasm_static_manifest, opts.wasm_base_url, flag(opts.wasm_debug), kir, snapshot) }
-        if timings != 0 { backend_timing_span(timings, started) }
+        if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
         return stage1_record_depfile_target(status, opts, output)
     }
 
@@ -382,6 +384,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     let inspect_ir: bool = opts.emit_llvm || opts.dump_ir || !str_eq(opts.graph, "")
     if inspect_ir {
         let inspected = lil_backend_inspect_kir_target(backend, kir, LilBackendOptions {
+            libc_mode: opts.libc_mode,
             opt_level: opts.opt_level, target: opts.target, wasm_debug: opts.wasm_debug,
         }, LilInspectOptions { emit_llvm: opts.emit_llvm, dump_ir: opts.dump_ir, graph_format: opts.graph }) catch message {
             cli_error(message)
@@ -445,7 +448,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
                         defer contents.destroy()
                         if !hcd_write_atomic(output, contents) { cli_error("cannot write " + output); return 2 }
                         direct_backend_note(opts, "direct (wasm32)")
-                        if timings != 0 { backend_timing_span(timings, started) }
+                        if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
                         let status = unsafe { host_finish_project_build(project, index, output) }
                         return stage1_record_depfile_target(status, opts, output)
                     },
@@ -456,6 +459,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
             }
         }
         let options = LilBackendOptions {
+            libc_mode: opts.libc_mode,
             opt_level: opts.opt_level, target: opts.target, keep_object: object_path,
             self_link: opts.self_link, libraries: libraries, verify_llvm: opts.verify_llvm,
             retain_debug_object: !archive && !wasm_target(opts.target) && opts.opt_level == 0,
@@ -478,7 +482,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
         } else {
             hcc_link_native(backend, kir, output, options, shared, archive)
         }
-        if timings != 0 { backend_timing_span(timings, started) }
+        if timings != 0 { backend_timing_span(opts.build_timings, timings, started) }
         if !opts.wasm_trace && !opts.verify_perf_lock && str_eq(opts.obs_anchors, "") {
             capture_backend_timings(timings, backend)
         }
@@ -496,6 +500,7 @@ fn compile_target_with_backend(command: String, opts: CliOptions, project: i64, 
     } else { directory + "/program" + unsafe { host_executable_suffix() } }
     if image_override != "" && unsafe { host_create_output_directory(executable) } != 0 { return 1 }
     let mut rc = host_llvm_link(backend, kir, executable, LilBackendOptions {
+        libc_mode: opts.libc_mode,
         opt_level: opts.opt_level, keep_object: opts.object_path, libraries: libraries,
         verify_llvm: opts.verify_llvm, require_materialization: inspect_ir || opts.sanitize_mem,
         global_cache_dir: opts.global_cache_dir,
@@ -548,7 +553,7 @@ fn stage1_check_analysis(input: String, project: i64, target: String, filter: St
             }
             i += 1
         }
-        let kir = compile_program_to_kir(st, starts, 0, false)
+        let kir = compile_program_to_kir(st, starts, 0, false, None)
         if error_count(st) == 0 && !str_eq(kir, "") {
             emitted = emit_analysis(st, kir, path, filter, stage1_version())
         }
@@ -587,7 +592,7 @@ fn stage1_verify_split_sources(request: HwsVerifyRequest) -> String {
     let previous_width: i64 = unsafe { host_set_pointer_width(configured_pointer_width(st)) }
     let mut kir: String = ""
     if load_program(st, entry_path, starts, project) && error_count(st) == 0 {
-        kir = compile_program_to_kir(st, starts, 0, false)
+        kir = compile_program_to_kir(st, starts, 0, false, None)
     }
     let _width: i64 = unsafe { host_set_pointer_width(previous_width) }
     hir_modal_check_trap_decisions(st)
