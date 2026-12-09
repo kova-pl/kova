@@ -589,15 +589,12 @@ double fmax(double x, double y) {
     return x > y ? x : y;
 }
 
-/* Widen float inputs exactly and round the result back to binary32. */
+/* LLVM handles binary32 sqrt, floor, ceil, trunc, abs and copysign directly.
+ * For operations that can call the runtime, widen inputs exactly and round
+ * the result back to binary32. */
 #define FLOAT_UNARY(name) float name##f(float x) { return (float)name(x); }
 #define FLOAT_BINARY(name) float name##f(float x, float y) { return (float)name(x, y); }
-FLOAT_UNARY(sqrt)
-FLOAT_UNARY(floor)
-FLOAT_UNARY(ceil)
-FLOAT_UNARY(trunc)
 FLOAT_UNARY(round)
-FLOAT_UNARY(fabs)
 FLOAT_UNARY(sin)
 FLOAT_UNARY(cos)
 FLOAT_UNARY(tan)
@@ -624,7 +621,6 @@ FLOAT_BINARY(hypot)
 FLOAT_BINARY(fmod)
 FLOAT_BINARY(fmin)
 FLOAT_BINARY(fmax)
-FLOAT_BINARY(copysign)
 #undef FLOAT_UNARY
 #undef FLOAT_BINARY
 
