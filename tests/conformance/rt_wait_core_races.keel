@@ -1,6 +1,10 @@
 package tests.conformance.rt_wait_core_races
 
 import std.mem.{__alloc_state, __free_state}
+import rt.sched.core.{
+    UnifiedSchedCore, UnifiedTaskDesc, SCHED_RUNNABLE, TASK_MODE_STACKFUL,
+    unified_sched_init, unified_sched_poll_next, unified_sched_submit,
+}
 import rt.sync.wait_core.{
     WaitIdentity, WaitSlotCore, WaitSlotData, wait_slot_init, wait_slot_state,
     wait_slot_park, wait_slot_settle, wait_slot_complete_io, WAIT_STATE_EMPTY,
@@ -103,4 +107,41 @@ fn cleanup_reserve_survives_overload() {
     assert(cleanup_reserve_release(ledger, ADMISSION_NORMAL))
     assert_eq(cleanup_reserve_admit(ledger, ADMISSION_NORMAL), ADMIT_OK)
     assert(cleanup_reserve_release(ledger, ADMISSION_NORMAL))
+}
+
+fn runnable(id: u64, cleanup: u8) -> UnifiedTaskDesc {
+    return UnifiedTaskDesc {
+        task_id_gen: id, entry_or_frame_ptr: 0, mode: TASK_MODE_STACKFUL, is_cleanup: cleanup,
+        pad0: 0, site_id: 0, state: SCHED_RUNNABLE, pad1: 0,
+    }
+}
+
+fn poll_task(core: i64, out: i64, expected_id: u64) {
+    assert_eq(unified_sched_poll_next(core, out), 1)
+    let desc = unsafe { ptr_load[UnifiedTaskDesc](out, 0) }
+    assert_eq(desc.task_id_gen, expected_id)
+}
+
+@test("a one-entry normal queue admits cleanup separately and preserves FIFO")
+fn one_entry_queue_with_cleanup() {
+    let core = __alloc_state(sizeof[UnifiedSchedCore]())
+    let queue = __alloc_state(sizeof[UnifiedTaskDesc]())
+    let out = __alloc_state(sizeof[UnifiedTaskDesc]())
+    let ledger = __alloc_state(sizeof[CleanupReserveLedger]())
+    defer { __free_state(core); __free_state(queue); __free_state(out); __free_state(ledger) }
+    let lane = AdmissionLane { limit: 1, inflight: 0 }
+    unsafe { ptr_store[CleanupReserveLedger](ledger, 0, CleanupReserveLedger { lanes: [lane, lane, lane, lane] }) }
+    unified_sched_init(core, queue, 1, ledger)
+
+    assert_eq(unified_sched_submit(core, runnable(1, 0)), ADMIT_OK)
+    assert_eq(unified_sched_submit(core, runnable(2, 0)), ADMIT_OVERLOADED)
+    assert_eq(unified_sched_submit(core, runnable(3, 1)), ADMIT_OK)
+    assert_eq(unified_sched_submit(core, runnable(4, 1)), ADMIT_OVERLOADED)
+    poll_task(core, out, 1)
+    assert_eq(unified_sched_submit(core, runnable(2, 0)), ADMIT_OK)
+    poll_task(core, out, 3)
+    assert_eq(unified_sched_submit(core, runnable(4, 1)), ADMIT_OK)
+    poll_task(core, out, 2)
+    poll_task(core, out, 4)
+    assert_eq(unified_sched_poll_next(core, out), 0)
 }
