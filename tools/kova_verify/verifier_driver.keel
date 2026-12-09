@@ -18,7 +18,7 @@ import kir_vc_engine.{
     VcBundle, build_function_vc_bundle, extract_fn_contracts,
 }
 import proof_kernel.{
-    ProofCheckResult, check_z3_proof_certificate,
+    SolverProofTranscript, parse_z3_proof_transcript,
 }
 
 pub struct BuildIdentity {
@@ -38,7 +38,9 @@ pub struct FnVerifyReport {
     pub line: i64,
     pub verdict: String,
     pub evidence_tier: String,
+    // Reserved for independent replay against the original goal and premises.
     pub kernel_checked: bool,
+    pub solver_proof_parsed: bool,
     pub proof_cert_steps: i64,
     pub proof_cert_digest: String,
     pub smt_logic: String,
@@ -60,11 +62,15 @@ pub struct FnVerifyReport {
 
 pub struct UnitVerifySummary {
     pub identity: BuildIdentity,
+    pub discovered_functions: i64,
+    // Included functions, partitioned by verdict. Exclusions are counted separately.
     pub total_functions: i64,
+    pub excluded_functions: i64,
     pub proved_functions: i64,
     pub refinement_proven_functions: i64,
     pub model_proven_functions: i64,
     pub kernel_checked_functions: i64,
+    pub solver_proof_parsed_functions: i64,
     pub trusted_functions: i64,
     pub refuted_functions: i64,
     pub unknown_functions: i64,
@@ -455,7 +461,7 @@ fn clone_str_vec(src: Vec[String]) -> Vec[String] {
     return out
 }
 
-fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_id: i64, kernel_check: bool) -> FnVerifyReport {
+fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_id: i64, solver_proof: bool) -> FnVerifyReport {
     let proven = Vec[String].create()
     let assumes = Vec[String].create()
     let residual = Vec[String].create()
@@ -494,6 +500,7 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             verdict: "TRUSTED_ASSUMPTION",
             evidence_tier: "Trusted",
             kernel_checked: false,
+            solver_proof_parsed: false,
             proof_cert_steps: 0,
             proof_cert_digest: "",
             smt_logic: logic_name,
@@ -524,6 +531,7 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                 verdict: "COMPLEXITY_VIOLATION",
                 evidence_tier: "Refuted",
                 kernel_checked: false,
+                solver_proof_parsed: false,
                 proof_cert_steps: 0,
                 proof_cert_digest: "",
                 smt_logic: logic_name,
@@ -553,6 +561,7 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             verdict: "PROVED",
             evidence_tier: "StaticallyChecked",
             kernel_checked: false,
+            solver_proof_parsed: false,
             proof_cert_steps: 0,
             proof_cert_digest: "",
             smt_logic: logic_name,
@@ -582,6 +591,7 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             verdict: "SOLVER_ERROR",
             evidence_tier: "Unknown",
             kernel_checked: false,
+            solver_proof_parsed: false,
             proof_cert_steps: 0,
             proof_cert_digest: "",
             smt_logic: logic_name,
@@ -617,6 +627,7 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                     verdict: "VACUOUS_PRECONDITION",
                     evidence_tier: "Refuted",
                     kernel_checked: false,
+                    solver_proof_parsed: false,
                     proof_cert_steps: 0,
                     proof_cert_digest: "",
                     smt_logic: logic_name,
@@ -657,6 +668,7 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                     verdict: "UNKNOWN",
                     evidence_tier: "Unknown",
                     kernel_checked: false,
+                    solver_proof_parsed: false,
                     proof_cert_steps: 0,
                     proof_cert_digest: "",
                     smt_logic: logic_name,
@@ -685,6 +697,7 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
                     verdict: "REFUTED",
                     evidence_tier: "Refuted",
                     kernel_checked: false,
+                    solver_proof_parsed: false,
                     proof_cert_steps: 0,
                     proof_cert_digest: "",
                     smt_logic: logic_name,
@@ -708,46 +721,44 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
         idx += 1
     }
 
-    // Independent proof-certificate kernel check when `--kernel-check` is active
-    let mut k_checked = false
+    // Record solver transcript metadata for refutation obligations.
     let mut total_cert_steps: i64 = 0
     let mut cert_acc = ""
-    if kernel_check {
+    if solver_proof {
         let batch_pscript = render_batch_proof_cert_smt2(bundle)
         let batch_pout = invoke_z3_on_script(z3_bin, tmp_dir, batch_pscript, seq_id * 100 + 9) catch { "" }
         let batch_segs = split_proof_segments(batch_pout, "@@KOVA_PROOF_SEP@@")
         let mut seg_cursor: i64 = 0
-        let mut unsat_obs: i64 = 0
         let mut kidx = 0
         while kidx < bundle.obligations.len() {
             let ob = bundle.obligations.index_get(kidx)
             if !ob.check_feasibility {
-                unsat_obs += 1
                 let mut pres = if seg_cursor < batch_segs.len() {
-                    check_z3_proof_certificate(batch_segs.index_get(seg_cursor))
+                    parse_z3_proof_transcript(batch_segs.index_get(seg_cursor))
                 } else {
-                    ProofCheckResult { valid: false, reason: "missing batch segment", step_count: 0, asserted_count: 0, cert_digest: "" }
+                    SolverProofTranscript { parsed: false, reason: "missing batch segment", step_count: 0, asserted_count: 0, cert_digest: "" }
                 }
                 seg_cursor += 1
-                if !pres.valid {
+                if !pres.parsed {
                     let pscript = render_proof_cert_smt2(bundle, kidx)
                     let pout = invoke_z3_on_script(z3_bin, tmp_dir, pscript, seq_id * 100 + 10 + kidx) catch { "" }
-                    pres = check_z3_proof_certificate(pout)
+                    pres = parse_z3_proof_transcript(pout)
                 }
-                if !pres.valid {
+                if !pres.parsed {
                     return FnVerifyReport {
                         qualified_name: bundle.fn_qualified_name,
                         file_path: bundle.file_path,
                         line: bundle.line,
-                        verdict: "KERNEL_CHECK_FAILED",
+                        verdict: "SOLVER_PROOF_PARSE_FAILED",
                         evidence_tier: "Unknown",
                         kernel_checked: false,
+                        solver_proof_parsed: false,
                         proof_cert_steps: total_cert_steps,
                         proof_cert_digest: "",
                         smt_logic: logic_name,
                         total_vcs: bundle.obligations.len(),
                         discharged_vcs: discharged,
-                        failure_detail: "proof kernel rejected certificate for " + ob.label + ": " + pres.reason,
+                        failure_detail: "could not parse solver proof transcript for " + ob.label + ": " + pres.reason,
                         counterexample_model: "",
                         pre_clauses: pre_c,
                         post_clauses: post_c,
@@ -766,11 +777,9 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
             }
             kidx += 1
         }
-        if unsat_obs > 0 {
-            k_checked = true
-        }
     }
-    let final_cert_digest = if k_checked { fnv1a_64_hex(bundle.fn_qualified_name + "|" + cert_acc) } else { "" }
+    let solver_proof_parsed = cert_acc.len > 0
+    let final_cert_digest = if solver_proof_parsed { fnv1a_64_hex(bundle.fn_qualified_name + "|" + cert_acc) } else { "" }
 
     return FnVerifyReport {
         qualified_name: bundle.fn_qualified_name,
@@ -778,7 +787,8 @@ fn verify_single_bundle(bundle: VcBundle, z3_bin: String, tmp_dir: String, seq_i
         line: bundle.line,
         verdict: "PROVED",
         evidence_tier: classify_proved_tier(bundle),
-        kernel_checked: k_checked,
+        kernel_checked: false,
+        solver_proof_parsed: solver_proof_parsed,
         proof_cert_steps: total_cert_steps,
         proof_cert_digest: final_cert_digest,
         smt_logic: logic_name,
@@ -813,7 +823,7 @@ pub fn verify_analysis_json_str_opts(
     filter_substr: String,
     z3_bin: String,
     tmp_dir: String,
-    kernel_check: bool,
+    solver_proof: bool,
 ) -> Result[UnitVerifySummary, String] {
     let arena = try json_parse_doc(analysis_json)
     let id = compute_build_identity(arena)
@@ -822,12 +832,14 @@ pub fn verify_analysis_json_str_opts(
     }
 
     let fns = j_get(arena, arena.root, "functions")
+    let discovered_fns = j_len(arena, fns)
     let reports = Vec[FnVerifyReport].create()
     let mut total_fns: i64 = 0
     let mut proved_fns: i64 = 0
     let mut ref_fns: i64 = 0
     let mut mod_fns: i64 = 0
     let mut kc_fns: i64 = 0
+    let mut parsed_fns: i64 = 0
     let mut trusted_fns: i64 = 0
     let mut refuted_fns: i64 = 0
     let mut unknown_fns: i64 = 0
@@ -835,7 +847,7 @@ pub fn verify_analysis_json_str_opts(
     let mut dis_vcs: i64 = 0
 
     let mut i = 0
-    while i < j_len(arena, fns) {
+    while i < discovered_fns {
         let fn_node = j_at(arena, fns, i)
         if !j_get_bool(arena, fn_node, "is_generic") {
             let qname = j_get_str(arena, fn_node, "qualified_name")
@@ -846,7 +858,7 @@ pub fn verify_analysis_json_str_opts(
                     let bundle_res = build_function_vc_bundle(arena, fn_node)
                     match bundle_res {
                         Ok(bundle) => {
-                            let rep = verify_single_bundle(bundle, z3_bin, tmp_dir, total_fns, kernel_check)
+                            let rep = verify_single_bundle(bundle, z3_bin, tmp_dir, total_fns, solver_proof)
                             total_vcs += rep.total_vcs
                             dis_vcs += rep.discharged_vcs
                             if rep.verdict == "PROVED" {
@@ -854,6 +866,7 @@ pub fn verify_analysis_json_str_opts(
                                 if rep.evidence_tier == "RefinementProven" { ref_fns += 1 }
                                 if rep.evidence_tier == "ModelProven" { mod_fns += 1 }
                                 if rep.kernel_checked { kc_fns += 1 }
+                                if rep.solver_proof_parsed { parsed_fns += 1 }
                             } else if rep.verdict == "TRUSTED_ASSUMPTION" {
                                 trusted_fns += 1
                             } else if rep.evidence_tier == "Unknown" {
@@ -872,6 +885,7 @@ pub fn verify_analysis_json_str_opts(
                                 verdict: "CONTRACT_COMPILE_ERROR",
                                 evidence_tier: "Refuted",
                                 kernel_checked: false,
+                                solver_proof_parsed: false,
                                 proof_cert_steps: 0,
                                 proof_cert_digest: "",
                                 smt_logic: "QF_BV",
@@ -900,18 +914,21 @@ pub fn verify_analysis_json_str_opts(
 
     return Ok(UnitVerifySummary {
         identity: id,
+        discovered_functions: discovered_fns,
         total_functions: total_fns,
+        excluded_functions: discovered_fns - total_fns,
         proved_functions: proved_fns,
         refinement_proven_functions: ref_fns,
         model_proven_functions: mod_fns,
         kernel_checked_functions: kc_fns,
+        solver_proof_parsed_functions: parsed_fns,
         trusted_functions: trusted_fns,
         refuted_functions: refuted_fns,
         unknown_functions: unknown_fns,
         total_vcs: total_vcs,
         discharged_vcs: dis_vcs,
         reports: reports,
-        all_passed: total_fns > 0 && refuted_fns == 0 && unknown_fns == 0,
+        all_passed: proved_fns > 0 && refuted_fns == 0 && unknown_fns == 0,
     })
 }
 
@@ -947,11 +964,14 @@ pub fn render_receipt_json(summary: UnitVerifySummary) -> String {
     buf.append_str("    \"identity_fingerprint\": " + json_escape(id.identity_fingerprint) + "\n") catch {}
     buf.append_str("  },\n") catch {}
     buf.append_str("  \"summary\": {\n") catch {}
+    buf.append_str("    \"discovered_functions\": " + fmt_i64(summary.discovered_functions) + ",\n") catch {}
     buf.append_str("    \"total_functions\": " + fmt_i64(summary.total_functions) + ",\n") catch {}
+    buf.append_str("    \"excluded_functions\": " + fmt_i64(summary.excluded_functions) + ",\n") catch {}
     buf.append_str("    \"proved_functions\": " + fmt_i64(summary.proved_functions) + ",\n") catch {}
     buf.append_str("    \"refinement_proven_functions\": " + fmt_i64(summary.refinement_proven_functions) + ",\n") catch {}
     buf.append_str("    \"model_proven_functions\": " + fmt_i64(summary.model_proven_functions) + ",\n") catch {}
     buf.append_str("    \"kernel_checked_functions\": " + fmt_i64(summary.kernel_checked_functions) + ",\n") catch {}
+    buf.append_str("    \"solver_proof_parsed_functions\": " + fmt_i64(summary.solver_proof_parsed_functions) + ",\n") catch {}
     buf.append_str("    \"trusted_functions\": " + fmt_i64(summary.trusted_functions) + ",\n") catch {}
     buf.append_str("    \"refuted_functions\": " + fmt_i64(summary.refuted_functions) + ",\n") catch {}
     buf.append_str("    \"unknown_functions\": " + fmt_i64(summary.unknown_functions) + ",\n") catch {}
@@ -970,6 +990,7 @@ pub fn render_receipt_json(summary: UnitVerifySummary) -> String {
         buf.append_str("      \"verdict\": " + json_escape(r.verdict) + ",\n") catch {}
         buf.append_str("      \"evidence_tier\": " + json_escape(r.evidence_tier) + ",\n") catch {}
         buf.append_str("      \"kernel_checked\": " + (if r.kernel_checked { "true" } else { "false" }) + ",\n") catch {}
+        buf.append_str("      \"solver_proof_parsed\": " + (if r.solver_proof_parsed { "true" } else { "false" }) + ",\n") catch {}
         buf.append_str("      \"proof_cert_steps\": " + fmt_i64(r.proof_cert_steps) + ",\n") catch {}
         buf.append_str("      \"proof_cert_digest\": " + json_escape(r.proof_cert_digest) + ",\n") catch {}
         buf.append_str("      \"smt_logic\": " + json_escape(r.smt_logic) + ",\n") catch {}
@@ -1004,7 +1025,8 @@ pub fn verify_receipt_matches_analysis(receipt_json: String, analysis_json: Stri
     if sch != "kova.fv.receipt.v2" && sch != "kova.fv.receipt.v3" {
         return Ok(false)
     }
-    if !j_get_bool(rec, rec.root, "all_passed") {
+    let counts = j_get(rec, rec.root, "summary")
+    if !j_get_bool(rec, rec.root, "all_passed") || j_get_int(rec, counts, "proved_functions") <= 0 {
         return Ok(false)
     }
     let live_id = compute_build_identity(ana)
