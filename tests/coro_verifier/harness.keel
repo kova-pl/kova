@@ -1,6 +1,7 @@
 package kova_stage1
 
 import kova_s1
+import llvm_ir_stackless
 import std.text.{contains}
 
 fn verify_cleanup_fixture(path: String, diagnostic: String) {
@@ -9,6 +10,27 @@ fn verify_cleanup_fixture(path: String, diagnostic: String) {
     assert_msg(closures.valid, closures.message)
     let cleanup = kir_verify_stage(kir, path, KIR_VERIFY_CLEANUP)
     assert_msg(!cleanup.valid && contains(cleanup.message, diagnostic), cleanup.message)
+}
+
+fn verify_dual_entry() {
+    let source = "declare void @keel_coro_yield()\n" +
+        "define internal fastcc i64 @leaf(i64 %v) nounwind {\nentry:\n  ret i64 %v\n}\n" +
+        "define internal fastcc i64 @shared(i64 %v) nounwind noinline \"keel.may_suspend\"=\"shared\" {\n" +
+        "entry:\n  %saved = call fastcc i64 @leaf(i64 %v)\n  call void @keel_coro_yield()\n  ret i64 %saved\n}\n" +
+        "define i64 @native_root(i64 %v) nounwind {\nentry:\n" +
+        "  %result = call fastcc i64 @shared(i64 %v)\n  ret i64 %result\n}\n"
+    let options = LisOptions { word_bits: 64, wasm: false, legacy_spawn: false, wasm_entry: false,
+        compact_wasm: false, collect_frames: false }
+    match lis_lower_assembly(source, options, None) {
+        Ok(ir) => {
+            assert_msg(contains(ir, "define internal fastcc i64 @shared("), "native entry");
+            assert_msg(contains(ir, "define internal fastcc ptr @shared.sl("), "resumable entry");
+            assert_msg(contains(ir, "presplitcoroutine nounwind noinline"), "resumable attributes");
+            assert_msg(contains(ir, "call fastcc ptr @shared.sl("), "resume calling convention");
+            assert_msg(!contains(ir, "@leaf.sl"), "NoSuspend leaf has one entry");
+        },
+        Err(reason) => { assert_msg(false, reason) },
+    }
 }
 
 fn main() -> i64 {
@@ -22,5 +44,6 @@ fn main() -> i64 {
         "EXPR (call keel_trap (str \"abort\"))\nENDFN\n"
     let trap_check = kir_verify_stage(trap_exit, "trap", KIR_VERIFY_CLEANUP)
     assert_msg(trap_check.valid, trap_check.message)
+    verify_dual_entry()
     return 0
 }
