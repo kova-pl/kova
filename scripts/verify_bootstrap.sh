@@ -270,7 +270,10 @@ report, requested, archive = sys.argv[1:]
 records = [json.loads(line) for line in Path(report).read_text().splitlines() if line.startswith("{")]
 timings, = [record for record in records if "cgu_total" in record]
 total = timings["cgu_total"]
-members = len(subprocess.check_output(["ar", "t", archive], text=True).splitlines())
+listing = subprocess.check_output(["ar", "t", archive], text=True).splitlines()
+# Some ar implementations include the Mach-O archive symbol table in the listing.
+symbol_tables = {"__.SYMDEF", "__.SYMDEF SORTED", "__.SYMDEF_64", "__.SYMDEF_64 SORTED"}
+members = sum(name not in symbol_tables for name in listing)
 # Single-object codegen reports zero sharded CGUs and retains one member.
 # Explicit counts require exactly that many members. Auto may choose 1..64.
 if members != max(1, total) or not 1 <= members <= 64 or (
