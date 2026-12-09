@@ -273,7 +273,8 @@ fn main() -> i64 { return inline_client_value() + generic_client_value() + plain
         self.graph()
         for opt in ("--opt=2", "--opt=3"):
             with self.subTest(opt=opt):
-                self.assertEqual(self.counts(self.build(opt=opt)), (0, 4))
+                self.assertEqual(self.counts(self.build(opt=opt, KEEL_CGU_MODE="per-module")), (0, 4))
+                self.assertEqual(self.counts(self.build(opt=opt, KEEL_CGU_MODE="per-module")), (4, 0))
                 self.assertEqual(self.counts(self.build(opt=opt)), (4, 0))
                 self.run_program(10)
 
