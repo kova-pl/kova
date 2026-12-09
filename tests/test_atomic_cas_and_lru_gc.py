@@ -329,7 +329,6 @@ class AtomicCacheTest(unittest.TestCase):
             for pid, child in children.items():
                 stdout, stderr = child.communicate(timeout=120)
                 self.assertEqual(child.returncode, -signal.SIGKILL if pid in killed else 0, (stdout, stderr))
-            self.assertGreater(int(self.run_harness("audit")), 0)
         finally:
             stopped.set()
             for child in children.values():
@@ -339,6 +338,7 @@ class AtomicCacheTest(unittest.TestCase):
             thread.join(timeout=125)
         self.assertFalse(errors, errors)
         self.assertTrue(observed and collectors)
+        self.assertGreater(int(self.run_harness("audit")), 0)
         self.gc(high, low, "--tmp-max-age", "0s")
         self.assertGreater(int(self.run_harness("audit")), 0)
 

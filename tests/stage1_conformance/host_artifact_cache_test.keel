@@ -206,6 +206,14 @@ fn hac_test_worker(root: String, worker: String, filename: String) -> Result[voi
     return Ok(void)
 }
 
+fn hac_test_action_valid(cache: BuildCas, path: String) -> bool {
+    let record = build_cache_parse_action(build_read_cache_text(cache, path)) catch { return false }
+    defer build_cache_usage_destroy(record.used)
+    let bytes = (build_cache_record_blob(cache, record) catch { return false }) ?? { return false }
+    bytes.destroy()
+    return true
+}
+
 fn hac_test_audit(root: String) -> Result[void, String] {
     let cache = build_cas_open(root) catch { return Ok(void) }
     defer build_cas_close(cache)
@@ -214,12 +222,10 @@ fn hac_test_audit(root: String) -> Result[void, String] {
     host_cache_collect(cache.fs.handle, root, "ac", entries)
     for entry in entries {
         if !host_cache_shard(entry.path, "ac") { continue }
-        let record = try build_cache_parse_action(build_read_cache_text(cache, entry.path))
-        defer build_cache_usage_destroy(record.used)
-        let bytes = (try build_cache_record_blob(cache, record)) ?? {
-            return Err("visible action lacks complete verified blobs: " + entry.path)
-        }
-        bytes.destroy()
+        let scratch = ArenaMgr.create(268435456)
+        defer scratch.destroy()
+        let verified = with (mem: scratch) { hac_test_action_valid(cache, entry.path) }
+        if !verified { return Err("visible action lacks complete verified blobs: " + entry.path) }
     }
     println(i64_text(entries.len()))
     return Ok(void)
