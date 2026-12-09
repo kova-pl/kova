@@ -164,6 +164,7 @@ int64_t keel_fs_os_write_atomic(int64_t fs, const char* path, const char* conten
 int64_t keel_fs_os_write_bytes_atomic(int64_t fs, const char* path, int64_t bytes_handle);
 int64_t keel_fs_cache_crc32(int64_t bytes_handle);
 int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* digest, int64_t bytes_handle);
+int64_t keel_fs_os_cache_sync_parent(int64_t fs, const char* path);
 /* Returns 1 for copy-on-write clone, 0 for a byte copy, and -1 on failure. */
 int64_t keel_fs_os_materialize(int64_t from, const char* source, int64_t to, const char* path,
                                int64_t limit, int64_t mode);

@@ -114,6 +114,27 @@ class AtomicCacheTest(unittest.TestCase):
     def test_host_artifact_cache_unit_suite(self):
         self.invoke([self.harness])
 
+    @unittest.skipUnless(sys.platform == "darwin", "requires macOS dyld interposition")
+    def test_manifest_publication_requires_payload_and_header_barriers(self):
+        shim = self.work / "cache_publish_fault.dylib"
+        self.invoke(["cc", "-dynamiclib", ROOT / "tests/cache_publish_fault.c", "-o", shim])
+        data = self.work / "durable-payload"
+        data.write_bytes(b"durability")
+        for fault in ("staged", "directory"):
+            with self.subTest(fault=fault):
+                result = subprocess.run([self.harness, "seed", self.cache, fault, data],
+                                        env={**self.env, "DYLD_INSERT_LIBRARIES": str(shim),
+                                             "KOVA_TEST_PUBLISH_FAULT": fault},
+                                        text=True, capture_output=True, timeout=120)
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+                self.assertIn("cannot publish cache file cas/", result.stdout)
+                self.assertEqual(self.run_harness("hit", fault), "miss")
+        # The header was visible when its directory sync failed. A subsequent
+        # publisher must complete that barrier before it can use the payload.
+        action, blob = self.seed("recovered", data.read_bytes())
+        self.assertTrue(action.is_file() and blob.is_file())
+        self.assertEqual(self.run_harness("hit", "recovered"), "hit")
+
     def test_corrupt_or_truncated_records_and_missing_blobs_are_misses(self):
         for failure in ("record", "same-size", "truncated", "missing", "metadata", "integrity"):
             data = ("payload-" + failure).encode()

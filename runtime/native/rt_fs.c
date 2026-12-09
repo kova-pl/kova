@@ -987,8 +987,36 @@ static void osfs_walk_close(osfs_walk_t* walk) {
     free(walk->storage);
 }
 
-static keel_io_err_t osfs_walk(keel_osfs_t* fs, keel_path_view_t path, bool mkdir_all,
-                              osfs_walk_t* walk) {
+static keel_io_err_t osfs_flush_directory(osfs_handle_t directory) {
+#if defined(_WIN32)
+    HANDLE writable = ReOpenFile(directory, FILE_WRITE_DATA, OSFS_SHARE_DIRECTORY,
+                                 FILE_FLAG_BACKUP_SEMANTICS);
+    if (writable == INVALID_HANDLE_VALUE) return osfs_error(GetLastError());
+    keel_io_err_t result = osfs_flush(writable);
+    osfs_close(writable);
+    return result;
+#else
+    return osfs_flush(directory);
+#endif
+}
+
+static keel_io_err_t osfs_commit_cache_parent(osfs_handle_t directory) {
+    keel_io_err_t result = osfs_flush_directory(directory);
+#if defined(__APPLE__)
+    if (result == KEEL_IO_OK) {
+        // fsync orders the writes, F_FULLFSYNC also drains the device write cache.
+        int flushed;
+        do {
+            flushed = fcntl(directory, F_FULLFSYNC);
+        } while (flushed < 0 && errno == EINTR);
+        if (flushed < 0) result = osfs_error(errno);
+    }
+#endif
+    return result;
+}
+
+static keel_io_err_t osfs_walk_path(keel_osfs_t* fs, keel_path_view_t path, bool mkdir_all,
+                                   bool durable, osfs_walk_t* walk) {
     if (!fs || !fs->root) return KEEL_IO_CLOSED;
     walk->root = fs->root;
     walk->parent = fs->root->handle;
@@ -1014,6 +1042,14 @@ static keel_io_err_t osfs_walk(keel_osfs_t* fs, keel_path_view_t path, bool mkdi
         }
         if (slash) *slash = '/';
         if (result != KEEL_IO_OK) return result;
+        if (durable) {
+            // Persist each directory's binding, including newly created shards.
+            result = osfs_flush_directory(walk->parent);
+            if (result != KEEL_IO_OK) {
+                osfs_close(child);
+                return result;
+            }
+        }
 #if defined(_WIN32)
         walk->ancestors[walk->depth++] = child;
 #else
@@ -1024,6 +1060,11 @@ static keel_io_err_t osfs_walk(keel_osfs_t* fs, keel_path_view_t path, bool mkdi
         name = slash + 1;
     }
     return mkdir_all ? KEEL_IO_OK : KEEL_IO_INVALID_PATH;
+}
+
+static keel_io_err_t osfs_walk(keel_osfs_t* fs, keel_path_view_t path, bool mkdir_all,
+                               osfs_walk_t* walk) {
+    return osfs_walk_path(fs, path, mkdir_all, false, walk);
 }
 
 static keel_io_err_t osfs_open_read(keel_osfs_t* fs, keel_path_view_t path, osfs_handle_t* file) {
@@ -1457,8 +1498,8 @@ int64_t keel_fs_cache_crc32(int64_t bytes_handle) {
     return (int64_t)keel_crc32(data, (size_t)len);
 }
 
-/* Cache files are reconstructible. A sealed sibling on the same filesystem
- * establishes atomic visibility without a durability barrier on every write. */
+/* Commit staged contents before exposing them, then commit the target name
+ * before the caller can publish anything that references it. */
 int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* digest,
                                  int64_t bytes_handle) {
     if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
@@ -1471,7 +1512,8 @@ int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* diges
 
     keel_osfs_t* handle = (keel_osfs_t*)(intptr_t)fs;
     osfs_walk_t stage = {0}, target = {0};
-    keel_io_err_t result = osfs_walk(handle, (keel_path_view_t){path, strlen(path)}, false, &target);
+    keel_io_err_t result = osfs_walk_path(handle, (keel_path_view_t){path, strlen(path)},
+                                         false, true, &target);
     if (result == KEEL_IO_OK)
         result = keel_osfs_mkdir_all(handle, (keel_path_view_t){"cas/v2/tmp", 10});
     if (result == KEEL_IO_OK)
@@ -1516,6 +1558,7 @@ int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* diges
         if (!SetFileInformationByHandle(file, FileBasicInfo, &info, sizeof(info)))
             result = osfs_error(GetLastError());
     }
+    if (result == KEEL_IO_OK) result = osfs_flush(file);
     if (result == KEEL_IO_OK)
         result = osfs_replace(target.root, file, target.parent, NULL, NULL, target.leaf, true);
     if (result != KEEL_IO_OK) {
@@ -1527,19 +1570,32 @@ int64_t keel_fs_os_cache_publish(int64_t fs, const char* path, const char* diges
     osfs_close(file);
 #else
     if (result == KEEL_IO_OK && fchmod(file, 0444) != 0) result = osfs_error(errno);
+    if (result == KEEL_IO_OK) result = osfs_flush(file);
     if (result == KEEL_IO_OK)
         result = osfs_check_temp(stage.root, file, stage.parent, name, stage.storage, stage.leaf);
-    if (close(file) != 0 && result == KEEL_IO_OK) result = osfs_error(errno);
     if (result == KEEL_IO_OK)
         result = osfs_check_parent(target.root, target.parent, target.storage, target.leaf);
     if (result == KEEL_IO_OK && renameat(stage.parent, name, target.parent, target.leaf) != 0)
         result = osfs_error(errno);
     if (result != KEEL_IO_OK) unlinkat(stage.parent, name, 0);
+    if (close(file) != 0 && result == KEEL_IO_OK) result = osfs_error(errno);
 #endif
+    if (result == KEEL_IO_OK) result = osfs_commit_cache_parent(target.parent);
 
 done:
     osfs_walk_close(&target);
     osfs_walk_close(&stage);
+    return result;
+}
+
+int64_t keel_fs_os_cache_sync_parent(int64_t fs, const char* path) {
+    if (!path) return KEEL_IO_INVALID_PATH;
+    if (!keel_cap_require(KEEL_CAP_FS_WRITE)) return KEEL_IO_PERMISSION_DENIED;
+    osfs_walk_t walk = {0};
+    keel_io_err_t result = osfs_walk_path((keel_osfs_t*)(intptr_t)fs,
+        (keel_path_view_t){path, strlen(path)}, false, true, &walk);
+    if (result == KEEL_IO_OK) result = osfs_commit_cache_parent(walk.parent);
+    osfs_walk_close(&walk);
     return result;
 }
 

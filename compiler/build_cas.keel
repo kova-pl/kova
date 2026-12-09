@@ -156,13 +156,20 @@ fn build_cache_path(area: String, key: String) -> String { return area + "/" + b
 
 const BUILD_CACHE_BLOB_HEADERS: String = "cas/v2/integrity"
 
-fn build_cache_blob_header(bytes: Bytes) -> String {
+fn build_cache_blob_header(bytes: Bytes, version: String) -> String {
     let crc = unsafe { keel_fs_cache_crc32(bytes.runtime_handle()) }
-    return f"keel.blob.v2\t{bytes.len()}\t{crc}\n"
+    return f"keel.blob.{version}\t{bytes.len()}\t{crc}\n"
+}
+
+fn build_cache_read_blob_header(fs: BuildCacheFs, path: String) -> String {
+    let header = fs.read_bytes(path, 128) catch { return "" }
+    defer header.destroy()
+    if header.index_of_byte(0, 0).is_some() { return "" }
+    return header.to_str() catch { return "" }
 }
 
 fn build_cache_publish_blob_header(fs: BuildCacheFs, digest: String, bytes: Bytes) -> Result[void, String] {
-    let header = Bytes.from_str(build_cache_blob_header(bytes)) catch { return Err("cannot allocate CAS integrity header") }
+    let header = Bytes.from_str(build_cache_blob_header(bytes, "v3")) catch { return Err("cannot allocate CAS integrity header") }
     defer header.destroy()
     return fs.publish_cache_file(build_cache_path(BUILD_CACHE_BLOB_HEADERS, digest), header)
 }
@@ -180,10 +187,8 @@ fn build_cache_blob_valid(fs: BuildCacheFs, digest: String, bytes: Bytes) -> boo
     // The address verifies pre-v2 blobs and complete blobs left by an
     // interrupted publisher before the detached header became visible.
     if !fs.is_file(path) { return true }
-    let header = fs.read_bytes(path, 128) catch { return false }
-    defer header.destroy()
-    if header.index_of_byte(0, 0).is_some() { return false }
-    return (header.to_str() catch { return false }) == build_cache_blob_header(bytes)
+    let header = build_cache_read_blob_header(fs, path)
+    return header == build_cache_blob_header(bytes, if starts_with(header, "keel.blob.v3\t") { "v3" } else { "v2" })
 }
 
 pub fn build_cas_put(cache: BuildCas, bytes: Bytes) -> Result[String, String] {
@@ -194,10 +199,17 @@ pub fn build_cas_put(cache: BuildCas, bytes: Bytes) -> Result[String, String] {
     match existing {
         Some(data) => {
             data.destroy()
-            if !cache.fs.is_file(build_cache_path(BUILD_CACHE_BLOB_HEADERS, digest)) {
-                try build_cache_publish_blob_header(cache.fs, digest, bytes)
+            let path = build_cache_path(BUILD_CACHE_BLOB_HEADERS, digest)
+            if build_cache_read_blob_header(cache.fs, path) == build_cache_blob_header(bytes, "v3") {
+                // Version 3 publishers flush contents before each rename. A
+                // concurrent repair may still be committing either binding.
+                for entry in [build_cas_path(digest), path] {
+                    if unsafe { keel_fs_os_cache_sync_parent(cache.fs.handle, entry) } != 0 {
+                        return Err("cannot sync cache file parent " + entry)
+                    }
+                }
+                return Ok(digest)
             }
-            return Ok(digest)
         },
         None => {},
     }
@@ -647,6 +659,7 @@ extern "C" fn keel_fs_os_write_atomic(fs: i64, path: String, text: String) -> i6
 extern "C" fn keel_fs_os_write_bytes_atomic(fs: i64, path: String, bytes: i64) -> i64
 extern "C" fn keel_fs_cache_crc32(bytes: i64) -> i64
 extern "C" fn keel_fs_os_cache_publish(fs: i64, path: String, digest: String, bytes: i64) -> i64
+extern "C" fn keel_fs_os_cache_sync_parent(fs: i64, path: String) -> i64
 extern "C" fn keel_fs_os_materialize(from: i64, source: String, to: i64, path: String, limit: i64, mode: i64) -> i64
 extern "C" fn keel_fs_os_cache_lock(fs: i64, path: String, exclusive: i64) -> i64
 extern "C" fn keel_fs_os_cache_touch(fs: i64, path: String, debounce: i64)
