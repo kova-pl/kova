@@ -5,7 +5,7 @@ import std.workspace.{ManifestOption, ManifestDependency, BuildManifest, Manifes
     manifest_advance, manifest_skip, manifest_take, manifest_expect, manifest_word, manifest_string,
     manifest_node, manifest_value, manifest_require, manifest_text, manifest_version, manifest_magnitude,
     manifest_uint, manifest_scalar, manifest_fingerprint_valid, manifest_lower_hex, manifest_hash,
-    manifest_http, build_manifest_destroy, manifest_package, manifest_end, BuildOptionValue}
+    manifest_http, build_manifest_destroy, manifest_package, manifest_end, parse_manifest, BuildOptionValue}
 import runtime_abi.{keel_rt_host_os, keel_rt_host_realpath, has_drive_root, path_dirname, path_basename, path_join, path_relative}
 import build_options
 import build_dag
@@ -679,7 +679,19 @@ fn fetch_checkout(state: FetchState, dep: ManifestDependency, source: FetchGitSo
 }
 extern "C" fn keel_fs_os_rename(fs: i64, from: String, to: String) -> i64
 fn fetch_read_manifest(root: String) -> Result[FetchManifest, String] {
-    return hpb_manifest(root, "mod.kova", None)
+    let fs = BuildCacheFs.open(root) catch { return Err("cannot open dependency manifest directory") }
+    defer fs.destroy()
+    let manifest = try parse_manifest(try fetch_read_text(fs, "mod.kova", 16777216))
+    let sources = Vec[FetchGitSource].new()
+    for group in ["deps", "build_deps", "dev_deps"] {
+        let deps = if group == "deps" { manifest.deps } else if group == "build_deps" { manifest.build_deps } else { manifest.dev_deps }
+        for dep in deps {
+            if dep.git != "" {
+                sources.push(FetchGitSource { group: group, alias: dep.alias, url: dep.git, selector: "rev", ref: dep.rev })
+            }
+        }
+    }
+    return Ok(FetchManifest { manifest: manifest, git_sources: sources })
 }
 fn fetch_options_copy(options: Vec[ManifestOption]) -> Vec[ManifestOption] {
     let out = Vec[ManifestOption].new(); let mut i = 0
@@ -720,8 +732,7 @@ fn fetch_resolve_one(state: FetchState, declaring: String, git_root: String, dep
     if dep.hash != "" && dep.hash != entry.hash { return Err("manifest digest mismatch for " + dep.alias) }
     let parsed = match state.load_manifest {
         Some(load) => try load(source),
-        None => if hpb_manifest_file(source) == "mod.kova" { try hpb_manifest(source, "mod.kova", None) }
-            else { return Err("dependency has no mod.kova: " + source) },
+        None => try fetch_read_manifest(source),
     }
     let package = parsed.manifest; let nested_sources = parsed.git_sources
     defer nested_sources.destroy(); let mut package_owned = true; defer { if package_owned { build_manifest_destroy(package) } }

@@ -5,7 +5,7 @@ import host_platform_timings
 import host_project_build
 
 import std.workspace.{ManifestOption, ManifestDependency, BuildManifest, ManifestEntry,
-    manifest_lower_hex, build_manifest_destroy, workspace_manifest_destroy, parse_keel_mod,
+    manifest_lower_hex, build_manifest_destroy, workspace_manifest_destroy,
     parse_manifest, inherit_workspace_dependency,
     manifest_dependency_destroy, BuildOptionValue}
 import runtime_abi
@@ -126,7 +126,7 @@ struct HpsLocalPackage { alias: String, package: String, root: String, version: 
 fn hps_local_package(root: String, alias: String, out: Vec[HpsLocalPackage], replace: bool) -> Result[void, String] {
     let leaf = hpb_manifest_file(root)
     if leaf == "" { return Ok(void) }
-    let manifest = try hps_tidy_read_manifest(leaf, try driver_tool_read(path_join(root, leaf)))
+    let manifest = try parse_manifest(try driver_tool_read(path_join(root, leaf)))
     defer build_manifest_destroy(manifest)
     let name = if alias == "" { manifest.name } else { alias }
     let item = HpsLocalPackage { alias: name, package: manifest.name, root: root, version: manifest.version, fingerprint: manifest.fingerprint }
@@ -339,10 +339,6 @@ fn hps_tidy_manifest(manifest: BuildManifest) -> String {
     return buf_as_str(out) + ""
 }
 
-fn hps_tidy_read_manifest(file: String, source: String) -> Result[BuildManifest, String] {
-    return if file == "mod.kova" { parse_manifest(source) } else { parse_keel_mod(source) }
-}
-
 struct HpsTidyLock {
     root: String,
     lock_name: String,
@@ -409,7 +405,7 @@ fn hps_tidy_path_dep(state: HpsTidyLock, declaring: String, dep: ManifestDepende
     defer { let _removed = state.visiting.pop() }
     let leaf = hpb_manifest_file(root)
     if leaf == "" { return Err("cannot find mod.kova in " + root) }
-    let package = try hps_tidy_read_manifest(leaf, try driver_tool_read(path_join(root, leaf)))
+    let package = try parse_manifest(try driver_tool_read(path_join(root, leaf)))
     if (dep.package != "" && dep.package != package.name) ||
         (dep.fingerprint != 0 && package.fingerprint != 0 && dep.fingerprint != package.fingerprint) ||
         !fetch_version_matches(dep.version, package.version) {
@@ -511,7 +507,7 @@ fn hps_tidy_orphans(root: String, lock: FetchLock, orphans: Vec[String]) {
         let leaf = hpb_manifest_file(package)
         if leaf == "" { continue }
         let text = driver_tool_read(path_join(package, leaf)) catch { continue }
-        let manifest = hps_tidy_read_manifest(leaf, text) catch { continue }
+        let manifest = parse_manifest(text) catch { continue }
         if !hps_has(packages, manifest.name) { orphans.push(relative) }
         build_manifest_destroy(manifest)
     }
@@ -542,7 +538,7 @@ fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, Strin
     let modern = true
     let file = path_join(root, leaf)
     let original = try driver_tool_read(file)
-    let manifest = try hps_tidy_read_manifest(leaf, original)
+    let manifest = try parse_manifest(original)
     let work: Option[HpbWorkspace] = if modern { try hpb_find_workspace(root) } else { None }
     defer { if let Some(w) = work { workspace_manifest_destroy(w.manifest) } }
     let imports = Vec[String].new()
@@ -606,7 +602,7 @@ fn hps_tidy_project(project: String, check: bool) -> Result[HpsTidyReport, Strin
             str_slice(original, 0, manifest.record_start) + prefix + str_slice(record, 0, record.len - 1) +
                 str_slice(original, manifest.record_end, original.len)
         }
-    let round_trip = hps_tidy_read_manifest(leaf, rendered) catch error { return Err("internal tidy manifest error: " + error) }
+    let round_trip = parse_manifest(rendered) catch error { return Err("internal tidy manifest error: " + error) }
     defer build_manifest_destroy(round_trip)
     if hps_tidy_manifest(round_trip) != record { return Err("internal tidy manifest error: rewritten package differs") }
     let owner = match work { Some(w) => w.root, None => root }
