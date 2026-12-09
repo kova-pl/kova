@@ -2,6 +2,8 @@
 
 package std.collections
 
+import std.collections.{Vec}
+
 pub enum LeaseErr {
     StaleOrInvalidEntity,
     ReentrancyLeaseConflict,
@@ -35,7 +37,10 @@ impl[T] EntityStore[T] {
     }
 
     pub fn insert(mut self, value: T) -> EntityId {
-        let idx = self.slots.len()
+        let Some(idx) = builtin.try_to[usize](self.slots.len()) else {
+            assert_msg(false, "EntityStore index exceeds usize")
+            return EntityId { store_id: self.store_id, index: 0, generation: 0 }
+        }
         self.slots.push(EntitySlot[T] {
             generation: 1,
             occupied: true,
@@ -50,10 +55,10 @@ impl[T] EntityStore[T] {
     }
 
     pub fn validate_id(self, id: EntityId) -> Result[usize, LeaseErr] {
-        if id.store_id != self.store_id || id.index >= self.slots.len() {
-            return Err(LeaseErr.StaleOrInvalidEntity)
-        }
-        let slot = self.slots.index_get(id.index)
+        if id.store_id != self.store_id { return Err(LeaseErr.StaleOrInvalidEntity) }
+        let Some(index) = builtin.try_to[i64](id.index) else { return Err(LeaseErr.StaleOrInvalidEntity) }
+        if index >= self.slots.len() { return Err(LeaseErr.StaleOrInvalidEntity) }
+        let slot = self.slots.index_get(index)
         if !slot.occupied || slot.generation != id.generation {
             return Err(LeaseErr.StaleOrInvalidEntity)
         }
@@ -62,7 +67,7 @@ impl[T] EntityStore[T] {
 
     @effects_of(reader)
     pub fn read[R](self, id: EntityId, reader: fn(T) -> R) -> Result[R, LeaseErr] {
-        let idx = try self.validate_id(id)
+        let idx = builtin.lossy_to[i64](try self.validate_id(id))
         let slot = self.slots.index_get(idx)
         if slot.active_borrows < 0 {
             return Err(LeaseErr.ReentrancyLeaseConflict)
@@ -75,7 +80,7 @@ impl[T] EntityStore[T] {
 
     @effects_of(modifier)
     pub fn modify[R](mut self, id: EntityId, modifier: fn(T) -> (T, R)) -> Result[R, LeaseErr] {
-        let idx = try self.validate_id(id)
+        let idx = builtin.lossy_to[i64](try self.validate_id(id))
         let slot = self.slots.index_get(idx)
         if slot.active_borrows != 0 {
             return Err(LeaseErr.ReentrancyLeaseConflict)
@@ -95,8 +100,8 @@ impl[T] EntityStore[T] {
 
     @effects_of(modifier)
     pub fn modify_pair[R](mut self, left_id: EntityId, right_id: EntityId, modifier: fn(T, T) -> (T, T, R)) -> Result[R, LeaseErr] {
-        let left_idx = try self.validate_id(left_id)
-        let right_idx = try self.validate_id(right_id)
+        let left_idx = builtin.lossy_to[i64](try self.validate_id(left_id))
+        let right_idx = builtin.lossy_to[i64](try self.validate_id(right_id))
         if left_idx == right_idx {
             return Err(LeaseErr.SameEntityPairForbidden)
         }
@@ -124,7 +129,7 @@ impl[T] EntityStore[T] {
     }
 
     pub fn remove(mut self, id: EntityId) -> Result[T, LeaseErr] {
-        let idx = try self.validate_id(id)
+        let idx = builtin.lossy_to[i64](try self.validate_id(id))
         let slot = self.slots.index_get(idx)
         if slot.active_borrows != 0 {
             return Err(LeaseErr.ReentrancyLeaseConflict)
