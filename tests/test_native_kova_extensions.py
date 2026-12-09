@@ -76,7 +76,7 @@ def assert_pure(root):
     assert not [path for path in root.rglob("*") if path.suffix == ".keel" or path.name in legacy]
 
 
-def check_lsp(compiler, env, app, main):
+def check_lsp(compiler, env, app, main, definition=None):
     text = read(main)
     document = {"uri": main.as_uri()}
     session = (
@@ -85,14 +85,30 @@ def check_lsp(compiler, env, app, main):
         + lsp_frame("textDocument/didOpen", params={"textDocument": {
             **document, "version": 1, "languageId": "kova", "text": text,
         }})
-        + lsp_frame("shutdown", request_id=2)
-        + lsp_frame("exit")
     )
+    if definition:
+        symbol, _ = definition
+        line = max(index for index, line in enumerate(text.splitlines()) if symbol in line)
+        character = text.splitlines()[line].index(symbol)
+        session += lsp_frame("textDocument/definition", request_id=2, params={
+            "textDocument": document, "position": {"line": line, "character": character},
+        })
+    session += lsp_frame("shutdown", request_id=3) + lsp_frame("exit")
     messages = lsp_responses(invoke(compiler, env, app, "lsp", stdin=session))
     notifications = [m for m in messages if m.get("method") == "textDocument/publishDiagnostics"]
     assert len(notifications) == 1, notifications
     diagnostics = notifications[0]["params"]["diagnostics"]
     assert not [item for item in diagnostics if item.get("severity") == 1], diagnostics
+    if definition:
+        symbol, backing = definition
+        response = next(message for message in messages if message.get("id") == 2)
+        assert response.get("result") == {
+            "uri": backing.as_uri(),
+            "range": {
+                "start": {"line": 1, "character": 7},
+                "end": {"line": 1, "character": 7 + len(symbol)},
+            },
+        }, response
 
 
 def tidy_workspace_options(compiler, env, work):
@@ -151,7 +167,7 @@ pub fn build(mut b: Build) -> void {
 }
 """)
     write(work, "answer/mod.kova", 'Mod { name: "answer" }\n')
-    write(work, "answer/src/lib.kova", "package answer.lib\npub fn dependency_value() -> i64 { 11 }\n")
+    answer = write(work, "answer/src/lib.kova", "package answer.lib\npub fn dependency_value() -> i64 { 11 }\n")
     write(work, "unused/mod.kova", 'Mod { name: "unused" }\n')
     main = write(app, "src/main.kova", """package cutover
 import helper.{total}
@@ -204,7 +220,7 @@ pub fn total() -> i64 {
     assert targets["checked"] == 2 and targets["failed"] == 0, targets
     recursive = json.loads(invoke(compiler, env, app, "check", "./...", "--format=json"))
     assert recursive["checked"] == 2 and recursive["failed"] == 0, recursive
-    check_lsp(compiler, env, app, main)
+    check_lsp(compiler, env, app, main, ("dependency_value", answer))
 
     workspace = write(work, "kova.work", 'Workspace { members: ["app"] }\n')
     invoke(compiler, env, work, "fetch", workspace.parent)

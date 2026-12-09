@@ -42,7 +42,15 @@ fn lsp_project_source(path: String, project: i64, documents: Vec[LspDocument]) -
     }
     if project != 0 {
         let mounted = unsafe { host_source_path(project, path) }
-        if mounted != "" { return unsafe { host_source_text(project, mounted) } }
+        if mounted != "" {
+            let backing = host_mounted_source(project, mounted)
+            if backing != "" {
+                for document in documents {
+                    if lsp_path_for(document.uri) == backing { return document.text }
+                }
+            }
+            return unsafe { host_source_text(project, mounted) }
+        }
     }
     return driver_tool_read(path) catch { "" }
 }
@@ -292,6 +300,7 @@ struct LspReference {
 
 struct LspSemantic {
     state: CompilerState,
+    project: i64,
     symbols: Vec[LspSymbol],
     references: Vec[LspReference],
 }
@@ -312,7 +321,6 @@ fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
     let _starts = ivec_push(loader, starts)
     let _index = ivec_push(loader, sym_index_new())
     let project = host_open_analysis_project(path, driver_find_project_root(path), "") catch { 0 }
-    defer host_close_project(project)
     let _project = ivec_push(loader, project)
     let root = path_dirname(path)
     let leaf = path_basename(path)
@@ -357,7 +365,7 @@ fn lsp_semantic_open(path: String, documents: Vec[LspDocument]) -> LspSemantic {
         })
         i += 8
     }
-    return LspSemantic { state: st, symbols: symbols, references: references }
+    return LspSemantic { state: st, project: project, symbols: symbols, references: references }
 }
 
 fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, documents: Vec[LspDocument]) -> bool {
@@ -389,6 +397,7 @@ fn lsp_semantic_implicit_modules(st: CompilerState, loader: i64, root: String, d
 }
 
 fn lsp_semantic_destroy(semantic: LspSemantic) {
+    host_close_project(semantic.project)
     let symbols = semantic.symbols; symbols.destroy()
     let references = semantic.references; references.destroy()
     let st = semantic.state
@@ -1026,8 +1035,11 @@ fn lsp_semantic_result(method: String, params: String, documents: Vec[LspDocumen
     }
     if method == "textDocument/hover" { return Ok(lsp_hover(semantic, hit, source)) }
     if method == "textDocument/definition" {
-        if hit.target_file == "" || hit.target_offset < 0 || !lsp_source_exists(hit.target_file, documents) { return Ok("null") }
-        return Ok(lsp_location(hit.target_file, hit.target_offset, byte_len(hit.target_name), documents))
+        if hit.target_file == "" || hit.target_offset < 0 { return Ok("null") }
+        let target = if lsp_source_exists(hit.target_file, documents) { hit.target_file }
+            else { host_mounted_source(semantic.project, hit.target_file) }
+        if target == "" || !lsp_source_exists(target, documents) { return Ok("null") }
+        return Ok(lsp_location(target, hit.target_offset, byte_len(hit.target_name), documents))
     }
     if method == "textDocument/references" {
         let include = lsp_raw(params, "context.includeDeclaration") == "true"
