@@ -164,6 +164,8 @@ pub struct ForeignLedgerValue {
     pub managed_bytes: i64,
     pub external_registered_bytes: i64,
     pub sub_buckets: SubBucketBytes16,
+    runtime_owner: OwnerResourceLedger,
+    foreign_leases: u32,
 }
 
 pub struct ForeignLedgerEntry {
@@ -190,6 +192,8 @@ impl ForeignLedgerValue {
             managed_bytes: 0,
             external_registered_bytes: 0,
             sub_buckets: sub_bucket_empty16(),
+            runtime_owner: init_owner_ledger(builtin.lossy_to[u64](owner_ledger_id), 0, 0, 0),
+            foreign_leases: 0,
         }
     }
 
@@ -206,6 +210,10 @@ impl ForeignLedgerValue {
         let sz = if bytes > 0 { bytes } else { 0 }
         let slot = sub_bucket & 15
         assert_msg(sz <= 9223372036854775807 - self.external_registered_bytes, "foreign byte accounting overflow")
+        if sz != 0 {
+            assert_msg(self.foreign_leases < 4294967295, "too many foreign leases")
+            self.foreign_leases += 1
+        }
         self.external_registered_bytes += sz
         self.sub_buckets = sub_bucket_add16(self.sub_buckets, slot, sz)
         return (self, ForeignLedgerEntry {
@@ -218,14 +226,22 @@ impl ForeignLedgerValue {
 
     @no_alloc
     @no_suspend
-    pub fn release_foreign(mut self, lease: ForeignLedgerEntry) -> ForeignLedgerValue {
-        if lease.owner_ledger_id == self.owner_ledger_id && lease.registered_bytes > 0 &&
-            lease.registered_bytes <= self.external_registered_bytes &&
-            lease.registered_bytes <= self.sub_bucket_bytes(lease.sub_bucket) {
-            self.external_registered_bytes -= lease.registered_bytes
-            self.sub_buckets = sub_bucket_add16(self.sub_buckets, lease.sub_bucket, -lease.registered_bytes)
+    pub fn release_foreign(self, lease: ForeignLedgerEntry) -> ForeignLedgerValue {
+        let mut ledger = self
+        if lease.owner_ledger_id == ledger.owner_ledger_id && lease.registered_bytes > 0 &&
+            ledger.foreign_leases > 0 && lease.registered_bytes <= ledger.external_registered_bytes &&
+            lease.registered_bytes <= ledger.sub_bucket_bytes(lease.sub_bucket) {
+            ledger.foreign_leases -= 1
+            ledger.external_registered_bytes -= lease.registered_bytes
+            ledger.sub_buckets = sub_bucket_add16(ledger.sub_buckets, lease.sub_bucket, -lease.registered_bytes)
         }
-        return self
+        return ledger
+    }
+
+    @no_alloc
+    @no_suspend
+    pub fn runtime_ledger(self) -> OwnerResourceLedger {
+        return foreign_runtime_balance(self.runtime_owner, self.foreign_leases)
     }
 
     @no_alloc
@@ -308,11 +324,7 @@ impl ForeignMemoryLedger {
     @no_alloc
     @no_suspend
     pub fn runtime_ledger(self) -> OwnerResourceLedger {
-        let mut owner = self.runtime_owner
-        let state = self.read_state()
-        owner.external_borrows_active += state.foreign_leases
-        if state.foreign_leases != 0 { owner.quiescent_verified = 0 }
-        return owner
+        return foreign_runtime_balance(self.runtime_owner, self.read_state().foreign_leases)
     }
 
     pub fn register_foreign(self, bytes: i64, tag_id: u32) -> (ForeignMemoryLedger, ForeignMemLease) {
@@ -409,6 +421,14 @@ impl ForeignMemoryLedger {
     }
 }
 
+
+@no_alloc
+@no_suspend
+fn foreign_runtime_balance(mut owner: OwnerResourceLedger, foreign_leases: u32) -> OwnerResourceLedger {
+    owner.external_borrows_active += foreign_leases
+    if foreign_leases != 0 { owner.quiescent_verified = 0 }
+    return owner
+}
 
 @no_alloc
 @no_suspend
