@@ -14,6 +14,14 @@ const BYTE_WAIT_CANCELED: i32 = 2
 const BYTE_WAIT_TIMED_OUT: i32 = 3
 const BYTE_WAIT_CLOSED: i32 = 4
 
+const BYTE_RESERVE_MODE: usize = 0
+const BYTE_READ_MODE: usize = 1
+const BYTE_RESERVE_MODES: u32 = 1
+
+@no_alloc
+@no_suspend
+extern "C" fn keel_sync_resource_preceded(owner: usize, node: usize, modes: u32) -> bool
+
 pub enum ByteChanErr {
     OverByteQuota(u32),
     Closed,
@@ -91,13 +99,14 @@ fn byte_node_store(address: i64, node: ByteNode) {
     unsafe { ptr_store[ByteNode](address, 0, node) }
 }
 
-fn byte_reserve(owner: usize, request: usize, _second: usize, _third: usize, _node: usize) -> i32 {
+fn byte_reserve(owner: usize, _mode: usize, request: usize, _third: usize, waiter: usize) -> i32 {
     let address = builtin.lossy_to[i64](owner)
     let claim = builtin.lossy_to[i64](request)
     let mut state = byte_state_load(address)
     if state.closed { return BYTE_WAIT_CLOSED }
     let mut node = byte_node_load(claim)
-    if node.bytes > state.limit_bytes - state.used_bytes - state.reserved_bytes {
+    if node.bytes > state.limit_bytes - state.used_bytes - state.reserved_bytes ||
+        unsafe { keel_sync_resource_preceded(owner, waiter, BYTE_RESERVE_MODES) } {
         node.held = true
         byte_node_store(claim, node)
         return 0
@@ -207,12 +216,12 @@ impl[T] ByteBoundedChannel[T] {
         // Preserve the request record until the caller has read the token.
         let status = if wait && bytes <= self.byte_limit {
             unsafe {
-                keel_sync_wait_resource(owner, byte_reserve, request, 0, 0,
+                keel_sync_wait_resource(owner, byte_reserve, BYTE_RESERVE_MODE, request, 0,
                     keel_task_ambient_cancel(), deadline_ns, true, false, false)
             }
         } else {
             let gate = unsafe { keel_sync_resource_lock(owner) }
-            let result = byte_reserve(owner, request, 0, 0, 0)
+            let result = byte_reserve(owner, BYTE_RESERVE_MODE, request, 0, 0)
             unsafe { keel_sync_resource_unlock(gate) }
             result
         }
@@ -328,7 +337,7 @@ impl[T] ByteBoundedChannel[T] {
                 Err(err) => { return Err(err) },
             }
             let status = unsafe {
-                keel_sync_wait_resource(builtin.lossy_to[usize](self.state), byte_readable, 0, 0, 0,
+                keel_sync_wait_resource(builtin.lossy_to[usize](self.state), byte_readable, BYTE_READ_MODE, 0, 0,
                     keel_task_ambient_cancel(), deadline_ns, true, false, false)
             }
             if status != BYTE_WAIT_OK { return Err(byte_wait_error(status, false)) }

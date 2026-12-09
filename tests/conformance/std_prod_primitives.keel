@@ -428,6 +428,80 @@ fn test_byte_cancel_wait() {
     assert_eq(channel.snapshot().reserved_bytes, 0)
 }
 
+@test("KOV-1323 byte reservations grant the queue head before smaller requests")
+fn test_byte_reservation_fifo() {
+    let channel = ByteBoundedChannel[i64].create(10)
+    defer channel.destroy()
+    let _ = channel.try_send(1, 1) catch { assert(false); return }
+    let _ = channel.try_send(9, 9) catch { assert(false); return }
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    manager.spawn(move || {
+        let big = channel.reserve_until(10, deadline) catch { assert(false); return }
+        assert_eq(big.hold_reason, HOLD_REASON_BYTE_QUOTA_FULL)
+        assert_eq(channel.snapshot().reserved_bytes, 10)
+        let _ = channel.release_reservation(big) catch { assert(false); return }
+    }) catch { assert(false); return }
+    manager.spawn(move || {
+        let small = channel.reserve_until(1, deadline) catch { assert(false); return }
+        assert_eq(small.issued_seq, 4)
+        let _ = channel.release_reservation(small) catch { assert(false); return }
+    }) catch { assert(false); return }
+    manager.spawn(move || {
+        assert_eq(channel.try_recv() catch { assert(false); return }, 1)
+        assert_eq(channel.snapshot().reserved_bytes, 0)
+        assert(match channel.try_reserve_bytes(1) {
+            Err(ByteChanErr.OverByteQuota(reason)) => reason == HOLD_REASON_BYTE_QUOTA_FULL,
+            _ => false,
+        })
+        assert_eq(channel.try_recv() catch { assert(false); return }, 9)
+        assert_eq(channel.snapshot().reserved_bytes, 10)
+    }) catch { assert(false); return }
+    assert(manager.join(deadline))
+    assert_eq(channel.snapshot().live_reservations, 0)
+}
+
+@test("KOV-1323 retiring the byte reservation queue head grants its successor")
+fn test_byte_reservation_head_retirement() {
+    verify_byte_reservation_head_retirement(true)
+    verify_byte_reservation_head_retirement(false)
+}
+
+fn verify_byte_reservation_head_retirement(cancel_head: bool) {
+    let channel = ByteBoundedChannel[i64].create(10)
+    defer channel.destroy()
+    let _ = channel.try_send(1, 1) catch { assert(false); return }
+    let _ = channel.try_send(9, 9) catch { assert(false); return }
+    let manager = TaskMgr.local(0)
+    defer manager.destroy()
+    let scope = TaskScope.create(manager, 0)
+    defer scope.destroy()
+    let deadline = monotonic_now_ns() + 5000000000
+    scope.spawn(move || {
+        let head_deadline = if cancel_head { deadline } else { monotonic_now_ns() + 50000000 }
+        match channel.reserve_until(10, head_deadline) {
+            Err(ByteChanErr.QuotaCanceled(reason)) => assert(cancel_head && reason == HOLD_REASON_BYTE_QUOTA_FULL),
+            Err(ByteChanErr.QuotaTimedOut(reason)) => assert(!cancel_head && reason == HOLD_REASON_BYTE_QUOTA_FULL),
+            _ => assert(false),
+        }
+        assert_eq(channel.snapshot().reserved_bytes, 1)
+    }) catch { assert(false); return }
+    manager.spawn(move || {
+        let small = channel.reserve_until(1, deadline) catch { assert(false); return }
+        assert_eq(channel.snapshot().used_bytes, 9)
+        let _ = channel.release_reservation(small) catch { assert(false); return }
+    }) catch { assert(false); return }
+    manager.spawn(move || {
+        assert_eq(channel.try_recv() catch { assert(false); return }, 1)
+        assert_eq(channel.snapshot().reserved_bytes, 0)
+        if cancel_head { scope.cancel() }
+    }) catch { assert(false); return }
+    assert(manager.join(deadline))
+    assert_eq(scope.join(), if cancel_head { -1 } else { 0 })
+    assert_eq(channel.snapshot().live_reservations, 0)
+}
+
 @test("KOV-1323 permit publication before a waiter parks and shutdown conserve credits")
 fn test_permit_wake_before_park_and_shutdown() {
     let pool = PermitPool.create(19, 2)
