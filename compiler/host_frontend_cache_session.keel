@@ -281,6 +281,19 @@ pub fn host_frontend_end() {
     if let Some(session) = scope.session.pop() { hfc_destroy_session(session) }
 }
 
+fn hfc_first_file_difference(current: Vec[HfcFile], previous: Vec[HfcFile]) -> String {
+    let shared = if current.len() < previous.len() { current.len() } else { previous.len() }
+    for i in 0..shared {
+        let file = current.index_get(i)
+        let old = previous.index_get(i)
+        if file.id != old.id { return "input path differs: " + file.id + " vs " + old.id }
+        if file.digest != old.digest { return "input content differs: " + file.id }
+    }
+    if current.len() > shared { return "input added: " + current.index_get(shared).id }
+    if previous.len() > shared { return "input removed: " + previous.index_get(shared).id }
+    return ""
+}
+
 fn hfc_prepare_patches(session: HfcSession, base: HfcEntry) -> Result[bool, String] {
     if base.files.len() != session.inputs.files.len() { return Ok(false) }
     for i in 0..base.files.len() {
@@ -402,6 +415,7 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
     let previous = hfc_previous_key(session)
     let manifest_path = hfc_blob("entries", session.key, ".json")
     let current = hfc_read_entry(session, session.key)
+    let mut hint = ""
     if let Ok(entry) = current {
         session.base = Some(entry)
         session.mode = 1
@@ -410,11 +424,13 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
         if previous != session.key { hfc_write_state(session) }
         hfc_debug("whole-program frontend cache hit")
     } else if fs.is_file(manifest_path) {
+        hint = "snapshot or manifest failed validation"
         hfc_debug("invalid frontend snapshot or manifest; rebuilding")
         session.invalidations += 1
     } else if !exact_sources && previous != "" && previous != session.key {
         let prior = hfc_read_entry(session, previous)
         if let Ok(entry) = prior {
+            if build_cas_trace_enabled() { hint = hfc_first_file_difference(session.inputs.files, entry.files) }
             let patchable = hfc_prepare_patches(session, entry) catch file {
                 hfc_debug("previous entry cannot patch " + file)
                 session.invalidations += 1
@@ -433,7 +449,13 @@ fn hfc_open_session(project: i64, root: String, options_key: String, scope: HfcS
             }
         }
     }
-    if session.mode != 1 { session.interface_cas = Some(try ProjectionCas.open(normalized_cache, 0, 0)) }
+    if session.mode == 1 {
+        build_cas_trace("frontend", normalized_cache, 1, 0, session.key, "")
+    } else {
+        if hint == "" && build_cas_trace_enabled() { hint = "entry absent; environment key " + session.state_key }
+        build_cas_trace("frontend", normalized_cache, 0, 1, session.key, hint)
+        session.interface_cas = Some(try ProjectionCas.open(normalized_cache, 0, 0))
+    }
     success = true
     return Ok(session)
 }
@@ -482,12 +504,14 @@ pub fn host_frontend_check(project: i64, path: String, options_key: String, chec
             if let Ok(report) = cached {
                 if starts_with(report, session.key) {
                     hfc_debug("frontend check snapshot hit")
+                    build_cas_trace("frontend", session.cache_root, 1, 0, session.key, "check snapshot")
                     return build_str_slice(report, session.key.len, report.len)
                 }
             }
         }
         hfc_debug("invalid frontend check snapshot; rechecking")
     }
+    build_cas_trace("frontend", session.cache_root, 0, 1, session.key, "check snapshot absent or invalid")
     let (report, checked) = check()
     if checked {
         if let Some(current) = hfc_session() {
@@ -647,6 +671,17 @@ fn hfc_package_file(session: HfcSession, display: String) -> String {
 }
 
 fn hfc_read_bmeta(session: HfcSession, pkg: HfcPackage) -> Result[BuildBmeta, String] {
+    let metadata = hfc_lookup_bmeta(session, pkg) catch error {
+        if build_cas_trace_enabled() {
+            build_cas_trace("bmeta", session.cache_root, 0, 1, pkg.bmeta, pkg.name + ": " + error)
+        }
+        return Err(error)
+    }
+    build_cas_trace("bmeta", session.cache_root, 1, 0, pkg.bmeta, pkg.name)
+    return Ok(metadata)
+}
+
+fn hfc_lookup_bmeta(session: HfcSession, pkg: HfcPackage) -> Result[BuildBmeta, String] {
     let cache = session.interface_cas ?? { return Err("projection cache unavailable") }
     let artifact = (try cache.lookup_blob(pkg.bmeta)) ?? { return Err("missing or invalid projection blob") }
     let data = artifact.bytes
