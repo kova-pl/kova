@@ -485,6 +485,7 @@ static void task_complete(keel_sl_task_t* task) {
     if (sched->active > 0) sched->active -= 1;
     if (sched->active == 0) sl_signal(sched);
     sl_unlock(sched);
+    keel_task_envelope_release(&task->envelope);
     keel_task_aligned_free(task);
 }
 
@@ -616,6 +617,7 @@ static void task_destroy_idle(keel_sl_sched_t* sched, keel_sl_task_t* task, int 
     keel_async_slab_destroy(&task->slab);
     keel_rt_atomic_sub(&g_sl_active, 1, memory_order_acq_rel);
     if (sched->active > 0) sched->active -= 1;
+    keel_task_envelope_release(&task->envelope);
     keel_task_aligned_free(task);
 }
 
@@ -664,11 +666,13 @@ int32_t keel_sl_sched_spawn(keel_sl_sched_t* sched, keel_sl_entry_fn_t entry, vo
     sl_lock(sched);
     if (sched->shutting_down) {
         sl_unlock(sched);
+        keel_task_envelope_release(&task->envelope);
         keel_task_aligned_free(task);
         return KEEL_SPAWN_SHUTTING_DOWN;
     }
     if (sched->max_tasks && sched->active >= sched->max_tasks) {
         sl_unlock(sched);
+        keel_task_envelope_release(&task->envelope);
         keel_task_aligned_free(task);
         return KEEL_SPAWN_OVERLOADED;
     }

@@ -304,6 +304,27 @@ _Static_assert(offsetof(keel_machine_ctx_t, coro) == 0, "legacy coroutine view")
 static KEEL_THREAD_LOCAL keel_exec_rec_t* bound_rec;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t thread_envelope;
 static KEEL_THREAD_LOCAL keel_task_envelope_64b_t* active_envelope;
+static keel_exec_rec_t* thread_root(void);
+
+typedef struct {
+    _Atomic uint64_t remaining;
+    _Atomic size_t refs;
+} keel_retry_budget_t;
+
+keel_task_envelope_64b_t keel_task_envelope_inherit(const keel_task_envelope_64b_t* parent) {
+    keel_task_envelope_64b_t child = *parent;
+    child.task_id_gen = 0;
+    keel_retry_budget_t* budget = (keel_retry_budget_t*)child.retry_budget_ptr.counter;
+    if (budget) atomic_fetch_add_explicit(&budget->refs, 1, memory_order_relaxed);
+    return child;
+}
+
+void keel_task_envelope_release(keel_task_envelope_64b_t* envelope) {
+    keel_retry_budget_t* budget = (keel_retry_budget_t*)envelope->retry_budget_ptr.counter;
+    envelope->retry_budget_ptr.address = 0;
+    if (budget && atomic_fetch_sub_explicit(&budget->refs, 1, memory_order_acq_rel) == 1)
+        free(budget);
+}
 
 keel_task_envelope_64b_t* keel_task_envelope_swap(keel_task_envelope_64b_t* next) {
     keel_task_envelope_64b_t* previous = active_envelope;
@@ -326,6 +347,43 @@ bool keel_obs_task_trace_set(uint64_t trace_hi, uint64_t trace_lo, uint64_t span
     env->span_id = span_id;
     return true;
 }
+
+bool keel_task_bind_retry_budget(uint64_t retries) {
+    keel_retry_budget_t* budget = malloc(sizeof(*budget));
+    if (!budget) return false;
+    atomic_init(&budget->remaining, retries);
+    atomic_init(&budget->refs, 1);
+    /* Borrow the root record's ownership from TLS so a host thread that
+     * exits without clearing the binding still releases its reference. */
+    keel_task_envelope_64b_t* owner = active_envelope;
+    if (!owner) owner = &thread_root()->envelope;
+    keel_task_envelope_release(owner);
+    owner->retry_budget_ptr.counter = &budget->remaining;
+    if (!active_envelope) thread_envelope.retry_budget_ptr = owner->retry_budget_ptr;
+    return true;
+}
+
+void keel_task_clear_retry_budget(void) {
+    if (active_envelope) {
+        keel_task_envelope_release(active_envelope);
+    } else if (thread_envelope.retry_budget_ptr.counter) {
+        thread_envelope.retry_budget_ptr.address = 0;
+        keel_task_envelope_release(&thread_root()->envelope);
+    }
+}
+
+bool keel_task_debit_retry_budget(void) {
+    _Atomic uint64_t* counter = current_task_envelope()->retry_budget_ptr.counter;
+    if (!counter) return false;
+    uint64_t remaining = atomic_load_explicit(counter, memory_order_relaxed);
+    while (remaining) {
+        if (atomic_compare_exchange_weak_explicit(counter, &remaining, remaining - 1,
+                                                  memory_order_relaxed, memory_order_relaxed))
+            return true;
+    }
+    return false;
+}
+
 static KEEL_THREAD_LOCAL keel_context_frame_t thread_frame;
 static KEEL_THREAD_LOCAL keel_context_frame_t* thread_frame_current;
 
@@ -392,7 +450,6 @@ static keel_exec_rec_t* exec_alloc(bool coroutine, keel_exec_rec_t* rec) {
     rec->shield_cancel.shielded = true;
     atomic_init(&rec->park_target.available, true);
     rec->coroutine = coroutine;
-    rec->envelope = keel_task_envelope_inherit(current_task_envelope());
     rec->phase = coroutine ? KEEL_CARRIER_READY : KEEL_CARRIER_RUNNING;
     rec->frame = &rec->root_frame;
     return rec;
@@ -407,6 +464,7 @@ void keel_exec_release(keel_exec_rec_t* rec) {
     if (!rec->coroutine) keel_os_cond_destroy(&rec->thread_cond);
     keel_os_mutex_destroy(&rec->gate);
     free(rec->scopes);
+    keel_task_envelope_release(&rec->envelope);
     keel_task_aligned_free(rec);
 }
 
@@ -744,6 +802,8 @@ static void mark_done(keel_exec_rec_t* rec) {
 
 static void root_dispose(void* arg) {
     keel_exec_rec_t* rec = arg;
+    if (thread_envelope.retry_budget_ptr.counter == rec->envelope.retry_budget_ptr.counter)
+        thread_envelope.retry_budget_ptr.address = 0;
     mark_done(rec);
     keel_exec_release(rec);
 }
@@ -919,6 +979,7 @@ static keel_exec_rec_t* exec_create(bool coroutine, keel_coro_fn_t fn, void* arg
                                    keel_exec_rec_t* recycled) {
     keel_exec_rec_t* rec = exec_alloc(coroutine, recycled);
     if (!rec) return NULL;
+    rec->envelope = keel_task_envelope_inherit(current_task_envelope());
     rec->machine.coro.fn = fn;
     rec->machine.coro.arg = arg;
     const keel_context_frame_t* parent = keel_current_frame();
@@ -1058,6 +1119,7 @@ void keel_exec_recycle(keel_exec_rec_t* rec, keel_exec_cache_t* cache) {
         keel_exec_dispose(rec);
         return;
     }
+    keel_task_envelope_release(&rec->envelope);
     bool full;
     keel_os_mutex_lock(&cache->gate);
     keel_exec_rec_t* head = cache->head;

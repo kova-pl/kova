@@ -577,6 +577,11 @@ KEEL_WASM_ABI bool keel_obs_task_trace_set(uint64_t trace_hi, uint64_t trace_lo,
     (void)span_id;
     return false;
 }
+/* Minimal Wasm carries no task budget. These stubs have no L0 exports. */
+bool keel_task_bind_retry_budget(uint64_t retries) { (void)retries; return false; }
+bool keel_task_debit_retry_budget(void) { return false; }
+void keel_task_clear_retry_budget(void) {}
+
 #endif
 
 #if defined(__wasm__)

@@ -37,6 +37,12 @@ _Static_assert(offsetof(keel_task_envelope_64b_t, retry_budget_ptr) == 48, "Task
 const keel_task_envelope_64b_t* keel_obs_task_envelope_current(void);
 bool keel_obs_task_trace_set(uint64_t trace_hi, uint64_t trace_lo, uint64_t span_id);
 
+/* Bind a fresh quota to the current task. Descendants retain its existing
+ * counter across a parent rebind, clear or exit. Debit fails if unbound or empty. */
+bool keel_task_bind_retry_budget(uint64_t retries);
+bool keel_task_debit_retry_budget(void);
+void keel_task_clear_retry_budget(void);
+
 #if !defined(__wasm__)
 keel_task_envelope_64b_t* keel_task_envelope_swap(keel_task_envelope_64b_t* next);
 
@@ -56,10 +62,7 @@ static inline void keel_task_aligned_free(void* task) {
 #endif
 }
 
-static inline keel_task_envelope_64b_t keel_task_envelope_inherit(const keel_task_envelope_64b_t* parent) {
-    keel_task_envelope_64b_t child = *parent;
-    child.task_id_gen = 0;
-    return child;
-}
+keel_task_envelope_64b_t keel_task_envelope_inherit(const keel_task_envelope_64b_t* parent);
+void keel_task_envelope_release(keel_task_envelope_64b_t* envelope);
 #endif
 #endif
