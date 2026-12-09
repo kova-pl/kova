@@ -74,10 +74,10 @@ class ReachabilityTests(AuditFixture):
                 // keel_rt_sched_seed()
                 let example = "keel_sched_idle()"
                 unsafe { kova_rt_sched_shared(1) }
-                unsafe { keel_sched_new() }
                 unsafe { keel_sched_idle_suffix() }
             }
         """)
+        self.write("core/obs/use.keel", "fn use() -> void { unsafe { keel_sched_new() } }")
         self.write("tests/runtime/symbols.keel", "fn test() -> void { let read = epoch }")
         self.write("compiler/lowering.keel", 'const CALL: String = "call void @borrow_ref("')
         seed = self.write("seed.txt", """
