@@ -198,6 +198,11 @@ class CMakeCacheHooksTests(unittest.TestCase):
     def test_stage1_runtime_core_link_dependencies(self):
         suffix = ".exe" if os.name == "nt" else ""
         archive = "libkova_rt_core.a"
+        stage1_target = f"stage1-bin/kova{suffix}"
+        # macOS uses a private bootstrap to build the runtime before relinking Stage-1.
+        bootstrap_target = (
+            "stage1-bin/kova-bootstrap" if platform.system() == "Darwin" else stage1_target
+        )
         for cache_objects in ("ON", "OFF"):
             with self.subTest(cache_objects=cache_objects):
                 build = self.work / cache_objects
@@ -210,9 +215,14 @@ class CMakeCacheHooksTests(unittest.TestCase):
                 self.assertRegex(rsp.replace("\\", "/"), r"/libkeel_rt\.a|keel_rt\.lib")
                 self.assertNotIn(archive, rsp)
                 bootstrap = self.command(
-                    "ninja", "-C", build, "-t", "commands", f"stage1-bin/kova{suffix}",
+                    "ninja", "-C", build, "-t", "commands", bootstrap_target,
                 ).stdout
                 self.assertNotIn(archive, bootstrap)
+                if platform.system() == "Darwin":
+                    stage1 = self.command(
+                        "ninja", "-C", build, "-t", "commands", stage1_target,
+                    ).stdout
+                    self.assertIn(archive, stage1.splitlines()[-1])
                 for output in ("stage1-test-harness/stage1-tests", "scalar-diagnostics/kova-stage2"):
                     with self.subTest(output=output):
                         target = output + suffix
